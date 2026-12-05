@@ -1,0 +1,507 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Mesh Fleet Ops">
+<meta name="theme-color" content="#0b0f17">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<title>Mesh Fleet Ops — 18-Node Human-in-the-Loop Control Plane</title>
+<style>
+  :root {
+    --bg: #0b0f17; --panel: #111827; --panel2: #161f30; --border: #243045;
+    --text: #e5ecf6; --muted: #8b9bb4; --accent: #38bdf8;
+    --green: #22c55e; --amber: #f59e0b; --red: #ef4444; --blue: #60a5fa; --gray: #64748b;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font-family: var(--sans); font-size: 13px; line-height: 1.4; }
+  header {
+    position: sticky; top: 0; z-index: 20; background: rgba(11,15,23,0.95); backdrop-filter: blur(10px);
+    border-bottom: 1px solid var(--border); padding: 12px 18px; display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; }
+  .brand h1 { margin: 0; font-size: 16px; font-weight: 600; letter-spacing: -0.01em; }
+  .sub { color: var(--muted); font-size: 12px; font-family: var(--mono); }
+  .controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  button, .btn {
+    background: var(--panel2); color: var(--text); border: 1px solid var(--border); border-radius: 6px;
+    padding: 6px 11px; font-size: 12px; font-weight: 500; cursor: pointer; text-decoration: none;
+    display: inline-flex; align-items: center; gap: 6px; transition: border-color .15s, background .15s;
+  }
+  button:hover, .btn:hover { border-color: var(--accent); background: #1c283d; }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  button.primary { background: #0c4a6e; border-color: #0284c7; color: #e0f2fe; }
+  button.primary:hover { background: #075985; }
+  button.warn { background: #451a03; border-color: #b45309; color: #fef3c7; }
+  button.danger { background: #450a0a; border-color: #b91c1c; color: #fee2e2; }
+  button.ok { background: #052e16; border-color: #15803d; color: #dcfce7; }
+
+  main { padding: 14px 18px 40px; max-width: 1760px; margin: 0 auto; }
+  .summary-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; margin-bottom: 14px; }
+  .card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px;
+    cursor: pointer; transition: border-color .15s;
+  }
+  .card:hover, .card.active { border-color: var(--accent); }
+  .card .k { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .05em; }
+  .card .v { font-size: 24px; font-weight: 700; font-family: var(--mono); margin-top: 2px; }
+  .c-READY .v { color: var(--green); }
+  .c-NEEDS_VNC_ALLOW .v { color: var(--amber); }
+  .c-NEEDS_SSH_SYNC .v { color: var(--blue); }
+  .c-NEEDS_1TR_PHYSICAL .v { color: var(--red); }
+  .c-OFFLINE .v { color: var(--gray); }
+
+  .toolbar {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px;
+    margin-bottom: 12px; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between;
+  }
+  .toolbar-group { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .pill { font-size: 11px; padding: 3px 8px; border-radius: 999px; border: 1px solid var(--border); background: var(--panel2); color: var(--muted); cursor: pointer; }
+  .pill:hover { color: var(--text); border-color: var(--accent); }
+
+  .table-wrap { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  th {
+    text-align: left; padding: 9px 10px; font-size: 11px; text-transform: uppercase; letter-spacing: .04em;
+    color: var(--muted); background: #0f1624; border-bottom: 1px solid var(--border); white-space: nowrap;
+  }
+  td { padding: 8px 10px; border-bottom: 1px solid #1b2538; vertical-align: top; }
+  tr:hover td { background: rgba(56,189,248,0.04); }
+  tr.selected td { background: rgba(56,189,248,0.09); }
+
+  .badge {
+    display: inline-block; padding: 2px 7px; border-radius: 4px; font-size: 11px; font-weight: 600;
+    font-family: var(--mono); white-space: nowrap;
+  }
+  .b-READY { background: rgba(34,197,94,0.16); color: #86efac; border: 1px solid rgba(34,197,94,0.35); }
+  .b-NEEDS_VNC_ALLOW { background: rgba(245,158,11,0.16); color: #fcd34d; border: 1px solid rgba(245,158,11,0.4); }
+  .b-NEEDS_SSH_SYNC { background: rgba(96,165,250,0.16); color: #93c5fd; border: 1px solid rgba(96,165,250,0.4); }
+  .b-NEEDS_1TR_PHYSICAL { background: rgba(239,68,68,0.16); color: #fca5a5; border: 1px solid rgba(239,68,68,0.4); }
+  .b-OFFLINE { background: rgba(100,116,139,0.2); color: #cbd5e1; border: 1px solid rgba(100,116,139,0.4); }
+
+  .chips { display: flex; flex-wrap: wrap; gap: 4px; }
+  .chip { font-family: var(--mono); font-size: 10.5px; padding: 1px 5px; border-radius: 4px; border: 1px solid var(--border); }
+  .chip.ok { background: rgba(34,197,94,0.12); color: #86efac; border-color: rgba(34,197,94,0.3); }
+  .chip.bad { background: rgba(239,68,68,0.12); color: #fca5a5; border-color: rgba(239,68,68,0.3); }
+  .chip.warn { background: rgba(245,158,11,0.12); color: #fcd34d; border-color: rgba(245,158,11,0.3); }
+  .chip.dim { background: #151d2e; color: var(--muted); }
+
+  .checklist { margin: 0; padding-left: 16px; color: #dbeafe; }
+  .checklist li { margin-bottom: 2px; }
+  .checklist li.none { list-style: none; margin-left: -16px; color: #86efac; }
+
+  .bottom-grid { display: grid; grid-template-columns: 1.2fr 1fr; gap: 12px; margin-top: 14px; }
+  @media (max-width: 1100px) { .bottom-grid { grid-template-columns: 1fr; } }
+  .box { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 12px; }
+  .box h2 { margin: 0 0 8px; font-size: 13px; color: var(--muted); text-transform: uppercase; letter-spacing: .05em; display: flex; justify-content: space-between; align-items: center; }
+  pre {
+    margin: 0; background: #070b12; border: 1px solid #1b2538; border-radius: 6px; padding: 10px;
+    font-family: var(--mono); font-size: 11.5px; overflow-x: auto; max-height: 280px; white-space: pre-wrap; color: #cbd5e1;
+  }
+  .mono { font-family: var(--mono); }
+  .node-id { font-weight: 700; font-size: 13px; color: #f8fafc; }
+  .pool-tag { font-size: 10px; text-transform: uppercase; font-family: var(--mono); padding: 1px 4px; border-radius: 3px; background: #1e293b; color: #94a3b8; margin-left: 4px; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <img src="/icon.svg" width="28" height="28" alt="logo">
+    <div>
+      <h1>Mesh Fleet Ops — Human-in-the-Loop Control Plane</h1>
+      <div class="sub" id="metaLine">Probing 18 nodes...</div>
+    </div>
+  </div>
+  <div class="controls">
+    <button id="webauthnBtn" onclick="enrollWebAuthn()">Register Touch ID (WebAuthn)</button>
+    <button id="autoPollBtn" onclick="toggleAutoPoll()">Auto-Poll: OFF</button>
+    <button class="primary" id="refreshBtn" onclick="loadState(true)">Probe All 18 Nodes</button>
+  </div>
+</header>
+
+<main>
+  <div class="summary-row" id="summaryRow"></div>
+
+  <div class="toolbar">
+    <div class="toolbar-group">
+      <strong style="font-size:12px;margin-right:4px;">Select:</strong>
+      <span class="pill" onclick="selectByState('NEEDS_VNC_ALLOW')">Needs VNC Allow</span>
+      <span class="pill" onclick="selectByState('NEEDS_SSH_SYNC')">Needs SSH Sync</span>
+      <span class="pill" onclick="selectByState('NEEDS_1TR_PHYSICAL')">Needs 1TR</span>
+      <span class="pill" onclick="selectByPool('m6')">All M6 (12)</span>
+      <span class="pill" onclick="selectByPool('tb5')">All TB5 (5)</span>
+      <span class="pill" onclick="clearSelection()">Clear (<span id="selCount">0</span>)</span>
+    </div>
+    <div class="toolbar-group">
+      <button class="warn" onclick="runBatchAction('open_vnc', true)" title="Opens macOS Screen Sharing for selected nodes (max 4 at once)">Open VNC (Batch)</button>
+      <button class="primary" onclick="runBatchAction('sync_rebuild')">Sync main + Rebuild</button>
+      <button onclick="runBatchAction('enable_accessibility')">Enable VNC + MTU 9000</button>
+      <button onclick="runBatchAction('queue_kmutil_load')">Queue kmutil load</button>
+      <button class="ok" onclick="runBatchAction('verify_mesh_uk')">Verify EL1 Probe</button>
+      <button class="danger" onclick="runBatchAction('graceful_reboot_idle')">Graceful Reboot Idle</button>
+    </div>
+  </div>
+
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th style="width:28px;"><input type="checkbox" id="selectAllBox" onclick="toggleSelectAll(this.checked)"></th>
+          <th>Node / Hardware</th>
+          <th>Op State</th>
+          <th>1TR Boot Policy (RecoveryOS)</th>
+          <th>Kexts &amp; RDMA Verbs</th>
+          <th>Fabric &amp; Access</th>
+          <th>Required Human / SSH Interventions</th>
+          <th>Actions</th>
+        </tr>
+      </thead>
+      <tbody id="fleetBody">
+        <tr><td colspan="8" style="text-align:center;padding:24px;color:var(--muted);">Running parallel SSH probe across 18 nodes...</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="bottom-grid">
+    <div class="box">
+      <h2>
+        <span>Batch Action Output &amp; WebAuthn Audit</span>
+        <span class="sub" id="authStatus"></span>
+      </h2>
+      <pre id="consoleOut">Ready. Register Touch ID (WebAuthn) for hardware-gated batch operations, or select nodes to open Screen Sharing (VNC) batches.</pre>
+    </div>
+    <div class="box">
+      <h2>
+        <span>RecoveryOS (1TR) Runbook (for NEEDS_1TR_PHYSICAL nodes)</span>
+        <button onclick="copyRunbook()">Copy 1TR Commands</button>
+      </h2>
+      <pre id="runbookPre"></pre>
+    </div>
+  </div>
+</main>
+
+<script>
+let STATE = null;
+let ACTIVE_FILTER = "ALL";
+let SELECTED = new Set();
+let AUTO_POLL_TIMER = null;
+
+if ("serviceWorker" in navigator) {
+  navigator.serviceWorker.register("/sw.js").catch(() => {});
+}
+
+function b64uToBytes(s) {
+  const pad = "=".repeat((4 - (s.length % 4)) % 4);
+  const bin = atob((s + pad).replace(/-/g, "+").replace(/_/g, "/"));
+  return Uint8Array.from(bin, c => c.charCodeAt(0));
+}
+function bytesToB64u(buf) {
+  const bytes = new Uint8Array(buf);
+  let s = "";
+  for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+  return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+}
+
+async function enrollWebAuthn() {
+  if (!window.PublicKeyCredential) {
+    alert("WebAuthn is unavailable in this browser context. Open via http://localhost:8790 in Safari or Chrome.");
+    return;
+  }
+  try {
+    const begin = await fetch("/api/webauthn/register/begin", { method: "POST", headers: {"Content-Type":"application/json"}, body: "{}" }).then(r => r.json());
+    const cred = await navigator.credentials.create({
+      publicKey: {
+        challenge: b64uToBytes(begin.challenge),
+        rp: begin.rp,
+        user: { id: b64uToBytes(begin.user.id), name: begin.user.name, displayName: begin.user.displayName },
+        pubKeyCredParams: [{ type: "public-key", alg: -7 }, { type: "public-key", alg: -257 }],
+        authenticatorSelection: { authenticatorAttachment: "platform", userVerification: "required" },
+        timeout: 60000,
+        excludeCredentials: (begin.excludeCredentials || []).map(c => ({ type: c.type, id: b64uToBytes(c.id) })),
+      }
+    });
+    const fin = await fetch("/api/webauthn/register/finish", {
+      method: "POST",
+      headers: {"Content-Type":"application/json"},
+      body: JSON.stringify({ challengeKey: begin.challengeKey, id: cred.id, label: "macOS Touch ID / Passkey" })
+    }).then(r => r.json());
+    if (!fin.ok) throw new Error(fin.error || "Registration failed");
+    logLine(`[WebAuthn] Enrolled macOS Touch ID / Passkey (${cred.id.slice(0,16)}...). All batch ops now require Touch ID.`);
+    await loadState(false);
+  } catch (err) {
+    logLine(`[WebAuthn] Enrollment error: ${err.message || err}`);
+  }
+}
+
+async function getWebAuthnAssertion() {
+  const begin = await fetch("/api/webauthn/assert/begin", { method: "POST", headers: {"Content-Type":"application/json"}, body: "{}" }).then(r => r.json());
+  if (!begin.ok) throw new Error(begin.error || "No WebAuthn key registered");
+  const asrt = await navigator.credentials.get({
+    publicKey: {
+      challenge: b64uToBytes(begin.challenge),
+      rpId: begin.rpId,
+      userVerification: "required",
+      timeout: 60000,
+      allowCredentials: begin.allowCredentials.map(c => ({ type: c.type, id: b64uToBytes(c.id) })),
+    }
+  });
+  return {
+    challengeKey: begin.challengeKey,
+    id: asrt.id,
+    clientDataJSON: bytesToB64u(asrt.response.clientDataJSON),
+    authenticatorData: bytesToB64u(asrt.response.authenticatorData),
+    signature: bytesToB64u(asrt.response.signature),
+  };
+}
+
+function logLine(text) {
+  const el = document.getElementById("consoleOut");
+  const ts = new Date().toLocaleTimeString();
+  el.textContent = `[${ts}] ${text}\n` + el.textContent;
+}
+
+async function loadState(refresh = false, singleNode = null) {
+  const btn = document.getElementById("refreshBtn");
+  btn.disabled = true;
+  btn.textContent = singleNode ? `Probing ${singleNode}...` : "Probing 18 nodes...";
+  try {
+    let url = "/api/state?refresh=" + (refresh ? "1" : "0");
+    if (singleNode) url += "&node=" + encodeURIComponent(singleNode);
+    const data = await fetch(url).then(r => r.json());
+    STATE = data;
+    renderAll();
+  } catch (err) {
+    logLine("Probe error: " + err);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Probe All 18 Nodes";
+  }
+}
+
+function renderAll() {
+  if (!STATE) return;
+  const ts = new Date(STATE.probed_at * 1000).toLocaleTimeString();
+  document.getElementById("metaLine").textContent =
+    `origin/main=${STATE.local_head || "?"} · ${STATE.nodes.length} nodes · probed ${ts} · RP=${STATE.rp_id}`;
+
+  const wBtn = document.getElementById("webauthnBtn");
+  if (STATE.webauthn_registered > 0) {
+    wBtn.className = "ok";
+    wBtn.textContent = `Touch ID Armed (${STATE.webauthn_registered} key)`;
+    document.getElementById("authStatus").textContent = "Hardware Gate: WebAuthn Touch ID (UP+UV)";
+  } else {
+    wBtn.className = "warn";
+    wBtn.textContent = "Register Touch ID (WebAuthn)";
+    document.getElementById("authStatus").textContent = "Hardware Gate: Typed confirmation (enroll Touch ID above)";
+  }
+
+  document.getElementById("runbookPre").textContent = (STATE.runbook_1tr || []).join("\n");
+
+  const c = STATE.counts || {};
+  const cards = [
+    ["ALL", "Total Fleet", STATE.nodes.length],
+    ["READY", "Ready", c.READY || 0],
+    ["NEEDS_VNC_ALLOW", "Needs VNC Allow", c.NEEDS_VNC_ALLOW || 0],
+    ["NEEDS_SSH_SYNC", "Needs SSH Sync", c.NEEDS_SSH_SYNC || 0],
+    ["NEEDS_1TR_PHYSICAL", "Needs 1TR (Rack)", c.NEEDS_1TR_PHYSICAL || 0],
+    ["OFFLINE", "Offline", c.OFFLINE || 0],
+  ];
+  document.getElementById("summaryRow").innerHTML = cards.map(([k, lbl, v]) => `
+    <div class="card c-${k} ${ACTIVE_FILTER === k ? "active" : ""}" onclick="setFilter('${k}')">
+      <div class="k">${lbl}</div>
+      <div class="v">${v}</div>
+    </div>
+  `).join("");
+
+  const visible = STATE.nodes.filter(n => ACTIVE_FILTER === "ALL" || n.state === ACTIVE_FILTER);
+  const tbody = document.getElementById("fleetBody");
+  tbody.innerHTML = visible.map(n => {
+    const p = n.probe || {};
+    const sel = SELECTED.has(n.id);
+    const chip = (ok, label, warn=false) => `<span class="chip ${ok ? 'ok' : (warn ? 'warn' : 'bad')}">${esc(label)}</span>`;
+    const dim = (label) => `<span class="chip dim">${esc(label)}</span>`;
+
+    let trHtml = `<span class="chip dim">offline</span>`;
+    let kextHtml = `<span class="chip dim">—</span>`;
+    let fabHtml = `<span class="chip dim">—</span>`;
+
+    if (n.reachable) {
+      trHtml = `<div class="chips">
+        ${chip(p.security_mode === "Permissive", p.security_mode || "?")}
+        ${chip(p.sip_kext_signing_off, p.sip_kext_signing_off ? "SIP-Kext:OFF" : "SIP-Kext:ON")}
+        ${chip(p.ctrr_disabled, p.ctrr_disabled ? "CTRR:OFF" : "CTRR:ON")}
+        ${chip(p.third_party_kexts, p.third_party_kexts ? "3pKext:ON" : "3pKext:OFF")}
+        ${chip((p.rdma_ctl||"").toLowerCase() === "enabled", "rdma:" + (p.rdma_ctl || "?"))}
+        ${dim("consent:" + (p.spctl_kext_consent || "?"))}
+      </div>`;
+
+      const ibv = p.ibv_devices || [];
+      const staged = p.kexts_staged || {};
+      const loaded = p.kexts_loaded || {};
+      const kChips = [];
+      if (ibv.length) kChips.push(chip(true, `verbs:${ibv.length} (${ibv.join(",")})`));
+      else if (n.pool === "m6") kChips.push(chip(false, "verbs:0", p.security_mode === "Permissive"));
+      for (const [bid, ver] of Object.entries(staged)) {
+        const short = bid.split(".").pop();
+        const lver = loaded[bid];
+        if (lver === ver) kChips.push(chip(true, `${short}:${ver}`));
+        else if (lver) kChips.push(chip(false, `${short}:${lver}->${ver}`, true));
+        else kChips.push(chip(false, `${short}:${ver}(staged)`, true));
+      }
+      if (!kChips.length) kChips.push(dim("stock BootKC"));
+      kextHtml = `<div class="chips">${kChips.join("")}</div>`;
+
+      const gitMatch = STATE.local_head && p.git_head === STATE.local_head;
+      fabHtml = `<div class="chips">
+        ${chip(p.vnc_listening, p.vnc_listening ? "VNC:5900" : "VNC:OFF")}
+        ${p.tb_ifaces_total ? chip(p.tb_ifaces_mtu9000 === p.tb_ifaces_total, `TB:${p.tb_ifaces_active}/${p.tb_ifaces_total} MTU9k:${p.tb_ifaces_mtu9000}`) : dim("TB:0")}
+        ${p.has_bridge0 ? chip(false, "bridge0:LOOP") : chip(true, "no-bridge0")}
+        ${p.git_head ? chip(gitMatch, "git:" + p.git_head + (p.git_dirty ? "*" : ""), !gitMatch) : dim("no-git")}
+        ${chip(p.venv_ok && p.no_numpy_pth, (p.venv_ok && p.no_numpy_pth) ? "venv+noNP" : "venv-miss", true)}
+        ${p.mesh_bridge_up ? chip(true, "bridge:UP") : dim("bridge:off")}
+      </div>`;
+    }
+
+    const ivs = n.interventions || [];
+    const ivHtml = ivs.length
+      ? `<ul class="checklist">${ivs.map(s => `<li>${esc(s)}</li>`).join("")}</ul>`
+      : `<ul class="checklist"><li class="none">All checks green</li></ul>`;
+
+    const vncBtn = n.vnc_url
+      ? `<button class="${n.state === 'NEEDS_VNC_ALLOW' ? 'warn' : ''}" onclick="openSingleVnc('${esc(n.id)}')">VNC</button>`
+      : "";
+
+    return `<tr class="${sel ? 'selected' : ''}">
+      <td><input type="checkbox" ${sel ? 'checked' : ''} onchange="toggleNode('${esc(n.id)}', this.checked)"></td>
+      <td>
+        <div><span class="node-id">${esc(n.id)}</span><span class="pool-tag">${esc(n.pool)}</span></div>
+        <div class="sub">${esc(p.model || "")} · ${esc(p.os_version || "")} (${esc(p.os_build || "")})</div>
+        <div class="sub">${esc(n.vnc_host || n.ssh)}</div>
+      </td>
+      <td><span class="badge b-${n.state}">${esc(n.state)}</span></td>
+      <td>${trHtml}</td>
+      <td>${kextHtml}</td>
+      <td>${fabHtml}</td>
+      <td>${ivHtml}</td>
+      <td style="white-space:nowrap;">
+        ${vncBtn}
+        <button onclick="loadState(false, '${esc(n.id)}')">Probe</button>
+      </td>
+    </tr>`;
+  }).join("");
+
+  document.getElementById("selCount").textContent = SELECTED.size;
+}
+
+function setFilter(f) { ACTIVE_FILTER = f; renderAll(); }
+function toggleNode(id, checked) { if (checked) SELECTED.add(id); else SELECTED.delete(id); renderAll(); }
+function clearSelection() { SELECTED.clear(); renderAll(); }
+function selectByState(st) {
+  SELECTED.clear();
+  (STATE?.nodes || []).filter(n => n.state === st).forEach(n => SELECTED.add(n.id));
+  renderAll();
+}
+function selectByPool(pool) {
+  SELECTED.clear();
+  (STATE?.nodes || []).filter(n => n.pool === pool).forEach(n => SELECTED.add(n.id));
+  renderAll();
+}
+function toggleSelectAll(checked) {
+  const vis = (STATE?.nodes || []).filter(n => ACTIVE_FILTER === "ALL" || n.state === ACTIVE_FILTER);
+  vis.forEach(n => { if (checked) SELECTED.add(n.id); else SELECTED.delete(n.id); });
+  renderAll();
+}
+
+async function openSingleVnc(id) {
+  const res = await fetch("/api/action", {
+    method: "POST", headers: {"Content-Type":"application/json"},
+    body: JSON.stringify({ action: "open_vnc", nodes: [id] })
+  }).then(r => r.json());
+  logLine(`[open_vnc] ${id}: ${res.results?.[0]?.out || res.error || "done"}`);
+}
+
+async function runBatchAction(action, capVnc = false) {
+  let nodes = Array.from(SELECTED);
+  if (!nodes.length) {
+    if (action === "open_vnc") {
+      nodes = (STATE?.nodes || []).filter(n => n.state === "NEEDS_VNC_ALLOW").map(n => n.id);
+    }
+    if (!nodes.length) {
+      alert("Select one or more nodes first.");
+      return;
+    }
+  }
+  if (capVnc && nodes.length > 4) {
+    nodes = nodes.slice(0, 4);
+    logLine(`[open_vnc] Capped batch to first 4 nodes (${nodes.join(", ")}) to avoid flooding desktop windows.`);
+  }
+
+  const payload = { action, nodes };
+  if (action !== "open_vnc") {
+    if ((STATE?.webauthn_registered || 0) > 0) {
+      try {
+        logLine(`[WebAuthn] Waiting for Touch ID confirmation for ${action} on [${nodes.join(", ")}]...`);
+        payload.assertion = await getWebAuthnAssertion();
+      } catch (err) {
+        logLine(`[WebAuthn] Cancelled/failed: ${err.message || err}`);
+        return;
+      }
+    } else {
+      const expected = `CONFIRM ${action.toUpperCase()}`;
+      const typed = prompt(`Touch ID not registered yet.\nType "${expected}" to run ${action} on ${nodes.length} node(s): ${nodes.join(", ")}`);
+      if (typed !== expected) return;
+      payload.typedConfirm = typed;
+    }
+  }
+
+  logLine(`[${action}] Executing on ${nodes.length} node(s): ${nodes.join(", ")}...`);
+  const res = await fetch("/api/action", {
+    method: "POST", headers: {"Content-Type":"application/json"},
+    body: JSON.stringify(payload)
+  }).then(r => r.json());
+
+  if (!res.ok) {
+    logLine(`[${action}] DENIED/ERROR: ${res.error}`);
+    return;
+  }
+  const summary = (res.results || []).map(r =>
+    `  ${r.id}: ${r.ok ? "OK" : "FAIL(rc=" + r.rc + ")"} (${r.ms}ms) ${(r.out || r.err || "").replace(/\s+/g, " ").slice(0, 140)}`
+  ).join("\n");
+  logLine(`[${action}] (${res.auth}) finished:\n${summary}`);
+  if (action !== "open_vnc") {
+    await loadState(true);
+  }
+}
+
+function toggleAutoPoll() {
+  const btn = document.getElementById("autoPollBtn");
+  if (AUTO_POLL_TIMER) {
+    clearInterval(AUTO_POLL_TIMER);
+    AUTO_POLL_TIMER = null;
+    btn.textContent = "Auto-Poll: OFF";
+    btn.className = "";
+  } else {
+    AUTO_POLL_TIMER = setInterval(() => loadState(true), 12000);
+    btn.textContent = "Auto-Poll: 12s ON";
+    btn.className = "ok";
+  }
+}
+
+function copyRunbook() {
+  navigator.clipboard.writeText((STATE?.runbook_1tr || []).join("\n"));
+  logLine("[1TR] Copied RecoveryOS command sheet to clipboard.");
+}
+
+loadState(true);
+</script>
+</body>
+</html>

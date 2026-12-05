@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "dashboard_name": "Mesh Fleet Ops — Human-in-the-Loop Control Plane",
+  "expected_branch": "main",
+  "expected_m6_kexts": [
+    "com.apple.iokit.IORDMAFamily",
+    "com.apple.driver.AppleThunderboltRDMA",
+    "li.zhaofeng.RDMAEnabler"
+  ],
+  "optional_el1_kext": "io.mesh.MeshUKProbe",
+  "nodes": [
+    { "id": "m6v1",  "pool": "m6",  "ssh": "m6v1",  "vnc_host": "100.88.144.104", "user": "v1",   "expected_model": "Mac18,5", "role": "tb4_compute" },
+    { "id": "m6v2",  "pool": "m6",  "ssh": "m6v2",  "vnc_host": "100.114.135.20", "user": "v2",   "expected_model": "Mac18,5", "role": "tb4_compute_en0" },
+    { "id": "m6v3",  "pool": "m6",  "ssh": "m6v3",  "vnc_host": "100.127.218.18", "user": "v3",   "expected_model": "Mac18,5", "role": "tb4_canary_en0" },
+    { "id": "m6v4",  "pool": "m6",  "ssh": "m6v4",  "vnc_host": "100.97.125.28",  "user": "v4",   "expected_model": "Mac18,5", "role": "tb4_compute_en0" },
+    { "id": "m6v5",  "pool": "m6",  "ssh": "m6v5",  "vnc_host": "100.110.45.111", "user": "v5",   "expected_model": "Mac18,5", "role": "tb4_canary_pair_en0" },
+    { "id": "m6v6",  "pool": "m6",  "ssh": "m6v6",  "vnc_host": "100.66.119.20",  "user": "v6",   "expected_model": "Mac18,5", "role": "tb4_compute_en0" },
+    { "id": "m6v7",  "pool": "m6",  "ssh": "m6v7",  "vnc_host": "100.79.83.109",  "user": "v7",   "expected_model": "Mac18,5", "role": "tb4_compute" },
+    { "id": "m6v8",  "pool": "m6",  "ssh": "m6v8",  "vnc_host": "100.92.228.48",  "user": "v8",   "expected_model": "Mac18,5", "role": "tb4_compute" },
+    { "id": "m6v9",  "pool": "m6",  "ssh": "m6v9",  "vnc_host": "100.98.56.77",   "user": "v9",   "expected_model": "Mac18,5", "role": "tb4_compute" },
+    { "id": "m6v10", "pool": "m6",  "ssh": "m6v10", "vnc_host": "100.93.167.118", "user": "v10",  "expected_model": "Mac18,5", "role": "tb4_compute" },
+    { "id": "m6v11", "pool": "m6",  "ssh": "m6v11", "vnc_host": "100.81.101.75",  "user": "v11",  "expected_model": "Mac18,5", "role": "tb4_compute" },
+    { "id": "m6v12", "pool": "m6",  "ssh": "m6v12", "vnc_host": "100.124.57.17",  "user": "v12",  "expected_model": "Mac18,5", "role": "tb4_compute" },
+    { "id": "studio-1", "pool": "tb5", "ssh": "mdots-Mac-Studio-ts",   "vnc_host": "wp6q97x9y3", "user": "mdot", "expected_model": "Mac17,15", "role": "tb5_m5_ultra" },
+    { "id": "studio-2", "pool": "tb5", "ssh": "mdots-Mac-Studio-2-ts", "vnc_host": "hhkwryf41q", "user": "mdot", "expected_model": "Mac17,15", "role": "tb5_m5_ultra" },
+    { "id": "studio-3", "pool": "tb5", "ssh": "mdots-Mac-Studio-3-ts", "vnc_host": "pw49rq6q0r", "user": "mdot", "expected_model": "Mac17,15", "role": "tb5_m5_ultra" },
+    { "id": "m5ult2",   "pool": "tb5", "ssh": "m5ult2-ts",             "vnc_host": "cj473v7fjv", "user": "mdot", "expected_model": "Mac17,15", "role": "tb5_m5_ultra" },
+    { "id": "m4-mini",  "pool": "tb5", "ssh": "Ms-Mac-mini-ts",        "vnc_host": "c9xkwjyxwp", "user": "mdot", "expected_model": "Mac16,11", "role": "tb5_m4_pro" },
+    { "id": "controller-mbp", "pool": "ctrl", "ssh": "local",          "vnc_host": "localhost",  "user": "mdot", "expected_model": "Mac17,6",  "role": "operator_controller" }
+  ]
+}
