@@ -59,6 +59,7 @@ from .basis_gauge_types import (
     parse_scan_gain_mode,
 )
 from .bisim_rewrites import canonicalize_graph_via_egraph
+from .codec_algebra import ATOM_ZERO, CodecExpr
 from .codec_registry import RAD_FWHT64_BASIS, DataDomain, StorageCodec
 from .contract_ir import (
     MixedTensorDomain,
@@ -68,6 +69,13 @@ from .contract_ir import (
     row_major_strides,
 )
 from .hardware_model import HwOperand, NodeArch
+from .magnitude_ir import (
+    CodedIR,
+    _decompose_codec_for_lowering,
+    _is_zero_codec_expr,
+    coded_ir_to_mesh_ir_graph,
+    require_coded_ir,
+)
 from .numerics_ir import (
     IRNode,
     IRValue,
@@ -146,58 +154,23 @@ from .wave_arena_ir import (
 # ============================================================================
 
 _CODOMAIN_BPE: dict[str, float] = {
-    "f32": 4.0,
-    "fp32": 4.0,
-    "i32": 4.0,
-    "u32": 4.0,
-    "i64": 8.0,
-    "bf16": 2.0,
-    "f16": 2.0,
-    "fp16": 2.0,
-    "mpp_f16": 2.0,
-    "i8": 1.0,
-    "int8": 1.0,
-    "mpp_i8": 1.0,
-    "had_int8": 1.0,
-    "fp8": 1.0,
-    "fp8_e4m3": 1.0,
-    "mxfp8": 1.0,
-    "had_fp8": 1.0,
-    "i6": 0.75,
-    "int6": 0.75,
-    "had_int6": 0.75,
-    "i4": 0.5,
-    "int4": 0.5,
-    "had_int4": 0.5,
-    "fp4": 0.5,
-    "nvfp4": 0.5,
-    "nvfp4_e2m1": 0.5,
+    "f32": 4.0, "fp32": 4.0, "i32": 4.0, "u32": 4.0, "i64": 8.0,
+    "bf16": 2.0, "f16": 2.0, "fp16": 2.0, "mpp_f16": 2.0,
+    "i8": 1.0, "int8": 1.0, "mpp_i8": 1.0, "had_int8": 1.0,
+    "fp8": 1.0, "fp8_e4m3": 1.0, "mxfp8": 1.0, "had_fp8": 1.0,
+    "i6": 0.75, "int6": 0.75, "had_int6": 0.75,
+    "i4": 0.5, "int4": 0.5, "had_int4": 0.5, "fp4": 0.5, "nvfp4": 0.5, "nvfp4_e2m1": 0.5,
+    "zero": 0.0, "null": 0.0, "null_support": 0.0, "atom_zero": 0.0,
 }
 
 _CODOMAIN_ATOM: dict[str, TensorAtom] = {
-    "f32": TensorAtom.FP32,
-    "fp32": TensorAtom.FP32,
-    "i32": TensorAtom.FP32,
-    "u32": TensorAtom.FP32,
-    "i64": TensorAtom.FP32,
-    "bf16": TensorAtom.BF16,
-    "f16": TensorAtom.BF16,
-    "fp16": TensorAtom.BF16,
-    "mpp_f16": TensorAtom.BF16,
-    "i8": TensorAtom.INT8_SYM,
-    "int8": TensorAtom.INT8_SYM,
-    "mpp_i8": TensorAtom.INT8_SYM,
-    "had_int8": TensorAtom.INT8_SYM,
-    "fp8": TensorAtom.FP8_E4M3,
-    "fp8_e4m3": TensorAtom.FP8_E4M3,
-    "mxfp8": TensorAtom.FP8_E4M3,
-    "had_fp8": TensorAtom.FP8_E4M3,
-    "i4": TensorAtom.INT4_SYM,
-    "int4": TensorAtom.INT4_SYM,
-    "had_int4": TensorAtom.INT4_SYM,
-    "fp4": TensorAtom.NVFP4_E2M1,
-    "nvfp4": TensorAtom.NVFP4_E2M1,
-    "nvfp4_e2m1": TensorAtom.NVFP4_E2M1,
+    "f32": TensorAtom.FP32, "fp32": TensorAtom.FP32, "i32": TensorAtom.FP32, "u32": TensorAtom.FP32, "i64": TensorAtom.FP32,
+    "bf16": TensorAtom.BF16, "f16": TensorAtom.BF16, "fp16": TensorAtom.BF16, "mpp_f16": TensorAtom.BF16,
+    "i8": TensorAtom.INT8_SYM, "int8": TensorAtom.INT8_SYM, "mpp_i8": TensorAtom.INT8_SYM, "had_int8": TensorAtom.INT8_SYM,
+    "fp8": TensorAtom.FP8_E4M3, "fp8_e4m3": TensorAtom.FP8_E4M3, "mxfp8": TensorAtom.FP8_E4M3, "had_fp8": TensorAtom.FP8_E4M3,
+    "i4": TensorAtom.INT4_SYM, "int4": TensorAtom.INT4_SYM, "had_int4": TensorAtom.INT4_SYM,
+    "fp4": TensorAtom.NVFP4_E2M1, "nvfp4": TensorAtom.NVFP4_E2M1, "nvfp4_e2m1": TensorAtom.NVFP4_E2M1,
+    "zero": TensorAtom.ZERO, "null": TensorAtom.ZERO, "null_support": TensorAtom.ZERO, "atom_zero": TensorAtom.ZERO,
 }
 
 
@@ -258,6 +231,23 @@ STD_I8_STATE = EdgeReprState(IDENTITY_BASIS_TYPE, UNIT_GAUGE_TYPE, "i8", "i8")
 HAD64_I8_STATE = EdgeReprState(FWHT64_BASIS_TYPE, UNIT_GAUGE_TYPE, "i8", "had_int8")
 STD_FP8_STATE = EdgeReprState(IDENTITY_BASIS_TYPE, UNIT_GAUGE_TYPE, "fp8", "mxfp8")
 HAD64_FP8_STATE = EdgeReprState(FWHT64_BASIS_TYPE, UNIT_GAUGE_TYPE, "fp8", "had_fp8")
+STD_ZERO_STATE = EdgeReprState(IDENTITY_BASIS_TYPE, UNIT_GAUGE_TYPE, "zero", "zero")
+
+
+def edge_repr_state_from_codec(
+    codec: CodecExpr,
+    *,
+    is_measure_zero: bool = False,
+) -> EdgeReprState:
+    """Derive a discrete ``EdgeReprState`` from a solved ``CodecExpr``."""
+    _, _, in_had, _, exec_cod, label, unfolded_diag = _decompose_codec_for_lowering(
+        codec, is_zero=is_measure_zero
+    )
+    if exec_cod == "zero":
+        return STD_ZERO_STATE
+    basis: BasisType = FWHT64_BASIS_TYPE if in_had else IDENTITY_BASIS_TYPE
+    gauge: GaugeType = DiagGauge("coded", positive=True) if unfolded_diag else UNIT_GAUGE_TYPE
+    return EdgeReprState(basis=basis, gauge=gauge, exec_codomain=exec_cod, codec_label=label)
 
 
 def default_candidate_states_for_node(node: NodeArch) -> tuple[EdgeReprState, ...]:
@@ -342,105 +332,46 @@ class GraphLoweringPlan:
 # 2. Algebraic Legality & Closed-Form Seam Transition Cost Model
 # ============================================================================
 
-_EPILOGUE_CAPABLE_OPS: frozenset[str] = frozenset(
-    {
-        "rms_norm",
-        "welford",
-        "layer_norm",
-        "swiglu",
-        "geglu",
-        "gate_up_act",
-        "dual_contract_act",
-        "linear",
-        "gemm",
-        "wcodec_linear",
-        "moe",
-        "attention",
-        "streaming_softmax",
-    }
-)
+_EPILOGUE_CAPABLE_OPS: frozenset[str] = frozenset({
+    "rms_norm", "welford", "layer_norm", "swiglu", "geglu", "gate_up_act",
+    "dual_contract_act", "linear", "gemm", "wcodec_linear", "moe", "attention",
+    "streaming_softmax",
+})
 
-_NONLINEAR_COORD_OPS: frozenset[str] = frozenset(
-    {
-        "swiglu",
-        "geglu",
-        "silu",
-        "gelu",
-        "relu",
-        "tanh",
-        "sigmoid",
-        "softcap",
-        "mul",
-        "elementwise_nonlin",
-    }
-)
+_NONLINEAR_COORD_OPS: frozenset[str] = frozenset({
+    "swiglu", "geglu", "silu", "gelu", "relu", "tanh", "sigmoid", "softcap",
+    "mul", "elementwise_nonlin",
+})
 
 _C2_SCAN_OPS: frozenset[str] = frozenset(
     {"c2_affine_scan", "affine_scan", "c2_diag", "c2_scalar"}
 )
 
-_POINTWISE_LIFT_OPS: frozenset[str] = frozenset(
-    {
-        "elementwise", "pointwise", "add", "c0_add", "residual_add",
-        "sub", "mul", "silu", "gelu", "relu", "scale", "add_scale",
-        "res_scale", "tanh", "sigmoid", "softcap", "copy", "cast",
-        "swiglu", "geglu",
-    }
-)
+_POINTWISE_LIFT_OPS: frozenset[str] = frozenset({
+    "elementwise", "pointwise", "add", "c0_add", "residual_add",
+    "sub", "mul", "silu", "gelu", "relu", "scale", "add_scale",
+    "res_scale", "tanh", "sigmoid", "softcap", "copy", "cast",
+    "swiglu", "geglu",
+})
 
-_AOT_PASSTHROUGH_OPS: frozenset[str] = frozenset(
-    {
-        "pack_domain",
-        "bias_add",
-        "embedding",
-        "gather_rows",
-        "transpose",
-        "concat",
-        "zero_f32",
-        "allreduce",
-        "crossing_sum_norm",
-        "head_norm_rope",
-        "linear_dx",
-        "linear_dw",
-        "draft_gather_gqa_fwd",
-        "lm_head_topk_ce_bwd",
-        "opt_adamw",
-        "opt_muon_ns",
-        "contract_aot",
-    }
-)
+_AOT_PASSTHROUGH_OPS: frozenset[str] = frozenset({
+    "pack_domain", "bias_add", "embedding", "gather_rows", "transpose",
+    "concat", "zero_f32", "allreduce", "crossing_sum_norm", "head_norm_rope",
+    "linear_dx", "linear_dw", "draft_gather_gqa_fwd", "lm_head_topk_ce_bwd",
+    "opt_adamw", "opt_muon_ns", "contract_aot",
+})
 
 _EW_SUB_TO_KIND: dict[int, str] = {
-    0: "add",
-    1: "mul",
-    2: "scale",
-    3: "add_scale",
-    4: "gelu",
-    5: "silu",
-    6: "relu",
-    7: "copy",
-    8: "elementwise_nonlin",
-    9: "res_scale",
-    10: "tanh",
-    11: "softcap",
-    12: "sigmoid",
-    13: "sub",
-    14: "elementwise_nonlin",
-    15: "elementwise_nonlin",
+    0: "add", 1: "mul", 2: "scale", 3: "add_scale", 4: "gelu", 5: "silu",
+    6: "relu", 7: "copy", 8: "elementwise_nonlin", 9: "res_scale", 10: "tanh",
+    11: "softcap", 12: "sigmoid", 13: "sub", 14: "elementwise_nonlin", 15: "elementwise_nonlin",
 }
 
-_HADAMARD_STORAGE_CODECS: frozenset[StorageCodec] = frozenset(
-    {
-        StorageCodec.HAD_INT4,
-        StorageCodec.SEL2_HAD_INT4,
-        StorageCodec.HAD_INT6,
-        StorageCodec.HAD_INT8,
-        StorageCodec.LUT4_16,
-        StorageCodec.BS46,
-        StorageCodec.INT4_RHT_ZP,
-        StorageCodec.SEL2_HAD_INT6,
-    }
-)
+_HADAMARD_STORAGE_CODECS: frozenset[StorageCodec] = frozenset({
+    StorageCodec.HAD_INT4, StorageCodec.SEL2_HAD_INT4, StorageCodec.HAD_INT6,
+    StorageCodec.HAD_INT8, StorageCodec.LUT4_16, StorageCodec.BS46,
+    StorageCodec.INT4_RHT_ZP, StorageCodec.SEL2_HAD_INT6,
+})
 
 
 def check_op_state_legality(
@@ -729,6 +660,7 @@ class _NodeSpec:
     w_is_i8: bool = False
     w_is_wcodec: bool = False
     w_is_f32: bool = False
+    w_is_zero: bool = False
     weight_codec: Any = None
     in_is_f32: bool = False
     out_is_f32: bool = False
@@ -927,8 +859,8 @@ def _inspect_weight_repr(
     ir_node: IRNode,
     values: Mapping[str, IRValue],
     ec_obj: TensorContract | None,
-) -> tuple[bool, bool, bool, bool, bool, Any]:
-    """Return ``(w_is_had, w_is_fp8, w_is_i8, w_is_wcodec, w_is_f32, weight_codec)``."""
+) -> tuple[bool, bool, bool, bool, bool, bool, Any]:
+    """Return ``(w_is_had, w_is_fp8, w_is_i8, w_is_wcodec, w_is_f32, w_is_zero, weight_codec)``."""
     w_val: IRValue | None = None
     if len(ir_node.inputs) > 1 and ir_node.inputs[1] is not None:
         w_val = values.get(ir_node.inputs[1])
@@ -948,6 +880,14 @@ def _inspect_weight_repr(
 
     w_basis = getattr(w_val, "basis", None) if w_val is not None else None
     w_sc = getattr(w_val, "storage_codec", None) if w_val is not None else None
+    w_ce = getattr(w_val, "codec_expr", None) if w_val is not None else None
+    w_is_zero = bool(
+        w_sc == StorageCodec.ZERO
+        or _is_zero_codec_expr(wc if isinstance(wc, CodecExpr) else None)
+        or _is_zero_codec_expr(w_ce if isinstance(w_ce, CodecExpr) else None)
+    )
+    if w_is_zero:
+        return False, False, False, True, False, True, (wc if wc is not None else ATOM_ZERO)
 
     w_is_had = bool(
         (w_val is not None and getattr(w_val, "in_hadamard_basis", False))
@@ -1010,7 +950,7 @@ def _inspect_weight_repr(
         and not w_is_i8
         and not w_is_wcodec
     )
-    return w_is_had, w_is_fp8, w_is_i8, w_is_wcodec, w_is_f32, wc
+    return w_is_had, w_is_fp8, w_is_i8, w_is_wcodec, w_is_f32, False, wc
 
 
 def _infer_scan_gain_mode(ir_node: IRNode, op_kind: str) -> ScanGainMode:
@@ -1201,10 +1141,10 @@ def _infer_node_spec(
         supports_ep = op_kind in _EPILOGUE_CAPABLE_OPS
 
     scalar_norm = bool(ir_node.attrs.get("scalar_norm_weight", False))
-    w_is_had, w_is_fp8, w_is_i8, w_is_wcodec, w_is_f32, weight_codec = (
+    w_is_had, w_is_fp8, w_is_i8, w_is_wcodec, w_is_f32, w_is_zero, weight_codec = (
         _inspect_weight_repr(ir_node, values, ec_obj)
         if op_kind in ("linear", "gemm", "wcodec_linear", "moe", "gate_up_act", "dual_contract_act")
-        else (False, False, False, False, False, None)
+        else (False, False, False, False, False, False, None)
     )
     in_is_f32 = bool(
         (first_in is not None and int(first_in.mg_dtype) == 2)
@@ -1248,6 +1188,7 @@ def _infer_node_spec(
         w_is_i8=w_is_i8,
         w_is_wcodec=w_is_wcodec,
         w_is_f32=w_is_f32,
+        w_is_zero=w_is_zero,
         weight_codec=weight_codec,
         in_is_f32=in_is_f32,
         out_is_f32=out_is_f32,
@@ -1639,9 +1580,12 @@ def _node_legal_input_states(
     cand_tuple: tuple[EdgeReprState, ...],
     *,
     enforce_weight_basis: bool = True,
+    pinned_in: EdgeReprState | None = None,
 ) -> list[EdgeReprState]:
     """Compute Phase-1 + weight-basis/dtype sound legal input states for ``spec``."""
     pool: list[EdgeReprState] = list(cand_tuple)
+    if pinned_in is not None and pinned_in != STD_ZERO_STATE and pinned_in not in pool:
+        pool.append(pinned_in)
     if (spec.in_is_f32 or spec.w_is_f32) and STD_F32_STATE not in pool:
         pool.append(STD_F32_STATE)
     if spec.w_is_i8 and not spec.w_is_had and STD_I8_STATE not in pool:
@@ -1672,9 +1616,17 @@ def _node_legal_input_states(
         )
 
     if not enforce_weight_basis:
-        return legal_in
+        return [pinned_in] if (pinned_in is not None and pinned_in in legal_in) else legal_in
 
     kind = spec.op_kind
+    if spec.w_is_zero:
+        return [pinned_in] if (pinned_in is not None and pinned_in in legal_in) else legal_in
+    if (
+        pinned_in is not None
+        and pinned_in in legal_in
+        and (not spec.w_is_had or pinned_in.is_fwht64)
+    ):
+        return [pinned_in]
     if spec.is_aot_passthrough:
         preferred = STD_F32_STATE if spec.in_is_f32 else STD_BF16_STATE
         if preferred in legal_in:
@@ -1775,10 +1727,13 @@ def _feasible_output_states(
     candidates: tuple[EdgeReprState, ...],
     *,
     enforce_weight_basis: bool = True,
+    pinned_out: EdgeReprState | None = None,
 ) -> tuple[EdgeReprState, ...]:
     """Return feasible output states producible by ``spec`` given ``in_state``."""
     if spec.op_kind == "transfer":
         return (in_state,)
+    if pinned_out is not None and pinned_out != STD_ZERO_STATE and not spec.is_aot_passthrough:
+        return (pinned_out,)
     if spec.is_aot_passthrough:
         return (STD_F32_STATE,) if spec.out_is_f32 else (STD_BF16_STATE,)
     if spec.op_kind in _C2_SCAN_OPS:
@@ -1899,6 +1854,11 @@ def _extract_dataflow_dag(
 
 def _infer_external_value_state(val: IRValue) -> EdgeReprState:
     """Infer the ``EdgeReprState`` of an external graph-input ``IRValue``."""
+    ce = getattr(val, "codec_expr", None)
+    if val.storage_codec == StorageCodec.ZERO or _is_zero_codec_expr(ce if isinstance(ce, CodecExpr) else None):
+        return STD_ZERO_STATE
+    if isinstance(ce, CodecExpr):
+        return edge_repr_state_from_codec(ce)
     basis: BasisType = FWHT64_BASIS_TYPE if (val.in_hadamard_basis or val.basis.is_hadamard) else IDENTITY_BASIS_TYPE
     sc = val.storage_codec
     if sc == StorageCodec.HAD_INT8:
@@ -1936,6 +1896,7 @@ def solve_graph_lowering_plan(
     candidate_states: Sequence[EdgeReprState] | None = None,
     enforce_weight_basis: bool = True,
     output_names: Sequence[str] | None = None,
+    pinned_edge_states: Mapping[str, EdgeReprState] | None = None,
 ) -> GraphLoweringPlan:
     """Solve exact graph-level ``(Basis, Gauge, Codec)`` seam DP over ``ir_graph``.
 
@@ -1970,6 +1931,10 @@ def solve_graph_lowering_plan(
         cand_tuple = (*cand_tuple, STD_F32_STATE)
     if not cand_tuple:
         cand_tuple = (STD_BF16_STATE,)
+    if pinned_edge_states:
+        extra = tuple(s for s in pinned_edge_states.values() if s != STD_ZERO_STATE and s not in cand_tuple)
+        if extra:
+            cand_tuple = (*cand_tuple, *extra)
 
     specs: list[_NodeSpec] = [
         _infer_node_spec(i, nd, ir_graph.values) for i, nd in enumerate(ir_graph.nodes)
@@ -1998,10 +1963,17 @@ def solve_graph_lowering_plan(
 
     for u in topo_order:
         sp = specs[u]
+        ir_nd_u = ir_graph.nodes[u]
+        p_in: EdgeReprState | None = None
+        p_out: EdgeReprState | None = None
+        if pinned_edge_states:
+            p_in = next((pinned_edge_states[nm] for nm in ir_nd_u.inputs if nm is not None and nm in pinned_edge_states and not _is_weight_value(ir_graph.values.get(nm))), None)
+            p_out = next((pinned_edge_states[nm] for nm in ir_nd_u.outputs if nm is not None and nm in pinned_edge_states), None)
         legal_in = _node_legal_input_states(
             sp,
             cand_tuple,
             enforce_weight_basis=enforce_weight_basis,
+            pinned_in=p_in,
         )
 
         opts: list[tuple[OpNodeLoweringChoice, float]] = []
@@ -2011,6 +1983,7 @@ def solve_graph_lowering_plan(
                 s_in,
                 cand_tuple,
                 enforce_weight_basis=enforce_weight_basis,
+                pinned_out=p_out,
             ):
                 opts.append(_evaluate_node_choice(sp, s_in, s_out, node, plan_cache))
         node_options[u] = opts
@@ -2342,6 +2315,7 @@ _QUANT_FP4_KEYS: frozenset[str] = frozenset({"fp4", "nvfp4", "nvfp4_e2m1", "i4",
 _QUANT_I6_KEYS: frozenset[str] = frozenset({"i6", "int6", "had_int6"})
 _BF16_KEYS: frozenset[str] = frozenset({"bf16", "f16", "fp16", "mpp_f16", "had_bf16"})
 _F32_KEYS: frozenset[str] = frozenset({"f32", "fp32"})
+_ZERO_KEYS: frozenset[str] = frozenset({"zero", "null", "null_support", "atom_zero"})
 
 
 def _align_up_256(nbytes: int) -> int:
@@ -2370,9 +2344,9 @@ def _compute_edge_nbytes(num_elems: int, state: EdgeReprState) -> int:
       - ``f32``: 4 B/elem.
     """
     n = max(0, int(num_elems))
-    if n == 0:
-        return 0
     key = _codomain_key(state)
+    if n == 0 or key in _ZERO_KEYS or state.bytes_per_elem <= 0.0:
+        return 0
     if key in _F32_KEYS:
         return n * 4
     if key in _BF16_KEYS:
@@ -2570,6 +2544,7 @@ class SolvedTileGraph:
     buffer_lifetimes: tuple[BufferLifetime, ...] = ()
     persistent_state_ports: tuple[PersistentStatePort, ...] = ()
     egraph_report: Any = None
+    extensive_digest: str | None = None
 
     def to_page_table_entry(
         self,
@@ -2608,6 +2583,7 @@ class SolvedTileGraph:
                 if self.egraph_report is not None
                 else None
             ),
+            "extensive_digest": self.extensive_digest,
             "fused_seam_count": int(self.fused_seam_count),
             "materialized_seam_count": int(self.materialized_seam_count),
             "eliminated_seam_bytes": int(self.eliminated_seam_bytes),
@@ -2745,7 +2721,7 @@ def _infer_solved_op_scratch_specs(
 
 
 def compile_to_solved_tile_graph(
-    ir_graph: MeshIRGraph,
+    ir_graph: MeshIRGraph | CodedIR,
     node: NodeArch,
     *,
     candidate_states: Sequence[EdgeReprState] | None = None,
@@ -2756,19 +2732,31 @@ def compile_to_solved_tile_graph(
     run_egraph: bool = True,
     state_pairs: Sequence[tuple[str, str]] = (),
     persistent_ports: Sequence[PersistentStatePort] = (),
+    pinned_edge_states: Mapping[str, EdgeReprState] | None = None,
+    extensive_digest: str | None = None,
 ) -> SolvedTileGraph:
-    """Compile a ``MeshIRGraph`` into a seam-rewritten, arena-allocated ``SolvedTileGraph``.
+    """Compile a ``MeshIRGraph`` or sealed ``CodedIR`` into a ``SolvedTileGraph``."""
+    if not isinstance(ir_graph, MeshIRGraph):
+        cir = require_coded_ir(ir_graph)
+        return compile_coded_ir_to_solved_tile_graph(
+            cir,
+            node,
+            candidate_states=candidate_states,
+            input_names=input_names,
+            output_names=output_names,
+            memory_budget_bytes=memory_budget_bytes,
+            enforce_weight_basis=enforce_weight_basis,
+            run_egraph=run_egraph,
+            state_pairs=state_pairs,
+            persistent_ports=persistent_ports,
+        )
 
-    Executes 5 deterministic passes:
-      0. Optional E-Graph algebraic canonicalization via ``canonicalize_graph_via_egraph``.
-      1. Exact ``(Basis, Gauge, Codec)`` frontier DP via ``solve_graph_lowering_plan``.
-      2. Explicit seam rewriting: attaches ``fused_epilogue_ops`` on fused producers
-         (shrinking edge byte footprints) and inserts explicit ``repr_convert`` ops
-         on non-fused/fan-out/external mismatches, rewiring consumer ``in_edges``.
-      3. Exact liveness + intra-op scratch analysis & ``WaveArenaIR`` static offset
-         allocation via ``pass_allocate_wave_arena_slots``.
-      4. Fail-closed verification of state-matching and non-overlapping arena offsets.
-    """
+    eff_digest = extensive_digest
+    if eff_digest is None:
+        raw_d = ir_graph.metadata.get("extensive_digest")
+        if isinstance(raw_d, str):
+            eff_digest = raw_d
+
     egraph_report: Any = None
     if run_egraph and ir_graph.nodes:
         egraph_report = canonicalize_graph_via_egraph(ir_graph)
@@ -2780,6 +2768,7 @@ def compile_to_solved_tile_graph(
         candidate_states=candidate_states,
         enforce_weight_basis=enforce_weight_basis,
         output_names=output_names,
+        pinned_edge_states=pinned_edge_states,
     )
 
     if not ir_graph.nodes:
@@ -2811,6 +2800,7 @@ def compile_to_solved_tile_graph(
             eliminated_seam_us=0.0,
             persistent_state_ports=tuple(empty_ports),
             egraph_report=egraph_report,
+            extensive_digest=eff_digest,
         )
 
     specs: list[_NodeSpec] = [
@@ -3196,7 +3186,21 @@ def compile_to_solved_tile_graph(
         st = edge_state[name]
         nel = edge_elems.get(name, 0)
         val = ir_graph.values.get(name)
-        if name in weight_set and val is not None and val.nbytes > 0:
+        val_ce = getattr(val, "codec_expr", None) if val is not None else None
+        is_zero_edge = (
+            _codomain_key(st) in _ZERO_KEYS
+            or st.bytes_per_elem <= 0.0
+            or (
+                val is not None
+                and (
+                    val.storage_codec == StorageCodec.ZERO
+                    or _is_zero_codec_expr(val_ce if isinstance(val_ce, CodecExpr) else None)
+                )
+            )
+        )
+        if is_zero_edge:
+            nbytes = 0
+        elif name in weight_set and val is not None and val.nbytes > 0:
             # Preserve exact weight-only codec storage size when explicit wcodec
             if (
                 "wcodec_linear" in weight_consumer_kinds.get(name, set())
@@ -3379,28 +3383,67 @@ def compile_to_solved_tile_graph(
         buffer_lifetimes=all_lifetimes,
         persistent_state_ports=tuple(resolved_ports),
         egraph_report=egraph_report,
+        extensive_digest=eff_digest,
+    )
+
+
+def compile_coded_ir_to_solved_tile_graph(
+    coded_ir: CodedIR,
+    node_arch: NodeArch,
+    *,
+    candidate_states: Sequence[EdgeReprState] | None = None,
+    input_names: Sequence[str] | None = None,
+    output_names: Sequence[str] | None = None,
+    memory_budget_bytes: int | None = None,
+    enforce_weight_basis: bool = True,
+    run_egraph: bool = True,
+    state_pairs: Sequence[tuple[str, str]] = (),
+    persistent_ports: Sequence[PersistentStatePort] = (),
+) -> SolvedTileGraph:
+    """Strictly sealed ``CodedIR -> SolvedTileGraph`` lowering boundary.
+
+    Verifies ``require_coded_ir(coded_ir)``, propagates solved ``CodecExpr`` edge states
+    and ``ATOM_ZERO`` zero-byte elision into ``graph_lowering_dp``, and seals
+    ``coded_ir.alg_ir.structural_hash()`` onto ``SolvedTileGraph.extensive_digest``.
+    """
+    cir = require_coded_ir(coded_ir)
+    mesh_graph = coded_ir_to_mesh_ir_graph(cir)
+    pinned: dict[str, EdgeReprState] = {
+        eid: edge_repr_state_from_codec(rep.codec, is_measure_zero=rep.is_measure_zero)
+        for eid, rep in cir.representations.items()
+    }
+    base_cands: tuple[EdgeReprState, ...] = (
+        tuple(dict.fromkeys(candidate_states))
+        if candidate_states is not None
+        else default_candidate_states_for_node(node_arch)
+    )
+    extra_cands = tuple(
+        s for s in dict.fromkeys(pinned.values()) if s != STD_ZERO_STATE and s not in base_cands
+    )
+    eff_cands = (*base_cands, *extra_cands)
+    return compile_to_solved_tile_graph(
+        mesh_graph,
+        node_arch,
+        candidate_states=eff_cands,
+        input_names=input_names,
+        output_names=output_names,
+        memory_budget_bytes=memory_budget_bytes,
+        enforce_weight_basis=enforce_weight_basis,
+        run_egraph=run_egraph,
+        state_pairs=state_pairs,
+        persistent_ports=persistent_ports,
+        pinned_edge_states=pinned,
+        extensive_digest=cir.alg_ir.structural_hash(),
     )
 
 
 __all__ = [
-    "EdgeReprState",
-    "GraphLoweringPlan",
-    "HAD64_BF16_STATE",
-    "HAD64_FP8_STATE",
-    "HAD64_I8_STATE",
-    "OpNodeLoweringChoice",
-    "STD_BF16_STATE",
-    "STD_F32_STATE",
-    "STD_FP8_STATE",
-    "STD_I32_STATE",
-    "STD_I8_STATE",
-    "SeamTransition",
-    "SolvedTileEdge",
-    "SolvedTileGraph",
-    "SolvedTileOp",
-    "check_op_state_legality",
-    "compile_to_solved_tile_graph",
-    "default_candidate_states_for_node",
-    "estimate_seam_transition_us",
+    "EdgeReprState", "GraphLoweringPlan", "HAD64_BF16_STATE", "HAD64_FP8_STATE",
+    "HAD64_I8_STATE", "OpNodeLoweringChoice", "STD_BF16_STATE", "STD_F32_STATE",
+    "STD_FP8_STATE", "STD_I32_STATE", "STD_I8_STATE", "STD_ZERO_STATE",
+    "SeamTransition", "SolvedTileEdge", "SolvedTileGraph", "SolvedTileOp",
+    "check_op_state_legality", "compile_coded_ir_to_solved_tile_graph",
+    "compile_to_solved_tile_graph", "default_candidate_states_for_node",
+    "edge_repr_state_from_codec", "estimate_seam_transition_us",
     "solve_graph_lowering_plan",
 ]

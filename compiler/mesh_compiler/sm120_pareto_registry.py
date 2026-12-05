@@ -685,7 +685,7 @@ def compile_dispatch_table(
     return out
 
 
-class DataDomain(str, Enum):
+class ParetoDataDomain(str, Enum):
     """Algebraic basis of a tensor entering a decompression prologue."""
 
     RAW_BF16 = "raw_bf16"
@@ -695,6 +695,10 @@ class DataDomain(str, Enum):
     HAD64_INT6_PK = "had64_int6_pk"
     HAD64_INT4_PK = "had64_int4_pk"
     FP32_ROUTER_SUBSPACE = "fp32_router_subspace"
+
+
+# Backward-compatible module-level alias (canonical ``class DataDomain`` lives in ``codec_registry.py``).
+DataDomain = ParetoDataDomain
 
 
 @dataclass(frozen=True)
@@ -886,6 +890,7 @@ __all__ = [
     "FunctionDispatchDecision",
     "KernelScope",
     "KernelSpec",
+    "ParetoDataDomain",
     "compile_dispatch_table",
     "effective_function_time_us",
     "prune_dominated",

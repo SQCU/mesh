@@ -49,6 +49,11 @@ from .codec import (
     build_wire_codec_table,
     select_codec_route,
 )
+from .codec_algebra import (
+    ATOM_INT6, ATOM_INT8, ATOM_WIRE_BF16, CodecDescriptor, CodecExpr, OrthoWrap,
+    infer_wire_codec_expr, lower_expr_to_descriptor, project_wire_codec_expr, resolve_wire_codec_fields,
+)
+from .codec_registry import RAD_FWHT64_BASIS
 from .hardware_model import (
     CrossingLinkSummary,
     CrossingSpec,
@@ -113,25 +118,61 @@ class AliasSlice:
 # ---------------------------------------------------------------------------
 
 
+def _wire_red_op(name: str, basis: str) -> int:
+    return (RED_SUM_HAD_I8 if name in ("had8", "had8_gather", "had_int8") else (RED_SUM_HAD_I6 if name in ("had6_pk", "had_int6_pk") else RED_SUM_F32)) if basis == "fwht64" else RED_SUM_F32
+
+
 @dataclass(frozen=True)
 class WireCodecSpec:
-    """Typed network wire codec (replaces naive _bf16 collective boundaries)."""
+    """Typed network wire codec projected from ``codec_algebra.CodecExpr``."""
 
-    name: str          # "had6_pk" | "had8_gather"
-    red_op: int        # algebra.RED_SUM_HAD_I6 | RED_SUM_HAD_I8 | RED_ONLINE_SOFTMAX_F32
-    bits_per_elem: float
-    basis: str = "fwht64"
+    name: str
+    red_op: int = -1
+    bits_per_elem: float = -1.0
+    basis: str = ""
+    codec_expr: CodecExpr | None = None
+
+    def __post_init__(self) -> None:
+        had_expr = self.codec_expr is not None
+        d_name, eff_basis, eff_bpe, expr = resolve_wire_codec_fields(self.name, self.bits_per_elem, self.basis, self.codec_expr)
+        eff_red = self.red_op if self.red_op >= 0 else (_wire_red_op(d_name, eff_basis) if had_expr else RED_SUM_F32)
+        for k, v in (("red_op", eff_red), ("bits_per_elem", eff_bpe), ("basis", eff_basis), ("codec_expr", expr)):
+            object.__setattr__(self, k, v)
+
+    @classmethod
+    def from_codec_expr(cls, expr: CodecExpr, *, name: str | None = None, red_op: int | None = None, bits_per_elem: float | None = None) -> WireCodecSpec:
+        d_name, d_basis, d_bpe, _ = project_wire_codec_expr(expr)
+        return cls(
+            name=name if name is not None else d_name,
+            red_op=int(red_op) if red_op is not None else _wire_red_op(d_name, d_basis),
+            bits_per_elem=float(bits_per_elem) if bits_per_elem is not None else d_bpe,
+            basis=d_basis, codec_expr=expr,
+        )
+
+    def to_codec_expr(self) -> CodecExpr:
+        return self.codec_expr if self.codec_expr is not None else infer_wire_codec_expr(self.name, self.bits_per_elem, self.basis)
 
     @property
-    def bytes_per_elem(self) -> float:
-        return self.bits_per_elem / 8.0
+    def bytes_per_elem(self) -> float: return self.bits_per_elem / 8.0
+    @property
+    def is_orthogonal(self) -> bool: return self.basis not in ("", "id", "identity")
+    @property
+    def is_zero_elided(self) -> bool: return self.bits_per_elem <= 0.0
+    @property
+    def block_elems(self) -> int: return 1 if self.name.strip().lower() == "raw_u8" else project_wire_codec_expr(self.to_codec_expr())[3]
+    @property
+    def block_bytes(self) -> int: return 0 if self.is_zero_elided else int(math.ceil(self.block_elems * self.bytes_per_elem))
+    @property
+    def codec_descriptor(self) -> CodecDescriptor | None: return lower_expr_to_descriptor(self.to_codec_expr())
+    def wire_row_bytes(self, row_elems: int) -> int:
+        return 0 if (self.is_zero_elided or row_elems <= 0) else int(math.ceil(int(row_elems) * self.bytes_per_elem))
 
 
-WIRE_CODEC_RAW_U8 = WireCodecSpec("raw_u8", RED_SUM_F32, 8.0, "id")
-WIRE_CODEC_BF16 = WireCodecSpec("bf16", RED_SUM_F32, 16.0, "id")
-WIRE_CODEC_HAD8 = WireCodecSpec("had8", RED_SUM_HAD_I8, 8.5, "fwht64")
-WIRE_CODEC_HAD6_PK = WireCodecSpec("had6_pk", RED_SUM_HAD_I6, 6.5, "fwht64")
-WIRE_CODEC_HAD8_GATHER = WireCodecSpec("had8_gather", RED_SUM_HAD_I8, 8.5, "fwht64")
+WIRE_CODEC_RAW_U8 = WireCodecSpec.from_codec_expr(ATOM_INT8, name="raw_u8", red_op=RED_SUM_F32, bits_per_elem=8.0)
+WIRE_CODEC_BF16 = WireCodecSpec.from_codec_expr(ATOM_WIRE_BF16, name="bf16")
+WIRE_CODEC_HAD8 = WireCodecSpec.from_codec_expr(OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT8), name="had8", bits_per_elem=8.5)
+WIRE_CODEC_HAD6_PK = WireCodecSpec.from_codec_expr(OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT6), name="had6_pk", bits_per_elem=6.5)
+WIRE_CODEC_HAD8_GATHER = WireCodecSpec.from_codec_expr(OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT8), name="had8_gather", bits_per_elem=8.5)
 
 
 # ---------------------------------------------------------------------------

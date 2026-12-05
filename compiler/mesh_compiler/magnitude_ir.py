@@ -23,16 +23,35 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import hashlib
 import math
-from typing import Any, Generic, Mapping, Sequence, TypeVar
+from typing import TYPE_CHECKING, Any, Generic, Mapping, Sequence, TypeVar
 
 from .algebra import MonoidKind, PureMonoid, PURE_MONOIDS
 from .codec_algebra import (
     ATOM_ZERO,
+    AtomKind,
+    BlockSplitSum,
+    CodecAtom,
     CodecExpr,
+    KVCacheCodec,
+    ResidualCode,
+    SparseOutlierSplit,
+    StreamLutCode,
+    SubspaceSplitSum,
     TensorMoments,
+    WireCodecExpr,
     effective_bpe,
 )
-from .codec_registry import DataDomain, ExecCodomain
+from .codec_registry import (
+    IDENTITY_BASIS,
+    RAD_FWHT64_BASIS,
+    DataDomain,
+    ExecCodomain,
+    OrthoBasis,
+    StorageCodec,
+)
+
+if TYPE_CHECKING:
+    from .numerics_ir import MeshIRGraph
 
 
 R = TypeVar("R")
@@ -362,6 +381,385 @@ def require_coded_ir(obj: Any) -> CodedIR:
     return obj
 
 
+def _is_zero_codec_expr(codec: CodecExpr | None, *, is_zero_flag: bool = False) -> bool:
+    """Return True iff ``codec`` is ``ATOM_ZERO`` / NullSupport or marked measure-zero."""
+    if is_zero_flag or codec == ATOM_ZERO:
+        return True
+    if codec is None:
+        return False
+    inner = codec.payload if isinstance(codec, WireCodecExpr) else codec
+    unw = inner.unwrap_transforms()
+    return unw.core == ATOM_ZERO or (
+        isinstance(unw.core, CodecAtom) and unw.core.kind == AtomKind.ZERO
+    )
+
+
+def _decompose_codec_for_lowering(
+    codec: CodecExpr,
+    *,
+    is_zero: bool = False,
+) -> tuple[StorageCodec, OrthoBasis, bool, int, str, str, bool]:
+    """Extract ``(storage_codec, basis, in_had, mg_dtype, exec_cod, label, unfolded_diag)``."""
+    if _is_zero_codec_expr(codec, is_zero_flag=is_zero):
+        return (StorageCodec.ZERO, IDENTITY_BASIS, False, 0, "zero", "zero", False)
+
+    inner: CodecExpr = codec.payload if isinstance(codec, WireCodecExpr) else codec
+    unw = inner.unwrap_transforms()
+    bases: list[OrthoBasis] = list(unw.ortho_bases)
+    unfolded_diag = any(not g.folded_into_norm for g in unw.gauges)
+    core: CodecExpr = unw.core
+
+    # Inspect one-level structural composites via canonical unwrap_transforms().
+    sub_expr: CodecExpr | None = None
+    if isinstance(core, SparseOutlierSplit):
+        sub_expr = core.bulk
+    elif isinstance(core, BlockSplitSum) and core.strata:
+        for st in core.strata:
+            st_unw = st.codec.unwrap_transforms()
+            bases.extend(st_unw.ortho_bases)
+        sub_expr = core.strata[0].codec
+    elif isinstance(core, SubspaceSplitSum):
+        sub_expr = core.comp
+    elif isinstance(core, ResidualCode):
+        sub_expr = core.base
+    elif isinstance(core, KVCacheCodec):
+        sub_expr = core.hot_codec
+
+    if sub_expr is not None:
+        sub_unw = sub_expr.unwrap_transforms()
+        bases.extend(sub_unw.ortho_bases)
+        unfolded_diag = unfolded_diag or any(not g.folded_into_norm for g in sub_unw.gauges)
+        core = sub_unw.core
+        if isinstance(core, SparseOutlierSplit):
+            core = core.bulk.unwrap_transforms().core
+
+    had_basis = next((b for b in bases if b == RAD_FWHT64_BASIS or b.is_hadamard), None)
+    in_had = had_basis is not None
+    basis_obj = had_basis if had_basis is not None else IDENTITY_BASIS
+
+    if isinstance(core, CodecAtom):
+        ak = core.kind
+        if ak == AtomKind.ZERO:
+            return (StorageCodec.ZERO, IDENTITY_BASIS, False, 0, "zero", "zero", False)
+        if ak == AtomKind.FP32:
+            return (StorageCodec.BF16, basis_obj, in_had, 2, "f32", "f32", unfolded_diag)
+        if ak == AtomKind.BF16:
+            return (
+                StorageCodec.BF16,
+                basis_obj,
+                in_had,
+                0,
+                "bf16",
+                "had_bf16" if in_had else "bf16",
+                unfolded_diag,
+            )
+        if ak == AtomKind.FP8_E4M3:
+            return (
+                StorageCodec.MXFP8,
+                basis_obj,
+                in_had,
+                0,
+                "fp8",
+                "had_fp8" if in_had else "mxfp8",
+                unfolded_diag,
+            )
+        if ak == AtomKind.FP4_E2M1:
+            return (
+                StorageCodec.NVFP4,
+                basis_obj,
+                in_had,
+                0,
+                "fp4",
+                "nvfp4",
+                unfolded_diag,
+            )
+        if ak == AtomKind.INT6:
+            return (
+                StorageCodec.HAD_INT6,
+                basis_obj,
+                in_had,
+                0,
+                "i6",
+                "had_int6" if in_had else "i6",
+                unfolded_diag,
+            )
+        if ak in (AtomKind.INT4, AtomKind.LUT4_16, AtomKind.RVQ_27B):
+            sc = StorageCodec.LUT4_16 if ak == AtomKind.LUT4_16 else StorageCodec.HAD_INT4
+            return (
+                sc,
+                basis_obj,
+                in_had,
+                0,
+                "i4",
+                "had_int4" if in_had else "i4",
+                unfolded_diag,
+            )
+        return (
+            StorageCodec.HAD_INT8 if in_had else StorageCodec.STREAM_LUT_I8,
+            basis_obj,
+            in_had,
+            0,
+            "i8",
+            "had_int8" if in_had else "i8",
+            unfolded_diag,
+        )
+
+    if isinstance(core, StreamLutCode):
+        is_i8 = core.codebook_codomain == "int8" or core.exec_codomain == ExecCodomain.MPP_I8
+        if is_i8:
+            return (
+                StorageCodec.HAD_INT8 if in_had else StorageCodec.STREAM_LUT_I8,
+                basis_obj,
+                in_had,
+                0,
+                "i8",
+                "had_int8" if in_had else "i8",
+                unfolded_diag,
+            )
+        return (
+            StorageCodec.BF16,
+            basis_obj,
+            in_had,
+            0,
+            "bf16",
+            "had_bf16" if in_had else "bf16",
+            unfolded_diag,
+        )
+
+    return (
+        StorageCodec.HAD_INT8 if in_had else StorageCodec.BF16,
+        basis_obj,
+        in_had,
+        0,
+        "i8" if in_had else "bf16",
+        "had_int8" if in_had else "bf16",
+        unfolded_diag,
+    )
+
+
+def coded_ir_to_mesh_ir_graph(coded_ir: CodedIR) -> MeshIRGraph:
+    """Lower a sealed ``CodedIR`` into a ``MeshIRGraph`` preserving codecs & digest."""
+    from .basis_gauge_types import MonoidKind as BgMonoidKind
+    from .numerics_ir import (
+        IRNode,
+        IRValue,
+        MG_BUF_ARENA,
+        MG_BUF_WEIGHT,
+        MG_OP_ALLREDUCE,
+        MG_OP_ELEMENTWISE,
+        MG_OP_PAGED_MIXED_ATTENTION,
+        MG_OP_RECURRENT_CARRY_STEP,
+        MG_OP_RMS_NORM,
+        MG_OP_VOCAB_ARGMAX,
+        MG_OP_WCODEC_LINEAR,
+        MeshIRGraph,
+    )
+
+    cir = require_coded_ir(coded_ir)
+    alg = cir.alg_ir
+    digest = alg.structural_hash()
+
+    # Collect geometry & domain for every referenced value (including node outputs).
+    inferred_shapes: dict[str, tuple[int, ...]] = {
+        vid: tuple(int(d) for d in mv.shape) for vid, mv in alg.values.items()
+    }
+    inferred_domains: dict[str, DataDomain] = {
+        vid: mv.domain for vid, mv in alg.values.items()
+    }
+    for nd in alg.nodes:
+        if isinstance(nd, AlgContractNode):
+            lhs_sh = (nd.batch, nd.m, nd.k) if nd.batch > 1 else (nd.m, nd.k)
+            rhs_sh = (nd.batch, nd.n, nd.k) if nd.batch > 1 else (nd.n, nd.k)
+            out_sh = (nd.batch, nd.m, nd.n) if nd.batch > 1 else (nd.m, nd.n)
+            inferred_shapes.setdefault(nd.lhs, lhs_sh)
+            inferred_shapes.setdefault(nd.rhs, rhs_sh)
+            inferred_shapes.setdefault(nd.out, out_sh)
+            inferred_domains.setdefault(nd.lhs, DataDomain.RESIDUAL_ACT)
+            inferred_domains[nd.rhs] = DataDomain.WEIGHT
+            inferred_domains.setdefault(nd.out, DataDomain.RESIDUAL_ACT)
+        elif isinstance(nd, AlgOnlineMonoidNode):
+            ref_sh = next(
+                (inferred_shapes[i] for i in nd.inputs if i in inferred_shapes),
+                (1, max(1, int(nd.reduce_extent))),
+            )
+            for inp in nd.inputs:
+                inferred_shapes.setdefault(inp, ref_sh)
+                inferred_domains.setdefault(inp, DataDomain.RESIDUAL_ACT)
+            inferred_shapes.setdefault(nd.out, ref_sh)
+            inferred_domains.setdefault(nd.out, DataDomain.RESIDUAL_ACT)
+        elif isinstance(nd, AlgCrossingNode):
+            src_sh = inferred_shapes.get(nd.src, (max(1, int(nd.num_elems)),))
+            inferred_shapes.setdefault(nd.src, src_sh)
+            inferred_shapes.setdefault(nd.dst, src_sh)
+            inferred_domains.setdefault(nd.src, DataDomain.RESIDUAL_ACT)
+            inferred_domains.setdefault(nd.dst, DataDomain.RESIDUAL_ACT)
+
+    ir_values: dict[str, IRValue] = {}
+    for vid, shp in inferred_shapes.items():
+        mv = alg.values.get(vid)
+        rep = cir.representations.get(vid)
+        dom = inferred_domains.get(vid, DataDomain.RESIDUAL_ACT)
+        buf_kind = MG_BUF_WEIGHT if dom == DataDomain.WEIGHT else MG_BUF_ARENA
+        numel = 1
+        for d in shp:
+            numel *= max(1, int(d))
+        is_zero = (mv is not None and mv.is_measure_zero) or (
+            rep is not None and _is_zero_codec_expr(rep.codec, is_zero_flag=rep.is_measure_zero)
+        )
+        if is_zero:
+            sc, basis_obj, in_had, mg_dt = StorageCodec.ZERO, IDENTITY_BASIS, False, 0
+            nbytes = 0
+            c_expr: CodecExpr | None = ATOM_ZERO
+        elif rep is not None:
+            sc, basis_obj, in_had, mg_dt, _, _, _ = _decompose_codec_for_lowering(
+                rep.codec, is_zero=False
+            )
+            nbytes = int(math.ceil(numel * effective_bpe(rep.codec) / 8.0)) if numel > 0 else 0
+            c_expr = rep.codec
+        else:
+            sc, basis_obj, in_had, mg_dt = StorageCodec.BF16, IDENTITY_BASIS, False, 0
+            nbytes = numel * 2
+            c_expr = None
+        ir_values[vid] = IRValue(
+            name=vid,
+            shape=shp,
+            mg_dtype=mg_dt,
+            nbytes=nbytes,
+            buf_kind=buf_kind,
+            domain=dom,
+            storage_codec=sc,
+            in_hadamard_basis=in_had,
+            basis=basis_obj,
+            codec_expr=c_expr,
+        )
+
+    _monoid_map: dict[MonoidKind, tuple[int, str, BgMonoidKind | None]] = {
+        MonoidKind.WELFORD: (MG_OP_RMS_NORM, "welford", BgMonoidKind.C1_WELFORD),
+        MonoidKind.ONLINE_SOFTMAX: (
+            MG_OP_PAGED_MIXED_ATTENTION,
+            "attention",
+            BgMonoidKind.C1_ONLINE_SOFTMAX,
+        ),
+        MonoidKind.ONLINE_LSE: (
+            MG_OP_PAGED_MIXED_ATTENTION,
+            "attention",
+            BgMonoidKind.C1_ONLINE_LSE,
+        ),
+        MonoidKind.AFFINE_SCAN: (
+            MG_OP_RECURRENT_CARRY_STEP,
+            "c2_affine_scan",
+            BgMonoidKind.C2_AFFINE_SCAN,
+        ),
+        MonoidKind.MATRIX_SCAN: (
+            MG_OP_RECURRENT_CARRY_STEP,
+            "c2_matrix_scan",
+            BgMonoidKind.C2_MATRIX_SCAN,
+        ),
+        MonoidKind.MAX: (MG_OP_VOCAB_ARGMAX, "c0_max", BgMonoidKind.C0_MAX),
+        MonoidKind.GUMBEL_MAX: (MG_OP_VOCAB_ARGMAX, "c0_max", BgMonoidKind.C0_MAX),
+        MonoidKind.MIN: (MG_OP_VOCAB_ARGMAX, "c0_min", BgMonoidKind.C0_MIN),
+        MonoidKind.SUM: (MG_OP_ELEMENTWISE, "c0_add", BgMonoidKind.C0_ADD),
+    }
+
+    ir_nodes: list[IRNode] = []
+    for nd in alg.nodes:
+        if isinstance(nd, AlgContractNode):
+            rep_w = cir.representations.get(nd.rhs)
+            rep_x = cir.representations.get(nd.lhs)
+            rep_o = cir.representations.get(nd.out)
+            w_val = ir_values.get(nd.rhs)
+            w_is_zero = (w_val is not None and w_val.storage_codec == StorageCodec.ZERO) or (
+                rep_w is not None and _is_zero_codec_expr(rep_w.codec, is_zero_flag=rep_w.is_measure_zero)
+            )
+            w_codec = ATOM_ZERO if w_is_zero else (rep_w.codec if rep_w is not None else None)
+            attrs: dict[str, Any] = {
+                "node_id": nd.node_id,
+                "op_kind": "wcodec_linear",
+                "B": int(nd.batch),
+                "M": int(nd.m),
+                "N": int(nd.n),
+                "K": int(nd.k),
+                "layer_idx": int(nd.layer_idx),
+                "in_hadamard_basis": bool(w_val.in_hadamard_basis) if (w_val is not None and not w_is_zero) else False,
+            }
+            if w_codec is not None:
+                attrs["weight_codec"] = w_codec
+            if rep_x is not None:
+                attrs["coded_in_rep"] = rep_x
+            if rep_w is not None:
+                attrs["coded_weight_rep"] = rep_w
+            if rep_o is not None:
+                attrs["coded_out_rep"] = rep_o
+            ir_nodes.append(
+                IRNode(
+                    kind=MG_OP_WCODEC_LINEAR,
+                    mg_dtype=0,
+                    inputs=[nd.lhs, nd.rhs],
+                    outputs=[nd.out],
+                    u=[int(nd.m), int(nd.n), int(nd.k), int(nd.batch), 0, 0, 0, 0],
+                    attrs=attrs,
+                )
+            )
+        elif isinstance(nd, AlgOnlineMonoidNode):
+            mg_op, op_kind, bg_mk = _monoid_map.get(
+                nd.monoid.kind, (MG_OP_ELEMENTWISE, "elementwise", None)
+            )
+            m_attrs: dict[str, Any] = {
+                "node_id": nd.node_id,
+                "op_kind": op_kind,
+                "layer_idx": int(nd.layer_idx),
+            }
+            if bg_mk is not None:
+                m_attrs["monoid_kind"] = bg_mk
+            rep_o = cir.representations.get(nd.out)
+            if rep_o is not None:
+                m_attrs["coded_out_rep"] = rep_o
+            ir_nodes.append(
+                IRNode(
+                    kind=mg_op,
+                    mg_dtype=0,
+                    inputs=list(nd.inputs),
+                    outputs=[nd.out],
+                    attrs=m_attrs,
+                )
+            )
+        elif isinstance(nd, AlgCrossingNode):
+            rep_c = cir.representations.get(nd.node_id)
+            _, _, bg_mk = _monoid_map.get(nd.monoid.kind, (MG_OP_ALLREDUCE, "transfer", BgMonoidKind.C0_ADD))
+            c_attrs: dict[str, Any] = {
+                "node_id": nd.node_id,
+                "op_kind": "transfer",
+                "collective": True,
+                "layer_idx": int(nd.layer_idx),
+            }
+            if bg_mk is not None:
+                c_attrs["monoid_kind"] = bg_mk
+            if rep_c is not None:
+                c_attrs["wire_codec_expr"] = rep_c.codec
+            ir_nodes.append(
+                IRNode(
+                    kind=MG_OP_ALLREDUCE,
+                    mg_dtype=0,
+                    inputs=[nd.src],
+                    outputs=[nd.dst],
+                    attrs=c_attrs,
+                )
+            )
+
+    return MeshIRGraph(
+        nodes=ir_nodes,
+        values=ir_values,
+        metadata={
+            "extensive_digest": digest,
+            "coded_ir_name": alg.name,
+            "coded_ir_target": cir.target_name,
+            "coded_ir_total_kl": cir.total_kl,
+            "coded_ir_predicted_makespan_us": cir.predicted_makespan_us,
+            "coded_edge_reps": dict(cir.representations),
+        },
+    )
+
+
 __all__ = [
     "AlgContractNode",
     "AlgCrossingNode",
@@ -377,6 +775,7 @@ __all__ = [
     "PURE_MONOIDS",
     "PureMonoid",
     "Unencoded",
+    "coded_ir_to_mesh_ir_graph",
     "lift_host_tensor",
     "require_coded_ir",
 ]

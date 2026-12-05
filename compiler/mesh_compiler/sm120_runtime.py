@@ -2801,7 +2801,7 @@ def emit_sm120_codec_descriptor_gemv_ptx(
     """
     from .codec_algebra import AtomId, CodecDescriptor, LutKind, SparseDtype
 
-    cd = desc if isinstance(desc, CodecDescriptor) else CodecDescriptor.from_legacy(desc)
+    cd = CodecDescriptor.from_u32(desc)
     entry = f"sm120_blk64_{cd.pack_u32():08x}"
     cap = float(softcap)
     softcap_stage = ""
@@ -3250,7 +3250,7 @@ def wcodec_blk64_linear(
         AtomId, CodecDescriptor,
     )
 
-    cd = CodecDescriptor.from_legacy(int(codec_id), depth_idx=int(depth_idx) & 63)
+    cd = CodecDescriptor.from_u32(int(codec_id), depth_idx=int(depth_idx) & 63)
     orig_shape, m_rows, cap = x.shape, int(x.numel() // max(1, int(k_in))), float(softcap)
     if cd.atom == AtomId.ZERO:
         return torch.zeros((*orig_shape[:-1], int(n_out)), dtype=x.dtype, device=x.device)

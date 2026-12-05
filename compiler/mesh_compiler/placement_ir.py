@@ -652,7 +652,7 @@ class ReductionState:
 
 
 @dataclass(frozen=True)
-class TensorType:
+class DistributedTensorType:
     """Full 6-component MeshIR product type for distributed + codec-aware IR."""
 
     shape: tuple[int | str, ...]
@@ -709,6 +709,10 @@ class TensorType:
             )
         if self.kv_view is not None:
             self.kv_view.validate()
+
+
+# Backward-compatible module-level alias (canonical ``class TensorType`` lives in ``tile_monoid_ir.py``).
+TensorType = DistributedTensorType
 
 
 class CollectiveKind(str, Enum):

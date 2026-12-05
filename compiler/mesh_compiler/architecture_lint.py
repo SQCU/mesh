@@ -2,7 +2,7 @@
 """Architectural Regression Linter for ``mesh_compiler`` and ``rdma/``.
 
 Pure-Python stdlib static & dispatch-closure verifier (zero ``numpy``, zero
-``torch``, zero ``subprocess``) enforcing 16 architectural invariants split
+``torch``, zero ``subprocess``) enforcing 17 architectural invariants split
 into two tiers:
 
 - **Tier 1 (``hard_zero``)**: zero-tolerance architectural invariants
@@ -13,8 +13,8 @@ into two tiers:
   parity, hardware-free core IR modules, closed ``LoweringISA`` dispatch,
   zero direct emitter bypasses, zero manual ``CodecExpr`` unwrap loops,
   no opt-in solver shadow flags, zero SM120 eager PyTorch compute
-  fallbacks, and no silent broad ``except`` handlers in pure solver and
-  transducer core modules).
+  fallbacks, no silent broad ``except`` handlers in pure solver and
+  transducer core modules, and zero duplicate top-level public class names).
 - **Tier 2 (``ratchet``)**: monotonic shrinking per-file ceilings (core-IR
   backend imports and monolith LoC caps).
 
@@ -256,7 +256,7 @@ class RuleReport:
 
 @dataclass(frozen=True)
 class ArchitectureLintReport:
-    """Aggregate report across all 16 architectural regression gates."""
+    """Aggregate report across all 17 architectural regression gates."""
 
     ok: bool
     rules: tuple[RuleReport, ...]
@@ -549,7 +549,7 @@ def _evaluate_ratchet(
 
 
 # ============================================================================
-# Tier 1 — Hard-Zero Gates (Rules 1-14)
+# Tier 1 — Hard-Zero Gates (Rules 1-15)
 # ============================================================================
 
 
@@ -1676,8 +1676,59 @@ def _check_no_silent_except_in_solvers(
     )
 
 
+def _check_zero_duplicate_core_class_names(
+    modules: Sequence[_ModuleEntry],
+) -> RuleReport:
+    rule = "zero_duplicate_core_class_names"
+    violations: list[LintViolation] = []
+    class_defs: dict[str, list[tuple[str, int]]] = {}
+    checked = 0
+
+    for mod in modules:
+        if mod.name.startswith("test_") or mod.name.endswith("_test.py"):
+            continue
+        checked += 1
+        for stmt in mod.tree.body:
+            if isinstance(stmt, ast.ClassDef) and not stmt.name.startswith("_"):
+                class_defs.setdefault(stmt.name, []).append((mod.rel_path, stmt.lineno))
+
+    for cls_name in sorted(class_defs):
+        locs = sorted(class_defs[cls_name])
+        unique_paths = {rel_path for rel_path, _ in locs}
+        if len(unique_paths) <= 1:
+            continue
+        first_path, first_line = locs[0]
+        for dup_path, dup_line in locs[1:]:
+            if dup_path == first_path:
+                continue
+            violations.append(
+                LintViolation(
+                    rule=rule,
+                    tier=TIER_HARD_ZERO,
+                    path=dup_path,
+                    lineno=dup_line,
+                    message=(
+                        f"duplicate top-level public class '{cls_name}' "
+                        f"(also defined at {first_path}:{first_line})"
+                    ),
+                )
+            )
+
+    return RuleReport(
+        rule=rule,
+        tier=TIER_HARD_ZERO,
+        ok=len(violations) == 0,
+        checked=checked,
+        violations=tuple(violations),
+        detail=(
+            f"0 duplicate top-level public class names across {checked} modules "
+            f"({len(class_defs)} unique classes)"
+        ),
+    )
+
+
 # ============================================================================
-# Tier 2 — Monotonic Ratchet Gates (Rules 15-16)
+# Tier 2 — Monotonic Ratchet Gates (Rules 16-17)
 # ============================================================================
 
 
@@ -1857,13 +1908,13 @@ def run_architecture_lint(
     strict_ratchets: bool = False,
     check_dispatch_closure: bool = True,
 ) -> ArchitectureLintReport:
-    """Run all 16 architectural regression rules and return a frozen report."""
+    """Run all 17 architectural regression rules and return a frozen report."""
     t0 = time.perf_counter()
     root = (repo_root or default_repo_root()).resolve()
     modules = _load_python_modules(root)
 
     rules: tuple[RuleReport, ...] = (
-        # Tier 1: Hard-Zero Gates (14 rules)
+        # Tier 1: Hard-Zero Gates (15 rules)
         _check_zero_numpy_imports(modules),
         _check_zero_raw_sasser_cubins(modules),
         _check_single_fx_lifter(modules),
@@ -1881,6 +1932,7 @@ def run_architecture_lint(
         _check_no_opt_in_solver_flags(modules),
         _check_zero_sm120_eager_fallbacks(modules),
         _check_no_silent_except_in_solvers(modules),
+        _check_zero_duplicate_core_class_names(modules),
         # Tier 2: Monotonic Ratchet Gates (2 rules)
         _check_core_ir_backend_imports_ratchet(
             modules,

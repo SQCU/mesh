@@ -45,7 +45,7 @@ def _reduce_decl_cls():
 
 
 @dataclass(frozen=True)
-class ShardSpec:
+class CallShardSpec:
     """Explicit sharding along a single tensor axis with optional R7 heterogeneous share counts."""
     axis: int | None
     shares: tuple[int, ...] | None = None
@@ -62,6 +62,10 @@ class ShardSpec:
         lo = sum(self.shares[:rank]) * total_extent // total_w
         hi = sum(self.shares[:rank + 1]) * total_extent // total_w
         return lo, hi
+
+
+# Backward-compatible module-level alias (canonical ``class ShardSpec`` lives in ``codec_registry.py``).
+ShardSpec = CallShardSpec
 
 
 @dataclass(frozen=True)

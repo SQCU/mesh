@@ -1424,19 +1424,93 @@ class CodecDescriptor:
         )
 
     @classmethod
+    def from_u32(
+        cls,
+        val: CodecDescriptor | StorageCodec | int,
+        *,
+        depth_idx: int = 0,
+    ) -> CodecDescriptor:
+        """Canonical u32 decoder handling packed ``CODEC_DESC_MAGIC`` words and legacy IDs."""
+        if isinstance(val, CodecDescriptor):
+            return val
+        w = int(val)
+        if w & CODEC_DESC_MAGIC:
+            return cls(
+                atom=AtomId(w & 0xF),
+                scale_fmt=ScaleFmt((w >> 4) & 0x7),
+                basis=BasisKind((w >> 7) & 0x7),
+                walsh_row=(w >> 10) & 0x3F,
+                sparse_k=(w >> 16) & 0x7,
+                sparse_dt=SparseDtype((w >> 19) & 0x3),
+                lut_kind=LutKind((w >> 21) & 0x3),
+            )
+        return cls.from_legacy(StorageCodec(w & 0xFFFF), depth_idx=int(depth_idx) & 0x3F)
+
+    @classmethod
     def unpack_u32(cls, word: int) -> CodecDescriptor:
-        w = int(word)
-        if not (w & CODEC_DESC_MAGIC):
-            return cls.from_legacy(StorageCodec(w & 0xFFFF))
-        return cls(
-            atom=AtomId(w & 0xF),
-            scale_fmt=ScaleFmt((w >> 4) & 0x7),
-            basis=BasisKind((w >> 7) & 0x7),
-            walsh_row=(w >> 10) & 0x3F,
-            sparse_k=(w >> 16) & 0x7,
-            sparse_dt=SparseDtype((w >> 19) & 0x3),
-            lut_kind=LutKind((w >> 21) & 0x3),
-        )
+        return cls.from_u32(word)
+
+    def to_codec_expr(self) -> CodecExpr:
+        """Lift this factorized 32-bit descriptor into its canonical ``CodecExpr``."""
+        if self.atom == AtomId.STREAM_LUT_I8:
+            core: CodecExpr = StreamLutCode(
+                bits_per_index=2,
+                group_dim=1,
+                stages=1,
+                codebook_codomain="int8" if self.lut_kind == LutKind.LUT_I8_SRAM else "f32",
+                dyadic_default=True,
+                block_size=64,
+                scale_fmt=self.scale_fmt,
+            )
+        elif self.atom == AtomId.QJL_1B:
+            core = StreamLutCode(
+                bits_per_index=1,
+                group_dim=1,
+                stages=1,
+                codebook_codomain="int8",
+                dyadic_default=True,
+                block_size=64,
+                scale_fmt=self.scale_fmt,
+            )
+        else:
+            atom_map: dict[AtomId, CodecAtom] = {
+                AtomId.BF16: ATOM_WIRE_BF16,
+                AtomId.FP16: ATOM_WIRE_BF16,
+                AtomId.FP32: ATOM_FP32,
+                AtomId.INT4_SYM: ATOM_INT4,
+                AtomId.INT4_ASYM_ZP: ATOM_INT4,
+                AtomId.INT6_SYM: ATOM_INT6,
+                AtomId.INT8_SYM: ATOM_INT8,
+                AtomId.LUT4_16: ATOM_LUT4_16,
+                AtomId.FP4_E2M1: ATOM_FP4_E2M1,
+                AtomId.FP8_E4M3: ATOM_FP8_E4M3,
+                AtomId.RVQ_27B: ATOM_RVQ_27B,
+                AtomId.ZERO: ATOM_ZERO,
+            }
+            core = atom_map[self.atom]
+
+        expr: CodecExpr = core
+        if self.sparse_k > 0:
+            out_atom = (
+                ATOM_INT8
+                if self.sparse_dt == SparseDtype.INT8
+                else (ATOM_FP32 if self.sparse_dt == SparseDtype.FP32 else ATOM_WIRE_BF16)
+            )
+            meta_bits = float(self.sparse_k * (8 + self.sparse_val_bytes * 8))
+            expr = SparseOutlierSplit(
+                k_outliers=self.sparse_k,
+                block_size=64,
+                outlier=out_atom,
+                bulk=expr,
+                meta_bits_per_block=meta_bits,
+            )
+        if self.basis == BasisKind.FWHT64:
+            basis = antithetic_fwht64_basis(self.walsh_row) if self.walsh_row else RAD_FWHT64_BASIS
+            expr = OrthoWrap(basis=basis, inner=expr)
+        elif self.basis == BasisKind.RHT64:
+            basis = OrthoBasis(kind=OrthoKind.ROTATION, axis=-1, block_size=64)
+            expr = OrthoWrap(basis=basis, inner=expr)
+        return expr
 
     @classmethod
     def from_legacy(cls, codec: StorageCodec | int, depth_idx: int = 0) -> CodecDescriptor:
@@ -1700,6 +1774,103 @@ def lower_atom_to_storage_codec(expr: CodecExpr) -> StorageCodec | None:
     if desc is None:
         return None
     return desc.to_legacy_storage_codec()
+
+
+def project_wire_codec_expr(expr: CodecExpr) -> tuple[str, str, float, int]:
+    """Project any ``CodecExpr`` into canonical wire metadata ``(name, basis, bpe, block_elems)``."""
+    payload = expr.payload if isinstance(expr, WireCodecExpr) else expr
+    unwrapped = unwrap_codec_transforms(payload)
+    basis = "id"
+    for b in unwrapped.ortho_bases:
+        if b.kind in (OrthoKind.RADEMACHER_FWHT, OrthoKind.PLAIN_FWHT):
+            basis = "fwht64"
+            break
+        if b.kind == OrthoKind.ROTATION:
+            basis = "rht64"
+            break
+    core = unwrapped.core
+    if isinstance(core, CodecAtom):
+        if basis == "fwht64":
+            name = {AtomKind.INT8: "had8", AtomKind.INT6: "had6_pk", AtomKind.INT4: "had4"}.get(
+                core.kind, f"had_{core.kind.value}"
+            )
+        elif core.kind == AtomKind.FP4_E2M1:
+            name = "nvfp4"
+        else:
+            name = core.kind.value
+        if core.kind in (AtomKind.BF16, AtomKind.FP32, AtomKind.ZERO):
+            block_elems = 1
+        elif core.kind == AtomKind.FP4_E2M1:
+            block_elems = 16
+        elif core.kind == AtomKind.FP8_E4M3:
+            block_elems = 32
+        else:
+            block_elems = 64
+    else:
+        name = payload.label()
+        if isinstance(core, (StreamLutCode, SparseOutlierSplit)):
+            block_elems = max(1, int(core.block_size))
+        else:
+            block_elems = 64 if basis != "id" else 1
+    return name, basis, float(effective_bpe(expr)), block_elems
+
+
+def infer_wire_codec_expr(name: str, bits_per_elem: float, basis: str) -> CodecExpr:
+    """Infer canonical ``CodecExpr`` from legacy ``(name, bits_per_elem, basis)`` wire fields."""
+    key = name.strip().lower()
+    bkey = basis.strip().lower()
+    if key in ("zero", "null", "atom_zero") or (bits_per_elem >= 0.0 and bits_per_elem == 0.0):
+        return ATOM_ZERO
+    _name_atoms: dict[str, CodecAtom] = {
+        "bf16": ATOM_WIRE_BF16, "bfloat16": ATOM_WIRE_BF16,
+        "fp32": ATOM_FP32, "f32": ATOM_FP32, "float32": ATOM_FP32,
+        "raw_u8": ATOM_INT8, "int8": ATOM_INT8, "i8": ATOM_INT8,
+        "had8": ATOM_INT8, "had8_gather": ATOM_INT8, "had_int8": ATOM_INT8, "had_int8_wire_v1": ATOM_INT8,
+        "int6": ATOM_INT6, "i6": ATOM_INT6, "had6": ATOM_INT6, "had6_pk": ATOM_INT6,
+        "had_int6": ATOM_INT6, "had_int6_pk": ATOM_INT6, "had_int6_wire_v1": ATOM_INT6,
+        "int4": ATOM_INT4, "i4": ATOM_INT4, "had4": ATOM_INT4, "had_int4": ATOM_INT4,
+        "fp8": ATOM_FP8_E4M3, "fp8_e4m3": ATOM_FP8_E4M3, "mxfp8": ATOM_FP8_E4M3,
+        "had_fp8": ATOM_FP8_E4M3, "had_fp8_e4m3": ATOM_FP8_E4M3,
+        "nvfp4": ATOM_FP4_E2M1, "nvfp4_wire_v1": ATOM_FP4_E2M1, "nvfp4_pk": ATOM_FP4_E2M1,
+        "fp4": ATOM_FP4_E2M1, "fp4_e2m1": ATOM_FP4_E2M1, "had_fp4": ATOM_FP4_E2M1, "had_fp4_e2m1": ATOM_FP4_E2M1,
+        "lut4": ATOM_LUT4_16, "lut4_16": ATOM_LUT4_16, "had_lut4": ATOM_LUT4_16, "had_lut4_16": ATOM_LUT4_16,
+        "rvq_27b": ATOM_RVQ_27B, "rvq27b": ATOM_RVQ_27B,
+    }
+    core: CodecExpr
+    if key in _name_atoms:
+        core = _name_atoms[key]
+    elif bits_per_elem <= 0.0:
+        return ATOM_ZERO
+    elif bits_per_elem <= 4.5:
+        core = ATOM_INT4
+    elif bits_per_elem <= 6.5:
+        core = ATOM_INT6
+    elif bits_per_elem <= 8.5:
+        core = ATOM_INT8
+    elif bits_per_elem <= 16.0:
+        core = ATOM_WIRE_BF16
+    else:
+        core = ATOM_FP32
+    if bkey in ("fwht64", "had64", "fwht"):
+        return OrthoWrap(RAD_FWHT64_BASIS, core)
+    if bkey in ("rht64", "rot", "rotation"):
+        return OrthoWrap(OrthoBasis(OrthoKind.ROTATION, axis=-1, block_size=64), core)
+    return core
+
+
+def resolve_wire_codec_fields(
+    name: str,
+    bits_per_elem: float,
+    basis: str,
+    codec_expr: CodecExpr | None,
+) -> tuple[str, str, float, CodecExpr]:
+    """Resolve ``(derived_name, basis, bits_per_elem, codec_expr)`` for ``WireCodecSpec``."""
+    if codec_expr is not None:
+        d_name, d_basis, d_bpe, _ = project_wire_codec_expr(codec_expr)
+        return d_name, (basis or d_basis), (bits_per_elem if bits_per_elem >= 0.0 else d_bpe), codec_expr
+    eff_basis = basis or "fwht64"
+    inferred = infer_wire_codec_expr(name, bits_per_elem, eff_basis)
+    return name, eff_basis, (bits_per_elem if bits_per_elem >= 0.0 else float(effective_bpe(inferred))), inferred
 
 
 @dataclass(frozen=True)
@@ -2502,6 +2673,7 @@ __all__ = [
     "effective_bpe",
     "evaluate_codec_expr",
     "evaluate_operator_moments",
+    "infer_wire_codec_expr",
     "is_homomorphic_for_monoid",
     "is_ortho_invariant_op",
     "lower_atom_to_storage_codec",
@@ -2509,9 +2681,11 @@ __all__ = [
     "lower_to_micro_ir",
     "make_default_minimal_act_codec",
     "make_default_minimal_weight_codec",
+    "project_wire_codec_expr",
     "prove_bf16_suboptimality",
     "recover_walsh_row64",
     "resolve_target_node",
+    "resolve_wire_codec_fields",
     "synthesize_codec_expr",
     "unwrap_codec_transforms",
     "verify_antithetic_pair_correlation",

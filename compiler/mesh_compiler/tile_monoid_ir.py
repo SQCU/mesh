@@ -64,13 +64,18 @@ from .contract_ir import (
     TensorContract,
     validate_library_compute_atom,
 )
+from .abi_schema import (  # noqa: F401
+    EDGE_BUFFER_ALIGN_BYTES, MESH_TILE_QUANTUM, ROPE_CODE_TO_LAYOUT, ROPE_LAYOUT_CONTIGUOUS_NEOX,
+    ROPE_LAYOUT_INTERLEAVED, ROPE_LAYOUT_PROPORTIONAL_NEOX, ROPE_LAYOUT_TO_CODE,
+    TAIL_SCALE_ALIGN_BYTES, TAIL_SCALE_BLOCK_ELEMS, FractionalRoPEGeometry, MatmulTileFactorization,
+    align_up_bytes, emit_tail_scale_offset_c_expr, fractional_rope_geometry, is_tile_multiple,
+    keqv_bs46_slot_bytes, keqv_had6_slot_bytes, kv_half_bytes, kv_half_data_bytes,
+    kv_half_scale_bytes, kv_slot_bytes, normalize_rope_layout, require_tile_multiple,
+    sw_had_slot_bytes, tail_scale_offset_bytes, tail_scaled_buffer_nbytes,
+)
 from .hardware_model import (
-    ComputeUnitArch,
-    HwOperand,
-    M5_MAX_NODE,
-    MmaUnitSpec,
-    NodeArch,
-    RTX_5090_NODE,
+    ComputeUnitArch, HwOperand, M5_MAX_NODE, M5_ULTRA_NODE, MmaUnitSpec,
+    NODE_REGISTRY, NodeArch, RTX_5090_NODE, get_node_arch,
 )
 from .fabric_flow_ir import (
     AliasSlice,
@@ -422,6 +427,109 @@ class LayoutMorphism:
             bank = word % sram_banks
             bank_to_words.setdefault(bank, set()).add(word)
         return max((len(words) for words in bank_to_words.values()), default=1)
+
+
+@dataclass(frozen=True)
+class HardwareTileAlgebra:
+    """Hardware MMA, warp, cacheline, and FWHT tile geometry derived from ``NodeArch``."""
+
+    target: str
+    mma_m: int
+    mma_n: int
+    mma_k_bf16: int
+    mma_k_fp8: int
+    mma_k_nvfp4: int
+    warp_size: int
+    fwht_quantum: int
+    cacheline_bytes: int
+    max_grid_y: int
+
+    @classmethod
+    def from_node_arch(cls, target: str | NodeArch) -> "HardwareTileAlgebra":
+        node = get_node_arch(target)
+        cu = node.primary_cu
+        m_bf16 = cu.mma_for(HwOperand.BF16) or cu.mma_for(HwOperand.F16)
+        m_fp8 = cu.mma_for(HwOperand.FP8) or cu.mma_for(HwOperand.I8) or m_bf16
+        m_fp4 = cu.mma_for(HwOperand.FP4) or m_fp8 or m_bf16
+        return cls(
+            target=node.sku_id, mma_m=m_bf16.tile_m if m_bf16 else 8,
+            mma_n=m_bf16.tile_n if m_bf16 else 8, mma_k_bf16=m_bf16.tile_k if m_bf16 else 8,
+            mma_k_fp8=m_fp8.tile_k if m_fp8 else 8, mma_k_nvfp4=m_fp4.tile_k if m_fp4 else 8,
+            warp_size=cu.warp_size, fwht_quantum=node.fwht_quantum,
+            cacheline_bytes=cu.cacheline_bytes, max_grid_y=node.max_grid_dims[1],
+        )
+
+
+SM120_TILE_ALGEBRA: HardwareTileAlgebra = HardwareTileAlgebra.from_node_arch(RTX_5090_NODE)
+AS5_METAL4_TILE_ALGEBRA: HardwareTileAlgebra = HardwareTileAlgebra(
+    target="as5_metal4", mma_m=8, mma_n=8, mma_k_bf16=8, mma_k_fp8=8, mma_k_nvfp4=8,
+    warp_size=M5_ULTRA_NODE.primary_cu.warp_size, fwht_quantum=M5_ULTRA_NODE.fwht_quantum,
+    cacheline_bytes=M5_ULTRA_NODE.primary_cu.cacheline_bytes, max_grid_y=M5_ULTRA_NODE.max_grid_dims[1],
+)
+_FWHT_CODEC_TOKS: tuple[str, ...] = (
+    "had", "fwht", "nvfp4", "fp4", "bs46", "block_split", "k6v4", "kalomaze", "sel2", "wcodec", "lt8",
+)
+
+
+def tile_algebra_for_target(target_hint: Any) -> HardwareTileAlgebra:
+    """Resolve ``HardwareTileAlgebra`` from a ``NodeArch``, SKU name, registry, or mesh hint."""
+    if isinstance(target_hint, HardwareTileAlgebra):
+        return target_hint
+    if isinstance(target_hint, NodeArch):
+        return HardwareTileAlgebra.from_node_arch(target_hint)
+    if isinstance(target_hint, str):
+        key = target_hint.strip().lower().replace("-", "_")
+        if key in NODE_REGISTRY and key != "as5_metal4":
+            return HardwareTileAlgebra.from_node_arch(NODE_REGISTRY[key])
+    if isinstance(target_hint, (tuple, list)) and target_hint:
+        first_name = str(getattr(target_hint[0], "name", target_hint[0])).lower()
+        return SM120_TILE_ALGEBRA if any(t in first_name for t in ("sm120", "rtx5090", "cutlass", "cublas")) else AS5_METAL4_TILE_ALGEBRA
+    hint = str(target_hint or "").lower()
+    if any(t in hint for t in ("sm120", "rtx5090", "cuda", "nvlink", "pcie")):
+        return SM120_TILE_ALGEBRA
+    if any(t in hint for t in ("as5", "m5", "m4", "metal", "mps", "tb5", "rdma")):
+        return AS5_METAL4_TILE_ALGEBRA
+    return SM120_TILE_ALGEBRA
+
+
+def tile_quantum_for_op(
+    algebra: HardwareTileAlgebra, *, op_family: str, dtype_or_codec: str | int | None = None,
+) -> tuple[int, int, int]:
+    """Return ``(tile_m, tile_n, tile_k)`` purely from hardware algebra + codec."""
+    fam = op_family.lower()
+    codec_s = "" if dtype_or_codec is None else str(dtype_or_codec).lower()
+    if (
+        fam in ("wcodec_linear", "block_split_linear", "moe_routed", "kv_store")
+        or any(tok in codec_s for tok in _FWHT_CODEC_TOKS)
+        or (isinstance(dtype_or_codec, int) and dtype_or_codec > 0)
+    ):
+        return algebra.mma_m, algebra.mma_n, algebra.fwht_quantum
+    if fam == "attention":
+        k_q = algebra.fwht_quantum if any(t in codec_s for t in ("had", "bs46", "k6v4", "kalomaze")) else algebra.mma_k_bf16
+        return algebra.mma_m, algebra.mma_n, k_q
+    k_q = algebra.mma_k_fp8 if any(t in codec_s for t in ("fp8", "mxfp8", "e4m3", "int8")) else algebra.mma_k_bf16
+    return algebra.mma_m, algebra.mma_n, k_q
+
+
+def factorize_matmul_dims(
+    algebra: HardwareTileAlgebra, *, m: int | str, n: int | str, k: int | str,
+    op_family: str = "linear", dtype_or_codec: str | int | None = None,
+) -> MatmulTileFactorization:
+    """Factorize arbitrary ``(M, N, K)`` onto ``algebra``'s tensor-core tile quanta."""
+    tile_m, tile_n, tile_k = tile_quantum_for_op(algebra, op_family=op_family, dtype_or_codec=dtype_or_codec)
+    def _al(d: int | str, q: int) -> tuple[int | str, int | None, int]:
+        if isinstance(d, int) and not isinstance(d, bool) and d > 0:
+            a = align_up_bytes(d, q)
+            return a, a // q, a - d
+        return d, None, 0
+    n_al, nt_n, pad_n = _al(n, tile_n)
+    k_al, nt_k, pad_k = _al(k, tile_k)
+    return MatmulTileFactorization(
+        target=algebra.target, op_family=op_family, m_valid=m, n_valid=n, k_valid=k,
+        tile_m=tile_m, tile_n=tile_n, tile_k=tile_k, n_aligned=n_al, k_aligned=k_al,
+        n_tiles_n=nt_n, n_tiles_k=nt_k, pad_n=pad_n, pad_k=pad_k,
+        is_exact_multiple=(pad_n == 0 and pad_k == 0), zero_pad_bisim_eps_kl=0.0,
+    )
 
 
 @dataclass(frozen=True)
@@ -3527,12 +3635,17 @@ def pass_select_pareto_tile_plans(
                             candidates.append(p)
     else:
         # C0 Contract multi-ISA polytope: GEMV + Apple NAX (FullK, KS4, MixedStratum, Codec) + SG8x8 + SM120 TC
+        has_quant_act = (
+            len(prog.inputs) >= 1
+            and prog.inputs[0].primary_atom in (TensorAtom.INT8_SYM, TensorAtom.FP8_E4M3)
+        )
         if (
             mon.alg_class == ALG_C0_COMM
             and mon.combine_kind == "sum"
             and prog.batch == 1
             and prog.m <= 64
             and prog.weight_codec is None
+            and not (not is_apple and has_quant_act)
         ):
             gemv_nsg = 8 if not is_apple else 4
             isa_gemv = LoweringISA.APPLE_AIR_SIMT if is_apple else LoweringISA.SM120_SIMT_JIT

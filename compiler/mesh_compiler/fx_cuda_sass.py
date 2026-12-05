@@ -49,6 +49,7 @@ from .abi_schema import (
     SM120_TILE_MONOID_C2_AFFINE_SCAN,
     SM120_TILE_MONOID_OVERWRITE,
     TileMonoidOp,
+    is_tile_multiple,
     pack_sm120_tile_flags,
     pack_sm120_tile_fold_op_flags,
     pack_sm120_tile_publish_op_flags,
@@ -101,7 +102,7 @@ from .numerics_ir import (
     StorageCodec,
 )
 from .sm120_runtime import is_sm120_cuda_device, preload_sm120_kernels
-from .tile_algebra import SM120_TILE_ALGEBRA, is_tile_multiple
+from .tile_monoid_ir import SM120_TILE_ALGEBRA
 from .wave_arena_ir import (
     BufferLifetime,
     WaveArenaPlan,

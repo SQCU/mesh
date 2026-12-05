@@ -129,12 +129,12 @@ flowchart TD
 
 | ID | Issue | Layer | Ticket | Status |
 |---|---|---|---|---|
-| **#1** | 4 literal same-name class collisions (`TensorType`, `MonoidKind`, `DataDomain`, `ShardSpec`) | Type Authority | `A1` | `[ ]` |
-| **#2** | 4 overlapping codec layers (`codec`, `codec_registry`, `codec_algebra`, `WireCodecSpec`) + C mirrors | Type Authority | `A2` | `[ ]` |
-| **#3** | Unsynthesized `magnitude_ir` × `basis_gauge_types` × `ortho_weight_absorb` × `bisim_rewrites` | Type Authority | `A4` | `[ ]` |
-| **#4** | Two parallel tile-geometry algebras (`tile_algebra.py` vs `tile_monoid_ir` + `TileIndexMap`) | Type Authority | `A3` | `[ ]` |
-| **#5** | Unclosed `SPEC-total-closure` §3.2 orphaned shaders & §4 coverage holes | Type Authority | `A4`, `C2` | `[ ]` |
-| **#6** | Half-migrated container erasure (`algebra.py` dual APIs, raw dtype sites in `fx_metal`/runners) | Type Authority | `A1`, `F2` | `[ ]` |
+| **#1** | 4 literal same-name class collisions (`TensorType`, `MonoidKind`, `DataDomain`, `ShardSpec`) | Type Authority | `A1` | `[x]` Wave A |
+| **#2** | 4 overlapping codec layers (`codec`, `codec_registry`, `codec_algebra`, `WireCodecSpec`) + C mirrors | Type Authority | `A2` | `[x]` Wave A |
+| **#3** | Unsynthesized `magnitude_ir` × `basis_gauge_types` × `ortho_weight_absorb` × `bisim_rewrites` | Type Authority | `A4` | `[x]` Wave A |
+| **#4** | Two parallel tile-geometry algebras (`tile_algebra.py` vs `tile_monoid_ir` + `TileIndexMap`) | Type Authority | `A3` | `[x]` Wave A |
+| **#5** | Unclosed `SPEC-total-closure` §3.2 orphaned shaders & §4 coverage holes | Type Authority | `A4`, `C2` | `[~]` A4 done (`C2` open) |
+| **#6** | Half-migrated container erasure (`algebra.py` dual APIs, raw dtype sites in `fx_metal`/runners) | Type Authority | `A1`, `F2` | `[~]` A1 done (`F2` open) |
 | **#7** | Two disjoint whole-graph solvers (`graph_lowering_dp` vs `graph_solver`/`cluster_solver`/`placement_ir`) | Solvers | `B2` | `[ ]` |
 | **#8** | 4 disjoint page-table/memory/capacity allocators (`wave_arena_ir`, `page_table_solver`, `vram_capacity`, `rdma/allocate.py`) | Solvers | `B1` | `[ ]` |
 | **#9** | 3 AD engines (`tile_graph_ad`, `adjoint_tape`, `fabric_flow_ir`) + 3 hand-authored BWD engines | Solvers | `C3` | `[ ]` |
@@ -154,7 +154,7 @@ flowchart TD
 | **#23** | 6 fragmented offline weight-packing & checkpoint-ingestion pipelines | Backends | `F1` | `[ ]` |
 | **#24** | `TransferNode` collectives & `/mesh0` flat-page DMA bridge not closed into `SolvedTileGraph` | Transport | `E1` | `[ ]` |
 | **#25** | 5 disjoint synchronization, hazard & memory-ordering models | Transport | `E2` | `[ ]` |
-| **#26** | 6 disjoint memory-layout, alignment, stride & swizzle systems | Transport | `A3` | `[ ]` |
+| **#26** | 6 disjoint memory-layout, alignment, stride & swizzle systems | Transport | `A3` | `[x]` Wave A |
 | **#27** | Fragmented FFI (`21` modules `dlopen`ing `11` libs) + `25` `subprocess` calls across `7` modules | Infrastructure | `E3` | `[ ]` |
 | **#28** | Partial `abi_schema.py` coverage (`mesh-graph.h`, `mesh-caps.h`, `mesh-wcodec.h`, `mesh-kvcodec.h` manual) | Transport | `C5` | `[ ]` |
 | **#29** | `rdma/` Python utilities (`8,529 LoC`: `allocate.py`, `mesh_nodes.py`, `whole.py`, `torch-mesh/`) duplicating `mesh_compiler` | Infrastructure | `E4` | `[ ]` |

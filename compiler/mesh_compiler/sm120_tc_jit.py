@@ -39,6 +39,11 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from .abi_schema import (
+    TAIL_SCALE_ALIGN_BYTES,
+    emit_tail_scale_offset_c_expr,
+    tail_scale_offset_bytes,
+)
 from .basis_gauge_types import type_check_program
 from .codec_algebra import ATOM_FP4_E2M1, CodecExpr
 from .codec_micro_ir import (
@@ -288,12 +293,18 @@ def _tc_act_stage_spec(
     eff_act: str,
 ) -> tuple[tuple[str, str, str], list[str], list[str], str, list[str]]:
     if eff_act in ("i8", "fp8"):
+        scale_align = tail_scale_offset_bytes(
+            1, elem_bytes=1, align=TAIL_SCALE_ALIGN_BYTES
+        )
+        scale_off_expr = emit_tail_scale_offset_c_expr(
+            "a_total_elems", elem_bytes=1, align=scale_align
+        )
         return (
             ("const uint8_t* __restrict__ A", "A", "ptr"),
             [
                 "    const int64_t a_total_elems = static_cast<int64_t>(batch) * M * K;",
                 "    const int64_t a_total_scale_blks = a_total_elems >> 6;",
-                "    const float* A_scales = reinterpret_cast<const float*>(A + ((a_total_elems + 3LL) & ~3LL));",
+                f"    const float* A_scales = reinterpret_cast<const float*>(A + {scale_off_expr});",
                 "    const int64_t a_batch_off = static_cast<int64_t>(b) * M * K;",
             ],
             [_TC_FP8_FP4_HELPERS] if eff_act == "fp8" else [],

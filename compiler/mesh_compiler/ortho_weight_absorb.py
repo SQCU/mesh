@@ -30,16 +30,17 @@ from .basis_gauge_types import check_tile_transfer_edge
 from .bisim_rewrites import (
     HadamardLayerDecision,
     HadamardResidualIsland,
+    OrthoAbsorptionPlan,
     discover_hadamard_absorbable_layers,
+    plan_ortho_weight_absorption,
 )
 from .codec_algebra import (
     ATOM_WIRE_BF16,
     CodecExpr,
     DiagonalGauge,
-    OrthoWrap,
     is_homomorphic_for_monoid,
 )
-from .codec_registry import EquivalenceWitness, RAD_FWHT64_BASIS
+from .codec_registry import EquivalenceWitness
 from .tile_monoid_ir import TileTransferEdge
 
 try:
@@ -191,54 +192,25 @@ def _require_key(weights: Mapping[str, torch.Tensor], key: str, role: str) -> to
     return weights[key]
 
 
-def pass_absorb_residual_fwht64(
+def materialize_ortho_absorption_plan(
     weights: Mapping[str, torch.Tensor],
-    layer_specs: Sequence[ResidualLayerOrthoSpec],
-    *,
-    embed_weight_key: str | None = None,
-    lm_head_weight_key: str | None = None,
-    final_norm_weight_key: str | None = None,
+    plan: OrthoAbsorptionPlan,
 ) -> tuple[dict[str, torch.Tensor], OrthoAbsorptionReport]:
-    """Offline-absorb block-64 FWHT and RMSNorm scales across a residual stack.
-
-    Keeps the residual stream permanently in the Hadamard basis across every
-    layer and inter-rank TP AllReduce, eliminating all runtime FWHT / inverse-FWHT
-    calls inside the residual loop while preserving exact mathematical equivalence.
-
-    Embedding and LM-head keys may be supplied either via top-level keyword
-    arguments or on any ``ResidualLayerOrthoSpec`` entry.
-
-    Args:
-        weights: Mapping from parameter names to PyTorch tensors (not mutated).
-        layer_specs: Ordered residual layer specifications.
-        embed_weight_key: Optional input embedding table ``[V, D]`` rotated along
-            ``dim=-1`` so ``embed_out = H @ embed_row``.
-        lm_head_weight_key: Optional final projection ``[V, D]`` transformed via
-            ``W_lm' = (W_lm * diag(gamma_final)) @ H^T``.
-        final_norm_weight_key: Optional final RMSNorm weight ``gamma_final``
-            absorbed into ``lm_head_weight_key`` and replaced by ones.
-
-    Returns:
-        ``(absorbed_weights, report)`` where ``absorbed_weights`` is a new dict
-        containing transformed copies of all affected tensors.
-    """
+    """Materialize an E-graph ``OrthoAbsorptionPlan`` onto PyTorch parameter tensors."""
     out: dict[str, torch.Tensor] = dict(weights)
     transformed_weights: list[str] = []
     transformed_biases: list[str] = []
     absorbed_norms: list[str] = []
     transformed_weight_set: set[str] = set()
 
-    # Resolve optional embed / lm_head / final_norm from either kwargs or specs.
-    eff_embed = embed_weight_key
-    eff_lm_head = lm_head_weight_key
-    eff_final_norm = final_norm_weight_key
-    for spec in layer_specs:
-        if eff_embed is None and spec.embed_weight_key is not None:
-            eff_embed = spec.embed_weight_key
-        if eff_lm_head is None and spec.lm_head_weight_key is not None:
-            eff_lm_head = spec.lm_head_weight_key
-        if eff_final_norm is None and spec.final_norm_weight_key is not None:
-            eff_final_norm = spec.final_norm_weight_key
+    eff_embed = plan.embed_weight_key
+    eff_lm_head = plan.lm_head_weight_key
+    eff_final_norm = plan.final_norm_weight_key
+
+    # Snapshot original norm scales so shared-norm gauge groups read unmutated gammas.
+    orig_norms: dict[str, torch.Tensor] = {}
+    for nk in plan.absorbed_norm_keys:
+        orig_norms[nk] = _require_key(out, nk, "norm_weight")
 
     # 1. Input embedding table: rotate each token embedding into Hadamard basis.
     if eff_embed is not None:
@@ -247,60 +219,40 @@ def pass_absorb_residual_fwht64(
         transformed_weights.append(eff_embed)
         transformed_weight_set.add(eff_embed)
 
-    # 2. Per-layer residual stream absorption:
-    #    W_in'  = (W_in * diag(gamma)) @ H^T
-    #    W_out' = H @ W_out,   b_out' = H @ b_out
-    #    W_both' = H @ (W_both * diag(gamma)) @ H^T,  b_both' = H @ b_both
-    #    gamma' = 1
-    runtime_before = 0
-    for spec in layer_specs:
+    # 2. Per-linear absorption directed strictly by the E-graph plan.
+    for sp in plan.absorbed_linears:
         gamma: torch.Tensor | None = None
-        if spec.norm_weight_key is not None:
-            gamma = _require_key(out, spec.norm_weight_key, f"{spec.layer_name}.norm_weight")
+        if sp.norm_weight_key is not None and sp.side in ("in", "both"):
+            gamma = orig_norms.get(sp.norm_weight_key)
+            if gamma is None:
+                gamma = _require_key(out, sp.norm_weight_key, f"{sp.node_id}.norm_weight")
+                orig_norms[sp.norm_weight_key] = gamma
+        w = _require_key(out, sp.weight_key, f"{sp.node_id}.weight")
+        out[sp.weight_key] = absorb_fwht64_into_linear_weight(w, side=sp.side, norm_weight=gamma)
+        if sp.weight_key not in transformed_weight_set:
+            transformed_weights.append(sp.weight_key)
+            transformed_weight_set.add(sp.weight_key)
 
-        for wk in spec.in_weight_keys:
-            w = _require_key(out, wk, f"{spec.layer_name}.in_weight")
-            out[wk] = absorb_fwht64_into_linear_weight(w, side="in", norm_weight=gamma)
-            if wk not in transformed_weight_set:
-                transformed_weights.append(wk)
-                transformed_weight_set.add(wk)
+    for bk in plan.rotated_bias_keys:
+        b = _require_key(out, bk, "out_bias")
+        out[bk] = rotate_bias_fwht64(b)
+        transformed_biases.append(bk)
 
-        for wk in spec.both_weight_keys:
-            w = _require_key(out, wk, f"{spec.layer_name}.both_weight")
-            out[wk] = absorb_fwht64_into_linear_weight(w, side="both", norm_weight=gamma)
-            if wk not in transformed_weight_set:
-                transformed_weights.append(wk)
-                transformed_weight_set.add(wk)
-
-        for wk in spec.out_weight_keys:
-            w = _require_key(out, wk, f"{spec.layer_name}.out_weight")
-            out[wk] = absorb_fwht64_into_linear_weight(w, side="out")
-            if wk not in transformed_weight_set:
-                transformed_weights.append(wk)
-                transformed_weight_set.add(wk)
-
-        for bk in (*spec.out_bias_keys, *spec.both_bias_keys):
-            b = _require_key(out, bk, f"{spec.layer_name}.out_bias")
-            out[bk] = rotate_bias_fwht64(b)
-            transformed_biases.append(bk)
-
-        if spec.norm_weight_key is not None and gamma is not None:
-            out[spec.norm_weight_key] = torch.ones_like(gamma)
-            absorbed_norms.append(spec.norm_weight_key)
-
-        if spec.has_tp_allreduce:
-            # Unabsorbed Hadamard-wire AllReduce requires 1 encode FWHT + 1 decode iFWHT.
-            runtime_before += 2
+    for nk in plan.absorbed_norm_keys:
+        if eff_lm_head is not None and nk == eff_final_norm:
+            continue
+        out[nk] = torch.ones_like(orig_norms[nk])
+        absorbed_norms.append(nk)
 
     # 3. Final RMSNorm + LM head: absorb gamma_final and inverse Hadamard rotation.
     if eff_lm_head is not None:
         gamma_final: torch.Tensor | None = None
         if eff_final_norm is not None:
-            gamma_final = _require_key(out, eff_final_norm, "final_norm_weight")
+            gamma_final = orig_norms.get(eff_final_norm)
+            if gamma_final is None:
+                gamma_final = _require_key(out, eff_final_norm, "final_norm_weight")
         if eff_lm_head == eff_embed:
-            # Tied embedding/head: embedding is already E @ H^T. If gamma_final is
-            # present, untying is required to absorb non-unit gamma_final cleanly.
-            if gamma_final is not None:
+            if gamma_final is not None and eff_final_norm is not None:
                 raw_embed = weights[eff_embed]
                 out[eff_lm_head] = absorb_fwht64_into_linear_weight(
                     raw_embed, side="in", norm_weight=gamma_final
@@ -320,16 +272,59 @@ def pass_absorb_residual_fwht64(
                 absorbed_norms.append(eff_final_norm)
 
     report = OrthoAbsorptionReport(
-        layers_processed=len(layer_specs),
+        layers_processed=plan.layers_processed,
         transformed_weight_keys=tuple(transformed_weights),
         transformed_bias_keys=tuple(transformed_biases),
         absorbed_norm_keys=tuple(absorbed_norms),
-        runtime_fwht_ops_before=runtime_before,
+        runtime_fwht_ops_before=plan.eliminated_runtime_fwhts,
         runtime_fwht_ops_after=0,
-        eliminated_runtime_fwhts=runtime_before,
-        residual_basis="fwht64",
+        eliminated_runtime_fwhts=plan.eliminated_runtime_fwhts,
+        residual_basis=plan.basis,
     )
     return out, report
+
+
+def pass_absorb_graph_fwht64(
+    weights: Mapping[str, torch.Tensor],
+    ir_graph: Any,
+    *,
+    basis: str = "hadamard64",
+    embed_weight_key: str | None = None,
+    lm_head_weight_key: str | None = None,
+    final_norm_weight_key: str | None = None,
+) -> tuple[dict[str, torch.Tensor], OrthoAbsorptionReport]:
+    """Discover FWHT-64 absorption via ``bisim_rewrites.plan_ortho_weight_absorption`` and materialize weights."""
+    plan = plan_ortho_weight_absorption(
+        ir_graph,
+        basis=basis,
+        embed_weight_key=embed_weight_key,
+        lm_head_weight_key=lm_head_weight_key,
+        final_norm_weight_key=final_norm_weight_key,
+    )
+    return materialize_ortho_absorption_plan(weights, plan)
+
+
+def pass_absorb_residual_fwht64(
+    weights: Mapping[str, torch.Tensor],
+    layer_specs: Sequence[ResidualLayerOrthoSpec],
+    *,
+    embed_weight_key: str | None = None,
+    lm_head_weight_key: str | None = None,
+    final_norm_weight_key: str | None = None,
+) -> tuple[dict[str, torch.Tensor], OrthoAbsorptionReport]:
+    """Offline-absorb block-64 FWHT and RMSNorm scales across a residual stack.
+
+    Delegates algebraic planning to ``bisim_rewrites.plan_ortho_weight_absorption``
+    and materializes the offline weight/bias/norm transforms in pure PyTorch.
+    """
+    plan = plan_ortho_weight_absorption(
+        layer_specs,
+        basis="hadamard64",
+        embed_weight_key=embed_weight_key,
+        lm_head_weight_key=lm_head_weight_key,
+        final_norm_weight_key=final_norm_weight_key,
+    )
+    return materialize_ortho_absorption_plan(weights, plan)
 
 
 @dataclass(frozen=True)
@@ -348,27 +343,6 @@ class HadamardIslandReport:
     refused_edge_ids: tuple[str, ...]
     refusal_reasons: tuple[tuple[str, str], ...]
     witnesses: tuple[EquivalenceWitness, ...]
-
-
-def _match_edge_layer_index(
-    edge: TileTransferEdge,
-    layer_specs: Sequence[ResidualLayerOrthoSpec],
-) -> int | None:
-    candidates = sorted(
-        (
-            (idx, spec.layer_name)
-            for idx, spec in enumerate(layer_specs)
-            if spec.layer_name
-        ),
-        key=lambda kv: len(kv[1]),
-        reverse=True,
-    )
-    haystacks = (edge.edge_id, edge.hop_parent_id)
-    for idx, lname in candidates:
-        for h in haystacks:
-            if h and lname in h:
-                return idx
-    return None
 
 
 def pass_optimize_hadamard_islands(
@@ -436,9 +410,14 @@ def pass_optimize_hadamard_islands(
         )
         absorption_reports.append(abs_report)
 
-    selected_layer_set = set(discovery.absorbable_layer_indices)
-    has_any_island = len(discovery.islands) > 0
-    ortho_probe = OrthoWrap(RAD_FWHT64_BASIS, ATOM_WIRE_BF16)
+    edge_plan = plan_ortho_weight_absorption(
+        layer_specs,
+        basis="hadamard64",
+        tile_transfer_edges=tile_transfer_edges,
+        selected_layer_indices=discovery.absorbable_layer_indices,
+    )
+    hom_set = set(edge_plan.homomorphic_edge_ids)
+    ref_reason_map = dict(edge_plan.refused_edge_ids)
 
     rewritten_edges: list[TileTransferEdge] = []
     rewritten_ids: list[str] = []
@@ -446,30 +425,7 @@ def pass_optimize_hadamard_islands(
     refusal_reasons: list[tuple[str, str]] = []
 
     for edge in tile_transfer_edges:
-        matched_idx = _match_edge_layer_index(edge, layer_specs)
-        enclosed = (
-            (matched_idx in selected_layer_set)
-            if matched_idx is not None
-            else has_any_island
-        )
-        if not enclosed:
-            rewritten_edges.append(edge)
-            continue
-
-        mk = str(edge.monoid_kind).strip().lower()
-        gain_mode = str(edge.scan_gain_mode).strip().lower()
-        block_scalar_gain = bool(edge.is_block_scalar_gain) and gain_mode not in (
-            "diag",
-            "diagonal",
-            "per_channel",
-            "vector",
-            "matrix_wy",
-            "matrix",
-        )
-        homomorphic = is_homomorphic_for_monoid(
-            ortho_probe, mk, block_scalar_gain=block_scalar_gain
-        )
-        if homomorphic:
+        if edge.edge_id in hom_set:
             new_edge = replace(
                 edge,
                 src_basis="had64",
@@ -480,7 +436,7 @@ def pass_optimize_hadamard_islands(
             check_tile_transfer_edge(new_edge)
             rewritten_edges.append(new_edge)
             rewritten_ids.append(edge.edge_id)
-        else:
+        elif edge.edge_id in ref_reason_map:
             new_edge = replace(
                 edge,
                 dst_basis="identity",
@@ -490,12 +446,9 @@ def pass_optimize_hadamard_islands(
             check_tile_transfer_edge(new_edge)
             rewritten_edges.append(new_edge)
             refused_ids.append(edge.edge_id)
-            refusal_reasons.append(
-                (
-                    edge.edge_id,
-                    f"non_homomorphic:{mk}:block_scalar_gain={block_scalar_gain}:scan_gain_mode={gain_mode}",
-                )
-            )
+            refusal_reasons.append((edge.edge_id, ref_reason_map[edge.edge_id]))
+        else:
+            rewritten_edges.append(edge)
 
     report = HadamardIslandReport(
         islands=discovery.islands,
@@ -1135,7 +1088,9 @@ __all__ = [
     "apply_diagonal_gauge",
     "compute_smoothquant_gauge",
     "fwht64_blocks",
+    "materialize_ortho_absorption_plan",
     "pass_absorb_diagonal_gauge",
+    "pass_absorb_graph_fwht64",
     "pass_absorb_residual_fwht64",
     "pass_optimize_hadamard_islands",
     "rotate_bias_fwht64",

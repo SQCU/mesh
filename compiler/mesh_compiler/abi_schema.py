@@ -590,6 +590,423 @@ def unpack_sm120_tile_fold_op_flags(word: int) -> dict[str, int]:
 
 
 # ============================================================================
+# 2b. Canonical Byte-Layout, Tail-Scale & KV-Slot Tile-Quantum Contracts
+# ============================================================================
+
+EDGE_BUFFER_ALIGN_BYTES: int = 256
+TAIL_SCALE_ALIGN_BYTES: int = 4
+TAIL_SCALE_BLOCK_ELEMS: int = 64
+
+MESH_TILE_QUANTUM: int = 64
+_SUPPORTED_KV_BITS: tuple[int, ...] = (4, 6, 8, 16)
+
+ROPE_LAYOUT_PROPORTIONAL_NEOX: str = "proportional_neox"
+ROPE_LAYOUT_CONTIGUOUS_NEOX: str = "contiguous_neox"
+ROPE_LAYOUT_INTERLEAVED: str = "interleaved"
+
+ROPE_LAYOUT_TO_CODE: dict[str, int] = {
+    ROPE_LAYOUT_PROPORTIONAL_NEOX: 0,
+    ROPE_LAYOUT_CONTIGUOUS_NEOX: 1,
+    ROPE_LAYOUT_INTERLEAVED: 2,
+}
+ROPE_CODE_TO_LAYOUT: dict[int, str] = {
+    code: name for name, code in ROPE_LAYOUT_TO_CODE.items()
+}
+_ROPE_LAYOUT_ALIASES: dict[str, str] = {
+    "proportional_neox": ROPE_LAYOUT_PROPORTIONAL_NEOX,
+    "proportional": ROPE_LAYOUT_PROPORTIONAL_NEOX,
+    "gemma4_neox": ROPE_LAYOUT_PROPORTIONAL_NEOX,
+    "contiguous_neox": ROPE_LAYOUT_CONTIGUOUS_NEOX,
+    "neox": ROPE_LAYOUT_CONTIGUOUS_NEOX,
+    "interleaved": ROPE_LAYOUT_INTERLEAVED,
+    "gptj": ROPE_LAYOUT_INTERLEAVED,
+    "gpt_j": ROPE_LAYOUT_INTERLEAVED,
+}
+
+
+def align_up_bytes(nbytes: int, align: int = EDGE_BUFFER_ALIGN_BYTES) -> int:
+    """Round byte size ``nbytes`` up to a multiple of ``align`` (default 256 B)."""
+    if isinstance(align, bool) or not isinstance(align, int) or align <= 0:
+        raise ValueError(f"align must be a positive integer, got {align!r}")
+    if isinstance(nbytes, bool) or not isinstance(nbytes, int) or nbytes < 0:
+        raise ValueError(f"nbytes must be a non-negative integer, got {nbytes!r}")
+    if nbytes == 0:
+        return 0
+    return ((nbytes + align - 1) // align) * align
+
+
+def tail_scale_offset_bytes(
+    total_elems: int,
+    elem_bytes: int = 1,
+    align: int = TAIL_SCALE_ALIGN_BYTES,
+) -> int:
+    """Return exact aligned byte offset to the FP32 tail-scale slab for I8/FP8 activations.
+
+    Matches ``(total_elems * elem_bytes + 3) & ~3`` at the default 4-byte alignment.
+    """
+    if (
+        isinstance(total_elems, bool)
+        or not isinstance(total_elems, int)
+        or total_elems < 0
+    ):
+        raise ValueError(
+            f"total_elems must be a non-negative integer, got {total_elems!r}"
+        )
+    if (
+        isinstance(elem_bytes, bool)
+        or not isinstance(elem_bytes, int)
+        or elem_bytes <= 0
+    ):
+        raise ValueError(
+            f"elem_bytes must be a positive integer, got {elem_bytes!r}"
+        )
+    return align_up_bytes(total_elems * elem_bytes, align)
+
+
+def tail_scaled_buffer_nbytes(
+    rows: int,
+    cols: int,
+    elem_bytes: int = 1,
+    edge_align: int = EDGE_BUFFER_ALIGN_BYTES,
+) -> int:
+    """Return total edge-aligned byte allocation for a tail-scaled ``[rows, cols]`` buffer.
+
+    Exact contract:
+    ``align_up_bytes(tail_scale_offset_bytes(rows * cols, elem_bytes) + rows * 4, edge_align)``.
+    """
+    if isinstance(rows, bool) or not isinstance(rows, int) or rows < 0:
+        raise ValueError(f"rows must be a non-negative integer, got {rows!r}")
+    if isinstance(cols, bool) or not isinstance(cols, int) or cols < 0:
+        raise ValueError(f"cols must be a non-negative integer, got {cols!r}")
+    return align_up_bytes(
+        tail_scale_offset_bytes(rows * cols, elem_bytes) + rows * 4,
+        edge_align,
+    )
+
+
+def emit_tail_scale_offset_c_expr(
+    total_elems_expr: str,
+    *,
+    elem_bytes: int = 1,
+    align: int = TAIL_SCALE_ALIGN_BYTES,
+) -> str:
+    """Emit canonical C++/CUDA ``int64_t`` byte-offset expression matching ``tail_scale_offset_bytes``."""
+    _ = tail_scale_offset_bytes(1, elem_bytes=elem_bytes, align=align)
+    nbytes_expr = (
+        str(total_elems_expr)
+        if elem_bytes == 1
+        else f"(({total_elems_expr}) * {elem_bytes}LL)"
+    )
+    if (align & (align - 1)) == 0:
+        mask = align - 1
+        return f"(({nbytes_expr} + {mask}LL) & ~{mask}LL)"
+    return f"((({nbytes_expr} + {align - 1}LL) / {align}LL) * {align}LL)"
+
+
+def _check_positive_int(value: int, *, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{name} must be a positive integer, got {value!r}")
+    return value
+
+
+def normalize_rope_layout(layout: str | int | None) -> str:
+    """Normalize a RoPE layout name or integer code to its canonical identifier."""
+    if layout is None:
+        return ROPE_LAYOUT_PROPORTIONAL_NEOX
+    if isinstance(layout, bool):
+        raise ValueError(f"Unsupported rope_layout={layout!r}")
+    if isinstance(layout, int):
+        if layout not in ROPE_CODE_TO_LAYOUT:
+            raise ValueError(
+                f"Unsupported rope_layout code={layout!r}; expected one of "
+                f"{sorted(ROPE_CODE_TO_LAYOUT)}"
+            )
+        return ROPE_CODE_TO_LAYOUT[layout]
+    key = layout.strip().lower().replace("-", "_")
+    if key in _ROPE_LAYOUT_ALIASES:
+        return _ROPE_LAYOUT_ALIASES[key]
+    raise ValueError(
+        f"Unsupported rope_layout={layout!r}; expected one of "
+        f"{tuple(ROPE_LAYOUT_TO_CODE)}"
+    )
+
+
+def is_tile_multiple(dim: int, quantum: int = MESH_TILE_QUANTUM) -> bool:
+    """Return True iff ``dim`` is a positive multiple of ``quantum``."""
+    if (
+        isinstance(dim, bool)
+        or not isinstance(dim, int)
+        or isinstance(quantum, bool)
+        or not isinstance(quantum, int)
+    ):
+        return False
+    return quantum > 0 and dim > 0 and (dim % quantum) == 0
+
+
+def require_tile_multiple(
+    dim: int,
+    quantum: int = MESH_TILE_QUANTUM,
+    *,
+    name: str = "head_dim",
+) -> int:
+    """Validate that ``dim`` is a positive multiple of ``quantum`` and return ``dim // quantum``."""
+    q = _check_positive_int(quantum, name="quantum")
+    if isinstance(dim, bool) or not isinstance(dim, int) or dim <= 0 or (dim % q) != 0:
+        raise ValueError(f"{name}={dim!r} must be a positive multiple of {q}")
+    return dim // q
+
+
+def kv_half_data_bytes(
+    head_dim: int,
+    bits: int,
+    *,
+    quantum: int = MESH_TILE_QUANTUM,
+) -> int:
+    """Return packed payload bytes for one KV vector (K or V) of ``head_dim``."""
+    n_blocks = require_tile_multiple(head_dim, quantum, name="head_dim")
+    if isinstance(bits, bool) or bits not in _SUPPORTED_KV_BITS:
+        raise ValueError(
+            f"Unsupported KV bits={bits!r}; supported={_SUPPORTED_KV_BITS}"
+        )
+    if (quantum * bits) % 8 != 0:
+        raise ValueError(
+            f"quantum={quantum} with bits={bits} is not byte-aligned per block"
+        )
+    return ((quantum * bits) // 8) * n_blocks
+
+
+def kv_half_scale_bytes(
+    head_dim: int,
+    *,
+    quantum: int = MESH_TILE_QUANTUM,
+) -> int:
+    """Return FP16 scale trailer bytes (one ``__half`` per block) for one KV vector."""
+    n_blocks = require_tile_multiple(head_dim, quantum, name="head_dim")
+    return 2 * n_blocks
+
+
+def kv_half_bytes(
+    head_dim: int,
+    bits: int,
+    *,
+    quantum: int = MESH_TILE_QUANTUM,
+) -> int:
+    """Return total packed data + FP16 scale bytes for one KV vector."""
+    return kv_half_data_bytes(head_dim, bits, quantum=quantum) + kv_half_scale_bytes(
+        head_dim, quantum=quantum
+    )
+
+
+def sw_had_slot_bytes(
+    head_dim: int,
+    k_bits: int,
+    v_bits: int,
+    *,
+    quantum: int = MESH_TILE_QUANTUM,
+) -> int:
+    """Return per-(token, kv_head) bytes for sliding-window Hadamard K+V slots."""
+    return kv_half_bytes(head_dim, k_bits, quantum=quantum) + kv_half_bytes(
+        head_dim, v_bits, quantum=quantum
+    )
+
+
+def keqv_had6_slot_bytes(
+    head_dim: int,
+    *,
+    quantum: int = MESH_TILE_QUANTUM,
+) -> int:
+    """Return per-(token, kv_head) bytes for single-vector ``keqv_had6`` slots."""
+    return kv_half_bytes(head_dim, 6, quantum=quantum)
+
+
+@dataclass(frozen=True)
+class FractionalRoPEGeometry:
+    """Exact block-level rotary/NoPE tile geometry for fractional RoPE."""
+
+    head_dim: int
+    rotary_dim: int
+    rope_layout: str
+    rope_layout_code: int
+    quantum: int
+    n_blocks: int
+    rotary_block_mask: int
+    n_rotary_blocks: int
+    n_nope_blocks: int
+    rotary_block_indices: tuple[int, ...]
+    nope_block_indices: tuple[int, ...]
+    keqv_bs46_bytes: int
+    keqv_had6_bytes: int
+
+    def is_rotary_dim(self, d: int) -> bool:
+        """Return True iff head dimension index ``d`` receives RoPE rotation."""
+        if d < 0 or d >= self.head_dim or self.rotary_dim <= 0:
+            return False
+        if self.rope_layout == ROPE_LAYOUT_PROPORTIONAL_NEOX:
+            half_rot = self.rotary_dim // 2
+            half_hd = self.head_dim // 2
+            return d < half_rot or (half_hd <= d < half_hd + half_rot)
+        return d < self.rotary_dim
+
+
+def fractional_rope_geometry(
+    head_dim: int,
+    rotary_dim: int,
+    rope_layout: str | int = ROPE_LAYOUT_PROPORTIONAL_NEOX,
+    *,
+    quantum: int = MESH_TILE_QUANTUM,
+) -> FractionalRoPEGeometry:
+    """Compute exact rotary/NoPE tile block geometry for fractional RoPE."""
+    n_blocks = require_tile_multiple(head_dim, quantum, name="head_dim")
+    if (
+        isinstance(rotary_dim, bool)
+        or not isinstance(rotary_dim, int)
+        or rotary_dim < 0
+        or rotary_dim > head_dim
+        or (rotary_dim % 2) != 0
+    ):
+        raise ValueError(
+            f"rotary_dim={rotary_dim!r} must be an even integer in [0, {head_dim}]"
+        )
+    layout = normalize_rope_layout(rope_layout)
+    layout_code = ROPE_LAYOUT_TO_CODE[layout]
+
+    mask = 0
+    if rotary_dim > 0:
+        if layout == ROPE_LAYOUT_PROPORTIONAL_NEOX:
+            half_rot = rotary_dim // 2
+            half_hd = head_dim // 2
+            for b in range(0, (half_rot - 1) // quantum + 1):
+                mask |= 1 << b
+            for b in range(
+                half_hd // quantum, (half_hd + half_rot - 1) // quantum + 1
+            ):
+                mask |= 1 << b
+        else:
+            for b in range(0, (rotary_dim - 1) // quantum + 1):
+                mask |= 1 << b
+
+    rot_indices = tuple(b for b in range(n_blocks) if (mask >> b) & 1)
+    nope_indices = tuple(b for b in range(n_blocks) if not ((mask >> b) & 1))
+    n_rot = len(rot_indices)
+    n_nope = len(nope_indices)
+    block_6b = kv_half_bytes(quantum, 6, quantum=quantum)
+    block_4b = kv_half_bytes(quantum, 4, quantum=quantum)
+    return FractionalRoPEGeometry(
+        head_dim=head_dim,
+        rotary_dim=rotary_dim,
+        rope_layout=layout,
+        rope_layout_code=layout_code,
+        quantum=quantum,
+        n_blocks=n_blocks,
+        rotary_block_mask=mask,
+        n_rotary_blocks=n_rot,
+        n_nope_blocks=n_nope,
+        rotary_block_indices=rot_indices,
+        nope_block_indices=nope_indices,
+        keqv_bs46_bytes=block_6b * n_rot + block_4b * n_nope,
+        keqv_had6_bytes=block_6b * n_blocks,
+    )
+
+
+def keqv_bs46_slot_bytes(
+    head_dim: int,
+    rotary_dim: int,
+    *,
+    rope_layout: str | int = ROPE_LAYOUT_PROPORTIONAL_NEOX,
+    quantum: int = MESH_TILE_QUANTUM,
+) -> int:
+    """Return per-(token, kv_head) bytes for block-split 4b/6b ``keqv_bs46`` slots."""
+    return fractional_rope_geometry(
+        head_dim, rotary_dim, rope_layout, quantum=quantum
+    ).keqv_bs46_bytes
+
+
+def kv_slot_bytes(
+    codec_id: str,
+    head_dim: int,
+    *,
+    rotary_dim: int | None = None,
+    rope_layout: str | int = ROPE_LAYOUT_PROPORTIONAL_NEOX,
+    quantum: int = MESH_TILE_QUANTUM,
+) -> int:
+    """Return exact per-(token, kv_head) slot bytes for any canonical KV codec."""
+    n_blocks = require_tile_multiple(head_dim, quantum, name="head_dim")
+    if codec_id in ("sw_had4", "sw_had4_v1"):
+        return sw_had_slot_bytes(head_dim, 4, 4, quantum=quantum)
+    if codec_id in ("sw_had6", "sw_had6_v1"):
+        return sw_had_slot_bytes(head_dim, 6, 6, quantum=quantum)
+    if codec_id in ("sw_k6v4", "sw_k6v4_v1"):
+        return sw_had_slot_bytes(head_dim, 6, 4, quantum=quantum)
+    if codec_id in ("keqv_had6", "keqv_had6_v1"):
+        return keqv_had6_slot_bytes(head_dim, quantum=quantum)
+    if codec_id in ("keqv_bs46", "keqv_bs46_v1"):
+        if rotary_dim is None:
+            quarter = head_dim // 4
+            eff_rot = (
+                quarter if (quarter > 0 and (quarter % quantum) == 0) else quantum
+            )
+        else:
+            eff_rot = rotary_dim
+        return keqv_bs46_slot_bytes(
+            head_dim, eff_rot, rope_layout=rope_layout, quantum=quantum
+        )
+    if codec_id in ("keqv_kalomaze", "keqv_kalomaze_v1"):
+        return kv_half_data_bytes(head_dim, 4, quantum=quantum) + n_blocks
+    if codec_id == "keqv_fp8":
+        return head_dim
+    if codec_id == "keqv_bf16":
+        return 2 * head_dim
+    if codec_id == "fp8":
+        return 2 * head_dim
+    if codec_id == "bf16":
+        return 4 * head_dim
+    raise ValueError(f"Unsupported KV codec_id={codec_id!r}")
+
+
+@dataclass(frozen=True)
+class MatmulTileFactorization:
+    """Target-derived algebraic tile factorization for any matmul-flavored IR node."""
+
+    target: str
+    op_family: str
+    m_valid: int | str
+    n_valid: int | str
+    k_valid: int | str
+    tile_m: int
+    tile_n: int
+    tile_k: int
+    n_aligned: int | str
+    k_aligned: int | str
+    n_tiles_n: int | None
+    n_tiles_k: int | None
+    pad_n: int
+    pad_k: int
+    is_exact_multiple: bool
+    zero_pad_bisim_eps_kl: float = 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize factorization for IR node attributes and ClusterPlan bundles."""
+        return {
+            "target": self.target,
+            "op_family": self.op_family,
+            "m_valid": self.m_valid,
+            "n_valid": self.n_valid,
+            "k_valid": self.k_valid,
+            "tile_m": self.tile_m,
+            "tile_n": self.tile_n,
+            "tile_k": self.tile_k,
+            "n_aligned": self.n_aligned,
+            "k_aligned": self.k_aligned,
+            "n_tiles_n": self.n_tiles_n,
+            "n_tiles_k": self.n_tiles_k,
+            "pad_n": self.pad_n,
+            "pad_k": self.pad_k,
+            "is_exact_multiple": self.is_exact_multiple,
+            "zero_pad_bisim_eps_kl": self.zero_pad_bisim_eps_kl,
+        }
+
+
+# ============================================================================
 # 3. LP64 POD Struct Layout Schema + Verified ctypes.Structure Builders
 # ============================================================================
 
@@ -605,7 +1022,7 @@ _LP64_TYPE_TABLE: dict[str, tuple[int, int, Any]] = {
 
 
 def _align_up_abi(val: int, align: int) -> int:
-    return ((val + align - 1) // align) * align
+    return align_up_bytes(val, align)
 
 
 @dataclass(frozen=True)
@@ -1359,6 +1776,20 @@ def verify_cross_language_abi(
     )
     if stripped_diag & SM120_TILE_FLAG_SKIP_FWHT:
         errors.append("pack_sm120_tile_flags failed to strip SKIP_FWHT on C2_DIAG_GAIN")
+    # Verify canonical byte-layout & tail-scale alignment contracts
+    for probe_n in (0, 1, 3, 4, 5, 64, 127, 128, 4097):
+        if tail_scale_offset_bytes(probe_n) != ((probe_n + 3) & ~3):
+            errors.append(
+                f"tail_scale_offset_bytes({probe_n}) drifted from 4B mask contract"
+            )
+    if tail_scaled_buffer_nbytes(17, 64) != align_up_bytes(
+        tail_scale_offset_bytes(17 * 64) + 17 * 4, 256
+    ):
+        errors.append("tail_scaled_buffer_nbytes(17, 64) contract mismatch")
+    if emit_tail_scale_offset_c_expr("total_elems") != "((total_elems + 3LL) & ~3LL)":
+        errors.append("emit_tail_scale_offset_c_expr drifted from 4B CUDA contract")
+    if kv_slot_bytes("keqv_bs46", 512, rotary_dim=128) != 304:
+        errors.append("kv_slot_bytes('keqv_bs46', 512, rotary_dim=128) != 304")
     checked.append("BitFieldLayout non-overlap, pack/unpack round-trip, & FWHT soundness")
 
     # 2. Python ctypes.Structure sizeof & offsetof checks
@@ -1553,6 +1984,9 @@ __all__ = [
     "BitFieldLayout",
     "BitFieldSpec",
     "CANONICAL_CTYPES_MAP",
+    "EDGE_BUFFER_ALIGN_BYTES",
+    "FractionalRoPEGeometry",
+    "MESH_TILE_QUANTUM",
     "METAL_HEADER_STRUCT_SPECS",
     "MG_TILE_AWAIT_FOLD_DESC_SPEC",
     "MG_TILE_CODEC_BF16",
@@ -1576,11 +2010,17 @@ __all__ = [
     "MG_TILE_MONOID_C2_AFFINE_SCAN",
     "MG_TILE_MONOID_OVERWRITE",
     "MG_TILE_PUBLISH_DESC_SPEC",
+    "MatmulTileFactorization",
     "MgTileAwaitFoldDesc",
     "MgTilePublishDesc",
     "NON_FWHT_MONOID_OPS",
     "PodFieldSpec",
     "PodStructSpec",
+    "ROPE_CODE_TO_LAYOUT",
+    "ROPE_LAYOUT_CONTIGUOUS_NEOX",
+    "ROPE_LAYOUT_INTERLEAVED",
+    "ROPE_LAYOUT_PROPORTIONAL_NEOX",
+    "ROPE_LAYOUT_TO_CODE",
     "SM120_CU_FUNC_FLAG_BIND_SLOTS",
     "SM120_CU_FUNC_LAUNCH_DESC_SPEC",
     "SM120_CU_FUNC_MAX_PARAMS",
@@ -1676,21 +2116,38 @@ __all__ = [
     "Sm120OpDesc",
     "Sm120TileAwaitFoldDesc",
     "Sm120TilePublishDesc",
+    "TAIL_SCALE_ALIGN_BYTES",
+    "TAIL_SCALE_BLOCK_ELEMS",
     "TileFlags",
     "TileIndexMode",
     "TileMonoidOp",
     "TileWireCodec",
+    "align_up_bytes",
     "build_ctypes_structure",
+    "emit_tail_scale_offset_c_expr",
+    "fractional_rope_geometry",
     "generate_abi_headers",
+    "is_tile_multiple",
+    "keqv_bs46_slot_bytes",
+    "keqv_had6_slot_bytes",
+    "kv_half_bytes",
+    "kv_half_data_bytes",
+    "kv_half_scale_bytes",
+    "kv_slot_bytes",
+    "normalize_rope_layout",
     "pack_sm120_tile_flags",
     "pack_sm120_tile_fold_op_flags",
     "pack_sm120_tile_publish_op_flags",
     "render_metal_tile_abi_check_h",
     "render_sm120_tile_abi_h",
+    "require_tile_multiple",
     "resolve_tile_index_mode",
     "resolve_tile_monoid_op",
     "resolve_tile_wire_codec",
     "sanitize_sm120_tile_flags",
+    "sw_had_slot_bytes",
+    "tail_scale_offset_bytes",
+    "tail_scaled_buffer_nbytes",
     "unpack_sm120_tile_fold_op_flags",
     "unpack_sm120_tile_publish_op_flags",
     "verify_cross_language_abi",

@@ -11,9 +11,10 @@ Implements §3.2 and §3.3 of ``docs/compiler-plt-abi-sow.md``:
         ``check_dot``, ``check_linear``, ``check_monoid_fold``
       * ``check_tile_transfer_edge``, ``type_check_program``,
         ``type_check_codec_micro_program``
-  - Closed domain enums (``MonoidKind``, ``ScanGainMode``, ``ScanDirection``,
-    ``IndirectMode``) and typed ``ENodePayload`` ADT / ``TileMonoidMetadataDict``
-    schemas with ``typing.assert_never`` exhaustiveness.
+  - Closed domain enums (``MonoidAlgebraClass`` [alias ``MonoidKind``],
+    ``ScanGainMode``, ``ScanDirection``, ``IndirectMode``) and typed
+    ``ENodePayload`` ADT / ``TileMonoidMetadataDict`` schemas with
+    ``typing.assert_never`` exhaustiveness.
 
 Pure Python stdlib only (zero ``torch`` / ``numpy`` imports).
 """
@@ -53,7 +54,7 @@ class BasisGaugeTypeError(TypeError):
 # ============================================================================
 
 
-class MonoidKind(str, Enum):
+class MonoidAlgebraClass(str, Enum):
     """Closed set of algebraic fold monoids supported across SM120 and Metal 4."""
 
     OVERWRITE = "overwrite"
@@ -65,6 +66,10 @@ class MonoidKind(str, Enum):
     C1_ONLINE_LSE = "c1_online_lse"
     C2_AFFINE_SCAN = "c2_affine_scan"
     C2_MATRIX_SCAN = "c2_matrix_scan"
+
+
+# Backward-compatible module-level alias (canonical ``class MonoidKind`` lives in ``algebra.py``).
+MonoidKind = MonoidAlgebraClass
 
 
 class ScanGainMode(str, Enum):
@@ -1060,6 +1065,7 @@ __all__ = [
     "IDENTITY_FRAME",
     "IdentityBasis",
     "IndirectMode",
+    "MonoidAlgebraClass",
     "MonoidKind",
     "OrthoBasisPayload",
     "RopeBasis",

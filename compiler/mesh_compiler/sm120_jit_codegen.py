@@ -26,6 +26,11 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, assert_never
 
+from .abi_schema import (
+    TAIL_SCALE_ALIGN_BYTES,
+    emit_tail_scale_offset_c_expr,
+    tail_scale_offset_bytes,
+)
 from .basis_gauge_types import (
     IndirectMode,
     MonoidKind,
@@ -581,6 +586,17 @@ def _emit_contract_c0_kernel(
         indent="        ",
     )
     tx_params, tx_tail, tx_feats = _transfer_tail_params_and_stmt(transfer_mode)
+
+    if c_node.lhs.primary_atom not in (TensorAtom.BF16, TensorAtom.FP32):
+        raise ValueError(
+            f"SM120 SIMT contract emitter supports only BF16/FP32 LHS activations, "
+            f"got {c_node.lhs.primary_atom!r} (route tail-scaled i8/fp8 via SM120_TC_JIT_*)"
+        )
+    if c_node.rhs.primary_atom not in (TensorAtom.BF16, TensorAtom.FP32):
+        raise ValueError(
+            f"SM120 SIMT contract emitter supports only BF16/FP32 RHS weights, "
+            f"got {c_node.rhs.primary_atom!r}"
+        )
 
     a_ty, b_ty, o_ty = _c_elem_type(a_bf16), _c_elem_type(b_bf16), _c_elem_type(o_bf16)
     params: list[tuple[str, str, str]] = [
@@ -2231,10 +2247,16 @@ def _emit_rms_norm_kernel(
             ]
         )
         if quant_mode in ("i8", "fp8"):
+            scale_align = tail_scale_offset_bytes(
+                1, elem_bytes=1, align=TAIL_SCALE_ALIGN_BYTES
+            )
+            scale_off_expr = emit_tail_scale_offset_c_expr(
+                "total_elems", elem_bytes=1, align=scale_align
+            )
             body_lines.extend(
                 [
                     "    const int64_t total_elems = static_cast<int64_t>(rows) * dim;",
-                    "    const int64_t scale_byte_off = (total_elems + 3LL) & ~3LL;",
+                    f"    const int64_t scale_byte_off = {scale_off_expr};",
                     "    const int64_t total_scale_blks = total_elems >> 6;",
                     "    float* o_scales = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(O) + scale_byte_off);",
                 ]
@@ -2553,9 +2575,15 @@ def _emit_repr_convert_kernel(
         "    const int32_t blk_stride = static_cast<int32_t>(gridDim.y) * num_warps;",
     ]
     if src_is_quant or dst_is_quant:
+        scale_align = tail_scale_offset_bytes(
+            1, elem_bytes=1, align=TAIL_SCALE_ALIGN_BYTES
+        )
+        scale_off_expr = emit_tail_scale_offset_c_expr(
+            "total_elems", elem_bytes=1, align=scale_align
+        )
         body_lines.extend(
             [
-                "    const int64_t scale_byte_off = (total_elems + 3LL) & ~3LL;",
+                f"    const int64_t scale_byte_off = {scale_off_expr};",
                 "    const int64_t total_scale_blks = total_elems >> 6;",
             ]
         )

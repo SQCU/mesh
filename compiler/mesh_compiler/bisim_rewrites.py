@@ -2978,3 +2978,480 @@ def canonicalize_graph_via_egraph(ir_graph: Any) -> EGraphCanonicalizationReport
     if rewrites_applied > 0 and isinstance(pass_log, list):
         pass_log.append(f"egraph_canonicalize(ortho_pairs={len(cancelled_pairs)},shared_norms={len(shared_groups)},wire_had={sum(1 for _, s, _ in comm_decisions if s)})")
     return report
+
+
+# ============================================================================
+# Pure Hardware-Free E-Graph Orthogonal Weight & RMSNorm Absorption Planner
+# ============================================================================
+
+
+@dataclass(frozen=True)
+class AbsorbedLinearSpec:
+    """E-graph-certified offline orthogonal/norm absorption spec for one linear weight."""
+
+    node_id: str
+    weight_key: str
+    side: str  # "in" | "out" | "both"
+    norm_node_id: str | None = None
+    norm_weight_key: str | None = None
+    bias_key: str | None = None
+    basis: str = "fwht64"
+    gauge_group_id: str | None = None
+    eliminated_runtime_fwhts: int = 0
+    egraph_rule: str = "egraph:absorb_fwht64:linear"
+
+
+@dataclass(frozen=True)
+class OrthoAbsorptionPlan:
+    """Pure hardware-free E-graph plan for offline FWHT-64 weight & RMSNorm absorption."""
+
+    basis: str
+    absorbed_linears: tuple[AbsorbedLinearSpec, ...]
+    norm_to_weights: tuple[tuple[str, tuple[str, ...]], ...]
+    shared_norm_gauge_groups: tuple[tuple[str, tuple[str, ...]], ...]
+    rotated_weight_keys: tuple[str, ...]
+    rotated_bias_keys: tuple[str, ...]
+    absorbed_norm_keys: tuple[str, ...]
+    embed_weight_key: str | None = None
+    lm_head_weight_key: str | None = None
+    final_norm_weight_key: str | None = None
+    cancelled_ortho_pairs: tuple[tuple[str, str], ...] = ()
+    homomorphic_edge_ids: tuple[str, ...] = ()
+    refused_edge_ids: tuple[tuple[str, str], ...] = ()
+    eliminated_runtime_fwhts: int = 0
+    layers_processed: int = 0
+    witnesses: tuple[EquivalenceWitness, ...] = ()
+
+    def to_summary_dict(self) -> dict[str, Any]:
+        return {
+            "basis": self.basis, "layers_processed": int(self.layers_processed),
+            "absorbed_linears": [
+                {
+                    "node_id": sp.node_id, "weight_key": sp.weight_key, "side": sp.side,
+                    "norm_node_id": sp.norm_node_id, "norm_weight_key": sp.norm_weight_key,
+                    "bias_key": sp.bias_key, "basis": sp.basis, "gauge_group_id": sp.gauge_group_id,
+                    "eliminated_runtime_fwhts": int(sp.eliminated_runtime_fwhts), "egraph_rule": sp.egraph_rule,
+                }
+                for sp in self.absorbed_linears
+            ],
+            "norm_to_weights": {nk: list(wks) for nk, wks in self.norm_to_weights},
+            "shared_norm_gauge_groups": [{"norm_node_id": nid, "consumers": list(cs)} for nid, cs in self.shared_norm_gauge_groups],
+            "rotated_weight_keys": list(self.rotated_weight_keys),
+            "rotated_bias_keys": list(self.rotated_bias_keys),
+            "absorbed_norm_keys": list(self.absorbed_norm_keys),
+            "embed_weight_key": self.embed_weight_key,
+            "lm_head_weight_key": self.lm_head_weight_key,
+            "final_norm_weight_key": self.final_norm_weight_key,
+            "cancelled_ortho_pairs": [list(p) for p in self.cancelled_ortho_pairs],
+            "homomorphic_edge_ids": list(self.homomorphic_edge_ids),
+            "refused_edge_ids": [{"edge_id": eid, "reason": r} for eid, r in self.refused_edge_ids],
+            "eliminated_runtime_fwhts": int(self.eliminated_runtime_fwhts),
+        }
+
+
+def _egraph_prove_ortho_absorption(*, has_norm: bool, side: str) -> tuple[bool, str, tuple[EquivalenceWitness, ...]]:
+    """Prove weight/norm FWHT-64 absorption via ``EGraph`` saturation and extraction."""
+    eg = EGraph()
+    x, w = eg.add(ENode("x")), eg.add(ENode("w"))
+    if side == "out":
+        root, rule = eg.add(ENode("fwht64", (eg.add(ENode("linear", (w, x))),))), "egraph:absorb_fwht64_out:linear"
+    else:
+        hx = eg.add(ENode("fwht64", (x,)))
+        inp = eg.add(ENode("rms_norm", (hx,))) if has_norm else hx
+        lin = eg.add(ENode("linear", (w, inp)))
+        if side == "both":
+            root, rule = eg.add(ENode("fwht64", (lin,))), "egraph:absorb_fwht64_both:linear"
+        else:
+            root, rule = lin, ("egraph:absorb_fwht64_norm_linear" if has_norm else "egraph:absorb_fwht64:linear")
+    eg.saturate_weak_bisim(max_iters=4, rule_groups={"ortho_hadamard", "diag_gauge"})
+    base_cost = 12.0 * (2 if side == "both" else 1) + (4.0 if has_norm else 0.0) + 1.0
+    best_cost, _ = eg.extract(root)
+    return (best_cost < base_cost), rule, eg.witnesses
+
+
+def _value_carries_fwht64(val: Any) -> bool:
+    if val is None:
+        return False
+    if bool(getattr(val, "in_hadamard_basis", False)):
+        return True
+    vb = getattr(val, "basis", None)
+    if vb is not None and (vb == RAD_FWHT64_BASIS or bool(getattr(vb, "is_hadamard", False))):
+        return True
+    ce = getattr(val, "codec_expr", None)
+    if ce is not None:
+        inner = ce.payload if isinstance(ce, WireCodecExpr) else ce
+        unwrap = getattr(inner, "unwrap_transforms", None)
+        if callable(unwrap):
+            return any(b == RAD_FWHT64_BASIS or getattr(b, "is_hadamard", False) for b in unwrap().ortho_bases)
+    return False
+
+
+def _classify_transfer_edge_fwht_homomorphic(edge: Any) -> tuple[bool, str]:
+    """Classify one ``TileTransferEdge`` for FWHT-64 wire homomorphism via ``codec_algebra``."""
+    mk = str(getattr(edge, "monoid_kind", "c0_add")).strip().lower()
+    gain_mode = str(getattr(edge, "scan_gain_mode", "scalar")).strip().lower()
+    block_scalar = bool(getattr(edge, "is_block_scalar_gain", True)) and gain_mode not in (
+        "diag", "diagonal", "per_channel", "vector", "matrix_wy", "matrix",
+    )
+    ok = is_homomorphic_for_monoid(OrthoWrap(RAD_FWHT64_BASIS, ATOM_WIRE_BF16), mk, block_scalar_gain=block_scalar)
+    return (True, f"homomorphic:{mk}:block_scalar_gain={block_scalar}") if ok else (
+        False, f"non_homomorphic:{mk}:block_scalar_gain={block_scalar}:scan_gain_mode={gain_mode}"
+    )
+
+
+def _plan_ortho_from_layer_specs(
+    layer_specs: Sequence[Any], *, norm_basis: str, embed_weight_key: str | None,
+    lm_head_weight_key: str | None, final_norm_weight_key: str | None,
+    tile_transfer_edges: Sequence[Any], selected_layer_indices: Sequence[int] | None,
+) -> OrthoAbsorptionPlan:
+    eff_embed, eff_lm_head, eff_final_norm = embed_weight_key, lm_head_weight_key, final_norm_weight_key
+    for spec in layer_specs:
+        eff_embed = eff_embed if eff_embed is not None else _spec_attr(spec, "embed_weight_key")
+        eff_lm_head = eff_lm_head if eff_lm_head is not None else _spec_attr(spec, "lm_head_weight_key")
+        eff_final_norm = eff_final_norm if eff_final_norm is not None else _spec_attr(spec, "final_norm_weight_key")
+
+    absorbed: list[AbsorbedLinearSpec] = []
+    norm_wmap: dict[str, list[str]] = {}
+    shared_groups: list[tuple[str, tuple[str, ...]]] = []
+    rot_weights: list[str] = []
+    rot_wset: set[str] = set()
+    rot_biases: list[str] = []
+    abs_norms: list[str] = []
+    witnesses: list[EquivalenceWitness] = []
+    seen_w: set[EquivalenceWitness] = set()
+
+    def _add_w(wk: str) -> None:
+        if wk not in rot_wset:
+            rot_weights.append(wk)
+            rot_wset.add(wk)
+
+    def _add_ws(ws: Sequence[EquivalenceWitness]) -> None:
+        for w in ws:
+            if w not in seen_w:
+                seen_w.add(w)
+                witnesses.append(w)
+
+    if eff_embed is not None:
+        _add_w(eff_embed)
+
+    runtime_elim = 0
+    for idx, spec in enumerate(layer_specs):
+        lname = str(_spec_attr(spec, "layer_name", f"layer_{idx}"))
+        norm_k = _spec_attr(spec, "norm_weight_key")
+        in_keys = tuple(_spec_attr(spec, "in_weight_keys", ()) or ())
+        both_keys = tuple(_spec_attr(spec, "both_weight_keys", ()) or ())
+        out_keys = tuple(_spec_attr(spec, "out_weight_keys", ()) or ())
+        out_bkeys = tuple(_spec_attr(spec, "out_bias_keys", ()) or ())
+        both_bkeys = tuple(_spec_attr(spec, "both_bias_keys", ()) or ())
+        has_ar = bool(_spec_attr(spec, "has_tp_allreduce", True))
+        gid = f"{lname}.norm" if norm_k is not None else None
+        norm_cons: list[str] = []
+
+        for side, wkeys, bkeys, elim_each in (
+            ("in", in_keys, (), 1 if has_ar else 0),
+            ("both", both_keys, both_bkeys, 2 if has_ar else 0),
+            ("out", out_keys, out_bkeys, 1 if has_ar else 0),
+        ):
+            if not wkeys:
+                continue
+            has_n = (norm_k is not None) and (side != "out")
+            _, rule, ws = _egraph_prove_ortho_absorption(has_norm=has_n, side=side)
+            _add_ws(ws)
+            for wi, wk in enumerate(wkeys):
+                nid = f"{lname}:{wk}"
+                bk = bkeys[wi] if wi < len(bkeys) else None
+                absorbed.append(AbsorbedLinearSpec(
+                    node_id=nid, weight_key=wk, side=side,
+                    norm_node_id=gid if has_n else None, norm_weight_key=norm_k if has_n else None,
+                    bias_key=bk, basis=norm_basis, gauge_group_id=gid if has_n else None,
+                    eliminated_runtime_fwhts=elim_each, egraph_rule=rule,
+                ))
+                _add_w(wk)
+                if has_n and norm_k is not None:
+                    norm_wmap.setdefault(norm_k, []).append(wk)
+                    norm_cons.append(nid)
+
+        rot_biases.extend((*out_bkeys, *both_bkeys))
+        if norm_k is not None:
+            abs_norms.append(norm_k)
+            if len(norm_cons) >= 2 and gid is not None:
+                shared_groups.append((gid, tuple(norm_cons)))
+        if has_ar:
+            runtime_elim += 2
+
+    if eff_lm_head is not None:
+        _, _, ws_lm = _egraph_prove_ortho_absorption(has_norm=(eff_final_norm is not None), side="in")
+        _add_ws(ws_lm)
+        if eff_lm_head != eff_embed:
+            _add_w(eff_lm_head)
+        if eff_final_norm is not None:
+            abs_norms.append(eff_final_norm)
+            norm_wmap.setdefault(eff_final_norm, []).append(eff_lm_head)
+
+    cands = sorted(
+        ((i, str(_spec_attr(s, "layer_name", ""))) for i, s in enumerate(layer_specs) if _spec_attr(s, "layer_name", "")),
+        key=lambda kv: len(kv[1]), reverse=True,
+    )
+    sel_set = set(selected_layer_indices) if selected_layer_indices is not None else set(range(len(layer_specs)))
+    hom_edges: list[str] = []
+    ref_edges: list[tuple[str, str]] = []
+    for edge in tile_transfer_edges:
+        hs = (getattr(edge, "edge_id", ""), getattr(edge, "hop_parent_id", ""))
+        matched = next((i for i, ln in cands if any(h and ln in h for h in hs)), None)
+        if not ((matched in sel_set) if matched is not None else bool(sel_set)):
+            continue
+        ok, reason = _classify_transfer_edge_fwht_homomorphic(edge)
+        eid = str(getattr(edge, "edge_id", ""))
+        (hom_edges.append(eid) if ok else ref_edges.append((eid, reason)))
+
+    return OrthoAbsorptionPlan(
+        basis=norm_basis, absorbed_linears=tuple(absorbed),
+        norm_to_weights=tuple((nk, tuple(wks)) for nk, wks in norm_wmap.items()),
+        shared_norm_gauge_groups=tuple(shared_groups), rotated_weight_keys=tuple(rot_weights),
+        rotated_bias_keys=tuple(rot_biases), absorbed_norm_keys=tuple(abs_norms),
+        embed_weight_key=eff_embed, lm_head_weight_key=eff_lm_head, final_norm_weight_key=eff_final_norm,
+        homomorphic_edge_ids=tuple(hom_edges), refused_edge_ids=tuple(ref_edges),
+        eliminated_runtime_fwhts=runtime_elim, layers_processed=len(layer_specs), witnesses=tuple(witnesses),
+    )
+
+
+def plan_ortho_weight_absorption(
+    ir_graph: Any,
+    *,
+    basis: str = "hadamard64",
+    embed_weight_key: str | None = None,
+    lm_head_weight_key: str | None = None,
+    final_norm_weight_key: str | None = None,
+    tile_transfer_edges: Sequence[Any] = (),
+    selected_layer_indices: Sequence[int] | None = None,
+) -> OrthoAbsorptionPlan:
+    """Pure hardware-free E-graph planner for offline FWHT-64 weight & RMSNorm absorption."""
+    norm_basis = _norm_basis_tag(basis)
+    if norm_basis != "fwht64":
+        raise ValueError(f"plan_ortho_weight_absorption supports 'hadamard64'/'fwht64' basis, got {basis!r}")
+    if not hasattr(ir_graph, "nodes"):
+        if isinstance(ir_graph, Sequence) and not isinstance(ir_graph, (str, bytes)):
+            return _plan_ortho_from_layer_specs(
+                ir_graph, norm_basis=norm_basis, embed_weight_key=embed_weight_key,
+                lm_head_weight_key=lm_head_weight_key, final_norm_weight_key=final_norm_weight_key,
+                tile_transfer_edges=tile_transfer_edges, selected_layer_indices=selected_layer_indices,
+            )
+        raise TypeError(f"plan_ortho_weight_absorption expects MeshIRGraph or layer-spec sequence, got {type(ir_graph).__name__}")
+
+    from .numerics_ir import (
+        MG_BUF_WEIGHT, MG_OP_ACT_WIRE_CODEC, MG_OP_ALLREDUCE, MG_OP_CROSSING_SUM_NORM,
+        MG_OP_ELEMENTWISE, MG_OP_EMBEDDING, MG_OP_EP_RDMA_COMBINE, MG_OP_EP_RDMA_DISPATCH,
+        MG_OP_GATE_UP_ACT, MG_OP_LINEAR, MG_OP_LINEAR_PUBLISH, MG_OP_MOE_GROUPED_WCODEC,
+        MG_OP_QUANT_MATERIALIZE, MG_OP_RMS_NORM, MG_OP_ROUTER_SUBSPACE_ALLREDUCE,
+        MG_OP_WCODEC_LINEAR, MG_OP_WCODEC_LINEAR_PUBLISH, MG_OP_WIRE_TO_WCODEC_ACT,
+    )
+
+    nodes: list[Any] = list(getattr(ir_graph, "nodes", ()) or ())
+    val_map: Mapping[str, Any] = getattr(ir_graph, "values", None) if isinstance(getattr(ir_graph, "values", None), Mapping) else {}
+    node_ids = [_ir_node_id(nd, i) for i, nd in enumerate(nodes)]
+    repr_kinds = frozenset({MG_OP_ACT_WIRE_CODEC, MG_OP_WIRE_TO_WCODEC_ACT, MG_OP_QUANT_MATERIALIZE})
+    lin_kinds = frozenset({MG_OP_LINEAR, MG_OP_LINEAR_PUBLISH, MG_OP_WCODEC_LINEAR, MG_OP_WCODEC_LINEAR_PUBLISH, MG_OP_GATE_UP_ACT, MG_OP_MOE_GROUPED_WCODEC})
+    coll_kinds = frozenset({MG_OP_ALLREDUCE, MG_OP_CROSSING_SUM_NORM, MG_OP_ROUTER_SUBSPACE_ALLREDUCE, MG_OP_EP_RDMA_DISPATCH, MG_OP_EP_RDMA_COMBINE})
+
+    def _is_lin(nd: Any) -> bool:
+        ad = getattr(nd, "attrs", None) or {}
+        return int(getattr(nd, "kind", -1)) in lin_kinds or "contract" in ad or str(ad.get("op_kind", "")).strip().lower() in ("linear", "wcodec_linear", "gemm", "contract", "gate_up_act", "moe")
+
+    def _is_norm(nd: Any) -> bool:
+        ad = getattr(nd, "attrs", None) or {}
+        return int(getattr(nd, "kind", -1)) == MG_OP_RMS_NORM or str(ad.get("op_kind", "")).strip().lower() in ("rms_norm", "rmsnorm")
+
+    def _wkey(nd: Any) -> str | None:
+        ad = getattr(nd, "attrs", None) or {}
+        if isinstance(ad.get("weight_key"), str):
+            return str(ad["weight_key"])
+        inps = [nm for nm in (getattr(nd, "inputs", ()) or ()) if nm is not None]
+        for nm in inps[1:]:
+            v = val_map.get(nm)
+            if v is not None and (str(getattr(getattr(v, "domain", None), "value", "")).lower() == "weight" or int(getattr(v, "buf_kind", -1)) == MG_BUF_WEIGHT):
+                return nm
+        return inps[1] if len(inps) >= 2 else None
+
+    prod_idx: dict[str, int] = {}
+    cons_idxs: dict[str, list[int]] = {}
+    for i, nd in enumerate(nodes):
+        for o in getattr(nd, "outputs", ()) or ():
+            if o is not None:
+                prod_idx[o] = i
+        for x in getattr(nd, "inputs", ()) or ():
+            if x is not None:
+                cons_idxs.setdefault(x, []).append(i)
+
+    # 1. H·H = I involutive pair detection via E-graph.
+    repr_specs = {i: sp for i, nd in enumerate(nodes) if (sp := _extract_repr_convert_spec(nd, repr_kinds)) is not None}
+    cancelled_pairs: list[tuple[str, str]] = []
+    for ib, sb in repr_specs.items():
+        inps_b = getattr(nodes[ib], "inputs", ()) or ()
+        ia = prod_idx.get(inps_b[0]) if (inps_b and inps_b[0] is not None) else None
+        if ia is not None and ia in repr_specs and ia != ib and _egraph_proves_fwht_involution(repr_specs[ia][0], repr_specs[ia][1], sb[0], sb[1]):
+            cancelled_pairs.append((node_ids[ia], node_ids[ib]))
+
+    lin_side: dict[int, str] = {}
+    lin_norm_nid: dict[int, str | None] = {}
+    lin_norm_wk: dict[int, str | None] = {}
+    lin_gid: dict[int, str | None] = {}
+    lin_elim: dict[int, int] = {}
+    lin_rule: dict[int, str] = {}
+    witnesses: list[EquivalenceWitness] = []
+    seen_w: set[EquivalenceWitness] = set()
+    shared_groups: list[tuple[str, tuple[str, ...]]] = []
+    norm_wmap: dict[str, list[str]] = {}
+    abs_norms: list[str] = []
+    abs_norm_set: set[str] = set()
+    norm_idxs: set[int] = set()
+
+    def _add_ws(ws: Sequence[EquivalenceWitness]) -> None:
+        for w in ws:
+            if w not in seen_w:
+                seen_w.add(w)
+                witnesses.append(w)
+
+    def _mside(old: str | None, new: str) -> str:
+        return new if (old is None or old == new) else "both"
+
+    # 2. RMSNorm -> Linear(W) gauge groups (direct or via FWHT64 convert).
+    for i, nd in enumerate(nodes):
+        outs = getattr(nd, "outputs", ()) or ()
+        if not _is_norm(nd) or not outs or outs[0] is None:
+            continue
+        ad = getattr(nd, "attrs", None) or {}
+        inps = [nm for nm in (getattr(nd, "inputs", ()) or ()) if nm is not None]
+        nwk = str(ad["norm_weight_key"]) if isinstance(ad.get("norm_weight_key"), str) else (inps[1] if len(inps) >= 2 else None)
+        lcons: list[int] = []
+        for ci in cons_idxs.get(outs[0], ()):
+            if ci == i:
+                continue
+            if _is_lin(nodes[ci]):
+                lcons.append(ci)
+            elif ci in repr_specs and repr_specs[ci][1] == "fwht64":
+                couts = getattr(nodes[ci], "outputs", ()) or ()
+                if couts and couts[0] is not None:
+                    lcons.extend(cj for cj in cons_idxs.get(couts[0], ()) if _is_lin(nodes[cj]))
+        if not lcons:
+            continue
+        ok, rule, ws = _egraph_prove_ortho_absorption(has_norm=True, side="in")
+        if not ok:
+            continue
+        _add_ws(ws)
+        norm_idxs.add(i)
+        nid = node_ids[i]
+        for ci in lcons:
+            lin_side[ci] = _mside(lin_side.get(ci), "in")
+            lin_norm_nid[ci], lin_norm_wk[ci], lin_gid[ci] = nid, nwk, nid
+            lin_elim[ci] = lin_elim.get(ci, 0) + 1
+            lin_rule[ci] = rule
+            wk = _wkey(nodes[ci])
+            if nwk is not None and wk is not None and wk not in norm_wmap.setdefault(nwk, []):
+                norm_wmap[nwk].append(wk)
+        if nwk is not None and nwk not in abs_norm_set:
+            abs_norms.append(nwk)
+            abs_norm_set.add(nwk)
+        if len(lcons) >= 2:
+            shared_groups.append((nid, tuple(node_ids[ci] for ci in lcons)))
+
+    # 3. OrthoWrap(FWHT64) -> Linear(W) and Linear(W) -> FWHT64 / residual stream.
+    for i, nd in enumerate(nodes):
+        if not _is_lin(nd):
+            continue
+        inps = [nm for nm in (getattr(nd, "inputs", ()) or ()) if nm is not None]
+        outs = [nm for nm in (getattr(nd, "outputs", ()) or ()) if nm is not None]
+        ad = getattr(nd, "attrs", None) or {}
+        if inps and i not in lin_side:
+            pi = prod_idx.get(inps[0])
+            if (pi is not None and pi in repr_specs and repr_specs[pi][1] == "fwht64") or _value_carries_fwht64(val_map.get(inps[0])) or _norm_basis_tag(ad.get("in_basis", ad.get("ortho_wrap", ""))) == "fwht64":
+                ok, rule, ws = _egraph_prove_ortho_absorption(has_norm=False, side="in")
+                if ok:
+                    _add_ws(ws)
+                    lin_side[i], lin_elim[i], lin_rule[i] = "in", lin_elim.get(i, 0) + 1, rule
+        if outs:
+            feeds_had = _norm_basis_tag(ad.get("out_basis", "")) == "fwht64"
+            for ci in cons_idxs.get(outs[0], ()):
+                if feeds_had:
+                    break
+                if (ci in repr_specs and repr_specs[ci][1] == "fwht64") or ci in norm_idxs:
+                    feeds_had = True
+                else:
+                    cn = nodes[ci]
+                    ck, cok = int(getattr(cn, "kind", -1)), str((getattr(cn, "attrs", None) or {}).get("op_kind", "")).strip().lower()
+                    if ck in (MG_OP_ELEMENTWISE, MG_OP_ALLREDUCE, MG_OP_CROSSING_SUM_NORM) or cok in ("add", "c0_add", "residual_add", "transfer"):
+                        if any(cj in norm_idxs for co in (getattr(cn, "outputs", ()) or ()) if co is not None for cj in cons_idxs.get(co, ())):
+                            feeds_had = True
+            if feeds_had:
+                ns = _mside(lin_side.get(i), "out")
+                ok, rule, ws = _egraph_prove_ortho_absorption(has_norm=(lin_norm_wk.get(i) is not None), side=ns)
+                if ok:
+                    _add_ws(ws)
+                    lin_side[i], lin_elim[i], lin_rule[i] = ns, lin_elim.get(i, 0) + 1, rule
+
+    # 4. Boundary embedding / LM-head & ordered spec emission.
+    eff_embed, eff_lm_head, eff_final_norm = embed_weight_key, lm_head_weight_key, final_norm_weight_key
+    lm_idx: int | None = None
+    for i, nd in enumerate(nodes):
+        ad = getattr(nd, "attrs", None) or {}
+        okind = str(ad.get("op_kind", "")).strip().lower()
+        if eff_embed is None and (int(getattr(nd, "kind", -1)) == MG_OP_EMBEDDING or okind == "embedding"):
+            eff_embed = _wkey(nd)
+        if eff_lm_head is None and _is_lin(nd) and ("lm_head" in node_ids[i].lower() or bool(ad.get("is_lm_head", False))):
+            eff_lm_head, lm_idx = _wkey(nd), i
+            eff_final_norm = eff_final_norm if eff_final_norm is not None else lin_norm_wk.get(i)
+
+    absorbed_specs: list[AbsorbedLinearSpec] = []
+    rot_weights: list[str] = [eff_embed] if eff_embed is not None else []
+    rot_wset: set[str] = set(rot_weights)
+    rot_biases: list[str] = []
+    for i in sorted(lin_side.keys()):
+        if i == lm_idx:
+            continue
+        nd = nodes[i]
+        wk = _wkey(nd)
+        if wk is None:
+            continue
+        side = lin_side[i]
+        ad = getattr(nd, "attrs", None) or {}
+        inps = [nm for nm in (getattr(nd, "inputs", ()) or ()) if nm is not None]
+        bk = (str(ad["bias_key"]) if isinstance(ad.get("bias_key"), str) else (inps[2] if len(inps) >= 3 else None)) if side in ("out", "both") else None
+        absorbed_specs.append(AbsorbedLinearSpec(
+            node_id=node_ids[i], weight_key=wk, side=side, norm_node_id=lin_norm_nid.get(i),
+            norm_weight_key=lin_norm_wk.get(i), bias_key=bk, basis=norm_basis,
+            gauge_group_id=lin_gid.get(i), eliminated_runtime_fwhts=lin_elim.get(i, 1),
+            egraph_rule=lin_rule.get(i, "egraph:absorb_fwht64:linear"),
+        ))
+        if wk not in rot_wset:
+            rot_weights.append(wk)
+            rot_wset.add(wk)
+        if bk is not None:
+            rot_biases.append(bk)
+    if eff_lm_head is not None and eff_lm_head not in rot_wset:
+        rot_weights.append(eff_lm_head)
+
+    hom_edges: list[str] = []
+    ref_edges: list[tuple[str, str]] = []
+    for i, nd in enumerate(nodes):
+        ad = getattr(nd, "attrs", None) or {}
+        okind = str(ad.get("op_kind", "")).strip().lower()
+        if not (int(getattr(nd, "kind", -1)) in coll_kinds or ad.get("collective") or ad.get("transfer_edge") or okind in _COLL_KIND_ALIASES or okind == "transfer"):
+            continue
+        mk = str(ad.get("monoid_kind", ad.get("monoid", "c0_add"))).strip().lower()
+        ok, _ = _fold_monoid_is_fwht_homomorphic(ENode("fold_monoid", (), (("monoid_kind", mk),)))
+        (hom_edges.append(node_ids[i]) if ok else ref_edges.append((node_ids[i], f"non_homomorphic:{mk}")))
+    for edge in tile_transfer_edges:
+        ok, reason = _classify_transfer_edge_fwht_homomorphic(edge)
+        eid = str(getattr(edge, "edge_id", ""))
+        (hom_edges.append(eid) if ok else ref_edges.append((eid, reason)))
+
+    return OrthoAbsorptionPlan(
+        basis=norm_basis, absorbed_linears=tuple(absorbed_specs),
+        norm_to_weights=tuple((nk, tuple(wks)) for nk, wks in norm_wmap.items()),
+        shared_norm_gauge_groups=tuple(shared_groups), rotated_weight_keys=tuple(rot_weights),
+        rotated_bias_keys=tuple(rot_biases), absorbed_norm_keys=tuple(abs_norms),
+        embed_weight_key=eff_embed, lm_head_weight_key=eff_lm_head, final_norm_weight_key=eff_final_norm,
+        cancelled_ortho_pairs=tuple(cancelled_pairs), homomorphic_edge_ids=tuple(hom_edges),
+        refused_edge_ids=tuple(ref_edges),
+        eliminated_runtime_fwhts=2 * len(cancelled_pairs) + sum(sp.eliminated_runtime_fwhts for sp in absorbed_specs),
+        layers_processed=max(len(norm_idxs), len(absorbed_specs)), witnesses=tuple(witnesses),
+    )

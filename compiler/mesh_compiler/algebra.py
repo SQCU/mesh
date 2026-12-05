@@ -71,6 +71,7 @@ def tag_interval(lo: int, hi: int) -> int:
     return (int(lo) & 0xFF) | ((int(hi) & 0xFF) << 8)
 
 
+# Sealed wire-ABI op IDs mirroring rdma/mesh-reduce.h (bind via resolve_wire_op(PureMonoid, CodecExpr)).
 RED_NONE = 0
 RED_SUM_F32 = red_op(ALG_C0_COMM, 1)
 RED_MAX_F32 = red_op(ALG_C0_COMM, 2)
@@ -176,79 +177,52 @@ def resolve_wire_op(monoid: PureMonoid | MonoidKind, codec_expr: object) -> int:
 
 @dataclass(frozen=True)
 class AlgebraicOp:
+    """Wire-op descriptor backed by a dtype-free ``PureMonoid`` (carries no C-style dtype)."""
+
     name: str
     op: int
     alg_class: int
-    dtype: torch.dtype
-    identity: tuple        # R14 padding identity values per structural lane
+    identity: tuple[float | int, ...]  # R14 padding identity values per structural lane
     wire_amp_ideal: float  # ideal wire/logical amplification under in-switch coalescing (1.0 for C0/C1/C2)
 
+    @property
+    def pure_monoid(self) -> PureMonoid:
+        return monoid_of_op(self.op)
 
-REGISTRY = {
-    RED_SUM_F32: AlgebraicOp("sum_f32", RED_SUM_F32, ALG_C0_COMM, torch.float32, (0.0,), 1.0),
-    RED_MAX_F32: AlgebraicOp("max_f32", RED_MAX_F32, ALG_C0_COMM, torch.float32, (-math.inf,), 1.0),
-    RED_MIN_F32: AlgebraicOp("min_f32", RED_MIN_F32, ALG_C0_COMM, torch.float32, (math.inf,), 1.0),
-    RED_SUM_I32: AlgebraicOp("sum_i32", RED_SUM_I32, ALG_C0_COMM, torch.int32, (0,), 1.0),
-    RED_SUM_I64: AlgebraicOp("sum_i64", RED_SUM_I64, ALG_C0_COMM, torch.int64, (0,), 1.0),
-    RED_SUM_F16: AlgebraicOp("sum_f16", RED_SUM_F16, ALG_C0_COMM, torch.float16, (0.0,), 1.0),
-    RED_MAX_F16: AlgebraicOp("max_f16", RED_MAX_F16, ALG_C0_COMM, torch.float16, (-math.inf,), 1.0),
-    RED_MIN_F16: AlgebraicOp("min_f16", RED_MIN_F16, ALG_C0_COMM, torch.float16, (math.inf,), 1.0),
-    RED_SUM_BF16: AlgebraicOp("sum_bf16", RED_SUM_BF16, ALG_C0_COMM, torch.bfloat16, (0.0,), 1.0),
-    RED_MAX_BF16: AlgebraicOp("max_bf16", RED_MAX_BF16, ALG_C0_COMM, torch.bfloat16, (-math.inf,), 1.0),
-    RED_MIN_BF16: AlgebraicOp("min_bf16", RED_MIN_BF16, ALG_C0_COMM, torch.bfloat16, (math.inf,), 1.0),
-    RED_SUM_HAD_I8: AlgebraicOp("sum_had_i8", RED_SUM_HAD_I8, ALG_C0_COMM, torch.int8, (0,), 8.5 / 16.0),
-    RED_SUM_HAD_I6: AlgebraicOp("sum_had_i6", RED_SUM_HAD_I6, ALG_C0_COMM, torch.uint8, (0,), 6.5 / 16.0),
+
+REGISTRY: dict[int, AlgebraicOp] = {
+    RED_SUM_F32: AlgebraicOp("sum_f32", RED_SUM_F32, ALG_C0_COMM, (0.0,), 1.0),
+    RED_MAX_F32: AlgebraicOp("max_f32", RED_MAX_F32, ALG_C0_COMM, (-math.inf,), 1.0),
+    RED_MIN_F32: AlgebraicOp("min_f32", RED_MIN_F32, ALG_C0_COMM, (math.inf,), 1.0),
+    RED_SUM_I32: AlgebraicOp("sum_i32", RED_SUM_I32, ALG_C0_COMM, (0,), 1.0),
+    RED_SUM_I64: AlgebraicOp("sum_i64", RED_SUM_I64, ALG_C0_COMM, (0,), 1.0),
+    RED_SUM_F16: AlgebraicOp("sum_f16", RED_SUM_F16, ALG_C0_COMM, (0.0,), 1.0),
+    RED_MAX_F16: AlgebraicOp("max_f16", RED_MAX_F16, ALG_C0_COMM, (-math.inf,), 1.0),
+    RED_MIN_F16: AlgebraicOp("min_f16", RED_MIN_F16, ALG_C0_COMM, (math.inf,), 1.0),
+    RED_SUM_BF16: AlgebraicOp("sum_bf16", RED_SUM_BF16, ALG_C0_COMM, (0.0,), 1.0),
+    RED_MAX_BF16: AlgebraicOp("max_bf16", RED_MAX_BF16, ALG_C0_COMM, (-math.inf,), 1.0),
+    RED_MIN_BF16: AlgebraicOp("min_bf16", RED_MIN_BF16, ALG_C0_COMM, (math.inf,), 1.0),
+    RED_SUM_HAD_I8: AlgebraicOp("sum_had_i8", RED_SUM_HAD_I8, ALG_C0_COMM, (0,), 8.5 / 16.0),
+    RED_SUM_HAD_I6: AlgebraicOp("sum_had_i6", RED_SUM_HAD_I6, ALG_C0_COMM, (0,), 6.5 / 16.0),
     RED_ONLINE_SOFTMAX_F32: AlgebraicOp(
-        "online_softmax_f32", RED_ONLINE_SOFTMAX_F32, ALG_C1_LIFTED, torch.float32, (-math.inf, 0.0, 0.0), 1.0
+        "online_softmax_f32", RED_ONLINE_SOFTMAX_F32, ALG_C1_LIFTED, (-math.inf, 0.0, 0.0), 1.0
     ),
     RED_WELFORD_F32: AlgebraicOp(
-        "welford_f32", RED_WELFORD_F32, ALG_C1_LIFTED, torch.float32, (0.0, 0.0, 0.0), 1.0
+        "welford_f32", RED_WELFORD_F32, ALG_C1_LIFTED, (0.0, 0.0, 0.0), 1.0
     ),
     RED_ONLINE_LSE_F32: AlgebraicOp(
-        "online_lse_f32", RED_ONLINE_LSE_F32, ALG_C1_LIFTED, torch.float32, (-math.inf, 0.0), 1.0
+        "online_lse_f32", RED_ONLINE_LSE_F32, ALG_C1_LIFTED, (-math.inf, 0.0), 1.0
     ),
     RED_GUMBEL_MAX_F32: AlgebraicOp(
-        "gumbel_max_f32", RED_GUMBEL_MAX_F32, ALG_C1_LIFTED, torch.float32, (-math.inf, -1.0, -math.inf), 1.0
+        "gumbel_max_f32", RED_GUMBEL_MAX_F32, ALG_C1_LIFTED, (-math.inf, -1.0, -math.inf), 1.0
     ),
     RED_AFFINE_SCAN_F32: AlgebraicOp(
-        "affine_scan_f32", RED_AFFINE_SCAN_F32, ALG_C2_INTERVAL, torch.float32, (1.0, 0.0), 1.0
+        "affine_scan_f32", RED_AFFINE_SCAN_F32, ALG_C2_INTERVAL, (1.0, 0.0), 1.0
     ),
     RED_MATRIX_SCAN_F32: AlgebraicOp(
-        "matrix_scan_f32", RED_MATRIX_SCAN_F32, ALG_C2_INTERVAL, torch.float32, (1.0, 0.0), 1.0
+        "matrix_scan_f32", RED_MATRIX_SCAN_F32, ALG_C2_INTERVAL, (1.0, 0.0), 1.0
     ),
 }
-
-ALGEBRAIC_OPS = REGISTRY
-
-
-def op_for_aten(target: Any, dtype: torch.dtype) -> int | None:
-    aten = torch.ops.aten
-    if target in (aten.add.Tensor, aten.sum.dim_IntList, aten.mm.default, aten.bmm.default, aten.addmm.default):
-        if dtype == torch.float32:
-            return RED_SUM_F32
-        if dtype == torch.float16:
-            return RED_SUM_F16
-        if dtype == torch.bfloat16:
-            return RED_SUM_BF16
-        if dtype == torch.int32:
-            return RED_SUM_I32
-        if dtype == torch.int64:
-            return RED_SUM_I64
-    if target in (aten.maximum.default, aten.amax.default):
-        if dtype == torch.float32:
-            return RED_MAX_F32
-        if dtype == torch.float16:
-            return RED_MAX_F16
-        if dtype == torch.bfloat16:
-            return RED_MAX_BF16
-    if target in (aten.minimum.default, aten.amin.default):
-        if dtype == torch.float32:
-            return RED_MIN_F32
-        if dtype == torch.float16:
-            return RED_MIN_F16
-        if dtype == torch.bfloat16:
-            return RED_MIN_BF16
-    return None
 
 
 def leaf_tag(op: int, rank_index: int) -> int:

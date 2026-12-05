@@ -18,7 +18,10 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 import math
 import operator
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .codec_algebra import CodecDescriptor
 
 import torch
 import torch.fx as fx
@@ -640,7 +643,7 @@ def resolve_ir_edge_codec(
 ) -> tuple[StorageCodec, Any]:
     from .codec_algebra import (
         DEFAULT_MINIMAL_ACT_CODEC, DEFAULT_MINIMAL_WEIGHT_CODEC,
-        lower_atom_to_storage_codec, lower_expr_to_descriptor,
+        lower_atom_to_storage_codec,
     )
 
     if coded_ir is not None and isinstance(reps := getattr(coded_ir, "representations", None), dict):
@@ -654,8 +657,6 @@ def resolve_ir_edge_codec(
             if (rep := reps.get(k)) is not None:
                 expr = rep.codec
                 sc = lower_atom_to_storage_codec(expr)
-                if sc is None and (desc := lower_expr_to_descriptor(expr)) is not None:
-                    sc = desc.to_legacy_storage_codec()
                 return (sc if sc is not None else StorageCodec.STREAM_LUT_I8), expr
     return StorageCodec.STREAM_LUT_I8, (
         DEFAULT_MINIMAL_WEIGHT_CODEC if domain == DataDomain.WEIGHT else DEFAULT_MINIMAL_ACT_CODEC
@@ -667,13 +668,9 @@ def pack_stream_lut_tile_plan_u6(
     *, depth_idx: int = 0, existing_plan: Any = None,
 ) -> tuple[int, TilePlan | None]:
     """Pack AOT-solved ``tile_plan.tile_plan_id`` into ``op.u[6]`` bits 16..18."""
-    from .codec_algebra import CODEC_DESC_MAGIC, AtomId, CodecDescriptor
+    from .codec_algebra import AtomId, CodecDescriptor
 
-    cid_i = int(codec_id)
-    if cid_i & CODEC_DESC_MAGIC:
-        cdesc = CodecDescriptor.unpack_u32(cid_i)
-    else:
-        cdesc = CodecDescriptor.from_legacy(cid_i, depth_idx)
+    cdesc = CodecDescriptor.from_u32(int(codec_id), depth_idx=depth_idx)
     if cdesc.atom not in (AtomId.STREAM_LUT_I8, AtomId.ZERO):
         return int(u6), None
     b_bits = 0.0 if cdesc.atom == AtomId.ZERO else float(((int(u6) >> 22) & 0x7) or 2)
@@ -681,10 +678,10 @@ def pack_stream_lut_tile_plan_u6(
     return (int(u6) & ~(0x7 << 16)) | ((int(tp.tile_plan_id) & 0x7) << 16), tp
 
 
-def decode_codec_descriptor(codec_id: int, depth_idx: int = 0) -> Any:
+def decode_codec_descriptor(codec_id: int, depth_idx: int = 0) -> CodecDescriptor:
     from .codec_algebra import CodecDescriptor
 
-    return CodecDescriptor.from_legacy(int(codec_id), depth_idx=int(depth_idx) & 63)
+    return CodecDescriptor.from_u32(int(codec_id), depth_idx=int(depth_idx) & 63)
 
 
 # ---- Canonical Direct FX Graph -> MeshIRGraph Lifter ----
@@ -1046,9 +1043,25 @@ def lift_fx_to_mesh_ir(
             softcap = float(fx_node.args[9]) if len(fx_node.args) > 9 else 0.0
             depth_idx = int(fx_node.args[10]) if len(fx_node.args) > 10 else int(fx_node.kwargs.get("depth_idx", 0))
             if isinstance(x_arg, fx.Node) and isinstance(wp_arg, fx.Node) and isinstance(vr_arg, fx.Node):
+                from .codec_algebra import ATOM_INT8, CodecExpr, ResidualCode
+
                 x_sh, x_dt, x_dev, _ = node_meta_info_sym(x_arg)
                 vr_sh, _, _ = node_meta_info(vr_arg)
                 cdesc = decode_codec_descriptor(codec_id, depth_idx)
+                res_rank = int(vr_sh[0]) if (vr_sh and len(vr_sh) >= 1) else 0
+                base_expr = cdesc.to_codec_expr()
+                cexpr: CodecExpr = (
+                    ResidualCode(
+                        base=base_expr,
+                        residual=ATOM_INT8,
+                        rank_r=res_rank,
+                        n_total=n_out,
+                        k_total=k_in,
+                        mmse_gauge=True,
+                    )
+                    if res_rank > 0
+                    else base_expr
+                )
                 nodes.append(IRNode(
                     kind=MG_OP_WCODEC_LINEAR, mg_dtype=torch_to_mg_dtype(x_dt),
                     inputs=[
@@ -1057,12 +1070,12 @@ def lift_fx_to_mesh_ir(
                         ur_arg.name if isinstance(ur_arg, fx.Node) else None, vr_arg.name,
                     ],
                     outputs=[fx_node.name],
-                    u=[leading_m_from_dims(x_sh) if x_sh else 1, n_out, k_in, codec_id, int(ExecCodomain.AUTO), 0, 0, 0],
+                    u=[leading_m_from_dims(x_sh) if x_sh else 1, n_out, k_in, cdesc.pack_u32(), int(ExecCodomain.AUTO), 0, 0, 0],
                     f=[softcap, 0.0, 0.0, 0.0], region_id=cur_region, branch_id=cur_branch,
                     attrs={
-                        "fx_node": fx_node.name, "codec_desc": cdesc,
-                        "codec": cdesc.to_legacy_storage_codec() or StorageCodec.LUT4_16,
-                        "residual_rank": int(vr_sh[0]) if (vr_sh and len(vr_sh) >= 1) else 0,
+                        "fx_node": fx_node.name, "codec_desc": cdesc, "codec_descriptor": cdesc,
+                        "codec_expr": cexpr, "codec": cdesc.label(),
+                        "residual_rank": res_rank,
                         "antithetic_depth_idx": depth_idx & 63, "device": x_dev,
                     },
                 ))
@@ -1085,11 +1098,11 @@ def lift_fx_to_mesh_ir(
                         acc_arg.name if isinstance(acc_arg, fx.Node) else None,
                     ],
                     outputs=[fx_node.name],
-                    u=[leading_m_from_dims(x_sh) if x_sh else 1, n_out, k_in, codec_id, exec_cd, 1 if isinstance(acc_arg, fx.Node) else 0, 0, 0],
+                    u=[leading_m_from_dims(x_sh) if x_sh else 1, n_out, k_in, cdesc.pack_u32(), exec_cd, 1 if isinstance(acc_arg, fx.Node) else 0, 0, 0],
                     f=[softcap, 0.0, 0.0, 0.0], region_id=cur_region, branch_id=cur_branch,
                     attrs={
-                        "fx_node": fx_node.name, "codec_desc": cdesc,
-                        "codec": cdesc.to_legacy_storage_codec() or StorageCodec.LUT4_16,
+                        "fx_node": fx_node.name, "codec_desc": cdesc, "codec_descriptor": cdesc,
+                        "codec_expr": cdesc.to_codec_expr(), "codec": cdesc.label(),
                         "antithetic_depth_idx": depth_idx & 63, "device": x_dev,
                     },
                 ))
