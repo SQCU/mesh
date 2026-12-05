@@ -58,7 +58,7 @@ def ccheck(name, ok, detail=""):
 _, model, _ = run(["sysctl", "-n", "hw.model"])
 home = pathlib.Path(f"/Users/{admin_user}") if admin_user and pathlib.Path(f"/Users/{admin_user}").exists() else pathlib.Path.home()
 
-print("-- Desk Authorization Gate (6/6 required before unplugging & racking) --")
+print("-- Desk Authorization Gate (5/5 required before unplugging & racking) --")
 _, fv, _ = run(["fdesetup", "status"])
 acheck("1. FileVault OFF", fv == "FileVault is Off.", fv)
 
@@ -72,20 +72,17 @@ bp_ok = (
     and bool(re.search(r"Kernel CTRR Status:\s*Disabled|\(sip2\):\s*1", bpt))
     and ("status: disabled" in csrt.lower() or bool(re.search(r"Kext Signing:\s*disabled", csrt, re.I)))
 )
-acheck("2. 1TR bputil -k -c -a (Permissive)", bp_ok, "Permissive+3pKext+CTRR-off+SIP-Kext-off" if bp_ok else "run bputil -k -c -a in 1TR")
-
-_, sp, spe = run(["spctl", "kext-consent", "status"])
-acheck("3. 1TR spctl kext-consent DISABLED", "DISABLED" in (sp + spe).upper(), (sp + " " + spe).strip())
+acheck("2. 1TR Permissive (bputil -k -c + csrutil)", bp_ok, "Permissive+3pKext+CTRR-off+SIP-Kext-off" if bp_ok else "run bputil -k -c && csrutil enable --without kext in 1TR")
 
 _, rdma, _ = run(["rdma_ctl", "status"])
-acheck("4. 1TR rdma_ctl enabled", rdma.lower() == "enabled", rdma)
+acheck("3. 1TR rdma_ctl enabled", rdma.lower() == "enabled", rdma)
 
 rc_ts, ts_out, _ = run(["sudo", "-n", "/System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Support/tccstate"])
 sc = pe = False
 if rc_ts == 0 and "<plist" in ts_out:
     pl = plistlib.loads(ts_out.encode())
     sc, pe = bool(pl.get("screenCapture")), bool(pl.get("postEvent"))
-acheck("5. Screen Sharing TCC (tccstate)", sc and pe, f"screenCapture={sc} postEvent={pe}")
+acheck("4. Screen Sharing TCC (tccstate)", sc and pe, f"screenCapture={sc} postEvent={pe}")
 
 ak = home / ".ssh" / "authorized_keys"
 ssh_ok = (
@@ -94,7 +91,7 @@ ssh_ok = (
     and ak.exists()
     and ak.stat().st_size > 0
 )
-acheck("6. SSH + keys + passwordless sudo", ssh_ok, str(ak))
+acheck("5. SSH + keys + passwordless sudo", ssh_ok, str(ak))
 
 if gate_mode == "full":
     print("\n-- Remote Convergence State (converged over SSH via ./bootstrap.sh --converge <NODE>) --")
@@ -138,7 +135,7 @@ if gate_mode == "full":
            (venv / "bin/python").exists() and bool(list((venv / "lib").glob("python*/site-packages/mesh_no_numpy.pth"))),
            str(venv))
 
-print(f"\nAUTH GATE: {'6/6 PASSED — UNPLUG & RACK NOW' if auth_fails == 0 else f'{auth_fails} FAILED — DO NOT UNPLUG YET'}")
+print(f"\nAUTH GATE: {'5/5 PASSED — UNPLUG & RACK NOW' if auth_fails == 0 else f'{auth_fails} FAILED — DO NOT UNPLUG YET'}")
 if gate_mode == "full":
     print(f"CONVERGED: {'ALL READY' if conv_fails == 0 else f'{conv_fails} PENDING (run ./bootstrap.sh --converge <NODE>)'}")
     sys.exit(1 if (auth_fails or conv_fails) else 0)

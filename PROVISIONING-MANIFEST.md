@@ -12,32 +12,31 @@ Create local admin `<ADMIN_USER>`, leave **FileVault = OFF**, skip Apple Account
 
 ### 2. RecoveryOS `1TR` (hold Power button → Options → Continue → Utilities → Terminal)
 ```bash
-bputil -k -c -a
-spctl kext-consent disable
+bputil -k -c
+csrutil enable --without kext
 rdma_ctl enable
 reboot
 ```
-*(`bputil -k -c -a` sets Permissive Security, 3rd-party kexts ON, Kernel CTRR OFF, and SIP Kext Signing OFF in one command; `spctl kext-consent disable` removes per-kext consent; `rdma_ctl enable` writes `rdma-enable=1` to NVRAM — exit 77 outside 1TR.)*
+*(Apple Silicon `LocalPolicy` breakdown: `bputil -k -c` sets `smb2=1` [3rd-party `AuxKC` trusted] and `sip2=1` [Kernel CTRR disabled, entering **Permissive Security** `smb0 && smb1 = 1`]; `csrutil enable --without kext` sets `sip0` [`Kext Signing: disabled`], which `bputil` has no flag for and which is required for ad-hoc/unsigned M6 RDMA and EL1 kexts; `rdma_ctl enable` writes `rdma-enable=1` to NVRAM [exit 77 outside 1TR]. Note: do **not** rely on Intel-era `spctl kext-consent disable` — on Apple Silicon, `AuxKC` approval is bound to the SEP-signed `LocalPolicy` `auxp`/`auxi` hashes and still requires System Settings → Privacy & Security → Allow over VNC or console unless MDM Bootstrap Token is enrolled.)*
 
 ### 3. Screen Sharing TCC (1 switch on desktop, ~5 s)
 **System Settings → General → Sharing → Screen Sharing → ON** (if already ON, toggle OFF → ON).
-*(Apple's `kickstart` binds TCP `:5900` but cannot grant TCC `ScreenCapture` / `PostEvent` on macOS 12.1+/15/26. This single switch is your remote GUI lifeline forever.)*
+*(Apple's `kickstart` binds TCP `:5900` on macOS 12.1+/15/26/27, but cannot grant TCC `ScreenCapture` / `PostEvent`. This single switch is your remote GUI lifeline forever — enabling remote `AuxKC` kext approval and macOS 27 Local Network approval over VNC without ever touching the chassis again.)*
 
-### 4. Authorize SSH + Root + Verify 6/6 Gate (last physical keystroke, ~2 s)
+### 4. Authorize SSH + Root + Verify 5/5 Gate (last physical keystroke, ~2 s)
 ```bash
 curl -fsSL https://raw.githubusercontent.com/SQCU/mesh/main/bootstrap.sh | sudo bash
 ```
 
-Desk `bootstrap.sh` does **zero** builds, **zero** toolchains, and **zero** downloads beyond `keys/authorized_keys`. It opens `sshd :22`, merges `keys/authorized_keys`, writes `visudo`-checked `/etc/sudoers.d/mesh` (`NOPASSWD: ALL`), enables `screensharing` + ARD `naprivs` + firewall OFF, and checks the **6 irreducible authorization invariants**:
+Desk `bootstrap.sh` does **zero** builds, **zero** toolchains, and **zero** downloads beyond `keys/authorized_keys`. It opens `sshd :22`, merges `keys/authorized_keys`, writes `visudo`-checked `/etc/sudoers.d/mesh` (`NOPASSWD: ALL`), enables `screensharing` + ARD `naprivs` + firewall OFF, and checks the **5 irreducible Apple Silicon authorization invariants**:
 
 1. `FileVault OFF`
-2. `1TR bputil -k -c -a` (`Permissive`, 3rd-party kexts ON, CTRR OFF, SIP Kext Signing OFF)
-3. `1TR spctl kext-consent DISABLED`
-4. `1TR rdma_ctl enabled`
-5. `Screen Sharing TCC` (`tccstate`: `screenCapture=True` AND `postEvent=True`)
-6. `SSH + keys + passwordless sudo` (`sshd :22`, `authorized_keys`, `sudo -n true`)
+2. `1TR Permissive` (`bputil -k -c` + `csrutil enable --without kext`: `Permissive`, `smb2=1` 3rd-party kexts ON, `sip2=1` CTRR OFF, `sip0` SIP Kext Signing OFF)
+3. `1TR rdma_ctl enabled`
+4. `Screen Sharing TCC` (`tccstate`: `screenCapture=True` AND `postEvent=True`)
+5. `SSH + keys + passwordless sudo` (`sshd :22`, `authorized_keys`, `sudo -n true`)
 
-When it prints **`AUTH GATE: 6/6 PASSED — UNPLUG & RACK NOW`**, unplug HDMI + keyboard and rack the machine immediately. Never touch it physically again.
+When it prints **`AUTH GATE: 5/5 PASSED — UNPLUG & RACK NOW`**, unplug HDMI + keyboard and rack the machine immediately. Never touch it physically again.
 
 ---
 
@@ -58,7 +57,7 @@ What `--converge` performs remotely with zero physical touch:
 6. Prints `model`, `user`, `IOPlatformUUID`, `IOPlatformSerialNumber`, and Tailscale IPv4 for [`etc/fleet-ops-roster.json`](etc/fleet-ops-roster.json) and [`etc/mesh-nodes.json`](etc/mesh-nodes.json), and runs the full Auth + Convergence verification (`./bootstrap.sh --check`).
 
 **Post-converge remote finish:**
-- If new M6 RDMA kexts were loaded into `AuxKC`: `ssh <NODE> 'sudo shutdown -r now'`.
+- If new M6 RDMA kexts were staged and `kmutil load` reports `User interaction required`: open VNC (`open vnc://<tailscale-ip>`) → **System Settings → Privacy & Security → Allow** → authenticate → **Restart** (updates SEP-signed `LocalPolicy` `auxp`/`auxi`).
 - On macOS 27+, if `io.mesh.bridge` (`mesh-heartbeat`) logs `EHOSTUNREACH` on `ff02::1`: open VNC (`open vnc://<tailscale-ip>`), toggle **System Settings → Privacy & Security → Local Network → `mesh-heartbeat` = ON** (never `launchctl bootout gui/<uid>` while the prompt is open), then `ssh <NODE> 'launchctl kill SIGHUP "user/$(id -u)/io.mesh.bridge"'`.
 
 ---
@@ -72,6 +71,6 @@ What `--converge` performs remotely with zero physical touch:
 | Missing gate | Dashboard state | Minimal intervention |
 |---|---|---|
 | `bridge0`, MTU 9000, git drift, `venv`, Xcode/Metal, daemons, `rdma` build | `NEEDS_SSH_SYNC` | `./bootstrap.sh --converge <NODE>` |
-| M6 kexts unloaded, `VNC:OK` (`tccstate` true/true), `consent:ENABLED` | `NEEDS_VNC_ALLOW` | VNC → System Settings → Privacy & Security → Allow → Restart |
-| M6 kexts unloaded, `VNC:TCC-BLOCKED` (`tccstate` false/false), `consent:ENABLED` | `NEEDS_LOCAL_CONSOLE` | Local HDMI+keyboard: Part A Step 3 (Screen Sharing OFF→ON) + Allow kexts (or 1TR `spctl kext-consent disable`) |
-| `Reduced`/`Full` security, SIP-Kext ON, CTRR ON, `rdma_ctl` off, or `consent:ENABLED` | `NEEDS_1TR_PHYSICAL` | Physical 1TR: Part A Step 2 (`bputil -k -c -a`, `spctl kext-consent disable`, `rdma_ctl enable`, `reboot`) |
+| M6 kexts unloaded, `VNC:OK` (`tccstate` true/true) | `NEEDS_VNC_ALLOW` | VNC → System Settings → Privacy & Security → Allow → Restart |
+| M6 kexts unloaded, `VNC:TCC-BLOCKED` (`tccstate` false/false) | `NEEDS_LOCAL_CONSOLE` | Local HDMI+keyboard: Part A Step 3 (Screen Sharing OFF→ON) + System Settings → Privacy & Security → Allow → Restart |
+| `Reduced`/`Full` security, SIP-Kext ON, CTRR ON, or `rdma_ctl` off | `NEEDS_1TR_PHYSICAL` | Physical 1TR: Part A Step 2 (`bputil -k -c`, `csrutil enable --without kext`, `rdma_ctl enable`, `reboot`) |

@@ -135,11 +135,14 @@ State them as facts, never as refusals, and never let one block the rest of a ru
 The complete verbatim standup sequence and verification gate live in
 `PROVISIONING-MANIFEST.md` — do not duplicate or paraphrase it elsewhere:
 
-- **One-time RecoveryOS (`1TR`, physical power-button hold):** `bputil -k -c -a`
-  (Permissive Security, 3rd-party kexts ON, CTRR OFF, SIP Kext Signing OFF),
-  `spctl kext-consent disable`, and `rdma_ctl enable` (exit 77 under booted macOS).
-  Run all three in one physical 1TR visit per machine, forever. Verify and report;
-  never pretend to remediate.
+- **One-time RecoveryOS (`1TR`, physical power-button hold):** `bputil -k -c`
+  (`smb2=1` 3rd-party `AuxKC` ON + `sip2=1` Kernel CTRR OFF → Permissive Security),
+  `csrutil enable --without kext` (`sip0` SIP Kext Signing OFF — `bputil` has no
+  flag for `sip0`), and `rdma_ctl enable` (exit 77 under booted macOS). Run all
+  three in one physical 1TR visit per machine, forever. Do not conflate with
+  Intel-era `spctl kext-consent disable` (Apple Silicon `AuxKC` approval is bound
+  to SEP-signed `LocalPolicy` `auxp`/`auxi` hashes and uses VNC/console Allow).
+  Verify and report; never pretend to remediate.
 - **Screen Sharing TCC (`kTCCServiceScreenCapture` + `kTCCServicePostEvent` for
   `com.apple.screensharing.agent`):** `launchctl` and ARD `kickstart` bind TCP `:5900`
   and set `naprivs`, but cannot grant `ScreenCapture` or `PostEvent` on macOS 12.1+/15/26.

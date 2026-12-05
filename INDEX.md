@@ -7,7 +7,7 @@ other projects, such as a game bot, and old dated records; they are not listed h
 
 ## Start here
 
-- [PROVISIONING-MANIFEST.md](PROVISIONING-MANIFEST.md) + [bootstrap.sh](bootstrap.sh): **the single canonical standup manifest and script (zero optional steps).** Separates the ~2–3 min desk authorization path (`curl ... bootstrap.sh | sudo bash`, 6/6 gate) from remote convergence (`./bootstrap.sh --converge <NODE>`). Replaces all earlier bring-up writeups.
+- [PROVISIONING-MANIFEST.md](PROVISIONING-MANIFEST.md) + [bootstrap.sh](bootstrap.sh): **the single canonical standup manifest and script (zero optional steps).** Separates the ~2–3 min desk authorization path (`curl ... bootstrap.sh | sudo bash`, 5/5 gate) from remote convergence (`./bootstrap.sh --converge <NODE>`). Replaces all earlier bring-up writeups.
 - [design/rubric-actionable.md](design/rubric-actionable.md): the short form of the rubrics. It gives the review
   procedure, what crosses each interface between mesh, collective and data code, and one line for each dimension of
   rubrics M, C and D, with that dimension's line in design/rubrics.md.

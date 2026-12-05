@@ -27,20 +27,20 @@
   <p>Canonical files: <code>PROVISIONING-MANIFEST.md</code> and <code>bootstrap.sh</code>. Anything that can run from another node is excluded from the desk critical path.</p>
 
   <div class="banner">
-    <strong>Desk critical path (authorization only, ~2–3 min once forever):</strong> Setup Assistant → 1TR (3 commands) → 1 switch (Screen Sharing ON) → <code>curl ... bootstrap.sh | sudo bash</code> (~2 s, zero builds) → <code>AUTH GATE: 6/6 PASSED — UNPLUG &amp; RACK NOW</code>.
+    <strong>Desk critical path (authorization only, ~2–3 min once forever):</strong> Setup Assistant → 1TR (3 commands) → 1 switch (Screen Sharing ON) → <code>curl ... bootstrap.sh | sudo bash</code> (~2 s, zero builds) → <code>AUTH GATE: 5/5 PASSED — UNPLUG &amp; RACK NOW</code>.
   </div>
 
   <h2>Part A — Desk Authorization Critical Path <span class="tag t-phys">PHYSICAL · ONCE FOREVER</span></h2>
   <p><strong>1. Setup Assistant:</strong> local admin <code>&lt;ADMIN_USER&gt;</code>, <strong>FileVault = OFF</strong>, skip Apple ID / Find My (<strong>Activation Lock = Disabled</strong>).</p>
   <p><strong>2. RecoveryOS 1TR</strong> (hold Power → Options → Continue → Utilities → Terminal):</p>
-<pre>bputil -k -c -a
-spctl kext-consent disable
+<pre>bputil -k -c
+csrutil enable --without kext
 rdma_ctl enable
 reboot</pre>
   <p><strong>3. Screen Sharing TCC (1 switch):</strong> <strong>System Settings → General → Sharing → Screen Sharing → ON</strong> (OFF→ON if already ON).</p>
-  <p><strong>4. Open SSH + sudo + verify 6/6 Authorization Gate (~2 s, last physical keystroke):</strong></p>
+  <p><strong>4. Open SSH + sudo + verify 5/5 Authorization Gate (~2 s, last physical keystroke):</strong></p>
 <pre>curl -fsSL https://raw.githubusercontent.com/SQCU/mesh/main/bootstrap.sh | sudo bash</pre>
-  <p>Wait for <code>AUTH GATE: 6/6 PASSED — UNPLUG &amp; RACK NOW</code>, then unplug HDMI + keyboard and rack.</p>
+  <p>Wait for <code>AUTH GATE: 5/5 PASSED — UNPLUG &amp; RACK NOW</code>, then unplug HDMI + keyboard and rack.</p>
 
   <h2>Part B — Remote Convergence (After Racking) <span class="tag t-ssh">FROM ANOTHER NODE OVER SSH</span></h2>
 <pre>./bootstrap.sh --converge &lt;ADMIN_USER&gt;@&lt;NODE_ADDR&gt; --bridge-config ~/mesh/etc/bridge/&lt;NODE_CONFIG&gt;.toml</pre>
