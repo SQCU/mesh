@@ -5,6 +5,9 @@
 #import <Metal/Metal.h>
 #import <objc/message.h>
 
+#include "mesh-direct-nhi.h"
+#include <arm_neon.h>
+#include <math.h>
 #include <mach/mach_time.h>
 #include <signal.h>
 #include <stdint.h>
@@ -1232,6 +1235,457 @@ static int run_stage4_direct(const char *mode_name, uint32_t ctrl_idx, uint32_t 
 	return bad == 0 ? 0 : 1;
 }
 
+static int run_direct_fast(const char *mode_name, uint32_t ctrl_idx, uint32_t port_num,
+                           uint32_t wire_tx_hop, uint32_t wire_rx_hop, uint32_t pkt_bytes,
+                           int iters, const char *poll_mode, uint32_t ring_size,
+                           uint64_t ring_flags, uint64_t path_cfg) {
+	const bool is_ping = (strcmp(mode_name, "direct-fast-ping") == 0);
+	const bool payload_poll = (strcmp(poll_mode, "payload") == 0);
+	if (pkt_bytes < 4u || (pkt_bytes & 3u) != 0u || pkt_bytes > 65536u) {
+		fprintf(stderr, "direct-fast invalid pkt_bytes=%u\n", pkt_bytes);
+		return 1;
+	}
+
+	mesh_nhi_promote_pcore();
+
+	struct mesh_nhi_config cfg = {
+		.ctrl_idx = ctrl_idx,
+		.port_num = port_num,
+		.wire_tx_hop = (uint16_t)wire_tx_hop,
+		.wire_rx_hop = (uint16_t)wire_rx_hop,
+		.ring_size = ring_size,
+		.ring_flags = ring_flags,
+		.path_cfg = path_cfg,
+		.phase_us = 400000u,
+	};
+	struct mesh_nhi_chan ch;
+	if (mesh_nhi_open(&ch, &cfg) != 0) return 1;
+
+	const uint64_t arena_bytes = 4ULL * 1024ULL * 1024ULL;
+	const uint64_t rx_arena_off = 2ULL * 1024ULL * 1024ULL;
+	id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+	id<MTLBuffer> arena = [dev newBufferWithLength:arena_bytes options:MTLResourceStorageModeShared];
+	if (!arena || mesh_nhi_pin_arena(&ch, arena.contents, arena_bytes) != 0) {
+		mesh_nhi_close(&ch);
+		return 1;
+	}
+	memset(arena.contents, 0, arena_bytes);
+
+	const uint32_t n_frags = (pkt_bytes + 4095u) / 4096u;
+	const uint32_t slot_stride = n_frags * 4096u;
+	const uint32_t n_slots = (uint32_t)((2ULL * 1024ULL * 1024ULL) / slot_stride);
+	const uint32_t slot_mask = (n_slots >= 512u) ? 511u : ((n_slots >= 256u) ? 255u : ((n_slots >= 128u) ? 127u : ((n_slots >= 64u) ? 63u : 31u)));
+	const uint32_t n_words = pkt_bytes / 4u;
+	const uint32_t half_msgs = ((ring_size / 2u) / n_frags < (slot_mask + 1u))
+	                               ? ((ring_size / 2u) / n_frags)
+	                               : (slot_mask + 1u);
+	const uint32_t pre_msgs = (half_msgs < (uint32_t)iters) ? half_msgs : (uint32_t)iters;
+	const uint32_t rx_batch = (pre_msgs >= 64u) ? 32u : ((pre_msgs >= 16u) ? 8u : 1u);
+
+	uint8_t *arena_cpu = (uint8_t *)arena.contents;
+	for (uint32_t m = 0; m < pre_msgs; m++) {
+		mesh_nhi_post_rx_off(&ch, rx_arena_off + (uint64_t)(m & slot_mask) * slot_stride, n_frags);
+	}
+	mesh_nhi_ring_rx(&ch);
+
+	uint32_t posted = pre_msgs;
+	uint32_t rx_pend = 0;
+	int bad = 0;
+
+	if (!is_ping) {
+		printf("[Direct-NHI FAST-PONG] ready (poll=%s bytes=%u frags=%u iters=%d pre_rx=%u batch=%u)\n",
+		       poll_mode, pkt_bytes, n_frags, iters, pre_msgs, rx_batch);
+		fflush(stdout);
+		for (int i = 0; i < iters && !bad; i++) {
+			const uint32_t slot = (uint32_t)i & slot_mask;
+			volatile uint32_t *rxS = (volatile uint32_t *)(arena_cpu + rx_arena_off + (uint64_t)slot * slot_stride);
+			uint32_t *txS = (uint32_t *)(arena_cpu + (uint64_t)slot * slot_stride);
+			const uint32_t exp0 = 0xA5000000u ^ ((uint32_t)(i + 1) << 12);
+			const uint32_t expLast = (n_words > 1u) ? (exp0 ^ 0x13579BDFu) : exp0;
+
+			if (payload_poll) {
+				if (!mesh_nhi_wait_payload_words(rxS, n_words, exp0, expLast, 5.0)) {
+					fprintf(stderr, "FAST-PONG payload timeout iter=%d got=(0x%x,0x%x) exp=(0x%x,0x%x)\n",
+					        i, rxS[0], rxS[n_words - 1u], exp0, expLast);
+					bad++;
+					break;
+				}
+				txS[0] = exp0 ^ 0x5A5A0000u;
+				if (n_words > 1u) txS[n_words - 1u] = expLast ^ 0x5A5A0000u;
+				if (!mesh_nhi_wait_tx_space(&ch, n_frags, 2.0)) { bad++; break; }
+				mesh_nhi_post_tx_off(&ch, (uint64_t)slot * slot_stride, pkt_bytes);
+				mesh_nhi_ring_tx(&ch);
+
+				// Off-critical-path DD reclaim + clear sentinels before reposting slot.
+				uint32_t rb = 0, re = 0;
+				if (!mesh_nhi_wait_rx_dd(&ch, n_frags, 2.0, &rb, &re) || re != 0u || rb != pkt_bytes) {
+					fprintf(stderr, "FAST-PONG off-path DD err iter=%d bytes=%u/%u err=0x%x\n", i, rb, pkt_bytes, re);
+					bad++;
+					break;
+				}
+				rxS[0] = 0u;
+				if (n_words > 1u) rxS[n_words - 1u] = 0u;
+			} else {
+				uint32_t rb = 0, re = 0;
+				if (!mesh_nhi_wait_rx_dd(&ch, n_frags, 5.0, &rb, &re) || re != 0u || rb != pkt_bytes) {
+					fprintf(stderr, "FAST-PONG dd err/timeout iter=%d bytes=%u/%u err=0x%x\n", i, rb, pkt_bytes, re);
+					bad++;
+					break;
+				}
+				txS[0] = rxS[0] ^ 0x5A5A0000u;
+				if (n_words > 1u) txS[n_words - 1u] = rxS[n_words - 1u] ^ 0x5A5A0000u;
+				if (!mesh_nhi_wait_tx_space(&ch, n_frags, 2.0)) { bad++; break; }
+				mesh_nhi_post_tx_off(&ch, (uint64_t)slot * slot_stride, pkt_bytes);
+				mesh_nhi_ring_tx(&ch);
+			}
+
+			if (posted < (uint32_t)iters) {
+				mesh_nhi_post_rx_off(&ch, rx_arena_off + (uint64_t)(posted & slot_mask) * slot_stride, n_frags);
+				posted++;
+				rx_pend++;
+				if (rx_pend >= rx_batch || posted == (uint32_t)iters) {
+					mesh_nhi_ring_rx(&ch);
+					rx_pend = 0;
+				}
+			}
+		}
+		uint64_t t_end = mach_absolute_time();
+		while (!bad && ch.tx_cons != ch.tx_prod && mesh_nhi_ticks_to_us(mach_absolute_time() - t_end) < 2e6) {
+			mesh_nhi_drain_tx(&ch);
+		}
+		printf("[Direct-NHI FAST-PONG] done poll=%s iters=%d bad=%d\n", poll_mode, iters, bad);
+	} else {
+		const int warmup = (iters > 50) ? 50 : 0;
+		double *samples = (double *)calloc((size_t)iters, sizeof(double));
+		int measured = 0;
+		double sum_us = 0.0;
+
+		for (int i = 0; i < iters; i++) {
+			const uint32_t slot = (uint32_t)i & slot_mask;
+			uint32_t *txS = (uint32_t *)(arena_cpu + (uint64_t)slot * slot_stride);
+			volatile uint32_t *rxS = (volatile uint32_t *)(arena_cpu + rx_arena_off + (uint64_t)slot * slot_stride);
+			const uint32_t w0 = 0xA5000000u ^ ((uint32_t)(i + 1) << 12);
+			const uint32_t wLast = (n_words > 1u) ? (w0 ^ 0x13579BDFu) : w0;
+			const uint32_t exp0 = w0 ^ 0x5A5A0000u;
+			const uint32_t expLast = wLast ^ 0x5A5A0000u;
+
+			txS[0] = w0;
+			if (n_words > 1u) txS[n_words - 1u] = wLast;
+			rxS[0] = 0u;
+			if (n_words > 1u) rxS[n_words - 1u] = 0u;
+
+			if (!mesh_nhi_wait_tx_space(&ch, n_frags, 2.0)) { bad++; break; }
+			uint64_t t0 = mach_absolute_time();
+			mesh_nhi_post_tx_off(&ch, (uint64_t)slot * slot_stride, pkt_bytes);
+			mesh_nhi_ring_tx(&ch);
+
+			uint64_t t1 = 0;
+			if (payload_poll) {
+				if (!mesh_nhi_wait_payload_words(rxS, n_words, exp0, expLast, 3.0)) {
+					fprintf(stderr, "FAST-PING payload timeout iter=%d got=(0x%x,0x%x) exp=(0x%x,0x%x)\n",
+					        i, rxS[0], rxS[n_words - 1u], exp0, expLast);
+					bad++;
+					break;
+				}
+				t1 = mach_absolute_time();
+				uint32_t rb = 0, re = 0;
+				if (!mesh_nhi_wait_rx_dd(&ch, n_frags, 2.0, &rb, &re) || re != 0u || rb != pkt_bytes) {
+					fprintf(stderr, "FAST-PING off-path DD err iter=%d bytes=%u/%u err=0x%x\n", i, rb, pkt_bytes, re);
+					bad++;
+					break;
+				}
+			} else {
+				uint32_t rb = 0, re = 0;
+				if (!mesh_nhi_wait_rx_dd(&ch, n_frags, 3.0, &rb, &re)) {
+					fprintf(stderr, "FAST-PING dd timeout iter=%d\n", i);
+					bad++;
+					break;
+				}
+				t1 = mach_absolute_time();
+				if (re != 0u || rb != pkt_bytes || rxS[0] != exp0 || (n_words > 1u && rxS[n_words - 1u] != expLast)) {
+					fprintf(stderr, "FAST-PING dd mismatch iter=%d bytes=%u/%u err=0x%x\n", i, rb, pkt_bytes, re);
+					bad++;
+					break;
+				}
+			}
+
+			if (posted < (uint32_t)iters) {
+				mesh_nhi_post_rx_off(&ch, rx_arena_off + (uint64_t)(posted & slot_mask) * slot_stride, n_frags);
+				posted++;
+				rx_pend++;
+				if (rx_pend >= rx_batch || posted == (uint32_t)iters) {
+					mesh_nhi_ring_rx(&ch);
+					rx_pend = 0;
+				}
+			}
+
+			if (i >= warmup) {
+				double us = mesh_nhi_ticks_to_us(t1 - t0);
+				samples[measured++] = us;
+				sum_us += us;
+			}
+		}
+
+		double mean_us = 0.0, min_us = 0.0, p50_us = 0.0, p99_us = 0.0, max_us = 0.0;
+		if (measured > 0) {
+			qsort(samples, (size_t)measured, sizeof(double), cmp_double);
+			mean_us = sum_us / (double)measured;
+			min_us = samples[0];
+			p50_us = samples[measured / 2];
+			p99_us = samples[(int)((double)(measured - 1) * 0.99)];
+			max_us = samples[measured - 1];
+		}
+		free(samples);
+		printf("[Direct-NHI FAST-PING] poll=%s bytes=%u frags=%u iters=%d bad=%d rtt_mean=%.2f us rtt_p50=%.2f us rtt_p99=%.2f us rtt_min=%.2f us rtt_max=%.2f us one_way=%.2f us\n",
+		       poll_mode, pkt_bytes, n_frags, measured, bad, mean_us, p50_us, p99_us, min_us, max_us, p50_us * 0.5);
+	}
+
+	mesh_nhi_close(&ch);
+	return bad == 0 ? 0 : 1;
+}
+
+static int run_direct_allreduce(uint32_t ctrl_idx, uint32_t port_num, uint32_t wire_tx_hop,
+                                uint32_t wire_rx_hop, uint32_t rank, uint32_t bytes, int iters,
+                                const char *engine, uint32_t ring_size, uint64_t ring_flags) {
+	const bool gpu_reduce = (strcmp(engine, "gpu") == 0);
+	if (bytes < 64u || (bytes & 63u) != 0u || bytes > (2u * 1024u * 1024u)) {
+		fprintf(stderr, "direct-allreduce invalid bytes=%u (must be 64B-aligned, <=2MiB)\n", bytes);
+		return 1;
+	}
+
+	mesh_nhi_promote_pcore();
+
+	struct mesh_nhi_config cfg = {
+		.ctrl_idx = ctrl_idx,
+		.port_num = port_num,
+		.wire_tx_hop = (uint16_t)wire_tx_hop,
+		.wire_rx_hop = (uint16_t)wire_rx_hop,
+		.ring_size = ring_size,
+		.ring_flags = ring_flags,
+		.path_cfg = 0ULL,
+		.phase_us = 400000u,
+	};
+	struct mesh_nhi_chan ch;
+	if (mesh_nhi_open(&ch, &cfg) != 0) return 1;
+
+	// Single unified-memory MTLBuffer pinned once onto both per-ring DARTs:
+	// [0..2 MiB): local src, [2..4 MiB): peer rx[0], [4..6 MiB): peer rx[1], [6..8 MiB): reduced out.
+	const uint64_t arena_bytes = 8ULL * 1024ULL * 1024ULL;
+	const uint64_t rx_offs[2] = { 2ULL * 1024ULL * 1024ULL, 4ULL * 1024ULL * 1024ULL };
+	const uint64_t out_off = 6ULL * 1024ULL * 1024ULL;
+	id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+	id<MTLBuffer> arena = [dev newBufferWithLength:arena_bytes options:MTLResourceStorageModeShared];
+	if (!arena || mesh_nhi_pin_arena(&ch, arena.contents, arena_bytes) != 0) {
+		mesh_nhi_close(&ch);
+		return 1;
+	}
+	memset(arena.contents, 0, arena_bytes);
+
+	id<MTLCommandQueue> cq = nil;
+	id<MTLComputePipelineState> reduce_pso = nil;
+	if (gpu_reduce) {
+		cq = [dev newCommandQueue];
+		NSString *src =
+		    @"#include <metal_stdlib>\n"
+		     "using namespace metal;\n"
+		     "kernel void ar_add(device const float4 *a [[buffer(0)]],\n"
+		     "                   device const float4 *b [[buffer(1)]],\n"
+		     "                   device float4 *c       [[buffer(2)]],\n"
+		     "                   constant uint &n4      [[buffer(3)]],\n"
+		     "                   uint tid [[thread_position_in_grid]]) {\n"
+		     "    if (tid < n4) c[tid] = a[tid] + b[tid];\n"
+		     "}\n";
+		NSError *err = nil;
+		id<MTLLibrary> lib = [dev newLibraryWithSource:src options:nil error:&err];
+		if (!lib) {
+			fprintf(stderr, "Metal shader compile failed: %s\n", err.localizedDescription.UTF8String);
+			mesh_nhi_close(&ch);
+			return 1;
+		}
+		id<MTLFunction> fn = [lib newFunctionWithName:@"ar_add"];
+		reduce_pso = [dev newComputePipelineStateWithFunction:fn error:&err];
+		if (!reduce_pso) {
+			fprintf(stderr, "Metal PSO failed: %s\n", err.localizedDescription.UTF8String);
+			mesh_nhi_close(&ch);
+			return 1;
+		}
+	}
+
+	float *src_f = (float *)arena.contents;
+	float *rx_fs[2] = {
+		(float *)((uint8_t *)arena.contents + rx_offs[0]),
+		(float *)((uint8_t *)arena.contents + rx_offs[1]),
+	};
+	float *out_f = (float *)((uint8_t *)arena.contents + out_off);
+	const uint32_t n_floats = bytes / 4u;
+
+	// Chunk into <=64 KiB bursts (16 frags/burst) for multi-fragment streaming, or 1 burst for <=64 KiB.
+	const uint32_t chunk_bytes = (bytes <= 65536u) ? bytes : 65536u;
+	const uint32_t n_chunks = (bytes + chunk_bytes - 1u) / chunk_bytes;
+	const uint32_t max_burst_frags = (chunk_bytes + 4095u) / 4096u;
+	const uint32_t total_frags = (bytes + 4095u) / 4096u;
+	const uint32_t ring_cap_frags = ring_size - 16u;
+	if (2u * total_frags > ring_cap_frags) {
+		fprintf(stderr, "direct-allreduce ring_size=%u too small for double-buffered bytes=%u (need >=%u)\n",
+		        ring_size, bytes, 2u * total_frags + 16u);
+		mesh_nhi_close(&ch);
+		return 1;
+	}
+
+	auto arm_rx_round = [&](int round_idx) {
+		const uint64_t base_off = rx_offs[round_idx & 1];
+		for (uint32_t c = 0; c < n_chunks; c++) {
+			uint32_t off_in_tensor = c * chunk_bytes;
+			uint32_t clen = (bytes - off_in_tensor > chunk_bytes) ? chunk_bytes : (bytes - off_in_tensor);
+			uint32_t cfrags = (clen + 4095u) / 4096u;
+			mesh_nhi_post_rx_off(&ch, base_off + (uint64_t)off_in_tensor, cfrags);
+		}
+		mesh_nhi_ring_rx(&ch);
+	};
+
+	// Pre-fill constant base values; per-iter we stamp head+tail to verify fresh data every round.
+	const float base_val = (rank == 0u) ? 1.25f : 2.50f;
+	for (uint32_t j = 0; j < n_floats; j++) src_f[j] = base_val;
+
+	// Pre-arm BOTH round 0 and round 1 RX buffers BEFORE starting so a fast peer NEVER hits an empty RX ring!
+	arm_rx_round(0);
+	if (iters > 1) arm_rx_round(1);
+	printf("[Direct-NHI ALLREDUCE] rank=%u engine=%s bytes=%u chunks=%u frags=%u iters=%d ready\n",
+	       rank, engine, bytes, n_chunks, total_frags, iters);
+	fflush(stdout);
+	usleep(250000);
+
+	const int warmup = (iters > 20) ? 20 : 0;
+	double *ar_samples = (double *)calloc((size_t)iters, sizeof(double));
+	double *comm_samples = (double *)calloc((size_t)iters, sizeof(double));
+	int measured = 0;
+	double sum_ar = 0.0;
+	int bad = 0;
+
+	for (int k = 0; k < iters && !bad; k++) {
+		const float stamp_self = base_val + (float)(k & 63) * 0.25f;
+		const float stamp_peer = ((rank == 0u) ? 2.50f : 1.25f) + (float)(k & 63) * 0.25f;
+		const float exp_edge = stamp_self + stamp_peer;
+		const float exp_mid = 3.75f;
+		const uint64_t cur_rx_off = rx_offs[k & 1];
+		float *rx_f = rx_fs[k & 1];
+		src_f[0] = stamp_self;
+		src_f[n_floats - 1u] = stamp_self;
+
+		uint64_t t0 = mach_absolute_time();
+		// Simultaneous FDX exchange across TB4 NHI rings (zero syscalls!).
+		uint32_t tx_c = 0, rx_c = 0;
+		while (tx_c < n_chunks || rx_c < n_chunks) {
+			if (tx_c < n_chunks) {
+				uint32_t off_in_tensor = tx_c * chunk_bytes;
+				uint32_t clen = (bytes - off_in_tensor > chunk_bytes) ? chunk_bytes : (bytes - off_in_tensor);
+				uint32_t cfrags = (clen + 4095u) / 4096u;
+				if (mesh_nhi_tx_inflight(&ch) + cfrags < ch.ring_size) {
+					mesh_nhi_post_tx_off(&ch, (uint64_t)off_in_tensor, clen);
+					mesh_nhi_ring_tx(&ch);
+					tx_c++;
+				} else {
+					mesh_nhi_drain_tx(&ch);
+				}
+			}
+			if (rx_c < n_chunks) {
+				uint32_t off_in_tensor = rx_c * chunk_bytes;
+				uint32_t clen = (bytes - off_in_tensor > chunk_bytes) ? chunk_bytes : (bytes - off_in_tensor);
+				uint32_t cfrags = (clen + 4095u) / 4096u;
+				const uint16_t last_idx = (uint16_t)((ch.rx_cons + cfrags - 1u) & ch.mask);
+				if ((__atomic_load_n(&ch.rx_ring[last_idx].ctrl, __ATOMIC_RELAXED) & MESH_NHI_CTRL_DD) != 0u) {
+					uint32_t rb = 0, re = 0;
+					if (!mesh_nhi_wait_rx_dd(&ch, cfrags, 5.0, &rb, &re) || re != 0u || rb != clen) {
+						fprintf(stderr, "ALLREDUCE rx err k=%d chunk=%u bytes=%u/%u err=0x%x\n", k, rx_c, rb, clen, re);
+						bad++;
+						break;
+					}
+					rx_c++;
+				}
+			}
+			if (mesh_nhi_ticks_to_us(mach_absolute_time() - t0) > 5e6) {
+				fprintf(stderr, "ALLREDUCE timeout k=%d tx_c=%u/%u rx_c=%u/%u\n", k, tx_c, n_chunks, rx_c, n_chunks);
+				bad++;
+				break;
+			}
+		}
+		if (bad) break;
+		uint64_t t_comm = mach_absolute_time();
+
+		// Reduce directly in-place on unified-memory MTLBuffer (CPU NEON or Metal GPU compute).
+		if (!gpu_reduce) {
+			uint32_t j = 0;
+			for (; j + 16u <= n_floats; j += 16u) {
+				vst1q_f32(out_f + j + 0,  vaddq_f32(vld1q_f32(src_f + j + 0),  vld1q_f32(rx_f + j + 0)));
+				vst1q_f32(out_f + j + 4,  vaddq_f32(vld1q_f32(src_f + j + 4),  vld1q_f32(rx_f + j + 4)));
+				vst1q_f32(out_f + j + 8,  vaddq_f32(vld1q_f32(src_f + j + 8),  vld1q_f32(rx_f + j + 8)));
+				vst1q_f32(out_f + j + 12, vaddq_f32(vld1q_f32(src_f + j + 12), vld1q_f32(rx_f + j + 12)));
+			}
+			for (; j < n_floats; j++) out_f[j] = src_f[j] + rx_f[j];
+		} else {
+			id<MTLCommandBuffer> cb = [cq commandBuffer];
+			id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+			[enc setComputePipelineState:reduce_pso];
+			[enc setBuffer:arena offset:0 atIndex:0];
+			[enc setBuffer:arena offset:cur_rx_off atIndex:1];
+			[enc setBuffer:arena offset:out_off atIndex:2];
+			uint32_t n4 = n_floats / 4u;
+			[enc setBytes:&n4 length:sizeof(n4) atIndex:3];
+			NSUInteger tg = 256;
+			if (tg > n4) tg = n4;
+			[enc dispatchThreads:MTLSizeMake(n4, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+			[enc endEncoding];
+			[cb commit];
+			[cb waitUntilCompleted];
+		}
+		uint64_t t1 = mach_absolute_time();
+
+		// Re-arm RX buffer (k & 1) for round k + 2 now that round k reduction finished reading it.
+		if (k + 2 < iters) arm_rx_round(k + 2);
+
+		// Drain TX completions before next round's TX reuses src_f edges.
+		if (!mesh_nhi_wait_tx_space(&ch, max_burst_frags, 2.0)) { bad++; break; }
+		while (ch.tx_cons != ch.tx_prod) {
+			mesh_nhi_drain_tx(&ch);
+		}
+
+		if (fabsf(out_f[0] - exp_edge) > 1e-4f || fabsf(out_f[n_floats - 1u] - exp_edge) > 1e-4f ||
+		    (n_floats > 2u && fabsf(out_f[n_floats / 2u] - exp_mid) > 1e-4f)) {
+			fprintf(stderr, "ALLREDUCE verify failed k=%d got=(%.3f,%.3f,%.3f) exp=(%.3f,%.3f,%.3f)\n",
+			        k, out_f[0], out_f[n_floats / 2u], out_f[n_floats - 1u], exp_edge, exp_mid, exp_edge);
+			bad++;
+			break;
+		}
+		if (k >= warmup) {
+			double ar_us = mesh_nhi_ticks_to_us(t1 - t0);
+			double c_us = mesh_nhi_ticks_to_us(t_comm - t0);
+			ar_samples[measured] = ar_us;
+			comm_samples[measured] = c_us;
+			measured++;
+			sum_ar += ar_us;
+		}
+	}
+
+	double ar_p50 = 0, ar_min = 0, ar_p99 = 0, ar_mean = 0, comm_p50 = 0;
+	if (measured > 0) {
+		qsort(ar_samples, (size_t)measured, sizeof(double), cmp_double);
+		qsort(comm_samples, (size_t)measured, sizeof(double), cmp_double);
+		ar_mean = sum_ar / (double)measured;
+		ar_min = ar_samples[0];
+		ar_p50 = ar_samples[measured / 2];
+		ar_p99 = ar_samples[(int)((double)(measured - 1) * 0.99)];
+		comm_p50 = comm_samples[measured / 2];
+	}
+	free(ar_samples);
+	free(comm_samples);
+	double bus_gbps = (ar_p50 > 0.0) ? ((double)bytes * 2.0 * 8.0) / (ar_p50 * 1000.0) : 0.0;
+	printf("[Direct-NHI ALLREDUCE] rank=%u engine=%s bytes=%u iters=%d bad=%d ar_p50=%.2f us ar_min=%.2f us ar_mean=%.2f us ar_p99=%.2f us comm_p50=%.2f us bus_bw=%.2f Gb/s\n",
+	       rank, engine, bytes, measured, bad, ar_p50, ar_min, ar_mean, ar_p99, comm_p50, bus_gbps);
+
+	mesh_nhi_close(&ch);
+	return bad == 0 ? 0 : 1;
+}
+
 int main(int argc, char **argv) {
 	@autoreleasepool {
 		const char *mode = (argc >= 2) ? argv[1] : "all";
@@ -1242,6 +1696,32 @@ int main(int argc, char **argv) {
 		if (strcmp(mode, "direct-sigkill") == 0) {
 			int cycles = (argc >= 3) ? atoi(argv[2]) : 100;
 			return run_direct_sigkill_stress(cycles);
+		}
+		if (strcmp(mode, "direct-fast-ping") == 0 || strcmp(mode, "direct-fast-pong") == 0) {
+			uint32_t ctrl = (argc >= 3) ? (uint32_t)atoi(argv[2]) : 99u;
+			uint32_t port = (argc >= 4) ? (uint32_t)atoi(argv[3]) : 1u;
+			uint32_t tx_hop = (argc >= 5) ? (uint32_t)atoi(argv[4]) : 12u;
+			uint32_t rx_hop = (argc >= 6) ? (uint32_t)atoi(argv[5]) : 13u;
+			uint32_t bytes = (argc >= 7) ? (uint32_t)atoi(argv[6]) : 256u;
+			int iters = (argc >= 8) ? atoi(argv[7]) : 2000;
+			const char *poll_mode = (argc >= 9) ? argv[8] : "dd";
+			uint32_t ring_size = (argc >= 10) ? (uint32_t)atoi(argv[9]) : 256u;
+			uint64_t ring_flags = (argc >= 11) ? strtoull(argv[10], nullptr, 0) : 0x1AULL;
+			uint64_t path_cfg = (argc >= 12) ? strtoull(argv[11], nullptr, 0) : 0ULL;
+			return run_direct_fast(mode, ctrl, port, tx_hop, rx_hop, bytes, iters, poll_mode, ring_size, ring_flags, path_cfg);
+		}
+		if (strcmp(mode, "direct-allreduce") == 0) {
+			uint32_t ctrl = (argc >= 3) ? (uint32_t)atoi(argv[2]) : 99u;
+			uint32_t port = (argc >= 4) ? (uint32_t)atoi(argv[3]) : 1u;
+			uint32_t tx_hop = (argc >= 5) ? (uint32_t)atoi(argv[4]) : 12u;
+			uint32_t rx_hop = (argc >= 6) ? (uint32_t)atoi(argv[5]) : 13u;
+			uint32_t rank = (argc >= 7) ? (uint32_t)atoi(argv[6]) : 0u;
+			uint32_t bytes = (argc >= 8) ? (uint32_t)atoi(argv[7]) : 4096u;
+			int iters = (argc >= 9) ? atoi(argv[8]) : 500;
+			const char *engine = (argc >= 10) ? argv[9] : "cpu";
+			uint32_t ring_size = (argc >= 11) ? (uint32_t)atoi(argv[10]) : 1024u;
+			uint64_t ring_flags = (argc >= 12) ? strtoull(argv[11], nullptr, 0) : 0x1AULL;
+			return run_direct_allreduce(ctrl, port, tx_hop, rx_hop, rank, bytes, iters, engine, ring_size, ring_flags);
 		}
 		if (strcmp(mode, "direct-ping") == 0 || strcmp(mode, "direct-pong") == 0 ||
 		    strcmp(mode, "direct-stream-tx") == 0 || strcmp(mode, "direct-stream-rx") == 0 ||

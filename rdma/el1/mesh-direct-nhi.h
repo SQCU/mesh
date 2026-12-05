@@ -1,0 +1,232 @@
+#ifndef MESH_DIRECT_NHI_H
+#define MESH_DIRECT_NHI_H
+
+#include <IOKit/IOKitLib.h>
+#include <mach/mach_time.h>
+#include <stdint.h>
+#include <stddef.h>
+#include <stdbool.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+struct mesh_nhi_desc {
+	uint64_t iova;
+	uint32_t ctrl;
+	uint32_t err;
+};
+
+#if defined(__cplusplus)
+static_assert(sizeof(struct mesh_nhi_desc) == 16, "NHI descriptor must be 16 bytes");
+#else
+_Static_assert(sizeof(struct mesh_nhi_desc) == 16, "NHI descriptor must be 16 bytes");
+#endif
+
+#define MESH_NHI_CTRL_CRC_ERR (1u << 20)
+#define MESH_NHI_CTRL_DD      (1u << 21)
+#define MESH_NHI_CTRL_RS      (1u << 22)
+#define MESH_NHI_CTRL_SOF1    (1u << 16)
+#define MESH_NHI_CTRL_EOF2    (2u << 12)
+#define MESH_NHI_CTRL_EOF3    (3u << 12)
+
+#define MESH_NHI_FLAGS_FC_DEFER   0x1Au
+#define MESH_NHI_FLAGS_NFC_DEFER  0x18u
+
+struct mesh_nhi_config {
+	uint32_t ctrl_idx;     /* 99 = auto-select active RDMA TB4 cable controller */
+	uint32_t port_num;     /* TB4 cable port (1 on M6 Mini) */
+	uint16_t wire_tx_hop;  /* 8..15 */
+	uint16_t wire_rx_hop;  /* 8..15 */
+	uint32_t ring_size;    /* power-of-2: 32..4096 */
+	uint64_t ring_flags;   /* 0x1A = FC+direct+deferStart; 0x18 = NFC+direct+deferStart */
+	uint64_t path_cfg;     /* 0 = AppleThunderboltRDMA TB4 defaults */
+	uint32_t phase_us;     /* 2-phase TX->RX settle delay in us (default 400000) */
+};
+
+struct mesh_nhi_chan {
+	io_connect_t conn;
+	mach_vm_address_t map_addr[4];
+	mach_vm_size_t map_sz[4];
+	volatile struct mesh_nhi_desc *tx_ring;
+	volatile uint32_t *tx_mmio;
+	volatile struct mesh_nhi_desc *rx_ring;
+	volatile uint32_t *rx_mmio;
+	uint32_t ring_size;
+	uint16_t mask;
+	uint16_t tx_prod;
+	uint16_t tx_cons;
+	uint16_t rx_prod;
+	uint16_t rx_cons;
+	uint16_t local_tx_hop;
+	uint16_t local_rx_hop;
+	uint32_t tx_credits;
+	uint32_t rx_credits;
+	void *arena_cpu;
+	uint64_t arena_bytes;
+	uint64_t tx_iova_base;
+	uint64_t rx_iova_base;
+};
+
+int mesh_nhi_open(struct mesh_nhi_chan *ch, const struct mesh_nhi_config *cfg);
+int mesh_nhi_pin_arena(struct mesh_nhi_chan *ch, void *arena_va, uint64_t arena_bytes);
+void mesh_nhi_close(struct mesh_nhi_chan *ch);
+void mesh_nhi_promote_pcore(void);
+
+static inline double mesh_nhi_ticks_to_us(uint64_t dt) {
+	static mach_timebase_info_data_t tb = {0, 0};
+	if (__builtin_expect(tb.denom == 0, 0)) {
+		mach_timebase_info(&tb);
+	}
+	return (double)dt * (double)tb.numer / ((double)tb.denom * 1000.0);
+}
+
+static inline uint32_t mesh_nhi_tx_inflight(const struct mesh_nhi_chan *ch) {
+	return (uint32_t)(((uint16_t)(ch->tx_prod - ch->tx_cons)) & ch->mask);
+}
+
+static inline void mesh_nhi_drain_tx(struct mesh_nhi_chan *ch) {
+	const uint16_t m = ch->mask;
+	uint16_t c = ch->tx_cons;
+	const uint16_t p = ch->tx_prod;
+	while (c != p) {
+		uint32_t ctrl = __atomic_load_n(&ch->tx_ring[c].ctrl, __ATOMIC_RELAXED);
+		if ((ctrl & MESH_NHI_CTRL_DD) == 0u) break;
+		c = (uint16_t)((c + 1u) & m);
+	}
+	ch->tx_cons = c;
+}
+
+static inline bool mesh_nhi_wait_tx_space(struct mesh_nhi_chan *ch, uint32_t need, double timeout_s) {
+	mesh_nhi_drain_tx(ch);
+	if (__builtin_expect(mesh_nhi_tx_inflight(ch) + need < ch->ring_size, 1)) {
+		return true;
+	}
+	uint64_t t0 = mach_absolute_time();
+	while (mesh_nhi_tx_inflight(ch) + need >= ch->ring_size) {
+		mesh_nhi_drain_tx(ch);
+		if (mesh_nhi_ticks_to_us(mach_absolute_time() - t0) > timeout_s * 1e6) {
+			return false;
+		}
+	}
+	return true;
+}
+
+/* Queue RX descriptors for a contiguous page-aligned arena offset (bytes rounded up to 4096 B frags). */
+static inline void mesh_nhi_post_rx_off(struct mesh_nhi_chan *ch, uint64_t arena_off, uint32_t n_frags) {
+	const uint16_t m = ch->mask;
+	uint16_t p = ch->rx_prod;
+	uint64_t iova = ch->rx_iova_base + arena_off;
+	for (uint32_t f = 0; f < n_frags; f++) {
+		volatile struct mesh_nhi_desc *d = &ch->rx_ring[p];
+		d->iova = iova;
+		d->ctrl = MESH_NHI_CTRL_RS;
+		d->err = 0u;
+		iova += 4096ULL;
+		p = (uint16_t)((p + 1u) & m);
+	}
+	ch->rx_prod = p;
+}
+
+static inline void mesh_nhi_ring_rx(struct mesh_nhi_chan *ch) {
+	__asm__ volatile("dmb ishst" ::: "memory");
+	ch->rx_mmio[2] = (uint32_t)ch->rx_prod;
+}
+
+/* Queue TX descriptors for an arbitrary 4B-aligned message (4..4096*N B) from a pinned arena offset. */
+static inline void mesh_nhi_post_tx_off(struct mesh_nhi_chan *ch, uint64_t arena_off, uint32_t len) {
+	const uint16_t m = ch->mask;
+	uint16_t p = ch->tx_prod;
+	uint64_t iova = ch->tx_iova_base + arena_off;
+	uint32_t rem = len;
+	while (rem > 4096u) {
+		volatile struct mesh_nhi_desc *d = &ch->tx_ring[p];
+		d->iova = iova;
+		d->ctrl = MESH_NHI_CTRL_RS | MESH_NHI_CTRL_SOF1 | MESH_NHI_CTRL_EOF2;
+		d->err = 0u;
+		iova += 4096ULL;
+		rem -= 4096u;
+		p = (uint16_t)((p + 1u) & m);
+	}
+	volatile struct mesh_nhi_desc *d = &ch->tx_ring[p];
+	d->iova = iova;
+	d->ctrl = MESH_NHI_CTRL_RS | MESH_NHI_CTRL_SOF1 | MESH_NHI_CTRL_EOF3 | (rem & 0xFFFu);
+	d->err = 0u;
+	ch->tx_prod = (uint16_t)((p + 1u) & m);
+}
+
+static inline void mesh_nhi_ring_tx(struct mesh_nhi_chan *ch) {
+	__asm__ volatile("dmb ishst" ::: "memory");
+	ch->tx_mmio[2] = ((uint32_t)ch->tx_prod << 16);
+}
+
+/* Tight-spin wait for RX descriptor DD completion (zero yield overhead on P-core). */
+static inline bool mesh_nhi_wait_rx_dd(struct mesh_nhi_chan *ch, uint32_t n_frags, double timeout_s,
+                                       uint32_t *out_bytes, uint32_t *out_err) {
+	const uint16_t m = ch->mask;
+	const uint16_t last_idx = (uint16_t)((ch->rx_cons + n_frags - 1u) & m);
+	uint32_t c = __atomic_load_n(&ch->rx_ring[last_idx].ctrl, __ATOMIC_RELAXED);
+	if ((c & MESH_NHI_CTRL_DD) == 0u) {
+		uint64_t t0 = mach_absolute_time();
+		uint32_t spins = 0;
+		while ((c & MESH_NHI_CTRL_DD) == 0u) {
+			c = __atomic_load_n(&ch->rx_ring[last_idx].ctrl, __ATOMIC_RELAXED);
+			if (__builtin_expect((++spins & 0xFFFFu) == 0u, 0)) {
+				if (mesh_nhi_ticks_to_us(mach_absolute_time() - t0) > timeout_s * 1e6) {
+					if (out_err) *out_err = c;
+					return false;
+				}
+			}
+		}
+	}
+	__asm__ volatile("dmb ishld" ::: "memory");
+	uint32_t total = 0;
+	uint32_t bad_err = 0;
+	for (uint32_t f = 0; f < n_frags; f++) {
+		const uint16_t idx = (uint16_t)((ch->rx_cons + f) & m);
+		const uint32_t fc = ch->rx_ring[idx].ctrl;
+		const uint32_t fe = ch->rx_ring[idx].err;
+		const uint32_t flen = (fc & 0xFFFu) ? (fc & 0xFFFu) : 4096u;
+		const uint32_t eof = (fc & 0xF000u);
+		const bool expect_eom = (f + 1u == n_frags);
+		total += flen;
+		if (__builtin_expect(fe != 0u || (fc & (MESH_NHI_CTRL_CRC_ERR | MESH_NHI_CTRL_RS)) != 0u ||
+		                     (expect_eom ? (eof != MESH_NHI_CTRL_EOF3) : (eof == MESH_NHI_CTRL_EOF3)), 0)) {
+			bad_err = fe ? fe : (fc | 0x80000000u);
+		}
+	}
+	ch->rx_cons = (uint16_t)((ch->rx_cons + n_frags) & m);
+	if (out_bytes) *out_bytes = total;
+	if (out_err) *out_err = bad_err;
+	return true;
+}
+
+/* Direct target-cacheline payload poll: waits for head+tail sentinels in coherent unified RAM,
+ * bypassing rx_ring[idx].ctrl on the critical path; caller reclaims DD off-critical-path via mesh_nhi_wait_rx_dd. */
+static inline bool mesh_nhi_wait_payload_words(volatile const uint32_t *rx_slot, uint32_t n_words,
+                                               uint32_t exp_head, uint32_t exp_tail, double timeout_s) {
+	volatile const uint32_t *tail_p = &rx_slot[n_words - 1u];
+	if (__builtin_expect(__atomic_load_n(tail_p, __ATOMIC_RELAXED) == exp_tail &&
+	                     __atomic_load_n(&rx_slot[0], __ATOMIC_RELAXED) == exp_head, 1)) {
+		__asm__ volatile("dmb ishld" ::: "memory");
+		return true;
+	}
+	uint64_t t0 = mach_absolute_time();
+	uint32_t spins = 0;
+	while (__atomic_load_n(tail_p, __ATOMIC_RELAXED) != exp_tail ||
+	       __atomic_load_n(&rx_slot[0], __ATOMIC_RELAXED) != exp_head) {
+		if (__builtin_expect((++spins & 0xFFFFu) == 0u, 0)) {
+			if (mesh_nhi_ticks_to_us(mach_absolute_time() - t0) > timeout_s * 1e6) {
+				return false;
+			}
+		}
+	}
+	__asm__ volatile("dmb ishld" ::: "memory");
+	return true;
+}
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* MESH_DIRECT_NHI_H */

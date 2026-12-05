@@ -14,10 +14,13 @@ CXXFLAGS := -arch arm64e -isysroot $(SDK) \
 	-std=c++17 -O2 -Wall -Wextra -Werror -Wno-unused-parameter
 LDFLAGS  := -nostdlib -Xlinker -kext -lkmodc++ -lkmod -lcc_kext
 
-.PHONY: all kext ctl audit clean
-all: $(BIN) $(CTL) audit
+LIB    := build/libmesh-direct-nhi.a
+
+.PHONY: all kext ctl lib audit clean
+all: $(BIN) $(LIB) $(CTL) audit
 
 kext: $(BIN)
+lib: $(LIB)
 ctl: $(CTL)
 
 $(BIN): $(NAME).cpp Info.plist
@@ -26,11 +29,18 @@ $(BIN): $(NAME).cpp Info.plist
 	cp Info.plist $(BUNDLE)/Contents/Info.plist
 	codesign -f -s - $(BUNDLE)
 
-$(CTL): mesh-uk-ctl.mm
+build/mesh-direct-nhi.o: mesh-direct-nhi.c mesh-direct-nhi.h
 	mkdir -p $(@D)
-	clang++ -O2 -std=c++17 -fobjc-arc -Wall -Wextra -Werror -Wno-unused-parameter \
+	clang -O3 -std=c11 -Wall -Wextra -Werror -Wno-unused-parameter -c -o $@ $<
+
+$(LIB): build/mesh-direct-nhi.o
+	ar rcs $@ $<
+
+$(CTL): mesh-uk-ctl.mm $(LIB) mesh-direct-nhi.h
+	mkdir -p $(@D)
+	clang++ -O3 -std=c++17 -fobjc-arc -Wall -Wextra -Werror -Wno-unused-parameter \
 		-framework Foundation -framework IOKit -framework Metal -framework IOSurface \
-		-o $@ $<
+		-o $@ mesh-uk-ctl.mm $(LIB)
 
 audit: $(BIN)
 	python3 ../../bin/mesh-kext-audit.py --sources $(NAME).cpp --plist Info.plist --binary $(BIN)
