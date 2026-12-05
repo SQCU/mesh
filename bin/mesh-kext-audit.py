@@ -204,6 +204,13 @@ def audit_source(path: Path, *, allow_el0_mmio: bool = False) -> list[str]:
                         f"K7[{path.name}]: UserClient frees IOLock in stop() while using async notifyListener(); free lock in free() instead"
                     )
 
+    # K9: Forbid IOThunderboltController::copyMapper() (returns IOThunderboltMultiMapper, which
+    # overwrites outAddr across per-ring AppleGen3DARTs and panics in IODARTMapper::_iovmFreeDMACommand).
+    if re.search(r"IOThunderboltController::\s*copyMapper|__ZN23IOThunderboltController10copyMapperEv", src):
+        viols.append(
+            f"K9[{path.name}]: forbidden IOThunderboltController::copyMapper() (IOThunderboltMultiMapper IOVA mismatch hazard); bind a single per-ring IODARTMapper (mapper-acio*-tx-2) instead"
+        )
+
     return viols
 
 

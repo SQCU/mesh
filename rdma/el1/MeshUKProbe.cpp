@@ -17,14 +17,9 @@
 #define MESH_UK_MAX_ITER 64u
 #define MESH_UK_MAX_PIN_BYTES (64ULL * 1024ULL * 1024ULL)
 
-// Opaque non-virtual direct-symbol declarations (K5: ZERO virtual methods on private Apple classes).
+// Opaque non-virtual direct-symbol declarations (K5: ZERO virtual methods on private Apple classes;
+// K9: NEVER call IOThunderboltController::copyMapper() which returns IOThunderboltMultiMapper!).
 // Every symbol below is verified verbatim against KDK 26B131 arm64e exports via bin/mesh-kext-audit.py.
-class IOThunderboltController : public IOService {
-public:
-	IOMapper *copyMapper()
-	    __asm__("__ZN23IOThunderboltController10copyMapperEv");
-};
-
 class IOSurfaceSharedEventListener : public OSObject {
 public:
 	static IOSurfaceSharedEventListener *listenerWithWorkLoop(IOWorkLoop *workLoop)
@@ -76,7 +71,7 @@ public:
 	uint32_t meshState() const { return fState; }
 	bool isBuildAllowed() const { return fBuildAllowed; }
 	uint32_t countThunderboltControllersBounded() const;
-	IOThunderboltController *copyControllerAtIndexBounded(uint32_t targetIdx) const;
+	IOMapper *copyRingDartMapperBounded(uint32_t targetIdx) const;
 	void transitionState(MeshUKState next);
 
 private:
@@ -220,38 +215,56 @@ uint32_t MeshUKProbe::countThunderboltControllersBounded() const {
 	return count;
 }
 
-IOThunderboltController *MeshUKProbe::copyControllerAtIndexBounded(uint32_t targetIdx) const {
-	if (!fBuildAllowed || targetIdx >= MESH_UK_MAX_ITER) {
+IOMapper *MeshUKProbe::copyRingDartMapperBounded(uint32_t targetIdx) const {
+	if (!fBuildAllowed || targetIdx >= 4u) {
 		return nullptr;
 	}
-	OSDictionary *matching = IOService::serviceMatching("IOThunderboltController");
-	if (!matching) {
-		return nullptr;
-	}
-	OSIterator *it = IOService::getMatchingServices(matching);
-	OSSafeReleaseNULL(matching);
-	if (!it) {
-		return nullptr;
-	}
-	IOThunderboltController *found = nullptr;
-	uint32_t iter = 0u;
-	while (iter < MESH_UK_MAX_ITER) {
-		OSObject *obj = it->getNextObject();
-		if (!obj) {
-			break;
+	// Resolve dedicated single-ring AppleGen3DART mapper (tx-2 is unused by NHI control/TB-IP/RDMA).
+	// Avoids IOThunderboltMultiMapper (K9), which overwrites outAddr across per-ring DARTs.
+	static const char *const kRingNubs[4] = {
+		"mapper-acio0-tx-2",
+		"mapper-acio1-tx-2",
+		"mapper-acio2-tx-2",
+		"mapper-acio3-tx-2",
+	};
+	uint32_t matched = 0u;
+	for (uint32_t i = 0u; i < 4u; i++) {
+		OSDictionary *match = IOService::nameMatching(kRingNubs[i]);
+		if (!match) {
+			continue;
 		}
-		if (iter == targetIdx) {
-			IOService *svc = OSDynamicCast(IOService, obj);
-			if (svc) {
-				svc->retain();
-				found = reinterpret_cast<IOThunderboltController *>(svc);
+		IOService *nub = IOService::copyMatchingService(match);
+		OSSafeReleaseNULL(match);
+		if (!nub) {
+			continue;
+		}
+		if (matched == targetIdx) {
+			IOMapper *found = nullptr;
+			OSIterator *cit = nub->getChildIterator(gIOServicePlane);
+			if (cit) {
+				uint32_t citer = 0u;
+				while (citer < 8u) {
+					OSObject *obj = cit->getNextObject();
+					if (!obj) {
+						break;
+					}
+					IOMapper *m = OSDynamicCast(IOMapper, obj);
+					if (m) {
+						m->retain();
+						found = m;
+						break;
+					}
+					citer++;
+				}
+				OSSafeReleaseNULL(cit);
 			}
-			break;
+			nub->release();
+			return found;
 		}
-		iter++;
+		nub->release();
+		matched++;
 	}
-	OSSafeReleaseNULL(it);
-	return found;
+	return nullptr;
 }
 
 IOReturn MeshUKProbe::newUserClient(task_t owningTask, void *securityID, uint32_t type,
@@ -488,17 +501,12 @@ IOReturn MeshUKProbeUserClient::sPinBuffer(MeshUKProbeUserClient *target, void *
 	const uint64_t va = args->scalarInput[0];
 	const uint64_t len = args->scalarInput[1];
 	const uint32_t ctrlIdx = static_cast<uint32_t>(args->scalarInput[2]);
-	if (va == 0 || len == 0 || len > MESH_UK_MAX_PIN_BYTES || (va & 0xFFFULL) != 0 || (len & 0xFFFULL) != 0) {
+	if (va == 0 || len == 0 || len > MESH_UK_MAX_PIN_BYTES || (va & 0x3FFFULL) != 0 || (len & 0x3FFFULL) != 0) {
 		return kIOReturnBadArgument;
 	}
 	target->unpinBufferLockedSafe();
 
-	IOThunderboltController *ctrl = target->fProvider->copyControllerAtIndexBounded(ctrlIdx);
-	if (!ctrl) {
-		return kIOReturnNotFound;
-	}
-	IOMapper *mapper = ctrl->copyMapper();
-	ctrl->release();
+	IOMapper *mapper = target->fProvider->copyRingDartMapperBounded(ctrlIdx);
 	if (!mapper) {
 		return kIOReturnNoDevice;
 	}
@@ -517,8 +525,10 @@ IOReturn MeshUKProbeUserClient::sPinBuffer(MeshUKProbeUserClient *target, void *
 		return kr;
 	}
 
+	const uint64_t pgSz = mapper->getPageSize();
+	const UInt32 dmaAlign = (pgSz >= 4096ULL && pgSz <= 65536ULL) ? static_cast<UInt32>(pgSz) : 16384u;
 	IODMACommand *dma = IODMACommand::withSpecification(
-	    IODMACommand::OutputHost64, 64, 0, IODMACommand::kMapped, 0, 1, mapper, nullptr);
+	    IODMACommand::OutputHost64, 64, 0, IODMACommand::kMapped, 0, dmaAlign, mapper, nullptr);
 	if (!dma) {
 		md->complete(kIODirectionInOut);
 		md->release();
