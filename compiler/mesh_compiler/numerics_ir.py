@@ -172,9 +172,10 @@ MG_OP_LOGITS_STATS_SAMPLE = 124
 # Muon Newton-Schulz / Polar Express orthogonalization optimizer op (125; unambiguous, avoids 120 collision)
 MG_OP_OPT_MUON_NS = 125
 
-# Compiled Metal 4 literal top-p AG-cache & resident Sinkhorn/WL graph-comparison ops (126..127)
+# Compiled Metal 4 literal top-p AG-cache & resident Sinkhorn/WL graph-comparison ops (126..127, 129)
 MG_OP_PAGED_TOPP_AGCACHE = 126
 MG_OP_GRAPH_SINKHORN_COMPARE = 127
+MG_OP_UNIFORM_PORT_STATS = 129
 
 MG_DRAFT_MASK_PARALLEL = 0
 MG_DRAFT_MASK_CAUSAL = 1
@@ -5199,6 +5200,9 @@ class PassFuseContractionChains:
             if ci in dead_idxs or int(cnd.kind) != MG_OP_AIR_KERNEL or "contract" not in cnd.attrs:
                 continue
             c = cnd.attrs["contract"]
+            ad_c, bd_c = c.a_domain, c.b_domain
+            flav_c = ad_c.mma_flavor(bd_c) if (ad_c is not None and bd_c is not None) else ""
+            can_fuse_act = (flav_c in ("", "16@16_bf16", "32@32_f32"))
             epi = c.epilogue
             cur_out = cnd.outputs[0]
             changed = False
@@ -5211,7 +5215,7 @@ class PassFuseContractionChains:
                 if int(und.kind) != MG_OP_ELEMENTWISE or len(und.u) <= 1 or not und.outputs or und.outputs[0] is None:
                     break
                 sub = int(und.u[1])
-                if sub == MG_EW_SCALE and epi.softcap == 0.0 and not epi.act and not epi.accum_out:
+                if sub == MG_EW_SCALE and epi.softcap == 0.0 and not epi.act and not epi.accum_out and can_fuse_act:
                     epi = _dc_replace(epi, scale=epi.scale * float(und.f[0]))
                     dead_idxs.add(ui)
                     dead_vals.add(cur_out)
@@ -5223,7 +5227,7 @@ class PassFuseContractionChains:
                     dead_vals.add(cur_out)
                     cur_out = und.outputs[0]
                     changed = True
-                elif sub in _ACT_MAP and not epi.act:
+                elif sub in _ACT_MAP and not epi.act and can_fuse_act:
                     epi = _dc_replace(epi, act=_ACT_MAP[sub])
                     dead_idxs.add(ui)
                     dead_vals.add(cur_out)
@@ -5270,6 +5274,7 @@ class AirAbiTag(IntEnum):
     GEMM_DB64_SP = 17
     GATE_UP_SLICE = 18
     GENERIC_AIR = 20
+    CROSSING_ALLREDUCE = 21
 
 
 class AirWeightTransform(IntEnum):
@@ -6499,6 +6504,33 @@ class PassPlanAirLowering:
                 )
             return None
 
+        # ---- 8. One-sided /mesh0 ALLREDUCE (native AIR64 poll-and-sum for BF16/F16/F32) ----
+        if k == MG_OP_ALLREDUCE:
+            rows, dim = int(nd.u[1]), int(nd.u[2])
+            split_phase = int(nd.u[4])
+            emit_qi8 = (len(nd.outputs) >= 3 and nd.outputs[1] is not None and nd.outputs[2] is not None)
+            wm = int(nd.crossing_spec[2]) if nd.crossing_spec is not None and len(nd.crossing_spec) >= 3 else -1
+            if (
+                rows > 0 and dim > 0
+                and split_phase != 1
+                and not emit_qi8
+                and nd.mg_dtype in (MG_DTYPE_BF16, MG_DTYPE_F16, MG_DTYPE_F32)
+                and wm in (-1, 2, 5)
+            ):
+                dt_tag = "f32" if nd.mg_dtype == MG_DTYPE_F32 else ("f16" if nd.mg_dtype == MG_DTYPE_F16 else "bf16")
+                esz = 4 if nd.mg_dtype == MG_DTYPE_F32 else 2
+                nbytes = rows * dim * esz
+                ppf = max(1, (nbytes + 4095) // 4096)
+                kn = f"air_crossing_allreduce_{dt_tag}"
+                return AirOpPlan(
+                    kernel=kn,
+                    grid=(ppf, 1, 1),
+                    tg=(256, 1, 1),
+                    abi_tag=int(AirAbiTag.CROSSING_ALLREDUCE),
+                    emitter_spec={"kind": "crossing_allreduce_sum", "dtype": dt_tag},
+                )
+            return None
+
         return None
 
     def _plan_bf16_linear(
@@ -6684,6 +6716,9 @@ class PassSynthesizeBlockSplitDomains:
 
         def _val_is_bf16(nm: str | None) -> bool:
             return nm is not None and nm in graph.values and graph.values[nm].mg_dtype == MG_DTYPE_BF16
+
+        def _val_is_f32(nm: str | None) -> bool:
+            return nm is not None and nm in graph.values and graph.values[nm].mg_dtype == MG_DTYPE_F32
 
         def _ensure_perm_buf(perm: tuple[int, ...]) -> str | None:
             if not perm:
@@ -7065,6 +7100,32 @@ class PassSynthesizeBlockSplitDomains:
                         ec_lin, node.inputs[0], node.inputs[1], accum_nm, node.outputs[0], op_snr, norms,
                         bias_nm=bias_nm,
                     ))
+                elif K_i >= 16 and _val_is_f32(node.inputs[0]) and _val_is_f32(node.inputs[1]) and bias_nm is None and accum_nm is None:
+                    if is_lin_pub and node.crossing_spec is not None and node.outputs:
+                        out_val = node.outputs[0]
+                        for cand in graph.nodes:
+                            if (
+                                cand.kind in (MG_OP_ALLREDUCE, MG_OP_CROSSING_SUM_NORM, MG_OP_CROSSING_SUM_SCONV)
+                                and cand.inputs
+                                and cand.inputs[0] == out_val
+                            ):
+                                if cand.crossing_spec is None:
+                                    cand.crossing_spec = node.crossing_spec
+                                cand.u[3] = 0
+                                break
+                    f32_dom = MixedTensorDomain.uniform(max(1, K_i), TensorAtom.FP32)
+                    ec_lin = TensorContract.from_matmul(
+                        (M_i, K_i), (N_i, K_i), trans_b=True, epilogue=EpilogueSpec(softcap=softcap),
+                        a_domain=f32_dom, b_domain=f32_dom,
+                    )
+                    new_nodes.append(IRNode(
+                        kind=MG_OP_AIR_KERNEL,
+                        mg_dtype=MG_DTYPE_F32,
+                        inputs=[node.inputs[0], node.inputs[1]],
+                        outputs=[node.outputs[0]],
+                        attrs={"contract": ec_lin},
+                    ))
+                    rewrites += 1
                 else:
                     bf = MixedTensorDomain.uniform(max(1, K_i), TensorAtom.BF16)
                     node.attrs["linear_domain"] = (bf, bf)
@@ -7463,6 +7524,9 @@ def run_numerics_ir_pipeline(
             registry=eff_registry,
             node_arch=eff_node,
         ).run(graph)
+
+        # Re-run structural contraction fusion now that MG_OP_LINEAR -> MG_OP_AIR_KERNEL("contract")
+        PassFuseContractionChains().run(graph)
 
         # Middle dataflow passes operating ON the typed BlockSplit IR graph
         PassFuseProducerPackDomain().run(graph)

@@ -2378,15 +2378,26 @@ inline void mg_wc_epilogue_barrier_pub(
     constant uint* pub_cfg,
     uint tid,
     uint tot_groups) {
-  if (pub_cfg[3] >= 3u) return;
-  mg_wc_sys_fence();
+  const uint wmode = pub_cfg[3];
+  const bool direct_push = (wmode & 0x8000u) != 0u;
+  if (!direct_push && wmode >= 3u) return;
   threadgroup_barrier(mem_flags::mem_device);
   if (tid == 0u) {
     mg_wc_sys_fence();
     if (atomic_fetch_add_explicit(done, 1u, memory_order_relaxed) == (tot_groups - 1u)) {
       atomic_store_explicit(done, 0u, memory_order_relaxed);
-      ulong seq = ulong(pub_cfg[1]) | (ulong(pub_cfg[2]) << 32);
-      mg_wc_ring_pub(db, pub_cfg[0], seq);
+      if (direct_push) {
+        const uint cnt = pub_cfg[0];
+        for (uint k = 0u; k < cnt; ++k) {
+          const ulong tok = ulong(pub_cfg[5u + k * 3u]) | (ulong(pub_cfg[6u + k * 3u]) << 32);
+          ((volatile coherent(system) device ulong*)db)[ulong(pub_cfg[4u + k * 3u])] = tok;
+        }
+        mg_wc_sys_fence();
+      } else {
+        ulong seq = ulong(pub_cfg[1]) | (ulong(pub_cfg[2]) << 32);
+        ((volatile coherent(system) device ulong*)db)[ulong(pub_cfg[0]) * 8ul] = seq;
+        mg_wc_sys_fence();
+      }
     }
   }
 }
@@ -2570,7 +2581,8 @@ template <typename Codec>
     uint2 groups [[threadgroups_per_grid]]) {
   const uint sub = lane >> 4u, kl = lane & 15u;
   const uint d = group.x * 8u + sg * 2u + sub, tok = group.y;
-  const uint wmode = pub_cfg[3];
+  const uint wmode_raw = pub_cfg[3];
+  const uint wmode = (wmode_raw == 0x8000u) ? 3u : (wmode_raw & 0x3fffu);
   if (d < p.N) {
     float y_tot = mg_moe_decode_down_sum<Codec>(mid_act, tok_experts, tok_weights, w_data_all, w_scale_all, w_meta_all, p, top_k, tok, d, kl);
     if (kl == 0u) {
@@ -3068,7 +3080,9 @@ template [[host_name("mg_moe_grouped_mxfp8_down")]] [[kernel]] void mg_moe_group
     uint tid [[thread_index_in_threadgroup]],
     uint2 group [[threadgroup_position_in_grid]],
     uint2 groups [[threadgroups_per_grid]]) {
-  const uint M = cfg[0], D = cfg[1], top_k = cfg[2], wmode = cfg[6];
+  const uint M = cfg[0], D = cfg[1], top_k = cfg[2], wmode_raw = cfg[6];
+  const bool direct_push = (wmode_raw & 0x8000u) != 0u;
+  const uint wmode = (wmode_raw == 0x8000u) ? 3u : (wmode_raw & 0x3fffu);
   const uint d = group.x * 256u + tid;
   const uint tok = group.y;
   if (tok < M && d < D) {
@@ -3083,20 +3097,26 @@ template [[host_name("mg_moe_grouped_mxfp8_down")]] [[kernel]] void mg_moe_group
     if (wmode == 1u) mg_wc_sys_write<float>(send, at, float(v));
     else if (wmode < 3u) mg_wc_sys_write<bfloat>(send, at, v);
   }
-  if (wmode >= 3u) return;
-  mg_wc_sys_fence();
+  if (!direct_push && wmode >= 3u) return;
   threadgroup_barrier(mem_flags::mem_device);
-  threadgroup bool last;
   if (tid == 0u) {
     mg_wc_sys_fence();
     uint tot_groups = groups.x * groups.y;
-    last = atomic_fetch_add_explicit(done, 1u, memory_order_relaxed) == (tot_groups - 1u);
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (last && tid == 0u) {
-    atomic_store_explicit(done, 0u, memory_order_relaxed);
-    ulong seq = ulong(cfg[4]) | (ulong(cfg[5]) << 32);
-    mg_wc_ring_pub(db, cfg[3], seq);
+    if (atomic_fetch_add_explicit(done, 1u, memory_order_relaxed) == (tot_groups - 1u)) {
+      atomic_store_explicit(done, 0u, memory_order_relaxed);
+      if (direct_push) {
+        const uint cnt = cfg[3];
+        for (uint k = 0u; k < cnt; ++k) {
+          const ulong tok_v = ulong(cfg[8u + k * 3u]) | (ulong(cfg[9u + k * 3u]) << 32);
+          ((volatile coherent(system) device ulong*)db)[ulong(cfg[7u + k * 3u])] = tok_v;
+        }
+        mg_wc_sys_fence();
+      } else {
+        ulong seq = ulong(cfg[4]) | (ulong(cfg[5]) << 32);
+        ((volatile coherent(system) device ulong*)db)[ulong(cfg[3]) * 8ul] = seq;
+        mg_wc_sys_fence();
+      }
+    }
   }
 }
 
@@ -3213,7 +3233,9 @@ template <uint LANES>
     uint sg_per_tg [[simdgroups_per_threadgroup]],
     uint group [[threadgroup_position_in_grid]],
     uint groups [[threadgroups_per_grid]]) {
-  mg_wcodec_nvfp4_gemv_body<LANES, true>(X, w_data, w_scale, w_meta, Y, p, send, pub_cfg[3], lane, sg, sg_per_tg, group);
+  const uint wm_raw = pub_cfg[3];
+  const uint wm_body = (wm_raw == 0x8000u) ? 3u : (wm_raw & 0x3fffu);
+  mg_wcodec_nvfp4_gemv_body<LANES, true>(X, w_data, w_scale, w_meta, Y, p, send, wm_body, lane, sg, sg_per_tg, group);
   mg_wc_epilogue_barrier_pub(db, done, pub_cfg, tid, groups);
 }
 
@@ -5802,19 +5824,18 @@ inline void mg_wcodec_pub_arrive(
     constant uint* pub_cfg,
     uint strip_idx,
     uint tid) {
-  atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, static_cast<thread_scope>(3));
   threadgroup_barrier(mem_flags::mem_device);
   if (tid == 0u) {
     const uint n_strips = pub_cfg[0];
     const uint arrivals = pub_cfg[1];
     const uint rows_per_strip = max(1u, pub_cfg[3]);
     const uint s_idx = (n_strips > 1u) ? (strip_idx / rows_per_strip) : 0u;
+    device atomic_uint* ctr = pub_done + s_idx * 16u;
     atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, static_cast<thread_scope>(3));
-    if (atomic_fetch_add_explicit(pub_done + s_idx, 1u, memory_order_relaxed) == arrivals - 1u) {
-      atomic_store_explicit(pub_done + s_idx, 0u, memory_order_relaxed);
+    if (atomic_fetch_add_explicit(ctr, 1u, memory_order_relaxed) == arrivals - 1u) {
+      atomic_store_explicit(ctr, 0u, memory_order_relaxed);
       const uint base_i = pub_cfg[4u + s_idx * 2u];
       const uint cnt = pub_cfg[5u + s_idx * 2u];
-      atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, static_cast<thread_scope>(3));
       for (uint k = 0u; k < cnt; ++k) {
         const ulong tok = ulong(pub_cfg[base_i + k * 3u + 1u]) | (ulong(pub_cfg[base_i + k * 3u + 2u]) << 32);
         ((volatile coherent(system) device ulong*)pub_ring)[ulong(pub_cfg[base_i + k * 3u])] = tok;

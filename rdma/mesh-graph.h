@@ -175,7 +175,8 @@ enum mesh_graph_op_kind {
   MG_OP_VOCAB_BOLTZMANN_SAMPLE     = 123, /* single-pass SRAM Gumbel-max on-policy / GWG Boltzmann vocab sampler */
   MG_OP_LOGITS_STATS_SAMPLE        = 124, /* compiled Metal 4 lse/entropy/surprisal/Philox-sample/top-k over live logits */
   MG_OP_PAGED_TOPP_AGCACHE         = 126, /* compiled Metal 4 exact paged KV decode + literal top-p CSR + cut readouts */
-  MG_OP_GRAPH_SINKHORN_COMPARE     = 127  /* compiled Metal 4 exact L2 + log-domain Sinkhorn divergence + CSR WL prop */
+  MG_OP_GRAPH_SINKHORN_COMPARE     = 127, /* compiled Metal 4 exact L2 + log-domain Sinkhorn divergence + CSR WL prop */
+  MG_OP_UNIFORM_PORT_STATS         = 129  /* compiled Metal 4 streamed all-port CKA induction, cross-pool, softmax & MoE top-k */
 };
 
 #define MG_OP_AIR_KERNEL 128u /* op-agnostic compiler-synthesized AIR kernel (in[0..7], out[0..3], f[0..3]) */
