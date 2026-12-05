@@ -171,10 +171,10 @@ static int run_stage1_event_loopback(io_connect_t conn, int iters) {
 }
 
 static int run_stage2_rings(io_connect_t conn, uint32_t ctrl_idx, uint32_t ring_size) {
-	uint64_t in[2] = {(uint64_t)ctrl_idx, (uint64_t)ring_size};
+	uint64_t in[4] = {(uint64_t)ctrl_idx, (uint64_t)ring_size, 0ULL, 4096ULL};
 	uint64_t out[4] = {0};
 	uint32_t cnt = 4;
-	kern_return_t kr = IOConnectCallScalarMethod(conn, kMeshUKSelRingAlloc, in, 2, out, &cnt);
+	kern_return_t kr = IOConnectCallScalarMethod(conn, kMeshUKSelRingAlloc, in, 4, out, &cnt);
 	if (kr != KERN_SUCCESS) {
 		fprintf(stderr, "Stage2 RING_ALLOC(ctrl=%u, size=%u) failed: 0x%x\n", ctrl_idx, ring_size, kr);
 		return 1;
@@ -201,10 +201,10 @@ static int run_sigkill_stress(int cycles) {
 		if (pid == 0) {
 			io_connect_t conn = open_mesh_uk();
 			if (!conn) _exit(2);
-			uint64_t rin[2] = {(uint64_t)(c % 3), 32ULL};
+			uint64_t rin[4] = {(uint64_t)(c % 3), 32ULL, 0ULL, 4096ULL};
 			uint64_t rout[4] = {0};
 			uint32_t rcnt = 4;
-			if (IOConnectCallScalarMethod(conn, kMeshUKSelRingAlloc, rin, 2, rout, &rcnt) != KERN_SUCCESS) _exit(5);
+			if (IOConnectCallScalarMethod(conn, kMeshUKSelRingAlloc, rin, 4, rout, &rcnt) != KERN_SUCCESS) _exit(5);
 			id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
 			id<MTLBuffer> buf = [dev newBufferWithLength:(4 * 1024 * 1024) options:MTLResourceStorageModeShared];
 			uint64_t in[3] = {(uint64_t)(uintptr_t)buf.contents, 4 * 1024 * 1024, (uint64_t)(c % 3)};
@@ -239,38 +239,62 @@ static int run_sigkill_stress(int cycles) {
 	return (out[3] == 0) ? 0 : 1;
 }
 
-static int run_stage3_wire(bool is_ping, bool gpu_mode, uint32_t ctrl_idx, uint32_t port_num,
-                           uint32_t wire_tx_hop, uint32_t wire_rx_hop, uint32_t pkt_bytes, int iters) {
+static int run_stage3_wire(const char *mode_name, uint32_t ctrl_idx, uint32_t port_num,
+                           uint32_t wire_tx_hop, uint32_t wire_rx_hop, uint32_t pkt_bytes, int iters,
+                           uint64_t ring_flags, uint64_t path_cfg, bool two_phase) {
+	const bool is_ping = (strcmp(mode_name, "wire-ping") == 0 || strcmp(mode_name, "gpu-ping") == 0);
+	const bool gpu_mode = (strcmp(mode_name, "gpu-ping") == 0 || strcmp(mode_name, "gpu-pong") == 0);
+	const bool stream_tx = (strcmp(mode_name, "stream-tx") == 0);
+	const bool stream_rx = (strcmp(mode_name, "stream-rx") == 0);
+
 	io_connect_t conn = open_mesh_uk();
 	if (!conn) return 1;
 
-	uint64_t rin[2] = {ctrl_idx, 32ULL};
+	uint64_t rin[4] = {ctrl_idx, 32ULL, ring_flags, 4096ULL};
 	uint64_t rout[4] = {0};
 	uint32_t rcnt = 4;
-	kern_return_t kr = IOConnectCallScalarMethod(conn, kMeshUKSelRingAlloc, rin, 2, rout, &rcnt);
+	kern_return_t kr = IOConnectCallScalarMethod(conn, kMeshUKSelRingAlloc, rin, 4, rout, &rcnt);
 	if (kr != KERN_SUCCESS) {
 		fprintf(stderr, "Stage3 RING_ALLOC failed: 0x%x\n", kr);
 		IOServiceClose(conn);
 		return 1;
 	}
-	printf("[Stage 3] RING_ALLOC ctrl=%u tx_hop=%llu rx_hop=%llu tx_desc=%llu B rx_desc=%llu B mapper=0x%llx\n",
-	       ctrl_idx, rout[0] >> 16, rout[0] & 0xFFFFu, rout[1], rout[2], rout[3]);
+	printf("[Stage 3] RING_ALLOC ctrl=%u flags=0x%llx tx_hop=%llu rx_hop=%llu tx_desc=%llu B rx_desc=%llu B mapper=0x%llx\n",
+	       ctrl_idx, ring_flags, rout[0] >> 16, rout[0] & 0xFFFFu, rout[1], rout[2], rout[3]);
 
-	uint64_t pin_args[3] = {port_num, wire_tx_hop, wire_rx_hop};
-	uint64_t pout[4] = {0};
-	uint32_t pcnt = 4;
-	kr = IOConnectCallScalarMethod(conn, kMeshUKSelPathOpen, pin_args, 3, pout, &pcnt);
-	printf("[Stage 3] PATH_OPEN port=%u wire_tx=%u wire_rx=%u -> kr=0x%x alloc_tx_dst=%llu alloc_rx_src=%llu tx_st=0x%llx rx_st=0x%llx\n",
-	       port_num, wire_tx_hop, wire_rx_hop, kr, pout[0], pout[1], pout[2], pout[3]);
-	fflush(stdout);
-	if (kr != KERN_SUCCESS) {
-		IOServiceClose(conn);
-		return 1;
+	if (two_phase) {
+		uint64_t pin1[4] = {port_num, wire_tx_hop, wire_rx_hop, path_cfg | (1ULL << 48)};
+		uint64_t pout1[4] = {0};
+		uint32_t pc1 = 4;
+		kr = IOConnectCallScalarMethod(conn, kMeshUKSelPathOpen, pin1, 4, pout1, &pc1);
+		printf("[Stage 3] PATH_OPEN(TX) port=%u tx=%u -> kr=0x%x alloc_tx_dst=%llu tx_cr=%llu st=0x%llx\n",
+		       port_num, wire_tx_hop, kr, pout1[0] >> 16, pout1[1] >> 16, pout1[2]);
+		fflush(stdout);
+		if (kr != KERN_SUCCESS) { IOServiceClose(conn); return 1; }
+		usleep(400000);
+		uint64_t pin2[4] = {port_num, wire_tx_hop, wire_rx_hop, path_cfg | (2ULL << 48)};
+		uint64_t pout2[4] = {0};
+		uint32_t pc2 = 4;
+		kr = IOConnectCallScalarMethod(conn, kMeshUKSelPathOpen, pin2, 4, pout2, &pc2);
+		printf("[Stage 3] PATH_OPEN(RX) port=%u rx=%u -> kr=0x%x alloc_rx_src=%llu rx_cr=%llu st=0x%llx\n",
+		       port_num, wire_rx_hop, kr, pout2[0] & 0xFFFFu, pout2[1] & 0xFFFFu, pout2[3]);
+		fflush(stdout);
+		if (kr != KERN_SUCCESS) { IOServiceClose(conn); return 1; }
+	} else {
+		uint64_t pin_args[4] = {port_num, wire_tx_hop, wire_rx_hop, path_cfg};
+		uint64_t pout[4] = {0};
+		uint32_t pcnt = 4;
+		kr = IOConnectCallScalarMethod(conn, kMeshUKSelPathOpen, pin_args, 4, pout, &pcnt);
+		printf("[Stage 3] PATH_OPEN port=%u tx=%u rx=%u cfg=0x%llx -> kr=0x%x alloc=(%llu,%llu) credits=(%llu,%llu) st=(0x%llx,0x%llx)\n",
+		       port_num, wire_tx_hop, wire_rx_hop, path_cfg, kr,
+		       pout[0] >> 16, pout[0] & 0xFFFFu, pout[1] >> 16, pout[1] & 0xFFFFu, pout[2], pout[3]);
+		fflush(stdout);
+		if (kr != KERN_SUCCESS) { IOServiceClose(conn); return 1; }
 	}
 
 	id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
 	id<MTLCommandQueue> cq = [dev newCommandQueue];
-	const uint64_t buf_bytes = 64ULL * 1024ULL;
+	const uint64_t buf_bytes = 128ULL * 1024ULL;
 	id<MTLBuffer> txBuf = [dev newBufferWithLength:buf_bytes options:MTLResourceStorageModeShared];
 	id<MTLBuffer> rxBuf = [dev newBufferWithLength:buf_bytes options:MTLResourceStorageModeShared];
 	memset(txBuf.contents, 0, buf_bytes);
@@ -302,11 +326,17 @@ static int run_stage3_wire(bool is_ping, bool gpu_mode, uint32_t ctrl_idx, uint3
 		}
 	}
 
-	auto post_rx = [&](uint64_t sig_val) -> kern_return_t {
-		uint64_t rxin[3] = {0ULL, pkt_bytes, sig_val};
+	auto post_rx = [&](uint32_t slot, uint64_t off, uint64_t sig_val) -> kern_return_t {
+		uint64_t rxin[4] = {slot, off, pkt_bytes, sig_val};
 		uint64_t rxout[4] = {0};
 		uint32_t rxcnt = 4;
-		return IOConnectCallScalarMethod(conn, kMeshUKSelWirePostRx, rxin, 3, rxout, &rxcnt);
+		return IOConnectCallScalarMethod(conn, kMeshUKSelWirePostRx, rxin, 4, rxout, &rxcnt);
+	};
+	auto send_tx = [&](uint32_t slot, uint64_t off_or_ev, uint64_t mode) -> kern_return_t {
+		uint64_t txin[4] = {slot, off_or_ev, pkt_bytes, mode};
+		uint64_t txout[4] = {0};
+		uint32_t txcnt = 4;
+		return IOConnectCallScalarMethod(conn, kMeshUKSelWireSendTx, txin, 4, txout, &txcnt);
 	};
 	auto poll_wire = [&](uint64_t out4[4]) -> kern_return_t {
 		uint32_t c = 4;
@@ -327,12 +357,66 @@ static int run_stage3_wire(bool is_ping, bool gpu_mode, uint32_t ctrl_idx, uint3
 	const uint32_t nWords = pkt_bytes / 4u;
 	int bad = 0;
 
-	if (!gpu_mode) {
+	if (stream_rx) {
+		const uint32_t depth = 16u;
+		for (uint32_t s = 0; s < depth && (int)s < iters; s++) {
+			kr |= post_rx(s, (uint64_t)s * 4096ULL, 0);
+		}
+		printf("[Stage 3 STREAM-RX] ready (bytes=%u iters=%d depth=%u)\n", pkt_bytes, iters, depth);
+		fflush(stdout);
+		uint64_t posted = (iters < (int)depth) ? (uint64_t)iters : (uint64_t)depth;
+		uint64_t t0 = 0;
+		uint64_t st[4] = {0};
+		uint64_t start_wait = mach_absolute_time();
+		while (st[1] < (uint64_t)iters) {
+			poll_wire(st);
+			if (t0 == 0 && st[1] > 0) t0 = mach_absolute_time();
+			while (posted < (uint64_t)iters && (posted - st[1]) < depth) {
+				uint32_t s = (uint32_t)(posted % depth);
+				kr = post_rx(s, (uint64_t)s * 4096ULL, 0);
+				if (kr != KERN_SUCCESS) { bad++; break; }
+				posted++;
+			}
+			if (bad || mach_ticks_to_us(mach_absolute_time() - start_wait) > 10e6) {
+				fprintf(stderr, "STREAM-RX timeout/err (rx_done=%llu/%d st=0x%llx)\n", st[1], iters, st[3]);
+				bad++;
+				break;
+			}
+		}
+		double us = (t0 > 0) ? mach_ticks_to_us(mach_absolute_time() - t0) : 0.0;
+		double gbps = (us > 0.0 && st[1] > 1) ? ((double)(st[1] - 1) * (double)pkt_bytes * 8.0) / (us * 1000.0) : 0.0;
+		printf("[Stage 3 STREAM-RX] done rx=%llu/%d bad=%d elapsed=%.1f us bw=%.2f Gb/s\n",
+		       st[1], iters, bad, us, gbps);
+	} else if (stream_tx) {
+		const uint32_t depth = 16u;
+		for (uint32_t w = 0; w < (depth * 1024u); w++) txW[w] = 0x5A000000u ^ w;
+		uint64_t posted = 0;
+		uint64_t st[4] = {0};
+		uint64_t t0 = mach_absolute_time();
+		while (st[0] < (uint64_t)iters) {
+			poll_wire(st);
+			while (posted < (uint64_t)iters && (posted - st[0]) < depth) {
+				uint32_t s = (uint32_t)(posted % depth);
+				kr = send_tx(s, (uint64_t)s * 4096ULL, 0ULL);
+				if (kr != KERN_SUCCESS) { bad++; break; }
+				posted++;
+			}
+			if (bad || mach_ticks_to_us(mach_absolute_time() - t0) > 10e6) {
+				fprintf(stderr, "STREAM-TX timeout/err (tx_done=%llu/%d)\n", st[0], iters);
+				bad++;
+				break;
+			}
+		}
+		double us = mach_ticks_to_us(mach_absolute_time() - t0);
+		double gbps = (us > 0.0) ? ((double)st[0] * (double)pkt_bytes * 8.0) / (us * 1000.0) : 0.0;
+		printf("[Stage 3 STREAM-TX] done tx=%llu/%d bad=%d elapsed=%.1f us bw=%.2f Gb/s\n",
+		       st[0], iters, bad, us, gbps);
+	} else if (!gpu_mode) {
 		if (!is_ping) {
 			printf("[Stage 3 PONG] ready (bytes=%u iters=%d)\n", pkt_bytes, iters);
 			fflush(stdout);
 			for (int i = 0; i < iters; i++) {
-				kr = post_rx(0);
+				kr = post_rx(0, 0, 0);
 				if (kr != KERN_SUCCESS) {
 					fprintf(stderr, "PONG post_rx iter=%d failed: 0x%x\n", i, kr);
 					bad++;
@@ -348,10 +432,7 @@ static int run_stage3_wire(bool is_ping, bool gpu_mode, uint32_t ctrl_idx, uint3
 				}
 				memcpy(txW, rxW, pkt_bytes);
 				txW[0] ^= 0x5A5A0000u;
-				uint64_t txin[3] = {0ULL, pkt_bytes, 1ULL};
-				uint64_t txout[4] = {0};
-				uint32_t txcnt = 4;
-				kr = IOConnectCallScalarMethod(conn, kMeshUKSelWireSendTx, txin, 3, txout, &txcnt);
+				kr = send_tx(0, 0, 1ULL);
 				if (kr != KERN_SUCCESS) {
 					fprintf(stderr, "PONG send_tx iter=%d failed: 0x%x\n", i, kr);
 					bad++;
@@ -368,17 +449,14 @@ static int run_stage3_wire(bool is_ping, bool gpu_mode, uint32_t ctrl_idx, uint3
 					txW[w] = 0xA5000000u ^ ((uint32_t)i << 12) ^ w;
 				}
 				rxW[0] = 0;
-				kr = post_rx(0);
+				kr = post_rx(0, 0, 0);
 				if (kr != KERN_SUCCESS) {
 					fprintf(stderr, "PING post_rx iter=%d failed: 0x%x\n", i, kr);
 					bad++;
 					break;
 				}
 				uint64_t t0 = mach_absolute_time();
-				uint64_t txin[3] = {0ULL, pkt_bytes, 0ULL};
-				uint64_t txout[4] = {0};
-				uint32_t txcnt = 4;
-				kr = IOConnectCallScalarMethod(conn, kMeshUKSelWireSendTx, txin, 3, txout, &txcnt);
+				kr = send_tx(0, 0, 0ULL);
 				if (kr != KERN_SUCCESS) {
 					fprintf(stderr, "PING send_tx iter=%d failed: 0x%x\n", i, kr);
 					bad++;
@@ -421,11 +499,8 @@ static int run_stage3_wire(bool is_ping, bool gpu_mode, uint32_t ctrl_idx, uint3
 			for (int i = 1; i <= iters; i++) {
 				txW[0] = 0xB6000000u ^ (uint32_t)i;
 				txW[nWords - 1u] = 0xC7000000u ^ (uint32_t)i;
-				kr = post_rx((uint64_t)i);
-				uint64_t dbin[3] = {(uint64_t)i, pkt_bytes, 2ULL};
-				uint64_t dbout[4] = {0};
-				uint32_t dbcnt = 4;
-				kr |= IOConnectCallScalarMethod(conn, kMeshUKSelWireSendTx, dbin, 3, dbout, &dbcnt);
+				kr = post_rx(0, 0, (uint64_t)i);
+				kr |= send_tx(0, (uint64_t)i, 2ULL);
 				if (kr != KERN_SUCCESS) {
 					fprintf(stderr, "GPU-PONG arm iter=%d failed: 0x%x\n", i, kr);
 					bad++;
@@ -445,11 +520,8 @@ static int run_stage3_wire(bool is_ping, bool gpu_mode, uint32_t ctrl_idx, uint3
 			for (int i = 1; i <= iters; i++) {
 				txW[0] = 0xA5000000u ^ (uint32_t)i;
 				rxW[0] = 0;
-				kr = post_rx((uint64_t)i);
-				uint64_t dbin[3] = {(uint64_t)i, pkt_bytes, 2ULL};
-				uint64_t dbout[4] = {0};
-				uint32_t dbcnt = 4;
-				kr |= IOConnectCallScalarMethod(conn, kMeshUKSelWireSendTx, dbin, 3, dbout, &dbcnt);
+				kr = post_rx(0, 0, (uint64_t)i);
+				kr |= send_tx(0, (uint64_t)i, 2ULL);
 				if (kr != KERN_SUCCESS) {
 					fprintf(stderr, "GPU-PING arm iter=%d failed: 0x%x\n", i, kr);
 					bad++;
@@ -496,16 +568,18 @@ int main(int argc, char **argv) {
 			return run_sigkill_stress(cycles);
 		}
 		if (strcmp(mode, "wire-ping") == 0 || strcmp(mode, "wire-pong") == 0 ||
-		    strcmp(mode, "gpu-ping") == 0 || strcmp(mode, "gpu-pong") == 0) {
-			uint32_t ctrl = (argc >= 3) ? (uint32_t)atoi(argv[2]) : 0u;
+		    strcmp(mode, "gpu-ping") == 0 || strcmp(mode, "gpu-pong") == 0 ||
+		    strcmp(mode, "stream-tx") == 0 || strcmp(mode, "stream-rx") == 0) {
+			uint32_t ctrl = (argc >= 3) ? (uint32_t)atoi(argv[2]) : 99u;
 			uint32_t port = (argc >= 4) ? (uint32_t)atoi(argv[3]) : 1u;
 			uint32_t tx_hop = (argc >= 5) ? (uint32_t)atoi(argv[4]) : 12u;
 			uint32_t rx_hop = (argc >= 6) ? (uint32_t)atoi(argv[5]) : 13u;
 			uint32_t bytes = (argc >= 7) ? (uint32_t)atoi(argv[6]) : 4096u;
 			int iters = (argc >= 8) ? atoi(argv[7]) : 50;
-			bool is_ping = (strcmp(mode, "wire-ping") == 0 || strcmp(mode, "gpu-ping") == 0);
-			bool gpu_mode = (strcmp(mode, "gpu-ping") == 0 || strcmp(mode, "gpu-pong") == 0);
-			return run_stage3_wire(is_ping, gpu_mode, ctrl, port, tx_hop, rx_hop, bytes, iters);
+			uint64_t ring_flags = (argc >= 9) ? strtoull(argv[8], nullptr, 0) : 0ULL;
+			uint64_t path_cfg = (argc >= 10) ? strtoull(argv[9], nullptr, 0) : 0ULL;
+			bool two_phase = (argc >= 11) ? (atoi(argv[10]) != 0) : false;
+			return run_stage3_wire(mode, ctrl, port, tx_hop, rx_hop, bytes, iters, ring_flags, path_cfg, two_phase);
 		}
 		if (strcmp(mode, "all") == 0) {
 			// Run SIGKILL fork() stress BEFORE initializing Metal in the parent process!

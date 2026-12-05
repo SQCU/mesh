@@ -16,6 +16,7 @@
 #define MESH_UK_ALLOWED_BUILD "26B131"
 #define MESH_UK_MAX_ITER 64u
 #define MESH_UK_MAX_PIN_BYTES (64ULL * 1024ULL * 1024ULL)
+#define MESH_UK_WIRE_POOL 16u
 
 // Opaque non-virtual direct-symbol declarations (K5: ZERO virtual methods on private Apple classes;
 // K9: NEVER call IOThunderboltController::copyMapper() which returns IOThunderboltMultiMapper!).
@@ -121,6 +122,10 @@ public:
 	    __asm__("__ZN25IOThunderboltReceiveQueue11setRingSizeEj");
 	IOReturn enableRawMode(bool enable)
 	    __asm__("__ZN25IOThunderboltReceiveQueue13enableRawModeEb");
+	IOReturn enableE2EFlowControl(bool enable)
+	    __asm__("__ZN25IOThunderboltReceiveQueue20enableE2EFlowControlEb");
+	IOReturn setTxE2EHopID(uint16_t hopID)
+	    __asm__("__ZN25IOThunderboltReceiveQueue13setTxE2EHopIDEt");
 	IOReturn setMaxFrameSize(uint64_t maxBytes)
 	    __asm__("__ZN25IOThunderboltReceiveQueue15setMaxFrameSizeEy");
 	IOReturn setSOFPDFBitmask(uint16_t mask)
@@ -211,6 +216,12 @@ public:
 	    __asm__("__ZN25IOThunderboltAbstractPath11setPriorityEj");
 	IOReturn setWeight(uint32_t weight)
 	    __asm__("__ZN25IOThunderboltAbstractPath9setWeightEj");
+	IOReturn setInitialCredits(uint32_t credits)
+	    __asm__("__ZN25IOThunderboltAbstractPath17setInitialCreditsEj");
+	IOReturn setCreditOptions(uint32_t opts)
+	    __asm__("__ZN25IOThunderboltAbstractPath16setCreditOptionsEj");
+	IOReturn setNonFlowControlledCredits(uint32_t credits)
+	    __asm__("__ZN25IOThunderboltAbstractPath27setNonFlowControlledCreditsEj");
 };
 
 class IOThunderboltPath : public IOThunderboltAbstractPath {
@@ -237,6 +248,8 @@ public:
 	    __asm__("__ZN17IOThunderboltPath23getAllocatedSourceHopIDEv");
 	uint16_t getAllocatedDestinationHopID()
 	    __asm__("__ZN17IOThunderboltPath28getAllocatedDestinationHopIDEv");
+	uint32_t getInitialCreditsForPathTableIndex(int idx)
+	    __asm__("__ZN17IOThunderboltPath34getInitialCreditsForPathTableIndexEi");
 };
 
 enum MeshUKState : uint32_t {
@@ -305,7 +318,7 @@ public:
 private:
 	void releaseRingsLockedSafe();
 	void releaseWireCmdsLockedSafe();
-	void releasePathsLockedSafe();
+	void releasePathsLockedSafe(uint32_t mask = 3u);
 	void unpinBufferLockedSafe();
 	void detachEventsLockedSafe();
 	void quiesceSession();
@@ -377,13 +390,13 @@ private:
 	IOMemoryDescriptor *fWireTxMD {nullptr};
 	IOMemoryDescriptor *fWireRxMD {nullptr};
 	uint64_t fWireBufBytes {0};
-	IOThunderboltTransmitCommand *fWireTxCmd {nullptr};
-	IOThunderboltReceiveCommand *fWireRxCmd {nullptr};
+	IOThunderboltTransmitCommand *fWireTxCmds[MESH_UK_WIRE_POOL] {nullptr};
+	IOThunderboltReceiveCommand *fWireRxCmds[MESH_UK_WIRE_POOL] {nullptr};
+	uint64_t fWireRxSignalVals[MESH_UK_WIRE_POOL] {0};
 	volatile uint64_t fWireTxDone {0};
 	volatile uint64_t fWireRxDone {0};
 	volatile uint64_t fWireLastRxBytes {0};
 	volatile IOReturn fWireLastRxStatus {kIOReturnSuccess};
-	uint64_t fWireRxSignalVal {0};
 
 	// Stage 1 DART-pinned buffer state (strictly released in quiesceSession / clientDied).
 	IOMemoryDescriptor *fPinnedMD {nullptr};
@@ -629,12 +642,12 @@ const IOExternalMethodDispatch MeshUKProbeUserClient::sMethods[kMeshUKSelCount] 
 	{ (IOExternalMethodAction)&MeshUKProbeUserClient::sUnpinBuffer, 0, 0, 1, 0 },
 	{ (IOExternalMethodAction)&MeshUKProbeUserClient::sAttachEvents, 2, 0, 2, 0 },
 	{ (IOExternalMethodAction)&MeshUKProbeUserClient::sArmLoopback, 2, 0, 2, 0 },
-	{ (IOExternalMethodAction)&MeshUKProbeUserClient::sRingAlloc, 2, 0, 4, 0 },
+	{ (IOExternalMethodAction)&MeshUKProbeUserClient::sRingAlloc, 4, 0, 4, 0 },
 	{ (IOExternalMethodAction)&MeshUKProbeUserClient::sRingFree, 0, 0, 1, 0 },
-	{ (IOExternalMethodAction)&MeshUKProbeUserClient::sPathOpen, 3, 0, 4, 0 },
+	{ (IOExternalMethodAction)&MeshUKProbeUserClient::sPathOpen, 4, 0, 4, 0 },
 	{ (IOExternalMethodAction)&MeshUKProbeUserClient::sWirePrep, 3, 0, 2, 0 },
-	{ (IOExternalMethodAction)&MeshUKProbeUserClient::sWirePostRx, 3, 0, 4, 0 },
-	{ (IOExternalMethodAction)&MeshUKProbeUserClient::sWireSendTx, 3, 0, 4, 0 },
+	{ (IOExternalMethodAction)&MeshUKProbeUserClient::sWirePostRx, 4, 0, 4, 0 },
+	{ (IOExternalMethodAction)&MeshUKProbeUserClient::sWireSendTx, 4, 0, 4, 0 },
 	{ (IOExternalMethodAction)&MeshUKProbeUserClient::sWirePoll, 0, 0, 4, 0 },
 };
 
@@ -754,32 +767,36 @@ void MeshUKProbeUserClient::detachEventsLockedSafe() {
 }
 
 void MeshUKProbeUserClient::releaseWireCmdsLockedSafe() {
-	IOThunderboltTransmitCommand *txCmd = nullptr;
-	IOThunderboltReceiveCommand *rxCmd = nullptr;
+	IOThunderboltTransmitCommand *txCmds[MESH_UK_WIRE_POOL] = {nullptr};
+	IOThunderboltReceiveCommand *rxCmds[MESH_UK_WIRE_POOL] = {nullptr};
 	IOMemoryDescriptor *txMD = nullptr;
 	IOMemoryDescriptor *rxMD = nullptr;
 
 	if (fSessionLock) {
 		IOLockLock(fSessionLock);
-		txCmd = fWireTxCmd;
-		rxCmd = fWireRxCmd;
+		for (uint32_t i = 0; i < MESH_UK_WIRE_POOL; i++) {
+			txCmds[i] = fWireTxCmds[i];
+			rxCmds[i] = fWireRxCmds[i];
+			fWireTxCmds[i] = nullptr;
+			fWireRxCmds[i] = nullptr;
+			fWireRxSignalVals[i] = 0;
+		}
 		txMD = fWireTxMD;
 		rxMD = fWireRxMD;
-		fWireTxCmd = nullptr;
-		fWireRxCmd = nullptr;
 		fWireTxMD = nullptr;
 		fWireRxMD = nullptr;
 		fWireBufBytes = 0;
-		fWireRxSignalVal = 0;
 		IOLockUnlock(fSessionLock);
 	}
-	if (txCmd) {
-		txCmd->setMemoryDescriptor(nullptr);
-		txCmd->release();
-	}
-	if (rxCmd) {
-		rxCmd->setMemoryDescriptor(nullptr);
-		rxCmd->release();
+	for (uint32_t i = 0; i < MESH_UK_WIRE_POOL; i++) {
+		if (txCmds[i]) {
+			txCmds[i]->setMemoryDescriptor(nullptr);
+			txCmds[i]->release();
+		}
+		if (rxCmds[i]) {
+			rxCmds[i]->setMemoryDescriptor(nullptr);
+			rxCmds[i]->release();
+		}
 	}
 	if (txMD) {
 		txMD->complete(kIODirectionOut);
@@ -791,16 +808,20 @@ void MeshUKProbeUserClient::releaseWireCmdsLockedSafe() {
 	}
 }
 
-void MeshUKProbeUserClient::releasePathsLockedSafe() {
+void MeshUKProbeUserClient::releasePathsLockedSafe(uint32_t mask) {
 	IOThunderboltPath *txp = nullptr;
 	IOThunderboltPath *rxp = nullptr;
 
 	if (fSessionLock) {
 		IOLockLock(fSessionLock);
-		txp = fTxPath;
-		rxp = fRxPath;
-		fTxPath = nullptr;
-		fRxPath = nullptr;
+		if (mask & 1u) {
+			txp = fTxPath;
+			fTxPath = nullptr;
+		}
+		if (mask & 2u) {
+			rxp = fRxPath;
+			fRxPath = nullptr;
+		}
 		IOLockUnlock(fSessionLock);
 	}
 	// Transfer ownership of txp/rxp and a retain of `this` into sOnPathDeactivate so
@@ -932,9 +953,14 @@ void MeshUKProbeUserClient::sOnTxEventSignaled(OSObject *target, IOSurfaceShared
 }
 
 void MeshUKProbeUserClient::sOnGpuDoorbellTx(OSObject *target, IOSurfaceSharedEvent *event,
-                                             uint64_t value, uint64_t txLen) {
+                                             uint64_t value, uint64_t packedSlotLen) {
 	MeshUKProbeUserClient *self = OSDynamicCast(MeshUKProbeUserClient, target);
 	if (!self || !self->fSessionLock) {
+		return;
+	}
+	const uint32_t slot = static_cast<uint32_t>((packedSlotLen >> 32) & 0xFFFFFFFFu);
+	const uint64_t txLen = packedSlotLen & 0xFFFFFFFFULL;
+	if (slot >= MESH_UK_WIRE_POOL) {
 		return;
 	}
 	OSIncrementAtomic(&self->fInflightDoorbell);
@@ -942,16 +968,17 @@ void MeshUKProbeUserClient::sOnGpuDoorbellTx(OSObject *target, IOSurfaceSharedEv
 	IOThunderboltTransmitCommand *txCmd = nullptr;
 	uint64_t maxBytes = 0;
 	IOLockLock(self->fSessionLock);
-	if (!self->fQuiesced && self->fTxQueue && self->fWireTxCmd) {
+	if (!self->fQuiesced && self->fTxQueue && self->fWireTxCmds[slot]) {
 		txq = self->fTxQueue;
-		txCmd = self->fWireTxCmd;
+		txCmd = self->fWireTxCmds[slot];
 		maxBytes = self->fWireBufBytes;
 		txq->retain();
 		txCmd->retain();
 	}
 	IOLockUnlock(self->fSessionLock);
-	if (txq && txCmd && txLen > 0 && txLen <= maxBytes && (txLen & 3ULL) == 0ULL) {
-		txCmd->setOffset(0);
+	const uint64_t txOff = static_cast<uint64_t>(slot) * 4096ULL;
+	if (txq && txCmd && txLen > 0 && txOff + txLen <= maxBytes && (txLen & 3ULL) == 0ULL) {
+		txCmd->setOffset(txOff);
 		txCmd->setLength(txLen);
 		txCmd->setSOF(1);
 		txCmd->setEOF(2);
@@ -1009,6 +1036,7 @@ void MeshUKProbeUserClient::sOnRxCmdComplete(void *target, void *param, IOReturn
 	if (!self) {
 		return;
 	}
+	const uint32_t slot = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(param));
 	self->fWireLastRxStatus = status;
 	if (status != kIOReturnSuccess) {
 		return;
@@ -1021,12 +1049,12 @@ void MeshUKProbeUserClient::sOnRxCmdComplete(void *target, void *param, IOReturn
 
 	IOSurfaceSharedEvent *rxEv = nullptr;
 	uint64_t sigVal = 0;
-	if (self->fSessionLock) {
+	if (self->fSessionLock && slot < MESH_UK_WIRE_POOL) {
 		IOLockLock(self->fSessionLock);
-		if (!self->fQuiesced && self->fRxEvent && self->fWireRxSignalVal != 0) {
+		if (!self->fQuiesced && self->fRxEvent && self->fWireRxSignalVals[slot] != 0) {
 			rxEv = self->fRxEvent;
-			sigVal = self->fWireRxSignalVal;
-			self->fWireRxSignalVal = 0;
+			sigVal = self->fWireRxSignalVals[slot];
+			self->fWireRxSignalVals[slot] = 0;
 			rxEv->retain();
 		}
 		IOLockUnlock(self->fSessionLock);
@@ -1274,12 +1302,16 @@ IOReturn MeshUKProbeUserClient::sRingAlloc(MeshUKProbeUserClient *target, void *
 	}
 	const uint32_t ctrlIdx = static_cast<uint32_t>(args->scalarInput[0]);
 	const uint32_t ringSize = static_cast<uint32_t>(args->scalarInput[1]);
+	const uint32_t ringFlags = static_cast<uint32_t>(args->scalarInput[2]);
+	const uint64_t maxFrame = (args->scalarInput[3] >= 256ULL && args->scalarInput[3] <= 4096ULL)
+	                              ? args->scalarInput[3]
+	                              : 4096ULL;
 	if ((ctrlIdx >= 4u && ctrlIdx != 99u) || ringSize < 8u || ringSize > 256u || (ringSize & (ringSize - 1u)) != 0u) {
 		return kIOReturnBadArgument;
 	}
 	target->releaseRingsLockedSafe();
 	target->releaseWireCmdsLockedSafe();
-	target->releasePathsLockedSafe();
+	target->releasePathsLockedSafe(3u);
 
 	IOThunderboltController *ctrl = target->fProvider->copyThunderboltControllerBounded(ctrlIdx);
 	if (!ctrl) {
@@ -1294,18 +1326,21 @@ IOReturn MeshUKProbeUserClient::sRingAlloc(MeshUKProbeUserClient *target, void *
 		return kIOReturnNoMemory;
 	}
 
+	const bool rawMode = (ringFlags & 1u) != 0u;
+	const bool e2eFC = (ringFlags & 2u) != 0u;
+	const bool allPDFs = (ringFlags & 4u) != 0u;
+
 	// K4: mandatory setPanicOnDoubleBuffer(false) before allocate/start.
-	// Framed mode (enableRawMode(false)) with 4096 B max frame size + SOF=1 / EOF=2 PDF masks.
 	txq->setPanicOnDoubleBuffer(false);
 	rxq->setPanicOnDoubleBuffer(false);
 	txq->setRingSize(ringSize);
 	rxq->setRingSize(ringSize);
-	txq->enableRawMode(false);
-	rxq->enableRawMode(false);
-	txq->setMaxFrameSize(4096ULL);
-	rxq->setMaxFrameSize(4096ULL);
-	rxq->setSOFPDFBitmask(static_cast<uint16_t>(1u << 1));
-	rxq->setEOFPDFBitmask(static_cast<uint16_t>(1u << 2));
+	txq->enableRawMode(rawMode);
+	rxq->enableRawMode(rawMode);
+	txq->setMaxFrameSize(maxFrame);
+	rxq->setMaxFrameSize(maxFrame);
+	rxq->setSOFPDFBitmask(allPDFs ? static_cast<uint16_t>(0xFFFFu) : static_cast<uint16_t>(1u << 1));
+	rxq->setEOFPDFBitmask(allPDFs ? static_cast<uint16_t>(0xFFFFu) : static_cast<uint16_t>(1u << 2));
 
 	IOReturn kr = txq->allocate();
 	if (kr != kIOReturnSuccess) {
@@ -1313,6 +1348,12 @@ IOReturn MeshUKProbeUserClient::sRingAlloc(MeshUKProbeUserClient *target, void *
 		rxq->release();
 		ctrl->release();
 		return kr;
+	}
+	uint16_t preTxHop = 0;
+	txq->getHopID(&preTxHop);
+	rxq->enableE2EFlowControl(e2eFC);
+	if (e2eFC) {
+		rxq->setTxE2EHopID(preTxHop);
 	}
 	kr = rxq->allocate();
 	if (kr != kIOReturnSuccess) {
@@ -1444,10 +1485,34 @@ IOReturn MeshUKProbeUserClient::sPathOpen(MeshUKProbeUserClient *target, void *r
 	const int portNum = static_cast<int>(args->scalarInput[0]);
 	const uint16_t wireTxHop = static_cast<uint16_t>(args->scalarInput[1]);
 	const uint16_t wireRxHop = static_cast<uint16_t>(args->scalarInput[2]);
+	const uint64_t cfg = args->scalarInput[3];
 	if (portNum < 1 || portNum > 16 || wireTxHop < 8u || wireTxHop > 15u || wireRxHop < 8u || wireRxHop > 15u) {
 		return kIOReturnBadArgument;
 	}
-	target->releasePathsLockedSafe();
+
+	// Verified defaults from KDK 26B131 IOThunderboltXDomain*Path::localMask(0x2) & getInitialCreditsForPathTableIndex:
+	//   TX (NHI -> Port@1): IngressFC=0x1, EgressFC=0x4, IngressSB=0x0, EgressSB=0x4
+	//   RX (Port@1 -> NHI): IngressFC=0x1, EgressFC=0x0, IngressSB=0x1, EgressSB=0x0
+	//   creditOptions=0x4 (pull silicon "Max HI" credits), initialCredits=16 fallback, pathType=6 ("Max HI").
+	const bool useDefaults = ((cfg & 0xFFFFFFFFFFFFULL) == 0ULL);
+	const uint32_t phaseMode = static_cast<uint32_t>((cfg >> 48) & 0x3ULL); // 0=both, 1=TX only, 2=RX only
+	const bool doTx = (phaseMode == 0u || phaseMode == 1u);
+	const bool doRx = (phaseMode == 0u || phaseMode == 2u);
+
+	const uint32_t txInFC = useDefaults ? 0x1u : static_cast<uint32_t>((cfg >> 0) & 0x7u);
+	const uint32_t txEgFC = useDefaults ? 0x4u : static_cast<uint32_t>((cfg >> 3) & 0x7u);
+	const uint32_t txInSB = useDefaults ? 0x0u : static_cast<uint32_t>((cfg >> 6) & 0x7u);
+	const uint32_t txEgSB = useDefaults ? 0x4u : static_cast<uint32_t>((cfg >> 9) & 0x7u);
+	const uint32_t rxInFC = useDefaults ? 0x1u : static_cast<uint32_t>((cfg >> 12) & 0x7u);
+	const uint32_t rxEgFC = useDefaults ? 0x0u : static_cast<uint32_t>((cfg >> 15) & 0x7u);
+	const uint32_t rxInSB = useDefaults ? 0x1u : static_cast<uint32_t>((cfg >> 18) & 0x7u);
+	const uint32_t rxEgSB = useDefaults ? 0x0u : static_cast<uint32_t>((cfg >> 21) & 0x7u);
+	const uint32_t initCr = useDefaults ? 16u : static_cast<uint32_t>((cfg >> 24) & 0xFFu);
+	const uint32_t crOpts = useDefaults ? 0x4u : static_cast<uint32_t>((cfg >> 32) & 0xFu);
+	const uint32_t pType = useDefaults ? 6u : (static_cast<uint32_t>((cfg >> 36) & 0xFu) ? static_cast<uint32_t>((cfg >> 36) & 0xFu) : 6u);
+	const uint32_t nfcCr = useDefaults ? 0u : static_cast<uint32_t>((cfg >> 40) & 0xFFu);
+
+	target->releasePathsLockedSafe((doTx ? 1u : 0u) | (doRx ? 2u : 0u));
 
 	IOThunderboltController *ctrl = nullptr;
 	uint16_t txHop = 0, rxHop = 0;
@@ -1471,96 +1536,118 @@ IOReturn MeshUKProbeUserClient::sPathOpen(MeshUKProbeUserClient *target, void *r
 		return kIOReturnNoDevice;
 	}
 
-	IOThunderboltPath *txp = IOThunderboltPath::withController(ctrl);
-	IOThunderboltPath *rxp = IOThunderboltPath::withController(ctrl);
-	if (!txp || !rxp) {
+	IOThunderboltPath *txp = doTx ? IOThunderboltPath::withController(ctrl) : nullptr;
+	IOThunderboltPath *rxp = doRx ? IOThunderboltPath::withController(ctrl) : nullptr;
+	if ((doTx && !txp) || (doRx && !rxp)) {
 		OSSafeReleaseNULL(txp);
 		OSSafeReleaseNULL(rxp);
 		ctrl->release();
 		return kIOReturnNoMemory;
 	}
 
-	// PathType 6 = "Max HI" (Host Interface XDomain DMA), verified from KDK 26B131 credits table.
 	MeshTBCompletion txAct = {target, &MeshUKProbeUserClient::sOnPathActivate, nullptr};
 	MeshTBCompletion rxAct = {target, &MeshUKProbeUserClient::sOnPathActivate, reinterpret_cast<void *>(1)};
 	MeshTBCompletion txDeact = {target, &MeshUKProbeUserClient::sOnPathDeactivate, nullptr};
 	MeshTBCompletion rxDeact = {target, &MeshUKProbeUserClient::sOnPathDeactivate, reinterpret_cast<void *>(1)};
 
-	txp->setPathType(6u);
-	txp->setSourcePort(nhiPort);
-	txp->setSourceHopIDRange({txHop, txHop});
-	txp->setDestinationPort(cablePort);
-	txp->setDestinationHopIDRange({wireTxHop, wireTxHop});
-	txp->setIngressFlowControlEnable(1u);
-	txp->setEgressFlowControlEnable(1u);
-	txp->setIngressSharedBufferingEnable(1u);
-	txp->setEgressSharedBufferingEnable(1u);
-	txp->setPriority(3u);
-	txp->setWeight(1u);
-	txp->setActivationCompletion(txAct);
-	txp->setDeactivationCompletion(txDeact);
-
-	rxp->setPathType(6u);
-	rxp->setSourcePort(cablePort);
-	rxp->setSourceHopIDRange({wireRxHop, wireRxHop});
-	rxp->setDestinationPort(nhiPort);
-	rxp->setDestinationHopIDRange({rxHop, rxHop});
-	rxp->setIngressFlowControlEnable(1u);
-	rxp->setEgressFlowControlEnable(1u);
-	rxp->setIngressSharedBufferingEnable(1u);
-	rxp->setEgressSharedBufferingEnable(1u);
-	rxp->setPriority(3u);
-	rxp->setWeight(1u);
-	rxp->setActivationCompletion(rxAct);
-	rxp->setDeactivationCompletion(rxDeact);
-
-	IOReturn kr = txp->allocate();
-	if (kr != kIOReturnSuccess) {
-		txp->release();
-		rxp->release();
-		ctrl->release();
-		return kr;
+	if (txp) {
+		txp->setPathType(pType);
+		txp->setCreditOptions(crOpts);
+		txp->setInitialCredits(initCr);
+		if (nfcCr > 0) txp->setNonFlowControlledCredits(nfcCr);
+		txp->setSourcePort(nhiPort);
+		txp->setSourceHopIDRange({txHop, txHop});
+		txp->setDestinationPort(cablePort);
+		txp->setDestinationHopIDRange({wireTxHop, wireTxHop});
+		txp->setIngressFlowControlEnable(txInFC);
+		txp->setEgressFlowControlEnable(txEgFC);
+		txp->setIngressSharedBufferingEnable(txInSB);
+		txp->setEgressSharedBufferingEnable(txEgSB);
+		txp->setPriority(3u);
+		txp->setWeight(1u);
+		txp->setActivationCompletion(txAct);
+		txp->setDeactivationCompletion(txDeact);
 	}
-	kr = rxp->allocate();
-	if (kr != kIOReturnSuccess) {
-		txp->deallocate();
-		txp->release();
-		rxp->release();
-		ctrl->release();
-		return kr;
+	if (rxp) {
+		rxp->setPathType(pType);
+		rxp->setCreditOptions(crOpts);
+		rxp->setInitialCredits(initCr);
+		if (nfcCr > 0) rxp->setNonFlowControlledCredits(nfcCr);
+		rxp->setSourcePort(cablePort);
+		rxp->setSourceHopIDRange({wireRxHop, wireRxHop});
+		rxp->setDestinationPort(nhiPort);
+		rxp->setDestinationHopIDRange({rxHop, rxHop});
+		rxp->setIngressFlowControlEnable(rxInFC);
+		rxp->setEgressFlowControlEnable(rxEgFC);
+		rxp->setIngressSharedBufferingEnable(rxInSB);
+		rxp->setEgressSharedBufferingEnable(rxEgSB);
+		rxp->setPriority(3u);
+		rxp->setWeight(1u);
+		rxp->setActivationCompletion(rxAct);
+		rxp->setDeactivationCompletion(rxDeact);
 	}
 
-	target->fTxPathActDone = 0;
-	target->fRxPathActDone = 0;
-	target->fTxPathStatus = kIOReturnNotReady;
-	target->fRxPathStatus = kIOReturnNotReady;
-
-	target->retain();
-	kr = txp->activate();
-	if (kr != kIOReturnSuccess) {
-		target->release();
-		txp->deallocate();
-		txp->release();
-		rxp->deallocate();
-		rxp->release();
-		ctrl->release();
-		return kr;
+	if (txp) {
+		IOReturn kr = txp->allocate();
+		if (kr != kIOReturnSuccess) {
+			txp->release();
+			OSSafeReleaseNULL(rxp);
+			ctrl->release();
+			return kr;
+		}
 	}
-	target->retain();
-	kr = rxp->activate();
-	if (kr != kIOReturnSuccess) {
-		target->release();
+	if (rxp) {
+		IOReturn kr = rxp->allocate();
+		if (kr != kIOReturnSuccess) {
+			if (txp) {
+				txp->deallocate();
+				txp->release();
+			}
+			rxp->release();
+			ctrl->release();
+			return kr;
+		}
+	}
+
+	target->fTxPathActDone = txp ? 0 : 1;
+	target->fRxPathActDone = rxp ? 0 : 1;
+	target->fTxPathStatus = txp ? kIOReturnNotReady : kIOReturnSuccess;
+	target->fRxPathStatus = rxp ? kIOReturnNotReady : kIOReturnSuccess;
+
+	if (txp) {
 		target->retain();
-		if (txp->deactivate(false) != kIOReturnSuccess) {
-			txp->setDeactivationCompletion({nullptr, nullptr, nullptr});
+		IOReturn kr = txp->activate();
+		if (kr != kIOReturnSuccess) {
+			target->release();
 			txp->deallocate();
 			txp->release();
-			target->release();
+			if (rxp) {
+				rxp->deallocate();
+				rxp->release();
+			}
+			ctrl->release();
+			return kr;
 		}
-		rxp->deallocate();
-		rxp->release();
-		ctrl->release();
-		return kr;
+	}
+	if (rxp) {
+		target->retain();
+		IOReturn kr = rxp->activate();
+		if (kr != kIOReturnSuccess) {
+			target->release();
+			if (txp) {
+				target->retain();
+				if (txp->deactivate(false) != kIOReturnSuccess) {
+					txp->setDeactivationCompletion({nullptr, nullptr, nullptr});
+					txp->deallocate();
+					txp->release();
+					target->release();
+				}
+			}
+			rxp->deallocate();
+			rxp->release();
+			ctrl->release();
+			return kr;
+		}
 	}
 
 	uint32_t waitIter = 0;
@@ -1569,8 +1656,10 @@ IOReturn MeshUKProbeUserClient::sPathOpen(MeshUKProbeUserClient *target, void *r
 		waitIter++;
 	}
 
-	const uint16_t allocTxDst = txp->getAllocatedDestinationHopID();
-	const uint16_t allocRxSrc = rxp->getAllocatedSourceHopID();
+	const uint16_t allocTxDst = txp ? txp->getAllocatedDestinationHopID() : 0u;
+	const uint16_t allocRxSrc = rxp ? rxp->getAllocatedSourceHopID() : 0u;
+	const uint32_t txCr = txp ? txp->getInitialCreditsForPathTableIndex(0) : 0u;
+	const uint32_t rxCr = rxp ? rxp->getInitialCreditsForPathTableIndex(0) : 0u;
 	const IOReturn txSt = target->fTxPathStatus;
 	const IOReturn rxSt = target->fRxPathStatus;
 
@@ -1578,37 +1667,41 @@ IOReturn MeshUKProbeUserClient::sPathOpen(MeshUKProbeUserClient *target, void *r
 	IOLockLock(target->fSessionLock);
 	quiesced = target->fQuiesced;
 	if (!quiesced && txSt == kIOReturnSuccess && rxSt == kIOReturnSuccess) {
-		target->fTxPath = txp;
-		target->fRxPath = rxp;
+		if (txp) target->fTxPath = txp;
+		if (rxp) target->fRxPath = rxp;
 	}
 	IOLockUnlock(target->fSessionLock);
 
 	ctrl->release();
 
 	if (quiesced || txSt != kIOReturnSuccess || rxSt != kIOReturnSuccess) {
-		target->retain();
-		if (txp->deactivate(false) != kIOReturnSuccess) {
-			txp->setDeactivationCompletion({nullptr, nullptr, nullptr});
-			txp->deallocate();
-			txp->release();
-			target->release();
+		if (txp) {
+			target->retain();
+			if (txp->deactivate(false) != kIOReturnSuccess) {
+				txp->setDeactivationCompletion({nullptr, nullptr, nullptr});
+				txp->deallocate();
+				txp->release();
+				target->release();
+			}
 		}
-		target->retain();
-		if (rxp->deactivate(false) != kIOReturnSuccess) {
-			rxp->setDeactivationCompletion({nullptr, nullptr, nullptr});
-			rxp->deallocate();
-			rxp->release();
-			target->release();
+		if (rxp) {
+			target->retain();
+			if (rxp->deactivate(false) != kIOReturnSuccess) {
+				rxp->setDeactivationCompletion({nullptr, nullptr, nullptr});
+				rxp->deallocate();
+				rxp->release();
+				target->release();
+			}
 		}
-		args->scalarOutput[0] = allocTxDst;
-		args->scalarOutput[1] = allocRxSrc;
+		args->scalarOutput[0] = (static_cast<uint64_t>(allocTxDst) << 16) | allocRxSrc;
+		args->scalarOutput[1] = (static_cast<uint64_t>(txCr) << 16) | (rxCr & 0xFFFFu);
 		args->scalarOutput[2] = static_cast<uint32_t>(txSt);
 		args->scalarOutput[3] = static_cast<uint32_t>(rxSt);
 		return quiesced ? kIOReturnAborted : ((txSt != kIOReturnSuccess) ? txSt : rxSt);
 	}
 
-	args->scalarOutput[0] = allocTxDst;
-	args->scalarOutput[1] = allocRxSrc;
+	args->scalarOutput[0] = (static_cast<uint64_t>(allocTxDst) << 16) | allocRxSrc;
+	args->scalarOutput[1] = (static_cast<uint64_t>(txCr) << 16) | (rxCr & 0xFFFFu);
 	args->scalarOutput[2] = static_cast<uint32_t>(txSt);
 	args->scalarOutput[3] = static_cast<uint32_t>(rxSt);
 	return kIOReturnSuccess;
@@ -1622,7 +1715,7 @@ IOReturn MeshUKProbeUserClient::sWirePrep(MeshUKProbeUserClient *target, void *r
 	const uint64_t txVA = args->scalarInput[0];
 	const uint64_t rxVA = args->scalarInput[1];
 	const uint64_t bufBytes = args->scalarInput[2];
-	if (txVA == 0 || rxVA == 0 || bufBytes == 0 || bufBytes > MESH_UK_MAX_PIN_BYTES ||
+	if (txVA == 0 || rxVA == 0 || bufBytes < (MESH_UK_WIRE_POOL * 4096ULL) || bufBytes > MESH_UK_MAX_PIN_BYTES ||
 	    (txVA & 0x3FFFULL) != 0 || (rxVA & 0x3FFFULL) != 0 || (bufBytes & 0x3FFFULL) != 0) {
 		return kIOReturnBadArgument;
 	}
@@ -1682,28 +1775,38 @@ IOReturn MeshUKProbeUserClient::sWirePrep(MeshUKProbeUserClient *target, void *r
 		return kr;
 	}
 
-	IOThunderboltTransmitCommand *txCmd = IOThunderboltTransmitCommand::withControllerAndQueue(ctrl, txq);
-	IOThunderboltReceiveCommand *rxCmd = IOThunderboltReceiveCommand::withControllerAndQueue(ctrl, rxq);
+	IOThunderboltTransmitCommand *txCmds[MESH_UK_WIRE_POOL] = {nullptr};
+	IOThunderboltReceiveCommand *rxCmds[MESH_UK_WIRE_POOL] = {nullptr};
+	bool allocOk = true;
+	for (uint32_t i = 0; i < MESH_UK_WIRE_POOL; i++) {
+		txCmds[i] = IOThunderboltTransmitCommand::withControllerAndQueue(ctrl, txq);
+		rxCmds[i] = IOThunderboltReceiveCommand::withControllerAndQueue(ctrl, rxq);
+		if (!txCmds[i] || !rxCmds[i]) {
+			allocOk = false;
+			break;
+		}
+		MeshTBCompletion txComp = {target, &MeshUKProbeUserClient::sOnTxCmdComplete, reinterpret_cast<void *>(static_cast<uintptr_t>(i))};
+		MeshTBCompletion rxComp = {target, &MeshUKProbeUserClient::sOnRxCmdComplete, reinterpret_cast<void *>(static_cast<uintptr_t>(i))};
+		txCmds[i]->setMemoryDescriptor(txMD);
+		txCmds[i]->setCompletion(txComp);
+		rxCmds[i]->setMemoryDescriptor(rxMD);
+		rxCmds[i]->setCompletion(rxComp);
+	}
 	txq->release();
 	rxq->release();
 	ctrl->release();
 
-	if (!txCmd || !rxCmd) {
-		OSSafeReleaseNULL(txCmd);
-		OSSafeReleaseNULL(rxCmd);
+	if (!allocOk) {
+		for (uint32_t i = 0; i < MESH_UK_WIRE_POOL; i++) {
+			if (txCmds[i]) { txCmds[i]->setMemoryDescriptor(nullptr); txCmds[i]->release(); }
+			if (rxCmds[i]) { rxCmds[i]->setMemoryDescriptor(nullptr); rxCmds[i]->release(); }
+		}
 		txMD->complete(kIODirectionOut);
 		txMD->release();
 		rxMD->complete(kIODirectionIn);
 		rxMD->release();
 		return kIOReturnNoMemory;
 	}
-
-	MeshTBCompletion txComp = {target, &MeshUKProbeUserClient::sOnTxCmdComplete, nullptr};
-	MeshTBCompletion rxComp = {target, &MeshUKProbeUserClient::sOnRxCmdComplete, nullptr};
-	txCmd->setMemoryDescriptor(txMD);
-	txCmd->setCompletion(txComp);
-	rxCmd->setMemoryDescriptor(rxMD);
-	rxCmd->setCompletion(rxComp);
 
 	bool quiesced = false;
 	IOLockLock(target->fSessionLock);
@@ -1712,8 +1815,11 @@ IOReturn MeshUKProbeUserClient::sWirePrep(MeshUKProbeUserClient *target, void *r
 		target->fWireTxMD = txMD;
 		target->fWireRxMD = rxMD;
 		target->fWireBufBytes = bufBytes;
-		target->fWireTxCmd = txCmd;
-		target->fWireRxCmd = rxCmd;
+		for (uint32_t i = 0; i < MESH_UK_WIRE_POOL; i++) {
+			target->fWireTxCmds[i] = txCmds[i];
+			target->fWireRxCmds[i] = rxCmds[i];
+			target->fWireRxSignalVals[i] = 0;
+		}
 		target->fWireTxDone = 0;
 		target->fWireRxDone = 0;
 		target->fWireLastRxBytes = 0;
@@ -1722,10 +1828,12 @@ IOReturn MeshUKProbeUserClient::sWirePrep(MeshUKProbeUserClient *target, void *r
 	IOLockUnlock(target->fSessionLock);
 
 	if (quiesced) {
-		txCmd->setMemoryDescriptor(nullptr);
-		txCmd->release();
-		rxCmd->setMemoryDescriptor(nullptr);
-		rxCmd->release();
+		for (uint32_t i = 0; i < MESH_UK_WIRE_POOL; i++) {
+			txCmds[i]->setMemoryDescriptor(nullptr);
+			txCmds[i]->release();
+			rxCmds[i]->setMemoryDescriptor(nullptr);
+			rxCmds[i]->release();
+		}
 		txMD->complete(kIODirectionOut);
 		txMD->release();
 		rxMD->complete(kIODirectionIn);
@@ -1733,7 +1841,7 @@ IOReturn MeshUKProbeUserClient::sWirePrep(MeshUKProbeUserClient *target, void *r
 		return kIOReturnAborted;
 	}
 
-	args->scalarOutput[0] = 1ULL;
+	args->scalarOutput[0] = MESH_UK_WIRE_POOL;
 	args->scalarOutput[1] = bufBytes;
 	return kIOReturnSuccess;
 }
@@ -1743,19 +1851,23 @@ IOReturn MeshUKProbeUserClient::sWirePostRx(MeshUKProbeUserClient *target, void 
 	if (!target || !args) {
 		return kIOReturnBadArgument;
 	}
-	const uint64_t rxOff = args->scalarInput[0];
-	const uint64_t rxLen = args->scalarInput[1];
-	const uint64_t sigVal = args->scalarInput[2];
+	const uint32_t slot = static_cast<uint32_t>(args->scalarInput[0]);
+	const uint64_t rxOff = args->scalarInput[1];
+	const uint64_t rxLen = args->scalarInput[2];
+	const uint64_t sigVal = args->scalarInput[3];
+	if (slot >= MESH_UK_WIRE_POOL) {
+		return kIOReturnBadArgument;
+	}
 
 	IOThunderboltReceiveQueue *rxq = nullptr;
 	IOThunderboltReceiveCommand *rxCmd = nullptr;
 	uint64_t maxBytes = 0;
 	IOLockLock(target->fSessionLock);
-	if (!target->fQuiesced && target->fRxQueue && target->fWireRxCmd) {
+	if (!target->fQuiesced && target->fRxQueue && target->fWireRxCmds[slot]) {
 		rxq = target->fRxQueue;
-		rxCmd = target->fWireRxCmd;
+		rxCmd = target->fWireRxCmds[slot];
 		maxBytes = target->fWireBufBytes;
-		target->fWireRxSignalVal = sigVal;
+		target->fWireRxSignalVals[slot] = sigVal;
 		rxq->retain();
 		rxCmd->retain();
 	}
@@ -1787,9 +1899,13 @@ IOReturn MeshUKProbeUserClient::sWireSendTx(MeshUKProbeUserClient *target, void 
 	if (!target || !args) {
 		return kIOReturnBadArgument;
 	}
-	const uint64_t txOffOrEvVal = args->scalarInput[0];
-	const uint64_t txLen = args->scalarInput[1];
-	const uint64_t mode = args->scalarInput[2];
+	const uint32_t slot = static_cast<uint32_t>(args->scalarInput[0]);
+	const uint64_t txOffOrEvVal = args->scalarInput[1];
+	const uint64_t txLen = args->scalarInput[2];
+	const uint64_t mode = args->scalarInput[3];
+	if (slot >= MESH_UK_WIRE_POOL) {
+		return kIOReturnBadArgument;
+	}
 
 	if (mode == 2ULL) {
 		// GPU MTLSharedEvent doorbell -> EL1 NHI TX submit (ZERO userspace syscall on hot path!).
@@ -1797,7 +1913,7 @@ IOReturn MeshUKProbeUserClient::sWireSendTx(MeshUKProbeUserClient *target, void 
 		IOSurfaceSharedEventListener *listener = nullptr;
 		uint64_t maxBytes = 0;
 		IOLockLock(target->fSessionLock);
-		if (!target->fQuiesced && target->fTxEvent && target->fEvListener && target->fTxQueue && target->fWireTxCmd) {
+		if (!target->fQuiesced && target->fTxEvent && target->fEvListener && target->fTxQueue && target->fWireTxCmds[slot]) {
 			txEv = target->fTxEvent;
 			listener = target->fEvListener;
 			maxBytes = target->fWireBufBytes;
@@ -1808,12 +1924,13 @@ IOReturn MeshUKProbeUserClient::sWireSendTx(MeshUKProbeUserClient *target, void 
 		if (!txEv || !listener) {
 			return kIOReturnNotReady;
 		}
-		if (txLen == 0 || txLen > maxBytes || (txLen & 3ULL) != 0ULL) {
+		if (txLen == 0 || static_cast<uint64_t>(slot) * 4096ULL + txLen > maxBytes || (txLen & 3ULL) != 0ULL) {
 			txEv->release();
 			listener->release();
 			return kIOReturnBadArgument;
 		}
-		IOReturn kr = txEv->notifyListener(listener, txOffOrEvVal, txLen, target,
+		const uint64_t packed = (static_cast<uint64_t>(slot) << 32) | (txLen & 0xFFFFFFFFULL);
+		IOReturn kr = txEv->notifyListener(listener, txOffOrEvVal, packed, target,
 		                                   &MeshUKProbeUserClient::sOnGpuDoorbellTx);
 		txEv->release();
 		listener->release();
@@ -1828,9 +1945,9 @@ IOReturn MeshUKProbeUserClient::sWireSendTx(MeshUKProbeUserClient *target, void 
 	IOThunderboltTransmitCommand *txCmd = nullptr;
 	uint64_t maxBytes = 0;
 	IOLockLock(target->fSessionLock);
-	if (!target->fQuiesced && target->fTxQueue && target->fWireTxCmd) {
+	if (!target->fQuiesced && target->fTxQueue && target->fWireTxCmds[slot]) {
 		txq = target->fTxQueue;
-		txCmd = target->fWireTxCmd;
+		txCmd = target->fWireTxCmds[slot];
 		maxBytes = target->fWireBufBytes;
 		txq->retain();
 		txCmd->retain();
@@ -1892,7 +2009,7 @@ extern kern_return_t _start(kmod_info_t *ki, void *data);
 extern kern_return_t _stop(kmod_info_t *ki, void *data);
 
 __attribute__((visibility("default")))
-KMOD_EXPLICIT_DECL(io.mesh.MeshUKProbe, "0.4.1", _start, _stop)
+KMOD_EXPLICIT_DECL(io.mesh.MeshUKProbe, "0.5.0", _start, _stop)
 
 __private_extern__ kmod_start_func_t *_realmain = 0;
 __private_extern__ kmod_stop_func_t *_antimain = 0;
