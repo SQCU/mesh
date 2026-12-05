@@ -230,8 +230,8 @@ int mesh_static_direct_build_ex(struct mesh_ctx *ctx,const struct mesh_xfer *xfe
   const struct mesh_switch_view *v=sw->view+mesh_switch_published(&sw->view_version);
   const uint32_t pages=mesh_flat_pages(m),self=m->node;
 
-  uint32_t head_dp[MESH_PORTS],cur_dp[MESH_PORTS],cur_n[MESH_PORTS],cur_wrs[MESH_PORTS];
-  for(uint32_t p=0;p<MESH_PORTS;p++){head_dp[p]=cur_dp[p]=MESH_PAGE_NONE;cur_n[p]=cur_wrs[p]=0;}
+  uint32_t head_dp[MESH_PORTS],tail_dp[MESH_PORTS],cur_dp[MESH_PORTS],cur_n[MESH_PORTS],cur_wrs[MESH_PORTS];
+  for(uint32_t p=0;p<MESH_PORTS;p++){head_dp[p]=tail_dp[p]=cur_dp[p]=MESH_PAGE_NONE;cur_n[p]=cur_wrs[p]=0;}
   const int allow_mp=(allow_multipath!=0);
 
   /* Per-destination round-robin cursor so parallel cables & disjoint relays stripe evenly! */
@@ -282,11 +282,11 @@ int mesh_static_direct_build_ex(struct mesh_ctx *ctx,const struct mesh_xfer *xfe
           for(uint32_t k=0;k<8u;k++)tail_x[n_tail++]=ge[k];
           continue;
         }
-        /* Flush dp if full (keep SAME_DATA groups in the same dp; never exceed 240 entries or 24 WRs!) */
+        /* Flush dp if full (keep SAME_DATA groups in the same dp; never exceed 240 entries or 30 WRs!) */
         int will_same=0;
         if(cur_dp[tp]!=MESH_PAGE_NONE && cur_n[tp]>=8u && mesh_desc_at(m,cur_dp[tp])->e[cur_n[tp]-8u].src_page==s)
           will_same=1;
-        if(cur_dp[tp]!=MESH_PAGE_NONE && (cur_n[tp]+8u>MESH_DESC_FLUSH || (!will_same && cur_wrs[tp]>=24u))){
+        if(cur_dp[tp]!=MESH_PAGE_NONE && (cur_n[tp]+8u>MESH_DESC_FLUSH || (!will_same && cur_wrs[tp]>=30u))){
           mesh_desc_at(m,cur_dp[tp])->count=cur_n[tp];
           cur_dp[tp]=MESH_PAGE_NONE;cur_n[tp]=0;cur_wrs[tp]=0;
           will_same=0;
@@ -309,14 +309,9 @@ int mesh_static_direct_build_ex(struct mesh_ctx *ctx,const struct mesh_xfer *xfe
           if(head_dp[tp]==MESH_PAGE_NONE){
             head_dp[tp]=dp;
           }else{
-            /* Link tail of existing chain to new dp */
-            uint32_t walk=head_dp[tp];
-            for(;;){
-              const uint32_t nx=atomic_load_explicit(&mesh_desc_at(m,walk)->next,memory_order_relaxed);
-              if(!nx){atomic_store_explicit(&mesh_desc_at(m,walk)->next,dp+1u,memory_order_release);break;}
-              walk=nx-1u;
-            }
+            atomic_store_explicit(&mesh_desc_at(m,tail_dp[tp])->next,dp+1u,memory_order_release);
           }
+          tail_dp[tp]=dp;
           cur_dp[tp]=dp;cur_n[tp]=0;cur_wrs[tp]=0;
         }
         struct mesh_wire_desc *bd=mesh_desc_at(m,cur_dp[tp]);
@@ -340,8 +335,105 @@ int mesh_static_direct_build_ex(struct mesh_ctx *ctx,const struct mesh_xfer *xfe
 
   for(uint32_t p=0;p<np_out;p++){
     if(cur_dp[p]!=MESH_PAGE_NONE)mesh_desc_at(m,cur_dp[p])->count=cur_n[p];
-    out_port_heads[p]=head_dp[p];
   }
+
+  /* Zero-copy direct-to-port 1..7 page fast path on direct_rings[p][r] for 1-hop direct peers. */
+  if(n_tail>0u){
+    uint32_t n_fb=0;
+    uint32_t inl_dp[MESH_PORTS],inl_nt[MESH_PORTS];
+    for(uint32_t p=0;p<MESH_PORTS;p++){inl_dp[p]=MESH_PAGE_NONE;inl_nt[p]=0;}
+    for(uint32_t i=0;i<n_tail;i++){
+      const struct mesh_xfer x=tail_x[i];
+      if(x.src_page>=pages || x.bytes>MESH_PAGE_BYTES)continue;
+      uint32_t plist[MESH_PORTS],n_dir=0;
+      for(uint32_t p=0;p<np_out;p++){
+        if(mesh_port_state(line[p])==CHILD_SERVING && mesh_port_peer(line[p])==x.dst_node)
+          plist[n_dir++]=p;
+      }
+      if(!n_dir){tail_x[n_fb++]=x;continue;}
+      uint32_t tp=UINT32_MAX,reuse_k=UINT32_MAX;
+      for(uint32_t u=0;u<n_dir;u++){
+        const uint32_t p=plist[u];
+        if(inl_dp[p]==MESH_PAGE_NONE)continue;
+        struct mesh_wire_desc *bd=mesh_desc_at(m,inl_dp[p]);
+        struct mesh_wire_tail *t_arr=(struct mesh_wire_tail *)mesh_page_at(m,inl_dp[p]+1u);
+        for(uint32_t k=0;k<inl_nt[p];k++){
+          if(bd->e[k].src_page==x.src_page && t_arr[k].count<MESH_TAIL_MAX){
+            tp=p;reuse_k=k;break;
+          }
+        }
+        if(tp!=UINT32_MAX)break;
+      }
+      if(tp==UINT32_MAX){
+        uint32_t di=n_dsts;
+        for(uint32_t u=0;u<n_dsts;u++)if(dst_ids[u]==x.dst_node){di=u;break;}
+        if(di==n_dsts && n_dsts<MESH_DESTS){dst_ids[n_dsts]=x.dst_node;dst_rr[n_dsts]=0;n_dsts++;}
+        const uint32_t rr=(di<MESH_DESTS)?(dst_rr[di]++):0u;
+        tp=plist[rr%n_dir];
+      }
+      if(reuse_k!=UINT32_MAX){
+        struct mesh_wire_desc *bd=mesh_desc_at(m,inl_dp[tp]);
+        struct mesh_wire_tail *tk=(struct mesh_wire_tail *)mesh_page_at(m,inl_dp[tp]+1u)+reuse_k;
+        const uint16_t b=(uint16_t)(x.bytes<=MESH_PAGE_BYTES?x.bytes:MESH_PAGE_BYTES);
+        if(b>bd->e[reuse_k].bytes)bd->e[reuse_k].bytes=b;
+        const uint32_t idx=tk->count++;
+        tk->e[idx]=(struct mesh_wire_entry){
+          .dst_node=x.dst_node,.dst_index=x.dst_index,.bytes=b,
+          .flags=MESH_WIRE_INLINE|MESH_WIRE_EPOCH,.hops=0,.src_page=0u
+        };
+        tk->red_op[idx]=0u;
+        tk->red_tag[idx]=0u;
+        continue;
+      }
+      if(inl_dp[tp]!=MESH_PAGE_NONE && inl_nt[tp]>=MESH_DIRECT_INLINE_MAX){
+        mesh_desc_at(m,inl_dp[tp])->count=inl_nt[tp];
+        inl_dp[tp]=MESH_PAGE_NONE;inl_nt[tp]=0;
+      }
+      if(inl_dp[tp]==MESH_PAGE_NONE){
+        const uint32_t fb_reserve=(n_fb+(n_tail-i)+MESH_DESC_FLUSH-1u)/MESH_DESC_FLUSH;
+        if(n_desc+2u+fb_reserve>max_desc_pages){tail_x[n_fb++]=x;continue;}
+        const uint32_t dp=mesh_page_alloc_run(m,2u,gpu_ring_seed());
+        if(dp==MESH_PAGE_NONE)goto fail;
+        struct mesh_wire_desc *bd=mesh_desc_at(m,dp);
+        bd->origin_node=self;bd->from_node=self;
+        bd->count=0;
+        bd->e[254].bytes=0;
+        atomic_store_explicit(&bd->next,0u,memory_order_relaxed);
+        mesh_tail_at(m,dp)->count=MESH_TAIL_DIRECT_INLINE;
+        mesh_page_pin_static(m,dp);
+        mesh_page_pin_static(m,dp+1u);
+        out_desc_pages[n_desc++]=dp;
+        out_desc_pages[n_desc++]=dp+1u;
+        if(head_dp[tp]==MESH_PAGE_NONE)head_dp[tp]=dp;
+        else atomic_store_explicit(&mesh_desc_at(m,tail_dp[tp])->next,dp+1u,memory_order_release);
+        tail_dp[tp]=dp;
+        inl_dp[tp]=dp;inl_nt[tp]=0;
+      }
+      mesh_page_pin_static(m,x.src_page);
+      const uint32_t k=inl_nt[tp]++;
+      const uint16_t b=(uint16_t)(x.bytes<=MESH_PAGE_BYTES?x.bytes:MESH_PAGE_BYTES);
+      struct mesh_wire_desc *bd=mesh_desc_at(m,inl_dp[tp]);
+      bd->e[k]=(struct mesh_wire_entry){
+        .dst_node=x.dst_node,.dst_index=x.dst_index,.bytes=b,
+        .flags=MESH_WIRE_INLINE|MESH_WIRE_EPOCH,.hops=0,.src_page=x.src_page
+      };
+      struct mesh_wire_tail *tk=(struct mesh_wire_tail *)mesh_page_at(m,inl_dp[tp]+1u)+k;
+      memset(tk,0,sizeof *tk);
+      tk->count=1u;
+      tk->origin_node=self;
+      tk->from_node=self;
+      tk->e[0]=(struct mesh_wire_entry){
+        .dst_node=x.dst_node,.dst_index=x.dst_index,.bytes=b,
+        .flags=MESH_WIRE_INLINE|MESH_WIRE_EPOCH,.hops=0,.src_page=0u
+      };
+    }
+    for(uint32_t p=0;p<np_out;p++){
+      if(inl_dp[p]!=MESH_PAGE_NONE)mesh_desc_at(m,inl_dp[p])->count=inl_nt[p];
+    }
+    n_tail=n_fb;
+  }
+
+  for(uint32_t p=0;p<np_out;p++)out_port_heads[p]=head_dp[p];
 
   if(n_tail>0u){
     uint32_t tail_nd=0;
@@ -383,7 +475,7 @@ void mesh_switch_query_dma_caps(struct mesh_ctx *ctx,uint32_t gen_slots,uint32_t
   out->gpu_ring_slots=MESH_GPU_RING_SLOTS;
   out->gen_slots=gen_slots?gen_slots:4u;
   out->desc_flush_entries=MESH_DESC_FLUSH;
-  out->max_wrs_per_desc=24u;
+  out->max_wrs_per_desc=30u;
   out->lane_wr_depth=MESH_SWITCH_FLIGHT/(2u*MESH_LINK_STREAMS*8u);
   out->max_row_strips=max_row_strips?max_row_strips:16u;
   out->hop_alpha_us=2.90f;

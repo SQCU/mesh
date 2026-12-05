@@ -74,8 +74,14 @@ struct mesh_switch_counters {
 enum child_state { CHILD_STARTED, CHILD_DEVICE_OPEN, CHILD_LANES_MADE, CHILD_SERVING, CHILD_LEAVING };
 
 #define MESH_GPU_RINGS 8u
-#define MESH_GPU_RING_SLOTS 256u
-#define MESH_DIRECT_SLOTS 256u
+#define MESH_GPU_RING_SLOTS 1024u
+#define MESH_DIRECT_SLOTS 1024u
+#define MESH_TAIL_DIRECT_INLINE 0xFFFFFFFDu
+#define MESH_DIRECT_INLINE_MAX 11u
+_Static_assert((MESH_DIRECT_SLOTS&(MESH_DIRECT_SLOTS-1u))==0u,"MESH_DIRECT_SLOTS power of 2");
+_Static_assert(MESH_GPU_RING_SLOTS==MESH_DIRECT_SLOTS,"direct & gpu rings share num_slots mask");
+_Static_assert(MESH_DIRECT_INLINE_MAX*sizeof(struct mesh_wire_tail)<=MESH_TAIL_SLOT1_MAX,"direct inline tails fit before mesh_wire_tail");
+_Static_assert(MESH_TAIL_DIRECT_INLINE!=MESH_TAIL_BULK_DESC && MESH_TAIL_DIRECT_INLINE!=MESH_TAIL_BP && MESH_TAIL_DIRECT_INLINE>MESH_TAIL_MAX,"MESH_TAIL_DIRECT_INLINE distinct");
 struct mesh_gpu_ring {
   _Alignas(64) _Atomic uint64_t owner;
   _Alignas(64) _Atomic uint64_t cons;
@@ -228,6 +234,19 @@ static inline void mesh_switch_sent(struct mesh_switch *sw,uint32_t lane,uint64_
   float rate,waited;mesh_switch_unpack(atomic_load_explicit(&x->estimate,memory_order_relaxed),&rate,&waited);
   const float r=(float)bytes/(float)service;
   rate=rate>0?rate+(r-rate)/8:r;waited+=((float)wait-waited)/8;
+  atomic_store_explicit(&x->estimate,mesh_switch_pack(rate,waited),memory_order_relaxed);
+}
+
+static inline void mesh_switch_sent_batch(struct mesh_switch *sw,uint32_t lane,uint64_t sends,uint64_t bytes,uint64_t service,uint64_t wait){
+  struct mesh_switch_lane *x=sw->lane+lane;
+  atomic_fetch_add_explicit(&x->sends,sends,memory_order_relaxed);
+  atomic_fetch_add_explicit(&x->bytes,bytes,memory_order_relaxed);
+  atomic_fetch_add_explicit(&x->service,service,memory_order_relaxed);
+  atomic_fetch_add_explicit(&x->wait,wait,memory_order_relaxed);
+  float rate,waited;mesh_switch_unpack(atomic_load_explicit(&x->estimate,memory_order_relaxed),&rate,&waited);
+  const float r=(float)bytes/(float)(service?service:1u);
+  const float w=(float)wait/(float)(sends?sends:1u);
+  rate=rate>0?rate+(r-rate)/8:r;waited+=(w-waited)/8;
   atomic_store_explicit(&x->estimate,mesh_switch_pack(rate,waited),memory_order_relaxed);
 }
 

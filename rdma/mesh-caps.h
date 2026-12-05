@@ -20,7 +20,7 @@ extern "C" {
 #define MESH_TILE_PLAN_32x32_KS4 2u
 #define MESH_TILE_PLAN_64x64_DB  3u
 
-#define MESH_CAPS_MAX_RING_BUDGET 256u
+#define MESH_CAPS_MAX_RING_BUDGET 1024u
 #define MESH_CAPS_MAX_STRIP_CANDS 20u
 
 #define MESH_BF16_PATH_GEMV_SUBWARP 0u
@@ -41,11 +41,11 @@ extern "C" {
 struct mesh_dma_caps {
   uint32_t page_bytes;         /* MESH_PAGE_BYTES (4096) */
   uint32_t bulk_stride_pages;  /* BULK8 contiguous extent (8) */
-  uint32_t direct_ring_slots;  /* MESH_DIRECT_SLOTS (256) */
-  uint32_t gpu_ring_slots;     /* MESH_GPU_RING_SLOTS (256) */
+  uint32_t direct_ring_slots;  /* MESH_DIRECT_SLOTS (1024) */
+  uint32_t gpu_ring_slots;     /* MESH_GPU_RING_SLOTS (1024) */
   uint32_t gen_slots;          /* pipelined CB generations (kGenSlots) */
   uint32_t desc_flush_entries; /* MESH_DESC_FLUSH (240) */
-  uint32_t max_wrs_per_desc;   /* max signaled WR batch per desc page (24) */
+  uint32_t max_wrs_per_desc;   /* max signaled WR batch per desc page (30) */
   uint32_t lane_wr_depth;      /* per-port RDMA send-lane bulk8 WR credit depth */
   uint32_t max_row_strips;     /* counter_buf strip-arrival slot capacity (16) */
   float    hop_alpha_us;       /* per-hop RDMA wire latency (~3.5 us) */
@@ -1223,11 +1223,11 @@ static inline struct mesh_dma_caps mesh_dma_caps_m6_tb4_rdma(uint32_t gen_slots)
   struct mesh_dma_caps c;
   c.page_bytes         = 4096u;
   c.bulk_stride_pages  = 8u;
-  c.direct_ring_slots  = 256u;
-  c.gpu_ring_slots     = 256u;
+  c.direct_ring_slots  = 1024u;
+  c.gpu_ring_slots     = 1024u;
   c.gen_slots          = gen_slots ? gen_slots : 4u;
   c.desc_flush_entries = 240u;
-  c.max_wrs_per_desc   = 24u;
+  c.max_wrs_per_desc   = 30u;
   c.lane_wr_depth      = 64u;
   c.max_row_strips     = 16u;
   c.hop_alpha_us       = 3.0f;

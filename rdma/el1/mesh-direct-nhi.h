@@ -250,6 +250,85 @@ static inline bool mesh_nhi_poll_rx_2frag(struct mesh_nhi_chan *ch,
 	return true;
 }
 
+static inline uint32_t mesh_nhi_tx_ready_count(const struct mesh_nhi_chan *ch, uint32_t f, uint32_t max_wrs) {
+	const uint16_t m = ch->mask;
+	uint16_t cons = ch->tx_cons;
+	uint32_t ready = 0u;
+	while (ready < max_wrs) {
+		const uint16_t last = (uint16_t)((cons + f - 1u) & m);
+		const uint32_t c = __atomic_load_n(&ch->tx_ring[last].ctrl, __ATOMIC_RELAXED);
+		if ((c & MESH_NHI_CTRL_DD) == 0u) break;
+		cons = (uint16_t)((cons + f) & m);
+		ready++;
+	}
+	return ready;
+}
+
+static inline uint32_t mesh_nhi_rx_ready_count(const struct mesh_nhi_chan *ch, uint32_t f, uint32_t max_wrs) {
+	const uint16_t m = ch->mask;
+	uint16_t cons = ch->rx_cons;
+	uint32_t ready = 0u;
+	while (ready < max_wrs) {
+		const uint16_t last = (uint16_t)((cons + f - 1u) & m);
+		const uint32_t c = __atomic_load_n(&ch->rx_ring[last].ctrl, __ATOMIC_RELAXED);
+		if ((c & MESH_NHI_CTRL_DD) == 0u) break;
+		cons = (uint16_t)((cons + f) & m);
+		ready++;
+	}
+	return ready;
+}
+
+static inline void mesh_nhi_rx_harvest_2frag(struct mesh_nhi_chan *ch,
+                                             uint32_t *out_len0, uint32_t *out_len1,
+                                             uint32_t *out_err) {
+	const uint16_t m = ch->mask;
+	const uint16_t i0 = ch->rx_cons;
+	const uint16_t i1 = (uint16_t)((i0 + 1u) & m);
+	const uint32_t c0 = ch->rx_ring[i0].ctrl;
+	const uint32_t c1 = ch->rx_ring[i1].ctrl;
+	const uint32_t e0 = ch->rx_ring[i0].err;
+	const uint32_t e1 = ch->rx_ring[i1].err;
+	const uint32_t l0 = (c0 & 0xFFFu) ? (c0 & 0xFFFu) : 4096u;
+	const uint32_t l1 = (c1 & 0xFFFu) ? (c1 & 0xFFFu) : 4096u;
+	uint32_t bad = 0u;
+	if (__builtin_expect(e0 != 0u || (c0 & (MESH_NHI_CTRL_CRC_ERR | MESH_NHI_CTRL_RS)) != 0u ||
+	                     (c0 & 0xF000u) == MESH_NHI_CTRL_EOF3, 0)) {
+		bad = e0 ? e0 : (c0 | 0x80000000u);
+	}
+	if (__builtin_expect(e1 != 0u || (c1 & (MESH_NHI_CTRL_CRC_ERR | MESH_NHI_CTRL_RS)) != 0u ||
+	                     (c1 & 0xF000u) != MESH_NHI_CTRL_EOF3, 0)) {
+		bad = e1 ? e1 : (c1 | 0x80000000u);
+	}
+	ch->rx_cons = (uint16_t)((i0 + 2u) & m);
+	if (out_len0) *out_len0 = l0;
+	if (out_len1) *out_len1 = l1;
+	if (out_err) *out_err = bad;
+}
+
+static inline void mesh_nhi_rx_harvest_nfrag(struct mesh_nhi_chan *ch, uint32_t n_frags,
+                                             uint32_t *out_bytes, uint32_t *out_err) {
+	const uint16_t m = ch->mask;
+	const uint16_t base = ch->rx_cons;
+	uint32_t total = 0u;
+	uint32_t bad_err = 0u;
+	for (uint32_t f = 0u; f < n_frags; f++) {
+		const uint16_t idx = (uint16_t)((base + f) & m);
+		const uint32_t fc = ch->rx_ring[idx].ctrl;
+		const uint32_t fe = ch->rx_ring[idx].err;
+		const uint32_t flen = (fc & 0xFFFu) ? (fc & 0xFFFu) : 4096u;
+		const uint32_t eof = (fc & 0xF000u);
+		const bool expect_eom = (f + 1u == n_frags);
+		total += flen;
+		if (__builtin_expect(fe != 0u || (fc & (MESH_NHI_CTRL_CRC_ERR | MESH_NHI_CTRL_RS)) != 0u ||
+		                     (expect_eom ? (eof != MESH_NHI_CTRL_EOF3) : (eof == MESH_NHI_CTRL_EOF3)), 0)) {
+			bad_err = fe ? fe : (fc | 0x80000000u);
+		}
+	}
+	ch->rx_cons = (uint16_t)((base + n_frags) & m);
+	if (out_bytes) *out_bytes = total;
+	if (out_err) *out_err = bad_err;
+}
+
 /* Tight-spin wait for RX descriptor DD completion (zero yield overhead on P-core). */
 static inline bool mesh_nhi_wait_rx_dd(struct mesh_nhi_chan *ch, uint32_t n_frags, double timeout_s,
                                        uint32_t *out_bytes, uint32_t *out_err) {
