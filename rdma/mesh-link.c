@@ -126,7 +126,7 @@ static struct mesh_switch_togo togo;
 static inline uint32_t poller_seed(const struct link *l){
   static _Thread_local uint32_t cursor;
   const uint32_t base=36864u+l->index*2048u;
-  return base+(cursor++&1023u);
+  return base+(cursor++&127u);
 }
 
 static inline void tx_append_local(struct link *l,struct mesh_switch *sw,uint32_t cls,uint32_t head){
