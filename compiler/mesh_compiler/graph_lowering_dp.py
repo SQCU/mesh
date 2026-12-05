@@ -1,0 +1,1669 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Graph-Level ``(Basis, Gauge, Codec)`` Seam DP & Multi-ISA Lowering Planner.
+
+Unifies Phase 1's phantom ``AlgebraicFrame`` (``BasisType``, ``GaugeType`` from
+``basis_gauge_types.py``) with the hardware-free ``NodeArch`` multi-ISA tile
+solver (``pass_select_pareto_tile_plans`` / ``LoweringISA`` from
+``tile_monoid_ir.py`` & ``solver_dispatch.py``).
+
+Core responsibilities:
+  1. ``EdgeReprState``: discrete ``(BasisType, GaugeType, exec_codomain, codec_label)``
+     state carried on every tensor edge between producer ``u`` and consumer ``v``.
+  2. ``estimate_seam_transition_us``: exact closed-form seam transition cost
+     distinguishing zero-copy identity seams (``0.0 us``), fused register-only
+     producer epilogues (``~0.08 * dram_read_us``, ``0`` extra DRAM round-trip
+     bytes), and standalone materialized convert/quant/FWHT kernels
+     (``alpha + (bytes_in + bytes_out) / (bw * eff * 1e3)``), with fail-closed
+     algebraic legality checks via ``basis_gauge_types``.
+  3. ``solve_graph_lowering_plan``: exact topological frontier/Viterbi DP over
+     ``MeshIRGraph`` DAGs minimizing::
+
+         sum_u T_node(u, s_in(u), s_out(u)) + sum_{(u, v)} T_seam(s_out(u), s_in(v))
+
+     while auditing ``eliminated_seam_bytes`` and ``eliminated_seam_us`` against
+     naive ``BF16``-at-every-boundary lowering.
+
+Pure Python stdlib + typed ``mesh_compiler`` IR only (ZERO ``numpy`` / ``torch``).
+"""
+
+from __future__ import annotations
+
+from collections import deque
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+import math
+from typing import Any
+
+from .basis_gauge_types import (
+    AlgebraicFrame,
+    BasisGaugeTypeError,
+    BasisType,
+    DiagGauge,
+    DiagInvGauge,
+    FWHT64_BASIS_TYPE,
+    Fwht64Basis,
+    GaugeType,
+    IDENTITY_BASIS_TYPE,
+    IdentityBasis,
+    MonoidKind,
+    RopeBasis,
+    ScanGainMode,
+    UNIT_GAUGE_TYPE,
+    UnitGauge,
+    check_add,
+    check_c0_order_monoid,
+    check_c1_monoid,
+    check_c2_affine_scan,
+    check_c2_matrix_scan,
+    check_rms_norm,
+    parse_scan_gain_mode,
+)
+from .codec_registry import DataDomain, StorageCodec
+from .contract_ir import (
+    MixedTensorDomain,
+    StreamingSoftmaxContract,
+    TensorAtom,
+    TensorContract,
+    row_major_strides,
+)
+from .hardware_model import HwOperand, NodeArch
+from .numerics_ir import (
+    IRNode,
+    IRValue,
+    MG_BUF_WEIGHT,
+    MG_OP_AIR_KERNEL,
+    MG_OP_ELEMENTWISE,
+    MG_OP_GATE_UP_ACT,
+    MG_OP_INKLING2_DENSE_ATTN_FWD,
+    MG_OP_INKLING2_SPLIT_ATTN_FWD,
+    MG_OP_KV_SDPA_DECODE,
+    MG_OP_LINEAR,
+    MG_OP_LINEAR_PUBLISH,
+    MG_OP_LOOP_GATE_NORM,
+    MG_OP_MOE_GROUPED_WCODEC,
+    MG_OP_MP_NORM,
+    MG_OP_PAGED_MIXED_ATTENTION,
+    MG_OP_RECURRENT_CARRY_STEP,
+    MG_OP_RMS_NORM,
+    MG_OP_VOCAB_ARGMAX,
+    MG_OP_WCODEC_LINEAR,
+    MG_OP_WCODEC_LINEAR_PUBLISH,
+    MeshIRGraph,
+)
+from .tile_monoid_ir import (
+    AffineGuard,
+    EpilogueNode,
+    LayoutMorphism,
+    LoweringISA,
+    MapCoordNode,
+    MonoidFoldNode,
+    ParetoTilePlan,
+    TensorType,
+    TileMonoidProgram,
+    lift_affine_scan_to_tile_ir,
+    lift_contract_to_tile_ir,
+    lift_matrix_scan_to_tile_ir,
+    lift_streaming_softmax_to_tile_ir,
+    lift_welford_to_tile_ir,
+    pass_elaborate_multi_stratum_domains,
+    pass_select_pareto_tile_plans,
+    sum_monoid,
+)
+
+
+# ============================================================================
+# 1. Discrete Edge Representation State & Graph Lowering Plan Dataclasses
+# ============================================================================
+
+_CODOMAIN_BPE: dict[str, float] = {
+    "f32": 4.0,
+    "fp32": 4.0,
+    "bf16": 2.0,
+    "f16": 2.0,
+    "fp16": 2.0,
+    "mpp_f16": 2.0,
+    "i8": 1.0,
+    "int8": 1.0,
+    "mpp_i8": 1.0,
+    "had_int8": 1.0,
+    "fp8": 1.0,
+    "fp8_e4m3": 1.0,
+    "mxfp8": 1.0,
+    "had_fp8": 1.0,
+    "i6": 0.75,
+    "int6": 0.75,
+    "had_int6": 0.75,
+    "i4": 0.5,
+    "int4": 0.5,
+    "had_int4": 0.5,
+    "fp4": 0.5,
+    "nvfp4": 0.5,
+    "nvfp4_e2m1": 0.5,
+}
+
+_CODOMAIN_ATOM: dict[str, TensorAtom] = {
+    "f32": TensorAtom.FP32,
+    "fp32": TensorAtom.FP32,
+    "bf16": TensorAtom.BF16,
+    "f16": TensorAtom.BF16,
+    "fp16": TensorAtom.BF16,
+    "mpp_f16": TensorAtom.BF16,
+    "i8": TensorAtom.INT8_SYM,
+    "int8": TensorAtom.INT8_SYM,
+    "mpp_i8": TensorAtom.INT8_SYM,
+    "had_int8": TensorAtom.INT8_SYM,
+    "fp8": TensorAtom.FP8_E4M3,
+    "fp8_e4m3": TensorAtom.FP8_E4M3,
+    "mxfp8": TensorAtom.FP8_E4M3,
+    "had_fp8": TensorAtom.FP8_E4M3,
+    "i4": TensorAtom.INT4_SYM,
+    "int4": TensorAtom.INT4_SYM,
+    "had_int4": TensorAtom.INT4_SYM,
+    "fp4": TensorAtom.NVFP4_E2M1,
+    "nvfp4": TensorAtom.NVFP4_E2M1,
+    "nvfp4_e2m1": TensorAtom.NVFP4_E2M1,
+}
+
+
+@dataclass(frozen=True)
+class EdgeReprState:
+    """Discrete DP state ``(Basis, Gauge, ExecCodomain, CodecLabel)`` on a tensor edge."""
+
+    basis: BasisType = IDENTITY_BASIS_TYPE
+    gauge: GaugeType = UNIT_GAUGE_TYPE
+    exec_codomain: str = "bf16"
+    codec_label: str = "bf16"
+
+    @property
+    def frame(self) -> AlgebraicFrame:
+        """Return the Phase-1 phantom ``AlgebraicFrame`` for this state."""
+        return AlgebraicFrame(basis=self.basis, gauge=self.gauge)
+
+    @property
+    def is_identity_basis(self) -> bool:
+        return isinstance(self.basis, IdentityBasis)
+
+    @property
+    def is_fwht64(self) -> bool:
+        return isinstance(self.basis, Fwht64Basis)
+
+    @property
+    def is_rope(self) -> bool:
+        return isinstance(self.basis, RopeBasis)
+
+    @property
+    def bytes_per_elem(self) -> float:
+        key = self.exec_codomain.strip().lower()
+        if key in _CODOMAIN_BPE:
+            return _CODOMAIN_BPE[key]
+        ckey = self.codec_label.strip().lower()
+        return _CODOMAIN_BPE.get(ckey, 2.0)
+
+    @property
+    def tensor_atom(self) -> TensorAtom:
+        key = self.exec_codomain.strip().lower()
+        if key in _CODOMAIN_ATOM:
+            return _CODOMAIN_ATOM[key]
+        ckey = self.codec_label.strip().lower()
+        return _CODOMAIN_ATOM.get(ckey, TensorAtom.BF16)
+
+    def pretty(self) -> str:
+        return (
+            f"({self.basis.pretty()}, {self.gauge.pretty()}, "
+            f"{self.exec_codomain}, {self.codec_label})"
+        )
+
+
+STD_BF16_STATE = EdgeReprState(
+    basis=IDENTITY_BASIS_TYPE,
+    gauge=UNIT_GAUGE_TYPE,
+    exec_codomain="bf16",
+    codec_label="bf16",
+)
+HAD64_BF16_STATE = EdgeReprState(
+    basis=FWHT64_BASIS_TYPE,
+    gauge=UNIT_GAUGE_TYPE,
+    exec_codomain="bf16",
+    codec_label="had_bf16",
+)
+STD_I8_STATE = EdgeReprState(
+    basis=IDENTITY_BASIS_TYPE,
+    gauge=UNIT_GAUGE_TYPE,
+    exec_codomain="i8",
+    codec_label="i8",
+)
+HAD64_I8_STATE = EdgeReprState(
+    basis=FWHT64_BASIS_TYPE,
+    gauge=UNIT_GAUGE_TYPE,
+    exec_codomain="i8",
+    codec_label="had_int8",
+)
+STD_FP8_STATE = EdgeReprState(
+    basis=IDENTITY_BASIS_TYPE,
+    gauge=UNIT_GAUGE_TYPE,
+    exec_codomain="fp8",
+    codec_label="mxfp8",
+)
+HAD64_FP8_STATE = EdgeReprState(
+    basis=FWHT64_BASIS_TYPE,
+    gauge=UNIT_GAUGE_TYPE,
+    exec_codomain="fp8",
+    codec_label="had_fp8",
+)
+
+
+def default_candidate_states_for_node(node: NodeArch) -> tuple[EdgeReprState, ...]:
+    """Derive hardware-supported candidate edge states purely from ``NodeArch`` capabilities."""
+    states: list[EdgeReprState] = [STD_BF16_STATE, HAD64_BF16_STATE]
+    if node.supports_mma(HwOperand.I8):
+        states.append(HAD64_I8_STATE)
+    if node.supports_mma(HwOperand.FP8):
+        states.append(STD_FP8_STATE)
+        states.append(HAD64_FP8_STATE)
+    return tuple(states)
+
+
+@dataclass(frozen=True)
+class OpNodeLoweringChoice:
+    """Optimal lowering choice selected for one ``MeshIRGraph`` node."""
+
+    node_id: str
+    op_kind: str
+    input_state: EdgeReprState
+    output_state: EdgeReprState
+    plan: ParetoTilePlan | None
+    isa: LoweringISA
+    node_est_us: float
+    fused_boundary_pack: bool
+
+
+@dataclass(frozen=True)
+class SeamTransition:
+    """Directed tensor seam between producer ``src_node`` and consumer ``dst_node``."""
+
+    src_node: str
+    dst_node: str
+    src_state: EdgeReprState
+    dst_state: EdgeReprState
+    transition_us: float
+    fused: bool
+    reason: str
+
+
+@dataclass(frozen=True)
+class GraphLoweringPlan:
+    """Solved graph-level ``(Basis, Gauge, Codec)`` seam DP lowering plan."""
+
+    node_sku: str
+    choices: dict[str, OpNodeLoweringChoice]
+    seams: tuple[SeamTransition, ...]
+    total_est_us: float
+    eliminated_seam_bytes: int
+    eliminated_seam_us: float
+
+    def to_summary_dict(self) -> dict[str, Any]:
+        """Return a JSON-serializable summary suitable for compilation reports."""
+        fused_seams = sum(1 for s in self.seams if s.fused)
+        zero_copy_seams = sum(1 for s in self.seams if s.src_state == s.dst_state)
+        return {
+            "node_sku": self.node_sku,
+            "num_nodes": len(self.choices),
+            "num_seams": len(self.seams),
+            "fused_seams": fused_seams,
+            "zero_copy_seams": zero_copy_seams,
+            "materialized_seams": len(self.seams) - fused_seams,
+            "total_est_us": round(self.total_est_us, 4),
+            "eliminated_seam_bytes": int(self.eliminated_seam_bytes),
+            "eliminated_seam_us": round(self.eliminated_seam_us, 4),
+            "node_isas": {nid: ch.isa.value for nid, ch in self.choices.items()},
+            "node_states": {
+                nid: {
+                    "op_kind": ch.op_kind,
+                    "input_state": ch.input_state.pretty(),
+                    "output_state": ch.output_state.pretty(),
+                    "isa": ch.isa.value,
+                    "node_est_us": round(ch.node_est_us, 4),
+                    "fused_boundary_pack": ch.fused_boundary_pack,
+                }
+                for nid, ch in self.choices.items()
+            },
+        }
+
+
+# ============================================================================
+# 2. Algebraic Legality & Closed-Form Seam Transition Cost Model
+# ============================================================================
+
+_EPILOGUE_CAPABLE_OPS: frozenset[str] = frozenset(
+    {
+        "rms_norm",
+        "welford",
+        "layer_norm",
+        "swiglu",
+        "geglu",
+        "gate_up_act",
+        "dual_contract_act",
+        "linear",
+        "gemm",
+        "wcodec_linear",
+        "moe",
+        "attention",
+        "streaming_softmax",
+    }
+)
+
+_NONLINEAR_COORD_OPS: frozenset[str] = frozenset(
+    {
+        "swiglu",
+        "geglu",
+        "silu",
+        "gelu",
+        "relu",
+        "tanh",
+        "sigmoid",
+        "elementwise_nonlin",
+    }
+)
+
+
+def check_op_state_legality(
+    op_kind: str,
+    state: EdgeReprState,
+    *,
+    gain_mode: ScanGainMode = ScanGainMode.SCALAR,
+    monoid_kind: MonoidKind | None = None,
+    scalar_norm_weight: bool = False,
+) -> AlgebraicFrame:
+    """Fail-closed Phase-1 ``Basis x Gauge`` legality check for an op consuming ``state``."""
+    kind = op_kind.strip().lower()
+    frame = state.frame
+
+    if monoid_kind is not None:
+        if monoid_kind is MonoidKind.C0_MAX or monoid_kind is MonoidKind.C0_MIN:
+            return check_c0_order_monoid(frame, monoid_kind)
+        if monoid_kind is MonoidKind.C2_AFFINE_SCAN:
+            return check_c2_affine_scan(frame, gain_mode=gain_mode)
+        if monoid_kind is MonoidKind.C2_MATRIX_SCAN:
+            return check_c2_matrix_scan(frame)
+        if monoid_kind in (
+            MonoidKind.C1_ONLINE_SOFTMAX,
+            MonoidKind.C1_ONLINE_LSE,
+            MonoidKind.C1_WELFORD,
+        ):
+            return check_c1_monoid(frame, monoid_kind)
+
+    if kind in ("c2_affine_scan", "affine_scan", "c2_diag", "c2_scalar"):
+        eff_gm = (
+            ScanGainMode.DIAG
+            if kind == "c2_diag"
+            else (ScanGainMode.SCALAR if kind == "c2_scalar" else gain_mode)
+        )
+        return check_c2_affine_scan(frame, gain_mode=eff_gm)
+
+    if kind in ("c2_matrix_scan", "matrix_scan"):
+        return check_c2_matrix_scan(frame)
+
+    if kind in ("c0_max", "c0_min", "argmax", "topk", "sample"):
+        mk = MonoidKind.C0_MIN if kind == "c0_min" else MonoidKind.C0_MAX
+        return check_c0_order_monoid(frame, mk)
+
+    if kind in ("attention", "streaming_softmax", "online_softmax"):
+        checked = check_c1_monoid(frame, MonoidKind.C1_ONLINE_SOFTMAX)
+        if not frame.is_unit_gauge:
+            raise BasisGaugeTypeError(
+                f"{kind} requires Unit gauge across Q/K/V seam, got {frame.pretty()}",
+                op=kind,
+                expected="(Identity|FWHT64, Unit)",
+                actual=frame.pretty(),
+            )
+        return checked
+
+    if kind in ("rms_norm", "welford", "layer_norm"):
+        checked = check_rms_norm(frame)
+        if not scalar_norm_weight and not frame.is_identity_basis:
+            raise BasisGaugeTypeError(
+                f"{kind} with per-channel affine weight requires Identity basis "
+                f"(H diag(gamma) H^T != diag(gamma)); got {frame.pretty()}",
+                op=kind,
+                expected="(Identity, Unit)",
+                actual=frame.pretty(),
+            )
+        if kind == "welford":
+            return check_c1_monoid(checked, MonoidKind.C1_WELFORD)
+        return checked
+
+    if kind in _NONLINEAR_COORD_OPS:
+        if not frame.is_identity_basis:
+            raise BasisGaugeTypeError(
+                f"Nonlinear coordinate-wise op {kind!r} strictly requires Identity basis "
+                f"(f(H x) != H f(x)); got {frame.pretty()}",
+                op=kind,
+                expected="(Identity, Unit)",
+                actual=frame.pretty(),
+            )
+        if not frame.is_unit_gauge:
+            raise BasisGaugeTypeError(
+                f"Nonlinear op {kind!r} requires Unit gauge, got {frame.pretty()}",
+                op=kind,
+                expected="(Identity, Unit)",
+                actual=frame.pretty(),
+            )
+        return frame
+
+    if kind in (
+        "linear",
+        "gemm",
+        "wcodec_linear",
+        "moe",
+        "gate_up_act",
+        "dual_contract_act",
+    ):
+        if isinstance(frame.basis, RopeBasis):
+            raise BasisGaugeTypeError(
+                f"{kind} cannot absorb position-dependent {frame.basis.pretty()} into static weights",
+                op=kind,
+                expected="basis in {Identity, FWHT64}",
+                actual=frame.pretty(),
+            )
+        return frame
+
+    if kind in ("add", "c0_add", "residual_add", "elementwise", "copy"):
+        return check_add(frame, frame, op_name=kind)
+
+    return frame
+
+
+def _eff_dram_bytes_per_us(node: NodeArch) -> float:
+    """Effective DRAM bandwidth in bytes per microsecond (``GB/s * eff * 1e3``)."""
+    return max(1e-6, float(node.total_dram_bw_gbs) * float(node.mem_bw_efficiency) * 1e3)
+
+
+def _is_epilogue_fusible_transform(
+    src_state: EdgeReprState,
+    dst_state: EdgeReprState,
+) -> bool:
+    """True iff transforming ``src_state -> dst_state`` can execute register-only in an epilogue."""
+    if src_state == dst_state:
+        return True
+    if src_state.basis != dst_state.basis:
+        if isinstance(src_state.basis, RopeBasis) or isinstance(dst_state.basis, RopeBasis):
+            return False
+    return True
+
+
+def _describe_seam_change(
+    src_state: EdgeReprState,
+    dst_state: EdgeReprState,
+    *,
+    fused: bool,
+) -> str:
+    prefix = "fused_epilogue" if fused else "materialized_seam"
+    parts: list[str] = []
+    if src_state.basis != dst_state.basis:
+        if src_state.is_identity_basis and dst_state.is_fwht64:
+            parts.append("enter_fwht64")
+        elif src_state.is_fwht64 and dst_state.is_identity_basis:
+            parts.append("exit_fwht64")
+        else:
+            parts.append("basis_cast")
+    if src_state.gauge != dst_state.gauge:
+        parts.append("gauge_scale")
+    if (
+        src_state.exec_codomain != dst_state.exec_codomain
+        or src_state.codec_label != dst_state.codec_label
+    ):
+        parts.append(f"{src_state.exec_codomain}_to_{dst_state.exec_codomain}")
+    if not parts:
+        return "zero_copy_identity_seam"
+    return f"{prefix}_{'_'.join(parts)}"
+
+
+def estimate_seam_transition_us(
+    src_state: EdgeReprState,
+    dst_state: EdgeReprState,
+    num_elems: int,
+    node: NodeArch,
+    *,
+    producer_supports_fused_epilogue: bool = False,
+    consumer_op_kind: str = "",
+    consumer_gain_mode: ScanGainMode = ScanGainMode.SCALAR,
+    consumer_monoid_kind: MonoidKind | None = None,
+    consumer_scalar_norm_weight: bool = False,
+) -> tuple[float, bool, str]:
+    """Closed-form latency and fusion classification for a tensor seam transition.
+
+    Args:
+        src_state: Representation emitted by the producer op.
+        dst_state: Representation required by the consumer op.
+        num_elems: Number of logical tensor elements crossing the seam.
+        node: Target ``NodeArch`` providing launch overhead and DRAM bandwidth.
+        producer_supports_fused_epilogue: Whether the producer kernel can fuse
+            basis rotation and/or quantization directly in its FP32 register
+            epilogue (zero extra DRAM round-trip bytes).
+        consumer_op_kind: Optional consumer op kind for fail-closed Phase-1
+            ``Basis x Gauge`` legality verification via ``basis_gauge_types``.
+        consumer_gain_mode: Gain mode for C2 affine scan legality checks.
+        consumer_monoid_kind: Optional explicit ``MonoidKind`` for legality checks.
+        consumer_scalar_norm_weight: Whether an RMSNorm consumer uses a scalar
+            (basis-invariant) weight rather than a per-channel diagonal weight.
+
+    Returns:
+        Tuple ``(transition_us, fused, reason)``.
+
+    Raises:
+        BasisGaugeTypeError: If ``consumer_op_kind`` is provided and ``dst_state``
+            violates Phase-1 ``Basis x Gauge`` soundness (e.g. ``FWHT64`` into
+            ``C0_MAX`` or ``C2_DIAG``).
+    """
+    if consumer_op_kind:
+        check_op_state_legality(
+            consumer_op_kind,
+            dst_state,
+            gain_mode=consumer_gain_mode,
+            monoid_kind=consumer_monoid_kind,
+            scalar_norm_weight=consumer_scalar_norm_weight,
+        )
+
+    if src_state == dst_state:
+        return (0.0, True, "zero_copy_identity_seam")
+
+    n_elems = max(1, int(num_elems))
+    eff_bw = _eff_dram_bytes_per_us(node)
+    bytes_in = float(n_elems) * src_state.bytes_per_elem
+    bytes_out = float(n_elems) * dst_state.bytes_per_elem
+    dram_read_us = bytes_in / eff_bw
+
+    if producer_supports_fused_epilogue and _is_epilogue_fusible_transform(
+        src_state, dst_state
+    ):
+        fused_us = round(0.08 * dram_read_us, 4)
+        return (
+            fused_us,
+            True,
+            _describe_seam_change(src_state, dst_state, fused=True),
+        )
+
+    mat_us = round(float(node.launch_alpha_us) + (bytes_in + bytes_out) / eff_bw, 4)
+    return (
+        mat_us,
+        False,
+        _describe_seam_change(src_state, dst_state, fused=False),
+    )
+
+
+def _seam_materialized_bytes(
+    src_state: EdgeReprState,
+    dst_state: EdgeReprState,
+    num_elems: int,
+) -> int:
+    if src_state == dst_state:
+        return 0
+    n_elems = max(1, int(num_elems))
+    return int(round(float(n_elems) * (src_state.bytes_per_elem + dst_state.bytes_per_elem)))
+
+
+# ============================================================================
+# 3. MeshIRGraph Node Analysis & TileMonoidProgram Lifting
+# ============================================================================
+
+@dataclass(frozen=True)
+class _NodeSpec:
+    idx: int
+    node_id: str
+    op_kind: str
+    batch: int
+    m: int
+    n: int
+    k: int
+    out_elems: int
+    producer_supports_fused_epilogue: bool
+    gain_mode: ScanGainMode
+    monoid_kind: MonoidKind | None
+    scalar_norm_weight: bool
+    causal: bool
+    d_k: int
+    d_v: int
+    kv_len: int
+    attached_program: TileMonoidProgram | None
+    attached_contract: TensorContract | None
+    attached_softmax: StreamingSoftmaxContract | None
+
+
+@dataclass(frozen=True)
+class _DataEdge:
+    src_idx: int
+    dst_idx: int
+    val_name: str
+    num_elems: int
+
+
+def _value_elems(val: IRValue | None) -> int:
+    if val is None:
+        return 0
+    if val.shape:
+        prod = 1
+        for d in val.shape:
+            prod *= max(1, int(d))
+        return prod
+    return max(0, int(val.nbytes) // 2)
+
+
+def _infer_op_kind(ir_node: IRNode) -> str:
+    explicit = ir_node.attrs.get("op_kind")
+    if isinstance(explicit, str) and explicit.strip():
+        return explicit.strip().lower()
+
+    if "streaming_softmax" in ir_node.attrs or "streaming_softmax_splitkv" in ir_node.attrs:
+        return "attention"
+    if "dual_contract_act" in ir_node.attrs:
+        return "gate_up_act"
+    if "affine_scan" in ir_node.attrs or "scan_gain_mode" in ir_node.attrs:
+        return "c2_affine_scan"
+    if "matrix_scan" in ir_node.attrs:
+        return "c2_matrix_scan"
+    if "tile_program" in ir_node.attrs:
+        tp = ir_node.attrs["tile_program"]
+        tp_kind = str(getattr(tp, "kind", "")).strip().lower()
+        if tp_kind == "streaming_softmax":
+            return "attention"
+        if tp_kind == "affine_scan":
+            return "c2_affine_scan"
+        if tp_kind == "matrix_scan":
+            return "c2_matrix_scan"
+        if tp_kind in ("gemm", "grouped_moe"):
+            return "linear"
+        if tp_kind == "welford":
+            return "rms_norm"
+    if "contract" in ir_node.attrs:
+        return "linear"
+
+    k = int(ir_node.kind)
+    if k in (MG_OP_LINEAR, MG_OP_LINEAR_PUBLISH, MG_OP_WCODEC_LINEAR, MG_OP_WCODEC_LINEAR_PUBLISH):
+        return "linear"
+    if k == MG_OP_MOE_GROUPED_WCODEC:
+        return "moe"
+    if k in (MG_OP_RMS_NORM, MG_OP_MP_NORM, MG_OP_LOOP_GATE_NORM):
+        return "rms_norm"
+    if k == MG_OP_GATE_UP_ACT:
+        return "gate_up_act"
+    if k in (
+        MG_OP_KV_SDPA_DECODE,
+        MG_OP_PAGED_MIXED_ATTENTION,
+        MG_OP_INKLING2_DENSE_ATTN_FWD,
+        MG_OP_INKLING2_SPLIT_ATTN_FWD,
+    ):
+        return "attention"
+    if k == MG_OP_VOCAB_ARGMAX:
+        return "c0_max"
+    if k == MG_OP_RECURRENT_CARRY_STEP:
+        return "c2_affine_scan"
+    if k == MG_OP_ELEMENTWISE:
+        ew = int(ir_node.u[0]) if ir_node.u else 0
+        if ew in (4, 5, 6, 10, 11, 12):
+            return "swiglu" if ew == 5 else "elementwise_nonlin"
+        return "add"
+    if k == MG_OP_AIR_KERNEL:
+        return "elementwise"
+    return "elementwise"
+
+
+def _infer_scan_gain_mode(ir_node: IRNode, op_kind: str) -> ScanGainMode:
+    if op_kind == "c2_diag":
+        return ScanGainMode.DIAG
+    if op_kind == "c2_scalar":
+        return ScanGainMode.SCALAR
+    if op_kind in ("c2_matrix_scan", "matrix_scan"):
+        return ScanGainMode.MATRIX_WY
+    raw = ir_node.attrs.get("scan_gain_mode", ir_node.attrs.get("gain_mode"))
+    if raw is not None:
+        return parse_scan_gain_mode(raw)
+    if "is_block_scalar_gain" in ir_node.attrs:
+        return (
+            ScanGainMode.SCALAR
+            if bool(ir_node.attrs["is_block_scalar_gain"])
+            else ScanGainMode.DIAG
+        )
+    tp = ir_node.attrs.get("tile_program")
+    if isinstance(tp, TileMonoidProgram):
+        if tp.monoid.combine_kind == "matrix_scan":
+            return ScanGainMode.MATRIX_WY
+        return (
+            ScanGainMode.SCALAR
+            if bool(tp.monoid.is_block_scalar_gain)
+            else ScanGainMode.DIAG
+        )
+    return ScanGainMode.DIAG
+
+
+def _infer_node_spec(
+    idx: int,
+    ir_node: IRNode,
+    values: Mapping[str, IRValue],
+) -> _NodeSpec:
+    op_kind = _infer_op_kind(ir_node)
+    raw_name = ir_node.attrs.get("node_id", ir_node.attrs.get("name"))
+    node_id = str(raw_name) if raw_name else f"n{idx}_{op_kind}"
+
+    attached_tp = ir_node.attrs.get("tile_program")
+    tp_obj: TileMonoidProgram | None = (
+        attached_tp if isinstance(attached_tp, TileMonoidProgram) else None
+    )
+    attached_ec = ir_node.attrs.get("contract")
+    ec_obj: TensorContract | None = (
+        attached_ec if isinstance(attached_ec, TensorContract) else None
+    )
+    attached_sc = ir_node.attrs.get("streaming_softmax")
+    sc_obj: StreamingSoftmaxContract | None = (
+        attached_sc if isinstance(attached_sc, StreamingSoftmaxContract) else None
+    )
+
+    first_in = next(
+        (values[nm] for nm in ir_node.inputs if nm is not None and nm in values),
+        None,
+    )
+    first_out = next(
+        (values[nm] for nm in ir_node.outputs if nm is not None and nm in values),
+        None,
+    )
+
+    # Infer canonical (B, M, N, K) dimensions
+    batch = int(ir_node.attrs.get("B", ir_node.attrs.get("batch", 1)))
+    m_dim = int(ir_node.attrs.get("M", ir_node.attrs.get("seq_len", 0)))
+    n_dim = int(ir_node.attrs.get("N", ir_node.attrs.get("d_state", 0)))
+    k_dim = int(ir_node.attrs.get("K", 0))
+    d_k = int(ir_node.attrs.get("D_k", ir_node.attrs.get("head_dim", 128)))
+    d_v = int(ir_node.attrs.get("D_v", d_k))
+    kv_len = int(ir_node.attrs.get("KV_len", ir_node.attrs.get("kv_len", 0)))
+    causal = bool(ir_node.attrs.get("causal", True))
+
+    if ec_obj is not None:
+        batch = max(1, int(ec_obj.total_batch))
+        m_dim = max(1, int(ec_obj.M))
+        n_dim = max(1, int(ec_obj.N))
+        k_dim = max(1, int(ec_obj.K))
+    elif sc_obj is not None:
+        batch = max(1, int(sc_obj.total_batch))
+        m_dim = max(1, int(sc_obj.Q_len))
+        kv_len = max(1, int(sc_obj.KV_len))
+        d_k = max(1, int(sc_obj.D_k))
+        d_v = max(1, int(sc_obj.D_v))
+        n_dim = d_v
+        k_dim = kv_len
+        causal = bool(sc_obj.causal)
+    elif tp_obj is not None:
+        batch = max(1, int(tp_obj.batch))
+        m_dim = max(1, int(tp_obj.m))
+        n_dim = max(1, int(tp_obj.n))
+        k_dim = max(1, int(tp_obj.k))
+        meta = dict(tp_obj.metadata)
+        if "D_k" in meta:
+            d_k = max(1, int(meta["D_k"]))
+        if "D_v" in meta:
+            d_v = max(1, int(meta["D_v"]))
+        if tp_obj.kind == "streaming_softmax":
+            kv_len = max(1, int(tp_obj.k))
+    else:
+        in_shape = first_in.shape if first_in is not None else ()
+        out_shape = first_out.shape if first_out is not None else ()
+        if op_kind in ("c2_affine_scan", "affine_scan", "c2_diag", "c2_scalar"):
+            if len(in_shape) >= 3:
+                batch = max(1, int(math.prod(in_shape[:-2])))
+                m_dim = m_dim or int(in_shape[-2])
+                n_dim = n_dim or int(in_shape[-1])
+            elif len(in_shape) == 2:
+                m_dim = m_dim or int(in_shape[0])
+                n_dim = n_dim or int(in_shape[1])
+            k_dim = m_dim
+        elif op_kind in ("attention", "streaming_softmax", "online_softmax"):
+            if len(out_shape) >= 3:
+                batch = max(1, int(math.prod(out_shape[:-2])))
+                m_dim = m_dim or int(out_shape[-2])
+                d_v = int(out_shape[-1])
+                d_k = d_v
+            elif len(out_shape) == 2:
+                m_dim = m_dim or int(out_shape[0])
+                hidden = int(out_shape[1])
+                if d_k > 0 and hidden >= d_k and (hidden % d_k) == 0:
+                    batch = max(batch, hidden // d_k)
+                    d_v = d_k
+                else:
+                    d_k = hidden
+                    d_v = hidden
+            kv_len = kv_len or m_dim or 512
+            n_dim = d_v
+            k_dim = kv_len
+        else:
+            if len(in_shape) >= 2:
+                if len(in_shape) >= 3 and op_kind not in ("linear", "gemm", "wcodec_linear", "moe"):
+                    batch = max(1, int(math.prod(in_shape[:-2])))
+                    m_dim = m_dim or int(in_shape[-2])
+                else:
+                    m_dim = m_dim or int(math.prod(in_shape[:-1]))
+                k_dim = k_dim or int(in_shape[-1])
+            if len(out_shape) >= 2:
+                n_dim = n_dim or int(out_shape[-1])
+                if m_dim <= 0:
+                    m_dim = int(math.prod(out_shape[:-1]))
+
+    batch = max(1, batch)
+    m_dim = max(1, m_dim or 64)
+    k_dim = max(1, k_dim or n_dim or 256)
+    n_dim = max(1, n_dim or k_dim)
+    if op_kind in ("attention", "streaming_softmax", "online_softmax"):
+        kv_len = max(1, kv_len or m_dim)
+
+    out_elems = _value_elems(first_out)
+    if out_elems <= 0:
+        out_elems = batch * m_dim * n_dim
+
+    gain_mode = _infer_scan_gain_mode(ir_node, op_kind)
+    raw_mk = ir_node.attrs.get("monoid_kind")
+    monoid_kind: MonoidKind | None = None
+    if isinstance(raw_mk, MonoidKind):
+        monoid_kind = raw_mk
+
+    epilogue_flag = ir_node.attrs.get("producer_supports_fused_epilogue")
+    if isinstance(epilogue_flag, bool):
+        supports_ep = epilogue_flag
+    else:
+        supports_ep = op_kind in _EPILOGUE_CAPABLE_OPS
+
+    scalar_norm = bool(ir_node.attrs.get("scalar_norm_weight", False))
+
+    return _NodeSpec(
+        idx=idx,
+        node_id=node_id,
+        op_kind=op_kind,
+        batch=batch,
+        m=m_dim,
+        n=n_dim,
+        k=k_dim,
+        out_elems=out_elems,
+        producer_supports_fused_epilogue=supports_ep,
+        gain_mode=gain_mode,
+        monoid_kind=monoid_kind,
+        scalar_norm_weight=scalar_norm,
+        causal=causal,
+        d_k=d_k,
+        d_v=d_v,
+        kv_len=kv_len,
+        attached_program=tp_obj,
+        attached_contract=ec_obj,
+        attached_softmax=sc_obj,
+    )
+
+
+def _select_pareto_plan_safe(
+    prog: TileMonoidProgram,
+    node: NodeArch,
+) -> ParetoTilePlan:
+    """Run ``pass_elaborate_multi_stratum_domains`` + ``pass_select_pareto_tile_plans``."""
+    elab = pass_elaborate_multi_stratum_domains(prog, node)
+    # Guard against tile_monoid_ir._is_sm120_aot_fa4_eligible referencing
+    # ``prog.dual_view_morphism`` while the dataclass field is ``dual_view_kv``.
+    if not hasattr(elab, "dual_view_morphism"):
+        object.__setattr__(elab, "dual_view_morphism", elab.dual_view_kv)
+    solved = pass_select_pareto_tile_plans(elab, node)
+    if solved.selected_plan is None:
+        raise RuntimeError(
+            f"pass_select_pareto_tile_plans returned no plan for {prog.name!r} on {node.sku_id!r}"
+        )
+    return solved.selected_plan
+
+
+def _build_vector_tile_program(
+    name: str,
+    batch: int,
+    m: int,
+    n: int,
+    in_atom: TensorAtom,
+    out_atom: TensorAtom,
+    expr_kind: str,
+) -> TileMonoidProgram:
+    """Construct a lightweight vector ``TileMonoidProgram`` for elementwise/SwiGLU/order ops."""
+    in_dom = MixedTensorDomain.uniform(n, in_atom)
+    out_dom = MixedTensorDomain.uniform(n, out_atom)
+    in_elem_b = 4 if in_atom is TensorAtom.FP32 else (2 if in_atom is TensorAtom.BF16 else 1)
+    out_elem_b = 4 if out_atom is TensorAtom.FP32 else (2 if out_atom is TensorAtom.BF16 else 1)
+    t_in = TensorType(
+        "X",
+        (batch, m, n),
+        in_dom,
+        LayoutMorphism((batch, m, n), row_major_strides((batch, m, n)), elem_bytes=in_elem_b),
+    )
+    t_out = TensorType(
+        "Y",
+        (batch, m, n),
+        out_dom,
+        LayoutMorphism((batch, m, n), row_major_strides((batch, m, n)), elem_bytes=out_elem_b),
+    )
+    step = MapCoordNode(
+        name=f"{name}_map",
+        src_name="X",
+        coord_vars=("row_idx", "col_idx"),
+        expr_kind=expr_kind,
+        guard=AffineGuard.bounds(n),
+    )
+    fold = MonoidFoldNode(
+        name=f"{name}_fold",
+        axis="col_blk",
+        domain_extent=n,
+        tile_size=min(64, max(1, n)),
+        monoid=sum_monoid(m, n),
+        body=(step,),
+    )
+    ep = EpilogueNode(
+        name=f"{name}_ep",
+        inputs=("acc",),
+        expr_kind="linear_epilogue",
+        out_type=t_out,
+    )
+    return TileMonoidProgram(
+        name=name,
+        kind="vector",
+        batch=batch,
+        m=m,
+        n=n,
+        k=n,
+        inputs=(t_in,),
+        fold=fold,
+        epilogue=ep,
+    )
+
+
+def _build_tile_program_for_node(
+    spec: _NodeSpec,
+    in_state: EdgeReprState,
+    out_state: EdgeReprState,
+) -> TileMonoidProgram:
+    """Lift a ``_NodeSpec`` at candidate ``(in_state, out_state)`` into a ``TileMonoidProgram``."""
+    in_atom = in_state.tensor_atom
+    out_atom = out_state.tensor_atom
+    kind = spec.op_kind
+
+    if kind in ("linear", "gemm", "wcodec_linear", "moe", "gate_up_act", "dual_contract_act"):
+        a_dom = MixedTensorDomain.uniform(
+            spec.k,
+            in_atom,
+            basis="fwht64" if in_state.is_fwht64 else "id",
+        )
+        b_dom = MixedTensorDomain.uniform(
+            spec.k,
+            in_atom,
+            basis="fwht64" if in_state.is_fwht64 else "id",
+        )
+        out_dom = MixedTensorDomain.uniform(
+            spec.n,
+            out_atom,
+            basis="fwht64" if out_state.is_fwht64 else "id",
+        )
+        a_shape = (spec.batch, spec.m, spec.k) if spec.batch > 1 else (spec.m, spec.k)
+        b_shape = (spec.batch, spec.n, spec.k) if spec.batch > 1 else (spec.n, spec.k)
+        ec = TensorContract.from_matmul(
+            a_shape,
+            b_shape,
+            trans_b=True,
+            a_domain=a_dom,
+            b_domain=b_dom,
+        )
+        return lift_contract_to_tile_ir(ec, out_domain=out_dom)
+
+    if kind in ("attention", "streaming_softmax", "online_softmax"):
+        q_dom = MixedTensorDomain.uniform(
+            spec.d_k,
+            in_atom,
+            basis="fwht64" if in_state.is_fwht64 else "id",
+        )
+        v_dom = MixedTensorDomain.uniform(
+            spec.d_v,
+            in_atom,
+            basis="fwht64" if in_state.is_fwht64 else "id",
+        )
+        if spec.attached_softmax is not None:
+            sc0 = spec.attached_softmax
+            sc = StreamingSoftmaxContract(
+                batch_dims=sc0.batch_dims,
+                batch_strides_q=sc0.batch_strides_q,
+                batch_strides_k=sc0.batch_strides_k,
+                batch_strides_v=sc0.batch_strides_v,
+                batch_strides_o=sc0.batch_strides_o,
+                Q_len=sc0.Q_len,
+                KV_len=sc0.KV_len,
+                D_k=sc0.D_k,
+                D_v=sc0.D_v,
+                stride_q_m=sc0.stride_q_m,
+                stride_q_d=sc0.stride_q_d,
+                stride_k_l=sc0.stride_k_l,
+                stride_k_d=sc0.stride_k_d,
+                stride_v_l=sc0.stride_v_l,
+                stride_v_d=sc0.stride_v_d,
+                stride_o_m=sc0.stride_o_m,
+                stride_o_d=sc0.stride_o_d,
+                scale=sc0.scale,
+                softcap=sc0.softcap,
+                causal=sc0.causal,
+                causal_diag=sc0.causal_diag,
+                window_size=sc0.window_size,
+                save_lse=sc0.save_lse,
+                q_domain=q_dom,
+                k_domain=q_dom,
+                v_domain=v_dom,
+            )
+        else:
+            sc = StreamingSoftmaxContract(
+                batch_dims=(spec.batch,),
+                batch_strides_q=(spec.m * spec.d_k,),
+                batch_strides_k=(spec.kv_len * spec.d_k,),
+                batch_strides_v=(spec.kv_len * spec.d_v,),
+                batch_strides_o=(spec.m * spec.d_v,),
+                Q_len=spec.m,
+                KV_len=spec.kv_len,
+                D_k=spec.d_k,
+                D_v=spec.d_v,
+                stride_q_m=spec.d_k,
+                stride_q_d=1,
+                stride_k_l=spec.d_k,
+                stride_k_d=1,
+                stride_v_l=spec.d_v,
+                stride_v_d=1,
+                stride_o_m=spec.d_v,
+                stride_o_d=1,
+                causal=spec.causal,
+                q_domain=q_dom,
+                k_domain=q_dom,
+                v_domain=v_dom,
+            )
+        return lift_streaming_softmax_to_tile_ir(sc)
+
+    if kind in ("c2_affine_scan", "affine_scan", "c2_diag", "c2_scalar"):
+        return lift_affine_scan_to_tile_ir(
+            spec.batch,
+            spec.m,
+            spec.n,
+            is_block_scalar_gain=(spec.gain_mode is ScanGainMode.SCALAR),
+            atom=in_atom,
+            name=spec.node_id,
+        )
+
+    if kind in ("c2_matrix_scan", "matrix_scan"):
+        return lift_matrix_scan_to_tile_ir(
+            spec.batch,
+            spec.m,
+            spec.d_k,
+            spec.d_v,
+            atom=in_atom,
+            name=spec.node_id,
+        )
+
+    if kind in ("rms_norm", "welford", "layer_norm"):
+        return lift_welford_to_tile_ir(
+            spec.batch,
+            spec.m,
+            spec.k,
+            atom=in_atom,
+            name=spec.node_id,
+        )
+
+    return _build_vector_tile_program(
+        spec.node_id,
+        spec.batch,
+        spec.m,
+        spec.n,
+        in_atom,
+        out_atom,
+        expr_kind=kind,
+    )
+
+
+def _evaluate_node_choice(
+    spec: _NodeSpec,
+    in_state: EdgeReprState,
+    out_state: EdgeReprState,
+    node: NodeArch,
+    plan_cache: dict[tuple[int, TensorAtom, TensorAtom], ParetoTilePlan],
+) -> tuple[OpNodeLoweringChoice, float]:
+    """Evaluate exact node latency and fused epilogue pack cost for ``(in_state, out_state)``."""
+    cache_key = (spec.idx, in_state.tensor_atom, out_state.tensor_atom)
+    plan = plan_cache.get(cache_key)
+    if plan is None:
+        prog = _build_tile_program_for_node(spec, in_state, out_state)
+        plan = _select_pareto_plan_safe(prog, node)
+        plan_cache[cache_key] = plan
+
+    eff_bw = _eff_dram_bytes_per_us(node)
+    out_bf16_read_us = (float(spec.out_elems) * 2.0) / eff_bw
+
+    # Adjust output store bandwidth delta relative to the baseline output width
+    # priced inside tile_monoid_ir._evaluate_candidate_plan.
+    out_bw_delta_us = 0.0
+    if spec.op_kind in (
+        "linear",
+        "gemm",
+        "wcodec_linear",
+        "moe",
+        "gate_up_act",
+        "dual_contract_act",
+        "attention",
+        "streaming_softmax",
+        "online_softmax",
+    ):
+        out_bw_delta_us = (
+            float(spec.out_elems) * (out_state.bytes_per_elem - 2.0)
+        ) / eff_bw
+    elif spec.op_kind in ("rms_norm", "welford", "layer_norm"):
+        # lift_welford_to_tile_ir sets out_atom == in_atom; reflect actual out_state width.
+        out_bw_delta_us = (
+            float(spec.out_elems) * (out_state.bytes_per_elem - in_state.bytes_per_elem)
+        ) / eff_bw
+
+    # Fused boundary epilogue cost when producer transforms/packs in registers
+    fused_pack = False
+    epilogue_us = 0.0
+    if spec.op_kind in ("rms_norm", "welford", "layer_norm", "swiglu", "geglu", "gate_up_act", "dual_contract_act"):
+        native_basis: BasisType = (
+            in_state.basis
+            if (spec.op_kind in ("rms_norm", "welford", "layer_norm") and spec.scalar_norm_weight)
+            else IDENTITY_BASIS_TYPE
+        )
+        if out_state.basis != native_basis or out_state.bytes_per_elem < 2.0:
+            fused_pack = True
+            epilogue_us = 0.08 * out_bf16_read_us
+    elif spec.op_kind in ("linear", "gemm", "wcodec_linear", "moe"):
+        # Left/right Hadamard can be absorbed offline into W (H W H^T); online
+        # register quantization (FP32 accum -> I8/FP8) costs ~0.04 * dram_out_us.
+        if out_state.bytes_per_elem < 2.0 or out_state.is_fwht64:
+            fused_pack = True
+            epilogue_us = (0.04 if out_state.bytes_per_elem < 2.0 else 0.0) * out_bf16_read_us
+    elif spec.op_kind in ("attention", "streaming_softmax", "online_softmax"):
+        if out_state.basis != in_state.basis or out_state.bytes_per_elem < 2.0:
+            fused_pack = True
+            epilogue_us = 0.08 * out_bf16_read_us
+
+    # Ensure positive lower-bounded latency
+    node_est_us = round(max(float(node.launch_alpha_us), float(plan.est_us) + out_bw_delta_us + epilogue_us), 4)
+    choice = OpNodeLoweringChoice(
+        node_id=spec.node_id,
+        op_kind=spec.op_kind,
+        input_state=in_state,
+        output_state=out_state,
+        plan=plan,
+        isa=plan.lowering_isa,
+        node_est_us=node_est_us,
+        fused_boundary_pack=fused_pack,
+    )
+    return choice, round(epilogue_us, 4)
+
+
+def _feasible_output_states(
+    spec: _NodeSpec,
+    in_state: EdgeReprState,
+    candidates: tuple[EdgeReprState, ...],
+) -> tuple[EdgeReprState, ...]:
+    """Return feasible output states producible by ``spec`` given ``in_state``."""
+    if spec.producer_supports_fused_epilogue:
+        out = [
+            s
+            for s in candidates
+            if not s.is_rope and isinstance(s.gauge, UnitGauge)
+        ]
+        if in_state not in out and not in_state.is_rope:
+            out.append(in_state)
+        return tuple(out) if out else (STD_BF16_STATE,)
+    # Non-epilogue ops preserve their input algebraic basis/gauge (and emit in_state or STD_BF16)
+    res: list[EdgeReprState] = [in_state]
+    if in_state.is_identity_basis and STD_BF16_STATE not in res:
+        res.append(STD_BF16_STATE)
+    return tuple(res)
+
+
+# ============================================================================
+# 4. Graph DAG Extraction, Topological Sort, and Exact Frontier/Viterbi DP
+# ============================================================================
+
+def _extract_dataflow_dag(
+    ir_graph: MeshIRGraph,
+    specs: Sequence[_NodeSpec],
+) -> tuple[list[int], list[_DataEdge]]:
+    """Extract def-use dataflow edges and deterministic topological order."""
+    n = len(ir_graph.nodes)
+    last_writer_exact: dict[str, int] = {}
+    last_writer_root: dict[str, int] = {}
+    edges: list[_DataEdge] = []
+    seen_pairs: set[tuple[int, int, str]] = set()
+    adj: dict[int, list[int]] = {i: [] for i in range(n)}
+    indeg: list[int] = [0] * n
+
+    for idx, ir_node in enumerate(ir_graph.nodes):
+        for inp in ir_node.inputs:
+            if inp is None:
+                continue
+            val = ir_graph.values.get(inp)
+            if val is not None and (
+                val.domain == DataDomain.WEIGHT or val.buf_kind == MG_BUF_WEIGHT
+            ):
+                continue
+            src = last_writer_exact.get(inp)
+            if src is None:
+                root = ir_graph._root_buffer_name(inp)
+                src = last_writer_root.get(root)
+            if src is None or src == idx:
+                continue
+            key = (src, idx, inp)
+            if key in seen_pairs:
+                continue
+            seen_pairs.add(key)
+            n_elems = _value_elems(val)
+            if n_elems <= 0:
+                n_elems = specs[src].out_elems
+            edges.append(_DataEdge(src_idx=src, dst_idx=idx, val_name=inp, num_elems=n_elems))
+            if idx not in adj[src]:
+                adj[src].append(idx)
+                indeg[idx] += 1
+
+        for out in ir_node.outputs:
+            if out is None:
+                continue
+            last_writer_exact[out] = idx
+            last_writer_root[ir_graph._root_buffer_name(out)] = idx
+
+    # Kahn's topological sort preserving program order via sorted ready queue
+    ready: deque[int] = deque(i for i in range(n) if indeg[i] == 0)
+    topo: list[int] = []
+    while ready:
+        u = ready.popleft()
+        topo.append(u)
+        for v in adj[u]:
+            indeg[v] -= 1
+            if indeg[v] == 0:
+                ready.append(v)
+
+    if len(topo) < n:
+        remaining = [i for i in range(n) if i not in set(topo)]
+        topo.extend(remaining)
+
+    return topo, edges
+
+
+def _infer_external_value_state(val: IRValue) -> EdgeReprState:
+    """Infer the ``EdgeReprState`` of an external graph-input ``IRValue``."""
+    basis: BasisType = FWHT64_BASIS_TYPE if (val.in_hadamard_basis or val.basis.is_hadamard) else IDENTITY_BASIS_TYPE
+    sc = val.storage_codec
+    if sc == StorageCodec.HAD_INT8:
+        return EdgeReprState(basis=FWHT64_BASIS_TYPE, gauge=UNIT_GAUGE_TYPE, exec_codomain="i8", codec_label="had_int8")
+    if sc == StorageCodec.MXFP8:
+        return EdgeReprState(basis=basis, gauge=UNIT_GAUGE_TYPE, exec_codomain="fp8", codec_label="mxfp8")
+    if sc == StorageCodec.BF16:
+        return EdgeReprState(
+            basis=basis,
+            gauge=UNIT_GAUGE_TYPE,
+            exec_codomain="bf16",
+            codec_label="had_bf16" if isinstance(basis, Fwht64Basis) else "bf16",
+        )
+    # Default graph inputs follow mg_dtype (0=BF16, 1=F16, 2=F32)
+    if int(val.mg_dtype) == 2:
+        return EdgeReprState(basis=basis, gauge=UNIT_GAUGE_TYPE, exec_codomain="f32", codec_label="f32")
+    return EdgeReprState(
+        basis=basis,
+        gauge=UNIT_GAUGE_TYPE,
+        exec_codomain="bf16",
+        codec_label="had_bf16" if isinstance(basis, Fwht64Basis) else "bf16",
+    )
+
+
+_MAX_FRONTIER_STATES = 4096
+_BEAM_WIDTH = 512
+
+
+def solve_graph_lowering_plan(
+    ir_graph: MeshIRGraph,
+    node: NodeArch,
+    *,
+    candidate_states: Sequence[EdgeReprState] | None = None,
+) -> GraphLoweringPlan:
+    """Solve exact graph-level ``(Basis, Gauge, Codec)`` seam DP over ``ir_graph``.
+
+    Minimizes::
+
+        sum_u T_node(u, s_in(u), s_out(u)) + sum_{(u, v)} T_seam(s_out(u), s_in(v))
+
+    across all topologically ordered nodes using exact frontier/Viterbi DP
+    (with automatic beam pruning only on extreme-treewidth graphs) and audits
+    ``eliminated_seam_bytes`` and ``eliminated_seam_us`` vs naive BF16-at-every-boundary
+    lowering.
+    """
+    if not ir_graph.nodes:
+        return GraphLoweringPlan(
+            node_sku=node.sku_id,
+            choices={},
+            seams=(),
+            total_est_us=0.0,
+            eliminated_seam_bytes=0,
+            eliminated_seam_us=0.0,
+        )
+
+    cand_tuple: tuple[EdgeReprState, ...] = (
+        tuple(dict.fromkeys(candidate_states))
+        if candidate_states is not None
+        else default_candidate_states_for_node(node)
+    )
+    if not cand_tuple:
+        cand_tuple = (STD_BF16_STATE,)
+
+    specs: list[_NodeSpec] = [
+        _infer_node_spec(i, nd, ir_graph.values) for i, nd in enumerate(ir_graph.nodes)
+    ]
+    topo_order, edges = _extract_dataflow_dag(ir_graph, specs)
+    pos_in_topo: dict[int, int] = {u: pos for pos, u in enumerate(topo_order)}
+
+    in_edges_by_dst: dict[int, list[_DataEdge]] = {i: [] for i in range(len(specs))}
+    out_edges_by_src: dict[int, list[_DataEdge]] = {i: [] for i in range(len(specs))}
+    for e in edges:
+        in_edges_by_dst[e.dst_idx].append(e)
+        out_edges_by_src[e.src_idx].append(e)
+
+    # Last topological consumer position for each producer node (determines active frontier!)
+    last_consumer_pos: dict[int, int] = {}
+    for u in range(len(specs)):
+        oes = out_edges_by_src[u]
+        if oes:
+            last_consumer_pos[u] = max(pos_in_topo[e.dst_idx] for e in oes)
+        else:
+            last_consumer_pos[u] = -1
+
+    # 1. Precompute feasible (s_in, s_out) choices per node via Phase-1 legality + Pareto solver
+    plan_cache: dict[tuple[int, TensorAtom, TensorAtom], ParetoTilePlan] = {}
+    node_options: dict[int, list[tuple[OpNodeLoweringChoice, float]]] = {}
+
+    for u in topo_order:
+        sp = specs[u]
+        legal_in: list[EdgeReprState] = []
+        last_err: BasisGaugeTypeError | None = None
+        for st in cand_tuple:
+            try:
+                check_op_state_legality(
+                    sp.op_kind,
+                    st,
+                    gain_mode=sp.gain_mode,
+                    monoid_kind=sp.monoid_kind,
+                    scalar_norm_weight=sp.scalar_norm_weight,
+                )
+                legal_in.append(st)
+            except BasisGaugeTypeError as exc:
+                last_err = exc
+        if not legal_in:
+            if last_err is not None:
+                raise last_err
+            raise BasisGaugeTypeError(
+                f"No legal EdgeReprState in candidate_states for node {sp.node_id!r} ({sp.op_kind})",
+                op=sp.op_kind,
+            )
+
+        opts: list[tuple[OpNodeLoweringChoice, float]] = []
+        for s_in in legal_in:
+            for s_out in _feasible_output_states(sp, s_in, cand_tuple):
+                opts.append(_evaluate_node_choice(sp, s_in, s_out, node, plan_cache))
+        node_options[u] = opts
+
+    # Map external graph-input states for entry nodes (nodes with no internal predecessors)
+    external_in_by_node: dict[int, tuple[EdgeReprState, int]] = {}
+    for idx, ir_node in enumerate(ir_graph.nodes):
+        if in_edges_by_dst[idx]:
+            continue
+        for inp in ir_node.inputs:
+            if inp is None or inp not in ir_graph.values:
+                continue
+            val = ir_graph.values[inp]
+            if val.domain == DataDomain.WEIGHT or val.buf_kind == MG_BUF_WEIGHT:
+                continue
+            ext_elems = _value_elems(val) or specs[idx].out_elems
+            external_in_by_node[idx] = (_infer_external_value_state(val), ext_elems)
+            break
+
+    # 2. Exact Frontier / Viterbi DP along topological order
+    # Frontier key: tuple[(node_idx, EdgeReprState), ...] sorted by node_idx
+    FrontierKey = tuple[tuple[int, EdgeReprState], ...]
+    dp_cost: dict[FrontierKey, float] = {(): 0.0}
+    backptrs: list[dict[FrontierKey, tuple[FrontierKey, int]]] = []
+
+    for step, u in enumerate(topo_order):
+        sp_u = specs[u]
+        inc_edges = in_edges_by_dst[u]
+        ext_in = external_in_by_node.get(u)
+        opts_u = node_options[u]
+
+        next_cost: dict[FrontierKey, float] = {}
+        step_bp: dict[FrontierKey, tuple[FrontierKey, int]] = {}
+
+        for f_key, prev_c in dp_cost.items():
+            f_map = dict(f_key)
+            # Keep frontier nodes that still have consumers strictly after `step`
+            kept_items = [
+                (p_idx, p_st)
+                for p_idx, p_st in f_key
+                if last_consumer_pos[p_idx] > step
+            ]
+
+            for opt_i, (ch_u, _ep_u) in enumerate(opts_u):
+                seam_sum = 0.0
+                if ext_in is not None:
+                    ext_st, ext_elems = ext_in
+                    t_ext, _ef, _er = estimate_seam_transition_us(
+                        ext_st,
+                        ch_u.input_state,
+                        ext_elems,
+                        node,
+                        producer_supports_fused_epilogue=False,
+                        consumer_op_kind=sp_u.op_kind,
+                        consumer_gain_mode=sp_u.gain_mode,
+                        consumer_monoid_kind=sp_u.monoid_kind,
+                        consumer_scalar_norm_weight=sp_u.scalar_norm_weight,
+                    )
+                    seam_sum += t_ext
+                for e in inc_edges:
+                    src_st = f_map[e.src_idx]
+                    src_sp = specs[e.src_idx]
+                    # If producer emitted src_st != ch_u.input_state:
+                    # Only fuse on the edge if producer had single fan-out and had not
+                    # already transformed away from Identity/BF16, otherwise materialized.
+                    can_fuse_edge = (
+                        src_sp.producer_supports_fused_epilogue
+                        and len(out_edges_by_src[e.src_idx]) == 1
+                        and src_st == STD_BF16_STATE
+                    )
+                    t_seam, _is_fused, _reason = estimate_seam_transition_us(
+                        src_st,
+                        ch_u.input_state,
+                        e.num_elems,
+                        node,
+                        producer_supports_fused_epilogue=can_fuse_edge,
+                        consumer_op_kind=sp_u.op_kind,
+                        consumer_gain_mode=sp_u.gain_mode,
+                        consumer_monoid_kind=sp_u.monoid_kind,
+                        consumer_scalar_norm_weight=sp_u.scalar_norm_weight,
+                    )
+                    seam_sum += t_seam
+
+                cand_total = prev_c + ch_u.node_est_us + seam_sum
+                if last_consumer_pos[u] > step:
+                    new_items = sorted([*kept_items, (u, ch_u.output_state)], key=lambda x: x[0])
+                else:
+                    new_items = kept_items
+                new_key: FrontierKey = tuple(new_items)
+
+                existing = next_cost.get(new_key)
+                if existing is None or cand_total < existing:
+                    next_cost[new_key] = cand_total
+                    step_bp[new_key] = (f_key, opt_i)
+
+        if len(next_cost) > _MAX_FRONTIER_STATES:
+            top_items = sorted(next_cost.items(), key=lambda kv: kv[1])[:_BEAM_WIDTH]
+            next_cost = dict(top_items)
+            step_bp = {k: step_bp[k] for k in next_cost}
+
+        dp_cost = next_cost
+        backptrs.append(step_bp)
+
+    # 3. Backtrack optimal choice per node
+    best_final_key = min(dp_cost, key=lambda k: dp_cost[k])
+    chosen_opt_idx: dict[int, int] = {}
+    cur_key = best_final_key
+    for step in range(len(topo_order) - 1, -1, -1):
+        u = topo_order[step]
+        prev_key, opt_i = backptrs[step][cur_key]
+        chosen_opt_idx[u] = opt_i
+        cur_key = prev_key
+
+    choices_by_idx: dict[int, OpNodeLoweringChoice] = {}
+    epilogue_us_by_idx: dict[int, float] = {}
+    choices_by_id: dict[str, OpNodeLoweringChoice] = {}
+    for u in topo_order:
+        ch, ep_us = node_options[u][chosen_opt_idx[u]]
+        choices_by_idx[u] = ch
+        epilogue_us_by_idx[u] = ep_us
+        choices_by_id[ch.node_id] = ch
+
+    # 4. Materialize exact SeamTransition records and audit eliminated bytes & us vs naive BF16 boundaries
+    seam_records: list[SeamTransition] = []
+    total_seam_us = 0.0
+    eliminated_bytes = 0
+    eliminated_us = 0.0
+
+    # Deduplicate naive producer-exit / consumer-enter round-trips cleanly per (src, state)
+    counted_producer_epilogue: set[int] = set()
+    counted_naive_enter: set[tuple[int, EdgeReprState]] = set()
+    counted_naive_exit: set[int] = set()
+
+    for e in edges:
+        src_ch = choices_by_idx[e.src_idx]
+        dst_ch = choices_by_idx[e.dst_idx]
+        src_sp = specs[e.src_idx]
+        dst_sp = specs[e.dst_idx]
+        can_fuse_edge = (
+            src_sp.producer_supports_fused_epilogue
+            and len(out_edges_by_src[e.src_idx]) == 1
+            and src_ch.output_state == STD_BF16_STATE
+        )
+        t_seam, is_fused, reason = estimate_seam_transition_us(
+            src_ch.output_state,
+            dst_ch.input_state,
+            e.num_elems,
+            node,
+            producer_supports_fused_epilogue=can_fuse_edge,
+            consumer_op_kind=dst_sp.op_kind,
+            consumer_gain_mode=dst_sp.gain_mode,
+            consumer_monoid_kind=dst_sp.monoid_kind,
+            consumer_scalar_norm_weight=dst_sp.scalar_norm_weight,
+        )
+        seam_records.append(
+            SeamTransition(
+                src_node=src_ch.node_id,
+                dst_node=dst_ch.node_id,
+                src_state=src_ch.output_state,
+                dst_state=dst_ch.input_state,
+                transition_us=t_seam,
+                fused=is_fused,
+                reason=reason,
+            )
+        )
+        total_seam_us += t_seam
+
+        # Compare this edge against naive BF16-at-every-boundary lowering:
+        # In naive BF16 lowering, every inter-op edge is materialized in STD_BF16_STATE,
+        # forcing standalone convert kernels on any non-BF16 producer exit and/or consumer entry.
+        naive_edge_us = 0.0
+        naive_edge_bytes = 0
+
+        if dst_ch.input_state != STD_BF16_STATE:
+            enter_key = (e.src_idx, dst_ch.input_state)
+            if enter_key not in counted_naive_enter:
+                counted_naive_enter.add(enter_key)
+                n_us, _nf, _nr = estimate_seam_transition_us(
+                    STD_BF16_STATE,
+                    dst_ch.input_state,
+                    e.num_elems,
+                    node,
+                    producer_supports_fused_epilogue=False,
+                )
+                naive_edge_us += n_us
+                naive_edge_bytes += _seam_materialized_bytes(
+                    STD_BF16_STATE, dst_ch.input_state, e.num_elems
+                )
+
+        if src_ch.output_state != STD_BF16_STATE and src_ch.input_state == src_ch.output_state:
+            # Producer stayed inside a Hadamard/quantized island (e.g., Attention keeping FWHT64);
+            # naive BF16 boundary would also have forced an explicit exit kernel to STD_BF16.
+            if e.src_idx not in counted_naive_exit:
+                counted_naive_exit.add(e.src_idx)
+                x_us, _xf, _xr = estimate_seam_transition_us(
+                    src_ch.output_state,
+                    STD_BF16_STATE,
+                    e.num_elems,
+                    node,
+                    producer_supports_fused_epilogue=False,
+                )
+                naive_edge_us += x_us
+                naive_edge_bytes += _seam_materialized_bytes(
+                    src_ch.output_state, STD_BF16_STATE, e.num_elems
+                )
+
+        actual_edge_us = t_seam
+        if src_ch.fused_boundary_pack and e.src_idx not in counted_producer_epilogue:
+            counted_producer_epilogue.add(e.src_idx)
+            actual_edge_us += epilogue_us_by_idx[e.src_idx]
+        actual_edge_bytes = (
+            0
+            if is_fused
+            else _seam_materialized_bytes(src_ch.output_state, dst_ch.input_state, e.num_elems)
+        )
+
+        if naive_edge_bytes > actual_edge_bytes:
+            eliminated_bytes += naive_edge_bytes - actual_edge_bytes
+        if naive_edge_us > actual_edge_us:
+            eliminated_us += naive_edge_us - actual_edge_us
+
+    total_ext_us = 0.0
+    for idx_e, (ext_st, ext_elems) in external_in_by_node.items():
+        ch_e = choices_by_idx[idx_e]
+        sp_e = specs[idx_e]
+        t_ext, _ef, _er = estimate_seam_transition_us(
+            ext_st,
+            ch_e.input_state,
+            ext_elems,
+            node,
+            producer_supports_fused_epilogue=False,
+            consumer_op_kind=sp_e.op_kind,
+            consumer_gain_mode=sp_e.gain_mode,
+            consumer_monoid_kind=sp_e.monoid_kind,
+            consumer_scalar_norm_weight=sp_e.scalar_norm_weight,
+        )
+        total_ext_us += t_ext
+
+    total_node_us = sum(ch.node_est_us for ch in choices_by_idx.values())
+    total_est_us = round(total_node_us + total_seam_us + total_ext_us, 4)
+
+    return GraphLoweringPlan(
+        node_sku=node.sku_id,
+        choices=choices_by_id,
+        seams=tuple(seam_records),
+        total_est_us=total_est_us,
+        eliminated_seam_bytes=int(eliminated_bytes),
+        eliminated_seam_us=round(eliminated_us, 4),
+    )
+
+
+__all__ = [
+    "EdgeReprState",
+    "GraphLoweringPlan",
+    "HAD64_BF16_STATE",
+    "HAD64_FP8_STATE",
+    "HAD64_I8_STATE",
+    "OpNodeLoweringChoice",
+    "STD_BF16_STATE",
+    "STD_FP8_STATE",
+    "STD_I8_STATE",
+    "SeamTransition",
+    "check_op_state_legality",
+    "default_candidate_states_for_node",
+    "estimate_seam_transition_us",
+    "solve_graph_lowering_plan",
+]

@@ -114,6 +114,7 @@ class Sm120GraphOpKind(IntEnum):
     STREAM_JOIN = 24
     NIC_PUBLISH = 25
     NIC_AWAIT_FOLD = 26
+    CU_FUNCTION = 27
 
 
 class Sm120EwSubOp(IntEnum):
@@ -195,7 +196,7 @@ MG_TILE_FLAG_C2_DIAG_GAIN = int(TileFlags.C2_DIAG_GAIN)
 MG_TILE_FLAG_AUX_WELFORD3 = int(TileFlags.AUX_WELFORD3)
 MG_TILE_FLAG_SPIN_WAIT = int(TileFlags.SPIN_WAIT)
 
-# Flat SM120 graph op constants (1..26)
+# Flat SM120 graph op constants (1..27)
 SM120_GRAPH_OP_LINEAR = int(Sm120GraphOpKind.LINEAR)
 SM120_GRAPH_OP_CONTRACT = int(Sm120GraphOpKind.CONTRACT)
 SM120_GRAPH_OP_GATE_UP_ACT = int(Sm120GraphOpKind.GATE_UP_ACT)
@@ -222,6 +223,7 @@ SM120_GRAPH_OP_TILE_AWAIT_FOLD = int(Sm120GraphOpKind.TILE_AWAIT_FOLD)
 SM120_GRAPH_OP_STREAM_JOIN = int(Sm120GraphOpKind.STREAM_JOIN)
 SM120_GRAPH_OP_NIC_PUBLISH = int(Sm120GraphOpKind.NIC_PUBLISH)
 SM120_GRAPH_OP_NIC_AWAIT_FOLD = int(Sm120GraphOpKind.NIC_AWAIT_FOLD)
+SM120_GRAPH_OP_CU_FUNCTION = int(Sm120GraphOpKind.CU_FUNCTION)
 
 # Flat SM120 EW sub-op constants (0..24)
 SM120_EW_ADD = int(Sm120EwSubOp.ADD)
@@ -252,6 +254,8 @@ SM120_EW_CAST_F32_BF16 = int(Sm120EwSubOp.CAST_F32_BF16)
 
 SM120_GRAPH_NON_TILE_JOIN_BIT: int = 30
 SM120_GRAPH_MAX_AUX_STREAMS: int = 7
+SM120_CU_FUNC_FLAG_BIND_SLOTS: int = 1 << 0
+SM120_CU_FUNC_MAX_PARAMS: int = 64
 
 # Canonical string -> enum resolvers (single source of truth)
 _WIRE_CODEC_STR_MAP: dict[str, TileWireCodec] = {
@@ -805,6 +809,23 @@ SM120_OP_DESC_SPEC = PodStructSpec(
     ),
 )
 
+SM120_CU_FUNC_LAUNCH_DESC_SPEC = PodStructSpec(
+    name="Sm120CuFuncLaunchDesc",
+    doc="POD launch descriptor for universal ``SM120_GRAPH_OP_CU_FUNCTION`` CUDA-Graph nodes.",
+    fields=(
+        PodFieldSpec("cu_func", "uint64_t", comment="CUfunction handle (pre-loaded at compile time)"),
+        PodFieldSpec("kernel_params", "uint64_t", comment="void** array of packed arg pointers (persistent host memory)"),
+        PodFieldSpec("grid_x", "uint32_t"),
+        PodFieldSpec("grid_y", "uint32_t"),
+        PodFieldSpec("grid_z", "uint32_t"),
+        PodFieldSpec("block_x", "uint32_t"),
+        PodFieldSpec("block_y", "uint32_t"),
+        PodFieldSpec("block_z", "uint32_t"),
+        PodFieldSpec("smem_bytes", "uint32_t"),
+        PodFieldSpec("_pad", "uint32_t"),
+    ),
+)
+
 SM120_FA4_FN_TABLE_SPEC = PodStructSpec(
     name="Sm120Fa4FnTable",
     doc="Function-pointer table handed to ``sm120_graph_create`` for FA4 and tile transport ops.",
@@ -871,6 +892,7 @@ ALL_POD_STRUCT_SPECS: tuple[PodStructSpec, ...] = (
     SM120_NIC_RAIL_GRAPH_OP_DESC_SPEC,
     SM120_NIC_RAIL_VC_PTRS_SPEC,
     SM120_OP_DESC_SPEC,
+    SM120_CU_FUNC_LAUNCH_DESC_SPEC,
     SM120_FA4_FN_TABLE_SPEC,
     MG_TILE_PUBLISH_DESC_SPEC,
     MG_TILE_AWAIT_FOLD_DESC_SPEC,
@@ -882,6 +904,7 @@ SM120_HEADER_STRUCT_SPECS: tuple[PodStructSpec, ...] = (
     SM120_NIC_RAIL_GRAPH_OP_DESC_SPEC,
     SM120_NIC_RAIL_VC_PTRS_SPEC,
     SM120_OP_DESC_SPEC,
+    SM120_CU_FUNC_LAUNCH_DESC_SPEC,
 )
 
 METAL_HEADER_STRUCT_SPECS: tuple[PodStructSpec, ...] = (
@@ -895,6 +918,7 @@ Sm120TileAwaitFoldDesc = build_ctypes_structure(SM120_TILE_AWAIT_FOLD_DESC_SPEC)
 Sm120NicRailGraphOpDesc = build_ctypes_structure(SM120_NIC_RAIL_GRAPH_OP_DESC_SPEC)
 Sm120NicRailVcPtrs = build_ctypes_structure(SM120_NIC_RAIL_VC_PTRS_SPEC)
 Sm120OpDesc = build_ctypes_structure(SM120_OP_DESC_SPEC)
+Sm120CuFuncLaunchDesc = build_ctypes_structure(SM120_CU_FUNC_LAUNCH_DESC_SPEC)
 Sm120Fa4FnTable = build_ctypes_structure(SM120_FA4_FN_TABLE_SPEC)
 MgTilePublishDesc = build_ctypes_structure(MG_TILE_PUBLISH_DESC_SPEC)
 MgTileAwaitFoldDesc = build_ctypes_structure(MG_TILE_AWAIT_FOLD_DESC_SPEC)
@@ -905,6 +929,7 @@ CANONICAL_CTYPES_MAP: dict[str, type[ctypes.Structure]] = {
     "Sm120NicRailGraphOpDesc": Sm120NicRailGraphOpDesc,
     "Sm120NicRailVcPtrs": Sm120NicRailVcPtrs,
     "Sm120OpDesc": Sm120OpDesc,
+    "Sm120CuFuncLaunchDesc": Sm120CuFuncLaunchDesc,
     "Sm120Fa4FnTable": Sm120Fa4FnTable,
     "MgTilePublishDesc": MgTilePublishDesc,
     "MgTileAwaitFoldDesc": MgTileAwaitFoldDesc,
@@ -1060,6 +1085,8 @@ def render_sm120_tile_abi_h() -> str:
         [
             f"constexpr int32_t SM120_GRAPH_NON_TILE_JOIN_BIT = {SM120_GRAPH_NON_TILE_JOIN_BIT};",
             f"constexpr int32_t SM120_GRAPH_MAX_AUX_STREAMS = {SM120_GRAPH_MAX_AUX_STREAMS};",
+            f"constexpr int32_t SM120_CU_FUNC_FLAG_BIND_SLOTS = {SM120_CU_FUNC_FLAG_BIND_SLOTS};",
+            f"constexpr int32_t SM120_CU_FUNC_MAX_PARAMS = {SM120_CU_FUNC_MAX_PARAMS};",
             "",
             "struct Sm120UnpackedTilePubFlags {",
             "    int32_t wire_codec;",
@@ -1377,6 +1404,7 @@ def verify_cross_language_abi(
         "struct Sm120NicRailGraphOpDesc {",
         "struct Sm120NicRailVcPtrs {",
         "struct Sm120OpDesc {",
+        "struct Sm120CuFuncLaunchDesc {",
         "enum Sm120TileWireCodec",
         "enum Sm120TileIndexMode",
         "enum Sm120TileMonoidOp",
@@ -1433,6 +1461,7 @@ def verify_cross_language_abi(
         ),
         "compiler/mesh_compiler/sm120_backend.py": (
             "class Sm120OpDesc(",
+            "class Sm120CuFuncLaunchDesc(",
             "class Sm120Fa4FnTable(",
         ),
         "compiler/mesh_compiler/fx_cuda_sass.py": (
@@ -1552,6 +1581,9 @@ __all__ = [
     "NON_FWHT_MONOID_OPS",
     "PodFieldSpec",
     "PodStructSpec",
+    "SM120_CU_FUNC_FLAG_BIND_SLOTS",
+    "SM120_CU_FUNC_LAUNCH_DESC_SPEC",
+    "SM120_CU_FUNC_MAX_PARAMS",
     "SM120_EW_ADD",
     "SM120_EW_ADD_CONST",
     "SM120_EW_ADD_SCALE",
@@ -1585,6 +1617,7 @@ __all__ = [
     "SM120_GRAPH_OP_CONTRACT_FP8",
     "SM120_GRAPH_OP_CONTRACT_MIXED_NVFP4",
     "SM120_GRAPH_OP_CROSSING_SUM_NORM",
+    "SM120_GRAPH_OP_CU_FUNCTION",
     "SM120_GRAPH_OP_DRAFT_GATHER_GQA_FWD",
     "SM120_GRAPH_OP_ELEMENTWISE",
     "SM120_GRAPH_OP_EMBEDDING",
@@ -1634,6 +1667,7 @@ __all__ = [
     "SM120_TILE_MONOID_OVERWRITE",
     "SM120_TILE_PUBLISH_DESC_SPEC",
     "SM120_TILE_PUBLISH_FLAGS_LAYOUT",
+    "Sm120CuFuncLaunchDesc",
     "Sm120EwSubOp",
     "Sm120Fa4FnTable",
     "Sm120GraphOpKind",

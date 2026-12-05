@@ -3896,6 +3896,7 @@ class FXCompileStats:
     fabric_relay_edges: int = 0
     crossing_dma_entries: int = 0
     page_table_is_mesh0: bool = False
+    graph_lowering_plan_summary: dict[str, Any] | None = None
 
 
 def _resolve_metal_interconnect_fabric(
@@ -4190,6 +4191,7 @@ class CompiledFXMetal:
         page_table_plan: UnifiedPageTablePlan | None = None,
         fabric_collective_schedules: tuple[dict[str, Any], ...] = (),
         coflow_schedule_plan: Any = None,
+        graph_lowering_plan: Any = None,
     ):
         self._lib = lib
         self._handle = handle
@@ -4201,6 +4203,7 @@ class CompiledFXMetal:
         self.page_table_plan = page_table_plan
         self.fabric_collective_schedules = tuple(fabric_collective_schedules)
         self.coflow_schedule_plan = coflow_schedule_plan
+        self.graph_lowering_plan = graph_lowering_plan
 
     def state_view(self, name: str) -> torch.Tensor:
         """Access-by-view: zero-copy torch.Tensor view directly over the shared Metal state buffer."""
@@ -7546,6 +7549,80 @@ def _lower_fx_to_ir_internal(
 
 
 def lower_fx_to_mesh_ir(
+def _resolve_metal_node_arch(node_arch: str | NodeArch | None = None) -> NodeArch:
+    """Resolve an explicit ``NodeArch`` or auto-detect the host Apple Silicon ``NodeArch``."""
+    if isinstance(node_arch, NodeArch):
+        return node_arch
+    if isinstance(node_arch, str) and node_arch.strip():
+        return get_node_arch(node_arch)
+    try:
+        from .air_target import resolve_air_capability
+        from .numerics_ir import _node_arch_from_air_cap
+
+        det_cap = resolve_air_capability()
+        if det_cap is not None:
+            return _node_arch_from_air_cap(det_cap)
+    except Exception:
+        pass
+    return M5_ULTRA_NODE
+
+
+def solve_metal_graph_lowering_plan(
+    ir_graph: MeshIRGraph,
+    node_arch: str | NodeArch | None = None,
+    *,
+    candidate_states: Sequence[Any] | None = None,
+) -> Any:
+    """Solve graph-level ``(Basis, Gauge, Codec)`` seam DP for ``ir_graph`` on Apple Silicon.
+
+    Delegates to ``graph_lowering_dp.solve_graph_lowering_plan`` and records both the
+    solved ``GraphLoweringPlan`` and its JSON-serializable summary on ``ir_graph.metadata``.
+    """
+    from .graph_lowering_dp import solve_graph_lowering_plan
+
+    eff_node = _resolve_metal_node_arch(node_arch)
+    plan = solve_graph_lowering_plan(
+        ir_graph,
+        eff_node,
+        candidate_states=candidate_states,
+    )
+    summary = plan.to_summary_dict()
+    ir_graph.metadata["graph_lowering_plan"] = plan
+    ir_graph.metadata["graph_lowering_plan_summary"] = summary
+    for idx, ir_node in enumerate(ir_graph.nodes):
+        raw_name = ir_node.attrs.get("node_id", ir_node.attrs.get("name"))
+        choice = plan.choices.get(str(raw_name)) if raw_name else None
+        if choice is None:
+            prefix = f"n{idx}_"
+            for cid, ch in plan.choices.items():
+                if cid.startswith(prefix):
+                    choice = ch
+                    break
+        if choice is not None:
+            ir_node.attrs["solver_isa"] = choice.isa.value
+            if choice.plan is not None:
+                ir_node.attrs["solver_plan"] = choice.plan
+    return plan
+
+
+def lower_tile_program_via_solver(
+    prog: Any,
+    node_arch: str | NodeArch | None = None,
+    *,
+    measure_fn: Callable[[Any], float] | None = None,
+) -> Any:
+    """Solve and lower a standalone/lifted ``TileMonoidProgram`` via ``solver_dispatch.solve_and_lower``.
+
+    Activates ``LoweringISA.APPLE_AIR_C2_CHUNKED`` automatically when ``solve_and_lower``
+    selects chunked C2 affine scan on Apple Silicon (and routes NAX/SG8x8/Split-Reduce/SIMT
+    strictly through ``solver_dispatch.EMITTERS``).
+    """
+    from .solver_dispatch import solve_and_lower
+
+    eff_node = _resolve_metal_node_arch(node_arch)
+    return solve_and_lower(prog, eff_node, measure_fn=measure_fn)
+
+
     exported_program,
     *,
     world_size: int = 1,
@@ -7561,6 +7638,7 @@ def lower_fx_to_mesh_ir(
     participants: Sequence[Any] | None = None,
     coded_ir: Any = None,
 ) -> MeshIRGraph:
+    enable_graph_lowering_dp: bool = False,
     """Lower a torch.export.ExportedProgram into an optimized MeshIRGraph without needing Metal runtime."""
     wm_str = wire_mode or os.environ.get("MESH_FX_WIRE", "auto")
     wm_int = WIRE_MODE_MAP[wm_str]
@@ -7582,6 +7660,8 @@ def lower_fx_to_mesh_ir(
     if world_size > 1:
         _schedule_mesh_ir_fabric_collectives(ir_graph, world_size, fabric=fabric, participants=participants)
     return ir_graph
+    if enable_graph_lowering_dp:
+        solve_metal_graph_lowering_plan(ir_graph, node_arch=node_arch or hardware)
 
 
 def _emit_compiled_metal_from_ir(
@@ -9260,6 +9340,10 @@ def _emit_compiled_metal_from_ir(
                             handle,
                             int(op_idx_air),
                             int(plan.as4_hetero_mode),
+    if "graph_lowering_plan_summary" in ir_graph.metadata:
+        ir_graph.metadata["metal_tile_codegen_report"]["graph_lowering_plan"] = (
+            ir_graph.metadata["graph_lowering_plan_summary"]
+        )
                             int(plan.as4_n_ane),
                             int(plan.as4_n_sme),
                             int(plan.as4_n_gpu),
@@ -9364,6 +9448,7 @@ def compile_fx_to_metal(
     coded_ir: Any = None,
 ) -> CompiledFXMetal:
     """Compile a torch.export.ExportedProgram end-to-end into ONE single native Metal command buffer."""
+        graph_lowering_plan_summary=ir_graph.metadata.get("graph_lowering_plan_summary"),
     if hardware is None and node_arch is None:
         from .air_target import resolve_air_capability
         from .numerics_ir import _node_arch_from_air_cap
@@ -9376,6 +9461,7 @@ def compile_fx_to_metal(
     wm_str = wire_mode or os.environ.get("MESH_FX_WIRE", "auto")
     if cluster_plan_bundle_path is not None:
         try:
+        graph_lowering_plan=ir_graph.metadata.get("graph_lowering_plan"),
             bundle = json.loads(pathlib.Path(cluster_plan_bundle_path).read_bytes())
         except (OSError, ValueError) as exc:
             raise MetalEpRdmaError(f"Unable to read Metal plan bundle: {exc}") from exc
@@ -9407,6 +9493,7 @@ def compile_fx_to_metal(
         wm_int=wm_int,
         max_decode_steps=max_decode_steps,
         shared_buffers=shared_buffers,
+    enable_graph_lowering_dp: bool = False,
         weight_loader=weight_loader,
         lib=lib,
         handle=handle,
@@ -9464,6 +9551,8 @@ def _get_submodule_by_path(root: torch.nn.Module, path: str) -> torch.nn.Module 
         if cur is None:
             return None
     return cur if isinstance(cur, torch.nn.Module) else None
+    if enable_graph_lowering_dp:
+        solve_metal_graph_lowering_plan(ir_graph, node_arch=node_arch or hardware)
 
 
 def compile_compressed_module(

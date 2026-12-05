@@ -280,13 +280,20 @@ def extract_guard_bounds(guard: AffineGuard) -> tuple[bool, int, int]:
 
 _CUDA_CODEC_SPEC_DTYPES: dict[str, tuple[str, int]] = {
     "u8": ("uint8_t", 1),
+    "i8": ("int8_t", 1),
     "u16": ("uint16_t", 2),
+    "i16": ("int16_t", 2),
     "bf16": ("uint16_t", 2),
     "u32": ("uint32_t", 4),
+    "i32": ("int32_t", 4),
     "u32_scalar": ("uint32_t", 4),
     "f16": ("__half", 2),
     "f32": ("float", 4),
 }
+
+SM120_CTA_LUT_SMEM_BUDGET_BYTES = 2048
+_CODEC_UNOFFSET_ROLES = frozenset({"global_scale", "lut", "codebook", "rans_lut"})
+_CODEC_LUT_PRELOAD_ROLES = frozenset({"lut", "codebook"})
 
 
 def cuda_codec_spec_type(spec: BufferSpec) -> tuple[str, int]:
@@ -303,10 +310,13 @@ def cuda_codec_params_and_call_args(
     arg_prefix: str,
     blk_idx_expr: str,
     k_blk_expr: str,
+    *,
+    ptr_overrides: Mapping[str, str] | None = None,
 ) -> tuple[list[tuple[str, str, str]], list[str]]:
     """Derive SM120 kernel params and block-offset call args from ``CodecMicroProgram.inputs``."""
     params: list[tuple[str, str, str]] = []
     call_args: list[str] = []
+    overrides = ptr_overrides or {}
     for spec in micro.inputs:
         pname = f"{arg_prefix}{spec.name}"
         cty, eb = cuda_codec_spec_type(spec)
@@ -315,8 +325,11 @@ def cuda_codec_params_and_call_args(
             call_args.append(pname)
             continue
         params.append((f"const {cty}* __restrict__ {pname}", pname, "ptr"))
+        if spec.name in overrides:
+            call_args.append(overrides[spec.name])
+            continue
         elems_per_blk = max(1, spec.block_bytes // eb)
-        if spec.role in ("global_scale", "lut"):
+        if spec.role in _CODEC_UNOFFSET_ROLES:
             call_args.append(pname)
         else:
             idx_expr = k_blk_expr if spec.role == "diag" else blk_idx_expr
@@ -325,6 +338,59 @@ def cuda_codec_params_and_call_args(
             else:
                 call_args.append(f"{pname} + ({idx_expr}) * {elems_per_blk}LL")
     return params, call_args
+
+
+def plan_sm120_cta_lut_preload(
+    micro: CodecMicroProgram,
+    arg_prefix: str,
+    *,
+    smem_base_expr: str,
+    threads: int,
+    budget_bytes: int = SM120_CTA_LUT_SMEM_BUDGET_BYTES,
+    indent: str = "    ",
+) -> tuple[list[str], dict[str, str], int, list[str]]:
+    """Plan CTA ``__shared__`` LUT/codebook preload for ``role in ('lut', 'codebook')`` buffers.
+
+    Small codebooks (``<= budget_bytes``) are cooperatively loaded once per CTA into
+    16B-aligned SMEM before the K-loop and passed to the inlined ``CodecMicroIR`` decode
+    function as ``__shared__`` pointers; larger tables fall back to read-only ``__restrict__``
+    global cache loads.
+
+    Returns ``(preload_lines, ptr_overrides, extra_smem_bytes, feature_tags)``.
+    """
+    lines: list[str] = []
+    overrides: dict[str, str] = {}
+    features: list[str] = []
+    used_bytes = 0
+    budget = max(0, int(budget_bytes))
+
+    for spec in micro.inputs:
+        if spec.is_scalar or spec.role not in _CODEC_LUT_PRELOAD_ROLES or spec.block_bytes <= 0:
+            continue
+        cty, eb = cuda_codec_spec_type(spec)
+        raw_bytes = int(spec.block_bytes)
+        aligned_bytes = ((raw_bytes + 15) // 16) * 16
+        if used_bytes + aligned_bytes > budget:
+            features.append(f"lut_ldg_fallback:{spec.name}")
+            continue
+        n_elems = max(1, raw_bytes // eb)
+        pname = f"{arg_prefix}{spec.name}"
+        svar = f"s_lut_{sanitize_ident(pname)}"
+        off_v4 = used_bytes // 16
+        src_expr = f"{pname}[_li]" if cty == "__half" else f"__ldg({pname} + _li)"
+        lines.append(
+            f"{indent}{cty}* {svar} = reinterpret_cast<{cty}*>(({smem_base_expr}) + {off_v4});"
+        )
+        lines.append(f"{indent}for (int _li = tid; _li < {n_elems}; _li += {int(threads)}) {{")
+        lines.append(f"{indent}    {svar}[_li] = {src_expr};")
+        lines.append(f"{indent}}}")
+        overrides[spec.name] = svar
+        used_bytes += aligned_bytes
+
+    if used_bytes > 0:
+        lines.append(f"{indent}__syncthreads();")
+        features.append(f"sram_lut_preload:{used_bytes}B")
+    return lines, overrides, used_bytes, features
 
 
 def emit_scalar_epilogue_ops(
@@ -411,6 +477,7 @@ NVRTC_TYPE_PRELUDE = """\
 #if defined(__CUDACC_RTC__)
 typedef signed char int8_t;
 typedef unsigned char uint8_t;
+typedef short int16_t;
 typedef unsigned short uint16_t;
 typedef unsigned int uint32_t;
 typedef unsigned long long uint64_t;
@@ -1434,6 +1501,7 @@ __all__ = [
     "NvrtcBinding",
     "ONLINE_LSE_PAIR_HELPER",
     "SM120_BACKEND",
+    "SM120_CTA_LUT_SMEM_BUDGET_BYTES",
     "SM120_CU",
     "SM120_FULL_WARP_XOR_MASKS_ASC",
     "SM120_FULL_WARP_XOR_MASKS_DESC",
@@ -1461,5 +1529,6 @@ __all__ = [
     "fmt_f32",
     "make_smem_layout_morphism",
     "pack_kernel_args",
+    "plan_sm120_cta_lut_preload",
     "sanitize_ident",
 ]

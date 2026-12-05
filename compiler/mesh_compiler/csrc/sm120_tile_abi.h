@@ -70,6 +70,7 @@ enum Sm120GraphOpKind : int32_t {
     SM120_GRAPH_OP_STREAM_JOIN = 24,
     SM120_GRAPH_OP_NIC_PUBLISH = 25,
     SM120_GRAPH_OP_NIC_AWAIT_FOLD = 26,
+    SM120_GRAPH_OP_CU_FUNCTION = 27,
 };
 
 enum Sm120EwSubOp : int32_t {
@@ -134,6 +135,8 @@ constexpr int32_t SM120_TILE_FOLD_FLAG_EXPLICIT_JOIN_MASK = 0x1;
 
 constexpr int32_t SM120_GRAPH_NON_TILE_JOIN_BIT = 30;
 constexpr int32_t SM120_GRAPH_MAX_AUX_STREAMS = 7;
+constexpr int32_t SM120_CU_FUNC_FLAG_BIND_SLOTS = 1;
+constexpr int32_t SM120_CU_FUNC_MAX_PARAMS = 64;
 
 struct Sm120UnpackedTilePubFlags {
     int32_t wire_codec;
@@ -340,3 +343,27 @@ static_assert(offsetof(Sm120OpDesc, in_slots) == 8, "Sm120OpDesc.in_slots ABI of
 static_assert(offsetof(Sm120OpDesc, out_slots) == 40, "Sm120OpDesc.out_slots ABI offsetof mismatch");
 static_assert(offsetof(Sm120OpDesc, u) == 56, "Sm120OpDesc.u ABI offsetof mismatch");
 static_assert(offsetof(Sm120OpDesc, f) == 120, "Sm120OpDesc.f ABI offsetof mismatch");
+
+struct Sm120CuFuncLaunchDesc {
+    uint64_t cu_func;  // CUfunction handle (pre-loaded at compile time)
+    uint64_t kernel_params;  // void** array of packed arg pointers (persistent host memory)
+    uint32_t grid_x;
+    uint32_t grid_y;
+    uint32_t grid_z;
+    uint32_t block_x;
+    uint32_t block_y;
+    uint32_t block_z;
+    uint32_t smem_bytes;
+    uint32_t _pad;
+};
+static_assert(sizeof(Sm120CuFuncLaunchDesc) == 48, "Sm120CuFuncLaunchDesc ABI sizeof mismatch");
+static_assert(offsetof(Sm120CuFuncLaunchDesc, cu_func) == 0, "Sm120CuFuncLaunchDesc.cu_func ABI offsetof mismatch");
+static_assert(offsetof(Sm120CuFuncLaunchDesc, kernel_params) == 8, "Sm120CuFuncLaunchDesc.kernel_params ABI offsetof mismatch");
+static_assert(offsetof(Sm120CuFuncLaunchDesc, grid_x) == 16, "Sm120CuFuncLaunchDesc.grid_x ABI offsetof mismatch");
+static_assert(offsetof(Sm120CuFuncLaunchDesc, grid_y) == 20, "Sm120CuFuncLaunchDesc.grid_y ABI offsetof mismatch");
+static_assert(offsetof(Sm120CuFuncLaunchDesc, grid_z) == 24, "Sm120CuFuncLaunchDesc.grid_z ABI offsetof mismatch");
+static_assert(offsetof(Sm120CuFuncLaunchDesc, block_x) == 28, "Sm120CuFuncLaunchDesc.block_x ABI offsetof mismatch");
+static_assert(offsetof(Sm120CuFuncLaunchDesc, block_y) == 32, "Sm120CuFuncLaunchDesc.block_y ABI offsetof mismatch");
+static_assert(offsetof(Sm120CuFuncLaunchDesc, block_z) == 36, "Sm120CuFuncLaunchDesc.block_z ABI offsetof mismatch");
+static_assert(offsetof(Sm120CuFuncLaunchDesc, smem_bytes) == 40, "Sm120CuFuncLaunchDesc.smem_bytes ABI offsetof mismatch");
+static_assert(offsetof(Sm120CuFuncLaunchDesc, _pad) == 44, "Sm120CuFuncLaunchDesc._pad ABI offsetof mismatch");

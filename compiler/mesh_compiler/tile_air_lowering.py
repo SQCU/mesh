@@ -160,15 +160,26 @@ def _atom_llvm_ty(atom: TensorAtom) -> tuple[str, str, int]:
     return "bfloat", "bfloat", 2
 
 
+_AIR_TG_LUT_BUDGET_BYTES = 1024
+_AIR_CODEC_UNOFFSET_ROLES = frozenset({"global_scale", "lut", "codebook", "rans_lut"})
+_AIR_CODEC_LUT_PRELOAD_ROLES = frozenset({"lut", "codebook"})
+_AIR_CLAMP_S_I32_RE = re.compile(
+    r"^(\s*)(%[A-Za-z0-9_]+)\s*=\s*call\s+i32\s+@air\.clamp\.s\.i32\(\s*i32\s+([^,]+),\s*i32\s+([^,]+),\s*i32\s+([^)]+)\s*\)\s*$"
+)
+
+
 def _air_codec_buf_info(spec: BufferSpec) -> tuple[str, str, int, str | None]:
     """Map ``BufferSpec.dtype`` to ``(air_dyn_ty, llvm_ir_ty, elem_bytes, bitcast_to_ty)``."""
     table: dict[str, tuple[str, str, int, str | None]] = {
         "u8": ("u8", "i8", 1, None),
+        "i8": ("i8", "i8", 1, None),
         "f16": ("half", "half", 2, None),
         "f32": ("float", "float", 4, None),
         "u32": ("i32", "i32", 4, None),
+        "i32": ("i32", "i32", 4, None),
         "u32_scalar": ("i32", "i32", 4, None),
         "u16": ("half", "half", 2, "i16"),
+        "i16": ("half", "half", 2, "i16"),
         "bf16": ("bfloat", "bfloat", 2, "i16"),
     }
     if spec.dtype not in table:
@@ -798,6 +809,54 @@ class _AirFuncEmitter:
 # ---------------------------------------------------------------------------
 
 
+def _preload_codec_lut_to_tg(
+    em: _AirFuncEmitter,
+    micro: CodecMicroProgram,
+    arg_prefix: str,
+    *,
+    max_bytes: int = _AIR_TG_LUT_BUDGET_BYTES,
+    pfx: str = "lutpl",
+) -> dict[str, tuple[str, str, int]]:
+    """Cooperatively preload small ``lut``/``codebook`` buffers (<= ``max_bytes``) into TG SRAM ``addrspace(3)``."""
+    tg_lut_ptrs: dict[str, tuple[str, str, int]] = {}
+    used_bytes = 0
+    budget = max(0, int(max_bytes))
+
+    for spec in micro.inputs:
+        if spec.is_scalar or spec.role not in _AIR_CODEC_LUT_PRELOAD_ROLES or spec.block_bytes <= 0:
+            continue
+        raw_bytes = int(spec.block_bytes)
+        if used_bytes + raw_bytes > budget:
+            continue
+        _, llvm_ty, elem_bytes, cast_ty = _air_codec_buf_info(spec)
+        n_elems = max(1, raw_bytes // elem_bytes)
+        tg_sym = em.add_tg_array(f"lut_{_sanitize_ident(arg_prefix + spec.name)}", n_elems, llvm_ty)
+        g_buf = f"%{arg_prefix}{spec.name}"
+        spfx = f"{pfx}_{_sanitize_ident(spec.name)}"
+
+        def _copy_one(idx_i32: str, *, _lty: str = llvm_ty, _eb: int = elem_bytes, _gb: str = g_buf, _ts: str = tg_sym, _ne: int = n_elems, _sp: str = spfx) -> None:
+            idx64 = em.zext32(idx_i32, f"{_sp}_i64")
+            gp = em.op(f"{_sp}_gp", f"getelementptr inbounds {_lty}, {_lty} addrspace(1)* {_gb}, i64 {idx64}")
+            val = em.op(f"{_sp}_lv", f"load {_lty}, {_lty} addrspace(1)* {gp}, align {_eb}")
+            tp = em.tg_gep(_ts, _ne, _lty, idx64, f"{_sp}_tp")
+            em.emit(f"  store {_lty} {val}, {_lty} addrspace(3)* {tp}, align {_eb}")
+
+        if n_elems <= 32:
+            em.emit_if(em.i32_cmp("ult", "%lane", n_elems, f"{spfx}_ok"), lambda: _copy_one("%lane"), pfx=spfx)
+        else:
+            em.emit_for_loop("%lane", n_elems, 32, lambda i, _: _copy_one(i), pfx=spfx)
+
+        tg_base = em.tg_gep(tg_sym, n_elems, llvm_ty, 0, f"{spfx}_base")
+        if cast_ty is not None:
+            tg_base = em.op(f"{spfx}_bc", f"bitcast {llvm_ty} addrspace(3)* {tg_base} to {cast_ty} addrspace(3)*")
+        tg_lut_ptrs[spec.name] = (tg_base, cast_ty or llvm_ty, elem_bytes)
+        used_bytes += raw_bytes
+
+    if tg_lut_ptrs:
+        em.barrier()
+    return tg_lut_ptrs
+
+
 def _splice_codec_air_decode_block(
     em: _AirFuncEmitter,
     micro: CodecMicroProgram,
@@ -805,17 +864,22 @@ def _splice_codec_air_decode_block(
     blk_idx64: str,
     k_blk64: str,
     pfx: str,
+    *,
+    tg_lut_ptrs: dict[str, tuple[str, str, int]] | None = None,
 ) -> tuple[str, str]:
     """Advance block pointers from ``micro.inputs`` and splice ``emit_codec_air_ssa``."""
+    tg_map = tg_lut_ptrs or {}
     ptr_map: dict[str, str] = {}
     for spec in micro.inputs:
+        if spec.name in tg_map:
+            continue
         arg_var = f"%{arg_prefix}{spec.name}"
         if spec.is_scalar:
             ptr_map[spec.name] = em.op(f"{pfx}_sc_{spec.name}", f"load i32, i32 addrspace(1)* {arg_var}, align 4")
             continue
         _, llvm_ty, elem_bytes, cast_ty = _air_codec_buf_info(spec)
         elems_per_blk = max(1, spec.block_bytes // elem_bytes)
-        if spec.role in ("global_scale", "lut"):
+        if spec.role in _AIR_CODEC_UNOFFSET_ROLES:
             blk_ptr = arg_var
         else:
             idx64 = k_blk64 if spec.role == "diag" else blk_idx64
@@ -835,8 +899,53 @@ def _splice_codec_air_decode_block(
         ptr_map[spec.name] = blk_ptr
 
     raw_ssa = emit_codec_air_ssa(micro, prefix=pfx)
-    for spec in micro.inputs:
-        raw_ssa = re.sub(rf"%{re.escape(spec.name)}(?![A-Za-z0-9_])", ptr_map[spec.name], raw_ssa)
+    ssa_lines: list[str] = []
+    for ln in raw_ssa.splitlines():
+        m_cl = _AIR_CLAMP_S_I32_RE.match(ln)
+        if m_cl is not None:
+            ind, dst, val, lo, hi = m_cl.groups()
+            ssa_lines.extend([
+                f"{ind}{dst}_cl_lo = icmp slt i32 {val}, {lo}",
+                f"{ind}{dst}_cl_v0 = select i1 {dst}_cl_lo, i32 {lo}, i32 {val}",
+                f"{ind}{dst}_cl_hi = icmp sgt i32 {dst}_cl_v0, {hi}",
+                f"{ind}{dst} = select i1 {dst}_cl_hi, i32 {hi}, i32 {dst}_cl_v0",
+            ])
+        else:
+            ssa_lines.append(ln)
+
+    if tg_map:
+        tg_gep_vars: set[str] = set()
+        rewritten: list[str] = []
+        for ln in ssa_lines:
+            cur_ln = ln
+            for spec_name, (tg_ptr, _, _) in tg_map.items():
+                pat = rf"addrspace\(1\)\*\s+%{re.escape(spec_name)}(?![A-Za-z0-9_])"
+                if re.search(pat, cur_ln):
+                    cur_ln = re.sub(pat, f"addrspace(3)* {tg_ptr}", cur_ln)
+                    m_def = re.match(r"^\s*(%[A-Za-z0-9_]+)\s*=\s*getelementptr\b", cur_ln)
+                    if m_def is not None:
+                        tg_gep_vars.add(m_def.group(1))
+            rewritten.append(cur_ln)
+        if tg_gep_vars:
+            final_lines: list[str] = []
+            for ln in rewritten:
+                cur_ln = ln
+                for gv in tg_gep_vars:
+                    gpat = rf"addrspace\(1\)\*\s+{re.escape(gv)}(?![A-Za-z0-9_])"
+                    if re.search(gpat, cur_ln):
+                        cur_ln = re.sub(gpat, f"addrspace(3)* {gv}", cur_ln)
+                final_lines.append(cur_ln)
+            ssa_lines = final_lines
+        else:
+            ssa_lines = rewritten
+
+    raw_ssa = "\n".join(ssa_lines)
+    if ptr_map:
+        # Single-pass replacement avoids accidental cascading substitutions.
+        combined = re.compile(
+            "|".join(rf"%{re.escape(nm)}(?![A-Za-z0-9_])" for nm in sorted(ptr_map, key=len, reverse=True))
+        )
+        raw_ssa = combined.sub(lambda m: ptr_map[m.group(0)[1:]], raw_ssa)
     em.emit_block(raw_ssa)
     return f"%{pfx}_out_a", f"%{pfx}_out_b"
 
@@ -950,17 +1059,22 @@ def _emit_codec_dot_loop(
     weight_micro: CodecMicroProgram,
     w_prefix: str,
     w_blk_base64: str,
-    n_blocks: int,
+    n_blocks: int | str,
     lane2: str,
     lane2_1: str,
     pfx: str = "cdot",
+    *,
+    kb_start: int | str = 0,
+    tg_lut_ptrs: dict[str, tuple[str, str, int]] | None = None,
 ) -> str:
     """Shared 32-lane cooperative 64-element-block ``CodecMicroIR`` dot product."""
 
     def _step(kb_phi: str, carried: tuple[str, ...]) -> tuple[str]:
         kb64 = em.zext32(kb_phi, f"{pfx}_kb64")
         blk64 = em.i64_add(w_blk_base64, kb64, f"{pfx}_blk")
-        w_a, w_b = _splice_codec_air_decode_block(em, weight_micro, w_prefix, blk64, kb64, em.ssa(f"{pfx}_wd")[1:])
+        w_a, w_b = _splice_codec_air_decode_block(
+            em, weight_micro, w_prefix, blk64, kb64, em.ssa(f"{pfx}_wd")[1:], tg_lut_ptrs=tg_lut_ptrs
+        )
         k_base = em.i32_shl(kb_phi, 6, f"{pfx}_kbs")
         k0 = em.i32_add(k_base, lane2, f"{pfx}_k0")
         k1 = em.i32_add(k_base, lane2_1, f"{pfx}_k1")
@@ -969,7 +1083,7 @@ def _emit_codec_dot_loop(
         s0 = em.f32_fma(carried[0], x_a, w_a, f"{pfx}_m0")
         return (em.f32_fma(s0, x_b, w_b, f"{pfx}_m1"),)
 
-    (acc,) = em.emit_for_loop(0, n_blocks, 1, _step, carried=(("acc", "float", _F32_ZERO),), pfx=pfx)
+    (acc,) = em.emit_for_loop(kb_start, n_blocks, 1, _step, carried=(("acc", "float", _F32_ZERO),), pfx=pfx)
     return em.air_f32("simd_sum", acc, attr="#15", pfx=f"{pfx}_sum")
 
 
@@ -983,12 +1097,16 @@ def _emit_codec_qk_dot(
     lane2: str,
     lane2_1: str,
     pfx: str = "cqk",
+    *,
+    tg_lut_ptrs: dict[str, tuple[str, str, int]] | None = None,
 ) -> str:
     """Shared unrolled 64-element-block ``CodecMicroIR`` Q@K^T dot product."""
     dot_acc = _F32_ZERO
     for kb in range(dk_blocks):
         k_blk64 = em.i64_add_const(k_blk_base64, kb, f"{pfx}_kb_{kb}")
-        k_a, k_b = _splice_codec_air_decode_block(em, kv_micro, "K_", k_blk64, str(kb), em.ssa(f"{pfx}_kd{kb}")[1:])
+        k_a, k_b = _splice_codec_air_decode_block(
+            em, kv_micro, "K_", k_blk64, str(kb), em.ssa(f"{pfx}_kd{kb}")[1:], tg_lut_ptrs=tg_lut_ptrs
+        )
         d0 = lane2 if kb == 0 else em.i32_add(lane2, kb * 64, f"{pfx}_d0_{kb}")
         d1 = lane2_1 if kb == 0 else em.i32_add(lane2_1, kb * 64, f"{pfx}_d1_{kb}")
         q_a = em.load_elem_f32("%Q", em.i64_offset(q_base64, d0, 1, f"{pfx}_q0_{kb}"), q_atom, f"{pfx}_qa{kb}")
@@ -1020,11 +1138,15 @@ def _emit_codec_pv_accum(
     alpha: str,
     p_val: str,
     pfx: str = "cpv",
+    *,
+    tg_lut_ptrs: dict[str, tuple[str, str, int]] | None = None,
 ) -> None:
     """Shared unrolled 64-element-block ``CodecMicroIR`` V decode + online-softmax PV accumulate."""
     for vb in range(dv_blocks):
         v_blk64 = em.i64_add_const(v_blk_base64, vb, f"{pfx}_vb_{vb}")
-        v_a, v_b = _splice_codec_air_decode_block(em, kv_micro, "V_", v_blk64, str(vb), em.ssa(f"{pfx}_vd{vb}")[1:])
+        v_a, v_b = _splice_codec_air_decode_block(
+            em, kv_micro, "V_", v_blk64, str(vb), em.ssa(f"{pfx}_vd{vb}")[1:], tg_lut_ptrs=tg_lut_ptrs
+        )
         _emit_slot_rescale_fma(em, o_slots_a[vb], alpha, p_val, v_a, f"{pfx}_a{vb}")
         _emit_slot_rescale_fma(em, o_slots_b[vb], alpha, p_val, v_b, f"{pfx}_b{vb}")
 
@@ -1280,16 +1402,19 @@ def _emit_codec_o_slots_store(
     dv_blocks: int,
     lane2: str,
     lane2_1: str,
-    plan: _FusedEpiloguePlan,
+    plan: _FusedEpiloguePlan | None,
     pfx: str = "cost",
+    *,
+    o_buf: str = "%O",
 ) -> None:
     """Store 64-element-block pair FP32 output accumulator slots normalized by ``inv_l``."""
     for vb in range(dv_blocks):
         for slot, lvar, tag in ((o_slots_a[vb], lane2, f"a{vb}"), (o_slots_b[vb], lane2_1, f"b{vb}")):
             d_var = lvar if vb == 0 else em.i32_add(lvar, vb * 64, f"{pfx}_d_{tag}")
             on = em.f32_mul(em.load_slot(slot, f"{pfx}_ov_{tag}"), inv_l, f"{pfx}_on_{tag}")
-            on = _emit_fused_epilogue_f32(em, on, plan, pfx=f"{pfx}_ep_{tag}")
-            em.store_elem_f32("%O", em.i64_offset(o_base64, d_var, 1, f"{pfx}_i_{tag}"), on, o_atom, f"{pfx}_s_{tag}")
+            if plan is not None:
+                on = _emit_fused_epilogue_f32(em, on, plan, pfx=f"{pfx}_ep_{tag}")
+            em.store_elem_f32(o_buf, em.i64_offset(o_base64, d_var, 1, f"{pfx}_i_{tag}"), on, o_atom, f"{pfx}_s_{tag}")
 
 
 def _resolve_row_reduce_xor_masks(
@@ -1454,9 +1579,11 @@ def _lower_c0_contract_codec_kernel(
     w_row_blk_base = em.linear_offset_i64([("%b_idx", N * n_blocks), ("%n_idx", n_blocks)], "wbb")
     lane2 = em.i32_shl("%lane", 1, "lane2")
     lane2_1 = em.i32_or(lane2, 1, "lane2_1")
+    tg_lut_ptrs = _preload_codec_lut_to_tg(em, weight_micro, "W_", pfx="wlut")
 
     val = _emit_codec_dot_loop(
-        em, "%A", a_base, sa_k, a_atom, weight_micro, "W_", w_row_blk_base, n_blocks, lane2, lane2_1, "wcd"
+        em, "%A", a_base, sa_k, a_atom, weight_micro, "W_", w_row_blk_base, n_blocks, lane2, lane2_1, "wcd",
+        tg_lut_ptrs=tg_lut_ptrs,
     )
     val = _emit_c0_epilogue_for_col(em, val, maps, plan, "%n_idx", o_st, o_atom, "ep")
 
@@ -1836,41 +1963,75 @@ def _lower_c1_row_reduce_kernel(
 def _lower_c1_online_softmax_codec_kernel(
     prog: TileMonoidProgram,
     kernel_name: str,
-    plan: _FusedEpiloguePlan,
+    plan: _FusedEpiloguePlan | None,
     kv_micro: CodecMicroProgram,
+    *,
+    is_split_stage1: bool = False,
 ) -> tuple[AirKernelSpec, str]:
-    """Lower ``ALG_C1_LIFTED`` ``online_softmax`` with spliced ``CodecMicroIR`` K/V decode."""
+    """Lower ``ALG_C1_LIFTED`` ``online_softmax`` (or Split-KV Stage 1) with spliced ``CodecMicroIR`` K/V decode."""
     contracts, maps = _find_nodes(prog.fold)
     if len(contracts) < 2:
         raise ValueError(f"online_softmax program {prog.name!r} requires QK and PV ContractNodes")
     qk_node, pv_node = contracts[0], contracts[1]
     score_map = maps[0] if maps else None
+    meta = dict(prog.metadata)
     B, Q_len, KV_len, D_k, D_v = int(prog.batch), int(qk_node.m), int(qk_node.n), int(qk_node.k), int(pv_node.n)
     if D_k <= 0 or (D_k % 64) != 0 or D_v <= 0 or (D_v % 64) != 0:
         raise ValueError(f"Codec-fused online_softmax requires D_k and D_v multiples of 64, got D_k={D_k}, D_v={D_v}")
-    dk_blocks, dv_blocks, save_lse = D_k // 64, D_v // 64, _save_lse_flag(prog)
+    dk_blocks, dv_blocks = D_k // 64, D_v // 64
+    save_lse = True if is_split_stage1 else _save_lse_flag(prog)
 
-    q_atom, o_atom = qk_node.lhs.primary_atom, _out_atom(prog)
-    dyn_args_l: list[tuple[str, str, str]] = [
-        ("buf_r", _atom_llvm_ty(q_atom)[1], "Q"),
-        *_codec_air_dyn_args(kv_micro, "K_"),
-        *_codec_air_dyn_args(kv_micro, "V_"),
-        ("buf_w", _atom_llvm_ty(o_atom)[1], "O"),
-    ]
-    if save_lse:
-        dyn_args_l.append(("buf_w", "float", "LSE"))
-    dyn_args_l.extend([("lane", "", "lane"), ("group_u2", "", "group")])
-    dyn_args = tuple(dyn_args_l)
-
+    q_atom = qk_node.lhs.primary_atom
+    o_atom = TensorAtom.FP32 if is_split_stage1 else _out_atom(prog)
     em = _AirFuncEmitter(kernel_name)
-    ret_blk = em.extract_group_and_guard(2, (("q_idx", Q_len), ("b_idx", B)), do_pfx="do_q")
+    if is_split_stage1:
+        splits = max(1, int(meta.get("split_factor", prog.fold.split_factor)))
+        chunk = max(1, int(meta.get("split_chunk", math.ceil(KV_len / splits))))
+        dyn_args: tuple[tuple[str, str, str], ...] = (
+            ("buf_r", _atom_llvm_ty(q_atom)[1], "Q"),
+            *_codec_air_dyn_args(kv_micro, "K_"),
+            *_codec_air_dyn_args(kv_micro, "V_"),
+            ("buf_w", "float", "PARTIAL_O"),
+            ("buf_w", "float", "PARTIAL_LSE"),
+            ("lane", "", "lane"),
+            ("group_u3", "", "group"),
+        )
+        ret_blk = em.extract_group_and_guard(3, (("q_idx", Q_len), ("s_idx", splits), ("b_idx", B)), do_pfx="do_q")
+        k_start: str | int = em.i32_mul("%s_idx", chunk, "k_start")
+        k_eraw = em.i32_add(k_start, chunk, "k_eraw")
+        k_end: str | int = em.i32_sel(em.i32_cmp("ult", k_eraw, KV_len, "k_lt"), k_eraw, KV_len, "k_end")
+        o_buf, lse_buf = "%PARTIAL_O", "%PARTIAL_LSE"
+        o_base = em.linear_offset_i64([("%b_idx", splits * Q_len * D_v), ("%s_idx", Q_len * D_v), ("%q_idx", D_v)], "pob")
+
+        def lse_idx_fn() -> str:
+            return em.linear_offset_i64([("%b_idx", splits * Q_len), ("%s_idx", Q_len), ("%q_idx", 1)], "pli")
+    else:
+        dyn_args_l: list[tuple[str, str, str]] = [
+            ("buf_r", _atom_llvm_ty(q_atom)[1], "Q"),
+            *_codec_air_dyn_args(kv_micro, "K_"),
+            *_codec_air_dyn_args(kv_micro, "V_"),
+            ("buf_w", _atom_llvm_ty(o_atom)[1], "O"),
+        ]
+        if save_lse:
+            dyn_args_l.append(("buf_w", "float", "LSE"))
+        dyn_args_l.extend([("lane", "", "lane"), ("group_u2", "", "group")])
+        dyn_args = tuple(dyn_args_l)
+        ret_blk = em.extract_group_and_guard(2, (("q_idx", Q_len), ("b_idx", B)), do_pfx="do_q")
+        k_start, k_end = 0, KV_len
+        o_buf, lse_buf = "%O", "%LSE"
+        o_base = em.linear_offset_i64([("%b_idx", Q_len * D_v), ("%q_idx", D_v)], "ob")
+
+        def lse_idx_fn() -> str:
+            return em.linear_offset_i64([("%b_idx", Q_len), ("%q_idx", 1)], "lsei")
+
     q_base = em.linear_offset_i64([("%b_idx", Q_len * D_k), ("%q_idx", D_k)], "qb")
     k_b_blk_base = em.linear_offset_i64([("%b_idx", KV_len * dk_blocks)], "kbb")
     v_b_blk_base = em.linear_offset_i64([("%b_idx", KV_len * dv_blocks)], "vbb")
-    o_base = em.linear_offset_i64([("%b_idx", Q_len * D_v), ("%q_idx", D_v)], "ob")
     lane2 = em.i32_shl("%lane", 1, "lane2")
     lane2_1 = em.i32_or(lane2, 1, "lane2_1")
     o_slots_a, o_slots_b = em.alloc_f32_slots(dv_blocks, "oa_reg"), em.alloc_f32_slots(dv_blocks, "ob_reg")
+    k_tg_lut = _preload_codec_lut_to_tg(em, kv_micro, "K_", pfx="klut")
+    v_tg_lut = _preload_codec_lut_to_tg(em, kv_micro, "V_", pfx="vlut")
 
     def _kv_step(k_phi: str, carried: tuple[str, ...]) -> tuple[str, str]:
         m_cur, l_cur = carried
@@ -1878,24 +2039,26 @@ def _lower_c1_online_softmax_codec_kernel(
 
         def _do_kv() -> tuple[str, str]:
             k_row = em.i64_offset(k_b_blk_base, k_phi, dk_blocks, "krb")
-            score = _emit_codec_qk_dot(em, q_base, q_atom, kv_micro, k_row, dk_blocks, lane2, lane2_1, "cqk")
+            score = _emit_codec_qk_dot(em, q_base, q_atom, kv_micro, k_row, dk_blocks, lane2, lane2_1, "cqk", tg_lut_ptrs=k_tg_lut)
             if score_map is not None:
                 score = _emit_map_coord_value_f32(em, score_map, score, "smod")
             m_new, l_new, alpha, p_val = _emit_online_softmax_step(em, m_cur, l_cur, score, "sm")
             v_row = em.i64_offset(v_b_blk_base, k_phi, dv_blocks, "vrb")
-            _emit_codec_pv_accum(em, kv_micro, v_row, dv_blocks, o_slots_a, o_slots_b, alpha, p_val, "cpv")
+            _emit_codec_pv_accum(em, kv_micro, v_row, dv_blocks, o_slots_a, o_slots_b, alpha, p_val, "cpv", tg_lut_ptrs=v_tg_lut)
             return m_new, l_new
 
         return em.emit_if_vals(guard_ok, _do_kv, (("float", m_cur), ("float", l_cur)), pfx="kvg")
 
     m_fin, l_fin = em.emit_for_loop(
-        0, KV_len, 1, _kv_step, carried=(("m", "float", _NEG_SENTINEL_F32), ("l", "float", _F32_ZERO)), pfx="kv"
+        k_start, k_end, 1, _kv_step, carried=(("m", "float", _NEG_SENTINEL_F32), ("l", "float", _F32_ZERO)), pfx="kv"
     )
     row_ok, l_safe, inv_l = _emit_online_softmax_inv_l(em, l_fin, "inv")
-    _emit_codec_o_slots_store(em, o_slots_a, o_slots_b, o_base, o_atom, inv_l, dv_blocks, lane2, lane2_1, plan, "ost")
+    _emit_codec_o_slots_store(
+        em, o_slots_a, o_slots_b, o_base, o_atom, inv_l, dv_blocks, lane2, lane2_1, plan, "ost", o_buf=o_buf
+    )
     if save_lse:
         _emit_lse_lane0_store(
-            em, "%LSE", lambda: em.linear_offset_i64([("%b_idx", Q_len), ("%q_idx", 1)], "lsei"),
+            em, lse_buf, lse_idx_fn,
             m_fin, l_fin, ret_blk, row_ok=row_ok, l_safe=l_safe, pfx="stlse",
         )
     else:
@@ -3363,13 +3526,16 @@ def _lower_indirect_grouped_moe_kernel(
     r_end = em.load_g_i32("%EXPERT_OFFSETS", em.i64_add(exp64, 1, "expp1"), "rend")
     lane2 = em.i32_shl("%lane", 1, "lane2") if weight_micro is not None else ""
     lane2_1 = em.i32_or(lane2, 1, "lane2_1") if weight_micro is not None else ""
+    w_tg_lut = _preload_codec_lut_to_tg(em, weight_micro, "W_", pfx="mlut") if weight_micro is not None else None
 
     def _emit_moe_dot(row_var: str, x_base64: str, pfx: str) -> str:
         if weight_micro is None:
             w_base = em.linear_offset_i64([("%exp_idx", n_out * H), (row_var, H)], f"{pfx}_wb")
             return _emit_contract_dot_f32(em, "%X", x_base64, 1, x_atom, "%W", w_base, 1, w_atom, H, cooperative_simd=True, pfx=f"{pfx}_dot")
         w_blk_base = em.linear_offset_i64([("%exp_idx", n_out * h_blocks), (row_var, h_blocks)], f"{pfx}_wbb")
-        return _emit_codec_dot_loop(em, "%X", x_base64, 1, x_atom, weight_micro, "W_", w_blk_base, h_blocks, lane2, lane2_1, pfx)
+        return _emit_codec_dot_loop(
+            em, "%X", x_base64, 1, x_atom, weight_micro, "W_", w_blk_base, h_blocks, lane2, lane2_1, pfx, tg_lut_ptrs=w_tg_lut
+        )
 
     def _tok_step(r_phi: str, _: tuple[str, ...]) -> None:
         tok_id = em.load_g_i32("%TOKEN_INDICES", em.zext32(r_phi, "r64"), "tokid")
@@ -3469,10 +3635,14 @@ def _lower_indirect_paged_kv_kernel(
         k_start = "0"
 
     m_slot, l_slot = em.alloca_f32(_NEG_SENTINEL_F32, "m_slot"), em.alloca_f32(_F32_ZERO, "l_slot")
+    k_tg_lut: dict[str, tuple[str, str, int]] | None = None
+    v_tg_lut: dict[str, tuple[str, str, int]] | None = None
     if kv_micro is not None:
         lane2 = em.i32_shl("%lane", 1, "lane2")
         lane2_1 = em.i32_or(lane2, 1, "lane2_1")
         o_slots_a, o_slots_b = em.alloc_f32_slots(dv_blocks, "poa"), em.alloc_f32_slots(dv_blocks, "pob")
+        k_tg_lut = _preload_codec_lut_to_tg(em, kv_micro, "K_", pfx="pklut")
+        v_tg_lut = _preload_codec_lut_to_tg(em, kv_micro, "V_", pfx="pvlut")
         n_d_iters, o_slots = 0, []
     else:
         lane2, lane2_1 = "", ""
@@ -3499,7 +3669,10 @@ def _lower_indirect_paged_kv_kernel(
             def _do_slot() -> None:
                 slot64 = em.i64_add(slot_pg_base, em.zext32(po_phi, "po64"), "slot64")
                 if kv_micro is not None:
-                    score = _emit_codec_qk_dot(em, q_base, q_atom, kv_micro, em.i64_mul(slot64, dk_blocks, "pkbb"), dk_blocks, lane2, lane2_1, "pqk")
+                    score = _emit_codec_qk_dot(
+                        em, q_base, q_atom, kv_micro, em.i64_mul(slot64, dk_blocks, "pkbb"), dk_blocks, lane2, lane2_1, "pqk",
+                        tg_lut_ptrs=k_tg_lut,
+                    )
                 else:
                     score = _emit_contract_dot_f32(
                         em, "%Q", q_base, 1, q_atom, "%K_CACHE", em.i64_mul(slot64, D_k, "pkrb"), 1, k_atom, D_k, cooperative_simd=True, pfx="pqk"
@@ -3510,7 +3683,10 @@ def _lower_indirect_paged_kv_kernel(
                 em.store_slot(m_slot, m_new)
                 em.store_slot(l_slot, l_new)
                 if kv_micro is not None:
-                    _emit_codec_pv_accum(em, kv_micro, em.i64_mul(slot64, dv_blocks, "pvbb"), dv_blocks, o_slots_a, o_slots_b, alpha, p_val, "ppv")
+                    _emit_codec_pv_accum(
+                        em, kv_micro, em.i64_mul(slot64, dv_blocks, "pvbb"), dv_blocks, o_slots_a, o_slots_b, alpha, p_val, "ppv",
+                        tg_lut_ptrs=v_tg_lut,
+                    )
                 else:
                     v_row = em.i64_mul(slot64, D_v, "pvrb")
                     for di in range(n_d_iters):
@@ -3629,20 +3805,83 @@ def _lower_indirect_ragged_ep_kernel(
 # ---------------------------------------------------------------------------
 
 
-def _lower_split_c0_stage1_kernel(prog: TileMonoidProgram, kernel_name: str) -> tuple[AirKernelSpec, str]:
-    """Lower Stage 1 of Split-K GEMM (``C0_ADD``) with deferred epilogue -> FP32 ``PARTIAL[B, S, M, N]``."""
+def _lower_split_c0_stage1_kernel(
+    prog: TileMonoidProgram,
+    kernel_name: str,
+    *,
+    weight_micro: CodecMicroProgram | None = None,
+) -> tuple[AirKernelSpec, str]:
+    """Lower Stage 1 of Split-K GEMM (``C0_ADD``, raw or ``CodecMicroIR``) -> FP32 ``PARTIAL[B, S, M, N]``."""
     contracts, maps = _find_nodes(prog.fold)
     if not contracts:
         raise ValueError(f"Split-K Stage 1 program {prog.name!r} has no ContractNode in fold.body")
     cn, meta = contracts[0], dict(prog.metadata)
     B, M, N, K = int(prog.batch), int(cn.m), int(cn.n), int(cn.k)
     splits = max(1, int(meta.get("split_factor", prog.fold.split_factor)))
-    chunk = max(1, int(meta.get("split_chunk", math.ceil(K / splits))))
-
     a_atom, b_atom = cn.lhs.primary_atom, cn.rhs.primary_atom
     sa_b, sa_m, sa_k = _unpack_3d_strides(cn.lhs.layout, M * K, K, 1)
+
+    if weight_micro is not None:
+        if K <= 0 or (K % 64) != 0:
+            raise ValueError(f"Codec-fused Split-K Stage 1 requires K > 0 and K % 64 == 0, got K={K}")
+        n_blocks = K // 64
+        blocks_per_split = max(1, math.ceil(n_blocks / splits))
+        dyn_args: tuple[tuple[str, str, str], ...] = (
+            ("buf_r", _atom_llvm_ty(a_atom)[1], "A"),
+            *_codec_air_dyn_args(weight_micro, "W_"),
+            ("buf_w", "float", "PARTIAL"),
+            ("lane", "", "lane"),
+            ("group_u3", "", "group"),
+        )
+        em = _AirFuncEmitter(kernel_name)
+        em.emit("  %m_idx = extractelement <3 x i32> %group, i64 0")
+        em.emit("  %n_idx = extractelement <3 x i32> %group, i64 1")
+        em.emit("  %bs_idx = extractelement <3 x i32> %group, i64 2")
+        em.emit(f"  %b_idx = udiv i32 %bs_idx, {splits}")
+        em.emit(f"  %s_idx = urem i32 %bs_idx, {splits}")
+        do_work, ret_blk = em.lbl("do_s1"), em.lbl("ret")
+        all_ok = em.i1_and(
+            em.i1_and(em.i32_cmp("ult", "%m_idx", M, "mok"), em.i32_cmp("ult", "%n_idx", N, "nok"), "mn"),
+            em.i32_cmp("ult", "%b_idx", B, "bok"),
+            "all",
+        )
+        em.cbr(all_ok, do_work, ret_blk)
+
+        em.label(do_work)
+        kb_sraw = em.i32_mul("%s_idx", blocks_per_split, "kbs_raw")
+        kb_start = em.i32_sel(em.i32_cmp("ult", kb_sraw, n_blocks, "kbs_lt"), kb_sraw, n_blocks, "kb_s")
+        kb_eraw = em.i32_add(kb_start, blocks_per_split, "kbe_raw")
+        kb_end = em.i32_sel(em.i32_cmp("ult", kb_eraw, n_blocks, "kbe_lt"), kb_eraw, n_blocks, "kb_e")
+        a_base = em.i64_add_const(
+            em.linear_offset_i64([("%b_idx", sa_b), ("%m_idx", sa_m)], "ab"),
+            _layout_offset_elems(cn.lhs.layout),
+            "abo",
+        )
+        w_row_blk_base = em.linear_offset_i64([("%b_idx", N * n_blocks), ("%n_idx", n_blocks)], "wbb")
+        lane2 = em.i32_shl("%lane", 1, "lane2")
+        lane2_1 = em.i32_or(lane2, 1, "lane2_1")
+        tg_lut_ptrs = _preload_codec_lut_to_tg(em, weight_micro, "W_", pfx="sklut")
+        val = _emit_apply_maps_f32(
+            em,
+            maps,
+            _emit_codec_dot_loop(
+                em, "%A", a_base, sa_k, a_atom, weight_micro, "W_", w_row_blk_base,
+                kb_end, lane2, lane2_1, "skcd", kb_start=kb_start, tg_lut_ptrs=tg_lut_ptrs,
+            ),
+            "s1mc",
+        )
+        p_idx = em.linear_offset_i64([("%b_idx", splits * M * N), ("%s_idx", M * N), ("%m_idx", N), ("%n_idx", 1)], "pi")
+        em.emit_if(
+            em.i32_cmp("eq", "%lane", 0, "isl0"),
+            lambda: em.store_elem_f32("%PARTIAL", p_idx, val, TensorAtom.FP32, "stp"),
+            pfx="stp0",
+            done_lbl=ret_blk,
+        )
+        return em.finish_kernel(dyn_args, ret_blk)
+
+    chunk = max(1, int(meta.get("split_chunk", math.ceil(K / splits))))
     sb_b, sb_n, sb_k = _unpack_3d_strides(cn.rhs.layout, N * K, K, 1)
-    dyn_args: tuple[tuple[str, str, str], ...] = (
+    dyn_args = (
         ("buf_r", _atom_llvm_ty(a_atom)[1], "A"),
         ("buf_r", _atom_llvm_ty(b_atom)[1], "B"),
         ("buf_w", "float", "PARTIAL"),
@@ -3718,8 +3957,15 @@ def _lower_split_c0_stage2_kernel(
     return em.finish_kernel(dyn_args, ret_blk)
 
 
-def _lower_split_c1_softmax_stage1_kernel(prog: TileMonoidProgram, kernel_name: str) -> tuple[AirKernelSpec, str]:
+def _lower_split_c1_softmax_stage1_kernel(
+    prog: TileMonoidProgram,
+    kernel_name: str,
+    *,
+    kv_micro: CodecMicroProgram | None = None,
+) -> tuple[AirKernelSpec, str]:
     """Lower Stage 1 of Split-KV FlashDecoding (``C1_ONLINE_SOFTMAX``) -> partial ``(O_s, LSE_s)``."""
+    if kv_micro is not None:
+        return _lower_c1_online_softmax_codec_kernel(prog, kernel_name, None, kv_micro, is_split_stage1=True)
     return _emit_c1_online_softmax_streaming(prog, kernel_name, None, is_split_stage1=True)
 
 
@@ -3902,9 +4148,9 @@ def _lower_program_into_builder(
 
     if split_stage == 1:
         if alg_cls == ALG_C0_COMM and mk == "sum":
-            spec, fn_ir = _lower_split_c0_stage1_kernel(prog, kname)
+            spec, fn_ir = _lower_split_c0_stage1_kernel(prog, kname, weight_micro=weight_micro)
         elif alg_cls == ALG_C1_LIFTED and mk == "online_softmax":
-            spec, fn_ir = _lower_split_c1_softmax_stage1_kernel(prog, kname)
+            spec, fn_ir = _lower_split_c1_softmax_stage1_kernel(prog, kname, kv_micro=kv_micro)
         elif alg_cls == ALG_C1_LIFTED and mk == "online_lse":
             spec, fn_ir = _lower_split_c1_lse_stage1_kernel(prog, kname)
         else:
@@ -4335,6 +4581,9 @@ def compile_split_reduction_air_metallib(
     epilogue_expr: TileOpExpr | None = None,
     cap: AirCapability | None = None,
     validate: bool = True,
+    weight_codec: CodecExpr | None = None,
+    kv_codec: CodecExpr | None = None,
+    skip_fwht: bool = False,
 ) -> tuple[bytes, list[TileAirLoweringReport]]:
     """Lower and compile BOTH stages of a ``SplitReductionPlan`` into ONE validated ``.metallib``."""
     if not isinstance(split_plan, SplitReductionPlan):
@@ -4346,6 +4595,9 @@ def compile_split_reduction_air_metallib(
         epilogues=(None, epilogue_expr),
         cap=cap,
         validate=validate,
+        weight_codec=(weight_codec, None),
+        kv_codec=(kv_codec, None),
+        skip_fwht=skip_fwht,
     )
 
 

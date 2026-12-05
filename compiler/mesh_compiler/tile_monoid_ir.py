@@ -772,6 +772,9 @@ class LoweringISA(str, Enum):
 
     APPLE_AIR_NAX_FULLK = "apple_air_nax_fullk"
     APPLE_AIR_NAX_KS4 = "apple_air_nax_ks4"
+    APPLE_AIR_NAX_ATTN = "apple_air_nax_attn"
+    APPLE_AIR_NAX_MIXED_STRATUM = "apple_air_nax_mixed_stratum"
+    APPLE_AIR_NAX_CODEC = "apple_air_nax_codec"
     APPLE_AIR_SG8X8 = "apple_air_sg8x8"
     APPLE_AIR_SPLIT_REDUCE = "apple_air_split_reduce"
     APPLE_AIR_C2_CHUNKED = "apple_air_c2_chunked"
@@ -811,6 +814,8 @@ class ParetoTilePlan:
     bank_conflict_degree: int = 1
     exec_mode: str = "mma"  # "gemv" | "mma" | "vector"
     lowering_isa: LoweringISA = LoweringISA.SM120_TC_JIT_UNSPLIT
+    exec_codomain: str = "bf16"  # "fp4" | "fp8" | "bf16" | "i8" | "f32"
+    lut_sram_bytes: int = 0
 
 
 @dataclass(frozen=True)
@@ -922,6 +927,8 @@ class TileMonoidProgram:
     metadata: tuple[tuple[str, Any], ...] = ()
     indirect_domain: IndirectTileDomain | None = None
     dual_view_kv: DualViewPayloadMorphism | None = None
+    weight_codec: Any = None
+    kv_codec: Any = None
 
     @property
     def monoid(self) -> MonoidSpec:
@@ -2267,6 +2274,8 @@ def pass_split_reduction_axis(
         fold=s2_fold,
         epilogue=prog.epilogue,
         metadata=tuple(s2_meta.items()),
+        weight_codec=None,
+        kv_codec=None,
     )
 
     return SplitReductionPlan(
@@ -2485,13 +2494,183 @@ def pass_elaborate_uniformity_and_lifetimes(
     )
 
 
+_CODOMAIN_TO_HW_OPERAND: dict[str, HwOperand] = {
+    "fp4": HwOperand.FP4,
+    "fp8": HwOperand.FP8,
+    "i8": HwOperand.I8,
+    "bf16": HwOperand.BF16,
+    "f32": HwOperand.F32,
+}
+
+
+def _codec_physical_profile(codec: Any, node: NodeArch) -> tuple[float, int, float, str]:
+    """Derive ``(storage_bpe, lut_sram_bytes, decode_alu_ops_per_elem, best_exec_codomain)``
+    for ANY hardware-free ``CodecExpr`` strictly from ``CodecMicroIR`` + ``NodeArch`` capabilities.
+
+    Zero backend dtype allowlists and zero target-name string branches.
+    """
+    from .codec_micro_ir import (
+        CombineStrataOp,
+        DequantAtomOp,
+        DiagonalGaugeOp,
+        LoadBitsOp,
+        OrthoTransformOp,
+        ScaleApplyOp,
+        lower_codec_expr,
+    )
+
+    micro = lower_codec_expr(codec, direction="decode")
+    if hasattr(codec, "effective_bits_per_weight") and callable(codec.effective_bits_per_weight):
+        bits_per_weight = float(codec.effective_bits_per_weight())
+    else:
+        bits_per_weight = float(micro.effective_bpe)
+    storage_bpe = max(0.0, bits_per_weight / 8.0)
+
+    lut_sram_bytes = sum(
+        int(sp.block_bytes)
+        for sp in micro.inputs
+        if sp.role in ("lut", "codebook", "rans_lut")
+    )
+
+    decode_ops = 0.0
+    deq_ops: list[DequantAtomOp] = []
+    for op in micro.ops:
+        if isinstance(op, OrthoTransformOp):
+            decode_ops += 6.0
+        elif isinstance(op, DequantAtomOp):
+            ak = op.atom_kind.upper()
+            if ak != "ZERO":
+                decode_ops += 2.0
+                deq_ops.append(op)
+        elif isinstance(op, ScaleApplyOp):
+            if op.scale_fmt != "none" or op.row_scale_buf is not None:
+                decode_ops += 1.0
+        elif isinstance(op, CombineStrataOp):
+            decode_ops += 1.0
+        elif isinstance(op, DiagonalGaugeOp):
+            if not op.folded_into_norm:
+                decode_ops += 1.0
+        elif isinstance(op, LoadBitsOp):
+            if op.bitwidth not in (0, 8, 16, 32):
+                decode_ops += 0.5
+
+    i8_tf = node.mma_tflops(HwOperand.I8)
+    bf16_tf = node.mma_tflops(HwOperand.BF16)
+    fp8_tf = node.mma_tflops(HwOperand.FP8)
+    fp4_tf = node.mma_tflops(HwOperand.FP4)
+    f16_tf = node.mma_tflops(HwOperand.F16)
+
+    int_atoms = frozenset(
+        {
+            "INT8",
+            "INT6",
+            "INT4",
+            "LUT_I8",
+            "LATTICE_E8_I8",
+            "LATTICE_D4_I8",
+            "MEALY_RANS_I8",
+            "RANS_I8",
+        }
+    )
+    all_int_native = bool(deq_ops) and all(
+        op.output_codomain == "i8" or op.atom_kind.upper() in int_atoms for op in deq_ops
+    )
+    all_fp4_native = bool(deq_ops) and all(op.atom_kind.upper() == "NVFP4" for op in deq_ops)
+    all_fp8_native = bool(deq_ops) and all(op.atom_kind.upper() == "MXFP8" for op in deq_ops)
+
+    if all_fp4_native and fp4_tf > 0.0 and fp4_tf >= bf16_tf:
+        best_exec_codomain = "fp4"
+    elif all_fp8_native and fp8_tf > 0.0 and fp8_tf >= bf16_tf:
+        best_exec_codomain = "fp8"
+    elif all_int_native and i8_tf > 0.0 and i8_tf >= bf16_tf:
+        best_exec_codomain = "i8"
+    elif bf16_tf > 0.0 or f16_tf > 0.0:
+        best_exec_codomain = "bf16"
+    else:
+        best_exec_codomain = "f32"
+
+    return (storage_bpe, lut_sram_bytes, decode_ops, best_exec_codomain)
+
+
+def _extract_mixed_stratum_dims(prog: TileMonoidProgram) -> tuple[int, int, int] | None:
+    """Extract ``(K_bf16, K_q, q_bits)`` for a 2-stratum BF16 + INT8/INT4 contract, or ``None``."""
+    from .codec_algebra import AtomKind, BlockSplitSum, CodecAtom, DiagonalGauge, OrthoWrap
+
+    def _unwrap_atom(expr: Any) -> Any:
+        cur = expr
+        while isinstance(cur, (OrthoWrap, DiagonalGauge)):
+            cur = cur.inner
+        return cur
+
+    if prog.weight_codec is not None:
+        if not isinstance(prog.weight_codec, BlockSplitSum):
+            return None
+        strata = [s for s in prog.weight_codec.strata if int(s.width) > 0]
+        if len(strata) < 2:
+            return None
+        tot_w = sum(int(s.width) for s in strata)
+        if tot_w <= 0:
+            return None
+        w_bf16 = 0
+        w_q = 0
+        q_bits = 8
+        for s in strata:
+            leaf = _unwrap_atom(s.codec)
+            if not isinstance(leaf, CodecAtom):
+                return None
+            if leaf.kind == AtomKind.BF16:
+                w_bf16 += int(s.width)
+            elif leaf.kind == AtomKind.INT8:
+                w_q += int(s.width)
+                q_bits = min(q_bits, 8)
+            elif leaf.kind == AtomKind.INT4:
+                w_q += int(s.width)
+                q_bits = 4
+            else:
+                return None
+        if w_bf16 <= 0 or w_q <= 0:
+            return None
+        k_tot = int(prog.k)
+        k_q = (k_tot * w_q) // tot_w
+        k_q = (k_q // 64) * 64
+        k_bf16 = k_tot - k_q
+        if k_bf16 <= 0 or k_q < 64 or (k_q % 64) != 0:
+            return None
+        return (k_bf16, k_q, q_bits)
+
+    if len(prog.inputs) < 2:
+        return None
+    b_strata = prog.inputs[1].domain.strata
+    if len(b_strata) < 2:
+        return None
+    k_bf16 = 0
+    k_q = 0
+    q_bits = 8
+    for st in b_strata:
+        if st.atom == TensorAtom.BF16:
+            k_bf16 += int(st.col_extent)
+        elif st.atom == TensorAtom.INT8_SYM:
+            k_q += int(st.col_extent)
+            q_bits = min(q_bits, 8)
+        elif st.atom == TensorAtom.INT4_SYM:
+            k_q += int(st.col_extent)
+            q_bits = 4
+        else:
+            return None
+    if k_bf16 <= 0 or k_q < 64 or (k_q % 64) != 0:
+        return None
+    return (k_bf16, k_q, q_bits)
+
+
 def _is_apple_gpu_node(node: NodeArch) -> bool:
     return node.primary_cu.usable_sram_bytes < 64 * 1024
 
 
 def _is_nax_contract_eligible(prog: TileMonoidProgram, node: NodeArch) -> bool:
-    """True iff ``prog`` is a uniform C0 contract supported by Apple Metal 4 NAX cooperative tensors."""
+    """Capability-driven check: uniform C0 contract natively supported by CU MMA without codec decode."""
     if not _is_apple_gpu_node(node):
+        return False
+    if prog.weight_codec is not None:
         return False
     if prog.batch != 1 or prog.indirect_domain is not None:
         return False
@@ -2512,18 +2691,62 @@ def _is_nax_contract_eligible(prog: TileMonoidProgram, node: NodeArch) -> bool:
         return False
     a_atom = a_dom.strata[0].atom
     b_atom = b_dom.strata[0].atom
-    return (a_atom, b_atom) in (
-        (TensorAtom.BF16, TensorAtom.BF16),
-        (TensorAtom.INT8_SYM, TensorAtom.INT8_SYM),
-        (TensorAtom.INT8_SYM, TensorAtom.INT4_SYM),
+    hw_op = _stratum_pair_hw_operand(a_atom, b_atom)
+    if node.primary_cu.mma_for(hw_op) is None:
+        return False
+    return (
+        _stratum_pair_hw_operand(a_atom, a_atom) == hw_op
+        and _stratum_pair_hw_operand(b_atom, b_atom) == hw_op
     )
+
+
+def _is_apple_nax_mixed_stratum_eligible(prog: TileMonoidProgram, node: NodeArch) -> bool:
+    """Capability-driven check: multi-stratum BF16 + INT8/INT4 contract on Apple NAX."""
+    if not _is_apple_gpu_node(node):
+        return False
+    if prog.batch != 1 or prog.indirect_domain is not None:
+        return False
+    mon = prog.monoid
+    if mon.alg_class != ALG_C0_COMM or mon.combine_kind != "sum":
+        return False
+    contract_nodes = [n for n in prog.fold.body if isinstance(n, ContractNode)]
+    if len(contract_nodes) != 1 or len(prog.inputs) < 2:
+        return False
+    if prog.epilogue.expr_kind not in ("identity", "linear_epilogue"):
+        return False
+    if dict(prog.epilogue.params).get("ops"):
+        return False
+    cu = node.primary_cu
+    if cu.mma_for(HwOperand.BF16) is None or cu.mma_for(HwOperand.I8) is None:
+        return False
+    return _extract_mixed_stratum_dims(prog) is not None
+
+
+def _is_apple_nax_attn_eligible(prog: TileMonoidProgram, node: NodeArch) -> bool:
+    """Capability-driven check: ``C1_ONLINE_SOFTMAX`` eligible for Apple Metal 4 NAX streaming softmax."""
+    if not _is_apple_gpu_node(node):
+        return False
+    if prog.indirect_domain is not None or prog.dual_view_kv is not None or prog.kv_codec is not None:
+        return False
+    meta = dict(prog.metadata)
+    dk = int(meta.get("D_k", 128))
+    dv = int(meta.get("D_v", dk))
+    if dk not in (64, 128) or dv not in (64, 128):
+        return False
+    if dict(prog.epilogue.params).get("ops"):
+        return False
+    cu = node.primary_cu
+    if len(prog.inputs) < 3:
+        return False
+    q_op = _stratum_pair_hw_operand(prog.inputs[0].primary_atom, prog.inputs[1].primary_atom)
+    return cu.mma_for(q_op) is not None and cu.mma_for(HwOperand.BF16) is not None
 
 
 def _is_sm120_aot_fa4_eligible(prog: TileMonoidProgram, node: NodeArch) -> bool:
     """True iff ``prog`` can dispatch directly to hand-tuned AOT ``libsm120_fa4_ops.so``."""
     if _is_apple_gpu_node(node):
         return False
-    if prog.indirect_domain is not None or prog.dual_view_morphism is not None:
+    if prog.indirect_domain is not None or prog.dual_view_kv is not None or prog.kv_codec is not None:
         return False
     meta = dict(prog.metadata)
     dk = int(meta.get("D_k", 128))
@@ -2534,6 +2757,32 @@ def _is_sm120_aot_fa4_eligible(prog: TileMonoidProgram, node: NodeArch) -> bool:
     if ep_params.get("ops"):
         return False
     return True
+
+
+def _resolve_default_exec_codomain(
+    prog: TileMonoidProgram,
+    node: NodeArch,
+    stratum_ops: tuple[StratumMmaOp, ...],
+    exec_mode: str,
+    has_contracts: bool,
+) -> str:
+    if not has_contracts or exec_mode in ("gemv", "vector"):
+        return "f32"
+    best_ext = -1
+    best_op: HwOperand | None = None
+    for sop in stratum_ops:
+        if sop.mma_spec is not None and sop.col_extent > best_ext:
+            best_ext = sop.col_extent
+            best_op = sop.hw_operand
+    if best_op is None and len(prog.inputs) >= 2:
+        cand = _stratum_pair_hw_operand(prog.inputs[0].primary_atom, prog.inputs[1].primary_atom)
+        if node.supports_mma(cand):
+            best_op = cand
+    if best_op is None:
+        return "bf16" if node.supports_mma(HwOperand.BF16) else "f32"
+    if best_op is HwOperand.F16:
+        return "bf16"
+    return best_op.value
 
 
 def _evaluate_candidate_plan(
@@ -2548,14 +2797,13 @@ def _evaluate_candidate_plan(
     split_override: int | None = None,
     exec_mode: str = "mma",
     lowering_isa: LoweringISA | None = None,
+    codec_profile: tuple[float, int, float, str] | None = None,
 ) -> ParetoTilePlan | None:
     """Reflective ComputeUnitArch resource & multi-stratum roofline evaluator for one candidate way.
 
-    Evaluates EVERY stratum in ``ContractNode.stratum_ops`` honestly (never collapsing to
-    ``stratum_ops[0]`` and never rejecting ``exec_mode == 'gemv'`` when ``M < mma.tile_m``).
-    Also evaluates the concrete ``LoweringISA`` decision variable so competing piecewise-optimal
-    ISAs (Apple NAX vs SG8x8, SM120 AOT FA4 vs TC-FA, unsplit vs Split-K, serial vs Chunked-L C2)
-    compete directly under a single closed-form hardware cost functional.
+    Evaluates EVERY stratum in ``ContractNode.stratum_ops`` and ANY hardware-free ``CodecExpr``
+    profile ``(storage_bpe, lut_sram_bytes, decode_alu_ops_per_elem, best_exec_codomain)``
+    strictly from ``NodeArch`` capabilities under a single closed-form hardware cost functional.
     """
     cu = node.primary_cu
     is_apple = _is_apple_gpu_node(node)
@@ -2585,60 +2833,92 @@ def _evaluate_candidate_plan(
         if ref_mma is None or bm < ref_mma.tile_m or bn < ref_mma.tile_n:
             return None
 
+    active_codec = prog.kv_codec if is_rescaling_attn else prog.weight_codec
+    if codec_profile is None and active_codec is not None:
+        codec_profile = _codec_physical_profile(active_codec, node)
+
+    if codec_profile is not None:
+        codec_storage_bpe, lut_sram_bytes, codec_decode_ops, exec_codomain = codec_profile
+    else:
+        codec_storage_bpe = 0.0
+        lut_sram_bytes = 0
+        codec_decode_ops = 0.0
+        exec_codomain = _resolve_default_exec_codomain(prog, node, stratum_ops, exec_mode, has_contracts)
+
     if is_rescaling_attn:
         meta = dict(prog.metadata)
         dk = int(meta.get("D_k", 128))
         dv = int(meta.get("D_v", 128))
         q_bpe = _domain_avg_bpe(prog.inputs[0].domain)
-        k_bpe = _domain_avg_bpe(prog.inputs[1].domain)
-        v_bpe = _domain_avg_bpe(prog.inputs[2].domain)
+        k_bpe = codec_storage_bpe if codec_profile is not None else _domain_avg_bpe(prog.inputs[1].domain)
+        v_bpe = codec_storage_bpe if codec_profile is not None else _domain_avg_bpe(prog.inputs[2].domain)
         aux_row = max(16, mon.aux_bytes_per_row * 2)
         if is_apple:
-            sram_bytes = bm * bk * 6 + bm * aux_row + 256
+            sram_bytes = bm * bk * 6 + bm * aux_row + 256 + lut_sram_bytes
         else:
             q_sram = 0 if q_in_regs else int(math.ceil(bm * dk * q_bpe))
             kv_sram = int(math.ceil(stages * bk * (dk * k_bpe + dv * v_bpe)))
             red_sram = bm * aux_row + stages * 8
-            sram_bytes = q_sram + kv_sram + red_sram
+            sram_bytes = q_sram + kv_sram + red_sram + lut_sram_bytes
         o_regs = math.ceil((bm * dv) / threads)
         s_regs = math.ceil((bm * bk) / threads)
         q_regs = math.ceil((bm * dk * q_bpe / 4.0) / threads) if q_in_regs else 0
         est_regs = min(cu.max_regs_per_thread + 64, o_regs + s_regs + q_regs + 40)
-        row_bytes_for_swz = max(32, int(math.ceil(dk * k_bpe)))
+        row_bytes_for_swz = max(32, int(math.ceil(dk * max(0.25, k_bpe))))
     elif is_c2_affine_scan:
         # Streaming chunked C2 affine scan holds state purely in registers (zero TGEMM SRAM!)
-        sram_bytes = 0
+        sram_bytes = lut_sram_bytes
         est_regs = 24
         row_bytes_for_swz = 64
     elif not has_contracts:
         in_bpe_sum = sum(_domain_avg_bpe(inp.domain) for inp in prog.inputs) or 2.0
-        sram_bytes = int(
-            math.ceil(stages * bm * min(bk, 64) * in_bpe_sum)
-            + bm * max(16, mon.aux_bytes_per_row)
-            + stages * 8
+        sram_bytes = (
+            int(
+                math.ceil(stages * bm * min(bk, 64) * in_bpe_sum)
+                + bm * max(16, mon.aux_bytes_per_row)
+                + stages * 8
+            )
+            + lut_sram_bytes
         )
         carrier_regs = math.ceil((bm * max(4, mon.aux_bytes_per_row) / 4.0) / threads)
         est_regs = min(cu.max_regs_per_thread + 32, max(24, carrier_regs + 32))
         row_bytes_for_swz = max(32, int(math.ceil(min(bk, 64) * in_bpe_sum)))
     elif exec_mode == "gemv":
-        sram_bytes = max(256, num_subgroups * 64)
+        sram_bytes = max(256, num_subgroups * 64) + lut_sram_bytes
         est_regs = min(cu.max_regs_per_thread + 32, max(24, bm * 12 + 32))
         row_bytes_for_swz = 64
     else:
         a_bpe = _domain_avg_bpe(prog.inputs[0].domain)
-        b_bpe = _domain_avg_bpe(prog.inputs[1].domain) if len(prog.inputs) > 1 else a_bpe
+        b_bpe = (
+            codec_storage_bpe
+            if codec_profile is not None
+            else (_domain_avg_bpe(prog.inputs[1].domain) if len(prog.inputs) > 1 else a_bpe)
+        )
         if is_apple:
-            sram_bytes = int(math.ceil(stages * bn * min(bk, 64) + (bm + bn) * 4))
+            stage_b_bpe = max(1.0, min(2.0, b_bpe)) if codec_profile is not None else 1.0
+            sram_bytes = (
+                int(math.ceil(stages * bn * min(bk, 64) * stage_b_bpe + (bm + bn) * 4))
+                + lut_sram_bytes
+            )
         else:
-            has_fp4 = any(sop.rhs_atom == TensorAtom.NVFP4_E2M1 for sop in stratum_ops)
+            has_fp4 = (
+                exec_codomain == "fp4"
+                if codec_profile is not None
+                else any(sop.rhs_atom == TensorAtom.NVFP4_E2M1 for sop in stratum_ops)
+            )
             if has_fp4:
-                sram_bytes = int(stages * (bm + bn) * 72) + stages * 8
+                sram_bytes = int(stages * (bm + bn) * 72) + stages * 8 + lut_sram_bytes
             else:
-                sram_bytes = int(math.ceil(stages * (bm * bk * a_bpe + bn * bk * b_bpe))) + stages * 8
+                b_stage_bpe = min(2.0, max(0.5, b_bpe)) if codec_profile is not None else b_bpe
+                sram_bytes = (
+                    int(math.ceil(stages * (bm * bk * a_bpe + bn * bk * b_stage_bpe)))
+                    + stages * 8
+                    + lut_sram_bytes
+                )
         acc_regs = math.ceil((bm * bn) / threads)
-        frag_regs = math.ceil(((bm + bn) * min(bk, 32) * max(a_bpe, b_bpe) / 4.0) / threads)
+        frag_regs = math.ceil(((bm + bn) * min(bk, 32) * max(a_bpe, max(0.5, b_bpe)) / 4.0) / threads)
         est_regs = min(cu.max_regs_per_thread + 64, acc_regs + frag_regs + 36)
-        row_bytes_for_swz = max(32, int(math.ceil(bk * max(a_bpe, b_bpe))))
+        row_bytes_for_swz = max(32, int(math.ceil(bk * max(a_bpe, max(0.5, b_bpe)))))
 
     if sram_bytes > cu.usable_sram_bytes:
         return None
@@ -2665,7 +2945,10 @@ def _evaluate_candidate_plan(
     if lowering_isa is None:
         if is_rescaling_attn:
             if is_apple:
-                lowering_isa = LoweringISA.APPLE_AIR_SPLIT_REDUCE if split_factor > 1 else LoweringISA.APPLE_AIR_SG8X8
+                if _is_apple_nax_attn_eligible(prog, node):
+                    lowering_isa = LoweringISA.APPLE_AIR_NAX_ATTN
+                else:
+                    lowering_isa = LoweringISA.APPLE_AIR_SPLIT_REDUCE if split_factor > 1 else LoweringISA.APPLE_AIR_SG8X8
             else:
                 lowering_isa = LoweringISA.SM120_TC_SPLITKV_FA if split_factor > 1 else LoweringISA.SM120_TC_FA
         elif is_c2_affine_scan:
@@ -2681,7 +2964,11 @@ def _evaluate_candidate_plan(
         elif exec_mode == "gemv":
             lowering_isa = LoweringISA.APPLE_AIR_SIMT if is_apple else LoweringISA.SM120_SIMT_JIT
         elif is_apple:
-            if _is_nax_contract_eligible(prog, node) and bm == 32 and bn == 32 and num_subgroups == 4 and prog.k >= 256 and (prog.k % 64) == 0:
+            if prog.weight_codec is not None:
+                lowering_isa = LoweringISA.APPLE_AIR_NAX_CODEC
+            elif _is_apple_nax_mixed_stratum_eligible(prog, node):
+                lowering_isa = LoweringISA.APPLE_AIR_NAX_MIXED_STRATUM
+            elif _is_nax_contract_eligible(prog, node) and bm == 32 and bn == 32 and num_subgroups == 4 and prog.k >= 256 and (prog.k % 64) == 0:
                 lowering_isa = LoweringISA.APPLE_AIR_NAX_KS4
             elif _is_nax_contract_eligible(prog, node) and split_factor == 1:
                 lowering_isa = LoweringISA.APPLE_AIR_NAX_FULLK
@@ -2692,9 +2979,24 @@ def _evaluate_candidate_plan(
         else:
             lowering_isa = LoweringISA.SM120_TC_JIT_SPLITK if split_factor > 1 else LoweringISA.SM120_TC_JIT_UNSPLIT
 
-    apple_nax = lowering_isa in (LoweringISA.APPLE_AIR_NAX_FULLK, LoweringISA.APPLE_AIR_NAX_KS4)
-    intra_tg_ks4 = lowering_isa is LoweringISA.APPLE_AIR_NAX_KS4
-    if intra_tg_ks4:
+    apple_nax = lowering_isa in (
+        LoweringISA.APPLE_AIR_NAX_FULLK,
+        LoweringISA.APPLE_AIR_NAX_KS4,
+        LoweringISA.APPLE_AIR_NAX_ATTN,
+        LoweringISA.APPLE_AIR_NAX_MIXED_STRATUM,
+        LoweringISA.APPLE_AIR_NAX_CODEC,
+    )
+    intra_tg_ks4 = (
+        lowering_isa is LoweringISA.APPLE_AIR_NAX_KS4
+        or (
+            lowering_isa is LoweringISA.APPLE_AIR_NAX_MIXED_STRATUM
+            and split_factor == 4
+            and bm == 32
+            and bn == 32
+            and num_subgroups == 4
+        )
+    )
+    if lowering_isa is LoweringISA.APPLE_AIR_NAX_KS4:
         split_factor = 4
     pipe_eff = 0.92 if apple_nax else (min(1.0, 0.72 + 0.08 * min(stages, 4)) if exec_mode == "mma" else 0.92)
 
@@ -2726,12 +3028,26 @@ def _evaluate_candidate_plan(
         dk = int(meta.get("D_k", 128))
         dv = int(meta.get("D_v", 128))
         c_mult = 0.5 if (meta.get("causal", False) and prog.m == prog.k) else 1.0
-        # Hand-tuned AOT FA4 achieves higher MMA utilization and has built-in Split-KV on small Q
-        attn_mma_eff = 0.86 if lowering_isa is LoweringISA.SM120_AOT_FA4 else (0.78 if not is_apple else 0.35)
-        if lowering_isa is LoweringISA.SM120_AOT_FA4 and prog.m <= 16 and prog.k >= 512:
-            # Built-in Split-KV saturates all SMs on decode!
+        # Honest streaming-softmax MMA efficiency per lowering ISA:
+        #   - SM120_AOT_FA4: 0.86 (warp-specialized TMA FA4 + built-in Split-KV on decode)
+        #   - APPLE_AIR_NAX_ATTN: 0.72 (~35-40 TFLOP/s on M5 Max NAX cooperative tensors)
+        #   - SM120_TC_FA / SM120_TC_SPLITKV_FA: 0.78
+        #   - APPLE_AIR_SG8X8 / APPLE_AIR_SPLIT_REDUCE: 0.30 (~15 TFLOP/s SG8x8 ceiling)
+        if lowering_isa is LoweringISA.SM120_AOT_FA4:
+            attn_mma_eff = 0.86
+        elif lowering_isa is LoweringISA.APPLE_AIR_NAX_ATTN:
+            attn_mma_eff = 0.72
+        elif not is_apple:
+            attn_mma_eff = 0.78
+        else:
+            attn_mma_eff = 0.30
+        if lowering_isa is LoweringISA.SM120_AOT_FA4 and total_tgs < node.total_cus and prog.k >= 512:
+            # Built-in Split-KV / persistent CTA scheduling saturates all SMs!
             wave_eff = min(1.0, max(wave_eff, 0.94))
             occ_eff = min(1.0, max(occ_eff, 0.92))
+        if lowering_isa is LoweringISA.APPLE_AIR_NAX_ATTN:
+            # NAX cooperative tensor async prefetch saturates Apple unified memory at >=4 SGs/CU
+            occ_eff = min(1.0, max(occ_eff, 0.80 + 0.20 * min(1.0, actual_warps / 6.0)))
         t_qk_us = 0.0
         for sop in stratum_ops or (StratumMmaOp(0, 0, dk, TensorAtom.BF16, TensorAtom.BF16, HwOperand.BF16, cu.mma_for(HwOperand.BF16)),):
             flops_s = 2.0 * prog.batch * prog.m * prog.k * sop.col_extent * c_mult
@@ -2744,9 +3060,12 @@ def _evaluate_candidate_plan(
         pv_tf = max(0.1, node.mma_tflops(pv_op) if pv_has_mma else alu_tf) * pipe_eff * occ_eff * wave_eff * attn_mma_eff
         t_pv_us = (2.0 * prog.batch * prog.m * prog.k * dv * c_mult / (pv_tf * 1e12)) * 1e6
         t_comp_us = t_qk_us + t_pv_us
+        if codec_profile is not None and codec_decode_ops > 0.0:
+            t_kv_dec = (prog.batch * prog.k * (dk + dv) * codec_decode_ops / (alu_tf * 1e12)) * 1e6
+            t_comp_us = max(t_comp_us, t_kv_dec)
         q_bpe = _domain_avg_bpe(prog.inputs[0].domain)
-        k_bpe = _domain_avg_bpe(prog.inputs[1].domain)
-        v_bpe = _domain_avg_bpe(prog.inputs[2].domain)
+        k_bpe = codec_storage_bpe if codec_profile is not None else _domain_avg_bpe(prog.inputs[1].domain)
+        v_bpe = codec_storage_bpe if codec_profile is not None else _domain_avg_bpe(prog.inputs[2].domain)
         bytes_tile = bm * dk * q_bpe + bk * dk * k_bpe + bk * dv * v_bpe
         ai = (2.0 * bm * bk * (dk + dv)) / max(1.0, bytes_tile)
         total_bytes = prog.batch * (prog.m * dk * q_bpe + prog.k * dk * k_bpe + prog.k * dv * v_bpe + prog.m * dv * 2.0)
@@ -2793,47 +3112,108 @@ def _evaluate_candidate_plan(
         n_eff = prog.n if exec_mode == "gemv" else (math.ceil(prog.n / bn) * bn)
         t_comp_us = 0.0
         total_ab_bytes = 0.0
-        iter_strata = stratum_ops or (StratumMmaOp(0, 0, prog.k, TensorAtom.BF16, TensorAtom.BF16, HwOperand.BF16, cu.mma_for(HwOperand.BF16)),)
         tiles_m = math.ceil(prog.m / bm)
         tiles_n = math.ceil(prog.n / bn)
         l2_bytes = float(max(1, node.total_l2_bytes))
-        w_bytes_total = sum(prog.n * int(sop.col_extent) * _ATOM_BPE.get(sop.rhs_atom, 2.0) for sop in iter_strata)
-        a_bytes_total = sum(prog.m * int(sop.col_extent) * _ATOM_BPE.get(sop.lhs_atom, 2.0) for sop in iter_strata)
-        l2_hit_b = min(0.96, l2_bytes / max(1.0, w_bytes_total))
-        l2_hit_a = min(0.96, l2_bytes / max(1.0, a_bytes_total))
-        eff_w_passes = 1.0 + max(0, tiles_m - 1) * (1.0 - l2_hit_b)
-        eff_a_passes = 1.0 + max(0, tiles_n - 1) * (1.0 - l2_hit_a)
-        for sop in iter_strata:
-            ks = int(sop.col_extent)
-            bpe_a = _ATOM_BPE.get(sop.lhs_atom, 2.0)
-            bpe_b = _ATOM_BPE.get(sop.rhs_atom, 2.0)
-            total_ab_bytes += prog.batch * (prog.m * ks * bpe_a * eff_a_passes + prog.n * ks * bpe_b * eff_w_passes)
-            flops_s = 2.0 * prog.batch * m_eff * n_eff * ks
-            if exec_mode == "gemv" or sop.mma_spec is None:
-                # Honest SIMT GEMV throughput (BF16->FP32 unpack + scalar FMA without tensor core)
-                raw_tf = alu_tf * 0.48
-                if sop.rhs_atom != TensorAtom.BF16:
-                    raw_tf = raw_tf / 2.2
+        a_bpe_eff = _domain_avg_bpe(prog.inputs[0].domain)
+
+        if lowering_isa is LoweringISA.APPLE_AIR_NAX_MIXED_STRATUM:
+            ms_dims = _extract_mixed_stratum_dims(prog)
+            if ms_dims is not None:
+                k_bf16, k_q, q_bits = ms_dims
+                bpe_q = 0.5 if q_bits == 4 else 1.0
+                w_bytes_total = float(prog.n) * (float(k_bf16) * 2.0 + float(k_q) * bpe_q)
+                a_bytes_total = float(prog.m) * (float(k_bf16) * 2.0 + float(k_q) * 1.0)
+                l2_hit_b = min(0.96, l2_bytes / max(1.0, w_bytes_total))
+                l2_hit_a = min(0.96, l2_bytes / max(1.0, a_bytes_total))
+                eff_w_passes = 1.0 + max(0, tiles_m - 1) * (1.0 - l2_hit_b)
+                eff_a_passes = 1.0 + max(0, tiles_n - 1) * (1.0 - l2_hit_a)
+                total_ab_bytes = prog.batch * (a_bytes_total * eff_a_passes + w_bytes_total * eff_w_passes)
+                smem_rf_eff = min(1.0, 0.72 + 0.28 * (float(bm * bn) / max(1.0, float(bm + bn) * 42.6667)))
+                tf_hi = max(0.1, node.mma_tflops(HwOperand.BF16)) * pipe_eff * occ_eff * wave_eff * smem_rf_eff
+                tf_lo = max(0.1, node.mma_tflops(HwOperand.I8)) * pipe_eff * occ_eff * wave_eff * smem_rf_eff
+                t_hi = (2.0 * prog.batch * m_eff * n_eff * k_bf16 / (tf_hi * 1e12)) * 1e6
+                t_lo = (2.0 * prog.batch * m_eff * n_eff * k_q / (tf_lo * 1e12)) * 1e6
+                if q_bits == 4:
+                    t_unpack = (prog.batch * n_eff * k_q * 1.5 / (alu_tf * 1e12)) * 1e6
+                    t_lo = max(t_lo, t_unpack)
+                t_comp_us = t_hi + t_lo
+                b_bpe_eff = (k_bf16 * 2.0 + k_q * bpe_q) / max(1, prog.k)
+            else:
+                b_bpe_eff = codec_storage_bpe if codec_profile is not None else _domain_avg_bpe(prog.inputs[1].domain)
+                total_ab_bytes = prog.batch * (prog.m * prog.k * a_bpe_eff + prog.n * prog.k * b_bpe_eff)
+                tf_hi = max(0.1, node.mma_tflops(HwOperand.BF16)) * pipe_eff * occ_eff * wave_eff
+                t_comp_us = (2.0 * prog.batch * m_eff * n_eff * prog.k / (tf_hi * 1e12)) * 1e6
+        elif codec_profile is not None:
+            b_bpe_eff = codec_storage_bpe
+            w_bytes_total = float(prog.n * prog.k) * b_bpe_eff
+            a_bytes_total = float(prog.m * prog.k) * a_bpe_eff
+            l2_hit_b = min(0.96, l2_bytes / max(1.0, w_bytes_total))
+            l2_hit_a = min(0.96, l2_bytes / max(1.0, a_bytes_total))
+            eff_w_passes = 1.0 + max(0, tiles_m - 1) * (1.0 - l2_hit_b)
+            eff_a_passes = 1.0 + max(0, tiles_n - 1) * (1.0 - l2_hit_a)
+            total_ab_bytes = prog.batch * (a_bytes_total * eff_a_passes + w_bytes_total * eff_w_passes)
+            flops_tot = 2.0 * prog.batch * m_eff * n_eff * prog.k
+            codomain_hw = _CODOMAIN_TO_HW_OPERAND.get(exec_codomain, HwOperand.BF16)
+            if exec_mode == "gemv":
+                raw_tf = (alu_tf * 0.48) / 2.2
             elif lowering_isa in (LoweringISA.APPLE_AIR_SG8X8, LoweringISA.APPLE_AIR_SPLIT_REDUCE):
-                # Honest simdgroup_matrix_8x8 ceiling (~0.88 * ALU FP32), NOT NAX 54 TFLOP/s!
                 raw_tf = alu_tf * 0.88
             else:
-                raw_tf = node.mma_tflops(sop.hw_operand)
+                raw_tf = (
+                    node.mma_tflops(codomain_hw)
+                    if node.supports_mma(codomain_hw)
+                    else (node.mma_tflops(HwOperand.BF16) or alu_tf)
+                )
             if apple_nax:
                 smem_rf_eff = min(1.0, 0.72 + 0.28 * (float(bm * bn) / max(1.0, float(bm + bn) * 42.6667)))
-            elif exec_mode == "mma" and (not is_apple) and sop.rhs_atom == TensorAtom.NVFP4_E2M1:
+            elif exec_mode == "mma" and (not is_apple) and exec_codomain == "fp4":
                 smem_rf_eff = min(1.0, float(bm * bn) / max(1.0, float(bm + bn) * 48.0))
             else:
                 smem_rf_eff = 1.0
             eff_tf = max(0.1, raw_tf) * pipe_eff * occ_eff * wave_eff * smem_rf_eff
-            t_s = (flops_s / (eff_tf * 1e12)) * 1e6
-            if sop.rhs_atom == TensorAtom.INT4_SYM and exec_mode == "mma":
-                t_unpack = (prog.batch * n_eff * ks * 1.5 / (alu_tf * 1e12)) * 1e6
-                t_s = max(t_s, t_unpack)
-            t_comp_us += t_s
-        a_bpe = _domain_avg_bpe(prog.inputs[0].domain)
-        b_bpe = _domain_avg_bpe(prog.inputs[1].domain) if len(prog.inputs) > 1 else a_bpe
-        ai = (2.0 * min(prog.m, bm) * bn * bk) / max(1.0, min(prog.m, bm) * bk * a_bpe + bn * bk * b_bpe)
+            t_mma = (flops_tot / (eff_tf * 1e12)) * 1e6
+            t_decode = (prog.batch * n_eff * prog.k * codec_decode_ops / (alu_tf * 1e12)) * 1e6
+            t_comp_us = max(t_mma, t_decode) + 0.15 * t_decode
+        else:
+            iter_strata = stratum_ops or (StratumMmaOp(0, 0, prog.k, TensorAtom.BF16, TensorAtom.BF16, HwOperand.BF16, cu.mma_for(HwOperand.BF16)),)
+            w_bytes_total = sum(prog.n * int(sop.col_extent) * _ATOM_BPE.get(sop.rhs_atom, 2.0) for sop in iter_strata)
+            a_bytes_total = sum(prog.m * int(sop.col_extent) * _ATOM_BPE.get(sop.lhs_atom, 2.0) for sop in iter_strata)
+            l2_hit_b = min(0.96, l2_bytes / max(1.0, w_bytes_total))
+            l2_hit_a = min(0.96, l2_bytes / max(1.0, a_bytes_total))
+            eff_w_passes = 1.0 + max(0, tiles_m - 1) * (1.0 - l2_hit_b)
+            eff_a_passes = 1.0 + max(0, tiles_n - 1) * (1.0 - l2_hit_a)
+            for sop in iter_strata:
+                ks = int(sop.col_extent)
+                bpe_a = _ATOM_BPE.get(sop.lhs_atom, 2.0)
+                bpe_b = _ATOM_BPE.get(sop.rhs_atom, 2.0)
+                total_ab_bytes += prog.batch * (prog.m * ks * bpe_a * eff_a_passes + prog.n * ks * bpe_b * eff_w_passes)
+                flops_s = 2.0 * prog.batch * m_eff * n_eff * ks
+                if exec_mode == "gemv" or sop.mma_spec is None:
+                    # Honest SIMT GEMV throughput (BF16->FP32 unpack + scalar FMA without tensor core)
+                    raw_tf = alu_tf * 0.48
+                    if sop.rhs_atom != TensorAtom.BF16:
+                        raw_tf = raw_tf / 2.2
+                elif lowering_isa in (LoweringISA.APPLE_AIR_SG8X8, LoweringISA.APPLE_AIR_SPLIT_REDUCE):
+                    # Honest simdgroup_matrix_8x8 ceiling (~0.88 * ALU FP32), NOT NAX 54 TFLOP/s!
+                    raw_tf = alu_tf * 0.88
+                else:
+                    raw_tf = node.mma_tflops(sop.hw_operand)
+                if apple_nax:
+                    smem_rf_eff = min(1.0, 0.72 + 0.28 * (float(bm * bn) / max(1.0, float(bm + bn) * 42.6667)))
+                elif exec_mode == "mma" and (not is_apple) and sop.rhs_atom == TensorAtom.NVFP4_E2M1:
+                    smem_rf_eff = min(1.0, float(bm * bn) / max(1.0, float(bm + bn) * 48.0))
+                else:
+                    smem_rf_eff = 1.0
+                eff_tf = max(0.1, raw_tf) * pipe_eff * occ_eff * wave_eff * smem_rf_eff
+                t_s = (flops_s / (eff_tf * 1e12)) * 1e6
+                if sop.rhs_atom == TensorAtom.INT4_SYM and exec_mode == "mma":
+                    t_unpack = (prog.batch * n_eff * ks * 1.5 / (alu_tf * 1e12)) * 1e6
+                    t_s = max(t_s, t_unpack)
+                t_comp_us += t_s
+            b_bpe_eff = _domain_avg_bpe(prog.inputs[1].domain) if len(prog.inputs) > 1 else a_bpe_eff
+
+        ai = (2.0 * min(prog.m, bm) * bn * bk) / max(1.0, min(prog.m, bm) * bk * a_bpe_eff + bn * bk * b_bpe_eff)
         total_bytes = total_ab_bytes + prog.batch * prog.m * prog.n * 2.0
 
     bw_util = wave_eff * (occ_eff if is_c2_affine_scan else min(1.0, 0.70 + 0.30 * occ_eff))
@@ -2885,6 +3265,8 @@ def _evaluate_candidate_plan(
         bank_conflict_degree=deg,
         exec_mode=exec_mode,
         lowering_isa=lowering_isa,
+        exec_codomain=exec_codomain,
+        lut_sram_bytes=lut_sram_bytes,
     )
 
 
@@ -2910,10 +3292,11 @@ def pass_select_pareto_tile_plans(
         and mon.alg_class == ALG_C2_INTERVAL
         and mon.combine_kind == "affine_scan"
     )
+    active_codec = prog.kv_codec if is_rescaling_attn else prog.weight_codec
+    codec_profile = _codec_physical_profile(active_codec, node) if active_codec is not None else None
     candidates: list[ParetoTilePlan] = []
 
     if is_rescaling_attn:
-        dk = int(dict(prog.metadata).get("D_k", 128))
         dv = int(dict(prog.metadata).get("D_v", 128))
         bqs = (32, 64, 128)
         bkvs = (32, 64, 128)
@@ -2925,13 +3308,30 @@ def pass_select_pareto_tile_plans(
             elif ps >= 16:
                 bkvs = (ps, ps * 2)
         if _is_sm120_aot_fa4_eligible(prog, node):
-            p_aot = _evaluate_candidate_plan(
-                prog, node, bm=64, bn=dv, bk=64,
-                stages=2, num_subgroups=4, q_in_regs=True, split_override=1,
-                exec_mode="mma", lowering_isa=LoweringISA.SM120_AOT_FA4,
-            )
-            if p_aot is not None:
-                candidates.append(p_aot)
+            for bq_a, bkv_a, st_a, nsg_a in ((64, 64, 3, 4), (64, 64, 3, 8), (128, 64, 3, 8)):
+                p_aot = _evaluate_candidate_plan(
+                    prog, node, bm=bq_a, bn=dv, bk=bkv_a,
+                    stages=st_a, num_subgroups=nsg_a, q_in_regs=True, split_override=1,
+                    exec_mode="mma", lowering_isa=LoweringISA.SM120_AOT_FA4,
+                    codec_profile=codec_profile,
+                )
+                if p_aot is not None:
+                    candidates.append(p_aot)
+        if _is_apple_nax_attn_eligible(prog, node):
+            for bq_n, bkv_n in ((32, 32), (32, 64), (64, 32), (64, 64)):
+                if bkv_n > max(64, prog.k):
+                    continue
+                for sp_k in (1, 2, 4, 8, 16):
+                    if sp_k > 1 and (prog.k < sp_k * bkv_n or (prog.k % sp_k) != 0):
+                        continue
+                    p_nax_attn = _evaluate_candidate_plan(
+                        prog, node, bm=bq_n, bn=dv, bk=bkv_n,
+                        stages=2, num_subgroups=4, q_in_regs=False, split_override=sp_k,
+                        exec_mode="mma", lowering_isa=LoweringISA.APPLE_AIR_NAX_ATTN,
+                        codec_profile=codec_profile,
+                    )
+                    if p_nax_attn is not None:
+                        candidates.append(p_nax_attn)
         for bq in bqs:
             for bkv in bkvs:
                 if bkv > max(64, prog.k):
@@ -2951,6 +3351,7 @@ def pass_select_pareto_tile_plans(
                                     prog, node, bm=bq, bn=dv, bk=bkv,
                                     stages=stages, num_subgroups=nsg, q_in_regs=q_reg,
                                     split_override=sp_k, exec_mode="mma", lowering_isa=isa_a,
+                                    codec_profile=codec_profile,
                                 )
                                 if p is not None:
                                     candidates.append(p)
@@ -2969,6 +3370,7 @@ def pass_select_pareto_tile_plans(
                 prog, node, bm=32, bn=min(64, max(1, prog.n)), bk=64,
                 stages=1, num_subgroups=nsg_scan, q_in_regs=False,
                 split_override=sp_l, exec_mode="vector", lowering_isa=isa_c2,
+                codec_profile=codec_profile,
             )
             if p is not None:
                 candidates.append(p)
@@ -2984,12 +3386,19 @@ def pass_select_pareto_tile_plans(
                             prog, node, bm=bm, bn=min(64, max(1, prog.n)), bk=bk,
                             stages=stages, num_subgroups=nsg, q_in_regs=False,
                             exec_mode="vector", lowering_isa=isa_v,
+                            codec_profile=codec_profile,
                         )
                         if p is not None:
                             candidates.append(p)
     else:
-        # C0 Contract multi-ISA polytope: GEMV + Apple NAX (FullK & KS4) + SG8x8 + Split-K + SM120 TC (unsplit & Split-K)
-        if mon.alg_class == ALG_C0_COMM and mon.combine_kind == "sum" and prog.batch == 1 and prog.m <= 64:
+        # C0 Contract multi-ISA polytope: GEMV + Apple NAX (FullK, KS4, MixedStratum, Codec) + SG8x8 + SM120 TC
+        if (
+            mon.alg_class == ALG_C0_COMM
+            and mon.combine_kind == "sum"
+            and prog.batch == 1
+            and prog.m <= 64
+            and prog.weight_codec is None
+        ):
             gemv_nsg = 8 if not is_apple else 4
             isa_gemv = LoweringISA.APPLE_AIR_SIMT if is_apple else LoweringISA.SM120_SIMT_JIT
             for m_tile in sorted({min(prog.m, 4), min(prog.m, 8)}):
@@ -2998,6 +3407,7 @@ def pass_select_pareto_tile_plans(
                         prog, node, bm=m_tile, bn=bn_g, bk=min(prog.k, 128),
                         stages=1, num_subgroups=gemv_nsg, q_in_regs=False,
                         split_override=1, exec_mode="gemv", lowering_isa=isa_gemv,
+                        codec_profile=codec_profile,
                     )
                     if p_g is not None:
                         candidates.append(p_g)
@@ -3011,6 +3421,7 @@ def pass_select_pareto_tile_plans(
                         prog, node, bm=bm, bn=bn, bk=bk, stages=2, num_subgroups=nsg,
                         q_in_regs=False, split_override=1, exec_mode="mma",
                         lowering_isa=LoweringISA.APPLE_AIR_NAX_FULLK,
+                        codec_profile=codec_profile,
                     )
                     if p_nax is not None:
                         candidates.append(p_nax)
@@ -3020,10 +3431,46 @@ def pass_select_pareto_tile_plans(
                         prog, node, bm=32, bn=32, bk=64, stages=2, num_subgroups=4,
                         q_in_regs=False, split_override=4, exec_mode="mma",
                         lowering_isa=LoweringISA.APPLE_AIR_NAX_KS4,
+                        codec_profile=codec_profile,
                     )
                     if p_ks4 is not None:
                         candidates.append(p_ks4)
-            # 3. Apple SG8x8 & 2-stage Split-K candidates (honestly priced at SG8x8 ceiling!)
+            # 3. Metal 4 NAX Mixed-Stratum (BF16 + INT8/INT4 BlockSplit) candidates
+            if _is_apple_nax_mixed_stratum_eligible(prog, node):
+                ms_dims = _extract_mixed_stratum_dims(prog)
+                for bm, bn, bk, nsg in ((32, 32, 64, 1), (32, 64, 64, 2), (64, 32, 64, 2), (64, 64, 64, 4)):
+                    p_ms = _evaluate_candidate_plan(
+                        prog, node, bm=bm, bn=bn, bk=bk, stages=2, num_subgroups=nsg,
+                        q_in_regs=False, split_override=1, exec_mode="mma",
+                        lowering_isa=LoweringISA.APPLE_AIR_NAX_MIXED_STRATUM,
+                        codec_profile=codec_profile,
+                    )
+                    if p_ms is not None:
+                        candidates.append(p_ms)
+                if ms_dims is not None and ms_dims[1] >= 256 and (ms_dims[1] % 64) == 0:
+                    p_ms_ks4 = _evaluate_candidate_plan(
+                        prog, node, bm=32, bn=32, bk=64, stages=2, num_subgroups=4,
+                        q_in_regs=False, split_override=4, exec_mode="mma",
+                        lowering_isa=LoweringISA.APPLE_AIR_NAX_MIXED_STRATUM,
+                        codec_profile=codec_profile,
+                    )
+                    if p_ms_ks4 is not None:
+                        candidates.append(p_ms_ks4)
+            # 4. Universal hardware-free CodecExpr lowering into Apple Metal 4 NAX AIR
+            if prog.weight_codec is not None:
+                for bm, bn, bk, nsg in ((32, 32, 64, 1), (32, 64, 64, 2), (64, 32, 64, 2), (64, 64, 64, 4)):
+                    for sp_k in (1, 2, 4, 8):
+                        if sp_k > 1 and prog.k < sp_k * 64:
+                            continue
+                        p_cod = _evaluate_candidate_plan(
+                            prog, node, bm=bm, bn=bn, bk=bk, stages=2, num_subgroups=nsg,
+                            q_in_regs=False, split_override=sp_k, exec_mode="mma",
+                            lowering_isa=LoweringISA.APPLE_AIR_NAX_CODEC,
+                            codec_profile=codec_profile,
+                        )
+                        if p_cod is not None:
+                            candidates.append(p_cod)
+            # 5. Apple SG8x8 & 2-stage Split-K candidates (honestly priced at SG8x8 ceiling!)
             for bm, bn, bk, nsg in ((32, 32, 32, 1), (64, 64, 32, 4)):
                 for sp_k in (1, 2, 4, 8):
                     if sp_k > 1 and prog.k < sp_k * 64:
@@ -3033,6 +3480,7 @@ def pass_select_pareto_tile_plans(
                         prog, node, bm=bm, bn=bn, bk=bk, stages=2, num_subgroups=nsg,
                         q_in_regs=False, split_override=sp_k, exec_mode="mma",
                         lowering_isa=isa_sg,
+                        codec_profile=codec_profile,
                     )
                     if p_sg is not None:
                         candidates.append(p_sg)
@@ -3050,6 +3498,8 @@ def pass_select_pareto_tile_plans(
                 (128, 128, 64, 3, 8),
             )
             for bm, bn, bk, stages, nsg in sm120_mma_shapes:
+                if prog.weight_codec is not None and bk < 64:
+                    continue
                 for sp_k in (1, 2, 4, 8):
                     if sp_k > 1 and (prog.k < sp_k * bk or (prog.k % (sp_k * bk)) != 0):
                         continue
@@ -3058,18 +3508,23 @@ def pass_select_pareto_tile_plans(
                         prog, node, bm=bm, bn=bn, bk=bk,
                         stages=stages, num_subgroups=nsg, q_in_regs=False,
                         split_override=sp_k, exec_mode="mma", lowering_isa=isa_tc,
+                        codec_profile=codec_profile,
                     )
                     if p is not None:
                         candidates.append(p)
 
     if not candidates:
         mma = cu.mma_units[0]
-        fallback_p = _evaluate_candidate_plan(
-            prog, node, bm=max(32, mma.tile_m), bn=max(32, mma.tile_n), bk=32,
-            stages=2, num_subgroups=4, q_in_regs=False, exec_mode="mma" if has_contracts else "vector",
-        )
-        if fallback_p is not None:
-            candidates.append(fallback_p)
+        for st_fb, nsg_fb in ((2, 4), (1, 1)):
+            fallback_p = _evaluate_candidate_plan(
+                prog, node, bm=max(32, mma.tile_m), bn=max(32, mma.tile_n), bk=32,
+                stages=st_fb, num_subgroups=nsg_fb, q_in_regs=False,
+                exec_mode="mma" if has_contracts else "vector",
+                codec_profile=codec_profile,
+            )
+            if fallback_p is not None:
+                candidates.append(fallback_p)
+                break
 
     candidates.sort(key=lambda c: (c.est_us, -c.active_tgs_per_cu, -c.arithmetic_intensity))
     frontier: list[ParetoTilePlan] = []

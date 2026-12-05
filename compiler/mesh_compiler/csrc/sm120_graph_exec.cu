@@ -10,6 +10,7 @@
 #define _GNU_SOURCE
 #endif
 #include <algorithm>
+#include <cuda.h>
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
@@ -734,8 +735,39 @@ struct Sm120GraphPlan {
     cudaGraphExec_t graph_exec;
 };
 
-inline bool is_valid_graph_op_kind(int32_t k) { return k >= SM120_GRAPH_OP_LINEAR && k <= SM120_GRAPH_OP_NIC_AWAIT_FOLD; }
+inline bool is_valid_graph_op_kind(int32_t k) { return k >= SM120_GRAPH_OP_LINEAR && k <= SM120_GRAPH_OP_CU_FUNCTION; }
 inline void* get_slot_ptr(const Sm120GraphPlan* p, int32_t s) { return (s >= 0 && s < p->num_slots) ? p->slot_ptrs[s] : nullptr; }
+
+inline const Sm120CuFuncLaunchDesc* validate_cu_func_op(const Sm120OpDesc& op, int32_t num_slots) {
+    if (op.u[0] == 0) return nullptr;
+    const Sm120CuFuncLaunchDesc* ld = reinterpret_cast<const Sm120CuFuncLaunchDesc*>(
+        static_cast<uintptr_t>(op.u[0]));
+    if (!ld || ld->cu_func == 0 || ld->grid_x == 0 || ld->grid_y == 0 || ld->grid_z == 0 ||
+        ld->block_x == 0 || ld->block_y == 0 || ld->block_z == 0) {
+        return nullptr;
+    }
+    if ((op.flags & SM120_CU_FUNC_FLAG_BIND_SLOTS) != 0) {
+        const int64_t nparams = op.u[3];
+        if (nparams <= 0 || nparams > SM120_CU_FUNC_MAX_PARAMS || ld->kernel_params == 0) {
+            return nullptr;
+        }
+        const uint64_t in_map = static_cast<uint64_t>(op.u[1]);
+        for (int k = 0; k < 8; ++k) {
+            const uint32_t pidx = static_cast<uint32_t>((in_map >> (k * 8)) & 0xFFu);
+            if (pidx == 0xFFu) continue;
+            if (pidx >= static_cast<uint32_t>(nparams)) return nullptr;
+            if (op.in_slots[k] < 0 || op.in_slots[k] >= num_slots) return nullptr;
+        }
+        const uint64_t out_map = static_cast<uint64_t>(op.u[2]);
+        for (int k = 0; k < 4; ++k) {
+            const uint32_t pidx = static_cast<uint32_t>((out_map >> (k * 8)) & 0xFFu);
+            if (pidx == 0xFFu) continue;
+            if (pidx >= static_cast<uint32_t>(nparams)) return nullptr;
+            if (op.out_slots[k] < 0 || op.out_slots[k] >= num_slots) return nullptr;
+        }
+    }
+    return ld;
+}
 
 static void resolve_nic_rail_graph_fns(
     const Sm120Fa4FnTable& tbl,
@@ -1312,6 +1344,41 @@ int sm120_graph_dispatch_ops(Sm120GraphPlan* p, cudaStream_t st) {
                 }
                 break;
             }
+            case SM120_GRAPH_OP_CU_FUNCTION: {
+                const Sm120CuFuncLaunchDesc* ld = validate_cu_func_op(op, p->num_slots);
+                if (!ld) return static_cast<int>(cudaErrorInvalidValue);
+                void* local_params[SM120_CU_FUNC_MAX_PARAMS];
+                void** launch_params = reinterpret_cast<void**>(static_cast<uintptr_t>(ld->kernel_params));
+                if ((op.flags & SM120_CU_FUNC_FLAG_BIND_SLOTS) != 0) {
+                    const int32_t nparams = static_cast<int32_t>(op.u[3]);
+                    memcpy(local_params, launch_params, static_cast<size_t>(nparams) * sizeof(void*));
+                    const uint64_t in_map = static_cast<uint64_t>(op.u[1]);
+                    for (int k = 0; k < 8; ++k) {
+                        const uint32_t pidx = static_cast<uint32_t>((in_map >> (k * 8)) & 0xFFu);
+                        if (pidx != 0xFFu) {
+                            local_params[pidx] = &p->slot_ptrs[op.in_slots[k]];
+                        }
+                    }
+                    const uint64_t out_map = static_cast<uint64_t>(op.u[2]);
+                    for (int k = 0; k < 4; ++k) {
+                        const uint32_t pidx = static_cast<uint32_t>((out_map >> (k * 8)) & 0xFFu);
+                        if (pidx != 0xFFu) {
+                            local_params[pidx] = &p->slot_ptrs[op.out_slots[k]];
+                        }
+                    }
+                    launch_params = local_params;
+                }
+                const CUresult cres = cuLaunchKernel(
+                    reinterpret_cast<CUfunction>(static_cast<uintptr_t>(ld->cu_func)),
+                    ld->grid_x, ld->grid_y, ld->grid_z,
+                    ld->block_x, ld->block_y, ld->block_z,
+                    ld->smem_bytes,
+                    reinterpret_cast<CUstream>(st),
+                    launch_params,
+                    nullptr);
+                rc = (cres == CUDA_SUCCESS) ? 0 : static_cast<int>(cres);
+                break;
+            }
             default: return static_cast<int>(cudaErrorInvalidValue);
         }
         if (rc != 0) return rc;
@@ -1365,7 +1432,9 @@ void* sm120_graph_create(
         if ((op.op_kind == SM120_GRAPH_OP_FA4_BF16 || op.op_kind == SM120_GRAPH_OP_FA4_TYPED || op.op_kind == SM120_GRAPH_OP_CONTRACT_MIXED_NVFP4 || op.op_kind == SM120_GRAPH_OP_TILE_PUBLISH || op.op_kind == SM120_GRAPH_OP_TILE_AWAIT_FOLD) && !fa4_bf16_fn) return nullptr;
         for (int k = 0; k < 8; ++k) if (op.in_slots[k] >= num_slots || op.in_slots[k] < -1) return nullptr;
         for (int k = 0; k < 4; ++k) if (op.out_slots[k] >= num_slots || op.out_slots[k] < -1) return nullptr;
-        if (op.op_kind == SM120_GRAPH_OP_LINEAR || op.op_kind == SM120_GRAPH_OP_CONTRACT) {
+        if (op.op_kind == SM120_GRAPH_OP_CU_FUNCTION) {
+            if (!validate_cu_func_op(op, num_slots)) return nullptr;
+        } else if (op.op_kind == SM120_GRAPH_OP_LINEAR || op.op_kind == SM120_GRAPH_OP_CONTRACT) {
             const int32_t bt = static_cast<int32_t>(op.u[0] > 0 ? op.u[0] : 1);
             need_scr = std::max(need_scr, sm120_contract_gemm_scratch_bytes(bt, static_cast<int32_t>(op.u[1]), static_cast<int32_t>(op.u[2]), static_cast<int32_t>(op.u[3]), op.flags & 1, (op.flags >> 1) & 1, (op.flags >> 2) & 1));
         } else if (op.op_kind == SM120_GRAPH_OP_GATE_UP_ACT) {

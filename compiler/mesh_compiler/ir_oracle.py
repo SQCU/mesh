@@ -1245,24 +1245,48 @@ def check_vreg_and_zero_numpy_oracle(*, repo_root: Path | None = None) -> Oracle
 
 
 def check_multi_isa_solver_dispatch_oracle() -> OracleSuiteResult:
-    """Suite 7: Multi-ISA LP/DP polytope closure & zero-heuristic EMITTERS table check."""
+    """Suite 7: Multi-ISA LP/DP polytope closure, CodecExpr parity & zero-heuristic EMITTERS check."""
     t0 = time.perf_counter()
-    from .contract_ir import MixedTensorDomain, TensorAtom, TensorContract
+    from .codec_algebra import (
+        ATOM_INT4,
+        ATOM_INT6,
+        ATOM_INT8,
+        ATOM_LUT4_16,
+        ATOM_RVQ_27B,
+        ATOM_WIRE_BF16,
+        BlockSplitSum,
+        BlockStratum,
+        CodecExpr,
+        OrthoWrap,
+        RecurrentCarryCodec,
+        SparseOutlierSplit,
+        StreamLutCode,
+    )
+    from .codec_registry import RAD_FWHT64_BASIS
+    from .contract_ir import (
+        MixedTensorDomain,
+        StratumSpec,
+        StreamingSoftmaxContract,
+        TensorAtom,
+        TensorContract,
+    )
     from .hardware_model import M5_MAX_NODE, RTX_5090_NODE
     from .solver_dispatch import EMITTERS, solve_and_lower
     from .tile_monoid_ir import (
         LoweringISA,
         lift_affine_scan_to_tile_ir,
         lift_contract_to_tile_ir,
+        lift_streaming_softmax_to_tile_ir,
         pass_select_pareto_tile_plans,
     )
 
     checks = 0
     assert set(EMITTERS.keys()) == set(LoweringISA), "EMITTERS table missing LoweringISA member"
+    assert len(LoweringISA) == 17, f"Expected 17 closed LoweringISAs, got {len(LoweringISA)}"
     checks += 1
 
-    def _gemm(m: int) -> Any:
-        return lift_contract_to_tile_ir(
+    def _gemm(m: int, *, weight_codec: CodecExpr | None = None, b_domain: MixedTensorDomain | None = None) -> Any:
+        prog = lift_contract_to_tile_ir(
             TensorContract(
                 a_shape=(m, 4096), b_shape=(4096, 4096), out_shape=(m, 4096),
                 batch_dims=(), batch_strides_a=(), batch_strides_b=(), batch_strides_o=(),
@@ -1270,15 +1294,50 @@ def check_multi_isa_solver_dispatch_oracle() -> OracleSuiteResult:
                 stride_a_m=4096, stride_a_k=1, stride_b_k=1, stride_b_n=4096, stride_o_m=4096, stride_o_n=1,
                 trans_a=False, trans_b=True,
                 a_domain=MixedTensorDomain.uniform(4096, TensorAtom.BF16),
-                b_domain=MixedTensorDomain.uniform(4096, TensorAtom.BF16),
+                b_domain=b_domain or MixedTensorDomain.uniform(4096, TensorAtom.BF16),
+            )
+        )
+        return replace(prog, weight_codec=weight_codec) if weight_codec is not None else prog
+
+    def _attn(q_len: int, kv_len: int, head_dim: int, *, batch: int = 8) -> Any:
+        return lift_streaming_softmax_to_tile_ir(
+            StreamingSoftmaxContract(
+                batch_dims=(batch,),
+                batch_strides_q=(q_len * head_dim,),
+                batch_strides_k=(kv_len * head_dim,),
+                batch_strides_v=(kv_len * head_dim,),
+                batch_strides_o=(q_len * head_dim,),
+                Q_len=q_len,
+                KV_len=kv_len,
+                D_k=head_dim,
+                D_v=head_dim,
+                stride_q_m=head_dim,
+                stride_q_d=1,
+                stride_k_l=head_dim,
+                stride_k_d=1,
+                stride_v_l=head_dim,
+                stride_v_d=1,
+                stride_o_m=head_dim,
+                stride_o_d=1,
+                causal=(q_len == kv_len),
             )
         )
 
+    mixed_b_dom = MixedTensorDomain(
+        (StratumSpec(0, 512, TensorAtom.BF16), StratumSpec(512, 3584, TensorAtom.INT8_SYM))
+    )
     expected_plans = (
         (_gemm(2048), M5_MAX_NODE, LoweringISA.APPLE_AIR_NAX_FULLK, 1),
         (_gemm(64), M5_MAX_NODE, LoweringISA.APPLE_AIR_NAX_KS4, 4),
+        (_gemm(2048, b_domain=mixed_b_dom), M5_MAX_NODE, LoweringISA.APPLE_AIR_NAX_MIXED_STRATUM, 1),
+        (_gemm(64, b_domain=mixed_b_dom), M5_MAX_NODE, LoweringISA.APPLE_AIR_NAX_MIXED_STRATUM, 4),
         (_gemm(64), RTX_5090_NODE, LoweringISA.SM120_TC_JIT_SPLITK, None),
         (_gemm(4096), RTX_5090_NODE, LoweringISA.SM120_TC_JIT_UNSPLIT, 1),
+        (_attn(1024, 1024, 128), M5_MAX_NODE, LoweringISA.APPLE_AIR_NAX_ATTN, 1),
+        (_attn(1024, 1024, 64), M5_MAX_NODE, LoweringISA.APPLE_AIR_NAX_ATTN, 1),
+        (_attn(1, 4096, 128), M5_MAX_NODE, LoweringISA.APPLE_AIR_NAX_ATTN, None),
+        (_attn(1024, 1024, 128), RTX_5090_NODE, LoweringISA.SM120_AOT_FA4, 1),
+        (_attn(1, 4096, 128), RTX_5090_NODE, LoweringISA.SM120_AOT_FA4, 1),
         (lift_affine_scan_to_tile_ir(16, 2048, 256, is_block_scalar_gain=False), M5_MAX_NODE, LoweringISA.APPLE_AIR_C2_CHUNKED, None),
         (lift_affine_scan_to_tile_ir(32, 2048, 256, is_block_scalar_gain=False), RTX_5090_NODE, LoweringISA.SM120_C2_CHUNKED, None),
         (lift_affine_scan_to_tile_ir(128, 512, 4096, is_block_scalar_gain=False), RTX_5090_NODE, LoweringISA.SM120_SIMT_JIT, 1),
@@ -1295,19 +1354,135 @@ def check_multi_isa_solver_dispatch_oracle() -> OracleSuiteResult:
             assert plan.split_factor > 1
         checks += 1
 
-    # End-to-end solve_and_lower verification on SM120 Split-K & Chunked C2 (no GPU required)
+    # Universal hardware-free CodecExpr solver parity across BOTH RTX_5090_NODE and M5_MAX_NODE
+    codec_parity_cases: tuple[tuple[str, CodecExpr, bool, str], ...] = (
+        ("StreamLutCode(2b)", StreamLutCode(bits_per_index=2), True, "i8"),
+        ("LUT4_16", ATOM_LUT4_16, True, "bf16"),
+        ("RVQ_27B", ATOM_RVQ_27B, True, "bf16"),
+        (
+            "SparseOutlierSplit",
+            SparseOutlierSplit(k_outliers=4, block_size=64, outlier=ATOM_WIRE_BF16, bulk=ATOM_INT4),
+            False,
+            "bf16",
+        ),
+        ("RecurrentCarryCodec", RecurrentCarryCodec(base=ATOM_INT4, carry=ATOM_INT8), False, "i8"),
+        (
+            "BlockSplitSum",
+            BlockSplitSum(
+                (
+                    BlockStratum(name="hi", width=32, codec=ATOM_WIRE_BF16),
+                    BlockStratum(name="lo", width=32, codec=ATOM_INT4),
+                )
+            ),
+            False,
+            "bf16",
+        ),
+        ("OrthoWrap(FWHT64,INT6)", OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT6), False, "i8"),
+    )
+    apple_codec_isas = frozenset(
+        {
+            LoweringISA.APPLE_AIR_NAX_CODEC,
+            LoweringISA.APPLE_AIR_NAX_MIXED_STRATUM,
+            LoweringISA.APPLE_AIR_NAX_FULLK,
+            LoweringISA.APPLE_AIR_NAX_KS4,
+            LoweringISA.APPLE_AIR_SPLIT_REDUCE,
+        }
+    )
+    sm120_codec_isas = frozenset(
+        {LoweringISA.SM120_TC_JIT_UNSPLIT, LoweringISA.SM120_TC_JIT_SPLITK}
+    )
+    valid_codomains = frozenset({"fp4", "fp8", "bf16", "i8", "f32"})
+    for label, codec_expr, expects_lut, want_codomain in codec_parity_cases:
+        for m_dim in (64, 2048):
+            c_prog = _gemm(m_dim, weight_codec=codec_expr)
+            for node, allowed_isas in (
+                (M5_MAX_NODE, apple_codec_isas),
+                (RTX_5090_NODE, sm120_codec_isas),
+            ):
+                c_plan = pass_select_pareto_tile_plans(c_prog, node).selected_plan
+                assert c_plan is not None, f"Dropped CodecExpr {label} (M={m_dim}) on {node.sku_id}"
+                assert c_plan.lowering_isa in allowed_isas, (
+                    f"Unexpected ISA {c_plan.lowering_isa} for {label} on {node.sku_id}"
+                )
+                assert c_plan.exec_codomain in valid_codomains
+                assert c_plan.exec_codomain == want_codomain, (
+                    f"Unexpected exec_codomain {c_plan.exec_codomain} for {label} on {node.sku_id}, expected {want_codomain}"
+                )
+                if expects_lut:
+                    assert c_plan.lut_sram_bytes > 0, (
+                        f"Expected lut_sram_bytes > 0 for {label} on {node.sku_id}"
+                    )
+                else:
+                    assert c_plan.lut_sram_bytes >= 0
+                checks += 1
+
+    # End-to-end solve_and_lower verification on SM120 (Split-K, Chunked C2, AOT FA4, Codec GEMM; no GPU required)
     art_sk = solve_and_lower(_gemm(64), RTX_5090_NODE)
     assert art_sk.isa is LoweringISA.SM120_TC_JIT_SPLITK and art_sk.stage_count == 2 and len(art_sk.launch_contracts) == 2
     art_c2 = solve_and_lower(lift_affine_scan_to_tile_ir(32, 2048, 256, is_block_scalar_gain=False), RTX_5090_NODE)
     assert art_c2.isa is LoweringISA.SM120_C2_CHUNKED and art_c2.stage_count == 2 and len(art_c2.launch_contracts) == 2
-    checks += 2
+    art_fa = solve_and_lower(_attn(1024, 1024, 128), RTX_5090_NODE)
+    assert art_fa.isa is LoweringISA.SM120_AOT_FA4 and art_fa.stage_count == 1 and len(art_fa.launch_contracts) == 1
+    art_cod = solve_and_lower(_gemm(2048, weight_codec=ATOM_LUT4_16), RTX_5090_NODE)
+    assert (
+        art_cod.isa is LoweringISA.SM120_TC_JIT_UNSPLIT
+        and art_cod.plan.lut_sram_bytes > 0
+        and len(art_cod.launch_contracts) == 1
+    )
+    art_sk_cod = solve_and_lower(
+        _gemm(64, weight_codec=StreamLutCode(bits_per_index=2)), RTX_5090_NODE
+    )
+    assert (
+        art_sk_cod.isa is LoweringISA.SM120_TC_JIT_SPLITK
+        and art_sk_cod.stage_count == 2
+        and art_sk_cod.plan.lut_sram_bytes > 0
+        and len(art_sk_cod.launch_contracts) == 2
+        and len(art_sk_cod.cuda_sources) == 2
+        and "__shared__" in art_sk_cod.cuda_sources[0].cuda_source
+    )
+    checks += 5
+
+    # Graph-level (Basis, Gauge, Codec) seam DP verification across M5 Max & RTX 5090
+    from .graph_lowering_dp import solve_graph_lowering_plan
+    from .numerics_ir import (
+        IRNode,
+        IRValue,
+        MG_BUF_WEIGHT,
+        MG_DTYPE_BF16,
+        MG_OP_ELEMENTWISE,
+        MG_OP_LINEAR,
+        MG_OP_RMS_NORM,
+        MeshIRGraph,
+    )
+
+    dp_vals = {
+        "x": IRValue("x", (64, 1024), MG_DTYPE_BF16, 64 * 1024 * 2),
+        "nw": IRValue("nw", (1024,), MG_DTYPE_BF16, 1024 * 2, buf_kind=MG_BUF_WEIGHT),
+        "w1": IRValue("w1", (1024, 1024), MG_DTYPE_BF16, 1024 * 1024 * 2, buf_kind=MG_BUF_WEIGHT),
+        "w2": IRValue("w2", (1024, 1024), MG_DTYPE_BF16, 1024 * 1024 * 2, buf_kind=MG_BUF_WEIGHT),
+        "h0": IRValue("h0", (64, 1024), MG_DTYPE_BF16, 64 * 1024 * 2),
+        "h1": IRValue("h1", (64, 1024), MG_DTYPE_BF16, 64 * 1024 * 2),
+        "h2": IRValue("h2", (64, 1024), MG_DTYPE_BF16, 64 * 1024 * 2),
+        "out": IRValue("out", (64, 1024), MG_DTYPE_BF16, 64 * 1024 * 2),
+    }
+    dp_nodes = [
+        IRNode(MG_OP_RMS_NORM, MG_DTYPE_BF16, ["x", "nw"], ["h0"], u=[64, 1024, 0, 0, 0, 0, 0, 0], f=[1e-6, 0.0, 0.0, 0.0]),
+        IRNode(MG_OP_LINEAR, MG_DTYPE_BF16, ["h0", "w1"], ["h1"], u=[64, 1024, 1024, 0, 0, 0, 0, 0]),
+        IRNode(MG_OP_LINEAR, MG_DTYPE_BF16, ["h1", "w2"], ["h2"], u=[64, 1024, 1024, 0, 0, 0, 0, 0]),
+        IRNode(MG_OP_ELEMENTWISE, MG_DTYPE_BF16, ["h2", "x"], ["out"], u=[64 * 1024, 0, 0, 0, 0, 0, 0, 0]),
+    ]
+    dp_graph = MeshIRGraph(nodes=dp_nodes, values=dp_vals)
+    for dp_node in (M5_MAX_NODE, RTX_5090_NODE):
+        dp_plan = solve_graph_lowering_plan(dp_graph, dp_node)
+        assert len(dp_plan.choices) == 4 and dp_plan.total_est_us > 0.0
+        checks += 1
 
     return OracleSuiteResult(
         name="7_multi_isa_solver_dispatch",
         ok=True,
         checks=checks,
         elapsed_ms=(time.perf_counter() - t0) * 1000.0,
-        detail=f"{len(EMITTERS)} LoweringISAs total + {checks - 1} multi-ISA dispatch & lowering checks",
+        detail=f"{len(EMITTERS)} LoweringISAs total + {checks - 1} multi-ISA, CodecExpr & lowering checks",
     )
 
 
