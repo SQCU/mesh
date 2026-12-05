@@ -1604,6 +1604,34 @@ def check_multi_isa_solver_dispatch_oracle() -> OracleSuiteResult:
     assert pt_plan.compression_ratio >= 2.0 and pt_plan.persistent_offsets["shared_carry"] == 0
     checks += 2
 
+    # Wave 3 invariant: native Metal 4 thin SolvedTileGraph executor + retired PassPlanTransientArena
+    import sys as _sys
+    from . import fx_cuda_sass as _fx_cs
+    from .metal_solved_exec import CompiledMetalSolvedGraph
+
+    assert not hasattr(_fx_cs, "PassPlanTransientArena") and not hasattr(_fx_cs, "ArenaSlotPlan")
+    if _sys.platform == "darwin":
+        m_vals = {
+            "x": IRValue("x", (32, 256), MG_DTYPE_BF16, 32 * 256 * 2),
+            "nw": IRValue("nw", (256,), MG_DTYPE_BF16, 256 * 2, buf_kind=MG_BUF_WEIGHT),
+            "h0": IRValue("h0", (32, 256), MG_DTYPE_BF16, 32 * 256 * 2),
+            "out": IRValue("out", (32, 256), MG_DTYPE_BF16, 32 * 256 * 2),
+        }
+        m_nodes = [
+            IRNode(MG_OP_RMS_NORM, MG_DTYPE_BF16, ["x", None, "nw"], ["h0"], u=[32, 256, 0, 0, 0, 0, 0, 0], f=[1e-6, 0.0, 0.0, 0.0]),
+            IRNode(MG_OP_ELEMENTWISE, MG_DTYPE_BF16, ["h0", "x"], ["out"], u=[32 * 256, 0, 0, 0, 0, 0, 0, 0]),
+        ]
+        m_solved = compile_to_solved_tile_graph(
+            MeshIRGraph(nodes=m_nodes, values=m_vals),
+            M5_MAX_NODE,
+            input_names=["x"],
+            output_names=["out"],
+        )
+        m_exec = CompiledMetalSolvedGraph.from_solved_tile_graph(m_solved, node_arch=M5_MAX_NODE)
+        assert len(m_exec.lowered_graph.artifacts) == len(m_solved.ops)
+        m_exec.close()
+    checks += 2
+
     return OracleSuiteResult(
         name="7_multi_isa_solver_dispatch",
         ok=True,

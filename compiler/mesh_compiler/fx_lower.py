@@ -435,7 +435,19 @@ def is_linear_op(node: fx.Node) -> bool:
 
 
 def linear_args(node: fx.Node) -> tuple[fx.Node, fx.Node]:
-    return (node.args[0], node.args[1]) if is_op(node, "aten::linear") else (node.args[0], node.args[1].args[0])
+    x_arg = node.args[0]
+    w_raw = node.args[1]
+    if is_op(node, "aten::linear"):
+        w_arg = w_raw
+    else:
+        if not isinstance(w_raw, fx.Node):
+            raise TypeError(f"Expected fx.Node weight transpose in {node.name}, got {type(w_raw).__name__}")
+        w_arg = w_raw.args[0]
+    if not (isinstance(x_arg, fx.Node) and isinstance(w_arg, fx.Node)):
+        raise TypeError(
+            f"Expected fx.Node linear arguments in {node.name}, got ({type(x_arg).__name__}, {type(w_arg).__name__})"
+        )
+    return x_arg, w_arg
 
 
 def linear_bias(node: fx.Node) -> fx.Node | None:
@@ -469,7 +481,7 @@ def is_cast_op(node: fx.Node) -> bool:
     return is_op(node, "aten::_to_copy", "aten::to", "prims::convert_element_type")
 
 
-def unwrap_cast(node: fx.Node) -> fx.Node:
+def unwrap_cast(node: Any) -> Any:
     while isinstance(node, fx.Node) and is_cast_op(node):
         node = node.args[0]
     return node
@@ -480,15 +492,22 @@ def resolve_rms_norm_weight(node: fx.Node) -> tuple[fx.Node, fx.Node | None, flo
     if is_op(node, "mesh::rms_norm", "vllm_ir::rms_norm"):
         if len(node.args) < 2:
             return None
+        x, w = node.args[0], node.args[1]
         eps_raw = node.args[2] if len(node.args) >= 3 else node.kwargs.get("epsilon", node.kwargs.get("eps", 1e-6))
         eps = extract_const_float(eps_raw)
-        return (node.args[0], node.args[1], eps) if eps is not None else None
+        if isinstance(x, fx.Node) and (w is None or isinstance(w, fx.Node)) and eps is not None:
+            return (x, w, eps)
+        return None
     if is_op(node, "aten::rms_norm"):
+        if not node.args:
+            return None
         x = node.args[0]
         w = node.args[2] if len(node.args) > 2 else node.kwargs.get("weight")
         eps_raw = node.args[3] if len(node.args) > 3 else node.kwargs.get("eps", 1e-6)
         eps = 1e-6 if eps_raw is None else extract_const_float(eps_raw)
-        return (x, w, eps) if eps is not None else None
+        if isinstance(x, fx.Node) and (w is None or isinstance(w, fx.Node)) and eps is not None:
+            return (x, w, eps)
+        return None
     return None
 
 
@@ -586,7 +605,8 @@ def match_decomposed_softmax(
     if not isinstance(x_n, fx.Node):
         return None
     dims_a = node.args[1] if len(node.args) > 1 else [-1]
-    dim_i = int(dims_a[0]) if isinstance(dims_a, (list, tuple)) and len(dims_a) == 1 else None
+    dim_raw = dims_a[0] if isinstance(dims_a, (list, tuple)) and len(dims_a) == 1 else None
+    dim_i = int(dim_raw) if isinstance(dim_raw, int) else None
     if dim_i is None:
         return None
     sub_u = single_user_chain(node)
@@ -703,7 +723,11 @@ def _lift_draft_gqa_node(
         q_i, k_i, ci_i, sc_i, blk_i_arg, mm_i_arg, sb_i_arg = 1, 4, 6, 9, 10, 11, 12
 
     def _arg_node(idx: int) -> fx.Node | None:
-        return fx_node.args[idx] if len(fx_node.args) > idx and isinstance(fx_node.args[idx], fx.Node) else None
+        if len(fx_node.args) > idx:
+            val = fx_node.args[idx]
+            if isinstance(val, fx.Node):
+                return val
+        return None
 
     q_nd, k_nd, ci_nd = _arg_node(q_i), _arg_node(k_i), _arg_node(ci_i)
     q_sh, q_dt, q_dev = node_meta_info(q_nd) if q_nd is not None else (None, None, None)
@@ -715,16 +739,22 @@ def _lift_draft_gqa_node(
     h_q_i = int(q_sh[1]) if q_sh and len(q_sh) >= 3 else 0
     d_i = int(q_sh[2]) if q_sh and len(q_sh) >= 3 else 0
     h_kv_i = int(k_sh[1]) if k_sh and len(k_sh) >= 3 else h_q_i
+    default_scale = (d_i**-0.5) if d_i > 0 else 1.0
+    sc_pos = fx_node.args[sc_i] if len(fx_node.args) > sc_i else None
+    sc_kw = fx_node.kwargs.get("scale", default_scale)
     scale_f = (
-        float(fx_node.args[sc_i])
-        if len(fx_node.args) > sc_i and isinstance(fx_node.args[sc_i], (int, float))
-        else float(fx_node.kwargs.get("scale", (d_i**-0.5) if d_i > 0 else 1.0))
+        float(sc_pos)
+        if isinstance(sc_pos, (int, float))
+        else (float(sc_kw) if isinstance(sc_kw, (int, float)) else default_scale)
     )
     blk_arg = fx_node.args[blk_i_arg] if len(fx_node.args) > blk_i_arg else fx_node.kwargs.get("block_size")
     blk_i = int(blk_arg) if isinstance(blk_arg, int) and blk_arg > 0 else ((int(q_sh[0]) // nb_i) if (q_sh and len(q_sh) >= 3 and nb_i > 0) else 1)
     g_i = (h_q_i // h_kv_i) if (h_q_i > 0 and h_kv_i > 0) else 1
-    mm_i = parse_draft_mask_mode(fx_node.args[mm_i_arg] if len(fx_node.args) > mm_i_arg else fx_node.kwargs.get("mask_mode", 0))
-    sb_i = int(fx_node.args[sb_i_arg]) if len(fx_node.args) > sb_i_arg and isinstance(fx_node.args[sb_i_arg], int) else int(fx_node.kwargs.get("sub_block_size", 1))
+    mm_raw = fx_node.args[mm_i_arg] if len(fx_node.args) > mm_i_arg else fx_node.kwargs.get("mask_mode", 0)
+    mm_i = parse_draft_mask_mode(mm_raw if isinstance(mm_raw, (int, str)) or mm_raw is None else str(mm_raw))
+    sb_pos = fx_node.args[sb_i_arg] if len(fx_node.args) > sb_i_arg else None
+    sb_kw = fx_node.kwargs.get("sub_block_size", 1)
+    sb_i = int(sb_pos) if isinstance(sb_pos, int) else (int(sb_kw) if isinstance(sb_kw, int) else 1)
     est_fn = estimate_draft_gqa_fwd_scratch_bytes if kind == MG_OP_DRAFT_GATHER_GQA_FWD else estimate_draft_gqa_bwd_scratch_bytes
     scratch_b = est_fn(nb_i, h_kv_i, g_i, blk_i, k_ctx_i, d_i) if (d_i > 0 and h_kv_i > 0) else 256
     attrs: dict[str, Any] = {
@@ -899,38 +929,39 @@ def lift_fx_to_mesh_ir(
             if is_exact_target(fx_node, FUNCTIONAL_RMS_NORM_TARGETS) and len(fx_node.args) >= 4:
                 var_sz = fx_node.args[3]
             rms_parts = resolve_rms_norm_weight(fx_node) if var_sz is None else None
-            if rms_parts is not None and isinstance(rms_parts[0], fx.Node) and isinstance(rms_parts[1], fx.Node):
+            if rms_parts is not None:
                 x_arg, w_arg, eps = rms_parts
-                x_sh, x_dt, x_dev, _ = node_meta_info_sym(x_arg)
-                w_sh, w_dt, w_dev = node_meta_info(w_arg)
-                if (
-                    x_sh is not None and w_sh is not None and len(x_sh) >= 1 and x_sh[-1] is not None
-                    and len(w_sh) == 1 and w_sh[0] == x_sh[-1] and x_dt == w_dt and x_dev == w_dev
-                ):
-                    nodes.append(IRNode(
-                        kind=MG_OP_RMS_NORM, mg_dtype=torch_to_mg_dtype(x_dt),
-                        inputs=[x_arg.name, None, w_arg.name], outputs=[fx_node.name],
-                        u=[leading_m_from_dims(x_sh), int(x_sh[-1]), 0, 0, 0, 0, 0, 0],
-                        f=[eps, 0.0, 0.0, 0.0], region_id=cur_region, branch_id=cur_branch,
-                        attrs={"fx_node": fx_node.name, "torch_dtype": x_dt, "device": x_dev, "shape": x_sh},
-                    ))
-                    matched = True
+                if w_arg is not None:
+                    x_sh, x_dt, x_dev, _ = node_meta_info_sym(x_arg)
+                    w_sh, w_dt, w_dev = node_meta_info(w_arg)
+                    if (
+                        x_sh is not None and w_sh is not None and len(x_sh) >= 1 and x_sh[-1] is not None
+                        and len(w_sh) == 1 and w_sh[0] == x_sh[-1] and x_dt == w_dt and x_dev == w_dev
+                    ):
+                        nodes.append(IRNode(
+                            kind=MG_OP_RMS_NORM, mg_dtype=torch_to_mg_dtype(x_dt),
+                            inputs=[x_arg.name, None, w_arg.name], outputs=[fx_node.name],
+                            u=[leading_m_from_dims(x_sh), int(x_sh[-1]), 0, 0, 0, 0, 0, 0],
+                            f=[eps, 0.0, 0.0, 0.0], region_id=cur_region, branch_id=cur_branch,
+                            attrs={"fx_node": fx_node.name, "torch_dtype": x_dt, "device": x_dev, "shape": x_sh},
+                        ))
+                        matched = True
 
         # 3. Bias-free functional linear or mm/matmul(x, transpose_2d(w))
         elif is_exact_target(fx_node, FUNCTIONAL_LINEAR_TARGETS | FUNCTIONAL_MM_TARGETS):
-            x_arg = fx_node.args[0] if len(fx_node.args) >= 1 else None
+            x_raw = fx_node.args[0] if len(fx_node.args) >= 1 else None
             w_raw = fx_node.args[1] if len(fx_node.args) >= 2 else None
             has_bias = (len(fx_node.args) >= 3 and fx_node.args[2] is not None) or (fx_node.kwargs.get("bias") is not None)
             w_arg_lin: fx.Node | None = None
             via_mm_t = False
-            if not has_bias and isinstance(x_arg, fx.Node) and isinstance(w_raw, fx.Node):
+            if not has_bias and isinstance(x_raw, fx.Node) and isinstance(w_raw, fx.Node):
                 if is_exact_target(fx_node, FUNCTIONAL_LINEAR_TARGETS):
                     w_arg_lin = w_raw
                 else:
                     w_arg_lin = extract_2d_transpose_source(w_raw)
                     via_mm_t = w_arg_lin is not None
-            if w_arg_lin is not None and isinstance(x_arg, fx.Node):
-                x_sh, x_dt, x_dev, _ = node_meta_info_sym(x_arg)
+            if w_arg_lin is not None and isinstance(x_raw, fx.Node):
+                x_sh, x_dt, x_dev, _ = node_meta_info_sym(x_raw)
                 w_sh, w_dt, w_dev = node_meta_info(w_arg_lin)
                 if (
                     x_sh is not None and w_sh is not None and len(x_sh) >= 1 and x_sh[-1] is not None
@@ -938,7 +969,7 @@ def lift_fx_to_mesh_ir(
                 ):
                     nodes.append(IRNode(
                         kind=MG_OP_LINEAR, mg_dtype=torch_to_mg_dtype(x_dt),
-                        inputs=[x_arg.name, w_arg_lin.name], outputs=[fx_node.name],
+                        inputs=[x_raw.name, w_arg_lin.name], outputs=[fx_node.name],
                         u=[leading_m_from_dims(x_sh), w_sh[0], w_sh[1], int(StorageCodec.BF16), int(ExecCodomain.AUTO), 0, 0, 0],
                         region_id=cur_region, branch_id=cur_branch,
                         attrs={"fx_node": fx_node.name, "torch_dtype": x_dt, "weight_dtype": w_dt, "device": x_dev, "via_mm_t": via_mm_t},
@@ -958,7 +989,7 @@ def lift_fx_to_mesh_ir(
 
         # 5. Attention & RoPE canonical ops
         elif is_op(fx_node, "mesh::head_norm_rope_kv", "mesh::kv_sdpa_decode"):
-            inps = []
+            inps: list[str] = []
             collect_fx_node_inputs(fx_node.args, inps)
             op_k = MG_OP_HEAD_NORM_ROPE if is_op(fx_node, "mesh::head_norm_rope_kv") else MG_OP_KV_SDPA_DECODE
             nodes.append(IRNode(
@@ -1460,8 +1491,8 @@ def lift_ir_node_to_tile_program(
 
     kind = int(getattr(node, "kind", -1))
     mg_dt = int(getattr(node, "mg_dtype", MG_DTYPE_BF16))
-    inps = getattr(node, "inputs", ()) or ()
-    outs = getattr(node, "outputs", ()) or ()
+    inps: tuple[Any, ...] = tuple(getattr(node, "inputs", None) or ())
+    outs: tuple[Any, ...] = tuple(getattr(node, "outputs", None) or ())
     in0 = inps[0] if len(inps) > 0 else None
     in1 = inps[1] if len(inps) > 1 else None
     in2 = inps[2] if len(inps) > 2 else None

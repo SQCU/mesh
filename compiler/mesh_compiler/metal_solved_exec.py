@@ -1,0 +1,1736 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Native Apple Silicon Metal 4 Thin ``SolvedTileGraph`` Executor.
+
+Zero-heuristic Apple Silicon mirror of ``CompiledSM120MeshGraph``:
+  1. Accepts a ``SolvedTileGraph`` (or compiles a ``MeshIRGraph`` via
+     ``lift_mesh_ir_to_tile_graph`` + ``compile_to_solved_tile_graph``).
+  2. Lowers every op strictly through ``solver_dispatch.lower_solved_tile_graph``
+     (zero direct emitter bypasses, zero imperative ``MG_OP_*`` heuristics).
+  3. Loads every emitted ``MTLB`` metallib directly from memory via ``ctypes`` +
+     ``libobjc.A.dylib`` + ``Metal.framework`` + ``dispatch_data_create``.
+  4. Binds ONE shared arena ``MetalBuffer`` (``self.arena_bytes == solved.total_arena_bytes``)
+     or ZERO private arena (``self.arena_bytes == 0``) when bound to a cooperative
+     ``CooperativePageTablePlan`` + ``shared_page_table_buf``.
+  5. Encodes ALL compute ops (and any non-in-place persistent-state writeback blits)
+     into ONE ``MTLCommandBuffer`` per step.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import contextmanager
+import ctypes
+from dataclasses import dataclass
+import math
+from typing import Any, Iterator
+
+import torch
+
+from .graph_lowering_dp import (
+    STD_BF16_STATE,
+    STD_F32_STATE,
+    EdgeReprState,
+    SolvedTileEdge,
+    SolvedTileGraph,
+    SolvedTileOp,
+    compile_to_solved_tile_graph,
+)
+from .hardware_model import M5_MAX_NODE, NodeArch
+from .solver_dispatch import (
+    LoweredDispatchArtifact,
+    LoweredSolvedGraph,
+    _resolve_op_tile_program,
+    lower_solved_tile_graph,
+)
+from .tile_monoid_ir import LoweringISA, TileMonoidProgram
+from .wave_arena_ir import CooperativePageTablePlan, PersistentStatePort
+
+# ============================================================================
+# 1. Minimal Native Metal 4 ctypes + libobjc.A.dylib Runtime
+# ============================================================================
+
+_MTL_RESOURCE_STORAGE_MODE_SHARED = 0
+_MTL_CMD_BUF_STATUS_COMPLETED = 4
+_MTL_CMD_BUF_STATUS_ERROR = 5
+_ARENA_ALIGN_BYTES = 256
+
+
+class MTLSize(ctypes.Structure):
+    """Metal ``MTLSize`` 3D grid / threadgroup extent passed by value on arm64."""
+
+    _fields_ = (
+        ("width", ctypes.c_uint64),
+        ("height", ctypes.c_uint64),
+        ("depth", ctypes.c_uint64),
+    )
+
+
+class _ObjCRuntime:
+    """Typed ``ctypes`` bindings to macOS ``libobjc``, ``libSystem``, and ``Metal``."""
+
+    _instance: _ObjCRuntime | None = None
+
+    def __init__(self) -> None:
+        self._objc = ctypes.CDLL("/usr/lib/libobjc.A.dylib")
+        self._sys = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        self._metal = ctypes.CDLL("/System/Library/Frameworks/Metal.framework/Metal")
+        self._foundation = ctypes.CDLL(
+            "/System/Library/Frameworks/Foundation.framework/Foundation"
+        )
+
+        self._objc_getClass = self._objc.objc_getClass
+        self._objc_getClass.argtypes = [ctypes.c_char_p]
+        self._objc_getClass.restype = ctypes.c_void_p
+
+        self._sel_registerName = self._objc.sel_registerName
+        self._sel_registerName.argtypes = [ctypes.c_char_p]
+        self._sel_registerName.restype = ctypes.c_void_p
+
+        self._pool_push = self._objc.objc_autoreleasePoolPush
+        self._pool_push.argtypes = []
+        self._pool_push.restype = ctypes.c_void_p
+
+        self._pool_pop = self._objc.objc_autoreleasePoolPop
+        self._pool_pop.argtypes = [ctypes.c_void_p]
+        self._pool_pop.restype = None
+
+        self._dispatch_data_create = self._sys.dispatch_data_create
+        self._dispatch_data_create.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+        ]
+        self._dispatch_data_create.restype = ctypes.c_void_p
+
+        self._dispatch_release = self._sys.dispatch_release
+        self._dispatch_release.argtypes = [ctypes.c_void_p]
+        self._dispatch_release.restype = None
+
+        self._mtl_create_default_device = self._metal.MTLCreateSystemDefaultDevice
+        self._mtl_create_default_device.argtypes = []
+        self._mtl_create_default_device.restype = ctypes.c_void_p
+
+        msg_addr = ctypes.cast(self._objc.objc_msgSend, ctypes.c_void_p).value
+        if not msg_addr:
+            raise RuntimeError("Failed to resolve objc_msgSend symbol")
+        self._msg_addr: int = int(msg_addr)
+
+        # Typed objc_msgSend entry points (strict ARM64 ABI safety).
+        self.msg_void = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p)(
+            self._msg_addr
+        )
+        self.msg_ptr = ctypes.CFUNCTYPE(
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p
+        )(self._msg_addr)
+        self.msg_u64 = ctypes.CFUNCTYPE(
+            ctypes.c_uint64, ctypes.c_void_p, ctypes.c_void_p
+        )(self._msg_addr)
+        self.msg_cstr = ctypes.CFUNCTYPE(
+            ctypes.c_char_p, ctypes.c_void_p, ctypes.c_void_p
+        )(self._msg_addr)
+        self.msg_ptr_cstr = ctypes.CFUNCTYPE(
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_char_p
+        )(self._msg_addr)
+        self.msg_ptr_u64_u64 = ctypes.CFUNCTYPE(
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint64,
+            ctypes.c_uint64,
+        )(self._msg_addr)
+        self.msg_ptr_ptr = ctypes.CFUNCTYPE(
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p
+        )(self._msg_addr)
+        self.msg_ptr_ptr_outptr = ctypes.CFUNCTYPE(
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_void_p),
+        )(self._msg_addr)
+        self.msg_void_ptr = ctypes.CFUNCTYPE(
+            None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p
+        )(self._msg_addr)
+        self.msg_void_ptr_u64_u64 = ctypes.CFUNCTYPE(
+            None,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint64,
+            ctypes.c_uint64,
+        )(self._msg_addr)
+        self.msg_void_size_size = ctypes.CFUNCTYPE(
+            None, ctypes.c_void_p, ctypes.c_void_p, MTLSize, MTLSize
+        )(self._msg_addr)
+        self.msg_void_blit_copy = ctypes.CFUNCTYPE(
+            None,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint64,
+            ctypes.c_void_p,
+            ctypes.c_uint64,
+            ctypes.c_uint64,
+        )(self._msg_addr)
+
+        self._sels: dict[bytes, int] = {}
+        self.cls_nsstring: int = int(self._objc_getClass(b"NSString") or 0)
+
+    @classmethod
+    def get(cls) -> _ObjCRuntime:
+        if cls._instance is None:
+            cls._instance = cls()
+        return cls._instance
+
+    def sel(self, name: bytes) -> int:
+        cached = self._sels.get(name)
+        if cached is not None:
+            return cached
+        raw = int(self._sel_registerName(name) or 0)
+        self._sels[name] = raw
+        return raw
+
+    def release(self, handle: int) -> None:
+        if handle:
+            self.msg_void(handle, self.sel(b"release"))
+
+    def make_nsstring(self, text: str) -> int:
+        alloc_obj = int(self.msg_ptr(self.cls_nsstring, self.sel(b"alloc")) or 0)
+        return int(
+            self.msg_ptr_cstr(
+                alloc_obj, self.sel(b"initWithUTF8String:"), text.encode("utf-8")
+            )
+            or 0
+        )
+
+    def nsstring_to_str(self, ns_ptr: int) -> str:
+        if not ns_ptr:
+            return ""
+        raw = self.msg_cstr(ns_ptr, self.sel(b"UTF8String"))
+        return raw.decode("utf-8", errors="replace") if raw else ""
+
+    def nserror_to_str(self, err_ptr: int) -> str:
+        if not err_ptr:
+            return "unknown Metal error"
+        desc = int(self.msg_ptr(err_ptr, self.sel(b"localizedDescription")) or 0)
+        return self.nsstring_to_str(desc) or "unknown Metal error"
+
+    @contextmanager
+    def autorelease_pool(self) -> Iterator[None]:
+        pool = int(self._pool_push() or 0)
+        try:
+            yield
+        finally:
+            if pool:
+                self._pool_pop(pool)
+
+    def create_dispatch_data(self, data: bytes) -> int:
+        buf = ctypes.create_string_buffer(data, len(data))
+        return int(
+            self._dispatch_data_create(
+                ctypes.cast(buf, ctypes.c_void_p), len(data), None, None
+            )
+            or 0
+        )
+
+    def release_dispatch_data(self, handle: int) -> None:
+        if handle:
+            self._dispatch_release(handle)
+
+    def create_default_device(self) -> int:
+        return int(self._mtl_create_default_device() or 0)
+
+
+@contextmanager
+def _fe_ctx(reason: str) -> Iterator[None]:
+    from .eager_guard import allow_compiler_frontend
+
+    with allow_compiler_frontend(reason):
+        yield
+
+
+class MetalBuffer:
+    """Unified-memory ``MTLResourceStorageModeShared`` wrapper over ``id<MTLBuffer>``."""
+
+    def __init__(self, handle: int, nbytes: int, ptr: int) -> None:
+        self._rt = _ObjCRuntime.get()
+        self._handle: int = int(handle)
+        self.nbytes: int = int(nbytes)
+        self.ptr: int = int(ptr)
+
+    @property
+    def handle(self) -> int:
+        if not self._handle:
+            raise RuntimeError("MetalBuffer has been closed")
+        return self._handle
+
+    def copy_from_bytes(self, data: bytes | bytearray | memoryview, offset: int = 0) -> None:
+        raw = bytes(data) if not isinstance(data, bytes) else data
+        end = int(offset) + len(raw)
+        if offset < 0 or end > self.nbytes:
+            raise ValueError(
+                f"copy_from_bytes range [{offset}, {end}) exceeds buffer nbytes={self.nbytes}"
+            )
+        if raw:
+            ctypes.memmove(self.ptr + int(offset), raw, len(raw))
+
+    def copy_from_tensor(self, tensor: torch.Tensor, offset: int = 0) -> None:
+        if tensor.device.type != "cpu":
+            raise RuntimeError(
+                f"MetalBuffer expects CPU unified-memory tensors; got {tensor.device}"
+            )
+        src = tensor if tensor.is_contiguous() else tensor.contiguous()
+        nbytes = int(src.numel() * src.element_size())
+        end = int(offset) + nbytes
+        if offset < 0 or end > self.nbytes:
+            raise ValueError(
+                f"copy_from_tensor range [{offset}, {end}) exceeds buffer nbytes={self.nbytes}"
+            )
+        if nbytes > 0:
+            ctypes.memmove(self.ptr + int(offset), int(src.data_ptr()), nbytes)
+
+    def to_bytes(self, offset: int = 0, nbytes: int | None = None) -> bytes:
+        count = (self.nbytes - int(offset)) if nbytes is None else int(nbytes)
+        if offset < 0 or count < 0 or int(offset) + count > self.nbytes:
+            raise ValueError(
+                f"to_bytes range [{offset}, {int(offset) + count}) exceeds nbytes={self.nbytes}"
+            )
+        return ctypes.string_at(self.ptr + int(offset), count) if count > 0 else b""
+
+    def as_tensor(
+        self,
+        shape: Sequence[int],
+        dtype: torch.dtype,
+        offset: int = 0,
+    ) -> torch.Tensor:
+        """Zero-copy ``torch.Tensor`` view directly over this unified-memory ``MTLBuffer``."""
+        sh = tuple(int(d) for d in shape)
+        elem_bytes = _torch_dtype_nbytes(dtype)
+        numel = math.prod(sh) if sh else 1
+        byte_len = numel * elem_bytes
+        if offset < 0 or int(offset) + byte_len > self.nbytes:
+            raise ValueError(
+                f"as_tensor range [{offset}, {int(offset) + byte_len}) exceeds nbytes={self.nbytes}"
+            )
+        arr_ty = ctypes.c_ubyte * max(1, byte_len)
+        mem = memoryview(arr_ty.from_address(self.ptr + int(offset)))
+        with _fe_ctx("metal_buffer_as_tensor"):
+            raw = torch.frombuffer(mem, dtype=torch.uint8)[:byte_len]
+            viewed = raw.view(dtype)
+            return viewed.view(sh) if sh else viewed.reshape(())
+
+    def close(self) -> None:
+        if self._handle:
+            self._rt.release(self._handle)
+            self._handle = 0
+            self.ptr = 0
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+class MetalPipeline:
+    """Compiled Metal compute pipeline wrapper over ``id<MTLComputePipelineState>``."""
+
+    def __init__(
+        self,
+        handle: int,
+        kernel_name: str,
+        max_threads_per_tg: int,
+        simd_width: int,
+    ) -> None:
+        self._rt = _ObjCRuntime.get()
+        self._handle: int = int(handle)
+        self.kernel_name: str = kernel_name
+        self.max_threads_per_tg: int = int(max_threads_per_tg)
+        self.simd_width: int = int(simd_width)
+
+    @property
+    def handle(self) -> int:
+        if not self._handle:
+            raise RuntimeError(f"MetalPipeline {self.kernel_name!r} has been closed")
+        return self._handle
+
+    def close(self) -> None:
+        if self._handle:
+            self._rt.release(self._handle)
+            self._handle = 0
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+class MetalCommandEncoder:
+    """Single-``MTLCommandBuffer`` compute + optional blit encoder."""
+
+    def __init__(self, device: MetalDevice) -> None:
+        self._rt = _ObjCRuntime.get()
+        self._device = device
+        self._pool = int(self._rt._pool_push() or 0)
+        self._cmd_buf = int(
+            self._rt.msg_ptr(device.queue_handle, self._rt.sel(b"commandBuffer")) or 0
+        )
+        if not self._cmd_buf:
+            self._pop_pool()
+            raise RuntimeError("Failed to allocate MTLCommandBuffer")
+        self._compute_enc = int(
+            self._rt.msg_ptr(self._cmd_buf, self._rt.sel(b"computeCommandEncoder")) or 0
+        )
+        if not self._compute_enc:
+            self._pop_pool()
+            raise RuntimeError("Failed to allocate MTLComputeCommandEncoder")
+        self._blit_enc: int = 0
+        self._committed: bool = False
+
+    def _pop_pool(self) -> None:
+        if self._pool:
+            self._rt._pool_pop(self._pool)
+            self._pool = 0
+
+    def _ensure_compute(self) -> int:
+        if self._committed:
+            raise RuntimeError("MetalCommandEncoder already committed")
+        if self._blit_enc:
+            self._rt.msg_void(self._blit_enc, self._rt.sel(b"endEncoding"))
+            self._blit_enc = 0
+        if not self._compute_enc:
+            self._compute_enc = int(
+                self._rt.msg_ptr(self._cmd_buf, self._rt.sel(b"computeCommandEncoder"))
+                or 0
+            )
+            if not self._compute_enc:
+                raise RuntimeError("Failed to re-open MTLComputeCommandEncoder")
+        return self._compute_enc
+
+    def _ensure_blit(self) -> int:
+        if self._committed:
+            raise RuntimeError("MetalCommandEncoder already committed")
+        if self._compute_enc:
+            self._rt.msg_void(self._compute_enc, self._rt.sel(b"endEncoding"))
+            self._compute_enc = 0
+        if not self._blit_enc:
+            self._blit_enc = int(
+                self._rt.msg_ptr(self._cmd_buf, self._rt.sel(b"blitCommandEncoder"))
+                or 0
+            )
+            if not self._blit_enc:
+                raise RuntimeError("Failed to open MTLBlitCommandEncoder")
+        return self._blit_enc
+
+    def set_pipeline(self, pipeline: MetalPipeline) -> None:
+        enc = self._ensure_compute()
+        self._rt.msg_void_ptr(
+            enc, self._rt.sel(b"setComputePipelineState:"), pipeline.handle
+        )
+
+    def set_buffer(self, buf: MetalBuffer, offset: int, index: int) -> None:
+        enc = self._ensure_compute()
+        self._rt.msg_void_ptr_u64_u64(
+            enc,
+            self._rt.sel(b"setBuffer:offset:atIndex:"),
+            buf.handle,
+            int(offset),
+            int(index),
+        )
+
+    def set_bytes(self, data: bytes, index: int) -> None:
+        enc = self._ensure_compute()
+        raw = ctypes.create_string_buffer(data, len(data))
+        self._rt.msg_void_ptr_u64_u64(
+            enc,
+            self._rt.sel(b"setBytes:length:atIndex:"),
+            ctypes.cast(raw, ctypes.c_void_p),
+            len(data),
+            int(index),
+        )
+
+    def dispatch(
+        self,
+        grid: tuple[int, int, int],
+        threadgroup: tuple[int, int, int],
+    ) -> None:
+        enc = self._ensure_compute()
+        g_sz = MTLSize(max(1, int(grid[0])), max(1, int(grid[1])), max(1, int(grid[2])))
+        t_sz = MTLSize(
+            max(1, int(threadgroup[0])),
+            max(1, int(threadgroup[1])),
+            max(1, int(threadgroup[2])),
+        )
+        self._rt.msg_void_size_size(
+            enc,
+            self._rt.sel(b"dispatchThreadgroups:threadsPerThreadgroup:"),
+            g_sz,
+            t_sz,
+        )
+
+    def blit_copy(
+        self,
+        src: MetalBuffer,
+        src_offset: int,
+        dst: MetalBuffer,
+        dst_offset: int,
+        size: int,
+    ) -> None:
+        if size <= 0:
+            return
+        enc = self._ensure_blit()
+        self._rt.msg_void_blit_copy(
+            enc,
+            self._rt.sel(b"copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:"),
+            src.handle,
+            int(src_offset),
+            dst.handle,
+            int(dst_offset),
+            int(size),
+        )
+
+    def commit_and_wait(self) -> None:
+        if self._committed:
+            return
+        try:
+            if self._compute_enc:
+                self._rt.msg_void(self._compute_enc, self._rt.sel(b"endEncoding"))
+                self._compute_enc = 0
+            if self._blit_enc:
+                self._rt.msg_void(self._blit_enc, self._rt.sel(b"endEncoding"))
+                self._blit_enc = 0
+            self._rt.msg_void(self._cmd_buf, self._rt.sel(b"commit"))
+            self._rt.msg_void(self._cmd_buf, self._rt.sel(b"waitUntilCompleted"))
+            status = int(self._rt.msg_u64(self._cmd_buf, self._rt.sel(b"status")))
+            if status == _MTL_CMD_BUF_STATUS_ERROR or status != _MTL_CMD_BUF_STATUS_COMPLETED:
+                err_ptr = int(
+                    self._rt.msg_ptr(self._cmd_buf, self._rt.sel(b"error")) or 0
+                )
+                msg = self._rt.nserror_to_str(err_ptr)
+                raise RuntimeError(
+                    f"Metal command buffer failed (status={status}): {msg}"
+                )
+        finally:
+            self._committed = True
+            self._pop_pool()
+
+
+class MetalDevice:
+    """Apple Silicon Metal device + serial ``MTLCommandQueue`` wrapper."""
+
+    _default: MetalDevice | None = None
+
+    def __init__(self) -> None:
+        self._rt = _ObjCRuntime.get()
+        self._device_handle: int = self._rt.create_default_device()
+        if not self._device_handle:
+            raise RuntimeError("MTLCreateSystemDefaultDevice() returned NULL")
+        self._queue_handle: int = int(
+            self._rt.msg_ptr(self._device_handle, self._rt.sel(b"newCommandQueue")) or 0
+        )
+        if not self._queue_handle:
+            self._rt.release(self._device_handle)
+            self._device_handle = 0
+            raise RuntimeError("Failed to create MTLCommandQueue")
+        with self._rt.autorelease_pool():
+            name_ns = int(
+                self._rt.msg_ptr(self._device_handle, self._rt.sel(b"name")) or 0
+            )
+            self.name: str = self._rt.nsstring_to_str(name_ns)
+
+    @classmethod
+    def system_default(cls) -> MetalDevice:
+        if cls._default is None or not cls._default._device_handle:
+            cls._default = cls()
+        return cls._default
+
+    @property
+    def device_handle(self) -> int:
+        if not self._device_handle:
+            raise RuntimeError("MetalDevice has been closed")
+        return self._device_handle
+
+    @property
+    def queue_handle(self) -> int:
+        if not self._queue_handle:
+            raise RuntimeError("MetalDevice queue has been closed")
+        return self._queue_handle
+
+    def alloc_buffer(self, nbytes: int) -> MetalBuffer:
+        req = max(16, int(nbytes))
+        handle = int(
+            self._rt.msg_ptr_u64_u64(
+                self.device_handle,
+                self._rt.sel(b"newBufferWithLength:options:"),
+                req,
+                _MTL_RESOURCE_STORAGE_MODE_SHARED,
+            )
+            or 0
+        )
+        if not handle:
+            raise RuntimeError(f"newBufferWithLength:{req} failed")
+        ptr = int(self._rt.msg_ptr(handle, self._rt.sel(b"contents")) or 0)
+        if not ptr:
+            self._rt.release(handle)
+            raise RuntimeError("MTLBuffer contents returned NULL")
+        ctypes.memset(ptr, 0, req)
+        return MetalBuffer(handle, req, ptr)
+
+    def compile_metallib_pipelines(
+        self,
+        metallib_bytes: bytes,
+        kernel_names: Sequence[str],
+    ) -> dict[str, MetalPipeline]:
+        """Load in-memory ``MTLB`` bytes and build ``MTLComputePipelineState``s."""
+        if not metallib_bytes:
+            raise ValueError("Empty metallib_bytes")
+        with self._rt.autorelease_pool():
+            ddata = self._rt.create_dispatch_data(metallib_bytes)
+            if not ddata:
+                raise RuntimeError("dispatch_data_create failed for metallib")
+            err_ptr = ctypes.c_void_p(0)
+            try:
+                lib_handle = int(
+                    self._rt.msg_ptr_ptr_outptr(
+                        self.device_handle,
+                        self._rt.sel(b"newLibraryWithData:error:"),
+                        ddata,
+                        ctypes.byref(err_ptr),
+                    )
+                    or 0
+                )
+            finally:
+                self._rt.release_dispatch_data(ddata)
+            if not lib_handle:
+                msg = self._rt.nserror_to_str(int(err_ptr.value or 0))
+                raise RuntimeError(f"newLibraryWithData:error: failed: {msg}")
+
+            pipelines: dict[str, MetalPipeline] = {}
+            try:
+                for kname in kernel_names:
+                    ns_name = self._rt.make_nsstring(kname)
+                    try:
+                        fn_handle = int(
+                            self._rt.msg_ptr_ptr(
+                                lib_handle,
+                                self._rt.sel(b"newFunctionWithName:"),
+                                ns_name,
+                            )
+                            or 0
+                        )
+                    finally:
+                        self._rt.release(ns_name)
+                    if not fn_handle:
+                        raise RuntimeError(
+                            f"Kernel {kname!r} not found in loaded metallib"
+                        )
+                    p_err = ctypes.c_void_p(0)
+                    try:
+                        pso = int(
+                            self._rt.msg_ptr_ptr_outptr(
+                                self.device_handle,
+                                self._rt.sel(
+                                    b"newComputePipelineStateWithFunction:error:"
+                                ),
+                                fn_handle,
+                                ctypes.byref(p_err),
+                            )
+                            or 0
+                        )
+                    finally:
+                        self._rt.release(fn_handle)
+                    if not pso:
+                        msg = self._rt.nserror_to_str(int(p_err.value or 0))
+                        raise RuntimeError(
+                            f"newComputePipelineStateWithFunction failed for {kname!r}: {msg}"
+                        )
+                    max_tg = int(
+                        self._rt.msg_u64(
+                            pso, self._rt.sel(b"maxTotalThreadsPerThreadgroup")
+                        )
+                    )
+                    simd_w = int(
+                        self._rt.msg_u64(pso, self._rt.sel(b"threadExecutionWidth"))
+                    )
+                    pipelines[kname] = MetalPipeline(pso, kname, max_tg, simd_w)
+            except Exception:
+                for p in pipelines.values():
+                    p.close()
+                raise
+            finally:
+                self._rt.release(lib_handle)
+            return pipelines
+
+    def new_command_encoder(self) -> MetalCommandEncoder:
+        return MetalCommandEncoder(self)
+
+    def close(self) -> None:
+        if self._queue_handle:
+            self._rt.release(self._queue_handle)
+            self._queue_handle = 0
+        if self._device_handle:
+            self._rt.release(self._device_handle)
+            self._device_handle = 0
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+# ============================================================================
+# 2. Dtype & Buffer-Binding Helpers
+# ============================================================================
+
+_CODOMAIN_TO_TORCH: dict[str, torch.dtype] = {
+    "f32": torch.float32,
+    "fp32": torch.float32,
+    "i32": torch.int32,
+    "u32": torch.int32,
+    "i64": torch.int64,
+    "bf16": torch.bfloat16,
+    "f16": torch.float16,
+    "fp16": torch.float16,
+    "mpp_f16": torch.float16,
+    "i8": torch.int8,
+    "int8": torch.int8,
+    "mpp_i8": torch.int8,
+    "had_int8": torch.int8,
+    "fp8": torch.uint8,
+    "fp8_e4m3": torch.uint8,
+    "mxfp8": torch.uint8,
+    "had_fp8": torch.uint8,
+    "i4": torch.uint8,
+    "int4": torch.uint8,
+    "had_int4": torch.uint8,
+    "fp4": torch.uint8,
+    "nvfp4": torch.uint8,
+    "nvfp4_e2m1": torch.uint8,
+}
+
+_TORCH_DTYPE_BYTES: dict[torch.dtype, int] = {
+    torch.float32: 4,
+    torch.float16: 2,
+    torch.bfloat16: 2,
+    torch.int64: 8,
+    torch.int32: 4,
+    torch.int16: 2,
+    torch.int8: 1,
+    torch.uint8: 1,
+    torch.bool: 1,
+}
+
+
+def _torch_dtype_nbytes(dtype: torch.dtype) -> int:
+    sz = _TORCH_DTYPE_BYTES.get(dtype)
+    if sz is not None:
+        return sz
+    with _fe_ctx("metal_dtype_size"):
+        return int(torch.empty((), dtype=dtype).element_size())
+
+
+def _edge_torch_dtype(state: EdgeReprState) -> torch.dtype:
+    key = str(state.exec_codomain).strip().lower()
+    if key in _CODOMAIN_TO_TORCH:
+        return _CODOMAIN_TO_TORCH[key]
+    ckey = str(state.codec_label).strip().lower()
+    return _CODOMAIN_TO_TORCH.get(ckey, torch.bfloat16)
+
+
+def _ceil_div(a: int, b: int) -> int:
+    return max(1, (int(a) + max(1, int(b)) - 1) // max(1, int(b)))
+
+
+def _contract_tg(
+    art: LoweredDispatchArtifact,
+    idx: int = 0,
+    default: tuple[int, int, int] = (128, 1, 1),
+) -> tuple[int, int, int]:
+    if idx < len(art.launch_contracts):
+        bd = art.launch_contracts[idx].required_block_dim
+        if bd is not None:
+            return (int(bd[0]), int(bd[1]), int(bd[2]))
+    return default
+
+
+@dataclass(frozen=True)
+class _BufBinding:
+    buf: MetalBuffer
+    offset: int
+    nbytes: int
+
+
+@dataclass(frozen=True)
+class _MetalKernelDispatch:
+    op_id: str
+    isa: LoweringISA
+    pipeline: MetalPipeline
+    grid: tuple[int, int, int]
+    threadgroup: tuple[int, int, int]
+    buffer_bindings: tuple[tuple[int, MetalBuffer, int], ...]
+    const_bindings: tuple[tuple[int, bytes], ...] = ()
+
+
+@dataclass(frozen=True)
+class _BlitWriteback:
+    src_buf: MetalBuffer
+    src_offset: int
+    dst_buf: MetalBuffer
+    dst_offset: int
+    size: int
+
+
+@dataclass(frozen=True)
+class _OutputSpec:
+    name: str
+    binding: _BufBinding
+    shape: tuple[int, ...]
+    dtype: torch.dtype
+
+
+# ============================================================================
+# 3. Thin Per-ISA Metal Dispatch Builders (Total Table over Apple LoweringISAs)
+# ============================================================================
+
+
+def _schema_buf_entries(
+    arg_schema: Sequence[tuple[str, str, str]],
+) -> list[tuple[int, str, str, str]]:
+    """Return ``[(metal_buffer_index, kind, air_ty, arg_name), ...]``."""
+    out: list[tuple[int, str, str, str]] = []
+    buf_idx = 0
+    for ak, aty, anm in arg_schema:
+        if ak in ("buf_r", "buf_w", "buf_rw", "const_f32"):
+            out.append((buf_idx, ak, aty, anm))
+            buf_idx += 1
+    return out
+
+
+class _DispatchContext:
+    """State handed to per-ISA dispatch builders during graph compilation."""
+
+    def __init__(
+        self,
+        solved: SolvedTileGraph,
+        device: MetalDevice,
+        edge_bindings: dict[str, _BufBinding],
+        scratch_bindings: dict[str, _BufBinding],
+        owned_extra_bufs: list[MetalBuffer],
+    ) -> None:
+        self.solved = solved
+        self.device = device
+        self.edge_bindings = edge_bindings
+        self.scratch_bindings = scratch_bindings
+        self.owned_extra_bufs = owned_extra_bufs
+        self.seam_source_by_edge: dict[str, str] = {}
+        for op in solved.ops:
+            if op.is_inserted_seam and op.in_edges and op.out_edges:
+                self.seam_source_by_edge[op.out_edges[0]] = op.in_edges[0]
+
+    def edge_binding(self, name: str) -> _BufBinding:
+        if name not in self.edge_bindings:
+            raise KeyError(f"Unbound SolvedTileGraph edge {name!r}")
+        return self.edge_bindings[name]
+
+    def edge_binding_for_air_ty(self, name: str, air_ty: str) -> _BufBinding:
+        """Resolve edge binding, unwinding a seam if kernel ABI requires the source dtype."""
+        edge = self.solved.edges.get(name)
+        if (
+            air_ty == "float"
+            and edge is not None
+            and str(edge.state.exec_codomain).lower() not in ("f32", "fp32")
+            and name in self.seam_source_by_edge
+        ):
+            src_name = self.seam_source_by_edge[name]
+            src_edge = self.solved.edges.get(src_name)
+            if src_edge is not None and str(src_edge.state.exec_codomain).lower() in (
+                "f32",
+                "fp32",
+            ):
+                return self.edge_binding(src_name)
+        return self.edge_binding(name)
+
+    def scratch_binding(self, op: SolvedTileOp, purpose: str, nbytes: int) -> _BufBinding:
+        req = max(_ARENA_ALIGN_BYTES, int(nbytes))
+        spec_by_id = {sp.scratch_id: sp for sp in self.solved.scratch_specs}
+        for sid in op.scratch_ids:
+            spec = spec_by_id.get(sid)
+            if (spec is not None and spec.purpose == purpose) or sid.endswith(
+                f"_{purpose}"
+            ):
+                bound = self.scratch_bindings.get(sid)
+                if bound is not None and bound.nbytes >= nbytes:
+                    return bound
+        extra = self.device.alloc_buffer(req)
+        self.owned_extra_bufs.append(extra)
+        return _BufBinding(extra, 0, req)
+
+    def alloc_extra(self, nbytes: int) -> _BufBinding:
+        req = max(_ARENA_ALIGN_BYTES, int(nbytes))
+        buf = self.device.alloc_buffer(req)
+        self.owned_extra_bufs.append(buf)
+        return _BufBinding(buf, 0, req)
+
+    def bind_from_arg_schema(
+        self,
+        op: SolvedTileOp,
+        arg_schema: Sequence[tuple[str, str, str]],
+        *,
+        named_overrides: Mapping[str, _BufBinding] | None = None,
+    ) -> tuple[tuple[int, MetalBuffer, int], ...]:
+        overrides = named_overrides or {}
+        in_cursor = 0
+        out_cursor = 0
+        bound: list[tuple[int, MetalBuffer, int]] = []
+        for idx, ak, aty, anm in _schema_buf_entries(arg_schema):
+            if ak == "const_f32":
+                continue
+            if anm in overrides:
+                b = overrides[anm]
+            elif ak == "buf_r":
+                if in_cursor >= len(op.in_edges):
+                    raise ValueError(
+                        f"Op {op.op_id!r} arg {anm!r} needs input #{in_cursor}, "
+                        f"but only {len(op.in_edges)} in_edges exist"
+                    )
+                b = self.edge_binding_for_air_ty(op.in_edges[in_cursor], aty)
+                in_cursor += 1
+            else:
+                if out_cursor < len(op.out_edges):
+                    b = self.edge_binding(op.out_edges[out_cursor])
+                    out_cursor += 1
+                else:
+                    # Auxiliary output (e.g., scale/mean/var) not materialized as graph output.
+                    out_elems = (
+                        self.solved.edges[op.out_edges[0]].num_elems
+                        if op.out_edges and op.out_edges[0] in self.solved.edges
+                        else 256
+                    )
+                    b = self.alloc_extra(max(_ARENA_ALIGN_BYTES, out_elems * 4))
+            bound.append((idx, b.buf, b.offset))
+        return tuple(bound)
+
+
+DispatchBuilderFn = Callable[
+    [SolvedTileOp, LoweredDispatchArtifact, TileMonoidProgram, dict[str, MetalPipeline], _DispatchContext],
+    list[_MetalKernelDispatch],
+]
+
+
+def _build_nax_fullk_dispatches(
+    op: SolvedTileOp,
+    art: LoweredDispatchArtifact,
+    prog: TileMonoidProgram,
+    pipelines: dict[str, MetalPipeline],
+    ctx: _DispatchContext,
+) -> list[_MetalKernelDispatch]:
+    bm = art.plan.bm if art.plan.bm in (32, 64) else 64
+    bn = art.plan.bn if art.plan.bn in (32, 64) else 64
+    grid = (_ceil_div(int(prog.m), bm), _ceil_div(int(prog.n), bn), 1)
+    tg = _contract_tg(art, 0, (128, 1, 1))
+    kname = art.kernel_names[0]
+    bufs: list[tuple[int, MetalBuffer, int]] = []
+    for idx, ename in enumerate(op.in_edges):
+        b = ctx.edge_binding(ename)
+        bufs.append((idx, b.buf, b.offset))
+    out_b = ctx.edge_binding(op.out_edges[0])
+    bufs.append((len(op.in_edges), out_b.buf, out_b.offset))
+    return [
+        _MetalKernelDispatch(
+            op_id=op.op_id,
+            isa=art.isa,
+            pipeline=pipelines[kname],
+            grid=grid,
+            threadgroup=tg,
+            buffer_bindings=tuple(bufs),
+        )
+    ]
+
+
+def _build_nax_ks4_dispatches(
+    op: SolvedTileOp,
+    art: LoweredDispatchArtifact,
+    prog: TileMonoidProgram,
+    pipelines: dict[str, MetalPipeline],
+    ctx: _DispatchContext,
+) -> list[_MetalKernelDispatch]:
+    grid = (_ceil_div(int(prog.m), 32), _ceil_div(int(prog.n), 32), 1)
+    tg = _contract_tg(art, 0, (128, 1, 1))
+    kname = art.kernel_names[0]
+    bufs: list[tuple[int, MetalBuffer, int]] = []
+    for idx, ename in enumerate(op.in_edges):
+        b = ctx.edge_binding(ename)
+        bufs.append((idx, b.buf, b.offset))
+    out_b = ctx.edge_binding(op.out_edges[0])
+    bufs.append((len(op.in_edges), out_b.buf, out_b.offset))
+    return [
+        _MetalKernelDispatch(
+            op_id=op.op_id,
+            isa=art.isa,
+            pipeline=pipelines[kname],
+            grid=grid,
+            threadgroup=tg,
+            buffer_bindings=tuple(bufs),
+        )
+    ]
+
+
+def _build_c2_chunked_dispatches(
+    op: SolvedTileOp,
+    art: LoweredDispatchArtifact,
+    prog: TileMonoidProgram,
+    pipelines: dict[str, MetalPipeline],
+    ctx: _DispatchContext,
+) -> list[_MetalKernelDispatch]:
+    b_dim = max(1, int(prog.batch))
+    d_dim = max(1, int(prog.n))
+    splits = max(2, int(art.plan.split_factor))
+    chunk_bytes = b_dim * splits * d_dim * 4
+    ca_b = ctx.scratch_binding(op, "c2_chunk_a", chunk_bytes)
+    cb_b = ctx.scratch_binding(op, "c2_chunk_b", chunk_bytes)
+    a_b = ctx.edge_binding_for_air_ty(op.in_edges[0], "float")
+    b_b = ctx.edge_binding(op.in_edges[1])
+    y_b = ctx.edge_binding(op.out_edges[0])
+    common_bufs = (
+        (0, a_b.buf, a_b.offset),
+        (1, b_b.buf, b_b.offset),
+        (2, ca_b.buf, ca_b.offset),
+        (3, cb_b.buf, cb_b.offset),
+        (4, y_b.buf, y_b.offset),
+    )
+    grid = (_ceil_div(d_dim, 32), splits, b_dim)
+    tg = (32, 1, 1)
+    return [
+        _MetalKernelDispatch(
+            op_id=f"{op.op_id}__stage{s_idx}",
+            isa=art.isa,
+            pipeline=pipelines[kname],
+            grid=grid,
+            threadgroup=tg,
+            buffer_bindings=common_bufs,
+        )
+        for s_idx, kname in enumerate(art.kernel_names, start=1)
+    ]
+
+
+def _build_simt_dispatches(
+    op: SolvedTileOp,
+    art: LoweredDispatchArtifact,
+    prog: TileMonoidProgram,
+    pipelines: dict[str, MetalPipeline],
+    ctx: _DispatchContext,
+) -> list[_MetalKernelDispatch]:
+    rep = art.air_reports[0]
+    meta = dict(prog.metadata)
+    wg = max(1, int(rep.max_wg_size))
+    kind = prog.kind
+    b_dim = max(1, int(prog.batch))
+    m_dim = max(1, int(prog.m))
+    n_dim = max(1, int(prog.n))
+
+    if kind == "rms_norm":
+        grid = (m_dim, b_dim, 1)
+        tg = (wg, 1, 1)
+    elif kind in ("pointwise", "vector"):
+        numel = max(1, int(meta.get("numel", b_dim * m_dim * n_dim)))
+        grid = (_ceil_div(numel, wg), 1, 1)
+        tg = (wg, 1, 1)
+    elif kind == "rope":
+        head_dim = max(2, int(meta.get("head_dim", n_dim)))
+        half_d = max(1, head_dim // 2)
+        tg_x = min(wg, half_d)
+        grid = (_ceil_div(half_d, tg_x), m_dim, 1)
+        tg = (tg_x, 1, 1)
+    elif kind == "repr_convert":
+        n_blks = _ceil_div(n_dim, 64)
+        grid = (n_blks, m_dim, 1)
+        tg = (wg, 1, 1)
+    elif rep.monoid_kind == "affine_scan":
+        d_step = 64 if (rep.has_fwht64 and not rep.skip_fwht) else 32
+        grid = (_ceil_div(n_dim, d_step), b_dim, 1)
+        tg = (wg, 1, 1)
+    elif rep.monoid_kind in ("online_lse", "welford"):
+        grid = (m_dim, b_dim, 1)
+        tg = (wg, 1, 1)
+    elif rep.monoid_kind == "online_softmax":
+        grid = (m_dim, b_dim, 1)
+        tg = (wg, 1, 1)
+    elif rep.monoid_kind == "sum":
+        n_step = 64 if (rep.has_fwht64 and not rep.skip_fwht) else 32
+        grid = (m_dim, _ceil_div(n_dim, n_step), b_dim)
+        tg = (wg, 1, 1)
+    else:
+        raise ValueError(
+            f"Unsupported APPLE_AIR_SIMT program kind={kind!r}, monoid={rep.monoid_kind!r}"
+        )
+
+    bufs = ctx.bind_from_arg_schema(op, rep.arg_schema)
+    return [
+        _MetalKernelDispatch(
+            op_id=op.op_id,
+            isa=art.isa,
+            pipeline=pipelines[rep.kernel_name],
+            grid=grid,
+            threadgroup=tg,
+            buffer_bindings=bufs,
+        )
+    ]
+
+
+def _build_sg8x8_dispatches(
+    op: SolvedTileOp,
+    art: LoweredDispatchArtifact,
+    prog: TileMonoidProgram,
+    pipelines: dict[str, MetalPipeline],
+    ctx: _DispatchContext,
+) -> list[_MetalKernelDispatch]:
+    rep = art.air_reports[0]
+    b_dim = max(1, int(prog.batch))
+    m_dim = max(1, int(prog.m))
+    n_dim = max(1, int(prog.n))
+    tm = max(8, int(rep.tile_m))
+    tn = max(8, int(rep.tile_n))
+    tg = (max(32, int(rep.max_wg_size)), 1, 1)
+    grid = (
+        (_ceil_div(m_dim, tm), _ceil_div(n_dim, tn), b_dim)
+        if rep.monoid_kind == "sum"
+        else (_ceil_div(m_dim, tm), b_dim, 1)
+    )
+    bufs = ctx.bind_from_arg_schema(op, rep.arg_schema)
+    return [
+        _MetalKernelDispatch(
+            op_id=op.op_id,
+            isa=art.isa,
+            pipeline=pipelines[rep.kernel_name],
+            grid=grid,
+            threadgroup=tg,
+            buffer_bindings=bufs,
+        )
+    ]
+
+
+def _build_split_reduce_dispatches(
+    op: SolvedTileOp,
+    art: LoweredDispatchArtifact,
+    prog: TileMonoidProgram,
+    pipelines: dict[str, MetalPipeline],
+    ctx: _DispatchContext,
+) -> list[_MetalKernelDispatch]:
+    rep1, rep2 = art.air_reports[0], art.air_reports[1]
+    b_dim = max(1, int(prog.batch))
+    m_dim = max(1, int(prog.m))
+    n_dim = max(1, int(prog.n))
+    splits = max(2, int(art.plan.split_factor))
+    partial_b = ctx.scratch_binding(op, "splitk_partial", b_dim * splits * m_dim * n_dim * 4)
+    bufs1 = ctx.bind_from_arg_schema(
+        op, rep1.arg_schema, named_overrides={"PARTIAL": partial_b}
+    )
+    bufs2 = ctx.bind_from_arg_schema(
+        op, rep2.arg_schema, named_overrides={"PARTIAL": partial_b}
+    )
+    n_step2 = 64 if (rep2.has_fwht64 and not rep2.skip_fwht) else 32
+    grid1 = (
+        (m_dim, n_dim, b_dim * splits)
+        if rep1.weight_codec_bpe is not None
+        else (m_dim, _ceil_div(n_dim, 32), b_dim * splits)
+    )
+    grid2 = (m_dim, _ceil_div(n_dim, n_step2), b_dim)
+    return [
+        _MetalKernelDispatch(
+            op_id=f"{op.op_id}__stage1",
+            isa=art.isa,
+            pipeline=pipelines[rep1.kernel_name],
+            grid=grid1,
+            threadgroup=(max(32, int(rep1.max_wg_size)), 1, 1),
+            buffer_bindings=bufs1,
+        ),
+        _MetalKernelDispatch(
+            op_id=f"{op.op_id}__stage2",
+            isa=art.isa,
+            pipeline=pipelines[rep2.kernel_name],
+            grid=grid2,
+            threadgroup=(max(32, int(rep2.max_wg_size)), 1, 1),
+            buffer_bindings=bufs2,
+        ),
+    ]
+
+
+def _build_nax_codec_dispatches(
+    op: SolvedTileOp,
+    art: LoweredDispatchArtifact,
+    prog: TileMonoidProgram,
+    pipelines: dict[str, MetalPipeline],
+    ctx: _DispatchContext,
+) -> list[_MetalKernelDispatch]:
+    if len(art.air_reports) >= 2:
+        return _build_split_reduce_dispatches(op, art, prog, pipelines, ctx)
+    rep = art.air_reports[0]
+    if rep.uses_simdgroup_matrix:
+        return _build_sg8x8_dispatches(op, art, prog, pipelines, ctx)
+    return _build_simt_dispatches(op, art, prog, pipelines, ctx)
+
+
+def _build_nax_mixed_stratum_dispatches(
+    op: SolvedTileOp,
+    art: LoweredDispatchArtifact,
+    prog: TileMonoidProgram,
+    pipelines: dict[str, MetalPipeline],
+    ctx: _DispatchContext,
+) -> list[_MetalKernelDispatch]:
+    bm = art.plan.bm if art.plan.bm in (32, 64) else 64
+    bn = art.plan.bn if art.plan.bn in (32, 64) else 64
+    grid = (_ceil_div(int(prog.m), bm), _ceil_div(int(prog.n), bn), 1)
+    tg = _contract_tg(art, 0, (128, 1, 1))
+    kname = art.kernel_names[0]
+    bufs: list[tuple[int, MetalBuffer, int]] = []
+    for idx, ename in enumerate(op.in_edges):
+        b = ctx.edge_binding(ename)
+        bufs.append((idx, b.buf, b.offset))
+    out_b = ctx.edge_binding(op.out_edges[0])
+    bufs.append((len(op.in_edges), out_b.buf, out_b.offset))
+    return [
+        _MetalKernelDispatch(
+            op_id=op.op_id,
+            isa=art.isa,
+            pipeline=pipelines[kname],
+            grid=grid,
+            threadgroup=tg,
+            buffer_bindings=tuple(bufs),
+        )
+    ]
+
+
+def _build_nax_attn_dispatches(
+    op: SolvedTileOp,
+    art: LoweredDispatchArtifact,
+    prog: TileMonoidProgram,
+    pipelines: dict[str, MetalPipeline],
+    ctx: _DispatchContext,
+) -> list[_MetalKernelDispatch]:
+    meta = dict(prog.metadata)
+    b_dim = max(1, int(prog.batch))
+    q_len = max(1, int(prog.m))
+    d_v = max(1, int(meta.get("D_v", int(prog.n))))
+    bq = art.plan.bm if art.plan.bm in (32, 64) else 64
+    kname1 = art.kernel_names[0]
+    tg1 = _contract_tg(art, 0, (128, 1, 1))
+    if art.stage_count == 1:
+        bufs = tuple(
+            (idx, ctx.edge_binding(e).buf, ctx.edge_binding(e).offset)
+            for idx, e in enumerate((*op.in_edges, *op.out_edges))
+        )
+        return [
+            _MetalKernelDispatch(
+                op_id=op.op_id,
+                isa=art.isa,
+                pipeline=pipelines[kname1],
+                grid=(_ceil_div(q_len, bq), b_dim, 1),
+                threadgroup=tg1,
+                buffer_bindings=bufs,
+            )
+        ]
+    splits = max(2, int(art.plan.split_factor))
+    po_b = ctx.scratch_binding(op, "splitkv_partial", b_dim * splits * q_len * d_v * 4)
+    plse_b = ctx.scratch_binding(op, "splitkv_lse", b_dim * splits * q_len * 4)
+    in_bufs = [
+        (idx, ctx.edge_binding(e).buf, ctx.edge_binding(e).offset)
+        for idx, e in enumerate(op.in_edges)
+    ]
+    n_in = len(in_bufs)
+    bufs1 = tuple(
+        in_bufs
+        + [(n_in, po_b.buf, po_b.offset), (n_in + 1, plse_b.buf, plse_b.offset)]
+    )
+    out_b = ctx.edge_binding(op.out_edges[0])
+    bufs2 = (
+        (0, po_b.buf, po_b.offset),
+        (1, plse_b.buf, plse_b.offset),
+        (2, out_b.buf, out_b.offset),
+    )
+    kname2 = art.kernel_names[1]
+    tg2 = _contract_tg(art, 1, (128, 1, 1))
+    return [
+        _MetalKernelDispatch(
+            op_id=f"{op.op_id}__stage1",
+            isa=art.isa,
+            pipeline=pipelines[kname1],
+            grid=(_ceil_div(q_len, bq), splits, b_dim),
+            threadgroup=tg1,
+            buffer_bindings=bufs1,
+        ),
+        _MetalKernelDispatch(
+            op_id=f"{op.op_id}__stage2",
+            isa=art.isa,
+            pipeline=pipelines[kname2],
+            grid=(q_len, b_dim, 1),
+            threadgroup=tg2,
+            buffer_bindings=bufs2,
+        ),
+    ]
+
+
+_APPLE_DISPATCH_BUILDERS: dict[LoweringISA, DispatchBuilderFn] = {
+    LoweringISA.APPLE_AIR_NAX_FULLK: _build_nax_fullk_dispatches,
+    LoweringISA.APPLE_AIR_NAX_KS4: _build_nax_ks4_dispatches,
+    LoweringISA.APPLE_AIR_NAX_ATTN: _build_nax_attn_dispatches,
+    LoweringISA.APPLE_AIR_NAX_MIXED_STRATUM: _build_nax_mixed_stratum_dispatches,
+    LoweringISA.APPLE_AIR_NAX_CODEC: _build_nax_codec_dispatches,
+    LoweringISA.APPLE_AIR_SG8X8: _build_sg8x8_dispatches,
+    LoweringISA.APPLE_AIR_SPLIT_REDUCE: _build_split_reduce_dispatches,
+    LoweringISA.APPLE_AIR_C2_CHUNKED: _build_c2_chunked_dispatches,
+    LoweringISA.APPLE_AIR_SIMT: _build_simt_dispatches,
+}
+
+
+# ============================================================================
+# 4. CompiledMetalSolvedGraph (Thin Native Metal 4 Executor)
+# ============================================================================
+
+
+class CompiledMetalSolvedGraph:
+    """Thin, zero-heuristic Apple Silicon Metal 4 executor over ``SolvedTileGraph``.
+
+    Symmetric mirror of ``CompiledSM120MeshGraph``:
+      - Lowers every op strictly via ``solver_dispatch.lower_solved_tile_graph``.
+      - Loads all ``MTLB`` pipelines once at compile time.
+      - Allocates ONE shared arena ``MetalBuffer`` (or ZERO private arena when
+        bound to a cooperative ``CooperativePageTablePlan`` + ``shared_page_table_buf``).
+      - Encodes all compute ops and any non-in-place persistent-state writebacks
+        into ONE ``MTLCommandBuffer`` per execution step.
+    """
+
+    def __init__(
+        self,
+        graph_or_solved: Any,
+        *,
+        node_arch: NodeArch | None = None,
+        param_tensors: Mapping[str, torch.Tensor] | None = None,
+        input_names: Sequence[str] | None = None,
+        output_names: Sequence[str] | None = None,
+        state_pairs: Sequence[tuple[str, str]] = (),
+        persistent_ports: Sequence[PersistentStatePort] = (),
+        page_table_plan: CooperativePageTablePlan | None = None,
+        program_id: str | None = None,
+        shared_page_table_buf: MetalBuffer | None = None,
+        device: MetalDevice | None = None,
+    ) -> None:
+        eff_node = node_arch if node_arch is not None else M5_MAX_NODE
+        if isinstance(graph_or_solved, SolvedTileGraph):
+            solved = graph_or_solved
+        else:
+            from .fx_lower import lift_mesh_ir_to_tile_graph
+            from .numerics_ir import MG_DTYPE_F32, MeshIRGraph
+
+            if not isinstance(graph_or_solved, MeshIRGraph):
+                raise TypeError(
+                    "CompiledMetalSolvedGraph expects SolvedTileGraph or MeshIRGraph; "
+                    f"got {type(graph_or_solved).__name__}"
+                )
+            lift_mesh_ir_to_tile_graph(graph_or_solved)
+            has_c2 = any(
+                "affine_scan" in nd.attrs
+                or getattr(nd.attrs.get("tile_program"), "kind", "") == "affine_scan"
+                for nd in graph_or_solved.nodes
+            )
+            cands: tuple[EdgeReprState, ...] | None = None
+            if has_c2 and graph_or_solved.values:
+                all_f32 = all(
+                    int(v.mg_dtype) == MG_DTYPE_F32
+                    for v in graph_or_solved.values.values()
+                )
+                cands = (
+                    (STD_F32_STATE,) if all_f32 else (STD_BF16_STATE, STD_F32_STATE)
+                )
+            solved = compile_to_solved_tile_graph(
+                graph_or_solved,
+                eff_node,
+                candidate_states=cands,
+                input_names=input_names,
+                output_names=output_names,
+                state_pairs=state_pairs,
+                persistent_ports=persistent_ports,
+            )
+
+        self.node_arch: NodeArch = eff_node
+        self.solved_tile_graph: SolvedTileGraph = solved
+        self.device: MetalDevice = (
+            device if device is not None else MetalDevice.system_default()
+        )
+        self.param_tensors: dict[str, torch.Tensor] = dict(param_tensors or {})
+        self.page_table_plan: CooperativePageTablePlan | None = page_table_plan
+        self.program_id: str | None = program_id
+        self.shared_page_table_buf: MetalBuffer | None = shared_page_table_buf
+
+        self._owned_bufs: list[MetalBuffer] = []
+        self._pipelines: list[MetalPipeline] = []
+        self._arena_buf: MetalBuffer | None = None
+        self.arena_bytes: int = 0
+        self.user_input_names: tuple[str, ...] = ()
+        self.output_names: tuple[str, ...] = ()
+        self._input_bindings: list[tuple[str, _BufBinding]] = []
+        self._output_specs: list[_OutputSpec] = []
+        self._persistent_port_bindings: dict[str, _BufBinding] = {}
+        self._writebacks: tuple[_BlitWriteback, ...] = ()
+        self._dispatches: tuple[_MetalKernelDispatch, ...] = ()
+        self.lowered_graph: LoweredSolvedGraph = lower_solved_tile_graph(
+            solved, eff_node
+        )
+        self.solver_artifacts: tuple[tuple[str, LoweredDispatchArtifact], ...] = (
+            self.lowered_graph.artifacts
+        )
+        self.num_ops: int = len(solved.ops)
+        self._compile_runtime()
+
+    @classmethod
+    def from_solved_tile_graph(
+        cls,
+        solved: SolvedTileGraph,
+        *,
+        node_arch: NodeArch | None = None,
+        param_tensors: Mapping[str, torch.Tensor] | None = None,
+        page_table_plan: CooperativePageTablePlan | None = None,
+        program_id: str | None = None,
+        shared_page_table_buf: MetalBuffer | None = None,
+        device: MetalDevice | None = None,
+    ) -> CompiledMetalSolvedGraph:
+        """Build a native Metal 4 executor directly from a ``SolvedTileGraph``."""
+        return cls(
+            solved,
+            node_arch=node_arch,
+            param_tensors=param_tensors,
+            page_table_plan=page_table_plan,
+            program_id=program_id,
+            shared_page_table_buf=shared_page_table_buf,
+            device=device,
+        )
+
+    def _alloc_owned(self, nbytes: int) -> MetalBuffer:
+        buf = self.device.alloc_buffer(max(_ARENA_ALIGN_BYTES, int(nbytes)))
+        self._owned_bufs.append(buf)
+        return buf
+
+    def _compile_runtime(self) -> None:
+        solved = self.solved_tile_graph
+        edges = solved.edges
+        ports = tuple(solved.persistent_state_ports)
+
+        use_shared_pt = self.page_table_plan is not None
+        prog_offsets: dict[str, int] = {}
+        pers_offsets: dict[str, int] = {}
+        if use_shared_pt:
+            assert self.page_table_plan is not None
+            if self.program_id is None:
+                if len(self.page_table_plan.program_ids) != 1:
+                    raise ValueError(
+                        "program_id is required for multi-program CooperativePageTablePlan"
+                    )
+                self.program_id = self.page_table_plan.program_ids[0]
+            if self.program_id not in self.page_table_plan.program_buffer_offsets:
+                raise KeyError(
+                    f"Unknown program_id {self.program_id!r} in CooperativePageTablePlan"
+                )
+            prog_offsets = dict(
+                self.page_table_plan.program_buffer_offsets[self.program_id]
+            )
+            pers_offsets = dict(self.page_table_plan.persistent_offsets)
+            pt_total = int(self.page_table_plan.total_page_table_bytes)
+            if self.shared_page_table_buf is None:
+                self.shared_page_table_buf = self._alloc_owned(pt_total)
+            elif self.shared_page_table_buf.nbytes < pt_total:
+                raise ValueError(
+                    f"shared_page_table_buf too small ({self.shared_page_table_buf.nbytes} < {pt_total})"
+                )
+            self.arena_bytes = 0
+            self._arena_buf = None
+        else:
+            self.arena_bytes = int(solved.total_arena_bytes)
+            self._arena_buf = (
+                self._alloc_owned(self.arena_bytes) if self.arena_bytes > 0 else None
+            )
+
+        edge_bindings: dict[str, _BufBinding] = {}
+        scratch_bindings: dict[str, _BufBinding] = {}
+
+        # 1. Bind persistent state ports & identify non-in-place writebacks.
+        port_in_edges = {p.in_edge for p in ports}
+        writeback_pairs: list[tuple[str, str, int]] = []
+        for p in ports:
+            in_e = edges.get(p.in_edge)
+            out_e = edges.get(p.out_edge)
+            psz = max(
+                int(p.size_bytes),
+                int(in_e.nbytes) if in_e is not None else 0,
+                int(out_e.nbytes) if out_e is not None else 0,
+                _ARENA_ALIGN_BYTES,
+            )
+            if p.port_id not in self._persistent_port_bindings:
+                if use_shared_pt:
+                    assert self.shared_page_table_buf is not None
+                    if p.port_id not in pers_offsets:
+                        raise KeyError(
+                            f"Persistent port {p.port_id!r} missing from CooperativePageTablePlan"
+                        )
+                    self._persistent_port_bindings[p.port_id] = _BufBinding(
+                        self.shared_page_table_buf, int(pers_offsets[p.port_id]), psz
+                    )
+                else:
+                    pbuf = self._alloc_owned(psz)
+                    self._persistent_port_bindings[p.port_id] = _BufBinding(
+                        pbuf, 0, psz
+                    )
+            pb = self._persistent_port_bindings[p.port_id]
+            in_ok = p.in_edge in edges
+            out_ok = p.out_edge in edges
+            if in_ok and out_ok and p.in_edge != p.out_edge:
+                edge_bindings[p.in_edge] = pb
+                copy_sz = min(
+                    int(edges[p.in_edge].nbytes), int(edges[p.out_edge].nbytes)
+                )
+                writeback_pairs.append((p.out_edge, p.in_edge, copy_sz))
+            elif in_ok:
+                edge_bindings[p.in_edge] = pb
+            elif out_ok:
+                edge_bindings[p.out_edge] = pb
+
+        # 2. Upload weights / parameter tensors once into MetalBuffers.
+        for nm in (*solved.weight_edges, *self.param_tensors.keys()):
+            if nm in edge_bindings or nm not in self.param_tensors or nm not in edges:
+                continue
+            pt = self.param_tensors[nm]
+            nbytes = max(int(edges[nm].nbytes), int(pt.numel() * pt.element_size()))
+            wbuf = self._alloc_owned(nbytes)
+            wbuf.copy_from_tensor(pt)
+            edge_bindings[nm] = _BufBinding(wbuf, 0, nbytes)
+
+        # 3. Allocate reusable MetalBuffers for external user inputs.
+        user_inputs = [
+            nm
+            for nm in solved.input_edges
+            if nm not in self.param_tensors and nm not in port_in_edges
+        ]
+        self.user_input_names = tuple(user_inputs)
+        self._input_bindings = []
+        for nm in user_inputs:
+            if nm not in edge_bindings:
+                nbytes = max(16, int(edges[nm].nbytes))
+                ibuf = self._alloc_owned(nbytes)
+                edge_bindings[nm] = _BufBinding(ibuf, 0, nbytes)
+            self._input_bindings.append((nm, edge_bindings[nm]))
+
+        # 4. Bind intermediate edges to shared page table or private WaveArenaIR slab.
+        for nm, se in edges.items():
+            if nm in edge_bindings:
+                continue
+            if use_shared_pt and nm in prog_offsets:
+                assert self.shared_page_table_buf is not None
+                edge_bindings[nm] = _BufBinding(
+                    self.shared_page_table_buf, int(prog_offsets[nm]), int(se.nbytes)
+                )
+            elif (
+                not use_shared_pt
+                and self._arena_buf is not None
+                and int(se.arena_offset_bytes) >= 0
+            ):
+                edge_bindings[nm] = _BufBinding(
+                    self._arena_buf, int(se.arena_offset_bytes), int(se.nbytes)
+                )
+            else:
+                obuf = self._alloc_owned(max(16, int(se.nbytes)))
+                edge_bindings[nm] = _BufBinding(obuf, 0, max(16, int(se.nbytes)))
+
+        # 5. Bind WaveArenaIR / page-table intra-op scratch buffers.
+        for spec in solved.scratch_specs:
+            sid = spec.scratch_id
+            if use_shared_pt and sid in prog_offsets:
+                assert self.shared_page_table_buf is not None
+                scratch_bindings[sid] = _BufBinding(
+                    self.shared_page_table_buf,
+                    int(prog_offsets[sid]),
+                    int(spec.size_bytes),
+                )
+            elif (
+                not use_shared_pt
+                and self._arena_buf is not None
+                and sid in solved.scratch_offsets
+            ):
+                scratch_bindings[sid] = _BufBinding(
+                    self._arena_buf,
+                    int(solved.scratch_offsets[sid]),
+                    int(spec.size_bytes),
+                )
+
+        # 6. Prepare output specs and on-device persistent-state writebacks.
+        self.output_names = tuple(solved.output_edges)
+        self._output_specs = []
+        for out_nm in self.output_names:
+            se = edges[out_nm]
+            shape = tuple(int(d) for d in se.shape)
+            dtype = _edge_torch_dtype(se.state)
+            self._output_specs.append(
+                _OutputSpec(out_nm, edge_bindings[out_nm], shape, dtype)
+            )
+
+        wbs: list[_BlitWriteback] = []
+        for src_nm, dst_nm, copy_sz in writeback_pairs:
+            sb = edge_bindings[src_nm]
+            db = edge_bindings[dst_nm]
+            if copy_sz > 0 and (sb.buf is not db.buf or sb.offset != db.offset):
+                wbs.append(_BlitWriteback(sb.buf, sb.offset, db.buf, db.offset, copy_sz))
+        self._writebacks = tuple(wbs)
+
+        # 7. Load all lowered MTLB metallibs once and build flat dispatch table.
+        ctx = _DispatchContext(
+            solved=solved,
+            device=self.device,
+            edge_bindings=edge_bindings,
+            scratch_bindings=scratch_bindings,
+            owned_extra_bufs=self._owned_bufs,
+        )
+        dispatches: list[_MetalKernelDispatch] = []
+        for op, (art_op_id, art) in zip(solved.ops, self.solver_artifacts):
+            if art_op_id != op.op_id:
+                raise RuntimeError(
+                    f"Artifact order mismatch: op {op.op_id!r} vs artifact {art_op_id!r}"
+                )
+            builder = _APPLE_DISPATCH_BUILDERS.get(art.isa)
+            if builder is None:
+                raise RuntimeError(
+                    f"Op {op.op_id!r} lowered to non-Apple ISA {art.isa.value!r}"
+                )
+            if art.metallib_bytes is None:
+                raise RuntimeError(
+                    f"Op {op.op_id!r} ({art.isa.value}) has no compiled metallib_bytes"
+                )
+            pso_map = self.device.compile_metallib_pipelines(
+                art.metallib_bytes, art.kernel_names
+            )
+            self._pipelines.extend(pso_map.values())
+            prog = _resolve_op_tile_program(op, solved)
+            dispatches.extend(builder(op, art, prog, pso_map, ctx))
+        self._dispatches = tuple(dispatches)
+
+    @property
+    def dispatch_count(self) -> int:
+        return len(self._dispatches)
+
+    @property
+    def kernel_names(self) -> tuple[str, ...]:
+        return tuple(d.pipeline.kernel_name for d in self._dispatches)
+
+    def persistent_state_view(
+        self,
+        port_id: str,
+        shape: Sequence[int] | None = None,
+        dtype: torch.dtype | None = None,
+    ) -> torch.Tensor:
+        """Return a zero-copy unified-memory tensor view into persistent port ``port_id``."""
+        if port_id not in self._persistent_port_bindings:
+            raise KeyError(f"Unknown persistent state port {port_id!r}")
+        binding = self._persistent_port_bindings[port_id]
+        eff_shape: tuple[int, ...] | None = (
+            tuple(int(d) for d in shape) if shape is not None else None
+        )
+        eff_dtype = dtype
+        if eff_shape is None or eff_dtype is None:
+            mp = next(
+                (
+                    p
+                    for p in self.solved_tile_graph.persistent_state_ports
+                    if p.port_id == port_id
+                ),
+                None,
+            )
+            se: SolvedTileEdge | None = None
+            if mp is not None:
+                se = self.solved_tile_graph.edges.get(
+                    mp.in_edge
+                ) or self.solved_tile_graph.edges.get(mp.out_edge)
+            if eff_shape is None:
+                eff_shape = (
+                    tuple(int(d) for d in se.shape)
+                    if (se is not None and se.shape)
+                    else (binding.nbytes,)
+                )
+            if eff_dtype is None:
+                eff_dtype = (
+                    _edge_torch_dtype(se.state) if se is not None else torch.bfloat16
+                )
+        return binding.buf.as_tensor(eff_shape, eff_dtype, binding.offset)
+
+    def run(self, *inputs: torch.Tensor) -> Any:
+        """Execute ALL graph ops and persistent writebacks in ONE ``MTLCommandBuffer``."""
+        if len(inputs) != len(self._input_bindings):
+            raise ValueError(
+                f"CompiledMetalSolvedGraph expected {len(self._input_bindings)} user inputs "
+                f"({self.user_input_names}), got {len(inputs)}"
+            )
+        for t, (_nm, binding) in zip(inputs, self._input_bindings):
+            binding.buf.copy_from_tensor(t, binding.offset)
+
+        enc = self.device.new_command_encoder()
+        for d in self._dispatches:
+            enc.set_pipeline(d.pipeline)
+            for idx, buf, off in d.buffer_bindings:
+                enc.set_buffer(buf, off, idx)
+            for idx, raw in d.const_bindings:
+                enc.set_bytes(raw, idx)
+            enc.dispatch(d.grid, d.threadgroup)
+        for wb in self._writebacks:
+            enc.blit_copy(
+                wb.src_buf, wb.src_offset, wb.dst_buf, wb.dst_offset, wb.size
+            )
+        enc.commit_and_wait()
+
+        outs = [
+            spec.binding.buf.as_tensor(spec.shape, spec.dtype, spec.binding.offset)
+            for spec in self._output_specs
+        ]
+        if not outs:
+            return None
+        return outs[0] if len(outs) == 1 else tuple(outs)
+
+    def __call__(self, *inputs: torch.Tensor) -> Any:
+        return self.run(*inputs)
+
+    def run_steps(
+        self,
+        step_inputs: Sequence[torch.Tensor | Sequence[torch.Tensor]],
+    ) -> Any:
+        """Execute N recurrent steps (ONE ``MTLCommandBuffer`` per step, zero per-step allocs)."""
+        if not step_inputs:
+            return None
+        out: Any = None
+        for step in step_inputs:
+            args = (step,) if isinstance(step, torch.Tensor) else tuple(step)
+            out = self.run(*args)
+        return out
+
+    def close(self) -> None:
+        for p in self._pipelines:
+            p.close()
+        self._pipelines.clear()
+        for b in self._owned_bufs:
+            b.close()
+        self._owned_bufs.clear()
+        self._arena_buf = None
+        self._dispatches = ()
+        self._writebacks = ()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+__all__ = [
+    "CompiledMetalSolvedGraph",
+    "MTLSize",
+    "MetalBuffer",
+    "MetalCommandEncoder",
+    "MetalDevice",
+    "MetalPipeline",
+]

@@ -2,11 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Direct PyTorch FX Graph -> MeshIRGraph -> SM120 (sm_120a) Literal-SASS Lowering Backend.
 
-Peer to ``mesh_compiler.fx_metal``: shares the exact same ``MeshIRGraph``,
-``IRValue``, ``IRNode``, ``StorageCodec``, ``ExecCodomain``, ``DataDomain``,
-and composable ``numerics_ir`` passes, differing only in the target hardware
-registry (``SM120_RTX5090_REGISTRY``) and final lowering (direct SM120 literal
-SASS cubins + PCIe P2P instead of Metal command buffers + TB5 ``/mesh0`` DMA).
+Peer to ``mesh_compiler.fx_metal``: shares ``MeshIRGraph``, ``IRValue``, ``IRNode``,
+``StorageCodec``, ``ExecCodomain``, ``DataDomain``, and composable ``numerics_ir`` passes,
+targeting SM120 whole-graph execution (``CompiledSM120MeshGraph`` / ``sm120_graph_exec.cu``)
+plus multi-stream flow-schedule lowering via ``wave_arena_ir``.
 
 Zero PyTorch Inductor involvement and zero ``os.environ`` side channels.
 """
@@ -16,7 +15,7 @@ from __future__ import annotations
 import math
 import operator
 from collections.abc import Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
@@ -24,91 +23,7 @@ import torch
 from torch import fx
 
 from . import sm120_runtime as _sm120_runtime  # noqa: F401
-from .compiled_plan import ScopedWorkspacePlan, WorkspaceSlotSpec
-from .fx_lower import (
-    DRAFT_GATHER_GQA_BWD_CTX_TARGETS as _DRAFT_GATHER_GQA_BWD_CTX_TARGETS,
-    DRAFT_GATHER_GQA_BWD_TARGETS as _DRAFT_GATHER_GQA_BWD_TARGETS,
-    DRAFT_GATHER_GQA_FWD_TARGETS as _DRAFT_GATHER_GQA_FWD_TARGETS,
-    FUNCTIONAL_ADD_TARGETS as _FUNCTIONAL_ADD_TARGETS,
-    FUNCTIONAL_LINEAR_TARGETS as _FUNCTIONAL_LINEAR_TARGETS,
-    FUNCTIONAL_MM_TARGETS as _FUNCTIONAL_MM_TARGETS,
-    FUNCTIONAL_MUL_TARGETS as _FUNCTIONAL_MUL_TARGETS,
-    FUNCTIONAL_RMS_NORM_TARGETS as _FUNCTIONAL_RMS_NORM_TARGETS,
-    FX_OP_OPAQUE_USE as SM120_OP_OPAQUE_USE,
-    LM_HEAD_TOPK_CE_BWD_TARGETS as _LM_HEAD_TOPK_CE_BWD_TARGETS,
-    MG_OP_DRAFT_GATHER_GQA_BWD,
-    MG_OP_DRAFT_GATHER_GQA_BWD_CTX,
-    MG_OP_DRAFT_GATHER_GQA_FWD,
-    MG_OP_LM_HEAD_TOPK_CE_BWD,
-    MG_OP_OPT_ADAMW,
-    MG_OP_OPT_MUON_NS,
-    OPT_ADAMW_TARGETS as _OPT_ADAMW_TARGETS,
-    OPT_MUON_NS_TARGETS as _OPT_MUON_NS_TARGETS,
-    collect_fx_node_inputs as _collect_fx_node_inputs,
-    decode_codec_descriptor as _decode_desc_sm120,
-    extract_2d_transpose_source as _extract_2d_transpose_source,
-    extract_const_float as _extract_const_float,
-    is_exact_target as _is_exact_target,
-    is_potentially_mutating as _is_potentially_mutating,
-    leading_m_from_dims as _leading_m_from_dims,
-    lift_fx_to_mesh_ir as _lift_fx_to_mesh_ir_canonical,
-    lower_fx_to_mesh_ir,
-    node_meta_info as _node_meta_info,
-    node_meta_info_sym as _node_meta_info_sym,
-    shape_nbytes as _shape_nbytes,
-    shapes_structurally_equal as _shapes_structurally_equal,
-    target_name as _target_name,
-    torch_to_mg_dtype as _torch_to_mg_dtype,
-)
-from .hardware_model import RTX_5090_NODE
-from .numerics_ir import (
-    MG_BUF_TRANSIENT,
-    MG_BUF_WEIGHT,
-    MG_DTYPE_BF16,
-    MG_DTYPE_F16,
-    MG_EW_ADD,
-    MG_OP_BLOCK_SPLIT_PACK,
-    MG_OP_ELEMENTWISE,
-    MG_OP_LINEAR,
-    MG_OP_RECURRENT_CARRY_STEP,
-    MG_OP_RMS_NORM,
-    MG_OP_WCODEC_LINEAR,
-    SM120_RTX5090_REGISTRY,
-    AS5KernelSpec,
-    EquivalenceWitness,
-    ExecCodomain,
-    IRNode,
-    IRValue,
-    LoweringCertificate,
-    MemScope,
-    MeshIRGraph,
-    NumericsContract,
-    PassBuildPartialOrderAndEffects,
-    PassCancelOrthogonalTransforms,
-    PassHoistOrthoBasisTransforms,
-    PassHoistTransientBuffers,
-    PassLowerCodecExpr,
-    PassRewriteRecurrentCarry,
-    PassSelectExecCodomain,
-    PassTileAlgebraify,
-    PassTypeRecurrentCodecs,
-    StorageCodec,
-)
-from .page_table_solver import UnifiedPageTablePlan, solve_unified_page_table
-from .tile_algebra import SM120_TILE_ALGEBRA, is_tile_multiple
-from .sm120_runtime import (
-    is_sm120_cuda_device,
-    preload_sm120_kernels,
-)
-
-# SM120-private IR op kinds (non-colliding with native mesh-graph.h opcodes 1..999)
-SM120_OP_FUSED_ADD_RMS_NORM = 1001
-SM120_OP_SKINNY_GEMV_BF16 = 1002
-
-# Canonical SM120 graph-op, wire-codec, index-mode, monoid, flag enums, and
-# verified non-overlapping bitfield packers (single source of truth: .abi_schema).
 from .abi_schema import (
-    NON_FWHT_MONOID_OPS as _SM120_NON_FWHT_MONOIDS,
     SM120_GRAPH_OP_NIC_AWAIT_FOLD,
     SM120_GRAPH_OP_NIC_PUBLISH,
     SM120_GRAPH_OP_STREAM_JOIN,
@@ -141,6 +56,80 @@ from .abi_schema import (
     resolve_tile_monoid_op,
     resolve_tile_wire_codec,
 )
+from .fx_lower import (
+    FX_OP_OPAQUE_USE as SM120_OP_OPAQUE_USE,
+    MG_OP_DRAFT_GATHER_GQA_BWD,
+    MG_OP_DRAFT_GATHER_GQA_BWD_CTX,
+    MG_OP_DRAFT_GATHER_GQA_FWD,
+    MG_OP_LM_HEAD_TOPK_CE_BWD,
+    MG_OP_OPT_ADAMW,
+    MG_OP_OPT_MUON_NS,
+    is_potentially_mutating as _is_potentially_mutating,
+    lift_fx_to_mesh_ir as _lift_fx_to_mesh_ir_canonical,
+    lower_fx_to_mesh_ir,
+    target_name as _target_name,
+)
+from .hardware_model import RTX_5090_NODE
+from .numerics_ir import (
+    MG_BUF_TRANSIENT,
+    MG_BUF_WEIGHT,
+    MG_DTYPE_BF16,
+    MG_EW_ADD,
+    MG_OP_BLOCK_SPLIT_PACK,
+    MG_OP_ELEMENTWISE,
+    MG_OP_LINEAR,
+    MG_OP_RECURRENT_CARRY_STEP,
+    MG_OP_RMS_NORM,
+    MG_OP_WCODEC_LINEAR,
+    SM120_RTX5090_REGISTRY,
+    AS5KernelSpec,
+    EquivalenceWitness,
+    ExecCodomain,
+    IRNode,
+    LoweringCertificate,
+    MemScope,
+    MeshIRGraph,
+    PassBuildPartialOrderAndEffects,
+    PassCancelOrthogonalTransforms,
+    PassHoistOrthoBasisTransforms,
+    PassHoistTransientBuffers,
+    PassLowerCodecExpr,
+    PassRewriteRecurrentCarry,
+    PassSelectExecCodomain,
+    PassTileAlgebraify,
+    PassTypeRecurrentCodecs,
+    StorageCodec,
+)
+from .sm120_runtime import is_sm120_cuda_device, preload_sm120_kernels
+from .tile_algebra import SM120_TILE_ALGEBRA, is_tile_multiple
+from .wave_arena_ir import (
+    BufferLifetime,
+    WaveArenaPlan,
+    WaveSlabLifetime,
+    pass_allocate_wave_arena_slots,
+    verify_wave_slab_safety,
+)
+
+# SM120-private IR op kinds (non-colliding with native mesh-graph.h opcodes 1..999)
+SM120_OP_FUSED_ADD_RMS_NORM = 1001
+SM120_OP_SKINNY_GEMV_BF16 = 1002
+
+
+def _sm120_op_desc(
+    op_kind: int,
+    flags: int,
+    in_slots: list[int],
+    out_slots: list[int],
+    u: list[int],
+) -> dict[str, Any]:
+    return {
+        "op_kind": op_kind,
+        "flags": flags,
+        "in_slots": in_slots,
+        "out_slots": out_slots,
+        "u": u,
+        "f": [0.0, 0.0, 0.0, 0.0],
+    }
 
 
 def build_sm120_tile_publish_op(
@@ -167,44 +156,24 @@ def build_sm120_tile_publish_op(
     explicit_join: bool = False,
 ) -> dict[str, Any]:
     """Build a canonical ``SM120_GRAPH_OP_TILE_PUBLISH`` descriptor dictionary."""
-    return {
-        "op_kind": SM120_GRAPH_OP_TILE_PUBLISH,
-        "flags": pack_sm120_tile_publish_op_flags(
-            wire_codec=wire_codec,
-            index_mode=index_mode,
-            vc_id=vc_id,
-            tile_flags=tile_flags,
-            stream_lane=stream_lane,
-            explicit_join=explicit_join,
-        ),
-        "in_slots": [
-            int(src_slot),
-            int(row_indices_slot),
-            int(dev_row_count_slot),
-            int(dev_seq_slot),
-            int(dev_done_slot),
-            int(aux_src_slot),
-            -1,
-            -1,
+    flags = pack_sm120_tile_publish_op_flags(
+        wire_codec=wire_codec,
+        index_mode=index_mode,
+        vc_id=vc_id,
+        tile_flags=tile_flags,
+        stream_lane=stream_lane,
+        explicit_join=explicit_join,
+    )
+    return _sm120_op_desc(
+        SM120_GRAPH_OP_TILE_PUBLISH,
+        flags,
+        [
+            int(src_slot), int(row_indices_slot), int(dev_row_count_slot),
+            int(dev_seq_slot), int(dev_done_slot), int(aux_src_slot), -1, -1,
         ],
-        "out_slots": [
-            int(local_dst_slot),
-            int(peer_dst_slot),
-            int(peer_flag_slot),
-            int(aux_peer_dst_slot),
-        ],
-        "u": [
-            int(num_rows),
-            int(row_elems),
-            int(src_row_limit),
-            int(aux_bytes),
-            0,
-            0,
-            0,
-            0,
-        ],
-        "f": [0.0, 0.0, 0.0, 0.0],
-    }
+        [int(local_dst_slot), int(peer_dst_slot), int(peer_flag_slot), int(aux_peer_dst_slot)],
+        [int(num_rows), int(row_elems), int(src_row_limit), int(aux_bytes), 0, 0, 0, 0],
+    )
 
 
 def build_sm120_tile_await_fold_op(
@@ -229,31 +198,66 @@ def build_sm120_tile_await_fold_op(
     explicit_join: bool = False,
 ) -> dict[str, Any]:
     """Build a canonical ``SM120_GRAPH_OP_TILE_AWAIT_FOLD`` descriptor dictionary."""
-    return {
-        "op_kind": SM120_GRAPH_OP_TILE_AWAIT_FOLD,
-        "flags": pack_sm120_tile_fold_op_flags(
-            wire_codec=wire_codec,
-            index_mode=index_mode,
-            monoid_op=monoid_op,
-            vc_id=vc_id,
-            tile_flags=tile_flags,
-            stream_lane=stream_lane,
-            explicit_join=explicit_join,
-        ),
-        "in_slots": [
-            int(local_src_slot),
-            int(peer_src_slot),
-            int(local_aux_slot),
-            int(peer_aux_slot),
-            int(row_indices_slot),
-            int(local_flag_slot),
-            int(dev_seq_slot),
-            -1,
+    flags = pack_sm120_tile_fold_op_flags(
+        wire_codec=wire_codec,
+        index_mode=index_mode,
+        monoid_op=monoid_op,
+        vc_id=vc_id,
+        tile_flags=tile_flags,
+        stream_lane=stream_lane,
+        explicit_join=explicit_join,
+    )
+    return _sm120_op_desc(
+        SM120_GRAPH_OP_TILE_AWAIT_FOLD,
+        flags,
+        [
+            int(local_src_slot), int(peer_src_slot), int(local_aux_slot),
+            int(peer_aux_slot), int(row_indices_slot), int(local_flag_slot),
+            int(dev_seq_slot), -1,
         ],
-        "out_slots": [int(out_slot), int(out_aux_slot), -1, -1],
-        "u": [int(num_rows), int(row_elems), 0, 0, 0, 0, 0, 0],
-        "f": [0.0, 0.0, 0.0, 0.0],
-    }
+        [int(out_slot), int(out_aux_slot), -1, -1],
+        [int(num_rows), int(row_elems), 0, 0, 0, 0, 0, 0],
+    )
+
+
+def _build_sm120_nic_op(
+    op_kind: int,
+    *,
+    local_src_slot: int,
+    local_aux_slot: int,
+    row_indices_slot: int,
+    nic_handle_slot: int,
+    out0_slot: int,
+    out1_slot: int,
+    num_rows: int,
+    row_elems: int,
+    aux_row_bytes: int,
+    rail_idx: int,
+    nic_handle_ptr: int,
+    wire_codec: int,
+    index_mode: int,
+    monoid_op: int,
+    vc_id: int,
+    tile_flags: int,
+    stream_lane: int,
+    explicit_join: bool,
+) -> dict[str, Any]:
+    flags = pack_sm120_tile_fold_op_flags(
+        wire_codec=wire_codec,
+        index_mode=index_mode,
+        monoid_op=monoid_op,
+        vc_id=vc_id,
+        tile_flags=tile_flags,
+        stream_lane=stream_lane,
+        explicit_join=explicit_join,
+    )
+    return _sm120_op_desc(
+        op_kind,
+        flags,
+        [int(local_src_slot), int(local_aux_slot), int(row_indices_slot), int(nic_handle_slot), -1, -1, -1, -1],
+        [int(out0_slot), int(out1_slot), -1, -1],
+        [int(num_rows), int(row_elems), int(aux_row_bytes), int(rail_idx), int(nic_handle_ptr), 0, 0, 0],
+    )
 
 
 def build_sm120_nic_publish_op(
@@ -278,40 +282,27 @@ def build_sm120_nic_publish_op(
     explicit_join: bool = False,
 ) -> dict[str, Any]:
     """Build a canonical CUDA-Graph-capturable ``SM120_GRAPH_OP_NIC_PUBLISH`` descriptor."""
-    return {
-        "op_kind": SM120_GRAPH_OP_NIC_PUBLISH,
-        "flags": pack_sm120_tile_fold_op_flags(
-            wire_codec=wire_codec,
-            index_mode=index_mode,
-            monoid_op=monoid_op,
-            vc_id=vc_id,
-            tile_flags=tile_flags,
-            stream_lane=stream_lane,
-            explicit_join=explicit_join,
-        ),
-        "in_slots": [
-            int(local_src_slot),
-            int(local_aux_slot),
-            int(row_indices_slot),
-            int(nic_handle_slot),
-            -1,
-            -1,
-            -1,
-            -1,
-        ],
-        "out_slots": [int(local_dst_slot), int(aux_local_dst_slot), -1, -1],
-        "u": [
-            int(num_rows),
-            int(row_elems),
-            int(aux_row_bytes),
-            int(rail_idx),
-            int(nic_handle_ptr),
-            0,
-            0,
-            0,
-        ],
-        "f": [0.0, 0.0, 0.0, 0.0],
-    }
+    return _build_sm120_nic_op(
+        SM120_GRAPH_OP_NIC_PUBLISH,
+        local_src_slot=local_src_slot,
+        local_aux_slot=local_aux_slot,
+        row_indices_slot=row_indices_slot,
+        nic_handle_slot=nic_handle_slot,
+        out0_slot=local_dst_slot,
+        out1_slot=aux_local_dst_slot,
+        num_rows=num_rows,
+        row_elems=row_elems,
+        aux_row_bytes=aux_row_bytes,
+        rail_idx=rail_idx,
+        nic_handle_ptr=nic_handle_ptr,
+        wire_codec=wire_codec,
+        index_mode=index_mode,
+        monoid_op=monoid_op,
+        vc_id=vc_id,
+        tile_flags=tile_flags,
+        stream_lane=stream_lane,
+        explicit_join=explicit_join,
+    )
 
 
 def build_sm120_nic_await_fold_op(
@@ -336,52 +327,38 @@ def build_sm120_nic_await_fold_op(
     explicit_join: bool = False,
 ) -> dict[str, Any]:
     """Build a canonical CUDA-Graph-capturable ``SM120_GRAPH_OP_NIC_AWAIT_FOLD`` descriptor."""
-    return {
-        "op_kind": SM120_GRAPH_OP_NIC_AWAIT_FOLD,
-        "flags": pack_sm120_tile_fold_op_flags(
-            wire_codec=wire_codec,
-            index_mode=index_mode,
-            monoid_op=monoid_op,
-            vc_id=vc_id,
-            tile_flags=tile_flags,
-            stream_lane=stream_lane,
-            explicit_join=explicit_join,
-        ),
-        "in_slots": [
-            int(local_src_slot),
-            int(local_aux_slot),
-            int(row_indices_slot),
-            int(nic_handle_slot),
-            -1,
-            -1,
-            -1,
-            -1,
-        ],
-        "out_slots": [int(out_slot), int(out_aux_slot), -1, -1],
-        "u": [
-            int(num_rows),
-            int(row_elems),
-            int(aux_row_bytes),
-            int(rail_idx),
-            int(nic_handle_ptr),
-            0,
-            0,
-            0,
-        ],
-        "f": [0.0, 0.0, 0.0, 0.0],
-    }
+    return _build_sm120_nic_op(
+        SM120_GRAPH_OP_NIC_AWAIT_FOLD,
+        local_src_slot=local_src_slot,
+        local_aux_slot=local_aux_slot,
+        row_indices_slot=row_indices_slot,
+        nic_handle_slot=nic_handle_slot,
+        out0_slot=out_slot,
+        out1_slot=out_aux_slot,
+        num_rows=num_rows,
+        row_elems=row_elems,
+        aux_row_bytes=aux_row_bytes,
+        rail_idx=rail_idx,
+        nic_handle_ptr=nic_handle_ptr,
+        wire_codec=wire_codec,
+        index_mode=index_mode,
+        monoid_op=monoid_op,
+        vc_id=vc_id,
+        tile_flags=tile_flags,
+        stream_lane=stream_lane,
+        explicit_join=explicit_join,
+    )
 
 
 def build_sm120_stream_join_op(lane_mask: int = 0x7F) -> dict[str, Any]:
     """Build a canonical ``SM120_GRAPH_OP_STREAM_JOIN`` descriptor for aux stream lanes ``1..7``."""
-    return {
-        "op_kind": SM120_GRAPH_OP_STREAM_JOIN,
-        "flags": 0,
-        "in_slots": [-1, -1, -1, -1, -1, -1, -1, -1],
-        "out_slots": [-1, -1, -1, -1],
-        "u": [int(lane_mask) & 0x7F, 0, 0, 0, 0, 0, 0, 0],
-        "f": [0.0, 0.0, 0.0, 0.0],
-    }
+    return _sm120_op_desc(
+        SM120_GRAPH_OP_STREAM_JOIN,
+        0,
+        [-1, -1, -1, -1, -1, -1, -1, -1],
+        [-1, -1, -1, -1],
+        [int(lane_mask) & 0x7F, 0, 0, 0, 0, 0, 0, 0],
+    )
 
 
 @dataclass(frozen=True)
@@ -430,35 +407,22 @@ class _FlowTransferUnit:
     dst_index_buf: str = ""
 
 
-def _map_wire_codec_to_sm120(codec_name: str) -> int:
-    return int(resolve_tile_wire_codec(codec_name))
-
-
-def _map_index_kind_to_sm120(kind_val: str) -> int:
-    return int(resolve_tile_index_mode(kind_val))
-
-
-def _map_monoid_kind_to_sm120(monoid_kind: str) -> int:
-    return int(resolve_tile_monoid_op(monoid_kind, default=TileMonoidOp.OVERWRITE))
-
-
 def _edge_is_nic_tier(edge: Any, link: Any | None) -> bool:
     from .tile_monoid_ir import TransferMechanism
 
     if int(edge.src.node_id) != int(edge.dst.node_id):
         return True
-    mech = getattr(edge, "transfer_mechanism", None)
-    if mech in (
+    if getattr(edge, "transfer_mechanism", None) in (
         TransferMechanism.HOST_PINNED_SOCKET_RAIL,
         TransferMechanism.RDMA_WRITE_IMM,
         TransferMechanism.TB5_MESH0_RDMA_WRITE,
     ):
         return True
-    if link is not None:
-        if not link.is_intra_node:
-            return True
-        if str(link.transport).lower() in ("tb_ip_rail", "eth_rail", "roce_rdma", "tb5_rdma"):
-            return True
+    if link is not None and (
+        not link.is_intra_node
+        or str(link.transport).lower() in ("tb_ip_rail", "eth_rail", "roce_rdma", "tb5_rdma")
+    ):
+        return True
     return False
 
 
@@ -470,9 +434,75 @@ def _edge_peer_mask(edge: Any) -> int:
     return 0
 
 
+def _edge_to_flow_unit(
+    edge: Any,
+    *,
+    unit_id: str,
+    chunk_id: int,
+    wave: int,
+    num_rows: int,
+    wire_bytes: int,
+    vc_id: int,
+    dep_unit_ids: tuple[str, ...],
+    link: Any | None,
+    nic_rail_map: dict[str, int],
+) -> _FlowTransferUnit:
+    from .algebra import ALG_C2_INTERVAL
+
+    is_nic = _edge_is_nic_tier(edge, link)
+    rail_idx = -1
+    if is_nic:
+        rail_key = (
+            (link.transport if link is not None else "")
+            or edge.link_id
+            or f"n{edge.src.node_id}_n{edge.dst.node_id}"
+        )
+        rail_idx = nic_rail_map.setdefault(rail_key, len(nic_rail_map))
+
+    mon_op = int(resolve_tile_monoid_op(edge.monoid_kind, default=TileMonoidOp.OVERWRITE))
+    c2_diag = bool((not edge.effective_scalar_gain) and int(edge.alg_class) == ALG_C2_INTERVAL)
+    c2_local = bool(edge.operand_order == "local_left")
+    pub_flags = pack_sm120_tile_flags(
+        skip_fwht=bool(edge.skip_encode_fwht),
+        c2_local_left=c2_local,
+        c2_diag_gain=c2_diag,
+        monoid_op=mon_op,
+    )
+    await_flags = pack_sm120_tile_flags(
+        skip_fwht=bool(edge.skip_decode_fwht),
+        c2_local_left=c2_local,
+        c2_diag_gain=c2_diag,
+        monoid_op=mon_op,
+    )
+    return _FlowTransferUnit(
+        unit_id=unit_id,
+        edge_id=edge.edge_id,
+        chunk_id=chunk_id,
+        slab_id=unit_id,
+        wave=wave,
+        tier=int(edge.tier),
+        is_nic=is_nic,
+        rail_idx=rail_idx,
+        num_rows=max(1, int(num_rows)),
+        row_elems=max(1, int(edge.row_elems)),
+        aux_bytes_per_row=max(0, int(edge.aux_bytes_per_row)),
+        wire_bytes=max(64, int(wire_bytes)),
+        wire_codec=int(resolve_tile_wire_codec(edge.wire_codec.name)),
+        src_index_mode=int(resolve_tile_index_mode(edge.src_index_map.kind.value)),
+        dst_index_mode=int(resolve_tile_index_mode(edge.dst_index_map.kind.value)),
+        monoid_op=mon_op,
+        vc_id=vc_id,
+        pub_tile_flags=pub_flags,
+        await_tile_flags=await_flags,
+        peer_mask=_edge_peer_mask(edge),
+        dep_unit_ids=dep_unit_ids,
+        src_index_buf=str(edge.src_index_map.index_buf),
+        dst_index_buf=str(edge.dst_index_map.index_buf),
+    )
+
+
 def _normalize_flow_schedule_units(schedule: Any) -> list[_FlowTransferUnit]:
     """Normalize any tile_monoid_ir transfer/coflow schedule into wave-ordered transfer units."""
-    from .algebra import ALG_C2_INTERVAL
     from .tile_monoid_ir import (
         CoflowSchedulePlan,
         ConcurrentTileTransferSchedule,
@@ -484,7 +514,6 @@ def _normalize_flow_schedule_units(schedule: Any) -> list[_FlowTransferUnit]:
         pub_ops = [op for op in schedule.ops if op.kind == "tile_publish"]
         if not pub_ops:
             return []
-
         fabric = schedule.fabric if isinstance(schedule, FabricTileTransferSchedule) else None
         fixed_link = schedule.link if isinstance(schedule, ConcurrentTileTransferSchedule) else None
 
@@ -492,8 +521,7 @@ def _normalize_flow_schedule_units(schedule: Any) -> list[_FlowTransferUnit]:
         edge_map: dict[str, Any] = {}
         tok_map: dict[tuple[str, int], Any] = {}
         for op in pub_ops:
-            eid = op.edge.edge_id
-            cid = int(op.token.chunk_id)
+            eid, cid = op.edge.edge_id, int(op.token.chunk_id)
             by_edge_chunks.setdefault(eid, []).append(cid)
             edge_map[eid] = op.edge
             tok_map[(eid, cid)] = op.token
@@ -510,14 +538,13 @@ def _normalize_flow_schedule_units(schedule: Any) -> list[_FlowTransferUnit]:
             e = edge_map[eid]
             base_w = max(0, int(e.tier))
             for dep in e.depends_on:
-                if dep in by_edge_chunks:
-                    for dcid in by_edge_chunks[dep]:
-                        base_w = max(base_w, _compute_wave(dep, dcid, visiting) + 1)
+                for dcid in by_edge_chunks.get(dep, ()):
+                    base_w = max(base_w, _compute_wave(dep, dcid, visiting) + 1)
             w = base_w + cid
             for sdep in e.stream_depends_on:
                 if sdep in by_edge_chunks:
-                    target_cid = cid if (sdep, cid) in tok_map else by_edge_chunks[sdep][-1]
-                    w = max(w, _compute_wave(sdep, target_cid, visiting) + 1)
+                    tcid = cid if (sdep, cid) in tok_map else by_edge_chunks[sdep][-1]
+                    w = max(w, _compute_wave(sdep, tcid, visiting) + 1)
             visiting.discard(key)
             unit_wave[key] = w
             return w
@@ -528,76 +555,33 @@ def _normalize_flow_schedule_units(schedule: Any) -> list[_FlowTransferUnit]:
         nic_rail_map: dict[str, int] = {}
         units: list[_FlowTransferUnit] = []
         for op in pub_ops:
-            e = op.edge
-            tok = op.token
+            e, tok = op.edge, op.token
             cid = int(tok.chunk_id)
             lk = (
                 fabric.link_by_id(e.link_id)
                 if (fabric is not None and e.link_id)
                 else (fabric.fastest_link(e.src, e.dst) if fabric is not None else fixed_link)
             )
-            is_nic = _edge_is_nic_tier(e, lk)
-            rail_idx = -1
-            if is_nic:
-                rail_key = (
-                    (lk.transport if lk is not None else "") or e.link_id or f"n{e.src.node_id}_n{e.dst.node_id}"
-                )
-                if rail_key not in nic_rail_map:
-                    nic_rail_map[rail_key] = len(nic_rail_map)
-                rail_idx = nic_rail_map[rail_key]
-
-            mon_op = _map_monoid_kind_to_sm120(e.monoid_kind)
-            c2_diag = bool((not e.effective_scalar_gain) and int(e.alg_class) == ALG_C2_INTERVAL)
-            c2_local = bool(e.operand_order == "local_left")
-            pub_flags = pack_sm120_tile_flags(
-                skip_fwht=bool(e.skip_encode_fwht),
-                c2_local_left=c2_local,
-                c2_diag_gain=c2_diag,
-                monoid_op=mon_op,
-            )
-            await_flags = pack_sm120_tile_flags(
-                skip_fwht=bool(e.skip_decode_fwht),
-                c2_local_left=c2_local,
-                c2_diag_gain=c2_diag,
-                monoid_op=mon_op,
-            )
-
             deps: list[str] = []
             if cid == 0:
                 for dep in e.depends_on:
-                    for dcid in by_edge_chunks.get(dep, ()):
-                        deps.append(tok_map[(dep, dcid)].token_id)
+                    deps.extend(tok_map[(dep, dcid)].token_id for dcid in by_edge_chunks.get(dep, ()))
             for sdep in e.stream_depends_on:
                 if sdep in by_edge_chunks:
-                    target_cid = cid if (sdep, cid) in tok_map else by_edge_chunks[sdep][-1]
-                    deps.append(tok_map[(sdep, target_cid)].token_id)
-
-            chunk_rows = max(1, int(tok.row_hi) - int(tok.row_lo))
+                    tcid = cid if (sdep, cid) in tok_map else by_edge_chunks[sdep][-1]
+                    deps.append(tok_map[(sdep, tcid)].token_id)
             units.append(
-                _FlowTransferUnit(
+                _edge_to_flow_unit(
+                    e,
                     unit_id=tok.token_id,
-                    edge_id=e.edge_id,
                     chunk_id=cid,
-                    slab_id=tok.token_id,
                     wave=unit_wave[(e.edge_id, cid)],
-                    tier=int(e.tier),
-                    is_nic=is_nic,
-                    rail_idx=rail_idx,
-                    num_rows=chunk_rows,
-                    row_elems=max(1, int(e.row_elems)),
-                    aux_bytes_per_row=max(0, int(e.aux_bytes_per_row)),
-                    wire_bytes=max(64, int(tok.wire_bytes)),
-                    wire_codec=_map_wire_codec_to_sm120(e.wire_codec.name),
-                    src_index_mode=_map_index_kind_to_sm120(e.src_index_map.kind.value),
-                    dst_index_mode=_map_index_kind_to_sm120(e.dst_index_map.kind.value),
-                    monoid_op=mon_op,
+                    num_rows=int(tok.row_hi) - int(tok.row_lo),
+                    wire_bytes=int(tok.wire_bytes),
                     vc_id=int(tok.vc.vc_id),
-                    pub_tile_flags=pub_flags,
-                    await_tile_flags=await_flags,
-                    peer_mask=_edge_peer_mask(e),
                     dep_unit_ids=tuple(deps),
-                    src_index_buf=str(e.src_index_map.index_buf),
-                    dst_index_buf=str(e.dst_index_map.index_buf),
+                    link=lk,
+                    nic_rail_map=nic_rail_map,
                 )
             )
         return units
@@ -631,56 +615,21 @@ def _normalize_flow_schedule_units(schedule: Any) -> list[_FlowTransferUnit]:
         nic_rail_map = {}
         units = []
         for e in edges:
-            is_nic = _edge_is_nic_tier(e, None)
-            rail_idx = -1
-            if is_nic:
-                rk = e.link_id or f"n{e.src.node_id}_n{e.dst.node_id}"
-                if rk not in nic_rail_map:
-                    nic_rail_map[rk] = len(nic_rail_map)
-                rail_idx = nic_rail_map[rk]
             lk_key = e.link_id or f"{e.src.node_id}:{e.src.device_id}->{e.dst.node_id}:{e.dst.device_id}"
             vc_id = vc_counter.get(lk_key, 0)
             vc_counter[lk_key] = vc_id + 1
-            mon_op = _map_monoid_kind_to_sm120(e.monoid_kind)
-            c2_diag = bool((not e.effective_scalar_gain) and int(e.alg_class) == ALG_C2_INTERVAL)
-            c2_local = bool(e.operand_order == "local_left")
-            pub_flags = pack_sm120_tile_flags(
-                skip_fwht=bool(e.skip_encode_fwht),
-                c2_local_left=c2_local,
-                c2_diag_gain=c2_diag,
-                monoid_op=mon_op,
-            )
-            await_flags = pack_sm120_tile_flags(
-                skip_fwht=bool(e.skip_decode_fwht),
-                c2_local_left=c2_local,
-                c2_diag_gain=c2_diag,
-                monoid_op=mon_op,
-            )
             units.append(
-                _FlowTransferUnit(
+                _edge_to_flow_unit(
+                    e,
                     unit_id=e.edge_id,
-                    edge_id=e.edge_id,
                     chunk_id=0,
-                    slab_id=e.edge_id,
                     wave=edge_wave[e.edge_id],
-                    tier=int(e.tier),
-                    is_nic=is_nic,
-                    rail_idx=rail_idx,
-                    num_rows=max(1, int(e.num_rows)),
-                    row_elems=max(1, int(e.row_elems)),
-                    aux_bytes_per_row=max(0, int(e.aux_bytes_per_row)),
-                    wire_bytes=max(64, int(e.wire_bytes)),
-                    wire_codec=_map_wire_codec_to_sm120(e.wire_codec.name),
-                    src_index_mode=_map_index_kind_to_sm120(e.src_index_map.kind.value),
-                    dst_index_mode=_map_index_kind_to_sm120(e.dst_index_map.kind.value),
-                    monoid_op=mon_op,
+                    num_rows=int(e.num_rows),
+                    wire_bytes=int(e.wire_bytes),
                     vc_id=vc_id,
-                    pub_tile_flags=pub_flags,
-                    await_tile_flags=await_flags,
-                    peer_mask=_edge_peer_mask(e),
                     dep_unit_ids=tuple(d for d in (e.depends_on + e.stream_depends_on) if d in by_id),
-                    src_index_buf=str(e.src_index_map.index_buf),
-                    dst_index_buf=str(e.dst_index_map.index_buf),
+                    link=None,
+                    nic_rail_map=nic_rail_map,
                 )
             )
         return units
@@ -692,22 +641,23 @@ def _normalize_flow_schedule_units(schedule: Any) -> list[_FlowTransferUnit]:
         is_intra_only = ("pcie" in fid_low or "intra" in fid_low) and not any(
             k in fid_low for k in ("ws1_ws2", "tb5", "rdma", "nic", "dual_rail")
         )
-        # Bucket coflows by earliest_start_us (rounded to 1 us) so concurrent coflows share a wave.
         start_buckets = sorted({round(float(cf.earliest_start_us), 1) for cf in schedule.coflows})
         bucket_to_wave = {b: idx for idx, b in enumerate(start_buckets)}
         prev_wave_crit_units: dict[int, list[str]] = {}
         units = []
-        for idx, cf in enumerate(sorted(schedule.coflows, key=lambda g: (g.earliest_start_us, g.priority, g.coflow_id))):
+        for idx, cf in enumerate(
+            sorted(schedule.coflows, key=lambda g: (g.earliest_start_us, g.priority, g.coflow_id))
+        ):
             base_w = bucket_to_wave[round(float(cf.earliest_start_us), 1)]
             n_chunks = max(1, int(cf.recommended_chunks))
             chunk_bytes = max(64, int(math.ceil(max(64, int(cf.wire_bytes)) / n_chunks)))
             row_elems = 256
             num_rows = max(1, int(math.ceil(chunk_bytes / (row_elems * 2))))
             deps_for_w = tuple(prev_wave_crit_units.get(base_w - 1, ())) if base_w > 0 else ()
+            is_nic = not is_intra_only
             for c in range(n_chunks):
                 uid = f"coflow_{cf.coflow_id}_c{c}"
                 w = base_w + c
-                is_nic = not is_intra_only
                 units.append(
                     _FlowTransferUnit(
                         unit_id=uid,
@@ -739,7 +689,7 @@ def _normalize_flow_schedule_units(schedule: Any) -> list[_FlowTransferUnit]:
 
     raise TypeError(
         f"Unsupported flow schedule type for SM120 graph lowering: {type(schedule).__name__}. "
-        f"Expected FabricTileTransferSchedule, ConcurrentTileTransferSchedule, TileTransferGraph, or CoflowSchedulePlan."
+        "Expected FabricTileTransferSchedule, ConcurrentTileTransferSchedule, TileTransferGraph, or CoflowSchedulePlan."
     )
 
 
@@ -752,117 +702,58 @@ def lower_flow_schedule_to_sm120_graph_ops(
 ) -> Sm120FlowGraphPlan:
     """Lower a coflow / dependent-flow systolic schedule into SM120 multi-stream CUDA-Graph ops.
 
-    - Assigns concurrent independent edges/chunks in each wave to non-colliding aux stream lanes
-      ``1..max_aux_lanes`` (clamped to ``1..7``, matching ``kGraphMaxAuxStreams`` in ``sm120_graph_exec.cu``).
-    - Routes intra-node edges to ``SM120_GRAPH_OP_TILE_PUBLISH`` / ``SM120_GRAPH_OP_TILE_AWAIT_FOLD``
-      and cross-node NIC-tier edges to ``SM120_GRAPH_OP_NIC_PUBLISH`` / ``SM120_GRAPH_OP_NIC_AWAIT_FOLD``.
-    - Automatically calls ``wave_arena_ir.pass_allocate_wave_arena_slots`` when ``arena_plan is None``
-      to assign provably race-free physical crossing-slab indices and verifies them via
-      ``wave_arena_ir.verify_wave_slab_safety``.
-    - Emits exact wave-boundary ``SM120_GRAPH_OP_STREAM_JOIN`` bitmasks (bit ``lane - 1``) only where
-      dependent waves require synchronization, allowing independent concurrent flows to overlap.
+    Delegates crossing-slab allocation & verification to ``wave_arena_ir``.
     """
-    from .wave_arena_ir import (
-        WaveArenaPlan,
-        WaveSlabLifetime,
-        pass_allocate_wave_arena_slots,
-        verify_wave_slab_safety,
-    )
-
     lanes_cap = max(1, min(7, int(max_aux_lanes)))
     smap = dict(slot_map) if slot_map is not None else {}
     units = _normalize_flow_schedule_units(schedule)
 
     if not units:
         empty_plan = (
-            arena_plan
-            if arena_plan is not None
-            else WaveArenaPlan((), (), 0, 0, 0, 0, ())
+            arena_plan if arena_plan is not None else WaveArenaPlan((), (), 0, 0, 0, 0, ())
         )
         return Sm120FlowGraphPlan(
-            ops=(),
-            arena_plan=empty_plan,
-            slab_lifetimes=(),
-            op_wave_ids=(),
-            op_lanes=(),
-            op_slab_indices=(),
-            num_waves=0,
-            num_intra_ops=0,
-            num_nic_ops=0,
-            num_stream_joins=0,
-            used_aux_lanes=(),
-            join_masks=(),
-            slab_safety_verified=True,
+            ops=(), arena_plan=empty_plan, slab_lifetimes=(), op_wave_ids=(), op_lanes=(),
+            op_slab_indices=(), num_waves=0, num_intra_ops=0, num_nic_ops=0,
+            num_stream_joins=0, used_aux_lanes=(), join_masks=(), slab_safety_verified=True,
         )
 
-    # 1. Derive per-unit WaveSlabLifetimes and allocate/verify race-free physical slabs.
-    # Crossing slabs remain live through peer retirement (retire_lag waves after publish_wave:
-    # 2 waves for NIC/pairwise phases -> 3-wave ring with guard=1, matching commit 61e4f3260).
-    slab_lifetimes: list[WaveSlabLifetime] = []
-    for u in units:
-        retire_lag = 2 if (u.is_nic or u.peer_mask != 0) else 1
-        retire_w = int(u.wave) + retire_lag
-        slab_lifetimes.append(
-            WaveSlabLifetime(
-                slab_id=u.slab_id,
-                size_bytes=max(64, int(u.wire_bytes)),
-                publish_wave=int(u.wave),
-                max_peer_retire_wave=retire_w,
-                vc_id=int(u.vc_id),
-                peer_mask=int(u.peer_mask),
-            )
+    slab_lifetimes = [
+        WaveSlabLifetime(
+            slab_id=u.slab_id,
+            size_bytes=max(64, int(u.wire_bytes)),
+            publish_wave=int(u.wave),
+            max_peer_retire_wave=int(u.wave) + (2 if (u.is_nic or u.peer_mask != 0) else 1),
+            vc_id=int(u.vc_id),
+            peer_mask=int(u.peer_mask),
         )
+        for u in units
+    ]
 
     if arena_plan is None:
-        eff_arena_plan = pass_allocate_wave_arena_slots(
-            (),
-            slab_lifetimes,
-            retire_guard_waves=1,
-        )
-        is_safe, errs = verify_wave_slab_safety(
-            eff_arena_plan,
-            (),
-            slab_lifetimes,
-            retire_guard_waves=1,
-        )
-        if not is_safe:
-            raise RuntimeError(f"Wave slab safety check failed: {'; '.join(errs)}")
+        eff_arena_plan = pass_allocate_wave_arena_slots((), slab_lifetimes, retire_guard_waves=1)
     else:
         eff_arena_plan = arena_plan
         existing_ids = {s.slab_id for s in eff_arena_plan.slab_slots}
         missing_ids = [lt.slab_id for lt in slab_lifetimes if lt.slab_id not in existing_ids]
         if missing_ids:
-            raise RuntimeError(
-                f"Wave slab safety check failed: arena_plan missing slabs {missing_ids}"
-            )
-        is_safe, errs = verify_wave_slab_safety(
-            eff_arena_plan,
-            (),
-            slab_lifetimes,
-            retire_guard_waves=1,
-        )
-        if not is_safe:
-            raise RuntimeError(f"Wave slab safety check failed: {'; '.join(errs)}")
+            raise RuntimeError(f"Wave slab safety check failed: arena_plan missing slabs {missing_ids}")
 
-    slab_idx_by_id: dict[str, int] = {
-        s.slab_id: int(s.physical_slab_idx) for s in eff_arena_plan.slab_slots
-    }
+    is_safe, errs = verify_wave_slab_safety(eff_arena_plan, (), slab_lifetimes, retire_guard_waves=1)
+    if not is_safe:
+        raise RuntimeError(f"Wave slab safety check failed: {'; '.join(errs)}")
 
-    # 2. Group transfer units by topological wave, sub-batching any wave exceeding lanes_cap
-    # so every execution wave has strictly non-colliding aux lanes in 1..lanes_cap.
+    slab_idx_by_id = {s.slab_id: int(s.physical_slab_idx) for s in eff_arena_plan.slab_slots}
+
     raw_waves_map: dict[int, list[_FlowTransferUnit]] = {}
     for u in units:
         raw_waves_map.setdefault(u.wave, []).append(u)
     exec_waves: list[tuple[int, list[_FlowTransferUnit]]] = []
-    exec_wave_idx = 0
-    for rw in sorted(raw_waves_map.keys()):
+    for rw in sorted(raw_waves_map):
         w_list = raw_waves_map[rw]
         for start in range(0, len(w_list), lanes_cap):
-            exec_waves.append((exec_wave_idx, w_list[start : start + lanes_cap]))
-            exec_wave_idx += 1
+            exec_waves.append((len(exec_waves), w_list[start : start + lanes_cap]))
 
-    # Preserve stable lane affinity per edge across systolic chunks while guaranteeing
-    # zero lane collisions among concurrent units in the same execution wave.
     edge_preferred_lane: dict[str, int] = {}
     unit_lane: dict[str, int] = {}
     active_lanes_mask = 0
@@ -884,8 +775,6 @@ def lower_flow_schedule_to_sm120_graph_ops(
         return int(default)
 
     for w, wave_units in exec_waves:
-
-        # Check if any unit in this wave depends on an unjoined unit from an earlier wave.
         dep_lanes_mask = 0
         for u in wave_units:
             for dep_id in u.dep_unit_ids:
@@ -894,9 +783,11 @@ def lower_flow_schedule_to_sm120_graph_ops(
                     dep_lanes_mask |= 1 << (dl - 1)
 
         if dep_lanes_mask != 0:
-            # Join exact active predecessor lanes (if all active lanes need joining to reset
-            # fork_ev cleanly in sm120_graph_exec.cu, join active_lanes_mask; otherwise join dep_lanes_mask).
-            jmask = (active_lanes_mask if (active_lanes_mask & dep_lanes_mask) == active_lanes_mask else dep_lanes_mask) & 0x7F
+            jmask = (
+                active_lanes_mask
+                if (active_lanes_mask & dep_lanes_mask) == active_lanes_mask
+                else dep_lanes_mask
+            ) & 0x7F
             if jmask != 0:
                 ops.append(build_sm120_stream_join_op(jmask))
                 op_wave_ids.append(w)
@@ -905,12 +796,9 @@ def lower_flow_schedule_to_sm120_graph_ops(
                 join_masks.append(jmask)
                 active_lanes_mask &= ~jmask
                 unjoined_unit_lanes = {
-                    uid: ln
-                    for uid, ln in unjoined_unit_lanes.items()
-                    if ((1 << (ln - 1)) & jmask) == 0
+                    uid: ln for uid, ln in unjoined_unit_lanes.items() if ((1 << (ln - 1)) & jmask) == 0
                 }
 
-        # Assign disjoint aux lanes 1..lanes_cap to concurrent units in wave w.
         wave_used_lanes: set[int] = set()
         next_rr = 0
         for u in wave_units:
@@ -918,11 +806,7 @@ def lower_flow_schedule_to_sm120_graph_ops(
             if pref is not None and pref not in wave_used_lanes and 1 <= pref <= lanes_cap:
                 lane = pref
             else:
-                lane = 0
-                for cand in range(1, lanes_cap + 1):
-                    if cand not in wave_used_lanes:
-                        lane = cand
-                        break
+                lane = next((c for c in range(1, lanes_cap + 1) if c not in wave_used_lanes), 0)
                 if lane == 0:
                     lane = (next_rr % lanes_cap) + 1
                     next_rr += 1
@@ -931,33 +815,16 @@ def lower_flow_schedule_to_sm120_graph_ops(
             unit_lane[u.unit_id] = lane
             used_lanes_set.add(lane)
 
-        # Emit all PUBLISH ops in wave w across disjoint aux lanes BEFORE AWAIT_FOLD ops
-        # (prevents eager-stream publish/await ordering hazards while preserving per-lane FIFO).
         wave_pub_records: list[tuple[dict[str, Any], int, int]] = []
         wave_await_records: list[tuple[dict[str, Any], int, int, str]] = []
         for u in wave_units:
             lane = unit_lane[u.unit_id]
-            phys_slab = slab_idx_by_id.get(
-                u.slab_id,
-                slab_idx_by_id.get(u.edge_id, 0),
-            )
+            phys_slab = slab_idx_by_id.get(u.slab_id, slab_idx_by_id.get(u.edge_id, 0))
             src_slot = _resolve_slot(((u.edge_id, "src"), f"{u.edge_id}:src", u.edge_id), phys_slab)
-            peer_dst_slot = _resolve_slot(
-                ((u.edge_id, "peer_dst"), f"slab_{phys_slab}", "peer_dst"),
-                100 + phys_slab,
-            )
-            peer_src_slot = _resolve_slot(
-                ((u.edge_id, "peer_src"), f"slab_{phys_slab}", "peer_src"),
-                100 + phys_slab,
-            )
-            out_slot = _resolve_slot(
-                ((u.edge_id, "out"), f"{u.edge_id}:out", "out"),
-                200 + phys_slab,
-            )
-            local_src_slot = _resolve_slot(
-                ((u.edge_id, "local_src"), f"{u.edge_id}:local_src"),
-                src_slot,
-            )
+            peer_dst_slot = _resolve_slot(((u.edge_id, "peer_dst"), f"slab_{phys_slab}", "peer_dst"), 100 + phys_slab)
+            peer_src_slot = _resolve_slot(((u.edge_id, "peer_src"), f"slab_{phys_slab}", "peer_src"), 100 + phys_slab)
+            out_slot = _resolve_slot(((u.edge_id, "out"), f"{u.edge_id}:out", "out"), 200 + phys_slab)
+            local_src_slot = _resolve_slot(((u.edge_id, "local_src"), f"{u.edge_id}:local_src"), src_slot)
             src_idx_slot = _resolve_slot((u.src_index_buf,), -1) if u.src_index_buf else -1
             dst_idx_slot = _resolve_slot((u.dst_index_buf,), -1) if u.dst_index_buf else -1
             nic_handle_slot = _resolve_slot(((u.edge_id, "nic_handle"), "nic_handle"), -1)
@@ -965,71 +832,37 @@ def lower_flow_schedule_to_sm120_graph_ops(
 
             if u.is_nic:
                 pub_op = build_sm120_nic_publish_op(
-                    local_src_slot=src_slot,
-                    num_rows=u.num_rows,
-                    row_elems=u.row_elems,
-                    nic_handle_slot=nic_handle_slot,
-                    nic_handle_ptr=nic_handle_ptr,
-                    row_indices_slot=src_idx_slot,
-                    local_dst_slot=peer_dst_slot,
-                    aux_row_bytes=u.aux_bytes_per_row,
-                    wire_codec=u.wire_codec,
-                    index_mode=u.src_index_mode,
-                    monoid_op=u.monoid_op,
-                    vc_id=u.vc_id,
-                    rail_idx=u.rail_idx,
-                    tile_flags=u.pub_tile_flags,
-                    stream_lane=lane,
-                    explicit_join=False,
+                    local_src_slot=src_slot, num_rows=u.num_rows, row_elems=u.row_elems,
+                    nic_handle_slot=nic_handle_slot, nic_handle_ptr=nic_handle_ptr,
+                    row_indices_slot=src_idx_slot, local_dst_slot=peer_dst_slot,
+                    aux_row_bytes=u.aux_bytes_per_row, wire_codec=u.wire_codec,
+                    index_mode=u.src_index_mode, monoid_op=u.monoid_op, vc_id=u.vc_id,
+                    rail_idx=u.rail_idx, tile_flags=u.pub_tile_flags, stream_lane=lane,
                 )
                 await_op = build_sm120_nic_await_fold_op(
-                    out_slot=out_slot,
-                    num_rows=u.num_rows,
-                    row_elems=u.row_elems,
-                    nic_handle_slot=nic_handle_slot,
-                    nic_handle_ptr=nic_handle_ptr,
-                    local_src_slot=local_src_slot,
-                    row_indices_slot=dst_idx_slot,
-                    aux_row_bytes=u.aux_bytes_per_row,
-                    wire_codec=u.wire_codec,
-                    index_mode=u.dst_index_mode,
-                    monoid_op=u.monoid_op,
-                    vc_id=u.vc_id,
-                    rail_idx=u.rail_idx,
-                    tile_flags=u.await_tile_flags,
-                    stream_lane=lane,
-                    explicit_join=False,
+                    out_slot=out_slot, num_rows=u.num_rows, row_elems=u.row_elems,
+                    nic_handle_slot=nic_handle_slot, nic_handle_ptr=nic_handle_ptr,
+                    local_src_slot=local_src_slot, row_indices_slot=dst_idx_slot,
+                    aux_row_bytes=u.aux_bytes_per_row, wire_codec=u.wire_codec,
+                    index_mode=u.dst_index_mode, monoid_op=u.monoid_op, vc_id=u.vc_id,
+                    rail_idx=u.rail_idx, tile_flags=u.await_tile_flags, stream_lane=lane,
                 )
                 num_nic_ops += 2
             else:
                 pub_op = build_sm120_tile_publish_op(
-                    src_slot=src_slot,
-                    peer_dst_slot=peer_dst_slot,
-                    num_rows=u.num_rows,
-                    row_elems=u.row_elems,
-                    row_indices_slot=src_idx_slot,
-                    aux_bytes=u.aux_bytes_per_row,
-                    wire_codec=u.wire_codec,
-                    index_mode=u.src_index_mode,
-                    vc_id=u.vc_id,
-                    tile_flags=u.pub_tile_flags,
-                    stream_lane=lane,
-                    explicit_join=False,
+                    src_slot=src_slot, peer_dst_slot=peer_dst_slot,
+                    num_rows=u.num_rows, row_elems=u.row_elems,
+                    row_indices_slot=src_idx_slot, aux_bytes=u.aux_bytes_per_row,
+                    wire_codec=u.wire_codec, index_mode=u.src_index_mode, vc_id=u.vc_id,
+                    tile_flags=u.pub_tile_flags, stream_lane=lane,
                 )
                 await_op = build_sm120_tile_await_fold_op(
-                    out_slot=out_slot,
-                    peer_src_slot=peer_src_slot,
-                    num_rows=u.num_rows,
-                    row_elems=u.row_elems,
-                    local_src_slot=local_src_slot,
-                    row_indices_slot=dst_idx_slot,
-                    wire_codec=u.wire_codec,
-                    index_mode=u.dst_index_mode,
-                    monoid_op=u.monoid_op,
-                    vc_id=u.vc_id,
-                    tile_flags=u.await_tile_flags,
-                    stream_lane=lane,
-                    explicit_join=False,
+                    out_slot=out_slot, peer_src_slot=peer_src_slot,
+                    num_rows=u.num_rows, row_elems=u.row_elems,
+                    local_src_slot=local_src_slot, row_indices_slot=dst_idx_slot,
+                    wire_codec=u.wire_codec, index_mode=u.dst_index_mode,
+                    monoid_op=u.monoid_op, vc_id=u.vc_id,
+                    tile_flags=u.await_tile_flags, stream_lane=lane,
                 )
                 num_intra_ops += 2
 
@@ -1050,7 +883,6 @@ def lower_flow_schedule_to_sm120_graph_ops(
             active_lanes_mask |= 1 << (lane - 1)
             unjoined_unit_lanes[uid] = lane
 
-    # Final wave-end STREAM_JOIN for all still-active aux lanes so main stream sees all results.
     if active_lanes_mask != 0:
         final_mask = active_lanes_mask & 0x7F
         ops.append(build_sm120_stream_join_op(final_mask))
@@ -1088,15 +920,25 @@ class LoweringTarget(str, Enum):
     REJECTED = "rejected"
 
 
-_SM120_LOWERABLE_CANDIDATE_KINDS: frozenset[int] = frozenset({
-    SM120_OP_FUSED_ADD_RMS_NORM,
-    SM120_OP_SKINNY_GEMV_BF16,
+_DRAFT_GQA_KINDS: frozenset[int] = frozenset({
     MG_OP_DRAFT_GATHER_GQA_FWD,
     MG_OP_DRAFT_GATHER_GQA_BWD,
     MG_OP_DRAFT_GATHER_GQA_BWD_CTX,
-    MG_OP_LM_HEAD_TOPK_CE_BWD,
-    MG_OP_OPT_ADAMW,
-    MG_OP_OPT_MUON_NS,
+})
+
+_DRAFT_CERT_RULES: dict[int, tuple[str, str]] = {
+    MG_OP_DRAFT_GATHER_GQA_FWD: ("sm120_draft_gqa_mma_op_115", "bf16_mma_fp32_accum"),
+    MG_OP_DRAFT_GATHER_GQA_BWD: ("sm120_draft_gqa_mma_op_116", "bf16_mma_fp32_accum"),
+    MG_OP_DRAFT_GATHER_GQA_BWD_CTX: ("sm120_draft_gqa_mma_op_118", "bf16_mma_fp32_accum"),
+    MG_OP_LM_HEAD_TOPK_CE_BWD: ("sm120_lm_head_topk_ce_l2_1pass_mma", "bf16_mma_fp32_online_lse"),
+    MG_OP_OPT_ADAMW: ("sm120_fused_adamw_u4_single_launch", "fp32_decoupled_adamw"),
+    MG_OP_OPT_MUON_NS: ("sm120_fused_muon_ns_bf16_fp8_mma", "bf16_fp8_mma_polar_express_ns"),
+}
+
+_SM120_LOWERABLE_CANDIDATE_KINDS: frozenset[int] = frozenset({
+    SM120_OP_FUSED_ADD_RMS_NORM,
+    SM120_OP_SKINNY_GEMV_BF16,
+    *_DRAFT_CERT_RULES.keys(),
 })
 
 
@@ -1132,19 +974,6 @@ class SasserCompileConfig:
 
 
 @dataclass
-class ArenaSlotPlan:
-    """Static partial-order interference arena coloring result for transient IRValues."""
-
-    value_to_slot: dict[str, int] = field(default_factory=dict)
-    slot_sizes: list[int] = field(default_factory=list)
-    raw_transient_bytes: int = 0
-    aliased_arena_bytes: int = 0
-    escaped_values: tuple[str, ...] = ()
-    workspace_plan: ScopedWorkspacePlan | None = None
-    page_table_plan: UnifiedPageTablePlan | None = None
-
-
-@dataclass
 class SasserLoweringReport:
     """Structured telemetry returned by SM120 FX lowering."""
 
@@ -1154,7 +983,7 @@ class SasserLoweringReport:
     matched_add_rmsnorm: int = 0
     matched_skinny_gemv: int = 0
     pass_log: tuple[str, ...] = ()
-    arena_plan: ArenaSlotPlan = field(default_factory=ArenaSlotPlan)
+    arena_plan: WaveArenaPlan | None = None
     workspace_scope_id: str | None = None
     certificates: tuple[LoweringCertificate, ...] = ()
     matched_recurrent_carry: int = 0
@@ -1183,9 +1012,6 @@ class SasserLoweringReport:
         )
 
 
-# ---- Direct FX Graph -> MeshIRGraph Lifter (canonical frontend: .fx_lower) ----
-
-
 def lift_fx_to_mesh_ir(graph: fx.Graph) -> tuple[MeshIRGraph, dict[str, fx.Node]]:
     """Lift a PyTorch FX Graph directly into ``MeshIRGraph`` via canonical ``fx_lower``."""
     return _lift_fx_to_mesh_ir_canonical(
@@ -1193,9 +1019,6 @@ def lift_fx_to_mesh_ir(graph: fx.Graph) -> tuple[MeshIRGraph, dict[str, fx.Node]
         opaque_op_kind=SM120_OP_OPAQUE_USE,
         fuse_gated_ffn=False,
     )
-
-
-# ---- Composable SM120 IR Passes ----
 
 
 _TILE_PROP_ATTR_KEYS: tuple[str, ...] = (
@@ -1209,22 +1032,14 @@ _TILE_PROP_ATTR_KEYS: tuple[str, ...] = (
 
 
 def _propagate_tile_attrs(dst: IRNode, *srcs: IRNode | None) -> None:
-    """Propagate PassTileAlgebraify annotations onto rewritten SM120 IR nodes."""
     for src in srcs:
-        if src is None:
-            continue
-        for key in _TILE_PROP_ATTR_KEYS:
-            if key in src.attrs and key not in dst.attrs:
-                dst.attrs[key] = src.attrs[key]
+        if src is not None:
+            for key in _TILE_PROP_ATTR_KEYS:
+                if key in src.attrs and key not in dst.attrs:
+                    dst.attrs[key] = src.attrs[key]
 
 
-def _is_sm120_tile_aligned(
-    dim: int,
-    node: IRNode | None = None,
-    *,
-    allow_zero: bool = False,
-) -> bool:
-    """Check SM120 vector/MMA lane alignment using ``tile_factorization`` / ``SM120_TILE_ALGEBRA``."""
+def _is_sm120_tile_aligned(dim: int, node: IRNode | None = None, *, allow_zero: bool = False) -> bool:
     if dim == 0:
         return allow_zero
     tf = node.attrs.get("tile_factorization") if node is not None else None
@@ -1247,30 +1062,24 @@ class PassMatchStereotypicalPatterns:
         removed: set[int] = set()
         replacements: dict[int, IRNode] = {}
 
-        # Residual ADD + earliest RMSNorm
         if self.config.enable_fused_add_rmsnorm:
             for i, node in enumerate(graph.nodes):
-                if (
-                    i in removed
-                    or node.kind != MG_OP_ELEMENTWISE
-                    or int(node.u[1]) != MG_EW_ADD
-                ):
+                if i in removed or node.kind != MG_OP_ELEMENTWISE or int(node.u[1]) != MG_EW_ADD:
                     continue
                 add_out = node.outputs[0]
                 if add_out is None:
                     continue
-                users = [u for u in graph.users_of(add_out) if u not in removed]
                 norm_cands = sorted(
                     u
-                    for u in users
-                    if graph.nodes[u].kind == MG_OP_RMS_NORM
+                    for u in graph.users_of(add_out)
+                    if u not in removed
+                    and graph.nodes[u].kind == MG_OP_RMS_NORM
                     and graph.nodes[u].inputs[0] == add_out
                 )
                 if not norm_cands:
                     continue
                 norm_idx = norm_cands[0]
                 norm_node = graph.nodes[norm_idx]
-
                 fused = IRNode(
                     kind=SM120_OP_FUSED_ADD_RMS_NORM,
                     mg_dtype=norm_node.mg_dtype,
@@ -1292,16 +1101,13 @@ class PassMatchStereotypicalPatterns:
                 removed.add(i)
                 rewrites += 1
 
-        # Small-M skinny BF16 GEMV (concrete M<=max or symbolic M with runtime dispatch)
         if self.config.enable_skinny_gemv:
             for i, node in enumerate(graph.nodes):
                 if i in removed or node.kind != MG_OP_LINEAR:
                     continue
                 m, n_out, k_in = int(node.u[0]), int(node.u[1]), int(node.u[2])
                 m_ok = (1 <= m <= self.config.max_skinny_gemv_m) or (
-                    m == -1
-                    and self.config.allow_symbolic_batch
-                    and self.config.max_skinny_gemv_m >= 4
+                    m == -1 and self.config.allow_symbolic_batch and self.config.max_skinny_gemv_m >= 4
                 )
                 if (
                     m_ok
@@ -1317,12 +1123,7 @@ class PassMatchStereotypicalPatterns:
                     rewrites += 1
 
         if removed or replacements:
-            new_nodes: list[IRNode] = []
-            for i, n in enumerate(graph.nodes):
-                if i in removed:
-                    continue
-                new_nodes.append(replacements.get(i, n))
-            graph.nodes = new_nodes
+            graph.nodes = [replacements.get(i, n) for i, n in enumerate(graph.nodes) if i not in removed]
             graph.preds = {}
 
         graph.pass_log.append(f"PassMatchStereotypicalPatterns(rewrites={rewrites})")
@@ -1339,7 +1140,7 @@ class PassSelectSm120Lowering:
         selected = 0
         rejected = 0
         bf16_spec = next(s for s in self.config.registry if s.codec == StorageCodec.BF16)
-        for node in graph.nodes:
+        for idx, node in enumerate(graph.nodes):
             dev = node.attrs.get("device")
             if self.config.require_sm120_device and not is_sm120_cuda_device(dev):
                 node.attrs["lowering_target"] = LoweringTarget.REJECTED
@@ -1369,13 +1170,9 @@ class PassSelectSm120Lowering:
                     rejected += 1
             elif node.kind == SM120_OP_SKINNY_GEMV_BF16:
                 m, n_out, k_in = int(node.u[0]), int(node.u[1]), int(node.u[2])
-                pred_m = m if m > 0 else 1
-                pred_us = bf16_spec.linear_time_us(pred_m, n_out, k_in)
-                node.attrs["predicted_us"] = round(pred_us, 3)
+                node.attrs["predicted_us"] = round(bf16_spec.linear_time_us(m if m > 0 else 1, n_out, k_in), 3)
                 m_ok = (1 <= m <= self.config.max_skinny_gemv_m) or (
-                    m == -1
-                    and self.config.allow_symbolic_batch
-                    and self.config.max_skinny_gemv_m >= 4
+                    m == -1 and self.config.allow_symbolic_batch and self.config.max_skinny_gemv_m >= 4
                 )
                 if (
                     self.config.enable_skinny_gemv
@@ -1394,26 +1191,23 @@ class PassSelectSm120Lowering:
                         f"tile_aligned={_is_sm120_tile_aligned(k_in, node)})"
                     )
                     rejected += 1
-            elif node.kind in (
-                MG_OP_DRAFT_GATHER_GQA_FWD,
-                MG_OP_DRAFT_GATHER_GQA_BWD,
-                MG_OP_DRAFT_GATHER_GQA_BWD_CTX,
-            ):
+            elif node.kind in _DRAFT_CERT_RULES:
                 d_head = int(node.u[4]) if len(node.u) > 4 else 0
-                d_ok = d_head in (0, 64, 128, 256, 512)
+                d_ok = (node.kind not in _DRAFT_GQA_KINDS) or (d_head in (0, 64, 128, 256, 512))
                 if self.config.enable_sm120_draft_kernels and d_ok:
+                    rule_name, cast_pt = _DRAFT_CERT_RULES[node.kind]
                     node.attrs["lowering_target"] = LoweringTarget.SM120_CERTIFIED_TC_CUDA
                     node.attrs["backend"] = "sm120_backend"
                     node.attrs.pop("rejection_reason", None)
                     node.cert = LoweringCertificate(
-                        node_idx=-1,
+                        node_idx=idx,
                         workspace_scope_id="sm120_draft_arena",
                         witnesses=(
                             EquivalenceWitness(
                                 kind="bounded_rounding",
-                                rule=f"sm120_draft_gqa_mma_op_{int(node.kind)}",
+                                rule=rule_name,
                                 achieved_snr_db=0.0,
-                                cast_points=("bf16_mma_fp32_accum",),
+                                cast_points=(cast_pt,),
                             ),
                         ),
                     )
@@ -1421,430 +1215,83 @@ class PassSelectSm120Lowering:
                 else:
                     node.attrs["lowering_target"] = LoweringTarget.REJECTED
                     node.attrs["rejection_reason"] = (
-                        f"draft_gather_gqa ineligible (enabled={self.config.enable_sm120_draft_kernels}, "
-                        f"d_head={d_head})"
-                    )
-                    rejected += 1
-            elif node.kind == MG_OP_LM_HEAD_TOPK_CE_BWD:
-                if self.config.enable_sm120_draft_kernels:
-                    node.attrs["lowering_target"] = LoweringTarget.SM120_CERTIFIED_TC_CUDA
-                    node.attrs["backend"] = "sm120_backend"
-                    node.attrs.pop("rejection_reason", None)
-                    node.cert = LoweringCertificate(
-                        node_idx=-1,
-                        workspace_scope_id="sm120_draft_arena",
-                        witnesses=(
-                            EquivalenceWitness(
-                                kind="bounded_rounding",
-                                rule="sm120_lm_head_topk_ce_l2_1pass_mma",
-                                achieved_snr_db=0.0,
-                                cast_points=("bf16_mma_fp32_online_lse",),
-                            ),
-                        ),
-                    )
-                    selected += 1
-                else:
-                    node.attrs["lowering_target"] = LoweringTarget.REJECTED
-                    node.attrs["rejection_reason"] = (
-                        "lm_head_topk_ce_bwd disabled (enable_sm120_draft_kernels=False)"
-                    )
-                    rejected += 1
-            elif node.kind == MG_OP_OPT_ADAMW:
-                if self.config.enable_sm120_draft_kernels:
-                    node.attrs["lowering_target"] = LoweringTarget.SM120_CERTIFIED_TC_CUDA
-                    node.attrs["backend"] = "sm120_backend"
-                    node.attrs.pop("rejection_reason", None)
-                    node.cert = LoweringCertificate(
-                        node_idx=-1,
-                        workspace_scope_id="sm120_draft_arena",
-                        witnesses=(
-                            EquivalenceWitness(
-                                kind="bounded_rounding",
-                                rule="sm120_fused_adamw_u4_single_launch",
-                                achieved_snr_db=0.0,
-                                cast_points=("fp32_decoupled_adamw",),
-                            ),
-                        ),
-                    )
-                    selected += 1
-                else:
-                    node.attrs["lowering_target"] = LoweringTarget.REJECTED
-                    node.attrs["rejection_reason"] = (
-                        "opt_adamw disabled (enable_sm120_draft_kernels=False)"
-                    )
-                    rejected += 1
-            elif node.kind == MG_OP_OPT_MUON_NS:
-                if self.config.enable_sm120_draft_kernels:
-                    node.attrs["lowering_target"] = LoweringTarget.SM120_CERTIFIED_TC_CUDA
-                    node.attrs["backend"] = "sm120_backend"
-                    node.attrs.pop("rejection_reason", None)
-                    node.cert = LoweringCertificate(
-                        node_idx=-1,
-                        workspace_scope_id="sm120_draft_arena",
-                        witnesses=(
-                            EquivalenceWitness(
-                                kind="bounded_rounding",
-                                rule="sm120_fused_muon_ns_bf16_fp8_mma",
-                                achieved_snr_db=0.0,
-                                cast_points=("bf16_fp8_mma_polar_express_ns",),
-                            ),
-                        ),
-                    )
-                    selected += 1
-                else:
-                    node.attrs["lowering_target"] = LoweringTarget.REJECTED
-                    node.attrs["rejection_reason"] = (
-                        "opt_muon_ns disabled (enable_sm120_draft_kernels=False)"
+                        f"sm120_draft_op(kind={int(node.kind)}) ineligible "
+                        f"(enabled={self.config.enable_sm120_draft_kernels}, d_head={d_head})"
                     )
                     rejected += 1
             else:
                 node.attrs.setdefault("lowering_target", LoweringTarget.REJECTED)
                 if node.attrs["lowering_target"] == LoweringTarget.REJECTED:
                     node.attrs.setdefault(
-                        "rejection_reason",
-                        f"no_sm120_lowering_rule_for_kind={int(node.kind)}",
+                        "rejection_reason", f"no_sm120_lowering_rule_for_kind={int(node.kind)}"
                     )
 
-        graph.pass_log.append(
-            f"PassSelectSm120Lowering(selected={selected}, rejected={rejected})"
-        )
+        graph.pass_log.append(f"PassSelectSm120Lowering(selected={selected}, rejected={rejected})")
         return selected
 
 
-class PassPlanTransientArena:
-    """Wave-colored transient interval packing via ``solve_unified_page_table``."""
-
-    @staticmethod
-    def _aligned_transient_nbytes(
-        name: str,
-        val: IRValue,
-        tile_value_extents: dict[str, tuple[int, int]],
-    ) -> int:
-        nbytes = int(val.nbytes)
-        ext = tile_value_extents.get(name)
-        if ext is None or not val.shape:
-            return nbytes
-        valid_ext, aligned_ext = int(ext[0]), int(ext[1])
-        last_dim = val.shape[-1]
-        if (
-            aligned_ext > valid_ext > 0
-            and isinstance(last_dim, int)
-            and last_dim == valid_ext
-        ):
-            if nbytes % valid_ext == 0:
-                aligned_nb = (nbytes // valid_ext) * aligned_ext
-            else:
-                itemsize = 2 if val.mg_dtype in (MG_DTYPE_BF16, MG_DTYPE_F16) else 4
-                rows = (
-                    math.prod(int(d) for d in val.shape[:-1])
-                    if len(val.shape) > 1
-                    else 1
-                )
-                aligned_nb = rows * aligned_ext * itemsize
-            return max(nbytes, aligned_nb)
-        return nbytes
-
-    def run(
-        self,
-        graph: MeshIRGraph,
-        *,
-        scope_id: str = "sm120_fx_arena",
-        stream_key: str = "default",
-        capture_safe: bool = True,
-        align: int = 256,
-    ) -> ArenaSlotPlan:
-        graph.build_partial_order()
-        first_birth: dict[str, int] = {}
-        escaped: set[str] = set()
-
-        for name, val in graph.values.items():
-            if val.is_persistent and val.buf_kind != MG_BUF_WEIGHT:
-                escaped.add(name)
-
-        for idx, node in enumerate(graph.nodes):
-            if node.attrs.get("is_graph_output"):
-                for inp in node.inputs:
-                    if inp is not None:
-                        escaped.add(inp)
-                        escaped.add(graph._root_buffer_name(inp))
-            for out_name in list(node.outputs) + list(node.effects.writes):
-                if out_name is not None and out_name not in first_birth:
-                    first_birth[out_name] = idx
-            for inp_name in (
-                list(node.inputs)
-                + list(node.effects.reads)
-                + list(node.effects.mutates)
-            ):
-                if inp_name is not None and inp_name not in first_birth:
-                    # Used before producer in IR (escaped/external) -> do not alias
-                    escaped.add(inp_name)
-
-        # Propagate escapes up alias_of chains so root buffers of escaped aliases are excluded.
-        for name, val in graph.values.items():
-            if name in escaped or val.is_persistent:
-                root = graph._root_buffer_name(name)
-                if root in graph.values and graph.values[root].buf_kind != MG_BUF_WEIGHT:
-                    escaped.add(root)
-
-        tile_value_extents: dict[str, tuple[int, int]] = dict(
-            graph.metadata.get("tile_value_extents", {})
-        )
-        cand_nbytes: dict[str, int] = {}
-        for name, val in graph.values.items():
-            if (
-                val.buf_kind != MG_BUF_TRANSIENT
-                or val.is_persistent
-                or val.alias_of is not None
-                or val.nbytes <= 0
-                or name in escaped
-                or val.mem_scope in (MemScope.KV_POOL, MemScope.DEVICE_EPOCH_STATE)
-            ):
+def _plan_wave_arena_for_ir_graph(graph: MeshIRGraph, *, align: int = 256) -> WaveArenaPlan:
+    """Delegate transient arena allocation straight to ``wave_arena_ir.pass_allocate_wave_arena_slots``."""
+    first_def: dict[str, int] = {}
+    last_use: dict[str, int] = {}
+    escaped: set[str] = {
+        nm for nm, v in graph.values.items() if v.is_persistent and v.buf_kind != MG_BUF_WEIGHT
+    }
+    for idx, node in enumerate(graph.nodes):
+        if node.attrs.get("is_graph_output"):
+            for inp in node.inputs:
+                if inp is not None:
+                    escaped.add(inp)
+                    escaped.add(graph._root_buffer_name(inp))
+        for out_nm in (*node.outputs, *node.effects.writes):
+            if out_nm is not None and out_nm not in first_def:
+                first_def[out_nm] = idx
+                last_use[out_nm] = idx
+        for inp_nm in (*node.inputs, *node.effects.reads, *node.effects.mutates):
+            if inp_nm is None:
                 continue
-            if first_birth.get(name) is not None:
-                cand_nbytes[name] = self._aligned_transient_nbytes(
-                    name, val, tile_value_extents
-                )
-
-        eff_align = max(1, int(align))
-        pt_plan: UnifiedPageTablePlan | None = None
-        slot_members: list[list[str]] = []
-        slot_sizes: list[int] = []
-        slot_page_starts: list[int] = []
-        val_to_slot: dict[str, int] = {}
-        raw_bytes = sum(cand_nbytes.values())
-
-        if cand_nbytes:
-            # Build a lightweight shadow graph so solve_unified_page_table packs ONLY
-            # the valid transient candidates with tile-aligned sizes and exact
-            # P2P_VISIBLE / PARALLEL_FORK death lifetimes without mutating graph.nodes.
-            closure = graph._transitive_preds()
-            fork_pairs, enclosing_fork = graph._fork_structure()
-            fork_to_join = {f_idx: j_idx for f_idx, j_idx, _ in fork_pairs}
-            extra_reads_at_op: dict[int, list[str]] = {}
-            for nm in cand_nbytes:
-                birth, deaths, _never_dies = graph._value_birth_and_deaths(
-                    nm, closure, fork_pairs
-                )
-                for d_op in deaths:
-                    extra_reads_at_op.setdefault(d_op, []).append(nm)
-                if birth is not None:
-                    enc = enclosing_fork.get(birth)
-                    if enc is not None and graph.nodes[birth].branch_id != 0:
-                        j_idx = fork_to_join.get(enc)
-                        if j_idx is not None:
-                            extra_reads_at_op.setdefault(j_idx, []).append(nm)
-
-            shadow_vals: dict[str, IRValue] = {}
-            for nm, val in graph.values.items():
-                is_cand = nm in cand_nbytes
-                shadow_vals[nm] = IRValue(
-                    nm,
-                    val.shape,
-                    val.mg_dtype,
-                    cand_nbytes[nm] if is_cand else val.nbytes,
-                    buf_kind=val.buf_kind,
-                    is_persistent=not is_cand,
-                    alias_of=val.alias_of,
-                    alias_byte_off=val.alias_byte_off,
-                    buf_id=-1,
-                    mem_scope=val.mem_scope,
-                )
-
-            shadow_nodes: list[IRNode] = []
-            for idx, nd in enumerate(graph.nodes):
-                seen_in: set[str] = set()
-                s_in: list[str | None] = []
-                for nm in (
-                    list(nd.inputs)
-                    + list(nd.effects.reads)
-                    + list(nd.effects.mutates)
-                    + extra_reads_at_op.get(idx, [])
-                ):
-                    if nm is not None and nm in shadow_vals and nm not in seen_in:
-                        seen_in.add(nm)
-                        s_in.append(nm)
-                seen_out: set[str] = set()
-                s_out: list[str | None] = []
-                for nm in (
-                    list(nd.outputs)
-                    + list(nd.effects.writes)
-                    + list(nd.effects.mutates)
-                ):
-                    if nm is not None and nm in shadow_vals and nm not in seen_out:
-                        seen_out.add(nm)
-                        s_out.append(nm)
-                shadow_nodes.append(
-                    IRNode(nd.kind, nd.mg_dtype, inputs=s_in, outputs=s_out)
-                )
-
-            shadow_graph = MeshIRGraph(nodes=shadow_nodes, values=shadow_vals)
-            pt_plan = solve_unified_page_table(
-                shadow_graph,
-                page_bytes=eff_align,
-                pack_op_scratch=False,
-            )
-            graph.metadata["unified_page_table_plan"] = pt_plan
-
-            ordered_entries = sorted(
-                (ent for nm, ent in pt_plan.entries.items() if nm in cand_nbytes),
-                key=lambda e: (e.page_start, e.first_op, -e.nbytes, e.name),
-            )
-            for ent in ordered_entries:
-                nm = ent.name
-                nb = cand_nbytes[nm]
-                assigned = -1
-                # Prefer reusing a slot with the exact wave-colored page_start.
-                for s_idx, members in enumerate(slot_members):
-                    if slot_page_starts[s_idx] == ent.page_start and not any(
-                        graph.is_co_reachable(nm, other) for other in members
-                    ):
-                        assigned = s_idx
-                        members.append(nm)
-                        slot_sizes[s_idx] = max(slot_sizes[s_idx], nb)
-                        break
-                if assigned < 0:
-                    for s_idx, members in enumerate(slot_members):
-                        if not any(
-                            graph.is_co_reachable(nm, other) for other in members
-                        ):
-                            assigned = s_idx
-                            members.append(nm)
-                            slot_sizes[s_idx] = max(slot_sizes[s_idx], nb)
-                            break
-                if assigned < 0:
-                    assigned = len(slot_members)
-                    slot_members.append([nm])
-                    slot_sizes.append(nb)
-                    slot_page_starts.append(ent.page_start)
-                val_to_slot[nm] = assigned
-                graph.values[nm].buf_id = assigned
-
-        offset = 0
-        slot_specs: list[WorkspaceSlotSpec] = []
-        for s_idx, size in enumerate(slot_sizes):
-            offset = (offset + eff_align - 1) & ~(eff_align - 1)
-            members_t = tuple(slot_members[s_idx])
-            slot_scope = (
-                MemScope.P2P_VISIBLE
-                if any(
-                    graph.values[m].mem_scope == MemScope.P2P_VISIBLE
-                    for m in members_t
-                )
-                else MemScope.TRANSIENT_ARENA
-            )
-            slot_specs.append(
-                WorkspaceSlotSpec(
-                    slot_id=s_idx,
-                    byte_offset=offset,
-                    nbytes=size,
-                    align=eff_align,
-                    value_names=members_t,
-                    mem_scope=slot_scope,
-                )
-            )
-            offset += size
-
-        # Reserve static aligned scratch slots for SM120 draft ops (zero per-step HBM allocs!)
-        draft_scratch_ops = (
-            MG_OP_DRAFT_GATHER_GQA_FWD,
-            MG_OP_DRAFT_GATHER_GQA_BWD,
-            MG_OP_DRAFT_GATHER_GQA_BWD_CTX,
-            MG_OP_LM_HEAD_TOPK_CE_BWD,
-            MG_OP_OPT_MUON_NS,
-        )
-        draft_scratch_max = 0
-        draft_scratch_nodes: list[IRNode] = []
-        for node in graph.nodes:
-            if (
-                node.kind in draft_scratch_ops
-                and node.attrs.get("lowering_target") == LoweringTarget.SM120_CERTIFIED_TC_CUDA
-            ):
-                sb = int(node.attrs.get("scratch_bytes", 0))
-                if sb > 0:
-                    draft_scratch_max = max(draft_scratch_max, sb)
-                    draft_scratch_nodes.append(node)
-        if draft_scratch_max > 0 and draft_scratch_nodes:
-            # Draft ops execute sequentially on the graph stream and can safely alias
-            # a single bounded aligned scratch slot (always < 4 MiB for LM head).
-            offset = (offset + eff_align - 1) & ~(eff_align - 1)
-            draft_slot_id = len(slot_specs)
-            aligned_sb = (draft_scratch_max + eff_align - 1) & ~(eff_align - 1)
-            slot_specs.append(
-                WorkspaceSlotSpec(
-                    slot_id=draft_slot_id,
-                    byte_offset=offset,
-                    nbytes=aligned_sb,
-                    align=eff_align,
-                    value_names=("__sm120_draft_scratch",),
-                    mem_scope=MemScope.TRANSIENT_ARENA,
-                )
-            )
-            slot_sizes.append(aligned_sb)
-            for node in draft_scratch_nodes:
-                node.attrs["workspace_slot_id"] = draft_slot_id
-                node.attrs["workspace_byte_offset"] = offset
-                node.attrs["workspace_nbytes"] = aligned_sb
-            offset += aligned_sb
-
-        workspace_plan = ScopedWorkspacePlan(
-            scope_id=scope_id,
-            stream_key=stream_key,
-            capture_safe=capture_safe,
-            total_bytes=offset,
-            slots=tuple(slot_specs),
-            escaped_values=tuple(sorted(escaped)),
-        )
-        workspace_plan.validate(graph)
-
-        for idx, node in enumerate(graph.nodes):
-            if node.cert is None:
-                w_kind = (
-                    "weak_bisim"
-                    if node.numerics == NumericsContract.BIT_EXACT
-                    else "bounded_rounding"
-                )
-                node.cert = LoweringCertificate(
-                    node_idx=idx,
-                    witnesses=(
-                        EquivalenceWitness(
-                            kind=w_kind,
-                            rule=f"sm120_ir_op_{node.kind}",
-                        ),
-                    ),
-                    uniform_barrier_ok=True,
-                    alignment_ok=True,
-                    workspace_scope_id=scope_id,
-                )
+            if inp_nm not in first_def:
+                escaped.add(inp_nm)
             else:
-                node.cert = replace(
-                    node.cert,
-                    node_idx=idx,
-                    workspace_scope_id=node.cert.workspace_scope_id or scope_id,
-                )
+                last_use[inp_nm] = idx
 
-        plan = ArenaSlotPlan(
-            value_to_slot=val_to_slot,
-            slot_sizes=slot_sizes,
-            raw_transient_bytes=raw_bytes,
-            aliased_arena_bytes=sum(slot_sizes),
-            escaped_values=tuple(sorted(escaped)),
-            workspace_plan=workspace_plan,
-            page_table_plan=pt_plan,
+    lifetimes: list[BufferLifetime] = []
+    for nm, val in graph.values.items():
+        if (
+            val.buf_kind != MG_BUF_TRANSIENT
+            or val.is_persistent
+            or val.alias_of is not None
+            or val.nbytes <= 0
+            or nm in escaped
+            or nm not in first_def
+            or val.mem_scope in (MemScope.KV_POOL, MemScope.DEVICE_EPOCH_STATE)
+        ):
+            continue
+        lifetimes.append(
+            BufferLifetime(
+                buf_id=nm,
+                size_bytes=int(val.nbytes),
+                def_step=first_def[nm],
+                last_use_step=max(first_def[nm], last_use.get(nm, first_def[nm])),
+                align_bytes=max(1, int(align)),
+            )
         )
-        graph.pass_log.append(
-            f"PassPlanTransientArena(slots={len(slot_sizes)}, "
-            f"raw={raw_bytes}, aliased={plan.aliased_arena_bytes}, "
-            f"pt_pages={pt_plan.total_pages if pt_plan is not None else 0}, "
-            f"scope={scope_id})"
-        )
-        return plan
+    plan = pass_allocate_wave_arena_slots(lifetimes)
+    for slot in plan.buffer_slots:
+        if slot.buf_id in graph.values:
+            graph.values[slot.buf_id].buf_id = int(slot.slot_index)
+    graph.pass_log.append(
+        f"pass_allocate_wave_arena_slots(buffers={len(plan.buffer_slots)}, "
+        f"raw={plan.unaliased_activation_bytes}, peak={plan.peak_activation_bytes})"
+    )
+    return plan
 
 
 def run_sm120_ir_pipeline(
     graph: MeshIRGraph,
     config: SasserCompileConfig | None = None,
-) -> tuple[MeshIRGraph, ArenaSlotPlan]:
-    """Execute the complete feed-forward SM120 IR pass pipeline."""
+) -> tuple[MeshIRGraph, WaveArenaPlan]:
+    """Execute the feed-forward SM120 IR pass pipeline with canonical ``wave_arena_ir`` packing."""
     cfg = config or SasserCompileConfig()
     PassTileAlgebraify(SM120_TILE_ALGEBRA).run(graph)
     PassMatchStereotypicalPatterns(cfg).run(graph)
@@ -1857,24 +1304,8 @@ def run_sm120_ir_pipeline(
     PassSelectSm120Lowering(cfg).run(graph)
     PassHoistTransientBuffers().run(graph)
     PassBuildPartialOrderAndEffects().run(graph)
-    arena_plan = PassPlanTransientArena().run(graph)
+    arena_plan = _plan_wave_arena_for_ir_graph(graph)
     return graph, arena_plan
-
-
-# ---- Topological & Aliasing Legality Helpers for FX Graph Rewriting ----
-
-
-def _fx_node_order(graph: fx.Graph) -> dict[fx.Node, int]:
-    return {n: idx for idx, n in enumerate(graph.nodes)}
-
-
-def _has_mutation_between(
-    graph_nodes: list[fx.Node], start_idx: int, end_idx: int
-) -> bool:
-    for idx in range(start_idx + 1, end_idx):
-        if _is_potentially_mutating(graph_nodes[idx]):
-            return True
-    return False
 
 
 def _can_safely_fuse_at_norm(
@@ -1887,14 +1318,9 @@ def _can_safely_fuse_at_norm(
     fused_inputs: tuple[fx.Node, ...],
 ) -> bool:
     """Prove inserting fused op before ``norm_fx`` creates no cycles, use-before-def, or mutation reorder."""
-    start_idx = order[earliest_src]
-    norm_idx = order[norm_fx]
-    if start_idx >= norm_idx:
+    start_idx, norm_idx = order[earliest_src], order[norm_fx]
+    if start_idx >= norm_idx or add_fx in fused_inputs or earliest_src in fused_inputs:
         return False
-    # Reject self-referential weight/input (e.g. rms_norm(add, add)) that would cycle on replace
-    if add_fx in fused_inputs or earliest_src in fused_inputs:
-        return False
-    # Preserve residual memory layout: fused kernel produces contiguous residual
     add_val = add_fx.meta.get("val")
     if isinstance(add_val, torch.Tensor):
         try:
@@ -1902,23 +1328,22 @@ def _can_safely_fuse_at_norm(
                 return False
         except Exception:
             return False
-    # All inputs to the fused op must strictly precede norm_fx
     if any(order[inp] >= norm_idx for inp in fused_inputs):
         return False
-    # No mutating op between earliest fused node and norm_fx (prevents reading post-mutation alias!)
-    if _has_mutation_between(graph_nodes, start_idx, norm_idx):
+    if any(_is_potentially_mutating(graph_nodes[i]) for i in range(start_idx + 1, norm_idx)):
         return False
-    # Every OTHER user of add_fx (besides norm_fx) must strictly follow norm_fx so replacing
-    # add_fx with getitem(fused, 1) inserted before norm_fx never creates use-before-def or a cycle!
-    for user in add_fx.users:
-        if user is norm_fx:
-            continue
-        if order[user] <= norm_idx:
-            return False
-    return True
+    return all(order[u] > norm_idx for u in add_fx.users if u is not norm_fx)
 
 
-# ---- Direct FX Graph Rewriter (Zero PyTorch Inductor on Hot Path) ----
+def _resolve_draft_sasser_target(kind: int) -> Any:
+    return {
+        MG_OP_DRAFT_GATHER_GQA_FWD: torch.ops.vllm_sasser.draft_gather_gqa_fwd.default,
+        MG_OP_DRAFT_GATHER_GQA_BWD: torch.ops.vllm_sasser.draft_gather_gqa_bwd.default,
+        MG_OP_DRAFT_GATHER_GQA_BWD_CTX: torch.ops.vllm_sasser.draft_gather_gqa_bwd_ctx.default,
+        MG_OP_OPT_ADAMW: torch.ops.vllm_sasser.opt_adamw_step.default,
+        MG_OP_OPT_MUON_NS: torch.ops.vllm_sasser.opt_muon_ns_step.default,
+        MG_OP_LM_HEAD_TOPK_CE_BWD: torch.ops.vllm_sasser.lm_head_topk_ce_bwd.default,
+    }[kind]
 
 
 def lower_fx_graph_to_sm120_sass(
@@ -1932,10 +1357,7 @@ def lower_fx_graph_to_sm120_sass(
     ir_graph, fx_map = lift_fx_to_mesh_ir(graph)
     ir_graph, arena_plan = run_sm120_ir_pipeline(ir_graph, cfg)
 
-    # Track live replacement FX node per original value name so chained matches
-    # (e.g. linear1 -> linear2 or add+rmsnorm -> linear) NEVER resurrect replaced producers!
     live_fx: dict[str, fx.Node] = dict(fx_map)
-
     matched_add_rms = 0
     matched_gemv = 0
     matched_recurrent_carry = 0
@@ -1945,38 +1367,15 @@ def lower_fx_graph_to_sm120_sass(
     replaced_nodes: list[fx.Node] = []
 
     for ir_node in ir_graph.nodes:
-        # Bind lifted factorized SM120 draft/opt ops to sm120_backend (vllm_sasser::*)
         if (
             cfg.enable_sm120_draft_kernels
-            and ir_node.kind
-            in (
-                MG_OP_DRAFT_GATHER_GQA_FWD,
-                MG_OP_DRAFT_GATHER_GQA_BWD,
-                MG_OP_DRAFT_GATHER_GQA_BWD_CTX,
-                MG_OP_LM_HEAD_TOPK_CE_BWD,
-                MG_OP_OPT_ADAMW,
-                MG_OP_OPT_MUON_NS,
-            )
+            and ir_node.kind in _DRAFT_CERT_RULES
             and ir_node.attrs.get("lowering_target") == LoweringTarget.SM120_CERTIFIED_TC_CUDA
         ):
             fx_n = fx_map.get(str(ir_node.attrs.get("fx_node")))
             if fx_n is not None and fx_n.graph is graph:
                 from . import sm120_backend as _sm120_backend  # noqa: F401
 
-                if ir_node.kind == MG_OP_DRAFT_GATHER_GQA_FWD:
-                    sasser_target = torch.ops.vllm_sasser.draft_gather_gqa_fwd.default
-                elif ir_node.kind == MG_OP_DRAFT_GATHER_GQA_BWD:
-                    sasser_target = torch.ops.vllm_sasser.draft_gather_gqa_bwd.default
-                elif ir_node.kind == MG_OP_DRAFT_GATHER_GQA_BWD_CTX:
-                    sasser_target = torch.ops.vllm_sasser.draft_gather_gqa_bwd_ctx.default
-                elif ir_node.kind == MG_OP_OPT_ADAMW:
-                    sasser_target = torch.ops.vllm_sasser.opt_adamw_step.default
-                elif ir_node.kind == MG_OP_OPT_MUON_NS:
-                    sasser_target = torch.ops.vllm_sasser.opt_muon_ns_step.default
-                else:
-                    sasser_target = torch.ops.vllm_sasser.lm_head_topk_ce_bwd.default
-
-                # Rewrite mesh::* -> vllm_sasser::* preserving live inputs & metadata
                 new_args = tuple(
                     live_fx[a.name] if isinstance(a, fx.Node) and a.name in live_fx else a
                     for a in fx_n.args
@@ -1987,7 +1386,9 @@ def lower_fx_graph_to_sm120_sass(
                 }
                 with graph.inserting_before(fx_n):
                     bound_call = graph.call_function(
-                        sasser_target, args=new_args, kwargs=new_kwargs
+                        _resolve_draft_sasser_target(ir_node.kind),
+                        args=new_args,
+                        kwargs=new_kwargs,
                     )
                     if "val" in fx_n.meta:
                         bound_call.meta["val"] = fx_n.meta["val"]
@@ -1995,9 +1396,6 @@ def lower_fx_graph_to_sm120_sass(
                         "backend": "sm120_backend",
                         "library": "libsm120_contract_ops.so",
                         "op_kind": int(ir_node.kind),
-                        "workspace_slot_id": ir_node.attrs.get("workspace_slot_id"),
-                        "workspace_byte_offset": ir_node.attrs.get("workspace_byte_offset", 0),
-                        "workspace_nbytes": ir_node.attrs.get("workspace_nbytes", 0),
                     }
                 fx_n.replace_all_uses_with(bound_call)
                 live_fx[fx_n.name] = bound_call
@@ -2005,7 +1403,6 @@ def lower_fx_graph_to_sm120_sass(
                 matched_draft_ops += 1
             continue
 
-        # Hoisted Walsh-antithetic FWHT-64 activation pack (shared across consumers via CSE)
         if (
             cfg.enable_wcodec_blk64
             and ir_node.kind == MG_OP_BLOCK_SPLIT_PACK
@@ -2017,7 +1414,6 @@ def lower_fx_graph_to_sm120_sass(
         ):
             x_fx = live_fx[str(ir_node.inputs[0])]
             walsh_row = (int(ir_node.u[7]) >> 16) & 63
-            out_nm = str(ir_node.outputs[0])
             with graph.inserting_after(x_fx):
                 pack_call = graph.call_function(
                     torch.ops.vllm_sasser.fwht64_antithetic_pack_bf16.default,
@@ -2025,11 +1421,10 @@ def lower_fx_graph_to_sm120_sass(
                 )
                 if "val" in x_fx.meta:
                     pack_call.meta["val"] = x_fx.meta["val"]
-            live_fx[out_nm] = pack_call
+            live_fx[str(ir_node.outputs[0])] = pack_call
             matched_fwht_pack += 1
             continue
 
-        # Generalized Block-64 WCodec linear (LUT4_16, HAD_INT4/6/8, SEL2_HAD_INT4/6, ResidualCode)
         if (
             cfg.enable_wcodec_blk64
             and ir_node.kind == MG_OP_WCODEC_LINEAR
@@ -2044,34 +1439,21 @@ def lower_fx_graph_to_sm120_sass(
                 "mesh::residual_codec_linear.default",
                 "mesh::residual_codec_linear",
             ):
-                x_nm = str(ir_node.inputs[0])
-                wp_nm = str(ir_node.inputs[1])
+                x_nm, wp_nm = str(ir_node.inputs[0]), str(ir_node.inputs[1])
                 if x_nm in live_fx and wp_nm in live_fx:
-                    x_fx = live_fx[x_nm]
-                    wp_fx = live_fx[wp_nm]
+                    x_fx, wp_fx = live_fx[x_nm], live_fx[wp_nm]
                     ws_fx = live_fx.get(str(ir_node.inputs[2])) if (len(ir_node.inputs) > 2 and ir_node.inputs[2] is not None) else None
                     wm_fx = live_fx.get(str(ir_node.inputs[3])) if (len(ir_node.inputs) > 3 and ir_node.inputs[3] is not None) else None
-                    codec_id = int(ir_node.u[3])
-                    n_out = int(ir_node.u[1])
-                    k_in = int(ir_node.u[2])
-                    softcap = float(ir_node.f[0])
-                    skip_fwht = (int(ir_node.u[6]) & 1) != 0
-                    depth_idx = int(ir_node.attrs.get("antithetic_depth_idx", 0)) & 63
                     is_res = tname.startswith("mesh::residual_codec_linear")
                     with graph.inserting_before(wc_fx):
                         wc_call = graph.call_function(
                             torch.ops.vllm_sasser.wcodec_blk64_linear.default,
                             args=(
-                                x_fx,
-                                wp_fx,
-                                ws_fx,
-                                wm_fx,
-                                codec_id,
-                                n_out,
-                                k_in,
-                                0.0 if is_res else softcap,
-                                depth_idx,
-                                skip_fwht,
+                                x_fx, wp_fx, ws_fx, wm_fx,
+                                int(ir_node.u[3]), int(ir_node.u[1]), int(ir_node.u[2]),
+                                0.0 if is_res else float(ir_node.f[0]),
+                                int(ir_node.attrs.get("antithetic_depth_idx", 0)) & 63,
+                                (int(ir_node.u[6]) & 1) != 0,
                             ),
                         )
                         if "val" in wc_fx.meta:
@@ -2079,10 +1461,8 @@ def lower_fx_graph_to_sm120_sass(
                         final_call = wc_call
                         if is_res and len(ir_node.inputs) >= 8 and ir_node.inputs[6] in live_fx and ir_node.inputs[7] in live_fx:
                             orig_x_fx = live_fx.get(wc_fx.args[0].name, wc_fx.args[0]) if isinstance(wc_fx.args[0], fx.Node) else x_fx
-                            ur_fx = live_fx[str(ir_node.inputs[6])]
-                            vr_fx = live_fx[str(ir_node.inputs[7])]
-                            zr = graph.call_function(torch.nn.functional.linear, args=(orig_x_fx, vr_fx))
-                            res_y = graph.call_function(torch.nn.functional.linear, args=(zr, ur_fx))
+                            zr = graph.call_function(torch.nn.functional.linear, args=(orig_x_fx, live_fx[str(ir_node.inputs[7])]))
+                            res_y = graph.call_function(torch.nn.functional.linear, args=(zr, live_fx[str(ir_node.inputs[6])]))
                             final_call = graph.call_function(operator.add, args=(wc_call, res_y))
                             if "val" in wc_fx.meta:
                                 final_call.meta["val"] = wc_fx.meta["val"]
@@ -2092,7 +1472,6 @@ def lower_fx_graph_to_sm120_sass(
                     matched_wcodec_blk64 += 1
                     continue
 
-        # Explicit or auto-rewritten Decay-Aware ΣΔ Recurrent Carry Step
         if cfg.enable_recurrent_carry and ir_node.kind == MG_OP_RECURRENT_CARRY_STEP:
             h_nm = ir_node.inputs[0] if len(ir_node.inputs) > 0 else None
             ci8_nm = ir_node.inputs[1] if len(ir_node.inputs) > 1 else None
@@ -2101,10 +1480,9 @@ def lower_fx_graph_to_sm120_sass(
             dec_nm = ir_node.inputs[4] if len(ir_node.inputs) > 4 else None
             out0_nm = ir_node.outputs[0] if ir_node.outputs else None
             if h_nm in live_fx and u_nm in live_fx and out0_nm is not None:
-                h_fx = live_fx[str(h_nm)]
+                h_fx, u_fx = live_fx[str(h_nm)], live_fx[str(u_nm)]
                 ci8_fx = live_fx.get(str(ci8_nm)) if ci8_nm is not None else None
                 csc_fx = live_fx.get(str(csc_nm)) if csc_nm is not None else None
-                u_fx = live_fx[str(u_nm)]
                 dec_fx = live_fx.get(str(dec_nm)) if dec_nm is not None else None
                 omd = (int(ir_node.u[2]) & 4) != 0
                 orig_fx = fx_map.get(str(ir_node.attrs.get("fx_node", out0_nm)))
@@ -2133,7 +1511,6 @@ def lower_fx_graph_to_sm120_sass(
                             if len(ir_node.outputs) > 2 and ir_node.outputs[2] is not None:
                                 live_fx[str(ir_node.outputs[2])] = os_n
                     replaced_nodes.append(orig_fx)
-                    # Also collect dead mul/rsub producers from auto-fused gated recurrence
                     if not is_explicit:
                         for arg in orig_fx.args:
                             if isinstance(arg, fx.Node) and arg not in (h_fx, u_fx):
@@ -2150,45 +1527,34 @@ def lower_fx_graph_to_sm120_sass(
             continue
 
         graph_nodes = list(graph.nodes)
-        order = _fx_node_order(graph)
+        order = {n: idx for idx, n in enumerate(graph_nodes)}
 
         if ir_node.kind == SM120_OP_FUSED_ADD_RMS_NORM:
-            add_name = str(ir_node.attrs.get("fx_add_node"))
-            norm_name = str(ir_node.attrs.get("fx_norm_node"))
-            add_fx = fx_map.get(add_name)
-            norm_fx = fx_map.get(norm_name)
+            add_name, norm_name = str(ir_node.attrs.get("fx_add_node")), str(ir_node.attrs.get("fx_norm_node"))
+            add_fx, norm_fx = fx_map.get(add_name), fx_map.get(norm_name)
             if add_fx is None or norm_fx is None:
                 continue
-            x_fx = live_fx[str(ir_node.inputs[0])]
-            res_fx = live_fx[str(ir_node.inputs[1])]
-            w_fx = live_fx[str(ir_node.inputs[2])]
+            x_fx, res_fx, w_fx = live_fx[str(ir_node.inputs[0])], live_fx[str(ir_node.inputs[1])], live_fx[str(ir_node.inputs[2])]
             if not _can_safely_fuse_at_norm(
-                graph_nodes,
-                order,
-                earliest_src=add_fx,
-                add_fx=add_fx,
-                norm_fx=norm_fx,
+                graph_nodes, order, earliest_src=add_fx, add_fx=add_fx, norm_fx=norm_fx,
                 fused_inputs=(x_fx, res_fx, w_fx),
             ):
                 continue
-            eps = float(ir_node.f[0])
             with graph.inserting_before(norm_fx):
                 fused_call = graph.call_function(
                     torch.ops.vllm_sasser.fused_add_rmsnorm_bf16.default,
-                    args=(x_fx, res_fx, w_fx, eps),
+                    args=(x_fx, res_fx, w_fx, float(ir_node.f[0])),
                 )
                 y_node = graph.call_function(operator.getitem, args=(fused_call, 0))
                 res_out_node = graph.call_function(operator.getitem, args=(fused_call, 1))
-                y_val = norm_fx.meta.get("val")
-                r_val = add_fx.meta.get("val")
+                y_val, r_val = norm_fx.meta.get("val"), add_fx.meta.get("val")
                 if isinstance(y_val, torch.Tensor) and isinstance(r_val, torch.Tensor):
                     fused_call.meta["val"] = (y_val, r_val)
                     y_node.meta["val"] = y_val
                     res_out_node.meta["val"] = r_val
             norm_fx.replace_all_uses_with(y_node)
             add_fx.replace_all_uses_with(res_out_node)
-            live_fx[norm_name] = y_node
-            live_fx[add_name] = res_out_node
+            live_fx[norm_name], live_fx[add_name] = y_node, res_out_node
             replaced_nodes.extend([norm_fx, add_fx])
             matched_add_rms += 1
 
@@ -2197,8 +1563,7 @@ def lower_fx_graph_to_sm120_sass(
             lin_fx = fx_map.get(lin_name)
             if lin_fx is None:
                 continue
-            x_fx = live_fx[str(ir_node.inputs[0])]
-            w_fx = live_fx[str(ir_node.inputs[1])]
+            x_fx, w_fx = live_fx[str(ir_node.inputs[0])], live_fx[str(ir_node.inputs[1])]
             orig_t_fx = (
                 lin_fx.args[1]
                 if ir_node.attrs.get("via_mm_t") and isinstance(lin_fx.args[1], fx.Node)
@@ -2206,8 +1571,7 @@ def lower_fx_graph_to_sm120_sass(
             )
             with graph.inserting_before(lin_fx):
                 gemv_call = graph.call_function(
-                    torch.ops.vllm_sasser.skinny_gemv_bf16.default,
-                    args=(x_fx, w_fx),
+                    torch.ops.vllm_sasser.skinny_gemv_bf16.default, args=(x_fx, w_fx)
                 )
                 if "val" in lin_fx.meta:
                     gemv_call.meta["val"] = lin_fx.meta["val"]
@@ -2218,7 +1582,6 @@ def lower_fx_graph_to_sm120_sass(
                 replaced_nodes.append(orig_t_fx)
             matched_gemv += 1
 
-    # Selectively erase ONLY our replaced nodes that now have zero users (iterate to fixpoint for chains).
     if replaced_nodes:
         erased: set[fx.Node] = set()
         for _ in range(3):
@@ -2232,13 +1595,7 @@ def lower_fx_graph_to_sm120_sass(
                 break
         graph.lint()
 
-    total_matched = (
-        matched_add_rms
-        + matched_gemv
-        + matched_recurrent_carry
-        + matched_fwht_pack
-        + matched_wcodec_blk64
-    )
+    total_matched = matched_add_rms + matched_gemv + matched_recurrent_carry + matched_fwht_pack + matched_wcodec_blk64
     if cfg.preload_kernels and total_matched > 0 and is_sm120_cuda_device():
         preload_sm120_kernels()
 
@@ -2248,11 +1605,7 @@ def lower_fx_graph_to_sm120_sass(
             ir_node.kind in _SM120_LOWERABLE_CANDIDATE_KINDS
             and ir_node.attrs.get("lowering_target") == LoweringTarget.REJECTED
         ):
-            fx_label = (
-                ir_node.attrs.get("fx_node")
-                or ir_node.attrs.get("fx_norm_node")
-                or f"kind={int(ir_node.kind)}"
-            )
+            fx_label = ir_node.attrs.get("fx_node") or ir_node.attrs.get("fx_norm_node") or f"kind={int(ir_node.kind)}"
             reason = str(ir_node.attrs.get("rejection_reason", "rejected_by_sm120_selector"))
             rejected_reasons.append(f"{fx_label}(kind={int(ir_node.kind)}): {reason}")
 
@@ -2270,19 +1623,11 @@ def lower_fx_graph_to_sm120_sass(
         rejected_reasons=tuple(rejected_reasons),
         pass_log=tuple(ir_graph.pass_log),
         arena_plan=arena_plan,
-        workspace_scope_id=(
-            arena_plan.workspace_plan.scope_id
-            if arena_plan.workspace_plan is not None
-            else None
-        ),
+        workspace_scope_id="sm120_wave_arena",
         certificates=tuple(n.cert for n in ir_graph.nodes if n.cert is not None),
         tile_algebra_summary=dict(ir_graph.metadata.get("tile_algebra_stats", {})),
-        recurrent_codec_certificate=dict(
-            ir_graph.metadata.get("recurrent_codec_certificate", {})
-        ),
-        hoisted_fwht_ops=sum(
-            1 for n in ir_graph.nodes if n.attrs.get("hoisted_fwht64")
-        ),
+        recurrent_codec_certificate=dict(ir_graph.metadata.get("recurrent_codec_certificate", {})),
+        hoisted_fwht_ops=sum(1 for n in ir_graph.nodes if n.attrs.get("hoisted_fwht64")),
     )
 
 
@@ -2445,82 +1790,6 @@ DONE:
 """
 
 
-def _analyze_fx_graph_for_sm120(
-    graph: fx.Graph,
-    cfg: SasserCompileConfig,
-) -> SasserLoweringReport:
-    """Non-mutating SM120 IR lift + pass analysis used prior to whole-graph execution."""
-    fx_count = len(list(graph.nodes))
-    ir_graph, _ = lift_fx_to_mesh_ir(graph)
-    ir_graph, arena_plan = run_sm120_ir_pipeline(ir_graph, cfg)
-
-    matched_add_rms = 0
-    matched_gemv = 0
-    matched_recurrent_carry = 0
-    matched_fwht_pack = 0
-    matched_wcodec_blk64 = 0
-    matched_draft_ops = 0
-    rejected_reasons: list[str] = []
-
-    draft_kinds = (
-        MG_OP_DRAFT_GATHER_GQA_FWD,
-        MG_OP_DRAFT_GATHER_GQA_BWD,
-        MG_OP_DRAFT_GATHER_GQA_BWD_CTX,
-        MG_OP_LM_HEAD_TOPK_CE_BWD,
-        MG_OP_OPT_ADAMW,
-        MG_OP_OPT_MUON_NS,
-    )
-    for ir_node in ir_graph.nodes:
-        lt = ir_node.attrs.get("lowering_target")
-        if ir_node.kind in _SM120_LOWERABLE_CANDIDATE_KINDS and lt == LoweringTarget.REJECTED:
-            fx_label = (
-                ir_node.attrs.get("fx_node")
-                or ir_node.attrs.get("fx_norm_node")
-                or f"kind={int(ir_node.kind)}"
-            )
-            reason = str(ir_node.attrs.get("rejection_reason", "rejected_by_sm120_selector"))
-            rejected_reasons.append(f"{fx_label}(kind={int(ir_node.kind)}): {reason}")
-        elif ir_node.kind == SM120_OP_FUSED_ADD_RMS_NORM and lt == LoweringTarget.SM120_LITERAL_SASS:
-            matched_add_rms += 1
-        elif ir_node.kind == SM120_OP_SKINNY_GEMV_BF16 and lt == LoweringTarget.SM120_LITERAL_SASS:
-            matched_gemv += 1
-        elif cfg.enable_sm120_draft_kernels and ir_node.kind in draft_kinds and lt == LoweringTarget.SM120_CERTIFIED_TC_CUDA:
-            matched_draft_ops += 1
-        elif cfg.enable_wcodec_blk64 and ir_node.kind == MG_OP_BLOCK_SPLIT_PACK and ir_node.attrs.get("hoisted_fwht64"):
-            matched_fwht_pack += 1
-        elif cfg.enable_wcodec_blk64 and ir_node.kind == MG_OP_WCODEC_LINEAR:
-            matched_wcodec_blk64 += 1
-        elif cfg.enable_recurrent_carry and ir_node.kind == MG_OP_RECURRENT_CARRY_STEP:
-            matched_recurrent_carry += 1
-
-    return SasserLoweringReport(
-        fx_nodes_before=fx_count,
-        fx_nodes_after=fx_count,
-        ir_nodes=len(ir_graph.nodes),
-        matched_add_rmsnorm=matched_add_rms,
-        matched_skinny_gemv=matched_gemv,
-        matched_recurrent_carry=matched_recurrent_carry,
-        matched_fwht_pack=matched_fwht_pack,
-        matched_wcodec_blk64=matched_wcodec_blk64,
-        matched_draft_ops=matched_draft_ops,
-        rejected_ops=len(rejected_reasons),
-        rejected_reasons=tuple(rejected_reasons),
-        pass_log=tuple(ir_graph.pass_log),
-        arena_plan=arena_plan,
-        workspace_scope_id=(
-            arena_plan.workspace_plan.scope_id
-            if arena_plan.workspace_plan is not None
-            else None
-        ),
-        certificates=tuple(n.cert for n in ir_graph.nodes if n.cert is not None),
-        tile_algebra_summary=dict(ir_graph.metadata.get("tile_algebra_stats", {})),
-        recurrent_codec_certificate=dict(
-            ir_graph.metadata.get("recurrent_codec_certificate", {})
-        ),
-        hoisted_fwht_ops=sum(1 for n in ir_graph.nodes if n.attrs.get("hoisted_fwht64")),
-    )
-
-
 def compile_fx_cuda_sass(
     gm: fx.GraphModule | Any,
     config: SasserCompileConfig | None = None,
@@ -2536,31 +1805,27 @@ def compile_fx_cuda_sass(
     fabric: Any = None,
     participants: Sequence[Any] | None = None,
 ) -> tuple[Any, SasserLoweringReport]:
-    """Compile an FX GraphModule / ExportedProgram to SM120 native execution (fail-closed).
+    """Compile an FX GraphModule / ExportedProgram / nn.Module to SM120 native execution (fail-closed).
 
-    When ``use_whole_graph=True`` (default), lowers the entire graph non-destructively
-    into a single-call C++/CUDA-Graph ``CompiledSM120MeshGraph`` (``sm120_graph_exec.cu``)
-    with zero ``gm.recompile()`` mutation and zero per-op Python dispatch loops.
-    Pass ``use_whole_graph=False`` to explicitly request the in-place FX rewrite
-    diagnostic plan.
+    When ``use_whole_graph=True`` (default), routes directly to the single-call C++/CUDA-Graph
+    ``CompiledSM120MeshGraph`` (``sm120_graph_exec.cu``) with zero ``gm.recompile()`` mutation.
+    Pass ``use_whole_graph=False`` to explicitly request in-place FX op binding.
     """
     cfg = config or SasserCompileConfig()
 
     if use_whole_graph:
         from .sm120_backend import CompiledSM120MeshGraph, UnsupportedMeshIROpError
 
+        if cfg.require_sm120_device and not is_sm120_cuda_device():
+            raise UnsupportedSm120OpError(
+                "SM120 fail-closed compilation rejected: require_sm120_device=True but device is not SM120 CUDA"
+            )
         fx_graph: fx.Graph | None = (
             gm.graph
             if isinstance(gm, fx.GraphModule)
             else (gm.graph_module.graph if hasattr(gm, "graph_module") else None)
         )
-        report = _analyze_fx_graph_for_sm120(fx_graph, cfg) if fx_graph is not None else None
-        if report is not None and cfg.strict_fail_closed and report.rejected_ops > 0:
-            reasons = "; ".join(report.rejected_reasons)
-            raise UnsupportedSm120OpError(
-                f"SM120 fail-closed compilation rejected {report.rejected_ops} candidate op(s) "
-                f"(zero fallbacks): {reasons}"
-            )
+        fx_count = len(list(fx_graph.nodes)) if fx_graph is not None else 0
         try:
             compiled = CompiledSM120MeshGraph(
                 gm,
@@ -2573,24 +1838,21 @@ def compile_fx_cuda_sass(
                 fabric=fabric,
                 participants=participants,
             )
-            if report is None:
-                report = SasserLoweringReport(
-                    fx_nodes_before=0,
-                    fx_nodes_after=0,
-                    ir_nodes=len(compiled.ir_graph.nodes),
-                    pass_log=tuple(compiled.ir_passes),
-                )
-            report.whole_graph_compiled = True
-            report.whole_graph_num_ops = int(compiled.num_ops)
-            report.whole_graph_arena_bytes = int(compiled.arena_bytes)
+            report = SasserLoweringReport(
+                fx_nodes_before=fx_count,
+                fx_nodes_after=fx_count,
+                ir_nodes=len(compiled.ir_graph.nodes),
+                pass_log=tuple(compiled.ir_passes),
+                whole_graph_compiled=True,
+                whole_graph_num_ops=int(compiled.num_ops),
+                whole_graph_arena_bytes=int(compiled.arena_bytes),
+            )
             return compiled, report
         except (UnsupportedMeshIROpError, NotImplementedError, ValueError, TypeError) as exc:
             if require_whole_graph or not isinstance(gm, fx.GraphModule):
                 raise UnsupportedSm120OpError(
                     f"SM120 whole-graph compilation failed (zero fallbacks): {exc}"
                 ) from exc
-            # Backwards-compatible FX rewrite diagnostic fallback for FX-rewrite-only
-            # GraphModules (e.g. symbolic shapes or backward draft ops not yet in sm120_graph_exec.cu).
             rw_report = lower_fx_graph_to_sm120_sass(gm.graph, config=cfg)
             if cfg.strict_fail_closed and rw_report.rejected_ops > 0:
                 reasons = "; ".join(rw_report.rejected_reasons)
@@ -2661,19 +1923,15 @@ __all__ = [
     "SM120_TILE_MONOID_C1_WELFORD",
     "SM120_TILE_MONOID_C2_AFFINE_SCAN",
     "SM120_TILE_MONOID_OVERWRITE",
-    "ArenaSlotPlan",
     "CompiledSM120MeshGraph",
     "LoweringTarget",
     "PassBuildPartialOrderAndEffects",
     "PassMatchStereotypicalPatterns",
-    "PassPlanTransientArena",
     "PassSelectSm120Lowering",
     "SasserCompileConfig",
     "SasserLoweringReport",
-    "ScopedWorkspacePlan",
     "Sm120FlowGraphPlan",
     "UnsupportedSm120OpError",
-    "WorkspaceSlotSpec",
     "build_sm120_nic_await_fold_op",
     "build_sm120_nic_publish_op",
     "build_sm120_stream_join_op",
