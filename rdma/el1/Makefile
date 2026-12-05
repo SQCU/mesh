@@ -16,10 +16,16 @@ LDFLAGS  := -nostdlib -Xlinker -kext -lkmodc++ -lkmod -lcc_kext
 
 LIB    := build/libmesh-direct-nhi.a
 
-.PHONY: all kext ctl lib audit clean
+.PHONY: all kext kext-darwin25 ctl lib audit clean
 all: $(BIN) $(LIB) $(CTL) audit
 
 kext: $(BIN)
+kext-darwin25: $(NAME).cpp Info.plist
+	mkdir -p build-darwin25/$(NAME).kext/Contents/MacOS
+	$(CLANGXX) $(CXXFLAGS) -DMESH_UK_DARWIN25=1 $(LDFLAGS) -o build-darwin25/$(NAME).kext/Contents/MacOS/$(NAME) $(NAME).cpp
+	cp Info.plist build-darwin25/$(NAME).kext/Contents/Info.plist
+	codesign -f -s - build-darwin25/$(NAME).kext
+	python3 ../../bin/mesh-kext-audit.py --sources $(NAME).cpp --plist Info.plist --binary build-darwin25/$(NAME).kext/Contents/MacOS/$(NAME)
 lib: $(LIB)
 ctl: $(CTL)
 

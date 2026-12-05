@@ -98,8 +98,10 @@ public:
 	    __asm__("__ZN26IOThunderboltTransmitQueue18setInterruptStrideEj");
 	IOReturn setMaxFrameSize(uint64_t maxBytes)
 	    __asm__("__ZN26IOThunderboltTransmitQueue15setMaxFrameSizeEy");
+#if !defined(MESH_UK_DARWIN25)
 	IOReturn setPanicOnDoubleBuffer(bool enable)
 	    __asm__("__ZN26IOThunderboltTransmitQueue22setPanicOnDoubleBufferEb");
+#endif
 	IOReturn allocate()
 	    __asm__("__ZN26IOThunderboltTransmitQueue8allocateEv");
 	IOReturn deallocate()
@@ -152,8 +154,10 @@ public:
 	    __asm__("__ZN25IOThunderboltReceiveQueue16setSOFPDFBitmaskEt");
 	IOReturn setEOFPDFBitmask(uint16_t mask)
 	    __asm__("__ZN25IOThunderboltReceiveQueue16setEOFPDFBitmaskEt");
+#if !defined(MESH_UK_DARWIN25)
 	IOReturn setPanicOnDoubleBuffer(bool enable)
 	    __asm__("__ZN25IOThunderboltReceiveQueue22setPanicOnDoubleBufferEb");
+#endif
 	IOReturn allocate()
 	    __asm__("__ZN25IOThunderboltReceiveQueue8allocateEv");
 	IOReturn deallocate()
@@ -511,9 +515,12 @@ bool MeshUKProbe::checkAllowedOSBuild() const {
 	OSObject *prop = root->copyProperty("OS Build Version");
 	OSString *str = OSDynamicCast(OSString, prop);
 	const bool ok = (str != nullptr) &&
+#if defined(MESH_UK_DARWIN25)
+	                str->isEqualTo("25F80");
+#else
 	                (str->isEqualTo(MESH_UK_ALLOWED_BUILD) ||
-	                 str->isEqualTo("26A425") ||
-	                 str->isEqualTo("25F80"));
+	                 str->isEqualTo("26A425"));
+#endif
 	OSSafeReleaseNULL(prop);
 	return ok;
 }
@@ -1656,9 +1663,11 @@ IOReturn MeshUKProbeUserClient::sRingAlloc(MeshUKProbeUserClient *target, void *
 	const bool directMode = (ringFlags & 8u) != 0u;
 	const bool deferStart = (ringFlags & 16u) != 0u;
 
+#if !defined(MESH_UK_DARWIN25)
 	// K4: mandatory setPanicOnDoubleBuffer(false) before allocate/start.
 	txq->setPanicOnDoubleBuffer(false);
 	rxq->setPanicOnDoubleBuffer(false);
+#endif
 	txq->setRingSize(ringSize);
 	rxq->setRingSize(ringSize);
 	txq->enableRawMode(rawMode);
