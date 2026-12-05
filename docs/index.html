@@ -27,10 +27,10 @@
 <body>
 <main>
   <h1>Mesh Node Provisioning &amp; Standup Manifest</h1>
-  <p>Canonical files in repository root: <code>PROVISIONING-MANIFEST.md</code> and <code>standup.sh</code>. Zero optional steps, zero node types. Do not rack any machine until <code>standup.sh</code> prints <code>RESULT: ALL PASSED — SAFE TO RACK</code>.</p>
+  <p>Canonical files in repository root: <code>PROVISIONING-MANIFEST.md</code> and <code>bootstrap.sh</code>. Zero optional steps, zero node types. Do not rack any machine until <code>bootstrap.sh</code> prints <code>RESULT: ALL PASSED — SAFE TO RACK</code>.</p>
 
   <div class="banner">
-    <strong>Exactly 4 mandatory steps:</strong> 3 physical Apple vendor gates (Setup Assistant, 1TR RecoveryOS, System Settings TCC) + 1 unified script (<code>standup.sh</code>).
+    <strong>Exactly 4 mandatory steps:</strong> 3 physical Apple vendor gates (Setup Assistant, 1TR RecoveryOS, System Settings TCC) + 1 unified script (<code>bootstrap.sh</code>).
   </div>
 
   <h2>Step 1 — Setup Assistant <span class="tag t-phys">PHYSICAL</span></h2>
@@ -58,13 +58,13 @@ reboot</pre>
     <li><strong>System Settings → General → Sharing → Screen Sharing</strong> → ON (toggle OFF→ON if already ON) → <code>(i)</code> → Allow access for All users / <code>&lt;ADMIN_USER&gt;</code>.</li>
   </ol>
 
-  <h2>Step 4 — Unified Standup Script &amp; 25-Point Hard Gate <span class="tag t-run">ONE SCRIPT</span></h2>
-  <p>On the desk Terminal (runs <code>bootstrap.sh</code> → <code>install.sh</code>, auto-login, checkout, build, zero-NumPy venv, MTU 9000, kexts, and 25-point gate):</p>
-<pre>curl -fsSL https://raw.githubusercontent.com/SQCU/mesh/main/standup.sh | sudo bash</pre>
-  <p>From the controller Mac (pushes <code>networks.conf</code>, <code>tailscale.key</code>, Xcode, M6 kexts, runs <code>standup.sh</code> + bridge service, prints UUID/serial/Tailscale IP):</p>
-<pre>./standup.sh --remote &lt;ADMIN_USER&gt;@&lt;NODE_ADDR&gt; --bridge-config ~/mesh/etc/bridge/&lt;NODE_CONFIG&gt;.toml</pre>
+  <h2>Step 4 — Unified Bootstrap Script &amp; 25-Point Hard Gate <span class="tag t-run">ONE SCRIPT</span></h2>
+  <p>On the desk Terminal (opens sshd first, fetches branch tarball, runs <code>install.sh</code>, auto-login, checkout, build, zero-NumPy venv, MTU 9000, kexts, and 25-point gate):</p>
+<pre>curl -fsSL https://raw.githubusercontent.com/SQCU/mesh/main/bootstrap.sh | sudo bash</pre>
+  <p>From the controller Mac (pushes <code>networks.conf</code>, <code>tailscale.key</code>, Xcode, M6 kexts, runs <code>bootstrap.sh</code> + bridge service, prints UUID/serial/Tailscale IP):</p>
+<pre>./bootstrap.sh --remote &lt;ADMIN_USER&gt;@&lt;NODE_ADDR&gt; --bridge-config ~/mesh/etc/bridge/&lt;NODE_CONFIG&gt;.toml</pre>
   <p>Reboot once if M6 RDMA kexts were newly loaded; on macOS 27+ click <strong>Allow</strong> for <code>mesh-heartbeat</code> Local Network access on console, then verify exit code <code>0</code>:</p>
-<pre>ssh &lt;NODE&gt; '~/mesh/standup.sh --check'</pre>
+<pre>ssh &lt;NODE&gt; '~/mesh/bootstrap.sh --check'</pre>
 </main>
 </body>
 </html>

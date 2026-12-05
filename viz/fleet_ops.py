@@ -237,7 +237,7 @@ print(json.dumps(out))
 """
 
 RECOVERY_1TR_RUNBOOK = [
-    "# Canonical source: PROVISIONING-MANIFEST.md (Step 2 + Step 3 + standup.sh)",
+    "# Canonical source: PROVISIONING-MANIFEST.md (Step 2 + Step 3 + bootstrap.sh)",
     "# STEP 2 — 1TR (hold Power button -> Options -> Continue -> Utilities -> Terminal):",
     "bputil -k -c -a",
     "csrutil enable --without kext --without fs --without debug",
@@ -252,8 +252,8 @@ RECOVERY_1TR_RUNBOOK = [
     "# STEP 3 — On local desktop (System Settings -> General -> Sharing):",
     "#   1. Remote Login ON -> (i) -> Allow full disk access for remote users ON",
     "#   2. Screen Sharing OFF->ON -> (i) -> Allow access for All users / admin",
-    "# STEP 4 — Run unified standup + 25-point gate:",
-    "curl -fsSL https://raw.githubusercontent.com/SQCU/mesh/main/standup.sh | sudo bash",
+    "# STEP 4 — Run unified bootstrap + 25-point gate:",
+    "curl -fsSL https://raw.githubusercontent.com/SQCU/mesh/main/bootstrap.sh | sudo bash",
 ]
 
 

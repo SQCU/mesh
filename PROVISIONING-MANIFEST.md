@@ -1,7 +1,7 @@
 # Mesh Node Provisioning & Standup Manifest
 
-**Single canonical standup manifest and script ([`standup.sh`](standup.sh)) for every Apple Silicon mesh node.**
-There are no node types and no optional standup steps. Every operation below is mandatory and runs on every node in strict causal order. Do not unplug HDMI/keyboard or rack a machine until `standup.sh` prints **`RESULT: ALL PASSED — SAFE TO RACK`** (exit code `0`).
+**Single canonical standup manifest and script ([`bootstrap.sh`](bootstrap.sh)) for every Apple Silicon mesh node.**
+There are no node types and no optional standup steps. Every operation below is mandatory and runs on every node in strict causal order. Do not unplug HDMI/keyboard or rack a machine until `bootstrap.sh` prints **`RESULT: ALL PASSED — SAFE TO RACK`** (exit code `0`).
 
 ---
 
@@ -14,7 +14,7 @@ Apple enforces four OS/hardware security gates that no script can cross without 
 3. **Remote Login Full Disk Access (`kTCCServiceSystemPolicyAllFiles` for `/usr/libexec/sshd-keygen-wrapper`):** Required for `systemsetup`, reading `TCC.db`, and avoiding FDA refusals over SSH.
 4. **Local Network Privacy (macOS 27+, `/Library/Preferences/com.apple.networkextension.plist`):** `io.mesh.bridge` (`mesh-heartbeat`) multicast hellos (`ff02::1`) fail with `EHOSTUNREACH` until allowed on console.
 
-Everything else is collapsed into **one idempotent script**: [`standup.sh`](standup.sh).
+Everything else is collapsed into **one idempotent script**: [`bootstrap.sh`](bootstrap.sh).
 
 ---
 
@@ -60,12 +60,12 @@ Log into `<ADMIN_USER>` on the local display and open **System Settings → Gene
 
 ---
 
-## Step 4 — Run `standup.sh` (Everything Else, Collapsed Into One Script)
+## Step 4 — Run `bootstrap.sh` (Everything Else, Collapsed Into One Script)
 
 ### 4.1 First run on the desk (opens SSH, base OS, auto-login, checkout, build, venv, MTU 9000, kexts, verification gate)
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/SQCU/mesh/main/standup.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/SQCU/mesh/main/bootstrap.sh | sudo bash
 ```
 
 Enter `<ADMIN_USER>`'s password when prompted for `/etc/kcpassword` auto-login (`enable-autologin.sh`).
@@ -75,15 +75,15 @@ Enter `<ADMIN_USER>`'s password when prompted for `/etc/kcpassword` auto-login (
 From the controller Mac holding gitignored `networks.conf`, `tailscale.key`, `/Applications/Xcode-*.app`, and SSH access to the node:
 
 ```bash
-./standup.sh --remote <ADMIN_USER>@<NODE_ADDR> --bridge-config ~/mesh/etc/bridge/<NODE_CONFIG>.toml
+./bootstrap.sh --remote <ADMIN_USER>@<NODE_ADDR> --bridge-config ~/mesh/etc/bridge/<NODE_CONFIG>.toml
 ```
 
-What `standup.sh --remote` performs automatically in one invocation:
+What `bootstrap.sh --remote` performs automatically in one invocation:
 1. Pushes gitignored `networks.conf` and `tailscale.key` (`0600`) to `/usr/local/mesh/` and runs `mesh-networks.sh` + `mesh-tailscale-init.sh`.
 2. Copies `/Applications/Xcode-*.app` via `ditto` if missing on target.
 3. On `Mac18,5` (M6 TB4), copies exact-build `IORDMAFamily.kext`, `AppleThunderboltRDMA.kext`, and `RDMAEnabler.kext` from `$MESH_KEXT_SRC` (default `m6v3`) into `/Library/Extensions/` (`root:wheel`). *(On M4/M5 TB5, stock `BootKC` already supplies `AppleThunderboltRDMA`.)*
-4. Runs `standup.sh` on the target node:
-   - Opens `sshd :22` first, runs `bootstrap.sh` → `install.sh` (power policy, boot resilience, firewall off, `sshd`, `screensharing` + ARD + `tccstate` gate, pubkey roster merge, passwordless sudo, headless CLT `verbs.h`, `bridge0` teardown + EUI-64 `fe80::` + IPv6 forwarding + weak end-system sysctls, `rdma_ctl` check, `tailscaled`, all `io.mesh.*` LaunchDaemons).
+4. Runs `bootstrap.sh` on the target node:
+   - Opens `sshd :22` first, fetches `$MESH_REPO@$MESH_BRANCH` generation tarball, runs `install.sh` (power policy, boot resilience, firewall off, `sshd`, `screensharing` + ARD + `tccstate` gate, pubkey roster merge, passwordless sudo, headless CLT `verbs.h`, `bridge0` teardown + EUI-64 `fe80::` + IPv6 forwarding + weak end-system sysctls, `rdma_ctl` check, `tailscaled`, all `io.mesh.*` LaunchDaemons).
    - Configures auto-login (`enable-autologin.sh`, `dscl . -authonly` validated) if `/etc/kcpassword` / `autoLoginUser` is missing.
    - Runs `xcodebuild -license accept`, `-runFirstLaunch`, `-downloadComponent MetalToolchain`, and `xcrun --kill-cache` for both root and `<ADMIN_USER>`.
    - Clones/updates `~/mesh` to `origin/main` (preserving local edits on a branch, never reset/stash/clean), runs `make -C ~/mesh/rdma all install && make -C ~/mesh/rdma graph`, builds `~/.venv-mesh-uv` + `mesh_no_numpy.pth`.
@@ -95,12 +95,12 @@ What `standup.sh --remote` performs automatically in one invocation:
 
 ### 4.3 Reboot once (when M6 RDMA kexts were newly loaded) & approve Local Network on macOS 27+
 
-1. If `standup.sh` loaded new M6 kexts into `AuxKC`: reboot (`ssh <NODE> 'sudo shutdown -r now'`). *(Because Step 2 ran `spctl kext-consent disable`, no GUI Allow click is needed.)*
+1. If `bootstrap.sh` loaded new M6 kexts into `AuxKC`: reboot (`ssh <NODE> 'sudo shutdown -r now'`). *(Because Step 2 ran `spctl kext-consent disable`, no GUI Allow click is needed.)*
 2. On macOS 27+, approve **System Settings → Privacy & Security → Local Network → `mesh-heartbeat` = ON** while at the console (never run `launchctl bootout gui/<uid>` while the prompt is open), then reload: `ssh <NODE> 'launchctl kill SIGHUP "user/$(id -u)/io.mesh.bridge"'`.
 3. Re-run the standalone hard gate and confirm exit code `0`:
 
 ```bash
-ssh <NODE> '~/mesh/standup.sh --check'
+ssh <NODE> '~/mesh/bootstrap.sh --check'
 ```
 
 **Hard Gate (25 checks — ALL MUST PRINT `PASS` BEFORE RACKING):**
@@ -112,13 +112,13 @@ Confirm on the Fleet Ops dashboard (`python3 viz/fleet_ops.py --host 127.0.0.1 -
 
 ## Drift Convergence, Safety Rules, & Remediation Matrix
 
-- **Re-converge any node (always branch head, never commit-pinned):** `./standup.sh --remote <NODE>` (or on-node `sudo ~/mesh/standup.sh`).
+- **Re-converge any node (always branch head, never commit-pinned):** `./bootstrap.sh --remote <NODE>` (or on-node `sudo ~/mesh/bootstrap.sh`).
 - **Never `pkill` / `kill -9` a process holding open RDMA verbs (`mesh-flow`):** wedges PD/QPs in kernel sleep (`U` state), breaks `ibv_alloc_pd` node-wide, hangs `shutdown -r now`, and requires a physical power pull ([`AGENTS.md`](AGENTS.md)). Stop only via `SIGTERM`.
 - **Never index version control by commit hash** in any provisioning script (`main` or a named branch only).
 
 | Missing gate | Dashboard state | Minimal intervention |
 |---|---|---|
-| `bridge0`, MTU 9000, git drift, `venv`, Xcode/Metal, daemons, `rdma` build | `NEEDS_SSH_SYNC` | `./standup.sh --remote <NODE>` |
+| `bridge0`, MTU 9000, git drift, `venv`, Xcode/Metal, daemons, `rdma` build | `NEEDS_SSH_SYNC` | `./bootstrap.sh --remote <NODE>` |
 | M6 kexts unloaded, `VNC:OK` (`tccstate` true/true), `consent:ENABLED` | `NEEDS_VNC_ALLOW` | VNC → System Settings → Privacy & Security → Allow → Restart |
 | M6 kexts unloaded, `VNC:TCC-BLOCKED` (`tccstate` false/false), `consent:ENABLED` | `NEEDS_LOCAL_CONSOLE` | Local HDMI+keyboard: Step 3 (Remote Login FDA + Screen Sharing OFF→ON) + Allow kexts (or Step 2 1TR `spctl kext-consent disable`) |
 | `Reduced`/`Full` security, SIP-Kext/FS ON, CTRR ON, `rdma_ctl` off, or `consent:ENABLED` | `NEEDS_1TR_PHYSICAL` | Physical 1TR: run all four Step 2 commands in one visit |
