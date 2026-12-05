@@ -7543,12 +7543,12 @@ def _lower_fx_to_ir_internal(
             registry=reg,
             node_arch=resolved_arch,
             enable_auto_residual_carry=enable_auto_residual_carry,
+            allow_air_kernels=allow_air_casts,
         )
 
     return ir_graph, output_nodes, alias_map, state_meta, kept_weights, weight_bytes, len(nodes), horiz_packed_meta
 
 
-def lower_fx_to_mesh_ir(
 def _resolve_metal_node_arch(node_arch: str | NodeArch | None = None) -> NodeArch:
     """Resolve an explicit ``NodeArch`` or auto-detect the host Apple Silicon ``NodeArch``."""
     if isinstance(node_arch, NodeArch):
@@ -7623,6 +7623,7 @@ def lower_tile_program_via_solver(
     return solve_and_lower(prog, eff_node, measure_fn=measure_fn)
 
 
+def lower_fx_to_mesh_ir(
     exported_program,
     *,
     world_size: int = 1,
@@ -7637,8 +7638,8 @@ def lower_tile_program_via_solver(
     fabric: Any = None,
     participants: Sequence[Any] | None = None,
     coded_ir: Any = None,
-) -> MeshIRGraph:
     enable_graph_lowering_dp: bool = False,
+) -> MeshIRGraph:
     """Lower a torch.export.ExportedProgram into an optimized MeshIRGraph without needing Metal runtime."""
     wm_str = wire_mode or os.environ.get("MESH_FX_WIRE", "auto")
     wm_int = WIRE_MODE_MAP[wm_str]
@@ -7659,9 +7660,9 @@ def lower_tile_program_via_solver(
     )
     if world_size > 1:
         _schedule_mesh_ir_fabric_collectives(ir_graph, world_size, fabric=fabric, participants=participants)
-    return ir_graph
     if enable_graph_lowering_dp:
         solve_metal_graph_lowering_plan(ir_graph, node_arch=node_arch or hardware)
+    return ir_graph
 
 
 def _emit_compiled_metal_from_ir(
@@ -7811,6 +7812,7 @@ def _emit_compiled_metal_from_ir(
                     weight_bytes += pv.nbytes
 
         folded_ops: list[IRNode] = []
+        folded_src_names: set[str] = set()
         for _op in ops:
             pk = _op.attrs.get("pack_domain") if _op.kind == MG_OP_AIR_KERNEL else None
             if (
@@ -7871,6 +7873,7 @@ def _emit_compiled_metal_from_ir(
                                 ov.domain = DataDomain.WEIGHT
                                 ov.nbytes = int(arr.numel() * arr.element_size())
                                 weight_bytes += ov.nbytes
+                            folded_src_names.add(src_nm)
                             folded_weight_packs += 1
                             continue
                         if pk["kind"] == "quant_row_i8" and len(_op.outputs) == 2:
@@ -7886,6 +7889,7 @@ def _emit_compiled_metal_from_ir(
                                 ov.domain = DataDomain.WEIGHT
                                 ov.nbytes = int(arr.numel() * arr.element_size())
                                 weight_bytes += ov.nbytes
+                            folded_src_names.add(src_nm)
                             folded_weight_packs += 1
                             continue
             folded_ops.append(_op)
@@ -7893,6 +7897,47 @@ def _emit_compiled_metal_from_ir(
             ir_graph.nodes = folded_ops
             ops = ir_graph.nodes
             ir_graph.metadata["folded_weight_packs"] = folded_weight_packs
+            # Release dead BF16 original weight MTLBuffers whose pack_domain consumers were all folded.
+            live_buf_ids: set[int] = set()
+            for _op in ops:
+                for _nm in (*_op.inputs, *_op.outputs):
+                    if _nm is not None and _nm in vals:
+                        _v = vals[_nm]
+                        if _v.buf_id >= 0:
+                            live_buf_ids.add(_v.buf_id)
+            for _onm in output_val_names:
+                if _onm in vals and vals[_onm].buf_id >= 0:
+                    live_buf_ids.add(vals[_onm].buf_id)
+            for _v in vals.values():
+                if _v.alias_of is not None and _v.alias_of in vals and _v.buf_id in live_buf_ids:
+                    _pv = vals[_v.alias_of]
+                    if _pv.buf_id >= 0:
+                        live_buf_ids.add(_pv.buf_id)
+            released_bids: set[int] = set()
+            released_ptrs: set[int] = set()
+            for _snm in folded_src_names:
+                _sv = vals.get(_snm)
+                if (
+                    _sv is not None
+                    and _sv.buf_kind == MG_BUF_WEIGHT
+                    and _sv.buf_id >= 0
+                    and _sv.buf_id not in live_buf_ids
+                    and _sv.buf_id not in released_bids
+                ):
+                    _sptr = lib.mesh_graph_buffer_ptr(handle, _sv.buf_id)
+                    if _sptr:
+                        released_ptrs.add(int(_sptr))
+                    if hasattr(lib, "mesh_graph_release_buffer"):
+                        lib.mesh_graph_release_buffer(handle, _sv.buf_id)
+                    weight_bytes = max(0, weight_bytes - _sv.nbytes)
+                    released_bids.add(_sv.buf_id)
+                    _sv.buf_id = -1
+                    _sv.nbytes = 0
+            if released_bids:
+                for _st_k in [k for k, (bid, _, _) in state_meta.items() if bid in released_bids]:
+                    state_meta.pop(_st_k, None)
+                if released_ptrs:
+                    kept_weights = [t for t in kept_weights if int(t.data_ptr()) not in released_ptrs]
 
     # 3a2. MonoidFold Split-KV materialization driven by TileMonoidIR PassFactorMonoidFold (ALG_C1_LIFTED):
     #      Reads sched.split_kv directly from the elaborated TileMonoidProgram instead of re-deriving
@@ -9295,6 +9340,10 @@ def _emit_compiled_metal_from_ir(
         "aligned_buffers": aligned_buffers,
         "boundary_masks": boundary_masks,
     }
+    if "graph_lowering_plan_summary" in ir_graph.metadata:
+        ir_graph.metadata["metal_tile_codegen_report"]["graph_lowering_plan"] = (
+            ir_graph.metadata["graph_lowering_plan_summary"]
+        )
 
     from .air_emitter import lower_mesh_ir_to_air
     from .air_target import (
@@ -9340,10 +9389,6 @@ def _emit_compiled_metal_from_ir(
                             handle,
                             int(op_idx_air),
                             int(plan.as4_hetero_mode),
-    if "graph_lowering_plan_summary" in ir_graph.metadata:
-        ir_graph.metadata["metal_tile_codegen_report"]["graph_lowering_plan"] = (
-            ir_graph.metadata["graph_lowering_plan_summary"]
-        )
                             int(plan.as4_n_ane),
                             int(plan.as4_n_sme),
                             int(plan.as4_n_gpu),
@@ -9403,6 +9448,7 @@ def _emit_compiled_metal_from_ir(
         fabric_relay_edges=fabric_relay_edges,
         crossing_dma_entries=pt_plan.crossing_dma_entries if pt_plan is not None else 0,
         page_table_is_mesh0=bool(getattr(lib, "mesh_graph_page_table_is_mesh0", lambda _h: 0)(handle)),
+        graph_lowering_plan_summary=ir_graph.metadata.get("graph_lowering_plan_summary"),
     )
     return CompiledFXMetal(
         lib,
@@ -9415,6 +9461,7 @@ def _emit_compiled_metal_from_ir(
         page_table_plan=pt_plan,
         fabric_collective_schedules=tuple(fabric_schedules),
         coflow_schedule_plan=ir_graph.metadata.get("coflow_schedule_plan"),
+        graph_lowering_plan=ir_graph.metadata.get("graph_lowering_plan"),
     )
 
 
@@ -9446,9 +9493,9 @@ def compile_fx_to_metal(
     fabric: Any = None,
     participants: Sequence[Any] | None = None,
     coded_ir: Any = None,
+    enable_graph_lowering_dp: bool = False,
 ) -> CompiledFXMetal:
     """Compile a torch.export.ExportedProgram end-to-end into ONE single native Metal command buffer."""
-        graph_lowering_plan_summary=ir_graph.metadata.get("graph_lowering_plan_summary"),
     if hardware is None and node_arch is None:
         from .air_target import resolve_air_capability
         from .numerics_ir import _node_arch_from_air_cap
@@ -9461,7 +9508,6 @@ def compile_fx_to_metal(
     wm_str = wire_mode or os.environ.get("MESH_FX_WIRE", "auto")
     if cluster_plan_bundle_path is not None:
         try:
-        graph_lowering_plan=ir_graph.metadata.get("graph_lowering_plan"),
             bundle = json.loads(pathlib.Path(cluster_plan_bundle_path).read_bytes())
         except (OSError, ValueError) as exc:
             raise MetalEpRdmaError(f"Unable to read Metal plan bundle: {exc}") from exc
@@ -9493,7 +9539,6 @@ def compile_fx_to_metal(
         wm_int=wm_int,
         max_decode_steps=max_decode_steps,
         shared_buffers=shared_buffers,
-    enable_graph_lowering_dp: bool = False,
         weight_loader=weight_loader,
         lib=lib,
         handle=handle,
@@ -9506,6 +9551,8 @@ def compile_fx_to_metal(
         allow_air_casts=(lowering_backend != "msl"),
         coded_ir=coded_ir,
     )
+    if enable_graph_lowering_dp:
+        solve_metal_graph_lowering_plan(ir_graph, node_arch=node_arch or hardware)
     output_specs = [
         (on.name, on.name, torch.int32 if on.meta["val"].dtype == torch.int64 else on.meta["val"].dtype)
         for on in output_nodes
@@ -9551,8 +9598,6 @@ def _get_submodule_by_path(root: torch.nn.Module, path: str) -> torch.nn.Module 
         if cur is None:
             return None
     return cur if isinstance(cur, torch.nn.Module) else None
-    if enable_graph_lowering_dp:
-        solve_metal_graph_lowering_plan(ir_graph, node_arch=node_arch or hardware)
 
 
 def compile_compressed_module(
@@ -9630,127 +9675,129 @@ def compile_compressed_module(
         return ir, None, work_mod
 
     from .codec_algebra import measure_tensor_moments
+    from .eager_guard import allow_compiler_frontend
 
-    specs: list[LayerCodecSpec] = []
-    for idx, (name, lin) in enumerate(eligible):
-        w_f = lin.weight.detach().float()
-        col_norms = tuple(w_f.norm(dim=0).tolist())
-        t_mom = measure_tensor_moments(w_f)
-        default_fisher = 1.5 if (idx == 0 or idx == len(eligible) - 1) else 1.0
-        if any(tok in name.lower() for tok in ("gate", "head", "router", "proj_z")):
-            default_fisher = max(default_fisher, 1.4)
-        fisher = float((fisher_sensitivities or {}).get(name, default_fisher))
-        is_rec = any(tok in name.lower() for tok in ("gru", "ssm", "recur", "proj_z", "proj_h"))
-        has_norm = bool(norm_pairs and name in norm_pairs and act_scales and name in act_scales)
-        specs.append(
-            LayerCodecSpec(
-                name=name,
-                layer_idx=idx,
-                m=m_infer,
-                n=int(lin.out_features),
-                k=int(lin.in_features),
-                fisher_sensitivity=fisher,
-                channel_norms=col_norms,
-                tensor_moments=t_mom,
-                is_recurrent=is_rec,
-                allow_diagonal_gauge=has_norm or True,
-                allow_subspace_split=False,
+    with allow_compiler_frontend("compile_compressed_module"):
+        specs: list[LayerCodecSpec] = []
+        for idx, (name, lin) in enumerate(eligible):
+            w_f = lin.weight.detach().float()
+            col_norms = tuple(w_f.norm(dim=0).tolist())
+            t_mom = measure_tensor_moments(w_f)
+            default_fisher = 1.5 if (idx == 0 or idx == len(eligible) - 1) else 1.0
+            if any(tok in name.lower() for tok in ("gate", "head", "router", "proj_z")):
+                default_fisher = max(default_fisher, 1.4)
+            fisher = float((fisher_sensitivities or {}).get(name, default_fisher))
+            is_rec = any(tok in name.lower() for tok in ("gru", "ssm", "recur", "proj_z", "proj_h"))
+            has_norm = bool(norm_pairs and name in norm_pairs and act_scales and name in act_scales)
+            specs.append(
+                LayerCodecSpec(
+                    name=name,
+                    layer_idx=idx,
+                    m=m_infer,
+                    n=int(lin.out_features),
+                    k=int(lin.in_features),
+                    fisher_sensitivity=fisher,
+                    channel_norms=col_norms,
+                    tensor_moments=t_mom,
+                    is_recurrent=is_rec,
+                    allow_diagonal_gauge=has_norm or True,
+                    allow_subspace_split=False,
+                )
             )
+
+        plan = optimize_network_codecs(
+            specs,
+            target=node_arch,
+            max_avg_bpe=max_avg_bpe,
+            max_total_kl=max_total_kl,
+            temperature=temperature,
+            allow_ldlq=allow_ldlq,
+            allow_lut_atoms=allow_lut_atoms,
+            cost_objective="byte_time",
         )
+        asgn_by_name = {a.name: a for a in plan.assignments}
 
-    plan = optimize_network_codecs(
-        specs,
-        target=node_arch,
-        max_avg_bpe=max_avg_bpe,
-        max_total_kl=max_total_kl,
-        temperature=temperature,
-        allow_ldlq=allow_ldlq,
-        allow_lut_atoms=allow_lut_atoms,
-        cost_objective="byte_time",
-    )
-    asgn_by_name = {a.name: a for a in plan.assignments}
+        # Group shared-norm DiagonalGauge folds so multiple consumers of the same norm share ONE gauge d.
+        norm_consumers: dict[str, list[str]] = {}
+        if norm_pairs and act_scales:
+            for lname, nname in norm_pairs.items():
+                if lname in asgn_by_name and lname in act_scales:
+                    p_spec = extract_codec_pack_spec(asgn_by_name[lname].expr)
+                    if p_spec["use_diagonal_gauge"]:
+                        norm_consumers.setdefault(nname, []).append(lname)
 
-    # Group shared-norm DiagonalGauge folds so multiple consumers of the same norm share ONE gauge d.
-    norm_consumers: dict[str, list[str]] = {}
-    if norm_pairs and act_scales:
-        for lname, nname in norm_pairs.items():
-            if lname in asgn_by_name and lname in act_scales:
-                p_spec = extract_codec_pack_spec(asgn_by_name[lname].expr)
-                if p_spec["use_diagonal_gauge"]:
-                    norm_consumers.setdefault(nname, []).append(lname)
-
-    folded_gauge_d: dict[str, torch.Tensor] = {}
-    lin_by_name = dict(eligible)
-    for nname, lnames in norm_consumers.items():
-        norm_mod = _get_submodule_by_path(work_mod, nname)
-        if norm_mod is None or not hasattr(norm_mod, "weight") or norm_mod.weight is None:
-            continue
-        k_norm = int(norm_mod.weight.numel())
-        valid = [ln for ln in lnames if lin_by_name[ln].in_features == k_norm]
-        if not valid:
-            continue
-        w_stack = torch.cat([lin_by_name[ln].weight.detach().float() for ln in valid], dim=0)
-        a_max = act_scales[valid[0]].detach().float().reshape(k_norm)
-        h_ref = (calib_hessians or {}).get(valid[0])
-        from .codec_optimizer import solve_optimal_diagonal_gauge
-        ps0 = extract_codec_pack_spec(asgn_by_name[valid[0]].expr)
-        d_vec, _ = solve_optimal_diagonal_gauge(
-            w_stack, a_max, hessian_64=h_ref, desc=ps0.get("codec_desc")
-        )
-        with torch.no_grad():
-            nw = norm_mod.weight.detach().float()
-            norm_mod.weight.data.copy_((nw / d_vec.to(nw.device)).to(norm_mod.weight.dtype))
-        for ln in valid:
-            folded_gauge_d[ln] = d_vec
-
-    # Replace every eligible nn.Linear with its packed compressed module.
-    for name, lin in eligible:
-        asgn = asgn_by_name[name]
-        ps = extract_codec_pack_spec(asgn.expr)
-        w_eff = lin.weight.detach().float()
-        if name in folded_gauge_d:
-            d_vec = folded_gauge_d[name].to(w_eff.device)
-            w_eff = w_eff * d_vec.unsqueeze(0)
-        h64 = (calib_hessians or {}).get(name)
-        if h64 is not None and name in folded_gauge_d:
-            # Transform block-64 Hessian under X' = X / d: H' = diag(1/d) H diag(1/d)
-            inv_d = (1.0 / folded_gauge_d[name].to(h64.device)).reshape(-1, 64)
-            if h64.ndim == 3:
-                h64 = h64 * inv_d.unsqueeze(2) * inv_d.unsqueeze(1)
-        has_bias = lin.bias is not None
-        d_idx = int(ps["depth_idx"])
-        use_ldlq = bool(ps["use_ldlq"]) and allow_ldlq
-
-        if ps["kind"] == "block_split":
-            fitted = _fit_codec_expr_to_k(ps["expr"], lin.in_features)
-            mod: torch.nn.Module = CompiledCodecLinear(
-                lin.in_features,
-                lin.out_features,
-                fitted,
-                use_ldlq=use_ldlq,
-                bias=has_bias,
+        folded_gauge_d: dict[str, torch.Tensor] = {}
+        lin_by_name = dict(eligible)
+        for nname, lnames in norm_consumers.items():
+            norm_mod = _get_submodule_by_path(work_mod, nname)
+            if norm_mod is None or not hasattr(norm_mod, "weight") or norm_mod.weight is None:
+                continue
+            k_norm = int(norm_mod.weight.numel())
+            valid = [ln for ln in lnames if lin_by_name[ln].in_features == k_norm]
+            if not valid:
+                continue
+            w_stack = torch.cat([lin_by_name[ln].weight.detach().float() for ln in valid], dim=0)
+            a_max = act_scales[valid[0]].detach().float().reshape(k_norm)
+            h_ref = (calib_hessians or {}).get(valid[0])
+            from .codec_optimizer import solve_optimal_diagonal_gauge
+            ps0 = extract_codec_pack_spec(asgn_by_name[valid[0]].expr)
+            d_vec, _ = solve_optimal_diagonal_gauge(
+                w_stack, a_max, hessian_64=h_ref, desc=ps0.get("codec_desc")
             )
-            mod.load_weights(w_eff, bias=lin.bias, hessian_64=h64)
-        elif ps["kind"] == "residual" and min(lin.in_features, lin.out_features) >= 64:
-            mod = CompiledCodecLinear(
-                lin.in_features,
-                lin.out_features,
-                asgn.expr,
-                use_ldlq=use_ldlq,
-                bias=has_bias,
-            )
-            mod.load_weights(w_eff, bias=lin.bias, hessian_64=h64)
-        else:
-            mod = WCodecCompiledLinear(
-                lin.in_features,
-                lin.out_features,
-                codec=ps.get("codec_desc") or ps["base_codec"],
-                depth_idx=d_idx,
-                use_ldlq=use_ldlq,
-                bias=has_bias,
-            )
-            mod.load_weights(w_eff, bias=lin.bias, hessian_64=h64)
-        _set_submodule_by_path(work_mod, name, mod)
+            with torch.no_grad():
+                nw = norm_mod.weight.detach().float()
+                norm_mod.weight.data.copy_((nw / d_vec.to(nw.device)).to(norm_mod.weight.dtype))
+            for ln in valid:
+                folded_gauge_d[ln] = d_vec
+
+        # Replace every eligible nn.Linear with its packed compressed module.
+        for name, lin in eligible:
+            asgn = asgn_by_name[name]
+            ps = extract_codec_pack_spec(asgn.expr)
+            w_eff = lin.weight.detach().float()
+            if name in folded_gauge_d:
+                d_vec = folded_gauge_d[name].to(w_eff.device)
+                w_eff = w_eff * d_vec.unsqueeze(0)
+            h64 = (calib_hessians or {}).get(name)
+            if h64 is not None and name in folded_gauge_d:
+                # Transform block-64 Hessian under X' = X / d: H' = diag(1/d) H diag(1/d)
+                inv_d = (1.0 / folded_gauge_d[name].to(h64.device)).reshape(-1, 64)
+                if h64.ndim == 3:
+                    h64 = h64 * inv_d.unsqueeze(2) * inv_d.unsqueeze(1)
+            has_bias = lin.bias is not None
+            d_idx = int(ps["depth_idx"])
+            use_ldlq = bool(ps["use_ldlq"]) and allow_ldlq
+
+            if ps["kind"] == "block_split":
+                fitted = _fit_codec_expr_to_k(ps["expr"], lin.in_features)
+                mod: torch.nn.Module = CompiledCodecLinear(
+                    lin.in_features,
+                    lin.out_features,
+                    fitted,
+                    use_ldlq=use_ldlq,
+                    bias=has_bias,
+                )
+                mod.load_weights(w_eff, bias=lin.bias, hessian_64=h64)
+            elif ps["kind"] == "residual" and min(lin.in_features, lin.out_features) >= 64:
+                mod = CompiledCodecLinear(
+                    lin.in_features,
+                    lin.out_features,
+                    asgn.expr,
+                    use_ldlq=use_ldlq,
+                    bias=has_bias,
+                )
+                mod.load_weights(w_eff, bias=lin.bias, hessian_64=h64)
+            else:
+                mod = WCodecCompiledLinear(
+                    lin.in_features,
+                    lin.out_features,
+                    codec=ps.get("codec_desc") or ps["base_codec"],
+                    depth_idx=d_idx,
+                    use_ldlq=use_ldlq,
+                    bias=has_bias,
+                )
+                mod.load_weights(w_eff, bias=lin.bias, hessian_64=h64)
+            _set_submodule_by_path(work_mod, name, mod)
 
     ep = torch.export.export(work_mod, example_inputs)
     if compile_metal:

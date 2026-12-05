@@ -570,12 +570,62 @@ def _estimate_fused_gemm_us(
 
 
 def _eval_domain_snr(dom: MixedTensorDomain, raw_energies: Sequence[float]) -> float:
-    """Evaluate exact ``CodecExpr`` composite SNR (dB) via ``codec_algebra.evaluate_operator_moments``."""
+    """Evaluate exact ``CodecExpr`` composite SNR (dB) with per-row crest-factor distortion."""
     from .codec_algebra import evaluate_operator_moments
 
     expr = dom.to_codec_expr()
     e_use = raw_energies[: len(dom.perm_indices)] if dom.perm_indices else raw_energies
-    return float(evaluate_operator_moments(expr, channel_energies=e_use).snr_db)
+    if not e_use or not dom.strata:
+        return float(evaluate_operator_moments(expr, channel_energies=e_use).snr_db)
+
+    # Order channel energies into stratum order when a column permutation is applied.
+    if dom.perm_indices:
+        e_ord = [float(raw_energies[i]) if i < len(raw_energies) else 0.0 for i in dom.perm_indices]
+    else:
+        e_ord = [float(v) for v in e_use]
+    if len(e_ord) < dom.k_pad:
+        e_ord.extend([0.0] * (dom.k_pad - len(e_ord)))
+
+    total_e = sum(e_ord)
+    if total_e <= 1e-18:
+        return float(evaluate_operator_moments(expr, channel_energies=e_use).snr_db)
+
+    # Per-stratum noise energy accounting for exact per-row unrotated crest factor:
+    # A per-row max-abs scale (scale_group == -1, basis == IDENTITY) over K_s columns
+    # scales quantization step by max(c_col) * sqrt(ln(K_s) / ln(64)) relative to block-64.
+    ln64 = math.log(64.0)
+    noise_e = 0.0
+    for st in dom.strata:
+        s0 = int(st.col_start)
+        s1 = s0 + int(st.col_extent)
+        st_e_list = e_ord[s0:s1]
+        st_e_sum = sum(st_e_list)
+        if st_e_sum <= 1e-18:
+            continue
+        sub_dom = MixedTensorDomain(
+            strata=(StratumSpec(0, int(st.col_extent), st.atom, st.scale_group, st.basis, codec_expr=st.codec_expr),),
+            k_raw=int(st.col_extent),
+        )
+        base_snr = float(evaluate_operator_moments(sub_dom.to_codec_expr(), channel_energies=st_e_list).snr_db)
+        crest_penalty_db = 0.0
+        if (
+            int(st.scale_group) < 0
+            and st.basis == "id"
+            and st.atom in (TensorAtom.INT8_SYM, TensorAtom.INT4_SYM, TensorAtom.FP8_E4M3)
+        ):
+            nz = [v for v in st_e_list if v > 1e-18]
+            if nz:
+                mean_e = sum(nz) / float(len(nz))
+                max_e = max(nz)
+                col_crest_sq = max(1.0, max_e / max(mean_e, 1e-18))
+                ev_scale_sq = max(1.0, math.log(max(float(len(nz)), 64.0)) / ln64)
+                crest_penalty_db = 10.0 * math.log10(col_crest_sq * ev_scale_sq)
+        eff_snr = max(0.0, base_snr - crest_penalty_db)
+        noise_e += st_e_sum * (10.0 ** (-eff_snr / 10.0))
+
+    if noise_e <= 1e-18:
+        return 120.0
+    return float(10.0 * math.log10(total_e / noise_e))
 
 
 def _compute_outlier_perm(
@@ -668,8 +718,8 @@ def solve_optimal_gemm_domains(
                 elif k_hp > 0 and can_mixed:
                     d_a8 = MixedTensorDomain(
                         strata=(
-                            StratumSpec(0, k_hp, TensorAtom.BF16, buf_slot=0),
-                            StratumSpec(k_hp, k_q, TensorAtom.INT8_SYM, scale_group=-1, buf_slot=1, scale_slot=2),
+                            StratumSpec(0, k_hp, TensorAtom.BF16, basis="id", buf_slot=0),
+                            StratumSpec(k_hp, k_q, TensorAtom.INT8_SYM, scale_group=-1, basis="id", buf_slot=1, scale_slot=2),
                         ),
                         perm_indices=perm,
                         k_raw=k_raw,
@@ -677,8 +727,8 @@ def solve_optimal_gemm_domains(
                     cands.append((_estimate_fused_gemm_us(node, M, N, d_a8, d_a8) / bf_us, _eval_domain_snr(d_a8, raw_e), d_a8, d_a8))
                     d_b4 = MixedTensorDomain(
                         strata=(
-                            StratumSpec(0, k_hp, TensorAtom.BF16, buf_slot=0),
-                            StratumSpec(k_hp, k_q, TensorAtom.INT4_SYM, scale_group=-1, buf_slot=1, scale_slot=2),
+                            StratumSpec(0, k_hp, TensorAtom.BF16, basis="id", buf_slot=0),
+                            StratumSpec(k_hp, k_q, TensorAtom.INT4_SYM, scale_group=-1, basis="id", buf_slot=1, scale_slot=2),
                         ),
                         perm_indices=perm,
                         k_raw=k_raw,

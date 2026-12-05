@@ -723,8 +723,10 @@ static void fwht64_inv_inplace(float *v, int walsh_row) {
   }
   const uint64_t rad_base = 0x965A3C69A5C3695AULL;
   const int wr = walsh_row & 63;
+  const int p = wr >> 1;
+  const int parity = wr & 1;
   for (int i = 0; i < 64; i++) {
-    const int bit = (int)((rad_base >> i) & 1ULL) ^ (__builtin_parity(i & wr) & 1);
+    const int bit = (int)((rad_base >> i) & 1ULL) ^ ((__builtin_parity(i & p) ^ parity) & 1);
     v[i] *= bit ? 0.125f : -0.125f;
   }
 }

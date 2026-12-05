@@ -70,11 +70,13 @@ _RAD_SIGN64_BASE = 0x965A3C69A5C3695A
 
 
 def _effective_rad_walsh_mask(walsh_row: int) -> int:
-    """Fold Rademacher-64 base sign mask with Walsh antithetic row into one i64 constant."""
+    """Fold Rademacher-64 base sign mask with antithetic Walsh row into one i64 constant."""
     wr = walsh_row & 63
+    p = wr >> 1
+    parity = wr & 1
     mask = 0
     for j in range(64):
-        bit = ((_RAD_SIGN64_BASE >> j) & 1) ^ (bin(wr & j).count("1") & 1)
+        bit = ((_RAD_SIGN64_BASE >> j) & 1) ^ (((p & j).bit_count() ^ parity) & 1)
         if bit:
             mask |= 1 << j
     return mask

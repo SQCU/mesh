@@ -537,25 +537,29 @@ def _build_layer_frontier(
     base_leaves: list[CodecExpr] = [fwht_i4, g_fp4, fwht_fp4, fwht_i6, g_fp8, fwht_fp8, fwht_i8]
     if allow_lut_atoms:
         base_leaves.insert(1, fwht_lut4)
-        for b_lut in (2, 3, 4, 6):
+        if int(spec.m) >= 16:
             base_leaves.append(
                 _g(
                     OrthoWrap(
                         basis,
                         StreamLutCode(
-                            bits_per_index=b_lut,
+                            bits_per_index=2,
                             codebook_codomain="int8",
-                            dyadic_default=(b_lut <= 2),
+                            dyadic_default=True,
                             scale_fmt=ScaleFmt.PER_ROW_FP32,
                         ),
                     )
                 )
             )
 
-    # For multi-channel adaptive-optimization tensors (kt >= 64), ALWAYS emit
-    # multi-dtype-per-tensor stratified plans (SparseOutlierSplit / BlockSplitSum /
-    # ResidualCode / SubspaceSplitSum) — never naive uniform BF16 storage buffers!
-    cands: list[CodecExpr] = [] if kt >= 64 else list(base_leaves)
+    # Include compressed sub-8-bit leaves (zero uniform BF16) plus multi-dtype stratified
+    # plans (SparseOutlierSplit / BlockSplitSum / ResidualCode / SubspaceSplitSum) so budgets
+    # down to 4.25 bpe remain feasible across all batch sizes (including M < 16 decode).
+    cands: list[CodecExpr] = (
+        [fwht_i4, g_fp4, fwht_fp4] + ([fwht_lut4] if allow_lut_atoms else [])
+        if kt >= 64
+        else list(base_leaves)
+    )
     # Compositional SparseOutlierSplit(k) with certified non-BF16 outlier stratum over every bulk leaf
     for k_out in (1, 2, 4):
         for bulk_leaf in base_leaves:
@@ -1033,40 +1037,43 @@ def solve_optimal_diagonal_gauge(
     alphas: Sequence[float] = (0.0, 0.25, 0.5, 0.75),
 ) -> tuple[torch.Tensor, float]:
     """Pick the strictly lowest-Hessian-MSE diagonal gauge ``d`` over ``alphas`` (monotonic vs identity)."""
-    w = w_stack.detach().to(torch.float32)
-    k = int(w.shape[1])
-    if hessian_64 is None or (k % 64) != 0:
-        d, _ = solve_diagonal_gauge(w, act_rms, alpha=0.5)
-        return d, 0.5
-    n_sample = min(int(w.shape[0]), 256)
-    step = max(1, int(w.shape[0]) // n_sample)
-    ws = w[::step].contiguous()
-    h64 = hessian_64.detach().to(torch.float32)
-    if h64.ndim == 2:
-        h64 = h64.unsqueeze(0).expand(k // 64, 64, 64)
-    eval_desc = desc if desc is not None else CodecDescriptor(AtomId.LUT4_16, ScaleFmt.BLK64_FP16, BasisKind.FWHT64, 0, 0)
-    best_d = torch.ones((k,), dtype=torch.float32, device=w.device)
-    best_alpha = 0.0
-    best_loss = float("inf")
-    for alpha in alphas:
-        if alpha <= 0.0:
-            d_cand = torch.ones((k,), dtype=torch.float32, device=w.device)
-        else:
-            d_cand, _ = solve_diagonal_gauge(w, act_rms, alpha=float(alpha))
-        w_try = ws * d_cand.unsqueeze(0)
-        inv_d = (1.0 / d_cand).reshape(k // 64, 64)
-        h_try = h64 * inv_d.unsqueeze(2) * inv_d.unsqueeze(1)
-        wd, wsc, wm = pack_codec_descriptor(w_try, eval_desc, hessian_64=None, use_ldlq=False)
-        w_hat = dequant_codec_descriptor(wd, wsc, wm, eval_desc, int(w_try.shape[0]), k)
-        diff = (w_try - w_hat).reshape(int(w_try.shape[0]), k // 64, 64)
-        # Exact quadratic loss sum_n sum_b diff[n,b]^T H_try[b] diff[n,b]
-        hd = torch.einsum("nbi,bij->nbj", diff, h_try)
-        loss = float((hd * diff).sum().item())
-        if loss < best_loss:
-            best_loss = loss
-            best_d = d_cand
-            best_alpha = float(alpha)
-    return best_d, best_alpha
+    from .eager_guard import allow_compiler_frontend
+
+    with allow_compiler_frontend("solve_optimal_diagonal_gauge"):
+        w = w_stack.detach().to(torch.float32)
+        k = int(w.shape[1])
+        if hessian_64 is None or (k % 64) != 0:
+            d, _ = solve_diagonal_gauge(w, act_rms, alpha=0.5)
+            return d, 0.5
+        n_sample = min(int(w.shape[0]), 256)
+        step = max(1, int(w.shape[0]) // n_sample)
+        ws = w[::step].contiguous()
+        h64 = hessian_64.detach().to(torch.float32)
+        if h64.ndim == 2:
+            h64 = h64.unsqueeze(0).expand(k // 64, 64, 64)
+        eval_desc = desc if desc is not None else CodecDescriptor(AtomId.LUT4_16, ScaleFmt.BLK64_FP16, BasisKind.FWHT64, 0, 0)
+        best_d = torch.ones((k,), dtype=torch.float32, device=w.device)
+        best_alpha = 0.0
+        best_loss = float("inf")
+        for alpha in alphas:
+            if alpha <= 0.0:
+                d_cand = torch.ones((k,), dtype=torch.float32, device=w.device)
+            else:
+                d_cand, _ = solve_diagonal_gauge(w, act_rms, alpha=float(alpha))
+            w_try = ws * d_cand.unsqueeze(0)
+            inv_d = (1.0 / d_cand).reshape(k // 64, 64)
+            h_try = h64 * inv_d.unsqueeze(2) * inv_d.unsqueeze(1)
+            wd, wsc, wm = pack_codec_descriptor(w_try, eval_desc, hessian_64=None, use_ldlq=False)
+            w_hat = dequant_codec_descriptor(wd, wsc, wm, eval_desc, int(w_try.shape[0]), k)
+            diff = (w_try - w_hat).reshape(int(w_try.shape[0]), k // 64, 64)
+            # Exact quadratic loss sum_n sum_b diff[n,b]^T H_try[b] diff[n,b]
+            hd = torch.einsum("nbi,bij->nbj", diff, h_try)
+            loss = float((hd * diff).sum().item())
+            if loss < best_loss:
+                best_loss = loss
+                best_d = d_cand
+                best_alpha = float(alpha)
+        return best_d, best_alpha
 
 
 def fwht64_antithetic_torch(
@@ -1514,6 +1521,25 @@ def pack_codec_descriptor(
         q_i8 = (codes - 127).clamp(-127, 127).to(torch.int8)
         w_data = q_i8.view(torch.uint8).reshape(n_out, k_in).contiguous()
         w_scale = scales[:, 0].to(torch.float32).contiguous() if is_row_sc else scales.to(torch.float16).contiguous()
+    elif desc.atom == AtomId.STREAM_LUT_I8:
+        # 2-bit symmetric Gaussian Lloyd-Max int8 SRAM-LUT ([-127, -38, 38, 127] / 127.0) with PER_ROW_FP32 scale.
+        lut_i8 = torch.tensor([-127, -38, 38, 127], dtype=torch.int8, device=w_f.device)
+        row_rms = w_work.pow(2).mean(dim=-1).sqrt().clamp_min(1e-8)
+        row_sc = (row_rms * (1.5104 / 127.0)).clamp_min(1e-8).to(torch.float32)  # optimal 4-level Gaussian outer centroid
+        cb_f = lut_i8.float() * (127.0 / 127.0)
+        z = w_work / row_sc.unsqueeze(-1)
+        idx = (z.unsqueeze(-1) - cb_f).abs().argmin(dim=-1).to(torch.uint8)
+        idx4 = idx.reshape(n_out, n_blks, 16, 4)
+        w_data = (
+            (idx4[..., 0] & 3)
+            | ((idx4[..., 1] & 3) << 2)
+            | ((idx4[..., 2] & 3) << 4)
+            | ((idx4[..., 3] & 3) << 6)
+        ).reshape(n_out, n_blks * 16).contiguous()
+        w_scale = row_sc.contiguous()
+        hdr = torch.zeros((64,), dtype=torch.uint8, device=w_f.device)
+        hdr[:4].copy_(lut_i8.view(torch.uint8))
+        hdr_u8 = hdr
     elif desc.atom == AtomId.BF16:
         w_data = w_work.to(torch.bfloat16).contiguous()
         w_scale = torch.ones((n_out, max(1, n_blks)), dtype=torch.float16, device=w_f.device)
@@ -1615,6 +1641,12 @@ def dequant_codec_descriptor(
             else w_scale.to(torch.float32).reshape(n_out, n_blks, 1)
         )
         wb = (q * sc).reshape(n_out, k_in)
+    elif desc.atom == AtomId.STREAM_LUT_I8:
+        lut_i8 = w_meta.contiguous().view(torch.uint8).reshape(-1)[:4].view(torch.int8).float()
+        b = w_data.reshape(n_out, n_blks, 16).to(torch.int64)
+        idx = torch.stack((b & 3, (b >> 2) & 3, (b >> 4) & 3, (b >> 6) & 3), dim=-1).reshape(n_out, n_blks, 64)
+        sc = w_scale.to(torch.float32).reshape(n_out, 1, 1)
+        wb = (lut_i8[idx] * sc).reshape(n_out, k_in)
     else:
         raise ValueError(f"Unsupported atom in dequant_codec_descriptor: {desc.atom.name}")
 

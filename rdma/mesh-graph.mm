@@ -9699,7 +9699,7 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
         const uint32_t moe_sram_b = query_local_sram_bytes(g->dev);
         const uint32_t rtr_path = mesh_caps_solve_moe_router_path(moe_gpu_cores, moe_sram_b, M, E, D);
         if (rtr_path != MESH_MOE_ROUTER_INDIRECT_BATCH && !is_lut) {
-          const bool use_grouped_smallm = (M >= 2u && total_slots <= 256u && E <= 512u &&
+          const bool use_grouped_smallm = (M >= 2u && M <= 16u && total_slots <= 256u && E <= 512u &&
                                            (codec == MG_CODEC_NVFP4 || codec == MG_CODEC_MXFP8));
           if (rtr_path == MESH_MOE_ROUTER_FUSED_M1 && M == 1u && (D % 32u == 0u) && (E % 2u == 0u) && E <= 512u) {
             // Fused high-occupancy multi-TG router GEMV + atomic-last-TG top-k in ONE kernel!
@@ -14003,6 +14003,18 @@ void *mesh_graph_buffer_ptr(mesh_graph_t *g, int buf_id) {
     }
   }
   return b.host_ptr;
+}
+
+void mesh_graph_release_buffer(mesh_graph_t *g, int buf_id) {
+  if (!g || buf_id < 0 || static_cast<size_t>(buf_id) >= g->bufs.size()) return;
+  @autoreleasepool {
+    BufSlot &b = g->bufs[static_cast<size_t>(buf_id)];
+    if (b.kind != MG_BUF_WEIGHT || b.pinned) return;
+    b.mtl = nil;
+    b.host_ptr = nullptr;
+    b.nbytes = 0;
+    b.off = 0;
+  }
 }
 
 int mesh_graph_add_crossing(mesh_graph_t *g, uint32_t n_elems, uint32_t esize,

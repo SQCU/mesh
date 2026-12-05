@@ -255,11 +255,15 @@ from .tile_algebra import (
     tile_quantum_for_op,
 )
 
-from .inkling2_bwd import (
-    CompiledInkling2FwdBwd,
-    Inkling2FwdBwdStep,
-    compile_inkling2_fwd_bwd,
-)
+try:
+    from .inkling2_bwd import (
+        CompiledInkling2FwdBwd,
+        Inkling2FwdBwdStep,
+        compile_inkling2_fwd_bwd,
+    )
+    _HAS_INKLING2_BWD = True
+except ImportError:
+    _HAS_INKLING2_BWD = False
 from .eager_guard import (
     ASSENT_PHRASE,
     EagerPyTorchForbiddenError,
@@ -321,9 +325,11 @@ from .codec_algebra import (
 )
 
 __all__ = [
-    "CompiledInkling2FwdBwd",
-    "Inkling2FwdBwdStep",
-    "compile_inkling2_fwd_bwd",
+    *(
+        ("CompiledInkling2FwdBwd", "Inkling2FwdBwdStep", "compile_inkling2_fwd_bwd")
+        if _HAS_INKLING2_BWD
+        else ()
+    ),
     "ASSENT_PHRASE",
     "DtypeLintError",
     "EagerPyTorchForbiddenError",

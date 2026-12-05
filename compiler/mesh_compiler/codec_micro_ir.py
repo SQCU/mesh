@@ -223,21 +223,13 @@ def _match_trait_walsh_row(rad_sign_mask: int) -> tuple[bool, int, bool]:
 
     Returns ``(matched, walsh_row, negate_parity)``.
     """
+    from .codec_algebra import recover_walsh_row64
+
     m = int(rad_sign_mask) & _MASK64
     xor_m = (m ^ _RAD_BASE_MASK64) & _MASK64
-    for negate in (False, True):
-        cand = (xor_m ^ _MASK64) if negate else xor_m
-        w = 0
-        for k in range(6):
-            if (cand >> (1 << k)) & 1:
-                w |= 1 << k
-        ok = True
-        for j in range(64):
-            if ((w & j).bit_count() & 1) != ((cand >> j) & 1):
-                ok = False
-                break
-        if ok:
-            return (True, w, negate)
+    r = recover_walsh_row64(xor_m)
+    if r is not None:
+        return (True, r, False)
     return (False, 0, False)
 
 

@@ -1690,12 +1690,24 @@ class PassAutoBlockSplitLinear:
         rewrites = 0
         for idx, node in enumerate(graph.nodes):
             is_candidate = node.kind in (MG_OP_LINEAR, MG_OP_WCODEC_LINEAR)
+            cnorms = node.attrs.get("channel_norms")
+            ex_kurt = 0.0
+            if is_candidate and cnorms is not None and len(cnorms) >= 64:
+                n_c = float(len(cnorms))
+                mu_c = sum(float(v) for v in cnorms) / n_c
+                m2_c = sum((float(v) - mu_c) ** 2 for v in cnorms) / n_c
+                if m2_c > 1e-18:
+                    m4_c = sum((float(v) - mu_c) ** 4 for v in cnorms) / n_c
+                    ex_kurt = (m4_c / (m2_c * m2_c)) - 3.0
+                node.attrs["excess_kurtosis"] = ex_kurt
             explicit_bs = bool(
                 node.attrs.get("block_split", False)
                 or node.attrs.get("block_split_plan") is not None
                 or node.attrs.get("w_bulk_buf") is not None
             )
-            if not (is_candidate and explicit_bs):
+            has_split_weights = node.attrs.get("w_bulk_buf") is not None
+            kurt_bs = has_split_weights and (ex_kurt >= float(self.kurtosis_threshold))
+            if not (is_candidate and (explicit_bs or kurt_bs)):
                 new_nodes.append(node)
                 continue
 
@@ -6344,11 +6356,16 @@ class PassPlanAirLowering:
                         as4_n_gpu=0,
                     )
             if nd.mg_dtype == MG_DTYPE_BF16 and M > 0 and N > 0 and K >= 64 and (K % 64) == 0:
-                from .contract_ir import DualContractionAct, MixedTensorDomain, TensorAtom
+                import hashlib as _hl
+                from .contract_ir import DualContractionActSpec, MixedTensorDomain, TensorAtom
 
                 bf_d = MixedTensorDomain.uniform(K, TensorAtom.BF16)
-                du = DualContractionAct(
+                du = DualContractionActSpec(
                     M=M, N=N, K=K, act_kind=act_kind,
+                    stride_x_m=K, stride_x_k=1,
+                    stride_wg_n=K, stride_wg_k=1,
+                    stride_wu_n=K, stride_wu_k=1,
+                    stride_o_m=N, stride_o_n=1,
                     trans_b_g=True, trans_b_u=True,
                     x_domain=bf_d, wg_domain=bf_d, wu_domain=bf_d,
                 )
@@ -7460,6 +7477,7 @@ def run_numerics_ir_pipeline(
     node_arch: str | NodeArch | None = None,
     node: str | NodeArch | None = None,
     enable_auto_residual_carry: bool = False,
+    allow_air_kernels: bool = True,
 ) -> MeshIRGraph:
     """Run the complete two-transform typed numerics IR optimization pipeline."""
     eff_node = node if node is not None else node_arch
@@ -7474,17 +7492,26 @@ def run_numerics_ir_pipeline(
         registry=eff_registry,
         node=eff_node,
     ).run(graph)
-    PassFuseContractionChains().run(graph)
+    if allow_air_kernels:
+        PassFuseContractionChains().run(graph)
 
-    # Transform 1 (Early): Unified BlockSplit Domain Synthesis & Typed Graph Rewrite
-    PassSynthesizeBlockSplitDomains(
-        min_snr_db=min_snr_db,
-        registry=eff_registry,
-        node_arch=eff_node,
-    ).run(graph)
+        # Transform 1 (Early): Unified BlockSplit Domain Synthesis & Typed Graph Rewrite
+        PassSynthesizeBlockSplitDomains(
+            min_snr_db=min_snr_db,
+            registry=eff_registry,
+            node_arch=eff_node,
+        ).run(graph)
 
-    # Middle dataflow passes operating ON the typed BlockSplit IR graph
-    PassFuseProducerPackDomain().run(graph)
+        # Middle dataflow passes operating ON the typed BlockSplit IR graph
+        PassFuseProducerPackDomain().run(graph)
+    else:
+        from .contract_ir import MixedTensorDomain, TensorAtom
+
+        for nd in graph.nodes:
+            if nd.kind in (MG_OP_LINEAR, MG_OP_LINEAR_PUBLISH, MG_OP_GATE_UP_ACT) and "linear_domain" not in nd.attrs:
+                k_d = max(1, int(nd.u[2])) if len(nd.u) > 2 else 1
+                bf = MixedTensorDomain.uniform(k_d, TensorAtom.BF16)
+                nd.attrs["linear_domain"] = (bf, bf)
     PassRewriteRecurrentCarry(enable_auto_residual_chains=enable_auto_residual_carry).run(graph)
     PassTypeRecurrentCodecs().run(graph)
     PassHoistOrthoBasisTransforms(node_arch=eff_node).run(graph)

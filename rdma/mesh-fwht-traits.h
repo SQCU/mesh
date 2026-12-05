@@ -38,8 +38,9 @@ inline float fwht64_rad_sign(uint idx) {
 inline float fwht64_rad_sign_walsh(uint idx, uint walsh_row) {
     constexpr ulong MASK = 0x965a3c69a5c3695aul;
     const uint j = idx & 63u;
+    const uint wr = walsh_row & 63u;
     const uint base_bit = uint((MASK >> j) & 1ul);
-    const uint walsh_bit = popcount(walsh_row & j) & 1u;
+    const uint walsh_bit = (popcount((wr >> 1u) & j) ^ (wr & 1u)) & 1u;
     return (base_bit ^ walsh_bit) ? 1.0f : -1.0f;
 }
 
