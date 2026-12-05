@@ -6708,7 +6708,7 @@ static bool try_encode_op_air_plan(mesh_graph *g, id<MTLComputeCommandEncoder> e
       const BufSlot &bh = (op.out[0] >= 0) ? g->bufs[op.out[0]] : by;
       if (split_phase == 0u && !published) {
         encode_publish_only(g, enc, btx, cid, g_slot, op.dtype);
-        if (concurrent) emit_buf_barrier(enc, g->db_buf);
+        if (concurrent && c->active_db_slot != 0xffffffffu) emit_buf_barrier(enc, g->db_buf);
       }
       const uint32_t ppf = c->pages_per_frame;
       const uint32_t lbase = g_slot * c->land_per_gen;
@@ -15368,9 +15368,14 @@ int mesh_graph_compile(mesh_graph_t *g) {
             }
           }
           specs[ci] = sp;
+          uint32_t pin_strips = c.pinned_strip_count;
+          if (pin_strips > 1u &&
+              (sp.can_strip == 0u || sp.grid_x < pin_strips || (sp.grid_x % pin_strips) != 0u)) {
+            pin_strips = 1u;
+          }
           pinned_plans[ci] = mesh_crossing_plan{
               .transport_mode = c.pinned_transport_mode,
-              .strip_count = c.pinned_strip_count,
+              .strip_count = pin_strips,
               .multipath = c.pinned_multipath,
               .est_us = 0.0f,
           };

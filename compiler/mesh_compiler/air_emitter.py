@@ -8657,7 +8657,7 @@ do_store:
             own_load_ir = "  %own_v = load float, float addrspace(1)* %own_p, align 4\n"
             peer_load_ir = (
                 "  %ap_t = bitcast i8 addrspace(1)* %ap to i32 addrspace(1)*\n"
-                "  %pv_i = call i32 @air.load.device_coherent.volatile.i32.p1i32(i32 addrspace(1)* noundef align 4 %ap_t) #9\n"
+                "  %pv_i = call i32 @air.load.system_coherent.volatile.i32.p1i32(i32 addrspace(1)* noundef align 4 %ap_t) #9\n"
                 "  %pv = bitcast i32 %pv_i to float\n"
             )
             store_ir = "  store float %acc_f, float addrspace(1)* %out_p, align 4\n"
@@ -8669,7 +8669,7 @@ do_store:
             )
             peer_load_ir = (
                 "  %ap_t = bitcast i8 addrspace(1)* %ap to i16 addrspace(1)*\n"
-                "  %pv_i = call i16 @air.load.device_coherent.volatile.i16.p1i16(i16 addrspace(1)* noundef align 2 %ap_t) #9\n"
+                "  %pv_i = call i16 @air.load.system_coherent.volatile.i16.p1i16(i16 addrspace(1)* noundef align 2 %ap_t) #9\n"
                 "  %pv_h = bitcast i16 %pv_i to half\n"
                 "  %pv = fpext half %pv_h to float\n"
             )
@@ -8685,7 +8685,7 @@ do_store:
             )
             peer_load_ir = (
                 "  %ap_t = bitcast i8 addrspace(1)* %ap to i16 addrspace(1)*\n"
-                "  %pv_i = call i16 @air.load.device_coherent.volatile.i16.p1i16(i16 addrspace(1)* noundef align 2 %ap_t) #9\n"
+                "  %pv_i = call i16 @air.load.system_coherent.volatile.i16.p1i16(i16 addrspace(1)* noundef align 2 %ap_t) #9\n"
                 "  %pv_b = bitcast i16 %pv_i to bfloat\n"
                 "  %pv = fpext bfloat %pv_b to float\n"
             )
@@ -8758,7 +8758,7 @@ poll_prep:
 
 spin_hdr:
   %sp = phi i32 [ 0, %poll_prep ], [ %sp_next, %spin_cont ]
-  %wv = call i64 @air.load.device_coherent.volatile.i64.p1i64(i64 addrspace(1)* noundef align 8 %wp) #9
+  %wv = call i64 @air.load.system_coherent.volatile.i64.p1i64(i64 addrspace(1)* noundef align 8 %wp) #9
   %lo = trunc i64 %wv to i32
   %w_sh = lshr i64 %wv, 48
   %tag = trunc i64 %w_sh to i32
@@ -8880,7 +8880,7 @@ ret_fire:
   %db_o0 = shl i64 %db_s64, 3
   %db_o1 = or i64 %db_o0, 1
   %db_p = getelementptr inbounds i64, i64 addrspace(1)* %db, i64 %db_o1
-  call void @air.store.device_coherent.volatile.i64.p1i64(i64 %seq64, i64 addrspace(1)* noundef align 8 %db_p) #9
+  call void @air.store.system_coherent.volatile.i64.p1i64(i64 %seq64, i64 addrspace(1)* noundef align 8 %db_p) #9
   call void @air.atomic.fence(i32 1, i32 5, i32 3) #9
   br label %exit
 
@@ -8970,10 +8970,10 @@ declare float @air.simd_sum.f32(float) local_unnamed_addr #15
 declare float @air.simd_max.f32(float) local_unnamed_addr #15
 declare float @air.simd_shuffle_xor.f32(float, i16) local_unnamed_addr #15
 declare void @air.wg.barrier(i32, i32) local_unnamed_addr #15
-declare i16 @air.load.device_coherent.volatile.i16.p1i16(i16 addrspace(1)* noundef) local_unnamed_addr #9
-declare i32 @air.load.device_coherent.volatile.i32.p1i32(i32 addrspace(1)* noundef) local_unnamed_addr #9
-declare i64 @air.load.device_coherent.volatile.i64.p1i64(i64 addrspace(1)* noundef) local_unnamed_addr #9
-declare void @air.store.device_coherent.volatile.i64.p1i64(i64, i64 addrspace(1)* noundef) local_unnamed_addr #9
+declare i16 @air.load.system_coherent.volatile.i16.p1i16(i16 addrspace(1)* noundef) local_unnamed_addr #9
+declare i32 @air.load.system_coherent.volatile.i32.p1i32(i32 addrspace(1)* noundef) local_unnamed_addr #9
+declare i64 @air.load.system_coherent.volatile.i64.p1i64(i64 addrspace(1)* noundef) local_unnamed_addr #9
+declare void @air.store.system_coherent.volatile.i64.p1i64(i64, i64 addrspace(1)* noundef) local_unnamed_addr #9
 declare void @air.atomic.fence(i32, i32, i32) local_unnamed_addr #9
 declare i32 @air.atomic.global.add.u.i32(i32 addrspace(1)* nocapture, i32, i32, i32, i1) local_unnamed_addr #9
 declare void @air.atomic.global.store.i32(i32 addrspace(1)* nocapture, i32, i32, i32, i1) local_unnamed_addr #9

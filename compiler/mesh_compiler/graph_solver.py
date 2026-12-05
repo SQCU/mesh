@@ -1909,13 +1909,7 @@ def solve_crossing_transports_for_dag(
     )
 
     _STRIP_ELIGIBLE_OPS = {
-        MG_OP_LINEAR_PUBLISH,
         MG_OP_WCODEC_LINEAR_PUBLISH,
-        MG_OP_MOE_GROUPED_WCODEC_PUBLISH,
-        MG_OP_ALLREDUCE,
-        MG_OP_CROSSING_SUM_NORM,
-        MG_OP_CROSSING_SUM_SCONV,
-        MG_OP_ROUTER_SUBSPACE_ALLREDUCE,
     }
     _IMPLICIT_CROSSING_OPS = {
         MG_OP_EP_RDMA_DISPATCH,
