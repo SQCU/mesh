@@ -1462,16 +1462,16 @@ static int link_connect(struct link *l,const struct child_message *heard){
     int error=0;
     for(uint32_t k=0;k<MESH_NHI_MAX_LANES && !error;k++){
       if(!(plan>>k&1u))continue;
-      const uint16_t tx_hop=(uint16_t)(lower?(8u+2u*k):(9u+2u*k));
-      const uint16_t rx_hop=(uint16_t)(lower?(9u+2u*k):(8u+2u*k));
+      const uint16_t tx_hop=(uint16_t)(lower?(MESH_NHI_BASE_HOP+2u*k):(MESH_NHI_BASE_HOP+1u+2u*k));
+      const uint16_t rx_hop=(uint16_t)(lower?(MESH_NHI_BASE_HOP+1u+2u*k):(MESH_NHI_BASE_HOP+2u*k));
       if(mesh_nhi_path_phase(&l->nhi[k],l->nhi_port,tx_hop,rx_hop,0ULL,1u)!=0)error=EIO;
     }
     if(!error)error=link_lapsed(l);
     if(!error)usleep(300000);
     for(uint32_t k=0;k<MESH_NHI_MAX_LANES && !error;k++){
       if(!(plan>>k&1u))continue;
-      const uint16_t tx_hop=(uint16_t)(lower?(8u+2u*k):(9u+2u*k));
-      const uint16_t rx_hop=(uint16_t)(lower?(9u+2u*k):(8u+2u*k));
+      const uint16_t tx_hop=(uint16_t)(lower?(MESH_NHI_BASE_HOP+2u*k):(MESH_NHI_BASE_HOP+1u+2u*k));
+      const uint16_t rx_hop=(uint16_t)(lower?(MESH_NHI_BASE_HOP+1u+2u*k):(MESH_NHI_BASE_HOP+2u*k));
       if(mesh_nhi_path_phase(&l->nhi[k],l->nhi_port,tx_hop,rx_hop,0ULL,2u)!=0 ||
          mesh_nhi_start_map(&l->nhi[k])!=0 ||
          mesh_nhi_pin_arena(&l->nhi[k],wire.data,(uint64_t)wire.length)!=0){

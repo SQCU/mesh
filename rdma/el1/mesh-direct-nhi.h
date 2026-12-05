@@ -33,7 +33,8 @@ _Static_assert(sizeof(struct mesh_nhi_desc) == 16, "NHI descriptor must be 16 by
 #define MESH_NHI_FLAGS_FC_DEFER   0x1Au
 #define MESH_NHI_FLAGS_NFC_DEFER  0x18u
 #define MESH_NHI_MAX_PIN_BYTES    (256ULL * 1024ULL * 1024ULL)
-#define MESH_NHI_MAX_LANES        4u
+#define MESH_NHI_MAX_LANES        2u
+#define MESH_NHI_BASE_HOP         12u
 
 struct mesh_nhi_config {
 	uint32_t ctrl_idx;     /* 99 = auto-select active RDMA TB4 cable controller */

@@ -162,7 +162,11 @@ int mesh_nhi_path_phase(struct mesh_nhi_chan *ch, uint32_t port_num,
 	uint64_t pout[4] = { 0 };
 	uint32_t pc = 4;
 	kern_return_t kr = IOConnectCallScalarMethod(ch->conn, kNHISelPathOpen, pin, 4, pout, &pc);
-	if (kr != KERN_SUCCESS) return -6;
+	if (kr != KERN_SUCCESS) {
+		fprintf(stderr, "mesh_nhi_path_phase(p=%u port=%u tx=%u rx=%u) failed: kr=0x%x st=(0x%llx,0x%llx)\n",
+		        phase, port_num, wire_tx_hop, wire_rx_hop, kr, pout[2], pout[3]);
+		return -6;
+	}
 	if (phase == 1u) ch->tx_credits = (uint32_t)(pout[1] >> 16);
 	else ch->rx_credits = (uint32_t)(pout[1] & 0xFFFFu);
 	return 0;
