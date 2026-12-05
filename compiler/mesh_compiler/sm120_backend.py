@@ -1774,6 +1774,11 @@ class CompiledSM120MeshGraph:
         fabric: Any = None,
         participants: Sequence[Any] | None = None,
         workspace: Optional[SM120DraftWorkspaceManager] = None,
+        page_table_plan: Any = None,
+        program_id: str | None = None,
+        shared_page_table_buf: Optional[torch.Tensor] = None,
+        state_pairs: Sequence[tuple[str, str]] = (),
+        persistent_ports: Sequence[Any] = (),
     ) -> None:
         from .codec_algebra import CodecExpr
         from .fx_metal import lower_fx_to_mesh_ir
@@ -1925,8 +1930,10 @@ class CompiledSM120MeshGraph:
         self.aux_f32: tuple[float, ...] = ()
         self.num_io = self.num_slots = self.arena_bytes = self.scratch_bytes = 0
         self._needs_fa4 = False
-        self._io_param_slots: list[tuple[int, str]] = []
-        self._io_output_specs: list[tuple[int, str, tuple[int, ...], torch.dtype]] = []
+        self._io_param_slots, self._io_output_specs = [], []
+        self.page_table_plan, self.program_id, self.shared_page_table_buf = page_table_plan, program_id, shared_page_table_buf
+        self._shared_pt_slot, self._persistent_port_slots = -1, {}
+        self._persistent_own_bufs, self._persistent_dev_bufs, self._step_stage_bufs, self._cu_memcpy_dtod_async = [], {}, [], None
 
         from .fx_lower import lift_mesh_ir_to_tile_graph
         from .graph_lowering_dp import STD_BF16_STATE, STD_F32_STATE, compile_to_solved_tile_graph
@@ -1953,6 +1960,8 @@ class CompiledSM120MeshGraph:
             candidate_states=cands,
             input_names=self.user_ph_names,
             output_names=self.out_names,
+            state_pairs=state_pairs,
+            persistent_ports=persistent_ports,
         )
         self._compile_ir_to_native_schedule(solved)
         self.fused_ops = self.num_ops = len(self.op_descs)
@@ -1961,6 +1970,8 @@ class CompiledSM120MeshGraph:
     def from_solved_tile_graph(
         cls, solved: Any, *, use_cuda_graph: bool = True, param_tensors: dict[str, torch.Tensor] | None = None,
         ir_graph: Any = None, workspace: Optional[SM120DraftWorkspaceManager] = None,
+        page_table_plan: Any = None, program_id: str | None = None,
+        shared_page_table_buf: Optional[torch.Tensor] = None,
     ) -> "CompiledSM120MeshGraph":
         """Build a native SM120 CUDA-Graph executor directly from a ``SolvedTileGraph``."""
         from .numerics_ir import MeshIRGraph
@@ -1981,6 +1992,9 @@ class CompiledSM120MeshGraph:
         obj.aux_i64, obj.aux_f32, obj._needs_fa4 = (), (), False
         obj.num_io = obj.num_slots = obj.arena_bytes = obj.scratch_bytes = 0
         obj._io_param_slots, obj._io_output_specs = [], []
+        obj.page_table_plan, obj.program_id, obj.shared_page_table_buf = page_table_plan, program_id, shared_page_table_buf
+        obj._shared_pt_slot, obj._persistent_port_slots = -1, {}
+        obj._persistent_own_bufs, obj._persistent_dev_bufs, obj._step_stage_bufs, obj._cu_memcpy_dtod_async = [], {}, [], None
         obj._compile_ir_to_native_schedule(solved)
         obj.fused_ops = obj.num_ops = len(obj.op_descs)
         return obj
@@ -2207,30 +2221,76 @@ class CompiledSM120MeshGraph:
             slot_alias_offset.append(int(alias_off))
             return sid
 
+        use_shared_pt = self.page_table_plan is not None
+        prog_offsets, pers_offsets, pt_total_bytes = {}, {}, 0
+        if use_shared_pt:
+            if self.program_id is None:
+                if len(self.page_table_plan.program_ids) != 1:
+                    raise ValueError("program_id is required for multi-program CooperativePageTablePlan")
+                self.program_id = self.page_table_plan.program_ids[0]
+            if self.program_id not in self.page_table_plan.program_buffer_offsets:
+                raise KeyError(f"Unknown program_id {self.program_id!r} in CooperativePageTablePlan")
+            prog_offsets = dict(self.page_table_plan.program_buffer_offsets[self.program_id])
+            pers_offsets = dict(self.page_table_plan.persistent_offsets)
+            pt_total_bytes = int(self.page_table_plan.total_page_table_bytes)
+            if self.shared_page_table_buf is not None and int(self.shared_page_table_buf.numel() * self.shared_page_table_buf.element_size()) < pt_total_bytes:
+                raise ValueError(f"shared_page_table_buf too small (< {pt_total_bytes}B)")
+
+        ports = tuple(getattr(solved, "persistent_state_ports", ()) or ())
+        self.user_ph_names = [nm for nm in self.user_ph_names if nm not in {p.in_edge for p in ports}]
+        direct_pers_alias: dict[str, tuple[str, int]] = {}
+        writeback_pairs: list[tuple[str, str]] = []
+        for p in ports:
+            in_ok, out_ok = p.in_edge in solved.edges, p.out_edge in solved.edges
+            psz = max(int(p.size_bytes), _val_nbytes(p.in_edge) if in_ok else 0, _val_nbytes(p.out_edge) if out_ok else 0)
+            if in_ok and out_ok and p.in_edge != p.out_edge:
+                direct_pers_alias[p.in_edge] = (p.port_id, psz)
+                writeback_pairs.append((p.out_edge, p.in_edge))
+            elif in_ok:
+                direct_pers_alias[p.in_edge] = (p.port_id, psz)
+            elif out_ok:
+                direct_pers_alias[p.out_edge] = (p.port_id, psz)
+
         _cod_dt = {"f32": torch.float32, "fp32": torch.float32, "i32": torch.int32, "u32": torch.int32, "i8": torch.int8, "int8": torch.int8, "fp8": torch.uint8, "fp8_e4m3": torch.uint8, "mxfp8": torch.uint8}
         for nm in self.user_ph_names:
             _add_slot(nm, _val_nbytes(nm))
-        self._io_param_slots = []
-        for nm in (*solved.weight_edges, *self.param_tensors.keys()):
-            if nm in self.param_tensors and nm in solved.edges and nm not in slot_of:
-                self._io_param_slots.append((_add_slot(nm, _val_nbytes(nm)), nm))
+        self._io_param_slots = [(_add_slot(nm, _val_nbytes(nm)), nm) for nm in (*solved.weight_edges, *self.param_tensors.keys()) if nm in self.param_tensors and nm in solved.edges and nm not in slot_of]
+        self._shared_pt_slot = _add_slot("__shared_page_table__", max(1, pt_total_bytes)) if use_shared_pt else -1
+        self._persistent_port_slots, self._persistent_own_bufs = {}, []
+        for p in ports:
+            if p.port_id in self._persistent_port_slots:
+                continue
+            psz = max(int(p.size_bytes), _val_nbytes(p.in_edge) if p.in_edge in solved.edges else 0, _val_nbytes(p.out_edge) if p.out_edge in solved.edges else 0, _ARENA_ALIGN_BYTES)
+            if use_shared_pt:
+                self._persistent_port_slots[p.port_id] = (self._shared_pt_slot, int(pers_offsets[p.port_id]), psz)
+            else:
+                psid = _add_slot(f"__persistent_port_{p.port_id}", psz)
+                self._persistent_own_bufs.append((psid, p.port_id, psz))
+                self._persistent_port_slots[p.port_id] = (psid, 0, psz)
+        for out_nm in self.out_names:
+            if out_nm not in slot_of and out_nm not in direct_pers_alias:
+                _add_slot(out_nm, _val_nbytes(out_nm))
+        for src_nm, _ in writeback_pairs:
+            if use_shared_pt and src_nm not in slot_of and src_nm not in prog_offsets:
+                sz_s = max(_ARENA_ALIGN_BYTES, _val_nbytes(src_nm))
+                self._persistent_own_bufs.append((_add_slot(src_nm, sz_s), f"__wb_src_{src_nm}", sz_s))
+        self.num_io = len(slot_names)
+        for edge_nm, (port_id, psz) in direct_pers_alias.items():
+            if edge_nm not in slot_of:
+                b_sid, b_off, _ = self._persistent_port_slots[port_id]
+                _add_slot(edge_nm, psz, alias_base=b_sid, alias_off=b_off)
         self._io_output_specs = []
         for out_nm in self.out_names:
-            se = solved.edges.get(out_nm)
-            ov = vals.get(out_nm)
+            se, ov = solved.edges.get(out_nm), vals.get(out_nm)
             out_sh = tuple(int(x) for x in se.shape) if (se is not None and se.shape) else (tuple(int(x) for x in ov.shape) if ov is not None else ())
             out_dt = self._fx_val_dtypes.get(out_nm) or (_cod_dt.get(str(se.state.exec_codomain).lower(), torch.bfloat16) if se is not None else (_mg_dtype_to_torch(int(ov.mg_dtype)) if ov is not None else torch.bfloat16))
-            sid = slot_of[out_nm] if out_nm in slot_of else _add_slot(out_nm, _val_nbytes(out_nm))
-            self._io_output_specs.append((sid, out_nm, out_sh, out_dt))
-        self.num_io = len(slot_names)
-        total_arena_bytes = int(getattr(solved, "total_arena_bytes", 0))
-        arena_root = _add_slot("__wave_arena_slab", max(1, total_arena_bytes)) if total_arena_bytes > 0 else -1
+            self._io_output_specs.append((slot_of[out_nm], out_nm, out_sh, out_dt))
+        total_arena_bytes = pt_total_bytes if use_shared_pt else int(getattr(solved, "total_arena_bytes", 0))
+        arena_root = self._shared_pt_slot if use_shared_pt else (_add_slot("__wave_arena_slab", max(1, total_arena_bytes)) if total_arena_bytes > 0 else -1)
         for nm, se in solved.edges.items():
             if nm not in slot_of:
-                if arena_root >= 0 and int(se.arena_offset_bytes) >= 0:
-                    _add_slot(nm, int(se.nbytes), alias_base=arena_root, alias_off=int(se.arena_offset_bytes))
-                else:
-                    _add_slot(nm, int(se.nbytes))
+                off_e = int(prog_offsets[nm]) if (use_shared_pt and nm in prog_offsets) else (int(se.arena_offset_bytes) if (not use_shared_pt and arena_root >= 0) else -1)
+                _add_slot(nm, int(se.nbytes), alias_base=arena_root if off_e >= 0 else -1, alias_off=max(0, off_e))
 
         def _ensure_slot(nm: Optional[str]) -> int:
             if nm is None:
@@ -2242,7 +2302,7 @@ class CompiledSM120MeshGraph:
                 return _add_slot(nm, _val_nbytes(nm), alias_base=_ensure_slot(rn), alias_off=roff)
             return _add_slot(nm, _val_nbytes(nm))
 
-        scratch_offsets: dict[str, int] = dict(getattr(solved, "scratch_offsets", {}) or {})
+        scratch_offsets: dict[str, int] = dict(prog_offsets) if use_shared_pt else dict(getattr(solved, "scratch_offsets", {}) or {})
         scratch_spec_by_id: dict[str, Any] = {sp.scratch_id: sp for sp in getattr(solved, "scratch_specs", ())}
 
         def _bind_solved_scratch_slot(sop: Any, purpose: str, fallback_tag: str, nbytes: int, live_slots: tuple[int, ...] = ()) -> int:
@@ -2995,6 +3055,12 @@ class CompiledSM120MeshGraph:
             else:
                 raise UnsupportedMeshIROpError(f"Cannot lower MeshIRGraph node #{idx} (kind={nd.kind}, attrs={sorted(attrs.keys())}) to native SM120 Sm120OpDesc: zero fallbacks allowed.")
 
+        for src_nm, dst_nm in writeback_pairs:
+            se_wb = solved.edges.get(src_nm) or solved.edges.get(dst_nm)
+            wb_f32 = (str(se_wb.state.exec_codomain).lower() in ("f32", "fp32", "i32", "u32")) if se_wb is not None else self._val_is_f32(src_nm)
+            wb_nel = int(se_wb.num_elems) if (se_wb is not None and int(se_wb.num_elems) > 0) else (_val_nbytes(src_nm) // (4 if wb_f32 else 2))
+            descs.append(_make_op_desc(SM120_GRAPH_OP_ELEMENTWISE, flags=(1 if wb_f32 else 0), in_slots=[_ensure_slot(src_nm), -1], out_slots=[_ensure_slot(dst_nm)], u=[wb_nel, SM120_EW_COPY, 0, 0]))
+
         self.op_descs = tuple(descs)
         self.collective_bindings = tuple(collective_bindings)
         self.solver_artifacts = tuple(solver_artifacts)
@@ -3332,37 +3398,79 @@ class CompiledSM120MeshGraph:
         self._lib, self._handle, self._device = lib, int(handle), device
         self._io_ptrs_buf = (ctypes.c_void_p * max(1, self.num_io))()
         self._device_params, self._out_bufs, self._out_views = [], [], []
-        try:
-            from .eager_guard import allow_compiler_frontend as _allow_fe
-        except ImportError:
-            import contextlib as _ctxlib
-            _allow_fe = _ctxlib.nullcontext  # type: ignore[assignment]
-        with _allow_fe("sm120_graph_static_io_bind"):
+        with self._fe_ctx("sm120_graph_static_io_bind"):
             for sid, nm in self._io_param_slots:
                 pt = self.param_tensors[nm]
                 t_dev = pt if (pt.device == device and pt.is_contiguous()) else pt.detach().to(device=device).contiguous()
                 self._device_params.append((sid, t_dev, int(t_dev.data_ptr())))
                 self._io_ptrs_buf[sid] = int(t_dev.data_ptr())
-            # Allocate raw packed uint8 byte buffers for outputs (ZERO naive PyTorch float allocations!)
+            if self._shared_pt_slot >= 0:
+                if self.shared_page_table_buf is None:
+                    self.shared_page_table_buf = torch.zeros((int(self.slot_bytes[self._shared_pt_slot]),), dtype=torch.uint8, device=device)
+                elif self.shared_page_table_buf.device != device or not self.shared_page_table_buf.is_contiguous():
+                    raise RuntimeError(f"shared_page_table_buf must be contiguous on {device}, got {self.shared_page_table_buf.device}")
+                self._io_ptrs_buf[self._shared_pt_slot] = int(self.shared_page_table_buf.data_ptr())
+            for psid, pid, psz in self._persistent_own_bufs:
+                pbuf = self._persistent_dev_bufs.get(pid)
+                if pbuf is None or pbuf.device != device or pbuf.numel() < psz:
+                    pbuf = self._persistent_dev_bufs[pid] = torch.zeros((psz,), dtype=torch.uint8, device=device)
+                self._io_ptrs_buf[psid] = int(pbuf.data_ptr())
             for sid, _nm, sh, dt in self._io_output_specs:
                 if sid < len(self.user_ph_names) or any(psid == sid for psid, _ in self._io_param_slots):
                     self._out_bufs.append(torch.empty((0,), dtype=torch.uint8, device=device))
                     self._out_views.append(None)
+                elif self.slot_alias_base[sid] >= 0:
+                    b_sid, b_off = self.slot_alias_base[sid], self.slot_alias_offset[sid]
+                    numel, eb = (math.prod(sh) if sh else 1), torch.empty((), dtype=dt).element_size()
+                    raw_b = self.shared_page_table_buf.view(torch.uint8).reshape(-1) if b_sid == self._shared_pt_slot else self._persistent_dev_bufs[next(pid for ps, pid, _ in self._persistent_own_bufs if ps == b_sid)]  # type: ignore[union-attr]
+                    self._out_bufs.append(torch.empty((0,), dtype=torch.uint8, device=device))
+                    self._out_views.append(raw_b[b_off : b_off + numel * eb].view(dt).view(sh) if sh else raw_b[b_off : b_off + eb].view(dt).reshape(()))
                 else:
-                    numel = math.prod(sh) if sh else 1
-                    eb = torch.empty((), dtype=dt).element_size()
-                    nbytes = max(self.slot_bytes[sid], numel * eb)
-                    buf = torch.empty((nbytes,), dtype=torch.uint8, device=device)
+                    numel, eb = (math.prod(sh) if sh else 1), torch.empty((), dtype=dt).element_size()
+                    buf = torch.empty((max(self.slot_bytes[sid], numel * eb),), dtype=torch.uint8, device=device)
                     self._out_bufs.append(buf)
                     self._out_views.append(buf[: numel * eb].view(dt).view(sh) if sh else buf[:eb].view(dt).reshape(()))
                     self._io_ptrs_buf[sid] = int(buf.data_ptr())
+
+    @staticmethod
+    def _fe_ctx(reason: str) -> Any:
+        try:
+            from .eager_guard import allow_compiler_frontend
+            return allow_compiler_frontend(reason)
+        except ImportError:
+            import contextlib
+            return contextlib.nullcontext()
+
+    def persistent_state_view(self, port_id: str, shape: Sequence[int] | None = None, dtype: torch.dtype | None = None) -> torch.Tensor:
+        """Return a zero-copy GPU tensor view directly into persistent port ``port_id``."""
+        b_sid, b_off, p_sz = self._persistent_port_slots[port_id]
+        def_dev = next((t.device for t in self.param_tensors.values() if t.is_cuda), torch.device("cuda"))
+        if self._shared_pt_slot >= 0 and b_sid == self._shared_pt_slot:
+            if self.shared_page_table_buf is None:
+                self._ensure_native_handle(def_dev)
+            raw_b = self.shared_page_table_buf
+            assert raw_b is not None
+        else:
+            if port_id not in self._persistent_dev_bufs:
+                self._ensure_native_handle(def_dev)
+            raw_b = self._persistent_dev_bufs[port_id]
+        if shape is None or dtype is None:
+            mp = next((p for p in (getattr(self.solved_tile_graph, "persistent_state_ports", ()) or ()) if p.port_id == port_id), None)
+            se = (self.solved_tile_graph.edges.get(mp.in_edge) or self.solved_tile_graph.edges.get(mp.out_edge)) if mp is not None else None
+            shape = shape if shape is not None else (tuple(int(x) for x in se.shape) if (se is not None and se.shape) else (p_sz,))
+            dtype = dtype if dtype is not None else (torch.float32 if (se is not None and str(se.state.exec_codomain).lower() in ("f32", "fp32")) else torch.bfloat16)
+        sh = tuple(int(x) for x in shape)
+        with self._fe_ctx("sm120_persistent_state_view"):
+            eb = torch.empty((), dtype=dtype).element_size()
+            flat = raw_b.view(torch.uint8).reshape(-1)
+            return flat[b_off : b_off + (math.prod(sh) if sh else 1) * eb].view(dtype).view(sh) if sh else flat[b_off : b_off + eb].view(dtype).reshape(())
 
     @property
     def is_cuda_graph_captured(self) -> bool:
         return bool(self._lib is not None and self._handle != 0 and self._lib.sm120_graph_is_captured(ctypes.c_void_p(self._handle)))
 
     def capture(self, *sample_inputs: torch.Tensor) -> None:
-        if not sample_inputs or not sample_inputs[0].is_cuda:
+        if (sample_inputs and not sample_inputs[0].is_cuda) or (not sample_inputs and self.user_ph_names):
             raise RuntimeError("CUDA Graph capture requires CUDA input tensors")
         if not self.use_cuda_graph:
             self.use_cuda_graph = True
@@ -3372,31 +3480,68 @@ class CompiledSM120MeshGraph:
     def __call__(self, *inputs: torch.Tensor) -> Any:
         if len(inputs) != len(self.user_ph_names):
             raise ValueError(f"CompiledSM120MeshGraph expected {len(self.user_ph_names)} user inputs ({self.user_ph_names}), got {len(inputs)}")
-        dev = inputs[0].device if inputs else (next(iter(self.param_tensors.values())).device if self.param_tensors else torch.device("cuda"))
+        dev = inputs[0].device if inputs else (self.shared_page_table_buf.device if self.shared_page_table_buf is not None else next((t.device for t in self.param_tensors.values() if t.is_cuda), torch.device("cuda")))
         if dev.type != "cuda":
             raise RuntimeError(f"CompiledSM120MeshGraph requires CUDA tensors (zero CPU/PyTorch fallbacks allowed); got {dev}")
         self._ensure_native_handle(dev)
         assert self._lib is not None and self._handle != 0
-
         keep_contig: list[torch.Tensor] = []
         for i, t in enumerate(inputs):
             if not t.is_contiguous():
                 t = t.contiguous()
                 keep_contig.append(t)
             self._io_ptrs_buf[i] = int(t.data_ptr())
-
+        if self._shared_pt_slot >= 0 and self.shared_page_table_buf is not None:
+            self._io_ptrs_buf[self._shared_pt_slot] = int(self.shared_page_table_buf.data_ptr())
         rc = self._lib.sm120_graph_run(ctypes.c_void_p(self._handle), ctypes.byref(self._io_ptrs_buf), self.num_io, ctypes.c_void_p(_current_cuda_stream_ptr(dev)))
         _ = keep_contig
         _check_cuda_rc(rc, "sm120_graph_run")
+        outs = [
+            (inputs[sid].view(sh) if sh else inputs[sid]) if sid < len(self.user_ph_names)
+            else ((p_h.view(sh) if sh else p_h) if (p_h := next((pt for psid, pt, _ in self._device_params if psid == sid), None)) is not None else self._out_views[idx])
+            for idx, (sid, _nm, sh, dt) in enumerate(self._io_output_specs)
+        ]
+        return outs[0] if len(outs) == 1 else tuple(outs)
 
-        outs: list[torch.Tensor] = []
-        for idx, (sid, _nm, sh, dt) in enumerate(self._io_output_specs):
-            if sid < len(self.user_ph_names):
-                outs.append(inputs[sid].view(sh) if sh else inputs[sid])
-            elif (param_hit := next((pt for psid, pt, _ in self._device_params if psid == sid), None)) is not None:
-                outs.append(param_hit.view(sh) if sh else param_hit)
-            else:
-                outs.append(self._out_views[idx])
+    def run_steps(self, step_inputs: Sequence[Sequence[torch.Tensor]]) -> Any:
+        """Execute N recurrent steps with zero host syncs and zero per-step allocations."""
+        if not step_inputs:
+            return None
+        steps = [((s,) if isinstance(s, torch.Tensor) else tuple(s)) for s in step_inputs]
+        first = steps[0]
+        if not self.use_cuda_graph or len(steps) <= 1 or not self.user_ph_names or all(all(a.data_ptr() == b.data_ptr() for a, b in zip(s, first)) for s in steps[1:]):
+            out: Any = None
+            for args in steps:
+                out = self(*args)
+            return out
+        dev = first[0].device
+        if dev.type != "cuda":
+            raise RuntimeError(f"CompiledSM120MeshGraph requires CUDA tensors; got {dev}")
+        self._ensure_native_handle(dev)
+        assert self._lib is not None and self._handle != 0
+        if len(self._step_stage_bufs) != len(self.user_ph_names) or any(b.device != dev or b.numel() < t.numel() * t.element_size() for b, t in zip(self._step_stage_bufs, first)):
+            with self._fe_ctx("sm120_graph_static_io_bind"):
+                self._step_stage_bufs = [torch.empty((max(1, int(self.slot_bytes[i]), t.numel() * t.element_size()),), dtype=torch.uint8, device=dev) for i, t in enumerate(first)]
+        if self._cu_memcpy_dtod_async is None:
+            from .sm120_nvrtc_runtime import CudaDriverBinding
+            fn = CudaDriverBinding().lib.cuMemcpyDtoDAsync_v2
+            fn.argtypes, fn.restype = [ctypes.c_uint64, ctypes.c_uint64, ctypes.c_size_t, ctypes.c_void_p], ctypes.c_int
+            self._cu_memcpy_dtod_async = fn
+        st_ptr, stage_ptrs = _current_cuda_stream_ptr(dev), [int(b.data_ptr()) for b in self._step_stage_bufs]
+        for i, ptr in enumerate(stage_ptrs):
+            self._io_ptrs_buf[i] = ptr
+        if self._shared_pt_slot >= 0 and self.shared_page_table_buf is not None:
+            self._io_ptrs_buf[self._shared_pt_slot] = int(self.shared_page_table_buf.data_ptr())
+        for args in steps:
+            if len(args) != len(self.user_ph_names):
+                raise ValueError(f"CompiledSM120MeshGraph expected {len(self.user_ph_names)} user inputs, got {len(args)}")
+            for i, t in enumerate(args):
+                if not t.is_contiguous():
+                    raise RuntimeError("run_steps requires contiguous CUDA input tensors")
+                if (rc_cp := self._cu_memcpy_dtod_async(stage_ptrs[i], int(t.data_ptr()), int(t.numel() * t.element_size()), ctypes.c_void_p(st_ptr))) != 0:
+                    raise RuntimeError(f"cuMemcpyDtoDAsync_v2 failed with CUresult={rc_cp}")
+            _check_cuda_rc(self._lib.sm120_graph_run(ctypes.c_void_p(self._handle), ctypes.byref(self._io_ptrs_buf), self.num_io, ctypes.c_void_p(st_ptr)), "sm120_graph_run")
+        outs = [self._out_views[idx] for idx in range(len(self._io_output_specs))]
         return outs[0] if len(outs) == 1 else tuple(outs)
 
     def close(self) -> None:
@@ -3420,6 +3565,8 @@ class CompiledSM120MeshGraph:
             self._device_params.clear()
         if hasattr(self, "_out_bufs"):
             self._out_bufs.clear()
+        if hasattr(self, "_step_stage_bufs"):
+            self._step_stage_bufs.clear()
 
     def __del__(self) -> None:
         self.close()

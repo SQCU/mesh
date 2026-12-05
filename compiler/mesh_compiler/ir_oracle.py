@@ -1545,6 +1545,65 @@ def check_multi_isa_solver_dispatch_oracle() -> OracleSuiteResult:
     assert len(ar_ops) == 1 and ar_ops[0].in_state.is_fwht64 and ar_ops[0].out_state.is_fwht64
     checks += 2
 
+    # Wave 2 invariants: compile-time TileGraph reverse-mode AD + cooperative 2-program page-table packing
+    from .tile_graph_ad import differentiate_mesh_ir_graph
+    from .wave_arena_ir import PersistentStatePort, pack_cooperative_page_table
+
+    ad_vals = {
+        "x": IRValue("x", (64, 512), MG_DTYPE_BF16, 64 * 512 * 2),
+        "w0": IRValue("w0", (512, 512), MG_DTYPE_BF16, 512 * 512 * 2, buf_kind=MG_BUF_WEIGHT),
+        "w1": IRValue("w1", (512, 512), MG_DTYPE_BF16, 512 * 512 * 2, buf_kind=MG_BUF_WEIGHT),
+        "h0": IRValue("h0", (64, 512), MG_DTYPE_BF16, 64 * 512 * 2),
+        "h1": IRValue("h1", (64, 512), MG_DTYPE_BF16, 64 * 512 * 2),
+        "y": IRValue("y", (64, 512), MG_DTYPE_BF16, 64 * 512 * 2),
+    }
+    ad_nodes = [
+        IRNode(MG_OP_LINEAR, MG_DTYPE_BF16, ["x", "w0"], ["h0"], u=[64, 512, 512, 0, 0, 0, 0, 0]),
+        IRNode(MG_OP_ELEMENTWISE, MG_DTYPE_BF16, ["h0", "x"], ["h1"], u=[64 * 512, 0, 0, 0, 0, 0, 0, 0]),
+        IRNode(MG_OP_LINEAR, MG_DTYPE_BF16, ["h1", "w1"], ["y"], u=[64, 512, 512, 0, 0, 0, 0, 0]),
+    ]
+    ad_res = differentiate_mesh_ir_graph(MeshIRGraph(nodes=ad_nodes, values=ad_vals), output_names=["y"])
+    assert ad_res.fwd_node_count == 3 and ad_res.bwd_node_count >= 4
+    assert "x" in ad_res.input_grads and "w0" in ad_res.input_grads and "w1" in ad_res.input_grads
+    for ad_node in (M5_MAX_NODE, RTX_5090_NODE):
+        ad_solved = compile_to_solved_tile_graph(ad_res.fwd_bwd_graph, ad_node)
+        assert len(ad_solved.ops) >= 7
+    p_draft = PersistentStatePort("shared_carry", "carry_in", "carry_out", 64 * 4096 * 2)
+    p_ver = PersistentStatePort("shared_carry", "carry_in", "carry_in", 64 * 4096 * 2)
+    s_d = compile_to_solved_tile_graph(
+        MeshIRGraph(
+            nodes=[IRNode(MG_OP_LINEAR, MG_DTYPE_BF16, ["x", "w0"], ["carry_out"], u=[64, 4096, 4096, 0, 0, 0, 0, 0])],
+            values={
+                "x": IRValue("x", (64, 4096), MG_DTYPE_BF16, 64 * 4096 * 2),
+                "w0": IRValue("w0", (4096, 4096), MG_DTYPE_BF16, 4096 * 4096 * 2, buf_kind=MG_BUF_WEIGHT),
+                "carry_out": IRValue("carry_out", (64, 4096), MG_DTYPE_BF16, 64 * 4096 * 2),
+            },
+        ),
+        RTX_5090_NODE,
+        input_names=["x"],
+        output_names=["carry_out"],
+        persistent_ports=[p_draft],
+    )
+    s_v = compile_to_solved_tile_graph(
+        MeshIRGraph(
+            nodes=[IRNode(MG_OP_LINEAR, MG_DTYPE_BF16, ["carry_in", "w1"], ["y"], u=[64, 4096, 4096, 0, 0, 0, 0, 0])],
+            values={
+                "carry_in": IRValue("carry_in", (64, 4096), MG_DTYPE_BF16, 64 * 4096 * 2),
+                "w1": IRValue("w1", (4096, 4096), MG_DTYPE_BF16, 4096 * 4096 * 2, buf_kind=MG_BUF_WEIGHT),
+                "y": IRValue("y", (64, 4096), MG_DTYPE_BF16, 64 * 4096 * 2),
+            },
+        ),
+        RTX_5090_NODE,
+        input_names=["carry_in"],
+        output_names=["y"],
+        persistent_ports=[p_ver],
+    )
+    e_d = s_d.to_page_table_entry("draft", phase_start=0)
+    e_v = s_v.to_page_table_entry("verify", phase_start=e_d.phase_end + 1)
+    pt_plan = pack_cooperative_page_table([e_d, e_v])
+    assert pt_plan.compression_ratio >= 2.0 and pt_plan.persistent_offsets["shared_carry"] == 0
+    checks += 2
+
     return OracleSuiteResult(
         name="7_multi_isa_solver_dispatch",
         ok=True,

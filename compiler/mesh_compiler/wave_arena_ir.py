@@ -16,7 +16,7 @@ Pure-Python compiler pass (ZERO ``numpy`` or runtime dependencies) unifying:
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Sequence
+from typing import TYPE_CHECKING, Any, Sequence
 
 if TYPE_CHECKING:
     from .tile_monoid_ir import (
@@ -938,16 +938,311 @@ def scratch_specs_to_lifetimes(
     )
 
 
+@dataclass(frozen=True)
+class PersistentStatePort:
+    """Loop-carried persistent state port shared across cooperating programs."""
+
+    port_id: str
+    in_edge: str
+    out_edge: str
+    size_bytes: int
+    align_bytes: int = 256
+    is_kv_cache: bool = False
+    step_cursor_edge: str | None = None
+
+    def __post_init__(self) -> None:
+        if not self.port_id:
+            raise ValueError("PersistentStatePort.port_id must be non-empty")
+        if not self.in_edge:
+            raise ValueError("PersistentStatePort.in_edge must be non-empty")
+        if not self.out_edge:
+            raise ValueError("PersistentStatePort.out_edge must be non-empty")
+        if int(self.size_bytes) < 0:
+            raise ValueError(
+                f"PersistentStatePort.size_bytes must be >= 0, got {self.size_bytes}"
+            )
+        if int(self.align_bytes) < 1:
+            raise ValueError(
+                f"PersistentStatePort.align_bytes must be >= 1, got {self.align_bytes}"
+            )
+
+    @property
+    def aligned_size_bytes(self) -> int:
+        return _align_up(self.size_bytes, self.align_bytes)
+
+
+@dataclass(frozen=True)
+class ProgramPageTableEntry:
+    """Single program's lifetimes and persistent ports positioned on the global phase timeline."""
+
+    program_id: str
+    phase_start: int
+    buffer_lifetimes: tuple[BufferLifetime, ...]
+    slab_lifetimes: tuple[WaveSlabLifetime, ...] = ()
+    persistent_ports: tuple[PersistentStatePort, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not self.program_id:
+            raise ValueError("ProgramPageTableEntry.program_id must be non-empty")
+        if int(self.phase_start) < 0:
+            raise ValueError(
+                f"ProgramPageTableEntry.phase_start must be >= 0, got {self.phase_start}"
+            )
+
+    @property
+    def phase_span(self) -> int:
+        if not self.buffer_lifetimes:
+            return 1
+        return max(1, max(int(b.last_use_step) for b in self.buffer_lifetimes) + 1)
+
+    @property
+    def phase_end(self) -> int:
+        return int(self.phase_start) + self.phase_span - 1
+
+
+@dataclass(frozen=True)
+class CooperativePageTablePlan:
+    """Unified page-table layout across one or more cooperating programs."""
+
+    program_ids: tuple[str, ...]
+    page_bytes: int
+    persistent_bytes: int
+    transient_peak_bytes: int
+    total_page_table_bytes: int
+    unaliased_transient_bytes: int
+    compression_ratio: float
+    persistent_offsets: dict[str, int]
+    program_buffer_offsets: dict[str, dict[str, int]]
+    slab_offsets: dict[str, int]
+    remat_checkpoints: tuple[str, ...]
+
+    def to_summary_dict(self) -> dict[str, Any]:
+        return {
+            "program_ids": list(self.program_ids),
+            "page_bytes": int(self.page_bytes),
+            "persistent_bytes": int(self.persistent_bytes),
+            "transient_peak_bytes": int(self.transient_peak_bytes),
+            "total_page_table_bytes": int(self.total_page_table_bytes),
+            "unaliased_transient_bytes": int(self.unaliased_transient_bytes),
+            "compression_ratio": round(float(self.compression_ratio), 4),
+            "persistent_port_count": len(self.persistent_offsets),
+            "persistent_offsets": dict(self.persistent_offsets),
+            "program_buffer_counts": {
+                pid: len(offs) for pid, offs in self.program_buffer_offsets.items()
+            },
+            "slab_count": len(self.slab_offsets),
+            "remat_checkpoints": list(self.remat_checkpoints),
+        }
+
+
+def pack_cooperative_page_table(
+    programs: Sequence[ProgramPageTableEntry],
+    *,
+    page_bytes: int = 4096,
+    max_total_bytes: int | None = None,
+    retire_guard_waves: int = 1,
+) -> CooperativePageTablePlan:
+    """Pack one or more cooperating programs onto a single unified page table.
+
+    Layout:
+      ``[0, persistent_bytes)``: deduplicated loop-carried ``PersistentStatePort`` region.
+      ``[persistent_bytes, persistent_bytes + transient_peak_bytes)``: cooperatively
+      aliased transient activations and pinned intra-op scratch.
+      ``[persistent_bytes + transient_peak_bytes, total_page_table_bytes)``: crossing slabs.
+    """
+    page_sz = int(page_bytes)
+    if page_sz < 256:
+        raise ValueError(f"page_bytes must be >= 256, got {page_bytes}")
+
+    seen_progs: set[str] = set()
+    for prog in programs:
+        if prog.program_id in seen_progs:
+            raise ValueError(
+                f"Duplicate program_id in cooperative page table: {prog.program_id!r}"
+            )
+        seen_progs.add(prog.program_id)
+
+    # Deduplicate shared persistent ports by port_id; fail closed on mismatched size_bytes.
+    port_order: list[str] = []
+    port_sizes: dict[str, int] = {}
+    port_aligns: dict[str, int] = {}
+    for prog in programs:
+        for port in prog.persistent_ports:
+            sz = int(port.size_bytes)
+            align = max(int(port.align_bytes), 256)
+            if port.port_id in port_sizes:
+                if port_sizes[port.port_id] != sz:
+                    raise ValueError(
+                        f"Conflicting size_bytes for persistent port {port.port_id!r}: "
+                        f"{port_sizes[port.port_id]} vs {sz}"
+                    )
+                if align > port_aligns[port.port_id]:
+                    port_aligns[port.port_id] = align
+            else:
+                port_order.append(port.port_id)
+                port_sizes[port.port_id] = sz
+                port_aligns[port.port_id] = align
+
+    persistent_offsets: dict[str, int] = {}
+    cursor = 0
+    for pid in port_order:
+        eff_align = port_aligns[pid]
+        sz = port_sizes[pid]
+        off = _align_up(cursor, eff_align)
+        persistent_offsets[pid] = off
+        if sz > 0:
+            cursor = off + _align_up(sz, eff_align)
+    persistent_bytes = _align_up(cursor, page_sz)
+
+    # Shift every program's buffer and slab lifetimes into the global phase timeline.
+    global_bufs: list[BufferLifetime] = []
+    buf_origin: dict[str, tuple[str, str]] = {}
+    global_slabs: list[WaveSlabLifetime] = []
+    global_slab_by_id: dict[str, WaveSlabLifetime] = {}
+
+    for prog in programs:
+        p_start = int(prog.phase_start)
+        for b in prog.buffer_lifetimes:
+            g_id = f"{prog.program_id}::{b.buf_id}"
+            if g_id in buf_origin:
+                raise ValueError(
+                    f"Duplicate buffer {b.buf_id!r} in program {prog.program_id!r}"
+                )
+            buf_origin[g_id] = (prog.program_id, b.buf_id)
+            global_bufs.append(
+                BufferLifetime(
+                    buf_id=g_id,
+                    size_bytes=b.size_bytes,
+                    def_step=p_start + int(b.def_step),
+                    last_use_step=p_start + int(b.last_use_step),
+                    align_bytes=b.align_bytes,
+                    pinned=b.pinned,
+                    is_checkpoint=b.is_checkpoint,
+                    remat_cost_us=b.remat_cost_us,
+                )
+            )
+        for s in prog.slab_lifetimes:
+            gs_id = f"{prog.program_id}::{s.slab_id}"
+            shifted = WaveSlabLifetime(
+                slab_id=gs_id,
+                size_bytes=s.size_bytes,
+                publish_wave=p_start + int(s.publish_wave),
+                max_peer_retire_wave=p_start + int(s.max_peer_retire_wave),
+                vc_id=s.vc_id,
+                peer_mask=s.peer_mask,
+            )
+            global_slabs.append(shifted)
+            global_slab_by_id[gs_id] = shifted
+
+    rem_budget: int | None = (
+        max(0, int(max_total_bytes) - persistent_bytes)
+        if max_total_bytes is not None
+        else None
+    )
+    arena_plan = pass_allocate_wave_arena_slots(
+        global_bufs,
+        global_slabs,
+        retire_guard_waves=retire_guard_waves,
+        max_activation_bytes=rem_budget,
+    )
+
+    is_safe, violations = verify_wave_slab_safety(
+        arena_plan,
+        global_bufs,
+        global_slabs,
+        retire_guard_waves=retire_guard_waves,
+    )
+    if not is_safe:
+        raise RuntimeError(
+            "CooperativePageTablePlan arena verification failed: " + "; ".join(violations)
+        )
+
+    program_buffer_offsets: dict[str, dict[str, int]] = {
+        prog.program_id: {} for prog in programs
+    }
+    global_placed: list[tuple[str, int, int, int, int]] = []
+    for slot in arena_plan.buffer_slots:
+        prog_id, orig_buf_id = buf_origin[slot.buf_id]
+        global_off = persistent_bytes + int(slot.byte_offset)
+        program_buffer_offsets[prog_id][orig_buf_id] = global_off
+        global_placed.append(
+            (slot.buf_id, global_off, int(slot.size_bytes), int(slot.start_step), int(slot.end_step))
+        )
+
+    transient_peak_bytes = _align_up(arena_plan.peak_activation_bytes, page_sz)
+    slab_base = persistent_bytes + transient_peak_bytes
+    slab_offsets: dict[str, int] = {}
+    slab_raw_end = 0
+    for sslot in arena_plan.slab_slots:
+        slab_offsets[sslot.slab_id] = slab_base + int(sslot.byte_offset)
+        slt = global_slab_by_id[sslot.slab_id]
+        end_in_region = int(sslot.byte_offset) + max(256, _align_up(slt.size_bytes, 256))
+        if end_in_region > slab_raw_end:
+            slab_raw_end = end_in_region
+    slab_total_bytes = _align_up(slab_raw_end, page_sz)
+    total_page_table_bytes = persistent_bytes + transient_peak_bytes + slab_total_bytes
+
+    # Fail-closed verification on final global page-table byte ranges.
+    for pid in port_order:
+        p_off = persistent_offsets[pid]
+        p_sz = port_sizes[pid]
+        if p_off < 0 or p_off + p_sz > persistent_bytes:
+            raise RuntimeError(
+                f"Persistent port {pid!r} [{p_off}, {p_off + p_sz}) outside "
+                f"[0, {persistent_bytes})"
+            )
+    for i in range(len(global_placed)):
+        id_a, off_a, sz_a, st_a, en_a = global_placed[i]
+        if off_a < persistent_bytes or off_a + sz_a > slab_base:
+            raise RuntimeError(
+                f"Transient buffer {id_a!r} [{off_a}, {off_a + sz_a}) outside "
+                f"[{persistent_bytes}, {slab_base})"
+            )
+        for j in range(i + 1, len(global_placed)):
+            id_b, off_b, sz_b, st_b, en_b = global_placed[j]
+            if _steps_overlap(st_a, en_a, st_b, en_b) and _ranges_overlap(
+                off_a, sz_a, off_b, sz_b
+            ):
+                raise RuntimeError(
+                    f"Global page-table overlap between {id_a!r} and {id_b!r}"
+                )
+
+    unaliased_transient_bytes = int(arena_plan.unaliased_activation_bytes)
+    compression_ratio = (
+        1.0
+        if (unaliased_transient_bytes == 0 and transient_peak_bytes == 0)
+        else float(unaliased_transient_bytes) / float(max(1, transient_peak_bytes))
+    )
+
+    return CooperativePageTablePlan(
+        program_ids=tuple(prog.program_id for prog in programs),
+        page_bytes=page_sz,
+        persistent_bytes=persistent_bytes,
+        transient_peak_bytes=transient_peak_bytes,
+        total_page_table_bytes=total_page_table_bytes,
+        unaliased_transient_bytes=unaliased_transient_bytes,
+        compression_ratio=compression_ratio,
+        persistent_offsets=persistent_offsets,
+        program_buffer_offsets=program_buffer_offsets,
+        slab_offsets=slab_offsets,
+        remat_checkpoints=arena_plan.checkpoint_ids,
+    )
+
+
 __all__ = [
     "ArenaSlotAssignment",
     "BufferLifetime",
+    "CooperativePageTablePlan",
     "OpScratchSpec",
+    "PersistentStatePort",
+    "ProgramPageTableEntry",
     "WaveArenaPlan",
     "WaveSlabLifetime",
     "WaveSlabSlotAssignment",
     "extract_slab_lifetimes_from_fabric_schedule",
     "extract_slab_lifetimes_from_transfer_graph",
     "infer_op_scratch_specs",
+    "pack_cooperative_page_table",
     "pass_allocate_wave_arena_slots",
     "scratch_specs_to_lifetimes",
     "verify_wave_slab_safety",

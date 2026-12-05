@@ -127,6 +127,8 @@ from .tile_monoid_ir import (
 from .wave_arena_ir import (
     BufferLifetime,
     OpScratchSpec,
+    PersistentStatePort,
+    ProgramPageTableEntry,
     WaveArenaPlan,
     infer_op_scratch_specs,
     pass_allocate_wave_arena_slots,
@@ -2562,7 +2564,23 @@ class SolvedTileGraph:
     scratch_specs: tuple[OpScratchSpec, ...] = ()
     scratch_offsets: dict[str, int] = field(default_factory=dict)
     buffer_lifetimes: tuple[BufferLifetime, ...] = ()
+    persistent_state_ports: tuple[PersistentStatePort, ...] = ()
     egraph_report: Any = None
+
+    def to_page_table_entry(
+        self,
+        program_id: str,
+        *,
+        phase_start: int = 0,
+    ) -> ProgramPageTableEntry:
+        """Export lifetimes and persistent ports for cooperative page-table packing."""
+        return ProgramPageTableEntry(
+            program_id=program_id,
+            phase_start=phase_start,
+            buffer_lifetimes=self.buffer_lifetimes,
+            slab_lifetimes=(),
+            persistent_ports=self.persistent_state_ports,
+        )
 
     def to_summary_dict(self) -> dict[str, Any]:
         """Return a JSON-serializable summary of ops, edges, seams, and arena packing."""
@@ -2580,6 +2598,7 @@ class SolvedTileGraph:
             "scratch_count": len(self.scratch_specs),
             "scratch_unaliased_bytes": sum(sp.aligned_size_bytes for sp in self.scratch_specs),
             "buffer_lifetime_count": len(self.buffer_lifetimes),
+            "persistent_state_ports": len(self.persistent_state_ports),
             "egraph_canonicalization": (
                 self.egraph_report.to_summary_dict()
                 if self.egraph_report is not None
@@ -2731,6 +2750,8 @@ def compile_to_solved_tile_graph(
     memory_budget_bytes: int | None = None,
     enforce_weight_basis: bool = True,
     run_egraph: bool = True,
+    state_pairs: Sequence[tuple[str, str]] = (),
+    persistent_ports: Sequence[PersistentStatePort] = (),
 ) -> SolvedTileGraph:
     """Compile a ``MeshIRGraph`` into a seam-rewritten, arena-allocated ``SolvedTileGraph``.
 
@@ -2762,6 +2783,14 @@ def compile_to_solved_tile_graph(
             (),
             max_activation_bytes=memory_budget_bytes,
         )
+        empty_ports = list(persistent_ports)
+        seen_empty_pairs = {(p.in_edge, p.out_edge) for p in empty_ports}
+        for in_e, out_e in state_pairs:
+            if (in_e, out_e) not in seen_empty_pairs:
+                in_v = ir_graph.values.get(in_e)
+                out_v = ir_graph.values.get(out_e)
+                sz = max(int(in_v.nbytes) if in_v is not None else 0, int(out_v.nbytes) if out_v is not None else 0)
+                empty_ports.append(PersistentStatePort(f"state_{in_e}", in_e, out_e, sz))
         return SolvedTileGraph(
             node_sku=node.sku_id,
             ops=(),
@@ -2776,6 +2805,7 @@ def compile_to_solved_tile_graph(
             materialized_seam_count=0,
             eliminated_seam_bytes=0,
             eliminated_seam_us=0.0,
+            persistent_state_ports=tuple(empty_ports),
             egraph_report=egraph_report,
         )
 
@@ -3108,6 +3138,16 @@ def compile_to_solved_tile_graph(
                 output_edge_list.append(name)
                 output_set.add(name)
 
+    persistent_edge_set: set[str] = set()
+    for in_e, out_e in state_pairs:
+        persistent_edge_set.add(in_e)
+        persistent_edge_set.add(out_e)
+    for port in persistent_ports:
+        persistent_edge_set.add(port.in_edge)
+        persistent_edge_set.add(port.out_edge)
+        if port.step_cursor_edge is not None:
+            persistent_edge_set.add(port.step_cursor_edge)
+
     # Compute exact packed byte size per edge and build BufferLifetimes for intermediates
     edge_nbytes_map: dict[str, int] = {}
     lifetimes: list[BufferLifetime] = []
@@ -3136,7 +3176,12 @@ def compile_to_solved_tile_graph(
             nbytes = _compute_edge_nbytes(nel, st)
         edge_nbytes_map[name] = nbytes
 
-        if name not in input_set and name not in output_set and name not in weight_set:
+        if (
+            name not in input_set
+            and name not in output_set
+            and name not in weight_set
+            and name not in persistent_edge_set
+        ):
             def_s = first_write_step[name]
             use_s = max(def_s, last_read_step.get(name, def_s))
             intermediate_names.append(name)
@@ -3151,6 +3196,30 @@ def compile_to_solved_tile_graph(
                     remat_cost_us=edge_producer_us.get(name, 0.0),
                 )
             )
+
+    def _persistent_edge_size(ename: str) -> int:
+        if ename in edge_nbytes_map:
+            return edge_nbytes_map[ename]
+        val = ir_graph.values.get(ename)
+        if val is not None and val.nbytes > 0:
+            return int(val.nbytes)
+        _, nel = _infer_edge_shape_and_elems(ename, ir_graph.values)
+        st = _infer_external_value_state(val) if val is not None else STD_BF16_STATE
+        return _compute_edge_nbytes(nel, st)
+
+    resolved_ports: list[PersistentStatePort] = list(persistent_ports)
+    seen_state_pairs = {(p.in_edge, p.out_edge) for p in resolved_ports}
+    for in_e, out_e in state_pairs:
+        if (in_e, out_e) not in seen_state_pairs:
+            resolved_ports.append(
+                PersistentStatePort(
+                    port_id=f"state_{in_e}",
+                    in_edge=in_e,
+                    out_edge=out_e,
+                    size_bytes=max(_persistent_edge_size(in_e), _persistent_edge_size(out_e)),
+                )
+            )
+            seen_state_pairs.add((in_e, out_e))
 
     all_scratch_specs: list[OpScratchSpec] = []
     for op_step, sop in enumerate(final_ops):
@@ -3189,7 +3258,7 @@ def compile_to_solved_tile_graph(
         is_in = name in input_set
         is_out = name in output_set
         is_w = name in weight_set
-        if is_in or is_out or is_w:
+        if is_in or is_out or is_w or name in persistent_edge_set:
             arena_off = -1
         else:
             slot = arena_plan.slot_for_buffer(name)
@@ -3267,6 +3336,7 @@ def compile_to_solved_tile_graph(
         scratch_specs=tuple(all_scratch_specs),
         scratch_offsets=scratch_offsets,
         buffer_lifetimes=all_lifetimes,
+        persistent_state_ports=tuple(resolved_ports),
         egraph_report=egraph_report,
     )
 

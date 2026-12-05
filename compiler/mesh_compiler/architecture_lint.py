@@ -55,6 +55,7 @@ CORE_HW_FREE_MODULES: frozenset[str] = frozenset(
         "graph_lowering_dp.py",
         "hardware_model.py",
         "numerics_ir.py",
+        "tile_graph_ad.py",
         "tile_monoid_ir.py",
         "vreg_verifier.py",
         "wave_arena_ir.py",
