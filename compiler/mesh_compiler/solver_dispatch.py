@@ -16,13 +16,12 @@ geometry, or split factor, and zero imperative numeric threshold branches
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-import inspect
 import math
 from typing import Any, Callable
 
-from .basis_gauge_types import UnitGauge, type_check_program
+from .basis_gauge_types import type_check_program
 from .contract_ir import TensorAtom
-from .graph_lowering_dp import EdgeReprState, SolvedTileGraph, SolvedTileOp
+from .graph_lowering_dp import SolvedTileGraph, SolvedTileOp
 from .hardware_model import NodeArch
 from .tile_monoid_ir import (
     ContractNode,
@@ -31,7 +30,6 @@ from .tile_monoid_ir import (
     ParetoTilePlan,
     TileMonoidProgram,
     _extract_mixed_stratum_dims,
-    lift_repr_convert_to_tile_ir,
     pass_select_pareto_tile_plans,
     pass_split_reduction_axis,
 )
@@ -60,6 +58,33 @@ class LoweredDispatchArtifact:
 EmitterFn = Callable[[TileMonoidProgram, ParetoTilePlan, NodeArch], LoweredDispatchArtifact]
 
 
+def _require_in(val: int, allowed: tuple[int, ...], field: str, isa: LoweringISA) -> int:
+    iv = int(val)
+    if iv not in allowed:
+        raise ValueError(
+            f"Infeasible {field}={iv} for {isa.value}: expected one of {allowed}"
+        )
+    return iv
+
+
+def _require_range(val: int, lo: int, hi: int, field: str, isa: LoweringISA) -> int:
+    iv = int(val)
+    if iv < lo or iv > hi:
+        raise ValueError(
+            f"Infeasible {field}={iv} for {isa.value}: expected in [{lo}, {hi}]"
+        )
+    return iv
+
+
+def _require_ge(val: int, lo: int, field: str, isa: LoweringISA) -> int:
+    iv = int(val)
+    if iv < lo:
+        raise ValueError(
+            f"Infeasible {field}={iv} for {isa.value}: expected >= {lo}"
+        )
+    return iv
+
+
 def _atom_to_nax_str(atom: TensorAtom) -> str:
     if atom is TensorAtom.BF16:
         return "bf16"
@@ -83,9 +108,10 @@ def _emit_apple_air_nax_fullk(
         raise RuntimeError("No Apple AIR capability available on host")
     a_atom = _atom_to_nax_str(prog.inputs[0].primary_atom)
     b_atom = _atom_to_nax_str(prog.inputs[1].primary_atom)
-    bm = plan.bm if plan.bm in (32, 64) else 64
-    bn = plan.bn if plan.bn in (32, 64) else 64
-    nsg = max(1, min(4, int(plan.num_subgroups)))
+    bm = _require_in(int(plan.bm), (32, 64), "bm", LoweringISA.APPLE_AIR_NAX_FULLK)
+    bn = _require_in(int(plan.bn), (32, 64), "bn", LoweringISA.APPLE_AIR_NAX_FULLK)
+    nsg = _require_range(int(plan.num_subgroups), 1, 4, "num_subgroups", LoweringISA.APPLE_AIR_NAX_FULLK)
+    _require_in(int(plan.split_factor), (1,), "split_factor", LoweringISA.APPLE_AIR_NAX_FULLK)
     kname = f"air_nax_fullk_{prog.name}_{bm}x{bn}_sg{nsg}"
     mb = AirModuleBuilder(cap, module_name="mesh_solver_nax_fullk")
     spec = mb.emit_nax_fullk_gemm(
@@ -130,6 +156,10 @@ def _emit_apple_air_nax_ks4(
     cap = resolve_air_capability()
     if cap is None:
         raise RuntimeError("No Apple AIR capability available on host")
+    _require_in(int(plan.bm), (32,), "bm", LoweringISA.APPLE_AIR_NAX_KS4)
+    _require_in(int(plan.bn), (32,), "bn", LoweringISA.APPLE_AIR_NAX_KS4)
+    _require_in(int(plan.num_subgroups), (4,), "num_subgroups", LoweringISA.APPLE_AIR_NAX_KS4)
+    _require_in(int(plan.split_factor), (4,), "split_factor", LoweringISA.APPLE_AIR_NAX_KS4)
     a_atom = _atom_to_nax_str(prog.inputs[0].primary_atom)
     b_atom = _atom_to_nax_str(prog.inputs[1].primary_atom)
     kname = f"air_nax_ks4_{prog.name}_32x32"
@@ -160,16 +190,6 @@ def _emit_apple_air_nax_ks4(
         metallib_bytes=mlib,
         frontier=prog.pareto_frontier,
     )
-
-
-def _largest_pow2_divisor(n: int, limit: int) -> int:
-    best = 1
-    cand = 2
-    while cand <= limit and cand <= n:
-        if (n % cand) == 0:
-            best = cand
-        cand *= 2
-    return best
 
 
 def _emit_apple_air_nax_attn(
@@ -208,9 +228,19 @@ def _emit_apple_air_nax_attn(
     qd = prog.inputs[0].domain
     kd = prog.inputs[1].domain
     vd = prog.inputs[2].domain
-    bq = plan.bm if plan.bm in (32, 64) else 64
-    bkv = plan.bk if plan.bk in (32, 64) else 64
-    num_splits = _largest_pow2_divisor(kv_len, max(1, int(plan.split_factor))) if int(plan.split_factor) > 1 else 1
+    bq = _require_in(int(plan.bm), (32, 64), "bm", LoweringISA.APPLE_AIR_NAX_ATTN)
+    bkv = _require_in(int(plan.bk), (32, 64), "bk", LoweringISA.APPLE_AIR_NAX_ATTN)
+    num_splits = _require_ge(int(plan.split_factor), 1, "split_factor", LoweringISA.APPLE_AIR_NAX_ATTN)
+    if num_splits > 1 and (
+        (num_splits & (num_splits - 1)) != 0
+        or (kv_len % num_splits) != 0
+        or kv_len < num_splits * bkv
+    ):
+        raise ValueError(
+            f"Infeasible split_factor={num_splits} for {LoweringISA.APPLE_AIR_NAX_ATTN.value}: "
+            f"must be a power-of-2 divisor of kv_len={kv_len} with kv_len >= split_factor * bk={bkv}"
+        )
+    pipeline_stages = _require_ge(int(plan.stages), 1, "stages", LoweringISA.APPLE_AIR_NAX_ATTN)
 
     sched = StreamingSoftmaxSchedule(
         bq=bq,
@@ -221,7 +251,7 @@ def _emit_apple_air_nax_attn(
         conditional_rescale=True,
         rescale_threshold=0.0,
         reverse_causal_grid=causal,
-        pipeline_stages=max(1, int(plan.stages)),
+        pipeline_stages=pipeline_stages,
         num_warps=4,
         q_domain=qd,
         k_domain=kd,
@@ -311,14 +341,20 @@ def _emit_apple_air_nax_mixed_stratum(
         raise ValueError(f"Program {prog.name!r} is not a 2-stratum BF16 + INT8/INT4 contract")
     k_bf16, k_q, q_bits = dims
     scale = float(dict(prog.epilogue.params).get("alpha", 1.0))
+    bm = _require_in(int(plan.bm), (32, 64), "bm", LoweringISA.APPLE_AIR_NAX_MIXED_STRATUM)
+    bn = _require_in(int(plan.bn), (32, 64), "bn", LoweringISA.APPLE_AIR_NAX_MIXED_STRATUM)
+    nsg = _require_range(int(plan.num_subgroups), 1, 4, "num_subgroups", LoweringISA.APPLE_AIR_NAX_MIXED_STRATUM)
+    split_factor = _require_in(int(plan.split_factor), (1, 4), "split_factor", LoweringISA.APPLE_AIR_NAX_MIXED_STRATUM)
     mb = AirModuleBuilder(cap, module_name="mesh_solver_nax_mixed_stratum")
-    if (
-        int(plan.split_factor) == 4
-        and plan.bm == 32
-        and plan.bn == 32
-        and k_q >= 256
-        and (k_q % 64) == 0
-    ):
+    if split_factor == 4:
+        _require_in(bm, (32,), "bm", LoweringISA.APPLE_AIR_NAX_MIXED_STRATUM)
+        _require_in(bn, (32,), "bn", LoweringISA.APPLE_AIR_NAX_MIXED_STRATUM)
+        _require_in(nsg, (4,), "num_subgroups", LoweringISA.APPLE_AIR_NAX_MIXED_STRATUM)
+        if k_q < 256 or (k_q % 64) != 0:
+            raise ValueError(
+                f"Infeasible split_factor=4 for {LoweringISA.APPLE_AIR_NAX_MIXED_STRATUM.value}: "
+                f"requires k_q >= 256 and k_q % 64 == 0, got k_q={k_q}"
+            )
         kname = f"air_nax_mixed_ks4_{prog.name}_kb{k_bf16}_kq{k_q}_q{q_bits}"
         spec = mb.add_mixed_stratum_ks4_air(
             kname,
@@ -330,9 +366,6 @@ def _emit_apple_air_nax_mixed_stratum(
             scale=scale,
         )
     else:
-        bm = plan.bm if plan.bm in (32, 64) else 64
-        bn = plan.bn if plan.bn in (32, 64) else 64
-        nsg = max(1, min(4, int(plan.num_subgroups)))
         kname = f"air_nax_mixed_{prog.name}_kb{k_bf16}_kq{k_q}_q{q_bits}_{bm}x{bn}_sg{nsg}"
         spec = mb.add_mixed_stratum_contraction_air(
             kname,
@@ -376,8 +409,11 @@ def _emit_apple_air_nax_codec(
         compile_tile_monoid_air_metallib,
     )
 
-    if int(plan.split_factor) > 1:
-        splits = max(2, int(plan.split_factor))
+    _require_in(int(plan.bm), (32, 64), "bm", LoweringISA.APPLE_AIR_NAX_CODEC)
+    _require_in(int(plan.bn), (32, 64), "bn", LoweringISA.APPLE_AIR_NAX_CODEC)
+    _require_range(int(plan.num_subgroups), 1, 4, "num_subgroups", LoweringISA.APPLE_AIR_NAX_CODEC)
+    splits = _require_ge(int(plan.split_factor), 1, "split_factor", LoweringISA.APPLE_AIR_NAX_CODEC)
+    if splits > 1:
         split_plan = pass_split_reduction_axis(prog, splits=splits)
         if prog.weight_codec is not None or prog.kv_codec is not None:
             mlib, reps = compile_tile_monoid_air_metallib(
@@ -417,6 +453,7 @@ def _emit_apple_air_sg8x8(
 ) -> LoweredDispatchArtifact:
     from .tile_air_lowering import compile_tile_monoid_air_metallib
 
+    _require_in(int(plan.split_factor), (1,), "split_factor", LoweringISA.APPLE_AIR_SG8X8)
     mlib, reps = compile_tile_monoid_air_metallib([prog], use_simdgroup_matrix=True)
     contracts = tuple(r.launch_contract for r in reps if r.launch_contract is not None)
     return LoweredDispatchArtifact(
@@ -440,7 +477,7 @@ def _emit_apple_air_split_reduce(
 ) -> LoweredDispatchArtifact:
     from .tile_air_lowering import compile_split_reduction_air_metallib
 
-    splits = max(2, int(plan.split_factor))
+    splits = _require_ge(int(plan.split_factor), 2, "split_factor", LoweringISA.APPLE_AIR_SPLIT_REDUCE)
     split_plan = pass_split_reduction_axis(prog, splits=splits)
     mlib, reps = compile_split_reduction_air_metallib(split_plan)
     contracts = tuple(r.launch_contract for r in reps if r.launch_contract is not None)
@@ -465,7 +502,7 @@ def _emit_apple_air_c2_chunked(
 ) -> LoweredDispatchArtifact:
     from .tile_air_lowering import compile_chunked_c2_affine_scan_air_metallib
 
-    splits = max(2, int(plan.split_factor))
+    splits = _require_ge(int(plan.split_factor), 2, "split_factor", LoweringISA.APPLE_AIR_C2_CHUNKED)
     mlib, reps = compile_chunked_c2_affine_scan_air_metallib(prog, splits=splits)
     contracts = tuple(r.launch_contract for r in reps if r.launch_contract is not None)
     return LoweredDispatchArtifact(
@@ -489,6 +526,7 @@ def _emit_apple_air_simt(
 ) -> LoweredDispatchArtifact:
     from .tile_air_lowering import compile_tile_monoid_air_metallib
 
+    _require_ge(int(plan.split_factor), 1, "split_factor", LoweringISA.APPLE_AIR_SIMT)
     mlib, reps = compile_tile_monoid_air_metallib([prog], use_simdgroup_matrix=False)
     contracts = tuple(r.launch_contract for r in reps if r.launch_contract is not None)
     return LoweredDispatchArtifact(
@@ -510,6 +548,9 @@ def _emit_sm120_aot_fa4(
     plan: ParetoTilePlan,
     node: NodeArch,
 ) -> LoweredDispatchArtifact:
+    _require_in(int(plan.bm), (64, 128), "bm", LoweringISA.SM120_AOT_FA4)
+    _require_in(int(plan.bk), (64,), "bk", LoweringISA.SM120_AOT_FA4)
+    _require_in(int(plan.split_factor), (1,), "split_factor", LoweringISA.SM120_AOT_FA4)
     kc = KernelLaunchContract(
         kernel_name="sm120_launch_fa4_bf16",
         required_block_dim=(128, 1, 1),
@@ -557,13 +598,17 @@ def _emit_sm120_tc_jit_unsplit(
 ) -> LoweredDispatchArtifact:
     from .sm120_tc_jit import lower_tc_fp8_gemm_to_sm120_cuda, lower_tc_gemm_to_sm120_cuda
 
-    bm = plan.bm if plan.bm in (64, 128) else 64
-    bn = plan.bn if plan.bn in (64, 128) else 64
-    stages = max(2, min(3, int(plan.stages)))
-    if prog.weight_codec is None and _is_fp8_contract(prog):
-        src = lower_tc_fp8_gemm_to_sm120_cuda(prog, bm=bm, bn=bn, bk=64, stages=stages)
+    isa = LoweringISA.SM120_TC_JIT_UNSPLIT
+    bm = _require_in(int(plan.bm), (64, 128), "bm", isa)
+    bn = _require_in(int(plan.bn), (64, 128), "bn", isa)
+    stages = _require_range(int(plan.stages), 2, 3, "stages", isa)
+    _require_in(int(plan.split_factor), (1,), "split_factor", isa)
+    is_fp8 = prog.weight_codec is None and _is_fp8_contract(prog)
+    allowed_bk: tuple[int, ...] = (64,) if (prog.weight_codec is not None or is_fp8) else (32, 64)
+    bk = _require_in(int(plan.bk), allowed_bk, "bk", isa)
+    if is_fp8:
+        src = lower_tc_fp8_gemm_to_sm120_cuda(prog, bm=bm, bn=bn, bk=bk, stages=stages)
     else:
-        bk = 64 if prog.weight_codec is not None else (32 if plan.bk <= 32 else 64)
         src = lower_tc_gemm_to_sm120_cuda(
             prog,
             bm=bm,
@@ -595,24 +640,23 @@ def _emit_sm120_tc_jit_splitk(
 ) -> LoweredDispatchArtifact:
     from .sm120_tc_jit import lower_tc_splitk_gemm_to_sm120_cuda
 
-    bm = plan.bm if plan.bm in (64, 128) else 64
-    bn = plan.bn if plan.bn in (64, 128) else 64
-    splits = max(2, int(plan.split_factor))
-    stages = max(2, min(3, int(plan.stages)))
-    splitk_kwargs: dict[str, Any] = {
-        "split_k": splits,
-        "bm": bm,
-        "bn": bn,
-        "bk": 64 if prog.weight_codec is not None else 32,
-        "stages": stages,
-        "act_codomain": _prog_act_codomain(prog),
-    }
-    if (
-        prog.weight_codec is not None
-        and "weight_codec" in inspect.signature(lower_tc_splitk_gemm_to_sm120_cuda).parameters
-    ):
-        splitk_kwargs["weight_codec"] = prog.weight_codec
-    s1, s2 = lower_tc_splitk_gemm_to_sm120_cuda(prog, **splitk_kwargs)
+    isa = LoweringISA.SM120_TC_JIT_SPLITK
+    bm = _require_in(int(plan.bm), (64, 128), "bm", isa)
+    bn = _require_in(int(plan.bn), (64, 128), "bn", isa)
+    allowed_bk: tuple[int, ...] = (64,) if prog.weight_codec is not None else (32, 64)
+    bk = _require_in(int(plan.bk), allowed_bk, "bk", isa)
+    splits = _require_ge(int(plan.split_factor), 2, "split_factor", isa)
+    stages = _require_range(int(plan.stages), 2, 3, "stages", isa)
+    s1, s2 = lower_tc_splitk_gemm_to_sm120_cuda(
+        prog,
+        split_k=splits,
+        bm=bm,
+        bn=bn,
+        bk=bk,
+        stages=stages,
+        weight_codec=prog.weight_codec,
+        act_codomain=_prog_act_codomain(prog),
+    )
     assert s1.launch_contract is not None and s2.launch_contract is not None
     return LoweredDispatchArtifact(
         isa=LoweringISA.SM120_TC_JIT_SPLITK,
@@ -634,7 +678,10 @@ def _emit_sm120_tc_fa(
 ) -> LoweredDispatchArtifact:
     from .sm120_tc_jit import lower_tc_fa_to_sm120_cuda
 
-    src = lower_tc_fa_to_sm120_cuda(prog, bq=plan.bm, bkv=plan.bk)
+    bq = _require_in(int(plan.bm), (64,), "bm", LoweringISA.SM120_TC_FA)
+    bkv = _require_in(int(plan.bk), (32, 64), "bk", LoweringISA.SM120_TC_FA)
+    _require_in(int(plan.split_factor), (1,), "split_factor", LoweringISA.SM120_TC_FA)
+    src = lower_tc_fa_to_sm120_cuda(prog, bq=bq, bkv=bkv)
     assert src.launch_contract is not None
     return LoweredDispatchArtifact(
         isa=LoweringISA.SM120_TC_FA,
@@ -656,8 +703,10 @@ def _emit_sm120_tc_splitkv_fa(
 ) -> LoweredDispatchArtifact:
     from .sm120_tc_jit import lower_tc_splitkv_fa_to_sm120_cuda
 
-    splits = max(2, int(plan.split_factor))
-    s1, s2 = lower_tc_splitkv_fa_to_sm120_cuda(prog, split_kv=splits, bq=plan.bm, bkv=plan.bk)
+    bq = _require_in(int(plan.bm), (64,), "bm", LoweringISA.SM120_TC_SPLITKV_FA)
+    bkv = _require_in(int(plan.bk), (32, 64), "bk", LoweringISA.SM120_TC_SPLITKV_FA)
+    splits = _require_ge(int(plan.split_factor), 2, "split_factor", LoweringISA.SM120_TC_SPLITKV_FA)
+    s1, s2 = lower_tc_splitkv_fa_to_sm120_cuda(prog, split_kv=splits, bq=bq, bkv=bkv)
     assert s1.launch_contract is not None and s2.launch_contract is not None
     return LoweredDispatchArtifact(
         isa=LoweringISA.SM120_TC_SPLITKV_FA,
@@ -679,7 +728,7 @@ def _emit_sm120_c2_chunked(
 ) -> LoweredDispatchArtifact:
     from .sm120_jit_codegen import lower_chunked_c2_affine_scan_to_sm120_cuda
 
-    splits = max(2, int(plan.split_factor))
+    splits = _require_ge(int(plan.split_factor), 2, "split_factor", LoweringISA.SM120_C2_CHUNKED)
     s1, s2 = lower_chunked_c2_affine_scan_to_sm120_cuda(prog, splits=splits)
     assert s1.launch_contract is not None and s2.launch_contract is not None
     return LoweredDispatchArtifact(
@@ -702,6 +751,7 @@ def _emit_sm120_simt_jit(
 ) -> LoweredDispatchArtifact:
     from .sm120_jit_codegen import lower_tile_monoid_to_sm120_cuda
 
+    _require_ge(int(plan.split_factor), 1, "split_factor", LoweringISA.SM120_SIMT_JIT)
     src = lower_tile_monoid_to_sm120_cuda(prog)
     assert src.launch_contract is not None
     return LoweredDispatchArtifact(
@@ -724,6 +774,8 @@ def _emit_sm120_vreg_sass(
 ) -> LoweredDispatchArtifact:
     from .sm120_kernels import build_fused_add_rmsnorm_bf16_cubin
     from .sm120_moe_sass import build_moe_nvfp4_grouped_cubin
+
+    _require_ge(int(plan.split_factor), 1, "split_factor", LoweringISA.SM120_VREG_SASS)
 
     if prog.indirect_domain is not None and prog.indirect_domain.mode == "grouped_moe":
         cubin = build_moe_nvfp4_grouped_cubin(fc1=True)
@@ -794,54 +846,13 @@ class LoweredSolvedGraph:
     materialized_seam_count: int
 
 
-def _edge_basis_name(state: EdgeReprState) -> str:
-    if state.is_fwht64:
-        return "fwht64"
-    if state.is_rope:
-        return "rope"
-    return "identity"
-
-
-def _edge_gauge_name(state: EdgeReprState) -> str:
-    return "unit" if isinstance(state.gauge, UnitGauge) else "diag"
-
-
 def _resolve_op_tile_program(op: SolvedTileOp, solved: SolvedTileGraph) -> TileMonoidProgram:
+    """Return the pre-lifted ``TileMonoidProgram`` for ``op`` (fail-closed, zero lifting)."""
+    del solved
     prog: TileMonoidProgram | None = op.tile_program
-    if prog is None and (op.is_inserted_seam or op.op_kind == "repr_convert"):
-        edge_name = op.in_edges[0] if op.in_edges else (op.out_edges[0] if op.out_edges else "")
-        edge = solved.edges.get(edge_name)
-        if edge is not None and len(edge.shape) >= 2:
-            rows = max(1, int(math.prod(edge.shape[:-1])))
-            cols = max(1, int(edge.shape[-1]))
-        elif edge is not None and len(edge.shape) == 1:
-            rows, cols = 1, max(1, int(edge.shape[0]))
-        elif edge is not None:
-            rows, cols = 1, max(1, int(edge.num_elems))
-        else:
-            rows, cols = 1, 1
-        src_st = op.seam_src_state if op.seam_src_state is not None else op.in_state
-        dst_st = op.seam_dst_state if op.seam_dst_state is not None else op.out_state
-        prog = lift_repr_convert_to_tile_ir(
-            rows,
-            cols,
-            src_basis=_edge_basis_name(src_st),
-            dst_basis=_edge_basis_name(dst_st),
-            src_codomain=src_st.exec_codomain,
-            dst_codomain=dst_st.exec_codomain,
-            src_gauge=_edge_gauge_name(src_st),
-            dst_gauge=_edge_gauge_name(dst_st),
-            name=op.op_id,
-        )
-    elif prog is None and op.orig_ir_node is not None:
-        from .fx_lower import lift_ir_node_to_tile_program
-
-        _, lifted = lift_ir_node_to_tile_program(op.orig_ir_node, solved.edges)
-        if isinstance(lifted, TileMonoidProgram):
-            prog = lifted
     if prog is None:
         raise ValueError(
-            f"SolvedTileOp {op.op_id!r} (kind={op.op_kind!r}) has no TileMonoidProgram and cannot be lifted"
+            f"SolvedTileOp {op.op_id!r} (kind={op.op_kind!r}) has no pre-lifted TileMonoidProgram"
         )
     if op.fused_epilogue_ops and not dict(prog.metadata).get("epilogue_op_kinds"):
         new_meta = tuple((k, v) for k, v in prog.metadata if k != "epilogue_op_kinds") + (
@@ -857,15 +868,24 @@ def lower_solved_tile_graph(
     *,
     measure_fn: Callable[[Any], float] | None = None,
 ) -> LoweredSolvedGraph:
-    """Totally lower every op in ``solved.ops`` in topological order strictly via ``EMITTERS``."""
+    """Totally lower every pre-lifted, pre-solved op in ``solved.ops`` strictly via ``EMITTERS``."""
     lowered: list[tuple[str, LoweredDispatchArtifact]] = []
     for op in solved.ops:
         prog = _resolve_op_tile_program(op, solved)
-        if op.plan is not None:
-            type_check_program(prog, weight_codec=prog.weight_codec, kv_codec=prog.kv_codec)
-            art = EMITTERS[op.lowering_isa](prog, op.plan, node)
-        else:
-            art = solve_and_lower(prog, node, measure_fn=measure_fn)
+        plan = op.plan
+        if plan is None:
+            raise ValueError(
+                f"SolvedTileOp {op.op_id!r} (kind={op.op_kind!r}) has no solved ParetoTilePlan"
+            )
+        if plan.lowering_isa is not op.lowering_isa:
+            raise ValueError(
+                f"SolvedTileOp {op.op_id!r} ISA mismatch: "
+                f"op.lowering_isa={op.lowering_isa.value!r} != plan.lowering_isa={plan.lowering_isa.value!r}"
+            )
+        type_check_program(prog, weight_codec=prog.weight_codec, kv_codec=prog.kv_codec)
+        if measure_fn is not None:
+            plan = replace(plan, est_us=round(float(measure_fn(plan)), 3))
+        art = EMITTERS[op.lowering_isa](prog, plan, node)
         lowered.append((op.op_id, art))
     return LoweredSolvedGraph(
         node_sku=node.sku_id,

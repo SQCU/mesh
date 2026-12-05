@@ -573,8 +573,8 @@ _FP8_TMA_WAY_MAP: dict[tuple[int, int, int], int] = {
 _FP8_TMA_PARETO_CACHE: dict[tuple[int, int, int, int, int], tuple[int, int]] = {}
 
 
-def _extract_tile_plan_fields(tp: Any) -> tuple[int, int, int, int, int, str]:
-    sel = getattr(tp, "selected_plan", None) if tp is not None else None
+def _extract_tile_plan_fields(tp: Any, plan: Any = None) -> tuple[int, int, int, int, int, str]:
+    sel = (getattr(tp, "selected_plan", None) if tp is not None else None) or plan
     if sel is None:
         return 0, 0, 0, 0, 0, ""
     return (
@@ -1936,28 +1936,14 @@ class CompiledSM120MeshGraph:
         self._persistent_own_bufs, self._persistent_dev_bufs, self._step_stage_bufs, self._cu_memcpy_dtod_async = [], {}, [], None
 
         from .fx_lower import lift_mesh_ir_to_tile_graph
-        from .graph_lowering_dp import STD_BF16_STATE, STD_F32_STATE, compile_to_solved_tile_graph
+        from .graph_lowering_dp import compile_to_solved_tile_graph
         from .hardware_model import RTX_5090_NODE
 
         self._fold_static_weight_packs()
         lift_mesh_ir_to_tile_graph(self.ir_graph)
-        has_c2 = any(
-            "affine_scan" in nd.attrs or getattr(nd.attrs.get("tile_program"), "kind", "") == "affine_scan"
-            for nd in self.ir_graph.nodes
-        )
-        has_quant_or_had = any(
-            any(k in nd.attrs for k in ("weight_codec", "pack_domain", "rmsnorm_pack_domain", "act_mul_pack_domain"))
-            or (getattr(nd.attrs.get("contract"), "compute_atom", None) in (TensorAtom.FP8_E4M3, TensorAtom.INT8_SYM, TensorAtom.NVFP4_E2M1))
-            for nd in self.ir_graph.nodes
-        )
-        cands = None
-        if has_c2 and not has_quant_or_had:
-            all_f32 = bool(self.ir_graph.values) and all(int(v.mg_dtype) == MG_DTYPE_F32 for v in self.ir_graph.values.values())
-            cands = (STD_F32_STATE,) if all_f32 else (STD_BF16_STATE, STD_F32_STATE)
         solved = compile_to_solved_tile_graph(
             self.ir_graph,
             RTX_5090_NODE,
-            candidate_states=cands,
             input_names=self.user_ph_names,
             output_names=self.out_names,
             state_pairs=state_pairs,
@@ -2305,6 +2291,8 @@ class CompiledSM120MeshGraph:
         scratch_offsets: dict[str, int] = dict(prog_offsets) if use_shared_pt else dict(getattr(solved, "scratch_offsets", {}) or {})
         scratch_spec_by_id: dict[str, Any] = {sp.scratch_id: sp for sp in getattr(solved, "scratch_specs", ())}
 
+        _SOLVED_REQUIRED_SCRATCH = frozenset({"splitk_partial", "c2_chunk_a", "c2_chunk_b"})
+
         def _bind_solved_scratch_slot(sop: Any, purpose: str, fallback_tag: str, nbytes: int, live_slots: tuple[int, ...] = ()) -> int:
             req = max(1, int(nbytes))
             if sop is not None and arena_root >= 0:
@@ -2314,10 +2302,14 @@ class CompiledSM120MeshGraph:
                     if not ((spec is not None and str(spec.purpose) == purpose) or sid_name.endswith(f"_{purpose}") or (alt_sfx is not None and sid_name.endswith(alt_sfx))):
                         continue
                     off = scratch_offsets.get(sid_name)
+                    if off is None and not use_shared_pt and purpose in _SOLVED_REQUIRED_SCRATCH:
+                        raise KeyError(f"SolvedTileOp {getattr(sop, 'op_id', '?')!r} scratch {sid_name!r} ({purpose}) missing from solved.scratch_offsets")
                     if off is not None and off >= 0 and (spec is None or int(spec.size_bytes) >= req) and off + req <= total_arena_bytes:
                         if any(s >= 0 and slot_alias_base[s] == arena_root and not (off + req <= slot_alias_offset[s] or slot_alias_offset[s] + slot_bytes[s] <= off) for s in live_slots):
                             continue
                         return slot_of[sid_name] if sid_name in slot_of else _add_slot(sid_name, req, alias_base=arena_root, alias_off=off)
+            if sop is not None and not use_shared_pt and purpose in _SOLVED_REQUIRED_SCRATCH:
+                raise KeyError(f"SolvedTileOp {getattr(sop, 'op_id', '?')!r} missing required WaveArenaIR scratch slot for purpose={purpose!r} ({req}B)")
             return _add_slot(fallback_tag, max(_ARENA_ALIGN_BYTES, req))
 
         # 3. Lower EVERY IRNode -> Sm120OpDesc (FAIL CLOSED on any unsupported node!)
@@ -2561,7 +2553,9 @@ class CompiledSM120MeshGraph:
             slot_a, slot_b, slot_y = _ensure_slot(nd.inputs[0]), _ensure_slot(nd.inputs[1]), _ensure_slot(nd.outputs[0])
             if art.isa is LoweringISA.SM120_C2_CHUNKED:
                 s1, s2 = art.cuda_sources
-                splits = max(2, int(art.plan.split_factor))
+                splits = int(art.plan.split_factor)
+                if splits < 2:
+                    raise ValueError(f"{art.isa.value} requires plan.split_factor >= 2, got {splits}")
                 chunk_bytes = B_s * splits * D_s * 4
                 sop_sk = int(sop.plan.split_factor) if (sop is not None and sop.plan is not None) else 0
                 use_sop = sop if sop_sk == splits else None
@@ -2826,28 +2820,23 @@ class CompiledSM120MeshGraph:
         }
 
         def _try_emit_solved_op(idx: int, sop: Any) -> bool:
-            from .basis_gauge_types import UnitGauge
             from .hardware_model import RTX_5090_NODE
             from .solver_dispatch import EMITTERS, solve_and_lower
-            from .tile_monoid_ir import (
-                EpilogueNode, lift_pointwise_to_tile_ir, lift_repr_convert_to_tile_ir,
-                lift_rms_norm_to_tile_ir, lift_rope_to_tile_ir, pass_select_pareto_tile_plans,
-            )
+            from .tile_monoid_ir import type_check_program
             okind, orig_nd, tp, op_attrs = str(sop.op_kind), sop.orig_ir_node, sop.tile_program, dict(sop.attrs)
+
+            def _emit_tp(prog: Any) -> Any:
+                if sop.plan is not None:
+                    type_check_program(prog, weight_codec=prog.weight_codec, kv_codec=prog.kv_codec)
+                    return EMITTERS[sop.lowering_isa](prog, sop.plan, RTX_5090_NODE)
+                return solve_and_lower(prog, RTX_5090_NODE)
+
             if sop.is_inserted_seam or okind == "repr_convert":
+                if tp is None or tp.kind != "repr_convert" or sop.plan is None:
+                    raise ValueError(f"SolvedTileOp #{idx} ({sop.op_id}) repr_convert requires pre-lifted tile_program(kind='repr_convert') and plan")
                 se = solved.edges[sop.in_edges[0]]
                 rows, cols = (math.prod(se.shape[:-1]), se.shape[-1]) if len(se.shape) >= 2 else (1, max(1, int(se.num_elems)))
-                s_st, d_st = sop.seam_src_state or sop.in_state, sop.seam_dst_state or sop.out_state
-                prog = tp if (tp is not None and tp.kind == "repr_convert") else lift_repr_convert_to_tile_ir(
-                    rows, cols, src_basis="fwht64" if s_st.is_fwht64 else "identity", dst_basis="fwht64" if d_st.is_fwht64 else "identity",
-                    src_codomain=s_st.exec_codomain, dst_codomain=d_st.exec_codomain,
-                    src_gauge="unit" if isinstance(s_st.gauge, UnitGauge) else "diag", dst_gauge="unit" if isinstance(d_st.gauge, UnitGauge) else "diag",
-                )
-                p_sel = sop.plan
-                if p_sel is None:
-                    prog = pass_select_pareto_tile_plans(prog, RTX_5090_NODE)
-                    p_sel = prog.selected_plan
-                art = EMITTERS[sop.lowering_isa](prog, p_sel, RTX_5090_NODE)
+                art = _emit_tp(tp)
                 solver_artifacts.append(art)
                 _emit_named_cu_func(art.cuda_sources[0], grid=(rows, max(1, ((cols + 63) // 64 + 3) // 4), 1), in_slot_by_name={"X": _ensure_slot(sop.in_edges[0])}, out_slot_by_name={"O": _ensure_slot(sop.out_edges[0])}, scalar_by_name={"rows": rows, "cols": cols}, shape_dims={"rows": rows, "cols": cols})
                 return True
@@ -2856,30 +2845,12 @@ class CompiledSM120MeshGraph:
                     return False
                 if len(sop.in_edges) > 1 and self._val_is_f32(sop.in_edges[1]) and not self._val_is_f32(sop.in_edges[0]):
                     return False
-                xe = solved.edges[sop.in_edges[0]]
-                rows = int(tp.m) if (tp is not None and tp.kind == "rms_norm") else (math.prod(xe.shape[:-1]) if len(xe.shape) >= 2 else 1)
-                dim = int(tp.n) if (tp is not None and tp.kind == "rms_norm") else (xe.shape[-1] if xe.shape else max(1, int(xe.num_elems)))
-                ep_kinds = tuple(str(ek).strip().lower() for ek in sop.fused_epilogue_ops if str(ek).strip())
-                out_cod = str(sop.out_state.exec_codomain).strip().lower()
-                if "quant_i8" in ep_kinds or out_cod in ("i8", "int8"):
-                    out_atom = TensorAtom.INT8_SYM
-                    if "quant_i8" not in ep_kinds:
-                        ep_kinds = (*ep_kinds, "quant_i8")
-                elif "quant_fp8" in ep_kinds or out_cod in ("fp8", "fp8_e4m3", "mxfp8"):
-                    out_atom = TensorAtom.FP8_E4M3
-                    if "quant_fp8" not in ep_kinds:
-                        ep_kinds = (*ep_kinds, "quant_fp8")
-                else:
-                    out_atom = sop.out_state.tensor_atom
-                tp_meta = dict(tp.metadata) if (tp is not None and tp.kind == "rms_norm") else {}
-                tp_ep_kinds = tuple(str(ek).strip().lower() for ek in tp_meta.get("epilogue_op_kinds", ()) if str(ek).strip())
-                if tp is not None and tp.kind == "rms_norm" and tp_ep_kinds == ep_kinds and tp.inputs and tp.inputs[0].primary_atom == sop.in_state.tensor_atom and tp.epilogue.out_type is not None and tp.epilogue.out_type.primary_atom == out_atom:
-                    prog = tp
-                else:
-                    eps = float(orig_nd.f[0]) if (orig_nd is not None and orig_nd.f and float(orig_nd.f[0]) > 0.0) else float(op_attrs.get("eps", 1e-6))
-                    ep_nodes = tuple(EpilogueNode(f"ep_{i}", ("Y",), ek) for i, ek in enumerate(ep_kinds))
-                    prog = lift_rms_norm_to_tile_ir(rows, dim, eps=eps, gemma_offset=bool(op_attrs.get("gemma_offset", False)), in_atom=sop.in_state.tensor_atom, out_atom=out_atom, epilogue_ops=ep_nodes)
-                art = solve_and_lower(prog, RTX_5090_NODE)
+                if tp is None:
+                    raise ValueError(f"SolvedTileOp #{idx} ({sop.op_id}) rms_norm requires pre-lifted tile_program")
+                if tp.kind != "rms_norm":
+                    return False
+                rows, dim = int(tp.m), int(tp.n)
+                art = _emit_tp(tp)
                 solver_artifacts.append(art)
                 in_m = {"X": _ensure_slot(sop.in_edges[0]), **({"W": _ensure_slot(sop.in_edges[1])} if len(sop.in_edges) > 1 else {})}
                 _emit_named_cu_func(art.cuda_sources[0], grid=(rows, 1, 1), in_slot_by_name=in_m, out_slot_by_name={"O": _ensure_slot(sop.out_edges[0])}, scalar_by_name={"rows": rows, "dim": dim}, shape_dims={"rows": rows, "dim": dim})
@@ -2891,12 +2862,10 @@ class CompiledSM120MeshGraph:
                     or (len(sop.in_edges) > 1 and self._val_is_f32(sop.in_edges[0]) != self._val_is_f32(sop.in_edges[1]))
                 ):
                     return False
-                tp_pw_ok = tp is not None and tp.kind == "pointwise" and str(dict(tp.metadata).get("op_kind", "")).strip().lower() in _SOLVED_PW_KINDS
-                if tp is not None and tp.kind == "pointwise" and not tp_pw_ok:
+                if tp is None or tp.kind != "pointwise" or str(dict(tp.metadata).get("op_kind", "")).strip().lower() not in _SOLVED_PW_KINDS:
                     return False
                 numel = max(1, int(solved.edges[sop.out_edges[0]].num_elems))
-                prog = tp if tp_pw_ok else lift_pointwise_to_tile_ir(numel, "add" if okind == "elementwise" else okind, in_atom=sop.in_state.tensor_atom, out_atom=sop.out_state.tensor_atom)
-                art = solve_and_lower(prog, RTX_5090_NODE)
+                art = _emit_tp(tp)
                 solver_artifacts.append(art)
                 s1 = art.cuda_sources[0]
                 bx = max(1, int(s1.default_block[0]))
@@ -2904,11 +2873,10 @@ class CompiledSM120MeshGraph:
                 _emit_named_cu_func(s1, grid=((numel + bx - 1) // bx, 1, 1), in_slot_by_name=in_m, out_slot_by_name={"O": _ensure_slot(sop.out_edges[0])}, scalar_by_name={"numel": numel}, shape_dims={"numel": numel})
                 return True
             if okind == "rope" and not sop.fused_epilogue_ops and len(sop.in_edges) >= 3:
-                xe = solved.edges[sop.in_edges[0]]
-                r_tot = int(tp.m) if (tp is not None and tp.kind == "rope") else (math.prod(xe.shape[:-1]) if len(xe.shape) >= 2 else 1)
-                hd = int(tp.n) if (tp is not None and tp.kind == "rope") else (xe.shape[-1] if xe.shape else 64)
-                prog = tp if (tp is not None and tp.kind == "rope") else lift_rope_to_tile_ir(r_tot, 1, hd, inverse=bool(op_attrs.get("inverse", False)), atom=sop.in_state.tensor_atom)
-                art = solve_and_lower(prog, RTX_5090_NODE)
+                if tp is None or tp.kind != "rope":
+                    return False
+                r_tot, hd = int(tp.m), int(tp.n)
+                art = _emit_tp(tp)
                 solver_artifacts.append(art)
                 _emit_named_cu_func(art.cuda_sources[0], grid=(r_tot, 1, 1), in_slot_by_name={"X": _ensure_slot(sop.in_edges[0]), "cos": _ensure_slot(sop.in_edges[1]), "sin": _ensure_slot(sop.in_edges[2])}, out_slot_by_name={"O": _ensure_slot(sop.out_edges[0])}, scalar_by_name={"rows": r_tot, "head_dim": hd}, shape_dims={"rows": r_tot, "head_dim": hd})
                 return True
@@ -2965,8 +2933,8 @@ class CompiledSM120MeshGraph:
                         raise TypeError(f"Node #{idx} contract({flav}) requires 6 typed inputs, got {len(nd.inputs)}")
                     k_bf16 = sum(int(s.col_extent) for s in ad.strata if s.atom == TensorAtom.BF16)
                     k_fp4 = int(ec.K) - k_bf16
-                    bm, bn, _bk, stages, sk, exec_mode = _extract_tile_plan_fields(attrs.get("tile_program") or getattr(ec, "tile_program", None))
-                    is_gemv = (exec_mode == "gemv") or (int(ec.M) <= 16 and exec_mode == "")
+                    bm, bn, _bk, stages, sk, exec_mode = _extract_tile_plan_fields(attrs.get("tile_program") or getattr(ec, "tile_program", None), item.plan)
+                    is_gemv = exec_mode == "gemv"
                     mix_flags = (act_k & 0xF) | (0x80 if is_gemv else 0)
                     max_scratch = max(max_scratch, _estimate_mixed_nvfp4_splitk_scratch(int(ec.M), int(ec.N), k_bf16, k_fp4, bm, bn, sk, is_gemv))
                     self._needs_fa4 = True
@@ -2976,8 +2944,8 @@ class CompiledSM120MeshGraph:
                     sym = 1 if (ec.sym_upper_mirror or ec.epilogue.sym_upper_mirror) else 0
                     c_fp8 = nd.inputs[4] if len(nd.inputs) > 4 else None
                     beta = float(ec.scale_b) if c_fp8 is not None else 0.0
-                    bm, bn, bk, _st, sk_hint, exec_mode = _extract_tile_plan_fields(attrs.get("tile_program") or getattr(ec, "tile_program", None))
-                    is_gemv = (sym == 0) and ((exec_mode == "gemv") or (int(ec.M) <= 8 and exec_mode == ""))
+                    bm, bn, bk, _st, sk_hint, exec_mode = _extract_tile_plan_fields(attrs.get("tile_program") or getattr(ec, "tile_program", None), item.plan)
+                    is_gemv = (sym == 0) and (exec_mode == "gemv")
                     way_hint = 6 if is_gemv else _FP8_TMA_WAY_MAP.get((bm, bn, bk), 0 if (exec_mode == "mma" and bm > 0 and bn > 0) else 7)
                     has_hint = is_gemv or (0 <= way_hint <= 5)
                     fp8_flags = (sym << 2) | ((act_k & 0xF) << 4) | ((1 << 8) if has_hint else 0) | ((way_hint & 0xF) << 9) | ((1 << 13) if is_gemv else 0)

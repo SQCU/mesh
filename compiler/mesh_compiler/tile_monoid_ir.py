@@ -3454,12 +3454,19 @@ def pass_select_pareto_tile_plans(
     )
     active_codec = prog.kv_codec if is_rescaling_attn else prog.weight_codec
     codec_profile = _codec_physical_profile(active_codec, node) if active_codec is not None else None
+    is_fp8_gemm = (
+        has_contracts
+        and prog.weight_codec is None
+        and len(prog.inputs) >= 2
+        and prog.inputs[0].primary_atom is TensorAtom.FP8_E4M3
+        and prog.inputs[1].primary_atom is TensorAtom.FP8_E4M3
+    )
     candidates: list[ParetoTilePlan] = []
 
     if is_rescaling_attn:
         dv = int(dict(prog.metadata).get("D_v", 128))
-        bqs = (32, 64, 128)
-        bkvs = (32, 64, 128)
+        bqs = (32, 64, 128) if is_apple else (64,)
+        bkvs = (32, 64, 128) if is_apple else (32, 64)
         if prog.indirect_domain is not None and prog.indirect_domain.mode == "paged_kv":
             ps = max(1, int(prog.indirect_domain.page_size))
             aligned_bkvs = tuple(b for b in bkvs if (b % ps) == 0)
@@ -3658,12 +3665,11 @@ def pass_select_pareto_tile_plans(
                 (64, 128, 64, 2, 4),
                 (64, 128, 64, 3, 4),
                 (128, 64, 64, 3, 4),
-                (64, 256, 64, 4, 8),
                 (128, 128, 64, 2, 8),
                 (128, 128, 64, 3, 8),
             )
             for bm, bn, bk, stages, nsg in sm120_mma_shapes:
-                if prog.weight_codec is not None and bk < 64:
+                if (prog.weight_codec is not None or is_fp8_gemm) and bk != 64:
                     continue
                 for sp_k in (1, 2, 4, 8):
                     if sp_k > 1 and (prog.k < sp_k * bk or (prog.k % (sp_k * bk)) != 0):
@@ -3680,10 +3686,15 @@ def pass_select_pareto_tile_plans(
 
     if not candidates:
         mma = cu.mma_units[0]
-        for st_fb, nsg_fb in ((2, 4), (1, 1)):
+        fb_bm = 64 if (not is_apple and (has_contracts or is_rescaling_attn)) else max(32, mma.tile_m)
+        fb_bn = 64 if (not is_apple and has_contracts) else max(32, mma.tile_n)
+        fb_bk = 64 if (not is_apple and has_contracts and (prog.weight_codec is not None or is_fp8_gemm)) else 32
+        fb_grid = ((2, 4),) if (not is_apple and has_contracts) else ((2, 4), (1, 1))
+        for st_fb, nsg_fb in fb_grid:
             fallback_p = _evaluate_candidate_plan(
-                prog, node, bm=max(32, mma.tile_m), bn=max(32, mma.tile_n), bk=32,
+                prog, node, bm=fb_bm, bn=fb_bn, bk=fb_bk,
                 stages=st_fb, num_subgroups=nsg_fb, q_in_regs=False,
+                split_override=1,
                 exec_mode="mma" if has_contracts else "vector",
                 codec_profile=codec_profile,
             )

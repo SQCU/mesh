@@ -27,8 +27,6 @@ from typing import Any, Iterator
 import torch
 
 from .graph_lowering_dp import (
-    STD_BF16_STATE,
-    STD_F32_STATE,
     EdgeReprState,
     SolvedTileEdge,
     SolvedTileGraph,
@@ -927,8 +925,11 @@ def _build_nax_fullk_dispatches(
     pipelines: dict[str, MetalPipeline],
     ctx: _DispatchContext,
 ) -> list[_MetalKernelDispatch]:
-    bm = art.plan.bm if art.plan.bm in (32, 64) else 64
-    bn = art.plan.bn if art.plan.bn in (32, 64) else 64
+    bm, bn = int(art.plan.bm), int(art.plan.bn)
+    if bm not in (32, 64) or bn not in (32, 64):
+        raise ValueError(
+            f"{art.isa.value} requires (plan.bm, plan.bn) in {{32, 64}}, got ({bm}, {bn})"
+        )
     grid = (_ceil_div(int(prog.m), bm), _ceil_div(int(prog.n), bn), 1)
     tg = _contract_tg(art, 0, (128, 1, 1))
     kname = art.kernel_names[0]
@@ -987,7 +988,9 @@ def _build_c2_chunked_dispatches(
 ) -> list[_MetalKernelDispatch]:
     b_dim = max(1, int(prog.batch))
     d_dim = max(1, int(prog.n))
-    splits = max(2, int(art.plan.split_factor))
+    splits = int(art.plan.split_factor)
+    if splits < 2:
+        raise ValueError(f"{art.isa.value} requires plan.split_factor >= 2, got {splits}")
     chunk_bytes = b_dim * splits * d_dim * 4
     ca_b = ctx.scratch_binding(op, "c2_chunk_a", chunk_bytes)
     cb_b = ctx.scratch_binding(op, "c2_chunk_b", chunk_bytes)
@@ -1123,7 +1126,9 @@ def _build_split_reduce_dispatches(
     b_dim = max(1, int(prog.batch))
     m_dim = max(1, int(prog.m))
     n_dim = max(1, int(prog.n))
-    splits = max(2, int(art.plan.split_factor))
+    splits = int(art.plan.split_factor)
+    if splits < 2:
+        raise ValueError(f"{art.isa.value} requires plan.split_factor >= 2, got {splits}")
     partial_b = ctx.scratch_binding(op, "splitk_partial", b_dim * splits * m_dim * n_dim * 4)
     bufs1 = ctx.bind_from_arg_schema(
         op, rep1.arg_schema, named_overrides={"PARTIAL": partial_b}
@@ -1180,8 +1185,11 @@ def _build_nax_mixed_stratum_dispatches(
     pipelines: dict[str, MetalPipeline],
     ctx: _DispatchContext,
 ) -> list[_MetalKernelDispatch]:
-    bm = art.plan.bm if art.plan.bm in (32, 64) else 64
-    bn = art.plan.bn if art.plan.bn in (32, 64) else 64
+    bm, bn = int(art.plan.bm), int(art.plan.bn)
+    if bm not in (32, 64) or bn not in (32, 64):
+        raise ValueError(
+            f"{art.isa.value} requires (plan.bm, plan.bn) in {{32, 64}}, got ({bm}, {bn})"
+        )
     grid = (_ceil_div(int(prog.m), bm), _ceil_div(int(prog.n), bn), 1)
     tg = _contract_tg(art, 0, (128, 1, 1))
     kname = art.kernel_names[0]
@@ -1214,7 +1222,9 @@ def _build_nax_attn_dispatches(
     b_dim = max(1, int(prog.batch))
     q_len = max(1, int(prog.m))
     d_v = max(1, int(meta.get("D_v", int(prog.n))))
-    bq = art.plan.bm if art.plan.bm in (32, 64) else 64
+    bq = int(art.plan.bm)
+    if bq not in (32, 64):
+        raise ValueError(f"{art.isa.value} requires plan.bm in {{32, 64}}, got {bq}")
     kname1 = art.kernel_names[0]
     tg1 = _contract_tg(art, 0, (128, 1, 1))
     if art.stage_count == 1:
@@ -1232,7 +1242,9 @@ def _build_nax_attn_dispatches(
                 buffer_bindings=bufs,
             )
         ]
-    splits = max(2, int(art.plan.split_factor))
+    splits = int(art.plan.split_factor)
+    if splits < 2:
+        raise ValueError(f"{art.isa.value} requires plan.split_factor >= 2, got {splits}")
     po_b = ctx.scratch_binding(op, "splitkv_partial", b_dim * splits * q_len * d_v * 4)
     plse_b = ctx.scratch_binding(op, "splitkv_lse", b_dim * splits * q_len * 4)
     in_bufs = [
@@ -1322,7 +1334,7 @@ class CompiledMetalSolvedGraph:
             solved = graph_or_solved
         else:
             from .fx_lower import lift_mesh_ir_to_tile_graph
-            from .numerics_ir import MG_DTYPE_F32, MeshIRGraph
+            from .numerics_ir import MeshIRGraph
 
             if not isinstance(graph_or_solved, MeshIRGraph):
                 raise TypeError(
@@ -1330,24 +1342,9 @@ class CompiledMetalSolvedGraph:
                     f"got {type(graph_or_solved).__name__}"
                 )
             lift_mesh_ir_to_tile_graph(graph_or_solved)
-            has_c2 = any(
-                "affine_scan" in nd.attrs
-                or getattr(nd.attrs.get("tile_program"), "kind", "") == "affine_scan"
-                for nd in graph_or_solved.nodes
-            )
-            cands: tuple[EdgeReprState, ...] | None = None
-            if has_c2 and graph_or_solved.values:
-                all_f32 = all(
-                    int(v.mg_dtype) == MG_DTYPE_F32
-                    for v in graph_or_solved.values.values()
-                )
-                cands = (
-                    (STD_F32_STATE,) if all_f32 else (STD_BF16_STATE, STD_F32_STATE)
-                )
             solved = compile_to_solved_tile_graph(
                 graph_or_solved,
                 eff_node,
-                candidate_states=cands,
                 input_names=input_names,
                 output_names=output_names,
                 state_pairs=state_pairs,
