@@ -947,33 +947,7 @@ do_store:
                     f"  %{p}_yoff = add nuw i64 %y_rbase, %{p}_lc64",
                     f"  %{p}_yp = getelementptr inbounds bfloat, bfloat addrspace(1)* %Y, i64 %{p}_yoff",
                 ]
-                if pub_mode and not accum_out:
-            accum_load = ""
-            pub_coord_guard = (
-                f"  %lr_ok = icmp ult i32 %lr, {ext_m_val}\n"
-                f"  %lc_ok = icmp ult i32 %lc, {ext_n_val}\n"
-                f"  %l_ok = and i1 %lr_ok, %lc_ok\n"
-                f"  br i1 %l_ok, label %epi_st, label %epi_latch\n"
-                f"epi_st:\n"
-                if pred
-                else ""
-            )
-            accum_body = f"""
-  %pre_f = fadd fast float %val_f, 0.000000e+00
-{sc_epi}  %bf = fptrunc float %fin_f to bfloat
-{pub_coord_guard}  %gr = add nuw i32 %row0, %lr
-  %gc = add nuw i32 %col0, %lc
-  %gr64 = zext i32 %gr to i64
-  %gc64 = zext i32 %gc to i64
-  %y_rr = mul nuw i64 %gr64, {N}
-  %y_idx = add nuw i64 %y_rr, %gc64
-  %y_ep = getelementptr inbounds bfloat, bfloat addrspace(1)* %Y, i64 %y_idx
-  %y_epi = bitcast bfloat addrspace(1)* %y_ep to i16 addrspace(1)*
-  %bf_i16 = bitcast bfloat %bf to i16
-  call void @air.store.system_coherent.volatile.i16.p1i16(i16 %bf_i16, i16 addrspace(1)* noundef align 2 %y_epi) #9
-"""
-            store_init = ""
-        elif accum_out:
+                if accum_out:
                     epi_lines += [
                         f"  %{p}_ob = load bfloat, bfloat addrspace(1)* %{p}_yp, align 2",
                         f"  %{p}_of = fpext bfloat %{p}_ob to float",
@@ -1055,33 +1029,7 @@ do_store:
                     f"  %{p}_yp = getelementptr inbounds bfloat, bfloat addrspace(1)* %Y, i64 %{p}_yoff",
                     f"  %{p}_yvp = bitcast bfloat addrspace(1)* %{p}_yp to <4 x bfloat> addrspace(1)*",
                 ]
-                if pub_mode and not accum_out:
-            accum_load = ""
-            pub_coord_guard = (
-                f"  %lr_ok = icmp ult i32 %lr, {ext_m_val}\n"
-                f"  %lc_ok = icmp ult i32 %lc, {ext_n_val}\n"
-                f"  %l_ok = and i1 %lr_ok, %lc_ok\n"
-                f"  br i1 %l_ok, label %epi_st, label %epi_latch\n"
-                f"epi_st:\n"
-                if pred
-                else ""
-            )
-            accum_body = f"""
-  %pre_f = fadd fast float %val_f, 0.000000e+00
-{sc_epi}  %bf = fptrunc float %fin_f to bfloat
-{pub_coord_guard}  %gr = add nuw i32 %row0, %lr
-  %gc = add nuw i32 %col0, %lc
-  %gr64 = zext i32 %gr to i64
-  %gc64 = zext i32 %gc to i64
-  %y_rr = mul nuw i64 %gr64, {N}
-  %y_idx = add nuw i64 %y_rr, %gc64
-  %y_ep = getelementptr inbounds bfloat, bfloat addrspace(1)* %Y, i64 %y_idx
-  %y_epi = bitcast bfloat addrspace(1)* %y_ep to i16 addrspace(1)*
-  %bf_i16 = bitcast bfloat %bf to i16
-  call void @air.store.system_coherent.volatile.i16.p1i16(i16 %bf_i16, i16 addrspace(1)* noundef align 2 %y_epi) #9
-"""
-            store_init = ""
-        elif accum_out:
+                if accum_out:
                     lines += [
                         f"  %{p}_oldb = load <4 x bfloat>, <4 x bfloat> addrspace(1)* %{p}_yvp, align 8",
                         f"  %{p}_oldf = fpext <4 x bfloat> %{p}_oldb to <4 x float>",
@@ -1490,33 +1438,7 @@ reduce:
   %sY_p = bitcast [2 x i32]* %strY to i8*
   call void @air.init_strided_private_tensor.i32.global(%struct._tensor_t* nocapture nonnull writeonly %tY, i16 2, i8 addrspace(1)* readnone %y_i8, i8* nocapture nonnull readonly %eY_p, i8* nocapture nonnull readonly %sY_p, i8 {tc_bf16}) #10
 """
-        if pub_mode and not accum_out:
-            accum_load = ""
-            pub_coord_guard = (
-                f"  %lr_ok = icmp ult i32 %lr, {ext_m_val}\n"
-                f"  %lc_ok = icmp ult i32 %lc, {ext_n_val}\n"
-                f"  %l_ok = and i1 %lr_ok, %lc_ok\n"
-                f"  br i1 %l_ok, label %epi_st, label %epi_latch\n"
-                f"epi_st:\n"
-                if pred
-                else ""
-            )
-            accum_body = f"""
-  %pre_f = fadd fast float %val_f, 0.000000e+00
-{sc_epi}  %bf = fptrunc float %fin_f to bfloat
-{pub_coord_guard}  %gr = add nuw i32 %row0, %lr
-  %gc = add nuw i32 %col0, %lc
-  %gr64 = zext i32 %gr to i64
-  %gc64 = zext i32 %gc to i64
-  %y_rr = mul nuw i64 %gr64, {N}
-  %y_idx = add nuw i64 %y_rr, %gc64
-  %y_ep = getelementptr inbounds bfloat, bfloat addrspace(1)* %Y, i64 %y_idx
-  %y_epi = bitcast bfloat addrspace(1)* %y_ep to i16 addrspace(1)*
-  %bf_i16 = bitcast bfloat %bf to i16
-  call void @air.store.system_coherent.volatile.i16.p1i16(i16 %bf_i16, i16 addrspace(1)* noundef align 2 %y_epi) #9
-"""
-            store_init = ""
-        elif accum_out:
+        if accum_out:
             accum_load = (
                 tY_init
                 + f"  call void @__tensorops_impl_matmul2d_op_cooperative_tensor_load_dv_b16(i32 noundef 2, i32 32, i32 32, i32 64, i8 0, i8 1, i8 1, i32 1, i8* noundef nonnull %d_raw, i8* noundef nonnull %tY_raw, i32 noundef 2, i32 noundef 2, i32 noundef {dt_i8}, i32 noundef {dt_i8}, i32 noundef {dt_bf16}, i32 noundef %sgsz) #12\n"
@@ -2015,33 +1937,7 @@ do_store:
   %sY_p = bitcast [2 x i32]* %strY to i8*
   call void @air.init_strided_private_tensor.i32.global(%struct._tensor_t* nocapture nonnull writeonly %tY, i16 2, i8 addrspace(1)* readnone %y_i8, i8* nocapture nonnull readonly %eY_p, i8* nocapture nonnull readonly %sY_p, i8 {tc_bf16}) #10
 """
-        if pub_mode and not accum_out:
-            accum_load = ""
-            pub_coord_guard = (
-                f"  %lr_ok = icmp ult i32 %lr, {ext_m_val}\n"
-                f"  %lc_ok = icmp ult i32 %lc, {ext_n_val}\n"
-                f"  %l_ok = and i1 %lr_ok, %lc_ok\n"
-                f"  br i1 %l_ok, label %epi_st, label %epi_latch\n"
-                f"epi_st:\n"
-                if pred
-                else ""
-            )
-            accum_body = f"""
-  %pre_f = fadd fast float %val_f, 0.000000e+00
-{sc_epi}  %bf = fptrunc float %fin_f to bfloat
-{pub_coord_guard}  %gr = add nuw i32 %row0, %lr
-  %gc = add nuw i32 %col0, %lc
-  %gr64 = zext i32 %gr to i64
-  %gc64 = zext i32 %gc to i64
-  %y_rr = mul nuw i64 %gr64, {N}
-  %y_idx = add nuw i64 %y_rr, %gc64
-  %y_ep = getelementptr inbounds bfloat, bfloat addrspace(1)* %Y, i64 %y_idx
-  %y_epi = bitcast bfloat addrspace(1)* %y_ep to i16 addrspace(1)*
-  %bf_i16 = bitcast bfloat %bf to i16
-  call void @air.store.system_coherent.volatile.i16.p1i16(i16 %bf_i16, i16 addrspace(1)* noundef align 2 %y_epi) #9
-"""
-            store_init = ""
-        elif accum_out:
+        if accum_out:
             accum_load = (
                 tY_init
                 + f"  call void @__tensorops_impl_matmul2d_op_cooperative_tensor_load_dv_b16(i32 noundef 2, i32 32, i32 32, i32 64, i8 0, i8 1, i8 1, i32 1, i8* noundef nonnull %d_raw, i8* noundef nonnull %tY_raw, i32 noundef 2, i32 noundef 2, i32 noundef {dt_bf16}, i32 noundef {dt_bf16}, i32 noundef {dt_bf16}, i32 noundef %sgsz) #12\n"
@@ -3427,33 +3323,7 @@ do_work:
                         f"  %y{c}_{m}_off = add nuw i64 %col{c}_64, {m * N}",
                         f"  %y{c}_{m}_p = getelementptr inbounds bfloat, bfloat addrspace(1)* %Y, i64 %y{c}_{m}_off",
                     ]
-                    if pub_mode and not accum_out:
-            accum_load = ""
-            pub_coord_guard = (
-                f"  %lr_ok = icmp ult i32 %lr, {ext_m_val}\n"
-                f"  %lc_ok = icmp ult i32 %lc, {ext_n_val}\n"
-                f"  %l_ok = and i1 %lr_ok, %lc_ok\n"
-                f"  br i1 %l_ok, label %epi_st, label %epi_latch\n"
-                f"epi_st:\n"
-                if pred
-                else ""
-            )
-            accum_body = f"""
-  %pre_f = fadd fast float %val_f, 0.000000e+00
-{sc_epi}  %bf = fptrunc float %fin_f to bfloat
-{pub_coord_guard}  %gr = add nuw i32 %row0, %lr
-  %gc = add nuw i32 %col0, %lc
-  %gr64 = zext i32 %gr to i64
-  %gc64 = zext i32 %gc to i64
-  %y_rr = mul nuw i64 %gr64, {N}
-  %y_idx = add nuw i64 %y_rr, %gc64
-  %y_ep = getelementptr inbounds bfloat, bfloat addrspace(1)* %Y, i64 %y_idx
-  %y_epi = bitcast bfloat addrspace(1)* %y_ep to i16 addrspace(1)*
-  %bf_i16 = bitcast bfloat %bf to i16
-  call void @air.store.system_coherent.volatile.i16.p1i16(i16 %bf_i16, i16 addrspace(1)* noundef align 2 %y_epi) #9
-"""
-            store_init = ""
-        elif accum_out:
+                    if accum_out:
                         st += [
                             f"  %y{c}_{m}_ob = load bfloat, bfloat addrspace(1)* %y{c}_{m}_p, align 2",
                             f"  %y{c}_{m}_of = fpext bfloat %y{c}_{m}_ob to float",
@@ -3848,33 +3718,7 @@ exit:
                 f"  %y{m}_off = add nuw i64 %col64, {m * N}",
                 f"  %y{m}_p = getelementptr inbounds bfloat, bfloat addrspace(1)* %Y, i64 %y{m}_off",
             ]
-            if pub_mode and not accum_out:
-            accum_load = ""
-            pub_coord_guard = (
-                f"  %lr_ok = icmp ult i32 %lr, {ext_m_val}\n"
-                f"  %lc_ok = icmp ult i32 %lc, {ext_n_val}\n"
-                f"  %l_ok = and i1 %lr_ok, %lc_ok\n"
-                f"  br i1 %l_ok, label %epi_st, label %epi_latch\n"
-                f"epi_st:\n"
-                if pred
-                else ""
-            )
-            accum_body = f"""
-  %pre_f = fadd fast float %val_f, 0.000000e+00
-{sc_epi}  %bf = fptrunc float %fin_f to bfloat
-{pub_coord_guard}  %gr = add nuw i32 %row0, %lr
-  %gc = add nuw i32 %col0, %lc
-  %gr64 = zext i32 %gr to i64
-  %gc64 = zext i32 %gc to i64
-  %y_rr = mul nuw i64 %gr64, {N}
-  %y_idx = add nuw i64 %y_rr, %gc64
-  %y_ep = getelementptr inbounds bfloat, bfloat addrspace(1)* %Y, i64 %y_idx
-  %y_epi = bitcast bfloat addrspace(1)* %y_ep to i16 addrspace(1)*
-  %bf_i16 = bitcast bfloat %bf to i16
-  call void @air.store.system_coherent.volatile.i16.p1i16(i16 %bf_i16, i16 addrspace(1)* noundef align 2 %y_epi) #9
-"""
-            store_init = ""
-        elif accum_out:
+            if accum_out:
                 st_lines += [
                     f"  %y{m}_ob = load bfloat, bfloat addrspace(1)* %y{m}_p, align 2",
                     f"  %y{m}_of = fpext bfloat %y{m}_ob to float",
@@ -4493,33 +4337,7 @@ entry:
                         f"  %{tag}_f0_raw = extractelement <64 x float> {c_fin}, i64 0",
                         f"  %{tag}_f1_raw = extractelement <64 x float> {c_fin}, i64 1",
                     ]
-                    if pub_mode and not accum_out:
-            accum_load = ""
-            pub_coord_guard = (
-                f"  %lr_ok = icmp ult i32 %lr, {ext_m_val}\n"
-                f"  %lc_ok = icmp ult i32 %lc, {ext_n_val}\n"
-                f"  %l_ok = and i1 %lr_ok, %lc_ok\n"
-                f"  br i1 %l_ok, label %epi_st, label %epi_latch\n"
-                f"epi_st:\n"
-                if pred
-                else ""
-            )
-            accum_body = f"""
-  %pre_f = fadd fast float %val_f, 0.000000e+00
-{sc_epi}  %bf = fptrunc float %fin_f to bfloat
-{pub_coord_guard}  %gr = add nuw i32 %row0, %lr
-  %gc = add nuw i32 %col0, %lc
-  %gr64 = zext i32 %gr to i64
-  %gc64 = zext i32 %gc to i64
-  %y_rr = mul nuw i64 %gr64, {N}
-  %y_idx = add nuw i64 %y_rr, %gc64
-  %y_ep = getelementptr inbounds bfloat, bfloat addrspace(1)* %Y, i64 %y_idx
-  %y_epi = bitcast bfloat addrspace(1)* %y_ep to i16 addrspace(1)*
-  %bf_i16 = bitcast bfloat %bf to i16
-  call void @air.store.system_coherent.volatile.i16.p1i16(i16 %bf_i16, i16 addrspace(1)* noundef align 2 %y_epi) #9
-"""
-            store_init = ""
-        elif accum_out:
+                    if accum_out:
                         epi_lines += [
                             f"  %{tag}_old = tail call fast <64 x bfloat> @air.simdgroup_matrix_8x8_load.v64bf16.p1bf16(bfloat addrspace(1)* nocapture readonly %{tag}_yp, <2 x i64> <i64 {s_om}, i64 8>, <2 x i64> <i64 1, i64 {s_om}>, <2 x i64> zeroinitializer) #17",
                             f"  %{tag}_ob0 = extractelement <64 x bfloat> %{tag}_old, i64 0",
@@ -4589,33 +4407,7 @@ entry:
                             f"  %{ht}_yo = add nuw i64 {boffs['o']}, %{ht}_yo2",
                             f"  %{ht}_yp = getelementptr inbounds bfloat, bfloat addrspace(1)* %Y, i64 %{ht}_yo",
                         ]
-                        if pub_mode and not accum_out:
-            accum_load = ""
-            pub_coord_guard = (
-                f"  %lr_ok = icmp ult i32 %lr, {ext_m_val}\n"
-                f"  %lc_ok = icmp ult i32 %lc, {ext_n_val}\n"
-                f"  %l_ok = and i1 %lr_ok, %lc_ok\n"
-                f"  br i1 %l_ok, label %epi_st, label %epi_latch\n"
-                f"epi_st:\n"
-                if pred
-                else ""
-            )
-            accum_body = f"""
-  %pre_f = fadd fast float %val_f, 0.000000e+00
-{sc_epi}  %bf = fptrunc float %fin_f to bfloat
-{pub_coord_guard}  %gr = add nuw i32 %row0, %lr
-  %gc = add nuw i32 %col0, %lc
-  %gr64 = zext i32 %gr to i64
-  %gc64 = zext i32 %gc to i64
-  %y_rr = mul nuw i64 %gr64, {N}
-  %y_idx = add nuw i64 %y_rr, %gc64
-  %y_ep = getelementptr inbounds bfloat, bfloat addrspace(1)* %Y, i64 %y_idx
-  %y_epi = bitcast bfloat addrspace(1)* %y_ep to i16 addrspace(1)*
-  %bf_i16 = bitcast bfloat %bf to i16
-  call void @air.store.system_coherent.volatile.i16.p1i16(i16 %bf_i16, i16 addrspace(1)* noundef align 2 %y_epi) #9
-"""
-            store_init = ""
-        elif accum_out:
+                        if accum_out:
                             epi_lines += [
                                 f"  %{ht}_ob = load bfloat, bfloat addrspace(1)* %{ht}_yp, align 2",
                                 f"  %{ht}_of = fpext bfloat %{ht}_ob to float",
@@ -4778,33 +4570,7 @@ epilogue:
   call void @air.init_strided_private_tensor.i32.global(%struct._tensor_t* nocapture nonnull writeonly %tY, i16 2, i8 addrspace(1)* readnone %y_i8, i8* nocapture nonnull readonly %eY_p, i8* nocapture nonnull readonly %sY_p, i8 {tc_bf16}) #10
 """
         ep_ir, ep_var = _emit_scalar_epilogue_f32("%pre_f", ep, pfx="ep")
-        if pub_mode and not accum_out:
-            accum_load = ""
-            pub_coord_guard = (
-                f"  %lr_ok = icmp ult i32 %lr, {ext_m_val}\n"
-                f"  %lc_ok = icmp ult i32 %lc, {ext_n_val}\n"
-                f"  %l_ok = and i1 %lr_ok, %lc_ok\n"
-                f"  br i1 %l_ok, label %epi_st, label %epi_latch\n"
-                f"epi_st:\n"
-                if pred
-                else ""
-            )
-            accum_body = f"""
-  %pre_f = fadd fast float %val_f, 0.000000e+00
-{sc_epi}  %bf = fptrunc float %fin_f to bfloat
-{pub_coord_guard}  %gr = add nuw i32 %row0, %lr
-  %gc = add nuw i32 %col0, %lc
-  %gr64 = zext i32 %gr to i64
-  %gc64 = zext i32 %gc to i64
-  %y_rr = mul nuw i64 %gr64, {N}
-  %y_idx = add nuw i64 %y_rr, %gc64
-  %y_ep = getelementptr inbounds bfloat, bfloat addrspace(1)* %Y, i64 %y_idx
-  %y_epi = bitcast bfloat addrspace(1)* %y_ep to i16 addrspace(1)*
-  %bf_i16 = bitcast bfloat %bf to i16
-  call void @air.store.system_coherent.volatile.i16.p1i16(i16 %bf_i16, i16 addrspace(1)* noundef align 2 %y_epi) #9
-"""
-            store_init = ""
-        elif accum_out:
+        if accum_out:
             accum_load = (
                 tY_init
                 + f"  call void @__tensorops_impl_matmul2d_op_cooperative_tensor_load_dv_b16(i32 noundef 2, i32 {BM}, i32 {BN}, i32 {bk}, i8 {ta}, i8 {tb}, i8 0, i32 0, i8* noundef nonnull %d_raw, i8* noundef nonnull %tY_raw, i32 noundef 2, i32 noundef 2, i32 noundef {dt_bf16}, i32 noundef {dt_bf16}, i32 noundef {dt_bf16}, i32 noundef %nt) #12\n"
@@ -4994,33 +4760,7 @@ do_store:
             else "  %scaled = fadd fast float %acc_out, 0.000000e+00\n"
         )
         ep_ir, ep_var = _emit_scalar_epilogue_f32("%pre_f", ep, pfx="epf")
-        if pub_mode and not accum_out:
-            accum_load = ""
-            pub_coord_guard = (
-                f"  %lr_ok = icmp ult i32 %lr, {ext_m_val}\n"
-                f"  %lc_ok = icmp ult i32 %lc, {ext_n_val}\n"
-                f"  %l_ok = and i1 %lr_ok, %lc_ok\n"
-                f"  br i1 %l_ok, label %epi_st, label %epi_latch\n"
-                f"epi_st:\n"
-                if pred
-                else ""
-            )
-            accum_body = f"""
-  %pre_f = fadd fast float %val_f, 0.000000e+00
-{sc_epi}  %bf = fptrunc float %fin_f to bfloat
-{pub_coord_guard}  %gr = add nuw i32 %row0, %lr
-  %gc = add nuw i32 %col0, %lc
-  %gr64 = zext i32 %gr to i64
-  %gc64 = zext i32 %gc to i64
-  %y_rr = mul nuw i64 %gr64, {N}
-  %y_idx = add nuw i64 %y_rr, %gc64
-  %y_ep = getelementptr inbounds bfloat, bfloat addrspace(1)* %Y, i64 %y_idx
-  %y_epi = bitcast bfloat addrspace(1)* %y_ep to i16 addrspace(1)*
-  %bf_i16 = bitcast bfloat %bf to i16
-  call void @air.store.system_coherent.volatile.i16.p1i16(i16 %bf_i16, i16 addrspace(1)* noundef align 2 %y_epi) #9
-"""
-            store_init = ""
-        elif accum_out:
+        if accum_out:
             pre_ir = (
                 "  %old_y = load float, float addrspace(1)* %y_ptr, align 4\n"
                 "  %pre_f = fadd fast float %old_y, %scaled\n"
