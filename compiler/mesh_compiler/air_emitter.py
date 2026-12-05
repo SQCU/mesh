@@ -9292,13 +9292,13 @@ q_body:
   %cq64 = zext i32 %cq to i64
   %smrp_q = getelementptr inbounds [{dim} x float], [{dim} x float] addrspace(3)* {sm_row}, i64 0, i64 %cq64
   %nv_q = load float, float addrspace(3)* %smrp_q, align 4
-  %qs = fmul fast float %nv_q, %inv_s
-  %qr = call fast float @air.fast_rint.f32(float %qs) #11
-  %qc = call fast float @air.fast_clamp.f32(float %qr, float -1.270000e+02, float 1.270000e+02) #11
-  %qi8 = call i8 @air.convert.s.i8.f.f32(float %qc) #11
+  %qs_q = fmul fast float %nv_q, %inv_s
+  %qr_q = call fast float @air.fast_rint.f32(float %qs_q) #11
+  %qc_q = call fast float @air.fast_clamp.f32(float %qr_q, float -1.270000e+02, float 1.270000e+02) #11
+  %qi8_q = call i8 @air.convert.s.i8.f.f32(float %qc_q) #11
   %qgidx = add nuw i64 %row_el, %cq64
   %on_p = getelementptr inbounds i8, i8 addrspace(1)* %out_n, i64 %qgidx
-  store i8 %qi8, i8 addrspace(1)* %on_p, align 1
+  store i8 %qi8_q, i8 addrspace(1)* %on_p, align 1
   %cq_n = add nuw i32 %cq, 256
   br label %q_hdr
 """
