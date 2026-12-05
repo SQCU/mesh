@@ -16,6 +16,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from pathlib import Path
@@ -141,6 +142,39 @@ def detect_host_gpu_cores() -> int:
     except Exception:
         pass
     return 0
+
+
+def query_host_wired_headroom_bytes(
+    resident_weight_bytes: int,
+    *,
+    mesh0_arena_bytes: int = 2 * 1024 * 1024 * 1024,
+    safety_margin_bytes: int = 0,
+) -> Optional[int]:
+    """Query Apple Silicon Metal non-eviction watermark (`iogpu.wired_lwm_mb`) minus resident bytes.
+
+    Empirical measurement on 96 GiB M5 Ultra shows `iogpu.wired_lwm_mb` (86.0 GiB) is the exact
+    physical cliff where macOS Metal begins paging GPU buffers even below `iogpu.wired_limit_mb`.
+    Used by the closed-form codec solver to derive `max_bpe` automatically with zero hand-tuning.
+    """
+    if sys.platform != "darwin":
+        return None
+    for key, extra_margin in (
+        ("iogpu.wired_lwm_mb", int(safety_margin_bytes)),
+        ("iogpu.wired_limit_mb", int(safety_margin_bytes) + 2 * 1024 * 1024 * 1024),
+    ):
+        try:
+            out = subprocess.check_output(
+                ["sysctl", "-n", key],
+                stderr=subprocess.DEVNULL,
+                timeout=1.0,
+            ).decode().strip()
+            mb = int(out)
+            if mb > 0:
+                limit_bytes = mb * 1024 * 1024
+                return max(0, limit_bytes - int(resident_weight_bytes) - int(mesh0_arena_bytes) - extra_margin)
+        except Exception:
+            continue
+    return None
 
 
 @lru_cache(maxsize=1)

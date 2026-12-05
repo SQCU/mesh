@@ -1129,8 +1129,6 @@ class CompiledCodecLinear(torch.nn.Module):
         from .codec_algebra import (
             DEFAULT_MINIMAL_WEIGHT_CODEC,
             BlockSplitSum,
-            DiagonalGauge,
-            OrthoWrap,
             ResidualCode,
             SubspaceSplitSum,
             lower_expr_to_descriptor,
@@ -1163,9 +1161,7 @@ class CompiledCodecLinear(torch.nn.Module):
             )
             return
 
-        cur = expr
-        while isinstance(cur, (DiagonalGauge, OrthoWrap)):
-            cur = cur.inner
+        cur = expr.unwrap_transforms().core
 
         if isinstance(cur, ResidualCode):
             self.kind = "residual_lr" if int(cur.rank_r) > 0 else "residual_full"
@@ -9674,7 +9670,7 @@ def compile_compressed_module(
         )
         return ir, None, work_mod
 
-    from .codec_algebra import measure_tensor_moments
+    from .codec_optimizer import measure_tensor_moments
     from .eager_guard import allow_compiler_frontend
 
     with allow_compiler_frontend("compile_compressed_module"):

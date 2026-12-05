@@ -767,42 +767,6 @@ def prune_as5_pareto(
     return hull
 
 
-def query_host_wired_headroom_bytes(
-    resident_weight_bytes: int,
-    *,
-    mesh0_arena_bytes: int = 2 * 1024 * 1024 * 1024,
-    safety_margin_bytes: int = 0,
-) -> int | None:
-    """Query Apple Silicon Metal non-eviction watermark (`iogpu.wired_lwm_mb`) minus resident bytes.
-
-    Empirical measurement on 96 GiB M5 Ultra shows `iogpu.wired_lwm_mb` (86.0 GiB) is the exact
-    physical cliff where macOS Metal begins paging GPU buffers even below `iogpu.wired_limit_mb`.
-    Used by the closed-form codec solver to derive `max_bpe` automatically with zero hand-tuning.
-    """
-    import subprocess
-    import sys
-
-    if sys.platform != "darwin":
-        return None
-    for key, extra_margin in (
-        ("iogpu.wired_lwm_mb", int(safety_margin_bytes)),
-        ("iogpu.wired_limit_mb", int(safety_margin_bytes) + 2 * 1024 * 1024 * 1024),
-    ):
-        try:
-            out = subprocess.check_output(
-                ["sysctl", "-n", key],
-                stderr=subprocess.DEVNULL,
-                timeout=1.0,
-            ).decode().strip()
-            mb = int(out)
-            if mb > 0:
-                limit_bytes = mb * 1024 * 1024
-                return max(0, limit_bytes - int(resident_weight_bytes) - int(mesh0_arena_bytes) - extra_margin)
-        except Exception:
-            continue
-    return None
-
-
 def select_as5_codec(
     domain: DataDomain,
     shape: tuple[int, ...],
@@ -4681,11 +4645,11 @@ class PassLowerCodecExpr:
         from .codec_algebra import (
             BlockSplitSum,
             DiagonalGauge,
-            OrthoWrap,
             ResidualCode,
             SubspaceSplitSum,
             lower_atom_to_storage_codec,
             recover_walsh_row64,
+            unwrap_codec_transforms,
         )
 
         rewrites = 0
@@ -4697,12 +4661,12 @@ class PassLowerCodecExpr:
         def _unwrap_gauge_and_ortho(expr, x_nm: str, node: IRNode, idx: int) -> tuple[Any, str, int, OrthoBasis]:
             walsh_row = int(node.attrs.get("antithetic_depth_idx", 0)) & 63
             basis = RAD_FWHT64_BASIS
-            cur = expr
-            while isinstance(cur, (DiagonalGauge, OrthoWrap)):
-                if isinstance(cur, DiagonalGauge):
-                    if cur.folded_into_norm and x_nm in norm_by_out:
+            unwrapped = unwrap_codec_transforms(expr)
+            for wrapper in unwrapped.outer_to_inner:
+                if isinstance(wrapper, DiagonalGauge):
+                    if wrapper.folded_into_norm and x_nm in norm_by_out:
                         new_nodes[norm_by_out[x_nm]].attrs["diagonal_gauge_folded"] = True
-                    elif not cur.folded_into_norm and node.attrs.get("gauge_scale_buf"):
+                    elif not wrapper.folded_into_norm and node.attrs.get("gauge_scale_buf"):
                         sc_out = f"{x_nm}__dg_{idx}"
                         xv = graph.values.get(x_nm)
                         graph.values[sc_out] = IRValue(
@@ -4724,16 +4688,14 @@ class PassLowerCodecExpr:
                             )
                         )
                         x_nm = sc_out
-                    cur = cur.inner
-                elif isinstance(cur, OrthoWrap):
-                    basis = cur.basis
+                else:
+                    basis = wrapper.basis
                     if basis.kind == OrthoKind.RADEMACHER_FWHT:
                         xor_mask = basis.rad_sign_mask ^ RAD_FWHT64_BASIS.rad_sign_mask
                         d_rec = recover_walsh_row64(xor_mask)
                         if d_rec is not None:
                             walsh_row = d_rec
-                    cur = cur.inner
-            return cur, x_nm, walsh_row, basis
+            return unwrapped.core, x_nm, walsh_row, basis
 
         for idx, node in enumerate(graph.nodes):
             if node.kind == MG_OP_RMS_NORM and node.outputs and node.outputs[0]:

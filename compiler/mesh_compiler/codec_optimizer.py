@@ -69,7 +69,6 @@ from .codec_algebra import (
     lower_expr_to_descriptor,
     make_default_minimal_act_codec,
     make_default_minimal_weight_codec,
-    measure_tensor_moments,
     recover_walsh_row64,
     resolve_target_node,
     walsh_row_mask64,
@@ -1115,6 +1114,48 @@ def fwht64_antithetic_torch(
     return y.reshape(orig_shape)
 
 
+def measure_tensor_moments(weight: Any, *, max_rows: int = 512) -> TensorMoments:
+    """Measure exact raw & FWHT-64 block-64 outlier moments in O(min(N, max_rows) * K)."""
+    w = weight.detach().to(torch.float32)
+    if w.ndim != 2:
+        w = w.reshape(-1, w.shape[-1])
+    n_out, k_in = int(w.shape[0]), int(w.shape[1])
+    if k_in < 64 or (k_in % 64) != 0:
+        return TensorMoments()
+    if n_out > max_rows:
+        stride = max(1, n_out // max_rows)
+        w = w[::stride][:max_rows]
+    w = w.contiguous()
+
+    def _stats_64(t: torch.Tensor) -> tuple[tuple[float, float, float, float], tuple[float, float, float, float]]:
+        b2 = t.reshape(-1, 64).pow(2)
+        rms2 = float(b2.mean().clamp_min(1e-18))
+        top5 = torch.topk(b2, k=5, dim=-1, largest=True, sorted=True).values  # [B, 5]
+        # After stripping top-k outliers (k in 0,1,2,4), the new block max^2 is top5[:, k]
+        p0 = float(top5[:, 0].mean()) / rms2
+        p1 = float(top5[:, 1].mean()) / rms2
+        p2 = float(top5[:, 2].mean()) / rms2
+        p4 = float(top5[:, 4].mean()) / rms2
+        tot_b = b2.sum(dim=-1).clamp_min(1e-18)
+        e1 = float((top5[:, :1].sum(dim=-1) / tot_b).mean())
+        e2 = float((top5[:, :2].sum(dim=-1) / tot_b).mean())
+        e4 = float((top5[:, :4].sum(dim=-1) / tot_b).mean())
+        return (
+            (max(p0, 1.0), max(p1, 1.0), max(p2, 1.0), max(p4, 1.0)),
+            (0.0, min(max(e1, 0.0), 0.95), min(max(e2, 0.0), 0.98), min(max(e4, 0.0), 0.99)),
+        )
+
+    raw_p, raw_e = _stats_64(w)
+    w_rot = fwht64_antithetic_torch(w, depth_idx=0, inverse=False)
+    rot_p, rot_e = _stats_64(w_rot)
+    return TensorMoments(
+        raw_bulk_peak_to_rms2=raw_p,
+        raw_topk_energy_frac=raw_e,
+        rot_bulk_peak_to_rms2=rot_p,
+        rot_topk_energy_frac=rot_e,
+    )
+
+
 def quantize_block64_ldlq(
     weight_rot: torch.Tensor,
     hessian_64: torch.Tensor | None = None,
@@ -1739,9 +1780,7 @@ def pack_codec_expr(
             realized_rounding="ldlq" if used_ldlq else "rtn",
         )
 
-    cur: Any = expr
-    while isinstance(cur, (DiagonalGauge, OrthoWrap)):
-        cur = cur.inner
+    cur: Any = expr.unwrap_transforms().core
 
     if isinstance(cur, BlockSplitSum):
         perm = (
@@ -1880,8 +1919,7 @@ def extract_codec_pack_spec(
             "mmse_gauge": False,
         }
 
-    while isinstance(cur, (DiagonalGauge, OrthoWrap)):
-        cur = cur.inner
+    cur = expr.unwrap_transforms().core
 
     if isinstance(cur, BlockSplitSum):
         s0_desc = lower_expr_to_descriptor(cur.strata[0].codec) if cur.strata else None
@@ -2436,6 +2474,7 @@ __all__ = [
     "dequant_codec_tree",
     "extract_codec_pack_spec",
     "fwht64_antithetic_torch",
+    "measure_tensor_moments",
     "optimize_network_codecs",
     "pack_codec_descriptor",
     "pack_codec_expr",

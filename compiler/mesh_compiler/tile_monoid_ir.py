@@ -2594,13 +2594,7 @@ def _codec_physical_profile(codec: Any, node: NodeArch) -> tuple[float, int, flo
 
 def _extract_mixed_stratum_dims(prog: TileMonoidProgram) -> tuple[int, int, int] | None:
     """Extract ``(K_bf16, K_q, q_bits)`` for a 2-stratum BF16 + INT8/INT4 contract, or ``None``."""
-    from .codec_algebra import AtomKind, BlockSplitSum, CodecAtom, DiagonalGauge, OrthoWrap
-
-    def _unwrap_atom(expr: Any) -> Any:
-        cur = expr
-        while isinstance(cur, (OrthoWrap, DiagonalGauge)):
-            cur = cur.inner
-        return cur
+    from .codec_algebra import AtomKind, BlockSplitSum, CodecAtom
 
     if prog.weight_codec is not None:
         if not isinstance(prog.weight_codec, BlockSplitSum):
@@ -2615,7 +2609,7 @@ def _extract_mixed_stratum_dims(prog: TileMonoidProgram) -> tuple[int, int, int]
         w_q = 0
         q_bits = 8
         for s in strata:
-            leaf = _unwrap_atom(s.codec)
+            leaf = s.codec.unwrap_transforms().core
             if not isinstance(leaf, CodecAtom):
                 return None
             if leaf.kind == AtomKind.BF16:

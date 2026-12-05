@@ -2305,13 +2305,8 @@ class CompiledSM120MeshGraph:
         ) -> None:
             from .contract_ir import EpilogueSpec
             from .hardware_model import RTX_5090_NODE
-            from .sm120_tc_jit import TcEpilogueOp, lower_tc_gemm_to_sm120_cuda
             from .solver_dispatch import solve_and_lower
-            from .tile_monoid_ir import (
-                LoweringISA,
-                lift_contract_to_tile_ir,
-                pass_select_pareto_tile_plans,
-            )
+            from .tile_monoid_ir import LoweringISA, lift_contract_to_tile_ir
 
             a_dom = MixedTensorDomain.uniform(K, TensorAtom.BF16)
             b_dom = MixedTensorDomain.uniform(K, TensorAtom.BF16)
@@ -2334,70 +2329,54 @@ class CompiledSM120MeshGraph:
             if prog_raw is not None and getattr(prog_raw, "kind", "") == "contract":
                 prog = prog_raw
             else:
-                prog = lift_contract_to_tile_ir(ec_lin)
+                out_dom = MixedTensorDomain.uniform(
+                    N, TensorAtom.BF16 if out_bf16 else TensorAtom.FP32
+                )
+                prog = lift_contract_to_tile_ir(ec_lin, out_domain=out_dom)
+            if weight_codec is not None and prog.weight_codec is None:
+                prog = _dc_replace(prog, weight_codec=weight_codec)
 
             slot_a = _ensure_slot(a_nm)
             slot_o = _ensure_slot(out_nm)
             ep_in_map: dict[str, int] = {}
-            ep_ops: list[TcEpilogueOp] = []
             if c_nm is not None:
                 c_val = vals.get(c_nm)
                 is_1d_bias = c_val is not None and len(c_val.shape) == 1 and int(c_val.shape[0]) == N
                 if is_1d_bias:
                     ep_in_map["bias"] = _ensure_slot(c_nm)
-                    ep_ops.append(TcEpilogueOp("bias"))
                 else:
                     ep_in_map["residual"] = _ensure_slot(c_nm)
-                    if beta == 0.0:
-                        ep_ops.append(TcEpilogueOp("residual_add", (("beta", 1.0),)))
 
-            if weight_codec is not None:
-                solved = pass_select_pareto_tile_plans(prog, RTX_5090_NODE)
-                plan = solved.selected_plan
-                bm = int(plan.bm) if (plan is not None and int(plan.bm) in (64, 128)) else 64
-                bn = int(plan.bn) if (plan is not None and int(plan.bn) in (64, 128)) else 64
-                stages = max(2, min(4, int(plan.stages))) if plan is not None else 2
-                src = lower_tc_gemm_to_sm120_cuda(
-                    solved,
-                    bm=bm,
-                    bn=bn,
-                    bk=64,
-                    stages=stages,
-                    epilogue_ops=ep_ops,
-                    out_bf16=out_bf16,
-                    weight_codec=weight_codec,
-                    skip_fwht=bool(nd.attrs.get("skip_fwht", False)),
-                )
-                in_map: dict[str, int] = {"A": slot_a, **ep_in_map}
+            slot_b: int | None = None
+            if weight_codec is None:
+                if b_nm is None:
+                    raise UnsupportedMeshIROpError(f"Node #{idx} C0 linear missing B weight input")
+                slot_b = _ensure_slot(b_nm)
+
+            def _bind_stage1_weights(src: Any) -> tuple[dict[str, int], dict[str, Any]]:
+                in_map: dict[str, int] = {"A": slot_a}
                 scalar_map: dict[str, Any] = {"batch": batch, "M": M, "N": N, "K": K}
-                codec_scalars = dict(nd.attrs.get("codec_scalars") or {})
-                w_buf_idx = 1
-                for pname, pctype in zip(src.param_names, src.param_ctypes):
-                    if pname.startswith("W_"):
-                        if pctype == "ptr":
-                            if w_buf_idx >= len(nd.inputs) or nd.inputs[w_buf_idx] is None:
-                                raise UnsupportedMeshIROpError(
-                                    f"Node #{idx} CodecExpr linear missing input buffer for {pname!r}"
+                if weight_codec is not None:
+                    codec_scalars = dict(nd.attrs.get("codec_scalars") or {})
+                    w_buf_idx = 1
+                    for pname, pctype in zip(src.param_names, src.param_ctypes):
+                        if pname.startswith("W_"):
+                            if pctype == "ptr":
+                                if w_buf_idx >= len(nd.inputs) or nd.inputs[w_buf_idx] is None:
+                                    raise UnsupportedMeshIROpError(
+                                        f"Node #{idx} CodecExpr linear missing input buffer for {pname!r}"
+                                    )
+                                in_map[pname] = _ensure_slot(nd.inputs[w_buf_idx])
+                                w_buf_idx += 1
+                            else:
+                                scalar_map[pname] = int(
+                                    codec_scalars.get(pname, codec_scalars.get(pname[2:], 0))
                                 )
-                            in_map[pname] = _ensure_slot(nd.inputs[w_buf_idx])
-                            w_buf_idx += 1
-                        else:
-                            scalar_map[pname] = int(codec_scalars.get(pname, codec_scalars.get(pname[2:], 0)))
-                grid = ((N + bn - 1) // bn, (M + bm - 1) // bm, batch)
-                _emit_named_cu_func(
-                    src,
-                    grid=grid,
-                    in_slot_by_name=in_map,
-                    out_slot_by_name={"O": slot_o},
-                    scalar_by_name=scalar_map,
-                    shape_dims={"batch": batch, "M": M, "N": N, "K": K},
-                )
-                solver_artifacts.append(src)
-                return
+                else:
+                    assert slot_b is not None
+                    in_map["B"] = slot_b
+                return in_map, scalar_map
 
-            if b_nm is None:
-                raise UnsupportedMeshIROpError(f"Node #{idx} C0 linear missing B weight input")
-            slot_b = _ensure_slot(b_nm)
             art = solve_and_lower(prog, RTX_5090_NODE)
             solver_artifacts.append(art)
             if art.isa is LoweringISA.SM120_TC_JIT_SPLITK:
@@ -2407,12 +2386,13 @@ class CompiledSM120MeshGraph:
                 partial_slot = _alloc_arena_scratch_slot(
                     f"__solver_splitk_partial_{idx}", batch * sk * M * N * 4
                 )
+                s1_in_map, s1_scalar_map = _bind_stage1_weights(s1)
                 _emit_named_cu_func(
                     s1,
                     grid=((N + bn - 1) // bn, (M + bm - 1) // bm, batch * sk),
-                    in_slot_by_name={"A": slot_a, "B": slot_b},
+                    in_slot_by_name=s1_in_map,
                     out_slot_by_name={"Partial": partial_slot},
-                    scalar_by_name={"batch": batch, "M": M, "N": N, "K": K},
+                    scalar_by_name=s1_scalar_map,
                     shape_dims={"batch": batch, "M": M, "N": N, "K": K},
                 )
                 _emit_named_cu_func(
@@ -2427,24 +2407,26 @@ class CompiledSM120MeshGraph:
                 s1 = art.cuda_sources[0]
                 tc1 = dict(s1.tile_config)
                 bm, bn = int(tc1["bm"]), int(tc1["bn"])
+                s1_in_map, s1_scalar_map = _bind_stage1_weights(s1)
                 _emit_named_cu_func(
                     s1,
                     grid=((N + bn - 1) // bn, (M + bm - 1) // bm, batch),
-                    in_slot_by_name={"A": slot_a, "B": slot_b, **ep_in_map},
+                    in_slot_by_name={**s1_in_map, **ep_in_map},
                     out_slot_by_name={"O": slot_o},
-                    scalar_by_name={"batch": batch, "M": M, "N": N, "K": K},
+                    scalar_by_name=s1_scalar_map,
                     shape_dims={"batch": batch, "M": M, "N": N, "K": K},
                 )
             elif art.isa is LoweringISA.SM120_SIMT_JIT:
                 s1 = art.cuda_sources[0]
                 bd = s1.launch_contract.required_block_dim if s1.launch_contract is not None else (16, 16, 1)
                 tx, ty = max(1, int(bd[0])), max(1, int(bd[1]))
+                s1_in_map, s1_scalar_map = _bind_stage1_weights(s1)
                 _emit_named_cu_func(
                     s1,
                     grid=((N + tx - 1) // tx, (M + ty - 1) // ty, batch),
-                    in_slot_by_name={"A": slot_a, "B": slot_b, **ep_in_map},
+                    in_slot_by_name={**s1_in_map, **ep_in_map},
                     out_slot_by_name={"O": slot_o},
-                    scalar_by_name={"batch": batch, "M": M, "N": N, "K": K},
+                    scalar_by_name=s1_scalar_map,
                     shape_dims={"batch": batch, "M": M, "N": N, "K": K},
                 )
             else:

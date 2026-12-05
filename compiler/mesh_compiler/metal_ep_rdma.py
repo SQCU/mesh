@@ -92,6 +92,7 @@ from .numerics_ir import (
     MG_OP_ACT_WIRE_CODEC,
     MG_OP_ALLREDUCE,
     MG_OP_EP_RDMA_DISPATCH,
+    MG_OP_HIER_SOFTMAX_REDUCE,
     MG_WIRE_BF16,
     MG_WIRE_GATHER,
     MG_WIRE_HAD6_PK,
@@ -115,7 +116,6 @@ METAL_EP_DEFAULT_PROFILE_ID = "m5_ultra_metal_msl_v1"
 SUPPORTED_EP_SIZES: tuple[int, ...] = (2, 4)
 
 MG_WIRE_NVFP4_PK = 7
-MG_OP_HIER_SOFTMAX_REDUCE = 98
 CODEC_NVFP4_PK = 11
 
 _NVFP4_E2M1_LUT: tuple[float, ...] = (

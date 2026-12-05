@@ -1486,8 +1486,33 @@ def check_multi_isa_solver_dispatch_oracle() -> OracleSuiteResult:
     )
 
 
+def check_architecture_lint_oracle(*, repo_root: Path | None = None) -> OracleSuiteResult:
+    """Suite 8: Hard-zero architectural invariants & monotonic ratchet regression gates."""
+    t0 = time.perf_counter()
+    from .architecture_lint import run_architecture_lint
+
+    rep = run_architecture_lint(repo_root=repo_root, strict_ratchets=False)
+    if not rep.ok:
+        failed_msgs = "; ".join(
+            f"{r.rule}({len(r.violations)} viols: {r.violations[0].path}:{r.violations[0].lineno} {r.violations[0].message})"
+            for r in rep.failed_rules
+            if r.violations
+        )
+        raise AssertionError(f"Architecture lint failed: {failed_msgs}")
+    total_checked = sum(r.checked for r in rep.rules)
+    hz = sum(1 for r in rep.rules if r.tier == "hard_zero")
+    rt = sum(1 for r in rep.rules if r.tier == "ratchet")
+    return OracleSuiteResult(
+        name="8_architecture_lint",
+        ok=True,
+        checks=len(rep.rules),
+        elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+        detail=f"{len(rep.rules)}/{len(rep.rules)} rules passed ({hz} hard-zero, {rt} ratchets, {total_checked} files/items scanned)",
+    )
+
+
 def run_ir_oracle(*, repo_root: Path | None = None) -> OracleReport:
-    """Execute all 7 pre-silicon IR & equational law oracle suites."""
+    """Execute all 8 pre-silicon IR, equational law & architecture lint oracle suites."""
     t0 = time.perf_counter()
     results = (
         check_abi_oracle(repo_root=repo_root),
@@ -1497,6 +1522,7 @@ def run_ir_oracle(*, repo_root: Path | None = None) -> OracleReport:
         check_layout_morphism_oracle(),
         check_vreg_and_zero_numpy_oracle(repo_root=repo_root),
         check_multi_isa_solver_dispatch_oracle(),
+        check_architecture_lint_oracle(repo_root=repo_root),
     )
     total_ms = (time.perf_counter() - t0) * 1000.0
     return OracleReport(
@@ -1537,9 +1563,11 @@ __all__ = [
     "OracleSuiteResult",
     "check_abi_oracle",
     "check_adjoint_and_vjp_oracle",
+    "check_architecture_lint_oracle",
     "check_egraph_rewrite_soundness_oracle",
     "check_ir_interpreters_oracle",
     "check_layout_morphism_oracle",
+    "check_multi_isa_solver_dispatch_oracle",
     "check_vreg_and_zero_numpy_oracle",
     "eval_codec_micro_ir",
     "eval_tile_monoid_ir",

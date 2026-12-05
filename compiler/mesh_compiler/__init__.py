@@ -8,6 +8,9 @@ from .adaptive_k import (
     AdaptiveKState,
     MoEBandwidthModel,
 )
+from .air_target import (
+    query_host_wired_headroom_bytes,
+)
 from .codec_algebra import (
     ATOM_FP4_E2M1,
     ATOM_FP8_E4M3,
@@ -188,7 +191,6 @@ from .numerics_ir import (
     PassRewriteRecurrentCarry,
     PassTileAlgebraify,
     PassTypeRecurrentCodecs,
-    query_host_wired_headroom_bytes,
     resolve_exec_codomain,
     resolve_exec_codomain_checked,
     run_numerics_ir_pipeline,

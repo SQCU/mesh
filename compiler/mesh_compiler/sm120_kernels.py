@@ -3,7 +3,7 @@
 """Direct SM120 (sm_120a) literal-SASS kernel generators for stereotypical LLM bottlenecks.
 
 Each builder emits a standalone SM120 ELF64 cubin purely from Python via
-``SasserProgram`` (zero ``ptxas`` / zero ``nvcc`` / zero PyTorch Inductor):
+``VRegProgram`` (zero ``ptxas`` / zero ``nvcc`` / zero PyTorch Inductor):
   1. ``build_fused_add_rmsnorm_bf16_cubin``: fused residual add + RMSNorm (BF16).
   2. ``build_skinny_gemv_bf16_cubin(m_unroll)``: warp-parallel M=1..4 BF16 GEMV
      with FP32 accumulation and M-way weight-load reuse.
@@ -15,71 +15,15 @@ from __future__ import annotations
 
 from functools import lru_cache
 
-from .sm120_assembler import AssembledCubin, KernelParam, SasserProgram
-from .sm120_vreg_ir import compose_vreg_row_pipeline
-from .sm120_isa import (
-    RZ,
-    SM120_DESC_CBANK_OFFSET,
-    SM120_RESERVED_SMEM_BYTES,
-    CmpOp,
-    MemWidth,
-    SpecialReg,
-    insn_bar_sync,
-    insn_bra,
-    insn_bssy,
-    insn_bsync,
-    insn_exit,
-    insn_f2fp_bf16_pack,
-    insn_fadd,
-    insn_ffma,
-    insn_fmul_imm,
-    insn_fsetp_geu_abs_imm,
-    insn_iadd64_imm,
-    insn_iadd_imm,
-    insn_imad_imm,
-    insn_imad_wide_u32_imm,
-    insn_imad_wide_u32_reg,
-    insn_isetp_u32_imm,
-    insn_isetp_u32_reg,
-    insn_ldc,
-    insn_ldcu,
-    insn_ldg_e,
-    insn_lds_ur,
-    insn_lea_ur,
-    insn_lop3_and_imm,
-    insn_mov_imm,
-    insn_mov_reg,
-    insn_mufu_rsq,
-    insn_prmt_imm,
-    insn_s2r,
-    insn_s2ur,
-    insn_shf_r_u32,
-    insn_shfl_bfly,
-    insn_stg_e,
-    insn_sts_reg,
-    insn_ulea,
-    insn_umov_imm,
+from .sm120_assembler import AssembledCubin, KernelParam
+from .sm120_isa import CmpOp, MemWidth, SpecialReg
+from .sm120_vreg_ir import (
+    VRZ,
+    VRegProgram,
+    compose_vreg_row_pipeline,
+    stage_unpack_bf16x8_f32,
+    stage_warp_reduce_sum,
 )
-
-# IEEE-754 bit patterns used for subnormal-safe MUFU.RSQ
-_F32_MIN_NORMAL_BITS = 0x00800000  # 1.17549435e-38f
-_F32_SCALE_UP_BITS = 0x4B800000  # 2^24 = 16777216.0f
-_F32_SCALE_SQRT_BITS = 0x45800000  # 2^12 = 4096.0f
-
-
-def _emit_warp_reduce_sum(prog: SasserProgram, r_acc: int, r_tmp: int) -> None:
-    """In-warp butterfly sum reduction across all 32 lanes (all lanes receive total)."""
-    for delta in (16, 8, 4, 2, 1):
-        prog.emit(insn_shfl_bfly(r_tmp, r_acc, delta))
-        prog.emit(insn_fadd(r_acc, r_acc, r_tmp))
-
-
-def _emit_safe_rsqrt(prog: SasserProgram, r_dst: int, r_val: int, p_norm: int) -> None:
-    """Subnormal-safe reciprocal square root matching ptxas rsqrt.approx.f32."""
-    prog.emit(insn_fsetp_geu_abs_imm(p_norm, r_val, _F32_MIN_NORMAL_BITS))
-    prog.emit(insn_fmul_imm(r_val, r_val, _F32_SCALE_UP_BITS, pred=p_norm, neg=True))
-    prog.emit(insn_mufu_rsq(r_dst, r_val))
-    prog.emit(insn_fmul_imm(r_dst, r_dst, _F32_SCALE_SQRT_BITS, pred=p_norm, neg=True))
 
 
 @lru_cache(maxsize=4)
@@ -105,7 +49,7 @@ def build_fused_add_rmsnorm_bf16_cubin() -> AssembledCubin:
 
 @lru_cache(maxsize=8)
 def build_skinny_gemv_bf16_cubin(m_unroll: int = 1) -> AssembledCubin:
-    """Kernel 2: Warp-parallel M=1..4 BF16 GEMV with FP32 accumulation & weight reuse.
+    """Kernel 2 (VRegIR): Warp-parallel M=1..4 BF16 GEMV with FP32 accumulation & weight reuse.
 
     Computes Y[M, N] = X[M, K] @ W[N, K]^T for M == m_unroll in {1, 2, 3, 4}.
     Grid: (ceil(N / 4), 1, 1), Block: (128, 1, 1) (4 warps, 1 output column/warp).
@@ -114,7 +58,7 @@ def build_skinny_gemv_bf16_cubin(m_unroll: int = 1) -> AssembledCubin:
     if m_unroll not in (1, 2, 3, 4):
         raise ValueError(f"m_unroll must be 1..4, got {m_unroll}")
 
-    prog = SasserProgram(
+    prog = VRegProgram(
         name=f"sass_skinny_gemv_bf16_m{m_unroll}",
         params=[
             KernelParam("p_x", "u64"),
@@ -128,98 +72,99 @@ def build_skinny_gemv_bf16_cubin(m_unroll: int = 1) -> AssembledCubin:
         required_block_dim=(128, 1, 1),
     )
 
-    prog.emit(insn_ldcu(6, SM120_DESC_CBANK_OFFSET, width=MemWidth.B64))
-    prog.emit(insn_s2r(0, SpecialReg.TID_X))  # R0 = tid
-    prog.emit(insn_s2r(1, SpecialReg.CTAID_X))  # R1 = ctaid.x
-    prog.emit(insn_shf_r_u32(2, 0, 5))  # R2 = warp_id (0..3)
-    prog.emit(insn_lop3_and_imm(3, 0, 0x1F))  # R3 = lane_id (0..31)
-    prog.emit(insn_imad_imm(4, 1, 4, 2))  # R4 = n_idx = ctaid.x * 4 + warp_id
+    u_desc = prog.ensure_global_desc()
+    v_tid = prog.s2r(prog.new_vreg("tid"), SpecialReg.TID_X)
+    v_ctaid = prog.s2r(prog.new_vreg("ctaid"), SpecialReg.CTAID_X)
+    v_warp = prog.shf_r_u32(prog.new_vreg("warp_id"), v_tid, 5)
+    v_lane = prog.lop3_and_imm(prog.new_vreg("lane_id"), v_tid, 0x1F)
+    v_n_idx = prog.imad_imm(prog.new_vreg("n_idx"), v_ctaid, 4, v_warp)
 
-    prog.emit(insn_ldc(5, prog.cbank_off("n_out")))  # R5 = N
-    prog.emit(insn_ldc(6, prog.cbank_off("k_vecs")))  # R6 = K // 8
-    prog.emit(insn_ldc(7, prog.cbank_off("k_bytes")))  # R7 = K * 2
+    v_n_out = prog.new_vreg("n_out")
+    prog.ldc(v_n_out, prog.cbank_off("n_out"))
+    v_k_vecs = prog.new_vreg("k_vecs")
+    prog.ldc(v_k_vecs, prog.cbank_off("k_vecs"))
+    v_k_bytes = prog.new_vreg("k_bytes")
+    prog.ldc(v_k_bytes, prog.cbank_off("k_bytes"))
 
     # Warp-uniform OOB exit for N % 4 != 0
-    prog.emit(insn_isetp_u32_reg(0, CmpOp.GE, 4, 5))
-    prog.emit(insn_exit(pred=0))
+    p_oob = prog.isetp_u32_reg(prog.new_pred("p_oob"), CmpOp.GE, v_n_idx, v_n_out)
+    prog.exit(pred=p_oob)
 
-    # W cursor: R8:R9 = p_w + n_idx * K_bytes + lane_id * 16
-    prog.emit(insn_ldc(8, prog.cbank_off("p_w"), width=MemWidth.B64))
-    prog.emit(insn_imad_wide_u32_reg(8, 4, 7, 8))
-    prog.emit(insn_imad_wide_u32_imm(8, 3, 16, 8))
+    # W cursor: p_w + n_idx * K_bytes + lane_id * 16
+    v_w_ptr = prog.new_bundle(2, align=2, name="w_ptr")
+    prog.ldc(v_w_ptr, prog.cbank_off("p_w"), width=MemWidth.B64)
+    prog.imad_wide_u32_reg(v_w_ptr, v_n_idx, v_k_bytes, v_w_ptr)
+    prog.imad_wide_u32_imm(v_w_ptr, v_lane, 16, v_w_ptr)
 
-    # X cursors per token m=0..m_unroll-1 (even-aligned pairs!)
-    x_ptrs = (10, 12, 14, 32)
-    prog.emit(insn_ldc(x_ptrs[0], prog.cbank_off("p_x"), width=MemWidth.B64))
-    prog.emit(insn_imad_wide_u32_imm(x_ptrs[0], 3, 16, x_ptrs[0]))
+    # X cursors per token m=0..m_unroll-1 (even-aligned 64-bit pointer pairs)
+    v_x_ptrs = [prog.new_bundle(2, align=2, name=f"x_ptr_{m}") for m in range(m_unroll)]
+    prog.ldc(v_x_ptrs[0], prog.cbank_off("p_x"), width=MemWidth.B64)
+    prog.imad_wide_u32_imm(v_x_ptrs[0], v_lane, 16, v_x_ptrs[0])
     for m in range(1, m_unroll):
-        # x_ptr[m] = x_ptr[m - 1] + 1 * K_bytes
-        prog.emit(insn_imad_wide_u32_imm(x_ptrs[m], 7, 1, x_ptrs[m - 1]))
+        prog.imad_wide_u32_imm(v_x_ptrs[m], v_k_bytes, 1, v_x_ptrs[m - 1])
 
-    # Loop counter & FP32 accumulators R25..R28
-    prog.emit(insn_mov_reg(24, 3))  # R24 = k_vec = lane_id
-    accs = (25, 26, 27, 28)
-    for m in range(m_unroll):
-        prog.emit(insn_mov_imm(accs[m], 0))
+    # Loop counter & FP32 accumulators
+    v_k_vec = prog.mov_reg(prog.new_vreg("k_vec"), v_lane)
+    v_accs = [prog.mov_imm(prog.new_vreg(f"acc_{m}"), 0) for m in range(m_unroll)]
 
     # Reconverge warp lanes after K-loop for non-256-multiple K (e.g., K=120)
-    prog.emit(insn_bssy("gemv_reconv"))
-    # Tail lanes (lane_id >= K_vecs) skip K-loop with acc=0 and join warp reduction
-    prog.emit(insn_isetp_u32_reg(0, CmpOp.GE, 24, 6))
-    prog.emit(insn_bra("gemv_reduce", pred=0))
+    prog.bssy("gemv_reconv")
+    p_loop = prog.new_pred("p_loop")
+    prog.isetp_u32_reg(p_loop, CmpOp.GE, v_k_vec, v_k_vecs)
+    prog.bra("gemv_reduce", pred=p_loop)
 
     prog.label("gemv_loop")
-    # Load 8 BF16 weights ONCE and unpack to FP32 in R36..R43 for M-way reuse!
-    prog.emit(insn_ldg_e(16, 8, 6, width=MemWidth.B128))  # R16..R19 = W[8]
-    for k in range(4):
-        prog.emit(insn_prmt_imm(36 + 2 * k, 16 + k, 0x1044, RZ))
-        prog.emit(insn_prmt_imm(36 + 2 * k + 1, 16 + k, 0x3244, RZ))
+    # Load 8 BF16 weights ONCE and unpack to FP32 for M-way reuse
+    v_w_vec = prog.new_bundle(4, align=4, name="w_vec")
+    prog.ldg_e(v_w_vec, v_w_ptr, u_desc, width=MemWidth.B128)
+    v_w_f32 = stage_unpack_bf16x8_f32(prog, v_w_vec)
 
     for m in range(m_unroll):
-        prog.emit(insn_ldg_e(20, x_ptrs[m], 6, width=MemWidth.B128))  # R20..R23 = X[m, 8]
+        v_x_vec = prog.new_bundle(4, align=4, name=f"x_vec_{m}")
+        prog.ldg_e(v_x_vec, v_x_ptrs[m], u_desc, width=MemWidth.B128)
         for k in range(4):
-            prog.emit(insn_prmt_imm(29, 20 + k, 0x1044, RZ))
-            prog.emit(insn_prmt_imm(30, 20 + k, 0x3244, RZ))
-            prog.emit(insn_ffma(accs[m], 29, 36 + 2 * k, accs[m]))
-            prog.emit(insn_ffma(accs[m], 30, 36 + 2 * k + 1, accs[m]))
-        prog.emit(insn_iadd64_imm(x_ptrs[m], x_ptrs[m], 512))  # 32 * 16 bytes
+            v_x_lo = prog.prmt_imm(prog.new_vreg(f"x_lo_{m}_{k}"), v_x_vec[k], 0x1044, VRZ)
+            v_x_hi = prog.prmt_imm(prog.new_vreg(f"x_hi_{m}_{k}"), v_x_vec[k], 0x3244, VRZ)
+            prog.ffma(v_accs[m], v_x_lo, v_w_f32[2 * k], v_accs[m])
+            prog.ffma(v_accs[m], v_x_hi, v_w_f32[2 * k + 1], v_accs[m])
+        prog.iadd64_imm(v_x_ptrs[m], v_x_ptrs[m], 512)  # 32 * 16 bytes
 
-    prog.emit(insn_iadd64_imm(8, 8, 512))
-    prog.emit(insn_iadd_imm(24, 24, 32))
-    prog.emit(insn_isetp_u32_reg(0, CmpOp.LT, 24, 6))
-    prog.emit(insn_bra("gemv_loop", pred=0))
+    prog.iadd64_imm(v_w_ptr, v_w_ptr, 512)
+    prog.iadd_imm(v_k_vec, v_k_vec, 32)
+    prog.isetp_u32_reg(p_loop, CmpOp.LT, v_k_vec, v_k_vecs)
+    prog.bra("gemv_loop", pred=p_loop)
 
     prog.label("gemv_reduce")
-    prog.emit(insn_bsync())
+    prog.bsync()
     prog.label("gemv_reconv")
-    for m in range(m_unroll):
-        _emit_warp_reduce_sum(prog, accs[m], 29)
+    v_sums = [stage_warp_reduce_sum(prog, v_accs[m]) for m in range(m_unroll)]
 
     # Only lane 0 stores Y[m, n_idx]
-    prog.emit(insn_isetp_u32_imm(1, CmpOp.NE, 3, 0))
-    prog.emit(insn_exit(pred=1))
+    p_not_lane0 = prog.isetp_u32_imm(prog.new_pred("p_not_lane0"), CmpOp.NE, v_lane, 0)
+    prog.exit(pred=p_not_lane0)
 
-    prog.emit(insn_ldc(10, prog.cbank_off("p_y"), width=MemWidth.B64))
-    prog.emit(insn_imad_wide_u32_imm(10, 4, 2, 10))  # &Y[0, n_idx]
+    v_y_ptr = prog.new_bundle(2, align=2, name="y_ptr")
+    prog.ldc(v_y_ptr, prog.cbank_off("p_y"), width=MemWidth.B64)
+    prog.imad_wide_u32_imm(v_y_ptr, v_n_idx, 2, v_y_ptr)  # &Y[0, n_idx]
     for m in range(m_unroll):
-        prog.emit(insn_f2fp_bf16_pack(29, RZ, accs[m]))  # low16 = bf16(acc[m])
-        prog.emit(insn_stg_e(10, 29, 6, width=MemWidth.U16))
+        v_bf16 = prog.f2fp_bf16_pack(prog.new_vreg(f"y_bf16_{m}"), VRZ, v_sums[m])
+        prog.stg_e(v_y_ptr, v_bf16, u_desc, width=MemWidth.U16)
         if m + 1 < m_unroll:
-            prog.emit(insn_imad_wide_u32_imm(10, 5, 2, 10))  # += N * 2 bytes
+            prog.imad_wide_u32_imm(v_y_ptr, v_n_out, 2, v_y_ptr)  # += N * 2 bytes
 
-    prog.emit(insn_exit())
+    prog.exit()
     return prog.assemble()
 
 
 @lru_cache(maxsize=4)
 def build_skinny_gemv_bf16_m1_coop_cubin() -> AssembledCubin:
-    """Kernel 2b: 4-warp cooperative K-split M=1 BF16 GEMV for small-N projections (e.g. routers).
+    """Kernel 2b (VRegIR): 4-warp cooperative K-split M=1 BF16 GEMV for small-N projections.
 
     Computes Y[1, N] = X[1, K] @ W[N, K]^T with 1 CTA (4 warps = 128 threads) per
     output row, achieving 4x higher SM occupancy and 4x shorter K-loop on N <= 512.
     Grid: (N, 1, 1), Block: (128, 1, 1).
     """
-    prog = SasserProgram(
+    prog = VRegProgram(
         name="sass_skinny_gemv_bf16_m1_coop",
         params=[
             KernelParam("p_x", "u64"),
@@ -232,74 +177,81 @@ def build_skinny_gemv_bf16_m1_coop_cubin() -> AssembledCubin:
         required_block_dim=(128, 1, 1),
     )
 
-    prog.emit(insn_ldcu(6, SM120_DESC_CBANK_OFFSET, width=MemWidth.B64))
-    prog.emit(insn_s2r(0, SpecialReg.TID_X))  # R0 = tid (0..127)
-    prog.emit(insn_s2r(1, SpecialReg.CTAID_X))  # R1 = n_idx (0..N-1)
-    prog.emit(insn_ldc(2, prog.cbank_off("k_vecs")))  # R2 = K // 8
-    prog.emit(insn_ldc(3, prog.cbank_off("k_bytes")))  # R3 = K * 2
+    u_desc = prog.ensure_global_desc()
+    v_tid = prog.s2r(prog.new_vreg("tid"), SpecialReg.TID_X)
+    v_n_idx = prog.s2r(prog.new_vreg("n_idx"), SpecialReg.CTAID_X)
+    v_k_vecs = prog.new_vreg("k_vecs")
+    prog.ldc(v_k_vecs, prog.cbank_off("k_vecs"))
+    v_k_bytes = prog.new_vreg("k_bytes")
+    prog.ldc(v_k_bytes, prog.cbank_off("k_bytes"))
 
-    # W cursor: R4:R5 = p_w + n_idx * k_bytes + tid * 16
-    prog.emit(insn_ldc(4, prog.cbank_off("p_w"), width=MemWidth.B64))
-    prog.emit(insn_imad_wide_u32_reg(4, 1, 3, 4))
-    prog.emit(insn_imad_wide_u32_imm(4, 0, 16, 4))
+    # W cursor: p_w + n_idx * k_bytes + tid * 16
+    v_w_ptr = prog.new_bundle(2, align=2, name="w_ptr")
+    prog.ldc(v_w_ptr, prog.cbank_off("p_w"), width=MemWidth.B64)
+    prog.imad_wide_u32_reg(v_w_ptr, v_n_idx, v_k_bytes, v_w_ptr)
+    prog.imad_wide_u32_imm(v_w_ptr, v_tid, 16, v_w_ptr)
 
-    # X cursor: R6:R7 = p_x + tid * 16
-    prog.emit(insn_ldc(6, prog.cbank_off("p_x"), width=MemWidth.B64))
-    prog.emit(insn_imad_wide_u32_imm(6, 0, 16, 6))
+    # X cursor: p_x + tid * 16
+    v_x_ptr = prog.new_bundle(2, align=2, name="x_ptr")
+    prog.ldc(v_x_ptr, prog.cbank_off("p_x"), width=MemWidth.B64)
+    prog.imad_wide_u32_imm(v_x_ptr, v_tid, 16, v_x_ptr)
 
-    prog.emit(insn_mov_reg(24, 0))  # R24 = k_vec = tid
-    prog.emit(insn_mov_imm(25, 0))  # R25 = acc (0.0f)
+    v_k_vec = prog.mov_reg(prog.new_vreg("k_vec"), v_tid)
+    v_acc = prog.mov_imm(prog.new_vreg("acc"), 0)
 
-    prog.emit(insn_bssy("coop_reconv"))
-    prog.emit(insn_isetp_u32_reg(0, CmpOp.GE, 24, 2))
-    prog.emit(insn_bra("coop_reduce", pred=0))
+    prog.bssy("coop_reconv")
+    p_loop = prog.new_pred("p_loop")
+    prog.isetp_u32_reg(p_loop, CmpOp.GE, v_k_vec, v_k_vecs)
+    prog.bra("coop_reduce", pred=p_loop)
 
     prog.label("coop_loop")
-    prog.emit(insn_ldg_e(16, 4, 6, width=MemWidth.B128))  # R16..R19 = W[8]
-    prog.emit(insn_ldg_e(20, 6, 6, width=MemWidth.B128))  # R20..R23 = X[8]
+    v_w_vec = prog.new_bundle(4, align=4, name="w_vec")
+    v_x_vec = prog.new_bundle(4, align=4, name="x_vec")
+    prog.ldg_e(v_w_vec, v_w_ptr, u_desc, width=MemWidth.B128)
+    prog.ldg_e(v_x_vec, v_x_ptr, u_desc, width=MemWidth.B128)
     for k in range(4):
-        prog.emit(insn_prmt_imm(26, 16 + k, 0x1044, RZ))
-        prog.emit(insn_prmt_imm(27, 16 + k, 0x3244, RZ))
-        prog.emit(insn_prmt_imm(28, 20 + k, 0x1044, RZ))
-        prog.emit(insn_prmt_imm(29, 20 + k, 0x3244, RZ))
-        prog.emit(insn_ffma(25, 28, 26, 25))
-        prog.emit(insn_ffma(25, 29, 27, 25))
+        v_w_lo = prog.prmt_imm(prog.new_vreg(f"w_lo_{k}"), v_w_vec[k], 0x1044, VRZ)
+        v_w_hi = prog.prmt_imm(prog.new_vreg(f"w_hi_{k}"), v_w_vec[k], 0x3244, VRZ)
+        v_x_lo = prog.prmt_imm(prog.new_vreg(f"x_lo_{k}"), v_x_vec[k], 0x1044, VRZ)
+        v_x_hi = prog.prmt_imm(prog.new_vreg(f"x_hi_{k}"), v_x_vec[k], 0x3244, VRZ)
+        prog.ffma(v_acc, v_x_lo, v_w_lo, v_acc)
+        prog.ffma(v_acc, v_x_hi, v_w_hi, v_acc)
 
-    prog.emit(insn_iadd64_imm(4, 4, 2048))  # 128 * 16 bytes
-    prog.emit(insn_iadd64_imm(6, 6, 2048))
-    prog.emit(insn_iadd_imm(24, 24, 128))
-    prog.emit(insn_isetp_u32_reg(0, CmpOp.LT, 24, 2))
-    prog.emit(insn_bra("coop_loop", pred=0))
+    prog.iadd64_imm(v_w_ptr, v_w_ptr, 2048)  # 128 * 16 bytes
+    prog.iadd64_imm(v_x_ptr, v_x_ptr, 2048)
+    prog.iadd_imm(v_k_vec, v_k_vec, 128)
+    prog.isetp_u32_reg(p_loop, CmpOp.LT, v_k_vec, v_k_vecs)
+    prog.bra("coop_loop", pred=p_loop)
 
     prog.label("coop_reduce")
-    prog.emit(insn_bsync())
+    prog.bsync()
     prog.label("coop_reconv")
-    _emit_warp_reduce_sum(prog, 25, 29)
+    v_wsum = stage_warp_reduce_sum(prog, v_acc)
 
-    prog.emit(insn_shf_r_u32(30, 0, 5))  # R30 = warp_id (0..3)
-    prog.emit(insn_lop3_and_imm(31, 0, 0x1F))  # R31 = lane_id
-    prog.emit(insn_isetp_u32_imm(2, CmpOp.EQ, 31, 0))  # P2 = (lane_id == 0)
+    v_warp = prog.shf_r_u32(prog.new_vreg("warp_id"), v_tid, 5)
+    v_lane = prog.lop3_and_imm(prog.new_vreg("lane_id"), v_tid, 0x1F)
+    p_lane0 = prog.isetp_u32_imm(prog.new_pred("p_lane0"), CmpOp.EQ, v_lane, 0)
 
-    prog.emit(insn_s2ur(5, SpecialReg.CGA_CTA_ID))
-    prog.emit(insn_umov_imm(4, SM120_RESERVED_SMEM_BYTES))
-    prog.emit(insn_ulea(4, 5, 4, 0x18))  # UR4 = smem base
-    prog.emit(insn_lea_ur(31, 30, 4, 2))  # R31 = UR4 + warp_id * 4
-    prog.emit(insn_sts_reg(31, 25, pred=2))
-    prog.emit(insn_bar_sync(0))
+    u_smem_base = prog.ensure_smem_base()
+    v_smem_addr = prog.lea_ur(prog.new_vreg("smem_addr"), v_warp, u_smem_base, 2)
+    prog.sts_reg(v_smem_addr, v_wsum, pred=p_lane0)
+    prog.bar_sync(0)
 
-    prog.emit(insn_isetp_u32_imm(1, CmpOp.NE, 0, 0))  # P1 = (tid != 0)
-    prog.emit(insn_exit(pred=1))
+    p_not_tid0 = prog.isetp_u32_imm(prog.new_pred("p_not_tid0"), CmpOp.NE, v_tid, 0)
+    prog.exit(pred=p_not_tid0)
 
-    prog.emit(insn_lds_ur(16, 4, width=MemWidth.B128))
-    prog.emit(insn_fadd(16, 16, 17))
-    prog.emit(insn_fadd(18, 18, 19))
-    prog.emit(insn_fadd(25, 16, 18))
+    v_partials = prog.new_bundle(4, align=4, name="warp_partials")
+    prog.lds_ur(v_partials, u_smem_base, width=MemWidth.B128)
+    v_s01 = prog.fadd(prog.new_vreg("s01"), v_partials[0], v_partials[1])
+    v_s23 = prog.fadd(prog.new_vreg("s23"), v_partials[2], v_partials[3])
+    v_tot = prog.fadd(prog.new_vreg("total"), v_s01, v_s23)
 
-    prog.emit(insn_ldc(10, prog.cbank_off("p_y"), width=MemWidth.B64))
-    prog.emit(insn_imad_wide_u32_imm(10, 1, 2, 10))  # &Y[0, n_idx]
-    prog.emit(insn_f2fp_bf16_pack(29, RZ, 25))
-    prog.emit(insn_stg_e(10, 29, 6, width=MemWidth.U16))
-    prog.emit(insn_exit())
+    v_y_ptr = prog.new_bundle(2, align=2, name="y_ptr")
+    prog.ldc(v_y_ptr, prog.cbank_off("p_y"), width=MemWidth.B64)
+    prog.imad_wide_u32_imm(v_y_ptr, v_n_idx, 2, v_y_ptr)  # &Y[0, n_idx]
+    v_bf16 = prog.f2fp_bf16_pack(prog.new_vreg("y_bf16"), VRZ, v_tot)
+    prog.stg_e(v_y_ptr, v_bf16, u_desc, width=MemWidth.U16)
+    prog.exit()
     return prog.assemble()
 
 

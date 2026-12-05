@@ -207,8 +207,8 @@ class MixedTensorDomain:
     def from_codec_expr(cls, expr: Any, k_total: int) -> "MixedTensorDomain":
         """Project any ``CodecExpr`` losslessly into ``MixedTensorDomain`` (zero silent BF16 fallback)."""
         from .codec_algebra import (
-            AtomKind, BlockSplitSum, CodecAtom, DiagonalGauge, OrthoWrap,
-            SparseOutlierSplit, StreamLutCode, WireCodecExpr,
+            AtomKind, BlockSplitSum, CodecAtom, SparseOutlierSplit,
+            StreamLutCode, WireCodecExpr, unwrap_codec_transforms,
         )
 
         kind_map = {
@@ -226,14 +226,12 @@ class MixedTensorDomain:
             basis = "id"
             cur = e
             while True:
-                if isinstance(cur, DiagonalGauge):
-                    cur = cur.inner
-                elif isinstance(cur, WireCodecExpr):
+                unwrapped = unwrap_codec_transforms(cur)
+                if any(b.is_hadamard for b in unwrapped.ortho_bases):
+                    basis = "fwht64"
+                cur = unwrapped.core
+                if isinstance(cur, WireCodecExpr):
                     cur = cur.payload
-                elif isinstance(cur, OrthoWrap):
-                    if cur.basis.is_hadamard:
-                        basis = "fwht64"
-                    cur = cur.inner
                 elif isinstance(cur, SparseOutlierSplit):
                     cur = cur.bulk
                 else:

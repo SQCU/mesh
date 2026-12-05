@@ -163,10 +163,13 @@ class AtomKind(str, Enum):
 
 
 class _MicroIRMixin:
-    """Thin delegation mixin exposing ``.to_micro_ir(...)`` on every ``CodecExpr``."""
+    """Thin delegation mixin exposing ``.to_micro_ir(...)`` and ``.unwrap_transforms()`` on every ``CodecExpr``."""
 
     def to_micro_ir(self, *, direction: str = "decode", skip_fwht: bool = False) -> Any:
         return lower_to_micro_ir(self, direction=direction, skip_fwht=skip_fwht)  # type: ignore[arg-type]
+
+    def unwrap_transforms(self) -> UnwrappedCodecExpr:
+        return unwrap_codec_transforms(self)  # type: ignore[arg-type]
 
 
 @dataclass(frozen=True)
@@ -706,6 +709,41 @@ CodecExpr = (
     | KVCacheCodec
     | WireCodecExpr
 )
+
+
+@dataclass(frozen=True)
+class UnwrappedCodecExpr:
+    """Canonical decomposition of outer ``DiagonalGauge`` and ``OrthoWrap`` transforms."""
+
+    core: CodecExpr
+    gauges: tuple[DiagonalGauge, ...]
+    ortho_bases: tuple[OrthoBasis, ...]
+    ortho_wraps: tuple[OrthoWrap, ...]
+    outer_to_inner: tuple[DiagonalGauge | OrthoWrap, ...]
+
+
+def unwrap_codec_transforms(expr: CodecExpr) -> UnwrappedCodecExpr:
+    """Peel all outer ``DiagonalGauge`` and ``OrthoWrap`` wrappers in outer-to-inner order."""
+    gauges: list[DiagonalGauge] = []
+    ortho_bases: list[OrthoBasis] = []
+    ortho_wraps: list[OrthoWrap] = []
+    outer_to_inner: list[DiagonalGauge | OrthoWrap] = []
+    cur: CodecExpr = expr
+    while isinstance(cur, (DiagonalGauge, OrthoWrap)):
+        outer_to_inner.append(cur)
+        if isinstance(cur, DiagonalGauge):
+            gauges.append(cur)
+        else:
+            ortho_wraps.append(cur)
+            ortho_bases.append(cur.basis)
+        cur = cur.inner
+    return UnwrappedCodecExpr(
+        core=cur,
+        gauges=tuple(gauges),
+        ortho_bases=tuple(ortho_bases),
+        ortho_wraps=tuple(ortho_wraps),
+        outer_to_inner=tuple(outer_to_inner),
+    )
 
 
 @dataclass(frozen=True)
@@ -1572,53 +1610,6 @@ class TensorMoments:
         if k == 3:
             return 0.5 * (peaks[2] + peaks[3]), 0.5 * (efracs[2] + efracs[3])
         return peaks[3], efracs[3]
-
-
-def measure_tensor_moments(weight: Any, *, max_rows: int = 512) -> TensorMoments:
-    """Measure exact raw & FWHT-64 block-64 outlier moments in O(min(N, max_rows) * K)."""
-    import torch
-
-    w = weight.detach().to(torch.float32)
-    if w.ndim != 2:
-        w = w.reshape(-1, w.shape[-1])
-    n_out, k_in = int(w.shape[0]), int(w.shape[1])
-    if k_in < 64 or (k_in % 64) != 0:
-        return TensorMoments()
-    if n_out > max_rows:
-        stride = max(1, n_out // max_rows)
-        w = w[::stride][:max_rows]
-    w = w.contiguous()
-
-    def _stats_64(t: torch.Tensor) -> tuple[tuple[float, float, float, float], tuple[float, float, float, float]]:
-        b2 = t.reshape(-1, 64).pow(2)
-        rms2 = float(b2.mean().clamp_min(1e-18))
-        top5 = torch.topk(b2, k=5, dim=-1, largest=True, sorted=True).values  # [B, 5]
-        # After stripping top-k outliers (k in 0,1,2,4), the new block max^2 is top5[:, k]
-        p0 = float(top5[:, 0].mean()) / rms2
-        p1 = float(top5[:, 1].mean()) / rms2
-        p2 = float(top5[:, 2].mean()) / rms2
-        p4 = float(top5[:, 4].mean()) / rms2
-        tot_b = b2.sum(dim=-1).clamp_min(1e-18)
-        e1 = float((top5[:, :1].sum(dim=-1) / tot_b).mean())
-        e2 = float((top5[:, :2].sum(dim=-1) / tot_b).mean())
-        e4 = float((top5[:, :4].sum(dim=-1) / tot_b).mean())
-        return (
-            (max(p0, 1.0), max(p1, 1.0), max(p2, 1.0), max(p4, 1.0)),
-            (0.0, min(max(e1, 0.0), 0.95), min(max(e2, 0.0), 0.98), min(max(e4, 0.0), 0.99)),
-        )
-
-    raw_p, raw_e = _stats_64(w)
-    # Fast vectorized FWHT-64 with default Rademacher signs
-    from .codec_optimizer import fwht64_antithetic_torch
-
-    w_rot = fwht64_antithetic_torch(w, depth_idx=0, inverse=False)
-    rot_p, rot_e = _stats_64(w_rot)
-    return TensorMoments(
-        raw_bulk_peak_to_rms2=raw_p,
-        raw_topk_energy_frac=raw_e,
-        rot_bulk_peak_to_rms2=rot_p,
-        rot_topk_energy_frac=rot_e,
-    )
 
 
 def lower_expr_to_descriptor(expr: CodecExpr) -> CodecDescriptor | None:
@@ -2501,6 +2492,7 @@ __all__ = [
     "StreamLutCode",
     "SubspaceSplitSum",
     "TensorMoments",
+    "UnwrappedCodecExpr",
     "WireCodecExpr",
     "adjoint_codec_expr",
     "antithetic_fwht64_basis",
@@ -2515,11 +2507,11 @@ __all__ = [
     "lower_to_micro_ir",
     "make_default_minimal_act_codec",
     "make_default_minimal_weight_codec",
-    "measure_tensor_moments",
     "prove_bf16_suboptimality",
     "recover_walsh_row64",
     "resolve_target_node",
     "synthesize_codec_expr",
+    "unwrap_codec_transforms",
     "verify_antithetic_pair_correlation",
     "walsh_row_mask64",
 ]

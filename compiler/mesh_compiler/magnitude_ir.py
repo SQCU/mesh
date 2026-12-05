@@ -31,7 +31,6 @@ from .codec_algebra import (
     CodecExpr,
     TensorMoments,
     effective_bpe,
-    measure_tensor_moments,
 )
 from .codec_registry import DataDomain, ExecCodomain
 
@@ -135,7 +134,12 @@ def lift_host_tensor(
     """
     shape = tuple(int(d) for d in tensor.shape)
     energy_l2, is_zero, digest = _canonical_extensive_digest(tensor, zero_floor=zero_floor)
-    moments = TensorMoments() if is_zero else measure_tensor_moments(tensor)
+    if is_zero:
+        moments = TensorMoments()
+    else:
+        from .codec_optimizer import measure_tensor_moments
+
+        moments = measure_tensor_moments(tensor)
     return MagnitudeValue(
         name=str(name),
         shape=shape,

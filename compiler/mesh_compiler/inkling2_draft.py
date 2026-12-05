@@ -22,6 +22,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from .adaptive_k import AdaptiveKController, MoEBandwidthModel
+from .air_target import query_host_wired_headroom_bytes
 from .dtype_lint import MeshCompilerDtypeWarning
 from .eager_guard import EagerPyTorchForbiddenError, ensure_thread_eager_guard
 from .fx_metal import CompiledFXMetal, compile_fx_to_metal, load_libmesh_graph, quantize_nvfp4_2d
@@ -36,7 +37,6 @@ from .numerics_ir import (
     ExecCodomain,
     MixedKVPolicy,
     StorageCodec,
-    query_host_wired_headroom_bytes,
     select_as5_codec,
 )
 from .shape_family import CompiledShapeFamily, compile_symbolic_shape_family
@@ -3623,8 +3623,11 @@ def compile_inkling2_mtp_drafter(
                     codec_exprs[pfx + name] = weight_codec
             codec = _resolve_legacy_storage_codec(weight_codec, StorageCodec.LUT4_16)
         else:
-            from .codec_algebra import measure_tensor_moments
-            from .codec_optimizer import LayerCodecSpec, optimize_network_codecs
+            from .codec_optimizer import (
+                LayerCodecSpec,
+                measure_tensor_moments,
+                optimize_network_codecs,
+            )
 
             layer_specs: list[LayerCodecSpec] = []
             for i in range(cfg.num_hidden_layers):
