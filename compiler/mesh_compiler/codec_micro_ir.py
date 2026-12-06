@@ -988,10 +988,16 @@ class CodecCStyleVisitor:
                     lines.append(f"    float {va} = {sa} {s} {op.diag_buf}[lane * 2u], {vb} = {sb} {s} {op.diag_buf}[lane * 2u + 1u];")
                     vmap[op.out] = (va, vb)
             elif isinstance(op, OrthoTransformOp):
+                if is_i8:
+                    raise NotImplementedError(
+                        f"OrthoTransformOp(kind={op.kind!r}) cannot be lowered in CodecCStyleVisitor(lang={self.lang!r}, codomain='i8'); "
+                        "elide matching Hadamard basis via skip_fwht=True or lower in f32 codomain"
+                    )
+                if op.kind not in ("fwht64", "ifwht64", "rad_fwht64", "rad_ifwht64"):
+                    raise NotImplementedError(
+                        f"Unsupported OrthoTransformOp(kind={op.kind!r}) in CodecCStyleVisitor(lang={self.lang!r})"
+                    )
                 sa, sb = vmap[op.src]
-                if is_i8 or op.kind not in ("fwht64", "ifwht64", "rad_fwht64", "rad_ifwht64"):
-                    vmap[op.out] = (sa, sb)
-                    continue
                 m = op.rad_sign_mask & _MASK64
                 lines.append(f"    float {va} = {sa}, {vb} = {sb};")
                 if op.apply_pre_sign and m:
@@ -1049,6 +1055,8 @@ class CodecCStyleVisitor:
                 lo, hi = int(op.col_start), int(op.col_start) + int(op.col_width)
                 lines.append(f"    float {va} = (lane * 2u >= {lo}u && lane * 2u < {hi}u) ? {sa} : 0.0f, {vb} = (lane * 2u + 1u >= {lo}u && lane * 2u + 1u < {hi}u) ? {sb} : 0.0f;")
                 vmap[op.dst] = (va, vb)
+            else:
+                raise NotImplementedError(f"Unsupported CodecMicroOp {type(op).__name__} in CodecCStyleVisitor(lang={self.lang!r})")
         if prog.direction == "decode":
             ra, rb = vmap.get(prog.result_ssa, ("0", "0"))
             lines.append(f"    out_a = {ra}; out_b = {rb};")
@@ -1068,27 +1076,63 @@ def emit_codec_ptx(prog: CodecMicroProgram, fn_name: str, *, emit_header: bool =
             lines.append(f"    ld.param.u64 %rd{rd_idx}, [{s.name}];")
             rd_idx += 1
     for op in prog.ops:
-        if isinstance(op, LoadBitsOp) and op.buf_name in ptr_reg and op.packing != "zero":
-            bp = ptr_reg[op.buf_name]
-            if op.packing in ("byte", "u16", "u32"):
+        if isinstance(op, LoadBitsOp):
+            if op.packing == "zero":
+                lines.append("    mov.u32 %r2, 0;\n    mov.u32 %r3, 0;")
+            elif op.buf_name not in ptr_reg:
+                raise NotImplementedError(f"emit_codec_ptx: missing pointer buffer {op.buf_name!r} for LoadBitsOp")
+            elif op.packing in ("byte", "u16", "u32"):
+                bp = ptr_reg[op.buf_name]
                 sh, ty = (0, "u8") if op.packing == "byte" else ((1, "u16") if op.packing == "u16" else (2, "u32"))
                 lines.append(f"    shl.b32 %r1, %r0, {sh + 1};\n    cvt.u64.u32 %rd30, %r1;\n    add.u64 %rd30, {bp}, %rd30;\n    ld.global.{ty} %r2, [%rd30];\n    ld.global.{ty} %r3, [%rd30+{1 << sh}];")
+            elif op.packing == "nibble":
+                bp = ptr_reg[op.buf_name]
+                lines.append(f"    cvt.u64.u32 %rd30, %r0;\n    add.u64 %rd30, {bp}, %rd30;\n    ld.global.u8 %r2, [%rd30];\n    and.b32 %r4, %r2, 15;\n    shr.u32 %r3, %r2, 4;\n    mov.b32 %r2, %r4;")
             else:
-                lines.append(f"    cvt.u64.u32 %rd30, %r0;\n    add.u64 %rd30, {bp}, %rd30;\n    ld.global.u8 %r2, [%rd30];\n    and.b32 %r3, %r2, 15;\n    shr.u32 %r4, %r2, 4;")
+                raise NotImplementedError(
+                    f"emit_codec_ptx does not support LoadBitsOp(packing={op.packing!r}, bitwidth={op.bitwidth})"
+                )
         elif isinstance(op, DequantAtomOp):
             fa, fb = f"%f{f_idx}", f"%f{f_idx + 1}"
             f_idx = min(60, f_idx + 2)
-            lines.append(f"    cvt.rn.f32.s32 {fa}, %r2;\n    cvt.rn.f32.s32 {fb}, %r3;\n    mov.f32 %f0, {fa};\n    mov.f32 %f1, {fb};")
-        elif isinstance(op, OrthoTransformOp) and op.kind in ("fwht64", "ifwht64", "rad_fwht64", "rad_ifwht64"):
+            if op.atom_kind == "ZERO":
+                lines.append("    mov.f32 %f0, 0f00000000;\n    mov.f32 %f1, 0f00000000;")
+            elif op.atom_kind == "INT8":
+                lines.append(f"    shl.b32 %r5, %r2, 24;\n    shr.s32 %r5, %r5, 24;\n    shl.b32 %r6, %r3, 24;\n    shr.s32 %r6, %r6, 24;\n    cvt.rn.f32.s32 {fa}, %r5;\n    cvt.rn.f32.s32 {fb}, %r6;\n    mov.f32 %f0, {fa};\n    mov.f32 %f1, {fb};")
+            elif op.atom_kind == "INT4":
+                lines.append(f"    shl.b32 %r5, %r2, 28;\n    shr.s32 %r5, %r5, 28;\n    shl.b32 %r6, %r3, 28;\n    shr.s32 %r6, %r6, 28;\n    cvt.rn.f32.s32 {fa}, %r5;\n    cvt.rn.f32.s32 {fb}, %r6;\n    mov.f32 %f0, {fa};\n    mov.f32 %f1, {fb};")
+            elif op.atom_kind == "BF16":
+                lines.append("    shl.b32 %r5, %r2, 16;\n    mov.b32 %f0, %r5;\n    shl.b32 %r6, %r3, 16;\n    mov.b32 %f1, %r6;")
+            elif op.atom_kind == "FP32":
+                lines.append("    mov.b32 %f0, %r2;\n    mov.b32 %f1, %r3;")
+            else:
+                raise NotImplementedError(f"emit_codec_ptx does not support DequantAtomOp(atom_kind={op.atom_kind!r})")
+        elif isinstance(op, OrthoTransformOp):
+            if op.kind not in ("fwht64", "ifwht64", "rad_fwht64", "rad_ifwht64"):
+                raise NotImplementedError(f"emit_codec_ptx does not support OrthoTransformOp(kind={op.kind!r})")
+            if (op.apply_pre_sign or op.apply_post_sign) and (op.rad_sign_mask & _MASK64) != 0:
+                raise NotImplementedError(
+                    f"emit_codec_ptx does not support non-zero rad_sign_mask={op.rad_sign_mask:#x} in OrthoTransformOp(kind={op.kind!r})"
+                )
             lines.append("    add.f32 %f2, %f0, %f1;\n    sub.f32 %f3, %f0, %f1;\n    mov.f32 %f0, %f2;\n    mov.f32 %f1, %f3;")
             for mask in (1, 2, 4, 8, 16):
                 lines.append(f"    shfl.sync.bfly.b32 %f4, %f0, {mask}, 31, 0xffffffff;\n    shfl.sync.bfly.b32 %f5, %f1, {mask}, 31, 0xffffffff;\n    and.b32 %r10, %r0, {mask};\n    setp.ne.u32 %p1, %r10, 0;\n    add.f32 %f6, %f0, %f4;\n    sub.f32 %f7, %f4, %f0;\n    selp.f32 %f0, %f7, %f6, %p1;\n    add.f32 %f8, %f1, %f5;\n    sub.f32 %f9, %f5, %f1;\n    selp.f32 %f1, %f9, %f8, %p1;")
             lines.append("    mul.f32 %f0, %f0, 0f3e000000;\n    mul.f32 %f1, %f1, 0f3e000000;")
+        elif isinstance(op, ScaleApplyOp):
+            if (op.scale_buf and op.scale_fmt != "none") or (op.row_scale_buf and op.global_scale_mode != "none"):
+                raise NotImplementedError(
+                    f"emit_codec_ptx does not support ScaleApplyOp(scale_fmt={op.scale_fmt!r}, global_scale_mode={op.global_scale_mode!r})"
+                )
+        elif isinstance(op, DiagonalGaugeOp):
+            if not op.folded_into_norm:
+                raise NotImplementedError(f"emit_codec_ptx does not support unfolded DiagonalGaugeOp(diag_buf={op.diag_buf!r})")
         elif isinstance(op, ResidualSubOp):
             lines.append("    sub.f32 %f0, %f0, %f2;\n    sub.f32 %f1, %f1, %f3;")
         elif isinstance(op, SliceStratumOp):
             lo, hi = int(op.col_start), int(op.col_start) + int(op.col_width)
             lines.append(f"    shl.b32 %r11, %r0, 1;\n    setp.ge.u32 %p2, %r11, {lo};\n    setp.lt.u32 %p3, %r11, {hi};\n    and.pred %p4, %p2, %p3;\n    selp.f32 %f0, %f0, 0f00000000, %p4;\n    add.u32 %r12, %r11, 1;\n    setp.ge.u32 %p5, %r12, {lo};\n    setp.lt.u32 %p6, %r12, {hi};\n    and.pred %p7, %p5, %p6;\n    selp.f32 %f1, %f1, 0f00000000, %p7;")
+        else:
+            raise NotImplementedError(f"emit_codec_ptx does not support {type(op).__name__}")
     if prog.direction == "decode":
         lines.append("    ld.param.u64 %rd30, [out_a_ptr];\n    ld.param.u64 %rd31, [out_b_ptr];\n    st.global.f32 [%rd30], %f0;\n    st.global.f32 [%rd31], %f1;")
     lines.append("    ret;\n}")

@@ -11,7 +11,7 @@ Pure Python stdlib only.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace as dc_replace
 from enum import Enum
 from typing import Any
 
@@ -252,6 +252,7 @@ class IRValue:
     codec_expr: CodecExpr | None = None
     codec_descriptor: CodecDescriptor | None = None
     mixed_domain: Any = None
+    metadata: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if self.in_hadamard_basis and self.basis == IDENTITY_BASIS:
@@ -308,12 +309,17 @@ class MeshIRGraph:
     ) -> MeshIRGraph:
         eff_ledger = self.solver_ledger if solver_ledger is None else require_solver_ledger(solver_ledger, context=pass_name)
         eff_ledger.assert_preserves(self.solver_ledger, pass_name=pass_name)
+        keep_preds = nodes is None and bool(self.preds) and len(self.preds) == len(self.nodes)
         return MeshIRGraph(
             nodes=list(self.nodes) if nodes is None else nodes,
             values=dict(self.values) if values is None else values,
             pass_log=list(self.pass_log) if pass_log is None else pass_log,
+            preds=dict(self.preds) if keep_preds else {},
             metadata=dict(self.metadata) if metadata is None else metadata,
             solver_ledger=eff_ledger,
+            _non_collective_preds=dict(self._non_collective_preds)
+            if (keep_preds and len(self._non_collective_preds) == len(self.nodes))
+            else {},
         )
 
     def _root_buffer_name(self, val_name: str) -> str:
@@ -520,29 +526,61 @@ class MeshIRGraph:
         return next((i for i, n in enumerate(self.nodes) if val_name in n.outputs), None)
 
     def replace_all_uses(self, old_name: str, new_name: str) -> None:
+        if old_name == new_name:
+            return
         for n in self.nodes:
             n.inputs = [new_name if x == old_name else x for x in n.inputs]
+            eff = n.effects
+            if old_name in eff.reads or old_name in eff.writes or old_name in eff.mutates:
+                n.effects = dc_replace(
+                    eff,
+                    reads=tuple(new_name if x == old_name else x for x in eff.reads),
+                    writes=tuple(new_name if x == old_name else x for x in eff.writes),
+                    mutates=tuple(new_name if x == old_name else x for x in eff.mutates),
+                )
+        for v in self.values.values():
+            if v.alias_of == old_name:
+                v.alias_of = new_name
+        self.preds = {}
+        self._non_collective_preds = {}
 
 
 # ============================================================================
 # 3. Minimal Structural Passes & Factored Pipeline Entrypoint
 # ============================================================================
 
+_HOIST_PROTECTED_MEM_SCOPES = frozenset({
+    MemScope.P2P_VISIBLE,
+    MemScope.KV_POOL,
+    MemScope.DEVICE_EPOCH_STATE,
+})
+
 
 class PassHoistTransientBuffers:
     """Promote non-persistent interior SSA values to ``MG_BUF_TRANSIENT``."""
 
-    def run(self, graph: MeshIRGraph) -> int:
+    def run(self, graph: MeshIRGraph) -> MeshIRGraph:
         hoisted = 0
+        new_values: dict[str, IRValue] = {}
         for name, val in graph.values.items():
-            if val.is_persistent or val.buf_kind in (MG_BUF_WEIGHT, MG_BUF_STATE, MG_BUF_PAGETABLE, MG_BUF_VIEW):
+            if (
+                val.is_persistent
+                or val.buf_kind in (MG_BUF_WEIGHT, MG_BUF_STATE, MG_BUF_PAGETABLE, MG_BUF_VIEW)
+                or val.mem_scope in _HOIST_PROTECTED_MEM_SCOPES
+            ):
+                new_values[name] = val
                 continue
             if graph.producer_of(name) is not None and val.buf_kind != MG_BUF_TRANSIENT:
-                val.buf_kind = MG_BUF_TRANSIENT
-                val.mem_scope = MemScope.TRANSIENT_ARENA
+                new_values[name] = dc_replace(val, buf_kind=MG_BUF_TRANSIENT, mem_scope=MemScope.TRANSIENT_ARENA)
                 hoisted += 1
-        graph.pass_log.append(f"PassHoistTransientBuffers(hoisted={hoisted})")
-        return hoisted
+            else:
+                new_values[name] = val
+        new_pass_log = [*graph.pass_log, f"PassHoistTransientBuffers(hoisted={hoisted})"]
+        return graph.derive(
+            values=new_values,
+            pass_log=new_pass_log,
+            pass_name="PassHoistTransientBuffers",
+        )
 
 
 class PassBuildPartialOrderAndEffects:
@@ -579,11 +617,29 @@ def run_numerics_ir_pipeline(
     graph: MeshIRGraph,
     *,
     verify_typed_domains: bool = False,
-    **kwargs: Any,
+    tp_size: int = 1,
+    tp_rank: int = 0,
+    min_snr_db: float | None = None,
+    enable_auto_residual_carry: bool = False,
 ) -> MeshIRGraph:
     """Minimal factored IR pipeline: hoist transient buffers, build partial order, optionally verify."""
-    _ = kwargs
-    PassHoistTransientBuffers().run(graph)
+    opts: dict[str, Any] = {}
+    if int(tp_size) != 1:
+        opts["tp_size"] = int(tp_size)
+    if int(tp_rank) != 0:
+        opts["tp_rank"] = int(tp_rank)
+    if min_snr_db is not None:
+        opts["min_snr_db"] = float(min_snr_db)
+    if bool(enable_auto_residual_carry):
+        opts["enable_auto_residual_carry"] = True
+    if opts:
+        merged_meta = dict(graph.metadata)
+        prev_opts = merged_meta.get("numerics_pipeline_opts")
+        merged_opts = dict(prev_opts) if isinstance(prev_opts, dict) else {}
+        merged_opts.update(opts)
+        merged_meta["numerics_pipeline_opts"] = merged_opts
+        graph = graph.derive(metadata=merged_meta, pass_name="run_numerics_ir_pipeline.opts")
+    graph = PassHoistTransientBuffers().run(graph)
     if verify_typed_domains:
         PassVerifyTypedDomains().run(graph)
     PassBuildPartialOrderAndEffects().run(graph)

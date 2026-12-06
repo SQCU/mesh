@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
+import inspect
 import math
 from typing import Any, Callable
 
@@ -18,9 +19,9 @@ from .graph_lowering_dp import SolvedTileGraph, SolvedTileOp
 from .solver_ledger import EMPTY_SOLVER_LEDGER, SolverLedger, require_solver_ledger
 from .hardware_model import NodeArch
 from .tile_monoid_ir import (
-    ContractNode, LoweringISA, MapCoordNode, ParetoTilePlan, TileMonoidProgram,
-    _extract_mixed_stratum_dims, pass_elaborate_multi_stratum_domains,
-    pass_select_pareto_tile_plans, pass_split_reduction_axis,
+    CanonicalEpiloguePlan, ContractNode, LoweringISA, MapCoordNode, ParetoTilePlan, TileMonoidProgram,
+    _extract_mixed_stratum_dims, is_apple_gpu_node, pass_elaborate_multi_stratum_domains,
+    pass_select_pareto_tile_plans, pass_split_reduction_axis, resolve_canonical_epilogue,
 )
 from .vreg_verifier import KernelLaunchContract
 
@@ -161,27 +162,6 @@ def _nax_atom(atom: TensorAtom) -> str:
     return res
 
 
-def _collect_epilogue_op_kinds(prog: TileMonoidProgram) -> tuple[str, ...]:
-    ep = dict(prog.epilogue.params)
-    meta = dict(prog.metadata)
-    raw: list[Any] = []
-    for src in (ep.get("ops"), ep.get("epilogue_ops"), ep.get("epilogue_op_kinds"), meta.get("epilogue_ops"), meta.get("epilogue_op_kinds")):
-        if isinstance(src, (tuple, list)):
-            raw.extend(src)
-        elif src:
-            raw.append(src)
-    kinds: list[str] = []
-    for item in raw:
-        if isinstance(item, Mapping):
-            raw_k = item.get("expr_kind") or item.get("op_kind") or item.get("kind") or ""
-        else:
-            raw_k = getattr(item, "expr_kind", getattr(item, "op_kind", item)) or ""
-        k = str(raw_k).strip().lower()
-        if k and k not in kinds:
-            kinds.append(k)
-    return tuple(kinds)
-
-
 def _validate_restricted_epilogue(
     prog: TileMonoidProgram,
     isa: LoweringISA,
@@ -190,38 +170,24 @@ def _validate_restricted_epilogue(
     allow_alpha_only: bool = False,
     allowed_expr_kinds: tuple[str, ...] = ("", "identity", "linear_epilogue"),
 ) -> EpilogueSpec | None:
-    """Validate and extract epilogue for restricted emitters; fail closed on any unsupported op."""
-    ep = prog.epilogue
-    params = dict(ep.params)
-    meta = dict(prog.metadata)
-    ep_ops = _collect_epilogue_op_kinds(prog)
-    expr_k = str(getattr(ep, "expr_kind", "") or "").strip().lower()
+    """Validate and extract epilogue via ``resolve_canonical_epilogue``; fail closed on unsupported ops."""
+    ep_plan: CanonicalEpiloguePlan = resolve_canonical_epilogue(prog)
+    ep_params = dict(prog.epilogue.params)
+    expr_k = ep_plan.expr_kind
+    ep_ops = ep_plan.op_kinds
+    act = ep_plan.act or ""
 
-    if float(params.get("beta", 0.0) or 0.0) != 0.0:
-        raise ValueError(f"{isa.value} does not support fused residual/beta epilogue (beta={params.get('beta')!r})")
-    if bool(params.get("has_bias", False)) or bool(meta.get("has_bias", False)):
+    if ep_plan.has_residual:
+        raise ValueError(f"{isa.value} does not support fused residual/beta/accum epilogue (beta={ep_plan.beta!r})")
+    if ep_plan.has_bias:
         raise ValueError(f"{isa.value} does not support fused bias epilogue")
-    if bool(meta.get("has_accum", False)) or bool(params.get("has_accum", False)):
-        raise ValueError(f"{isa.value} does not support fused accum epilogue")
-    if params.get("ortho_transform") is not None or meta.get("ortho_transform") is not None:
+    if ep_plan.ortho_transform is not None:
         raise ValueError(f"{isa.value} does not support fused ortho_transform epilogue")
 
-    ep_scale = float(params.get("alpha", params.get("scale", 1.0)))
-    meta_scale = float(meta.get("alpha", meta.get("scale", 1.0)))
-    scale = ep_scale if ep_scale != 1.0 else meta_scale
-    ep_softcap = float(params.get("softcap", 0.0) or 0.0)
-    meta_softcap = float(meta.get("softcap", 0.0) or 0.0)
-    act = str(params.get("activation", params.get("act", meta.get("activation", meta.get("act", ""))) or "")).strip().lower()
-
+    is_attn_isa = isa in (LoweringISA.APPLE_AIR_NAX_ATTN, LoweringISA.SM120_AOT_FA4)
     if allow_scalar_only:
-        softcap = ep_softcap if ep_softcap != 0.0 else meta_softcap
-        if expr_k not in allowed_expr_kinds:
-            if expr_k in _NAX_SCALAR_ACTS:
-                if act and act != expr_k:
-                    raise ValueError(f"{isa.value} conflicting epilogue activations: expr_kind={expr_k!r} vs act={act!r}")
-                act = expr_k
-            else:
-                raise ValueError(f"{isa.value} does not support epilogue expr_kind={expr_k!r}")
+        if expr_k not in allowed_expr_kinds and expr_k not in _NAX_SCALAR_ACTS:
+            raise ValueError(f"{isa.value} does not support epilogue expr_kind={expr_k!r}")
         if act and act not in _NAX_SCALAR_ACTS:
             raise ValueError(f"{isa.value} does not support epilogue activation={act!r}")
         for op_k in ep_ops:
@@ -229,10 +195,13 @@ def _validate_restricted_epilogue(
                 raise ValueError(f"{isa.value} does not support fused epilogue op={op_k!r} (ops={ep_ops!r})")
             if act and op_k != act:
                 raise ValueError(f"{isa.value} does not support multi-op fused epilogue (act={act!r}, ops={ep_ops!r})")
-            act = op_k
-        if scale == 1.0 and softcap == 0.0 and not act:
+        if not ep_plan.is_scalar_only:
+            raise ValueError(
+                f"{isa.value} epilogue is not scalar-only (expr_kind={expr_k!r}, act={act!r}, ops={ep_ops!r})"
+            )
+        if ep_plan.alpha == 1.0 and ep_plan.softcap == 0.0 and not act:
             return None
-        return EpilogueSpec(scale=scale, act=act, softcap=softcap)
+        return EpilogueSpec(scale=ep_plan.alpha, act=act, softcap=ep_plan.softcap)
 
     if expr_k not in allowed_expr_kinds:
         raise ValueError(f"{isa.value} does not support epilogue expr_kind={expr_k!r}")
@@ -240,10 +209,18 @@ def _validate_restricted_epilogue(
         raise ValueError(f"{isa.value} does not support fused epilogue ops={ep_ops!r}")
     if act:
         raise ValueError(f"{isa.value} does not support fused epilogue activation={act!r}")
-    if ep_softcap != 0.0 or (isa is not LoweringISA.APPLE_AIR_NAX_ATTN and isa is not LoweringISA.SM120_AOT_FA4 and meta_softcap != 0.0):
+    ep_softcap = float(ep_params.get("softcap", 0.0) or 0.0)
+    if is_attn_isa:
+        if ep_softcap != 0.0:
+            raise ValueError(f"{isa.value} does not support fused epilogue softcap")
+    elif ep_plan.softcap != 0.0:
         raise ValueError(f"{isa.value} does not support fused epilogue softcap")
-    if not allow_alpha_only and ep_scale != 1.0:
-        raise ValueError(f"{isa.value} does not support fused epilogue scale={ep_scale!r}")
+    ep_alpha = float(ep_params["alpha"]) if ("alpha" in ep_params and ep_params["alpha"] is not None) else (
+        float(ep_params["scale"]) if ("scale" in ep_params and ep_params["scale"] is not None) else 1.0
+    )
+    eff_alpha = ep_alpha if is_attn_isa else ep_plan.alpha
+    if not allow_alpha_only and eff_alpha != 1.0:
+        raise ValueError(f"{isa.value} does not support fused epilogue scale={eff_alpha!r}")
     return None
 
 
@@ -275,6 +252,33 @@ def _emit_apple_air_nax_gemm(prog: TileMonoidProgram, plan: ParetoTilePlan, node
     return replace(art, metadata=art.metadata + (("direct_ring_publish", True),)) if pub_mode else art
 
 
+def _parse_p_quant_atom(raw: Any, v_domain: Any) -> TensorAtom:
+    if raw is None:
+        q_atoms = (TensorAtom.FP8_E4M3, TensorAtom.INT8_SYM, TensorAtom.NVFP4_E2M1, TensorAtom.INT4_SYM)
+        if v_domain is not None and v_domain.is_uniform and v_domain.primary_atom in q_atoms:
+            return TensorAtom(v_domain.primary_atom)
+        return TensorAtom.BF16
+    if isinstance(raw, TensorAtom):
+        return raw
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return TensorAtom(raw)
+    if isinstance(raw, str):
+        tok = raw.strip().lower()
+        for atom in TensorAtom:
+            if tok in (atom.name.lower(), str(atom.value).lower()):
+                return atom
+    raise ValueError(f"Unsupported p_quant_atom={raw!r}")
+
+
+def _transduce_attn_layout(tensor: Any, default_bs: int, default_row_s: int, default_col_s: int) -> tuple[tuple[int, ...], int, int]:
+    layout = getattr(tensor, "layout", None)
+    if layout is not None and len(layout.strides) >= 2:
+        row_s, col_s = int(layout.strides[-2]), int(layout.strides[-1])
+        bs = tuple(int(s) for s in layout.strides[:-2]) if len(layout.strides) >= 3 else (default_bs,)
+        return bs, row_s, col_s
+    return (default_bs,), default_row_s, default_col_s
+
+
 def _emit_apple_air_nax_attn(prog: TileMonoidProgram, plan: ParetoTilePlan, node: NodeArch) -> LoweredDispatchArtifact:
     from .air_emitter import AirModuleBuilder, compile_air_metallib
     from .contract_ir import StreamingSoftmaxContract, StreamingSoftmaxSchedule
@@ -292,6 +296,7 @@ def _emit_apple_air_nax_attn(prog: TileMonoidProgram, plan: ParetoTilePlan, node
     d_k, d_v, causal = int(meta.get("D_k", 128)), int(meta.get("D_v", int(prog.n))), bool(meta.get("causal", False))
     bq, bkv = _check_in(plan.bm, (32, 64), "bm", isa), _check_in(plan.bk, (32, 64), "bk", isa)
     bv = _check_in(plan.bn, (32, 64, 128), "bn", isa)
+    num_warps = _check_ge(plan.num_subgroups, 1, "num_subgroups", isa)
     splits, stages = _check_ge(plan.split_factor, 1, "split_factor", isa), _check_ge(plan.stages, 1, "stages", isa)
     if splits > 1 and ((splits & (splits - 1)) != 0 or (kv_len % splits) != 0 or kv_len < splits * bkv):
         raise ValueError(f"Infeasible split_factor={splits} for {isa.value}")
@@ -301,8 +306,41 @@ def _emit_apple_air_nax_attn(prog: TileMonoidProgram, plan: ParetoTilePlan, node
             pd = dict(bn.params)
             scale, causal_diag = float(pd.get("scale", scale)), int(pd.get("causal_diag", causal_diag))
     qd, kd, vd = prog.inputs[0].domain, prog.inputs[1].domain, prog.inputs[2].domain
-    sched = StreamingSoftmaxSchedule(bq=bq, bkv=bkv, full_dv_resident=(d_v <= 128), use_exp2=True, split_causal_loops=True, conditional_rescale=True, rescale_threshold=0.0, reverse_causal_grid=causal, pipeline_stages=stages, num_warps=4, q_domain=qd, k_domain=kd, v_domain=vd, split_kv=splits, swizzle_bits=int(plan.swizzle_bits), tile_program=prog)
-    sc = StreamingSoftmaxContract(batch_dims=(b_dim,), batch_strides_q=(q_len * d_k,), batch_strides_k=(kv_len * d_k,), batch_strides_v=(kv_len * d_v,), batch_strides_o=(q_len * d_v,), Q_len=q_len, KV_len=kv_len, D_k=d_k, D_v=d_v, stride_q_m=d_k, stride_q_d=1, stride_k_l=d_k, stride_k_d=1, stride_v_l=d_v, stride_v_d=1, stride_o_m=d_v, stride_o_d=1, scale=scale, softcap=float(meta.get("softcap", 0.0)), causal=causal, causal_diag=causal_diag, window_size=int(meta.get("window_size", 0)), save_lse=bool(meta.get("save_lse", False)), q_domain=qd, k_domain=kd, v_domain=vd, schedule=sched)
+    p_quant_atom = _parse_p_quant_atom(meta.get("p_quant_atom", meta.get("p_atom")), vd)
+    bs_q, sq_m, sq_d = _transduce_attn_layout(prog.inputs[0], q_len * d_k, d_k, 1)
+    bs_k, sk_l, sk_d = _transduce_attn_layout(prog.inputs[1], kv_len * d_k, d_k, 1)
+    bs_v, sv_l, sv_d = _transduce_attn_layout(prog.inputs[2], kv_len * d_v, d_v, 1)
+    bs_o, so_m, so_d = _transduce_attn_layout(prog.epilogue.out_type, q_len * d_v, d_v, 1)
+    q_layout = getattr(prog.inputs[0], "layout", None)
+    if q_layout is not None and len(q_layout.shape) >= 3 and math.prod(int(x) for x in q_layout.shape[:-2]) == b_dim:
+        batch_dims: tuple[int, ...] = tuple(int(x) for x in q_layout.shape[:-2])
+    else:
+        batch_dims = (b_dim,)
+    raw_bdims = meta.get("batch_dims")
+    if isinstance(raw_bdims, (tuple, list)) and len(raw_bdims) > len(batch_dims) and math.prod(int(x) for x in raw_bdims) == b_dim:
+        m_bsq, m_bsk, m_bsv, m_bso = meta.get("batch_strides_q"), meta.get("batch_strides_k"), meta.get("batch_strides_v"), meta.get("batch_strides_o")
+        if all(isinstance(s, (tuple, list)) and len(s) == len(raw_bdims) for s in (m_bsq, m_bsk, m_bsv, m_bso)):
+            batch_dims = tuple(int(x) for x in raw_bdims)
+            bs_q = tuple(int(x) for x in m_bsq)  # type: ignore[union-attr]
+            bs_k = tuple(int(x) for x in m_bsk)  # type: ignore[union-attr]
+            bs_v = tuple(int(x) for x in m_bsv)  # type: ignore[union-attr]
+            bs_o = tuple(int(x) for x in m_bso)  # type: ignore[union-attr]
+    full_dv_resident = (bv >= d_v) and (d_v <= 128)
+    sched = StreamingSoftmaxSchedule(
+        bq=bq, bkv=bkv, full_dv_resident=full_dv_resident, use_exp2=True, split_causal_loops=True,
+        conditional_rescale=True, rescale_threshold=0.0, reverse_causal_grid=causal, pipeline_stages=stages,
+        num_warps=num_warps, q_domain=qd, k_domain=kd, v_domain=vd, p_quant_atom=p_quant_atom,
+        split_kv=splits, swizzle_bits=int(plan.swizzle_bits), tile_program=prog,
+    )
+    sc = StreamingSoftmaxContract(
+        batch_dims=batch_dims, batch_strides_q=bs_q, batch_strides_k=bs_k, batch_strides_v=bs_v, batch_strides_o=bs_o,
+        Q_len=q_len, KV_len=kv_len, D_k=d_k, D_v=d_v, stride_q_m=sq_m, stride_q_d=sq_d,
+        stride_k_l=sk_l, stride_k_d=sk_d, stride_v_l=sv_l, stride_v_d=sv_d, stride_o_m=so_m, stride_o_d=so_d,
+        scale=scale, softcap=float(meta.get("softcap", 0.0)), causal=causal, causal_diag=causal_diag,
+        window_size=int(meta.get("window_size", 0)), save_lse=bool(meta.get("save_lse", False)),
+        q_domain=qd, k_domain=kd, v_domain=vd, schedule=sched,
+        index_gather=meta.get("index_gather"), adjoint_scatter=bool(meta.get("adjoint_scatter", False)),
+    )
     kname, mb = f"air_nax_attn_{prog.name}_q{bq}_kv{bkv}_sk{splits}", AirModuleBuilder(cap, module_name="mesh_solver_nax_attn")
     specs = [
         mb.emit_streaming_softmax(kname, sc, num_splits=splits, bv_tile=bv, sram_budget_bytes=sram_budget, plan=plan)
@@ -585,9 +623,21 @@ def _emit_sm120_cuda(isa: LoweringISA, prog: TileMonoidProgram, plan: ParetoTile
         if prog.dual_view_kv is not None and prog.indirect_domain is not None:
             raise ValueError(f"{isa.value} cannot combine dual_view_kv with indirect_domain")
         if prog.dual_view_kv is not None:
-            norm_eps = float(getattr(prog.dual_view_kv, "norm_eps", meta.get("norm_eps", 1e-6)))
-            rope_style = str(getattr(prog.dual_view_kv, "rope_style", meta.get("rope_style", "neox")))
-            srcs = (lower_tc_dual_view_fa_to_sm120_cuda(prog, bq=bq, bkv=bkv, norm_eps=norm_eps, rope_style=rope_style, save_lse=save_lse, plan=plan),)
+            norm_eps = float(prog.dual_view_kv.norm_eps)
+            raw_layout = str(prog.dual_view_kv.rope_layout).strip().lower()
+            if raw_layout == "interleaved":
+                rope_style = "interleaved"
+            elif raw_layout == "half":
+                rope_style = "neox"
+            else:
+                raise ValueError(f"{isa.value} unsupported dual_view_kv.rope_layout={prog.dual_view_kv.rope_layout!r}")
+            dv_kwargs: dict[str, Any] = {
+                "bq": bq, "bkv": bkv, "norm_eps": norm_eps, "rope_style": rope_style,
+                "save_lse": save_lse, "plan": plan,
+            }
+            if "dual_view_kv" in inspect.signature(lower_tc_dual_view_fa_to_sm120_cuda).parameters:
+                dv_kwargs["dual_view_kv"] = prog.dual_view_kv
+            srcs = (lower_tc_dual_view_fa_to_sm120_cuda(prog, **dv_kwargs),)
         elif prog.indirect_domain is not None:
             if prog.indirect_domain.mode != "paged_kv":
                 raise ValueError(f"{isa.value} does not support indirect_domain(mode={prog.indirect_domain.mode!r})")
@@ -619,9 +669,32 @@ def _emit_sm120_cuda(isa: LoweringISA, prog: TileMonoidProgram, plan: ParetoTile
         _check_ge(plan.split_factor, 1, "split_factor", isa)
         srcs = (lower_tile_monoid_to_sm120_cuda(prog, plan=plan, weight_codec=prog.weight_codec, kv_codec=prog.kv_codec, skip_fwht=skip_fwht),)
     elif isa is LoweringISA.SM120_VREG_SASS:
+        from .codec_algebra import AtomKind, CodecAtom, WireCodecExpr
         from .sm120_moe_sass import build_moe_nvfp4_grouped_cubin
 
         _check_in(plan.split_factor, (1,), "split_factor", isa)
+        _check_ge(plan.bm, 1, "bm", isa)
+        _check_ge(plan.bn, 1, "bn", isa)
+        _check_ge(plan.bk, 16, "bk", isa)
+        _check_ge(plan.num_subgroups, 1, "num_subgroups", isa)
+        if int(prog.m) < 1 or int(prog.n) < 1 or int(prog.k) < 16 or (int(prog.k) % 16) != 0:
+            raise ValueError(
+                f"Infeasible {isa.value} NVFP4 MoE dimensions (m={prog.m}, n={prog.n}, k={prog.k}): "
+                "requires m>=1, n>=1, k>=16 and k%16==0"
+            )
+        if prog.weight_codec is not None:
+            wc_core = prog.weight_codec.payload if isinstance(prog.weight_codec, WireCodecExpr) else prog.weight_codec
+            if not (isinstance(wc_core, CodecAtom) and wc_core.kind is AtomKind.FP4_E2M1):
+                raise ValueError(
+                    f"{isa.value} requires NVFP4 weight_codec (AtomKind.FP4_E2M1), got {prog.weight_codec!r}"
+                )
+        else:
+            b_is_fp4 = len(prog.inputs) >= 2 and prog.inputs[1].primary_atom is TensorAtom.NVFP4_E2M1
+            if not (is_nvfp4 or b_is_fp4):
+                raise ValueError(
+                    f"{isa.value} requires NVFP4 weights (exec_codomain={plan.exec_codomain!r}, "
+                    f"rhs_atom={prog.inputs[1].primary_atom if len(prog.inputs) >= 2 else None!r})"
+                )
         if prog.indirect_domain is None or prog.indirect_domain.mode != "grouped_moe":
             raise ValueError(
                 f"{isa.value} requires IndirectTileDomain(mode='grouped_moe'), got {prog.indirect_domain!r}; "
@@ -659,17 +732,50 @@ EMITTERS: dict[LoweringISA, EmitterFn] = {
 assert set(EMITTERS.keys()) == set(LoweringISA), "Incomplete LoweringISA emitter table"
 
 
-def _is_apple_node(node: NodeArch) -> bool:
-    backend = str(node.backend).strip().lower()
-    return backend.startswith(("as", "metal", "apple")) or node.primary_cu.usable_sram_bytes < 64 * 1024
-
-
 def _plan_compatible_with_node(prog: TileMonoidProgram, plan: ParetoTilePlan, node: NodeArch) -> bool:
-    if plan.lowering_isa.value.startswith("apple_") != _is_apple_node(node):
+    if plan.lowering_isa.value.startswith("apple_") != is_apple_gpu_node(node):
         return False
     if prog.arch_name and str(prog.arch_name).strip().lower() != str(node.sku_id).strip().lower():
         return False
     return True
+
+
+def _replace_plan_in_frontier(
+    frontier: tuple[ParetoTilePlan, ...],
+    old_plan: ParetoTilePlan,
+    new_plan: ParetoTilePlan,
+) -> tuple[ParetoTilePlan, ...]:
+    if not frontier:
+        return (new_plan,)
+    replaced = False
+    out: list[ParetoTilePlan] = []
+    for p in frontier:
+        if p == old_plan:
+            out.append(new_plan)
+            replaced = True
+        else:
+            out.append(p)
+    if not replaced:
+        out.append(new_plan)
+    return tuple(out)
+
+
+def _merge_epilogue_op_kinds(prog: TileMonoidProgram, extra_ops: Sequence[Any]) -> TileMonoidProgram:
+    if not extra_ops:
+        return prog
+    raw_existing = dict(prog.metadata).get("epilogue_op_kinds")
+    merged: list[Any] = []
+    seen: set[str] = set()
+    existing_seq: Sequence[Any] = raw_existing if isinstance(raw_existing, (tuple, list)) else ((raw_existing,) if raw_existing else ())
+    for item in (*existing_seq, *extra_ops):
+        norm = str(getattr(item, "expr_kind", item) or "").strip().lower()
+        if norm and norm not in seen:
+            seen.add(norm)
+            merged.append(item)
+    return replace(
+        prog,
+        metadata=tuple((k, v) for k, v in prog.metadata if k != "epilogue_op_kinds") + (("epilogue_op_kinds", tuple(merged)),),
+    )
 
 
 def solve_and_lower(
@@ -685,7 +791,12 @@ def solve_and_lower(
         solved = prog
         plan: ParetoTilePlan | None = replace(existing, est_us=round(float(measure_fn(existing)), 3)) if measure_fn is not None else existing
         if plan is not existing:
-            solved = replace(solved, selected_plan=plan)
+            assert plan is not None
+            solved = replace(
+                solved,
+                selected_plan=plan,
+                pareto_frontier=_replace_plan_in_frontier(solved.pareto_frontier, existing, plan),
+            )
     else:
         elaborated = pass_elaborate_multi_stratum_domains(prog, node)
         solved = pass_select_pareto_tile_plans(elaborated, node, measure_fn=measure_fn)
@@ -715,20 +826,49 @@ class LoweredSolvedGraph:
 
 def lower_solved_tile_graph(solved: SolvedTileGraph, node: NodeArch, *, measure_fn: Callable[[Any], float] | None = None) -> LoweredSolvedGraph:
     lowered: list[tuple[str, LoweredDispatchArtifact]] = []
+    updated_ops: list[SolvedTileOp] = []
     for op in solved.ops:
         prog = op.tile_program
         if prog is None:
             raise ValueError(f"SolvedTileOp {op.op_id!r} missing pre-lifted TileMonoidProgram")
-        if op.fused_epilogue_ops and not dict(prog.metadata).get("epilogue_op_kinds"):
-            prog = replace(prog, metadata=tuple((k, v) for k, v in prog.metadata if k != "epilogue_op_kinds") + (("epilogue_op_kinds", op.fused_epilogue_ops),))
-        plan = op.plan
-        if plan is None or plan.lowering_isa is not op.lowering_isa:
+        if op.fused_epilogue_ops:
+            prog = _merge_epilogue_op_kinds(prog, op.fused_epilogue_ops)
+        orig_plan = op.plan
+        if orig_plan is None or orig_plan.lowering_isa is not op.lowering_isa:
             raise ValueError(f"SolvedTileOp {op.op_id!r} missing or mismatched ParetoTilePlan")
         type_check_program(prog, weight_codec=prog.weight_codec, kv_codec=prog.kv_codec)
+        plan = orig_plan
         if measure_fn is not None:
-            plan = replace(plan, est_us=round(float(measure_fn(plan)), 3))
+            plan = replace(orig_plan, est_us=round(float(measure_fn(orig_plan)), 3))
+            prog = replace(
+                prog,
+                selected_plan=plan,
+                pareto_frontier=_replace_plan_in_frontier(prog.pareto_frontier, orig_plan, plan),
+            )
+            updated_ops.append(replace(op, plan=plan, est_us=float(plan.est_us), tile_program=prog))
+        else:
+            updated_ops.append(op if prog is op.tile_program else replace(op, tile_program=prog))
         lowered.append((op.op_id, EMITTERS[op.lowering_isa](prog, plan, node)))
-    return LoweredSolvedGraph(node.sku_id, solved, tuple(lowered), float(solved.dp_plan.total_est_us), int(solved.total_arena_bytes), int(solved.fused_seam_count), int(solved.materialized_seam_count), solver_ledger=solved.solver_ledger)
+    if measure_fn is not None:
+        total_est_us = round(sum(float(art.est_us) for _, art in lowered), 3)
+        out_solved = replace(
+            solved,
+            ops=tuple(updated_ops),
+            dp_plan=replace(solved.dp_plan, total_est_us=total_est_us),
+        )
+    else:
+        total_est_us = float(solved.dp_plan.total_est_us)
+        out_solved = solved if all(u is o for u, o in zip(updated_ops, solved.ops)) else replace(solved, ops=tuple(updated_ops))
+    return LoweredSolvedGraph(
+        node.sku_id,
+        out_solved,
+        tuple(lowered),
+        total_est_us,
+        int(out_solved.total_arena_bytes),
+        int(out_solved.fused_seam_count),
+        int(out_solved.materialized_seam_count),
+        solver_ledger=out_solved.solver_ledger,
+    )
 
 
 __all__ = [

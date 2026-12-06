@@ -38,7 +38,7 @@ from .codec_algebra import (
     resolve_target_node,
 )
 from .compiled_plan import CompiledOpPlan, EntrypointKind, ScopedWorkspacePlan, WorkspaceSlotSpec
-from .placement_ir import DeviceMesh, OpAlgebraicKind, PlacementSpec, ReductionState, TensorType, TypedIRNode, TypedLayerGraph, type_check_graph
+from .placement_ir import DEFAULT_STORAGE_CODEC_ID, DeviceMesh, OpAlgebraicKind, PlacementSpec, ReductionState, TensorType, TypedIRNode, TypedLayerGraph, type_check_graph
 from .wave_arena_ir import ModelWeightSpec, WorkloadRegime
 
 if TYPE_CHECKING:
@@ -283,6 +283,7 @@ def lift_cluster_plan(model: ModelWeightSpec, plan: ClusterPlan) -> LiftedModelG
         rw = run_weak_bisim_rewrites(build_typed_layer_graph(plan.assignment, ten, plan.wire_codec, is_global_layer=is_gl, model=model), mesh)
         tg, ts = _annotate_tile_geom(rw.graph, ta)
         rw = replace(rw, graph=tg)
+        wits.extend(rw.witnesses)
         refs: list[EntrypointRef] = []
         slots: list[dict[str, Any]] = []
         wsb = 0
@@ -358,8 +359,21 @@ def lift_fx_graph_module(gm: Any, mesh: DeviceMesh, *, name: str = "fx_lifted", 
             if op_k == OpAlgebraicKind.CONTRACTION and "tensor_type" not in meta and ((meta["parallel_style"] == "row") if "parallel_style" in meta else ("rowparallellinear" in op or "o_proj" in op or "o_proj" in str(fn.target).split("."))):
                 lay = replace(lay, reduction=ReductionState.partial_sum(*tp_axes))
             attrs: dict[str, Any] = {"target": op, "args": args, "kwargs": kwargs, **({"namespace": ns} if ns else {}), **({"canonical_op": raw} if "::" in raw else {}), **({f"is_{op}": True} if op in ("parallel_fork", "parallel_join") else {}), **({"is_collective": True} if op in ("router_subspace_allreduce", "all_reduce_sum", "all_reduce") else {})}
+            for codec_key in ("weight_codec", "kv_codec", "wire_codec_expr"):
+                if (cv := meta.get(codec_key)) is not None:
+                    attrs[codec_key] = cv
+            raw_wc = meta.get("wire_codec")
+            if raw_wc is None and (wce := meta.get("wire_codec_expr")) is not None:
+                raw_wc = codec_expr_to_wire_codec_name(wce) if isinstance(wce, CodecExpr) else str(wce)
+            if isinstance(raw_wc, CodecExpr):
+                attrs.setdefault("wire_codec_expr", raw_wc)
+                node_wire_codec = codec_expr_to_wire_codec_name(raw_wc)
+            elif isinstance(raw_wc, str) and raw_wc.strip():
+                node_wire_codec = raw_wc.strip()
+            else:
+                node_wire_codec = DEFAULT_STORAGE_CODEC_ID
             rk = fn.kwargs.get("top_k", fn.args[7] if len(fn.args) > 7 else 8) if op == "moe_routed_wcodec" else 8
-            nodes.append(TypedIRNode(fn.name, op_k, tuple(in_nms), fn.name, tuple(replace(vals[n], reduction=ReductionState.concrete()) for n in in_nms), lay, top_k=rk if (isinstance(rk, int) and not isinstance(rk, bool)) else 8, attrs=attrs))
+            nodes.append(TypedIRNode(fn.name, op_k, tuple(in_nms), fn.name, tuple(replace(vals[n], reduction=ReductionState.concrete()) for n in in_nms), lay, wire_codec=node_wire_codec, top_k=rk if (isinstance(rk, int) and not isinstance(rk, bool)) else 8, attrs=attrs))
             vals[fn.name] = lay
     g = TypedLayerGraph(name, in_types, tuple(nodes), outs)
     type_check_graph(g, mesh)

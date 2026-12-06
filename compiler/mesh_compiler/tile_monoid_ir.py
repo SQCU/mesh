@@ -391,6 +391,7 @@ class ParetoTilePlan:
     est_regs_per_thread: int; active_tgs_per_cu: int; total_tgs: int; arithmetic_intensity: float
     est_us: float; uses_hw_oob_zero: bool; bank_conflict_degree: int = 1; exec_mode: str = "mma"
     lowering_isa: LoweringISA = LoweringISA.SM120_TC_JIT_UNSPLIT; exec_codomain: str = "bf16"; lut_sram_bytes: int = 0
+    warp_grid: tuple[int, int] = (0, 0); vector_lanes: int = 0; use_vec_4sg: bool = False
 
 
 @dataclass(frozen=True)
@@ -490,17 +491,51 @@ def _overwrite_monoid(m: int, n: int) -> MonoidSpec: return MonoidSpec(ALGEBRA_R
 def _uniform_tensor(name: str, shape: tuple[int, ...], atom: TensorAtom, basis: str = "id") -> TensorType: return TensorType(name, shape, MixedTensorDomain.uniform(shape[-1], atom, basis=basis), _row_major_layout(shape, atom))
 
 
+_INTERNAL_LIFT_ATTR_KEYS = frozenset({
+    "contract", "tile_program", "streaming_softmax", "streaming_softmax_splitkv",
+    "indirect_domain", "dual_view_kv", "dual_view_morphism", "collective_spec",
+    "weight_codec", "kv_codec", "codec_expr", "selected_plan", "solver_plan",
+    "pareto_frontier", "ops", "epilogue_ops", "epilogue_op_kinds",
+})
+
+
 def lift_streaming_softmax_to_tile_ir(sc: StreamingSoftmaxContract, *, fp_contract: FpContract = FpContract.FMA_FUSED) -> TileMonoidProgram:
     B, Q, KV, Dk, Dv = max(1, int(sc.total_batch)), int(sc.Q_len), int(sc.KV_len), int(sc.D_k), int(sc.D_v)
     qd, kd, vd = (sc.q_domain or MixedTensorDomain.uniform(Dk, TensorAtom.BF16)), (sc.k_domain or sc.q_domain or MixedTensorDomain.uniform(Dk, TensorAtom.BF16)), (sc.v_domain or MixedTensorDomain.uniform(Dv, TensorAtom.BF16))
-    tQ, tK, tV = TensorType("Q", (B, Q, Dk), qd, _row_major_layout((B, Q, Dk), qd.primary_atom)), TensorType("K", (B, KV, Dk), kd, _row_major_layout((B, KV, Dk), kd.primary_atom)), TensorType("V", (B, KV, Dv), vd, _row_major_layout((B, KV, Dv), vd.primary_atom))
+    q_bs = int(sc.batch_strides_q[-1]) if sc.batch_strides_q else Q * Dk
+    k_bs = int(sc.batch_strides_k[-1]) if sc.batch_strides_k else KV * Dk
+    v_bs = int(sc.batch_strides_v[-1]) if sc.batch_strides_v else KV * Dv
+    o_bs = int(sc.batch_strides_o[-1]) if sc.batch_strides_o else Q * Dv
+    tQ = TensorType("Q", (B, Q, Dk), qd, LayoutMorphism((B, Q, Dk), (q_bs, int(sc.stride_q_m), int(sc.stride_q_d)), _ATOM_BYTES.get(qd.primary_atom, 2)))
+    tK = TensorType("K", (B, KV, Dk), kd, LayoutMorphism((B, KV, Dk), (k_bs, int(sc.stride_k_l), int(sc.stride_k_d)), _ATOM_BYTES.get(kd.primary_atom, 2)))
+    tV = TensorType("V", (B, KV, Dv), vd, LayoutMorphism((B, KV, Dv), (v_bs, int(sc.stride_v_l), int(sc.stride_v_d)), _ATOM_BYTES.get(vd.primary_atom, 2)))
     p_atom = vd.primary_atom if (vd.is_uniform and vd.primary_atom in (TensorAtom.FP8_E4M3, TensorAtom.INT8_SYM, TensorAtom.NVFP4_E2M1, TensorAtom.INT4_SYM)) else TensorAtom.BF16
-    tP, tO = _uniform_tensor("P", (B, Q, KV), p_atom), _uniform_tensor("O", (B, Q, Dv), TensorAtom.BF16)
+    tP = _uniform_tensor("P", (B, Q, KV), p_atom)
+    tO = TensorType("O", (B, Q, Dv), MixedTensorDomain.uniform(Dv, TensorAtom.BF16), LayoutMorphism((B, Q, Dv), (o_bs, int(sc.stride_o_m), int(sc.stride_o_d)), _ATOM_BYTES.get(TensorAtom.BF16, 2)))
     g = AffineGuard.combine(*([AffineGuard.bounds(KV)] + ([AffineGuard.causal(int(sc.causal_diag))] if sc.causal else []) + ([AffineGuard.window(int(sc.window_size))] if int(sc.window_size) > 0 else [])))
     smod = MapCoordNode("S_mod", "S_qk", ("q_idx", "k_idx"), "score_mod", (("scale", float(sc.scale)), ("softcap", float(sc.softcap)), ("causal", bool(sc.causal)), ("causal_diag", int(sc.causal_diag)), ("window_size", int(sc.window_size))), g, fp_contract)
     fold = MonoidFoldNode("kv_fold", "k_blk", KV, 64, online_softmax_monoid(Q, Dv), (ContractNode("S_qk", tQ, tK, Q, KV, Dk, fp_contract=fp_contract), smod, ContractNode("O_pv", tP, tV, Q, Dv, KV, fp_contract=fp_contract)))
     ep = EpilogueNode("norm_lse", ("acc_o", "row_max", "row_sum"), "normalize_lse", (("save_lse", bool(sc.save_lse)),), tO)
-    return TileMonoidProgram(f"attn_b{B}_q{Q}_kv{KV}_d{Dk}x{Dv}", "streaming_softmax", B, Q, Dv, KV, (tQ, tK, tV), fold, ep, metadata=(("D_k", Dk), ("D_v", Dv), ("causal", bool(sc.causal)), ("window_size", int(sc.window_size)), ("softcap", float(sc.softcap)), ("save_lse", bool(sc.save_lse)), ("p_atom", int(p_atom))))
+    meta: list[tuple[str, Any]] = [
+        ("D_k", Dk), ("D_v", Dv), ("causal", bool(sc.causal)), ("causal_diag", int(sc.causal_diag)),
+        ("window_size", int(sc.window_size)), ("softcap", float(sc.softcap)), ("scale", float(sc.scale)),
+        ("save_lse", bool(sc.save_lse)), ("p_atom", int(p_atom)),
+        ("batch_dims", tuple(int(d) for d in sc.batch_dims)),
+        ("batch_strides_q", tuple(int(s) for s in sc.batch_strides_q)),
+        ("batch_strides_k", tuple(int(s) for s in sc.batch_strides_k)),
+        ("batch_strides_v", tuple(int(s) for s in sc.batch_strides_v)),
+        ("batch_strides_o", tuple(int(s) for s in sc.batch_strides_o)),
+        ("stride_q_m", int(sc.stride_q_m)), ("stride_q_d", int(sc.stride_q_d)),
+        ("stride_k_l", int(sc.stride_k_l)), ("stride_k_d", int(sc.stride_k_d)),
+        ("stride_v_l", int(sc.stride_v_l)), ("stride_v_d", int(sc.stride_v_d)),
+        ("stride_o_m", int(sc.stride_o_m)), ("stride_o_d", int(sc.stride_o_d)),
+        ("adjoint_scatter", bool(sc.adjoint_scatter)),
+    ]
+    if sc.index_gather is not None:
+        meta.append(("index_gather", sc.index_gather))
+    if sc.schedule is not None:
+        meta.append(("schedule", sc.schedule))
+    return TileMonoidProgram(f"attn_b{B}_q{Q}_kv{KV}_d{Dk}x{Dv}", "streaming_softmax", B, Q, Dv, KV, (tQ, tK, tV), fold, ep, metadata=tuple(meta))
 
 
 def lift_contract_to_tile_ir(
@@ -536,6 +571,7 @@ def lift_contract_to_tile_ir(
     ep_params: list[tuple[str, Any]] = [
         ("alpha", eff_alpha), ("beta", float(ec.scale_b)), ("softcap", eff_softcap),
         ("act", eff_act), ("sym_upper_mirror", bool(ec.sym_upper_mirror)),
+        ("debias_scheme", str(ec.debias_scheme)),
     ]
     if bool(ad_m.get("has_bias", False)):
         ep_params.append(("has_bias", True))
@@ -543,34 +579,52 @@ def lift_contract_to_tile_ir(
         ep_params.append(("epilogue_ops", ep_names))
     if "walsh_row" in ad_m:
         ep_params.append(("walsh_row", int(ad_m["walsh_row"]) & 63))
+    if "rad_sign_mask" in ad_m and ad_m["rad_sign_mask"] is not None:
+        ep_params.append(("rad_sign_mask", int(ad_m["rad_sign_mask"]) & ((1 << 64) - 1)))
+    if "emit_fwht64" in ad_m:
+        ep_params.append(("emit_fwht64", bool(ad_m["emit_fwht64"])))
+    if ad_m.get("ortho_transform") is not None:
+        ep_params.append(("ortho_transform", ad_m["ortho_transform"]))
     ep = EpilogueNode("gemm_ep", ("acc",), "linear_epilogue", tuple(ep_params), tO)
-    meta: list[tuple[str, Any]] = [
-        ("sym_upper_mirror", bool(ec.sym_upper_mirror)),
-        ("has_accum", bool(ec.accum_src is not None and (float(ec.scale_b) != 0.0 or ec.epilogue.accum_out))),
-        ("trans_a", bool(ec.trans_a)), ("trans_b", bool(ec.trans_b)),
-        ("k_raw", int(ad.effective_k_raw)), ("has_perm", bool(ad.has_perm)),
-    ]
+    meta_d: dict[str, Any] = {
+        "sym_upper_mirror": bool(ec.sym_upper_mirror),
+        "has_accum": bool(ec.accum_src is not None and (float(ec.scale_b) != 0.0 or ec.epilogue.accum_out)),
+        "trans_a": bool(ec.trans_a),
+        "trans_b": bool(ec.trans_b),
+        "k_raw": int(ad.effective_k_raw),
+        "has_perm": bool(ad.has_perm),
+        "debias_scheme": str(ec.debias_scheme),
+        "m_dims": tuple(int(d) for d in ec.m_dims),
+        "m_strides_a": tuple(int(s) for s in ec.m_strides_a),
+        "m_strides_o": tuple(int(s) for s in ec.m_strides_o),
+    }
+    if ec.accum_src is not None:
+        meta_d["accum_src"] = ec.accum_src
     if bool(ad_m.get("has_bias", False)):
-        meta.append(("has_bias", True))
+        meta_d["has_bias"] = True
     if ep_names:
-        meta.append(("epilogue_op_kinds", ep_names))
+        meta_d["epilogue_op_kinds"] = ep_names
     if "walsh_row" in ad_m:
-        meta.append(("walsh_row", int(ad_m["walsh_row"]) & 63))
+        meta_d["walsh_row"] = int(ad_m["walsh_row"]) & 63
     if "transfer_mode" in ad_m and str(ad_m["transfer_mode"]).strip():
-        meta.append(("transfer_mode", str(ad_m["transfer_mode"]).strip()))
+        meta_d["transfer_mode"] = str(ad_m["transfer_mode"]).strip()
     if "direct_ring_publish" in ad_m:
-        meta.append(("direct_ring_publish", bool(ad_m["direct_ring_publish"])))
+        meta_d["direct_ring_publish"] = bool(ad_m["direct_ring_publish"])
     elif str(ad_m.get("publish_mode", "")).strip().upper() == "DIRECT_RING":
-        meta.append(("direct_ring_publish", True))
+        meta_d["direct_ring_publish"] = True
     if "publish_mode" in ad_m and str(ad_m["publish_mode"]).strip():
-        meta.append(("publish_mode", str(ad_m["publish_mode"]).strip()))
+        meta_d["publish_mode"] = str(ad_m["publish_mode"]).strip()
     if "skip_fwht" in ad_m:
-        meta.append(("skip_fwht", bool(ad_m["skip_fwht"])))
+        meta_d["skip_fwht"] = bool(ad_m["skip_fwht"])
     if "act_codomain" in ad_m and str(ad_m["act_codomain"]).strip():
-        meta.append(("act_codomain", str(ad_m["act_codomain"]).strip().lower()))
-    for mk in ("wire_codec", "wire_codec_expr", "indirect_grid_edge", "indirect_edge", "indirect_offset_bytes", "indirect_max_grid", "predicate_edge", "ragged_offsets_edge", "indirect_grid_spec"):
-        if mk in ad_m and ad_m[mk] is not None and (not isinstance(ad_m[mk], str) or ad_m[mk].strip()):
-            meta.append((mk, ad_m[mk]))
+        meta_d["act_codomain"] = str(ad_m["act_codomain"]).strip().lower()
+    for mk, mv in ad_m.items():
+        ks = str(mk)
+        if ks in meta_d or ks in _INTERNAL_LIFT_ATTR_KEYS or ks.startswith("_"):
+            continue
+        if mv is None or (isinstance(mv, str) and not mv.strip()):
+            continue
+        meta_d[ks] = mv
     raw_ind = ad_m.get("indirect_domain")
     ind_dom = raw_ind if isinstance(raw_ind, IndirectTileDomain) else None
     raw_dv = ad_m.get("dual_view_kv", ad_m.get("dual_view_morphism"))
@@ -581,7 +635,7 @@ def lift_contract_to_tile_ir(
     kv_c = ad_m.get("kv_codec")
     return TileMonoidProgram(
         f"gemm_b{B}_m{M}_n{N}_k{K}", "gemm", B, M, N, K, (tA, tB), fold, ep,
-        collective_spec=coll_spec, metadata=tuple(meta), indirect_domain=ind_dom,
+        collective_spec=coll_spec, metadata=tuple(meta_d.items()), indirect_domain=ind_dom,
         dual_view_kv=dv_kv, weight_codec=w_codec, kv_codec=kv_c,
     )
 
@@ -828,8 +882,27 @@ def pass_split_reduction_axis(prog: TileMonoidProgram, splits: int, *, axis: str
         s1_strip = s1_strip + ("softcap", "alpha", "scale")
     for kd in s1_strip:
         s1_m.pop(kd, None)
-    s1 = replace(prog, name=f"{prog.name}_split{ns}_stage1", fold=replace(prog.fold, name=f"{prog.fold.name}_split{ns}_s1", axis=ax, split_factor=ns, requires_combine=True), epilogue=EpilogueNode(f"{prog.epilogue.name}_partial_carrier", mon.carrier_names, "store_partial_carrier", (("splits", ns), ("deferred_epilogue", True), ("original_epilogue_kind", prog.epilogue.expr_kind)), s1_out), metadata=tuple(s1_m.items()))
-    s2 = replace(prog, name=f"{prog.name}_split{ns}_stage2", k=ns, inputs=s2_in, fold=MonoidFoldNode(f"{prog.fold.name}_split{ns}_combine", "split_idx", ns, ns, mon, (), 1, (), False), epilogue=prog.epilogue, sram_layouts=(), pareto_frontier=(), selected_plan=None, metadata=tuple({**om, **sh_m, "split_stage": 2}.items()), indirect_domain=None, dual_view_kv=None, weight_codec=None, kv_codec=None)
+    s1 = replace(
+        prog,
+        name=f"{prog.name}_split{ns}_stage1",
+        fold=replace(prog.fold, name=f"{prog.fold.name}_split{ns}_s1", axis=ax, split_factor=ns, requires_combine=True),
+        epilogue=EpilogueNode(f"{prog.epilogue.name}_partial_carrier", mon.carrier_names, "store_partial_carrier", (("splits", ns), ("deferred_epilogue", True), ("original_epilogue_kind", prog.epilogue.expr_kind)), s1_out),
+        uniform_values=(), lane_values=(), async_schedule=(), alias_slices=(),
+        sram_layouts=(), pareto_frontier=(), selected_plan=None,
+        metadata=tuple(s1_m.items()),
+    )
+    s2 = replace(
+        prog,
+        name=f"{prog.name}_split{ns}_stage2",
+        k=ns,
+        inputs=s2_in,
+        fold=MonoidFoldNode(f"{prog.fold.name}_split{ns}_combine", "split_idx", ns, ns, mon, (), 1, (), False),
+        epilogue=prog.epilogue,
+        uniform_values=(), lane_values=(), async_schedule=(), alias_slices=(),
+        sram_layouts=(), pareto_frontier=(), selected_plan=None,
+        metadata=tuple({**om, **sh_m, "split_stage": 2}.items()),
+        indirect_domain=None, dual_view_kv=None, weight_codec=None, kv_codec=None,
+    )
     return SplitReductionPlan(prog, ns, ax, rngs, s1, s2, mon, is_ord)
 
 
@@ -868,15 +941,51 @@ def solve_zero_conflict_swizzle(row_bytes: int, sram_banks: int, bank_width_byte
 def pass_solve_sram_swizzle(prog: TileMonoidProgram, node: NodeArch) -> TileMonoidProgram:
     cu, p = node.primary_cu, prog.selected_plan
     bm, bn, bk = (p.bm, p.bn, p.bk) if p else (64, 64, 64)
-    dk_m = int(dict(prog.metadata).get("D_k", bk))
+    meta = dict(prog.metadata)
+    dk_m = int(meta.get("D_k", bk))
+    dv_m = int(meta.get("D_v", bn))
+    is_attn = prog.monoid.requires_rescaling and prog.monoid.combine_kind == "online_softmax"
+    cnodes = [n for n in prog.fold.body if isinstance(n, ContractNode)]
+    existing_layouts = dict(prog.sram_layouts)
     out = []
-    for inp in prog.inputs:
-        bpe, cols, rows = max(1, int(math.ceil(_domain_avg_bpe(inp.domain)))), (bk if inp.name in ("A", "B", "H", "W") else dk_m), (bm if inp.name in ("Q", "A", "H") else bn)
+    for idx, inp in enumerate(prog.inputs):
+        bpe = max(1, int(math.ceil(_domain_avg_bpe(inp.domain))))
+        if is_attn:
+            if idx == 0:
+                rows = bm
+                cols = int(inp.shape[-1]) if inp.shape else dk_m
+            elif idx == 1:
+                rows = bk
+                cols = int(inp.shape[-1]) if inp.shape else dk_m
+            else:
+                rows = bk
+                cols = int(inp.shape[-1]) if inp.shape else dv_m
+        elif cnodes:
+            c0 = cnodes[0]
+            if inp == c0.lhs or (idx == 0 and inp != c0.rhs):
+                rows, cols = bm, bk
+            elif inp == c0.rhs or idx == 1:
+                rows, cols = bn, bk
+            else:
+                rows = min(bm, max(1, int(inp.shape[-2]))) if len(inp.shape) >= 2 else 1
+                cols = min(bk, max(1, int(inp.shape[-1]))) if inp.shape else bk
+        else:
+            if len(inp.shape) >= 2:
+                rows = min(bm, max(1, int(inp.shape[-2])))
+                cols = min(bk, max(1, int(inp.shape[-1])))
+            elif len(inp.shape) == 1:
+                rows = 1
+                cols = min(bk, max(1, int(inp.shape[0])))
+            else:
+                rows, cols = bm, bk
         if p is not None:
             bits, base, shift = int(p.swizzle_bits), int(p.swizzle_base), int(p.swizzle_shift)
         else:
             bits, base, shift, _ = solve_zero_conflict_swizzle(max(32, cols * bpe), cu.sram_banks, cu.sram_bank_width_bytes, 16)
-        out.append((f"s_{inp.name}", LayoutMorphism((rows, cols), (cols, 1), bpe, bits, base, shift)))
+        skey = f"s_{inp.name}"
+        prev_lm = existing_layouts.get(skey)
+        off_b = int(prev_lm.offset_bytes) if prev_lm is not None else 0
+        out.append((skey, LayoutMorphism((rows, cols), (cols, 1), bpe, bits, base, shift, off_b)))
     return replace(prog, sram_layouts=tuple(out))
 
 
@@ -1006,30 +1115,185 @@ def _extract_mixed_stratum_dims(prog: TileMonoidProgram) -> tuple[int, int, int]
     return (k_bf, k_q, qb) if (k_bf > 0 and k_q >= 64 and (k_q % 64) == 0) else None
 
 
-def _is_apple_gpu_node(node: NodeArch) -> bool: return node.primary_cu.usable_sram_bytes < 64 * 1024
-def _apple_ane_tflops(node: NodeArch) -> float: return max(0.0, float(ex)) if (ex := getattr(node, "ane_tflops", None)) is not None else (19.0 * float(node.num_dies) if (_is_apple_gpu_node(node) and node.memory_model == "unified_zero_copy") else 0.0)
-def _apple_sme2_tflops(node: NodeArch) -> float: return max(0.0, float(ex)) if (ex := getattr(node, "cpu_sme2_tflops", None)) is not None else (4.5 * float(node.num_dies) if (_is_apple_gpu_node(node) and node.memory_model == "unified_zero_copy") else 0.0)
+def is_apple_gpu_node(node: NodeArch) -> bool:
+    """Canonical backend predicate distinguishing Apple Silicon GPU nodes from CUDA/SM120."""
+    backend = str(getattr(node, "backend", "") or "").strip().lower()
+    if any(tok in backend for tok in ("metal", "as5", "apple")):
+        return True
+    if any(tok in backend for tok in ("cuda", "sm120", "nvidia", "ptx", "rocm")):
+        return False
+    sku = str(getattr(node, "sku_id", "") or "").strip().lower()
+    if any(tok in sku for tok in ("apple", "m4", "m5", "m6", "as5", "metal")):
+        return True
+    if any(tok in sku for tok in ("sm120", "rtx", "cuda", "nvidia", "gb202")):
+        return False
+    return str(getattr(node, "memory_model", "") or "").strip().lower() == "unified_zero_copy"
+
+
+_is_apple_gpu_node = is_apple_gpu_node
+def _apple_ane_tflops(node: NodeArch) -> float: return max(0.0, float(ex)) if (ex := getattr(node, "ane_tflops", None)) is not None else (19.0 * float(node.num_dies) if (is_apple_gpu_node(node) and node.memory_model == "unified_zero_copy") else 0.0)
+def _apple_sme2_tflops(node: NodeArch) -> float: return max(0.0, float(ex)) if (ex := getattr(node, "cpu_sme2_tflops", None)) is not None else (4.5 * float(node.num_dies) if (is_apple_gpu_node(node) and node.memory_model == "unified_zero_copy") else 0.0)
 
 
 _NAX_SCALAR_ACTS = frozenset({"silu", "gelu", "relu", "tanh"})
+_TRIVIAL_EPILOGUE_EXPR_KINDS = frozenset({"", "identity", "linear_epilogue", "normalize_lse"})
+
+
+@dataclass(frozen=True)
+class CanonicalEpiloguePlan:
+    """Single canonical elaborated epilogue representation shared across IR, dispatch, and emitters."""
+
+    expr_kind: str
+    act: str | None
+    alpha: float
+    beta: float
+    softcap: float
+    has_bias: bool
+    has_residual: bool
+    op_kinds: tuple[str, ...]
+    ortho_transform: Any
+    emit_fwht64: bool
+    walsh_row: int
+    skip_fwht: bool
+    direct_ring_publish: bool
+    is_identity: bool
+    is_scalar_only: bool
+    has_non_trivial_ops: bool
+    rad_sign_mask: int = 0
+    has_fwht64: bool = False
+
+
+def _monoid_is_had64_homomorphic(monoid: MonoidSpec) -> bool:
+    mk = monoid.combine_kind
+    if mk in ("sum", "online_softmax", "online_lse"):
+        return True
+    if mk == "affine_scan":
+        return bool(monoid.is_block_scalar_gain)
+    return False
+
+
+def resolve_canonical_epilogue(prog: TileMonoidProgram) -> CanonicalEpiloguePlan:
+    """Resolve all epilogue parameters, activations, FWHT64 flags, and eligibility predicates once."""
+    ep = dict(prog.epilogue.params)
+    meta = dict(prog.metadata)
+    expr_k = str(getattr(prog.epilogue, "expr_kind", "") or "").strip().lower()
+
+    raw_ops: list[Any] = []
+    for src in (ep.get("ops"), ep.get("epilogue_ops"), ep.get("epilogue_op_kinds"), meta.get("epilogue_ops"), meta.get("epilogue_op_kinds")):
+        if isinstance(src, (tuple, list)):
+            raw_ops.extend(src)
+        elif src:
+            raw_ops.append(src)
+    op_list: list[str] = []
+    for item in raw_ops:
+        kind = str(getattr(item, "expr_kind", item) or "").strip().lower()
+        if kind and kind not in op_list:
+            op_list.append(kind)
+    op_kinds = tuple(op_list)
+
+    ep_alpha = float(ep["alpha"]) if ("alpha" in ep and ep["alpha"] is not None) else (float(ep["scale"]) if ("scale" in ep and ep["scale"] is not None) else 1.0)
+    meta_alpha = float(meta["alpha"]) if ("alpha" in meta and meta["alpha"] is not None) else (float(meta["scale"]) if ("scale" in meta and meta["scale"] is not None) else 1.0)
+    alpha = ep_alpha if ep_alpha != 1.0 else meta_alpha
+    beta = float(ep.get("beta", meta.get("beta", 0.0)) or 0.0)
+    ep_sc = float(ep.get("softcap", 0.0) or 0.0)
+    meta_sc = float(meta.get("softcap", 0.0) or 0.0)
+    softcap = ep_sc if ep_sc != 0.0 else meta_sc
+
+    has_bias = bool(ep.get("has_bias", False)) or bool(meta.get("has_bias", False))
+    has_accum = bool(ep.get("has_accum", False)) or bool(meta.get("has_accum", False))
+    has_residual = bool(ep.get("has_residual", False)) or bool(meta.get("has_residual", False)) or has_accum or (beta != 0.0)
+    ortho_transform = ep.get("ortho_transform", meta.get("ortho_transform", None))
+
+    raw_act = str(
+        ep.get("act", ep.get("activation", ep.get("act_kind", meta.get("act", meta.get("activation", meta.get("act_kind", ""))))))
+        or ""
+    ).strip().lower()
+    act_conflict = False
+    eff_act = raw_act
+    if expr_k in _NAX_SCALAR_ACTS:
+        if not eff_act:
+            eff_act = expr_k
+        elif eff_act != expr_k:
+            act_conflict = True
+    if not eff_act and len(op_kinds) == 1 and op_kinds[0] in _NAX_SCALAR_ACTS:
+        eff_act = op_kinds[0]
+    act: str | None = eff_act if eff_act else None
+
+    walsh_row = int(ep.get("walsh_row", meta.get("walsh_row", 0)) or 0) & 63
+    rad_sign_mask = int(ep.get("rad_sign_mask", meta.get("rad_sign_mask", 0)) or 0) & ((1 << 64) - 1)
+    has_fwht64 = (
+        bool(ep.get("emit_fwht64", meta.get("emit_fwht64", False)))
+        or bool(meta.get("needs_fwht", False))
+        or any(op in ("fwht64", "ifwht64") for op in op_kinds)
+        or (ortho_transform is not None and "fwht" in str(getattr(ortho_transform, "value", ortho_transform)).lower())
+        or any(
+            st.basis == "fwht64"
+            for t in (*prog.inputs, *((prog.epilogue.out_type,) if prog.epilogue.out_type is not None else ()))
+            for st in t.domain.strata
+        )
+    )
+    skip_fwht = bool(ep.get("skip_fwht", meta.get("skip_fwht", False)))
+    if prog.fabric_schedule is not None:
+        for edge in getattr(prog.fabric_schedule, "edges", ()):
+            if edge.wire_codec.basis == "fwht64":
+                has_fwht64 = True
+            if edge.skip_encode_fwht or edge.skip_decode_fwht:
+                skip_fwht = True
+    if skip_fwht and not _monoid_is_had64_homomorphic(prog.monoid):
+        skip_fwht = False
+    emit_fwht64 = bool(has_fwht64 and not skip_fwht)
+
+    direct_ring_publish = bool(ep.get("direct_ring_publish", meta.get("direct_ring_publish", False))) or (
+        str(ep.get("publish_mode", meta.get("publish_mode", ""))).strip().upper() == "DIRECT_RING"
+    )
+
+    is_scalar_only = (
+        not has_bias
+        and not has_residual
+        and ortho_transform is None
+        and not act_conflict
+        and (expr_k in _TRIVIAL_EPILOGUE_EXPR_KINDS or expr_k in _NAX_SCALAR_ACTS)
+        and (act is None or act in _NAX_SCALAR_ACTS)
+        and all(op in _NAX_SCALAR_ACTS for op in op_kinds)
+        and len(op_kinds) <= 1
+        and (act is None or all(op == act for op in op_kinds))
+    )
+    is_identity = (
+        is_scalar_only
+        and expr_k in _TRIVIAL_EPILOGUE_EXPR_KINDS
+        and act is None
+        and not op_kinds
+        and alpha == 1.0
+        and beta == 0.0
+        and softcap == 0.0
+    )
+    has_non_trivial_ops = not is_identity
+
+    return CanonicalEpiloguePlan(
+        expr_kind=expr_k,
+        act=act,
+        alpha=alpha,
+        beta=beta,
+        softcap=softcap,
+        has_bias=has_bias,
+        has_residual=has_residual,
+        op_kinds=op_kinds,
+        ortho_transform=ortho_transform,
+        emit_fwht64=emit_fwht64,
+        walsh_row=walsh_row,
+        skip_fwht=skip_fwht,
+        direct_ring_publish=direct_ring_publish,
+        is_identity=is_identity,
+        is_scalar_only=is_scalar_only,
+        has_non_trivial_ops=has_non_trivial_ops,
+        rad_sign_mask=rad_sign_mask,
+        has_fwht64=has_fwht64,
+    )
 
 
 def _program_epilogue_ops(prog: TileMonoidProgram) -> tuple[str, ...]:
-    """Collect all normalized epilogue op kinds across ``prog.epilogue`` and ``prog.metadata``."""
-    ep = dict(prog.epilogue.params)
-    meta = dict(prog.metadata)
-    raw: list[Any] = []
-    for src in (ep.get("ops"), ep.get("epilogue_ops"), ep.get("epilogue_op_kinds"), meta.get("epilogue_ops"), meta.get("epilogue_op_kinds")):
-        if isinstance(src, (tuple, list)):
-            raw.extend(src)
-        elif src:
-            raw.append(src)
-    ops: list[str] = []
-    for item in raw:
-        kind = str(getattr(item, "expr_kind", item) or "").strip().lower()
-        if kind and kind not in ops:
-            ops.append(kind)
-    return tuple(ops)
+    """Collect all normalized epilogue op kinds via ``resolve_canonical_epilogue``."""
+    return resolve_canonical_epilogue(prog).op_kinds
 
 
 def _program_has_non_trivial_epilogue(
@@ -1039,33 +1303,14 @@ def _program_has_non_trivial_epilogue(
     allowed_expr_kinds: tuple[str, ...] = ("identity", "linear_epilogue", "normalize_lse"),
 ) -> bool:
     """Return True if ``prog`` has fused/non-trivial epilogue ops beyond what a restricted emitter can emit."""
-    ep = dict(prog.epilogue.params)
-    meta = dict(prog.metadata)
-    ep_ops = _program_epilogue_ops(prog)
-    expr_k = str(getattr(prog.epilogue, "expr_kind", "") or "").strip().lower()
-    has_buf_ep = float(ep.get("beta", 0.0)) != 0.0 or bool(ep.get("has_bias", False)) or bool(meta.get("has_bias", False)) or bool(meta.get("has_accum", False))
-    if has_buf_ep or ep.get("ortho_transform") is not None:
-        return True
-    act = str(ep.get("act", ep.get("activation", meta.get("act", meta.get("activation", "")))) or "").strip().lower()
-    if expr_k not in allowed_expr_kinds:
-        if allow_scalar_only and expr_k in _NAX_SCALAR_ACTS:
-            if not act:
-                act = expr_k
-            elif act != expr_k:
-                return True
-        else:
+    plan = resolve_canonical_epilogue(prog)
+    allowed = frozenset(k.strip().lower() for k in allowed_expr_kinds)
+    if plan.expr_kind not in allowed:
+        if not (allow_scalar_only and plan.expr_kind in _NAX_SCALAR_ACTS and plan.is_scalar_only):
             return True
     if allow_scalar_only:
-        if act and act not in _NAX_SCALAR_ACTS:
-            return True
-        if any(op not in _NAX_SCALAR_ACTS for op in ep_ops):
-            return True
-        if len(ep_ops) > 1 or (act and any(op != act for op in ep_ops)):
-            return True
-        return False
-    if ep_ops or act:
-        return True
-    return float(ep.get("softcap", 0.0)) != 0.0 or float(ep.get("alpha", ep.get("scale", 1.0))) != 1.0
+        return not plan.is_scalar_only
+    return plan.has_non_trivial_ops
 
 
 def _is_simple_c0_contract(prog: TileMonoidProgram, *, allow_scalar_epilogue: bool = False) -> bool:
@@ -1124,13 +1369,61 @@ def _resolve_default_exec_codomain(prog: TileMonoidProgram, node: NodeArch, sops
     return ("bf16" if node.supports_mma(HwOperand.BF16) else "f32") if op is None else ("bf16" if op is HwOperand.F16 else op.value)
 
 
+_SM120_PREFERRED_WARP_GRIDS: dict[tuple[int, int, int], tuple[int, int]] = {
+    (128, 128, 8): (4, 2),
+    (128, 64, 4): (4, 1),
+    (64, 128, 4): (2, 2),
+    (64, 64, 4): (2, 2),
+}
+
+
+def _solve_sm120_warp_grid(bm: int, bn: int, num_subgroups: int) -> tuple[int, int] | None:
+    nsg = int(num_subgroups)
+    if nsg <= 0:
+        return None
+    if (pref := _SM120_PREFERRED_WARP_GRIDS.get((int(bm), int(bn), nsg))) is not None:
+        wm, wn = pref
+        if (bm % (16 * wm)) == 0 and (bn % (8 * wn)) == 0:
+            return (wm, wn)
+    cands: list[tuple[int, int, int]] = []
+    for cand_wm in range(1, nsg + 1):
+        if (nsg % cand_wm) != 0:
+            continue
+        cand_wn = nsg // cand_wm
+        if (bm % (16 * cand_wm)) == 0 and (bn % (8 * cand_wn)) == 0:
+            cands.append((abs((bm // cand_wm) - (bn // cand_wn)), -cand_wm, cand_wm))
+    if not cands:
+        return None
+    cands.sort()
+    wm = cands[0][2]
+    return (wm, nsg // wm)
+
+
+def _solve_apple_sg8x8_grid(bm: int, bn: int, num_subgroups: int, *, mma_m: int = 8, mma_n: int = 8) -> tuple[int, int] | None:
+    nsg = int(num_subgroups)
+    if nsg <= 0:
+        return None
+    best: tuple[tuple[int, int, int, int], int, int] | None = None
+    sg_m = 1
+    while sg_m <= nsg:
+        if (nsg % sg_m) == 0:
+            sg_n = nsg // sg_m
+            if (bm % (sg_m * mma_m)) == 0 and (bn % (sg_n * mma_n)) == 0:
+                tm, tn = bm // sg_m, bn // sg_n
+                key = (tm + tn, abs(tm - tn), abs(sg_m - sg_n), sg_m)
+                if best is None or key < best[0]:
+                    best = (key, sg_m, sg_n)
+        sg_m *= 2
+    return (best[1], best[2]) if best is not None else None
+
+
 def _evaluate_candidate_plan(
     prog: TileMonoidProgram, node: NodeArch, bm: int, bn: int, bk: int, stages: int,
     num_subgroups: int, q_in_regs: bool, *, split_override: int | None = None,
     exec_mode: str = "mma", lowering_isa: LoweringISA,
     codec_profile: tuple[float, int, float, str] | None = None,
 ) -> ParetoTilePlan | None:
-    cu, is_apple = node.primary_cu, _is_apple_gpu_node(node)
+    cu, is_apple = node.primary_cu, is_apple_gpu_node(node)
     is_ane, is_sme2 = lowering_isa is LoweringISA.APPLE_ANE, lowering_isa is LoweringISA.APPLE_SME2
     is_offload, threads = (is_ane or is_sme2), num_subgroups * cu.warp_size
     if threads > cu.max_threads_per_tg or threads <= 0:
@@ -1143,6 +1436,37 @@ def _evaluate_candidate_plan(
         ref = next((s.mma_spec for s in sops if s.mma_spec is not None), None) or cu.mma_for(HwOperand.BF16)
         if ref is None or bm < ref.tile_m or bn < ref.tile_n:
             return None
+    warp_grid: tuple[int, int] = (0, 0)
+    if (not is_apple) and exec_mode == "mma" and not is_offload:
+        wg_sm = _solve_sm120_warp_grid(bm, bn, num_subgroups)
+        if wg_sm is None:
+            if lowering_isa in (LoweringISA.SM120_TC_JIT_UNSPLIT, LoweringISA.SM120_TC_JIT_SPLITK):
+                return None
+            warp_grid = (num_subgroups, 1)
+        else:
+            warp_grid = wg_sm
+    elif lowering_isa in (LoweringISA.APPLE_AIR_SG8X8, LoweringISA.APPLE_AIR_SPLIT_REDUCE):
+        wg_ap = _solve_apple_sg8x8_grid(bm, bn, num_subgroups, mma_m=8, mma_n=8)
+        if wg_ap is None:
+            if not is_attn:
+                return None
+            warp_grid = (num_subgroups, 1)
+        else:
+            warp_grid = wg_ap
+    use_vec_4sg = False
+    vector_lanes = 0
+    if prog.kind == "repr_convert":
+        src_a = prog.inputs[0].primary_atom if prog.inputs else TensorAtom.BF16
+        dst_a = prog.epilogue.out_type.primary_atom if prog.epilogue.out_type is not None else src_a
+        needs_gauge = bool(dict(prog.metadata).get("needs_gauge", False))
+        use_vec_4sg = (
+            src_a == TensorAtom.BF16
+            and dst_a == TensorAtom.BF16
+            and not needs_gauge
+            and (int(prog.n) % 64) == 0
+            and int(num_subgroups) >= 4
+        )
+        vector_lanes = 2 if use_vec_4sg else 1
     ac = prog.kv_codec if is_attn else prog.weight_codec
     skip_fwht = bool(dict(prog.metadata).get("skip_fwht", False))
     if codec_profile is None and ac is not None:
@@ -1301,7 +1625,7 @@ def _evaluate_candidate_plan(
     t_comb = ((float(total_tgs) * float(bm * bn * 4) * 4.0) / (alu_tf * 1e6) + 0.03 * max(t_comp, t_mem)) if intra_ks4 else ((node.launch_alpha_us if sp > 1 else 0.0) if is_c2 else ((node.launch_alpha_us + (prog.batch * prog.m * prog.n * 8.0 * sp) / (eff_bw * 1e9) * 1e6) if sp > 1 else 0.0))
     bits, base, shift, deg = solve_zero_conflict_swizzle(swz_row, cu.sram_banks, cu.sram_bank_width_bytes)
     tag = f"{lowering_isa.value}_{bm}x{bn}x{bk}_s{stages}_sg{num_subgroups}_sk{sp}{'_qreg' if q_in_regs else ''}"
-    return ParetoTilePlan(tag, bm, bn, bk, stages, num_subgroups, sp, q_in_regs, bits, base, shift, sram_b, est_regs, active_tgs, total_tgs, round(ai, 2), round(l_us + max(t_comp, t_mem, t_dep_us) + t_comb, 3), _cu_supports_hw_oob_zero(cu), deg, exec_mode, lowering_isa, exec_cd, lut_b)
+    return ParetoTilePlan(tag, bm, bn, bk, stages, num_subgroups, sp, q_in_regs, bits, base, shift, sram_b, est_regs, active_tgs, total_tgs, round(ai, 2), round(l_us + max(t_comp, t_mem, t_dep_us) + t_comb, 3), _cu_supports_hw_oob_zero(cu), deg, exec_mode, lowering_isa, exec_cd, lut_b, warp_grid, vector_lanes, use_vec_4sg)
 
 
 def pass_select_pareto_tile_plans(prog: TileMonoidProgram, node: NodeArch, *, max_frontier: int = 6, measure_fn: Callable[[ParetoTilePlan], float] | None = None) -> TileMonoidProgram:
@@ -1422,12 +1746,10 @@ def pass_select_pareto_tile_plans(prog: TileMonoidProgram, node: NodeArch, *, ma
             frontier.append(c)
         if len(frontier) >= max_frontier:
             break
+    if measure_fn is not None and frontier:
+        frontier = [replace(c, est_us=round(float(measure_fn(c)), 3)) for c in frontier]
+        frontier.sort(key=lambda c: (c.est_us, -c.active_tgs_per_cu, -c.arithmetic_intensity))
     selected = frontier[0] if frontier else None
-    if measure_fn is not None and len(frontier) > 1:
-        best_us = float("inf")
-        for c in frontier:
-            if (mu := float(measure_fn(c))) < best_us:
-                best_us, selected = mu, replace(c, est_us=round(mu, 3))
     new_fold = replace(prog.fold, tile_size=selected.bk, split_factor=selected.split_factor, requires_combine=(selected.split_factor > 1)) if selected else prog.fold
     return replace(prog, fold=new_fold, pareto_frontier=tuple(frontier), selected_plan=selected)
 
@@ -1439,8 +1761,9 @@ def pass_select_pareto_tile_plans(prog: TileMonoidProgram, node: NodeArch, *, ma
 
 def pass_schedule_async_collectives(prog: TileMonoidProgram, node: NodeArch, collective: ClusterCollectiveSpec | None = None, fabric: InterconnectFabric | None = None, participants: Sequence[Placement] | None = None) -> TileMonoidProgram:
     spec = collective or prog.collective_spec
+    arch_name = prog.arch_name or node.sku_id
     if spec is None or int(spec.world_size) <= 1:
-        return replace(prog, collective_spec=spec, collective_schedule=(), fabric_schedule=None, est_exposed_comm_us=0.0)
+        return replace(prog, arch_name=arch_name, collective_spec=spec, collective_schedule=(), fabric_schedule=None, est_exposed_comm_us=0.0)
     ac = int(spec.alg_op.alg_class)
     if ac not in (ALG_C0_COMM, ALG_C1_LIFTED, ALG_C2_INTERVAL):
         raise LinearTypestateError(f"Unsupported collective algebraic class: {ac}")
@@ -1458,13 +1781,14 @@ def pass_schedule_async_collectives(prog: TileMonoidProgram, node: NodeArch, col
         eff_fab = fabric
         nodes = sorted({lk.src_node for lk in eff_fab.links} | {lk.dst_node for lk in eff_fab.links})
         eff_parts = tuple(participants) if participants is not None else (tuple(Placement(n, 0, f"node_{n}") for n in nodes[:ws]) if len(nodes) >= ws else tuple(Placement(nodes[0] if nodes else 0, r, f"gpu_{r}") for r in range(ws)))
-    edges = pass_decompose_hierarchical_collective(spec.group_name, eff_parts, num_rows=rows, row_elems=cols, monoid_kind=mk, alg_class=ac, fabric=eff_fab, aux_bytes_per_row=aux_b, compute_overlap_us=(prog.selected_plan.est_us if prog.selected_plan else 50.0), broadcast_result=True)
+    fallback_overlap = max(50.0, float(node.launch_alpha_us))
+    edges = pass_decompose_hierarchical_collective(spec.group_name, eff_parts, num_rows=rows, row_elems=cols, monoid_kind=mk, alg_class=ac, fabric=eff_fab, aux_bytes_per_row=aux_b, compute_overlap_us=(prog.selected_plan.est_us if prog.selected_plan else fallback_overlap), broadcast_result=True)
     if spec.pipeline_tiles > 0:
         edges = tuple(replace(e, preferred_chunks=int(spec.pipeline_tiles)) for e in edges)
     fs = pass_schedule_fabric_tile_transfers(edges, eff_fab)
     ops = [CollectiveOp("publish_tile" if o.kind == "tile_publish" else "await_collective", CollectiveStageToken(o.token.token_id, spec.group_name, o.token.chunk_id, o.token.slot_id, o.edge.wire_codec, o.token.alg_class, op_id, o.token.wire_bytes, o.token.row_lo, o.token.row_hi), overlapped_with_compute=(len(fs.ops) > 2)) for o in fs.ops]
     verify_linear_collective_tokens(ops)
-    return replace(prog, collective_spec=replace(spec, pipeline_tiles=max((nc for _, nc in fs.chunk_counts), default=1)), collective_schedule=tuple(ops), fabric_schedule=fs, est_exposed_comm_us=fs.est_exposed_comm_us)
+    return replace(prog, arch_name=arch_name, collective_spec=replace(spec, pipeline_tiles=max((nc for _, nc in fs.chunk_counts), default=1)), collective_schedule=tuple(ops), fabric_schedule=fs, est_exposed_comm_us=fs.est_exposed_comm_us)
 
 
 def compile_tile_monoid_program(prog: TileMonoidProgram, node: NodeArch, *, measure_fn: Callable[[ParetoTilePlan], float] | None = None, collective: ClusterCollectiveSpec | None = None, fabric: InterconnectFabric | None = None, participants: Sequence[Placement] | None = None) -> TileMonoidProgram:
@@ -1480,37 +1804,65 @@ def _flip_params(params: tuple[tuple[str, Any], ...], flips: dict[str, dict[Any,
     return tuple((k, flips[k][v] if (k in flips and v in flips[k]) else (not v if (k == "transition_transpose" and isinstance(v, bool) and k in flips) else v)) for k, v in params)
 
 
+def _transpose_last_two(layout: LayoutMorphism, fallback_shape: tuple[int, ...], atom: TensorAtom) -> LayoutMorphism:
+    r = len(layout.shape)
+    if r >= 2:
+        perm = tuple(range(r - 2)) + (r - 1, r - 2)
+        return layout.transpose(perm)
+    return _row_major_layout(fallback_shape, atom)
+
+
 def adjoint_tile_monoid_program(prog: TileMonoidProgram) -> TileMonoidProgram:
     ind, mon = prog.indirect_domain, prog.monoid
     fl = {"direction": {"dispatch": "combine", "combine": "dispatch", "forward": "backward", "backward": "forward"}, "ep_direction": {"dispatch": "combine", "combine": "dispatch"}, "index_map_kind": {"gather": "scatter", "scatter": "gather"}, "gather_scatter_mode": {"gather_gemm_scatter": "scatter_gemm_gather_bwd", "scatter_gemm_gather_bwd": "gather_gemm_scatter"}}
+    clear_sched: dict[str, Any] = {
+        "uniform_values": (),
+        "lane_values": (),
+        "async_schedule": (),
+        "alias_slices": (),
+        "sram_layouts": (),
+        "pareto_frontier": (),
+        "selected_plan": None,
+        "collective_schedule": (),
+        "fabric_schedule": None,
+        "est_exposed_comm_us": 0.0,
+    }
     if ind is not None and ind.mode == "ragged_ep":
         is_d, n_in, n_out = (ind.direction == "dispatch"), (prog.epilogue.out_type or prog.inputs[0]), (prog.inputs[0] if prog.inputs else prog.epilogue.out_type)
         nm = int(n_out.shape[0]) if (n_out and n_out.shape) else prog.m
         nb = tuple(replace(n, src_name=n_in.name, expr_kind="ep_combine" if is_d else "ep_dispatch", params=_flip_params(n.params, fl)) if isinstance(n, MapCoordNode) else n for n in prog.fold.body)
-        return replace(prog, kind="ragged_ep_combine" if is_d else "ragged_ep_dispatch", m=nm, inputs=(n_in,), fold=replace(prog.fold, monoid=sum_monoid(nm, prog.n), body=nb), epilogue=replace(prog.epilogue, expr_kind="ep_combine_reduce" if is_d else "ep_dispatch_pack", params=_flip_params(prog.epilogue.params, fl), out_type=n_out), sram_layouts=(), pareto_frontier=(), selected_plan=None, metadata=_flip_params(prog.metadata, fl), indirect_domain=replace(ind, gather_indices_buf=ind.scatter_indices_buf, scatter_indices_buf=ind.gather_indices_buf, direction="combine" if is_d else "dispatch"))
+        return replace(prog, kind="ragged_ep_combine" if is_d else "ragged_ep_dispatch", m=nm, inputs=(n_in,), fold=replace(prog.fold, monoid=sum_monoid(nm, prog.n), body=nb), epilogue=replace(prog.epilogue, expr_kind="ep_combine_reduce" if is_d else "ep_dispatch_pack", params=_flip_params(prog.epilogue.params, fl), out_type=n_out), metadata=_flip_params(prog.metadata, fl), indirect_domain=replace(ind, gather_indices_buf=ind.scatter_indices_buf, scatter_indices_buf=ind.gather_indices_buf, direction="combine" if is_d else "dispatch"), **clear_sched)
     if ind is not None and ind.mode == "grouped_moe":
         is_f, nn, nk = (ind.direction == "forward"), int(prog.k), int(prog.n)
         t_in, t_out, wo = (prog.epilogue.out_type or prog.inputs[0]), prog.inputs[0], (prog.inputs[1] if len(prog.inputs) > 1 else prog.inputs[0])
-        t_w = TensorType(wo.name, (prog.batch, nn, nk), MixedTensorDomain.uniform(nk, wo.primary_atom), _row_major_layout((prog.batch, nn, nk), wo.primary_atom), wo.uniformity)
+        t_w_layout = _transpose_last_two(wo.layout, (prog.batch, nn, nk), wo.primary_atom)
+        t_w = TensorType(wo.name, (prog.batch, nn, nk), wo.domain, t_w_layout, wo.uniformity)
         nb = tuple(replace(n, lhs=t_in, rhs=t_w, m=prog.m, n=nn, k=nk, stratum_ops=()) if isinstance(n, ContractNode) else replace(n, params=_flip_params(n.params, fl), guard=AffineGuard.bounds(nk)) for n in prog.fold.body)
         md = dict(_flip_params(prog.metadata, fl))
         md.update({"adjoint_of": "grouped_moe", "grad_roles": ("dX_scatter_add", "dW_grouped")}) if is_f else (md.pop("adjoint_of", None), md.pop("grad_roles", None))
-        return replace(prog, kind="grouped_moe_bwd" if is_f else "grouped_moe", n=nn, k=nk, inputs=(t_in, t_w), fold=replace(prog.fold, domain_extent=nk, monoid=sum_monoid(prog.m, nn), body=nb), epilogue=replace(prog.epilogue, expr_kind="grouped_moe_bwd_scatter_add" if is_f else "grouped_moe_epilogue", params=_flip_params(prog.epilogue.params, fl), out_type=t_out), sram_layouts=(), pareto_frontier=(), selected_plan=None, metadata=tuple(md.items()), indirect_domain=replace(ind, gather_indices_buf=ind.scatter_indices_buf, scatter_indices_buf=ind.gather_indices_buf, direction="backward" if is_f else "forward"))
+        return replace(prog, kind="grouped_moe_bwd" if is_f else "grouped_moe", n=nn, k=nk, inputs=(t_in, t_w), fold=replace(prog.fold, domain_extent=nk, monoid=sum_monoid(prog.m, nn), body=nb), epilogue=replace(prog.epilogue, expr_kind="grouped_moe_bwd_scatter_add" if is_f else "grouped_moe_epilogue", params=_flip_params(prog.epilogue.params, fl), out_type=t_out), metadata=tuple(md.items()), indirect_domain=replace(ind, gather_indices_buf=ind.scatter_indices_buf, scatter_indices_buf=ind.gather_indices_buf, direction="backward" if is_f else "forward"), **clear_sched)
     if mon.alg_class == ALG_C2_INTERVAL or mon.combine_kind in ("affine_scan", "matrix_scan"):
         df = {"direction": {"forward": "reverse", "reverse": "forward"}, "scan_direction": {"forward": "reverse", "reverse": "forward"}, "transition_transpose": {}}
         nb = tuple(replace(n, params=_flip_params(n.params, df)) if isinstance(n, MapCoordNode) else n for n in prog.fold.body)
         ml = list(_flip_params(prog.metadata, df))
         if not any(k == "scan_direction" for k, _ in ml):
             ml.append(("scan_direction", "reverse"))
-        return replace(prog, fold=replace(prog.fold, body=nb), epilogue=replace(prog.epilogue, params=_flip_params(prog.epilogue.params, df)), sram_layouts=(), pareto_frontier=(), selected_plan=None, metadata=tuple(ml))
+        return replace(prog, fold=replace(prog.fold, body=nb), epilogue=replace(prog.epilogue, params=_flip_params(prog.epilogue.params, df)), metadata=tuple(ml), **clear_sched)
     if mon.combine_kind == "online_softmax":
         nf, nc, md = replace(prog.fold, monoid=sum_monoid(prog.m, prog.n)), (replace(prog.collective_spec, alg_op=ALGEBRA_REGISTRY[RED_SUM_F32]) if prog.collective_spec else None), dict(prog.metadata)
         if ind is not None and ind.mode == "paged_kv":
             md.update({"adjoint_of": "paged_kv_online_softmax", "grad_roles": ("dQ_c0_add", "dK_dV_indirect_scatter_add"), "indirect_scatter_buf": ind.page_table_buf})
-            return replace(prog, kind="paged_attention_bwd_c0", fold=nf, epilogue=replace(prog.epilogue, inputs=("acc_dq", "acc_dk_scatter", "acc_dv_scatter"), expr_kind="paged_softmax_bwd_dq_dkv_scatter_add", params=(("page_table_buf", ind.page_table_buf), ("page_size", int(ind.page_size)), ("scatter_add_dkv", True))), sram_layouts=(), pareto_frontier=(), selected_plan=None, collective_spec=nc, metadata=tuple(md.items()), indirect_domain=replace(ind, scatter_indices_buf=ind.page_table_buf, direction="backward"))
+            ep_p = dict(prog.epilogue.params)
+            ep_p.update({"page_table_buf": ind.page_table_buf, "page_size": int(ind.page_size), "scatter_add_dkv": True})
+            return replace(prog, kind="paged_attention_bwd_c0", fold=nf, epilogue=replace(prog.epilogue, inputs=("acc_dq", "acc_dk_scatter", "acc_dv_scatter"), expr_kind="paged_softmax_bwd_dq_dkv_scatter_add", params=tuple(ep_p.items())), collective_spec=nc, metadata=tuple(md.items()), indirect_domain=replace(ind, scatter_indices_buf=ind.page_table_buf, direction="backward"), **clear_sched)
         md.update({"adjoint_of": "c1_online_softmax", "grad_roles": ("dQ", "dK_dV")})
-        return replace(prog, kind="softmax_bwd_c0", fold=nf, epilogue=replace(prog.epilogue, inputs=("acc_dq", "acc_dk", "acc_dv"), expr_kind="softmax_bwd_dq_dkv"), sram_layouts=(), pareto_frontier=(), selected_plan=None, collective_spec=nc, metadata=tuple(md.items()))
-    return replace(prog, sram_layouts=(), pareto_frontier=(), selected_plan=None) if (prog.selected_plan is not None or prog.pareto_frontier or prog.sram_layouts) else prog
+        return replace(prog, kind="softmax_bwd_c0", fold=nf, epilogue=replace(prog.epilogue, inputs=("acc_dq", "acc_dk", "acc_dv"), expr_kind="softmax_bwd_dq_dkv"), collective_spec=nc, metadata=tuple(md.items()), **clear_sched)
+    has_stale = bool(
+        prog.selected_plan is not None or prog.pareto_frontier or prog.sram_layouts
+        or prog.uniform_values or prog.lane_values or prog.async_schedule or prog.alias_slices
+        or prog.collective_schedule or prog.fabric_schedule is not None or prog.est_exposed_comm_us != 0.0
+    )
+    return replace(prog, **clear_sched) if has_stale else prog
 
 
 class TileMachineBackend(Protocol):
@@ -1558,7 +1910,10 @@ def _lower_plan_desc(backend: Any, prog: TileMonoidProgram, bname: str, sg_key: 
 class SM120TileBackend:
     node: NodeArch = RTX_5090_NODE
     def mma_morphism(self, spec: MmaUnitSpec, lane_id: int) -> tuple[tuple[int, int], ...]:
-        g, t = lane_id // 4, lane_id % 4; return ((g, t * 2), (g, t * 2 + 1), (g + 8, t * 2), (g + 8, t * 2 + 1))
+        g, t = lane_id // 4, lane_id % 4
+        row_half = max(1, int(spec.tile_m) // 2)
+        col_stride = max(1, int(spec.tile_n) // 4)
+        return tuple((r, t * col_stride + c) for r in (g, g + row_half) for c in range(col_stride))
     def derive_row_reduce_xor_masks(self, spec: MmaUnitSpec) -> tuple[int, ...]: return derive_row_reduce_xor_masks_from_morphism(self.node.primary_cu.warp_size, lambda l: self.mma_morphism(spec, l))
     def lower_plan_descriptor(self, prog: TileMonoidProgram) -> dict[str, Any]: return _lower_plan_desc(self, prog, "cuda_sm120", "num_warps", True)
 
@@ -1567,6 +1922,49 @@ class SM120TileBackend:
 class AppleAirTileBackend:
     node: NodeArch = M5_MAX_NODE
     def mma_morphism(self, spec: MmaUnitSpec, lane_id: int) -> tuple[tuple[int, int], ...]:
-        r, c = lane_id // 8, lane_id % 8; return ((r, c), (r + 4, c))
+        r, c = lane_id // 8, lane_id % 8
+        row_step = max(1, int(spec.tile_m) // 2)
+        return ((r, c), (r + row_step, c))
     def derive_row_reduce_xor_masks(self, spec: MmaUnitSpec) -> tuple[int, ...]: return derive_row_reduce_xor_masks_from_morphism(self.node.primary_cu.warp_size, lambda l: self.mma_morphism(spec, l))
     def lower_plan_descriptor(self, prog: TileMonoidProgram) -> dict[str, Any]: return _lower_plan_desc(self, prog, "metal_air", "nsg", False)
+
+
+__all__ = [
+    "AS5_METAL4_TILE_ALGEBRA", "AffineGuard", "AliasSlice", "AppleAirTileBackend",
+    "AsyncOp", "CanonicalEpiloguePlan", "ClusterCollectiveSpec", "CollectiveOp",
+    "CollectiveStageToken", "ConcurrentTileTransferSchedule", "ContractNode",
+    "DomainPartition", "DualViewPayloadMorphism", "EpilogueNode",
+    "FabricTileTransferSchedule", "FpContract", "HardwareTileAlgebra",
+    "IndirectTileDomain", "InterconnectFabric", "InterconnectLink", "LayoutMorphism",
+    "LinearTypestateError", "LoweringISA", "MapCoordNode", "MonoidFoldNode",
+    "MonoidSpec", "OrthoTransformKind", "ParetoTilePlan", "Placement",
+    "RaggedExtent", "RowOpKind", "SM120TileBackend", "SM120_TILE_ALGEBRA",
+    "SplitReductionPlan", "StratumMmaOp", "StratumPackKind", "SyncDomain",
+    "TB5_MESH0_RDMA_LINK", "TensorType", "TileMachineBackend", "TileMonoidProgram",
+    "TileOpExpr", "TileRegion", "TileStageToken", "TileTransferEdge",
+    "TileTransferGraph", "TransferMechanism", "Uniformity",
+    "WIRE_CODEC_BF16", "WIRE_CODEC_HAD6_PK", "WIRE_CODEC_HAD8",
+    "_is_apple_gpu_node",
+    "adjoint_tile_monoid_program", "adjoint_tile_transfer_edge",
+    "adjoint_tile_transfer_graph", "affine_scan_monoid",
+    "compile_tile_monoid_program", "decompose_row_pipeline",
+    "derive_row_reduce_xor_masks_from_morphism", "factorize_matmul_dims",
+    "gumbel_max_monoid", "ir_ortho", "ir_pack", "ir_row_op", "ir_source",
+    "is_apple_gpu_node", "lift_affine_scan_to_tile_ir", "lift_contract_to_tile_ir",
+    "lift_matrix_scan_to_tile_ir", "lift_paged_attention_to_tile_ir",
+    "lift_pointwise_to_tile_ir", "lift_recurrent_carry_to_tile_ir",
+    "lift_repr_convert_to_tile_ir", "lift_rms_norm_to_tile_ir",
+    "lift_rope_to_tile_ir", "lift_streaming_softmax_to_tile_ir",
+    "lift_welford_to_tile_ir", "matrix_scan_monoid", "online_lse_monoid",
+    "online_softmax_monoid", "pass_decompose_hierarchical_collective",
+    "pass_elaborate_multi_stratum_domains", "pass_elaborate_uniformity_and_lifetimes",
+    "pass_factor_monoid_fold", "pass_schedule_async_collectives",
+    "pass_schedule_concurrent_tile_transfers", "pass_schedule_fabric_tile_transfers",
+    "pass_schedule_prefix_scan_c2", "pass_select_pareto_tile_plans",
+    "pass_solve_sram_swizzle", "pass_split_affine_domains",
+    "pass_split_reduction_axis", "resolve_canonical_epilogue",
+    "solve_zero_conflict_swizzle", "sum_monoid", "tile_algebra_for_target",
+    "tile_quantum_for_op", "verify_concurrent_tile_transfers",
+    "verify_disjoint_aliases", "verify_linear_collective_tokens",
+    "verify_linear_tokens", "welford_monoid",
+]

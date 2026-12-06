@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, is_dataclass, replace
 from typing import Any
 
 from .algebra import ALG_C0_COMM, ALG_C1_LIFTED, RED_SUM_F32
@@ -19,7 +19,7 @@ from .basis_gauge_types import (
 )
 from .codec_algebra import (
     ATOM_FP4_E2M1, ATOM_FP8_E4M3, ATOM_INT6, ATOM_WIRE_BF16,
-    IDENTITY_BASIS, RAD_FWHT64_BASIS, BlockSplitSum, CodecExpr,
+    IDENTITY_BASIS, RAD_FWHT64_BASIS, BlockSplitSum, CodecExpr, DataDomain,
     DiagonalGauge, EquivalenceWitness, KVCacheCodec, KVViewMode, OrthoBasis,
     OrthoWrap, WireCodecExpr, can_absorb_ortho_into_weight, effective_bpe,
     evaluate_operator_moments, is_homomorphic_for_monoid, is_ortho_invariant_op,
@@ -680,6 +680,7 @@ class EGraphCanonicalizationReport:
     collective_commutation_decisions: tuple[tuple[str, bool, str], ...]
     nodes_removed: int
     rewrites_applied: int
+    graph: Any = field(default=None, compare=False, hash=False, repr=False)
     def to_summary_dict(self) -> dict[str, Any]:
         return {"cancelled_ortho_pairs": [list(p) for p in self.cancelled_ortho_pairs], "shared_norm_gauge_groups": [{"norm_node_id": n, "consumers": list(c)} for n, c in self.shared_norm_gauge_groups], "collective_commutation_decisions": [{"node_id": n, "stays_in_hadamard_on_wire": bool(s), "reason": r} for n, s, r in self.collective_commutation_decisions], "nodes_removed": int(self.nodes_removed), "rewrites_applied": int(self.rewrites_applied)}
 
@@ -718,14 +719,88 @@ def _ir_op_sets() -> tuple[frozenset[int], frozenset[int], frozenset[int], Any]:
     )
 
 
+def _has_non_cancellable_effects(nd: Any) -> bool:
+    eff = getattr(nd, "effects", None)
+    if eff is None:
+        return False
+    fence = str(getattr(eff, "fence_scope", "NONE") or "NONE").strip().upper()
+    if fence not in ("", "NONE"):
+        return True
+    if getattr(eff, "mutates", ()) or getattr(eff, "collective", None) is not None:
+        return True
+    eng = str(getattr(eff, "engine", "default") or "default").strip().lower()
+    if eng not in ("", "default"):
+        return True
+    outs = {o for o in (getattr(nd, "outputs", ()) or ()) if o is not None}
+    extra_writes = [w for w in (getattr(eff, "writes", ()) or ()) if w and w not in outs]
+    return bool(extra_writes)
+
+
+def _clone_node_for_egraph(nd: Any, nir: Any) -> Any:
+    if isinstance(nd, nir.IRNode):
+        return _clone_ir_node_for_fusion(nd, nir)
+    if is_dataclass(nd) and not isinstance(nd, type):
+        kw: dict[str, Any] = {}
+        inps = getattr(nd, "inputs", None)
+        if isinstance(inps, list):
+            kw["inputs"] = list(inps)
+        outs = getattr(nd, "outputs", None)
+        if isinstance(outs, list):
+            kw["outputs"] = list(outs)
+        attrs = getattr(nd, "attrs", None)
+        if isinstance(attrs, dict):
+            kw["attrs"] = dict(attrs)
+        eff = getattr(nd, "effects", None)
+        if eff is not None and is_dataclass(eff) and not isinstance(eff, type):
+            kw["effects"] = replace(eff)
+        return replace(nd, **kw)
+    return nd
+
+
+def _remap_dead_ledger_keys(ledger: Any, dead_to_live: Mapping[str, str], *, reason: str) -> Any:
+    if ledger is None or not dead_to_live:
+        return ledger
+    if not hasattr(ledger, "items") or not hasattr(ledger, "remap_target"):
+        return ledger
+    cur = ledger
+    for old_k, new_k in dead_to_live.items():
+        if not old_k or not new_k or old_k == new_k:
+            continue
+        matching_domains = [d for (d, tid), _ in cur.items() if tid == old_k]
+        for d in matching_domains:
+            existing = cur.get_property(d, new_k)
+            if existing is not None:
+                cur = cur.with_property(
+                    d,
+                    new_k,
+                    existing.value,
+                    producer=existing.producer,
+                    consumer_scope=existing.consumer_scope,
+                    derived_from=tuple(dict.fromkeys((*existing.derived_from, (d, old_k)))),
+                    supersedes=tuple(dict.fromkeys((*existing.supersedes, (d, old_k)))),
+                    allow_refine=True,
+                )
+            else:
+                cur = cur.remap_target(old_k, new_k, reason=reason, domains=frozenset({d}))
+    return cur
+
+
 def canonicalize_graph_via_egraph(ir_graph: Any) -> EGraphCanonicalizationReport:
     repr_k, lin_k, coll_k, nir = _ir_op_sets()
-    nodes = list(getattr(ir_graph, "nodes", ()) or ())
-    values, meta = getattr(ir_graph, "values", None), getattr(ir_graph, "metadata", None)
-    vmap: Mapping[str, Any] = values if isinstance(values, Mapping) else {}
-    meta_d: dict[str, Any] = meta if isinstance(meta, dict) else {}
+    raw_nodes = list(getattr(ir_graph, "nodes", ()) or ())
+    nodes = [_clone_node_for_egraph(nd, nir) for nd in raw_nodes]
+    raw_values = getattr(ir_graph, "values", None)
+    values_d: dict[str, Any] = {
+        k: (replace(v) if (is_dataclass(v) and not isinstance(v, type)) else v)
+        for k, v in raw_values.items()
+    } if isinstance(raw_values, Mapping) else {}
+    raw_meta = getattr(ir_graph, "metadata", None)
+    meta_d: dict[str, Any] = dict(raw_meta) if isinstance(raw_meta, Mapping) else {}
+    pass_log: list[str] = list(getattr(ir_graph, "pass_log", ()) or ())
+    ledger = getattr(ir_graph, "solver_ledger", None)
     cancelled: list[tuple[str, str]] = []
     dead: set[str] = set()
+    edge_replacements: dict[str, str] = {}
     n_rem, n_rew, changed = 0, 0, True
     while changed:
         changed = False
@@ -738,24 +813,61 @@ def canonicalize_graph_via_egraph(ir_graph: Any) -> EGraphCanonicalizationReport
             sb, inb, outb = _extract_repr_convert_spec(nd_b, repr_k), getattr(nd_b, "inputs", ()) or (), getattr(nd_b, "outputs", ()) or ()
             if sb is None or not inb or not outb or inb[0] is None or outb[0] is None: continue
             ia = prod.get(inb[0])
-            if ia is None or ia == ib or uses.get(inb[0], 0) != 1 or any(v in vmap and bool(getattr(vmap[v], "is_persistent", False)) for v in (inb[0], outb[0])): continue
+            if ia is None or ia == ib or uses.get(inb[0], 0) != 1 or any(v in values_d and bool(getattr(values_d[v], "is_persistent", False)) for v in (inb[0], outb[0])): continue
+            if _has_non_cancellable_effects(nodes[ia]) or _has_non_cancellable_effects(nd_b): continue
             sa, ina = _extract_repr_convert_spec(nodes[ia], repr_k), getattr(nodes[ia], "inputs", ()) or ()
             if sa is None or not ina or ina[0] is None or not (sa[2] == sa[3] == sb[2] == sb[3] and sa[4] == sa[5] == sb[4] == sb[5] and _egraph_proves_fwht_involution(sa[0], sa[1], sb[0], sb[1])): continue
+            src_nm, mid_nm, dst_nm = ina[0], inb[0], outb[0]
             for ic, nd_c in enumerate(nodes):
                 if ic not in (ia, ib):
                     ci = getattr(nd_c, "inputs", None)
-                    if isinstance(ci, list): ci[:] = [ina[0] if nm == outb[0] else nm for nm in ci]
-                    elif isinstance(ci, tuple) and outb[0] in ci: nd_c.inputs = tuple(ina[0] if nm == outb[0] else nm for nm in ci)
-            cancelled.append((_ir_node_id(nodes[ia], ia), _ir_node_id(nd_b, ib))); dead.update((inb[0], outb[0]))
+                    if isinstance(ci, list): ci[:] = [src_nm if nm == dst_nm else nm for nm in ci]
+                    elif isinstance(ci, tuple) and dst_nm in ci: nd_c.inputs = tuple(src_nm if nm == dst_nm else nm for nm in ci)
+                    ceff = getattr(nd_c, "effects", None)
+                    if ceff is not None and is_dataclass(ceff) and not isinstance(ceff, type):
+                        c_reads = getattr(ceff, "reads", ()) or ()
+                        c_writes = getattr(ceff, "writes", ()) or ()
+                        c_muts = getattr(ceff, "mutates", ()) or ()
+                        if dst_nm in c_reads or dst_nm in c_writes or dst_nm in c_muts:
+                            nd_c.effects = replace(
+                                ceff,
+                                reads=tuple(src_nm if nm == dst_nm else nm for nm in c_reads),
+                                writes=tuple(src_nm if nm == dst_nm else nm for nm in c_writes),
+                                mutates=tuple(src_nm if nm == dst_nm else nm for nm in c_muts),
+                            )
+            for vk, vv in list(values_d.items()):
+                if getattr(vv, "alias_of", None) == dst_nm:
+                    if is_dataclass(vv) and not isinstance(vv, type):
+                        values_d[vk] = replace(vv, alias_of=src_nm)
+                    else:
+                        vv.alias_of = src_nm
+            edge_replacements[mid_nm] = src_nm
+            edge_replacements[dst_nm] = src_nm
+            cancelled.append((_ir_node_id(nodes[ia], ia), _ir_node_id(nd_b, ib))); dead.update((mid_nm, dst_nm))
             nodes = [nd for i, nd in enumerate(nodes) if i not in (ia, ib)]
             n_rem, n_rew, changed = n_rem + 2, n_rew + 1, True
             break
-    if n_rem > 0:
-        if isinstance(getattr(ir_graph, "nodes", None), list): ir_graph.nodes[:] = nodes
-        else: ir_graph.nodes = nodes
-        if isinstance(values, dict) and dead:
-            live = {nm for nd in nodes for nm in (*(getattr(nd, "inputs", ()) or ()), *(getattr(nd, "outputs", ()) or ())) if nm is not None}
-            for dv in dead - live: values.pop(dv, None)
+    if n_rem > 0 and dead:
+        live = {nm for nd in nodes for nm in (*(getattr(nd, "inputs", ()) or ()), *(getattr(nd, "outputs", ()) or ())) if nm is not None}
+        truly_dead = dead - live
+        def _resolve_tgt(nm: str) -> str:
+            cur, seen = nm, set()
+            while cur in edge_replacements and cur not in seen:
+                seen.add(cur)
+                cur = edge_replacements[cur]
+            return cur
+        dead_to_live = {dv: _resolve_tgt(dv) for dv in truly_dead}
+        for dv in truly_dead:
+            values_d.pop(dv, None)
+        if isinstance(raw_cer := meta_d.get("coded_edge_reps"), Mapping):
+            cer = dict(raw_cer)
+            for dv, tgt in dead_to_live.items():
+                if dv in cer:
+                    rv = cer.pop(dv)
+                    if tgt not in cer:
+                        cer[tgt] = rv
+            meta_d["coded_edge_reps"] = cer
+        ledger = _remap_dead_ledger_keys(ledger, dead_to_live, reason="egraph_cancel_ortho_pair")
     nids, shared_g, comm_dec = [_ir_node_id(nd, i) for i, nd in enumerate(nodes)], [], []
     for i, nd in enumerate(nodes):
         ad, outs, kind = getattr(nd, "attrs", None) or {}, getattr(nd, "outputs", ()) or (), int(getattr(nd, "kind", -1))
@@ -774,7 +886,7 @@ def canonicalize_graph_via_egraph(ir_graph: Any) -> EGraphCanonicalizationReport
             elif (fab := ad.get("fabric") or meta_d.get("fabric") or meta_d.get("mesh")) is not None:
                 in0 = (getattr(nd, "inputs", ()) or (None,))[0]
                 u_s: Sequence[Any] = getattr(nd, "u", None) or ()
-                sh = tuple(int(d) for d in getattr(vmap.get(in0), "shape", ()) or ()) if in0 else ()
+                sh = tuple(int(d) for d in getattr(values_d.get(in0), "shape", ()) or ()) if in0 else ()
                 ntok, hdim = (math.prod(sh[:-1]) if len(sh) >= 2 else (int(u_s[1]) if len(u_s) > 1 and u_s[1] else 1)), (sh[-1] if sh else (int(u_s[2]) if len(u_s) > 2 and u_s[2] else 64))
                 we = ad.get("wire_codec_expr") if isinstance(ad.get("wire_codec_expr"), CodecExpr) else OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT6)
                 stays, c_us, u_us = decide_quant_commutation_via_egraph(num_tokens=max(1, int(ntok)), hidden_dim=max(1, int(hdim)), top_k=max(1, int(ad.get("top_k", 1))), fabric_or_mesh=fab, codec_expr=we, max_kl_budget=ad.get("max_kl_budget", meta_d.get("max_kl_budget")))
@@ -783,11 +895,23 @@ def canonicalize_graph_via_egraph(ir_graph: Any) -> EGraphCanonicalizationReport
                 stays, reason = True, f"{ck}_hadamard_homomorphic({mk})"
             if isinstance(getattr(nd, "attrs", None), dict): nd.attrs["egraph_wire_hadamard_legal"] = stays
             comm_dec.append((nids[i], stays, reason)); n_rew += int(stays)
-    rep = EGraphCanonicalizationReport(tuple(cancelled), tuple(shared_g), tuple(comm_dec), n_rem, n_rew)
-    if isinstance(meta, dict): meta["egraph_canonicalization"] = rep.to_summary_dict()
-    if n_rew > 0 and isinstance(getattr(ir_graph, "pass_log", None), list):
-        ir_graph.pass_log.append(f"egraph_canonicalize(ortho_pairs={len(cancelled)},shared_norms={len(shared_g)},wire_had={sum(1 for _, s, _ in comm_dec if s)})")
-    return rep
+    summary_rep = EGraphCanonicalizationReport(tuple(cancelled), tuple(shared_g), tuple(comm_dec), n_rem, n_rew)
+    meta_d["egraph_canonicalization"] = summary_rep.to_summary_dict()
+    if n_rew > 0:
+        pass_log.append(f"egraph_canonicalize(ortho_pairs={len(cancelled)},shared_norms={len(shared_g)},wire_had={sum(1 for _, s, _ in comm_dec if s)})")
+    derived_graph = (
+        ir_graph.derive(
+            nodes=nodes,
+            values=values_d,
+            pass_log=pass_log,
+            metadata=meta_d,
+            solver_ledger=ledger,
+            pass_name="canonicalize_graph_via_egraph",
+        )
+        if hasattr(ir_graph, "derive")
+        else None
+    )
+    return EGraphCanonicalizationReport(tuple(cancelled), tuple(shared_g), tuple(comm_dec), n_rem, n_rew, graph=derived_graph)
 
 
 @dataclass(frozen=True)
@@ -938,13 +1062,22 @@ def plan_ortho_weight_absorption(ir_graph: Any, *, basis: str = "hadamard64", em
             if w not in seen_w:
                 seen_w.add(w)
                 ws_all.append(w)
+    sel_set: set[int] | None = {int(x) for x in selected_layer_indices} if selected_layer_indices is not None else None
+    def _node_selected(nd: Any) -> bool:
+        if sel_set is None:
+            return True
+        if not sel_set:
+            return False
+        ad_n = getattr(nd, "attrs", None) or {}
+        lidx = ad_n.get("layer_idx")
+        return (int(lidx) in sel_set) if lidx is not None else (0 in sel_set)
     mside = lambda old, new: new if (old is None or old == new) else "both"
     for i, nd in enumerate(nodes):
         outs = getattr(nd, "outputs", ()) or ()
-        if not is_norm(nd) or not outs or outs[0] is None: continue
+        if not is_norm(nd) or not outs or outs[0] is None or not _node_selected(nd): continue
         ad, inps = getattr(nd, "attrs", None) or {}, [nm for nm in (getattr(nd, "inputs", ()) or ()) if nm is not None]
         nwk = str(ad["norm_weight_key"]) if isinstance(ad.get("norm_weight_key"), str) else (inps[1] if len(inps) >= 2 else None)
-        lcons = [ci for ci in cons_i.get(outs[0], ()) if ci != i and is_lin(nodes[ci])] + [cj for ci in cons_i.get(outs[0], ()) if ci != i and ci in rspecs and rspecs[ci][1] == "fwht64" and (co := getattr(nodes[ci], "outputs", ()) or ()) and co[0] is not None for cj in cons_i.get(co[0], ()) if is_lin(nodes[cj])]
+        lcons = [ci for ci in cons_i.get(outs[0], ()) if ci != i and is_lin(nodes[ci]) and _node_selected(nodes[ci])] + [cj for ci in cons_i.get(outs[0], ()) if ci != i and ci in rspecs and rspecs[ci][1] == "fwht64" and (co := getattr(nodes[ci], "outputs", ()) or ()) and co[0] is not None for cj in cons_i.get(co[0], ()) if is_lin(nodes[cj]) and _node_selected(nodes[cj])]
         if lcons and (pr := _egraph_prove_ortho_absorption(has_norm=True, side="in"))[0]:
             add_ws(pr[2]); norm_idxs.add(i)
             for ci in lcons:
@@ -953,7 +1086,7 @@ def plan_ortho_weight_absorption(ir_graph: Any, *, basis: str = "hadamard64", em
             if nwk and nwk not in abs_n: abs_n.append(nwk)
             if len(lcons) >= 2: shared_g.append((nids[i], tuple(nids[ci] for ci in lcons)))
     for i, nd in enumerate(nodes):
-        if not is_lin(nd): continue
+        if not is_lin(nd) or not _node_selected(nd): continue
         inps, outs, ad = [nm for nm in (getattr(nd, "inputs", ()) or ()) if nm is not None], [nm for nm in (getattr(nd, "outputs", ()) or ()) if nm is not None], getattr(nd, "attrs", None) or {}
         if inps and i not in l_side:
             pi, val = prod_i.get(inps[0]), vmap.get(inps[0])
@@ -964,10 +1097,21 @@ def plan_ortho_weight_absorption(ir_graph: Any, *, basis: str = "hadamard64", em
             if feeds and (pr := _egraph_prove_ortho_absorption(has_norm=l_nwk.get(i) is not None, side=(ns := mside(l_side.get(i), "out"))))[0]:
                 add_ws(pr[2]); l_side[i], l_elim[i], l_rule[i] = ns, l_elim.get(i, 0) + 1, pr[1]
     eff_e, eff_lm, eff_fn, lm_idx = embed_weight_key, lm_head_weight_key, final_norm_weight_key, None
+    def _is_lm_head_node(nd: Any, nid: str) -> bool:
+        ad_l = getattr(nd, "attrs", None) or {}
+        if bool(ad_l.get("is_lm_head", False)) or str(ad_l.get("role", "")).strip().lower() == "lm_head":
+            return True
+        wk_c = _wkey(nd)
+        if wk_c is not None and (wv := vmap.get(wk_c)) is not None and getattr(wv, "domain", None) == DataDomain.LM_HEAD_PROJ:
+            return True
+        for onm in getattr(nd, "outputs", ()) or ():
+            if onm is not None and (ov := vmap.get(onm)) is not None and getattr(ov, "domain", None) == DataDomain.LM_HEAD_PROJ:
+                return True
+        return "lm_head" in nid.lower()
     for i, nd in enumerate(nodes):
         ad = getattr(nd, "attrs", None) or {}
         if eff_e is None and (int(getattr(nd, "kind", -1)) == nir.MG_OP_EMBEDDING or str(ad.get("op_kind", "")).strip().lower() == "embedding"): eff_e = _wkey(nd)
-        if eff_lm is None and is_lin(nd) and ("lm_head" in nids[i].lower() or bool(ad.get("is_lm_head", False))): eff_lm, lm_idx, eff_fn = _wkey(nd), i, eff_fn or l_nwk.get(i)
+        if eff_lm is None and is_lin(nd) and _is_lm_head_node(nd, nids[i]): eff_lm, lm_idx, eff_fn = _wkey(nd), i, eff_fn or l_nwk.get(i)
     specs, rot_w, rot_b = [], ([eff_e] if eff_e else []), []
     rot_ws = set(rot_w)
     for i in sorted(l_side):
@@ -980,12 +1124,19 @@ def plan_ortho_weight_absorption(ir_graph: Any, *, basis: str = "hadamard64", em
     if eff_lm and eff_lm not in rot_ws: rot_w.append(eff_lm)
     hom_e, ref_e = [], []
     for i, nd in enumerate(nodes):
+        if not _node_selected(nd): continue
         ad = getattr(nd, "attrs", None) or {}
         opk = str(ad.get("op_kind", "")).strip().lower()
         if int(getattr(nd, "kind", -1)) in coll_k or ad.get("collective") or ad.get("transfer_edge") or opk in _COLL_KIND_ALIASES or opk == "transfer":
             mk = str(ad.get("monoid_kind", ad.get("monoid", "c0_add"))).strip().lower()
             (hom_e.append(nids[i]) if _fold_monoid_is_fwht_homomorphic(ENode("fold_monoid", (), (("monoid_kind", mk),)))[0] else ref_e.append((nids[i], f"non_homomorphic:{mk}")))
     for edge in tile_transfer_edges:
+        if sel_set is not None:
+            if not sel_set:
+                continue
+            elidx = getattr(edge, "layer_idx", None)
+            if elidx is not None and int(elidx) not in sel_set:
+                continue
         ok, reason = _classify_transfer_edge_fwht_homomorphic(edge)
         (hom_e.append(str(getattr(edge, "edge_id", ""))) if ok else ref_e.append((str(getattr(edge, "edge_id", "")), reason)))
     return OrthoAbsorptionPlan(nb, tuple(specs), tuple((k, tuple(v)) for k, v in norm_wmap.items()), tuple(shared_g), tuple(rot_w), tuple(rot_b), tuple(abs_n), eff_e, eff_lm, eff_fn, tuple(cancelled), tuple(hom_e), tuple(ref_e), 2 * len(cancelled) + sum(s.eliminated_runtime_fwhts for s in specs), max(len(norm_idxs), len(specs)), tuple(ws_all))
@@ -1019,8 +1170,10 @@ def _is_fusible_contract_node(nd: Any, contract_kinds: frozenset[int]) -> bool:
 def _extract_fusible_unary_pointwise(nd: Any, nir: Any) -> tuple[str, float] | None:
     ad = getattr(nd, "attrs", None) or {}
     eff = getattr(nd, "effects", None)
-    if eff is not None and (eff.mutates or eff.collective is not None):
-        return None
+    if eff is not None:
+        fence = str(getattr(eff, "fence_scope", "NONE") or "NONE").strip().upper()
+        if eff.mutates or eff.collective is not None or fence not in ("", "NONE"):
+            return None
     non_none_in = [x for x in (getattr(nd, "inputs", ()) or ()) if x is not None]
     non_none_out = [x for x in (getattr(nd, "outputs", ()) or ()) if x is not None]
     if len(non_none_in) != 1 or len(non_none_out) != 1:
@@ -1079,7 +1232,7 @@ def fuse_epilogue_and_transfer_ops(
     feeding collective/transfer ops for direct strip-publish streaming.
     """
     from . import numerics_ir as nir
-    from .contract_ir import TensorContract
+    from .contract_ir import MixedTensorDomain, TensorAtom, TensorContract
     from .tile_monoid_ir import TileMonoidProgram
 
     raw_nodes = list(getattr(ir_graph, "nodes", ()) or ())
@@ -1092,9 +1245,16 @@ def fuse_epilogue_and_transfer_ops(
     transfer_kinds = frozenset({
         nir.MG_OP_ALLREDUCE, nir.MG_OP_ROUTER_SUBSPACE_ALLREDUCE, nir.MG_OP_EP_RDMA_COMBINE,
     })
+    num_rank = {
+        nir.NumericsContract.BIT_EXACT: 0,
+        nir.NumericsContract.BOUNDED_ROUNDING: 1,
+        nir.NumericsContract.TRUTH_RELATIVE_REFINEMENT: 2,
+        nir.NumericsContract.APPROX_VARIANT: 3,
+    }
     nodes = [_clone_ir_node_for_fusion(nd, nir) for nd in raw_nodes]
     values = {k: replace(v) for k, v in (getattr(ir_graph, "values", {}) or {}).items()}
     meta = dict(getattr(ir_graph, "metadata", {}) or {})
+    ledger = getattr(ir_graph, "solver_ledger", None)
     explicit_outs: set[str] = set(str(nm) for nm in (output_names or ()))
     if isinstance(mo := meta.get("output_names"), (list, tuple, set, frozenset)):
         explicit_outs.update(str(nm) for nm in mo)
@@ -1104,6 +1264,7 @@ def fuse_epilogue_and_transfer_ops(
 
     n_ep_fused = 0
     dead_vals: set[str] = set()
+    dead_to_live_ep: dict[str, str] = {}
     changed = True
     while changed:
         changed = False
@@ -1149,6 +1310,42 @@ def fuse_epilogue_and_transfer_ops(
                 new_sc = float(p_nd.attrs.get("alpha", p_nd.attrs.get("scale", 1.0))) * float(param)
                 p_nd.attrs["alpha"] = new_sc
                 p_nd.attrs["scale"] = new_sc
+            # Transduce consumer metadata, effects, numerics contract, and certificate
+            if (c_rep := c_nd.attrs.get("coded_out_rep")) is not None:
+                p_nd.attrs["coded_out_rep"] = c_rep
+            if c_nd.attrs.get("unfolded_diag"):
+                p_nd.attrs["unfolded_diag"] = True
+            p_eff, c_eff = p_nd.effects, c_nd.effects
+            merged_reads = tuple(dict.fromkeys((*p_eff.reads, *(r for r in c_eff.reads if r != p_out))))
+            mapped_writes = tuple(c_out if w == p_out else w for w in p_eff.writes)
+            merged_writes = tuple(dict.fromkeys((*mapped_writes, *c_eff.writes)))
+            merged_muts = tuple(dict.fromkeys((*p_eff.mutates, *c_eff.mutates)))
+            merged_fence = p_eff.fence_scope if str(p_eff.fence_scope or "NONE").strip().upper() not in ("", "NONE") else c_eff.fence_scope
+            merged_coll = p_eff.collective if p_eff.collective is not None else c_eff.collective
+            merged_eng = p_eff.engine if str(p_eff.engine or "default").strip().lower() not in ("", "default") else c_eff.engine
+            p_nd.effects = replace(
+                p_eff,
+                reads=merged_reads,
+                writes=merged_writes,
+                mutates=merged_muts,
+                fence_scope=merged_fence,
+                collective=merged_coll,
+                engine=merged_eng,
+            )
+            if num_rank.get(c_nd.numerics, 0) > num_rank.get(p_nd.numerics, 0):
+                p_nd.numerics = c_nd.numerics
+            if c_nd.cert is not None:
+                if p_nd.cert is None:
+                    p_nd.cert = c_nd.cert
+                else:
+                    p_nd.cert = replace(
+                        p_nd.cert,
+                        witnesses=tuple(dict.fromkeys((*p_nd.cert.witnesses, *c_nd.cert.witnesses))),
+                        uniform_barrier_ok=bool(p_nd.cert.uniform_barrier_ok and c_nd.cert.uniform_barrier_ok),
+                        p2p_sync_cert=p_nd.cert.p2p_sync_cert or c_nd.cert.p2p_sync_cert,
+                        alignment_ok=bool(p_nd.cert.alignment_ok and c_nd.cert.alignment_ok),
+                        workspace_scope_id=p_nd.cert.workspace_scope_id or c_nd.cert.workspace_scope_id,
+                    )
             if isinstance(ec := p_nd.attrs.get("contract"), TensorContract):
                 new_ep = replace(
                     ec.epilogue,
@@ -1157,6 +1354,7 @@ def fuse_epilogue_and_transfer_ops(
                     scale=float(p_nd.attrs.get("scale", ec.epilogue.scale)),
                 )
                 p_nd.attrs["contract"] = replace(ec, epilogue=new_ep)
+            p_nd.attrs.pop("tile_plan", None)
             if isinstance(tp := p_nd.attrs.get("tile_program"), TileMonoidProgram):
                 ep_d = dict(tp.epilogue.params)
                 ep_d["act"] = str(p_nd.attrs.get("act", ep_d.get("act", "")))
@@ -1165,9 +1363,28 @@ def fuse_epilogue_and_transfer_ops(
                 ep_d["epilogue_ops"] = tuple(ep_list)
                 md_d = dict(tp.metadata)
                 md_d["epilogue_op_kinds"] = tuple(ep_list)
+                md_d.pop("tile_plan", None)
+                new_out_type = tp.epilogue.out_type
+                c_tp = c_nd.attrs.get("tile_program")
+                if isinstance(c_tp, TileMonoidProgram) and c_tp.epilogue.out_type is not None:
+                    new_out_type = c_tp.epilogue.out_type
+                elif new_out_type is not None and c_out in values:
+                    cv = values[c_out]
+                    c_atom = TensorAtom.FP32 if int(cv.mg_dtype) == nir.MG_DTYPE_F32 else TensorAtom.BF16
+                    if isinstance(getattr(cv, "mixed_domain", None), MixedTensorDomain):
+                        new_dom = cv.mixed_domain
+                    else:
+                        c_basis = "fwht64" if bool(getattr(cv, "in_hadamard_basis", False)) else "id"
+                        new_dom = MixedTensorDomain.uniform(max(1, int(tp.n)), c_atom, basis=c_basis)
+                    new_eb = 4 if new_dom.primary_atom == TensorAtom.FP32 else 2
+                    new_out_type = replace(
+                        new_out_type,
+                        domain=new_dom,
+                        layout=replace(new_out_type.layout, elem_bytes=new_eb),
+                    )
                 p_nd.attrs["tile_program"] = replace(
                     tp,
-                    epilogue=replace(tp.epilogue, params=tuple(ep_d.items())),
+                    epilogue=replace(tp.epilogue, params=tuple(ep_d.items()), out_type=new_out_type),
                     metadata=tuple(md_d.items()),
                     pareto_frontier=(),
                     selected_plan=None,
@@ -1175,6 +1392,7 @@ def fuse_epilogue_and_transfer_ops(
             p_nd.outputs = [c_out if o == p_out else o for o in p_nd.outputs]
             nodes.pop(ci)
             dead_vals.add(p_out)
+            dead_to_live_ep[p_out] = c_out
             n_ep_fused += 1
             changed = True
             break
@@ -1186,7 +1404,8 @@ def fuse_epilogue_and_transfer_ops(
             if inp is not None:
                 uses_after.setdefault(inp, []).append(idx)
     is_apple = (
-        "metal" in str(node.backend).lower() or str(node.backend).lower().startswith(("as5", "apple"))
+        str(getattr(node, "backend", "")).strip().lower() in ("apple_metal", "metal", "apple_air", "as5_metal4")
+        or str(getattr(node, "sku_id", "")).strip().lower().startswith(("m4", "m5", "m6", "apple", "as5"))
     ) if node is not None else None
     n_tx_tagged = 0
     for pi, p_nd in enumerate(nodes):
@@ -1197,9 +1416,9 @@ def fuse_epilogue_and_transfer_ops(
             continue
         for ti in uses_after.get(p_outs[0], ()):
             if ti != pi and _is_strip_publish_transfer_node(nodes[ti], transfer_kinds):
-                if is_apple is None or is_apple:
+                if (is_apple is None or is_apple) and "direct_ring_publish" not in p_nd.attrs:
                     p_nd.attrs["direct_ring_publish"] = True
-                if is_apple is None or not is_apple:
+                if (is_apple is None or not is_apple) and not str(p_nd.attrs.get("transfer_mode", "") or "").strip():
                     p_nd.attrs["transfer_mode"] = "signal_vc"
                 p_nd.attrs["strip_publish_target"] = _ir_node_id(nodes[ti], ti)
                 n_tx_tagged += 1
@@ -1207,13 +1426,29 @@ def fuse_epilogue_and_transfer_ops(
 
     if dead_vals:
         live = {nm for nd in nodes for nm in (*nd.inputs, *nd.outputs) if nm is not None}
-        for dv in dead_vals - live:
+        truly_dead_ep = dead_vals - live
+        def _resolve_ep_tgt(nm: str) -> str:
+            cur, seen = nm, set()
+            while cur in dead_to_live_ep and cur not in seen:
+                seen.add(cur)
+                cur = dead_to_live_ep[cur]
+            return cur
+        ep_remap = {dv: _resolve_ep_tgt(dv) for dv in truly_dead_ep}
+        for dv in truly_dead_ep:
             values.pop(dv, None)
+        ledger = _remap_dead_ledger_keys(ledger, ep_remap, reason="fuse_epilogue_and_transfer_ops")
     pass_log = list(getattr(ir_graph, "pass_log", ()) or ())
     if n_ep_fused > 0 or n_tx_tagged > 0:
         pass_log.append(f"fuse_epilogue_and_transfer_ops(epilogue_fusions={n_ep_fused},transfer_tags={n_tx_tagged})")
         meta["algebraic_fusion"] = {"epilogue_fusions": n_ep_fused, "transfer_tags": n_tx_tagged}
-    return ir_graph.derive(nodes=nodes, values=values, pass_log=pass_log, metadata=meta, pass_name="fuse_epilogue_and_transfer_ops")
+    return ir_graph.derive(
+        nodes=nodes,
+        values=values,
+        pass_log=pass_log,
+        metadata=meta,
+        solver_ledger=ledger,
+        pass_name="fuse_epilogue_and_transfer_ops",
+    )
 
 
 __all__ = [

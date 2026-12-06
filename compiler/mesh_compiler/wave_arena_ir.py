@@ -432,7 +432,15 @@ def infer_op_scratch_specs(
     isa, b, sf = lowering_isa_value.strip().lower(), max(1, int(batch)), max(1, int(split_factor))
     eff_q = q_len if q_len > 0 else m
     eff_hd = head_dim if head_dim > 0 else n
-    split_reduce_is_attn = isa == "apple_air_split_reduce" and (is_attention or ((m <= 0 or n <= 0) and q_len > 0 and head_dim > 0))
+    if isa == "apple_air_split_reduce":
+        if is_attention:
+            split_reduce_is_attn = True
+        elif m > 0 and n > 0:
+            split_reduce_is_attn = False
+        else:
+            split_reduce_is_attn = (m <= 0 and n <= 0 and q_len > 0 and head_dim > 0)
+    else:
+        split_reduce_is_attn = False
     split_kv_isa = isa in ("sm120_tc_splitkv_fa", "apple_air_nax_attn") or split_reduce_is_attn
     split_k_isa = isa in ("sm120_tc_jit_splitk", "apple_air_nax_codec") or (isa == "apple_air_split_reduce" and not split_reduce_is_attn)
     rules = (
@@ -767,8 +775,43 @@ class VRAMBreakdown:
     total_used_bytes: int
 
 
+_CANONICAL_VRAM_CODEC_KIND: dict[str, str] = {
+    "keqv_bs46": "fractional_rope_kv",
+    "keqv_bs46_v1": "fractional_rope_kv",
+    "keqv_kalomaze": "fractional_rope_kv",
+    "keqv_kalomaze_v1": "fractional_rope_kv",
+    "bs46": "fractional_rope_kv",
+    "kalomaze": "fractional_rope_kv",
+    "blocksplit_rope": "fractional_rope_kv",
+    "lm_head_bs_lt8_v1": "lm_head_block_split",
+    "lm_head_bs_lt8": "lm_head_block_split",
+    "lm_head_block_split": "lm_head_block_split",
+    "bf16": "bf16",
+    "keqv_bf16": "bf16",
+    "fp32": "fp32",
+    "f32": "fp32",
+    "fp8": "fp8",
+    "kv_fp8_v1": "fp8",
+    "keqv_fp8": "fp8",
+    "sw_had6": "had_wire",
+    "sw_had6_v1": "had_wire",
+    "sw_had4": "had_wire",
+    "sw_had4_v1": "had_wire",
+    "sw_k6v4": "had_wire",
+    "sw_k6v4_v1": "had_wire",
+    "keqv_had6": "had_wire",
+    "keqv_had6_v1": "had_wire",
+    "had6": "had_wire",
+    "had6_pk": "had_wire",
+    "had_int6_pk": "had_wire",
+    "had8": "had_wire",
+    "had_int8": "had_wire",
+}
+
+
 def _resolve_vram_codec_expr(codec: str | Any, *, head_dim: int = 512, hidden_size: int = 2816) -> CodecExpr:
     from .codec_algebra import (
+        ATOM_FP8_E4M3, ATOM_FP32, ATOM_WIRE_BF16,
         BlockSplitSum, CodecAtom, DiagonalGauge, KVCacheCodec, OrthoWrap,
         RecurrentCarryCodec, ResidualCode, SparseOutlierSplit, StreamLutCode,
         SubspaceSplitSum, WireCodecExpr, infer_wire_codec_expr,
@@ -778,10 +821,21 @@ def _resolve_vram_codec_expr(codec: str | Any, *, head_dim: int = 512, hidden_si
     if isinstance(codec, (CodecAtom, StreamLutCode, DiagonalGauge, OrthoWrap, SparseOutlierSplit, BlockSplitSum, SubspaceSplitSum, ResidualCode, RecurrentCarryCodec, KVCacheCodec, WireCodecExpr)):
         return codec
     low = str(codec).strip().lower()
-    if ("blocksplit" in low and "rope" in low) or "bs46" in low or "kalomaze" in low:
-        return make_fractional_rope_kv_codec(head_dim)
-    if "blocksplit" in low or "lm_head" in low:
-        return make_lm_head_block_split_codec(hidden_size)
+    if (kind := _CANONICAL_VRAM_CODEC_KIND.get(low)) is not None:
+        if kind == "fractional_rope_kv":
+            return make_fractional_rope_kv_codec(head_dim)
+        if kind == "lm_head_block_split":
+            return make_lm_head_block_split_codec(hidden_size)
+        if kind == "bf16":
+            return ATOM_WIRE_BF16
+        if kind == "fp32":
+            return ATOM_FP32
+        if kind == "fp8":
+            return ATOM_FP8_E4M3
+        if kind == "had_wire":
+            return infer_wire_codec_expr(low, -1.0, "fwht64")
+    if low.startswith("blocksplit("):
+        return make_fractional_rope_kv_codec(head_dim) if "rope" in low else make_lm_head_block_split_codec(hidden_size)
     return infer_wire_codec_expr(str(codec), -1.0, "fwht64" if ("had" in low or "lut" in low) else "id")
 
 

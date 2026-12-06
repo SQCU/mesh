@@ -21,12 +21,13 @@ from typing import Any
 import torch
 
 from .air_target import resolve_air_capability
+from .codec_algebra import DataDomain, MemScope
 from .fx_lower import lift_mesh_ir_to_tile_graph, lower_fx_to_mesh_ir as _fx_lower_to_ir, resolve_node_arch_safe
 from .graph_lowering_dp import SolvedTileGraph, compile_to_solved_tile_graph, solve_graph_lowering_plan
 from .hardware_model import NodeArch
 from .magnitude_ir import CodedIR, coded_ir_to_mesh_ir_graph, require_coded_ir
 from .metal_solved_exec import CompiledMetalSolvedGraph
-from .numerics_ir import MeshIRGraph
+from .numerics_ir import MeshIRGraph, run_numerics_ir_pipeline
 from .solver_dispatch import LoweredDispatchArtifact, solve_and_lower
 
 WIRE_MODE_MAP: dict[str, int] = {
@@ -143,7 +144,9 @@ class CompiledFXMetal:
         return out
 
     def run(self, n_steps: int = 1, warm_steps: int = 0, out_tok_stride: int = 0) -> tuple[float, float, list[int]]:
-        del out_tok_stride
+        stride = int(out_tok_stride)
+        if stride < 0:
+            raise ValueError(f"out_tok_stride must be >= 0, got {out_tok_stride!r}")
         zeros = tuple(
             torch.zeros(
                 tuple(int(d) for d in self._executor.solved_tile_graph.edges[nm].shape),
@@ -155,10 +158,23 @@ class CompiledFXMetal:
             self(*zeros)
         t0 = time.perf_counter()
         steps = max(1, int(n_steps))
-        for _ in range(steps):
+        sampled_tokens: list[int] = []
+        for step_idx in range(steps):
             self(*zeros)
+            if stride > 0 and ((step_idx + 1) % stride == 0):
+                views = self.output_views()
+                if not views:
+                    raise ValueError(f"out_tok_stride={stride} requested token capture, but compiled graph has no outputs")
+                first_out = views[0]
+                if first_out.numel() == 0:
+                    raise ValueError(f"out_tok_stride={stride} requested token capture, but output tensor is empty")
+                if first_out.dtype in (torch.int32, torch.int64, torch.uint8, torch.int16):
+                    tok_val = int(first_out.reshape(-1)[0].item())
+                else:
+                    tok_val = int(first_out.reshape(-1).argmax().item())
+                sampled_tokens.append(tok_val)
         wall_ms = (time.perf_counter() - t0) * 1000.0
-        return wall_ms / float(steps), wall_ms, []
+        return wall_ms / float(steps), wall_ms, sampled_tokens
 
     def submit_step(self, *inputs: torch.Tensor) -> Any:
         return self._executor.submit_step(*inputs)
@@ -266,6 +282,21 @@ def lower_fx_to_mesh_ir(
     cir = require_coded_ir(coded_ir) if coded_ir is not None else None
     if exported_program is None and cir is not None:
         ir_graph = coded_ir_to_mesh_ir_graph(cir)
+        ctx_meta = {
+            **dict(ir_graph.metadata),
+            "node_arch": resolve_node_arch_safe(node_arch, hardware),
+            "world_size": max(1, int(world_size)),
+            "rank": int(rank),
+        }
+        ir_graph = ir_graph.derive(metadata=ctx_meta, pass_name="fx_metal.coded_ir_context")
+        if bool(kwargs.get("enable_ir_passes", False)):
+            ir_graph = run_numerics_ir_pipeline(
+                ir_graph,
+                tp_size=max(1, int(world_size)),
+                tp_rank=int(rank),
+                min_snr_db=kwargs.get("min_snr_db"),
+                enable_auto_residual_carry=bool(kwargs.get("enable_auto_residual_carry", False)),
+            )
     else:
         ir_graph = _fx_lower_to_ir(
             exported_program,
@@ -276,17 +307,56 @@ def lower_fx_to_mesh_ir(
             **kwargs,
         )
         if cir is not None:
+            cir_graph = coded_ir_to_mesh_ir_graph(cir)
             merged_meta = {
                 **dict(ir_graph.metadata),
-                "extensive_digest": cir.alg_ir.structural_hash(),
-                "coded_ir_name": cir.alg_ir.name,
-                "coded_ir_target": cir.target_name,
-                "coded_ir_total_kl": cir.total_kl,
-                "coded_ir_predicted_makespan_us": cir.predicted_makespan_us,
-                "coded_edge_reps": dict(cir.representations),
+                **dict(cir_graph.metadata),
             }
+            new_values = dict(ir_graph.values)
+            for vid, val in ir_graph.values.items():
+                if (cv := cir_graph.values.get(vid)) is not None:
+                    new_values[vid] = dc_replace(
+                        val,
+                        codec_expr=cv.codec_expr if cv.codec_expr is not None else val.codec_expr,
+                        codec_descriptor=cv.codec_descriptor if cv.codec_descriptor is not None else val.codec_descriptor,
+                        basis=cv.basis,
+                        in_hadamard_basis=cv.in_hadamard_basis,
+                        domain=cv.domain,
+                        is_persistent=bool(val.is_persistent or cv.is_persistent),
+                        mem_scope=MemScope.KV_POOL if cv.mem_scope == MemScope.KV_POOL else val.mem_scope,
+                        provenance=cv.provenance if cv.provenance is not None else val.provenance,
+                        metadata={**val.metadata, **cv.metadata},
+                    )
+            unfolded_map: Mapping[str, Any] = cir_graph.metadata.get("unfolded_diag_edges", {})
+            tile_plans_map = cir.tile_plans
+            crossing_plans_map = cir.crossing_plans
+            new_nodes = []
+            for nd in ir_graph.nodes:
+                ad = dict(nd.attrs) if isinstance(nd.attrs, Mapping) else {}
+                nid = str(ad.get("node_id") or ad.get("fx_node") or ad.get("name") or "")
+                if nid and nid in tile_plans_map:
+                    ad["tile_plan"] = tile_plans_map[nid]
+                if nid and nid in crossing_plans_map:
+                    ad["crossing_plan"] = crossing_plans_map[nid]
+                if nid and (rep_c := cir.representations.get(nid)) is not None:
+                    ad.setdefault("wire_codec_expr", rep_c.codec)
+                if nd.inputs and (in0 := nd.inputs[0]) is not None and (rep_x := cir.representations.get(in0)) is not None:
+                    ad.setdefault("coded_in_rep", rep_x)
+                if len(nd.inputs) > 1 and (in1 := nd.inputs[1]) is not None:
+                    if (rep_w := cir.representations.get(in1)) is not None:
+                        ad.setdefault("coded_weight_rep", rep_w)
+                    if (cv_w := cir_graph.values.get(in1)) is not None and cv_w.domain == DataDomain.WEIGHT and cv_w.codec_expr is not None:
+                        ad.setdefault("weight_codec", cv_w.codec_expr)
+                if nd.outputs and (out0 := nd.outputs[0]) is not None and (rep_o := cir.representations.get(out0)) is not None:
+                    ad.setdefault("coded_out_rep", rep_o)
+                edge_keys = [e for e in (*(x for x in nd.inputs if x is not None), *(x for x in nd.outputs if x is not None), nid) if e]
+                if any(unfolded_map.get(e, False) for e in edge_keys):
+                    ad["unfolded_diag"] = True
+                new_nodes.append(dc_replace(nd, attrs=ad) if ad != nd.attrs else nd)
             merged_ledger = ir_graph.solver_ledger.merge(cir.solver_ledger, allow_refine=True)
             ir_graph = ir_graph.derive(
+                nodes=new_nodes,
+                values=new_values,
                 metadata=merged_meta,
                 solver_ledger=merged_ledger,
                 pass_name="fx_metal.attach_coded_ir",
@@ -342,7 +412,13 @@ def compile_solved_tile_graph_to_metal(
         solved = ir_graph_or_solved
     else:
         lift_mesh_ir_to_tile_graph(ir_graph_or_solved)
-        solved = compile_to_solved_tile_graph(ir_graph_or_solved, node, candidate_states=candidate_states)
+        solved = compile_to_solved_tile_graph(
+            ir_graph_or_solved,
+            node,
+            candidate_states=candidate_states,
+            world_size=world_size,
+            rank=rank,
+        )
     return CompiledMetalSolvedGraph.from_solved_tile_graph(
         solved, node_arch=node, param_tensors=param_tensors, world_size=world_size, rank=rank
     )

@@ -18,7 +18,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 import contextlib
 import ctypes
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import math
 import os
@@ -51,6 +51,7 @@ SM120_GRAPH_OP_TILE_AWAIT_FOLD = int(Sm120GraphOpKind.TILE_AWAIT_FOLD)
 SM120_GRAPH_OP_TILE_PUBLISH = int(Sm120GraphOpKind.TILE_PUBLISH)
 SM120_TILE_IDX_CONTIG = int(TileIndexMode.CONTIG)
 SM120_CU_FUNC_FLAG_INDIRECT_GRID: int = 1 << 1
+from .basis_gauge_types import ErrorBudget
 from .hardware_model import NodeArch, get_node_arch
 from .sm120_ep_ipc import load_sm120_ep_ipc_lib
 from .sm120_nvrtc_runtime import (
@@ -66,6 +67,7 @@ from .solver_dispatch import (
     extract_indirect_grid_spec,
     lower_solved_tile_graph,
 )
+from .tile_monoid_ir import resolve_canonical_epilogue
 
 assert ctypes.sizeof(Sm120OpDesc) == 136, f"Sm120OpDesc ABI mismatch: {ctypes.sizeof(Sm120OpDesc)}"
 assert ctypes.sizeof(Sm120CuFuncLaunchDesc) == 48, f"Sm120CuFuncLaunchDesc ABI mismatch: {ctypes.sizeof(Sm120CuFuncLaunchDesc)}"
@@ -238,6 +240,9 @@ class SM120SyncEventBinding:
     stream_src: int
     stream_dst: int
     event_handle: int = 0
+    sync_domain: str = ""
+    is_cross_engine: bool = False
+    is_cross_rank: bool = False
 
 
 @dataclass
@@ -293,33 +298,167 @@ def _pack_cu_func_slot_map(param_indices: Sequence[int], count: int) -> int:
     return val - (1 << 64) if val >= (1 << 63) else val
 
 
+_CODOMAIN_TORCH_DTYPES: dict[str, torch.dtype] = {
+    "f32": torch.float32, "fp32": torch.float32,
+    "f16": torch.float16, "fp16": torch.float16,
+    "bf16": torch.bfloat16, "bfloat16": torch.bfloat16,
+    "i32": torch.int32, "int32": torch.int32, "u32": torch.int32,
+    "i64": torch.int64, "int64": torch.int64,
+    "i8": torch.int8, "int8": torch.int8, "int8_sym": torch.int8,
+    "u8": torch.uint8, "uint8": torch.uint8,
+    "fp8": torch.uint8, "fp8_e4m3": torch.uint8, "mxfp8": torch.uint8,
+    "fp4": torch.uint8, "nvfp4": torch.uint8, "nvfp4_e2m1": torch.uint8,
+    "i4": torch.uint8, "int4": torch.uint8, "i6": torch.uint8, "int6": torch.uint8,
+}
+
+
 def _codomain_to_torch_dtype(codomain: str) -> torch.dtype:
     c = str(codomain).strip().lower()
-    return {
-        "f32": torch.float32, "fp32": torch.float32, "f16": torch.float16, "fp16": torch.float16,
-        "bf16": torch.bfloat16, "i32": torch.int32, "u32": torch.int32, "i64": torch.int64,
-        "i8": torch.int8, "u8": torch.uint8, "fp8": torch.uint8, "nvfp4": torch.uint8,
-    }.get(c, torch.bfloat16)
+    if c not in _CODOMAIN_TORCH_DTYPES:
+        raise ValueError(
+            f"Unsupported SM120 output codomain {codomain!r} "
+            f"(expected one of {sorted(_CODOMAIN_TORCH_DTYPES)})"
+        )
+    return _CODOMAIN_TORCH_DTYPES[c]
 
 
-def _infer_grid_for_kernel(src: Any, sop: Any, solved: Any) -> tuple[int, int, int]:
+def _extract_transfer_edge(sop: Any) -> Any:
+    attrs = dict(getattr(sop, "attrs", ()) or ())
+    if attrs.get("transfer_edge") is not None:
+        return attrs["transfer_edge"]
+    orig = getattr(sop, "orig_ir_node", None)
+    orig_attrs = getattr(orig, "attrs", None) if orig is not None else None
+    if isinstance(orig_attrs, Mapping) and orig_attrs.get("transfer_edge") is not None:
+        return orig_attrs["transfer_edge"]
+    tp = getattr(sop, "tile_program", None)
+    if tp is not None:
+        tp_meta = dict(getattr(tp, "metadata", ()) or ())
+        if tp_meta.get("transfer_edge") is not None:
+            return tp_meta["transfer_edge"]
+        if str(getattr(sop, "op_kind", "")).strip().lower() == "transfer":
+            fs = getattr(tp, "fabric_schedule", None)
+            fs_edges = getattr(fs, "edges", None) if fs is not None else None
+            if fs_edges:
+                return fs_edges[0]
+            cs = getattr(tp, "collective_spec", None)
+            if cs is not None:
+                return cs
+            ck = (
+                attrs.get("collective_kind")
+                or (orig_attrs.get("collective_kind") if isinstance(orig_attrs, Mapping) else None)
+                or tp_meta.get("collective_kind")
+            )
+            if ck:
+                return ck
+    return None
+
+
+def _resolve_block_dim(src: Any, launch_contract: Any = None) -> tuple[int, int, int]:
+    if launch_contract is not None and getattr(launch_contract, "required_block_dim", None) is not None:
+        bd = launch_contract.required_block_dim
+        return (max(1, int(bd[0])), max(1, int(bd[1])), max(1, int(bd[2])))
+    raw_bd = getattr(src, "default_block", None)
+    if raw_bd is None:
+        raw_bd = getattr(src, "required_block_dim", None)
+    if raw_bd is not None and len(raw_bd) == 3:
+        return (max(1, int(raw_bd[0])), max(1, int(raw_bd[1])), max(1, int(raw_bd[2])))
+    return (128, 1, 1)
+
+
+def _infer_grid_for_kernel(
+    src: Any, sop: Any, solved: Any, *, launch_contract: Any = None,
+) -> tuple[int, int, int]:
     ind = extract_indirect_grid_spec(getattr(sop, "attrs", None), getattr(sop, "tile_program", None))
     if ind is not None:
         return ind.max_grid
     tp = getattr(sop, "tile_program", None)
     plan = getattr(sop, "plan", None)
     tcfg = dict(getattr(src, "tile_config", ()) or ())
+    role = str(getattr(src, "stage_role", "") or "").strip().lower()
     kind = str(getattr(src, "kernel_kind", getattr(src, "program_kind", ""))).lower()
     mon = str(getattr(src, "monoid_kind", "")).lower()
+    bx, by, _bz = _resolve_block_dim(src, launch_contract)
     m = max(1, int(getattr(tp, "m", 1)))
     n = max(1, int(getattr(tp, "n", 1)))
     b = max(1, int(getattr(tp, "batch", 1)))
+    out_e = solved.edges.get(sop.out_edges[0]) if getattr(sop, "out_edges", ()) else None
+    nel = max(1, int(getattr(out_e, "num_elems", b * m * n)))
+
+    # 1. Preferred structured dispatch using explicit stage_role + plan/tile_config
+    if role == "tc_splitk_s2":
+        return ((b * m * n + bx - 1) // bx, 1, 1)
+    if role in ("tc_gemm", "tc_splitk_s1"):
+        bm = int(tcfg.get("bm", getattr(plan, "bm", 0)))
+        bn = int(tcfg.get("bn", getattr(plan, "bn", 0)))
+        if bm <= 0 or bn <= 0:
+            raise UnsupportedMeshIROpError(
+                f"TC GEMM kernel {getattr(src, 'kernel_name', '?')!r} missing solved bm/bn tile dims"
+            )
+        sk = max(1, int(tcfg.get("split_k", getattr(plan, "split_factor", 1))))
+        return ((n + bn - 1) // bn, (m + bm - 1) // bm, b * sk)
+    if role in ("simt_gemv", "simt_gemm"):
+        n_per_cta = int(tcfg.get("n_per_cta", 0))
+        if n_per_cta > 0:
+            m_tile = max(1, int(tcfg.get("m_tile", min(m, 16))))
+            return ((n + n_per_cta - 1) // n_per_cta, (m + m_tile - 1) // m_tile, b)
+        if bool(tcfg.get("has_fwht64", False)):
+            return ((n + 63) // 64, (m + 3) // 4, b)
+        m_tile = max(1, int(tcfg.get("m_tile", 16)))
+        return ((n + m_tile - 1) // m_tile, (m + m_tile - 1) // m_tile, b)
+    if role == "repr_convert":
+        nw = max(1, int(tcfg.get("num_warps", max(1, bx // 32))))
+        return (b * m, max(1, ((n + 63) // 64 + nw - 1) // nw), 1)
+    if role == "recurrent_carry":
+        return ((n + 63) // 64, b * m, 1)
+    if role == "tc_splitkv_fa_s1":
+        bq = int(tcfg.get("bq", tcfg.get("bm", getattr(plan, "bm", 0))))
+        if bq <= 0:
+            raise UnsupportedMeshIROpError(
+                f"TC split-KV FA stage 1 kernel {getattr(src, 'kernel_name', '?')!r} missing solved bq tile dim"
+            )
+        skv = max(1, int(tcfg.get("split_kv", getattr(plan, "split_factor", 1))))
+        return ((m + bq - 1) // bq, skv, b)
+    if role == "tc_splitkv_fa_s2":
+        return (m, b, 1)
+    if role in ("tc_fa", "tc_fa_bwd"):
+        bq = int(tcfg.get("bq", tcfg.get("bm", getattr(plan, "bm", 0))))
+        if bq <= 0:
+            raise UnsupportedMeshIROpError(
+                f"TC FA kernel {getattr(src, 'kernel_name', '?')!r} missing solved bq tile dim"
+            )
+        return ((m + bq - 1) // bq, b, 1)
+    if role in ("simt_softmax", "simt_paged_softmax", "rms_norm", "rope", "welford", "online_lse", "row_reduce"):
+        return (m, b, 1)
+    if role == "online_lse_split_s1":
+        sk = max(1, int(tcfg.get("splits", getattr(plan, "split_factor", 1))))
+        return (m, sk, b)
+    if role == "online_lse_split_s2":
+        return ((m + bx - 1) // bx, b, 1)
+    if role in ("c2_chunked_s1", "c2_chunked_s2", "c2_affine_scan_split_s1", "c2_affine_scan_split_s2"):
+        sk = max(2, int(tcfg.get("splits", getattr(plan, "split_factor", 2))))
+        return ((n + bx - 1) // bx, sk, b)
+    if role == "c2_affine_scan":
+        return ((n + bx - 1) // bx, b, 1)
+    if role == "c2_matrix_scan":
+        return (b, 1, 1)
+    if role == "grouped_moe":
+        n_exp = max(1, int(getattr(getattr(tp, "indirect_domain", None), "group_count", 1)))
+        return (n, max(1, (m + by - 1) // by), n_exp)
+    if role == "ragged_ep":
+        return ((n + bx - 1) // bx, m, 1)
+    if role == "pointwise":
+        return ((nel + bx - 1) // bx, 1, 1)
+
+    # 2. Fallback for external cubins / custom kernels without stage_role
     if "splitk_s2" in kind or ("reduce" in kind and "splitk" in kind):
-        bx = max(1, int(getattr(src, "default_block", (256, 1, 1))[0]))
         return ((b * m * n + bx - 1) // bx, 1, 1)
     if kind.startswith("tc_") and "gemm" in kind:
-        bm = max(1, int(tcfg.get("bm", getattr(plan, "bm", 64))))
-        bn = max(1, int(tcfg.get("bn", getattr(plan, "bn", 64))))
+        bm = int(tcfg.get("bm", getattr(plan, "bm", 0)))
+        bn = int(tcfg.get("bn", getattr(plan, "bn", 0)))
+        if bm <= 0 or bn <= 0:
+            raise UnsupportedMeshIROpError(
+                f"TC GEMM kernel {getattr(src, 'kernel_name', '?')!r} missing solved bm/bn tile dims"
+            )
         sk = max(1, int(tcfg.get("split_k", getattr(plan, "split_factor", 1))))
         return ((n + bn - 1) // bn, (m + bm - 1) // bm, b * sk)
     if kind in ("contract", "gemm", "linear"):
@@ -331,17 +470,26 @@ def _infer_grid_for_kernel(src: Any, sop: Any, solved: Any) -> tuple[int, int, i
             return ((n + 63) // 64, (m + 3) // 4, b)
         return ((n + 15) // 16, (m + 15) // 16, b)
     if kind == "repr_convert":
-        return (b * m, max(1, ((n + 63) // 64 + 3) // 4), 1)
+        nw = max(1, int(tcfg.get("num_warps", max(1, bx // 32))))
+        return (b * m, max(1, ((n + 63) // 64 + nw - 1) // nw), 1)
     if kind in ("recurrent_carry", "repr_convert_fwht64"):
         return ((n + 63) // 64, b * m, 1)
     if kind == "tc_splitkv_fa_s1":
-        bq = max(1, int(tcfg.get("bq", tcfg.get("bm", getattr(plan, "bm", 64)))))
+        bq = int(tcfg.get("bq", tcfg.get("bm", getattr(plan, "bm", 0))))
+        if bq <= 0:
+            raise UnsupportedMeshIROpError(
+                f"TC split-KV FA stage 1 kernel {getattr(src, 'kernel_name', '?')!r} missing solved bq tile dim"
+            )
         skv = max(1, int(tcfg.get("split_kv", getattr(plan, "split_factor", 1))))
         return ((m + bq - 1) // bq, skv, b)
     if kind == "tc_splitkv_fa_s2":
         return (m, b, 1)
     if kind.startswith("tc_fa") or kind in ("tc_paged_fa", "tc_dual_view_fa"):
-        bq = max(1, int(tcfg.get("bq", tcfg.get("bm", getattr(plan, "bm", 64)))))
+        bq = int(tcfg.get("bq", tcfg.get("bm", getattr(plan, "bm", 0))))
+        if bq <= 0:
+            raise UnsupportedMeshIROpError(
+                f"TC FA kernel {getattr(src, 'kernel_name', '?')!r} missing solved bq tile dim"
+            )
         return ((m + bq - 1) // bq, b, 1)
     if kind == "online_softmax":
         return (m, b, 1)
@@ -349,21 +497,16 @@ def _infer_grid_for_kernel(src: Any, sop: Any, solved: Any) -> tuple[int, int, i
         sk = max(1, int(tcfg.get("splits", getattr(plan, "split_factor", 1))))
         return (m, sk, b)
     if mon == "online_lse" and "split_s2" in kind:
-        bx = max(1, int(getattr(src, "default_block", (128, 1, 1))[0]))
         return ((m + bx - 1) // bx, b, 1)
     if kind in ("rms_norm", "rope", "welford", "online_lse") or kind.startswith("reduce_") or mon in ("welford", "online_lse"):
         return (m, b, 1)
     if kind.startswith(("c2_affine_scan", "affine_scan")) or mon == "affine_scan":
-        bx = max(1, int(getattr(src, "default_block", (128, 1, 1))[0]))
         if "chunked" in kind or "split" in kind:
             sk = max(2, int(tcfg.get("splits", getattr(plan, "split_factor", 2))))
             return ((n + bx - 1) // bx, sk, b)
         return ((n + bx - 1) // bx, b, 1)
     if kind.startswith(("c2_matrix_scan", "matrix_scan")) or mon == "matrix_scan":
         return (b, 1, 1)
-    out_e = solved.edges.get(sop.out_edges[0]) if getattr(sop, "out_edges", ()) else None
-    nel = max(1, int(getattr(out_e, "num_elems", m * n)))
-    bx = max(1, int(getattr(src, "default_block", (256, 1, 1))[0]))
     return ((nel + bx - 1) // bx, 1, 1)
 
 
@@ -394,11 +537,24 @@ def _infer_kernel_args(src: Any, sop: Any, solved: Any) -> list[Any]:
     if raw_rc_flags is None:
         raw_rc_flags = meta.get("flags", (1 if meta.get("decay_aware", True) else 0) | (4 if meta.get("one_minus_decay", False) else 0))
     rc_flags = int(raw_rc_flags or 0)
-    def _fscalar(key: str, default: float) -> float:
-        v = ep_p.get(key)
-        if v is None:
-            v = attrs.get(key)
-        return float(default if v is None else v)
+    def _fscalar(key: str, default: float, *aliases: str) -> float:
+        for k_cand in (key, *aliases):
+            if k_cand in ep_p and ep_p[k_cand] is not None:
+                return float(ep_p[k_cand])
+            if k_cand in meta and meta[k_cand] is not None:
+                return float(meta[k_cand])
+            if k_cand in attrs and attrs[k_cand] is not None:
+                return float(attrs[k_cand])
+        return float(default)
+
+    cep = resolve_canonical_epilogue(tp) if tp is not None else None
+    eff_alpha = float(cep.alpha) if (cep is not None and cep.alpha != 1.0) else _fscalar("alpha", 1.0)
+    eff_beta = float(cep.beta) if (cep is not None and cep.beta != 0.0) else _fscalar("beta", 0.0)
+    eff_softcap = float(cep.softcap) if (cep is not None and cep.softcap != 0.0) else _fscalar("softcap", 0.0)
+    in0_scale = getattr(tp.inputs[0], "scale", None) if (tp is not None and len(getattr(tp, "inputs", ())) >= 1) else None
+    in1_scale = getattr(tp.inputs[1], "scale", None) if (tp is not None and len(getattr(tp, "inputs", ())) >= 2) else None
+    eff_scale_a = _fscalar("scale_a", float(in0_scale) if in0_scale is not None else 1.0, "a_scale")
+    eff_scale_b = _fscalar("scale_b", float(in1_scale) if in1_scale is not None else 1.0, "b_scale")
 
     scalars: dict[str, Any] = {
         "b": b, "batch": b, "bh": b, "m": (b * m) if kind == "recurrent_carry" else m,
@@ -410,11 +566,11 @@ def _infer_kernel_args(src: Any, sop: Any, solved: Any) -> list[Any]:
         "in_dim": k, "out_dim": n,
         "split_k": sk, "split_kv": int(tcfg.get("split_kv", sk)), "splits": sk, "numel": nel, "total": nel, "flags": rc_flags,
         "eps": _fscalar("eps", 1e-6),
-        "alpha": _fscalar("alpha", 1.0),
-        "beta": _fscalar("beta", 0.0),
-        "softcap": _fscalar("softcap", 0.0),
+        "alpha": eff_alpha,
+        "beta": eff_beta,
+        "softcap": eff_softcap,
         "scale": _fscalar("scale", 1.0),
-        "scale_a": 1.0, "scale_b": 1.0,
+        "scale_a": eff_scale_a, "scale_b": eff_scale_b,
     }
     ind_dom = getattr(tp, "indirect_domain", None)
     if ind_dom is not None:
@@ -435,7 +591,7 @@ def _infer_kernel_args(src: Any, sop: Any, solved: Any) -> list[Any]:
             scalars[opt_k] = attrs[opt_k]
         elif opt_k in meta and opt_k not in scalars:
             scalars[opt_k] = meta[opt_k]
-    tx_edge = getattr(sop, "transfer_edge", None) or (getattr(tp, "transfer", None) if tp is not None else None)
+    tx_edge = _extract_transfer_edge(sop)
     if tx_edge is not None and "vc_id" not in scalars:
         scalars["vc_id"] = int(getattr(tx_edge, "vc_id", 0))
     if tp is not None and len(getattr(tp, "inputs", ())) >= 2 and getattr(tp.inputs[1], "domain", None) is not None:
@@ -484,18 +640,21 @@ class CompiledSM120MeshGraph:
         rank: int = 0,
         wire_codec: str = "had6_pk",
         page_table_plan: Any = None,
+        program_id: str | None = None,
         shared_page_table_buf: torch.Tensor | None = None,
         peer_ipc_handles: Sequence[Any] | Mapping[int, Any] | None = None,
         peer_device_ids: Sequence[int] | None = None,
         peer_ptrs: Sequence[int] | Mapping[str, int] | None = None,
         node: NodeArch | None = None,
-        **_unused: Any,
     ) -> None:
         self.min_snr_db = float(min_snr_db)
+        if not math.isfinite(self.min_snr_db):
+            raise ValueError(f"min_snr_db must be finite, got {min_snr_db!r}")
         self.use_cuda_graph = bool(use_cuda_graph)
         self.world_size = int(world_size)
         self.rank = int(rank)
         self.wire_codec_name = str(wire_codec)
+        self.program_id: str | None = str(program_id) if program_id is not None else None
         self.packed_weights = packed_weights
         merged_params: dict[str, torch.Tensor] = {}
         if packed_weights is not None and hasattr(packed_weights, "packed_tensors"):
@@ -528,6 +687,7 @@ class CompiledSM120MeshGraph:
         self._persistent_port_slots: dict[str, tuple[int, int, int]] = {}
         self._persistent_own_bufs: list[tuple[int, str, int]] = []
         self._shared_pt_slot: int = -1
+        self.page_table_slab_offsets: dict[str, int] = {}
         self._cu_func_entries: list[_Sm120CuFuncEntry] = []
         self._cu_memcpy_dtod_async: Any = None
         self._sync_events: list[SM120SyncEventBinding] = []
@@ -556,7 +716,46 @@ class CompiledSM120MeshGraph:
         solved = self._resolve_to_solved_tile_graph(
             graph_or_program, sample_inputs=sample_inputs, input_names=input_names, output_names=output_names,
         )
+        self._validate_error_certificate(solved)
         self._compile_solved_tile_graph(solved, page_table_plan=page_table_plan)
+        if sample_inputs is not None:
+            self._validate_sample_inputs(sample_inputs, solved)
+
+    @property
+    def sync_events(self) -> tuple[SM120SyncEventBinding, ...]:
+        return tuple(self._sync_events)
+
+    def _validate_error_certificate(self, solved: Any) -> None:
+        err_cert = getattr(solved, "error_certificate", None)
+        if err_cert is None:
+            return
+        rel_rmse = float(getattr(err_cert, "rel_rmse_bound", 0.0) or 0.0)
+        max_rel_rmse = 10.0 ** (-self.min_snr_db / 20.0)
+        if rel_rmse > max_rel_rmse:
+            est_snr_db = -20.0 * math.log10(rel_rmse)
+            raise ValueError(
+                f"SolvedTileGraph error_certificate rel_rmse_bound={rel_rmse:.6g} "
+                f"(est_snr={est_snr_db:.2f} dB) violates min_snr_db={self.min_snr_db:.2f} dB "
+                f"(max_rel_rmse={max_rel_rmse:.6g})"
+            )
+
+    def _validate_sample_inputs(self, sample_inputs: Sequence[torch.Tensor], solved: Any) -> None:
+        samples = tuple(sample_inputs)
+        if len(samples) != len(self.user_ph_names):
+            raise ValueError(
+                f"sample_inputs count mismatch: expected {len(self.user_ph_names)} "
+                f"({self.user_ph_names}), got {len(samples)}"
+            )
+        edges = getattr(solved, "edges", None) or {}
+        for nm, t in zip(self.user_ph_names, samples):
+            if not isinstance(t, torch.Tensor):
+                raise TypeError(f"sample_input for {nm!r} must be a torch.Tensor, got {type(t).__name__}")
+            e = edges.get(nm)
+            expected_sh = tuple(int(d) for d in getattr(e, "shape", ()) or ()) if e is not None else ()
+            if expected_sh and tuple(int(d) for d in t.shape) != expected_sh:
+                raise ValueError(
+                    f"sample_input shape mismatch for {nm!r}: expected {expected_sh}, got {tuple(t.shape)}"
+                )
 
     @classmethod
     def from_solved_tile_graph(
@@ -568,10 +767,13 @@ class CompiledSM120MeshGraph:
         packed_weights: Any = None,
         use_cuda_graph: bool = True,
         page_table_plan: Any = None,
+        program_id: str | None = None,
         shared_page_table_buf: torch.Tensor | None = None,
         world_size: int = 1,
         rank: int = 0,
         wire_codec: str = "had6_pk",
+        min_snr_db: float = 28.0,
+        sample_inputs: Sequence[torch.Tensor] | None = None,
         peer_ipc_handles: Sequence[Any] | Mapping[int, Any] | None = None,
         peer_device_ids: Sequence[int] | None = None,
         peer_ptrs: Sequence[int] | Mapping[str, int] | None = None,
@@ -579,8 +781,9 @@ class CompiledSM120MeshGraph:
         """Build a branchless SM120 CUDA Graph executor directly from a ``SolvedTileGraph``."""
         return cls(
             solved, node=node, param_tensors=param_tensors, packed_weights=packed_weights, use_cuda_graph=use_cuda_graph,
-            page_table_plan=page_table_plan, shared_page_table_buf=shared_page_table_buf,
-            world_size=world_size, rank=rank, wire_codec=wire_codec,
+            page_table_plan=page_table_plan, program_id=program_id, shared_page_table_buf=shared_page_table_buf,
+            world_size=world_size, rank=rank, wire_codec=wire_codec, min_snr_db=min_snr_db,
+            sample_inputs=sample_inputs,
             peer_ipc_handles=peer_ipc_handles, peer_device_ids=peer_device_ids, peer_ptrs=peer_ptrs,
         )
 
@@ -601,7 +804,7 @@ class CompiledSM120MeshGraph:
     ) -> Any:
         if hasattr(graph_or_program, "ops") and hasattr(graph_or_program, "edges") and hasattr(graph_or_program, "dp_plan"):
             return graph_or_program
-        from .fx_lower import lift_fx_to_mesh_ir, lift_mesh_ir_to_tile_graph
+        from .fx_lower import lift_fx_to_mesh_ir
         from .graph_lowering_dp import solve_tile_graph
         from .numerics_ir import MeshIRGraph
 
@@ -609,8 +812,38 @@ class CompiledSM120MeshGraph:
             ir_graph = graph_or_program
         else:
             ir_graph, _fx_map = lift_fx_to_mesh_ir(graph_or_program)
-        _ = sample_inputs
-        return solve_tile_graph(ir_graph, self.node_arch, input_names=input_names, output_names=output_names)
+        if sample_inputs is not None:
+            for idx, t in enumerate(sample_inputs):
+                if not isinstance(t, torch.Tensor):
+                    raise TypeError(f"sample_inputs[{idx}] must be a torch.Tensor, got {type(t).__name__}")
+        err_budget = ErrorBudget(max_rel_rmse=10.0 ** (-self.min_snr_db / 20.0))
+        return solve_tile_graph(
+            ir_graph,
+            self.node_arch,
+            input_names=input_names,
+            output_names=output_names,
+            world_size=self.world_size,
+            rank=self.rank,
+            error_budget=err_budget,
+        )
+
+    def _lower_graph_with_transfers(self, solved: Any) -> LoweredSolvedGraph:
+        non_tx_ops = tuple(sop for sop in solved.ops if _extract_transfer_edge(sop) is None)
+        if len(non_tx_ops) == len(solved.ops):
+            return lower_solved_tile_graph(solved, self.node_arch)
+        if not non_tx_ops:
+            return LoweredSolvedGraph(
+                self.node_arch.sku_id,
+                solved,
+                (),
+                float(getattr(getattr(solved, "dp_plan", None), "total_est_us", 0.0)),
+                int(getattr(solved, "total_arena_bytes", 0)),
+                int(getattr(solved, "fused_seam_count", 0)),
+                int(getattr(solved, "materialized_seam_count", 0)),
+                solver_ledger=solved.solver_ledger,
+            )
+        comp = lower_solved_tile_graph(replace(solved, ops=non_tx_ops), self.node_arch)
+        return replace(comp, solved_graph=solved)
 
     def _compile_solved_tile_graph(self, solved: Any, *, page_table_plan: Any = None) -> None:
         self.solved_tile_graph = solved
@@ -618,7 +851,7 @@ class CompiledSM120MeshGraph:
             solved_sku = getattr(solved, "node_sku", None)
             if isinstance(solved_sku, str) and solved_sku.strip() and solved_sku.strip() != self.node_arch.sku_id:
                 self.node_arch = get_node_arch(solved_sku.strip())
-        lowered = lower_solved_tile_graph(solved, self.node_arch)
+        lowered = self._lower_graph_with_transfers(solved)
         self.lowered_graph = lowered
 
         slot_names: list[str] = []
@@ -648,9 +881,11 @@ class CompiledSM120MeshGraph:
             return sid
 
         # 1. Bind static I/O slots: user inputs, parameters, shared page-table arena, outputs
+        ports = tuple(getattr(solved, "persistent_state_ports", ()) or ())
+        port_in_edges = {str(port.in_edge) for port in ports}
         graph_inputs = tuple(getattr(solved, "input_edges", ()) or ())
         graph_outputs = tuple(getattr(solved, "output_edges", ()) or ())
-        self.user_ph_names = [nm for nm in graph_inputs if nm not in self.param_tensors]
+        self.user_ph_names = [nm for nm in graph_inputs if nm not in self.param_tensors and nm not in port_in_edges]
         for nm in self.user_ph_names:
             _ensure_slot(nm)
         for nm in graph_inputs:
@@ -662,19 +897,113 @@ class CompiledSM120MeshGraph:
                 sid = _ensure_slot(nm)
                 self._io_param_slots.append((sid, nm))
 
-        pt_offsets: dict[str, int] = dict(getattr(page_table_plan, "edge_offsets", None) or getattr(solved, "arena_offsets", None) or {})
-        pt_total = int(getattr(page_table_plan, "total_bytes", 0) or getattr(solved, "total_arena_bytes", 0))
+        pt_offsets: dict[str, int] = {}
+        pers_offsets: dict[str, int] = {}
+        pt_slab_offsets: dict[str, int] = {}
+        pt_total = 0
+        if page_table_plan is not None:
+            coop_pt = getattr(page_table_plan, "page_table", page_table_plan)
+            raw_pbo = getattr(coop_pt, "program_buffer_offsets", None)
+            if isinstance(raw_pbo, Mapping) and raw_pbo:
+                prog_ids = tuple(getattr(coop_pt, "program_ids", None) or tuple(raw_pbo.keys()))
+                eff_pid = self.program_id
+                if eff_pid is None:
+                    if len(prog_ids) == 1:
+                        eff_pid = str(prog_ids[0])
+                    else:
+                        raise ValueError(
+                            f"program_id is required for multi-program page_table_plan (program_ids={prog_ids!r})"
+                        )
+                if eff_pid not in raw_pbo:
+                    raise KeyError(
+                        f"program_id {eff_pid!r} not found in page_table_plan.program_buffer_offsets "
+                        f"(available: {sorted(raw_pbo.keys())!r})"
+                    )
+                self.program_id = eff_pid
+                pt_offsets.update({str(k): int(v) for k, v in raw_pbo[eff_pid].items()})
+            raw_pers = getattr(coop_pt, "persistent_offsets", None)
+            if isinstance(raw_pers, Mapping):
+                pers_offsets.update({str(k): int(v) for k, v in raw_pers.items()})
+            raw_slabs = getattr(page_table_plan, "slab_offsets", None) or getattr(coop_pt, "slab_offsets", None)
+            if isinstance(raw_slabs, Mapping):
+                pt_slab_offsets.update({str(k): int(v) for k, v in raw_slabs.items()})
+                for slab_k, slab_v in pt_slab_offsets.items():
+                    pt_offsets.setdefault(slab_k, slab_v)
+            pt_total = int(
+                getattr(page_table_plan, "total_page_table_bytes", 0)
+                or getattr(coop_pt, "total_page_table_bytes", 0)
+            )
+            if self.shared_page_table_buf is not None:
+                buf_bytes = int(self.shared_page_table_buf.numel() * self.shared_page_table_buf.element_size())
+                if buf_bytes < pt_total:
+                    raise ValueError(
+                        f"shared_page_table_buf ({buf_bytes}B) smaller than total_page_table_bytes ({pt_total}B)"
+                    )
+        else:
+            for ename, eobj in (getattr(solved, "edges", None) or {}).items():
+                aoff = int(getattr(eobj, "arena_offset_bytes", -1))
+                if aoff >= 0:
+                    pt_offsets[str(ename)] = aoff
+            for sc_id, sc_off in (getattr(solved, "scratch_offsets", None) or {}).items():
+                if int(sc_off) >= 0:
+                    pt_offsets[str(sc_id)] = int(sc_off)
+            pt_total = int(getattr(solved, "total_arena_bytes", 0) or 0)
+            if ports:
+                cur_off = _align_up(pt_total) if pt_total > 0 else 0
+                for port in ports:
+                    pid = str(port.port_id)
+                    if port.in_edge in pt_offsets:
+                        pers_offsets[pid] = pt_offsets[port.in_edge]
+                    elif port.out_edge in pt_offsets:
+                        pers_offsets[pid] = pt_offsets[port.out_edge]
+                    else:
+                        psz = max(
+                            int(getattr(port, "size_bytes", 0)),
+                            _edge_bytes(port.in_edge),
+                            _edge_bytes(port.out_edge),
+                            _ARENA_ALIGN_BYTES,
+                        )
+                        pers_offsets[pid] = cur_off
+                        cur_off = _align_up(cur_off + psz)
+                pt_total = max(pt_total, cur_off)
+
+        self.page_table_slab_offsets = dict(pt_slab_offsets)
         if pt_total > 0:
             self._shared_pt_slot = len(slot_names)
             slot_names.append("__sm120_page_table__")
             slot_bytes.append(_align_up(pt_total))
             slot_alias_base.append(-1)
             slot_alias_offset.append(0)
-            for port in getattr(solved, "persistent_state_ports", ()) or ():
+            for port in ports:
                 pid = str(port.port_id)
-                off = int(pt_offsets.get(port.in_edge, pt_offsets.get(port.out_edge, 0)))
-                sz = max(_edge_bytes(port.in_edge), _edge_bytes(port.out_edge))
+                if pid in pers_offsets:
+                    off = pers_offsets[pid]
+                elif port.in_edge in pt_offsets:
+                    off = pt_offsets[port.in_edge]
+                elif port.out_edge in pt_offsets:
+                    off = pt_offsets[port.out_edge]
+                else:
+                    raise KeyError(
+                        f"Persistent state port {pid!r} (in={port.in_edge!r}, out={port.out_edge!r}) "
+                        "missing from page_table_plan.persistent_offsets; refusing to collapse to offset 0"
+                    )
+                sz = max(
+                    int(getattr(port, "size_bytes", 0)),
+                    _edge_bytes(port.in_edge),
+                    _edge_bytes(port.out_edge),
+                )
                 self._persistent_port_slots[pid] = (self._shared_pt_slot, off, sz)
+                pt_offsets.setdefault(str(port.in_edge), off)
+                if port.in_edge == port.out_edge:
+                    pt_offsets.setdefault(str(port.out_edge), off)
+
+        for port in ports:
+            if port.in_edge in solved.edges and port.in_edge not in slot_of and self._shared_pt_slot >= 0:
+                _ensure_slot(
+                    str(port.in_edge),
+                    alias_base=self._shared_pt_slot,
+                    alias_off=int(self._persistent_port_slots[str(port.port_id)][1]),
+                )
 
         self.out_names = list(graph_outputs)
         for nm in self.out_names:
@@ -682,7 +1011,12 @@ class CompiledSM120MeshGraph:
             ab, ao = (self._shared_pt_slot, int(pt_offsets[nm])) if (self._shared_pt_slot >= 0 and nm in pt_offsets) else (-1, 0)
             sid = _ensure_slot(nm, alias_base=ab, alias_off=ao)
             sh = tuple(int(x) for x in getattr(e, "shape", ())) if e is not None else ()
-            dt = _codomain_to_torch_dtype(getattr(getattr(e, "state", None), "exec_codomain", "bf16"))
+            st = getattr(e, "state", None) if e is not None else None
+            if st is None or not getattr(st, "exec_codomain", None):
+                raise UnsupportedMeshIROpError(
+                    f"Output edge {nm!r} missing solved EdgeReprState.exec_codomain"
+                )
+            dt = _codomain_to_torch_dtype(st.exec_codomain)
             self._io_output_specs.append((sid, nm, sh, dt))
         self.num_io = len(slot_names)
 
@@ -742,8 +1076,11 @@ class CompiledSM120MeshGraph:
         art_by_id = dict(lowered.artifacts)
         sync_before: dict[str, list[Any]] = {}
         for se in getattr(solved, "sync_edges", ()) or ():
-            sync_before.setdefault(str(getattr(se, "consumer_op", "")), []).append(se)
+            dst_id = str(getattr(se, "dst_op_id", "") or getattr(se, "consumer_op", ""))
+            if dst_id:
+                sync_before.setdefault(dst_id, []).append(se)
         active_async_lanes: dict[int, int] = {}
+        op_stream_lane: dict[str, int] = {}
         ledger = getattr(solved, "solver_ledger", None)
         receipt = ledger.open_receipt(scope=SCOPE_EXECUTION_BACKEND, consumer_name="CompiledSM120MeshGraph") if ledger is not None else None
         if receipt is not None:
@@ -758,15 +1095,35 @@ class CompiledSM120MeshGraph:
                 del active_async_lanes[s_key]
 
         for op_idx, sop in enumerate(solved.ops):
-            # SyncEdge stream join: ONLY emit when an active async aux lane is referenced
+            tx = _extract_transfer_edge(sop)
+            op_attrs = dict(getattr(sop, "attrs", ()) or ())
+            dst_stream_lane = (
+                (int(getattr(tx, "vc_id", op_attrs.get("vc_id", op_idx)) or 0) % SM120_GRAPH_MAX_AUX_STREAMS) + 1
+                if tx is not None
+                else 0
+            )
+            # SyncEdge event binding & stream join using real SyncEdge fields
             sync_join_mask = 0
             for se in sync_before.get(str(sop.op_id), ()):
+                src_op_id = str(getattr(se, "src_op_id", "") or getattr(se, "producer_op", ""))
+                edge_nm = str(getattr(se, "edge_name", "") or getattr(se, "edge_id", f"sync_{op_idx}"))
+                sync_dom_raw = getattr(se, "sync_domain", None)
+                sync_dom = str(getattr(sync_dom_raw, "value", sync_dom_raw) or "")
+                is_xeng = bool(getattr(se, "is_cross_engine", False))
+                is_xrank = bool(getattr(se, "is_cross_rank", False))
+                edge_slot = slot_of.get(edge_nm, -1)
+                src_lane = op_stream_lane.get(src_op_id, 0)
+                if src_lane == 0 and edge_slot in active_async_lanes:
+                    src_lane = active_async_lanes[edge_slot]
                 bind = SM120SyncEventBinding(
-                    edge_id=str(getattr(se, "edge_id", f"sync_{op_idx}")),
-                    producer_op=str(getattr(se, "producer_op", "")),
+                    edge_id=edge_nm,
+                    producer_op=src_op_id,
                     consumer_op=str(sop.op_id),
-                    stream_src=int(getattr(se, "src_stream", 0)),
-                    stream_dst=int(getattr(se, "dst_stream", 0)),
+                    stream_src=src_lane,
+                    stream_dst=dst_stream_lane,
+                    sync_domain=sync_dom,
+                    is_cross_engine=is_xeng,
+                    is_cross_rank=is_xrank,
                 )
                 self._sync_events.append(bind)
                 if 1 <= bind.stream_src <= SM120_GRAPH_MAX_AUX_STREAMS:
@@ -788,7 +1145,6 @@ class CompiledSM120MeshGraph:
                     rag_slot = _ensure_slot(ind.ragged_offsets_edge)
 
             # TransferEdge -> asynchronous aux_streams[] CUDA-IPC tile publish / await-fold
-            tx = getattr(sop, "transfer_edge", None) or (getattr(sop.tile_program, "transfer", None) if sop.tile_program is not None else None)
             if tx is not None:
                 if receipt is not None:
                     cex = receipt.consume_optional("collective_execution", sop.op_id)
@@ -802,13 +1158,48 @@ class CompiledSM120MeshGraph:
                 if in_s in active_async_lanes:
                     sync_join_mask |= 1 << (active_async_lanes[in_s] - 1)
                 _emit_selective_join(sync_join_mask)
-                wc = str(getattr(tx, "wire_codec", self.wire_codec_name))
-                mon = str(getattr(tx, "monoid_op", "c0_add"))
-                cid, mid = int(resolve_tile_wire_codec(wc)), int(resolve_tile_monoid_op(mon))
-                vc = int(getattr(tx, "vc_id", op_idx))
+                raw_wc = solved_wc if solved_wc is not None else getattr(tx, "wire_codec", None)
+                if raw_wc is None:
+                    raw_wc = op_attrs.get("wire_codec", self.wire_codec_name)
+                wc = str(getattr(raw_wc, "name", raw_wc))
+                raw_mon = getattr(tx, "monoid_kind", None) or getattr(tx, "monoid_op", None)
+                if raw_mon is None and hasattr(tx, "alg_op"):
+                    raw_mon = getattr(tx.alg_op, "name", None)
+                if raw_mon is None:
+                    raw_mon = op_attrs.get("monoid_kind", "c0_add")
+                mon = str(getattr(raw_mon, "value", raw_mon))
+                cid = int(resolve_tile_wire_codec(wc, strict=True))
+                mid = int(resolve_tile_monoid_op(mon, strict=True))
+                vc = int(getattr(tx, "vc_id", op_attrs.get("vc_id", op_idx)) or 0)
                 tile_lane = (vc % SM120_GRAPH_MAX_AUX_STREAMS) + 1
-                rows = max(1, int(getattr(tx, "rows", 1)))
-                cols = max(1, int(getattr(tx, "cols", 1)))
+                rows = int(getattr(tx, "num_rows", getattr(tx, "rows", 0)) or 0)
+                cols = int(getattr(tx, "row_elems", getattr(tx, "cols", 0)) or 0)
+                if rows <= 0 or cols <= 0:
+                    se_in = solved.edges.get(sop.in_edges[0]) if sop.in_edges else None
+                    sh_in = tuple(int(d) for d in getattr(se_in, "shape", ()) or ()) if se_in is not None else ()
+                    if len(sh_in) >= 2:
+                        rows = rows or max(1, int(math.prod(sh_in[:-1])))
+                        cols = cols or max(1, int(sh_in[-1]))
+                    else:
+                        tp_tx = getattr(sop, "tile_program", None)
+                        rows = rows or max(1, int(getattr(tp_tx, "m", 1)))
+                        cols = cols or max(1, int(getattr(tp_tx, "n", 1)))
+                tx_kind = (
+                    tx
+                    if isinstance(tx, str)
+                    else str(
+                        getattr(tx, "kind", None)
+                        or op_attrs.get("collective_kind")
+                        or getattr(getattr(tx, "alg_op", None), "name", None)
+                        or "allreduce"
+                    )
+                )
+                tx_alg_class = int(
+                    getattr(tx, "alg_class", getattr(getattr(tx, "alg_op", None), "alg_class", 0)) or 0
+                )
+                tx_red_op = int(
+                    getattr(tx, "red_op", getattr(getattr(tx, "alg_op", None), "red_op", 0)) or 0
+                )
                 pub_flags = pack_sm120_tile_publish_op_flags(
                     wire_codec=cid, index_mode=SM120_TILE_IDX_CONTIG,
                     vc_id=vc & 0xFF, stream_lane=tile_lane, explicit_join=False,
@@ -826,16 +1217,19 @@ class CompiledSM120MeshGraph:
                     in_slots=[in_s], out_slots=[out_s], u=[rows, cols, vc, mid, tile_lane],
                 ))
                 active_async_lanes[out_s] = tile_lane
+                op_stream_lane[str(sop.op_id)] = tile_lane
                 coll_bindings.append(SM120CollectiveBinding(
-                    op_index=len(descs) - 2, kind=str(getattr(tx, "kind", "allreduce")),
-                    alg_class=int(getattr(tx, "alg_class", 0)), red_op=int(getattr(tx, "red_op", 0)),
+                    op_index=len(descs) - 2, kind=tx_kind,
+                    alg_class=tx_alg_class, red_op=tx_red_op,
                     wire_codec=wc, native_push_symbol="sm120_tile_publish", native_wait_symbol="sm120_tile_await_fold",
                     slot_in=in_s, slot_out=out_s, rows=rows, cols=cols,
-                    pipeline_tiles=max(1, int(getattr(cex, "strip_count", getattr(tx, "pipeline_tiles", 1)))),
-                    est_exposed_comm_us=float(getattr(cex, "est_us", getattr(tx, "est_comm_us", 0.0))),
+                    pipeline_tiles=max(1, int(getattr(cex, "strip_count", getattr(tx, "pipeline_tiles", 1)) or 1)),
+                    est_exposed_comm_us=float(getattr(cex, "est_us", getattr(tx, "est_comm_us", 0.0)) or 0.0),
                     wire_codec_id=cid, monoid_op_id=mid, transfer_edge=tx,
                 ))
                 continue
+
+            op_stream_lane[str(sop.op_id)] = 0
 
             # Selective join ONLY on active async collective lanes producing an input read by this op
             in_slots = [_ensure_slot(e) for e in sop.in_edges]
@@ -864,10 +1258,11 @@ class CompiledSM120MeshGraph:
                         f"SolvedTileOp {sop.op_id!r} stage {k_idx} has empty CUDA source/cubin payload"
                     )
             srcs = raw_srcs
+            s1_role = str(getattr(srcs[1], "stage_role", "") or "").strip().lower() if len(srcs) == 2 else ""
             s1_kind = str(getattr(srcs[1], "kernel_kind", getattr(srcs[1], "program_kind", ""))).lower() if len(srcs) == 2 else ""
             isa_val = str(getattr(getattr(sop, "lowering_isa", None), "value", getattr(sop, "lowering_isa", ""))).lower()
             stage_bindings: tuple[tuple[Any, list[int], list[int], list[int]], ...]
-            if len(srcs) == 2 and ("chunked_s2" in s1_kind or isa_val == "sm120_c2_chunked"):
+            if len(srcs) == 2 and (s1_role in ("c2_chunked_s2", "c2_affine_scan_split_s2") or isa_val == "sm120_c2_chunked" or (not s1_role and "chunked_s2" in s1_kind)):
                 tp = getattr(sop, "tile_program", None)
                 tcfg = dict(getattr(srcs[0], "tile_config", ()) or ())
                 sk = max(2, int(tcfg.get("splits", getattr(getattr(sop, "plan", None), "split_factor", 2))))
@@ -881,7 +1276,7 @@ class CompiledSM120MeshGraph:
                     (srcs[0], base_in, [ca_sid, cb_sid, *out_slots], ep_in),
                     (srcs[1], [*base_in, ca_sid, cb_sid], out_slots, ep_in),
                 )
-            elif len(srcs) == 2 and ("splitkv_fa_s2" in s1_kind):
+            elif len(srcs) == 2 and (s1_role == "tc_splitkv_fa_s2" or isa_val == "sm120_tc_splitkv_fa" or (not s1_role and "splitkv_fa_s2" in s1_kind)):
                 tp = getattr(sop, "tile_program", None)
                 tcfg = dict(getattr(srcs[0], "tile_config", ()) or ())
                 skv = max(1, int(tcfg.get("split_kv", getattr(getattr(sop, "plan", None), "split_factor", 1))))
@@ -894,7 +1289,7 @@ class CompiledSM120MeshGraph:
                     (srcs[0], in_slots, [op_sid, lp_sid], []),
                     (srcs[1], [op_sid, lp_sid], out_slots, []),
                 )
-            elif len(srcs) == 2 and ("splitk_s2" in s1_kind or "reduce" in s1_kind):
+            elif len(srcs) == 2 and (s1_role == "tc_splitk_s2" or isa_val == "sm120_tc_jit_splitk" or (not s1_role and ("splitk_s2" in s1_kind or "reduce" in s1_kind))):
                 tp = getattr(sop, "tile_program", None)
                 tcfg = dict(getattr(srcs[0], "tile_config", ()) or ())
                 sk = max(1, int(tcfg.get("split_k", getattr(getattr(sop, "plan", None), "split_factor", 1))))
@@ -906,16 +1301,40 @@ class CompiledSM120MeshGraph:
                 )
             else:
                 stage_bindings = tuple((k_src, in_slots, out_slots, []) for k_src in srcs)
-            for k_src, s_in, s_out, s_ep_in in stage_bindings:
-                grid = _infer_grid_for_kernel(k_src, sop, solved)
+            art_contracts = tuple(getattr(art, "launch_contracts", ()) or ())
+            tp_op = getattr(sop, "tile_program", None)
+            base_shape_dims: dict[str, int] = {}
+            if tp_op is not None:
+                base_shape_dims.update({
+                    "B": int(tp_op.batch), "batch": int(tp_op.batch),
+                    "M": int(tp_op.m), "m": int(tp_op.m),
+                    "N": int(tp_op.n), "n": int(tp_op.n),
+                    "K": int(tp_op.k), "k": int(tp_op.k),
+                })
+                tp_md = dict(getattr(tp_op, "metadata", ()) or ())
+                for dk_k in ("head_dim", "D", "D_k", "D_v", "rows", "cols", "dim", "Q_len", "KV_len"):
+                    if dk_k in tp_md and isinstance(tp_md[dk_k], (int, float)) and not isinstance(tp_md[dk_k], bool):
+                        base_shape_dims[dk_k] = int(tp_md[dk_k])
+            for stg_idx, (k_src, s_in, s_out, s_ep_in) in enumerate(stage_bindings):
+                stg_contract = (
+                    art_contracts[stg_idx]
+                    if stg_idx < len(art_contracts)
+                    else getattr(k_src, "launch_contract", None)
+                )
+                grid = _infer_grid_for_kernel(k_src, sop, solved, launch_contract=stg_contract)
                 k_args = _infer_kernel_args(k_src, sop, solved)
                 pnames = tuple(getattr(k_src, "param_names", ()) or ())
                 ptr_indices = [i for i, ct in enumerate(getattr(k_src, "param_ctypes", ())) if ct == "ptr"]
                 if not ptr_indices:
                     ptr_indices = list(range(len(s_in) + len(s_out) + len(s_ep_in)))
-                has_w_streams = self.packed_weights is not None and len(sop.in_edges) >= 2 and any(
-                    pnames[pi].startswith("w_") for pi in ptr_indices if pi < len(pnames)
+                out_pnames = frozenset(getattr(k_src, "output_param_names", ()) or ())
+                weight_pnames = frozenset(getattr(k_src, "weight_param_names", ()) or ())
+                w_stream_candidates = (
+                    {pnames[pi] for pi in ptr_indices if pi < len(pnames) and pnames[pi] in weight_pnames and pnames[pi].startswith("w_")}
+                    if weight_pnames
+                    else {pnames[pi] for pi in ptr_indices if pi < len(pnames) and pnames[pi].startswith("w_")}
                 )
+                has_w_streams = self.packed_weights is not None and len(sop.in_edges) >= 2 and bool(w_stream_candidates)
                 if has_w_streams:
                     w_edge = sop.in_edges[1]
                     pw_ent = getattr(self.packed_weights, "entries", {}).get(w_edge)
@@ -927,14 +1346,20 @@ class CompiledSM120MeshGraph:
                     out_cursor = 0
                     for pi in ptr_indices:
                         pnm = pnames[pi] if pi < len(pnames) else ""
-                        if pnm.startswith("w_") and pnm[2:] in smap:
+                        is_w_stream = (pnm in w_stream_candidates) and pnm[2:] in smap
+                        is_out_p = (
+                            (pnm in out_pnames)
+                            if out_pnames
+                            else (pnm in ("O", "Y", "partial", "out", "out_base", "out_carry_q", "out_carry_sc"))
+                        )
+                        if is_w_stream:
                             soff, slen = smap[pnm[2:]]
                             st_slot = _ensure_slot(f"{w_edge}__stream__{pnm[2:]}", alias_base=w_sid, alias_off=soff)
                             slot_bytes[st_slot] = max(4, slen)
                             in_sp_l.append((st_slot, pi))
                             if in_cursor < 2:
                                 in_cursor = 2
-                        elif pnm in ("O", "Y", "partial", "out", "out_base", "out_carry_q", "out_carry_sc") and out_cursor < len(s_out):
+                        elif is_out_p and out_cursor < len(s_out):
                             out_sp_l.append((s_out[out_cursor], pi))
                             out_cursor += 1
                         elif in_cursor < len(s_in):
@@ -945,6 +1370,11 @@ class CompiledSM120MeshGraph:
                             out_cursor += 1
                     in_sp = in_sp_l[:8]
                     out_sp = out_sp_l[:4]
+                elif out_pnames and pnames and not s_ep_in:
+                    in_ptrs = [pi for pi in ptr_indices if pi < len(pnames) and pnames[pi] not in out_pnames]
+                    out_ptrs = [pi for pi in ptr_indices if pi < len(pnames) and pnames[pi] in out_pnames]
+                    in_sp = [(s, in_ptrs[i]) for i, s in enumerate(s_in[: min(8, len(in_ptrs))])]
+                    out_sp = [(s, out_ptrs[i]) for i, s in enumerate(s_out[: min(4, len(out_ptrs))])]
                 else:
                     in_sp = [(s, ptr_indices[i]) for i, s in enumerate(s_in[: min(8, len(ptr_indices))])]
                     rem_ptrs = ptr_indices[len(in_sp):]
@@ -954,8 +1384,14 @@ class CompiledSM120MeshGraph:
                         for s, pi in zip(s_ep_in, ep_ptrs):
                             if len(in_sp) < 8:
                                 in_sp.append((s, pi))
+                stg_tcfg = dict(getattr(k_src, "tile_config", ()) or ())
+                stg_shape_dims = dict(base_shape_dims)
+                for tk in ("head_dim", "bm", "bn", "bk", "bq", "bkv", "split_k", "split_kv", "splits"):
+                    if tk in stg_tcfg and isinstance(stg_tcfg[tk], (int, float)) and not isinstance(stg_tcfg[tk], bool):
+                        stg_shape_dims.setdefault(tk, int(stg_tcfg[tk]))
                 descs.append(self._build_cu_func_op_desc(
                     k_src, grid=grid, args=k_args, in_slot_params=in_sp, out_slot_params=out_sp,
+                    shape_dims=stg_shape_dims, launch_contract=stg_contract,
                     indirect_grid=ind, indirect_slot=ind_slot, predicate_slot=pred_slot, ragged_offsets_slot=rag_slot,
                 ))
 
@@ -969,7 +1405,12 @@ class CompiledSM120MeshGraph:
         self.slot_alias_offset = tuple(slot_alias_offset)
         self.num_slots = len(slot_names)
         self.num_ops = self.fused_ops = len(descs)
-        self.arena_bytes = sum(max(_ARENA_ALIGN_BYTES, _align_up(slot_bytes[s])) for s in range(self.num_io, self.num_slots) if slot_alias_base[s] < 0)
+        unaliased_arena = sum(
+            max(_ARENA_ALIGN_BYTES, _align_up(slot_bytes[s]))
+            for s in range(self.num_io, self.num_slots)
+            if slot_alias_base[s] < 0
+        )
+        self.arena_bytes = (_align_up(pt_total) if self._shared_pt_slot >= 0 else 0) + unaliased_arena
 
     def slot_index(self, name: str) -> int:
         try:

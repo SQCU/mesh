@@ -623,6 +623,7 @@ do_store:
     def emit_nax_codec_gemm(
         self, name: str, K: int, N: int, BM: int, BN: int, weight_micro: Any, *,
         nsg: int = 4, bk_step: Optional[int] = None, sram_budget_bytes: Optional[int] = None,
+        lut_budget_bytes: Optional[int] = None,
         plan: Any = None, M_exact: Optional[int] = None, pub_mode: bool = False,
         epilogue_spec: Any = None, strata: Optional[Sequence[Tuple[int, int, Any, str]]] = None,
     ) -> AirKernelSpec:
@@ -672,7 +673,14 @@ do_store:
         bk_step_val = eff_bk
         bk_sh, sub_blks, rows_per_sg = _log2_exact(bk_step_val), bk_step_val // 64, BN // nsg
         sb_slot_elems, sb_total_elems = BN * bk_step_val, 2 * BN * bk_step_val
-        lut_budget = int(getattr(plan, "lut_sram_bytes", 0)) if (plan is not None and int(getattr(plan, "lut_sram_bytes", 0)) > 0) else 1024
+        if lut_budget_bytes is not None:
+            lut_budget = max(0, int(lut_budget_bytes))
+        elif plan is not None and int(getattr(plan, "lut_sram_bytes", 0)) > 0:
+            lut_budget = int(plan.lut_sram_bytes)
+        elif sram_budget_bytes is not None:
+            lut_budget = max(0, int(sram_budget_bytes) - sb_total_elems * 2)
+        else:
+            lut_budget = 0
         if sram_budget_bytes is not None and (sb_total_elems * 2) > int(sram_budget_bytes):
             raise ValueError(
                 f"NAX codec GEMM sB SRAM ({sb_total_elems * 2} B) exceeds sram_budget_bytes={sram_budget_bytes}"
@@ -687,6 +695,7 @@ do_store:
         tg_lut_globals: List[str] = []
         tg_lut_preload_ir: List[str] = []
         lut_seq = 0
+        used_lut_bytes = 0
         for si, (k_start, k_len, micro, wpfx) in enumerate(eff_strata):
             n_ksteps, nkb, dpfx = k_len // bk_step_val, k_len // 64, f"dec_s{si}"
             next_lbl = f"s{si + 1}_pre" if si + 1 < len(eff_strata) else "epi_start"
@@ -697,7 +706,7 @@ do_store:
                     continue
                 _mty, ir_ty, eb = _DT_MAP.get(sp.dtype, ("u8", "i8", 1))
                 anm = f"{wpfx}{sp.name}"
-                if sp.role == "lut" and ir_ty in ("float", "i8") and 0 < int(sp.block_bytes) <= lut_budget:
+                if sp.role == "lut" and ir_ty in ("float", "i8") and 0 < int(sp.block_bytes) and (used_lut_bytes + int(sp.block_bytes)) <= lut_budget:
                     n_el = max(1, int(sp.block_bytes) // eb)
                     sm_l = f"@{name}_lut_{lut_seq}"
                     tg_p = f"%tg_lut_p_{lut_seq}"
@@ -716,6 +725,7 @@ do_store:
                         f"  {tg_p} = getelementptr inbounds [{n_el} x {ir_ty}], [{n_el} x {ir_ty}] addrspace(3)* {sm_l}, i64 0, i64 0\n"
                     )
                     tg_lut_map[sp.name] = tg_p
+                    used_lut_bytes += int(sp.block_bytes)
                     lut_seq += 1
                 elif sp.role == "row_scale":
                     gep_lines.append(f"  %{dpfx}_p_{sp.name} = getelementptr inbounds {ir_ty}, {ir_ty} addrspace(1)* %{anm}, i64 %s{si}_nr64")
@@ -765,6 +775,10 @@ do_store:
                 f"  br label %s{si}_k_latch\ns{si}_k_latch:\n  %s{si}_ks_n = add nuw i32 %s{si}_ks, 1\n  br label %s{si}_k_hdr"
             )
 
+        if sram_budget_bytes is not None and (sb_total_elems * 2 + used_lut_bytes) > int(sram_budget_bytes):
+            raise ValueError(
+                f"NAX codec GEMM sB+LUT SRAM ({sb_total_elems * 2 + used_lut_bytes} B) exceeds sram_budget_bytes={sram_budget_bytes}"
+            )
         coord_al, post_mm = ("  %coord = alloca [2 x i32], align 4\n", _emit_coord_ptrs() + "\n") if pub_mode else ("", "")
         if pub_mode:
             pguard = f"  %lr_ok = icmp ult i32 %lr, {ext_m}\n  %lc_ok = icmp ult i32 %lc, {ext_n}\n  %l_ok = and i1 %lr_ok, %lc_ok\n  br i1 %l_ok, label %epi_st, label %epi_latch\nepi_st:\n" if pred else ""
@@ -818,6 +832,7 @@ do_store:
 
     def emit_row_quant_i8(
         self, name: str, K: int, *, do_fwht: bool = False, rad_sign_mask: int = _RAD_SIGN64_BASE,
+        use_reg_fast: Optional[bool] = None,
     ) -> AirKernelSpec:
         """Single-pass register-resident Apple AIR64 ``BF16 -> [RAD_FWHT64] -> row-scaled INT8 + sX``."""
         dyn_args: Tuple[Tuple[str, str, str], ...] = (
@@ -838,7 +853,12 @@ do_store:
             'float addrspace(1)* nocapture noundef writeonly "air-buffer-no-alias" %SX, '
             'i32 noundef %lane, i32 noundef %sg, i32 noundef %group'
         )
-        use_reg_fast = (K % 512 == 0) and (K <= 4096)
+        if use_reg_fast is not None:
+            if bool(use_reg_fast) and (K % 512) != 0:
+                raise ValueError(f"emit_row_quant_i8 use_reg_fast=True requires K%512==0, got K={K}")
+            eff_reg_fast = bool(use_reg_fast)
+        else:
+            eff_reg_fast = (K % 512 == 0) and (K <= 4096)
 
         def _qstore(va: str, vb: str, off64: str, inv_sc: str, sfx: str) -> str:
             return (
@@ -856,7 +876,7 @@ do_store:
                 f"  store <2 x i8> %qv1{sfx}, <2 x i8> addrspace(1)* %ypv{sfx}, align 2\n"
             )
 
-        if use_reg_fast:
+        if eff_reg_fast:
             n_blk = K // 512
             parts = [
                 f"\n{sm_am} = internal addrspace(3) global [8 x float] undef, align 4\n",
@@ -1733,13 +1753,59 @@ reduce:
                 f"emit_streaming_softmax({name!r}) requires sc.schedule (solved StreamingSoftmaxSchedule); "
                 "inline fallback solver select_streaming_softmax_schedule was removed"
             )
+        if getattr(sc, "index_gather", None) is not None:
+            raise ValueError(f"emit_streaming_softmax({name!r}) does not support index_gather; refusing to silently drop it")
+        if bool(getattr(sc, "adjoint_scatter", False)):
+            raise ValueError(f"emit_streaming_softmax({name!r}) does not support adjoint_scatter; refusing to silently drop it")
+
         q_dom = sc.q_domain or sched.q_domain
+        k_dom = sc.k_domain or sched.k_domain
+        v_dom = sc.v_domain or sched.v_domain
+        if q_dom is not None:
+            if len(q_dom.strata) != 1 or q_dom.primary_atom not in (TensorAtom.BF16, TensorAtom.INT8_SYM):
+                raise ValueError(
+                    f"emit_streaming_softmax({name!r}) unsupported q_domain={q_dom!r}; expected single-stratum BF16 or INT8_SYM"
+                )
         is_i8, is_skv = (q_dom is not None and q_dom.primary_atom == TensorAtom.INT8_SYM), (int(num_splits) > 1)
-        kind = ("air_7b_qattn_skv_tid_u3" if is_skv else "air_6b_qattn_tid_u3") if is_i8 else ("air_5b_lse_tid_u3" if (sc.save_lse or is_skv) else "air_4b_tid_u3")
-        if name in self._seen:
-            return AirKernelSpec(name, kind, 128)
+        expected_k_atom = TensorAtom.INT8_SYM if is_i8 else TensorAtom.BF16
+        if k_dom is not None:
+            if len(k_dom.strata) != 1 or k_dom.primary_atom != expected_k_atom:
+                raise ValueError(
+                    f"emit_streaming_softmax({name!r}) unsupported k_domain={k_dom!r}; expected single-stratum {expected_k_atom!r}"
+                )
+        if v_dom is not None:
+            if len(v_dom.strata) != 1 or v_dom.primary_atom != TensorAtom.BF16:
+                raise ValueError(
+                    f"emit_streaming_softmax({name!r}) unsupported v_domain={v_dom!r}; PV cooperative matmul requires single-stratum BF16"
+                )
+        p_quant_atom = getattr(sched, "p_quant_atom", TensorAtom.BF16)
+        if p_quant_atom != TensorAtom.BF16:
+            raise ValueError(
+                f"emit_streaming_softmax({name!r}) unsupported p_quant_atom={p_quant_atom!r}; PV cooperative matmul requires BF16"
+            )
 
         eff_plan = plan if plan is not None else getattr(getattr(sched, "tile_program", None), "selected_plan", None)
+        sched_warps = int(getattr(sched, "num_warps", 4))
+        plan_warps = int(getattr(eff_plan, "num_subgroups", 0)) if eff_plan is not None else 0
+        if plan_warps > 0 and sched_warps > 0 and plan_warps != sched_warps:
+            raise ValueError(
+                f"emit_streaming_softmax({name!r}) subgroup count mismatch: plan.num_subgroups={plan_warps} vs sched.num_warps={sched_warps}"
+            )
+        num_warps = plan_warps if plan_warps > 0 else sched_warps
+        if num_warps != 4:
+            raise ValueError(
+                f"emit_streaming_softmax({name!r}) requires num_warps/num_subgroups==4 for 4-SG NAX kernel, got {num_warps}"
+            )
+        eff_wg = num_warps * 32
+
+        kind = (
+            ("air_7b_qattn_skv_tid_u3" if is_skv else "air_6b_qattn_tid_u3")
+            if is_i8
+            else ("air_5b_skv_tid_u3" if is_skv else ("air_5b_lse_tid_u3" if sc.save_lse else "air_4b_tid_u3"))
+        )
+        if name in self._seen:
+            return AirKernelSpec(name, kind, eff_wg)
+
         BQ, BKV = int(sched.bq), int(sched.bkv)
         Q_len, KV_len, D_k, D_v = int(sc.Q_len), int(sc.KV_len), int(sc.D_k), int(sc.D_v)
         if bv_tile is not None:
@@ -1751,7 +1817,7 @@ reduce:
         if BV not in (32, 64, 128):
             raise ValueError(f"emit_streaming_softmax requires BV in (32, 64, 128), got BV={BV}")
         bq_sh, bkv_sh, bv_sh = _log2_exact(BQ), _log2_exact(BKV), _log2_exact(BV)
-        rows_per_sg, cols_per_lane, tile_elems, grid_q = BQ // 4, BKV // 32, BQ * BKV, (Q_len + BQ - 1) // BQ
+        rows_per_sg, cols_per_lane, tile_elems, grid_q = BQ // num_warps, BKV // 32, BQ * BKV, (Q_len + BQ - 1) // BQ
         if sram_budget_bytes is not None:
             req_sram = tile_elems * 6 + 3 * BQ * 4 + 8 + ((BQ + BKV) * 4 if is_i8 else 0)
             if req_sram > int(sram_budget_bytes):
@@ -2144,29 +2210,35 @@ exit:
   ret void
 }}
 """
-        return self._register(AirKernelSpec(name, kind, 128), ir)
+        return self._register(AirKernelSpec(name, kind, eff_wg), ir)
 
     def emit_monoid_split_combine(self, name: str, total_batch: int, Q_len: int, D_v: int, num_splits: int) -> AirKernelSpec:
         """L1 MonoidFold combine for ALG_C1_LIFTED (OnlineSoftmax) Split-KV partials."""
+        b_tot, q_len, d_v, splits = int(total_batch), int(Q_len), int(D_v), int(num_splits)
+        if b_tot < 1 or q_len < 1 or d_v < 1 or splits < 2:
+            raise ValueError(
+                f"emit_monoid_split_combine({name!r}) invalid dims: "
+                f"total_batch={b_tot}, Q_len={q_len}, D_v={d_v}, num_splits={splits}"
+            )
         kind = "air_3b_skv_red_tid_u2"
         if name in self._seen:
-            return AirKernelSpec(name, kind, D_v)
+            return AirKernelSpec(name, kind, d_v)
         lines: List[str] = []
-        for s in range(num_splits):
-            lines += [f"  %ls_b{s} = add nuw i64 %b_sp, {s}", f"  %ls_bq{s} = mul nuw i64 %ls_b{s}, {Q_len}", f"  %ls_i{s} = add nuw i64 %ls_bq{s}, %q64", f"  %ls_p{s} = getelementptr inbounds float, float addrspace(1)* %LSE, i64 %ls_i{s}", f"  %lse{s} = load float, float addrspace(1)* %ls_p{s}, align 4"]
+        for s in range(splits):
+            lines += [f"  %ls_b{s} = add nuw i64 %b_sp, {s}", f"  %ls_bq{s} = mul nuw i64 %ls_b{s}, {q_len}", f"  %ls_i{s} = add nuw i64 %ls_bq{s}, %q64", f"  %ls_p{s} = getelementptr inbounds float, float addrspace(1)* %LSE, i64 %ls_i{s}", f"  %lse{s} = load float, float addrspace(1)* %ls_p{s}, align 4"]
         cur_m = "%lse0"
-        for s in range(1, num_splits):
+        for s in range(1, splits):
             lines.append(f"  %mmax_{s} = call fast float @air.fast_fmax.f32(float {cur_m}, float %lse{s}) #11"); cur_m = f"%mmax_{s}"
-        for s in range(num_splits):
-            lines += [f"  %dl{s} = fsub fast float %lse{s}, {cur_m}", f"  %w{s} = call fast float @air.fast_exp2.f32(float %dl{s}) #11", f"  %op_b{s} = mul nuw i64 %ls_i{s}, {D_v}", f"  %op_i{s} = add nuw i64 %op_b{s}, %d64", f"  %op_p{s} = getelementptr inbounds float, float addrspace(1)* %O_part, i64 %op_i{s}", f"  %ov{s} = load float, float addrspace(1)* %op_p{s}, align 4", f"  %wo{s} = fmul fast float %w{s}, %ov{s}"]
+        for s in range(splits):
+            lines += [f"  %dl{s} = fsub fast float %lse{s}, {cur_m}", f"  %w{s} = call fast float @air.fast_exp2.f32(float %dl{s}) #11", f"  %op_b{s} = mul nuw i64 %ls_i{s}, {d_v}", f"  %op_i{s} = add nuw i64 %op_b{s}, %d64", f"  %op_p{s} = getelementptr inbounds float, float addrspace(1)* %O_part, i64 %op_i{s}", f"  %ov{s} = load float, float addrspace(1)* %op_p{s}, align 4", f"  %wo{s} = fmul fast float %w{s}, %ov{s}"]
         cur_w, cur_o = "%w0", "%wo0"
-        for s in range(1, num_splits):
+        for s in range(1, splits):
             lines += [f"  %ws_{s} = fadd fast float {cur_w}, %w{s}", f"  %os_{s} = fadd fast float {cur_o}, %wo{s}"]; cur_w, cur_o = f"%ws_{s}", f"%os_{s}"
         lines += [
             f"  %w_safe = call fast float @air.fast_fmax.f32(float {cur_w}, float {_f32_llvm_hex(1e-12)}) #11",
             f"  %o_fin = fdiv fast float {cur_o}, %w_safe", "  %o_bf = fptrunc float %o_fin to bfloat",
-            f"  %ob_q = mul nuw i64 %b64, {Q_len}", "  %ob_qi = add nuw i64 %ob_q, %q64",
-            f"  %ob_d = mul nuw i64 %ob_qi, {D_v}", "  %ob_idx = add nuw i64 %ob_d, %d64",
+            f"  %ob_q = mul nuw i64 %b64, {q_len}", "  %ob_qi = add nuw i64 %ob_q, %q64",
+            f"  %ob_d = mul nuw i64 %ob_qi, {d_v}", "  %ob_idx = add nuw i64 %ob_d, %d64",
             "  %out_p = getelementptr inbounds bfloat, bfloat addrspace(1)* %O, i64 %ob_idx",
             "  store bfloat %o_bf, bfloat addrspace(1)* %out_p, align 2",
         ]
@@ -2175,20 +2247,30 @@ define void @{name}(float addrspace(1)* nocapture noundef readonly "air-buffer-n
 entry:
   %q = extractelement <2 x i32> %group, i64 0
   %b = extractelement <2 x i32> %group, i64 1
+  %q_ok = icmp ult i32 %q, {q_len}
+  %b_ok = icmp ult i32 %b, {b_tot}
+  %d_ok = icmp ult i32 %tid, {d_v}
+  %qb_ok = and i1 %q_ok, %b_ok
+  %inb = and i1 %qb_ok, %d_ok
+  br i1 %inb, label %body, label %exit
+body:
   %q64 = zext i32 %q to i64
   %b64 = zext i32 %b to i64
   %d64 = zext i32 %tid to i64
-  %b_sp = mul nuw i64 %b64, {num_splits}
+  %b_sp = mul nuw i64 %b64, {splits}
 {chr(10).join(lines)}
+  br label %exit
+exit:
   ret void
 }}
 """
-        return self._register(AirKernelSpec(name, kind, D_v), ir)
+        return self._register(AirKernelSpec(name, kind, d_v), ir)
 
     def add_mixed_stratum_contraction_air(
         self, name: str, M: int, N: int, K_bf16: int, K_q: int, *,
         q_bits: int = 8, scale: float = 1.0, BM: int = 64, BN: int = 64, nsg: int = 4,
-        bk_step: Optional[int] = None, sram_budget_bytes: Optional[int] = None, plan: Any = None,
+        bk_step: Optional[int] = None, sram_budget_bytes: Optional[int] = None,
+        alias_sm: Optional[bool] = None, plan: Any = None,
     ) -> AirKernelSpec:
         """Single-kernel intra-tensor mixed-stratum BF16 + INT8/INT4 NAX contraction."""
         if q_bits not in (4, 8):
@@ -2216,8 +2298,22 @@ entry:
         tc_b, op_q = (tdc["i4"] if b_is_i4 else tc_i8), _NAX_OP_RUN[("i8", "i4") if b_is_i4 else ("i8", "i8")]
         bq_row_bytes, scale_hex = ((K_q // 2) if (q_bits == 4) else K_q), _f32_llvm_hex(float(scale))
         desc_hi, desc_lo, sm_c, sz_hi, sz_lo = f"@_mx_dhi_{name}", f"@_mx_dlo_{name}", f"@_mx_smc_{name}", f"@_mx_szhi_{name}", f"@_mx_szlo_{name}"
-        eff_sram_budget = int(sram_budget_bytes) if sram_budget_bytes is not None else 32768
-        alias_sm = unpack_i4_tg and (BM * BN * 4 + 2 * BN * eff_lo_bk + (BM + BN) * 4 > eff_sram_budget)
+        eff_sram_budget = (
+            int(sram_budget_bytes) if sram_budget_bytes is not None
+            else (int(getattr(plan, "sram_bytes", 0)) if (plan is not None and int(getattr(plan, "sram_bytes", 0)) > 0) else None)
+        )
+        req_unaliased_sram = BM * BN * 4 + 2 * BN * eff_lo_bk + (BM + BN) * 4
+        if alias_sm is not None:
+            if bool(alias_sm) and not unpack_i4_tg:
+                raise ValueError("add_mixed_stratum_contraction_air alias_sm=True requires ABI-v1 i4 TG unpack")
+            eff_alias_sm = bool(alias_sm)
+            if unpack_i4_tg and not eff_alias_sm and sram_budget_bytes is not None and req_unaliased_sram > int(sram_budget_bytes):
+                raise ValueError(
+                    f"add_mixed_stratum_contraction_air unaliased SRAM ({req_unaliased_sram} B) exceeds sram_budget_bytes={sram_budget_bytes}"
+                )
+        else:
+            eff_alias_sm = unpack_i4_tg and eff_sram_budget is not None and (req_unaliased_sram > eff_sram_budget)
+        alias_sm = eff_alias_sm
 
         if unpack_i4_tg:
             sm_b0, sm_b1, sm_sa, sm_sb = f"@_mx_smb0_{name}", f"@_mx_smb1_{name}", f"@_mx_smsa_{name}", f"@_mx_smsb_{name}"
@@ -2660,6 +2756,7 @@ define linkonce_odr hidden i64 @mesh_tensor_size() local_unnamed_addr #2 {{
             "gemm_bf16_ks4_sc": (("buf_r", "bfloat", "X"), ("buf_r", "bfloat", "W"), ("buf_rw", "bfloat", "Y"), ("const_f32", "float", "SC"), ("tid", "", "tid"), ("group_u2", "", "group")),
             "air_4b_tid_u3": (("buf_r", "bfloat", "X"), ("buf_r", "bfloat", "W"), ("buf_r", "bfloat", "B2"), ("buf_rw", "bfloat", "O"), ("tid", "", "tid"), ("group_u3", "", "group")),
             "air_5b_lse_tid_u3": (("buf_r", "bfloat", "X"), ("buf_r", "bfloat", "W"), ("buf_r", "bfloat", "B2"), ("buf_rw", "bfloat", "O"), ("buf_w", "float", "LSE"), ("tid", "", "tid"), ("group_u3", "", "group")),
+            "air_5b_skv_tid_u3": (("buf_r", "bfloat", "X"), ("buf_r", "bfloat", "W"), ("buf_r", "bfloat", "B2"), ("buf_w", "float", "O"), ("buf_w", "float", "LSE"), ("tid", "", "tid"), ("group_u3", "", "group")),
             "air_6b_qattn_tid_u3": (("buf_r", "i8", "Q"), ("buf_r", "i8", "K"), ("buf_r", "bfloat", "B2"), ("buf_r", "float", "sQ"), ("buf_r", "float", "sK"), ("buf_rw", "bfloat", "O"), ("tid", "", "tid"), ("group_u3", "", "group")),
             "air_7b_mixed_u3": (("buf_r", "bfloat", "X"), ("buf_r", "bfloat", "W"), ("buf_r", "i8", "A_lo"), ("buf_r", "i8", "B_lo"), ("buf_r", "float", "sA"), ("buf_r", "float", "sB"), ("buf_rw", "bfloat", "O"), ("group_u3", "", "group")),
             "air_7b_mixed_tid_u3": (("buf_r", "bfloat", "X"), ("buf_r", "bfloat", "W"), ("buf_r", "i8", "A_lo"), ("buf_r", "i8", "B_lo"), ("buf_r", "float", "sA"), ("buf_r", "float", "sB"), ("buf_rw", "bfloat", "O"), ("tid", "", "tid"), ("group_u3", "", "group")),

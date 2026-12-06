@@ -281,9 +281,32 @@ def _adjoint_index_map(imap: TileIndexMap) -> TileIndexMap:
     swap = {TileIndexMapKind.GATHER: TileIndexMapKind.SCATTER, TileIndexMapKind.SCATTER: TileIndexMapKind.GATHER}
     return replace(imap, kind=swap[imap.kind]) if imap.kind in swap else imap
 
+def _reverse_link_id(link_id: str, src: Placement, dst: Placement) -> str:
+    if not link_id or (src.node_id == dst.node_id and src.device_id == dst.device_id):
+        return link_id
+    s_n, d_n = int(src.node_id), int(dst.node_id)
+    s_g, d_g = int(src.device_id), int(dst.device_id)
+    for pat, repl in (
+        (f"_n{s_n}_to_n{d_n}", f"_n{d_n}_to_n{s_n}"),
+        (f"n{s_n}_to_n{d_n}", f"n{d_n}_to_n{s_n}"),
+        (f"ws{s_n + 1}_to_ws{d_n + 1}", f"ws{d_n + 1}_to_ws{s_n + 1}"),
+    ):
+        if s_n != d_n and pat in link_id:
+            return link_id.replace(pat, repl, 1)
+    if s_n == d_n and s_g != d_g:
+        for pat, repl in (
+            (f"_g{s_g}_to_g{d_g}", f"_g{d_g}_to_g{s_g}"),
+            (f"_g{s_g}_g{d_g}", f"_g{d_g}_g{s_g}"),
+        ):
+            if pat in link_id:
+                return link_id.replace(pat, repl, 1)
+    return ""
+
+
 def adjoint_tile_transfer_edge(edge: TileTransferEdge) -> TileTransferEdge | tuple[TileTransferEdge, TileTransferEdge]:
     mk = edge.monoid_kind.lower()
-    base = replace(edge, src=edge.dst, dst=edge.src, src_index_map=_adjoint_index_map(edge.dst_index_map), dst_index_map=_adjoint_index_map(edge.src_index_map), src_basis=edge.dst_basis, dst_basis=edge.src_basis, skip_encode_fwht=edge.skip_decode_fwht, skip_decode_fwht=edge.skip_encode_fwht)
+    rev_link = _reverse_link_id(edge.link_id, edge.src, edge.dst)
+    base = replace(edge, src=edge.dst, dst=edge.src, link_id=rev_link, src_index_map=_adjoint_index_map(edge.dst_index_map), dst_index_map=_adjoint_index_map(edge.src_index_map), src_basis=edge.dst_basis, dst_basis=edge.src_basis, skip_encode_fwht=edge.skip_decode_fwht, skip_decode_fwht=edge.skip_encode_fwht)
     if mk in ("c1_online_softmax", "online_softmax"):
         c0 = replace(base, monoid_kind="c0_add", alg_class=ALG_C0_COMM, aux_bytes_per_row=0, hop_parent_id=edge.hop_parent_id or edge.edge_id)
         return (replace(c0, edge_id=f"{edge.edge_id}_bwd_dq"), replace(c0, edge_id=f"{edge.edge_id}_bwd_dkv"))
@@ -436,9 +459,17 @@ def _select_edge_codec(link: InterconnectLink, num_rows: int, row_elems: int, *,
         else: return WIRE_CODEC_BF16
     if raw_b <= 0 or (row_elems % max(1, int(arch.fwht_quantum))) != 0 or (min_compress_bytes is not None and raw_b < int(min_compress_bytes)):
         return WIRE_CODEC_BF16
+    eff_bw = max(1e-6, float(link.effective_bw_gbs()))
+    if is_relay_or_bottleneck:
+        eff_bw = max(1e-6, eff_bw * 0.5)
+        max_kl = 0.015
+        max_bulk_bpe = 4.25
+    else:
+        max_kl = 0.01
+        max_bulk_bpe = 4.5
     wexpr = select_wire_codec_expr(
-        raw_b, max(1e-6, float(link.effective_bw_gbs())), float(link.latency_us),
-        node=arch, max_kl=0.01, max_bulk_bpe=4.5, pipelined=True,
+        raw_b, eff_bw, float(link.latency_us),
+        node=arch, max_kl=max_kl, max_bulk_bpe=max_bulk_bpe, pipelined=True,
     )
     return WireCodecSpec.from_codec_expr(wexpr.payload, name=codec_expr_to_wire_codec_name(wexpr))
 
@@ -592,7 +623,8 @@ def _verify_tile_transfer_schedule(vc_asgns: Sequence[tuple[str, VirtualChannel]
             if ivs[i][0] != ivs[i - 1][1]: raise LinearTypestateError(f"Non-contiguous ALG_C2_INTERVAL merge on edge {eid!r}: {ivs[i - 1]} -> {ivs[i]}")
 
 def _verify_linear_ops(ops: Sequence[Any], prod_k: str, cons_k: str, *, check_c2: bool = False) -> None:
-    live, done, c2 = set(), set(), []
+    live, done = set(), set()
+    c2_by_grp: dict[str, list[tuple[int, int]]] = {}
     for op in ops:
         tid = op.token.token_id
         if op.kind == prod_k:
@@ -601,11 +633,14 @@ def _verify_linear_ops(ops: Sequence[Any], prod_k: str, cons_k: str, *, check_c2
         elif op.kind == cons_k:
             if tid not in live: raise LinearTypestateError(f"Awaiting unproduced or already-consumed token: {tid!r}")
             live.remove(tid); done.add(tid)
-            if check_c2 and op.token.alg_class == ALG_C2_INTERVAL: c2.append((op.token.interval_lo, op.token.interval_hi))
+            if check_c2 and op.token.alg_class == ALG_C2_INTERVAL:
+                gkey = str(getattr(op.token, "group_name", ""))
+                c2_by_grp.setdefault(gkey, []).append((op.token.interval_lo, op.token.interval_hi))
         else: raise LinearTypestateError(f"Unknown op kind: {op.kind!r}")
     if live: raise LinearTypestateError(f"Unawaited (leaked) tokens: {sorted(live)}")
-    for i in range(1, len(c2)):
-        if c2[i][0] != c2[i - 1][1]: raise LinearTypestateError(f"Non-contiguous ALG_C2_INTERVAL merge: {c2[i - 1]} -> {c2[i]}")
+    for c2 in c2_by_grp.values():
+        for i in range(1, len(c2)):
+            if c2[i][0] != c2[i - 1][1]: raise LinearTypestateError(f"Non-contiguous ALG_C2_INTERVAL merge: {c2[i - 1]} -> {c2[i]}")
 
 verify_concurrent_tile_transfers = lambda s: _verify_tile_transfer_schedule(s.vc_assignments, s.ops, check_causal=False)
 verify_fabric_tile_schedule = lambda s: _verify_tile_transfer_schedule(s.vc_assignments, s.ops, chunk_counts=dict(s.chunk_counts), check_causal=True)
@@ -716,7 +751,7 @@ def pass_schedule_fabric_tile_transfers(edges: Sequence[TileTransferEdge], fabri
     exp = max(min((elink[e.edge_id].latency_us for e in remote), default=0.0), rms - mov) if mov > 0.0 else rms
     sched = FabricTileTransferSchedule(fabric, tuple(vc_asgns), tuple(ccnts), tuple(ops), tuple(sorted((k, round(v, 3)) for k, v in lclk.items())), round(rms, 3), round(exp, 3), len({e.hop_parent_id or e.edge_id for e in remote}))
     verify_fabric_tile_schedule(sched)
-    verify_linear_collective_tokens([CollectiveOp("publish_tile" if o.kind == "tile_publish" else "await_collective", CollectiveStageToken(o.token.token_id, o.edge.hop_parent_id or o.edge.edge_id, o.token.chunk_id, o.token.slot_id, o.edge.wire_codec, ALG_C0_COMM, RED_SUM_F32, o.token.wire_bytes, o.token.row_lo, o.token.row_hi)) for o in sched.ops])
+    verify_linear_collective_tokens([CollectiveOp("publish_tile" if o.kind == "tile_publish" else "await_collective", CollectiveStageToken(o.token.token_id, f"{o.edge.hop_parent_id}:{o.edge.edge_id}" if o.edge.hop_parent_id else o.edge.edge_id, o.token.chunk_id, o.token.slot_id, o.edge.wire_codec, int(o.token.alg_class), int(o.edge.wire_codec.red_op), o.token.wire_bytes, o.token.row_lo, o.token.row_hi)) for o in sched.ops])
     return sched
 
 
@@ -1352,7 +1387,9 @@ def solve_coflow_and_dependent_flows(flow_nodes: Sequence[CoflowNodeSpec], fabri
         lft[fn.op_idx] = max(eft[fn.op_idx], lf); slack[fn.op_idx] = max(0.0, lft[fn.op_idx] - eft[fn.op_idx])
 
     bkt: dict[tuple[int, int, str], list[CoflowNodeSpec]] = {}
-    for fn in flow_nodes: bkt.setdefault((fn.wave, fn.peer_mask, fn.kind), []).append(fn)
+    for fn in flow_nodes:
+        eff_pm = (int(fn.peer_mask) & valid_mask) if int(fn.peer_mask) != 0 else (valid_mask if ws > 1 else 1)
+        bkt.setdefault((fn.wave, eff_pm, fn.kind), []).append(fn)
     csl = float(mlat) + float(caps.db_gather_alpha_us) + float(caps.hop_alpha_us)
     hcrit = any((not fn.is_prefetch) and slack[fn.op_idx] <= csl for fn in flow_nodes)
     cfs, o2c, coal = [], [], []

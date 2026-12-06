@@ -52,6 +52,7 @@ from .hardware_model import HwOperand, NodeArch
 from .tile_monoid_ir import (
     AffineGuard,
     AppleAirTileBackend,
+    CanonicalEpiloguePlan,
     ContractNode,
     LayoutMorphism,
     MapCoordNode,
@@ -63,6 +64,7 @@ from .tile_monoid_ir import (
     TileMonoidProgram,
     TileOpExpr,
     derive_row_reduce_xor_masks_from_morphism,
+    resolve_canonical_epilogue,
 )
 from .vreg_verifier import KernelLaunchContract
 
@@ -279,31 +281,19 @@ def _extract_epilogue_plan(
     prog: TileMonoidProgram,
     epilogue_expr: TileOpExpr | None,
 ) -> _FusedEpiloguePlan:
-    """Extract composable epilogue, FWHT64, and ``SKIP_FWHT`` flags from IR + ``TileOpExpr``."""
-    ep_params = dict(prog.epilogue.params)
-    meta = dict(prog.metadata)
-
-    scale = float(ep_params.get("alpha", ep_params.get("scale", 1.0)))
-    beta = float(ep_params.get("beta", 0.0))
-    softcap = float(ep_params.get("softcap", meta.get("softcap", 0.0)))
-    act = str(ep_params.get("act", "") or "")
-    has_bias = bool(ep_params.get("has_bias", meta.get("has_bias", False)))
-    has_residual = bool(ep_params.get("has_residual", meta.get("has_accum", False)) or beta != 0.0)
-    has_fwht64 = any(
-        st.basis == "fwht64"
-        for t in (*prog.inputs, *((prog.epilogue.out_type,) if prog.epilogue.out_type is not None else ()))
-        for st in t.domain.strata
-    )
-    skip_fwht = bool(meta.get("skip_fwht", False))
-    walsh_row = int(meta.get("walsh_row", 0)) & 63
-    rad_sign_mask = int(meta.get("rad_sign_mask", 0) or 0) & ((1 << 64) - 1)
-
-    if prog.fabric_schedule is not None:
-        for edge in getattr(prog.fabric_schedule, "edges", ()):
-            if edge.wire_codec.basis == "fwht64":
-                has_fwht64 = True
-            if edge.skip_encode_fwht or edge.skip_decode_fwht:
-                skip_fwht = True
+    """Extract composable epilogue, FWHT64, and ``SKIP_FWHT`` flags via ``resolve_canonical_epilogue``."""
+    cep: CanonicalEpiloguePlan = resolve_canonical_epilogue(prog)
+    scale = float(cep.alpha)
+    beta = float(cep.beta)
+    softcap = float(cep.softcap)
+    act = str(cep.act or "")
+    has_bias = bool(cep.has_bias)
+    has_residual = bool(cep.has_residual)
+    has_fwht64 = bool(cep.has_fwht64)
+    skip_fwht = bool(cep.skip_fwht)
+    walsh_row = int(cep.walsh_row) & 63
+    rad_sign_mask = int(cep.rad_sign_mask) & ((1 << 64) - 1)
+    direct_ring = bool(cep.direct_ring_publish)
 
     if epilogue_expr is not None:
         for st in epilogue_expr.stages():
@@ -358,7 +348,6 @@ def _extract_epilogue_plan(
     if skip_fwht and not _monoid_is_had64_homomorphic(prog.monoid):
         skip_fwht = False
 
-    direct_ring = bool(meta.get("direct_ring_publish", False) or str(meta.get("publish_mode", "")).upper() == "DIRECT_RING")
     return _FusedEpiloguePlan(
         scale=scale,
         beta=beta,
@@ -2856,10 +2845,17 @@ def _lower_c0_contract_sg8x8_kernel(
     max_wg = nsg * 32
     LD = BK + 8
     pred_m, pred_n, pred_k = (M % BM) != 0, (N % BN) != 0, (K % BK) != 0
-    sg_grid = _sg8x8_subgroup_grid(BM, BN, nsg)
-    if sg_grid is None:
-        raise ValueError(f"Infeasible sg8x8 subgroup grid for BM={BM}, BN={BN}, nsg={nsg}")
-    sg_m, sg_n = sg_grid
+    if tile_plan.warp_grid != (0, 0):
+        sg_m, sg_n = int(tile_plan.warp_grid[0]), int(tile_plan.warp_grid[1])
+        if sg_m < 1 or sg_n < 1 or (sg_m * sg_n) != nsg or (BM % (sg_m * 8)) != 0 or (BN % (sg_n * 8)) != 0:
+            raise ValueError(
+                f"Infeasible solved tile_plan.warp_grid={(sg_m, sg_n)} for BM={BM}, BN={BN}, nsg={nsg}"
+            )
+    else:
+        sg_grid = _sg8x8_subgroup_grid(BM, BN, nsg)
+        if sg_grid is None:
+            raise ValueError(f"Infeasible sg8x8 subgroup grid for BM={BM}, BN={BN}, nsg={nsg}")
+        sg_m, sg_n = sg_grid
     tm, tn = BM // sg_m, BN // sg_n
     mr, nr, k_steps = tm // 8, tn // 8, BK // 8
 
@@ -3891,6 +3887,38 @@ def _emit_block_quant_pair(
     return em.f32_mul(v0, inv_s, f"{pfx}_q0"), em.f32_mul(v1, inv_s, f"{pfx}_q1")
 
 
+_RMS_NORM_ALLOWED_OP_KINDS = frozenset({"fwht64", "ifwht64", "quant_i8"})
+
+
+def _reject_unsupported_simt_epilogue(
+    kind: str,
+    prog: TileMonoidProgram,
+    plan: _FusedEpiloguePlan,
+    *,
+    allowed_op_kinds: frozenset[str] = frozenset(),
+    allow_fwht: bool = False,
+) -> CanonicalEpiloguePlan:
+    cep = resolve_canonical_epilogue(prog)
+    if plan.scale != 1.0:
+        raise ValueError(f"{kind} kernel ({prog.name!r}) does not support fused epilogue scale={plan.scale!r}")
+    if plan.act:
+        raise ValueError(f"{kind} kernel ({prog.name!r}) does not support fused epilogue act={plan.act!r}")
+    if plan.softcap != 0.0:
+        raise ValueError(f"{kind} kernel ({prog.name!r}) does not support fused epilogue softcap={plan.softcap!r}")
+    if plan.has_bias:
+        raise ValueError(f"{kind} kernel ({prog.name!r}) does not support fused epilogue bias")
+    if plan.has_residual:
+        raise ValueError(f"{kind} kernel ({prog.name!r}) does not support fused epilogue residual/beta={plan.beta!r}")
+    if plan.direct_ring_publish:
+        raise ValueError(f"{kind} kernel ({prog.name!r}) does not support direct_ring_publish")
+    if not allow_fwht and plan.emit_fwht64:
+        raise ValueError(f"{kind} kernel ({prog.name!r}) does not support fused FWHT64 epilogue")
+    bad_ops = tuple(k for k in cep.op_kinds if k not in allowed_op_kinds)
+    if bad_ops:
+        raise ValueError(f"{kind} kernel ({prog.name!r}) does not support fused epilogue ops={bad_ops!r}")
+    return cep
+
+
 def _lower_rms_norm_kernel(
     prog: TileMonoidProgram,
     kernel_name: str,
@@ -3899,27 +3927,52 @@ def _lower_rms_norm_kernel(
     tile_plan: ParetoTilePlan | None = None,
 ) -> tuple[AirKernelSpec, str]:
     """Lower ``rms_norm`` (row sum-of-squares + rsqrt + weight + optional gemma/fwht64/quant_i8)."""
-    del tile_plan
+    cep = _reject_unsupported_simt_epilogue(
+        "rms_norm", prog, plan, allowed_op_kinds=_RMS_NORM_ALLOWED_OP_KINDS, allow_fwht=True,
+    )
+    nsg = int(tile_plan.num_subgroups) if (tile_plan is not None and int(tile_plan.num_subgroups) > 0) else 1
+    if nsg not in (1, 2, 4, 8):
+        raise ValueError(f"rms_norm kernel ({prog.name!r}) requires num_subgroups in (1, 2, 4, 8), got {nsg}")
+    max_wg = nsg * 32
     B, R, D = max(1, int(prog.batch)), max(1, int(prog.m)), max(1, int(prog.n))
     meta, ep_p = dict(prog.metadata), dict(prog.epilogue.params)
     eps, gemma = float(meta.get("eps", ep_p.get("eps", 1e-6))), bool(meta.get("gemma_offset", ep_p.get("gemma_offset", False)))
-    ep_kinds = tuple(str(k).lower() for k in (meta.get("epilogue_op_kinds") or ep_p.get("epilogue_op_kinds") or ()))
     x_atom = prog.inputs[0].primary_atom if prog.inputs else TensorAtom.BF16
     w_atom = prog.inputs[1].primary_atom if len(prog.inputs) > 1 else x_atom
-    do_fwht = bool(plan.emit_fwht64 or any("fwht" in k for k in ep_kinds))
-    do_qi8 = bool(_out_atom(prog, x_atom) == TensorAtom.INT8_SYM or any("i8" in k or "quant" in k for k in ep_kinds))
+    do_fwht = bool(plan.emit_fwht64)
+    do_qi8 = bool(_out_atom(prog, x_atom) == TensorAtom.INT8_SYM or ("quant_i8" in cep.op_kinds))
     o_atom = TensorAtom.INT8_SYM if do_qi8 else _out_atom(prog, x_atom)
     args = [("buf_r", _atom_llvm_ty(x_atom)[1], "X"), ("buf_r", _atom_llvm_ty(w_atom)[1], "W"), ("buf_w", _atom_llvm_ty(o_atom)[1], "Y")]
-    args += ([("buf_w", "float", "SX")] if do_qi8 else []) + [("lane", "", "lane"), ("group_u2", "", "group")]
+    args += ([("buf_w", "float", "SX")] if do_qi8 else [])
+    args += ([("tid", "", "tid"), ("group_u2", "", "group")] if nsg > 1 else [("lane", "", "lane"), ("group_u2", "", "group")])
     em = _AirFuncEmitter(kernel_name)
+    sm_sq = em.add_tg_array("rms_sq", nsg, "float") if nsg > 1 else ""
     ret_blk = em.extract_group_and_guard(2, (("row_idx", R), ("b_idx", B)), do_pfx="do_rms")
+    if nsg > 1:
+        em.emit("  %sg = lshr i32 %tid, 5")
+        em.emit("  %lane = and i32 %tid, 31")
     rbase = em.linear_offset_i64([("%b_idx", R * D), ("%row_idx", D)], "rb")
+    t_init, t_step = ("%tid", max_wg) if nsg > 1 else ("%lane", 32)
     (sq_acc,) = em.emit_for_loop(
-        "%lane", D, 32,
+        t_init, D, t_step,
         lambda k, c: (em.f32_fma(c[0], (xv := em.load_elem_f32("%X", em.i64_offset(rbase, k, 1, "xi"), x_atom, "x")), xv, "sq"),),
         carried=(("sq", "float", _F32_ZERO),), pfx="ss",
     )
-    tot_sq = em.op("ssq", f"call fast float @air.simd_sum.f32(float {sq_acc}) #15")
+    if nsg > 1:
+        sg_sq = em.op("sgsq", f"call fast float @air.simd_sum.f32(float {sq_acc}) #15")
+        em.emit_if(
+            em.i32_cmp("eq", "%lane", 0, "is_l0"),
+            lambda: em.tg_store_f32(sm_sq, nsg, em.zext32("%sg", "sg64"), sg_sq, "stsq"),
+            pfx="stsg",
+        )
+        em.emit("  call void @air.wg.barrier(i32 2, i32 1) #15")
+        lt_nsg = em.i32_cmp("ult", "%lane", nsg, "ltnsg")
+        l_idx = em.i32_sel(lt_nsg, "%lane", 0, "lidx")
+        sm_raw = em.tg_load_f32(sm_sq, nsg, em.zext32(l_idx, "l64"), "ldsq")
+        sm_val = em.f32_sel(lt_nsg, sm_raw, _F32_ZERO, "smv")
+        tot_sq = em.op("ssq", f"call fast float @air.simd_sum.f32(float {sm_val}) #15")
+    else:
+        tot_sq = em.op("ssq", f"call fast float @air.simd_sum.f32(float {sq_acc}) #15")
     inv_rms = em.air_f32("fast_rsqrt", em.f32_add(em.f32_mul(tot_sq, _f32_llvm_hex(1.0 / float(D)), "msq"), _f32_llvm_hex(eps), "meps"), pfx="irms")
 
     def _norm_at(col: str, pfx: str) -> str:
@@ -3946,10 +3999,11 @@ def _lower_rms_norm_kernel(
             em.emit_if(ok0, lambda: em.store_elem_f32("%Y", em.i64_offset(rbase, c0, 1, "y0"), z0, o_atom, "s0"), pfx="sy0")
             em.emit_if(ok1, lambda: em.store_elem_f32("%Y", em.i64_offset(rbase, c1, 1, "y1"), z1, o_atom, "s1"), pfx="sy1")
 
-        em.emit_for_loop(0, D, 64, _blk_step, pfx="rf", done_lbl=ret_blk)
+        blk_init: str | int = em.i32_shl("%sg", 6, "sgb0") if nsg > 1 else 0
+        em.emit_for_loop(blk_init, D, nsg * 64, _blk_step, pfx="rf", done_lbl=ret_blk)
     else:
-        em.emit_for_loop("%lane", D, 32, lambda k, _: em.store_elem_f32("%Y", em.i64_offset(rbase, k, 1, "yi"), _norm_at(k, "n"), o_atom, "sty"), pfx="rn", done_lbl=ret_blk)
-    return em.finish_kernel(tuple(args), ret_blk)
+        em.emit_for_loop(t_init, D, t_step, lambda k, _: em.store_elem_f32("%Y", em.i64_offset(rbase, k, 1, "yi"), _norm_at(k, "n"), o_atom, "sty"), pfx="rn", done_lbl=ret_blk)
+    return em.finish_kernel(tuple(args), ret_blk, max_wg=max_wg)
 
 
 def _lower_pointwise_kernel(
@@ -4002,6 +4056,7 @@ def _lower_rope_kernel(
     tile_plan: ParetoTilePlan | None = None,
 ) -> tuple[AirKernelSpec, str]:
     """Lower SO(2) pairwise RoPE ``(x0*c - sign*x1*s, x1*c + sign*x0*s)``."""
+    _reject_unsupported_simt_epilogue("rope", prog, plan)
     meta = dict(prog.metadata)
     rows, head_dim, total_rows = max(1, int(meta.get("rows", 1))), max(2, int(meta.get("head_dim", int(prog.n)))), max(1, int(prog.m))
     num_heads, half_d = max(1, int(meta.get("num_heads", max(1, total_rows // rows)))), max(1, head_dim // 2)
@@ -4043,14 +4098,22 @@ def _lower_repr_convert_kernel(
     src_q, dst_q = src_a in q_atoms, dst_a in q_atoms
     rad_m = int(plan.rad_sign_mask) & ((1 << 64) - 1)
 
-    # Fast 4-SG (128-thread) vectorized <2 x bfloat> path for 64-aligned BF16 <-> BF16 FWHT64/RAD_FWHT64 seams
-    use_vec_4sg = (
+    # Consume solver's ParetoTilePlan.use_vec_4sg when available (fail closed if infeasible).
+    vec_feasible = (
         src_a == TensorAtom.BF16
         and dst_a == TensorAtom.BF16
         and not needs_gauge
         and (C % 64) == 0
-        and (tile_plan is None or int(tile_plan.num_subgroups) >= 4)
     )
+    if tile_plan is not None:
+        use_vec_4sg = bool(tile_plan.use_vec_4sg)
+        if use_vec_4sg and not vec_feasible:
+            raise ValueError(
+                f"Infeasible tile_plan.use_vec_4sg=True for repr_convert ({prog.name!r}): "
+                f"src={src_a}, dst={dst_a}, needs_gauge={needs_gauge}, C={C}"
+            )
+    else:
+        use_vec_4sg = vec_feasible
     if use_vec_4sg:
         args_v = (("buf_r", "bfloat", "X"), ("buf_w", "bfloat", "Y"), ("tid", "", "tid"), ("group_u2", "", "group"))
         em = _AirFuncEmitter(kernel_name)
@@ -4131,7 +4194,12 @@ def _lower_recurrent_carry(
     tile_plan: ParetoTilePlan | None = None,
 ) -> tuple[AirKernelSpec, str]:
     """Native Apple AIR64 block-64 decay-aware Sigma-Delta recurrent carry step (32 lanes x 2 elems)."""
-    del plan, tile_plan
+    _reject_unsupported_simt_epilogue("recurrent_carry", prog, plan)
+    if tile_plan is not None:
+        if int(tile_plan.num_subgroups) < 1:
+            raise ValueError(f"recurrent_carry ({prog.name!r}) invalid num_subgroups={tile_plan.num_subgroups}")
+        if int(tile_plan.split_factor) != 1:
+            raise ValueError(f"recurrent_carry ({prog.name!r}) requires split_factor=1, got {tile_plan.split_factor}")
     meta = dict(prog.metadata)
     R, D = max(1, int(prog.batch) * max(1, int(prog.m))), max(1, int(prog.n))
     n_blks = max(1, (D + 63) // 64)
@@ -4589,6 +4657,11 @@ def _lower_chunked_c2_affine_scan_air_pair(
     Stage 2 skips the boundary chunk, computes exact ``carry`` from ``(chunk_a, chunk_b)``,
     and streams ``Y`` directly.
     """
+    if plan.emit_fwht64:
+        raise ValueError(
+            f"Chunked C2 affine scan ({prog.name!r}) does not support emit_fwht64=True; "
+            "elide via skip_fwht=True for block-scalar gain or lower via single-stage C2 scan"
+        )
     meta, ep_params = dict(prog.metadata), dict(prog.epilogue.params)
     _, maps = _find_nodes(prog.fold)
     map_params = dict(maps[0].params) if maps else {}
@@ -4779,8 +4852,16 @@ def compile_chunked_c2_affine_scan_air_metallib(
     mlib = compile_air_metallib(mb.build_ir(), c, validate=validate)
     nbytes = len(mlib)
     swz_bits = int(eff_plan.swizzle_bits) if eff_plan is not None else 0
+    min_smem = max(0, int(eff_plan.sram_bytes)) if eff_plan is not None else 0
+    xor_masks = _resolve_row_reduce_xor_masks(32)
     reps: list[TileAirLoweringReport] = []
     for stage_idx, (sp, ir_txt) in enumerate(((sp1, ir1), (sp2, ir2)), start=1):
+        lc = KernelLaunchContract(
+            kernel_name=sp.name,
+            required_block_dim=(max(1, int(sp.max_wg_size)), 1, 1),
+            min_smem_bytes=min_smem,
+            min_ptr_align_bytes=16,
+        )
         reps.append(
             TileAirLoweringReport(
                 kernel_name=sp.name,
@@ -4788,12 +4869,14 @@ def compile_chunked_c2_affine_scan_air_metallib(
                 alg_class=prog.monoid.alg_class,
                 has_contract=False,
                 has_fwht64=ep_plan.has_fwht64,
-                skip_fwht=False,
+                skip_fwht=ep_plan.skip_fwht,
                 ir_lines=len(ir_txt.splitlines()),
                 metallib_bytes=nbytes,
                 max_wg_size=sp.max_wg_size,
                 arg_schema=sp.dyn_args,
+                launch_contract=lc,
                 split_stage=stage_idx,
+                row_reduce_xor_masks=xor_masks,
                 sram_swizzle_bits=swz_bits,
             )
         )

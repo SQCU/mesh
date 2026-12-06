@@ -75,7 +75,7 @@ from .sm120_nvrtc_runtime import (
     cuda_codec_params_and_call_args as _cuda_codec_params_and_call_args,
     cuda_codec_spec_type as _cuda_codec_spec_type,
     emit_fwht64_helper as _emit_fwht64_helper,
-    emit_scalar_epilogue_ops as _emit_scalar_epilogue_stmts,
+    emit_scalar_epilogue_ops as _emit_scalar_epilogue_stmts_base,
     emit_smem_swizzle_fn as _emit_smem_swizzle_fn,
     emit_warp_reduce_helper as _emit_warp_reduce_helper,
     extract_guard_bounds as _extract_guard_bounds,
@@ -94,6 +94,7 @@ from .tile_monoid_ir import (
     ParetoTilePlan,
     TileMonoidProgram,
     TileTransferEdge,
+    resolve_canonical_epilogue,
 )
 from .vreg_verifier import KernelLaunchContract
 
@@ -109,6 +110,7 @@ _SUPPORTED_EPILOGUE_KINDS = frozenset(
         "silu",
         "gelu",
         "relu",
+        "tanh",
         "residual_add",
         "fwht64",
         "ifwht64",
@@ -124,9 +126,76 @@ _SCALAR_EPILOGUE_KINDS = frozenset(
         "silu",
         "gelu",
         "relu",
+        "tanh",
         "residual_add",
     }
 )
+_STRUCTURAL_SIMT_EPILOGUE_EXPR_KINDS = frozenset(
+    {
+        "",
+        "none",
+        "id",
+        "identity",
+        "linear_epilogue",
+        "normalize_lse",
+        "recurrent_carry_epilogue",
+        "scan_readout",
+        "welford_norm",
+        "rms_norm_scale",
+        "pointwise_epilogue",
+        "rope_epilogue",
+        "repr_convert_epilogue",
+        "store_partial_carrier",
+        "transfer_epilogue",
+    }
+)
+
+
+def _emit_scalar_epilogue_stmts(
+    var: str,
+    ep_ops: Sequence[Any],
+    *,
+    col_expr: str,
+    out_idx_expr: str,
+    res_is_bf16: bool,
+    indent: str = "    ",
+) -> tuple[list[str], list[tuple[str, str, str]], list[str]]:
+    stmts: list[str] = []
+    extra_params: list[tuple[str, str, str]] = []
+    features: list[str] = []
+    seen_p: set[str] = set()
+    for op in ep_ops:
+        if op.kind == "tanh":
+            stmts.append(f"{indent}{var} = tanhf({var});")
+            features.append("ep:tanh")
+        else:
+            s_i, p_i, f_i = _emit_scalar_epilogue_stmts_base(
+                var,
+                (op,),
+                col_expr=col_expr,
+                out_idx_expr=out_idx_expr,
+                res_is_bf16=res_is_bf16,
+                indent=indent,
+            )
+            stmts.extend(s_i)
+            for p in p_i:
+                if p[1] not in seen_p:
+                    extra_params.append(p)
+                    seen_p.add(p[1])
+            features.extend(f_i)
+    return stmts, extra_params, features
+
+
+def _plan_num_warps(
+    plan: ParetoTilePlan | None,
+    default_warps: int,
+    *,
+    min_warps: int = 1,
+    max_warps: int = 32,
+) -> int:
+    if plan is None or int(plan.num_subgroups) <= 0:
+        return default_warps
+    return max(min_warps, min(max_warps, int(plan.num_subgroups)))
 
 
 def _require_supported_epilogues(
@@ -283,6 +352,9 @@ class Sm120JitKernelSource:
     transfer_emit_mode: str = "none"
     launch_contract: KernelLaunchContract | None = None
     tile_config: tuple[tuple[str, Any], ...] = ()
+    stage_role: str = ""
+    output_param_names: tuple[str, ...] = ()
+    weight_param_names: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.launch_contract is None:
@@ -324,34 +396,71 @@ def _collect_effective_epilogues(
     prog: TileMonoidProgram,
     epilogue_ops: Sequence[Any],
 ) -> tuple[EpilogueOp, ...]:
-    """Merge declarative ``prog.epilogue`` params with explicit composed ``epilogue_ops``."""
+    """Merge canonical ``resolve_canonical_epilogue(prog)`` with explicit composed ``epilogue_ops``."""
     merged: list[EpilogueOp] = []
-    ep_params = dict(prog.epilogue.params)
     explicit = normalize_epilogue_ops(epilogue_ops)
-    explicit_kinds = {op.kind for op in explicit}
+    seen = {op.kind for op in explicit}
+    cep = resolve_canonical_epilogue(prog)
+    is_grouped_moe = prog.indirect_domain is not None and prog.indirect_domain.mode == "grouped_moe"
 
-    if prog.epilogue.expr_kind == "linear_epilogue":
-        alpha = float(ep_params.get("alpha", 1.0))
-        if alpha != 1.0 and "scale" not in explicit_kinds:
-            merged.append(EpilogueOp("scale", (("alpha", alpha),)))
-        beta = float(ep_params.get("beta", 0.0))
-        if beta != 0.0 and "residual_add" not in explicit_kinds:
-            merged.append(EpilogueOp("residual_add", (("beta", beta),)))
-        cap = float(ep_params.get("softcap", 0.0))
-        if cap > 0.0 and "softcap" not in explicit_kinds:
-            merged.append(EpilogueOp("softcap", (("cap", cap),)))
-        act = str(ep_params.get("act", "")).strip().lower()
-        if act in ("silu", "gelu", "relu") and act not in explicit_kinds:
-            merged.append(EpilogueOp(act))
+    if cep.expr_kind == "linear_epilogue":
+        if cep.alpha != 1.0 and "scale" not in seen:
+            merged.append(EpilogueOp("scale", (("alpha", float(cep.alpha)),)))
+            seen.add("scale")
+        if cep.has_bias and "bias" not in seen:
+            merged.append(EpilogueOp("bias"))
+            seen.add("bias")
+        if cep.softcap > 0.0 and "softcap" not in seen:
+            merged.append(EpilogueOp("softcap", (("cap", float(cep.softcap)),)))
+            seen.add("softcap")
+        if cep.act is not None and cep.act not in ("", "none", "id", "identity"):
+            if not (is_grouped_moe and cep.act in ("swiglu", "geglu", "silu", "gelu", "relu")):
+                if cep.act not in _SUPPORTED_EPILOGUE_KINDS:
+                    raise ValueError(
+                        f"Unsupported SIMT epilogue activation {cep.act!r} in program {prog.name!r} "
+                        f"(supported: {sorted(_SUPPORTED_EPILOGUE_KINDS)})"
+                    )
+                if cep.act not in seen:
+                    merged.append(EpilogueOp(cep.act))
+                    seen.add(cep.act)
+        if cep.has_residual and "residual_add" not in seen:
+            beta_val = float(cep.beta) if float(cep.beta) != 0.0 else 1.0
+            merged.append(EpilogueOp("residual_add", (("beta", beta_val),)))
+            seen.add("residual_add")
+    elif cep.expr_kind not in _STRUCTURAL_SIMT_EPILOGUE_EXPR_KINDS:
+        if cep.expr_kind not in seen:
+            merged.append(EpilogueOp(cep.expr_kind, tuple(prog.epilogue.params)))
+            seen.add(cep.expr_kind)
+    elif cep.act is not None and cep.act not in ("", "none", "id", "identity"):
+        if not (is_grouped_moe and cep.act in ("swiglu", "geglu", "silu", "gelu", "relu")):
+            if cep.act not in _SUPPORTED_EPILOGUE_KINDS:
+                raise ValueError(
+                    f"Unsupported SIMT epilogue activation {cep.act!r} in program {prog.name!r} "
+                    f"(supported: {sorted(_SUPPORTED_EPILOGUE_KINDS)})"
+                )
+            if cep.act not in seen:
+                merged.append(EpilogueOp(cep.act))
+                seen.add(cep.act)
 
+    ep_params = dict(prog.epilogue.params)
     meta_d = dict(prog.metadata)
     raw_decl = ep_params.get("epilogue_ops") or meta_d.get("epilogue_ops") or ()
-    if not raw_decl:
-        raw_decl = ep_params.get("epilogue_op_kinds") or meta_d.get("epilogue_op_kinds") or ()
+    out_atom = prog.epilogue.out_type.primary_atom if prog.epilogue.out_type is not None else None
     if raw_decl:
         for dop in normalize_epilogue_ops(raw_decl):
-            if dop.kind not in explicit_kinds:
+            if dop.kind not in seen:
                 merged.append(dop)
+                seen.add(dop.kind)
+    for k in cep.op_kinds:
+        if k in ("", "none", "id", "identity"):
+            continue
+        if k == "cast_bf16" and out_atom == TensorAtom.BF16:
+            continue
+        if k == "cast_f32" and out_atom == TensorAtom.FP32:
+            continue
+        if k not in seen:
+            merged.append(EpilogueOp(k))
+            seen.add(k)
 
     merged.extend(explicit)
     return tuple(merged)
@@ -405,6 +514,9 @@ def _build_jit_source(
     features: Sequence[str],
     transfer_mode: str = "none",
     tile_config: tuple[tuple[str, Any], ...] = (),
+    stage_role: str = "",
+    output_param_names: tuple[str, ...] = (),
+    weight_param_names: tuple[str, ...] = (),
 ) -> Sm120JitKernelSource:
     cuda_source = "\n".join(helpers + body_lines) + "\n"
     return Sm120JitKernelSource(
@@ -421,6 +533,9 @@ def _build_jit_source(
         features=tuple(features),
         transfer_emit_mode=transfer_mode,
         tile_config=tile_config,
+        stage_role=stage_role,
+        output_param_names=output_param_names,
+        weight_param_names=weight_param_names,
     )
 
 
@@ -512,14 +627,14 @@ def _emit_contract_c0_codec_kernel(
         indent="                ",
     )
     tx_params, tx_tail, tx_feats = _transfer_tail_params_and_stmt(transfer_mode)
-    if plan is not None:
-        m_tile = max(1, min(int(plan.bm), 16))
-        n_warps = max(1, int(plan.num_subgroups))
-        lut_budget: int | None = int(plan.lut_sram_bytes)
-    else:
-        m_tile = min(max(1, int(prog.m)), 16)
-        n_warps = 4
-        lut_budget = None
+    eff_plan = plan if plan is not None else prog.selected_plan
+    if eff_plan is None:
+        raise ValueError(
+            f"TileMonoidProgram {prog.name!r} requires a solved ParetoTilePlan before SM120 SIMT codec contract lowering"
+        )
+    m_tile = max(1, min(int(eff_plan.bm), 16))
+    n_warps = max(1, int(eff_plan.num_subgroups))
+    lut_budget: int | None = int(eff_plan.lut_sram_bytes)
     threads = n_warps * 32
     n_per_cta = n_warps
     lut_lines, ptr_ov, lut_smem, lut_feats = _plan_sm120_cta_lut_preload(
@@ -622,6 +737,9 @@ def _emit_contract_c0_codec_kernel(
         ],
         transfer_mode=transfer_mode,
         tile_config=(("m_tile", m_tile), ("n_per_cta", n_per_cta)),
+        stage_role="simt_gemm",
+        output_param_names=("O",),
+        weight_param_names=tuple(p[1] for p in codec_params if p[2] == "ptr"),
     )
 
 
@@ -715,21 +833,23 @@ def _emit_contract_c0_kernel(
     if transfer_mode != "none":
         helpers.append(_TRANSFER_SYS_HELPERS)
 
+    eff_plan = plan if plan is not None else prog.selected_plan
+    if eff_plan is None:
+        raise ValueError(
+            f"TileMonoidProgram {prog.name!r} requires a solved ParetoTilePlan before SM120 SIMT contract lowering "
+            "(refusing inline GEMV fallback heuristic)"
+        )
     sig_params = ",\n    ".join(p[0] for p in params)
     use_gemv = (
         (not has_fwht64)
         and sa_k == 1
         and sb_k == 1
         and so_n == 1
-        and (plan.exec_mode == "gemv" if plan is not None else int(prog.m) <= 16)
+        and eff_plan.exec_mode == "gemv"
     )
     if use_gemv:
-        if plan is not None:
-            m_tile = max(1, min(int(plan.bm), 16))
-            n_warps = max(1, int(plan.num_subgroups))
-        else:
-            m_tile = min(max(1, int(prog.m)), 16)
-            n_warps = 4
+        m_tile = max(1, min(int(eff_plan.bm), 16))
+        n_warps = max(1, int(eff_plan.num_subgroups))
         n_per_cta = n_warps
         threads = n_warps * 32
         helpers.append(_WARP_SUM_HELPER)
@@ -836,6 +956,9 @@ def _emit_contract_c0_kernel(
             features=[f"c0_gemv_v4:mt{m_tile}", f"fp:{c_node.fp_contract.value}", *ep_feats, *tx_feats],
             transfer_mode=transfer_mode,
             tile_config=(("m_tile", m_tile), ("n_per_cta", n_per_cta)),
+            stage_role="simt_gemv",
+            output_param_names=("O",),
+            weight_param_names=("B",),
         )
     if has_fwht64:
         ep0, _, _ = _emit_scalar_epilogue_stmts(
@@ -949,6 +1072,9 @@ def _emit_contract_c0_kernel(
         features=["contract_smem_tiled", f"fp:{c_node.fp_contract.value}", *ep_feats, *tx_feats],
         transfer_mode=transfer_mode,
         tile_config=(("has_fwht64", has_fwht64), ("m_tile", 4 if has_fwht64 else 16)),
+        stage_role="simt_gemm",
+        output_param_names=("O",),
+        weight_param_names=("B",),
     )
 
 
@@ -958,8 +1084,12 @@ def _emit_c0_row_reduce_kernel(
     ep_ops: tuple[EpilogueOp, ...],
     kernel_name: str,
     transfer_mode: str,
+    *,
+    plan: ParetoTilePlan | None = None,
 ) -> Sm120JitKernelSource:
     _require_supported_epilogues(ep_ops, _SCALAR_EPILOGUE_KINDS, emitter="_emit_c0_row_reduce_kernel")
+    n_warps = _plan_num_warps(plan, 4, max_warps=32)
+    threads = n_warps * _SM120_WARP_SIZE
     in_bf16 = _atom_is_bf16(prog.inputs[0].primary_atom if prog.inputs else TensorAtom.FP32)
     o_bf16 = _atom_is_bf16(prog.epilogue.out_type.primary_atom if prog.epilogue.out_type else TensorAtom.FP32)
     op_table = {
@@ -993,7 +1123,7 @@ def _emit_c0_row_reduce_kernel(
     body_lines = [
         f'extern "C" __global__ void {kernel_name}(',
         f"    {sig_params}) {{",
-        "    __shared__ float sm[4];",
+        f"    __shared__ float sm[{n_warps}];",
         "    const int32_t row = static_cast<int32_t>(blockIdx.x);",
         "    const int32_t b = static_cast<int32_t>(blockIdx.y);",
         "    if (b >= batch || row >= M) return;",
@@ -1010,7 +1140,7 @@ def _emit_c0_row_reduce_kernel(
         "    if (lane == 0) sm[warp] = acc;",
         "    __syncthreads();",
         "    if (warp == 0) {",
-        f"        float res = (lane < 4) ? sm[lane] : {id_val};",
+        f"        float res = (lane < {n_warps}) ? sm[lane] : {id_val};",
         f"        res = {warp_fn}(res);",
         "        if (lane == 0) {",
         "            const int64_t out_idx = static_cast<int64_t>(b) * M + row;",
@@ -1029,10 +1159,14 @@ def _emit_c0_row_reduce_kernel(
         monoid_kind=combine_kind,
         epilogue_ops=ep_ops,
         params=params,
-        default_block=(128, 1, 1),
-        smem_bytes=16,
+        default_block=(threads, 1, 1),
+        smem_bytes=n_warps * 4,
         features=[f"c0_reduce:{combine_kind}", *ep_feats, *tx_feats],
         transfer_mode=transfer_mode,
+        tile_config=(("num_warps", n_warps),),
+        stage_role="row_reduce",
+        output_param_names=("O",),
+        weight_param_names=(),
     )
 
 
@@ -1041,8 +1175,12 @@ def _emit_c1_welford_kernel(
     ep_ops: tuple[EpilogueOp, ...],
     kernel_name: str,
     transfer_mode: str,
+    *,
+    plan: ParetoTilePlan | None = None,
 ) -> Sm120JitKernelSource:
     _require_supported_epilogues(ep_ops, frozenset(), emitter="_emit_c1_welford_kernel")
+    n_warps = _plan_num_warps(plan, 4, max_warps=32)
+    threads = n_warps * _SM120_WARP_SIZE
     in_bf16 = _atom_is_bf16(prog.inputs[0].primary_atom if prog.inputs else TensorAtom.FP32)
     o_bf16 = _atom_is_bf16(prog.epilogue.out_type.primary_atom if prog.epilogue.out_type else TensorAtom.FP32)
     ep_pd = dict(prog.epilogue.params)
@@ -1103,7 +1241,7 @@ __device__ __forceinline__ void chan_welford_combine(
     body_lines = [
         f'extern "C" __global__ void {kernel_name}(',
         f"    {sig_params}) {{",
-        "    __shared__ float sm_c[4], sm_m[4], sm_m2[4];",
+        f"    __shared__ float sm_c[{n_warps}], sm_m[{n_warps}], sm_m2[{n_warps}];",
         "    const int32_t row = static_cast<int32_t>(blockIdx.x);",
         "    const int32_t b = static_cast<int32_t>(blockIdx.y);",
         "    if (b >= batch || row >= M) return;",
@@ -1136,7 +1274,7 @@ __device__ __forceinline__ void chan_welford_combine(
         "    if (tid == 0) {",
         "        float tc = sm_c[0], tm = sm_m[0], tm2 = sm_m2[0];",
         "        #pragma unroll",
-        "        for (int w = 1; w < 4; ++w) chan_welford_combine(tc, tm, tm2, sm_c[w], sm_m[w], sm_m2[w]);",
+        f"        for (int w = 1; w < {n_warps}; ++w) chan_welford_combine(tc, tm, tm2, sm_c[w], sm_m[w], sm_m2[w]);",
         "        sm_c[0] = tc; sm_m[0] = tm; sm_m2[0] = tm2;",
         "        const int64_t out_idx = static_cast<int64_t>(b) * M + row;",
         "        if (out_mean != nullptr) out_mean[out_idx] = tm;",
@@ -1154,10 +1292,14 @@ __device__ __forceinline__ void chan_welford_combine(
         monoid_kind="welford",
         epilogue_ops=ep_ops,
         params=params,
-        default_block=(128, 1, 1),
-        smem_bytes=48,
+        default_block=(threads, 1, 1),
+        smem_bytes=n_warps * 12,
         features=["c1_welford_chan", *(["welford_norm"] if emit_norm else []), *tx_feats],
         transfer_mode=transfer_mode,
+        tile_config=(("num_warps", n_warps),),
+        stage_role="welford",
+        output_param_names=("out_mean", "out_var", *(["out_norm"] if emit_norm else [])),
+        weight_param_names=(),
     )
 
 
@@ -1166,8 +1308,12 @@ def _emit_c1_online_lse_kernel(
     ep_ops: tuple[EpilogueOp, ...],
     kernel_name: str,
     transfer_mode: str,
+    *,
+    plan: ParetoTilePlan | None = None,
 ) -> Sm120JitKernelSource:
     _require_supported_epilogues(ep_ops, _SCALAR_EPILOGUE_KINDS, emitter="_emit_c1_online_lse_kernel")
+    n_warps = _plan_num_warps(plan, 4, max_warps=32)
+    threads = n_warps * _SM120_WARP_SIZE
     contract_node = next((n for n in prog.fold.body if isinstance(n, ContractNode)), None)
     mod_stmts, mod_feats = _extract_lse_score_mods(prog)
     ep_stmts, ep_params, ep_feats = _emit_scalar_epilogue_stmts(
@@ -1245,7 +1391,7 @@ def _emit_c1_online_lse_kernel(
     body_lines = [
         f'extern "C" __global__ void {kernel_name}(',
         f"    {sig_params}) {{",
-        "    __shared__ float sm_m[4], sm_s[4];",
+        f"    __shared__ float sm_m[{n_warps}], sm_s[{n_warps}];",
         "    const int32_t row = static_cast<int32_t>(blockIdx.x);",
         "    const int32_t tid = static_cast<int32_t>(threadIdx.x);",
         "    const int32_t warp = tid >> 5;",
@@ -1257,7 +1403,7 @@ def _emit_c1_online_lse_kernel(
         "    if (tid == 0) {",
         "        float tm = sm_m[0], ts = sm_s[0];",
         "        #pragma unroll",
-        "        for (int w = 1; w < 4; ++w) online_lse_pair(tm, ts, sm_m[w], sm_s[w]);",
+        f"        for (int w = 1; w < {n_warps}; ++w) online_lse_pair(tm, ts, sm_m[w], sm_s[w]);",
         "        float lse = (ts > 0.0f) ? (tm + logf(ts)) : -__uint_as_float(0x7F800000U);",
         f"        const int64_t out_idx = {out_idx_expr};",
         *ep_stmts,
@@ -1274,10 +1420,14 @@ def _emit_c1_online_lse_kernel(
         monoid_kind="online_lse",
         epilogue_ops=ep_ops,
         params=params,
-        default_block=(128, 1, 1),
-        smem_bytes=32,
+        default_block=(threads, 1, 1),
+        smem_bytes=n_warps * 8,
         features=[*feats, *ep_feats, *tx_feats],
         transfer_mode=transfer_mode,
+        tile_config=(("num_warps", n_warps),),
+        stage_role="online_lse",
+        output_param_names=("out_lse",),
+        weight_param_names=("W",) if contract_node is not None else (),
     )
 
 
@@ -1289,8 +1439,14 @@ def _emit_simt_online_softmax_kernel(
     *,
     paged: bool,
     kv_micro: CodecMicroProgram | None = None,
+    plan: ParetoTilePlan | None = None,
 ) -> Sm120JitKernelSource:
     """Unified SIMT warp-level online-softmax attention emitter (dense/paged x raw/CodecMicroIR)."""
+    if prog.dual_view_kv is not None:
+        raise ValueError(
+            f"SM120 SIMT online-softmax emitter does not support dual_view_kv on {prog.name!r}; "
+            "route dual-view attention via SM120_TC_FA (lower_tc_dual_view_fa_to_sm120_cuda)"
+        )
     _require_supported_epilogues(ep_ops, _SCALAR_EPILOGUE_KINDS, emitter="_emit_simt_online_softmax_kernel")
     meta = dict(prog.metadata)
     ep_pd = dict(prog.epilogue.params)
@@ -1707,6 +1863,11 @@ def _emit_simt_online_softmax_kernel(
         *tx_tail,
         "}",
     ]
+    sm_tcfg: tuple[tuple[str, Any], ...] = (
+        (("bm", int(plan.bm)), ("bn", int(plan.bn)), ("bk", int(plan.bk)))
+        if plan is not None
+        else ()
+    )
     return _build_jit_source(
         kernel_name=kernel_name,
         helpers=helpers,
@@ -1719,6 +1880,10 @@ def _emit_simt_online_softmax_kernel(
         smem_bytes=0,
         features=[*feats, *ep_feats, *tx_feats],
         transfer_mode=transfer_mode,
+        tile_config=sm_tcfg,
+        stage_role="simt_paged_softmax" if paged else "simt_softmax",
+        output_param_names=("O", *(["LSE"] if save_lse else [])),
+        weight_param_names=(),
     )
 
 
@@ -1728,9 +1893,11 @@ def _emit_c1_online_softmax_codec_kernel(
     kernel_name: str,
     transfer_mode: str,
     kv_micro: CodecMicroProgram,
+    *,
+    plan: ParetoTilePlan | None = None,
 ) -> Sm120JitKernelSource:
     return _emit_simt_online_softmax_kernel(
-        prog, ep_ops, kernel_name, transfer_mode, paged=False, kv_micro=kv_micro
+        prog, ep_ops, kernel_name, transfer_mode, paged=False, kv_micro=kv_micro, plan=plan
     )
 
 
@@ -1741,9 +1908,10 @@ def _emit_c1_online_softmax_kernel(
     transfer_mode: str,
     *,
     kv_micro: CodecMicroProgram | None = None,
+    plan: ParetoTilePlan | None = None,
 ) -> Sm120JitKernelSource:
     return _emit_simt_online_softmax_kernel(
-        prog, ep_ops, kernel_name, transfer_mode, paged=False, kv_micro=kv_micro
+        prog, ep_ops, kernel_name, transfer_mode, paged=False, kv_micro=kv_micro, plan=plan
     )
 
 
@@ -1773,11 +1941,58 @@ def _affine_a_load_expr(direction: str, is_scalar_gain: bool) -> str:
     return f"A_decay[(static_cast<int64_t>(b) * L + {t_expr}) * D + d]"
 
 
-def _emit_recurrent_carry(prog: TileMonoidProgram, ep_ops: tuple[EpilogueOp, ...], kname: str, tx_mode: str) -> Sm120JitKernelSource:
+def _emit_recurrent_carry(
+    prog: TileMonoidProgram,
+    ep_ops: tuple[EpilogueOp, ...],
+    kname: str,
+    tx_mode: str,
+    *,
+    plan: ParetoTilePlan | None = None,
+) -> Sm120JitKernelSource:
     """Emit canonical SM120 block-64 Sigma-Delta recurrent carry kernel (32 lanes x 2 elems)."""
     _require_supported_epilogues(ep_ops, frozenset(), emitter="_emit_recurrent_carry")
     if tx_mode not in ("none", "p2p_push_signal", "st_release_sys"):
         raise ValueError(f"Unsupported transfer mode {tx_mode!r} in _emit_recurrent_carry")
+    meta = dict(prog.metadata)
+    ep_pd = dict(prog.epilogue.params)
+    block_size = int(meta.get("block_size", ep_pd.get("block_size", 64)))
+    if block_size != 64:
+        raise ValueError(
+            f"_emit_recurrent_carry only supports block_size=64 (32 lanes x 2 elems), got {block_size}"
+        )
+    base_dtype = str(meta.get("base_dtype", ep_pd.get("base_dtype", "bf16"))).strip().lower()
+    if base_dtype not in ("bf16", "bfloat16"):
+        raise ValueError(f"_emit_recurrent_carry only supports BF16 base state, got base_dtype={base_dtype!r}")
+    carry_dtype = str(meta.get("carry_dtype", ep_pd.get("carry_dtype", "i8"))).strip().lower()
+    if carry_dtype not in ("i8", "int8", "int8_sym"):
+        raise ValueError(f"_emit_recurrent_carry only supports INT8 carry state, got carry_dtype={carry_dtype!r}")
+    scale_dtype = str(meta.get("scale_dtype", ep_pd.get("scale_dtype", "fp16"))).strip().lower()
+    if scale_dtype not in ("fp16", "f16", "half"):
+        raise ValueError(f"_emit_recurrent_carry only supports FP16 block scales, got scale_dtype={scale_dtype!r}")
+    if prog.inputs:
+        if prog.inputs[0].primary_atom != TensorAtom.BF16:
+            raise ValueError(
+                f"_emit_recurrent_carry requires BF16 h_base input, got {prog.inputs[0].primary_atom!r}"
+            )
+        if len(prog.inputs) >= 2 and prog.inputs[1].primary_atom != TensorAtom.INT8_SYM:
+            raise ValueError(
+                f"_emit_recurrent_carry requires INT8_SYM h_carry input, got {prog.inputs[1].primary_atom!r}"
+            )
+        if len(prog.inputs) >= 4 and prog.inputs[3].primary_atom != TensorAtom.BF16:
+            raise ValueError(
+                f"_emit_recurrent_carry requires BF16 u_in input, got {prog.inputs[3].primary_atom!r}"
+            )
+        if len(prog.inputs) >= 5 and prog.inputs[4].primary_atom != TensorAtom.BF16:
+            raise ValueError(
+                f"_emit_recurrent_carry requires BF16 decay input, got {prog.inputs[4].primary_atom!r}"
+            )
+    if prog.epilogue.out_type is not None and prog.epilogue.out_type.primary_atom != TensorAtom.BF16:
+        raise ValueError(
+            f"_emit_recurrent_carry requires BF16 output, got {prog.epilogue.out_type.primary_atom!r}"
+        )
+    decay_aware = bool(meta.get("decay_aware", ep_pd.get("decay_aware", True)))
+    one_minus_decay = bool(meta.get("one_minus_decay", ep_pd.get("one_minus_decay", False)))
+    _ = plan
     tx_p, tx_s, tx_f = _transfer_tail_params_and_stmt(tx_mode)
     f16_cvt = (
         "__device__ __forceinline__ __half f32_to_f16_rn(float x) {\n"
@@ -1862,8 +2077,11 @@ def _emit_recurrent_carry(prog: TileMonoidProgram, ep_ops: tuple[EpilogueOp, ...
     return _build_jit_source(
         kernel_name=kname, program_kind="recurrent_carry", monoid_kind="recurrent_carry", epilogue_ops=ep_ops,
         helpers=helpers, params=params, body_lines=body, default_block=(32, 1, 1), smem_bytes=0,
-        features=["recurrent_carry:blk64_bf16_i8", *tx_f], transfer_mode=tx_mode,
-        tile_config=(("block_size", 64),),
+        features=["recurrent_carry:blk64_bf16_i8", f"decay_aware={int(decay_aware)}", f"one_minus_decay={int(one_minus_decay)}", *tx_f], transfer_mode=tx_mode,
+        tile_config=(("block_size", block_size), ("decay_aware", decay_aware), ("one_minus_decay", one_minus_decay)),
+        stage_role="recurrent_carry",
+        output_param_names=("out_base", "out_carry_q", "out_carry_sc"),
+        weight_param_names=(),
     )
 
 
@@ -1874,8 +2092,12 @@ def _emit_c2_affine_scan_kernel(
     ep_ops: tuple[EpilogueOp, ...],
     kernel_name: str,
     transfer_mode: str,
+    *,
+    plan: ParetoTilePlan | None = None,
 ) -> Sm120JitKernelSource:
     _require_supported_epilogues(ep_ops, _SCALAR_EPILOGUE_KINDS, emitter="_emit_c2_affine_scan_kernel")
+    n_warps = _plan_num_warps(plan, 4, max_warps=32)
+    threads = n_warps * _SM120_WARP_SIZE
     direction, is_scalar_gain, fp_contract, b_bf16, o_bf16 = _extract_affine_scan_attrs(prog)
     ep_stmts, ep_params, ep_feats = _emit_scalar_epilogue_stmts(
         "out_val", ep_ops, col_expr="d", out_idx_expr="idx", res_is_bf16=o_bf16, indent="        "
@@ -1931,10 +2153,14 @@ def _emit_c2_affine_scan_kernel(
         monoid_kind="affine_scan",
         epilogue_ops=ep_ops,
         params=params,
-        default_block=(128, 1, 1),
+        default_block=(threads, 1, 1),
         smem_bytes=0,
         features=[f"c2_affine_scan:{direction}:{gain_tag}", *ep_feats, *tx_feats],
         transfer_mode=transfer_mode,
+        tile_config=(("num_warps", n_warps),),
+        stage_role="c2_affine_scan",
+        output_param_names=("Y_out",),
+        weight_param_names=(),
     )
 
 
@@ -1943,8 +2169,12 @@ def _emit_c2_matrix_scan_kernel(
     ep_ops: tuple[EpilogueOp, ...],
     kernel_name: str,
     transfer_mode: str,
+    *,
+    plan: ParetoTilePlan | None = None,
 ) -> Sm120JitKernelSource:
     _require_supported_epilogues(ep_ops, frozenset(), emitter="_emit_c2_matrix_scan_kernel")
+    n_warps = _plan_num_warps(plan, 4, max_warps=32)
+    threads = n_warps * _SM120_WARP_SIZE
     meta = dict(prog.metadata)
     ep_pd = dict(prog.epilogue.params)
     dk = int(meta.get("D_k", prog.m))
@@ -2089,10 +2319,14 @@ def _emit_c2_matrix_scan_kernel(
         monoid_kind="matrix_scan",
         epilogue_ops=ep_ops,
         params=params,
-        default_block=(128, 1, 1),
+        default_block=(threads, 1, 1),
         smem_bytes=smem_bytes,
         features=[f"c2_matrix_scan:{dir_tag}:{mode_tag}", *tx_feats],
         transfer_mode=transfer_mode,
+        tile_config=(("num_warps", n_warps),),
+        stage_role="c2_matrix_scan",
+        output_param_names=("S_out",),
+        weight_param_names=(),
     )
 
 
@@ -2108,9 +2342,11 @@ def _emit_indirect_grouped_moe_kernel(
     transfer_mode: str,
     *,
     weight_micro: CodecMicroProgram | None = None,
+    plan: ParetoTilePlan | None = None,
 ) -> Sm120JitKernelSource:
     """Lower ``IndirectTileDomain(mode='grouped_moe')`` into ragged grouped MoE GEMM/GEMV."""
     _require_supported_epilogues(ep_ops, _SCALAR_EPILOGUE_KINDS, emitter="_emit_indirect_grouped_moe_kernel")
+    n_warps = _plan_num_warps(plan, 4, max_warps=8)
     ind = prog.indirect_domain
     assert ind is not None and ind.mode == "grouped_moe"
     is_bwd = str(ind.direction).lower() == "backward"
@@ -2300,6 +2536,7 @@ def _emit_indirect_grouped_moe_kernel(
         *tx_tail,
         "}",
     ]
+    w_pnames = tuple(p[1] for p in params if p[2] == "ptr" and (p[1].startswith("w_") or p[1] in ("W", "W_gate", "W_up")))
     return _build_jit_source(
         kernel_name=kernel_name,
         helpers=helpers,
@@ -2308,10 +2545,14 @@ def _emit_indirect_grouped_moe_kernel(
         monoid_kind=prog.monoid.combine_kind,
         epilogue_ops=ep_ops,
         params=params,
-        default_block=(32, 4, 1),
+        default_block=(32, n_warps, 1),
         smem_bytes=0,
         features=[*feats, *ep_feats, *tx_feats],
         transfer_mode=transfer_mode,
+        tile_config=(("num_warps", n_warps),),
+        stage_role="grouped_moe",
+        output_param_names=("O",),
+        weight_param_names=w_pnames,
     )
 
 
@@ -2322,10 +2563,11 @@ def _emit_indirect_paged_kv_kernel(
     transfer_mode: str,
     *,
     kv_micro: CodecMicroProgram | None = None,
+    plan: ParetoTilePlan | None = None,
 ) -> Sm120JitKernelSource:
     """Lower ``IndirectTileDomain(mode='paged_kv')`` into Paged FlashAttention (SIMT)."""
     return _emit_simt_online_softmax_kernel(
-        prog, ep_ops, kernel_name, transfer_mode, paged=True, kv_micro=kv_micro
+        prog, ep_ops, kernel_name, transfer_mode, paged=True, kv_micro=kv_micro, plan=plan
     )
 
 
@@ -2334,9 +2576,13 @@ def _emit_indirect_ragged_ep_kernel(
     ep_ops: tuple[EpilogueOp, ...],
     kernel_name: str,
     transfer_mode: str,
+    *,
+    plan: ParetoTilePlan | None = None,
 ) -> Sm120JitKernelSource:
     """Lower ``IndirectTileDomain(mode='ragged_ep')`` into dispatch (gather) or combine (weighted scatter-add)."""
     _require_supported_epilogues(ep_ops, _SCALAR_EPILOGUE_KINDS, emitter="_emit_indirect_ragged_ep_kernel")
+    n_warps = _plan_num_warps(plan, 4, max_warps=32)
+    threads = n_warps * _SM120_WARP_SIZE
     ind = prog.indirect_domain
     assert ind is not None and ind.mode == "ragged_ep"
     direction = str(ind.direction).strip().lower()
@@ -2429,10 +2675,14 @@ def _emit_indirect_ragged_ep_kernel(
         monoid_kind=prog.monoid.combine_kind,
         epilogue_ops=ep_ops,
         params=params,
-        default_block=(128, 1, 1),
+        default_block=(threads, 1, 1),
         smem_bytes=0,
         features=[*feats, *ep_feats, *tx_feats],
         transfer_mode=transfer_mode,
+        tile_config=(("num_warps", n_warps),),
+        stage_role="ragged_ep",
+        output_param_names=("X_out",),
+        weight_param_names=(),
     )
 
 
@@ -2454,8 +2704,12 @@ def _emit_rms_norm_kernel(
     ep_ops: tuple[EpilogueOp, ...],
     kernel_name: str,
     transfer_mode: str,
+    *,
+    plan: ParetoTilePlan | None = None,
 ) -> Sm120JitKernelSource:
     """Emit warp-reduced BF16/FP32 RMSNorm with optional fused FWHT64 + I8/FP8 epilogue."""
+    n_warps = _plan_num_warps(plan, 8, max_warps=32)
+    threads = n_warps * _SM120_WARP_SIZE
     meta = dict(prog.metadata)
     ep_pd = dict(prog.epilogue.params)
     step_nd = next((n for n in prog.fold.body if isinstance(n, MapCoordNode)), None)
@@ -2527,7 +2781,7 @@ def _emit_rms_norm_kernel(
     body_lines = [
         f'extern "C" __global__ void {kernel_name}(',
         f"    {sig_params}) {{",
-        "    __shared__ float sm_ss[8];",
+        f"    __shared__ float sm_ss[{n_warps}];",
         "    __shared__ float sm_rstd;",
         "    const int32_t row = static_cast<int32_t>(blockIdx.y) * static_cast<int32_t>(gridDim.x) + static_cast<int32_t>(blockIdx.x);",
         "    if (row >= rows || dim <= 0) return;",
@@ -2544,7 +2798,7 @@ def _emit_rms_norm_kernel(
         "    if (lane == 0) sm_ss[warp] = ss;",
         "    __syncthreads();",
         "    if (warp == 0) {",
-        "        float tot = (lane < 8) ? sm_ss[lane] : 0.0f;",
+        f"        float tot = (lane < {n_warps}) ? sm_ss[lane] : 0.0f;",
         "        tot = warp_reduce_sum(tot);",
         f"        if (lane == 0) sm_rstd = rsqrtf(tot / static_cast<float>(dim) + {_fmt_f32(eps)});",
         "    }",
@@ -2643,10 +2897,14 @@ def _emit_rms_norm_kernel(
         monoid_kind=prog.monoid.combine_kind,
         epilogue_ops=ep_ops,
         params=params,
-        default_block=(256, 1, 1),
+        default_block=(threads, 1, 1),
         smem_bytes=0,
         features=[*feats, *ep_feats, *tx_feats],
         transfer_mode=transfer_mode,
+        tile_config=(("num_warps", n_warps),),
+        stage_role="rms_norm",
+        output_param_names=("O",),
+        weight_param_names=("W",),
     )
 
 
@@ -2655,9 +2913,13 @@ def _emit_pointwise_kernel(
     ep_ops: tuple[EpilogueOp, ...],
     kernel_name: str,
     transfer_mode: str,
+    *,
+    plan: ParetoTilePlan | None = None,
 ) -> Sm120JitKernelSource:
     """Emit flat 1D vectorized SM120 pointwise kernel (add/sub/mul/silu/gelu/swiglu/geglu/relu/scale/cast)."""
     _require_supported_epilogues(ep_ops, frozenset(), emitter="_emit_pointwise_kernel")
+    n_warps = _plan_num_warps(plan, 8, max_warps=32)
+    threads = n_warps * _SM120_WARP_SIZE
     meta = dict(prog.metadata)
     step_nd = next((n for n in prog.fold.body if isinstance(n, MapCoordNode)), None)
     st_pd = dict(step_nd.params) if step_nd is not None else {}
@@ -2753,10 +3015,14 @@ def _emit_pointwise_kernel(
         monoid_kind=prog.monoid.combine_kind,
         epilogue_ops=ep_ops,
         params=params,
-        default_block=(256, 1, 1),
+        default_block=(threads, 1, 1),
         smem_bytes=0,
         features=[f"pointwise:{raw_op}", *tx_feats],
         transfer_mode=transfer_mode,
+        tile_config=(("num_warps", n_warps),),
+        stage_role="pointwise",
+        output_param_names=("O",),
+        weight_param_names=(),
     )
 
 
@@ -2765,9 +3031,13 @@ def _emit_rope_kernel(
     ep_ops: tuple[EpilogueOp, ...],
     kernel_name: str,
     transfer_mode: str,
+    *,
+    plan: ParetoTilePlan | None = None,
 ) -> Sm120JitKernelSource:
     """Emit SO(2) pairwise rotary position embedding kernel over ``(rows, head_dim)``."""
     _require_supported_epilogues(ep_ops, frozenset(), emitter="_emit_rope_kernel")
+    n_warps = _plan_num_warps(plan, 4, max_warps=32)
+    threads = n_warps * _SM120_WARP_SIZE
     meta = dict(prog.metadata)
     step_nd = next((n for n in prog.fold.body if isinstance(n, MapCoordNode)), None)
     st_pd = dict(step_nd.params) if step_nd is not None else {}
@@ -2832,10 +3102,14 @@ def _emit_rope_kernel(
         monoid_kind=prog.monoid.combine_kind,
         epilogue_ops=ep_ops,
         params=params,
-        default_block=(128, 1, 1),
+        default_block=(threads, 1, 1),
         smem_bytes=0,
         features=[f"rope:sign={rope_sign:g}", f"num_heads={num_heads}", *tx_feats],
         transfer_mode=transfer_mode,
+        tile_config=(("num_warps", n_warps),),
+        stage_role="rope",
+        output_param_names=("O",),
+        weight_param_names=(),
     )
 
 
@@ -2844,9 +3118,13 @@ def _emit_repr_convert_kernel(
     ep_ops: tuple[EpilogueOp, ...],
     kernel_name: str,
     transfer_mode: str,
+    *,
+    plan: ParetoTilePlan | None = None,
 ) -> Sm120JitKernelSource:
     """Emit explicit seam conversion kernel (Identity<->FWHT64, BF16/FP32<->I8/FP8 with block-64 tail scales)."""
     _require_supported_epilogues(ep_ops, frozenset(), emitter="_emit_repr_convert_kernel")
+    n_warps = _plan_num_warps(plan, 4, max_warps=32)
+    threads = n_warps * _SM120_WARP_SIZE
     meta = dict(prog.metadata)
     step_nd = next((n for n in prog.fold.body if isinstance(n, MapCoordNode)), None)
     st_pd = dict(step_nd.params) if step_nd is not None else {}
@@ -3083,7 +3361,7 @@ def _emit_repr_convert_kernel(
         monoid_kind=prog.monoid.combine_kind,
         epilogue_ops=ep_ops,
         params=params,
-        default_block=(128, 1, 1),
+        default_block=(threads, 1, 1),
         smem_bytes=0,
         features=[
             f"repr_convert:{src_basis}_{src_cod}_to_{dst_basis}_{dst_cod}",
@@ -3091,6 +3369,10 @@ def _emit_repr_convert_kernel(
             *tx_feats,
         ],
         transfer_mode=transfer_mode,
+        tile_config=(("num_warps", n_warps),),
+        stage_role="repr_convert",
+        output_param_names=("O",),
+        weight_param_names=(),
     )
 
 
@@ -3111,9 +3393,14 @@ def lower_tile_monoid_to_sm120_cuda(
         weight_codec = getattr(prog, "weight_codec", None)
     if kv_codec is None:
         kv_codec = getattr(prog, "kv_codec", None)
+    eff_skip_fwht = bool(
+        skip_fwht
+        or bool(dict(prog.metadata).get("skip_fwht", False))
+        or resolve_canonical_epilogue(prog).skip_fwht
+    )
     type_check_program(
         prog,
-        skip_fwht=skip_fwht,
+        skip_fwht=eff_skip_fwht,
         weight_codec=weight_codec,
         kv_codec=kv_codec,
     )
@@ -3123,12 +3410,12 @@ def lower_tile_monoid_to_sm120_cuda(
     tx_mode = _resolve_transfer_mode(prog, transfer_node)
 
     weight_micro = (
-        lower_codec_expr(weight_codec, direction="decode", skip_fwht=skip_fwht)
+        lower_codec_expr(weight_codec, direction="decode", skip_fwht=eff_skip_fwht)
         if weight_codec is not None
         else None
     )
     kv_micro = (
-        lower_codec_expr(kv_codec, direction="decode", skip_fwht=skip_fwht)
+        lower_codec_expr(kv_codec, direction="decode", skip_fwht=eff_skip_fwht)
         if kv_codec is not None
         else None
     )
@@ -3158,50 +3445,50 @@ def lower_tile_monoid_to_sm120_cuda(
         ind_mode = parse_indirect_mode(ind.mode)
         if ind_mode == IndirectMode.GROUPED_MOE:
             return _emit_indirect_grouped_moe_kernel(
-                prog, eff_eps, kname, tx_mode, weight_micro=weight_micro
+                prog, eff_eps, kname, tx_mode, weight_micro=weight_micro, plan=eff_plan
             )
         if ind_mode == IndirectMode.PAGED_KV:
             if mon_enum == MonoidKind.C1_ONLINE_SOFTMAX:
                 return _emit_indirect_paged_kv_kernel(
-                    prog, eff_eps, kname, tx_mode, kv_micro=kv_micro
+                    prog, eff_eps, kname, tx_mode, kv_micro=kv_micro, plan=eff_plan
                 )
         elif ind_mode == IndirectMode.RAGGED_EP:
-            return _emit_indirect_ragged_ep_kernel(prog, eff_eps, kname, tx_mode)
+            return _emit_indirect_ragged_ep_kernel(prog, eff_eps, kname, tx_mode, plan=eff_plan)
         else:
             assert_never(ind_mode)
 
     prog_kind = str(prog.kind).strip().lower()
     map_expr_kind = str(_step_nd.expr_kind).strip().lower() if _step_nd is not None else ""
     if prog_kind == "recurrent_carry" or mon_kind == "recurrent_carry":
-        return _emit_recurrent_carry(prog, eff_eps, kname, tx_mode)
+        return _emit_recurrent_carry(prog, eff_eps, kname, tx_mode, plan=eff_plan)
     if prog_kind == "rms_norm" or map_expr_kind == "rms_norm":
-        return _emit_rms_norm_kernel(prog, eff_eps, kname, tx_mode)
+        return _emit_rms_norm_kernel(prog, eff_eps, kname, tx_mode, plan=eff_plan)
     if prog_kind == "rope" or map_expr_kind == "rope":
-        return _emit_rope_kernel(prog, eff_eps, kname, tx_mode)
+        return _emit_rope_kernel(prog, eff_eps, kname, tx_mode, plan=eff_plan)
     if prog_kind == "repr_convert" or map_expr_kind == "repr_convert":
-        return _emit_repr_convert_kernel(prog, eff_eps, kname, tx_mode)
+        return _emit_repr_convert_kernel(prog, eff_eps, kname, tx_mode, plan=eff_plan)
     if (
         prog_kind == "pointwise"
         or (mon_enum == MonoidKind.OVERWRITE and map_expr_kind in _POINTWISE_OP_KINDS)
         or (prog_kind == "vector" and map_expr_kind in _POINTWISE_OP_KINDS)
     ):
-        return _emit_pointwise_kernel(prog, eff_eps, kname, tx_mode)
+        return _emit_pointwise_kernel(prog, eff_eps, kname, tx_mode, plan=eff_plan)
 
     if mon_enum == MonoidKind.C1_ONLINE_SOFTMAX:
         return _emit_c1_online_softmax_kernel(
-            prog, eff_eps, kname, tx_mode, kv_micro=kv_micro
+            prog, eff_eps, kname, tx_mode, kv_micro=kv_micro, plan=eff_plan
         )
     if mon_enum == MonoidKind.C1_WELFORD:
-        return _emit_c1_welford_kernel(prog, eff_eps, kname, tx_mode)
+        return _emit_c1_welford_kernel(prog, eff_eps, kname, tx_mode, plan=eff_plan)
     if mon_enum == MonoidKind.C1_ONLINE_LSE:
-        return _emit_c1_online_lse_kernel(prog, eff_eps, kname, tx_mode)
+        return _emit_c1_online_lse_kernel(prog, eff_eps, kname, tx_mode, plan=eff_plan)
     if mon_enum == MonoidKind.C2_AFFINE_SCAN:
-        return _emit_c2_affine_scan_kernel(prog, eff_eps, kname, tx_mode)
+        return _emit_c2_affine_scan_kernel(prog, eff_eps, kname, tx_mode, plan=eff_plan)
     if mon_enum == MonoidKind.C2_MATRIX_SCAN:
-        return _emit_c2_matrix_scan_kernel(prog, eff_eps, kname, tx_mode)
+        return _emit_c2_matrix_scan_kernel(prog, eff_eps, kname, tx_mode, plan=eff_plan)
     if mon_enum == MonoidKind.C0_MAX or mon_enum == MonoidKind.C0_MIN:
         return _emit_c0_row_reduce_kernel(
-            prog, "max" if mon_enum == MonoidKind.C0_MAX else "min", eff_eps, kname, tx_mode
+            prog, "max" if mon_enum == MonoidKind.C0_MAX else "min", eff_eps, kname, tx_mode, plan=eff_plan
         )
     if mon_enum == MonoidKind.C0_ADD:
         contract = next((n for n in prog.fold.body if isinstance(n, ContractNode)), None)
@@ -3209,7 +3496,7 @@ def lower_tile_monoid_to_sm120_cuda(
             return _emit_contract_c0_kernel(
                 prog, contract, eff_eps, kname, tx_mode, weight_micro=weight_micro, plan=eff_plan
             )
-        return _emit_c0_row_reduce_kernel(prog, "sum", eff_eps, kname, tx_mode)
+        return _emit_c0_row_reduce_kernel(prog, "sum", eff_eps, kname, tx_mode, plan=eff_plan)
     if mon_enum == MonoidKind.OVERWRITE:
         raise ValueError(
             f"Unsupported TileMonoidProgram monoid combine_kind={mon_kind!r} in program {prog.name!r}"
@@ -3227,9 +3514,13 @@ def _emit_split_c1_online_lse_kernels(
     splits: int,
     ep_ops: tuple[EpilogueOp, ...],
     base_kname: str,
+    *,
+    plan: ParetoTilePlan | None = None,
 ) -> tuple[Sm120JitKernelSource, Sm120JitKernelSource]:
     """Emit 2-stage Split-Vocab ``C1_ONLINE_LSE`` kernels (``ALG_C1_LIFTED``)."""
     _require_supported_epilogues(ep_ops, _SCALAR_EPILOGUE_KINDS, emitter="_emit_split_c1_online_lse_kernels")
+    n_warps = _plan_num_warps(plan, 4, max_warps=32)
+    threads = n_warps * _SM120_WARP_SIZE
     contract_node = next((n for n in prog.fold.body if isinstance(n, ContractNode)), None)
     mod_stmts, mod_feats = _extract_lse_score_mods(prog)
     ep_stmts, ep_params, ep_feats = _emit_scalar_epilogue_stmts(
@@ -3334,7 +3625,7 @@ def _emit_split_c1_online_lse_kernels(
         f'extern "C" __global__ void {s1_name}(',
         f"    {s1_sig}) {{",
         f"    constexpr int32_t SPLITS = {splits};",
-        "    __shared__ float sm_m[4], sm_s[4];",
+        f"    __shared__ float sm_m[{n_warps}], sm_s[{n_warps}];",
         "    const int32_t row = static_cast<int32_t>(blockIdx.x);",
         "    const int32_t sp = static_cast<int32_t>(blockIdx.y);",
         "    const int32_t tid = static_cast<int32_t>(threadIdx.x);",
@@ -3347,7 +3638,7 @@ def _emit_split_c1_online_lse_kernels(
         "    if (tid == 0) {",
         "        float tm = sm_m[0], ts = sm_s[0];",
         "        #pragma unroll",
-        "        for (int w = 1; w < 4; ++w) online_lse_pair(tm, ts, sm_m[w], sm_s[w]);",
+        f"        for (int w = 1; w < {n_warps}; ++w) online_lse_pair(tm, ts, sm_m[w], sm_s[w]);",
         f"        const int64_t part_idx = {s1_part_idx};",
         "        partial_m[part_idx] = tm;",
         "        partial_s[part_idx] = ts;",
@@ -3380,10 +3671,13 @@ def _emit_split_c1_online_lse_kernels(
         monoid_kind="online_lse",
         epilogue_ops=(),
         params=s1_params,
-        default_block=(128, 1, 1),
-        smem_bytes=32,
+        default_block=(threads, 1, 1),
+        smem_bytes=n_warps * 8,
         features=[*feats_common, "stage1:split_vocab_lse", "deferred_epilogue"],
-        tile_config=(("splits", splits),),
+        tile_config=(("splits", splits), ("num_warps", n_warps)),
+        stage_role="online_lse_split_s1",
+        output_param_names=("partial_m", "partial_s"),
+        weight_param_names=("W",) if contract_node is not None else (),
     )
     stage2 = _build_jit_source(
         kernel_name=s2_name,
@@ -3393,10 +3687,13 @@ def _emit_split_c1_online_lse_kernels(
         monoid_kind="online_lse",
         epilogue_ops=ep_ops,
         params=s2_params,
-        default_block=(128, 1, 1),
+        default_block=(threads, 1, 1),
         smem_bytes=0,
         features=[*feats_common, "stage2:c1_lifted_lse_combine", *ep_feats],
-        tile_config=(("splits", splits),),
+        tile_config=(("splits", splits), ("num_warps", n_warps)),
+        stage_role="online_lse_split_s2",
+        output_param_names=("out_lse",),
+        weight_param_names=(),
     )
     return stage1, stage2
 
@@ -3406,9 +3703,13 @@ def _emit_split_c2_affine_scan_kernels(
     splits: int,
     ep_ops: tuple[EpilogueOp, ...],
     base_kname: str,
+    *,
+    plan: ParetoTilePlan | None = None,
 ) -> tuple[Sm120JitKernelSource, Sm120JitKernelSource]:
     """Emit 2-stage Split-Seq ``C2_AFFINE_SCAN`` kernels (ordered prefix combine)."""
     _require_supported_epilogues(ep_ops, _SCALAR_EPILOGUE_KINDS, emitter="_emit_split_c2_affine_scan_kernels")
+    n_warps = _plan_num_warps(plan, 4, max_warps=32)
+    threads = n_warps * _SM120_WARP_SIZE
     direction, is_scalar_gain, fp_contract, b_bf16, o_bf16 = _extract_affine_scan_attrs(prog)
     ep_stmts, ep_params, ep_feats = _emit_scalar_epilogue_stmts(
         "out_val", ep_ops, col_expr="d", out_idx_expr="idx", res_is_bf16=o_bf16, indent="        "
@@ -3504,10 +3805,13 @@ def _emit_split_c2_affine_scan_kernels(
         monoid_kind="affine_scan",
         epilogue_ops=(),
         params=s1_params,
-        default_block=(128, 1, 1),
+        default_block=(threads, 1, 1),
         smem_bytes=0,
         features=[*base_feats, "stage1:split_seq_chunk_scan", "deferred_epilogue"],
-        tile_config=(("splits", splits),),
+        tile_config=(("splits", splits), ("num_warps", n_warps)),
+        stage_role="c2_affine_scan_split_s1",
+        output_param_names=("Y_local", "A_prefix", "chunk_a", "chunk_b"),
+        weight_param_names=(),
     )
     stage2 = _build_jit_source(
         kernel_name=s2_name,
@@ -3517,10 +3821,13 @@ def _emit_split_c2_affine_scan_kernels(
         monoid_kind="affine_scan",
         epilogue_ops=ep_ops,
         params=s2_params,
-        default_block=(128, 1, 1),
+        default_block=(threads, 1, 1),
         smem_bytes=0,
         features=[*base_feats, "stage2:c2_ordered_prefix_combine", *ep_feats],
-        tile_config=(("splits", splits),),
+        tile_config=(("splits", splits), ("num_warps", n_warps)),
+        stage_role="c2_affine_scan_split_s2",
+        output_param_names=("Y_out",),
+        weight_param_names=(),
     )
     return stage1, stage2
 
@@ -3530,6 +3837,8 @@ def _emit_zero_scratch_c2_affine_scan_kernels(
     splits: int,
     ep_ops: tuple[EpilogueOp, ...],
     base_kname: str,
+    *,
+    plan: ParetoTilePlan | None = None,
 ) -> tuple[Sm120JitKernelSource, Sm120JitKernelSource]:
     """Emit zero-scratch 2-stage chunked associative ``C2_AFFINE_SCAN`` kernels.
 
@@ -3540,6 +3849,8 @@ def _emit_zero_scratch_c2_affine_scan_kernels(
     ``Y_out`` directly with any fused scalar epilogue.
     """
     _require_supported_epilogues(ep_ops, _SCALAR_EPILOGUE_KINDS, emitter="_emit_zero_scratch_c2_affine_scan_kernels")
+    n_warps = _plan_num_warps(plan, 4, max_warps=32)
+    threads = n_warps * _SM120_WARP_SIZE
     direction, is_scalar_gain, fp_contract, b_bf16, o_bf16 = _extract_affine_scan_attrs(prog)
     ep_stmts, ep_params, ep_feats = _emit_scalar_epilogue_stmts(
         "out_val", ep_ops, col_expr="d", out_idx_expr="idx", res_is_bf16=o_bf16, indent="        "
@@ -3649,10 +3960,13 @@ def _emit_zero_scratch_c2_affine_scan_kernels(
         monoid_kind="affine_scan",
         epilogue_ops=ep_ops,
         params=s1_params,
-        default_block=(128, 1, 1),
+        default_block=(threads, 1, 1),
         smem_bytes=0,
         features=[*base_feats, "stage1:zero_scratch_summary", *ep_feats],
-        tile_config=(("splits", splits),),
+        tile_config=(("splits", splits), ("num_warps", n_warps)),
+        stage_role="c2_chunked_s1",
+        output_param_names=("chunk_a", "chunk_b", "Y_out"),
+        weight_param_names=(),
     )
     stage2 = _build_jit_source(
         kernel_name=s2_name,
@@ -3662,10 +3976,13 @@ def _emit_zero_scratch_c2_affine_scan_kernels(
         monoid_kind="affine_scan",
         epilogue_ops=ep_ops,
         params=s2_params,
-        default_block=(128, 1, 1),
+        default_block=(threads, 1, 1),
         smem_bytes=0,
         features=[*base_feats, "stage2:zero_scratch_prefix_apply", *ep_feats],
-        tile_config=(("splits", splits),),
+        tile_config=(("splits", splits), ("num_warps", n_warps)),
+        stage_role="c2_chunked_s2",
+        output_param_names=("Y_out",),
+        weight_param_names=(),
     )
     return stage1, stage2
 
@@ -3692,7 +4009,7 @@ def lower_chunked_c2_affine_scan_to_sm120_cuda(
     base_kname = _sanitize_ident(
         kernel_name or f"sm120_jit_c2_chunked_{prog.name}_sp{eff_splits}_{ep_tag}"
     )
-    return _emit_zero_scratch_c2_affine_scan_kernels(prog, eff_splits, eff_eps, base_kname)
+    return _emit_zero_scratch_c2_affine_scan_kernels(prog, eff_splits, eff_eps, base_kname, plan=eff_plan)
 
 
 def lower_split_reduction_to_sm120_cuda(
@@ -3718,9 +4035,9 @@ def lower_split_reduction_to_sm120_cuda(
     )
 
     if mon_kind == "online_lse":
-        return _emit_split_c1_online_lse_kernels(prog, eff_splits, eff_eps, base_kname)
+        return _emit_split_c1_online_lse_kernels(prog, eff_splits, eff_eps, base_kname, plan=eff_plan)
     if mon_kind == "affine_scan":
-        return _emit_split_c2_affine_scan_kernels(prog, eff_splits, eff_eps, base_kname)
+        return _emit_split_c2_affine_scan_kernels(prog, eff_splits, eff_eps, base_kname, plan=eff_plan)
     raise ValueError(
         f"lower_split_reduction_to_sm120_cuda supports 'online_lse' and 'affine_scan', "
         f"got monoid={mon_kind!r} in program {prog.name!r}"

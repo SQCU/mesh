@@ -831,6 +831,48 @@ def extract_codec_pack_spec(expr: CodecExpr, *, has_hessian: bool | None = None)
 # ============================================================================
 
 
+def _codec_expr_allowed(expr: CodecExpr, *, allow_ldlq: bool, allow_lut_atoms: bool) -> bool:
+    if isinstance(expr, CodecAtom):
+        if not allow_ldlq and expr.rounding == RoundingMode.LDLQ_HESSIAN:
+            return False
+        if not allow_lut_atoms and expr.kind in (AtomKind.LUT4_16, AtomKind.STREAM_LUT_I8, AtomKind.RVQ_27B):
+            return False
+        return True
+    if isinstance(expr, StreamLutCode):
+        return bool(allow_lut_atoms)
+    if isinstance(expr, WireCodecExpr):
+        return _codec_expr_allowed(expr.payload, allow_ldlq=allow_ldlq, allow_lut_atoms=allow_lut_atoms)
+    if isinstance(expr, (OrthoWrap, DiagonalGauge)):
+        return _codec_expr_allowed(expr.inner, allow_ldlq=allow_ldlq, allow_lut_atoms=allow_lut_atoms)
+    if isinstance(expr, SparseOutlierSplit):
+        return (
+            _codec_expr_allowed(expr.outlier, allow_ldlq=allow_ldlq, allow_lut_atoms=allow_lut_atoms)
+            and _codec_expr_allowed(expr.bulk, allow_ldlq=allow_ldlq, allow_lut_atoms=allow_lut_atoms)
+        )
+    if isinstance(expr, ResidualCode):
+        return (
+            _codec_expr_allowed(expr.base, allow_ldlq=allow_ldlq, allow_lut_atoms=allow_lut_atoms)
+            and _codec_expr_allowed(expr.residual, allow_ldlq=allow_ldlq, allow_lut_atoms=allow_lut_atoms)
+        )
+    if isinstance(expr, BlockSplitSum):
+        return all(_codec_expr_allowed(st.codec, allow_ldlq=allow_ldlq, allow_lut_atoms=allow_lut_atoms) for st in expr.strata)
+    if isinstance(expr, SubspaceSplitSum):
+        return (
+            _codec_expr_allowed(expr.subspace, allow_ldlq=allow_ldlq, allow_lut_atoms=allow_lut_atoms)
+            and _codec_expr_allowed(expr.complement, allow_ldlq=allow_ldlq, allow_lut_atoms=allow_lut_atoms)
+        )
+    if isinstance(expr, RecurrentCarryCodec):
+        return (
+            _codec_expr_allowed(expr.base, allow_ldlq=allow_ldlq, allow_lut_atoms=allow_lut_atoms)
+            and _codec_expr_allowed(expr.carry, allow_ldlq=allow_ldlq, allow_lut_atoms=allow_lut_atoms)
+        )
+    if isinstance(expr, KVCacheCodec):
+        return (
+            _codec_expr_allowed(expr.hot, allow_ldlq=allow_ldlq, allow_lut_atoms=allow_lut_atoms)
+            and _codec_expr_allowed(expr.cold, allow_ldlq=allow_ldlq, allow_lut_atoms=allow_lut_atoms)
+        )
+
+
 def solve_representations(
     alg_ir: Any, target: str | NodeArch = M5_ULTRA_NODE, *, max_total_kl: float | None = None,
     timing_duals: Mapping[str, Any] | None = None, temperature: float = 0.7, max_fixed_point_iters: int = 3,
@@ -838,7 +880,7 @@ def solve_representations(
     cluster: ClusterGraph | None = None, dma_caps: DmaDriverCaps | None = None, src_rank: Any = 0,
 ) -> Any:
     from .graph_solver import extract_edge_timing_duals, solve_crossing_transports_for_dag
-    from .magnitude_ir import AlgContractNode, AlgCrossingNode, CodedIR, EdgeRepresentation, _mint_coded_ir
+    from .magnitude_ir import AlgContractNode, AlgCrossingNode, AlgOnlineMonoidNode, CodedIR, EdgeRepresentation, _mint_coded_ir
 
     node, depth_L, sup_duals = ca.resolve_target_node(target), max(1, len(alg_ir.nodes)), {**alg_ir.timing_duals, **(timing_duals or {})}
     eff_bw = max(node.total_dram_bw_gbs * node.mem_bw_efficiency * 1e9, 1.0)
@@ -846,12 +888,20 @@ def solve_representations(
         vid: {"domain": mv.domain, "m": int(mv.shape[0]) if len(mv.shape) >= 2 else 1, "n": int(mv.shape[-2]) if len(mv.shape) >= 2 else max(1, mv.numel // max(1, int(mv.shape[-1]) if mv.shape else 64)), "k": int(mv.shape[-1]) if mv.shape else 64, "numel": mv.numel, "layer_idx": 0, "is_zero": mv.is_measure_zero, "moments": mv.moments, "contract": mv.distortion_contract, "sensitivity": mv.sensitivity}
         for vid, mv in alg_ir.values.items()
     }
+    produced_eids: set[str] = set()
+    for nd in alg_ir.nodes:
+        if isinstance(nd, (AlgContractNode, AlgOnlineMonoidNode)):
+            produced_eids.add(nd.out)
+        elif isinstance(nd, AlgCrossingNode):
+            produced_eids.add(nd.dst)
     for nd in alg_ir.nodes:
         if isinstance(nd, AlgContractNode):
             for role, eid, dom in (("weight", nd.rhs, DataDomain.WEIGHT), ("act", nd.lhs, DataDomain.RESIDUAL_ACT)):
                 m = emeta.setdefault(eid, {"domain": dom, "numel": (nd.n * nd.k) if role == "weight" else (nd.m * nd.k), "is_zero": False, "moments": TensorMoments(), "contract": nd.distortion_contract, "sensitivity": nd.sensitivity})
                 m.update(m=nd.m, n=nd.n, k=nd.k, layer_idx=nd.layer_idx, contract=m["contract"] or nd.distortion_contract)
-                if role == "weight":
+                if role == "weight" and eid not in produced_eids and (
+                    eid not in alg_ir.values or alg_ir.values[eid].domain == DataDomain.WEIGHT
+                ):
                     m["domain"] = DataDomain.WEIGHT
             emeta.setdefault(nd.out, {"domain": DataDomain.RESIDUAL_ACT, "m": nd.m, "n": nd.n, "k": nd.n, "numel": nd.m * nd.n, "layer_idx": nd.layer_idx, "is_zero": False, "moments": TensorMoments(), "contract": nd.distortion_contract, "sensitivity": nd.sensitivity})
         elif isinstance(nd, AlgCrossingNode):
@@ -876,9 +926,21 @@ def solve_representations(
         elif dom == DataDomain.WEIGHT:
             fr = ca.synthesize_codec_frontier(node, tensor_moments=meta["moments"], max_bulk_bpe=4.5, allow_high_prec_fallback=True, depth_L=depth_L, temperature=temperature, m=mv, n=nv, k=kv)
             exs = [ca.make_default_minimal_weight_codec(kv, depth_idx=di)] + [pt.expr for pt in fr]
+            if allow_ldlq:
+                exs.extend([
+                    OrthoWrap(bas, ca.ATOM_INT4.with_rounding(RoundingMode.LDLQ_HESSIAN)),
+                    ca.ATOM_FP4_E2M1.with_rounding(RoundingMode.LDLQ_HESSIAN),
+                    OrthoWrap(bas, ca.ATOM_INT6.with_rounding(RoundingMode.LDLQ_HESSIAN)),
+                    OrthoWrap(bas, ca.ATOM_INT8.with_rounding(RoundingMode.LDLQ_HESSIAN)),
+                ])
+                if allow_lut_atoms:
+                    exs.append(OrthoWrap(bas, ca.ATOM_LUT4_16.with_rounding(RoundingMode.LDLQ_HESSIAN)))
         else:
             fr = ca.synthesize_codec_frontier(node, tensor_moments=meta["moments"], max_bulk_bpe=4.5, allow_high_prec_fallback=True, depth_L=depth_L, temperature=temperature, m=mv, n=nv, k=kv)
             exs = [ca.make_default_minimal_act_codec(kv, depth_idx=di)] + [pt.expr for pt in fr] + [ca.ATOM_WIRE_BF16]
+        exs = [ex for ex in exs if _codec_expr_allowed(ex, allow_ldlq=allow_ldlq, allow_lut_atoms=allow_lut_atoms)]
+        if not exs:
+            exs = [WireCodecExpr(ca.ATOM_WIRE_BF16, link_gbs=lg, latency_us=ll)] if dom == DataDomain.WIRE_COMM else [OrthoWrap(bas, ca.ATOM_INT4), OrthoWrap(bas, ca.ATOM_INT8), ca.ATOM_WIRE_BF16]
         out: list[tuple[CodecExpr, float, float, float, float, HwOperand]] = []
         seen_lbls: set[str] = set()
         for ex in exs:
@@ -901,7 +963,15 @@ def solve_representations(
             reps[eid] = EdgeRepresentation(eid, ca.ATOM_ZERO, default_op, 0.0, 0.0, 0.0, 140.0, used_honest_default=False, is_measure_zero=True)
         elif meta["contract"] is None and max_total_kl is None:
             di, kv = int(meta["layer_idx"]) & 63, max(64, int(meta["k"]))
+            bas = ca.antithetic_fwht64_basis(di) if di > 0 else RAD_FWHT64_BASIS
             ex = ca.make_default_minimal_weight_codec(kv, depth_idx=di) if meta["domain"] == DataDomain.WEIGHT else (WireCodecExpr(ca.make_default_minimal_act_codec(kv, depth_idx=di), link_gbs=link_gbs, latency_us=link_latency_us) if meta["domain"] == DataDomain.WIRE_COMM else ca.make_default_minimal_act_codec(kv, depth_idx=di))
+            if not _codec_expr_allowed(ex, allow_ldlq=allow_ldlq, allow_lut_atoms=allow_lut_atoms):
+                if meta["domain"] == DataDomain.WEIGHT:
+                    ex = OrthoWrap(bas, SparseOutlierSplit(2, 64, ca.ATOM_INT8, ca.ATOM_INT4))
+                elif meta["domain"] == DataDomain.WIRE_COMM:
+                    ex = WireCodecExpr(OrthoWrap(bas, ca.ATOM_INT6), link_gbs=link_gbs, latency_us=link_latency_us)
+                else:
+                    ex = OrthoWrap(bas, ca.ATOM_INT8)
             bpe, snr, kl, tus = ca.evaluate_codec_expr(ex, tensor_moments=meta["moments"], m=max(1, int(meta["m"])), n=max(1, int(meta["n"])), k=kv, node_arch=node, depth_L=depth_L, temperature=temperature)
             eb = float(meta["numel"]) * (bpe / 8.0)
             tus = (link_latency_us + (eb / max(link_gbs * 1e9, 1.0)) * 1e6) if meta["domain"] == DataDomain.WIRE_COMM else ((eb / eff_bw) * 1e6 if meta["domain"] != DataDomain.WEIGHT else tus)
@@ -1096,19 +1166,22 @@ def _apply_ortho_encode_torch(wf: torch.Tensor, basis: Any) -> torch.Tensor:
 def _pack_streams_recursive(
     wf: torch.Tensor, expr: CodecExpr, pfx: str, out: dict[str, torch.Tensor], *,
     fixed_rscale: torch.Tensor | None = None,
+    absorb_fwht64: bool = True,
 ) -> torch.Tensor:
     """Pack ``wf`` into exact named tensors matching ``lower_codec_expr(expr, 'decode').inputs`` and return dequantized ``wf_hat``."""
     n, k = int(wf.shape[0]), int(wf.shape[1])
     nb = k // 64
     if isinstance(expr, ca.WireCodecExpr):
-        return _pack_streams_recursive(wf, expr.payload, pfx, out, fixed_rscale=fixed_rscale)
+        return _pack_streams_recursive(wf, expr.payload, pfx, out, fixed_rscale=fixed_rscale, absorb_fwht64=absorb_fwht64)
     if isinstance(expr, ca.DiagonalGauge):
         if not expr.folded_into_norm:
             out[f"{pfx}diag"] = torch.ones((64,), dtype=torch.float32, device=wf.device)
-        return _pack_streams_recursive(wf, expr.inner, pfx, out, fixed_rscale=fixed_rscale)
+        return _pack_streams_recursive(wf, expr.inner, pfx, out, fixed_rscale=fixed_rscale, absorb_fwht64=absorb_fwht64)
     if isinstance(expr, ca.OrthoWrap):
+        if not absorb_fwht64:
+            return _pack_streams_recursive(wf, expr.inner, pfx, out, fixed_rscale=fixed_rscale, absorb_fwht64=False)
         wt = _apply_ortho_encode_torch(wf, expr.basis)
-        wt_hat = _pack_streams_recursive(wt, expr.inner, pfx, out, fixed_rscale=fixed_rscale)
+        wt_hat = _pack_streams_recursive(wt, expr.inner, pfx, out, fixed_rscale=fixed_rscale, absorb_fwht64=True)
         if expr.basis.kind == OrthoKind.PLAIN_FWHT:
             return _fwht64_plain_torch(wt_hat)
         if expr.basis.kind == OrthoKind.RADEMACHER_FWHT:
@@ -1169,7 +1242,7 @@ def _pack_streams_recursive(
                 vq = torch.round(val / rsc.reshape(n, 1, 1)).clamp(-127, 127).to(torch.int8)
                 sp_hat = vq.float() * rsc.reshape(n, 1, 1)
                 res_w = wb.clone().scatter_add_(dim=-1, index=idx, src=-sp_hat).reshape(n, k)
-                bulk_hat = _pack_streams_recursive(res_w, expr.bulk, f"{pfx}bulk_", out, fixed_rscale=rsc)
+                bulk_hat = _pack_streams_recursive(res_w, expr.bulk, f"{pfx}bulk_", out, fixed_rscale=rsc, absorb_fwht64=absorb_fwht64)
                 out[f"{pfx}sp_idx"] = idx.to(torch.uint8).contiguous()
                 out[f"{pfx}sp_val"] = vq.contiguous()
                 return (bulk_hat.reshape(n, nb, 64).scatter_add_(dim=-1, index=idx, src=sp_hat)).reshape(n, k)
@@ -1188,16 +1261,16 @@ def _pack_streams_recursive(
                 vq = vq_bf.view(torch.uint16).contiguous()
                 sp_hat = vq_bf.to(torch.float32)
             res_w = wb.clone().scatter_add_(dim=-1, index=idx, src=-sp_hat).reshape(n, k)
-            bulk_hat = _pack_streams_recursive(res_w, expr.bulk, f"{pfx}bulk_", out)
+            bulk_hat = _pack_streams_recursive(res_w, expr.bulk, f"{pfx}bulk_", out, absorb_fwht64=absorb_fwht64)
             out[f"{pfx}sp_idx"] = idx.to(torch.uint8).contiguous()
             out[f"{pfx}sp_val"] = vq
             return (bulk_hat.reshape(n, nb, 64).scatter_add_(dim=-1, index=idx, src=sp_hat)).reshape(n, k)
-        b_hat = _pack_streams_recursive(wf, expr.bulk, f"{pfx}bulk_", out)
-        o_hat = _pack_streams_recursive(wf - b_hat, expr.outlier, f"{pfx}out_", out)
+        b_hat = _pack_streams_recursive(wf, expr.bulk, f"{pfx}bulk_", out, absorb_fwht64=absorb_fwht64)
+        o_hat = _pack_streams_recursive(wf - b_hat, expr.outlier, f"{pfx}out_", out, absorb_fwht64=absorb_fwht64)
         return b_hat + o_hat
     if isinstance(expr, ca.ResidualCode):
-        b_hat = _pack_streams_recursive(wf, expr.base, f"{pfx}base_", out)
-        r_hat = _pack_streams_recursive(wf - b_hat, expr.residual, f"{pfx}res_", out)
+        b_hat = _pack_streams_recursive(wf, expr.base, f"{pfx}base_", out, absorb_fwht64=absorb_fwht64)
+        r_hat = _pack_streams_recursive(wf - b_hat, expr.residual, f"{pfx}res_", out, absorb_fwht64=absorb_fwht64)
         tot = b_hat + r_hat
         if expr.rank_r > 0:
             out[f"{pfx}res_scale"] = torch.ones((1,), dtype=torch.float32, device=wf.device)
@@ -1210,12 +1283,12 @@ def _pack_streams_recursive(
     if (k_strata := ca.resolve_k_axis_block_split_strata(expr, k)) is not None:
         hat = torch.zeros_like(wf)
         for i, (k0, kl, s_codec) in enumerate(k_strata):
-            hat[:, k0 : k0 + kl] = _pack_streams_recursive(wf[:, k0 : k0 + kl].contiguous(), s_codec, f"{pfx}s{i}_", out)
+            hat[:, k0 : k0 + kl] = _pack_streams_recursive(wf[:, k0 : k0 + kl].contiguous(), s_codec, f"{pfx}s{i}_", out, absorb_fwht64=absorb_fwht64)
         return hat
     if isinstance(expr, ca.BlockSplitSum):
         active = [s for s in expr.strata if s.width > 0]
         if len(active) == 1:
-            return _pack_streams_recursive(wf, active[0].codec, pfx, out)
+            return _pack_streams_recursive(wf, active[0].codec, pfx, out, absorb_fwht64=absorb_fwht64)
         wb = wf.reshape(n, nb, 64)
         hat = torch.zeros_like(wb)
         pos = 0
@@ -1223,7 +1296,7 @@ def _pack_streams_recursive(
             w_s = int(bstr.width)
             sub = torch.zeros_like(wb)
             sub[..., pos : pos + w_s] = wb[..., pos : pos + w_s]
-            sh = _pack_streams_recursive(sub.reshape(n, k), bstr.codec, f"{pfx}s{i}_", out).reshape(n, nb, 64)
+            sh = _pack_streams_recursive(sub.reshape(n, k), bstr.codec, f"{pfx}s{i}_", out, absorb_fwht64=absorb_fwht64).reshape(n, nb, 64)
             hat[..., pos : pos + w_s] = sh[..., pos : pos + w_s]
             pos += w_s
         return hat.reshape(n, k)
@@ -1231,12 +1304,12 @@ def _pack_streams_recursive(
         r = max(1, min(int(expr.rank_r), n, k))
         us, ss, vhs = torch.linalg.svd(wf, full_matrices=False)
         low_rank = (us[:, :r] * ss[:r].unsqueeze(0)) @ vhs[:r, :]
-        s_hat = _pack_streams_recursive(low_rank, expr.subspace, f"{pfx}sub_", out)
-        c_hat = _pack_streams_recursive(wf - s_hat, expr.complement, f"{pfx}comp_", out)
+        s_hat = _pack_streams_recursive(low_rank, expr.subspace, f"{pfx}sub_", out, absorb_fwht64=absorb_fwht64)
+        c_hat = _pack_streams_recursive(wf - s_hat, expr.complement, f"{pfx}comp_", out, absorb_fwht64=absorb_fwht64)
         return s_hat + c_hat
     if isinstance(expr, ca.RecurrentCarryCodec):
-        b_hat = _pack_streams_recursive(wf, expr.base, f"{pfx}base_", out)
-        c_hat = _pack_streams_recursive(wf - b_hat, expr.carry, f"{pfx}carry_", out)
+        b_hat = _pack_streams_recursive(wf, expr.base, f"{pfx}base_", out, absorb_fwht64=absorb_fwht64)
+        c_hat = _pack_streams_recursive(wf - b_hat, expr.carry, f"{pfx}carry_", out, absorb_fwht64=absorb_fwht64)
         return b_hat + c_hat
     if isinstance(expr, ca.CodecAtom):
         ak = expr.kind
@@ -1302,11 +1375,12 @@ def _pack_streams_recursive(
 
 def pack_codec_streams_for_micro_ir(
     weight: torch.Tensor, expr: CodecExpr, *, align_bytes: int = EDGE_BUFFER_ALIGN_BYTES,
+    absorb_fwht64: bool = True,
 ) -> tuple[torch.Tensor, tuple[tuple[str, int, int], ...]]:
     """Pack ``weight`` into ONE 256B-aligned byte buffer with exact ``CodecMicroProgram`` stream offsets."""
     wf = weight.detach().to(torch.float32).contiguous()
     streams: dict[str, torch.Tensor] = {}
-    _pack_streams_recursive(wf, expr, "", streams)
+    _pack_streams_recursive(wf, expr, "", streams, absorb_fwht64=absorb_fwht64)
     k_strata = ca.resolve_k_axis_block_split_strata(expr, int(wf.shape[-1]))
     if k_strata is not None:
         ordered_names = [
@@ -1402,8 +1476,10 @@ def pack_weights_for_solved_graph(solved: SolvedTileGraph, state_dict: Mapping[s
             eff_label = st.codec_label
             s_offsets: tuple[tuple[str, int, int], ...] = ()
             if cexpr is not None and _needs_micro_ir_stream_pack(cexpr) and w_raw.ndim == 2 and sh[1] >= 64 and (sh[1] % 64) == 0:
-                pt, s_offsets = pack_codec_streams_for_micro_ir(w_raw, cexpr, align_bytes=EDGE_BUFFER_ALIGN_BYTES)
-                pb, sdt, did_fwht = int(pt.numel()), cexpr.label(), bool(is_had)
+                pt, s_offsets = pack_codec_streams_for_micro_ir(
+                    w_raw, cexpr, align_bytes=EDGE_BUFFER_ALIGN_BYTES, absorb_fwht64=absorb_fwht64,
+                )
+                pb, sdt, did_fwht = int(pt.numel()), cexpr.label(), bool(is_had and absorb_fwht64)
                 eff_label = cexpr.label()
                 if did_fwht:
                     fwht_edges.append(ename)
