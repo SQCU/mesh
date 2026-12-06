@@ -237,7 +237,7 @@ struct port {
   uint64_t due;
   char device[32],name[IFNAMSIZ];
   uint32_t index,interface,family,unit,budget,refusals,wanted,peer,peer_port,plan,psn,share,lanes_heard,writing;
-  uint32_t nhi_cap,use_nhi;
+  uint32_t nhi_cap,use_nhi,nhi_fallback;
   uint32_t qpn[MESH_LINK_LANES],lanes[MESH_LINK_LANES][2];
   uint64_t quiet_at,retry_at,bandwidth;
   uint16_t lid;

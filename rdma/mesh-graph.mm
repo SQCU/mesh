@@ -426,7 +426,7 @@ inline void mesh_ring_ret(device ulong* db, uint slot, ulong seq) {
 }
 inline uint mesh_poll_land_nofence(const device ulong* W, uint idx, uint want_tag) {
   const volatile coherent(system) device ulong* wp = (const volatile coherent(system) device ulong*)W + idx;
-  for (uint spin = 0; spin < 4500000u; spin++) {
+  for (uint spin = 0; spin < 33554432u; spin++) {
     ulong w = *wp;
     uint lo = uint(w & 0xfffffffful);
     uint tag = uint(w >> 48);
@@ -10192,7 +10192,9 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
             uint64_t seq = 0u;
             NSUInteger send_off = by.off, done_off = 0u;
             id<MTLBuffer> send_buf = by.mtl;
-            const bool use_direct_moe = (do_pub && !is_packed && c->direct_gpu_ring && g->gpu_ring_buf != nil);
+            const uint32_t moe_src_pg = (zc_moe_page != MESH_PAGE_NONE) ? zc_moe_page : crossing_tx_src_page(*c, g_slot);
+            const bool use_direct_moe = (do_pub && !is_packed && c->direct_gpu_ring && g->gpu_ring_buf != nil &&
+                                         c->static_src_page[g_slot] == moe_src_pg);
             const bool fuse_pub_db = (do_pub && !is_packed && !use_direct_moe && zc_moe_page == MESH_PAGE_NONE);
             uint32_t rcfg[7 + 9 * 3] = {};
             rcfg[0] = M; rcfg[1] = D; rcfg[2] = top_k; rcfg[6] = 3u;
@@ -10269,7 +10271,9 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
               (do_pub && !is_packed && c->wire_mode != MG_WIRE_F32)
                   ? buf_mesh0_page_at(g, by.mtl, by.off, static_cast<uint64_t>(M) * D * 2u)
                   : MESH_PAGE_NONE;
-          const bool use_direct_dn = (do_pub && !is_packed && c->direct_gpu_ring && g->gpu_ring_buf != nil);
+          const uint32_t dn_src_pg = (zc_dn_page != MESH_PAGE_NONE) ? zc_dn_page : crossing_tx_src_page(*c, g_slot);
+          const bool use_direct_dn = (do_pub && !is_packed && c->direct_gpu_ring && g->gpu_ring_buf != nil &&
+                                      c->static_src_page[g_slot] == dn_src_pg);
           const bool can_fuse_pub =
               do_pub && !is_packed && (use_direct_dn || zc_dn_page == MESH_PAGE_NONE) && (codec == MG_CODEC_NVFP4 || codec == MG_CODEC_MXFP8);
           if (can_fuse_pub) {
@@ -12881,7 +12885,7 @@ static inline void emit_wave_barrier(mesh_graph *g, id<MTLComputeCommandEncoder>
   if (ok && (fl & 1u)) ok = push_r(g->wcodec_scratch);
   if (ok && (fl & 2u)) ok = push_r(g->sdpa_scratch);
   if (ok && (fl & 4u)) {
-    ok = push_r(g->arena_buf) && push_r(g->db_buf) && push_r(g->counter_buf);
+    ok = push_r(g->arena_buf) && push_r(g->tx_slab_buf) && push_r(g->db_buf) && push_r(g->counter_buf);
   }
   if (ok && (fl & 16u)) ok = push_r(g->gram_kv_buf);
   if (ok && (fl & 32u)) ok = push_r(g->fj_ginv_buf);
@@ -15539,6 +15543,10 @@ int mesh_graph_compile(mesh_graph_t *g) {
                                                   length:tx_bytes
                                                  options:MTLResourceStorageModeShared
                                              deallocator:nil];
+        if (!g->tx_slab_buf) {
+          fprintf(stderr, "mesh-graph: tx_slab_buf wrap failed (%zu bytes)\n", tx_bytes);
+          return -ENOMEM;
+        }
       }
 
       std::vector<uint32_t> my_all_land(total_land_idx, 0);
@@ -15619,9 +15627,12 @@ int mesh_graph_compile(mesh_graph_t *g) {
               const uint32_t tid = g->op_tile_plan_id[oi];
               if (tid >= MESH_TILE_PLAN_16x16_KS2 && tid <= MESH_TILE_PLAN_64x64_DB) {
                 const uint32_t tsz_op = kStreamLutKernels[tid].tile_m;
-                sp.can_strip = 1u;
-                sp.grid_x = (op.u[0] + tsz_op - 1u) / tsz_op;
-                sp.compute_us = op_compute_us[oi];
+                const uint32_t rgrid = (op.u[0] + tsz_op - 1u) / tsz_op;
+                if (rgrid >= 2u && (op.u[0] % tsz_op) == 0u && (c.pages_per_frame % rgrid) == 0u) {
+                  sp.can_strip = 1u;
+                  sp.grid_x = rgrid;
+                  sp.compute_us = op_compute_us[oi];
+                }
                 break;
               }
             }
@@ -15629,7 +15640,12 @@ int mesh_graph_compile(mesh_graph_t *g) {
               auto it_ap = g->air_op_plans.find(static_cast<uint32_t>(oi));
               if (it_ap != g->air_op_plans.end() && it_ap->second.abi_tag == 23u && it_ap->second.pub_cid == ci) {
                 const uint32_t rgrid = it_ap->second.pub_row_is_y ? it_ap->second.gy : it_ap->second.gx;
-                if (rgrid >= 2u) {
+                const uint32_t m_rows = op.u[0];
+                const uint32_t rpt = (rgrid > 0u) ? (m_rows / rgrid) : 0u;
+                const bool exact_tile = (it_ap->second.gz <= 1u && rgrid >= 2u && m_rows > 0u &&
+                                         (m_rows % rgrid) == 0u && rpt > 0u && (rpt & (rpt - 1u)) == 0u &&
+                                         (c.pages_per_frame % rgrid) == 0u);
+                if (exact_tile) {
                   sp.can_strip = 1u;
                   sp.grid_x = rgrid;
                   sp.compute_us = op_compute_us[oi];
@@ -15655,10 +15671,25 @@ int mesh_graph_compile(mesh_graph_t *g) {
               .multipath = c.pinned_multipath,
               .est_us = 0.0f,
           };
+          if (pin_mode == MG_TRANSPORT_DIRECT_RING &&
+              mesh_caps_verify_crossing_plan(&dma_caps, &sp, &pinned_plans[ci],
+                                             std::max<uint32_t>(1u, pinned_plans[ci].strip_count) * dma_caps.gen_slots) != 0) {
+            pinned_plans[ci].transport_mode = MG_TRANSPORT_AUTO;
+            pinned_plans[ci].strip_count = 0u;
+          }
         }
-        const int solve_rc = mesh_caps_solve_graph_transport(
+        int solve_rc = mesh_caps_solve_graph_transport(
             &dma_caps, specs.data(), pinned_plans.data(),
             static_cast<uint32_t>(n_cx), solved_plans.data());
+        if (solve_rc != 0) {
+          for (size_t ci = 0; ci < n_cx; ++ci) {
+            pinned_plans[ci].transport_mode = MG_TRANSPORT_AUTO;
+            pinned_plans[ci].strip_count = 0u;
+          }
+          solve_rc = mesh_caps_solve_graph_transport(
+              &dma_caps, specs.data(), pinned_plans.data(),
+              static_cast<uint32_t>(n_cx), solved_plans.data());
+        }
         if (solve_rc != 0) {
           fprintf(stderr, "mesh-graph: crossing transport plan infeasible (rc=%d)\n", solve_rc);
           return solve_rc;
@@ -15721,7 +15752,7 @@ int mesh_graph_compile(mesh_graph_t *g) {
               }
             }
             if (xfers.empty()) { all_ok = false; break; }
-            const uint32_t max_d = static_cast<uint32_t>((xfers.size() + 239u) / 240u) * 2u + 32u;
+            const uint32_t max_d = static_cast<uint32_t>((xfers.size() + 239u) / 240u) * 2u + 64u;
             std::vector<uint32_t> dpages(max_d, MESH_PAGE_NONE);
             uint32_t nd = 0;
             uint32_t pheads[8];
@@ -15786,7 +15817,7 @@ int mesh_graph_compile(mesh_graph_t *g) {
                     }
                   }
                 }
-                const uint32_t smax_d = static_cast<uint32_t>((sxfers.size() + 239u) / 240u) * 2u + 16u;
+                const uint32_t smax_d = static_cast<uint32_t>((sxfers.size() + 239u) / 240u) * 2u + 64u;
                 std::vector<uint32_t> sdpages(smax_d, MESH_PAGE_NONE);
                 uint32_t snd = 0;
                 uint32_t spheads[8];
@@ -15811,6 +15842,32 @@ int mesh_graph_compile(mesh_graph_t *g) {
             }
           }
           c.direct_gpu_ring = all_ok;
+        }
+        // Consensus across all ranks on DIRECT_RING vs DB_GATHER so epochs never diverge on heterogeneous clusters.
+        const size_t n_words = (n_cx + 31u) / 32u;
+        if (n_words > 0u) {
+          std::vector<uint32_t> my_dr(n_words, 0u);
+          for (size_t ci = 0; ci < n_cx; ++ci) {
+            if (g->crossings[ci].direct_gpu_ring) my_dr[ci >> 5] |= (1u << (ci & 31u));
+          }
+          std::vector<uint32_t> all_dr(static_cast<size_t>(g->world_size) * n_words, 0u);
+          if (mesh0_allgather(g, my_dr.data(), all_dr.data(), n_words * sizeof(uint32_t)) == 0) {
+            for (size_t ci = 0; ci < n_cx; ++ci) {
+              const uint32_t bit = (1u << (ci & 31u));
+              bool consensus = true;
+              for (int r = 0; r < g->world_size; ++r) {
+                if ((all_dr[static_cast<size_t>(r) * n_words + (ci >> 5)] & bit) == 0u) {
+                  consensus = false;
+                  break;
+                }
+              }
+              if (!consensus && g->crossings[ci].direct_gpu_ring) {
+                g->crossings[ci].direct_gpu_ring = false;
+                g->crossings[ci].strip_count = 0u;
+                g->crossings[ci].strip_pages = 0u;
+              }
+            }
+          }
         }
       }
     }

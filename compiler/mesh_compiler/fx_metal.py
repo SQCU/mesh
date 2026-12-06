@@ -9227,7 +9227,7 @@ def _emit_compiled_metal_from_ir(
                     int(_nd_h4.u[1]), int(_nd_h4.u[2]),
                     wire_ratio=_wr_h4, is_packed_wire=_is_pk_h4,
                     fabric=_tp4_fab, participants=_tp4_parts, rank_perm=_rp_h4,
-                    node=_eff_emit_node, dma_caps=_eff_dma_caps,
+                    node=M5_ULTRA_NODE, dma_caps=_eff_dma_caps.consensus_caps(),
                 )
                 _tp4_hier_oriented = _ori_h4
                 if _use_h4 and _ch_h4 >= 2:
@@ -9575,12 +9575,12 @@ def _emit_compiled_metal_from_ir(
                         is_packed_wire=_is_packed_wm,
                         cut_bw_gbs=_cut_bw,
                         cut_efficiency=_cut_eff,
-                        node=_eff_emit_node,
+                        node=M5_ULTRA_NODE,
                         dma_caps=_eff_dma_caps.consensus_caps(),
                     )
                 C_chunks = max(1, min(C_chunks, _max_c_caps))
                 Mc = M_tot // C_chunks
-                _tp_st = solve_tile_plan(_eff_emit_node, max(1, Mc), N_tot, K_tot)
+                _tp_st = solve_tile_plan(M5_ULTRA_NODE, max(1, Mc), N_tot, K_tot)
                 _min_mc_tile = max(1, int(_tp_st.tile_m))
                 _min_mc_page = max(1, (_eff_page_bytes + max(1, N_tot * _esz_st_i) - 1) // max(1, N_tot * _esz_st_i))
                 _min_mc_floor = max(_min_mc_tile, _min_mc_page)
@@ -9590,7 +9590,7 @@ def _emit_compiled_metal_from_ir(
                 if _hier_pipe_c >= 2 and (M_tot % (_hier_pipe_c * 2)) == 0:
                     C_chunks = min(_hier_pipe_c, _max_c_caps)
                     Mc = M_tot // C_chunks
-                    _tp_st = solve_tile_plan(_eff_emit_node, max(1, Mc), N_tot, K_tot)
+                    _tp_st = solve_tile_plan(M5_ULTRA_NODE, max(1, Mc), N_tot, K_tot)
                     _min_mc_tile = max(1, int(_tp_st.tile_m))
                     _min_mc_floor = max(_min_mc_tile, _min_mc_page)
                 _is_csn_st = (nd_ar.kind == MG_OP_CROSSING_SUM_NORM)

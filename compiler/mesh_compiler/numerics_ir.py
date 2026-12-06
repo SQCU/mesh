@@ -6595,9 +6595,10 @@ class PassPlanAirLowering:
             has_w2 = (len(nd.inputs) > 3 and nd.inputs[3] is not None)
             emit_qi8 = (len(nd.outputs) >= 3 and nd.outputs[1] is not None and nd.outputs[2] is not None)
             wm = int(nd.crossing_spec[2]) if nd.crossing_spec is not None and len(nd.crossing_spec) >= 3 else -1
+            _max_csn_dim = 7168 if nd.mg_dtype == MG_DTYPE_F32 else 8064
             if (
                 pre_norm
-                and rows > 0 and dim > 0 and dim <= 8192 and (dim % 64) == 0
+                and rows > 0 and dim > 0 and dim <= _max_csn_dim and (dim % 64) == 0
                 and split_phase != 1
                 and nd.mg_dtype in (MG_DTYPE_BF16, MG_DTYPE_F32)
                 and wm in (-1, 2, 5)

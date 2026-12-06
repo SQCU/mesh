@@ -1743,12 +1743,12 @@ class DmaDriverCaps:
         return cls.from_live_mesh0()
 
     def consensus_caps(self) -> DmaDriverCaps:
-        """Rank-invariant driver-class caps for collective-topology passes (crossing count / chunking).
+        """Rank-invariant canonical caps for collective-topology passes (crossing count / chunking).
 
-        Preserves structural driver capabilities while replacing noisy per-node EWMA timing counters
-        with canonical transport-class constants so all ranks build identical collective topologies.
+        Preserves structural driver capabilities while replacing per-node EWMA counters and
+        heterogeneous per-link WR depths with uniform canonical constants so mixed-silicon
+        clusters (e.g. M5 Ultra + M4 Pro) always build identical collective topologies.
         """
-        is_nhi = int(self.lane_wr_depth) >= 128
         return DmaDriverCaps(
             page_bytes=int(self.page_bytes),
             bulk_stride_pages=int(self.bulk_stride_pages),
@@ -1757,11 +1757,11 @@ class DmaDriverCaps:
             gen_slots=int(self.gen_slots),
             desc_flush_entries=int(self.desc_flush_entries),
             max_wrs_per_desc=int(self.max_wrs_per_desc),
-            lane_wr_depth=254 if is_nhi else 64,
+            lane_wr_depth=254,
             max_row_strips=int(self.max_row_strips),
-            hop_alpha_us=2.90 if is_nhi else 4.92,
-            doorbell_alpha_us=0.015 if is_nhi else 1.2,
-            db_gather_alpha_us=2.0 if is_nhi else 8.0,
+            hop_alpha_us=2.90,
+            doorbell_alpha_us=0.015,
+            db_gather_alpha_us=2.0,
         )
 
     def to_dict(self) -> dict[str, Any]:

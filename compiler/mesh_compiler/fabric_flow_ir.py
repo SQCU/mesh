@@ -3034,7 +3034,7 @@ def solve_tp4_hierarchical_plan(
     eff_hop_us = (
         float(hop_latency_us)
         if hop_latency_us is not None
-        else min((float(lk.latency_us) for lk in fabric.links), default=float(eff_caps.hop_alpha_us))
+        else float(eff_caps.hop_alpha_us)
     )
     page_bytes = max(1, int(eff_caps.page_bytes))
     fwht_quantum = max(1, int(eff_node.fwht_quantum))

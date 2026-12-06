@@ -2504,6 +2504,11 @@ static void port_exiting(struct port *port,int64_t code){
 }
 /* a command of the lanes that failed or outlived its bound: the child ends */
 static void lanes_failed(struct port *port,const char *what,int64_t code){
+  if(port->use_nhi){
+    port->nhi_fallback=1u;
+    port->nhi_cap=0u;
+    say("link %u (%s): Direct-NHI %s failed (%s); latching ibv fallback on this port\n",port->index,port->name,what,strerror((int)code));
+  }
   say("link %u (%s): lanes toward node %u not %s: %s; paired again with the port's next child\n",port->index,port->name,
       port->peer,what,strerror((int)code));
   port_exiting(port,code);
@@ -2542,7 +2547,13 @@ static void port_make(struct port *port){
 static void port_connect(struct port *port){
   if(!port->lanes_heard){port->due=0;return;}
   if(now<port->quiet_at){port->due=port->quiet_at;return;}
-  port_move(port,PORT_CONNECTING,now+MESH_PLATFORM_NS,0);
+  uint64_t cbound=MESH_PLATFORM_NS;
+  if(port->use_nhi && wire.length>(1ULL<<30)){
+    const uint64_t gib=wire.length>>30;
+    const uint64_t extra=gib*UINT64_C(500000000);
+    cbound+=extra<UINT64_C(55000000000)?extra:UINT64_C(55000000000);
+  }
+  port_move(port,PORT_CONNECTING,now+cbound,0);
   struct child_message said={.kind=CHILD_CONNECT,.lanes=port->plan,.node=port->peer,.lid=port->heard.lid,
                              .padding=(uint16_t)(port->use_nhi?MESH_HELLO_CAP_DIRECT_NHI:0u),.bandwidth=port->bandwidth};
   memcpy(said.peer,port->lanes,sizeof said.peer);memcpy(said.gid,port->heard.gid,16);
@@ -2607,7 +2618,7 @@ static void open_answered(struct port *port,const struct child_message *heard){
     return;
   }
   port->lid=heard->lid;memcpy(port->gid,heard->gid,16);port->bandwidth=heard->bandwidth;port->budget=heard->lanes;
-  port->nhi_cap=heard->padding;port->use_nhi=0;
+  port->nhi_cap=port->nhi_fallback?0u:heard->padding;port->use_nhi=0;
   port->refusals=0;
   port_move(port,PORT_OPEN,now,0);
 }
