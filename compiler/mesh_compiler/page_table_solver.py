@@ -50,7 +50,7 @@ from .numerics_ir import (
     IRValue,
     MeshIRGraph,
 )
-from .hardware_model import DmaDriverCaps
+from .hardware_model import DmaDriverCaps, TransportProfile, resolve_transport_profile
 from .topology import TopologyGraph
 from .wave_arena_ir import (
     BufferLifetime,
@@ -763,6 +763,40 @@ class PolyhedralCrossStepSchedule:
     total_shared_pages: int
 
 
+def _probe_live_mesh0_bottleneck_bw_gbs() -> float | None:
+    try:
+        from .bridge import probe_live_mesh0_stat
+        stat = probe_live_mesh0_stat()
+    except Exception:
+        return None
+    if not isinstance(stat, dict) or not stat.get("up"):
+        return None
+    m = stat.get("map")
+    pair_bw: dict[tuple[int, int], float] = {}
+    if isinstance(m, dict):
+        for e in (m.get("links") or ()):
+            if not isinstance(e, (list, tuple)) or len(e) < 3:
+                continue
+            bps = float(e[2]) if e[2] is not None else 0.0
+            if bps <= 0.0:
+                continue
+            tr = str(e[3]) if (len(e) >= 4 and e[3] is not None) else "ibv"
+            pair = (min(int(e[0]), int(e[1])), max(int(e[0]), int(e[1])))
+            pair_bw[pair] = pair_bw.get(pair, 0.0) + float(resolve_transport_profile(bps, tr).rate_gbs)
+    if pair_bw:
+        return min(pair_bw.values())
+    peers = stat.get("peers") or ()
+    peer_rates: list[float] = []
+    for pr in peers:
+        if not isinstance(pr, dict):
+            continue
+        bw = pr.get("bandwidth")
+        if bw is not None and float(bw) > 0.0:
+            tr = str(pr.get("transport") or "ibv")
+            peer_rates.append(float(resolve_transport_profile(float(bw), tr).rate_gbs))
+    return min(peer_rates) if peer_rates else None
+
+
 def plan_polyhedral_cross_step_schedule(
     verify_plan: UnifiedPageTablePlan,
     draft_plan: UnifiedPageTablePlan,
@@ -772,18 +806,23 @@ def plan_polyhedral_cross_step_schedule(
     layer_compute_ms: float | None = None,
     ring_transfers: tuple[RingWeightTransfer, ...] = (),
     dma_caps: DmaDriverCaps | None = None,
+    transport_profile: TransportProfile | None = None,
 ) -> PolyhedralCrossStepSchedule:
     """Compute exact disjoint page-table partitions for concurrent verify(t) || draft_ctx(t-1)/draft_blk(t)
     and exact max-flow bandwidth-derived affine prefetch lead distances for ring-pingponged weights."""
     eff_caps = (
         dma_caps
         if dma_caps is not None
-        else (getattr(fabric, "dma_caps", None) if fabric is not None else None)
-        or DmaDriverCaps.from_live_mesh0()
+        else (
+            DmaDriverCaps.from_transport_profile(transport_profile)
+            if transport_profile is not None
+            else (getattr(fabric, "dma_caps", None) if fabric is not None else None)
+            or DmaDriverCaps.from_live_mesh0()
+        )
     )
     v_pages, d_pages = int(verify_plan.total_pages), int(draft_plan.total_pages)
     lead_map: dict[str, int] = {}
-    fallback_bw = 4.74
+    fallback_bw: float | None = None
     if fabric is not None and getattr(fabric, "links", None):
         link_bws = [float(lk.effective_bw_gbs()) for lk in fabric.links if float(lk.effective_bw_gbs()) > 0.0]
         if link_bws:
@@ -792,6 +831,9 @@ def plan_polyhedral_cross_step_schedule(
         link_bws = [float(lk.rate_gbs) for lk in topology.links if float(lk.rate_gbs) > 0.0]
         if link_bws:
             fallback_bw = min(link_bws)
+    elif transport_profile is not None and float(transport_profile.rate_gbs) > 0.0:
+        fallback_bw = float(transport_profile.rate_gbs)
+    live_bw_probed = False
     pos_comp_us = [float(rt.hidden_compute_us) for rt in ring_transfers if float(rt.hidden_compute_us) > 0.0]
     default_layer_ms = (
         (sum(pos_comp_us) / float(len(pos_comp_us))) / 1000.0
@@ -799,7 +841,7 @@ def plan_polyhedral_cross_step_schedule(
         else max(0.05, float(eff_caps.hop_alpha_us) * 0.02)
     )
     for rt in ring_transfers:
-        bw_gbs = max(0.1, float(rt.link_rate_gbs)) if float(rt.link_rate_gbs) > 0.0 else fallback_bw
+        bw_gbs: float | None = max(0.1, float(rt.link_rate_gbs)) if float(rt.link_rate_gbs) > 0.0 else None
         if fabric is not None:
             paths = fabric.max_flow_paths((int(rt.donor_rank),), (int(rt.dst_rank),))
             if paths:
@@ -808,6 +850,18 @@ def plan_polyhedral_cross_step_schedule(
             topo_bw = _topology_pair_bw_gbs(topology, rt.donor_rank, rt.dst_rank)
             if topo_bw > 0.0:
                 bw_gbs = max(0.1, topo_bw)
+        if bw_gbs is None:
+            if fallback_bw is None and not live_bw_probed:
+                fallback_bw = _probe_live_mesh0_bottleneck_bw_gbs()
+                live_bw_probed = True
+            if fallback_bw is not None and fallback_bw > 0.0:
+                bw_gbs = max(0.1, fallback_bw)
+            else:
+                raise ValueError(
+                    f"Cannot resolve link bandwidth for ring transfer {rt.weight_name!r}; "
+                    "pass fabric, topology, transport_profile, positive RingWeightTransfer.link_rate_gbs, "
+                    "or run on a live /mesh0 fabric"
+                )
         xfer_ms = _dma_xfer_us(int(rt.nbytes), bw_gbs, eff_caps) / 1000.0
         eff_layer_ms = (
             float(layer_compute_ms)

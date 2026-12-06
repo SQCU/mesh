@@ -251,39 +251,49 @@ static inline void mesh_bmp_clear_mask(struct hdr *m,const struct mesh_bmp_desc 
   if((prev0&~mask)==0)mesh_bmp_clear_empty(m,d,w0);
 }
 
-static inline uint32_t mesh_rot_ctz(uint64_t v,uint32_t start){
-  const uint32_t s=start&63u;
-  const uint64_t r=s?((v>>s)|(v<<(64u-s))):v;
-  return ((uint32_t)__builtin_ctzll(r)+s)&63u;
+static inline uint32_t mesh_bmp_scan_w1(_Atomic uint64_t *l0,_Atomic uint64_t *l1,uint32_t w1,uint64_t mask1,uint32_t n0,uint64_t *word_out){
+  uint64_t v1=atomic_load_explicit(&l1[w1],memory_order_relaxed)&mask1;
+  while(v1){
+    const uint32_t b1=(uint32_t)__builtin_ctzll(v1);
+    v1&=v1-1u;
+    const uint32_t w0=(w1<<6)+b1;
+    if(w0>=n0)break;
+    const uint64_t v0=atomic_load_explicit(&l0[w0],memory_order_relaxed);
+    if(v0){*word_out=v0;return w0;}
+  }
+  return MESH_ABSENT;
+}
+
+static inline uint32_t mesh_bmp_scan_w2(_Atomic uint64_t *l0,_Atomic uint64_t *l1,_Atomic uint64_t *l2,
+                                        uint32_t w2,uint64_t mask2,uint32_t n1,uint32_t n0,uint64_t *word_out){
+  uint64_t v2=atomic_load_explicit(&l2[w2],memory_order_relaxed)&mask2;
+  while(v2){
+    const uint32_t b2=(uint32_t)__builtin_ctzll(v2);
+    v2&=v2-1u;
+    const uint32_t w1=(w2<<6)+b2;
+    if(w1>=n1)break;
+    const uint32_t w0=mesh_bmp_scan_w1(l0,l1,w1,~UINT64_C(0),n0,word_out);
+    if(w0!=MESH_ABSENT)return w0;
+  }
+  return MESH_ABSENT;
 }
 
 static inline uint32_t mesh_bmp_find_word(struct hdr *m,const struct mesh_bmp_desc *d,uint32_t start_w0,uint64_t *word_out){
   _Atomic uint64_t *l0=mesh_bmp_l0(m,d),*l1=mesh_bmp_l1(m,d),*l2=mesh_bmp_l2(m,d);
-  const uint32_t n0=d->l0_words,n2=d->l2_words;
-  if(!n0 || !n2)return MESH_ABSENT;
+  const uint32_t n0=d->l0_words,n1=d->l1_words,n2=d->l2_words;
+  if(!n0 || !n1 || !n2)return MESH_ABSENT;
   const uint32_t hint=start_w0%n0;
   const uint64_t vh=atomic_load_explicit(&l0[hint],memory_order_relaxed);
   if(vh){*word_out=vh;return hint;}
-  const uint32_t s2=(hint>>12)%n2,s1=(hint>>6)&63u,s0=hint&63u;
-  for(uint32_t i=0;i<n2;i++){
-    const uint32_t w2=(s2+i)%n2;
-    uint64_t v2=atomic_load_explicit(&l2[w2],memory_order_relaxed);
-    while(v2){
-      const uint32_t b2=mesh_rot_ctz(v2,i==0?s1:0u);
-      v2&=~(UINT64_C(1)<<b2);
-      const uint32_t w1=(w2<<6)+b2;
-      if(w1>=d->l1_words)continue;
-      uint64_t v1=atomic_load_explicit(&l1[w1],memory_order_relaxed);
-      while(v1){
-        const uint32_t b1=mesh_rot_ctz(v1,(i==0 && b2==s1)?s0:0u);
-        v1&=~(UINT64_C(1)<<b1);
-        const uint32_t w0=(w1<<6)+b1;
-        if(w0>=n0)continue;
-        const uint64_t v0=atomic_load_explicit(&l0[w0],memory_order_relaxed);
-        if(v0){*word_out=v0;return w0;}
-      }
-    }
+  const uint32_t s2=hint>>12,s1=(hint>>6)&63u,s0=hint&63u,sw1=hint>>6;
+  uint32_t r;
+  if(s0<63u && (r=mesh_bmp_scan_w1(l0,l1,sw1,~UINT64_C(0)<<(s0+1u),n0,word_out))!=MESH_ABSENT)return r;
+  if(s1<63u && (r=mesh_bmp_scan_w2(l0,l1,l2,s2,~UINT64_C(0)<<(s1+1u),n1,n0,word_out))!=MESH_ABSENT)return r;
+  for(uint32_t i=1u;i<n2;i++){
+    if((r=mesh_bmp_scan_w2(l0,l1,l2,(s2+i)%n2,~UINT64_C(0),n1,n0,word_out))!=MESH_ABSENT)return r;
   }
+  if(s1>0u && (r=mesh_bmp_scan_w2(l0,l1,l2,s2,(UINT64_C(1)<<s1)-1u,n1,n0,word_out))!=MESH_ABSENT)return r;
+  if(s0>0u && (r=mesh_bmp_scan_w1(l0,l1,sw1,(UINT64_C(1)<<s0)-1u,n0,word_out))!=MESH_ABSENT)return r;
   return MESH_ABSENT;
 }
 
@@ -414,61 +424,100 @@ static inline uint32_t mesh_page_alloc(struct hdr *m,uint32_t seed){
   return mesh_page_alloc_batch(m,&p,1,seed)?p:MESH_PAGE_NONE;
 }
 
-/* Lock-free O(1) SWAR run allocator inside one l0 word (k = 1, 3, or 8; k <= 64).
+static inline uint32_t mesh_page_try_claim_run(struct hdr *m,const struct mesh_bmp_desc *d,
+                                               _Atomic uint64_t *l0,_Atomic uint32_t *refs,
+                                               uint32_t pages,uint32_t w0,uint64_t v0,uint32_t k){
+  uint64_t cand=0;
+  if(k==8u){
+    uint64_t r8=v0&(v0>>1);r8&=r8>>2;r8&=r8>>4;
+    const uint64_t aligned=r8&UINT64_C(0x0101010101010101);
+    cand=aligned?aligned:r8;
+  }else if(k==2u){
+    const uint64_t r2=v0&(v0>>1);
+    const uint64_t aligned=r2&UINT64_C(0x5555555555555555);
+    cand=aligned?aligned:r2;
+  }else if(k==3u){
+    cand=v0&(v0>>1)&(v0>>2);
+  }else{
+    const uint64_t kmask=mesh_bmp_tail_mask(k);
+    for(uint32_t b=0;b+k<=64u;b++)if(((v0>>b)&kmask)==kmask){cand=UINT64_C(1)<<b;break;}
+  }
+  if(!cand)return MESH_PAGE_NONE;
+  const uint32_t bit=(uint32_t)__builtin_ctzll(cand);
+  const uint32_t base=(w0<<6)+bit;
+  if(base+k>pages)return MESH_PAGE_NONE;
+  const uint64_t mask=mesh_bmp_tail_mask(k)<<bit;
+  const uint64_t prev=atomic_fetch_and_explicit(&l0[w0],~mask,memory_order_acq_rel);
+  if((prev&~mask)==0)mesh_bmp_clear_empty(m,d,w0);
+  const uint64_t got=prev&mask;
+  if(got!=mask){
+    uint64_t restore=got;
+    while(restore){
+      const uint32_t rb=(uint32_t)__builtin_ctzll(restore);
+      restore&=restore-1u;
+      mesh_bmp_set(m,d,(w0<<6)+rb);
+    }
+    return MESH_PAGE_NONE;
+  }
+  uint32_t r=0;
+  for(;r<k;r++){
+    uint32_t zero=0;
+    if(!atomic_compare_exchange_strong_explicit(&refs[base+r],&zero,1u,memory_order_acq_rel,memory_order_relaxed))break;
+  }
+  if(r==k)return base;
+  for(uint32_t u=0;u<r;u++){
+    atomic_store_explicit(&refs[base+u],0u,memory_order_release);
+    mesh_bmp_set(m,d,base+u);
+  }
+  for(uint32_t u=r+1u;u<k;u++)mesh_bmp_set(m,d,base+u);
+  return MESH_PAGE_NONE;
+}
+
+/* Lock-free O(1) SWAR run allocator inside one l0 word (k = 1, 2, 3, or 8; k <= 64).
    Returns base page with u[base..base+k-1] = 1 (not marked MESH_REF_CONTIG). */
 static inline uint32_t mesh_page_alloc_run(struct hdr *m,uint32_t k,uint32_t seed){
   if(k<=1u)return mesh_page_alloc(m,seed);
   if(k>64u)return MESH_PAGE_NONE;
   const struct mesh_bmp_desc *d=&mesh_bitmaps_of(m)->pages;
+  const uint32_t n0=d->l0_words;
+  if(!n0)return MESH_PAGE_NONE;
   _Atomic uint64_t *l0=mesh_bmp_l0(m,d);
   _Atomic uint32_t *refs=mesh_refs(m);
   const uint32_t pages=d->items;
-  uint32_t cur=seed;
-  for(uint32_t tries=0;tries<128;tries++){
+  const uint32_t start=seed%n0;
+  uint32_t cur=start,scanned=0u;
+  const uint32_t local_cap=n0<128u?n0:128u;
+  for(uint32_t tries=0;tries<local_cap && scanned<n0;tries++){
+    uint64_t v0=0;
+    const uint32_t w0=mesh_bmp_find_word(m,d,cur,&v0);
+    if(w0==MESH_ABSENT)return MESH_PAGE_NONE;
+    const uint32_t dist=(w0>=cur)?(w0-cur):(n0-cur+w0);
+    if(scanned+dist>=n0)return MESH_PAGE_NONE;
+    scanned+=dist+1u;
+    cur=(w0+1u)%n0;
+    const uint32_t base=mesh_page_try_claim_run(m,d,l0,refs,pages,w0,v0,k);
+    if(base!=MESH_PAGE_NONE)return base;
+  }
+  if(scanned>=n0)return MESH_PAGE_NONE;
+  const uint32_t stride=n0>=64u?(n0/64u):1u;
+  for(uint32_t s=1u;s<64u;s++){
+    uint64_t v0=0;
+    const uint32_t probe=(start+s*stride)%n0;
+    const uint32_t w0=mesh_bmp_find_word(m,d,probe,&v0);
+    if(w0==MESH_ABSENT)return MESH_PAGE_NONE;
+    const uint32_t base=mesh_page_try_claim_run(m,d,l0,refs,pages,w0,v0,k);
+    if(base!=MESH_PAGE_NONE)return base;
+  }
+  while(scanned<n0){
     uint64_t v0=0;
     const uint32_t w0=mesh_bmp_find_word(m,d,cur,&v0);
     if(w0==MESH_ABSENT)break;
-    cur=w0+1u;
-    uint64_t cand=0;
-    if(k==8u){
-      cand=v0&(v0>>1);cand&=cand>>2;cand&=cand>>4;
-      cand&=UINT64_C(0x0101010101010101);
-    }else if(k==2u){
-      cand=v0&(v0>>1)&UINT64_C(0x5555555555555555);
-    }else if(k==3u){
-      cand=v0&(v0>>1)&(v0>>2)&UINT64_C(0x3FFFFFFFFFFFFFFF);
-    }else{
-      const uint64_t kmask=mesh_bmp_tail_mask(k);
-      for(uint32_t b=0;b+k<=64u;b++)if(((v0>>b)&kmask)==kmask){cand=UINT64_C(1)<<b;break;}
-    }
-    if(!cand)continue;
-    const uint32_t bit=(uint32_t)__builtin_ctzll(cand);
-    const uint32_t base=(w0<<6)+bit;
-    if(base+k>pages)continue;
-    const uint64_t mask=mesh_bmp_tail_mask(k)<<bit;
-    const uint64_t prev=atomic_fetch_and_explicit(&l0[w0],~mask,memory_order_acq_rel);
-    if((prev&~mask)==0)mesh_bmp_clear_empty(m,d,w0);
-    const uint64_t got=prev&mask;
-    if(got!=mask){
-      uint64_t restore=got;
-      while(restore){
-        const uint32_t rb=(uint32_t)__builtin_ctzll(restore);
-        restore&=restore-1u;
-        mesh_bmp_set(m,d,(w0<<6)+rb);
-      }
-      continue;
-    }
-    uint32_t r=0;
-    for(;r<k;r++){
-      uint32_t zero=0;
-      if(!atomic_compare_exchange_strong_explicit(&refs[base+r],&zero,1u,memory_order_acq_rel,memory_order_relaxed))break;
-    }
-    if(r==k)return base;
-    for(uint32_t u=0;u<r;u++){
-      atomic_store_explicit(&refs[base+u],0u,memory_order_release);
-      mesh_bmp_set(m,d,base+u);
-    }
-    for(uint32_t u=r+1u;u<k;u++)mesh_bmp_set(m,d,base+u);
+    const uint32_t dist=(w0>=cur)?(w0-cur):(n0-cur+w0);
+    if(scanned+dist>=n0)break;
+    scanned+=dist+1u;
+    cur=(w0+1u)%n0;
+    const uint32_t base=mesh_page_try_claim_run(m,d,l0,refs,pages,w0,v0,k);
+    if(base!=MESH_PAGE_NONE)return base;
   }
   return MESH_PAGE_NONE;
 }

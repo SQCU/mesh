@@ -87,7 +87,6 @@ from .fabric_flow_ir import (
     InterconnectLink,
     LinearTypestateError,
     MemorySpace,
-    ORTHO_INVARIANT_ENDPOINTS,
     OrthoTransformKind,
     PCIE5_X16_P2P_LINK,
     Placement,
@@ -119,7 +118,6 @@ from .fabric_flow_ir import (
     ir_pack,
     ir_row_op,
     ir_source,
-    pass_cancel_ortho_basis_transfers,
     pass_decompose_hierarchical_collective,
     pass_schedule_concurrent_tile_transfers,
     pass_schedule_fabric_tile_transfers,
@@ -139,8 +137,6 @@ from .fabric_flow_ir import (
     _C2_SCAN_MONOIDS,
     _HAD64_HOMOMORPHIC_MONOIDS,
     _adjoint_index_map,
-    _edge_is_had64_homomorphic,
-    _resolve_ortho_basis,
     _select_edge_codec,
 )
 

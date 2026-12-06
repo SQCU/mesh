@@ -26,9 +26,107 @@ from .hardware_model import (
     DmaDriverCaps,
     HwOperand,
     NodeArch,
+    TransportProfile,
     derive_cut_comm_cost,
     get_node_arch,
+    resolve_node_arch_from_model,
+    resolve_transport_profile,
 )
+
+
+def _probe_live_mesh0_wire(
+    stat: Mapping[str, Any] | None = None,
+) -> tuple[float | None, DmaDriverCaps | None]:
+    raw_stat = stat
+    if raw_stat is None:
+        try:
+            from .bridge import probe_live_mesh0_stat
+            raw_stat = probe_live_mesh0_stat()
+        except Exception:
+            raw_stat = None
+    if not isinstance(raw_stat, Mapping) or not raw_stat.get("up"):
+        return None, None
+    caps = DmaDriverCaps.from_mesh_stat(raw_stat)
+    m = raw_stat.get("map")
+    pair_bw: dict[tuple[int, int], float] = {}
+    if isinstance(m, Mapping):
+        for e in (m.get("links") or ()):
+            if not isinstance(e, Sequence) or isinstance(e, (str, bytes)) or len(e) < 3:
+                continue
+            bps = float(e[2]) if e[2] is not None else 0.0
+            if bps <= 0.0:
+                continue
+            tr = str(e[3]) if (len(e) >= 4 and e[3] is not None) else "ibv"
+            pair = (min(int(e[0]), int(e[1])), max(int(e[0]), int(e[1])))
+            pair_bw[pair] = pair_bw.get(pair, 0.0) + float(resolve_transport_profile(bps, tr).rate_gbs)
+    if pair_bw:
+        return min(pair_bw.values()), caps
+    peers = raw_stat.get("peers") or ()
+    peer_dicts = [p for p in peers if isinstance(p, Mapping)]
+    paired = [p for p in peer_dicts if p.get("phase") in (None, "PAIRED")]
+    active = paired if paired else peer_dicts
+    rates: list[float] = []
+    for pr in active:
+        bw = pr.get("bandwidth")
+        if bw is not None and float(bw) > 0.0:
+            rates.append(float(resolve_transport_profile(float(bw), str(pr.get("transport") or "ibv")).rate_gbs))
+    return (min(rates) if rates else None), caps
+
+
+def _resolve_live_node_arch(stat: Mapping[str, Any] | None = None) -> NodeArch | None:
+    if isinstance(stat, Mapping) and stat.get("up"):
+        local_nid = stat.get("node")
+        nodes = stat.get("nodes") or ()
+        ordered = sorted(
+            (nd for nd in nodes if isinstance(nd, Mapping)),
+            key=lambda nd: 0 if (local_nid is not None and nd.get("node") == local_nid) else 1,
+        )
+        for nd in ordered:
+            model_str = str(nd.get("model") or "").strip()
+            if model_str:
+                try:
+                    return resolve_node_arch_from_model(model_str)
+                except KeyError:
+                    continue
+    try:
+        import subprocess
+        proc = subprocess.run(["sysctl", "-n", "hw.model"], capture_output=True, text=True, timeout=0.5)
+        if proc.returncode == 0 and proc.stdout.strip():
+            return resolve_node_arch_from_model(proc.stdout.strip())
+    except Exception:
+        pass
+    return None
+
+
+def _extract_fabric_bw_gbs(fabric: Any) -> float | None:
+    links = getattr(fabric, "links", None)
+    if not links:
+        return None
+    inter = [lk for lk in links if not getattr(lk, "is_intra_node", False)]
+    active = inter if inter else list(links)
+    pair_bw: dict[tuple[int, ...], float] = {}
+    for lk in active:
+        bw_fn = getattr(lk, "effective_bw_gbs", None)
+        bw = (
+            float(bw_fn())
+            if callable(bw_fn)
+            else float(getattr(lk, "rate_gbs", getattr(lk, "bandwidth_gbs", 0.0)))
+        )
+        if bw <= 0.0:
+            continue
+        if not getattr(lk, "full_duplex", True):
+            bw *= 0.5
+        if inter:
+            key: tuple[int, ...] = (int(getattr(lk, "src_node", getattr(lk, "src", 0))), int(getattr(lk, "dst_node", getattr(lk, "dst", 0))))
+        else:
+            key = (
+                int(getattr(lk, "src_node", 0)),
+                int(getattr(lk, "src_device", 0)),
+                int(getattr(lk, "dst_node", 0)),
+                int(getattr(lk, "dst_device", 0)),
+            )
+        pair_bw[key] = pair_bw.get(key, 0.0) + bw
+    return min(pair_bw.values()) if pair_bw else None
 
 
 @dataclass(frozen=True)
@@ -39,7 +137,7 @@ class HardwareProfile:
     nvfp4_tflops: float
     sdpa_tflops: float
     crossing_base_us: float
-    wire_bw_gbs: float
+    wire_bw_gbs: float | None = None
     weight_bw_eff: float = 0.65
     kv_bw_eff: float = 0.70
     node_arch: NodeArch | None = None
@@ -51,16 +149,48 @@ class HardwareProfile:
         target: str | NodeArch,
         *,
         crossing_base_us: float | None = None,
-        wire_bw_gbs: float = 4.74,
+        wire_bw_gbs: float | None = None,
         dma_caps: Any = None,
+        transport_profile: TransportProfile | None = None,
+        cluster: ClusterGraph | None = None,
+        topology: Any = None,
+        fabric: Any = None,
     ) -> HardwareProfile:
         node = get_node_arch(target)
-        eff_caps = dma_caps if dma_caps is not None else DmaDriverCaps.from_live_mesh0()
-        eff_base_us = (
-            float(crossing_base_us)
-            if crossing_base_us is not None
-            else float(eff_caps.hop_alpha_us) + float(eff_caps.doorbell_alpha_us)
+        live_bw: float | None = None
+        live_caps: DmaDriverCaps | None = None
+        if wire_bw_gbs is None and transport_profile is None and cluster is None and topology is None and fabric is None:
+            live_bw, live_caps = _probe_live_mesh0_wire()
+        eff_caps = (
+            dma_caps
+            if dma_caps is not None
+            else (
+                DmaDriverCaps.from_transport_profile(transport_profile)
+                if transport_profile is not None
+                else (
+                    getattr(fabric, "dma_caps", None)
+                    if (fabric is not None and getattr(fabric, "dma_caps", None) is not None)
+                    else (live_caps if live_caps is not None else DmaDriverCaps.from_live_mesh0())
+                )
+            )
         )
+        eff_wire_bw: float | None = float(wire_bw_gbs) if wire_bw_gbs is not None else None
+        if eff_wire_bw is None and transport_profile is not None and float(transport_profile.rate_gbs) > 0.0:
+            eff_wire_bw = float(transport_profile.rate_gbs)
+        if eff_wire_bw is None and cluster is not None and cluster.topology.links:
+            eff_wire_bw = float(cluster.topology.bottleneck_rate_gbs(cluster.node_ids))
+        if eff_wire_bw is None and topology is not None and getattr(topology, "links", None):
+            eff_wire_bw = float(topology.bottleneck_rate_gbs())
+        if eff_wire_bw is None and fabric is not None:
+            eff_wire_bw = _extract_fabric_bw_gbs(fabric)
+        if eff_wire_bw is None and live_bw is not None:
+            eff_wire_bw = live_bw
+        if crossing_base_us is not None:
+            eff_base_us = float(crossing_base_us)
+        elif transport_profile is not None:
+            eff_base_us = float(transport_profile.eff_hop_alpha_us) + float(transport_profile.doorbell_alpha_us)
+        else:
+            eff_base_us = float(eff_caps.hop_alpha_us) + float(eff_caps.doorbell_alpha_us)
         bf16_tf = node.mma_tflops(HwOperand.BF16) or node.alu_f32_tflops
         fp4_tf = node.mma_tflops(HwOperand.FP4) or (0.35 * bf16_tf)
         sdpa_tf = 0.25 * bf16_tf
@@ -71,7 +201,7 @@ class HardwareProfile:
             nvfp4_tflops=round(fp4_tf, 2),
             sdpa_tflops=round(sdpa_tf, 2),
             crossing_base_us=eff_base_us,
-            wire_bw_gbs=wire_bw_gbs,
+            wire_bw_gbs=eff_wire_bw,
             weight_bw_eff=node.mem_bw_efficiency * 0.78,
             kv_bw_eff=node.mem_bw_efficiency * 0.82,
             node_arch=node,
@@ -79,20 +209,136 @@ class HardwareProfile:
         )
 
     @classmethod
-    def m6_mini(cls, *, dma_caps: Any = None) -> HardwareProfile:
-        return cls.from_node_arch("m6", wire_bw_gbs=4.74, dma_caps=dma_caps)
+    def live(
+        cls,
+        *,
+        node_arch: str | NodeArch | None = None,
+        crossing_base_us: float | None = None,
+        wire_bw_gbs: float | None = None,
+        dma_caps: Any = None,
+        transport_profile: TransportProfile | None = None,
+        cluster: ClusterGraph | None = None,
+        topology: Any = None,
+        fabric: Any = None,
+    ) -> HardwareProfile:
+        try:
+            from .bridge import probe_live_mesh0_stat
+            stat = probe_live_mesh0_stat()
+        except Exception:
+            stat = None
+        target: NodeArch | None = None
+        if node_arch is not None:
+            target = get_node_arch(node_arch)
+        elif cluster is not None and cluster.nodes:
+            target = cluster.nodes[0][1]
+        elif fabric is not None and getattr(fabric, "node_arches", None):
+            target = next(iter(fabric.node_arches.values()), None)
+        if target is None:
+            target = _resolve_live_node_arch(stat)
+        if target is None:
+            raise ValueError(
+                "HardwareProfile.live() could not resolve NodeArch from /mesh0, hw.model, cluster, or fabric; "
+                "pass node_arch or cluster explicitly"
+            )
+        live_bw, live_caps = _probe_live_mesh0_wire(stat)
+        eff_wire_bw = wire_bw_gbs
+        if eff_wire_bw is None and transport_profile is None and cluster is None and topology is None and fabric is None:
+            eff_wire_bw = live_bw
+        eff_caps = dma_caps if dma_caps is not None else live_caps
+        return cls.from_node_arch(
+            target,
+            crossing_base_us=crossing_base_us,
+            wire_bw_gbs=eff_wire_bw,
+            dma_caps=eff_caps,
+            transport_profile=transport_profile,
+            cluster=cluster,
+            topology=topology,
+            fabric=fabric,
+        )
 
     @classmethod
-    def m5_ultra(cls, *, dma_caps: Any = None) -> HardwareProfile:
-        return cls.from_node_arch("m5_ultra", wire_bw_gbs=16.0, dma_caps=dma_caps)
+    def m6_mini(
+        cls,
+        *,
+        wire_bw_gbs: float | None = None,
+        dma_caps: Any = None,
+        transport_profile: TransportProfile | None = None,
+        cluster: ClusterGraph | None = None,
+        topology: Any = None,
+        fabric: Any = None,
+    ) -> HardwareProfile:
+        return cls.from_node_arch(
+            "apple_m6",
+            wire_bw_gbs=wire_bw_gbs,
+            dma_caps=dma_caps,
+            transport_profile=transport_profile,
+            cluster=cluster,
+            topology=topology,
+            fabric=fabric,
+        )
 
     @classmethod
-    def m5_max(cls, *, dma_caps: Any = None) -> HardwareProfile:
-        return cls.from_node_arch("m5_max", wire_bw_gbs=9.48, dma_caps=dma_caps)
+    def m5_ultra(
+        cls,
+        *,
+        wire_bw_gbs: float | None = None,
+        dma_caps: Any = None,
+        transport_profile: TransportProfile | None = None,
+        cluster: ClusterGraph | None = None,
+        topology: Any = None,
+        fabric: Any = None,
+    ) -> HardwareProfile:
+        return cls.from_node_arch(
+            "m5_ultra",
+            wire_bw_gbs=wire_bw_gbs,
+            dma_caps=dma_caps,
+            transport_profile=transport_profile,
+            cluster=cluster,
+            topology=topology,
+            fabric=fabric,
+        )
 
     @classmethod
-    def m4_pro(cls, *, dma_caps: Any = None) -> HardwareProfile:
-        return cls.from_node_arch("m4_pro", wire_bw_gbs=9.48, dma_caps=dma_caps)
+    def m5_max(
+        cls,
+        *,
+        wire_bw_gbs: float | None = None,
+        dma_caps: Any = None,
+        transport_profile: TransportProfile | None = None,
+        cluster: ClusterGraph | None = None,
+        topology: Any = None,
+        fabric: Any = None,
+    ) -> HardwareProfile:
+        return cls.from_node_arch(
+            "m5_max",
+            wire_bw_gbs=wire_bw_gbs,
+            dma_caps=dma_caps,
+            transport_profile=transport_profile,
+            cluster=cluster,
+            topology=topology,
+            fabric=fabric,
+        )
+
+    @classmethod
+    def m4_pro(
+        cls,
+        *,
+        wire_bw_gbs: float | None = None,
+        dma_caps: Any = None,
+        transport_profile: TransportProfile | None = None,
+        cluster: ClusterGraph | None = None,
+        topology: Any = None,
+        fabric: Any = None,
+    ) -> HardwareProfile:
+        return cls.from_node_arch(
+            "m4_pro",
+            wire_bw_gbs=wire_bw_gbs,
+            dma_caps=dma_caps,
+            transport_profile=transport_profile,
+            cluster=cluster,
+            topology=topology,
+            fabric=fabric,
+        )
 
 
 def __getattr__(name: str) -> Any:
@@ -158,10 +404,19 @@ class BucketPushPlan:
 def _resolve_hw_node_arch(hw: HardwareProfile) -> NodeArch:
     if hw.node_arch is not None:
         return hw.node_arch
-    try:
-        return get_node_arch(hw.name)
-    except KeyError:
-        return get_node_arch("m5_ultra")
+    return get_node_arch(hw.name)
+
+
+def _require_wire_bw_gbs(hw: HardwareProfile) -> float:
+    bw = hw.wire_bw_gbs
+    if bw is None:
+        bw, _ = _probe_live_mesh0_wire()
+    if bw is None or float(bw) <= 0.0:
+        raise ValueError(
+            f"HardwareProfile({hw.name!r}) has no wire_bw_gbs; pass wire_bw_gbs, "
+            "transport_profile, cluster, topology, or fabric, or run on a live /mesh0 fabric"
+        )
+    return float(bw)
 
 
 def _crossing_us(M: int, d_model: int, world_size: int, hw: HardwareProfile) -> float:
@@ -169,7 +424,8 @@ def _crossing_us(M: int, d_model: int, world_size: int, hw: HardwareProfile) -> 
         return 0.0
     raw_bytes = M * d_model * 2
     node = _resolve_hw_node_arch(hw)
-    link_gbps = max(hw.wire_bw_gbs, 1e-6) * 8.0
+    wire_bw = _require_wire_bw_gbs(hw)
+    link_gbps = max(wire_bw, 1e-6) * 8.0
     if (d_model % max(1, int(node.fwht_quantum))) == 0:
         policy = CodecPolicy(mode="sync", max_kl=0.01, require_in_switch_reduce=True)
         decision = select_codec_route(raw_bytes, link_gbps, policy, node=node)
@@ -180,14 +436,14 @@ def _crossing_us(M: int, d_model: int, world_size: int, hw: HardwareProfile) -> 
         transfer_us = (
             decision.predicted_us
             if link_gbps >= 1.0
-            else (wire_bytes / (max(hw.wire_bw_gbs, 1e-6) * 1e3))
+            else (wire_bytes / (max(wire_bw, 1e-6) * 1e3))
         )
     else:
         bf16_struct = CODEC_DEFINITIONS["bf16"].codec_structure()
         wire_bytes = bf16_struct.header_bytes_fixed + (
             M * d_model * (bf16_struct.bpe_payload / 8.0)
         )
-        transfer_us = wire_bytes / (max(hw.wire_bw_gbs, 1e-6) * 1e3)
+        transfer_us = wire_bytes / (max(wire_bw, 1e-6) * 1e3)
     eff_hop_us = (
         float(hw.hop_alpha_us)
         if hw.hop_alpha_us is not None
@@ -253,7 +509,7 @@ def solve_layer_push_mode(
 ) -> LayerPushDecision:
     if world_size <= 1:
         return LayerPushDecision(spec.layer_idx, True, 0.0, 0.0, 0.0)
-    hw = hw or HardwareProfile.m5_ultra()
+    hw = hw or HardwareProfile.live()
     splits = list(tp_splits) if tp_splits is not None else [1.0] * world_size
     max_share = max(splits) / sum(splits)
 
@@ -328,6 +584,7 @@ def solve_layer_push_mode_graph(
                 cluster.node_arch(u),
                 crossing_base_us=crossing_base_us,
                 dma_caps=eff_caps,
+                cluster=cluster,
             ),
             1.0,
             1.0,
@@ -343,6 +600,7 @@ def solve_layer_push_mode_graph(
                 cluster.node_arch(u),
                 crossing_base_us=crossing_base_us,
                 dma_caps=eff_caps,
+                cluster=cluster,
             ),
             norm_shares[u],
             norm_shares[u] if kv_shardable else 1.0,
@@ -453,16 +711,31 @@ def solve_bucket_push_plan_via_graph_solver(
     from .codec_registry import NoFeasiblePlanError
     from .graph_solver import solve_ir_graph
     from .placement_ir import DeviceMesh
+    from .topology import DirectedLink, TopologyGraph
     from .vram_capacity import WorkloadRegime
 
-    hw = hw or HardwareProfile.m5_ultra()
+    hw = hw or HardwareProfile.live(topology=topology)
+    node_arch = _resolve_hw_node_arch(hw)
+    eff_topo = topology
+    if eff_topo is None:
+        ranks = tuple(range(world_size))
+        if world_size > 1:
+            link_bw = _require_wire_bw_gbs(hw)
+            peers = {(u, (u + d) % world_size) for u in ranks for d in (-1, 1)}
+            links = [
+                DirectedLink(u, v, 1, link_bw, hw.crossing_base_us)
+                for u, v in sorted(peers)
+                if u != v
+            ]
+        else:
+            links = []
+        eff_topo = TopologyGraph(ranks, links)
 
-    mesh = DeviceMesh.m5_ultra_cluster(
-        world_size,
-        topology=topology,
-        shares=tp_splits,
+    mesh = DeviceMesh.from_topology(
+        eff_topo,
         hardware_profile=hw,
-        link_gbs=hw.wire_bw_gbs,
+        vram_bytes_per_rank=int(node_arch.total_dram_bytes),
+        shares=tp_splits,
     )
     if mesh.world_size != world_size:
         raise ValueError("world_size differs from the supplied topology")

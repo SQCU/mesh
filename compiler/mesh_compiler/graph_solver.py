@@ -51,10 +51,11 @@ from .hardware_model import (
     CrossingSpec,
     CrossingTransportPlan,
     DmaDriverCaps,
-    M5_ULTRA_NODE,
     NodeArch,
     TilePlan,
+    TransportProfile,
     extract_link_summary_from_cluster,
+    resolve_transport_profile,
     solve_graph_transport_plan,
     solve_tile_plan,
     verify_crossing_plan,
@@ -420,7 +421,11 @@ def _sizes(n, choice, mesh, regime, quality, gathered_batch, resident_ep_axes):
     if n.op_kind == Op.ATTENTION_BLOCK:
         spec = a["attention_spec"]
         if hw is None:
-            hw = HardwareProfile.from_node_arch(mesh.rank_node_arch(0))
+            hw = HardwareProfile.from_node_arch(
+                mesh.rank_node_arch(0),
+                topology=mesh.topology,
+                fabric=mesh.interconnect_fabric,
+            )
         kv_share = tp_share if spec.n_kv_heads % tp == 0 else 1.0
         # Each sequence reads its own KV history. M is the number of query rows.
         weights, kv, us, full_weights = _attention_cost(
@@ -1745,14 +1750,145 @@ def optimize_comm_plan_with_egraph(
     )
 
 
+def _extract_fabric_bw_and_lat(fabric: Any) -> tuple[float | None, float | None]:
+    links = getattr(fabric, "links", None)
+    if not links:
+        return None, None
+    inter = [lk for lk in links if not getattr(lk, "is_intra_node", False)]
+    active = inter if inter else list(links)
+    bws: list[float] = []
+    lats: list[float] = []
+    for lk in active:
+        bw_fn = getattr(lk, "effective_bw_gbs", None)
+        bw = (
+            float(bw_fn())
+            if callable(bw_fn)
+            else float(getattr(lk, "rate_gbs", getattr(lk, "bandwidth_gbs", 0.0)))
+        )
+        if bw > 0.0:
+            bws.append(bw)
+        lat = float(getattr(lk, "latency_us", 0.0))
+        if lat > 0.0:
+            lats.append(lat)
+    return (min(bws) if bws else None), (max(lats) if lats else None)
+
+
+def _probe_live_mesh0_bw_and_lat() -> tuple[float | None, float | None]:
+    try:
+        from .bridge import probe_live_mesh0_stat
+        stat = probe_live_mesh0_stat()
+    except Exception:
+        return None, None
+    if not isinstance(stat, Mapping) or not stat.get("up"):
+        return None, None
+    m = stat.get("map")
+    pair_bw: dict[tuple[int, int], float] = {}
+    max_lat = 0.0
+    if isinstance(m, Mapping):
+        for e in (m.get("links") or ()):
+            if not isinstance(e, Sequence) or isinstance(e, (str, bytes)) or len(e) < 3:
+                continue
+            bps = float(e[2]) if e[2] is not None else 0.0
+            if bps <= 0.0:
+                continue
+            tr = str(e[3]) if (len(e) >= 4 and e[3] is not None) else "ibv"
+            prof = resolve_transport_profile(bps, tr)
+            pair = (min(int(e[0]), int(e[1])), max(int(e[0]), int(e[1])))
+            pair_bw[pair] = pair_bw.get(pair, 0.0) + float(prof.rate_gbs)
+            max_lat = max(max_lat, float(prof.eff_hop_alpha_us))
+    if pair_bw:
+        return min(pair_bw.values()), (max_lat if max_lat > 0.0 else None)
+    peer_rates: list[float] = []
+    for pr in (stat.get("peers") or ()):
+        if not isinstance(pr, Mapping):
+            continue
+        bw = pr.get("bandwidth")
+        if bw is not None and float(bw) > 0.0:
+            prof = resolve_transport_profile(float(bw), str(pr.get("transport") or "ibv"))
+            peer_rates.append(float(prof.rate_gbs))
+            max_lat = max(max_lat, float(prof.eff_hop_alpha_us))
+    if peer_rates:
+        return min(peer_rates), (max_lat if max_lat > 0.0 else None)
+    return None, None
+
+
+def _resolve_link_capability(
+    *,
+    link_gbs: float | None = None,
+    link_latency_us: float | None = None,
+    cluster: ClusterGraph | None = None,
+    fabric: Any = None,
+    transport_profile: TransportProfile | None = None,
+    node_arch: NodeArch | None = None,
+    dma_caps: DmaDriverCaps | None = None,
+    require_bw: bool = True,
+    caller: str = "graph_solver",
+) -> tuple[float, float]:
+    eff_caps = (
+        dma_caps
+        if dma_caps is not None
+        else (
+            DmaDriverCaps.from_transport_profile(transport_profile)
+            if transport_profile is not None
+            else (getattr(fabric, "dma_caps", None) if fabric is not None else None)
+            or DmaDriverCaps.from_live_mesh0()
+        )
+    )
+    bw: float | None = float(link_gbs) if (link_gbs is not None and float(link_gbs) > 0.0) else None
+    lat: float | None = float(link_latency_us) if link_latency_us is not None else None
+    if transport_profile is not None:
+        if bw is None and float(transport_profile.rate_gbs) > 0.0:
+            bw = float(transport_profile.rate_gbs)
+        if lat is None:
+            lat = float(transport_profile.eff_hop_alpha_us)
+    if cluster is not None and cluster.world_size > 1:
+        if bw is None and cluster.topology.links:
+            bw = float(cluster.topology.bottleneck_rate_gbs(cluster.node_ids))
+        if lat is None:
+            lat = max(float(cluster.subgroup_diameter_us(cluster.node_ids)), float(eff_caps.hop_alpha_us))
+    if fabric is not None and (bw is None or lat is None):
+        fbw, flat = _extract_fabric_bw_and_lat(fabric)
+        if bw is None and fbw is not None:
+            bw = fbw
+        if lat is None and flat is not None:
+            lat = max(flat, float(eff_caps.hop_alpha_us))
+    if bw is None and node_arch is not None and node_arch.inter_die_links:
+        id_bw = float(node_arch.inter_die_bw_gbs)
+        if isfinite(id_bw) and id_bw > 0.0:
+            bw = id_bw
+        if lat is None:
+            lat = max(float(lk.latency_us) for lk in node_arch.inter_die_links)
+    if bw is None or lat is None:
+        lbw, llat = _probe_live_mesh0_bw_and_lat()
+        if bw is None and lbw is not None:
+            bw = lbw
+        if lat is None and llat is not None:
+            lat = max(llat, float(eff_caps.hop_alpha_us))
+    if lat is None:
+        lat = float(eff_caps.hop_alpha_us)
+    if bw is None:
+        if require_bw:
+            raise ValueError(
+                f"{caller} requires cluster, fabric, transport_profile, link_gbs, "
+                "node_arch.inter_die_links, or a live /mesh0 fabric"
+            )
+        bw = 0.0
+    return bw, lat
+
+
 def extract_edge_timing_duals(
     alg_ir: Any,
     edge_durations_us: dict[str, float],
     edge_bytes: dict[str, float],
     *,
-    dram_bw_gbs: float = 142.0,
-    link_gbs: float = 4.74,
+    dram_bw_gbs: float | None = None,
+    link_gbs: float | None = None,
     link_latency_us: float | None = None,
+    cluster: ClusterGraph | None = None,
+    node_arch: NodeArch | None = None,
+    fabric: Any = None,
+    transport_profile: TransportProfile | None = None,
+    dma_caps: DmaDriverCaps | None = None,
 ) -> tuple[float, dict[str, Any]]:
     """Compute exact ASAP/ALAP critical-path makespan and per-edge timing duals for ``AlgIR``.
 
@@ -1764,14 +1900,42 @@ def extract_edge_timing_duals(
     """
     from .magnitude_ir import AlgContractNode, AlgCrossingNode, AlgOnlineMonoidNode, EdgeTimingDual
 
-    eff_link_lat_us = (
-        float(link_latency_us)
-        if link_latency_us is not None
-        else float(DmaDriverCaps.from_live_mesh0().hop_alpha_us)
-    )
     nodes = list(alg_ir.nodes)
     if not nodes:
         return 0.0, {}
+
+    eff_dram_bw_gbs: float | None = float(dram_bw_gbs) if dram_bw_gbs is not None else None
+    if eff_dram_bw_gbs is None and node_arch is not None:
+        eff_dram_bw_gbs = float(node_arch.total_dram_bw_gbs) * float(node_arch.mem_bw_efficiency)
+    if eff_dram_bw_gbs is None and cluster is not None and cluster.nodes:
+        eff_dram_bw_gbs = min(
+            float(a.total_dram_bw_gbs) * float(a.mem_bw_efficiency)
+            for _, a in cluster.nodes
+        )
+    if eff_dram_bw_gbs is None and fabric is not None and getattr(fabric, "node_arches", None):
+        arches = tuple(fabric.node_arches.values())
+        if arches:
+            eff_dram_bw_gbs = min(
+                float(a.total_dram_bw_gbs) * float(a.mem_bw_efficiency)
+                for a in arches
+            )
+    if eff_dram_bw_gbs is None or eff_dram_bw_gbs <= 0.0:
+        raise ValueError(
+            "extract_edge_timing_duals requires dram_bw_gbs, node_arch, cluster, or fabric with node_arches"
+        )
+
+    has_comm_nodes = any(isinstance(nd, AlgCrossingNode) for nd in nodes)
+    eff_link_gbs, eff_link_lat_us = _resolve_link_capability(
+        link_gbs=link_gbs,
+        link_latency_us=link_latency_us,
+        cluster=cluster,
+        fabric=fabric,
+        transport_profile=transport_profile,
+        node_arch=node_arch,
+        dma_caps=dma_caps,
+        require_bw=has_comm_nodes,
+        caller="extract_edge_timing_duals",
+    )
 
     # Build data-dependency DAG over SSA value names.
     producer_of: dict[str, int] = {}
@@ -1836,8 +2000,8 @@ def extract_edge_timing_duals(
 
     # Map node slack & shadow price back onto every value/crossing edge.
     duals: dict[str, EdgeTimingDual] = {}
-    dram_us_per_b = 1e6 / max(dram_bw_gbs * 1e9, 1.0)
-    wire_us_per_b = 1e6 / max(link_gbs * 1e9, 1.0)
+    dram_us_per_b = 1e6 / max(eff_dram_bw_gbs * 1e9, 1.0)
+    wire_us_per_b = 1e6 / max(eff_link_gbs * 1e9, 1.0)
 
     for idx, nd in enumerate(nodes):
         node_slack = max(0.0, lf[idx] - ef[idx])
@@ -1862,7 +2026,7 @@ def extract_edge_timing_duals(
                     shadow_price_us_per_byte=sp,
                     slack_us=tot_slack,
                     contended_units=unit,
-                    link_gbs=link_gbs if is_comm else 0.0,
+                    link_gbs=eff_link_gbs if is_comm else 0.0,
                     link_latency_us=eff_link_lat_us if is_comm else 0.0,
                     is_critical=is_crit,
                 )
@@ -1874,12 +2038,14 @@ def solve_crossing_transports_for_dag(
     dag: Any,
     *,
     cluster: ClusterGraph | None = None,
-    node_arch: NodeArch = M5_ULTRA_NODE,
+    node_arch: NodeArch | None = None,
     dma_caps: DmaDriverCaps | None = None,
     src_rank: Any = 0,
     world_size: int | None = None,
-    link_gbs: float = 4.74,
+    link_gbs: float | None = None,
     link_latency_us: float | None = None,
+    fabric: Any = None,
+    transport_profile: TransportProfile | None = None,
     edge_bytes: Mapping[str, float] | None = None,
     edge_durations_us: Mapping[str, float] | None = None,
     default_bpe: float = 2.0,
@@ -1918,7 +2084,38 @@ def solve_crossing_transports_for_dag(
         MG_OP_WEIGHT_RING_FETCH,
     }
 
-    caps = dma_caps if dma_caps is not None else DmaDriverCaps.from_live_mesh0()
+    dag_meta = getattr(dag, "metadata", None)
+    eff_cluster = cluster if cluster is not None else (dag_meta.get("cluster_graph") if isinstance(dag_meta, Mapping) else None)
+    eff_fabric = fabric if fabric is not None else (dag_meta.get("resolved_fabric") if isinstance(dag_meta, Mapping) else None)
+    eff_tp = transport_profile if transport_profile is not None else (dag_meta.get("transport_profile") if isinstance(dag_meta, Mapping) else None)
+
+    eff_node_arch: NodeArch | None = node_arch
+    if eff_node_arch is None and eff_cluster is not None:
+        if src_rank in eff_cluster.node_map:
+            eff_node_arch = eff_cluster.node_arch(src_rank)
+        elif eff_cluster.nodes:
+            eff_node_arch = eff_cluster.nodes[0][1]
+    if eff_node_arch is None and eff_fabric is not None and getattr(eff_fabric, "node_arches", None):
+        eff_node_arch = eff_fabric.node_arches.get(src_rank) or next(iter(eff_fabric.node_arches.values()), None)
+    if eff_node_arch is None and isinstance(dag_meta, Mapping):
+        cand_na = dag_meta.get("node_arch")
+        if isinstance(cand_na, NodeArch):
+            eff_node_arch = cand_na
+    if eff_node_arch is None:
+        raise ValueError(
+            "solve_crossing_transports_for_dag requires node_arch, cluster, or fabric with node_arches"
+        )
+
+    caps = (
+        dma_caps
+        if dma_caps is not None
+        else (
+            DmaDriverCaps.from_transport_profile(eff_tp)
+            if eff_tp is not None
+            else (getattr(eff_fabric, "dma_caps", None) if eff_fabric is not None else None)
+            or DmaDriverCaps.from_live_mesh0()
+        )
+    )
     if link_latency_us is None:
         link_latency_us = float(caps.hop_alpha_us)
     eb_map = edge_bytes or {}
@@ -1935,16 +2132,27 @@ def solve_crossing_transports_for_dag(
         peers_override: Sequence[Any] | None = None,
         n_peers_hint: int | None = None,
     ) -> CrossingLinkSummary:
-        if cluster is not None and cluster.world_size > 1:
+        if eff_cluster is not None and eff_cluster.world_size > 1:
             if peers_override:
                 peers = tuple(peers_override)
             else:
-                peers = cluster.node_ids
-            return extract_link_summary_from_cluster(cluster, src_rank, peers)
+                peers = eff_cluster.node_ids
+            return extract_link_summary_from_cluster(eff_cluster, src_rank, peers)
         ws = max(2, int(world_size) if world_size is not None else ((n_peers_hint or 1) + 1))
         n_p = max(1, (n_peers_hint if n_peers_hint is not None else (ws - 1)))
         max_h = 1 if n_p <= 1 else 2
-        bw = max(1e-6, float(link_gbs))
+        resolved_bw, _ = _resolve_link_capability(
+            link_gbs=link_gbs,
+            link_latency_us=link_latency_us,
+            cluster=eff_cluster,
+            fabric=eff_fabric,
+            transport_profile=eff_tp,
+            node_arch=eff_node_arch,
+            dma_caps=caps,
+            require_bw=True,
+            caller="solve_crossing_transports_for_dag",
+        )
+        bw = max(1e-6, float(resolved_bw))
         return CrossingLinkSummary(
             src_rank=src_rank,
             peer_ranks=tuple(r for r in range(ws) if r != src_rank)[:n_p],
@@ -1965,7 +2173,7 @@ def solve_crossing_transports_for_dag(
             bpe_w = default_bpe
             if nd.rhs in eb_map and nd.n > 0 and nd.k > 0:
                 bpe_w = max(0.0, (float(eb_map[nd.rhs]) * 8.0) / float(nd.n * nd.k))
-            tp = solve_tile_plan(node_arch, nd.m, nd.n, nd.k, bpe=bpe_w)
+            tp = solve_tile_plan(eff_node_arch, nd.m, nd.n, nd.k, bpe=bpe_w)
             tile_plans[nd.node_id] = tp
             producer_tile[nd.out] = (int(nd.m), tp)
         elif isinstance(nd, AlgCrossingNode):
@@ -1980,8 +2188,8 @@ def solve_crossing_transports_for_dag(
                 gx = 1
                 c_us = float(ed_map.get(nd.src, 0.0))
             cut_peers = tuple(dict.fromkeys((*nd.comm_cut_left, *nd.comm_cut_right)))
-            if cluster is not None and cut_peers:
-                ls = extract_link_summary_from_cluster(cluster, src_rank, cut_peers)
+            if eff_cluster is not None and cut_peers:
+                ls = extract_link_summary_from_cluster(eff_cluster, src_rank, cut_peers)
             else:
                 ls = _fallback_link_summary(
                     peers_override=cut_peers if cut_peers else None,
@@ -2014,7 +2222,7 @@ def solve_crossing_transports_for_dag(
                             bpe_u = float(b_bits)
                     tp = attrs.get("tile_plan")
                     if not isinstance(tp, TilePlan):
-                        tp = solve_tile_plan(node_arch, int(u[0]), int(u[1]), int(u[2]), bpe=bpe_u)
+                        tp = solve_tile_plan(eff_node_arch, int(u[0]), int(u[1]), int(u[2]), bpe=bpe_u)
                     tile_plans[op_key] = tp
                     for out_nm in getattr(nd, "outputs", ()):
                         if out_nm is not None:
@@ -2023,7 +2231,7 @@ def solve_crossing_transports_for_dag(
                 if len(u) >= 8 and int(u[0]) > 0 and int(u[1]) > 0 and int(u[7]) > 0:
                     tp = attrs.get("tile_plan")
                     if not isinstance(tp, TilePlan):
-                        tp = solve_tile_plan(node_arch, int(u[0]), int(u[1]), int(u[7]), bpe=default_bpe * 8.0 if default_bpe <= 4.0 else default_bpe)
+                        tp = solve_tile_plan(eff_node_arch, int(u[0]), int(u[1]), int(u[7]), bpe=default_bpe * 8.0 if default_bpe <= 4.0 else default_bpe)
                     tile_plans[op_key] = tp
                     for out_nm in getattr(nd, "outputs", ()):
                         if out_nm is not None:
@@ -2054,7 +2262,7 @@ def solve_crossing_transports_for_dag(
                             bpe_c = 32.0
                     tp = attrs.get("tile_plan")
                     if not isinstance(tp, TilePlan):
-                        tp = solve_tile_plan(node_arch, c_m, c_n, c_k, bpe=bpe_c)
+                        tp = solve_tile_plan(eff_node_arch, c_m, c_n, c_k, bpe=bpe_c)
                     tile_plans[op_key] = tp
                     for out_nm in getattr(nd, "outputs", ()):
                         if out_nm is not None:
@@ -2097,17 +2305,17 @@ def solve_crossing_transports_for_dag(
                             break
                 pmask = int(attrs.get("crossing_peer_mask", 0))
                 peers_from_mask: list[Any] | None = None
-                if pmask != 0 and cluster is not None:
+                if pmask != 0 and eff_cluster is not None:
                     peers_from_mask = [
-                        cluster.node_ids[r]
-                        for r in range(len(cluster.node_ids))
+                        eff_cluster.node_ids[r]
+                        for r in range(len(eff_cluster.node_ids))
                         if (pmask >> r) & 1
                     ]
-                elif kind_v == MG_OP_WEIGHT_RING_FETCH and cluster is not None:
+                elif kind_v == MG_OP_WEIGHT_RING_FETCH and eff_cluster is not None:
                     rt = attrs.get("ring_transfer")
                     donor = int(rt.donor_rank) if rt is not None else (int(u[0]) if len(u) > 0 else -1)
-                    if 0 <= donor < len(cluster.node_ids) and cluster.node_ids[donor] != src_rank:
-                        peers_from_mask = [src_rank, cluster.node_ids[donor]]
+                    if 0 <= donor < len(eff_cluster.node_ids) and eff_cluster.node_ids[donor] != src_rank:
+                        peers_from_mask = [src_rank, eff_cluster.node_ids[donor]]
                 ls = _fallback_link_summary(peers_override=peers_from_mask)
                 allow_dir = True
                 allow_str = kind_v in _STRIP_ELIGIBLE_OPS
@@ -2330,9 +2538,11 @@ def solve_joint_cluster_and_tile_graph(
     max_iters: int = 3,
     enforce_weight_basis: bool = True,
     temperature: float = 0.7,
-    link_gbs: float = 10.0,
-    link_latency_us: float | None = 1.5,
+    link_gbs: float | None = None,
+    link_latency_us: float | None = None,
     cluster: ClusterGraph | None = None,
+    fabric: Any = None,
+    transport_profile: TransportProfile | None = None,
     dma_caps: DmaDriverCaps | None = None,
     src_rank: Any = 0,
     memory_budget_bytes: int | None = None,
@@ -2352,12 +2562,20 @@ def solve_joint_cluster_and_tile_graph(
     """
     from .codec_optimizer import solve_representations
     from .graph_lowering_dp import compile_coded_ir_to_solved_tile_graph
+    from .magnitude_ir import AlgCrossingNode
 
     dram_bw_gbs = max(node_arch.total_dram_bw_gbs * node_arch.mem_bw_efficiency, 1e-6)
-    eff_link_lat_us = (
-        float(link_latency_us)
-        if link_latency_us is not None
-        else float((dma_caps if dma_caps is not None else DmaDriverCaps.from_live_mesh0()).hop_alpha_us)
+    has_crossings = any(isinstance(nd, AlgCrossingNode) for nd in alg_ir.nodes)
+    eff_link_gbs, eff_link_lat_us = _resolve_link_capability(
+        link_gbs=link_gbs,
+        link_latency_us=link_latency_us,
+        cluster=cluster,
+        fabric=fabric,
+        transport_profile=transport_profile,
+        node_arch=node_arch,
+        dma_caps=dma_caps,
+        require_bw=has_crossings,
+        caller="solve_joint_cluster_and_tile_graph",
     )
 
     if alg_ir.timing_duals:
@@ -2368,7 +2586,7 @@ def solve_joint_cluster_and_tile_graph(
             alg_ir,
             node_arch,
             dram_bw_gbs=dram_bw_gbs,
-            link_gbs=link_gbs,
+            link_gbs=eff_link_gbs,
             link_latency_us=eff_link_lat_us,
         )
         prev_makespan_us, cur_duals = extract_edge_timing_duals(
@@ -2376,8 +2594,13 @@ def solve_joint_cluster_and_tile_graph(
             init_us,
             init_bytes,
             dram_bw_gbs=dram_bw_gbs,
-            link_gbs=link_gbs,
+            link_gbs=eff_link_gbs if eff_link_gbs > 0.0 else None,
             link_latency_us=eff_link_lat_us,
+            cluster=cluster,
+            node_arch=node_arch,
+            fabric=fabric,
+            transport_profile=transport_profile,
+            dma_caps=dma_caps,
         )
 
     n_iters = max(1, int(max_iters))
@@ -2399,7 +2622,7 @@ def solve_joint_cluster_and_tile_graph(
             max_total_kl=max_total_kl,
             temperature=temperature,
             max_fixed_point_iters=1,
-            link_gbs=link_gbs,
+            link_gbs=eff_link_gbs if eff_link_gbs > 0.0 else (link_gbs if link_gbs is not None else 0.0),
             link_latency_us=eff_link_lat_us,
             cluster=cluster,
             dma_caps=dma_caps,
@@ -2415,13 +2638,17 @@ def solve_joint_cluster_and_tile_graph(
             enforce_weight_basis=enforce_weight_basis,
             run_egraph=run_egraph,
             timing_duals=cur_duals if cur_duals else None,
+            cluster=cluster,
+            dma_caps=dma_caps,
+            fabric=fabric,
+            transport_profile=transport_profile,
         )
         tile_us, tile_bytes = _extract_solved_tile_timings(
             alg_ir,
             coded_ir,
             solved_tg,
             dram_bw_gbs=dram_bw_gbs,
-            link_gbs=link_gbs,
+            link_gbs=eff_link_gbs,
             link_latency_us=eff_link_lat_us,
         )
         new_makespan_us, new_duals = extract_edge_timing_duals(
@@ -2429,8 +2656,13 @@ def solve_joint_cluster_and_tile_graph(
             tile_us,
             tile_bytes,
             dram_bw_gbs=dram_bw_gbs,
-            link_gbs=link_gbs,
+            link_gbs=eff_link_gbs if eff_link_gbs > 0.0 else None,
             link_latency_us=eff_link_lat_us,
+            cluster=cluster,
+            node_arch=node_arch,
+            fabric=fabric,
+            transport_profile=transport_profile,
+            dma_caps=dma_caps,
         )
         if not new_duals and cur_duals:
             new_duals = dict(cur_duals)

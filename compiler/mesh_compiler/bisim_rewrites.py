@@ -75,6 +75,14 @@ from .codec_registry import (
     EquivalenceWitness,
     KVViewMode,
 )
+from .hardware_model import (
+    ClusterGraph,
+    DmaDriverCaps,
+    NodeArch,
+    TransportProfile,
+    resolve_node_arch_from_model,
+    resolve_transport_profile,
+)
 from .placement_ir import (
     DeviceMesh,
     OpAlgebraicKind,
@@ -725,12 +733,79 @@ class ExtractedExpr:
         return any(c.contains_op(op_name) for c in self.children)
 
 
+def _probe_live_mesh0_fabric_stats() -> tuple[float | None, float | None, NodeArch | None]:
+    stat: Any = None
+    try:
+        from .bridge import probe_live_mesh0_stat
+        stat = probe_live_mesh0_stat()
+    except Exception:
+        stat = None
+    bw_gbs: float | None = None
+    alpha_us: float | None = None
+    narch: NodeArch | None = None
+    if isinstance(stat, Mapping) and stat.get("up"):
+        m = stat.get("map")
+        pair_bw: dict[tuple[int, int], float] = {}
+        max_lat = 0.0
+        if isinstance(m, Mapping):
+            for e in (m.get("links") or ()):
+                if not isinstance(e, Sequence) or isinstance(e, (str, bytes)) or len(e) < 3:
+                    continue
+                bps = float(e[2]) if e[2] is not None else 0.0
+                if bps <= 0.0:
+                    continue
+                tr = str(e[3]) if (len(e) >= 4 and e[3] is not None) else "ibv"
+                prof = resolve_transport_profile(bps, tr)
+                pair = (min(int(e[0]), int(e[1])), max(int(e[0]), int(e[1])))
+                pair_bw[pair] = pair_bw.get(pair, 0.0) + float(prof.rate_gbs)
+                max_lat = max(max_lat, float(prof.eff_hop_alpha_us))
+        if pair_bw:
+            bw_gbs = min(pair_bw.values())
+            alpha_us = max_lat if max_lat > 0.0 else None
+        else:
+            rates: list[float] = []
+            for pr in (stat.get("peers") or ()):
+                if not isinstance(pr, Mapping):
+                    continue
+                bw = pr.get("bandwidth")
+                if bw is not None and float(bw) > 0.0:
+                    prof = resolve_transport_profile(float(bw), str(pr.get("transport") or "ibv"))
+                    rates.append(float(prof.rate_gbs))
+                    max_lat = max(max_lat, float(prof.eff_hop_alpha_us))
+            if rates:
+                bw_gbs = min(rates)
+                alpha_us = max_lat if max_lat > 0.0 else None
+        local_nid = stat.get("node")
+        nodes = sorted(
+            (nd for nd in (stat.get("nodes") or ()) if isinstance(nd, Mapping)),
+            key=lambda nd: 0 if (local_nid is not None and nd.get("node") == local_nid) else 1,
+        )
+        for nd in nodes:
+            model_str = str(nd.get("model") or "").strip()
+            if model_str:
+                try:
+                    narch = resolve_node_arch_from_model(model_str)
+                    break
+                except KeyError:
+                    continue
+    if narch is None:
+        try:
+            import subprocess
+            proc = subprocess.run(["sysctl", "-n", "hw.model"], capture_output=True, text=True, timeout=0.5)
+            if proc.returncode == 0 and proc.stdout.strip():
+                narch = resolve_node_arch_from_model(proc.stdout.strip())
+        except Exception:
+            pass
+    return bw_gbs, alpha_us, narch
+
+
 @dataclass(frozen=True)
 class FabricCodecCostModel:
     """Multi-objective physical fabric + codec + Lyapunov/KL cost model for ``EGraph``.
 
     Prices collectives using real link bandwidth and hop latency from an
-    ``InterconnectFabric`` (``tile_monoid_ir``) or ``DeviceMesh`` (``placement_ir``),
+    ``InterconnectFabric`` (``tile_monoid_ir``), ``ClusterGraph``, ``TopologyGraph``,
+    ``TransportProfile``, or ``DeviceMesh`` (``placement_ir``),
     scales wire traffic by ``effective_bpe(expr) / 16.0``, adds local compute/transform
     costs from node memory bandwidth, and adds analytical KL distortion penalty from
     ``evaluate_operator_moments(expr).analytical_kl(...)``. Any codec violating
@@ -746,30 +821,89 @@ class FabricCodecCostModel:
     depth_L: int = 3
     temperature: float = 0.7
     kl_penalty_weight: float = 100.0
-    default_bw_gbs: float = 4.74
-    default_alpha_us: float = 2.90
-    default_dram_bw_gbs: float = 142.0
-    default_launch_us: float = 1.0
+    default_bw_gbs: float | None = None
+    default_alpha_us: float | None = None
+    default_dram_bw_gbs: float | None = None
+    default_launch_us: float | None = None
     default_world_size: int = 2
+    node_arch: NodeArch | None = None
+    transport_profile: TransportProfile | None = None
+
+    def _resolve_node_dram_and_launch(
+        self,
+        fab_arches: Sequence[NodeArch] = (),
+        live_arch: NodeArch | None = None,
+    ) -> tuple[float, float]:
+        if self.node_arch is not None:
+            return (max(1.0, float(self.node_arch.total_dram_bw_gbs)), float(self.node_arch.launch_alpha_us))
+        if fab_arches:
+            return (
+                max(1.0, min(float(a.total_dram_bw_gbs) for a in fab_arches)),
+                max(float(a.launch_alpha_us) for a in fab_arches),
+            )
+        if self.default_dram_bw_gbs is not None:
+            launch = float(self.default_launch_us) if self.default_launch_us is not None else 1.0
+            return (max(1.0, float(self.default_dram_bw_gbs)), launch)
+        if live_arch is not None:
+            return (max(1.0, float(live_arch.total_dram_bw_gbs)), float(live_arch.launch_alpha_us))
+        _, _, probed_arch = _probe_live_mesh0_fabric_stats()
+        if probed_arch is not None:
+            return (max(1.0, float(probed_arch.total_dram_bw_gbs)), float(probed_arch.launch_alpha_us))
+        raise ValueError(
+            "FabricCodecCostModel requires node_arch, DeviceMesh, ClusterGraph, InterconnectFabric "
+            "with node_arches, explicit default_dram_bw_gbs, or a resolvable local NodeArch"
+        )
+
+    def _resolve_fallback_bw_and_alpha(
+        self,
+        fab: Any = None,
+    ) -> tuple[float, float]:
+        bw: float | None = self.default_bw_gbs
+        alpha: float | None = self.default_alpha_us
+        tp = self.transport_profile if self.transport_profile is not None else (
+            fab if isinstance(fab, TransportProfile) else None
+        )
+        if tp is not None:
+            if bw is None and float(tp.rate_gbs) > 0.0:
+                bw = float(tp.rate_gbs)
+            if alpha is None:
+                alpha = float(tp.eff_hop_alpha_us)
+        if alpha is None and fab is not None and getattr(fab, "dma_caps", None) is not None:
+            alpha = float(fab.dma_caps.hop_alpha_us)
+        if bw is None or alpha is None:
+            live_bw, live_alpha, _ = _probe_live_mesh0_fabric_stats()
+            if bw is None and live_bw is not None:
+                bw = live_bw
+            if alpha is None and live_alpha is not None:
+                alpha = live_alpha
+        if alpha is None:
+            alpha = float(DmaDriverCaps.from_live_mesh0().hop_alpha_us)
+        if bw is None or float(bw) <= 0.0:
+            raise ValueError(
+                "FabricCodecCostModel requires fabric (DeviceMesh, ClusterGraph, InterconnectFabric, "
+                "TopologyGraph), transport_profile, explicit default_bw_gbs, or live /mesh0"
+            )
+        return (max(0.05, float(bw)), max(0.0, float(alpha)))
 
     def _fabric_link_stats(
         self, fab: Any
     ) -> tuple[float, float, int]:
         links = getattr(fab, "links", ()) or ()
         if not links:
-            return (self.default_bw_gbs, self.default_alpha_us, self.default_world_size)
+            bw, alpha = self._resolve_fallback_bw_and_alpha(fab)
+            return (bw, alpha, self.default_world_size)
         inter = [lk for lk in links if not getattr(lk, "is_intra_node", False)]
         active = inter if inter else list(links)
-        pair_bw: dict[tuple[int, ...], float] = {}
-        pair_lat: dict[tuple[int, ...], float] = {}
-        nodes: set[int] = set()
+        pair_bw: dict[tuple[Any, ...], float] = {}
+        pair_lat: dict[tuple[Any, ...], float] = {}
+        nodes: set[Any] = set()
         for lk in active:
-            src_n = int(getattr(lk, "src_node", 0))
-            dst_n = int(getattr(lk, "dst_node", 0))
+            src_n = getattr(lk, "src_node", getattr(lk, "src", 0))
+            dst_n = getattr(lk, "dst_node", getattr(lk, "dst", 0))
             nodes.add(src_n)
             nodes.add(dst_n)
             if inter:
-                key: tuple[int, ...] = (src_n, dst_n)
+                key: tuple[Any, ...] = (src_n, dst_n)
             else:
                 key = (
                     src_n,
@@ -778,16 +912,34 @@ class FabricCodecCostModel:
                     int(getattr(lk, "dst_device", 0)),
                 )
             bw_fn = getattr(lk, "effective_bw_gbs", None)
-            bw = float(bw_fn()) if callable(bw_fn) else float(getattr(lk, "bandwidth_gbs", self.default_bw_gbs))
+            if callable(bw_fn):
+                bw = float(bw_fn())
+            else:
+                raw_bw = getattr(lk, "bandwidth_gbs", getattr(lk, "rate_gbs", None))
+                bw = float(raw_bw) if raw_bw is not None else 0.0
+            if bw <= 0.0:
+                continue
             if not getattr(lk, "full_duplex", True):
                 bw *= 0.5
-            lat = float(getattr(lk, "latency_us", self.default_alpha_us))
+            raw_lat = getattr(lk, "latency_us", None)
             pair_bw[key] = pair_bw.get(key, 0.0) + max(0.05, bw)
-            pair_lat[key] = min(pair_lat.get(key, math.inf), max(0.0, lat))
+            if raw_lat is not None:
+                pair_lat[key] = min(pair_lat.get(key, math.inf), max(0.0, float(raw_lat)))
         node_shares = getattr(fab, "node_shares", ()) or ()
-        world = max(2, len(node_shares)) if node_shares else max(2, len(nodes))
-        bw_gbs = min(pair_bw.values()) if pair_bw else self.default_bw_gbs
-        alpha_us = max(pair_lat.values()) if pair_lat else self.default_alpha_us
+        fab_nodes = getattr(fab, "nodes", ()) or ()
+        world = (
+            max(2, len(node_shares))
+            if node_shares
+            else (max(2, len(fab_nodes)) if fab_nodes else max(2, len(nodes)))
+        )
+        if pair_bw:
+            bw_gbs = min(pair_bw.values())
+        else:
+            bw_gbs, _ = self._resolve_fallback_bw_and_alpha(fab)
+        if pair_lat:
+            alpha_us = max(pair_lat.values())
+        else:
+            _, alpha_us = self._resolve_fallback_bw_and_alpha(fab)
         return (max(0.05, bw_gbs), max(0.0, alpha_us), world)
 
     def fabric_params(
@@ -795,7 +947,7 @@ class FabricCodecCostModel:
     ) -> tuple[float, float, int, float, float]:
         """Return ``(link_bw_gbs, alpha_us, world_size, dram_bw_gbs, launch_us)``."""
         if isinstance(self.fabric, DeviceMesh):
-            narch = self.fabric.rank_node_arch(0)
+            narch = self.node_arch if self.node_arch is not None else self.fabric.rank_node_arch(0)
             dram_bw = max(1.0, float(narch.total_dram_bw_gbs))
             launch_us = float(narch.launch_alpha_us)
             if axis is not None and axis in self.fabric.communication_axes:
@@ -809,16 +961,24 @@ class FabricCodecCostModel:
                 )
             bw, alpha, _ = self._fabric_link_stats(self.fabric.interconnect_fabric)
             return (bw, alpha, max(1, int(self.fabric.world_size)), dram_bw, launch_us)
+        if isinstance(self.fabric, ClusterGraph):
+            arches = tuple(a for _, a in self.fabric.nodes)
+            dram_bw, launch_us = self._resolve_node_dram_and_launch(arches)
+            if self.fabric.topology.links and self.fabric.world_size > 1:
+                bw = max(0.05, float(self.fabric.topology.bottleneck_rate_gbs(self.fabric.node_ids)))
+                alpha = max(0.0, float(self.fabric.subgroup_diameter_us(self.fabric.node_ids)))
+            else:
+                bw, alpha = self._resolve_fallback_bw_and_alpha(self.fabric)
+            return (bw, alpha, max(1, int(self.fabric.world_size)), dram_bw, launch_us)
         if self.fabric is not None and hasattr(self.fabric, "links"):
             bw, alpha, world = self._fabric_link_stats(self.fabric)
-            return (bw, alpha, world, self.default_dram_bw_gbs, self.default_launch_us)
-        return (
-            self.default_bw_gbs,
-            self.default_alpha_us,
-            self.default_world_size,
-            self.default_dram_bw_gbs,
-            self.default_launch_us,
-        )
+            fab_arches_map = getattr(self.fabric, "node_arches", None)
+            fab_arches = tuple(fab_arches_map.values()) if isinstance(fab_arches_map, Mapping) else ()
+            dram_bw, launch_us = self._resolve_node_dram_and_launch(fab_arches)
+            return (bw, alpha, world, dram_bw, launch_us)
+        bw, alpha = self._resolve_fallback_bw_and_alpha(self.fabric)
+        dram_bw, launch_us = self._resolve_node_dram_and_launch()
+        return (bw, alpha, self.default_world_size, dram_bw, launch_us)
 
     def evaluate_codec(self, expr: CodecExpr) -> tuple[float, float, bool]:
         """Return ``(effective_bpe, analytical_kl, is_feasible)`` for ``expr``."""

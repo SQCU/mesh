@@ -119,10 +119,43 @@ struct red_slot {
   uint8_t  op,used;
   uint32_t dst_node,dst_index;
 };
+struct link;
+struct child_message;
+
+struct mesh_rx_meta {
+  const struct mesh_wire_tail *tail;
+  uint32_t has_bp;
+  uint32_t patch_desc_epoch;
+};
+
+struct mesh_edge_driver {
+  const char *name;
+  uint32_t transport_flags;
+  uint32_t default_wr_depth;
+  uint32_t clk_sample_mask;
+  int (*make)(struct link *l);
+  int (*connect)(struct link *l,const struct child_message *heard);
+  void (*close)(struct link *l);
+  void (*poller_init)(struct link *l);
+  void (*lane_limits)(const struct link *l,uint32_t k,uint64_t *rx_frames,uint64_t *tx_frames);
+  int (*tx_room)(const struct link *l,uint32_t j,uint32_t n);
+  int (*post_rx)(struct link *l,uint32_t j,const uint32_t *page,uint32_t n,uint64_t first,uint32_t *made);
+  int (*post_tx)(struct link *l,uint32_t j,uint64_t first,uint32_t n,uint32_t *dirty_mask,uint32_t *made);
+  int (*post_direct_inline)(struct link *l,uint32_t j0,uint32_t dp,uint32_t nt,uint16_t wire_epoch,
+                            uint64_t now_at,uint32_t *total_ents,uint32_t *dirty_mask);
+  int (*post_direct_bulk)(struct link *l,uint32_t j0,uint32_t j1,uint32_t dp,uint32_t cnt,uint32_t w,
+                          uint16_t wire_epoch,uint64_t now_at,uint32_t *dirty_mask);
+  void (*flush_tx)(struct link *l,uint32_t dirty_mask);
+  int (*poll_tx)(struct link *l,uint32_t served,struct ibv_wc *done,int cap);
+  int (*poll_rx)(struct link *l,uint32_t served,struct ibv_wc *done,int cap);
+  struct mesh_rx_meta (*rx_decode_meta)(const struct ibv_wc *wc,uint32_t h);
+};
+
 struct link {
+  const struct mesh_edge_driver *drv;
   struct mesh_device device;
   struct mesh_verbs provider;
-  uint32_t index,peer,plan,qpn[MESH_LINK_LANES];
+  uint32_t index,peer,plan,psn,qpn[MESH_LINK_LANES];
   char name[IFNAMSIZ];
   uint16_t lid;
   uint8_t gid[16];

@@ -133,11 +133,42 @@ class FlatBridge:
 
     def live_topology(self):
         """Construct the exact live multi-hop physical TopologyGraph directly from /mesh0 (mesh_map).
-        Aggregates parallel cables per directed (u -> v) edge into GB/s rates and live hop latency."""
+        Aggregates parallel cables per directed (u -> v) edge via TransportProfile resolution."""
+        from .hardware_model import resolve_transport_profile
         from .topology import DirectedLink, TopologyGraph
         serial = self.map_serial()
-        caps = self.live_dma_caps()
-        lat_us = max(0.1, float(caps.hop_alpha_us))
+        pair_tr: dict[tuple[int, int], str] = {}
+        pair_stat_bps: dict[tuple[int, int], float] = {}
+        try:
+            from .bridge import probe_live_mesh0_stat
+            stat = probe_live_mesh0_stat()
+        except Exception:
+            stat = None
+        if isinstance(stat, dict) and stat.get("up"):
+            local_nid = int(stat.get("node", self.node))
+            for pr in (stat.get("peers") or ()):
+                if not isinstance(pr, dict):
+                    continue
+                pnode = int(pr.get("node", 0))
+                if pnode <= 0:
+                    continue
+                pair = (min(local_nid, pnode), max(local_nid, pnode))
+                tr_raw = str(pr.get("transport") or "").strip().lower()
+                if tr_raw:
+                    pair_tr[pair] = tr_raw
+                pbw = pr.get("bandwidth")
+                if pbw is not None and float(pbw) > 0.0:
+                    pair_stat_bps[pair] = float(pbw)
+            m_stat = stat.get("map")
+            if isinstance(m_stat, dict):
+                for e in (m_stat.get("links") or ()):
+                    if not isinstance(e, (list, tuple)) or len(e) < 2:
+                        continue
+                    pair = (min(int(e[0]), int(e[1])), max(int(e[0]), int(e[1])))
+                    if len(e) >= 3 and e[2] is not None and float(e[2]) > 0.0:
+                        pair_stat_bps.setdefault(pair, float(e[2]))
+                    if len(e) >= 4 and e[3] is not None and str(e[3]).strip():
+                        pair_tr[pair] = str(e[3]).strip().lower()
         if hasattr(self.lib, "mesh_map"):
             max_n, max_l = 64, 512
             nodes_arr = (C.c_uint32 * max_n)()
@@ -151,18 +182,34 @@ class FlatBridge:
                 for k in range(int(lmap.links)):
                     u = node_ids[int(links_arr[k][0])]
                     v = node_ids[int(links_arr[k][1])]
-                    # mesh_map reports physical cable bandwidth in bits/sec; apply 0.948 payload factor -> GB/s
-                    gbs = (float(bw_arr[k]) / 8e9) * 0.948 if bw_arr[k] else 4.74
+                    pair = (min(u, v), max(u, v))
+                    bw_bps = float(bw_arr[k]) if bw_arr[k] else pair_stat_bps.get(pair, 0.0)
+                    if bw_bps <= 0.0:
+                        raise ValueError(f"live_topology: mesh_map reported zero bandwidth for link ({u}, {v})")
+                    prof = resolve_transport_profile(bw_bps, pair_tr.get(pair, "ibv"))
+                    gbs = float(prof.rate_gbs)
+                    cable_lat = max(0.1, float(prof.eff_hop_alpha_us))
                     for a, b in ((u, v), (v, u)):
-                        c_b = pair_agg.setdefault((a, b), [0, 0.0])
+                        c_b = pair_agg.setdefault((a, b), [0, 0.0, cable_lat])
                         c_b[0] += 1
                         c_b[1] += gbs
-                dlinks = [DirectedLink(u, v, c, r, lat_us) for (u, v), (c, r) in sorted(pair_agg.items())]
+                        if cable_lat < c_b[2]:
+                            c_b[2] = cable_lat
+                dlinks = [DirectedLink(u, v, c, r, lk_lat) for (u, v), (c, r, lk_lat) in sorted(pair_agg.items())]
                 return serial, TopologyGraph(node_ids, dlinks)
         # Fallback to direct reached links if mesh_map symbol is unavailable
         rlist = self.reached()
         node_ids = tuple(sorted({self.node, *(nid for nid, _ in rlist)}))
-        dlinks = [DirectedLink(self.node, dst, 1, (bw * 0.948) if bw > 0 else 4.74, lat_us) for dst, bw in rlist if dst != self.node]
+        dlinks = []
+        for dst, bw in rlist:
+            if dst == self.node:
+                continue
+            pair = (min(self.node, dst), max(self.node, dst))
+            bw_bps = (bw * 8e9) if bw > 0.0 else pair_stat_bps.get(pair, 0.0)
+            if bw_bps <= 0.0:
+                raise ValueError(f"live_topology: reached() reported zero bandwidth for peer {dst}")
+            prof = resolve_transport_profile(bw_bps, pair_tr.get(pair, "ibv"))
+            dlinks.append(DirectedLink(self.node, dst, 1, float(prof.rate_gbs), max(0.1, float(prof.eff_hop_alpha_us))))
         return serial, TopologyGraph(node_ids, dlinks)
 
     def arena_view(self) -> tuple[int, int, torch.Tensor]:

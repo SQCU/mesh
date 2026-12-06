@@ -673,6 +673,15 @@ _MODEL_TO_NODE_ARCH: dict[str, NodeArch] = {
     "mac16,12": M4_PRO_NODE,
     "mac16,13": M4_PRO_NODE,
     "mac18,5": M6_NODE,
+    "rtx 5090": RTX_5090_NODE,
+    "rtx_5090": RTX_5090_NODE,
+    "rtx5090": RTX_5090_NODE,
+    "sm120": RTX_5090_NODE,
+    "sm_120": RTX_5090_NODE,
+    "sm120a": RTX_5090_NODE,
+    "sm_120a": RTX_5090_NODE,
+    "sm120_rtx5090": RTX_5090_NODE,
+    "gb202": RTX_5090_NODE,
 }
 
 
@@ -680,12 +689,20 @@ def resolve_node_arch_from_model(
     model: str,
     fallback: NodeArch | None = None,
 ) -> NodeArch:
-    """Resolve an Apple hardware model identifier from ``/mesh0`` ``nodes[].model``."""
+    """Resolve a hardware model identifier from ``/mesh0`` ``nodes[].model``."""
     key = model.strip().lower() if isinstance(model, str) else ""
     if key in _MODEL_TO_NODE_ARCH:
         return _MODEL_TO_NODE_ARCH[key]
+    norm = key.replace("-", "_")
+    if norm in _MODEL_TO_NODE_ARCH:
+        return _MODEL_TO_NODE_ARCH[norm]
     if key.startswith("mac18,"):
         return M6_NODE
+    if any(
+        tok in key
+        for tok in ("rtx 5090", "rtx_5090", "rtx-5090", "rtx5090", "sm120", "sm_120", "gb202")
+    ):
+        return RTX_5090_NODE
     if fallback is not None:
         return fallback
     raise KeyError(
@@ -1687,81 +1704,455 @@ TILE_PLAN_64X64_DB: int = 3
 
 
 @dataclass(frozen=True)
-class LinkTransportProfile:
-    link_gen: str           # "tb4" | "tb5" | "eth"
-    transport: str          # "direct-nhi" | "ibv"
-    bandwidth_bps: int
-    effective_bw_gbs: float
-    hop_alpha_us: float
-    post_alpha_us: float
-    lane_wr_depth: int
-    db_gather_alpha_us: float
+class TransportProfile:
+    """Declarative capability profile for one physical or kernel transport driver."""
+
+    name: str
+    kind: str
+    rate_gbs: float
+    latency_us: float
+    doorbell_alpha_us: float = 0.015
+    lane_wr_depth: int = 254
+    max_qp: int = 9
+    max_wr_bytes: int = 33554432
+    zero_copy: bool = True
+    gpu_ring: bool = True
+    cpu_dram_amplification: float = 1.0
+    bandwidth_bps: int = 0
+    hop_alpha_us: float = 0.0
+    db_gather_alpha_us: float = 8.0
+    fdx_rate_gbs: float = 0.0
+
+    @property
+    def eff_hop_alpha_us(self) -> float:
+        return float(self.hop_alpha_us) if self.hop_alpha_us > 0.0 else float(self.latency_us)
+
+    @classmethod
+    def from_dict(cls, name: str, data: Mapping[str, Any]) -> TransportProfile:
+        return cls(
+            name=str(name),
+            kind=str(data.get("kind", "point_to_point")),
+            rate_gbs=float(data["rate_gbs"]),
+            latency_us=float(data["latency_us"]),
+            doorbell_alpha_us=float(data.get("doorbell_alpha_us", 0.015)),
+            lane_wr_depth=int(data.get("lane_wr_depth", 254)),
+            max_qp=int(data.get("max_qp", 0)),
+            max_wr_bytes=int(data.get("max_wr_bytes", 1048576)),
+            zero_copy=bool(data.get("zero_copy", False)),
+            gpu_ring=bool(data.get("gpu_ring", False)),
+            cpu_dram_amplification=float(data.get("cpu_dram_amplification", 1.0)),
+            bandwidth_bps=int(data.get("bandwidth_bps", 0)),
+            hop_alpha_us=float(data.get("hop_alpha_us", 0.0)),
+            db_gather_alpha_us=float(data.get("db_gather_alpha_us", 8.0)),
+            fdx_rate_gbs=float(data.get("fdx_rate_gbs", 0.0)),
+        )
 
 
-_LINK_TRANSPORT_PROFILES: dict[tuple[str, str], LinkTransportProfile] = {
-    ("tb5", "direct-nhi"): LinkTransportProfile(
-        link_gen="tb5",
-        transport="direct-nhi",
+FLEET_TRANSPORT_PROFILES: dict[str, TransportProfile] = {
+    "tb5_direct_nhi": TransportProfile(
+        name="tb5_direct_nhi",
+        kind="point_to_point_el0_nhi",
+        rate_gbs=9.48,
+        latency_us=2.35,
+        doorbell_alpha_us=0.015,
+        lane_wr_depth=254,
+        max_qp=9,
+        max_wr_bytes=33554432,
+        zero_copy=True,
+        gpu_ring=True,
+        cpu_dram_amplification=1.0,
         bandwidth_bps=80_000_000_000,
-        effective_bw_gbs=9.48,
         hop_alpha_us=2.35,
-        post_alpha_us=0.015,
-        lane_wr_depth=254,
         db_gather_alpha_us=2.0,
     ),
-    ("tb5", "ibv"): LinkTransportProfile(
-        link_gen="tb5",
-        transport="ibv",
+    "tb5_ibv": TransportProfile(
+        name="tb5_ibv",
+        kind="point_to_point_rdma",
+        rate_gbs=9.48,
+        latency_us=4.40,
+        doorbell_alpha_us=0.190,
+        lane_wr_depth=256,
+        max_qp=11,
+        max_wr_bytes=33554432,
+        zero_copy=True,
+        gpu_ring=True,
+        cpu_dram_amplification=1.0,
         bandwidth_bps=80_000_000_000,
-        effective_bw_gbs=9.48,
         hop_alpha_us=4.40,
-        post_alpha_us=0.190,
-        lane_wr_depth=256,
         db_gather_alpha_us=8.0,
     ),
-    ("tb4", "direct-nhi"): LinkTransportProfile(
-        link_gen="tb4",
-        transport="direct-nhi",
-        bandwidth_bps=40_000_000_000,
-        effective_bw_gbs=4.74,
-        hop_alpha_us=2.60,
-        post_alpha_us=0.015,
+    "tb4_direct_nhi": TransportProfile(
+        name="tb4_direct_nhi",
+        kind="point_to_point_el0_nhi",
+        rate_gbs=4.74,
+        latency_us=2.60,
+        doorbell_alpha_us=0.015,
         lane_wr_depth=254,
+        max_qp=9,
+        max_wr_bytes=33554432,
+        zero_copy=True,
+        gpu_ring=True,
+        cpu_dram_amplification=1.0,
+        bandwidth_bps=40_000_000_000,
+        hop_alpha_us=2.60,
+        db_gather_alpha_us=2.0,
+        fdx_rate_gbs=8.94,
+    ),
+    "tb4_ibv": TransportProfile(
+        name="tb4_ibv",
+        kind="point_to_point_rdma",
+        rate_gbs=4.74,
+        latency_us=4.92,
+        doorbell_alpha_us=0.190,
+        lane_wr_depth=256,
+        max_qp=11,
+        max_wr_bytes=33554432,
+        zero_copy=True,
+        gpu_ring=True,
+        cpu_dram_amplification=1.0,
+        bandwidth_bps=40_000_000_000,
+        hop_alpha_us=4.92,
+        db_gather_alpha_us=8.0,
+    ),
+    "cx_ib_100g": TransportProfile(
+        name="cx_ib_100g",
+        kind="infiniband_rdma",
+        rate_gbs=11.8,
+        latency_us=1.50,
+        doorbell_alpha_us=0.050,
+        lane_wr_depth=512,
+        max_qp=256,
+        max_wr_bytes=134217728,
+        zero_copy=True,
+        gpu_ring=True,
+        cpu_dram_amplification=1.0,
+        bandwidth_bps=100_000_000_000,
+        hop_alpha_us=1.50,
+        db_gather_alpha_us=2.5,
+    ),
+    "cx_ib_200g": TransportProfile(
+        name="cx_ib_200g",
+        kind="infiniband_rdma",
+        rate_gbs=23.6,
+        latency_us=1.20,
+        doorbell_alpha_us=0.040,
+        lane_wr_depth=512,
+        max_qp=256,
+        max_wr_bytes=134217728,
+        zero_copy=True,
+        gpu_ring=True,
+        cpu_dram_amplification=1.0,
+        bandwidth_bps=200_000_000_000,
+        hop_alpha_us=1.20,
         db_gather_alpha_us=2.0,
     ),
-    ("tb4", "ibv"): LinkTransportProfile(
-        link_gen="tb4",
-        transport="ibv",
-        bandwidth_bps=40_000_000_000,
-        effective_bw_gbs=4.74,
-        hop_alpha_us=4.92,
-        post_alpha_us=0.190,
+    "cx_ib_400g": TransportProfile(
+        name="cx_ib_400g",
+        kind="infiniband_rdma",
+        rate_gbs=47.2,
+        latency_us=1.10,
+        doorbell_alpha_us=0.035,
+        lane_wr_depth=512,
+        max_qp=256,
+        max_wr_bytes=134217728,
+        zero_copy=True,
+        gpu_ring=True,
+        cpu_dram_amplification=1.0,
+        bandwidth_bps=400_000_000_000,
+        hop_alpha_us=1.10,
+        db_gather_alpha_us=1.8,
+    ),
+    "roce_25g": TransportProfile(
+        name="roce_25g",
+        kind="roce_rdma",
+        rate_gbs=2.95,
+        latency_us=3.50,
+        doorbell_alpha_us=0.080,
+        lane_wr_depth=512,
+        max_qp=128,
+        max_wr_bytes=134217728,
+        zero_copy=True,
+        gpu_ring=True,
+        cpu_dram_amplification=1.0,
+        bandwidth_bps=25_000_000_000,
+        hop_alpha_us=3.50,
+        db_gather_alpha_us=5.0,
+    ),
+    "roce_100g": TransportProfile(
+        name="roce_100g",
+        kind="roce_rdma",
+        rate_gbs=11.6,
+        latency_us=2.40,
+        doorbell_alpha_us=0.060,
+        lane_wr_depth=512,
+        max_qp=256,
+        max_wr_bytes=134217728,
+        zero_copy=True,
+        gpu_ring=True,
+        cpu_dram_amplification=1.0,
+        bandwidth_bps=100_000_000_000,
+        hop_alpha_us=2.40,
+        db_gather_alpha_us=3.5,
+    ),
+    "pcie5_p2p": TransportProfile(
+        name="pcie5_p2p",
+        kind="pcie_p2p",
+        rate_gbs=50.0,
+        latency_us=1.0,
+        doorbell_alpha_us=0.010,
+        lane_wr_depth=512,
+        max_qp=256,
+        max_wr_bytes=134217728,
+        zero_copy=True,
+        gpu_ring=True,
+        cpu_dram_amplification=1.0,
+        bandwidth_bps=512_000_000_000,
+        hop_alpha_us=1.0,
+        db_gather_alpha_us=1.5,
+    ),
+    "nvlink": TransportProfile(
+        name="nvlink",
+        kind="nvlink",
+        rate_gbs=450.0,
+        latency_us=0.6,
+        doorbell_alpha_us=0.005,
+        lane_wr_depth=512,
+        max_qp=256,
+        max_wr_bytes=134217728,
+        zero_copy=True,
+        gpu_ring=True,
+        cpu_dram_amplification=1.0,
+        bandwidth_bps=3_600_000_000_000,
+        hop_alpha_us=0.6,
+        db_gather_alpha_us=1.0,
+    ),
+    "tb_ip_mtu9000": TransportProfile(
+        name="tb_ip_mtu9000",
+        kind="point_to_point_ip",
+        rate_gbs=4.514,
+        latency_us=44.3,
+        doorbell_alpha_us=12.0,
         lane_wr_depth=256,
-        db_gather_alpha_us=8.0,
+        max_qp=0,
+        max_wr_bytes=1048576,
+        zero_copy=False,
+        gpu_ring=False,
+        cpu_dram_amplification=2.0,
+        bandwidth_bps=40_000_000_000,
+        hop_alpha_us=44.3,
+        db_gather_alpha_us=48.0,
+    ),
+    "eth_1g_switch": TransportProfile(
+        name="eth_1g_switch",
+        kind="port_capacitated_switch",
+        rate_gbs=0.118,
+        latency_us=294.0,
+        doorbell_alpha_us=40.0,
+        lane_wr_depth=128,
+        max_qp=0,
+        max_wr_bytes=1048576,
+        zero_copy=False,
+        gpu_ring=False,
+        cpu_dram_amplification=2.0,
+        bandwidth_bps=1_000_000_000,
+        hop_alpha_us=294.0,
+        db_gather_alpha_us=120.0,
+    ),
+    "wifi_en1": TransportProfile(
+        name="wifi_en1",
+        kind="shared_wireless_medium",
+        rate_gbs=0.009,
+        latency_us=5619.0,
+        doorbell_alpha_us=250.0,
+        lane_wr_depth=64,
+        max_qp=0,
+        max_wr_bytes=65536,
+        zero_copy=False,
+        gpu_ring=False,
+        cpu_dram_amplification=2.0,
+        bandwidth_bps=100_000_000,
+        hop_alpha_us=5619.0,
+        db_gather_alpha_us=1000.0,
     ),
 }
 
 
-def resolve_link_transport_profile(
+def resolve_transport_profile(
     bandwidth_bps: int | float,
     transport: str = "ibv",
-) -> LinkTransportProfile:
-    """Resolve deterministic calibrated hardware x transport profile from link speed and transport."""
+    *,
+    name: str | None = None,
+) -> TransportProfile:
+    """Resolve deterministic calibrated fleet ``TransportProfile`` from name or (transport, bandwidth_bps)."""
+    if name:
+        n_raw = str(name).strip()
+        n_key = n_raw.lower().replace("-", "_")
+        if n_raw in FLEET_TRANSPORT_PROFILES:
+            return FLEET_TRANSPORT_PROFILES[n_raw]
+        if n_key in FLEET_TRANSPORT_PROFILES:
+            return FLEET_TRANSPORT_PROFILES[n_key]
+
     tr_raw = str(transport or "ibv").strip().lower()
-    tr = "direct-nhi" if tr_raw in ("direct-nhi", "direct_nhi", "nhi") else "ibv"
+    tr_key = tr_raw.replace("-", "_")
+    if tr_raw in FLEET_TRANSPORT_PROFILES:
+        return FLEET_TRANSPORT_PROFILES[tr_raw]
+    if tr_key in FLEET_TRANSPORT_PROFILES:
+        return FLEET_TRANSPORT_PROFILES[tr_key]
+
     bw = float(bandwidth_bps)
+    nom_rate_gbs = max(0.05, (bw / 8e9) * 0.948)
+    bw_int = max(0, int(round(bw)))
+
+    if tr_key in ("nvlink", "nvswitch", "nv_link"):
+        return FLEET_TRANSPORT_PROFILES["nvlink"]
+
+    if tr_key in ("pcie", "pcie5", "pcie_p2p", "pcie5_p2p", "p2p"):
+        return FLEET_TRANSPORT_PROFILES["pcie5_p2p"]
+
+    if tr_key in ("wifi", "wlan", "en1"):
+        return FLEET_TRANSPORT_PROFILES["wifi_en1"]
+
+    if tr_key in ("roce", "rocev2", "roce_v2"):
+        if bw >= 75e9:
+            return FLEET_TRANSPORT_PROFILES["roce_100g"]
+        if bw >= 20e9:
+            return FLEET_TRANSPORT_PROFILES["roce_25g"]
+        return TransportProfile(
+            name=f"roce_{max(1, int(round(bw / 1e9)))}g",
+            kind="roce_rdma",
+            rate_gbs=nom_rate_gbs,
+            latency_us=4.0,
+            doorbell_alpha_us=0.090,
+            lane_wr_depth=512,
+            max_qp=128,
+            max_wr_bytes=134217728,
+            zero_copy=True,
+            gpu_ring=True,
+            cpu_dram_amplification=1.0,
+            bandwidth_bps=bw_int,
+            hop_alpha_us=4.0,
+            db_gather_alpha_us=6.0,
+        )
+
+    if tr_key in ("ib", "infiniband", "connectx", "cx", "mlx", "mlx5", "rdma"):
+        if bw >= 300e9:
+            return FLEET_TRANSPORT_PROFILES["cx_ib_400g"]
+        if bw >= 150e9:
+            return FLEET_TRANSPORT_PROFILES["cx_ib_200g"]
+        if bw >= 90e9:
+            return FLEET_TRANSPORT_PROFILES["cx_ib_100g"]
+        if tr_key == "rdma":
+            if bw >= 60e9:
+                return FLEET_TRANSPORT_PROFILES["tb5_ibv"]
+            if bw >= 20e9:
+                return FLEET_TRANSPORT_PROFILES["tb4_ibv"]
+        return TransportProfile(
+            name=f"cx_ib_{max(1, int(round(bw / 1e9)))}g",
+            kind="infiniband_rdma",
+            rate_gbs=nom_rate_gbs,
+            latency_us=1.80,
+            doorbell_alpha_us=0.060,
+            lane_wr_depth=512,
+            max_qp=256,
+            max_wr_bytes=134217728,
+            zero_copy=True,
+            gpu_ring=True,
+            cpu_dram_amplification=1.0,
+            bandwidth_bps=bw_int,
+            hop_alpha_us=1.80,
+            db_gather_alpha_us=3.0,
+        )
+
+    if tr_key in ("direct_nhi", "nhi", "el0_nhi"):
+        if bw >= 60e9:
+            return FLEET_TRANSPORT_PROFILES["tb5_direct_nhi"]
+        if bw >= 20e9:
+            return FLEET_TRANSPORT_PROFILES["tb4_direct_nhi"]
+        return TransportProfile(
+            name=f"direct_nhi_{max(1, int(round(bw / 1e9)))}g",
+            kind="point_to_point_el0_nhi",
+            rate_gbs=nom_rate_gbs,
+            latency_us=3.0,
+            doorbell_alpha_us=0.015,
+            lane_wr_depth=254,
+            max_qp=9,
+            max_wr_bytes=33554432,
+            zero_copy=True,
+            gpu_ring=True,
+            cpu_dram_amplification=1.0,
+            bandwidth_bps=bw_int,
+            hop_alpha_us=3.0,
+            db_gather_alpha_us=2.5,
+        )
+
+    if tr_key in ("tb_ip", "tb4_ip", "tb5_ip", "tb4_ip_mtu9000", "ip"):
+        if bw <= 0.0 or (20e9 <= bw < 60e9):
+            return FLEET_TRANSPORT_PROFILES["tb_ip_mtu9000"]
+        if bw >= 60e9:
+            return TransportProfile(
+                name="tb5_ip_mtu9000",
+                kind="point_to_point_ip",
+                rate_gbs=nom_rate_gbs,
+                latency_us=44.3,
+                doorbell_alpha_us=12.0,
+                lane_wr_depth=256,
+                max_qp=0,
+                max_wr_bytes=1048576,
+                zero_copy=False,
+                gpu_ring=False,
+                cpu_dram_amplification=2.0,
+                bandwidth_bps=bw_int,
+                hop_alpha_us=44.3,
+                db_gather_alpha_us=48.0,
+            )
+
+    if tr_key in ("eth", "ethernet", "switch", "tcp"):
+        if 0.0 < bw <= 1.5e9:
+            return FLEET_TRANSPORT_PROFILES["eth_1g_switch"]
+        lat = 25.0 if bw >= 10e9 else 294.0
+        db_a = 12.0 if bw >= 10e9 else 40.0
+        dbg_a = 48.0 if bw >= 10e9 else 120.0
+        return TransportProfile(
+            name=f"eth_{max(1, int(round(bw / 1e9)))}g",
+            kind="port_capacitated_switch",
+            rate_gbs=nom_rate_gbs,
+            latency_us=lat,
+            doorbell_alpha_us=db_a,
+            lane_wr_depth=128,
+            max_qp=0,
+            max_wr_bytes=1048576,
+            zero_copy=False,
+            gpu_ring=False,
+            cpu_dram_amplification=2.0,
+            bandwidth_bps=bw_int,
+            hop_alpha_us=lat,
+            db_gather_alpha_us=dbg_a,
+        )
+
+    if bw >= 300e9:
+        return FLEET_TRANSPORT_PROFILES["cx_ib_400g"]
+    if bw >= 150e9:
+        return FLEET_TRANSPORT_PROFILES["cx_ib_200g"]
+    if bw >= 90e9:
+        return FLEET_TRANSPORT_PROFILES["cx_ib_100g"]
     if bw >= 60e9:
-        return _LINK_TRANSPORT_PROFILES[("tb5", tr)]
+        return FLEET_TRANSPORT_PROFILES["tb5_ibv"]
     if bw >= 20e9:
-        return _LINK_TRANSPORT_PROFILES[("tb4", tr)]
-    return LinkTransportProfile(
-        link_gen="eth",
-        transport=tr,
-        bandwidth_bps=max(0, int(round(bw))),
-        effective_bw_gbs=max(0.05, (bw / 8e9) * 0.948),
-        hop_alpha_us=12.0,
-        post_alpha_us=0.250,
+        return FLEET_TRANSPORT_PROFILES["tb4_ibv"]
+    return TransportProfile(
+        name=f"{tr_key or 'eth'}_{max(1, int(round(bw / 1e9)))}g",
+        kind="point_to_point_ip",
+        rate_gbs=nom_rate_gbs,
+        latency_us=12.0,
+        doorbell_alpha_us=0.250,
         lane_wr_depth=256,
+        max_qp=0,
+        max_wr_bytes=1048576,
+        zero_copy=False,
+        gpu_ring=False,
+        cpu_dram_amplification=2.0,
+        bandwidth_bps=bw_int,
+        hop_alpha_us=12.0,
         db_gather_alpha_us=12.0,
     )
 
@@ -1786,9 +2177,9 @@ class DmaDriverCaps:
     db_gather_alpha_us: float = 2.0
 
     @classmethod
-    def from_link_profiles(
+    def from_transport_profiles(
         cls,
-        profiles: Sequence[LinkTransportProfile],
+        profiles: Sequence[TransportProfile],
         *,
         structural: DmaDriverCaps | None = None,
     ) -> DmaDriverCaps:
@@ -1819,9 +2210,9 @@ class DmaDriverCaps:
             max_wrs_per_desc=int(base.max_wrs_per_desc),
             lane_wr_depth=min(max(1, int(p.lane_wr_depth)) for p in profs),
             max_row_strips=int(base.max_row_strips),
-            hop_alpha_us=max(float(p.hop_alpha_us) for p in profs),
-            doorbell_alpha_us=max(float(p.post_alpha_us) for p in profs),
-            db_gather_alpha_us=max(float(p.db_gather_alpha_us) for p in profs),
+            hop_alpha_us=max(max(0.05, float(p.eff_hop_alpha_us)) for p in profs),
+            doorbell_alpha_us=max(max(0.001, float(p.doorbell_alpha_us)) for p in profs),
+            db_gather_alpha_us=max(max(0.5, float(p.db_gather_alpha_us)) for p in profs),
         )
 
     @classmethod
@@ -1840,43 +2231,38 @@ class DmaDriverCaps:
                 for e in raw_links
             )
             if has_transport_tag:
-                link_profiles: list[LinkTransportProfile] = []
+                link_profiles: list[TransportProfile] = []
                 for e in raw_links:
                     if not isinstance(e, Sequence) or isinstance(e, (str, bytes)) or len(e) < 3:
                         continue
                     bps_raw = e[2]
                     bps = float(bps_raw) if (bps_raw is not None and float(bps_raw) > 0.0) else 40e9
                     tr = str(e[3]) if (len(e) >= 4 and e[3] is not None) else "ibv"
-                    link_profiles.append(resolve_link_transport_profile(bps, tr))
+                    link_profiles.append(resolve_transport_profile(bps, tr))
                 if link_profiles:
-                    return cls.from_link_profiles(link_profiles, structural=structural)
+                    return cls.from_transport_profiles(link_profiles, structural=structural)
 
         peers = stat.get("peers")
         if isinstance(peers, Sequence) and peers:
             peer_dicts = [p for p in peers if isinstance(p, Mapping)]
             paired_peers = [p for p in peer_dicts if p.get("phase") in (None, "PAIRED")]
             active_peers = paired_peers if paired_peers else peer_dicts
-            peer_profiles: list[LinkTransportProfile] = []
+            peer_profiles: list[TransportProfile] = []
             for p in active_peers:
                 peer_tr = p.get("transport")
                 bw = p.get("bandwidth")
                 if peer_tr is None and bw is None:
                     continue
                 bps = float(bw) if (bw is not None and float(bw) > 0.0) else 40e9
-                peer_profiles.append(resolve_link_transport_profile(bps, str(peer_tr or "ibv")))
+                peer_profiles.append(resolve_transport_profile(bps, str(peer_tr or "ibv")))
             if peer_profiles:
-                return cls.from_link_profiles(peer_profiles, structural=structural)
+                return cls.from_transport_profiles(peer_profiles, structural=structural)
 
         return structural
 
     @classmethod
     def from_transport_profile(cls, prof: TransportProfile) -> DmaDriverCaps:
-        return cls(
-            lane_wr_depth=max(1, int(prof.lane_wr_depth)),
-            hop_alpha_us=max(0.05, float(prof.latency_us)),
-            doorbell_alpha_us=max(0.001, float(prof.doorbell_alpha_us)),
-            db_gather_alpha_us=max(0.5, float(prof.latency_us) * 0.7 if prof.zero_copy else float(prof.latency_us) + 4.0),
-        )
+        return cls.from_transport_profiles((prof,))
 
     @classmethod
     def from_live_mesh0(cls, *, force_refresh: bool = False) -> DmaDriverCaps:
@@ -2645,39 +3031,6 @@ def solve_graph_transport_plan(
 
 
 @dataclass(frozen=True)
-class TransportProfile:
-    """Declarative capability profile for one physical or kernel transport driver."""
-
-    name: str
-    kind: str
-    rate_gbs: float
-    latency_us: float
-    doorbell_alpha_us: float = 0.015
-    lane_wr_depth: int = 254
-    max_qp: int = 9
-    max_wr_bytes: int = 33554432
-    zero_copy: bool = True
-    gpu_ring: bool = True
-    cpu_dram_amplification: float = 1.0
-
-    @classmethod
-    def from_dict(cls, name: str, data: Mapping[str, Any]) -> TransportProfile:
-        return cls(
-            name=str(name),
-            kind=str(data.get("kind", "point_to_point")),
-            rate_gbs=float(data["rate_gbs"]),
-            latency_us=float(data["latency_us"]),
-            doorbell_alpha_us=float(data.get("doorbell_alpha_us", 0.015)),
-            lane_wr_depth=int(data.get("lane_wr_depth", 254)),
-            max_qp=int(data.get("max_qp", 0)),
-            max_wr_bytes=int(data.get("max_wr_bytes", 1048576)),
-            zero_copy=bool(data.get("zero_copy", False)),
-            gpu_ring=bool(data.get("gpu_ring", False)),
-            cpu_dram_amplification=float(data.get("cpu_dram_amplification", 1.0)),
-        )
-
-
-@dataclass(frozen=True)
 class TransportEdgeCap:
     """One directed physical point-to-point transport edge with explicit driver capability."""
 
@@ -3292,10 +3645,10 @@ __all__ = [
     "CutCommCost",
     "DieArch",
     "DmaDriverCaps",
+    "FLEET_TRANSPORT_PROFILES",
     "HeterogeneousFabricGraph",
     "HeterogeneousStratumPlan",
     "HwOperand",
-    "LinkTransportProfile",
     "LocalKernelCost",
     "M4_PRO_NODE",
     "M5_MAX_NODE",
@@ -3330,8 +3683,8 @@ __all__ = [
     "load_node_registry_json",
     "rebalance_cluster_from_observations",
     "register_node_arch",
-    "resolve_link_transport_profile",
     "resolve_node_arch_from_model",
+    "resolve_transport_profile",
     "solve_graph_transport_plan",
     "solve_heterogeneous_stratum_partition",
     "solve_multipath_flow",

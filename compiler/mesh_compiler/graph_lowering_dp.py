@@ -70,7 +70,14 @@ from .contract_ir import (
     TensorContract,
     row_major_strides,
 )
-from .hardware_model import ClusterGraph, DmaDriverCaps, HwOperand, NodeArch
+from .hardware_model import (
+    ClusterGraph,
+    DmaDriverCaps,
+    HwOperand,
+    NodeArch,
+    TransportProfile,
+    resolve_transport_profile,
+)
 from .magnitude_ir import (
     CodedIR,
     EdgeTimingDual,
@@ -1491,6 +1498,45 @@ def _build_tile_program_for_node(
     )
 
 
+def _probe_live_mesh0_link_caps() -> tuple[float, float] | None:
+    try:
+        from .bridge import probe_live_mesh0_stat
+        stat = probe_live_mesh0_stat()
+    except Exception:
+        return None
+    if not isinstance(stat, Mapping) or not stat.get("up"):
+        return None
+    m = stat.get("map")
+    pair_bw: dict[tuple[int, int], float] = {}
+    max_lat = 0.0
+    if isinstance(m, Mapping):
+        for e in (m.get("links") or ()):
+            if not isinstance(e, Sequence) or isinstance(e, (str, bytes)) or len(e) < 3:
+                continue
+            bps = float(e[2]) if e[2] is not None else 0.0
+            if bps <= 0.0:
+                continue
+            tr = str(e[3]) if (len(e) >= 4 and e[3] is not None) else "ibv"
+            prof = resolve_transport_profile(bps, tr)
+            pair = (min(int(e[0]), int(e[1])), max(int(e[0]), int(e[1])))
+            pair_bw[pair] = pair_bw.get(pair, 0.0) + float(prof.rate_gbs)
+            max_lat = max(max_lat, float(prof.eff_hop_alpha_us))
+    if pair_bw:
+        return (min(pair_bw.values()), max_lat)
+    peer_rates: list[float] = []
+    for pr in (stat.get("peers") or ()):
+        if not isinstance(pr, Mapping):
+            continue
+        bw = pr.get("bandwidth")
+        if bw is not None and float(bw) > 0.0:
+            prof = resolve_transport_profile(float(bw), str(pr.get("transport") or "ibv"))
+            peer_rates.append(float(prof.rate_gbs))
+            max_lat = max(max_lat, float(prof.eff_hop_alpha_us))
+    if peer_rates:
+        return (min(peer_rates), max_lat)
+    return None
+
+
 def _evaluate_node_choice(
     spec: _NodeSpec,
     in_state: EdgeReprState,
@@ -1499,23 +1545,62 @@ def _evaluate_node_choice(
     plan_cache: dict[tuple[int, TensorAtom, TensorAtom], ParetoTilePlan],
     *,
     cluster: ClusterGraph | None = None,
+    fabric: Any = None,
     dma_caps: DmaDriverCaps | None = None,
+    transport_profile: TransportProfile | None = None,
+    link_bw_hint_gbs: float | None = None,
 ) -> tuple[OpNodeLoweringChoice, float]:
     """Evaluate exact node latency and fused epilogue pack cost for ``(in_state, out_state)``."""
     if spec.op_kind == "transfer":
-        eff_caps = dma_caps if dma_caps is not None else DmaDriverCaps.from_live_mesh0()
+        eff_caps = (
+            dma_caps
+            if dma_caps is not None
+            else (
+                DmaDriverCaps.from_transport_profile(transport_profile)
+                if transport_profile is not None
+                else DmaDriverCaps.from_live_mesh0()
+            )
+        )
         if cluster is not None and cluster.world_size > 1:
             link_bw_gbs = max(0.1, float(cluster.topology.bottleneck_rate_gbs(cluster.node_ids)))
             link_lat_us = max(
                 float(cluster.subgroup_diameter_us(cluster.node_ids)),
                 float(eff_caps.hop_alpha_us),
             )
+        elif fabric is not None and getattr(fabric, "links", None):
+            all_links = tuple(fabric.links)
+            inter = [lk for lk in all_links if not getattr(lk, "is_intra_node", False)]
+            active = inter if inter else list(all_links)
+            link_bws = [
+                float(lk.effective_bw_gbs()) if callable(getattr(lk, "effective_bw_gbs", None)) else float(getattr(lk, "rate_gbs", 0.0))
+                for lk in active
+            ]
+            pos_bws = [b for b in link_bws if b > 0.0]
+            if not pos_bws:
+                raise ValueError(f"Fabric has no positive-bandwidth links for transfer {spec.node_id!r}")
+            link_bw_gbs = max(0.1, min(pos_bws))
+            link_lat_us = max(
+                max((float(getattr(lk, "latency_us", 0.0)) for lk in active), default=0.0),
+                float(eff_caps.hop_alpha_us),
+            )
+        elif transport_profile is not None and float(transport_profile.rate_gbs) > 0.0:
+            link_bw_gbs = max(0.1, float(transport_profile.rate_gbs))
+            link_lat_us = max(float(transport_profile.eff_hop_alpha_us), float(eff_caps.hop_alpha_us))
+        elif link_bw_hint_gbs is not None and float(link_bw_hint_gbs) > 0.0:
+            link_bw_gbs = max(0.1, float(link_bw_hint_gbs))
+            link_lat_us = float(eff_caps.hop_alpha_us)
         elif node.inter_die_links:
-            link_bw_gbs = min(max(0.1, float(lk.rate_gbs)) for lk in node.inter_die_links) * float(node.inter_die_bw_efficiency)
+            link_bw_gbs = max(0.1, float(node.inter_die_bw_gbs))
             link_lat_us = max(float(lk.latency_us) for lk in node.inter_die_links)
         else:
-            link_bw_gbs = 4.74
-            link_lat_us = float(eff_caps.hop_alpha_us)
+            live_caps = _probe_live_mesh0_link_caps()
+            if live_caps is None:
+                raise ValueError(
+                    f"Cannot resolve transfer link bandwidth for {spec.node_id!r} on {node.sku_id!r}: "
+                    "pass cluster, resolved_fabric, transport_profile, or run on a live /mesh0 fabric"
+                )
+            link_bw_gbs = max(0.1, float(live_caps[0]))
+            link_lat_us = max(float(live_caps[1]), float(eff_caps.hop_alpha_us))
         wire_bytes = float(max(1, spec.out_elems)) * in_state.bytes_per_elem
         if spec.wire_hadamard_legal and in_state.is_fwht64 and in_state.bytes_per_elem >= 2.0:
             wire_bytes *= 0.5
@@ -1920,6 +2005,8 @@ def solve_graph_lowering_plan(
     pinned_edge_states: Mapping[str, EdgeReprState] | None = None,
     cluster: ClusterGraph | None = None,
     dma_caps: DmaDriverCaps | None = None,
+    fabric: Any = None,
+    transport_profile: TransportProfile | None = None,
 ) -> GraphLoweringPlan:
     """Solve exact graph-level ``(Basis, Gauge, Codec)`` seam DP over ``ir_graph``.
 
@@ -1982,11 +2069,18 @@ def solve_graph_lowering_plan(
 
     # 1. Precompute feasible (s_in, s_out) choices per node via Phase-1 legality + Pareto solver
     eff_cluster = cluster if cluster is not None else ir_graph.metadata.get("cluster_graph")
+    eff_fabric = fabric if fabric is not None else ir_graph.metadata.get("resolved_fabric")
+    eff_tp = transport_profile if transport_profile is not None else ir_graph.metadata.get("transport_profile")
+    eff_link_hint = ir_graph.metadata.get("link_gbs")
     eff_dma_caps = (
         dma_caps
         if dma_caps is not None
-        else getattr(ir_graph.metadata.get("resolved_fabric"), "dma_caps", None)
-        or DmaDriverCaps.from_live_mesh0()
+        else (
+            DmaDriverCaps.from_transport_profile(eff_tp)
+            if eff_tp is not None
+            else getattr(eff_fabric, "dma_caps", None)
+            or DmaDriverCaps.from_live_mesh0()
+        )
     )
     plan_cache: dict[tuple[int, TensorAtom, TensorAtom], ParetoTilePlan] = {}
     node_options: dict[int, list[tuple[OpNodeLoweringChoice, float]]] = {}
@@ -2023,7 +2117,10 @@ def solve_graph_lowering_plan(
                         node,
                         plan_cache,
                         cluster=eff_cluster,
+                        fabric=eff_fabric,
                         dma_caps=eff_dma_caps,
+                        transport_profile=eff_tp,
+                        link_bw_hint_gbs=eff_link_hint,
                     )
                 )
         node_options[u] = opts
@@ -2750,6 +2847,8 @@ def compile_to_solved_tile_graph(
     timing_duals_summary: Mapping[str, Mapping[str, Any]] | None = None,
     cluster: ClusterGraph | None = None,
     dma_caps: DmaDriverCaps | None = None,
+    fabric: Any = None,
+    transport_profile: TransportProfile | None = None,
 ) -> SolvedTileGraph:
     """Compile a ``MeshIRGraph`` or sealed ``CodedIR`` into a ``SolvedTileGraph``."""
     if not isinstance(ir_graph, MeshIRGraph):
@@ -2765,6 +2864,10 @@ def compile_to_solved_tile_graph(
             run_egraph=run_egraph,
             state_pairs=state_pairs,
             persistent_ports=persistent_ports,
+            cluster=cluster,
+            dma_caps=dma_caps,
+            fabric=fabric,
+            transport_profile=transport_profile,
         )
 
     eff_duals_summary: dict[str, dict[str, Any]] | None = (
@@ -2791,6 +2894,8 @@ def compile_to_solved_tile_graph(
         pinned_edge_states=pinned_edge_states,
         cluster=cluster,
         dma_caps=dma_caps,
+        fabric=fabric,
+        transport_profile=transport_profile,
     )
 
     if not ir_graph.nodes:
@@ -3427,6 +3532,10 @@ def compile_coded_ir_to_solved_tile_graph(
     state_pairs: Sequence[tuple[str, str]] = (),
     persistent_ports: Sequence[PersistentStatePort] = (),
     timing_duals: Mapping[str, EdgeTimingDual] | None = None,
+    cluster: ClusterGraph | None = None,
+    dma_caps: DmaDriverCaps | None = None,
+    fabric: Any = None,
+    transport_profile: TransportProfile | None = None,
 ) -> SolvedTileGraph:
     """Strictly sealed ``CodedIR -> SolvedTileGraph`` lowering boundary.
 
@@ -3450,6 +3559,10 @@ def compile_coded_ir_to_solved_tile_graph(
     )
     eff_cands = (*base_cands, *extra_cands)
     duals_src = timing_duals if timing_duals is not None else (cir.alg_ir.timing_duals or None)
+    if duals_src:
+        dual_link_bws = [float(d.link_gbs) for d in duals_src.values() if float(getattr(d, "link_gbs", 0.0)) > 0.0]
+        if dual_link_bws and "link_gbs" not in mesh_graph.metadata:
+            mesh_graph.metadata["link_gbs"] = min(dual_link_bws)
     duals_summary: dict[str, dict[str, Any]] | None = {
         eid: {
             "shadow_price_us_per_byte": round(float(d.shadow_price_us_per_byte), 12),
@@ -3473,6 +3586,10 @@ def compile_coded_ir_to_solved_tile_graph(
         pinned_edge_states=pinned,
         extensive_digest=cir.alg_ir.structural_hash(),
         timing_duals_summary=duals_summary,
+        cluster=cluster,
+        dma_caps=dma_caps,
+        fabric=fabric,
+        transport_profile=transport_profile,
     )
 
 
