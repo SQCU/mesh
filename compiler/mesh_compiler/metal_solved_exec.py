@@ -1506,7 +1506,7 @@ class CompiledMetalSolvedGraph:
                 for nd in graph_or_solved.nodes
             ]
             copied_values = {
-                k: replace(v, metadata=dict(v.metadata))
+                k: (replace(v, metadata=dict(v.metadata)) if hasattr(v, "metadata") else replace(v))
                 for k, v in graph_or_solved.values.items()
             }
             work_graph = graph_or_solved.derive(
