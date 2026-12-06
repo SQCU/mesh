@@ -38,59 +38,27 @@ from typing import Any
 
 from .algebra import ALG_C0_COMM, ALG_C1_LIFTED, RED_SUM_F32
 from .basis_gauge_types import (
-    FWHT64_FRAME,
-    IDENTITY_BASIS_TYPE,
-    AlgebraicFrame,
-    BasisGaugeTypeError,
-    CollectiveAxisPayload,
-    DiagGauge,
-    DiagonalGaugePayload,
-    ENodePayload,
-    FoldMonoidPayload,
-    GenericENodePayload,
-    OrthoBasisPayload,
-    check_monoid_fold,
-    parse_enode_payload,
+    FWHT64_FRAME, IDENTITY_BASIS_TYPE, AlgebraicFrame, BasisGaugeTypeError,
+    CollectiveAxisPayload, DiagGauge, DiagonalGaugePayload, ENodePayload,
+    FoldMonoidPayload, GenericENodePayload, OrthoBasisPayload,
+    check_monoid_fold, parse_enode_payload,
 )
 from .codec_algebra import (
-    ATOM_FP4_E2M1,
-    ATOM_FP8_E4M3,
-    ATOM_INT6,
-    ATOM_INT8,
-    ATOM_WIRE_BF16,
-    CodecExpr,
-    DiagonalGauge,
-    OrthoWrap,
-    WireCodecExpr,
-    can_absorb_ortho_into_weight,
-    effective_bpe,
-    evaluate_operator_moments,
-    is_homomorphic_for_monoid,
-    is_ortho_invariant_op,
+    ATOM_FP4_E2M1, ATOM_FP8_E4M3, ATOM_INT6, ATOM_INT8, ATOM_WIRE_BF16,
+    CodecExpr, DiagonalGauge, OrthoWrap, WireCodecExpr,
+    can_absorb_ortho_into_weight, effective_bpe, evaluate_operator_moments,
+    is_homomorphic_for_monoid, is_ortho_invariant_op,
 )
 from .codec_registry import (
-    CODEC_DEFINITIONS,
-    IDENTITY_BASIS,
-    RAD_FWHT64_BASIS,
-    EquivalenceWitness,
-    KVViewMode,
+    CODEC_DEFINITIONS, IDENTITY_BASIS, RAD_FWHT64_BASIS, EquivalenceWitness, KVViewMode,
 )
 from .hardware_model import (
-    ClusterGraph,
-    DmaDriverCaps,
-    NodeArch,
-    TransportProfile,
-    resolve_node_arch_from_model,
-    resolve_transport_profile,
+    ClusterGraph, DmaDriverCaps, NodeArch, TransportProfile,
+    resolve_node_arch_from_model, resolve_transport_profile,
 )
 from .placement_ir import (
-    DeviceMesh,
-    OpAlgebraicKind,
-    ReshardMorphism,
-    TensorType,
-    TypedIRNode,
-    TypedLayerGraph,
-    type_check_graph,
+    DeviceMesh, OpAlgebraicKind, ReshardMorphism, TensorType,
+    TypedIRNode, TypedLayerGraph, type_check_graph,
 )
 
 
@@ -481,75 +449,37 @@ def run_weak_bisim_rewrites(
 # Orthogonal/Hadamard, Adjoint/Contravariant & Fabric-Codec Identities
 # ============================================================================
 
-DEFAULT_EGRAPH_RULE_GROUPS: frozenset[str] = frozenset(
-    {
-        "weak_bisim",
-        "collective_monoid",
-        "ortho_hadamard",
-        "adjoint",
-        "rope_so2",
-        "diag_gauge",
-        "quant_gather_layout",
-    }
-)
+DEFAULT_EGRAPH_RULE_GROUPS: frozenset[str] = frozenset({
+    "weak_bisim", "collective_monoid", "ortho_hadamard", "adjoint",
+    "rope_so2", "diag_gauge", "quant_gather_layout",
+})
 
 _ADJOINT_OP_MAP: dict[str, str] = {
-    "fwht64": "fwht64",
-    "fwht": "fwht",
-    "ifwht64": "ifwht64",
-    "inv_fwht": "inv_fwht",
-    "rope": "rope_inv",
-    "rope_inv": "rope",
-    "diag_gauge": "diag_gauge",
-    "diag_gauge_inv": "diag_gauge_inv",
-    "allgather": "reducescatter_sum",
-    "reducescatter_sum": "allgather",
-    "broadcast": "allreduce_sum",
-    "allreduce_sum": "allreduce_sum",
-    "allreduce": "allreduce",
-    "alltoall": "alltoall_t",
-    "alltoall_t": "alltoall",
-    "affine_scan_fwd": "affine_scan_rev",
-    "affine_scan_rev": "affine_scan_fwd",
+    "fwht64": "fwht64", "fwht": "fwht", "ifwht64": "ifwht64", "inv_fwht": "inv_fwht",
+    "rope": "rope_inv", "rope_inv": "rope",
+    "diag_gauge": "diag_gauge", "diag_gauge_inv": "diag_gauge_inv",
+    "allgather": "reducescatter_sum", "reducescatter_sum": "allgather",
+    "broadcast": "allreduce_sum", "allreduce_sum": "allreduce_sum", "allreduce": "allreduce",
+    "alltoall": "alltoall_t", "alltoall_t": "alltoall",
+    "affine_scan_fwd": "affine_scan_rev", "affine_scan_rev": "affine_scan_fwd",
     "online_softmax_cp": "c0_sum_dq_rs_dkv",
 }
 
 _REV_ADJOINT_1ARY_MAP: dict[str, str] = {
-    "reducescatter_sum": "allgather",
-    "allgather": "reducescatter_sum",
-    "allreduce_sum": "allreduce_sum",
-    "alltoall_t": "alltoall",
-    "alltoall": "alltoall_t",
-    "affine_scan_rev": "affine_scan_fwd",
-    "affine_scan_fwd": "affine_scan_rev",
-    "fwht64": "fwht64",
-    "rope_inv": "rope",
-    "rope": "rope_inv",
-    "diag_gauge": "diag_gauge",
-    "diag_gauge_inv": "diag_gauge_inv",
+    "reducescatter_sum": "allgather", "allgather": "reducescatter_sum",
+    "allreduce_sum": "allreduce_sum", "alltoall_t": "alltoall", "alltoall": "alltoall_t",
+    "affine_scan_rev": "affine_scan_fwd", "affine_scan_fwd": "affine_scan_rev",
+    "fwht64": "fwht64", "rope_inv": "rope", "rope": "rope_inv",
+    "diag_gauge": "diag_gauge", "diag_gauge_inv": "diag_gauge_inv",
 }
 
 _FWHT_OPS: frozenset[str] = frozenset({"fwht64", "ifwht64", "fwht", "inv_fwht"})
-_COLLECTIVE_OPS: frozenset[str] = frozenset(
-    {
-        "allreduce_sum",
-        "allreduce",
-        "reducescatter_sum",
-        "reducescatter",
-        "allgather",
-        "broadcast",
-        "alltoall",
-        "alltoall_t",
-        "ep_dispatch",
-        "affine_scan_fwd",
-        "affine_scan_rev",
-        "online_softmax_cp",
-        "c0_sum_dq_rs_dkv",
-    }
-)
-_QUANT_CODEC_OPS: frozenset[str] = frozenset(
-    {"quant", "quant_nvfp4", "codec", "wire_encode", "wire_codec"}
-)
+_COLLECTIVE_OPS: frozenset[str] = frozenset({
+    "allreduce_sum", "allreduce", "reducescatter_sum", "reducescatter", "allgather",
+    "broadcast", "alltoall", "alltoall_t", "ep_dispatch", "affine_scan_fwd",
+    "affine_scan_rev", "online_softmax_cp", "c0_sum_dq_rs_dkv",
+})
+_QUANT_CODEC_OPS: frozenset[str] = frozenset({"quant", "quant_nvfp4", "codec", "wire_encode", "wire_codec"})
 
 
 def adjoint_op(op_name: str) -> str | None:
@@ -738,7 +668,7 @@ def _probe_live_mesh0_fabric_stats() -> tuple[float | None, float | None, NodeAr
     try:
         from .bridge import probe_live_mesh0_stat
         stat = probe_live_mesh0_stat()
-    except Exception:
+    except (ImportError, OSError, KeyError, ValueError, RuntimeError):
         stat = None
     bw_gbs: float | None = None
     alpha_us: float | None = None
@@ -789,12 +719,12 @@ def _probe_live_mesh0_fabric_stats() -> tuple[float | None, float | None, NodeAr
                 except KeyError:
                     continue
     if narch is None:
+        import subprocess
         try:
-            import subprocess
             proc = subprocess.run(["sysctl", "-n", "hw.model"], capture_output=True, text=True, timeout=0.5)
             if proc.returncode == 0 and proc.stdout.strip():
                 narch = resolve_node_arch_from_model(proc.stdout.strip())
-        except Exception:
+        except (OSError, KeyError, ValueError, subprocess.SubprocessError):
             pass
     return bw_gbs, alpha_us, narch
 
@@ -1357,286 +1287,132 @@ class EGraph:
                 if self.find(cid) != cid:
                     continue
                 for nd in list(self._classes[cid]):
-                    # ---- Group 0: Core weak_bisim rules ----
                     if en_weak:
-                        # 1. Orthogonal cancellation: inv_fwht(fwht(x)) == x
                         if nd.op == "inv_fwht" and len(nd.children) == 1:
                             for cnd in self._classes.get(self.find(nd.children[0]), ()):
                                 if cnd.op == "fwht" and len(cnd.children) == 1:
-                                    pending.append(
-                                        (cid, ENode("id", (cnd.children[0],)), "egraph:cancel_fwht")
-                                    )
+                                    pending.append((cid, ENode("id", (cnd.children[0],)), "egraph:cancel_fwht"))
                         if nd.op == "fwht" and len(nd.children) == 1:
                             for cnd in self._classes.get(self.find(nd.children[0]), ()):
                                 if cnd.op == "inv_fwht" and len(cnd.children) == 1:
-                                    pending.append(
-                                        (cid, ENode("id", (cnd.children[0],)), "egraph:cancel_fwht")
-                                    )
-                        # 2. Linear AllReduce distributivity (ALG_C0_COMM): Add(AR(a), AR(b)) == AR(Add(a, b))
+                                    pending.append((cid, ENode("id", (cnd.children[0],)), "egraph:cancel_fwht"))
                         if nd.op == "add" and len(nd.children) == 2:
-                            la = [
-                                n
-                                for n in self._classes.get(self.find(nd.children[0]), ())
-                                if n.op == "allreduce" and len(n.children) == 1
-                            ]
-                            lb = [
-                                n
-                                for n in self._classes.get(self.find(nd.children[1]), ())
-                                if n.op == "allreduce" and len(n.children) == 1
-                            ]
+                            la = [n for n in self._classes.get(self.find(nd.children[0]), ()) if n.op == "allreduce" and len(n.children) == 1]
+                            lb = [n for n in self._classes.get(self.find(nd.children[1]), ()) if n.op == "allreduce" and len(n.children) == 1]
                             for na in la:
                                 for nb in lb:
                                     if na.payload == nb.payload:
                                         s_id = self.add(ENode("add", (na.children[0], nb.children[0])))
-                                        pending.append(
-                                            (cid, ENode("allreduce", (s_id,), na.payload), "egraph:coalesce_ar")
-                                        )
-                        # 3. Elementwise-Gather commutation: SoftCap(Gather(x)) == Gather(SoftCap(x))
+                                        pending.append((cid, ENode("allreduce", (s_id,), na.payload), "egraph:coalesce_ar"))
                         if nd.op == "softcap" and len(nd.children) == 1:
                             for cnd in self._classes.get(self.find(nd.children[0]), ()):
                                 if cnd.op == "allgather" and len(cnd.children) == 1:
                                     sc_id = self.add(ENode("softcap", (cnd.children[0],), nd.payload))
-                                    pending.append(
-                                        (cid, ENode("allgather", (sc_id,), cnd.payload), "egraph:commute_softcap")
-                                    )
-                        # 4. Row-local Quant-Dispatch commutation: Quant(Dispatch(x)) == Dispatch(Quant(x))
+                                    pending.append((cid, ENode("allgather", (sc_id,), cnd.payload), "egraph:commute_softcap"))
                         if nd.op == "quant_nvfp4" and len(nd.children) == 1:
                             for cnd in self._classes.get(self.find(nd.children[0]), ()):
                                 if cnd.op == "ep_dispatch" and len(cnd.children) == 1:
                                     q_id = self.add(ENode("quant_nvfp4", (cnd.children[0],), nd.payload))
-                                    pending.append(
-                                        (cid, ENode("ep_dispatch", (q_id,), cnd.payload), "egraph:commute_quant")
-                                    )
-                        # 5. Weak-bisim tau-barrier elimination: SeqBarrier(a, b, disjoint=True) == Par(a, b)
+                                    pending.append((cid, ENode("ep_dispatch", (q_id,), cnd.payload), "egraph:commute_quant"))
                         if nd.op == "seq_barrier" and len(nd.children) == 2:
-                            pdict = _payload_to_dict(nd.payload)
-                            if pdict.get("disjoint_extents") is True:
-                                pending.append(
-                                    (cid, ENode("par", nd.children), "egraph:elim_spurious_barrier")
-                                )
+                            if _payload_to_dict(nd.payload).get("disjoint_extents") is True:
+                                pending.append((cid, ENode("par", nd.children), "egraph:elim_spurious_barrier"))
 
-                    # ---- Group 1: Collective & Monoid Algebra ----
                     if en_coll:
-                        # Linearity of C0 reductions:
-                        #   allreduce_sum(add(x, y)) <-> add(allreduce_sum(x), allreduce_sum(y))
                         if nd.op == "allreduce_sum" and len(nd.children) == 1:
                             for cnd in self._classes.get(self.find(nd.children[0]), ()):
                                 if cnd.op == "add" and len(cnd.children) == 2:
                                     ar_a = self.add(ENode("allreduce_sum", (cnd.children[0],), nd.payload))
                                     ar_b = self.add(ENode("allreduce_sum", (cnd.children[1],), nd.payload))
-                                    pending.append(
-                                        (cid, ENode("add", (ar_a, ar_b), cnd.payload), "egraph:distribute_ar_sum")
-                                    )
+                                    pending.append((cid, ENode("add", (ar_a, ar_b), cnd.payload), "egraph:distribute_ar_sum"))
                         if nd.op == "add" and len(nd.children) == 2:
-                            la_s = [
-                                n
-                                for n in self._classes.get(self.find(nd.children[0]), ())
-                                if n.op == "allreduce_sum" and len(n.children) == 1
-                            ]
-                            lb_s = [
-                                n
-                                for n in self._classes.get(self.find(nd.children[1]), ())
-                                if n.op == "allreduce_sum" and len(n.children) == 1
-                            ]
+                            la_s = [n for n in self._classes.get(self.find(nd.children[0]), ()) if n.op == "allreduce_sum" and len(n.children) == 1]
+                            lb_s = [n for n in self._classes.get(self.find(nd.children[1]), ()) if n.op == "allreduce_sum" and len(n.children) == 1]
                             for na in la_s:
                                 for nb in lb_s:
                                     if na.payload == nb.payload:
-                                        s_id = self.add(
-                                            ENode("add", (na.children[0], nb.children[0]), nd.payload)
-                                        )
-                                        pending.append(
-                                            (
-                                                cid,
-                                                ENode("allreduce_sum", (s_id,), na.payload),
-                                                "egraph:coalesce_ar_sum",
-                                            )
-                                        )
+                                        s_id = self.add(ENode("add", (na.children[0], nb.children[0]), nd.payload))
+                                        pending.append((cid, ENode("allreduce_sum", (s_id,), na.payload), "egraph:coalesce_ar_sum"))
 
-                        # Factorization: allreduce_sum(x) <-> allgather(reducescatter_sum(x))
                         if nd.op == "allreduce_sum" and len(nd.children) == 1:
                             rs_id = self.add(ENode("reducescatter_sum", nd.children, nd.payload))
-                            pending.append(
-                                (cid, ENode("allgather", (rs_id,), nd.payload), "egraph:factor_ar_to_ag_rs")
-                            )
+                            pending.append((cid, ENode("allgather", (rs_id,), nd.payload), "egraph:factor_ar_to_ag_rs"))
                         if nd.op == "allgather" and len(nd.children) == 1:
                             for cnd in self._classes.get(self.find(nd.children[0]), ()):
-                                if (
-                                    cnd.op == "reducescatter_sum"
-                                    and len(cnd.children) == 1
-                                    and _same_collective_group(nd.payload, cnd.payload)
-                                    and nd.payload == cnd.payload
-                                ):
-                                    pending.append(
-                                        (
-                                            cid,
-                                            ENode("allreduce_sum", cnd.children, nd.payload),
-                                            "egraph:fuse_ag_rs_to_ar",
-                                        )
-                                    )
+                                if (cnd.op == "reducescatter_sum" and len(cnd.children) == 1
+                                        and _same_collective_group(nd.payload, cnd.payload) and nd.payload == cnd.payload):
+                                    pending.append((cid, ENode("allreduce_sum", cnd.children, nd.payload), "egraph:fuse_ag_rs_to_ar"))
 
-                        # Cancellation: reducescatter_sum(allgather(x)) -> x (same axis/group)
                         if nd.op == "reducescatter_sum" and len(nd.children) == 1:
                             for cnd in self._classes.get(self.find(nd.children[0]), ()):
-                                if (
-                                    cnd.op == "allgather"
-                                    and len(cnd.children) == 1
-                                    and _same_collective_group(nd.payload, cnd.payload)
-                                ):
-                                    pending.append(
-                                        (cid, ENode("id", (cnd.children[0],)), "egraph:cancel_rs_ag")
-                                    )
+                                if cnd.op == "allgather" and len(cnd.children) == 1 and _same_collective_group(nd.payload, cnd.payload):
+                                    pending.append((cid, ENode("id", (cnd.children[0],)), "egraph:cancel_rs_ag"))
 
-                        # Elementwise commutation:
-                        #   allgather(softcap(x)) <-> softcap(allgather(x))
-                        #   allgather(quant(x))   <-> quant(allgather(x))
                         if nd.op == "allgather" and len(nd.children) == 1:
                             for cnd in self._classes.get(self.find(nd.children[0]), ()):
                                 if cnd.op == "softcap" and len(cnd.children) == 1:
                                     ag_id = self.add(ENode("allgather", (cnd.children[0],), nd.payload))
-                                    pending.append(
-                                        (cid, ENode("softcap", (ag_id,), cnd.payload), "egraph:commute_ag_softcap")
-                                    )
+                                    pending.append((cid, ENode("softcap", (ag_id,), cnd.payload), "egraph:commute_ag_softcap"))
                                 if cnd.op in ("quant", "quant_nvfp4") and len(cnd.children) == 1:
                                     ag_id = self.add(ENode("allgather", (cnd.children[0],), nd.payload))
-                                    pending.append(
-                                        (cid, ENode(cnd.op, (ag_id,), cnd.payload), "egraph:commute_ag_quant")
-                                    )
+                                    pending.append((cid, ENode(cnd.op, (ag_id,), cnd.payload), "egraph:commute_ag_quant"))
                         if nd.op in ("quant", "quant_nvfp4") and len(nd.children) == 1:
                             for cnd in self._classes.get(self.find(nd.children[0]), ()):
                                 if cnd.op == "allgather" and len(cnd.children) == 1:
                                     q_id = self.add(ENode(nd.op, (cnd.children[0],), nd.payload))
-                                    pending.append(
-                                        (cid, ENode("allgather", (q_id,), cnd.payload), "egraph:commute_quant_ag")
-                                    )
+                                    pending.append((cid, ENode("allgather", (q_id,), cnd.payload), "egraph:commute_quant_ag"))
 
-                    # ---- Group 2: Orthogonal Basis & Hadamard Homomorphism ----
                     if en_ortho:
-                        # Involution: fwht64(fwht64(x)) -> x, ifwht64(fwht64(x)) -> x, etc.
                         if nd.op in ("fwht64", "ifwht64") and len(nd.children) == 1:
                             nd_axis = _payload_to_dict(nd.payload).get("axis")
                             for cnd in self._classes.get(self.find(nd.children[0]), ()):
-                                if (
-                                    cnd.op in ("fwht64", "ifwht64")
-                                    and len(cnd.children) == 1
-                                    and (
-                                        nd.payload == cnd.payload
-                                        or not nd.payload
-                                        or not cnd.payload
-                                        or nd_axis == _payload_to_dict(cnd.payload).get("axis")
-                                    )
-                                ):
-                                    pending.append(
-                                        (cid, ENode("id", (cnd.children[0],)), "egraph:fwht64_involution")
-                                    )
-                        # Weight absorption involution: absorb_fwht64(absorb_fwht64(W)) -> W
+                                if (cnd.op in ("fwht64", "ifwht64") and len(cnd.children) == 1
+                                        and (nd.payload == cnd.payload or not nd.payload or not cnd.payload
+                                             or nd_axis == _payload_to_dict(cnd.payload).get("axis"))):
+                                    pending.append((cid, ENode("id", (cnd.children[0],)), "egraph:fwht64_involution"))
                         if nd.op == "absorb_fwht64" and len(nd.children) == 1:
                             for cnd in self._classes.get(self.find(nd.children[0]), ()):
                                 if cnd.op == "absorb_fwht64" and len(cnd.children) == 1 and nd.payload == cnd.payload:
-                                    pending.append(
-                                        (cid, ENode("id", (cnd.children[0],)), "egraph:absorb_fwht64_involution")
-                                    )
+                                    pending.append((cid, ENode("id", (cnd.children[0],)), "egraph:absorb_fwht64_involution"))
 
-                        # Inner-product / norm invariance (guarded by is_ortho_invariant_op)
                         if is_ortho_invariant_op(nd.op):
                             if len(nd.children) == 1:
                                 for cnd in self._classes.get(self.find(nd.children[0]), ()):
                                     if cnd.op in _FWHT_OPS and len(cnd.children) == 1:
-                                        pending.append(
-                                            (
-                                                cid,
-                                                ENode(nd.op, (cnd.children[0],), nd.payload),
-                                                f"egraph:ortho_invariant:{nd.op}",
-                                            )
-                                        )
+                                        pending.append((cid, ENode(nd.op, (cnd.children[0],), nd.payload), f"egraph:ortho_invariant:{nd.op}"))
                             elif len(nd.children) == 2:
-                                ca_list = [
-                                    n
-                                    for n in self._classes.get(self.find(nd.children[0]), ())
-                                    if n.op in _FWHT_OPS and len(n.children) == 1
-                                ]
-                                cb_list = [
-                                    n
-                                    for n in self._classes.get(self.find(nd.children[1]), ())
-                                    if n.op in _FWHT_OPS and len(n.children) == 1
-                                ]
+                                ca_list = [n for n in self._classes.get(self.find(nd.children[0]), ()) if n.op in _FWHT_OPS and len(n.children) == 1]
+                                cb_list = [n for n in self._classes.get(self.find(nd.children[1]), ()) if n.op in _FWHT_OPS and len(n.children) == 1]
                                 for ca in ca_list:
                                     for cb in cb_list:
                                         if ca.op == cb.op and ca.payload == cb.payload:
-                                            pending.append(
-                                                (
-                                                    cid,
-                                                    ENode(nd.op, (ca.children[0], cb.children[0]), nd.payload),
-                                                    f"egraph:ortho_invariant:{nd.op}",
-                                                )
-                                            )
+                                            pending.append((cid, ENode(nd.op, (ca.children[0], cb.children[0]), nd.payload), f"egraph:ortho_invariant:{nd.op}"))
 
-                        # Weight absorption: linear(W, x) <-> linear(absorb_fwht64(W), fwht64(x))
                         if can_absorb_ortho_into_weight(nd.op) and len(nd.children) == 2:
                             w_cid, x_cid = self.find(nd.children[0]), self.find(nd.children[1])
-                            w_abs_nodes = [
-                                n
-                                for n in self._classes.get(w_cid, ())
-                                if n.op == "absorb_fwht64" and len(n.children) == 1
-                            ]
-                            x_rot_nodes = [
-                                n
-                                for n in self._classes.get(x_cid, ())
-                                if n.op in ("fwht64", "ifwht64") and len(n.children) == 1
-                            ]
-                            # Backward: linear(absorb_fwht64(W), fwht64(x)) -> linear(W, x)
+                            w_abs_nodes = [n for n in self._classes.get(w_cid, ()) if n.op == "absorb_fwht64" and len(n.children) == 1]
+                            x_rot_nodes = [n for n in self._classes.get(x_cid, ()) if n.op in ("fwht64", "ifwht64") and len(n.children) == 1]
                             for wn in w_abs_nodes:
                                 for xn in x_rot_nodes:
                                     if wn.payload == xn.payload:
-                                        pending.append(
-                                            (
-                                                cid,
-                                                ENode(nd.op, (wn.children[0], xn.children[0]), nd.payload),
-                                                f"egraph:unabsorb_fwht64:{nd.op}",
-                                            )
-                                        )
-                            # Forward: linear(W, x) -> linear(absorb_fwht64(W), fwht64(x))
-                            # Guard against re-introducing on an already absorbed+rotated pair.
+                                        pending.append((cid, ENode(nd.op, (wn.children[0], xn.children[0]), nd.payload), f"egraph:unabsorb_fwht64:{nd.op}"))
                             if not (w_abs_nodes and x_rot_nodes):
                                 w_abs = self.add(ENode("absorb_fwht64", (w_cid,)))
                                 x_rot = self.add(ENode("fwht64", (x_cid,)))
-                                pending.append(
-                                    (
-                                        cid,
-                                        ENode(nd.op, (w_abs, x_rot), nd.payload),
-                                        f"egraph:absorb_fwht64:{nd.op}",
-                                    )
-                                )
+                                pending.append((cid, ENode(nd.op, (w_abs, x_rot), nd.payload), f"egraph:absorb_fwht64:{nd.op}"))
 
-                        # Output-side weight absorption:
-                        #   fwht64(linear(W, x)) -> linear(absorb_fwht64(W, side="out"), x)
                         if nd.op in ("fwht64", "ifwht64") and len(nd.children) == 1:
                             for cnd in self._classes.get(self.find(nd.children[0]), ()):
                                 if can_absorb_ortho_into_weight(cnd.op) and len(cnd.children) == 2:
                                     w_cid = self.find(cnd.children[0])
                                     already_out_abs = any(
-                                        wn.op == "absorb_fwht64"
-                                        and _payload_to_dict(wn.payload).get("side") == "out"
+                                        wn.op == "absorb_fwht64" and _payload_to_dict(wn.payload).get("side") == "out"
                                         for wn in self._classes.get(w_cid, ())
                                     )
                                     if not already_out_abs:
-                                        w_out_abs = self.add(
-                                            ENode(
-                                                "absorb_fwht64",
-                                                (w_cid,),
-                                                (("side", "out"),),
-                                            )
-                                        )
-                                        pending.append(
-                                            (
-                                                cid,
-                                                ENode(cnd.op, (w_out_abs, cnd.children[1]), cnd.payload),
-                                                f"egraph:absorb_fwht64_out:{cnd.op}",
-                                            )
-                                        )
+                                        w_out_abs = self.add(ENode("absorb_fwht64", (w_cid,), (("side", "out"),)))
+                                        pending.append((cid, ENode(cnd.op, (w_out_abs, cnd.children[1]), cnd.payload), f"egraph:absorb_fwht64_out:{cnd.op}"))
 
-                        # Homomorphic fold lift (unary fold over decoded Hadamard wire):
-                        #   fold_monoid(ifwht64(u)) -> ifwht64(fold_monoid[skip_fwht=True](u))
-                        # Guarded strictly by codec_algebra.is_homomorphic_for_monoid!
                         if nd.op == "fold_monoid" and len(nd.children) == 1:
                             pdict = _payload_to_dict(nd.payload)
                             if not pdict.get("skip_fwht", False):
@@ -1644,64 +1420,34 @@ class EGraph:
                                 if ok:
                                     for cnd in self._classes.get(self.find(nd.children[0]), ()):
                                         if cnd.op in ("ifwht64", "fwht64", "inv_fwht") and len(cnd.children) == 1:
-                                            lifted_payload = tuple(
-                                                sorted({**pdict, "skip_fwht": True}.items())
-                                            )
-                                            inner_fold = self.add(
-                                                ENode("fold_monoid", (cnd.children[0],), lifted_payload)
-                                            )
-                                            pending.append(
-                                                (
-                                                    cid,
-                                                    ENode(cnd.op, (inner_fold,), cnd.payload),
-                                                    f"egraph:homomorphic_skip_fwht:{mk}",
-                                                )
-                                            )
+                                            lifted_payload = tuple(sorted({**pdict, "skip_fwht": True}.items()))
+                                            inner_fold = self.add(ENode("fold_monoid", (cnd.children[0],), lifted_payload))
+                                            pending.append((cid, ENode(cnd.op, (inner_fold,), cnd.payload), f"egraph:homomorphic_skip_fwht:{mk}"))
 
-                        # Mark collective as skip_fwht=True once its input linear absorbed FWHT64:
                         if nd.op in _COLLECTIVE_OPS and len(nd.children) == 1:
                             pdict = _payload_to_dict(nd.payload)
                             if not pdict.get("skip_fwht", False):
                                 has_abs_producer = any(
-                                    can_absorb_ortho_into_weight(cnd.op)
-                                    and len(cnd.children) == 2
-                                    and any(
-                                        wn.op == "absorb_fwht64"
-                                        for wn in self._classes.get(self.find(cnd.children[0]), ())
-                                    )
+                                    can_absorb_ortho_into_weight(cnd.op) and len(cnd.children) == 2
+                                    and any(wn.op == "absorb_fwht64" for wn in self._classes.get(self.find(cnd.children[0]), ()))
                                     for cnd in self._classes.get(self.find(nd.children[0]), ())
                                 )
                                 if has_abs_producer:
-                                    skip_payload = tuple(
-                                        sorted({**pdict, "skip_fwht": True}.items())
-                                    )
-                                    pending.append(
-                                        (
-                                            cid,
-                                            ENode(nd.op, nd.children, skip_payload),
-                                            f"egraph:skip_encode_fwht:{nd.op}",
-                                        )
-                                    )
+                                    skip_payload = tuple(sorted({**pdict, "skip_fwht": True}.items()))
+                                    pending.append((cid, ENode(nd.op, nd.children, skip_payload), f"egraph:skip_encode_fwht:{nd.op}"))
 
-                        # Homomorphic transfer cancellation:
-                        #   ifwht64(fold_monoid(fwht64(x), fwht64(y))) -> fold_monoid(x, y)
-                        # Guarded strictly by codec_algebra.is_homomorphic_for_monoid!
                         if nd.op in ("ifwht64", "fwht64", "inv_fwht") and len(nd.children) == 1:
                             for fnd in self._classes.get(self.find(nd.children[0]), ()):
                                 if fnd.op == "fold_monoid" and len(fnd.children) >= 1:
                                     ok, mk = _fold_monoid_is_fwht_homomorphic(fnd)
                                     if not ok:
                                         continue
-                                    unwrapped = []
-                                    all_wrapped = True
+                                    unwrapped, all_wrapped = [], True
                                     for fc in fnd.children:
                                         found_inner = None
                                         for cnd in self._classes.get(self.find(fc), ()):
-                                            if (
-                                                cnd.op in ("fwht64", "ifwht64", "fwht")
-                                                and len(cnd.children) == 1
-                                                and (cnd.payload == nd.payload or not cnd.payload)
-                                            ):
+                                            if (cnd.op in ("fwht64", "ifwht64", "fwht") and len(cnd.children) == 1
+                                                    and (cnd.payload == nd.payload or not cnd.payload)):
                                                 found_inner = cnd.children[0]
                                                 break
                                         if found_inner is None:
@@ -1709,15 +1455,8 @@ class EGraph:
                                             break
                                         unwrapped.append(found_inner)
                                     if all_wrapped:
-                                        pending.append(
-                                            (
-                                                cid,
-                                                ENode("fold_monoid", tuple(unwrapped), fnd.payload),
-                                                f"egraph:homomorphic_fwht_cancel:{mk}",
-                                            )
-                                        )
+                                        pending.append((cid, ENode("fold_monoid", tuple(unwrapped), fnd.payload), f"egraph:homomorphic_fwht_cancel:{mk}"))
 
-                    # ---- Group 3: Adjoint / Contravariant Functor Laws ----
                     if en_adj:
                         if nd.op == "adjoint" and len(nd.children) == 1:
                             child_nodes = list(self._classes.get(self.find(nd.children[0]), ()))
@@ -1725,41 +1464,19 @@ class EGraph:
                             for cnd in child_nodes:
                                 if cnd.op == "adjoint" and len(cnd.children) == 1:
                                     has_inner_adjoint = True
-                                    pending.append(
-                                        (cid, ENode("id", (cnd.children[0],)), "egraph:adjoint_involution")
-                                    )
-                            # Only push adjoint inward when inner class is not already an adjoint
-                            # (prevents non-injective broadcast->allreduce_sum from polluting double-adjoint).
+                                    pending.append((cid, ENode("id", (cnd.children[0],)), "egraph:adjoint_involution"))
                             if not has_inner_adjoint:
                                 for cnd in child_nodes:
                                     if cnd.op == "compose" and len(cnd.children) >= 2:
-                                        rev_adj = tuple(
-                                            self.add(ENode("adjoint", (c,)))
-                                            for c in reversed(cnd.children)
-                                        )
-                                        pending.append(
-                                            (
-                                                cid,
-                                                ENode("compose", rev_adj, cnd.payload),
-                                                "egraph:adjoint_contravariant",
-                                            )
-                                        )
+                                        rev_adj = tuple(self.add(ENode("adjoint", (c,))) for c in reversed(cnd.children))
+                                        pending.append((cid, ENode("compose", rev_adj, cnd.payload), "egraph:adjoint_contravariant"))
                                     dual = adjoint_op(cnd.op)
                                     if dual is not None and len(cnd.children) == 0:
-                                        pending.append(
-                                            (
-                                                cid,
-                                                ENode(dual, (), cnd.payload),
-                                                f"egraph:adjoint_{cnd.op}_to_{dual}",
-                                            )
-                                        )
-                                # Contravariant unary chain lowering:
-                                #   adjoint(f_1(f_2(...(f_k(x))...))) -> f_k^T(...(f_2^T(f_1^T(adjoint(x))))...)
+                                        pending.append((cid, ENode(dual, (), cnd.payload), f"egraph:adjoint_{cnd.op}_to_{dual}"))
                                 for spine, base_eid in self._collect_adjoint_spines(nd.children[0]):
                                     if not spine:
                                         continue
                                     cur_eid = self.add(ENode("adjoint", (base_eid,)))
-                                    # Innermost dual applied first is f_1^T, outermost is f_k^T (contravariant!)
                                     for op_i, pay_i in spine[:-1]:
                                         d_i = adjoint_op(op_i)
                                         assert d_i is not None
@@ -1767,257 +1484,90 @@ class EGraph:
                                     outer_op, outer_pay = spine[-1]
                                     outer_dual = adjoint_op(outer_op)
                                     assert outer_dual is not None
-                                    rule_tag = (
-                                        f"egraph:adjoint_{outer_op}_to_{outer_dual}"
-                                        if len(spine) == 1
-                                        else "egraph:adjoint_contravariant_chain"
-                                    )
-                                    pending.append(
-                                        (cid, ENode(outer_dual, (cur_eid,), outer_pay), rule_tag)
-                                    )
+                                    rule_tag = f"egraph:adjoint_{outer_op}_to_{outer_dual}" if len(spine) == 1 else "egraph:adjoint_contravariant_chain"
+                                    pending.append((cid, ENode(outer_dual, (cur_eid,), outer_pay), rule_tag))
 
-                        # Bidirectional reverse collective dualities on base inputs:
-                        #   dual(adjoint(x)) -> adjoint(orig(x)) when x is not itself a unary adjointable op
                         if nd.op in _REV_ADJOINT_1ARY_MAP and len(nd.children) == 1:
-                            if not (
-                                nd.op == "allreduce_sum"
-                                and self._class_contains_adjoint_of(cid, "broadcast")
-                            ):
+                            if not (nd.op == "allreduce_sum" and self._class_contains_adjoint_of(cid, "broadcast")):
                                 orig_op = _REV_ADJOINT_1ARY_MAP[nd.op]
                                 for cnd in self._classes.get(self.find(nd.children[0]), ()):
-                                    if (
-                                        cnd.op == "adjoint"
-                                        and len(cnd.children) == 1
-                                        and not self._class_contains_adjointable_unary(cnd.children[0])
-                                    ):
+                                    if (cnd.op == "adjoint" and len(cnd.children) == 1
+                                            and not self._class_contains_adjointable_unary(cnd.children[0])):
                                         fwd = self.add(ENode(orig_op, (cnd.children[0],), nd.payload))
-                                        pending.append(
-                                            (
-                                                cid,
-                                                ENode("adjoint", (fwd,)),
-                                                f"egraph:adjoint_pull_{nd.op}_to_{orig_op}",
-                                            )
-                                        )
+                                        pending.append((cid, ENode("adjoint", (fwd,)), f"egraph:adjoint_pull_{nd.op}_to_{orig_op}"))
 
-                    # ---- Group 4: RoPE SO(2)^{D/2} Morphism Laws ----
                     if en_rope:
-                        # 1. Exact inverse cancellation:
-                        #    rope_inv(rope(x)) -> x, rope(rope_inv(x)) -> x
                         if nd.op == "rope_inv" and len(nd.children) == 1:
                             for cnd in self._classes.get(self.find(nd.children[0]), ()):
-                                if (
-                                    cnd.op == "rope"
-                                    and len(cnd.children) == 1
-                                    and (
-                                        nd.payload == cnd.payload
-                                        or not nd.payload
-                                        or not cnd.payload
-                                    )
-                                ):
-                                    pending.append(
-                                        (cid, ENode("id", (cnd.children[0],)), "egraph:cancel_rope")
-                                    )
+                                if cnd.op == "rope" and len(cnd.children) == 1 and (nd.payload == cnd.payload or not nd.payload or not cnd.payload):
+                                    pending.append((cid, ENode("id", (cnd.children[0],)), "egraph:cancel_rope"))
                         if nd.op == "rope" and len(nd.children) == 1:
                             for cnd in self._classes.get(self.find(nd.children[0]), ()):
-                                if (
-                                    cnd.op == "rope_inv"
-                                    and len(cnd.children) == 1
-                                    and (
-                                        nd.payload == cnd.payload
-                                        or not nd.payload
-                                        or not cnd.payload
-                                    )
-                                ):
-                                    pending.append(
-                                        (cid, ENode("id", (cnd.children[0],)), "egraph:cancel_rope_inv")
-                                    )
+                                if cnd.op == "rope_inv" and len(cnd.children) == 1 and (nd.payload == cnd.payload or not nd.payload or not cnd.payload):
+                                    pending.append((cid, ENode("id", (cnd.children[0],)), "egraph:cancel_rope_inv"))
 
-                        # 2. SO(2)^{D/2} norm invariance:
-                        #    rms_norm(rope(x)) -> rms_norm(x), l2_norm(rope(x)) -> l2_norm(x)
-                        if (
-                            nd.op in ("rms_norm", "rmsnorm", "l2_norm", "l2norm", "grad_norm_sq", "norm_sq")
-                            and len(nd.children) == 1
-                        ):
+                        if nd.op in ("rms_norm", "rmsnorm", "l2_norm", "l2norm", "grad_norm_sq", "norm_sq") and len(nd.children) == 1:
                             for cnd in self._classes.get(self.find(nd.children[0]), ()):
                                 if cnd.op in ("rope", "rope_inv") and len(cnd.children) == 1:
-                                    pending.append(
-                                        (
-                                            cid,
-                                            ENode(nd.op, (cnd.children[0],), nd.payload),
-                                            f"egraph:rope_invariant:{nd.op}",
-                                        )
-                                    )
+                                    pending.append((cid, ENode(nd.op, (cnd.children[0],), nd.payload), f"egraph:rope_invariant:{nd.op}"))
 
-                        # 3. Relative-position inner-product homomorphism:
-                        #    dot(rope(q), rope(k)) -> dot_rel_rope(q, k)
                         if nd.op in ("dot", "dot_qk", "qk_dot") and len(nd.children) == 2:
-                            rq_list = [
-                                n
-                                for n in self._classes.get(self.find(nd.children[0]), ())
-                                if n.op == "rope" and len(n.children) == 1
-                            ]
-                            rk_list = [
-                                n
-                                for n in self._classes.get(self.find(nd.children[1]), ())
-                                if n.op == "rope" and len(n.children) == 1
-                            ]
+                            rq_list = [n for n in self._classes.get(self.find(nd.children[0]), ()) if n.op == "rope" and len(n.children) == 1]
+                            rk_list = [n for n in self._classes.get(self.find(nd.children[1]), ()) if n.op == "rope" and len(n.children) == 1]
                             for cq in rq_list:
                                 for ck in rk_list:
-                                    pending.append(
-                                        (
-                                            cid,
-                                            ENode(
-                                                "dot_rel_rope",
-                                                (cq.children[0], ck.children[0]),
-                                                nd.payload,
-                                            ),
-                                            "egraph:rope_rel_dot",
-                                        )
-                                    )
+                                    pending.append((cid, ENode("dot_rel_rope", (cq.children[0], ck.children[0]), nd.payload), "egraph:rope_rel_dot"))
 
-                        # 4. Exact SO(2) adjoint:
-                        #    adjoint(rope(x)) -> rope_inv(adjoint(x))
-                        #    adjoint(rope_inv(x)) -> rope(adjoint(x))
                         if nd.op == "adjoint" and len(nd.children) == 1:
                             for cnd in self._classes.get(self.find(nd.children[0]), ()):
                                 if cnd.op == "rope" and len(cnd.children) == 1:
                                     ax = self.add(ENode("adjoint", (cnd.children[0],)))
-                                    pending.append(
-                                        (
-                                            cid,
-                                            ENode("rope_inv", (ax,), cnd.payload),
-                                            "egraph:adjoint_rope_to_rope_inv",
-                                        )
-                                    )
+                                    pending.append((cid, ENode("rope_inv", (ax,), cnd.payload), "egraph:adjoint_rope_to_rope_inv"))
                                 elif cnd.op == "rope_inv" and len(cnd.children) == 1:
                                     ax = self.add(ENode("adjoint", (cnd.children[0],)))
-                                    pending.append(
-                                        (
-                                            cid,
-                                            ENode("rope", (ax,), cnd.payload),
-                                            "egraph:adjoint_rope_inv_to_rope",
-                                        )
-                                    )
+                                    pending.append((cid, ENode("rope", (ax,), cnd.payload), "egraph:adjoint_rope_inv_to_rope"))
 
-                    # ---- Group 5: DiagonalGauge (SmoothQuant / Po2-FP8) Morphism Laws ----
                     if en_diag:
-                        # 1. Inverse cancellation:
-                        #    diag_gauge_inv(diag_gauge(x)) -> x, diag_gauge(diag_gauge_inv(x)) -> x
                         if nd.op == "diag_gauge_inv" and len(nd.children) == 1:
                             for cnd in self._classes.get(self.find(nd.children[0]), ()):
-                                if (
-                                    cnd.op == "diag_gauge"
-                                    and len(cnd.children) == 1
-                                    and (
-                                        nd.payload == cnd.payload
-                                        or not nd.payload
-                                        or not cnd.payload
-                                    )
-                                ):
-                                    pending.append(
-                                        (cid, ENode("id", (cnd.children[0],)), "egraph:cancel_diag_gauge")
-                                    )
+                                if cnd.op == "diag_gauge" and len(cnd.children) == 1 and (nd.payload == cnd.payload or not nd.payload or not cnd.payload):
+                                    pending.append((cid, ENode("id", (cnd.children[0],)), "egraph:cancel_diag_gauge"))
                         if nd.op == "diag_gauge" and len(nd.children) == 1:
                             for cnd in self._classes.get(self.find(nd.children[0]), ()):
-                                if (
-                                    cnd.op == "diag_gauge_inv"
-                                    and len(cnd.children) == 1
-                                    and (
-                                        nd.payload == cnd.payload
-                                        or not nd.payload
-                                        or not cnd.payload
-                                    )
-                                ):
-                                    pending.append(
-                                        (cid, ENode("id", (cnd.children[0],)), "egraph:cancel_diag_gauge")
-                                    )
+                                if cnd.op == "diag_gauge_inv" and len(cnd.children) == 1 and (nd.payload == cnd.payload or not nd.payload or not cnd.payload):
+                                    pending.append((cid, ENode("id", (cnd.children[0],)), "egraph:cancel_diag_gauge"))
                         if nd.op == "absorb_diag_gauge" and len(nd.children) == 1:
                             for cnd in self._classes.get(self.find(nd.children[0]), ()):
-                                if (
-                                    cnd.op == "absorb_diag_gauge_inv"
-                                    and len(cnd.children) == 1
-                                    and nd.payload == cnd.payload
-                                ):
-                                    pending.append(
-                                        (cid, ENode("id", (cnd.children[0],)), "egraph:cancel_absorb_diag_gauge")
-                                    )
+                                if cnd.op == "absorb_diag_gauge_inv" and len(cnd.children) == 1 and nd.payload == cnd.payload:
+                                    pending.append((cid, ENode("id", (cnd.children[0],)), "egraph:cancel_absorb_diag_gauge"))
                         if nd.op == "absorb_diag_gauge_inv" and len(nd.children) == 1:
                             for cnd in self._classes.get(self.find(nd.children[0]), ()):
-                                if (
-                                    cnd.op == "absorb_diag_gauge"
-                                    and len(cnd.children) == 1
-                                    and nd.payload == cnd.payload
-                                ):
-                                    pending.append(
-                                        (cid, ENode("id", (cnd.children[0],)), "egraph:cancel_absorb_diag_gauge")
-                                    )
+                                if cnd.op == "absorb_diag_gauge" and len(cnd.children) == 1 and nd.payload == cnd.payload:
+                                    pending.append((cid, ENode("id", (cnd.children[0],)), "egraph:cancel_absorb_diag_gauge"))
 
-                        # 2. Offline weight absorption:
-                        #    linear(W, diag_gauge_inv(x)) <-> linear(absorb_diag_gauge(W), x)
                         if can_absorb_ortho_into_weight(nd.op) and len(nd.children) == 2:
                             w_cid, x_cid = self.find(nd.children[0]), self.find(nd.children[1])
                             w_nodes = list(self._classes.get(w_cid, ()))
                             x_nodes = list(self._classes.get(x_cid, ()))
-                            w_has_abs = any(
-                                wn.op in ("absorb_diag_gauge", "absorb_diag_gauge_inv")
-                                for wn in w_nodes
-                            )
-                            x_has_dg = any(
-                                xn.op in ("diag_gauge", "diag_gauge_inv") for xn in x_nodes
-                            )
-                            # Forward: linear(W, diag_gauge_inv(x0)) -> linear(absorb_diag_gauge(W), x0)
+                            w_has_abs = any(wn.op in ("absorb_diag_gauge", "absorb_diag_gauge_inv") for wn in w_nodes)
+                            x_has_dg = any(xn.op in ("diag_gauge", "diag_gauge_inv") for xn in x_nodes)
                             if not w_has_abs:
                                 for xn in x_nodes:
                                     if xn.op == "diag_gauge_inv" and len(xn.children) == 1:
-                                        w_abs = self.add(
-                                            ENode("absorb_diag_gauge", (w_cid,), xn.payload)
-                                        )
-                                        pending.append(
-                                            (
-                                                cid,
-                                                ENode(nd.op, (w_abs, xn.children[0]), nd.payload),
-                                                f"egraph:absorb_diag_gauge:{nd.op}",
-                                            )
-                                        )
+                                        w_abs = self.add(ENode("absorb_diag_gauge", (w_cid,), xn.payload))
+                                        pending.append((cid, ENode(nd.op, (w_abs, xn.children[0]), nd.payload), f"egraph:absorb_diag_gauge:{nd.op}"))
                                     elif xn.op == "diag_gauge" and len(xn.children) == 1:
-                                        w_abs = self.add(
-                                            ENode("absorb_diag_gauge_inv", (w_cid,), xn.payload)
-                                        )
-                                        pending.append(
-                                            (
-                                                cid,
-                                                ENode(nd.op, (w_abs, xn.children[0]), nd.payload),
-                                                f"egraph:absorb_diag_gauge_inv:{nd.op}",
-                                            )
-                                        )
-                            # Reverse: linear(absorb_diag_gauge(W0), x) -> linear(W0, diag_gauge_inv(x))
+                                        w_abs = self.add(ENode("absorb_diag_gauge_inv", (w_cid,), xn.payload))
+                                        pending.append((cid, ENode(nd.op, (w_abs, xn.children[0]), nd.payload), f"egraph:absorb_diag_gauge_inv:{nd.op}"))
                             if not x_has_dg:
                                 for wn in w_nodes:
                                     if wn.op == "absorb_diag_gauge" and len(wn.children) == 1:
-                                        x_inv = self.add(
-                                            ENode("diag_gauge_inv", (x_cid,), wn.payload)
-                                        )
-                                        pending.append(
-                                            (
-                                                cid,
-                                                ENode(nd.op, (wn.children[0], x_inv), nd.payload),
-                                                f"egraph:unabsorb_diag_gauge:{nd.op}",
-                                            )
-                                        )
+                                        x_inv = self.add(ENode("diag_gauge_inv", (x_cid,), wn.payload))
+                                        pending.append((cid, ENode(nd.op, (wn.children[0], x_inv), nd.payload), f"egraph:unabsorb_diag_gauge:{nd.op}"))
                                     elif wn.op == "absorb_diag_gauge_inv" and len(wn.children) == 1:
-                                        x_fwd = self.add(
-                                            ENode("diag_gauge", (x_cid,), wn.payload)
-                                        )
-                                        pending.append(
-                                            (
-                                                cid,
-                                                ENode(nd.op, (wn.children[0], x_fwd), nd.payload),
-                                                f"egraph:unabsorb_diag_gauge_inv:{nd.op}",
-                                            )
-                                        )
+                                        x_fwd = self.add(ENode("diag_gauge", (x_cid,), wn.payload))
+                                        pending.append((cid, ENode(nd.op, (wn.children[0], x_fwd), nd.payload), f"egraph:unabsorb_diag_gauge_inv:{nd.op}"))
 
-                        # 3. Q/K inner-product gauge cancellation:
-                        #    dot(diag_gauge(q), diag_gauge_inv(k)) -> dot(q, k)
                         if nd.op in ("dot", "dot_qk", "qk_dot", "softmax_qk") and len(nd.children) == 2:
                             ca_nodes = list(self._classes.get(self.find(nd.children[0]), ()))
                             cb_nodes = list(self._classes.get(self.find(nd.children[1]), ()))
@@ -2026,57 +1576,24 @@ class EGraph:
                                     continue
                                 want_op = "diag_gauge_inv" if ca.op == "diag_gauge" else "diag_gauge"
                                 for cb in cb_nodes:
-                                    if (
-                                        cb.op == want_op
-                                        and len(cb.children) == 1
-                                        and (
-                                            ca.payload == cb.payload
-                                            or not ca.payload
-                                            or not cb.payload
-                                        )
-                                    ):
-                                        pending.append(
-                                            (
-                                                cid,
-                                                ENode(
-                                                    nd.op,
-                                                    (ca.children[0], cb.children[0]),
-                                                    nd.payload,
-                                                ),
-                                                f"egraph:diag_gauge_qk_cancel:{nd.op}",
-                                            )
-                                        )
+                                    if cb.op == want_op and len(cb.children) == 1 and (ca.payload == cb.payload or not ca.payload or not cb.payload):
+                                        pending.append((cid, ENode(nd.op, (ca.children[0], cb.children[0]), nd.payload), f"egraph:diag_gauge_qk_cancel:{nd.op}"))
 
-                        # 4. Homomorphic monoid commutation:
-                        #    diag_gauge_inv(fold_monoid(diag_gauge(x), diag_gauge(y))) -> fold_monoid(x, y)
-                        #    for c0_add, c2_affine_scan (scalar AND diagonal gain!), positive c0_max/c0_min
                         if nd.op in ("diag_gauge_inv", "diag_gauge") and len(nd.children) == 1:
                             inner_dg = "diag_gauge" if nd.op == "diag_gauge_inv" else "diag_gauge_inv"
                             for fnd in self._classes.get(self.find(nd.children[0]), ()):
                                 if fnd.op == "fold_monoid" and len(fnd.children) >= 1:
-                                    ok, mk = _fold_monoid_is_diag_gauge_homomorphic(
-                                        fnd, nd.payload
-                                    )
+                                    ok, mk = _fold_monoid_is_diag_gauge_homomorphic(fnd, nd.payload)
                                     if not ok:
                                         continue
-                                    unwrapped = []
-                                    all_wrapped = True
+                                    unwrapped, all_wrapped = [], True
                                     for fc in fnd.children:
                                         found_inner = None
                                         for cnd in self._classes.get(self.find(fc), ()):
-                                            if (
-                                                cnd.op == inner_dg
-                                                and len(cnd.children) == 1
-                                                and (
-                                                    cnd.payload == nd.payload
-                                                    or not cnd.payload
-                                                    or not nd.payload
-                                                )
-                                            ):
-                                                # Check inner gauge positivity if payload specifies it
-                                                if mk in ("c0_max", "max", "c0_min", "min"):
-                                                    if _payload_to_dict(cnd.payload).get("positive") is False:
-                                                        continue
+                                            if (cnd.op == inner_dg and len(cnd.children) == 1
+                                                    and (cnd.payload == nd.payload or not cnd.payload or not nd.payload)):
+                                                if mk in ("c0_max", "max", "c0_min", "min") and _payload_to_dict(cnd.payload).get("positive") is False:
+                                                    continue
                                                 found_inner = cnd.children[0]
                                                 break
                                         if found_inner is None:
@@ -2084,146 +1601,68 @@ class EGraph:
                                             break
                                         unwrapped.append(found_inner)
                                     if all_wrapped:
-                                        pending.append(
-                                            (
-                                                cid,
-                                                ENode("fold_monoid", tuple(unwrapped), fnd.payload),
-                                                f"egraph:homomorphic_diag_gauge_cancel:{mk}",
-                                            )
-                                        )
+                                        pending.append((cid, ENode("fold_monoid", tuple(unwrapped), fnd.payload), f"egraph:homomorphic_diag_gauge_cancel:{mk}"))
 
-                        # 5. Self-adjointness D^T = D:
-                        #    adjoint(diag_gauge(x)) -> diag_gauge(adjoint(x))
                         if nd.op == "adjoint" and len(nd.children) == 1:
                             for cnd in self._classes.get(self.find(nd.children[0]), ()):
                                 if cnd.op in ("diag_gauge", "diag_gauge_inv") and len(cnd.children) == 1:
                                     ax = self.add(ENode("adjoint", (cnd.children[0],)))
-                                    pending.append(
-                                        (
-                                            cid,
-                                            ENode(cnd.op, (ax,), cnd.payload),
-                                            f"egraph:adjoint_{cnd.op}_to_{cnd.op}",
-                                        )
-                                    )
+                                    pending.append((cid, ENode(cnd.op, (ax,), cnd.payload), f"egraph:adjoint_{cnd.op}_to_{cnd.op}"))
 
-                    # ---- Group 6: Quant / Gather / Layout Commutation Laws ----
                     if en_qgl:
-                        # 1. Quant <-> EP dispatch commutation:
-                        #    quant(ep_dispatch(x)) <-> ep_dispatch(quant(x))
                         if nd.op in ("quant", "quant_nvfp4") and len(nd.children) == 1:
                             for cnd in self._classes.get(self.find(nd.children[0]), ()):
                                 if cnd.op == "ep_dispatch" and len(cnd.children) == 1:
                                     q_id = self.add(ENode(nd.op, (cnd.children[0],), nd.payload))
-                                    pending.append(
-                                        (
-                                            cid,
-                                            ENode("ep_dispatch", (q_id,), cnd.payload),
-                                            "egraph:commute_quant_ep_dispatch",
-                                        )
-                                    )
+                                    pending.append((cid, ENode("ep_dispatch", (q_id,), cnd.payload), "egraph:commute_quant_ep_dispatch"))
                                 elif cnd.op in ("gather", "allgather") and len(cnd.children) == 1:
                                     q_id = self.add(ENode(nd.op, (cnd.children[0],), nd.payload))
-                                    pending.append(
-                                        (
-                                            cid,
-                                            ENode(cnd.op, (q_id,), cnd.payload),
-                                            "egraph:commute_quant_gather",
-                                        )
-                                    )
+                                    pending.append((cid, ENode(cnd.op, (q_id,), cnd.payload), "egraph:commute_quant_gather"))
                         if nd.op in ("ep_dispatch", "gather", "allgather") and len(nd.children) == 1:
                             for cnd in self._classes.get(self.find(nd.children[0]), ()):
                                 if cnd.op in ("quant", "quant_nvfp4") and len(cnd.children) == 1:
                                     d_id = self.add(ENode(nd.op, (cnd.children[0],), nd.payload))
-                                    rule_tag = (
-                                        "egraph:uncommute_quant_ep_dispatch"
-                                        if nd.op == "ep_dispatch"
-                                        else "egraph:uncommute_quant_gather"
-                                    )
-                                    pending.append(
-                                        (
-                                            cid,
-                                            ENode(cnd.op, (d_id,), cnd.payload),
-                                            rule_tag,
-                                        )
-                                    )
+                                    rule_tag = "egraph:uncommute_quant_ep_dispatch" if nd.op == "ep_dispatch" else "egraph:uncommute_quant_gather"
+                                    pending.append((cid, ENode(cnd.op, (d_id,), cnd.payload), rule_tag))
 
-                        # 2. Gather + Residual Add + RMSNorm fusion:
-                        #    rms_norm(add(gather(x), r)) <-> fused_gather_res_norm(x, r)
                         if nd.op in ("rms_norm", "rmsnorm") and len(nd.children) == 1:
                             for add_nd in self._classes.get(self.find(nd.children[0]), ()):
                                 if add_nd.op == "add" and len(add_nd.children) == 2:
                                     for g_pos, r_pos in ((0, 1), (1, 0)):
-                                        for g_nd in self._classes.get(
-                                            self.find(add_nd.children[g_pos]), ()
-                                        ):
-                                            if (
-                                                g_nd.op in ("gather", "allgather")
-                                                and len(g_nd.children) == 1
-                                            ):
+                                        for g_nd in self._classes.get(self.find(add_nd.children[g_pos]), ()):
+                                            if g_nd.op in ("gather", "allgather") and len(g_nd.children) == 1:
                                                 fused_p = dict(_payload_to_dict(nd.payload))
                                                 fused_p.update(_payload_to_dict(g_nd.payload))
                                                 if g_nd.op == "allgather":
                                                     fused_p["collective"] = "allgather"
-                                                pending.append(
-                                                    (
-                                                        cid,
-                                                        ENode(
-                                                            "fused_gather_res_norm",
-                                                            (g_nd.children[0], add_nd.children[r_pos]),
-                                                            tuple(sorted(fused_p.items())),
-                                                        ),
-                                                        "egraph:fuse_gather_res_norm",
-                                                    )
-                                                )
+                                                pending.append((
+                                                    cid,
+                                                    ENode("fused_gather_res_norm", (g_nd.children[0], add_nd.children[r_pos]), tuple(sorted(fused_p.items()))),
+                                                    "egraph:fuse_gather_res_norm",
+                                                ))
                         if nd.op == "fused_gather_res_norm" and len(nd.children) == 2:
                             fp = _payload_to_dict(nd.payload)
                             g_op = "allgather" if fp.get("collective") == "allgather" else "gather"
-                            g_payload = tuple(
-                                (k, v) for k, v in fp.items() if k != "collective"
-                            )
+                            g_payload = tuple((k, v) for k, v in fp.items() if k != "collective")
                             g_id = self.add(ENode(g_op, (nd.children[0],), g_payload))
                             add_id = self.add(ENode("add", (g_id, nd.children[1])))
-                            pending.append(
-                                (
-                                    cid,
-                                    ENode("rms_norm", (add_id,), g_payload),
-                                    "egraph:unfuse_gather_res_norm",
-                                )
-                            )
+                            pending.append((cid, ENode("rms_norm", (add_id,), g_payload), "egraph:unfuse_gather_res_norm"))
 
-                        # 3. Zero-copy transpose absorption into LayoutMorphism:
-                        #    linear(W, transpose(x)) <-> linear_layout(W, x)
                         if nd.op in ("linear", "matmul", "gemm") and len(nd.children) == 2:
                             for t_nd in self._classes.get(self.find(nd.children[1]), ()):
                                 if t_nd.op in ("transpose", "t") and len(t_nd.children) == 1:
                                     lp = dict(_payload_to_dict(nd.payload))
                                     lp.update(_payload_to_dict(t_nd.payload))
                                     lp["layout_transposed"] = True
-                                    pending.append(
-                                        (
-                                            cid,
-                                            ENode(
-                                                "linear_layout",
-                                                (nd.children[0], t_nd.children[0]),
-                                                tuple(sorted(lp.items())),
-                                            ),
-                                            "egraph:absorb_transpose_layout",
-                                        )
-                                    )
+                                    pending.append((
+                                        cid,
+                                        ENode("linear_layout", (nd.children[0], t_nd.children[0]), tuple(sorted(lp.items()))),
+                                        "egraph:absorb_transpose_layout",
+                                    ))
                         if nd.op == "linear_layout" and len(nd.children) == 2:
-                            base_p = tuple(
-                                (k, v)
-                                for k, v in _payload_to_dict(nd.payload).items()
-                                if k != "layout_transposed"
-                            )
+                            base_p = tuple((k, v) for k, v in _payload_to_dict(nd.payload).items() if k != "layout_transposed")
                             tx_id = self.add(ENode("transpose", (nd.children[1],)))
-                            pending.append(
-                                (
-                                    cid,
-                                    ENode("linear", (nd.children[0], tx_id), base_p),
-                                    "egraph:unabsorb_transpose_layout",
-                                )
-                            )
+                            pending.append((cid, ENode("linear", (nd.children[0], tx_id), base_p), "egraph:unabsorb_transpose_layout"))
 
             before = len(self._hashcons) + len(self._witnesses)
             for cid, rhs, rule in pending:

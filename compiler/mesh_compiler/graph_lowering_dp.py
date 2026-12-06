@@ -1,29 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Graph-Level ``(Basis, Gauge, Codec)`` Seam DP & Multi-ISA Lowering Planner.
 
-Unifies Phase 1's phantom ``AlgebraicFrame`` (``BasisType``, ``GaugeType`` from
-``basis_gauge_types.py``) with the hardware-free ``NodeArch`` multi-ISA tile
-solver (``pass_select_pareto_tile_plans`` / ``LoweringISA`` from
-``tile_monoid_ir.py`` & ``solver_dispatch.py``).
-
-Core responsibilities:
-  1. ``EdgeReprState``: discrete ``(BasisType, GaugeType, exec_codomain, codec_label)``
-     state carried on every tensor edge between producer ``u`` and consumer ``v``.
-  2. ``estimate_seam_transition_us``: exact closed-form seam transition cost
-     distinguishing zero-copy identity seams (``0.0 us``), fused register-only
-     producer epilogues (``~0.08 * dram_read_us``, ``0`` extra DRAM round-trip
-     bytes), and standalone materialized convert/quant/FWHT kernels
-     (``alpha + (bytes_in + bytes_out) / (bw * eff * 1e3)``), with fail-closed
-     algebraic legality checks via ``basis_gauge_types``.
-  3. ``solve_graph_lowering_plan``: exact topological frontier/Viterbi DP over
-     ``MeshIRGraph`` DAGs minimizing::
-
-         sum_u T_node(u, s_in(u), s_out(u)) + sum_{(u, v)} T_seam(s_out(u), s_in(v))
-
-     while auditing ``eliminated_seam_bytes`` and ``eliminated_seam_us`` against
-     naive ``BF16``-at-every-boundary lowering.
-
-Pure Python stdlib + typed ``mesh_compiler`` IR only (ZERO ``numpy`` / ``torch``).
+Unifies Phase 1's phantom ``AlgebraicFrame`` (``basis_gauge_types.py``) with the
+hardware-free ``NodeArch`` multi-ISA tile solver (``tile_monoid_ir.py`` /
+``solver_dispatch.py``) via ``EdgeReprState``, closed-form seam cost modeling
+(``estimate_seam_transition_us``), and exact topological frontier/Viterbi DP
+(``solve_graph_lowering_plan``). Pure Python stdlib + typed IR only.
 """
 
 from __future__ import annotations
@@ -35,133 +17,50 @@ import math
 from typing import Any
 
 from .basis_gauge_types import (
-    AlgebraicFrame,
-    BasisGaugeTypeError,
-    BasisType,
-    DiagGauge,
-    DiagInvGauge,
-    FWHT64_BASIS_TYPE,
-    Fwht64Basis,
-    GaugeType,
-    IDENTITY_BASIS_TYPE,
-    IdentityBasis,
-    MonoidKind,
-    RopeBasis,
-    ScanGainMode,
-    SyncEdge,
-    UNIT_GAUGE_TYPE,
-    UnitGauge,
-    check_add,
-    check_c0_order_monoid,
-    check_c1_monoid,
-    check_c2_affine_scan,
-    check_c2_matrix_scan,
-    check_rms_norm,
-    derive_sync_edges_from_ops,
-    parse_scan_gain_mode,
+    AlgebraicFrame, BasisGaugeTypeError, BasisType, DiagGauge, DiagInvGauge,
+    FWHT64_BASIS_TYPE, Fwht64Basis, GaugeType, IDENTITY_BASIS_TYPE, IdentityBasis,
+    MonoidKind, RopeBasis, ScanGainMode, SyncEdge, UNIT_GAUGE_TYPE, UnitGauge,
+    check_add, check_c0_order_monoid, check_c1_monoid, check_c2_affine_scan,
+    check_c2_matrix_scan, check_rms_norm, derive_sync_edges_from_ops, parse_scan_gain_mode,
 )
 from .bisim_rewrites import canonicalize_graph_via_egraph
 from .codec_algebra import ATOM_ZERO, CodecExpr
 from .codec_registry import RAD_FWHT64_BASIS, DataDomain, StorageCodec
 from .contract_ir import (
-    MixedTensorDomain,
-    StreamingSoftmaxContract,
-    TensorAtom,
-    TensorContract,
-    row_major_strides,
+    MixedTensorDomain, StreamingSoftmaxContract, TensorAtom, TensorContract, row_major_strides,
 )
 from .hardware_model import (
-    ClusterGraph,
-    DmaDriverCaps,
-    HwOperand,
-    NodeArch,
-    TransportProfile,
-    resolve_transport_profile,
+    ClusterGraph, DmaDriverCaps, HwOperand, NodeArch, TransportProfile, resolve_transport_profile,
 )
 from .magnitude_ir import (
-    CodedIR,
-    EdgeTimingDual,
-    _decompose_codec_for_lowering,
-    _is_zero_codec_expr,
-    coded_ir_to_mesh_ir_graph,
-    require_coded_ir,
+    CodedIR, EdgeTimingDual, _decompose_codec_for_lowering, _is_zero_codec_expr,
+    coded_ir_to_mesh_ir_graph, require_coded_ir,
 )
 from .numerics_ir import (
-    IRNode,
-    IRValue,
-    MG_BUF_WEIGHT,
-    MG_OP_AIR_KERNEL,
-    MG_OP_ALLREDUCE,
-    MG_OP_CONCAT,
-    MG_OP_CROSSING_SUM_NORM,
-    MG_OP_CROSSING_SUM_SCONV,
-    MG_OP_DRAFT_GATHER_GQA_FWD,
-    MG_OP_ELEMENTWISE,
-    MG_OP_EMBEDDING,
-    MG_OP_EP_RDMA_COMBINE,
-    MG_OP_EP_RDMA_DISPATCH,
-    MG_OP_GATE_UP_ACT,
-    MG_OP_GATHER_ROWS,
-    MG_OP_HEAD_NORM_ROPE,
-    MG_OP_HIER_SOFTMAX_REDUCE,
-    MG_OP_INKLING2_DENSE_ATTN_FWD,
-    MG_OP_INKLING2_SPLIT_ATTN_FWD,
-    MG_OP_KV_SDPA_DECODE,
-    MG_OP_LINEAR,
-    MG_OP_LINEAR_DW,
-    MG_OP_LINEAR_DX,
-    MG_OP_LINEAR_PUBLISH,
-    MG_OP_LM_HEAD_TOPK_CE_BWD,
-    MG_OP_LOOP_GATE_NORM,
-    MG_OP_MOE_GROUPED_WCODEC,
-    MG_OP_MOE_GROUPED_WCODEC_PUBLISH,
-    MG_OP_MP_NORM,
-    MG_OP_OPT_ADAMW,
-    MG_OP_OPT_MUON_NS,
-    MG_OP_PAGED_MIXED_ATTENTION,
-    MG_OP_RECURRENT_CARRY_STEP,
-    MG_OP_RMS_NORM,
-    MG_OP_ROUTER_SUBSPACE_ALLREDUCE,
-    MG_OP_TRANSPOSE,
-    MG_OP_VOCAB_ARGMAX,
-    MG_OP_WCODEC_LINEAR,
-    MG_OP_WCODEC_LINEAR_PUBLISH,
-    MG_OP_WEIGHT_RING_FETCH,
-    MG_OP_ZERO_F32,
-    MeshIRGraph,
+    IRNode, IRValue, MG_BUF_WEIGHT, MG_OP_AIR_KERNEL, MG_OP_ALLREDUCE, MG_OP_CONCAT,
+    MG_OP_CROSSING_SUM_NORM, MG_OP_CROSSING_SUM_SCONV, MG_OP_DRAFT_GATHER_GQA_FWD,
+    MG_OP_ELEMENTWISE, MG_OP_EMBEDDING, MG_OP_EP_RDMA_COMBINE, MG_OP_EP_RDMA_DISPATCH,
+    MG_OP_GATE_UP_ACT, MG_OP_GATHER_ROWS, MG_OP_HEAD_NORM_ROPE, MG_OP_HIER_SOFTMAX_REDUCE,
+    MG_OP_INKLING2_DENSE_ATTN_FWD, MG_OP_INKLING2_SPLIT_ATTN_FWD, MG_OP_KV_SDPA_DECODE,
+    MG_OP_LINEAR, MG_OP_LINEAR_DW, MG_OP_LINEAR_DX, MG_OP_LINEAR_PUBLISH,
+    MG_OP_LM_HEAD_TOPK_CE_BWD, MG_OP_LOOP_GATE_NORM, MG_OP_MOE_GROUPED_WCODEC,
+    MG_OP_MOE_GROUPED_WCODEC_PUBLISH, MG_OP_MP_NORM, MG_OP_OPT_ADAMW, MG_OP_OPT_MUON_NS,
+    MG_OP_PAGED_MIXED_ATTENTION, MG_OP_RECURRENT_CARRY_STEP, MG_OP_RMS_NORM,
+    MG_OP_ROUTER_SUBSPACE_ALLREDUCE, MG_OP_TRANSPOSE, MG_OP_VOCAB_ARGMAX,
+    MG_OP_WCODEC_LINEAR, MG_OP_WCODEC_LINEAR_PUBLISH, MG_OP_WEIGHT_RING_FETCH,
+    MG_OP_ZERO_F32, MeshIRGraph,
 )
 from .tile_monoid_ir import (
-    AffineGuard,
-    EpilogueNode,
-    LayoutMorphism,
-    LoweringISA,
-    MapCoordNode,
-    MonoidFoldNode,
-    ParetoTilePlan,
-    TensorType,
-    TileMonoidProgram,
-    lift_affine_scan_to_tile_ir,
-    lift_contract_to_tile_ir,
-    lift_matrix_scan_to_tile_ir,
-    lift_pointwise_to_tile_ir,
-    lift_repr_convert_to_tile_ir,
-    lift_rms_norm_to_tile_ir,
-    lift_rope_to_tile_ir,
-    lift_streaming_softmax_to_tile_ir,
-    lift_welford_to_tile_ir,
-    pass_elaborate_multi_stratum_domains,
-    pass_select_pareto_tile_plans,
-    sum_monoid,
+    AffineGuard, EpilogueNode, LayoutMorphism, LoweringISA, MapCoordNode, MonoidFoldNode,
+    ParetoTilePlan, TensorType, TileMonoidProgram, lift_affine_scan_to_tile_ir,
+    lift_contract_to_tile_ir, lift_matrix_scan_to_tile_ir, lift_pointwise_to_tile_ir,
+    lift_repr_convert_to_tile_ir, lift_rms_norm_to_tile_ir, lift_rope_to_tile_ir,
+    lift_streaming_softmax_to_tile_ir, lift_welford_to_tile_ir,
+    pass_elaborate_multi_stratum_domains, pass_select_pareto_tile_plans, sum_monoid,
 )
 from .wave_arena_ir import (
-    BufferLifetime,
-    OpScratchSpec,
-    PersistentStatePort,
-    ProgramPageTableEntry,
-    WaveArenaPlan,
-    infer_op_scratch_specs,
-    pass_allocate_wave_arena_slots,
-    scratch_specs_to_lifetimes,
+    BufferLifetime, OpScratchSpec, PersistentStatePort, ProgramPageTableEntry, WaveArenaPlan,
+    infer_op_scratch_specs, pass_allocate_wave_arena_slots, scratch_specs_to_lifetimes,
     verify_wave_slab_safety,
 )
 
@@ -1502,7 +1401,7 @@ def _probe_live_mesh0_link_caps() -> tuple[float, float] | None:
     try:
         from .bridge import probe_live_mesh0_stat
         stat = probe_live_mesh0_stat()
-    except Exception:
+    except (ImportError, OSError, KeyError, ValueError, RuntimeError):
         return None
     if not isinstance(stat, Mapping) or not stat.get("up"):
         return None
@@ -2672,13 +2571,10 @@ class SolvedTileGraph:
     def to_summary_dict(self) -> dict[str, Any]:
         """Return a JSON-serializable summary of ops, edges, seams, and arena packing."""
         return {
-            "node_sku": self.node_sku,
-            "num_ops": len(self.ops),
+            "node_sku": self.node_sku, "num_ops": len(self.ops),
             "num_inserted_seams": sum(1 for op in self.ops if op.is_inserted_seam),
-            "num_edges": len(self.edges),
-            "num_inputs": len(self.input_edges),
-            "num_outputs": len(self.output_edges),
-            "num_weights": len(self.weight_edges),
+            "num_edges": len(self.edges), "num_inputs": len(self.input_edges),
+            "num_outputs": len(self.output_edges), "num_weights": len(self.weight_edges),
             "total_arena_bytes": int(self.total_arena_bytes),
             "unaliased_activation_bytes": int(self.arena_plan.unaliased_activation_bytes),
             "arena_compression_ratio": round(self.arena_plan.compression_ratio, 4),
@@ -2686,46 +2582,30 @@ class SolvedTileGraph:
             "scratch_unaliased_bytes": sum(sp.aligned_size_bytes for sp in self.scratch_specs),
             "buffer_lifetime_count": len(self.buffer_lifetimes),
             "persistent_state_ports": len(self.persistent_state_ports),
-            "egraph_canonicalization": (
-                self.egraph_report.to_summary_dict()
-                if self.egraph_report is not None
-                else None
-            ),
-            "extensive_digest": self.extensive_digest,
-            "timing_duals_summary": self.timing_duals_summary,
-            "sync_edge_count": len(self.sync_edges),
-            "fused_seam_count": int(self.fused_seam_count),
+            "egraph_canonicalization": self.egraph_report.to_summary_dict() if self.egraph_report is not None else None,
+            "extensive_digest": self.extensive_digest, "timing_duals_summary": self.timing_duals_summary,
+            "sync_edge_count": len(self.sync_edges), "fused_seam_count": int(self.fused_seam_count),
             "materialized_seam_count": int(self.materialized_seam_count),
             "eliminated_seam_bytes": int(self.eliminated_seam_bytes),
             "eliminated_seam_us": round(self.eliminated_seam_us, 4),
             "total_est_us": round(self.dp_plan.total_est_us, 4),
             "ops": [
                 {
-                    "op_id": op.op_id,
-                    "op_kind": op.op_kind,
-                    "isa": op.lowering_isa.value,
-                    "in_edges": list(op.in_edges),
-                    "out_edges": list(op.out_edges),
-                    "in_state": op.in_state.pretty(),
-                    "out_state": op.out_state.pretty(),
-                    "fused_epilogue_ops": list(op.fused_epilogue_ops),
-                    "scratch_ids": list(op.scratch_ids),
-                    "is_inserted_seam": op.is_inserted_seam,
-                    "est_us": round(op.est_us, 4),
+                    "op_id": op.op_id, "op_kind": op.op_kind, "isa": op.lowering_isa.value,
+                    "in_edges": list(op.in_edges), "out_edges": list(op.out_edges),
+                    "in_state": op.in_state.pretty(), "out_state": op.out_state.pretty(),
+                    "fused_epilogue_ops": list(op.fused_epilogue_ops), "scratch_ids": list(op.scratch_ids),
+                    "is_inserted_seam": op.is_inserted_seam, "est_us": round(op.est_us, 4),
                 }
                 for op in self.ops
             ],
             "edges": {
                 name: {
-                    "shape": list(edge.shape),
-                    "num_elems": int(edge.num_elems),
-                    "state": edge.state.pretty(),
-                    "nbytes": int(edge.nbytes),
+                    "shape": list(edge.shape), "num_elems": int(edge.num_elems),
+                    "state": edge.state.pretty(), "nbytes": int(edge.nbytes),
                     "arena_offset_bytes": int(edge.arena_offset_bytes),
-                    "is_input": edge.is_input,
-                    "is_output": edge.is_output,
-                    "is_weight": edge.is_weight,
-                    "producer_op_id": edge.producer_op_id,
+                    "is_input": edge.is_input, "is_output": edge.is_output,
+                    "is_weight": edge.is_weight, "producer_op_id": edge.producer_op_id,
                 }
                 for name, edge in self.edges.items()
             },
@@ -2854,20 +2734,11 @@ def compile_to_solved_tile_graph(
     if not isinstance(ir_graph, MeshIRGraph):
         cir = require_coded_ir(ir_graph)
         return compile_coded_ir_to_solved_tile_graph(
-            cir,
-            node,
-            candidate_states=candidate_states,
-            input_names=input_names,
-            output_names=output_names,
-            memory_budget_bytes=memory_budget_bytes,
-            enforce_weight_basis=enforce_weight_basis,
-            run_egraph=run_egraph,
-            state_pairs=state_pairs,
-            persistent_ports=persistent_ports,
-            cluster=cluster,
-            dma_caps=dma_caps,
-            fabric=fabric,
-            transport_profile=transport_profile,
+            cir, node, candidate_states=candidate_states, input_names=input_names,
+            output_names=output_names, memory_budget_bytes=memory_budget_bytes,
+            enforce_weight_basis=enforce_weight_basis, run_egraph=run_egraph,
+            state_pairs=state_pairs, persistent_ports=persistent_ports,
+            cluster=cluster, dma_caps=dma_caps, fabric=fabric, transport_profile=transport_profile,
         )
 
     eff_duals_summary: dict[str, dict[str, Any]] | None = (
@@ -3495,27 +3366,17 @@ def compile_to_solved_tile_graph(
     sync_edges = derive_sync_edges_from_ops(final_ops, is_apple=is_apple_node)
 
     return SolvedTileGraph(
-        node_sku=node.sku_id,
-        ops=tuple(final_ops),
-        edges=final_edges,
-        input_edges=tuple(input_edge_list),
-        output_edges=tuple(output_edge_list),
-        weight_edges=tuple(weight_edge_list),
-        arena_plan=arena_plan,
-        total_arena_bytes=int(arena_plan.peak_activation_bytes),
-        dp_plan=dp_plan,
-        fused_seam_count=fused_seam_count,
-        materialized_seam_count=materialized_seam_count,
+        node_sku=node.sku_id, ops=tuple(final_ops), edges=final_edges,
+        input_edges=tuple(input_edge_list), output_edges=tuple(output_edge_list),
+        weight_edges=tuple(weight_edge_list), arena_plan=arena_plan,
+        total_arena_bytes=int(arena_plan.peak_activation_bytes), dp_plan=dp_plan,
+        fused_seam_count=fused_seam_count, materialized_seam_count=materialized_seam_count,
         eliminated_seam_bytes=int(dp_plan.eliminated_seam_bytes),
         eliminated_seam_us=float(dp_plan.eliminated_seam_us),
-        scratch_specs=tuple(all_scratch_specs),
-        scratch_offsets=scratch_offsets,
-        buffer_lifetimes=all_lifetimes,
-        persistent_state_ports=tuple(resolved_ports),
-        egraph_report=egraph_report,
-        extensive_digest=eff_digest,
-        timing_duals_summary=eff_duals_summary,
-        sync_edges=sync_edges,
+        scratch_specs=tuple(all_scratch_specs), scratch_offsets=scratch_offsets,
+        buffer_lifetimes=all_lifetimes, persistent_state_ports=tuple(resolved_ports),
+        egraph_report=egraph_report, extensive_digest=eff_digest,
+        timing_duals_summary=eff_duals_summary, sync_edges=sync_edges,
     )
 
 
@@ -3573,23 +3434,13 @@ def compile_coded_ir_to_solved_tile_graph(
         for eid, d in duals_src.items()
     } if duals_src else None
     return compile_to_solved_tile_graph(
-        mesh_graph,
-        node_arch,
-        candidate_states=eff_cands,
-        input_names=input_names,
-        output_names=output_names,
-        memory_budget_bytes=memory_budget_bytes,
-        enforce_weight_basis=enforce_weight_basis,
-        run_egraph=run_egraph,
-        state_pairs=state_pairs,
-        persistent_ports=persistent_ports,
-        pinned_edge_states=pinned,
-        extensive_digest=cir.alg_ir.structural_hash(),
-        timing_duals_summary=duals_summary,
-        cluster=cluster,
-        dma_caps=dma_caps,
-        fabric=fabric,
-        transport_profile=transport_profile,
+        mesh_graph, node_arch, candidate_states=eff_cands, input_names=input_names,
+        output_names=output_names, memory_budget_bytes=memory_budget_bytes,
+        enforce_weight_basis=enforce_weight_basis, run_egraph=run_egraph,
+        state_pairs=state_pairs, persistent_ports=persistent_ports,
+        pinned_edge_states=pinned, extensive_digest=cir.alg_ir.structural_hash(),
+        timing_duals_summary=duals_summary, cluster=cluster, dma_caps=dma_caps,
+        fabric=fabric, transport_profile=transport_profile,
     )
 
 
