@@ -846,6 +846,7 @@ def _node_legal_input_states(spec: _NodeSpec, cand_tuple: tuple[EdgeReprState, .
     if kind in _C2_SCAN_OPS: return ([s for s in legal if s.is_identity_basis and s.is_f32] if spec.in_is_f32 else [s for s in legal if s.is_bf16]) or legal
     if kind == "recurrent_carry": return [s for s in legal if s.is_identity_basis and (s.is_f32 if spec.in_is_f32 else s.is_bf16)] or legal
     if kind in ("rms_norm", "welford", "layer_norm", "rope") or kind in _NONLINEAR_COORD_OPS or kind in _POINTWISE_LIFT_OPS: return [s for s in legal if (s.is_f32 if spec.in_is_f32 else s.is_bf16)] or legal
+    if kind == "transfer": return [s for s in legal if s.is_identity_basis and (s.is_f32 if spec.in_is_f32 else s.is_bf16)] or legal
     return legal
 
 
