@@ -1187,6 +1187,7 @@ class CompiledSM120MeshGraph:
                     cex = receipt.consume_optional("collective_execution", sop.op_id)
                     solved_wc = receipt.consume_optional("wire_codec", sop.op_id)
                     receipt.consume_optional("crossing_transport", sop.op_id)
+                    receipt.consume_optional("direct_ring_publish", sop.op_id)
                 else:
                     cex = None
                     solved_wc = None

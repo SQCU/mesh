@@ -1905,6 +1905,7 @@ class CompiledMetalSolvedGraph:
         cexec = receipt.consume("collective_execution", op.op_id)
         wire_codec = str(receipt.consume("wire_codec", op.op_id) or "bf16").strip().lower()
         receipt.consume_optional("crossing_transport", op.op_id)
+        receipt.consume_optional("direct_ring_publish", op.op_id)
         if not getattr(cexec, "stages", ()):
             raise RuntimeError(f"CollectiveExecutionPlan for {op.op_id!r} has 0 stages")
 
