@@ -1900,7 +1900,7 @@ def check_multi_isa_solver_dispatch_oracle() -> OracleSuiteResult:
 
     checks = 0
     assert set(EMITTERS.keys()) == set(LoweringISA), "EMITTERS table missing LoweringISA member"
-    assert len(LoweringISA) == 17, f"Expected 17 closed LoweringISAs, got {len(LoweringISA)}"
+    assert len(LoweringISA) == 19, f"Expected 19 closed LoweringISAs, got {len(LoweringISA)}"
     checks += 1
 
     def _gemm(m: int, *, weight_codec: CodecExpr | None = None, b_domain: MixedTensorDomain | None = None) -> Any:

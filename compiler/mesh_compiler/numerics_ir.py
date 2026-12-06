@@ -5305,6 +5305,42 @@ class AirOpPlan:
     as4_n_gpu: int = 0
 
 
+def air_gemm_kernel_name(weight_kind: str, BM: int, BN: int, K: int, N: int, accum_out: bool) -> str:
+    return f"air_{weight_kind}_{BM}x{BN}_{K}x{N}_a{1 if accum_out else 0}"
+
+
+def air_bf16_db64_kernel_name(atom: int, K: int, N: int, accum_out: bool) -> str:
+    return f"air_bf16_db64_a{atom}_64x64_{K}x{N}_a{1 if accum_out else 0}"
+
+
+def air_rmsnorm_fwht_qi8_name(K: int, walsh_row: int = 0) -> str:
+    return f"air_rmsnorm_fwht64_qi8_{K}_w{walsh_row & 63}"
+
+
+def air_rmsnorm_bf16_name(K: int, fwht: bool = False, walsh_row: int = 0) -> str:
+    return f"air_rmsnorm_fwht64_bf16_{K}_w{walsh_row & 63}" if fwht else f"air_rmsnorm_bf16_{K}"
+
+
+def air_rot_quant_x_i8_name(K: int, do_rot: bool, walsh_row: int = 0) -> str:
+    return f"air_rot_quant_x_i8_{K}_r{1 if do_rot else 0}_w{walsh_row & 63}"
+
+
+def air_rot_x_bf16_name(K: int, walsh_row: int = 0) -> str:
+    return f"air_rot_x_bf16_{K}_w{walsh_row & 63}"
+
+
+def air_swiglu_fwht_qi8_name(K: int, do_rot: bool = True, walsh_row: int = 0) -> str:
+    return f"air_swiglu_fwht64_qi8_{K}_r{1 if do_rot else 0}_w{walsh_row & 63}"
+
+
+def air_ew_kernel_name(ew_op: int, is_f32: bool = False) -> str:
+    return f"air_ew_{'f32' if is_f32 else 'bf16'}_op{ew_op}"
+
+
+def air_concat_2d_bf16_name(K0: int, K1: int) -> str:
+    return f"air_concat_2d_bf16_{K0}_{K1}"
+
+
 class PassPlanAirLowering:
     """Whole-graph IR-level AIR lowering planner (roofline, layout bijection, sparse split).
 
@@ -5318,36 +5354,13 @@ class PassPlanAirLowering:
         self.cap = cap
 
     def run(self, graph: MeshIRGraph) -> int:
-        from .air_emitter import (
-            air_bf16_db64_kernel_name,
-            air_concat_2d_bf16_name,
-            air_ew_kernel_name,
-            air_gemm_kernel_name,
-            air_rmsnorm_bf16_name,
-            air_rmsnorm_fwht_qi8_name,
-            air_rot_quant_x_i8_name,
-            air_rot_x_bf16_name,
-            air_swiglu_fwht_qi8_name,
-        )
-
         cap = self.cap
         planned = 0
         hw_i4 = bool(cap.has_feature("nax_i8_i4_hw_fullk"))
 
         for nd in graph.nodes:
             nd.attrs.pop("air_plan", None)
-            plan = self._plan_node(
-                nd, cap, hw_i4=hw_i4,
-                air_gemm_kernel_name=air_gemm_kernel_name,
-                air_bf16_db64_kernel_name=air_bf16_db64_kernel_name,
-                air_rmsnorm_fwht_qi8_name=air_rmsnorm_fwht_qi8_name,
-                air_rmsnorm_bf16_name=air_rmsnorm_bf16_name,
-                air_rot_quant_x_i8_name=air_rot_quant_x_i8_name,
-                air_rot_x_bf16_name=air_rot_x_bf16_name,
-                air_swiglu_fwht_qi8_name=air_swiglu_fwht_qi8_name,
-                air_ew_name=air_ew_kernel_name,
-                air_concat_name=air_concat_2d_bf16_name,
-            )
+            plan = self._plan_node(nd, cap, hw_i4=hw_i4)
             if plan is not None:
                 nd.attrs["air_plan"] = plan
                 planned += 1
@@ -5564,15 +5577,6 @@ class PassPlanAirLowering:
         cap: Any,
         *,
         hw_i4: bool,
-        air_gemm_kernel_name: Any,
-        air_bf16_db64_kernel_name: Any,
-        air_rmsnorm_fwht_qi8_name: Any,
-        air_rmsnorm_bf16_name: Any,
-        air_rot_quant_x_i8_name: Any,
-        air_rot_x_bf16_name: Any,
-        air_swiglu_fwht_qi8_name: Any,
-        air_ew_name: Any,
-        air_concat_name: Any,
     ) -> AirOpPlan | None:
         k = int(nd.kind)
         node_arch = _node_arch_from_air_cap(cap)
@@ -6214,7 +6218,6 @@ class PassPlanAirLowering:
             if cd.atom == AtomId.BF16 and not has_sparse:
                 return self._plan_bf16_linear(
                     M, N, K, accum_out=accum_out, has_sc=has_sc, cap=cap,
-                    air_gemm_kernel_name=air_gemm_kernel_name,
                 )
 
             # (c) Block-64 FP16-scale BF16 NAX (BLK64_FP16 x {INT4, INT6, INT8}, with optional SEL2 sparse!)
@@ -6320,7 +6323,6 @@ class PassPlanAirLowering:
                 k_pad = int(nd.attrs.get("k_padded", ((K + 63) // 64) * 64 if (K % 64) != 0 else K))
                 return self._plan_bf16_linear(
                     M, N, K, accum_out=False, has_sc=False, cap=cap,
-                    air_gemm_kernel_name=air_gemm_kernel_name,
                     k_padded=k_pad,
                 )
             return None
@@ -6506,14 +6508,14 @@ class PassPlanAirLowering:
                             },
                         )
                 elif (n_el % 4) == 0:
-                    kn = air_ew_name(ew_op, is_f32=is_f32)
+                    kn = air_ew_kernel_name(ew_op, is_f32=is_f32)
                     n_vec = n_el // 4
                     return AirOpPlan(
                         kernel=kn, grid=(n_vec, 1, 1), tg=(min(256, n_vec), 1, 1), abi_tag=int(AirAbiTag.EW),
                         emitter_spec={"kind": "ew", "ew_op": ew_op, "is_f32": is_f32, "n_elems": n_el},
                     )
                 else:
-                    kn = f"{air_ew_name(ew_op, is_f32=is_f32)}_s{n_el}"
+                    kn = f"{air_ew_kernel_name(ew_op, is_f32=is_f32)}_s{n_el}"
                     return AirOpPlan(
                         kernel=kn, grid=(n_el, 1, 1), tg=(min(256, n_el), 1, 1), abi_tag=int(AirAbiTag.EW),
                         emitter_spec={"kind": "ew_scalar", "ew_op": ew_op, "is_f32": is_f32, "n_elems": n_el},
@@ -6524,7 +6526,7 @@ class PassPlanAirLowering:
         if k == MG_OP_CONCAT:
             rows, d0, d1 = int(nd.u[0]), int(nd.u[1]), int(nd.u[2])
             if nd.mg_dtype == MG_DTYPE_BF16 and (d0 % 2) == 0 and (d1 % 2) == 0 and rows > 0:
-                kn = air_concat_name(d0, d1)
+                kn = air_concat_2d_bf16_name(d0, d1)
                 d_tot2 = (d0 + d1) // 2
                 return AirOpPlan(
                     kernel=kn, grid=(d_tot2, rows, 1), tg=(min(256, d_tot2), 1, 1), abi_tag=int(AirAbiTag.CONCAT),
@@ -6632,7 +6634,6 @@ class PassPlanAirLowering:
         accum_out: bool,
         has_sc: bool,
         cap: Any,
-        air_gemm_kernel_name: Any,
         k_padded: int = 0,
     ) -> AirOpPlan:
         node_arch = _node_arch_from_air_cap(cap)

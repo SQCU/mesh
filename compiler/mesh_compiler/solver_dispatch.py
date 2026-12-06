@@ -183,6 +183,7 @@ class LoweredDispatchArtifact:
     aot_symbol: str | None = None
     air_reports: tuple[Any, ...] = ()
     frontier: tuple[ParetoTilePlan, ...] = ()
+    metadata: tuple[tuple[str, Any], ...] = ()
 
 
 EmitterFn = Callable[[TileMonoidProgram, ParetoTilePlan, NodeArch], LoweredDispatchArtifact]
@@ -673,6 +674,172 @@ def _emit_apple_air_simt(
     )
 
 
+def _emit_apple_ane(
+    prog: TileMonoidProgram,
+    plan: ParetoTilePlan,
+    node: NodeArch,
+) -> LoweredDispatchArtifact:
+    isa = LoweringISA.APPLE_ANE
+    if plan.lowering_isa is not isa:
+        raise ValueError(
+            f"Mismatched plan.lowering_isa={plan.lowering_isa.value!r} for {isa.value}"
+        )
+    contracts = [n for n in prog.fold.body if isinstance(n, ContractNode)]
+    if len(contracts) != 1 or len(prog.inputs) < 2:
+        raise ValueError(
+            f"{isa.value} requires a single dense ContractNode with >=2 inputs; got "
+            f"contracts={len(contracts)}, inputs={len(prog.inputs)}"
+        )
+    bm = _require_ge(int(plan.bm), 16, "bm", isa)
+    bn = _require_ge(int(plan.bn), 16, "bn", isa)
+    bk = _require_ge(int(plan.bk), 16, "bk", isa)
+    _require_in(int(plan.split_factor), (1,), "split_factor", isa)
+    a_atom = prog.inputs[0].primary_atom
+    b_atom = prog.inputs[1].primary_atom
+    if b_atom is TensorAtom.INT4_SYM:
+        create_sym, exec_sym, dtype_tag = (
+            "mesh_as4_ane_create_w4a8",
+            "mesh_as4_ane_exec_w8a8",
+            "w4a8",
+        )
+    elif a_atom is TensorAtom.INT8_SYM or b_atom is TensorAtom.INT8_SYM:
+        create_sym, exec_sym, dtype_tag = (
+            "mesh_as4_ane_create_w8a8",
+            "mesh_as4_ane_exec_w8a8",
+            "w8a8",
+        )
+    elif a_atom is TensorAtom.BF16 and b_atom is TensorAtom.BF16:
+        create_sym, exec_sym, dtype_tag = (
+            "mesh_as4_ane_create_fp16",
+            "mesh_as4_ane_exec_fp16",
+            "fp16",
+        )
+    else:
+        raise ValueError(
+            f"Unsupported {isa.value} operand atoms: ({a_atom.value}, {b_atom.value})"
+        )
+    kname = (
+        f"apple_ane_{dtype_tag}_{prog.name}"
+        f"_m{int(prog.m)}_n{int(prog.n)}_k{int(prog.k)}_{bm}x{bn}x{bk}"
+    )
+    kc = KernelLaunchContract(
+        kernel_name=kname,
+        required_block_dim=(1, 1, 1),
+        min_smem_bytes=0,
+        min_ptr_align_bytes=64,
+    )
+    return LoweredDispatchArtifact(
+        isa=isa,
+        plan=plan,
+        node_name=node.sku_id,
+        est_us=plan.est_us,
+        stage_count=1,
+        kernel_names=(kname,),
+        launch_contracts=(kc,),
+        aot_library="libmesh-as4-ane.dylib",
+        aot_symbol=exec_sym,
+        frontier=prog.pareto_frontier,
+        metadata=(
+            ("engine", "apple_ane"),
+            ("create_symbol", create_sym),
+            ("exec_symbol", exec_sym),
+            ("dtype_tag", dtype_tag),
+            ("m", int(prog.m)),
+            ("n", int(prog.n)),
+            ("k", int(prog.k)),
+            ("bm", bm),
+            ("bn", bn),
+            ("bk", bk),
+            ("split_factor", int(plan.split_factor)),
+            ("a_atom", a_atom.value),
+            ("b_atom", b_atom.value),
+        ),
+    )
+
+
+def _emit_apple_sme2(
+    prog: TileMonoidProgram,
+    plan: ParetoTilePlan,
+    node: NodeArch,
+) -> LoweredDispatchArtifact:
+    isa = LoweringISA.APPLE_SME2
+    if plan.lowering_isa is not isa:
+        raise ValueError(
+            f"Mismatched plan.lowering_isa={plan.lowering_isa.value!r} for {isa.value}"
+        )
+    contracts = [n for n in prog.fold.body if isinstance(n, ContractNode)]
+    if len(contracts) != 1 or len(prog.inputs) < 2:
+        raise ValueError(
+            f"{isa.value} requires a single dense ContractNode with >=2 inputs; got "
+            f"contracts={len(contracts)}, inputs={len(prog.inputs)}"
+        )
+    bm = _require_ge(int(plan.bm), 16, "bm", isa)
+    bn = _require_ge(int(plan.bn), 16, "bn", isa)
+    bk = _require_ge(int(plan.bk), 16, "bk", isa)
+    _require_in(int(plan.split_factor), (1,), "split_factor", isa)
+    a_atom = prog.inputs[0].primary_atom
+    b_atom = prog.inputs[1].primary_atom
+    if b_atom is TensorAtom.INT4_SYM:
+        pack_sym, exec_sym, dtype_tag = (
+            "mesh_sme2_pack_w_i4",
+            "mesh_sme2_gemm_i8_bf16",
+            "i4_bf16",
+        )
+    elif a_atom is TensorAtom.INT8_SYM or b_atom is TensorAtom.INT8_SYM:
+        pack_sym, exec_sym, dtype_tag = (
+            "mesh_sme2_pack_w_i8",
+            "mesh_sme2_gemm_i8_bf16",
+            "i8_bf16",
+        )
+    elif a_atom is TensorAtom.BF16 and b_atom is TensorAtom.BF16:
+        pack_sym, exec_sym, dtype_tag = (
+            "mesh_sme2_pack_w_bf16",
+            "mesh_sme2_gemm_bf16",
+            "bf16",
+        )
+    else:
+        raise ValueError(
+            f"Unsupported {isa.value} operand atoms: ({a_atom.value}, {b_atom.value})"
+        )
+    kname = (
+        f"apple_sme2_{dtype_tag}_{prog.name}"
+        f"_m{int(prog.m)}_n{int(prog.n)}_k{int(prog.k)}_{bm}x{bn}x{bk}"
+    )
+    kc = KernelLaunchContract(
+        kernel_name=kname,
+        required_block_dim=(1, 1, 1),
+        min_smem_bytes=0,
+        min_ptr_align_bytes=64,
+    )
+    return LoweredDispatchArtifact(
+        isa=isa,
+        plan=plan,
+        node_name=node.sku_id,
+        est_us=plan.est_us,
+        stage_count=1,
+        kernel_names=(kname,),
+        launch_contracts=(kc,),
+        aot_library="libmesh-sme2.dylib",
+        aot_symbol=exec_sym,
+        frontier=prog.pareto_frontier,
+        metadata=(
+            ("engine", "apple_sme2"),
+            ("pack_symbol", pack_sym),
+            ("exec_symbol", exec_sym),
+            ("dtype_tag", dtype_tag),
+            ("m", int(prog.m)),
+            ("n", int(prog.n)),
+            ("k", int(prog.k)),
+            ("bm", bm),
+            ("bn", bn),
+            ("bk", bk),
+            ("split_factor", int(plan.split_factor)),
+            ("a_atom", a_atom.value),
+            ("b_atom", b_atom.value),
+        ),
+    )
+
+
 def _emit_sm120_aot_fa4(
     prog: TileMonoidProgram,
     plan: ParetoTilePlan,
@@ -935,6 +1102,8 @@ EMITTERS: dict[LoweringISA, EmitterFn] = {
     LoweringISA.APPLE_AIR_SPLIT_REDUCE: _emit_apple_air_split_reduce,
     LoweringISA.APPLE_AIR_C2_CHUNKED: _emit_apple_air_c2_chunked,
     LoweringISA.APPLE_AIR_SIMT: _emit_apple_air_simt,
+    LoweringISA.APPLE_ANE: _emit_apple_ane,
+    LoweringISA.APPLE_SME2: _emit_apple_sme2,
     LoweringISA.SM120_AOT_FA4: _emit_sm120_aot_fa4,
     LoweringISA.SM120_TC_JIT_UNSPLIT: _emit_sm120_tc_jit_unsplit,
     LoweringISA.SM120_TC_JIT_SPLITK: _emit_sm120_tc_jit_splitk,

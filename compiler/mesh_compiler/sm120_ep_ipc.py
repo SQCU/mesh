@@ -81,6 +81,10 @@ from .numerics_ir import (
     MeshIRGraph,
 )
 from .placement_ir import DeviceMesh
+from .sm120_nvrtc_runtime import (
+    check_cuda_rc as _check_cuda_rc,
+    get_libcudart as _get_libcudart,
+)
 
 try:
     from vllm.distributed.device_communicators.base_device_communicator import (
@@ -114,7 +118,6 @@ _LIB_LOCK = threading.Lock()
 _LIB_CACHE: dict[Path, ctypes.CDLL] = {}
 _P2P_LOCK = threading.Lock()
 _P2P_ENABLED_DEVICES: set[tuple[int, int]] = set()
-_LIBCUDART_CACHE: ctypes.CDLL | None = None
 _DEFAULT_SM120_EP_MESH: DeviceMesh | None = None
 
 
@@ -496,32 +499,6 @@ def load_sm120_ep_ipc_lib(lib_path: str | Path | None = None) -> ctypes.CDLL:
         return cached
 
 
-def _get_libcudart() -> ctypes.CDLL | None:
-    global _LIBCUDART_CACHE
-    if _LIBCUDART_CACHE is None:
-        for cand in ("libcudart.so", "libcudart.so.13", "libcudart.so.12"):
-            try:
-                lib = ctypes.CDLL(cand)
-                lib.cudaDeviceCanAccessPeer.argtypes = [
-                    ctypes.POINTER(ctypes.c_int),
-                    ctypes.c_int,
-                    ctypes.c_int,
-                ]
-                lib.cudaDeviceCanAccessPeer.restype = ctypes.c_int
-                lib.cudaDeviceEnablePeerAccess.argtypes = [
-                    ctypes.c_int,
-                    ctypes.c_uint,
-                ]
-                lib.cudaDeviceEnablePeerAccess.restype = ctypes.c_int
-                lib.cudaGetLastError.argtypes = []
-                lib.cudaGetLastError.restype = ctypes.c_int
-                _LIBCUDART_CACHE = lib
-                break
-            except OSError:
-                continue
-    return _LIBCUDART_CACHE
-
-
 def _enable_p2p_peer(src_dev: int, dst_dev: int) -> None:
     if src_dev == dst_dev:
         return
@@ -531,8 +508,9 @@ def _enable_p2p_peer(src_dev: int, dst_dev: int) -> None:
             return
         if torch.cuda.is_current_stream_capturing():
             return
-        lib = _get_libcudart()
-        if lib is None:
+        try:
+            lib = _get_libcudart()
+        except RuntimeError:
             return
         can = ctypes.c_int(0)
         if (
@@ -548,11 +526,6 @@ def _enable_p2p_peer(src_dev: int, dst_dev: int) -> None:
             elif rc != _CUDA_SUCCESS:
                 return
         _P2P_ENABLED_DEVICES.add(key)
-
-
-def _check_cuda_rc(rc: int, op_name: str) -> None:
-    if rc != _CUDA_SUCCESS:
-        raise RuntimeError(f"{op_name} failed with cudaError_t={rc}")
 
 
 @dataclass(frozen=True)
@@ -3359,11 +3332,6 @@ def build_moe_prepare_finalize(
         is_sequence_parallel=is_sp,
         use_monolithic=bool(use_monolithic),
     )
-
-
-def _check_cuda_rc(rc: int, name: str) -> None:
-    if int(rc) != 0:
-        raise RuntimeError(f"{name} failed with cudaError={int(rc)}")
 
 
 def launch_sm120_tile_publish(

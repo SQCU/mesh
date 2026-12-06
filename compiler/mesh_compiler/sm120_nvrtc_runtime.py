@@ -765,6 +765,60 @@ def find_library(env_var: str, candidates: Sequence[str]) -> ctypes.CDLL | None:
     return None
 
 
+_LIBCUDART_LOCK = threading.Lock()
+_LIBCUDART_CACHE: ctypes.CDLL | None = None
+
+
+def get_libcudart() -> ctypes.CDLL:
+    """Return the cached ``libcudart`` ctypes handle, binding common P2P/error symbols."""
+    global _LIBCUDART_CACHE
+    with _LIBCUDART_LOCK:
+        if _LIBCUDART_CACHE is not None:
+            return _LIBCUDART_CACHE
+        lib = find_library(
+            "SM120_CUDART_LIB",
+            ("libcudart.so", "libcudart.so.12", "libcudart.so.13"),
+        )
+        if lib is None:
+            raise RuntimeError("Could not load libcudart.so; CUDA runtime unavailable.")
+        if hasattr(lib, "cudaDeviceCanAccessPeer"):
+            lib.cudaDeviceCanAccessPeer.argtypes = [
+                ctypes.POINTER(ctypes.c_int),
+                ctypes.c_int,
+                ctypes.c_int,
+            ]
+            lib.cudaDeviceCanAccessPeer.restype = ctypes.c_int
+        if hasattr(lib, "cudaDeviceEnablePeerAccess"):
+            lib.cudaDeviceEnablePeerAccess.argtypes = [ctypes.c_int, ctypes.c_uint]
+            lib.cudaDeviceEnablePeerAccess.restype = ctypes.c_int
+        if hasattr(lib, "cudaGetLastError"):
+            lib.cudaGetLastError.argtypes = []
+            lib.cudaGetLastError.restype = ctypes.c_int
+        if hasattr(lib, "cudaGetErrorString"):
+            lib.cudaGetErrorString.argtypes = [ctypes.c_int]
+            lib.cudaGetErrorString.restype = ctypes.c_char_p
+        _LIBCUDART_CACHE = lib
+        return lib
+
+
+def check_cuda_rc(
+    rc: int, op_name: str, *, lib: ctypes.CDLL | None = None
+) -> None:
+    """Raise ``RuntimeError`` when a CUDA runtime / FFI call returns non-zero."""
+    code = int(rc)
+    if code == CUDA_SUCCESS:
+        return
+    detail = f"cudaError_t={code}"
+    if lib is not None and hasattr(lib, "cudaGetErrorString"):
+        raw = lib.cudaGetErrorString(code)
+        if isinstance(raw, (bytes, bytearray)) and raw:
+            msg = raw.decode("utf-8", errors="replace")
+            detail = f"{msg} (cudaError_t={code})"
+        elif isinstance(raw, str) and raw:
+            detail = f"{raw} (cudaError_t={code})"
+    raise RuntimeError(f"{op_name} failed with {detail}")
+
+
 class CudaDriverBinding:
     """Minimal ctypes binding to ``libcuda.so`` (ZERO torch/numpy dependency)."""
 
@@ -1516,6 +1570,7 @@ __all__ = [
     "WARP_MAX_HELPER",
     "WARP_MIN_HELPER",
     "WARP_SUM_HELPER",
+    "check_cuda_rc",
     "compile_ptx_with_nvcc",
     "cuda_codec_params_and_call_args",
     "cuda_codec_spec_type",
@@ -1527,6 +1582,7 @@ __all__ = [
     "extract_guard_bounds",
     "find_library",
     "fmt_f32",
+    "get_libcudart",
     "make_smem_layout_morphism",
     "pack_kernel_args",
     "plan_sm120_cta_lut_preload",

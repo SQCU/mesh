@@ -27,7 +27,6 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from itertools import combinations
-from pathlib import Path
 from typing import Any
 
 from .topology import DirectedLink, TopologyGraph
@@ -1714,27 +1713,14 @@ class DmaDriverCaps:
             cached_t, cached_caps = _LIVE_DMA_CAPS_CACHE
             if (now_t - cached_t) < 2.0:
                 return cached_caps
-        import shutil as _shutil
-        import subprocess as _subprocess
-        repo_root = Path(__file__).resolve().parents[2]
-        candidates = [
-            _shutil.which("mesh-stat"),
-            str(repo_root / "rdma" / ".build" / "mesh-stat"),
-            str(repo_root / "rdma" / "mesh-stat"),
-            str(Path.home() / "mesh" / "bin" / "mesh-stat"),
-            "/usr/local/bin/mesh-stat",
-        ]
-        stat_bin = next((c for c in candidates if c and Path(c).exists()), None)
         caps = cls()
-        if stat_bin is not None:
-            try:
-                proc = _subprocess.run([stat_bin], capture_output=True, text=True, timeout=0.5)
-                if proc.returncode == 0 and proc.stdout.strip():
-                    data = json.loads(proc.stdout)
-                    if isinstance(data, Mapping) and data.get("up"):
-                        caps = cls.from_mesh_stat(data)
-            except Exception:
-                pass
+        try:
+            from .bridge import probe_live_mesh0_stat
+            data = probe_live_mesh0_stat()
+        except ImportError:
+            data = None
+        if isinstance(data, Mapping) and data.get("up"):
+            caps = cls.from_mesh_stat(data)
         _LIVE_DMA_CAPS_CACHE = (now_t, caps)
         return caps
 

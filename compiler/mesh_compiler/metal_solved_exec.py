@@ -22,6 +22,7 @@ from contextlib import contextmanager
 import ctypes
 from dataclasses import dataclass, replace
 import math
+from pathlib import Path
 from typing import Any, Iterator
 
 import torch
@@ -845,13 +846,15 @@ class _BufBinding:
 class _MetalKernelDispatch:
     op_id: str
     isa: LoweringISA
-    pipeline: MetalPipeline
+    pipeline: MetalPipeline | None
     grid: tuple[int, int, int]
     threadgroup: tuple[int, int, int]
     buffer_bindings: tuple[tuple[int, MetalBuffer, int], ...]
     const_bindings: tuple[tuple[int, bytes], ...] = ()
     indirect_buffer: MetalBuffer | None = None
     indirect_offset_bytes: int = 0
+    host_fn: Callable[[], None] | None = None
+    label: str = ""
 
 
 @dataclass(frozen=True)
@@ -899,12 +902,16 @@ class _DispatchContext:
         edge_bindings: dict[str, _BufBinding],
         scratch_bindings: dict[str, _BufBinding],
         owned_extra_bufs: list[MetalBuffer],
+        cleanup_fns: list[Callable[[], None]] | None = None,
     ) -> None:
         self.solved = solved
         self.device = device
         self.edge_bindings = edge_bindings
         self.scratch_bindings = scratch_bindings
         self.owned_extra_bufs = owned_extra_bufs
+        self.cleanup_fns: list[Callable[[], None]] = (
+            cleanup_fns if cleanup_fns is not None else []
+        )
         self.seam_source_by_edge: dict[str, str] = {}
         for op in solved.ops:
             if op.is_inserted_seam and op.in_edges and op.out_edges:
@@ -1366,6 +1373,375 @@ def _build_nax_attn_dispatches(
     ]
 
 
+def _load_native_apple_engine_lib(
+    lib_name: str,
+    avail_symbol: str,
+    required_symbols: Sequence[str],
+    isa: LoweringISA,
+) -> ctypes.CDLL:
+    """Load an Apple Silicon ANE or SME2 native dylib fail-closed (zero silent fallback)."""
+    repo_root = Path(__file__).resolve().parents[2]
+    candidates = (
+        repo_root / "rdma" / ".build" / lib_name,
+        repo_root / "rdma" / lib_name,
+        Path(lib_name),
+    )
+    loaded: ctypes.CDLL | None = None
+    last_err: OSError | None = None
+    for cand in candidates:
+        if cand.is_absolute() and not cand.is_file():
+            continue
+        try:
+            loaded = ctypes.CDLL(str(cand))
+            break
+        except OSError as exc:
+            last_err = exc
+    if loaded is None:
+        searched = ", ".join(str(c) for c in candidates)
+        err_note = f" ({last_err})" if last_err is not None else ""
+        raise RuntimeError(
+            f"Native {isa.value} runtime library {lib_name!r} is not built or cannot be loaded "
+            f"(searched: {searched}){err_note}; silent fallback is forbidden."
+        )
+    avail_fn = getattr(loaded, avail_symbol, None)
+    if avail_fn is None:
+        raise RuntimeError(
+            f"Native {isa.value} library {lib_name!r} missing availability symbol {avail_symbol!r}"
+        )
+    avail_fn.argtypes = []
+    avail_fn.restype = ctypes.c_int
+    if int(avail_fn()) == 0:
+        raise RuntimeError(
+            f"Native {isa.value} engine reported unavailable on this host ({avail_symbol}() == 0)"
+        )
+    for sym in required_symbols:
+        if getattr(loaded, sym, None) is None:
+            raise RuntimeError(
+                f"Native {isa.value} library {lib_name!r} missing required symbol {sym!r}"
+            )
+    return loaded
+
+
+def _build_ane_dispatches(
+    op: SolvedTileOp,
+    art: LoweredDispatchArtifact,
+    prog: TileMonoidProgram,
+    pipelines: dict[str, MetalPipeline],
+    ctx: _DispatchContext,
+) -> list[_MetalKernelDispatch]:
+    del pipelines
+    if art.isa is not LoweringISA.APPLE_ANE:
+        raise ValueError(f"Expected APPLE_ANE artifact, got {art.isa.value!r}")
+    meta = dict(art.metadata)
+    lib_name = art.aot_library or "libmesh-as4-ane.dylib"
+    create_sym = str(meta.get("create_symbol", "mesh_as4_ane_create_fp16"))
+    exec_sym = str(art.aot_symbol or meta.get("exec_symbol", "mesh_as4_ane_exec_fp16"))
+    dtype_tag = str(meta.get("dtype_tag", "fp16"))
+    lib = _load_native_apple_engine_lib(
+        lib_name,
+        "mesh_as4_ane_available",
+        (create_sym, exec_sym, "mesh_as4_ane_destroy"),
+        LoweringISA.APPLE_ANE,
+    )
+    if len(op.in_edges) < 2 or not op.out_edges:
+        raise ValueError(
+            f"APPLE_ANE op {op.op_id!r} requires >=2 input edges and >=1 output edge"
+        )
+    x_b = ctx.edge_binding(op.in_edges[0])
+    w_b = ctx.edge_binding(op.in_edges[1])
+    y_b = ctx.edge_binding(op.out_edges[0])
+    m_dim, n_dim, k_dim = int(prog.m), int(prog.n), int(prog.k)
+
+    destroy_fn = getattr(lib, "mesh_as4_ane_destroy")
+    destroy_fn.argtypes = [ctypes.c_void_p]
+    destroy_fn.restype = None
+
+    if dtype_tag == "fp16":
+        create_fn = getattr(lib, create_sym)
+        create_fn.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+        ]
+        create_fn.restype = ctypes.c_void_p
+        plan_ptr = int(
+            create_fn(ctypes.c_void_p(w_b.buf.ptr + w_b.offset), m_dim, k_dim, 0, n_dim)
+            or 0
+        )
+        if not plan_ptr:
+            raise RuntimeError(
+                f"APPLE_ANE {create_sym} returned NULL for op {op.op_id!r} (M={m_dim}, N={n_dim}, K={k_dim})"
+            )
+        exec_fn = getattr(lib, exec_sym)
+        exec_fn.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_float,
+        ]
+        exec_fn.restype = ctypes.c_int
+
+        def _run_ane_fp16() -> None:
+            rc = int(
+                exec_fn(
+                    ctypes.c_void_p(plan_ptr),
+                    ctypes.c_void_p(x_b.buf.ptr + x_b.offset),
+                    ctypes.c_void_p(y_b.buf.ptr + y_b.offset),
+                    n_dim,
+                    0,
+                    0.0,
+                )
+            )
+            if rc != 0:
+                raise RuntimeError(
+                    f"APPLE_ANE {exec_sym} failed with rc={rc} for op {op.op_id!r}"
+                )
+
+        host_fn: Callable[[], None] = _run_ane_fp16
+    else:
+        if len(op.in_edges) < 4:
+            raise ValueError(
+                f"APPLE_ANE {dtype_tag} op {op.op_id!r} requires 4 input edges (X, W, SX, SW)"
+            )
+        sx_b = ctx.edge_binding(op.in_edges[2])
+        sw_b = ctx.edge_binding(op.in_edges[3])
+        create_fn = getattr(lib, create_sym)
+        create_fn.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+        ]
+        create_fn.restype = ctypes.c_void_p
+        plan_ptr = int(
+            create_fn(
+                ctypes.c_void_p(w_b.buf.ptr + w_b.offset),
+                ctypes.c_void_p(sw_b.buf.ptr + sw_b.offset),
+                m_dim,
+                k_dim,
+                0,
+                n_dim,
+            )
+            or 0
+        )
+        if not plan_ptr:
+            raise RuntimeError(
+                f"APPLE_ANE {create_sym} returned NULL for op {op.op_id!r} (M={m_dim}, N={n_dim}, K={k_dim})"
+            )
+        exec_fn = getattr(lib, exec_sym)
+        exec_fn.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_float,
+        ]
+        exec_fn.restype = ctypes.c_int
+
+        def _run_ane_q() -> None:
+            rc = int(
+                exec_fn(
+                    ctypes.c_void_p(plan_ptr),
+                    ctypes.c_void_p(x_b.buf.ptr + x_b.offset),
+                    ctypes.c_void_p(sx_b.buf.ptr + sx_b.offset),
+                    ctypes.c_void_p(y_b.buf.ptr + y_b.offset),
+                    n_dim,
+                    0,
+                    0.0,
+                )
+            )
+            if rc != 0:
+                raise RuntimeError(
+                    f"APPLE_ANE {exec_sym} failed with rc={rc} for op {op.op_id!r}"
+                )
+
+        host_fn = _run_ane_q
+
+    def _cleanup_ane() -> None:
+        destroy_fn(ctypes.c_void_p(plan_ptr))
+
+    ctx.cleanup_fns.append(_cleanup_ane)
+    label = art.kernel_names[0] if art.kernel_names else op.op_id
+    return [
+        _MetalKernelDispatch(
+            op_id=op.op_id,
+            isa=LoweringISA.APPLE_ANE,
+            pipeline=None,
+            grid=(1, 1, 1),
+            threadgroup=(1, 1, 1),
+            buffer_bindings=(
+                (0, x_b.buf, x_b.offset),
+                (1, w_b.buf, w_b.offset),
+                (2, y_b.buf, y_b.offset),
+            ),
+            host_fn=host_fn,
+            label=label,
+        )
+    ]
+
+
+def _build_sme2_dispatches(
+    op: SolvedTileOp,
+    art: LoweredDispatchArtifact,
+    prog: TileMonoidProgram,
+    pipelines: dict[str, MetalPipeline],
+    ctx: _DispatchContext,
+) -> list[_MetalKernelDispatch]:
+    del pipelines
+    if art.isa is not LoweringISA.APPLE_SME2:
+        raise ValueError(f"Expected APPLE_SME2 artifact, got {art.isa.value!r}")
+    meta = dict(art.metadata)
+    lib_name = art.aot_library or "libmesh-sme2.dylib"
+    pack_sym = str(meta.get("pack_symbol", "mesh_sme2_pack_w_bf16"))
+    exec_sym = str(art.aot_symbol or meta.get("exec_symbol", "mesh_sme2_gemm_bf16"))
+    dtype_tag = str(meta.get("dtype_tag", "bf16"))
+    packed_bytes_sym = (
+        "mesh_sme2_packed_bf16_bytes"
+        if dtype_tag == "bf16"
+        else "mesh_sme2_packed_i8_bytes"
+    )
+    lib = _load_native_apple_engine_lib(
+        lib_name,
+        "mesh_sme2_available",
+        (packed_bytes_sym, pack_sym, exec_sym),
+        LoweringISA.APPLE_SME2,
+    )
+    if len(op.in_edges) < 2 or not op.out_edges:
+        raise ValueError(
+            f"APPLE_SME2 op {op.op_id!r} requires >=2 input edges and >=1 output edge"
+        )
+    x_b = ctx.edge_binding(op.in_edges[0])
+    w_b = ctx.edge_binding(op.in_edges[1])
+    y_b = ctx.edge_binding(op.out_edges[0])
+    m_dim, n_dim, k_dim = int(prog.m), int(prog.n), int(prog.k)
+
+    packed_bytes_fn = getattr(lib, packed_bytes_sym)
+    packed_bytes_fn.argtypes = [ctypes.c_int, ctypes.c_int]
+    packed_bytes_fn.restype = ctypes.c_size_t
+    wp_nbytes = int(packed_bytes_fn(n_dim, k_dim))
+    wp_b = ctx.alloc_extra(max(_ARENA_ALIGN_BYTES, wp_nbytes))
+
+    pack_fn = getattr(lib, pack_sym)
+    pack_fn.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+    ]
+    pack_fn.restype = None
+    pack_fn(
+        ctypes.c_void_p(w_b.buf.ptr + w_b.offset),
+        ctypes.c_void_p(wp_b.buf.ptr + wp_b.offset),
+        0,
+        n_dim,
+        k_dim,
+    )
+
+    if dtype_tag == "bf16":
+        gemm_fn = getattr(lib, exec_sym)
+        gemm_fn.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_float,
+            ctypes.c_int,
+        ]
+        gemm_fn.restype = None
+
+        def _run_sme2_bf16() -> None:
+            gemm_fn(
+                ctypes.c_void_p(x_b.buf.ptr + x_b.offset),
+                ctypes.c_void_p(wp_b.buf.ptr + wp_b.offset),
+                ctypes.c_void_p(y_b.buf.ptr + y_b.offset),
+                m_dim,
+                n_dim,
+                0,
+                n_dim,
+                k_dim,
+                0,
+                0.0,
+                0,
+            )
+
+        host_fn: Callable[[], None] = _run_sme2_bf16
+    else:
+        if len(op.in_edges) < 4:
+            raise ValueError(
+                f"APPLE_SME2 {dtype_tag} op {op.op_id!r} requires 4 input edges (X, W, SX, SW)"
+            )
+        sx_b = ctx.edge_binding(op.in_edges[2])
+        sw_b = ctx.edge_binding(op.in_edges[3])
+        gemm_q_fn = getattr(lib, exec_sym)
+        gemm_q_fn.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_float,
+            ctypes.c_int,
+        ]
+        gemm_q_fn.restype = None
+
+        def _run_sme2_q() -> None:
+            gemm_q_fn(
+                ctypes.c_void_p(x_b.buf.ptr + x_b.offset),
+                ctypes.c_void_p(wp_b.buf.ptr + wp_b.offset),
+                ctypes.c_void_p(sx_b.buf.ptr + sx_b.offset),
+                ctypes.c_void_p(sw_b.buf.ptr + sw_b.offset),
+                ctypes.c_void_p(y_b.buf.ptr + y_b.offset),
+                m_dim,
+                n_dim,
+                0,
+                n_dim,
+                k_dim,
+                0,
+                0.0,
+                0,
+            )
+
+        host_fn = _run_sme2_q
+
+    label = art.kernel_names[0] if art.kernel_names else op.op_id
+    return [
+        _MetalKernelDispatch(
+            op_id=op.op_id,
+            isa=LoweringISA.APPLE_SME2,
+            pipeline=None,
+            grid=(1, 1, 1),
+            threadgroup=(1, 1, 1),
+            buffer_bindings=(
+                (0, x_b.buf, x_b.offset),
+                (1, wp_b.buf, wp_b.offset),
+                (2, y_b.buf, y_b.offset),
+            ),
+            host_fn=host_fn,
+            label=label,
+        )
+    ]
+
+
 _APPLE_DISPATCH_BUILDERS: dict[LoweringISA, DispatchBuilderFn] = {
     LoweringISA.APPLE_AIR_NAX_FULLK: _build_nax_fullk_dispatches,
     LoweringISA.APPLE_AIR_NAX_KS4: _build_nax_ks4_dispatches,
@@ -1376,7 +1752,10 @@ _APPLE_DISPATCH_BUILDERS: dict[LoweringISA, DispatchBuilderFn] = {
     LoweringISA.APPLE_AIR_SPLIT_REDUCE: _build_split_reduce_dispatches,
     LoweringISA.APPLE_AIR_C2_CHUNKED: _build_c2_chunked_dispatches,
     LoweringISA.APPLE_AIR_SIMT: _build_simt_dispatches,
+    LoweringISA.APPLE_ANE: _build_ane_dispatches,
+    LoweringISA.APPLE_SME2: _build_sme2_dispatches,
 }
+_ISA_DISPATCH_BUILDERS: dict[LoweringISA, DispatchBuilderFn] = _APPLE_DISPATCH_BUILDERS
 
 
 # ============================================================================
@@ -1445,6 +1824,7 @@ class CompiledMetalSolvedGraph:
 
         self._owned_bufs: list[MetalBuffer] = []
         self._pipelines: list[MetalPipeline] = []
+        self._cleanup_fns: list[Callable[[], None]] = []
         self._arena_buf: MetalBuffer | None = None
         self.arena_bytes: int = 0
         self.user_input_names: tuple[str, ...] = ()
@@ -1667,6 +2047,7 @@ class CompiledMetalSolvedGraph:
             edge_bindings=edge_bindings,
             scratch_bindings=scratch_bindings,
             owned_extra_bufs=self._owned_bufs,
+            cleanup_fns=self._cleanup_fns,
         )
         dispatches: list[_MetalKernelDispatch] = []
         for op, (art_op_id, art) in zip(solved.ops, self.solver_artifacts):
@@ -1674,19 +2055,22 @@ class CompiledMetalSolvedGraph:
                 raise RuntimeError(
                     f"Artifact order mismatch: op {op.op_id!r} vs artifact {art_op_id!r}"
                 )
-            builder = _APPLE_DISPATCH_BUILDERS.get(art.isa)
+            builder = _ISA_DISPATCH_BUILDERS.get(art.isa)
             if builder is None:
                 raise RuntimeError(
                     f"Op {op.op_id!r} lowered to non-Apple ISA {art.isa.value!r}"
                 )
-            if art.metallib_bytes is None:
-                raise RuntimeError(
-                    f"Op {op.op_id!r} ({art.isa.value}) has no compiled metallib_bytes"
+            if art.isa in (LoweringISA.APPLE_ANE, LoweringISA.APPLE_SME2):
+                pso_map: dict[str, MetalPipeline] = {}
+            else:
+                if art.metallib_bytes is None:
+                    raise RuntimeError(
+                        f"Op {op.op_id!r} ({art.isa.value}) has no compiled metallib_bytes"
+                    )
+                pso_map = self.device.compile_metallib_pipelines(
+                    art.metallib_bytes, art.kernel_names
                 )
-            pso_map = self.device.compile_metallib_pipelines(
-                art.metallib_bytes, art.kernel_names
-            )
-            self._pipelines.extend(pso_map.values())
+                self._pipelines.extend(pso_map.values())
             prog = _resolve_op_tile_program(op, solved)
             op_dispatches = builder(op, art, prog, pso_map, ctx)
             ind_spec: IndirectGridSpec | None = extract_indirect_grid_spec(op.attrs, prog)
@@ -1733,7 +2117,10 @@ class CompiledMetalSolvedGraph:
 
     @property
     def kernel_names(self) -> tuple[str, ...]:
-        return tuple(d.pipeline.kernel_name for d in self._dispatches)
+        return tuple(
+            d.pipeline.kernel_name if d.pipeline is not None else (d.label or d.op_id)
+            for d in self._dispatches
+        )
 
     def persistent_state_view(
         self,
@@ -1786,7 +2173,19 @@ class CompiledMetalSolvedGraph:
             binding.buf.copy_from_tensor(t, binding.offset)
 
         enc = self.device.new_command_encoder()
+        has_gpu_work = False
         for d in self._dispatches:
+            if d.host_fn is not None:
+                if has_gpu_work:
+                    enc.commit_and_wait()
+                    enc = self.device.new_command_encoder()
+                    has_gpu_work = False
+                d.host_fn()
+                continue
+            if d.pipeline is None:
+                raise RuntimeError(
+                    f"Dispatch {d.op_id!r} ({d.isa.value}) has neither pipeline nor host_fn"
+                )
             if d.indirect_buffer is not None:
                 enc.dispatch_indirect(
                     d.pipeline,
@@ -1803,10 +2202,12 @@ class CompiledMetalSolvedGraph:
                 for idx, raw in d.const_bindings:
                     enc.set_bytes(raw, idx)
                 enc.dispatch(d.grid, d.threadgroup)
+            has_gpu_work = True
         for wb in self._writebacks:
             enc.blit_copy(
                 wb.src_buf, wb.src_offset, wb.dst_buf, wb.dst_offset, wb.size
             )
+            has_gpu_work = True
         enc.commit_and_wait()
 
         outs = [
@@ -1834,6 +2235,9 @@ class CompiledMetalSolvedGraph:
         return out
 
     def close(self) -> None:
+        for fn in self._cleanup_fns:
+            fn()
+        self._cleanup_fns.clear()
         for p in self._pipelines:
             p.close()
         self._pipelines.clear()

@@ -40,6 +40,7 @@ from .sm120_vreg_ir import (
     VURegBundle,
     _emit_rad_sign_flip_vreg,
     compose_vreg_codec_gemv_cubin,
+    emit_extract_ue4m3_scale_vreg,
     stage_fwht64_warp_pair,
     stage_warp_reduce_sum,
 )
@@ -140,24 +141,6 @@ def _emit_sb_select_preds(prog: VRegProgram, v_sb: VReg, tag: str) -> tuple[VPre
         prog.new_pred(f"{tag}_phib"), CmpOp.NE, prog.lop3_and_imm(prog.new_vreg(f"{tag}_b0"), v_sb, 1), 0
     )
     return p_hih, p_hib
-
-
-def _emit_extract_ue4m3_scale_vreg(
-    prog: VRegProgram, v_sf4: VReg, p_hih: VPred, p_hib: VPred, tag: str
-) -> VReg:
-    """Select one UE4M3 byte from packed u32 ``v_sf4`` and convert to FP32."""
-    v_hp = prog.fsel(
-        prog.new_vreg(f"{tag}_hp"),
-        prog.f2fp_f16_e4m3(prog.new_vreg(f"{tag}_h1"), v_sf4, hi_half=True),
-        prog.f2fp_f16_e4m3(prog.new_vreg(f"{tag}_h0"), v_sf4, hi_half=False),
-        p_hih,
-    )
-    return prog.fsel(
-        prog.new_vreg(f"{tag}_sf"),
-        prog.hadd2_f32_cvt(prog.new_vreg(f"{tag}_f1"), v_hp, hi_half=True),
-        prog.hadd2_f32_cvt(prog.new_vreg(f"{tag}_f0"), v_hp, hi_half=False),
-        p_hib,
-    )
 
 
 def _emit_decode_fp4_vreg(
@@ -465,7 +448,7 @@ def build_block_split_gemv_bf16_cubin(m_unroll: int = 1) -> AssembledCubin:
     assert isinstance(v_w4, VReg) and isinstance(v_sf4, VReg)
     _emit_smem_bf16_dot_vreg(
         prog, v_sm_c4,
-        _emit_decode_fp4_vreg(prog, v_w4, _emit_extract_ue4m3_scale_vreg(prog, v_sf4, p_hh4, p_hb4, "fp4_4x"), 4, "fp4_4x"),
+        _emit_decode_fp4_vreg(prog, v_w4, emit_extract_ue4m3_scale_vreg(prog, v_sf4, p_hh4, p_hb4, "fp4_4x"), 4, "fp4_4x"),
         v_accs, v_smem_row_bytes=v_smem_rb, tag="fp4_4x",
     )
     prog.iadd_imm(v_blk, v_blk, 4)
@@ -490,7 +473,7 @@ def build_block_split_gemv_bf16_cubin(m_unroll: int = 1) -> AssembledCubin:
     assert isinstance(v_w1, VReg) and isinstance(v_sf1, VReg)
     _emit_smem_bf16_dot_vreg(
         prog, v_sm_c1,
-        _emit_decode_fp4_vreg(prog, v_w1, _emit_extract_ue4m3_scale_vreg(prog, v_sf1, p_hh1, p_hb1, "fp4_1x"), 1, "fp4_1x"),
+        _emit_decode_fp4_vreg(prog, v_w1, emit_extract_ue4m3_scale_vreg(prog, v_sf1, p_hh1, p_hb1, "fp4_1x"), 1, "fp4_1x"),
         v_accs, v_smem_row_bytes=v_smem_rb, tag="fp4_1x",
     )
     prog.iadd_imm(v_blk, v_blk, 1)

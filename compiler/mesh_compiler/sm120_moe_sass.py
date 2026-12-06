@@ -93,6 +93,7 @@ from .sm120_vreg_ir import (
     VRegProgram,
     VUReg,
     VURegBundle,
+    emit_extract_ue4m3_scale_vreg,
     lower_codec_micro_ir_to_vreg,
     stage_warp_reduce_sum,
 )
@@ -234,22 +235,6 @@ def _emit_cutlass_sf_row_offset_vreg(
     return prog.imad_imm(prog.new_vreg(f"{tag}_sf_off"), v_rblk, 4, v_off)
 
 
-def _emit_extract_ue4m3_scale_vreg(
-    prog: VRegProgram,
-    v_sf_word: VReg,
-    p_hi_h: VPred,
-    p_hi_b: VPred,
-    tag: str,
-) -> VReg:
-    """Select one UE4M3 byte from packed u32 ``v_sf_word`` and convert to FP32."""
-    v_h0 = prog.f2fp_f16_e4m3(prog.new_vreg(f"{tag}_h0"), v_sf_word, hi_half=False)
-    v_h1 = prog.f2fp_f16_e4m3(prog.new_vreg(f"{tag}_h1"), v_sf_word, hi_half=True)
-    v_hp = prog.fsel(prog.new_vreg(f"{tag}_hp"), v_h1, v_h0, p_hi_h)
-    v_f0 = prog.hadd2_f32_cvt(prog.new_vreg(f"{tag}_f0"), v_hp, hi_half=False)
-    v_f1 = prog.hadd2_f32_cvt(prog.new_vreg(f"{tag}_f1"), v_hp, hi_half=True)
-    return prog.fsel(prog.new_vreg(f"{tag}_sc"), v_f1, v_f0, p_hi_b)
-
-
 def _emit_unpack_fp4_8_scaled_and_dot_vreg(
     prog: VRegProgram,
     v_w_word: VReg,
@@ -261,7 +246,7 @@ def _emit_unpack_fp4_8_scaled_and_dot_vreg(
     tag: str,
 ) -> None:
     """Decode 1 UE4M3 scale + 8 E2M1 weights and dot with 8 BF16s in ``v_x4``."""
-    v_scale = _emit_extract_ue4m3_scale_vreg(prog, v_sf_word, p_hi_h, p_hi_b, tag)
+    v_scale = emit_extract_ue4m3_scale_vreg(prog, v_sf_word, p_hi_h, p_hi_b, tag)
     v_subdot = prog.mov_imm(prog.new_vreg(f"{tag}_subdot"), 0)
     for byte_idx in range(4):
         if byte_idx == 0:
@@ -300,7 +285,7 @@ def _emit_unpack_fp4_2_scaled_and_dot_vreg(
     tag: str,
 ) -> None:
     """Decode 1 UE4M3 scale + 2 E2M1 weights and dot with ``(v_x0, v_x1)``."""
-    v_scale = _emit_extract_ue4m3_scale_vreg(prog, v_sf_word, p_hi_h, p_hi_b, tag)
+    v_scale = emit_extract_ue4m3_scale_vreg(prog, v_sf_word, p_hi_h, p_hi_b, tag)
     v_h2 = prog.f2fp_f16_e2m1(prog.new_vreg(f"{tag}_h2"), v_w_u8)
     v_w0 = prog.hadd2_f32_cvt(prog.new_vreg(f"{tag}_w0"), v_h2, hi_half=False)
     v_w1 = prog.hadd2_f32_cvt(prog.new_vreg(f"{tag}_w1"), v_h2, hi_half=True)
@@ -1079,7 +1064,7 @@ def _emit_grouped_weight_decode_vreg(
         prog.new_vreg(f"{tag}_sf"), v_sf_cur, u_desc, width=MemWidth.B32
     )
     assert isinstance(v_packed, VReg) and isinstance(v_sf_word, VReg)
-    v_scale = _emit_extract_ue4m3_scale_vreg(
+    v_scale = emit_extract_ue4m3_scale_vreg(
         prog, v_sf_word, p_hi_h, p_hi_b, f"{tag}_sc"
     )
     weights: list[tuple[VReg, VReg]] = []

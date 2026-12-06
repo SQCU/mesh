@@ -22,6 +22,18 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from .numerics_ir import (
+    air_bf16_db64_kernel_name,
+    air_concat_2d_bf16_name,
+    air_ew_kernel_name,
+    air_gemm_kernel_name,
+    air_rmsnorm_bf16_name,
+    air_rmsnorm_fwht_qi8_name,
+    air_rot_quant_x_i8_name,
+    air_rot_x_bf16_name,
+    air_swiglu_fwht_qi8_name,
+)
+
 
 DEFAULT_CAPABILITIES_PATH = (
     Path(__file__).resolve().parents[2] / "etc" / "air-capabilities.json"

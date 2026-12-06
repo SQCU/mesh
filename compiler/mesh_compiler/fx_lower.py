@@ -36,6 +36,12 @@ from .contract_ir import (
     StreamingSoftmaxContract,
     TensorAtom,
     TensorContract,
+    row_major_strides,
+)
+from .fx_einsum_desugar import (
+    decompose_multi_einsum,
+    desugar_binary_einsum,
+    desugar_unary_einsum_permute,
 )
 from .hardware_model import M5_ULTRA_NODE, NodeArch, TilePlan, get_node_arch, solve_tile_plan
 from .numerics_ir import (
@@ -422,6 +428,12 @@ def collect_fx_node_inputs(obj: Any, out: list[str]) -> None:
 # ---- Shared FX Op Classifiers & Pattern Matchers ----
 
 
+def is_einsum_op(node: fx.Node) -> bool:
+    if node.op != "call_function":
+        return False
+    return node.target is torch.einsum or is_op(node, "aten::einsum")
+
+
 def is_linear_op(node: fx.Node) -> bool:
     if is_op(node, "aten::linear"):
         return True
@@ -766,17 +778,170 @@ def _lift_draft_gqa_node(
     )
 
 
+def _extract_einsum_args(fx_node: fx.Node) -> tuple[str, list[fx.Node]] | None:
+    if len(fx_node.args) < 2 or not isinstance(fx_node.args[0], str):
+        return None
+    eq = fx_node.args[0]
+    raw_ops = fx_node.args[1]
+    if isinstance(raw_ops, (list, tuple)):
+        if not raw_ops or not all(isinstance(n, fx.Node) for n in raw_ops):
+            return None
+        return eq, [n for n in raw_ops if isinstance(n, fx.Node)]
+    tail_ops = fx_node.args[1:]
+    if not tail_ops or not all(isinstance(n, fx.Node) for n in tail_ops):
+        return None
+    return eq, [n for n in tail_ops if isinstance(n, fx.Node)]
+
+
+def _lift_einsum_node(
+    fx_node: fx.Node,
+    *,
+    mg_dt: int,
+    dt: torch.dtype | None,
+    dev: torch.device | None,
+    cur_region: int,
+    cur_branch: int,
+    strided_views: dict[str, tuple[str, tuple[int, ...], tuple[int, ...] | None]],
+    values: dict[str, IRValue],
+    nodes: list[IRNode],
+) -> bool:
+    parsed = _extract_einsum_args(fx_node)
+    if parsed is None:
+        return False
+    eq, op_nodes = parsed
+
+    resolved_ops: list[tuple[str, tuple[int, ...], tuple[int, ...] | None]] = []
+    for op_n in op_nodes:
+        if op_n.name in strided_views:
+            resolved_ops.append(strided_views[op_n.name])
+            continue
+        sh_n, _, _ = node_meta_info(op_n)
+        if sh_n is None:
+            return False
+        resolved_ops.append((op_n.name, sh_n, None))
+
+    if len(resolved_ops) == 1:
+        b0, sh0, st0 = resolved_ops[0]
+        try:
+            perm = desugar_unary_einsum_permute(eq, sh0)
+        except ValueError:
+            return False
+        if perm is None:
+            return False
+        base_st = st0 if st0 is not None else row_major_strides(sh0)
+        perm_sh = tuple(sh0[p] for p in perm)
+        perm_st = tuple(base_st[p] for p in perm)
+        strided_views[fx_node.name] = (b0, perm_sh, perm_st)
+        if fx_node.users and all(is_einsum_op(u) for u in fx_node.users):
+            return True
+        nodes.append(IRNode(
+            kind=int(getattr(_numerics_ir, "MG_OP_TRANSPOSE", 100)),
+            mg_dtype=mg_dt,
+            inputs=[b0],
+            outputs=[fx_node.name],
+            region_id=cur_region,
+            branch_id=cur_branch,
+            attrs={
+                "fx_node": fx_node.name,
+                "torch_dtype": dt,
+                "device": dev,
+                "permute": perm,
+                "strided_view_strides": perm_st,
+            },
+        ))
+        return True
+
+    if len(resolved_ops) == 2:
+        (b0, sh0, st0), (b1, sh1, st1) = resolved_ops
+        try:
+            contract = desugar_binary_einsum(eq, sh0, sh1, a_strides=st0, b_strides=st1)
+        except ValueError:
+            return False
+        if contract is None:
+            return False
+        nodes.append(IRNode(
+            kind=MG_OP_AIR_KERNEL,
+            mg_dtype=mg_dt,
+            inputs=[b0, b1],
+            outputs=[fx_node.name],
+            u=[contract.M, contract.N, contract.K, 0, 0, 0, 0, 0],
+            region_id=cur_region,
+            branch_id=cur_branch,
+            attrs={
+                "fx_node": fx_node.name,
+                "torch_dtype": dt,
+                "device": dev,
+                "contract": contract,
+            },
+        ))
+        return True
+
+    try:
+        steps = decompose_multi_einsum(eq, [x[1] for x in resolved_ops])
+    except ValueError:
+        return False
+
+    pool: list[tuple[str, tuple[int, ...], tuple[int, ...] | None]] = list(resolved_ops)
+    eb = dtype_itemsize(mg_dt)
+    step_values: dict[str, IRValue] = {}
+    step_nodes: list[IRNode] = []
+    for si, (bin_eq, ia, ib) in enumerate(steps):
+        ba, sha, sta = pool[ia]
+        bb, shb, stb = pool[ib]
+        try:
+            c_step = desugar_binary_einsum(bin_eq, sha, shb, a_strides=sta, b_strides=stb)
+        except ValueError:
+            return False
+        if c_step is None:
+            return False
+        is_last = si == (len(steps) - 1)
+        out_nm = fx_node.name if is_last else f"{fx_node.name}__ein{si}"
+        if not is_last:
+            step_values[out_nm] = IRValue(
+                name=out_nm,
+                shape=c_step.out_shape,
+                mg_dtype=mg_dt,
+                nbytes=math.prod(c_step.out_shape) * eb,
+                buf_kind=MG_BUF_TRANSIENT,
+                is_persistent=False,
+                domain=DataDomain.RESIDUAL_ACT,
+                storage_codec=StorageCodec.BF16,
+            )
+        step_nodes.append(IRNode(
+            kind=MG_OP_AIR_KERNEL,
+            mg_dtype=mg_dt,
+            inputs=[ba, bb],
+            outputs=[out_nm],
+            u=[c_step.M, c_step.N, c_step.K, 0, 0, 0, 0, 0],
+            region_id=cur_region,
+            branch_id=cur_branch,
+            attrs={
+                "fx_node": fx_node.name,
+                "torch_dtype": dt,
+                "device": dev,
+                "contract": c_step,
+            },
+        ))
+        pool.append((out_nm, c_step.out_shape, None))
+
+    values.update(step_values)
+    nodes.extend(step_nodes)
+    return True
+
+
 def lift_fx_to_mesh_ir(
     graph: fx.Graph | fx.GraphModule | Any,
     *,
     opaque_op_kind: int = FX_OP_OPAQUE_USE,
     fuse_gated_ffn: bool = False,
+    desugar_einsum: bool = True,
 ) -> tuple[MeshIRGraph, dict[str, fx.Node]]:
     """Lift a PyTorch FX Graph / GraphModule / ExportedProgram directly into ``MeshIRGraph``."""
     fx_graph, sig_weight_phs = _extract_fx_graph_and_weight_names(graph)
     values: dict[str, IRValue] = {}
     nodes: list[IRNode] = []
     fx_map: dict[str, fx.Node] = {}
+    strided_views: dict[str, tuple[str, tuple[int, ...], tuple[int, ...] | None]] = {}
 
     consumed_nodes: set[fx.Node] = set()
     gated_ffn_by_mul: dict[fx.Node, tuple[fx.Node, fx.Node, fx.Node, int]] = {}
@@ -969,6 +1134,20 @@ def lift_fx_to_mesh_ir(
                         attrs={"fx_node": fx_node.name, "torch_dtype": x_dt, "weight_dtype": w_dt, "device": x_dev, "via_mm_t": via_mm_t},
                     ))
                     matched = True
+
+        # 3b. Einstein summation desugaring -> canonical TensorContract IR
+        elif desugar_einsum and is_einsum_op(fx_node):
+            matched = _lift_einsum_node(
+                fx_node,
+                mg_dt=mg_dt,
+                dt=dt,
+                dev=dev,
+                cur_region=cur_region,
+                cur_branch=cur_branch,
+                strided_views=strided_views,
+                values=values,
+                nodes=nodes,
+            )
 
         # 4. Unary activations (silu, gelu, relu, tanh)
         elif is_op(fx_node, "aten::silu", "aten::gelu", "aten::relu", "aten::tanh"):
@@ -1226,11 +1405,15 @@ def lower_fx_to_mesh_ir(
     enable_auto_residual_carry: bool = False,
     min_snr_db: float = 28.0,
     fuse_gated_ffn: bool = True,
+    desugar_einsum: bool = True,
     opaque_op_kind: int = FX_OP_OPAQUE_USE,
 ) -> MeshIRGraph:
     """Backend-agnostic FX -> optimized ``MeshIRGraph`` bridge (zero Metal/SM120 runtime deps)."""
     ir_graph, _ = lift_fx_to_mesh_ir(
-        program_or_graph, opaque_op_kind=opaque_op_kind, fuse_gated_ffn=fuse_gated_ffn,
+        program_or_graph,
+        opaque_op_kind=opaque_op_kind,
+        fuse_gated_ffn=fuse_gated_ffn,
+        desugar_einsum=desugar_einsum,
     )
     resolved_arch = resolve_node_arch_safe(node_arch, hardware)
     ir_graph.metadata["node_arch"] = resolved_arch
@@ -1977,8 +2160,9 @@ __all__ = [
     "collect_fx_node_inputs", "decode_codec_descriptor", "dtype_itemsize",
     "estimate_draft_gqa_bwd_scratch_bytes", "estimate_draft_gqa_fwd_scratch_bytes",
     "estimate_lm_head_topk_ce_scratch_bytes", "estimate_muon_ns_scratch_bytes",
-    "extract_2d_transpose_source", "extract_const_float", "is_cast_op", "is_exact_target",
-    "is_gelu_op", "is_linear_op", "is_op", "is_potentially_mutating", "is_silu_op", "is_view_op",
+    "extract_2d_transpose_source", "extract_const_float", "is_cast_op", "is_einsum_op",
+    "is_exact_target", "is_gelu_op", "is_linear_op", "is_op", "is_potentially_mutating",
+    "is_silu_op", "is_view_op",
     "leading_m_from_dims", "lift_fx_to_mesh_ir", "lift_ir_node_to_tile_program",
     "lift_mesh_ir_to_tile_graph", "linear_args", "linear_bias", "lower_fx_to_mesh_ir",
     "TileGraph", "TileGraphNode",

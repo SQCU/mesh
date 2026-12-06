@@ -4,7 +4,12 @@
 from dataclasses import dataclass
 import ctypes as C
 import itertools
+import json
 import os
+from pathlib import Path
+import shutil
+import subprocess
+from typing import Any
 import weakref
 
 from torch.export.graph_signature import InputKind
@@ -49,6 +54,30 @@ def planning(lib_path=None) -> FlatPlanning:
     )
     self_idx = nodes.index(fb.node) if fb.node in nodes else 0
     return FlatPlanning(fb, nodes, self_idx, topo, group, mask, map_serial=int(serial))
+
+
+def probe_live_mesh0_stat() -> dict[str, Any] | None:
+    """Probe the live ``mesh-stat`` binary for ``/mesh0`` status JSON."""
+    try:
+        repo_root = Path(__file__).resolve().parents[2]
+        candidates = (
+            shutil.which("mesh-stat"),
+            str(repo_root / "rdma" / ".build" / "mesh-stat"),
+            str(repo_root / "rdma" / "mesh-stat"),
+            str(Path.home() / "mesh" / "bin" / "mesh-stat"),
+            "/usr/local/bin/mesh-stat",
+        )
+        stat_bin = next((c for c in candidates if c and Path(c).exists()), None)
+        if stat_bin is None:
+            return None
+        proc = subprocess.run([stat_bin], capture_output=True, text=True, timeout=0.5)
+        if proc.returncode == 0 and proc.stdout.strip():
+            data = json.loads(proc.stdout)
+            if isinstance(data, dict):
+                return data
+    except (OSError, ValueError, TimeoutError, subprocess.SubprocessError):
+        return None
+    return None
 
 
 def live_cluster_graph(
@@ -186,5 +215,6 @@ __all__ = [
     "live_cluster_graph",
     "planning",
     "prepare",
+    "probe_live_mesh0_stat",
     "select_phase_strategy",
 ]

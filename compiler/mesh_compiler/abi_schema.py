@@ -704,10 +704,56 @@ def emit_tail_scale_offset_c_expr(
     return f"((({nbytes_expr} + {align - 1}LL) / {align}LL) * {align}LL)"
 
 
-def _check_positive_int(value: int, *, name: str) -> int:
+def validate_positive_int(value: int, name: str) -> int:
+    """Validate that ``value`` is a positive (non-bool) ``int`` and return it."""
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         raise ValueError(f"{name} must be a positive integer, got {value!r}")
-    return value
+    return int(value)
+
+
+_WIRE_ROW_BLOCK_SPECS: dict[TileWireCodec, tuple[int, int]] = {
+    TileWireCodec.RAW_U8: (1, 1),
+    TileWireCodec.BF16: (1, 2),
+    TileWireCodec.HAD8: (64, 68),
+    TileWireCodec.HAD6_PK: (64, 52),
+}
+_NVFP4_WIRE_CODEC_ALIASES: frozenset[str] = frozenset(
+    {"nvfp4_wire_v1", "nvfp4_pk", "nvfp4"}
+)
+_NVFP4_WIRE_BLOCK_SPEC: tuple[int, int] = (16, 9)
+
+
+def wire_row_bytes(cols: int, wire_codec: str | int) -> int:
+    """Return exact encoded wire byte length for one row of ``cols`` elements.
+
+    Matches canonical cross-silicon row wire layouts:
+      - ``raw_u8`` (``TileWireCodec.RAW_U8``): ``cols`` bytes
+      - ``bf16`` (``TileWireCodec.BF16``): ``cols * 2`` bytes
+      - ``had_int8`` / ``had8`` (``TileWireCodec.HAD8``): ``ceil(cols / 64) * 68`` bytes
+      - ``had_int6_pk`` / ``had6_pk`` (``TileWireCodec.HAD6_PK``): ``ceil(cols / 64) * 52`` bytes
+      - ``nvfp4_wire_v1`` / ``nvfp4_pk`` / ``nvfp4``: ``ceil(cols / 16) * 9`` bytes
+    """
+    if isinstance(cols, bool) or not isinstance(cols, int) or cols < 0:
+        raise ValueError(f"cols must be a non-negative integer, got {cols!r}")
+    if isinstance(wire_codec, bool):
+        raise ValueError(f"Unsupported wire_codec={wire_codec!r}")
+    block_elems: int
+    block_bytes: int
+    if isinstance(wire_codec, str):
+        key = wire_codec.strip().lower()
+        if key in _NVFP4_WIRE_CODEC_ALIASES:
+            block_elems, block_bytes = _NVFP4_WIRE_BLOCK_SPEC
+        else:
+            codec_enum = resolve_tile_wire_codec(key, allow_raw_u8=True, strict=True)
+            block_elems, block_bytes = _WIRE_ROW_BLOCK_SPECS[codec_enum]
+    else:
+        codec_enum = resolve_tile_wire_codec(wire_codec, allow_raw_u8=True, strict=True)
+        block_elems, block_bytes = _WIRE_ROW_BLOCK_SPECS[codec_enum]
+    if cols == 0:
+        return 0
+    if block_elems == 1:
+        return cols * block_bytes
+    return ((cols + block_elems - 1) // block_elems) * block_bytes
 
 
 def normalize_rope_layout(layout: str | int | None) -> str:
@@ -751,7 +797,7 @@ def require_tile_multiple(
     name: str = "head_dim",
 ) -> int:
     """Validate that ``dim`` is a positive multiple of ``quantum`` and return ``dim // quantum``."""
-    q = _check_positive_int(quantum, name="quantum")
+    q = validate_positive_int(quantum, "quantum")
     if isinstance(dim, bool) or not isinstance(dim, int) or dim <= 0 or (dim % q) != 0:
         raise ValueError(f"{name}={dim!r} must be a positive multiple of {q}")
     return dim // q
@@ -2450,7 +2496,9 @@ __all__ = [
     "tail_scaled_buffer_nbytes",
     "unpack_sm120_tile_fold_op_flags",
     "unpack_sm120_tile_publish_op_flags",
+    "validate_positive_int",
     "verify_cross_language_abi",
+    "wire_row_bytes",
 ]
 
 

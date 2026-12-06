@@ -76,13 +76,13 @@ from .sm120_moe_sass import (
 from .sm120_nvrtc_runtime import (
     CUDA_SUCCESS as _CUDA_SUCCESS,
     CudaDriverBinding,
-    find_library,
+    get_libcudart,
     pack_kernel_args,
 )
+from .sm120_vreg_ir import _f32_bits
 from .vreg_verifier import KernelLaunchContract, KernelLaunchContractError
 
 _CUDA_DRIVER: CudaDriverBinding | None = None
-_LIBCUDART: ctypes.CDLL | None = None
 _DRIVER_LOCK = threading.Lock()
 _P2P_LOCK = threading.Lock()
 _P2P_ACCESS_CACHE: dict[tuple[int, int], bool] = {}
@@ -119,26 +119,7 @@ def _get_libcuda() -> ctypes.CDLL:
     return _get_cuda_driver().lib
 
 
-def _get_libcudart() -> ctypes.CDLL | None:
-    global _LIBCUDART
-    if _LIBCUDART is None:
-        lib = find_library(
-            "SM120_CUDART_LIB",
-            ("libcudart.so", "libcudart.so.13", "libcudart.so.12"),
-        )
-        if lib is not None:
-            lib.cudaDeviceCanAccessPeer.argtypes = [
-                ctypes.POINTER(ctypes.c_int),
-                ctypes.c_int,
-                ctypes.c_int,
-            ]
-            lib.cudaDeviceCanAccessPeer.restype = ctypes.c_int
-            lib.cudaDeviceEnablePeerAccess.argtypes = [ctypes.c_int, ctypes.c_uint]
-            lib.cudaDeviceEnablePeerAccess.restype = ctypes.c_int
-            lib.cudaGetLastError.argtypes = []
-            lib.cudaGetLastError.restype = ctypes.c_int
-            _LIBCUDART = lib
-    return _LIBCUDART
+_get_libcudart = get_libcudart
 
 
 def _check_cu(rc: int, op: str) -> None:
@@ -190,8 +171,9 @@ def is_sm120_cuda_device(device: torch.device | int | None = None) -> bool:
 
 
 def _enable_directed_peer(src_dev: int, dst_dev: int) -> bool:
-    lib = _get_libcudart()
-    if lib is None:
+    try:
+        lib = _get_libcudart()
+    except RuntimeError:
         return False
     can = ctypes.c_int(0)
     if lib.cudaDeviceCanAccessPeer(ctypes.byref(can), src_dev, dst_dev) != _CUDA_SUCCESS:
@@ -860,10 +842,6 @@ def p2p_peer_reduce(local_x: torch.Tensor, peer_x: torch.Tensor) -> torch.Tensor
 def _(local_x: torch.Tensor, peer_x: torch.Tensor) -> torch.Tensor:
     out_shape = torch.broadcast_shapes(local_x.shape, peer_x.shape)
     return torch.empty(out_shape, dtype=local_x.dtype, device=local_x.device)
-
-
-def _f32_bits(val: float) -> int:
-    return struct.unpack("<I", struct.pack("<f", float(val)))[0]
 
 
 def _block_split_buffers_ok(

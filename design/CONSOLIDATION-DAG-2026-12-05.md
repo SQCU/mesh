@@ -138,7 +138,7 @@ flowchart TD
 | **#7** | Two disjoint whole-graph solvers (`graph_lowering_dp` vs `graph_solver`/`cluster_solver`/`placement_ir`) | Solvers | `B2` | `[x]` Wave B |
 | **#8** | 4 disjoint page-table/memory/capacity allocators (`wave_arena_ir`, `page_table_solver`, `vram_capacity`, `rdma/allocate.py`) | Solvers | `B1` | `[x]` Wave B (dir-safe; `page_table_solver` cutover in `F3`) |
 | **#9** | 3 AD engines (`tile_graph_ad`, `adjoint_tape`, `fabric_flow_ir`) + 3 hand-authored BWD engines | Solvers | `C3` | `[x]` Wave C (`transfer`+extended VJPs unified; `adjoint_tape` deletion in `F2`) |
-| **#10** | 3 FX lifters (`fx_lower`, `fx_cuda_sass`, `fx_metal`) + `numerics_ir` rewrites + `fx_einsum_desugar` split | Solvers | `D1` | `[ ]` |
+| **#10** | 3 FX lifters (`fx_lower`, `fx_cuda_sass`, `fx_metal`) + `numerics_ir` rewrites + `fx_einsum_desugar` split | Solvers | `D1` | `[x]` Wave D (`numerics_ir -> air_emitter` severed `0/0`, `fx_einsum_desugar` folded into `fx_lower`, dupes deleted) |
 | **#11** | Entry-A (`FXSubgraph`) vs Entry-B (`CompiledOpPlan`) stalled (`whole_model_lift.py` 0 importers) | Solvers | `F1` | `[ ]` |
 | **#12** | Symbolic `shape_family.py` unwired from `SolvedTileGraph` & SM120 | Solvers | `B3` | `[x]` Wave B |
 | **#13** | Orphaned `sm120_pareto_registry.py` duplicating polytope selector & `DataDomain` | Solvers | `B3` | `[x]` Wave B (deleted) |
@@ -146,10 +146,10 @@ flowchart TD
 | **#15** | 47 C-only `MG_OP_*` ops in `rdma/mesh-graph.h` (`125` C vs `79` Py) + `MG_OP_OPT_MUON_NS` Py-only | Op Coverage | `C5` | `[~]` Wave C (`abi_schema` parity tracker live; C-macro burn-down in `D`/`F`) |
 | **#16** | Static-graph vs data-dependent control flow (`adaptive_k`, `moe_rel_ops`, `depth_loop_rel_ops`, `saguaro`, `pool_transaction_graph`) | Op Coverage | `C4` | `[x]` Wave C (`IndirectGridSpec` + live Metal `dispatch_indirect`) |
 | **#17** | Remaining work-ticket T1–T5 shims (`sm120_draft_backend.py`, dual `fx_metal` entrypoints) | Op Coverage | `F2` | `[ ]` |
-| **#18** | 4 overlapping Apple Silicon Metal execution/codegen stacks (`metal_solved_exec`, `fx_metal`+`air_emitter`, `mesh-graph.mm`, `torch-mesh`) | Backends | `D1`, `F3` | `[ ]` |
-| **#19** | 4 overlapping SM120 codegen/kernel stacks (`tc_jit`+`jit_codegen`, 6 `*_sass.py`, `csrc/*.cu`, `sm120_runtime`) | Backends | `D2` | `[ ]` |
-| **#20** | Unlowered tri-engine silicon (`ANE` `mesh-as4-ane.mm` + `SME2` `mesh-sme2.c` missing from `LoweringISA`) | Backends | `D4` | `[ ]` |
-| **#21** | Vertical op silos duplicated across backends (7 Attention impls, 4 MoE/EP stacks, 3 LM-Head stacks) | Backends | `D3` | `[ ]` |
+| **#18** | 4 overlapping Apple Silicon Metal execution/codegen stacks (`metal_solved_exec`, `fx_metal`+`air_emitter`, `mesh-graph.mm`, `torch-mesh`) | Backends | `D1`, `F3` | `[~]` Wave D (`numerics_ir` severed; `F3` monolith retirement pending) |
+| **#19** | 4 overlapping SM120 codegen/kernel stacks (`tc_jit`+`jit_codegen`, 6 `*_sass.py`, `csrc/*.cu`, `sm120_runtime`) | Backends | `D2` | `[x]` Wave D (`get_libcudart`/`check_cuda_rc`/`emit_extract_ue4m3_scale_vreg` consolidated) |
+| **#20** | Unlowered tri-engine silicon (`ANE` `mesh-as4-ane.mm` + `SME2` `mesh-sme2.c` missing from `LoweringISA`) | Backends | `D4` | `[x]` Wave D (`APPLE_ANE` + `APPLE_SME2` closed `19/19` `LoweringISA`s) |
+| **#21** | Vertical op silos duplicated across backends (7 Attention impls, 4 MoE/EP stacks, 3 LM-Head stacks) | Backends | `D3` | `[x]` Wave D (`wire_row_bytes`/`validate_positive_int`/`fwht64` unified + `hardware_model` purity restored) |
 | **#22** | `16,692 LoC` of hand-wired speculative-decoding/model runners bypassing `SolvedTileGraph` | Backends | `F2` | `[ ]` |
 | **#23** | 6 fragmented offline weight-packing & checkpoint-ingestion pipelines | Backends | `F1` | `[ ]` |
 | **#24** | `TransferNode` collectives & `/mesh0` flat-page DMA bridge not closed into `SolvedTileGraph` | Transport | `E1` | `[ ]` |

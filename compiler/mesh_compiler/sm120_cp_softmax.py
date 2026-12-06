@@ -26,6 +26,8 @@ from .abi_schema import (
     TileWireCodec,
     pack_sm120_tile_flags,
     resolve_tile_wire_codec,
+    validate_positive_int,
+    wire_row_bytes,
 )
 from .algebra import ALG_C1_LIFTED, RED_ONLINE_SOFTMAX_F32
 from .codec_registry import (
@@ -87,9 +89,10 @@ def _align_up(value: int, align: int = _ALIGN_BYTES) -> int:
 
 
 def _validate_positive_int(value: int, name: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-        raise CpSoftmaxPlanError(f"{name} must be a positive int, got {value!r}")
-    return int(value)
+    try:
+        return validate_positive_int(value, name)
+    except ValueError as exc:
+        raise CpSoftmaxPlanError(str(exc)) from exc
 
 
 def _resolve_cp_wire_codec(wire_codec: str) -> tuple[str, TileWireCodec]:
@@ -481,9 +484,7 @@ class _CpArenaLayout:
 
 
 def _compute_cp_arena_layout(*, max_rows: int, head_dim: int, wire_codec: str) -> _CpArenaLayout:
-    from .sm120_ep_ipc import _wire_row_bytes
-
-    o_slot = _align_up(max_rows * max(int(head_dim) * 4, _wire_row_bytes(head_dim, wire_codec)))
+    o_slot = _align_up(max_rows * max(int(head_dim) * 4, wire_row_bytes(head_dim, wire_codec)))
     lse_slot = _align_up(max_rows * 4)
     stride = o_slot + lse_slot
     flags_off = _CP_NUM_SLOTS * stride
@@ -690,7 +691,6 @@ class MeshIpcCpSoftmaxReducer:
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         from .sm120_ep_ipc import (
             _check_cuda_rc,
-            _wire_row_bytes,
             decode_combine_fwht64,
             encode_combine_fwht64,
             fwht64_orthonormal,
@@ -710,7 +710,7 @@ class MeshIpcCpSoftmaxReducer:
         num_rows = batch * h_out
         o_raw = num_rows * head_dim * local_o.element_size()
         is_had = codec in _CP_HADAMARD_WIRE_CODECS
-        o_wire = num_rows * _wire_row_bytes(head_dim, codec) if is_had else o_raw
+        o_wire = num_rows * wire_row_bytes(head_dim, codec) if is_had else o_raw
         lse_bytes = num_rows * 4
 
         cur_parity = self._slot_parity

@@ -66,7 +66,7 @@ from .fx_lower import (
     MG_OP_OPT_ADAMW,
     MG_OP_OPT_MUON_NS,
     is_potentially_mutating as _is_potentially_mutating,
-    lift_fx_to_mesh_ir as _lift_fx_to_mesh_ir_canonical,
+    lift_fx_to_mesh_ir,
     lower_fx_to_mesh_ir,
     target_name as _target_name,
 )
@@ -1011,15 +1011,6 @@ class SasserLoweringReport:
             + self.matched_wcodec_blk64
             + self.matched_draft_ops
         )
-
-
-def lift_fx_to_mesh_ir(graph: fx.Graph) -> tuple[MeshIRGraph, dict[str, fx.Node]]:
-    """Lift a PyTorch FX Graph directly into ``MeshIRGraph`` via canonical ``fx_lower``."""
-    return _lift_fx_to_mesh_ir_canonical(
-        graph,
-        opaque_op_kind=SM120_OP_OPAQUE_USE,
-        fuse_gated_ffn=False,
-    )
 
 
 _TILE_PROP_ATTR_KEYS: tuple[str, ...] = (

@@ -1,16 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Typed Tile-Monoid IR & Pure IR->IR Type-Elaboration Passes for ``MeshIRGraph``.
+"""Typed Tile-Monoid IR & pure IR->IR passes for ``MeshIRGraph``.
 
-Unifies streaming attention (FA2/FA4/Split-KV), multi-stratum GEMM (BlockSplit/FP8/NVFP4/INT8/INT4),
-chunked online-LSE cross-entropy, and associative affine scans under ONE 4-node algebraic IR
-reusing ``algebra.py`` (``ALG_C0_COMM``, ``ALG_C1_LIFTED``, ``ALG_C2_INTERVAL``) and
-``hardware_model.py`` (``NodeArch``, ``ComputeUnitArch``, ``MmaUnitSpec``).
-
-Architectural invariant:
-  - Every transformation here is a pure ``IR -> IR`` pass parameterized strictly by
-    ``NodeArch`` / ``ComputeUnitArch`` capabilities (ZERO target-name string branches,
-    ZERO CUDA/Metal ISA imports, ZERO hardcoded warp-lane geometry).
-  - Lowering backends implement only the thin ``TileMachineBackend`` protocol.
+Unifies streaming attention, multi-stratum GEMM, chunked online-LSE, and affine scans under ONE
+hardware-parameterized 4-node IR over ``algebra.py`` and ``hardware_model.py``.
 """
 
 from __future__ import annotations
@@ -666,12 +658,7 @@ def matrix_scan_monoid(
     d_v: int,
     wy_rank: int | None = None,
 ) -> MonoidSpec:
-    """First-class non-commutative matrix/Compact-WY ``ALG_C2_INTERVAL`` monoid.
-
-    Represents chunk transitions ``(A_chunk, B_chunk)`` with ``A_chunk = alpha_prod * I - W @ Y^T``
-    (for Gated DeltaNet / DeltaNet / KDA / RWKV-7 / TTT-Linear). Always sets
-    ``is_block_scalar_gain=False`` since ``H A H^T != A`` in general.
-    """
+    """Non-commutative matrix/Compact-WY ``ALG_C2_INTERVAL`` monoid (``is_block_scalar_gain=False``)."""
     dk = int(d_k)
     dv = int(d_v)
     if wy_rank is not None and int(wy_rank) > 0:
@@ -871,12 +858,7 @@ class EpilogueNode:
 
 
 class LoweringISA(str, Enum):
-    """Closed sum type of concrete backend lowering ISAs / ABIs solved by LP/DP.
-
-    Satisfies Rule 3 of ``design/SPEC-parametric-aot-solver-closure.md``: every
-    lowering dispatch indexes ``EMITTERS[plan.lowering_isa]`` with zero
-    imperative numeric threshold branches in emitters.
-    """
+    """Closed sum type of concrete backend lowering ISAs indexed by ``EMITTERS[plan.lowering_isa]``."""
 
     APPLE_AIR_NAX_FULLK = "apple_air_nax_fullk"
     APPLE_AIR_NAX_KS4 = "apple_air_nax_ks4"
@@ -887,6 +869,8 @@ class LoweringISA(str, Enum):
     APPLE_AIR_SPLIT_REDUCE = "apple_air_split_reduce"
     APPLE_AIR_C2_CHUNKED = "apple_air_c2_chunked"
     APPLE_AIR_SIMT = "apple_air_simt"
+    APPLE_ANE = "apple_ane"
+    APPLE_SME2 = "apple_sme2"
     SM120_AOT_FA4 = "sm120_aot_fa4"
     SM120_TC_JIT_UNSPLIT = "sm120_tc_jit_unsplit"
     SM120_TC_JIT_SPLITK = "sm120_tc_jit_splitk"
@@ -1222,11 +1206,7 @@ def lift_dual_view_attention_to_tile_ir(
     fp_contract: FpContract = FpContract.FMA_FUSED,
     name: str | None = None,
 ) -> TileMonoidProgram:
-    """Lift Gemma-4 ``SHARED_PAYLOAD_DUAL_VIEW`` attention into a single ``TileMonoidProgram``.
-
-    Stores ONE shared physical KV payload tensor ``U`` (shape ``(B, KV, D)``):
-    logical ``V = U`` (zero-copy) and logical ``K = RoPE(RMSNorm(U, w_k))``.
-    """
+    """Lift Gemma-4 ``SHARED_PAYLOAD_DUAL_VIEW`` attention (shared KV payload ``U`` -> ``V=U``, ``K=RoPE(RMSNorm(U))``)."""
     Dk, Dv = int(sc.D_k), int(sc.D_v)
     if Dk != Dv:
         raise ValueError(
@@ -1510,14 +1490,7 @@ def lift_matrix_scan_to_tile_ir(
     fp_contract: FpContract = FpContract.FMA_FUSED,
     name: str | None = None,
 ) -> TileMonoidProgram:
-    """Lift a matrix-valued / Compact-WY recurrence (GDN / DeltaNet / KDA / RWKV-7 / TTT-Linear)
-    into a typed ``TileMonoidProgram`` (``ALG_C2_INTERVAL``, ``RED_MATRIX_SCAN_F32``).
-
-    Models chunk-level transitions ``S_t = A_t @ S_{t-1} + B_t`` (or Compact-WY
-    ``A = alpha_prod * I - W @ Y^T``) with an explicit ``ContractNode`` for the
-    matrix transition contraction so ``compile_tile_monoid_program`` elaborates native
-    MMA tile plans cleanly across both ``RTX_5090_NODE`` and ``M5_MAX_NODE``.
-    """
+    """Lift a matrix-valued / Compact-WY recurrence into ``TileMonoidProgram`` (``ALG_C2_INTERVAL``)."""
     if direction not in ("forward", "reverse"):
         raise ValueError(f"direction must be 'forward' or 'reverse', got {direction!r}")
     B = max(1, int(batch))
@@ -2098,11 +2071,7 @@ def lift_ragged_ep_dispatch_to_tile_ir(
     scatter_indices_buf: str = "ep_combine_idx",
     name: str | None = None,
 ) -> TileMonoidProgram:
-    """Lift ragged Expert-Parallelism token dispatch (or combine) into a ``TileMonoidProgram``.
-
-    Adjoint functor maps ``dispatch <-> combine`` as a strict involution
-    (``adjoint_tile_monoid_program(adjoint_tile_monoid_program(p)) == p``).
-    """
+    """Lift ragged Expert-Parallelism token dispatch/combine into a self-involutive ``TileMonoidProgram``."""
     if direction not in ("dispatch", "combine"):
         raise ValueError(f"direction must be 'dispatch' or 'combine', got {direction!r}")
     T = max(1, int(max_tokens))
@@ -2313,16 +2282,7 @@ def pass_factor_monoid_fold(
 
 @dataclass(frozen=True)
 class SplitReductionPlan:
-    """Algebraic 2-stage factorization of a ``MonoidFoldNode`` along its reduction axis.
-
-    Guarantees exact mathematical equivalence ``stage2(stage1(x)) == original_prog(x)``
-    across all associative monoids:
-      - ``C0_ADD`` (Split-K GEMM with deferred epilogue)
-      - ``C1_ONLINE_SOFTMAX`` (Split-KV FlashDecoding: partial ``(O_s, LSE_s)`` -> LSE-weighted combine)
-      - ``C1_ONLINE_LSE`` (Split-Vocab CE / Online-LSE)
-      - ``C1_WELFORD`` (Split-K parallel Welford)
-      - ``C2_AFFINE_SCAN`` / ``C2_MATRIX_SCAN`` (ordered interval prefix combine)
-    """
+    """Algebraic 2-stage factorization of an associative ``MonoidFoldNode`` along its reduction axis."""
 
     original_prog: TileMonoidProgram
     splits: int
@@ -2340,16 +2300,7 @@ def pass_split_reduction_axis(
     *,
     axis: str | None = None,
 ) -> SplitReductionPlan:
-    """Algebraically factor ANY associative ``MonoidFoldNode`` into a 2-stage IR pair.
-
-    Stage 1 (``stage1_partial_prog``) evaluates ``splits`` parallel partial folds over
-    disjoint contiguous partitions of ``prog.fold.domain_extent`` with a **deferred
-    epilogue**, materializing the raw FP32 monoid carrier ``(partial_out, partial_aux)``.
-
-    Stage 2 (``stage2_combine_prog``) reduces the ``splits`` partials using the exact
-    same ``prog.monoid`` (respecting interval ordering when ``alg_class == ALG_C2_INTERVAL``)
-    and then applies the original ``prog.epilogue``.
-    """
+    """Factor any associative ``MonoidFoldNode`` into partial-fold Stage 1 + combine Stage 2."""
     n_splits = int(splits)
     if n_splits < 1:
         raise ValueError(f"splits must be >= 1, got {splits}")
@@ -2900,6 +2851,34 @@ def _is_apple_gpu_node(node: NodeArch) -> bool:
     return node.primary_cu.usable_sram_bytes < 64 * 1024
 
 
+def _apple_ane_tflops(node: NodeArch) -> float:
+    explicit = getattr(node, "ane_tflops", None)
+    if explicit is not None:
+        return max(0.0, float(explicit))
+    return 19.0 * float(node.num_dies) if (_is_apple_gpu_node(node) and node.memory_model == "unified_zero_copy") else 0.0
+
+
+def _apple_sme2_tflops(node: NodeArch) -> float:
+    explicit = getattr(node, "cpu_sme2_tflops", None)
+    if explicit is not None:
+        return max(0.0, float(explicit))
+    return 4.5 * float(node.num_dies) if (_is_apple_gpu_node(node) and node.memory_model == "unified_zero_copy") else 0.0
+
+
+def _is_apple_offload_contract_eligible(prog: TileMonoidProgram) -> bool:
+    if prog.weight_codec is not None or prog.batch != 1 or prog.indirect_domain is not None:
+        return False
+    if prog.monoid.alg_class != ALG_C0_COMM or prog.monoid.combine_kind != "sum":
+        return False
+    if sum(1 for n in prog.fold.body if isinstance(n, ContractNode)) != 1 or len(prog.inputs) < 2:
+        return False
+    if prog.epilogue.expr_kind not in ("identity", "linear_epilogue") or dict(prog.epilogue.params).get("ops"):
+        return False
+    a_dom, b_dom = prog.inputs[0].domain, prog.inputs[1].domain
+    ok = (TensorAtom.BF16, TensorAtom.INT8_SYM, TensorAtom.INT4_SYM)
+    return len(a_dom.strata) == 1 and len(b_dom.strata) == 1 and a_dom.strata[0].atom in ok and b_dom.strata[0].atom in ok
+
+
 def _is_nax_contract_eligible(prog: TileMonoidProgram, node: NodeArch) -> bool:
     """Capability-driven check: uniform C0 contract natively supported by CU MMA without codec decode."""
     if not _is_apple_gpu_node(node):
@@ -3034,14 +3013,12 @@ def _evaluate_candidate_plan(
     lowering_isa: LoweringISA,
     codec_profile: tuple[float, int, float, str] | None = None,
 ) -> ParetoTilePlan | None:
-    """Reflective ComputeUnitArch resource & multi-stratum roofline evaluator for one candidate way.
-
-    Evaluates EVERY stratum in ``ContractNode.stratum_ops`` and ANY hardware-free ``CodecExpr``
-    profile ``(storage_bpe, lut_sram_bytes, decode_alu_ops_per_elem, best_exec_codomain)``
-    strictly from ``NodeArch`` capabilities under a single closed-form hardware cost functional.
-    """
+    """Reflective ComputeUnitArch resource & multi-stratum roofline evaluator for one candidate way."""
     cu = node.primary_cu
     is_apple = _is_apple_gpu_node(node)
+    is_apple_ane = lowering_isa is LoweringISA.APPLE_ANE
+    is_apple_sme2 = lowering_isa is LoweringISA.APPLE_SME2
+    is_apple_offload = is_apple_ane or is_apple_sme2
     threads = num_subgroups * cu.warp_size
     if threads > cu.max_threads_per_tg or threads <= 0:
         return None
@@ -3063,7 +3040,7 @@ def _evaluate_candidate_plan(
     stratum_ops: tuple[StratumMmaOp, ...] = (
         contract_nodes[0].stratum_ops if (contract_nodes and contract_nodes[0].stratum_ops) else ()
     )
-    if exec_mode == "mma" and has_contracts:
+    if exec_mode == "mma" and has_contracts and not is_apple_offload:
         native_mmas = [sop.mma_spec for sop in stratum_ops if sop.mma_spec is not None]
         ref_mma = native_mmas[0] if native_mmas else cu.mma_for(HwOperand.BF16)
         if ref_mma is None or bm < ref_mma.tile_m or bn < ref_mma.tile_n:
@@ -3127,6 +3104,10 @@ def _evaluate_candidate_plan(
     elif exec_mode == "gemv":
         sram_bytes = max(256, num_subgroups * 64) + lut_sram_bytes
         est_regs = min(cu.max_regs_per_thread + 32, max(24, bm * 12 + 32))
+        row_bytes_for_swz = 64
+    elif is_apple_offload:
+        sram_bytes = 0
+        est_regs = 0
         row_bytes_for_swz = 64
     else:
         a_bpe = _domain_avg_bpe(prog.inputs[0].domain)
@@ -3239,11 +3220,6 @@ def _evaluate_candidate_plan(
         dk = int(meta.get("D_k", 128))
         dv = int(meta.get("D_v", 128))
         c_mult = 0.5 if (meta.get("causal", False) and prog.m == prog.k) else 1.0
-        # Honest streaming-softmax MMA efficiency per lowering ISA:
-        #   - SM120_AOT_FA4: 0.86 (warp-specialized TMA FA4 + built-in Split-KV on decode)
-        #   - APPLE_AIR_NAX_ATTN: 0.72 (~35-40 TFLOP/s on M5 Max NAX cooperative tensors)
-        #   - SM120_TC_FA / SM120_TC_SPLITKV_FA: 0.78
-        #   - APPLE_AIR_SG8X8 / APPLE_AIR_SPLIT_REDUCE: 0.30 (~15 TFLOP/s SG8x8 ceiling)
         if lowering_isa is LoweringISA.SM120_AOT_FA4:
             attn_mma_eff = 0.86
         elif lowering_isa is LoweringISA.APPLE_AIR_NAX_ATTN:
@@ -3348,7 +3324,19 @@ def _evaluate_candidate_plan(
         l2_bytes = float(max(1, node.total_l2_bytes))
         a_bpe_eff = _domain_avg_bpe(prog.inputs[0].domain)
 
-        if lowering_isa is LoweringISA.APPLE_AIR_NAX_MIXED_STRATUM:
+        if is_apple_offload:
+            a_atom = prog.inputs[0].primary_atom
+            b_atom = prog.inputs[1].primary_atom if len(prog.inputs) > 1 else a_atom
+            is_int_q = a_atom is TensorAtom.INT8_SYM or b_atom in (TensorAtom.INT8_SYM, TensorAtom.INT4_SYM)
+            base_tf = _apple_ane_tflops(node) if is_apple_ane else _apple_sme2_tflops(node)
+            if base_tf <= 0.0:
+                return None
+            eff_tf = base_tf * (2.0 if is_int_q else 1.0) * 0.85
+            b_bpe_eff = _domain_avg_bpe(prog.inputs[1].domain) if len(prog.inputs) > 1 else a_bpe_eff
+            total_ab_bytes = float(prog.batch) * (prog.m * prog.k * a_bpe_eff + prog.n * prog.k * b_bpe_eff)
+            t_comp_us = (2.0 * prog.batch * m_eff * n_eff * prog.k / (max(0.1, eff_tf) * 1e12)) * 1e6
+            exec_codomain = "i8" if is_int_q else "bf16"
+        elif lowering_isa is LoweringISA.APPLE_AIR_NAX_MIXED_STRATUM:
             ms_dims = _extract_mixed_stratum_dims(prog)
             if ms_dims is not None:
                 k_bf16, k_q, q_bits = ms_dims
@@ -3447,24 +3435,29 @@ def _evaluate_candidate_plan(
         ai = (2.0 * min(prog.m, bm) * bn * bk) / max(1.0, min(prog.m, bm) * bk * a_bpe_eff + bn * bk * b_bpe_eff)
         total_bytes = total_ab_bytes + prog.batch * prog.m * prog.n * 2.0
 
-    bw_util = wave_eff * (occ_eff if is_c2_affine_scan else min(1.0, 0.70 + 0.30 * occ_eff))
-    eff_bw = max(1.0, node.total_dram_bw_gbs * node.mem_bw_efficiency * bw_util)
+    if is_apple_ane:
+        eff_bw = max(1.0, node.total_dram_bw_gbs * node.mem_bw_efficiency * 0.45)
+        launch_us = 45.0
+    elif is_apple_sme2:
+        eff_bw = max(1.0, node.total_dram_bw_gbs * node.mem_bw_efficiency * 0.35)
+        launch_us = 6.0
+    else:
+        bw_util = wave_eff * (occ_eff if is_c2_affine_scan else min(1.0, 0.70 + 0.30 * occ_eff))
+        eff_bw = max(1.0, node.total_dram_bw_gbs * node.mem_bw_efficiency * bw_util)
+        launch_us = node.launch_alpha_us
     t_mem_us = (total_bytes / (eff_bw * 1e9)) * 1e6
     if intra_tg_ks4:
         tg_reduce_ops = float(total_tgs) * float(bm * bn * 4) * 4.0
         t_combine_us = (tg_reduce_ops / (alu_tf * 1e12)) * 1e6 + 0.03 * max(t_comp_us, t_mem_us)
     elif is_c2_affine_scan:
-        # Stage-2 launch overhead for 2-stage zero-scratch chunked scan (traffic already accounted in total_bytes)
         t_combine_us = node.launch_alpha_us if split_factor > 1 else 0.0
     else:
-        # Honest 2-stage Split-K/Split-KV combine cost: Stage 1 writes FP32 partials (4B*S) +
-        # Stage 2 reads FP32 partials (4B*S) + Stage 2 launch overhead.
         t_combine_us = (
             (node.launch_alpha_us + (prog.batch * prog.m * prog.n * 8.0 * split_factor) / (eff_bw * 1e9) * 1e6)
             if split_factor > 1
             else 0.0
         )
-    est_us = node.launch_alpha_us + max(t_comp_us, t_mem_us, t_dep_floor_us) + t_combine_us
+    est_us = launch_us + max(t_comp_us, t_mem_us, t_dep_floor_us) + t_combine_us
 
     bits, base, shift, deg = solve_zero_conflict_swizzle(
         row_bytes=row_bytes_for_swz,
@@ -3732,6 +3725,19 @@ def pass_select_pareto_tile_plans(
                     )
                     if p_sg is not None:
                         candidates.append(p_sg)
+            if _is_apple_offload_contract_eligible(prog):
+                for offload_isa, obm, obn, ok_tf in (
+                    (LoweringISA.APPLE_ANE, 128, 128, _apple_ane_tflops(node)),
+                    (LoweringISA.APPLE_SME2, 32, 32, _apple_sme2_tflops(node)),
+                ):
+                    if ok_tf > 0.0:
+                        p_off = _evaluate_candidate_plan(
+                            prog, node, bm=obm, bn=obn, bk=64, stages=1, num_subgroups=1,
+                            q_in_regs=False, split_override=1, exec_mode="mma",
+                            lowering_isa=offload_isa, codec_profile=codec_profile,
+                        )
+                        if p_off is not None:
+                            candidates.append(p_off)
         else:
             # SM120 TC-MMA polytope: enumerate BOTH unsplit (sk=1) AND Split-K (sk=2,4,8) across bk=32,64!
             sm120_mma_shapes = (
@@ -3813,13 +3819,7 @@ def pass_schedule_async_collectives(
     fabric: InterconnectFabric | None = None,
     participants: Sequence[Placement] | None = None,
 ) -> TileMonoidProgram:
-    """Pass 7 (Level-2 Hierarchy): Schedule & verify tile-pipelined async collectives via ONE unified engine.
-
-    Delegates directly to ``pass_decompose_hierarchical_collective`` + ``pass_schedule_fabric_tile_transfers``
-    over ``InterconnectFabric`` (supporting asymmetric TB5 trunks, M4 Pro switch relays, and 2D PCIe5/socket rails),
-    storing the verified ``FabricTileTransferSchedule`` on ``prog.fabric_schedule`` and projecting
-    ``prog.collective_schedule`` mechanically from its linear ``TileTransferOp`` stream.
-    """
+    """Pass 7: Schedule & verify tile-pipelined async collectives over ``InterconnectFabric``."""
     spec = collective or prog.collective_spec
     if spec is None or int(spec.world_size) <= 1:
         return replace(
@@ -4025,21 +4025,7 @@ def _flip_indirect_params(params: tuple[tuple[str, Any], ...]) -> tuple[tuple[st
 
 
 def adjoint_tile_monoid_program(prog: TileMonoidProgram) -> TileMonoidProgram:
-    """First-class adjoint functor on a ``TileMonoidProgram``.
-
-    - ``C2_AFFINE_SCAN`` / ``C2_MATRIX_SCAN``: flips ``scan_direction`` (``"forward" <-> "reverse"``)
-      and ``transition_transpose`` across fold body, epilogue, and metadata while preserving
-      ``is_block_scalar_gain`` / ``scan_gain_mode`` (exact involution ``adjoint(adjoint(p)) == p``).
-    - ``IndirectTileDomain(mode="ragged_ep")``: exact involution ``dispatch <-> combine`` swapping
-      gather/scatter index buffers, input/output shapes, and epilogue pack/reduce.
-    - ``IndirectTileDomain(mode="grouped_moe")``: maps forward grouped MoE <-> transposed grouped
-      gather-scatter backward (``dX`` scatter-add + grouped ``dW``).
-    - ``IndirectTileDomain(mode="paged_kv")``: maps forward ``C1`` paged-KV attention into
-      ``C0_ADD`` ``dQ`` + indirect ``dK/dV`` scatter-add via ``page_table_buf``.
-    - ``C1_ONLINE_SOFTMAX``: maps forward ``C1`` fold & collective into ``C0_ADD``
-      backward ``dQ`` / ``dK, dV`` accumulation.
-    - ``C0_COMM`` linear sum programs: self-adjoint involution (``adjoint(adjoint(p)) == p``).
-    """
+    """Adjoint functor on ``TileMonoidProgram`` (C2 scans, ragged EP, grouped MoE, paged KV, C1/C0)."""
     ind = prog.indirect_domain
     if ind is not None and ind.mode == "ragged_ep":
         is_dispatch = ind.direction == "dispatch"

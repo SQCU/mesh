@@ -15,9 +15,10 @@ into two tiers:
   no opt-in solver shadow flags, zero SM120 eager PyTorch compute
   fallbacks, no silent broad ``except`` handlers in pure solver and
   transducer core modules, zero duplicate top-level public class names,
-  and dtype hygiene in pure solver and transducer core modules).
-- **Tier 2 (``ratchet``)**: monotonic shrinking per-file ceilings (core-IR
-  backend imports and monolith LoC caps).
+  dtype hygiene in pure solver and transducer core modules, and zero
+  backend imports in core IR modules).
+- **Tier 2 (``ratchet``)**: monotonic shrinking per-file ceilings (monolith
+  LoC caps).
 
 Run standalone from the repository root::
 
@@ -186,11 +187,7 @@ OPT_IN_SOLVER_FLAG_ALLOWLIST: frozenset[str] = frozenset(
     {"architecture_lint.py", "ir_oracle.py"}
 )
 
-# Tier 2 monotonic ratchet ceilings (filename -> max allowed count; unlisted = 0).
-CORE_IR_BACKEND_IMPORTS_BASELINE: dict[str, int] = {
-    "numerics_ir.py": 1,
-}
-
+# Tier 2 monotonic ratchet ceilings (filename -> max allowed LoC; unlisted = default cap).
 MONOLITH_LOC_DEFAULT_CEILING: int = 3500
 MONOLITH_LOC_SLACK_MARGIN: int = 300
 MONOLITH_LOC_BASELINES: dict[str, int] = {
@@ -485,74 +482,8 @@ def _collect_type_names(node: ast.expr) -> set[str]:
     return names
 
 
-def _evaluate_ratchet(
-    *,
-    rule: str,
-    baseline: Mapping[str, int],
-    counts: Mapping[str, int],
-    per_file_hits: Mapping[str, list[tuple[int, str]]],
-    rel_paths: Mapping[str, str],
-    checked: int,
-    strict_ratchets: bool,
-    detail: str,
-) -> RuleReport:
-    violations: list[LintViolation] = []
-    slack: list[str] = []
-    all_files = sorted(set(baseline.keys()) | set(counts.keys()))
-    for fname in all_files:
-        ceiling = baseline.get(fname, 0)
-        observed = counts.get(fname, 0)
-        rpath = rel_paths.get(fname, f"compiler/mesh_compiler/{fname}")
-        if observed > ceiling:
-            hits = per_file_hits.get(fname, [])
-            first_line = hits[0][0] if hits else 0
-            sample = ", ".join(f"L{ln}:{tag}" for ln, tag in hits[:6])
-            extra = f" (+{len(hits) - 6} more)" if len(hits) > 6 else ""
-            msg = (
-                f"observed={observed} exceeds ratchet ceiling={ceiling}"
-                + (f" ({sample}{extra})" if sample else "")
-            )
-            violations.append(
-                LintViolation(
-                    rule=rule,
-                    tier=TIER_RATCHET,
-                    path=rpath,
-                    lineno=first_line,
-                    message=msg,
-                )
-            )
-        elif observed < ceiling:
-            note = (
-                f"{fname}: {observed}/{ceiling} "
-                f"(tighten ceiling by {ceiling - observed})"
-            )
-            slack.append(note)
-            if strict_ratchets:
-                violations.append(
-                    LintViolation(
-                        rule=rule,
-                        tier=TIER_RATCHET,
-                        path=rpath,
-                        lineno=0,
-                        message=(
-                            f"ratchet slack under --strict-ratchets: "
-                            f"observed={observed} < ceiling={ceiling}"
-                        ),
-                    )
-                )
-    return RuleReport(
-        rule=rule,
-        tier=TIER_RATCHET,
-        ok=len(violations) == 0,
-        checked=checked,
-        violations=tuple(violations),
-        ratchet_slack=tuple(slack),
-        detail=detail,
-    )
-
-
 # ============================================================================
-# Tier 1 — Hard-Zero Gates (Rules 1-16)
+# Tier 1 — Hard-Zero Gates (Rules 1-17)
 # ============================================================================
 
 
@@ -1792,63 +1723,84 @@ def _check_dtype_hygiene_in_solvers(
     )
 
 
-# ============================================================================
-# Tier 2 — Monotonic Ratchet Gates (Rules 17-18)
-# ============================================================================
-
-
-def _check_core_ir_backend_imports_ratchet(
+def _check_zero_core_ir_backend_imports(
     modules: Sequence[_ModuleEntry],
-    *,
-    strict_ratchets: bool,
 ) -> RuleReport:
-    rule = "core_ir_backend_imports_ratchet"
+    rule = "zero_core_ir_backend_imports"
     by_name: dict[str, _ModuleEntry] = {m.name: m for m in modules}
     target_names = sorted(CORE_HW_FREE_MODULES - {"vreg_verifier.py"})
-    counts: dict[str, int] = {}
-    hits: dict[str, list[tuple[int, str]]] = {}
-    rel_paths: dict[str, str] = {}
+    violations: list[LintViolation] = []
 
     for fname in target_names:
         mod = by_name.get(fname)
         if mod is None:
             continue
-        rel_paths[fname] = mod.rel_path
         if _BACKEND_IMPORT_PREFILTER_RE.search(mod.source) is None:
             continue
-        file_hits: list[tuple[int, str]] = []
         for node in ast.walk(mod.tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
                     if _is_backend_module(alias.name):
-                        file_hits.append((node.lineno, alias.name))
+                        violations.append(
+                            LintViolation(
+                                rule=rule,
+                                tier=TIER_HARD_ZERO,
+                                path=mod.rel_path,
+                                lineno=node.lineno,
+                                message=(
+                                    f"forbidden backend import '{alias.name}' "
+                                    "in hardware-free core IR module"
+                                ),
+                            )
+                        )
             elif isinstance(node, ast.ImportFrom):
                 mod_name = node.module or ""
                 if mod_name and _is_backend_module(mod_name):
-                    file_hits.append((node.lineno, mod_name))
+                    violations.append(
+                        LintViolation(
+                            rule=rule,
+                            tier=TIER_HARD_ZERO,
+                            path=mod.rel_path,
+                            lineno=node.lineno,
+                            message=(
+                                f"forbidden backend import '{mod_name}' "
+                                "in hardware-free core IR module"
+                            ),
+                        )
+                    )
                 elif not mod_name:
                     for alias in node.names:
                         if _is_backend_module(alias.name):
-                            file_hits.append((node.lineno, alias.name))
-        if file_hits:
-            file_hits.sort()
-            counts[fname] = len(file_hits)
-            hits[fname] = file_hits
+                            violations.append(
+                                LintViolation(
+                                    rule=rule,
+                                    tier=TIER_HARD_ZERO,
+                                    path=mod.rel_path,
+                                    lineno=node.lineno,
+                                    message=(
+                                        f"forbidden backend import '{alias.name}' "
+                                        "in hardware-free core IR module"
+                                    ),
+                                )
+                            )
 
-    return _evaluate_ratchet(
+    violations.sort(key=lambda v: (v.path, v.lineno, v.message))
+    return RuleReport(
         rule=rule,
-        baseline=CORE_IR_BACKEND_IMPORTS_BASELINE,
-        counts=counts,
-        per_file_hits=hits,
-        rel_paths=rel_paths,
+        tier=TIER_HARD_ZERO,
+        ok=len(violations) == 0,
         checked=len(target_names),
-        strict_ratchets=strict_ratchets,
+        violations=tuple(violations),
         detail=(
-            f"backend imports in {len(target_names)} core IR modules "
-            f"(observed={sum(counts.values())}, "
-            f"ceiling={sum(CORE_IR_BACKEND_IMPORTS_BASELINE.values())})"
+            f"0 backend imports across {len(target_names)} core IR modules "
+            f"(observed={len(violations)}, ceiling=0)"
         ),
     )
+
+
+# ============================================================================
+# Tier 2 — Monotonic Ratchet Gates (Rule 18)
+# ============================================================================
 
 
 def _check_zero_sm120_eager_fallbacks(
@@ -1979,7 +1931,7 @@ def run_architecture_lint(
     modules = _load_python_modules(root)
 
     rules: tuple[RuleReport, ...] = (
-        # Tier 1: Hard-Zero Gates (16 rules)
+        # Tier 1: Hard-Zero Gates (17 rules)
         _check_zero_numpy_imports(modules),
         _check_zero_raw_sasser_cubins(modules),
         _check_single_fx_lifter(modules),
@@ -1999,11 +1951,8 @@ def run_architecture_lint(
         _check_no_silent_except_in_solvers(modules),
         _check_zero_duplicate_core_class_names(modules),
         _check_dtype_hygiene_in_solvers(modules),
-        # Tier 2: Monotonic Ratchet Gates (2 rules)
-        _check_core_ir_backend_imports_ratchet(
-            modules,
-            strict_ratchets=strict_ratchets,
-        ),
+        _check_zero_core_ir_backend_imports(modules),
+        # Tier 2: Monotonic Ratchet Gates (1 rule)
         _check_monolith_loc_ratchet(
             modules,
             strict_ratchets=strict_ratchets,
@@ -2066,7 +2015,6 @@ __all__ = [
     "BROAD_EXCEPTION_NAMES",
     "CODEC_UNWRAP_ALLOWLIST",
     "CORE_HW_FREE_MODULES",
-    "CORE_IR_BACKEND_IMPORTS_BASELINE",
     "CSRC_SOURCE_EXTENSIONS",
     "DIRECT_EMITTER_ALLOWLIST",
     "DIRECT_EMITTER_FUNCTIONS",

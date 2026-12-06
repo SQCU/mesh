@@ -56,6 +56,8 @@ from .abi_schema import (
     MG_TILE_MONOID_OVERWRITE,
     MgTileAwaitFoldDesc,
     MgTilePublishDesc,
+    validate_positive_int,
+    wire_row_bytes,
 )
 from .algebra import ALG_C1_LIFTED, RED_ONLINE_SOFTMAX_F32
 from .codec import CODEC_BF16, CODEC_HAD_INT6_PK, CODEC_HAD_INT8
@@ -102,6 +104,7 @@ from .numerics_ir import (
     IRValue,
     MeshIRGraph,
 )
+from .ortho_weight_absorb import fwht64_blocks
 from .topology import TopologyGraph, graph_locality_order
 
 METAL_RDMA_PAGE_BYTES = 16384
@@ -503,9 +506,10 @@ def _align_up(value: int, align: int = METAL_RDMA_PAGE_BYTES) -> int:
 
 
 def _validate_positive_int(value: Any, name: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-        raise MetalEpRdmaError(f"{name} must be a positive integer, got {value!r}")
-    return int(value)
+    try:
+        return validate_positive_int(value, name)
+    except ValueError as exc:
+        raise MetalEpRdmaError(str(exc)) from exc
 
 
 def get_metal_wire_codec_spec(wire_codec: str) -> MetalWireCodecSpec:
@@ -541,10 +545,7 @@ def _validate_metal_ep_options(
 
 
 def _wire_row_bytes(hidden_dim: int, spec: MetalWireCodecSpec) -> int:
-    if spec.name == "bf16":
-        return hidden_dim * 2
-    n_blocks = (_align_up(hidden_dim, spec.block_elems)) // spec.block_elems
-    return n_blocks * spec.block_bytes
+    return wire_row_bytes(hidden_dim, spec.name)
 
 
 def _default_profile_for_target(target: str) -> str:
@@ -2158,17 +2159,7 @@ def fwht64(x: torch.Tensor) -> torch.Tensor:
     xf = x.float()
     if k_pad != cols:
         xf = torch.nn.functional.pad(xf, (0, k_pad - cols))
-    leading = xf.shape[:-1]
-    n_blocks = k_pad // 64
-    y = xf.reshape(*leading, n_blocks, 64)
-    h = 1
-    while h < 64:
-        y = y.reshape(*leading, n_blocks, 64 // (2 * h), 2, h)
-        a = y[..., 0, :]
-        b = y[..., 1, :]
-        y = torch.stack((a + b, a - b), dim=-2).reshape(*leading, n_blocks, 64)
-        h *= 2
-    return (y * (1.0 / 8.0)).reshape(*leading, k_pad)
+    return fwht64_blocks(xf, dim=-1)
 
 
 def encode_wire_packet(x: torch.Tensor, wire_codec: str) -> torch.Tensor:

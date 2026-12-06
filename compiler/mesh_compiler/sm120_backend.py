@@ -46,6 +46,13 @@ from .contract_ir import (
     select_streaming_softmax_schedule,
     validate_library_compute_atom,
 )
+from .fx_lower import (
+    estimate_draft_gqa_bwd_scratch_bytes,
+    estimate_draft_gqa_fwd_scratch_bytes,
+    estimate_lm_head_topk_ce_scratch_bytes,
+    estimate_muon_ns_scratch_bytes,
+    parse_draft_mask_mode,
+)
 
 # Canonical IR opcodes, dtypes, and Native Whole-Graph Executor OpKinds (1..21 match sm120_graph_exec.cu)
 _ir = lambda name, default: int(getattr(_numerics_ir, name, default))
@@ -137,7 +144,6 @@ assert ctypes.sizeof(Sm120OpDesc) == 136, f"Sm120OpDesc ABI mismatch: {ctypes.si
 assert ctypes.sizeof(Sm120CuFuncLaunchDesc) == 48, f"Sm120CuFuncLaunchDesc ABI mismatch: {ctypes.sizeof(Sm120CuFuncLaunchDesc)}"
 
 DRAFT_MASK_PARALLEL, DRAFT_MASK_CAUSAL, DRAFT_MASK_BLOCK_RECURRENT = 0, 1, 2
-_MASK_MODE_MAP: dict[str, int] = {"parallel": 0, "causal": 1, "block_recurrent": 2}
 _ACT_KIND_MAP: dict[str, int] = {"": 0, "none": 0, "silu": 1, "gelu": 2, "relu": 3, "tanh": 4}
 _FAR_BIAS_NONE, _FAR_BIAS_PER_HEAD_FULL, _FAR_BIAS_SHARED_TAIL = 0, 1, 2
 _SUPPORTED_HEAD_DIMS = frozenset({64, 128, 256, 512})
@@ -155,21 +161,6 @@ _LIB_LOCK = threading.Lock()
 _FA4_LIB_CACHE: Optional[ctypes.CDLL] = None
 _OPS_LIB_CACHE: dict[Path, ctypes.CDLL] = {}
 _DEFAULT_OPS_LIB: Optional[ctypes.CDLL] = None
-
-
-def parse_draft_mask_mode(mask_mode: int | str | None = None, *, causal_draft: bool = False) -> int:
-    """Normalize string/int ``mask_mode`` + legacy ``causal_draft`` to enum int."""
-    if mask_mode is None:
-        return DRAFT_MASK_CAUSAL if causal_draft else DRAFT_MASK_PARALLEL
-    if isinstance(mask_mode, int) and not isinstance(mask_mode, bool):
-        if mask_mode not in (0, 1, 2):
-            raise ValueError(f"Unsupported draft mask_mode int: {mask_mode}")
-        return DRAFT_MASK_CAUSAL if (mask_mode == 0 and causal_draft) else mask_mode
-    key = str(mask_mode).strip().lower()
-    if key not in _MASK_MODE_MAP:
-        raise ValueError(f"Unsupported draft mask_mode={mask_mode!r}; expected one of {sorted(_MASK_MODE_MAP)}")
-    mode = _MASK_MODE_MAP[key]
-    return DRAFT_MASK_CAUSAL if (mode == 0 and causal_draft) else mode
 
 
 def _align_up(value: int, align: int = _ARENA_ALIGN_BYTES) -> int:
@@ -407,40 +398,8 @@ is_sm120_draft_backend_available = is_sm120_ops_backend_available
 
 
 # ============================================================================
-# Static Scratch Estimators & ScopedWorkspacePlan Manager (CUDA-Graph-Safe)
+# Static Scratch Estimators (from fx_lower) & ScopedWorkspacePlan Manager
 # ============================================================================
-
-
-def estimate_draft_gqa_fwd_scratch_bytes(nb: int, h_kv: int, g: int, blk: int, k_ctx: int, d: int) -> int:
-    _ = (nb, h_kv, g, blk, k_ctx, d)
-    return _ARENA_ALIGN_BYTES
-
-
-def estimate_draft_gqa_bwd_scratch_bytes(nb: int, h_kv: int, g: int, blk: int, k_ctx: int, d: int) -> int:
-    _ = (g, k_ctx)
-    if nb <= 0 or h_kv <= 0 or blk <= 0 or d <= 0:
-        return _ARENA_ALIGN_BYTES
-    return 2 * _align_up(int(nb) * int(h_kv) * int(blk) * int(d) * 4) + _ARENA_ALIGN_BYTES
-
-
-def estimate_lm_head_topk_ce_scratch_bytes(n: int, d: int, v: int) -> int:
-    """Exact mirror of ``sm120_lm_head_topk_ce_bwd_scratch_bytes`` (``choose_lm_v_chunk``)."""
-    if n <= 0 or d <= 0 or v <= 0:
-        return _ARENA_ALIGN_BYTES
-    vc = 2048 if n > 1024 else (4096 if n > 512 else (8192 if n > 256 else 16384))
-    if vc > v:
-        vc = ((v + 63) // 64) * 64
-    vc = max(64, vc)
-    nbn = (vc + 63) // 64
-    return _align_up(n * vc * 2) + _align_up(n * d * 4) + 2 * _align_up(n * nbn * 4) + _align_up(n * 3 * 4)
-
-
-def estimate_muon_ns_scratch_bytes(rows: int, cols: int) -> int:
-    if rows <= 0 or cols <= 0:
-        return _ARENA_ALIGN_BYTES
-    m, n = min(int(rows), int(cols)), max(int(rows), int(cols))
-    mp, np_ = ((m + 63) // 64) * 64, ((n + 63) // 64) * 64
-    return 2 * _align_up(mp * np_ * 2) + 2 * _align_up(mp * mp * 2) + _align_up(mp * np_) + _align_up(mp * mp) + _ARENA_ALIGN_BYTES
 
 
 class SM120DraftWorkspaceManager:

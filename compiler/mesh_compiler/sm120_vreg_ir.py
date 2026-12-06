@@ -3361,6 +3361,22 @@ def _f32_bits(val: float) -> int:
     return struct.unpack("<I", struct.pack("<f", float(val)))[0]
 
 
+def emit_extract_ue4m3_scale_vreg(
+    prog: VRegProgram,
+    v_sf_word: VReg,
+    p_hi_h: VPred,
+    p_hi_b: VPred,
+    tag: str,
+) -> VReg:
+    """Select one UE4M3 byte from packed u32 ``v_sf_word`` and convert to FP32."""
+    v_h0 = prog.f2fp_f16_e4m3(prog.new_vreg(f"{tag}_h0"), v_sf_word, hi_half=False)
+    v_h1 = prog.f2fp_f16_e4m3(prog.new_vreg(f"{tag}_h1"), v_sf_word, hi_half=True)
+    v_hp = prog.fsel(prog.new_vreg(f"{tag}_hp"), v_h1, v_h0, p_hi_h)
+    v_f0 = prog.hadd2_f32_cvt(prog.new_vreg(f"{tag}_f0"), v_hp, hi_half=False)
+    v_f1 = prog.hadd2_f32_cvt(prog.new_vreg(f"{tag}_f1"), v_hp, hi_half=True)
+    return prog.fsel(prog.new_vreg(f"{tag}_sc"), v_f1, v_f0, p_hi_b)
+
+
 def _emit_rad_sign_flip_vreg(
     prog: VRegProgram,
     v_a: VReg,
@@ -3996,6 +4012,7 @@ __all__ = [
     "compose_vreg_codec_gemv_cubin",
     "compose_vreg_norm_rope_cubin",
     "compose_vreg_row_pipeline",
+    "emit_extract_ue4m3_scale_vreg",
     "lower_codec_micro_ir_to_vreg",
     "stage_bf16x8_add_f32",
     "stage_cta_reduce_sum_to_inv_rms",
