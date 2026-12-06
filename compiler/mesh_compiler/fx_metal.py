@@ -24,7 +24,6 @@ from .air_target import resolve_air_capability
 from .fx_lower import lift_mesh_ir_to_tile_graph, lower_fx_to_mesh_ir as _fx_lower_to_ir, resolve_node_arch_safe
 from .graph_lowering_dp import SolvedTileGraph, compile_to_solved_tile_graph, solve_graph_lowering_plan
 from .hardware_model import NodeArch
-from .metal_ffi import load_metal_dylib
 from .metal_solved_exec import CompiledMetalSolvedGraph
 from .numerics_ir import MeshIRGraph
 from .solver_dispatch import LoweredDispatchArtifact, solve_and_lower
@@ -40,12 +39,6 @@ WIRE_MODE_MAP: dict[str, int] = {
     "had8_gather": 4,
     "nvfp4": 5,
 }
-
-
-def load_libmesh_graph(path: str | Path | None = None) -> ctypes.CDLL:
-    """Load ``libmesh-graph.dylib`` strictly through ``metal_ffi.load_metal_dylib``."""
-    names: tuple[str, ...] = (str(path),) if path is not None else ("libmesh-graph.dylib", "libmesh_graph.dylib")
-    return load_metal_dylib("MESH_GRAPH_LIB", names)
 
 
 def quantize_nvfp4_2d(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -213,14 +206,13 @@ def lower_fx_to_mesh_ir(
     **kwargs: Any,
 ) -> MeshIRGraph:
     """Lift a ``torch.export.ExportedProgram`` or ``fx.GraphModule`` to ``MeshIRGraph`` via ``fx_lower``."""
-    del wire_mode, kwargs
+    del wire_mode, coded_ir, kwargs
     return _fx_lower_to_ir(
         exported_program,
         world_size=world_size,
         rank=rank,
         hardware=hardware,
         node_arch=node_arch,
-        coded_ir=coded_ir,
     )
 
 
@@ -302,10 +294,20 @@ def compile_fx_to_metal(
         node_arch=node,
         coded_ir=coded_ir,
     )
+    out_names: list[str] = []
+    kept_nodes = []
+    for nd in ir_graph.nodes:
+        if isinstance(nd.attrs, Mapping) and bool(nd.attrs.get("is_graph_output")) and not nd.outputs:
+            out_names.extend(i for i in nd.inputs if i is not None and i not in out_names)
+        else:
+            kept_nodes.append(nd)
+    if out_names:
+        ir_graph = MeshIRGraph(kept_nodes, dict(ir_graph.values), metadata=dict(ir_graph.metadata))
     lift_mesh_ir_to_tile_graph(ir_graph)
     solved = compile_to_solved_tile_graph(
         ir_graph,
         node,
+        output_names=tuple(out_names) if out_names else None,
         state_pairs=state_pairs,
         persistent_ports=persistent_ports,
     )
@@ -352,7 +354,6 @@ __all__ = [
     "WIRE_MODE_MAP",
     "compile_fx_to_metal",
     "compile_solved_tile_graph_to_metal",
-    "load_libmesh_graph",
     "lower_fx_to_mesh_ir",
     "lower_tile_program_via_solver",
     "quantize_nvfp4_2d",

@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-from .adaptive_k import AdaptiveKController, AdaptiveKState, BatchedBudgetDecision, MoEBandwidthModel
 from .air_target import query_host_wired_headroom_bytes
 from .artifact_cache import ArtifactCache, ArtifactCacheStats, ArtifactKey
 from .bridge import MeshTransportClient, probe_live_mesh0_stat
@@ -77,9 +76,9 @@ __all__ = [
     "ATOM_INT8", "ATOM_LUT4_16", "ATOM_RVQ_27B", "ATOM_WIRE_BF16", "ATOM_ZERO",
     "DEFAULT_MINIMAL_ACT_CODEC", "DEFAULT_MINIMAL_WEIGHT_CODEC", "M4_PRO_NODE", "M5_MAX_NODE",
     "M5_ULTRA_NODE", "NODE_REGISTRY", "PURE_MONOIDS", "RTX_5090_NODE",
-    "AdaptiveKController", "AdaptiveKState", "AlgContractNode", "AlgCrossingNode", "AlgIR",
+    "AlgContractNode", "AlgCrossingNode", "AlgIR",
     "AlgOnlineMonoidNode", "ArtifactCache", "ArtifactCacheStats", "ArtifactKey", "AtomKind",
-    "BatchedBudgetDecision", "BlockSplitSum", "BlockStratum", "ClusterGraph", "CodecAtom",
+    "BlockSplitSum", "BlockStratum", "ClusterGraph", "CodecAtom",
     "CodecDescriptor", "CodecExpr", "CodecStructure", "CodecSynthesisResult", "CodedIR",
     "CompiledMetalSolvedGraph", "CompiledSM120MeshGraph", "ComputeUnitArch",
     "CooperativePageTablePlan", "CutCommCost", "DiagonalGauge", "DieArch", "DifferentiatedGraphResult",
@@ -88,7 +87,7 @@ __all__ = [
     "GraphLoweringPlan", "HwOperand", "IRNode", "IRValue", "IndirectGridSpec", "KVCacheCodec",
     "LayerCodecAssignment", "LayerCodecCandidate", "LayerCodecSpec", "LocalKernelCost",
     "LoweredSolvedGraph", "MagnitudeValue", "MeshIRGraph",
-    "MeshTransportClient", "MmaUnitSpec", "MoEBandwidthModel", "MonoidKind", "NetworkCodecPlan",
+    "MeshTransportClient", "MmaUnitSpec", "MonoidKind", "NetworkCodecPlan",
     "NodeArch", "NodePageTablePlan", "NumpyForbiddenError", "NumpyTensorNamespaceForbiddenError",
     "OperatorMoments", "OrthoWrap", "PackedWeightBundle", "PackedWeightEntry", "PersistentStatePort",
     "PureMonoid", "RecurrentCarryCodec", "ResidualCode", "RoundingMode", "ShapeBucketSpec",

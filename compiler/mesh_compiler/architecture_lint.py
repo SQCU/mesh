@@ -46,7 +46,7 @@ SOLVER_CORE_NO_SILENT_EXCEPT_MODULES: tuple[str, ...] = (
     "tile_monoid_ir.py", "graph_lowering_dp.py", "wave_arena_ir.py", "solver_dispatch.py",
     "metal_solved_exec.py", "tile_graph_ad.py", "bisim_rewrites.py", "fx_lower.py",
     "codec_algebra.py", "contract_ir.py", "hardware_model.py", "air_target.py",
-    "artifact_cache.py", "metal_ffi.py", "sm120_nvrtc_runtime.py", "agcache_compiled.py",
+    "artifact_cache.py", "metal_ffi.py", "sm120_nvrtc_runtime.py",
 )
 RETIRED_LEGACY_MODULES: tuple[str, ...] = (
     "sm120_pareto_registry.py", "metal_cross_pollinate.py", "sm120_draft_backend.py",
@@ -56,6 +56,9 @@ RETIRED_LEGACY_MODULES: tuple[str, ...] = (
     "sm120_lm_head_sass.py", "sm120_cp_softmax.py", "sm120_kernels.py", "metal_lm_head.py",
     "parallel_call.py", "weight_stream.py", "page_table_solver.py", "push_mode_solver.py",
     "dtype_lint.py",
+    "inkling2_draft.py", "inkling2_compiled.py", "inkling2_mesh.py", "inkling2_bwd.py",
+    "factorized_draft_compiled.py", "saguaro_metal.py", "agcache_compiled.py",
+    "adaptive_k.py", "split_kv_bwd.py", "literal_graph_cov.py",
 )
 
 BROAD_EXCEPTION_NAMES: frozenset[str] = frozenset({"Exception", "BaseException"})
@@ -84,12 +87,12 @@ FORBIDDEN_OPT_IN_SOLVER_FLAGS: frozenset[str] = frozenset({
 })
 OPT_IN_SOLVER_FLAG_ALLOWLIST: frozenset[str] = frozenset({"architecture_lint.py", "ir_oracle.py"})
 ALLOWED_LOCATOR_ENV_VARS: frozenset[str] = frozenset({
-    "DEVELOPER_DIR", "MESH_AIR_DEVELOPER_DIR", "MESH_GRAPH_LIB", "MESH_GROUP", "MESH_PROGRAM",
-    "INKLING2_SPEC_LIB", "SM120_EP_IPC_LIB", "SM120_FA4_OPS_LIB", "SM120_CONTRACT_OPS_LIB",
+    "DEVELOPER_DIR", "MESH_AIR_DEVELOPER_DIR", "MESH_LIB", "MESH_GROUP", "MESH_PROGRAM",
+    "SM120_EP_IPC_LIB", "SM120_FA4_OPS_LIB", "SM120_CONTRACT_OPS_LIB",
     "SM120_OPS_LIB", "SM120_DRAFT_KERNELS_LIB", "SM120_CUDART_LIB", "SM120_CUDA_LIB",
     "SM120_NVRTC_LIB", "TMPDIR", "HOME", "PATH", "CUDA_VISIBLE_DEVICES", "METAL_DEVICE_WRAPPER_TYPE",
 })
-POLICY_ENV_VAR_EXCLUDED_MODULES: frozenset[str] = frozenset({"fx_metal.py"})
+POLICY_ENV_VAR_EXCLUDED_MODULES: frozenset[str] = frozenset()
 
 MONOLITH_LOC_DEFAULT_CEILING: int = 2000
 MONOLITH_LOC_SLACK_MARGIN: int = 300
@@ -683,10 +686,20 @@ def _check_zero_core_ir_backend_imports(modules: Sequence[_ModuleEntry]) -> Rule
     return _report(rule, len(targets), viols, f"0 backend imports across {len(targets)} core IR modules (observed={len(viols)}, ceiling=0)")
 
 
+RETIRED_RDMA_LEGACY_FILES: tuple[str, ...] = (
+    "mesh-graph.mm", "mesh-wcodec.h", "mesh-kvcodec.h", "mesh-graphflow.h",
+    "mesh-simdt.h", "mesh-simdt-bwd.h", "mesh-inkling2-bwd.h", "mesh-agcache.h",
+    "mesh-port-stats.h", "mesh-opt.h", "mesh-fwht-traits.h", "mesh-phase.mm",
+    "mesh-tile-transfer.mm", "mesh-weight-stream.c", "mesh-coreml.m",
+)
+
+
 def _check_zero_retired_legacy_modules(repo_root: Path) -> RuleReport:
-    rule, mc = "zero_retired_legacy_modules", repo_root / "compiler" / "mesh_compiler"
+    rule, mc, rd = "zero_retired_legacy_modules", repo_root / "compiler" / "mesh_compiler", repo_root / "rdma"
     viols = [_v(rule, f"compiler/mesh_compiler/{f}", 0, f"retired legacy module '{f}' must not reappear in compiler/mesh_compiler/") for f in RETIRED_LEGACY_MODULES if (mc / f).exists()]
-    return _report(rule, len(RETIRED_LEGACY_MODULES), viols, f"0 retired legacy modules present ({len(RETIRED_LEGACY_MODULES)} locked)")
+    viols.extend(_v(rule, f"rdma/{f}", 0, f"retired legacy RDMA file '{f}' must not reappear in rdma/") for f in RETIRED_RDMA_LEGACY_FILES if (rd / f).exists())
+    total = len(RETIRED_LEGACY_MODULES) + len(RETIRED_RDMA_LEGACY_FILES)
+    return _report(rule, total, viols, f"0 retired legacy modules present ({total} locked)")
 
 
 def _check_monolith_loc_ratchet(modules: Sequence[_ModuleEntry], *, strict_ratchets: bool) -> RuleReport:

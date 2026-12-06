@@ -1,6 +1,6 @@
 # design/transport.md: the node's images, built in .build by `all`, which installs nothing; `install` renames each
 # that changed into rdma/, in IMAGES' order: the libraries first, the bridge's binary last
-IMAGES = libmesh.dylib libnccl-mesh.dylib libmesh-graph.dylib mesh-stat mesh-switch-stat mesh-cluster mesh-heartbeat mesh-flow
+IMAGES = libmesh.dylib libnccl-mesh.dylib libmesh-sme2.dylib libmesh-as4-ane.dylib mesh-stat mesh-switch-stat mesh-cluster mesh-heartbeat mesh-flow
 MESH_CODESIGN_IDENTITY ?= Mesh Bridge
 # every warning an error, but a deprecation in the installed binaries, which each node builds with its own SDK (a newer
 # one's deprecation must not leave a node's bridge unbuilt)
@@ -21,8 +21,8 @@ LIBMESH = -L.build -lmesh -Wl,-rpath,@loader_path -Wl,-rpath,@loader_path/../rdm
 	mkdir -p .build
 	cc -O2 $(WARN) -o $@ mesh-heartbeat.c
 	codesign --force --sign "$(MESH_CODESIGN_IDENTITY)" --identifier io.mesh.bridge $@ || codesign --force --sign - --identifier io.mesh.bridge $@
-.build/mesh-stat: mesh-stat.c mesh-observe.h mesh-switched.h mesh-caps.h $(MESH_H) .build/mesh-gpu-ring.o .build/libmesh.dylib Makefile
-	cc -O2 $(WARN) -o $@ mesh-stat.c .build/mesh-gpu-ring.o $(LIBMESH)
+.build/mesh-stat: mesh-stat.c mesh-observe.h mesh-switched.h mesh-caps.h $(MESH_H) .build/libmesh.dylib Makefile
+	cc -O2 $(WARN) -o $@ mesh-stat.c $(LIBMESH)
 # the switch's counters, lanes and view read from the region, one JSON line
 .build/mesh-switch-stat: mesh-switch-stat.c mesh-switched.h $(MESH_H) Makefile
 	mkdir -p .build
@@ -34,10 +34,10 @@ LIBMESH = -L.build -lmesh -Wl,-rpath,@loader_path -Wl,-rpath,@loader_path/../rdm
 .build/mesh-install-state: mesh-install-state.c $(MESH_H) Makefile
 	mkdir -p .build
 	cc -O2 $(WARN) -o $@ mesh-install-state.c
-# libmesh: the region's open, client slots, page table calls, arena leases and fabric view
-.build/libmesh.dylib: mesh-dataflow.c mesh-call.c mesh-collective.c mesh-coord.c $(MESH_H) Makefile
+# libmesh: the region's open, client slots, page table calls, defragmenter, GPU direct-ring, arena leases and fabric view
+.build/libmesh.dylib: mesh-dataflow.c mesh-call.c mesh-collective.c mesh-coord.c mesh-gpu-ring.c mesh-switched.h mesh-caps.h $(MESH_H) Makefile
 	mkdir -p .build
-	cc -O2 $(WARN) -dynamiclib -Wl,-install_name,@rpath/libmesh.dylib -o $@ mesh-dataflow.c mesh-call.c mesh-collective.c mesh-coord.c
+	cc -O2 $(WARN) -dynamiclib -Wl,-install_name,@rpath/libmesh.dylib -o $@ mesh-dataflow.c mesh-call.c mesh-collective.c mesh-coord.c mesh-gpu-ring.c
 # NCCL's API (nccl.h) over libmesh's page table; every function also under its pncclX profiling name, as NCCL exports
 # both
 NCCL_API = ncclMemAlloc ncclMemFree ncclGetVersion ncclGetUniqueId ncclCommInitRank ncclCommDestroy ncclCommAbort \
@@ -47,19 +47,13 @@ NCCL_API = ncclMemAlloc ncclMemFree ncclGetVersion ncclGetUniqueId ncclCommInitR
 .build/libnccl-mesh.dylib: nccl-mesh.c nccl.h $(MESH_H) .build/libmesh.dylib Makefile
 	cc -O2 $(WARN) -dynamiclib -Wl,-install_name,@rpath/libnccl-mesh.dylib -Wl,-rpath,@loader_path \
 	  $(foreach f,$(NCCL_API),-Wl,-alias,_$(f),_p$(f)) -o $@ nccl-mesh.c -L.build -lmesh
-.build/mesh-sme2.o: mesh-sme2.c mesh-sme2.h Makefile
+.build/libmesh-sme2.dylib: mesh-sme2.c mesh-sme2.h Makefile
 	mkdir -p .build
-	cc -O3 -mcpu=apple-m4 -fPIC -c mesh-sme2.c -o $@
-.build/mesh-as4-ane.o: mesh-as4-ane.mm mesh-as4-ane.h Makefile
+	cc -O3 -mcpu=apple-m4 -dynamiclib -fPIC -Wl,-install_name,@rpath/libmesh-sme2.dylib -o $@ mesh-sme2.c
+.build/libmesh-as4-ane.dylib: mesh-as4-ane.mm mesh-as4-ane.h Makefile
 	mkdir -p .build
-	clang++ -O3 -std=c++20 -fobjc-arc -fPIC -c mesh-as4-ane.mm -o $@
-.build/mesh-gpu-ring.o: mesh-gpu-ring.c mesh-switched.h mesh-caps.h $(MESH_H) Makefile
-	mkdir -p .build
-	cc -O3 $(WARN) -fPIC -c mesh-gpu-ring.c -o $@
-.build/libmesh-graph.dylib: mesh-graph.mm mesh-graph.h mesh-simdt.h mesh-simdt-bwd.h mesh-opt.h mesh-graphflow.h mesh-wcodec.h mesh-kvcodec.h mesh-agcache.h mesh-inkling2-bwd.h mesh-sme2.h mesh-as4-ane.h $(MESH_H) .build/mesh-sme2.o .build/mesh-as4-ane.o .build/mesh-gpu-ring.o .build/libmesh.dylib Makefile
-	mkdir -p .build
-	clang++ -O3 -std=c++20 -fobjc-arc -shared -fPIC -Wl,-install_name,@rpath/libmesh-graph.dylib -o $@ mesh-graph.mm .build/mesh-sme2.o .build/mesh-as4-ane.o .build/mesh-gpu-ring.o -L.build -lmesh -Wl,-rpath,@loader_path \
-	  -framework Metal -framework MetalPerformanceShaders -framework Foundation -framework IOSurface
+	clang++ -O3 -std=c++20 -fobjc-arc -shared -fPIC -Wl,-install_name,@rpath/libmesh-as4-ane.dylib -o $@ mesh-as4-ane.mm \
+	  -framework Foundation -framework IOSurface
 # design/transport.md: each built image whose bytes differ from the installed one's copied beside it and renamed into
 # place, in IMAGES' order, and the bridge's binary anew wherever libmesh changed; a running process keeps the files it
 # mapped, and the bridge runs a new binary once stopped by SIGTERM (bin/mesh-user.sh; design/transport.md section 9)
@@ -72,11 +66,7 @@ install: $(IMAGES:%=.build/%)
 # the built images; never an installed image (the launchd job's binary and the libraries clients map)
 clean:
 	rm -rf $(IMAGES:%=.build/%) .build/mesh-install-state
-graph: .build/libmesh-graph.dylib .build/libmesh.dylib
-	@for f in libmesh.dylib libmesh-graph.dylib; do \
-	  cmp -s .build/$$f $$f || { cp .build/$$f $$f.install && mv -f $$f.install $$f && echo "rdma/$$f installed"; }; \
-	done
-.PHONY: all install clean graph
+.PHONY: all install clean
 # _mesh_c: the headers as one Python module (mesh_c_build.py), for the interpreter that imports it, bound to the
 # installed libraries it loads (make install puts them in rdma/; this target installs nothing, so it never stops the
 # bridge: design/transport.md)
