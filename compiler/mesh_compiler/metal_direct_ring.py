@@ -807,7 +807,7 @@ fl_b:
   %fq64 = zext i32 %fqin to i64
   %lqw = add nuw i64 %fpg_qw, %fq64
   %lp = getelementptr inbounds i64, i64 addrspace(1)* %LOCAL_IN, i64 %lqw
-  %lw = load i64, i64 addrspace(1)* %lp, align 8
+  %lw = call i64 @air.load.system_coherent.volatile.i64.p1i64(i64 addrspace(1)* noundef align 8 %lp) #9
 {lu_ir}
   br label %pf_h
 pf_h:

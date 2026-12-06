@@ -1578,6 +1578,10 @@ static const struct mesh_edge_driver edge_drv_ibv={
 static void nhi_close(struct link *l){
   for(uint32_t k=0;k<MESH_NHI_MAX_LANES;k++)mesh_nhi_close(&l->nhi[k]);
 }
+static void nhi_poller_init(struct link *l){
+  (void)l;
+  pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED,0);
+}
 static int nhi_make(struct link *l){
   int error=0;
   uint32_t max_rs=2048u;
@@ -1869,7 +1873,7 @@ static const struct mesh_edge_driver edge_drv_nhi={
   .make=nhi_make,
   .connect=nhi_connect,
   .close=nhi_close,
-  .poller_init=NULL,
+  .poller_init=nhi_poller_init,
   .lane_limits=nhi_lane_limits,
   .tx_room=nhi_tx_room,
   .post_rx=nhi_post_rx,
