@@ -857,7 +857,7 @@ static int link_receive(struct link *l,uint32_t served,const uint64_t *line){
     uint32_t groups=1u;
     while(groups*8u<rem && pos+groups*8u+8u<=MESH_WIRE_BATCH && (d->e[pos+groups*8u].flags&MESH_WIRE_SAME_DATA))groups++;
     for(uint32_t g=1u;g<groups;g++)for(uint32_t k=0;k<8u;k++)mesh_page_hold(M,h+k);
-    uint32_t rdst[MESH_DESTS],ridx[MESH_DESTS],rport[MESH_DESTS],rn=0;
+    uint32_t rdst[MESH_SWITCH_N],ridx[MESH_SWITCH_N],rport[MESH_SWITCH_N],rn=0;
     for(uint32_t g=0;g<groups;g++){
       const struct mesh_wire_entry *ge=d->e+pos+g*8u;
       if(ge[0].dst_node==M->node){
@@ -873,7 +873,7 @@ static int link_receive(struct link *l,uint32_t served,const uint64_t *line){
           else mesh_table_land(M,ge[k].dst_index,h+k,b);
         }
         MESH_SWITCH_COUNT(sw,l->index,set,8);
-      }else if(ge[0].hops+1<MESH_SWITCH_N && rn<MESH_DESTS){
+      }else if(ge[0].hops+1<MESH_SWITCH_N && rn<MESH_SWITCH_N){
         rdst[rn]=ge[0].dst_node;ridx[rn]=g;rn++;
       }else{
         mesh_page_release_run(M,h,8u);MESH_SWITCH_COUNT(sw,l->index,unreachable,8);
@@ -1083,8 +1083,8 @@ static uint32_t switch_takes(struct link *l,const uint64_t *line){
         if(!now_tk)now_tk=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         const uint32_t s=d->e[i].src_page;
         uint32_t g=1u;
-        if(!red_op)while(i+(g+1u)*8u<=cnt && g<MESH_DESTS && d->e[i+g*8u].src_page==s && is_bulk8_run(d->e+i+g*8u,pages))g++;
-        uint32_t gdst[MESH_DESTS],gport[MESH_DESTS];
+        if(!red_op)while(i+(g+1u)*8u<=cnt && g<MESH_SWITCH_N && d->e[i+g*8u].src_page==s && is_bulk8_run(d->e+i+g*8u,pages))g++;
+        uint32_t gdst[MESH_SWITCH_N],gport[MESH_SWITCH_N];
         for(uint32_t b=0;b<g;b++)gdst[b]=d->e[i+b*8u].dst_node;
         if(red_op)gport[0]=mesh_switch_route_reduce(sw,v,&togo,now_tk,line,terms,gdst[0],d->e[i].dst_index,M->node,M->node,(uint64_t)8u*MESH_PAGE_BYTES);
         else route_multicast_group(sw,v,now_tk,line,terms,gdst,g,M->node,M->node,(uint64_t)8u*MESH_PAGE_BYTES,gport);
@@ -1142,8 +1142,8 @@ static uint32_t switch_takes(struct link *l,const uint64_t *line){
       /* Scattered 1-page group packed into 8 KiB inline frames (slot 0 <= 4096 B, slot 1 <= 3760 B) */
       const uint32_t sp=d->e[i].src_page;
       uint32_t g=1u;
-      if(!red_op)while(i+g<cnt && g<MESH_DESTS && d->e[i+g].src_page==sp)g++;
-      uint32_t gdst[MESH_DESTS],gport[MESH_DESTS];
+      if(!red_op)while(i+g<cnt && g<MESH_SWITCH_N && d->e[i+g].src_page==sp)g++;
+      uint32_t gdst[MESH_SWITCH_N],gport[MESH_SWITCH_N];
       for(uint32_t b=0;b<g;b++)gdst[b]=d->e[i+b].dst_node;
       route_multicast_group(sw,v,now_tk,line,terms,gdst,g,M->node,M->node,(uint64_t)MESH_INLINE_MAX_PAGES*MESH_PAGE_BYTES,gport);
       for(uint32_t b=0;b<g;b++){
@@ -2027,7 +2027,7 @@ void switch_view(void){
     links[k++]=(struct mesh_switch_fabric_link){r[a].node,r[b].node,cables,(double)bandwidth/8e9*cables/ab,SWITCH_LATENCY_NS};
   }
   mesh_switch_view_set(mesh_switch_of(M),M->node,nodes,slots,n,links,k);
-  uint32_t live=0;
+  uint64_t live=0;
   for(uint32_t i=0;i<n;i++){
     const uint32_t s=slots[i];
     if(s>=MESH_NODES)continue;
@@ -2039,9 +2039,9 @@ void switch_view(void){
     }
     atomic_store(&x->bandwidth,bandwidth);
     atomic_store_explicit(&x->live,1,memory_order_release);
-    live|=1u<<s;
+    live|=UINT64_C(1)<<s;
   }
-  for(uint32_t s=0;s<MESH_NODES;s++)if(!(live>>s&1))atomic_store_explicit(&mesh_node_at(M,s)->live,0,memory_order_release);
+  for(uint32_t s=0;s<MESH_NODES;s++)if(!((live>>s)&1u))atomic_store_explicit(&mesh_node_at(M,s)->live,0,memory_order_release);
 }
 /* design/PAGE-TABLE-SPEC-20261122.md section 5: a port's child exited, what it had given back: its lanes' in-flight
    rings (each SEND posted and not completed) and its port's inbound rings (each page pushed toward it and not posted)

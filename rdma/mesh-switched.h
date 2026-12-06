@@ -10,8 +10,8 @@
 /* design/SPEC-flat-page-dma-bridge.md */
 #define MESH_SWITCH_MAGIC 0x5357434Du
 #define MESH_SWITCH_LANES (MESH_PORTS*2u*MESH_LINK_STREAMS)
-#define MESH_SWITCH_N 8u
-#define MESH_SWITCH_LINKS 64u
+#define MESH_SWITCH_N 32u
+#define MESH_SWITCH_LINKS 256u
 #define MESH_SWITCH_FLIGHT 4096u
 #define MESH_SWITCH_LOGS (MESH_PORTS+1u)
 #define MESH_SWITCH_PARENT MESH_PORTS
@@ -23,7 +23,7 @@
 #define MESH_WIRE_NO_INLINE   64u
 #define MESH_WIRE_NON_INLINE_MASK (MESH_WIRE_BULK8|MESH_WIRE_REDUCE|MESH_WIRE_NO_INLINE)
 
-_Static_assert(MESH_SWITCH_N<=64 && MESH_SWITCH_N<=MESH_NODES,"a node a bit");
+_Static_assert(MESH_SWITCH_N<=32u,"a node a bit in uint32_t");
 _Static_assert(!(MESH_SWITCH_FLIGHT&(MESH_SWITCH_FLIGHT-1)) && MESH_SWITCH_FLIGHT<=(UINT64_C(1)<<48),"flight size");
 _Static_assert((MESH_WIRE_NO_INLINE&(MESH_WIRE_SAME_DATA|MESH_WIRE_INLINE|MESH_WIRE_BULK8|MESH_WIRE_REDUCE|MESH_WIRE_SKIP|MESH_WIRE_EPOCH))==0u,"MESH_WIRE_NO_INLINE distinct");
 _Static_assert(MESH_INLINE_MAX_PAGES==2u,"inline lane is 2 frames");
@@ -38,7 +38,7 @@ struct mesh_switch_view {
   uint32_t slot[MESH_SWITCH_N];
   double scale;
   struct mesh_switch_link link[MESH_SWITCH_LINKS];
-  uint8_t reach[1u<<MESH_SWITCH_N][MESH_SWITCH_N];
+  uint32_t adj[MESH_SWITCH_N];
 };
 
 #define MESH_CABLE_DIRECT_NHI 1u
@@ -209,19 +209,11 @@ static inline void mesh_switch_view_set(struct mesh_switch *sw,uint32_t self,con
     x->ends=(mesh_switch_index(v,x->from)&255)|(mesh_switch_index(v,x->to)&255)<<8;
   }
   v->links=made;
-  uint32_t next[MESH_SWITCH_N]={0};
-  for(uint32_t l=0;l<made;l++){const uint32_t a=v->link[l].ends&255,b=v->link[l].ends>>8&255;if(a<k && b<k)next[a]|=1u<<b;}
-  memset(v->reach,0,sizeof v->reach);
-  for(uint32_t avoid=0;avoid<(1u<<k);avoid++)
-    for(uint32_t from=0;from<k;from++){
-      uint32_t seen=1u<<from,frontier=seen;
-      while(frontier){
-        uint32_t reached=0;
-        for(uint32_t a=0;a<k;a++)if(frontier>>a&1)reached|=next[a];
-        reached&=~avoid&~seen;seen|=reached;frontier=reached;
-      }
-      v->reach[avoid][from]=(uint8_t)seen;
-    }
+  memset(v->adj,0,sizeof v->adj);
+  for(uint32_t l=0;l<made;l++){
+    const uint32_t a=v->link[l].ends&255u,b=(v->link[l].ends>>8)&255u;
+    if(a<k && b<k)v->adj[a]|=1u<<b;
+  }
   atomic_store_explicit(&sw->view_version,version+1,memory_order_release);
 }
 
@@ -424,8 +416,21 @@ static inline int mesh_switch_togo_step(struct mesh_switch *sw,struct mesh_switc
 
 static inline int mesh_switch_reaches(const struct mesh_switch_view *v,uint32_t from,uint64_t avoid,uint32_t want){
   if(from==want)return 1;
-  if(from>=MESH_SWITCH_N || want>=MESH_SWITCH_N)return 0;
-  return v->reach[avoid&((1u<<MESH_SWITCH_N)-1)][from]>>want&1;
+  const uint32_t nodes_read=__atomic_load_n(&v->nodes,__ATOMIC_RELAXED);
+  const uint32_t n=nodes_read<MESH_SWITCH_N?nodes_read:MESH_SWITCH_N;
+  if(from>=n || want>=n)return 0;
+  const uint32_t avoid32=(uint32_t)avoid;
+  const uint32_t target=1u<<want;
+  uint32_t seen=1u<<from,frontier=seen;
+  while(frontier){
+    uint32_t reached=0u;
+    for(uint32_t f=frontier;f;f&=f-1u)reached|=v->adj[(uint32_t)__builtin_ctz(f)];
+    reached&=~avoid32&~seen;
+    if(reached&target)return 1;
+    seen|=reached;
+    frontier=reached;
+  }
+  return 0;
 }
 
 /* Earliest-arrival next-hop port for destination `dst_node`, avoiding {self, origin_node, from_node}.

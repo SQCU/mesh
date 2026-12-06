@@ -137,6 +137,108 @@ void mesh_release(struct mesh_ctx *ctx,uint32_t page){
   if(m)mesh_page_release(m,page);
 }
 
+void mesh_release_run(struct mesh_ctx *ctx,uint32_t base_page,uint32_t count){
+  struct hdr *m=ctx?ctx->M:NULL;
+  if(m && count)mesh_page_release_run(m,base_page,count);
+}
+
+int mesh_alloc_contiguous_defrag(struct mesh_ctx *ctx,uint32_t count,uint32_t align_pages,
+                                 uint32_t *out_page,void **out_base){
+  struct hdr *m=ctx?ctx->M:NULL;
+  if(!m || !count)return EINVAL;
+  const uint32_t aln=align_pages?align_pages:(count>=4u?4u:1u);
+  uint32_t base=mesh_page_alloc_contiguous_ex(m,count,aln,0);
+  if(base!=MESH_PAGE_NONE){
+    if(out_page)*out_page=base;
+    if(out_base)*out_base=mesh_page_at(m,base);
+    return 0;
+  }
+  if(errno==ENOSPC)return ENOSPC;
+  const uint32_t pages=mesh_flat_pages(m);
+  if(count>pages)return EINVAL;
+  const uint64_t limit=(uint64_t)pages*9u/20u;
+  if(atomic_load_explicit(mesh_contig_pages(m),memory_order_relaxed)+count>limit)return ENOSPC;
+  uint32_t *rev=(uint32_t *)malloc((size_t)pages*sizeof(uint32_t));
+  if(!rev)return ENOMEM;
+  memset(rev,0xff,(size_t)pages*sizeof(uint32_t));
+  _Atomic uint64_t *tab=mesh_table(m);
+  _Atomic uint32_t *refs=mesh_refs(m);
+  for(uint32_t i=0;i<m->entries;i++){
+    const uint64_t w=atomic_load_explicit(&tab[i],memory_order_acquire);
+    const uint32_t p=mesh_word_page(w);
+    if(p==MESH_PAGE_NONE || p>=pages)continue;
+    const uint32_t u=atomic_load_explicit(&refs[p],memory_order_relaxed);
+    if((u&(MESH_REF_STATIC|MESH_REF_CONTIG))==0u && (u&MESH_REF_MASK)==1u){
+      rev[p]=(rev[p]==MESH_ABSENT)?i:(MESH_ABSENT-1u);
+    }
+  }
+  uint32_t best_start=MESH_ABSENT,best_evict=UINT32_MAX;
+  uint32_t win_start=0u;
+  while(win_start+count<=pages){
+    uint32_t evicts=0u,blocked=MESH_ABSENT;
+    for(uint32_t k=0;k<count;k++){
+      const uint32_t p=win_start+k;
+      const uint32_t u=atomic_load_explicit(&refs[p],memory_order_relaxed);
+      if((u&MESH_REF_MASK)==0u)continue;
+      if((u&(MESH_REF_STATIC|MESH_REF_CONTIG))!=0u || (u&MESH_REF_MASK)!=1u || rev[p]>=m->entries){
+        blocked=p;
+        break;
+      }
+      evicts++;
+      if(evicts>=best_evict)break;
+    }
+    if(blocked!=MESH_ABSENT){
+      win_start=((blocked+1u+aln-1u)/aln)*aln;
+      continue;
+    }
+    if(evicts<best_evict){
+      best_evict=evicts;
+      best_start=win_start;
+      if(best_evict==0u)break;
+    }
+    win_start+=aln;
+  }
+  if(best_start==MESH_ABSENT){free(rev);return ENOMEM;}
+  int ok=1;
+  for(uint32_t k=0;k<count;k++){
+    const uint32_t p=best_start+k;
+    if((atomic_load_explicit(&refs[p],memory_order_relaxed)&MESH_REF_MASK)==0u)continue;
+    const uint32_t idx=rev[p];
+    if(idx>=m->entries){ok=0;break;}
+    const uint32_t p_new=mesh_page_alloc_outside(m,best_start,best_start+count,thread_seed()+k);
+    if(p_new==MESH_PAGE_NONE){ok=0;break;}
+    if(!mesh_page_relocate_index(m,idx,p,p_new)){
+      mesh_page_release(m,p_new);
+      if((atomic_load_explicit(&refs[p],memory_order_relaxed)&MESH_REF_MASK)!=0u){ok=0;break;}
+    }
+  }
+  free(rev);
+  if(!ok)return ENOMEM;
+  base=mesh_page_alloc_contiguous_ex(m,count,aln,0);
+  if(base==MESH_PAGE_NONE)return errno?errno:ENOMEM;
+  if(out_page)*out_page=base;
+  if(out_base)*out_base=mesh_page_at(m,base);
+  return 0;
+}
+
+int mesh_defrag_gather(struct mesh_ctx *ctx,const uint32_t *src_pages,uint32_t count,
+                       uint32_t *out_page,void **out_base){
+  struct hdr *m=ctx?ctx->M:NULL;
+  if(!m || !src_pages || !count)return EINVAL;
+  const uint32_t pages=mesh_flat_pages(m);
+  for(uint32_t i=0;i<count;i++)if(src_pages[i]>=pages)return EINVAL;
+  uint32_t base=MESH_PAGE_NONE;
+  void *ptr=NULL;
+  const int rc=mesh_alloc_contiguous_defrag(ctx,count,count>=4u?4u:1u,&base,&ptr);
+  if(rc!=0)return rc;
+  for(uint32_t i=0;i<count;i++){
+    memcpy(mesh_page_at(m,base+i),mesh_page_at(m,src_pages[i]),MESH_PAGE_BYTES);
+  }
+  if(out_page)*out_page=base;
+  if(out_base)*out_base=ptr;
+  return 0;
+}
+
 void mesh_clear_indices(struct mesh_ctx *ctx,const uint32_t *indices,uint32_t count){
   struct hdr *m=ctx?ctx->M:NULL;
   if(!m || !indices)return;
@@ -166,8 +268,9 @@ int mesh_defragment(struct mesh_ctx *ctx,const uint32_t *indices,uint32_t count,
   struct hdr *m=ctx?ctx->M:NULL;
   if(!m || !indices || !count)return EINVAL;
   for(uint32_t i=0;i<count;i++)if(indices[i]>=m->entries)return EINVAL;
-  const uint32_t base=mesh_page_alloc_contiguous(m,count);
-  if(base==MESH_PAGE_NONE)return errno?errno:ENOMEM;
+  uint32_t base=MESH_PAGE_NONE;
+  const int rc=mesh_alloc_contiguous_defrag(ctx,count,count>=4u?4u:1u,&base,NULL);
+  if(rc!=0)return rc;
   for(uint32_t r=0;r<count;r++){
     const uint32_t idx=indices[r];
     const uint32_t p=mesh_hold_index(ctx,idx);

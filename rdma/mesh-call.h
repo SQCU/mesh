@@ -81,6 +81,9 @@ int mesh_alloc(struct mesh_ctx *ctx, uint32_t count, int allocate_pages,
                uint32_t *out_indices, uint32_t *out_pages);
 int mesh_alloc_contiguous(struct mesh_ctx *ctx, uint32_t count,
                           uint32_t *out_indices, void **out_base);
+int mesh_alloc_contiguous_defrag(struct mesh_ctx *ctx, uint32_t count,
+                                 uint32_t align_pages, uint32_t *out_page, void **out_base);
+void mesh_release_run(struct mesh_ctx *ctx, uint32_t base_page, uint32_t count);
 
 int mesh_hold(struct mesh_ctx *ctx, uint32_t page);
 uint32_t mesh_hold_index(struct mesh_ctx *ctx, uint32_t index);
@@ -89,6 +92,8 @@ void mesh_clear_indices(struct mesh_ctx *ctx, const uint32_t *indices, uint32_t 
 void mesh_free_indices(struct mesh_ctx *ctx, const uint32_t *indices, uint32_t count);
 
 int mesh_defragment(struct mesh_ctx *ctx, const uint32_t *indices, uint32_t count, void **out_base);
+int mesh_defrag_gather(struct mesh_ctx *ctx, const uint32_t *src_pages, uint32_t count,
+                       uint32_t *out_page, void **out_base);
 int mesh_write(struct mesh_ctx *ctx, const struct mesh_xfer *xfers, uint32_t count);
 int mesh_reduce_write(struct mesh_ctx *ctx, const struct mesh_red_xfer *xfers, uint32_t count);
 

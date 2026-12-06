@@ -26,7 +26,7 @@
 #define MESH_STREAMS 32
 #define MESH_LINK_STREAMS 4u
 #define MESH_PORTS (MESH_STREAMS/MESH_LINK_STREAMS)
-#define MESH_NODES 8u
+#define MESH_NODES 32u
 #define MESH_CLIENTS 64
 #define MESH_BRIDGE_BYTES (MESH_STREAMS*32u)
 #define MESH_SWITCH_BYTES (UINT64_C(8)<<20)
@@ -95,6 +95,8 @@ _Static_assert(sizeof(struct mesh_bp_frame)<=MESH_TAIL_SLOT1_MAX,"mesh_bp_frame 
 
 struct mesh_node { _Alignas(64) _Atomic uint32_t node; _Atomic uint32_t live; _Atomic uint64_t generation,bandwidth; };
 _Static_assert(sizeof(struct mesh_node)==64,"mesh_node");
+_Static_assert(MESH_NODES<=32u,"MESH_NODES fits in uint32_t bitmask");
+_Static_assert((uint64_t)MESH_NODES*sizeof(struct mesh_node)<=MESH_PAGE_BYTES,"node table fits in one 4 KiB page");
 
 struct mesh_posts { _Alignas(64) _Atomic uint64_t posted[2]; _Atomic uint64_t done[2]; };
 _Static_assert(sizeof(struct mesh_posts)==64 && offsetof(struct mesh_posts,done)==16,"mesh_posts ABI");
@@ -522,15 +524,62 @@ static inline uint32_t mesh_page_alloc_run(struct hdr *m,uint32_t k,uint32_t see
   return MESH_PAGE_NONE;
 }
 
-static inline uint32_t mesh_page_alloc_contiguous(struct hdr *m,uint32_t count){
+static inline uint32_t mesh_page_alloc_outside(struct hdr *m,uint32_t excl_lo,uint32_t excl_hi,uint32_t seed){
+  const struct mesh_bmp_desc *d=&mesh_bitmaps_of(m)->pages;
+  const uint32_t n0=d->l0_words;
+  if(!n0)return MESH_PAGE_NONE;
+  _Atomic uint64_t *l0=mesh_bmp_l0(m,d);
+  _Atomic uint32_t *refs=mesh_refs(m);
+  const uint32_t pages=d->items;
+  uint32_t cur=(excl_hi>>6)%n0;
+  if(seed)cur=(cur+seed)%n0;
+  uint32_t scanned=0u;
+  while(scanned<n0){
+    uint64_t v0=0;
+    const uint32_t w0=mesh_bmp_find_word(m,d,cur,&v0);
+    if(w0==MESH_ABSENT)break;
+    const uint32_t dist=(w0>=cur)?(w0-cur):(n0-cur+w0);
+    if(scanned+dist>=n0)break;
+    scanned+=dist+1u;
+    cur=(w0+1u)%n0;
+    uint64_t avail=v0;
+    const uint32_t base=w0<<6;
+    if(base+64u>excl_lo && base<excl_hi){
+      for(uint32_t b=0;b<64u;b++){
+        const uint32_t p=base+b;
+        if(p>=excl_lo && p<excl_hi)avail&=~(UINT64_C(1)<<b);
+      }
+    }
+    while(avail){
+      const uint32_t b=(uint32_t)__builtin_ctzll(avail);
+      const uint64_t bit=UINT64_C(1)<<b;
+      avail&=avail-1u;
+      const uint32_t p=base+b;
+      if(p>=pages)continue;
+      const uint64_t prev=atomic_fetch_and_explicit(&l0[w0],~bit,memory_order_acq_rel);
+      if((prev&~bit)==0)mesh_bmp_clear_empty(m,d,w0);
+      if(!(prev&bit))continue;
+      uint32_t zero=0;
+      if(atomic_compare_exchange_strong_explicit(&refs[p],&zero,1u,memory_order_acq_rel,memory_order_relaxed))return p;
+    }
+  }
+  return MESH_PAGE_NONE;
+}
+
+static inline uint32_t mesh_page_alloc_contiguous_ex(struct hdr *m,uint32_t count,uint32_t align_pages,int allow_abort){
   const uint32_t pages=mesh_flat_pages(m);
   if(!count || count>pages){errno=EINVAL;return MESH_PAGE_NONE;}
+  if(align_pages==0u)align_pages=1u;
   const uint64_t limit=(uint64_t)pages*9u/20u;
   uint64_t cur=atomic_load_explicit(mesh_contig_pages(m),memory_order_relaxed);
   for(;;){
     if(cur+count>limit){
-      fputs("ERR:NPHARD: contiguous allocations exceed 45% of memory space\n",stderr);
-      abort();
+      if(allow_abort){
+        fputs("ERR:NPHARD: contiguous allocations exceed 45% of memory space\n",stderr);
+        abort();
+      }
+      errno=ENOSPC;
+      return MESH_PAGE_NONE;
     }
     if(atomic_compare_exchange_weak_explicit(mesh_contig_pages(m),&cur,cur+count,memory_order_acq_rel,memory_order_relaxed))break;
   }
@@ -539,7 +588,7 @@ static inline uint32_t mesh_page_alloc_contiguous(struct hdr *m,uint32_t count){
   _Atomic uint32_t *refs=mesh_refs(m);
   static _Thread_local uint32_t cseed;
   if(!cseed)cseed=(uint32_t)((uintptr_t)&cseed>>4)*2654435761u;
-  if(count<=64u){
+  if(count<=64u && align_pages<=64u){
     uint32_t probe=(cseed++)%d->l0_words;
     const uint64_t kmask=mesh_bmp_tail_mask(count);
     for(uint32_t tries=0;tries<128;tries++){
@@ -549,18 +598,12 @@ static inline uint32_t mesh_page_alloc_contiguous(struct hdr *m,uint32_t count){
       probe=w0+1u;
       uint64_t cand=0;
       if(count==64u){
-        cand=(v0==~UINT64_C(0))?UINT64_C(1):0u;
-      }else if(count==32u){
-        if((uint32_t)v0==UINT32_MAX)cand=UINT64_C(1);
-        else if((uint32_t)(v0>>32)==UINT32_MAX)cand=UINT64_C(1)<<32;
-      }else if(count==8u){
-        cand=v0&(v0>>1);cand&=cand>>2;cand&=cand>>4;
-        cand&=UINT64_C(0x0101010101010101);
-      }else if(count==16u){
-        cand=v0&(v0>>1);cand&=cand>>2;cand&=cand>>4;cand&=cand>>8;
-        cand&=UINT64_C(0x0001000100010001);
+        cand=(v0==~UINT64_C(0) && (((w0<<6)%align_pages)==0u))?UINT64_C(1):0u;
       }else{
-        for(uint32_t b=0;b+count<=64u;b++)if(((v0>>b)&kmask)==kmask){cand=UINT64_C(1)<<b;break;}
+        for(uint32_t b=0;b+count<=64u;b++){
+          if((((w0<<6)+b)%align_pages)!=0u)continue;
+          if(((v0>>b)&kmask)==kmask){cand=UINT64_C(1)<<b;break;}
+        }
       }
       if(!cand)continue;
       const uint32_t bit=(uint32_t)__builtin_ctzll(cand);
@@ -609,37 +652,59 @@ static inline uint32_t mesh_page_alloc_contiguous(struct hdr *m,uint32_t count){
         if((v>>b)&1u){
           if(!run_len)run_start=(w<<6)+b;
           run_len++;
-          if(run_len>=count)goto try_claim;
+          const uint32_t aln_start=((run_start+align_pages-1u)/align_pages)*align_pages;
+          if(aln_start+count<=run_start+run_len)goto try_claim;
         }else run_len=0;
       }
       continue;
     }
-    if(run_len>=count){
-try_claim:;
-      const uint32_t base=run_start;
-      uint32_t k=0;
-      for(;k<count;k++){
-        uint32_t zero=0;
-        if(!atomic_compare_exchange_strong_explicit(&refs[base+k],&zero,MESH_REF_CONTIG|1u,memory_order_acq_rel,memory_order_relaxed))break;
-      }
-      if(k==count){
-        for(uint32_t p=base;p<base+count;){
-          const uint32_t w0=p>>6,off=p&63u,take=count-(p-base)<64u-off?count-(p-base):64u-off;
-          mesh_bmp_clear_mask(m,d,w0,mesh_bmp_tail_mask(take)<<off);
-          p+=take;
+    {
+      const uint32_t aln_start=((run_start+align_pages-1u)/align_pages)*align_pages;
+      if(aln_start+count<=run_start+run_len){
+ try_claim:;
+        const uint32_t base=((run_start+align_pages-1u)/align_pages)*align_pages;
+        uint32_t k=0;
+        for(;k<count;k++){
+          uint32_t zero=0;
+          if(!atomic_compare_exchange_strong_explicit(&refs[base+k],&zero,MESH_REF_CONTIG|1u,memory_order_acq_rel,memory_order_relaxed))break;
         }
-        return base;
+        if(k==count){
+          for(uint32_t p=base;p<base+count;){
+            const uint32_t w0=p>>6,off=p&63u,take=count-(p-base)<64u-off?count-(p-base):64u-off;
+            mesh_bmp_clear_mask(m,d,w0,mesh_bmp_tail_mask(take)<<off);
+            p+=take;
+          }
+          return base;
+        }
+        for(uint32_t r=0;r<k;r++){
+          atomic_store_explicit(&refs[base+r],0u,memory_order_release);
+          mesh_bmp_set(m,d,base+r);
+        }
+        run_len=0;
       }
-      for(uint32_t r=0;r<k;r++){
-        atomic_store_explicit(&refs[base+r],0u,memory_order_release);
-        mesh_bmp_set(m,d,base+r);
-      }
-      run_len=0;
     }
   }
   atomic_fetch_sub_explicit(mesh_contig_pages(m),count,memory_order_relaxed);
   errno=ENOMEM;
   return MESH_PAGE_NONE;
+}
+
+static inline uint32_t mesh_page_alloc_contiguous(struct hdr *m,uint32_t count){
+  return mesh_page_alloc_contiguous_ex(m,count,1u,1);
+}
+
+static inline int mesh_page_relocate_index(struct hdr *m,uint32_t table_idx,uint32_t p_old,uint32_t p_new){
+  if(table_idx>=m->entries || p_old>=mesh_flat_pages(m) || p_new>=mesh_flat_pages(m))return 0;
+  _Atomic uint64_t *slot=&mesh_table(m)[table_idx];
+  uint64_t old_w=atomic_load_explicit(slot,memory_order_acquire);
+  if(mesh_word_page(old_w)!=p_old)return 0;
+  const uint32_t u_old=atomic_load_explicit(mesh_refs(m)+p_old,memory_order_acquire);
+  if((u_old&(MESH_REF_STATIC|MESH_REF_CONTIG))!=0u || (u_old&MESH_REF_MASK)!=1u)return 0;
+  memcpy(mesh_page_at(m,p_new),mesh_page_at(m,p_old),MESH_PAGE_BYTES);
+  const uint64_t new_w=mesh_word_pack_red(p_new,mesh_word_bytes(old_w),mesh_word_tag(old_w));
+  if(!atomic_compare_exchange_strong_explicit(slot,&old_w,new_w,memory_order_acq_rel,memory_order_relaxed))return 0;
+  mesh_page_release(m,p_old);
+  return 1;
 }
 
 /* ---- Page-table index allocator and atomic exchange ---- */

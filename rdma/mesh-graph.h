@@ -36,7 +36,6 @@ enum mesh_graph_wire_mode {
   MG_WIRE_GATHER     = 2, /* chunk-major Steiner-multicast mesh_write, rank-ordered fp32 GPU sum */
   MG_WIRE_HAD8       = 3, /* MESH_RED_SUM_HAD_I8 in-switch NEON */
   MG_WIRE_HAD8_GATHER = 4, /* Steiner-multicast had_int8 + linear Hadamard-domain GPU sum (0 CPU touch) */
-  MG_WIRE_AUTO       = 5, /* Pareto auto: gather for <= 2 pages, had8g for > 2 pages */
   MG_WIRE_HAD6_PK    = 6, /* gather 52-byte packed FWHT-64 packets (128/52 compression) */
   MG_WIRE_NVFP4_PK   = 7  /* gather 9-byte/16-elem NVFP4 packets (0.5B E2M1 + 0.0625B E4M3 = 0.5625 B/elem, 3.56x) */
 };
@@ -132,7 +131,6 @@ enum mesh_graph_op_kind {
   MG_OP_ATTN_SPLIT_MERGE         = 90,  /* ALG_C1_LIFTED online-softmax merge over split-K transients */
   MG_OP_MOE_ROUTE_BUCKET         = 91,  /* static-bounded (token, slot, expert, weight) bucket compaction */
   MG_OP_QUANT_MATERIALIZE        = 92,  /* explicit codec/domain materialization (e.g. tied lm_head) */
-  MG_OP_CTRL_PAIR_DOWN           = 93,  /* fused [mp_norm(dest), mp_norm(msg)] @ W_down^T -> h */
   MG_OP_CTRL_UP_GATE_NORM        = 94,  /* fused h @ [W_g; W_f]^T -> ((1-tanh(f))*dest + tanh(g)*msg) + RMSNorm */
   /* EP: u = crossing, total token rows, hidden, top-k, wire mode, concurrent, EP size.
      in[0]/out[0] are BF16 activations. Dispatch also gathers f32 weights and i64 IDs
