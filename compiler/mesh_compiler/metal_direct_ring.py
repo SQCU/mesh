@@ -1,19 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Waitless GPU-Initiated `/mesh0` AOT Static-Schedule Direct-NHI Transport Runtime (SPEC-09).
+"""Singular AOT Static-Schedule Edge-DMA Runtime & AIR Lowerer (SPEC-09).
 
-Primary path (1-hop Direct-NHI peers with `MESH_CABLE_AOT_NHI`):
-- Dedicated AOT NHI channel (`HopID 16/17`) per canonical cable sorted by 64-bit `wire_id`.
-- Fixed AOT `/mesh0` `tx_buf[g]` and `rx_buf[g][peer]` buffers bound directly as Metal buffers.
-- Zero `DESC` packets, zero dynamic RX `mesh_page_alloc_run`, zero `W[land_idx]`, zero `EXTENT_VA`
-  chasing, zero CPU RX hop in the critical path (GPU polls DMA-written 64 B epoch trailer in SLC).
-- Zero runtime cost-model re-solvers: strip counts follow deterministic AOT structural rules.
-
-Fallback path (non-NHI `ibv` / multi-hop relayed peers):
-- Switches cleanly over `mesh-flow` `direct_rings` / `W[land_idx]` without breaking reachability.
+This is the ONLY compiled networking implementation in the codebase. It lowers ALL compiled
+collectives (`allreduce`, `reducescatter`, `allgather`, `all_to_all`, `broadcast`, `p2p`)
+across ALL world sizes (2..32 ranks), ALL topologies (1-hop direct + multi-hop relay), and
+ALL transports (`direct-nhi` HopID 16/17 + `ibv` dedicated AOT UC QP) onto the singular
+`mesh_aot_*` static TX/RX descriptor schedule:
+- Zero `DESC` packets, zero dynamic RX `mesh_page_alloc_run`, zero `W[land_idx]`,
+  zero `EXTENT_VA` page chasing, zero CPU RX hop in the critical path.
+- Fixed `/mesh0` per-generation TX/RX landing buffers and 64 B-strided hardware-DMA epoch trailers.
+- Canonical cable ordering by 64-bit `wire_id` so TX and RX descriptors match across parallel cables.
 """
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Sequence
 import ctypes
 from dataclasses import dataclass
@@ -31,11 +32,15 @@ from .air_target import AirCapability, resolve_air_capability
 
 _MESH_PAGE_BYTES = 4096
 _MTL_PAGE_ALIGN = 16384
-_MESH_PAGE_NONE = 0xFFFFFFFF
 _MESH_PORTS = 8
 _K_GEN_SLOTS = 4
 _MAX_ROW_STRIPS = 16
 _AOT_TRAILER_BYTES = 64
+_AOT_NO_RELAY = 0xFFFF
+
+_VALID_COLLECTIVES = frozenset({"allreduce", "reducescatter", "allgather", "all_to_all", "broadcast", "p2p"})
+_REDUCE_COLLECTIVES = frozenset({"allreduce", "reducescatter"})
+_GATHER_COLLECTIVES = frozenset({"allgather", "all_to_all"})
 
 
 class _MeshHdrPrefix(ctypes.Structure):
@@ -68,43 +73,29 @@ class _MeshHdrPrefix(ctypes.Structure):
     )
 
 
-class _MeshXfer(ctypes.Structure):
-    _fields_ = (
-        ("src_page", ctypes.c_uint32),
-        ("bytes", ctypes.c_uint32),
-        ("dst_node", ctypes.c_uint32),
-        ("dst_index", ctypes.c_uint32),
-    )
-
-
-class _MeshDirectRingInfo(ctypes.Structure):
-    _fields_ = (
-        ("ring_id", ctypes.c_int),
-        ("num_slots", ctypes.c_uint32),
-        ("num_ports", ctypes.c_uint32),
-        ("base_ptr", ctypes.c_void_p),
-        ("map_bytes", ctypes.c_size_t),
-        ("gpu_ring_u64_off", ctypes.c_uint32),
-        ("port_u64_off", ctypes.c_uint32 * _MESH_PORTS),
-    )
-
-
 class _MeshAotTxOp(ctypes.Structure):
     _fields_ = (
         ("src_page", ctypes.c_uint32),
-        ("n_pages", ctypes.c_uint32),
+        ("n_pages", ctypes.c_uint16),
+        ("tail_off", ctypes.c_uint16),
         ("tail_page", ctypes.c_uint32),
-        ("tail_off", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
     )
 
 
 class _MeshAotRxOp(ctypes.Structure):
     _fields_ = (
         ("dst_page", ctypes.c_uint32),
-        ("n_pages", ctypes.c_uint32),
+        ("n_pages", ctypes.c_uint16),
+        ("tail_off", ctypes.c_uint16),
         ("tail_page", ctypes.c_uint32),
-        ("tail_off", ctypes.c_uint32),
+        ("relay_port", ctypes.c_uint16),
+        ("relay_tx_op", ctypes.c_uint16),
     )
+
+
+assert ctypes.sizeof(_MeshAotTxOp) == 16
+assert ctypes.sizeof(_MeshAotRxOp) == 16
 
 
 class _MeshAotRingInfo(ctypes.Structure):
@@ -149,62 +140,54 @@ class LiveMeshDmaCaps:
     doorbell_alpha_us: float
     db_gather_alpha_us: float
     is_direct_nhi: bool
-    is_aot_nhi: bool = False
+    is_aot_nhi: bool = True
 
 
 @dataclass
 class _GenStripPlan:
-    # AOT mode: (port_idx, tx_op_idx); legacy mode: (port_idx_or_neg1, desc_head_page)
-    pushes: tuple[tuple[int, int], ...]
+    pushes: tuple[tuple[int, int], ...]  # (port_idx, tx_op_idx)
 
 
 @dataclass
 class DirectRingCrossing:
     crossing_id: int
     op_id: str
+    collective_kind: str
     fused_producer_op_id: str | None
+    in_bytes: int
+    out_bytes: int
     xfer_bytes: int
+    shard_bytes: int
     total_elems: int
     dtype_str: str
     monoid_kind: str
+    await_mode: str  # "reduce" | "gather" | "copy_rx" | "copy_local"
+    sharded_tx: bool
+    has_tx: bool
+    tx_pages: int
+    rx_pages_per_peer: int
     pages_per_frame: int
     strip_count: int
     expected_tgs_per_strip: int
     row_tiles_per_strip: int
-    n_peers: int
-    is_aot_nhi: bool
+    n_peers: int  # number of active RX peers for this rank
+    slots_per_peer: int
     tx_bufs: tuple[Any, ...]
+    rx_bufs: tuple[tuple[Any, ...], ...]
+    rx_peer_va_bufs: tuple[Any, ...]
+    tx_trailer_bufs: tuple[Any, ...]
+    rx_trailer_bufs: tuple[Any, ...]
     pub_cfg_bufs: tuple[Any, ...]
     pub_done_bufs: tuple[Any, ...]
     await_cfg_bufs: tuple[Any, ...]
+    page_slot_buf: Any
     strip_plans: tuple[tuple[_GenStripPlan, ...], ...]
-    # AOT static-destination fields (zero W[land_idx], zero EXTENT_VA, zero DESC)
-    rx_bufs: tuple[tuple[Any, ...], ...] = ()
-    tx_trailer_bufs: tuple[Any, ...] = ()
-    rx_trailer_bufs: tuple[Any, ...] = ()
-    page_slot_buf: Any = None
-    slots_per_peer: int = 1
-    # Legacy switched-fallback fields (ibv / multi-hop only)
-    land_idx_bufs: tuple[Any, ...] = ()
-    local_land_indices: tuple[tuple[int, ...], ...] = ()
-    desc_pages_per_gen: tuple[tuple[int, ...], ...] = ()
-    pinned_src_per_gen: tuple[tuple[int, ...], ...] = ()
+    relay_bufs: tuple[Any, ...] = ()
+    is_aot_nhi: bool = True
 
 
-def _bind_mesh0_ring_symbols(lib: ctypes.CDLL, ctx_ptr_ty: Any) -> None:
+def _bind_mesh0_aot_symbols(lib: ctypes.CDLL, ctx_ptr_ty: Any) -> None:
     vp, u32, u64, ci, cs = ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint64, ctypes.c_int, ctypes.c_size_t
-    lib.mesh_direct_ring_acquire.argtypes = [ctx_ptr_ty, ctypes.POINTER(_MeshDirectRingInfo)]
-    lib.mesh_direct_ring_acquire.restype = ci
-    lib.mesh_direct_ring_release.argtypes = [ctx_ptr_ty, ci, u64, ctypes.POINTER(u64), u32]
-    lib.mesh_direct_ring_release.restype = None
-    lib.mesh_static_direct_build_ex.argtypes = [
-        ctx_ptr_ty, ctypes.POINTER(_MeshXfer), u32, ci,
-        ctypes.POINTER(u32), u32, ctypes.POINTER(u32),
-        ctypes.POINTER(u32), u32, ctypes.POINTER(u32),
-    ]
-    lib.mesh_static_direct_build_ex.restype = ci
-    lib.mesh_static_desc_free.argtypes = [ctx_ptr_ty, ctypes.POINTER(u32), u32, ctypes.POINTER(u32), u32]
-    lib.mesh_static_desc_free.restype = None
     lib.mesh_switch_query_dma_caps.argtypes = [ctx_ptr_ty, u32, u32, u32, u32, ctypes.POINTER(_MeshDmaCaps)]
     lib.mesh_switch_query_dma_caps.restype = None
     if hasattr(lib, "mesh_switch_query_dma_caps_for_peers"):
@@ -212,27 +195,20 @@ def _bind_mesh0_ring_symbols(lib: ctypes.CDLL, ctx_ptr_ty: Any) -> None:
             ctx_ptr_ty, ctypes.POINTER(u32), u32, u32, u32, u32, u32, ctypes.POINTER(_MeshDmaCaps),
         ]
         lib.mesh_switch_query_dma_caps_for_peers.restype = None
-    if hasattr(lib, "mesh_aot_query_peer_ports"):
-        lib.mesh_aot_query_peer_ports.argtypes = [ctx_ptr_ty, u32, ctypes.POINTER(u32), ctypes.POINTER(u64), u32]
-        lib.mesh_aot_query_peer_ports.restype = ci
-        lib.mesh_aot_acquire_ports.argtypes = [ctx_ptr_ty, ctypes.POINTER(u32), u32, ctypes.POINTER(_MeshAotRingInfo)]
-        lib.mesh_aot_acquire_ports.restype = ci
-        lib.mesh_aot_unbind_ports.argtypes = [ctx_ptr_ty, ctypes.POINTER(u32), u32, ctypes.POINTER(u32)]
-        lib.mesh_aot_unbind_ports.restype = ci
-        lib.mesh_aot_flush_ports.argtypes = [ctx_ptr_ty, ctypes.POINTER(u32), ctypes.POINTER(u32), u32]
-        lib.mesh_aot_flush_ports.restype = ci
-        lib.mesh_aot_arm_port.argtypes = [
-            ctx_ptr_ty, u32, ctypes.POINTER(_MeshAotTxOp), u32, ctypes.POINTER(_MeshAotRxOp), u32,
-        ]
-        lib.mesh_aot_arm_port.restype = ci
-        lib.mesh_aot_release_ports.argtypes = [ctx_ptr_ty, ctypes.POINTER(u32), u32]
-        lib.mesh_aot_release_ports.restype = None
-    lib.mesh_alloc.argtypes = [ctx_ptr_ty, u32, ci, ctypes.POINTER(u32), ctypes.POINTER(u32)]
-    lib.mesh_alloc.restype = ci
-    lib.mesh_clear_indices.argtypes = [ctx_ptr_ty, ctypes.POINTER(u32), u32]
-    lib.mesh_clear_indices.restype = None
-    lib.mesh_free_indices.argtypes = [ctx_ptr_ty, ctypes.POINTER(u32), u32]
-    lib.mesh_free_indices.restype = None
+    lib.mesh_aot_query_peer_ports.argtypes = [ctx_ptr_ty, u32, ctypes.POINTER(u32), ctypes.POINTER(u64), u32]
+    lib.mesh_aot_query_peer_ports.restype = ci
+    lib.mesh_aot_acquire_ports.argtypes = [ctx_ptr_ty, ctypes.POINTER(u32), u32, ctypes.POINTER(_MeshAotRingInfo)]
+    lib.mesh_aot_acquire_ports.restype = ci
+    lib.mesh_aot_unbind_ports.argtypes = [ctx_ptr_ty, ctypes.POINTER(u32), u32, ctypes.POINTER(u32)]
+    lib.mesh_aot_unbind_ports.restype = ci
+    lib.mesh_aot_flush_ports.argtypes = [ctx_ptr_ty, ctypes.POINTER(u32), ctypes.POINTER(u32), u32]
+    lib.mesh_aot_flush_ports.restype = ci
+    lib.mesh_aot_arm_port.argtypes = [
+        ctx_ptr_ty, u32, ctypes.POINTER(_MeshAotTxOp), u32, ctypes.POINTER(_MeshAotRxOp), u32,
+    ]
+    lib.mesh_aot_arm_port.restype = ci
+    lib.mesh_aot_release_ports.argtypes = [ctx_ptr_ty, ctypes.POINTER(u32), u32]
+    lib.mesh_aot_release_ports.restype = None
     lib.mesh_coord_open.argtypes = [ctx_ptr_ty, ci, ci, ctypes.c_char_p, u32]
     lib.mesh_coord_open.restype = vp
     lib.mesh_coord_node.argtypes = [vp, ci]
@@ -282,7 +258,7 @@ def _aot_strip_count(
     for s in range(2, max_s + 1):
         if s > ring_cap:
             break
-        if (gx % s) == 0 and (ppf % s) == 0 and (ppf // s) >= min_pages_per_strip:
+        if (gx % s) == 0 and (ppf % s) == 0 and (ppf // s) >= min_pages_per_strip and ((ppf // s) % 4) == 0:
             valid.append(s)
     if forced_strips is not None:
         fs = int(forced_strips)
@@ -293,25 +269,63 @@ def _aot_strip_count(
 
 
 def _partition_strip_pages(pg0: int, pg1: int, n_cables: int, crossing_id: int) -> list[tuple[int, int, int]]:
-    """Partition [pg0, pg1) into contiguous (cable_idx, start_pg, n_pages) slices."""
+    """Partition [pg0, pg1) into contiguous (cable_idx, start_pg, n_pages) slices.
+
+    Preserves 4-page (16 KiB) alignment whenever n >= 4 so ibv 4-page WRs never cross
+    a 1 GiB (262144-page) MR extent boundary on either TX or RX.
+    """
     n = pg1 - pg0
     if n <= 0:
         return []
-    if n_cables <= 1 or n <= 4:
-        return [(crossing_id % max(1, n_cables), pg0, n)]
-    k = min(n_cables, n)
-    base, rem = divmod(n, k)
+    nc = max(1, int(n_cables))
+    if nc == 1 or n <= 4:
+        return [(crossing_id % nc, pg0, n)]
+    # Small power-of-two sub-block partition when every slice stays inside one 4-page (16 KiB) block
+    if n < 4 * nc and (pg0 & 3) == 0 and (n % nc) == 0 and (4 % (n // nc)) == 0:
+        step = n // nc
+        return [(c, pg0 + c * step, step) for c in range(nc)]
+    # 4-page (16 KiB) block-aligned slicing across up to nc cables
+    n_blocks = (n + 3) // 4
+    k = min(nc, n_blocks)
+    base_b, rem_b = divmod(n_blocks, k)
     out: list[tuple[int, int, int]] = []
     cur = pg0
     for c in range(k):
-        cnt = base + (1 if c < rem else 0)
+        cnt = min(pg1 - cur, (base_b + (1 if c < rem_b else 0)) * 4)
+        if cnt <= 0:
+            break
         out.append((c, cur, cnt))
         cur += cnt
     return out
 
 
-class Mesh0DirectRingSession:
-    """Zero-copy `/mesh0` AOT Static-Schedule Direct-NHI session (with switched fallback for ibv)."""
+def _shortest_path(adj: Sequence[Sequence[int]], src: int, dst: int) -> tuple[int, ...]:
+    """Deterministic BFS shortest rank path from src to dst over live AOT adjacency matrix."""
+    if src == dst:
+        return (src,)
+    n = len(adj)
+    prev = [-1] * n
+    prev[src] = src
+    q: deque[int] = deque([src])
+    while q:
+        u = q.popleft()
+        for v in range(n):
+            if v != u and adj[u][v] > 0 and prev[v] < 0:
+                prev[v] = u
+                if v == dst:
+                    path: list[int] = [dst]
+                    cur = dst
+                    while cur != src:
+                        cur = prev[cur]
+                        path.append(cur)
+                    path.reverse()
+                    return tuple(path)
+                q.append(v)
+    raise RuntimeError(f"No AOT fabric path from rank {src} to rank {dst} (adj={adj})")
+
+
+class Mesh0AotSession:
+    """Singular zero-copy `/mesh0` AOT Static-Schedule Edge-DMA session (direct-nhi + ibv + relay)."""
 
     def __init__(
         self,
@@ -327,7 +341,7 @@ class Mesh0DirectRingSession:
         timeout_ms: int = 30000,
     ) -> None:
         if device._mesh0 is None or not device._mesh0._attached:
-            raise RuntimeError("Mesh0DirectRingSession requires an attached /mesh0 MetalDevice")
+            raise RuntimeError("Mesh0AotSession requires an attached /mesh0 MetalDevice")
         self._device = device
         self._alloc = device._mesh0
         self._lib = self._alloc._lib
@@ -339,33 +353,26 @@ class Mesh0DirectRingSession:
         self.timeout_ms = int(timeout_ms)
         self._closed = False
         self._coord: int = 0
-        self._ring_acquired = False
         self._aot_acquired = False
         self._aot_armed = False
-        self.aot_nhi = False
+        self.aot_nhi = True
         self._port_prod = [0] * _MESH_PORTS
-        self._gpu_prod = 0
         self.crossings: list[DirectRingCrossing] = []
         self._nocopy_views: list[Any] = []
-        self._peer_aot_ports: list[tuple[int, ...]] = []
+        self._rank_direct_ports: dict[int, tuple[int, ...]] = {}
         self._all_aot_ports: tuple[int, ...] = ()
         self._port_tx_ops: dict[int, list[_MeshAotTxOp]] = {}
         self._port_rx_ops_by_gen: dict[int, list[list[_MeshAotRxOp]]] = {}
-        self._extents: Any = None
-        self.extent_va_buf: Any = None
-        self.extent_resources: tuple[Any, ...] = ()
-        self.table_buf: Any = None
-        self.table_bias: int = 0
+        self._rx_resident_bufs: list[Any] = []
+        self._rx_resident_cache: tuple[Any, int] | None = None
 
-        _bind_mesh0_ring_symbols(self._lib, ctypes.POINTER(type(self._ctx)))
+        _bind_mesh0_aot_symbols(self._lib, ctypes.POINTER(type(self._ctx)))
 
         hdr = _MeshHdrPrefix.from_address(int(self._ctx.M))
         self.self_node = int(hdr.node)
-        self.table_entries = int(hdr.entries)
         self.flat_pages = int(hdr.flat_pages)
-        m_base = int(self._ctx.M)
 
-        # 1. Open rendezvous coordinator across all world_size ranks so peer_nodes are known.
+        # 1. Open rendezvous coordinator across all world_size ranks.
         cid = (comm_id or _derive_comm_id(self.world_size, graph_sig)).encode("utf-8")
         c_ptr = int(self._lib.mesh_coord_open(ctypes.byref(self._ctx), self.rank, self.world_size, cid, self.timeout_ms) or 0)
         if not c_ptr:
@@ -376,7 +383,7 @@ class Mesh0DirectRingSession:
         self.peer_ranks = tuple(r for r in range(self.world_size) if r != self.rank)
         self.peer_nodes = tuple(self.rank_nodes[r] for r in self.peer_ranks)
 
-        # 2. Query live hardware DMA driver capabilities scoped to active peer_nodes.
+        # 2. Query live hardware DMA capabilities scoped to active peer_nodes.
         raw_caps = _MeshDmaCaps()
         if self.peer_nodes and hasattr(self._lib, "mesh_switch_query_dma_caps_for_peers"):
             pn_arr = (ctypes.c_uint32 * len(self.peer_nodes))(*(int(x) for x in self.peer_nodes))
@@ -387,51 +394,58 @@ class Mesh0DirectRingSession:
         else:
             self._lib.mesh_switch_query_dma_caps(ctypes.byref(self._ctx), self.gen_slots, _MAX_ROW_STRIPS, int(gpu_cores), 32768, ctypes.byref(raw_caps))
 
-        # 3. Negotiate SPEC-09 AOT Static-Schedule Direct-NHI consensus across all ranks.
-        local_aot_ok = 0
-        cand_peer_ports: list[tuple[int, ...]] = []
+        # 3. Discover every direct AOT port (direct-nhi OR ibv) to every peer rank and build global topology.
+        local_adj = [0] * self.world_size
         cand_all_ports: list[int] = []
-        if self.peer_nodes and hasattr(self._lib, "mesh_aot_query_peer_ports"):
-            ok = True
-            seen_p: set[int] = set()
-            for pn in self.peer_nodes:
-                p_arr = (ctypes.c_uint32 * _MESH_PORTS)()
-                w_arr = (ctypes.c_uint64 * _MESH_PORTS)()
-                np_found = int(self._lib.mesh_aot_query_peer_ports(ctypes.byref(self._ctx), int(pn), p_arr, w_arr, _MESH_PORTS))
-                if np_found <= 0:
-                    ok = False
-                    break
+        seen_p: set[int] = set()
+        for r in range(self.world_size):
+            if r == self.rank:
+                continue
+            p_arr = (ctypes.c_uint32 * _MESH_PORTS)()
+            w_arr = (ctypes.c_uint64 * _MESH_PORTS)()
+            np_found = int(self._lib.mesh_aot_query_peer_ports(ctypes.byref(self._ctx), int(self.rank_nodes[r]), p_arr, w_arr, _MESH_PORTS))
+            if np_found > 0:
                 p_tup = tuple(int(p_arr[i]) for i in range(np_found))
-                cand_peer_ports.append(p_tup)
+                self._rank_direct_ports[r] = p_tup
+                local_adj[r] = np_found
                 for p in p_tup:
                     if p not in seen_p:
                         seen_p.add(p)
                         cand_all_ports.append(p)
-            if ok and cand_all_ports:
-                local_aot_ok = 1
 
-        all_ok = self._allgather_u32([local_aot_ok])
-        consensus_aot = all(v[0] == 1 for v in all_ok)
-        if consensus_aot:
-            ri = _MeshAotRingInfo()
-            pa = (ctypes.c_uint32 * len(cand_all_ports))(*cand_all_ports)
-            rc = int(self._lib.mesh_aot_acquire_ports(ctypes.byref(self._ctx), pa, len(cand_all_ports), ctypes.byref(ri)))
-            acq_ok = self._allgather_u32([1 if rc == 0 else 0])
-            if all(v[0] == 1 for v in acq_ok):
-                self._aot_acquired = True
-                self.aot_nhi = True
-                self._peer_aot_ports = cand_peer_ports
-                self._all_aot_ports = tuple(cand_all_ports)
-                self.num_slots = int(ri.num_slots)
-                self.num_ports = int(ri.num_ports)
-                self.gpu_ring_u64_off = 0
-                self.port_u64_off = tuple(int(ri.port_kick_u64_off[p]) for p in range(_MESH_PORTS))
-                self.gpu_ring_buf, self.gpu_ring_bias = self._wrap_nocopy(int(ri.base_ptr), int(ri.map_bytes))
-                for p in self._all_aot_ports:
-                    self._port_tx_ops[p] = []
-                    self._port_rx_ops_by_gen[p] = [[] for _ in range(self.gen_slots)]
-            elif rc == 0:
+        self._adj: list[tuple[int, ...]] = self._allgather_u32(local_adj)
+        # Validate every rank is reachable in the AOT graph.
+        for s in range(self.world_size):
+            for d in range(self.world_size):
+                if s != d:
+                    _shortest_path(self._adj, s, d)
+
+        if not cand_all_ports:
+            self.close()
+            raise RuntimeError(
+                f"Rank {self.rank} (node {self.self_node}) has 0 live MESH_CABLE_AOT ports to peers {self.peer_nodes}. "
+                "Reload mesh-flow so every direct-nhi / ibv link exposes its AOT channel."
+            )
+
+        ri = _MeshAotRingInfo()
+        pa = (ctypes.c_uint32 * len(cand_all_ports))(*cand_all_ports)
+        rc = int(self._lib.mesh_aot_acquire_ports(ctypes.byref(self._ctx), pa, len(cand_all_ports), ctypes.byref(ri)))
+        acq_ok = self._allgather_u32([1 if rc == 0 else 0])
+        if not all(v[0] == 1 for v in acq_ok):
+            if rc == 0:
                 self._lib.mesh_aot_release_ports(ctypes.byref(self._ctx), pa, len(cand_all_ports))
+            self.close()
+            raise RuntimeError(f"mesh_aot_acquire_ports failed across ranks (local rc={rc}, all={acq_ok})")
+
+        self._aot_acquired = True
+        self._all_aot_ports = tuple(cand_all_ports)
+        self.num_slots = int(ri.num_slots)
+        self.num_ports = int(ri.num_ports)
+        self.port_u64_off = tuple(int(ri.port_kick_u64_off[p]) for p in range(_MESH_PORTS))
+        self.gpu_ring_buf, self.gpu_ring_bias = self._wrap_nocopy(int(ri.base_ptr), int(ri.map_bytes))
+        for p in self._all_aot_ports:
+            self._port_tx_ops[p] = []
+            self._port_rx_ops_by_gen[p] = [[] for _ in range(self.gen_slots)]
 
         self.caps = LiveMeshDmaCaps(
             page_bytes=int(raw_caps.page_bytes) or _MESH_PAGE_BYTES,
@@ -444,39 +458,25 @@ class Mesh0DirectRingSession:
             hop_alpha_us=float(raw_caps.hop_alpha_us),
             doorbell_alpha_us=float(raw_caps.doorbell_alpha_us),
             db_gather_alpha_us=float(raw_caps.db_gather_alpha_us),
-            is_direct_nhi=float(raw_caps.doorbell_alpha_us) < 0.05 or self.aot_nhi,
-            is_aot_nhi=self.aot_nhi,
+            is_direct_nhi=float(raw_caps.doorbell_alpha_us) < 0.05,
+            is_aot_nhi=True,
         )
 
-        # 4. Only acquire switched legacy rings / W[land_idx] / EXTENT_VA on non-AOT fallback (ibv / relay).
-        if not self.aot_nhi:
-            ri_leg = _MeshDirectRingInfo()
-            rc = int(self._lib.mesh_direct_ring_acquire(ctypes.byref(self._ctx), ctypes.byref(ri_leg)))
-            if rc != 0:
-                self.close()
-                raise RuntimeError(f"mesh_direct_ring_acquire failed rc={rc}")
-            self._ring_acquired = True
-            self.ring_id = int(ri_leg.ring_id)
-            self.num_slots = int(ri_leg.num_slots)
-            self.num_ports = int(ri_leg.num_ports)
-            self.gpu_ring_u64_off = int(ri_leg.gpu_ring_u64_off)
-            self.port_u64_off = tuple(int(ri_leg.port_u64_off[p]) for p in range(_MESH_PORTS))
-            self.gpu_ring_buf, self.gpu_ring_bias = self._wrap_nocopy(int(ri_leg.base_ptr), int(ri_leg.map_bytes))
-            self.table_buf, self.table_bias = self._wrap_nocopy(m_base + int(hdr.table_off), self.table_entries * 8)
-            self._extents, self.extent_va_buf, self.extent_resources = self._device.ensure_mesh0_extents()
+    @property
+    def rx_resident_resources(self) -> tuple[Any, int] | None:
+        """Minimal Metal residency list for RX buffers (non-None ONLY when world_size >= 3 uses RX_PEER_VA)."""
+        if not self._rx_resident_bufs:
+            return None
+        if self._rx_resident_cache is None:
+            arr = (ctypes.c_void_p * len(self._rx_resident_bufs))(*(int(b.handle) for b in self._rx_resident_bufs))
+            self._rx_resident_cache = (arr, len(self._rx_resident_bufs))
+        return self._rx_resident_cache
 
     def _wrap_nocopy(self, ptr: int, nbytes: int) -> tuple[Any, int]:
         aligned_ptr, bias, map_len = _align_nocopy_region(ptr, nbytes)
         buf = self._device.wrap_nocopy_view(aligned_ptr, map_len)
         self._nocopy_views.append(buf)
         return buf, bias
-
-    def _alloc_table_indices(self, count: int) -> tuple[int, ...]:
-        arr = (ctypes.c_uint32 * count)()
-        rc = int(self._lib.mesh_alloc(ctypes.byref(self._ctx), count, 0, arr, None))
-        if rc != 0:
-            raise MemoryError(f"mesh_alloc({count} landing indices) failed rc={rc}")
-        return tuple(int(arr[i]) for i in range(count))
 
     def _allgather_u32(self, local_vals: Sequence[int]) -> list[tuple[int, ...]]:
         n = len(local_vals)
@@ -488,7 +488,7 @@ class Mesh0DirectRingSession:
         return [tuple(int(recv_buf[r * n + i]) for i in range(n)) for r in range(self.world_size)]
 
     def _drain_aot_ports(self) -> None:
-        """Synchronized full-duplex hardware RX ring drain across all acquired AOT NHI ports (SPEC-09 Sec 6)."""
+        """Synchronized full-duplex hardware RX ring drain across all acquired AOT ports (SPEC-09 Sec 6)."""
         if not self._aot_acquired or not self._all_aot_ports:
             return
         n_p = len(self._all_aot_ports)
@@ -497,17 +497,16 @@ class Mesh0DirectRingSession:
         rc = int(self._lib.mesh_aot_unbind_ports(ctypes.byref(self._ctx), pa, n_p, rx_armed_arr))
         if rc != 0:
             raise RuntimeError(f"mesh_aot_unbind_ports failed rc={rc}")
-        # Exchange armed RX descriptor counts indexed by [target_rank * _MESH_PORTS + canonical_cable_idx].
         flat = [0] * (self.world_size * _MESH_PORTS)
         port_to_armed = {self._all_aot_ports[i]: int(rx_armed_arr[i]) for i in range(n_p)}
-        for p_idx, pr in enumerate(self.peer_ranks):
-            for c_idx, port in enumerate(self._peer_aot_ports[p_idx]):
+        for pr, ports_p in self._rank_direct_ports.items():
+            for c_idx, port in enumerate(ports_p):
                 flat[pr * _MESH_PORTS + c_idx] = port_to_armed[port]
         all_flat = self._allgather_u32(flat)
         peer_armed = [0] * n_p
         port_pos = {p: i for i, p in enumerate(self._all_aot_ports)}
-        for p_idx, pr in enumerate(self.peer_ranks):
-            for c_idx, port in enumerate(self._peer_aot_ports[p_idx]):
+        for pr, ports_p in self._rank_direct_ports.items():
+            for c_idx, port in enumerate(ports_p):
                 peer_armed[port_pos[port]] = int(all_flat[pr][self.rank * _MESH_PORTS + c_idx])
         if any(peer_armed) or any(int(rx_armed_arr[i]) for i in range(n_p)):
             p_arr = (ctypes.c_uint32 * n_p)(*peer_armed)
@@ -516,6 +515,9 @@ class Mesh0DirectRingSession:
                 raise RuntimeError(f"mesh_aot_flush_ports failed rc={rc}")
         self._aot_armed = False
         self.barrier()
+
+    def _path_cables(self, path: tuple[int, ...]) -> int:
+        return min(self._adj[path[i]][path[i + 1]] for i in range(len(path) - 1))
 
     def register_crossing(
         self,
@@ -529,102 +531,148 @@ class Mesh0DirectRingSession:
         grid_x: int,
         grid_y: int,
         can_strip: bool,
+        collective_kind: str = "allreduce",
+        in_bytes: int | None = None,
+        out_bytes: int | None = None,
+        root_rank: int = 0,
+        src_rank: int = 0,
+        dst_rank: int = 1,
         forced_strips: int | None = None,
     ) -> DirectRingCrossing:
-        ppf = max(1, (int(xfer_bytes) + _MESH_PAGE_BYTES - 1) // _MESH_PAGE_BYTES)
-        n_peers = len(self.peer_ranks)
-        n_cables = min((len(ps) for ps in self._peer_aot_ports), default=1) if self.aot_nhi else 1
+        ck = str(collective_kind).strip().lower()
+        if ck not in _VALID_COLLECTIVES:
+            raise ValueError(f"Unsupported collective_kind={collective_kind!r}")
+        w = self.world_size
+        in_b = int(in_bytes) if in_bytes is not None else int(xfer_bytes)
+        out_b = int(out_bytes) if out_bytes is not None else int(xfer_bytes)
+
+        # Determine canonical per-transfer shard geometry and global (src, dst) flow pairs.
+        if ck == "allreduce":
+            shard_bytes = min(in_b, out_b)
+            shard_pages = max(1, (shard_bytes + _MESH_PAGE_BYTES - 1) // _MESH_PAGE_BYTES)
+            tx_pages = shard_pages
+            sharded_tx = False
+            flows = [(s, d, 0) for s in range(w) for d in range(w) if s != d]
+            await_mode = "reduce"
+            rx_src_ranks = [s for s in range(w) if s != self.rank]
+        elif ck == "reducescatter":
+            shard_bytes = out_b
+            if in_b < w * shard_bytes:
+                shard_bytes = in_b // w
+            shard_pages = max(1, (shard_bytes + _MESH_PAGE_BYTES - 1) // _MESH_PAGE_BYTES)
+            tx_pages = w * shard_pages
+            sharded_tx = (shard_bytes % _MESH_PAGE_BYTES) != 0
+            flows = [(s, d, d * shard_pages) for s in range(w) for d in range(w) if s != d]
+            await_mode = "reduce"
+            rx_src_ranks = [s for s in range(w) if s != self.rank]
+        elif ck == "allgather":
+            shard_bytes = in_b
+            if out_b < w * shard_bytes:
+                shard_bytes = out_b // w
+            shard_pages = max(1, (shard_bytes + _MESH_PAGE_BYTES - 1) // _MESH_PAGE_BYTES)
+            tx_pages = shard_pages
+            sharded_tx = False
+            flows = [(s, d, 0) for s in range(w) for d in range(w) if s != d]
+            await_mode = "gather"
+            rx_src_ranks = [s for s in range(w) if s != self.rank]
+        elif ck == "all_to_all":
+            shard_bytes = min(in_b, out_b) // w
+            shard_pages = max(1, (shard_bytes + _MESH_PAGE_BYTES - 1) // _MESH_PAGE_BYTES)
+            tx_pages = w * shard_pages
+            sharded_tx = (shard_bytes % _MESH_PAGE_BYTES) != 0
+            flows = [(s, d, d * shard_pages) for s in range(w) for d in range(w) if s != d]
+            await_mode = "gather"
+            rx_src_ranks = [s for s in range(w) if s != self.rank]
+        elif ck == "broadcast":
+            rr = int(root_rank) % w
+            shard_bytes = min(in_b, out_b)
+            shard_pages = max(1, (shard_bytes + _MESH_PAGE_BYTES - 1) // _MESH_PAGE_BYTES)
+            tx_pages = shard_pages
+            sharded_tx = False
+            flows = [(rr, d, 0) for d in range(w) if d != rr]
+            await_mode = "copy_local" if self.rank == rr else "copy_rx"
+            rx_src_ranks = [] if self.rank == rr else [rr]
+        else:  # p2p
+            sr = int(src_rank) % w
+            dr = int(dst_rank) % w
+            shard_bytes = min(in_b, out_b)
+            shard_pages = max(1, (shard_bytes + _MESH_PAGE_BYTES - 1) // _MESH_PAGE_BYTES)
+            tx_pages = shard_pages
+            sharded_tx = False
+            flows = [] if sr == dr else [(sr, dr, 0)]
+            await_mode = "copy_rx" if (self.rank == dr and sr != dr) else "copy_local"
+            rx_src_ranks = [sr] if (self.rank == dr and sr != dr) else []
+
+        # Strip count (strip pipelining applies to 1-hop allreduce/broadcast/p2p with fused producer).
+        eff_can_strip = can_strip and (fused_producer_op_id is not None) and (ck in ("allreduce", "broadcast", "p2p"))
+        min_flow_cables = min((self._path_cables(_shortest_path(self._adj, s, d)) for s, d, _ in flows), default=1)
+        eff_grid_x = int(grid_x) if fused_producer_op_id is not None else tx_pages
+        eff_grid_y = int(grid_y) if fused_producer_op_id is not None else 1
         strip_count = _aot_strip_count(
-            ppf, grid_x,
-            can_strip=can_strip,
-            n_cables=n_cables,
+            shard_pages, eff_grid_x,
+            can_strip=eff_can_strip,
+            n_cables=min_flow_cables,
             gen_slots=self.gen_slots,
             total_crossings=self.total_crossings,
-            n_peers=n_peers,
+            n_peers=max(1, len(rx_src_ranks)),
             ring_slots=self.num_slots,
             max_row_strips=self.caps.max_row_strips,
             forced_strips=forced_strips,
         )
-        row_tiles_per_strip = max(1, int(grid_x) // strip_count)
-        expected_tgs_per_strip = row_tiles_per_strip * max(1, int(grid_y))
-        pages_per_strip = ppf // strip_count
+        row_tiles_per_strip = max(1, eff_grid_x // strip_count)
+        expected_tgs_per_strip = row_tiles_per_strip * max(1, eff_grid_y)
+        pages_per_strip = shard_pages // strip_count
         cr_id = len(self.crossings)
 
-        tx_bufs = tuple(self._device.alloc_buffer(ppf * _MESH_PAGE_BYTES) for _ in range(self.gen_slots))
+        has_tx = any(s == self.rank for s, _d, _so in flows)
+        n_rx_peers = len(rx_src_ranks)
+        rx_rank_to_slot = {sr: idx for idx, sr in enumerate(rx_src_ranks)}
 
-        if self.aot_nhi:
-            return self._register_crossing_aot(
-                cr_id=cr_id, op_id=op_id, fused_producer_op_id=fused_producer_op_id,
-                xfer_bytes=int(xfer_bytes), total_elems=int(total_elems),
-                dtype_str=dtype_str, monoid_kind=monoid_kind,
-                ppf=ppf, strip_count=strip_count, pages_per_strip=pages_per_strip,
-                expected_tgs_per_strip=expected_tgs_per_strip, row_tiles_per_strip=row_tiles_per_strip,
-                n_peers=n_peers, tx_bufs=tx_bufs,
-            )
+        # Compute deterministic per-flow cable partitions so sender, relay, and receiver agree identically.
+        # 2D page_slot_map[p_idx * shard_pages + pg] supports arbitrary heterogeneous cable counts per peer.
+        flow_plans: list[tuple[int, int, int, tuple[int, ...], list[list[tuple[int, int, int, int]]]]] = []
+        slots_per_peer = 1
+        page_slot_map = [0] * (max(1, n_rx_peers) * shard_pages)
+        for s_r, d_r, src_pg_base in flows:
+            path = _shortest_path(self._adj, s_r, d_r)
+            nc = self._path_cables(path)
+            slot_cur = 0
+            per_strip: list[list[tuple[int, int, int, int]]] = []
+            for st in range(strip_count):
+                pg0 = st * pages_per_strip
+                pg1 = shard_pages if (st == strip_count - 1) else (pg0 + pages_per_strip)
+                slices = _partition_strip_pages(pg0, pg1, nc, cr_id)
+                s_ent: list[tuple[int, int, int, int]] = []
+                for cab_idx, spg, npg in slices:
+                    s_ent.append((cab_idx, spg, npg, slot_cur))
+                    if d_r == self.rank:
+                        p_slot = rx_rank_to_slot[s_r]
+                        for pg in range(spg, spg + npg):
+                            page_slot_map[p_slot * shard_pages + pg] = slot_cur
+                    slot_cur += 1
+                per_strip.append(s_ent)
+            if d_r == self.rank and slot_cur > slots_per_peer:
+                slots_per_peer = slot_cur
+            flow_plans.append((s_r, d_r, src_pg_base, path, per_strip))
 
-        return self._register_crossing_legacy(
-            cr_id=cr_id, op_id=op_id, fused_producer_op_id=fused_producer_op_id,
-            xfer_bytes=int(xfer_bytes), total_elems=int(total_elems),
-            dtype_str=dtype_str, monoid_kind=monoid_kind,
-            ppf=ppf, strip_count=strip_count, pages_per_strip=pages_per_strip,
-            expected_tgs_per_strip=expected_tgs_per_strip, row_tiles_per_strip=row_tiles_per_strip,
-            n_peers=n_peers, tx_bufs=tx_bufs,
+        page_slot_buf = self._device.alloc_buffer(max(256, len(page_slot_map) * 4))
+        page_slot_buf.copy_from_bytes(struct.pack(f"<{len(page_slot_map)}I", *page_slot_map))
+
+        tx_bufs = tuple(self._device.alloc_buffer(tx_pages * _MESH_PAGE_BYTES) for _ in range(self.gen_slots))
+        total_rx_trailer_bytes = max(
+            _MESH_PAGE_BYTES,
+            ((max(1, n_rx_peers) * slots_per_peer * _AOT_TRAILER_BYTES + _MESH_PAGE_BYTES - 1) // _MESH_PAGE_BYTES) * _MESH_PAGE_BYTES,
         )
 
-    def _register_crossing_aot(
-        self,
-        *,
-        cr_id: int,
-        op_id: str,
-        fused_producer_op_id: str | None,
-        xfer_bytes: int,
-        total_elems: int,
-        dtype_str: str,
-        monoid_kind: str,
-        ppf: int,
-        strip_count: int,
-        pages_per_strip: int,
-        expected_tgs_per_strip: int,
-        row_tiles_per_strip: int,
-        n_peers: int,
-        tx_bufs: tuple[Any, ...],
-    ) -> DirectRingCrossing:
-        # Allocate fixed /mesh0 RX landing buffers + 64B-strided epoch trailers (zero W[land_idx], zero DESC).
         rx_bufs: list[tuple[Any, ...]] = []
+        rx_peer_va_bufs: list[Any] = []
         tx_trailer_bufs: list[Any] = []
         rx_trailer_bufs: list[Any] = []
         pub_cfg_bufs: list[Any] = []
         pub_done_bufs: list[Any] = []
         await_cfg_bufs: list[Any] = []
         strip_plans_all: list[tuple[_GenStripPlan, ...]] = []
-
-        # Build canonical per-strip cable partitions (identical across all peers with same cable count).
-        max_cables = max(len(ps) for ps in self._peer_aot_ports)
-        slots_per_peer = 0
-        strip_slices_by_peer: list[list[list[tuple[int, int, int, int]]]] = [[] for _ in range(n_peers)]
-        page_slot_map = [0] * ppf
-        for p_idx in range(n_peers):
-            nc = len(self._peer_aot_ports[p_idx])
-            slot_cur = 0
-            for s in range(strip_count):
-                pg0 = s * pages_per_strip
-                pg1 = ppf if (s == strip_count - 1) else (pg0 + pages_per_strip)
-                slices = _partition_strip_pages(pg0, pg1, nc, cr_id)
-                s_entries: list[tuple[int, int, int, int]] = []
-                for cab_idx, spg, npg in slices:
-                    s_entries.append((cab_idx, spg, npg, slot_cur))
-                    if p_idx == 0:
-                        for pg in range(spg, spg + npg):
-                            page_slot_map[pg] = slot_cur
-                    slot_cur += 1
-                strip_slices_by_peer[p_idx].append(s_entries)
-            if slot_cur > slots_per_peer:
-                slots_per_peer = slot_cur
-
-        # Verify uniform slot indexing across peers (true for homogeneous cliques; pad slot stride otherwise).
-        total_rx_trailer_bytes = max(_MESH_PAGE_BYTES, ((n_peers * slots_per_peer * _AOT_TRAILER_BYTES + _MESH_PAGE_BYTES - 1) // _MESH_PAGE_BYTES) * _MESH_PAGE_BYTES)
-        page_slot_buf = self._device.alloc_buffer(max(256, ppf * 4))
-        page_slot_buf.copy_from_bytes(struct.pack(f"<{ppf}I", *page_slot_map))
+        relay_bufs_all: list[Any] = []
 
         for g in range(self.gen_slots):
             tx_p0 = tx_bufs[g].mesh0_base_page
@@ -639,35 +687,69 @@ class Mesh0DirectRingSession:
             if tx_tr_p0 is None or rx_tr_p0 is None:
                 raise RuntimeError("AOT trailer buffer is not /mesh0-backed")
 
-            g_rx_peers = tuple(self._device.alloc_buffer(ppf * _MESH_PAGE_BYTES) for _ in range(n_peers))
-            g_plans: list[_GenStripPlan] = []
-            total_pushes = 0
+            g_rx_peers = tuple(self._device.alloc_buffer(shard_pages * _MESH_PAGE_BYTES) for _ in range(n_rx_peers))
+            if n_rx_peers >= 2:
+                va_buf = self._device.alloc_buffer(max(256, n_rx_peers * 8))
+                va_buf.copy_from_bytes(struct.pack(f"<{n_rx_peers}Q", *(int(b.gpu_address) for b in g_rx_peers)))
+                rx_peer_va_bufs.append(va_buf)
+                self._rx_resident_bufs.extend(g_rx_peers)
+                self._rx_resident_cache = None
 
-            for s in range(strip_count):
-                pushes: list[tuple[int, int]] = []
-                for p_idx in range(n_peers):
-                    rx_p0 = g_rx_peers[p_idx].mesh0_base_page
-                    if rx_p0 is None:
-                        raise RuntimeError("AOT RX buffer is not /mesh0-backed")
-                    ports_p = self._peer_aot_ports[p_idx]
-                    for cab_idx, spg, npg, slot_id in strip_slices_by_peer[p_idx][s]:
-                        port = ports_p[cab_idx]
-                        tx_list = self._port_tx_ops[port]
-                        tx_op_idx = len(tx_list)
-                        tx_list.append(_MeshAotTxOp(tx_p0 + spg, npg, tx_tr_p0, 0))
-                        rx_byte_off = (p_idx * slots_per_peer + slot_id) * _AOT_TRAILER_BYTES
-                        rx_tpg = rx_tr_p0 + (rx_byte_off // _MESH_PAGE_BYTES)
-                        rx_toff = rx_byte_off % _MESH_PAGE_BYTES
-                        self._port_rx_ops_by_gen[port][g].append(_MeshAotRxOp(rx_p0 + spg, npg, rx_tpg, rx_toff))
-                        pushes.append((port, tx_op_idx))
-                g_plans.append(_GenStripPlan(tuple(pushes)))
-                total_pushes += len(pushes)
+            strip_pushes: list[list[tuple[int, int]]] = [[] for _ in range(strip_count)]
+            for s_r, d_r, src_pg_base, path, per_strip in flow_plans:
+                if self.rank not in path:
+                    continue
+                pos = path.index(self.rank)
+                is_src = (pos == 0)
+                is_dst = (pos == len(path) - 1)
+                is_relay = (not is_src and not is_dst)
 
+                for st in range(strip_count):
+                    for cab_idx, spg, npg, slot_id in per_strip[st]:
+                        if is_src:
+                            nxt = path[1]
+                            port = self._rank_direct_ports[nxt][cab_idx]
+                            tx_list = self._port_tx_ops[port]
+                            tx_op_idx = len(tx_list)
+                            tx_list.append(_MeshAotTxOp(tx_p0 + src_pg_base + spg, npg, 0, tx_tr_p0, 0))
+                            strip_pushes[st].append((port, tx_op_idx))
+                        elif is_dst:
+                            prv = path[-2]
+                            port = self._rank_direct_ports[prv][cab_idx]
+                            p_idx = rx_rank_to_slot[s_r]
+                            rx_p0 = g_rx_peers[p_idx].mesh0_base_page
+                            if rx_p0 is None:
+                                raise RuntimeError("AOT RX buffer is not /mesh0-backed")
+                            rx_byte_off = (p_idx * slots_per_peer + slot_id) * _AOT_TRAILER_BYTES
+                            rx_tpg = rx_tr_p0 + (rx_byte_off // _MESH_PAGE_BYTES)
+                            rx_toff = rx_byte_off % _MESH_PAGE_BYTES
+                            self._port_rx_ops_by_gen[port][g].append(
+                                _MeshAotRxOp(rx_p0 + spg, npg, rx_toff, rx_tpg, _AOT_NO_RELAY, 0)
+                            )
+                        elif is_relay:
+                            prv, nxt = path[pos - 1], path[pos + 1]
+                            in_port = self._rank_direct_ports[prv][cab_idx]
+                            out_port = self._rank_direct_ports[nxt][cab_idx]
+                            stg_buf = self._device.alloc_buffer((npg + 1) * _MESH_PAGE_BYTES)
+                            relay_bufs_all.append(stg_buf)
+                            stg_p0 = stg_buf.mesh0_base_page
+                            if stg_p0 is None:
+                                raise RuntimeError("AOT relay buffer is not /mesh0-backed")
+                            stg_tpg = stg_p0 + npg
+                            out_list = self._port_tx_ops[out_port]
+                            relay_tx_idx = len(out_list)
+                            out_list.append(_MeshAotTxOp(stg_p0, npg, 0, stg_tpg, 0))
+                            self._port_rx_ops_by_gen[in_port][g].append(
+                                _MeshAotRxOp(stg_p0, npg, 0, stg_tpg, out_port, relay_tx_idx)
+                            )
+
+            g_plans = tuple(_GenStripPlan(tuple(ps)) for ps in strip_pushes)
+            total_pushes = sum(len(sp.pushes) for sp in g_plans)
             rx_bufs.append(g_rx_peers)
             tx_trailer_bufs.append(tx_tr)
             rx_trailer_bufs.append(rx_tr)
-            strip_plans_all.append(tuple(g_plans))
-            cfg_u32s = 4 + 2 * strip_count + 3 * total_pushes
+            strip_plans_all.append(g_plans)
+            cfg_u32s = 6 + 2 * strip_count + 3 * total_pushes
             pub_cfg_bufs.append(self._device.alloc_buffer(max(256, cfg_u32s * 4)))
             pub_done_bufs.append(self._device.alloc_buffer(max(256, strip_count * 64)))
             await_cfg_bufs.append(self._device.alloc_buffer(256))
@@ -675,169 +757,47 @@ class Mesh0DirectRingSession:
         crossing = DirectRingCrossing(
             crossing_id=cr_id,
             op_id=op_id,
+            collective_kind=ck,
             fused_producer_op_id=fused_producer_op_id,
-            xfer_bytes=xfer_bytes,
-            total_elems=total_elems,
+            in_bytes=in_b,
+            out_bytes=out_b,
+            xfer_bytes=shard_bytes,
+            shard_bytes=shard_bytes,
+            total_elems=int(total_elems),
             dtype_str=dtype_str,
             monoid_kind=monoid_kind,
-            pages_per_frame=ppf,
+            await_mode=await_mode,
+            sharded_tx=sharded_tx,
+            has_tx=has_tx,
+            tx_pages=tx_pages,
+            rx_pages_per_peer=shard_pages,
+            pages_per_frame=shard_pages,
             strip_count=strip_count,
             expected_tgs_per_strip=expected_tgs_per_strip,
             row_tiles_per_strip=row_tiles_per_strip,
-            n_peers=n_peers,
-            is_aot_nhi=True,
+            n_peers=n_rx_peers,
+            slots_per_peer=slots_per_peer,
             tx_bufs=tx_bufs,
-            pub_cfg_bufs=tuple(pub_cfg_bufs),
-            pub_done_bufs=tuple(pub_done_bufs),
-            await_cfg_bufs=tuple(await_cfg_bufs),
-            strip_plans=tuple(strip_plans_all),
             rx_bufs=tuple(rx_bufs),
+            rx_peer_va_bufs=tuple(rx_peer_va_bufs),
             tx_trailer_bufs=tuple(tx_trailer_bufs),
             rx_trailer_bufs=tuple(rx_trailer_bufs),
-            page_slot_buf=page_slot_buf,
-            slots_per_peer=slots_per_peer,
-        )
-        self.crossings.append(crossing)
-        return crossing
-
-    def _register_crossing_legacy(
-        self,
-        *,
-        cr_id: int,
-        op_id: str,
-        fused_producer_op_id: str | None,
-        xfer_bytes: int,
-        total_elems: int,
-        dtype_str: str,
-        monoid_kind: str,
-        ppf: int,
-        strip_count: int,
-        pages_per_strip: int,
-        expected_tgs_per_strip: int,
-        row_tiles_per_strip: int,
-        n_peers: int,
-        tx_bufs: tuple[Any, ...],
-    ) -> DirectRingCrossing:
-        local_land: list[tuple[int, ...]] = []
-        flat_local: list[int] = []
-        for _g in range(self.gen_slots):
-            idxs = self._alloc_table_indices(n_peers * ppf)
-            local_land.append(idxs)
-            flat_local.extend(idxs)
-        all_land = self._allgather_u32(flat_local)
-
-        def _remote_land_idx(dst_rank: int, src_rank: int, g: int, pg: int) -> int:
-            dst_peers = [rr for rr in range(self.world_size) if rr != dst_rank]
-            p_pos = dst_peers.index(src_rank)
-            return all_land[dst_rank][g * (n_peers * ppf) + p_pos * ppf + pg]
-
-        strip_plans_all: list[tuple[_GenStripPlan, ...]] = []
-        desc_pages_per_gen: list[tuple[int, ...]] = []
-        pinned_src_per_gen: list[tuple[int, ...]] = []
-        pub_cfg_bufs: list[Any] = []
-        pub_done_bufs: list[Any] = []
-        land_idx_bufs: list[Any] = []
-        await_cfg_bufs: list[Any] = []
-
-        for g in range(self.gen_slots):
-            src_p0 = tx_bufs[g].mesh0_base_page
-            if src_p0 is None:
-                raise RuntimeError("TX buffer for DIRECT_RING crossing is not /mesh0-backed")
-            g_descs: list[int] = []
-            g_plans: list[_GenStripPlan] = []
-            total_pushes = 0
-            for s in range(strip_count):
-                pg0 = s * pages_per_strip
-                pg1 = ppf if (s == strip_count - 1) else (pg0 + pages_per_strip)
-                xfers_list: list[_MeshXfer] = []
-                cur = pg0
-                while cur + 8 <= pg1:
-                    for pr, pn in zip(self.peer_ranks, self.peer_nodes):
-                        for k in range(8):
-                            pg = cur + k
-                            rem_b = min(_MESH_PAGE_BYTES, max(0, xfer_bytes - pg * _MESH_PAGE_BYTES))
-                            xfers_list.append(_MeshXfer(src_p0 + pg, rem_b or _MESH_PAGE_BYTES, pn, _remote_land_idx(pr, self.rank, g, pg)))
-                    cur += 8
-                while cur < pg1:
-                    rem_b = min(_MESH_PAGE_BYTES, max(0, xfer_bytes - cur * _MESH_PAGE_BYTES))
-                    for pr, pn in zip(self.peer_ranks, self.peer_nodes):
-                        xfers_list.append(_MeshXfer(src_p0 + cur, rem_b or _MESH_PAGE_BYTES, pn, _remote_land_idx(pr, self.rank, g, cur)))
-                    cur += 1
-
-                cnt = len(xfers_list)
-                x_arr = (_MeshXfer * cnt)(*xfers_list)
-                port_heads = (ctypes.c_uint32 * _MESH_PORTS)()
-                tail_head = ctypes.c_uint32(_MESH_PAGE_NONE)
-                max_desc = max(16, cnt * 2)
-                d_pages = (ctypes.c_uint32 * max_desc)()
-                d_cnt = ctypes.c_uint32(0)
-                rc = int(
-                    self._lib.mesh_static_direct_build_ex(
-                        ctypes.byref(self._ctx), x_arr, cnt, 1,
-                        port_heads, _MESH_PORTS, ctypes.byref(tail_head),
-                        d_pages, max_desc, ctypes.byref(d_cnt),
-                    )
-                )
-                if rc != 0:
-                    raise RuntimeError(f"mesh_static_direct_build_ex failed rc={rc} (op={op_id!r}, g={g}, s={s})")
-                g_descs.extend(int(d_pages[k]) for k in range(int(d_cnt.value)))
-                pushes: list[tuple[int, int]] = []
-                for p in range(self.num_ports):
-                    hd = int(port_heads[p])
-                    if hd != _MESH_PAGE_NONE:
-                        pushes.append((p, hd))
-                if int(tail_head.value) != _MESH_PAGE_NONE:
-                    pushes.append((-1, int(tail_head.value)))
-                if not pushes:
-                    raise RuntimeError(f"mesh_static_direct_build_ex produced 0 port pushes for op={op_id!r}")
-                g_plans.append(_GenStripPlan(tuple(pushes)))
-                total_pushes += len(pushes)
-
-            strip_plans_all.append(tuple(g_plans))
-            desc_pages_per_gen.append(tuple(g_descs))
-            pinned_src_per_gen.append(tuple(src_p0 + pg for pg in range(ppf)))
-            cfg_u32s = 4 + 2 * strip_count + 3 * total_pushes
-            pub_cfg_bufs.append(self._device.alloc_buffer(max(256, cfg_u32s * 4)))
-            pub_done_bufs.append(self._device.alloc_buffer(max(256, strip_count * 64)))
-            li_buf = self._device.alloc_buffer(max(256, n_peers * ppf * 4))
-            li_buf.copy_from_bytes(struct.pack(f"<{len(local_land[g])}I", *local_land[g]))
-            land_idx_bufs.append(li_buf)
-            await_cfg_bufs.append(self._device.alloc_buffer(256))
-
-        crossing = DirectRingCrossing(
-            crossing_id=cr_id,
-            op_id=op_id,
-            fused_producer_op_id=fused_producer_op_id,
-            xfer_bytes=xfer_bytes,
-            total_elems=total_elems,
-            dtype_str=dtype_str,
-            monoid_kind=monoid_kind,
-            pages_per_frame=ppf,
-            strip_count=strip_count,
-            expected_tgs_per_strip=expected_tgs_per_strip,
-            row_tiles_per_strip=row_tiles_per_strip,
-            n_peers=n_peers,
-            is_aot_nhi=False,
-            tx_bufs=tx_bufs,
             pub_cfg_bufs=tuple(pub_cfg_bufs),
             pub_done_bufs=tuple(pub_done_bufs),
             await_cfg_bufs=tuple(await_cfg_bufs),
+            page_slot_buf=page_slot_buf,
             strip_plans=tuple(strip_plans_all),
-            land_idx_bufs=tuple(land_idx_bufs),
-            local_land_indices=tuple(local_land),
-            desc_pages_per_gen=tuple(desc_pages_per_gen),
-            pinned_src_per_gen=tuple(pinned_src_per_gen),
+            relay_bufs=tuple(relay_bufs_all),
         )
         self.crossings.append(crossing)
         return crossing
 
     def finalize(self) -> None:
-        """Drain any prior AOT RX state, arm the compiled static TX/RX schedules, and barrier."""
-        if self.aot_nhi and self._all_aot_ports:
+        """Drain prior AOT RX state, arm the compiled static TX/RX schedules, and barrier."""
+        if self._all_aot_ports:
             self._drain_aot_ports()
             for port in self._all_aot_ports:
                 tx_ops = self._port_tx_ops[port]
-                # Flatten cyclic RX ops strictly by generation order: [gen 0 all crossings, gen 1 ..., gen G-1].
                 rx_ops: list[_MeshAotRxOp] = []
                 for g in range(self.gen_slots):
                     rx_ops.extend(self._port_rx_ops_by_gen[port][g])
@@ -858,59 +818,47 @@ class Mesh0DirectRingSession:
                 raise RuntimeError(f"mesh_coord_barrier failed rc={rc}")
 
     def prepare_step(self, step_gen: int) -> int:
-        """Advance ring slots & populate per-generation `pub_cfg`, `tx_trailer`, and `await_cfg`."""
+        """Advance kick slots & populate per-generation `pub_cfg`, `tx_trailer`, and `await_cfg`."""
         g_slot = int(step_gen) % self.gen_slots
         n_c = max(1, len(self.crossings))
         mask = self.num_slots - 1
         for cr in self.crossings:
-            total_qwords = (cr.xfer_bytes + 7) // 8
+            epoch64 = int(step_gen) * n_c + cr.crossing_id + 1
+            cr.tx_trailer_bufs[g_slot].copy_from_bytes(struct.pack("<Q", epoch64))
+            total_qwords = (cr.in_bytes + 7) // 8
+            # pub_cfg layout: [0]=n_strips, [1]=expected_tgs, [2]=row_tiles_per_strip, [3]=total_qwords,
+            # [4..4+2*S-1]=(off,cnt) per strip, followed by 3-u32 push tuples; when sharded_tx, we pack
+            # shard_pages and shard_bytes in await_cfg / extra tail or dedicated fields via stage_kick.
+            # Keep [0..3] and [4..4+2*S-1] exact for _emit_air_pub_epilogue_ir!
             words: list[int] = [cr.strip_count, cr.expected_tgs_per_strip, cr.row_tiles_per_strip, total_qwords]
             hdr_len = 4 + 2 * cr.strip_count
             words.extend([0] * (2 * cr.strip_count))
             w_off = hdr_len
-            if cr.is_aot_nhi:
-                epoch64 = int(step_gen) * n_c + cr.crossing_id + 1
-                cr.tx_trailer_bufs[g_slot].copy_from_bytes(struct.pack("<Q", epoch64))
-                for s, sp in enumerate(cr.strip_plans[g_slot]):
-                    words[4 + 2 * s] = w_off
-                    words[5 + 2 * s] = len(sp.pushes)
-                    for port_idx, tx_op_idx in sp.pushes:
-                        sl = self._port_prod[port_idx] & mask
-                        self._port_prod[port_idx] += 1
-                        r_off = self.port_u64_off[port_idx] + sl
-                        words.extend((r_off, tx_op_idx + 1, 0))
-                        w_off += 3
-                cr.pub_cfg_bufs[g_slot].copy_from_bytes(struct.pack(f"<{len(words)}I", *words))
-                cr.await_cfg_bufs[g_slot].copy_from_bytes(
-                    struct.pack(
-                        "<5I",
-                        epoch64 & 0xFFFFFFFF,
-                        (epoch64 >> 32) & 0xFFFFFFFF,
-                        cr.total_elems,
-                        cr.n_peers,
-                        cr.slots_per_peer,
-                    )
+            for s, sp in enumerate(cr.strip_plans[g_slot]):
+                words[4 + 2 * s] = w_off
+                words[5 + 2 * s] = len(sp.pushes)
+                for port_idx, tx_op_idx in sp.pushes:
+                    sl = self._port_prod[port_idx] & mask
+                    self._port_prod[port_idx] += 1
+                    r_off = self.port_u64_off[port_idx] + sl
+                    words.extend((r_off, tx_op_idx + 1, 0))
+                    w_off += 3
+            if cr.sharded_tx:
+                words.extend((cr.pages_per_frame, cr.shard_bytes))
+            cr.pub_cfg_bufs[g_slot].copy_from_bytes(struct.pack(f"<{len(words)}I", *words))
+            cr.await_cfg_bufs[g_slot].copy_from_bytes(
+                struct.pack(
+                    "<8I",
+                    epoch64 & 0xFFFFFFFF,
+                    (epoch64 >> 32) & 0xFFFFFFFF,
+                    cr.total_elems,
+                    cr.n_peers,
+                    cr.slots_per_peer,
+                    cr.pages_per_frame,
+                    cr.shard_bytes,
+                    self.rank,
                 )
-            else:
-                wire_epoch = 0x8000 | ((int(step_gen) * n_c + cr.crossing_id) & 0x7FFF)
-                for s, sp in enumerate(cr.strip_plans[g_slot]):
-                    words[4 + 2 * s] = w_off
-                    words[5 + 2 * s] = len(sp.pushes)
-                    for port_idx, desc_head in sp.pushes:
-                        if port_idx >= 0:
-                            sl = self._port_prod[port_idx] & mask
-                            self._port_prod[port_idx] += 1
-                            r_off = self.port_u64_off[port_idx] + sl
-                        else:
-                            sl = self._gpu_prod & mask
-                            self._gpu_prod += 1
-                            r_off = self.gpu_ring_u64_off + sl
-                        words.extend((r_off, desc_head + 1, wire_epoch))
-                        w_off += 3
-                cr.pub_cfg_bufs[g_slot].copy_from_bytes(struct.pack(f"<{len(words)}I", *words))
-                cr.await_cfg_bufs[g_slot].copy_from_bytes(
-                    struct.pack("<4I", wire_epoch, cr.total_elems, cr.n_peers, cr.pages_per_frame)
-                )
+            )
         return g_slot
 
     def close(self) -> None:
@@ -926,25 +874,11 @@ class Mesh0DirectRingSession:
                 pa = (ctypes.c_uint32 * len(self._all_aot_ports))(*self._all_aot_ports)
                 self._lib.mesh_aot_release_ports(ctypes.byref(self._ctx), pa, len(self._all_aot_ports))
                 self._aot_acquired = False
-        if self._ring_acquired:
-            p_arr = (ctypes.c_uint64 * _MESH_PORTS)(*(int(x) for x in self._port_prod))
-            self._lib.mesh_direct_ring_release(ctypes.byref(self._ctx), self.ring_id, int(self._gpu_prod), p_arr, self.num_ports)
-            self._ring_acquired = False
         for cr in self.crossings:
-            if not cr.is_aot_nhi:
-                for g in range(self.gen_slots):
-                    dp = cr.desc_pages_per_gen[g]
-                    sp = cr.pinned_src_per_gen[g]
-                    if dp or sp:
-                        dp_a = (ctypes.c_uint32 * max(1, len(dp)))(*dp) if dp else None
-                        sp_a = (ctypes.c_uint32 * max(1, len(sp)))(*sp) if sp else None
-                        self._lib.mesh_static_desc_free(ctypes.byref(self._ctx), dp_a, len(dp), sp_a, len(sp))
-                    li = cr.local_land_indices[g]
-                    if li:
-                        li_a = (ctypes.c_uint32 * len(li))(*li)
-                        self._lib.mesh_clear_indices(ctypes.byref(self._ctx), li_a, len(li))
-                        self._lib.mesh_free_indices(ctypes.byref(self._ctx), li_a, len(li))
-            for bgroup in (cr.tx_bufs, cr.pub_cfg_bufs, cr.pub_done_bufs, cr.land_idx_bufs, cr.await_cfg_bufs, cr.tx_trailer_bufs, cr.rx_trailer_bufs):
+            for bgroup in (
+                cr.tx_bufs, cr.rx_peer_va_bufs, cr.tx_trailer_bufs, cr.rx_trailer_bufs,
+                cr.pub_cfg_bufs, cr.pub_done_bufs, cr.await_cfg_bufs, cr.relay_bufs,
+            ):
                 for b in bgroup:
                     b.close()
             for rgrp in cr.rx_bufs:
@@ -953,12 +887,17 @@ class Mesh0DirectRingSession:
             if cr.page_slot_buf is not None:
                 cr.page_slot_buf.close()
         self.crossings.clear()
+        self._rx_resident_bufs.clear()
+        self._rx_resident_cache = None
         for v in self._nocopy_views:
             v.close()
         self._nocopy_views.clear()
         if self._coord:
             self._lib.mesh_coord_close(self._coord)
             self._coord = 0
+
+
+Mesh0DirectRingSession = Mesh0AotSession
 
 
 def _emit_unpack_ir(w_var: str, pfx: str, is_f32: bool) -> tuple[str, tuple[str, ...]]:
@@ -1078,42 +1017,18 @@ def _emit_pack_store_ir(is_f32: bool, out_ty: str, *, coherent_out: bool = False
     return "\n".join(store_blocks)
 
 
-def compile_mesh0_aot_nhi_metallib(
-    cap: AirCapability | None = None,
-    *,
-    dtype: str = "bf16",
-    monoid_kind: str = "c0_sum",
-    n_peers: int = 1,
-    local_cached: bool = False,
-    chain_pub: bool = False,
-    validate: bool = True,
-) -> tuple[bytes, tuple[str, str]]:
-    """Compile zero-indirection SPEC-09 AOT NHI stage-kick + direct-buffer trailer-polling await-fold."""
-    resolved = cap or resolve_air_capability()
-    if resolved is None:
-        raise RuntimeError("No profiled Apple Silicon AirCapability available for current host")
-    is_f32 = str(dtype).strip().lower() in ("f32", "fp32", "float32")
-    mk = str(monoid_kind).strip().lower()
-    if mk not in ("c0_sum", "c0_max", "c0_min", "overwrite"):
-        raise ValueError(f"Unsupported AOT NHI await-fold monoid_kind={monoid_kind!r}")
-    np_int = max(1, int(n_peers))
-    if np_int > 8:
-        raise ValueError(f"compile_mesh0_aot_nhi_metallib supports up to 8 direct peer buffers, got {np_int}")
-    out_ty = "float" if is_f32 else "bfloat"
-    tag = f"aot_{'f32' if is_f32 else 'bf16'}_{mk}_p{np_int}{'_lc' if local_cached else ''}{'_cp' if chain_pub else ''}"
-    kick_name = f"air_mesh0_aot_stage_kick_{tag}"
-    fold_name = f"air_mesh0_aot_await_fold_{tag}"
-
-    k_args = (
-        ("buf_r", "i64", "SRC"),
-        ("buf_rw", "i64", "TX"),
-        ("buf_rw", "i64", "pub_ring"),
-        ("buf_rw", "i32", "pub_done"),
-        ("buf_r", "i32", "pub_cfg"),
-        ("tid", "", "tid"),
-        ("group_u1", "", "group"),
-    )
-    ir_kick = f"""
+def _emit_stage_kick_ir(kick_name: str, *, sharded_tx: bool) -> tuple[AirKernelSpec, str]:
+    if not sharded_tx:
+        k_args = (
+            ("buf_r", "i64", "SRC"),
+            ("buf_rw", "i64", "TX"),
+            ("buf_rw", "i64", "pub_ring"),
+            ("buf_rw", "i32", "pub_done"),
+            ("buf_r", "i32", "pub_cfg"),
+            ("tid", "", "tid"),
+            ("group_u1", "", "group"),
+        )
+        ir = f"""
 define void @{kick_name}(i64 addrspace(1)* nocapture noundef readonly %SRC, i64 addrspace(1)* noundef %TX, i64 addrspace(1)* noundef %pub_ring, i32 addrspace(1)* noundef %pub_done, i32 addrspace(1)* nocapture noundef readonly %pub_cfg, i32 noundef %tid, i32 noundef %group) local_unnamed_addr #0 {{
 entry:
   %tqp = getelementptr inbounds i32, i32 addrspace(1)* %pub_cfg, i64 3
@@ -1146,21 +1061,127 @@ st_x:
 {_emit_air_pub_epilogue_ir('%group', pfx='akpub')}  ret void
 }}
 """
-    sp_kick = AirKernelSpec(kick_name, "air_dyn", 32, k_args)
+        return AirKernelSpec(kick_name, "air_dyn", 32, k_args), ir
 
-    # Direct-buffer AOT await-fold: ZERO W[land_idx], ZERO EXTENT_VA, ZERO inttoptr, ZERO CPU RX hop!
+    # Sharded stage_kick: scatters tightly-packed shards from SRC (stride = shard_bytes)
+    # into page-aligned slots in TX (stride = shard_pages * 4096) before firing AOT kicks.
+    k_args = (
+        ("buf_r", "i16", "SRC"),
+        ("buf_rw", "i16", "TX"),
+        ("buf_rw", "i64", "pub_ring"),
+        ("buf_rw", "i32", "pub_done"),
+        ("buf_r", "i32", "pub_cfg"),
+        ("buf_r", "i32", "await_cfg"),
+        ("tid", "", "tid"),
+        ("group_u1", "", "group"),
+    )
+    ir = f"""
+define void @{kick_name}(i16 addrspace(1)* nocapture noundef readonly %SRC, i16 addrspace(1)* noundef %TX, i64 addrspace(1)* noundef %pub_ring, i32 addrspace(1)* noundef %pub_done, i32 addrspace(1)* nocapture noundef readonly %pub_cfg, i32 addrspace(1)* nocapture noundef readonly %await_cfg, i32 noundef %tid, i32 noundef %group) local_unnamed_addr #0 {{
+entry:
+  %spp_p = getelementptr inbounds i32, i32 addrspace(1)* %await_cfg, i64 5
+  %sh_pg = load i32, i32 addrspace(1)* %spp_p, align 4
+  %shb_p = getelementptr inbounds i32, i32 addrspace(1)* %await_cfg, i64 6
+  %sh_b = load i32, i32 addrspace(1)* %shb_p, align 4
+  %sh_h = lshr i32 %sh_b, 1
+  %sh_id = udiv i32 %group, %sh_pg
+  %pg_in = urem i32 %group, %sh_pg
+  %sh_id64 = zext i32 %sh_id to i64
+  %sh_h64 = zext i32 %sh_h to i64
+  %pg_in64 = zext i32 %pg_in to i64
+  %src_sh_base = mul nuw i64 %sh_id64, %sh_h64
+  %pg_in_h = shl nuw i64 %pg_in64, 11
+  %g64 = zext i32 %group to i64
+  %dst_pg_h = shl nuw i64 %g64, 11
+  br label %st_h
+st_h:
+  %it = phi i32 [ 0, %entry ], [ %it_n, %st_l ]
+  %it_ok = icmp ult i32 %it, 64
+  br i1 %it_ok, label %st_b, label %st_x
+st_b:
+  %it5 = shl nuw i32 %it, 5
+  %hin = or i32 %it5, %tid
+  %h64 = zext i32 %hin to i64
+  %off_in_sh = add nuw i64 %pg_in_h, %h64
+  %hok = icmp ult i64 %off_in_sh, %sh_h64
+  br i1 %hok, label %st_cp, label %st_l
+st_cp:
+  %sidx = add nuw i64 %src_sh_base, %off_in_sh
+  %sp = getelementptr inbounds i16, i16 addrspace(1)* %SRC, i64 %sidx
+  %sv = load i16, i16 addrspace(1)* %sp, align 2
+  %didx = add nuw i64 %dst_pg_h, %h64
+  %dp = getelementptr inbounds i16, i16 addrspace(1)* %TX, i64 %didx
+  call void @air.store.system_coherent.volatile.i16.p1i16(i16 %sv, i16 addrspace(1)* noundef align 2 %dp) #9
+  br label %st_l
+st_l:
+  %it_n = add nuw i32 %it, 1
+  br label %st_h
+st_x:
+{_emit_air_pub_epilogue_ir('%group', pfx='akpub')}  ret void
+}}
+"""
+    return AirKernelSpec(kick_name, "air_dyn", 32, k_args), ir
+
+
+def compile_mesh0_aot_collective_metallib(
+    cap: AirCapability | None = None,
+    *,
+    dtype: str = "bf16",
+    monoid_kind: str = "c0_sum",
+    await_mode: str = "reduce",
+    n_peers: int = 1,
+    local_cached: bool = False,
+    sharded_tx: bool = False,
+    chain_pub: bool = False,
+    validate: bool = True,
+) -> tuple[bytes, tuple[str, str]]:
+    """Compile the singular SPEC-09 AOT stage-kick + await kernel for ALL collectives & world sizes (2..32)."""
+    resolved = cap or resolve_air_capability()
+    if resolved is None:
+        raise RuntimeError("No profiled Apple Silicon AirCapability available for current host")
+    is_f32 = str(dtype).strip().lower() in ("f32", "fp32", "float32")
+    mk = str(monoid_kind).strip().lower()
+    if mk not in ("c0_sum", "c0_max", "c0_min", "overwrite"):
+        raise ValueError(f"Unsupported AOT monoid_kind={monoid_kind!r}")
+    if await_mode not in ("reduce", "gather", "copy_rx", "copy_local"):
+        raise ValueError(f"Unsupported AOT await_mode={await_mode!r}")
+    np_int = max(0, int(n_peers))
+    multi_peer = np_int >= 2
+    out_ty = "float" if is_f32 else "bfloat"
+    tag = (
+        f"aot_{await_mode}_{'f32' if is_f32 else 'bf16'}_{mk}"
+        f"_{'mp' if multi_peer else f'p{np_int}'}"
+        f"{'_lc' if local_cached else ''}{'_stx' if sharded_tx else ''}{'_cp' if chain_pub else ''}"
+    )
+    kick_name = f"air_mesh0_aot_stage_kick_{tag}"
+    fold_name = f"air_mesh0_aot_await_{tag}"
+
+    sp_kick, ir_kick = _emit_stage_kick_ir(kick_name, sharded_tx=sharded_tx)
+
     local_in_kind = "buf_r" if local_cached else "buf_rw"
     local_in_param = "i64 addrspace(1)* nocapture noundef readonly %LOCAL_IN" if local_cached else "i64 addrspace(1)* noundef %LOCAL_IN"
-    local_in_load = "  %lw = load i64, i64 addrspace(1)* %lp, align 8" if local_cached else "  %lw = call i64 @air.load.system_coherent.volatile.i64.p1i64(i64 addrspace(1)* noundef align 8 %lp) #9"
+    local_in_load = (
+        "  %lw = load i64, i64 addrspace(1)* %lp, align 8"
+        if local_cached
+        else "  %lw = call i64 @air.load.system_coherent.volatile.i64.p1i64(i64 addrspace(1)* noundef align 8 %lp) #9"
+    )
     out_kind = "buf_rw" if chain_pub else "buf_w"
     out_param = f"{out_ty} addrspace(1)* noundef %OUT" if chain_pub else f"{out_ty} addrspace(1)* nocapture noundef writeonly %OUT"
 
+    # Uniform slot 0..5 ABI (slot 5 is RX_DATA_0 for 1 peer, RX_PEER_VA for 2..31 peers, or dummy for 0 peers).
+    rx_slot_name = "RX_PEER_VA" if multi_peer else "RX_DATA_0"
+    rx_slot_kind = "buf_r" if multi_peer else "buf_rw"
+    rx_slot_param = (
+        "i64 addrspace(1)* nocapture noundef readonly %RX_PEER_VA"
+        if multi_peer
+        else "i64 addrspace(1)* noundef %RX_DATA_0"
+    )
     f_args_list: list[tuple[str, str, str]] = [
         ("buf_rw", "i64", "RX_TRAILERS"),
         (local_in_kind, "i64", "LOCAL_IN"),
         (out_kind, out_ty, "OUT"),
         ("buf_r", "i32", "PAGE_SLOT"),
         ("buf_r", "i32", "CFG"),
+        (rx_slot_kind, "i64", rx_slot_name),
     ]
     f_params: list[str] = [
         "i64 addrspace(1)* noundef %RX_TRAILERS",
@@ -1168,10 +1189,8 @@ st_x:
         out_param,
         "i32 addrspace(1)* nocapture noundef readonly %PAGE_SLOT",
         "i32 addrspace(1)* nocapture noundef readonly %CFG",
+        rx_slot_param,
     ]
-    for p in range(np_int):
-        f_args_list.append(("buf_rw", "i64", f"RX_DATA_{p}"))
-        f_params.append(f"i64 addrspace(1)* noundef %RX_DATA_{p}")
     if chain_pub:
         f_args_list.extend([
             ("buf_rw", "i64", "pub_ring"),
@@ -1185,26 +1204,47 @@ st_x:
         ])
     f_args_list.extend([("tid", "", "tid"), ("group_u1", "", "group")])
     f_params.extend(["i32 noundef %tid", "i32 noundef %group"])
-
-    n_el = 2 if is_f32 else 4
-    lu_ir, lv = _emit_unpack_ir("%lw", "lv", is_f32)
-    peer_fold_blocks: list[str] = []
-    cur_vars = lv
-    for p in range(np_int):
-        ru_ir, rv = _emit_unpack_ir(f"%rw_{p}", f"rv{p}", is_f32)
-        next_vars = tuple(f"%pa{k}" if p == np_int - 1 else f"%acc_{p}_{k}" for k in range(n_el))
-        comb = "\n".join(_emit_comb_ir(cur_vars[k], rv[k], next_vars[k], mk) for k in range(n_el))
-        peer_fold_blocks.append(
-            f"  %rp_{p} = getelementptr inbounds i64, i64 addrspace(1)* %RX_DATA_{p}, i64 %lqw\n"
-            f"  %rw_{p} = call i64 @air.load.system_coherent.volatile.i64.p1i64(i64 addrspace(1)* noundef align 8 %rp_{p}) #9\n"
-            f"{ru_ir}\n{comb}"
-        )
-        cur_vars = next_vars
-    peers_ir = "\n".join(peer_fold_blocks)
-    stores_ir = _emit_pack_store_ir(is_f32, out_ty, coherent_out=chain_pub)
     chain_ir = _emit_air_pub_epilogue_ir("%group", pfx="afpub") if chain_pub else ""
 
-    ir_fold = f"""
+    if await_mode == "reduce":
+        n_el = 2 if is_f32 else 4
+        lu_ir, lv = _emit_unpack_ir("%lw", "lv", is_f32)
+        stores_ir = _emit_pack_store_ir(is_f32, out_ty, coherent_out=chain_pub)
+        if not multi_peer:
+            ru_ir, rv = _emit_unpack_ir("%rw_0", "rv0", is_f32)
+            comb = "\n".join(_emit_comb_ir(lv[k], rv[k], f"%pa{k}", mk) for k in range(n_el))
+            fold_body = (
+                f"  %rp_0 = getelementptr inbounds i64, i64 addrspace(1)* %RX_DATA_0, i64 %lqw\n"
+                f"  %rw_0 = call i64 @air.load.system_coherent.volatile.i64.p1i64(i64 addrspace(1)* noundef align 8 %rp_0) #9\n"
+                f"{ru_ir}\n{comb}\n"
+            )
+        else:
+            ru_ir, rv = _emit_unpack_ir("%rw", "rv", is_f32)
+            phis = "\n".join(f"  %pa{k} = phi float [ {lv[k]}, %fl_b ], [ %cb{k}, %pf_l ]" for k in range(n_el))
+            comb = "\n".join(_emit_comb_ir(f"%pa{k}", rv[k], f"%cb{k}", mk) for k in range(n_el))
+            fold_body = (
+                "  %lqwb = shl nuw i64 %lqw, 3\n"
+                "  br label %pf_h\n"
+                "pf_h:\n"
+                "  %fp = phi i32 [ 0, %fl_b ], [ %fp_n, %pf_l ]\n"
+                f"{phis}\n"
+                "  %fp_ok = icmp ult i32 %fp, %n_peers\n"
+                "  br i1 %fp_ok, label %pf_b, label %pf_x\n"
+                "pf_b:\n"
+                "  %fp64 = zext i32 %fp to i64\n"
+                "  %vap = getelementptr inbounds i64, i64 addrspace(1)* %RX_PEER_VA, i64 %fp64\n"
+                "  %pbase = load i64, i64 addrspace(1)* %vap, align 8\n"
+                "  %rva = add i64 %pbase, %lqwb\n"
+                "  %rap = inttoptr i64 %rva to i64 addrspace(1)*\n"
+                "  %rw = call i64 @air.load.system_coherent.volatile.i64.p1i64(i64 addrspace(1)* noundef align 8 %rap) #9\n"
+                f"{ru_ir}\n{comb}\n"
+                "  br label %pf_l\n"
+                "pf_l:\n"
+                "  %fp_n = add nuw i32 %fp, 1\n"
+                "  br label %pf_h\n"
+                "pf_x:\n"
+            )
+        ir_fold = f"""
 define void @{fold_name}({", ".join(f_params)}) local_unnamed_addr #0 {{
 entry:
   %c0p = getelementptr inbounds i32, i32 addrspace(1)* %CFG, i64 0
@@ -1217,22 +1257,24 @@ entry:
   %n_peers = load i32, i32 addrspace(1)* %c3p, align 4
   %c4p = getelementptr inbounds i32, i32 addrspace(1)* %CFG, i64 4
   %spp = load i32, i32 addrspace(1)* %c4p, align 4
+  %c5p = getelementptr inbounds i32, i32 addrspace(1)* %CFG, i64 5
+  %sh_pg = load i32, i32 addrspace(1)* %c5p, align 4
   %eplo64 = zext i32 %ep_lo to i64
   %ephi64 = zext i32 %ep_hi to i64
   %ephish = shl nuw i64 %ephi64, 32
   %exp_ep = or i64 %eplo64, %ephish
   %is0 = icmp eq i32 %tid, 0
-  br i1 %is0, label %aw_init, label %aw_sync
-aw_init:
-  %g64 = zext i32 %group to i64
-  %psp = getelementptr inbounds i32, i32 addrspace(1)* %PAGE_SLOT, i64 %g64
-  %sl_id = load i32, i32 addrspace(1)* %psp, align 4
-  br label %aw_h
+  br i1 %is0, label %aw_h, label %aw_sync
 aw_h:
-  %ap = phi i32 [ 0, %aw_init ], [ %ap_n, %aw_l ]
+  %ap = phi i32 [ 0, %entry ], [ %ap_n, %aw_l ]
   %ap_ok = icmp ult i32 %ap, %n_peers
   br i1 %ap_ok, label %aw_b, label %aw_sync
 aw_b:
+  %ps_base = mul nuw i32 %ap, %sh_pg
+  %ps_idx = add nuw i32 %ps_base, %group
+  %ps64 = zext i32 %ps_idx to i64
+  %psp = getelementptr inbounds i32, i32 addrspace(1)* %PAGE_SLOT, i64 %ps64
+  %sl_id = load i32, i32 addrspace(1)* %psp, align 4
   %pm = mul nuw i32 %ap, %spp
   %tslot = add nuw i32 %pm, %sl_id
   %ts64 = zext i32 %tslot to i64
@@ -1277,8 +1319,7 @@ fl_b:
   %lp = getelementptr inbounds i64, i64 addrspace(1)* %LOCAL_IN, i64 %lqw
 {local_in_load}
 {lu_ir}
-{peers_ir}
-  %eb = shl nuw i64 %lqw, {1 if is_f32 else 2}
+{fold_body}  %eb = shl nuw i64 %lqw, {1 if is_f32 else 2}
 {stores_ir}
   br label %fl_l
 fl_l:
@@ -1288,138 +1329,102 @@ fl_x:
 {chain_ir}  ret void
 }}
 """
-    sp_fold = AirKernelSpec(fold_name, "air_dyn", 32, tuple(f_args_list))
-    mb = AirModuleBuilder(resolved, module_name=f"mesh0_aot_nhi_{tag}")
-    mb._register(sp_kick, ir_kick)
-    mb._register(sp_fold, ir_fold)
-    return compile_air_metallib(mb.build_ir(), resolved, validate=validate), (kick_name, fold_name)
-
-
-def compile_mesh0_direct_transfer_metallib(
-    cap: AirCapability | None = None,
-    *,
-    dtype: str = "bf16",
-    monoid_kind: str = "c0_sum",
-    local_cached: bool = False,
-    validate: bool = True,
-) -> tuple[bytes, tuple[str, str]]:
-    """Compile fallback `/mesh0` switched DIRECT_RING stage-kick + W[land_idx] await-fold (ibv / relay only)."""
-    resolved = cap or resolve_air_capability()
-    if resolved is None:
-        raise RuntimeError("No profiled Apple Silicon AirCapability available for current host")
-    is_f32 = str(dtype).strip().lower() in ("f32", "fp32", "float32")
-    mk = str(monoid_kind).strip().lower()
-    if mk not in ("c0_sum", "c0_max", "c0_min", "overwrite"):
-        raise ValueError(f"Unsupported /mesh0 direct await-fold monoid_kind={monoid_kind!r}")
-    out_ty = "float" if is_f32 else "bfloat"
-    tag = f"{'f32' if is_f32 else 'bf16'}_{mk}{'_lc' if local_cached else ''}"
-    kick_name = f"air_mesh0_direct_stage_kick_{tag}"
-    fold_name = f"air_mesh0_await_fold_{tag}"
-
-    k_args = (
-        ("buf_r", "i64", "SRC"),
-        ("buf_rw", "i64", "TX"),
-        ("buf_rw", "i64", "pub_ring"),
-        ("buf_rw", "i32", "pub_done"),
-        ("buf_r", "i32", "pub_cfg"),
-        ("tid", "", "tid"),
-        ("group_u1", "", "group"),
-    )
-    ir_kick = f"""
-define void @{kick_name}(i64 addrspace(1)* nocapture noundef readonly %SRC, i64 addrspace(1)* noundef %TX, i64 addrspace(1)* noundef %pub_ring, i32 addrspace(1)* noundef %pub_done, i32 addrspace(1)* nocapture noundef readonly %pub_cfg, i32 noundef %tid, i32 noundef %group) local_unnamed_addr #0 {{
-entry:
-  %tqp = getelementptr inbounds i32, i32 addrspace(1)* %pub_cfg, i64 3
-  %tqw = load i32, i32 addrspace(1)* %tqp, align 4
-  %pg64 = zext i32 %group to i64
-  %pg_qw = shl nuw i64 %pg64, 9
-  %tqw64 = zext i32 %tqw to i64
-  br label %st_h
-st_h:
-  %it = phi i32 [ 0, %entry ], [ %it_n, %st_l ]
-  %it_ok = icmp ult i32 %it, 16
-  br i1 %it_ok, label %st_b, label %st_x
-st_b:
-  %it5 = shl nuw i32 %it, 5
-  %qin = or i32 %it5, %tid
-  %q64 = zext i32 %qin to i64
-  %qidx = add nuw i64 %pg_qw, %q64
-  %qok = icmp ult i64 %qidx, %tqw64
-  br i1 %qok, label %st_cp, label %st_l
-st_cp:
-  %sp = getelementptr inbounds i64, i64 addrspace(1)* %SRC, i64 %qidx
-  %sv = load i64, i64 addrspace(1)* %sp, align 8
-  %dp = getelementptr inbounds i64, i64 addrspace(1)* %TX, i64 %qidx
-  call void @air.store.system_coherent.volatile.i64.p1i64(i64 %sv, i64 addrspace(1)* noundef align 8 %dp) #9
-  br label %st_l
-st_l:
-  %it_n = add nuw i32 %it, 1
-  br label %st_h
-st_x:
-{_emit_air_pub_epilogue_ir('%group', pfx='skpub')}  ret void
-}}
-"""
-    sp_kick = AirKernelSpec(kick_name, "air_dyn", 32, k_args)
-
-    local_in_arg_kind = "buf_r" if local_cached else "buf_rw"
-    local_in_param = "i64 addrspace(1)* nocapture noundef readonly %LOCAL_IN" if local_cached else "i64 addrspace(1)* noundef %LOCAL_IN"
-    local_in_load = "  %lw = load i64, i64 addrspace(1)* %lp, align 8" if local_cached else "  %lw = call i64 @air.load.system_coherent.volatile.i64.p1i64(i64 addrspace(1)* noundef align 8 %lp) #9"
-    f_args = (
-        ("buf_rw", "i64", "TABLE"),
-        ("buf_r", "i64", "EXTENT_VA"),
-        (local_in_arg_kind, "i64", "LOCAL_IN"),
-        ("buf_w", out_ty, "OUT"),
-        ("buf_r", "i32", "LAND_IDXS"),
-        ("buf_r", "i32", "CFG"),
-        ("lane", "", "lane"),
-        ("group_u1", "", "group"),
-    )
-    tg_sym = f"@tg_{fold_name}_rva"
-    n_el = 2 if is_f32 else 4
-    lu_ir, lv = _emit_unpack_ir("%lw", "lv", is_f32)
-    ru_ir, rv = _emit_unpack_ir("%rw", "rv", is_f32)
-    phis_pf = "\n".join(f"  %pa{k} = phi float [ {lv[k]}, %fl_b ], [ %cb{k}, %pf_l ]" for k in range(n_el))
-    comb_ir = "\n".join(_emit_comb_ir(f"%pa{k}", rv[k], f"%cb{k}", mk) for k in range(n_el))
-    stores_ir = _emit_pack_store_ir(is_f32, out_ty, coherent_out=False)
-
-    ir_fold = f"""
-{tg_sym} = internal addrspace(3) global [32 x i64] undef, align 16
-define void @{fold_name}(i64 addrspace(1)* noundef %TABLE, i64 addrspace(1)* nocapture noundef readonly %EXTENT_VA, {local_in_param}, {out_ty} addrspace(1)* nocapture noundef writeonly %OUT, i32 addrspace(1)* nocapture noundef readonly %LAND_IDXS, i32 addrspace(1)* nocapture noundef readonly %CFG, i32 noundef %lane, i32 noundef %group) local_unnamed_addr #0 {{
+    elif await_mode == "gather":
+        # Zero-ALU gather for allgather & all_to_all: grid = (world_size * shard_pages, 1, 1).
+        # Handles arbitrary even byte shard sizes via i16 coherent copy (and fast i64 when 8B-aligned).
+        rx_load_64 = (
+            "  %rp64 = getelementptr inbounds i64, i64 addrspace(1)* %RX_DATA_0, i64 %src_qw\n"
+            "  %rv64 = call i64 @air.load.system_coherent.volatile.i64.p1i64(i64 addrspace(1)* noundef align 8 %rp64) #9"
+            if not multi_peer
+            else (
+                "  %p64_a = zext i32 %p_idx to i64\n"
+                "  %vap_a = getelementptr inbounds i64, i64 addrspace(1)* %RX_PEER_VA, i64 %p64_a\n"
+                "  %pbase_a = load i64, i64 addrspace(1)* %vap_a, align 8\n"
+                "  %sqwb = shl nuw i64 %src_qw, 3\n"
+                "  %rva_a = add i64 %pbase_a, %sqwb\n"
+                "  %rp64 = inttoptr i64 %rva_a to i64 addrspace(1)*\n"
+                "  %rv64 = call i64 @air.load.system_coherent.volatile.i64.p1i64(i64 addrspace(1)* noundef align 8 %rp64) #9"
+            )
+        )
+        rx_load_16 = (
+            "  %rx16_b = bitcast i64 addrspace(1)* %RX_DATA_0 to i16 addrspace(1)*\n"
+            "  %rp16 = getelementptr inbounds i16, i16 addrspace(1)* %rx16_b, i64 %src_h\n"
+            "  %rv16 = call i16 @air.load.system_coherent.volatile.i16.p1i16(i16 addrspace(1)* noundef align 2 %rp16) #9"
+            if not multi_peer
+            else (
+                "  %p64_b = zext i32 %p_idx to i64\n"
+                "  %vap_b = getelementptr inbounds i64, i64 addrspace(1)* %RX_PEER_VA, i64 %p64_b\n"
+                "  %pbase_b = load i64, i64 addrspace(1)* %vap_b, align 8\n"
+                "  %shb = shl nuw i64 %src_h, 1\n"
+                "  %rva_b = add i64 %pbase_b, %shb\n"
+                "  %rp16 = inttoptr i64 %rva_b to i16 addrspace(1)*\n"
+                "  %rv16 = call i16 @air.load.system_coherent.volatile.i16.p1i16(i16 addrspace(1)* noundef align 2 %rp16) #9"
+            )
+        )
+        loc_load_64 = (
+            "  %lv64 = load i64, i64 addrspace(1)* %lp64, align 8"
+            if local_cached
+            else "  %lv64 = call i64 @air.load.system_coherent.volatile.i64.p1i64(i64 addrspace(1)* noundef align 8 %lp64) #9"
+        )
+        loc_load_16 = (
+            "  %lv16 = load i16, i16 addrspace(1)* %lp16, align 2"
+            if local_cached
+            else "  %lv16 = call i16 @air.load.system_coherent.volatile.i16.p1i16(i16 addrspace(1)* noundef align 2 %lp16) #9"
+        )
+        st64_op = (
+            "  call void @air.store.system_coherent.volatile.i64.p1i64(i64 %val64, i64 addrspace(1)* noundef align 8 %dp64) #9"
+            if chain_pub else "  store i64 %val64, i64 addrspace(1)* %dp64, align 8"
+        )
+        st16_op = (
+            "  call void @air.store.system_coherent.volatile.i16.p1i16(i16 %val16, i16 addrspace(1)* noundef align 2 %dp16) #9"
+            if chain_pub else "  store i16 %val16, i16 addrspace(1)* %dp16, align 2"
+        )
+        ir_fold = f"""
+define void @{fold_name}({", ".join(f_params)}) local_unnamed_addr #0 {{
 entry:
   %c0p = getelementptr inbounds i32, i32 addrspace(1)* %CFG, i64 0
-  %exp_ep = load i32, i32 addrspace(1)* %c0p, align 4
+  %ep_lo = load i32, i32 addrspace(1)* %c0p, align 4
   %c1p = getelementptr inbounds i32, i32 addrspace(1)* %CFG, i64 1
-  %tot_el = load i32, i32 addrspace(1)* %c1p, align 4
-  %c2p = getelementptr inbounds i32, i32 addrspace(1)* %CFG, i64 2
-  %n_peers = load i32, i32 addrspace(1)* %c2p, align 4
-  %c3p = getelementptr inbounds i32, i32 addrspace(1)* %CFG, i64 3
-  %ppf = load i32, i32 addrspace(1)* %c3p, align 4
-  %is0 = icmp eq i32 %lane, 0
-  br i1 %is0, label %aw_h, label %aw_sync
-aw_h:
-  %ap = phi i32 [ 0, %entry ], [ %ap_n, %aw_l ]
-  %ap_ok = icmp ult i32 %ap, %n_peers
-  br i1 %ap_ok, label %aw_b, label %aw_sync
-aw_b:
-  %pm = mul nuw i32 %ap, %ppf
-  %lo = add nuw i32 %pm, %group
-  %lo64 = zext i32 %lo to i64
-  %lip = getelementptr inbounds i32, i32 addrspace(1)* %LAND_IDXS, i64 %lo64
-  %lidx = load i32, i32 addrspace(1)* %lip, align 4
-  %li64 = zext i32 %lidx to i64
-  %tp = getelementptr inbounds i64, i64 addrspace(1)* %TABLE, i64 %li64
+  %ep_hi = load i32, i32 addrspace(1)* %c1p, align 4
+  %c4p = getelementptr inbounds i32, i32 addrspace(1)* %CFG, i64 4
+  %spp = load i32, i32 addrspace(1)* %c4p, align 4
+  %c5p = getelementptr inbounds i32, i32 addrspace(1)* %CFG, i64 5
+  %sh_pg = load i32, i32 addrspace(1)* %c5p, align 4
+  %c6p = getelementptr inbounds i32, i32 addrspace(1)* %CFG, i64 6
+  %sh_b = load i32, i32 addrspace(1)* %c6p, align 4
+  %c7p = getelementptr inbounds i32, i32 addrspace(1)* %CFG, i64 7
+  %self_r = load i32, i32 addrspace(1)* %c7p, align 4
+  %eplo64 = zext i32 %ep_lo to i64
+  %ephi64 = zext i32 %ep_hi to i64
+  %ephish = shl nuw i64 %ephi64, 32
+  %exp_ep = or i64 %eplo64, %ephish
+  %src_r = udiv i32 %group, %sh_pg
+  %pg_in = urem i32 %group, %sh_pg
+  %is_self = icmp eq i32 %src_r, %self_r
+  %gt_self = icmp ugt i32 %src_r, %self_r
+  %sub1 = zext i1 %gt_self to i32
+  %p_idx = sub i32 %src_r, %sub1
+  %is0 = icmp eq i32 %tid, 0
+  %need_aw = xor i1 %is_self, true
+  %do_aw = and i1 %is0, %need_aw
+  br i1 %do_aw, label %aw_init, label %aw_sync
+aw_init:
+  %ps_base = mul nuw i32 %p_idx, %sh_pg
+  %ps_idx = add nuw i32 %ps_base, %pg_in
+  %pgi64 = zext i32 %ps_idx to i64
+  %psp = getelementptr inbounds i32, i32 addrspace(1)* %PAGE_SLOT, i64 %pgi64
+  %sl_id = load i32, i32 addrspace(1)* %psp, align 4
+  %pm = mul nuw i32 %p_idx, %spp
+  %tslot = add nuw i32 %pm, %sl_id
+  %ts64 = zext i32 %tslot to i64
+  %tq64 = shl nuw i64 %ts64, 3
+  %tp = getelementptr inbounds i64, i64 addrspace(1)* %RX_TRAILERS, i64 %tq64
   br label %spin_h
 spin_h:
-  %sp = phi i32 [ 0, %aw_b ], [ %sp_n, %spin_st ]
-  %wv = call i64 @air.load.system_coherent.volatile.i64.p1i64(i64 addrspace(1)* noundef align 8 %tp) #9
-  %wlo = trunc i64 %wv to i32
-  %wsh = lshr i64 %wv, 48
-  %wep = trunc i64 %wsh to i32
-  %nz = icmp ne i32 %wlo, 0
-  %nf = icmp ne i32 %wlo, -1
-  %lok = and i1 %nz, %nf
-  %eok = icmp eq i32 %wep, %exp_ep
-  %hit = and i1 %lok, %eok
-  br i1 %hit, label %spin_hit, label %spin_c
+  %sp = phi i32 [ 0, %aw_init ], [ %sp_n, %spin_st ]
+  %tv = call i64 @air.load.system_coherent.volatile.i64.p1i64(i64 addrspace(1)* noundef align 8 %tp) #9
+  %hit = icmp eq i64 %tv, %exp_ep
+  br i1 %hit, label %aw_sync, label %spin_c
 spin_c:
   %spm = and i32 %sp, 3
   %spf = icmp eq i32 %spm, 0
@@ -1430,83 +1435,246 @@ spin_fn:
 spin_st:
   %sp_n = add nuw i32 %sp, 1
   %sp_more = icmp ult i32 %sp_n, 33554432
-  br i1 %sp_more, label %spin_h, label %spin_hit
-spin_hit:
-  %pp = sub i32 %wlo, 1
-  %rext = lshr i32 %pp, 18
-  %rext64 = zext i32 %rext to i64
-  %rvap = getelementptr inbounds i64, i64 addrspace(1)* %EXTENT_VA, i64 %rext64
-  %rbase = load i64, i64 addrspace(1)* %rvap, align 8
-  %rpe = and i32 %pp, 262143
-  %rpe64 = zext i32 %rpe to i64
-  %rpb = shl nuw i64 %rpe64, 12
-  %rpva = add i64 %rbase, %rpb
-  %ap64 = zext i32 %ap to i64
-  %tgp = getelementptr inbounds [32 x i64], [32 x i64] addrspace(3)* {tg_sym}, i64 0, i64 %ap64
-  store i64 %rpva, i64 addrspace(3)* %tgp, align 8
-  br label %aw_l
-aw_l:
-  %ap_n = add nuw i32 %ap, 1
-  br label %aw_h
+  br i1 %sp_more, label %spin_h, label %aw_sync
 aw_sync:
   call void @air.wg.barrier(i32 2, i32 1) #15
   call void @air.atomic.fence(i32 1, i32 5, i32 3) #9
-  %fpg64 = zext i32 %group to i64
-  %fpg_qw = shl nuw i64 %fpg64, 9
-  %tel64 = zext i32 %tot_el to i64
-  br label %fl_h
-fl_h:
-  %it = phi i32 [ 0, %aw_sync ], [ %it_n, %fl_l ]
-  %it_ok = icmp ult i32 %it, 16
-  br i1 %it_ok, label %fl_b, label %fl_x
-fl_b:
-  %fi5 = shl nuw i32 %it, 5
-  %fqin = or i32 %fi5, %lane
-  %fq64 = zext i32 %fqin to i64
-  %lqw = add nuw i64 %fpg_qw, %fq64
-  %lp = getelementptr inbounds i64, i64 addrspace(1)* %LOCAL_IN, i64 %lqw
-{local_in_load}
-{lu_ir}
-  br label %pf_h
-pf_h:
-  %fp = phi i32 [ 0, %fl_b ], [ %fp_n, %pf_l ]
-{phis_pf}
-  %fp_ok = icmp ult i32 %fp, %n_peers
-  br i1 %fp_ok, label %pf_b, label %pf_x
-pf_b:
-  %fp64 = zext i32 %fp to i64
-  %ftgp = getelementptr inbounds [32 x i64], [32 x i64] addrspace(3)* {tg_sym}, i64 0, i64 %fp64
-  %rpva_l = load i64, i64 addrspace(3)* %ftgp, align 8
-  %rqwb = shl nuw i64 %fq64, 3
-  %rva = add i64 %rpva_l, %rqwb
-  %rap = inttoptr i64 %rva to i64 addrspace(1)*
-  %rw = call i64 @air.load.system_coherent.volatile.i64.p1i64(i64 addrspace(1)* noundef align 8 %rap) #9
-{ru_ir}
-{comb_ir}
-  br label %pf_l
-pf_l:
-  %fp_n = add nuw i32 %fp, 1
-  br label %pf_h
-pf_x:
-  %eb = shl nuw i64 %lqw, {1 if is_f32 else 2}
-{stores_ir}
-  br label %fl_l
-fl_l:
-  %it_n = add nuw i32 %it, 1
-  br label %fl_h
-fl_x:
-  ret void
+  %sh_m8 = and i32 %sh_b, 7
+  %use_64 = icmp eq i32 %sh_m8, 0
+  %sr64 = zext i32 %src_r to i64
+  %pgi64_c = zext i32 %pg_in to i64
+  br i1 %use_64, label %cp64_init, label %cp16_init
+cp64_init:
+  %sh_qw = lshr i32 %sh_b, 3
+  %sh_qw64 = zext i32 %sh_qw to i64
+  %dst_sh_qw = mul nuw i64 %sr64, %sh_qw64
+  %pg_qw = shl nuw i64 %pgi64_c, 9
+  %out64 = bitcast {out_ty} addrspace(1)* %OUT to i64 addrspace(1)*
+  br label %cp64_h
+cp64_h:
+  %it6 = phi i32 [ 0, %cp64_init ], [ %it6_n, %cp64_l ]
+  %ok6 = icmp ult i32 %it6, 16
+  br i1 %ok6, label %cp64_b, label %done_all
+cp64_b:
+  %it6s = shl nuw i32 %it6, 5
+  %q6 = or i32 %it6s, %tid
+  %q6_64 = zext i32 %q6 to i64
+  %src_qw = add nuw i64 %pg_qw, %q6_64
+  %in_sh6 = icmp ult i64 %src_qw, %sh_qw64
+  br i1 %in_sh6, label %cp64_go, label %cp64_l
+cp64_go:
+  br i1 %is_self, label %cp64_loc, label %cp64_rx
+cp64_loc:
+  %lp64 = getelementptr inbounds i64, i64 addrspace(1)* %LOCAL_IN, i64 %src_qw
+{loc_load_64}
+  br label %cp64_st
+cp64_rx:
+{rx_load_64}
+  br label %cp64_st
+cp64_st:
+  %val64 = phi i64 [ %lv64, %cp64_loc ], [ %rv64, %cp64_rx ]
+  %dqw = add nuw i64 %dst_sh_qw, %src_qw
+  %dp64 = getelementptr inbounds i64, i64 addrspace(1)* %out64, i64 %dqw
+{st64_op}
+  br label %cp64_l
+cp64_l:
+  %it6_n = add nuw i32 %it6, 1
+  br label %cp64_h
+cp16_init:
+  %sh_h = lshr i32 %sh_b, 1
+  %sh_h64 = zext i32 %sh_h to i64
+  %dst_sh_h = mul nuw i64 %sr64, %sh_h64
+  %pg_h = shl nuw i64 %pgi64_c, 11
+  %out16 = bitcast {out_ty} addrspace(1)* %OUT to i16 addrspace(1)*
+  %loc16 = bitcast i64 addrspace(1)* %LOCAL_IN to i16 addrspace(1)*
+  br label %cp16_h
+cp16_h:
+  %it2 = phi i32 [ 0, %cp16_init ], [ %it2_n, %cp16_l ]
+  %ok2 = icmp ult i32 %it2, 64
+  br i1 %ok2, label %cp16_b, label %done_all
+cp16_b:
+  %it2s = shl nuw i32 %it2, 5
+  %q2 = or i32 %it2s, %tid
+  %q2_64 = zext i32 %q2 to i64
+  %src_h = add nuw i64 %pg_h, %q2_64
+  %in_sh2 = icmp ult i64 %src_h, %sh_h64
+  br i1 %in_sh2, label %cp16_go, label %cp16_l
+cp16_go:
+  br i1 %is_self, label %cp16_loc, label %cp16_rx
+cp16_loc:
+  %lp16 = getelementptr inbounds i16, i16 addrspace(1)* %loc16, i64 %src_h
+{loc_load_16}
+  br label %cp16_st
+cp16_rx:
+{rx_load_16}
+  br label %cp16_st
+cp16_st:
+  %val16 = phi i16 [ %lv16, %cp16_loc ], [ %rv16, %cp16_rx ]
+  %dh = add nuw i64 %dst_sh_h, %src_h
+  %dp16 = getelementptr inbounds i16, i16 addrspace(1)* %out16, i64 %dh
+{st16_op}
+  br label %cp16_l
+cp16_l:
+  %it2_n = add nuw i32 %it2, 1
+  br label %cp16_h
+done_all:
+{chain_ir}  ret void
 }}
 """
-    sp_fold = AirKernelSpec(fold_name, "air_dyn", 32, f_args)
-    mb = AirModuleBuilder(resolved, module_name=f"mesh0_direct_xfer_{tag}")
+    else:
+        # copy_rx (broadcast receiver / p2p receiver) or copy_local (broadcast root / p2p sender)
+        is_rx = await_mode == "copy_rx"
+        aw_section = (
+            """  %is0 = icmp eq i32 %tid, 0
+  br i1 %is0, label %aw_init, label %aw_sync
+aw_init:
+  %g64 = zext i32 %group to i64
+  %psp = getelementptr inbounds i32, i32 addrspace(1)* %PAGE_SLOT, i64 %g64
+  %sl_id = load i32, i32 addrspace(1)* %psp, align 4
+  %ts64 = zext i32 %sl_id to i64
+  %tq64 = shl nuw i64 %ts64, 3
+  %tp = getelementptr inbounds i64, i64 addrspace(1)* %RX_TRAILERS, i64 %tq64
+  br label %spin_h
+spin_h:
+  %sp = phi i32 [ 0, %aw_init ], [ %sp_n, %spin_st ]
+  %tv = call i64 @air.load.system_coherent.volatile.i64.p1i64(i64 addrspace(1)* noundef align 8 %tp) #9
+  %hit = icmp eq i64 %tv, %exp_ep
+  br i1 %hit, label %aw_sync, label %spin_c
+spin_c:
+  %spm = and i32 %sp, 3
+  %spf = icmp eq i32 %spm, 0
+  br i1 %spf, label %spin_fn, label %spin_st
+spin_fn:
+  call void @air.atomic.fence(i32 1, i32 5, i32 3) #9
+  br label %spin_st
+spin_st:
+  %sp_n = add nuw i32 %sp, 1
+  %sp_more = icmp ult i32 %sp_n, 33554432
+  br i1 %sp_more, label %spin_h, label %aw_sync
+aw_sync:
+  call void @air.wg.barrier(i32 2, i32 1) #15
+  call void @air.atomic.fence(i32 1, i32 5, i32 3) #9"""
+            if is_rx
+            else "  br label %aw_sync\naw_sync:"
+        )
+        src_ptr_ir = (
+            "  %sp64 = getelementptr inbounds i64, i64 addrspace(1)* %RX_DATA_0, i64 %lqw\n"
+            "  %sv64 = call i64 @air.load.system_coherent.volatile.i64.p1i64(i64 addrspace(1)* noundef align 8 %sp64) #9"
+            if is_rx
+            else (
+                "  %sp64 = getelementptr inbounds i64, i64 addrspace(1)* %LOCAL_IN, i64 %lqw\n"
+                + (
+                    "  %sv64 = load i64, i64 addrspace(1)* %sp64, align 8"
+                    if local_cached
+                    else "  %sv64 = call i64 @air.load.system_coherent.volatile.i64.p1i64(i64 addrspace(1)* noundef align 8 %sp64) #9"
+                )
+            )
+        )
+        src_ptr16_ir = (
+            "  %s16b = bitcast i64 addrspace(1)* %RX_DATA_0 to i16 addrspace(1)*\n"
+            "  %sp16 = getelementptr inbounds i16, i16 addrspace(1)* %s16b, i64 %lh\n"
+            "  %sv16 = call i16 @air.load.system_coherent.volatile.i16.p1i16(i16 addrspace(1)* noundef align 2 %sp16) #9"
+            if is_rx
+            else (
+                "  %s16b = bitcast i64 addrspace(1)* %LOCAL_IN to i16 addrspace(1)*\n"
+                "  %sp16 = getelementptr inbounds i16, i16 addrspace(1)* %s16b, i64 %lh\n"
+                + (
+                    "  %sv16 = load i16, i16 addrspace(1)* %sp16, align 2"
+                    if local_cached
+                    else "  %sv16 = call i16 @air.load.system_coherent.volatile.i16.p1i16(i16 addrspace(1)* noundef align 2 %sp16) #9"
+                )
+            )
+        )
+        st64_op = (
+            "  call void @air.store.system_coherent.volatile.i64.p1i64(i64 %sv64, i64 addrspace(1)* noundef align 8 %dp64) #9"
+            if chain_pub else "  store i64 %sv64, i64 addrspace(1)* %dp64, align 8"
+        )
+        st16_op = (
+            "  call void @air.store.system_coherent.volatile.i16.p1i16(i16 %sv16, i16 addrspace(1)* noundef align 2 %dp16) #9"
+            if chain_pub else "  store i16 %sv16, i16 addrspace(1)* %dp16, align 2"
+        )
+        ir_fold = f"""
+define void @{fold_name}({", ".join(f_params)}) local_unnamed_addr #0 {{
+entry:
+  %c0p = getelementptr inbounds i32, i32 addrspace(1)* %CFG, i64 0
+  %ep_lo = load i32, i32 addrspace(1)* %c0p, align 4
+  %c1p = getelementptr inbounds i32, i32 addrspace(1)* %CFG, i64 1
+  %ep_hi = load i32, i32 addrspace(1)* %c1p, align 4
+  %c6p = getelementptr inbounds i32, i32 addrspace(1)* %CFG, i64 6
+  %tot_b = load i32, i32 addrspace(1)* %c6p, align 4
+  %eplo64 = zext i32 %ep_lo to i64
+  %ephi64 = zext i32 %ep_hi to i64
+  %ephish = shl nuw i64 %ephi64, 32
+  %exp_ep = or i64 %eplo64, %ephish
+{aw_section}
+  %bm8 = and i32 %tot_b, 7
+  %use_64 = icmp eq i32 %bm8, 0
+  %fpg64 = zext i32 %group to i64
+  br i1 %use_64, label %cp64_init, label %cp16_init
+cp64_init:
+  %tot_qw = lshr i32 %tot_b, 3
+  %tot_qw64 = zext i32 %tot_qw to i64
+  %pg_qw = shl nuw i64 %fpg64, 9
+  %out64 = bitcast {out_ty} addrspace(1)* %OUT to i64 addrspace(1)*
+  br label %cp64_h
+cp64_h:
+  %it6 = phi i32 [ 0, %cp64_init ], [ %it6_n, %cp64_l ]
+  %ok6 = icmp ult i32 %it6, 16
+  br i1 %ok6, label %cp64_b, label %done_all
+cp64_b:
+  %it6s = shl nuw i32 %it6, 5
+  %q6 = or i32 %it6s, %tid
+  %q6_64 = zext i32 %q6 to i64
+  %lqw = add nuw i64 %pg_qw, %q6_64
+  %in6 = icmp ult i64 %lqw, %tot_qw64
+  br i1 %in6, label %cp64_go, label %cp64_l
+cp64_go:
+{src_ptr_ir}
+  %dp64 = getelementptr inbounds i64, i64 addrspace(1)* %out64, i64 %lqw
+{st64_op}
+  br label %cp64_l
+cp64_l:
+  %it6_n = add nuw i32 %it6, 1
+  br label %cp64_h
+cp16_init:
+  %tot_h = lshr i32 %tot_b, 1
+  %tot_h64 = zext i32 %tot_h to i64
+  %pg_h = shl nuw i64 %fpg64, 11
+  %out16 = bitcast {out_ty} addrspace(1)* %OUT to i16 addrspace(1)*
+  br label %cp16_h
+cp16_h:
+  %it2 = phi i32 [ 0, %cp16_init ], [ %it2_n, %cp16_l ]
+  %ok2 = icmp ult i32 %it2, 64
+  br i1 %ok2, label %cp16_b, label %done_all
+cp16_b:
+  %it2s = shl nuw i32 %it2, 5
+  %q2 = or i32 %it2s, %tid
+  %q2_64 = zext i32 %q2 to i64
+  %lh = add nuw i64 %pg_h, %q2_64
+  %in2 = icmp ult i64 %lh, %tot_h64
+  br i1 %in2, label %cp16_go, label %cp16_l
+cp16_go:
+{src_ptr16_ir}
+  %dp16 = getelementptr inbounds i16, i16 addrspace(1)* %out16, i64 %lh
+{st16_op}
+  br label %cp16_l
+cp16_l:
+  %it2_n = add nuw i32 %it2, 1
+  br label %cp16_h
+done_all:
+{chain_ir}  ret void
+}}
+"""
+
+    sp_fold = AirKernelSpec(fold_name, "air_dyn", 32, tuple(f_args_list))
+    mb = AirModuleBuilder(resolved, module_name=f"mesh0_aot_{tag}")
     mb._register(sp_kick, ir_kick)
     mb._register(sp_fold, ir_fold)
     return compile_air_metallib(mb.build_ir(), resolved, validate=validate), (kick_name, fold_name)
 
 
 def build_transfer_bindings(
-    session: Mesh0DirectRingSession,
+    session: Mesh0AotSession,
     crossing: DirectRingCrossing,
     *,
     in_buf: Any,
@@ -1516,57 +1684,57 @@ def build_transfer_bindings(
     local_cached: bool,
     chain_pub: bool,
 ) -> tuple[tuple[tuple[tuple[int, Any, int], ...], ...], tuple[tuple[tuple[int, Any, int], ...], ...]]:
-    """Build per-generation `(kick_gen, fold_gen)` buffer-binding tables for a compiled crossing."""
-    kick_gen = tuple(
-        (
+    """Build per-generation `(kick_gen, fold_gen)` buffer-binding tables for the singular AOT primitive."""
+    kick_list: list[tuple[tuple[int, Any, int], ...]] = []
+    fold_list: list[tuple[tuple[int, Any, int], ...]] = []
+    # Local shard offset inside in_buf / tx_buf for sharded collectives (reducescatter / all_to_all).
+    is_sharded_in = crossing.collective_kind in ("reducescatter", "all_to_all")
+    local_in_byte_off = (session.rank * crossing.shard_bytes) if is_sharded_in else 0
+    local_tx_byte_off = (session.rank * crossing.pages_per_frame * _MESH_PAGE_BYTES) if is_sharded_in else 0
+    use_in_direct = local_cached and ((in_off + local_in_byte_off) % 8 == 0)
+
+    for g in range(session.gen_slots):
+        kb: list[tuple[int, Any, int]] = [
             (0, in_buf, in_off),
             (1, crossing.tx_bufs[g], 0),
             (2, session.gpu_ring_buf, session.gpu_ring_bias),
             (3, crossing.pub_done_bufs[g], 0),
             (4, crossing.pub_cfg_bufs[g], 0),
-        )
-        for g in range(session.gen_slots)
-    )
-    if crossing.is_aot_nhi:
-        fold_list: list[tuple[tuple[int, Any, int], ...]] = []
-        for g in range(session.gen_slots):
-            fb: list[tuple[int, Any, int]] = [
-                (0, crossing.rx_trailer_bufs[g], 0),
-                (1, in_buf, in_off) if local_cached else (1, crossing.tx_bufs[g], 0),
-                (2, out_buf, out_off),
-                (3, crossing.page_slot_buf, 0),
-                (4, crossing.await_cfg_bufs[g], 0),
-            ]
-            for p_i in range(crossing.n_peers):
-                fb.append((5 + p_i, crossing.rx_bufs[g][p_i], 0))
-            if chain_pub:
-                pb = 5 + crossing.n_peers
-                fb.extend((
-                    (pb, session.gpu_ring_buf, session.gpu_ring_bias),
-                    (pb + 1, crossing.pub_done_bufs[g], 0),
-                    (pb + 2, crossing.pub_cfg_bufs[g], 0),
-                ))
-            fold_list.append(tuple(fb))
-        return kick_gen, tuple(fold_list)
-    fold_gen = tuple(
-        (
-            (0, session.table_buf, session.table_bias),
-            (1, session.extent_va_buf, 0),
-            (2, in_buf, in_off) if local_cached else (2, crossing.tx_bufs[g], 0),
-            (3, out_buf, out_off),
-            (4, crossing.land_idx_bufs[g], 0),
-            (5, crossing.await_cfg_bufs[g], 0),
-        )
-        for g in range(session.gen_slots)
-    )
-    return kick_gen, fold_gen
+        ]
+        if crossing.sharded_tx:
+            kb.append((5, crossing.await_cfg_bufs[g], 0))
+        kick_list.append(tuple(kb))
+
+        if crossing.n_peers >= 2:
+            rx_slot = (5, crossing.rx_peer_va_bufs[g], 0)
+        elif crossing.n_peers == 1:
+            rx_slot = (5, crossing.rx_bufs[g][0], 0)
+        else:
+            rx_slot = (5, crossing.tx_bufs[g], 0)
+
+        fb: list[tuple[int, Any, int]] = [
+            (0, crossing.rx_trailer_bufs[g], 0),
+            (1, in_buf, in_off + local_in_byte_off) if use_in_direct else (1, crossing.tx_bufs[g], local_tx_byte_off),
+            (2, out_buf, out_off),
+            (3, crossing.page_slot_buf, 0),
+            (4, crossing.await_cfg_bufs[g], 0),
+            rx_slot,
+        ]
+        if chain_pub:
+            fb.extend((
+                (6, session.gpu_ring_buf, session.gpu_ring_bias),
+                (7, crossing.pub_done_bufs[g], 0),
+                (8, crossing.pub_cfg_bufs[g], 0),
+            ))
+        fold_list.append(tuple(fb))
+    return tuple(kick_list), tuple(fold_list)
 
 
 __all__ = [
     "DirectRingCrossing",
     "LiveMeshDmaCaps",
+    "Mesh0AotSession",
     "Mesh0DirectRingSession",
     "build_transfer_bindings",
-    "compile_mesh0_aot_nhi_metallib",
-    "compile_mesh0_direct_transfer_metallib",
+    "compile_mesh0_aot_collective_metallib",
 ]

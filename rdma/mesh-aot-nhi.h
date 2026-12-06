@@ -9,15 +9,21 @@
 extern "C" {
 #endif
 
-/* design/SPEC-09-aot-static-nhi.md: AOT Static-Schedule Direct-NHI Transport.
+/* design/SPEC-09-aot-static-nhi.md: Singular AOT Static-Schedule Edge-DMA Transport.
+   Covers ALL compiled collectives (allreduce, reducescatter, allgather, broadcast, alltoall, p2p),
+   ALL world sizes (2..32), ALL topologies (1-hop + multi-hop relay), and ALL transports (direct-nhi + ibv).
    Zero DESC packets, zero dynamic RX page allocation, zero W[land_idx], zero CPU RX hop. */
 
 #define MESH_AOT_BASE_HOP      16u
+#define MESH_AOT_IBV_SLOT      7u
 #define MESH_AOT_MAX_TX_OPS    1024u
 #define MESH_AOT_MAX_RX_OPS    1024u
 #define MESH_AOT_KICK_SLOTS    1024u
+#define MESH_AOT_RELAY_SLOTS   256u
 #define MESH_AOT_TRAILER_BYTES 64u
 #define MESH_AOT_RX_WINDOW     3072u
+#define MESH_AOT_IBV_RX_WINDOW 2048u
+#define MESH_AOT_NO_RELAY      0xFFFFu
 
 #define MESH_AOT_CMD_NONE      0u
 #define MESH_AOT_CMD_ARM       1u
@@ -26,16 +32,19 @@ extern "C" {
 
 struct mesh_aot_tx_op {
   uint32_t src_page;
-  uint32_t n_pages;
+  uint16_t n_pages;
+  uint16_t tail_off;
   uint32_t tail_page;
-  uint32_t tail_off;
+  uint32_t flags;
 };
 
 struct mesh_aot_rx_op {
   uint32_t dst_page;
-  uint32_t n_pages;
+  uint16_t n_pages;
+  uint16_t tail_off;
   uint32_t tail_page;
-  uint32_t tail_off;
+  uint16_t relay_port;   /* MESH_AOT_NO_RELAY for local terminal landing; 0..7 for zero-copy multi-hop forward */
+  uint16_t relay_tx_op;  /* tx_op index to kick on sw->aot[relay_port] when this RX op lands */
 };
 
 #if defined(__cplusplus)
@@ -60,6 +69,9 @@ struct mesh_aot_port {
   uint32_t pad0;
   _Alignas(64) _Atomic uint64_t kick_cons;
   _Alignas(64) _Atomic uint64_t kick_slots[MESH_AOT_KICK_SLOTS];
+  _Alignas(64) _Atomic uint64_t relay_cons;
+  _Alignas(64) _Atomic uint64_t relay_prod;
+  _Alignas(64) _Atomic uint64_t relay_slots[MESH_AOT_RELAY_SLOTS];
   struct mesh_aot_tx_op tx_ops[MESH_AOT_MAX_TX_OPS];
   struct mesh_aot_rx_op rx_ops[MESH_AOT_MAX_RX_OPS];
 };

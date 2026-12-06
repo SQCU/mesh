@@ -368,88 +368,6 @@ static uint32_t switch_sends(struct link *l,uint32_t served,const uint64_t *line
   uint64_t now_at=0;
   uint32_t tx_dirty=0u;
   uint32_t posted_any=0u;
-  /* Zero-allocation, zero-routing, single-consumer per-port GPU-direct bulk8 + direct-inline fast path. */
-  {
-    const uint32_t cm0=served&0x55u,cm1=served&0xAAu;
-    if(cm0){
-      const uint32_t j0=(uint32_t)__builtin_ctz(cm0);
-      const uint32_t j1=cm1?(uint32_t)__builtin_ctz(cm1):UINT32_MAX;
-      struct mesh_switch_lane *x0=sw->lane+switch_lane(l->index,j0);
-      struct mesh_switch_lane *x1=cm1?(sw->lane+switch_lane(l->index,j1)):NULL;
-      const uint32_t pages=mesh_flat_pages(M);
-      for(uint32_t r=0;r<MESH_GPU_RINGS;r++){
-        struct mesh_direct_ring *dr=&sw->direct_rings[l->index][r];
-        const uint64_t ow=atomic_load_explicit(&dr->owner,memory_order_acquire);
-        if(!ow || ow==UINT64_MAX)continue;
-        for(;;){
-          const uint64_t h=atomic_load_explicit(&dr->cons,memory_order_relaxed);
-          const uint32_t sl=(uint32_t)(h&(MESH_DIRECT_SLOTS-1u));
-          const uint64_t tok=atomic_load_explicit(&dr->slots[sl],memory_order_acquire);
-          if(!tok)break;
-          uint32_t cur=(uint32_t)tok;
-          const uint16_t wire_epoch=(uint16_t)(tok>>32);
-          uint32_t posted_all=1u;
-          while(cur){
-            const uint32_t dp=cur-1u;
-            if(dp>=pages)break;
-            struct mesh_wire_desc *d=mesh_desc_at(M,dp);
-            if(mesh_tail_at(M,dp)->count==MESH_TAIL_DIRECT_INLINE){
-              const uint32_t nt=d->count<MESH_DIRECT_INLINE_MAX?d->count:MESH_DIRECT_INLINE_MAX;
-              if(!nt){cur=atomic_load_explicit(&d->next,memory_order_relaxed);continue;}
-              const uint64_t out0=atomic_load_explicit(&x0->posted,memory_order_relaxed)-atomic_load_explicit(&x0->completed,memory_order_relaxed);
-              if(out0+nt>l->lane[j0].depth || !l->drv->tx_room(l,j0,nt)){
-                atomic_store_explicit(&dr->slots[sl],((uint64_t)wire_epoch<<32)|(uint64_t)cur,memory_order_release);
-                posted_all=0u;
-                break;
-              }
-              if(!now_at)now_at=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-              uint32_t total_ents=0u;
-              const int rc=l->drv->post_direct_inline(l,j0,dp,nt,wire_epoch,now_at,&total_ents,&tx_dirty);
-              if(rc==0){
-                atomic_store_explicit(&dr->slots[sl],((uint64_t)wire_epoch<<32)|(uint64_t)cur,memory_order_release);
-                posted_all=0u;
-                break;
-              }
-              if(rc<0)goto out;
-              MESH_SWITCH_COUNT(sw,l->index,groups,1);
-              MESH_SWITCH_COUNT(sw,l->index,forwards,total_ents);
-              posted_any=1u;
-              cur=atomic_load_explicit(&d->next,memory_order_relaxed);
-              continue;
-            }
-            if(!cm1){posted_all=0u;break;}
-            const uint32_t cnt=d->count<MESH_WIRE_BATCH?d->count:MESH_WIRE_BATCH;
-            uint32_t w=0;
-            for(uint32_t i=0;i+8u<=cnt;i+=8u)if(!(d->e[i].flags&MESH_WIRE_SAME_DATA))w++;
-            if(!w){cur=atomic_load_explicit(&d->next,memory_order_relaxed);continue;}
-            const uint64_t out0=atomic_load_explicit(&x0->posted,memory_order_relaxed)-atomic_load_explicit(&x0->completed,memory_order_relaxed);
-            const uint64_t out1=atomic_load_explicit(&x1->posted,memory_order_relaxed)-atomic_load_explicit(&x1->completed,memory_order_relaxed);
-            if(out0+1u>l->lane[j0].depth || out1+w>l->lane[j1].depth ||
-               !l->drv->tx_room(l,j0,1u) || !l->drv->tx_room(l,j1,w)){
-              atomic_store_explicit(&dr->slots[sl],((uint64_t)wire_epoch<<32)|(uint64_t)cur,memory_order_release);
-              posted_all=0u;
-              break;
-            }
-            if(!now_at)now_at=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-            const int rc=l->drv->post_direct_bulk(l,j0,j1,dp,cnt,w,wire_epoch,now_at,&tx_dirty);
-            if(rc==0){
-              atomic_store_explicit(&dr->slots[sl],((uint64_t)wire_epoch<<32)|(uint64_t)cur,memory_order_release);
-              posted_all=0u;
-              break;
-            }
-            if(rc<0)goto out;
-            MESH_SWITCH_COUNT(sw,l->index,groups,1);
-            MESH_SWITCH_COUNT(sw,l->index,forwards,cnt);
-            posted_any=1u;
-            cur=atomic_load_explicit(&d->next,memory_order_relaxed);
-          }
-          if(!posted_all)break;
-          atomic_store_explicit(&dr->slots[sl],0u,memory_order_release);
-          atomic_store_explicit(&dr->cons,h+1u,memory_order_release);
-        }
-      }
-    }
-  }
   for(uint32_t cls=0;cls<MESH_SWITCH_CLASSES;cls++){
     if(atomic_load_explicit(&sw->port_q[l->index][cls],memory_order_relaxed)){
       const uint32_t rev=mesh_llist_reverse_cls(M,cls,mesh_llist_del_all(M,&sw->port_q[l->index][cls]));
@@ -1006,39 +924,9 @@ static inline int is_bulk8_run(const struct mesh_wire_entry *e,uint32_t pages){
 
 static uint32_t switch_takes(struct link *l,const uint64_t *line){
   struct mesh_switch *sw=switch_of();
-  const uint32_t pending_peek=atomic_load_explicit(mesh_pending_head(M),memory_order_relaxed)?1u:0u;
-  uint32_t gpu_mask=0;
-  for(uint32_t r=0;r<MESH_GPU_RINGS;r++){
-    struct mesh_gpu_ring *gr=sw->gpu_rings+r;
-    const uint64_t ow=atomic_load_explicit(&gr->owner,memory_order_acquire);
-    if(!ow || ow==UINT64_MAX)continue;
-    const uint64_t h=atomic_load_explicit(&gr->cons,memory_order_relaxed);
-    if(atomic_load_explicit(&gr->slots[h&(MESH_GPU_RING_SLOTS-1u)],memory_order_relaxed))gpu_mask|=1u<<r;
-  }
-  if(!pending_peek && !gpu_mask)return 0;
-  uint32_t chain_heads[MESH_GPU_RING_SLOTS+1u];
-  uint16_t chain_epochs[MESH_GPU_RING_SLOTS+1u];
-  uint32_t n_chains=0;
-  for(uint32_t m=gpu_mask;m && n_chains<MESH_GPU_RING_SLOTS;m&=m-1u){
-    const uint32_t r=(uint32_t)__builtin_ctz(m);
-    struct mesh_gpu_ring *gr=sw->gpu_rings+r;
-    while(n_chains<MESH_GPU_RING_SLOTS){
-      uint64_t h=atomic_load_explicit(&gr->cons,memory_order_acquire);
-      const uint32_t sl=(uint32_t)(h&(MESH_GPU_RING_SLOTS-1u));
-      const uint64_t tok=atomic_load_explicit(&gr->slots[sl],memory_order_acquire);
-      if(!tok)break;
-      if(atomic_compare_exchange_strong_explicit(&gr->cons,&h,h+1u,memory_order_acq_rel,memory_order_relaxed)){
-        atomic_store_explicit(&gr->slots[sl],0u,memory_order_release);
-        const uint32_t hd=(uint32_t)tok;
-        if(hd){chain_heads[n_chains]=hd;chain_epochs[n_chains]=(uint16_t)(tok>>32);n_chains++;}
-      }
-    }
-  }
-  if(pending_peek){
-    const uint32_t hd=mesh_llist_reverse(M,mesh_llist_del_all(M,mesh_pending_head(M)));
-    if(hd){chain_heads[n_chains]=hd;chain_epochs[n_chains]=0u;n_chains++;}
-  }
-  if(!n_chains)return 0;
+  if(!atomic_load_explicit(mesh_pending_head(M),memory_order_relaxed))return 0;
+  uint32_t head=mesh_llist_reverse(M,mesh_llist_del_all(M,mesh_pending_head(M)));
+  if(!head)return 0;
   const struct mesh_switch_view *v=sw->view+mesh_switch_published(&sw->view_version);
   uint64_t now_tk=0;
   struct mesh_switch_terms terms[MESH_PORTS];
@@ -1051,10 +939,8 @@ static uint32_t switch_takes(struct link *l,const uint64_t *line){
   }
   uint32_t taken=0;
   const uint32_t pages=mesh_flat_pages(M);
-  for(uint32_t ci=0;ci<n_chains;ci++){
-    uint32_t head=chain_heads[ci];
-    const uint16_t wire_epoch=chain_epochs[ci];
-    while(head){
+  const uint16_t wire_epoch=0u;
+  while(head){
       const uint32_t q=head-1u;
       if(q>=pages)break;
       head=atomic_load_explicit(&mesh_desc_at(M,q)->next,memory_order_relaxed);
@@ -1123,9 +1009,12 @@ static uint32_t switch_takes(struct link *l,const uint64_t *line){
       for(uint32_t tp=0;tp<MESH_PORTS;tp++)if(fdp[tp]!=MESH_PAGE_NONE)mesh_page_release_run(M,fdp[tp],MESH_INLINE_MAX_PAGES);
     }
 
-    /* Walk entries: 8-page contiguous bulk blocks -> cls 1 (32 KiB); all else -> cls 0 (8 KiB inline) */
+    /* Walk entries: 8-page contiguous bulk blocks -> cls 1 (32 KiB) when every serving port has an odd bulk lane; else cls 0 (8 KiB inline) */
+    uint32_t all_have_bulk=1u;
+    for(uint32_t tp=0u;tp<MESH_PORTS;tp++)
+      if(mesh_port_state(line[tp])==CHILD_SERVING && !(mesh_port_plan(line[tp])&0xAAu)){all_have_bulk=0u;break;}
     for(uint32_t i=0;i<cnt;){
-      if(i+8u<=cnt && is_bulk8_run(d->e+i,pages)){
+      if(all_have_bulk && i+8u<=cnt && is_bulk8_run(d->e+i,pages)){
         if(!now_tk)now_tk=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         const uint32_t s=d->e[i].src_page;
         uint32_t g=1u;
@@ -1242,7 +1131,6 @@ static uint32_t switch_takes(struct link *l,const uint64_t *line){
       i+=g;
     }
     mesh_page_release(M,q);
-    }
   }
   for(uint32_t tp=0;tp<MESH_PORTS;tp++){
     if(bulk_dp[tp]!=MESH_PAGE_NONE){
@@ -1445,45 +1333,47 @@ static int link_lapsed(const struct link *l){
   iokit_heard();
   return mesh_port_state(atomic_load(&switch_of()->port[l->index]))==CHILD_LEAVING?ECANCELED:0;
 }
-static int edge_post_direct_bulk(struct link *l,uint32_t j0,uint32_t j1,uint32_t dp,uint32_t cnt,uint32_t w,
-                                 uint16_t wire_epoch,uint64_t now_at,uint32_t *dirty_mask){
-  struct mesh_switch *sw=switch_of();
-  struct mesh_switch_lane *x0=sw->lane+switch_lane(l->index,j0);
-  struct mesh_switch_lane *x1=sw->lane+switch_lane(l->index,j1);
-  if(!l->drv->tx_room(l,j0,1u) || !l->drv->tx_room(l,j1,w))return 0;
-  struct mesh_wire_desc *d=mesh_desc_at(M,dp);
-  d->e[254].bytes=wire_epoch;
-  mesh_tail_at(M,dp)->red_tag[0]=wire_epoch;
-  const uint64_t first0=atomic_load_explicit(&x0->posted,memory_order_relaxed);
-  x0->flight[first0%MESH_SWITCH_FLIGHT]=(struct mesh_switch_entry){now_at,dp,0};
-  const uint64_t first1=atomic_load_explicit(&x1->posted,memory_order_relaxed);
-  uint32_t wk=0;
-  for(uint32_t i=0;i+8u<=cnt;i+=8u){
-    if(d->e[i].flags&MESH_WIRE_SAME_DATA)continue;
-    x1->flight[(first1+wk)%MESH_SWITCH_FLIGHT]=(struct mesh_switch_entry){now_at,d->e[i].src_page,0};
-    wk++;
-  }
-  atomic_fetch_add_explicit(&sw->cable[l->index].queued,(uint64_t)(2u+wk*8u)*MESH_PAGE_BYTES,memory_order_relaxed);
-  atomic_store_explicit(&x0->posted,first0+1u,memory_order_release);
-  if(!sends_post(l,j0,1u,first0,now_at,dirty_mask)){
-    atomic_fetch_sub_explicit(&sw->cable[l->index].queued,(uint64_t)(wk*8u)*MESH_PAGE_BYTES,memory_order_relaxed);
-    return -1;
-  }
-  atomic_store_explicit(&x1->posted,first1+wk,memory_order_release);
-  if(!sends_post(l,j1,wk,first1,now_at,dirty_mask))return -1;
-  return 1;
-}
 
 /* ---- Edge transport driver: ibv (AppleThunderboltRDMA / libibverbs) ---- */
+static void ibv_close(struct link *l){
+  if(l->aot_started){
+    atomic_store_explicit(&l->aot_stop,1u,memory_order_release);
+    pthread_join(l->aot_thread,NULL);
+    l->aot_started=0u;
+  }
+  l->aot_ready=0u;
+  l->aot_is_ibv=0u;
+}
 static int ibv_make(struct link *l){
   struct mesh_verbs *p=&l->provider;
   struct ibv_port_attr attributes;
   int error=0,refused=0;
+  l->aot_ready=0u;l->aot_started=0u;l->aot_is_ibv=0u;
+  l->aot_ibv_qp=NULL;l->aot_ibv_tx_cq=NULL;l->aot_ibv_rx_cq=NULL;
+  atomic_store_explicit(&l->aot_stop,0u,memory_order_relaxed);
   if((error=device_register(&l->device,&wire,&refused)))return error;
   if(ibv_query_port(l->device.context,1,&attributes))return errno?errno:EIO;
   l->device.port=attributes;
   if((error=device_gid(&l->device,l->name)) || (error=link_lapsed(l)) || (error=pair_up(p,plan_lanes(l->plan))))return error;
   for(uint32_t k=0;k<MESH_LINK_LANES;k++)l->qpn[k]=l->plan>>k&1u?p->queues[k].pair->qp_num:UINT32_MAX;
+  if(l->device.pairs<l->device.max_pairs && !(l->plan>>MESH_AOT_IBV_SLOT&1u)){
+    const uint32_t frames=l->device.frame_capacity;
+    struct ibv_cq *tcq=ibv_create_cq(l->device.context,(int)(frames+1u),NULL,NULL,0);
+    struct ibv_cq *rcq=tcq?ibv_create_cq(l->device.context,(int)(frames+1u),NULL,NULL,0):NULL;
+    struct ibv_qp_init_attr qi={.send_cq=tcq,.recv_cq=rcq,.qp_type=IBV_QPT_UC,
+      .cap={.max_send_wr=frames,.max_recv_wr=frames,.max_send_sge=1,.max_recv_sge=1}};
+    struct ibv_qp *qp=rcq?ibv_create_qp(l->device.domain,&qi):NULL;
+    if(qp){
+      l->device.pairs++;
+      struct ibv_qp_attr a={.qp_state=IBV_QPS_INIT,.port_num=1};
+      if(ibv_modify_qp(qp,&a,IBV_QP_STATE|IBV_QP_PKEY_INDEX|IBV_QP_PORT|IBV_QP_ACCESS_FLAGS)==0){
+        l->aot_ibv_tx_cq=tcq;
+        l->aot_ibv_rx_cq=rcq;
+        l->aot_ibv_qp=qp;
+        l->qpn[MESH_AOT_IBV_SLOT]=qp->qp_num;
+      }
+    }
+  }
   l->psn=p->psn;
   l->lid=l->device.port.lid;memcpy(l->gid,&l->device.gid,16);
   l->share=(struct frames){(uint64_t)MIN(p->completion->cqe,p->sent->cqe)/MAX(plan_lanes(l->plan),1u)};
@@ -1496,7 +1386,19 @@ static int ibv_connect(struct link *l,const struct child_message *heard){
   for(uint32_t k=0;k<MESH_LINK_LANES && !error;k++)if(plan>>k&1u)error=queue_receive(p,(int)k,heard->peer[k],heard->lid,heard->gid);
   if(!error)error=link_lapsed(l);
   for(uint32_t k=0;k<MESH_LINK_LANES && !error;k++)if(plan>>k&1u)error=queue_send(p,(int)k);
-  for(uint32_t k=0;k<MESH_LINK_LANES && !error;k++)l->qpn[k]=plan>>k&1u?p->queues[k].pair->qp_num:UINT32_MAX;
+  for(uint32_t k=0;k<MESH_LINK_LANES && !error;k++)if(plan>>k&1u)l->qpn[k]=p->queues[k].pair->qp_num;
+  if(!error && l->aot_ibv_qp && heard->peer[MESH_AOT_IBV_SLOT][0]!=0u){
+    struct ibv_qp_attr r={.qp_state=IBV_QPS_RTR,.path_mtu=IBV_MTU_4096,
+      .rq_psn=heard->peer[MESH_AOT_IBV_SLOT][1],.dest_qp_num=heard->peer[MESH_AOT_IBV_SLOT][0],
+      .ah_attr={.dlid=heard->lid,.port_num=1,.is_global=1,.grh={.hop_limit=1,.sgid_index=l->device.gid_index}}};
+    memcpy(&r.ah_attr.grh.dgid,heard->gid,16);
+    struct ibv_qp_attr t={.qp_state=IBV_QPS_RTS,.sq_psn=(p->psn+MESH_AOT_IBV_SLOT)&0xffffff};
+    if(ibv_modify_qp(l->aot_ibv_qp,&r,IBV_QP_STATE|IBV_QP_AV|IBV_QP_PATH_MTU|IBV_QP_DEST_QPN|IBV_QP_RQ_PSN)==0 &&
+       ibv_modify_qp(l->aot_ibv_qp,&t,IBV_QP_STATE|IBV_QP_SQ_PSN)==0){
+      l->aot_ready=1u;
+      l->aot_is_ibv=1u;
+    }
+  }
   if(!error)error=link_lapsed(l);
   return error;
 }
@@ -1550,42 +1452,6 @@ static int ibv_post_tx(struct link *l,uint32_t j,uint64_t first,uint32_t n,uint3
   *made=total;
   return 0;
 }
-static int ibv_post_direct_inline(struct link *l,uint32_t j0,uint32_t dp,uint32_t nt,uint16_t wire_epoch,
-                                  uint64_t now_at,uint32_t *total_ents,uint32_t *dirty_mask){
-  struct mesh_switch *sw=switch_of();
-  struct mesh_switch_lane *x0=sw->lane+switch_lane(l->index,j0);
-  struct mesh_wire_desc *d=mesh_desc_at(M,dp);
-  struct mesh_wire_tail *t_arr=(struct mesh_wire_tail *)mesh_page_at(M,dp+1u);
-  uint32_t tmp_pgs[MESH_DIRECT_INLINE_MAX];
-  uint32_t n_alloc=0u;
-  for(uint32_t k=0;k<nt;k++){
-    tmp_pgs[k]=mesh_page_alloc_run(M,2u,poller_seed(l));
-    if(tmp_pgs[k]==MESH_PAGE_NONE)break;
-    n_alloc++;
-  }
-  if(n_alloc<nt){
-    for(uint32_t k=0;k<n_alloc;k++)mesh_page_release_run(M,tmp_pgs[k],2u);
-    return 0;
-  }
-  const uint64_t first0=atomic_load_explicit(&x0->posted,memory_order_relaxed);
-  uint32_t ents=0u;
-  for(uint32_t k=0;k<nt;k++){
-    const uint32_t tp=tmp_pgs[k];
-    const uint32_t b=d->e[k].bytes<=MESH_PAGE_BYTES?d->e[k].bytes:MESH_PAGE_BYTES;
-    if(b)memcpy(mesh_page_at(M,tp),mesh_page_at(M,d->e[k].src_page),b);
-    struct mesh_wire_tail *dst_tl=mesh_tail_at(M,tp);
-    *dst_tl=t_arr[k];
-    const uint32_t tc=dst_tl->count<MESH_TAIL_MAX?dst_tl->count:MESH_TAIL_MAX;
-    for(uint32_t u=0;u<tc;u++)dst_tl->red_tag[u]=wire_epoch;
-    ents+=tc;
-    x0->flight[(first0+k)%MESH_SWITCH_FLIGHT]=(struct mesh_switch_entry){now_at,tp,0};
-  }
-  atomic_fetch_add_explicit(&sw->cable[l->index].queued,(uint64_t)nt*2u*MESH_PAGE_BYTES,memory_order_relaxed);
-  atomic_store_explicit(&x0->posted,first0+nt,memory_order_release);
-  if(!sends_post(l,j0,nt,first0,now_at,dirty_mask))return -1;
-  *total_ents=ents;
-  return 1;
-}
 static int ibv_poll_tx(struct link *l,uint32_t served,struct ibv_wc *done,int cap){
   (void)served;
   return l->provider.poll(l->provider.sent,cap,done);
@@ -1607,26 +1473,29 @@ static const struct mesh_edge_driver edge_drv_ibv={
   .clk_sample_mask=0u,
   .make=ibv_make,
   .connect=ibv_connect,
-  .close=NULL,
+  .close=ibv_close,
   .poller_init=NULL,
   .lane_limits=ibv_lane_limits,
   .tx_room=ibv_tx_room,
   .post_rx=ibv_post_rx,
   .post_tx=ibv_post_tx,
-  .post_direct_inline=ibv_post_direct_inline,
-  .post_direct_bulk=edge_post_direct_bulk,
   .flush_tx=NULL,
   .poll_tx=ibv_poll_tx,
   .poll_rx=ibv_poll_rx,
   .rx_decode_meta=ibv_rx_decode_meta,
 };
 
-/* ---- Edge transport driver: direct-nhi (control HopID 12/13 + AOT static HopID 16/17) ---- */
+/* ---- Singular AOT Static-Schedule Edge-DMA Loop (direct-nhi + ibv + multi-hop relay) ---- */
 static void aot_release_held(struct mesh_aot_rx_op *ops,uint32_t count){
   for(uint32_t i=0u;i<count;i++){
     for(uint32_t k=0u;k<ops[i].n_pages;k++)mesh_page_release(M,ops[i].dst_page+k);
     mesh_page_release(M,ops[i].tail_page);
   }
+}
+static inline void aot_relay_kick(struct mesh_switch *sw,uint16_t relay_port,uint16_t relay_tx_op){
+  struct mesh_aot_port *rap=&sw->aot[relay_port];
+  const uint64_t rslot=atomic_fetch_add_explicit(&rap->relay_prod,1u,memory_order_acq_rel);
+  atomic_store_explicit(&rap->relay_slots[rslot&(MESH_AOT_RELAY_SLOTS-1u)],(uint64_t)relay_tx_op+1u,memory_order_release);
 }
 static inline void aot_drain_tx_ring(struct mesh_nhi_chan *ch,const uint16_t *tx_nf,uint32_t *tx_qh,uint32_t tx_qt){
   const uint16_t mask=ch->mask;
@@ -1642,12 +1511,10 @@ static inline void aot_drain_tx_ring(struct mesh_nhi_chan *ch,const uint16_t *tx
   ch->tx_cons=cons;
   *tx_qh=h;
 }
-static void *nhi_aot_loop(void *arg){
-  struct link *l=arg;
-  pthread_setname_np("mesh.aot");
-  pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED,0);
+static void *aot_nhi_loop(struct link *l){
+  struct mesh_switch *sw=switch_of();
   struct mesh_nhi_chan *ch=&l->nhi_aot;
-  struct mesh_aot_port *ap=&switch_of()->aot[l->index];
+  struct mesh_aot_port *ap=&sw->aot[l->index];
   const uint16_t mask=ch->mask;
   uint32_t active=0u,tx_count=0u,rx_count=0u;
   uint32_t rx_post_idx=0u,rx_cons_idx=0u,rx_armed_ops=0u,rx_unrung=0u;
@@ -1659,12 +1526,11 @@ static void *nhi_aot_loop(void *arg){
   uint64_t ack_seq=atomic_load_explicit(&ap->ack_seq,memory_order_relaxed);
   while(!atomic_load_explicit(&l->aot_stop,memory_order_acquire)){
     if(__builtin_expect(active,1)){
+      uint32_t rung=0u;
       const uint64_t h=atomic_load_explicit(&ap->kick_cons,memory_order_relaxed);
       const uint32_t sl=(uint32_t)(h&(MESH_AOT_KICK_SLOTS-1u));
-      const uint64_t tok=atomic_load_explicit(&ap->kick_slots[sl],memory_order_acquire);
-      if(tok){
+      if(atomic_load_explicit(&ap->kick_slots[sl],memory_order_acquire)){
         uint64_t nh=h;
-        uint32_t rung=0u;
         do{
           const uint32_t cur_sl=(uint32_t)(nh&(MESH_AOT_KICK_SLOTS-1u));
           const uint64_t cur_tok=atomic_load_explicit(&ap->kick_slots[cur_sl],memory_order_acquire);
@@ -1672,7 +1538,7 @@ static void *nhi_aot_loop(void *arg){
           const uint32_t op_idx=(uint32_t)(cur_tok-1u);
           if(__builtin_expect(op_idx<tx_count,1)){
             const struct mesh_aot_tx_op op=ap->tx_ops[op_idx];
-            const uint32_t nf=op.n_pages+1u;
+            const uint32_t nf=(uint32_t)op.n_pages+1u;
             if(mesh_nhi_tx_inflight(ch)+nf+8u>=ch->ring_size || (tx_qt-tx_qh)>=1020u)
               aot_drain_tx_ring(ch,tx_nf,&tx_qh,tx_qt);
             if(mesh_nhi_tx_inflight(ch)+nf+8u>=ch->ring_size || (tx_qt-tx_qh)>=1020u)break;
@@ -1684,11 +1550,36 @@ static void *nhi_aot_loop(void *arg){
           atomic_store_explicit(&ap->kick_slots[cur_sl],0u,memory_order_release);
           nh++;
         }while(nh-h<32u);
-        if(rung){
-          mesh_nhi_ring_tx(ch);
-          atomic_store_explicit(&ap->kick_cons,nh,memory_order_release);
-          continue;
-        }
+        if(nh!=h)atomic_store_explicit(&ap->kick_cons,nh,memory_order_release);
+      }
+      const uint64_t rh=atomic_load_explicit(&ap->relay_cons,memory_order_relaxed);
+      const uint32_t rsl=(uint32_t)(rh&(MESH_AOT_RELAY_SLOTS-1u));
+      if(__builtin_expect(atomic_load_explicit(&ap->relay_slots[rsl],memory_order_acquire)!=0u,0)){
+        uint64_t nrh=rh;
+        do{
+          const uint32_t cur_sl=(uint32_t)(nrh&(MESH_AOT_RELAY_SLOTS-1u));
+          const uint64_t cur_tok=atomic_load_explicit(&ap->relay_slots[cur_sl],memory_order_acquire);
+          if(!cur_tok)break;
+          const uint32_t op_idx=(uint32_t)(cur_tok-1u);
+          if(__builtin_expect(op_idx<tx_count,1)){
+            const struct mesh_aot_tx_op op=ap->tx_ops[op_idx];
+            const uint32_t nf=(uint32_t)op.n_pages+1u;
+            if(mesh_nhi_tx_inflight(ch)+nf+8u>=ch->ring_size || (tx_qt-tx_qh)>=1020u)
+              aot_drain_tx_ring(ch,tx_nf,&tx_qh,tx_qt);
+            if(mesh_nhi_tx_inflight(ch)+nf+8u>=ch->ring_size || (tx_qt-tx_qh)>=1020u)break;
+            mesh_nhi_post_tx_aot(ch,(uint64_t)op.src_page*MESH_PAGE_BYTES,op.n_pages,
+                                 (uint64_t)op.tail_page*MESH_PAGE_BYTES+op.tail_off,MESH_AOT_TRAILER_BYTES);
+            tx_nf[tx_qt++&1023u]=(uint16_t)nf;
+            rung=1u;
+          }
+          atomic_store_explicit(&ap->relay_slots[cur_sl],0u,memory_order_release);
+          nrh++;
+        }while(nrh-rh<32u);
+        if(nrh!=rh)atomic_store_explicit(&ap->relay_cons,nrh,memory_order_release);
+      }
+      if(rung){
+        mesh_nhi_ring_tx(ch);
+        continue;
       }
       if(rx_count>0u && rx_armed_ops>0u){
         uint32_t reclaimed=0u;
@@ -1696,6 +1587,9 @@ static void *nhi_aot_loop(void *arg){
           const uint32_t nf=rx_op_frags[rx_cons_idx];
           const uint16_t last=(uint16_t)((ch->rx_cons+nf-1u)&mask);
           if((__atomic_load_n(&ch->rx_ring[last].ctrl,__ATOMIC_RELAXED)&MESH_NHI_CTRL_DD)==0u)break;
+          const struct mesh_aot_rx_op landed=held_rx[rx_cons_idx];
+          if(__builtin_expect(landed.relay_port<MESH_PORTS,0))
+            aot_relay_kick(sw,landed.relay_port,landed.relay_tx_op);
           ch->rx_cons=(uint16_t)((ch->rx_cons+nf)&mask);
           rx_cons_idx=(rx_cons_idx+1u==rx_count)?0u:(rx_cons_idx+1u);
           rx_armed_ops--;
@@ -1778,7 +1672,7 @@ static void *nhi_aot_loop(void *arg){
           rx_count=ap->rx_count<MESH_AOT_MAX_RX_OPS?ap->rx_count:MESH_AOT_MAX_RX_OPS;
           for(uint32_t i=0u;i<rx_count;i++){
             held_rx[i]=ap->rx_ops[i];
-            rx_op_frags[i]=(uint16_t)(held_rx[i].n_pages+1u);
+            rx_op_frags[i]=(uint16_t)((uint32_t)held_rx[i].n_pages+1u);
             for(uint32_t k=0u;k<held_rx[i].n_pages;k++)mesh_page_hold(M,held_rx[i].dst_page+k);
             mesh_page_hold(M,held_rx[i].tail_page);
           }
@@ -1812,6 +1706,253 @@ static void *nhi_aot_loop(void *arg){
   if(held_cnt){aot_release_held(held_rx,held_cnt);held_cnt=0u;}
   return NULL;
 }
+static inline uint32_t aot_ibv_op_wrs(uint32_t n_pages){ return ((n_pages+3u)>>2)+1u; }
+static int aot_ibv_post_tx(struct link *l,uint32_t src_page,uint32_t n_pages,uint32_t tail_page,uint32_t tail_off,uint32_t tail_bytes){
+  static _Thread_local struct ibv_send_wr wrs[64];
+  static _Thread_local struct ibv_sge sges[64];
+  uint32_t done=0u;
+  while(done<n_pages){
+    uint32_t nw=0u;
+    while(done<n_pages && nw<63u){
+      const uint32_t c=(n_pages-done)>4u?4u:(n_pages-done);
+      sges[nw]=ibv_dma_span(l,(struct mesh_dma_span){mesh_page_offset(M,src_page+done),(uint64_t)c*MESH_PAGE_BYTES});
+      wrs[nw]=(struct ibv_send_wr){.wr_id=0u,.sg_list=sges+nw,.num_sge=1,.opcode=IBV_WR_SEND,.send_flags=0};
+      if(nw)wrs[nw-1u].next=wrs+nw;
+      done+=c;nw++;
+    }
+    if(done==n_pages){
+      sges[nw]=ibv_dma_span(l,(struct mesh_dma_span){mesh_page_offset(M,tail_page)+tail_off,tail_bytes});
+      wrs[nw]=(struct ibv_send_wr){.wr_id=1u,.sg_list=sges+nw,.num_sge=1,.opcode=IBV_WR_SEND,.send_flags=IBV_SEND_SIGNALED};
+      if(nw)wrs[nw-1u].next=wrs+nw;
+      nw++;
+    }
+    struct ibv_send_wr *bad=NULL;
+    if(l->aot_ibv_qp->context->ops.post_send(l->aot_ibv_qp,wrs,&bad)!=0)return -1;
+  }
+  if(n_pages==0u){
+    sges[0]=ibv_dma_span(l,(struct mesh_dma_span){mesh_page_offset(M,tail_page)+tail_off,tail_bytes});
+    wrs[0]=(struct ibv_send_wr){.wr_id=1u,.sg_list=sges,.num_sge=1,.opcode=IBV_WR_SEND,.send_flags=IBV_SEND_SIGNALED};
+    struct ibv_send_wr *bad=NULL;
+    if(l->aot_ibv_qp->context->ops.post_send(l->aot_ibv_qp,wrs,&bad)!=0)return -1;
+  }
+  return 0;
+}
+static int aot_ibv_post_rx(struct link *l,uint32_t dst_page,uint32_t n_pages,uint32_t tail_page,uint32_t tail_off){
+  static _Thread_local struct ibv_recv_wr wrs[64];
+  static _Thread_local struct ibv_sge sges[64];
+  uint32_t done=0u;
+  while(done<n_pages){
+    uint32_t nw=0u;
+    while(done<n_pages && nw<63u){
+      const uint32_t c=(n_pages-done)>4u?4u:(n_pages-done);
+      sges[nw]=ibv_dma_span(l,(struct mesh_dma_span){mesh_page_offset(M,dst_page+done),(uint64_t)c*MESH_PAGE_BYTES});
+      wrs[nw]=(struct ibv_recv_wr){.wr_id=0u,.sg_list=sges+nw,.num_sge=1};
+      if(nw)wrs[nw-1u].next=wrs+nw;
+      done+=c;nw++;
+    }
+    if(done==n_pages){
+      sges[nw]=ibv_dma_span(l,(struct mesh_dma_span){mesh_page_offset(M,tail_page)+tail_off,MESH_AOT_TRAILER_BYTES});
+      wrs[nw]=(struct ibv_recv_wr){.wr_id=1u,.sg_list=sges+nw,.num_sge=1};
+      if(nw)wrs[nw-1u].next=wrs+nw;
+      nw++;
+    }
+    struct ibv_recv_wr *bad=NULL;
+    if(l->aot_ibv_qp->context->ops.post_recv(l->aot_ibv_qp,wrs,&bad)!=0)return -1;
+  }
+  if(n_pages==0u){
+    sges[0]=ibv_dma_span(l,(struct mesh_dma_span){mesh_page_offset(M,tail_page)+tail_off,MESH_AOT_TRAILER_BYTES});
+    wrs[0]=(struct ibv_recv_wr){.wr_id=1u,.sg_list=sges,.num_sge=1};
+    struct ibv_recv_wr *bad=NULL;
+    if(l->aot_ibv_qp->context->ops.post_recv(l->aot_ibv_qp,wrs,&bad)!=0)return -1;
+  }
+  return 0;
+}
+static inline uint32_t aot_ibv_drain_tx(struct link *l,uint32_t tx_inflight){
+  struct ibv_wc wc[64];
+  int n;
+  while(tx_inflight>0u && (n=l->aot_ibv_tx_cq->context->ops.poll_cq(l->aot_ibv_tx_cq,64,wc))>0)
+    tx_inflight=(uint32_t)n>=tx_inflight?0u:(tx_inflight-(uint32_t)n);
+  return tx_inflight;
+}
+static void *aot_ibv_loop(struct link *l){
+  struct mesh_switch *sw=switch_of();
+  struct mesh_aot_port *ap=&sw->aot[l->index];
+  const uint32_t tx_cap=l->device.frame_capacity>16u?(l->device.frame_capacity-16u):64u;
+  const uint32_t rx_win=l->device.frame_capacity<MESH_AOT_IBV_RX_WINDOW?(l->device.frame_capacity>16u?l->device.frame_capacity-16u:64u):MESH_AOT_IBV_RX_WINDOW;
+  uint32_t active=0u,tx_count=0u,rx_count=0u;
+  uint32_t rx_post_idx=0u,rx_cons_idx=0u,rx_armed_ops=0u,rx_armed_wrs=0u,rx_op_done_wrs=0u;
+  uint32_t tx_inflight=0u;
+  uint16_t rx_op_wrs[MESH_AOT_MAX_RX_OPS];
+  struct mesh_aot_rx_op held_rx[MESH_AOT_MAX_RX_OPS];
+  uint32_t held_cnt=0u;
+  uint64_t ack_seq=atomic_load_explicit(&ap->ack_seq,memory_order_relaxed);
+  struct ibv_wc rwc[64];
+  while(!atomic_load_explicit(&l->aot_stop,memory_order_acquire)){
+    if(__builtin_expect(active,1)){
+      uint32_t sent_any=0u;
+      const uint64_t h=atomic_load_explicit(&ap->kick_cons,memory_order_relaxed);
+      const uint32_t sl=(uint32_t)(h&(MESH_AOT_KICK_SLOTS-1u));
+      if(atomic_load_explicit(&ap->kick_slots[sl],memory_order_acquire)){
+        uint64_t nh=h;
+        do{
+          const uint32_t cur_sl=(uint32_t)(nh&(MESH_AOT_KICK_SLOTS-1u));
+          const uint64_t cur_tok=atomic_load_explicit(&ap->kick_slots[cur_sl],memory_order_acquire);
+          if(!cur_tok)break;
+          const uint32_t op_idx=(uint32_t)(cur_tok-1u);
+          if(__builtin_expect(op_idx<tx_count,1)){
+            const struct mesh_aot_tx_op op=ap->tx_ops[op_idx];
+            const uint32_t nw=aot_ibv_op_wrs(op.n_pages);
+            if(tx_inflight+nw>=tx_cap)tx_inflight=aot_ibv_drain_tx(l,tx_inflight);
+            if(tx_inflight+nw>=tx_cap)break;
+            if(aot_ibv_post_tx(l,op.src_page,op.n_pages,op.tail_page,op.tail_off,MESH_AOT_TRAILER_BYTES)==0){
+              tx_inflight+=nw;
+              sent_any=1u;
+            }
+          }
+          atomic_store_explicit(&ap->kick_slots[cur_sl],0u,memory_order_release);
+          nh++;
+        }while(nh-h<16u);
+        if(nh!=h)atomic_store_explicit(&ap->kick_cons,nh,memory_order_release);
+      }
+      const uint64_t rh=atomic_load_explicit(&ap->relay_cons,memory_order_relaxed);
+      const uint32_t rsl=(uint32_t)(rh&(MESH_AOT_RELAY_SLOTS-1u));
+      if(__builtin_expect(atomic_load_explicit(&ap->relay_slots[rsl],memory_order_acquire)!=0u,0)){
+        uint64_t nrh=rh;
+        do{
+          const uint32_t cur_sl=(uint32_t)(nrh&(MESH_AOT_RELAY_SLOTS-1u));
+          const uint64_t cur_tok=atomic_load_explicit(&ap->relay_slots[cur_sl],memory_order_acquire);
+          if(!cur_tok)break;
+          const uint32_t op_idx=(uint32_t)(cur_tok-1u);
+          if(__builtin_expect(op_idx<tx_count,1)){
+            const struct mesh_aot_tx_op op=ap->tx_ops[op_idx];
+            const uint32_t nw=aot_ibv_op_wrs(op.n_pages);
+            if(tx_inflight+nw>=tx_cap)tx_inflight=aot_ibv_drain_tx(l,tx_inflight);
+            if(tx_inflight+nw>=tx_cap)break;
+            if(aot_ibv_post_tx(l,op.src_page,op.n_pages,op.tail_page,op.tail_off,MESH_AOT_TRAILER_BYTES)==0){
+              tx_inflight+=nw;
+              sent_any=1u;
+            }
+          }
+          atomic_store_explicit(&ap->relay_slots[cur_sl],0u,memory_order_release);
+          nrh++;
+        }while(nrh-rh<16u);
+        if(nrh!=rh)atomic_store_explicit(&ap->relay_cons,nrh,memory_order_release);
+      }
+      if(sent_any)continue;
+      if(rx_count>0u && rx_armed_wrs>0u){
+        const int rn=l->aot_ibv_rx_cq->context->ops.poll_cq(l->aot_ibv_rx_cq,64,rwc);
+        if(rn>0){
+          atomic_thread_fence(memory_order_acquire);
+          rx_armed_wrs=(uint32_t)rn>=rx_armed_wrs?0u:(rx_armed_wrs-(uint32_t)rn);
+          rx_op_done_wrs+=(uint32_t)rn;
+          uint32_t reclaimed=0u;
+          while(rx_armed_ops>0u && rx_op_done_wrs>=rx_op_wrs[rx_cons_idx]){
+            rx_op_done_wrs-=rx_op_wrs[rx_cons_idx];
+            const struct mesh_aot_rx_op landed=held_rx[rx_cons_idx];
+            if(__builtin_expect(landed.relay_port<MESH_PORTS,0))
+              aot_relay_kick(sw,landed.relay_port,landed.relay_tx_op);
+            rx_cons_idx=(rx_cons_idx+1u==rx_count)?0u:(rx_cons_idx+1u);
+            rx_armed_ops--;
+            reclaimed++;
+          }
+          if(reclaimed){
+            while(rx_armed_ops<rx_count){
+              const uint32_t nw=rx_op_wrs[rx_post_idx];
+              if(rx_armed_wrs+nw>rx_win)break;
+              const struct mesh_aot_rx_op rop=held_rx[rx_post_idx];
+              if(aot_ibv_post_rx(l,rop.dst_page,rop.n_pages,rop.tail_page,rop.tail_off)!=0)break;
+              rx_post_idx=(rx_post_idx+1u==rx_count)?0u:(rx_post_idx+1u);
+              rx_armed_ops++;
+              rx_armed_wrs+=nw;
+            }
+          }
+        }
+      }
+      if(tx_inflight>=tx_cap/2u)tx_inflight=aot_ibv_drain_tx(l,tx_inflight);
+    }
+    const uint64_t cseq=atomic_load_explicit(&ap->cmd_seq,memory_order_acquire);
+    if(__builtin_expect(cseq!=ack_seq,0)){
+      const uint32_t cmd=atomic_load_explicit(&ap->cmd_op,memory_order_acquire);
+      const uint32_t carg=atomic_load_explicit(&ap->cmd_arg,memory_order_acquire);
+      int32_t st=0;
+      if(cmd==MESH_AOT_CMD_UNBIND){
+        active=0u;
+        atomic_store_explicit(&ap->active,0u,memory_order_release);
+        const uint64_t dl=clock_ns()+UINT64_C(500000000);
+        while(tx_inflight>0u && clock_ns()<dl){tx_inflight=aot_ibv_drain_tx(l,tx_inflight);usleep(20);}
+        usleep(2000);
+        int rn;
+        while(rx_armed_wrs>0u && (rn=l->aot_ibv_rx_cq->context->ops.poll_cq(l->aot_ibv_rx_cq,64,rwc))>0)
+          rx_armed_wrs=(uint32_t)rn>=rx_armed_wrs?0u:(rx_armed_wrs-(uint32_t)rn);
+        atomic_store_explicit(&ap->rx_armed,rx_armed_wrs,memory_order_release);
+      }else if(cmd==MESH_AOT_CMD_FLUSH){
+        active=0u;
+        atomic_store_explicit(&ap->active,0u,memory_order_release);
+        const uint64_t dl=clock_ns()+UINT64_C(5000000000);
+        uint32_t sent=0u;
+        while((sent<carg || rx_armed_wrs>0u || tx_inflight>0u) && clock_ns()<dl){
+          tx_inflight=aot_ibv_drain_tx(l,tx_inflight);
+          while(sent<carg && tx_inflight+4u<tx_cap){
+            if(aot_ibv_post_tx(l,0u,0u,0u,0u,4u)!=0)break;
+            tx_inflight++;sent++;
+          }
+          int rn;
+          while(rx_armed_wrs>0u && (rn=l->aot_ibv_rx_cq->context->ops.poll_cq(l->aot_ibv_rx_cq,64,rwc))>0)
+            rx_armed_wrs=(uint32_t)rn>=rx_armed_wrs?0u:(rx_armed_wrs-(uint32_t)rn);
+        }
+        if(held_cnt){aot_release_held(held_rx,held_cnt);held_cnt=0u;}
+        rx_count=0u;rx_post_idx=0u;rx_cons_idx=0u;rx_armed_ops=0u;rx_op_done_wrs=0u;
+        atomic_store_explicit(&ap->rx_armed,rx_armed_wrs,memory_order_release);
+        if(rx_armed_wrs!=0u || sent<carg)st=-ETIMEDOUT;
+      }else if(cmd==MESH_AOT_CMD_ARM){
+        if(rx_armed_wrs!=0u){
+          st=-EBUSY;
+        }else{
+          if(held_cnt){aot_release_held(held_rx,held_cnt);held_cnt=0u;}
+          tx_count=ap->tx_count<MESH_AOT_MAX_TX_OPS?ap->tx_count:MESH_AOT_MAX_TX_OPS;
+          rx_count=ap->rx_count<MESH_AOT_MAX_RX_OPS?ap->rx_count:MESH_AOT_MAX_RX_OPS;
+          for(uint32_t i=0u;i<rx_count;i++){
+            held_rx[i]=ap->rx_ops[i];
+            rx_op_wrs[i]=(uint16_t)aot_ibv_op_wrs(held_rx[i].n_pages);
+            for(uint32_t k=0u;k<held_rx[i].n_pages;k++)mesh_page_hold(M,held_rx[i].dst_page+k);
+            mesh_page_hold(M,held_rx[i].tail_page);
+          }
+          held_cnt=rx_count;
+          rx_post_idx=0u;rx_cons_idx=0u;rx_armed_ops=0u;rx_op_done_wrs=0u;
+          while(rx_armed_ops<rx_count){
+            const uint32_t nw=rx_op_wrs[rx_post_idx];
+            if(rx_armed_wrs+nw>rx_win)break;
+            const struct mesh_aot_rx_op rop=held_rx[rx_post_idx];
+            if(aot_ibv_post_rx(l,rop.dst_page,rop.n_pages,rop.tail_page,rop.tail_off)!=0){st=-EIO;break;}
+            rx_post_idx=(rx_post_idx+1u==rx_count)?0u:(rx_post_idx+1u);
+            rx_armed_ops++;
+            rx_armed_wrs+=nw;
+          }
+          atomic_store_explicit(&ap->rx_armed,rx_armed_wrs,memory_order_release);
+          if(st==0){
+            active=1u;
+            atomic_store_explicit(&ap->active,1u,memory_order_release);
+          }
+        }
+      }
+      atomic_store_explicit(&ap->cmd_status,st,memory_order_release);
+      ack_seq=cseq;
+      atomic_store_explicit(&ap->ack_seq,ack_seq,memory_order_release);
+      continue;
+    }
+    if(!active)usleep(500);
+  }
+  if(held_cnt){aot_release_held(held_rx,held_cnt);held_cnt=0u;}
+  return NULL;
+}
+static void *aot_port_loop(void *arg){
+  struct link *l=arg;
+  pthread_setname_np("mesh.aot");
+  pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED,0);
+  if(l->aot_is_ibv)return aot_ibv_loop(l);
+  return aot_nhi_loop(l);
+}
+/* ---- Edge transport driver: direct-nhi (control HopID 12/13 + AOT static HopID 16/17) ---- */
 static void nhi_close(struct link *l){
   if(l->aot_started){
     atomic_store_explicit(&l->aot_stop,1u,memory_order_release);
@@ -2014,43 +2155,6 @@ static int nhi_post_tx(struct link *l,uint32_t j,uint64_t first,uint32_t n,uint3
   *made=posted;
   return error;
 }
-static int nhi_post_direct_inline(struct link *l,uint32_t j0,uint32_t dp,uint32_t nt,uint16_t wire_epoch,
-                                  uint64_t now_at,uint32_t *total_ents,uint32_t *dirty_mask){
-  struct mesh_switch *sw=switch_of();
-  struct mesh_switch_lane *x0=sw->lane+switch_lane(l->index,j0);
-  struct mesh_nhi_chan *ch0=&l->nhi[0];
-  if(!nhi_tx_room(l,j0,nt))return 0;
-  struct mesh_wire_desc *d=mesh_desc_at(M,dp);
-  struct mesh_wire_tail *t_arr=(struct mesh_wire_tail *)mesh_page_at(M,dp+1u);
-  const uint64_t first0=atomic_load_explicit(&x0->posted,memory_order_relaxed);
-  uint32_t ents=0u;
-  for(uint32_t k=0;k<nt;k++){
-    struct mesh_wire_tail *tk=t_arr+k;
-    const uint32_t tc=tk->count<MESH_TAIL_MAX?tk->count:MESH_TAIL_MAX;
-    for(uint32_t u=0;u<tc;u++)tk->red_tag[u]=wire_epoch;
-    ents+=tc;
-    const uint32_t sp=d->e[k].src_page;
-    uint32_t len0=d->e[k].bytes;
-    len0=len0?((len0+3u)&~3u):4u;
-    if(len0>MESH_PAGE_BYTES)len0=MESH_PAGE_BYTES;
-    const uint64_t off0=(uint64_t)sp*MESH_PAGE_BYTES;
-    const uint64_t off1=(uint64_t)(dp+1u)*MESH_PAGE_BYTES+(uint64_t)k*(uint64_t)sizeof(struct mesh_wire_tail);
-    mesh_nhi_post_tx_2frag(ch0,off0,len0,off1,(uint32_t)sizeof(struct mesh_wire_tail));
-    const uint64_t at=first0+k;
-    x0->flight[at%MESH_SWITCH_FLIGHT]=(struct mesh_switch_entry){now_at,dp,0};
-    const uint32_t slot=l->nhi_tx_t++&(MESH_NHI_WR_RING-1u);
-    l->nhi_tx_wr[slot]=((uint64_t)j0<<48)|(at&((UINT64_C(1)<<48)-1));
-    l->nhi_tx_frags[slot]=2u;
-  }
-  atomic_fetch_add_explicit(&sw->cable[l->index].queued,(uint64_t)nt*2u*MESH_PAGE_BYTES,memory_order_relaxed);
-  atomic_store_explicit(&x0->posted,first0+nt,memory_order_release);
-  atomic_store_explicit(&lanes_of(l,j0/2)->posts[0].posted[j0&1],first0+nt,memory_order_relaxed);
-  if(dirty_mask)*dirty_mask|=1u;
-  else mesh_nhi_ring_tx(ch0);
-  MESH_SWITCH_COUNT(sw,l->index,posts,nt);
-  *total_ents=ents;
-  return 1;
-}
 static void nhi_flush_tx(struct link *l,uint32_t dirty_mask){
   if(dirty_mask)mesh_nhi_ring_tx(&l->nhi[0]);
 }
@@ -2189,8 +2293,6 @@ static const struct mesh_edge_driver edge_drv_nhi={
   .tx_room=nhi_tx_room,
   .post_rx=nhi_post_rx,
   .post_tx=nhi_post_tx,
-  .post_direct_inline=nhi_post_direct_inline,
-  .post_direct_bulk=edge_post_direct_bulk,
   .flush_tx=nhi_flush_tx,
   .poll_tx=nhi_poll_tx,
   .poll_rx=nhi_poll_rx,
@@ -2221,7 +2323,7 @@ static int link_connect(struct link *l,const struct child_message *heard){
   for(uint32_t k=0;k<MESH_LINK_LANES;k++)if(plan>>k&1u)lane_reset(l,k);
   for(uint32_t s=0;s<plan_streams(plan);s++)l->wire[s]=stream_wire(l,heard,s);
   struct mesh_switch_cable *cb=&switch_of()->cable[l->index];
-  const uint32_t tf=l->drv->transport_flags|(l->aot_ready?MESH_CABLE_AOT_NHI:0u);
+  const uint32_t tf=l->drv->transport_flags|(l->aot_ready?MESH_CABLE_AOT:0u);
   atomic_store_explicit(&cb->transport_flags,tf,memory_order_release);
   atomic_store_explicit(&cb->lane_wr_depth,(uint32_t)(l->lane[1].depth?l->lane[1].depth:l->drv->default_wr_depth),memory_order_release);
   atomic_store_explicit(&cb->hop_alpha_us,0.0f,memory_order_relaxed);
@@ -2269,6 +2371,8 @@ static int lanes_open(struct link *l,uint32_t node,uint64_t bandwidth){
   atomic_store_explicit(&ap->rx_armed,0u,memory_order_relaxed);
   atomic_store_explicit(&ap->active,0u,memory_order_relaxed);
   atomic_store_explicit(&ap->kick_cons,0u,memory_order_relaxed);
+  atomic_store_explicit(&ap->relay_cons,0u,memory_order_relaxed);
+  atomic_store_explicit(&ap->relay_prod,0u,memory_order_relaxed);
   mesh_switch_port_drop(M,sw,l->index,l->index);
   return mesh_port_move(sw,l->index,1u<<CHILD_LANES_MADE,CHILD_SERVING,node,l->plan);
 }
@@ -2293,7 +2397,7 @@ static int link_serve(struct link *l,uint32_t node,uint64_t bandwidth){
     polling=1;
     if(l->aot_ready){
       atomic_store_explicit(&l->aot_stop,0u,memory_order_relaxed);
-      if(pthread_create(&l->aot_thread,NULL,nhi_aot_loop,l)==0)l->aot_started=1u;
+      if(pthread_create(&l->aot_thread,NULL,aot_port_loop,l)==0)l->aot_started=1u;
     }
   }
   return error;
@@ -2302,7 +2406,10 @@ static int link_serve(struct link *l,uint32_t node,uint64_t bandwidth){
    number and first sequence number, as its child told them (CHILD_MADE), 0 for a lane the plan leaves out */
 static void link_tell(struct port *port){
   struct message said={.kind=LINK,.count=plan_lanes(port->plan)};
-  for(uint32_t k=0;k<MESH_LINK_LANES;k++)if(port->plan>>k&1){said.pair[k][0]=port->qpn[k];said.pair[k][1]=(port->psn+k)&0xffffff;}
+  for(uint32_t k=0;k<MESH_LINK_LANES;k++)
+    if((port->plan>>k&1) || (k==MESH_AOT_IBV_SLOT && port->qpn[k]!=UINT32_MAX && port->qpn[k]!=0u)){
+      said.pair[k][0]=port->qpn[k];said.pair[k][1]=(port->psn+k)&0xffffff;
+    }
   port_say(port,said,NULL,0);
 }
 /* a lane's progress made new at its connect: nothing posted, its receives its queues' share, and its depth (the
@@ -2975,8 +3082,19 @@ static void port_paired(struct port *port,const struct message *heard){
   records_forget(port);
   port->use_nhi=(port->nhi_cap & heard->unused[0] & MESH_HELLO_CAP_DIRECT_NHI)?1u:0u;
   uint32_t eff_budget=MIN(port->budget,heard->count);
-  if(port->use_nhi && eff_budget>MESH_NHI_MAX_LANES)eff_budget=MESH_NHI_MAX_LANES;
-  port->plan=link_plan(eff_budget);port->lanes_heard=0;
+  if(port->use_nhi){
+    if(eff_budget>MESH_NHI_MAX_LANES)eff_budget=MESH_NHI_MAX_LANES;
+    port->plan=link_plan(eff_budget);
+  }else if(eff_budget==2u){
+    port->plan=1u;
+  }else if(eff_budget>=3u){
+    uint32_t cb=eff_budget-1u;
+    if(cb>MESH_LINK_LANES-2u)cb=MESH_LINK_LANES-2u;
+    port->plan=link_plan(cb);
+  }else{
+    port->plan=0u;
+  }
+  port->lanes_heard=0;
   struct mesh_link_info *link=&mesh_links(M)[port->index];
   atomic_store_explicit(&link->bandwidth,port->bandwidth,memory_order_relaxed);
   atomic_fetch_add_explicit(&link->pairings,1,memory_order_relaxed);

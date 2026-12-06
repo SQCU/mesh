@@ -43,7 +43,8 @@ struct mesh_switch_view {
 };
 
 #define MESH_CABLE_DIRECT_NHI 1u
-#define MESH_CABLE_AOT_NHI    2u
+#define MESH_CABLE_AOT        2u
+#define MESH_CABLE_AOT_NHI    MESH_CABLE_AOT
 struct mesh_switch_cable {
   _Alignas(64) _Atomic uint64_t queued;
   _Atomic float rate,page;
@@ -75,26 +76,6 @@ struct mesh_switch_counters {
 
 enum child_state { CHILD_STARTED, CHILD_DEVICE_OPEN, CHILD_LANES_MADE, CHILD_SERVING, CHILD_LEAVING };
 
-#define MESH_GPU_RINGS 8u
-#define MESH_GPU_RING_SLOTS 1024u
-#define MESH_DIRECT_SLOTS 1024u
-#define MESH_TAIL_DIRECT_INLINE 0xFFFFFFFDu
-#define MESH_DIRECT_INLINE_MAX 11u
-_Static_assert((MESH_DIRECT_SLOTS&(MESH_DIRECT_SLOTS-1u))==0u,"MESH_DIRECT_SLOTS power of 2");
-_Static_assert(MESH_GPU_RING_SLOTS==MESH_DIRECT_SLOTS,"direct & gpu rings share num_slots mask");
-_Static_assert(MESH_DIRECT_INLINE_MAX*sizeof(struct mesh_wire_tail)<=MESH_TAIL_SLOT1_MAX,"direct inline tails fit before mesh_wire_tail");
-_Static_assert(MESH_TAIL_DIRECT_INLINE!=MESH_TAIL_BULK_DESC && MESH_TAIL_DIRECT_INLINE!=MESH_TAIL_BP && MESH_TAIL_DIRECT_INLINE>MESH_TAIL_MAX,"MESH_TAIL_DIRECT_INLINE distinct");
-struct mesh_gpu_ring {
-  _Alignas(64) _Atomic uint64_t owner;
-  _Alignas(64) _Atomic uint64_t cons;
-  _Alignas(64) _Atomic uint64_t slots[MESH_GPU_RING_SLOTS];
-};
-struct mesh_direct_ring {
-  _Alignas(64) _Atomic uint64_t owner;
-  _Alignas(64) _Atomic uint64_t cons;
-  _Alignas(64) _Atomic uint64_t slots[MESH_DIRECT_SLOTS];
-};
-
 _Static_assert(2*MESH_LINK_STREAMS<=8,"a port's plan a byte of its line");
 struct mesh_switch {
   uint32_t magic,padding;
@@ -108,8 +89,6 @@ struct mesh_switch {
   struct mesh_switch_lane lane[MESH_SWITCH_LANES];
   struct mesh_switch_counters counters[MESH_SWITCH_LOGS];
   struct mesh_c2_bucket c2_stash[MESH_C2_BUCKETS];
-  struct mesh_gpu_ring gpu_rings[MESH_GPU_RINGS];
-  struct mesh_direct_ring direct_rings[MESH_PORTS][MESH_GPU_RINGS];
   struct mesh_aot_port aot[MESH_PORTS];
 };
 _Static_assert(sizeof(struct mesh_switch)<=MESH_SWITCH_BYTES,"switch fits in MESH_SWITCH_BYTES");

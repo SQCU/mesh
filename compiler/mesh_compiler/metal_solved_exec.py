@@ -852,10 +852,13 @@ _COLLECTIVE_ALIASES = {
     "allgather": "allgather", "all_gather": "allgather", "ag": "allgather",
     "reducescatter": "reducescatter", "reduce_scatter": "reducescatter", "rs": "reducescatter", "ep_combine": "reducescatter",
     "all_to_all": "all_to_all", "alltoall": "all_to_all", "a2a": "all_to_all", "ep_dispatch": "all_to_all",
+    "broadcast": "broadcast", "bcast": "broadcast",
     "p2p": "p2p", "send": "p2p", "recv": "p2p", "send_recv": "p2p", "ring_fetch": "p2p", "weight_ring_fetch": "p2p",
 }
 _MONOID_TO_SPEC = {
     "c0_sum": ("c0_sum", ALG_C0_COMM), "c0_add": ("c0_sum", ALG_C0_COMM), "sum": ("c0_sum", ALG_C0_COMM), "add": ("c0_sum", ALG_C0_COMM),
+    "c0_max": ("c0_max", ALG_C0_COMM), "max": ("c0_max", ALG_C0_COMM),
+    "c0_min": ("c0_min", ALG_C0_COMM), "min": ("c0_min", ALG_C0_COMM),
     "c1_online_softmax": ("c1_online_softmax", ALG_C1_LIFTED), "online_softmax": ("c1_online_softmax", ALG_C1_LIFTED), "lse": ("c1_online_softmax", ALG_C1_LIFTED),
     "c2_affine_scan": ("c2_affine_scan", ALG_C2_INTERVAL), "affine_scan": ("c2_affine_scan", ALG_C2_INTERVAL),
     "overwrite": ("overwrite", ALG_C0_COMM), "none": ("overwrite", ALG_C0_COMM),
@@ -1432,7 +1435,10 @@ class CompiledMetalSolvedGraph:
                 if (_p.op_kind in _TRANSFER_OP_KINDS and _c.op_kind in _TRANSFER_OP_KINDS
                         and _p.out_edges and _c.in_edges and _p.out_edges[0] == _c.in_edges[0]
                         and _p.out_edges[0] not in out_set and cc.get(_p.out_edges[0], 0) == 1):
-                    self._chained_transfer_map[_c.op_id] = _p.op_id
+                    _pck, _, _, _ = _extract_transfer_spec(_p, solved, rank=self.rank, world_size=self.world_size)
+                    _cck, _, _, _ = _extract_transfer_spec(_c, solved, rank=self.rank, world_size=self.world_size)
+                    if _pck in ("allreduce", "reducescatter", "allgather", "all_to_all") and _cck in ("allreduce", "allgather"):
+                        self._chained_transfer_map[_c.op_id] = _p.op_id
         self._chain_pub_ops: frozenset[str] = frozenset(self._chained_transfer_map.values())
         self.lowered_graph = self._lower_graph_with_transfers(solved, eff_node)
         self.solver_artifacts = self.lowered_graph.artifacts
@@ -1651,10 +1657,16 @@ class CompiledMetalSolvedGraph:
                 return ([], edge)
             return ([_MetalKernelDispatch(op.op_id, op.lowering_isa, None, (1, 1, 1), (1, 1, 1), ((0, in_b.buf, in_b.offset), (1, out_b.buf, out_b.offset)), blit_step=_MetalBlitStep(in_b.buf, in_b.offset, out_b.buf, out_b.offset, min(in_b.nbytes, out_b.nbytes)), label=f"transfer_{ck}_blit")], edge)
 
-        if ck != "allreduce" or mk not in ("c0_sum", "c0_max", "c0_min", "overwrite"):
-            raise RuntimeError(f"Unsupported multi-rank GPU DIRECT_RING collective kind={ck!r} monoid={mk!r} for {op.op_id!r}")
+        if mk not in ("c0_sum", "c0_max", "c0_min", "overwrite"):
+            raise RuntimeError(f"Unsupported multi-rank AOT collective monoid={mk!r} for {op.op_id!r}")
 
-        from .metal_direct_ring import build_transfer_bindings, compile_mesh0_aot_nhi_metallib, compile_mesh0_direct_transfer_metallib
+        from .metal_direct_ring import build_transfer_bindings, compile_mesh0_aot_collective_metallib
+
+        ir_attrs = dict(op.orig_ir_node.attrs) if (op.orig_ir_node is not None and isinstance(getattr(op.orig_ir_node, "attrs", None), Mapping)) else {}
+        merged_attrs = {**(dict(op.tile_program.metadata) if op.tile_program else {}), **ir_attrs, **dict(op.attrs)}
+        root_rank = int(merged_attrs.get("root_rank", merged_attrs.get("root", 0)))
+        src_rank = int(merged_attrs.get("src_rank", merged_attrs.get("src", 0)))
+        dst_rank = int(merged_attrs.get("dst_rank", merged_attrs.get("dst", (src_rank + 1) % self.world_size)))
 
         session = self._ensure_direct_ring_session()
         in_dt = _edge_torch_dtype(op.in_state)
@@ -1665,7 +1677,11 @@ class CompiledMetalSolvedGraph:
         ppf = max(1, (xfer_bytes + _MESH_PAGE_BYTES - 1) // _MESH_PAGE_BYTES)
 
         fused_prod_id = self._fused_producer_map.get(op.op_id)
-        chained_prev_id = self._chained_transfer_map.get(op.op_id) if session.aot_nhi else None
+        if fused_prod_id is not None and ck not in ("allreduce", "allgather", "broadcast", "p2p"):
+            fused_prod_id = None
+        chained_prev_id = self._chained_transfer_map.get(op.op_id)
+        if chained_prev_id is not None and ck not in ("allreduce", "allgather", "broadcast", "p2p"):
+            chained_prev_id = None
         if fused_prod_id is not None and fused_prod_id in op_dispatch_pos:
             p_idx, p_op = op_dispatch_pos[fused_prod_id]
             p_disp = dispatches[p_idx]
@@ -1676,7 +1692,10 @@ class CompiledMetalSolvedGraph:
             crossing = session.register_crossing(
                 op_id=op.op_id, fused_producer_op_id=fused_prod_id,
                 xfer_bytes=xfer_bytes, total_elems=total_elems, dtype_str=dtype_str, monoid_kind=mk,
-                grid_x=row_grid, grid_y=col_grid, can_strip=True, forced_strips=self._forced_strip_count,
+                grid_x=row_grid, grid_y=col_grid, can_strip=True,
+                collective_kind=ck, in_bytes=in_b.nbytes, out_bytes=out_b.nbytes,
+                root_rank=root_rank, src_rank=src_rank, dst_rank=dst_rank,
+                forced_strips=self._forced_strip_count,
             )
             gen_p_binds: list[tuple[tuple[int, MetalBuffer, int], ...]] = []
             for g in range(self._gen_slots):
@@ -1717,11 +1736,13 @@ class CompiledMetalSolvedGraph:
             crossing = session.register_crossing(
                 op_id=op.op_id, fused_producer_op_id=chained_prev_id,
                 xfer_bytes=xfer_bytes, total_elems=total_elems, dtype_str=dtype_str, monoid_kind=mk,
-                grid_x=ppf, grid_y=1, can_strip=False, forced_strips=self._forced_strip_count,
+                grid_x=int(p_disp.grid[0]), grid_y=1, can_strip=False,
+                collective_kind=ck, in_bytes=in_b.nbytes, out_bytes=out_b.nbytes,
+                root_rank=root_rank, src_rank=src_rank, dst_rank=dst_rank,
+                forced_strips=self._forced_strip_count,
             )
-            # Patch previous await_fold (chain_pub=True): slot 2 = OUT -> our tx_bufs[g],
-            # and final 3 slots (5+n_peers..7+n_peers) -> pub_ring/pub_done/pub_cfg!
-            pub_base = 5 + crossing.n_peers
+            # Singular AOT ABI: slot 2 = OUT -> tx_bufs[g], slots 6..8 = pub_ring/pub_done/pub_cfg!
+            pub_base = 6
             prev_gens = p_disp.gen_buffer_bindings or (p_disp.buffer_bindings,) * self._gen_slots
             new_prev_gens: list[tuple[tuple[int, MetalBuffer, int], ...]] = []
             for g in range(self._gen_slots):
@@ -1740,23 +1761,22 @@ class CompiledMetalSolvedGraph:
             crossing = session.register_crossing(
                 op_id=op.op_id, fused_producer_op_id=None,
                 xfer_bytes=xfer_bytes, total_elems=total_elems, dtype_str=dtype_str, monoid_kind=mk,
-                grid_x=ppf, grid_y=1, can_strip=False, forced_strips=self._forced_strip_count,
+                grid_x=ppf, grid_y=1, can_strip=False,
+                collective_kind=ck, in_bytes=in_b.nbytes, out_bytes=out_b.nbytes,
+                root_rank=root_rank, src_rank=src_rank, dst_rank=dst_rank,
+                forced_strips=self._forced_strip_count,
             )
 
-        local_cached = fused_prod_id is None
-        chain_pub = crossing.is_aot_nhi and (op.op_id in self._chain_pub_ops)
-        if crossing.is_aot_nhi:
-            blob, (kick_nm, fold_nm) = compile_mesh0_aot_nhi_metallib(
-                dtype=dtype_str, monoid_kind=mk, n_peers=crossing.n_peers,
-                local_cached=local_cached, chain_pub=chain_pub, validate=True,
-            )
-            thash, pfx = "mesh0_aot_nhi_v1", "aot"
-        else:
-            blob, (kick_nm, fold_nm) = compile_mesh0_direct_transfer_metallib(
-                dtype=dtype_str, monoid_kind=mk, local_cached=local_cached, validate=True,
-            )
-            thash, pfx = "mesh0_direct_ring_ext1g_v3", "direct"
-        pmap = self.device.compile_metallib_pipelines(blob, (kick_nm, fold_nm), target_arch=self.node_arch.sku_id, toolchain_hash=thash)
+        is_sharded_in = ck in ("reducescatter", "all_to_all")
+        local_in_off = (self.rank * crossing.shard_bytes) if is_sharded_in else 0
+        local_cached = (fused_prod_id is None) and (((in_b.offset + local_in_off) % 8) == 0)
+        chain_pub = op.op_id in self._chain_pub_ops
+        blob, (kick_nm, fold_nm) = compile_mesh0_aot_collective_metallib(
+            dtype=dtype_str, monoid_kind=mk, await_mode=crossing.await_mode,
+            n_peers=crossing.n_peers, local_cached=local_cached,
+            sharded_tx=crossing.sharded_tx, chain_pub=chain_pub, validate=True,
+        )
+        pmap = self.device.compile_metallib_pipelines(blob, (kick_nm, fold_nm), target_arch=self.node_arch.sku_id, toolchain_hash="mesh0_aot_v2")
         self._pipelines.extend(pmap.values())
 
         kick_gen, fold_gen = build_transfer_bindings(
@@ -1764,21 +1784,30 @@ class CompiledMetalSolvedGraph:
             out_buf=out_b.buf, out_off=out_b.offset, local_cached=local_cached, chain_pub=chain_pub,
         )
         out_dispatches: list[_MetalKernelDispatch] = []
-        if fused_prod_id is None:
+        if crossing.has_tx and fused_prod_id is None:
             out_dispatches.append(
                 _MetalKernelDispatch(
                     f"{op.op_id}__stage_kick", op.lowering_isa, pmap[kick_nm],
-                    (ppf, 1, 1), (32, 1, 1), kick_gen[0],
-                    label=f"{pfx}_stage_kick_{ck}", gen_buffer_bindings=kick_gen,
+                    (crossing.tx_pages, 1, 1), (32, 1, 1), kick_gen[0],
+                    label=f"aot_stage_kick_{ck}", gen_buffer_bindings=kick_gen,
                 )
             )
-        out_dispatches.append(
-            _MetalKernelDispatch(
-                f"{op.op_id}__await_fold", op.lowering_isa, pmap[fold_nm],
-                (ppf, 1, 1), (32, 1, 1), fold_gen[0],
-                label=f"{pfx}_await_fold_{ck}", gen_buffer_bindings=fold_gen,
-            )
+        await_grid_x = (self.world_size * crossing.pages_per_frame) if crossing.await_mode == "gather" else crossing.pages_per_frame
+        skip_copy_local = (
+            crossing.await_mode == "copy_local"
+            and not chain_pub
+            and fused_prod_id is None
+            and in_b.buf is out_b.buf
+            and in_b.offset == out_b.offset
         )
+        if not skip_copy_local:
+            out_dispatches.append(
+                _MetalKernelDispatch(
+                    f"{op.op_id}__await_fold", op.lowering_isa, pmap[fold_nm],
+                    (await_grid_x, 1, 1), (32, 1, 1), fold_gen[0],
+                    label=f"aot_await_{ck}", gen_buffer_bindings=fold_gen,
+                )
+            )
         return out_dispatches, edge
 
     @property
@@ -1843,11 +1872,7 @@ class CompiledMetalSolvedGraph:
         if self._direct_ring is not None:
             self._direct_ring.prepare_step(step_gen)
 
-        res_ext = (
-            self.device.mesh0_extent_resources
-            if (self._direct_ring is not None and not self._direct_ring.aot_nhi)
-            else None
-        )
+        res_ext = self._direct_ring.rx_resident_resources if self._direct_ring is not None else None
         enc = self.device.new_command_encoder(resident_resources=res_ext)
         if step_gen > 0:
             enc.encode_wait_event(self._step_event, step_gen)

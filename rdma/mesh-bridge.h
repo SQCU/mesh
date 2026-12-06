@@ -51,7 +51,7 @@ static inline uint32_t link_plan(uint32_t budget){
   return (UINT32_C(1)<<(2*streams))-1;
 }
 static inline uint32_t plan_lanes(uint32_t plan){ return (uint32_t)__builtin_popcount(plan); }
-static inline uint32_t plan_streams(uint32_t plan){ return plan_lanes(plan)/2; }
+static inline uint32_t plan_streams(uint32_t plan){ return (plan_lanes(plan)+1u)/2u; }
 _Static_assert(MESH_LINK_LANES<32,"a bit a lane");
 
 _Static_assert(sizeof(struct ibv_send_wr)==128,"M06");
@@ -141,10 +141,6 @@ struct mesh_edge_driver {
   int (*tx_room)(const struct link *l,uint32_t j,uint32_t n);
   int (*post_rx)(struct link *l,uint32_t j,const uint32_t *page,uint32_t n,uint64_t first,uint32_t *made);
   int (*post_tx)(struct link *l,uint32_t j,uint64_t first,uint32_t n,uint32_t *dirty_mask,uint32_t *made);
-  int (*post_direct_inline)(struct link *l,uint32_t j0,uint32_t dp,uint32_t nt,uint16_t wire_epoch,
-                            uint64_t now_at,uint32_t *total_ents,uint32_t *dirty_mask);
-  int (*post_direct_bulk)(struct link *l,uint32_t j0,uint32_t j1,uint32_t dp,uint32_t cnt,uint32_t w,
-                          uint16_t wire_epoch,uint64_t now_at,uint32_t *dirty_mask);
   void (*flush_tx)(struct link *l,uint32_t dirty_mask);
   int (*poll_tx)(struct link *l,uint32_t served,struct ibv_wc *done,int cap);
   int (*poll_rx)(struct link *l,uint32_t served,struct ibv_wc *done,int cap);
@@ -174,7 +170,9 @@ struct link {
   uint64_t nhi_ctrl;
   struct mesh_nhi_chan nhi[1];
   struct mesh_nhi_chan nhi_aot;
-  uint32_t aot_ready,aot_started;
+  struct ibv_cq *aot_ibv_tx_cq,*aot_ibv_rx_cq;
+  struct ibv_qp *aot_ibv_qp;
+  uint32_t aot_ready,aot_started,aot_is_ibv;
   _Atomic uint32_t aot_stop;
   pthread_t aot_thread;
   uint64_t nhi_tx_wr[MESH_NHI_WR_RING];
