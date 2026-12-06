@@ -1395,16 +1395,32 @@ class CompiledMetalSolvedGraph:
             solved = graph_or_solved
         else:
             from .fx_lower import lift_mesh_ir_to_tile_graph
-            from .numerics_ir import MeshIRGraph
+            from .numerics_ir import (
+                MG_OP_ALLREDUCE,
+                MG_OP_CROSSING_SUM_NORM,
+                MG_OP_CROSSING_SUM_SCONV,
+                MG_OP_EP_RDMA_COMBINE,
+                MG_OP_EP_RDMA_DISPATCH,
+                MG_OP_HIER_SOFTMAX_REDUCE,
+                MG_OP_ROUTER_SUBSPACE_ALLREDUCE,
+                MG_OP_WEIGHT_RING_FETCH,
+                MeshIRGraph,
+            )
 
             if not isinstance(graph_or_solved, MeshIRGraph):
                 raise TypeError(f"Expected SolvedTileGraph or MeshIRGraph, got {type(graph_or_solved).__name__}")
             lift_mesh_ir_to_tile_graph(graph_or_solved)
+            _tx_kinds = (
+                MG_OP_ALLREDUCE, MG_OP_ROUTER_SUBSPACE_ALLREDUCE, MG_OP_EP_RDMA_DISPATCH,
+                MG_OP_EP_RDMA_COMBINE, MG_OP_HIER_SOFTMAX_REDUCE, MG_OP_WEIGHT_RING_FETCH,
+                MG_OP_CROSSING_SUM_NORM, MG_OP_CROSSING_SUM_SCONV,
+            )
             live_fab, live_caps, live_parts = None, None, None
             if eff_ws > 1 and any(
                 getattr(nd, "attrs", {}).get("collective")
+                or getattr(nd, "attrs", {}).get("transfer_edge")
                 or getattr(nd, "attrs", {}).get("op_kind") == "transfer"
-                or getattr(nd, "kind", -1) in (1002, 1005, 1006, 1010, 1011, 1012, 1014, 1015, 1017)
+                or getattr(nd, "kind", -1) in _tx_kinds
                 for nd in graph_or_solved.nodes
             ):
                 from .metal_direct_ring import Mesh0AotSession
