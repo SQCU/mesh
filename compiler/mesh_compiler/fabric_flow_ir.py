@@ -747,13 +747,47 @@ class CoflowSchedulePlan:
     def phase_peer_masks(self) -> tuple[dict[int, int], ...]:
         return () if self.acyclic_direct_schedule is None else tuple(dict(p.peer_masks) for p in self.acyclic_direct_schedule.phases)
 @dataclass(frozen=True)
+class StageFlowSlice:
+    src_rank: int
+    dst_rank: int
+    src_page_base: int
+    strip_idx: int
+    path_ranks: tuple[int, ...]
+    cable_indices: tuple[int, ...]
+    page_start: int
+    page_count: int
+    slot_id: int
+    bw_gbs: float
+
+
+@dataclass(frozen=True)
 class CollectiveStagePlan:
     stage_idx: int; role: str; peer_mask: int; row_offset: int; row_count: int; skip_own_add: int
     strip_count: int; transport_mode: int; multipath: int; route_edges: tuple[dict[str, int], ...]; est_us: float
     tx_row_offset: int = 0; src_stage_idx: int = -1; own_stage_idx: int = -1; dst_is_final: bool = True; ring_slots_used: int = 0
+    collective_kind: str = "allreduce"
+    shard_bytes: int = 0
+    shard_pages: int = 0
+    tx_pages: int = 0
+    all_peer_masks: tuple[int, ...] = ()
+    all_rx_row_offsets: tuple[int, ...] = ()
+    all_tx_row_offsets: tuple[int, ...] = ()
+    flow_slices: tuple[StageFlowSlice, ...] = ()
+    root_rank: int = 0
+    src_rank: int = 0
+    dst_rank: int = 1
+
+
 @dataclass(frozen=True)
 class CollectiveExecutionPlan:
     stages: tuple[CollectiveStagePlan, ...]; est_us: float; bottleneck_node_id: int; strip_count: int
+    participants: tuple[int, ...] = ()
+    collective_kind: str = "allreduce"
+    world_size: int = 1
+    in_bytes: int = 0
+    out_bytes: int = 0
+    elem_bytes: int = 2
+    row_bytes: int = 0
 
 
 def solve_fabric_acyclic_direct_phases(fabric: InterconnectFabric, participants: Sequence[Placement] | Sequence[int], *, msg_bytes: int = 8 * 1024 * 1024, dma_caps: Any = None, compute_us: float | None = None) -> AcyclicDirectSchedule:
@@ -880,16 +914,144 @@ def _partition_ranks_balanced(rank_subset: tuple[int, ...], group_size: int, p_e
     return tuple(ordered)
 
 
+def _slice_pages_proportional(pg0: int, pg1: int, weights: Sequence[float], tie_seed: int = 0) -> list[tuple[int, int, int]]:
+    """Slice ``[pg0, pg1)`` across paths proportionally to ``weights`` preserving 4-page (16 KiB) alignment."""
+    n = pg1 - pg0
+    k = len(weights)
+    if n <= 0 or k <= 0:
+        return []
+    if k == 1 or n <= 4:
+        max_w = max(weights)
+        best = [i for i, w in enumerate(weights) if w >= max_w - 1e-9]
+        return [(best[tie_seed % len(best)], pg0, n)]
+    tot_w = sum(max(1e-9, float(w)) for w in weights)
+    if n < 4 * k and (pg0 & 3) == 0 and (n % k) == 0 and (4 % (n // k)) == 0:
+        w0 = max(1e-9, float(weights[0]))
+        if all(abs(max(1e-9, float(w)) - w0) <= 1e-6 * w0 for w in weights):
+            step = n // k
+            return [(i, pg0 + i * step, step) for i in range(k)]
+    n_blocks = (n + 3) // 4
+    if n_blocks <= k:
+        ranked = sorted(range(k), key=lambda i: (-weights[i], (i - tie_seed) % k))[:n_blocks]
+        ranked.sort()
+        out: list[tuple[int, int, int]] = []
+        cur = pg0
+        for idx in ranked:
+            cnt = min(pg1 - cur, 4)
+            if cnt > 0:
+                out.append((idx, cur, cnt))
+                cur += cnt
+        return out
+    exact = [n_blocks * (max(1e-9, float(w)) / tot_w) for w in weights]
+    alloc = [int(math.floor(x)) for x in exact]
+    rem = n_blocks - sum(alloc)
+    for i in sorted(range(k), key=lambda j: (-(exact[j] - alloc[j]), -weights[j], j))[:rem]:
+        alloc[i] += 1
+    out = []
+    cur = pg0
+    for i, nb in enumerate(alloc):
+        if nb <= 0 or cur >= pg1:
+            continue
+        cnt = min(pg1 - cur, nb * 4)
+        if cnt > 0:
+            out.append((i, cur, cnt))
+            cur += cnt
+    return out
+
+
+def _build_stage_flow_slices(
+    fabric: InterconnectFabric,
+    p_eps: Sequence[Any],
+    flow_pairs: Sequence[tuple[int, int, int]],
+    *,
+    shard_pages: int,
+    strip_count: int,
+    multipath: int,
+    stage_idx: int,
+    use_dev: bool,
+) -> tuple[StageFlowSlice, ...]:
+    """Lower exact Edmonds-Karp ``fabric.max_flow_paths`` decomposition into deterministic ``StageFlowSlice``s."""
+    if not flow_pairs or shard_pages <= 0:
+        return ()
+    ep_to_rank: dict[Any, int] = {ep: r for r, ep in enumerate(p_eps)}
+    part_set = frozenset(p_eps)
+    all_eps: set[Any] = set()
+    dir_links: dict[tuple[Any, Any], list[InterconnectLink]] = {}
+    for lk in fabric.links:
+        if not use_dev and lk.is_intra_node:
+            continue
+        u: Any = (int(lk.src_node), int(lk.src_device)) if use_dev else int(lk.src_node)
+        v: Any = (int(lk.dst_node), int(lk.dst_device)) if use_dev else int(lk.dst_node)
+        all_eps.add(u); all_eps.add(v)
+        dir_links.setdefault((u, v), []).append(lk)
+    forbidden = frozenset(all_eps - part_set)
+    link_cable_idx: dict[tuple[Any, Any, str], int] = {}
+    for (u, v), lks in dir_links.items():
+        for ci, lk in enumerate(sorted(lks, key=lambda x: x.link_id)):
+            link_cable_idx[(u, v, lk.link_id)] = ci
+
+    path_cache: dict[tuple[int, int, int], list[tuple[tuple[int, ...], tuple[int, ...], float]]] = {}
+    def _paths_for(sr: int, dr: int) -> list[tuple[tuple[int, ...], tuple[int, ...], float]]:
+        ck = (sr, dr, int(multipath != 0))
+        if ck in path_cache:
+            return path_cache[ck]
+        raw = fabric.max_flow_paths([p_eps[sr]], [p_eps[dr]], max_hops=4, forbidden_nodes=forbidden, include_intra_node=use_dev)
+        if not raw:
+            raw = fabric.max_flow_paths([p_eps[sr]], [p_eps[dr]], max_hops=8, forbidden_nodes=forbidden, include_intra_node=use_dev)
+        if not raw:
+            raise LinearTypestateError(f"No directed fabric path from rank {sr} ({p_eps[sr]}) to rank {dr} ({p_eps[dr]}) in {fabric.fabric_id!r}")
+        if multipath == 0:
+            min_len = min(len(pth) for pth, _ in raw)
+            sel = [(pth, bw) for pth, bw in raw if len(pth) == min_len]
+        else:
+            sel = list(raw)
+        resolved: list[tuple[tuple[int, ...], tuple[int, ...], float]] = []
+        for pth, bw in sel:
+            r_seq: list[int] = [sr]
+            c_seq: list[int] = []
+            for lk in pth:
+                u_ep: Any = (int(lk.src_node), int(lk.src_device)) if use_dev else int(lk.src_node)
+                v_ep: Any = (int(lk.dst_node), int(lk.dst_device)) if use_dev else int(lk.dst_node)
+                r_seq.append(ep_to_rank[v_ep])
+                c_seq.append(link_cable_idx[(u_ep, v_ep, lk.link_id)])
+            resolved.append((tuple(r_seq), tuple(c_seq), float(bw)))
+        path_cache[ck] = resolved
+        return resolved
+
+    sc = max(1, int(strip_count))
+    pps = max(1, shard_pages // sc)
+    out: list[StageFlowSlice] = []
+    for s_r, d_r, src_pg_base in flow_pairs:
+        paths = _paths_for(s_r, d_r)
+        weights = [bw for _, _, bw in paths]
+        slot_cur = 0
+        for st in range(sc):
+            pg0 = st * pps
+            pg1 = shard_pages if st == sc - 1 else (pg0 + pps)
+            for pi, spg, npg in _slice_pages_proportional(pg0, pg1, weights, tie_seed=stage_idx):
+                p_ranks, c_idxs, bw = paths[pi]
+                out.append(StageFlowSlice(s_r, d_r, src_pg_base, st, p_ranks, c_idxs, spg, npg, slot_cur, bw))
+                slot_cur += 1
+    return tuple(out)
+
+
 def solve_collective_execution_plan(
     *, rows: int, cols: int, elem_bytes: int, wire_ratio: float, is_packed_wire: bool, grid_row: int,
     producer_compute_us: float, fabric: InterconnectFabric, participants: Sequence[Placement], rank: int = 0,
     node_arches: Optional[Mapping[int, NodeArch]] = None, dma_caps: Optional[DmaDriverCaps] = None,
     remaining_ring_slots: int = 1024, allow_factorize: bool = True, allow_strips: bool = True,
     pages_per_frame_override: Optional[int] = None, producer_k: int = 0, producer_bpe: float = 8.5,
+    collective_kind: str = "allreduce", root_rank: int = 0, src_rank: int = 0, dst_rank: int = 1,
+    in_bytes: Optional[int] = None, out_bytes: Optional[int] = None, forced_strip_count: Optional[int] = None,
 ) -> CollectiveExecutionPlan:
     """Backend-agnostic AOT collective & streaming-tile polytope solver for any world size W >= 2."""
+    ck = str(collective_kind or "allreduce").strip().lower()
     ws, pn, my_r = len(participants), [int(p.node_id) for p in participants], max(0, min(int(rank), max(0, len(participants) - 1)))
-    if ws <= 1 or rows <= 0 or cols <= 0: return CollectiveExecutionPlan((), 0.0, pn[0] if pn else 0, 1)
+    row_bytes_v = max(1, int(cols) * max(1, int(elem_bytes)))
+    tot_in_b = int(in_bytes) if in_bytes is not None else max(1, int(rows) * row_bytes_v)
+    tot_out_b = int(out_bytes) if out_bytes is not None else tot_in_b
+    if ws <= 1 or rows <= 0 or cols <= 0:
+        return CollectiveExecutionPlan((), 0.0, pn[0] if pn else 0, 1, tuple(pn), ck, ws, tot_in_b, tot_out_b, max(1, int(elem_bytes)), row_bytes_v)
     caps = _resolve_fabric_dma_caps(fabric, dma_caps)
     pbytes, bstride, gslots, mstrips, rem_sl0 = max(1, int(caps.page_bytes)), max(1, int(caps.bulk_stride_pages)), max(1, int(caps.gen_slots)), max(1, int(caps.max_row_strips)), max(0, int(remaining_ring_slots))
     arches = {**dict(getattr(fabric, "node_arches", None) or {}), **({int(k): v for k, v in node_arches.items()} if node_arches else {})}
@@ -901,6 +1063,11 @@ def solve_collective_execution_plan(
     comp_us, min_fq = max(0.0, float(producer_compute_us)) or (bn_c if producer_k > 0 and bn_c > 0.0 else 0.0), max((max(1, int(a.fwht_quantum)) for a in p_arches), default=64)
     use_dev = len(set(pn)) < ws
     p_eps: list[Any] = [(int(p.node_id), int(p.device_id)) for p in participants] if use_dev else list(pn)
+    all_fab_eps = frozenset(
+        ep for lk in fabric.links if (use_dev or not lk.is_intra_node)
+        for ep in (((int(lk.src_node), int(lk.src_device)), (int(lk.dst_node), int(lk.dst_device))) if use_dev else (int(lk.src_node), int(lk.dst_node)))
+    )
+    forbidden_relays = all_fab_eps - frozenset(p_eps)
     dir_bw: dict[tuple[Any, Any], float] = {}
     for lk in fabric.links:
         if use_dev or not lk.is_intra_node:
@@ -909,12 +1076,12 @@ def solve_collective_execution_plan(
     fcache, ccache, lscache = {}, {}, {}
     def _flow(nu: Any, nv: Any) -> float:
         if nu == nv: return 0.0
-        if (nu, nv) not in fcache: fcache[(nu, nv)] = sum(bw for _, bw in fabric.max_flow_paths([nu], [nv], max_hops=4, include_intra_node=use_dev))
+        if (nu, nv) not in fcache: fcache[(nu, nv)] = sum(bw for _, bw in fabric.max_flow_paths([nu], [nv], max_hops=4, forbidden_nodes=forbidden_relays, include_intra_node=use_dev))
         return fcache[(nu, nv)]
     def _cflow(sa: Sequence[Any], sb: Sequence[Any]) -> float:
         ka, kb = tuple(sorted(set(sa))), tuple(sorted(set(sb)))
         if not ka or not kb or (set(ka) & set(kb)): return 0.0
-        if (ka, kb) not in ccache: ccache[(ka, kb)] = sum(bw for _, bw in fabric.max_flow_paths(ka, kb, max_hops=4, include_intra_node=use_dev))
+        if (ka, kb) not in ccache: ccache[(ka, kb)] = sum(bw for _, bw in fabric.max_flow_paths(ka, kb, max_hops=4, forbidden_nodes=forbidden_relays, include_intra_node=use_dev))
         return ccache[(ka, kb)]
     topo = fabric.to_topology_graph(include_intra_node=True) if use_dev else fabric.to_topology_graph(pn)
     cluster = ClusterGraph(tuple((ep, arches.get(ep[0] if use_dev else ep, p_arches[0] if p_arches else RTX_5090_NODE)) for ep in topo.nodes), topo) if len(topo.nodes) >= 2 else None
@@ -923,7 +1090,7 @@ def solve_collective_execution_plan(
         if ws % gc == 0:
             for gr in _partition_ranks_balanced(all_r, gc, p_eps, dir_bw, _flow):
                 sa, sb = frozenset(gr), all_s - frozenset(gr)
-                if sa and sb and (ck := frozenset((sa, sb))) not in seen_c: seen_c.add(ck); fcuts_l.append((sa, sb))
+                if sa and sb and (ck2 := frozenset((sa, sb))) not in seen_c: seen_c.add(ck2); fcuts_l.append((sa, sb))
     fcuts = tuple(fcuts_l)
     def _get_ls(sr: int, prs: tuple[int, ...]) -> Optional[CrossingLinkSummary]:
         if cluster is None or not prs: return None
@@ -935,7 +1102,7 @@ def solve_collective_execution_plan(
         if mp == 0 or not prs or ppf <= 0: return ()
         sep, pset, oe, rel = p_eps[sr], set(pn), [], False
         for pr in prs:
-            paths = fabric.max_flow_paths([sep], [p_eps[pr]], max_hops=3, include_intra_node=use_dev)
+            paths = fabric.max_flow_paths([sep], [p_eps[pr]], max_hops=3, forbidden_nodes=forbidden_relays, include_intra_node=use_dev)
             if not paths or (tbw := sum(bw for _, bw in paths)) <= 0.0: return ()
             rel = rel or any(len(pth) > 1 or any(lk.dst_node not in pset for lk in pth[:-1]) for pth, _ in paths)
             ap = 0
@@ -943,8 +1110,8 @@ def solve_collective_execution_plan(
                 if (cnt := (ppf - ap) if pi + 1 == len(paths) else max(0, min(ppf - ap, int(round(ppf * (bw / tbw)))))) > 0:
                     oe.append({"dst_rank": int(pr), "relay_node": int(pth[0].dst_node) if len(pth) > 1 else 0, "page_start": ap, "page_count": cnt}); ap += cnt
         return tuple(oe) if rel else ()
-    def _solve_st(pms: Sequence[int], sr: int, sg: int, sc: float, allow_s: bool, asl: int, eppf: Optional[int] = None) -> tuple[int, int, int, float, int]:
-        fb = max(1.0, float(sr) * float(cols) * float(wire_ratio))
+    def _solve_st(pms: Sequence[int], sr: int, sg: int, sc: float, allow_s: bool, asl: int, eppf: Optional[int] = None, efb: Optional[float] = None, forced_s: Optional[int] = None) -> tuple[int, int, int, float, int]:
+        fb = max(1.0, float(efb)) if efb is not None else max(1.0, float(sr) * float(cols) * float(wire_ratio))
         ppf = max(1, int(eppf)) if eppf is not None else max(1, int(math.ceil(fb / float(pbytes))))
         bye, max_h, min_h, max_p, max_rel, min_dp, max_emp, min_mh, min_mp, min_db, cohs = False, 0, 0, 0, 0, 1024, 0, float("inf"), float("inf"), float("inf"), set()
         for u in range(ws):
@@ -954,7 +1121,7 @@ def solve_collective_execution_plan(
             if (ls := _get_ls(u, pu)) is None: continue
             max_h, min_h, max_p, max_rel, min_dp, max_emp = max(max_h, int(ls.max_hop)), max(min_h, int(ls.min_hop)), max(max_p, int(ls.n_peers)), max(max_rel, int(ls.n_relayed_peers)), min(min_dp, max(1, int(ls.n_direct_ports))), max(max_emp, int(ls.extra_mp_hops))
             min_mh, min_mp, min_db = min(min_mh, max(1e-6, float(ls.min_hop_bw_gbs))), min(min_mp, max(1e-6, float(ls.mp_bw_gbs))), min(min_db, max(1e-6, float(ls.db_gather_bw_gbs)))
-        if max_p == 0: return (TRANSPORT_DB_GATHER, 1, 0, round(sc, 4), 0)
+        if max_p == 0: return (TRANSPORT_DIRECT_RING, 1, 0, round(sc, 4), 0)
         min_mh = min_mh if math.isfinite(min_mh) else min((float(lk.effective_bw_gbs()) for lk in fabric.links), default=1.0)
         min_mp, min_db, min_dp = (min_mp if math.isfinite(min_mp) else min_mh), (min_db if math.isfinite(min_db) else (min_mp if math.isfinite(min_mp) else min_mh)), max(1, min_dp if min_dp < 1024 else 1)
         cw = 0.0
@@ -969,35 +1136,113 @@ def solve_collective_execution_plan(
             if lab or lba:
                 ea, eb = [p_eps[r] for r in ca], [p_eps[r] for r in cb]
                 cw = max(cw, (lab * fb) / (max(1e-6, _cflow(ea, eb)) * 1e3), (lba * fb) / (max(1e-6, _cflow(eb, ea)) * 1e3))
-        mp_db, _ = solve_multipath_flow(caps, ppf, min_h, min_mh, min_mp, max_emp)
-        bm, bs, bmp, bsl = TRANSPORT_DB_GATHER, 1, int(mp_db), 0
-        bu = sc + max(fb / (max(1e-6, min_mp if mp_db else min_db) * 1e3), cw) + (max_h + (max_emp if mp_db else 0)) * float(caps.hop_alpha_us) + float(caps.db_gather_alpha_us)
+        mp_base, _ = solve_multipath_flow(caps, ppf, min_h, min_mh, min_mp, max_emp)
+        wus_base = max(fb / (max(1e-6, min_mp if mp_base else min_mh) * 1e3), cw if mp_base else cw * (min_mp / max(1e-6, min_mh)))
+        bu = sc + wus_base + (max_h + (max_emp if mp_base else 0)) * float(caps.hop_alpha_us) + float(caps.doorbell_alpha_us)
+        bm, bs, bmp, bsl = TRANSPORT_DIRECT_RING, 1, int(mp_base), gslots if asl >= gslots else 0
         if bye or is_packed_wire or asl < gslots: return (bm, bs, bmp, round(bu, 4), bsl)
-        for s in [1] + ([s for s in range(2, min(mstrips, int(sg), ppf) + 1) if sg % s == 0 and ppf % s == 0 and (ppf // s) % bstride == 0 and gslots * s <= asl] if allow_s and sg >= 2 else []):
-            sp, wrs = max(1, ppf // s), max_p * ((max(1, ppf // s) + bstride - 1) // bstride)
-            if max_h > 1:
-                cwin = int(caps.lane_wr_depth) // max(1, gslots * max(1, max_rel))
-                if wrs > cwin or (max_p * ((ppf + bstride - 1) // bstride)) > cwin: continue
-            elif (wrs + min_dp - 1) // min_dp > int(caps.lane_wr_depth): continue
+        strip_align = min(4, bstride)
+        cand_s = [1] + ([s for s in range(2, min(mstrips, int(sg), ppf) + 1) if sg % s == 0 and ppf % s == 0 and (ppf // s) >= 8 and (ppf // s) % strip_align == 0 and gslots * s <= asl] if allow_s and sg >= 2 else [])
+        if forced_s is not None:
+            fs = int(forced_s)
+            cand_s = [fs] if fs in cand_s else [max((s for s in cand_s if s <= fs), default=1)]
+            bu = float("inf")
+        for s in cand_s:
+            sp = max(1, ppf // s)
             mps, _ = solve_multipath_flow(caps, sp, min_h, min_mh, min_mp, max_emp)
             wus = max(fb / (max(1e-6, min_mp if mps else min_mh) * 1e3), cw if mps else cw * (min_mp / max(1e-6, min_mh)))
             if (ts := (max(sc + wus / s, sc / s + wus) if (sc > 0.0 and s > 1) else (sc + wus)) + (max_h + (max_emp if mps else 0)) * float(caps.hop_alpha_us) + s * float(caps.doorbell_alpha_us) + 0.05 * (s - 1)) < bu - 1e-9:
                 bu, bm, bs, bmp, bsl = ts, TRANSPORT_DIRECT_RING, int(s), int(mps), gslots * int(s)
         return (bm, bs, bmp, round(bu, 4), bsl)
-    def _mk(idx: int, role: str, pm: int, roff: int, rcnt: int, skip: int, res: tuple[int, int, int, float, int], tx: int, src_s: int, own_s: int, dfin: bool, eppf: Optional[int] = None) -> CollectiveStagePlan:
+    def _mk(
+        idx: int, role: str, all_pms: Sequence[int], all_rx_offs: Sequence[int], all_tx_offs: Sequence[int],
+        rcnt: int, skip: int, res: tuple[int, int, int, float, int], src_s: int, own_s: int, dfin: bool,
+        *, eppf: Optional[int] = None, st_ck: str = "allreduce", shard_b_ov: Optional[int] = None,
+        tx_pages_ov: Optional[int] = None, flow_pairs_ov: Optional[Sequence[tuple[int, int, int]]] = None,
+    ) -> CollectiveStagePlan:
         tm, sc, mp, est, sl = res
+        pm = int(all_pms[my_r])
+        roff, tx = int(all_rx_offs[my_r]), int(all_tx_offs[my_r])
         prs = tuple(r for r in range(ws) if r != my_r and (pm == 0 or ((pm >> r) & 1) != 0))
-        ppf = max(1, int(eppf)) if eppf is not None else max(1, int(math.ceil(rcnt * cols * float(wire_ratio) / float(pbytes))))
-        return CollectiveStagePlan(idx, role, pm, roff, rcnt, skip, sc, tm, mp, _route(my_r, prs, ppf, mp), est, tx, src_s, own_s, dfin, sl)
+        sh_b = int(shard_b_ov) if shard_b_ov is not None else max(1, int(round(rcnt * cols * float(wire_ratio))))
+        ppf = max(1, int(eppf)) if eppf is not None else max(1, (sh_b + pbytes - 1) // pbytes)
+        tx_p = int(tx_pages_ov) if tx_pages_ov is not None else ppf
+        if flow_pairs_ov is not None:
+            fpairs = tuple(flow_pairs_ov)
+        else:
+            fpairs = tuple(
+                (u, v, 0) for u in range(ws) for v in range(ws)
+                if u != v and (int(all_pms[u]) == 0 or ((int(all_pms[u]) >> v) & 1) != 0)
+            )
+        fslices = _build_stage_flow_slices(
+            fabric, p_eps, fpairs, shard_pages=ppf, strip_count=sc, multipath=mp, stage_idx=idx, use_dev=use_dev,
+        )
+        return CollectiveStagePlan(
+            idx, role, pm, roff, rcnt, skip, sc, tm, mp, _route(my_r, prs, ppf, mp), est, tx, src_s, own_s, dfin, sl,
+            collective_kind=st_ck, shard_bytes=sh_b, shard_pages=ppf, tx_pages=tx_p,
+            all_peer_masks=tuple(int(x) for x in all_pms),
+            all_rx_row_offsets=tuple(int(x) for x in all_rx_offs),
+            all_tx_row_offsets=tuple(int(x) for x in all_tx_offs),
+            flow_slices=fslices, root_rank=int(root_rank) % ws, src_rank=int(src_rank) % ws, dst_rank=int(dst_rank) % ws,
+        )
 
-    best, fmask = None, (1 << ws) - 1
-    for chain in (_enumerate_divisor_chains(ws, max_depth=3) if (allow_factorize and not is_packed_wire) else [()]):
+    fmask = (1 << ws) - 1
+    if ck != "allreduce":
+        rr, sr_p, dr_p = int(root_rank) % ws, int(src_rank) % ws, int(dst_rank) % ws
+        if ck == "reducescatter":
+            sh_b = tot_out_b if tot_in_b >= ws * tot_out_b else max(1, tot_in_b // ws)
+            sh_p = max(1, (sh_b + pbytes - 1) // pbytes)
+            tx_p = ws * sh_p
+            pms_c = [fmask] * ws
+            fpairs_c = [(u, v, v * sh_p) for u in range(ws) for v in range(ws) if u != v]
+            st_allow_s = False
+        elif ck == "allgather":
+            sh_b = tot_in_b if tot_out_b >= ws * tot_in_b else max(1, tot_out_b // ws)
+            sh_p = max(1, (sh_b + pbytes - 1) // pbytes)
+            tx_p = sh_p
+            pms_c = [fmask] * ws
+            fpairs_c = [(u, v, 0) for u in range(ws) for v in range(ws) if u != v]
+            st_allow_s = False
+        elif ck == "all_to_all":
+            sh_b = max(1, min(tot_in_b, tot_out_b) // ws)
+            sh_p = max(1, (sh_b + pbytes - 1) // pbytes)
+            tx_p = ws * sh_p
+            pms_c = [fmask] * ws
+            fpairs_c = [(u, v, v * sh_p) for u in range(ws) for v in range(ws) if u != v]
+            st_allow_s = False
+        elif ck == "broadcast":
+            sh_b = max(1, min(tot_in_b, tot_out_b))
+            sh_p = max(1, (sh_b + pbytes - 1) // pbytes)
+            tx_p = sh_p
+            pms_c = [fmask if u == rr else ((1 << u) | (1 << rr)) for u in range(ws)]
+            fpairs_c = [(rr, v, 0) for v in range(ws) if v != rr]
+            st_allow_s = bool(allow_strips)
+        elif ck == "p2p":
+            sh_b = max(1, min(tot_in_b, tot_out_b))
+            sh_p = max(1, (sh_b + pbytes - 1) // pbytes)
+            tx_p = sh_p
+            pms_c = [((1 << sr_p) | (1 << dr_p)) if u in (sr_p, dr_p) else (1 << u) for u in range(ws)]
+            fpairs_c = [] if sr_p == dr_p else [(sr_p, dr_p, 0)]
+            st_allow_s = bool(allow_strips)
+        else:
+            raise ValueError(f"Unsupported collective_kind={collective_kind!r}")
+        res = _solve_st(pms_c, rows, max(1, int(grid_row)), comp_us, st_allow_s, rem_sl0, sh_p, float(sh_b), forced_strip_count)
+        st0 = _mk(0, "flat", pms_c, [0] * ws, [0] * ws, int(rows), 0, res, -1, -1, True, eppf=sh_p, st_ck=ck, shard_b_ov=sh_b, tx_pages_ov=tx_p, flow_pairs_ov=fpairs_c)
+        return CollectiveExecutionPlan((st0,), round(res[3], 4), int(bn_nid), res[1], tuple(pn), ck, ws, tot_in_b, tot_out_b, max(1, int(elem_bytes)), row_bytes_v)
+
+    best = None
+    for chain in (_enumerate_divisor_chains(ws, max_depth=3) if (allow_factorize and not is_packed_wire and forced_strip_count is None) else [()]):
         if chain:
             pg = math.prod(chain)
             if rows % pg != 0 or (lh := rows // pg) < 1 or (lh * cols * max(1, int(elem_bytes))) % pbytes != 0 or (lh * cols) % min_fq != 0: continue
         if not chain:
-            res = _solve_st([fmask] * ws, rows, max(1, int(grid_row)), comp_us, bool(allow_strips), rem_sl0, pages_per_frame_override)
-            cand = CollectiveExecutionPlan((_mk(0, "flat", fmask, 0, int(rows), 0, res, 0, -1, -1, True, pages_per_frame_override),), round(res[3], 4), int(bn_nid), res[1])
+            sh_b_f = max(1, min(tot_in_b, tot_out_b)) if in_bytes is not None else max(1, int(round(rows * cols * float(wire_ratio))))
+            ep_f = pages_per_frame_override if pages_per_frame_override is not None else max(1, (sh_b_f + pbytes - 1) // pbytes)
+            res = _solve_st([fmask] * ws, rows, max(1, int(grid_row)), comp_us, bool(allow_strips), rem_sl0, ep_f, float(sh_b_f), forced_strip_count)
+            cand = CollectiveExecutionPlan(
+                (_mk(0, "flat", [fmask] * ws, [0] * ws, [0] * ws, int(rows), 0, res, -1, -1, True, eppf=ep_f, st_ck="allreduce", shard_b_ov=sh_b_f),),
+                round(res[3], 4), int(bn_nid), res[1], tuple(pn), "allreduce", ws, tot_in_b, tot_out_b, max(1, int(elem_bytes)), row_bytes_v,
+            )
             if best is None or cand.est_us < best.est_us - 1e-9: best = cand
             continue
         cohs, lvls, valid = [all_r], [], True
@@ -1017,27 +1262,30 @@ def solve_collective_execution_plan(
         _rms = lambda li, gl, ri: [(1 << u) if (pp := _round_robin_partner(gl, ri, rg[li][u][1])) is None else ((1 << u) | (1 << rg[li][u][0][pp])) for u in range(ws)]
         stages, rsl, cus, pout = [], rem_sl0, 0.0, -1
         for li, gl in enumerate(chain):
-            sh, nr, ss, os_i, my_p, my_b = srl[li + 1], (gl - 1 if gl % 2 == 0 else gl), pout, pout, rg[li][my_r][1], rb[li][my_r]
+            sh, nr, ss, os_i = srl[li + 1], (gl - 1 if gl % 2 == 0 else gl), pout, pout
             for ri in range(nr):
                 pm = _rms(li, gl, ri); res = _solve_st(pm, sh, 1, 0.0, False, rsl); rsl, cus = max(0, rsl - res[4]), cus + res[3]
-                pp = _round_robin_partner(gl, ri, my_p)
-                stages.append(_mk(len(stages), "reduce_scatter", pm[my_r], my_b + my_p * sh, sh, 0, res, my_b + (my_p if pp is None else pp) * sh, ss, os_i, False)); os_i = len(stages) - 1
+                rx_offs = [rb[li][u] + rg[li][u][1] * sh for u in range(ws)]
+                tx_offs = [rb[li][u] + (rg[li][u][1] if (pp_u := _round_robin_partner(gl, ri, rg[li][u][1])) is None else pp_u) * sh for u in range(ws)]
+                stages.append(_mk(len(stages), "reduce_scatter", pm, rx_offs, tx_offs, sh, 0, res, ss, os_i, False, st_ck="allreduce")); os_i = len(stages) - 1
             pout = os_i
         lh, pmc = srl[-1], [0] * ws
         for coh in cohs:
             cm = sum(1 << u for u in coh)
             for u in coh: pmc[u] = cm
         res = _solve_st(pmc, lh, 1, 0.0, False, rsl); rsl, cus = max(0, rsl - res[4]), cus + res[3]
-        stages.append(_mk(len(stages), "cut_exchange", pmc[my_r], rb[-1][my_r], lh, 0, res, rb[-1][my_r], pout, pout, True))
+        cut_offs = [rb[-1][u] for u in range(ws)]
+        stages.append(_mk(len(stages), "cut_exchange", pmc, cut_offs, cut_offs, lh, 0, res, pout, pout, True, st_ck="allreduce"))
         for li in range(len(chain) - 1, -1, -1):
             gl, sh = chain[li], srl[li + 1]
-            nr, my_p, my_b = (gl - 1 if gl % 2 == 0 else gl), rg[li][my_r][1], rb[li][my_r]
-            tx = my_b + my_p * sh
+            nr = gl - 1 if gl % 2 == 0 else gl
             for ri in range(nr):
                 pm = _rms(li, gl, ri); res = _solve_st(pm, sh, 1, 0.0, False, rsl); rsl, cus = max(0, rsl - res[4]), cus + res[3]
-                pp = _round_robin_partner(gl, ri, my_p); bye = pp is None
-                stages.append(_mk(len(stages), "all_gather", pm[my_r], tx if bye else (my_b + pp * sh), sh, 0 if bye else 2, res, tx, -1, -1, not bye))
-        if best is None or (cand := CollectiveExecutionPlan(tuple(stages), round(comp_us + cus, 4), int(bn_nid), 1)).est_us < best.est_us - 1e-9: best = cand
+                tx_offs = [rb[li][u] + rg[li][u][1] * sh for u in range(ws)]
+                rx_offs = [tx_offs[u] if (pp_u := _round_robin_partner(gl, ri, rg[li][u][1])) is None else (rb[li][u] + pp_u * sh) for u in range(ws)]
+                pp_me = _round_robin_partner(gl, ri, rg[li][my_r][1]); bye = pp_me is None
+                stages.append(_mk(len(stages), "all_gather", pm, rx_offs, tx_offs, sh, 0 if bye else 2, res, -1, -1, not bye, st_ck="allreduce"))
+        if best is None or (cand := CollectiveExecutionPlan(tuple(stages), round(comp_us + cus, 4), int(bn_nid), 1, tuple(pn), "allreduce", ws, tot_in_b, tot_out_b, max(1, int(elem_bytes)), row_bytes_v)).est_us < best.est_us - 1e-9: best = cand
     assert best is not None
     return best
 
@@ -1097,7 +1345,7 @@ __all__ = [
     "CollectiveExecutionPlan", "CollectiveOp", "CollectiveStagePlan", "CollectiveStageToken",
     "ConcurrentTileTransferSchedule", "DirectPhaseEdge", "FabricTileTransferSchedule", "FlowClass",
     "InterconnectFabric", "InterconnectLink", "LinearTypestateError", "MemorySpace", "OrthoTransformKind",
-    "PCIE5_X16_P2P_LINK", "Placement", "RowOpKind", "StratumPackKind", "SyncDomain", "TB5_MESH0_RDMA_LINK",
+    "PCIE5_X16_P2P_LINK", "Placement", "RowOpKind", "StageFlowSlice", "StratumPackKind", "SyncDomain", "TB5_MESH0_RDMA_LINK",
     "TileIndexMap", "TileIndexMapKind", "TileOpExpr", "TileStageToken", "TileTransferEdge",
     "TileTransferGraph", "TileTransferOp", "TileTransferToken", "TransferMechanism", "VirtualChannel",
     "WIRE_CODEC_BF16", "WIRE_CODEC_HAD6_PK", "WIRE_CODEC_HAD8", "WIRE_CODEC_HAD8_GATHER", "WIRE_CODEC_RAW_U8",

@@ -141,6 +141,7 @@ from .abi_schema import (
 )
 from .algebra import ALG_C0_COMM, ALG_C1_LIFTED, ALG_C2_INTERVAL, ALG_NONE
 from .basis_gauge_types import IDENTITY_BASIS, RAD_FWHT64_BASIS, OrthoBasis, OrthoKind
+from .solver_ledger import EMPTY_SOLVER_LEDGER, SolverLedger, require_solver_ledger
 from .codec_algebra import (
     ATOM_INT8,
     ATOM_RVQ_27B,
@@ -289,7 +290,31 @@ class MeshIRGraph:
     pass_log: list[str] = field(default_factory=list)
     preds: dict[int, frozenset[int]] = field(default_factory=dict)
     metadata: dict[str, Any] = field(default_factory=dict)
+    solver_ledger: SolverLedger = field(default_factory=lambda: EMPTY_SOLVER_LEDGER)
     _non_collective_preds: dict[int, frozenset[int]] = field(default_factory=dict, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        require_solver_ledger(self.solver_ledger, context="MeshIRGraph")
+
+    def derive(
+        self,
+        *,
+        nodes: list[IRNode] | None = None,
+        values: dict[str, IRValue] | None = None,
+        pass_log: list[str] | None = None,
+        metadata: dict[str, Any] | None = None,
+        solver_ledger: SolverLedger | None = None,
+        pass_name: str = "MeshIRGraph.derive",
+    ) -> MeshIRGraph:
+        eff_ledger = self.solver_ledger if solver_ledger is None else require_solver_ledger(solver_ledger, context=pass_name)
+        eff_ledger.assert_preserves(self.solver_ledger, pass_name=pass_name)
+        return MeshIRGraph(
+            nodes=list(self.nodes) if nodes is None else nodes,
+            values=dict(self.values) if values is None else values,
+            pass_log=list(self.pass_log) if pass_log is None else pass_log,
+            metadata=dict(self.metadata) if metadata is None else metadata,
+            solver_ledger=eff_ledger,
+        )
 
     def _root_buffer_name(self, val_name: str) -> str:
         cur, seen = val_name, set()

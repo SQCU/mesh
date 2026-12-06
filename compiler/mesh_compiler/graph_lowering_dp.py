@@ -44,6 +44,10 @@ from .magnitude_ir import (
     CodedIR, EdgeTimingDual, _decompose_codec_for_lowering, _is_zero_codec_expr,
     coded_ir_to_mesh_ir_graph, require_coded_ir,
 )
+from .solver_ledger import (
+    EMPTY_SOLVER_LEDGER, SCOPE_EXECUTION_BACKEND, SCOPE_LOWERING, SCOPE_VERIFICATION,
+    SolverLedger, require_solver_ledger,
+)
 from .numerics_ir import (
     IRNode, IRValue, MG_BUF_WEIGHT, MG_OP_AIR_KERNEL, MG_OP_ALLREDUCE, MG_OP_CONCAT,
     MG_OP_CROSSING_SUM_NORM, MG_OP_CROSSING_SUM_SCONV, MG_OP_DRAFT_GATHER_GQA_FWD,
@@ -1091,6 +1095,10 @@ class SolvedTileGraph:
     sync_edges: tuple[SyncEdge, ...] = ()
     error_budget: ErrorBudget = field(default_factory=ErrorBudget)
     error_certificate: ErrorCertificate = field(default_factory=ErrorCertificate.identity)
+    solver_ledger: SolverLedger = field(default_factory=lambda: EMPTY_SOLVER_LEDGER)
+
+    def __post_init__(self) -> None:
+        require_solver_ledger(self.solver_ledger, context="SolvedTileGraph")
 
     def to_page_table_entry(self, program_id: str, *, phase_start: int = 0) -> ProgramPageTableEntry:
         return ProgramPageTableEntry(program_id, phase_start, self.buffer_lifetimes, (), self.persistent_state_ports)
@@ -1134,6 +1142,195 @@ def _infer_solved_op_scratch_specs(op_step: int, sop: SolvedTileOp, edge_shape: 
     return infer_op_scratch_specs(op_step, sop.op_id, sop.lowering_isa.value, batch=batch, m=m_dim, n=n_dim, d_state=d_state or n_dim, head_dim=head_dim or n_dim, q_len=q_len or m_dim, split_factor=int(sop.plan.split_factor) if sop.plan is not None else 1, needs_gate_up_scratch=(sop.op_kind == "gate_up_act" and len(sop.out_edges) < 2), needs_fa4_lse_scratch=(sop.op_kind == "draft_gather_gqa_fwd" and len(sop.out_edges) < 2))
 
 
+def _cluster_to_interconnect_fabric(cluster: ClusterGraph, caps: DmaDriverCaps | None) -> Any:
+    from .fabric_flow_ir import InterconnectFabric, InterconnectLink, SyncDomain, TransferMechanism
+
+    links: list[InterconnectLink] = []
+    idx = 0
+    for u, nbrs in cluster.topology.adj.items():
+        for v, dlk in nbrs.items():
+            nc = max(1, int(getattr(dlk, "cables", 1)))
+            per_bw = float(dlk.rate_gbs) / float(nc)
+            lat = float(getattr(dlk, "latency_us", 2.9))
+            for ci in range(nc):
+                links.append(
+                    InterconnectLink(
+                        f"cluster_c{ci}_n{u}_to_n{v}_{idx}", "direct-nhi", per_bw, lat,
+                        True, 8, int(u), int(v), 0, 0, per_bw, per_bw,
+                        TransferMechanism.TB5_MESH0_RDMA_WRITE, SyncDomain.MTL_SHARED_EVENT,
+                    )
+                )
+                idx += 1
+    arches = {int(nid): arch for nid, arch in cluster.nodes if isinstance(nid, int)}
+    return InterconnectFabric("cluster_fabric", tuple(links), dma_caps=caps, node_arches=arches)
+
+
+def _solve_collective_plans_into_ledger(
+    ledger: SolverLedger,
+    final_ops: Sequence[SolvedTileOp],
+    final_edges: Mapping[str, SolvedTileEdge],
+    node: NodeArch,
+    *,
+    world_size: int,
+    rank: int,
+    participants: Sequence[Any] | None,
+    fabric: Any,
+    cluster: ClusterGraph | None,
+    dma_caps: DmaDriverCaps | None,
+    forced_strip_count: int | None,
+) -> SolverLedger:
+    transfer_ops = [op for op in final_ops if op.op_kind == "transfer"]
+    if not transfer_ops:
+        return ledger
+    eff_ws = int(world_size)
+    if participants is not None:
+        eff_ws = max(eff_ws, len(participants))
+    elif cluster is not None and cluster.world_size > 1:
+        eff_ws = max(eff_ws, int(cluster.world_size))
+    if eff_ws <= 1:
+        return ledger
+
+    from .fabric_flow_ir import InterconnectFabric, Placement, solve_collective_execution_plan
+
+    eff_caps: DmaDriverCaps | None = dma_caps or ledger.get("dma_caps", "graph")
+    eff_fab: InterconnectFabric | None = fabric if isinstance(fabric, InterconnectFabric) else ledger.get("fabric_topology", "graph")
+    eff_cl: ClusterGraph | None = cluster if cluster is not None else ledger.get("cluster_placement", "graph")
+    live_stat: Mapping[str, Any] | None = None
+    if eff_fab is None and eff_cl is not None and eff_cl.topology.adj:
+        eff_fab = _cluster_to_interconnect_fabric(eff_cl, eff_caps)
+    if eff_fab is None:
+        from .bridge import probe_live_mesh0_stat
+
+        live_stat = probe_live_mesh0_stat()
+        if isinstance(live_stat, Mapping) and live_stat.get("up"):
+            eff_fab = InterconnectFabric.from_mesh_stat(live_stat, fallback_node_arch=node)
+    if eff_fab is None:
+        return ledger
+    if eff_caps is None:
+        eff_caps = eff_fab.dma_caps or DmaDriverCaps.default_mesh0()
+
+    eff_parts: tuple[Placement, ...]
+    if participants is not None:
+        eff_parts = tuple(p if isinstance(p, Placement) else Placement(int(p), 0) for p in participants)
+    elif eff_cl is not None and len(eff_cl.node_ids) >= eff_ws:
+        eff_parts = tuple(Placement(int(n), 0) for n in eff_cl.node_ids[:eff_ws])
+    else:
+        nids: list[int] = []
+        if isinstance(live_stat, Mapping):
+            nids = [int(n) for n in ((live_stat.get("map") or {}).get("nodes") or ())]
+        if len(nids) < eff_ws:
+            seen_n: set[int] = set(nids)
+            for lk in eff_fab.links:
+                for ep in (int(lk.src_node), int(lk.dst_node)):
+                    if ep not in seen_n:
+                        seen_n.add(ep); nids.append(ep)
+        if len(nids) < eff_ws:
+            return ledger
+        eff_parts = tuple(Placement(n, 0) for n in nids[:eff_ws])
+
+    ledger = ledger.with_property(
+        "fabric_topology", "graph", eff_fab,
+        producer="graph_lowering_dp.compile_to_solved_tile_graph",
+        consumer_scope=SCOPE_EXECUTION_BACKEND, allow_refine=True,
+    )
+    ledger = ledger.with_property(
+        "dma_caps", "graph", eff_caps,
+        producer="graph_lowering_dp.compile_to_solved_tile_graph",
+        consumer_scope=SCOPE_EXECUTION_BACKEND, allow_refine=True,
+    )
+
+    edge_consumers: dict[str, int] = {}
+    for op in final_ops:
+        for e in op.in_edges:
+            edge_consumers[e] = edge_consumers.get(e, 0) + 1
+    prod_by_edge: dict[str, SolvedTileOp] = {}
+    for op in final_ops:
+        for e in op.out_edges:
+            prod_by_edge[e] = op
+
+    rem_slots = max(1, int(eff_caps.direct_ring_slots) - 1)
+    for op in transfer_ops:
+        if not op.in_edges or not op.out_edges:
+            continue
+        in_e = final_edges[op.in_edges[0]]
+        out_e = final_edges[op.out_edges[0]]
+        ir_a = dict(op.orig_ir_node.attrs) if (op.orig_ir_node is not None and isinstance(getattr(op.orig_ir_node, "attrs", None), Mapping)) else {}
+        tm_a = dict(op.tile_program.metadata) if op.tile_program is not None else {}
+        ma = {**tm_a, **ir_a, **dict(op.attrs)}
+        ck = str(ma.get("collective_kind", ma.get("transfer_kind", "allreduce"))).strip().lower()
+        if ck in ("all_reduce", "reduce", "sum"):
+            ck = "allreduce"
+        elif ck in ("reduce_scatter", "reducescatter"):
+            ck = "reducescatter"
+        elif ck in ("all_gather", "allgather"):
+            ck = "allgather"
+        elif ck in ("alltoall", "all_to_all"):
+            ck = "all_to_all"
+        elif ck in ("bcast", "broadcast"):
+            ck = "broadcast"
+        elif ck in ("sendrecv", "send_recv", "send", "recv", "p2p"):
+            ck = "p2p"
+        root_r = int(ma.get("root_rank", ma.get("root", 0)))
+        src_r = int(ma.get("src_rank", ma.get("src", 0)))
+        dst_r = int(ma.get("dst_rank", ma.get("dst", (src_r + 1) % len(eff_parts))))
+        elem_b = 4 if in_e.state.is_f32 else 2
+        in_b = max(elem_b, int(in_e.nbytes))
+        out_b = max(elem_b, int(out_e.nbytes))
+        shp = in_e.shape if ck != "reducescatter" else out_e.shape
+        if len(shp) >= 2:
+            rows = max(1, int(math.prod(max(1, int(d)) for d in shp[:-1])))
+            cols = max(1, int(shp[-1]))
+        else:
+            nel = max(1, (min(in_b, out_b) // elem_b))
+            if nel >= 64 and nel % 64 == 0:
+                rows, cols = nel // 64, 64
+            else:
+                rows, cols = 1, nel
+
+        prod_op = prod_by_edge.get(op.in_edges[0])
+        has_fused_prod = (
+            prod_op is not None
+            and not prod_op.is_inserted_seam
+            and prod_op.op_kind in ("linear", "wcodec_linear", "air_kernel", "matmul", "gemm")
+            and edge_consumers.get(op.in_edges[0], 0) == 1
+            and ck in ("allreduce", "broadcast", "p2p")
+        )
+        grid_row = 1
+        prod_us = 0.0
+        if has_fused_prod and prod_op is not None:
+            prod_us = max(0.0, float(prod_op.est_us))
+            raw_bm = getattr(prod_op.plan, "bm", getattr(prod_op.plan, "tile_m", 32)) if prod_op.plan is not None else 32
+            tm_val = int(raw_bm) if int(raw_bm) > 0 else 32
+            if prod_op.lowering_isa.value == "apple_air_split_reduce":
+                grid_row = max(1, rows)
+            else:
+                grid_row = max(1, (rows + tm_val - 1) // tm_val)
+
+        up_cplan = ledger.get("crossing_transport", op.op_id)
+        eff_forced_s = forced_strip_count
+        if eff_forced_s is None and up_cplan is not None and getattr(up_cplan, "strip_count", None) is not None and has_fused_prod:
+            eff_forced_s = None  # let solve_collective_execution_plan optimize strips jointly with factorization
+
+        cexec = solve_collective_execution_plan(
+            rows=rows, cols=cols, elem_bytes=elem_b, wire_ratio=float(elem_b), is_packed_wire=False,
+            grid_row=grid_row, producer_compute_us=prod_us, fabric=eff_fab, participants=eff_parts,
+            rank=int(rank), node_arches={int(p.node_id): node for p in eff_parts}, dma_caps=eff_caps,
+            remaining_ring_slots=rem_slots, allow_factorize=(not has_fused_prod and ck == "allreduce"),
+            allow_strips=has_fused_prod, collective_kind=ck, root_rank=root_r, src_rank=src_r, dst_rank=dst_r,
+            in_bytes=in_b, out_bytes=out_b, forced_strip_count=eff_forced_s,
+        )
+        rem_slots = max(0, rem_slots - sum(int(st.ring_slots_used) for st in cexec.stages))
+        derived = (("crossing_transport", op.op_id),) if up_cplan is not None else ()
+        ledger = ledger.with_property(
+            "collective_execution", op.op_id, cexec,
+            producer="fabric_flow_ir.solve_collective_execution_plan",
+            consumer_scope=SCOPE_EXECUTION_BACKEND,
+            derived_from=derived,
+            allow_refine=True,
+        )
+    return ledger
+
+
 def compile_to_solved_tile_graph(
     ir_graph: MeshIRGraph | CodedIR, node: NodeArch, *,
     candidate_states: Sequence[EdgeReprState] | None = None, input_names: Sequence[str] | None = None,
@@ -1144,24 +1341,42 @@ def compile_to_solved_tile_graph(
     timing_duals_summary: Mapping[str, Mapping[str, Any]] | None = None, cluster: ClusterGraph | None = None,
     dma_caps: DmaDriverCaps | None = None, fabric: Any = None, transport_profile: TransportProfile | None = None,
     error_budget: ErrorBudget | None = None, weight_codecs: Mapping[str, CodecExpr] | None = None,
+    world_size: int = 1, rank: int = 0, participants: Sequence[Any] | None = None,
+    forced_strip_count: int | None = None,
 ) -> SolvedTileGraph:
     """Compile a ``MeshIRGraph`` or sealed ``CodedIR`` into a seam-closed ``SolvedTileGraph``."""
     if not isinstance(ir_graph, MeshIRGraph):
-        return compile_coded_ir_to_solved_tile_graph(require_coded_ir(ir_graph), node, candidate_states=candidate_states, input_names=input_names, output_names=output_names, memory_budget_bytes=memory_budget_bytes, enforce_weight_basis=enforce_weight_basis, run_egraph=run_egraph, state_pairs=state_pairs, persistent_ports=persistent_ports, cluster=cluster, dma_caps=dma_caps, fabric=fabric, transport_profile=transport_profile, error_budget=error_budget)
+        return compile_coded_ir_to_solved_tile_graph(
+            require_coded_ir(ir_graph), node, candidate_states=candidate_states, input_names=input_names,
+            output_names=output_names, memory_budget_bytes=memory_budget_bytes, enforce_weight_basis=enforce_weight_basis,
+            run_egraph=run_egraph, state_pairs=state_pairs, persistent_ports=persistent_ports, cluster=cluster,
+            dma_caps=dma_caps, fabric=fabric, transport_profile=transport_profile, error_budget=error_budget,
+            world_size=world_size, rank=rank, participants=participants, forced_strip_count=forced_strip_count,
+        )
+    parent_ledger = require_solver_ledger(ir_graph.solver_ledger, context="compile_to_solved_tile_graph")
+    eff_cluster = cluster if cluster is not None else parent_ledger.get("cluster_placement", "graph")
+    eff_dma_caps = dma_caps if dma_caps is not None else parent_ledger.get("dma_caps", "graph")
+    eff_fabric = fabric if fabric is not None else parent_ledger.get("fabric_topology", "graph")
     eff_duals = {k: dict(v) for k, v in timing_duals_summary.items()} if timing_duals_summary is not None else None
     eff_digest = extensive_digest if extensive_digest is not None else (ir_graph.metadata.get("extensive_digest") if isinstance(ir_graph.metadata.get("extensive_digest"), str) else None)
     egraph_rep = canonicalize_graph_via_egraph(ir_graph) if (run_egraph and ir_graph.nodes) else None
     mg: MeshIRGraph = fuse_epilogue_and_transfer_ops(ir_graph, node=node, output_names=output_names) if ir_graph.nodes else ir_graph
-    dp_plan = solve_graph_lowering_plan(mg, node, candidate_states=candidate_states, enforce_weight_basis=enforce_weight_basis, output_names=output_names, pinned_edge_states=pinned_edge_states, cluster=cluster, dma_caps=dma_caps, fabric=fabric, transport_profile=transport_profile)
+    dp_plan = solve_graph_lowering_plan(mg, node, candidate_states=candidate_states, enforce_weight_basis=enforce_weight_basis, output_names=output_names, pinned_edge_states=pinned_edge_states, cluster=eff_cluster, dma_caps=eff_dma_caps, fabric=eff_fabric, transport_profile=transport_profile)
     eff_budget = error_budget if error_budget is not None else ErrorBudget()
     err_cert = ErrorCertificate.identity()
     err_cert.verify_within_budget(eff_budget, context="compile_to_solved_tile_graph")
 
+    ledger = mg.solver_ledger.with_property(
+        "error_certificate", "graph", err_cert,
+        producer="graph_lowering_dp.compile_to_solved_tile_graph",
+        consumer_scope=SCOPE_VERIFICATION, allow_refine=True,
+    )
     if not mg.nodes:
         e_ports = list(persistent_ports)
         seen_p = {(p.in_edge, p.out_edge) for p in e_ports}
         e_ports.extend(PersistentStatePort(f"state_{ie}", ie, oe, max(int(getattr(mg.values.get(ie), "nbytes", 0)), int(getattr(mg.values.get(oe), "nbytes", 0)))) for ie, oe in state_pairs if (ie, oe) not in seen_p)
-        return SolvedTileGraph(node.sku_id, (), {}, (), (), (), pass_allocate_wave_arena_slots((), max_activation_bytes=memory_budget_bytes), 0, dp_plan, 0, 0, 0, 0.0, persistent_state_ports=tuple(e_ports), egraph_report=egraph_rep, extensive_digest=eff_digest, timing_duals_summary=eff_duals, error_budget=eff_budget, error_certificate=err_cert)
+        ledger.assert_preserves(parent_ledger, pass_name="compile_to_solved_tile_graph(empty)")
+        return SolvedTileGraph(node.sku_id, (), {}, (), (), (), pass_allocate_wave_arena_slots((), max_activation_bytes=memory_budget_bytes), 0, dp_plan, 0, 0, 0, 0.0, persistent_state_ports=tuple(e_ports), egraph_report=egraph_rep, extensive_digest=eff_digest, timing_duals_summary=eff_duals, error_budget=eff_budget, error_certificate=err_cert, solver_ledger=ledger)
 
     specs = _infer_specs_for_graph(mg)
     topo, dedges = _extract_dataflow_dag(mg, specs)
@@ -1371,7 +1586,19 @@ def compile_to_solved_tile_graph(
             if ed.is_weight or ed.state.exec_codomain in ("i32", "u32", "i64") or (op.op_kind in _INDEX_MAP_OPS and ed.state.is_identity_basis) or (op.op_kind in _C2_SCAN_OPS and ei == 0 and len(op.in_edges) >= 2 and ed.state == STD_F32_STATE) or (op.op_kind == "recurrent_carry" and ei in (1, 2)): continue
             if ed.state != op.in_state: raise RuntimeError(f"Representation mismatch at {op.op_id!r} ({op.op_kind}): {enm!r} {ed.state.pretty()} != {op.in_state.pretty()}")
     sync_edges = derive_sync_edges_from_ops(final_ops, is_apple=("metal" in node.backend.lower() or node.backend.lower().startswith(("as5", "apple"))))
-    return SolvedTileGraph(node.sku_id, tuple(final_ops), final_edges, tuple(in_list), tuple(out_list), tuple(w_list), arena, int(arena.peak_activation_bytes), dp_plan, sum(1 for s in dp_plan.seams if s.fused), sum(1 for o in final_ops if o.is_inserted_seam), int(dp_plan.eliminated_seam_bytes), float(dp_plan.eliminated_seam_us), tuple(all_sc), sc_off, all_lt, tuple(rports), egraph_rep, eff_digest, eff_duals, sync_edges, eff_budget, err_cert)
+    for op in final_ops:
+        if op.orig_ir_node is not None and isinstance(getattr(op.orig_ir_node, "attrs", None), Mapping):
+            orig_nid = op.orig_ir_node.attrs.get("node_id")
+            if isinstance(orig_nid, str) and orig_nid and orig_nid != op.op_id:
+                ledger = ledger.remap_target(orig_nid, op.op_id, reason="compile_to_solved_tile_graph.op_id")
+    ledger = _solve_collective_plans_into_ledger(
+        ledger, final_ops, final_edges, node,
+        world_size=world_size, rank=rank, participants=participants,
+        fabric=eff_fabric, cluster=eff_cluster, dma_caps=eff_dma_caps,
+        forced_strip_count=forced_strip_count,
+    )
+    ledger.assert_preserves(parent_ledger, pass_name="compile_to_solved_tile_graph")
+    return SolvedTileGraph(node.sku_id, tuple(final_ops), final_edges, tuple(in_list), tuple(out_list), tuple(w_list), arena, int(arena.peak_activation_bytes), dp_plan, sum(1 for s in dp_plan.seams if s.fused), sum(1 for o in final_ops if o.is_inserted_seam), int(dp_plan.eliminated_seam_bytes), float(dp_plan.eliminated_seam_us), tuple(all_sc), sc_off, all_lt, tuple(rports), egraph_rep, eff_digest, eff_duals, sync_edges, eff_budget, err_cert, solver_ledger=ledger)
 
 
 def compile_coded_ir_to_solved_tile_graph(
@@ -1382,6 +1609,8 @@ def compile_coded_ir_to_solved_tile_graph(
     timing_duals: Mapping[str, EdgeTimingDual] | None = None, cluster: ClusterGraph | None = None,
     dma_caps: DmaDriverCaps | None = None, fabric: Any = None, transport_profile: TransportProfile | None = None,
     error_budget: ErrorBudget | None = None, weight_codecs: Mapping[str, CodecExpr] | None = None,
+    world_size: int = 1, rank: int = 0, participants: Sequence[Any] | None = None,
+    forced_strip_count: int | None = None,
 ) -> SolvedTileGraph:
     """Strictly sealed ``CodedIR -> SolvedTileGraph`` lowering boundary."""
     cir = require_coded_ir(coded_ir)
@@ -1394,7 +1623,16 @@ def compile_coded_ir_to_solved_tile_graph(
         if lbws := [float(d.link_gbs) for d in duals.values() if float(getattr(d, "link_gbs", 0.0)) > 0.0]:
             mg.metadata["link_gbs"] = min(lbws)
     dsumm = {eid: {"shadow_price_us_per_byte": round(float(d.shadow_price_us_per_byte), 12), "slack_us": round(float(d.slack_us), 6), "contended_units": tuple(d.contended_units), "is_critical": bool(d.is_critical)} for eid, d in duals.items()} if duals else None
-    return compile_to_solved_tile_graph(mg, node_arch, candidate_states=cands, input_names=input_names, output_names=output_names, memory_budget_bytes=memory_budget_bytes, enforce_weight_basis=enforce_weight_basis, run_egraph=run_egraph, state_pairs=state_pairs, persistent_ports=persistent_ports, pinned_edge_states=pinned, extensive_digest=cir.alg_ir.structural_hash(), timing_duals_summary=dsumm, cluster=cluster, dma_caps=dma_caps, fabric=fabric, transport_profile=transport_profile, error_budget=error_budget)
+    solved = compile_to_solved_tile_graph(
+        mg, node_arch, candidate_states=cands, input_names=input_names, output_names=output_names,
+        memory_budget_bytes=memory_budget_bytes, enforce_weight_basis=enforce_weight_basis, run_egraph=run_egraph,
+        state_pairs=state_pairs, persistent_ports=persistent_ports, pinned_edge_states=pinned,
+        extensive_digest=cir.alg_ir.structural_hash(), timing_duals_summary=dsumm, cluster=cluster,
+        dma_caps=dma_caps, fabric=fabric, transport_profile=transport_profile, error_budget=error_budget,
+        world_size=world_size, rank=rank, participants=participants, forced_strip_count=forced_strip_count,
+    )
+    solved.solver_ledger.assert_preserves(cir.solver_ledger, pass_name="compile_coded_ir_to_solved_tile_graph")
+    return solved
 
 
 def solve_tile_graph(ir_graph: MeshIRGraph | CodedIR, node: NodeArch, **kwargs: Any) -> SolvedTileGraph:

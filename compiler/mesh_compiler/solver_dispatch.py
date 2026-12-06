@@ -15,6 +15,7 @@ from typing import Any, Callable
 from .basis_gauge_types import type_check_program
 from .contract_ir import EpilogueSpec, TensorAtom
 from .graph_lowering_dp import SolvedTileGraph, SolvedTileOp
+from .solver_ledger import EMPTY_SOLVER_LEDGER, SolverLedger, require_solver_ledger
 from .hardware_model import NodeArch
 from .tile_monoid_ir import (
     ContractNode, LoweringISA, MapCoordNode, ParetoTilePlan, TileMonoidProgram,
@@ -458,6 +459,13 @@ class LoweredSolvedGraph:
     total_arena_bytes: int
     fused_seam_count: int
     materialized_seam_count: int
+    solver_ledger: SolverLedger = EMPTY_SOLVER_LEDGER
+
+    def __post_init__(self) -> None:
+        require_solver_ledger(self.solver_ledger, context="LoweredSolvedGraph")
+        parent = getattr(self.solved_graph, "solver_ledger", None)
+        if parent is not None:
+            self.solver_ledger.assert_preserves(parent, pass_name="LoweredSolvedGraph")
 
 
 def lower_solved_tile_graph(solved: SolvedTileGraph, node: NodeArch, *, measure_fn: Callable[[Any], float] | None = None) -> LoweredSolvedGraph:
@@ -475,7 +483,7 @@ def lower_solved_tile_graph(solved: SolvedTileGraph, node: NodeArch, *, measure_
         if measure_fn is not None:
             plan = replace(plan, est_us=round(float(measure_fn(plan)), 3))
         lowered.append((op.op_id, EMITTERS[op.lowering_isa](prog, plan, node)))
-    return LoweredSolvedGraph(node.sku_id, solved, tuple(lowered), float(solved.dp_plan.total_est_us), int(solved.total_arena_bytes), int(solved.fused_seam_count), int(solved.materialized_seam_count))
+    return LoweredSolvedGraph(node.sku_id, solved, tuple(lowered), float(solved.dp_plan.total_est_us), int(solved.total_arena_bytes), int(solved.fused_seam_count), int(solved.materialized_seam_count), solver_ledger=solved.solver_ledger)
 
 
 __all__ = [

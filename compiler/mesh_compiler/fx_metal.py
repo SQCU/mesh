@@ -316,7 +316,7 @@ def compile_fx_to_metal(
         else:
             kept_nodes.append(nd)
     if out_names:
-        ir_graph = MeshIRGraph(kept_nodes, dict(ir_graph.values), metadata=dict(ir_graph.metadata))
+        ir_graph = ir_graph.derive(nodes=kept_nodes, values=dict(ir_graph.values), metadata=dict(ir_graph.metadata), pass_name="fx_metal._strip_outputs")
     lift_mesh_ir_to_tile_graph(ir_graph)
     solved = compile_to_solved_tile_graph(
         ir_graph,

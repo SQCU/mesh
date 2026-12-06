@@ -1213,7 +1213,7 @@ def fuse_epilogue_and_transfer_ops(
     if n_ep_fused > 0 or n_tx_tagged > 0:
         pass_log.append(f"fuse_epilogue_and_transfer_ops(epilogue_fusions={n_ep_fused},transfer_tags={n_tx_tagged})")
         meta["algebraic_fusion"] = {"epilogue_fusions": n_ep_fused, "transfer_tags": n_tx_tagged}
-    return nir.MeshIRGraph(nodes=nodes, values=values, pass_log=pass_log, metadata=meta)
+    return ir_graph.derive(nodes=nodes, values=values, pass_log=pass_log, metadata=meta, pass_name="fuse_epilogue_and_transfer_ops")
 
 
 __all__ = [

@@ -394,7 +394,7 @@ def _strip_output_markers(raw_ir: MeshIRGraph) -> tuple[MeshIRGraph, tuple[str, 
             outs.extend(i for i in nd.inputs if i is not None and i not in outs)
         else:
             kept.append(nd)
-    return MeshIRGraph(kept, dict(raw_ir.values), metadata=dict(raw_ir.metadata)), tuple(outs)
+    return raw_ir.derive(nodes=kept, values=dict(raw_ir.values), metadata=dict(raw_ir.metadata), pass_name="_strip_output_markers"), tuple(outs)
 
 
 def compile_whole_model_to_solved_tile_graph(

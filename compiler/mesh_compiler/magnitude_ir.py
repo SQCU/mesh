@@ -217,17 +217,26 @@ class EdgeRepresentation:
     is_measure_zero: bool = False
 
 
+from .solver_ledger import (
+    EMPTY_SOLVER_LEDGER,
+    SCOPE_LOWERING,
+    SolverLedger,
+    SolverProperty,
+    require_solver_ledger,
+)
+
 _SEAL_TOKEN = object()
 
 
 class CodedIR:
     """Module-sealed, solver-certified physical IR required by lowering backends."""
 
-    __slots__ = ("_seal", "alg_ir", "representations", "target_name", "total_kl", "predicted_makespan_us", "fixed_point_iters")
+    __slots__ = ("_seal", "alg_ir", "representations", "target_name", "total_kl", "predicted_makespan_us", "fixed_point_iters", "solver_ledger")
 
     def __init__(
         self, *, _seal: object, alg_ir: AlgIR[Any], representations: Mapping[str, EdgeRepresentation],
         target_name: str, total_kl: float, predicted_makespan_us: float, fixed_point_iters: int = 1,
+        solver_ledger: SolverLedger | None = None,
     ) -> None:
         if _seal is not _SEAL_TOKEN:
             raise PermissionError("CodedIR is sealed and can only be minted by codec_optimizer.solve_representations()")
@@ -238,6 +247,26 @@ class CodedIR:
         self.total_kl = float(total_kl)
         self.predicted_makespan_us = float(predicted_makespan_us)
         self.fixed_point_iters = int(fixed_point_iters)
+        ledger = EMPTY_SOLVER_LEDGER if solver_ledger is None else require_solver_ledger(solver_ledger, context="CodedIR")
+        extra: list[SolverProperty] = []
+        for eid, rep in self.representations.items():
+            if ("edge_representation", eid) not in ledger:
+                extra.append(SolverProperty("edge_representation", eid, rep, "CodedIR", SCOPE_LOWERING))
+        if alg_ir.timing_duals and ("timing_duals", "graph") not in ledger:
+            extra.append(SolverProperty("timing_duals", "graph", dict(alg_ir.timing_duals), "CodedIR", SCOPE_LOWERING))
+        self.solver_ledger: SolverLedger = ledger.with_properties(extra) if extra else ledger
+
+    @property
+    def tile_plans(self) -> dict[str, Any]:
+        return self.solver_ledger.domain_map("tile_plan")
+
+    @property
+    def crossing_plans(self) -> dict[str, Any]:
+        return self.solver_ledger.domain_map("crossing_transport")
+
+    @property
+    def dma_caps(self) -> Any:
+        return self.solver_ledger.get("dma_caps", "graph")
 
     def representation_for(self, edge_id: str) -> EdgeRepresentation:
         if edge_id not in self.representations:
@@ -256,11 +285,12 @@ class CodedIR:
 def _mint_coded_ir(
     *, alg_ir: AlgIR[Any], representations: Mapping[str, EdgeRepresentation],
     target_name: str, total_kl: float, predicted_makespan_us: float, fixed_point_iters: int = 1,
+    solver_ledger: SolverLedger | None = None,
 ) -> CodedIR:
     return CodedIR(
         _seal=_SEAL_TOKEN, alg_ir=alg_ir, representations=representations,
         target_name=target_name, total_kl=total_kl, predicted_makespan_us=predicted_makespan_us,
-        fixed_point_iters=fixed_point_iters,
+        fixed_point_iters=fixed_point_iters, solver_ledger=solver_ledger,
     )
 
 
@@ -432,11 +462,17 @@ def coded_ir_to_mesh_ir_graph(coded_ir: CodedIR) -> MeshIRGraph:
             ir_nodes.append(IRNode(mg_op, 0, list(nd.inputs), [nd.out], attrs=m_attrs))
         elif isinstance(nd, AlgCrossingNode):
             _, _, bg_mk = _monoid_map.get(nd.monoid.kind, (MG_OP_ALLREDUCE, "transfer", MonoidAlgebraClass.C0_ADD))
-            c_attrs: dict[str, Any] = {"node_id": nd.node_id, "op_kind": "transfer", "collective": True, "layer_idx": int(nd.layer_idx), "monoid_kind": bg_mk}
+            c_attrs: dict[str, Any] = {
+                "node_id": nd.node_id, "op_kind": "transfer", "collective": True,
+                "layer_idx": int(nd.layer_idx), "monoid_kind": bg_mk,
+                "comm_cut_left": tuple(nd.comm_cut_left), "comm_cut_right": tuple(nd.comm_cut_right),
+            }
             if (rep_c := cir.representations.get(nd.node_id)) is not None:
                 c_attrs["wire_codec_expr"] = rep_c.codec
             ir_nodes.append(IRNode(MG_OP_ALLREDUCE, 0, [nd.src], [nd.dst], attrs=c_attrs))
 
+    out_ledger = cir.solver_ledger
+    out_ledger.assert_preserves(cir.solver_ledger, pass_name="coded_ir_to_mesh_ir_graph")
     return MeshIRGraph(
         nodes=ir_nodes, values=ir_values,
         metadata={
@@ -444,6 +480,7 @@ def coded_ir_to_mesh_ir_graph(coded_ir: CodedIR) -> MeshIRGraph:
             "coded_ir_total_kl": cir.total_kl, "coded_ir_predicted_makespan_us": cir.predicted_makespan_us,
             "coded_edge_reps": dict(cir.representations),
         },
+        solver_ledger=out_ledger,
     )
 
 

@@ -954,24 +954,31 @@ def solve_representations(
     for eid, rep in list(reps.items()):
         if (fd := f_duals.get(eid)) is not None:
             reps[eid] = replace(rep, shadow_price_us_per_byte=fd.shadow_price_us_per_byte, slack_us=fd.slack_us)
+    from .solver_ledger import SCOPE_EXECUTION_BACKEND, SCOPE_LOWERING, SolverLedger, SolverProperty
+
     eff_dma = dma_caps or DmaDriverCaps.default_mesh0()
     t_plans, c_plans = solve_crossing_transports_for_dag(alg_ir, cluster=cluster, node_arch=node, dma_caps=eff_dma, src_rank=src_rank, link_gbs=link_gbs, link_latency_us=link_latency_us, edge_bytes=edge_bytes, edge_durations_us=edge_us)
-    etm = {k: t_plans[nd.node_id] for nd in alg_ir.nodes if isinstance(nd, AlgContractNode) and nd.node_id in t_plans for k in (nd.rhs, nd.out)}
-    for eid, rep in reps.items():
-        object.__setattr__(rep, "tile_plan", etm.get(eid))
-        object.__setattr__(rep, "crossing_plan", c_plans.get(eid))
-    base = _mint_coded_ir(alg_ir=alg_ir.with_timing_duals(f_duals) if f_duals else alg_ir, representations=reps, target_name=node.sku_id, total_kl=sum(r.analytical_kl for r in reps.values()), predicted_makespan_us=f_ms, fixed_point_iters=iters)
-
-    class _CertifiedCodedIR(CodedIR):
-        __slots__ = ("tile_plans", "crossing_plans", "dma_caps")
-
-        def __init__(self) -> None:
-            super().__init__(_seal=base._seal, alg_ir=base.alg_ir, representations=base.representations, target_name=base.target_name, total_kl=base.total_kl, predicted_makespan_us=base.predicted_makespan_us, fixed_point_iters=base.fixed_point_iters)
-            self.tile_plans: dict[str, TilePlan] = dict(t_plans)
-            self.crossing_plans: dict[str, CrossingTransportPlan] = dict(c_plans)
-            self.dma_caps: DmaDriverCaps = eff_dma
-
-    return _CertifiedCodedIR()
+    props: list[SolverProperty] = [
+        SolverProperty("edge_representation", eid, rep, "codec_optimizer.solve_representations", SCOPE_LOWERING)
+        for eid, rep in reps.items()
+    ]
+    if f_duals:
+        props.append(SolverProperty("timing_duals", "graph", dict(f_duals), "codec_optimizer.solve_representations", SCOPE_LOWERING))
+    props.append(SolverProperty("dma_caps", "graph", eff_dma, "codec_optimizer.solve_representations", SCOPE_EXECUTION_BACKEND))
+    if cluster is not None:
+        props.append(SolverProperty("cluster_placement", "graph", cluster, "codec_optimizer.solve_representations", SCOPE_LOWERING))
+    for nid, tp in t_plans.items():
+        props.append(SolverProperty("tile_plan", str(nid), tp, "graph_solver.solve_crossing_transports_for_dag", SCOPE_LOWERING))
+    for cid, cp in c_plans.items():
+        props.append(SolverProperty("crossing_transport", str(cid), cp, "graph_solver.solve_crossing_transports_for_dag", SCOPE_EXECUTION_BACKEND))
+    ledger = SolverLedger.from_properties(props, origin="codec_optimizer.solve_representations")
+    return _mint_coded_ir(
+        alg_ir=alg_ir.with_timing_duals(f_duals) if f_duals else alg_ir,
+        representations=reps, target_name=node.sku_id,
+        total_kl=sum(r.analytical_kl for r in reps.values()),
+        predicted_makespan_us=f_ms, fixed_point_iters=iters,
+        solver_ledger=ledger,
+    )
 
 
 # ============================================================================

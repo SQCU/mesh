@@ -638,7 +638,7 @@ def differentiate_mesh_ir_graph(
             nid, suf = f"{base}_{suf}", suf + 1
         used.add(nid)
         cnodes.append(_clone_node(nd, {"ad_phase": "fwd", "node_id": nid}))
-    cloned = MeshIRGraph(cnodes, {k: dc_replace(v) for k, v in ir_graph.values.items()}, list(ir_graph.pass_log), metadata=dict(ir_graph.metadata))
+    cloned = ir_graph.derive(nodes=cnodes, values={k: dc_replace(v) for k, v in ir_graph.values.items()}, pass_log=list(ir_graph.pass_log), metadata=dict(ir_graph.metadata), pass_name="tile_graph_ad.clone")
     lift_mesh_ir_to_tile_graph(cloned)
     fwd_cnt, topo = len(cloned.nodes), _topo_order(cloned)
     if output_names is not None:
@@ -664,7 +664,7 @@ def differentiate_mesh_ir_graph(
     cots = [em.cot.setdefault(o, em.reg(f"d_{o}", o)) for o in outs]
     for idx in reversed(topo):
         em.emit_vjp(cloned.nodes[idx])
-    g = MeshIRGraph(list(cloned.nodes) + list(em.bwd_nodes), cloned.values, list(cloned.pass_log) + ["tile_graph_ad:reverse_mode_vjp"], metadata={**cloned.metadata, "ad_differentiated": True, "cotangent_inputs": tuple(cots)})
+    g = cloned.derive(nodes=list(cloned.nodes) + list(em.bwd_nodes), values=cloned.values, pass_log=list(cloned.pass_log) + ["tile_graph_ad:reverse_mode_vjp"], metadata={**cloned.metadata, "ad_differentiated": True, "cotangent_inputs": tuple(cots)}, pass_name="tile_graph_ad.reverse_mode_vjp")
     in_grads = {nm: em.cot[nm] for nm in wrts if nm in em.cot}
     rvals: tuple[str, ...] = ()
     rcnt = 0

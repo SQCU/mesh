@@ -62,6 +62,11 @@ from .shape_family import (
 )
 from .sm120_backend import CompiledSM120MeshGraph
 from .solver_dispatch import IndirectGridSpec, LoweredSolvedGraph, lower_solved_tile_graph
+from .solver_ledger import (
+    EMPTY_SOLVER_LEDGER, LedgerReceipt, MissingSolverPropertyError, SCOPE_ADVISORY,
+    SCOPE_EXECUTION_BACKEND, SCOPE_LOWERING, SCOPE_VERIFICATION, SolverLedger, SolverProperty,
+    SolverPropertyError, SolverPropertyIgnoredError, SolverPropertyLostError, require_solver_ledger,
+)
 from .tile_air_lowering import lower_coded_ir_to_air
 from .tile_graph_ad import DifferentiatedGraphResult, differentiate_mesh_ir_graph
 from .wave_arena_ir import (
@@ -77,7 +82,7 @@ install_numpy_tensor_guard()
 __all__ = [
     "ASSENT_PHRASE", "ATOM_FP4_E2M1", "ATOM_FP8_E4M3", "ATOM_FP32", "ATOM_INT4", "ATOM_INT6",
     "ATOM_INT8", "ATOM_LUT4_16", "ATOM_RVQ_27B", "ATOM_WIRE_BF16", "ATOM_ZERO",
-    "DEFAULT_MINIMAL_ACT_CODEC", "DEFAULT_MINIMAL_WEIGHT_CODEC", "M4_PRO_NODE", "M5_MAX_NODE",
+    "DEFAULT_MINIMAL_ACT_CODEC", "DEFAULT_MINIMAL_WEIGHT_CODEC", "EMPTY_SOLVER_LEDGER", "M4_PRO_NODE", "M5_MAX_NODE",
     "M5_ULTRA_NODE", "NODE_REGISTRY", "PURE_MONOIDS", "RTX_5090_NODE",
     "AlgContractNode", "AlgCrossingNode", "AlgIR",
     "AlgOnlineMonoidNode", "ArtifactCache", "ArtifactCacheStats", "ArtifactKey", "AtomKind",
@@ -88,13 +93,15 @@ __all__ = [
     "DistortionContract", "EagerPyTorchForbiddenError",
     "EagerPyTorchGuardMode", "EdgeReprState", "EdgeRepresentation", "EdgeTimingDual",
     "GraphLoweringPlan", "HwOperand", "IRNode", "IRValue", "IndirectGridSpec", "KVCacheCodec",
-    "LayerCodecAssignment", "LayerCodecCandidate", "LayerCodecSpec", "LocalKernelCost",
+    "LayerCodecAssignment", "LayerCodecCandidate", "LayerCodecSpec", "LedgerReceipt", "LocalKernelCost",
     "LoweredSolvedGraph", "MagnitudeValue", "MeshIRGraph",
-    "MeshTransportClient", "MmaUnitSpec", "MonoidKind", "NetworkCodecPlan",
+    "MeshTransportClient", "MissingSolverPropertyError", "MmaUnitSpec", "MonoidKind", "NetworkCodecPlan",
     "NodeArch", "NodePageTablePlan", "NumpyForbiddenError", "NumpyTensorNamespaceForbiddenError",
     "OperatorMoments", "OrthoWrap", "PackedWeightBundle", "PackedWeightEntry", "PersistentStatePort",
-    "PureMonoid", "RecurrentCarryCodec", "ResidualCode", "ResidualSubOp", "RoundingMode", "ShapeBucketSpec",
+    "PureMonoid", "RecurrentCarryCodec", "ResidualCode", "ResidualSubOp", "RoundingMode",
+    "SCOPE_ADVISORY", "SCOPE_EXECUTION_BACKEND", "SCOPE_LOWERING", "SCOPE_VERIFICATION", "ShapeBucketSpec",
     "SliceStratumOp", "SolvedShapeFamilyBundle", "SolvedTileEdge", "SolvedTileGraph", "SolvedTileOp",
+    "SolverLedger", "SolverProperty", "SolverPropertyError", "SolverPropertyIgnoredError", "SolverPropertyLostError",
     "SparseOutlierSplit", "StreamLutCode", "SubspaceSplitSum", "SymAffine", "TilingFeasibility",
     "Unencoded", "WaveArenaPlan", "WholeModelSolvedBundle", "WireCodecExpr",
     "allow_compiler_frontend", "antithetic_fwht64_basis", "assert_no_numpy_in_tensor_namespace",
@@ -114,7 +121,7 @@ __all__ = [
     "pack_cooperative_page_table", "pack_node_page_table", "pack_residual_svd_mmse",
     "pack_wcodec_2d", "pack_weights_for_solved_graph", "probe_live_mesh0_stat",
     "quantize_block64_ldlq", "query_host_wired_headroom_bytes", "rebalance_cluster_from_observations",
-    "register_node_arch", "request_letter_by_letter_assent", "require_coded_ir",
+    "register_node_arch", "request_letter_by_letter_assent", "require_coded_ir", "require_solver_ledger",
     "select_wire_codec_expr", "solve_diagonal_gauge", "solve_representations",
     "synthesize_codec_expr", "synthesize_codec_frontier", "walsh_row_mask64",
 ]

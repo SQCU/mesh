@@ -233,97 +233,6 @@ def _derive_comm_id(rank_count: int, graph_sig: str) -> str:
     return f"msg_{h}"
 
 
-def _aot_strip_count(
-    pages_per_frame: int,
-    grid_x: int,
-    *,
-    can_strip: bool,
-    n_cables: int,
-    gen_slots: int,
-    total_crossings: int,
-    n_peers: int,
-    ring_slots: int,
-    max_row_strips: int,
-    forced_strips: int | None = None,
-) -> int:
-    """Deterministic AOT structural strip count (SPEC-09: zero runtime cost-model re-solvers)."""
-    ppf = max(1, int(pages_per_frame))
-    gx = max(1, int(grid_x))
-    if not can_strip or ppf < 16 or gx < 2:
-        return 1
-    max_s = min(int(max_row_strips), gx)
-    ring_cap = max(1, (int(ring_slots) - 1) // (2 * max(1, int(gen_slots)) * max(1, int(total_crossings)) * max(1, int(n_peers))))
-    min_pages_per_strip = max(8, 4 * max(1, int(n_cables)))
-    valid: list[int] = [1]
-    for s in range(2, max_s + 1):
-        if s > ring_cap:
-            break
-        if (gx % s) == 0 and (ppf % s) == 0 and (ppf // s) >= min_pages_per_strip and ((ppf // s) % 4) == 0:
-            valid.append(s)
-    if forced_strips is not None:
-        fs = int(forced_strips)
-        if fs in valid:
-            return fs
-        return max((s for s in valid if s <= fs), default=1)
-    return valid[-1]
-
-
-def _partition_strip_pages(pg0: int, pg1: int, n_cables: int, crossing_id: int) -> list[tuple[int, int, int]]:
-    """Partition [pg0, pg1) into contiguous (cable_idx, start_pg, n_pages) slices.
-
-    Preserves 4-page (16 KiB) alignment whenever n >= 4 so ibv 4-page WRs never cross
-    a 1 GiB (262144-page) MR extent boundary on either TX or RX.
-    """
-    n = pg1 - pg0
-    if n <= 0:
-        return []
-    nc = max(1, int(n_cables))
-    if nc == 1 or n <= 4:
-        return [(crossing_id % nc, pg0, n)]
-    # Small power-of-two sub-block partition when every slice stays inside one 4-page (16 KiB) block
-    if n < 4 * nc and (pg0 & 3) == 0 and (n % nc) == 0 and (4 % (n // nc)) == 0:
-        step = n // nc
-        return [(c, pg0 + c * step, step) for c in range(nc)]
-    # 4-page (16 KiB) block-aligned slicing across up to nc cables
-    n_blocks = (n + 3) // 4
-    k = min(nc, n_blocks)
-    base_b, rem_b = divmod(n_blocks, k)
-    out: list[tuple[int, int, int]] = []
-    cur = pg0
-    for c in range(k):
-        cnt = min(pg1 - cur, (base_b + (1 if c < rem_b else 0)) * 4)
-        if cnt <= 0:
-            break
-        out.append((c, cur, cnt))
-        cur += cnt
-    return out
-
-
-def _shortest_path(adj: Sequence[Sequence[int]], src: int, dst: int) -> tuple[int, ...]:
-    """Deterministic BFS shortest rank path from src to dst over live AOT adjacency matrix."""
-    if src == dst:
-        return (src,)
-    n = len(adj)
-    prev = [-1] * n
-    prev[src] = src
-    q: deque[int] = deque([src])
-    while q:
-        u = q.popleft()
-        for v in range(n):
-            if v != u and adj[u][v] > 0 and prev[v] < 0:
-                prev[v] = u
-                if v == dst:
-                    path: list[int] = [dst]
-                    cur = dst
-                    while cur != src:
-                        cur = prev[cur]
-                        path.append(cur)
-                    path.reverse()
-                    return tuple(path)
-                q.append(v)
-    raise RuntimeError(f"No AOT fabric path from rank {src} to rank {dst} (adj={adj})")
-
-
 class Mesh0AotSession:
     """Singular zero-copy `/mesh0` AOT Static-Schedule Edge-DMA session (direct-nhi + ibv + relay)."""
 
@@ -414,11 +323,6 @@ class Mesh0AotSession:
                         cand_all_ports.append(p)
 
         self._adj: list[tuple[int, ...]] = self._allgather_u32(local_adj)
-        # Validate every rank is reachable in the AOT graph.
-        for s in range(self.world_size):
-            for d in range(self.world_size):
-                if s != d:
-                    _shortest_path(self._adj, s, d)
 
         if not cand_all_ports:
             self.close()
@@ -516,144 +420,127 @@ class Mesh0AotSession:
         self._aot_armed = False
         self.barrier()
 
-    def _path_cables(self, path: tuple[int, ...]) -> int:
-        return min(self._adj[path[i]][path[i + 1]] for i in range(len(path) - 1))
+    def build_live_fabric(self, node_arch: Any = None) -> tuple[Any, Any, tuple[int, ...]]:
+        """Build the authoritative live ``(InterconnectFabric, DmaDriverCaps, rank_nodes)`` from live ``/mesh0``."""
+        from .bridge import probe_live_mesh0_stat
+        from .fabric_flow_ir import InterconnectFabric, InterconnectLink, SyncDomain, TransferMechanism
+        from .hardware_model import DmaDriverCaps, resolve_transport_profile
+
+        live_caps = DmaDriverCaps(
+            page_bytes=int(self.caps.page_bytes),
+            bulk_stride_pages=int(self.caps.bulk_stride_pages),
+            direct_ring_slots=int(self.num_slots),
+            gpu_ring_slots=int(self.num_slots),
+            gen_slots=int(self.gen_slots),
+            lane_wr_depth=int(self.caps.lane_wr_depth),
+            max_row_strips=int(self.caps.max_row_strips),
+            hop_alpha_us=max(0.1, float(self.caps.hop_alpha_us)),
+            doorbell_alpha_us=max(0.001, float(self.caps.doorbell_alpha_us)),
+            db_gather_alpha_us=max(0.5, float(self.caps.db_gather_alpha_us)),
+        )
+        stat = probe_live_mesh0_stat()
+        pair_meta: dict[tuple[int, int], tuple[int, str]] = {}
+        if isinstance(stat, dict) and stat.get("up"):
+            for e in ((stat.get("map") or {}).get("links") or ()):
+                if isinstance(e, (list, tuple)) and len(e) >= 2:
+                    a, b = int(e[0]), int(e[1])
+                    bps = int(e[2]) if (len(e) > 2 and e[2] is not None and float(e[2]) > 0.0) else 40_000_000_000
+                    tr = str(e[3]).strip().lower() if (len(e) > 3 and e[3] is not None and str(e[3]).strip()) else ("direct-nhi" if self.caps.is_direct_nhi else "ibv")
+                    pair_meta[(min(a, b), max(a, b))] = (bps, tr)
+        default_tr = "direct-nhi" if self.caps.is_direct_nhi else "ibv"
+        default_bps = 80_000_000_000 if any(v[0] >= 60_000_000_000 for v in pair_meta.values()) else 40_000_000_000
+        links: list[InterconnectLink] = []
+        lid = 0
+        for u in range(self.world_size):
+            for v in range(u + 1, self.world_size):
+                nc = min(int(self._adj[u][v]), int(self._adj[v][u]))
+                if nc <= 0:
+                    continue
+                nu, nv = int(self.rank_nodes[u]), int(self.rank_nodes[v])
+                bps, tr = pair_meta.get((min(nu, nv), max(nu, nv)), (default_bps, default_tr))
+                prof = resolve_transport_profile(bps, tr)
+                bw, lat = float(prof.rate_gbs), max(0.1, float(prof.latency_us))
+                for ci in range(nc):
+                    links.append(InterconnectLink(f"aot_c{ci:02d}_n{nu}_to_n{nv}_{lid}", tr, bw, lat, True, 8, nu, nv, 0, 0, bw, bw, TransferMechanism.TB5_MESH0_RDMA_WRITE, SyncDomain.MTL_SHARED_EVENT))
+                    links.append(InterconnectLink(f"aot_c{ci:02d}_n{nv}_to_n{nu}_{lid}", tr, bw, lat, True, 8, nv, nu, 0, 0, bw, bw, TransferMechanism.TB5_MESH0_RDMA_WRITE, SyncDomain.MTL_SHARED_EVENT))
+                    lid += 1
+        arches = ({int(nid): node_arch for nid in self.rank_nodes} if node_arch is not None else {})
+        return InterconnectFabric("live_mesh0_aot", tuple(links), dma_caps=live_caps, node_arches=arches), live_caps, self.rank_nodes
 
     def register_crossing(
         self,
         *,
         op_id: str,
+        stage_plan: Any,
         fused_producer_op_id: str | None,
-        xfer_bytes: int,
         total_elems: int,
         dtype_str: str,
         monoid_kind: str,
         grid_x: int,
         grid_y: int,
-        can_strip: bool,
-        collective_kind: str = "allreduce",
         in_bytes: int | None = None,
         out_bytes: int | None = None,
-        root_rank: int = 0,
-        src_rank: int = 0,
-        dst_rank: int = 1,
-        forced_strips: int | None = None,
+        participants: Sequence[int] | None = None,
     ) -> DirectRingCrossing:
-        ck = str(collective_kind).strip().lower()
+        """Pure branchless transducer lowering an upstream-solved ``CollectiveStagePlan`` to static AOT edge ops."""
+        if stage_plan is None or not hasattr(stage_plan, "flow_slices"):
+            raise TypeError(
+                f"Mesh0AotSession.register_crossing({op_id!r}) requires an upstream-solved CollectiveStagePlan; "
+                f"got {type(stage_plan).__name__}"
+            )
+        if participants:
+            pt = tuple(int(x) for x in participants)
+            if len(pt) != self.world_size:
+                raise RuntimeError(f"Solved plan participants len={len(pt)} != live world_size={self.world_size}")
+            if set(pt) == set(self.rank_nodes) and pt != self.rank_nodes:
+                raise RuntimeError(f"Solved plan participants {pt} != live rendezvous rank_nodes {self.rank_nodes}")
+
+        ck = str(stage_plan.collective_kind).strip().lower()
         if ck not in _VALID_COLLECTIVES:
-            raise ValueError(f"Unsupported collective_kind={collective_kind!r}")
-        w = self.world_size
-        in_b = int(in_bytes) if in_bytes is not None else int(xfer_bytes)
-        out_b = int(out_bytes) if out_bytes is not None else int(xfer_bytes)
+            raise ValueError(f"Unsupported collective_kind={ck!r}")
+        role = str(stage_plan.role).strip().lower()
+        shard_bytes = max(1, int(stage_plan.shard_bytes))
+        shard_pages = max(1, int(stage_plan.shard_pages))
+        tx_pages = max(1, int(stage_plan.tx_pages))
+        in_b = int(in_bytes) if in_bytes is not None else shard_bytes
+        out_b = int(out_bytes) if out_bytes is not None else shard_bytes
+        sharded_tx = (ck in ("reducescatter", "all_to_all")) and ((shard_bytes % _MESH_PAGE_BYTES) != 0)
+        strip_count = max(1, int(stage_plan.strip_count))
+        flow_slices = tuple(stage_plan.flow_slices)
 
-        # Determine canonical per-transfer shard geometry and global (src, dst) flow pairs.
-        if ck == "allreduce":
-            shard_bytes = min(in_b, out_b)
-            shard_pages = max(1, (shard_bytes + _MESH_PAGE_BYTES - 1) // _MESH_PAGE_BYTES)
-            tx_pages = shard_pages
-            sharded_tx = False
-            flows = [(s, d, 0) for s in range(w) for d in range(w) if s != d]
-            await_mode = "reduce"
-            rx_src_ranks = [s for s in range(w) if s != self.rank]
-        elif ck == "reducescatter":
-            shard_bytes = out_b
-            if in_b < w * shard_bytes:
-                shard_bytes = in_b // w
-            shard_pages = max(1, (shard_bytes + _MESH_PAGE_BYTES - 1) // _MESH_PAGE_BYTES)
-            tx_pages = w * shard_pages
-            sharded_tx = (shard_bytes % _MESH_PAGE_BYTES) != 0
-            flows = [(s, d, d * shard_pages) for s in range(w) for d in range(w) if s != d]
-            await_mode = "reduce"
-            rx_src_ranks = [s for s in range(w) if s != self.rank]
-        elif ck == "allgather":
-            shard_bytes = in_b
-            if out_b < w * shard_bytes:
-                shard_bytes = out_b // w
-            shard_pages = max(1, (shard_bytes + _MESH_PAGE_BYTES - 1) // _MESH_PAGE_BYTES)
-            tx_pages = shard_pages
-            sharded_tx = False
-            flows = [(s, d, 0) for s in range(w) for d in range(w) if s != d]
+        rx_src_ranks = sorted({int(sl.src_rank) for sl in flow_slices if int(sl.dst_rank) == self.rank})
+        has_tx = any(int(sl.src_rank) == self.rank for sl in flow_slices)
+        if role == "all_gather" or int(stage_plan.skip_own_add) == 2:
+            await_mode = "copy_rx" if rx_src_ranks else "noop"
+        elif role in ("reduce_scatter", "cut_exchange"):
+            await_mode = "reduce" if rx_src_ranks else ("copy_local" if int(stage_plan.own_stage_idx) < 0 else "noop")
+        elif ck in ("allreduce", "reducescatter"):
+            await_mode = "reduce" if rx_src_ranks else "copy_local"
+        elif ck in ("allgather", "all_to_all"):
             await_mode = "gather"
-            rx_src_ranks = [s for s in range(w) if s != self.rank]
-        elif ck == "all_to_all":
-            shard_bytes = min(in_b, out_b) // w
-            shard_pages = max(1, (shard_bytes + _MESH_PAGE_BYTES - 1) // _MESH_PAGE_BYTES)
-            tx_pages = w * shard_pages
-            sharded_tx = (shard_bytes % _MESH_PAGE_BYTES) != 0
-            flows = [(s, d, d * shard_pages) for s in range(w) for d in range(w) if s != d]
-            await_mode = "gather"
-            rx_src_ranks = [s for s in range(w) if s != self.rank]
-        elif ck == "broadcast":
-            rr = int(root_rank) % w
-            shard_bytes = min(in_b, out_b)
-            shard_pages = max(1, (shard_bytes + _MESH_PAGE_BYTES - 1) // _MESH_PAGE_BYTES)
-            tx_pages = shard_pages
-            sharded_tx = False
-            flows = [(rr, d, 0) for d in range(w) if d != rr]
-            await_mode = "copy_local" if self.rank == rr else "copy_rx"
-            rx_src_ranks = [] if self.rank == rr else [rr]
-        else:  # p2p
-            sr = int(src_rank) % w
-            dr = int(dst_rank) % w
-            shard_bytes = min(in_b, out_b)
-            shard_pages = max(1, (shard_bytes + _MESH_PAGE_BYTES - 1) // _MESH_PAGE_BYTES)
-            tx_pages = shard_pages
-            sharded_tx = False
-            flows = [] if sr == dr else [(sr, dr, 0)]
-            await_mode = "copy_rx" if (self.rank == dr and sr != dr) else "copy_local"
-            rx_src_ranks = [sr] if (self.rank == dr and sr != dr) else []
+        else:
+            await_mode = "copy_rx" if rx_src_ranks else "copy_local"
 
-        # Strip count (strip pipelining applies to 1-hop allreduce/broadcast/p2p with fused producer).
-        eff_can_strip = can_strip and (fused_producer_op_id is not None) and (ck in ("allreduce", "broadcast", "p2p"))
-        min_flow_cables = min((self._path_cables(_shortest_path(self._adj, s, d)) for s, d, _ in flows), default=1)
         eff_grid_x = int(grid_x) if fused_producer_op_id is not None else tx_pages
         eff_grid_y = int(grid_y) if fused_producer_op_id is not None else 1
-        strip_count = _aot_strip_count(
-            shard_pages, eff_grid_x,
-            can_strip=eff_can_strip,
-            n_cables=min_flow_cables,
-            gen_slots=self.gen_slots,
-            total_crossings=self.total_crossings,
-            n_peers=max(1, len(rx_src_ranks)),
-            ring_slots=self.num_slots,
-            max_row_strips=self.caps.max_row_strips,
-            forced_strips=forced_strips,
-        )
         row_tiles_per_strip = max(1, eff_grid_x // strip_count)
         expected_tgs_per_strip = row_tiles_per_strip * max(1, eff_grid_y)
-        pages_per_strip = shard_pages // strip_count
         cr_id = len(self.crossings)
 
-        has_tx = any(s == self.rank for s, _d, _so in flows)
         n_rx_peers = len(rx_src_ranks)
         rx_rank_to_slot = {sr: idx for idx, sr in enumerate(rx_src_ranks)}
 
-        # Compute deterministic per-flow cable partitions so sender, relay, and receiver agree identically.
-        # 2D page_slot_map[p_idx * shard_pages + pg] supports arbitrary heterogeneous cable counts per peer.
-        flow_plans: list[tuple[int, int, int, tuple[int, ...], list[list[tuple[int, int, int, int]]]]] = []
         slots_per_peer = 1
         page_slot_map = [0] * (max(1, n_rx_peers) * shard_pages)
-        for s_r, d_r, src_pg_base in flows:
-            path = _shortest_path(self._adj, s_r, d_r)
-            nc = self._path_cables(path)
-            slot_cur = 0
-            per_strip: list[list[tuple[int, int, int, int]]] = []
-            for st in range(strip_count):
-                pg0 = st * pages_per_strip
-                pg1 = shard_pages if (st == strip_count - 1) else (pg0 + pages_per_strip)
-                slices = _partition_strip_pages(pg0, pg1, nc, cr_id)
-                s_ent: list[tuple[int, int, int, int]] = []
-                for cab_idx, spg, npg in slices:
-                    s_ent.append((cab_idx, spg, npg, slot_cur))
-                    if d_r == self.rank:
-                        p_slot = rx_rank_to_slot[s_r]
-                        for pg in range(spg, spg + npg):
-                            page_slot_map[p_slot * shard_pages + pg] = slot_cur
-                    slot_cur += 1
-                per_strip.append(s_ent)
-            if d_r == self.rank and slot_cur > slots_per_peer:
-                slots_per_peer = slot_cur
-            flow_plans.append((s_r, d_r, src_pg_base, path, per_strip))
+        for sl in flow_slices:
+            if int(sl.dst_rank) == self.rank:
+                p_slot = rx_rank_to_slot[int(sl.src_rank)]
+                sid = int(sl.slot_id)
+                if sid + 1 > slots_per_peer:
+                    slots_per_peer = sid + 1
+                for pg in range(int(sl.page_start), int(sl.page_start) + int(sl.page_count)):
+                    if pg < shard_pages:
+                        page_slot_map[p_slot * shard_pages + pg] = sid
 
         page_slot_buf = self._device.alloc_buffer(max(256, len(page_slot_map) * 4))
         page_slot_buf.copy_from_bytes(struct.pack(f"<{len(page_slot_map)}I", *page_slot_map))
@@ -696,33 +583,43 @@ class Mesh0AotSession:
                 self._rx_resident_cache = None
 
             strip_pushes: list[list[tuple[int, int]]] = [[] for _ in range(strip_count)]
-            # Pass 1 (TX on outgoing edge u -> v): sorted canonically by (hop_pos=pos_of_u, s_r, d_r, st, cab_idx).
-            tx_events: list[tuple[int, int, int, int, int, int, int, int, tuple[int, ...], bool]] = []
-            rx_events: list[tuple[int, int, int, int, int, int, int, int, tuple[int, ...], bool]] = []
-            for s_r, d_r, src_pg_base, path, per_strip in flow_plans:
+            # Canonical 1-to-1 per-edge TX/RX order: (hop_pos, s_r, d_r, st, slot_id) is identical on u and v.
+            tx_events: list[tuple[int, int, int, int, int, int, int, int, int, int, bool]] = []
+            rx_events: list[tuple[int, int, int, int, int, int, int, int, int, bool]] = []
+            for sl in flow_slices:
+                path = sl.path_ranks
                 if self.rank not in path:
                     continue
                 pos = path.index(self.rank)
                 is_src = (pos == 0)
                 is_dst = (pos == len(path) - 1)
                 is_relay = (not is_src and not is_dst)
-                for st in range(strip_count):
-                    for cab_idx, spg, npg, slot_id in per_strip[st]:
-                        if is_src or is_relay:
-                            tx_events.append((pos, s_r, d_r, st, cab_idx, src_pg_base, spg, npg, path, is_relay))
-                        if is_dst or is_relay:
-                            rx_events.append((pos - 1, s_r, d_r, st, cab_idx, slot_id, spg, npg, path, is_relay))
+                s_r, d_r, st, sid = int(sl.src_rank), int(sl.dst_rank), int(sl.strip_idx), int(sl.slot_id)
+                spg, npg, spb = int(sl.page_start), int(sl.page_count), int(sl.src_page_base)
+                if is_src or is_relay:
+                    nxt = int(path[pos + 1])
+                    out_ports = self._rank_direct_ports.get(nxt, ())
+                    if not out_ports:
+                        raise RuntimeError(f"Solved path hop {self.rank}->{nxt} has 0 live AOT ports")
+                    out_cab = int(sl.cable_indices[pos]) % len(out_ports)
+                    tx_events.append((pos, s_r, d_r, st, sid, nxt, out_cab, spb, spg, npg, is_relay))
+                if is_dst or is_relay:
+                    prv = int(path[pos - 1])
+                    in_ports = self._rank_direct_ports.get(prv, ())
+                    if not in_ports:
+                        raise RuntimeError(f"Solved path hop {prv}->{self.rank} has 0 live AOT ports")
+                    in_cab = int(sl.cable_indices[pos - 1]) % len(in_ports)
+                    rx_events.append((pos - 1, s_r, d_r, st, sid, prv, in_cab, spg, npg, is_relay))
             tx_events.sort(key=lambda e: (e[0], e[1], e[2], e[3], e[4]))
             rx_events.sort(key=lambda e: (e[0], e[1], e[2], e[3], e[4]))
 
             relay_stg: dict[tuple[int, int, int, int], tuple[int, int, int, int, int]] = {}
-            for pos, s_r, d_r, st, cab_idx, src_pg_base, spg, npg, path, is_relay in tx_events:
-                nxt = path[pos + 1]
-                out_port = self._rank_direct_ports[nxt][cab_idx]
+            for _pos, s_r, d_r, st, sid, nxt, out_cab, spb, spg, npg, is_relay in tx_events:
+                out_port = self._rank_direct_ports[nxt][out_cab]
                 tx_list = self._port_tx_ops_by_gen[out_port][g]
                 local_tx_idx = len(tx_list)
                 if not is_relay:
-                    tx_list.append(_MeshAotTxOp(tx_p0 + src_pg_base + spg, npg, 0, tx_tr_p0, 0))
+                    tx_list.append(_MeshAotTxOp(tx_p0 + spb + spg, npg, 0, tx_tr_p0, 0))
                     strip_pushes[st].append((out_port, local_tx_idx))
                 else:
                     stg_buf = self._device.alloc_buffer((npg + 1) * _MESH_PAGE_BYTES)
@@ -732,25 +629,23 @@ class Mesh0AotSession:
                         raise RuntimeError("AOT relay buffer is not /mesh0-backed")
                     stg_tpg = stg_p0 + npg
                     tx_list.append(_MeshAotTxOp(stg_p0, npg, 0, stg_tpg, 0))
-                    relay_stg[(s_r, d_r, st, cab_idx)] = (stg_p0, npg, stg_tpg, out_port, local_tx_idx)
+                    relay_stg[(s_r, d_r, st, sid)] = (stg_p0, npg, stg_tpg, out_port, local_tx_idx)
 
-            # Pass 2 (RX on incoming edge u -> v): sorted by (pos_of_v - 1 == pos_of_u, s_r, d_r, st, cab_idx).
-            for in_hop, s_r, d_r, st, cab_idx, slot_id, spg, npg, path, is_relay in rx_events:
-                prv = path[in_hop]
-                in_port = self._rank_direct_ports[prv][cab_idx]
+            for _in_hop, s_r, d_r, st, sid, prv, in_cab, spg, npg, is_relay in rx_events:
+                in_port = self._rank_direct_ports[prv][in_cab]
                 if not is_relay:
                     p_idx = rx_rank_to_slot[s_r]
                     rx_p0 = g_rx_peers[p_idx].mesh0_base_page
                     if rx_p0 is None:
                         raise RuntimeError("AOT RX buffer is not /mesh0-backed")
-                    rx_byte_off = (p_idx * slots_per_peer + slot_id) * _AOT_TRAILER_BYTES
+                    rx_byte_off = (p_idx * slots_per_peer + sid) * _AOT_TRAILER_BYTES
                     rx_tpg = rx_tr_p0 + (rx_byte_off // _MESH_PAGE_BYTES)
                     rx_toff = rx_byte_off % _MESH_PAGE_BYTES
                     self._port_rx_ops_by_gen[in_port][g].append(
                         _MeshAotRxOp(rx_p0 + spg, npg, rx_toff, rx_tpg, _AOT_NO_RELAY, 0)
                     )
                 else:
-                    stg_p0, r_npg, stg_tpg, out_port, local_tx_idx = relay_stg[(s_r, d_r, st, cab_idx)]
+                    stg_p0, r_npg, stg_tpg, out_port, local_tx_idx = relay_stg[(s_r, d_r, st, sid)]
                     self._port_rx_ops_by_gen[in_port][g].append(
                         _MeshAotRxOp(stg_p0, r_npg, 0, stg_tpg, out_port, local_tx_idx)
                     )
@@ -1726,15 +1621,18 @@ def build_transfer_bindings(
     out_off: int,
     local_cached: bool,
     chain_pub: bool,
+    local_in_buf: Any = None,
+    local_in_off: int | None = None,
 ) -> tuple[tuple[tuple[tuple[int, Any, int], ...], ...], tuple[tuple[tuple[int, Any, int], ...], ...]]:
     """Build per-generation `(kick_gen, fold_gen)` buffer-binding tables for the singular AOT primitive."""
     kick_list: list[tuple[tuple[int, Any, int], ...]] = []
     fold_list: list[tuple[tuple[int, Any, int], ...]] = []
-    # Local shard offset inside in_buf / tx_buf for sharded collectives (reducescatter / all_to_all).
     is_sharded_in = crossing.collective_kind in ("reducescatter", "all_to_all")
     local_in_byte_off = (session.rank * crossing.shard_bytes) if is_sharded_in else 0
     local_tx_byte_off = (session.rank * crossing.pages_per_frame * _MESH_PAGE_BYTES) if is_sharded_in else 0
-    use_in_direct = local_cached and ((in_off + local_in_byte_off) % 8 == 0)
+    loc_b = in_buf if local_in_buf is None else local_in_buf
+    loc_o = (in_off + local_in_byte_off) if local_in_off is None else int(local_in_off)
+    use_in_direct = local_cached and ((loc_o % 8) == 0)
 
     for g in range(session.gen_slots):
         kb: list[tuple[int, Any, int]] = [
@@ -1757,7 +1655,7 @@ def build_transfer_bindings(
 
         fb: list[tuple[int, Any, int]] = [
             (0, crossing.rx_trailer_bufs[g], 0),
-            (1, in_buf, in_off + local_in_byte_off) if use_in_direct else (1, crossing.tx_bufs[g], local_tx_byte_off),
+            (1, loc_b, loc_o) if use_in_direct else (1, crossing.tx_bufs[g], local_tx_byte_off),
             (2, out_buf, out_off),
             (3, crossing.page_slot_buf, 0),
             (4, crossing.await_cfg_bufs[g], 0),

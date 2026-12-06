@@ -631,6 +631,8 @@ class CompiledSM120MeshGraph:
                 _ensure_slot(ename, alias_base=ab, alias_off=ao)
 
         # 3. Emit branchless OpDescs from LoweredSolvedGraph artifacts + TransferEdges + SyncEdges
+        from .solver_ledger import SCOPE_EXECUTION_BACKEND
+
         descs: list[Any] = []
         coll_bindings: list[SM120CollectiveBinding] = []
         art_by_id = dict(lowered.artifacts)
@@ -638,6 +640,11 @@ class CompiledSM120MeshGraph:
         for se in getattr(solved, "sync_edges", ()) or ():
             sync_before.setdefault(str(getattr(se, "consumer_op", "")), []).append(se)
         active_async_lanes: dict[int, int] = {}
+        ledger = getattr(solved, "solver_ledger", None)
+        receipt = ledger.open_receipt(scope=SCOPE_EXECUTION_BACKEND, consumer_name="CompiledSM120MeshGraph") if ledger is not None else None
+        if receipt is not None:
+            receipt.consume_optional("fabric_topology", "graph")
+            receipt.consume_optional("dma_caps", "graph")
 
         def _emit_selective_join(lane_mask: int) -> None:
             if lane_mask == 0:
@@ -672,6 +679,11 @@ class CompiledSM120MeshGraph:
             # TransferEdge -> asynchronous aux_streams[] CUDA-IPC tile publish / await-fold
             tx = getattr(sop, "transfer_edge", None) or (getattr(sop.tile_program, "transfer", None) if sop.tile_program is not None else None)
             if tx is not None:
+                if receipt is not None:
+                    cex = receipt.consume_optional("collective_execution", sop.op_id)
+                    receipt.consume_optional("crossing_transport", sop.op_id)
+                else:
+                    cex = None
                 in_s = _ensure_slot(sop.in_edges[0]) if sop.in_edges else 0
                 out_s = _ensure_slot(sop.out_edges[0]) if sop.out_edges else in_s
                 if in_s in active_async_lanes:
@@ -705,8 +717,10 @@ class CompiledSM120MeshGraph:
                     op_index=len(descs) - 2, kind=str(getattr(tx, "kind", "allreduce")),
                     alg_class=int(getattr(tx, "alg_class", 0)), red_op=int(getattr(tx, "red_op", 0)),
                     wire_codec=wc, native_push_symbol="sm120_tile_publish", native_wait_symbol="sm120_tile_await_fold",
-                    slot_in=in_s, slot_out=out_s, rows=rows, cols=cols, pipeline_tiles=max(1, int(getattr(tx, "pipeline_tiles", 1))),
-                    est_exposed_comm_us=float(getattr(tx, "est_comm_us", 0.0)), wire_codec_id=cid, monoid_op_id=mid, transfer_edge=tx,
+                    slot_in=in_s, slot_out=out_s, rows=rows, cols=cols,
+                    pipeline_tiles=max(1, int(getattr(cex, "strip_count", getattr(tx, "pipeline_tiles", 1)))),
+                    est_exposed_comm_us=float(getattr(cex, "est_us", getattr(tx, "est_comm_us", 0.0))),
+                    wire_codec_id=cid, monoid_op_id=mid, transfer_edge=tx,
                 ))
                 continue
 
@@ -809,6 +823,8 @@ class CompiledSM120MeshGraph:
                     k_src, grid=grid, args=k_args, in_slot_params=in_sp, out_slot_params=out_sp, indirect_grid=ind,
                 ))
 
+        if receipt is not None:
+            receipt.verify_all_discharged()
         self.op_descs = tuple(descs)
         self.collective_bindings = tuple(coll_bindings)
         self.slot_names = tuple(slot_names)
