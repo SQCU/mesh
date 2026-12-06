@@ -740,7 +740,7 @@ static int run_direct_sigkill_2g_stress(int cycles) {
 	return (out[3] == 0) ? 0 : 1;
 }
 
-static int run_stage4_direct(const char *mode_name, uint32_t ctrl_idx, uint32_t port_num,
+static int run_stage4_direct(const char *mode_name, uint64_t ctrl_idx, uint32_t port_num,
                              uint32_t wire_tx_hop, uint32_t wire_rx_hop, uint32_t pkt_bytes, int iters,
                              uint32_t ring_size, uint64_t ring_flags, uint64_t path_cfg) {
 	const bool is_ping = (strcmp(mode_name, "direct-ping") == 0);
@@ -773,8 +773,8 @@ static int run_stage4_direct(const char *mode_name, uint32_t ctrl_idx, uint32_t 
 		IOServiceClose(conn);
 		return 1;
 	}
-	printf("[Direct-NHI] RING_ALLOC ctrl=%u size=%u flags=0x%llx tx_hop=%llu rx_hop=%llu mapper=0x%llx\n",
-	       ctrl_idx, ring_size, ring_flags, rout[0] >> 16, rout[0] & 0xFFFFu, rout[3]);
+	printf("[Direct-NHI] RING_ALLOC ctrl=0x%llx size=%u flags=0x%llx tx_hop=%llu rx_hop=%llu mapper=0x%llx\n",
+	       (unsigned long long)ctrl_idx, ring_size, ring_flags, rout[0] >> 16, rout[0] & 0xFFFFu, rout[3]);
 
 	// Step 2: 2-phase TB4 XDomain path activation (TX first, 400ms settle, then RX).
 	{
@@ -1295,7 +1295,7 @@ static int run_stage4_direct(const char *mode_name, uint32_t ctrl_idx, uint32_t 
 	return bad == 0 ? 0 : 1;
 }
 
-static int run_direct_fast(const char *mode_name, uint32_t ctrl_idx, uint32_t port_num,
+static int run_direct_fast(const char *mode_name, uint64_t ctrl_idx, uint32_t port_num,
                            uint32_t wire_tx_hop, uint32_t wire_rx_hop, uint32_t pkt_bytes,
                            int iters, const char *poll_mode, uint32_t ring_size,
                            uint64_t ring_flags, uint64_t path_cfg) {
@@ -1504,7 +1504,7 @@ static int run_direct_fast(const char *mode_name, uint32_t ctrl_idx, uint32_t po
 	return bad == 0 ? 0 : 1;
 }
 
-static int run_direct_allreduce(uint32_t ctrl_idx, uint32_t port_num, uint32_t wire_tx_hop,
+static int run_direct_allreduce(uint64_t ctrl_idx, uint32_t port_num, uint32_t wire_tx_hop,
                                 uint32_t wire_rx_hop, uint32_t rank, uint32_t bytes, int iters,
                                 const char *engine, uint32_t ring_size, uint64_t ring_flags) {
 	const bool gpu_reduce = (strcmp(engine, "gpu") == 0);
@@ -1779,7 +1779,7 @@ int main(int argc, char **argv) {
 			return 0;
 		}
 		if (strcmp(mode, "direct-fast-ping") == 0 || strcmp(mode, "direct-fast-pong") == 0) {
-			uint32_t ctrl = (argc >= 3) ? (uint32_t)atoi(argv[2]) : 99u;
+			uint64_t ctrl = (argc >= 3) ? strtoull(argv[2], nullptr, 0) : 99ULL;
 			uint32_t port = (argc >= 4) ? (uint32_t)atoi(argv[3]) : 1u;
 			uint32_t tx_hop = (argc >= 5) ? (uint32_t)atoi(argv[4]) : 12u;
 			uint32_t rx_hop = (argc >= 6) ? (uint32_t)atoi(argv[5]) : 13u;
@@ -1792,7 +1792,7 @@ int main(int argc, char **argv) {
 			return run_direct_fast(mode, ctrl, port, tx_hop, rx_hop, bytes, iters, poll_mode, ring_size, ring_flags, path_cfg);
 		}
 		if (strcmp(mode, "direct-allreduce") == 0) {
-			uint32_t ctrl = (argc >= 3) ? (uint32_t)atoi(argv[2]) : 99u;
+			uint64_t ctrl = (argc >= 3) ? strtoull(argv[2], nullptr, 0) : 99ULL;
 			uint32_t port = (argc >= 4) ? (uint32_t)atoi(argv[3]) : 1u;
 			uint32_t tx_hop = (argc >= 5) ? (uint32_t)atoi(argv[4]) : 12u;
 			uint32_t rx_hop = (argc >= 6) ? (uint32_t)atoi(argv[5]) : 13u;
@@ -1807,7 +1807,7 @@ int main(int argc, char **argv) {
 		if (strcmp(mode, "direct-ping") == 0 || strcmp(mode, "direct-pong") == 0 ||
 		    strcmp(mode, "direct-stream-tx") == 0 || strcmp(mode, "direct-stream-rx") == 0 ||
 		    strcmp(mode, "direct-fdx") == 0) {
-			uint32_t ctrl = (argc >= 3) ? (uint32_t)atoi(argv[2]) : 99u;
+			uint64_t ctrl = (argc >= 3) ? strtoull(argv[2], nullptr, 0) : 99ULL;
 			uint32_t port = (argc >= 4) ? (uint32_t)atoi(argv[3]) : 1u;
 			uint32_t tx_hop = (argc >= 5) ? (uint32_t)atoi(argv[4]) : 12u;
 			uint32_t rx_hop = (argc >= 6) ? (uint32_t)atoi(argv[5]) : 13u;
