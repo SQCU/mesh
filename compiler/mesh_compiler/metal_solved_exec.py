@@ -1644,6 +1644,7 @@ class CompiledMetalSolvedGraph:
         ppf = max(1, (xfer_bytes + _MESH_PAGE_BYTES - 1) // _MESH_PAGE_BYTES)
 
         fused_prod_id = self._fused_producer_map.get(op.op_id)
+        chained_prev_id = self._chained_transfer_map.get(op.op_id) if session.aot_nhi else None
         if fused_prod_id is not None and fused_prod_id in op_dispatch_pos:
             p_idx, p_op = op_dispatch_pos[fused_prod_id]
             p_disp = dispatches[p_idx]
