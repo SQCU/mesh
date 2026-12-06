@@ -1626,6 +1626,7 @@ static void *aot_nhi_loop(struct link *l){
       if(cmd==MESH_AOT_CMD_UNBIND){
         active=0u;
         atomic_store_explicit(&ap->active,0u,memory_order_release);
+        if(rx_unrung){mesh_nhi_ring_rx(ch);rx_unrung=0u;}
         const uint64_t dl=clock_ns()+UINT64_C(500000000);
         while(tx_qh!=tx_qt && clock_ns()<dl){aot_drain_tx_ring(ch,tx_nf,&tx_qh,tx_qt);usleep(20);}
         usleep(2000);
@@ -1638,6 +1639,7 @@ static void *aot_nhi_loop(struct link *l){
       }else if(cmd==MESH_AOT_CMD_FLUSH){
         active=0u;
         atomic_store_explicit(&ap->active,0u,memory_order_release);
+        if(rx_unrung){mesh_nhi_ring_rx(ch);rx_unrung=0u;}
         const uint64_t dl=clock_ns()+UINT64_C(5000000000);
         uint32_t sent=0u;
         while((sent<carg || ch->rx_cons!=ch->rx_prod || tx_qh!=tx_qt) && clock_ns()<dl){
