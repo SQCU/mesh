@@ -173,6 +173,10 @@ struct link {
   uint32_t direct_nhi,nhi_port;
   uint64_t nhi_ctrl;
   struct mesh_nhi_chan nhi[1];
+  struct mesh_nhi_chan nhi_aot;
+  uint32_t aot_ready,aot_started;
+  _Atomic uint32_t aot_stop;
+  pthread_t aot_thread;
   uint64_t nhi_tx_wr[MESH_NHI_WR_RING];
   uint8_t  nhi_tx_frags[MESH_NHI_WR_RING];
   uint32_t nhi_tx_h,nhi_tx_t;

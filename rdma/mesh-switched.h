@@ -2,6 +2,7 @@
 #define MESH_SWITCHED_H
 #include "mesh.h"
 #include "mesh-reduce.h"
+#include "mesh-aot-nhi.h"
 #include "route/split.h"
 #include <errno.h>
 #include <math.h>
@@ -42,6 +43,7 @@ struct mesh_switch_view {
 };
 
 #define MESH_CABLE_DIRECT_NHI 1u
+#define MESH_CABLE_AOT_NHI    2u
 struct mesh_switch_cable {
   _Alignas(64) _Atomic uint64_t queued;
   _Atomic float rate,page;
@@ -108,6 +110,7 @@ struct mesh_switch {
   struct mesh_c2_bucket c2_stash[MESH_C2_BUCKETS];
   struct mesh_gpu_ring gpu_rings[MESH_GPU_RINGS];
   struct mesh_direct_ring direct_rings[MESH_PORTS][MESH_GPU_RINGS];
+  struct mesh_aot_port aot[MESH_PORTS];
 };
 _Static_assert(sizeof(struct mesh_switch)<=MESH_SWITCH_BYTES,"switch fits in MESH_SWITCH_BYTES");
 _Static_assert(sizeof(((struct mesh_switch *)0)->port)==64,"port lines one cache line");

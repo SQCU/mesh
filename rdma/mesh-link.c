@@ -1621,8 +1621,207 @@ static const struct mesh_edge_driver edge_drv_ibv={
   .rx_decode_meta=ibv_rx_decode_meta,
 };
 
-/* ---- Edge transport driver: direct-nhi (single unified EL0 ring MMIO per cable) ---- */
+/* ---- Edge transport driver: direct-nhi (control HopID 12/13 + AOT static HopID 16/17) ---- */
+static void aot_release_held(struct mesh_aot_rx_op *ops,uint32_t count){
+  for(uint32_t i=0u;i<count;i++){
+    for(uint32_t k=0u;k<ops[i].n_pages;k++)mesh_page_release(M,ops[i].dst_page+k);
+    mesh_page_release(M,ops[i].tail_page);
+  }
+}
+static inline void aot_drain_tx_ring(struct mesh_nhi_chan *ch,const uint16_t *tx_nf,uint32_t *tx_qh,uint32_t tx_qt){
+  const uint16_t mask=ch->mask;
+  uint16_t cons=ch->tx_cons;
+  uint32_t h=*tx_qh;
+  while(h!=tx_qt){
+    const uint32_t nf=tx_nf[h&1023u];
+    const uint16_t last=(uint16_t)((cons+nf-1u)&mask);
+    if((__atomic_load_n(&ch->tx_ring[last].ctrl,__ATOMIC_RELAXED)&MESH_NHI_CTRL_DD)==0u)break;
+    cons=(uint16_t)((cons+nf)&mask);
+    h++;
+  }
+  ch->tx_cons=cons;
+  *tx_qh=h;
+}
+static void *nhi_aot_loop(void *arg){
+  struct link *l=arg;
+  pthread_setname_np("mesh.aot");
+  pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED,0);
+  struct mesh_nhi_chan *ch=&l->nhi_aot;
+  struct mesh_aot_port *ap=&switch_of()->aot[l->index];
+  const uint16_t mask=ch->mask;
+  uint32_t active=0u,tx_count=0u,rx_count=0u;
+  uint32_t rx_post_idx=0u,rx_cons_idx=0u,rx_armed_ops=0u,rx_unrung=0u;
+  uint32_t tx_qh=0u,tx_qt=0u;
+  uint16_t tx_nf[1024];
+  uint16_t rx_op_frags[MESH_AOT_MAX_RX_OPS];
+  struct mesh_aot_rx_op held_rx[MESH_AOT_MAX_RX_OPS];
+  uint32_t held_cnt=0u;
+  uint64_t ack_seq=atomic_load_explicit(&ap->ack_seq,memory_order_relaxed);
+  while(!atomic_load_explicit(&l->aot_stop,memory_order_acquire)){
+    if(__builtin_expect(active,1)){
+      const uint64_t h=atomic_load_explicit(&ap->kick_cons,memory_order_relaxed);
+      const uint32_t sl=(uint32_t)(h&(MESH_AOT_KICK_SLOTS-1u));
+      const uint64_t tok=atomic_load_explicit(&ap->kick_slots[sl],memory_order_acquire);
+      if(tok){
+        uint64_t nh=h;
+        uint32_t rung=0u;
+        do{
+          const uint32_t cur_sl=(uint32_t)(nh&(MESH_AOT_KICK_SLOTS-1u));
+          const uint64_t cur_tok=atomic_load_explicit(&ap->kick_slots[cur_sl],memory_order_acquire);
+          if(!cur_tok)break;
+          const uint32_t op_idx=(uint32_t)(cur_tok-1u);
+          if(__builtin_expect(op_idx<tx_count,1)){
+            const struct mesh_aot_tx_op op=ap->tx_ops[op_idx];
+            const uint32_t nf=op.n_pages+1u;
+            if(mesh_nhi_tx_inflight(ch)+nf+8u>=ch->ring_size || (tx_qt-tx_qh)>=1020u)
+              aot_drain_tx_ring(ch,tx_nf,&tx_qh,tx_qt);
+            if(mesh_nhi_tx_inflight(ch)+nf+8u>=ch->ring_size || (tx_qt-tx_qh)>=1020u)break;
+            mesh_nhi_post_tx_aot(ch,(uint64_t)op.src_page*MESH_PAGE_BYTES,op.n_pages,
+                                 (uint64_t)op.tail_page*MESH_PAGE_BYTES+op.tail_off,MESH_AOT_TRAILER_BYTES);
+            tx_nf[tx_qt++&1023u]=(uint16_t)nf;
+            rung=1u;
+          }
+          atomic_store_explicit(&ap->kick_slots[cur_sl],0u,memory_order_release);
+          nh++;
+        }while(nh-h<32u);
+        if(rung){
+          mesh_nhi_ring_tx(ch);
+          atomic_store_explicit(&ap->kick_cons,nh,memory_order_release);
+          continue;
+        }
+      }
+      if(rx_count>0u && rx_armed_ops>0u){
+        uint32_t reclaimed=0u;
+        while(rx_armed_ops>0u){
+          const uint32_t nf=rx_op_frags[rx_cons_idx];
+          const uint16_t last=(uint16_t)((ch->rx_cons+nf-1u)&mask);
+          if((__atomic_load_n(&ch->rx_ring[last].ctrl,__ATOMIC_RELAXED)&MESH_NHI_CTRL_DD)==0u)break;
+          ch->rx_cons=(uint16_t)((ch->rx_cons+nf)&mask);
+          rx_cons_idx=(rx_cons_idx+1u==rx_count)?0u:(rx_cons_idx+1u);
+          rx_armed_ops--;
+          reclaimed++;
+        }
+        if(reclaimed){
+          uint32_t posted_f=0u;
+          while(rx_armed_ops<rx_count){
+            const uint32_t nf=rx_op_frags[rx_post_idx];
+            const uint32_t armed_f=(uint32_t)(((uint16_t)(ch->rx_prod-ch->rx_cons))&mask);
+            if(armed_f+nf>MESH_AOT_RX_WINDOW)break;
+            const struct mesh_aot_rx_op rop=held_rx[rx_post_idx];
+            mesh_nhi_post_rx_aot(ch,(uint64_t)rop.dst_page*MESH_PAGE_BYTES,rop.n_pages,
+                                 (uint64_t)rop.tail_page*MESH_PAGE_BYTES+rop.tail_off);
+            rx_post_idx=(rx_post_idx+1u==rx_count)?0u:(rx_post_idx+1u);
+            rx_armed_ops++;
+            posted_f+=nf;
+          }
+          if(posted_f){
+            rx_unrung+=posted_f;
+            const uint32_t armed_f=(uint32_t)(((uint16_t)(ch->rx_prod-ch->rx_cons))&mask);
+            if(rx_unrung>=64u || armed_f<(MESH_AOT_RX_WINDOW/2u)){
+              mesh_nhi_ring_rx(ch);
+              rx_unrung=0u;
+            }
+          }
+        }
+      }
+      if(mesh_nhi_tx_inflight(ch)>=1024u || (tx_qt-tx_qh)>=512u)
+        aot_drain_tx_ring(ch,tx_nf,&tx_qh,tx_qt);
+    }
+    const uint64_t cseq=atomic_load_explicit(&ap->cmd_seq,memory_order_acquire);
+    if(__builtin_expect(cseq!=ack_seq,0)){
+      const uint32_t cmd=atomic_load_explicit(&ap->cmd_op,memory_order_acquire);
+      const uint32_t carg=atomic_load_explicit(&ap->cmd_arg,memory_order_acquire);
+      int32_t st=0;
+      if(cmd==MESH_AOT_CMD_UNBIND){
+        active=0u;
+        atomic_store_explicit(&ap->active,0u,memory_order_release);
+        const uint64_t dl=clock_ns()+UINT64_C(500000000);
+        while(tx_qh!=tx_qt && clock_ns()<dl){aot_drain_tx_ring(ch,tx_nf,&tx_qh,tx_qt);usleep(20);}
+        usleep(2000);
+        while(ch->rx_cons!=ch->rx_prod){
+          if((__atomic_load_n(&ch->rx_ring[ch->rx_cons].ctrl,__ATOMIC_RELAXED)&MESH_NHI_CTRL_DD)==0u)break;
+          ch->rx_cons=(uint16_t)((ch->rx_cons+1u)&mask);
+        }
+        const uint32_t rem=(uint32_t)(((uint16_t)(ch->rx_prod-ch->rx_cons))&mask);
+        atomic_store_explicit(&ap->rx_armed,rem,memory_order_release);
+      }else if(cmd==MESH_AOT_CMD_FLUSH){
+        active=0u;
+        atomic_store_explicit(&ap->active,0u,memory_order_release);
+        const uint64_t dl=clock_ns()+UINT64_C(5000000000);
+        uint32_t sent=0u;
+        while((sent<carg || ch->rx_cons!=ch->rx_prod || tx_qh!=tx_qt) && clock_ns()<dl){
+          aot_drain_tx_ring(ch,tx_nf,&tx_qh,tx_qt);
+          uint32_t batch=0u;
+          while(sent<carg && batch<64u && mesh_nhi_tx_inflight(ch)+4u<ch->ring_size && (tx_qt-tx_qh)<1020u){
+            mesh_nhi_post_tx_aot(ch,0ULL,0u,0ULL,4u);
+            tx_nf[tx_qt++&1023u]=1u;
+            sent++;batch++;
+          }
+          if(batch)mesh_nhi_ring_tx(ch);
+          while(ch->rx_cons!=ch->rx_prod){
+            if((__atomic_load_n(&ch->rx_ring[ch->rx_cons].ctrl,__ATOMIC_RELAXED)&MESH_NHI_CTRL_DD)==0u)break;
+            ch->rx_cons=(uint16_t)((ch->rx_cons+1u)&mask);
+          }
+        }
+        if(held_cnt){aot_release_held(held_rx,held_cnt);held_cnt=0u;}
+        rx_count=0u;rx_post_idx=0u;rx_cons_idx=0u;rx_armed_ops=0u;rx_unrung=0u;
+        const uint32_t rem=(uint32_t)(((uint16_t)(ch->rx_prod-ch->rx_cons))&mask);
+        atomic_store_explicit(&ap->rx_armed,rem,memory_order_release);
+        if(rem!=0u || sent<carg)st=-ETIMEDOUT;
+      }else if(cmd==MESH_AOT_CMD_ARM){
+        const uint32_t rem=(uint32_t)(((uint16_t)(ch->rx_prod-ch->rx_cons))&mask);
+        if(rem!=0u){
+          st=-EBUSY;
+        }else{
+          if(held_cnt){aot_release_held(held_rx,held_cnt);held_cnt=0u;}
+          tx_count=ap->tx_count<MESH_AOT_MAX_TX_OPS?ap->tx_count:MESH_AOT_MAX_TX_OPS;
+          rx_count=ap->rx_count<MESH_AOT_MAX_RX_OPS?ap->rx_count:MESH_AOT_MAX_RX_OPS;
+          for(uint32_t i=0u;i<rx_count;i++){
+            held_rx[i]=ap->rx_ops[i];
+            rx_op_frags[i]=(uint16_t)(held_rx[i].n_pages+1u);
+            for(uint32_t k=0u;k<held_rx[i].n_pages;k++)mesh_page_hold(M,held_rx[i].dst_page+k);
+            mesh_page_hold(M,held_rx[i].tail_page);
+          }
+          held_cnt=rx_count;
+          rx_post_idx=0u;rx_cons_idx=0u;rx_armed_ops=0u;rx_unrung=0u;
+          uint32_t posted_f=0u;
+          while(rx_armed_ops<rx_count){
+            const uint32_t nf=rx_op_frags[rx_post_idx];
+            const uint32_t armed_f=(uint32_t)(((uint16_t)(ch->rx_prod-ch->rx_cons))&mask);
+            if(armed_f+nf>MESH_AOT_RX_WINDOW)break;
+            const struct mesh_aot_rx_op rop=held_rx[rx_post_idx];
+            mesh_nhi_post_rx_aot(ch,(uint64_t)rop.dst_page*MESH_PAGE_BYTES,rop.n_pages,
+                                 (uint64_t)rop.tail_page*MESH_PAGE_BYTES+rop.tail_off);
+            rx_post_idx=(rx_post_idx+1u==rx_count)?0u:(rx_post_idx+1u);
+            rx_armed_ops++;
+            posted_f+=nf;
+          }
+          if(posted_f)mesh_nhi_ring_rx(ch);
+          atomic_store_explicit(&ap->rx_armed,posted_f,memory_order_release);
+          active=1u;
+          atomic_store_explicit(&ap->active,1u,memory_order_release);
+        }
+      }
+      atomic_store_explicit(&ap->cmd_status,st,memory_order_release);
+      ack_seq=cseq;
+      atomic_store_explicit(&ap->ack_seq,ack_seq,memory_order_release);
+      continue;
+    }
+    if(!active)usleep(500);
+  }
+  if(held_cnt){aot_release_held(held_rx,held_cnt);held_cnt=0u;}
+  return NULL;
+}
 static void nhi_close(struct link *l){
+  if(l->aot_started){
+    atomic_store_explicit(&l->aot_stop,1u,memory_order_release);
+    pthread_join(l->aot_thread,NULL);
+    l->aot_started=0u;
+  }
+  if(l->aot_ready || l->nhi_aot.conn){
+    mesh_nhi_close(&l->nhi_aot);
+    l->aot_ready=0u;
+  }
   mesh_nhi_close(&l->nhi[0]);
 }
 static void nhi_poller_init(struct link *l){
@@ -1632,12 +1831,15 @@ static void nhi_poller_init(struct link *l){
 static int nhi_make(struct link *l){
   int error=0;
   for(uint32_t k=0;k<MESH_LINK_LANES;k++)l->qpn[k]=UINT32_MAX;
-  uint32_t rs=4096u;
-  if(mesh_nhi_alloc(&l->nhi[0],l->nhi_ctrl,rs,MESH_NHI_FLAGS_FC_DEFER)!=0){
-    rs=2048u;
-    if(mesh_nhi_alloc(&l->nhi[0],l->nhi_ctrl,rs,MESH_NHI_FLAGS_FC_DEFER)!=0)error=EIO;
-  }
+  l->aot_ready=0u;l->aot_started=0u;
+  atomic_store_explicit(&l->aot_stop,0u,memory_order_relaxed);
+  uint32_t rs=2048u;
+  if(mesh_nhi_alloc(&l->nhi[0],l->nhi_ctrl,rs,MESH_NHI_FLAGS_FC_DEFER)!=0)error=EIO;
   if(!error){
+    if(mesh_nhi_alloc(&l->nhi_aot,l->nhi_ctrl,4096u,MESH_NHI_FLAGS_FC_DEFER)==0 ||
+       mesh_nhi_alloc(&l->nhi_aot,l->nhi_ctrl,2048u,MESH_NHI_FLAGS_FC_DEFER)==0){
+      l->aot_ready=1u;
+    }
     for(uint32_t k=0;k<MESH_NHI_MAX_LANES;k++)if(l->plan>>k&1u)l->qpn[k]=0x4e484900u|k;
     error=link_lapsed(l);
   }
@@ -1651,20 +1853,34 @@ static int nhi_connect(struct link *l,const struct child_message *heard){
   const int is_tb5=(heard && heard->bandwidth>=UINT64_C(60000000000));
   const uint16_t tx_hop=(uint16_t)(lower?MESH_NHI_BASE_HOP:(MESH_NHI_BASE_HOP+1u));
   const uint16_t rx_hop=(uint16_t)(lower?(MESH_NHI_BASE_HOP+1u):MESH_NHI_BASE_HOP);
+  const uint16_t aot_tx_hop=(uint16_t)(lower?MESH_AOT_BASE_HOP:(MESH_AOT_BASE_HOP+1u));
+  const uint16_t aot_rx_hop=(uint16_t)(lower?(MESH_AOT_BASE_HOP+1u):MESH_AOT_BASE_HOP);
   int error=0;
-  uint64_t pcfg=is_tb5?MESH_NHI_PATH_CFG_TB5_BULK:0ULL;
-  if(mesh_nhi_path_phase(&l->nhi[0],l->nhi_port,tx_hop,rx_hop,pcfg,1u)!=0){
-    if(pcfg!=0ULL && mesh_nhi_path_phase(&l->nhi[0],l->nhi_port,tx_hop,rx_hop,0ULL,1u)==0)pcfg=0ULL;
-    else error=EIO;
+  uint64_t ctrl_pcfg=0ULL;
+  if(mesh_nhi_path_phase(&l->nhi[0],l->nhi_port,tx_hop,rx_hop,ctrl_pcfg,1u)!=0)error=EIO;
+  uint64_t aot_pcfg=is_tb5?MESH_NHI_PATH_CFG_TB5_BULK:0ULL;
+  if(!error && l->aot_ready){
+    if(mesh_nhi_path_phase(&l->nhi_aot,l->nhi_port,aot_tx_hop,aot_rx_hop,aot_pcfg,1u)!=0){
+      if(aot_pcfg!=0ULL && mesh_nhi_path_phase(&l->nhi_aot,l->nhi_port,aot_tx_hop,aot_rx_hop,0ULL,1u)==0)aot_pcfg=0ULL;
+      else{mesh_nhi_close(&l->nhi_aot);l->aot_ready=0u;}
+    }
   }
-  l->nhi_path_cfg=pcfg;
+  l->nhi_path_cfg=aot_pcfg;
   if(!error)error=link_lapsed(l);
   if(!error)usleep(300000);
   if(!error){
-    if(mesh_nhi_path_phase(&l->nhi[0],l->nhi_port,tx_hop,rx_hop,l->nhi_path_cfg,2u)!=0 ||
+    if(mesh_nhi_path_phase(&l->nhi[0],l->nhi_port,tx_hop,rx_hop,ctrl_pcfg,2u)!=0 ||
        mesh_nhi_start_map(&l->nhi[0])!=0 ||
        mesh_nhi_pin_arena(&l->nhi[0],wire.data,(uint64_t)wire.length)!=0){
       error=EIO;
+    }
+    if(!error && l->aot_ready){
+      if(mesh_nhi_path_phase(&l->nhi_aot,l->nhi_port,aot_tx_hop,aot_rx_hop,aot_pcfg,2u)!=0 ||
+         mesh_nhi_start_map(&l->nhi_aot)!=0 ||
+         mesh_nhi_pin_arena(&l->nhi_aot,wire.data,(uint64_t)wire.length)!=0){
+        mesh_nhi_close(&l->nhi_aot);
+        l->aot_ready=0u;
+      }
     }
     l->nhi_tx_h=l->nhi_tx_t=0;
     l->nhi_rx_h=l->nhi_rx_t=0;
@@ -2005,7 +2221,8 @@ static int link_connect(struct link *l,const struct child_message *heard){
   for(uint32_t k=0;k<MESH_LINK_LANES;k++)if(plan>>k&1u)lane_reset(l,k);
   for(uint32_t s=0;s<plan_streams(plan);s++)l->wire[s]=stream_wire(l,heard,s);
   struct mesh_switch_cable *cb=&switch_of()->cable[l->index];
-  atomic_store_explicit(&cb->transport_flags,l->drv->transport_flags,memory_order_release);
+  const uint32_t tf=l->drv->transport_flags|(l->aot_ready?MESH_CABLE_AOT_NHI:0u);
+  atomic_store_explicit(&cb->transport_flags,tf,memory_order_release);
   atomic_store_explicit(&cb->lane_wr_depth,(uint32_t)(l->lane[1].depth?l->lane[1].depth:l->drv->default_wr_depth),memory_order_release);
   atomic_store_explicit(&cb->hop_alpha_us,0.0f,memory_order_relaxed);
   atomic_store_explicit(&cb->post_alpha_us,0.0f,memory_order_relaxed);
@@ -2042,6 +2259,16 @@ static int lanes_open(struct link *l,uint32_t node,uint64_t bandwidth){
   memset(l->tx_tail,0,sizeof l->tx_tail);
   l->rx_desc_h=l->rx_desc_t=l->rx_data_h=l->rx_data_t=l->rx_desc_pos=l->rx_desc_rem=0;
   for(uint32_t p=0;p<MESH_PORTS;p++){l->relay_bulk_dp[p]=MESH_PAGE_NONE;l->relay_bulk_n[p]=0;l->relay_bulk_wrs[p]=0;}
+  struct mesh_aot_port *ap=&sw->aot[l->index];
+  atomic_store_explicit(&ap->owner,0u,memory_order_relaxed);
+  atomic_store_explicit(&ap->cmd_seq,0u,memory_order_relaxed);
+  atomic_store_explicit(&ap->ack_seq,0u,memory_order_relaxed);
+  atomic_store_explicit(&ap->cmd_op,0u,memory_order_relaxed);
+  atomic_store_explicit(&ap->cmd_arg,0u,memory_order_relaxed);
+  atomic_store_explicit(&ap->cmd_status,0,memory_order_relaxed);
+  atomic_store_explicit(&ap->rx_armed,0u,memory_order_relaxed);
+  atomic_store_explicit(&ap->active,0u,memory_order_relaxed);
+  atomic_store_explicit(&ap->kick_cons,0u,memory_order_relaxed);
   mesh_switch_port_drop(M,sw,l->index,l->index);
   return mesh_port_move(sw,l->index,1u<<CHILD_LANES_MADE,CHILD_SERVING,node,l->plan);
 }
@@ -2062,7 +2289,13 @@ static int link_serve(struct link *l,uint32_t node,uint64_t bandwidth){
   pthread_t created;
   const int error=pthread_create(&created,&attributes,port_progress,l);
   pthread_attr_destroy(&attributes);
-  if(!error)polling=1;
+  if(!error){
+    polling=1;
+    if(l->aot_ready){
+      atomic_store_explicit(&l->aot_stop,0u,memory_order_relaxed);
+      if(pthread_create(&l->aot_thread,NULL,nhi_aot_loop,l)==0)l->aot_started=1u;
+    }
+  }
   return error;
 }
 /* a LINK telling the peer every lane of this end's pairing, the lanes of its plan (`count` theirs): each one's queue pair

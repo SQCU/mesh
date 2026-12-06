@@ -273,6 +273,78 @@ static inline void mesh_nhi_ring_tx(struct mesh_nhi_chan *ch) {
 	ch->tx_mmio[2] = ((uint32_t)ch->tx_prod << 16);
 }
 
+static inline void mesh_nhi_post_tx_aot(struct mesh_nhi_chan *ch,
+                                        uint64_t payload_off, uint32_t n_pages,
+                                        uint64_t tail_off, uint32_t tail_len) {
+	const uint16_t m = ch->mask;
+	uint16_t p = ch->tx_prod;
+	if (n_pages > 0u) {
+		const uint64_t last_off = payload_off + (uint64_t)(n_pages - 1u) * 4096ULL;
+		if (__builtin_expect((payload_off >> ch->ext_shift) == (last_off >> ch->ext_shift), 1)) {
+			uint64_t iova = mesh_nhi_tx_iova(ch, payload_off);
+			for (uint32_t k = 0u; k < n_pages; k++) {
+				volatile struct mesh_nhi_desc *d = &ch->tx_ring[p];
+				d->iova = iova;
+				d->ctrl = MESH_NHI_CTRL_SOF1 | MESH_NHI_CTRL_EOF2;
+				d->err = 0u;
+				iova += 4096ULL;
+				p = (uint16_t)((p + 1u) & m);
+			}
+		} else {
+			uint64_t off = payload_off;
+			for (uint32_t k = 0u; k < n_pages; k++) {
+				volatile struct mesh_nhi_desc *d = &ch->tx_ring[p];
+				d->iova = mesh_nhi_tx_iova(ch, off);
+				d->ctrl = MESH_NHI_CTRL_SOF1 | MESH_NHI_CTRL_EOF2;
+				d->err = 0u;
+				off += 4096ULL;
+				p = (uint16_t)((p + 1u) & m);
+			}
+		}
+	}
+	volatile struct mesh_nhi_desc *dt = &ch->tx_ring[p];
+	dt->iova = mesh_nhi_tx_iova(ch, tail_off);
+	dt->ctrl = MESH_NHI_CTRL_RS | MESH_NHI_CTRL_SOF1 | MESH_NHI_CTRL_EOF3 | (tail_len & 0xFFFu);
+	dt->err = 0u;
+	ch->tx_prod = (uint16_t)((p + 1u) & m);
+}
+
+static inline void mesh_nhi_post_rx_aot(struct mesh_nhi_chan *ch,
+                                        uint64_t payload_off, uint32_t n_pages,
+                                        uint64_t tail_off) {
+	const uint16_t m = ch->mask;
+	uint16_t p = ch->rx_prod;
+	if (n_pages > 0u) {
+		const uint64_t last_off = payload_off + (uint64_t)(n_pages - 1u) * 4096ULL;
+		if (__builtin_expect((payload_off >> ch->ext_shift) == (last_off >> ch->ext_shift), 1)) {
+			uint64_t iova = mesh_nhi_rx_iova(ch, payload_off);
+			for (uint32_t k = 0u; k < n_pages; k++) {
+				volatile struct mesh_nhi_desc *d = &ch->rx_ring[p];
+				d->iova = iova;
+				d->ctrl = MESH_NHI_CTRL_RS;
+				d->err = 0u;
+				iova += 4096ULL;
+				p = (uint16_t)((p + 1u) & m);
+			}
+		} else {
+			uint64_t off = payload_off;
+			for (uint32_t k = 0u; k < n_pages; k++) {
+				volatile struct mesh_nhi_desc *d = &ch->rx_ring[p];
+				d->iova = mesh_nhi_rx_iova(ch, off);
+				d->ctrl = MESH_NHI_CTRL_RS;
+				d->err = 0u;
+				off += 4096ULL;
+				p = (uint16_t)((p + 1u) & m);
+			}
+		}
+	}
+	volatile struct mesh_nhi_desc *dt = &ch->rx_ring[p];
+	dt->iova = mesh_nhi_rx_iova(ch, tail_off);
+	dt->ctrl = MESH_NHI_CTRL_RS;
+	dt->err = 0u;
+	ch->rx_prod = (uint16_t)((p + 1u) & m);
+}
+
 static inline bool mesh_nhi_poll_rx_2frag(struct mesh_nhi_chan *ch,
                                           uint32_t *out_len0, uint32_t *out_len1,
                                           uint32_t *out_err) {

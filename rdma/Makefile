@@ -11,7 +11,7 @@ all: $(IMAGES:%=.build/%) .build/mesh-install-state
 # the bridge and mesh-stat read the region through libmesh: beside them once installed, and at ../rdma from $MESH_ROOT/bin
 LIBMESH = -L.build -lmesh -Wl,-rpath,@loader_path -Wl,-rpath,@loader_path/../rdma
 # design/transport.md: the bridge, mesh-link.c and mesh-records.c over mesh-bridge.h
-.build/mesh-flow: mesh-link.c mesh-records.c mesh-bridge.h mesh-verbs.h mesh-observe.h mesh-switched.h \
+.build/mesh-flow: mesh-link.c mesh-records.c mesh-bridge.h mesh-verbs.h mesh-observe.h mesh-switched.h mesh-aot-nhi.h \
   el1/mesh-direct-nhi.c el1/mesh-direct-nhi.h $(MESH_H) .build/libmesh.dylib Makefile
 	mkdir -p .build
 	cc $(CPPFLAGS) -O2 $(WARN) -o $@ mesh-link.c mesh-records.c el1/mesh-direct-nhi.c $(LIBMESH) -lrdma -framework CoreFoundation -framework IOKit -framework Accelerate
@@ -35,7 +35,7 @@ LIBMESH = -L.build -lmesh -Wl,-rpath,@loader_path -Wl,-rpath,@loader_path/../rdm
 	mkdir -p .build
 	cc -O2 $(WARN) -o $@ mesh-install-state.c
 # libmesh: the region's open, client slots, page table calls, defragmenter, GPU direct-ring, arena leases and fabric view
-.build/libmesh.dylib: mesh-dataflow.c mesh-call.c mesh-collective.c mesh-coord.c mesh-gpu-ring.c mesh-switched.h mesh-caps.h $(MESH_H) Makefile
+.build/libmesh.dylib: mesh-dataflow.c mesh-call.c mesh-collective.c mesh-coord.c mesh-gpu-ring.c mesh-switched.h mesh-aot-nhi.h mesh-caps.h $(MESH_H) Makefile
 	mkdir -p .build
 	cc -O2 $(WARN) -dynamiclib -Wl,-install_name,@rpath/libmesh.dylib -o $@ mesh-dataflow.c mesh-call.c mesh-collective.c mesh-coord.c mesh-gpu-ring.c
 # NCCL's API (nccl.h) over libmesh's page table; every function also under its pncclX profiling name, as NCCL exports
