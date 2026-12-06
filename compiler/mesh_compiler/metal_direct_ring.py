@@ -1327,7 +1327,7 @@ aw_b:
 spin_h:
   %sp = phi i32 [ 0, %aw_b ], [ %sp_n, %spin_st ]
   %tv = call i64 @air.load.system_coherent.volatile.i64.p1i64(i64 addrspace(1)* noundef align 8 %tp) #9
-  %hit = icmp eq i64 %tv, %exp_ep
+  %hit = icmp uge i64 %tv, %exp_ep
   br i1 %hit, label %aw_l, label %spin_c
 spin_c:
   %spm = and i32 %sp, 3
@@ -1466,7 +1466,7 @@ aw_init:
 spin_h:
   %sp = phi i32 [ 0, %aw_init ], [ %sp_n, %spin_st ]
   %tv = call i64 @air.load.system_coherent.volatile.i64.p1i64(i64 addrspace(1)* noundef align 8 %tp) #9
-  %hit = icmp eq i64 %tv, %exp_ep
+  %hit = icmp uge i64 %tv, %exp_ep
   br i1 %hit, label %aw_sync, label %spin_c
 spin_c:
   %spm = and i32 %sp, 3
@@ -1581,7 +1581,7 @@ aw_init:
 spin_h:
   %sp = phi i32 [ 0, %aw_init ], [ %sp_n, %spin_st ]
   %tv = call i64 @air.load.system_coherent.volatile.i64.p1i64(i64 addrspace(1)* noundef align 8 %tp) #9
-  %hit = icmp eq i64 %tv, %exp_ep
+  %hit = icmp uge i64 %tv, %exp_ep
   br i1 %hit, label %aw_sync, label %spin_c
 spin_c:
   %spm = and i32 %sp, 3
