@@ -1516,17 +1516,18 @@ static void *aot_nhi_loop(struct link *l){
   struct mesh_nhi_chan *ch=&l->nhi_aot;
   struct mesh_aot_port *ap=&sw->aot[l->index];
   const uint16_t mask=ch->mask;
-  uint32_t active=0u,tx_count=0u,rx_count=0u;
+  uint32_t active=0u,tx_count=0u,rx_count=0u,tx_cursor=0u;
   uint32_t rx_post_idx=0u,rx_cons_idx=0u,rx_armed_ops=0u,rx_unrung=0u;
   uint32_t tx_qh=0u,tx_qt=0u;
   uint16_t tx_nf[1024];
+  uint8_t tx_ready[MESH_AOT_MAX_TX_OPS];
   uint16_t rx_op_frags[MESH_AOT_MAX_RX_OPS];
   struct mesh_aot_rx_op held_rx[MESH_AOT_MAX_RX_OPS];
   uint32_t held_cnt=0u;
+  memset(tx_ready,0,sizeof tx_ready);
   uint64_t ack_seq=atomic_load_explicit(&ap->ack_seq,memory_order_relaxed);
   while(!atomic_load_explicit(&l->aot_stop,memory_order_acquire)){
     if(__builtin_expect(active,1)){
-      uint32_t rung=0u;
       const uint64_t h=atomic_load_explicit(&ap->kick_cons,memory_order_relaxed);
       const uint32_t sl=(uint32_t)(h&(MESH_AOT_KICK_SLOTS-1u));
       if(atomic_load_explicit(&ap->kick_slots[sl],memory_order_acquire)){
@@ -1536,17 +1537,7 @@ static void *aot_nhi_loop(struct link *l){
           const uint64_t cur_tok=atomic_load_explicit(&ap->kick_slots[cur_sl],memory_order_acquire);
           if(!cur_tok)break;
           const uint32_t op_idx=(uint32_t)(cur_tok-1u);
-          if(__builtin_expect(op_idx<tx_count,1)){
-            const struct mesh_aot_tx_op op=ap->tx_ops[op_idx];
-            const uint32_t nf=(uint32_t)op.n_pages+1u;
-            if(mesh_nhi_tx_inflight(ch)+nf+8u>=ch->ring_size || (tx_qt-tx_qh)>=1020u)
-              aot_drain_tx_ring(ch,tx_nf,&tx_qh,tx_qt);
-            if(mesh_nhi_tx_inflight(ch)+nf+8u>=ch->ring_size || (tx_qt-tx_qh)>=1020u)break;
-            mesh_nhi_post_tx_aot(ch,(uint64_t)op.src_page*MESH_PAGE_BYTES,op.n_pages,
-                                 (uint64_t)op.tail_page*MESH_PAGE_BYTES+op.tail_off,MESH_AOT_TRAILER_BYTES);
-            tx_nf[tx_qt++&1023u]=(uint16_t)nf;
-            rung=1u;
-          }
+          if(__builtin_expect(op_idx<tx_count,1))tx_ready[op_idx]++;
           atomic_store_explicit(&ap->kick_slots[cur_sl],0u,memory_order_release);
           nh++;
         }while(nh-h<32u);
@@ -1561,25 +1552,31 @@ static void *aot_nhi_loop(struct link *l){
           const uint64_t cur_tok=atomic_load_explicit(&ap->relay_slots[cur_sl],memory_order_acquire);
           if(!cur_tok)break;
           const uint32_t op_idx=(uint32_t)(cur_tok-1u);
-          if(__builtin_expect(op_idx<tx_count,1)){
-            const struct mesh_aot_tx_op op=ap->tx_ops[op_idx];
-            const uint32_t nf=(uint32_t)op.n_pages+1u;
-            if(mesh_nhi_tx_inflight(ch)+nf+8u>=ch->ring_size || (tx_qt-tx_qh)>=1020u)
-              aot_drain_tx_ring(ch,tx_nf,&tx_qh,tx_qt);
-            if(mesh_nhi_tx_inflight(ch)+nf+8u>=ch->ring_size || (tx_qt-tx_qh)>=1020u)break;
-            mesh_nhi_post_tx_aot(ch,(uint64_t)op.src_page*MESH_PAGE_BYTES,op.n_pages,
-                                 (uint64_t)op.tail_page*MESH_PAGE_BYTES+op.tail_off,MESH_AOT_TRAILER_BYTES);
-            tx_nf[tx_qt++&1023u]=(uint16_t)nf;
-            rung=1u;
-          }
+          if(__builtin_expect(op_idx<tx_count,1))tx_ready[op_idx]++;
           atomic_store_explicit(&ap->relay_slots[cur_sl],0u,memory_order_release);
           nrh++;
         }while(nrh-rh<32u);
         if(nrh!=rh)atomic_store_explicit(&ap->relay_cons,nrh,memory_order_release);
       }
-      if(rung){
-        mesh_nhi_ring_tx(ch);
-        continue;
+      if(tx_count>0u && tx_ready[tx_cursor]>0u){
+        uint32_t rung=0u,burst=0u;
+        while(tx_ready[tx_cursor]>0u && burst<32u){
+          const struct mesh_aot_tx_op op=ap->tx_ops[tx_cursor];
+          const uint32_t nf=(uint32_t)op.n_pages+1u;
+          if(mesh_nhi_tx_inflight(ch)+nf+8u>=ch->ring_size || (tx_qt-tx_qh)>=1020u)
+            aot_drain_tx_ring(ch,tx_nf,&tx_qh,tx_qt);
+          if(mesh_nhi_tx_inflight(ch)+nf+8u>=ch->ring_size || (tx_qt-tx_qh)>=1020u)break;
+          mesh_nhi_post_tx_aot(ch,(uint64_t)op.src_page*MESH_PAGE_BYTES,op.n_pages,
+                               (uint64_t)op.tail_page*MESH_PAGE_BYTES+op.tail_off,MESH_AOT_TRAILER_BYTES);
+          tx_nf[tx_qt++&1023u]=(uint16_t)nf;
+          tx_ready[tx_cursor]--;
+          tx_cursor=(tx_cursor+1u==tx_count)?0u:(tx_cursor+1u);
+          rung=1u;burst++;
+        }
+        if(rung){
+          mesh_nhi_ring_tx(ch);
+          continue;
+        }
       }
       if(rx_count>0u && rx_armed_ops>0u){
         uint32_t reclaimed=0u;
@@ -1670,6 +1667,8 @@ static void *aot_nhi_loop(struct link *l){
           if(held_cnt){aot_release_held(held_rx,held_cnt);held_cnt=0u;}
           tx_count=ap->tx_count<MESH_AOT_MAX_TX_OPS?ap->tx_count:MESH_AOT_MAX_TX_OPS;
           rx_count=ap->rx_count<MESH_AOT_MAX_RX_OPS?ap->rx_count:MESH_AOT_MAX_RX_OPS;
+          tx_cursor=0u;
+          if(tx_count)memset(tx_ready,0,tx_count);
           for(uint32_t i=0u;i<rx_count;i++){
             held_rx[i]=ap->rx_ops[i];
             rx_op_frags[i]=(uint16_t)((uint32_t)held_rx[i].n_pages+1u);
@@ -1779,17 +1778,18 @@ static void *aot_ibv_loop(struct link *l){
   struct mesh_aot_port *ap=&sw->aot[l->index];
   const uint32_t tx_cap=l->device.frame_capacity>16u?(l->device.frame_capacity-16u):64u;
   const uint32_t rx_win=l->device.frame_capacity<MESH_AOT_IBV_RX_WINDOW?(l->device.frame_capacity>16u?l->device.frame_capacity-16u:64u):MESH_AOT_IBV_RX_WINDOW;
-  uint32_t active=0u,tx_count=0u,rx_count=0u;
+  uint32_t active=0u,tx_count=0u,rx_count=0u,tx_cursor=0u;
   uint32_t rx_post_idx=0u,rx_cons_idx=0u,rx_armed_ops=0u,rx_armed_wrs=0u,rx_op_done_wrs=0u;
   uint32_t tx_inflight=0u;
+  uint8_t tx_ready[MESH_AOT_MAX_TX_OPS];
   uint16_t rx_op_wrs[MESH_AOT_MAX_RX_OPS];
   struct mesh_aot_rx_op held_rx[MESH_AOT_MAX_RX_OPS];
   uint32_t held_cnt=0u;
+  memset(tx_ready,0,sizeof tx_ready);
   uint64_t ack_seq=atomic_load_explicit(&ap->ack_seq,memory_order_relaxed);
   struct ibv_wc rwc[64];
   while(!atomic_load_explicit(&l->aot_stop,memory_order_acquire)){
     if(__builtin_expect(active,1)){
-      uint32_t sent_any=0u;
       const uint64_t h=atomic_load_explicit(&ap->kick_cons,memory_order_relaxed);
       const uint32_t sl=(uint32_t)(h&(MESH_AOT_KICK_SLOTS-1u));
       if(atomic_load_explicit(&ap->kick_slots[sl],memory_order_acquire)){
@@ -1799,16 +1799,7 @@ static void *aot_ibv_loop(struct link *l){
           const uint64_t cur_tok=atomic_load_explicit(&ap->kick_slots[cur_sl],memory_order_acquire);
           if(!cur_tok)break;
           const uint32_t op_idx=(uint32_t)(cur_tok-1u);
-          if(__builtin_expect(op_idx<tx_count,1)){
-            const struct mesh_aot_tx_op op=ap->tx_ops[op_idx];
-            const uint32_t nw=aot_ibv_op_wrs(op.n_pages);
-            if(tx_inflight+nw>=tx_cap)tx_inflight=aot_ibv_drain_tx(l,tx_inflight);
-            if(tx_inflight+nw>=tx_cap)break;
-            if(aot_ibv_post_tx(l,op.src_page,op.n_pages,op.tail_page,op.tail_off,MESH_AOT_TRAILER_BYTES)==0){
-              tx_inflight+=nw;
-              sent_any=1u;
-            }
-          }
+          if(__builtin_expect(op_idx<tx_count,1))tx_ready[op_idx]++;
           atomic_store_explicit(&ap->kick_slots[cur_sl],0u,memory_order_release);
           nh++;
         }while(nh-h<16u);
@@ -1823,22 +1814,28 @@ static void *aot_ibv_loop(struct link *l){
           const uint64_t cur_tok=atomic_load_explicit(&ap->relay_slots[cur_sl],memory_order_acquire);
           if(!cur_tok)break;
           const uint32_t op_idx=(uint32_t)(cur_tok-1u);
-          if(__builtin_expect(op_idx<tx_count,1)){
-            const struct mesh_aot_tx_op op=ap->tx_ops[op_idx];
-            const uint32_t nw=aot_ibv_op_wrs(op.n_pages);
-            if(tx_inflight+nw>=tx_cap)tx_inflight=aot_ibv_drain_tx(l,tx_inflight);
-            if(tx_inflight+nw>=tx_cap)break;
-            if(aot_ibv_post_tx(l,op.src_page,op.n_pages,op.tail_page,op.tail_off,MESH_AOT_TRAILER_BYTES)==0){
-              tx_inflight+=nw;
-              sent_any=1u;
-            }
-          }
+          if(__builtin_expect(op_idx<tx_count,1))tx_ready[op_idx]++;
           atomic_store_explicit(&ap->relay_slots[cur_sl],0u,memory_order_release);
           nrh++;
         }while(nrh-rh<16u);
         if(nrh!=rh)atomic_store_explicit(&ap->relay_cons,nrh,memory_order_release);
       }
-      if(sent_any)continue;
+      if(tx_count>0u && tx_ready[tx_cursor]>0u){
+        uint32_t sent_any=0u,burst=0u;
+        while(tx_ready[tx_cursor]>0u && burst<16u){
+          const struct mesh_aot_tx_op op=ap->tx_ops[tx_cursor];
+          const uint32_t nw=aot_ibv_op_wrs(op.n_pages);
+          if(tx_inflight+nw>=tx_cap)tx_inflight=aot_ibv_drain_tx(l,tx_inflight);
+          if(tx_inflight+nw>=tx_cap)break;
+          if(aot_ibv_post_tx(l,op.src_page,op.n_pages,op.tail_page,op.tail_off,MESH_AOT_TRAILER_BYTES)==0){
+            tx_inflight+=nw;
+            tx_ready[tx_cursor]--;
+            tx_cursor=(tx_cursor+1u==tx_count)?0u:(tx_cursor+1u);
+            sent_any=1u;burst++;
+          }else break;
+        }
+        if(sent_any)continue;
+      }
       if(rx_count>0u && rx_armed_wrs>0u){
         const int rn=l->aot_ibv_rx_cq->context->ops.poll_cq(l->aot_ibv_rx_cq,64,rwc);
         if(rn>0){
@@ -1911,6 +1908,8 @@ static void *aot_ibv_loop(struct link *l){
           if(held_cnt){aot_release_held(held_rx,held_cnt);held_cnt=0u;}
           tx_count=ap->tx_count<MESH_AOT_MAX_TX_OPS?ap->tx_count:MESH_AOT_MAX_TX_OPS;
           rx_count=ap->rx_count<MESH_AOT_MAX_RX_OPS?ap->rx_count:MESH_AOT_MAX_RX_OPS;
+          tx_cursor=0u;
+          if(tx_count)memset(tx_ready,0,tx_count);
           for(uint32_t i=0u;i<rx_count;i++){
             held_rx[i]=ap->rx_ops[i];
             rx_op_wrs[i]=(uint16_t)aot_ibv_op_wrs(held_rx[i].n_pages);

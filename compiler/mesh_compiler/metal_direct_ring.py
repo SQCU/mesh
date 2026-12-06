@@ -361,7 +361,7 @@ class Mesh0AotSession:
         self._nocopy_views: list[Any] = []
         self._rank_direct_ports: dict[int, tuple[int, ...]] = {}
         self._all_aot_ports: tuple[int, ...] = ()
-        self._port_tx_ops: dict[int, list[_MeshAotTxOp]] = {}
+        self._port_tx_ops_by_gen: dict[int, list[list[_MeshAotTxOp]]] = {}
         self._port_rx_ops_by_gen: dict[int, list[list[_MeshAotRxOp]]] = {}
         self._rx_resident_bufs: list[Any] = []
         self._rx_resident_cache: tuple[Any, int] | None = None
@@ -444,7 +444,7 @@ class Mesh0AotSession:
         self.port_u64_off = tuple(int(ri.port_kick_u64_off[p]) for p in range(_MESH_PORTS))
         self.gpu_ring_buf, self.gpu_ring_bias = self._wrap_nocopy(int(ri.base_ptr), int(ri.map_bytes))
         for p in self._all_aot_ports:
-            self._port_tx_ops[p] = []
+            self._port_tx_ops_by_gen[p] = [[] for _ in range(self.gen_slots)]
             self._port_rx_ops_by_gen[p] = [[] for _ in range(self.gen_slots)]
 
         self.caps = LiveMeshDmaCaps(
@@ -696,6 +696,9 @@ class Mesh0AotSession:
                 self._rx_resident_cache = None
 
             strip_pushes: list[list[tuple[int, int]]] = [[] for _ in range(strip_count)]
+            # Pass 1 (TX on outgoing edge u -> v): sorted canonically by (hop_pos=pos_of_u, s_r, d_r, st, cab_idx).
+            tx_events: list[tuple[int, int, int, int, int, int, int, int, tuple[int, ...], bool]] = []
+            rx_events: list[tuple[int, int, int, int, int, int, int, int, tuple[int, ...], bool]] = []
             for s_r, d_r, src_pg_base, path, per_strip in flow_plans:
                 if self.rank not in path:
                     continue
@@ -703,45 +706,54 @@ class Mesh0AotSession:
                 is_src = (pos == 0)
                 is_dst = (pos == len(path) - 1)
                 is_relay = (not is_src and not is_dst)
-
                 for st in range(strip_count):
                     for cab_idx, spg, npg, slot_id in per_strip[st]:
-                        if is_src:
-                            nxt = path[1]
-                            port = self._rank_direct_ports[nxt][cab_idx]
-                            tx_list = self._port_tx_ops[port]
-                            tx_op_idx = len(tx_list)
-                            tx_list.append(_MeshAotTxOp(tx_p0 + src_pg_base + spg, npg, 0, tx_tr_p0, 0))
-                            strip_pushes[st].append((port, tx_op_idx))
-                        elif is_dst:
-                            prv = path[-2]
-                            port = self._rank_direct_ports[prv][cab_idx]
-                            p_idx = rx_rank_to_slot[s_r]
-                            rx_p0 = g_rx_peers[p_idx].mesh0_base_page
-                            if rx_p0 is None:
-                                raise RuntimeError("AOT RX buffer is not /mesh0-backed")
-                            rx_byte_off = (p_idx * slots_per_peer + slot_id) * _AOT_TRAILER_BYTES
-                            rx_tpg = rx_tr_p0 + (rx_byte_off // _MESH_PAGE_BYTES)
-                            rx_toff = rx_byte_off % _MESH_PAGE_BYTES
-                            self._port_rx_ops_by_gen[port][g].append(
-                                _MeshAotRxOp(rx_p0 + spg, npg, rx_toff, rx_tpg, _AOT_NO_RELAY, 0)
-                            )
-                        elif is_relay:
-                            prv, nxt = path[pos - 1], path[pos + 1]
-                            in_port = self._rank_direct_ports[prv][cab_idx]
-                            out_port = self._rank_direct_ports[nxt][cab_idx]
-                            stg_buf = self._device.alloc_buffer((npg + 1) * _MESH_PAGE_BYTES)
-                            relay_bufs_all.append(stg_buf)
-                            stg_p0 = stg_buf.mesh0_base_page
-                            if stg_p0 is None:
-                                raise RuntimeError("AOT relay buffer is not /mesh0-backed")
-                            stg_tpg = stg_p0 + npg
-                            out_list = self._port_tx_ops[out_port]
-                            relay_tx_idx = len(out_list)
-                            out_list.append(_MeshAotTxOp(stg_p0, npg, 0, stg_tpg, 0))
-                            self._port_rx_ops_by_gen[in_port][g].append(
-                                _MeshAotRxOp(stg_p0, npg, 0, stg_tpg, out_port, relay_tx_idx)
-                            )
+                        if is_src or is_relay:
+                            tx_events.append((pos, s_r, d_r, st, cab_idx, src_pg_base, spg, npg, path, is_relay))
+                        if is_dst or is_relay:
+                            rx_events.append((pos - 1, s_r, d_r, st, cab_idx, slot_id, spg, npg, path, is_relay))
+            tx_events.sort(key=lambda e: (e[0], e[1], e[2], e[3], e[4]))
+            rx_events.sort(key=lambda e: (e[0], e[1], e[2], e[3], e[4]))
+
+            relay_stg: dict[tuple[int, int, int, int], tuple[int, int, int, int, int]] = {}
+            for pos, s_r, d_r, st, cab_idx, src_pg_base, spg, npg, path, is_relay in tx_events:
+                nxt = path[pos + 1]
+                out_port = self._rank_direct_ports[nxt][cab_idx]
+                tx_list = self._port_tx_ops_by_gen[out_port][g]
+                local_tx_idx = len(tx_list)
+                if not is_relay:
+                    tx_list.append(_MeshAotTxOp(tx_p0 + src_pg_base + spg, npg, 0, tx_tr_p0, 0))
+                    strip_pushes[st].append((out_port, local_tx_idx))
+                else:
+                    stg_buf = self._device.alloc_buffer((npg + 1) * _MESH_PAGE_BYTES)
+                    relay_bufs_all.append(stg_buf)
+                    stg_p0 = stg_buf.mesh0_base_page
+                    if stg_p0 is None:
+                        raise RuntimeError("AOT relay buffer is not /mesh0-backed")
+                    stg_tpg = stg_p0 + npg
+                    tx_list.append(_MeshAotTxOp(stg_p0, npg, 0, stg_tpg, 0))
+                    relay_stg[(s_r, d_r, st, cab_idx)] = (stg_p0, npg, stg_tpg, out_port, local_tx_idx)
+
+            # Pass 2 (RX on incoming edge u -> v): sorted by (pos_of_v - 1 == pos_of_u, s_r, d_r, st, cab_idx).
+            for in_hop, s_r, d_r, st, cab_idx, slot_id, spg, npg, path, is_relay in rx_events:
+                prv = path[in_hop]
+                in_port = self._rank_direct_ports[prv][cab_idx]
+                if not is_relay:
+                    p_idx = rx_rank_to_slot[s_r]
+                    rx_p0 = g_rx_peers[p_idx].mesh0_base_page
+                    if rx_p0 is None:
+                        raise RuntimeError("AOT RX buffer is not /mesh0-backed")
+                    rx_byte_off = (p_idx * slots_per_peer + slot_id) * _AOT_TRAILER_BYTES
+                    rx_tpg = rx_tr_p0 + (rx_byte_off // _MESH_PAGE_BYTES)
+                    rx_toff = rx_byte_off % _MESH_PAGE_BYTES
+                    self._port_rx_ops_by_gen[in_port][g].append(
+                        _MeshAotRxOp(rx_p0 + spg, npg, rx_toff, rx_tpg, _AOT_NO_RELAY, 0)
+                    )
+                else:
+                    stg_p0, r_npg, stg_tpg, out_port, local_tx_idx = relay_stg[(s_r, d_r, st, cab_idx)]
+                    self._port_rx_ops_by_gen[in_port][g].append(
+                        _MeshAotRxOp(stg_p0, r_npg, 0, stg_tpg, out_port, local_tx_idx)
+                    )
 
             g_plans = tuple(_GenStripPlan(tuple(ps)) for ps in strip_pushes)
             total_pushes = sum(len(sp.pushes) for sp in g_plans)
@@ -793,14 +805,45 @@ class Mesh0AotSession:
         return crossing
 
     def finalize(self) -> None:
-        """Drain prior AOT RX state, arm the compiled static TX/RX schedules, and barrier."""
+        """Flatten per-generation TX/RX schedules 1-to-1, drain prior RX state, arm, and barrier."""
         if self._all_aot_ports:
+            # Compute per-(port, gen) flat TX op base offsets so tx_ops[k] == peer.rx_ops[k] across all crossings & gens.
+            tx_gen_base: dict[int, list[int]] = {}
+            flat_tx: dict[int, list[_MeshAotTxOp]] = {}
+            for port in self._all_aot_ports:
+                bases: list[int] = []
+                f_tx: list[_MeshAotTxOp] = []
+                for g in range(self.gen_slots):
+                    bases.append(len(f_tx))
+                    f_tx.extend(self._port_tx_ops_by_gen[port][g])
+                tx_gen_base[port] = bases
+                flat_tx[port] = f_tx
+            # Remap local crossing GPU pushes from (port, local_idx) to (port, flat_tx_idx).
+            for cr in self.crossings:
+                new_plans: list[tuple[_GenStripPlan, ...]] = []
+                for g, g_strips in enumerate(cr.strip_plans):
+                    new_plans.append(
+                        tuple(
+                            _GenStripPlan(tuple((p, tx_gen_base[p][g] + l_idx) for p, l_idx in sp.pushes))
+                            for sp in g_strips
+                        )
+                    )
+                cr.strip_plans = tuple(new_plans)
             self._drain_aot_ports()
             for port in self._all_aot_ports:
-                tx_ops = self._port_tx_ops[port]
+                tx_ops = flat_tx[port]
                 rx_ops: list[_MeshAotRxOp] = []
                 for g in range(self.gen_slots):
-                    rx_ops.extend(self._port_rx_ops_by_gen[port][g])
+                    for rop in self._port_rx_ops_by_gen[port][g]:
+                        if rop.relay_port < _MESH_PORTS:
+                            rx_ops.append(
+                                _MeshAotRxOp(
+                                    rop.dst_page, rop.n_pages, rop.tail_off, rop.tail_page,
+                                    rop.relay_port, tx_gen_base[rop.relay_port][g] + rop.relay_tx_op,
+                                )
+                            )
+                        else:
+                            rx_ops.append(rop)
                 tx_arr = (_MeshAotTxOp * max(1, len(tx_ops)))(*tx_ops) if tx_ops else None
                 rx_arr = (_MeshAotRxOp * max(1, len(rx_ops)))(*rx_ops) if rx_ops else None
                 rc = int(self._lib.mesh_aot_arm_port(
