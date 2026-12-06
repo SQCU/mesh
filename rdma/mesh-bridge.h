@@ -165,20 +165,21 @@ struct link {
   uint64_t wire[MESH_LINK_STREAMS];
   uint32_t tx_tail[2];
   uint32_t rx_desc_q[MESH_SWITCH_FLIGHT],rx_desc_h,rx_desc_t;
-  uint32_t rx_data_q[MESH_SWITCH_FLIGHT],rx_data_h,rx_data_t;
+  uint32_t rx_data_q[MESH_SWITCH_FLIGHT][8],rx_data_h,rx_data_t;
   uint32_t rx_desc_pos,rx_desc_rem;
   uint32_t relay_bulk_dp[MESH_PORTS],relay_bulk_n[MESH_PORTS],relay_bulk_wrs[MESH_PORTS];
   struct red_slot red_ht[RED_HT_SIZE];
   uint32_t red_ht_live,red_ht_tomb;
   uint32_t direct_nhi,nhi_port;
   uint64_t nhi_ctrl;
-  struct mesh_nhi_chan nhi[MESH_NHI_MAX_LANES];
-  uint64_t nhi_tx_wr[MESH_NHI_MAX_LANES][MESH_NHI_WR_RING];
-  uint64_t nhi_rx_wr[MESH_NHI_MAX_LANES][MESH_NHI_WR_RING];
-  uint32_t nhi_tx_h[MESH_NHI_MAX_LANES],nhi_tx_t[MESH_NHI_MAX_LANES];
-  uint32_t nhi_rx_h[MESH_NHI_MAX_LANES],nhi_rx_t[MESH_NHI_MAX_LANES];
-  uint32_t nhi_rx_unrung[MESH_NHI_MAX_LANES];
-  uint64_t nhi_path_cfg[MESH_NHI_MAX_LANES];
+  struct mesh_nhi_chan nhi[1];
+  uint64_t nhi_tx_wr[MESH_NHI_WR_RING];
+  uint8_t  nhi_tx_frags[MESH_NHI_WR_RING];
+  uint32_t nhi_tx_h,nhi_tx_t;
+  uint32_t nhi_rx_pg[MESH_NHI_WR_RING];
+  uint32_t nhi_rx_pkt_pgs[64][8];
+  uint32_t nhi_rx_h,nhi_rx_t,nhi_rx_unrung;
+  uint64_t nhi_path_cfg;
 };
 /* design/transport.md section 14, "A process a port": the messages between the bridge's parent and a port's child on
    their socket pair (a stream, AF_UNIX having no SOCK_SEQPACKET here: each a whole struct child_message), each
