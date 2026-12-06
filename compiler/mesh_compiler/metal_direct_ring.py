@@ -264,15 +264,16 @@ class Mesh0DirectRingSession:
         self.table_buf, self.table_bias = self._wrap_nocopy(m_base + int(hdr.table_off), self.table_entries * 8)
 
         max_buf_len = int(device.max_buffer_length)
+        rec_ws = int(getattr(device, "recommended_max_working_set_size", max_buf_len))
         max_bank_pages = max(4, ((max_buf_len - _MTL_PAGE_ALIGN) // _MESH_PAGE_BYTES) & ~3)
         self.bank_pages = min(self.flat_pages, max_bank_pages)
-        if self.flat_pages > 2 * self.bank_pages:
-            self.close()
-            raise MemoryError(f"/mesh0 arena ({self.flat_pages} pages) exceeds 2 Metal buffer banks ({2 * self.bank_pages} pages)")
         data_base = m_base + int(hdr.data_off)
         self.arena0_buf, self.arena0_bias = self._wrap_nocopy(data_base, self.bank_pages * _MESH_PAGE_BYTES)
-        if self.flat_pages > self.bank_pages:
-            rem_pages = self.flat_pages - self.bank_pages
+        total_arena_bytes = self.flat_pages * _MESH_PAGE_BYTES
+        # Only bind a second arena bank when total /mesh0 fits inside IOGPU recommendedMaxWorkingSetSize
+        # with headroom for weights/activations; otherwise bank 0 covers ports 0..5 (up to 75% of RAM).
+        if self.flat_pages > self.bank_pages and total_arena_bytes + (4 << 30) <= rec_ws:
+            rem_pages = min(self.flat_pages - self.bank_pages, max_bank_pages)
             self.arena1_buf, self.arena1_bias = self._wrap_nocopy(data_base + self.bank_pages * _MESH_PAGE_BYTES, rem_pages * _MESH_PAGE_BYTES)
         else:
             self.arena1_buf, self.arena1_bias = self.arena0_buf, self.arena0_bias

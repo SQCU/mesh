@@ -610,6 +610,10 @@ class MetalDevice:
     def max_buffer_length(self) -> int:
         return int(self._rt.msg_u64(self.device_handle, self._rt.sel(b"maxBufferLength")))
 
+    @property
+    def recommended_max_working_set_size(self) -> int:
+        return int(self._rt.msg_u64(self.device_handle, self._rt.sel(b"recommendedMaxWorkingSetSize")))
+
     def wrap_nocopy_view(self, aligned_ptr: int, map_bytes: int) -> MetalBuffer:
         h = int(
             self._rt.msg_ptr_ptr_u64_u64_ptr(
@@ -965,9 +969,10 @@ def _flat_io_bindings(op: SolvedTileOp, ctx: _DispatchContext) -> tuple[tuple[in
 
 def _build_nax_gemm(op: SolvedTileOp, art: LoweredDispatchArtifact, prog: TileMonoidProgram, pipes: dict[str, MetalPipeline], ctx: _DispatchContext) -> list[_MetalKernelDispatch]:
     bm, bn = (32, 32) if art.isa is LoweringISA.APPLE_AIR_NAX_KS4 else (int(art.plan.bm), int(art.plan.bn))
-    if bm not in (32, 64) or bn not in (32, 64):
-        raise ValueError(f"{art.isa.value} requires bm, bn in {{32, 64}}, got ({bm}, {bn})")
-    return [_MetalKernelDispatch(op.op_id, art.isa, pipes[art.kernel_names[0]], (_ceil_div(int(prog.m), bm), _ceil_div(int(prog.n), bn), 1), _contract_tg(art, 0), _flat_io_bindings(op, ctx))]
+    allowed = (16, 32, 64) if art.isa is LoweringISA.APPLE_AIR_NAX_FULLK else (32, 64)
+    if bm not in allowed or bn not in allowed:
+        raise ValueError(f"{art.isa.value} requires bm, bn in {allowed}, got ({bm}, {bn})")
+    return [_MetalKernelDispatch(op.op_id, art.isa, pipes[art.kernel_names[0]], (_ceil_div(int(prog.m), bm), _ceil_div(int(prog.n), bn), max(1, int(prog.batch))), _contract_tg(art, 0), _flat_io_bindings(op, ctx))]
 
 
 def _build_nax_attn(op: SolvedTileOp, art: LoweredDispatchArtifact, prog: TileMonoidProgram, pipes: dict[str, MetalPipeline], ctx: _DispatchContext) -> list[_MetalKernelDispatch]:
@@ -1015,7 +1020,7 @@ def _build_tile_air(op: SolvedTileOp, art: LoweredDispatchArtifact, prog: TileMo
         grid = (_ceil_div(n, tn), _ceil_div(m, tm), b) if rep.monoid_kind == "sum" else (_ceil_div(m, tm), b, 1)
     elif prog.kind == "rms_norm":
         grid = (b * m, 1, 1)
-    elif prog.kind in ("pointwise", "vector", "rope", "repr_convert"):
+    elif prog.kind in ("pointwise", "vector", "rope", "repr_convert", "recurrent_carry"):
         grid = (_ceil_div(n, 64), b * m, 1)
     elif rep.monoid_kind in ("affine_scan", "matrix_scan"):
         grid = (_ceil_div(n, 32), b, 1)
@@ -1024,10 +1029,14 @@ def _build_tile_air(op: SolvedTileOp, art: LoweredDispatchArtifact, prog: TileMo
     elif rep.monoid_kind == "online_softmax":
         grid = (m, 1, b)
     elif rep.monoid_kind == "sum":
-        grid = (n, m, b)
+        grid = (n, _ceil_div(m, rep.tile_m) if rep.tile_m > 1 else m, b)
     else:
         raise ValueError(f"Unsupported {art.isa.value} kind={prog.kind!r}, monoid={rep.monoid_kind!r}")
-    return [_MetalKernelDispatch(op.op_id, art.isa, pipes[rep.kernel_name], grid, (wg, 1, 1), ctx.bind_from_arg_schema(op, rep.arg_schema), arg_schema=tuple(rep.arg_schema))]
+    pub_ov: dict[str, _BufBinding] | None = None
+    if any(anm == "pub_ring" for _, _, anm in rep.arg_schema):
+        out_b = ctx.edge_binding(op.out_edges[0])
+        pub_ov = {"pub_ring": out_b, "pub_done": out_b, "pub_cfg": out_b}
+    return [_MetalKernelDispatch(op.op_id, art.isa, pipes[rep.kernel_name], grid, (wg, 1, 1), ctx.bind_from_arg_schema(op, rep.arg_schema, named_overrides=pub_ov), arg_schema=tuple(rep.arg_schema))]
 
 
 def _load_native_lib(lib_name: str, avail_sym: str, req_syms: Sequence[str], isa: LoweringISA) -> ctypes.CDLL:
@@ -1218,12 +1227,12 @@ def _identify_fused_producers(solved: SolvedTileGraph) -> dict[str, str]:
         if prev_op.lowering_isa not in _FUSIBLE_PUB_ISAS or prev_op.tile_program is None:
             continue
         prog = prev_op.tile_program
-        if int(prog.batch) != 1 or prev_op.fused_epilogue_ops:
+        if int(prog.batch) != 1:
             continue
         if not any(isinstance(n, ContractNode) for n in prog.fold.body):
             continue
         if prev_op.lowering_isa in (LoweringISA.APPLE_AIR_NAX_FULLK, LoweringISA.APPLE_AIR_NAX_KS4):
-            if prog.inputs and prog.outputs and prog.outputs[0].primary_atom.value != "bf16":
+            if prog.inputs and prog.outputs and prog.outputs[0].primary_atom.name != "BF16":
                 continue
         fused[cur_op.op_id] = prev_op.op_id
     return fused
@@ -1305,6 +1314,8 @@ class CompiledMetalSolvedGraph:
         return cls(solved, **kwargs)
 
     def _lower_graph_with_transfers(self, solved: SolvedTileGraph, node: NodeArch) -> LoweredSolvedGraph:
+        if self.world_size == 1:
+            solved = replace(solved, ops=tuple(replace(op, tile_program=replace(op.tile_program, metadata=tuple((k, v) for k, v in op.tile_program.metadata if k != "direct_ring_publish"))) if (op.tile_program is not None and dict(op.tile_program.metadata).get("direct_ring_publish")) else op for op in solved.ops))
         if not any(op.op_kind in _TRANSFER_OP_KINDS for op in solved.ops):
             return lower_solved_tile_graph(solved, node)
         fused_prod_ids = set(self._fused_producer_map.values())
@@ -1660,6 +1671,8 @@ class CompiledMetalSolvedGraph:
             self._direct_ring.prepare_step(step_gen)
 
         enc = self.device.new_command_encoder()
+        if step_gen > 0:
+            enc.encode_wait_event(self._step_event, step_gen)
         has_gpu = False
         for (_nm, dst_b), src_ib in zip(self._input_bindings, in_ring):
             enc.blit_copy(src_ib, 0, dst_b.buf, dst_b.offset, dst_b.nbytes)
@@ -1672,7 +1685,7 @@ class CompiledMetalSolvedGraph:
                     has_gpu = True
             elif d.host_fn is not None:
                 if has_gpu:
-                    enc.commit_and_wait()
+                    enc.commit_async().wait()
                     enc = self.device.new_command_encoder()
                     has_gpu = False
                 d.host_fn()
@@ -1709,7 +1722,8 @@ class CompiledMetalSolvedGraph:
 
     def wait_all(self) -> None:
         while self._inflight:
-            self.wait_step(self._inflight[0])
+            p = self._inflight.pop(0)
+            p.cmd.wait()
 
     def run(self, *inputs: torch.Tensor) -> Any:
         return self.wait_step(self.submit_step(*inputs))
