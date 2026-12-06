@@ -31,7 +31,22 @@
     "l2_bw_gbs": 600.0,
     "clock_ghz": 1.62,
     "allow_128x64_tile": false,
-    "tensorops_abi_version": 2
+    "tensorops_abi_version": 2,
+    "engines": [
+      {"engine_id": "gpu", "peak_fp16_tflops": 20.04, "peak_i8_tops": 34.15, "dram_bw_eff": 0.85, "launch_alpha_us": 2.2, "direct_doorbell_targets": ["gpu", "dma_nhi"]},
+      {"engine_id": "ane", "peak_fp16_tflops": 14.18, "peak_i8_tops": 28.36, "dram_bw_eff": 0.55, "launch_alpha_us": 105.5, "direct_doorbell_targets": ["ane"]},
+      {"engine_id": "sme2", "peak_fp16_tflops": 4.5, "peak_i8_tops": 9.0, "dram_bw_eff": 0.35, "launch_alpha_us": 6.0, "direct_doorbell_targets": ["sme2"]}
+    ],
+    "handoff_matrix": [
+      {"src_engine": "gpu", "dst_engine": "gpu", "alpha_us": 0.5, "sync_domain": "compute_barrier"},
+      {"src_engine": "gpu", "dst_engine": "dma_nhi", "alpha_us": 0.02, "sync_domain": "rdma_dma_completion"},
+      {"src_engine": "dma_nhi", "dst_engine": "gpu", "alpha_us": 0.02, "sync_domain": "rdma_dma_completion"},
+      {"src_engine": "gpu", "dst_engine": "ane", "alpha_us": 160.0, "bw_gbs": 137.4, "sync_domain": "host_engine_fence"},
+      {"src_engine": "ane", "dst_engine": "gpu", "alpha_us": 160.0, "bw_gbs": 137.4, "sync_domain": "host_engine_fence"},
+      {"src_engine": "ane", "dst_engine": "ane", "alpha_us": 8.0, "sync_domain": "compute_barrier"},
+      {"src_engine": "gpu", "dst_engine": "sme2", "alpha_us": 160.0, "bw_gbs": 137.4, "sync_domain": "host_engine_fence"},
+      {"src_engine": "sme2", "dst_engine": "gpu", "alpha_us": 160.0, "bw_gbs": 137.4, "sync_domain": "host_engine_fence"}
+    ]
   },
   "transport_profiles": {
     "tb4_rdma": {

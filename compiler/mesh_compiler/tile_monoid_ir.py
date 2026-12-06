@@ -38,7 +38,7 @@ from .fabric_flow_ir import (
 )
 from .hardware_model import (
     ComputeUnitArch, HwOperand, M5_MAX_NODE, M5_ULTRA_NODE, MmaUnitSpec,
-    NODE_REGISTRY, NodeArch, RTX_5090_NODE, get_node_arch,
+    NODE_REGISTRY, NodeArch, RTX_5090_NODE, get_node_arch, isa_engine_id,
 )
 
 # ---------------------------------------------------------------------------
@@ -1131,8 +1131,14 @@ def is_apple_gpu_node(node: NodeArch) -> bool:
 
 
 _is_apple_gpu_node = is_apple_gpu_node
-def _apple_ane_tflops(node: NodeArch) -> float: return max(0.0, float(ex)) if (ex := getattr(node, "ane_tflops", None)) is not None else (19.0 * float(node.num_dies) if (is_apple_gpu_node(node) and node.memory_model == "unified_zero_copy") else 0.0)
-def _apple_sme2_tflops(node: NodeArch) -> float: return max(0.0, float(ex)) if (ex := getattr(node, "cpu_sme2_tflops", None)) is not None else (4.5 * float(node.num_dies) if (is_apple_gpu_node(node) and node.memory_model == "unified_zero_copy") else 0.0)
+def _apple_ane_tflops(node: NodeArch) -> float:
+    if (es := node.engine_spec("ane")) is not None:
+        return max(0.0, float(es.peak_fp16_tflops))
+    return max(0.0, float(ex)) if (ex := getattr(node, "ane_tflops", None)) is not None else 0.0
+def _apple_sme2_tflops(node: NodeArch) -> float:
+    if (es := node.engine_spec("sme2")) is not None:
+        return max(0.0, float(es.peak_fp16_tflops))
+    return max(0.0, float(ex)) if (ex := getattr(node, "cpu_sme2_tflops", None)) is not None else 0.0
 
 
 _NAX_SCALAR_ACTS = frozenset({"silu", "gelu", "relu", "tanh"})
@@ -1496,7 +1502,10 @@ def _evaluate_candidate_plan(
     else:
         ab, bb = _domain_avg_bpe(prog.inputs[0].domain), (c_bpe if codec_profile else (_domain_avg_bpe(prog.inputs[1].domain) if len(prog.inputs) > 1 else _domain_avg_bpe(prog.inputs[0].domain)))
         if is_apple:
-            sram_b = int(math.ceil(stages * bn * min(bk, 64) * (max(1.0, min(2.0, bb)) if codec_profile else 1.0) + (bm + bn) * 4)) + lut_b
+            if lowering_isa is LoweringISA.APPLE_AIR_NAX_KS4:
+                sram_b = int(math.ceil(stages * bn * min(bk, 64) + bm * bn * 4 + (bm + bn) * 4)) + lut_b
+            else:
+                sram_b = int(math.ceil(stages * bn * min(bk, 64) * (max(1.0, min(2.0, bb)) if codec_profile else 1.0) + (bm + bn) * 4)) + lut_b
         elif (exec_cd == "fp4") if codec_profile else any(s.rhs_atom == TensorAtom.NVFP4_E2M1 for s in sops):
             sram_b = int(stages * (bm + bn) * (bk // 2 + bk // 16)) + stages * 8 + lut_b
         else:
@@ -1525,7 +1534,8 @@ def _evaluate_candidate_plan(
         total_tgs = prog.batch * math.ceil(prog.m / bm) * math.ceil(prog.n / bn) * (1 if intra_ks4 else sp)
 
     waves = math.ceil(total_tgs / cap_tgs)
-    wave_eff = min(1.0, total_tgs / max(1.0, node.total_cus)) if total_tgs < node.total_cus else (0.25 + 0.75 * (total_tgs / max(1.0, float(math.ceil(total_tgs / node.total_cus) * node.total_cus if waves == 1 else waves * cap_tgs))))
+    cu_slots = max(1, math.ceil(total_tgs / max(1, node.total_cus)) * node.total_cus)
+    wave_eff = min(1.0, total_tgs / max(1.0, node.total_cus)) if total_tgs < node.total_cus else (0.25 + 0.75 * (total_tgs / float(cu_slots)))
     actual_warps = min(float(active_tgs), float(total_tgs) / max(1.0, float(node.total_cus))) * num_subgroups
     occ_eff = min(1.0, 0.50 + 0.50 * min(1.0, actual_warps / max(4.0, cu.max_warps_per_cu * 0.25)))
 
@@ -1580,15 +1590,18 @@ def _evaluate_candidate_plan(
         t_comp, ab_tot = 0.0, 0.0
         l2_cap = 0.72 if exec_mode == "gemv" else 0.96
         l2p = lambda wb, ab_: (1.0 + max(0, tm_c - 1) * (1.0 - min(l2_cap, l2_b / max(1.0, wb))), 1.0 + max(0, tn_c - 1) * (1.0 - min(l2_cap, l2_b / max(1.0, ab_))))
-        rfe = lambda fp4: min(1.0, 0.72 + 0.28 * (float(bm * bn) / max(1.0, float(bm + bn) * 42.6667))) if apple_nax else (min(1.0, float(bm * bn) / max(1.0, float(bm + bn) * 48.0)) * (0.72 if bk < 128 else 1.0) if (exec_mode == "mma" and (not is_apple) and fp4) else 1.0)
+        large_nax_pen = 0.72 if (apple_nax and (not cu.allow_large_nax_tile) and (bm * bn) >= 4096) else 1.0
+        rfe = lambda fp4: (min(1.0, 0.72 + 0.28 * (float(bm * bn) / max(1.0, float(bm + bn) * 42.6667))) * large_nax_pen) if apple_nax else (min(1.0, float(bm * bn) / max(1.0, float(bm + bn) * 48.0)) * (0.72 if bk < 128 else 1.0) if (exec_mode == "mma" and (not is_apple) and fp4) else 1.0)
         if is_offload:
             aa, ba = prog.inputs[0].primary_atom, (prog.inputs[1].primary_atom if len(prog.inputs) > 1 else prog.inputs[0].primary_atom)
-            is_iq, btf = (aa is TensorAtom.INT8_SYM or ba in (TensorAtom.INT8_SYM, TensorAtom.INT4_SYM)), (_apple_ane_tflops(node) if is_ane else _apple_sme2_tflops(node))
+            is_iq = (aa is TensorAtom.INT8_SYM or ba in (TensorAtom.INT8_SYM, TensorAtom.INT4_SYM))
+            es_off = node.engine_spec("ane" if is_ane else "sme2")
+            btf = (float(es_off.peak_i8_tops if is_iq else es_off.peak_fp16_tflops) if es_off is not None else ((_apple_ane_tflops(node) if is_ane else _apple_sme2_tflops(node)) * (2.0 if is_iq else 1.0)))
             if btf <= 0.0:
                 return None
             bb_eff = _domain_avg_bpe(prog.inputs[1].domain) if len(prog.inputs) > 1 else ab_eff
             ab_tot = float(prog.batch) * (prog.m * prog.k * ab_eff + prog.n * prog.k * bb_eff)
-            t_comp, exec_cd = (2.0 * prog.batch * m_eff * n_eff * prog.k) / (max(0.1, btf * (2.0 if is_iq else 1.0) * 0.85) * 1e6), ("i8" if is_iq else "bf16")
+            t_comp, exec_cd = (2.0 * prog.batch * m_eff * n_eff * prog.k) / (max(0.1, btf) * 1e6), ("i8" if is_iq else "bf16")
         elif lowering_isa is LoweringISA.APPLE_AIR_NAX_MIXED_STRATUM and (msd := _extract_mixed_stratum_dims(prog)) is not None:
             k_bf, k_q, qb = msd; bq = 0.5 if qb == 4 else 1.0
             wb, ab_ = float(prog.n) * (k_bf * 2.0 + k_q * bq), float(prog.m) * (k_bf * 2.0 + k_q * 1.0)
@@ -1615,12 +1628,14 @@ def _evaluate_candidate_plan(
             bb_eff = _domain_avg_bpe(prog.inputs[1].domain) if len(prog.inputs) > 1 else ab_eff
         ai, tot_b = (2.0 * min(prog.m, bm) * bn * bk) / max(1.0, min(prog.m, bm) * bk * ab_eff + bn * bk * bb_eff), ab_tot + prog.batch * prog.m * prog.n * 2.0
 
-    if is_ane:
-        eff_bw, l_us = max(1.0, node.total_dram_bw_gbs * node.mem_bw_efficiency * 0.45), 45.0
-    elif is_sme2:
-        eff_bw, l_us = max(1.0, node.total_dram_bw_gbs * node.mem_bw_efficiency * 0.35), 6.0
+    if is_offload:
+        es_off = node.engine_spec("ane" if is_ane else "sme2")
+        off_eff = float(es_off.dram_bw_eff) if es_off is not None else (0.45 if is_ane else 0.35)
+        l_us = float(es_off.launch_alpha_us) if es_off is not None else (105.0 if is_ane else 6.0)
+        eff_bw = max(1.0, node.total_dram_bw_gbs * node.mem_bw_efficiency * off_eff)
     else:
-        eff_bw, l_us = max(1.0, node.total_dram_bw_gbs * node.mem_bw_efficiency * wave_eff * (occ_eff if is_c2 else min(1.0, 0.70 + 0.30 * occ_eff))), node.launch_alpha_us
+        large_bw_pen = 0.72 if (apple_nax and (not cu.allow_large_nax_tile) and (bm * bn) >= 4096 and prog.m >= 128) else 1.0
+        eff_bw, l_us = max(1.0, node.total_dram_bw_gbs * node.mem_bw_efficiency * wave_eff * large_bw_pen * (occ_eff if is_c2 else min(1.0, 0.70 + 0.30 * occ_eff))), node.launch_alpha_us
     t_mem = (tot_b / (eff_bw * 1e9)) * 1e6
     t_comb = ((float(total_tgs) * float(bm * bn * 4) * 4.0) / (alu_tf * 1e6) + 0.03 * max(t_comp, t_mem)) if intra_ks4 else ((node.launch_alpha_us if sp > 1 else 0.0) if is_c2 else ((node.launch_alpha_us + (prog.batch * prog.m * prog.n * 8.0 * sp) / (eff_bw * 1e9) * 1e6) if sp > 1 else 0.0))
     bits, base, shift, deg = solve_zero_conflict_swizzle(swz_row, cu.sram_banks, cu.sram_bank_width_bytes)
@@ -1740,12 +1755,18 @@ def pass_select_pareto_tile_plans(prog: TileMonoidProgram, node: NodeArch, *, ma
     if not cands:
         raise ValueError(f"No feasible ParetoTilePlan for {prog.name!r} ({prog.kind}, {prog.m}x{prog.n}x{prog.k}) on {node.sku_id!r}")
     cands.sort(key=lambda c: (c.est_us, -c.active_tgs_per_cu, -c.arithmetic_intensity))
-    frontier: list[ParetoTilePlan] = []
+    by_eng: dict[str, list[ParetoTilePlan]] = {}
     for c in cands:
-        if not any((f.est_us <= c.est_us and f.active_tgs_per_cu >= c.active_tgs_per_cu and f.arithmetic_intensity >= c.arithmetic_intensity) and (f.est_us < c.est_us or f.active_tgs_per_cu > c.active_tgs_per_cu or f.arithmetic_intensity > c.arithmetic_intensity) for f in frontier):
-            frontier.append(c)
-        if len(frontier) >= max_frontier:
-            break
+        eid = isa_engine_id(c.lowering_isa)
+        ef = by_eng.setdefault(eid, [])
+        if len(ef) >= max_frontier:
+            continue
+        if not any((f.est_us <= c.est_us and f.active_tgs_per_cu >= c.active_tgs_per_cu and f.arithmetic_intensity >= c.arithmetic_intensity) and (f.est_us < c.est_us or f.active_tgs_per_cu > c.active_tgs_per_cu or f.arithmetic_intensity > c.arithmetic_intensity) for f in ef):
+            ef.append(c)
+    frontier: list[ParetoTilePlan] = sorted(
+        (p for ef in by_eng.values() for p in ef),
+        key=lambda c: (c.est_us, -c.active_tgs_per_cu, -c.arithmetic_intensity),
+    )
     if measure_fn is not None and frontier:
         frontier = [replace(c, est_us=round(float(measure_fn(c)), 3)) for c in frontier]
         frontier.sort(key=lambda c: (c.est_us, -c.active_tgs_per_cu, -c.arithmetic_intensity))

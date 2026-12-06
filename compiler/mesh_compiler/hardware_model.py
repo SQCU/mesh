@@ -42,6 +42,9 @@ def _dc_from_dict(cls: type, data: Mapping[str, Any], extra: Mapping[str, Any] |
         "cu": ComputeUnitArch.from_dict, "dies": lambda v: tuple(DieArch.from_dict(d) for d in v),
         "inter_die_links": lambda v: tuple(DirectedLink(lk["src"], lk["dst"], int(lk["cables"]), float(lk["rate_gbs"]), float(lk["latency_us"])) for lk in v),
         "max_grid_dims": lambda v: (int(v[0]), int(v[1]), int(v[2])),
+        "engines": lambda v: tuple(EngineSpec.from_dict(e) for e in v),
+        "handoff_matrix": lambda v: tuple(EngineHandoffSpec.from_dict(h) for h in v),
+        "direct_doorbell_targets": lambda v: tuple(str(x) for x in v),
     }
     return cls(**{f.name: (extra[f.name] if extra and f.name in extra else (casts[f.name](data[f.name]) if f.name in casts else data[f.name])) for f in fields(cls) if (extra and f.name in extra) or f.name in data})
 
@@ -89,6 +92,7 @@ class ComputeUnitArch:
     mma_units: tuple[MmaUnitSpec, ...]
     reg_word_bytes: int = 4
     uniform_reg_count: int = 64
+    allow_large_nax_tile: bool = True
     to_dict = _dc_to_dict
 
     usable_sram_bytes = property(lambda self: max(0, self.sram_bytes - self.reserved_sram_bytes))
@@ -129,6 +133,47 @@ class DieArch:
 
 
 @dataclass(frozen=True)
+class EngineSpec:
+    """Declarative execution-engine capability record (GPU, ANE, SME2, DMA)."""
+
+    engine_id: str
+    peak_fp16_tflops: float
+    peak_i8_tops: float
+    dram_bw_eff: float
+    launch_alpha_us: float
+    direct_doorbell_targets: tuple[str, ...] = ()
+    to_dict = _dc_to_dict
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> EngineSpec: return _dc_from_dict(cls, data)
+
+
+@dataclass(frozen=True)
+class EngineHandoffSpec:
+    """Measured pairwise inter-engine synchronization & data handoff cost."""
+
+    src_engine: str
+    dst_engine: str
+    alpha_us: float
+    bw_gbs: float = math.inf
+    sync_domain: str = "compute_barrier"
+    to_dict = _dc_to_dict
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> EngineHandoffSpec: return _dc_from_dict(cls, data)
+
+
+def isa_engine_id(isa: Any) -> str:
+    """Map any LoweringISA / string name to its canonical execution engine id."""
+    v = str(getattr(isa, "value", isa) or "").strip().lower()
+    if "ane" in v:
+        return "ane"
+    if "sme2" in v or "sme" in v:
+        return "sme2"
+    return "gpu"
+
+
+@dataclass(frozen=True)
 class NodeArch:
     """Level 2 microarchitecture: one physical accelerator package / node."""
 
@@ -142,6 +187,8 @@ class NodeArch:
     mem_bw_efficiency: float = 0.86
     max_grid_dims: tuple[int, int, int] = (0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF)
     fwht_quantum: int = 64
+    engines: tuple[EngineSpec, ...] = ()
+    handoff_matrix: tuple[EngineHandoffSpec, ...] = ()
     to_dict = _dc_to_dict
 
     def __post_init__(self) -> None:
@@ -166,6 +213,21 @@ class NodeArch:
     def best_mma_operand(self, candidates: Sequence[HwOperand]) -> HwOperand | None:
         sup = [op for op in candidates if self.supports_mma(op)]
         return max(sup, key=self.mma_tflops) if sup else None
+    def engine_spec(self, engine_id: str) -> EngineSpec | None:
+        eid = str(engine_id).strip().lower()
+        return next((e for e in self.engines if e.engine_id == eid), None)
+    def engine_supports_doorbell(self, src_engine: str, dst_engine: str) -> bool:
+        es = self.engine_spec(src_engine)
+        if es is None:
+            return str(src_engine).strip().lower() == str(dst_engine).strip().lower()
+        return str(dst_engine).strip().lower() in es.direct_doorbell_targets
+    def engine_handoff_us(self, src_engine: str, dst_engine: str, nbytes: int = 0) -> float:
+        s, d = str(src_engine).strip().lower(), str(dst_engine).strip().lower()
+        for h in self.handoff_matrix:
+            if h.src_engine == s and h.dst_engine == d:
+                tx = 0.0 if (not math.isfinite(h.bw_gbs) or h.bw_gbs <= 0.0 or nbytes <= 0) else (float(nbytes) / (float(h.bw_gbs) * 1e3))
+                return float(h.alpha_us) + tx
+        return 0.0 if s == d else (180.0 + (float(nbytes) / (max(1.0, self.total_dram_bw_gbs) * 1e3) if nbytes > 0 else 0.0))
     def to_json(self) -> str: return json.dumps(self.to_dict(), indent=2, sort_keys=True)
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> NodeArch: return _dc_from_dict(cls, data)
@@ -188,6 +250,7 @@ _M5_NAX_CU = replace(
 _M6_NAX_CU = replace(
     _M5_NAX_CU,
     mma_units=(MmaUnitSpec(HwOperand.F16, 16, 16, 8, 1030.86), MmaUnitSpec(HwOperand.BF16, 16, 16, 8, 1030.86), MmaUnitSpec(HwOperand.I8, 16, 16, 16, 1756.7)),
+    allow_large_nax_tile=False,
 )
 _SM120_CU = ComputeUnitArch(
     256 * 1024, 255, 8, 100 * 1024, 1024, 32, 4, 128.0, 28 * 1024, 128, 32, 32, 4, 48, 1024, 24, 256.0, 256.0, 32.0,
@@ -198,12 +261,74 @@ _SM120_CU = ComputeUnitArch(
     ),
 )
 
-M4_PRO_NODE = NodeArch("m4_pro", "as5_metal4", (DieArch(_M4_PRO_CU, 20, 2, 2, 24 * 1024**2, 900.0, 128, 48 * 1024**3, 273.0, 1.60, "unified_zero_copy", 273.0),), launch_alpha_us=2.4, mem_bw_efficiency=0.84)
-M5_MAX_NODE = NodeArch("m5_max", "as5_metal4", (DieArch(_M5_NAX_CU, 40, 4, 4, 48 * 1024**2, 1800.0, 128, 128 * 1024**3, 546.0, 1.60, "unified_zero_copy", 546.0),), launch_alpha_us=2.2, mem_bw_efficiency=0.86)
+def _apple_handoff_matrix(gpu_fence_us: float, dram_gbs: float, ane_chain_us: float = 8.0) -> tuple[EngineHandoffSpec, ...]:
+    return (
+        EngineHandoffSpec("gpu", "gpu", 0.5, math.inf, "compute_barrier"),
+        EngineHandoffSpec("gpu", "dma_nhi", 0.02, math.inf, "rdma_dma_completion"),
+        EngineHandoffSpec("dma_nhi", "gpu", 0.02, math.inf, "rdma_dma_completion"),
+        EngineHandoffSpec("gpu", "ane", gpu_fence_us, dram_gbs, "host_engine_fence"),
+        EngineHandoffSpec("ane", "gpu", gpu_fence_us, dram_gbs, "host_engine_fence"),
+        EngineHandoffSpec("ane", "ane", ane_chain_us, math.inf, "compute_barrier"),
+        EngineHandoffSpec("gpu", "sme2", gpu_fence_us, dram_gbs, "host_engine_fence"),
+        EngineHandoffSpec("sme2", "gpu", gpu_fence_us, dram_gbs, "host_engine_fence"),
+        EngineHandoffSpec("sme2", "sme2", 2.0, math.inf, "compute_barrier"),
+        EngineHandoffSpec("ane", "sme2", gpu_fence_us, dram_gbs, "host_engine_fence"),
+        EngineHandoffSpec("sme2", "ane", gpu_fence_us, dram_gbs, "host_engine_fence"),
+    )
+
+
+M4_PRO_NODE = NodeArch(
+    "m4_pro", "as5_metal4",
+    (DieArch(_M4_PRO_CU, 20, 2, 2, 24 * 1024**2, 900.0, 128, 48 * 1024**3, 273.0, 1.60, "unified_zero_copy", 273.0),),
+    launch_alpha_us=2.4, mem_bw_efficiency=0.84,
+    engines=(
+        EngineSpec("gpu", 18.43, 18.43, 0.84, 2.4, ("gpu", "dma_nhi")),
+        EngineSpec("ane", 11.0, 22.0, 0.45, 130.0, ("ane",)),
+        EngineSpec("sme2", 4.0, 8.0, 0.35, 6.0, ("sme2",)),
+    ),
+    handoff_matrix=_apple_handoff_matrix(175.0, 273.0),
+)
+M5_MAX_NODE = NodeArch(
+    "m5_max", "as5_metal4",
+    (DieArch(_M5_NAX_CU, 40, 4, 4, 48 * 1024**2, 1800.0, 128, 128 * 1024**3, 546.0, 1.60, "unified_zero_copy", 546.0),),
+    launch_alpha_us=2.2, mem_bw_efficiency=0.86,
+    engines=(
+        EngineSpec("gpu", 54.0, 92.0, 0.86, 2.2, ("gpu", "dma_nhi")),
+        EngineSpec("ane", 10.35, 20.7, 0.45, 165.0, ("ane",)),
+        EngineSpec("sme2", 4.5, 9.0, 0.35, 6.0, ("sme2",)),
+    ),
+    handoff_matrix=_apple_handoff_matrix(195.0, 546.0),
+)
 _M5_ULTRA_DIE = DieArch(_M5_NAX_CU, 40, 4, 4, 48 * 1024**2, 1800.0, 128, 128 * 1024**3, 400.0, 1.60, "unified_zero_copy", 400.0)
-M5_ULTRA_NODE = NodeArch("m5_ultra", "as5_metal4", (_M5_ULTRA_DIE, _M5_ULTRA_DIE), (DirectedLink(0, 1, 1, 1250.0, 0.15), DirectedLink(1, 0, 1, 1250.0, 0.15)), 0.25, 0.85, 2.0, 0.88)
-M6_NODE = NodeArch("apple_m6", "as5_metal4", (DieArch(_M6_NAX_CU, 12, 2, 2, 16 * 1024**2, 600.0, 128, 16 * 1024**3, 142.0, 1.62, "unified_zero_copy", 142.0),), launch_alpha_us=2.2, mem_bw_efficiency=0.85)
-RTX_5090_NODE = NodeArch("sm120_rtx5090", "cuda_sm120", (DieArch(_SM120_CU, 170, 11, 2, 96 * 1024**2, 6500.0, 128, 32 * 1024**3, 1792.0, 2.41, "discrete_dma", 50.0),), launch_alpha_us=2.0, mem_bw_efficiency=0.90, max_grid_dims=(0x7FFFFFFF, 65535, 65535))
+M5_ULTRA_NODE = NodeArch(
+    "m5_ultra", "as5_metal4", (_M5_ULTRA_DIE, _M5_ULTRA_DIE),
+    (DirectedLink(0, 1, 1, 1250.0, 0.15), DirectedLink(1, 0, 1, 1250.0, 0.15)),
+    0.25, 0.85, 2.0, 0.88,
+    engines=(
+        EngineSpec("gpu", 97.0, 204.0, 0.88, 2.0, ("gpu", "dma_nhi")),
+        EngineSpec("ane", 10.35, 20.7, 0.45, 165.7, ("ane",)),
+        EngineSpec("sme2", 9.0, 18.0, 0.35, 6.0, ("sme2",)),
+    ),
+    handoff_matrix=_apple_handoff_matrix(210.0, 800.0),
+)
+M6_NODE = NodeArch(
+    "apple_m6", "as5_metal4",
+    (DieArch(_M6_NAX_CU, 12, 2, 2, 16 * 1024**2, 600.0, 128, 16 * 1024**3, 142.0, 1.62, "unified_zero_copy", 142.0),),
+    launch_alpha_us=2.2, mem_bw_efficiency=0.85,
+    engines=(
+        EngineSpec("gpu", 20.04, 34.15, 0.85, 2.2, ("gpu", "dma_nhi")),
+        EngineSpec("ane", 14.18, 28.36, 0.55, 105.5, ("ane",)),
+        EngineSpec("sme2", 4.5, 9.0, 0.35, 6.0, ("sme2",)),
+    ),
+    handoff_matrix=_apple_handoff_matrix(160.0, 137.4),
+)
+RTX_5090_NODE = NodeArch(
+    "sm120_rtx5090", "cuda_sm120",
+    (DieArch(_SM120_CU, 170, 11, 2, 96 * 1024**2, 6500.0, 128, 32 * 1024**3, 1792.0, 2.41, "discrete_dma", 50.0),),
+    launch_alpha_us=2.0, mem_bw_efficiency=0.90, max_grid_dims=(0x7FFFFFFF, 65535, 65535),
+    engines=(EngineSpec("gpu", 209.5, 419.0, 0.90, 2.0, ("gpu", "dma_ipc")),),
+    handoff_matrix=(EngineHandoffSpec("gpu", "gpu", 0.5, math.inf, "compute_barrier"),),
+)
 
 NODE_REGISTRY: dict[str, NodeArch] = {
     "m4_pro": M4_PRO_NODE, "m5_max": M5_MAX_NODE, "m5_ultra": M5_ULTRA_NODE,
@@ -1087,13 +1212,13 @@ def solve_graph_transport_plan(crossings_spec: Sequence[CrossingSpec | Mapping[s
 
 __all__ = [
     "ClusterGraph", "CodecStructure", "ComputeUnitArch", "CrossingLinkSummary", "CrossingSpec", "CrossingTransportPlan",
-    "CutCommCost", "DieArch", "DmaDriverCaps", "FLEET_TRANSPORT_PROFILES", "HwOperand", "LinkTransportProfile",
+    "CutCommCost", "DieArch", "DmaDriverCaps", "EngineHandoffSpec", "EngineSpec", "FLEET_TRANSPORT_PROFILES", "HwOperand", "LinkTransportProfile",
     "LocalKernelCost", "M4_PRO_NODE", "M5_MAX_NODE", "M5_ULTRA_NODE", "M6_NODE", "MmaUnitSpec", "NODE_REGISTRY",
     "NodeArch", "RTX_5090_NODE", "TILE_PLAN_16X16_KS2", "TILE_PLAN_32X32_KS4", "TILE_PLAN_64X64_DB",
     "TRANSPORT_DB_GATHER", "TRANSPORT_DIRECT_RING", "TilePlan", "TilingFeasibility", "TransportProfile",
     "calibrate_node_arch_from_points", "derive_active_die_bw", "derive_codec_bw", "derive_cut_comm_cost",
     "derive_gemv_mma_crossover_m", "derive_heterogeneous_shares", "derive_local_linear_cost", "derive_split_k",
-    "derive_tiling_and_occupancy", "extract_link_summary_from_cluster", "get_node_arch", "load_node_registry_json",
+    "derive_tiling_and_occupancy", "extract_link_summary_from_cluster", "get_node_arch", "isa_engine_id", "load_node_registry_json",
     "rebalance_cluster_from_observations", "register_node_arch", "resolve_link_transport_profile",
     "resolve_node_arch_from_model", "resolve_transport_profile", "solve_graph_transport_plan",
     "solve_multipath_flow", "solve_tile_plan", "verify_crossing_plan",
