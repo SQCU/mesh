@@ -776,6 +776,7 @@ class CollectiveStagePlan:
     root_rank: int = 0
     src_rank: int = 0
     dst_rank: int = 1
+    wire_codec: str = "bf16"
 
 
 @dataclass(frozen=True)
@@ -788,6 +789,7 @@ class CollectiveExecutionPlan:
     out_bytes: int = 0
     elem_bytes: int = 2
     row_bytes: int = 0
+    wire_codec: str = "bf16"
 
 
 def solve_fabric_acyclic_direct_phases(fabric: InterconnectFabric, participants: Sequence[Placement] | Sequence[int], *, msg_bytes: int = 8 * 1024 * 1024, dma_caps: Any = None, compute_us: float | None = None) -> AcyclicDirectSchedule:
@@ -1035,6 +1037,17 @@ def _build_stage_flow_slices(
     return tuple(out)
 
 
+def _wire_codec_shard_pages(raw_bytes: int, elem_bytes: int, wire_codec: str, page_bytes: int) -> int:
+    wc = str(wire_codec or "bf16").strip().lower()
+    if wc == "had8":
+        n_blks = max(1, (max(1, int(raw_bytes) // max(1, int(elem_bytes))) + 63) // 64)
+        return max(1, (n_blks + 59) // 60)
+    if wc == "had6_pk":
+        n_blks = max(1, (max(1, int(raw_bytes) // max(1, int(elem_bytes))) + 63) // 64)
+        return max(1, (n_blks + 75) // 76)
+    return max(1, (max(1, int(raw_bytes)) + max(1, int(page_bytes)) - 1) // max(1, int(page_bytes)))
+
+
 def solve_collective_execution_plan(
     *, rows: int, cols: int, elem_bytes: int, wire_ratio: float, is_packed_wire: bool, grid_row: int,
     producer_compute_us: float, fabric: InterconnectFabric, participants: Sequence[Placement], rank: int = 0,
@@ -1043,15 +1056,18 @@ def solve_collective_execution_plan(
     pages_per_frame_override: Optional[int] = None, producer_k: int = 0, producer_bpe: float = 8.5,
     collective_kind: str = "allreduce", root_rank: int = 0, src_rank: int = 0, dst_rank: int = 1,
     in_bytes: Optional[int] = None, out_bytes: Optional[int] = None, forced_strip_count: Optional[int] = None,
+    wire_codec: str = "bf16",
 ) -> CollectiveExecutionPlan:
     """Backend-agnostic AOT collective & streaming-tile polytope solver for any world size W >= 2."""
     ck = str(collective_kind or "allreduce").strip().lower()
+    wc_norm = str(wire_codec or "bf16").strip().lower()
+    is_comp_wc = wc_norm in ("had8", "had6_pk")
     ws, pn, my_r = len(participants), [int(p.node_id) for p in participants], max(0, min(int(rank), max(0, len(participants) - 1)))
     row_bytes_v = max(1, int(cols) * max(1, int(elem_bytes)))
     tot_in_b = int(in_bytes) if in_bytes is not None else max(1, int(rows) * row_bytes_v)
     tot_out_b = int(out_bytes) if out_bytes is not None else tot_in_b
     if ws <= 1 or rows <= 0 or cols <= 0:
-        return CollectiveExecutionPlan((), 0.0, pn[0] if pn else 0, 1, tuple(pn), ck, ws, tot_in_b, tot_out_b, max(1, int(elem_bytes)), row_bytes_v)
+        return CollectiveExecutionPlan((), 0.0, pn[0] if pn else 0, 1, tuple(pn), ck, ws, tot_in_b, tot_out_b, max(1, int(elem_bytes)), row_bytes_v, wire_codec=wc_norm)
     caps = _resolve_fabric_dma_caps(fabric, dma_caps)
     pbytes, bstride, gslots, mstrips, rem_sl0 = max(1, int(caps.page_bytes)), max(1, int(caps.bulk_stride_pages)), max(1, int(caps.gen_slots)), max(1, int(caps.max_row_strips)), max(0, int(remaining_ring_slots))
     arches = {**dict(getattr(fabric, "node_arches", None) or {}), **({int(k): v for k, v in node_arches.items()} if node_arches else {})}
@@ -1184,64 +1200,70 @@ def solve_collective_execution_plan(
             all_rx_row_offsets=tuple(int(x) for x in all_rx_offs),
             all_tx_row_offsets=tuple(int(x) for x in all_tx_offs),
             flow_slices=fslices, root_rank=int(root_rank) % ws, src_rank=int(src_rank) % ws, dst_rank=int(dst_rank) % ws,
+            wire_codec=wc_norm,
         )
 
     fmask = (1 << ws) - 1
+    ppf_ov = max(1, int(pages_per_frame_override)) if pages_per_frame_override is not None else None
     if ck != "allreduce":
         rr, sr_p, dr_p = int(root_rank) % ws, int(src_rank) % ws, int(dst_rank) % ws
         if ck == "reducescatter":
             sh_b = tot_out_b if tot_in_b >= ws * tot_out_b else max(1, tot_in_b // ws)
-            sh_p = max(1, (sh_b + pbytes - 1) // pbytes)
+            sh_p = ppf_ov if ppf_ov is not None else _wire_codec_shard_pages(sh_b, elem_bytes, wc_norm, pbytes)
             tx_p = ws * sh_p
             pms_c = [fmask] * ws
             fpairs_c = [(u, v, v * sh_p) for u in range(ws) for v in range(ws) if u != v]
             st_allow_s = False
         elif ck == "allgather":
             sh_b = tot_in_b if tot_out_b >= ws * tot_in_b else max(1, tot_out_b // ws)
-            sh_p = max(1, (sh_b + pbytes - 1) // pbytes)
+            sh_p = ppf_ov if ppf_ov is not None else _wire_codec_shard_pages(sh_b, elem_bytes, wc_norm, pbytes)
             tx_p = sh_p
             pms_c = [fmask] * ws
             fpairs_c = [(u, v, 0) for u in range(ws) for v in range(ws) if u != v]
             st_allow_s = False
         elif ck == "all_to_all":
             sh_b = max(1, min(tot_in_b, tot_out_b) // ws)
-            sh_p = max(1, (sh_b + pbytes - 1) // pbytes)
+            sh_p = ppf_ov if ppf_ov is not None else _wire_codec_shard_pages(sh_b, elem_bytes, wc_norm, pbytes)
             tx_p = ws * sh_p
             pms_c = [fmask] * ws
             fpairs_c = [(u, v, v * sh_p) for u in range(ws) for v in range(ws) if u != v]
             st_allow_s = False
         elif ck == "broadcast":
             sh_b = max(1, min(tot_in_b, tot_out_b))
-            sh_p = max(1, (sh_b + pbytes - 1) // pbytes)
+            sh_p = ppf_ov if ppf_ov is not None else _wire_codec_shard_pages(sh_b, elem_bytes, wc_norm, pbytes)
             tx_p = sh_p
             pms_c = [fmask if u == rr else ((1 << u) | (1 << rr)) for u in range(ws)]
             fpairs_c = [(rr, v, 0) for v in range(ws) if v != rr]
             st_allow_s = bool(allow_strips)
         elif ck == "p2p":
             sh_b = max(1, min(tot_in_b, tot_out_b))
-            sh_p = max(1, (sh_b + pbytes - 1) // pbytes)
+            sh_p = ppf_ov if ppf_ov is not None else _wire_codec_shard_pages(sh_b, elem_bytes, wc_norm, pbytes)
             tx_p = sh_p
             pms_c = [((1 << sr_p) | (1 << dr_p)) if u in (sr_p, dr_p) else (1 << u) for u in range(ws)]
             fpairs_c = [] if sr_p == dr_p else [(sr_p, dr_p, 0)]
             st_allow_s = bool(allow_strips)
         else:
             raise ValueError(f"Unsupported collective_kind={collective_kind!r}")
-        res = _solve_st(pms_c, rows, max(1, int(grid_row)), comp_us, st_allow_s, rem_sl0, sh_p, float(sh_b), forced_strip_count)
+        wire_fb = float(sh_p * pbytes) if is_comp_wc else float(sh_b)
+        res = _solve_st(pms_c, rows, max(1, int(grid_row)), comp_us, st_allow_s, rem_sl0, sh_p, wire_fb, forced_strip_count)
         st0 = _mk(0, "flat", pms_c, [0] * ws, [0] * ws, int(rows), 0, res, -1, -1, True, eppf=sh_p, st_ck=ck, shard_b_ov=sh_b, tx_pages_ov=tx_p, flow_pairs_ov=fpairs_c)
-        return CollectiveExecutionPlan((st0,), round(res[3], 4), int(bn_nid), res[1], tuple(pn), ck, ws, tot_in_b, tot_out_b, max(1, int(elem_bytes)), row_bytes_v)
+        return CollectiveExecutionPlan((st0,), round(res[3], 4), int(bn_nid), res[1], tuple(pn), ck, ws, tot_in_b, tot_out_b, max(1, int(elem_bytes)), row_bytes_v, wire_codec=wc_norm)
 
     best = None
-    for chain in (_enumerate_divisor_chains(ws, max_depth=3) if (allow_factorize and not is_packed_wire and forced_strip_count is None) else [()]):
+    can_fact = allow_factorize and (is_comp_wc or not is_packed_wire) and forced_strip_count is None
+    for chain in (_enumerate_divisor_chains(ws, max_depth=3) if can_fact else [()]):
         if chain:
             pg = math.prod(chain)
-            if rows % pg != 0 or (lh := rows // pg) < 1 or (lh * cols * max(1, int(elem_bytes))) % pbytes != 0 or (lh * cols) % min_fq != 0: continue
+            if rows % pg != 0 or (lh := rows // pg) < 1 or (lh * cols) % min_fq != 0: continue
+            if not is_comp_wc and (lh * cols * max(1, int(elem_bytes))) % pbytes != 0: continue
         if not chain:
-            sh_b_f = max(1, min(tot_in_b, tot_out_b)) if in_bytes is not None else max(1, int(round(rows * cols * float(wire_ratio))))
-            ep_f = pages_per_frame_override if pages_per_frame_override is not None else max(1, (sh_b_f + pbytes - 1) // pbytes)
-            res = _solve_st([fmask] * ws, rows, max(1, int(grid_row)), comp_us, bool(allow_strips), rem_sl0, ep_f, float(sh_b_f), forced_strip_count)
+            sh_b_f = max(1, min(tot_in_b, tot_out_b)) if in_bytes is not None else max(1, int(rows * cols * max(1, int(elem_bytes))))
+            ep_f = ppf_ov if ppf_ov is not None else _wire_codec_shard_pages(sh_b_f, elem_bytes, wc_norm, pbytes)
+            wire_fb_f = float(ep_f * pbytes) if is_comp_wc else float(sh_b_f)
+            res = _solve_st([fmask] * ws, rows, max(1, int(grid_row)), comp_us, bool(allow_strips), rem_sl0, ep_f, wire_fb_f, forced_strip_count)
             cand = CollectiveExecutionPlan(
                 (_mk(0, "flat", [fmask] * ws, [0] * ws, [0] * ws, int(rows), 0, res, -1, -1, True, eppf=ep_f, st_ck="allreduce", shard_b_ov=sh_b_f),),
-                round(res[3], 4), int(bn_nid), res[1], tuple(pn), "allreduce", ws, tot_in_b, tot_out_b, max(1, int(elem_bytes)), row_bytes_v,
+                round(res[3], 4), int(bn_nid), res[1], tuple(pn), "allreduce", ws, tot_in_b, tot_out_b, max(1, int(elem_bytes)), row_bytes_v, wire_codec=wc_norm,
             )
             if best is None or cand.est_us < best.est_us - 1e-9: best = cand
             continue
@@ -1263,39 +1285,54 @@ def solve_collective_execution_plan(
         stages, rsl, cus, pout = [], rem_sl0, 0.0, -1
         for li, gl in enumerate(chain):
             sh, nr, ss, os_i = srl[li + 1], (gl - 1 if gl % 2 == 0 else gl), pout, pout
+            st_sh_b = max(1, int(sh) * int(cols) * max(1, int(elem_bytes)))
+            st_eppf = max(1, ppf_ov // max(1, int(rows) // max(1, sh))) if ppf_ov is not None else _wire_codec_shard_pages(st_sh_b, elem_bytes, wc_norm, pbytes)
+            st_wire_fb = float(st_eppf * pbytes) if is_comp_wc else float(st_sh_b)
             for ri in range(nr):
-                pm = _rms(li, gl, ri); res = _solve_st(pm, sh, 1, 0.0, False, rsl); rsl, cus = max(0, rsl - res[4]), cus + res[3]
+                pm = _rms(li, gl, ri); res = _solve_st(pm, sh, 1, 0.0, False, rsl, eppf=st_eppf, efb=st_wire_fb); rsl, cus = max(0, rsl - res[4]), cus + res[3]
                 rx_offs = [rb[li][u] + rg[li][u][1] * sh for u in range(ws)]
                 tx_offs = [rb[li][u] + (rg[li][u][1] if (pp_u := _round_robin_partner(gl, ri, rg[li][u][1])) is None else pp_u) * sh for u in range(ws)]
-                stages.append(_mk(len(stages), "reduce_scatter", pm, rx_offs, tx_offs, sh, 0, res, ss, os_i, False, st_ck="allreduce")); os_i = len(stages) - 1
+                stages.append(_mk(len(stages), "reduce_scatter", pm, rx_offs, tx_offs, sh, 0, res, ss, os_i, False, eppf=st_eppf, st_ck="allreduce", shard_b_ov=st_sh_b)); os_i = len(stages) - 1
             pout = os_i
         lh, pmc = srl[-1], [0] * ws
         for coh in cohs:
             cm = sum(1 << u for u in coh)
             for u in coh: pmc[u] = cm
-        res = _solve_st(pmc, lh, 1, 0.0, False, rsl); rsl, cus = max(0, rsl - res[4]), cus + res[3]
+        cut_sh_b = max(1, int(lh) * int(cols) * max(1, int(elem_bytes)))
+        cut_eppf = max(1, ppf_ov // max(1, int(rows) // max(1, lh))) if ppf_ov is not None else _wire_codec_shard_pages(cut_sh_b, elem_bytes, wc_norm, pbytes)
+        cut_wire_fb = float(cut_eppf * pbytes) if is_comp_wc else float(cut_sh_b)
+        res = _solve_st(pmc, lh, 1, 0.0, False, rsl, eppf=cut_eppf, efb=cut_wire_fb); rsl, cus = max(0, rsl - res[4]), cus + res[3]
         cut_offs = [rb[-1][u] for u in range(ws)]
-        stages.append(_mk(len(stages), "cut_exchange", pmc, cut_offs, cut_offs, lh, 0, res, pout, pout, True, st_ck="allreduce"))
+        stages.append(_mk(len(stages), "cut_exchange", pmc, cut_offs, cut_offs, lh, 0, res, pout, pout, True, eppf=cut_eppf, st_ck="allreduce", shard_b_ov=cut_sh_b))
         for li in range(len(chain) - 1, -1, -1):
             gl, sh = chain[li], srl[li + 1]
             nr = gl - 1 if gl % 2 == 0 else gl
+            st_sh_b = max(1, int(sh) * int(cols) * max(1, int(elem_bytes)))
+            st_eppf = max(1, ppf_ov // max(1, int(rows) // max(1, sh))) if ppf_ov is not None else _wire_codec_shard_pages(st_sh_b, elem_bytes, wc_norm, pbytes)
+            st_wire_fb = float(st_eppf * pbytes) if is_comp_wc else float(st_sh_b)
             for ri in range(nr):
-                pm = _rms(li, gl, ri); res = _solve_st(pm, sh, 1, 0.0, False, rsl); rsl, cus = max(0, rsl - res[4]), cus + res[3]
+                pm = _rms(li, gl, ri); res = _solve_st(pm, sh, 1, 0.0, False, rsl, eppf=st_eppf, efb=st_wire_fb); rsl, cus = max(0, rsl - res[4]), cus + res[3]
                 tx_offs = [rb[li][u] + rg[li][u][1] * sh for u in range(ws)]
                 rx_offs = [tx_offs[u] if (pp_u := _round_robin_partner(gl, ri, rg[li][u][1])) is None else (rb[li][u] + pp_u * sh) for u in range(ws)]
                 pp_me = _round_robin_partner(gl, ri, rg[li][my_r][1]); bye = pp_me is None
-                stages.append(_mk(len(stages), "all_gather", pm, rx_offs, tx_offs, sh, 0 if bye else 2, res, -1, -1, not bye, st_ck="allreduce"))
-        if best is None or (cand := CollectiveExecutionPlan(tuple(stages), round(comp_us + cus, 4), int(bn_nid), 1, tuple(pn), "allreduce", ws, tot_in_b, tot_out_b, max(1, int(elem_bytes)), row_bytes_v)).est_us < best.est_us - 1e-9: best = cand
+                stages.append(_mk(len(stages), "all_gather", pm, rx_offs, tx_offs, sh, 0 if bye else 2, res, -1, -1, not bye, eppf=st_eppf, st_ck="allreduce", shard_b_ov=st_sh_b))
+        if best is None or (cand := CollectiveExecutionPlan(tuple(stages), round(comp_us + cus, 4), int(bn_nid), 1, tuple(pn), "allreduce", ws, tot_in_b, tot_out_b, max(1, int(elem_bytes)), row_bytes_v, wire_codec=wc_norm)).est_us < best.est_us - 1e-9: best = cand
     assert best is not None
     return best
 
 
 def solve_coflow_and_dependent_flows(flow_nodes: Sequence[CoflowNodeSpec], fabric: InterconnectFabric, participants: Sequence[Placement], *, world_size: int, dma_caps: Any = None, node: str | NodeArch | None = None) -> CoflowSchedulePlan:
+    ws = int(world_size)
+    if ws < 1:
+        raise ValueError(f"world_size must be >= 1, got {world_size!r}")
+    if len(participants) > ws:
+        raise ValueError(f"len(participants)={len(participants)} exceeds world_size={ws}")
+    valid_mask = (1 << ws) - 1
     caps = _resolve_fabric_dma_caps(fabric, dma_caps if isinstance(dma_caps, DmaDriverCaps) else None)
     rperm, cbw = solve_fabric_rank_permutation(fabric, participants)
     ceff = solve_fabric_cut_efficiency(fabric, participants, rperm)
     rb = max((int(fn.wire_bytes) for fn in flow_nodes if not fn.is_prefetch), default=8 * 1024 * 1024)
-    acyc = solve_fabric_acyclic_direct_phases(fabric, participants, msg_bytes=max(int(caps.page_bytes), rb), dma_caps=caps) if len(participants) >= 2 else None
+    acyc = solve_fabric_acyclic_direct_phases(fabric, participants, msg_bytes=max(int(caps.page_bytes), rb), dma_caps=caps) if (ws >= 2 and len(participants) >= 2) else None
     if not flow_nodes:
         return CoflowSchedulePlan(fabric.fabric_id, rperm, round(cbw, 3), (), (), (), 0.0, 0.0, ceff, acyc)
 

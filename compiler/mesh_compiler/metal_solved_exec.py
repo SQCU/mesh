@@ -1499,7 +1499,8 @@ class CompiledMetalSolvedGraph:
         if eff_ws > 1:
             for _tid, _pid in _identify_fused_producers(solved).items():
                 _cex = solved.solver_ledger.get("collective_execution", _tid)
-                if _cex is None or len(getattr(_cex, "stages", ())) == 1:
+                _twc = str(solved.solver_ledger.get("wire_codec", _tid) or "bf16").lower()
+                if (_cex is None or len(getattr(_cex, "stages", ())) == 1) and _twc not in ("had8", "had6_pk"):
                     self._fused_producer_map[_tid] = _pid
         self._chained_transfer_map: dict[str, str] = {}
         if eff_ws > 1:
@@ -1515,10 +1516,15 @@ class CompiledMetalSolvedGraph:
                         and _p.out_edges[0] not in out_set and cc.get(_p.out_edges[0], 0) == 1):
                     _p_ex = solved.solver_ledger.get("collective_execution", _p.op_id)
                     _c_ex = solved.solver_ledger.get("collective_execution", _c.op_id)
-                    if ((_p_ex is None or len(_p_ex.stages) == 1) and (_c_ex is None or len(_c_ex.stages) == 1)):
+                    _pwc = str(solved.solver_ledger.get("wire_codec", _p.op_id) or "bf16").lower()
+                    _cwc = str(solved.solver_ledger.get("wire_codec", _c.op_id) or "bf16").lower()
+                    if ((_p_ex is None or len(_p_ex.stages) == 1) and (_c_ex is None or len(_c_ex.stages) == 1) and _pwc == _cwc):
                         _pck, _, _, _ = _extract_transfer_spec(_p, solved, rank=self.rank, world_size=self.world_size)
                         _cck, _, _, _ = _extract_transfer_spec(_c, solved, rank=self.rank, world_size=self.world_size)
-                        if _pck in ("allreduce", "reducescatter", "allgather", "all_to_all") and _cck in ("allreduce", "allgather"):
+                        if _pwc in ("had8", "had6_pk"):
+                            if _pck == "allreduce" and _cck == "allreduce":
+                                self._chained_transfer_map[_c.op_id] = _p.op_id
+                        elif _pck in ("allreduce", "reducescatter", "allgather", "all_to_all") and _cck in ("allreduce", "allgather"):
                             self._chained_transfer_map[_c.op_id] = _p.op_id
         self._chain_pub_ops: frozenset[str] = frozenset(self._chained_transfer_map.values())
         self.lowered_graph = self._lower_graph_with_transfers(solved, eff_node)
@@ -1561,8 +1567,9 @@ class CompiledMetalSolvedGraph:
         for op in solved.ops:
             if op.op_kind in _TRANSFER_OP_KINDS:
                 ck, mk, ws, edge = _extract_transfer_spec(op, solved, rank=self.rank, world_size=self.world_size)
+                solved_wc_name = str(solved.solver_ledger.get("wire_codec", op.op_id) or ws.name)
                 plan = op.plan or ParetoTilePlan("metal_transfer", 1, 1, 1, 1, 1, 1, False, 0, 0, 0, 0, 0, 1, 1, 0.0, float(op.est_us), False, exec_mode="vector", lowering_isa=op.lowering_isa, exec_codomain=str(op.out_state.exec_codomain))
-                merged.append((op.op_id, LoweredDispatchArtifact(op.lowering_isa, plan, node.sku_id, float(op.est_us), 1, (f"metal_transfer_{ck}",), (), metadata=(("op_kind", op.op_kind), ("collective_kind", ck), ("monoid_kind", mk), ("wire_codec", ws.name), ("world_size", self.world_size), ("edge_id", edge.edge_id)))))
+                merged.append((op.op_id, LoweredDispatchArtifact(op.lowering_isa, plan, node.sku_id, float(op.est_us), 1, (f"metal_transfer_{ck}",), (), metadata=(("op_kind", op.op_kind), ("collective_kind", ck), ("monoid_kind", mk), ("wire_codec", solved_wc_name), ("world_size", self.world_size), ("edge_id", edge.edge_id)))))
             else:
                 merged.append((op.op_id, by_id[op.op_id]))
         return replace(comp, solved_graph=solved, artifacts=tuple(merged))
@@ -1748,6 +1755,8 @@ class CompiledMetalSolvedGraph:
         if self.world_size == 1:
             receipt.acknowledge("crossing_transport", op.op_id, reason="world_size==1 local blit")
             receipt.acknowledge("collective_execution", op.op_id, reason="world_size==1 local blit")
+            if receipt.has("wire_codec", op.op_id):
+                receipt.acknowledge("wire_codec", op.op_id, reason="world_size==1 local blit")
             if in_b.buf is out_b.buf and in_b.offset == out_b.offset:
                 return ([], edge)
             return ([_MetalKernelDispatch(op.op_id, op.lowering_isa, None, (1, 1, 1), (1, 1, 1), ((0, in_b.buf, in_b.offset), (1, out_b.buf, out_b.offset)), blit_step=_MetalBlitStep(in_b.buf, in_b.offset, out_b.buf, out_b.offset, min(in_b.nbytes, out_b.nbytes)), label=f"transfer_{ck}_blit")], edge)
@@ -1758,6 +1767,7 @@ class CompiledMetalSolvedGraph:
         from .metal_direct_ring import build_transfer_bindings, compile_mesh0_aot_collective_metallib
 
         cexec = receipt.consume("collective_execution", op.op_id)
+        wire_codec = str(receipt.consume("wire_codec", op.op_id) or "bf16").strip().lower()
         receipt.consume_optional("crossing_transport", op.op_id)
         if not getattr(cexec, "stages", ()):
             raise RuntimeError(f"CollectiveExecutionPlan for {op.op_id!r} has 0 stages")
@@ -1808,11 +1818,12 @@ class CompiledMetalSolvedGraph:
                             )
                         )
                     continue
-                loc_cached = (loc_off_s % 8) == 0
+                st_wc = str(getattr(st, "wire_codec", wire_codec) or "bf16").strip().lower()
+                loc_cached = (loc_off_s % (2 if st_wc in ("had8", "had6_pk") else 8)) == 0
                 blob, (kick_nm, fold_nm) = compile_mesh0_aot_collective_metallib(
                     dtype=dtype_str, monoid_kind=mk, await_mode=crossing.await_mode,
                     n_peers=crossing.n_peers, local_cached=loc_cached,
-                    sharded_tx=False, chain_pub=False, validate=True,
+                    sharded_tx=False, chain_pub=False, wire_codec=st_wc, validate=True,
                 )
                 pmap = self.device.compile_metallib_pipelines(blob, (kick_nm, fold_nm), target_arch=self.node_arch.sku_id, toolchain_hash="mesh0_aot_v2")
                 self._pipelines.extend(pmap.values())
@@ -1931,12 +1942,16 @@ class CompiledMetalSolvedGraph:
 
         is_sharded_in = ck in ("reducescatter", "all_to_all")
         local_in_off = (self.rank * crossing.shard_bytes) if is_sharded_in else 0
-        local_cached = (fused_prod_id is None) and (((in_b.offset + local_in_off) % 8) == 0)
+        st0_wc = str(getattr(st0, "wire_codec", wire_codec) or "bf16").strip().lower()
+        if st0_wc in ("had8", "had6_pk"):
+            local_cached = False
+        else:
+            local_cached = (fused_prod_id is None) and (((in_b.offset + local_in_off) % 8) == 0)
         chain_pub = op.op_id in self._chain_pub_ops
         blob, (kick_nm, fold_nm) = compile_mesh0_aot_collective_metallib(
             dtype=dtype_str, monoid_kind=mk, await_mode=crossing.await_mode,
             n_peers=crossing.n_peers, local_cached=local_cached,
-            sharded_tx=crossing.sharded_tx, chain_pub=chain_pub, validate=True,
+            sharded_tx=crossing.sharded_tx, chain_pub=chain_pub, wire_codec=st0_wc, validate=True,
         )
         pmap = self.device.compile_metallib_pipelines(blob, (kick_nm, fold_nm), target_arch=self.node_arch.sku_id, toolchain_hash="mesh0_aot_v2")
         self._pipelines.extend(pmap.values())
@@ -1993,6 +2008,7 @@ class CompiledMetalSolvedGraph:
                     "strip_count": c.strip_count,
                     "pages_per_frame": c.pages_per_frame,
                     "xfer_bytes": c.xfer_bytes,
+                    "wire_codec": c.wire_codec,
                 }
                 for c in dr.crossings
             ],

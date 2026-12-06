@@ -792,9 +792,11 @@ class CompiledSM120MeshGraph:
             if tx is not None:
                 if receipt is not None:
                     cex = receipt.consume_optional("collective_execution", sop.op_id)
+                    solved_wc = receipt.consume_optional("wire_codec", sop.op_id)
                     receipt.consume_optional("crossing_transport", sop.op_id)
                 else:
                     cex = None
+                    solved_wc = None
                 in_s = _ensure_slot(sop.in_edges[0]) if sop.in_edges else 0
                 out_s = _ensure_slot(sop.out_edges[0]) if sop.out_edges else in_s
                 if in_s in active_async_lanes:

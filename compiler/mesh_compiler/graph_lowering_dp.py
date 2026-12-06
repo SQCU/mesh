@@ -32,7 +32,7 @@ from .codec_algebra import (
     DataDomain, DiagonalGauge, KVCacheCodec, OrthoKind, OrthoWrap, RAD_FWHT64_BASIS,
     RecurrentCarryCodec, ResidualCode, SparseOutlierSplit, StreamLutCode,
     SubspaceSplitSum, WireCodecExpr, antithetic_fwht64_basis, effective_bpe,
-    evaluate_operator_moments, infer_wire_codec_expr,
+    evaluate_codec_expr, evaluate_operator_moments, infer_wire_codec_expr,
 )
 from .contract_ir import (
     EpilogueSpec, MixedTensorDomain, StreamingSoftmaxContract, TensorAtom, TensorContract,
@@ -1566,6 +1566,35 @@ def _solve_collective_plans_into_ledger(
             else:
                 rows, cols = 1, nel
 
+        op_a = dict(op.attrs)
+        raw_wce = op_a.get("wire_codec_expr") or ir_a.get("wire_codec_expr")
+        raw_wc = op_a.get("wire_codec", op_a.get("wire_mode", ir_a.get("wire_codec", ir_a.get("wire_mode"))))
+        pinned_wc: str | None = None
+        if isinstance(raw_wce, CodecExpr):
+            wire_ratio = max(0.25, float(effective_bpe(raw_wce)) / 8.0)
+            leaf_w = _codec_leaf(raw_wce)
+            is_packed_wire = not (isinstance(leaf_w, CodecAtom) and leaf_w.kind in (AtomKind.BF16, AtomKind.FP32))
+            pinned_wc = "fp32" if elem_b == 4 else "bf16"
+        elif isinstance(raw_wc, str) and raw_wc.strip():
+            wc_low = raw_wc.strip().lower()
+            if wc_low in ("bf16", "f16", "fp16"):
+                wire_ratio, is_packed_wire, pinned_wc = 2.0, False, "bf16"
+            elif wc_low in ("f32", "fp32", "i32", "u32"):
+                wire_ratio, is_packed_wire, pinned_wc = 4.0, False, "fp32"
+            elif wc_low in ("had8", "had6_pk"):
+                inf_wce = infer_wire_codec_expr(wc_low, -1.0, "fwht64")
+                wire_ratio = max(0.25, float(effective_bpe(inf_wce)) / 8.0)
+                is_packed_wire, pinned_wc = True, wc_low
+            else:
+                inf_wce = infer_wire_codec_expr(wc_low, -1.0, "fwht64" if "had" in wc_low else "id")
+                wire_ratio = max(0.25, float(effective_bpe(inf_wce)) / 8.0)
+                leaf_w = _codec_leaf(inf_wce)
+                is_packed_wire = not (isinstance(leaf_w, CodecAtom) and leaf_w.kind in (AtomKind.BF16, AtomKind.FP32))
+                pinned_wc = "bf16" if elem_b == 2 else "fp32"
+        else:
+            wire_ratio = max(0.25, float(in_e.state.bytes_per_elem))
+            is_packed_wire = bool(in_e.state.is_quantized)
+
         prod_op = prod_by_edge.get(op.in_edges[0])
         has_fused_prod = (
             prod_op is not None
@@ -1587,24 +1616,90 @@ def _solve_collective_plans_into_ledger(
 
         up_cplan = ledger.get("crossing_transport", op.op_id)
         eff_forced_s = forced_strip_count
-        if eff_forced_s is None and up_cplan is not None and getattr(up_cplan, "strip_count", None) is not None and has_fused_prod:
-            eff_forced_s = None  # let solve_collective_execution_plan optimize strips jointly with factorization
+        used_up_cplan = False
+        if eff_forced_s is None and up_cplan is not None and getattr(up_cplan, "strip_count", None) is not None:
+            up_sc = int(getattr(up_cplan, "strip_count"))
+            if up_sc > 0:
+                eff_forced_s = up_sc
+                used_up_cplan = True
 
-        cexec = solve_collective_execution_plan(
-            rows=rows, cols=cols, elem_bytes=elem_b, wire_ratio=float(elem_b), is_packed_wire=False,
-            grid_row=grid_row, producer_compute_us=prod_us, fabric=eff_fab, participants=eff_parts,
-            rank=int(rank), node_arches={int(p.node_id): node for p in eff_parts}, dma_caps=eff_caps,
-            remaining_ring_slots=rem_slots, allow_factorize=(not has_fused_prod and ck == "allreduce"),
-            allow_strips=has_fused_prod, collective_kind=ck, root_rank=root_r, src_rank=src_r, dst_rank=dst_r,
-            in_bytes=in_b, out_bytes=out_b, forced_strip_count=eff_forced_s,
+        raw_m = ma.get("monoid_kind", ma.get("monoid", "c0_sum"))
+        mk_str = str(getattr(raw_m, "value", raw_m)).strip().lower()
+        if mk_str in ("add", "sum", "c0_add", "c0_sum"):
+            mk_str = "c0_sum"
+        shard_elems_cand = max(1, (out_b if ck == "reducescatter" else min(in_b, out_b)) // elem_b)
+        max_wire_kl = float(ma.get("max_wire_kl", 0.01))
+        can_compress_wc = (
+            elem_b == 2
+            and not bool(in_e.state.is_quantized)
+            and shard_elems_cand >= 64
+            and (shard_elems_cand % 64) == 0
+            and ((ck in ("allreduce", "reducescatter") and mk_str == "c0_sum") or ck in ("broadcast", "p2p"))
         )
+        if pinned_wc is not None:
+            wc_candidates: tuple[str, ...] = (pinned_wc,)
+        elif can_compress_wc and max_wire_kl > 0.0:
+            wc_candidates = ("bf16", "had8", "had6_pk")
+        else:
+            wc_candidates = ("fp32",) if elem_b == 4 else ("bf16",)
+
+        best_cexec = None
+        best_wc = wc_candidates[0]
+        best_key = (float("inf"), float("inf"))
+        for cand_wc in wc_candidates:
+            c_is_comp = cand_wc in ("had8", "had6_pk")
+            if c_is_comp:
+                c_wce = infer_wire_codec_expr(cand_wc, -1.0, "fwht64")
+                c_ratio = max(0.25, float(effective_bpe(c_wce)) / 8.0)
+                c_packed = True
+            else:
+                c_wce = None
+                c_ratio = wire_ratio if pinned_wc is not None else float(elem_b)
+                c_packed = is_packed_wire if pinned_wc is not None else False
+            c_fused = has_fused_prod and not c_is_comp
+            eff_in_b = in_b if (c_is_comp or not c_packed) else max(1, int(round(rows * cols * c_ratio)))
+            cand_plan = solve_collective_execution_plan(
+                rows=rows, cols=cols, elem_bytes=elem_b, wire_ratio=c_ratio, is_packed_wire=c_packed,
+                grid_row=(grid_row if c_fused else 1), producer_compute_us=prod_us, fabric=eff_fab, participants=eff_parts,
+                rank=int(rank), node_arches={int(p.node_id): node for p in eff_parts}, dma_caps=eff_caps,
+                remaining_ring_slots=rem_slots, allow_factorize=(not c_fused and ck == "allreduce"),
+                allow_strips=c_fused, collective_kind=ck, root_rank=root_r, src_rank=src_r, dst_rank=dst_r,
+                in_bytes=eff_in_b, out_bytes=out_b, forced_strip_count=(eff_forced_s if c_fused else None),
+                wire_codec=cand_wc,
+            )
+            t_codec_us = 0.0
+            c_kl = 0.0
+            if c_is_comp and c_wce is not None:
+                we_inf = WireCodecExpr(c_wce, link_gbs=1e9, latency_us=0.0, pipelined=True)
+                for st in cand_plan.stages:
+                    st_el = max(64, int(st.shard_bytes) // elem_b)
+                    _, _, st_kl, st_enc_us = evaluate_codec_expr(
+                        we_inf, m=1, n=st_el, k=64, node_arch=node, basis_hoisted=False, depth_L=1,
+                    )
+                    t_codec_us += float(st_enc_us)
+                    c_kl = max(c_kl, float(st_kl))
+                if pinned_wc is None and c_kl > max_wire_kl + 1e-12:
+                    continue
+            cand_key = (float(cand_plan.est_us) + t_codec_us, c_kl)
+            if cand_key < (best_key[0] - 1e-9, best_key[1]):
+                best_key, best_cexec, best_wc = cand_key, cand_plan, cand_wc
+
+        assert best_cexec is not None
+        cexec = best_cexec
         rem_slots = max(0, rem_slots - sum(int(st.ring_slots_used) for st in cexec.stages))
-        derived = (("crossing_transport", op.op_id),) if up_cplan is not None else ()
+        derived = (("crossing_transport", op.op_id),) if used_up_cplan else ()
         ledger = ledger.with_property(
             "collective_execution", op.op_id, cexec,
             producer="fabric_flow_ir.solve_collective_execution_plan",
             consumer_scope=SCOPE_EXECUTION_BACKEND,
             derived_from=derived,
+            allow_refine=True,
+        )
+        ledger = ledger.with_property(
+            "wire_codec", op.op_id, best_wc,
+            producer="graph_lowering_dp._solve_collective_plans_into_ledger",
+            consumer_scope=SCOPE_EXECUTION_BACKEND,
+            derived_from=(("collective_execution", op.op_id),),
             allow_refine=True,
         )
     return ledger
