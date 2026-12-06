@@ -1605,6 +1605,7 @@ def _solve_collective_plans_into_ledger(
             prod_op is not None
             and not prod_op.is_inserted_seam
             and prod_op.op_kind in ("linear", "wcodec_linear", "air_kernel", "matmul", "gemm")
+            and prod_op.lowering_isa not in (LoweringISA.APPLE_ANE, LoweringISA.APPLE_SME2)
             and edge_consumers.get(op.in_edges[0], 0) == 1
             and ck in ("allreduce", "broadcast", "p2p")
         )
