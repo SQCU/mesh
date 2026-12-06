@@ -1111,8 +1111,9 @@ def _build_tile_air(op: SolvedTileOp, art: LoweredDispatchArtifact, prog: TileMo
         r1, r2 = art.air_reports[0], art.air_reports[1]
         splits = int(art.plan.split_factor)
         pb = ctx.scratch_binding(op, "splitk_partial", b * splits * m * n * 4)
-        g1 = (n, m, splits) if r1.monoid_kind == "sum" else (m, splits, b)
-        g2 = (_ceil_div(n, 64), m, b) if r2.monoid_kind == "sum" else (_ceil_div(n, 32), m, b)
+        g1 = (m, _ceil_div(n, 32), b * splits) if r1.monoid_kind == "sum" else (m, splits, b)
+        s2_cols = 64 if (r2.has_fwht64 and not r2.skip_fwht) else 32
+        g2 = (m, _ceil_div(n, s2_cols), b) if r2.monoid_kind == "sum" else (_ceil_div(n, 32), m, b)
         s2_ov: dict[str, _BufBinding] = {"PARTIAL": pb}
         if any(anm == "pub_ring" for _, _, anm in r2.arg_schema):
             out_b = ctx.edge_binding(op.out_edges[0])
@@ -1685,7 +1686,7 @@ class CompiledMetalSolvedGraph:
         if fused_prod_id is not None and fused_prod_id in op_dispatch_pos:
             p_idx, p_op = op_dispatch_pos[fused_prod_id]
             p_disp = dispatches[p_idx]
-            if p_disp.isa in (LoweringISA.APPLE_AIR_NAX_FULLK, LoweringISA.APPLE_AIR_NAX_KS4) or (p_disp.isa is LoweringISA.APPLE_AIR_NAX_CODEC and p_disp.threadgroup[0] == 128):
+            if p_disp.isa in (LoweringISA.APPLE_AIR_NAX_FULLK, LoweringISA.APPLE_AIR_NAX_KS4, LoweringISA.APPLE_AIR_SPLIT_REDUCE, LoweringISA.APPLE_AIR_SG8X8) or (p_disp.isa is LoweringISA.APPLE_AIR_NAX_CODEC and p_disp.threadgroup[0] == 128):
                 row_grid, col_grid = int(p_disp.grid[0]), int(p_disp.grid[1])
             else:
                 row_grid, col_grid = int(p_disp.grid[1]), int(p_disp.grid[0])
@@ -1702,6 +1703,7 @@ class CompiledMetalSolvedGraph:
                 if p_disp.arg_schema:
                     overrides: dict[str, _BufBinding] = {
                         "Y": _BufBinding(crossing.tx_bufs[g], 0, crossing.tx_bufs[g].nbytes),
+                        "O": _BufBinding(crossing.tx_bufs[g], 0, crossing.tx_bufs[g].nbytes),
                         "pub_ring": _BufBinding(session.gpu_ring_buf, session.gpu_ring_bias, session.gpu_ring_buf.nbytes),
                         "pub_done": _BufBinding(crossing.pub_done_bufs[g], 0, crossing.pub_done_bufs[g].nbytes),
                         "pub_cfg": _BufBinding(crossing.pub_cfg_bufs[g], 0, crossing.pub_cfg_bufs[g].nbytes),

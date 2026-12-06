@@ -135,6 +135,7 @@ class _FusedEpiloguePlan:
     skip_fwht: bool = False
     walsh_row: int = 0
     rad_sign_mask: int = 0
+    direct_ring_publish: bool = False
 
     @property
     def emit_fwht64(self) -> bool:
@@ -239,10 +240,14 @@ def _c0_epilogue_dyn_args(
     tail_args: Sequence[tuple[str, str, str]],
 ) -> tuple[tuple[str, str, str], ...]:
     out = list(base_args)
+    if plan.direct_ring_publish:
+        out = [(("buf_rw", aty, anm) if (ak == "buf_w" and anm in ("O", "Y")) else (ak, aty, anm)) for ak, aty, anm in out]
     if plan.has_bias:
         out.append(("buf_r", "float", "BIAS"))
     if plan.has_residual:
         out.append(("buf_r", o_dty, "RES"))
+    if plan.direct_ring_publish:
+        out.extend([("buf_rw", "i64", "pub_ring"), ("buf_rw", "i32", "pub_done"), ("buf_r", "i32", "pub_cfg")])
     out.extend(tail_args)
     return tuple(out)
 
@@ -352,6 +357,7 @@ def _extract_epilogue_plan(
     if skip_fwht and not _monoid_is_had64_homomorphic(prog.monoid):
         skip_fwht = False
 
+    direct_ring = bool(meta.get("direct_ring_publish", False) or str(meta.get("publish_mode", "")).upper() == "DIRECT_RING")
     return _FusedEpiloguePlan(
         scale=scale,
         beta=beta,
@@ -363,6 +369,7 @@ def _extract_epilogue_plan(
         skip_fwht=skip_fwht,
         walsh_row=walsh_row,
         rad_sign_mask=rad_sign_mask,
+        direct_ring_publish=direct_ring,
     )
 
 
@@ -573,11 +580,16 @@ class _AirFuncEmitter:
             return self.op(f"{pfx}_f", f"sitofp i8 {raw} to float")
         return self.op(f"{pfx}_f", f"fpext bfloat {raw} to float")
 
-    def store_elem_f32(self, buf: str, idx64: str, val_f32: str, atom: TensorAtom, pfx: str = "st") -> None:
+    def store_elem_f32(self, buf: str, idx64: str, val_f32: str, atom: TensorAtom, pfx: str = "st", *, coherent: bool = False) -> None:
         lty, _, al = _atom_llvm_ty(atom)
         ptr = self.op(f"{pfx}_p", f"getelementptr inbounds {lty}, {lty} addrspace(1)* {buf}, i64 {idx64}")
         if atom == TensorAtom.FP32:
-            self.emit(f"  store float {val_f32}, float addrspace(1)* {ptr}, align 4")
+            if coherent:
+                pi = self.op(f"{pfx}_pi", f"bitcast float addrspace(1)* {ptr} to i32 addrspace(1)*")
+                vi = self.op(f"{pfx}_vi", f"bitcast float {val_f32} to i32")
+                self.emit(f"  call void @air.store.system_coherent.volatile.i32.p1i32(i32 {vi}, i32 addrspace(1)* noundef align 4 {pi}) #9")
+            else:
+                self.emit(f"  store float {val_f32}, float addrspace(1)* {ptr}, align 4")
         elif atom == TensorAtom.FP8_E4M3:
             b = self.op(f"{pfx}_b", f"bitcast float {self.op(f'{pfx}_cl', f'call fast float @air.fast_clamp.f32(float {val_f32}, float {_f32_llvm_hex(-448.0)}, float {_f32_llvm_hex(448.0)}) #11')} to i32")
             sgn, er, mn = self.i32_and(self.i32_lshr(b, 24, f"{pfx}_sr"), 128, f"{pfx}_sg"), self.i32_and(self.i32_lshr(b, 23, f"{pfx}_er0"), 255, f"{pfx}_er"), self.i32_and(self.i32_lshr(b, 20, f"{pfx}_mn0"), 7, f"{pfx}_mn")
@@ -591,7 +603,12 @@ class _AirFuncEmitter:
             self.emit(f"  store i8 {self.op(f'{pfx}_q', f'call i8 @air.convert.s.i8.f.f32(float {rn}) #11')}, i8 addrspace(1)* {ptr}, align 1")
         else:
             bf = self.op(f"{pfx}_bf", f"fptrunc float {val_f32} to bfloat")
-            self.emit(f"  store bfloat {bf}, bfloat addrspace(1)* {ptr}, align {al}")
+            if coherent:
+                pi = self.op(f"{pfx}_pi", f"bitcast bfloat addrspace(1)* {ptr} to i16 addrspace(1)*")
+                vi = self.op(f"{pfx}_vi", f"bitcast bfloat {bf} to i16")
+                self.emit(f"  call void @air.store.system_coherent.volatile.i16.p1i16(i16 {vi}, i16 addrspace(1)* noundef align 2 {pi}) #9")
+            else:
+                self.emit(f"  store bfloat {bf}, bfloat addrspace(1)* {ptr}, align {al}")
 
     def linear_offset_i64(self, terms: Sequence[tuple[str, int]], pfx: str = "off") -> str:
         """Compute ``sum(var_i * stride_i)`` in i64, skipping zero strides."""
@@ -1279,12 +1296,24 @@ def _emit_c0_col_dispatch_and_store(
         fwht_ir, z0, z1 = _emit_fwht64_ssa(v0, v1, "%lane", "fwht", apply_sign=True)
         em.emit_block(fwht_ir)
         em.emit_if(ok0, lambda: store_col_fn("%n0", z0, "s0"), pfx="st0")
-        em.emit_if(ok1, lambda: store_col_fn("%n1", z1, "s1"), pfx="st1", done_lbl=ret_blk)
+        if plan.direct_ring_publish:
+            em.emit_if(ok1, lambda: store_col_fn("%n1", z1, "s1"), pfx="st1")
+            em.emit("  %tid = add i32 %lane, 0")
+            em.emit_block(_emit_air_pub_epilogue_ir("%m_idx", pfx="c0pub"))
+            em.br(ret_blk)
+        else:
+            em.emit_if(ok1, lambda: store_col_fn("%n1", z1, "s1"), pfx="st1", done_lbl=ret_blk)
     else:
         em.emit("  %n_base = shl nuw i32 %n_blk, 5")
         em.emit("  %n_idx = add nuw i32 %n_base, %lane")
         v0, ok0 = compute_col_fn("%n_idx", "c0")
-        em.emit_if(ok0, lambda: store_col_fn("%n_idx", v0, "s0"), pfx="st0", done_lbl=ret_blk)
+        if plan.direct_ring_publish:
+            em.emit_if(ok0, lambda: store_col_fn("%n_idx", v0, "s0"), pfx="st0")
+            em.emit("  %tid = add i32 %lane, 0")
+            em.emit_block(_emit_air_pub_epilogue_ir("%m_idx", pfx="c0pub"))
+            em.br(ret_blk)
+        else:
+            em.emit_if(ok0, lambda: store_col_fn("%n_idx", v0, "s0"), pfx="st0", done_lbl=ret_blk)
 
 
 # ---------------------------------------------------------------------------
@@ -1800,7 +1829,7 @@ def _lower_c0_multi_stratum_contract_kernel(
             o_off_elems,
             f"{pfx}_oa",
         )
-        em.store_elem_f32("%O", o_idx, val_f32, o_atom, f"{pfx}_st")
+        em.store_elem_f32("%O", o_idx, val_f32, o_atom, f"{pfx}_st", coherent=plan.direct_ring_publish)
 
     _emit_c0_col_dispatch_and_store(em, plan, _compute_one_col, _store_col, ret_blk)
     return em.finish_kernel(dyn_args, ret_blk)
@@ -1858,7 +1887,7 @@ def _lower_c0_contract_kernel(
         o_idx = em.i64_add_const(
             em.linear_offset_i64([("%b_idx", so_b), ("%m_idx", so_m), (n_var, so_n)], f"{pfx}_oi"), o_off, f"{pfx}_oa"
         )
-        em.store_elem_f32("%O", o_idx, val_f32, o_atom, f"{pfx}_st")
+        em.store_elem_f32("%O", o_idx, val_f32, o_atom, f"{pfx}_st", coherent=plan.direct_ring_publish)
 
     _emit_c0_col_dispatch_and_store(em, plan, _compute_one_col, _store_col, ret_blk)
     return em.finish_kernel(dyn_args, ret_blk)
@@ -3281,11 +3310,13 @@ def _lower_c0_contract_sg8x8_kernel(
                             res_idx64=o_idx if plan.has_residual else None,
                             res_atom=o_atom, pfx=f"{t}_ep",
                         )
-                        em.store_elem_f32("%O", o_idx, fv, o_atom, f"{t}_so")
+                        em.store_elem_f32("%O", o_idx, fv, o_atom, f"{t}_so", coherent=plan.direct_ring_publish)
 
                     em.emit_if(ok, _st_elem, pfx=ht)
                 em.barrier()
 
+    if plan.direct_ring_publish:
+        em.emit_block(_emit_air_pub_epilogue_ir("%gx", pfx="sgpub"))
     em.br(ret_blk)
     spec, fn_ir = em.finish_kernel(dyn_args, ret_blk, max_wg=max_wg, fn_attr="#16")
     return spec, fn_ir, BM, BN
@@ -3994,7 +4025,7 @@ def _lower_split_c0_stage2_kernel(
     so_b, so_m, so_n = o_st
     _emit_c0_col_dispatch_and_store(
         em, plan, _combine_col,
-        lambda nv, vf, pf: em.store_elem_f32("%O", em.linear_offset_i64([("%b_idx", so_b), ("%m_idx", so_m), (nv, so_n)], f"{pf}_oi"), vf, o_atom, pf),
+        lambda nv, vf, pf: em.store_elem_f32("%O", em.linear_offset_i64([("%b_idx", so_b), ("%m_idx", so_m), (nv, so_n)], f"{pf}_oi"), vf, o_atom, pf, coherent=plan.direct_ring_publish),
         ret_blk,
     )
     return em.finish_kernel(dyn_args, ret_blk)
