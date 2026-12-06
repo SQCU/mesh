@@ -1702,7 +1702,9 @@ uint32_t record_reach(struct mesh_reach *reach,uint32_t room){
   for(uint32_t p=0;p<port_count && count<room;p++){
     const uint64_t line=atomic_load(&switch_of()->port[ports[p].index]);
     if(mesh_port_state(line)==CHILD_SERVING && mesh_port_peer(line) && plan_streams(mesh_port_plan(line)))
-      reach[count++]=(struct mesh_reach){.node=mesh_port_peer(line),.padding=1,.bandwidth=ports[p].bandwidth};
+      reach[count++]=(struct mesh_reach){.node=mesh_port_peer(line),
+        .padding=MESH_REACH_FLAG_PRESENT|(ports[p].use_nhi?MESH_REACH_FLAG_DIRECT_NHI:0u),
+        .bandwidth=ports[p].bandwidth};
   }
   return count;
 }

@@ -60,16 +60,19 @@ static int ports_read(struct port_view *out,uint32_t capacity,uint32_t *node,str
 int main(void){
   struct port_view port[MESH_PORTS];
   struct mesh_dma_caps caps={0};
-  uint32_t node=0,*nodes=NULL,(*link)[2]=NULL,room=64,links=64;
+  uint32_t node=0,*nodes=NULL,(*link)[2]=NULL,*transport_flags=NULL,room=64,links=64;
   uint64_t *bandwidth=NULL;
   const int ports=ports_read(port,MESH_PORTS,&node,&caps);
   if(ports<0){printf("{\"up\":false,\"errno\":%d}\n",-ports);return 0;}
   struct mesh_link_map map={0};
   int count=-ENOSPC;
   while(count==-ENOSPC){
-    nodes=realloc(nodes,(room+1)*sizeof *nodes);link=realloc(link,(links+1)*sizeof *link);bandwidth=realloc(bandwidth,(links+1)*sizeof *bandwidth);
-    if(!nodes || !link || !bandwidth)return 1;
-    map=(struct mesh_link_map){.kind=MESH_LINKS_MESH,.nodes=room,.links=links,.link=link,.bandwidth=bandwidth};
+    nodes=realloc(nodes,(room+1)*sizeof *nodes);
+    link=realloc(link,(links+1)*sizeof *link);
+    bandwidth=realloc(bandwidth,(links+1)*sizeof *bandwidth);
+    transport_flags=realloc(transport_flags,(links+1)*sizeof *transport_flags);
+    if(!nodes || !link || !bandwidth || !transport_flags)return 1;
+    map=(struct mesh_link_map){.kind=MESH_LINKS_MESH,.nodes=room,.links=links,.link=link,.bandwidth=bandwidth,.transport_flags=transport_flags};
     count=mesh_map(nodes,&map);
     room=map.nodes;links=map.links;
   }
@@ -98,9 +101,10 @@ int main(void){
     for(int i=0;i<count;i++)printf("%s%u",i?",":"",nodes[i]);
     printf("],\"links\":[");
     for(uint32_t l=0;l<map.links;l++){
+      const char *tr=(map.transport_flags[l]&MESH_REACH_FLAG_DIRECT_NHI)?"direct-nhi":"ibv";
       printf("%s[%u,%u",l?",":"",nodes[map.link[l][0]],nodes[map.link[l][1]]);
-      if(map.bandwidth[l])printf(",%llu]",(unsigned long long)map.bandwidth[l]);
-      else printf(",null]");
+      if(map.bandwidth[l])printf(",%llu,\"%s\"]",(unsigned long long)map.bandwidth[l],tr);
+      else printf(",null,\"%s\"]",tr);
     }
     printf("]}");
   }
@@ -114,6 +118,6 @@ int main(void){
     printf("\",\"booted\":%llu,\"available\":%llu}",(unsigned long long)h->booted,(unsigned long long)h->available);
   }
   printf("]}\n");
-  free(nodes);free(link);free(bandwidth);
+  free(nodes);free(link);free(bandwidth);free(transport_flags);
   return 0;
 }

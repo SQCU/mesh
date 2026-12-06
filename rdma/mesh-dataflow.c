@@ -67,26 +67,32 @@ static int mesh_records_read(struct hdr *m,struct mesh_record **out){
   *out=copy;return (int)count;
 }
 
-static uint32_t mesh_paired(struct mesh_record *record,uint32_t node,uint64_t *slowest){
-  uint32_t cables=0;
+static uint32_t mesh_paired(struct mesh_record *record,uint32_t node,uint64_t *slowest,uint32_t *nhi){
+  uint32_t cables=0,direct=0;
   for(uint32_t i=0;i<record->reached && i<MESH_STREAMS;i++)
     if(record->reach[i].node==node){
       const uint64_t bandwidth=record->reach[i].bandwidth;
       if(bandwidth && (!*slowest || bandwidth<*slowest))*slowest=bandwidth;
+      if(record->reach[i].padding&MESH_REACH_FLAG_DIRECT_NHI)direct++;
       cables++;
     }
+  if(nhi)*nhi=direct;
   return cables;
 }
-static uint32_t mesh_join(struct mesh_record *a,struct mesh_record *b,uint64_t *bandwidth){
+static uint32_t mesh_join(struct mesh_record *a,struct mesh_record *b,uint64_t *bandwidth,uint32_t *nhi){
   uint64_t slowest=0;
-  const uint32_t ends[2]={mesh_paired(a,b->node,&slowest),mesh_paired(b,a->node,&slowest)};
-  if(!ends[0] || !ends[1])return 0;
+  uint32_t nhi_ab=0,nhi_ba=0;
+  const uint32_t ends[2]={mesh_paired(a,b->node,&slowest,&nhi_ab),mesh_paired(b,a->node,&slowest,&nhi_ba)};
+  if(!ends[0] || !ends[1]){if(nhi)*nhi=0;return 0;}
   *bandwidth=slowest;
-  return ends[0]<ends[1]?ends[0]:ends[1];
+  const uint32_t cables=ends[0]<ends[1]?ends[0]:ends[1];
+  const uint32_t direct=nhi_ab<nhi_ba?nhi_ab:nhi_ba;
+  if(nhi)*nhi=direct<cables?direct:cables;
+  return cables;
 }
 int mesh_joined(struct mesh_record *a,struct mesh_record *b,double *beta){
   uint64_t bandwidth=0;
-  const uint32_t joined=mesh_join(a,b,&bandwidth);
+  const uint32_t joined=mesh_join(a,b,&bandwidth,NULL);
   if(joined)*beta=bandwidth?8e9/(double)bandwidth:0;
   return (int)joined;
 }
@@ -100,19 +106,23 @@ static int mesh_records_map(struct mesh_record *r,uint32_t n,uint32_t *node,stru
   uint64_t bandwidth=0;
   uint32_t links=0,pairs=0;
   for(uint32_t a=0;a<n;a++)for(uint32_t b=a+1;b<n;b++){
-    const uint32_t cables=mesh_join(r+a,r+b,&bandwidth);
+    const uint32_t cables=mesh_join(r+a,r+b,&bandwidth,NULL);
     links+=cables;pairs+=cables>0;
   }
   if(map->nodes<n || map->links<links){map->nodes=n;map->links=links;return -ENOSPC;}
   uint32_t l=0;
   for(uint32_t a=0;a<n;a++){
     if(node)node[a]=r[a].node;
-    for(uint32_t b=a+1;b<n;b++)
-      for(uint32_t k=mesh_join(r+a,r+b,&bandwidth);k;k--){
+    for(uint32_t b=a+1;b<n;b++){
+      uint32_t nhi=0;
+      const uint32_t cables=mesh_join(r+a,r+b,&bandwidth,&nhi);
+      for(uint32_t k=0;k<cables;k++){
         map->link[l][0]=a;map->link[l][1]=b;
         if(map->bandwidth)map->bandwidth[l]=bandwidth;
+        if(map->transport_flags)map->transport_flags[l]=(k<nhi)?MESH_REACH_FLAG_DIRECT_NHI:0u;
         l++;
       }
+    }
   }
   map->nodes=n;map->links=links;
   map->kind=(uint64_t)pairs*2==(uint64_t)n*(n?n-1:0)?MESH_LINKS_MESH:MESH_LINKS_GRAPH;

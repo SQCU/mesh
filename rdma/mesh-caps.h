@@ -48,9 +48,9 @@ struct mesh_dma_caps {
   uint32_t max_wrs_per_desc;   /* max signaled WR batch per desc page (30) */
   uint32_t lane_wr_depth;      /* per-port RDMA send-lane bulk8 WR credit depth */
   uint32_t max_row_strips;     /* counter_buf strip-arrival slot capacity (16) */
-  float    hop_alpha_us;       /* per-hop RDMA wire latency (~3.5 us) */
-  float    doorbell_alpha_us;  /* per-strip doorbell/push dispatch overhead (~1.2 us) */
-  float    db_gather_alpha_us; /* host/switch DB_GATHER orchestration overhead (~8.0 us) */
+  float    hop_alpha_us;       /* per-hop RDMA wire latency (us) */
+  float    doorbell_alpha_us;  /* per-strip doorbell/push dispatch overhead (us) */
+  float    db_gather_alpha_us; /* host/switch DB_GATHER orchestration overhead (us) */
   uint32_t gpu_cores;          /* physical GPU core count on local node */
   uint32_t gpu_sram_bytes;     /* usable threadgroup SRAM bytes per CU */
 };
@@ -516,19 +516,18 @@ static inline float mesh_caps_wire_us(const struct mesh_dma_caps *caps,
   const float bytes = (float)pages * (float)(caps->page_bytes ? caps->page_bytes : 4096u);
   const float h_min = (float)(link->max_hop ? link->max_hop : 1u);
   const float hop_alpha = caps->hop_alpha_us;
-  const float bw_mh = (link->min_hop_bw_gbs > 0.05f) ? link->min_hop_bw_gbs : 4.74f;
-  const float bw_mp = (link->multipath_bw_gbs > 0.05f) ? link->multipath_bw_gbs : bw_mh;
-  if (multipath != 0u) {
-    return (h_min + (float)link->extra_mp_hops) * hop_alpha + bytes / (bw_mp * 1000.0f);
-  }
-  return h_min * hop_alpha + bytes / (bw_mh * 1000.0f);
+  const float bw = (multipath != 0u && link->multipath_bw_gbs > 0.0f)
+                       ? link->multipath_bw_gbs
+                       : link->min_hop_bw_gbs;
+  const float hops = (multipath != 0u) ? (h_min + (float)link->extra_mp_hops) : h_min;
+  return hops * hop_alpha + ((bw > 0.0f) ? (bytes / (bw * 1000.0f)) : 0.0f);
 }
 
 static inline uint32_t mesh_caps_solve_multipath(const struct mesh_dma_caps *caps,
                                                  const struct mesh_link_summary *link,
                                                  uint32_t strip_pages) {
   if (!caps || !link || strip_pages == 0u || link->n_peers == 0u) return 0u;
-  if (link->multipath_bw_gbs <= link->min_hop_bw_gbs) return 0u;
+  if (link->min_hop_bw_gbs <= 0.0f || link->multipath_bw_gbs <= link->min_hop_bw_gbs) return 0u;
   const float t_minhop = mesh_caps_wire_us(caps, link, strip_pages, 0u);
   const float t_mp = mesh_caps_wire_us(caps, link, strip_pages, 1u);
   return (t_mp < t_minhop) ? 1u : 0u;
@@ -1217,43 +1216,6 @@ static inline int mesh_caps_color_crossing_tx_slabs(
   free(order);
   free(color_end_op);
   return 0;
-}
-
-static inline struct mesh_dma_caps mesh_dma_caps_m6_tb4_rdma(uint32_t gen_slots) {
-  struct mesh_dma_caps c;
-  c.page_bytes         = 4096u;
-  c.bulk_stride_pages  = 8u;
-  c.direct_ring_slots  = 1024u;
-  c.gpu_ring_slots     = 1024u;
-  c.gen_slots          = gen_slots ? gen_slots : 4u;
-  c.desc_flush_entries = 240u;
-  c.max_wrs_per_desc   = 30u;
-  c.lane_wr_depth      = 64u;
-  c.max_row_strips     = 16u;
-  c.hop_alpha_us       = 3.0f;
-  c.doorbell_alpha_us  = 1.2f;
-  c.db_gather_alpha_us = 8.0f;
-  c.gpu_cores          = 12u;
-  c.gpu_sram_bytes     = 32768u;
-  return c;
-}
-
-static inline struct mesh_dma_caps mesh_dma_caps_m6_tb4_ip(uint32_t gen_slots) {
-  struct mesh_dma_caps c = mesh_dma_caps_m6_tb4_rdma(gen_slots);
-  c.lane_wr_depth      = 256u;
-  c.hop_alpha_us       = 44.3f;
-  c.doorbell_alpha_us  = 12.0f;
-  c.db_gather_alpha_us = 48.0f;
-  return c;
-}
-
-static inline struct mesh_dma_caps mesh_dma_caps_m6_nhi_el1(uint32_t gen_slots) {
-  struct mesh_dma_caps c = mesh_dma_caps_m6_tb4_rdma(gen_slots);
-  c.lane_wr_depth      = 254u;
-  c.hop_alpha_us       = 2.90f;
-  c.doorbell_alpha_us  = 0.015f;
-  c.db_gather_alpha_us = 2.0f;
-  return c;
 }
 
 struct mesh_ctx;

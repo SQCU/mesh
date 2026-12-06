@@ -663,6 +663,36 @@ def register_node_arch(arch: NodeArch) -> None:
     NODE_REGISTRY[arch.sku_id.strip().lower().replace("-", "_")] = arch
 
 
+_MODEL_TO_NODE_ARCH: dict[str, NodeArch] = {
+    "mac17,15": M5_ULTRA_NODE,
+    "mac17,5": M5_MAX_NODE,
+    "mac17,6": M5_MAX_NODE,
+    "mac17,7": M5_MAX_NODE,
+    "mac16,10": M4_PRO_NODE,
+    "mac16,11": M4_PRO_NODE,
+    "mac16,12": M4_PRO_NODE,
+    "mac16,13": M4_PRO_NODE,
+    "mac18,5": M6_NODE,
+}
+
+
+def resolve_node_arch_from_model(
+    model: str,
+    fallback: NodeArch | None = None,
+) -> NodeArch:
+    """Resolve an Apple hardware model identifier from ``/mesh0`` ``nodes[].model``."""
+    key = model.strip().lower() if isinstance(model, str) else ""
+    if key in _MODEL_TO_NODE_ARCH:
+        return _MODEL_TO_NODE_ARCH[key]
+    if key.startswith("mac18,"):
+        return M6_NODE
+    if fallback is not None:
+        return fallback
+    raise KeyError(
+        f"Unknown hardware model {model!r}; known={sorted(_MODEL_TO_NODE_ARCH)}"
+    )
+
+
 def load_node_registry_json(payload: str) -> dict[str, NodeArch]:
     """Load one or more declarative ``NodeArch`` entries from JSON."""
     raw = json.loads(payload)
@@ -1657,6 +1687,86 @@ TILE_PLAN_64X64_DB: int = 3
 
 
 @dataclass(frozen=True)
+class LinkTransportProfile:
+    link_gen: str           # "tb4" | "tb5" | "eth"
+    transport: str          # "direct-nhi" | "ibv"
+    bandwidth_bps: int
+    effective_bw_gbs: float
+    hop_alpha_us: float
+    post_alpha_us: float
+    lane_wr_depth: int
+    db_gather_alpha_us: float
+
+
+_LINK_TRANSPORT_PROFILES: dict[tuple[str, str], LinkTransportProfile] = {
+    ("tb5", "direct-nhi"): LinkTransportProfile(
+        link_gen="tb5",
+        transport="direct-nhi",
+        bandwidth_bps=80_000_000_000,
+        effective_bw_gbs=9.48,
+        hop_alpha_us=2.35,
+        post_alpha_us=0.015,
+        lane_wr_depth=254,
+        db_gather_alpha_us=2.0,
+    ),
+    ("tb5", "ibv"): LinkTransportProfile(
+        link_gen="tb5",
+        transport="ibv",
+        bandwidth_bps=80_000_000_000,
+        effective_bw_gbs=9.48,
+        hop_alpha_us=4.40,
+        post_alpha_us=0.190,
+        lane_wr_depth=256,
+        db_gather_alpha_us=8.0,
+    ),
+    ("tb4", "direct-nhi"): LinkTransportProfile(
+        link_gen="tb4",
+        transport="direct-nhi",
+        bandwidth_bps=40_000_000_000,
+        effective_bw_gbs=4.74,
+        hop_alpha_us=2.60,
+        post_alpha_us=0.015,
+        lane_wr_depth=254,
+        db_gather_alpha_us=2.0,
+    ),
+    ("tb4", "ibv"): LinkTransportProfile(
+        link_gen="tb4",
+        transport="ibv",
+        bandwidth_bps=40_000_000_000,
+        effective_bw_gbs=4.74,
+        hop_alpha_us=4.92,
+        post_alpha_us=0.190,
+        lane_wr_depth=256,
+        db_gather_alpha_us=8.0,
+    ),
+}
+
+
+def resolve_link_transport_profile(
+    bandwidth_bps: int | float,
+    transport: str = "ibv",
+) -> LinkTransportProfile:
+    """Resolve deterministic calibrated hardware x transport profile from link speed and transport."""
+    tr_raw = str(transport or "ibv").strip().lower()
+    tr = "direct-nhi" if tr_raw in ("direct-nhi", "direct_nhi", "nhi") else "ibv"
+    bw = float(bandwidth_bps)
+    if bw >= 60e9:
+        return _LINK_TRANSPORT_PROFILES[("tb5", tr)]
+    if bw >= 20e9:
+        return _LINK_TRANSPORT_PROFILES[("tb4", tr)]
+    return LinkTransportProfile(
+        link_gen="eth",
+        transport=tr,
+        bandwidth_bps=max(0, int(round(bw))),
+        effective_bw_gbs=max(0.05, (bw / 8e9) * 0.948),
+        hop_alpha_us=12.0,
+        post_alpha_us=0.250,
+        lane_wr_depth=256,
+        db_gather_alpha_us=12.0,
+    )
+
+
+@dataclass(frozen=True)
 class DmaDriverCaps:
     """Declarative RDMA/DMA switch driver capability record mirroring
     ``rdma/mesh-caps.h:struct mesh_dma_caps`` verbatim.
@@ -1665,7 +1775,7 @@ class DmaDriverCaps:
     page_bytes: int = 4096
     bulk_stride_pages: int = 8
     direct_ring_slots: int = 1024
-    gpu_ring_slots: int = 256
+    gpu_ring_slots: int = 1024
     gen_slots: int = 4
     desc_flush_entries: int = 240
     max_wrs_per_desc: int = 24
@@ -1676,24 +1786,88 @@ class DmaDriverCaps:
     db_gather_alpha_us: float = 2.0
 
     @classmethod
+    def from_link_profiles(
+        cls,
+        profiles: Sequence[LinkTransportProfile],
+        *,
+        structural: DmaDriverCaps | None = None,
+    ) -> DmaDriverCaps:
+        base = structural if structural is not None else cls()
+        profs = tuple(profiles)
+        if not profs:
+            return cls(
+                page_bytes=int(base.page_bytes),
+                bulk_stride_pages=int(base.bulk_stride_pages),
+                direct_ring_slots=int(base.direct_ring_slots),
+                gpu_ring_slots=int(base.gpu_ring_slots),
+                gen_slots=int(base.gen_slots),
+                desc_flush_entries=int(base.desc_flush_entries),
+                max_wrs_per_desc=int(base.max_wrs_per_desc),
+                lane_wr_depth=int(base.lane_wr_depth),
+                max_row_strips=int(base.max_row_strips),
+                hop_alpha_us=float(base.hop_alpha_us),
+                doorbell_alpha_us=float(base.doorbell_alpha_us),
+                db_gather_alpha_us=float(base.db_gather_alpha_us),
+            )
+        return cls(
+            page_bytes=int(base.page_bytes),
+            bulk_stride_pages=int(base.bulk_stride_pages),
+            direct_ring_slots=int(base.direct_ring_slots),
+            gpu_ring_slots=int(base.gpu_ring_slots),
+            gen_slots=int(base.gen_slots),
+            desc_flush_entries=int(base.desc_flush_entries),
+            max_wrs_per_desc=int(base.max_wrs_per_desc),
+            lane_wr_depth=min(max(1, int(p.lane_wr_depth)) for p in profs),
+            max_row_strips=int(base.max_row_strips),
+            hop_alpha_us=max(float(p.hop_alpha_us) for p in profs),
+            doorbell_alpha_us=max(float(p.post_alpha_us) for p in profs),
+            db_gather_alpha_us=max(float(p.db_gather_alpha_us) for p in profs),
+        )
+
+    @classmethod
     def from_mesh_stat(cls, stat: Mapping[str, Any]) -> DmaDriverCaps:
         dc = stat.get("dma_caps")
-        if isinstance(dc, Mapping) and dc:
-            return cls.from_dict(dc)
-        peers = stat.get("peers") or ()
-        if isinstance(peers, Sequence) and peers:
-            nhi_peers = [p for p in peers if isinstance(p, Mapping) and p.get("transport") == "direct-nhi"]
-            all_nhi = bool(nhi_peers) and len(nhi_peers) == len(peers)
-            depths = [int(p.get("lane_wr_depth", 0)) for p in peers if isinstance(p, Mapping) and int(p.get("lane_wr_depth", 0)) > 0]
-            hops = [float(p.get("hop_alpha_us", 0.0)) for p in peers if isinstance(p, Mapping) and float(p.get("hop_alpha_us", 0.0)) > 0.05]
-            posts = [float(p.get("post_alpha_us", 0.0)) for p in peers if isinstance(p, Mapping) and float(p.get("post_alpha_us", 0.0)) > 0.001]
-            return cls(
-                lane_wr_depth=min(depths) if depths else (254 if all_nhi else 64),
-                hop_alpha_us=max(hops) if hops else (2.90 if all_nhi else 4.92),
-                doorbell_alpha_us=max(posts) if posts else (0.015 if all_nhi else 1.2),
-                db_gather_alpha_us=2.0 if all_nhi else 8.0,
+        structural = cls.from_dict(dc) if (isinstance(dc, Mapping) and dc) else cls()
+
+        m = stat.get("map")
+        raw_links = m.get("links") if isinstance(m, Mapping) else None
+        if isinstance(raw_links, Sequence) and raw_links:
+            has_transport_tag = any(
+                isinstance(e, Sequence)
+                and not isinstance(e, (str, bytes))
+                and len(e) >= 4
+                and e[3] is not None
+                for e in raw_links
             )
-        return cls()
+            if has_transport_tag:
+                link_profiles: list[LinkTransportProfile] = []
+                for e in raw_links:
+                    if not isinstance(e, Sequence) or isinstance(e, (str, bytes)) or len(e) < 3:
+                        continue
+                    bps_raw = e[2]
+                    bps = float(bps_raw) if (bps_raw is not None and float(bps_raw) > 0.0) else 40e9
+                    tr = str(e[3]) if (len(e) >= 4 and e[3] is not None) else "ibv"
+                    link_profiles.append(resolve_link_transport_profile(bps, tr))
+                if link_profiles:
+                    return cls.from_link_profiles(link_profiles, structural=structural)
+
+        peers = stat.get("peers")
+        if isinstance(peers, Sequence) and peers:
+            peer_dicts = [p for p in peers if isinstance(p, Mapping)]
+            paired_peers = [p for p in peer_dicts if p.get("phase") in (None, "PAIRED")]
+            active_peers = paired_peers if paired_peers else peer_dicts
+            peer_profiles: list[LinkTransportProfile] = []
+            for p in active_peers:
+                tr = p.get("transport")
+                bw = p.get("bandwidth")
+                if tr is None and bw is None:
+                    continue
+                bps = float(bw) if (bw is not None and float(bw) > 0.0) else 40e9
+                peer_profiles.append(resolve_link_transport_profile(bps, str(tr or "ibv")))
+            if peer_profiles:
+                return cls.from_link_profiles(peer_profiles, structural=structural)
+
+        return structural
 
     @classmethod
     def from_transport_profile(cls, prof: TransportProfile) -> DmaDriverCaps:
@@ -1728,28 +1902,6 @@ class DmaDriverCaps:
     def default_mesh0(cls) -> DmaDriverCaps:
         return cls.from_live_mesh0()
 
-    def consensus_caps(self) -> DmaDriverCaps:
-        """Rank-invariant canonical caps for collective-topology passes (crossing count / chunking).
-
-        Preserves structural driver capabilities while replacing per-node EWMA counters and
-        heterogeneous per-link WR depths with uniform canonical constants so mixed-silicon
-        clusters (e.g. M5 Ultra + M4 Pro) always build identical collective topologies.
-        """
-        return DmaDriverCaps(
-            page_bytes=int(self.page_bytes),
-            bulk_stride_pages=int(self.bulk_stride_pages),
-            direct_ring_slots=int(self.direct_ring_slots),
-            gpu_ring_slots=int(self.gpu_ring_slots),
-            gen_slots=int(self.gen_slots),
-            desc_flush_entries=int(self.desc_flush_entries),
-            max_wrs_per_desc=int(self.max_wrs_per_desc),
-            lane_wr_depth=254,
-            max_row_strips=int(self.max_row_strips),
-            hop_alpha_us=2.90,
-            doorbell_alpha_us=0.015,
-            db_gather_alpha_us=2.0,
-        )
-
     def to_dict(self) -> dict[str, Any]:
         return {
             "page_bytes": int(self.page_bytes),
@@ -1772,7 +1924,7 @@ class DmaDriverCaps:
             page_bytes=int(data.get("page_bytes", 4096)),
             bulk_stride_pages=int(data.get("bulk_stride_pages", 8)),
             direct_ring_slots=int(data.get("direct_ring_slots", 1024)),
-            gpu_ring_slots=int(data.get("gpu_ring_slots", 256)),
+            gpu_ring_slots=int(data.get("gpu_ring_slots", 1024)),
             gen_slots=int(data.get("gen_slots", 4)),
             desc_flush_entries=int(data.get("desc_flush_entries", 240)),
             max_wrs_per_desc=int(data.get("max_wrs_per_desc", 24)),
@@ -2100,7 +2252,7 @@ def extract_link_summary_from_cluster(
     sub = (src, *peers)
     db_bw = max(1e-6, min(egress_cap, float(topo.bottleneck_rate_gbs(sub))))
     n_direct_ports = (
-        min(direct_cables_list)
+        sum(direct_cables_list)
         if (direct_cables_list and relayed == 0)
         else max(1, sum(int(lk.cables) for lk in topo.adj.get(src, {}).values()))
     )
@@ -2299,11 +2451,16 @@ def verify_crossing_plan(
                 f"crossing[{sp.crossing_id}]: unknown transport_mode={pl.transport_mode}"
             )
 
+    eff_ring_slots = (
+        min(int(eff_caps.direct_ring_slots), int(eff_caps.gpu_ring_slots))
+        if int(eff_caps.gpu_ring_slots) > 0
+        else int(eff_caps.direct_ring_slots)
+    )
     total_ring_slots = int(eff_caps.gen_slots) * total_direct_strips
-    if total_ring_slots >= int(eff_caps.direct_ring_slots):
+    if total_ring_slots >= eff_ring_slots:
         violations.append(
             f"ring_slot_conservation violated: gen_slots*sum(S_c)={total_ring_slots} "
-            f">= direct_ring_slots={eff_caps.direct_ring_slots}"
+            f">= eff_ring_slots={eff_ring_slots}"
         )
 
     return (len(violations) == 0, tuple(violations))
@@ -2325,7 +2482,12 @@ def solve_graph_transport_plan(
     if not specs:
         return ()
 
-    r_budget = max(0, (int(eff_caps.direct_ring_slots) - 1) // max(1, int(eff_caps.gen_slots)))
+    eff_ring_slots = (
+        min(int(eff_caps.direct_ring_slots), int(eff_caps.gpu_ring_slots))
+        if int(eff_caps.gpu_ring_slots) > 0
+        else int(eff_caps.direct_ring_slots)
+    )
+    r_budget = max(0, (eff_ring_slots - 1) // max(1, int(eff_caps.gen_slots)))
     bulk = max(1, int(eff_caps.bulk_stride_pages))
 
     # Build feasible (cost_r, est_us, CrossingTransportPlan) menu for each crossing.
@@ -2369,15 +2531,17 @@ def solve_graph_transport_plan(
         # Direct-ring options over all certificate-passing strip counts S_c in 1..max_row_strips.
         max_s = min(int(eff_caps.max_row_strips), r_budget) if sp.allow_strips else min(1, r_budget)
         k_ports = max(1, int(link.n_direct_ports))
+        n_peers_eff = max(1, int(link.n_peers))
+        cables_per_peer = max(1, k_ports // n_peers_eff)
         for s_c in range(1, max_s + 1):
             ok_c, _ = _check_single_crossing_direct_ring(sp, s_c, eff_caps)
             if not ok_c:
                 continue
             strip_pages = max(1, ppf // s_c)
             n_bulk8_strip = max(1, strip_pages // bulk)
-            k_eff = min(k_ports, n_bulk8_strip)
-            if k_eff < k_ports and link.extra_mp_hops == 0:
-                eff_mp_bw = float(link.mp_bw_gbs) * (float(k_eff) / float(k_ports))
+            k_eff_peer = min(cables_per_peer, n_bulk8_strip)
+            if k_eff_peer < cables_per_peer and link.extra_mp_hops == 0:
+                eff_mp_bw = float(link.mp_bw_gbs) * (float(k_eff_peer) / float(cables_per_peer))
                 eff_mh_bw = min(float(link.min_hop_bw_gbs), eff_mp_bw)
             else:
                 eff_mp_bw = float(link.mp_bw_gbs)
@@ -2397,8 +2561,9 @@ def solve_graph_transport_plan(
                 float(eff_hops) * float(eff_caps.hop_alpha_us)
                 + (float(ppf) * float(eff_caps.page_bytes)) / (max(1e-6, eff_bw) * 1e3)
             )
-            # Each strip pushes k_eff port rings + 1 tail completion ring.
-            db_pushes = k_eff + 1
+            # Each strip pushes active local port rings + 1 tail completion ring.
+            active_port_pushes = min(k_ports, n_peers_eff * n_bulk8_strip)
+            db_pushes = active_port_pushes + 1
             overlap = (float(s_c - 1) / float(s_c)) * min(c_us, t_wire)
             t_dir = c_us + t_wire + float(s_c * db_pushes) * float(eff_caps.doorbell_alpha_us) - overlap
             opts.append(
@@ -3130,6 +3295,7 @@ __all__ = [
     "HeterogeneousFabricGraph",
     "HeterogeneousStratumPlan",
     "HwOperand",
+    "LinkTransportProfile",
     "LocalKernelCost",
     "M4_PRO_NODE",
     "M5_MAX_NODE",
@@ -3164,6 +3330,8 @@ __all__ = [
     "load_node_registry_json",
     "rebalance_cluster_from_observations",
     "register_node_arch",
+    "resolve_link_transport_profile",
+    "resolve_node_arch_from_model",
     "solve_graph_transport_plan",
     "solve_heterogeneous_stratum_partition",
     "solve_multipath_flow",

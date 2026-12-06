@@ -53,7 +53,7 @@ namespace {
 constexpr uint32_t kGenSlots = 4;
 constexpr uint32_t kDbRingSize = 4096;
 constexpr uint32_t kDbRingMask = kDbRingSize - 1;
-constexpr uint32_t kMaxRanks = 8;
+constexpr uint32_t kMaxRanks = 32u;
 
 enum DbKind : uint32_t {
   DB_REDUCE = 0,
@@ -90,7 +90,13 @@ inline uint64_t hdr_length(const struct hdr *m) { return *(const uint64_t *)((co
 inline uint64_t now_ns() { return clock_gettime_nsec_np(CLOCK_MONOTONIC); }
 
 constexpr uint32_t kSvcSlotBase  = MESH_TABLE - 8192u; /* 128 service buckets x 32 slots for mesh_ep_* */
-constexpr uint32_t kBootSlotBase = MESH_TABLE - 4096u; /* 128 comm_id buckets x 32 slots for /mesh0 rendezvous */
+constexpr uint32_t kBootJoinOff  = 0u * kMaxRanks;
+constexpr uint32_t kBootDataOff  = 1u * kMaxRanks;
+constexpr uint32_t kBootAckOff   = 2u * kMaxRanks;
+constexpr uint32_t kBootBarOff   = 3u * kMaxRanks;
+constexpr uint32_t kBootStride   = 4u * kMaxRanks;
+constexpr uint32_t kBootBuckets  = 128u;
+constexpr uint32_t kBootSlotBase = MESH_TABLE - 16384u - (kBootBuckets * kBootStride); /* 128 comm_id buckets x 128 slots */
 
 inline uint64_t fnv1a64(const char *s) {
   uint64_t h = 14695981039346656037ull;
@@ -109,8 +115,8 @@ inline uint32_t mesh0_page_index(const struct mesh_ctx *ctx, const void *ptr) {
 
 static bool mesh0_node_is_alive(struct mesh_ctx *ctx, uint32_t self_node, uint32_t target_node) {
   if (target_node == self_node) return true;
-  struct mesh_reach reach[8] = {};
-  const uint32_t nr = mesh_nodes_reached(ctx->M, reach, 8);
+  struct mesh_reach reach[kMaxRanks] = {};
+  const uint32_t nr = mesh_nodes_reached(ctx->M, reach, kMaxRanks);
   for (uint32_t i = 0; i < nr; i++) {
     if (reach[i].node == target_node) return true;
   }
@@ -188,7 +194,7 @@ struct CrossingSlot {
   uint32_t tx_gen_stride = 0;
   uint32_t total_src_pages = 0;
   uint32_t tx_frames = 1;
-  uint32_t ep_offsets[5] = {};  // EP2/EP4 static row ownership
+  uint32_t ep_offsets[kMaxRanks + 1u] = {};  // EP static row ownership
   bool ep_crossing = false;
   bool ep_reduce = false;
   uint32_t peer_mask = 0;  // 0 = all peers != me; non-zero = bitmask of active ranks for hierarchical TP phases
@@ -583,7 +589,7 @@ kernel void mg_nvfp4_gather_sum(const device ulong *table [[buffer(0)]], const d
   const uint want_ep = no_retire ? cfg[6] : 0u;
   const bool skip_own = (pmask_raw & 0x80000000u) != 0u;
   const uint pmask = pmask_raw & 0x7fffffffu;
-  threadgroup uint tg_phys[8];
+  threadgroup uint tg_phys[32];
   if (i < ranks) {
     const bool active = (i != me) && (pmask == 0u || ((pmask >> i) & 1u) != 0u);
     tg_phys[i] = active ? mesh_poll_land(table, land[lbase + i * ppf + pg], want_ep) : 0xffffffffu;
@@ -626,7 +632,7 @@ kernel void mg_had6_gather_sum(const device ulong *table [[buffer(0)]], const de
   const uint want_ep = no_retire ? cfg[6] : 0u;
   const bool skip_own = (pmask_raw & 0x80000000u) != 0u;
   const uint pmask = pmask_raw & 0x7fffffffu;
-  threadgroup uint tg_phys[8];
+  threadgroup uint tg_phys[32];
   if (i < ranks) {
     const bool active = (i != me) && (pmask == 0u || ((pmask >> i) & 1u) != 0u);
     tg_phys[i] = active ? mesh_poll_land(table, land[lbase + i * ppf + pg], want_ep) : 0xffffffffu;
@@ -677,11 +683,11 @@ kernel void mg_nvfp4_gather_sum_qi8(const device ulong *table [[buffer(0)]], con
   const uint pg0 = blk0 / 113u;
   const uint pg1 = (blk0 + bpr - 1u) / 113u;
   const uint npg = pg1 - pg0 + 1u;
-  threadgroup uint tg_phys[32];
+  threadgroup uint tg_phys[128];
   threadgroup bfloat2 tg_row[4096];
-  if (i < ranks * npg) {
-    const uint r = i / npg;
-    const uint po = i % npg;
+  for (uint idx = i; idx < ranks * npg; idx += 256u) {
+    const uint r = idx / npg;
+    const uint po = idx % npg;
     const bool active = (r != me) && (pmask == 0u || ((pmask >> r) & 1u) != 0u);
     tg_phys[r * 4u + po] = active ? mesh_poll_land_nofence(table, land[lbase + r * ppf + pg0 + po], want_ep) : 0xffffffffu;
   }
@@ -748,11 +754,11 @@ kernel void mg_had6_gather_sum_qi8(const device ulong *table [[buffer(0)]], cons
   const uint pg0 = blk0 / 78u;
   const uint pg1 = (blk0 + bpr - 1u) / 78u;
   const uint npg = pg1 - pg0 + 1u;
-  threadgroup uint tg_phys[32];
+  threadgroup uint tg_phys[128];
   threadgroup bfloat2 tg_row[4096];
-  if (i < ranks * npg) {
-    const uint r = i / npg;
-    const uint po = i % npg;
+  for (uint idx = i; idx < ranks * npg; idx += 256u) {
+    const uint r = idx / npg;
+    const uint po = idx % npg;
     const bool active = (r != me) && (pmask == 0u || ((pmask >> r) & 1u) != 0u);
     tg_phys[r * 4u + po] = active ? mesh_poll_land_nofence(table, land[lbase + r * ppf + pg0 + po], want_ep) : 0xffffffffu;
   }
@@ -826,11 +832,11 @@ kernel void mg_nvfp4_gather_res_norm(const device ulong *table [[buffer(0)]], co
   const uint pg0 = blk0 / 113u;
   const uint pg1 = (blk0 + bpr - 1u) / 113u;
   const uint npg = pg1 - pg0 + 1u;
-  threadgroup uint tg_phys[32];
+  threadgroup uint tg_phys[128];
   threadgroup bfloat2 tg_row[4096];
-  if (i < ranks * npg) {
-    const uint r = i / npg;
-    const uint po = i % npg;
+  for (uint idx = i; idx < ranks * npg; idx += 256u) {
+    const uint r = idx / npg;
+    const uint po = idx % npg;
     const bool active = (r != me) && (pmask == 0u || ((pmask >> r) & 1u) != 0u);
     tg_phys[r * 4u + po] = active ? mesh_poll_land_nofence(table, land[lbase + r * ppf + pg0 + po], want_ep) : 0xffffffffu;
   }
@@ -933,11 +939,11 @@ kernel void mg_had6_gather_res_norm(const device ulong *table [[buffer(0)]], con
   const uint pg0 = blk0 / 78u;
   const uint pg1 = (blk0 + bpr - 1u) / 78u;
   const uint npg = pg1 - pg0 + 1u;
-  threadgroup uint tg_phys[32];
+  threadgroup uint tg_phys[128];
   threadgroup bfloat2 tg_row[4096];
-  if (i < ranks * npg) {
-    const uint r = i / npg;
-    const uint po = i % npg;
+  for (uint idx = i; idx < ranks * npg; idx += 256u) {
+    const uint r = idx / npg;
+    const uint po = idx % npg;
     const bool active = (r != me) && (pmask == 0u || ((pmask >> r) & 1u) != 0u);
     tg_phys[r * 4u + po] = active ? mesh_poll_land_nofence(table, land[lbase + r * ppf + pg0 + po], want_ep) : 0xffffffffu;
   }
@@ -1044,7 +1050,7 @@ kernel void mg_gather_res_norm_bf16(const device ulong *table [[buffer(0)]], con
   const uint pg0 = uint(row_bytes >> 12);
   const uint pg1 = uint((row_bytes + ulong(dim) * 2ul - 1ul) >> 12);
   const uint npg = pg1 - pg0 + 1u;
-  threadgroup uint tg_phys[64];
+  threadgroup uint tg_phys[256];
   threadgroup bfloat2 tg_row[4096];
   if (do_wait) {
     const uint total_polls = ranks * npg;
@@ -1153,7 +1159,7 @@ kernel void mg_gpu_direct_push_multi(device ulong *rings [[buffer(0)]], constant
 // the activation in each dispatch row, so a single doorbell publishes all three operands.
 struct EpConfig {
   uint dim, topk, mode, ranks, me, combine, row_bytes;
-  uint pages, land_base, reduced, offsets[5];
+  uint pages, land_base, reduced, offsets[33];
 };
 kernel void mg_ep_pack(device const bfloat *x [[buffer(0)]], device const ushort *weights [[buffer(1)]],
                        device const ushort *ids [[buffer(2)]], device uchar *ring [[buffer(3)]],
@@ -1749,16 +1755,18 @@ template <typename T, uint READS = 4>
   const uint pg1 = uint(((base + dim) * wire_eb - 1ul) >> 12);
   const uint npg = pg1 - pg0 + 1u;
 
-  threadgroup uint tg_phys[64];
-  const uint pmask = flags >> 8u;
+  threadgroup uint tg_phys[256];
+  const uint pmask = cfg[13];
   if (do_wait) {
     if (wmode == 2u) {
       const uint total_polls = ranks * npg;
-      for (uint idx = i; idx < total_polls; idx += 32u) {
-        const uint q = idx / npg;
-        const uint po = idx % npg;
-        const bool active = (q != me) && (pmask == 0u || ((pmask >> q) & 1u) != 0u);
-        tg_phys[q * 8u + po] = active ? mesh_poll_land(W, land_idx[lbase + q * ppf + pg0 + po], want_ep) : 0xffffffffu;
+      if (i < 32u) {
+        for (uint idx = i; idx < total_polls; idx += 32u) {
+          const uint q = idx / npg;
+          const uint po = idx % npg;
+          const bool active = (q != me) && (pmask == 0u || ((pmask >> q) & 1u) != 0u);
+          tg_phys[q * 8u + po] = active ? mesh_poll_land(W, land_idx[lbase + q * ppf + pg0 + po], want_ep) : 0xffffffffu;
+        }
       }
     } else {
       if (i < npg) tg_phys[i] = mesh_poll_land(W, land_idx[lbase + pg0 + i], ranks - 1u);
@@ -2039,14 +2047,16 @@ template [[host_name("mg_sum_norm_f32_w8")]] [[kernel]] void mg_sum_norm<float, 
 
   const ulong base = ulong(row) * dim;
 
-  threadgroup uint tg_phys[64];
+  threadgroup uint tg_phys[256];
+  const uint pmask = cfg[13];
   if (do_wait) {
     if (wmode == 4u) {
       const uint total_polls = ranks * npg;
       for (uint idx = i; idx < total_polls; idx += n_sgs * 32u) {
         const uint q = idx / npg;
         const uint po = idx % npg;
-        tg_phys[q * 8u + po] = (q == me) ? 0xffffffffu : mesh_poll_land_nofence(W, land_idx[lbase + q * ppf + pg0 + po], want_ep);
+        const bool active = (q != me) && (pmask == 0u || ((pmask >> q) & 1u) != 0u);
+        tg_phys[q * 8u + po] = active ? mesh_poll_land_nofence(W, land_idx[lbase + q * ppf + pg0 + po], want_ep) : 0xffffffffu;
       }
     } else {
       for (uint idx = i; idx < npg; idx += n_sgs * 32u) {
@@ -2972,7 +2982,7 @@ inline void best_reduce(thread float& v, thread uint& at, uint lane, uint sg, ui
   const uint rows = g[0], ranks = g[1], me = g[2], lbase = g[3], upd = g[7];
   const bool no_retire = (g[4] == 0xffffffffu);
   const uint want_ep = no_retire ? g[5] : 0u;
-  threadgroup uint phys[8];
+  threadgroup uint phys[32];
   if (i < ranks) {
     phys[i] = (i == me) ? 0xffffffffu : mesh_poll_land_nofence(W, arg_land[lbase + i], want_ep);
   }
@@ -5159,12 +5169,11 @@ static int mesh0_bootstrap_join(mesh_graph *g, const char *comm_id, uint32_t tim
   if (g->world_size <= 1) return 0;
   const char *cid = (comm_id && *comm_id) ? comm_id : "default";
   g->comm_hash = fnv1a64(cid);
-  g->boot_base = kBootSlotBase + static_cast<uint32_t>((g->comm_hash % 128ull) * 32ull);
+  g->boot_base = kBootSlotBase + static_cast<uint32_t>((g->comm_hash % kBootBuckets) * kBootStride);
 
-  /* Clear our local boot slots [0..31] before announcing so stale runs cannot confuse us. */
-  uint32_t clear_idx[32];
-  for (uint32_t i = 0; i < 32u; i++) clear_idx[i] = g->boot_base + i;
-  mesh_clear_indices(&g->ctx, clear_idx, 32u);
+  uint32_t clear_idx[kBootStride];
+  for (uint32_t i = 0; i < kBootStride; i++) clear_idx[i] = g->boot_base + i;
+  mesh_clear_indices(&g->ctx, clear_idx, kBootStride);
 
   BootJoinMsg jm{};
   jm.magic = kBootJoinMagic;
@@ -5186,17 +5195,17 @@ static int mesh0_bootstrap_join(mesh_graph *g, const char *comm_id, uint32_t tim
       return -ETIMEDOUT;
     }
     if (now >= next_bcast) {
-      struct mesh_reach reach[8] = {};
-      const uint32_t nr = mesh_nodes_reached(g->ctx.M, reach, 8);
+      struct mesh_reach reach[kMaxRanks] = {};
+      const uint32_t nr = mesh_nodes_reached(g->ctx.M, reach, kMaxRanks);
       for (uint32_t i = 0; i < nr; i++) {
-        mesh0_send_1page(&g->ctx, reach[i].node, g->boot_base + static_cast<uint32_t>(g->rank), &jm, sizeof(jm));
+        mesh0_send_1page(&g->ctx, reach[i].node, g->boot_base + kBootJoinOff + static_cast<uint32_t>(g->rank), &jm, sizeof(jm));
       }
-      next_bcast = now + 20000000ull; /* re-announce every 20 ms until all peers arrive */
+      next_bcast = now + 20000000ull;
     }
     for (int r = 0; r < g->world_size; r++) {
       if (seen[r]) continue;
       struct mesh_entry_info ei{};
-      if (mesh_entry(&g->ctx, g->boot_base + static_cast<uint32_t>(r), &ei) == 0 &&
+      if (mesh_entry(&g->ctx, g->boot_base + kBootJoinOff + static_cast<uint32_t>(r), &ei) == 0 &&
           ei.data && ei.bytes >= sizeof(BootJoinMsg)) {
         const BootJoinMsg *rm = static_cast<const BootJoinMsg *>(ei.data);
         if (rm->magic == kBootJoinMagic && rm->comm_hash == g->comm_hash && rm->rank == static_cast<uint32_t>(r)) {
@@ -5208,10 +5217,9 @@ static int mesh0_bootstrap_join(mesh_graph *g, const char *comm_id, uint32_t tim
     }
     if (n_seen < g->world_size) usleep(200);
   }
-  /* Final confirmation broadcast so late joiners receive our JOIN too. */
   for (int r = 0; r < g->world_size; r++) {
     if (r == g->rank) continue;
-    mesh0_send_1page(&g->ctx, g->nodes[r], g->boot_base + static_cast<uint32_t>(g->rank), &jm, sizeof(jm));
+    mesh0_send_1page(&g->ctx, g->nodes[r], g->boot_base + kBootJoinOff + static_cast<uint32_t>(g->rank), &jm, sizeof(jm));
   }
   return 0;
 }
@@ -5229,7 +5237,7 @@ static int mesh0_barrier_impl(mesh_graph *g, uint32_t timeout_ms = 15000u) {
   for (int r = 0; r < g->world_size; r++) {
     if (r == g->rank) continue;
     if (!mesh0_node_is_alive(&g->ctx, g->my_node, g->nodes[r])) return -EHOSTDOWN;
-    int rc = mesh0_send_1page(&g->ctx, g->nodes[r], g->boot_base + 24u + static_cast<uint32_t>(g->rank), &bm, sizeof(bm));
+    int rc = mesh0_send_1page(&g->ctx, g->nodes[r], g->boot_base + kBootBarOff + static_cast<uint32_t>(g->rank), &bm, sizeof(bm));
     if (rc != 0) return rc;
   }
 
@@ -5241,7 +5249,7 @@ static int mesh0_barrier_impl(mesh_graph *g, uint32_t timeout_ms = 15000u) {
   while (n_got < g->world_size) {
     for (int r = 0; r < g->world_size; r++) {
       if (got[r]) continue;
-      const uint32_t idx = g->boot_base + 24u + static_cast<uint32_t>(r);
+      const uint32_t idx = g->boot_base + kBootBarOff + static_cast<uint32_t>(r);
       struct mesh_entry_info ei{};
       if (mesh_entry(&g->ctx, idx, &ei) == 0 && ei.data && ei.bytes >= sizeof(BootAckMsg)) {
         const BootAckMsg *am = static_cast<const BootAckMsg *>(ei.data);
@@ -5258,7 +5266,7 @@ static int mesh0_barrier_impl(mesh_graph *g, uint32_t timeout_ms = 15000u) {
       for (int r = 0; r < g->world_size; r++) {
         if (!got[r]) {
           if (!mesh0_node_is_alive(&g->ctx, g->my_node, g->nodes[r])) return -EHOSTDOWN;
-          mesh0_send_1page(&g->ctx, g->nodes[r], g->boot_base + 24u + static_cast<uint32_t>(g->rank), &bm, sizeof(bm));
+          mesh0_send_1page(&g->ctx, g->nodes[r], g->boot_base + kBootBarOff + static_cast<uint32_t>(g->rank), &bm, sizeof(bm));
         }
       }
       next_health = now + 250000000ull;
@@ -5297,7 +5305,7 @@ static int mesh0_allgather(mesh_graph *g, const void *sendbuf, void *recvbuf, si
     for (int r = 0; r < g->world_size; r++) {
       if (r == g->rank) continue;
       if (!mesh0_node_is_alive(&g->ctx, g->my_node, g->nodes[r])) return -EHOSTDOWN;
-      int rc = mesh0_send_1page(&g->ctx, g->nodes[r], g->boot_base + 8u + static_cast<uint32_t>(g->rank),
+      int rc = mesh0_send_1page(&g->ctx, g->nodes[r], g->boot_base + kBootDataOff + static_cast<uint32_t>(g->rank),
                                 &msg, static_cast<uint32_t>(offsetof(BootAgMsg, data) + nb));
       if (rc != 0) return rc;
     }
@@ -5311,7 +5319,7 @@ static int mesh0_allgather(mesh_graph *g, const void *sendbuf, void *recvbuf, si
       if (now_ns() >= deadline) return -ETIMEDOUT;
       for (int r = 0; r < g->world_size; r++) {
         if (!got_data[r]) {
-          const uint32_t didx = g->boot_base + 8u + static_cast<uint32_t>(r);
+          const uint32_t didx = g->boot_base + kBootDataOff + static_cast<uint32_t>(r);
           struct mesh_entry_info ei{};
           if (mesh_entry(&g->ctx, didx, &ei) == 0 && ei.data && ei.bytes >= offsetof(BootAgMsg, data)) {
             const BootAgMsg *dm = static_cast<const BootAgMsg *>(ei.data);
@@ -5322,12 +5330,12 @@ static int mesh0_allgather(mesh_graph *g, const void *sendbuf, void *recvbuf, si
               got_data[r] = true;
               n_data++;
               BootAckMsg ack{kBootAckMagic, seq, g->comm_hash, static_cast<uint32_t>(g->rank), ch};
-              mesh0_send_1page(&g->ctx, g->nodes[r], g->boot_base + 16u + static_cast<uint32_t>(g->rank), &ack, sizeof(ack));
+              mesh0_send_1page(&g->ctx, g->nodes[r], g->boot_base + kBootAckOff + static_cast<uint32_t>(g->rank), &ack, sizeof(ack));
             }
           }
         }
         if (!got_ack[r]) {
-          const uint32_t aidx = g->boot_base + 16u + static_cast<uint32_t>(r);
+          const uint32_t aidx = g->boot_base + kBootAckOff + static_cast<uint32_t>(r);
           struct mesh_entry_info ei{};
           if (mesh_entry(&g->ctx, aidx, &ei) == 0 && ei.data && ei.bytes >= sizeof(BootAckMsg)) {
             const BootAckMsg *am = static_cast<const BootAckMsg *>(ei.data);
@@ -6218,7 +6226,7 @@ static void encode_publish_only(mesh_graph *g, id<MTLComputeCommandEncoder> enc,
 }
 
 struct EpConfig {
-  uint32_t dim, topk, mode, ranks, me, combine, row_bytes, pages, land_base, reduced, offsets[5];
+  uint32_t dim, topk, mode, ranks, me, combine, row_bytes, pages, land_base, reduced, offsets[kMaxRanks + 1u];
 };
 
 static uint64_t ep_row_bytes(const mesh_graph_op &op) {
@@ -6756,7 +6764,7 @@ static bool try_encode_op_air_plan(mesh_graph *g, id<MTLComputeCommandEncoder> e
       const uint32_t dbs = c->active_db_slot;
       const uint64_t seq = c->active_db_seq;
       const uint32_t want_ep = (dbs == 0xffffffffu) ? static_cast<uint32_t>(seq & 0xffffu) : 0u;
-      const uint32_t pmask_flags = (c->peer_mask & 0xffu) | (skip_own ? 0x80000000u : 0u);
+      const uint32_t pmask_flags = (c->peer_mask & 0x7fffffffu) | (skip_own ? 0x80000000u : 0u);
       const uint32_t cfg[10] = {
           rows * dim, static_cast<uint32_t>(g->world_size), static_cast<uint32_t>(g->rank),
           ppf, lbase, dbs, static_cast<uint32_t>(seq), static_cast<uint32_t>(seq >> 32),
@@ -6803,7 +6811,7 @@ static bool try_encode_op_air_plan(mesh_graph *g, id<MTLComputeCommandEncoder> e
       const uint32_t dbs = has_net ? c->active_db_slot : 0xffffffffu;
       const uint64_t seq = has_net ? c->active_db_seq : 0u;
       const uint32_t want_ep = (has_net && dbs == 0xffffffffu) ? static_cast<uint32_t>(seq & 0xffffu) : 0u;
-      const uint32_t pmask_flags = has_net ? (c->peer_mask & 0xffu) : 0u;
+      const uint32_t pmask_flags = has_net ? (c->peer_mask & 0x7fffffffu) : 0u;
       const uint32_t cfg[10] = {
           has_net ? static_cast<uint32_t>(g->world_size) : 1u, static_cast<uint32_t>(g->rank),
           ppf, lbase, rows, dbs, static_cast<uint32_t>(seq), static_cast<uint32_t>(seq >> 32),
@@ -7121,14 +7129,13 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
         const uint32_t lbase = has_net ? (g_slot * c->land_per_gen) : 0u;
         const uint32_t dbs = has_net ? c->active_db_slot : 0u;
         const uint64_t seq = has_net ? c->active_db_seq : 0u;
-        const uint32_t pmask_flags = flags | ((has_net ? c->peer_mask : 0u) << 8u);
-        const uint32_t cfg[13] = {rows * dim, has_net ? static_cast<uint32_t>(g->world_size) : 1u, static_cast<uint32_t>(g->rank),
+        const uint32_t pmask = has_net ? c->peer_mask : 0u;
+        const uint32_t cfg[14] = {rows * dim, has_net ? static_cast<uint32_t>(g->world_size) : 1u, static_cast<uint32_t>(g->rank),
                                   dim, twice, 0u, wmode, ppf, lbase, dbs, static_cast<uint32_t>(seq),
-                                  static_cast<uint32_t>(seq >> 32), pmask_flags};
+                                  static_cast<uint32_t>(seq >> 32), flags, pmask};
         const float eps = op.f[0];
         if (is_packed) {
-          // For HAD8 + sconv: sum into bh (or scratch), then run mg_sconv_update if is_sconv
-          uint32_t hcfg[13];
+          uint32_t hcfg[14];
           memcpy(hcfg, cfg, sizeof(hcfg));
           if (is_sconv) hcfg[12] = 4u;
           [enc setComputePipelineState:get_pso(g, g->lib_core, "mg_sum_norm_had8_bf16")];
@@ -7330,7 +7337,7 @@ static void encode_one_op(mesh_graph *g, id<MTLComputeCommandEncoder> enc, const
         const uint32_t twice = (op.out[1] >= 0 && op.in[4] >= 0) ? 1u : 0u;
         const uint32_t scaled = (op.in[3] >= 0) ? 1u : 0u;
         const uint32_t flags = (op.in[1] >= 0 ? 1u : 0u) | (op.in[2] >= 0 ? 2u : 0u);
-        const uint32_t cfg[13] = {rows * dim, 1u, 0u, dim, twice, scaled, 0u, 1u, 0u, 0u, 0u, 0u, flags};
+        const uint32_t cfg[14] = {rows * dim, 1u, 0u, dim, twice, scaled, 0u, 1u, 0u, 0u, 0u, 0u, flags, 0u};
         const float eps = op.f[0];
         const bool w8 = (dim > 4096u);
         const char *kname = op.dtype == MG_DTYPE_F32
@@ -14412,8 +14419,13 @@ extern "C" {
 
 mesh_graph_t *mesh_graph_create(int world_size, int rank, const char *comm_id, int default_wire_mode) {
   @autoreleasepool {
+    const int ws = world_size < 1 ? 1 : world_size;
+    if (ws > static_cast<int>(kMaxRanks) || rank < 0 || rank >= ws) {
+      fprintf(stderr, "mesh-graph: invalid rank/world_size (%d/%d, max=%u)\n", rank, ws, kMaxRanks);
+      return nullptr;
+    }
     auto *g = new mesh_graph();
-    g->world_size = world_size < 1 ? 1 : world_size;
+    g->world_size = ws;
     g->rank = rank;
     g->default_wire = default_wire_mode;
 
@@ -14872,7 +14884,7 @@ int mesh_graph_validate_op(const struct mesh_graph_op *op) {
     if (op->dtype != MG_DTYPE_BF16 || op->in[0] < 0 || op->out[0] < 0 ||
         op->in[3] < 0 || op->in[4] < 0 || op->u[0] > INT32_MAX ||
         !op->u[1] || !op->u[2] || !op->u[3] || !gather_wire(op->u[4]) ||
-        op->u[5] > 1 || (op->u[6] != 2 && op->u[6] != 4) ||
+        op->u[5] > 1 || op->u[6] < 2u || op->u[6] > kMaxRanks ||
         ep_row_bytes(*op) > UINT32_MAX || op->u[2] > UINT32_MAX-63u) return -EINVAL;
     if (op->kind == MG_OP_EP_RDMA_DISPATCH &&
         (op->in[1] < 0 || op->in[2] < 0 || op->out[1] < 0 || op->out[2] < 0)) return -EINVAL;
@@ -14950,7 +14962,7 @@ int mesh_graph_add_op(mesh_graph_t *g, const struct mesh_graph_op *op) {
       if (b.kind != MG_BUF_WEIGHT || !b.host_ptr || b.nbytes != op->u[6]*sizeof(uint32_t)) return -EINVAL;
       counts = static_cast<const uint32_t *>(b.host_ptr);
     }
-    uint32_t offsets[5] = {};
+    uint32_t offsets[kMaxRanks + 1u] = {};
     uint64_t total = 0, largest = 0;
     for (uint32_t r = 0; r < op->u[6]; ++r) {
       const uint64_t n = counts ? counts[r] : rows/op->u[6] + (r < rows%op->u[6]);
@@ -15593,13 +15605,216 @@ int mesh_graph_compile(mesh_graph_t *g) {
         }
       }
       {
+        struct NominalFabricMap {
+          std::vector<uint32_t> nodes;
+          std::vector<uint32_t> links;
+          std::vector<uint64_t> bw_bps;
+          std::vector<uint32_t> tflags;
+          uint32_t n_links = 0u;
+          bool valid = false;
+
+          void load() {
+            uint32_t cap_n = 64u, cap_l = 512u;
+            for (int attempt = 0; attempt < 2; ++attempt) {
+              nodes.assign(cap_n, 0u);
+              links.assign(static_cast<size_t>(cap_l) * 2u, 0u);
+              bw_bps.assign(cap_l, 0ull);
+              tflags.assign(cap_l, 0u);
+              struct mesh_link_map lm{};
+              lm.nodes = cap_n;
+              lm.links = cap_l;
+              lm.link = reinterpret_cast<uint32_t (*)[2]>(links.data());
+              lm.bandwidth = bw_bps.data();
+              lm.transport_flags = tflags.data();
+              const int rc = mesh_map(nodes.data(), &lm);
+              if (rc >= 0) {
+                nodes.resize(lm.nodes);
+                n_links = lm.links;
+                links.resize(static_cast<size_t>(n_links) * 2u);
+                bw_bps.resize(n_links);
+                tflags.resize(n_links);
+                valid = (lm.nodes > 0u);
+                return;
+              }
+              if (rc == -ENOSPC && lm.nodes > 0u) {
+                cap_n = lm.nodes;
+                cap_l = std::max<uint32_t>(1u, lm.links);
+                continue;
+              }
+              break;
+            }
+            valid = false;
+          }
+
+          void apply_nominal_dma_caps(struct mesh_dma_caps &caps) const {
+            if (!valid || n_links == 0u) return;
+            float max_hop = 0.0f, max_post = 0.0f, max_db = 0.0f;
+            uint32_t min_wr = UINT32_MAX;
+            for (uint32_t l = 0u; l < n_links; ++l) {
+              const bool is_nhi = (tflags[l] & MESH_REACH_FLAG_DIRECT_NHI) != 0u;
+              const bool is_tb5 = (bw_bps[l] > 50000000000ull);
+              const float hop = is_tb5 ? (is_nhi ? 2.35f : 4.40f) : (is_nhi ? 2.60f : 4.92f);
+              const float post = is_nhi ? 0.015f : 0.190f;
+              const float db = is_nhi ? 2.0f : 8.0f;
+              const uint32_t wr = is_nhi ? 254u : 256u;
+              if (hop > max_hop) max_hop = hop;
+              if (post > max_post) max_post = post;
+              if (db > max_db) max_db = db;
+              if (wr < min_wr) min_wr = wr;
+            }
+            caps.hop_alpha_us = max_hop;
+            caps.doorbell_alpha_us = max_post;
+            caps.db_gather_alpha_us = max_db;
+            if (min_wr < UINT32_MAX) {
+              caps.lane_wr_depth = (caps.lane_wr_depth > 0u)
+                                       ? std::min<uint32_t>(caps.lane_wr_depth, min_wr)
+                                       : min_wr;
+            }
+          }
+
+          bool query_link_summary(uint32_t self_node, const uint32_t *dst_nodes, uint32_t n_dst,
+                                  uint32_t max_ports, struct mesh_link_summary *out) const {
+            if (!valid || !out) return false;
+            memset(out, 0, sizeof(*out));
+            if (!dst_nodes || n_dst == 0u) return true;
+            const uint32_t n_n = static_cast<uint32_t>(nodes.size());
+            auto find_idx = [&](uint32_t nid) -> uint32_t {
+              for (uint32_t i = 0u; i < n_n; ++i) if (nodes[i] == nid) return i;
+              return UINT32_MAX;
+            };
+            const uint32_t self_idx = find_idx(self_node);
+            if (self_idx == UINT32_MAX) return false;
+
+            uint32_t peers[kMaxRanks] = {};
+            uint32_t n_peers = 0u;
+            for (uint32_t i = 0u; i < n_dst && n_peers < kMaxRanks; ++i) {
+              const uint32_t dn = dst_nodes[i];
+              if (!dn || dn == self_node) continue;
+              bool dup = false;
+              for (uint32_t j = 0u; j < n_peers; ++j) if (peers[j] == dn) { dup = true; break; }
+              if (!dup) peers[n_peers++] = dn;
+            }
+            if (n_peers == 0u) return true;
+
+            std::vector<uint32_t> hop_dist(n_n, UINT32_MAX);
+            std::vector<uint32_t> bfs_q;
+            bfs_q.reserve(n_n);
+            hop_dist[self_idx] = 0u;
+            bfs_q.push_back(self_idx);
+            for (size_t qh = 0u; qh < bfs_q.size(); ++qh) {
+              const uint32_t u = bfs_q[qh];
+              for (uint32_t l = 0u; l < n_links; ++l) {
+                const uint32_t a = links[static_cast<size_t>(l) * 2u];
+                const uint32_t b = links[static_cast<size_t>(l) * 2u + 1u];
+                const uint32_t nb = (a == u) ? b : ((b == u) ? a : UINT32_MAX);
+                if (nb < n_n && hop_dist[nb] == UINT32_MAX) {
+                  hop_dist[nb] = hop_dist[u] + 1u;
+                  bfs_q.push_back(nb);
+                }
+              }
+            }
+
+            auto link_gbs = [&](uint32_t l) -> double {
+              return (bw_bps[l] > 0ull) ? (static_cast<double>(bw_bps[l]) * (0.948 / 8.0e9)) : 0.0;
+            };
+            std::vector<uint8_t> used_out_link(n_links, 0u);
+            uint32_t n_direct = 0u, n_relayed = 0u, max_hop = 0u;
+            double min_mh_bw = INFINITY, min_mp_bw = INFINITY;
+
+            for (uint32_t pi = 0u; pi < n_peers; ++pi) {
+              const uint32_t dn_idx = find_idx(peers[pi]);
+              uint32_t n_dir = 0u;
+              double dir_bw = 0.0, max_single_dir = 0.0;
+              if (dn_idx != UINT32_MAX) {
+                for (uint32_t l = 0u; l < n_links; ++l) {
+                  const uint32_t a = links[static_cast<size_t>(l) * 2u];
+                  const uint32_t b = links[static_cast<size_t>(l) * 2u + 1u];
+                  if ((a == self_idx && b == dn_idx) || (b == self_idx && a == dn_idx)) {
+                    const double gbs = link_gbs(l);
+                    n_dir++;
+                    dir_bw += gbs;
+                    if (gbs > max_single_dir) max_single_dir = gbs;
+                    used_out_link[l] = 1u;
+                  }
+                }
+              }
+              uint32_t peer_hops = 1u;
+              double peer_mh_bw = 0.0, peer_mp_bw = 0.0;
+              if (n_dir > 0u) {
+                n_direct++;
+                peer_hops = 1u;
+                peer_mh_bw = (n_dir >= 2u) ? max_single_dir : dir_bw;
+                peer_mp_bw = dir_bw;
+              } else {
+                n_relayed++;
+                peer_hops = (dn_idx < n_n && hop_dist[dn_idx] < UINT32_MAX && hop_dist[dn_idx] >= 2u)
+                                ? hop_dist[dn_idx] : 2u;
+                double best_relay = 0.0, sum_relay = 0.0;
+                if (dn_idx != UINT32_MAX) {
+                  for (uint32_t nb = 0u; nb < n_n; ++nb) {
+                    if (nb == self_idx || nb == dn_idx) continue;
+                    double bw_us = 0.0, bw_them = 0.0;
+                    for (uint32_t l = 0u; l < n_links; ++l) {
+                      const uint32_t a = links[static_cast<size_t>(l) * 2u];
+                      const uint32_t b = links[static_cast<size_t>(l) * 2u + 1u];
+                      if ((a == self_idx && b == nb) || (b == self_idx && a == nb)) bw_us += link_gbs(l);
+                      if ((a == nb && b == dn_idx) || (b == nb && a == dn_idx)) bw_them += link_gbs(l);
+                    }
+                    if (bw_us <= 0.0 || bw_them <= 0.0) continue;
+                    const double bn = std::min(bw_us, bw_them);
+                    if (bn > best_relay) best_relay = bn;
+                    sum_relay += bn;
+                    for (uint32_t l = 0u; l < n_links; ++l) {
+                      const uint32_t a = links[static_cast<size_t>(l) * 2u];
+                      const uint32_t b = links[static_cast<size_t>(l) * 2u + 1u];
+                      if ((a == self_idx && b == nb) || (b == self_idx && a == nb)) used_out_link[l] = 1u;
+                    }
+                  }
+                }
+                peer_mh_bw = best_relay;
+                peer_mp_bw = (sum_relay > 0.0) ? sum_relay : best_relay;
+              }
+              if (peer_hops > max_hop) max_hop = peer_hops;
+              if (peer_mh_bw > 0.0 && peer_mh_bw < min_mh_bw) min_mh_bw = peer_mh_bw;
+              if (peer_mp_bw > 0.0 && peer_mp_bw < min_mp_bw) min_mp_bw = peer_mp_bw;
+            }
+
+            uint32_t active_ports = 0u;
+            for (uint32_t l = 0u; l < n_links; ++l) active_ports += used_out_link[l];
+            if (max_ports > 0u && active_ports > max_ports) active_ports = max_ports;
+
+            out->n_peers = n_peers;
+            out->n_direct_peers = n_direct;
+            out->n_relayed_peers = n_relayed;
+            out->max_hop = max_hop ? max_hop : 1u;
+            out->min_hop_bw_gbs = std::isfinite(min_mh_bw) ? static_cast<float>(min_mh_bw) : 0.0f;
+            out->multipath_bw_gbs = std::isfinite(min_mp_bw) ? static_cast<float>(min_mp_bw) : out->min_hop_bw_gbs;
+            out->extra_mp_hops = 0u;
+            out->active_direct_ports = active_ports;
+            return true;
+          }
+        };
+
+        NominalFabricMap fabric_map;
+        fabric_map.load();
+        struct mesh_dma_caps solve_caps = dma_caps;
+        fabric_map.apply_nominal_dma_caps(solve_caps);
+
         std::unordered_set<uint32_t> pinned_set(g->static_pinned_pages.begin(), g->static_pinned_pages.end());
         const uint32_t me = static_cast<uint32_t>(g->rank);
         const uint32_t nr = static_cast<uint32_t>(g->world_size);
         const size_t n_cx = g->crossings.size();
+        const uint32_t gen_slots = solve_caps.gen_slots ? solve_caps.gen_slots : 1u;
+        const uint32_t bulk_stride = solve_caps.bulk_stride_pages ? solve_caps.bulk_stride_pages : 8u;
+        const uint32_t max_direct_strips = (solve_caps.direct_ring_slots > 1u)
+            ? ((solve_caps.direct_ring_slots - 1u) / gen_slots) : 0u;
+
         std::vector<struct mesh_crossing_spec> specs(n_cx);
-        std::vector<struct mesh_crossing_plan> pinned_plans(n_cx);
         std::vector<struct mesh_crossing_plan> solved_plans(n_cx);
+        std::vector<uint8_t> is_pinned(n_cx, 0u);
+        std::vector<size_t> auto_idx;
+        auto_idx.reserve(n_cx);
+
         for (size_t ci = 0; ci < n_cx; ++ci) {
           auto &c = g->crossings[ci];
           struct mesh_crossing_spec sp{};
@@ -15621,7 +15836,9 @@ int mesh_graph_compile(mesh_graph_t *g) {
               if (n_dst < kMaxRanks) dst_nodes[n_dst++] = g->nodes[r];
             }
           }
-          mesh_switch_query_link_summary(&g->ctx, dst_nodes, n_dst, &sp.link);
+          if (!fabric_map.query_link_summary(g->my_node, dst_nodes, n_dst, g->direct_num_ports, &sp.link)) {
+            mesh_switch_query_link_summary(&g->ctx, dst_nodes, n_dst, &sp.link);
+          }
           const bool zc_ok = (!c_needs_tx_slab[ci] && !c_zc_tx_conflict[ci] && c_zc_tx_page[ci] != MESH_PAGE_NONE && g->page_table_is_mesh0);
           const bool slab_ok = (c_needs_tx_slab[ci] && c.src_base_page != MESH_PAGE_NONE);
           sp.can_direct_ring = (g->gpu_ring_id >= 0 && (gather_wire(c.wire_mode) || c.is_argmax) && !c.ep_crossing &&
@@ -15634,7 +15851,8 @@ int mesh_graph_compile(mesh_graph_t *g) {
               if (tid >= MESH_TILE_PLAN_16x16_KS2 && tid <= MESH_TILE_PLAN_64x64_DB) {
                 const uint32_t tsz_op = kStreamLutKernels[tid].tile_m;
                 const uint32_t rgrid = (op.u[0] + tsz_op - 1u) / tsz_op;
-                if (rgrid >= 2u && (op.u[0] % tsz_op) == 0u && (c.pages_per_frame % rgrid) == 0u) {
+                if (rgrid >= 2u && (op.u[0] % tsz_op) == 0u && c.pages_per_frame > 0u &&
+                    c.last_page_bytes == MESH_PAGE_BYTES) {
                   sp.can_strip = 1u;
                   sp.grid_x = rgrid;
                   sp.compute_us = op_compute_us[oi];
@@ -15650,7 +15868,7 @@ int mesh_graph_compile(mesh_graph_t *g) {
                 const uint32_t rpt = (rgrid > 0u) ? (m_rows / rgrid) : 0u;
                 const bool exact_tile = (it_ap->second.gz <= 1u && rgrid >= 2u && m_rows > 0u &&
                                          (m_rows % rgrid) == 0u && rpt > 0u && (rpt & (rpt - 1u)) == 0u &&
-                                         (c.pages_per_frame % rgrid) == 0u);
+                                         c.pages_per_frame > 0u && c.last_page_bytes == MESH_PAGE_BYTES);
                 if (exact_tile) {
                   sp.can_strip = 1u;
                   sp.grid_x = rgrid;
@@ -15661,45 +15879,166 @@ int mesh_graph_compile(mesh_graph_t *g) {
             }
           }
           specs[ci] = sp;
-          uint32_t pin_mode = c.pinned_transport_mode;
-          if (pin_mode == MG_TRANSPORT_DIRECT_RING && sp.can_direct_ring == 0u) {
-            pin_mode = MG_TRANSPORT_DB_GATHER;
-          }
-          uint32_t pin_strips = c.pinned_strip_count;
-          if (pin_mode != MG_TRANSPORT_DIRECT_RING ||
-              (pin_strips > 1u &&
-               (sp.can_strip == 0u || sp.grid_x < pin_strips || (sp.grid_x % pin_strips) != 0u))) {
-            pin_strips = 1u;
-          }
-          pinned_plans[ci] = mesh_crossing_plan{
-              .transport_mode = pin_mode,
-              .strip_count = pin_strips,
-              .multipath = c.pinned_multipath,
-              .est_us = 0.0f,
-          };
-          if (pin_mode == MG_TRANSPORT_DIRECT_RING &&
-              mesh_caps_verify_crossing_plan(&dma_caps, &sp, &pinned_plans[ci],
-                                             std::max<uint32_t>(1u, pinned_plans[ci].strip_count) * dma_caps.gen_slots) != 0) {
-            pinned_plans[ci].transport_mode = MG_TRANSPORT_AUTO;
-            pinned_plans[ci].strip_count = 0u;
+          if (c.pinned_transport_mode != MG_TRANSPORT_AUTO) {
+            is_pinned[ci] = 1u;
+            struct mesh_crossing_plan p{};
+            p.transport_mode = c.pinned_transport_mode;
+            p.strip_count = (c.pinned_strip_count > 0u) ? c.pinned_strip_count : 1u;
+            p.multipath = c.pinned_multipath;
+            p.est_us = 0.0f;
+            if (p.transport_mode == MG_TRANSPORT_DB_GATHER) {
+              p.strip_count = 1u;
+            } else if (p.transport_mode == MG_TRANSPORT_DIRECT_RING) {
+              const bool exact_strip_ok = (p.strip_count <= 1u) ||
+                  (sp.can_strip != 0u && sp.grid_x >= p.strip_count && (sp.grid_x % p.strip_count) == 0u &&
+                   c.pages_per_frame > 0u && (c.pages_per_frame % p.strip_count) == 0u &&
+                   ((c.pages_per_frame / p.strip_count) % bulk_stride) == 0u);
+              if (sp.can_direct_ring == 0u) {
+                p.transport_mode = MG_TRANSPORT_DB_GATHER;
+                p.strip_count = 1u;
+                p.multipath = 0u;
+              } else if (!exact_strip_ok ||
+                         mesh_caps_verify_crossing_plan(&solve_caps, &sp, &p, p.strip_count) != 0) {
+                struct mesh_crossing_plan p1 = p;
+                p1.strip_count = 1u;
+                if (p.strip_count > 1u &&
+                    mesh_caps_verify_crossing_plan(&solve_caps, &sp, &p1, 1u) == 0) {
+                  p = p1;
+                } else {
+                  p.transport_mode = MG_TRANSPORT_DB_GATHER;
+                  p.strip_count = 1u;
+                  p.multipath = 0u;
+                }
+              }
+            }
+            solved_plans[ci] = p;
+          } else {
+            auto_idx.push_back(ci);
           }
         }
-        int solve_rc = mesh_caps_solve_graph_transport(
-            &dma_caps, specs.data(), pinned_plans.data(),
-            static_cast<uint32_t>(n_cx), solved_plans.data());
-        if (solve_rc != 0) {
-          for (size_t ci = 0; ci < n_cx; ++ci) {
-            pinned_plans[ci].transport_mode = MG_TRANSPORT_AUTO;
-            pinned_plans[ci].strip_count = 0u;
+
+        uint32_t pinned_direct_strips = 0u;
+        for (size_t ci = 0; ci < n_cx; ++ci) {
+          if (is_pinned[ci] && solved_plans[ci].transport_mode == MG_TRANSPORT_DIRECT_RING) {
+            pinned_direct_strips += std::max<uint32_t>(1u, solved_plans[ci].strip_count);
           }
-          solve_rc = mesh_caps_solve_graph_transport(
-              &dma_caps, specs.data(), pinned_plans.data(),
-              static_cast<uint32_t>(n_cx), solved_plans.data());
         }
-        if (solve_rc != 0) {
-          fprintf(stderr, "mesh-graph: crossing transport plan infeasible (rc=%d)\n", solve_rc);
-          return solve_rc;
+        if (pinned_direct_strips > max_direct_strips) {
+          for (size_t i = n_cx; i > 0u && pinned_direct_strips > max_direct_strips; --i) {
+            const size_t ci = i - 1u;
+            if (!is_pinned[ci] || solved_plans[ci].transport_mode != MG_TRANSPORT_DIRECT_RING) continue;
+            if (solved_plans[ci].strip_count > 1u) {
+              pinned_direct_strips -= (solved_plans[ci].strip_count - 1u);
+              solved_plans[ci].strip_count = 1u;
+            }
+          }
+          for (size_t i = n_cx; i > 0u && pinned_direct_strips > max_direct_strips; --i) {
+            const size_t ci = i - 1u;
+            if (!is_pinned[ci] || solved_plans[ci].transport_mode != MG_TRANSPORT_DIRECT_RING) continue;
+            pinned_direct_strips -= std::max<uint32_t>(1u, solved_plans[ci].strip_count);
+            solved_plans[ci].transport_mode = MG_TRANSPORT_DB_GATHER;
+            solved_plans[ci].strip_count = 1u;
+            solved_plans[ci].multipath = 0u;
+          }
         }
+
+        if (!auto_idx.empty()) {
+          const uint32_t n_auto = static_cast<uint32_t>(auto_idx.size());
+          std::vector<struct mesh_crossing_spec> auto_specs(n_auto);
+          std::vector<struct mesh_crossing_plan> auto_pinned(n_auto);
+          std::vector<struct mesh_crossing_plan> auto_out(n_auto);
+          for (uint32_t k = 0u; k < n_auto; ++k) {
+            auto_specs[k] = specs[auto_idx[k]];
+            auto_pinned[k] = mesh_crossing_plan{MG_TRANSPORT_AUTO, 0u, 0u, 0.0f};
+          }
+          struct mesh_dma_caps auto_caps = solve_caps;
+          const uint32_t rem_pushes = (max_direct_strips > pinned_direct_strips)
+              ? (max_direct_strips - pinned_direct_strips) : 0u;
+          auto_caps.direct_ring_slots = rem_pushes * gen_slots + 1u;
+          const int solve_rc = mesh_caps_solve_graph_transport(
+              &auto_caps, auto_specs.data(), auto_pinned.data(), n_auto, auto_out.data());
+          if (solve_rc != 0) {
+            fprintf(stderr, "mesh-graph: crossing transport plan infeasible (rc=%d)\n", solve_rc);
+            return solve_rc;
+          }
+          for (uint32_t k = 0u; k < n_auto; ++k) {
+            solved_plans[auto_idx[k]] = auto_out[k];
+          }
+        }
+
+        auto build_crossing_strips = [&](size_t ci, uint32_t target_strips) -> bool {
+          auto &c = g->crossings[ci];
+          const uint32_t ppf = c.pages_per_frame;
+          if (target_strips < 2u || ppf == 0u || (ppf % target_strips) != 0u) return false;
+          const uint32_t sp = ppf / target_strips;
+          const bool zc_ok = (!c_needs_tx_slab[ci] && !c_zc_tx_conflict[ci] && c_zc_tx_page[ci] != MESH_PAGE_NONE && g->page_table_is_mesh0);
+          for (uint32_t g_slot = 0; g_slot < kGenSlots; ++g_slot) {
+            const uint32_t src0 = zc_ok ? c_zc_tx_page[ci] : crossing_tx_src_page(c, g_slot);
+            const size_t frame_off = static_cast<size_t>(g_slot) * nr * ppf + static_cast<size_t>(me) * ppf;
+            for (uint32_t s = 0; s < target_strips; ++s) {
+              const uint32_t p_lo = s * sp;
+              const uint32_t p_hi = p_lo + sp;
+              std::vector<struct mesh_xfer> sxfers;
+              sxfers.reserve(static_cast<size_t>(sp) * (nr - 1u));
+              if (!c.route_edges.empty()) {
+                for (uint32_t p0 = p_lo; p0 < p_hi; p0 += 8u) {
+                  const uint32_t p1 = std::min<uint32_t>(p_hi, p0 + 8u);
+                  for (const auto &re : c.route_edges) {
+                    if (re.dst_rank >= nr || re.dst_rank == me) continue;
+                    const uint32_t rs = std::max<uint32_t>(p0, re.page_start);
+                    const uint32_t re_end = std::min<uint32_t>(p1, std::min<uint32_t>(ppf, re.page_start + re.page_count));
+                    if (rs >= re_end) continue;
+                    const uint32_t dst_node = g->nodes[re.dst_rank];
+                    const uint32_t *dland = c.land[re.dst_rank].data() + frame_off;
+                    for (uint32_t p = rs; p < re_end; ++p) {
+                      sxfers.push_back(mesh_xfer{
+                          .src_page = src0 + (c.tx_frames > 1 ? re.dst_rank * ppf : 0u) + p,
+                          .bytes = (p + 1u == ppf) ? c.last_page_bytes : MESH_PAGE_BYTES,
+                          .dst_node = dst_node,
+                          .dst_index = dland[p],
+                      });
+                    }
+                  }
+                }
+              } else {
+                for (uint32_t p0 = p_lo; p0 < p_hi; p0 += 8u) {
+                  const uint32_t p1 = std::min<uint32_t>(p_hi, p0 + 8u);
+                  for (uint32_t r = 0; r < nr; ++r) {
+                    if (r == me) continue;
+                    if (c.peer_mask != 0u && ((c.peer_mask >> r) & 1u) == 0u) continue;
+                    const uint32_t dst_node = g->nodes[r];
+                    const uint32_t *dland = c.land[r].data() + frame_off;
+                    for (uint32_t p = p0; p < p1; ++p) {
+                      sxfers.push_back(mesh_xfer{
+                          .src_page = src0 + (c.tx_frames > 1 ? r * ppf : 0u) + p,
+                          .bytes = (p + 1u == ppf) ? c.last_page_bytes : MESH_PAGE_BYTES,
+                          .dst_node = dst_node,
+                          .dst_index = dland[p],
+                      });
+                    }
+                  }
+                }
+              }
+              if (sxfers.empty()) return false;
+              const uint32_t smax_d = static_cast<uint32_t>((sxfers.size() + 239u) / 240u) * 2u + 64u;
+              std::vector<uint32_t> sdpages(smax_d, MESH_PAGE_NONE);
+              uint32_t snd = 0;
+              uint32_t spheads[8];
+              for (uint32_t p = 0; p < 8u; ++p) spheads[p] = MESH_PAGE_NONE;
+              uint32_t sthead = MESH_PAGE_NONE;
+              if (mesh_static_direct_build_ex(&g->ctx, sxfers.data(), static_cast<uint32_t>(sxfers.size()),
+                                              static_cast<int>(c.solved_multipath), spheads, g->direct_num_ports,
+                                              &sthead, sdpages.data(), smax_d, &snd) != 0 || snd == 0u) {
+                return false;
+              }
+              for (uint32_t k = 0; k < snd; ++k) g->static_desc_pages.push_back(sdpages[k]);
+              for (uint32_t p = 0; p < 8u; ++p) c.strip_port_heads[g_slot][s][p] = spheads[p];
+              c.strip_tail_head[g_slot][s] = sthead;
+            }
+          }
+          return true;
+        };
+
         for (size_t ci = 0; ci < n_cx; ++ci) {
           auto &c = g->crossings[ci];
           const struct mesh_crossing_plan &plan = solved_plans[ci];
@@ -15776,101 +16115,91 @@ int mesh_graph_compile(mesh_graph_t *g) {
             for (uint32_t p = 0; p < 8u; ++p) c.direct_port_heads[g_slot][p] = pheads[p];
             c.direct_tail_head[g_slot] = thead;
             c.static_src_page[g_slot] = src0;
-            if (desired_strips >= 2u) {
-              const uint32_t sp = ppf / desired_strips;
-              bool strips_ok = true;
-              for (uint32_t s = 0; s < desired_strips; ++s) {
-                const uint32_t p_lo = s * sp;
-                const uint32_t p_hi = p_lo + sp;
-                std::vector<struct mesh_xfer> sxfers;
-                sxfers.reserve(static_cast<size_t>(sp) * (nr - 1u));
-                if (!c.route_edges.empty()) {
-                  for (uint32_t p0 = p_lo; p0 < p_hi; p0 += 8u) {
-                    const uint32_t p1 = std::min<uint32_t>(p_hi, p0 + 8u);
-                    for (const auto &re : c.route_edges) {
-                      if (re.dst_rank >= nr || re.dst_rank == me) continue;
-                      const uint32_t rs = std::max<uint32_t>(p0, re.page_start);
-                      const uint32_t re_end = std::min<uint32_t>(p1, std::min<uint32_t>(ppf, re.page_start + re.page_count));
-                      if (rs >= re_end) continue;
-                      const uint32_t dst_node = g->nodes[re.dst_rank];
-                      const uint32_t *dland = c.land[re.dst_rank].data() + frame_off;
-                      for (uint32_t p = rs; p < re_end; ++p) {
-                        sxfers.push_back(mesh_xfer{
-                            .src_page = src0 + (c.tx_frames > 1 ? re.dst_rank * ppf : 0u) + p,
-                            .bytes = (p + 1u == ppf) ? c.last_page_bytes : MESH_PAGE_BYTES,
-                            .dst_node = dst_node,
-                            .dst_index = dland[p],
-                        });
-                      }
-                    }
-                  }
-                } else {
-                  for (uint32_t p0 = p_lo; p0 < p_hi; p0 += 8u) {
-                    const uint32_t p1 = std::min<uint32_t>(p_hi, p0 + 8u);
-                    for (uint32_t r = 0; r < nr; ++r) {
-                      if (r == me) continue;
-                      if (c.peer_mask != 0u && ((c.peer_mask >> r) & 1u) == 0u) continue;
-                      const uint32_t dst_node = g->nodes[r];
-                      const uint32_t *dland = c.land[r].data() + frame_off;
-                      for (uint32_t p = p0; p < p1; ++p) {
-                        sxfers.push_back(mesh_xfer{
-                            .src_page = src0 + (c.tx_frames > 1 ? r * ppf : 0u) + p,
-                            .bytes = (p + 1u == ppf) ? c.last_page_bytes : MESH_PAGE_BYTES,
-                            .dst_node = dst_node,
-                            .dst_index = dland[p],
-                        });
-                      }
-                    }
-                  }
-                }
-                const uint32_t smax_d = static_cast<uint32_t>((sxfers.size() + 239u) / 240u) * 2u + 64u;
-                std::vector<uint32_t> sdpages(smax_d, MESH_PAGE_NONE);
-                uint32_t snd = 0;
-                uint32_t spheads[8];
-                for (uint32_t p = 0; p < 8u; ++p) spheads[p] = MESH_PAGE_NONE;
-                uint32_t sthead = MESH_PAGE_NONE;
-                if (mesh_static_direct_build_ex(&g->ctx, sxfers.data(), static_cast<uint32_t>(sxfers.size()),
-                                                static_cast<int>(plan.multipath), spheads, g->direct_num_ports,
-                                                &sthead, sdpages.data(), smax_d, &snd) != 0 || snd == 0u) {
-                  strips_ok = false;
-                  break;
-                }
-                for (uint32_t k = 0; k < snd; ++k) g->static_desc_pages.push_back(sdpages[k]);
-                for (uint32_t p = 0; p < 8u; ++p) c.strip_port_heads[g_slot][s][p] = spheads[p];
-                c.strip_tail_head[g_slot][s] = sthead;
-              }
-              if (strips_ok) {
-                c.strip_count = desired_strips;
-                c.strip_pages = sp;
-              } else {
-                c.strip_count = 0u;
-              }
-            }
           }
           c.direct_gpu_ring = all_ok;
-        }
-        // Consensus across all ranks on DIRECT_RING vs DB_GATHER so epochs never diverge on heterogeneous clusters.
-        const size_t n_words = (n_cx + 31u) / 32u;
-        if (n_words > 0u) {
-          std::vector<uint32_t> my_dr(n_words, 0u);
-          for (size_t ci = 0; ci < n_cx; ++ci) {
-            if (g->crossings[ci].direct_gpu_ring) my_dr[ci >> 5] |= (1u << (ci & 31u));
+          if (all_ok && desired_strips >= 2u && build_crossing_strips(ci, desired_strips)) {
+            c.strip_count = desired_strips;
+            c.strip_pages = ppf / desired_strips;
           }
-          std::vector<uint32_t> all_dr(static_cast<size_t>(g->world_size) * n_words, 0u);
-          if (mesh0_allgather(g, my_dr.data(), all_dr.data(), n_words * sizeof(uint32_t)) == 0) {
+        }
+
+        if (n_cx > 0u) {
+          std::vector<uint32_t> my_cons(n_cx * 2u, 0u);
+          for (size_t ci = 0; ci < n_cx; ++ci) {
+            const auto &c = g->crossings[ci];
+            my_cons[ci * 2u] = c.direct_gpu_ring ? ((c.strip_count > 1u) ? c.strip_count : 1u) : 0u;
+            my_cons[ci * 2u + 1u] = specs[ci].grid_x;
+          }
+          std::vector<uint32_t> all_cons(static_cast<size_t>(g->world_size) * n_cx * 2u, 0u);
+          if (mesh0_allgather(g, my_cons.data(), all_cons.data(), my_cons.size() * sizeof(uint32_t)) == 0) {
+            std::vector<uint32_t> agreed_strip(n_cx, 0u);
+            bool need_rebuild_check = false;
             for (size_t ci = 0; ci < n_cx; ++ci) {
-              const uint32_t bit = (1u << (ci & 31u));
-              bool consensus = true;
+              uint32_t min_s = my_cons[ci * 2u];
+              bool all_eq = true;
               for (int r = 0; r < g->world_size; ++r) {
-                if ((all_dr[static_cast<size_t>(r) * n_words + (ci >> 5)] & bit) == 0u) {
-                  consensus = false;
-                  break;
+                const uint32_t rs = all_cons[(static_cast<size_t>(r) * n_cx + ci) * 2u];
+                if (rs != min_s) all_eq = false;
+                if (rs < min_s) min_s = rs;
+              }
+              auto &c = g->crossings[ci];
+              if (min_s == 0u) {
+                c.direct_gpu_ring = false;
+                c.strip_count = 0u;
+                c.strip_pages = 0u;
+                c.solved_transport_mode = MG_TRANSPORT_DB_GATHER;
+              } else if (min_s == 1u) {
+                c.strip_count = 0u;
+                c.strip_pages = 0u;
+              } else if (!all_eq) {
+                uint32_t target_s = 1u;
+                const uint32_t ppf = c.pages_per_frame;
+                for (uint32_t s = min_s; s >= 2u; --s) {
+                  if (ppf == 0u || (ppf % s) != 0u || ((ppf / s) % bulk_stride) != 0u) continue;
+                  bool div_all = true;
+                  for (int r = 0; r < g->world_size; ++r) {
+                    const uint32_t gx = all_cons[(static_cast<size_t>(r) * n_cx + ci) * 2u + 1u];
+                    if (gx < s || (gx % s) != 0u) { div_all = false; break; }
+                  }
+                  if (div_all) { target_s = s; break; }
+                }
+                if (target_s <= 1u) {
+                  c.strip_count = 0u;
+                  c.strip_pages = 0u;
+                } else {
+                  agreed_strip[ci] = target_s;
+                  need_rebuild_check = true;
+                  if (c.strip_count != target_s) {
+                    if (build_crossing_strips(ci, target_s)) {
+                      c.strip_count = target_s;
+                      c.strip_pages = ppf / target_s;
+                    } else {
+                      c.strip_count = 0u;
+                      c.strip_pages = 0u;
+                    }
+                  }
                 }
               }
-              if (!consensus && g->crossings[ci].direct_gpu_ring) {
-                g->crossings[ci].direct_gpu_ring = false;
-                g->crossings[ci].strip_count = 0u;
-                g->crossings[ci].strip_pages = 0u;
+            }
+            if (need_rebuild_check) {
+              std::vector<uint32_t> my_s(n_cx, 0u);
+              for (size_t ci = 0; ci < n_cx; ++ci) my_s[ci] = g->crossings[ci].strip_count;
+              std::vector<uint32_t> all_s(static_cast<size_t>(g->world_size) * n_cx, 0u);
+              if (mesh0_allgather(g, my_s.data(), all_s.data(), n_cx * sizeof(uint32_t)) == 0) {
+                for (size_t ci = 0; ci < n_cx; ++ci) {
+                  if (agreed_strip[ci] < 2u) continue;
+                  bool ok_all = true;
+                  for (int r = 0; r < g->world_size; ++r) {
+                    if (all_s[static_cast<size_t>(r) * n_cx + ci] != agreed_strip[ci]) {
+                      ok_all = false;
+                      break;
+                    }
+                  }
+                  if (!ok_all) {
+                    g->crossings[ci].strip_count = 0u;
+                    g->crossings[ci].strip_pages = 0u;
+                  }
+                }
               }
             }
           }
@@ -16599,9 +16928,9 @@ struct mesh_ep {
   uint64_t tx_seq = 0;
   uint32_t rx_cursor = 0;
 
-  /* Local RX landing indices we own and hand out to peer slot s (0..7) on BIND_REQ. */
-  std::vector<uint32_t> rx_land[kMaxRanks];
-  uint64_t rx_last_seq[kMaxRanks] = {};
+  static constexpr uint32_t kEpMaxSlots = 8u;
+  std::vector<uint32_t> rx_land[kEpMaxSlots];
+  uint64_t rx_last_seq[kEpMaxSlots] = {};
 
   /* Remote RX landing indices learned from dst_node (cached per dst_node for zero-handshake BULK8 sends!). */
   std::unordered_map<uint32_t, std::vector<uint32_t>> peer_land;
@@ -16625,9 +16954,9 @@ static inline uint32_t ep_dst_ack_slot(const mesh_ep *ep, uint32_t my_slot) {
 static inline uint32_t ep_announce_slot(const mesh_ep *ep) { return ep->svc_base + 31u; }
 
 static uint32_t ep_auto_slot(const struct mesh_ctx *ctx, uint32_t node_id, uint32_t hint) {
-  if (hint < kMaxRanks) return hint;
-  struct mesh_reach reach[8] = {};
-  const uint32_t nr = mesh_nodes_reached(ctx->M, reach, 8);
+  if (hint < mesh_ep::kEpMaxSlots) return hint;
+  struct mesh_reach reach[kMaxRanks] = {};
+  const uint32_t nr = mesh_nodes_reached(ctx->M, reach, kMaxRanks);
   std::vector<uint32_t> ns;
   ns.push_back(node_id);
   for (uint32_t i = 0; i < nr; i++) ns.push_back(reach[i].node);
@@ -16721,8 +17050,8 @@ static void ep_broadcast_announce(mesh_ep *ep, uint32_t kind) {
   ann.src_slot = ep->my_slot;
   const uint32_t aslot = ep_announce_slot(ep);
   mesh0_send_1page(&ep->ctx, ep->my_node, aslot, &ann, offsetof(EpCtrlHdr, indices));
-  struct mesh_reach reach[8] = {};
-  const uint32_t nr = mesh_nodes_reached(ep->ctx.M, reach, 8);
+  struct mesh_reach reach[kMaxRanks] = {};
+  const uint32_t nr = mesh_nodes_reached(ep->ctx.M, reach, kMaxRanks);
   for (uint32_t i = 0; i < nr; i++) {
     mesh0_send_1page(&ep->ctx, reach[i].node, aslot, &ann, offsetof(EpCtrlHdr, indices));
   }
@@ -16754,12 +17083,11 @@ mesh_ep_t *mesh_ep_open(const char *service_name, const struct mesh_ep_cfg *cfg)
   }
   ep->tx_base_page = mesh0_page_index(&ep->ctx, ep->tx_base);
 
-  uint32_t clear_idx[16];
+  uint32_t clear_idx[2u * mesh_ep::kEpMaxSlots];
   uint32_t n_clear = 0;
-  for (uint32_t s = 0; s < kMaxRanks; s++) {
+  for (uint32_t s = 0; s < mesh_ep::kEpMaxSlots; s++) {
     clear_idx[n_clear++] = ep_rx_ctrl_slot(ep, s);
     const uint32_t a = ep_rx_ack_slot(ep, s);
-    /* Preserve slot 31 (kEpAnnounce) when opening a client so already-announced servers stay visible! */
     if (ep->is_server || a != ep_announce_slot(ep)) clear_idx[n_clear++] = a;
   }
   mesh_clear_indices(&ep->ctx, clear_idx, n_clear);
@@ -16774,7 +17102,7 @@ void mesh_ep_close(mesh_ep_t *ep) {
     if (ep->tx_base_page != MESH_PAGE_NONE) {
       for (uint32_t p = 0; p < ep->max_pages; p++) mesh_release(&ep->ctx, ep->tx_base_page + p);
     }
-    for (uint32_t s = 0; s < kMaxRanks; s++) {
+    for (uint32_t s = 0; s < mesh_ep::kEpMaxSlots; s++) {
       if (!ep->rx_land[s].empty()) {
         mesh_clear_indices(&ep->ctx, ep->rx_land[s].data(), static_cast<uint32_t>(ep->rx_land[s].size()));
         mesh_free_indices(&ep->ctx, ep->rx_land[s].data(), static_cast<uint32_t>(ep->rx_land[s].size()));
@@ -16794,8 +17122,8 @@ int mesh_ep_local_node(mesh_ep_t *ep, uint32_t *out_node) {
 
 int mesh_ep_discover(mesh_ep_t *ep, uint32_t *out_nodes, uint32_t cap, uint32_t *out_count) {
   if (!ep || !out_nodes || !out_count) return -EINVAL;
-  struct mesh_reach reach[8] = {};
-  const uint32_t nr = mesh_nodes_reached(ep->ctx.M, reach, 8);
+  struct mesh_reach reach[kMaxRanks] = {};
+  const uint32_t nr = mesh_nodes_reached(ep->ctx.M, reach, kMaxRanks);
   std::vector<uint32_t> ns;
   ns.push_back(ep->my_node);
   for (uint32_t i = 0; i < nr; i++) ns.push_back(reach[i].node);
@@ -17006,7 +17334,7 @@ int mesh_ep_recv(mesh_ep_t *ep, struct mesh_ep_msg *out_msg,
       ep_broadcast_announce(ep, kEpAnnounce);
       next_ann = now_ns() + 500000000ull;
     }
-    for (uint32_t k = 0; k < kMaxRanks; k++) {
+    for (uint32_t k = 0; k < mesh_ep::kEpMaxSlots; k++) {
       const uint32_t s = (ep->rx_cursor + k) & 7u;
       const uint32_t cidx = ep_rx_ctrl_slot(ep, s);
       struct mesh_entry_info ei{};

@@ -13,6 +13,8 @@ extern "C" {
 /* This node's bridge's node and the nodes it reaches, each with the bandwidth of its own cables toward it in bits a
    second (0: reached through relays alone); their count (at most `capacity` written; 0: the node alone), or -errno
    where the bridge is unreachable. */
+#define MESH_REACH_FLAG_PRESENT    (1u << 0)
+#define MESH_REACH_FLAG_DIRECT_NHI (1u << 1)
 struct mesh_reach { uint32_t node,padding; uint64_t bandwidth; };
 int mesh_reached(struct mesh_reach *out,uint32_t capacity,uint32_t *node);
 /* The bridge's region: its arena's bytes and the arena bytes no lease of the bridge has; 0, or -errno where the
@@ -32,7 +34,7 @@ int mesh_busy(uint64_t *busy,uint64_t *idle_since);
    record reports of the cable; 0 where neither reports one).  Several links listed between one pair are parallel
    cables.  `link` and `bandwidth` are the caller's storage. */
 enum { MESH_LINKS_MESH, MESH_LINKS_RING, MESH_LINKS_TREE, MESH_LINKS_GRAPH };
-struct mesh_link_map { uint32_t kind,nodes,links; uint32_t (*link)[2]; uint64_t *bandwidth; };
+struct mesh_link_map { uint32_t kind,nodes,links; uint32_t (*link)[2]; uint64_t *bandwidth; uint32_t *transport_flags; };
 /* 0 where a map is one, else EINVAL: every link's nodes among its nodes, and none a loop; a ring one cycle through
    every node with one link into each; a tree nodes-1 links, one into each node but the root, every node reaching the
    root.  A graph need not join its nodes. */
