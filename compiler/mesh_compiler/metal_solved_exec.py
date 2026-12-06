@@ -1483,9 +1483,11 @@ class CompiledMetalSolvedGraph:
 
             sig = "|".join(f"{op.op_id}:{op.op_kind}:{op.in_edges}:{op.out_edges}" for op in self.solved_tile_graph.ops)
             gpu_cores = max(8, int(getattr(self.node_arch, "gpu_cores", 32) or 32))
+            n_crossings = sum(1 for op in self.solved_tile_graph.ops if op.op_kind in _TRANSFER_OP_KINDS)
             self._direct_ring = Mesh0DirectRingSession(
                 self.device, rank=self.rank, world_size=self.world_size,
-                comm_id=self._comm_id, graph_sig=sig, gpu_cores=gpu_cores, gen_slots=self._gen_slots,
+                comm_id=self._comm_id, graph_sig=sig, gpu_cores=gpu_cores,
+                gen_slots=self._gen_slots, total_crossings=max(1, n_crossings),
             )
         return self._direct_ring
 

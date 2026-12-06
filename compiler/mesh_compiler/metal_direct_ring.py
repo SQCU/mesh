@@ -209,6 +209,7 @@ class Mesh0DirectRingSession:
         graph_sig: str = "",
         gpu_cores: int = 32,
         gen_slots: int = _K_GEN_SLOTS,
+        total_crossings: int = 1,
         timeout_ms: int = 30000,
     ) -> None:
         if device._mesh0 is None or not device._mesh0._attached:
@@ -220,6 +221,7 @@ class Mesh0DirectRingSession:
         self.rank = int(rank)
         self.world_size = int(world_size)
         self.gen_slots = max(2, int(gen_slots))
+        self.total_crossings = max(1, int(total_crossings))
         self.timeout_ms = int(timeout_ms)
         self._closed = False
         self._coord: int = 0
@@ -319,7 +321,7 @@ class Mesh0DirectRingSession:
         n_peers = max(1, len(self.peer_ranks))
         bulk = self.caps.bulk_stride_pages
         max_s = min(self.caps.max_row_strips, gx)
-        ring_cap = max(1, self.caps.direct_ring_slots // (2 * self.gen_slots * max(1, n_peers)))
+        ring_cap = max(1, (self.caps.direct_ring_slots - 1) // (2 * self.gen_slots * self.total_crossings * max(1, n_peers)))
         valid: list[int] = []
         for s in range(1, max_s + 1):
             if s > ring_cap:
