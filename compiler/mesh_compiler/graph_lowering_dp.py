@@ -1142,7 +1142,7 @@ def compile_to_solved_tile_graph(
     pinned_edge_states: Mapping[str, EdgeReprState] | None = None, extensive_digest: str | None = None,
     timing_duals_summary: Mapping[str, Mapping[str, Any]] | None = None, cluster: ClusterGraph | None = None,
     dma_caps: DmaDriverCaps | None = None, fabric: Any = None, transport_profile: TransportProfile | None = None,
-    error_budget: ErrorBudget | None = None,
+    error_budget: ErrorBudget | None = None, weight_codecs: Mapping[str, CodecExpr] | None = None,
 ) -> SolvedTileGraph:
     """Compile a ``MeshIRGraph`` or sealed ``CodedIR`` into a seam-closed ``SolvedTileGraph``."""
     if not isinstance(ir_graph, MeshIRGraph):
@@ -1237,12 +1237,30 @@ def compile_to_solved_tile_graph(
             ov = mg.values.get(onm)
             estate[onm], eprod[onm], eprod_us[onm], eis_w[onm] = (_infer_external_value_state(ov) if (sp.op_kind in _INDEX_MAP_OPS and ov is not None) else eo), sp.node_id, est_idx[u], False
         tp_obj = _build_tile_program_for_node(sp, ch.input_state, eo, epilogue_ops=ep_ops)
+        matched_wc: CodecExpr | None = None
+        if weight_codecs and sp.op_kind in _LINEAR_C0_OPS:
+            for we in rewired_in[1:]:
+                if eis_w.get(we, False):
+                    wc_cand = weight_codecs.get(we)
+                    if wc_cand is None:
+                        for pfx in ("p_", "b_", "c_", "l__self___"):
+                            if we.startswith(pfx) and we[len(pfx):] in weight_codecs:
+                                wc_cand = weight_codecs[we[len(pfx):]]
+                                break
+                    if wc_cand is not None:
+                        matched_wc = wc_cand
+                        estate[we] = EdgeReprState(basis=estate[we].basis, gauge=estate[we].gauge, codec=wc_cand)
+                        break
+        if matched_wc is not None:
+            tp_obj = dc_replace(tp_obj, weight_codec=matched_wc)
         if ep_ops and not dict(tp_obj.metadata).get("epilogue_op_kinds"):
             tp_obj = dc_replace(tp_obj, metadata=tuple((k, v) for k, v in tp_obj.metadata if k != "epilogue_op_kinds") + (("epilogue_op_kinds", ep_ops),))
         op_plan, op_isa = ch.plan, ch.isa
-        if op_plan is None or op_plan.lowering_isa is not op_isa or eo != ch.output_state or bool(ep_ops) or tp_obj.selected_plan is None:
+        if matched_wc is not None or op_plan is None or op_plan.lowering_isa is not op_isa or eo != ch.output_state or bool(ep_ops) or tp_obj.selected_plan is None:
             tp_obj, op_plan = _solve_program_and_plan(tp_obj, node); op_isa = op_plan.lowering_isa
         op_attrs_d = dict(nd.attrs)
+        if matched_wc is not None:
+            op_attrs_d["codec_expr"] = matched_wc
         if sp.op_kind in _LINEAR_C0_OPS:
             w_row = int(sp.layer_idx) & 63
             op_attrs_d.setdefault("walsh_row", w_row)
@@ -1330,7 +1348,7 @@ def compile_coded_ir_to_solved_tile_graph(
     state_pairs: Sequence[tuple[str, str]] = (), persistent_ports: Sequence[PersistentStatePort] = (),
     timing_duals: Mapping[str, EdgeTimingDual] | None = None, cluster: ClusterGraph | None = None,
     dma_caps: DmaDriverCaps | None = None, fabric: Any = None, transport_profile: TransportProfile | None = None,
-    error_budget: ErrorBudget | None = None,
+    error_budget: ErrorBudget | None = None, weight_codecs: Mapping[str, CodecExpr] | None = None,
 ) -> SolvedTileGraph:
     """Strictly sealed ``CodedIR -> SolvedTileGraph`` lowering boundary."""
     cir = require_coded_ir(coded_ir)

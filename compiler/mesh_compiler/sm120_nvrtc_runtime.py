@@ -50,7 +50,7 @@ SM120_FULL_WARP_XOR_MASKS_DESC: tuple[int, ...] = tuple(reversed(SM120_FULL_WARP
 _CUDA_CODEC_SPEC_DTYPES: dict[str, tuple[str, int]] = {
     "u8": ("uint8_t", 1), "i8": ("int8_t", 1), "u16": ("uint16_t", 2), "i16": ("int16_t", 2),
     "bf16": ("uint16_t", 2), "u32": ("uint32_t", 4), "i32": ("int32_t", 4),
-    "u32_scalar": ("uint32_t", 4), "f16": ("__half", 2), "f32": ("float", 4),
+    "u32_scalar": ("uint32_t", 4), "f16": ("uint16_t", 2), "f32": ("float", 4),
 }
 _CODEC_UNOFFSET_ROLES = frozenset({"global_scale", "lut", "codebook", "rans_lut"})
 _CODEC_LUT_PRELOAD_ROLES = frozenset({"lut", "codebook"})
@@ -161,7 +161,7 @@ def cuda_codec_spec_type(spec: BufferSpec) -> tuple[str, int]:
 
 
 def cuda_codec_params_and_call_args(
-    micro: CodecMicroProgram, arg_prefix: str, blk_idx_expr: str, k_blk_expr: str, *, ptr_overrides: Mapping[str, str] | None = None,
+    micro: CodecMicroProgram, arg_prefix: str, blk_idx_expr: str, k_blk_expr: str, *, row_idx_expr: str = "0", ptr_overrides: Mapping[str, str] | None = None,
 ) -> tuple[list[tuple[str, str, str]], list[str]]:
     params: list[tuple[str, str, str]] = []
     call_args: list[str] = []
@@ -178,7 +178,9 @@ def cuda_codec_params_and_call_args(
             call_args.append(overrides[spec.name])
             continue
         epb = max(1, spec.block_bytes // eb)
-        if spec.role in _CODEC_UNOFFSET_ROLES:
+        if spec.role == "row_scale":
+            call_args.append(f"{pname} + ({row_idx_expr})")
+        elif spec.role in _CODEC_UNOFFSET_ROLES:
             call_args.append(pname)
         else:
             idx_expr = k_blk_expr if spec.role == "diag" else blk_idx_expr

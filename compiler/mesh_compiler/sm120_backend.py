@@ -412,6 +412,7 @@ class CompiledSM120MeshGraph:
         input_names: Sequence[str] | None = None,
         output_names: Sequence[str] | None = None,
         param_tensors: Mapping[str, torch.Tensor] | None = None,
+        packed_weights: Any = None,
         world_size: int = 1,
         rank: int = 0,
         wire_codec: str = "had6_pk",
@@ -428,7 +429,13 @@ class CompiledSM120MeshGraph:
         self.world_size = int(world_size)
         self.rank = int(rank)
         self.wire_codec_name = str(wire_codec)
-        self.param_tensors: dict[str, torch.Tensor] = dict(param_tensors or {})
+        self.packed_weights = packed_weights
+        merged_params: dict[str, torch.Tensor] = {}
+        if packed_weights is not None and hasattr(packed_weights, "packed_tensors"):
+            merged_params.update(packed_weights.packed_tensors)
+        if param_tensors:
+            merged_params.update(param_tensors)
+        self.param_tensors: dict[str, torch.Tensor] = merged_params
         self.shared_page_table_buf = shared_page_table_buf
         self.peer_ipc_handles = peer_ipc_handles
         self.peer_device_ids: tuple[int, ...] = tuple(int(d) for d in peer_device_ids) if peer_device_ids is not None else ()
@@ -484,6 +491,7 @@ class CompiledSM120MeshGraph:
         *,
         node: NodeArch | None = None,
         param_tensors: Mapping[str, torch.Tensor] | None = None,
+        packed_weights: Any = None,
         use_cuda_graph: bool = True,
         page_table_plan: Any = None,
         shared_page_table_buf: torch.Tensor | None = None,
@@ -496,11 +504,22 @@ class CompiledSM120MeshGraph:
     ) -> CompiledSM120MeshGraph:
         """Build a branchless SM120 CUDA Graph executor directly from a ``SolvedTileGraph``."""
         return cls(
-            solved, node=node, param_tensors=param_tensors, use_cuda_graph=use_cuda_graph,
+            solved, node=node, param_tensors=param_tensors, packed_weights=packed_weights, use_cuda_graph=use_cuda_graph,
             page_table_plan=page_table_plan, shared_page_table_buf=shared_page_table_buf,
             world_size=world_size, rank=rank, wire_codec=wire_codec,
             peer_ipc_handles=peer_ipc_handles, peer_device_ids=peer_device_ids, peer_ptrs=peer_ptrs,
         )
+
+    @classmethod
+    def from_whole_model_bundle(cls, bundle: Any, **kwargs: Any) -> CompiledSM120MeshGraph:
+        """Build a branchless SM120 CUDA Graph executor from a ``WholeModelSolvedBundle``."""
+        from .codec_algebra import resolve_target_node
+
+        kw = dict(kwargs)
+        kw.setdefault("packed_weights", getattr(bundle, "packed_weights", None))
+        if "node" not in kw and getattr(bundle, "node_sku", None):
+            kw["node"] = resolve_target_node(bundle.node_sku)
+        return cls(bundle.solved_graph, **kw)
 
     def _resolve_to_solved_tile_graph(
         self, graph_or_program: Any, *, sample_inputs: Sequence[torch.Tensor] | None,
@@ -531,6 +550,9 @@ class CompiledSM120MeshGraph:
         slot_of: dict[str, int] = {}
 
         def _edge_bytes(name: str) -> int:
+            if name in self.param_tensors:
+                t = self.param_tensors[name]
+                return max(4, int(t.numel() * t.element_size()))
             e = solved.edges.get(name)
             if e is None:
                 return _ARENA_ALIGN_BYTES
@@ -706,12 +728,46 @@ class CompiledSM120MeshGraph:
             for k_src, s_in, s_out in stage_bindings:
                 grid = _infer_grid_for_kernel(k_src, sop, solved)
                 k_args = _infer_kernel_args(k_src, sop, solved)
+                pnames = tuple(getattr(k_src, "param_names", ()) or ())
                 ptr_indices = [i for i, ct in enumerate(getattr(k_src, "param_ctypes", ())) if ct == "ptr"]
                 if not ptr_indices:
                     ptr_indices = list(range(len(s_in) + len(s_out)))
-                in_sp = [(s, ptr_indices[i]) for i, s in enumerate(s_in[: min(8, len(ptr_indices))])]
-                rem_ptrs = ptr_indices[len(in_sp):]
-                out_sp = [(s, rem_ptrs[i]) for i, s in enumerate(s_out[: min(4, len(rem_ptrs))])]
+                has_w_streams = self.packed_weights is not None and len(sop.in_edges) >= 2 and any(
+                    pnames[pi].startswith("w_") for pi in ptr_indices if pi < len(pnames)
+                )
+                if has_w_streams:
+                    w_edge = sop.in_edges[1]
+                    pw_ent = getattr(self.packed_weights, "entries", {}).get(w_edge)
+                    smap = {nm: (int(off), int(sz)) for nm, off, sz in getattr(pw_ent, "stream_offsets", ())} if pw_ent is not None else {}
+                    w_sid = s_in[1]
+                    in_sp_l: list[tuple[int, int]] = []
+                    out_sp_l: list[tuple[int, int]] = []
+                    in_cursor = 0
+                    out_cursor = 0
+                    for pi in ptr_indices:
+                        pnm = pnames[pi] if pi < len(pnames) else ""
+                        if pnm.startswith("w_") and pnm[2:] in smap:
+                            soff, slen = smap[pnm[2:]]
+                            st_slot = _ensure_slot(f"{w_edge}__stream__{pnm[2:]}", alias_base=w_sid, alias_off=soff)
+                            slot_bytes[st_slot] = max(4, slen)
+                            in_sp_l.append((st_slot, pi))
+                            if in_cursor < 2:
+                                in_cursor = 2
+                        elif pnm in ("O", "Y", "partial", "out", "out_base", "out_carry_q", "out_carry_sc") and out_cursor < len(s_out):
+                            out_sp_l.append((s_out[out_cursor], pi))
+                            out_cursor += 1
+                        elif in_cursor < len(s_in):
+                            in_sp_l.append((s_in[in_cursor], pi))
+                            in_cursor += 1
+                        elif out_cursor < len(s_out):
+                            out_sp_l.append((s_out[out_cursor], pi))
+                            out_cursor += 1
+                    in_sp = in_sp_l[:8]
+                    out_sp = out_sp_l[:4]
+                else:
+                    in_sp = [(s, ptr_indices[i]) for i, s in enumerate(s_in[: min(8, len(ptr_indices))])]
+                    rem_ptrs = ptr_indices[len(in_sp):]
+                    out_sp = [(s, rem_ptrs[i]) for i, s in enumerate(s_out[: min(4, len(rem_ptrs))])]
                 descs.append(self._build_cu_func_op_desc(
                     k_src, grid=grid, args=k_args, in_slot_params=in_sp, out_slot_params=out_sp, indirect_grid=ind,
                 ))
@@ -918,14 +974,14 @@ class CompiledSM120MeshGraph:
         self._lib, self._handle, self._device = lib, int(h), device
         self._io_ptrs_buf = (ctypes.c_void_p * max(1, self.num_io))()
         self._device_params, self._out_bufs, self._out_views = [], [], []
-        for sid, nm in self._io_param_slots:
-            pt = self.param_tensors[nm]
-            td = pt if (pt.device == device and pt.is_contiguous()) else pt.detach().to(device=device).contiguous()
-            self._device_params.append((sid, td, int(td.data_ptr())))
-            self._io_ptrs_buf[sid] = int(td.data_ptr())
         from .eager_guard import allow_compiler_frontend
 
         with allow_compiler_frontend("sm120_backend_buffer_alloc"):
+            for sid, nm in self._io_param_slots:
+                pt = self.param_tensors[nm]
+                td = pt if (pt.device == device and pt.is_contiguous()) else pt.detach().to(device=device).contiguous()
+                self._device_params.append((sid, td, int(td.data_ptr())))
+                self._io_ptrs_buf[sid] = int(td.data_ptr())
             if self._shared_pt_slot >= 0:
                 if self.shared_page_table_buf is None:
                     self.shared_page_table_buf = torch.zeros((int(self.slot_bytes[self._shared_pt_slot]),), dtype=torch.uint8, device=device)

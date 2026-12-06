@@ -882,10 +882,12 @@ class _DispatchContext:
         scratch_bindings: dict[str, _BufBinding],
         owned_extra_bufs: list[MetalBuffer],
         cleanup_fns: list[Callable[[], None]],
+        packed_weights: Any = None,
     ) -> None:
         self.solved, self.device = solved, device
         self.edge_bindings, self.scratch_bindings = edge_bindings, scratch_bindings
         self.owned_extra_bufs, self.cleanup_fns = owned_extra_bufs, cleanup_fns
+        self.packed_weights = packed_weights
         self.seam_src = {op.out_edges[0]: op.in_edges[0] for op in solved.ops if op.is_inserted_seam and op.in_edges and op.out_edges}
 
     def edge_binding(self, name: str) -> _BufBinding:
@@ -928,6 +930,14 @@ class _DispatchContext:
         ov = named_overrides or {}
         in_c = out_c = buf_idx = 0
         bound: list[tuple[int, MetalBuffer, int]] = []
+        w_stream_map: dict[str, tuple[int, int]] | None = None
+        w_edge_b: _BufBinding | None = None
+        if self.packed_weights is not None and len(op.in_edges) >= 2:
+            w_edge = op.in_edges[1]
+            pw_ent = getattr(self.packed_weights, "entries", {}).get(w_edge)
+            if pw_ent is not None and bool(getattr(pw_ent, "stream_offsets", None)):
+                w_stream_map = {nm: (int(off), int(sz)) for nm, off, sz in pw_ent.stream_offsets}
+                w_edge_b = self.edge_binding(w_edge)
         for ak, aty, anm in arg_schema:
             if ak not in ("buf_r", "buf_w", "buf_rw", "const_f32"):
                 continue
@@ -939,6 +949,11 @@ class _DispatchContext:
                 b = ov[anm]
             elif anm in ("pub_ring", "pub_done", "pub_cfg"):
                 continue
+            elif ak == "buf_r" and anm.startswith("w_") and w_stream_map is not None and w_edge_b is not None and anm[2:] in w_stream_map:
+                soff, slen = w_stream_map[anm[2:]]
+                b = _BufBinding(w_edge_b.buf, w_edge_b.offset + soff, max(16, slen))
+                if in_c < 2:
+                    in_c = 2
             elif ak == "buf_r":
                 if in_c >= len(op.in_edges):
                     raise ValueError(f"Op {op.op_id!r} arg {anm!r} needs input #{in_c}, only {len(op.in_edges)} present")
@@ -1247,6 +1262,7 @@ class CompiledMetalSolvedGraph:
         *,
         node_arch: NodeArch | None = None,
         param_tensors: Mapping[str, torch.Tensor] | None = None,
+        packed_weights: Any = None,
         input_names: Sequence[str] | None = None,
         output_names: Sequence[str] | None = None,
         state_pairs: Sequence[tuple[str, str]] = (),
@@ -1282,7 +1298,13 @@ class CompiledMetalSolvedGraph:
         self._forced_strip_count = forced_strip_count
         self._gen_slots = max(2, int(gen_slots))
         self.device = device if device is not None else MetalDevice.system_default()
-        self.param_tensors = dict(param_tensors or {})
+        self.packed_weights = packed_weights
+        merged_params: dict[str, torch.Tensor] = {}
+        if packed_weights is not None and hasattr(packed_weights, "packed_tensors"):
+            merged_params.update(packed_weights.packed_tensors)
+        if param_tensors:
+            merged_params.update(param_tensors)
+        self.param_tensors = merged_params
         self.page_table_plan, self.program_id, self.shared_page_table_buf = page_table_plan, program_id, shared_page_table_buf
         self._owned_bufs: list[MetalBuffer] = []
         self._pipelines: list[MetalPipeline] = []
@@ -1312,6 +1334,16 @@ class CompiledMetalSolvedGraph:
     @classmethod
     def from_solved_tile_graph(cls, solved: SolvedTileGraph, **kwargs: Any) -> CompiledMetalSolvedGraph:
         return cls(solved, **kwargs)
+
+    @classmethod
+    def from_whole_model_bundle(cls, bundle: Any, **kwargs: Any) -> CompiledMetalSolvedGraph:
+        from .codec_algebra import resolve_target_node
+
+        kw = dict(kwargs)
+        kw.setdefault("packed_weights", getattr(bundle, "packed_weights", None))
+        if "node_arch" not in kw and getattr(bundle, "node_sku", None):
+            kw["node_arch"] = resolve_target_node(bundle.node_sku)
+        return cls(bundle.solved_graph, **kw)
 
     def _lower_graph_with_transfers(self, solved: SolvedTileGraph, node: NodeArch) -> LoweredSolvedGraph:
         if self.world_size == 1:
@@ -1392,7 +1424,9 @@ class CompiledMetalSolvedGraph:
         for nm in (*solved.weight_edges, *self.param_tensors.keys()):
             if nm not in edge_b and nm in self.param_tensors and nm in edges:
                 t = self.param_tensors[nm]
-                sz = max(int(edges[nm].nbytes), int(t.numel() * t.element_size()))
+                t_bytes = int(t.numel() * t.element_size())
+                is_packed_stream = self.packed_weights is not None and nm in getattr(self.packed_weights, "entries", {}) and bool(getattr(self.packed_weights.entries[nm], "stream_offsets", ()))
+                sz = max(16, t_bytes) if is_packed_stream else max(int(edges[nm].nbytes), t_bytes)
                 wb = self._alloc_owned(sz)
                 wb.copy_from_tensor(t)
                 edge_b[nm] = _BufBinding(wb, 0, sz)
@@ -1436,7 +1470,7 @@ class CompiledMetalSolvedGraph:
             if sz > 0 and (edge_b[s].buf is not edge_b[d].buf or edge_b[s].offset != edge_b[d].offset)
         )
 
-        ctx = _DispatchContext(solved, self.device, edge_b, scratch_b, self._owned_bufs, self._cleanup_fns)
+        ctx = _DispatchContext(solved, self.device, edge_b, scratch_b, self._owned_bufs, self._cleanup_fns, packed_weights=self.packed_weights)
         dispatches: list[_MetalKernelDispatch] = []
         op_dispatch_pos: dict[str, tuple[int, SolvedTileOp]] = {}
         xfers: list[TileTransferEdge] = []

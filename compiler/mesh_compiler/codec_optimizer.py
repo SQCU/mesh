@@ -14,11 +14,12 @@ import torch
 from . import codec_algebra as ca
 from .abi_schema import EDGE_BUFFER_ALIGN_BYTES, align_up_bytes, tail_scale_offset_bytes
 from .codec_algebra import (
-    AtomId, BasisKind, BlockSplitSum, BlockStratum, CodecAtom, CodecDescriptor, CodecExpr,
+    AtomId, AtomKind, BasisKind, BlockSplitSum, BlockStratum, CodecAtom, CodecDescriptor, CodecExpr,
     DiagonalGauge, KVCacheCodec, LutKind, OrthoWrap, RecurrentCarryCodec, ResidualCode,
     RoundingMode, ScaleFmt, SparseDtype, SparseOutlierSplit, StreamLutCode, SubspaceSplitSum,
     TensorMoments, WireCodecExpr,
 )
+from .codec_micro_ir import lower_codec_expr
 from .codec_algebra import RAD_FWHT64_BASIS, DataDomain, NoFeasiblePlanError, OrthoBasis, OrthoKind
 from .hardware_model import ClusterGraph, CrossingTransportPlan, DmaDriverCaps, HwOperand, M5_ULTRA_NODE, NodeArch, TilePlan, derive_cut_comm_cost
 
@@ -996,6 +997,8 @@ class PackedWeightEntry:
     align_bytes: int = EDGE_BUFFER_ALIGN_BYTES
     storage_dtype: str = "bf16"
     scale_count: int = 0
+    stream_offsets: tuple[tuple[str, int, int], ...] = ()
+    codec_expr: CodecExpr | None = None
 
 
 @dataclass(frozen=True)
@@ -1052,18 +1055,245 @@ def _pack_tail_scaled(w: torch.Tensor, shape: tuple[int, ...], num_elems: int, *
     return buf, soff + rows * 4, soff, rows, tag
 
 
-def _flatten_packed_tree_bytes(tree: PackedCodecTree) -> torch.Tensor:
-    parts: list[torch.Tensor] = []
-    for t in (tree.w_data, tree.w_scale, tree.w_meta, tree.u_res, tree.v_res):
-        if t is not None and t.numel() > 0:
-            parts.append(t.contiguous().view(torch.uint8).reshape(-1))
-    if tree.base_tree is not None:
-        parts.append(_flatten_packed_tree_bytes(tree.base_tree))
-    if tree.res_tree is not None:
-        parts.append(_flatten_packed_tree_bytes(tree.res_tree))
-    for _, _, st in tree.strata:
-        parts.append(_flatten_packed_tree_bytes(st))
-    return torch.cat(parts, dim=0).contiguous() if parts else torch.empty((0,), dtype=torch.uint8)
+def _fwht64_plain_torch(x: torch.Tensor) -> torch.Tensor:
+    y = x.reshape(*x.shape[:-1], -1, 64).clone()
+    h = 1
+    while h < 64:
+        y = y.reshape(*y.shape[:-1], 64 // (2 * h), 2, h)
+        a, b = y[..., 0, :], y[..., 1, :]
+        y = torch.stack((a + b, a - b), dim=-2).reshape(*x.shape[:-1], -1, 64)
+        h *= 2
+    return (y * 0.125).reshape_as(x)
+
+
+def _apply_ortho_encode_torch(wf: torch.Tensor, basis: Any) -> torch.Tensor:
+    if basis.kind == OrthoKind.PLAIN_FWHT:
+        return _fwht64_plain_torch(wf)
+    if basis.kind == OrthoKind.RADEMACHER_FWHT:
+        m = int(basis.rad_sign_mask) & ((1 << 64) - 1)
+        signs = torch.tensor([-1.0 if ((m >> i) & 1) else 1.0 for i in range(64)], dtype=torch.float32, device=wf.device)
+        return _fwht64_plain_torch((wf.reshape(*wf.shape[:-1], -1, 64) * signs).reshape_as(wf))
+    return wf
+
+
+def _pack_streams_recursive(
+    wf: torch.Tensor, expr: CodecExpr, pfx: str, out: dict[str, torch.Tensor], *,
+    fixed_rscale: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Pack ``wf`` into exact named tensors matching ``lower_codec_expr(expr, 'decode').inputs`` and return dequantized ``wf_hat``."""
+    n, k = int(wf.shape[0]), int(wf.shape[1])
+    nb = k // 64
+    if isinstance(expr, ca.WireCodecExpr):
+        return _pack_streams_recursive(wf, expr.payload, pfx, out, fixed_rscale=fixed_rscale)
+    if isinstance(expr, ca.DiagonalGauge):
+        if not expr.folded_into_norm:
+            out[f"{pfx}diag"] = torch.ones((64,), dtype=torch.float32, device=wf.device)
+        return _pack_streams_recursive(wf, expr.inner, pfx, out, fixed_rscale=fixed_rscale)
+    if isinstance(expr, ca.OrthoWrap):
+        wt = _apply_ortho_encode_torch(wf, expr.basis)
+        wt_hat = _pack_streams_recursive(wt, expr.inner, pfx, out, fixed_rscale=fixed_rscale)
+        if expr.basis.kind == OrthoKind.PLAIN_FWHT:
+            return _fwht64_plain_torch(wt_hat)
+        if expr.basis.kind == OrthoKind.RADEMACHER_FWHT:
+            m = int(expr.basis.rad_sign_mask) & ((1 << 64) - 1)
+            signs = torch.tensor([-1.0 if ((m >> i) & 1) else 1.0 for i in range(64)], dtype=torch.float32, device=wf.device)
+            return (_fwht64_plain_torch(wt_hat).reshape(n, nb, 64) * signs).reshape(n, k)
+        return wt_hat
+    if isinstance(expr, ca.StreamLutCode):
+        b = int(expr.bits_per_index)
+        is_i8 = expr.codebook_codomain == "int8"
+        if b == 2 and is_i8:
+            lut = torch.tensor([-127, -38, 38, 127], dtype=torch.int8, device=wf.device)
+        elif b == 1 and is_i8:
+            lut = torch.tensor([-127, 127], dtype=torch.int8, device=wf.device)
+        else:
+            lut = torch.tensor(list(LLOYD_MAX_G16)[: max(2, min(16, 1 << b))], dtype=torch.float32, device=wf.device)
+            is_i8 = False
+        if expr.scale_fmt == ScaleFmt.PER_ROW_FP32:
+            rsc = fixed_rscale if fixed_rscale is not None else (wf.pow(2).mean(dim=-1).sqrt().clamp_min(1e-8) * (1.5104 / 127.0 if is_i8 else 1.0)).clamp_min(1e-8).to(torch.float32)
+            out[f"{pfx}rscale"] = rsc.contiguous()
+            sc_exp = rsc.reshape(n, 1, 1)
+        elif expr.scale_fmt == ScaleFmt.BLK64_FP16:
+            bsc = (wf.reshape(n, nb, 64).pow(2).mean(dim=-1).sqrt().clamp_min(1e-8) * (1.5104 / 127.0 if is_i8 else 1.0)).clamp_min(1e-8).to(torch.float16)
+            out[f"{pfx}scale"] = bsc.contiguous()
+            sc_exp = bsc.to(torch.float32).reshape(n, nb, 1)
+        else:
+            sc_exp = torch.ones((n, 1, 1), dtype=torch.float32, device=wf.device)
+        rem = wf.reshape(n, nb, 64) / sc_exp
+        acc = torch.zeros_like(rem)
+        for st in range(expr.stages):
+            spfx = f"{pfx}s{st}_" if expr.stages > 1 else pfx
+            idxs = (rem.unsqueeze(-1) - lut.float()).abs().argmin(dim=-1)
+            q_val = lut.float()[idxs]
+            acc = acc + q_val
+            rem = rem - q_val
+            if b == 2:
+                i4 = idxs.to(torch.uint8).reshape(n, nb, 16, 4)
+                pk = (i4[..., 0] & 3) | ((i4[..., 1] & 3) << 2) | ((i4[..., 2] & 3) << 4) | ((i4[..., 3] & 3) << 6)
+            elif b == 1:
+                i8 = idxs.to(torch.uint8).reshape(n, nb, 8, 8)
+                pk = torch.zeros((n, nb, 8), dtype=torch.uint8, device=wf.device)
+                for bi in range(8):
+                    pk = pk | ((i8[..., bi] & 1) << bi)
+            else:
+                pk = _pack_nib4(idxs, n, nb * 32)
+            out[f"{spfx}data"] = pk.reshape(n, nb, -1).contiguous()
+            out[f"{spfx}lut"] = lut.contiguous()
+        return (acc * sc_exp).reshape(n, k)
+    if isinstance(expr, ca.SparseOutlierSplit):
+        k_out = int(expr.k_outliers)
+        if k_out > 0:
+            wb = wf.reshape(n, nb, 64)
+            idx = torch.topk(wb.abs(), k=k_out, dim=-1, largest=True, sorted=True).indices
+            val = torch.gather(wb, dim=-1, index=idx)
+            out_atom = expr.outlier.kind if isinstance(expr.outlier, ca.CodecAtom) else AtomKind.BF16
+            if out_atom == AtomKind.INT8 and isinstance(expr.bulk, ca.StreamLutCode):
+                rsc = (wf.pow(2).mean(dim=-1).sqrt().clamp_min(1e-8) * (1.5104 / 127.0)).clamp_min(1e-8).to(torch.float32)
+                vq = torch.round(val / rsc.reshape(n, 1, 1)).clamp(-127, 127).to(torch.int8)
+                sp_hat = vq.float() * rsc.reshape(n, 1, 1)
+                res_w = wb.clone().scatter_add_(dim=-1, index=idx, src=-sp_hat).reshape(n, k)
+                bulk_hat = _pack_streams_recursive(res_w, expr.bulk, f"{pfx}bulk_", out, fixed_rscale=rsc)
+                out[f"{pfx}sp_idx"] = idx.to(torch.uint8).contiguous()
+                out[f"{pfx}sp_val"] = vq.contiguous()
+                return (bulk_hat.reshape(n, nb, 64).scatter_add_(dim=-1, index=idx, src=sp_hat)).reshape(n, k)
+            if out_atom == AtomKind.FP32:
+                vq = val.to(torch.float32).contiguous()
+                sp_hat = vq
+            elif out_atom == AtomKind.FP8_E4M3:
+                vq_f8 = val.clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+                vq = vq_f8.view(torch.uint8).contiguous()
+                sp_hat = vq_f8.to(torch.float32)
+            elif out_atom == AtomKind.INT8:
+                vq = torch.round(val).clamp(-127, 127).to(torch.int8).contiguous()
+                sp_hat = vq.to(torch.float32)
+            else:
+                vq_bf = val.to(torch.bfloat16)
+                vq = vq_bf.view(torch.uint16).contiguous()
+                sp_hat = vq_bf.to(torch.float32)
+            res_w = wb.clone().scatter_add_(dim=-1, index=idx, src=-sp_hat).reshape(n, k)
+            bulk_hat = _pack_streams_recursive(res_w, expr.bulk, f"{pfx}bulk_", out)
+            out[f"{pfx}sp_idx"] = idx.to(torch.uint8).contiguous()
+            out[f"{pfx}sp_val"] = vq
+            return (bulk_hat.reshape(n, nb, 64).scatter_add_(dim=-1, index=idx, src=sp_hat)).reshape(n, k)
+        b_hat = _pack_streams_recursive(wf, expr.bulk, f"{pfx}bulk_", out)
+        o_hat = _pack_streams_recursive(wf - b_hat, expr.outlier, f"{pfx}out_", out)
+        return b_hat + o_hat
+    if isinstance(expr, ca.ResidualCode):
+        b_hat = _pack_streams_recursive(wf, expr.base, f"{pfx}base_", out)
+        r_hat = _pack_streams_recursive(wf - b_hat, expr.residual, f"{pfx}res_", out)
+        tot = b_hat + r_hat
+        if expr.rank_r > 0:
+            out[f"{pfx}res_scale"] = torch.ones((1,), dtype=torch.float32, device=wf.device)
+        if expr.mmse_gauge:
+            denom = tot.pow(2).sum().clamp_min(1e-12)
+            g = ((wf * tot).sum() / denom).clamp(0.5, 2.0).to(torch.float32).reshape(1)
+            out[f"{pfx}mmse_gain"] = g.contiguous()
+            tot = tot * g
+        return tot
+    if isinstance(expr, ca.BlockSplitSum):
+        active = [s for s in expr.strata if s.width > 0]
+        if len(active) == 1:
+            return _pack_streams_recursive(wf, active[0].codec, pfx, out)
+        wb = wf.reshape(n, nb, 64)
+        hat = torch.zeros_like(wb)
+        pos = 0
+        for i, bstr in enumerate(active):
+            w_s = int(bstr.width)
+            sub = torch.zeros_like(wb)
+            sub[..., pos : pos + w_s] = wb[..., pos : pos + w_s]
+            sh = _pack_streams_recursive(sub.reshape(n, k), bstr.codec, f"{pfx}s{i}_", out).reshape(n, nb, 64)
+            hat[..., pos : pos + w_s] = sh[..., pos : pos + w_s]
+            pos += w_s
+        return hat.reshape(n, k)
+    if isinstance(expr, ca.CodecAtom):
+        ak = expr.kind
+        if ak == AtomKind.ZERO:
+            return torch.zeros_like(wf)
+        if ak == AtomKind.BF16:
+            bf = wf.to(torch.bfloat16)
+            out[f"{pfx}data"] = bf.view(torch.uint16).contiguous()
+            return bf.to(torch.float32)
+        if ak == AtomKind.FP32:
+            out[f"{pfx}data"] = wf.contiguous()
+            return wf
+        if ak == AtomKind.INT4:
+            wb = wf.reshape(n, nb, 64)
+            sc = (wb.abs().amax(dim=-1) / 7.0).clamp_min(1e-7).to(torch.float16)
+            scf = sc.to(torch.float32)
+            q = torch.round(wb / scf.unsqueeze(-1)).clamp(-7, 7).to(torch.int32)
+            out[f"{pfx}data"] = _pack_nib4((q & 0xF).to(torch.int64), n, nb * 32)
+            out[f"{pfx}scale"] = sc.contiguous()
+            return (q.float() * scf.unsqueeze(-1)).reshape(n, k)
+        if ak == AtomKind.FP4_E2M1:
+            wd, wsc, wg = quantize_nvfp4_2d(wf.to(torch.bfloat16))
+            out[f"{pfx}data"] = wd.contiguous()
+            out[f"{pfx}scale"] = wsc.contiguous()
+            out[f"{pfx}gscale"] = wg.to(torch.float32).reshape(1).contiguous()
+            return (torch.tensor(_FP4_LUT, dtype=torch.float32, device=wf.device)[_unpack_nib4(wd, n, k // 16, 16)] * wsc.view(torch.float8_e4m3fn).to(torch.float32).reshape(n, k // 16, 1) * float(wg.item())).reshape(n, k)
+        if ak == AtomKind.LUT4_16:
+            cb = tuple(LLOYD_MAX_G16)[:16]
+            _, codes, sc = quantize_block64_ldlq(wf, None, bits=4, codebook=cb)
+            lut_t = torch.tensor(list(cb), dtype=torch.float32, device=wf.device)
+            sc16 = sc.to(torch.float16)
+            out[f"{pfx}data"] = _pack_nib4(codes, n, nb * 32)
+            out[f"{pfx}lut"] = lut_t.contiguous()
+            out[f"{pfx}scale"] = sc16.contiguous()
+            return (lut_t[codes.reshape(n, nb, 64)] * sc16.to(torch.float32).unsqueeze(-1)).reshape(n, k)
+        if ak == AtomKind.INT6:
+            _, codes, sc = quantize_block64_ldlq(wf, None, bits=6)
+            c = codes.clamp(0, 62).reshape(n, nb, 4, 8, 2).to(torch.int64)
+            p = (c[..., 0] & 63) | ((c[..., 1] & 63) << 6)
+            words = torch.stack((p[..., 0] | (p[..., 1] << 12) | ((p[..., 2] & 0xFF) << 24), (p[..., 2] >> 8) | (p[..., 3] << 4) | (p[..., 4] << 16) | ((p[..., 5] & 0xF) << 28), (p[..., 5] >> 4) | (p[..., 6] << 8) | (p[..., 7] << 20)), dim=-1).to(torch.int32)
+            sc16 = sc.to(torch.float16)
+            out[f"{pfx}data"] = words.reshape(n, nb, 12).contiguous()
+            out[f"{pfx}scale"] = sc16.contiguous()
+            return ((codes.reshape(n, nb, 64) - 31).float() * sc16.to(torch.float32).unsqueeze(-1)).reshape(n, k)
+        if ak == AtomKind.INT8:
+            wb = wf.reshape(n, nb, 64)
+            sc = (wb.abs().amax(dim=-1) / 127.0).clamp_min(1e-7).to(torch.float16)
+            scf = sc.to(torch.float32)
+            q = torch.round(wb / scf.unsqueeze(-1)).clamp(-127, 127).to(torch.int8)
+            out[f"{pfx}data"] = q.reshape(n, k).contiguous()
+            out[f"{pfx}scale"] = sc.contiguous()
+            return (q.float() * scf.unsqueeze(-1)).reshape(n, k)
+        if ak == AtomKind.FP8_E4M3:
+            blks = wf.reshape(n, k // 32, 32)
+            exp_i = torch.ceil(torch.log2(blks.abs().amax(dim=-1).clamp_min(1e-12) / 448.0)).to(torch.int32).clamp(-126, 127)
+            sc_f = torch.pow(2.0, exp_i.float())
+            q8 = (blks / sc_f.unsqueeze(-1)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+            out[f"{pfx}data"] = q8.view(torch.uint8).reshape(n, k).contiguous()
+            out[f"{pfx}scale"] = (exp_i + 127).to(torch.uint8).contiguous()
+            return (q8.to(torch.float32) * sc_f.unsqueeze(-1)).reshape(n, k)
+    raise ValueError(f"pack_codec_streams_for_micro_ir: unsupported CodecExpr {expr!r}")
+
+
+def pack_codec_streams_for_micro_ir(
+    weight: torch.Tensor, expr: CodecExpr, *, align_bytes: int = EDGE_BUFFER_ALIGN_BYTES,
+) -> tuple[torch.Tensor, tuple[tuple[str, int, int], ...]]:
+    """Pack ``weight`` into ONE 256B-aligned byte buffer with exact ``CodecMicroProgram`` stream offsets."""
+    wf = weight.detach().to(torch.float32).contiguous()
+    streams: dict[str, torch.Tensor] = {}
+    _pack_streams_recursive(wf, expr, "", streams)
+    micro = lower_codec_expr(expr, direction="decode", skip_fwht=False)
+    ordered_names = [sp.name for sp in micro.inputs if not sp.is_scalar and sp.name in streams]
+    for k_nm in streams:
+        if k_nm not in ordered_names:
+            ordered_names.append(k_nm)
+    cursor = 0
+    offsets: list[tuple[str, int, int]] = []
+    chunks: list[tuple[int, torch.Tensor]] = []
+    for nm in ordered_names:
+        raw_u8 = streams[nm].contiguous().view(torch.uint8).reshape(-1)
+        off = align_up_bytes(cursor, align_bytes)
+        sz = int(raw_u8.numel())
+        offsets.append((nm, off, sz))
+        chunks.append((off, raw_u8))
+        cursor = off + max(align_bytes, align_up_bytes(sz, align_bytes))
+    buf = torch.zeros((max(align_bytes, cursor),), dtype=torch.uint8, device=wf.device)
+    for off, raw_u8 in chunks:
+        if raw_u8.numel() > 0:
+            buf[off : off + int(raw_u8.numel())].copy_(raw_u8)
+    return buf, tuple(offsets)
 
 
 def pack_weights_for_solved_graph(solved: SolvedTileGraph, state_dict: Mapping[str, Any], *, absorb_fwht64: bool = True, weight_key_map: Mapping[str, str] | None = None, codec_exprs: Mapping[str, CodecExpr] | None = None) -> PackedWeightBundle:
@@ -1081,14 +1311,14 @@ def pack_weights_for_solved_graph(solved: SolvedTileGraph, state_dict: Mapping[s
                 raise TypeError(f"Weight edge {ename!r} must be a torch.Tensor")
             w_raw = raw.detach()
             sh, nel, rbytes = tuple(int(d) for d in w_raw.shape), int(w_raw.numel()), int(w_raw.numel() * w_raw.element_size())
-            cexpr = ((codec_exprs.get(ename) or codec_exprs.get(sd_key)) if codec_exprs else None) or next((ce for op in solved.ops if ename in op.in_edges for ce in (dict(op.attrs).get("codec_expr"), getattr(op.orig_ir_node, "attrs", {}).get("codec_expr") if op.orig_ir_node else None) if isinstance(ce, CodecExpr)), None)
+            cexpr = ((codec_exprs.get(ename) or codec_exprs.get(sd_key)) if codec_exprs else None) or next((ce for op in solved.ops if ename in op.in_edges for ce in (getattr(op.tile_program, "weight_codec", None), dict(op.attrs).get("codec_expr"), getattr(op.orig_ir_node, "attrs", {}).get("codec_expr") if op.orig_ir_node else None) if isinstance(ce, CodecExpr)), None)
             ck, lk = st.exec_codomain.strip().lower(), st.codec_label.strip().lower()
             is_had = bool(st.is_fwht64) or lk.startswith("had") or ck.startswith("had") or (cexpr is not None and any(b.kind in (OrthoKind.PLAIN_FWHT, OrthoKind.RADEMACHER_FWHT) and int(b.block_size) == 64 for b in cexpr.unwrap_transforms().ortho_bases))
             tsoff, sc_cnt = None, 0
             eff_label = st.codec_label
+            s_offsets: tuple[tuple[str, int, int], ...] = ()
             if cexpr is not None and ca.effective_bpe(cexpr) < 8.0 and w_raw.ndim == 2 and sh[1] >= 64 and (sh[1] % 64) == 0:
-                tree = pack_codec_expr(w_raw, cexpr, use_ldlq=False)
-                pt = _flatten_packed_tree_bytes(tree)
+                pt, s_offsets = pack_codec_streams_for_micro_ir(w_raw, cexpr, align_bytes=EDGE_BUFFER_ALIGN_BYTES)
                 pb, sdt, did_fwht = int(pt.numel()), cexpr.label(), bool(is_had)
                 eff_label = cexpr.label()
                 if did_fwht:
@@ -1109,7 +1339,7 @@ def pack_weights_for_solved_graph(solved: SolvedTileGraph, state_dict: Mapping[s
             boff, abytes = align_up_bytes(cursor, EDGE_BUFFER_ALIGN_BYTES), align_up_bytes(pb, EDGE_BUFFER_ALIGN_BYTES)
             cursor, tot_p, tot_r = boff + abytes, tot_p + pb, tot_r + rbytes
             packed[ename] = pt
-            entries[ename] = PackedWeightEntry(ename, sd_key, sh, nel, eff_label, st.exec_codomain, "fwht64" if is_had else ("rope" if st.is_rope else "identity"), did_fwht, rbytes, pb, abytes, boff, tsoff, EDGE_BUFFER_ALIGN_BYTES, sdt, sc_cnt)
+            entries[ename] = PackedWeightEntry(ename, sd_key, sh, nel, eff_label, st.exec_codomain, "fwht64" if is_had else ("rope" if st.is_rope else "identity"), did_fwht, rbytes, pb, abytes, boff, tsoff, EDGE_BUFFER_ALIGN_BYTES, sdt, sc_cnt, s_offsets, cexpr)
     return PackedWeightBundle(str(solved.node_sku), packed, entries, tot_p, tot_r, cursor, tuple(fwht_edges), EDGE_BUFFER_ALIGN_BYTES)
 
 
@@ -1118,7 +1348,7 @@ __all__ = [
     "NetworkCodecPlan", "NoFeasiblePlanError", "PackedCodecTree", "PackedWeightBundle", "PackedWeightEntry",
     "_fit_codec_expr_to_k", "accumulate_block64_hessian", "dequant_codec_descriptor", "dequant_codec_tree",
     "extract_codec_pack_spec", "finalize_calibration_stats", "fit_weighted_lloyd_max_16", "fwht64_antithetic_torch",
-    "measure_tensor_moments", "optimize_network_codecs", "pack_codec_descriptor", "pack_codec_expr",
+    "measure_tensor_moments", "optimize_network_codecs", "pack_codec_descriptor", "pack_codec_expr", "pack_codec_streams_for_micro_ir",
     "pack_residual_svd_mmse", "pack_wcodec_2d", "pack_weights_for_solved_graph", "quantize_block64_ldlq",
     "quantize_nvfp4_2d", "quantize_nvfp4_ldlq_2d", "rotate_hessian_64", "solve_diagonal_gauge",
     "solve_optimal_diagonal_gauge", "solve_representations",

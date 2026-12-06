@@ -380,7 +380,7 @@ def _emit_c0_contract_or_reduce(
             w_fn = f"{kname}_decode_w"
             helpers = [FWHT64_HELPER, FP8_FP4_CONVERT_HELPERS, emit_codec_cuda(weight_micro, w_fn), *helpers]
             lut_lines, ptr_ov, lut_smem, lut_f = plan_sm120_cta_lut_preload(weight_micro, "w_", smem_base_expr="s_lut_raw", threads=128)
-            w_params, w_call = cuda_codec_params_and_call_args(weight_micro, "w_", "(int64_t)n * num_kb + kb", "kb", ptr_overrides=ptr_ov)
+            w_params, w_call = cuda_codec_params_and_call_args(weight_micro, "w_", "(int64_t)n * num_kb + kb", "kb", row_idx_expr="n", ptr_overrides=ptr_ov)
             params = [(f"const {ty_i}* __restrict__ A", "A", "ptr"), *w_params, (f"{ty_o}* __restrict__ O", "O", "ptr"), ("int32_t B", "B", "i32"), ("int32_t M", "M", "i32"), ("int32_t N", "N", "i32"), ("int32_t K", "K", "i32"), *ep_p, *tx_p]
             body = [
                 *(["    extern __shared__ uint4 s_lut_raw[];"] if lut_smem else []),
@@ -737,13 +737,15 @@ def lower_tile_monoid_to_sm120_cuda(
     kv_codec: CodecExpr | None = None, skip_fwht: bool = False,
 ) -> Sm120JitKernelSource:
     """Lower any SIMT C0/C1/C2/index-map TileMonoidProgram into specialized SM120 CUDA."""
-    type_check_program(prog, skip_fwht=skip_fwht, weight_codec=weight_codec, kv_codec=kv_codec)
+    eff_wc = weight_codec if weight_codec is not None else prog.weight_codec
+    eff_kc = kv_codec if kv_codec is not None else prog.kv_codec
+    type_check_program(prog, skip_fwht=skip_fwht, weight_codec=eff_wc, kv_codec=eff_kc)
     eff_eps = _collect_epilogues(prog, epilogue_ops)
     mon_kind = str(prog.fold.monoid.combine_kind).lower()
     mon_enum = parse_monoid_kind(mon_kind)
     tx_mode = "signal_vc" if (transfer_node is not None or getattr(prog, "transfer", None) is not None) else "none"
-    w_micro = lower_codec_expr(weight_codec, direction="decode", skip_fwht=skip_fwht) if weight_codec is not None else None
-    kv_micro = lower_codec_expr(kv_codec, direction="decode", skip_fwht=skip_fwht) if kv_codec is not None else None
+    w_micro = lower_codec_expr(eff_wc, direction="decode", skip_fwht=skip_fwht) if eff_wc is not None else None
+    kv_micro = lower_codec_expr(eff_kc, direction="decode", skip_fwht=skip_fwht) if eff_kc is not None else None
     kname = sanitize_ident(kernel_name or f"sm120_simt_{prog.name}_{mon_kind}")
 
     if prog.indirect_domain is not None and parse_indirect_mode(prog.indirect_domain.mode) == IndirectMode.PAGED_KV and mon_enum == MonoidKind.C1_ONLINE_SOFTMAX:

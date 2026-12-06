@@ -295,7 +295,8 @@ def _emit_sm120_cuda(isa: LoweringISA, prog: TileMonoidProgram, plan: ParetoTile
         bm, bn, stages = _check_in(plan.bm, (64, 128), "bm", isa), _check_in(plan.bn, (64, 128), "bn", isa), _check_range(plan.stages, 2, 3, "stages", isa)
         _check_in(plan.split_factor, (1,), "split_factor", isa)
         is_fp8 = prog.weight_codec is None and any(isinstance(n, ContractNode) for n in prog.fold.body) and len(prog.inputs) >= 2 and prog.inputs[0].primary_atom is TensorAtom.FP8_E4M3 and prog.inputs[1].primary_atom is TensorAtom.FP8_E4M3
-        bk = _check_in(plan.bk, (64,) if (prog.weight_codec is not None or is_fp8) else (32, 64), "bk", isa)
+        is_nvfp4 = prog.weight_codec is None and len(prog.inputs) >= 2 and prog.inputs[0].primary_atom is TensorAtom.NVFP4_E2M1 and prog.inputs[1].primary_atom is TensorAtom.NVFP4_E2M1
+        bk = _check_in(plan.bk, (64,) if (prog.weight_codec is not None or is_fp8 or is_nvfp4) else (32, 64), "bk", isa)
         srcs = (lower_tc_fp8_gemm_to_sm120_cuda(prog, bm=bm, bn=bn, bk=bk, stages=stages) if is_fp8 else lower_tc_gemm_to_sm120_cuda(prog, bm=bm, bn=bn, bk=bk, stages=stages, weight_codec=prog.weight_codec, act_codomain=act_cd),)
     elif isa is LoweringISA.SM120_TC_JIT_SPLITK:
         from .sm120_tc_jit import lower_tc_splitk_gemm_to_sm120_cuda
@@ -319,7 +320,7 @@ def _emit_sm120_cuda(isa: LoweringISA, prog: TileMonoidProgram, plan: ParetoTile
         from .sm120_jit_codegen import lower_tile_monoid_to_sm120_cuda
 
         _check_ge(plan.split_factor, 1, "split_factor", isa)
-        srcs = (lower_tile_monoid_to_sm120_cuda(prog),)
+        srcs = (lower_tile_monoid_to_sm120_cuda(prog, weight_codec=prog.weight_codec, kv_codec=prog.kv_codec),)
     else:
         from .sm120_jit_codegen import lower_tile_monoid_to_sm120_cuda
         from .sm120_moe_sass import build_moe_nvfp4_grouped_cubin

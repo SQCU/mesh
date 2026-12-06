@@ -682,7 +682,7 @@ def _emit_parametric_tc_gemm(
 
     if weight_micro is not None:
         lut_lines, ptr_ov, lut_smem, lut_feats = plan_sm120_cta_lut_preload(weight_micro, "w_", smem_base_expr="s_lut_base", threads=threads)
-        w_p, w_call = cuda_codec_params_and_call_args(weight_micro, "w_", "(int64_t)n_row * num_k_tiles + k_tile", "k_tile", ptr_overrides=ptr_ov)
+        w_p, w_call = cuda_codec_params_and_call_args(weight_micro, "w_", "(int64_t)n_row * num_k_tiles + k_tile", "k_tile", row_idx_expr="n_row", ptr_overrides=ptr_ov)
         params.extend(w_p)
         b_dec_args = ", ".join(w_call)
     else:

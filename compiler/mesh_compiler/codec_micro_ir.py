@@ -124,6 +124,7 @@ class CombineStrataOp:
     sparse_k: int = 0
     sparse_idx_buf: str | None = None
     sparse_val_buf: str | None = None
+    sparse_val_dtype: str = "bf16"
     sparse_i8_codomain: bool = False
     saturate_i8: bool = False
     residual_rank: int = 0
@@ -287,7 +288,7 @@ class _LowerBuilder:
     def _emit_stream_lut_scale(self, expr: StreamLutCode, src: str, pfx: str) -> str:
         if expr.scale_fmt == ScaleFmt.PER_ROW_FP32:
             rb, out = f"{pfx}rscale", self.next_ssa("sc")
-            self.add_input(BufferSpec(rb, "f32", "global_scale", 4))
+            self.add_input(BufferSpec(rb, "f32", "row_scale", 4))
             self.ops.append(ScaleApplyOp(out, src, None, "none", expr.block_size, rb, "row_f32"))
             return out
         if expr.scale_fmt == ScaleFmt.BLK64_FP16:
@@ -400,18 +401,29 @@ class _LowerBuilder:
                 return ov
             return sv
         if isinstance(expr, SparseOutlierSplit):
-            if isinstance(expr.outlier, CodecAtom) and expr.outlier.kind == AtomKind.INT8 and expr.k_outliers > 0 and (isinstance(expr.bulk, StreamLutCode) or _contains_stream_lut(expr.bulk)):
-                vb = self._lower_stream_lut_decode(expr.bulk, f"{pfx}bulk_", apply_scale=False) if isinstance(expr.bulk, StreamLutCode) else self.lower_decode(expr.bulk, f"{pfx}bulk_")
+            k_out = int(expr.k_outliers)
+            if k_out > 0:
+                if isinstance(expr.outlier, CodecAtom) and expr.outlier.kind == AtomKind.INT8 and (isinstance(expr.bulk, StreamLutCode) or _contains_stream_lut(expr.bulk)):
+                    vb = self._lower_stream_lut_decode(expr.bulk, f"{pfx}bulk_", apply_scale=False) if isinstance(expr.bulk, StreamLutCode) else self.lower_decode(expr.bulk, f"{pfx}bulk_")
+                    ib, valb, sv = f"{pfx}sp_idx", f"{pfx}sp_val", self.next_ssa("sparse")
+                    self.add_input(BufferSpec(ib, "u8", "sparse_idx", k_out))
+                    self.add_input(BufferSpec(valb, "i8", "sparse_val", k_out))
+                    self.fc_sparse_outlier = k_out
+                    if "mg_wcodec_sparse_outlier_dot_i8" not in self.metal4_helpers:
+                        self.metal4_helpers.append("mg_wcodec_sparse_outlier_dot_i8")
+                    self.ops.append(CombineStrataOp(sv, (vb,), "add", kind="sparse_outlier", sparse_k=k_out, sparse_idx_buf=ib, sparse_val_buf=valb, sparse_val_dtype="i8", sparse_i8_codomain=True, saturate_i8=True))
+                    return self._emit_stream_lut_scale(expr.bulk, sv, f"{pfx}bulk_") if isinstance(expr.bulk, StreamLutCode) else sv
+                vb = self.lower_decode(expr.bulk, f"{pfx}bulk_")
                 ib, valb, sv = f"{pfx}sp_idx", f"{pfx}sp_val", self.next_ssa("sparse")
-                self.add_input(BufferSpec(ib, "u8", "sparse_idx", int(expr.k_outliers)))
-                self.add_input(BufferSpec(valb, "i8", "sparse_val", int(expr.k_outliers)))
-                self.fc_sparse_outlier = int(expr.k_outliers)
-                if "mg_wcodec_sparse_outlier_dot_i8" not in self.metal4_helpers:
-                    self.metal4_helpers.append("mg_wcodec_sparse_outlier_dot_i8")
-                self.ops.append(CombineStrataOp(sv, (vb,), "add", kind="sparse_outlier", sparse_k=int(expr.k_outliers), sparse_idx_buf=ib, sparse_val_buf=valb, sparse_i8_codomain=True, saturate_i8=True))
-                return self._emit_stream_lut_scale(expr.bulk, sv, f"{pfx}bulk_") if isinstance(expr.bulk, StreamLutCode) else sv
+                out_atom = expr.outlier.kind if isinstance(expr.outlier, CodecAtom) else AtomKind.BF16
+                sv_dt, sv_eb = ("f32", 4) if out_atom == AtomKind.FP32 else (("u8", 1) if out_atom == AtomKind.FP8_E4M3 else (("i8", 1) if out_atom == AtomKind.INT8 else ("bf16", 2)))
+                self.add_input(BufferSpec(ib, "u8", "sparse_idx", k_out))
+                self.add_input(BufferSpec(valb, sv_dt, "sparse_val", k_out * sv_eb))
+                self.fc_sparse_outlier = max(self.fc_sparse_outlier, k_out)
+                self.ops.append(CombineStrataOp(sv, (vb,), "add", kind="sparse_outlier", sparse_k=k_out, sparse_idx_buf=ib, sparse_val_buf=valb, sparse_val_dtype="fp8" if out_atom == AtomKind.FP8_E4M3 else sv_dt))
+                return sv
             ov = self.next_ssa("sparse")
-            self.ops.append(CombineStrataOp(ov, (self.lower_decode(expr.bulk, f"{pfx}bulk_"), self.lower_decode(expr.outlier, f"{pfx}out_")), "add", kind="sparse_outlier", sparse_k=int(expr.k_outliers)))
+            self.ops.append(CombineStrataOp(ov, (self.lower_decode(expr.bulk, f"{pfx}bulk_"), self.lower_decode(expr.outlier, f"{pfx}out_")), "add", kind="sparse_outlier", sparse_k=0))
             return ov
         if isinstance(expr, RecurrentCarryCodec):
             ov = self.next_ssa("carry")
@@ -514,7 +526,7 @@ def _air_e4m3(u: str, out: str, p: str) -> str:
         f"  %{p}_e0 = lshr i32 {u}, 3\n  %{p}_e = and i32 %{p}_e0, 15\n  %{p}_m = and i32 {u}, 7\n"
         f"  %{p}_ez = icmp eq i32 %{p}_e, 0\n  %{p}_en = add i32 %{p}_e, 120\n"
         f"  %{p}_ns = shl i32 %{p}_en, 23\n  %{p}_ms = shl i32 %{p}_m, 20\n  %{p}_nb = or i32 %{p}_ns, %{p}_ms\n"
-        f"  %{p}_mf = sitofp i32 %{p}_m to float\n  %{p}_sub = fmul float %{p}_mf, 0x3F30000000000000\n"
+        f"  %{p}_mf = sitofp i32 %{p}_m to float\n  %{p}_sub = fmul float %{p}_mf, 0x3F60000000000000\n"
         f"  %{p}_si = bitcast float %{p}_sub to i32\n  %{p}_mag = select i1 %{p}_ez, i32 %{p}_si, i32 %{p}_nb\n"
         f"  %{p}_all = or i32 %{p}_sgn, %{p}_mag\n  {out} = bitcast i32 %{p}_all to float"
     )
@@ -523,7 +535,7 @@ def _air_e4m3(u: str, out: str, p: str) -> str:
 def _air_e2m1(u: str, out: str, p: str) -> str:
     return (
         f"  %{p}_mag = and i32 {u}, 7\n  %{p}_neg = and i32 {u}, 8\n  %{p}_in = icmp ne i32 %{p}_neg, 0\n"
-        f"  %{p}_sh = shl i32 %{p}_mag, 2\n  %{p}_enc = lshr i32 3362140688, %{p}_sh\n  %{p}_h = and i32 %{p}_enc, 15\n"
+        f"  %{p}_sh = shl i32 %{p}_mag, 2\n  %{p}_enc = lshr i32 {0xC8643210}, %{p}_sh\n  %{p}_h = and i32 %{p}_enc, 15\n"
         f"  %{p}_hf = sitofp i32 %{p}_h to float\n  %{p}_v = fmul float %{p}_hf, 5.000000e-01\n"
         f"  %{p}_nv = fneg float %{p}_v\n  {out} = select i1 %{p}_in, float %{p}_nv, float %{p}_v"
     )
@@ -587,11 +599,11 @@ class CodecAirVisitor:
             out.append(f"  {va} = add i32 0, 0\n  {vb} = add i32 0, 0")
         elif pk in ("packed_b1", "packed_b2"):
             sb, lm, sm, bw, vm = (2, 3, 1, 1, 1) if pk == "packed_b1" else (1, 1, 2, 2, 3)
-            out.append(f"  %{q}_by = lshr i32 %lane, {sb}\n  %{q}_by64 = zext i32 %{q}_by to i64\n  %{q}_p = getelementptr inbounds i8, i8 addrspace(1)* %{op.buf_name}, i64 %{q}_by64\n  %{q}_b = load i8, i8 addrspace(1)* %{q}_p, align 1\n  %{q}_u = zext i8 %{q}_b to i32\n  %{q}_m = and i32 %lane, {lm}\n  %{q}_s0 = shl i32 %{q}_m, {sm}\n  %{q}_s1 = add nuw i32 %{q}_s0, {bw}\n  %{q}_r0 = lshr i32 %{q}_u, %{q}_s0\n  %{q}_r1 = lshr i32 %{q}_u, %{q}_s1\n  {va} = and i32 %{q}_r0, {vm}\n  {vb} = and i32 %{q}_r1, {vm}")
+            out.append(f"  %{q}_by = lshr i32 %lane, {sb}\n  %{q}_by64 = zext i32 %{q}_by to i64\n  %{q}_p = getelementptr inbounds i8, i8 addrspace(1)* %{op.buf_name}, i64 %{q}_by64\n  %{q}_byte = load i8, i8 addrspace(1)* %{q}_p, align 1\n  %{q}_u = zext i8 %{q}_byte to i32\n  %{q}_m = and i32 %lane, {lm}\n  %{q}_s0 = shl i32 %{q}_m, {sm}\n  %{q}_s1 = add nuw i32 %{q}_s0, {bw}\n  %{q}_r0 = lshr i32 %{q}_u, %{q}_s0\n  %{q}_r1 = lshr i32 %{q}_u, %{q}_s1\n  {va} = and i32 %{q}_r0, {vm}\n  {vb} = and i32 %{q}_r1, {vm}")
         elif pk == "packed_b3":
             out.append(f"  %{q}_bt = mul nuw i32 %lane, 6\n  %{q}_by = lshr i32 %{q}_bt, 3\n  %{q}_s0 = and i32 %{q}_bt, 7\n  %{q}_s1 = add nuw i32 %{q}_s0, 3\n  %{q}_b64 = zext i32 %{q}_by to i64\n  %{q}_b1 = add nuw i64 %{q}_b64, 1\n  %{q}_p0 = getelementptr inbounds i8, i8 addrspace(1)* %{op.buf_name}, i64 %{q}_b64\n  %{q}_p1 = getelementptr inbounds i8, i8 addrspace(1)* %{op.buf_name}, i64 %{q}_b1\n  %{q}_u0 = zext i8 (load i8, i8 addrspace(1)* %{q}_p0) to i32\n  %{q}_r0 = load i8, i8 addrspace(1)* %{q}_p0, align 1\n  %{q}_r1 = load i8, i8 addrspace(1)* %{q}_p1, align 1\n  %{q}_z0 = zext i8 %{q}_r0 to i32\n  %{q}_z1 = zext i8 %{q}_r1 to i32\n  %{q}_z1s = shl i32 %{q}_z1, 8\n  %{q}_w = or i32 %{q}_z0, %{q}_z1s\n  %{q}_x0 = lshr i32 %{q}_w, %{q}_s0\n  %{q}_x1 = lshr i32 %{q}_w, %{q}_s1\n  {va} = and i32 %{q}_x0, 7\n  {vb} = and i32 %{q}_x1, 7".replace(f"  %{q}_u0 = zext i8 (load i8, i8 addrspace(1)* %{q}_p0) to i32\n", ""))
         elif pk == "nibble":
-            out.append(f"  %{q}_p = getelementptr inbounds i8, i8 addrspace(1)* %{op.buf_name}, i64 %{p}_lane64\n  %{q}_b = load i8, i8 addrspace(1)* %{q}_p, align 1\n  %{q}_u = zext i8 %{q}_b to i32\n  {va} = and i32 %{q}_u, 15\n  %{q}_h = lshr i32 %{q}_u, 4\n  {vb} = and i32 %{q}_h, 15")
+            out.append(f"  %{q}_p = getelementptr inbounds i8, i8 addrspace(1)* %{op.buf_name}, i64 %{p}_lane64\n  %{q}_byte = load i8, i8 addrspace(1)* %{q}_p, align 1\n  %{q}_u = zext i8 %{q}_byte to i32\n  {va} = and i32 %{q}_u, 15\n  %{q}_h = lshr i32 %{q}_u, 4\n  {vb} = and i32 %{q}_h, 15")
         elif pk == "packed6_3w8l":
             out.append(f"  %{q}_bt = mul nuw i32 %lane, 12\n  %{q}_w = lshr i32 %{q}_bt, 5\n  %{q}_sh = and i32 %{q}_bt, 31\n  %{q}_w64 = zext i32 %{q}_w to i64\n  %{q}_p0 = getelementptr inbounds i32, i32 addrspace(1)* %{op.buf_name}, i64 %{q}_w64\n  %{q}_lo = load i32, i32 addrspace(1)* %{q}_p0, align 4\n  %{q}_ov = icmp ugt i32 %{q}_sh, 20\n  %{q}_w1 = add nuw i32 %{q}_w, 1\n  %{q}_w1s = select i1 %{q}_ov, i32 %{q}_w1, i32 %{q}_w\n  %{q}_w164 = zext i32 %{q}_w1s to i64\n  %{q}_p1 = getelementptr inbounds i32, i32 addrspace(1)* %{op.buf_name}, i64 %{q}_w164\n  %{q}_hi = load i32, i32 addrspace(1)* %{q}_p1, align 4\n  %{q}_rs = lshr i32 %{q}_lo, %{q}_sh\n  %{q}_lsn = sub i32 32, %{q}_sh\n  %{q}_ls = shl i32 %{q}_hi, %{q}_lsn\n  %{q}_cb = or i32 %{q}_rs, %{q}_ls\n  %{q}_u12 = select i1 %{q}_ov, i32 %{q}_cb, i32 %{q}_rs\n  {va} = and i32 %{q}_u12, 63\n  %{q}_h6 = lshr i32 %{q}_u12, 6\n  {vb} = and i32 %{q}_h6, 63")
         else:
@@ -716,6 +728,45 @@ class CodecAirVisitor:
                 )
                 ca, cb = f"%{q}_r{i}_a", f"%{q}_r{i}_b"
             return (ca, cb)
+        if op.kind == "sparse_outlier" and op.sparse_k > 0 and op.sparse_idx_buf and op.sparse_val_buf:
+            ca, cb = srcs[0]
+            svdt = op.sparse_val_dtype
+            for si in range(int(op.sparse_k)):
+                out.append(
+                    f"  %{q}_ip{si} = getelementptr inbounds i8, i8 addrspace(1)* %{op.sparse_idx_buf}, i64 {si}\n"
+                    f"  %{q}_ib{si} = load i8, i8 addrspace(1)* %{q}_ip{si}, align 1\n"
+                    f"  %{q}_iu{si} = zext i8 %{q}_ib{si} to i32"
+                )
+                if self.codomain == "i8":
+                    out.append(
+                        f"  %{q}_vp{si} = getelementptr inbounds i8, i8 addrspace(1)* %{op.sparse_val_buf}, i64 {si}\n"
+                        f"  %{q}_vv{si} = load i8, i8 addrspace(1)* %{q}_vp{si}, align 1\n"
+                        f"  %{q}_ma{si} = icmp eq i32 %{q}_iu{si}, %{p}_lane2\n"
+                        f"  %{q}_mb{si} = icmp eq i32 %{q}_iu{si}, %{p}_lane2_1\n"
+                        f"  %{q}_da{si} = select i1 %{q}_ma{si}, i8 %{q}_vv{si}, i8 0\n"
+                        f"  %{q}_db{si} = select i1 %{q}_mb{si}, i8 %{q}_vv{si}, i8 0\n"
+                        f"  %{q}_na{si} = add i8 {ca}, %{q}_da{si}\n"
+                        f"  %{q}_nb{si} = add i8 {cb}, %{q}_db{si}"
+                    )
+                else:
+                    if svdt == "f32":
+                        out.append(f"  %{q}_vp{si} = getelementptr inbounds float, float addrspace(1)* %{op.sparse_val_buf}, i64 {si}\n  %{q}_vf{si} = load float, float addrspace(1)* %{q}_vp{si}, align 4")
+                    elif svdt == "i8":
+                        out.append(f"  %{q}_vp{si} = getelementptr inbounds i8, i8 addrspace(1)* %{op.sparse_val_buf}, i64 {si}\n  %{q}_vb{si} = load i8, i8 addrspace(1)* %{q}_vp{si}, align 1\n  %{q}_vf{si} = sitofp i8 %{q}_vb{si} to float")
+                    elif svdt == "fp8":
+                        out.append(f"  %{q}_vp{si} = getelementptr inbounds i8, i8 addrspace(1)* %{op.sparse_val_buf}, i64 {si}\n  %{q}_vb{si} = load i8, i8 addrspace(1)* %{q}_vp{si}, align 1\n  %{q}_vu{si} = zext i8 %{q}_vb{si} to i32\n" + _air_e4m3(f"%{q}_vu{si}", f"%{q}_vf{si}", f"{q}_fp8_{si}"))
+                    else:
+                        out.append(f"  %{q}_vp{si} = getelementptr inbounds i16, i16 addrspace(1)* %{op.sparse_val_buf}, i64 {si}\n  %{q}_vh{si} = load i16, i16 addrspace(1)* %{q}_vp{si}, align 2\n  %{q}_vz{si} = zext i16 %{q}_vh{si} to i32\n  %{q}_vs{si} = shl i32 %{q}_vz{si}, 16\n  %{q}_vf{si} = bitcast i32 %{q}_vs{si} to float")
+                    out.append(
+                        f"  %{q}_ma{si} = icmp eq i32 %{q}_iu{si}, %{p}_lane2\n"
+                        f"  %{q}_mb{si} = icmp eq i32 %{q}_iu{si}, %{p}_lane2_1\n"
+                        f"  %{q}_da{si} = select i1 %{q}_ma{si}, float %{q}_vf{si}, float 0.000000e+00\n"
+                        f"  %{q}_db{si} = select i1 %{q}_mb{si}, float %{q}_vf{si}, float 0.000000e+00\n"
+                        f"  %{q}_na{si} = fadd float {ca}, %{q}_da{si}\n"
+                        f"  %{q}_nb{si} = fadd float {cb}, %{q}_db{si}"
+                    )
+                ca, cb = f"%{q}_na{si}", f"%{q}_nb{si}"
+            return (ca, cb)
         ca, cb = srcs[0]
         add_op = "add i8" if self.codomain == "i8" else "fadd float"
         for i, (xa, xb) in enumerate(srcs[1:], start=1):
@@ -777,11 +828,11 @@ class CodecCStyleVisitor:
                     sh_b, lm, sm, bw, vm = (2, 3, 2, 1, 1) if pk == "packed_b1" else (1, 1, 4, 2, 3)
                     lines.append(f"    uint32_t {op.out}_r = {op.buf_name}[lane >> {sh_b}u], {op.out}_s = (lane & {lm}u) * {sm}u;\n    uint32_t {va} = ({op.out}_r >> {op.out}_s) & {vm}u, {vb} = ({op.out}_r >> ({op.out}_s + {bw}u)) & {vm}u;")
                 elif pk == "packed_b3":
-                    lines.append(f"    uint32_t {op.out}_b = lane * 6u, {op.out}_by = {op.out}_b >> 3u, {op.out}_s = {op.out}_b & 7u;\n    uint32_t {op.out}_w = (uint32_t){op.buf_name}[{op.out}_by] | ((uint32_t){op.buf_name}[{op.out}_by + 1u] << 8u);\n    uint32_t {va} = ({op.out}_w >> {op.out}_s) & 7u, {vb} = ({op.out}_w >> ({op.out}_s + 3u)) & 7u;")
+                    lines.append(f"    uint32_t {op.out}_bit = lane * 6u, {op.out}_by = {op.out}_bit >> 3u, {op.out}_s = {op.out}_bit & 7u;\n    uint32_t {op.out}_w = (uint32_t){op.buf_name}[{op.out}_by] | ((uint32_t){op.buf_name}[{op.out}_by + 1u] << 8u);\n    uint32_t {va} = ({op.out}_w >> {op.out}_s) & 7u, {vb} = ({op.out}_w >> ({op.out}_s + 3u)) & 7u;")
                 elif pk == "nibble":
                     lines.append(f"    uint32_t {op.out}_r = {op.buf_name}[lane];\n    uint32_t {va} = {op.out}_r & 0xFu, {vb} = ({op.out}_r >> 4u) & 0xFu;")
                 elif pk == "packed6_3w8l":
-                    lines.append(f"    uint32_t {op.out}_b = lane * 12u, {op.out}_w = {op.out}_b >> 5u, {op.out}_s = {op.out}_b & 31u;\n    uint32_t {op.out}_u = (({op.buf_name}[{op.out}_w] >> {op.out}_s) | ({op.out}_s > 20u ? ({op.buf_name}[{op.out}_w + 1u] << (32u - {op.out}_s)) : 0u)) & 0xFFFu;\n    uint32_t {va} = {op.out}_u & 63u, {vb} = ({op.out}_u >> 6u) & 63u;")
+                    lines.append(f"    uint32_t {op.out}_bit = lane * 12u, {op.out}_w = {op.out}_bit >> 5u, {op.out}_s = {op.out}_bit & 31u;\n    uint32_t {op.out}_u = (({op.buf_name}[{op.out}_w] >> {op.out}_s) | ({op.out}_s > 20u ? ({op.buf_name}[{op.out}_w + 1u] << (32u - {op.out}_s)) : 0u)) & 0xFFFu;\n    uint32_t {va} = {op.out}_u & 63u, {vb} = ({op.out}_u >> 6u) & 63u;")
                 else:
                     lines.append(f"    uint32_t {va} = (uint32_t){op.buf_name}[lane * 2u], {vb} = (uint32_t){op.buf_name}[lane * 2u + 1u];")
                 vmap[op.out] = (va, vb)
@@ -871,6 +922,22 @@ class CodecCStyleVisitor:
                     lines.append(f"    {out_ty} {va} = {z}, {vb} = {z};")
                     for (sa, sb), (lo, hi) in zip(srcs, op.stratum_ranges):
                         lines.append(f"    if (lane * 2u >= {lo}u && lane * 2u < {hi}u) {va} = {sa}; if (lane * 2u + 1u >= {lo}u && lane * 2u + 1u < {hi}u) {vb} = {sb};")
+                elif op.kind == "sparse_outlier" and op.sparse_k > 0 and op.sparse_idx_buf and op.sparse_val_buf:
+                    lines.append(f"    {out_ty} {va} = {srcs[0][0]}, {vb} = {srcs[0][1]};")
+                    svdt = op.sparse_val_dtype
+                    for si in range(int(op.sparse_k)):
+                        if is_i8:
+                            lines.append(f"    {{ uint32_t _si = (uint32_t){op.sparse_idx_buf}[{si}]; int8_t _sv = (int8_t){op.sparse_val_buf}[{si}]; if (_si == lane * 2u) {va} = (int8_t)({va} + _sv); if (_si == lane * 2u + 1u) {vb} = (int8_t)({vb} + _sv); }}")
+                        else:
+                            if svdt == "f32":
+                                vexpr = f"{op.sparse_val_buf}[{si}]"
+                            elif svdt == "i8":
+                                vexpr = f"float((int8_t){op.sparse_val_buf}[{si}])"
+                            elif svdt == "fp8":
+                                vexpr = f"fp8_e4m3_to_f32({op.sparse_val_buf}[{si}])"
+                            else:
+                                vexpr = f"__uint_as_float(((uint32_t){op.sparse_val_buf}[{si}]) << 16u)" if self.lang == "cuda" else f"as_type<float>(((uint32_t){op.sparse_val_buf}[{si}]) << 16u)"
+                            lines.append(f"    {{ uint32_t _si = (uint32_t){op.sparse_idx_buf}[{si}]; float _sv = {vexpr}; if (_si == lane * 2u) {va} += _sv; if (_si == lane * 2u + 1u) {vb} += _sv; }}")
                 else:
                     lines.append(f"    {out_ty} {va} = ({out_ty})({' + '.join(s[0] for s in srcs) or '0'}), {vb} = ({out_ty})({' + '.join(s[1] for s in srcs) or '0'});")
                 vmap[op.out] = (va, vb)
@@ -1113,6 +1180,26 @@ def eval_codec_micro_program(
                 for s_vec, (lo, hi) in zip(srcs, op.stratum_ranges):
                     for i in range(max(0, int(lo)), min(64, int(hi))):
                         out_v[i] = s_vec[i]
+                env[op.out] = out_v
+            elif op.kind == "sparse_outlier" and op.sparse_k > 0 and op.sparse_idx_buf and op.sparse_val_buf:
+                out_v = list(srcs[0])
+                ib = _get_buf(op.sparse_idx_buf)
+                vb_arr = _get_buf(op.sparse_val_buf)
+                svdt = op.sparse_val_dtype
+                for si in range(min(int(op.sparse_k), len(ib), len(vb_arr))):
+                    pos = int(ib[si])
+                    if 0 <= pos < 64:
+                        rv = vb_arr[si]
+                        if svdt == "f32":
+                            fv = float(rv)
+                        elif svdt == "i8":
+                            iv = int(rv) & 0xFF
+                            fv = float(iv - 256 if iv >= 128 else iv)
+                        elif svdt == "fp8":
+                            fv = _e4m3_to_float(int(rv) & 0xFF)
+                        else:
+                            fv = float(struct.unpack("<f", struct.pack("<I", (int(rv) & 0xFFFF) << 16))[0])
+                        out_v[pos] += fv
                 env[op.out] = out_v
             else:
                 env[op.out] = [sum(s[i] for s in srcs) for i in range(64)] if srcs else [0.0] * 64

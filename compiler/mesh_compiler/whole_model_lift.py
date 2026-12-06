@@ -459,13 +459,15 @@ def compile_whole_model_to_solved_tile_graph(
         solve_in, eff_t = ir_g, "m5_ultra" if target is None else target
 
     arch = resolve_target_node(eff_t)
-    solved = compile_to_solved_tile_graph(solve_in, arch, candidate_states=candidate_states, input_names=input_names, output_names=output_names if output_names is not None else (inf_o or None), memory_budget_bytes=memory_budget_bytes, enforce_weight_basis=enforce_weight_basis, run_egraph=run_egraph, state_pairs=state_pairs, persistent_ports=persistent_ports, pinned_edge_states=pinned_edge_states)
     eff_codec_exprs: Mapping[str, CodecExpr] | None = codec_exprs
     if pack_weights and eff_codec_exprs is None and eff_sd is not None:
         import torch
         from .codec_optimizer import measure_tensor_moments
 
         synth: dict[str, CodecExpr] = {}
+        rev_wk: dict[str, list[str]] = {}
+        for edge_nm, sd_target in wk_map.items():
+            rev_wk.setdefault(str(sd_target), []).append(str(edge_nm))
         for sd_k, w in eff_sd.items():
             if isinstance(w, torch.Tensor) and w.ndim == 2:
                 n_out, k_in = int(w.shape[0]), int(w.shape[1])
@@ -475,9 +477,20 @@ def compile_whole_model_to_solved_tile_graph(
                         allow_high_prec_fallback=False, m=8, n=n_out, k=k_in,
                     )
                     if fr:
-                        synth[str(sd_k)] = min(fr, key=lambda pt: (pt.time_us, pt.kl, pt.bpe)).expr
+                        kl_ok = [pt for pt in fr if pt.kl <= 0.02] or fr
+                        chosen = min(kl_ok, key=lambda pt: (pt.time_us, pt.kl, pt.bpe)).expr
+                        synth[str(sd_k)] = chosen
+                        for edge_nm in rev_wk.get(str(sd_k), ()):
+                            synth[edge_nm] = chosen
         if synth:
             eff_codec_exprs = synth
+    elif eff_codec_exprs is not None and wk_map:
+        mapped_ce: dict[str, CodecExpr] = dict(eff_codec_exprs)
+        for edge_nm, sd_target in wk_map.items():
+            if edge_nm not in mapped_ce and sd_target in mapped_ce:
+                mapped_ce[edge_nm] = mapped_ce[sd_target]
+        eff_codec_exprs = mapped_ce
+    solved = compile_to_solved_tile_graph(solve_in, arch, candidate_states=candidate_states, input_names=input_names, output_names=output_names if output_names is not None else (inf_o or None), memory_budget_bytes=memory_budget_bytes, enforce_weight_basis=enforce_weight_basis, run_egraph=run_egraph, state_pairs=state_pairs, persistent_ports=persistent_ports, pinned_edge_states=pinned_edge_states, weight_codecs=eff_codec_exprs)
     pw = pack_weights_for_solved_graph(solved, eff_sd, absorb_fwht64=absorb_fwht64, weight_key_map=wk_map or None, codec_exprs=eff_codec_exprs) if (pack_weights and eff_sd is not None and solved.weight_edges) else None
     pt = pack_node_page_table((solved.to_page_table_entry(program_id, phase_start=0),), memory_budget_bytes=memory_budget_bytes, weight_bytes=pw.aligned_packed_bytes if pw else sum(int(solved.edges[w].nbytes) for w in solved.weight_edges if w in solved.edges), kv_cache_bytes=kv_cache_bytes, align=EDGE_BUFFER_ALIGN_BYTES, page_bytes=page_bytes) if (solved.buffer_lifetimes or solved.persistent_state_ports) else None
     return WholeModelSolvedBundle(ep_k, arch.sku_id, ir_g, solved, pw, pt, src_plan, tuple(sorted(wk_map.items())))
