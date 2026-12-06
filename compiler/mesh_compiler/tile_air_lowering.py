@@ -21,6 +21,7 @@ from .air_emitter import (
     AirKernelSpec,
     AirModuleBuilder,
     _effective_rad_walsh_mask,
+    _emit_air_pub_epilogue_ir,
     _emit_fwht64_ssa,
     _emit_rad_sign_hoist,
     _emit_scalar_epilogue_f32,
@@ -382,13 +383,23 @@ class _AirFuncEmitter:
             return self.op(pfx, f"fpext bfloat {raw} to float")
         return self.op(pfx, f"sitofp i8 {raw} to float")
 
-    def store_elem_f32(self, ptr: str, idx64: str, val_f32: str, atom: TensorAtom, pfx: str = "st") -> None:
+    def store_elem_f32(self, ptr: str, idx64: str, val_f32: str, atom: TensorAtom, pfx: str = "st", *, coherent: bool = False) -> None:
         lty, _, al = _atom_llvm_ty(atom)
         gp = self.op(f"{pfx}_p", f"getelementptr inbounds {lty}, {lty} addrspace(1)* {ptr}, i64 {idx64}")
         if lty == "float":
+            if coherent:
+                bi = self.op(f"{pfx}_i32", f"bitcast float {val_f32} to i32")
+                pi = self.op(f"{pfx}_pi32", f"bitcast float addrspace(1)* {gp} to i32 addrspace(1)*")
+                self.emit(f"  call void @air.store.system_coherent.volatile.i32.p1i32(i32 {bi}, i32 addrspace(1)* noundef align 4 {pi}) #9")
+                return
             v = val_f32
         elif lty == "bfloat":
             v = self.op(f"{pfx}_bf", f"fptrunc float {val_f32} to bfloat")
+            if coherent:
+                bi = self.op(f"{pfx}_i16", f"bitcast bfloat {v} to i16")
+                pi = self.op(f"{pfx}_pi16", f"bitcast bfloat addrspace(1)* {gp} to i16 addrspace(1)*")
+                self.emit(f"  call void @air.store.system_coherent.volatile.i16.p1i16(i16 {bi}, i16 addrspace(1)* noundef align 2 {pi}) #9")
+                return
         else:
             v = self.op(f"{pfx}_i8", f"fptosi float {val_f32} to i8")
         self.emit(f"  store {lty} {v}, {lty} addrspace(1)* {gp}, align {al}")
@@ -580,25 +591,12 @@ def _emit_scalar_epilogue_fragment(em: _AirFuncEmitter, val: str, plan: _FusedEp
     return out_v
 
 
-def _emit_direct_ring_publish_fragment(
-    em: _AirFuncEmitter,
-    val_f32: str,
-    elem_idx64: str,
-    atom: TensorAtom,
-    plan: _FusedEpiloguePlan,
-    *,
-    pfx: str = "drp",
-) -> None:
-    """Fragment 5b (Publish): ONE parametric DIRECT_RING strip-publish store + atomic counter bump."""
+def _emit_direct_ring_publish_epilogue(em: _AirFuncEmitter, row_tg_var: str, plan: _FusedEpiloguePlan, *, pfx: str = "drp") -> None:
+    """Fragment 5b (Publish): ONE strip-aware AIR64 /mesh0 DIRECT_RING doorbell epilogue."""
     if not plan.direct_ring_publish:
         return
-    em.store_elem_f32("%RING_OUT", elem_idx64, val_f32, atom, f"{pfx}_st")
-    is_lane0 = em.i32_cmp("eq", "%lane", 0, f"{pfx}_l0")
-
-    def _bump() -> None:
-        em.emit(f"  %{pfx}_old = atomicrmw add i32 addrspace(1)* %RING_FLAG, i32 1 release, align 4")
-
-    em.emit_if(is_lane0, _bump, pfx=f"{pfx}_fg")
+    em.emit("  %tid = add i32 %lane, 0")
+    em.emit_block(_emit_air_pub_epilogue_ir(row_tg_var, pfx=pfx))
 
 
 def _emit_block_quant_pair(
@@ -655,7 +653,7 @@ def _lower_c0_contraction(
         em = _AirFuncEmitter(kname)
         args: list[tuple[str, str, str]] = [("buf_r", "float", "PARTIAL"), ("buf_w", _atom_llvm_ty(y_atom)[1], "Y")]
         if plan.direct_ring_publish:
-            args.extend([("buf_w", _atom_llvm_ty(y_atom)[1], "RING_OUT"), ("buf_rw", "i32", "RING_FLAG")])
+            args.extend([("buf_rw", "i64", "pub_ring"), ("buf_rw", "i32", "pub_done"), ("buf_r", "i32", "pub_cfg")])
         args.extend([("lane", "", "lane"), ("group_u3", "", "group")])
         n_blks = max(1, (N + 63) // 64)
         ret = em.extract_group_and_guard(3, (("n_blk", n_blks), ("m_idx", M), ("b_idx", B)), do_pfx="s2")
@@ -673,8 +671,10 @@ def _lower_c0_contraction(
 
         s0, s1 = em.emit_for_loop(0, splits, 1, _acc_s, carried=(("s0", "float", _F32_ZERO), ("s1", "float", _F32_ZERO)), pfx="sp")
         s0, s1 = _emit_basis_fragment(em, _emit_scalar_epilogue_fragment(em, s0, plan, pfx="e0"), _emit_scalar_epilogue_fragment(em, s1, plan, pfx="e1"), plan, "fw")
-        em.emit_if(ok0, lambda: (em.store_elem_f32("%Y", em.i64_offset(row_off, n0, 1, "y0"), s0, y_atom, "st0"), _emit_direct_ring_publish_fragment(em, s0, em.i64_offset(row_off, n0, 1, "dr0"), y_atom, plan, pfx="p0")), pfx="w0")
-        em.emit_if(ok1, lambda: (em.store_elem_f32("%Y", em.i64_offset(row_off, n1, 1, "y1"), s1, y_atom, "st1"), _emit_direct_ring_publish_fragment(em, s1, em.i64_offset(row_off, n1, 1, "dr1"), y_atom, plan, pfx="p1")), pfx="w1", done_lbl=ret)
+        em.emit_if(ok0, lambda: em.store_elem_f32("%Y", em.i64_offset(row_off, n0, 1, "y0"), s0, y_atom, "st0", coherent=plan.direct_ring_publish), pfx="w0")
+        em.emit_if(ok1, lambda: em.store_elem_f32("%Y", em.i64_offset(row_off, n1, 1, "y1"), s1, y_atom, "st1", coherent=plan.direct_ring_publish), pfx="w1")
+        _emit_direct_ring_publish_epilogue(em, "%m_idx", plan, pfx="s2pub")
+        em.br(ret)
         sp, ir = em.finish_kernel(tuple(args), ret)
         return sp, ir, 0, 0
 
@@ -687,7 +687,7 @@ def _lower_c0_contraction(
         tg_c = em.alloc_tg("C", tm * tn, "float", 16)
         args = [("buf_r", _atom_llvm_ty(a_atom)[1], "A"), ("buf_r", _atom_llvm_ty(b_atom)[1], "B"), ("buf_w", _atom_llvm_ty(y_atom)[1], "Y")]
         if plan.direct_ring_publish:
-            args.extend([("buf_w", _atom_llvm_ty(y_atom)[1], "RING_OUT"), ("buf_rw", "i32", "RING_FLAG")])
+            args.extend([("buf_rw", "i64", "pub_ring"), ("buf_rw", "i32", "pub_done"), ("buf_r", "i32", "pub_cfg")])
         args.extend([("lane", "", "lane"), ("group_u3", "", "group")])
         ret = em.extract_group_and_guard(3, (("n_blk", max(1, (N + tn - 1) // tn)), ("m_blk", max(1, (M + tm - 1) // tm)), ("b_idx", B)), do_pfx="sg")
         m0, n0 = em.i32_shl("%m_blk", 3, "m0"), em.i32_shl("%n_blk", 3, "n0")
@@ -726,7 +726,9 @@ def _lower_c0_contraction(
             raw_v = em.op(f"cv{half}", f"load float, float addrspace(3)* {em.tg_gep(tg_c, tm * tn, 'float', em.zext32(lin, f'tl{half}'), f'tp{half}')}, align 4")
             ev = _emit_scalar_epilogue_fragment(em, raw_v, plan, pfx=f"ep{half}")
             y_idx = em.i64_add(y_b, em.i64_add(em.i64_mul(em.zext32(gm, f"ym{half}"), N, f"ymn{half}"), em.zext32(gn, f"yn{half}"), f"yi{half}"), f"yo{half}")
-            em.emit_if(ok, lambda y_idx=y_idx, ev=ev, half=half: (em.store_elem_f32("%Y", y_idx, ev, y_atom, f"sy{half}"), _emit_direct_ring_publish_fragment(em, ev, y_idx, y_atom, plan, pfx=f"dr{half}")), pfx=f"wr{half}", done_lbl=ret if half == 1 else None)
+            em.emit_if(ok, lambda y_idx=y_idx, ev=ev, half=half: em.store_elem_f32("%Y", y_idx, ev, y_atom, f"sy{half}", coherent=plan.direct_ring_publish), pfx=f"wr{half}")
+        _emit_direct_ring_publish_epilogue(em, "%m_blk", plan, pfx="sgpub")
+        em.br(ret)
         sp, ir = em.finish_kernel(tuple(args), ret)
         return sp, ir, tm, tn
 
@@ -743,7 +745,7 @@ def _lower_c0_contraction(
         args.append(("buf_r", "i32", "OFFSETS"))
     args.append(("buf_w", "float" if split_stage == 1 else _atom_llvm_ty(y_atom)[1], "PARTIAL" if split_stage == 1 else "Y"))
     if plan.direct_ring_publish and split_stage == 0:
-        args.extend([("buf_w", _atom_llvm_ty(y_atom)[1], "RING_OUT"), ("buf_rw", "i32", "RING_FLAG")])
+        args.extend([("buf_rw", "i64", "pub_ring"), ("buf_rw", "i32", "pub_done"), ("buf_r", "i32", "pub_cfg")])
     args.extend([("lane", "", "lane"), ("group_u3", "", "group")])
 
     ret = em.extract_group_and_guard(3, (("n_idx", N), ("m_idx", M), ("z_idx", splits if split_stage == 1 else B)), do_pfx="c0")
@@ -789,7 +791,9 @@ def _lower_c0_contraction(
     else:
         ev = _emit_scalar_epilogue_fragment(em, total, plan, pfx="ep")
         y_idx = em.linear_offset_i64([("%z_idx", M * N), ("%m_idx", N), ("%n_idx", 1)], "yi")
-        em.emit_if(em.i32_cmp("eq", "%lane", 0, "l0"), lambda: (em.store_elem_f32("%Y", y_idx, ev, y_atom, "sy"), _emit_direct_ring_publish_fragment(em, ev, y_idx, y_atom, plan, pfx="dr")), pfx="wy", done_lbl=ret)
+        em.emit_if(em.i32_cmp("eq", "%lane", 0, "l0"), lambda: em.store_elem_f32("%Y", y_idx, ev, y_atom, "sy", coherent=plan.direct_ring_publish), pfx="wy")
+        _emit_direct_ring_publish_epilogue(em, "%m_idx", plan, pfx="c0pub")
+        em.br(ret)
     sp, ir = em.finish_kernel(tuple(args), ret)
     return sp, ir, 0, 0
 
@@ -1058,7 +1062,7 @@ def _lower_simt_body(prog: TileMonoidProgram, kname: str, simt_kind: str, plan: 
     if simt_kind == "repr_convert" and dst_q:
         args.append(("buf_w", "float", "SY_OUT"))
     if plan.direct_ring_publish:
-        args.extend([("buf_w", _atom_llvm_ty(y_atom)[1], "RING_OUT"), ("buf_rw", "i32", "RING_FLAG")])
+        args.extend([("buf_rw", "i64", "pub_ring"), ("buf_rw", "i32", "pub_done"), ("buf_r", "i32", "pub_cfg")])
     args.extend([("lane", "", "lane"), ("group_u2", "", "group")])
 
     ret = em.extract_group_and_guard(2, (("n_blk", n_blks), ("row_idx", R)), do_pfx="sm")
@@ -1094,8 +1098,10 @@ def _lower_simt_body(prog: TileMonoidProgram, kname: str, simt_kind: str, plan: 
     v0, v1 = _emit_basis_fragment(em, _emit_scalar_epilogue_fragment(em, v0, plan, pfx="e0"), _emit_scalar_epilogue_fragment(em, v1, plan, pfx="e1"), plan, "fw")
     if simt_kind == "repr_convert" and dst_q:
         v0, v1 = _emit_block_quant_pair(em, v0, v1, 448.0 if y_atom == TensorAtom.FP8_E4M3 else 127.0, "%SY_OUT", bf, "rcq")
-    em.emit_if(ok0, lambda: (em.store_elem_f32("%Y", em.i64_offset(rb, c0, 1, "y0"), v0, y_atom, "s0"), _emit_direct_ring_publish_fragment(em, v0, em.i64_offset(rb, c0, 1, "dr0"), y_atom, plan, pfx="p0")), pfx="w0")
-    em.emit_if(ok1, lambda: (em.store_elem_f32("%Y", em.i64_offset(rb, c1, 1, "y1"), v1, y_atom, "s1"), _emit_direct_ring_publish_fragment(em, v1, em.i64_offset(rb, c1, 1, "dr1"), y_atom, plan, pfx="p1")), pfx="w1", done_lbl=ret)
+    em.emit_if(ok0, lambda: em.store_elem_f32("%Y", em.i64_offset(rb, c0, 1, "y0"), v0, y_atom, "s0", coherent=plan.direct_ring_publish), pfx="w0")
+    em.emit_if(ok1, lambda: em.store_elem_f32("%Y", em.i64_offset(rb, c1, 1, "y1"), v1, y_atom, "s1", coherent=plan.direct_ring_publish), pfx="w1")
+    _emit_direct_ring_publish_epilogue(em, "%row_idx", plan, pfx="smpub")
+    em.br(ret)
     return em.finish_kernel(tuple(args), ret)
 
 
@@ -1405,9 +1411,196 @@ def lower_coded_ir_to_air(coded_ir: Any, *, prefix: str = "coded") -> dict[str, 
     }
 
 
+def compile_mesh0_direct_transfer_metallib(
+    cap: AirCapability | None = None,
+    *,
+    dtype: str = "bf16",
+    monoid_kind: str = "c0_sum",
+    validate: bool = True,
+) -> tuple[bytes, tuple[str, str]]:
+    """Compile pure-AIR64 waitless `/mesh0` DIRECT_RING stage-kick + page-streaming await-fold kernels."""
+    resolved = cap or resolve_air_capability()
+    if resolved is None:
+        raise RuntimeError("No profiled Apple Silicon AirCapability available for current host")
+    is_f32 = str(dtype).strip().lower() in ("f32", "fp32", "float32")
+    mk = str(monoid_kind).strip().lower()
+    if mk not in ("c0_sum", "c0_max", "c0_min", "overwrite"):
+        raise ValueError(f"Unsupported /mesh0 direct await-fold monoid_kind={monoid_kind!r}")
+    out_ty = "float" if is_f32 else "bfloat"
+    tag = f"{'f32' if is_f32 else 'bf16'}_{mk}"
+    kick_name = f"air_mesh0_direct_stage_kick_{tag}"
+    fold_name = f"air_mesh0_await_fold_{tag}"
+
+    # 1. Stage-and-kick kernel: coalesced 32-lane system-coherent copy + strip DIRECT_RING doorbell.
+    emk = _AirFuncEmitter(kick_name)
+    k_args = (
+        ("buf_r", "i64", "SRC"),
+        ("buf_rw", "i64", "TX"),
+        ("buf_rw", "i64", "pub_ring"),
+        ("buf_rw", "i32", "pub_done"),
+        ("buf_r", "i32", "pub_cfg"),
+        ("tid", "", "tid"),
+        ("group_u1", "", "group"),
+    )
+    k_ret = emk.extract_group_and_guard(1, (("pg", None),), do_pfx="sk")
+    emk.emit("  %sk_tqp = getelementptr inbounds i32, i32 addrspace(1)* %pub_cfg, i64 3")
+    emk.emit("  %sk_tqw = load i32, i32 addrspace(1)* %sk_tqp, align 4")
+    pg64 = emk.zext32("%pg", "pg64")
+    pg_qw = emk.op("pg_qw", f"shl nuw i64 {pg64}, 9")
+    tqw64 = emk.zext32("%sk_tqw", "tqw64")
+
+    def _stage_iter(iv: str, _c: tuple[str, ...]) -> tuple[str, ...]:
+        q_in = emk.i32_or(emk.i32_shl(iv, 5, "it5"), "%tid", "qin")
+        q_idx = emk.i64_add(pg_qw, emk.zext32(q_in, "q64"), "qidx")
+        q_ok = emk.op("qok", f"icmp ult i64 {q_idx}, {tqw64}")
+
+        def _do_cp() -> None:
+            sp = emk.op("sp", f"getelementptr inbounds i64, i64 addrspace(1)* %SRC, i64 {q_idx}")
+            sv = emk.op("sv", f"load i64, i64 addrspace(1)* {sp}, align 8")
+            dp = emk.op("dp", f"getelementptr inbounds i64, i64 addrspace(1)* %TX, i64 {q_idx}")
+            emk.emit(f"  call void @air.store.system_coherent.volatile.i64.p1i64(i64 {sv}, i64 addrspace(1)* noundef align 8 {dp}) #9")
+
+        emk.emit_if(q_ok, _do_cp, pfx="cp")
+        return ()
+
+    emk.emit_for_loop(0, 16, 1, _stage_iter, carried=(), pfx="st")
+    emk.emit_block(_emit_air_pub_epilogue_ir("%pg", pfx="skpub"))
+    emk.br(k_ret)
+    sp_kick, ir_kick = emk.finish_kernel(k_args, k_ret)
+
+    # 2. Page-streaming in-GPU W[land_idx] spin-await + 2-bank coherent arena load + monoid fold.
+    emf = _AirFuncEmitter(fold_name)
+    tg_phys = emf.alloc_tg("phys", 32, "i32", 16)
+    f_args = (
+        ("buf_r", "i64", "TABLE"),
+        ("buf_r", "i64", "ARENA0"),
+        ("buf_r", "i64", "ARENA1"),
+        ("buf_r", "i64", "LOCAL_IN"),
+        ("buf_w", out_ty, "OUT"),
+        ("buf_r", "i32", "LAND_IDXS"),
+        ("buf_r", "i32", "CFG"),
+        ("lane", "", "lane"),
+        ("group_u1", "", "group"),
+    )
+    f_ret = emf.extract_group_and_guard(1, (("pg", None),), do_pfx="af")
+    for ci, cname in enumerate(("exp_ep", "tot_el", "n_peers", "ppf", "bank_pg")):
+        emf.emit(f"  %cfg_p{ci} = getelementptr inbounds i32, i32 addrspace(1)* %CFG, i64 {ci}")
+        emf.emit(f"  %{cname} = load i32, i32 addrspace(1)* %cfg_p{ci}, align 4")
+    emf.emit("  %exp_ep64 = zext i32 %exp_ep to i64")
+
+    # Lane 0 spins on W[land_idxs[p * ppf + pg]] until (w >> 48) == expected_epoch, records phys_page in TG SRAM.
+    def _await_peers() -> None:
+        def _peer_wait(p_iv: str, _c: tuple[str, ...]) -> tuple[str, ...]:
+            li_off = emf.i32_add(emf.i32_mul(p_iv, "%ppf", "pm"), "%pg", "lo")
+            li_p = emf.op("lip", f"getelementptr inbounds i32, i32 addrspace(1)* %LAND_IDXS, i64 {emf.zext32(li_off, 'lo64')}")
+            lidx = emf.op("lidx", f"load i32, i32 addrspace(1)* {li_p}, align 4")
+            tp = emf.op("tp", f"getelementptr inbounds i64, i64 addrspace(1)* %TABLE, i64 {emf.zext32(lidx, 'li64')}")
+            sp_lbl, dn_lbl = emf.lbl("spin"), emf.lbl("landed")
+            emf.br(sp_lbl)
+            emf.label(sp_lbl)
+            w = emf.op("w", f"call i64 @air.load.system_coherent.volatile.i64.p1i64(i64 addrspace(1)* noundef align 8 {tp}) #9")
+            ep = emf.op("ep", f"lshr i64 {w}, 48")
+            hit = emf.op("hit", f"icmp eq i64 {ep}, %exp_ep64")
+            emf.cbr(hit, dn_lbl, sp_lbl)
+            emf.label(dn_lbl)
+            pp = emf.i32_sub(emf.op("lo32", f"trunc i64 {w} to i32"), 1, "pp", flags="")
+            emf.emit(f"  store i32 {pp}, i32 addrspace(3)* {emf.tg_gep(tg_phys, 32, 'i32', emf.zext32(p_iv, 'p64'), 'tgp')}, align 4")
+            return ()
+
+        emf.emit_for_loop(0, "%n_peers", 1, _peer_wait, carried=(), pfx="aw")
+
+    emf.emit_if(emf.i32_cmp("eq", "%lane", 0, "is0"), _await_peers, pfx="l0w")
+    emf.barrier()
+    emf.emit("  call void @air.atomic.fence(i32 1, i32 5, i32 3) #9")
+
+    fpg64 = emf.zext32("%pg", "fpg64")
+    fpg_qw = emf.op("fpg_qw", f"shl nuw i64 {fpg64}, 9")
+    tot_el64 = emf.zext32("%tot_el", "tel64")
+    n_lanes_el = 2 if is_f32 else 4
+
+    def _unpack_i64(w_var: str, pfx: str) -> tuple[str, ...]:
+        vals: list[str] = []
+        if is_f32:
+            for k in (0, 1):
+                sh = w_var if k == 0 else emf.op(f"{pfx}_s{k}", f"lshr i64 {w_var}, 32")
+                u32 = emf.op(f"{pfx}_u{k}", f"trunc i64 {sh} to i32")
+                vals.append(emf.op(f"{pfx}_f{k}", f"bitcast i32 {u32} to float"))
+        else:
+            for k in (0, 1, 2, 3):
+                sh = w_var if k == 0 else emf.op(f"{pfx}_s{k}", f"lshr i64 {w_var}, {k * 16}")
+                u16 = emf.op(f"{pfx}_u{k}", f"trunc i64 {sh} to i16")
+                bf = emf.op(f"{pfx}_b{k}", f"bitcast i16 {u16} to bfloat")
+                vals.append(emf.op(f"{pfx}_f{k}", f"fpext bfloat {bf} to float"))
+        return tuple(vals)
+
+    def _combine(a: str, b: str, pfx: str) -> str:
+        if mk == "c0_sum":
+            return emf.f32_add(a, b, pfx)
+        if mk == "c0_max":
+            return emf.f32_max(a, b, pfx)
+        if mk == "c0_min":
+            return emf.f32_sel(emf.op(f"{pfx}_lt", f"fcmp fast olt float {a}, {b}"), a, b, pfx)
+        return b
+
+    def _fold_iter(iv: str, _c: tuple[str, ...]) -> tuple[str, ...]:
+        qw_in = emf.i32_or(emf.i32_shl(iv, 5, "fi5"), "%lane", "fqin")
+        qw_in64 = emf.zext32(qw_in, "fq64")
+        loc_qw = emf.i64_add(fpg_qw, qw_in64, "lqw")
+        lp = emf.op("lp", f"getelementptr inbounds i64, i64 addrspace(1)* %LOCAL_IN, i64 {loc_qw}")
+        lw = emf.op("lw", f"call i64 @air.load.system_coherent.volatile.i64.p1i64(i64 addrspace(1)* noundef align 8 {lp}) #9")
+        init_vals = _unpack_i64(lw, "lv")
+
+        def _peer_fold(p_iv: str, acc: tuple[str, ...]) -> tuple[str, ...]:
+            pp = emf.op("pp", f"load i32, i32 addrspace(3)* {emf.tg_gep(tg_phys, 32, 'i32', emf.zext32(p_iv, 'fp64'), 'ftgp')}, align 4")
+            in_b0 = emf.i32_cmp("ult", pp, "%bank_pg", "ib0")
+            rel_p = emf.i32_sel(in_b0, pp, emf.i32_sub(pp, "%bank_pg", "rp", flags=""), "rlp")
+            rem_qw = emf.i64_add(emf.op("rqb", f"shl nuw i64 {emf.zext32(rel_p, 'rp64')}, 9"), qw_in64, "rqw")
+
+            def _ld_b0() -> str:
+                p0 = emf.op("a0p", f"getelementptr inbounds i64, i64 addrspace(1)* %ARENA0, i64 {rem_qw}")
+                return emf.op("a0v", f"call i64 @air.load.system_coherent.volatile.i64.p1i64(i64 addrspace(1)* noundef align 8 {p0}) #9")
+
+            def _ld_b1() -> str:
+                p1 = emf.op("a1p", f"getelementptr inbounds i64, i64 addrspace(1)* %ARENA1, i64 {rem_qw}")
+                return emf.op("a1v", f"call i64 @air.load.system_coherent.volatile.i64.p1i64(i64 addrspace(1)* noundef align 8 {p1}) #9")
+
+            tb, fb, mb_lbl = emf.lbl("b0"), emf.lbl("b1"), emf.lbl("bm")
+            emf.cbr(in_b0, tb, fb)
+            emf.label(tb)
+            v0 = _ld_b0()
+            tb_end = emf.cur_block
+            emf.br(mb_lbl)
+            emf.label(fb)
+            v1 = _ld_b1()
+            fb_end = emf.cur_block
+            emf.br(mb_lbl)
+            emf.label(mb_lbl)
+            rw = emf.op("rw", f"phi i64 [ {v0}, %{tb_end} ], [ {v1}, %{fb_end} ]")
+            rv = _unpack_i64(rw, "rv")
+            return tuple(_combine(acc[k], rv[k], f"cb{k}") for k in range(n_lanes_el))
+
+        folded = emf.emit_for_loop(0, "%n_peers", 1, _peer_fold, carried=tuple((f"a{k}", "float", init_vals[k]) for k in range(n_lanes_el)), pfx="pf")
+        ebase = emf.op("eb", f"shl nuw i64 {loc_qw}, {1 if is_f32 else 2}")
+        out_atom = TensorAtom.FP32 if is_f32 else TensorAtom.BF16
+        for k in range(n_lanes_el):
+            eidx = ebase if k == 0 else emf.i64_add(ebase, k, f"ei{k}")
+            emf.emit_if(emf.op(f"eok{k}", f"icmp ult i64 {eidx}, {tot_el64}"), lambda ei=eidx, fv=folded[k], kk=k: emf.store_elem_f32("%OUT", ei, fv, out_atom, f"so{kk}"), pfx=f"wo{k}")
+        return ()
+
+    emf.emit_for_loop(0, 16, 1, _fold_iter, carried=(), pfx="fl")
+    emf.br(f_ret)
+    sp_fold, ir_fold = emf.finish_kernel(f_args, f_ret)
+
+    mb = AirModuleBuilder(resolved, module_name=f"mesh0_direct_xfer_{tag}")
+    mb._register(sp_kick, ir_kick)
+    mb._register(sp_fold, ir_fold)
+    return compile_air_metallib(mb.build_ir(), resolved, validate=validate), (kick_name, fold_name)
+
+
 __all__ = [
     "TileAirLoweringReport",
     "compile_chunked_c2_affine_scan_air_metallib",
+    "compile_mesh0_direct_transfer_metallib",
     "compile_split_reduction_air_metallib",
     "compile_tile_monoid_air_metallib",
     "lower_coded_ir_to_air",

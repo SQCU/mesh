@@ -159,15 +159,29 @@ class CompiledFXMetal:
         wall_ms = (time.perf_counter() - t0) * 1000.0
         return wall_ms / float(steps), wall_ms, []
 
-    def submit_step(self, step_idx: int = 0) -> int:
-        self.run(n_steps=1, warm_steps=0)
-        return int(step_idx)
+    def submit_step(self, *inputs: torch.Tensor) -> Any:
+        return self._executor.submit_step(*inputs)
 
-    def wait_step(self, cb_handle: int) -> None:
-        del cb_handle
+    def wait_step(self, pending: Any) -> Any:
+        out = self._executor.wait_step(pending)
+        if out is None:
+            self._last_outputs = []
+        elif isinstance(out, tuple):
+            self._last_outputs = list(out)
+        else:
+            self._last_outputs = [out]
+        return out
+
+    def run_steps(self, step_inputs: Sequence[torch.Tensor | Sequence[torch.Tensor]], *, max_in_flight: int | None = None) -> Any:
+        return self._executor.run_steps(step_inputs, max_in_flight=max_in_flight)
+
+    @property
+    def direct_ring_summary(self) -> dict[str, Any]:
+        return self._executor.direct_ring_summary
 
     def barrier(self) -> None:
-        return None
+        if self._executor._direct_ring is not None:
+            self._executor._direct_ring.barrier()
 
     def close(self) -> None:
         self._executor.close()
