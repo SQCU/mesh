@@ -177,6 +177,8 @@ struct link {
   uint64_t nhi_rx_wr[MESH_NHI_MAX_LANES][MESH_NHI_WR_RING];
   uint32_t nhi_tx_h[MESH_NHI_MAX_LANES],nhi_tx_t[MESH_NHI_MAX_LANES];
   uint32_t nhi_rx_h[MESH_NHI_MAX_LANES],nhi_rx_t[MESH_NHI_MAX_LANES];
+  uint32_t nhi_rx_unrung[MESH_NHI_MAX_LANES];
+  uint64_t nhi_path_cfg[MESH_NHI_MAX_LANES];
 };
 /* design/transport.md section 14, "A process a port": the messages between the bridge's parent and a port's child on
    their socket pair (a stream, AF_UNIX having no SOCK_SEQPACKET here: each a whole struct child_message), each

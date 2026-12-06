@@ -166,6 +166,11 @@ def _bind_mesh0_ring_symbols(lib: ctypes.CDLL, ctx_ptr_ty: Any) -> None:
     lib.mesh_static_desc_free.restype = None
     lib.mesh_switch_query_dma_caps.argtypes = [ctx_ptr_ty, u32, u32, u32, u32, ctypes.POINTER(_MeshDmaCaps)]
     lib.mesh_switch_query_dma_caps.restype = None
+    if hasattr(lib, "mesh_switch_query_dma_caps_for_peers"):
+        lib.mesh_switch_query_dma_caps_for_peers.argtypes = [
+            ctx_ptr_ty, ctypes.POINTER(u32), u32, u32, u32, u32, u32, ctypes.POINTER(_MeshDmaCaps),
+        ]
+        lib.mesh_switch_query_dma_caps_for_peers.restype = None
     lib.mesh_alloc.argtypes = [ctx_ptr_ty, u32, ci, ctypes.POINTER(u32), ctypes.POINTER(u32)]
     lib.mesh_alloc.restype = ci
     lib.mesh_clear_indices.argtypes = [ctx_ptr_ty, ctypes.POINTER(u32), u32]
@@ -252,9 +257,27 @@ class Mesh0DirectRingSession:
         self.gpu_ring_u64_off = int(ri.gpu_ring_u64_off)
         self.port_u64_off = tuple(int(ri.port_u64_off[p]) for p in range(_MESH_PORTS))
 
-        # 2. Query live hardware DMA driver capabilities (Direct-NHI vs ibv).
+        # 2. Open rendezvous coordinator across all world_size ranks first so peer_nodes are known.
+        cid = (comm_id or _derive_comm_id(self.world_size, graph_sig)).encode("utf-8")
+        c_ptr = int(self._lib.mesh_coord_open(ctypes.byref(self._ctx), self.rank, self.world_size, cid, self.timeout_ms) or 0)
+        if not c_ptr:
+            self.close()
+            raise RuntimeError(f"mesh_coord_open failed (rank={self.rank}, world_size={self.world_size}, comm={cid!r})")
+        self._coord = c_ptr
+        self.rank_nodes = tuple(int(self._lib.mesh_coord_node(self._coord, r)) for r in range(self.world_size))
+        self.peer_ranks = tuple(r for r in range(self.world_size) if r != self.rank)
+        self.peer_nodes = tuple(self.rank_nodes[r] for r in self.peer_ranks)
+
+        # 3. Query live hardware DMA driver capabilities scoped to active peer_nodes (Direct-NHI vs ibv).
         raw_caps = _MeshDmaCaps()
-        self._lib.mesh_switch_query_dma_caps(ctypes.byref(self._ctx), self.gen_slots, _MAX_ROW_STRIPS, int(gpu_cores), 32768, ctypes.byref(raw_caps))
+        if self.peer_nodes and hasattr(self._lib, "mesh_switch_query_dma_caps_for_peers"):
+            pn_arr = (ctypes.c_uint32 * len(self.peer_nodes))(*(int(x) for x in self.peer_nodes))
+            self._lib.mesh_switch_query_dma_caps_for_peers(
+                ctypes.byref(self._ctx), pn_arr, len(self.peer_nodes),
+                self.gen_slots, _MAX_ROW_STRIPS, int(gpu_cores), 32768, ctypes.byref(raw_caps),
+            )
+        else:
+            self._lib.mesh_switch_query_dma_caps(ctypes.byref(self._ctx), self.gen_slots, _MAX_ROW_STRIPS, int(gpu_cores), 32768, ctypes.byref(raw_caps))
         self.caps = LiveMeshDmaCaps(
             page_bytes=int(raw_caps.page_bytes) or _MESH_PAGE_BYTES,
             bulk_stride_pages=int(raw_caps.bulk_stride_pages) or 8,
@@ -269,7 +292,7 @@ class Mesh0DirectRingSession:
             is_direct_nhi=float(raw_caps.doorbell_alpha_us) < 0.05,
         )
 
-        # 3. Create zero-copy Metal views over /mesh0 W table, banked P arena, and direct_rings.
+        # 4. Create zero-copy Metal views over /mesh0 W table, banked P arena, and direct_rings.
         self.gpu_ring_buf, self.gpu_ring_bias = self._wrap_nocopy(int(ri.base_ptr), int(ri.map_bytes))
         self.table_buf, self.table_bias = self._wrap_nocopy(m_base + int(hdr.table_off), self.table_entries * 8)
 
@@ -287,17 +310,6 @@ class Mesh0DirectRingSession:
             self.arena1_buf, self.arena1_bias = self._wrap_nocopy(data_base + self.bank_pages * _MESH_PAGE_BYTES, rem_pages * _MESH_PAGE_BYTES)
         else:
             self.arena1_buf, self.arena1_bias = self.arena0_buf, self.arena0_bias
-
-        # 4. Open rendezvous coordinator across all world_size ranks.
-        cid = (comm_id or _derive_comm_id(self.world_size, graph_sig)).encode("utf-8")
-        c_ptr = int(self._lib.mesh_coord_open(ctypes.byref(self._ctx), self.rank, self.world_size, cid, self.timeout_ms) or 0)
-        if not c_ptr:
-            self.close()
-            raise RuntimeError(f"mesh_coord_open failed (rank={self.rank}, world_size={self.world_size}, comm={cid!r})")
-        self._coord = c_ptr
-        self.rank_nodes = tuple(int(self._lib.mesh_coord_node(self._coord, r)) for r in range(self.world_size))
-        self.peer_ranks = tuple(r for r in range(self.world_size) if r != self.rank)
-        self.peer_nodes = tuple(self.rank_nodes[r] for r in self.peer_ranks)
 
     def _wrap_nocopy(self, ptr: int, nbytes: int) -> tuple[Any, int]:
         aligned_ptr, bias, map_len = _align_nocopy_region(ptr, nbytes)
@@ -340,7 +352,7 @@ class Mesh0DirectRingSession:
             return max((s for s in valid if s <= fs), default=1)
         # Minimize marginal overlap tail: doorbell_alpha_us * S + wire_payload_us / S.
         # Under Direct-NHI (0.015 us doorbell) this naturally selects deeper streaming than ibv (0.190 us).
-        wire_bw_gbps = 8.0 if self.caps.hop_alpha_us < 2.5 else 4.0
+        wire_bw_gbps = 9.4 if (self.caps.hop_alpha_us < 2.5 or (not self.caps.is_direct_nhi and self.caps.hop_alpha_us < 4.6)) else 3.8
         payload_us = (ppf * self.caps.page_bytes) / (wire_bw_gbps * 1e3)
         best_s = 1
         best_cost = self.caps.doorbell_alpha_us + payload_us
@@ -795,7 +807,7 @@ fl_b:
   %fq64 = zext i32 %fqin to i64
   %lqw = add nuw i64 %fpg_qw, %fq64
   %lp = getelementptr inbounds i64, i64 addrspace(1)* %LOCAL_IN, i64 %lqw
-  %lw = call i64 @air.load.system_coherent.volatile.i64.p1i64(i64 addrspace(1)* noundef align 8 %lp) #9
+  %lw = load i64, i64 addrspace(1)* %lp, align 8
 {lu_ir}
   br label %pf_h
 pf_h:

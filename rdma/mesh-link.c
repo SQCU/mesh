@@ -1578,34 +1578,41 @@ static const struct mesh_edge_driver edge_drv_ibv={
 static void nhi_close(struct link *l){
   for(uint32_t k=0;k<MESH_NHI_MAX_LANES;k++)mesh_nhi_close(&l->nhi[k]);
 }
-static void nhi_poller_init(struct link *l){
-  (void)l;
-  mesh_nhi_promote_pcore();
-}
 static int nhi_make(struct link *l){
   int error=0;
+  uint32_t max_rs=2048u;
   for(uint32_t k=0;k<MESH_LINK_LANES;k++)l->qpn[k]=UINT32_MAX;
   for(uint32_t k=0;k<MESH_NHI_MAX_LANES && !error;k++){
     if(!(l->plan>>k&1u))continue;
-    if(mesh_nhi_alloc(&l->nhi[k],l->nhi_ctrl,2048u,MESH_NHI_FLAGS_FC_DEFER)!=0){error=EIO;break;}
+    uint32_t rs=(k==1u)?4096u:2048u;
+    if(mesh_nhi_alloc(&l->nhi[k],l->nhi_ctrl,rs,MESH_NHI_FLAGS_FC_DEFER)!=0){
+      rs=2048u;
+      if(mesh_nhi_alloc(&l->nhi[k],l->nhi_ctrl,rs,MESH_NHI_FLAGS_FC_DEFER)!=0){error=EIO;break;}
+    }
+    if(rs>max_rs)max_rs=rs;
     l->qpn[k]=0x4e484900u|k;
   }
   if(!error)error=link_lapsed(l);
   if(error){nhi_close(l);return error;}
   l->psn=0u;
-  l->share=(struct frames){2032u};
+  l->share=(struct frames){max_rs-16u};
   return 0;
 }
 static int nhi_connect(struct link *l,const struct child_message *heard){
-  (void)heard;
   const uint32_t plan=l->plan;
   const int lower=(M->node<l->peer);
+  const int is_tb5=(heard && heard->bandwidth>=UINT64_C(60000000000));
   int error=0;
   for(uint32_t k=0;k<MESH_NHI_MAX_LANES && !error;k++){
     if(!(plan>>k&1u))continue;
     const uint16_t tx_hop=(uint16_t)(lower?(MESH_NHI_BASE_HOP+2u*k):(MESH_NHI_BASE_HOP+1u+2u*k));
     const uint16_t rx_hop=(uint16_t)(lower?(MESH_NHI_BASE_HOP+1u+2u*k):(MESH_NHI_BASE_HOP+2u*k));
-    if(mesh_nhi_path_phase(&l->nhi[k],l->nhi_port,tx_hop,rx_hop,0ULL,1u)!=0)error=EIO;
+    uint64_t pcfg=(k==1u && is_tb5)?MESH_NHI_PATH_CFG_TB5_BULK:0ULL;
+    if(mesh_nhi_path_phase(&l->nhi[k],l->nhi_port,tx_hop,rx_hop,pcfg,1u)!=0){
+      if(pcfg!=0ULL && mesh_nhi_path_phase(&l->nhi[k],l->nhi_port,tx_hop,rx_hop,0ULL,1u)==0)pcfg=0ULL;
+      else error=EIO;
+    }
+    l->nhi_path_cfg[k]=pcfg;
   }
   if(!error)error=link_lapsed(l);
   if(!error)usleep(300000);
@@ -1613,13 +1620,14 @@ static int nhi_connect(struct link *l,const struct child_message *heard){
     if(!(plan>>k&1u))continue;
     const uint16_t tx_hop=(uint16_t)(lower?(MESH_NHI_BASE_HOP+2u*k):(MESH_NHI_BASE_HOP+1u+2u*k));
     const uint16_t rx_hop=(uint16_t)(lower?(MESH_NHI_BASE_HOP+1u+2u*k):(MESH_NHI_BASE_HOP+2u*k));
-    if(mesh_nhi_path_phase(&l->nhi[k],l->nhi_port,tx_hop,rx_hop,0ULL,2u)!=0 ||
+    if(mesh_nhi_path_phase(&l->nhi[k],l->nhi_port,tx_hop,rx_hop,l->nhi_path_cfg[k],2u)!=0 ||
        mesh_nhi_start_map(&l->nhi[k])!=0 ||
        mesh_nhi_pin_arena(&l->nhi[k],wire.data,(uint64_t)wire.length)!=0){
       error=EIO;
     }
     l->nhi_tx_h[k]=l->nhi_tx_t[k]=0;
     l->nhi_rx_h[k]=l->nhi_rx_t[k]=0;
+    l->nhi_rx_unrung[k]=0;
   }
   if(!error)error=link_lapsed(l);
   if(error)nhi_close(l);
@@ -1652,7 +1660,17 @@ static int nhi_post_rx(struct link *l,uint32_t j,const uint32_t *page,uint32_t n
     l->nhi_rx_wr[j][l->nhi_rx_t[j]++&(MESH_NHI_WR_RING-1u)]=((uint64_t)j<<48)|((first+k)&((UINT64_C(1)<<48)-1));
     posted++;
   }
-  if(posted)mesh_nhi_ring_rx(ch);
+  if(posted){
+    l->nhi_rx_unrung[j]+=posted;
+    const uint32_t total_wrs=l->nhi_rx_t[j]-l->nhi_rx_h[j];
+    const uint32_t hw_armed=(total_wrs>l->nhi_rx_unrung[j])?(total_wrs-l->nhi_rx_unrung[j]):0u;
+    const uint32_t batch=(f==8u)?8u:16u;
+    const uint32_t half_ring=ch->ring_size/(2u*f);
+    if(l->nhi_rx_unrung[j]>=batch || hw_armed<half_ring){
+      mesh_nhi_ring_rx(ch);
+      l->nhi_rx_unrung[j]=0u;
+    }
+  }
   *made=posted;
   return error;
 }
@@ -1707,10 +1725,10 @@ static int nhi_post_tx(struct link *l,uint32_t j,uint64_t first,uint32_t n,uint3
         mesh_nhi_post_tx_2frag(ch,(uint64_t)pg*MESH_PAGE_BYTES,4u,
           (uint64_t)(pg+1u)*MESH_PAGE_BYTES,MESH_PAGE_BYTES);
       }else{
-        mesh_nhi_post_tx_off(ch,(uint64_t)pg*MESH_PAGE_BYTES,(uint32_t)fbytes);
+        mesh_nhi_post_tx_bulk(ch,(uint64_t)pg*MESH_PAGE_BYTES,(uint32_t)fbytes);
       }
     }else{
-      mesh_nhi_post_tx_off(ch,(uint64_t)pg*MESH_PAGE_BYTES,(uint32_t)fbytes);
+      mesh_nhi_post_tx_bulk(ch,(uint64_t)pg*MESH_PAGE_BYTES,(uint32_t)fbytes);
     }
     l->nhi_tx_wr[j][l->nhi_tx_t[j]++&(MESH_NHI_WR_RING-1u)]=((uint64_t)j<<48)|((first+k)&((UINT64_C(1)<<48)-1));
     posted++;
@@ -1770,24 +1788,22 @@ static int nhi_poll_tx(struct link *l,uint32_t served,struct ibv_wc *done,int ca
     const uint32_t avail=l->nhi_tx_t[j]-l->nhi_tx_h[j];
     if(!avail)continue;
     const uint32_t f=mesh_switch_lane_frames(j);
-    const uint32_t rem=(uint32_t)(cap-count);
-    const uint32_t lim=avail<rem?avail:rem;
-    const uint32_t ready=mesh_nhi_tx_ready_count(ch,f,lim);
+    const uint32_t ready=mesh_nhi_tx_ready_count(ch,f,avail);
     if(!ready)continue;
     __asm__ volatile("dmb ishld" ::: "memory");
     const uint16_t mask=ch->mask;
     uint16_t cons=ch->tx_cons;
+    uint32_t err=0u;
+    uint64_t last_wid=0u;
     for(uint32_t w=0;w<ready;w++){
-      uint32_t err=0;
-      for(uint32_t q=0;q<f;q++){
-        const uint16_t idx=(uint16_t)((cons+q)&mask);
-        if(ch->tx_ring[idx].err!=0u)err=ch->tx_ring[idx].err;
-      }
+      const uint16_t last_idx=(uint16_t)((cons+f-1u)&mask);
+      err=ch->tx_ring[last_idx].err;
       cons=(uint16_t)((cons+f)&mask);
-      const uint64_t wid=l->nhi_tx_wr[j][l->nhi_tx_h[j]++&(MESH_NHI_WR_RING-1u)];
-      done[count++]=(struct ibv_wc){.wr_id=wid,.status=err?IBV_WC_GENERAL_ERR:IBV_WC_SUCCESS,.qp_num=l->qpn[j]};
+      last_wid=l->nhi_tx_wr[j][l->nhi_tx_h[j]++&(MESH_NHI_WR_RING-1u)];
+      if(__builtin_expect(err!=0u,0))break;
     }
     ch->tx_cons=cons;
+    done[count++]=(struct ibv_wc){.wr_id=last_wid,.status=err?IBV_WC_GENERAL_ERR:IBV_WC_SUCCESS,.qp_num=l->qpn[j]};
   }
   return count;
 }
@@ -1848,12 +1864,12 @@ static struct mesh_rx_meta nhi_rx_decode_meta(const struct ibv_wc *wc,uint32_t h
 static const struct mesh_edge_driver edge_drv_nhi={
   .name="direct-nhi",
   .transport_flags=MESH_CABLE_DIRECT_NHI,
-  .default_wr_depth=254u,
+  .default_wr_depth=510u,
   .clk_sample_mask=63u,
   .make=nhi_make,
   .connect=nhi_connect,
   .close=nhi_close,
-  .poller_init=nhi_poller_init,
+  .poller_init=NULL,
   .lane_limits=nhi_lane_limits,
   .tx_room=nhi_tx_room,
   .post_rx=nhi_post_rx,

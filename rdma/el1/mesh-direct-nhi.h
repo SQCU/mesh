@@ -32,6 +32,7 @@ _Static_assert(sizeof(struct mesh_nhi_desc) == 16, "NHI descriptor must be 16 by
 
 #define MESH_NHI_FLAGS_FC_DEFER   0x1Au
 #define MESH_NHI_FLAGS_NFC_DEFER  0x18u
+#define MESH_NHI_PATH_CFG_TB5_BULK 0x00806001F03FULL
 #define MESH_NHI_MAX_EXTENTS      128u
 #define MESH_NHI_MAX_PIN_BYTES    (256ULL * 1024ULL * 1024ULL)
 #define MESH_NHI_MAX_LANES        2u
@@ -198,6 +199,28 @@ static inline void mesh_nhi_post_tx_off(struct mesh_nhi_chan *ch, uint64_t arena
 	ch->tx_prod = (uint16_t)((p + 1u) & m);
 }
 
+/* Queue multi-fragment TX descriptors with RS only on the final descriptor (1 DD writeback per WR). */
+static inline void mesh_nhi_post_tx_bulk(struct mesh_nhi_chan *ch, uint64_t arena_off, uint32_t len) {
+	const uint16_t m = ch->mask;
+	uint16_t p = ch->tx_prod;
+	uint64_t off = arena_off;
+	uint32_t rem = len;
+	while (rem > 4096u) {
+		volatile struct mesh_nhi_desc *d = &ch->tx_ring[p];
+		d->iova = mesh_nhi_tx_iova(ch, off);
+		d->ctrl = MESH_NHI_CTRL_SOF1 | MESH_NHI_CTRL_EOF2;
+		d->err = 0u;
+		off += 4096ULL;
+		rem -= 4096u;
+		p = (uint16_t)((p + 1u) & m);
+	}
+	volatile struct mesh_nhi_desc *d = &ch->tx_ring[p];
+	d->iova = mesh_nhi_tx_iova(ch, off);
+	d->ctrl = MESH_NHI_CTRL_RS | MESH_NHI_CTRL_SOF1 | MESH_NHI_CTRL_EOF3 | (rem & 0xFFFu);
+	d->err = 0u;
+	ch->tx_prod = (uint16_t)((p + 1u) & m);
+}
+
 static inline void mesh_nhi_post_tx_2frag(struct mesh_nhi_chan *ch,
                                           uint64_t off0, uint32_t len0,
                                           uint64_t off1, uint32_t len1) {
@@ -206,7 +229,7 @@ static inline void mesh_nhi_post_tx_2frag(struct mesh_nhi_chan *ch,
 	const uint16_t p1 = (uint16_t)((p0 + 1u) & m);
 	volatile struct mesh_nhi_desc *d0 = &ch->tx_ring[p0];
 	d0->iova = mesh_nhi_tx_iova(ch, off0);
-	d0->ctrl = MESH_NHI_CTRL_RS | MESH_NHI_CTRL_SOF1 | MESH_NHI_CTRL_EOF2 | (len0 & 0xFFFu);
+	d0->ctrl = MESH_NHI_CTRL_SOF1 | MESH_NHI_CTRL_EOF2 | (len0 & 0xFFFu);
 	d0->err = 0u;
 	volatile struct mesh_nhi_desc *d1 = &ch->tx_ring[p1];
 	d1->iova = mesh_nhi_tx_iova(ch, off1);

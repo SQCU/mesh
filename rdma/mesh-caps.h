@@ -107,6 +107,10 @@ static inline int mesh_caps_verify_crossing_plan(const struct mesh_dma_caps *cap
 }
 
 struct mesh_ctx;
+void mesh_switch_query_dma_caps_for_peers(struct mesh_ctx *ctx, const uint32_t *peer_nodes, uint32_t n_peers,
+                                          uint32_t gen_slots, uint32_t max_row_strips,
+                                          uint32_t gpu_cores, uint32_t gpu_sram_bytes,
+                                          struct mesh_dma_caps *out);
 void mesh_switch_query_dma_caps(struct mesh_ctx *ctx, uint32_t gen_slots, uint32_t max_row_strips,
                                 uint32_t gpu_cores, uint32_t gpu_sram_bytes,
                                 struct mesh_dma_caps *out);
