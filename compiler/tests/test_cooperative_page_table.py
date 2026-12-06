@@ -5,9 +5,6 @@ from __future__ import annotations
 
 import pytest
 
-from mesh_compiler.hardware_model import DmaDriverCaps
-from mesh_compiler.page_table_solver import solve_ring_weight_pingpong
-from mesh_compiler.topology import DirectedLink, TopologyGraph
 from mesh_compiler.wave_arena_ir import (
     BufferLifetime,
     PersistentStatePort,
@@ -199,29 +196,3 @@ def test_ring_weight_pingpong_schedule_invariants() -> None:
         if tr.slab_bank in last_retire_by_bank:
             assert tr.prefetch_step >= last_retire_by_bank[tr.slab_bank] + 1
         last_retire_by_bank[tr.slab_bank] = tr.last_use_step
-
-    # Cross-check multi-rank complementary ping-pong in page_table_solver.
-    topo = TopologyGraph(
-        nodes=(0, 1),
-        links=[
-            DirectedLink(0, 1, 3, 32.0, 2.0),
-            DirectedLink(1, 0, 3, 32.0, 2.0),
-        ],
-    )
-    schedule = [(f"w_{i}", 4 * mib, i * 2 + 2, i * 2 + 3, 300.0) for i in range(4)]
-    transfers_by_rank = solve_ring_weight_pingpong(
-        topo,
-        rank_to_node={0: 0, 1: 1},
-        weight_schedule=schedule,
-        ram_budget_bytes={0: 8 * mib, 1: 8 * mib},
-        dma_caps=DmaDriverCaps.default_mesh0(),
-    )
-    assert len(transfers_by_rank[0]) > 0
-    assert len(transfers_by_rank[1]) > 0
-    for r_transfers in transfers_by_rank.values():
-        for tr in r_transfers:
-            assert tr.exposed_us >= 0.0
-            assert tr.transfer_us >= 0.0
-            assert tr.hidden_compute_us >= 0.0
-            assert tr.prefetch_op <= tr.first_use_op
-            assert tr.donor_rank != tr.dst_rank

@@ -18,7 +18,7 @@ from mesh_compiler.basis_gauge_types import (
     verify_solved_sync_edges,
 )
 from mesh_compiler.codec_optimizer import solve_representations
-from mesh_compiler.codec_registry import DataDomain
+from mesh_compiler.codec_algebra import DataDomain
 from mesh_compiler.eager_guard import allow_compiler_frontend
 from mesh_compiler.graph_lowering_dp import (
     STD_BF16_STATE,
@@ -129,7 +129,7 @@ def test_solved_tile_graph_sync_edges_and_typestate() -> None:
             src_op_id=first_edge.dst_op_id,
             dst_op_id=first_edge.src_op_id,
         )
-        with pytest.raises(SyncTypestateError, match="causal topological order"):
+        with pytest.raises(SyncTypestateError, match="causal order"):
             verify_solved_sync_edges([backward_cycle], op_ids)
 
         # Duplicate SyncEdge double-consume hazard must fail closed.
@@ -143,7 +143,7 @@ def test_solved_tile_graph_sync_edges_and_typestate() -> None:
             sync_domain=SyncDomainKind.COMPUTE_BARRIER,
             edge_name="bad_edge",
         )
-        with pytest.raises(SyncTypestateError, match="unknown src_op_id"):
+        with pytest.raises(SyncTypestateError, match="unknown op"):
             verify_solved_sync_edges([bogus], op_ids)
 
 
@@ -226,7 +226,7 @@ def test_shape_family_bucket_bundle_compiles_for_both_targets() -> None:
         assert sel_spec.bucket_id == "m16"
         assert sel_graph is bundle.solved_graphs["m16"]
 
-        with pytest.raises(ValueError, match="exceeds all compiled buckets"):
+        with pytest.raises(ValueError, match="exceeds compiled buckets"):
             bundle.select_bucket(m=128)
 
 

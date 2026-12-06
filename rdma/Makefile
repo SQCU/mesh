@@ -1,14 +1,12 @@
 # design/transport.md: the node's images, built in .build by `all`, which installs nothing; `install` renames each
 # that changed into rdma/, in IMAGES' order: the libraries first, the bridge's binary last
-IMAGES = libmesh.dylib libnccl-mesh.dylib libmesh-coreml.dylib libmesh-phase.dylib libmesh-graph.dylib libmesh-weight-stream.dylib mesh-stat mesh-switch-stat mesh-cluster mesh-heartbeat mesh-flow
+IMAGES = libmesh.dylib libnccl-mesh.dylib libmesh-graph.dylib mesh-stat mesh-switch-stat mesh-cluster mesh-heartbeat mesh-flow
 MESH_CODESIGN_IDENTITY ?= Mesh Bridge
 # every warning an error, but a deprecation in the installed binaries, which each node builds with its own SDK (a newer
 # one's deprecation must not leave a node's bridge unbuilt)
 WARN = -Wall -Wextra -Werror -Wno-error=deprecated-declarations
 # the region's headers every image includes (mesh.h includes the other two)
 MESH_H = mesh.h mesh-view.h mesh-call.h mesh-codec.h mesh-reduce.h mesh-coord.h
-# the routing policy's headers the bridge includes (mesh-switched.h includes route/route.h, which includes split.h)
-ROUTE_H = route/route.h route/split.h
 all: $(IMAGES:%=.build/%) .build/mesh-install-state
 # the bridge and mesh-stat read the region through libmesh: beside them once installed, and at ../rdma from $MESH_ROOT/bin
 LIBMESH = -L.build -lmesh -Wl,-rpath,@loader_path -Wl,-rpath,@loader_path/../rdma
@@ -49,14 +47,6 @@ NCCL_API = ncclMemAlloc ncclMemFree ncclGetVersion ncclGetUniqueId ncclCommInitR
 .build/libnccl-mesh.dylib: nccl-mesh.c nccl.h $(MESH_H) .build/libmesh.dylib Makefile
 	cc -O2 $(WARN) -dynamiclib -Wl,-install_name,@rpath/libnccl-mesh.dylib -Wl,-rpath,@loader_path \
 	  $(foreach f,$(NCCL_API),-Wl,-alias,_$(f),_p$(f)) -o $@ nccl-mesh.c -L.build -lmesh
-.build/libmesh-coreml.dylib: mesh-coreml.m Makefile
-	mkdir -p .build
-	cc -fobjc-arc -O2 $(WARN) -dynamiclib -Wl,-install_name,@rpath/libmesh-coreml.dylib -o $@ mesh-coreml.m \
-	  -framework CoreML -framework Foundation
-.build/libmesh-phase.dylib: mesh-phase.mm $(MESH_H) .build/libmesh.dylib Makefile
-	mkdir -p .build
-	clang++ -O2 -std=c++17 -fobjc-arc -shared -fPIC -o $@ mesh-phase.mm -L.build -lmesh -Wl,-rpath,@loader_path \
-	  -framework Metal -framework MetalPerformanceShaders -framework Foundation
 .build/mesh-sme2.o: mesh-sme2.c mesh-sme2.h Makefile
 	mkdir -p .build
 	cc -O3 -mcpu=apple-m4 -fPIC -c mesh-sme2.c -o $@
@@ -70,12 +60,6 @@ NCCL_API = ncclMemAlloc ncclMemFree ncclGetVersion ncclGetUniqueId ncclCommInitR
 	mkdir -p .build
 	clang++ -O3 -std=c++20 -fobjc-arc -shared -fPIC -Wl,-install_name,@rpath/libmesh-graph.dylib -o $@ mesh-graph.mm .build/mesh-sme2.o .build/mesh-as4-ane.o .build/mesh-gpu-ring.o -L.build -lmesh -Wl,-rpath,@loader_path \
 	  -framework Metal -framework MetalPerformanceShaders -framework Foundation -framework IOSurface
-.build/libmesh-weight-stream.dylib: mesh-weight-stream.c mesh-weight-stream.h $(MESH_H) .build/libmesh.dylib Makefile
-	mkdir -p .build
-	cc -O3 $(WARN) -dynamiclib -Wl,-install_name,@rpath/libmesh-weight-stream.dylib -o $@ mesh-weight-stream.c $(LIBMESH) -lpthread
-.build/libmesh-tile-transfer.dylib: mesh-tile-transfer.mm mesh-tile-transfer.h Makefile
-	mkdir -p .build
-	clang++ -O3 -std=c++20 -fobjc-arc -shared -fPIC -Wl,-install_name,@rpath/libmesh-tile-transfer.dylib -o $@ mesh-tile-transfer.mm -framework Metal -framework Foundation
 # design/transport.md: each built image whose bytes differ from the installed one's copied beside it and renamed into
 # place, in IMAGES' order, and the bridge's binary anew wherever libmesh changed; a running process keeps the files it
 # mapped, and the bridge runs a new binary once stopped by SIGTERM (bin/mesh-user.sh; design/transport.md section 9)
@@ -87,7 +71,7 @@ install: $(IMAGES:%=.build/%)
 	done
 # the built images; never an installed image (the launchd job's binary and the libraries clients map)
 clean:
-	rm -rf $(IMAGES:%=.build/%) .build/mesh-install-state .build/route-forward.o
+	rm -rf $(IMAGES:%=.build/%) .build/mesh-install-state
 graph: .build/libmesh-graph.dylib .build/libmesh.dylib
 	@for f in libmesh.dylib libmesh-graph.dylib; do \
 	  cmp -s .build/$$f $$f || { cp .build/$$f $$f.install && mv -f $$f.install $$f && echo "rdma/$$f installed"; }; \
