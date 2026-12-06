@@ -1132,6 +1132,8 @@ def _build_tile_air(op: SolvedTileOp, art: LoweredDispatchArtifact, prog: TileMo
         grid = (b * m, 1, 1)
     elif prog.kind == "repr_convert" and wg == 128:
         grid = (_ceil_div(_ceil_div(n, 64), 4), b * m, 1)
+    elif prog.kind == "pointwise" and any(ak == "gid_u1" for ak, _, _ in rep.arg_schema):
+        grid = (_ceil_div(b * m * n, wg), 1, 1)
     elif prog.kind in ("pointwise", "vector", "rope", "repr_convert", "recurrent_carry"):
         grid = (_ceil_div(n, 64), b * m, 1)
     elif rep.monoid_kind in ("affine_scan", "matrix_scan"):
