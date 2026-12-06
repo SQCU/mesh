@@ -9,6 +9,7 @@ from dataclasses import asdict, dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from .codec_algebra import CodecExpr
     from .compiled_plan import ScopedWorkspacePlan
     from .placement_ir import DeviceMesh
     from .tile_monoid_ir import ConcurrentTileTransferSchedule, FabricTileTransferSchedule, TileTransferGraph
@@ -171,6 +172,7 @@ class ProgramPageTableEntry:
     buffer_lifetimes: tuple[BufferLifetime, ...]
     slab_lifetimes: tuple[WaveSlabLifetime, ...] = ()
     persistent_ports: tuple[PersistentStatePort, ...] = ()
+    arena_plan: WaveArenaPlan | None = None
 
     def __post_init__(self) -> None:
         if not self.program_id:
@@ -424,23 +426,85 @@ def extract_slab_lifetimes_from_fabric_schedule(schedule: FabricTileTransferSche
 def infer_op_scratch_specs(
     op_step: int, op_id: str, lowering_isa_value: str, *, batch: int = 1, m: int = 0, n: int = 0,
     d_state: int = 0, head_dim: int = 0, q_len: int = 0, split_factor: int = 1,
-    needs_gate_up_scratch: bool = False, needs_fa4_lse_scratch: bool = False, align_bytes: int = 256,
+    needs_gate_up_scratch: bool = False, needs_fa4_lse_scratch: bool = False,
+    is_attention: bool = False, align_bytes: int = 256,
 ) -> tuple[OpScratchSpec, ...]:
     isa, b, sf = lowering_isa_value.strip().lower(), max(1, int(batch)), max(1, int(split_factor))
+    eff_q = q_len if q_len > 0 else m
+    eff_hd = head_dim if head_dim > 0 else n
+    split_reduce_is_attn = isa == "apple_air_split_reduce" and (is_attention or ((m <= 0 or n <= 0) and q_len > 0 and head_dim > 0))
+    split_kv_isa = isa in ("sm120_tc_splitkv_fa", "apple_air_nax_attn") or split_reduce_is_attn
+    split_k_isa = isa in ("sm120_tc_jit_splitk", "apple_air_nax_codec") or (isa == "apple_air_split_reduce" and not split_reduce_is_attn)
     rules = (
-        (isa == "sm120_tc_jit_splitk" and sf > 1 and m > 0 and n > 0, "splitk_partial", b * sf * m * n * 4),
+        (split_k_isa and sf > 1 and m > 0 and n > 0, "splitk_partial", b * sf * m * n * 4),
         (isa in ("sm120_c2_chunked", "apple_air_c2_chunked") and sf > 1 and d_state > 0, "c2_chunk_a", b * sf * d_state * 4),
         (isa in ("sm120_c2_chunked", "apple_air_c2_chunked") and sf > 1 and d_state > 0, "c2_chunk_b", b * sf * d_state * 4),
-        (isa == "sm120_tc_splitkv_fa" and sf > 1 and q_len > 0 and head_dim > 0, "splitkv_partial", b * sf * q_len * head_dim * 4),
-        (isa == "sm120_tc_splitkv_fa" and sf > 1 and q_len > 0 and head_dim > 0, "splitkv_lse", b * sf * q_len * 4),
+        (split_kv_isa and sf > 1 and eff_q > 0 and eff_hd > 0, "splitkv_partial", b * sf * eff_q * eff_hd * 4),
+        (split_kv_isa and sf > 1 and eff_q > 0 and eff_hd > 0, "splitkv_lse", b * sf * eff_q * 4),
         (needs_gate_up_scratch and m > 0 and n > 0, "gate_up_scratch", b * m * n * 2),
-        (needs_fa4_lse_scratch and q_len > 0, "fa4_lse", b * q_len * 4),
+        (needs_fa4_lse_scratch and eff_q > 0, "fa4_lse", b * eff_q * 4),
     )
     return tuple(OpScratchSpec(f"__scratch_{op_id}_{p}", int(op_step), int(sz), p, int(align_bytes)) for ok, p, sz in rules if ok)
 
 
 def scratch_specs_to_lifetimes(specs: Sequence[OpScratchSpec]) -> tuple[BufferLifetime, ...]:
     return tuple(BufferLifetime(s.scratch_id, s.size_bytes, s.op_step, s.op_step, s.align_bytes, pinned=True) for s in specs if s.size_bytes > 0)
+
+
+def _try_reuse_allocated_arenas(
+    programs: Sequence[ProgramPageTableEntry],
+    g_bufs: Sequence[BufferLifetime],
+    g_slabs: Sequence[WaveSlabLifetime],
+    *,
+    max_activation_bytes: int | None,
+    retire_guard_waves: int,
+) -> WaveArenaPlan | None:
+    if not g_bufs and not g_slabs:
+        return WaveArenaPlan((), (), 0, 0, 0, 0, ())
+    if not programs or any(p.arena_plan is None for p in programs):
+        return None
+    if len(programs) > 1:
+        if g_slabs:
+            return None
+        for i, pa in enumerate(programs):
+            for pb in programs[i + 1 :]:
+                if _steps_overlap(pa.phase_start, pa.phase_end, pb.phase_start, pb.phase_end):
+                    return None
+    raw_slots: list[ArenaSlotAssignment] = []
+    raw_slabs: list[WaveSlabSlotAssignment] = []
+    peak, unaliased, n_phys, hor = 0, 0, 0, 0
+    ckpts: list[str] = []
+    for prog in programs:
+        ap = prog.arena_plan
+        if ap is None:
+            return None
+        ps = int(prog.phase_start)
+        peak = max(peak, int(ap.peak_activation_bytes))
+        unaliased += int(ap.unaliased_activation_bytes)
+        n_phys = max(n_phys, int(ap.num_physical_slabs))
+        hor = max(hor, int(ap.slab_horizon_waves))
+        ckpts.extend(f"{prog.program_id}::{cid}" for cid in ap.checkpoint_ids)
+        for sl in ap.buffer_slots:
+            raw_slots.append(
+                ArenaSlotAssignment(
+                    f"{prog.program_id}::{sl.buf_id}", sl.slot_index, int(sl.byte_offset),
+                    int(sl.size_bytes), ps + int(sl.start_step), ps + int(sl.end_step),
+                )
+            )
+        for ss in ap.slab_slots:
+            raw_slabs.append(
+                WaveSlabSlotAssignment(
+                    f"{prog.program_id}::{ss.slab_id}", int(ss.physical_slab_idx), int(ss.byte_offset),
+                    ps + int(ss.publish_wave), ps + int(ss.retire_horizon_wave),
+                )
+            )
+    if max_activation_bytes is not None and peak > max(0, int(max_activation_bytes)):
+        return None
+    off_idx = {o: i for i, o in enumerate(sorted({s.byte_offset for s in raw_slots}))}
+    norm_slots = tuple(replace(s, slot_index=off_idx[s.byte_offset]) for s in raw_slots)
+    cand = WaveArenaPlan(norm_slots, tuple(raw_slabs), peak, unaliased, n_phys, hor, tuple(ckpts))
+    ok, _ = verify_wave_slab_safety(cand, g_bufs, g_slabs, retire_guard_waves=retire_guard_waves)
+    return cand if ok else None
 
 
 def pack_cooperative_page_table(
@@ -478,10 +542,15 @@ def pack_cooperative_page_table(
             sh = replace(s, slab_id=f"{prog.program_id}::{s.slab_id}", publish_wave=ps + int(s.publish_wave), max_peer_retire_wave=ps + int(s.max_peer_retire_wave))
             g_slabs.append(sh)
             s_by_id[sh.slab_id] = sh
-    arena = pass_allocate_wave_arena_slots(g_bufs, g_slabs, retire_guard_waves=retire_guard_waves, max_activation_bytes=max(0, int(max_total_bytes) - p_bytes) if max_total_bytes is not None else None)
-    ok, viols = verify_wave_slab_safety(arena, g_bufs, g_slabs, retire_guard_waves=retire_guard_waves)
-    if not ok:
-        raise RuntimeError("CooperativePageTablePlan verification failed: " + "; ".join(viols))
+    max_act_b = max(0, int(max_total_bytes) - p_bytes) if max_total_bytes is not None else None
+    reused = _try_reuse_allocated_arenas(programs, g_bufs, g_slabs, max_activation_bytes=max_act_b, retire_guard_waves=retire_guard_waves)
+    if reused is not None:
+        arena = reused
+    else:
+        arena = pass_allocate_wave_arena_slots(g_bufs, g_slabs, retire_guard_waves=retire_guard_waves, max_activation_bytes=max_act_b)
+        ok, viols = verify_wave_slab_safety(arena, g_bufs, g_slabs, retire_guard_waves=retire_guard_waves)
+        if not ok:
+            raise RuntimeError("CooperativePageTablePlan verification failed: " + "; ".join(viols))
     pb_offs: dict[str, dict[str, int]] = {p.program_id: {} for p in programs}
     for sl in arena.buffer_slots:
         pid, orig = b_orig[sl.buf_id]
@@ -635,9 +704,9 @@ class TenancyConfig:
     ep_size: int = 1
     cp_size: int = 1
     dp_size: int = 1
-    sliding_kv_codec: str = "sw_had6_v1"
-    global_kv_codec: str = "keqv_bs46_v1"
-    lm_head_codec: str = "lm_head_bs_lt8_v1"
+    sliding_kv_codec: str | CodecExpr = "sw_had6_v1"
+    global_kv_codec: str | CodecExpr = "keqv_bs46_v1"
+    lm_head_codec: str | CodecExpr = "lm_head_bs_lt8_v1"
     workspace_bytes: int = 128 * 1024 * 1024
     ep_backend: str = ""
     ipc_workspace: ScopedWorkspacePlan | None = None
@@ -698,14 +767,75 @@ class VRAMBreakdown:
     total_used_bytes: int
 
 
+def _resolve_vram_codec_expr(codec: str | Any, *, head_dim: int = 512, hidden_size: int = 2816) -> CodecExpr:
+    from .codec_algebra import (
+        BlockSplitSum, CodecAtom, DiagonalGauge, KVCacheCodec, OrthoWrap,
+        RecurrentCarryCodec, ResidualCode, SparseOutlierSplit, StreamLutCode,
+        SubspaceSplitSum, WireCodecExpr, infer_wire_codec_expr,
+        make_fractional_rope_kv_codec, make_lm_head_block_split_codec,
+    )
+
+    if isinstance(codec, (CodecAtom, StreamLutCode, DiagonalGauge, OrthoWrap, SparseOutlierSplit, BlockSplitSum, SubspaceSplitSum, ResidualCode, RecurrentCarryCodec, KVCacheCodec, WireCodecExpr)):
+        return codec
+    low = str(codec).strip().lower()
+    if ("blocksplit" in low and "rope" in low) or "bs46" in low or "kalomaze" in low:
+        return make_fractional_rope_kv_codec(head_dim)
+    if "blocksplit" in low or "lm_head" in low:
+        return make_lm_head_block_split_codec(hidden_size)
+    return infer_wire_codec_expr(str(codec), -1.0, "fwht64" if ("had" in low or "lut" in low) else "id")
+
+
+def _detached_lm_head_bytes(lm_head_codec: str | Any, embed_b: int, hidden_size: int) -> int:
+    from .codec_algebra import AtomKind, CodecAtom, WireCodecExpr, effective_bpe, unwrap_codec_transforms
+
+    if embed_b <= 0:
+        return 0
+    expr = _resolve_vram_codec_expr(lm_head_codec, hidden_size=hidden_size)
+    core: Any = expr.payload if isinstance(expr, WireCodecExpr) else expr
+    core = unwrap_codec_transforms(core).core
+    if isinstance(core, CodecAtom) and core.kind in (AtomKind.BF16, AtomKind.FP32, AtomKind.ZERO):
+        return 0
+    bpe = float(effective_bpe(expr))
+    return int(round(float(embed_b) * (min(16.0, max(0.0, bpe)) / 16.0))) if bpe > 0.0 else 0
+
+
+def _kv_extra_slot_bytes_per_head(kv_codec: str | Any, head_dim: int, *, is_keqv: bool) -> int:
+    from .abi_schema import ScaleFmt
+    from .codec_algebra import (
+        BlockSplitSum, KVCacheCodec, RecurrentCarryCodec, ResidualCode,
+        SparseOutlierSplit, StreamLutCode, WireCodecExpr, unwrap_codec_transforms,
+    )
+
+    nv = 1 if is_keqv else 2
+
+    def _walk(e: Any) -> int:
+        cur: Any = e.payload if isinstance(e, WireCodecExpr) else e
+        cur = unwrap_codec_transforms(cur).core
+        if isinstance(cur, StreamLutCode):
+            return (4 * nv) if cur.scale_fmt == ScaleFmt.PER_ROW_FP32 else 0
+        if isinstance(cur, SparseOutlierSplit):
+            return _walk(cur.bulk) + _walk(cur.outlier)
+        if isinstance(cur, BlockSplitSum):
+            return sum(_walk(s.codec) for s in cur.strata if int(s.width) > 0)
+        if isinstance(cur, ResidualCode):
+            return _walk(cur.base) + _walk(cur.residual)
+        if isinstance(cur, RecurrentCarryCodec):
+            return _walk(cur.base) + _walk(cur.carry)
+        if isinstance(cur, KVCacheCodec):
+            return _walk(cur.cold)
+        return 0
+
+    return _walk(_resolve_vram_codec_expr(kv_codec, head_dim=head_dim))
+
+
 def kv_slot_bytes_per_head(codec_id: str | Any, head_dim: int, *, is_keqv: bool) -> int:
     from .abi_schema import kv_slot_bytes
-    from .codec_algebra import effective_bpe
+    from .codec_algebra import KVCacheCodec, effective_bpe
     from .placement_ir import PlacementTypeError
 
     if not isinstance(codec_id, str):
-        nv = 1 if is_keqv else 2
-        return round(nv * head_dim * effective_bpe(codec_id) / 8.0)
+        nv = 2 if isinstance(codec_id, KVCacheCodec) else (1 if is_keqv else 2)
+        return round(nv * head_dim * effective_bpe(codec_id) / 8.0) + _kv_extra_slot_bytes_per_head(codec_id, head_dim, is_keqv=is_keqv)
     if (fixed := (_KEQV_SLOT_BYTES if is_keqv else _SW_SLOT_BYTES).get(codec_id)) is not None:
         return fixed
     nv = 1 if is_keqv else 2
@@ -725,14 +855,16 @@ def compute_vram_breakdown(model: ModelWeightSpec, tenancy: TenancyConfig, mesh:
     if min(tenancy.tp_dense, tenancy.ep_size, tenancy.cp_size, tenancy.dp_size) < 1:
         raise PlacementTypeError(f"All sharding factors must be >= 1, got {tenancy}")
     dense_b, expert_b, embed_b = model.dense_attn_mlp_bytes // tenancy.tp_dense, model.expert_moe_bytes // tenancy.ep_size, model.embed_and_head_bytes // tenancy.tp_dense
-    detached_b, weights_b = (int(embed_b * (5.89 / 16.0)) if tenancy.lm_head_codec == "lm_head_bs_lt8_v1" else 0), dense_b + expert_b + embed_b + model.non_sharded_misc_bytes
+    detached_b = _detached_lm_head_bytes(tenancy.lm_head_codec, embed_b, model.hidden_size)
+    weights_b = dense_b + expert_b + embed_b + model.non_sharded_misc_bytes
     sw_h = max(1, model.sliding_kv_heads // tenancy.tp_dense) if (model.num_sliding_layers > 0 and model.sliding_kv_heads > 0) else 0
     gl_h = max(1, model.global_kv_heads // tenancy.tp_dense) if (model.num_global_layers > 0 and model.global_kv_heads > 0) else 0
     sw_lb = sw_h * kv_slot_bytes_per_head(tenancy.sliding_kv_codec, model.sliding_head_dim, is_keqv=False) if sw_h else 0
     gl_lb = gl_h * kv_slot_bytes_per_head(tenancy.global_kv_codec, model.global_head_dim, is_keqv=model.global_k_eq_v) if gl_h else 0
     if unified_hybrid_page_sizing and model.num_sliding_layers > 0 and model.num_global_layers > 0:
         sw_lb = gl_lb = max(sw_lb, gl_lb)
-    sw_b, gl_b = model.num_sliding_layers * sw_lb, model.num_global_layers * gl_lb + (model.num_global_layers * gl_h * 304 if tenancy.global_kv_codec == "keqv_kalomaze_v1" else 0)
+    gl_extra = gl_h * _kv_extra_slot_bytes_per_head(tenancy.global_kv_codec, model.global_head_dim, is_keqv=model.global_k_eq_v) if (gl_h and isinstance(tenancy.global_kv_codec, str)) else 0
+    sw_b, gl_b = model.num_sliding_layers * sw_lb, model.num_global_layers * (gl_lb + gl_extra)
     kv_tok, bs_rep = (sw_b + gl_b) / tenancy.cp_size, max(1, (regime.batch_seqs + tenancy.dp_size - 1) // tenancy.dp_size)
     ep_oh = int(2.92 * 1024**3) if (tenancy.ep_backend == "ag_rs_bf16" and tenancy.tp_dense == 1) else ((tenancy.ipc_workspace or ipc_peer_workspace(bs_rep * regime.query_tokens_per_seq, tenancy.ep_size, "bf16", hidden=model.hidden_size, top_k=model.moe_topk)).total_bytes if tenancy.ep_backend == "mesh_ipc_p2p" else 0)
     ws_b, fix_b = ep_oh + model.activation_peak_bytes + tenancy.workspace_bytes, model.cudagraph_pool_bytes + (int(0.63 * 1024**3) if tenancy.tp_dense == 1 else 0) + model.runtime_headroom_bytes

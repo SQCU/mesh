@@ -19,7 +19,8 @@ from .solver_ledger import EMPTY_SOLVER_LEDGER, SolverLedger, require_solver_led
 from .hardware_model import NodeArch
 from .tile_monoid_ir import (
     ContractNode, LoweringISA, MapCoordNode, ParetoTilePlan, TileMonoidProgram,
-    _extract_mixed_stratum_dims, pass_select_pareto_tile_plans, pass_split_reduction_axis,
+    _extract_mixed_stratum_dims, pass_elaborate_multi_stratum_domains,
+    pass_select_pareto_tile_plans, pass_split_reduction_axis,
 )
 from .vreg_verifier import KernelLaunchContract
 
@@ -95,6 +96,7 @@ class LoweredDispatchArtifact:
 EmitterFn = Callable[[TileMonoidProgram, ParetoTilePlan, NodeArch], LoweredDispatchArtifact]
 
 _NAX_ATOM_STR = {TensorAtom.BF16: "bf16", TensorAtom.INT8_SYM: "i8", TensorAtom.INT4_SYM: "i4"}
+_NAX_SCALAR_ACTS = frozenset({"silu", "gelu", "relu", "tanh"})
 _ACT_CODOMAIN_STR = {TensorAtom.FP8_E4M3: "fp8", TensorAtom.INT8_SYM: "i8", TensorAtom.NVFP4_E2M1: "nvfp4"}
 _COPROCESSOR_TABLE: dict[LoweringISA, tuple[str, str, str, dict[str, tuple[str, str, str]]]] = {
     LoweringISA.APPLE_ANE: ("apple_ane", "libmesh-as4-ane.dylib", "create_symbol", {"i4": ("mesh_as4_ane_create_w4a8", "mesh_as4_ane_exec_w8a8", "w4a8"), "i8": ("mesh_as4_ane_create_w8a8", "mesh_as4_ane_exec_w8a8", "w8a8"), "bf16": ("mesh_as4_ane_create_fp16", "mesh_as4_ane_exec_fp16", "fp16")}),
@@ -125,7 +127,17 @@ def _check_range(val: int, lo: int, hi: int, field: str, isa: LoweringISA) -> in
 
 def _air_artifact(isa: LoweringISA, prog: TileMonoidProgram, plan: ParetoTilePlan, node: NodeArch, mlib: bytes, *, specs: Sequence[Any] = (), reports: Sequence[Any] = ()) -> LoweredDispatchArtifact:
     names = tuple(r.kernel_name for r in reports) if reports else tuple(sp.name for sp in specs)
-    contracts = tuple(r.launch_contract for r in reports if r.launch_contract is not None) if reports else tuple(KernelLaunchContract(sp.name, (sp.max_wg_size, 1, 1), 0, min_ptr_align_bytes=16) for sp in specs)
+    sram_bytes = max(0, int(plan.sram_bytes))
+    contracts = (
+        tuple(
+            r.launch_contract
+            if r.launch_contract is not None
+            else KernelLaunchContract(r.kernel_name, (max(1, int(r.max_wg_size)), 1, 1), sram_bytes, min_ptr_align_bytes=16)
+            for r in reports
+        )
+        if reports
+        else tuple(KernelLaunchContract(sp.name, (sp.max_wg_size, 1, 1), sram_bytes, min_ptr_align_bytes=16) for sp in specs)
+    )
     return LoweredDispatchArtifact(isa, plan, node.sku_id, plan.est_us, len(names), names, contracts, metallib_bytes=mlib, air_reports=tuple(reports), frontier=prog.pareto_frontier)
 
 
@@ -136,13 +148,10 @@ def _cuda_artifact(isa: LoweringISA, prog: TileMonoidProgram, plan: ParetoTilePl
     return LoweredDispatchArtifact(isa, plan, node.sku_id, plan.est_us, len(sources), tuple(getattr(s, "kernel_name", getattr(s, "name", "")) for s in sources), contracts, cuda_sources=tuple(sources), frontier=prog.pareto_frontier)
 
 
-def _require_air_cap() -> Any:
-    from .air_target import resolve_air_capability
+def _require_air_cap(node: NodeArch) -> Any:
+    from .air_target import air_capability_for_node
 
-    cap = resolve_air_capability()
-    if cap is None:
-        raise RuntimeError("No Apple AIR capability available on host")
-    return cap
+    return air_capability_for_node(node)
 
 
 def _nax_atom(atom: TensorAtom) -> str:
@@ -152,45 +161,116 @@ def _nax_atom(atom: TensorAtom) -> str:
     return res
 
 
-def _extract_nax_epilogue(prog: TileMonoidProgram) -> EpilogueSpec | None:
+def _collect_epilogue_op_kinds(prog: TileMonoidProgram) -> tuple[str, ...]:
+    ep = dict(prog.epilogue.params)
+    meta = dict(prog.metadata)
+    raw: list[Any] = []
+    for src in (ep.get("ops"), ep.get("epilogue_ops"), ep.get("epilogue_op_kinds"), meta.get("epilogue_ops"), meta.get("epilogue_op_kinds")):
+        if isinstance(src, (tuple, list)):
+            raw.extend(src)
+        elif src:
+            raw.append(src)
+    kinds: list[str] = []
+    for item in raw:
+        if isinstance(item, Mapping):
+            raw_k = item.get("expr_kind") or item.get("op_kind") or item.get("kind") or ""
+        else:
+            raw_k = getattr(item, "expr_kind", getattr(item, "op_kind", item)) or ""
+        k = str(raw_k).strip().lower()
+        if k and k not in kinds:
+            kinds.append(k)
+    return tuple(kinds)
+
+
+def _validate_restricted_epilogue(
+    prog: TileMonoidProgram,
+    isa: LoweringISA,
+    *,
+    allow_scalar_only: bool = False,
+    allow_alpha_only: bool = False,
+    allowed_expr_kinds: tuple[str, ...] = ("", "identity", "linear_epilogue"),
+) -> EpilogueSpec | None:
+    """Validate and extract epilogue for restricted emitters; fail closed on any unsupported op."""
     ep = prog.epilogue
     params = dict(ep.params)
     meta = dict(prog.metadata)
-    scale = float(params.get("alpha", params.get("scale", 1.0)))
-    if scale == 1.0:
-        scale = float(meta.get("alpha", meta.get("scale", 1.0)))
-    softcap = float(params.get("softcap", 0.0) or meta.get("softcap", 0.0))
+    ep_ops = _collect_epilogue_op_kinds(prog)
+    expr_k = str(getattr(ep, "expr_kind", "") or "").strip().lower()
+
+    if float(params.get("beta", 0.0) or 0.0) != 0.0:
+        raise ValueError(f"{isa.value} does not support fused residual/beta epilogue (beta={params.get('beta')!r})")
+    if bool(params.get("has_bias", False)) or bool(meta.get("has_bias", False)):
+        raise ValueError(f"{isa.value} does not support fused bias epilogue")
+    if bool(meta.get("has_accum", False)) or bool(params.get("has_accum", False)):
+        raise ValueError(f"{isa.value} does not support fused accum epilogue")
+    if params.get("ortho_transform") is not None or meta.get("ortho_transform") is not None:
+        raise ValueError(f"{isa.value} does not support fused ortho_transform epilogue")
+
+    ep_scale = float(params.get("alpha", params.get("scale", 1.0)))
+    meta_scale = float(meta.get("alpha", meta.get("scale", 1.0)))
+    scale = ep_scale if ep_scale != 1.0 else meta_scale
+    ep_softcap = float(params.get("softcap", 0.0) or 0.0)
+    meta_softcap = float(meta.get("softcap", 0.0) or 0.0)
     act = str(params.get("activation", params.get("act", meta.get("activation", meta.get("act", ""))) or "")).strip().lower()
-    if not act and str(getattr(ep, "expr_kind", "")).strip().lower() in ("silu", "gelu", "relu", "tanh"):
-        act = str(ep.expr_kind).strip().lower()
-    if not act:
-        for cand in (*(meta.get("epilogue_op_kinds", ()) or ()), *(params.get("epilogue_ops", ()) or ())):
-            ck = str(getattr(cand, "expr_kind", cand) or "").strip().lower()
-            if ck in ("silu", "gelu", "relu", "tanh"):
-                act = ck
-                break
-    if scale == 1.0 and softcap == 0.0 and not act:
-        return None
-    return EpilogueSpec(scale=scale, act=act, softcap=softcap)
+
+    if allow_scalar_only:
+        softcap = ep_softcap if ep_softcap != 0.0 else meta_softcap
+        if expr_k not in allowed_expr_kinds:
+            if expr_k in _NAX_SCALAR_ACTS:
+                if act and act != expr_k:
+                    raise ValueError(f"{isa.value} conflicting epilogue activations: expr_kind={expr_k!r} vs act={act!r}")
+                act = expr_k
+            else:
+                raise ValueError(f"{isa.value} does not support epilogue expr_kind={expr_k!r}")
+        if act and act not in _NAX_SCALAR_ACTS:
+            raise ValueError(f"{isa.value} does not support epilogue activation={act!r}")
+        for op_k in ep_ops:
+            if op_k not in _NAX_SCALAR_ACTS:
+                raise ValueError(f"{isa.value} does not support fused epilogue op={op_k!r} (ops={ep_ops!r})")
+            if act and op_k != act:
+                raise ValueError(f"{isa.value} does not support multi-op fused epilogue (act={act!r}, ops={ep_ops!r})")
+            act = op_k
+        if scale == 1.0 and softcap == 0.0 and not act:
+            return None
+        return EpilogueSpec(scale=scale, act=act, softcap=softcap)
+
+    if expr_k not in allowed_expr_kinds:
+        raise ValueError(f"{isa.value} does not support epilogue expr_kind={expr_k!r}")
+    if ep_ops:
+        raise ValueError(f"{isa.value} does not support fused epilogue ops={ep_ops!r}")
+    if act:
+        raise ValueError(f"{isa.value} does not support fused epilogue activation={act!r}")
+    if ep_softcap != 0.0 or (isa is not LoweringISA.APPLE_AIR_NAX_ATTN and isa is not LoweringISA.SM120_AOT_FA4 and meta_softcap != 0.0):
+        raise ValueError(f"{isa.value} does not support fused epilogue softcap")
+    if not allow_alpha_only and ep_scale != 1.0:
+        raise ValueError(f"{isa.value} does not support fused epilogue scale={ep_scale!r}")
+    return None
 
 
 def _emit_apple_air_nax_gemm(prog: TileMonoidProgram, plan: ParetoTilePlan, node: NodeArch, *, ks4: bool) -> LoweredDispatchArtifact:
     from .air_emitter import AirModuleBuilder, compile_air_metallib
 
-    isa, cap = (LoweringISA.APPLE_AIR_NAX_KS4 if ks4 else LoweringISA.APPLE_AIR_NAX_FULLK), _require_air_cap()
+    isa, cap = (LoweringISA.APPLE_AIR_NAX_KS4 if ks4 else LoweringISA.APPLE_AIR_NAX_FULLK), _require_air_cap(node)
+    sram_budget = int(node.primary_cu.usable_sram_bytes)
     a_atom, b_atom = _nax_atom(prog.inputs[0].primary_atom), _nax_atom(prog.inputs[1].primary_atom)
     pub_mode = bool(dict(prog.metadata).get("direct_ring_publish", False))
-    ep_spec = _extract_nax_epilogue(prog)
+    ep_spec = _validate_restricted_epilogue(prog, isa, allow_scalar_only=True)
     mb = AirModuleBuilder(cap, module_name="mesh_solver_nax_ks4" if ks4 else "mesh_solver_nax_fullk")
     esfx = (f"_{ep_spec.act}" if (ep_spec and ep_spec.act) else "") + ("_cap" if (ep_spec and ep_spec.softcap != 0.0) else "") + ("_sc" if (ep_spec and ep_spec.scale != 1.0) else "")
     sfx = f"{esfx}{'_pub' if pub_mode else ''}"
     if ks4:
         _check_in(plan.bm, (32,), "bm", isa); _check_in(plan.bn, (32,), "bn", isa); _check_in(plan.num_subgroups, (4,), "num_subgroups", isa); _check_in(plan.split_factor, (4,), "split_factor", isa)
-        spec = mb.emit_nax_ks4_32x32_gemm(f"air_nax_ks4_{prog.name}_32x32{sfx}", K=int(prog.k), N=int(prog.n), atom_a=a_atom, atom_b=b_atom, M_exact=int(prog.m), pub_mode=pub_mode, epilogue_spec=ep_spec)
+        spec = mb.emit_nax_ks4_32x32_gemm(
+            f"air_nax_ks4_{prog.name}_32x32{sfx}", K=int(prog.k), N=int(prog.n), atom_a=a_atom, atom_b=b_atom,
+            M_exact=int(prog.m), pub_mode=pub_mode, epilogue_spec=ep_spec, plan=plan, sram_budget_bytes=sram_budget,
+        )
     else:
         bm, bn, nsg = _check_in(plan.bm, (16, 32, 64), "bm", isa), _check_in(plan.bn, (16, 32, 64), "bn", isa), _check_range(plan.num_subgroups, 1, 4, "num_subgroups", isa)
         _check_in(plan.split_factor, (1,), "split_factor", isa)
-        spec = mb.emit_nax_fullk_gemm(f"air_nax_fullk_{prog.name}_{bm}x{bn}_sg{nsg}{sfx}", K=int(prog.k), N=int(prog.n), BM=bm, BN=bn, atom_a=a_atom, atom_b=b_atom, nsg=nsg, M_exact=int(prog.m), pub_mode=pub_mode, epilogue_spec=ep_spec)
+        spec = mb.emit_nax_fullk_gemm(
+            f"air_nax_fullk_{prog.name}_{bm}x{bn}_sg{nsg}{sfx}", K=int(prog.k), N=int(prog.n), BM=bm, BN=bn,
+            atom_a=a_atom, atom_b=b_atom, nsg=nsg, M_exact=int(prog.m), pub_mode=pub_mode, epilogue_spec=ep_spec, plan=plan,
+        )
     art = _air_artifact(isa, prog, plan, node, compile_air_metallib(mb.build_ir(), cap, validate=True), specs=(spec,))
     return replace(art, metadata=art.metadata + (("direct_ring_publish", True),)) if pub_mode else art
 
@@ -199,10 +279,19 @@ def _emit_apple_air_nax_attn(prog: TileMonoidProgram, plan: ParetoTilePlan, node
     from .air_emitter import AirModuleBuilder, compile_air_metallib
     from .contract_ir import StreamingSoftmaxContract, StreamingSoftmaxSchedule
 
-    isa, cap, meta = LoweringISA.APPLE_AIR_NAX_ATTN, _require_air_cap(), dict(prog.metadata)
+    isa, cap, meta = LoweringISA.APPLE_AIR_NAX_ATTN, _require_air_cap(node), dict(prog.metadata)
+    if prog.kv_codec is not None:
+        raise ValueError(f"{isa.value} does not support kv_codec; refusing to silently drop it")
+    if prog.indirect_domain is not None:
+        raise ValueError(f"{isa.value} does not support indirect_domain(mode={prog.indirect_domain.mode!r})")
+    if prog.dual_view_kv is not None:
+        raise ValueError(f"{isa.value} does not support dual_view_kv")
+    _validate_restricted_epilogue(prog, isa, allow_scalar_only=False, allowed_expr_kinds=("", "identity", "normalize_lse"))
+    sram_budget = int(node.primary_cu.usable_sram_bytes)
     b_dim, q_len, kv_len = max(1, int(prog.batch)), int(prog.m), int(prog.k)
     d_k, d_v, causal = int(meta.get("D_k", 128)), int(meta.get("D_v", int(prog.n))), bool(meta.get("causal", False))
     bq, bkv = _check_in(plan.bm, (32, 64), "bm", isa), _check_in(plan.bk, (32, 64), "bk", isa)
+    bv = _check_in(plan.bn, (32, 64, 128), "bn", isa)
     splits, stages = _check_ge(plan.split_factor, 1, "split_factor", isa), _check_ge(plan.stages, 1, "stages", isa)
     if splits > 1 and ((splits & (splits - 1)) != 0 or (kv_len % splits) != 0 or kv_len < splits * bkv):
         raise ValueError(f"Infeasible split_factor={splits} for {isa.value}")
@@ -215,16 +304,20 @@ def _emit_apple_air_nax_attn(prog: TileMonoidProgram, plan: ParetoTilePlan, node
     sched = StreamingSoftmaxSchedule(bq=bq, bkv=bkv, full_dv_resident=(d_v <= 128), use_exp2=True, split_causal_loops=True, conditional_rescale=True, rescale_threshold=0.0, reverse_causal_grid=causal, pipeline_stages=stages, num_warps=4, q_domain=qd, k_domain=kd, v_domain=vd, split_kv=splits, swizzle_bits=int(plan.swizzle_bits), tile_program=prog)
     sc = StreamingSoftmaxContract(batch_dims=(b_dim,), batch_strides_q=(q_len * d_k,), batch_strides_k=(kv_len * d_k,), batch_strides_v=(kv_len * d_v,), batch_strides_o=(q_len * d_v,), Q_len=q_len, KV_len=kv_len, D_k=d_k, D_v=d_v, stride_q_m=d_k, stride_q_d=1, stride_k_l=d_k, stride_k_d=1, stride_v_l=d_v, stride_v_d=1, stride_o_m=d_v, stride_o_d=1, scale=scale, softcap=float(meta.get("softcap", 0.0)), causal=causal, causal_diag=causal_diag, window_size=int(meta.get("window_size", 0)), save_lse=bool(meta.get("save_lse", False)), q_domain=qd, k_domain=kd, v_domain=vd, schedule=sched)
     kname, mb = f"air_nax_attn_{prog.name}_q{bq}_kv{bkv}_sk{splits}", AirModuleBuilder(cap, module_name="mesh_solver_nax_attn")
-    specs = [mb.emit_streaming_softmax(kname, sc, num_splits=splits)] + ([mb.emit_monoid_split_combine(f"{kname}_combine", total_batch=b_dim, Q_len=q_len, D_v=d_v, num_splits=splits)] if splits > 1 else [])
+    specs = [
+        mb.emit_streaming_softmax(kname, sc, num_splits=splits, bv_tile=bv, sram_budget_bytes=sram_budget, plan=plan)
+    ] + ([mb.emit_monoid_split_combine(f"{kname}_combine", total_batch=b_dim, Q_len=q_len, D_v=d_v, num_splits=splits)] if splits > 1 else [])
     return _air_artifact(isa, prog, plan, node, compile_air_metallib(mb.build_ir(), cap, validate=True), specs=specs)
 
 
 def _emit_apple_air_nax_mixed_stratum(prog: TileMonoidProgram, plan: ParetoTilePlan, node: NodeArch) -> LoweredDispatchArtifact:
     from .air_emitter import AirModuleBuilder, compile_air_metallib
 
-    isa, cap, dims = LoweringISA.APPLE_AIR_NAX_MIXED_STRATUM, _require_air_cap(), _extract_mixed_stratum_dims(prog)
+    isa, cap, dims = LoweringISA.APPLE_AIR_NAX_MIXED_STRATUM, _require_air_cap(node), _extract_mixed_stratum_dims(prog)
     if dims is None:
         raise ValueError(f"Program {prog.name!r} is not a 2-stratum BF16 + INT8/INT4 contract")
+    _validate_restricted_epilogue(prog, isa, allow_scalar_only=False, allow_alpha_only=True)
+    sram_budget = int(node.primary_cu.usable_sram_bytes)
     k_bf16, k_q, q_bits = dims
     scale = float(dict(prog.epilogue.params).get("alpha", 1.0))
     bm, bn, nsg, splits = _check_in(plan.bm, (32, 64), "bm", isa), _check_in(plan.bn, (32, 64), "bn", isa), _check_range(plan.num_subgroups, 1, 4, "num_subgroups", isa), _check_in(plan.split_factor, (1, 4), "split_factor", isa)
@@ -233,14 +326,21 @@ def _emit_apple_air_nax_mixed_stratum(prog: TileMonoidProgram, plan: ParetoTileP
         _check_in(bm, (32,), "bm", isa); _check_in(bn, (32,), "bn", isa); _check_in(nsg, (4,), "num_subgroups", isa)
         if k_q < 256 or (k_q % 64) != 0:
             raise ValueError(f"Infeasible split_factor=4 for {isa.value}: k_q={k_q}")
-        spec = mb.add_mixed_stratum_ks4_air(f"air_nax_mixed_ks4_{prog.name}_kb{k_bf16}_kq{k_q}_q{q_bits}", M=int(prog.m), N=int(prog.n), K_bf16=k_bf16, K_q=k_q, q_bits=q_bits, scale=scale)
+        spec = mb.add_mixed_stratum_ks4_air(
+            f"air_nax_mixed_ks4_{prog.name}_kb{k_bf16}_kq{k_q}_q{q_bits}", M=int(prog.m), N=int(prog.n),
+            K_bf16=k_bf16, K_q=k_q, q_bits=q_bits, scale=scale, sram_budget_bytes=sram_budget, plan=plan,
+        )
     else:
-        spec = mb.add_mixed_stratum_contraction_air(f"air_nax_mixed_{prog.name}_kb{k_bf16}_kq{k_q}_q{q_bits}_{bm}x{bn}_sg{nsg}", M=int(prog.m), N=int(prog.n), K_bf16=k_bf16, K_q=k_q, q_bits=q_bits, scale=scale, BM=bm, BN=bn, nsg=nsg)
+        spec = mb.add_mixed_stratum_contraction_air(
+            f"air_nax_mixed_{prog.name}_kb{k_bf16}_kq{k_q}_q{q_bits}_{bm}x{bn}_sg{nsg}", M=int(prog.m), N=int(prog.n),
+            K_bf16=k_bf16, K_q=k_q, q_bits=q_bits, scale=scale, BM=bm, BN=bn, nsg=nsg,
+            bk_step=int(plan.bk), sram_budget_bytes=sram_budget, plan=plan,
+        )
     return _air_artifact(isa, prog, plan, node, compile_air_metallib(mb.build_ir(), cap, validate=True), specs=(spec,))
 
 
-def _classify_apple_i8_codec_gemm(weight_codec: Any, k_dim: int, *, skip_fwht: bool) -> tuple[str, int] | None:
-    """Classify a ``CodecExpr`` into Apple M5 Max fast-MMA ``(bulk_kind, k_hi)`` for ``emit_nax_codec_i8_gemm``."""
+def _resolve_apple_i8_codec_layout(weight_codec: Any, k_dim: int, *, skip_fwht: bool) -> tuple[str, int]:
+    """Extract fail-closed ``(bulk_kind, k_hi)`` for ``emit_nax_codec_i8_gemm`` once solver selected ``exec_codomain='i8'``."""
     from .codec_algebra import (
         AtomKind, CodecAtom, OrthoWrap, StreamLutCode, WireCodecExpr, resolve_k_axis_block_split_strata,
     )
@@ -275,81 +375,111 @@ def _classify_apple_i8_codec_gemm(weight_codec: Any, k_dim: int, *, skip_fwht: b
                 bk = _single_kind(c_b)
                 if bk is not None:
                     return (bk, int(kl_a))
-        return None
+        raise ValueError(f"Unsupported multi-stratum weight_codec for APPLE_AIR_NAX_CODEC i8 image: {weight_codec!r}")
     sk = _single_kind(weight_codec)
-    return (sk, 0) if (sk is not None and (int(k_dim) % 64) == 0) else None
+    if sk is None or (int(k_dim) % 64) != 0:
+        raise ValueError(f"Unsupported weight_codec={weight_codec!r} (K={k_dim}) for APPLE_AIR_NAX_CODEC i8 image")
+    return (sk, 0)
+
+
+def _emit_apple_nax_codec(prog: TileMonoidProgram, plan: ParetoTilePlan, node: NodeArch) -> LoweredDispatchArtifact:
+    from .air_emitter import AirModuleBuilder, compile_air_metallib
+    from .codec_algebra import resolve_k_axis_block_split_strata
+    from .codec_micro_ir import lower_codec_expr
+
+    isa = LoweringISA.APPLE_AIR_NAX_CODEC
+    if prog.weight_codec is None:
+        raise ValueError(f"{isa.value} requires weight_codec; refusing silent SIMT fallback")
+    bm = _check_in(plan.bm, (16, 32, 64), "bm", isa)
+    bn = _check_in(plan.bn, (16, 32, 64), "bn", isa)
+    nsg = _check_range(plan.num_subgroups, 1, 4, "num_subgroups", isa)
+    _check_in(plan.split_factor, (1,), "split_factor", isa)
+    meta = dict(prog.metadata)
+    skip_fwht = bool(meta.get("skip_fwht", False))
+    trans_a, trans_b = bool(meta.get("trans_a", False)), bool(meta.get("trans_b", True))
+    if prog.batch != 1 or (int(prog.k) % 64) != 0 or (bn % nsg) != 0 or trans_a or not trans_b:
+        raise ValueError(
+            f"Infeasible {isa.value} geometry: batch={prog.batch}, K={prog.k}, BN={bn}, nsg={nsg}, "
+            f"trans_a={trans_a}, trans_b={trans_b}; refusing silent SIMT fallback"
+        )
+    ep_spec = _validate_restricted_epilogue(prog, isa, allow_scalar_only=True)
+    cap = _require_air_cap(node)
+    sram_budget = int(node.primary_cu.usable_sram_bytes)
+    pub_mode = bool(meta.get("direct_ring_publish", False))
+    mb = AirModuleBuilder(cap, module_name="mesh_solver_nax_codec")
+    esfx = (f"_{ep_spec.act}" if (ep_spec and ep_spec.act) else "") + ("_cap" if (ep_spec and ep_spec.softcap != 0.0) else "") + ("_sc" if (ep_spec and ep_spec.scale != 1.0) else "")
+    exec_cd = str(plan.exec_codomain).strip().lower()
+    if exec_cd in ("i8", "int8", "mpp_i8"):
+        if pub_mode:
+            raise ValueError(f"{isa.value} with exec_codomain={plan.exec_codomain!r} does not support direct_ring_publish")
+        bulk_kind, k_hi = _resolve_apple_i8_codec_layout(prog.weight_codec, int(prog.k), skip_fwht=skip_fwht)
+        kname = f"air_nax_i8_{bulk_kind}_hi{k_hi}_{prog.name}_{bm}x{bn}_sg{nsg}{esfx}"
+        spec = mb.emit_nax_codec_i8_gemm(
+            kname, M=int(prog.m), N=int(prog.n), K=int(prog.k), bulk_kind=bulk_kind, k_hi=k_hi,
+            BM=bm, BN=bn, nsg=nsg, bk_step=int(plan.bk), sram_budget_bytes=sram_budget,
+            plan=plan, epilogue_spec=ep_spec,
+        )
+        art = _air_artifact(isa, prog, plan, node, compile_air_metallib(mb.build_ir(), cap, validate=True), specs=(spec,))
+        return replace(art, metadata=art.metadata + (("dyn_args", tuple(spec.dyn_args)), ("fast_mma_image", f"int8@int8:{bulk_kind}:hi{k_hi}")))
+    if exec_cd not in ("bf16", "f16", "fp16", "f32", "fp32", ""):
+        raise ValueError(f"Unsupported exec_codomain={plan.exec_codomain!r} for {isa.value}")
+    k_strata = resolve_k_axis_block_split_strata(prog.weight_codec, int(prog.k))
+    nax_strata = (
+        tuple((k0, kl, lower_codec_expr(sc, direction="decode", skip_fwht=skip_fwht), f"w_s{si}_") for si, (k0, kl, sc) in enumerate(k_strata))
+        if k_strata is not None else None
+    )
+    w_micro = None if nax_strata is not None else lower_codec_expr(prog.weight_codec, direction="decode", skip_fwht=skip_fwht)
+    kname = f"air_nax_codec_{prog.name}_{bm}x{bn}_sg{nsg}{esfx}{'_pub' if pub_mode else ''}"
+    spec = mb.emit_nax_codec_gemm(
+        kname, K=int(prog.k), N=int(prog.n), BM=bm, BN=bn, weight_micro=w_micro, nsg=nsg,
+        bk_step=int(plan.bk), sram_budget_bytes=sram_budget, plan=plan,
+        M_exact=int(prog.m), pub_mode=pub_mode, epilogue_spec=ep_spec, strata=nax_strata,
+    )
+    art = _air_artifact(isa, prog, plan, node, compile_air_metallib(mb.build_ir(), cap, validate=True), specs=(spec,))
+    extra_md: tuple[tuple[str, Any], ...] = (("dyn_args", tuple(spec.dyn_args)),) + ((("direct_ring_publish", True),) if pub_mode else ())
+    return replace(art, metadata=art.metadata + extra_md)
 
 
 def _emit_apple_tile_air(isa: LoweringISA, prog: TileMonoidProgram, plan: ParetoTilePlan, node: NodeArch) -> LoweredDispatchArtifact:
     from .tile_air_lowering import compile_chunked_c2_affine_scan_air_metallib, compile_split_reduction_air_metallib, compile_tile_monoid_air_metallib
 
-    if isa is LoweringISA.APPLE_AIR_NAX_CODEC:
-        from .air_emitter import AirModuleBuilder, compile_air_metallib
-        from .codec_algebra import resolve_k_axis_block_split_strata
-        from .codec_micro_ir import lower_codec_expr
-
-        _check_in(plan.bm, (16, 32, 64), "bm", isa); _check_in(plan.bn, (16, 32, 64), "bn", isa); _check_range(plan.num_subgroups, 1, 4, "num_subgroups", isa)
-        splits = _check_ge(plan.split_factor, 1, "split_factor", isa)
-        meta = dict(prog.metadata)
-        skip_fwht = bool(meta.get("skip_fwht", False))
-        trans_a, trans_b = bool(meta.get("trans_a", False)), bool(meta.get("trans_b", True))
-        if splits == 1 and prog.weight_codec is not None and prog.batch == 1 and (int(prog.k) % 64) == 0 and (int(plan.bn) % int(plan.num_subgroups)) == 0 and not trans_a and trans_b:
-            cap = _require_air_cap()
-            pub_mode = bool(meta.get("direct_ring_publish", False))
-            ep_spec = _extract_nax_epilogue(prog)
-            mb = AirModuleBuilder(cap, module_name="mesh_solver_nax_codec")
-            esfx = (f"_{ep_spec.act}" if (ep_spec and ep_spec.act) else "") + ("_cap" if (ep_spec and ep_spec.softcap != 0.0) else "") + ("_sc" if (ep_spec and ep_spec.scale != 1.0) else "")
-            act_cd_apple = str(meta.get("act_codomain", "")).strip().lower()
-            use_i8_image = (
-                not pub_mode
-                and int(plan.bm) == 64 and int(plan.bn) == 64 and int(plan.num_subgroups) == 4
-                and (
-                    (prog.inputs and prog.inputs[0].primary_atom is TensorAtom.INT8_SYM)
-                    or act_cd_apple in ("i8", "mixed_bf16_i8")
-                )
-            )
-            i8_cls = _classify_apple_i8_codec_gemm(prog.weight_codec, int(prog.k), skip_fwht=skip_fwht) if use_i8_image else None
-            if i8_cls is not None:
-                bulk_kind, k_hi = i8_cls
-                kname = f"air_nax_i8_{bulk_kind}_hi{k_hi}_{prog.name}_{int(plan.bm)}x{int(plan.bn)}_sg{int(plan.num_subgroups)}{esfx}"
-                spec = mb.emit_nax_codec_i8_gemm(kname, M=int(prog.m), N=int(prog.n), K=int(prog.k), bulk_kind=bulk_kind, k_hi=k_hi, BM=int(plan.bm), BN=int(plan.bn), nsg=int(plan.num_subgroups), bk_step=64, epilogue_spec=ep_spec)
-                art = _air_artifact(isa, prog, plan, node, compile_air_metallib(mb.build_ir(), cap, validate=True), specs=(spec,))
-                return replace(art, metadata=art.metadata + (("dyn_args", tuple(spec.dyn_args)), ("fast_mma_image", f"int8@int8:{bulk_kind}:hi{k_hi}")))
-            k_strata = resolve_k_axis_block_split_strata(prog.weight_codec, int(prog.k))
-            nax_strata = (
-                tuple((k0, kl, lower_codec_expr(sc, direction="decode", skip_fwht=skip_fwht), f"w_s{si}_") for si, (k0, kl, sc) in enumerate(k_strata))
-                if k_strata is not None else None
-            )
-            w_micro = None if nax_strata is not None else lower_codec_expr(prog.weight_codec, direction="decode", skip_fwht=skip_fwht)
-            kname = f"air_nax_codec_{prog.name}_{int(plan.bm)}x{int(plan.bn)}_sg{int(plan.num_subgroups)}{esfx}{'_pub' if pub_mode else ''}"
-            spec = mb.emit_nax_codec_gemm(kname, K=int(prog.k), N=int(prog.n), BM=int(plan.bm), BN=int(plan.bn), weight_micro=w_micro, nsg=int(plan.num_subgroups), M_exact=int(prog.m), pub_mode=pub_mode, epilogue_spec=ep_spec, strata=nax_strata)
-            art = _air_artifact(isa, prog, plan, node, compile_air_metallib(mb.build_ir(), cap, validate=True), specs=(spec,))
-            extra_md: tuple[tuple[str, Any], ...] = (("dyn_args", tuple(spec.dyn_args)),) + ((("direct_ring_publish", True),) if pub_mode else ())
-            return replace(art, metadata=art.metadata + extra_md)
-        if splits > 1:
-            sp = pass_split_reduction_axis(prog, splits=splits)
-            mlib, reps = compile_tile_monoid_air_metallib((sp.stage1_partial_prog, sp.stage2_combine_prog), weight_codec=(prog.weight_codec, None), kv_codec=(prog.kv_codec, None), use_matrix_units=(True, False)) if (prog.weight_codec is not None or prog.kv_codec is not None) else compile_split_reduction_air_metallib(sp)
-        else:
-            mlib, reps = compile_tile_monoid_air_metallib([prog], weight_codec=prog.weight_codec, kv_codec=prog.kv_codec, use_matrix_units=True)
-    elif prog.kind == "recurrent_carry" or prog.monoid.combine_kind == "recurrent_carry":
+    cap = _require_air_cap(node)
+    skip_fwht = bool(dict(prog.metadata).get("skip_fwht", False))
+    if prog.kind == "recurrent_carry" or prog.monoid.combine_kind == "recurrent_carry":
         _check_ge(plan.split_factor, 1, "split_factor", isa)
-        mlib, reps = compile_tile_monoid_air_metallib([prog], use_simdgroup_matrix=False)
+        mlib, reps = compile_tile_monoid_air_metallib(
+            [prog], cap=cap, skip_fwht=skip_fwht, use_simdgroup_matrix=False, use_matrix_units=False, plan=plan, node=node,
+        )
     elif isa is LoweringISA.APPLE_AIR_SG8X8:
         _check_in(plan.split_factor, (1,), "split_factor", isa)
-        mlib, reps = compile_tile_monoid_air_metallib([prog], use_simdgroup_matrix=True)
+        mlib, reps = compile_tile_monoid_air_metallib(
+            [prog], cap=cap, weight_codec=prog.weight_codec, kv_codec=prog.kv_codec, skip_fwht=skip_fwht,
+            use_simdgroup_matrix=True, use_matrix_units=True, plan=plan, node=node,
+        )
     elif isa is LoweringISA.APPLE_AIR_SPLIT_REDUCE:
-        mlib, reps = compile_split_reduction_air_metallib(pass_split_reduction_axis(prog, splits=_check_ge(plan.split_factor, 2, "split_factor", isa)))
+        sp = pass_split_reduction_axis(prog, splits=_check_ge(plan.split_factor, 2, "split_factor", isa))
+        mlib, reps = compile_split_reduction_air_metallib(
+            sp, cap=cap, weight_codec=prog.weight_codec, kv_codec=prog.kv_codec, skip_fwht=skip_fwht, plan=plan, node=node,
+        )
     elif isa is LoweringISA.APPLE_AIR_C2_CHUNKED:
-        mlib, reps = compile_chunked_c2_affine_scan_air_metallib(prog, splits=_check_ge(plan.split_factor, 2, "split_factor", isa))
+        mlib, reps = compile_chunked_c2_affine_scan_air_metallib(
+            prog, splits=_check_ge(plan.split_factor, 2, "split_factor", isa), cap=cap, plan=plan, node=node,
+        )
     else:
         _check_ge(plan.split_factor, 1, "split_factor", isa)
-        mlib, reps = compile_tile_monoid_air_metallib([prog], use_simdgroup_matrix=False)
+        mlib, reps = compile_tile_monoid_air_metallib(
+            [prog], cap=cap, weight_codec=prog.weight_codec, kv_codec=prog.kv_codec, skip_fwht=skip_fwht,
+            use_simdgroup_matrix=False, use_matrix_units=False, plan=plan, node=node,
+        )
     return _air_artifact(isa, prog, plan, node, mlib, reports=reps)
 
 
 def _emit_apple_coprocessor(isa: LoweringISA, prog: TileMonoidProgram, plan: ParetoTilePlan, node: NodeArch) -> LoweredDispatchArtifact:
     if plan.lowering_isa is not isa or sum(isinstance(n, ContractNode) for n in prog.fold.body) != 1 or len(prog.inputs) < 2:
         raise ValueError(f"{isa.value} requires matching ISA and 1 ContractNode with >=2 inputs")
+    if prog.weight_codec is not None or prog.indirect_domain is not None:
+        raise ValueError(f"{isa.value} does not support weight_codec or indirect_domain")
+    _validate_restricted_epilogue(prog, isa, allow_scalar_only=False)
     bm, bn, bk = _check_ge(plan.bm, 16, "bm", isa), _check_ge(plan.bn, 16, "bn", isa), _check_ge(plan.bk, 16, "bk", isa)
     _check_in(plan.split_factor, (1,), "split_factor", isa)
     a_atom, b_atom = prog.inputs[0].primary_atom, prog.inputs[1].primary_atom
@@ -364,8 +494,39 @@ def _emit_apple_coprocessor(isa: LoweringISA, prog: TileMonoidProgram, plan: Par
 
 def _emit_sm120_aot_fa4(prog: TileMonoidProgram, plan: ParetoTilePlan, node: NodeArch) -> LoweredDispatchArtifact:
     isa = LoweringISA.SM120_AOT_FA4
+    _validate_restricted_epilogue(prog, isa, allow_scalar_only=False, allowed_expr_kinds=("", "identity", "normalize_lse"))
     _check_in(plan.bm, (64, 128), "bm", isa); _check_in(plan.bk, (64,), "bk", isa); _check_in(plan.split_factor, (1,), "split_factor", isa)
-    return LoweredDispatchArtifact(isa, plan, node.sku_id, plan.est_us, 1, ("sm120_launch_fa4_bf16",), (KernelLaunchContract("sm120_launch_fa4_bf16", (128, 1, 1), plan.sram_bytes, min_ptr_align_bytes=16),), aot_library="libsm120_fa4_ops.so", aot_symbol="sm120_launch_fa4_bf16", frontier=prog.pareto_frontier)
+    raise NotImplementedError(
+        f"{isa.value} AOT lowering is not wired in solver_dispatch (no runnable cuda_sources for {prog.name!r} on {node.sku_id!r}); "
+        "use SM120_TC_FA or SM120_TC_SPLITKV_FA"
+    )
+
+
+def _resolve_vreg_sass_moe_config(prog: TileMonoidProgram, isa: LoweringISA) -> tuple[bool, str]:
+    meta = dict(prog.metadata)
+    ep_params = dict(prog.epilogue.params)
+    raw_fc1 = meta.get("fc1", ep_params.get("fc1"))
+    if isinstance(raw_fc1, bool):
+        fc1 = raw_fc1
+    else:
+        role = str(meta.get("moe_stage", meta.get("moe_role", ep_params.get("moe_stage", ep_params.get("moe_role", "")))) or "").strip().lower()
+        if role in ("fc1", "gate_up", "up", "w13"):
+            fc1 = True
+        elif role in ("fc2", "down", "w2"):
+            fc1 = False
+        else:
+            raise ValueError(
+                f"{isa.value} grouped_moe requires explicit 'fc1' (bool) or 'moe_stage' ('fc1'/'fc2') "
+                f"in metadata/epilogue for {prog.name!r}; refusing to hardcode fc1=True"
+            )
+    act = str(ep_params.get("activation", ep_params.get("act", meta.get("activation", meta.get("act", ""))) or "")).strip().lower()
+    if not act:
+        ek = str(getattr(prog.epilogue, "expr_kind", "") or "").strip().lower()
+        if ek and ek not in ("identity", "linear_epilogue"):
+            act = ek
+    if not fc1 and act:
+        raise ValueError(f"{isa.value} grouped_moe fc2 does not support fused activation={act!r}")
+    return fc1, (act or "gelu_tanh")
 
 
 def _emit_sm120_cuda(isa: LoweringISA, prog: TileMonoidProgram, plan: ParetoTilePlan, node: NodeArch) -> LoweredDispatchArtifact:
@@ -373,47 +534,103 @@ def _emit_sm120_cuda(isa: LoweringISA, prog: TileMonoidProgram, plan: ParetoTile
     act_cd_ov = str(meta.get("act_codomain", "")).strip().lower()
     act_cd = act_cd_ov if act_cd_ov else (_ACT_CODOMAIN_STR.get(prog.inputs[0].primary_atom, "bf16") if prog.inputs else "bf16")
     skip_fwht = bool(meta.get("skip_fwht", False))
+    exec_cd = str(plan.exec_codomain).strip().lower()
+    is_fp8 = prog.weight_codec is None and exec_cd in ("fp8", "fp8_e4m3", "mxfp8")
+    is_nvfp4 = prog.weight_codec is None and exec_cd in ("fp4", "nvfp4", "nvfp4_e2m1")
     srcs: Sequence[Any]
     if isa is LoweringISA.SM120_TC_JIT_UNSPLIT:
-        from .sm120_tc_jit import lower_tc_fp8_gemm_to_sm120_cuda, lower_tc_gemm_to_sm120_cuda
+        from .sm120_tc_jit import lower_tc_fp8_gemm_to_sm120_cuda, lower_tc_gemm_to_sm120_cuda, lower_tc_nvfp4_gemm_to_sm120_cuda
 
-        bm, bn, stages = _check_in(plan.bm, (64, 128), "bm", isa), _check_in(plan.bn, (64, 128), "bn", isa), _check_range(plan.stages, 2, 3, "stages", isa)
+        bm, bn, stages = _check_in(plan.bm, (64, 128), "bm", isa), _check_in(plan.bn, (64, 128), "bn", isa), _check_range(plan.stages, 2, 4, "stages", isa)
         _check_in(plan.split_factor, (1,), "split_factor", isa)
-        is_fp8 = prog.weight_codec is None and any(isinstance(n, ContractNode) for n in prog.fold.body) and len(prog.inputs) >= 2 and prog.inputs[0].primary_atom is TensorAtom.FP8_E4M3 and prog.inputs[1].primary_atom is TensorAtom.FP8_E4M3
-        is_nvfp4 = prog.weight_codec is None and len(prog.inputs) >= 2 and prog.inputs[0].primary_atom is TensorAtom.NVFP4_E2M1 and prog.inputs[1].primary_atom is TensorAtom.NVFP4_E2M1
         bk = _check_in(plan.bk, (64, 128) if (prog.weight_codec is not None or is_nvfp4) else ((64,) if is_fp8 else (32, 64)), "bk", isa)
-        srcs = (lower_tc_fp8_gemm_to_sm120_cuda(prog, bm=bm, bn=bn, bk=bk, stages=stages) if is_fp8 else lower_tc_gemm_to_sm120_cuda(prog, bm=bm, bn=bn, bk=bk, stages=stages, weight_codec=prog.weight_codec, act_codomain=act_cd, skip_fwht=skip_fwht),)
+        if is_fp8:
+            srcs = (lower_tc_fp8_gemm_to_sm120_cuda(prog, bm=bm, bn=bn, bk=bk, stages=stages, plan=plan),)
+        elif is_nvfp4:
+            srcs = (lower_tc_nvfp4_gemm_to_sm120_cuda(prog, bm=bm, bn=bn, bk=bk, stages=stages, plan=plan),)
+        else:
+            srcs = (lower_tc_gemm_to_sm120_cuda(prog, bm=bm, bn=bn, bk=bk, stages=stages, plan=plan, weight_codec=prog.weight_codec, act_codomain=act_cd, skip_fwht=skip_fwht),)
     elif isa is LoweringISA.SM120_TC_JIT_SPLITK:
-        from .sm120_tc_jit import lower_tc_splitk_gemm_to_sm120_cuda
+        from .sm120_nvrtc_runtime import sanitize_ident
+        from .sm120_tc_jit import (
+            _collect_epilogues, _emit_parametric_tc_gemm, _emit_splitk_reduce,
+            _resolve_out_bf16, lower_tc_splitk_gemm_to_sm120_cuda,
+        )
 
-        bm, bn, bk = _check_in(plan.bm, (64, 128), "bm", isa), _check_in(plan.bn, (64, 128), "bn", isa), _check_in(plan.bk, (64, 128) if prog.weight_codec is not None else (32, 64), "bk", isa)
-        srcs = lower_tc_splitk_gemm_to_sm120_cuda(prog, split_k=_check_ge(plan.split_factor, 2, "split_factor", isa), bm=bm, bn=bn, bk=bk, stages=_check_range(plan.stages, 2, 3, "stages", isa), weight_codec=prog.weight_codec, act_codomain=act_cd, skip_fwht=skip_fwht)
+        bm, bn = _check_in(plan.bm, (64, 128), "bm", isa), _check_in(plan.bn, (64, 128), "bn", isa)
+        bk = _check_in(plan.bk, (64, 128) if (prog.weight_codec is not None or is_nvfp4) else ((64,) if is_fp8 else (32, 64)), "bk", isa)
+        split_k = _check_ge(plan.split_factor, 2, "split_factor", isa)
+        stages = _check_range(plan.stages, 2, 4, "stages", isa)
+        if is_fp8 or is_nvfp4:
+            s1 = _emit_parametric_tc_gemm(
+                prog, bm=bm, bn=bn, bk=bk, stages=stages, split_k=split_k,
+                is_fp8=is_fp8, is_nvfp4=is_nvfp4, scale_mode=("per_tensor" if is_fp8 else "none"),
+                block_scale_ptx=True, out_bf16=False, plan=plan,
+            )
+            s2 = _emit_splitk_reduce(sanitize_ident(f"{s1.kernel_name}_reduce"), _collect_epilogues(prog, ()), _resolve_out_bf16(prog, None), split_k)
+            srcs = (s1, s2)
+        else:
+            srcs = lower_tc_splitk_gemm_to_sm120_cuda(
+                prog, split_k=split_k, bm=bm, bn=bn, bk=bk, stages=stages, plan=plan,
+                weight_codec=prog.weight_codec, act_codomain=act_cd, skip_fwht=skip_fwht,
+            )
     elif isa is LoweringISA.SM120_TC_FA:
-        from .sm120_tc_jit import lower_tc_fa_to_sm120_cuda
+        from .sm120_tc_jit import lower_tc_dual_view_fa_to_sm120_cuda, lower_tc_fa_to_sm120_cuda, lower_tc_paged_fa_to_sm120_cuda
 
+        if prog.kv_codec is not None:
+            raise ValueError(f"{isa.value} does not support kv_codec; refusing to silently drop it")
         _check_in(plan.split_factor, (1,), "split_factor", isa)
-        save_lse = bool(dict(prog.metadata).get("save_lse", False))
-        srcs = (lower_tc_fa_to_sm120_cuda(prog, bq=_check_in(plan.bm, (64,), "bm", isa), bkv=_check_in(plan.bk, (32, 64), "bk", isa), save_lse=save_lse),)
+        bq, bkv = _check_in(plan.bm, (64,), "bm", isa), _check_in(plan.bk, (32, 64), "bk", isa)
+        save_lse = bool(meta.get("save_lse", False))
+        if prog.dual_view_kv is not None and prog.indirect_domain is not None:
+            raise ValueError(f"{isa.value} cannot combine dual_view_kv with indirect_domain")
+        if prog.dual_view_kv is not None:
+            norm_eps = float(getattr(prog.dual_view_kv, "norm_eps", meta.get("norm_eps", 1e-6)))
+            rope_style = str(getattr(prog.dual_view_kv, "rope_style", meta.get("rope_style", "neox")))
+            srcs = (lower_tc_dual_view_fa_to_sm120_cuda(prog, bq=bq, bkv=bkv, norm_eps=norm_eps, rope_style=rope_style, save_lse=save_lse, plan=plan),)
+        elif prog.indirect_domain is not None:
+            if prog.indirect_domain.mode != "paged_kv":
+                raise ValueError(f"{isa.value} does not support indirect_domain(mode={prog.indirect_domain.mode!r})")
+            srcs = (lower_tc_paged_fa_to_sm120_cuda(prog, bq=bq, bkv=bkv, save_lse=save_lse, plan=plan),)
+        else:
+            srcs = (lower_tc_fa_to_sm120_cuda(prog, bq=bq, bkv=bkv, save_lse=save_lse, plan=plan),)
     elif isa is LoweringISA.SM120_TC_SPLITKV_FA:
         from .sm120_tc_jit import lower_tc_splitkv_fa_to_sm120_cuda
 
-        save_lse = bool(dict(prog.metadata).get("save_lse", False))
-        srcs = lower_tc_splitkv_fa_to_sm120_cuda(prog, split_kv=_check_ge(plan.split_factor, 2, "split_factor", isa), bq=_check_in(plan.bm, (64,), "bm", isa), bkv=_check_in(plan.bk, (32, 64), "bk", isa), save_lse=save_lse)
+        if prog.kv_codec is not None:
+            raise ValueError(f"{isa.value} does not support kv_codec; refusing to silently drop it")
+        if prog.indirect_domain is not None:
+            raise ValueError(f"{isa.value} does not support indirect_domain(mode={prog.indirect_domain.mode!r}); refusing to silently drop it")
+        if prog.dual_view_kv is not None:
+            raise ValueError(f"{isa.value} does not support dual_view_kv; refusing to silently drop it")
+        save_lse = bool(meta.get("save_lse", False))
+        srcs = lower_tc_splitkv_fa_to_sm120_cuda(
+            prog, split_kv=_check_ge(plan.split_factor, 2, "split_factor", isa),
+            bq=_check_in(plan.bm, (64,), "bm", isa), bkv=_check_in(plan.bk, (32, 64), "bk", isa),
+            save_lse=save_lse, plan=plan,
+        )
     elif isa is LoweringISA.SM120_C2_CHUNKED:
         from .sm120_jit_codegen import lower_chunked_c2_affine_scan_to_sm120_cuda
 
-        srcs = lower_chunked_c2_affine_scan_to_sm120_cuda(prog, splits=_check_ge(plan.split_factor, 2, "split_factor", isa))
+        srcs = lower_chunked_c2_affine_scan_to_sm120_cuda(prog, splits=_check_ge(plan.split_factor, 2, "split_factor", isa), plan=plan)
     elif isa is LoweringISA.SM120_SIMT_JIT:
         from .sm120_jit_codegen import lower_tile_monoid_to_sm120_cuda
 
         _check_ge(plan.split_factor, 1, "split_factor", isa)
-        srcs = (lower_tile_monoid_to_sm120_cuda(prog, weight_codec=prog.weight_codec, kv_codec=prog.kv_codec, skip_fwht=skip_fwht),)
-    else:
-        from .sm120_jit_codegen import lower_tile_monoid_to_sm120_cuda
+        srcs = (lower_tile_monoid_to_sm120_cuda(prog, plan=plan, weight_codec=prog.weight_codec, kv_codec=prog.kv_codec, skip_fwht=skip_fwht),)
+    elif isa is LoweringISA.SM120_VREG_SASS:
         from .sm120_moe_sass import build_moe_nvfp4_grouped_cubin
 
-        _check_ge(plan.split_factor, 1, "split_factor", isa)
-        srcs = (build_moe_nvfp4_grouped_cubin(fc1=True) if (prog.indirect_domain and prog.indirect_domain.mode == "grouped_moe") else lower_tile_monoid_to_sm120_cuda(prog),)
+        _check_in(plan.split_factor, (1,), "split_factor", isa)
+        if prog.indirect_domain is None or prog.indirect_domain.mode != "grouped_moe":
+            raise ValueError(
+                f"{isa.value} requires IndirectTileDomain(mode='grouped_moe'), got {prog.indirect_domain!r}; "
+                "refusing silent downgrade to SM120_SIMT_JIT"
+            )
+        fc1, moe_act = _resolve_vreg_sass_moe_config(prog, isa)
+        srcs = (build_moe_nvfp4_grouped_cubin(fc1=fc1, activation=moe_act),)
+    else:
+        raise ValueError(f"Unsupported SM120 ISA in _emit_sm120_cuda: {isa!r}")
     return _cuda_artifact(isa, prog, plan, node, srcs)
 
 
@@ -422,7 +639,7 @@ EMITTERS: dict[LoweringISA, EmitterFn] = {
     LoweringISA.APPLE_AIR_NAX_KS4: lambda p, pl, n: _emit_apple_air_nax_gemm(p, pl, n, ks4=True),
     LoweringISA.APPLE_AIR_NAX_ATTN: _emit_apple_air_nax_attn,
     LoweringISA.APPLE_AIR_NAX_MIXED_STRATUM: _emit_apple_air_nax_mixed_stratum,
-    LoweringISA.APPLE_AIR_NAX_CODEC: lambda p, pl, n: _emit_apple_tile_air(LoweringISA.APPLE_AIR_NAX_CODEC, p, pl, n),
+    LoweringISA.APPLE_AIR_NAX_CODEC: _emit_apple_nax_codec,
     LoweringISA.APPLE_AIR_SG8X8: lambda p, pl, n: _emit_apple_tile_air(LoweringISA.APPLE_AIR_SG8X8, p, pl, n),
     LoweringISA.APPLE_AIR_SPLIT_REDUCE: lambda p, pl, n: _emit_apple_tile_air(LoweringISA.APPLE_AIR_SPLIT_REDUCE, p, pl, n),
     LoweringISA.APPLE_AIR_C2_CHUNKED: lambda p, pl, n: _emit_apple_tile_air(LoweringISA.APPLE_AIR_C2_CHUNKED, p, pl, n),
@@ -442,12 +659,40 @@ EMITTERS: dict[LoweringISA, EmitterFn] = {
 assert set(EMITTERS.keys()) == set(LoweringISA), "Incomplete LoweringISA emitter table"
 
 
-def solve_and_lower(prog: TileMonoidProgram, node: NodeArch, *, measure_fn: Callable[[ParetoTilePlan], float] | None = None) -> LoweredDispatchArtifact:
+def _is_apple_node(node: NodeArch) -> bool:
+    backend = str(node.backend).strip().lower()
+    return backend.startswith(("as", "metal", "apple")) or node.primary_cu.usable_sram_bytes < 64 * 1024
+
+
+def _plan_compatible_with_node(prog: TileMonoidProgram, plan: ParetoTilePlan, node: NodeArch) -> bool:
+    if plan.lowering_isa.value.startswith("apple_") != _is_apple_node(node):
+        return False
+    if prog.arch_name and str(prog.arch_name).strip().lower() != str(node.sku_id).strip().lower():
+        return False
+    return True
+
+
+def solve_and_lower(
+    prog: TileMonoidProgram,
+    node: NodeArch,
+    *,
+    measure_fn: Callable[[ParetoTilePlan], float] | None = None,
+    force_resolve: bool = False,
+) -> LoweredDispatchArtifact:
     type_check_program(prog, weight_codec=prog.weight_codec, kv_codec=prog.kv_codec)
-    solved = pass_select_pareto_tile_plans(prog, node, measure_fn=measure_fn)
-    if solved.selected_plan is None:
+    existing = prog.selected_plan
+    if not force_resolve and existing is not None and _plan_compatible_with_node(prog, existing, node):
+        solved = prog
+        plan: ParetoTilePlan | None = replace(existing, est_us=round(float(measure_fn(existing)), 3)) if measure_fn is not None else existing
+        if plan is not existing:
+            solved = replace(solved, selected_plan=plan)
+    else:
+        elaborated = pass_elaborate_multi_stratum_domains(prog, node)
+        solved = pass_select_pareto_tile_plans(elaborated, node, measure_fn=measure_fn)
+        plan = solved.selected_plan
+    if plan is None:
         raise RuntimeError(f"No feasible lowering plan for {prog.name!r} on {node.sku_id!r}")
-    return EMITTERS[solved.selected_plan.lowering_isa](solved, solved.selected_plan, node)
+    return EMITTERS[plan.lowering_isa](solved, plan, node)
 
 
 @dataclass(frozen=True)

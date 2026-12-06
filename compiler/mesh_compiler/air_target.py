@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass
 from functools import lru_cache
 import glob
 import hashlib
@@ -13,17 +13,12 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .hardware_model import NodeArch
 
 DEFAULT_CAPABILITIES_PATH = Path(__file__).resolve().parents[2] / "etc" / "air-capabilities.json"
-
-
-@dataclass(frozen=True)
-class LoweringPolicy:
-    default_backend: str
-    dominant_substitute_for: tuple[str, ...]
-    prefer_air_in_all_contexts: bool
-    env_override: str
 
 
 @dataclass(frozen=True)
@@ -66,7 +61,6 @@ class AirCapability:
     dtype_codes: dict[str, int]
     tensor_dtype_codes: dict[str, int]
     features: dict[str, bool]
-    tile_policy: dict[str, list[dict[str, int]]] = field(default_factory=dict)
     sme_units: int = 2
     ane_cores: int = 16
 
@@ -136,15 +130,71 @@ def load_capabilities_db(path: Path | None = None) -> dict[str, Any]:
         return json.load(f)
 
 
-def get_lowering_policy(config_path: Path | None = None) -> LoweringPolicy:
-    pol = load_capabilities_db(config_path).get("lowering_policy", {})
-    return LoweringPolicy(str(pol.get("default_backend", "air")).lower(), tuple(str(x).lower() for x in pol.get("dominant_substitute_for", ("mps", "msl"))), bool(pol.get("prefer_air_in_all_contexts", True)), str(pol.get("env_override", "MESH_LOWERING_BACKEND")))
+def _build_air_capability(
+    key: str,
+    rec: dict[str, Any],
+    *,
+    gpu_cores: int | None = None,
+    sme_units: int | None = None,
+    ane_cores: int | None = None,
+) -> AirCapability:
+    abi = rec["tensorops_abi"]
+    av, mv, sv = rec["air_version"], rec["metal_language_version"], rec["sdk_version"]
+    return AirCapability(
+        key,
+        str(rec["os_product_version"]),
+        str(rec["os_build_version"]),
+        str(rec["apple_silicon_capability"]),
+        str(rec["gpu_arch"]),
+        int(gpu_cores) if gpu_cores is not None else int(rec.get("gpu_cores", 80)),
+        int(abi.get("version", 2)),
+        (int(av[0]), int(av[1]), int(av[2])),
+        (int(mv[0]), int(mv[1]), int(mv[2])),
+        (int(sv[0]), int(sv[1])),
+        str(rec["target_triple"]),
+        str(rec["datalayout"]),
+        {str(k): int(v) for k, v in abi["dtype_codes"].items()},
+        {str(k): int(v) for k, v in abi["tensor_dtype_codes"].items()},
+        {str(k): bool(v) for k, v in abi["features"].items()},
+        int(sme_units) if sme_units is not None else int(rec.get("sme_units", 2)),
+        int(ane_cores) if ane_cores is not None else int(rec.get("ane_cores", 16)),
+    )
 
 
-def resolve_lowering_backend(requested: str | None = None, *, config_path: Path | None = None) -> str:
-    pol = get_lowering_policy(config_path)
-    val = str((requested if requested is not None else os.environ.get(pol.env_override)) or "").strip().lower()
-    return "air" if val in ("air", "direct_air", "direct-air", "auto") else ("msl" if val in ("msl", "mps", "legacy") else pol.default_backend)
+def air_capability_for_node(node: NodeArch, *, config_path: Path | None = None) -> AirCapability:
+    """Deterministically derive ``AirCapability`` from ``node: NodeArch`` without probing the host."""
+    backend = str(node.backend).strip().lower()
+    if not backend.startswith(("as", "metal", "apple")):
+        raise ValueError(
+            f"air_capability_for_node requires an Apple Silicon NodeArch, got backend={node.backend!r} sku_id={node.sku_id!r}"
+        )
+    db = load_capabilities_db(config_path)
+    aliases: dict[str, str] = db.get("silicon_aliases", {})
+    caps: dict[str, dict[str, Any]] = db.get("capabilities", {})
+    raw_sku = str(node.sku_id).strip().lower().replace("-", "_")
+    norm_sku = str(aliases.get(node.sku_id, raw_sku)).strip().lower().replace("-", "_")
+    cand_names = (norm_sku, f"apple_{norm_sku}", norm_sku.removeprefix("apple_"))
+
+    matched_key: str | None = None
+    matched_rec: dict[str, Any] | None = None
+    for ck, crec in caps.items():
+        cap_sil = str(crec.get("apple_silicon_capability", "")).strip().lower()
+        if cap_sil in cand_names or cap_sil.removeprefix("apple_") in cand_names:
+            matched_key, matched_rec = ck, crec
+            break
+    if matched_rec is None:
+        sil_gen = norm_sku.removeprefix("apple_").split("_")[0]
+        for ck, crec in caps.items():
+            cap_gen = str(crec.get("apple_silicon_capability", "")).strip().lower().removeprefix("apple_").split("_")[0]
+            if sil_gen and cap_gen == sil_gen:
+                matched_key, matched_rec = ck, crec
+                break
+    if matched_rec is None or matched_key is None:
+        raise ValueError(f"No AirCapability entry for Apple Silicon NodeArch sku_id={node.sku_id!r}")
+
+    node_cores = max(1, int(node.total_cus))
+    key = matched_key if node_cores == int(matched_rec.get("gpu_cores", 0)) else f"{matched_key}@{norm_sku}:{node_cores}cu"
+    return _build_air_capability(key, matched_rec, gpu_cores=node_cores)
 
 
 def resolve_air_capability(*, os_product_version: str | None = None, os_build_version: str | None = None, silicon_capability: str | None = None, config_path: Path | None = None) -> AirCapability | None:
@@ -166,28 +216,13 @@ def resolve_air_capability(*, os_product_version: str | None = None, os_build_ve
                 break
     if rec is None:
         return None
-    abi = rec["tensorops_abi"]
-    return AirCapability(
-        key, rec["os_product_version"], rec["os_build_version"], rec["apple_silicon_capability"], rec["gpu_arch"],
-        live_cores or int(rec.get("gpu_cores", 80)), int(abi.get("version", 2)),
-        tuple(rec["air_version"]), tuple(rec["metal_language_version"]), tuple(rec["sdk_version"]),
-        rec["target_triple"], rec["datalayout"], dict(abi["dtype_codes"]), dict(abi["tensor_dtype_codes"]),
-        dict(abi["features"]), dict(rec.get("tile_policy", {})),
-        (detect_host_sme_units() if live_cores else 0) or int(rec.get("sme_units", 2)),
-        (detect_host_ane_cores() if live_cores else 0) or int(rec.get("ane_cores", 16)),
+    return _build_air_capability(
+        key,
+        rec,
+        gpu_cores=live_cores or int(rec.get("gpu_cores", 80)),
+        sme_units=(detect_host_sme_units() if live_cores else 0) or int(rec.get("sme_units", 2)),
+        ane_cores=(detect_host_ane_cores() if live_cores else 0) or int(rec.get("ane_cores", 16)),
     )
-
-
-def solve_air_tile_from_caps(cap: AirCapability | None, M: int, N: int, K: int, bpe: float = 2.0) -> Any:
-    from .hardware_model import M4_PRO_NODE, M5_MAX_NODE, M5_ULTRA_NODE, solve_tile_plan
-
-    sil = str(cap.apple_silicon_capability or "").lower() if cap is not None else ""
-    base = M5_ULTRA_NODE if (not sil or "m5_ultra" in sil) else (M5_MAX_NODE if ("m5" in sil or "m6" in sil) else (M4_PRO_NODE if "m4" in sil else M5_ULTRA_NODE))
-    if cap is not None and max(1, int(cap.gpu_cores)) != base.total_cus:
-        n_dies, tc = max(1, base.num_dies), max(1, int(cap.gpu_cores))
-        per, rem = max(1, tc // n_dies), max(0, tc % n_dies)
-        base = replace(base, sku_id=sil or base.sku_id, dies=tuple(replace(d, cus_per_die=per + (1 if i < rem else 0)) for i, d in enumerate(base.dies)))
-    return solve_tile_plan(base, M, N, K, bpe=bpe)
 
 
 @lru_cache(maxsize=4)
@@ -215,8 +250,8 @@ def air_toolchain_hash(tc: AirToolchain | None = None) -> str:
 
 
 __all__ = [
-    "AirCapability", "AirToolchain", "DEFAULT_CAPABILITIES_PATH", "LoweringPolicy", "air_toolchain_hash",
+    "AirCapability", "AirToolchain", "DEFAULT_CAPABILITIES_PATH", "air_capability_for_node", "air_toolchain_hash",
     "detect_host_ane_cores", "detect_host_gpu_cores", "detect_host_identity", "detect_host_sme_units",
-    "find_air_toolchain", "get_lowering_policy", "load_capabilities_db", "query_host_wired_headroom_bytes",
-    "resolve_air_capability", "resolve_lowering_backend", "solve_air_tile_from_caps",
+    "find_air_toolchain", "load_capabilities_db", "query_host_wired_headroom_bytes",
+    "resolve_air_capability",
 ]

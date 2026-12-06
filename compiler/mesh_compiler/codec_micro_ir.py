@@ -544,9 +544,31 @@ def _air_e2m1(u: str, out: str, p: str) -> str:
 class CodecAirVisitor:
     """Table-driven AIR64 LLVM SSA emitter supporting ``f32`` and ``i8`` codomains."""
 
-    def __init__(self, codomain: Literal["f32", "i8"] = "f32", tg_lut_bufs: Mapping[str, str] | None = None) -> None:
+    def __init__(
+        self,
+        codomain: Literal["f32", "i8"] = "f32",
+        tg_lut_bufs: Mapping[str, str] | None = None,
+        *,
+        defer_row_scale: bool = False,
+    ) -> None:
         self.codomain = codomain
         self.tg_lut_bufs: dict[str, str] = dict(tg_lut_bufs) if tg_lut_bufs else {}
+        self.defer_row_scale = bool(defer_row_scale)
+
+    @staticmethod
+    def _add_i8(lhs: str, rhs: str, dst: str, tag: str, *, saturate: bool) -> str:
+        if not saturate:
+            return f"  {dst} = add i8 {lhs}, {rhs}"
+        return (
+            f"  %{tag}_x = sext i8 {lhs} to i32\n"
+            f"  %{tag}_y = sext i8 {rhs} to i32\n"
+            f"  %{tag}_s = add nsw i32 %{tag}_x, %{tag}_y\n"
+            f"  %{tag}_lo = icmp slt i32 %{tag}_s, -128\n"
+            f"  %{tag}_c0 = select i1 %{tag}_lo, i32 -128, i32 %{tag}_s\n"
+            f"  %{tag}_hi = icmp sgt i32 %{tag}_c0, 127\n"
+            f"  %{tag}_c1 = select i1 %{tag}_hi, i32 127, i32 %{tag}_c0\n"
+            f"  {dst} = trunc i32 %{tag}_c1 to i8"
+        )
 
     def emit(self, prog: CodecMicroProgram, prefix: str = "c") -> str:
         if self.codomain == "i8" and prog.direction != "decode":
@@ -572,13 +594,19 @@ class CodecAirVisitor:
             elif isinstance(op, CombineStrataOp):
                 ssa[op.out] = self._combine(op, [ssa[s] for s in op.sources], p, q, out)
             elif isinstance(op, QuantEncodeOp):
+                if self.codomain == "i8":
+                    raise NotImplementedError("QuantEncodeOp is unsupported in CodecAirVisitor(codomain='i8')")
                 ssa[op.out] = self._qenc(op, ssa[op.src], p, q, out)
             elif isinstance(op, ResidualSubOp):
+                if self.codomain == "i8":
+                    raise NotImplementedError("ResidualSubOp is unsupported in CodecAirVisitor(codomain='i8')")
                 la, lb = ssa[op.lhs]
                 ra, rb = ssa[op.rhs]
                 out.append(f"  %{q}_a = fsub fast float {la}, {ra}\n  %{q}_b = fsub fast float {lb}, {rb}")
                 ssa[op.dst] = (f"%{q}_a", f"%{q}_b")
             elif isinstance(op, SliceStratumOp):
+                if self.codomain == "i8":
+                    raise NotImplementedError("SliceStratumOp is unsupported in CodecAirVisitor(codomain='i8')")
                 sa, sb = ssa[op.src]
                 lo, hi = int(op.col_start), int(op.col_start) + int(op.col_width)
                 out.append(
@@ -620,15 +648,25 @@ class CodecAirVisitor:
             if ak == "ZERO":
                 out.append(f"  {va} = add i8 0, 0\n  {vb} = add i8 0, 0")
             elif ak == "LUT_I8" and op.lut_buf:
+                tg_ptr = self.tg_lut_bufs.get(op.lut_buf)
+                as_str = "addrspace(3)" if tg_ptr else "addrspace(1)"
+                ptr_sym = tg_ptr if tg_ptr else f"%{op.lut_buf}"
                 for i, s, v in ((0, sa, va), (1, sb, vb)):
-                    out.append(f"  %{q}_i{i} = zext i32 {s} to i64\n  %{q}_lp{i} = getelementptr inbounds i8, i8 addrspace(1)* %{op.lut_buf}, i64 %{q}_i{i}\n  {v} = load i8, i8 addrspace(1)* %{q}_lp{i}, align 1")
+                    out.append(f"  %{q}_i{i} = zext i32 {s} to i64\n  %{q}_lp{i} = getelementptr inbounds i8, i8 {as_str}* {ptr_sym}, i64 %{q}_i{i}\n  {v} = load i8, i8 {as_str}* %{q}_lp{i}, align 1")
             elif ak in ("LATTICE_E8_I8", "LATTICE_D4_I8") and op.coset_buf:
                 sh = 2 if ak == "LATTICE_E8_I8" else 1
                 out.append(f"  %{q}_ci = lshr i32 %lane, {sh}\n  %{q}_ci64 = zext i32 %{q}_ci to i64\n  %{q}_cp = getelementptr inbounds i8, i8 addrspace(1)* %{op.coset_buf}, i64 %{q}_ci64\n  %{q}_cb = load i8, i8 addrspace(1)* %{q}_cp, align 1\n  %{q}_m = and i8 %{q}_cb, 1\n  {va} = xor i8 {sa}, %{q}_m\n  {vb} = xor i8 {sb}, %{q}_m")
             elif ak in ("RANS_I8", "MEALY_RANS_I8") and op.rans_lut_buf and op.rans_state_buf:
                 out.append(f"  %{q}_sp = getelementptr inbounds i32, i32 addrspace(1)* %{op.rans_state_buf}, i64 %{p}_lane64\n  %{q}_st = load i32, i32 addrspace(1)* %{q}_sp, align 4\n  %{q}_sl = and i32 %{q}_st, 1023\n  %{q}_s64 = zext i32 %{q}_sl to i64\n  %{q}_lp = getelementptr inbounds i32, i32 addrspace(1)* %{op.rans_lut_buf}, i64 %{q}_s64\n  %{q}_en = load i32, i32 addrspace(1)* %{q}_lp, align 4\n  {va} = trunc i32 %{q}_en to i8\n  %{q}_e2 = lshr i32 %{q}_en, 8\n  {vb} = trunc i32 %{q}_e2 to i8")
-            else:
+            elif ak == "INT8":
                 out.append(f"  {va} = trunc i32 {sa} to i8\n  {vb} = trunc i32 {sb} to i8")
+            elif ak == "INT4":
+                for i, s, v in ((0, sa, va), (1, sb, vb)):
+                    out.append(f"  %{q}_s{i} = shl i32 {s}, 28\n  %{q}_x{i} = ashr i32 %{q}_s{i}, 28\n  {v} = trunc i32 %{q}_x{i} to i8")
+            elif ak == "INT6":
+                out.append(f"  %{q}_c0 = add i32 {sa}, {op.bias}\n  {va} = trunc i32 %{q}_c0 to i8\n  %{q}_c1 = add i32 {sb}, {op.bias}\n  {vb} = trunc i32 %{q}_c1 to i8")
+            else:
+                raise NotImplementedError(f"DequantAtomOp(atom_kind={ak!r}) cannot be lowered in CodecAirVisitor(codomain='i8')")
             return (va, vb)
         if ak == "ZERO":
             out.append(f"  {va} = fadd fast float 0.000000e+00, 0.000000e+00\n  {vb} = fadd fast float 0.000000e+00, 0.000000e+00")
@@ -661,7 +699,18 @@ class CodecAirVisitor:
 
     def _scale(self, op: ScaleApplyOp, src: tuple[str, str], q: str, out: list[str]) -> tuple[str, str]:
         if self.codomain == "i8":
-            return src
+            has_blk = bool(op.scale_buf and op.scale_fmt != "none")
+            has_glob = bool(op.row_scale_buf and op.global_scale_mode != "none")
+            if not has_blk and not has_glob:
+                return src
+            if self.defer_row_scale and not has_blk and op.global_scale_mode == "row_f32":
+                out.append(f"  ; deferred epilogue row_f32 scale %{op.row_scale_buf}")
+                return src
+            raise NotImplementedError(
+                f"ScaleApplyOp(scale_fmt={op.scale_fmt!r}, global_scale_mode={op.global_scale_mode!r}) "
+                "cannot be lowered in CodecAirVisitor(codomain='i8'); lower in f32 codomain or "
+                "pass defer_row_scale=True for epilogue-factored row_f32 scales"
+            )
         sc = "1.000000e+00"
         if op.scale_buf and op.scale_fmt != "none":
             idx = "0"
@@ -690,16 +739,25 @@ class CodecAirVisitor:
         return (f"%{q}_a", f"%{q}_b")
 
     def _diag(self, op: DiagonalGaugeOp, src: tuple[str, str], p: str, q: str, out: list[str]) -> tuple[str, str]:
-        if self.codomain == "i8" or op.folded_into_norm:
+        if op.folded_into_norm:
             return src
+        if self.codomain == "i8":
+            raise NotImplementedError(
+                f"Unfolded DiagonalGaugeOp(diag_buf={op.diag_buf!r}) cannot be lowered in CodecAirVisitor(codomain='i8')"
+            )
         op_s = "fdiv fast" if op.inverse else "fmul fast"
         for i, s, v, ls in ((0, src[0], f"%{q}_a", f"%{p}_lane2_64"), (1, src[1], f"%{q}_b", f"%{p}_lane2_1_64")):
             out.append(f"  %{q}_dp{i} = getelementptr inbounds float, float addrspace(1)* %{op.diag_buf}, i64 {ls}\n  %{q}_dv{i} = load float, float addrspace(1)* %{q}_dp{i}, align 4\n  {v} = {op_s} float {s}, %{q}_dv{i}")
         return (f"%{q}_a", f"%{q}_b")
 
     def _ortho(self, op: OrthoTransformOp, src: tuple[str, str], p: str, q: str, out: list[str]) -> tuple[str, str]:
-        if self.codomain == "i8" or op.kind not in ("fwht64", "ifwht64", "rad_fwht64", "rad_ifwht64"):
-            return src
+        if self.codomain == "i8":
+            raise NotImplementedError(
+                f"OrthoTransformOp(kind={op.kind!r}) cannot be lowered in CodecAirVisitor(codomain='i8'); "
+                "elide matching Hadamard basis via skip_fwht=True or lower in f32 codomain"
+            )
+        if op.kind not in ("fwht64", "ifwht64", "rad_fwht64", "rad_ifwht64"):
+            raise NotImplementedError(f"Unsupported OrthoTransformOp(kind={op.kind!r}) in CodecAirVisitor")
         a, b = src
         def _rad(x: str, y: str, sp: str) -> tuple[str, str]:
             m = op.rad_sign_mask & _MASK64
@@ -749,8 +807,8 @@ class CodecAirVisitor:
                         f"  %{q}_mb{si} = icmp eq i32 %{q}_iu{si}, %{p}_lane2_1\n"
                         f"  %{q}_da{si} = select i1 %{q}_ma{si}, i8 %{q}_vv{si}, i8 0\n"
                         f"  %{q}_db{si} = select i1 %{q}_mb{si}, i8 %{q}_vv{si}, i8 0\n"
-                        f"  %{q}_na{si} = add i8 {ca}, %{q}_da{si}\n"
-                        f"  %{q}_nb{si} = add i8 {cb}, %{q}_db{si}"
+                        + self._add_i8(ca, f"%{q}_da{si}", f"%{q}_na{si}", f"{q}_sa{si}", saturate=bool(op.saturate_i8)) + "\n"
+                        + self._add_i8(cb, f"%{q}_db{si}", f"%{q}_nb{si}", f"{q}_sb{si}", saturate=bool(op.saturate_i8))
                     )
                 else:
                     if svdt == "f32":
@@ -771,10 +829,38 @@ class CodecAirVisitor:
                     )
                 ca, cb = f"%{q}_na{si}", f"%{q}_nb{si}"
             return (ca, cb)
+        if op.op == "fma":
+            if self.codomain == "i8":
+                raise NotImplementedError(
+                    "CombineStrataOp(op='fma') with FP32 residual_scale_buf cannot be lowered in CodecAirVisitor(codomain='i8')"
+                )
+            if not op.residual_scale_buf or len(srcs) < 2:
+                raise ValueError(
+                    f"CombineStrataOp(op='fma') requires residual_scale_buf and >=2 sources, got buf={op.residual_scale_buf!r}, n_srcs={len(srcs)}"
+                )
+            out.append(
+                f"  %{q}_rs = load float, float addrspace(1)* %{op.residual_scale_buf}, align 4\n"
+                f"  %{q}_fa = fmul fast float {srcs[1][0]}, %{q}_rs\n"
+                f"  %{q}_fb = fmul fast float {srcs[1][1]}, %{q}_rs\n"
+                f"  %{q}_s1a = fadd fast float {srcs[0][0]}, %{q}_fa\n"
+                f"  %{q}_s1b = fadd fast float {srcs[0][1]}, %{q}_fb"
+            )
+            ca, cb = f"%{q}_s1a", f"%{q}_s1b"
+            for i, (xa, xb) in enumerate(srcs[2:], start=2):
+                out.append(f"  %{q}_s{i}a = fadd fast float {ca}, {xa}\n  %{q}_s{i}b = fadd fast float {cb}, {xb}")
+                ca, cb = f"%{q}_s{i}a", f"%{q}_s{i}b"
+            return (ca, cb)
+        if op.op != "add":
+            raise NotImplementedError(f"Unsupported CombineStrataOp(op={op.op!r}) in CodecAirVisitor")
         ca, cb = srcs[0]
-        add_op = "add i8" if self.codomain == "i8" else "fadd fast float"
         for i, (xa, xb) in enumerate(srcs[1:], start=1):
-            out.append(f"  %{q}_s{i}a = {add_op} {ca}, {xa}\n  %{q}_s{i}b = {add_op} {cb}, {xb}")
+            if self.codomain == "i8":
+                out.append(
+                    self._add_i8(ca, xa, f"%{q}_s{i}a", f"{q}_s{i}a", saturate=bool(op.saturate_i8)) + "\n"
+                    + self._add_i8(cb, xb, f"%{q}_s{i}b", f"{q}_s{i}b", saturate=bool(op.saturate_i8))
+                )
+            else:
+                out.append(f"  %{q}_s{i}a = fadd fast float {ca}, {xa}\n  %{q}_s{i}b = fadd fast float {cb}, {xb}")
             ca, cb = f"%{q}_s{i}a", f"%{q}_s{i}b"
         return (ca, cb)
 
@@ -1019,8 +1105,14 @@ def emit_codec_air_ssa(
     return CodecAirVisitor("f32", tg_lut_bufs=tg_lut_bufs).emit(prog, prefix)
 
 
-def emit_codec_air_ssa_i8(prog: CodecMicroProgram, prefix: str = "ci8") -> str:
-    return CodecAirVisitor("i8").emit(prog, prefix)
+def emit_codec_air_ssa_i8(
+    prog: CodecMicroProgram,
+    prefix: str = "ci8",
+    *,
+    tg_lut_bufs: Mapping[str, str] | None = None,
+    defer_row_scale: bool = False,
+) -> str:
+    return CodecAirVisitor("i8", tg_lut_bufs=tg_lut_bufs, defer_row_scale=defer_row_scale).emit(prog, prefix)
 
 
 def emit_codec_cuda(prog: CodecMicroProgram, fn_name: str) -> str:

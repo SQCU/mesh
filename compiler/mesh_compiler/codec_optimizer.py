@@ -912,10 +912,16 @@ def solve_representations(
             reps[eid] = EdgeRepresentation(eid, ex, ec, bpe, tus, kl, snr, used_honest_default=False, is_measure_zero=False)
         edge_us[eid], edge_bytes[eid] = reps[eid].predicted_us, float(meta["numel"]) * (reps[eid].effective_bpe / 8.0)
 
+    eff_dma = dma_caps or DmaDriverCaps.default_mesh0()
     iters = 0
     for it in range(max(1, int(max_fixed_point_iters))):
         iters = it + 1
-        _, duals = extract_edge_timing_duals(alg_ir, edge_us, edge_bytes, dram_bw_gbs=node.total_dram_bw_gbs * node.mem_bw_efficiency, link_gbs=link_gbs, link_latency_us=link_latency_us)
+        _, duals = extract_edge_timing_duals(
+            alg_ir, edge_us, edge_bytes,
+            dram_bw_gbs=node.total_dram_bw_gbs * node.mem_bw_efficiency,
+            link_gbs=link_gbs, link_latency_us=link_latency_us,
+            cluster=cluster, node_arch=node, dma_caps=eff_dma,
+        )
         duals = dict(sup_duals) if (not duals and sup_duals) else ({**duals, **(timing_duals or {})} if it == 0 else duals)
         changed, slack_kl, crits = False, 0.0, []
         for eid, meta in emeta.items():
@@ -948,7 +954,12 @@ def solve_representations(
                 edge_us[eid], edge_bytes[eid] = tus, float(emeta[eid]["numel"]) * (bpe / 8.0)
         if not changed and it >= 1:
             break
-    f_ms, f_duals = extract_edge_timing_duals(alg_ir, edge_us, edge_bytes, dram_bw_gbs=node.total_dram_bw_gbs * node.mem_bw_efficiency, link_gbs=link_gbs, link_latency_us=link_latency_us)
+    f_ms, f_duals = extract_edge_timing_duals(
+        alg_ir, edge_us, edge_bytes,
+        dram_bw_gbs=node.total_dram_bw_gbs * node.mem_bw_efficiency,
+        link_gbs=link_gbs, link_latency_us=link_latency_us,
+        cluster=cluster, node_arch=node, dma_caps=eff_dma,
+    )
     if not f_duals and sup_duals:
         f_ms, f_duals = max(edge_us.values(), default=0.0), dict(sup_duals)
     for eid, rep in list(reps.items()):
@@ -956,7 +967,6 @@ def solve_representations(
             reps[eid] = replace(rep, shadow_price_us_per_byte=fd.shadow_price_us_per_byte, slack_us=fd.slack_us)
     from .solver_ledger import SCOPE_EXECUTION_BACKEND, SCOPE_LOWERING, SolverLedger, SolverProperty
 
-    eff_dma = dma_caps or DmaDriverCaps.default_mesh0()
     t_plans, c_plans = solve_crossing_transports_for_dag(alg_ir, cluster=cluster, node_arch=node, dma_caps=eff_dma, src_rank=src_rank, link_gbs=link_gbs, link_latency_us=link_latency_us, edge_bytes=edge_bytes, edge_durations_us=edge_us)
     props: list[SolverProperty] = [
         SolverProperty("edge_representation", eid, rep, "codec_optimizer.solve_representations", SCOPE_LOWERING)
@@ -1217,6 +1227,17 @@ def _pack_streams_recursive(
             hat[..., pos : pos + w_s] = sh[..., pos : pos + w_s]
             pos += w_s
         return hat.reshape(n, k)
+    if isinstance(expr, ca.SubspaceSplitSum):
+        r = max(1, min(int(expr.rank_r), n, k))
+        us, ss, vhs = torch.linalg.svd(wf, full_matrices=False)
+        low_rank = (us[:, :r] * ss[:r].unsqueeze(0)) @ vhs[:r, :]
+        s_hat = _pack_streams_recursive(low_rank, expr.subspace, f"{pfx}sub_", out)
+        c_hat = _pack_streams_recursive(wf - s_hat, expr.complement, f"{pfx}comp_", out)
+        return s_hat + c_hat
+    if isinstance(expr, ca.RecurrentCarryCodec):
+        b_hat = _pack_streams_recursive(wf, expr.base, f"{pfx}base_", out)
+        c_hat = _pack_streams_recursive(wf - b_hat, expr.carry, f"{pfx}carry_", out)
+        return b_hat + c_hat
     if isinstance(expr, ca.CodecAtom):
         ak = expr.kind
         if ak == AtomKind.ZERO:
@@ -1317,6 +1338,29 @@ def pack_codec_streams_for_micro_ir(
     return buf, tuple(offsets)
 
 
+def _needs_micro_ir_stream_pack(cexpr: CodecExpr) -> bool:
+    inner: CodecExpr = cexpr.payload if isinstance(cexpr, ca.WireCodecExpr) else cexpr
+    unw = inner.unwrap_transforms()
+    if any(not g.folded_into_norm for g in unw.gauges):
+        return True
+    core = unw.core
+    if isinstance(
+        core,
+        (
+            ca.BlockSplitSum,
+            ca.SparseOutlierSplit,
+            ca.StreamLutCode,
+            ca.ResidualCode,
+            ca.SubspaceSplitSum,
+            ca.RecurrentCarryCodec,
+        ),
+    ):
+        return True
+    if isinstance(core, ca.CodecAtom) and core.kind == AtomKind.ZERO:
+        return False
+    return ca.effective_bpe(cexpr) < 8.0
+
+
 def pack_weights_for_solved_graph(solved: SolvedTileGraph, state_dict: Mapping[str, Any], *, absorb_fwht64: bool = True, weight_key_map: Mapping[str, str] | None = None, codec_exprs: Mapping[str, CodecExpr] | None = None) -> PackedWeightBundle:
     from .eager_guard import allow_compiler_frontend
     from .ortho_weight_absorb import absorb_fwht64_into_linear_weight, fwht64_blocks
@@ -1332,13 +1376,32 @@ def pack_weights_for_solved_graph(solved: SolvedTileGraph, state_dict: Mapping[s
                 raise TypeError(f"Weight edge {ename!r} must be a torch.Tensor")
             w_raw = raw.detach()
             sh, nel, rbytes = tuple(int(d) for d in w_raw.shape), int(w_raw.numel()), int(w_raw.numel() * w_raw.element_size())
-            cexpr = ((codec_exprs.get(ename) or codec_exprs.get(sd_key)) if codec_exprs else None) or next((ce for op in solved.ops if ename in op.in_edges for ce in (getattr(op.tile_program, "weight_codec", None), dict(op.attrs).get("codec_expr"), getattr(op.orig_ir_node, "attrs", {}).get("codec_expr") if op.orig_ir_node else None) if isinstance(ce, CodecExpr)), None)
+            cexpr = (
+                ((codec_exprs.get(ename) or codec_exprs.get(sd_key)) if codec_exprs else None)
+                or next(
+                    (
+                        ce
+                        for op in solved.ops
+                        if ename in op.in_edges
+                        for ce in (
+                            getattr(op.tile_program, "weight_codec", None),
+                            dict(op.attrs).get("weight_codec"),
+                            dict(op.attrs).get("codec_expr"),
+                            getattr(op.orig_ir_node, "attrs", {}).get("weight_codec") if op.orig_ir_node else None,
+                            getattr(op.orig_ir_node, "attrs", {}).get("codec_expr") if op.orig_ir_node else None,
+                        )
+                        if isinstance(ce, CodecExpr)
+                    ),
+                    None,
+                )
+                or (st.codec if (isinstance(st.codec, CodecExpr) and _needs_micro_ir_stream_pack(st.codec)) else None)
+            )
             ck, lk = st.exec_codomain.strip().lower(), st.codec_label.strip().lower()
             is_had = bool(st.is_fwht64) or lk.startswith("had") or ck.startswith("had") or (cexpr is not None and any(b.kind in (OrthoKind.PLAIN_FWHT, OrthoKind.RADEMACHER_FWHT) and int(b.block_size) == 64 for b in cexpr.unwrap_transforms().ortho_bases))
             tsoff, sc_cnt = None, 0
             eff_label = st.codec_label
             s_offsets: tuple[tuple[str, int, int], ...] = ()
-            if cexpr is not None and ca.effective_bpe(cexpr) < 8.0 and w_raw.ndim == 2 and sh[1] >= 64 and (sh[1] % 64) == 0:
+            if cexpr is not None and _needs_micro_ir_stream_pack(cexpr) and w_raw.ndim == 2 and sh[1] >= 64 and (sh[1] % 64) == 0:
                 pt, s_offsets = pack_codec_streams_for_micro_ir(w_raw, cexpr, align_bytes=EDGE_BUFFER_ALIGN_BYTES)
                 pb, sdt, did_fwht = int(pt.numel()), cexpr.label(), bool(is_had)
                 eff_label = cexpr.label()

@@ -37,10 +37,14 @@ from .codec_algebra import (
     ATOM_WIRE_BF16,
     DEFAULT_MINIMAL_ACT_CODEC,
     DEFAULT_MINIMAL_WEIGHT_CODEC,
+    AtomKind,
+    CodecAtom,
     CodecExpr,
     DataDomain,
     ResidualCode,
+    infer_wire_codec_expr,
     lower_expr_to_descriptor,
+    project_wire_codec_expr,
 )
 from .contract_ir import (
     EpilogueSpec,
@@ -54,6 +58,7 @@ from .hardware_model import M5_ULTRA_NODE, NodeArch, TilePlan, get_node_arch, so
 from .numerics_ir import IRNode, IRValue, MeshIRGraph, run_numerics_ir_pipeline
 from .tile_monoid_ir import (
     AffineGuard,
+    DualViewPayloadMorphism,
     EpilogueNode,
     LayoutMorphism,
     MapCoordNode,
@@ -828,7 +833,12 @@ def _lift_wcodec_linear(n: fx.Node, c: _LiftCtx, *, residual: bool = False) -> b
         be = cd.to_codec_expr()
         ce: CodecExpr = ResidualCode(be, ATOM_INT8, rank, no, ki, True) if rank > 0 else be
         inps = [x_a.name, wp.name, ws.name if isinstance(ws, fx.Node) else None, wm.name if isinstance(wm, fx.Node) else None, None, None, ur.name if isinstance(ur, fx.Node) else None, vr.name]
-        u, extra = [leading_m_from_dims(x_sh) if x_sh else 1, no, ki, cd.pack_u32(), 0, 0, 0, 0], {"codec_expr": ce, "residual_rank": rank}
+        b_dom = MixedTensorDomain.from_codec_expr(ce, max(1, ki))
+        u, extra = [leading_m_from_dims(x_sh) if x_sh else 1, no, ki, cd.pack_u32(), 0, 0, 0, 0], {"codec_expr": ce, "weight_codec": ce, "b_domain": b_dom, "residual_rank": rank}
+        if wp.name in c.values:
+            c.values[wp.name].codec_expr = ce
+            c.values[wp.name].codec_descriptor = cd
+            c.values[wp.name].mixed_domain = b_dom
     else:
         x_a, wp, ws, wm = n.args[:4]
         cid, ecd, no, ki = _arg_int(n.args[4]), _arg_int(n.args[5]), _arg_int(n.args[6]), _arg_int(n.args[7])
@@ -837,8 +847,14 @@ def _lift_wcodec_linear(n: fx.Node, c: _LiftCtx, *, residual: bool = False) -> b
             return False
         x_sh, x_dt, x_dev, _ = node_meta_info_sym(x_a)
         cd = decode_codec_descriptor(cid, dep)
+        ce_w = cd.to_codec_expr()
+        b_dom = MixedTensorDomain.from_codec_expr(ce_w, max(1, ki))
         inps = [x_a.name, wp.name, ws.name if isinstance(ws, fx.Node) else None, wm.name if isinstance(wm, fx.Node) else None, acc.name if isinstance(acc, fx.Node) else None]
-        u, extra = [leading_m_from_dims(x_sh) if x_sh else 1, no, ki, cd.pack_u32(), ecd, int(isinstance(acc, fx.Node)), 0, 0], {"codec_expr": cd.to_codec_expr()}
+        u, extra = [leading_m_from_dims(x_sh) if x_sh else 1, no, ki, cd.pack_u32(), ecd, int(isinstance(acc, fx.Node)), 0, 0], {"codec_expr": ce_w, "weight_codec": ce_w, "b_domain": b_dom}
+        if wp.name in c.values:
+            c.values[wp.name].codec_expr = ce_w
+            c.values[wp.name].codec_descriptor = cd
+            c.values[wp.name].mixed_domain = b_dom
     c.nodes.append(IRNode(_a.MG_OP_WCODEC_LINEAR, torch_to_mg_dtype(x_dt), inps, [n.name], u, [softcap, 0.0, 0.0, 0.0], branch_id=c.branch, attrs={"fx_node": n.name, "codec_desc": cd, "codec_descriptor": cd, "codec": cd.label(), "antithetic_depth_idx": dep & 63, "device": x_dev, **extra}))
     return True
 
@@ -1062,9 +1078,10 @@ _EW_SUB_TO_OP = {
 }
 _POINTWISE_OPS = frozenset({"add", "sub", "mul", "silu", "gelu", "swiglu", "geglu", "relu", "scale", "cast", "sigmoid", "tanh", "softcap", "add_scale", "res_scale"})
 _TRANSFER_ALIASES = {"all_reduce": "all_reduce", "allreduce": "all_reduce", "reduce_scatter": "reduce_scatter", "ep_combine": "reduce_scatter", "all_gather": "all_gather", "all_to_all": "all_to_all", "ep_dispatch": "all_to_all", "p2p": "p2p", "send": "p2p", "recv": "p2p"}
-_MG_WIRE_NAMES = {_a.MG_WIRE_BF16: "bf16", _a.MG_WIRE_F32: "bf16", _a.MG_WIRE_GATHER: "bf16", _a.MG_WIRE_HAD8: "had6_pk", _a.MG_WIRE_HAD8_GATHER: "had6_pk", _a.MG_WIRE_AUTO: "had6_pk", _a.MG_WIRE_HAD6_PK: "had6_pk"}
-_WIRE_ALIASES = {"had6_pk": "had6_pk", "had_int6_pk": "had6_pk", "had6": "had6_pk", "had_int8": "had6_pk", "had8": "had6_pk", "nvfp4_pk": "nvfp4_pk", "nvfp4": "nvfp4_pk", "fp4": "nvfp4_pk", "bf16": "bf16", "fp16": "bf16", "f16": "bf16"}
+_MG_WIRE_NAMES = {_a.MG_WIRE_BF16: "bf16", _a.MG_WIRE_F32: "bf16", _a.MG_WIRE_GATHER: "bf16", _a.MG_WIRE_HAD8: "had8", _a.MG_WIRE_HAD8_GATHER: "had8", _a.MG_WIRE_AUTO: "had6_pk", _a.MG_WIRE_HAD6_PK: "had6_pk"}
+_WIRE_ALIASES = {"had6_pk": "had6_pk", "had_int6_pk": "had6_pk", "had6": "had6_pk", "had_int6_wire_v1": "had6_pk", "had_int8": "had8", "had8": "had8", "had8_gather": "had8", "had_int8_wire_v1": "had8", "nvfp4_pk": "nvfp4_pk", "nvfp4": "nvfp4_pk", "fp4": "nvfp4_pk", "bf16": "bf16", "fp16": "bf16", "f16": "bf16"}
 _INDIRECT_KEYS = ("indirect_grid_edge", "indirect_offset_bytes", "indirect_max_grid", "predicate_edge", "ragged_offsets_edge")
+_CODEC_SOLVER_TAG_KEYS = ("weight_codec", "kv_codec", "wire_codec_expr", "wire_codec", "codec_expr", "b_domain", "direct_ring_publish", "skip_fwht", "act_codomain", "solver_plan", "selected_plan")
 
 
 def _nu(node: Any, i: int, d: int = 0) -> int:
@@ -1090,14 +1107,66 @@ def _vatom(nm: str | None, vals: Mapping[str, Any], dt: int) -> TensorAtom:
     return TensorAtom.FP32 if int(dt) == _a.MG_DTYPE_F32 else TensorAtom.BF16
 
 
-def _mk_contract(m: int, n: int, k: int, *, batch: int = 1, in_a: TensorAtom = TensorAtom.BF16, act: str = "", softcap: float = 0.0) -> TensorContract:
+def _is_non_trivial_codec_expr(expr: Any) -> bool:
+    if not isinstance(expr, CodecExpr):
+        return False
+    return not (isinstance(expr, CodecAtom) and expr.kind in (AtomKind.BF16, AtomKind.FP32))
+
+
+def _vdomain(nm: str | None, vals: Mapping[str, Any], k_extent: int, fallback_atom: TensorAtom) -> MixedTensorDomain:
+    k_eff = max(1, int(k_extent))
+    if nm and nm in vals:
+        v = vals[nm]
+        if isinstance(md := getattr(v, "mixed_domain", None), MixedTensorDomain):
+            return md
+        if _is_non_trivial_codec_expr(ce := getattr(v, "codec_expr", None)):
+            return MixedTensorDomain.from_codec_expr(ce, k_eff)
+        basis = "fwht64" if bool(getattr(v, "in_hadamard_basis", False)) else "id"
+        return MixedTensorDomain.uniform(k_eff, _vatom(nm, vals, _a.MG_DTYPE_F32 if fallback_atom == TensorAtom.FP32 else _a.MG_DTYPE_BF16), basis=basis)
+    return MixedTensorDomain.uniform(k_eff, fallback_atom)
+
+
+def _resolve_weight_codec(attrs: Mapping[str, Any], in1: str | None, vals: Mapping[str, Any]) -> Any:
+    if (wc := attrs.get("weight_codec", attrs.get("codec_expr"))) is not None:
+        return wc
+    if in1 and in1 in vals and _is_non_trivial_codec_expr(ce := getattr(vals[in1], "codec_expr", None)):
+        return ce
+    return None
+
+
+def _resolve_kv_codec(attrs: Mapping[str, Any], in1: str | None, in2: str | None, vals: Mapping[str, Any]) -> Any:
+    if (kvc := attrs.get("kv_codec")) is not None:
+        return kvc
+    for nm in (in1, in2):
+        if nm and nm in vals and _is_non_trivial_codec_expr(ce := getattr(vals[nm], "codec_expr", None)):
+            return ce
+    return None
+
+
+def _resolve_b_domain(attrs: Mapping[str, Any], in1: str | None, vals: Mapping[str, Any], k_extent: int, weight_codec: Any) -> MixedTensorDomain:
+    if isinstance(bd := attrs.get("b_domain"), MixedTensorDomain):
+        return bd
+    if in1 and in1 in vals and isinstance(md := getattr(vals[in1], "mixed_domain", None), MixedTensorDomain):
+        return md
+    if isinstance(weight_codec, CodecExpr):
+        return MixedTensorDomain.from_codec_expr(weight_codec, max(1, int(k_extent)))
+    return _vdomain(in1, vals, k_extent, TensorAtom.BF16)
+
+
+def _mk_contract(
+    m: int, n: int, k: int, *, batch: int = 1, in_a: TensorAtom = TensorAtom.BF16,
+    act: str = "", softcap: float = 0.0,
+    a_domain: MixedTensorDomain | None = None, b_domain: MixedTensorDomain | None = None,
+) -> TensorContract:
     B, M, N, K = max(1, int(batch)), max(1, int(m)), max(1, int(n)), max(1, int(k))
+    eff_a = a_domain if a_domain is not None else MixedTensorDomain.uniform(K, in_a)
+    eff_b = b_domain if b_domain is not None else MixedTensorDomain.uniform(K, TensorAtom.BF16)
     return TensorContract(
         a_shape=(B, M, K) if B > 1 else (M, K), b_shape=(B, N, K) if B > 1 else (N, K), out_shape=(B, M, N) if B > 1 else (M, N),
         batch_dims=(B,) if B > 1 else (), batch_strides_a=(M * K,) if B > 1 else (), batch_strides_b=(N * K,) if B > 1 else (), batch_strides_o=(M * N,) if B > 1 else (),
         M=M, N=N, K=K, stride_a_m=K, stride_a_k=1, stride_b_k=1, stride_b_n=K, stride_o_m=N, stride_o_n=1,
         trans_a=False, trans_b=True, epilogue=EpilogueSpec(act=act, softcap=float(softcap)),
-        a_domain=MixedTensorDomain.uniform(K, in_a), b_domain=MixedTensorDomain.uniform(K, TensorAtom.BF16),
+        a_domain=eff_a, b_domain=eff_b,
         compute_atom=TensorAtom.BF16 if in_a == TensorAtom.FP32 else in_a,
     )
 
@@ -1115,44 +1184,82 @@ def _lift_transfer_tile(node: Any, attrs: Mapping[str, Any], vals: Mapping[str, 
     raw_ck = attrs.get("collective_kind") or (attrs.get("collective") if isinstance(attrs.get("collective"), str) else None) or (attrs.get("transfer_edge") if isinstance(attrs.get("transfer_edge"), str) else None) or oka
     ck = _TRANSFER_ALIASES.get(str(raw_ck or "").strip().lower(), "") or ("all_reduce" if kind in (_a.MG_OP_ALLREDUCE, _a.MG_OP_CROSSING_SUM_NORM, _a.MG_OP_ROUTER_SUBSPACE_ALLREDUCE) else ("all_to_all" if kind == _a.MG_OP_EP_RDMA_DISPATCH else ("reduce_scatter" if kind == _a.MG_OP_EP_RDMA_COMBINE else "p2p")))
     rwc = attrs.get("wire_codec", attrs.get("wire_mode"))
-    wc = _MG_WIRE_NAMES.get(rwc, "bf16") if (isinstance(rwc, int) and not isinstance(rwc, bool)) else (_WIRE_ALIASES.get(rwc.strip().lower(), rwc.strip().lower()) if (isinstance(rwc, str) and rwc.strip()) else ("had6_pk" if attrs.get("egraph_wire_hadamard_legal") is True else "bf16"))
+    raw_wce = attrs.get("wire_codec_expr")
+    if not isinstance(raw_wce, CodecExpr) and isinstance(rwc, CodecExpr):
+        raw_wce = rwc
+    if isinstance(raw_wce, CodecExpr):
+        wc, bt, _, _ = project_wire_codec_expr(raw_wce)
+        wce: CodecExpr = raw_wce
+    else:
+        wc = _MG_WIRE_NAMES.get(rwc, "bf16") if (isinstance(rwc, int) and not isinstance(rwc, bool)) else (_WIRE_ALIASES.get(rwc.strip().lower(), rwc.strip().lower()) if (isinstance(rwc, str) and rwc.strip()) else ("had6_pk" if attrs.get("egraph_wire_hadamard_legal") is True else "bf16"))
+        bt = "fwht64" if "had" in wc else "id"
+        wce = infer_wire_codec_expr(wc, -1.0, bt)
     ws = max(1, int(attrs.get("world_size", attrs.get("tp_size", 2 if kind in (_a.MG_OP_ALLREDUCE, _a.MG_OP_ROUTER_SUBSPACE_ALLREDUCE, _a.MG_OP_EP_RDMA_DISPATCH, _a.MG_OP_EP_RDMA_COMBINE) else 1)) or 1))
     is_red = ck in ("all_reduce", "reduce_scatter")
     sh = _vsh(in0, vals) or _vsh(out0, vals)
     R, C = max(1, (math.prod(sh[:-1]) if len(sh) >= 2 else (_nu(node, 1) or _nu(node, 0) or 1))), max(1, (sh[-1] if sh else (_nu(node, 2) or _nu(node, 1) or 1)))
-    ia, oa, bt = _vatom(in0, vals, dt), (TensorAtom.FP32 if int(dt) == _a.MG_DTYPE_F32 else TensorAtom.BF16), ("fwht64" if "had" in wc else "id")
+    ia, oa = _vatom(in0, vals, dt), (TensorAtom.FP32 if int(dt) == _a.MG_DTYPE_F32 else TensorAtom.BF16)
     tX = TensorType("X", (1, R, C), MixedTensorDomain.uniform(C, ia, basis=bt), LayoutMorphism((1, R, C), (R * C, C, 1), 4 if ia == TensorAtom.FP32 else 2))
     tO = TensorType("Y", (1, R, C), MixedTensorDomain.uniform(C, oa, basis=bt), LayoutMorphism((1, R, C), (R * C, C, 1), 4 if oa == TensorAtom.FP32 else 2))
-    meta = (("op_family", "transfer"), ("collective_kind", ck), ("wire_codec", wc), ("world_size", ws), ("is_linear_homomorphic", (str(attrs.get("monoid_kind", attrs.get("monoid", "c0_add"))).strip().lower() in ("c0_add", "sum", "add", "c0_sum")) if is_red else True))
+    meta = (("op_family", "transfer"), ("collective_kind", ck), ("wire_codec", wc), ("wire_codec_expr", wce), ("world_size", ws), ("is_linear_homomorphic", (str(attrs.get("monoid_kind", attrs.get("monoid", "c0_add"))).strip().lower() in ("c0_add", "sum", "add", "c0_sum")) if is_red else True))
     mon = sum_monoid(R, C) if is_red else MonoidSpec(ALGEBRA_REGISTRY[RED_SUM_F32], "overwrite", ("out",), ((R, C),), 0, True, False)
     fold = MonoidFoldNode(f"transfer_{ck}_fold", "rank_blk", ws if is_red else 1, 1, mon, (MapCoordNode(f"transfer_{ck}", "X", ("row_idx", "col_idx"), "transfer", meta, AffineGuard.bounds(C)),))
     return TileMonoidProgram(f"transfer_{ck}_w{ws}_r{R}_c{C}", "transfer", 1, R, C, ws if is_red else 1, (tX,), fold, EpilogueNode(f"transfer_{ck}_ep", ("acc",) if is_red else ("out",), "transfer_epilogue", meta, tO), metadata=meta)
 
 
+def _attach_attention_codecs(prog: TileMonoidProgram, attrs: Mapping[str, Any], in1: str | None, in2: str | None, values: Mapping[str, Any]) -> TileMonoidProgram:
+    kvc = _resolve_kv_codec(attrs, in1, in2, values)
+    raw_dv = attrs.get("dual_view_kv", attrs.get("dual_view_morphism"))
+    dv_kv = raw_dv if isinstance(raw_dv, DualViewPayloadMorphism) else None
+    upd: dict[str, Any] = {}
+    if kvc is not None and prog.kv_codec is None:
+        upd["kv_codec"] = kvc
+    if dv_kv is not None and prog.dual_view_kv is None:
+        upd["dual_view_kv"] = dv_kv
+    return replace(prog, **upd) if upd else prog
+
+
 def lift_ir_node_to_tile_program(node: Any, values: Mapping[str, Any]) -> tuple[str, TileMonoidProgram | None]:
     attrs: dict[str, Any] = raw if isinstance(raw := getattr(node, "attrs", None), dict) else {}
-    if isinstance(ex := attrs.get("tile_program"), TileMonoidProgram):
-        return str(attrs.get("tile_op_family") or dict(ex.metadata).get("op_family") or ex.kind or "tile_program"), ex
-    kind, dt = int(getattr(node, "kind", -1)), int(getattr(node, "mg_dtype", _a.MG_DTYPE_BF16))
     inps, outs = tuple(getattr(node, "inputs", ()) or ()), tuple(getattr(node, "outputs", ()) or ())
     in0, in1, in2, out0 = (inps[0] if len(inps) > 0 else None), (inps[1] if len(inps) > 1 else None), (inps[2] if len(inps) > 2 else None), (outs[0] if outs else None)
+    if isinstance(ex := attrs.get("tile_program"), TileMonoidProgram):
+        upd: dict[str, Any] = {}
+        if ex.weight_codec is None and (wc := _resolve_weight_codec(attrs, in1, values)) is not None:
+            upd["weight_codec"] = wc
+        if ex.kv_codec is None and (kvc := _resolve_kv_codec(attrs, in1, in2, values)) is not None:
+            upd["kv_codec"] = kvc
+        ex_eff = replace(ex, **upd) if upd else ex
+        return str(attrs.get("tile_op_family") or dict(ex_eff.metadata).get("op_family") or ex_eff.kind or "tile_program"), ex_eff
+    kind, dt = int(getattr(node, "kind", -1)), int(getattr(node, "mg_dtype", _a.MG_DTYPE_BF16))
     oka, out_a = str(attrs.get("op_kind", "")).strip().lower(), (TensorAtom.FP32 if int(dt) == _a.MG_DTYPE_F32 else TensorAtom.BF16)
 
     if isinstance(ec := attrs.get("contract"), TensorContract):
+        wc = _resolve_weight_codec(attrs, in1, values)
+        if ec.b_domain is None:
+            ec = replace(ec, b_domain=_resolve_b_domain(attrs, in1, values, int(ec.K), wc))
         prog = lift_contract_to_tile_ir(ec, attrs=attrs)
-        return ("gemm", replace(prog, weight_codec=wc) if ((wc := attrs.get("weight_codec", attrs.get("codec_expr"))) is not None and prog.weight_codec is None) else prog)
+        return ("gemm", replace(prog, weight_codec=wc) if (wc is not None and prog.weight_codec is None) else prog)
     if kind in (_a.MG_OP_LINEAR, _a.MG_OP_LINEAR_PUBLISH, _a.MG_OP_WCODEC_LINEAR, _a.MG_OP_WCODEC_LINEAR_PUBLISH):
         xs, ws, os_ = _vsh(in0, values), _vsh(in1, values), _vsh(out0, values)
         M, N, K = _nu(node, 0) or (math.prod(xs[:-1]) if len(xs) >= 2 else 1), _nu(node, 1) or (ws[0] if len(ws) >= 2 else (os_[-1] if os_ else 1)), _nu(node, 2) or (xs[-1] if xs else (ws[1] if len(ws) >= 2 else 1))
-        prog = lift_contract_to_tile_ir(_mk_contract(M, N, K, batch=max(1, int(attrs.get("batch", attrs.get("B", 1)))), in_a=_vatom(in0, values, dt), act=str(attrs.get("act", attrs.get("act_kind", ""))).strip().lower(), softcap=float(attrs.get("softcap", _nf(node, 0)))), out_domain=MixedTensorDomain.uniform(max(1, N), out_a), attrs=attrs)
-        if (wc := attrs.get("weight_codec", attrs.get("codec_expr"))) is not None:
+        wc = _resolve_weight_codec(attrs, in1, values)
+        a_dom = attrs["a_domain"] if isinstance(attrs.get("a_domain"), MixedTensorDomain) else _vdomain(in0, values, K, _vatom(in0, values, dt))
+        b_dom = _resolve_b_domain(attrs, in1, values, K, wc)
+        prog = lift_contract_to_tile_ir(_mk_contract(M, N, K, batch=max(1, int(attrs.get("batch", attrs.get("B", 1)))), in_a=_vatom(in0, values, dt), act=str(attrs.get("act", attrs.get("act_kind", ""))).strip().lower(), softcap=float(attrs.get("softcap", _nf(node, 0))), a_domain=a_dom, b_domain=b_dom), out_domain=MixedTensorDomain.uniform(max(1, N), out_a), attrs=attrs)
+        if wc is not None and prog.weight_codec is None:
             prog = replace(prog, weight_codec=wc)
         return ("gemm", replace(prog, metadata=prog.metadata + (("publish", True),)) if kind in (_a.MG_OP_LINEAR_PUBLISH, _a.MG_OP_WCODEC_LINEAR_PUBLISH) else prog)
     if "dual_contract_act" in attrs or kind == _a.MG_OP_GATE_UP_ACT:
         du, xs, ws = attrs.get("dual_contract_act"), _vsh(in0, values), _vsh(in1, values)
         M, N, K, ac = (int(du.M), int(du.N), int(du.K), int(du.act_kind)) if du is not None else (_nu(node, 0) or (math.prod(xs[:-1]) if len(xs) >= 2 else 1), _nu(node, 1) or (ws[0] if len(ws) >= 2 else 1), _nu(node, 2) or (xs[-1] if xs else (ws[1] if len(ws) >= 2 else 1)), _nu(node, 3, 1))
         an = {"silu": "swiglu", "swiglu": "swiglu", "gelu": "geglu", "geglu": "geglu"}.get(str(attrs.get("act_kind", "swiglu" if ac == 1 else "geglu")).strip().lower(), "swiglu")
-        prog = lift_contract_to_tile_ir(_mk_contract(M, max(1, 2 * N), K, in_a=_vatom(in0, values, dt), act=an), out_domain=MixedTensorDomain.uniform(max(1, N), out_a))
+        wc = _resolve_weight_codec(attrs, in1, values)
+        a_dom = attrs["a_domain"] if isinstance(attrs.get("a_domain"), MixedTensorDomain) else _vdomain(in0, values, K, _vatom(in0, values, dt))
+        b_dom = _resolve_b_domain(attrs, in1, values, K, wc)
+        prog = lift_contract_to_tile_ir(_mk_contract(M, max(1, 2 * N), K, in_a=_vatom(in0, values, dt), act=an, a_domain=a_dom, b_domain=b_dom), out_domain=MixedTensorDomain.uniform(max(1, N), out_a), attrs=attrs)
+        if wc is not None and prog.weight_codec is None:
+            prog = replace(prog, weight_codec=wc)
         return ("gate_up_act", replace(prog, name=f"gate_up_{an}_m{M}_n{N}_k{K}", metadata=prog.metadata + (("dual_contract_act", True), ("gate_up_n", N), ("act_kind", an))))
     has_coll = bool(attrs.get("transfer_edge") or attrs.get("collective") or attrs.get("collective_kind"))
     if kind in (_a.MG_OP_ALLREDUCE, _a.MG_OP_ROUTER_SUBSPACE_ALLREDUCE, _a.MG_OP_EP_RDMA_DISPATCH, _a.MG_OP_EP_RDMA_COMBINE) or has_coll or oka in _TRANSFER_ALIASES or oka == "transfer" or (kind == _a.MG_OP_CROSSING_SUM_NORM and (int(attrs.get("world_size", attrs.get("tp_size", 1)) or 1) > 1 or getattr(node, "crossing_spec", None) is not None)):
@@ -1168,12 +1275,12 @@ def lift_ir_node_to_tile_program(node: Any, values: Mapping[str, Any]) -> tuple[
         nh = int(attrs.get("num_heads", attrs.get("num_q_heads", 0))) or (xs[-2] if len(xs) >= 3 else (max(1, xs[1] // max(1, hd)) if len(xs) == 2 else (_nu(node, 1) or 1)))
         return ("rope", lift_rope_to_tile_ir(rows, nh, hd, inverse=bool(attrs.get("inverse", attrs.get("rope_inverse", False))), atom=_vatom(in0, values, dt)))
     if isinstance(sc := attrs.get("streaming_softmax"), StreamingSoftmaxContract):
-        prog = lift_streaming_softmax_to_tile_ir(sc)
-        return ("attention", replace(prog, kv_codec=attrs["kv_codec"]) if (attrs.get("kv_codec") is not None and prog.kv_codec is None) else prog)
+        return ("attention", _attach_attention_codecs(lift_streaming_softmax_to_tile_ir(sc), attrs, in1, in2, values))
     if kind == _a.MG_OP_PAGED_MIXED_ATTENTION:
         qs = _vsh(in0, values)
         B, Hq, scv = max(1, int(attrs.get("batch", _nu(node, 0) or (qs[0] if len(qs) >= 4 else 1)))), max(1, int(attrs.get("num_q_heads", _nu(node, 1) or (qs[-3] if len(qs) >= 3 else 1)))), float(attrs.get("scale", _nf(node, 0)))
-        return ("attention", lift_paged_attention_to_tile_ir(B, Hq, max(1, int(attrs.get("num_kv_heads", _nu(node, 2) or Hq))), max(1, int(attrs.get("head_dim", _nu(node, 3) or (qs[-1] if qs else 128)))), max(1, int(attrs.get("max_seq_len", attrs.get("kv_len", _nu(node, 4) or 128)))), page_size=max(1, int(attrs.get("page_size", _nu(node, 5) or 16))), causal=bool(attrs.get("causal", attrs.get("is_causal", True))), softcap=float(attrs.get("softcap", _nf(node, 1))), q_len=max(1, int(attrs.get("q_len", qs[-2] if len(qs) >= 2 else 1))), scale=scv if scv > 0.0 else None))
+        prog = lift_paged_attention_to_tile_ir(B, Hq, max(1, int(attrs.get("num_kv_heads", _nu(node, 2) or Hq))), max(1, int(attrs.get("head_dim", _nu(node, 3) or (qs[-1] if qs else 128)))), max(1, int(attrs.get("max_seq_len", attrs.get("kv_len", _nu(node, 4) or 128)))), page_size=max(1, int(attrs.get("page_size", _nu(node, 5) or 16))), causal=bool(attrs.get("causal", attrs.get("is_causal", True))), softcap=float(attrs.get("softcap", _nf(node, 1))), q_len=max(1, int(attrs.get("q_len", qs[-2] if len(qs) >= 2 else 1))), scale=scv if scv > 0.0 else None)
+        return ("attention", _attach_attention_codecs(prog, attrs, in1, in2, values))
     if kind in (_a.MG_OP_KV_SDPA_DECODE, _a.MG_OP_INKLING2_DENSE_ATTN_FWD, _a.MG_OP_INKLING2_SPLIT_ATTN_FWD) or (kind == MG_OP_AIR_KERNEL and str(attrs.get("attention_kind", "")).lower() == "sdpa"):
         qs, ks, vs = _vsh(in0, values), _vsh(in1, values), _vsh(in2, values)
         if kind == _a.MG_OP_INKLING2_DENSE_ATTN_FWD:
@@ -1189,7 +1296,7 @@ def lift_ir_node_to_tile_program(node: Any, values: Mapping[str, Any]) -> tuple[
         else:
             B, Hq, D = _nu(node, 0) or (qs[0] if len(qs) >= 4 else 1), _nu(node, 1) or (qs[-3] if len(qs) >= 3 else 1), _nu(node, 3) or (qs[-1] if qs else 128)
             sc = _mk_softmax(B * Hq, int(attrs.get("q_len", qs[-2] if len(qs) >= 2 else 1)), _nu(node, 4) or (ks[-2] if len(ks) >= 2 else 128), D, D, scale=float(attrs.get("scale", _nf(node, 0))), causal=bool(attrs.get("causal", True)), softcap=float(attrs.get("softcap", _nf(node, 1))))
-        return ("attention", lift_streaming_softmax_to_tile_ir(sc))
+        return ("attention", _attach_attention_codecs(lift_streaming_softmax_to_tile_ir(sc), attrs, in1, in2, values))
     if "matrix_scan" in attrs or oka in ("matrix_scan", "c2_matrix_scan"):
         xs, Dk = _vsh(in0, values), max(1, int(attrs.get("d_k", attrs.get("D_k", _nu(node, 1) or 64))))
         return ("matrix_scan", lift_matrix_scan_to_tile_ir(max(1, int(attrs.get("batch", attrs.get("B", xs[0] if len(xs) >= 3 else 1)))), max(1, int(attrs.get("seq_len", attrs.get("L", _nu(node, 0) or 64)))), Dk, max(1, int(attrs.get("d_v", attrs.get("D_v", Dk)))), wy_rank=int(attrs["wy_rank"]) if attrs.get("wy_rank") is not None else None, direction=str(attrs.get("scan_direction", attrs.get("direction", "forward"))), atom=_vatom(in0, values, dt)))
@@ -1243,7 +1350,7 @@ def _propagate_indirect_grid_attrs(na: dict[str, Any], raw_a: Any, prog: TileMon
                 raw_a.setdefault(mk, na[mk])
 
 
-def lift_mesh_ir_to_tile_graph(ir_graph: Any) -> TileGraph:
+def lift_mesh_ir_to_tile_graph(ir_graph: Any, *, fail_closed_on_codec_fallback: bool = True) -> TileGraph:
     raw_vals: Mapping[str, Any] = getattr(ir_graph, "values", {}) or {}
     v_shapes = {nm: tuple(int(d) for d in getattr(v, "shape", ())) for nm, v in raw_vals.items()}
     v_dtypes = {nm: int(getattr(v, "mg_dtype", _a.MG_DTYPE_BF16)) for nm, v in raw_vals.items()}
@@ -1261,22 +1368,50 @@ def lift_mesh_ir_to_tile_graph(ir_graph: Any) -> TileGraph:
             explicit_outs.extend(nm for nm in inps if nm not in explicit_outs)
             continue
         fam, prog = lift_ir_node_to_tile_program(nd, raw_vals)
+        nid = str(attrs.get("node_id") or attrs.get("fx_node") or attrs.get("name") or f"n{idx}_{fam}")
+        na = dict(attrs)
         if prog is not None:
             lifted += 1
+            na["tile_program"] = prog
+            if prog.weight_codec is not None:
+                na.setdefault("weight_codec", prog.weight_codec)
+            if prog.kv_codec is not None:
+                na.setdefault("kv_codec", prog.kv_codec)
+            if fam in ("gemm", "gate_up_act") and len(prog.inputs) >= 2:
+                na.setdefault("b_domain", prog.inputs[1].domain)
+                if len(inps) >= 2 and (wv := raw_vals.get(inps[1])) is not None:
+                    if getattr(wv, "mixed_domain", None) is None:
+                        wv.mixed_domain = prog.inputs[1].domain
+                    if prog.weight_codec is not None and not _is_non_trivial_codec_expr(getattr(wv, "codec_expr", None)) and isinstance(prog.weight_codec, CodecExpr):
+                        wv.codec_expr = prog.weight_codec
+            if fam == "transfer":
+                tm = dict(prog.metadata)
+                for mk in ("collective_kind", "wire_codec", "wire_codec_expr", "world_size", "is_linear_homomorphic"):
+                    if mk in tm:
+                        na.setdefault(mk, tm[mk])
             if isinstance(raw_a, dict):
                 raw_a["tile_program"] = prog
                 raw_a.setdefault("tile_op_family", fam)
+                for ck in ("weight_codec", "kv_codec", "b_domain", "wire_codec", "wire_codec_expr"):
+                    if ck in na:
+                        raw_a.setdefault(ck, na[ck])
         else:
+            tagged = tuple(
+                k for k in _CODEC_SOLVER_TAG_KEYS
+                if (v := attrs.get(k)) is not None and (not isinstance(v, bool) or v) and (not isinstance(v, str) or bool(v.strip()))
+            )
+            if tagged and fail_closed_on_codec_fallback:
+                raise ValueError(f"Fail-closed: IRNode {nid!r} (kind={getattr(nd, 'kind', -1)}, op_family={fam!r}) carries codec/wire/solver annotations {tagged} but could not be lifted to a TileMonoidProgram")
             fallback += 1
-        na = dict(attrs)
-        if prog is not None:
-            na["tile_program"] = prog
-            if fam == "transfer":
-                for mk in ("collective_kind", "wire_codec", "world_size", "is_linear_homomorphic"):
-                    if mk in (tm := dict(prog.metadata)):
-                        na.setdefault(mk, tm[mk])
+            na["fallback_reason"] = f"unhandled_ir_op:{fam}"
+            if tagged:
+                na["preserved_codec_tags"] = tagged
+            if isinstance(raw_a, dict):
+                raw_a.setdefault("fallback_reason", na["fallback_reason"])
+                if tagged:
+                    raw_a.setdefault("preserved_codec_tags", tagged)
         _propagate_indirect_grid_attrs(na, raw_a, prog)
-        tile_nodes.append(TileGraphNode(str(attrs.get("node_id") or attrs.get("fx_node") or attrs.get("name") or f"n{idx}_{fam}"), fam, prog, inps, outs, nd, na))
+        tile_nodes.append(TileGraphNode(nid, fam, prog, inps, outs, nd, na))
         produced.update(outs)
         consumed.update(inps)
     g_in = tuple(nm for nm in raw_vals if nm not in produced and nm not in weights)

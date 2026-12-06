@@ -497,11 +497,17 @@ class AirModuleBuilder:
         self, name: str, K: int, N: int, BM: int, BN: int, atom_a: str, atom_b: str,
         nsg: int = 4, *, accum_out: bool = False, M_exact: Optional[int] = None,
         has_softcap: bool = False, n_col_offset: int = 0, pub_mode: bool = False,
-        epilogue_spec: Any = None,
+        epilogue_spec: Any = None, plan: Any = None,
     ) -> AirKernelSpec:
         is_bf16, b_is_i4 = (atom_a == "bf16" and atom_b == "bf16"), (atom_a == "i8" and atom_b == "i4")
         if (atom_a, atom_b) not in _NAX_OP_RUN:
             raise ValueError(f"Unsupported NAX Full-K atom pair: ({atom_a!r}, {atom_b!r})")
+        if b_is_i4 and self.cap.abi_version < 2:
+            raise ValueError(f"NAX Full-K i8@i4 requires TensorOps ABI v2, got abi_version={self.cap.abi_version}")
+        if plan is not None and (int(plan.bm) != BM or int(plan.bn) != BN or int(plan.num_subgroups) != nsg):
+            raise ValueError(
+                f"emit_nax_fullk_gemm tile mismatch: explicit=({BM},{BN},{nsg}) vs plan=({plan.bm},{plan.bn},{plan.num_subgroups})"
+            )
         pub_dyn_args = _pub_gemm_dyn_args(is_bf16, has_softcap) if pub_mode else ()
         kind = "air_dyn" if pub_mode else (("gemm_bf16_sc" if has_softcap else "gemm_bf16") if is_bf16 else ("gemm_i8_sc" if has_softcap else "gemm_i8"))
         if name in self._seen:
@@ -616,7 +622,8 @@ do_store:
 
     def emit_nax_codec_gemm(
         self, name: str, K: int, N: int, BM: int, BN: int, weight_micro: Any, *,
-        nsg: int = 4, M_exact: Optional[int] = None, pub_mode: bool = False,
+        nsg: int = 4, bk_step: Optional[int] = None, sram_budget_bytes: Optional[int] = None,
+        plan: Any = None, M_exact: Optional[int] = None, pub_mode: bool = False,
         epilogue_spec: Any = None, strata: Optional[Sequence[Tuple[int, int, Any, str]]] = None,
     ) -> AirKernelSpec:
         """Unified 4-SG Apple M5 NAX compressed-tile GEMM (``dv_b16_tg_b16_f32``) with double-buffered ``sB``."""
@@ -625,8 +632,17 @@ do_store:
         eff_strata: Tuple[Tuple[int, int, Any, str], ...] = tuple(strata) if strata is not None else ((0, int(K), weight_micro, "w_"),)
         if BM not in (16, 32, 64) or BN not in (16, 32, 64) or nsg not in (1, 2, 4) or (BN % nsg) != 0:
             raise ValueError(f"Unsupported NAX codec tile BM={BM}, BN={BN}, nsg={nsg}")
+        if plan is not None and (int(plan.bm) != BM or int(plan.bn) != BN or int(plan.num_subgroups) != nsg):
+            raise ValueError(
+                f"emit_nax_codec_gemm tile mismatch: explicit=({BM},{BN},{nsg}) vs plan=({plan.bm},{plan.bn},{plan.num_subgroups})"
+            )
         if not eff_strata or any(kl <= 0 or (kl % 64) != 0 for _, kl, _, _ in eff_strata):
             raise ValueError(f"NAX codec GEMM requires 64-aligned positive K strata, got {[(ks, kl) for ks, kl, _, _ in eff_strata]}")
+        eff_bk = int(bk_step) if bk_step is not None else (int(plan.bk) if plan is not None else 64)
+        if eff_bk < 64 or (eff_bk & (eff_bk - 1)) != 0 or any((kl % eff_bk) != 0 for _, kl, _, _ in eff_strata):
+            raise ValueError(
+                f"NAX codec GEMM infeasible bk_step={eff_bk} for K strata {[(ks, kl) for ks, kl, _, _ in eff_strata]}"
+            )
 
         _DT_MAP: Dict[str, Tuple[str, str, int]] = {"u8": ("u8", "i8", 1), "i8": ("i8", "i8", 1), "f16": ("half", "half", 2), "bf16": ("bfloat", "bfloat", 2), "u16": ("i16", "i16", 2), "u32": ("i32", "i32", 4), "f32": ("float", "float", 4)}
         dyn_args_list: List[Tuple[str, str, str]] = [("buf_r", "bfloat", "X")]
@@ -653,9 +669,14 @@ do_store:
         dc, tdc = self.cap.dtype_codes, self.cap.tensor_dtype_codes
         dt_bf16, dt_f32, dt_i32, tc_bf16 = dc["bf16"], dc["f32"], dc["i32"], tdc["bf16"]
         sg_sh, bm_sh, bn_sh = _log2_exact(nsg), _log2_exact(BM), _log2_exact(BN)
-        bk_step = 128 if (BN <= 32 and all((kl % 128) == 0 for _, kl, _, _ in eff_strata)) else 64
-        bk_sh, sub_blks, rows_per_sg = _log2_exact(bk_step), bk_step // 64, BN // nsg
-        sb_slot_elems, sb_total_elems = BN * bk_step, 2 * BN * bk_step
+        bk_step_val = eff_bk
+        bk_sh, sub_blks, rows_per_sg = _log2_exact(bk_step_val), bk_step_val // 64, BN // nsg
+        sb_slot_elems, sb_total_elems = BN * bk_step_val, 2 * BN * bk_step_val
+        lut_budget = int(getattr(plan, "lut_sram_bytes", 0)) if (plan is not None and int(getattr(plan, "lut_sram_bytes", 0)) > 0) else 1024
+        if sram_budget_bytes is not None and (sb_total_elems * 2) > int(sram_budget_bytes):
+            raise ValueError(
+                f"NAX codec GEMM sB SRAM ({sb_total_elems * 2} B) exceeds sram_budget_bytes={sram_budget_bytes}"
+            )
         desc_g, sm_sb, sz_c, sz_d = f"@{name}_desc", f"@{name}_sb", f"@{name}_szc", f"@{name}_szd"
         ext_m, ext_n = ("%s_rows", "%s_cols") if pred else (str(BM), str(BN))
         clamp_ext = _emit_clamp_ext(int(M_exact), N, BM, BN) if (pred and M_exact is not None) else ""
@@ -667,7 +688,7 @@ do_store:
         tg_lut_preload_ir: List[str] = []
         lut_seq = 0
         for si, (k_start, k_len, micro, wpfx) in enumerate(eff_strata):
-            n_ksteps, nkb, dpfx = k_len // bk_step, k_len // 64, f"dec_s{si}"
+            n_ksteps, nkb, dpfx = k_len // bk_step_val, k_len // 64, f"dec_s{si}"
             next_lbl = f"s{si + 1}_pre" if si + 1 < len(eff_strata) else "epi_start"
             gep_lines: List[str] = []
             tg_lut_map: Dict[str, str] = {}
@@ -676,7 +697,7 @@ do_store:
                     continue
                 _mty, ir_ty, eb = _DT_MAP.get(sp.dtype, ("u8", "i8", 1))
                 anm = f"{wpfx}{sp.name}"
-                if sp.role == "lut" and ir_ty in ("float", "i8") and 0 < int(sp.block_bytes) <= 1024:
+                if sp.role == "lut" and ir_ty in ("float", "i8") and 0 < int(sp.block_bytes) <= lut_budget:
                     n_el = max(1, int(sp.block_bytes) // eb)
                     sm_l = f"@{name}_lut_{lut_seq}"
                     tg_p = f"%tg_lut_p_{lut_seq}"
@@ -748,9 +769,9 @@ do_store:
         if pub_mode:
             pguard = f"  %lr_ok = icmp ult i32 %lr, {ext_m}\n  %lc_ok = icmp ult i32 %lc, {ext_n}\n  %l_ok = and i1 %lr_ok, %lc_ok\n  br i1 %l_ok, label %epi_st, label %epi_latch\nepi_st:\n" if pred else ""
             epi_val = (
-                f"{_ct_coord(BM, BN, bk_step, '%c_raw', '%i', '%coord_i8', dt_i32, '%nt', dt_bf16, dt_bf16, dt_f32, 0, 1, 1, 1)}\n"
+                f"{_ct_coord(BM, BN, bk_step_val, '%c_raw', '%i', '%coord_i8', dt_i32, '%nt', dt_bf16, dt_bf16, dt_f32, 0, 1, 1, 1)}\n"
                 f"  %lc = load i32, i32* %coord_0, align 4\n  %lr = load i32, i32* %coord_1, align 4\n"
-                f"{_ct_ptr('%cp', BM, BN, bk_step, '%c_raw', '%i', dt_bf16, dt_bf16, dt_f32, 0, 1, 1, 1)}\n"
+                f"{_ct_ptr('%cp', BM, BN, bk_step_val, '%c_raw', '%i', dt_bf16, dt_bf16, dt_f32, 0, 1, 1, 1)}\n"
                 f"  %cp_f = bitcast i8* %cp to float*\n  %val_f = load float, float* %cp_f, align 4\n  %pre_f = fadd fast float %val_f, 0.000000e+00\n{sc_epi}  %bf = fptrunc float %fin_f to bfloat\n{pguard}"
                 f"  %gr = add nuw i32 %row0, %lr\n  %gc = add nuw i32 %col0, %lc\n  %gr64 = zext i32 %gr to i64\n  %gc64 = zext i32 %gc to i64\n"
                 f"  %y_rr = mul nuw i64 %gr64, {N}\n  %y_idx = add nuw i64 %y_rr, %gc64\n  %y_ep = getelementptr inbounds bfloat, bfloat addrspace(1)* %Y, i64 %y_idx\n"
@@ -760,21 +781,21 @@ do_store:
             do_store = _emit_air_pub_epilogue_ir("%gx", pfx="ncpub")
         else:
             epi_val = (
-                f"{_ct_ptr('%cp', BM, BN, bk_step, '%c_raw', '%i', dt_bf16, dt_bf16, dt_f32, 0, 1, 1, 1)}\n"
+                f"{_ct_ptr('%cp', BM, BN, bk_step_val, '%c_raw', '%i', dt_bf16, dt_bf16, dt_f32, 0, 1, 1, 1)}\n"
                 f"  %cp_f = bitcast i8* %cp to float*\n  %val_f = load float, float* %cp_f, align 4\n  %pre_f = fadd fast float %val_f, 0.000000e+00\n{sc_epi}  %bf = fptrunc float %fin_f to bfloat\n"
-                f"{_ct_ptr('%dp', BM, BN, bk_step, '%d_raw', '%i', dt_bf16, dt_bf16, dt_bf16, 0, 1, 1, 1)}\n  %dp_b = bitcast i8* %dp to bfloat*\n  store bfloat %bf, bfloat* %dp_b, align 2\n"
+                f"{_ct_ptr('%dp', BM, BN, bk_step_val, '%d_raw', '%i', dt_bf16, dt_bf16, dt_bf16, 0, 1, 1, 1)}\n  %dp_b = bitcast i8* %dp to bfloat*\n  store bfloat %bf, bfloat* %dp_b, align 2\n"
             )
-            do_store = f"{tY_init}  call void @__tensorops_impl_matmul2d_op_cooperative_tensor_store_dv_b16({_ct_desc(BM, BN, bk_step, 0, 1, 1, 1)}, i8* noundef nonnull %d_raw, i8* noundef nonnull %tY_raw, i32 noundef 2, i32 noundef {dt_bf16}, i32 noundef {dt_bf16}, i32 noundef {dt_bf16}, i32 noundef %nt) #12\n"
+            do_store = f"{tY_init}  call void @__tensorops_impl_matmul2d_op_cooperative_tensor_store_dv_b16({_ct_desc(BM, BN, bk_step_val, 0, 1, 1, 1)}, i8* noundef nonnull %d_raw, i8* noundef nonnull %tY_raw, i32 noundef 2, i32 noundef {dt_bf16}, i32 noundef {dt_bf16}, i32 noundef {dt_bf16}, i32 noundef %nt) #12\n"
 
         lut_glob_ir = ("\n".join(tg_lut_globals) + "\n") if tg_lut_globals else ""
         lut_init_ir = ("".join(tg_lut_preload_ir) + "  call void @air.wg.barrier(i32 2, i32 1) #15\n") if tg_lut_preload_ir else ""
         zero_pred = f"%lut_dn_{lut_seq - 1}" if lut_seq > 0 else "%entry"
         ir = (
-            f"\n{desc_g} = internal constant %\"struct.mpp::tensor_ops::matmul2d_descriptor\" {{ i32 {BM}, i32 {BN}, i32 {bk_step}, i8 0, i8 1, i8 1, i32 1 }}\n"
+            f"\n{desc_g} = internal constant %\"struct.mpp::tensor_ops::matmul2d_descriptor\" {{ i32 {BM}, i32 {BN}, i32 {bk_step_val}, i8 0, i8 1, i8 1, i32 1 }}\n"
             f"{sm_sb} = internal addrspace(3) global [{sb_total_elems} x bfloat] undef, align 16\n"
             f"{lut_glob_ir}"
-            f"{_ct_sz_fn(sz_c, BM, BN, bk_step, 0, 1, 1, 1, dt_bf16, dt_bf16, dt_f32, sg_sh)}\n"
-            f"{_ct_sz_fn(sz_d, BM, BN, bk_step, 0, 1, 1, 1, dt_bf16, dt_bf16, dt_bf16, sg_sh)}\n"
+            f"{_ct_sz_fn(sz_c, BM, BN, bk_step_val, 0, 1, 1, 1, dt_bf16, dt_bf16, dt_f32, sg_sh)}\n"
+            f"{_ct_sz_fn(sz_d, BM, BN, bk_step_val, 0, 1, 1, 1, dt_bf16, dt_bf16, dt_bf16, sg_sh)}\n"
             f"define void @{name}({', '.join(sig_parts)}) local_unnamed_addr #0 {{\nentry:\n{coord_al}{_emit_strided_allocas('A', 'B', 'Y')}\n"
             f"  %desc = alloca %\"struct.mpp::tensor_ops::matmul2d_descriptor\", align 4\n  %tsz = tail call i64 @mesh_tensor_size() #9\n"
             f"  %tA_raw = alloca i8, i64 %tsz, align 8\n  %tB_raw = alloca i8, i64 %tsz, align 8\n  %tY_raw = alloca i8, i64 %tsz, align 8\n"
@@ -782,15 +803,15 @@ do_store:
             f"  %gx = extractelement <2 x i32> %group, i64 0\n  %row0 = shl i32 %gx, {bm_sh}\n  %gy = extractelement <2 x i32> %group, i64 1\n  %col0 = shl i32 %gy, {bn_sh}\n"
             f"  %sg = lshr i32 %tid, 5\n  %lane = and i32 %tid, 31\n  %lane2 = shl nuw i32 %lane, 1\n  %sg_rbase = mul nuw i32 %sg, {rows_per_sg}\n"
             f"{clamp_ext}  %row0_64 = zext i32 %row0 to i64\n  %col0_64 = zext i32 %col0 to i64\n  %x_row_base = mul nuw i64 %row0_64, {K}\n"
-            f"{_emit_tensor_meta_setup('A', 1, K, e0=bk_step, e1=ext_m)}\n{_emit_tensor_meta_setup('B', 1, bk_step, e0=bk_step, e1=BN)}\n"
+            f"{_emit_tensor_meta_setup('A', 1, K, e0=bk_step_val, e1=ext_m)}\n{_emit_tensor_meta_setup('B', 1, bk_step_val, e0=bk_step_val, e1=BN)}\n"
             f"  %sgsz = tail call i32 @air.get_simdgroup_size.i32() #11\n  %nt = shl i32 %sgsz, {sg_sh}\n"
-            f"{_ct_init(BM, BN, bk_step, '%c_raw', dt_bf16, dt_bf16, dt_f32, '%nt', 0, 1, 1, 1)}\n{_ct_desc_copy('%desc', desc_g, 'desc')}\n"
-            f"{_ct_ptr('%c_base', BM, BN, bk_step, '%c_raw', -1, dt_bf16, dt_bf16, dt_f32, 0, 1, 1, 1)}\n"
-            f"{_ct_num('%num_el', BM, BN, bk_step, '%c_raw', dt_bf16, dt_bf16, '%nt', 0, 1, 1, 1)}\n{lut_init_ir}  br label %zero_c_hdr\n"
-            f"{_emit_coop_zero_loop('zero_c_hdr', 'zero_c_body', zero_pred, 's0_pre', BM, BN, bk_step, '%c_raw', dt_bf16, dt_bf16, dt_f32, is_f32=True, ta=0, tb=1, rel=1, mode=1, num_var='%num_el')}\n"
-            f"{chr(10).join(stratum_ir_blocks)}\nepi_start:\n{post_mm}{_ct_init(BM, BN, bk_step, '%d_raw', dt_bf16, dt_bf16, dt_bf16, '%nt', 0, 1, 1, 1)}\n  br label %epi_hdr\n"
+            f"{_ct_init(BM, BN, bk_step_val, '%c_raw', dt_bf16, dt_bf16, dt_f32, '%nt', 0, 1, 1, 1)}\n{_ct_desc_copy('%desc', desc_g, 'desc')}\n"
+            f"{_ct_ptr('%c_base', BM, BN, bk_step_val, '%c_raw', -1, dt_bf16, dt_bf16, dt_f32, 0, 1, 1, 1)}\n"
+            f"{_ct_num('%num_el', BM, BN, bk_step_val, '%c_raw', dt_bf16, dt_bf16, '%nt', 0, 1, 1, 1)}\n{lut_init_ir}  br label %zero_c_hdr\n"
+            f"{_emit_coop_zero_loop('zero_c_hdr', 'zero_c_body', zero_pred, 's0_pre', BM, BN, bk_step_val, '%c_raw', dt_bf16, dt_bf16, dt_f32, is_f32=True, ta=0, tb=1, rel=1, mode=1, num_var='%num_el')}\n"
+            f"{chr(10).join(stratum_ir_blocks)}\nepi_start:\n{post_mm}{_ct_init(BM, BN, bk_step_val, '%d_raw', dt_bf16, dt_bf16, dt_bf16, '%nt', 0, 1, 1, 1)}\n  br label %epi_hdr\n"
             f"epi_hdr:\n  %i = phi i16 [ 0, %epi_start ], [ %i_next, %epi_latch ]\n  %done = icmp eq i16 %i, %num_el\n  br i1 %done, label %do_store, label %epi_body\n"
-            f"epi_body:\n{_ct_valid('%val_ok', BM, BN, bk_step, '%c_raw', '%i', dt_bf16, dt_bf16, dt_f32, '%nt', 0, 1, 1, 1)}\n  br i1 %val_ok, label %epi_valid, label %epi_latch\n"
+            f"epi_body:\n{_ct_valid('%val_ok', BM, BN, bk_step_val, '%c_raw', '%i', dt_bf16, dt_bf16, dt_f32, '%nt', 0, 1, 1, 1)}\n  br i1 %val_ok, label %epi_valid, label %epi_latch\n"
             f"epi_valid:\n{epi_val}  br label %epi_latch\nepi_latch:\n  %i_next = add nuw i16 %i, 1\n  br label %epi_hdr, !llvm.loop !99\ndo_store:\n{do_store}  ret void\n}}\n"
         )
         return self._register(AirKernelSpec(name, "air_dyn", nsg * 32, dyn_args=dyn_args), ir)
@@ -984,7 +1005,8 @@ exit:
     def emit_nax_codec_i8_gemm(
         self, name: str, M: int, N: int, K: int, *,
         bulk_kind: str = "int4", k_hi: int = 0, BM: int = 64, BN: int = 64,
-        nsg: int = 4, bk_step: int = 64, epilogue_spec: Any = None,
+        nsg: int = 4, bk_step: Optional[int] = None, sram_budget_bytes: Optional[int] = None,
+        plan: Any = None, epilogue_spec: Any = None,
     ) -> AirKernelSpec:
         """Unified Apple M5 Max Fast-MMA ``INT8 @ INT8`` NAX codec + ``BlockSplitSum`` GEMM.
 
@@ -994,13 +1016,35 @@ exit:
         """
         if bulk_kind not in ("int4", "int6", "lut4_i8", "lut2_i8", "nvfp4", "int8"):
             raise ValueError(f"Unsupported bulk_kind={bulk_kind!r}")
+        if plan is not None and (int(plan.bm) != BM or int(plan.bn) != BN or int(plan.num_subgroups) != nsg):
+            raise ValueError(
+                f"emit_nax_codec_i8_gemm tile mismatch: explicit=({BM},{BN},{nsg}) vs plan=({plan.bm},{plan.bn},{plan.num_subgroups})"
+            )
         k_lo = int(K) - int(k_hi)
         if k_hi < 0 or k_lo <= 0 or (k_lo % 64) != 0 or (k_hi > 0 and (k_hi % 16) != 0):
             raise ValueError(f"Invalid BlockSplit geometry K={K}, k_hi={k_hi}, k_lo={k_lo}")
         max_wg = nsg * 32
-        eff_bk = 128 if (bk_step >= 128 and (k_lo % 128) == 0 and (BM * BN * 4 >= 2 * BN * 128 if k_hi > 0 else True)) else 64
-        if bulk_kind != "int8" and ((BN * (eff_bk // 16)) % max_wg != 0 or max_wg % BN != 0):
-            eff_bk = 64
+        eff_bk = int(bk_step) if bk_step is not None else (int(plan.bk) if plan is not None else 64)
+        if eff_bk not in (64, 128) or (k_lo % eff_bk) != 0:
+            raise ValueError(f"emit_nax_codec_i8_gemm requires bk_step in (64, 128) dividing k_lo={k_lo}, got bk_step={eff_bk}")
+        if k_hi > 0 and BM * BN * 4 < 2 * BN * eff_bk:
+            raise ValueError(
+                f"emit_nax_codec_i8_gemm aliased TG scratch ({BM * BN * 4} B) too small for 2*BN*bk_step={2 * BN * eff_bk} B"
+            )
+        if bulk_kind != "int8" and ((BN * (eff_bk // 16)) % max_wg != 0 or (max_wg % BN) != 0):
+            raise ValueError(
+                f"emit_nax_codec_i8_gemm infeasible unpack geometry for BN={BN}, bk_step={eff_bk}, max_wg={max_wg}"
+            )
+        if sram_budget_bytes is not None:
+            req_sram = (
+                (BM + BN) * 4
+                + (BM * BN * 4 if k_hi > 0 else (2 * BN * eff_bk if bulk_kind != "int8" else 0))
+                + (BN * 4 + 64 if bulk_kind == "nvfp4" else (16 if bulk_kind == "lut4_i8" else (4 if bulk_kind == "lut2_i8" else 0)))
+            )
+            if req_sram > int(sram_budget_bytes):
+                raise ValueError(
+                    f"emit_nax_codec_i8_gemm required TG SRAM ({req_sram} B) exceeds sram_budget_bytes={sram_budget_bytes}"
+                )
         cpr = max_wg // BN
         cpr_sh = _log2_exact(cpr)
         ep_t = eff_bk // cpr  # elements unpacked per thread per K-step (32 or 64)
@@ -1523,10 +1567,21 @@ do_store:
         self, name: str, K: int, N: int, atom_a: str, atom_b: str, *,
         accum_out: bool = False, M_exact: Optional[int] = None,
         has_softcap: bool = False, pub_mode: bool = False, epilogue_spec: Any = None,
+        plan: Any = None, sram_budget_bytes: Optional[int] = None,
     ) -> AirKernelSpec:
         is_bf16, b_is_i4 = (atom_a == "bf16" and atom_b == "bf16"), (atom_a == "i8" and atom_b == "i4")
         if (atom_a, atom_b) not in _NAX_OP_RUN:
             raise ValueError(f"Unsupported NAX KS4 atom pair: ({atom_a!r}, {atom_b!r})")
+        if b_is_i4 and self.cap.abi_version < 2:
+            raise ValueError(f"NAX KS4 i8@i4 requires TensorOps ABI v2, got abi_version={self.cap.abi_version}")
+        if plan is not None and (int(plan.bm) != 32 or int(plan.bn) != 32 or int(plan.num_subgroups) != 4 or int(plan.split_factor) != 4):
+            raise ValueError(
+                f"emit_nax_ks4_32x32_gemm requires plan (32,32,nsg=4,split=4), got ({plan.bm},{plan.bn},nsg={plan.num_subgroups},split={plan.split_factor})"
+            )
+        if sram_budget_bytes is not None:
+            req_sram = 4096 * 4 + (0 if is_bf16 else 64 * 4)
+            if req_sram > int(sram_budget_bytes):
+                raise ValueError(f"emit_nax_ks4_32x32_gemm required TG SRAM ({req_sram} B) exceeds sram_budget_bytes={sram_budget_bytes}")
         pub_dyn_args = _pub_gemm_dyn_args(is_bf16, has_softcap) if pub_mode else ()
         kind = "air_dyn" if pub_mode else (("gemm_bf16_ks4_sc" if has_softcap else "gemm_bf16_ks4") if is_bf16 else ("gemm_i8_sc" if has_softcap else "gemm_i8"))
         if name in self._seen:
@@ -1659,22 +1714,51 @@ reduce:
 """
         return self._register(AirKernelSpec(name, kind, 128, dyn_args=pub_dyn_args), ir)
 
-    def emit_streaming_softmax(self, name: str, sc: Any, *, num_splits: int = 1) -> AirKernelSpec:
+    def emit_streaming_softmax(
+        self,
+        name: str,
+        sc: Any,
+        *,
+        num_splits: int = 1,
+        bv_tile: Optional[int] = None,
+        sram_budget_bytes: Optional[int] = None,
+        plan: Any = None,
+    ) -> AirKernelSpec:
         """FA4-scheduled pure-AIR streaming online-softmax (BF16 & INT8, causal/window/softcap/Split-KV)."""
-        from .contract_ir import TensorAtom, select_streaming_softmax_schedule
+        from .contract_ir import TensorAtom
 
-        sched = sc.schedule or select_streaming_softmax_schedule(sc, target="apple_air")
+        sched = sc.schedule
+        if sched is None:
+            raise ValueError(
+                f"emit_streaming_softmax({name!r}) requires sc.schedule (solved StreamingSoftmaxSchedule); "
+                "inline fallback solver select_streaming_softmax_schedule was removed"
+            )
         q_dom = sc.q_domain or sched.q_domain
         is_i8, is_skv = (q_dom is not None and q_dom.primary_atom == TensorAtom.INT8_SYM), (int(num_splits) > 1)
         kind = ("air_7b_qattn_skv_tid_u3" if is_skv else "air_6b_qattn_tid_u3") if is_i8 else ("air_5b_lse_tid_u3" if (sc.save_lse or is_skv) else "air_4b_tid_u3")
         if name in self._seen:
             return AirKernelSpec(name, kind, 128)
 
+        eff_plan = plan if plan is not None else getattr(getattr(sched, "tile_program", None), "selected_plan", None)
         BQ, BKV = int(sched.bq), int(sched.bkv)
         Q_len, KV_len, D_k, D_v = int(sc.Q_len), int(sc.KV_len), int(sc.D_k), int(sc.D_v)
-        BV = 128 if (sched.full_dv_resident and D_v > 64) else (64 if D_v > 32 else 32)
+        if bv_tile is not None:
+            BV = int(bv_tile)
+        elif eff_plan is not None and int(getattr(eff_plan, "bn", 0)) in (32, 64, 128):
+            BV = int(eff_plan.bn)
+        else:
+            BV = D_v if D_v in (32, 64, 128) else (128 if sched.full_dv_resident else 64)
+        if BV not in (32, 64, 128):
+            raise ValueError(f"emit_streaming_softmax requires BV in (32, 64, 128), got BV={BV}")
         bq_sh, bkv_sh, bv_sh = _log2_exact(BQ), _log2_exact(BKV), _log2_exact(BV)
         rows_per_sg, cols_per_lane, tile_elems, grid_q = BQ // 4, BKV // 32, BQ * BKV, (Q_len + BQ - 1) // BQ
+        if sram_budget_bytes is not None:
+            req_sram = tile_elems * 6 + 3 * BQ * 4 + 8 + ((BQ + BKV) * 4 if is_i8 else 0)
+            if req_sram > int(sram_budget_bytes):
+                raise ValueError(
+                    f"emit_streaming_softmax required TG SRAM ({req_sram} B) exceeds sram_budget_bytes={sram_budget_bytes}"
+                )
+        rescale_thr = max(0.0, float(sched.rescale_threshold)) if bool(sched.conditional_rescale) else 0.0
 
         dc, tdc = self.cap.dtype_codes, self.cap.tensor_dtype_codes
         dt_i32, dt_f32, dt_bf16, dt_i8 = dc["i32"], dc["f32"], dc["bf16"], dc["i8"]
@@ -1754,6 +1838,11 @@ reduce:
                 sts += [f"  %pb{sl}_{t} = fptrunc float %pf{sl}_{t} to bfloat", f"  %pp{sl}_{t} = getelementptr inbounds [{tile_elems} x bfloat], [{tile_elems} x bfloat] addrspace(3)* {sm_p}, i64 0, i64 %ri{sl}_{t}", f"  store bfloat %pb{sl}_{t}, bfloat addrspace(3)* %pp{sl}_{t}, align 2"]
             max_ir = (f"  %m01_{t} = call fast float @air.fast_fmax.f32(float %sv0_{t}, float %sv1_{t}) #11\n  %mt_{t} = call fast float @air.simd_max.f32(float %m01_{t}) #15") if cols_per_lane == 2 else f"  %mt_{t} = call fast float @air.simd_max.f32(float %sv0_{t}) #15"
             sum_ir = (f"  %p01_{t} = fadd fast float %pf0_{t}, %pf1_{t}\n  %lt_{t} = call fast float @air.simd_sum.f32(float %p01_{t}) #15") if cols_per_lane == 2 else f"  %lt_{t} = call fast float @air.simd_sum.f32(float %pf0_{t}) #15"
+            jmp_cmp_ir = (
+                f"  %mo_thr_{t} = fadd fast float %mo_{t}, {_f32_llvm_hex(rescale_thr)}\n  %do_jmp_{t} = fcmp ogt float %mt_{t}, %mo_thr_{t}"
+                if rescale_thr > 0.0
+                else f"  %do_jmp_{t} = fcmp ogt float %mt_{t}, %mo_{t}"
+            )
             return f"""sm_hdr_{t}:
   %rr_{t} = phi i32 [ 0, %sm_pre_{t} ], [ %rr_n_{t}, %sm_latch_{t} ]
   %rr_sh_{t} = shl nuw i32 %rr_{t}, 2
@@ -1765,8 +1854,7 @@ reduce:
 {max_ir}
   %mp_{t} = getelementptr inbounds [{BQ} x float], [{BQ} x float] addrspace(3)* {sm_m}, i64 0, i64 %r64_{t}
   %mo_{t} = load float, float addrspace(3)* %mp_{t}, align 4
-  %mo_thr_{t} = fadd fast float %mo_{t}, {_f32_llvm_hex(6.0)}
-  %do_jmp_{t} = fcmp ogt float %mt_{t}, %mo_thr_{t}
+{jmp_cmp_ir}
   %is_k0_{t} = icmp eq i32 %k0, %k_start
   %use_new_{t} = or i1 %is_k0_{t}, %do_jmp_{t}
   %mn_{t} = select i1 %use_new_{t}, float %mt_{t}, float %mo_{t}
@@ -2100,9 +2188,21 @@ entry:
     def add_mixed_stratum_contraction_air(
         self, name: str, M: int, N: int, K_bf16: int, K_q: int, *,
         q_bits: int = 8, scale: float = 1.0, BM: int = 64, BN: int = 64, nsg: int = 4,
+        bk_step: Optional[int] = None, sram_budget_bytes: Optional[int] = None, plan: Any = None,
     ) -> AirKernelSpec:
         """Single-kernel intra-tensor mixed-stratum BF16 + INT8/INT4 NAX contraction."""
+        if q_bits not in (4, 8):
+            raise ValueError(f"add_mixed_stratum_contraction_air requires q_bits in (4, 8), got q_bits={q_bits}")
+        if plan is not None and (int(plan.bm) != BM or int(plan.bn) != BN or int(plan.num_subgroups) != nsg):
+            raise ValueError(
+                f"add_mixed_stratum_contraction_air tile mismatch: explicit=({BM},{BN},{nsg}) vs plan=({plan.bm},{plan.bn},{plan.num_subgroups})"
+            )
         unpack_i4_tg = (q_bits == 4) and (self.cap.abi_version < 2)
+        eff_lo_bk = int(bk_step) if bk_step is not None else (int(plan.bk) if plan is not None else 64)
+        if unpack_i4_tg and eff_lo_bk != 64:
+            raise ValueError(
+                f"add_mixed_stratum_contraction_air ABI-v1 i4 unpack requires bk_step=64, got bk_step={eff_lo_bk}"
+            )
         kind, max_wg = ("air_7b_mixed_tid_u3" if unpack_i4_tg else "air_7b_mixed_u3"), nsg * 32
         if name in self._seen:
             return AirKernelSpec(name, kind, max_wg)
@@ -2116,7 +2216,8 @@ entry:
         tc_b, op_q = (tdc["i4"] if b_is_i4 else tc_i8), _NAX_OP_RUN[("i8", "i4") if b_is_i4 else ("i8", "i8")]
         bq_row_bytes, scale_hex = ((K_q // 2) if (q_bits == 4) else K_q), _f32_llvm_hex(float(scale))
         desc_hi, desc_lo, sm_c, sz_hi, sz_lo = f"@_mx_dhi_{name}", f"@_mx_dlo_{name}", f"@_mx_smc_{name}", f"@_mx_szhi_{name}", f"@_mx_szlo_{name}"
-        alias_sm = unpack_i4_tg and (BM * BN * 4 + 2 * BN * 64 + (BM + BN) * 4 > 32768)
+        eff_sram_budget = int(sram_budget_bytes) if sram_budget_bytes is not None else 32768
+        alias_sm = unpack_i4_tg and (BM * BN * 4 + 2 * BN * eff_lo_bk + (BM + BN) * 4 > eff_sram_budget)
 
         if unpack_i4_tg:
             sm_b0, sm_b1, sm_sa, sm_sb = f"@_mx_smb0_{name}", f"@_mx_smb1_{name}", f"@_mx_smsa_{name}", f"@_mx_smsb_{name}"
@@ -2314,15 +2415,34 @@ exit:
         return self._register(AirKernelSpec(name, kind, max_wg), ir)
 
     def add_mixed_stratum_ks4_air(
-        self, name: str, M: int, N: int, K_bf16: int, K_q: int, *, q_bits: int = 8, scale: float = 1.0,
+        self, name: str, M: int, N: int, K_bf16: int, K_q: int, *,
+        q_bits: int = 8, scale: float = 1.0, sram_budget_bytes: Optional[int] = None, plan: Any = None,
     ) -> AirKernelSpec:
         """4-SG in-TG 32x32 Split-K NAX mixed-stratum (BF16 + INT8/INT4) contraction."""
         kind = "air_7b_mixed_tid_u3"
         if name in self._seen:
             return AirKernelSpec(name, kind, 128)
+        if q_bits not in (4, 8):
+            raise ValueError(f"add_mixed_stratum_ks4_air requires q_bits in (4, 8), got q_bits={q_bits}")
+        if q_bits == 4 and self.cap.abi_version < 2:
+            raise ValueError(
+                f"add_mixed_stratum_ks4_air with q_bits=4 requires TensorOps ABI v2 "
+                f"(cap={self.cap.key!r} has abi_version={self.cap.abi_version}); "
+                "refusing to silently emit an i8 kernel with bq_row_bytes=K_q"
+            )
+        if plan is not None and (int(plan.bm) != 32 or int(plan.bn) != 32 or int(plan.num_subgroups) != 4 or int(plan.split_factor) != 4):
+            raise ValueError(
+                f"add_mixed_stratum_ks4_air requires plan (32,32,nsg=4,split=4), got ({plan.bm},{plan.bn},nsg={plan.num_subgroups},split={plan.split_factor})"
+            )
         if K_q < 256 or (K_q % 64) != 0:
             raise ValueError(f"add_mixed_stratum_ks4_air requires K_q>=256, K_q%64==0, got K_q={K_q}")
-        b_is_i4 = (q_bits == 4) and (self.cap.abi_version >= 2)
+        if sram_budget_bytes is not None:
+            req_sram = 4096 * 4 + 64 * 4 + (1024 * 4 if K_bf16 > 0 else 0)
+            if req_sram > int(sram_budget_bytes):
+                raise ValueError(
+                    f"add_mixed_stratum_ks4_air required TG SRAM ({req_sram} B) exceeds sram_budget_bytes={sram_budget_bytes}"
+                )
+        b_is_i4 = q_bits == 4
         k_len_val, k_split_ir = _emit_k_split4_ir(K_q)
         bq_row_bytes = (K_q // 2) if b_is_i4 else K_q
         dc, tdc = self.cap.dtype_codes, self.cap.tensor_dtype_codes

@@ -190,10 +190,15 @@ def cuda_codec_params_and_call_args(
 
 def plan_sm120_cta_lut_preload(
     micro: CodecMicroProgram, arg_prefix: str, *, smem_base_expr: str, threads: int,
-    budget_bytes: int = SM120_CTA_LUT_SMEM_BUDGET_BYTES, indent: str = "    ",
+    lut_budget_bytes: int | None = None, budget_bytes: int | None = None, indent: str = "    ",
 ) -> tuple[list[str], dict[str, str], int, list[str]]:
     lines, overrides, features, used = [], {}, [], 0
-    budget = max(0, int(budget_bytes))
+    raw_budget = (
+        lut_budget_bytes
+        if lut_budget_bytes is not None
+        else (budget_bytes if budget_bytes is not None else SM120_CTA_LUT_SMEM_BUDGET_BYTES)
+    )
+    budget = max(0, int(raw_budget))
     for spec in micro.inputs:
         if spec.is_scalar or spec.role not in _CODEC_LUT_PRELOAD_ROLES or spec.block_bytes <= 0:
             continue

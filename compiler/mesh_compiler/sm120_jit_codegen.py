@@ -81,7 +81,6 @@ from .sm120_nvrtc_runtime import (
     extract_guard_bounds as _extract_guard_bounds,
     find_library as _find_library,
     fmt_f32 as _fmt_f32,
-    make_smem_layout_morphism as _make_smem_layout_morphism,
     pack_kernel_args as _pack_kernel_args,
     plan_sm120_cta_lut_preload as _plan_sm120_cta_lut_preload,
     sanitize_ident as _sanitize_ident,
@@ -92,6 +91,7 @@ from .tile_monoid_ir import (
     FpContract,
     MapCoordNode,
     MonoidFoldNode,
+    ParetoTilePlan,
     TileMonoidProgram,
     TileTransferEdge,
 )
@@ -116,6 +116,31 @@ _SUPPORTED_EPILOGUE_KINDS = frozenset(
         "quant_fp8",
     }
 )
+_SCALAR_EPILOGUE_KINDS = frozenset(
+    {
+        "scale",
+        "bias",
+        "softcap",
+        "silu",
+        "gelu",
+        "relu",
+        "residual_add",
+    }
+)
+
+
+def _require_supported_epilogues(
+    ep_ops: tuple[EpilogueOp, ...],
+    supported_kinds: frozenset[str],
+    *,
+    emitter: str,
+) -> None:
+    unsupported = [op.kind for op in ep_ops if op.kind not in supported_kinds]
+    if unsupported:
+        raise ValueError(
+            f"SM120 SIMT emitter {emitter!r} does not support epilogue ops {unsupported!r} "
+            f"(supported: {sorted(supported_kinds)})"
+        )
 
 _FP8_ENCODE_HELPER = """\
 __device__ __forceinline__ uint16_t pack_e4m3x2_rn(float a, float b) {
@@ -449,7 +474,10 @@ def _emit_contract_c0_codec_kernel(
     kernel_name: str,
     transfer_mode: str,
     weight_micro: CodecMicroProgram,
+    *,
+    plan: ParetoTilePlan | None = None,
 ) -> Sm120JitKernelSource:
+    _require_supported_epilogues(ep_ops, _SCALAR_EPILOGUE_KINDS, emitter="_emit_contract_c0_codec_kernel")
     a_bf16 = _atom_is_bf16(c_node.lhs.primary_atom)
     o_atom = (
         prog.epilogue.out_type.primary_atom
@@ -475,19 +503,27 @@ def _emit_contract_c0_codec_kernel(
         else (prog.m * prog.n, prog.n, 1)
     )
 
-    scalar_eps = tuple(op for op in ep_ops if op.kind != "fwht64")
     ep_stmts, ep_params, ep_feats = _emit_scalar_epilogue_stmts(
         "acc",
-        scalar_eps,
+        ep_ops,
         col_expr="n",
         out_idx_expr="out_idx",
         res_is_bf16=o_bf16,
         indent="                ",
     )
     tx_params, tx_tail, tx_feats = _transfer_tail_params_and_stmt(transfer_mode)
-    m_tile = min(max(1, int(prog.m)), 16)
+    if plan is not None:
+        m_tile = max(1, min(int(plan.bm), 16))
+        n_warps = max(1, int(plan.num_subgroups))
+        lut_budget: int | None = int(plan.lut_sram_bytes)
+    else:
+        m_tile = min(max(1, int(prog.m)), 16)
+        n_warps = 4
+        lut_budget = None
+    threads = n_warps * 32
+    n_per_cta = n_warps
     lut_lines, ptr_ov, lut_smem, lut_feats = _plan_sm120_cta_lut_preload(
-        weight_micro, "w_", smem_base_expr="s_lut_raw", threads=128
+        weight_micro, "w_", smem_base_expr="s_lut_raw", threads=threads, lut_budget_bytes=lut_budget,
     )
     codec_params, codec_call_args = _cuda_codec_params_and_call_args(
         weight_micro,
@@ -528,7 +564,7 @@ def _emit_contract_c0_codec_kernel(
         "    const int32_t wid = tid >> 5;",
         "    const uint32_t lane = static_cast<uint32_t>(tid & 31);",
         *lut_lines,
-        "    const int32_t n = static_cast<int32_t>(blockIdx.x) * 4 + wid;",
+        f"    const int32_t n = static_cast<int32_t>(blockIdx.x) * {n_per_cta} + wid;",
         f"    const int32_t m0 = static_cast<int32_t>(blockIdx.y) * {m_tile};",
         "    const int32_t b = static_cast<int32_t>(blockIdx.z);",
         "    if (m0 < M && n < N && b < batch) {",
@@ -573,7 +609,7 @@ def _emit_contract_c0_codec_kernel(
         monoid_kind=prog.monoid.combine_kind,
         epilogue_ops=ep_ops,
         params=params,
-        default_block=(128, 1, 1),
+        default_block=(threads, 1, 1),
         smem_bytes=lut_smem,
         features=[
             "contract_codec_micro_ir",
@@ -585,7 +621,7 @@ def _emit_contract_c0_codec_kernel(
             *tx_feats,
         ],
         transfer_mode=transfer_mode,
-        tile_config=(("m_tile", m_tile), ("n_per_cta", 4)),
+        tile_config=(("m_tile", m_tile), ("n_per_cta", n_per_cta)),
     )
 
 
@@ -597,11 +633,13 @@ def _emit_contract_c0_kernel(
     transfer_mode: str,
     *,
     weight_micro: CodecMicroProgram | None = None,
+    plan: ParetoTilePlan | None = None,
 ) -> Sm120JitKernelSource:
     if weight_micro is not None:
         return _emit_contract_c0_codec_kernel(
-            prog, c_node, ep_ops, kernel_name, transfer_mode, weight_micro
+            prog, c_node, ep_ops, kernel_name, transfer_mode, weight_micro, plan=plan
         )
+    _require_supported_epilogues(ep_ops, _SCALAR_EPILOGUE_KINDS | {"fwht64"}, emitter="_emit_contract_c0_kernel")
     a_bf16 = _atom_is_bf16(c_node.lhs.primary_atom)
     b_bf16 = _atom_is_bf16(c_node.rhs.primary_atom)
     o_atom = (
@@ -678,8 +716,22 @@ def _emit_contract_c0_kernel(
         helpers.append(_TRANSFER_SYS_HELPERS)
 
     sig_params = ",\n    ".join(p[0] for p in params)
-    if (not has_fwht64) and int(prog.m) <= 16 and sa_k == 1 and sb_k == 1 and so_n == 1:
-        m_tile = min(max(1, int(prog.m)), 16)
+    use_gemv = (
+        (not has_fwht64)
+        and sa_k == 1
+        and sb_k == 1
+        and so_n == 1
+        and (plan.exec_mode == "gemv" if plan is not None else int(prog.m) <= 16)
+    )
+    if use_gemv:
+        if plan is not None:
+            m_tile = max(1, min(int(plan.bm), 16))
+            n_warps = max(1, int(plan.num_subgroups))
+        else:
+            m_tile = min(max(1, int(prog.m)), 16)
+            n_warps = 4
+        n_per_cta = n_warps
+        threads = n_warps * 32
         helpers.append(_WARP_SUM_HELPER)
         gemv_ep_stmts, _, _ = _emit_scalar_epilogue_stmts(
             "acc", scalar_eps, col_expr="col", out_idx_expr="out_idx", res_is_bf16=o_bf16, indent="                "
@@ -750,7 +802,7 @@ def _emit_contract_c0_kernel(
             "    const int32_t tid = static_cast<int32_t>(threadIdx.x);",
             "    const int32_t wid = tid >> 5;",
             "    const int32_t lane = tid & 31;",
-            "    const int32_t col = static_cast<int32_t>(blockIdx.x) * 4 + wid;",
+            f"    const int32_t col = static_cast<int32_t>(blockIdx.x) * {n_per_cta} + wid;",
             f"    const int32_t m0 = static_cast<int32_t>(blockIdx.y) * {m_tile};",
             "    const int32_t b = static_cast<int32_t>(blockIdx.z);",
             "    if (m0 < M && col < N && b < batch) {",
@@ -779,11 +831,11 @@ def _emit_contract_c0_kernel(
             monoid_kind=prog.monoid.combine_kind,
             epilogue_ops=ep_ops,
             params=params,
-            default_block=(128, 1, 1),
+            default_block=(threads, 1, 1),
             smem_bytes=0,
             features=[f"c0_gemv_v4:mt{m_tile}", f"fp:{c_node.fp_contract.value}", *ep_feats, *tx_feats],
             transfer_mode=transfer_mode,
-            tile_config=(("m_tile", m_tile), ("n_per_cta", 4)),
+            tile_config=(("m_tile", m_tile), ("n_per_cta", n_per_cta)),
         )
     if has_fwht64:
         ep0, _, _ = _emit_scalar_epilogue_stmts(
@@ -907,6 +959,7 @@ def _emit_c0_row_reduce_kernel(
     kernel_name: str,
     transfer_mode: str,
 ) -> Sm120JitKernelSource:
+    _require_supported_epilogues(ep_ops, _SCALAR_EPILOGUE_KINDS, emitter="_emit_c0_row_reduce_kernel")
     in_bf16 = _atom_is_bf16(prog.inputs[0].primary_atom if prog.inputs else TensorAtom.FP32)
     o_bf16 = _atom_is_bf16(prog.epilogue.out_type.primary_atom if prog.epilogue.out_type else TensorAtom.FP32)
     op_table = {
@@ -916,9 +969,8 @@ def _emit_c0_row_reduce_kernel(
     id_val, acc_expr, warp_fn, warp_helper = op_table.get(
         combine_kind, ("0.0f", "acc + v", "warp_reduce_sum", _WARP_SUM_HELPER)
     )
-    scalar_eps = tuple(op for op in ep_ops if op.kind != "fwht64")
     ep_stmts, ep_params, ep_feats = _emit_scalar_epilogue_stmts(
-        "res", scalar_eps, col_expr="row", out_idx_expr="out_idx", res_is_bf16=o_bf16, indent="        "
+        "res", ep_ops, col_expr="row", out_idx_expr="out_idx", res_is_bf16=o_bf16, indent="        "
     )
     tx_params, tx_tail, tx_feats = _transfer_tail_params_and_stmt(transfer_mode)
     in_ty, o_ty = _c_elem_type(in_bf16), _c_elem_type(o_bf16)
@@ -990,6 +1042,7 @@ def _emit_c1_welford_kernel(
     kernel_name: str,
     transfer_mode: str,
 ) -> Sm120JitKernelSource:
+    _require_supported_epilogues(ep_ops, frozenset(), emitter="_emit_c1_welford_kernel")
     in_bf16 = _atom_is_bf16(prog.inputs[0].primary_atom if prog.inputs else TensorAtom.FP32)
     o_bf16 = _atom_is_bf16(prog.epilogue.out_type.primary_atom if prog.epilogue.out_type else TensorAtom.FP32)
     ep_pd = dict(prog.epilogue.params)
@@ -1114,11 +1167,11 @@ def _emit_c1_online_lse_kernel(
     kernel_name: str,
     transfer_mode: str,
 ) -> Sm120JitKernelSource:
+    _require_supported_epilogues(ep_ops, _SCALAR_EPILOGUE_KINDS, emitter="_emit_c1_online_lse_kernel")
     contract_node = next((n for n in prog.fold.body if isinstance(n, ContractNode)), None)
     mod_stmts, mod_feats = _extract_lse_score_mods(prog)
-    scalar_eps = tuple(op for op in ep_ops if op.kind != "fwht64")
     ep_stmts, ep_params, ep_feats = _emit_scalar_epilogue_stmts(
-        "lse", scalar_eps, col_expr="row", out_idx_expr="out_idx", res_is_bf16=False, indent="        "
+        "lse", ep_ops, col_expr="row", out_idx_expr="out_idx", res_is_bf16=False, indent="        "
     )
     tx_params, tx_tail, tx_feats = _transfer_tail_params_and_stmt(transfer_mode)
     feats = ["c1_online_lse", *mod_feats]
@@ -1238,6 +1291,7 @@ def _emit_simt_online_softmax_kernel(
     kv_micro: CodecMicroProgram | None = None,
 ) -> Sm120JitKernelSource:
     """Unified SIMT warp-level online-softmax attention emitter (dense/paged x raw/CodecMicroIR)."""
+    _require_supported_epilogues(ep_ops, _SCALAR_EPILOGUE_KINDS, emitter="_emit_simt_online_softmax_kernel")
     meta = dict(prog.metadata)
     ep_pd = dict(prog.epilogue.params)
     dk = int(meta.get("D_k", prog.inputs[0].shape[-1] if prog.inputs else 64))
@@ -1289,7 +1343,7 @@ def _emit_simt_online_softmax_kernel(
     save_lse = bool(ep_pd.get("save_lse", meta.get("save_lse", False)))
     fp_contract = score_node.fp_contract if score_node is not None else FpContract.FMA_FUSED
 
-    scalar_eps = tuple(op for op in ep_ops if op.kind != "fwht64")
+    scalar_eps = ep_ops
     tx_params, tx_tail, tx_feats = _transfer_tail_params_and_stmt(transfer_mode)
     q_ty, k_ty, v_ty, o_ty = (
         _c_elem_type(q_bf16),
@@ -1721,6 +1775,9 @@ def _affine_a_load_expr(direction: str, is_scalar_gain: bool) -> str:
 
 def _emit_recurrent_carry(prog: TileMonoidProgram, ep_ops: tuple[EpilogueOp, ...], kname: str, tx_mode: str) -> Sm120JitKernelSource:
     """Emit canonical SM120 block-64 Sigma-Delta recurrent carry kernel (32 lanes x 2 elems)."""
+    _require_supported_epilogues(ep_ops, frozenset(), emitter="_emit_recurrent_carry")
+    if tx_mode not in ("none", "p2p_push_signal", "st_release_sys"):
+        raise ValueError(f"Unsupported transfer mode {tx_mode!r} in _emit_recurrent_carry")
     tx_p, tx_s, tx_f = _transfer_tail_params_and_stmt(tx_mode)
     f16_cvt = (
         "__device__ __forceinline__ __half f32_to_f16_rn(float x) {\n"
@@ -1729,7 +1786,9 @@ def _emit_recurrent_carry(prog: TileMonoidProgram, ep_ops: tuple[EpilogueOp, ...
         "    return __ushort_as_half(h);\n"
         "}\n"
     )
-    helpers = [_WARP_MAX_HELPER, f16_cvt] + ([_TRANSFER_SYS_HELPERS] if tx_mode == "signal_vc" else [])
+    helpers = [_NVRTC_TYPE_PRELUDE, _NVRTC_FP16_HELPERS, _BF16_HELPERS, _WARP_MAX_HELPER, f16_cvt] + (
+        [_TRANSFER_SYS_HELPERS] if tx_mode in ("p2p_push_signal", "st_release_sys") else []
+    )
     params = [
         ("const uint16_t* __restrict__ h_base", "h_base", "ptr"),
         ("const int8_t* __restrict__ h_carry_q", "h_carry_q", "ptr"),
@@ -1816,10 +1875,10 @@ def _emit_c2_affine_scan_kernel(
     kernel_name: str,
     transfer_mode: str,
 ) -> Sm120JitKernelSource:
+    _require_supported_epilogues(ep_ops, _SCALAR_EPILOGUE_KINDS, emitter="_emit_c2_affine_scan_kernel")
     direction, is_scalar_gain, fp_contract, b_bf16, o_bf16 = _extract_affine_scan_attrs(prog)
-    scalar_eps = tuple(op for op in ep_ops if op.kind != "fwht64")
     ep_stmts, ep_params, ep_feats = _emit_scalar_epilogue_stmts(
-        "out_val", scalar_eps, col_expr="d", out_idx_expr="idx", res_is_bf16=o_bf16, indent="        "
+        "out_val", ep_ops, col_expr="d", out_idx_expr="idx", res_is_bf16=o_bf16, indent="        "
     )
     tx_params, tx_tail, tx_feats = _transfer_tail_params_and_stmt(transfer_mode)
     b_ty, o_ty = _c_elem_type(b_bf16), _c_elem_type(o_bf16)
@@ -1885,6 +1944,7 @@ def _emit_c2_matrix_scan_kernel(
     kernel_name: str,
     transfer_mode: str,
 ) -> Sm120JitKernelSource:
+    _require_supported_epilogues(ep_ops, frozenset(), emitter="_emit_c2_matrix_scan_kernel")
     meta = dict(prog.metadata)
     ep_pd = dict(prog.epilogue.params)
     dk = int(meta.get("D_k", prog.m))
@@ -2050,6 +2110,7 @@ def _emit_indirect_grouped_moe_kernel(
     weight_micro: CodecMicroProgram | None = None,
 ) -> Sm120JitKernelSource:
     """Lower ``IndirectTileDomain(mode='grouped_moe')`` into ragged grouped MoE GEMM/GEMV."""
+    _require_supported_epilogues(ep_ops, _SCALAR_EPILOGUE_KINDS, emitter="_emit_indirect_grouped_moe_kernel")
     ind = prog.indirect_domain
     assert ind is not None and ind.mode == "grouped_moe"
     is_bwd = str(ind.direction).lower() == "backward"
@@ -2087,9 +2148,8 @@ def _emit_indirect_grouped_moe_kernel(
     o_bf16 = _atom_is_bf16(o_atom)
     fp_contract = c_node.fp_contract if c_node is not None else FpContract.FMA_FUSED
 
-    scalar_eps = tuple(op for op in ep_ops if op.kind != "fwht64")
     ep_stmts, ep_params, ep_feats = _emit_scalar_epilogue_stmts(
-        "val", scalar_eps, col_expr="col", out_idx_expr="out_idx", res_is_bf16=o_bf16, indent="        "
+        "val", ep_ops, col_expr="col", out_idx_expr="out_idx", res_is_bf16=o_bf16, indent="        "
     )
     tx_params, tx_tail, tx_feats = _transfer_tail_params_and_stmt(transfer_mode)
     x_ty, w_ty, o_ty = _c_elem_type(x_bf16), _c_elem_type(w_bf16), _c_elem_type(o_bf16)
@@ -2276,6 +2336,7 @@ def _emit_indirect_ragged_ep_kernel(
     transfer_mode: str,
 ) -> Sm120JitKernelSource:
     """Lower ``IndirectTileDomain(mode='ragged_ep')`` into dispatch (gather) or combine (weighted scatter-add)."""
+    _require_supported_epilogues(ep_ops, _SCALAR_EPILOGUE_KINDS, emitter="_emit_indirect_ragged_ep_kernel")
     ind = prog.indirect_domain
     assert ind is not None and ind.mode == "ragged_ep"
     direction = str(ind.direction).strip().lower()
@@ -2287,9 +2348,8 @@ def _emit_indirect_ragged_ep_kernel(
     o_atom = prog.epilogue.out_type.primary_atom if prog.epilogue.out_type is not None else in_atom
     in_bf16, o_bf16 = _atom_is_bf16(in_atom), _atom_is_bf16(o_atom)
 
-    scalar_eps = tuple(op for op in ep_ops if op.kind != "fwht64")
     ep_stmts, ep_params, ep_feats = _emit_scalar_epilogue_stmts(
-        "val", scalar_eps, col_expr="h", out_idx_expr="out_idx", res_is_bf16=o_bf16, indent="    "
+        "val", ep_ops, col_expr="h", out_idx_expr="out_idx", res_is_bf16=o_bf16, indent="    "
     )
     tx_params, tx_tail, tx_feats = _transfer_tail_params_and_stmt(transfer_mode)
     in_ty, o_ty = _c_elem_type(in_bf16), _c_elem_type(o_bf16)
@@ -2423,6 +2483,11 @@ def _emit_rms_norm_kernel(
     scalar_eps = tuple(
         op for op in ep_ops if op.kind not in ("fwht64", "ifwht64", "quant_i8", "quant_fp8")
     )
+    if (has_fwht64 or quant_mode != "none") and scalar_eps:
+        raise ValueError(
+            f"SM120 RMSNorm emitter does not support fusing scalar epilogues "
+            f"{[op.kind for op in scalar_eps]!r} together with fwht64/quant ({quant_mode!r})"
+        )
     ep_stmts, ep_params, ep_feats = _emit_scalar_epilogue_stmts(
         "val", scalar_eps, col_expr="c", out_idx_expr="out_idx", res_is_bf16=o_bf16, indent="        "
     )
@@ -2464,7 +2529,7 @@ def _emit_rms_norm_kernel(
         f"    {sig_params}) {{",
         "    __shared__ float sm_ss[8];",
         "    __shared__ float sm_rstd;",
-        "    const int32_t row = static_cast<int32_t>(blockIdx.x);",
+        "    const int32_t row = static_cast<int32_t>(blockIdx.y) * static_cast<int32_t>(gridDim.x) + static_cast<int32_t>(blockIdx.x);",
         "    if (row >= rows || dim <= 0) return;",
         "    const int32_t tid = static_cast<int32_t>(threadIdx.x);",
         "    const int32_t warp = tid >> 5;",
@@ -2592,6 +2657,7 @@ def _emit_pointwise_kernel(
     transfer_mode: str,
 ) -> Sm120JitKernelSource:
     """Emit flat 1D vectorized SM120 pointwise kernel (add/sub/mul/silu/gelu/swiglu/geglu/relu/scale/cast)."""
+    _require_supported_epilogues(ep_ops, frozenset(), emitter="_emit_pointwise_kernel")
     meta = dict(prog.metadata)
     step_nd = next((n for n in prog.fold.body if isinstance(n, MapCoordNode)), None)
     st_pd = dict(step_nd.params) if step_nd is not None else {}
@@ -2701,6 +2767,7 @@ def _emit_rope_kernel(
     transfer_mode: str,
 ) -> Sm120JitKernelSource:
     """Emit SO(2) pairwise rotary position embedding kernel over ``(rows, head_dim)``."""
+    _require_supported_epilogues(ep_ops, frozenset(), emitter="_emit_rope_kernel")
     meta = dict(prog.metadata)
     step_nd = next((n for n in prog.fold.body if isinstance(n, MapCoordNode)), None)
     st_pd = dict(step_nd.params) if step_nd is not None else {}
@@ -2737,10 +2804,10 @@ def _emit_rope_kernel(
         f"    {sig_params}) {{",
         f"    constexpr int32_t NUM_HEADS = {num_heads};",
         f"    constexpr float ROPE_SIGN = {_fmt_f32(rope_sign)};",
-        "    const int32_t row = static_cast<int32_t>(blockIdx.x);",
+        "    const int32_t row = static_cast<int32_t>(blockIdx.y) * static_cast<int32_t>(gridDim.x) + static_cast<int32_t>(blockIdx.x);",
         "    if (row >= rows || head_dim <= 0) return;",
         "    const int32_t half = head_dim >> 1;",
-        "    const int32_t tok = row / NUM_HEADS;",
+        "    const int32_t tok = static_cast<int32_t>(blockIdx.x) / NUM_HEADS;",
         "    const int64_t row_off = static_cast<int64_t>(row) * head_dim;",
         "    const int64_t cs_off = static_cast<int64_t>(tok) * half;",
         "    for (int32_t j = static_cast<int32_t>(threadIdx.x); j < half; j += static_cast<int32_t>(blockDim.x)) {",
@@ -2779,6 +2846,7 @@ def _emit_repr_convert_kernel(
     transfer_mode: str,
 ) -> Sm120JitKernelSource:
     """Emit explicit seam conversion kernel (Identity<->FWHT64, BF16/FP32<->I8/FP8 with block-64 tail scales)."""
+    _require_supported_epilogues(ep_ops, frozenset(), emitter="_emit_repr_convert_kernel")
     meta = dict(prog.metadata)
     step_nd = next((n for n in prog.fold.body if isinstance(n, MapCoordNode)), None)
     st_pd = dict(step_nd.params) if step_nd is not None else {}
@@ -3029,6 +3097,7 @@ def _emit_repr_convert_kernel(
 def lower_tile_monoid_to_sm120_cuda(
     prog: TileMonoidProgram,
     *,
+    plan: ParetoTilePlan | None = None,
     epilogue_ops: Sequence[Any] = (),
     kernel_name: str | None = None,
     transfer_node: TileTransferEdge | None = None,
@@ -3037,6 +3106,7 @@ def lower_tile_monoid_to_sm120_cuda(
     skip_fwht: bool = False,
 ) -> Sm120JitKernelSource:
     """Lower a ``TileMonoidProgram`` AST into a single minimal specialized SM120 CUDA kernel."""
+    eff_plan = plan if plan is not None else prog.selected_plan
     if weight_codec is None:
         weight_codec = getattr(prog, "weight_codec", None)
     if kv_codec is None:
@@ -3137,7 +3207,7 @@ def lower_tile_monoid_to_sm120_cuda(
         contract = next((n for n in prog.fold.body if isinstance(n, ContractNode)), None)
         if contract is not None:
             return _emit_contract_c0_kernel(
-                prog, contract, eff_eps, kname, tx_mode, weight_micro=weight_micro
+                prog, contract, eff_eps, kname, tx_mode, weight_micro=weight_micro, plan=eff_plan
             )
         return _emit_c0_row_reduce_kernel(prog, "sum", eff_eps, kname, tx_mode)
     if mon_enum == MonoidKind.OVERWRITE:
@@ -3159,11 +3229,11 @@ def _emit_split_c1_online_lse_kernels(
     base_kname: str,
 ) -> tuple[Sm120JitKernelSource, Sm120JitKernelSource]:
     """Emit 2-stage Split-Vocab ``C1_ONLINE_LSE`` kernels (``ALG_C1_LIFTED``)."""
+    _require_supported_epilogues(ep_ops, _SCALAR_EPILOGUE_KINDS, emitter="_emit_split_c1_online_lse_kernels")
     contract_node = next((n for n in prog.fold.body if isinstance(n, ContractNode)), None)
     mod_stmts, mod_feats = _extract_lse_score_mods(prog)
-    scalar_eps = tuple(op for op in ep_ops if op.kind != "fwht64")
     ep_stmts, ep_params, ep_feats = _emit_scalar_epilogue_stmts(
-        "lse", scalar_eps, col_expr="row", out_idx_expr="out_idx", res_is_bf16=False, indent="    "
+        "lse", ep_ops, col_expr="row", out_idx_expr="out_idx", res_is_bf16=False, indent="    "
     )
     feats_common = ["c1_online_lse", f"splits={splits}", *mod_feats]
     s1_name = _sanitize_ident(f"{base_kname}_s1_partial")
@@ -3313,6 +3383,7 @@ def _emit_split_c1_online_lse_kernels(
         default_block=(128, 1, 1),
         smem_bytes=32,
         features=[*feats_common, "stage1:split_vocab_lse", "deferred_epilogue"],
+        tile_config=(("splits", splits),),
     )
     stage2 = _build_jit_source(
         kernel_name=s2_name,
@@ -3325,6 +3396,7 @@ def _emit_split_c1_online_lse_kernels(
         default_block=(128, 1, 1),
         smem_bytes=0,
         features=[*feats_common, "stage2:c1_lifted_lse_combine", *ep_feats],
+        tile_config=(("splits", splits),),
     )
     return stage1, stage2
 
@@ -3336,10 +3408,10 @@ def _emit_split_c2_affine_scan_kernels(
     base_kname: str,
 ) -> tuple[Sm120JitKernelSource, Sm120JitKernelSource]:
     """Emit 2-stage Split-Seq ``C2_AFFINE_SCAN`` kernels (ordered prefix combine)."""
+    _require_supported_epilogues(ep_ops, _SCALAR_EPILOGUE_KINDS, emitter="_emit_split_c2_affine_scan_kernels")
     direction, is_scalar_gain, fp_contract, b_bf16, o_bf16 = _extract_affine_scan_attrs(prog)
-    scalar_eps = tuple(op for op in ep_ops if op.kind != "fwht64")
     ep_stmts, ep_params, ep_feats = _emit_scalar_epilogue_stmts(
-        "out_val", scalar_eps, col_expr="d", out_idx_expr="idx", res_is_bf16=o_bf16, indent="        "
+        "out_val", ep_ops, col_expr="d", out_idx_expr="idx", res_is_bf16=o_bf16, indent="        "
     )
     b_ty, o_ty = _c_elem_type(b_bf16), _c_elem_type(o_bf16)
     s1_name = _sanitize_ident(f"{base_kname}_s1_chunk")
@@ -3435,6 +3507,7 @@ def _emit_split_c2_affine_scan_kernels(
         default_block=(128, 1, 1),
         smem_bytes=0,
         features=[*base_feats, "stage1:split_seq_chunk_scan", "deferred_epilogue"],
+        tile_config=(("splits", splits),),
     )
     stage2 = _build_jit_source(
         kernel_name=s2_name,
@@ -3447,6 +3520,7 @@ def _emit_split_c2_affine_scan_kernels(
         default_block=(128, 1, 1),
         smem_bytes=0,
         features=[*base_feats, "stage2:c2_ordered_prefix_combine", *ep_feats],
+        tile_config=(("splits", splits),),
     )
     return stage1, stage2
 
@@ -3465,10 +3539,10 @@ def _emit_zero_scratch_c2_affine_scan_kernels(
     Stage 2 computes each chunk's exact incoming carry in registers and streams
     ``Y_out`` directly with any fused scalar epilogue.
     """
+    _require_supported_epilogues(ep_ops, _SCALAR_EPILOGUE_KINDS, emitter="_emit_zero_scratch_c2_affine_scan_kernels")
     direction, is_scalar_gain, fp_contract, b_bf16, o_bf16 = _extract_affine_scan_attrs(prog)
-    scalar_eps = tuple(op for op in ep_ops if op.kind != "fwht64")
     ep_stmts, ep_params, ep_feats = _emit_scalar_epilogue_stmts(
-        "out_val", scalar_eps, col_expr="d", out_idx_expr="idx", res_is_bf16=o_bf16, indent="        "
+        "out_val", ep_ops, col_expr="d", out_idx_expr="idx", res_is_bf16=o_bf16, indent="        "
     )
     b_ty, o_ty = _c_elem_type(b_bf16), _c_elem_type(o_bf16)
     s1_name = _sanitize_ident(f"{base_kname}_z1_summary")
@@ -3578,6 +3652,7 @@ def _emit_zero_scratch_c2_affine_scan_kernels(
         default_block=(128, 1, 1),
         smem_bytes=0,
         features=[*base_feats, "stage1:zero_scratch_summary", *ep_feats],
+        tile_config=(("splits", splits),),
     )
     stage2 = _build_jit_source(
         kernel_name=s2_name,
@@ -3590,6 +3665,7 @@ def _emit_zero_scratch_c2_affine_scan_kernels(
         default_block=(128, 1, 1),
         smem_bytes=0,
         features=[*base_feats, "stage2:zero_scratch_prefix_apply", *ep_feats],
+        tile_config=(("splits", splits),),
     )
     return stage1, stage2
 
@@ -3597,19 +3673,21 @@ def _emit_zero_scratch_c2_affine_scan_kernels(
 def lower_chunked_c2_affine_scan_to_sm120_cuda(
     prog: TileMonoidProgram,
     *,
-    splits: int = 16,
+    splits: int | None = None,
+    plan: ParetoTilePlan | None = None,
     epilogue_ops: Sequence[Any] = (),
     kernel_name: str | None = None,
 ) -> tuple[Sm120JitKernelSource, Sm120JitKernelSource]:
     """Lower a ``C2_AFFINE_SCAN`` program into a zero-scratch 2-stage chunked prefix scan."""
-    eff_splits = int(splits)
+    eff_plan = plan if plan is not None else prog.selected_plan
+    eff_splits = int(eff_plan.split_factor) if (splits is None and eff_plan is not None) else int(16 if splits is None else splits)
     if eff_splits < 2:
         raise ValueError(f"splits must be >= 2 for chunked C2 affine scan, got {eff_splits}")
     type_check_program(prog)
     mon_kind = str(prog.fold.monoid.combine_kind)
     if mon_kind != "affine_scan":
         raise ValueError(f"Expected affine_scan monoid, got {mon_kind!r}")
-    eff_eps = normalize_epilogue_ops(epilogue_ops)
+    eff_eps = _collect_effective_epilogues(prog, epilogue_ops)
     ep_tag = "_".join(op.kind for op in eff_eps) if eff_eps else "id"
     base_kname = _sanitize_ident(
         kernel_name or f"sm120_jit_c2_chunked_{prog.name}_sp{eff_splits}_{ep_tag}"
@@ -3620,14 +3698,16 @@ def lower_chunked_c2_affine_scan_to_sm120_cuda(
 def lower_split_reduction_to_sm120_cuda(
     prog: TileMonoidProgram,
     *,
-    splits: int = 4,
+    splits: int | None = None,
+    plan: ParetoTilePlan | None = None,
     epilogue_ops: Sequence[Any] = (),
     kernel_name: str | None = None,
 ) -> tuple[Sm120JitKernelSource, Sm120JitKernelSource]:
     """Lower a ``TileMonoidProgram`` into a 2-stage split-reduction kernel pair ``(stage1, stage2)``."""
-    eff_splits = int(splits)
+    eff_plan = plan if plan is not None else prog.selected_plan
+    eff_splits = int(eff_plan.split_factor) if (splits is None and eff_plan is not None) else int(4 if splits is None else splits)
     if eff_splits < 1:
-        raise ValueError(f"splits must be >= 1, got splits={splits}")
+        raise ValueError(f"splits must be >= 1, got splits={eff_splits}")
 
     type_check_program(prog)
     eff_eps = _collect_effective_epilogues(prog, epilogue_ops)
@@ -3663,13 +3743,14 @@ class Sm120JitCache(Sm120NvrtcCacheBase[Sm120JitKernelSource, Sm120CompiledKerne
     _env_cache_dir_var = "SM120_JIT_CACHE_DIR"
     _program_name = "sm120_jit_kernel.cu"
     _nvcc_prefix = "sm120_jit_"
-    _pass_smem_on_load = False
+    _pass_smem_on_load = True
     _compiled_cls = Sm120CompiledKernel
 
     def compile_program(
         self,
         prog: TileMonoidProgram,
         *,
+        plan: ParetoTilePlan | None = None,
         epilogue_ops: Sequence[Any] = (),
         kernel_name: str | None = None,
         transfer_node: TileTransferEdge | None = None,
@@ -3682,6 +3763,7 @@ class Sm120JitCache(Sm120NvrtcCacheBase[Sm120JitKernelSource, Sm120CompiledKerne
         """End-to-end ``TileMonoidProgram -> SM120 CUDA -> PTX -> CUfunction``."""
         src = lower_tile_monoid_to_sm120_cuda(
             prog,
+            plan=plan,
             epilogue_ops=epilogue_ops,
             kernel_name=kernel_name,
             transfer_node=transfer_node,

@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 import ctypes
-from dataclasses import dataclass
+from dataclasses import dataclass, replace as dc_replace
 from pathlib import Path
 import time
 from typing import Any
@@ -24,6 +24,7 @@ from .air_target import resolve_air_capability
 from .fx_lower import lift_mesh_ir_to_tile_graph, lower_fx_to_mesh_ir as _fx_lower_to_ir, resolve_node_arch_safe
 from .graph_lowering_dp import SolvedTileGraph, compile_to_solved_tile_graph, solve_graph_lowering_plan
 from .hardware_model import NodeArch
+from .magnitude_ir import CodedIR, coded_ir_to_mesh_ir_graph, require_coded_ir
 from .metal_solved_exec import CompiledMetalSolvedGraph
 from .numerics_ir import MeshIRGraph
 from .solver_dispatch import LoweredDispatchArtifact, solve_and_lower
@@ -208,6 +209,44 @@ def _extract_param_tensors(exported_program: Any) -> dict[str, torch.Tensor]:
     return params
 
 
+_FX_LOWER_OPTIONAL_KWARGS: frozenset[str] = frozenset({
+    "enable_ir_passes",
+    "enable_auto_residual_carry",
+    "min_snr_db",
+    "fuse_gated_ffn",
+    "desugar_einsum",
+    "opaque_op_kind",
+})
+_COMPILE_DP_OPTIONAL_KWARGS: frozenset[str] = frozenset({
+    "candidate_states",
+    "input_names",
+    "output_names",
+    "memory_budget_bytes",
+    "enforce_weight_basis",
+    "run_egraph",
+    "pinned_edge_states",
+    "extensive_digest",
+    "timing_duals_summary",
+    "cluster",
+    "dma_caps",
+    "fabric",
+    "transport_profile",
+    "error_budget",
+    "weight_codecs",
+    "participants",
+    "forced_strip_count",
+})
+
+
+def _validate_wire_mode(wire_mode: str | None) -> str | None:
+    if wire_mode is None:
+        return None
+    wm = str(wire_mode).strip().lower()
+    if wm not in WIRE_MODE_MAP:
+        raise ValueError(f"Unsupported wire_mode {wire_mode!r}; expected one of {sorted(WIRE_MODE_MAP)}")
+    return wm
+
+
 def lower_fx_to_mesh_ir(
     exported_program: Any,
     *,
@@ -216,18 +255,65 @@ def lower_fx_to_mesh_ir(
     wire_mode: str | None = None,
     hardware: str = "m5_ultra",
     node_arch: Any = None,
-    coded_ir: Any = None,
+    coded_ir: CodedIR | None = None,
     **kwargs: Any,
 ) -> MeshIRGraph:
     """Lift a ``torch.export.ExportedProgram`` or ``fx.GraphModule`` to ``MeshIRGraph`` via ``fx_lower``."""
-    del wire_mode, coded_ir, kwargs
-    return _fx_lower_to_ir(
-        exported_program,
-        world_size=world_size,
-        rank=rank,
-        hardware=hardware,
-        node_arch=node_arch,
-    )
+    unknown = sorted(k for k in kwargs if k not in _FX_LOWER_OPTIONAL_KWARGS)
+    if unknown:
+        raise TypeError(f"lower_fx_to_mesh_ir() got unexpected keyword argument(s): {', '.join(unknown)}")
+    wm = _validate_wire_mode(wire_mode)
+    cir = require_coded_ir(coded_ir) if coded_ir is not None else None
+    if exported_program is None and cir is not None:
+        ir_graph = coded_ir_to_mesh_ir_graph(cir)
+    else:
+        ir_graph = _fx_lower_to_ir(
+            exported_program,
+            world_size=world_size,
+            rank=rank,
+            hardware=hardware,
+            node_arch=node_arch,
+            **kwargs,
+        )
+        if cir is not None:
+            merged_meta = {
+                **dict(ir_graph.metadata),
+                "extensive_digest": cir.alg_ir.structural_hash(),
+                "coded_ir_name": cir.alg_ir.name,
+                "coded_ir_target": cir.target_name,
+                "coded_ir_total_kl": cir.total_kl,
+                "coded_ir_predicted_makespan_us": cir.predicted_makespan_us,
+                "coded_edge_reps": dict(cir.representations),
+            }
+            merged_ledger = ir_graph.solver_ledger.merge(cir.solver_ledger, allow_refine=True)
+            ir_graph = ir_graph.derive(
+                metadata=merged_meta,
+                solver_ledger=merged_ledger,
+                pass_name="fx_metal.attach_coded_ir",
+            )
+    if wm is not None:
+        new_meta = {**dict(ir_graph.metadata), "wire_mode": wm}
+        new_nodes = list(ir_graph.nodes)
+        if wm != "auto":
+            updated_nodes = []
+            for nd in new_nodes:
+                ad = nd.attrs if isinstance(nd.attrs, Mapping) else {}
+                is_transfer = bool(
+                    ad.get("collective")
+                    or ad.get("transfer_edge")
+                    or str(ad.get("op_kind", "")).strip().lower() == "transfer"
+                )
+                if is_transfer and "wire_codec_expr" not in ad and "wire_codec" not in ad and "wire_mode" not in ad:
+                    updated_nodes.append(dc_replace(nd, attrs={**dict(ad), "wire_mode": wm}))
+                else:
+                    updated_nodes.append(nd)
+            new_nodes = updated_nodes
+        ir_graph = ir_graph.derive(
+            nodes=new_nodes,
+            metadata=new_meta,
+            pass_name="fx_metal.apply_wire_mode",
+        )
+    return ir_graph
 
 
 def solve_metal_graph_lowering_plan(
@@ -281,7 +367,7 @@ def compile_fx_to_metal(
     wire_mode: str | None = None,
     hardware: str | None = None,
     node_arch: Any = None,
-    coded_ir: Any = None,
+    coded_ir: CodedIR | None = None,
     param_tensors: Mapping[str, torch.Tensor] | None = None,
     state_pairs: Sequence[tuple[str, str]] = (),
     persistent_ports: Sequence[Any] = (),
@@ -294,10 +380,17 @@ def compile_fx_to_metal(
 
     ``fx_lower.lower_fx_to_mesh_ir -> graph_lowering_dp.compile_to_solved_tile_graph -> CompiledMetalSolvedGraph``
     """
-    del kwargs
+    allowed = _FX_LOWER_OPTIONAL_KWARGS | _COMPILE_DP_OPTIONAL_KWARGS
+    unknown = sorted(k for k in kwargs if k not in allowed)
+    if unknown:
+        raise TypeError(f"compile_fx_to_metal() got unexpected keyword argument(s): {', '.join(unknown)}")
+    lower_kw = {k: v for k, v in kwargs.items() if k in _FX_LOWER_OPTIONAL_KWARGS}
+    dp_kw = {k: v for k, v in kwargs.items() if k in _COMPILE_DP_OPTIONAL_KWARGS}
+
     t0 = time.perf_counter()
     node = resolve_node_arch_safe(node_arch, hardware=hardware or "m5_ultra")
-    wm = wire_mode or "auto"
+    wm = _validate_wire_mode(wire_mode) or "auto"
+    cir = require_coded_ir(coded_ir) if coded_ir is not None else None
 
     ir_graph = lower_fx_to_mesh_ir(
         exported_program,
@@ -306,7 +399,8 @@ def compile_fx_to_metal(
         wire_mode=wm,
         hardware=node.sku_id,
         node_arch=node,
-        coded_ir=coded_ir,
+        coded_ir=cir,
+        **lower_kw,
     )
     out_names: list[str] = []
     kept_nodes = []
@@ -318,12 +412,19 @@ def compile_fx_to_metal(
     if out_names:
         ir_graph = ir_graph.derive(nodes=kept_nodes, values=dict(ir_graph.values), metadata=dict(ir_graph.metadata), pass_name="fx_metal._strip_outputs")
     lift_mesh_ir_to_tile_graph(ir_graph)
+    eff_output_names = dp_kw.pop("output_names", None)
+    if eff_output_names is None and out_names:
+        eff_output_names = tuple(out_names)
     solved = compile_to_solved_tile_graph(
         ir_graph,
         node,
-        output_names=tuple(out_names) if out_names else None,
+        output_names=eff_output_names,
         state_pairs=state_pairs,
         persistent_ports=persistent_ports,
+        coded_ir=cir,
+        world_size=world_size,
+        rank=rank,
+        **dp_kw,
     )
     params = dict(_extract_param_tensors(exported_program))
     if param_tensors:

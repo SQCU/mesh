@@ -1066,16 +1066,20 @@ def _build_nax_attn(op: SolvedTileOp, art: LoweredDispatchArtifact, prog: TileMo
     b, q, d_v, bq = max(1, int(prog.batch)), max(1, int(prog.m)), max(1, int(dict(prog.metadata).get("D_v", int(prog.n)))), int(art.plan.bm)
     if bq not in (32, 64):
         raise ValueError(f"{art.isa.value} requires bm in {{32, 64}}, got {bq}")
+    bv = int(art.plan.bn) if int(art.plan.bn) in (32, 64, 128) else (d_v if d_v in (32, 64, 128) else (128 if d_v <= 128 else 64))
+    if bv not in (32, 64, 128):
+        raise ValueError(f"{art.isa.value} requires bn/bv in {{32, 64, 128}}, got {bv}")
+    grid_q, grid_v = _ceil_div(q, bq), _ceil_div(d_v, bv)
     if art.stage_count == 1:
         bufs = tuple((i, ctx.edge_binding(e).buf, ctx.edge_binding(e).offset) for i, e in enumerate((*op.in_edges, *op.out_edges)))
-        return [_MetalKernelDispatch(op.op_id, art.isa, pipes[art.kernel_names[0]], (_ceil_div(q, bq), b, 1), _contract_tg(art, 0), bufs)]
+        return [_MetalKernelDispatch(op.op_id, art.isa, pipes[art.kernel_names[0]], (grid_q, grid_v, b), _contract_tg(art, 0), bufs)]
     splits = int(art.plan.split_factor)
     po = ctx.scratch_binding(op, "splitkv_partial", b * splits * q * d_v * 4)
     plse = ctx.scratch_binding(op, "splitkv_lse", b * splits * q * 4)
     in_b = [(i, ctx.edge_binding(e).buf, ctx.edge_binding(e).offset) for i, e in enumerate(op.in_edges)]
     out_b = ctx.edge_binding(op.out_edges[0])
     return [
-        _MetalKernelDispatch(f"{op.op_id}__stage1", art.isa, pipes[art.kernel_names[0]], (_ceil_div(q, bq), splits, b), _contract_tg(art, 0), tuple(in_b + [(len(in_b), po.buf, po.offset), (len(in_b) + 1, plse.buf, plse.offset)])),
+        _MetalKernelDispatch(f"{op.op_id}__stage1", art.isa, pipes[art.kernel_names[0]], (grid_q, grid_v, b * splits), _contract_tg(art, 0), tuple(in_b + [(len(in_b), po.buf, po.offset), (len(in_b) + 1, plse.buf, plse.offset)])),
         _MetalKernelDispatch(f"{op.op_id}__stage2", art.isa, pipes[art.kernel_names[1]], (q, b, 1), _contract_tg(art, 1), ((0, po.buf, po.offset), (1, plse.buf, plse.offset), (2, out_b.buf, out_b.offset))),
     ]
 
@@ -1111,16 +1115,30 @@ def _build_tile_air(op: SolvedTileOp, art: LoweredDispatchArtifact, prog: TileMo
     if len(art.air_reports) >= 2:
         r1, r2 = art.air_reports[0], art.air_reports[1]
         splits = int(art.plan.split_factor)
-        pb = ctx.scratch_binding(op, "splitk_partial", b * splits * m * n * 4)
-        g1 = (m, _ceil_div(n, 32), b * splits) if r1.monoid_kind == "sum" else (m, splits, b)
-        s2_cols = 64 if (r2.has_fwht64 and not r2.skip_fwht) else 32
-        g2 = (m, _ceil_div(n, s2_cols), b) if r2.monoid_kind == "sum" else (_ceil_div(n, 32), m, b)
-        s2_ov: dict[str, _BufBinding] = {"PARTIAL": pb}
+        if r1.monoid_kind == "online_softmax":
+            d_v = max(1, int(dict(prog.metadata).get("D_v", n)))
+            po = ctx.scratch_binding(op, "splitkv_partial", b * splits * m * d_v * 4)
+            plse = ctx.scratch_binding(op, "splitkv_lse", b * splits * m * 4)
+            g1, g2 = (m, splits, b), (m, b, 1)
+            s1_ov: dict[str, _BufBinding] = {"PARTIAL_O": po, "PARTIAL_LSE": plse}
+            s2_ov: dict[str, _BufBinding] = {"PARTIAL_O": po, "PARTIAL_LSE": plse}
+        elif r1.monoid_kind == "online_lse":
+            plse = ctx.scratch_binding(op, "splitkv_lse", b * splits * m * 4)
+            g1, g2 = (m, splits, b), (m, b, 1)
+            s1_ov = {"PARTIAL_LSE": plse}
+            s2_ov = {"PARTIAL_LSE": plse}
+        else:
+            pb = ctx.scratch_binding(op, "splitk_partial", b * splits * m * n * 4)
+            g1 = (m, n, b * splits) if r1.weight_codec_bpe is not None else (m, _ceil_div(n, 32), b * splits)
+            s2_cols = 64 if (r2.has_fwht64 and not r2.skip_fwht) else 32
+            g2 = (m, _ceil_div(n, s2_cols), b)
+            s1_ov = {"PARTIAL": pb}
+            s2_ov = {"PARTIAL": pb}
         if any(anm == "pub_ring" for _, _, anm in r2.arg_schema):
             out_b = ctx.edge_binding(op.out_edges[0])
             s2_ov.update({"pub_ring": out_b, "pub_done": out_b, "pub_cfg": out_b})
         return [
-            _MetalKernelDispatch(f"{op.op_id}__stage1", art.isa, pipes[r1.kernel_name], g1, (max(32, int(r1.max_wg_size)), 1, 1), ctx.bind_from_arg_schema(op, r1.arg_schema, named_overrides={"PARTIAL": pb})),
+            _MetalKernelDispatch(f"{op.op_id}__stage1", art.isa, pipes[r1.kernel_name], g1, (max(32, int(r1.max_wg_size)), 1, 1), ctx.bind_from_arg_schema(op, r1.arg_schema, named_overrides=s1_ov)),
             _MetalKernelDispatch(f"{op.op_id}__stage2", art.isa, pipes[r2.kernel_name], g2, (max(32, int(r2.max_wg_size)), 1, 1), ctx.bind_from_arg_schema(op, r2.arg_schema, named_overrides=s2_ov), arg_schema=tuple(r2.arg_schema)),
         ]
 
@@ -1128,23 +1146,33 @@ def _build_tile_air(op: SolvedTileOp, art: LoweredDispatchArtifact, prog: TileMo
     wg = max(1, int(rep.max_wg_size))
     if rep.uses_simdgroup_matrix:
         tm, tn = max(8, int(rep.tile_m)), max(8, int(rep.tile_n))
-        grid = (_ceil_div(n, tn), _ceil_div(m, tm), b) if rep.monoid_kind == "sum" else (_ceil_div(m, tm), b, 1)
+        grid = (_ceil_div(m, tm), _ceil_div(n, tn), b) if rep.monoid_kind == "sum" else (_ceil_div(m, tm), b, 1)
     elif prog.kind == "rms_norm":
-        grid = (b * m, 1, 1)
+        grid = (m, b, 1)
+    elif prog.kind == "rope":
+        grid = (_ceil_div(max(1, n // 2), wg), b * m, 1)
     elif prog.kind == "repr_convert" and wg == 128:
         grid = (_ceil_div(_ceil_div(n, 64), 4), b * m, 1)
     elif prog.kind == "pointwise" and any(ak == "gid_u1" for ak, _, _ in rep.arg_schema):
         grid = (_ceil_div(b * m * n, wg), 1, 1)
-    elif prog.kind in ("pointwise", "vector", "rope", "repr_convert", "recurrent_carry"):
+    elif prog.kind in ("pointwise", "vector", "repr_convert", "recurrent_carry"):
         grid = (_ceil_div(n, 64), b * m, 1)
-    elif rep.monoid_kind in ("affine_scan", "matrix_scan"):
+    elif rep.indirect_mode == "grouped_moe":
+        grid = (n, max(1, int(prog.indirect_domain.group_count)) if prog.indirect_domain is not None else 1, 1)
+    elif rep.monoid_kind == "affine_scan":
         grid = (_ceil_div(n, 32), b, 1)
+    elif rep.monoid_kind == "matrix_scan":
+        grid = (n, b, 1)
     elif rep.monoid_kind in ("online_lse", "welford"):
-        grid = (b * m, 1, 1)
+        grid = (m, b, 1)
     elif rep.monoid_kind == "online_softmax":
-        grid = (m, 1, b)
+        grid = (m, b, 1)
     elif rep.monoid_kind == "sum":
-        grid = (n, _ceil_div(m, rep.tile_m) if rep.tile_m > 1 else m, b)
+        if rep.weight_codec_bpe is not None:
+            grid = (m, n, b)
+        else:
+            cols_per_tg = 64 if (rep.has_fwht64 and not rep.skip_fwht) else 32
+            grid = (m, _ceil_div(n, cols_per_tg), b)
     else:
         raise ValueError(f"Unsupported {art.isa.value} kind={prog.kind!r}, monoid={rep.monoid_kind!r}")
     pub_ov: dict[str, _BufBinding] | None = None
@@ -1426,7 +1454,7 @@ class CompiledMetalSolvedGraph:
                 from .metal_direct_ring import Mesh0AotSession
 
                 raw_sig = "|".join(f"{i}:{nd.kind}:{nd.inputs}:{nd.outputs}" for i, nd in enumerate(graph_or_solved.nodes))
-                gpu_cores = max(8, int(getattr(eff_node, "gpu_cores", 32) or 32))
+                gpu_cores = max(8, int(eff_node.total_cus))
                 self._direct_ring = Mesh0AotSession(
                     self.device, rank=eff_rank, world_size=eff_ws,
                     comm_id=self._comm_id, graph_sig=raw_sig, gpu_cores=gpu_cores,
@@ -1696,7 +1724,7 @@ class CompiledMetalSolvedGraph:
             from .metal_direct_ring import Mesh0DirectRingSession
 
             sig = "|".join(f"{op.op_id}:{op.op_kind}:{op.in_edges}:{op.out_edges}" for op in self.solved_tile_graph.ops)
-            gpu_cores = max(8, int(getattr(self.node_arch, "gpu_cores", 32) or 32))
+            gpu_cores = max(8, int(self.node_arch.total_cus))
             n_crossings = sum(1 for op in self.solved_tile_graph.ops if op.op_kind in _TRANSFER_OP_KINDS)
             self._direct_ring = Mesh0DirectRingSession(
                 self.device, rank=self.rank, world_size=self.world_size,
@@ -1741,7 +1769,7 @@ class CompiledMetalSolvedGraph:
 
         if len(cexec.stages) > 1:
             row_bytes = max(elem_b, int(cexec.row_bytes))
-            out_dispatches: list[_MetalKernelDispatch] = []
+            out_dispatches = []
             for st in cexec.stages:
                 st_id = f"{op.op_id}__s{st.stage_idx}_{st.role}"
                 sh_bytes = max(elem_b, int(st.shard_bytes))
@@ -1825,7 +1853,7 @@ class CompiledMetalSolvedGraph:
         if fused_prod_id is not None and fused_prod_id in op_dispatch_pos:
             p_idx, p_op = op_dispatch_pos[fused_prod_id]
             p_disp = dispatches[p_idx]
-            if p_disp.isa in (LoweringISA.APPLE_AIR_NAX_FULLK, LoweringISA.APPLE_AIR_NAX_KS4, LoweringISA.APPLE_AIR_SPLIT_REDUCE, LoweringISA.APPLE_AIR_SG8X8) or (p_disp.isa is LoweringISA.APPLE_AIR_NAX_CODEC and p_disp.threadgroup[0] == 128):
+            if p_disp.isa in (LoweringISA.APPLE_AIR_NAX_FULLK, LoweringISA.APPLE_AIR_NAX_KS4, LoweringISA.APPLE_AIR_SPLIT_REDUCE, LoweringISA.APPLE_AIR_SG8X8, LoweringISA.APPLE_AIR_SIMT) or (p_disp.isa is LoweringISA.APPLE_AIR_NAX_CODEC and p_disp.threadgroup[0] == 128):
                 row_grid, col_grid = int(p_disp.grid[0]), int(p_disp.grid[1])
             else:
                 row_grid, col_grid = int(p_disp.grid[1]), int(p_disp.grid[0])
@@ -1917,7 +1945,7 @@ class CompiledMetalSolvedGraph:
             session, crossing, in_buf=in_b.buf, in_off=in_b.offset,
             out_buf=out_b.buf, out_off=out_b.offset, local_cached=local_cached, chain_pub=chain_pub,
         )
-        out_dispatches: list[_MetalKernelDispatch] = []
+        out_dispatches = []
         if crossing.has_tx and fused_prod_id is None:
             out_dispatches.append(
                 _MetalKernelDispatch(

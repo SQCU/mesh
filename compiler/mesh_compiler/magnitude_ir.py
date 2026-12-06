@@ -402,6 +402,7 @@ def coded_ir_to_mesh_ir_graph(coded_ir: CodedIR) -> MeshIRGraph:
                 domains.setdefault(nm, DataDomain.RESIDUAL_ACT)
 
     ir_values: dict[str, IRValue] = {}
+    unfolded_diag_edges: dict[str, bool] = {}
     for vid, shp in shapes.items():
         mv, rep = alg.values.get(vid), cir.representations.get(vid)
         dom = domains.get(vid, DataDomain.RESIDUAL_ACT)
@@ -411,7 +412,9 @@ def coded_ir_to_mesh_ir_graph(coded_ir: CodedIR) -> MeshIRGraph:
         if is_zero:
             desc, basis_obj, in_had, mg_dt, nbytes, c_expr = CodecDescriptor(AtomId.ZERO, ScaleFmt.NONE), IDENTITY_BASIS, False, 0, 0, ATOM_ZERO
         elif rep is not None:
-            desc, basis_obj, in_had, mg_dt, _, _, _ = _decompose_codec_for_lowering(rep.codec, is_zero=False)
+            desc, basis_obj, in_had, mg_dt, _, _, unfolded_diag = _decompose_codec_for_lowering(rep.codec, is_zero=False)
+            if unfolded_diag:
+                unfolded_diag_edges[vid] = True
             nbytes, c_expr = int(math.ceil(numel * effective_bpe(rep.codec) / 8.0)), rep.codec
         else:
             desc, basis_obj, in_had, mg_dt, nbytes, c_expr = CodecDescriptor(AtomId.BF16, ScaleFmt.NONE), IDENTITY_BASIS, False, 0, numel * 2, None
@@ -431,6 +434,8 @@ def coded_ir_to_mesh_ir_graph(coded_ir: CodedIR) -> MeshIRGraph:
         MonoidKind.MIN: (MG_OP_VOCAB_ARGMAX, "c0_min", MonoidAlgebraClass.C0_MIN),
         MonoidKind.SUM: (MG_OP_ELEMENTWISE, "c0_add", MonoidAlgebraClass.C0_ADD),
     }
+    tile_plans = cir.tile_plans
+    crossing_plans = cir.crossing_plans
     ir_nodes: list[IRNode] = []
     for nd in alg.nodes:
         if isinstance(nd, AlgContractNode):
@@ -444,6 +449,10 @@ def coded_ir_to_mesh_ir_graph(coded_ir: CodedIR) -> MeshIRGraph:
             }
             if (wc := ATOM_ZERO if w_zero else (rep_w.codec if rep_w is not None else None)) is not None:
                 attrs["weight_codec"] = wc
+            if (tp := tile_plans.get(nd.node_id)) is not None:
+                attrs["tile_plan"] = tp
+            if any(unfolded_diag_edges.get(e, False) for e in (nd.lhs, nd.rhs, nd.out)):
+                attrs["unfolded_diag"] = True
             for k_a, rep_v in (("coded_in_rep", rep_x), ("coded_weight_rep", rep_w), ("coded_out_rep", rep_o)):
                 if rep_v is not None:
                     attrs[k_a] = rep_v
@@ -457,6 +466,21 @@ def coded_ir_to_mesh_ir_graph(coded_ir: CodedIR) -> MeshIRGraph:
                 m_attrs["matrix_scan"] = True
             if bg_mk is not None:
                 m_attrs["monoid_kind"] = bg_mk
+            if (tp := tile_plans.get(nd.node_id)) is not None:
+                m_attrs["tile_plan"] = tp
+            if any(unfolded_diag_edges.get(e, False) for e in (*nd.inputs, nd.out)):
+                m_attrs["unfolded_diag"] = True
+            kv_expr: CodecExpr | None = None
+            for inp in nd.inputs:
+                rep_i = cir.representations.get(inp)
+                cand_c = rep_i.codec if rep_i is not None else (ir_values[inp].codec_expr if inp in ir_values else None)
+                if isinstance(cand_c, KVCacheCodec) or (
+                    cand_c is not None and domains.get(inp) in (DataDomain.KV_HOT, DataDomain.KV_COLD)
+                ):
+                    kv_expr = cand_c
+                    break
+            if kv_expr is not None:
+                m_attrs["kv_codec"] = kv_expr
             if (rep_o := cir.representations.get(nd.out)) is not None:
                 m_attrs["coded_out_rep"] = rep_o
             ir_nodes.append(IRNode(mg_op, 0, list(nd.inputs), [nd.out], attrs=m_attrs))
@@ -469,17 +493,30 @@ def coded_ir_to_mesh_ir_graph(coded_ir: CodedIR) -> MeshIRGraph:
             }
             if (rep_c := cir.representations.get(nd.node_id)) is not None:
                 c_attrs["wire_codec_expr"] = rep_c.codec
+                _, _, _, _, _, _, c_unfolded = _decompose_codec_for_lowering(rep_c.codec, is_zero=rep_c.is_measure_zero)
+                if c_unfolded:
+                    unfolded_diag_edges[nd.node_id] = True
+            if (cp := crossing_plans.get(nd.node_id)) is not None:
+                c_attrs["crossing_plan"] = cp
+            if any(unfolded_diag_edges.get(e, False) for e in (nd.node_id, nd.src, nd.dst)):
+                c_attrs["unfolded_diag"] = True
             ir_nodes.append(IRNode(MG_OP_ALLREDUCE, 0, [nd.src], [nd.dst], attrs=c_attrs))
 
     out_ledger = cir.solver_ledger
     out_ledger.assert_preserves(cir.solver_ledger, pass_name="coded_ir_to_mesh_ir_graph")
+    meta_out: dict[str, Any] = {
+        "extensive_digest": digest, "coded_ir_name": alg.name, "coded_ir_target": cir.target_name,
+        "coded_ir_total_kl": cir.total_kl, "coded_ir_predicted_makespan_us": cir.predicted_makespan_us,
+        "coded_edge_reps": dict(cir.representations),
+        "tile_plans": dict(tile_plans),
+        "crossing_plans": dict(crossing_plans),
+        "unfolded_diag_edges": dict(unfolded_diag_edges),
+    }
+    if cir.dma_caps is not None:
+        meta_out["dma_caps"] = cir.dma_caps
     return MeshIRGraph(
         nodes=ir_nodes, values=ir_values,
-        metadata={
-            "extensive_digest": digest, "coded_ir_name": alg.name, "coded_ir_target": cir.target_name,
-            "coded_ir_total_kl": cir.total_kl, "coded_ir_predicted_makespan_us": cir.predicted_makespan_us,
-            "coded_edge_reps": dict(cir.representations),
-        },
+        metadata=meta_out,
         solver_ledger=out_ledger,
     )
 

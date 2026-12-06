@@ -36,7 +36,6 @@ from .codec_algebra import (
     make_fractional_rope_kv_codec,
     make_lm_head_block_split_codec,
     resolve_target_node,
-    synthesize_codec_frontier,
 )
 from .compiled_plan import CompiledOpPlan, EntrypointKind, ScopedWorkspacePlan, WorkspaceSlotSpec
 from .placement_ir import DeviceMesh, OpAlgebraicKind, PlacementSpec, ReductionState, TensorType, TypedIRNode, TypedLayerGraph, type_check_graph
@@ -126,6 +125,37 @@ class LiftedModelGraph:
             "regimes": [{"name": rm.regime_name, "step_ms": round(rm.step_ms, 3), "tok_s_stream": round(rm.tok_s_stream, 1), "tok_s_gpu": round(rm.tok_s_gpu, 1), "collectives_per_step": rm.collectives_per_step, "max_kv_tokens_per_replica": rm.vram.max_kv_tokens_per_replica, "fits": rm.vram.fits} for rm in self.cluster_plan.regime_metrics],
             "total_workspace_bytes": self.total_workspace_bytes,
         }
+        if self.codec_plan is not None:
+            cp = self.codec_plan
+            payload["network_codec_plan"] = {
+                "node_sku": str(cp.node_sku),
+                "avg_bpe": round(float(cp.avg_bpe), 4),
+                "total_weight_bytes": float(cp.total_weight_bytes),
+                "total_weighted_kl": round(float(cp.total_weighted_kl), 6),
+                "total_time_us": round(float(cp.total_time_us), 4),
+                "all_lyapunov_stable": bool(cp.all_lyapunov_stable),
+                "feasible": bool(cp.feasible),
+                "violations": list(cp.violations),
+                "domain_bytes": {str(k): float(v) for k, v in cp.domain_bytes},
+                "domain_time_us": {str(k): round(float(v), 4) for k, v in cp.domain_time_us},
+                "assignments": [
+                    {
+                        "name": str(a.name),
+                        "layer_idx": int(a.layer_idx),
+                        "depth_idx": int(a.depth_idx),
+                        "codec": a.expr.label(),
+                        "carry_codec": a.carry_codec.label() if a.carry_codec is not None else None,
+                        "bpe": round(float(a.bpe), 4),
+                        "total_bytes": float(a.total_bytes),
+                        "snr_db": round(float(a.snr_db), 3),
+                        "weighted_kl": round(float(a.weighted_kl), 6),
+                        "time_us": round(float(a.time_us), 4),
+                        "domain": a.domain.value if hasattr(a.domain, "value") else str(a.domain),
+                        "realized_rounding": str(a.realized_rounding),
+                    }
+                    for a in cp.assignments
+                ],
+            }
         payload["bundle_digest"] = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:16]
         return payload
 
@@ -406,6 +436,7 @@ def compile_whole_model_to_solved_tile_graph(
     state_pairs: Sequence[tuple[str, str]] = (), persistent_ports: Sequence[PersistentStatePort] = (),
     pinned_edge_states: Mapping[str, EdgeReprState] | None = None, fuse_gated_ffn: bool = False,
     program_id: str = "whole_model", kv_cache_bytes: int = 0, page_bytes: int = 4096,
+    synthesize_missing_codecs: bool = False,
 ) -> WholeModelSolvedBundle:
     """Unified Entry-A / Entry-B driver -> ``SolvedTileGraph`` + packed weights + node page table."""
     from .codec_optimizer import pack_weights_for_solved_graph
@@ -459,38 +490,65 @@ def compile_whole_model_to_solved_tile_graph(
         solve_in, eff_t = ir_g, "m5_ultra" if target is None else target
 
     arch = resolve_target_node(eff_t)
+    is_coded_ir = isinstance(model_or_ir, CodedIR)
     eff_codec_exprs: Mapping[str, CodecExpr] | None = codec_exprs
-    if pack_weights and eff_codec_exprs is None and eff_sd is not None:
-        import torch
-        from .codec_optimizer import measure_tensor_moments
+    if eff_codec_exprs is None:
+        upstream_ce: dict[str, CodecExpr] = {}
+        if is_coded_ir:
+            for vid, val in ir_g.values.items():
+                if val.domain == DataDomain.WEIGHT and isinstance(val.codec_expr, CodecExpr):
+                    upstream_ce[vid] = val.codec_expr
+        else:
+            for vid, val in ir_g.values.items():
+                if val.domain == DataDomain.WEIGHT and isinstance(val.codec_expr, CodecExpr):
+                    upstream_ce[vid] = val.codec_expr
+            for nd in ir_g.nodes:
+                if isinstance(nd.attrs, Mapping):
+                    wc_attr = nd.attrs.get("weight_codec", nd.attrs.get("codec_expr"))
+                    if isinstance(wc_attr, CodecExpr):
+                        for inp in nd.inputs[1:]:
+                            if inp is not None and inp not in upstream_ce:
+                                iv = ir_g.values.get(inp)
+                                if iv is not None and iv.domain == DataDomain.WEIGHT:
+                                    upstream_ce[inp] = wc_attr
+        if upstream_ce:
+            eff_codec_exprs = upstream_ce
+        elif synthesize_missing_codecs and pack_weights and eff_sd is not None:
+            import torch
+            from .codec_optimizer import LayerCodecSpec, measure_tensor_moments, optimize_network_codecs
 
-        synth: dict[str, CodecExpr] = {}
-        rev_wk: dict[str, list[str]] = {}
-        for edge_nm, sd_target in wk_map.items():
-            rev_wk.setdefault(str(sd_target), []).append(str(edge_nm))
-        for sd_k, w in eff_sd.items():
-            if isinstance(w, torch.Tensor) and w.ndim == 2:
-                n_out, k_in = int(w.shape[0]), int(w.shape[1])
-                if k_in >= 64 and (k_in % 64) == 0:
-                    fr = synthesize_codec_frontier(
-                        eff_t, tensor_moments=measure_tensor_moments(w), max_bulk_bpe=4.5,
-                        allow_high_prec_fallback=False, m=8, n=n_out, k=k_in,
-                    )
-                    if fr:
-                        kl_ok = [pt for pt in fr if pt.kl <= 0.02] or fr
-                        chosen = min(kl_ok, key=lambda pt: (pt.time_us, pt.kl, pt.bpe)).expr
-                        synth[str(sd_k)] = chosen
-                        for edge_nm in rev_wk.get(str(sd_k), ()):
-                            synth[edge_nm] = chosen
-        if synth:
-            eff_codec_exprs = synth
-    elif eff_codec_exprs is not None and wk_map:
+            rev_wk: dict[str, list[str]] = {}
+            for edge_nm, sd_target in wk_map.items():
+                rev_wk.setdefault(str(sd_target), []).append(str(edge_nm))
+            layer_specs: list[LayerCodecSpec] = []
+            for li, (sd_k, w) in enumerate(eff_sd.items()):
+                if isinstance(w, torch.Tensor) and w.ndim == 2:
+                    n_out, k_in = int(w.shape[0]), int(w.shape[1])
+                    if k_in >= 64 and (k_in % 64) == 0:
+                        layer_specs.append(
+                            LayerCodecSpec(
+                                str(sd_k), li, 8, n_out, k_in, 1.0,
+                                domain=DataDomain.WEIGHT,
+                                tensor_moments=measure_tensor_moments(w),
+                            )
+                        )
+            if layer_specs:
+                net_plan = optimize_network_codecs(layer_specs, target=arch, max_avg_bpe=4.5, temperature=0.7)
+                synth: dict[str, CodecExpr] = {}
+                for asgn in net_plan.assignments:
+                    synth[asgn.name] = asgn.expr
+                    for edge_nm in rev_wk.get(asgn.name, ()):
+                        synth[edge_nm] = asgn.expr
+                if synth:
+                    eff_codec_exprs = synth
+    elif wk_map:
         mapped_ce: dict[str, CodecExpr] = dict(eff_codec_exprs)
         for edge_nm, sd_target in wk_map.items():
             if edge_nm not in mapped_ce and sd_target in mapped_ce:
                 mapped_ce[edge_nm] = mapped_ce[sd_target]
         eff_codec_exprs = mapped_ce
-    solved = compile_to_solved_tile_graph(solve_in, arch, candidate_states=candidate_states, input_names=input_names, output_names=output_names if output_names is not None else (inf_o or None), memory_budget_bytes=memory_budget_bytes, enforce_weight_basis=enforce_weight_basis, run_egraph=run_egraph, state_pairs=state_pairs, persistent_ports=persistent_ports, pinned_edge_states=pinned_edge_states, weight_codecs=eff_codec_exprs)
+    solve_wc = codec_exprs if is_coded_ir else eff_codec_exprs
+    solved = compile_to_solved_tile_graph(solve_in, arch, candidate_states=candidate_states, input_names=input_names, output_names=output_names if output_names is not None else (inf_o or None), memory_budget_bytes=memory_budget_bytes, enforce_weight_basis=enforce_weight_basis, run_egraph=run_egraph, state_pairs=state_pairs, persistent_ports=persistent_ports, pinned_edge_states=pinned_edge_states, weight_codecs=solve_wc)
     pw = pack_weights_for_solved_graph(solved, eff_sd, absorb_fwht64=absorb_fwht64, weight_key_map=wk_map or None, codec_exprs=eff_codec_exprs) if (pack_weights and eff_sd is not None and solved.weight_edges) else None
     pt = pack_node_page_table((solved.to_page_table_entry(program_id, phase_start=0),), memory_budget_bytes=memory_budget_bytes, weight_bytes=pw.aligned_packed_bytes if pw else sum(int(solved.edges[w].nbytes) for w in solved.weight_edges if w in solved.edges), kv_cache_bytes=kv_cache_bytes, align=EDGE_BUFFER_ALIGN_BYTES, page_bytes=page_bytes) if (solved.buffer_lifetimes or solved.persistent_state_ports) else None
     return WholeModelSolvedBundle(ep_k, arch.sku_id, ir_g, solved, pw, pt, src_plan, tuple(sorted(wk_map.items())))

@@ -37,7 +37,7 @@ from .air_emitter import (
     _f32_llvm_hex,
     compile_air_metallib,
 )
-from .air_target import AirCapability, resolve_air_capability
+from .air_target import AirCapability, air_capability_for_node, resolve_air_capability
 from .algebra import ALG_C0_COMM, ALG_C1_LIFTED, ALG_C2_INTERVAL
 from .basis_gauge_types import type_check_program
 from .codec_algebra import CodecExpr
@@ -48,7 +48,7 @@ from .codec_micro_ir import (
     lower_codec_expr,
 )
 from .contract_ir import EpilogueSpec, TensorAtom
-from .hardware_model import NODE_REGISTRY, HwOperand, NodeArch
+from .hardware_model import HwOperand, NodeArch
 from .tile_monoid_ir import (
     AffineGuard,
     AppleAirTileBackend,
@@ -58,6 +58,7 @@ from .tile_monoid_ir import (
     MonoidFoldNode,
     MonoidSpec,
     OrthoTransformKind,
+    ParetoTilePlan,
     SplitReductionPlan,
     TileMonoidProgram,
     TileOpExpr,
@@ -1621,11 +1622,38 @@ def _emit_gated_act_f32(em: _AirFuncEmitter, gate_val: str, up_val: str, act_kin
 # ---------------------------------------------------------------------------
 
 
+def _lut_preload_budget(tile_plan: ParetoTilePlan | None) -> int:
+    if tile_plan is not None and int(tile_plan.lut_sram_bytes) > 0:
+        return int(tile_plan.lut_sram_bytes)
+    return _AIR_TG_LUT_BUDGET_BYTES
+
+
+def _reject_unused_codecs(
+    branch: str,
+    *,
+    weight_codec: Any = None,
+    kv_codec: Any = None,
+) -> None:
+    if weight_codec is not None:
+        raise ValueError(f"AIR lowering branch {branch!r} does not support weight_codec; refusing to silently drop it")
+    if kv_codec is not None:
+        raise ValueError(f"AIR lowering branch {branch!r} does not support kv_codec; refusing to silently drop it")
+
+
+def _resolve_air_cap_for_lowering(cap: AirCapability | None, node: NodeArch | None) -> AirCapability:
+    resolved = cap if cap is not None else (air_capability_for_node(node) if node is not None else resolve_air_capability())
+    if resolved is None:
+        raise RuntimeError("No profiled Apple Silicon AirCapability available (pass cap= or node=)")
+    return resolved
+
+
 def _lower_c0_contract_codec_kernel(
     prog: TileMonoidProgram,
     kernel_name: str,
     plan: _FusedEpiloguePlan,
     weight_micro: CodecMicroProgram,
+    *,
+    tile_plan: ParetoTilePlan | None = None,
 ) -> tuple[AirKernelSpec, str]:
     """Lower ``ALG_C0_COMM`` ``ContractNode`` with spliced ``CodecMicroIR`` weight decode."""
     contracts, maps = _find_nodes(prog.fold)
@@ -1654,7 +1682,7 @@ def _lower_c0_contract_codec_kernel(
     w_row_blk_base = em.linear_offset_i64([("%b_idx", N * n_blocks), ("%n_idx", n_blocks)], "wbb")
     lane2 = em.i32_shl("%lane", 1, "lane2")
     lane2_1 = em.i32_or(lane2, 1, "lane2_1")
-    tg_lut_ptrs = _preload_codec_lut_to_tg(em, weight_micro, "W_", pfx="wlut")
+    tg_lut_ptrs = _preload_codec_lut_to_tg(em, weight_micro, "W_", max_bytes=_lut_preload_budget(tile_plan), pfx="wlut")
 
     val = _emit_codec_dot_loop(
         em, "%A", a_base, sa_k, a_atom, weight_micro, "W_", w_row_blk_base, n_blocks, lane2, lane2_1, "wcd",
@@ -1841,10 +1869,11 @@ def _lower_c0_contract_kernel(
     plan: _FusedEpiloguePlan,
     *,
     weight_micro: CodecMicroProgram | None = None,
+    tile_plan: ParetoTilePlan | None = None,
 ) -> tuple[AirKernelSpec, str]:
     """Lower ``ALG_C0_COMM`` ``ContractNode`` + composable ``TileOpExpr`` epilogue & FWHT64."""
     if weight_micro is not None:
-        return _lower_c0_contract_codec_kernel(prog, kernel_name, plan, weight_micro)
+        return _lower_c0_contract_codec_kernel(prog, kernel_name, plan, weight_micro, tile_plan=tile_plan)
     contracts, maps = _find_nodes(prog.fold)
     if not contracts:
         raise ValueError(f"C0 program {prog.name!r} has no ContractNode in fold.body")
@@ -2041,6 +2070,7 @@ def _lower_c1_online_softmax_codec_kernel(
     kv_micro: CodecMicroProgram,
     *,
     is_split_stage1: bool = False,
+    tile_plan: ParetoTilePlan | None = None,
 ) -> tuple[AirKernelSpec, str]:
     """Lower ``ALG_C1_LIFTED`` ``online_softmax`` (or Split-KV Stage 1) with spliced ``CodecMicroIR`` K/V decode."""
     contracts, maps = _find_nodes(prog.fold)
@@ -2104,8 +2134,9 @@ def _lower_c1_online_softmax_codec_kernel(
     lane2 = em.i32_shl("%lane", 1, "lane2")
     lane2_1 = em.i32_or(lane2, 1, "lane2_1")
     o_slots_a, o_slots_b = em.alloc_f32_slots(dv_blocks, "oa_reg"), em.alloc_f32_slots(dv_blocks, "ob_reg")
-    k_tg_lut = _preload_codec_lut_to_tg(em, kv_micro, "K_", pfx="klut")
-    v_tg_lut = _preload_codec_lut_to_tg(em, kv_micro, "V_", pfx="vlut")
+    lut_budget = _lut_preload_budget(tile_plan)
+    k_tg_lut = _preload_codec_lut_to_tg(em, kv_micro, "K_", max_bytes=lut_budget, pfx="klut")
+    v_tg_lut = _preload_codec_lut_to_tg(em, kv_micro, "V_", max_bytes=lut_budget, pfx="vlut")
 
     def _kv_step(k_phi: str, carried: tuple[str, ...]) -> tuple[str, str]:
         m_cur, l_cur = carried
@@ -2144,6 +2175,8 @@ def _lower_c1_online_softmax_dual_view_kernel(
     prog: TileMonoidProgram,
     kernel_name: str,
     plan: _FusedEpiloguePlan,
+    *,
+    tile_plan: ParetoTilePlan | None = None,
 ) -> tuple[AirKernelSpec, str]:
     """Lower Gemma-4 ``DualViewPayloadMorphism`` FlashAttention over ONE shared pool ``U``."""
     dv = prog.dual_view_kv
@@ -2182,6 +2215,11 @@ def _lower_c1_online_softmax_dual_view_kernel(
             if lm.swizzle_bits > 0 and lm.swizzle_base >= 2 and lm.swizzle_shift >= (lm.swizzle_base + lm.swizzle_bits) and ((D * 4) % span) == 0:
                 sram_u_layout = replace(lm, elem_bytes=4)
                 break
+    if sram_u_layout is None and tile_plan is not None and int(tile_plan.swizzle_bits) > 0:
+        sb, base, shift = int(tile_plan.swizzle_bits), int(tile_plan.swizzle_base), int(tile_plan.swizzle_shift)
+        span = 1 << (base + sb)
+        if base >= 2 and shift >= (base + sb) and ((D * 4) % span) == 0:
+            sram_u_layout = LayoutMorphism((D,), (1,), 4, swizzle_bits=sb, swizzle_base=base, swizzle_shift=shift)
 
     em = _AirFuncEmitter(kernel_name)
     tg_u_sym = em.add_tg_array("dv_u", D, "float") if sram_u_layout is not None else None
@@ -2411,12 +2449,15 @@ def _lower_c1_online_softmax_kernel(
     plan: _FusedEpiloguePlan,
     *,
     kv_micro: CodecMicroProgram | None = None,
+    tile_plan: ParetoTilePlan | None = None,
 ) -> tuple[AirKernelSpec, str]:
     """Lower ``ALG_C1_LIFTED`` ``online_softmax`` (streaming Q@K^T -> guard/softcap -> rescale -> P@V)."""
+    if kv_micro is not None and prog.dual_view_kv is not None:
+        raise ValueError(f"online_softmax program {prog.name!r} cannot combine kv_codec with dual_view_kv in AIR SIMT lowering")
     if kv_micro is not None:
-        return _lower_c1_online_softmax_codec_kernel(prog, kernel_name, plan, kv_micro)
+        return _lower_c1_online_softmax_codec_kernel(prog, kernel_name, plan, kv_micro, tile_plan=tile_plan)
     if prog.dual_view_kv is not None:
-        return _lower_c1_online_softmax_dual_view_kernel(prog, kernel_name, plan)
+        return _lower_c1_online_softmax_dual_view_kernel(prog, kernel_name, plan, tile_plan=tile_plan)
     return _emit_c1_online_softmax_streaming(prog, kernel_name, plan, is_split_stage1=False)
 
 
@@ -2762,16 +2803,6 @@ def _emit_sg8x8_tg_tile_copy(
         em.emit_if(em.i32_cmp("ult", idx_v, total_el, f"{pfx}_ie_{ci}") if need_idx_guard else "true", _do_el, pfx=f"{pfx}_el{ci}")
 
 
-def _resolve_node_arch_from_cap(cap: AirCapability | None) -> NodeArch:
-    """Resolve physical ``NodeArch`` descriptor from ``AirCapability`` via ``NODE_REGISTRY``."""
-    if cap is not None:
-        raw = cap.apple_silicon_capability.strip().lower().replace("-", "_")
-        for key in (raw, raw.removeprefix("apple_")):
-            if key in NODE_REGISTRY:
-                return NODE_REGISTRY[key]
-    return AppleAirTileBackend().node
-
-
 def _sg8x8_subgroup_grid(
     bm: int,
     bn: int,
@@ -2795,365 +2826,12 @@ def _sg8x8_subgroup_grid(
     return (best[1], best[2]) if best is not None else None
 
 
-def _sg8x8_hw_rates(arch: NodeArch) -> tuple[int, float, float, float, float, float, float, float, int, int]:
-    """Extract per-CU and chip-wide ``sg8x8`` roofline rates strictly from ``NodeArch``."""
-    cu = arch.primary_cu
-    n_cores = max(1, sum(d.cus_per_die for d in arch.dies))
-    clock_ghz = max(0.1, float(arch.primary_die.clock_ghz))
-    mma_spec = cu.mma_for(HwOperand.BF16) or cu.mma_for(HwOperand.F16) or cu.mma_units[0]
-    if mma_spec.tile_m <= 8 and mma_spec.tile_n <= 8:
-        sg8x8_ops_cyc = float(mma_spec.ops_per_cycle)
-    else:
-        sg8x8_ops_cyc = min(float(mma_spec.ops_per_cycle), float(cu.alu_f32_ops_per_cycle) * 0.88)
-    cu_mma_ops_per_us = sg8x8_ops_cyc * clock_ghz * 1e3
-    cu_alu_ops_per_us = float(cu.alu_f32_ops_per_cycle) * clock_ghz * 1e3
-    sram_bytes_per_us = float(cu.sram_bw_bytes_per_cycle) * clock_ghz * 1e3
-    dram_bw_gbs = max(1e-6, float(arch.total_dram_bw_gbs) * float(arch.mem_bw_efficiency))
-    l2_bw_gbs = max(dram_bw_gbs, float(sum(d.l2_bw_gbs for d in arch.dies)))
-    l2_bytes = float(max(1, arch.total_l2_bytes))
-    barrier_us = 64.0 / (clock_ghz * 1e3)
-    reg_file_words = cu.reg_file_bytes // max(1, int(cu.reg_word_bytes))
-    reg_gran = max(1, int(cu.reg_alloc_granularity))
-    return (
-        n_cores,
-        cu_mma_ops_per_us,
-        cu_alu_ops_per_us,
-        sram_bytes_per_us,
-        dram_bw_gbs,
-        l2_bw_gbs,
-        l2_bytes,
-        barrier_us,
-        reg_file_words,
-        reg_gran,
-    )
-
-
-def _select_sg8x8_gemm_tile(
-    M: int,
-    N: int,
-    K: int,
-    *,
-    batch: int = 1,
-    node: NodeArch | None = None,
-    a_bytes: int = 2,
-    b_bytes: int = 2,
-    o_bytes: int = 2,
-) -> tuple[int, int, int, int]:
-    """Closed-form SRAM/register/wave-occupancy DP for ``simdgroup_matrix_8x8`` GEMM.
-
-    Evaluates hardware-legal ``(BM, BN, BK, n_sg)`` candidates strictly against ``NodeArch``
-    (``cus_per_die * len(dies)``, ``cu.usable_sram_bytes``, ``cu.reg_file_bytes``,
-    ``cu.mma_units``, wave occupancy ``ceil(grid / (n_cores * w_res))``, and tile-padded
-    MMA + DRAM/L2 + SRAM staging/barrier roofline).
-    """
-    m_v = max(1, int(M))
-    n_v = max(1, int(N))
-    k_v = max(1, int(K))
-    b_v = max(1, int(batch))
-    arch = node if node is not None else AppleAirTileBackend().node
-    cu = arch.primary_cu
-    (
-        n_cores,
-        cu_mma_ops_per_us,
-        cu_alu_ops_per_us,
-        sram_bytes_per_us,
-        dram_bw_gbs,
-        l2_bw_gbs,
-        l2_bytes,
-        barrier_us,
-        reg_file_words,
-        reg_gran,
-    ) = _sg8x8_hw_rates(arch)
-
-    a_tot = float(b_v * m_v * k_v * a_bytes)
-    b_tot = float(b_v * n_v * k_v * b_bytes)
-    o_tot = float(b_v * m_v * n_v * o_bytes)
-    l2_hit_a = min(0.95, l2_bytes / max(1.0, a_tot))
-    l2_hit_b = min(0.95, l2_bytes / max(1.0, b_tot))
-    eff_bw_a = l2_hit_a * l2_bw_gbs + (1.0 - l2_hit_a) * dram_bw_gbs
-    eff_bw_b = l2_hit_b * l2_bw_gbs + (1.0 - l2_hit_b) * dram_bw_gbs
-    cu_mem_a_per_us = (eff_bw_a * 1e3) / float(n_cores)
-    cu_mem_b_per_us = (eff_bw_b * 1e3) / float(n_cores)
-    cu_mem_o_per_us = (dram_bw_gbs * 1e3) / float(n_cores)
-
-    best: tuple[float, float, int, int, int, int, int, int, int] | None = None
-    for BM in (8, 16, 32, 64):
-        for BN in (8, 16, 32, 64):
-            for BK in (8, 16, 32):
-                LD = BK + 8
-                v_ld = BK // 4
-                n_k_steps = (k_v + BK - 1) // BK
-                k_eff = n_k_steps * BK
-                pred_k = (k_v % BK) != 0
-                for n_sg in (1, 2, 4):
-                    max_wg = n_sg * cu.warp_size
-                    if max_wg > cu.max_threads_per_tg or n_sg > cu.max_warps_per_cu:
-                        continue
-                    sg_grid = _sg8x8_subgroup_grid(BM, BN, n_sg)
-                    if sg_grid is None:
-                        continue
-                    sg_m, sg_n = sg_grid
-                    tm, tn = BM // sg_m, BN // sg_n
-                    mr, nr = tm // 8, tn // 8
-
-                    smA_elems = max(BM * LD, n_sg * 128)
-                    smB_elems = BN * LD
-                    sram_bytes = (smA_elems + smB_elems) * 2
-                    if sram_bytes > cu.usable_sram_bytes:
-                        continue
-
-                    regs_raw = 24 + 2 * (mr * nr) + (mr + nr)
-                    regs_per_thread = ((regs_raw + reg_gran - 1) // reg_gran) * reg_gran
-                    if regs_per_thread > cu.max_regs_per_thread:
-                        continue
-                    reg_res = reg_file_words // max(1, regs_per_thread * n_sg * cu.warp_size)
-                    sram_res = cu.usable_sram_bytes // max(1, sram_bytes)
-                    warp_res = cu.max_warps_per_cu // max(1, n_sg)
-                    w_res = min(cu.max_resident_tgs_per_cu, sram_res, warp_res, reg_res)
-                    if w_res < 1:
-                        continue
-
-                    grid_m = (m_v + BM - 1) // BM
-                    grid_n = (n_v + BN - 1) // BN
-                    grid = b_v * grid_m * grid_n
-                    cap_tgs = n_cores * w_res
-                    n_waves = math.ceil(grid / cap_tgs)
-                    full_waves = grid // cap_tgs
-                    rem_tgs = grid - full_waves * cap_tgs
-
-                    use_vec_a = (
-                        a_bytes == 2
-                        and (not pred_k)
-                        and v_ld >= 2
-                        and (LD % v_ld) == 0
-                        and ((BM * 4) % max_wg) == 0
-                    )
-                    use_vec_b = (
-                        b_bytes == 2
-                        and (not pred_k)
-                        and v_ld >= 2
-                        and (LD % v_ld) == 0
-                        and ((BN * 4) % max_wg) == 0
-                    )
-                    vec_eff_a = min(1.0, (2.0 * float(v_ld)) / 16.0) if use_vec_a else 0.25
-                    vec_eff_b = min(1.0, (2.0 * float(v_ld)) / 16.0) if use_vec_b else 0.25
-                    ops_a = (2.0 * float(BM * BK) / float(v_ld)) if use_vec_a else (4.0 * float(BM * BK))
-                    ops_b = (2.0 * float(BN * BK) / float(v_ld)) if use_vec_b else (4.0 * float(BN * BK))
-                    stage_ops_tg = float(n_k_steps) * (ops_a + ops_b)
-                    sram_bytes_tg = float(n_k_steps) * 2.0 * float(BK) * float(BM + BN + sg_n * BM + sg_m * BN)
-                    dram_time_tg_base = (
-                        (float(BM) * float(k_eff) * float(a_bytes)) / (cu_mem_a_per_us * (0.5 + 0.5 * vec_eff_a))
-                        + (float(BN) * float(k_eff) * float(b_bytes)) / (cu_mem_b_per_us * (0.5 + 0.5 * vec_eff_b))
-                        + (float(BM) * float(BN) * float(o_bytes)) / cu_mem_o_per_us
-                    )
-                    n_barriers = max(1, 2 * n_k_steps - 1)
-
-                    def _tg_us(occ_tgs: float) -> float:
-                        sched_eff = min(1.0, (max(1.0, occ_tgs) * float(n_sg)) / float(max(1, cu.warp_schedulers)))
-                        hide_eff = min(1.0, (max(1.0, occ_tgs) * float(n_sg)) / float(max(1, 2 * cu.warp_schedulers)))
-                        cu_eff = sched_eff * (0.55 + 0.45 * hide_eff)
-                        t_mma = (2.0 * float(BM) * float(BN) * float(k_eff)) / max(cu_mma_ops_per_us * cu_eff, 1e-6)
-                        t_sram = (
-                            sram_bytes_tg / max(sram_bytes_per_us * cu_eff, 1e-6)
-                            + stage_ops_tg / max(cu_alu_ops_per_us * cu_eff, 1e-6)
-                        )
-                        t_dram = dram_time_tg_base / max(cu_eff, 1e-6)
-                        t_sync = (float(n_barriers) * barrier_us) / max(1.0, occ_tgs)
-                        return max(t_mma, t_dram, t_sram) + t_sync
-
-                    cu_time_us = 0.0
-                    if full_waves > 0:
-                        cu_time_us += float(full_waves * w_res) * _tg_us(float(w_res))
-                    if rem_tgs > 0:
-                        tail_tgs_cu = (rem_tgs + n_cores - 1) // n_cores
-                        tail_occ = min(float(w_res), float(rem_tgs) / float(n_cores))
-                        cu_time_us += float(tail_tgs_cu) * _tg_us(max(1.0, tail_occ))
-
-                    eff_passes_b = 1.0 + max(0, grid_m - 1) * (1.0 - l2_hit_b)
-                    eff_passes_a = 1.0 + max(0, grid_n - 1) * (1.0 - l2_hit_a)
-                    load_bw_eff = 0.65 + 0.35 * min(vec_eff_a, vec_eff_b)
-                    t_global_dram = (a_tot * eff_passes_a + b_tot * eff_passes_b + o_tot) / (dram_bw_gbs * load_bw_eff * 1e3)
-                    t_global_l2 = (float(grid_n) * a_tot + float(grid_m) * b_tot + o_tot) / (l2_bw_gbs * load_bw_eff * 1e3)
-                    est_us = float(arch.launch_alpha_us) + max(cu_time_us, t_global_dram, t_global_l2)
-
-                    cand = (est_us, cu_time_us, n_waves, -BK, sram_bytes, BM, BN, BK, n_sg)
-                    if best is None or cand[0] < best[0] - 1e-9 or (
-                        abs(cand[0] - best[0]) <= 1e-9 and cand[1:] < best[1:]
-                    ):
-                        best = cand
-
-    if best is None:
-        raise ValueError(
-            f"No SRAM-feasible sg8x8 GEMM tile for node={arch.sku_id!r} "
-            f"(usable_sram={cu.usable_sram_bytes}, M={M}, N={N}, K={K})"
-        )
-    return best[5], best[6], best[7], best[8]
-
-
-def _select_sg8x8_attention_tile(
-    Q_len: int,
-    KV_len: int,
-    D_k: int,
-    D_v: int,
-    *,
-    batch: int = 1,
-    node: NodeArch | None = None,
-    q_bytes: int = 2,
-    k_bytes: int = 2,
-    v_bytes: int = 2,
-    o_bytes: int = 2,
-) -> tuple[int, int, int, int]:
-    """Closed-form SRAM/register/wave-occupancy DP for ``sg8x8`` online-softmax attention.
-
-    Returns hardware-legal ``(n_sg, BKV, BK_d, BV_d)`` with ``BQ = n_sg * 8``.
-    """
-    q_v = max(1, int(Q_len))
-    kv_v = max(1, int(KV_len))
-    dk_v = max(1, int(D_k))
-    dv_v = max(1, int(D_v))
-    b_v = max(1, int(batch))
-    dv_pad = ((dv_v + 7) // 8) * 8
-    n_dv_8 = dv_pad // 8
-
-    arch = node if node is not None else AppleAirTileBackend().node
-    cu = arch.primary_cu
-    (
-        n_cores,
-        cu_mma_ops_per_us,
-        cu_alu_ops_per_us,
-        sram_bytes_per_us,
-        dram_bw_gbs,
-        l2_bw_gbs,
-        l2_bytes,
-        barrier_us,
-        reg_file_words,
-        reg_gran,
-    ) = _sg8x8_hw_rates(arch)
-
-    kv_tot = float(b_v * kv_v * (dk_v * k_bytes + dv_v * v_bytes))
-    l2_hit_kv = min(0.95, l2_bytes / max(1.0, kv_tot))
-    eff_bw_kv = l2_hit_kv * l2_bw_gbs + (1.0 - l2_hit_kv) * dram_bw_gbs
-    cu_mem_kv_per_us = (eff_bw_kv * 1e3) / float(n_cores)
-    cu_mem_qo_per_us = (dram_bw_gbs * 1e3) / float(n_cores)
-
-    best: tuple[float, float, int, int, int, int, int, int] | None = None
-    for n_sg in (1, 2, 4):
-        BQ = n_sg * 8
-        max_wg = n_sg * cu.warp_size
-        if max_wg > cu.max_threads_per_tg or n_sg > cu.max_warps_per_cu:
-            continue
-        for BKV in (8, 16, 32):
-            if BKV > cu.warp_size:
-                continue
-            n_kv_8 = BKV // 8
-            LD_p = BKV + 8
-            n_kv_tiles = (kv_v + BKV - 1) // BKV
-            kv_eff = n_kv_tiles * BKV
-            for BK_d in (8, 16, 32):
-                LD_d = BK_d + 8
-                v_ld_k = BK_d // 4
-                n_dk_steps = (dk_v + BK_d - 1) // BK_d
-                dk_eff = n_dk_steps * BK_d
-                pred_dk = (dk_v % BK_d) != 0
-                for BV_d in (8, 16, 32):
-                    LD_v = BV_d + 8
-                    v_ld_v = BV_d // 4
-                    n_dv_steps = (dv_pad + BV_d - 1) // BV_d
-                    dv_eff = n_dv_steps * BV_d
-                    pred_dv = (dv_v % BV_d) != 0
-
-                    sram_bytes = (
-                        (BQ * LD_d + BKV * LD_d + BKV * LD_v + BQ * LD_p) * 2
-                        + (n_sg * n_kv_8 * 64 + 3 * BQ) * 4
-                    )
-                    if sram_bytes > cu.usable_sram_bytes:
-                        continue
-
-                    regs_raw = 24 + 2 * n_dv_8 + 2 * n_kv_8
-                    regs_per_thread = ((regs_raw + reg_gran - 1) // reg_gran) * reg_gran
-                    if regs_per_thread > cu.max_regs_per_thread:
-                        continue
-                    reg_res = reg_file_words // max(1, regs_per_thread * n_sg * cu.warp_size)
-                    sram_res = cu.usable_sram_bytes // max(1, sram_bytes)
-                    warp_res = cu.max_warps_per_cu // max(1, n_sg)
-                    w_res = min(cu.max_resident_tgs_per_cu, sram_res, warp_res, reg_res)
-                    if w_res < 1:
-                        continue
-
-                    grid_q = (q_v + BQ - 1) // BQ
-                    grid = b_v * grid_q
-                    cap_tgs = n_cores * w_res
-                    n_waves = math.ceil(grid / cap_tgs)
-                    full_waves = grid // cap_tgs
-                    rem_tgs = grid - full_waves * cap_tgs
-
-                    vec_q = (q_bytes == 2) and (not pred_dk) and (v_ld_k >= 2) and ((LD_d % v_ld_k) == 0) and (((BQ * 4) % max_wg) == 0)
-                    vec_k = (k_bytes == 2) and (not pred_dk) and (v_ld_k >= 2) and ((LD_d % v_ld_k) == 0) and (((BKV * 4) % max_wg) == 0)
-                    vec_v = (v_bytes == 2) and (not pred_dv) and (v_ld_v >= 2) and ((LD_v % v_ld_v) == 0) and (((BKV * 4) % max_wg) == 0)
-                    eff_k = min(1.0, (2.0 * float(v_ld_k)) / 16.0) if (vec_q and vec_k) else 0.25
-                    eff_v = min(1.0, (2.0 * float(v_ld_v)) / 16.0) if vec_v else 0.25
-
-                    mma_flops_tg = 2.0 * float(BQ) * float(kv_eff) * float(dk_eff + dv_eff)
-                    sram_bytes_tg = float(n_kv_tiles) * (
-                        float(n_dk_steps) * 2.0 * float(BK_d) * float(BQ + BKV + BQ + n_sg * BKV)
-                        + float(n_dv_steps) * 2.0 * float(BV_d) * float(BKV + n_sg * BKV)
-                        + float(BQ * BKV) * 4.0
-                    )
-                    dram_time_tg_base = (
-                        (float(BQ) * float(dk_eff) * float(q_bytes) + float(BQ) * float(dv_eff) * float(o_bytes)) / cu_mem_qo_per_us
-                        + (float(kv_eff) * float(dk_eff) * float(k_bytes)) / (cu_mem_kv_per_us * (0.5 + 0.5 * eff_k))
-                        + (float(kv_eff) * float(dv_eff) * float(v_bytes)) / (cu_mem_kv_per_us * (0.5 + 0.5 * eff_v))
-                    )
-                    n_barriers = 1 + n_kv_tiles * (2 * n_dk_steps + 2 + n_dv_steps + 2 * n_dv_8)
-                    softmax_ops_tg = float(BQ * kv_eff) * 8.0
-
-                    def _tg_us(occ_tgs: float) -> float:
-                        sched_eff = min(1.0, (max(1.0, occ_tgs) * float(n_sg)) / float(max(1, cu.warp_schedulers)))
-                        hide_eff = min(1.0, (max(1.0, occ_tgs) * float(n_sg)) / float(max(1, 2 * cu.warp_schedulers)))
-                        cu_eff = sched_eff * (0.55 + 0.45 * hide_eff)
-                        t_mma = mma_flops_tg / max(cu_mma_ops_per_us * cu_eff, 1e-6)
-                        t_sram = (
-                            sram_bytes_tg / max(sram_bytes_per_us * cu_eff, 1e-6)
-                            + softmax_ops_tg / max(cu_alu_ops_per_us * cu_eff, 1e-6)
-                        )
-                        t_dram = dram_time_tg_base / max(cu_eff, 1e-6)
-                        t_sync = (float(n_barriers) * barrier_us) / max(1.0, occ_tgs)
-                        return max(t_mma, t_dram, t_sram) + t_sync
-
-                    cu_time_us = 0.0
-                    if full_waves > 0:
-                        cu_time_us += float(full_waves * w_res) * _tg_us(float(w_res))
-                    if rem_tgs > 0:
-                        tail_tgs_cu = (rem_tgs + n_cores - 1) // n_cores
-                        tail_occ = min(float(w_res), float(rem_tgs) / float(n_cores))
-                        cu_time_us += float(tail_tgs_cu) * _tg_us(max(1.0, tail_occ))
-
-                    qo_tot = float(b_v * q_v * (dk_v * q_bytes + dv_v * o_bytes))
-                    eff_passes_kv = 1.0 + max(0, grid_q - 1) * (1.0 - l2_hit_kv)
-                    load_bw_eff = 0.65 + 0.35 * min(eff_k, eff_v)
-                    t_global_dram = (qo_tot + kv_tot * eff_passes_kv) / (dram_bw_gbs * load_bw_eff * 1e3)
-                    t_global_l2 = (qo_tot + float(grid_q) * kv_tot) / (l2_bw_gbs * load_bw_eff * 1e3)
-                    est_us = float(arch.launch_alpha_us) + max(cu_time_us, t_global_dram, t_global_l2)
-
-                    cand = (est_us, cu_time_us, n_waves, sram_bytes, n_sg, BKV, BK_d, BV_d)
-                    if best is None or cand[0] < best[0] - 1e-9 or (
-                        abs(cand[0] - best[0]) <= 1e-9 and cand[1:] < best[1:]
-                    ):
-                        best = cand
-
-    if best is None:
-        raise ValueError(
-            f"No SRAM-feasible sg8x8 attention tile for node={arch.sku_id!r} "
-            f"(usable_sram={cu.usable_sram_bytes}, Q={Q_len}, KV={KV_len}, D_k={D_k}, D_v={D_v})"
-        )
-    return best[4], best[5], best[6], best[7]
-
-
 def _lower_c0_contract_sg8x8_kernel(
     prog: TileMonoidProgram,
     kernel_name: str,
     plan: _FusedEpiloguePlan,
     *,
+    tile_plan: ParetoTilePlan,
     node: NodeArch | None = None,
 ) -> tuple[AirKernelSpec, str, int, int]:
     """Lower ``ALG_C0_COMM`` ``ContractNode`` using Apple ``air.simdgroup_matrix_8x8`` hardware MMA."""
@@ -3164,15 +2842,17 @@ def _lower_c0_contract_sg8x8_kernel(
     B, M, N, K = int(prog.batch), int(cn.m), int(cn.n), int(cn.k)
 
     a_atom, b_atom, o_atom = cn.lhs.primary_atom, cn.rhs.primary_atom, _out_atom(prog)
-    _, a_dty, a_al = _atom_llvm_ty(a_atom)
-    _, b_dty, b_al = _atom_llvm_ty(b_atom)
-    _, o_dty, o_al = _atom_llvm_ty(o_atom)
+    _, a_dty, _ = _atom_llvm_ty(a_atom)
+    _, b_dty, _ = _atom_llvm_ty(b_atom)
+    _, o_dty, _ = _atom_llvm_ty(o_atom)
     (sa_b, sa_m, sa_k), (sb_b, sb_n, sb_k) = _resolve_ab_strides(prog, cn, M, N, K)
     so_b, so_m, so_n = _unpack_3d_strides(prog.epilogue.out_type.layout if prog.epilogue.out_type else None, M * N, N, 1)
 
-    BM, BN, BK, nsg = _select_sg8x8_gemm_tile(
-        M, N, K, batch=B, node=node, a_bytes=a_al, b_bytes=b_al, o_bytes=o_al,
-    )
+    BM, BN, BK, nsg = int(tile_plan.bm), int(tile_plan.bn), int(tile_plan.bk), int(tile_plan.num_subgroups)
+    if BM < 8 or (BM & (BM - 1)) != 0 or BN < 8 or (BN & (BN - 1)) != 0 or BK < 8 or (BK % 8) != 0 or nsg < 1 or (nsg & (nsg - 1)) != 0:
+        raise ValueError(
+            f"Infeasible solved sg8x8 GEMM tile plan (BM={BM}, BN={BN}, BK={BK}, nsg={nsg}) for {prog.name!r}"
+        )
     max_wg = nsg * 32
     LD = BK + 8
     pred_m, pred_n, pred_k = (M % BM) != 0, (N % BN) != 0, (K % BK) != 0
@@ -3183,12 +2863,21 @@ def _lower_c0_contract_sg8x8_kernel(
     tm, tn = BM // sg_m, BN // sg_n
     mr, nr, k_steps = tm // 8, tn // 8, BK // 8
 
+    smA_elems, smB_elems = max(BM * LD, nsg * 128), BN * LD
+    sram_bytes = (smA_elems + smB_elems) * 2
+    usable_sram = node.primary_cu.usable_sram_bytes if node is not None else 32768
+    max_threads = node.primary_cu.max_threads_per_tg if node is not None else 1024
+    if max_wg > max_threads or sram_bytes > usable_sram:
+        raise ValueError(
+            f"Solved sg8x8 GEMM tile (BM={BM}, BN={BN}, BK={BK}, nsg={nsg}) exceeds hardware limits "
+            f"(wg={max_wg}/{max_threads}, sram={sram_bytes}/{usable_sram})"
+        )
+
     dyn_args = _c0_epilogue_dyn_args(
         [("buf_r", a_dty, "A"), ("buf_r", b_dty, "B"), ("buf_w", o_dty, "O")],
         plan, o_dty, [("tid", "", "tid"), ("group_u3", "", "group")],
     )
     em = _AirFuncEmitter(kernel_name)
-    smA_elems, smB_elems = max(BM * LD, nsg * 128), BN * LD
     smA, smB = em.add_tg_array("sg_sma", smA_elems, "bfloat"), em.add_tg_array("sg_smb", smB_elems, "bfloat")
     ret_blk = em.extract_group_and_guard(3, (("gx", None), ("gy", None), ("gz", B)), do_pfx="do_blk")
 
@@ -3327,6 +3016,7 @@ def _lower_c1_online_softmax_sg8x8_kernel(
     kernel_name: str,
     plan: _FusedEpiloguePlan,
     *,
+    tile_plan: ParetoTilePlan,
     node: NodeArch | None = None,
 ) -> tuple[AirKernelSpec, str, int, int]:
     """Lower ``ALG_C1_LIFTED`` ``online_softmax`` using ``air.simdgroup_matrix_8x8`` for both ``QK^T`` and ``PV``."""
@@ -3339,19 +3029,33 @@ def _lower_c1_online_softmax_sg8x8_kernel(
     save_lse = _save_lse_flag(prog)
 
     q_atom, k_atom, v_atom, o_atom = qk_node.lhs.primary_atom, qk_node.rhs.primary_atom, pv_node.rhs.primary_atom, _out_atom(prog)
-    _, q_dty, q_al = _atom_llvm_ty(q_atom)
-    _, k_dty, k_al = _atom_llvm_ty(k_atom)
-    _, v_dty, v_al = _atom_llvm_ty(v_atom)
-    _, o_dty, o_al = _atom_llvm_ty(o_atom)
-    nsg, BKV, BK_d, BV_d = _select_sg8x8_attention_tile(
-        Q_len, KV_len, D_k, D_v, batch=B, node=node,
-        q_bytes=q_al, k_bytes=k_al, v_bytes=v_al, o_bytes=o_al,
-    )
-    BQ, max_wg = nsg * 8, nsg * 32
+    _, q_dty, _ = _atom_llvm_ty(q_atom)
+    _, k_dty, _ = _atom_llvm_ty(k_atom)
+    _, v_dty, _ = _atom_llvm_ty(v_atom)
+    _, o_dty, _ = _atom_llvm_ty(o_atom)
+    BQ, BKV, nsg = int(tile_plan.bm), int(tile_plan.bk), int(tile_plan.num_subgroups)
+    if nsg < 1 or (nsg & (nsg - 1)) != 0 or BQ != nsg * 8 or BKV not in (8, 16, 32):
+        raise ValueError(
+            f"Infeasible solved sg8x8 attention tile plan (BQ={BQ}, BKV={BKV}, nsg={nsg}) for {prog.name!r}; "
+            "requires power-of-2 nsg with BQ == nsg*8 and BKV in (8, 16, 32)"
+        )
+    BK_d = 32 if D_k >= 32 else (16 if D_k >= 16 else 8)
+    dv_lim = min(D_v, int(tile_plan.bn)) if int(tile_plan.bn) > 0 else D_v
+    BV_d = 32 if dv_lim >= 32 else (16 if dv_lim >= 16 else 8)
+    max_wg = nsg * 32
     n_kv_8 = BKV // 8
     D_v_pad = ((D_v + 7) // 8) * 8
     n_dv_8 = D_v_pad // 8
     LD_d, LD_p, LD_v = BK_d + 8, BKV + 8, BV_d + 8
+    smQ_elems, smK_elems, smV_elems, smP_elems, smS_elems = BQ * LD_d, BKV * LD_d, BKV * LD_v, BQ * LD_p, nsg * n_kv_8 * 64
+    sram_bytes = (smQ_elems + smK_elems + smV_elems + smP_elems) * 2 + (smS_elems + 3 * BQ) * 4
+    usable_sram = node.primary_cu.usable_sram_bytes if node is not None else 32768
+    max_threads = node.primary_cu.max_threads_per_tg if node is not None else 1024
+    if max_wg > max_threads or sram_bytes > usable_sram:
+        raise ValueError(
+            f"Solved sg8x8 attention tile (BQ={BQ}, BKV={BKV}, BK_d={BK_d}, BV_d={BV_d}, nsg={nsg}) exceeds hardware limits "
+            f"(wg={max_wg}/{max_threads}, sram={sram_bytes}/{usable_sram})"
+        )
 
     dyn_args_l: list[tuple[str, str, str]] = [
         ("buf_r", q_dty, "Q"),
@@ -3365,7 +3069,6 @@ def _lower_c1_online_softmax_sg8x8_kernel(
     dyn_args = tuple(dyn_args_l)
 
     em = _AirFuncEmitter(kernel_name)
-    smQ_elems, smK_elems, smV_elems, smP_elems, smS_elems = BQ * LD_d, BKV * LD_d, BKV * LD_v, BQ * LD_p, nsg * n_kv_8 * 64
     smQ = em.add_tg_array("fa_smq", smQ_elems, "bfloat")
     smK = em.add_tg_array("fa_smk", smK_elems, "bfloat")
     smV = em.add_tg_array("fa_smv", smV_elems, "bfloat")
@@ -3566,6 +3269,7 @@ def _lower_indirect_grouped_moe_kernel(
     plan: _FusedEpiloguePlan,
     *,
     weight_micro: CodecMicroProgram | None = None,
+    tile_plan: ParetoTilePlan | None = None,
 ) -> tuple[AirKernelSpec, str]:
     """Lower ``IndirectTileDomain(mode="grouped_moe")`` (raw BF16/FP32 or ``CodecMicroIR`` weights + SwiGLU/GeGLU)."""
     ind = prog.indirect_domain
@@ -3601,7 +3305,7 @@ def _lower_indirect_grouped_moe_kernel(
     r_end = em.load_g_i32("%EXPERT_OFFSETS", em.i64_add(exp64, 1, "expp1"), "rend")
     lane2 = em.i32_shl("%lane", 1, "lane2") if weight_micro is not None else ""
     lane2_1 = em.i32_or(lane2, 1, "lane2_1") if weight_micro is not None else ""
-    w_tg_lut = _preload_codec_lut_to_tg(em, weight_micro, "W_", pfx="mlut") if weight_micro is not None else None
+    w_tg_lut = _preload_codec_lut_to_tg(em, weight_micro, "W_", max_bytes=_lut_preload_budget(tile_plan), pfx="mlut") if weight_micro is not None else None
 
     def _emit_moe_dot(row_var: str, x_base64: str, pfx: str) -> str:
         if weight_micro is None:
@@ -3644,6 +3348,7 @@ def _lower_indirect_paged_kv_kernel(
     plan: _FusedEpiloguePlan,
     *,
     kv_micro: CodecMicroProgram | None = None,
+    tile_plan: ParetoTilePlan | None = None,
 ) -> tuple[AirKernelSpec, str]:
     """Lower ``IndirectTileDomain(mode="paged_kv")`` to Paged FlashAttention (raw or ``CodecMicroIR`` KV)."""
     ind = prog.indirect_domain
@@ -3716,8 +3421,9 @@ def _lower_indirect_paged_kv_kernel(
         lane2 = em.i32_shl("%lane", 1, "lane2")
         lane2_1 = em.i32_or(lane2, 1, "lane2_1")
         o_slots_a, o_slots_b = em.alloc_f32_slots(dv_blocks, "poa"), em.alloc_f32_slots(dv_blocks, "pob")
-        k_tg_lut = _preload_codec_lut_to_tg(em, kv_micro, "K_", pfx="pklut")
-        v_tg_lut = _preload_codec_lut_to_tg(em, kv_micro, "V_", pfx="pvlut")
+        lut_budget = _lut_preload_budget(tile_plan)
+        k_tg_lut = _preload_codec_lut_to_tg(em, kv_micro, "K_", max_bytes=lut_budget, pfx="pklut")
+        v_tg_lut = _preload_codec_lut_to_tg(em, kv_micro, "V_", max_bytes=lut_budget, pfx="pvlut")
         n_d_iters, o_slots = 0, []
     else:
         lane2, lane2_1 = "", ""
@@ -3885,6 +3591,7 @@ def _lower_split_c0_stage1_kernel(
     kernel_name: str,
     *,
     weight_micro: CodecMicroProgram | None = None,
+    tile_plan: ParetoTilePlan | None = None,
 ) -> tuple[AirKernelSpec, str]:
     """Lower Stage 1 of Split-K GEMM (``C0_ADD``, raw or ``CodecMicroIR``) -> FP32 ``PARTIAL[B, S, M, N]``."""
     contracts, maps = _find_nodes(prog.fold)
@@ -3893,6 +3600,10 @@ def _lower_split_c0_stage1_kernel(
     cn, meta = contracts[0], dict(prog.metadata)
     B, M, N, K = int(prog.batch), int(cn.m), int(cn.n), int(cn.k)
     splits = max(1, int(meta.get("split_factor", prog.fold.split_factor)))
+    if tile_plan is not None and int(tile_plan.split_factor) > 1 and int(tile_plan.split_factor) != splits:
+        raise ValueError(
+            f"Split-K Stage 1 split_factor mismatch: prog={splits} vs tile_plan={tile_plan.split_factor}"
+        )
     a_atom, b_atom = cn.lhs.primary_atom, cn.rhs.primary_atom
     (sa_b, sa_m, sa_k), (sb_b, sb_n, sb_k) = _resolve_ab_strides(prog, cn, M, N, K)
 
@@ -3935,7 +3646,7 @@ def _lower_split_c0_stage1_kernel(
         w_row_blk_base = em.linear_offset_i64([("%b_idx", N * n_blocks), ("%n_idx", n_blocks)], "wbb")
         lane2 = em.i32_shl("%lane", 1, "lane2")
         lane2_1 = em.i32_or(lane2, 1, "lane2_1")
-        tg_lut_ptrs = _preload_codec_lut_to_tg(em, weight_micro, "W_", pfx="sklut")
+        tg_lut_ptrs = _preload_codec_lut_to_tg(em, weight_micro, "W_", max_bytes=_lut_preload_budget(tile_plan), pfx="sklut")
         val = _emit_apply_maps_f32(
             em,
             maps,
@@ -4036,10 +3747,13 @@ def _lower_split_c1_softmax_stage1_kernel(
     kernel_name: str,
     *,
     kv_micro: CodecMicroProgram | None = None,
+    tile_plan: ParetoTilePlan | None = None,
 ) -> tuple[AirKernelSpec, str]:
     """Lower Stage 1 of Split-KV FlashDecoding (``C1_ONLINE_SOFTMAX``) -> partial ``(O_s, LSE_s)``."""
     if kv_micro is not None:
-        return _lower_c1_online_softmax_codec_kernel(prog, kernel_name, None, kv_micro, is_split_stage1=True)
+        return _lower_c1_online_softmax_codec_kernel(
+            prog, kernel_name, None, kv_micro, is_split_stage1=True, tile_plan=tile_plan
+        )
     return _emit_c1_online_softmax_streaming(prog, kernel_name, None, is_split_stage1=True)
 
 
@@ -4177,8 +3891,15 @@ def _emit_block_quant_pair(
     return em.f32_mul(v0, inv_s, f"{pfx}_q0"), em.f32_mul(v1, inv_s, f"{pfx}_q1")
 
 
-def _lower_rms_norm_kernel(prog: TileMonoidProgram, kernel_name: str, plan: _FusedEpiloguePlan) -> tuple[AirKernelSpec, str]:
+def _lower_rms_norm_kernel(
+    prog: TileMonoidProgram,
+    kernel_name: str,
+    plan: _FusedEpiloguePlan,
+    *,
+    tile_plan: ParetoTilePlan | None = None,
+) -> tuple[AirKernelSpec, str]:
     """Lower ``rms_norm`` (row sum-of-squares + rsqrt + weight + optional gemma/fwht64/quant_i8)."""
+    del tile_plan
     B, R, D = max(1, int(prog.batch)), max(1, int(prog.m)), max(1, int(prog.n))
     meta, ep_p = dict(prog.metadata), dict(prog.epilogue.params)
     eps, gemma = float(meta.get("eps", ep_p.get("eps", 1e-6))), bool(meta.get("gemma_offset", ep_p.get("gemma_offset", False)))
@@ -4231,7 +3952,13 @@ def _lower_rms_norm_kernel(prog: TileMonoidProgram, kernel_name: str, plan: _Fus
     return em.finish_kernel(tuple(args), ret_blk)
 
 
-def _lower_pointwise_kernel(prog: TileMonoidProgram, kernel_name: str, plan: _FusedEpiloguePlan) -> tuple[AirKernelSpec, str]:
+def _lower_pointwise_kernel(
+    prog: TileMonoidProgram,
+    kernel_name: str,
+    plan: _FusedEpiloguePlan,
+    *,
+    tile_plan: ParetoTilePlan | None = None,
+) -> tuple[AirKernelSpec, str]:
     """Lower 0-reduction map-only pointwise ops over flat ``numel`` elements."""
     _, maps = _find_nodes(prog.fold)
     meta = dict(prog.metadata)
@@ -4263,10 +3990,17 @@ def _lower_pointwise_kernel(prog: TileMonoidProgram, kernel_name: str, plan: _Fu
         res = em.f32_mul(vx, _f32_llvm_hex(alpha), "r") if op == "scale" else vx
     em.store_elem_f32("%Z", idx, _emit_fused_epilogue_f32(em, res, plan, pfx="pwep"), o_atom, "stz")
     em.br(ret_blk)
-    return em.finish_kernel(tuple(args), ret_blk, max_wg=256)
+    pw_wg = (int(tile_plan.num_subgroups) * 32) if (tile_plan is not None and int(tile_plan.num_subgroups) > 0) else 256
+    return em.finish_kernel(tuple(args), ret_blk, max_wg=pw_wg)
 
 
-def _lower_rope_kernel(prog: TileMonoidProgram, kernel_name: str, plan: _FusedEpiloguePlan) -> tuple[AirKernelSpec, str]:
+def _lower_rope_kernel(
+    prog: TileMonoidProgram,
+    kernel_name: str,
+    plan: _FusedEpiloguePlan,
+    *,
+    tile_plan: ParetoTilePlan | None = None,
+) -> tuple[AirKernelSpec, str]:
     """Lower SO(2) pairwise RoPE ``(x0*c - sign*x1*s, x1*c + sign*x0*s)``."""
     meta = dict(prog.metadata)
     rows, head_dim, total_rows = max(1, int(meta.get("rows", 1))), max(2, int(meta.get("head_dim", int(prog.n)))), max(1, int(prog.m))
@@ -4287,10 +4021,17 @@ def _lower_rope_kernel(prog: TileMonoidProgram, kernel_name: str, plan: _FusedEp
     em.store_elem_f32("%Y", i0, em.f32_sub(em.f32_mul(x0, c, "x0c"), em.f32_mul(x1, s, "x1s"), "y0"), o_atom, "sy0")
     em.store_elem_f32("%Y", i1, em.f32_add(em.f32_mul(x1, c, "x1c"), em.f32_mul(x0, s, "x0s"), "y1"), o_atom, "sy1")
     em.br(ret_blk)
-    return em.finish_kernel(dyn_args, ret_blk, max_wg=64)
+    rope_wg = (int(tile_plan.num_subgroups) * 32) if (tile_plan is not None and int(tile_plan.num_subgroups) > 0) else 64
+    return em.finish_kernel(dyn_args, ret_blk, max_wg=rope_wg)
 
 
-def _lower_repr_convert_kernel(prog: TileMonoidProgram, kernel_name: str, plan: _FusedEpiloguePlan) -> tuple[AirKernelSpec, str]:
+def _lower_repr_convert_kernel(
+    prog: TileMonoidProgram,
+    kernel_name: str,
+    plan: _FusedEpiloguePlan,
+    *,
+    tile_plan: ParetoTilePlan | None = None,
+) -> tuple[AirKernelSpec, str]:
     """Lower BF16 <-> I8/FP8/F32 + optional block-64 FWHT64 / RAD_FWHT64 / diagonal gauge conversion."""
     R, C = max(1, int(prog.batch) * max(1, int(prog.m))), max(1, int(prog.n))
     n_blks, meta = (C + 63) // 64, dict(prog.metadata)
@@ -4303,7 +4044,14 @@ def _lower_repr_convert_kernel(prog: TileMonoidProgram, kernel_name: str, plan: 
     rad_m = int(plan.rad_sign_mask) & ((1 << 64) - 1)
 
     # Fast 4-SG (128-thread) vectorized <2 x bfloat> path for 64-aligned BF16 <-> BF16 FWHT64/RAD_FWHT64 seams
-    if src_a == TensorAtom.BF16 and dst_a == TensorAtom.BF16 and not needs_gauge and (C % 64) == 0:
+    use_vec_4sg = (
+        src_a == TensorAtom.BF16
+        and dst_a == TensorAtom.BF16
+        and not needs_gauge
+        and (C % 64) == 0
+        and (tile_plan is None or int(tile_plan.num_subgroups) >= 4)
+    )
+    if use_vec_4sg:
         args_v = (("buf_r", "bfloat", "X"), ("buf_w", "bfloat", "Y"), ("tid", "", "tid"), ("group_u2", "", "group"))
         em = _AirFuncEmitter(kernel_name)
         n_blk_tgs = max(1, (n_blks + 3) // 4)
@@ -4375,9 +4123,15 @@ def _lower_repr_convert_kernel(prog: TileMonoidProgram, kernel_name: str, plan: 
     return em.finish_kernel(tuple(args), ret_blk)
 
 
-def _lower_recurrent_carry(prog: TileMonoidProgram, kname: str, plan: _FusedEpiloguePlan) -> tuple[AirKernelSpec, str]:
+def _lower_recurrent_carry(
+    prog: TileMonoidProgram,
+    kname: str,
+    plan: _FusedEpiloguePlan,
+    *,
+    tile_plan: ParetoTilePlan | None = None,
+) -> tuple[AirKernelSpec, str]:
     """Native Apple AIR64 block-64 decay-aware Sigma-Delta recurrent carry step (32 lanes x 2 elems)."""
-    del plan
+    del plan, tile_plan
     meta = dict(prog.metadata)
     R, D = max(1, int(prog.batch) * max(1, int(prog.m))), max(1, int(prog.n))
     n_blks = max(1, (D + 63) // 64)
@@ -4477,29 +4231,12 @@ def _lower_recurrent_carry(prog: TileMonoidProgram, kname: str, plan: _FusedEpil
     return em.finish_kernel(tuple(args), ret)
 
 
-_SIMT_LOWERERS = {"rms_norm": _lower_rms_norm_kernel, "pointwise": _lower_pointwise_kernel, "rope": _lower_rope_kernel, "repr_convert": _lower_repr_convert_kernel}
-
-
-def _resolve_matrix_unit_choice(
-    use_simdgroup_matrix: bool,
-    use_matrix_units: bool | str | None,
-    *,
-    m: int,
-    n: int,
-    k: int,
-    eligible: bool,
-    node: NodeArch | None = None,
-) -> bool:
-    if not eligible or use_matrix_units is False:
-        return False
-    if use_matrix_units is True or use_simdgroup_matrix:
-        return True
-    if isinstance(use_matrix_units, str) and use_matrix_units.strip().lower() == "auto":
-        arch = node if node is not None else AppleAirTileBackend().node
-        cu = arch.primary_cu
-        mma = cu.mma_for(HwOperand.BF16) or cu.mma_for(HwOperand.F16) or cu.mma_units[0]
-        return (m >= mma.tile_m) and (n >= mma.tile_n) and (k >= mma.tile_k)
-    return False
+_SIMT_LOWERERS: dict[str, Callable[..., tuple[AirKernelSpec, str]]] = {
+    "rms_norm": _lower_rms_norm_kernel,
+    "pointwise": _lower_pointwise_kernel,
+    "rope": _lower_rope_kernel,
+    "repr_convert": _lower_repr_convert_kernel,
+}
 
 
 def _lower_program_into_builder(
@@ -4512,12 +4249,23 @@ def _lower_program_into_builder(
     kv_codec: CodecExpr | None = None,
     skip_fwht: bool = False,
     use_simdgroup_matrix: bool = False,
-    use_matrix_units: bool | str | None = None,
+    use_matrix_units: bool | None = None,
+    plan: ParetoTilePlan | None = None,
+    node: NodeArch | None = None,
 ) -> TileAirLoweringReport:
     """Recursively lower one ``TileMonoidProgram`` into ``mb`` and return its report."""
-    node = _resolve_node_arch_from_cap(mb.cap)
+    if isinstance(use_matrix_units, str):
+        raise ValueError(
+            f"use_matrix_units={use_matrix_units!r} heuristic was removed; "
+            "pass an explicit bool and a solved ParetoTilePlan"
+        )
+    if use_simdgroup_matrix and use_matrix_units is False:
+        raise ValueError("Conflicting flags: use_simdgroup_matrix=True and use_matrix_units=False")
+    want_sg8x8 = (use_matrix_units is True) or (use_matrix_units is None and bool(use_simdgroup_matrix))
+
+    eff_plan = plan if plan is not None else prog.selected_plan
     kname = _sanitize_ident(kernel_name or f"air_tm_{prog.name}")
-    plan = _extract_epilogue_plan(prog, epilogue_expr)
+    ep_plan = _extract_epilogue_plan(prog, epilogue_expr)
     contracts, maps = _find_nodes(prog.fold)
     mon = prog.monoid
     alg_cls, mk = int(mon.alg_class), mon.combine_kind
@@ -4525,7 +4273,7 @@ def _lower_program_into_builder(
     map_ek = maps[0].expr_kind if maps else ""
     simt_kind = prog.kind if prog.kind in ("rms_norm", "pointwise", "rope", "repr_convert") else (map_ek if map_ek in ("rms_norm", "pointwise", "rope", "repr_convert") else ("pointwise" if prog.kind == "vector" else ""))
 
-    eff_skip_fwht = bool(skip_fwht or plan.skip_fwht or dict(prog.metadata).get("skip_fwht", False))
+    eff_skip_fwht = bool(skip_fwht or ep_plan.skip_fwht or dict(prog.metadata).get("skip_fwht", False))
     eff_wc = weight_codec if weight_codec is not None else prog.weight_codec
     eff_kc = kv_codec if kv_codec is not None else prog.kv_codec
     weight_micro = lower_codec_expr(eff_wc, direction="decode", skip_fwht=eff_skip_fwht) if eff_wc is not None else None
@@ -4535,99 +4283,170 @@ def _lower_program_into_builder(
     ind = prog.indirect_domain
     indirect_mode = ind.mode if ind is not None else ""
     num_strata = max((len(c.rhs.domain.strata) for c in contracts if c.rhs.domain.strata), default=1)
-    sram_swizzle_bits = max((lm.swizzle_bits for _, lm in prog.sram_layouts), default=0)
+    sram_swizzle_bits = max(
+        int(eff_plan.swizzle_bits) if eff_plan is not None else 0,
+        max((lm.swizzle_bits for _, lm in prog.sram_layouts), default=0),
+    )
 
     if split_stage == 1:
+        if want_sg8x8:
+            raise ValueError(
+                f"SG8X8 matrix-unit lowering is unsupported for SplitReduction Stage 1 program {prog.name!r} (monoid={mk!r})"
+            )
         if alg_cls == ALG_C0_COMM and mk == "sum":
-            spec, fn_ir = _lower_split_c0_stage1_kernel(prog, kname, weight_micro=weight_micro)
+            _reject_unused_codecs("split_c0_stage1", kv_codec=eff_kc)
+            spec, fn_ir = _lower_split_c0_stage1_kernel(prog, kname, weight_micro=weight_micro, tile_plan=eff_plan)
         elif alg_cls == ALG_C1_LIFTED and mk == "online_softmax":
-            spec, fn_ir = _lower_split_c1_softmax_stage1_kernel(prog, kname, kv_micro=kv_micro)
+            _reject_unused_codecs("split_c1_softmax_stage1", weight_codec=eff_wc)
+            spec, fn_ir = _lower_split_c1_softmax_stage1_kernel(prog, kname, kv_micro=kv_micro, tile_plan=eff_plan)
         elif alg_cls == ALG_C1_LIFTED and mk == "online_lse":
+            _reject_unused_codecs("split_c1_lse_stage1", weight_codec=eff_wc, kv_codec=eff_kc)
             spec, fn_ir = _lower_split_c1_lse_stage1_kernel(prog, kname)
         else:
             raise ValueError(f"Unsupported SplitReduction Stage 1 monoid: alg_class={alg_cls}, combine_kind={mk!r}")
     elif split_stage == 2:
+        if want_sg8x8:
+            raise ValueError(
+                f"SG8X8 matrix-unit lowering is unsupported for SplitReduction Stage 2 program {prog.name!r} (monoid={mk!r})"
+            )
+        _reject_unused_codecs(f"split_stage2_{mk}", weight_codec=eff_wc, kv_codec=eff_kc)
         if alg_cls == ALG_C0_COMM and mk == "sum":
-            spec, fn_ir = _lower_split_c0_stage2_kernel(prog, kname, plan)
+            spec, fn_ir = _lower_split_c0_stage2_kernel(prog, kname, ep_plan)
         elif alg_cls == ALG_C1_LIFTED and mk == "online_softmax":
-            spec, fn_ir = _lower_split_c1_softmax_stage2_kernel(prog, kname, plan)
+            spec, fn_ir = _lower_split_c1_softmax_stage2_kernel(prog, kname, ep_plan)
         elif alg_cls == ALG_C1_LIFTED and mk == "online_lse":
             spec, fn_ir = _lower_split_c1_lse_stage2_kernel(prog, kname)
         else:
             raise ValueError(f"Unsupported SplitReduction Stage 2 monoid: alg_class={alg_cls}, combine_kind={mk!r}")
     elif ind is not None:
+        if want_sg8x8:
+            raise ValueError(
+                f"SG8X8 matrix-unit lowering is unsupported for IndirectTileDomain(mode={ind.mode!r}) program {prog.name!r}"
+            )
         if ind.mode == "grouped_moe":
-            spec, fn_ir = _lower_indirect_grouped_moe_kernel(prog, kname, plan, weight_micro=weight_micro)
+            _reject_unused_codecs("indirect_grouped_moe", kv_codec=eff_kc)
+            spec, fn_ir = _lower_indirect_grouped_moe_kernel(prog, kname, ep_plan, weight_micro=weight_micro, tile_plan=eff_plan)
         elif ind.mode == "paged_kv":
-            spec, fn_ir = _lower_indirect_paged_kv_kernel(prog, kname, plan, kv_micro=kv_micro)
+            _reject_unused_codecs("indirect_paged_kv", weight_codec=eff_wc)
+            spec, fn_ir = _lower_indirect_paged_kv_kernel(prog, kname, ep_plan, kv_micro=kv_micro, tile_plan=eff_plan)
         elif ind.mode == "ragged_ep":
-            spec, fn_ir = _lower_indirect_ragged_ep_kernel(prog, kname, plan)
+            _reject_unused_codecs("indirect_ragged_ep", weight_codec=eff_wc, kv_codec=eff_kc)
+            spec, fn_ir = _lower_indirect_ragged_ep_kernel(prog, kname, ep_plan)
         else:
             raise ValueError(f"Unsupported IndirectTileDomain mode: {ind.mode!r}")
     elif prog.kind == "recurrent_carry" or mk == "recurrent_carry":
-        spec, fn_ir = _lower_recurrent_carry(prog, kname, plan)
+        if want_sg8x8:
+            raise ValueError(f"SG8X8 matrix-unit lowering is unsupported for recurrent_carry program {prog.name!r}")
+        _reject_unused_codecs("recurrent_carry", weight_codec=eff_wc, kv_codec=eff_kc)
+        spec, fn_ir = _lower_recurrent_carry(prog, kname, ep_plan, tile_plan=eff_plan)
     elif not contracts and simt_kind in _SIMT_LOWERERS:
-        spec, fn_ir = _SIMT_LOWERERS[simt_kind](prog, kname, plan)
+        if want_sg8x8:
+            raise ValueError(f"SG8X8 matrix-unit lowering is unsupported for SIMT program {prog.name!r} (kind={simt_kind!r})")
+        _reject_unused_codecs(f"simt_{simt_kind}", weight_codec=eff_wc, kv_codec=eff_kc)
+        spec, fn_ir = _SIMT_LOWERERS[simt_kind](prog, kname, ep_plan, tile_plan=eff_plan)
     elif alg_cls == ALG_C0_COMM and mk == "sum":
+        _reject_unused_codecs("c0_contract", kv_codec=eff_kc)
         cn0 = contracts[0] if contracts else None
         eligible = (
             cn0 is not None
             and weight_micro is None
             and not cn0.rhs.is_multi_stratum
             and cn0.rhs.primary_atom in (TensorAtom.BF16, TensorAtom.FP32)
-            and not plan.emit_fwht64
+            and not ep_plan.emit_fwht64
             and int(cn0.k) >= 8
         )
-        if _resolve_matrix_unit_choice(
-            use_simdgroup_matrix, use_matrix_units,
-            m=int(cn0.m) if cn0 is not None else 0,
-            n=int(cn0.n) if cn0 is not None else 0,
-            k=int(cn0.k) if cn0 is not None else 0,
-            eligible=eligible,
-            node=node,
-        ):
-            spec, fn_ir, tile_m, tile_n = _lower_c0_contract_sg8x8_kernel(prog, kname, plan, node=node)
+        if want_sg8x8:
+            if eff_plan is None:
+                raise ValueError(
+                    f"SG8X8 GEMM lowering for {prog.name!r} requires a solved ParetoTilePlan (plan or prog.selected_plan)"
+                )
+            if not eligible:
+                raise ValueError(
+                    f"Program {prog.name!r} is ineligible for SG8X8 GEMM lowering "
+                    f"(has_contract={cn0 is not None}, weight_codec={weight_micro is not None}, "
+                    f"multi_stratum={bool(cn0.rhs.is_multi_stratum) if cn0 is not None else False}, "
+                    f"rhs_atom={cn0.rhs.primary_atom.value if cn0 is not None else None}, "
+                    f"emit_fwht64={ep_plan.emit_fwht64}, K={int(cn0.k) if cn0 is not None else 0}); "
+                    "refusing to silently downgrade to 32-lane SIMT"
+                )
+            spec, fn_ir, tile_m, tile_n = _lower_c0_contract_sg8x8_kernel(
+                prog, kname, ep_plan, tile_plan=eff_plan, node=node
+            )
             uses_sg8x8 = True
         else:
-            spec, fn_ir = _lower_c0_contract_kernel(prog, kname, plan, weight_micro=weight_micro)
+            spec, fn_ir = _lower_c0_contract_kernel(
+                prog, kname, ep_plan, weight_micro=weight_micro, tile_plan=eff_plan
+            )
     elif alg_cls == ALG_C1_LIFTED and mk in ("online_lse", "welford"):
-        spec, fn_ir = _lower_c1_row_reduce_kernel(prog, kname, plan)
+        if want_sg8x8:
+            raise ValueError(f"SG8X8 matrix-unit lowering is unsupported for C1 row reduction {mk!r} ({prog.name!r})")
+        _reject_unused_codecs(f"c1_{mk}", weight_codec=eff_wc, kv_codec=eff_kc)
+        spec, fn_ir = _lower_c1_row_reduce_kernel(prog, kname, ep_plan)
     elif alg_cls == ALG_C1_LIFTED and mk == "online_softmax":
+        _reject_unused_codecs("c1_online_softmax", weight_codec=eff_wc)
         qk0 = contracts[0] if len(contracts) >= 2 else None
         pv0 = contracts[1] if len(contracts) >= 2 else None
-        eligible = qk0 is not None and pv0 is not None and kv_micro is None and prog.dual_view_kv is None and int(qk0.k) >= 8 and int(pv0.n) >= 8
-        if _resolve_matrix_unit_choice(
-            use_simdgroup_matrix, use_matrix_units,
-            m=int(qk0.m) if qk0 is not None else 0,
-            n=int(qk0.n) if qk0 is not None else 0,
-            k=int(qk0.k) if qk0 is not None else 0,
-            eligible=eligible,
-            node=node,
-        ):
-            spec, fn_ir, tile_m, tile_n = _lower_c1_online_softmax_sg8x8_kernel(prog, kname, plan, node=node)
+        eligible = (
+            qk0 is not None
+            and pv0 is not None
+            and kv_micro is None
+            and prog.dual_view_kv is None
+            and int(qk0.k) >= 8
+            and int(pv0.n) >= 8
+        )
+        if want_sg8x8:
+            if eff_plan is None:
+                raise ValueError(
+                    f"SG8X8 attention lowering for {prog.name!r} requires a solved ParetoTilePlan (plan or prog.selected_plan)"
+                )
+            if not eligible:
+                raise ValueError(
+                    f"Program {prog.name!r} is ineligible for SG8X8 attention lowering "
+                    f"(has_qk_pv={qk0 is not None and pv0 is not None}, kv_codec={kv_micro is not None}, "
+                    f"dual_view_kv={prog.dual_view_kv is not None}, "
+                    f"D_k={int(qk0.k) if qk0 is not None else 0}, D_v={int(pv0.n) if pv0 is not None else 0}); "
+                    "refusing to silently downgrade to 32-lane SIMT"
+                )
+            spec, fn_ir, tile_m, tile_n = _lower_c1_online_softmax_sg8x8_kernel(
+                prog, kname, ep_plan, tile_plan=eff_plan, node=node
+            )
             uses_sg8x8 = True
         else:
-            spec, fn_ir = _lower_c1_online_softmax_kernel(prog, kname, plan, kv_micro=kv_micro)
+            spec, fn_ir = _lower_c1_online_softmax_kernel(
+                prog, kname, ep_plan, kv_micro=kv_micro, tile_plan=eff_plan
+            )
     elif alg_cls == ALG_C2_INTERVAL and mk == "affine_scan":
-        spec, fn_ir = _lower_c2_affine_scan_kernel(prog, kname, plan)
+        if want_sg8x8:
+            raise ValueError(f"SG8X8 matrix-unit lowering is unsupported for C2 affine_scan ({prog.name!r})")
+        _reject_unused_codecs("c2_affine_scan", weight_codec=eff_wc, kv_codec=eff_kc)
+        spec, fn_ir = _lower_c2_affine_scan_kernel(prog, kname, ep_plan)
     elif alg_cls == ALG_C2_INTERVAL and mk == "matrix_scan":
-        spec, fn_ir = _lower_c2_matrix_scan_kernel(prog, kname, plan)
+        if want_sg8x8:
+            raise ValueError(f"SG8X8 matrix-unit lowering is unsupported for C2 matrix_scan ({prog.name!r})")
+        _reject_unused_codecs("c2_matrix_scan", weight_codec=eff_wc, kv_codec=eff_kc)
+        spec, fn_ir = _lower_c2_matrix_scan_kernel(prog, kname, ep_plan)
     else:
         raise ValueError(f"Unsupported TileMonoidProgram monoid: alg_class={alg_cls}, combine_kind={mk!r}")
 
     if uses_sg8x8:
-        air_backend = AppleAirTileBackend(node=node)
+        air_backend = AppleAirTileBackend(node=node) if node is not None else AppleAirTileBackend()
         xor_masks = air_backend.derive_row_reduce_xor_masks(air_backend.node.primary_cu.mma_units[0])
     else:
         xor_masks = _resolve_row_reduce_xor_masks(32)
 
     mb._register(spec, fn_ir)
+    lc = KernelLaunchContract(
+        kernel_name=spec.name,
+        required_block_dim=(max(1, int(spec.max_wg_size)), 1, 1),
+        min_smem_bytes=max(0, int(eff_plan.sram_bytes)) if eff_plan is not None else 0,
+        min_ptr_align_bytes=16,
+    )
     return TileAirLoweringReport(
         kernel_name=spec.name,
         monoid_kind=mk,
         alg_class=alg_cls,
         has_contract=bool(contracts),
-        has_fwht64=plan.has_fwht64,
+        has_fwht64=ep_plan.has_fwht64,
         skip_fwht=eff_skip_fwht,
         ir_lines=len(fn_ir.splitlines()),
         metallib_bytes=0,
@@ -4641,6 +4460,7 @@ def _lower_program_into_builder(
         indirect_mode=indirect_mode,
         is_dual_view_kv=(prog.dual_view_kv is not None),
         num_strata=num_strata,
+        launch_contract=lc,
         split_stage=split_stage,
         row_reduce_xor_masks=xor_masks,
         sram_swizzle_bits=sram_swizzle_bits,
@@ -4657,18 +4477,19 @@ def lower_tile_monoid_to_air(
     kv_codec: CodecExpr | None = None,
     skip_fwht: bool = False,
     use_simdgroup_matrix: bool = False,
-    use_matrix_units: bool | str | None = None,
+    use_matrix_units: bool | None = None,
+    plan: ParetoTilePlan | None = None,
+    node: NodeArch | None = None,
 ) -> tuple[str, TileAirLoweringReport]:
     """Lower a single ``TileMonoidProgram`` + optional ``TileOpExpr`` & ``CodecExpr`` into AIR LLVM IR."""
     type_check_program(prog, skip_fwht=skip_fwht, weight_codec=weight_codec, kv_codec=kv_codec)
-    resolved = cap or resolve_air_capability()
-    if resolved is None:
-        raise RuntimeError("No profiled Apple Silicon AirCapability available for current host")
+    resolved = _resolve_air_cap_for_lowering(cap, node)
     mb = AirModuleBuilder(resolved, module_name=f"tile_monoid_{_sanitize_ident(prog.name)}")
     report = _lower_program_into_builder(
         mb, prog, kernel_name=kernel_name, epilogue_expr=epilogue_expr,
         weight_codec=weight_codec, kv_codec=kv_codec, skip_fwht=skip_fwht,
         use_simdgroup_matrix=use_simdgroup_matrix, use_matrix_units=use_matrix_units,
+        plan=plan, node=node,
     )
     ir_text = mb.build_ir()
     return ir_text, replace(report, ir_lines=len(ir_text.splitlines()))
@@ -4681,7 +4502,7 @@ def _resolve_per_program_codec(
 ) -> list[CodecExpr | None]:
     if codec_arg is None:
         return [None] * n_progs
-    if isinstance(codec_arg, Sequence) and not isinstance(codec_arg, (str, bytes)):
+    if isinstance(codec_arg, Sequence):
         if len(codec_arg) != n_progs:
             raise ValueError(f"{arg_name} length ({len(codec_arg)}) != programs length ({n_progs})")
         return list(codec_arg)
@@ -4707,14 +4528,14 @@ def compile_tile_monoid_air_metallib(
     kv_codec: CodecExpr | Sequence[CodecExpr | None] | None = None,
     skip_fwht: bool = False,
     use_simdgroup_matrix: bool | Sequence[bool] = False,
-    use_matrix_units: bool | str | Sequence[bool | str | None] | None = None,
+    use_matrix_units: bool | Sequence[bool | None] | None = None,
+    plan: ParetoTilePlan | Sequence[ParetoTilePlan | None] | None = None,
+    node: NodeArch | None = None,
 ) -> tuple[bytes, list[TileAirLoweringReport]]:
     """Lower and compile ALL ``programs`` into ONE validated Apple Metal 4 ``.metallib``."""
     if not programs:
         raise ValueError("compile_tile_monoid_air_metallib requires at least one program")
-    resolved = cap or resolve_air_capability()
-    if resolved is None:
-        raise RuntimeError("No profiled Apple Silicon AirCapability available for current host")
+    resolved = _resolve_air_cap_for_lowering(cap, node)
     if kernel_names is not None and len(kernel_names) != len(programs):
         raise ValueError(f"kernel_names length ({len(kernel_names)}) != programs length ({len(programs)})")
     if epilogues is not None and len(epilogues) != len(programs):
@@ -4724,6 +4545,7 @@ def compile_tile_monoid_air_metallib(
     k_codecs = _resolve_per_program_codec(kv_codec, len(programs), "kv_codec")
     sg_flags = _resolve_per_program_flag(use_simdgroup_matrix, len(programs), "use_simdgroup_matrix")
     mu_flags = _resolve_per_program_flag(use_matrix_units, len(programs), "use_matrix_units")
+    plans_list = _resolve_per_program_flag(plan, len(programs), "plan")
 
     mb = AirModuleBuilder(resolved, module_name="mesh_tile_monoid_unified_air")
     used_names: set[str] = set()
@@ -4744,6 +4566,7 @@ def compile_tile_monoid_air_metallib(
                 mb, prog, kernel_name=kname, epilogue_expr=ep_expr,
                 weight_codec=w_codecs[idx], kv_codec=k_codecs[idx],
                 skip_fwht=skip_fwht, use_simdgroup_matrix=bool(sg_flags[idx]), use_matrix_units=mu_flags[idx],
+                plan=plans_list[idx], node=node,
             )
         )
 
@@ -4927,28 +4750,35 @@ def _lower_chunked_c2_affine_scan_air_pair(
 def compile_chunked_c2_affine_scan_air_metallib(
     prog: TileMonoidProgram,
     *,
-    splits: int = 16,
+    splits: int | None = None,
     kernel_prefix: str | None = None,
     epilogue_expr: TileOpExpr | None = None,
     cap: AirCapability | None = None,
     validate: bool = True,
+    plan: ParetoTilePlan | None = None,
+    node: NodeArch | None = None,
 ) -> tuple[bytes, list[TileAirLoweringReport]]:
     """Compile a zero-scratch 2-stage chunked associative C2 affine scan into ONE validated ``.metallib``."""
     type_check_program(prog)
-    eff_splits = int(splits)
+    _reject_unused_codecs("c2_chunked_affine_scan", weight_codec=prog.weight_codec, kv_codec=prog.kv_codec)
+    eff_plan = plan if plan is not None else prog.selected_plan
+    eff_splits = int(splits) if splits is not None else (int(eff_plan.split_factor) if eff_plan is not None else 16)
     if eff_splits < 2:
         raise ValueError(f"splits must be >= 2 for chunked C2 AIR scan, got {eff_splits}")
+    if eff_plan is not None and int(eff_plan.num_subgroups) != 1:
+        raise ValueError(f"Chunked C2 AIR scan requires num_subgroups=1, got {eff_plan.num_subgroups}")
     if prog.monoid.combine_kind != "affine_scan":
         raise ValueError(f"Expected affine_scan monoid, got {prog.monoid.combine_kind!r}")
-    c = cap if cap is not None else resolve_air_capability()
+    c = _resolve_air_cap_for_lowering(cap, node)
     pfx = _sanitize_ident(kernel_prefix or f"air_tm_c2_chunked_{prog.name}_sp{eff_splits}")
-    plan = _extract_epilogue_plan(prog, epilogue_expr)
-    (sp1, ir1), (sp2, ir2) = _lower_chunked_c2_affine_scan_air_pair(prog, eff_splits, pfx, plan)
+    ep_plan = _extract_epilogue_plan(prog, epilogue_expr)
+    (sp1, ir1), (sp2, ir2) = _lower_chunked_c2_affine_scan_air_pair(prog, eff_splits, pfx, ep_plan)
     mb = AirModuleBuilder(c, module_name="mesh_tile_monoid_c2_chunked_air")
     mb._register(sp1, ir1)
     mb._register(sp2, ir2)
     mlib = compile_air_metallib(mb.build_ir(), c, validate=validate)
     nbytes = len(mlib)
+    swz_bits = int(eff_plan.swizzle_bits) if eff_plan is not None else 0
     reps: list[TileAirLoweringReport] = []
     for stage_idx, (sp, ir_txt) in enumerate(((sp1, ir1), (sp2, ir2)), start=1):
         reps.append(
@@ -4957,13 +4787,14 @@ def compile_chunked_c2_affine_scan_air_metallib(
                 monoid_kind="affine_scan",
                 alg_class=prog.monoid.alg_class,
                 has_contract=False,
-                has_fwht64=plan.has_fwht64,
+                has_fwht64=ep_plan.has_fwht64,
                 skip_fwht=False,
                 ir_lines=len(ir_txt.splitlines()),
                 metallib_bytes=nbytes,
                 max_wg_size=sp.max_wg_size,
                 arg_schema=sp.dyn_args,
                 split_stage=stage_idx,
+                sram_swizzle_bits=swz_bits,
             )
         )
     return mlib, reps
@@ -4979,10 +4810,13 @@ def compile_split_reduction_air_metallib(
     weight_codec: CodecExpr | None = None,
     kv_codec: CodecExpr | None = None,
     skip_fwht: bool = False,
+    plan: ParetoTilePlan | None = None,
+    node: NodeArch | None = None,
 ) -> tuple[bytes, list[TileAirLoweringReport]]:
     """Lower and compile BOTH stages of a ``SplitReductionPlan`` into ONE validated ``.metallib``."""
     if not isinstance(split_plan, SplitReductionPlan):
         raise TypeError(f"Expected SplitReductionPlan, got {type(split_plan)}")
+    eff_plan = plan if plan is not None else split_plan.original_prog.selected_plan
     pfx = _sanitize_ident(kernel_prefix or f"air_tm_{split_plan.original_prog.name}_split{split_plan.splits}")
     return compile_tile_monoid_air_metallib(
         (split_plan.stage1_partial_prog, split_plan.stage2_combine_prog),
@@ -4993,7 +4827,44 @@ def compile_split_reduction_air_metallib(
         weight_codec=(weight_codec, None),
         kv_codec=(kv_codec, None),
         skip_fwht=skip_fwht,
+        plan=(eff_plan, eff_plan),
+        node=node,
     )
+
+
+def _is_i8_exec_codomain(ec: Any) -> bool:
+    if ec == HwOperand.I8:
+        return True
+    tag = str(getattr(ec, "value", getattr(ec, "name", ec))).strip().lower()
+    return tag in ("i8", "int8", "mpp_i8")
+
+
+def _micro_supports_i8_air(prog: CodecMicroProgram, *, defer_row_scale: bool = True) -> bool:
+    from .codec_micro_ir import (
+        CombineStrataOp, DequantAtomOp, DiagonalGaugeOp, OrthoTransformOp,
+        QuantEncodeOp, ResidualSubOp, ScaleApplyOp, SliceStratumOp,
+    )
+
+    if prog.direction != "decode":
+        return False
+    _i8_atoms = {"ZERO", "LUT_I8", "LATTICE_E8_I8", "LATTICE_D4_I8", "RANS_I8", "MEALY_RANS_I8", "INT8", "INT4", "INT6"}
+    for op in prog.ops:
+        if isinstance(op, (OrthoTransformOp, QuantEncodeOp, ResidualSubOp, SliceStratumOp)):
+            return False
+        if isinstance(op, DiagonalGaugeOp) and not op.folded_into_norm:
+            return False
+        if isinstance(op, DequantAtomOp) and op.atom_kind not in _i8_atoms:
+            return False
+        if isinstance(op, ScaleApplyOp):
+            has_blk = bool(op.scale_buf and op.scale_fmt != "none")
+            has_glob = bool(op.row_scale_buf and op.global_scale_mode != "none")
+            if has_blk:
+                return False
+            if has_glob and not (defer_row_scale and op.global_scale_mode == "row_f32"):
+                return False
+        if isinstance(op, CombineStrataOp) and op.op == "fma":
+            return False
+    return True
 
 
 def lower_coded_ir_to_air(
@@ -5005,8 +4876,9 @@ def lower_coded_ir_to_air(
     from .algebra import resolve_wire_op
     from .codec_algebra import ATOM_ZERO
     from .codec_micro_ir import emit_codec_air_ssa, emit_codec_air_ssa_i8, lower_codec_expr
-    from .codec_registry import ExecCodomain
-    from .magnitude_ir import AlgContractNode, AlgCrossingNode, AlgOnlineMonoidNode, require_coded_ir
+    from .magnitude_ir import (
+        AlgContractNode, AlgCrossingNode, AlgOnlineMonoidNode, _decompose_codec_for_lowering, require_coded_ir,
+    )
 
     cir = require_coded_ir(coded_ir)
     kernels: list[dict[str, Any]] = []
@@ -5024,24 +4896,39 @@ def lower_coded_ir_to_air(
                     "payload_bytes": 0,
                 })
                 continue
-            w_prog = lower_codec_expr(rw.codec, direction="decode", skip_fwht=True)
-            x_prog = lower_codec_expr(rx.codec, direction="decode", skip_fwht=True)
-            use_i8 = rw.exec_codomain == ExecCodomain.MPP_I8
-            emit_fn = emit_codec_air_ssa_i8 if use_i8 else emit_codec_air_ssa
+            _, w_basis, w_in_had, _, _, _, _ = _decompose_codec_for_lowering(rw.codec)
+            _, x_basis, x_in_had, _, _, _, _ = _decompose_codec_for_lowering(rx.codec)
+            skip_fwht = bool(w_in_had and x_in_had and w_basis == x_basis)
+            w_prog = lower_codec_expr(rw.codec, direction="decode", skip_fwht=skip_fwht)
+            x_prog = lower_codec_expr(rx.codec, direction="decode", skip_fwht=skip_fwht)
+            use_i8_w = _is_i8_exec_codomain(rw.exec_codomain) and _micro_supports_i8_air(w_prog, defer_row_scale=True)
+            use_i8_x = _is_i8_exec_codomain(rx.exec_codomain) and _micro_supports_i8_air(x_prog, defer_row_scale=True)
+            w_ssa = (
+                emit_codec_air_ssa_i8(w_prog, f"{prefix}_{nd.node_id}_w", defer_row_scale=True)
+                if use_i8_w
+                else emit_codec_air_ssa(w_prog, f"{prefix}_{nd.node_id}_w")
+            )
+            x_ssa = (
+                emit_codec_air_ssa_i8(x_prog, f"{prefix}_{nd.node_id}_x", defer_row_scale=True)
+                if use_i8_x
+                else emit_codec_air_ssa(x_prog, f"{prefix}_{nd.node_id}_x")
+            )
+            ec_name = str(getattr(rw.exec_codomain, "name", rw.exec_codomain))
             kernels.append({
                 "node_id": nd.node_id,
                 "kind": "coded_contract",
                 "weight_codec": rw.codec.label(),
                 "act_codec": rx.codec.label(),
-                "exec_codomain": rw.exec_codomain.name,
+                "exec_codomain": ec_name,
+                "skip_fwht": skip_fwht,
                 "used_honest_default": bool(rw.used_honest_default or rx.used_honest_default),
                 "mma_intrinsic": (
                     "@__tensorops_impl_matmul2d_op_run_cooperative_dv_i8_tg_i8_i32_v2"
-                    if use_i8
-                    else "@__tensorops_impl_matmul2d_op_run_cooperative_dv_bf16_dv_bf16_f32_v2"
+                    if use_i8_w
+                    else "@__tensorops_impl_matmul2d_op_run_cooperative_dv_b16_dv_b16_f32_v2"
                 ),
-                "weight_air_ssa": emit_fn(w_prog, f"{prefix}_{nd.node_id}_w"),
-                "act_air_ssa": emit_fn(x_prog, f"{prefix}_{nd.node_id}_x"),
+                "weight_air_ssa": w_ssa,
+                "act_air_ssa": x_ssa,
             })
         elif isinstance(nd, AlgCrossingNode):
             rc = cir.representation_for(nd.node_id)
