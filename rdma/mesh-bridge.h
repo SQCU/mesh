@@ -177,7 +177,6 @@ struct link {
   uint8_t  nhi_tx_frags[MESH_NHI_WR_RING];
   uint32_t nhi_tx_h,nhi_tx_t;
   uint32_t nhi_rx_pg[MESH_NHI_WR_RING];
-  uint32_t nhi_rx_pkt_pgs[64][8];
   uint32_t nhi_rx_h,nhi_rx_t,nhi_rx_unrung;
   uint64_t nhi_path_cfg;
 };

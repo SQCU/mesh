@@ -267,6 +267,9 @@ int mesh_nhi_pin_arena(struct mesh_nhi_chan *ch, void *arena_va, uint64_t arena_
 
 	if (caps.features & MESH_NHI_FEAT_MULTI_EXT) {
 		uint64_t ext_sz = 1ULL << 30;
+		while (ext_sz < arena_bytes && ext_sz < caps.max_extent_bytes && ext_sz < (1ULL << 62)) {
+			ext_sz <<= 1;
+		}
 		const uint64_t min_ext = (caps.max_extent_bytes < (64ULL << 20)) ? (16ULL << 10) : (64ULL << 20);
 		while (ext_sz > caps.max_extent_bytes && ext_sz > min_ext) {
 			ext_sz >>= 1;

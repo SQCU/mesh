@@ -161,13 +161,26 @@ static inline void mesh_nhi_post_rx_off(struct mesh_nhi_chan *ch, uint64_t arena
 	const uint16_t m = ch->mask;
 	uint16_t p = ch->rx_prod;
 	uint64_t off = arena_off;
-	for (uint32_t f = 0; f < n_frags; f++) {
-		volatile struct mesh_nhi_desc *d = &ch->rx_ring[p];
-		d->iova = mesh_nhi_rx_iova(ch, off);
-		d->ctrl = MESH_NHI_CTRL_RS;
-		d->err = 0u;
-		off += 4096ULL;
-		p = (uint16_t)((p + 1u) & m);
+	const uint64_t last_off = arena_off + (uint64_t)(n_frags - 1u) * 4096ULL;
+	if (__builtin_expect((arena_off >> ch->ext_shift) == (last_off >> ch->ext_shift), 1)) {
+		uint64_t iova = mesh_nhi_rx_iova(ch, arena_off);
+		for (uint32_t f = 0; f < n_frags; f++) {
+			volatile struct mesh_nhi_desc *d = &ch->rx_ring[p];
+			d->iova = iova;
+			d->ctrl = MESH_NHI_CTRL_RS;
+			d->err = 0u;
+			iova += 4096ULL;
+			p = (uint16_t)((p + 1u) & m);
+		}
+	} else {
+		for (uint32_t f = 0; f < n_frags; f++) {
+			volatile struct mesh_nhi_desc *d = &ch->rx_ring[p];
+			d->iova = mesh_nhi_rx_iova(ch, off);
+			d->ctrl = MESH_NHI_CTRL_RS;
+			d->err = 0u;
+			off += 4096ULL;
+			p = (uint16_t)((p + 1u) & m);
+		}
 	}
 	ch->rx_prod = p;
 }
@@ -203,21 +216,38 @@ static inline void mesh_nhi_post_tx_off(struct mesh_nhi_chan *ch, uint64_t arena
 static inline void mesh_nhi_post_tx_bulk(struct mesh_nhi_chan *ch, uint64_t arena_off, uint32_t len) {
 	const uint16_t m = ch->mask;
 	uint16_t p = ch->tx_prod;
-	uint64_t off = arena_off;
 	uint32_t rem = len;
-	while (rem > 4096u) {
+	if (__builtin_expect((arena_off >> ch->ext_shift) == ((arena_off + len - 1u) >> ch->ext_shift), 1)) {
+		uint64_t iova = mesh_nhi_tx_iova(ch, arena_off);
+		while (rem > 4096u) {
+			volatile struct mesh_nhi_desc *d = &ch->tx_ring[p];
+			d->iova = iova;
+			d->ctrl = MESH_NHI_CTRL_SOF1 | MESH_NHI_CTRL_EOF2;
+			d->err = 0u;
+			iova += 4096ULL;
+			rem -= 4096u;
+			p = (uint16_t)((p + 1u) & m);
+		}
+		volatile struct mesh_nhi_desc *d = &ch->tx_ring[p];
+		d->iova = iova;
+		d->ctrl = MESH_NHI_CTRL_RS | MESH_NHI_CTRL_SOF1 | MESH_NHI_CTRL_EOF3 | (rem & 0xFFFu);
+		d->err = 0u;
+	} else {
+		uint64_t off = arena_off;
+		while (rem > 4096u) {
+			volatile struct mesh_nhi_desc *d = &ch->tx_ring[p];
+			d->iova = mesh_nhi_tx_iova(ch, off);
+			d->ctrl = MESH_NHI_CTRL_SOF1 | MESH_NHI_CTRL_EOF2;
+			d->err = 0u;
+			off += 4096ULL;
+			rem -= 4096u;
+			p = (uint16_t)((p + 1u) & m);
+		}
 		volatile struct mesh_nhi_desc *d = &ch->tx_ring[p];
 		d->iova = mesh_nhi_tx_iova(ch, off);
-		d->ctrl = MESH_NHI_CTRL_SOF1 | MESH_NHI_CTRL_EOF2;
+		d->ctrl = MESH_NHI_CTRL_RS | MESH_NHI_CTRL_SOF1 | MESH_NHI_CTRL_EOF3 | (rem & 0xFFFu);
 		d->err = 0u;
-		off += 4096ULL;
-		rem -= 4096u;
-		p = (uint16_t)((p + 1u) & m);
 	}
-	volatile struct mesh_nhi_desc *d = &ch->tx_ring[p];
-	d->iova = mesh_nhi_tx_iova(ch, off);
-	d->ctrl = MESH_NHI_CTRL_RS | MESH_NHI_CTRL_SOF1 | MESH_NHI_CTRL_EOF3 | (rem & 0xFFFu);
-	d->err = 0u;
 	ch->tx_prod = (uint16_t)((p + 1u) & m);
 }
 

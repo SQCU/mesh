@@ -1091,9 +1091,13 @@ def _build_tile_air(op: SolvedTileOp, art: LoweredDispatchArtifact, prog: TileMo
         pb = ctx.scratch_binding(op, "splitk_partial", b * splits * m * n * 4)
         g1 = (n, m, splits) if r1.monoid_kind == "sum" else (m, splits, b)
         g2 = (_ceil_div(n, 64), m, b) if r2.monoid_kind == "sum" else (_ceil_div(n, 32), m, b)
+        s2_ov: dict[str, _BufBinding] = {"PARTIAL": pb}
+        if any(anm == "pub_ring" for _, _, anm in r2.arg_schema):
+            out_b = ctx.edge_binding(op.out_edges[0])
+            s2_ov.update({"pub_ring": out_b, "pub_done": out_b, "pub_cfg": out_b})
         return [
             _MetalKernelDispatch(f"{op.op_id}__stage1", art.isa, pipes[r1.kernel_name], g1, (max(32, int(r1.max_wg_size)), 1, 1), ctx.bind_from_arg_schema(op, r1.arg_schema, named_overrides={"PARTIAL": pb})),
-            _MetalKernelDispatch(f"{op.op_id}__stage2", art.isa, pipes[r2.kernel_name], g2, (max(32, int(r2.max_wg_size)), 1, 1), ctx.bind_from_arg_schema(op, r2.arg_schema, named_overrides={"PARTIAL": pb})),
+            _MetalKernelDispatch(f"{op.op_id}__stage2", art.isa, pipes[r2.kernel_name], g2, (max(32, int(r2.max_wg_size)), 1, 1), ctx.bind_from_arg_schema(op, r2.arg_schema, named_overrides=s2_ov), arg_schema=tuple(r2.arg_schema)),
         ]
 
     rep = art.air_reports[0]
@@ -1285,6 +1289,7 @@ _FUSIBLE_PUB_ISAS = frozenset({
     LoweringISA.APPLE_AIR_NAX_FULLK,
     LoweringISA.APPLE_AIR_NAX_KS4,
     LoweringISA.APPLE_AIR_SG8X8,
+    LoweringISA.APPLE_AIR_SPLIT_REDUCE,
     LoweringISA.APPLE_AIR_SIMT,
 })
 _DEFAULT_GEN_SLOTS = 4
@@ -1638,15 +1643,22 @@ class CompiledMetalSolvedGraph:
             gen_p_binds: list[tuple[tuple[int, MetalBuffer, int], ...]] = []
             for g in range(self._gen_slots):
                 if p_disp.arg_schema:
-                    gb = ctx.bind_from_arg_schema(
-                        p_op, p_disp.arg_schema,
-                        named_overrides={
-                            "Y": _BufBinding(crossing.tx_bufs[g], 0, crossing.tx_bufs[g].nbytes),
-                            "pub_ring": _BufBinding(session.gpu_ring_buf, session.gpu_ring_bias, session.gpu_ring_buf.nbytes),
-                            "pub_done": _BufBinding(crossing.pub_done_bufs[g], 0, crossing.pub_done_bufs[g].nbytes),
-                            "pub_cfg": _BufBinding(crossing.pub_cfg_bufs[g], 0, crossing.pub_cfg_bufs[g].nbytes),
-                        },
-                    )
+                    overrides: dict[str, _BufBinding] = {
+                        "Y": _BufBinding(crossing.tx_bufs[g], 0, crossing.tx_bufs[g].nbytes),
+                        "pub_ring": _BufBinding(session.gpu_ring_buf, session.gpu_ring_bias, session.gpu_ring_buf.nbytes),
+                        "pub_done": _BufBinding(crossing.pub_done_bufs[g], 0, crossing.pub_done_bufs[g].nbytes),
+                        "pub_cfg": _BufBinding(crossing.pub_cfg_bufs[g], 0, crossing.pub_cfg_bufs[g].nbytes),
+                    }
+                    b_by_idx = {idx: (buf, off) for idx, buf, off in p_disp.buffer_bindings}
+                    buf_slot = 0
+                    for ak, _aty, anm in p_disp.arg_schema:
+                        if ak not in ("buf_r", "buf_w", "buf_rw", "const_f32"):
+                            continue
+                        if anm == "PARTIAL" and buf_slot in b_by_idx:
+                            pb_buf, pb_off = b_by_idx[buf_slot]
+                            overrides["PARTIAL"] = _BufBinding(pb_buf, pb_off, pb_buf.nbytes - pb_off)
+                        buf_slot += 1
+                    gb = ctx.bind_from_arg_schema(p_op, p_disp.arg_schema, named_overrides=overrides)
                 else:
                     y_slot = len(p_op.in_edges)
                     base_b = [(idx, b, off) for idx, b, off in p_disp.buffer_bindings if idx != y_slot]
@@ -1665,11 +1677,14 @@ class CompiledMetalSolvedGraph:
             crossing = session.register_crossing(
                 op_id=op.op_id, fused_producer_op_id=None,
                 xfer_bytes=xfer_bytes, total_elems=total_elems, dtype_str=dtype_str, monoid_kind=mk,
-                grid_x=ppf, grid_y=1, can_strip=True, forced_strips=self._forced_strip_count,
+                grid_x=ppf, grid_y=1, can_strip=False, forced_strips=self._forced_strip_count,
             )
 
-        blob, (kick_nm, fold_nm) = compile_mesh0_direct_transfer_metallib(dtype=dtype_str, monoid_kind=mk, validate=True)
-        pmap = self.device.compile_metallib_pipelines(blob, (kick_nm, fold_nm), target_arch=self.node_arch.sku_id, toolchain_hash="mesh0_direct_ring_ext1g_v2")
+        local_cached = fused_prod_id is None
+        blob, (kick_nm, fold_nm) = compile_mesh0_direct_transfer_metallib(
+            dtype=dtype_str, monoid_kind=mk, local_cached=local_cached, validate=True,
+        )
+        pmap = self.device.compile_metallib_pipelines(blob, (kick_nm, fold_nm), target_arch=self.node_arch.sku_id, toolchain_hash="mesh0_direct_ring_ext1g_v3")
         self._pipelines.extend(pmap.values())
 
         out_dispatches: list[_MetalKernelDispatch] = []
@@ -1696,7 +1711,7 @@ class CompiledMetalSolvedGraph:
             (
                 (0, session.table_buf, session.table_bias),
                 (1, session.extent_va_buf, 0),
-                (2, crossing.tx_bufs[g], 0),
+                (2, in_b.buf, in_b.offset) if local_cached else (2, crossing.tx_bufs[g], 0),
                 (3, out_b.buf, out_b.offset),
                 (4, crossing.land_idx_bufs[g], 0),
                 (5, crossing.await_cfg_bufs[g], 0),

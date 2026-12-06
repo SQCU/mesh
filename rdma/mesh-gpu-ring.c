@@ -234,8 +234,6 @@ int mesh_static_direct_build_ex(struct mesh_ctx *ctx,const struct mesh_xfer *xfe
   for(uint32_t p=0;p<MESH_PORTS;p++){head_dp[p]=tail_dp[p]=cur_dp[p]=MESH_PAGE_NONE;cur_n[p]=cur_wrs[p]=0;}
   const int allow_mp=(allow_multipath!=0);
 
-  /* Per-destination round-robin cursor so parallel cables & disjoint relays stripe evenly! */
-  uint32_t dst_ids[MESH_SWITCH_N]={0},dst_rr[MESH_SWITCH_N]={0},n_dsts=0;
   uint32_t n_desc=0;
 
   struct mesh_xfer *tail_x=(struct mesh_xfer *)malloc((size_t)count*sizeof *tail_x);
@@ -260,10 +258,7 @@ int mesh_static_direct_build_ex(struct mesh_ctx *ctx,const struct mesh_xfer *xfe
           if(!pc)continue;
           const int has_direct=(nblist[0]==dn);
           if(pass==0 && !has_direct)continue;
-          uint32_t di=n_dsts;
-          for(uint32_t u=0;u<n_dsts;u++)if(dst_ids[u]==dn){di=u;break;}
-          if(di==n_dsts && n_dsts<MESH_SWITCH_N){dst_ids[n_dsts]=dn;dst_rr[n_dsts]=0;n_dsts++;}
-          const uint32_t rr=(di<MESH_SWITCH_N)?(dst_rr[di]++):0u;
+          const uint32_t rr=(s>>3);
           const uint32_t sel=rr%pc;
           const uint32_t nb=nblist[sel];
           uint32_t tp=plist[sel];
@@ -365,11 +360,7 @@ int mesh_static_direct_build_ex(struct mesh_ctx *ctx,const struct mesh_xfer *xfe
         if(tp!=UINT32_MAX)break;
       }
       if(tp==UINT32_MAX){
-        uint32_t di=n_dsts;
-        for(uint32_t u=0;u<n_dsts;u++)if(dst_ids[u]==x.dst_node){di=u;break;}
-        if(di==n_dsts && n_dsts<MESH_SWITCH_N){dst_ids[n_dsts]=x.dst_node;dst_rr[n_dsts]=0;n_dsts++;}
-        const uint32_t rr=(di<MESH_SWITCH_N)?(dst_rr[di]++):0u;
-        tp=plist[rr%n_dir];
+        tp=plist[x.src_page%n_dir];
       }
       if(reuse_k!=UINT32_MAX){
         struct mesh_wire_desc *bd=mesh_desc_at(m,inl_dp[tp]);

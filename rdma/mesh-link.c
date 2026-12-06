@@ -300,6 +300,18 @@ static void switch_receives(struct link *l,uint32_t j){
     uint32_t page[RECEIVE_BATCH],n=0;
     if(f==1u){
       n=mesh_page_alloc_batch(M,page,want,poller_seed(l));
+    }else if(l->direct_nhi && f==2u){
+      while(n+4u<=want){
+        const uint32_t base=mesh_page_alloc_run(M,8u,poller_seed(l));
+        if(base==MESH_PAGE_NONE)break;
+        page[n]=base;page[n+1u]=base+2u;page[n+2u]=base+4u;page[n+3u]=base+6u;
+        n+=4u;
+      }
+      for(;n<want;n++){
+        const uint32_t base=mesh_page_alloc_run(M,2u,poller_seed(l));
+        if(base==MESH_PAGE_NONE)break;
+        page[n]=base;
+      }
     }else{
       for(;n<want;n++){
         const uint32_t base=mesh_page_alloc_run(M,f,poller_seed(l));
@@ -705,7 +717,6 @@ static int link_receive(struct link *l,uint32_t served,const uint64_t *line){
     struct mesh_switch_lane *x=sw->lane+switch_lane(l->index,j);
     uint32_t h=0u;
     if(l->direct_nhi){
-      const uint32_t pi=(uint32_t)done[i].wr_id;
       const uint32_t slots=(f==8u)?4u:1u;
       struct mesh_switch_lane *x0=sw->lane+switch_lane(l->index,0u);
       const uint64_t rx_done0=atomic_load_explicit(&x0->rx_done,memory_order_relaxed)+slots;
@@ -714,11 +725,8 @@ static int link_receive(struct link *l,uint32_t served,const uint64_t *line){
       atomic_store_explicit(&lanes_of(l,0u)->posts[1].done[0],l->lane[0].got,memory_order_relaxed);
       atomic_fetch_add_explicit(&x->landed,1,memory_order_relaxed);
       MESH_SWITCH_COUNT(sw,l->index,landed,1);
-      if(f==8u){
-        memcpy(l->rx_data_q[l->rx_data_t++%MESH_SWITCH_FLIGHT],l->nhi_rx_pkt_pgs[pi],8u*sizeof(uint32_t));
-        continue;
-      }
-      h=l->nhi_rx_pkt_pgs[pi][0];
+      if(f==8u)continue;
+      h=(uint32_t)done[i].wr_id;
     }else{
       h=x->rx_ring[done[i].wr_id%MESH_SWITCH_FLIGHT];
       const uint64_t rx_done=atomic_load_explicit(&x->rx_done,memory_order_relaxed)+1;
@@ -1683,18 +1691,31 @@ static int nhi_post_rx(struct link *l,uint32_t j,const uint32_t *page,uint32_t n
   (void)first;
   if(j!=0u){*made=0u;return 0;}
   struct mesh_nhi_chan *ch=&l->nhi[0];
+  const uint16_t m=ch->mask;
   uint32_t posted=0;
   int error=0;
-  for(uint32_t k=0;k<n;k++){
-    const uint32_t inflight=(uint32_t)(((uint16_t)(ch->rx_prod-ch->rx_cons))&ch->mask);
+  for(uint32_t k=0;k<n;){
+    const uint32_t inflight=(uint32_t)(((uint16_t)(ch->rx_prod-ch->rx_cons))&m);
+    if(k+4u<=n && page[k+1u]==page[k]+2u && page[k+2u]==page[k]+4u && page[k+3u]==page[k]+6u &&
+       inflight+8u<ch->ring_size && (l->nhi_rx_t-l->nhi_rx_h)+4u<=MESH_NHI_WR_RING){
+      const uint16_t p0=ch->rx_prod;
+      const uint32_t base=page[k];
+      for(uint32_t u=0u;u<8u;u++)l->nhi_rx_pg[(uint16_t)((p0+u)&m)]=base+u;
+      mesh_nhi_post_rx_off(ch,(uint64_t)base*MESH_PAGE_BYTES,8u);
+      l->nhi_rx_t+=4u;
+      posted+=4u;
+      k+=4u;
+      continue;
+    }
     if(inflight+2u>=ch->ring_size || (l->nhi_rx_t-l->nhi_rx_h)>=MESH_NHI_WR_RING){error=ENOBUFS;break;}
     const uint16_t p0=ch->rx_prod;
-    const uint16_t p1=(uint16_t)((p0+1u)&ch->mask);
+    const uint16_t p1=(uint16_t)((p0+1u)&m);
     l->nhi_rx_pg[p0]=page[k];
     l->nhi_rx_pg[p1]=page[k]+1u;
     mesh_nhi_post_rx_off(ch,(uint64_t)page[k]*MESH_PAGE_BYTES,2u);
     l->nhi_rx_t++;
     posted++;
+    k++;
   }
   if(posted){
     l->nhi_rx_unrung+=posted;
@@ -1869,32 +1890,31 @@ static int nhi_poll_rx(struct link *l,uint32_t served,struct ibv_wc *done,int ca
     const uint16_t base=ch->rx_cons;
     uint32_t nf=0u;
     int incomplete=0;
-    uint32_t fctrl[8];
+    uint64_t fce[8];
     for(uint32_t k=0u;k<8u;k++){
       const uint16_t idx=(uint16_t)((base+k)&mask);
-      const uint32_t fc=__atomic_load_n(&ch->rx_ring[idx].ctrl,__ATOMIC_RELAXED);
+      const uint64_t ce=__atomic_load_n((const volatile uint64_t *)&ch->rx_ring[idx].ctrl,__ATOMIC_RELAXED);
+      const uint32_t fc=(uint32_t)ce;
       if((fc&MESH_NHI_CTRL_DD)==0u){incomplete=1;break;}
-      fctrl[k]=fc;
+      fce[k]=ce;
       if((fc&0xF000u)==MESH_NHI_CTRL_EOF3){nf=k+1u;break;}
     }
     if(incomplete)break;
     if(!fenced){__asm__ volatile("dmb ishld" ::: "memory");fenced=1;}
     if(nf==2u){
-      const uint16_t i1=(uint16_t)((base+1u)&mask);
-      l->nhi_rx_pkt_pgs[count][0]=l->nhi_rx_pg[base];
-      l->nhi_rx_pkt_pgs[count][1]=l->nhi_rx_pg[i1];
-      const uint32_t c0=fctrl[0],c1=fctrl[1];
-      const uint32_t e0=ch->rx_ring[base].err,e1=ch->rx_ring[i1].err;
+      const uint32_t c0=(uint32_t)fce[0],e0=(uint32_t)(fce[0]>>32);
+      const uint32_t c1=(uint32_t)fce[1],e1=(uint32_t)(fce[1]>>32);
       const uint32_t l0=(c0&0xFFFu)?(c0&0xFFFu):4096u;
       const uint32_t l1=(c1&0xFFFu)?(c1&0xFFFu):4096u;
       const int bad=(e0!=0u || e1!=0u ||
                      ((c0|c1)&(MESH_NHI_CTRL_CRC_ERR|MESH_NHI_CTRL_RS))!=0u ||
                      (c0&0xF000u)==MESH_NHI_CTRL_EOF3 || (c1&0xF000u)!=MESH_NHI_CTRL_EOF3);
+      const uint32_t pg0=l->nhi_rx_pg[base];
       ch->rx_cons=(uint16_t)((base+2u)&mask);
       l->nhi_rx_h+=1u;
       const int ok=(!bad && l0>0u && l1>0u && l0<=MESH_PAGE_BYTES && l1<=MESH_PAGE_BYTES);
       done[count]=(struct ibv_wc){
-        .wr_id=(uint64_t)count,
+        .wr_id=(uint64_t)pg0,
         .status=ok?IBV_WC_SUCCESS:IBV_WC_GENERAL_ERR,
         .byte_len=l0+l1,
         .imm_data=(l0&0xFFFFu)|((l1&0xFFFFu)<<16),
@@ -1904,18 +1924,21 @@ static int nhi_poll_rx(struct link *l,uint32_t served,struct ibv_wc *done,int ca
     }else if(nf==8u){
       uint32_t rb=0u,bad=0u;
       for(uint32_t k=0u;k<8u;k++){
-        const uint16_t idx=(uint16_t)((base+k)&mask);
-        l->nhi_rx_pkt_pgs[count][k]=l->nhi_rx_pg[idx];
-        const uint32_t fc=fctrl[k];
-        const uint32_t fe=ch->rx_ring[idx].err;
+        const uint32_t fc=(uint32_t)fce[k];
+        const uint32_t fe=(uint32_t)(fce[k]>>32);
         rb+=(fc&0xFFFu)?(fc&0xFFFu):4096u;
         bad|=fe | (fc&(MESH_NHI_CTRL_CRC_ERR|MESH_NHI_CTRL_RS));
+      }
+      const int ok=(bad==0u && rb==8u*MESH_PAGE_BYTES);
+      if(__builtin_expect(ok,1)){
+        uint32_t *dst=l->rx_data_q[l->rx_data_t++%MESH_SWITCH_FLIGHT];
+        for(uint32_t k=0u;k<8u;k++)dst[k]=l->nhi_rx_pg[(uint16_t)((base+k)&mask)];
       }
       ch->rx_cons=(uint16_t)((base+8u)&mask);
       l->nhi_rx_h+=4u;
       done[count]=(struct ibv_wc){
-        .wr_id=(uint64_t)count,
-        .status=(bad!=0u || rb!=8u*MESH_PAGE_BYTES)?IBV_WC_GENERAL_ERR:IBV_WC_SUCCESS,
+        .wr_id=0u,
+        .status=ok?IBV_WC_SUCCESS:IBV_WC_GENERAL_ERR,
         .byte_len=rb,
         .qp_num=l->qpn[1],
       };

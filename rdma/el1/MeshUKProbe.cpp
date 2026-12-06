@@ -17,8 +17,8 @@
 #define MESH_UK_MAX_ITER 64u
 #define MESH_UK_MAX_PIN_BYTES (256ULL * 1024ULL * 1024ULL)
 #define MESH_UK_MAX_ARENA_EXTENTS 128u
-#define MESH_UK_MAX_EXTENT_BYTES (1ULL << 30)
-#define MESH_UK_VER_PACKED ((0ULL << 32) | (7ULL << 16) | 1ULL)
+#define MESH_UK_MAX_EXTENT_BYTES (256ULL << 30)
+#define MESH_UK_VER_PACKED ((0ULL << 32) | (7ULL << 16) | 2ULL)
 #define MESH_UK_FEATURES 0x1FULL
 #define MESH_UK_WIRE_POOL 16u
 
@@ -2898,7 +2898,7 @@ extern kern_return_t _start(kmod_info_t *ki, void *data);
 extern kern_return_t _stop(kmod_info_t *ki, void *data);
 
 __attribute__((visibility("default")))
-KMOD_EXPLICIT_DECL(io.mesh.MeshUKProbe, "0.7.0", _start, _stop)
+KMOD_EXPLICIT_DECL(io.mesh.MeshUKProbe, "0.7.2", _start, _stop)
 
 __private_extern__ kmod_start_func_t *_realmain = 0;
 __private_extern__ kmod_stop_func_t *_antimain = 0;

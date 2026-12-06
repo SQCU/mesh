@@ -585,6 +585,7 @@ def compile_mesh0_direct_transfer_metallib(
     *,
     dtype: str = "bf16",
     monoid_kind: str = "c0_sum",
+    local_cached: bool = False,
     validate: bool = True,
 ) -> tuple[bytes, tuple[str, str]]:
     """Compile pure-AIR64 waitless `/mesh0` DIRECT_RING stage-kick + page-streaming await-fold kernels."""
@@ -596,7 +597,7 @@ def compile_mesh0_direct_transfer_metallib(
     if mk not in ("c0_sum", "c0_max", "c0_min", "overwrite"):
         raise ValueError(f"Unsupported /mesh0 direct await-fold monoid_kind={monoid_kind!r}")
     out_ty = "float" if is_f32 else "bfloat"
-    tag = f"{'f32' if is_f32 else 'bf16'}_{mk}"
+    tag = f"{'f32' if is_f32 else 'bf16'}_{mk}{'_lc' if local_cached else ''}"
     kick_name = f"air_mesh0_direct_stage_kick_{tag}"
     fold_name = f"air_mesh0_await_fold_{tag}"
 
@@ -645,19 +646,22 @@ st_x:
 """
     sp_kick = AirKernelSpec(kick_name, "air_dyn", 32, k_args)
 
-    # 2. Page-streaming in-GPU W[land_idx] spin-await + 1 GiB extent-table coherent load + monoid fold.
-    # TABLE and LOCAL_IN MUST be buf_rw (no readonly) so AGX never RO-caches live DMA/coherent words.
+    # 2. Page-streaming in-GPU W[land_idx] spin-await + hoisted 1 GiB extent-table VA + monoid fold.
+    # TABLE MUST be buf_rw; LOCAL_IN uses cached buf_r when pointing at normal GPU-written SRC.
+    local_in_arg_kind = "buf_r" if local_cached else "buf_rw"
+    local_in_param = "i64 addrspace(1)* nocapture noundef readonly %LOCAL_IN" if local_cached else "i64 addrspace(1)* noundef %LOCAL_IN"
+    local_in_load = "  %lw = load i64, i64 addrspace(1)* %lp, align 8" if local_cached else "  %lw = call i64 @air.load.system_coherent.volatile.i64.p1i64(i64 addrspace(1)* noundef align 8 %lp) #9"
     f_args = (
         ("buf_rw", "i64", "TABLE"),
         ("buf_r", "i64", "EXTENT_VA"),
-        ("buf_rw", "i64", "LOCAL_IN"),
+        (local_in_arg_kind, "i64", "LOCAL_IN"),
         ("buf_w", out_ty, "OUT"),
         ("buf_r", "i32", "LAND_IDXS"),
         ("buf_r", "i32", "CFG"),
         ("lane", "", "lane"),
         ("group_u1", "", "group"),
     )
-    tg_sym = f"@tg_{fold_name}_phys"
+    tg_sym = f"@tg_{fold_name}_rva"
     n_el = 2 if is_f32 else 4
 
     def _unpack(w_var: str, pfx: str) -> tuple[str, tuple[str, ...]]:
@@ -758,8 +762,8 @@ st_x:
     stores_ir = "\n".join(store_blocks)
 
     ir_fold = f"""
-{tg_sym} = internal addrspace(3) global [32 x i32] undef, align 16
-define void @{fold_name}(i64 addrspace(1)* noundef %TABLE, i64 addrspace(1)* nocapture noundef readonly %EXTENT_VA, i64 addrspace(1)* noundef %LOCAL_IN, {out_ty} addrspace(1)* nocapture noundef writeonly %OUT, i32 addrspace(1)* nocapture noundef readonly %LAND_IDXS, i32 addrspace(1)* nocapture noundef readonly %CFG, i32 noundef %lane, i32 noundef %group) local_unnamed_addr #0 {{
+{tg_sym} = internal addrspace(3) global [32 x i64] undef, align 16
+define void @{fold_name}(i64 addrspace(1)* noundef %TABLE, i64 addrspace(1)* nocapture noundef readonly %EXTENT_VA, {local_in_param}, {out_ty} addrspace(1)* nocapture noundef writeonly %OUT, i32 addrspace(1)* nocapture noundef readonly %LAND_IDXS, i32 addrspace(1)* nocapture noundef readonly %CFG, i32 noundef %lane, i32 noundef %group) local_unnamed_addr #0 {{
 entry:
   %c0p = getelementptr inbounds i32, i32 addrspace(1)* %CFG, i64 0
   %exp_ep = load i32, i32 addrspace(1)* %c0p, align 4
@@ -809,9 +813,17 @@ spin_st:
   br i1 %sp_more, label %spin_h, label %spin_hit
 spin_hit:
   %pp = sub i32 %wlo, 1
+  %rext = lshr i32 %pp, 18
+  %rext64 = zext i32 %rext to i64
+  %rvap = getelementptr inbounds i64, i64 addrspace(1)* %EXTENT_VA, i64 %rext64
+  %rbase = load i64, i64 addrspace(1)* %rvap, align 8
+  %rpe = and i32 %pp, 262143
+  %rpe64 = zext i32 %rpe to i64
+  %rpb = shl nuw i64 %rpe64, 12
+  %rpva = add i64 %rbase, %rpb
   %ap64 = zext i32 %ap to i64
-  %tgp = getelementptr inbounds [32 x i32], [32 x i32] addrspace(3)* {tg_sym}, i64 0, i64 %ap64
-  store i32 %pp, i32 addrspace(3)* %tgp, align 4
+  %tgp = getelementptr inbounds [32 x i64], [32 x i64] addrspace(3)* {tg_sym}, i64 0, i64 %ap64
+  store i64 %rpva, i64 addrspace(3)* %tgp, align 8
   br label %aw_l
 aw_l:
   %ap_n = add nuw i32 %ap, 1
@@ -833,7 +845,7 @@ fl_b:
   %fq64 = zext i32 %fqin to i64
   %lqw = add nuw i64 %fpg_qw, %fq64
   %lp = getelementptr inbounds i64, i64 addrspace(1)* %LOCAL_IN, i64 %lqw
-  %lw = call i64 @air.load.system_coherent.volatile.i64.p1i64(i64 addrspace(1)* noundef align 8 %lp) #9
+{local_in_load}
 {lu_ir}
   br label %pf_h
 pf_h:
@@ -843,18 +855,10 @@ pf_h:
   br i1 %fp_ok, label %pf_b, label %pf_x
 pf_b:
   %fp64 = zext i32 %fp to i64
-  %ftgp = getelementptr inbounds [32 x i32], [32 x i32] addrspace(3)* {tg_sym}, i64 0, i64 %fp64
-  %rpp = load i32, i32 addrspace(3)* %ftgp, align 4
-  %rext = lshr i32 %rpp, 18
-  %rext64 = zext i32 %rext to i64
-  %rvap = getelementptr inbounds i64, i64 addrspace(1)* %EXTENT_VA, i64 %rext64
-  %rbase = load i64, i64 addrspace(1)* %rvap, align 8
-  %rpe = and i32 %rpp, 262143
-  %rpe64 = zext i32 %rpe to i64
-  %rpb = shl nuw i64 %rpe64, 12
+  %ftgp = getelementptr inbounds [32 x i64], [32 x i64] addrspace(3)* {tg_sym}, i64 0, i64 %fp64
+  %rpva_l = load i64, i64 addrspace(3)* %ftgp, align 8
   %rqwb = shl nuw i64 %fq64, 3
-  %roff = add nuw i64 %rpb, %rqwb
-  %rva = add i64 %rbase, %roff
+  %rva = add i64 %rpva_l, %rqwb
   %rap = inttoptr i64 %rva to i64 addrspace(1)*
   %rw = call i64 @air.load.system_coherent.volatile.i64.p1i64(i64 addrspace(1)* noundef align 8 %rap) #9
 {ru_ir}
