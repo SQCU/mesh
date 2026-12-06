@@ -1437,7 +1437,17 @@ class CompiledMetalSolvedGraph:
 
             if not isinstance(graph_or_solved, MeshIRGraph):
                 raise TypeError(f"Expected SolvedTileGraph or MeshIRGraph, got {type(graph_or_solved).__name__}")
+            _unpinned_wc_nodes = [
+                nd for nd in graph_or_solved.nodes
+                if isinstance(getattr(nd, "attrs", None), dict)
+                and "wire_codec" not in nd.attrs
+                and "wire_mode" not in nd.attrs
+                and "wire_codec_expr" not in nd.attrs
+            ]
             lift_mesh_ir_to_tile_graph(graph_or_solved)
+            for _nd in _unpinned_wc_nodes:
+                _nd.attrs.pop("wire_codec", None)
+                _nd.attrs.pop("wire_codec_expr", None)
             _tx_kinds = (
                 MG_OP_ALLREDUCE, MG_OP_ROUTER_SUBSPACE_ALLREDUCE, MG_OP_EP_RDMA_DISPATCH,
                 MG_OP_EP_RDMA_COMBINE, MG_OP_HIER_SOFTMAX_REDUCE, MG_OP_WEIGHT_RING_FETCH,

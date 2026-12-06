@@ -1570,12 +1570,7 @@ def _solve_collective_plans_into_ledger(
         raw_wce = op_a.get("wire_codec_expr") or ir_a.get("wire_codec_expr")
         raw_wc = op_a.get("wire_codec", op_a.get("wire_mode", ir_a.get("wire_codec", ir_a.get("wire_mode"))))
         pinned_wc: str | None = None
-        if isinstance(raw_wce, CodecExpr):
-            wire_ratio = max(0.25, float(effective_bpe(raw_wce)) / 8.0)
-            leaf_w = _codec_leaf(raw_wce)
-            is_packed_wire = not (isinstance(leaf_w, CodecAtom) and leaf_w.kind in (AtomKind.BF16, AtomKind.FP32))
-            pinned_wc = "fp32" if elem_b == 4 else "bf16"
-        elif isinstance(raw_wc, str) and raw_wc.strip():
+        if isinstance(raw_wc, str) and raw_wc.strip():
             wc_low = raw_wc.strip().lower()
             if wc_low in ("bf16", "f16", "fp16"):
                 wire_ratio, is_packed_wire, pinned_wc = 2.0, False, "bf16"
@@ -1591,6 +1586,16 @@ def _solve_collective_plans_into_ledger(
                 leaf_w = _codec_leaf(inf_wce)
                 is_packed_wire = not (isinstance(leaf_w, CodecAtom) and leaf_w.kind in (AtomKind.BF16, AtomKind.FP32))
                 pinned_wc = "bf16" if elem_b == 2 else "fp32"
+        elif isinstance(raw_wce, CodecExpr):
+            wire_ratio = max(0.25, float(effective_bpe(raw_wce)) / 8.0)
+            leaf_w = _codec_leaf(raw_wce)
+            is_packed_wire = not (isinstance(leaf_w, CodecAtom) and leaf_w.kind in (AtomKind.BF16, AtomKind.FP32))
+            if isinstance(leaf_w, CodecAtom) and leaf_w.kind == AtomKind.INT8:
+                pinned_wc = "had8"
+            elif isinstance(leaf_w, CodecAtom) and leaf_w.kind == AtomKind.INT6:
+                pinned_wc = "had6_pk"
+            else:
+                pinned_wc = "fp32" if elem_b == 4 else "bf16"
         else:
             wire_ratio = max(0.25, float(in_e.state.bytes_per_elem))
             is_packed_wire = bool(in_e.state.is_quantized)
