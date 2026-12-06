@@ -22,11 +22,17 @@ from __future__ import annotations
 
 import heapq
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
+
+from .abi_schema import (
+    EDGE_BUFFER_ALIGN_BYTES,
+    align_up_bytes,
+    tail_scale_offset_bytes,
+)
 
 from .codec_algebra import (
     ATOM_FP4_E2M1,
@@ -79,6 +85,7 @@ from .codec_registry import (
     ExecCodomain,
     NoFeasiblePlanError,
     OrthoBasis,
+    OrthoKind,
     StorageCodec,
 )
 from .hardware_model import (
@@ -93,6 +100,9 @@ from .hardware_model import (
     get_node_arch,
     solve_tile_plan,
 )
+
+if TYPE_CHECKING:
+    from .graph_lowering_dp import SolvedTileGraph
 
 # Exact 16-level standard-Gaussian Lloyd-Max codebook matching rdma/mesh-kvcodec.h:353
 LLOYD_MAX_G16: tuple[float, ...] = (
@@ -1204,8 +1214,8 @@ def quantize_block64_ldlq(
     else:
         fb_rows = None
 
-    use_lut = codebook is not None
-    if use_lut:
+    cb: torch.Tensor | None = None
+    if codebook is not None:
         cb = torch.tensor(list(codebook), dtype=torch.float32, device=w.device)
         # Quantize scale to FP16 before LDLQ so error diffusion compensates scale rounding too.
         scales_raw = w_blks.pow(2).mean(dim=-1).sqrt().clamp_min(1e-8)
@@ -1223,7 +1233,7 @@ def quantize_block64_ldlq(
     if fb_rows is None:
         # Vectorized RTN fast path (no sequential column dependence).
         z = w_blks * inv_s.unsqueeze(-1)
-        if use_lut:
+        if cb is not None:
             idx = (z.unsqueeze(-1) - cb).abs().argmin(dim=-1)
             q_out = cb[idx] * scales.unsqueeze(-1)
             codes = idx.to(torch.int32)
@@ -1240,7 +1250,7 @@ def quantize_block64_ldlq(
     for j in range(64):
         col = work[:, :, j]  # [N, n_blks]
         z = col * inv_s
-        if use_lut:
+        if cb is not None:
             # Nearest Lloyd-Max centroid lookup
             idx = (z.unsqueeze(-1) - cb).abs().argmin(dim=-1)
             q_val = cb[idx] * scales
@@ -1806,8 +1816,18 @@ def pack_codec_expr(
         w_base = dequant_codec_tree(base_tree)
         if cur.rank_r > 0:
             res_info = pack_residual_svd_mmse(w_f, w_base, rank_r=int(cur.rank_r), mmse_gauge=bool(cur.mmse_gauge))
-            u_res = (res_info["u_int"].float() * res_info["u_scale"].unsqueeze(0)).to(torch.bfloat16).contiguous()
-            v_res = (res_info["v_int"].float() * res_info["v_scale"].unsqueeze(1)).to(torch.bfloat16).contiguous()
+            u_int = res_info["u_int"]
+            u_scale = res_info["u_scale"]
+            v_int = res_info["v_int"]
+            v_scale = res_info["v_scale"]
+            assert (
+                isinstance(u_int, torch.Tensor)
+                and isinstance(u_scale, torch.Tensor)
+                and isinstance(v_int, torch.Tensor)
+                and isinstance(v_scale, torch.Tensor)
+            )
+            u_res = (u_int.float() * u_scale.unsqueeze(0)).to(torch.bfloat16).contiguous()
+            v_res = (v_int.float() * v_scale.unsqueeze(1)).to(torch.bfloat16).contiguous()
             return PackedCodecTree(
                 kind="residual",
                 expr=expr,
@@ -2470,6 +2490,371 @@ def solve_representations(
     return _CertifiedCodedIR()
 
 
+# ---------------------------------------------------------------------------
+# 3. Unified Offline Weight Packing for SolvedTileGraph (#23)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class PackedWeightEntry:
+    """Offline-packed metadata for one parameter/weight edge in ``SolvedTileGraph``."""
+
+    edge_name: str
+    state_dict_key: str
+    shape: tuple[int, ...]
+    num_elems: int
+    codec_label: str
+    exec_codomain: str
+    basis: str
+    fwht64_absorbed: bool
+    raw_bytes: int
+    packed_bytes: int
+    aligned_bytes: int
+    byte_offset: int
+    tail_scale_offset_bytes: int | None
+    align_bytes: int = EDGE_BUFFER_ALIGN_BYTES
+    storage_dtype: str = "bf16"
+    scale_count: int = 0
+
+
+@dataclass(frozen=True)
+class PackedWeightBundle:
+    """Deterministic offline-packed weight bundle for a ``SolvedTileGraph``."""
+
+    node_sku: str
+    packed_tensors: dict[str, Any]
+    entries: dict[str, PackedWeightEntry]
+    packed_bytes: int
+    raw_bytes: int
+    aligned_packed_bytes: int = 0
+    fwht64_absorbed_edges: tuple[str, ...] = ()
+    align_bytes: int = EDGE_BUFFER_ALIGN_BYTES
+
+    @property
+    def compression_ratio(self) -> float:
+        if self.packed_bytes <= 0:
+            return 1.0
+        return float(self.raw_bytes) / float(self.packed_bytes)
+
+    def to_summary_dict(self) -> dict[str, Any]:
+        """Return a JSON-serializable summary of packed weights and byte offsets."""
+        return {
+            "node_sku": self.node_sku,
+            "num_weights": len(self.entries),
+            "raw_bytes": int(self.raw_bytes),
+            "packed_bytes": int(self.packed_bytes),
+            "aligned_packed_bytes": int(self.aligned_packed_bytes),
+            "compression_ratio": round(self.compression_ratio, 4),
+            "align_bytes": int(self.align_bytes),
+            "fwht64_absorbed_edges": list(self.fwht64_absorbed_edges),
+            "entries": {
+                k: {
+                    "state_dict_key": e.state_dict_key,
+                    "shape": list(e.shape),
+                    "num_elems": int(e.num_elems),
+                    "codec_label": e.codec_label,
+                    "exec_codomain": e.exec_codomain,
+                    "basis": e.basis,
+                    "fwht64_absorbed": e.fwht64_absorbed,
+                    "raw_bytes": int(e.raw_bytes),
+                    "packed_bytes": int(e.packed_bytes),
+                    "aligned_bytes": int(e.aligned_bytes),
+                    "byte_offset": int(e.byte_offset),
+                    "tail_scale_offset_bytes": e.tail_scale_offset_bytes,
+                    "align_bytes": int(e.align_bytes),
+                    "storage_dtype": e.storage_dtype,
+                    "scale_count": int(e.scale_count),
+                }
+                for k, e in self.entries.items()
+            },
+        }
+
+
+def _resolve_weight_state_dict_key(
+    edge_name: str,
+    state_dict: Mapping[str, Any],
+    weight_key_map: Mapping[str, str] | None = None,
+) -> str:
+    if edge_name in state_dict:
+        return edge_name
+    if weight_key_map is not None:
+        mapped = weight_key_map.get(edge_name)
+        if mapped is not None and mapped in state_dict:
+            return mapped
+
+    norm_to_keys: dict[str, list[str]] = {}
+    for sd_key in state_dict:
+        norm = str(sd_key).replace(".", "_")
+        norm_to_keys.setdefault(norm, []).append(str(sd_key))
+
+    candidates = [edge_name, edge_name.replace(".", "_")]
+    for prefix in ("p_", "b_", "c_", "l__self___"):
+        if edge_name.startswith(prefix):
+            stripped = edge_name[len(prefix) :]
+            candidates.append(stripped)
+            candidates.append(stripped.replace(".", "_"))
+    for cand in candidates:
+        matches = norm_to_keys.get(cand)
+        if matches is not None and len(matches) == 1:
+            return matches[0]
+
+    raise KeyError(
+        f"Weight edge {edge_name!r} not found in state_dict "
+        f"(available={sorted(str(k) for k in state_dict)})"
+    )
+
+
+def _find_edge_codec_expr(
+    edge_name: str,
+    sd_key: str,
+    solved: SolvedTileGraph,
+    codec_exprs: Mapping[str, CodecExpr] | None,
+) -> CodecExpr | None:
+    if codec_exprs is not None:
+        if edge_name in codec_exprs:
+            return codec_exprs[edge_name]
+        if sd_key in codec_exprs:
+            return codec_exprs[sd_key]
+    for op in solved.ops:
+        if edge_name not in op.in_edges:
+            continue
+        attr_map = dict(op.attrs)
+        ce = attr_map.get("codec_expr")
+        if isinstance(ce, CodecExpr):
+            return ce
+        orig = op.orig_ir_node
+        if orig is not None:
+            orig_attrs = getattr(orig, "attrs", None)
+            if isinstance(orig_attrs, Mapping):
+                oce = orig_attrs.get("codec_expr")
+                if isinstance(oce, CodecExpr):
+                    return oce
+    return None
+
+
+def _codec_expr_requests_fwht64(expr: CodecExpr | None) -> bool:
+    if expr is None:
+        return False
+    unwrapped = expr.unwrap_transforms()
+    if not unwrapped.ortho_wraps:
+        return False
+    return any(
+        b.kind in (OrthoKind.PLAIN_FWHT, OrthoKind.RADEMACHER_FWHT)
+        and int(b.block_size) == 64
+        for b in unwrapped.ortho_bases
+    )
+
+
+def pack_weights_for_solved_graph(
+    solved: SolvedTileGraph,
+    state_dict: Mapping[str, Any],
+    *,
+    absorb_fwht64: bool = True,
+    weight_key_map: Mapping[str, str] | None = None,
+    codec_exprs: Mapping[str, CodecExpr] | None = None,
+) -> PackedWeightBundle:
+    """Deterministically offline-pack all weights of a ``SolvedTileGraph``.
+
+    Inspects every parameter/weight edge in ``solved`` (its ``EdgeReprState``,
+    optional ``CodecExpr``, basis, dtype, and ``abi_schema`` alignment), delegates
+    orthogonal ``FWHT64`` basis absorption cleanly to ``ortho_weight_absorb``, and
+    packs into the solved target representation (``BF16``, ``FP16``, ``FP32``,
+    tail-scaled ``INT8_SYM``/``HAD64_I8`` and ``FP8_E4M3``/``HAD64_FP8`` via
+    ``abi_schema.tail_scale_offset_bytes``, or ``ZERO``).
+    """
+    from .eager_guard import allow_compiler_frontend
+    from .ortho_weight_absorb import (
+        absorb_fwht64_into_linear_weight,
+        fwht64_blocks,
+    )
+
+    ordered_weight_edges: list[str] = []
+    seen_edges: set[str] = set()
+    for ename in solved.weight_edges:
+        if ename not in seen_edges and ename in solved.edges:
+            ordered_weight_edges.append(ename)
+            seen_edges.add(ename)
+    for ename in sorted(solved.edges):
+        if ename not in seen_edges and solved.edges[ename].is_weight:
+            ordered_weight_edges.append(ename)
+            seen_edges.add(ename)
+
+    packed_tensors: dict[str, Any] = {}
+    entries: dict[str, PackedWeightEntry] = {}
+    fwht64_absorbed_edges: list[str] = []
+    cursor = 0
+    total_packed_bytes = 0
+    total_raw_bytes = 0
+
+    with allow_compiler_frontend("pack_weights_for_solved_graph"):
+        for ename in ordered_weight_edges:
+            edge = solved.edges[ename]
+            state = edge.state
+            sd_key = _resolve_weight_state_dict_key(ename, state_dict, weight_key_map)
+            raw_obj = state_dict[sd_key]
+            if not isinstance(raw_obj, torch.Tensor):
+                raise TypeError(
+                    f"Weight edge {ename!r} (state_dict[{sd_key!r}]) must be a "
+                    f"torch.Tensor, got {type(raw_obj).__name__}"
+                )
+
+            w_raw = raw_obj.detach()
+            shape = tuple(int(d) for d in w_raw.shape)
+            num_elems = int(w_raw.numel())
+            raw_bytes = int(num_elems * w_raw.element_size())
+
+            cexpr = _find_edge_codec_expr(ename, sd_key, solved, codec_exprs)
+            cod_key = state.exec_codomain.strip().lower()
+            label_key = state.codec_label.strip().lower()
+            in_hadamard_basis = (
+                bool(state.is_fwht64)
+                or label_key.startswith("had")
+                or cod_key.startswith("had")
+                or _codec_expr_requests_fwht64(cexpr)
+            )
+            basis_str = (
+                "fwht64"
+                if in_hadamard_basis
+                else ("rope" if state.is_rope else "identity")
+            )
+
+            w_work = w_raw
+            did_absorb_fwht = False
+            if in_hadamard_basis and absorb_fwht64 and num_elems > 0:
+                if w_work.ndim >= 2:
+                    w_work = absorb_fwht64_into_linear_weight(w_work, side="in")
+                else:
+                    w_work = fwht64_blocks(w_work, dim=-1)
+                did_absorb_fwht = True
+                fwht64_absorbed_edges.append(ename)
+
+            tail_scale_off: int | None = None
+            scale_count = 0
+            storage_dtype: str
+            packed_t: torch.Tensor
+
+            if cod_key in ("zero", "null", "null_support", "atom_zero"):
+                packed_t = torch.empty((0,), dtype=torch.uint8, device=w_raw.device)
+                p_bytes = 0
+                storage_dtype = "zero"
+            elif cod_key in (
+                "i8",
+                "int8",
+                "mpp_i8",
+                "had_int8",
+                "had64_i8",
+                "int8_sym",
+            ) or label_key in ("i8", "int8", "had_int8", "had64_i8", "int8_sym"):
+                rows = int(math.prod(shape[:-1])) if len(shape) >= 2 else (1 if num_elems > 0 else 0)
+                cols = int(shape[-1]) if len(shape) >= 1 else num_elems
+                wf = w_work.to(torch.float32).reshape(rows, cols) if num_elems > 0 else torch.empty((0, 0), dtype=torch.float32, device=w_raw.device)
+                scales = (
+                    (wf.abs().amax(dim=-1).clamp_min(1e-8) / 127.0).to(torch.float32).contiguous()
+                    if rows > 0
+                    else torch.empty((0,), dtype=torch.float32, device=w_raw.device)
+                )
+                q_i8 = (
+                    torch.round(wf / scales.unsqueeze(-1)).clamp(-127.0, 127.0).to(torch.int8).contiguous()
+                    if num_elems > 0
+                    else torch.empty((0,), dtype=torch.int8, device=w_raw.device)
+                )
+                scale_off = tail_scale_offset_bytes(num_elems, elem_bytes=1)
+                p_bytes = scale_off + rows * 4
+                buf = torch.zeros((p_bytes,), dtype=torch.uint8, device=w_raw.device)
+                if num_elems > 0:
+                    buf[:num_elems].copy_(q_i8.reshape(-1).view(torch.uint8))
+                if rows > 0:
+                    buf[scale_off : scale_off + rows * 4].copy_(scales.view(torch.uint8))
+                packed_t = buf
+                tail_scale_off = scale_off
+                scale_count = rows
+                storage_dtype = "int8_tail_f32"
+            elif cod_key in (
+                "fp8",
+                "fp8_e4m3",
+                "mxfp8",
+                "had_fp8",
+                "had64_fp8",
+            ) or label_key in ("fp8", "fp8_e4m3", "mxfp8", "had_fp8", "had64_fp8"):
+                rows = int(math.prod(shape[:-1])) if len(shape) >= 2 else (1 if num_elems > 0 else 0)
+                cols = int(shape[-1]) if len(shape) >= 1 else num_elems
+                wf = w_work.to(torch.float32).reshape(rows, cols) if num_elems > 0 else torch.empty((0, 0), dtype=torch.float32, device=w_raw.device)
+                scales = (
+                    (wf.abs().amax(dim=-1).clamp_min(1e-12) / 448.0).to(torch.float32).contiguous()
+                    if rows > 0
+                    else torch.empty((0,), dtype=torch.float32, device=w_raw.device)
+                )
+                q_fp8 = (
+                    (wf / scales.unsqueeze(-1)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).contiguous()
+                    if num_elems > 0
+                    else torch.empty((0,), dtype=torch.float8_e4m3fn, device=w_raw.device)
+                )
+                scale_off = tail_scale_offset_bytes(num_elems, elem_bytes=1)
+                p_bytes = scale_off + rows * 4
+                buf = torch.zeros((p_bytes,), dtype=torch.uint8, device=w_raw.device)
+                if num_elems > 0:
+                    buf[:num_elems].copy_(q_fp8.reshape(-1).view(torch.uint8))
+                if rows > 0:
+                    buf[scale_off : scale_off + rows * 4].copy_(scales.view(torch.uint8))
+                packed_t = buf
+                tail_scale_off = scale_off
+                scale_count = rows
+                storage_dtype = "fp8_e4m3_tail_f32"
+            elif cod_key in ("f32", "fp32", "float32"):
+                packed_t = w_work.to(torch.float32).contiguous()
+                p_bytes = int(packed_t.numel() * packed_t.element_size())
+                storage_dtype = "fp32"
+            elif cod_key in ("f16", "fp16", "float16", "mpp_f16"):
+                packed_t = w_work.to(torch.float16).contiguous()  # mesh-dtype-allow: offline weight packer honoring solved FP16 EdgeReprState
+                p_bytes = int(packed_t.numel() * packed_t.element_size())
+                storage_dtype = "fp16"
+            elif cod_key in ("i32", "u32", "i64"):
+                packed_t = w_work.contiguous()
+                p_bytes = int(packed_t.numel() * packed_t.element_size())
+                storage_dtype = cod_key
+            else:
+                packed_t = w_work.to(torch.bfloat16).contiguous()
+                p_bytes = int(packed_t.numel() * packed_t.element_size())
+                storage_dtype = "bf16"
+
+            byte_offset = align_up_bytes(cursor, EDGE_BUFFER_ALIGN_BYTES)
+            aligned_bytes = align_up_bytes(p_bytes, EDGE_BUFFER_ALIGN_BYTES)
+            cursor = byte_offset + aligned_bytes
+            total_packed_bytes += p_bytes
+            total_raw_bytes += raw_bytes
+
+            packed_tensors[ename] = packed_t
+            entries[ename] = PackedWeightEntry(
+                edge_name=ename,
+                state_dict_key=sd_key,
+                shape=shape,
+                num_elems=num_elems,
+                codec_label=state.codec_label,
+                exec_codomain=state.exec_codomain,
+                basis=basis_str,
+                fwht64_absorbed=did_absorb_fwht,
+                raw_bytes=raw_bytes,
+                packed_bytes=p_bytes,
+                aligned_bytes=aligned_bytes,
+                byte_offset=byte_offset,
+                tail_scale_offset_bytes=tail_scale_off,
+                align_bytes=EDGE_BUFFER_ALIGN_BYTES,
+                storage_dtype=storage_dtype,
+                scale_count=scale_count,
+            )
+
+    return PackedWeightBundle(
+        node_sku=str(solved.node_sku),
+        packed_tensors=packed_tensors,
+        entries=entries,
+        packed_bytes=total_packed_bytes,
+        raw_bytes=total_raw_bytes,
+        aligned_packed_bytes=cursor,
+        fwht64_absorbed_edges=tuple(fwht64_absorbed_edges),
+        align_bytes=EDGE_BUFFER_ALIGN_BYTES,
+    )
+
+
 __all__ = [
     "LLOYD_MAX_G16",
     "LayerCodecAssignment",
@@ -2478,6 +2863,8 @@ __all__ = [
     "NetworkCodecPlan",
     "NoFeasiblePlanError",
     "PackedCodecTree",
+    "PackedWeightBundle",
+    "PackedWeightEntry",
     "dequant_codec_descriptor",
     "dequant_codec_tree",
     "extract_codec_pack_spec",
@@ -2488,6 +2875,7 @@ __all__ = [
     "pack_codec_expr",
     "pack_residual_svd_mmse",
     "pack_wcodec_2d",
+    "pack_weights_for_solved_graph",
     "quantize_block64_ldlq",
     "solve_diagonal_gauge",
     "solve_representations",

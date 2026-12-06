@@ -31,7 +31,7 @@ certificates for every rewrite applied:
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 import math
 from typing import Any
@@ -590,6 +590,12 @@ def _payload_to_dict(payload: Any) -> dict[str, Any]:
     return {}
 
 
+def _payload_as_pairs(
+    payload: tuple[tuple[str, object], ...] | ENodePayload,
+) -> tuple[tuple[str, object], ...]:
+    return payload if isinstance(payload, tuple) else tuple(sorted(_payload_to_dict(payload).items()))
+
+
 def _same_collective_group(
     p1: Any,
     p2: Any,
@@ -629,7 +635,7 @@ def _fold_monoid_is_fwht_homomorphic(fold_nd: ENode) -> tuple[bool, str]:
     if isinstance(raw_expr, (OrthoWrap, WireCodecExpr)):
         ortho_expr: CodecExpr = raw_expr
     elif raw_expr is not None:
-        ortho_expr = OrthoWrap(RAD_FWHT64_BASIS, raw_expr)  # type: ignore[arg-type]
+        ortho_expr = OrthoWrap(RAD_FWHT64_BASIS, raw_expr)
     else:
         ortho_expr = OrthoWrap(RAD_FWHT64_BASIS, ATOM_WIRE_BF16)
     ok = is_homomorphic_for_monoid(
@@ -830,7 +836,7 @@ class FabricCodecCostModel:
         pdict = _payload_to_dict(payload)
         direct = pdict.get("codec_expr")
         if direct is not None and not isinstance(direct, str):
-            return direct  # type: ignore[return-value]
+            return direct
         for key_name in ("codec", "wire_codec"):
             name = pdict.get(key_name)
             if isinstance(name, str) and name in self.codec_exprs:
@@ -1144,13 +1150,13 @@ class EGraph:
         *,
         max_depth: int = 6,
         visited: frozenset[int] = frozenset(),
-    ) -> list[tuple[list[tuple[str, tuple[tuple[str, object], ...]]], int]]:
+    ) -> list[tuple[list[tuple[str, tuple[tuple[str, object], ...] | ENodePayload]], int]]:
         """Collect maximal unary adjointable operator spines ``[(op, payload), ...]`` down to base e-class."""
         cid = self.find(eid)
         if cid in visited or max_depth <= 0:
             return []
         nxt_visited = visited | {cid}
-        results: list[tuple[list[tuple[str, tuple[tuple[str, object], ...]]], int]] = []
+        results: list[tuple[list[tuple[str, tuple[tuple[str, object], ...] | ENodePayload]], int]] = []
         for nd in self._classes.get(cid, ()):
             if len(nd.children) == 1 and adjoint_op(nd.op) is not None:
                 sub = self._collect_adjoint_spines(
@@ -1526,7 +1532,7 @@ class EGraph:
                                     ok, mk = _fold_monoid_is_fwht_homomorphic(fnd)
                                     if not ok:
                                         continue
-                                    unwrapped: list[int] = []
+                                    unwrapped = []
                                     all_wrapped = True
                                     for fc in fnd.children:
                                         found_inner = None
@@ -1893,7 +1899,7 @@ class EGraph:
                                     )
                                     if not ok:
                                         continue
-                                    unwrapped: list[int] = []
+                                    unwrapped = []
                                     all_wrapped = True
                                     for fc in fnd.children:
                                         found_inner = None
@@ -2013,7 +2019,7 @@ class EGraph:
                             fp = _payload_to_dict(nd.payload)
                             g_op = "allgather" if fp.get("collective") == "allgather" else "gather"
                             g_payload = tuple(
-                                (k, v) for k, v in nd.payload if k != "collective"
+                                (k, v) for k, v in fp.items() if k != "collective"
                             )
                             g_id = self.add(ENode(g_op, (nd.children[0],), g_payload))
                             add_id = self.add(ENode("add", (g_id, nd.children[1])))
@@ -2046,7 +2052,9 @@ class EGraph:
                                     )
                         if nd.op == "linear_layout" and len(nd.children) == 2:
                             base_p = tuple(
-                                (k, v) for k, v in nd.payload if k != "layout_transposed"
+                                (k, v)
+                                for k, v in _payload_to_dict(nd.payload).items()
+                                if k != "layout_transposed"
                             )
                             tx_id = self.add(ENode("transpose", (nd.children[1],)))
                             pending.append(
@@ -2071,10 +2079,14 @@ class EGraph:
                 break
         return iters
 
-    def extract(self, root_eid: int, cost_fn=None) -> tuple[float, ENode]:
+    def extract(
+        self,
+        root_eid: int,
+        cost_fn: Callable[[ENode], float] | None = None,
+    ) -> tuple[float, ENode]:
         """Bottom-up Bellman-Ford cost extraction over the saturated e-graph."""
         if cost_fn is None:
-            def cost_fn(nd: ENode) -> float:
+            def _default_cost_fn(nd: ENode) -> float:
                 base = {
                     "allreduce": 100.0,
                     "allreduce_sum": 100.0,
@@ -2145,6 +2157,9 @@ class EGraph:
                         ):
                             base = 22.5
                 return base
+            eff_cost_fn: Callable[[ENode], float] = _default_cost_fn
+        else:
+            eff_cost_fn = cost_fn
 
         best: dict[int, tuple[float, ENode]] = {}
         for _ in range(len(self._classes) + 2):
@@ -2154,7 +2169,7 @@ class EGraph:
                     continue
                 for nd in nodes:
                     if all(self.find(c) in best for c in nd.children):
-                        c_tot = cost_fn(nd) + sum(best[self.find(c)][0] for c in nd.children)
+                        c_tot = eff_cost_fn(nd) + sum(best[self.find(c)][0] for c in nd.children)
                         if cid not in best or c_tot < best[cid][0]:
                             best[cid] = (c_tot, nd)
                             changed = True
@@ -2212,7 +2227,7 @@ class EGraph:
                 return ExtractedExpr(
                     op=nd.op,
                     children=(),
-                    payload=nd.payload,
+                    payload=_payload_as_pairs(nd.payload),
                     eclass_id=cid,
                     node_cost=n_cost,
                     total_cost=tot,
@@ -2222,7 +2237,7 @@ class EGraph:
             return ExtractedExpr(
                 op=nd.op,
                 children=kids,
-                payload=nd.payload,
+                payload=_payload_as_pairs(nd.payload),
                 eclass_id=cid,
                 node_cost=n_cost,
                 total_cost=tot,
@@ -2620,9 +2635,9 @@ def discover_hadamard_absorbable_layers(
             )
         )
 
-    for dec in decisions:
-        if dec.absorbable:
-            run.append(dec)
+    for decision in decisions:
+        if decision.absorbable:
+            run.append(decision)
         else:
             _flush_run(run)
             run = []
@@ -2953,10 +2968,11 @@ def canonicalize_graph_via_egraph(ir_graph: Any) -> EGraphCanonicalizationReport
         if not homomorphic:
             stays, reason = False, f"{ckind}_non_homomorphic_monoid:{monoid_kind}"
         else:
-            in0, u = (getattr(nd, "inputs", ()) or (None,))[0], getattr(nd, "u", ()) or ()
+            in0 = (getattr(nd, "inputs", ()) or (None,))[0]
+            u_seq: Sequence[Any] = getattr(nd, "u", ()) or ()
             sh = tuple(int(d) for d in getattr(val_map.get(in0), "shape", ()) or ()) if in0 else ()
-            num_tok = math.prod(sh[:-1]) if len(sh) >= 2 else (int(u[1]) if len(u) > 1 and u[1] else 1)
-            hid_dim = sh[-1] if sh else (int(u[2]) if len(u) > 2 and u[2] else 64)
+            num_tok = math.prod(sh[:-1]) if len(sh) >= 2 else (int(u_seq[1]) if len(u_seq) > 1 and u_seq[1] else 1)
+            hid_dim = sh[-1] if sh else (int(u_seq[2]) if len(u_seq) > 2 and u_seq[2] else 64)
             wire_expr = adict.get("wire_codec_expr") if isinstance(adict.get("wire_codec_expr"), CodecExpr) else OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT6)
             should_comm, comm_us, uncomm_us = decide_quant_commutation_via_egraph(
                 num_tokens=max(1, int(num_tok)), hidden_dim=max(1, int(hid_dim)), top_k=max(1, int(adict.get("top_k", 1))),
@@ -3247,7 +3263,8 @@ def plan_ortho_weight_absorption(
     )
 
     nodes: list[Any] = list(getattr(ir_graph, "nodes", ()) or ())
-    val_map: Mapping[str, Any] = getattr(ir_graph, "values", None) if isinstance(getattr(ir_graph, "values", None), Mapping) else {}
+    _raw_vals = getattr(ir_graph, "values", None)
+    val_map: Mapping[str, Any] = _raw_vals if isinstance(_raw_vals, Mapping) else {}
     node_ids = [_ir_node_id(nd, i) for i, nd in enumerate(nodes)]
     repr_kinds = frozenset({MG_OP_ACT_WIRE_CODEC, MG_OP_WIRE_TO_WCODEC_ACT, MG_OP_QUANT_MATERIALIZE})
     lin_kinds = frozenset({MG_OP_LINEAR, MG_OP_LINEAR_PUBLISH, MG_OP_WCODEC_LINEAR, MG_OP_WCODEC_LINEAR_PUBLISH, MG_OP_GATE_UP_ACT, MG_OP_MOE_GROUPED_WCODEC})

@@ -52,6 +52,18 @@ from .numerics_ir import (
 )
 from .hardware_model import DmaDriverCaps
 from .topology import TopologyGraph
+from .wave_arena_ir import (
+    BufferLifetime,
+    CooperativePageTablePlan,
+    CrossStepPageWindow,
+    NodePageTablePlan,
+    RingPingPongPlan,
+    RingPingPongTransfer,
+    pack_cooperative_page_table,
+    pack_node_page_table,
+    plan_cross_step_page_windows,
+    solve_ring_pingpong_plan,
+)
 
 
 class AllocClass(str, Enum):
@@ -153,31 +165,52 @@ def _aln256(v: int) -> int:
     return (v + 255) & ~255
 
 
+def _dma_xfer_us(nbytes: int, bw_gbs: float, caps: DmaDriverCaps) -> float:
+    page_b = max(1, int(caps.page_bytes))
+    bulk_p = max(1, int(caps.bulk_stride_pages))
+    n_pages = max(1, (int(nbytes) + page_b - 1) // page_b)
+    bulk_pushes = max(1, (n_pages + bulk_p - 1) // bulk_p)
+    return (
+        float(caps.hop_alpha_us)
+        + float(1 + bulk_pushes) * float(caps.doorbell_alpha_us)
+        + (float(nbytes) / (float(bw_gbs) * 1e9)) * 1e6
+    )
+
+
+def _topology_pair_bw_gbs(topology: TopologyGraph, u: Any, v: Any) -> float:
+    flow = topology.max_flow([u], [v])
+    if math.isfinite(flow) and flow > 0.0:
+        return float(flow)
+    lk = topology.adj.get(u, {}).get(v)
+    return float(lk.rate_gbs) if lk is not None else 0.0
+
+
 def op_scratch_nbytes(op: IRNode) -> int:
     """Exact byte size of internal op scratch (matching rdma/mesh-graph.mm) for unified page-table packing."""
     if op.kind in (MG_OP_MOE_GROUPED_WCODEC, MG_OP_MOE_GROUPED_WCODEC_PUBLISH):
-        M, D, E, top_k = int(op.u[0]), int(op.u[1]), int(op.u[2]), int(op.u[3])
-        inter = int(op.u[7])
+        M, D, E, top_k, inter = int(op.u[0]), int(op.u[1]), int(op.u[2]), int(op.u[3]), int(op.u[7])
         total_slots = M * top_k
         max_tiles = E * ((M + 63) // 64 + 1)
         off = 0
-        off = _aln256(off + M * E * 4)
-        off = _aln256(off + E * 4)
-        off = _aln256(off + (E + 1) * 4)
-        off = _aln256(off + total_slots * 4) * 1
-        off = _aln256(off + total_slots * 4)
-        off = _aln256(off + total_slots * 4)
-        off = _aln256(off + total_slots * 4)
-        off = _aln256(off + total_slots * 4)
-        off = _aln256(off + max_tiles * 16)   # sizeof(mg_moe_work_tile) == 16
-        off = _aln256(off + 2 * 16)           # 2 * sizeof(mg_indirect_dispatch_args)
-        off = _aln256(off + total_slots * inter * 2)
-        off = _aln256(off + total_slots * D * 2)
+        for sz in (
+            M * E * 4,
+            E * 4,
+            (E + 1) * 4,
+            total_slots * 4,
+            total_slots * 4,
+            total_slots * 4,
+            total_slots * 4,
+            total_slots * 4,
+            max_tiles * 16,      # sizeof(mg_moe_work_tile) == 16
+            2 * 16,              # 2 * sizeof(mg_indirect_dispatch_args)
+            total_slots * inter * 2,
+            total_slots * D * 2,
+        ):
+            off = _aln256(off + sz)
         return off
     if op.kind in (MG_OP_WCODEC_LINEAR, MG_OP_WCODEC_LINEAR_PUBLISH):
-        codec_id = int(op.u[3])
         # BF16/FP32 (0), NVFP4 (6), MXFP8 (7), or pre-rotated BlockSplit tiers (u[6]&1) use 0 scratch
-        if codec_id in (0, 6, 7) or (int(op.u[6]) & 1) != 0:
+        if int(op.u[3]) in (0, 6, 7) or (int(op.u[6]) & 1) != 0:
             return 0
         return _aln256(int(op.u[0]) * int(op.u[2]) * 2)
     if op.kind == MG_OP_PAGED_MIXED_ATTENTION:
@@ -190,9 +223,7 @@ def op_scratch_nbytes(op: IRNode) -> int:
     if op.kind == MG_OP_CTRL_UP_GATE_NORM:
         return 16 * 32768
     if op.kind == MG_OP_KV_SDPA_DECODE:
-        bh = int(op.u[0]) * int(op.u[1])
-        D = int(op.u[3])
-        max_seq = int(op.u[4])
+        bh, D, max_seq = int(op.u[0]) * int(op.u[1]), int(op.u[3]), int(op.u[4])
         if max_seq >= 1024 and bh <= 32:
             splits = min(32, max(1, 64 // max(bh, 1)))
         elif max_seq >= 512 and bh <= 8:
@@ -203,25 +234,20 @@ def op_scratch_nbytes(op: IRNode) -> int:
     if op.kind == MG_OP_STOCHASTIC_SAMPLE_VERIFY:
         return 4096
     if op.kind == MG_OP_MARKOV_CHAIN:
-        B_chk = min(int(op.u[0]), 8)
-        V, R = int(op.u[2]), int(op.u[3])
+        B_chk, V, R = min(int(op.u[0]), 8), int(op.u[2]), int(op.u[3])
         P_v = (V + 255) // 256
         off = 0
-        off = _aln256(off + B_chk * R * 2)
-        off = _aln256(off + B_chk * R * 2)
-        off = _aln256(off + B_chk * R * 2)
-        off = _aln256(off + B_chk * 4)
-        off = _aln256(off + B_chk * 8 * 4)
-        off = _aln256(off + B_chk * P_v * 8 * 4)
-        off = _aln256(off + B_chk * P_v * 8 * 4)
+        for sz in (
+            B_chk * R * 2,
+            B_chk * R * 2,
+            B_chk * R * 2,
+            B_chk * 4,
+            B_chk * 8 * 4,
+            B_chk * P_v * 8 * 4,
+            B_chk * P_v * 8 * 4,
+        ):
+            off = _aln256(off + sz)
         return off
-    if op.kind in (
-        MG_OP_DRAFT_GATHER_GQA_FWD,
-        MG_OP_DRAFT_GATHER_GQA_BWD,
-        MG_OP_LM_HEAD_TOPK_CE_BWD,
-        MG_OP_OPT_ADAMW,
-    ):
-        return 0
     if op.kind == MG_OP_DRAFT_GATHER_GQA_BWD_CTX:
         n_ctx = int(op.u[6]) * int(op.u[3]) * int(op.u[4])
         return 2 * _aln256(n_ctx * 4) if n_ctx > 0 else 0
@@ -314,121 +340,70 @@ def solve_ring_weight_pingpong(
 ) -> dict[int, list[RingWeightTransfer]]:
     """Asymmetric-bandwidth ring weight offload & complementary ping-pong solver.
 
-    Parameters
-    ----------
-    topology : TopologyGraph
-        Physical cluster fabric with asymmetric directed link rates (e.g. C<->D 38 GB/s, A<->B 29.5 GB/s).
-    rank_to_node : dict[int, Any]
-        Mapping from logical rank id -> node id in ``topology``.
-    weight_schedule : list[(weight_name, nbytes, first_use_op, last_use_op, op_window_compute_us)]
-        Unrolled layer weight schedule on each rank.
-    ram_budget_bytes : dict[int, int]
-        Per-rank wired RAM budget available for weights + KV + activations.
-    fixed_overhead_bytes : dict[int, int] | None
-        Per-rank non-weight resident RAM (KV cache, persistent state, page-table peak).
-    prefetch_lead_ops : int
-        Number of ops ahead of ``first_use_op`` to initiate ``MG_OP_WEIGHT_RING_FETCH``.
-
-    Returns
-    -------
-    dict[int, list[RingWeightTransfer]]
-        Per-rank list of weights evicted after ``last_use_op`` and fetched from their fastest
-        resident peer donor over the ring network (supporting complementary ping-pong across
-        high-bandwidth 0-hop pairs like C<->D or A<->B).
+    Delegates multi-round alternating eviction & donor selection to the canonical
+    ``wave_arena_ir.solve_ring_pingpong_plan`` solver and decorates each transfer
+    with ``DmaDriverCaps``-aware wire latency and op prefetch indices.
     """
     eff_caps = dma_caps if dma_caps is not None else DmaDriverCaps.from_live_mesh0()
-    page_b = max(1, int(eff_caps.page_bytes))
-    bulk_p = max(1, int(eff_caps.bulk_stride_pages))
     ranks = sorted(rank_to_node.keys())
     fixed = fixed_overhead_bytes or {r: 0 for r in ranks}
-    total_w_bytes = sum(nb for _, nb, _, _, _ in weight_schedule)
-
-    # Track which ranks keep each weight resident (initially all ranks)
-    resident: dict[str, set[int]] = {wn: set(ranks) for wn, _, _, _, _ in weight_schedule}
-    rank_used: dict[int, int] = {r: fixed.get(r, 0) + total_w_bytes for r in ranks}
     transfers_by_rank: dict[int, list[RingWeightTransfer]] = {r: [] for r in ranks}
-
-    # Precompute pairwise effective directed bandwidth using exact max-flow over ALL
-    # parallel cables AND intermediate switch/relay nodes (e.g. M4 Pro Mini).
-    pair_bw: dict[tuple[int, int], float] = {}
-    for src_r in ranks:
-        u = rank_to_node[src_r]
-        for dst_r in ranks:
-            if src_r == dst_r:
-                continue
-            v = rank_to_node[dst_r]
-            flow = topology.max_flow([u], [v])
-            if math.isfinite(flow) and flow > 0.0:
-                pair_bw[(src_r, dst_r)] = flow
-            else:
-                lk = topology.adj.get(u, {}).get(v)
-                pair_bw[(src_r, dst_r)] = lk.rate_gbs if lk is not None else 0.0
-
-    # Round-robin across over-budget ranks so complementary ping-pong splits odd/even layers
-    # cleanly across high-bandwidth 0-hop pairs (e.g. C holds even layers, D holds odd layers).
-    over_ranks = [r for r in ranks if rank_used[r] > ram_budget_bytes.get(r, 1 << 62)]
-    if not over_ranks:
+    total_w_bytes = sum(nb for _, nb, _, _, _ in weight_schedule)
+    budgets = {r: ram_budget_bytes.get(r, 1 << 62) for r in ranks}
+    if not weight_schedule or not any(fixed.get(r, 0) + total_w_bytes > budgets[r] for r in ranks):
         return transfers_by_rank
 
-    # Order candidate weights by largest bytes / compute-hiding efficiency
-    cand_indices = list(range(len(weight_schedule)))
-    # Multi-round alternating eviction so symmetric/0-hop pairs (e.g. C<->D 38 GB/s) cleanly
-    # ping-pong odd/even layers over direct 0-hop links before falling back to multi-hop donors.
-    for _round in range(len(ranks)):
-        if all(rank_used[r] <= ram_budget_bytes.get(r, 1 << 62) for r in ranks):
-            break
-        evicted_any = False
-        for w_idx in cand_indices:
-            wn, nb, f_op, l_op, comp_us = weight_schedule[w_idx]
+    pair_bw = {
+        (src_r, dst_r): _topology_pair_bw_gbs(topology, rank_to_node[src_r], rank_to_node[dst_r])
+        for src_r in ranks
+        for dst_r in ranks
+        if src_r != dst_r
+    }
+    weight_lifetimes = [
+        BufferLifetime(
+            buf_id=wn,
+            size_bytes=max(0, int(nb)),
+            def_step=max(0, int(f_op)),
+            last_use_step=max(max(0, int(f_op)), int(l_op)),
+            remat_cost_us=float(comp_us),
+        )
+        for wn, nb, f_op, l_op, comp_us in weight_schedule
+    ]
+    weight_meta = {
+        wn: (idx, int(nb), int(f_op), int(l_op), float(comp_us))
+        for idx, (wn, nb, f_op, l_op, comp_us) in enumerate(weight_schedule)
+    }
+    comp_map = {wn: float(comp_us) for wn, _, _, _, comp_us in weight_schedule}
 
-            def _deficit(r: int) -> tuple[int, int]:
-                d = rank_used[r] - ram_budget_bytes.get(r, 1 << 62)
-                return (d, 1 if ((r + w_idx) % 2 == 0) else 0)
-
-            ordered = sorted(ranks, key=_deficit, reverse=True)
-            for dst_r in ordered:
-                if rank_used[dst_r] <= ram_budget_bytes.get(dst_r, 1 << 62):
-                    continue
-                if dst_r not in resident[wn]:
-                    continue
-                donors = [d for d in resident[wn] if d != dst_r and pair_bw.get((d, dst_r), 0.0) > 0.0]
-                if not donors:
-                    continue
-                donor = max(
-                    donors,
-                    key=lambda d: (pair_bw[(d, dst_r)], ram_budget_bytes.get(d, 0) - rank_used[d]),
+    for dst_r in ranks:
+        plan = solve_ring_pingpong_plan(
+            weight_lifetimes,
+            pair_bandwidth_gbs=pair_bw,
+            rank_budget_bytes=budgets,
+            fixed_overhead_bytes=fixed,
+            target_rank=dst_r,
+            compute_us_by_weight=comp_map,
+            prefetch_lead_steps=prefetch_lead_ops,
+        )
+        ordered_trs = sorted(plan.transfers, key=lambda t: weight_meta[t.weight_id][0])
+        for tr in ordered_trs:
+            _idx, nb, f_op, l_op, comp_us = weight_meta[tr.weight_id]
+            xfer_us = _dma_xfer_us(nb, tr.link_rate_gbs, eff_caps)
+            transfers_by_rank[dst_r].append(
+                RingWeightTransfer(
+                    weight_name=tr.weight_id,
+                    dst_rank=tr.dst_rank,
+                    donor_rank=tr.donor_rank,
+                    nbytes=nb,
+                    first_use_op=f_op,
+                    last_use_op=l_op,
+                    prefetch_op=max(0, f_op - prefetch_lead_ops),
+                    link_rate_gbs=tr.link_rate_gbs,
+                    transfer_us=xfer_us,
+                    hidden_compute_us=min(xfer_us, comp_us),
+                    exposed_us=max(0.0, xfer_us - comp_us),
                 )
-                bw_gbs = pair_bw[(donor, dst_r)]
-                n_pages = max(1, (nb + page_b - 1) // page_b)
-                bulk_pushes = max(1, (n_pages + bulk_p - 1) // bulk_p)
-                xfer_us = (
-                    float(eff_caps.hop_alpha_us)
-                    + float(1 + bulk_pushes) * float(eff_caps.doorbell_alpha_us)
-                    + (nb / (bw_gbs * 1e9)) * 1e6
-                )
-                exposed_us = max(0.0, xfer_us - comp_us)
-                resident[wn].remove(dst_r)
-                rank_used[dst_r] -= nb
-                transfers_by_rank[dst_r].append(
-                    RingWeightTransfer(
-                        weight_name=wn,
-                        dst_rank=dst_r,
-                        donor_rank=donor,
-                        nbytes=nb,
-                        first_use_op=f_op,
-                        last_use_op=l_op,
-                        prefetch_op=max(0, f_op - prefetch_lead_ops),
-                        link_rate_gbs=bw_gbs,
-                        transfer_us=xfer_us,
-                        hidden_compute_us=min(xfer_us, comp_us),
-                        exposed_us=exposed_us,
-                    )
-                )
-                evicted_any = True
-                break
-        if not evicted_any:
-            break
-
+            )
     return transfers_by_rank
 
 
@@ -559,19 +534,7 @@ def solve_unified_page_table(
     last_op: dict[str, int] = {}
     for oi, nd in enumerate(graph.nodes):
         w = op_waves[oi]
-        for nm in nd.outputs:
-            if nm is None:
-                continue
-            r = _root_alias(nm)
-            if r not in first_w or w < first_w[r]:
-                first_w[r] = w
-            if r not in last_w or w > last_w[r]:
-                last_w[r] = w
-            if r not in first_op or oi < first_op[r]:
-                first_op[r] = oi
-            if r not in last_op or oi > last_op[r]:
-                last_op[r] = oi
-        for nm in nd.inputs:
+        for nm in (*nd.outputs, *nd.inputs):
             if nm is None:
                 continue
             r = _root_alias(nm)
@@ -668,36 +631,25 @@ def solve_unified_page_table(
     crossing_peak_concurrent = max(wave_cross_counts.values(), default=0)
 
     # 4. Collect all packable root allocations (activations, op scratch, crossing DMA, ring-pingpong weights)
-    pack_items: list[tuple[str, AllocClass, int, int, int, int, int, int, int]] = []
+    pack_items: list[tuple[str, AllocClass, int, int, int, int, int, int]] = []
     raw_bytes = 0
     crossing_dma_count = 0
     for nm, tv in vals.items():
-        if tv.is_persistent or tv.alias_of is not None or tv.buf_id >= 0:
-            continue
-        if nm not in first_w:
+        if tv.is_persistent or tv.alias_of is not None or tv.buf_id >= 0 or nm not in first_w:
             continue
         nb = max(64, int(tv.nbytes))
         pg_cnt = (nb + page_bytes - 1) // page_bytes
         raw_bytes += pg_cnt * page_bytes
         if nm in ring_slot_names:
-            rt = ring_slot_names[nm]
             acls = AllocClass.WEIGHT_RING_PINGPONG
-            donor_r = rt.donor_rank
-            pf_op = rt.prefetch_op
         elif nm in crossing_dma_roots:
             acls = AllocClass.CROSSING_DMA
             crossing_dma_count += 1
-            donor_r = -1
-            pf_op = -1
         elif nm.startswith("__pt_scratch_op_"):
             acls = AllocClass.OP_SCRATCH
-            donor_r = -1
-            pf_op = -1
         else:
             acls = AllocClass.ACTIVATION
-            donor_r = -1
-            pf_op = -1
-        pack_items.append((nm, acls, nb, pg_cnt, first_w[nm], last_w[nm], first_op[nm], last_op[nm], donor_r if donor_r >= 0 else pf_op))
+        pack_items.append((nm, acls, nb, pg_cnt, first_w[nm], last_w[nm], first_op[nm], last_op[nm]))
 
     # Best-Fit Decreasing by page count (ties broken by earliest wave) — single unified page table!
     pack_items.sort(key=lambda it: (-it[3], it[4], it[6], it[0]))
@@ -706,7 +658,7 @@ def solve_unified_page_table(
     entries: dict[str, PageTableEntry] = {}
     total_pages = 0
 
-    for nm, acls, nb, pg_cnt, fw, lw, fo, lo, _ in pack_items:
+    for nm, acls, nb, pg_cnt, fw, lw, fo, lo in pack_items:
         busy: list[tuple[int, int]] = []
         nm_wraps = nm in cyclic_wrap_roots
         for p in placed:
@@ -829,10 +781,7 @@ def plan_polyhedral_cross_step_schedule(
         else (getattr(fabric, "dma_caps", None) if fabric is not None else None)
         or DmaDriverCaps.from_live_mesh0()
     )
-    page_b = max(1, int(eff_caps.page_bytes))
-    bulk_p = max(1, int(eff_caps.bulk_stride_pages))
-    v_pages = int(verify_plan.total_pages)
-    d_pages = int(draft_plan.total_pages)
+    v_pages, d_pages = int(verify_plan.total_pages), int(draft_plan.total_pages)
     lead_map: dict[str, int] = {}
     fallback_bw = 4.74
     if fabric is not None and getattr(fabric, "links", None):
@@ -856,22 +805,10 @@ def plan_polyhedral_cross_step_schedule(
             if paths:
                 bw_gbs = max(0.1, sum(bw for _, bw in paths))
         elif topology is not None:
-            flow = topology.max_flow([rt.donor_rank], [rt.dst_rank])
-            if math.isfinite(flow) and flow > 0.0:
-                bw_gbs = max(0.1, float(flow))
-            else:
-                for lk in topology.links:
-                    if lk.src == rt.donor_rank and lk.dst == rt.dst_rank:
-                        bw_gbs = max(0.1, float(lk.rate_gbs))
-                        break
-        n_pages = max(1, (int(rt.nbytes) + page_b - 1) // page_b)
-        bulk_pushes = max(1, (n_pages + bulk_p - 1) // bulk_p)
-        xfer_us = (
-            float(eff_caps.hop_alpha_us)
-            + float(1 + bulk_pushes) * float(eff_caps.doorbell_alpha_us)
-            + (float(rt.nbytes) / (bw_gbs * 1e9)) * 1e6
-        )
-        xfer_ms = xfer_us / 1000.0
+            topo_bw = _topology_pair_bw_gbs(topology, rt.donor_rank, rt.dst_rank)
+            if topo_bw > 0.0:
+                bw_gbs = max(0.1, topo_bw)
+        xfer_ms = _dma_xfer_us(int(rt.nbytes), bw_gbs, eff_caps) / 1000.0
         eff_layer_ms = (
             float(layer_compute_ms)
             if (layer_compute_ms is not None and float(layer_compute_ms) > 0.0)
@@ -881,8 +818,7 @@ def plan_polyhedral_cross_step_schedule(
                 else default_layer_ms
             )
         )
-        lead_layers = max(1, int(math.ceil(xfer_ms / max(eff_layer_ms, 0.01))))
-        lead_map[rt.weight_name] = lead_layers
+        lead_map[rt.weight_name] = max(1, int(math.ceil(xfer_ms / max(eff_layer_ms, 0.01))))
     return PolyhedralCrossStepSchedule(
         verify_page_range=(0, v_pages),
         draft_page_range=(v_pages, v_pages + d_pages),
@@ -890,3 +826,25 @@ def plan_polyhedral_cross_step_schedule(
         ring_prefetch_lead_ops=lead_map,
         total_shared_pages=v_pages + d_pages,
     )
+
+
+__all__ = [
+    "AllocClass",
+    "CooperativePageTablePlan",
+    "CrossStepPageWindow",
+    "NodePageTablePlan",
+    "PageTableEntry",
+    "PolyhedralCrossStepSchedule",
+    "RingPingPongPlan",
+    "RingPingPongTransfer",
+    "RingWeightTransfer",
+    "UnifiedPageTablePlan",
+    "op_scratch_nbytes",
+    "pack_cooperative_page_table",
+    "pack_node_page_table",
+    "plan_cross_step_page_windows",
+    "plan_polyhedral_cross_step_schedule",
+    "solve_ring_pingpong_plan",
+    "solve_ring_weight_pingpong",
+    "solve_unified_page_table",
+]

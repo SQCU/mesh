@@ -40,15 +40,19 @@ def _u32_to_i32(val: int) -> int:
     return v - 0x100000000 if (v & 0x80000000) else v
 
 
+def _close_graph_quietly(cg: CompiledFXMetal) -> None:
+    try:
+        cg.close()
+    except (OSError, RuntimeError, AttributeError):
+        pass
+
+
 def _lru_put(cache: OrderedDict[Any, CompiledFXMetal], key: Any, cg: CompiledFXMetal, max_size: int) -> None:
     cache[key] = cg
     cache.move_to_end(key)
     while len(cache) > max_size:
         _old_k, old_cg = cache.popitem(last=False)
-        try:
-            old_cg.close()
-        except Exception:
-            pass
+        _close_graph_quietly(old_cg)
 
 
 def _dtype_code(dt: torch.dtype) -> int:
@@ -363,10 +367,7 @@ class CompiledLogitsStatsSampler:
     def close(self) -> None:
         with self._lock:
             for cg in self._cache.values():
-                try:
-                    cg.close()
-                except Exception:
-                    pass
+                _close_graph_quietly(cg)
             self._cache.clear()
 
 
@@ -437,10 +438,7 @@ class CompiledTensorParity:
     def close(self) -> None:
         with self._lock:
             for cg in self._cache.values():
-                try:
-                    cg.close()
-                except Exception:
-                    pass
+                _close_graph_quietly(cg)
             self._cache.clear()
 
 
@@ -519,7 +517,7 @@ def validate_agcache_top_p(raw: Any) -> float:
         raise ValueError("agcache_top_p must be a float in (0, 1], not bool")
     try:
         val = float(raw)
-    except Exception as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError(f"agcache_top_p must be a finite float in (0, 1], got {raw!r}") from exc
     if not math.isfinite(val) or val <= 0.0 or val > 1.0:
         raise ValueError(f"agcache_top_p must satisfy 0 < top_p <= 1.0, got {val!r}")
@@ -972,10 +970,7 @@ class CompiledPagedToppAgcache:
     def close(self) -> None:
         with self._lock:
             for cg in list(self._pass1_cache.values()) + list(self._pass2_cache.values()):
-                try:
-                    cg.close()
-                except Exception:
-                    pass
+                _close_graph_quietly(cg)
             self._pass1_cache.clear()
             self._pass2_cache.clear()
             self._parity.close()
@@ -1248,10 +1243,7 @@ class CompiledGraphComparator:
     def close(self) -> None:
         with self._lock:
             for cg in list(self._wl_cache.values()) + list(self._sk_cache.values()):
-                try:
-                    cg.close()
-                except Exception:
-                    pass
+                _close_graph_quietly(cg)
             self._wl_cache.clear()
             self._sk_cache.clear()
 

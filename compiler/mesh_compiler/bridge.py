@@ -1,6 +1,8 @@
 # Subsumed flat-page algebraic bridge interface (replaces legacy mesh_plan_program_install / mesh_section / mesh_order).
 # Exposes the exact planning(), Published, prepare() surface consumed by runtime.py and native.py directly over
 # /mesh0 flat page tables, zero-copy MetalBufferBorrow views, and algebraic in-switch reductions (flat_bridge.py).
+from __future__ import annotations
+
 from dataclasses import dataclass
 import ctypes as C
 import itertools
@@ -9,10 +11,13 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
-from typing import Any
+from typing import TYPE_CHECKING, Any
 import weakref
 
 from torch.export.graph_signature import InputKind
+
+if TYPE_CHECKING:
+    import torch
 
 from .flat_bridge import (
     MESH_PAGE_BYTES,
@@ -21,7 +26,7 @@ from .flat_bridge import (
     compile_flat_reduce_plan,
 )
 from .hardware_model import ClusterGraph, NodeArch
-from .topology import DirectedLink, PhaseStrategy, TopologyGraph, select_phase_strategy
+from .topology import PhaseStrategy, TopologyGraph, select_phase_strategy
 
 PUBLISHED = itertools.count(1)
 
@@ -38,7 +43,7 @@ class FlatPlanning:
 
     def cluster_graph(
         self,
-        node_skus: dict | None = None,
+        node_skus: dict[Any, Any] | None = None,
         *,
         default_sku: str | NodeArch = "m5_ultra",
     ) -> ClusterGraph:
@@ -48,7 +53,7 @@ class FlatPlanning:
         )
 
 
-def planning(lib_path=None) -> FlatPlanning:
+def planning(lib_path: str | Path | None = None) -> FlatPlanning:
     """Inspect live /mesh0 full multi-hop topology (mesh_map) and membership without copying shared state."""
     fb = FlatBridge(lib_path)
     serial, topo = fb.live_topology()
@@ -86,10 +91,10 @@ def probe_live_mesh0_stat() -> dict[str, Any] | None:
 
 
 def live_cluster_graph(
-    node_skus: dict | None = None,
+    node_skus: dict[Any, Any] | None = None,
     *,
     default_sku: str | NodeArch = "m5_ultra",
-    lib_path=None,
+    lib_path: str | Path | None = None,
 ) -> tuple[int, ClusterGraph]:
     """Read live ``/mesh0`` ``mesh_map`` into a ``ClusterGraph`` (closing the bridge cleanly)."""
     fb = FlatBridge(lib_path)
@@ -102,14 +107,18 @@ def live_cluster_graph(
 class _FlatMapping:
     __slots__ = ("bridge", "allocations", "indices", "release", "__weakref__")
 
-    def __init__(self, lib_path=None):
-        self.bridge = FlatBridge(lib_path)
+    def __init__(self, lib_path: str | Path | None = None) -> None:
+        self.bridge: FlatBridge = FlatBridge(lib_path)
         self.allocations: list[tuple[int, int]] = []
         self.indices: list[list[int]] = []
-        self.release = weakref.finalize(self, _retired_flat, self.bridge, self.allocations, self.indices)
+        self.release: weakref.finalize = weakref.finalize(
+            self, _retired_flat, self.bridge, self.allocations, self.indices
+        )
 
 
-def _retired_flat(fb: FlatBridge, allocations: list[tuple[int, int]], indices: list[list[int]]):
+def _retired_flat(
+    fb: FlatBridge, allocations: list[tuple[int, int]], indices: list[list[int]]
+) -> None:
     for idx_list in indices:
         if idx_list:
             fb.free_indices(idx_list)
@@ -121,19 +130,35 @@ def _retired_flat(fb: FlatBridge, allocations: list[tuple[int, int]], indices: l
 class Published:
     """Zero-copy /mesh0 publication owner for native.py and runtime.py (subsumes legacy PlanBinding Published)."""
 
-    def __init__(self, source, group: int, mapping: _FlatMapping, *, topo: TopologyGraph | None = None,
-                 rank_index: int = 0, world_size: int = 1, phase_time_s: float = 0.0, tiles: int = 1,
-                 coalesce_group: int | None = None):
-        self.source = source
-        self.group = group
-        self.mapping = mapping
-        self.bridge = mapping.bridge
-        self.context = C.addressof(self.bridge.ctx)
-        self.node = self.bridge.node
+    def __init__(
+        self,
+        source: Any,
+        group: int,
+        mapping: _FlatMapping,
+        *,
+        topo: TopologyGraph | None = None,
+        rank_index: int = 0,
+        world_size: int = 1,
+        phase_time_s: float = 0.0,
+        tiles: int = 1,
+        coalesce_group: int | None = None,
+    ) -> None:
+        self.source: Any = source
+        self.group: int = group
+        self.mapping: _FlatMapping = mapping
+        self.bridge: FlatBridge = mapping.bridge
+        self.context: int = C.addressof(self.bridge.ctx)
+        self.node: int = self.bridge.node
+        self.arena_addr: int
+        self.arena_bytes: int
+        self.arena: Any
         self.arena_addr, self.arena_bytes, self.arena = self.bridge.arena_view()
-        from .schedule import published_program
-        self.solution = published_program(self, source)
-        self.binding = None
+        from .schedule import published_program  # type: ignore[import-not-found]
+        self.solution: Any = published_program(self, source)
+        self.binding: Any = None
+        self.function: Any
+        self.planned: Any
+        self.base: int | None
         if self.solution is not None and hasattr(self.solution, "functions"):
             self.function = self.solution.functions
             self.planned = self.solution.planned
@@ -144,7 +169,7 @@ class Published:
             source.strategy.coalesce_group if getattr(source, "strategy", None) is not None else None
         )
         eff_tiles = source.strategy.tiles if getattr(source, "strategy", None) is not None else tiles
-        self.reduce_plan = (
+        self.reduce_plan: Any = (
             compile_flat_reduce_plan(
                 source, topo=topo, rank_index=rank_index, world_size=world_size,
                 phase_time_s=phase_time_s, tiles=eff_tiles, coalesce_group=eff_g,
@@ -152,35 +177,54 @@ class Published:
             if hasattr(source, "reductions") else []
         )
 
-    def bound(self, owned, M):
-        from .native import planned_buffer
+    def bound(self, owned: Any, M: Any) -> Any:
+        from .native import planned_buffer  # type: ignore[import-not-found]
         return planned_buffer(self, owned, M)
 
-    def alloc_shard(self, nbytes: int, dtype=None):
+    def alloc_shard(
+        self, nbytes: int, dtype: torch.dtype | None = None
+    ) -> tuple[int, torch.Tensor]:
         import torch
         dt = torch.float32 if dtype is None else dtype
         raw_p0, p0, raw_npages, view = self.bridge.alloc_contiguous_view(nbytes, dt, metal_align=True)
         self.mapping.allocations.append((raw_p0, raw_npages))
-        return p0, view
+        return int(p0), view
 
     def alloc_landing(self, npages: int) -> list[int]:
-        idx = self.bridge.alloc_indices(npages)
+        idx: list[int] = self.bridge.alloc_indices(npages)
         self.mapping.indices.append(idx)
         return idx
 
-    def reduce_write(self, xfers, count: int | None = None):
+    def reduce_write(self, xfers: Any, count: int | None = None) -> None:
         self.bridge.reduce_write(xfers, count)
 
-    def wait_reduced(self, indices: list[int], done_tag: int, dtype=None):
+    def wait_reduced(
+        self,
+        indices: list[int],
+        done_tag: int,
+        dtype: torch.dtype | None = None,
+    ) -> list[torch.Tensor]:
         import torch
-        return self.bridge.wait_reduced_views(indices, done_tag, torch.float32 if dtype is None else dtype)
+        return list(
+            self.bridge.wait_reduced_views(
+                indices, done_tag, torch.float32 if dtype is None else dtype
+            )
+        )
 
 
 FlatPublished = Published
 
 
-def prepare(scheduled, entry=None, *, topo: TopologyGraph | None = None, phase_time_s: float = 0.0,
-            tiles: int = 1, coalesce_group: int | None = None, lib_path=None):
+def prepare(
+    scheduled: Any,
+    entry: Any = None,
+    *,
+    topo: TopologyGraph | None = None,
+    phase_time_s: float = 0.0,
+    tiles: int = 1,
+    coalesce_group: int | None = None,
+    lib_path: str | Path | None = None,
+) -> tuple[Any, Any]:
     """Prepare a scheduled program directly on the live flat-page algebraic bridge (zero legacy PlanBinding)."""
     constants = {
         name: tensor for name, (_, tensor) in scheduled.exported.state.items()

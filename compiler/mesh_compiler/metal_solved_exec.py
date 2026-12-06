@@ -28,6 +28,7 @@ from typing import Any, Iterator
 import torch
 
 from .algebra import ALG_C0_COMM, ALG_C1_LIFTED, ALG_C2_INTERVAL
+from .artifact_cache import ArtifactCache, ArtifactKey, sha256_hex
 from .basis_gauge_types import check_tile_transfer_edge
 from .codec_algebra import CodecExpr
 from .fabric_flow_ir import (
@@ -49,6 +50,7 @@ from .graph_lowering_dp import (
     compile_to_solved_tile_graph,
 )
 from .hardware_model import M5_MAX_NODE, NodeArch
+from .metal_ffi import load_apple_framework, load_metal_dylib
 from .solver_dispatch import (
     IndirectGridSpec,
     LoweredDispatchArtifact,
@@ -101,12 +103,10 @@ class _ObjCRuntime:
     _instance: _ObjCRuntime | None = None
 
     def __init__(self) -> None:
-        self._objc = ctypes.CDLL("/usr/lib/libobjc.A.dylib")
-        self._sys = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
-        self._metal = ctypes.CDLL("/System/Library/Frameworks/Metal.framework/Metal")
-        self._foundation = ctypes.CDLL(
-            "/System/Library/Frameworks/Foundation.framework/Foundation"
-        )
+        self._objc = load_apple_framework("libobjc.A.dylib")
+        self._sys = load_apple_framework("libSystem.B.dylib")
+        self._metal = load_apple_framework("Metal")
+        self._foundation = load_apple_framework("Foundation")
 
         self._objc_getClass = self._objc.objc_getClass
         self._objc_getClass.argtypes = [ctypes.c_char_p]
@@ -367,7 +367,7 @@ class MetalBuffer:
     def __del__(self) -> None:
         try:
             self.close()
-        except Exception:
+        except (OSError, RuntimeError, AttributeError):
             pass
 
 
@@ -401,7 +401,7 @@ class MetalPipeline:
     def __del__(self) -> None:
         try:
             self.close()
-        except Exception:
+        except (OSError, RuntimeError, AttributeError):
             pass
 
 
@@ -615,7 +615,12 @@ class MetalDevice:
 
     _default: MetalDevice | None = None
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        cache_dir: str | Path | None = None,
+        enable_disk_cache: bool = True,
+    ) -> None:
         self._rt = _ObjCRuntime.get()
         self._device_handle: int = self._rt.create_default_device()
         if not self._device_handle:
@@ -632,6 +637,16 @@ class MetalDevice:
                 self._rt.msg_ptr(self._device_handle, self._rt.sel(b"name")) or 0
             )
             self.name: str = self._rt.nsstring_to_str(name_ns)
+        self._artifact_cache: ArtifactCache = ArtifactCache(
+            namespace="metal_metallib",
+            cache_dir=cache_dir,
+            enable_disk=enable_disk_cache,
+        )
+
+    @property
+    def artifact_cache(self) -> ArtifactCache:
+        """L1/L2 content-addressed metallib ``ArtifactCache`` bound to this device."""
+        return self._artifact_cache
 
     @classmethod
     def system_default(cls) -> MetalDevice:
@@ -675,12 +690,26 @@ class MetalDevice:
         self,
         metallib_bytes: bytes,
         kernel_names: Sequence[str],
+        *,
+        target_arch: str | None = None,
+        ir_hash: str | None = None,
+        toolchain_hash: str = "metal_air_v4",
     ) -> dict[str, MetalPipeline]:
-        """Load in-memory ``MTLB`` bytes and build ``MTLComputePipelineState``s."""
+        """Cache and load in-memory ``MTLB`` bytes into ``MTLComputePipelineState``s."""
         if not metallib_bytes:
             raise ValueError("Empty metallib_bytes")
+        art_key = ArtifactKey(
+            target_arch=target_arch or self.name or "apple_metal",
+            ir_hash=ir_hash or sha256_hex(metallib_bytes),
+            toolchain_hash=toolchain_hash,
+            artifact_kind="metallib",
+            ext=".metallib",
+        )
+        cached_metallib = self._artifact_cache.get_or_build(
+            art_key, lambda: bytes(metallib_bytes)
+        )
         with self._rt.autorelease_pool():
-            ddata = self._rt.create_dispatch_data(metallib_bytes)
+            ddata = self._rt.create_dispatch_data(cached_metallib)
             if not ddata:
                 raise RuntimeError("dispatch_data_create failed for metallib")
             err_ptr = ctypes.c_void_p(0)
@@ -701,6 +730,7 @@ class MetalDevice:
                 raise RuntimeError(f"newLibraryWithData:error: failed: {msg}")
 
             pipelines: dict[str, MetalPipeline] = {}
+            ok = False
             try:
                 for kname in kernel_names:
                     ns_name = self._rt.make_nsstring(kname)
@@ -748,11 +778,11 @@ class MetalDevice:
                         self._rt.msg_u64(pso, self._rt.sel(b"threadExecutionWidth"))
                     )
                     pipelines[kname] = MetalPipeline(pso, kname, max_tg, simd_w)
-            except Exception:
-                for p in pipelines.values():
-                    p.close()
-                raise
+                ok = True
             finally:
+                if not ok:
+                    for p in pipelines.values():
+                        p.close()
                 self._rt.release(lib_handle)
             return pipelines
 
@@ -770,7 +800,7 @@ class MetalDevice:
     def __del__(self) -> None:
         try:
             self.close()
-        except Exception:
+        except (OSError, RuntimeError, AttributeError):
             pass
 
 
@@ -1404,29 +1434,13 @@ def _load_native_apple_engine_lib(
     isa: LoweringISA,
 ) -> ctypes.CDLL:
     """Load an Apple Silicon ANE or SME2 native dylib fail-closed (zero silent fallback)."""
-    repo_root = Path(__file__).resolve().parents[2]
-    candidates = (
-        repo_root / "rdma" / ".build" / lib_name,
-        repo_root / "rdma" / lib_name,
-        Path(lib_name),
-    )
-    loaded: ctypes.CDLL | None = None
-    last_err: OSError | None = None
-    for cand in candidates:
-        if cand.is_absolute() and not cand.is_file():
-            continue
-        try:
-            loaded = ctypes.CDLL(str(cand))
-            break
-        except OSError as exc:
-            last_err = exc
-    if loaded is None:
-        searched = ", ".join(str(c) for c in candidates)
-        err_note = f" ({last_err})" if last_err is not None else ""
+    try:
+        loaded = load_metal_dylib("", (lib_name,))
+    except (FileNotFoundError, OSError) as exc:
         raise RuntimeError(
             f"Native {isa.value} runtime library {lib_name!r} is not built or cannot be loaded "
-            f"(searched: {searched}){err_note}; silent fallback is forbidden."
-        )
+            f"({exc}); silent fallback is forbidden."
+        ) from exc
     avail_fn = getattr(loaded, avail_symbol, None)
     if avail_fn is None:
         raise RuntimeError(
@@ -2368,7 +2382,10 @@ class CompiledMetalSolvedGraph:
                         f"Op {op.op_id!r} ({art.isa.value}) has no compiled metallib_bytes"
                     )
                 pso_map = self.device.compile_metallib_pipelines(
-                    art.metallib_bytes, art.kernel_names
+                    art.metallib_bytes,
+                    art.kernel_names,
+                    target_arch=self.node_arch.sku_id,
+                    toolchain_hash=art.isa.value,
                 )
                 self._pipelines.extend(pso_map.values())
             prog = _resolve_op_tile_program(op, solved)
@@ -2683,7 +2700,7 @@ class CompiledMetalSolvedGraph:
     def __del__(self) -> None:
         try:
             self.close()
-        except Exception:
+        except (OSError, RuntimeError, AttributeError):
             pass
 
 

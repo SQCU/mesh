@@ -20,9 +20,21 @@ from .codec_registry import CODEC_DEFINITIONS, MemScope
 from .compiled_plan import ScopedWorkspacePlan, WorkspaceSlotSpec
 from .placement_ir import DeviceMesh, PlacementTypeError
 from .wave_arena_ir import (
+    VramCapacityEnvelope,
+    VramFootprintBreakdown,
     check_vram_capacity_budget,
     compute_coupled_vram_footprint,
 )
+
+_KEQV_FIXED_SLOT_BYTES: dict[str, int] = {
+    "keqv_had6_v1": 400,
+    "keqv_bs46_v1": 304,
+    "keqv_kalomaze_v1": 264,
+}
+_SW_FIXED_SLOT_BYTES: dict[str, int] = {
+    "sw_had6_v1": 400,
+    "sw_had4_v1": 272,
+}
 
 
 def _cfg_get(
@@ -463,29 +475,15 @@ def kv_slot_bytes_per_head(codec_id: str, head_dim: int, *, is_keqv: bool) -> in
     """Exact byte footprint per (token, kv_head) for a canonical KV codec."""
     if codec_id not in CODEC_DEFINITIONS:
         raise PlacementTypeError(f"Unknown KV codec {codec_id!r}")
-    if is_keqv:
-        if codec_id == "keqv_had6_v1":
-            return 400
-        if codec_id == "keqv_bs46_v1":
-            return 304
-        if codec_id == "keqv_kalomaze_v1":
-            return 264
-        if codec_id == "kv_fp8_v1":
-            return head_dim
-        if codec_id == "bf16":
-            return head_dim * 2
-    else:
-        if codec_id == "sw_had6_v1":
-            return 400
-        if codec_id == "sw_had4_v1":
-            return 272
-        if codec_id == "kv_fp8_v1":
-            return head_dim * 2  # K + V FP8
-        if codec_id == "bf16":
-            return head_dim * 4  # K + V BF16
-    cdef = CODEC_DEFINITIONS[codec_id]
+    fixed = (_KEQV_FIXED_SLOT_BYTES if is_keqv else _SW_FIXED_SLOT_BYTES).get(codec_id)
+    if fixed is not None:
+        return fixed
     n_vecs = 1 if is_keqv else 2
-    return round(n_vecs * head_dim * cdef.avg_bpe_payload / 8.0)
+    if codec_id == "kv_fp8_v1":
+        return head_dim * n_vecs
+    if codec_id == "bf16":
+        return head_dim * 2 * n_vecs
+    return round(n_vecs * head_dim * CODEC_DEFINITIONS[codec_id].avg_bpe_payload / 8.0)
 
 
 def compute_vram_breakdown(
@@ -496,31 +494,20 @@ def compute_vram_breakdown(
     *,
     unified_hybrid_page_sizing: bool = True,
 ) -> VRAMBreakdown:
-    """Compute coupled per-rank HBM footprint and verify capacity feasibility."""
-    if (
-        tenancy.tp_dense < 1
-        or tenancy.ep_size < 1
-        or tenancy.cp_size < 1
-        or tenancy.dp_size < 1
-    ):
+    """Compute coupled per-rank HBM footprint via ``wave_arena_ir`` capacity checks."""
+    if min(tenancy.tp_dense, tenancy.ep_size, tenancy.cp_size, tenancy.dp_size) < 1:
         raise PlacementTypeError(f"All sharding factors must be >= 1, got {tenancy}")
 
-    # 1. Weight bytes per rank
     dense_b = model.dense_attn_mlp_bytes // tenancy.tp_dense
     expert_b = model.expert_moe_bytes // tenancy.ep_size
     embed_b = model.embed_and_head_bytes // tenancy.tp_dense
-    # Detached <8 bpe lm_head adds a small compressed copy alongside tied BF16
-    # embed_tokens
-    if tenancy.lm_head_codec == "lm_head_bs_lt8_v1":
-        detached_head_b = int(
-            (model.embed_and_head_bytes // tenancy.tp_dense) * (5.89 / 16.0)
-        )
-    else:
-        detached_head_b = 0
+    detached_head_b = (
+        int(embed_b * (5.89 / 16.0))
+        if tenancy.lm_head_codec == "lm_head_bs_lt8_v1"
+        else 0
+    )
     weights_b = dense_b + expert_b + embed_b + model.non_sharded_misc_bytes
 
-    # 2. KV bytes per token per rank (accounting for TP head sharding, CP seq sharding,
-    #    and vLLM's hybrid KV group page-size unification!)
     sw_h_local = (
         max(1, model.sliding_kv_heads // tenancy.tp_dense)
         if model.num_sliding_layers > 0 and model.sliding_kv_heads > 0
@@ -531,51 +518,30 @@ def compute_vram_breakdown(
         if model.num_global_layers > 0 and model.global_kv_heads > 0
         else 0
     )
-    sw_slot = (
-        kv_slot_bytes_per_head(
-            tenancy.sliding_kv_codec, model.sliding_head_dim, is_keqv=False
-        )
+    sw_layer_b = (
+        sw_h_local * kv_slot_bytes_per_head(tenancy.sliding_kv_codec, model.sliding_head_dim, is_keqv=False)
         if sw_h_local > 0
         else 0
     )
-    gl_slot = (
-        kv_slot_bytes_per_head(
-            tenancy.global_kv_codec,
-            model.global_head_dim,
-            is_keqv=model.global_k_eq_v,
-        )
+    gl_layer_b = (
+        gl_h_local * kv_slot_bytes_per_head(tenancy.global_kv_codec, model.global_head_dim, is_keqv=model.global_k_eq_v)
         if gl_h_local > 0
         else 0
     )
-
-    sw_layer_b_per_tok = sw_h_local * sw_slot
-    gl_layer_b_per_tok = gl_h_local * gl_slot
-
-    if (
-        unified_hybrid_page_sizing
-        and model.num_sliding_layers > 0
-        and model.num_global_layers > 0
-    ):
-        # vLLM aligns hybrid page sizes to max(sw_page, gl_page) across hybrid groups.
-        eff_layer_b = max(sw_layer_b_per_tok, gl_layer_b_per_tok)
-        sw_layer_b_per_tok = gl_layer_b_per_tok = eff_layer_b
-    sw_bytes = model.num_sliding_layers * sw_layer_b_per_tok
-    gl_bytes = model.num_global_layers * gl_layer_b_per_tok
+    if unified_hybrid_page_sizing and model.num_sliding_layers > 0 and model.num_global_layers > 0:
+        sw_layer_b = gl_layer_b = max(sw_layer_b, gl_layer_b)
+    sw_bytes = model.num_sliding_layers * sw_layer_b
+    gl_bytes = model.num_global_layers * gl_layer_b
     if tenancy.global_kv_codec == "keqv_kalomaze_v1":
         gl_bytes += model.num_global_layers * gl_h_local * 304
     kv_b_per_tok_rank = (sw_bytes + gl_bytes) / tenancy.cp_size
 
-    # 3. Fixed non-weight runtime overhead (activations + CUDA graphs + workspaces +
-    # headroom)
-    # Unsharded TP=1 captures ~0.63 GiB more activation/CUDA-graph scratch than TP>=2
     tp1_cg_extra = int(0.63 * (1024**3)) if tenancy.tp_dense == 1 else 0
-    bs_per_replica = max(
-        1, (regime.batch_seqs + tenancy.dp_size - 1) // tenancy.dp_size
-    )
+    bs_per_replica = max(1, (regime.batch_seqs + tenancy.dp_size - 1) // tenancy.dp_size)
     ep_overhead = 0
     if tenancy.ep_backend == "ag_rs_bf16" and tenancy.tp_dense == 1:
         ep_overhead = int(2.92 * 1024**3)
-    if tenancy.ep_backend == "mesh_ipc_p2p":
+    elif tenancy.ep_backend == "mesh_ipc_p2p":
         workspace = tenancy.ipc_workspace or ipc_peer_workspace(
             bs_per_replica * regime.query_tokens_per_seq,
             tenancy.ep_size,
@@ -584,65 +550,54 @@ def compute_vram_breakdown(
             top_k=model.moe_topk,
         )
         ep_overhead = workspace.total_bytes
-    workspace_arena_b = (
-        ep_overhead + model.activation_peak_bytes + tenancy.workspace_bytes
-    )
-    fixed_runtime_b = (
-        model.cudagraph_pool_bytes + tp1_cg_extra + model.runtime_headroom_bytes
-    )
-    fixed_b = workspace_arena_b + fixed_runtime_b
+    workspace_arena_b = ep_overhead + model.activation_peak_bytes + tenancy.workspace_bytes
+    fixed_runtime_b = model.cudagraph_pool_bytes + tp1_cg_extra + model.runtime_headroom_bytes
 
-    # 4. Active KV tokens required by ``regime`` on each DP replica
     shared_len = int(regime.ctx_len * max(0.0, min(1.0, regime.shared_prefix_frac)))
-    eff_sw_len = (
-        min(regime.ctx_len, model.sliding_window)
-        if model.sliding_window > 0
-        else regime.ctx_len
-    )
+    eff_sw_len = min(regime.ctx_len, model.sliding_window) if model.sliding_window > 0 else regime.ctx_len
     shared_sw = max(0, shared_len - (regime.ctx_len - eff_sw_len))
     query = regime.query_tokens_per_seq
     shared_bytes = shared_sw * sw_bytes + shared_len * gl_bytes
-    per_seq_bytes = (eff_sw_len - shared_sw + query) * sw_bytes + (
-        regime.ctx_len - shared_len + query
-    ) * gl_bytes
-    active_bytes = shared_bytes + bs_per_replica * per_seq_bytes
-    kv_req_b = (active_bytes + tenancy.cp_size - 1) // tenancy.cp_size
+    per_seq_bytes = (
+        (eff_sw_len - shared_sw + query) * sw_bytes
+        + (regime.ctx_len - shared_len + query) * gl_bytes
+    )
+    kv_req_b = (shared_bytes + bs_per_replica * per_seq_bytes + tenancy.cp_size - 1) // tenancy.cp_size
 
-    # Delegate coupled (weight + KV + workspace + fixed runtime) footprint and
-    # capacity-feasibility verification to the canonical ``wave_arena_ir`` solver.
-    coupled_footprint = compute_coupled_vram_footprint(
+    footprint = compute_coupled_vram_footprint(
         static_weight_bytes=weights_b,
         detached_head_bytes=detached_head_b,
         kv_cache_bytes=kv_req_b,
-        persistent_state_bytes=0,
         workspace_arena_bytes=workspace_arena_b,
         fixed_runtime_bytes=fixed_runtime_b,
     )
-    capacity_env = check_vram_capacity_budget(
-        coupled_footprint,
-        mesh.vram_bytes_per_rank,
-        fail_closed=False,
-    )
-    kv_avail_b = capacity_env.kv_available_bytes
-    # Note: a DP replica spans (cp_size) ranks along sequence axis -> total replica KV
-    # capacity is kv_avail_b / kv_b_per_tok_rank tokens!
-    max_kv_toks = int(kv_avail_b // max(1.0, kv_b_per_tok_rank))
-    total_used_b = capacity_env.footprint.total_bytes
-    fits = capacity_env.fits
-    max_conc = max(0, kv_avail_b * tenancy.cp_size - shared_bytes) / max(
-        1, per_seq_bytes
-    )
-
+    env = check_vram_capacity_budget(footprint, mesh.vram_bytes_per_rank, fail_closed=False)
+    kv_avail_b = env.kv_available_bytes
     return VRAMBreakdown(
         weights_bytes=weights_b,
         detached_head_bytes=detached_head_b,
-        non_weight_fixed_bytes=fixed_b,
+        non_weight_fixed_bytes=workspace_arena_b + fixed_runtime_b,
         kv_required_bytes=kv_req_b,
         kv_available_bytes=kv_avail_b,
         kv_bytes_per_token_per_rank=kv_b_per_tok_rank,
-        max_kv_tokens_per_replica=max_kv_toks,
-        max_concurrent_seqs_per_replica=max_conc,
-        fits=fits,
+        max_kv_tokens_per_replica=int(kv_avail_b // max(1.0, kv_b_per_tok_rank)),
+        max_concurrent_seqs_per_replica=max(0, kv_avail_b * tenancy.cp_size - shared_bytes) / max(1, per_seq_bytes),
+        fits=env.fits,
         vram_budget_bytes=mesh.vram_bytes_per_rank,
-        total_used_bytes=total_used_b,
+        total_used_bytes=env.footprint.total_bytes,
     )
+
+
+__all__ = [
+    "ModelWeightSpec",
+    "TenancyConfig",
+    "VRAMBreakdown",
+    "VramCapacityEnvelope",
+    "VramFootprintBreakdown",
+    "WorkloadRegime",
+    "check_vram_capacity_budget",
+    "compute_coupled_vram_footprint",
+    "compute_vram_breakdown",
+    "ipc_peer_workspace",
+    "kv_slot_bytes_per_head",
+]

@@ -16,10 +16,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from .abi_schema import EDGE_BUFFER_ALIGN_BYTES
 from .bisim_rewrites import RewriteResult, run_weak_bisim_rewrites
 from .cluster_solver import (
     ClusterPlan,
@@ -42,6 +44,14 @@ from .placement_ir import (
 )
 from .sm120_keqv_attn_sass import build_keqv_had6_compiled_plan
 from .vram_capacity import ModelWeightSpec, WorkloadRegime
+
+if TYPE_CHECKING:
+    from .codec_algebra import CodecExpr
+    from .codec_optimizer import PackedWeightBundle
+    from .graph_lowering_dp import EdgeReprState, SolvedTileGraph
+    from .hardware_model import NodeArch
+    from .numerics_ir import MeshIRGraph
+    from .wave_arena_ir import NodePageTablePlan, PersistentStatePort
 
 
 @dataclass(frozen=True)
@@ -92,7 +102,7 @@ class LiftedModelGraph:
             or self.cluster_plan.model_spec
             or ModelWeightSpec.gemma4_26b_a4b_nvfp4()
         )
-        from .tile_algebra import AS5_METAL4_TILE_ALGEBRA, SM120_TILE_ALGEBRA
+        from .tile_monoid_ir import AS5_METAL4_TILE_ALGEBRA, SM120_TILE_ALGEBRA
 
         is_metal = tenancy.ep_backend == "metal_rdma_ep" or any(
             "tb5" in ax.domain.lower() or "metal" in ax.domain.lower()
@@ -319,7 +329,7 @@ def _build_lm_head_stratum_graph(
         ),
     ]
     sample_in = "logits_raw"
-    if has_softcap:
+    if softcap is not None and softcap > 0.0:
         nodes.append(
             TypedIRNode(
                 name="lm_softcap",
@@ -397,6 +407,66 @@ def _infer_ep_ipc_max_tokens(
     return max(1, combine_slot.nbytes // denom)
 
 
+def _annotate_typed_graph_tile_geometry(
+    graph: TypedLayerGraph,
+    algebra: Any,
+) -> tuple[TypedLayerGraph, dict[str, Any]]:
+    """Annotate matmul-flavored nodes in ``TypedLayerGraph`` via ``tile_monoid_ir``."""
+    from .tile_monoid_ir import factorize_matmul_dims
+
+    kind_to_family = {
+        OpAlgebraicKind.CONTRACTION: "linear",
+        OpAlgebraicKind.MOE_BLOCK: "moe_routed",
+        OpAlgebraicKind.PAGED_ATTENTION: "attention",
+        OpAlgebraicKind.KV_STORE_SEAL: "kv_store",
+    }
+    new_nodes: list[TypedIRNode] = []
+    node_factors: dict[str, dict[str, Any]] = {}
+    padded_count = 0
+
+    for node in graph.nodes:
+        fam = kind_to_family.get(node.op_kind)
+        if fam is None:
+            new_nodes.append(node)
+            continue
+        in_shape = node.in_types[0].shape if node.in_types else ("B", "H")
+        out_shape = node.out_type.shape
+        m_dim: int | str = in_shape[0] if in_shape else "B"
+        k_dim: int | str = in_shape[-1] if in_shape else "H"
+        n_dim: int | str = out_shape[-1] if out_shape else "H"
+        codec_hint = (
+            node.attrs.get("weight_codec")
+            or node.attrs.get("kv_codec")
+            or node.attrs.get("wire_codec")
+            or node.attrs.get("codec")
+        )
+        factor = factorize_matmul_dims(
+            algebra,
+            m=m_dim,
+            n=n_dim,
+            k=k_dim,
+            op_family=fam,
+            dtype_or_codec=codec_hint,
+        )
+        fdict = factor.to_dict()
+        node_factors[node.name] = fdict
+        if not factor.is_exact_multiple:
+            padded_count += 1
+        updated_attrs = dict(node.attrs)
+        updated_attrs["tile_factorization"] = fdict
+        new_nodes.append(replace(node, attrs=updated_attrs))
+
+    updated_graph = replace(graph, nodes=tuple(new_nodes))
+    summary = {
+        "target": algebra.target,
+        "quantum": algebra.fwht_quantum,
+        "factorized_nodes": len(node_factors),
+        "padded_nodes": padded_count,
+        "nodes": node_factors,
+    }
+    return updated_graph, summary
+
+
 def lift_cluster_plan(
     model: ModelWeightSpec,
     plan: ClusterPlan,
@@ -469,11 +539,7 @@ def lift_cluster_plan(
         gl_name = "global_keqv_layers" if model.global_k_eq_v else "global_layers"
         layer_specs.append((gl_name, model.num_global_layers, True))
 
-    from .tile_algebra import (
-        AS5_METAL4_TILE_ALGEBRA,
-        SM120_TILE_ALGEBRA,
-        tile_algebraify_typed_graph,
-    )
+    from .tile_monoid_ir import AS5_METAL4_TILE_ALGEBRA, SM120_TILE_ALGEBRA
 
     is_metal_mesh = plan.ep_backend == "metal_rdma_ep" or any(
         "tb5" in ax.domain.lower() or "metal" in ax.domain.lower() for ax in mesh.axes
@@ -489,7 +555,7 @@ def lift_cluster_plan(
             model=model,
         )
         rw = run_weak_bisim_rewrites(raw_g, mesh)
-        ta_graph, ta_summary = tile_algebraify_typed_graph(rw.graph, tile_alg)
+        ta_graph, ta_summary = _annotate_typed_graph_tile_geometry(rw.graph, tile_alg)
         rw = replace(rw, graph=ta_graph)
         refs: list[EntrypointRef] = []
         stratum_slots: list[dict[str, Any]] = []
@@ -578,7 +644,7 @@ def lift_cluster_plan(
     # LM Head stratum (Entry B <8 bpe TC head + optional Tier-1 commuted SoftCap)
     lm_raw = _build_lm_head_stratum_graph(plan, model=model)
     lm_rw = run_weak_bisim_rewrites(lm_raw, mesh)
-    lm_ta_graph, lm_ta_summary = tile_algebraify_typed_graph(lm_rw.graph, tile_alg)
+    lm_ta_graph, lm_ta_summary = _annotate_typed_graph_tile_geometry(lm_rw.graph, tile_alg)
     lm_rw = replace(lm_rw, graph=lm_ta_graph)
     all_witnesses.extend(lm_rw.witnesses)
     has_softcap = model.logit_softcap is not None and model.logit_softcap > 0.0
@@ -618,14 +684,15 @@ def lift_cluster_plan(
     )
 
 
-def _lift_fx_operands(fx_node: Any) -> tuple[tuple[str, ...], tuple, dict]:
+def _lift_fx_operands(fx_node: Any) -> tuple[tuple[str, ...], Any, Any]:
     from torch.fx.node import map_arg
 
     names: list[str] = []
 
-    def ref(node):
-        names.append(node.name)
-        return node.name
+    def ref(node: Any) -> str:
+        name = str(node.name)
+        names.append(name)
+        return name
 
     args, kwargs = map_arg((fx_node.args, fx_node.kwargs), ref)
     return tuple(names), args, kwargs
@@ -898,3 +965,348 @@ def compile_and_lift_model(
         temperature=0.7,
     )
     return replace(lifted, codec_plan=c_plan)
+
+
+# ============================================================================
+# Unified Entry-A + Entry-B Whole-Model Lift -> SolvedTileGraph (#11)
+# ============================================================================
+
+
+@dataclass(frozen=True)
+class WholeModelSolvedBundle:
+    """Unified Entry-A / Entry-B compiled whole-model bundle."""
+
+    entrypoint: EntrypointKind
+    node_sku: str
+    ir_graph: MeshIRGraph
+    solved_graph: SolvedTileGraph
+    packed_weights: PackedWeightBundle | None = None
+    page_table_plan: NodePageTablePlan | None = None
+    source_plan: CompiledOpPlan | None = None
+    weight_key_map: tuple[tuple[str, str], ...] = ()
+
+    @property
+    def total_arena_bytes(self) -> int:
+        return int(self.solved_graph.total_arena_bytes)
+
+    @property
+    def packed_weight_bytes(self) -> int:
+        return (
+            int(self.packed_weights.packed_bytes)
+            if self.packed_weights is not None
+            else 0
+        )
+
+    def to_summary_dict(self) -> dict[str, Any]:
+        """Return a JSON-serializable summary of the solved graph, weights, and page table."""
+        return {
+            "entrypoint": self.entrypoint.value,
+            "node_sku": self.node_sku,
+            "solved_graph": self.solved_graph.to_summary_dict(),
+            "packed_weights": (
+                self.packed_weights.to_summary_dict()
+                if self.packed_weights is not None
+                else None
+            ),
+            "page_table_plan": (
+                self.page_table_plan.to_summary_dict()
+                if self.page_table_plan is not None
+                else None
+            ),
+            "source_plan_digest": (
+                self.source_plan.plan_digest() if self.source_plan is not None else None
+            ),
+            "weight_key_map": dict(self.weight_key_map),
+        }
+
+
+def _normalize_example_inputs(example_inputs: Any) -> tuple[Any, ...]:
+    import torch
+
+    if isinstance(example_inputs, torch.Tensor):
+        return (example_inputs,)
+    if isinstance(example_inputs, tuple):
+        return example_inputs
+    if isinstance(example_inputs, Sequence) and not isinstance(
+        example_inputs, (str, bytes)
+    ):
+        return tuple(example_inputs)
+    return (example_inputs,)
+
+
+def _filter_graph_output_markers(
+    raw_ir: MeshIRGraph,
+) -> tuple[MeshIRGraph, tuple[str, ...]]:
+    """Strip synthetic ``is_graph_output`` marker nodes and return inferred output names."""
+    from .numerics_ir import MeshIRGraph
+
+    kept_nodes = []
+    inferred_outputs: list[str] = []
+    seen_out: set[str] = set()
+    for nd in raw_ir.nodes:
+        attrs = getattr(nd, "attrs", None)
+        is_marker = isinstance(attrs, Mapping) and bool(attrs.get("is_graph_output"))
+        if is_marker and not nd.outputs:
+            for inp in nd.inputs:
+                if inp is not None and inp not in seen_out:
+                    inferred_outputs.append(inp)
+                    seen_out.add(inp)
+            continue
+        kept_nodes.append(nd)
+    filtered = MeshIRGraph(
+        nodes=kept_nodes,
+        values=dict(raw_ir.values),
+        metadata=dict(raw_ir.metadata),
+    )
+    return filtered, tuple(inferred_outputs)
+
+
+def _lift_entry_a_to_mesh_ir(
+    model_or_fx: Any,
+    *,
+    example_inputs: Any = None,
+    state_dict: Mapping[str, Any] | None = None,
+    fuse_gated_ffn: bool = False,
+) -> tuple[MeshIRGraph, tuple[str, ...], dict[str, str], Mapping[str, Any] | None]:
+    """Lift Entry-A ``nn.Module`` / ``fx.GraphModule`` / ``ExportedProgram`` to ``MeshIRGraph``."""
+    import torch
+    import torch.fx as fx
+
+    from .eager_guard import allow_compiler_frontend
+    from .fx_lower import lift_fx_to_mesh_ir
+
+    weight_key_map: dict[str, str] = {}
+    eff_state_dict: Mapping[str, Any] | None = state_dict
+    fx_source: Any = model_or_fx
+
+    if hasattr(model_or_fx, "graph_module") and hasattr(model_or_fx, "graph_signature"):
+        # Already a torch.export.ExportedProgram
+        sig = model_or_fx.graph_signature
+        for spec in getattr(sig, "input_specs", ()):
+            if getattr(spec, "target", None) is not None:
+                weight_key_map[str(spec.arg.name)] = str(spec.target)
+        if eff_state_dict is None:
+            merged: dict[str, Any] = dict(getattr(model_or_fx, "state_dict", {}))
+            merged.update(getattr(model_or_fx, "constants", {}))
+            eff_state_dict = merged
+    elif isinstance(model_or_fx, fx.GraphModule):
+        has_call_module = any(
+            n.op == "call_module" for n in model_or_fx.graph.nodes
+        )
+        lacks_shape_meta = any(
+            n.op == "placeholder" and "val" not in n.meta and "tensor_meta" not in n.meta
+            for n in model_or_fx.graph.nodes
+        )
+        if has_call_module and example_inputs is not None:
+            args_t = _normalize_example_inputs(example_inputs)
+            with allow_compiler_frontend("compile_whole_model_to_solved_tile_graph"):
+                ep = torch.export.export(model_or_fx, args_t)
+            fx_source = ep
+            for spec in ep.graph_signature.input_specs:
+                if spec.target is not None:
+                    weight_key_map[str(spec.arg.name)] = str(spec.target)
+            if eff_state_dict is None:
+                merged = dict(model_or_fx.state_dict())
+                merged.update(getattr(ep, "constants", {}))
+                eff_state_dict = merged
+        else:
+            if lacks_shape_meta and example_inputs is not None:
+                from torch.fx.passes.shape_prop import ShapeProp
+
+                args_t = _normalize_example_inputs(example_inputs)
+                with allow_compiler_frontend("compile_whole_model_to_solved_tile_graph"):
+                    ShapeProp(model_or_fx).propagate(*args_t)
+            for n in model_or_fx.graph.nodes:
+                if n.op == "get_attr":
+                    weight_key_map[str(n.name)] = str(n.target)
+            if eff_state_dict is None:
+                eff_state_dict = dict(model_or_fx.state_dict())
+    elif isinstance(model_or_fx, torch.nn.Module):
+        if example_inputs is None:
+            raise ValueError(
+                "example_inputs is required to lift a torch.nn.Module via torch.export.export"
+            )
+        args_t = _normalize_example_inputs(example_inputs)
+        with allow_compiler_frontend("compile_whole_model_to_solved_tile_graph"):
+            ep = torch.export.export(model_or_fx, args_t)
+        fx_source = ep
+        for spec in ep.graph_signature.input_specs:
+            if spec.target is not None:
+                weight_key_map[str(spec.arg.name)] = str(spec.target)
+        if eff_state_dict is None:
+            merged = dict(model_or_fx.state_dict())
+            merged.update(getattr(ep, "constants", {}))
+            eff_state_dict = merged
+    elif isinstance(model_or_fx, fx.Graph):
+        for n in model_or_fx.nodes:
+            if n.op == "get_attr":
+                weight_key_map[str(n.name)] = str(n.target)
+    else:
+        raise TypeError(
+            "compile_whole_model_to_solved_tile_graph expected nn.Module, "
+            "fx.GraphModule, fx.Graph, ExportedProgram, MeshIRGraph, CodedIR, "
+            f"or CompiledOpPlan; got {type(model_or_fx).__name__}"
+        )
+
+    raw_ir, _ = lift_fx_to_mesh_ir(fx_source, fuse_gated_ffn=fuse_gated_ffn)
+    filtered_ir, inferred_outputs = _filter_graph_output_markers(raw_ir)
+    return filtered_ir, inferred_outputs, weight_key_map, eff_state_dict
+
+
+def compile_whole_model_to_solved_tile_graph(
+    model_or_ir: Any,
+    target: str | NodeArch | None = None,
+    *,
+    example_inputs: Any = None,
+    state_dict: Mapping[str, Any] | None = None,
+    pack_weights: bool = True,
+    absorb_fwht64: bool = True,
+    codec_exprs: Mapping[str, CodecExpr] | None = None,
+    candidate_states: Sequence[EdgeReprState] | None = None,
+    input_names: Sequence[str] | None = None,
+    output_names: Sequence[str] | None = None,
+    memory_budget_bytes: int | None = None,
+    enforce_weight_basis: bool = True,
+    run_egraph: bool = True,
+    state_pairs: Sequence[tuple[str, str]] = (),
+    persistent_ports: Sequence[PersistentStatePort] = (),
+    pinned_edge_states: Mapping[str, EdgeReprState] | None = None,
+    fuse_gated_ffn: bool = False,
+    program_id: str = "whole_model",
+    kv_cache_bytes: int = 0,
+    page_bytes: int = 4096,
+) -> WholeModelSolvedBundle:
+    """Unified Entry-A + Entry-B compiler frontend producing a ``WholeModelSolvedBundle``.
+
+    Accepts EITHER:
+      - Entry-A: PyTorch ``nn.Module`` / ``fx.GraphModule`` / ``fx.Graph`` /
+        ``ExportedProgram`` (lifted via ``fx_lower.lift_fx_to_mesh_ir`` with
+        ``is_graph_output`` marker nodes stripped), OR
+      - Entry-B: ``MeshIRGraph`` / ``CompiledOpPlan`` / sealed ``CodedIR``.
+
+    Compiles to a canonical ``SolvedTileGraph`` via
+    ``graph_lowering_dp.compile_to_solved_tile_graph``, optionally packs weights
+    deterministically via ``codec_optimizer.pack_weights_for_solved_graph``, and
+    attaches a ``NodePageTablePlan`` from ``wave_arena_ir.pack_node_page_table``
+    whenever lifetimes or persistent state ports are present.
+    """
+    from .codec_algebra import resolve_target_node
+    from .codec_optimizer import PackedWeightBundle, pack_weights_for_solved_graph
+    from .graph_lowering_dp import compile_to_solved_tile_graph
+    from .magnitude_ir import CodedIR, coded_ir_to_mesh_ir_graph
+    from .numerics_ir import MeshIRGraph
+    from .wave_arena_ir import NodePageTablePlan, pack_node_page_table
+
+    source_plan: CompiledOpPlan | None = None
+    weight_key_map: dict[str, str] = {}
+    eff_state_dict: Mapping[str, Any] | None = state_dict
+    eff_output_names: Sequence[str] | None = output_names
+    solve_input: MeshIRGraph | CodedIR
+
+    if isinstance(model_or_ir, CompiledOpPlan):
+        entrypoint = EntrypointKind.COMPILED_OP_PLAN
+        source_plan = model_or_ir
+        ir_graph, inferred_out = _filter_graph_output_markers(model_or_ir.ir_graph)
+        if eff_output_names is None and inferred_out:
+            eff_output_names = inferred_out
+        solve_input = ir_graph
+        eff_target: str | NodeArch = (
+            model_or_ir.target if target is None else target
+        )
+    elif isinstance(model_or_ir, MeshIRGraph):
+        entrypoint = EntrypointKind.COMPILED_OP_PLAN
+        ir_graph, inferred_out = _filter_graph_output_markers(model_or_ir)
+        if eff_output_names is None and inferred_out:
+            eff_output_names = inferred_out
+        solve_input = ir_graph
+        eff_target = "m5_ultra" if target is None else target
+    elif isinstance(model_or_ir, CodedIR):
+        entrypoint = EntrypointKind.COMPILED_OP_PLAN
+        ir_graph = coded_ir_to_mesh_ir_graph(model_or_ir)
+        solve_input = model_or_ir
+        eff_target = (
+            model_or_ir.target_name if target is None else target
+        )
+    else:
+        entrypoint = EntrypointKind.FX_SUBGRAPH
+        ir_graph, inferred_out, weight_key_map, eff_state_dict = (
+            _lift_entry_a_to_mesh_ir(
+                model_or_ir,
+                example_inputs=example_inputs,
+                state_dict=state_dict,
+                fuse_gated_ffn=fuse_gated_ffn,
+            )
+        )
+        if eff_output_names is None and inferred_out:
+            eff_output_names = inferred_out
+        solve_input = ir_graph
+        eff_target = "m5_ultra" if target is None else target
+
+    node_arch = resolve_target_node(eff_target)
+    solved = compile_to_solved_tile_graph(
+        solve_input,
+        node_arch,
+        candidate_states=candidate_states,
+        input_names=input_names,
+        output_names=eff_output_names,
+        memory_budget_bytes=memory_budget_bytes,
+        enforce_weight_basis=enforce_weight_basis,
+        run_egraph=run_egraph,
+        state_pairs=state_pairs,
+        persistent_ports=persistent_ports,
+        pinned_edge_states=pinned_edge_states,
+    )
+
+    packed_weights: PackedWeightBundle | None = None
+    if pack_weights and eff_state_dict is not None and solved.weight_edges:
+        packed_weights = pack_weights_for_solved_graph(
+            solved,
+            eff_state_dict,
+            absorb_fwht64=absorb_fwht64,
+            weight_key_map=weight_key_map or None,
+            codec_exprs=codec_exprs,
+        )
+
+    page_table_plan: NodePageTablePlan | None = None
+    if solved.buffer_lifetimes or solved.persistent_state_ports:
+        eff_weight_bytes = (
+            packed_weights.aligned_packed_bytes
+            if packed_weights is not None
+            else sum(
+                int(solved.edges[w].nbytes)
+                for w in solved.weight_edges
+                if w in solved.edges
+            )
+        )
+        page_table_plan = pack_node_page_table(
+            (solved.to_page_table_entry(program_id, phase_start=0),),
+            memory_budget_bytes=memory_budget_bytes,
+            weight_bytes=eff_weight_bytes,
+            kv_cache_bytes=kv_cache_bytes,
+            align=EDGE_BUFFER_ALIGN_BYTES,
+            page_bytes=page_bytes,
+        )
+
+    return WholeModelSolvedBundle(
+        entrypoint=entrypoint,
+        node_sku=node_arch.sku_id,
+        ir_graph=ir_graph,
+        solved_graph=solved,
+        packed_weights=packed_weights,
+        page_table_plan=page_table_plan,
+        source_plan=source_plan,
+        weight_key_map=tuple(sorted(weight_key_map.items())),
+    )
+
+
+__all__ = [
+    "EntrypointRef",
+    "LiftedModelGraph",
+    "LiftedStratum",
+    "WholeModelSolvedBundle",
+    "compile_and_lift_model",
+    "compile_whole_model_to_solved_tile_graph",
+    "lift_cluster_plan",
+    "lift_fx_graph_module",
+    "resolve_vllm_kv_cache_dtype",
+]

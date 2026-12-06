@@ -1,24 +1,34 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-import json
+from collections.abc import Mapping
+from dataclasses import dataclass
 import math
 from pathlib import Path
-from typing import Any, Iterator
+import platform
+from typing import Any
 
 import torch
-import torch.nn as nn
-import torch.nn.functional as F
 
 from .algebra import RED_NONE, RED_SUM_F32
+from .codec_registry import DataDomain, StorageCodec
+from .graph_lowering_dp import SolvedTileGraph, compile_to_solved_tile_graph
+from .hardware_model import M5_MAX_NODE, NodeArch
+from .numerics_ir import (
+    IRNode,
+    IRValue,
+    MG_BUF_ARENA,
+    MG_BUF_WEIGHT,
+    MG_DTYPE_BF16,
+    MG_EW_ADD,
+    MG_OP_ALLREDUCE,
+    MG_OP_ELEMENTWISE,
+    MG_OP_GATE_UP_ACT,
+    MG_OP_LINEAR,
+    MG_OP_RMS_NORM,
+    MeshIRGraph,
+)
 from .parallel_call import CallgraphProgram, CollectiveEdge, ParallelCall, ShardSpec
 from .topology import DirectedLink, TopologyGraph
-
-
-_FP4_E2M1_LUT = (
-    0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
-    -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
-)
 
 
 @dataclass(frozen=True)
@@ -390,54 +400,208 @@ def build_inkling2_callgraph(
     return CallgraphProgram(calls, topo)
 
 
-def _rms_norm(
-    x: torch.Tensor, w: torch.Tensor | None, eps: float = 1e-6, out_dtype: torch.dtype | None = None
-) -> torch.Tensor:
-    xf = x.float()
-    y = xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + eps)
-    if w is not None:
-        y = y * w.float()
-    return y.to(out_dtype or x.dtype)
+def build_inkling2_step_mesh_ir(
+    spec: Inkling2MeshSpec,
+    *,
+    batch_tokens: int = 8,
+    world_size: int = 1,
+    include_dfly2_draft: bool = True,
+    wire_codec: str = "had6_pk",
+) -> MeshIRGraph:
+    """Build canonical ``MeshIRGraph`` for one Inkling-2 decoder visit (+ optional DFly2 draft)."""
+    ws = max(1, int(world_size))
+    m = max(1, int(batch_tokens))
+    d = int(spec.hidden_size)
+    q_dim = (int(spec.num_attention_heads) * int(spec.head_dim)) // ws
+    inter = max(64, int(spec.intermediate_size) // ws)
+    eps = float(spec.rms_norm_eps)
+
+    values: dict[str, IRValue] = {}
+    nodes: list[IRNode] = []
+
+    def _act(name: str, shape: tuple[int, ...]) -> str:
+        values[name] = IRValue(
+            name=name,
+            shape=shape,
+            mg_dtype=MG_DTYPE_BF16,
+            nbytes=math.prod(shape) * 2,
+            buf_kind=MG_BUF_ARENA,
+            is_persistent=False,
+            domain=DataDomain.RESIDUAL_ACT,
+            storage_codec=StorageCodec.BF16,
+        )
+        return name
+
+    def _wgt(name: str, shape: tuple[int, ...]) -> str:
+        values[name] = IRValue(
+            name=name,
+            shape=shape,
+            mg_dtype=MG_DTYPE_BF16,
+            nbytes=math.prod(shape) * 2,
+            buf_kind=MG_BUF_WEIGHT,
+            is_persistent=True,
+            domain=DataDomain.WEIGHT,
+            storage_codec=StorageCodec.BF16,
+        )
+        return name
+
+    x_in = _act("x", (m, d))
+    attn_nw = _wgt("attn_norm_w", (d,))
+    wq = _wgt("wq_proj", (q_dim, d))
+    wo = _wgt("wo_proj", (d, q_dim))
+    h_norm = _act("h_norm", (m, d))
+    q_out = _act("q_out", (m, q_dim))
+    attn_proj = _act("attn_proj", (m, d))
+
+    nodes.extend([
+        IRNode(MG_OP_RMS_NORM, MG_DTYPE_BF16, [x_in, None, attn_nw], [h_norm],
+               u=[m, d, 0, 0, 0, 0, 0, 0], f=[eps, 0.0, 0.0, 0.0],
+               attrs={"node_id": "inkling2_attn_norm", "eps": eps}),
+        IRNode(MG_OP_LINEAR, MG_DTYPE_BF16, [h_norm, wq], [q_out],
+               u=[m, q_dim, d, 0, 0, 0, 0, 0], attrs={"node_id": "inkling2_q_col_tp"}),
+        IRNode(MG_OP_LINEAR, MG_DTYPE_BF16, [q_out, wo], [attn_proj],
+               u=[m, d, q_dim, 0, 0, 0, 0, 0], attrs={"node_id": "inkling2_wo_row_tp"}),
+    ])
+    attn_branch = attn_proj
+    if ws > 1:
+        attn_ar = _act("attn_ar", (m, d))
+        nodes.append(
+            IRNode(MG_OP_ALLREDUCE, MG_DTYPE_BF16, [attn_branch], [attn_ar],
+                   u=[m * d, m, d, 0, 0, 0, 0, 0],
+                   attrs={"node_id": "inkling2_attn_allreduce", "collective": True,
+                          "collective_kind": "all_reduce", "world_size": ws,
+                          "wire_codec": wire_codec, "egraph_wire_hadamard_legal": True})
+        )
+        attn_branch = attn_ar
+
+    x_mid = _act("x_mid", (m, d))
+    mlp_nw = _wgt("mlp_norm_w", (d,))
+    w_gate = _wgt("moe_w_gate", (inter, d))
+    w_up = _wgt("moe_w_up", (inter, d))
+    w_down = _wgt("moe_w_down", (d, inter))
+    m_norm = _act("m_norm", (m, d))
+    mlp_mid = _act("mlp_mid", (m, inter))
+    mlp_out = _act("mlp_out", (m, d))
+    x_out = _act("x_out", (m, d))
+
+    nodes.extend([
+        IRNode(MG_OP_ELEMENTWISE, MG_DTYPE_BF16, [x_in, attn_branch], [x_mid],
+               u=[m * d, MG_EW_ADD, 0, 0, 0, 0, 0, 0],
+               attrs={"node_id": "inkling2_attn_res", "op_kind": "add"}),
+        IRNode(MG_OP_RMS_NORM, MG_DTYPE_BF16, [x_mid, None, mlp_nw], [m_norm],
+               u=[m, d, 0, 0, 0, 0, 0, 0], f=[eps, 0.0, 0.0, 0.0],
+               attrs={"node_id": "inkling2_mlp_norm", "eps": eps}),
+        IRNode(MG_OP_GATE_UP_ACT, MG_DTYPE_BF16, [m_norm, w_gate, w_up], [mlp_mid],
+               u=[m, inter, d, 1, 0, 0, 0, 0],
+               attrs={"node_id": "inkling2_moe_swiglu", "act_kind": "silu"}),
+        IRNode(MG_OP_LINEAR, MG_DTYPE_BF16, [mlp_mid, w_down], [mlp_out],
+               u=[m, d, inter, 0, 0, 0, 0, 0], attrs={"node_id": "inkling2_moe_down"}),
+        IRNode(MG_OP_ELEMENTWISE, MG_DTYPE_BF16, [x_mid, mlp_out], [x_out],
+               u=[m * d, MG_EW_ADD, 0, 0, 0, 0, 0, 0],
+               attrs={"node_id": "inkling2_mlp_res", "op_kind": "add"}),
+    ])
+
+    cur_out = x_out
+    if include_dfly2_draft:
+        d_inter = max(64, int(spec.dfly2_inter) // ws)
+        dw_gate = _wgt("dfly2_w_gate", (d_inter, d))
+        dw_up = _wgt("dfly2_w_up", (d_inter, d))
+        dw_down = _wgt("dfly2_w_down", (d, d_inter))
+        d_mid = _act("dfly2_mid", (m, d_inter))
+        d_out = _act("dfly2_out", (m, d))
+        nodes.extend([
+            IRNode(MG_OP_GATE_UP_ACT, MG_DTYPE_BF16, [cur_out, dw_gate, dw_up], [d_mid],
+                   u=[m, d_inter, d, 1, 0, 0, 0, 0],
+                   attrs={"node_id": "dfly2_swiglu", "act_kind": "silu"}),
+            IRNode(MG_OP_LINEAR, MG_DTYPE_BF16, [d_mid, dw_down], [d_out],
+                   u=[m, d, d_inter, 0, 0, 0, 0, 0], attrs={"node_id": "dfly2_down"}),
+        ])
+        cur_out = d_out
+
+    return MeshIRGraph(
+        nodes=nodes,
+        values=values,
+        pass_log=["inkling2_mesh:build_step_mesh_ir"],
+        metadata={"model_id": spec.model_id, "world_size": ws, "output_edge": cur_out},
+    )
 
 
-def _l2_clip(
-    x: torch.Tensor, scale: torch.Tensor, thresh: float, eps: float, tau: torch.Tensor | None = None
-) -> torch.Tensor:
-    xf = x.float() * scale.float().unsqueeze(0)
-    norm = (xf.pow(2).sum(dim=-1, keepdim=True) + eps * eps).sqrt()
-    y = xf * torch.clamp(thresh / (norm + eps), max=1.0)
-    if tau is not None:
-        y = y.to(x.dtype).float() * tau.view(-1, 1, 1)
-    return y.to(x.dtype)
+def compile_inkling2_mesh_to_solved_tile_graph(
+    spec: Inkling2MeshSpec,
+    *,
+    node_arch: NodeArch | None = None,
+    batch_tokens: int = 8,
+    world_size: int = 1,
+    include_dfly2_draft: bool = True,
+    wire_codec: str = "had6_pk",
+    memory_budget_bytes: int | None = None,
+) -> SolvedTileGraph:
+    """Compile an Inkling-2 mesh visit (+ optional DFly2 draft) into ``SolvedTileGraph``."""
+    ir_graph = build_inkling2_step_mesh_ir(
+        spec,
+        batch_tokens=batch_tokens,
+        world_size=world_size,
+        include_dfly2_draft=include_dfly2_draft,
+        wire_codec=wire_codec,
+    )
+    eff_arch = node_arch if node_arch is not None else M5_MAX_NODE
+    out_edge = str(ir_graph.metadata.get("output_edge", "x_out"))
+    return compile_to_solved_tile_graph(
+        ir_graph,
+        eff_arch,
+        output_names=[out_edge],
+        memory_budget_bytes=memory_budget_bytes,
+    )
 
 
-def _dequant_nvfp4(
-    w_u8: torch.Tensor, s_fp8: torch.Tensor, amax: torch.Tensor, denom: torch.Tensor, dtype: torch.dtype
-) -> torch.Tensor:
-    lut = torch.tensor(_FP4_E2M1_LUT, device=w_u8.device, dtype=torch.float32)
-    lo = lut[(w_u8 & 0x0F).long()]
-    hi = lut[((w_u8 >> 4) & 0x0F).long()]
-    n_out, k_half = w_u8.shape
-    w_fp4 = torch.stack((lo, hi), dim=-1).reshape(n_out, k_half * 2)
-    outer = (amax.float() / denom.float().clamp_min(1e-12)).reshape(1, 1)
-    w_f32 = w_fp4.view(n_out, -1, 16) * (s_fp8.float() * outer).unsqueeze(-1)
-    return w_f32.reshape(n_out, k_half * 2).to(dtype)
+def compile_inkling2_mesh_executor(
+    spec: Inkling2MeshSpec,
+    *,
+    backend: str = "auto",
+    node_arch: NodeArch | None = None,
+    batch_tokens: int = 8,
+    world_size: int = 1,
+    rank: int = 0,
+    include_dfly2_draft: bool = True,
+    wire_codec: str = "had6_pk",
+    memory_budget_bytes: int | None = None,
+    param_tensors: Mapping[str, torch.Tensor] | None = None,
+    materialize_executor: bool = False,
+) -> SolvedTileGraph | Any:
+    """Compile Inkling-2 mesh step to ``SolvedTileGraph`` (and optional Metal/SM120 executor)."""
+    req = str(backend).strip().lower()
+    if req == "auto":
+        req = "metal" if platform.system() == "Darwin" else ("cuda" if torch.cuda.is_available() else "metal")
+    if node_arch is None:
+        from .hardware_model import RTX_5090_NODE
 
+        eff_arch: NodeArch = RTX_5090_NODE if req in ("cuda", "sm120", "sass") else M5_MAX_NODE
+    else:
+        eff_arch = node_arch
+    solved = compile_inkling2_mesh_to_solved_tile_graph(
+        spec,
+        node_arch=eff_arch,
+        batch_tokens=batch_tokens,
+        world_size=world_size,
+        include_dfly2_draft=include_dfly2_draft,
+        wire_codec=wire_codec,
+        memory_budget_bytes=memory_budget_bytes,
+    )
+    if not materialize_executor:
+        return solved
+    if req in ("metal", "mps", "air"):
+        from .metal_solved_exec import CompiledMetalSolvedGraph
 
-def _dequant_mxfp8(w_fp8: torch.Tensor, s_u8: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
-    n_out, k_in = w_fp8.shape
-    scale = torch.pow(2.0, (s_u8.to(torch.int32) - 127).float())
-    return (w_fp8.float().view(n_out, -1, 32) * scale.unsqueeze(-1)).reshape(n_out, k_in).to(dtype)
+        return CompiledMetalSolvedGraph(
+            solved, node_arch=eff_arch, param_tensors=param_tensors, world_size=world_size, rank=rank
+        )
+    if req in ("cuda", "sm120", "sass"):
+        from .sm120_backend import CompiledSM120MeshGraph
 
-
-@dataclass
-class _VisitState:
-    k: torch.Tensor | None = None
-    v: torch.Tensor | None = None
-    k_conv: torch.Tensor | None = None
-    v_conv: torch.Tensor | None = None
-    attn_conv: torch.Tensor | None = None
-    mlp_conv: torch.Tensor | None = None
+        return CompiledSM120MeshGraph(
+            solved, param_tensors=dict(param_tensors or {}), world_size=world_size, rank=rank, wire_codec=wire_codec
+        )
+    raise ValueError(f"Unsupported backend {backend!r}; expected 'auto', 'metal', or 'cuda'")
 
 
 class MetalInkling2Runtime:
@@ -464,6 +628,7 @@ class MetalInkling2Runtime:
             spec, self.topo, batch_tokens=spec.dfly2_block_size, include_dfly2_draft=True
         )
         self.compiled_steps, _ = self.callgraph.lower_for_rank(0)
+        self.solved_tile_graph: SolvedTileGraph | None = None
         self.loaded_weights = False
         self.target: Any = None
         self.draft: Any = None
@@ -579,6 +744,28 @@ class MetalInkling2Runtime:
             return int(logits.argmax(dim=-1).item())
         probs = torch.softmax(logits.float() / temperature, dim=-1)
         return int(torch.multinomial(probs, num_samples=1).item())
+
+    def compile_to_solved_tile_graph(
+        self,
+        *,
+        node_arch: NodeArch | None = None,
+        batch_tokens: int | None = None,
+        include_dfly2_draft: bool = True,
+        wire_codec: str = "had6_pk",
+        memory_budget_bytes: int | None = None,
+    ) -> SolvedTileGraph:
+        """Compile this runtime's Inkling-2 visit plan into a canonical ``SolvedTileGraph``."""
+        solved = compile_inkling2_mesh_to_solved_tile_graph(
+            self.spec,
+            node_arch=node_arch,
+            batch_tokens=self.spec.dfly2_block_size if batch_tokens is None else int(batch_tokens),
+            world_size=max(1, int(self.placement["tp_size"])),
+            include_dfly2_draft=include_dfly2_draft,
+            wire_codec=wire_codec,
+            memory_budget_bytes=memory_budget_bytes,
+        )
+        self.solved_tile_graph = solved
+        return solved
 
     def describe(self) -> dict[str, Any]:
         steps = self.stats["verify_steps"]

@@ -110,7 +110,7 @@ class DeviceMesh:
     node_archs: tuple[NodeArch, ...] | None = None
     tight_subgroups: tuple[tuple[Any, ...], ...] = ()
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         if self.rank_shares is not None and (
             len(self.rank_shares) != self.world_size
             or any(not math.isfinite(s) or s <= 0 for s in self.rank_shares)
@@ -317,13 +317,13 @@ class DeviceMesh:
         """Cached ``InterconnectFabric`` view of this mesh (preserves parallel cables + relay switches)."""
         return self.to_interconnect_fabric()
 
-    def _rank_groups(self, axes):
-        groups = {}
+    def _rank_groups(self, axes: Sequence[str]) -> list[list[int]]:
+        groups: dict[tuple[int, ...], list[int]] = {}
         fixed = [i for i, ax in enumerate(self.axes) if ax.name not in axes]
         coords = product(*(range(ax.size) for ax in self.axes))
         for rank, coord in enumerate(coords):
             groups.setdefault(tuple(coord[i] for i in fixed), []).append(rank)
-        return groups.values()
+        return list(groups.values())
 
     def max_share_for_axes(self, axes: tuple[str, ...]) -> float:
         """Largest normalized rank share within any participating subgroup."""
@@ -380,9 +380,9 @@ class DeviceMesh:
         cls,
         topology: TopologyGraph,
         *,
-        hardware_profile=M5_ULTRA,
-        vram_bytes_per_rank=256 * 1024**3,
-        shares=None,
+        hardware_profile: HardwareProfile = M5_ULTRA,
+        vram_bytes_per_rank: int = 256 * 1024**3,
+        shares: Mapping[Any, float] | Sequence[float] | None = None,
     ) -> DeviceMesh:
         """One Studio per rank, in topology.nodes order."""
         hw = hardware_profile
@@ -408,13 +408,13 @@ class DeviceMesh:
     @classmethod
     def m5_ultra_cluster(
         cls,
-        nodes=2,
+        nodes: int = 2,
         *,
-        topology=None,
-        vram_bytes_per_rank=256 * 1024**3,
-        shares=None,
-        hardware_profile=M5_ULTRA,
-        link_gbs=29.5,
+        topology: TopologyGraph | None = None,
+        vram_bytes_per_rank: int = 256 * 1024**3,
+        shares: Mapping[Any, float] | Sequence[float] | None = None,
+        hardware_profile: HardwareProfile = M5_ULTRA,
+        link_gbs: float = 29.5,
     ) -> DeviceMesh:
         """Homogeneous Studio ring with 29.5 GB/s links, or an explicit map."""
         if topology is None:
@@ -879,7 +879,7 @@ class ReshardMorphism:
                 for g_idx, grp in enumerate(groups):
                     if len(grp) <= 1:
                         continue
-                    parts = tuple(TilePlacement(int(r), 0, f"r{r}") for r in grp)
+                    parts = tuple(TilePlacement(int(r), 0) for r in grp)
                     edges = pass_decompose_hierarchical_collective(
                         f"reshard_{self.kind.value}_g{g_idx}",
                         parts,

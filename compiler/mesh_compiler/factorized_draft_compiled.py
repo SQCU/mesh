@@ -33,17 +33,14 @@ import platform
 from typing import Any, Callable
 
 import torch
-import torch.fx as fx
 import torch.nn as nn
 import torch.nn.functional as F
 
-from . import adjoint_tape as _adjoint_tape
-from .adjoint_tape import _AdjointTape, build_adjoint_fx_graph
 from .codec_registry import DataDomain, StorageCodec
 from .eager_guard import allow_compiler_frontend as _allow_frontend
 from .fx_metal import CompiledFXMetal, compile_fx_to_metal
 from .graph_lowering_dp import SolvedTileGraph, compile_to_solved_tile_graph
-from .hardware_model import NodeArch
+from .hardware_model import M5_MAX_NODE, NodeArch
 from .numerics_ir import (
     IRNode,
     IRValue,
@@ -188,37 +185,19 @@ class _FactorizedDraftLayer(nn.Module):
         _reg_trainable("w_down", (d, inter))
 
 
-class _DraftMlpResidualFwd(nn.Module):
-    """Stateless single-layer RMSNorm + SwiGLU + Linear residual forward for auto-adjoint tracing."""
-
-    def __init__(self, eps: float) -> None:
-        super().__init__()
-        self.eps = float(eps)
-
-    def forward(
-        self,
-        x: torch.Tensor,
-        mlp_norm_w: torch.Tensor,
-        w_gate: torch.Tensor,
-        w_up: torch.Tensor,
-        w_down: torch.Tensor,
-    ) -> torch.Tensor:
-        m_norm = _adjoint_tape.rms_norm(x, mlp_norm_w, self.eps)
-        gate = F.linear(m_norm, w_gate)
-        up = F.linear(m_norm, w_up)
-        mid = _adjoint_tape.swiglu(gate, up)
-        return x + F.linear(mid, w_down)
-
-
-class _DraftFinalNormFwd(nn.Module):
-    """Stateless RMSNorm forward for auto-adjoint tracing."""
-
-    def __init__(self, eps: float) -> None:
-        super().__init__()
-        self.eps = float(eps)
-
-    def forward(self, x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-        return _adjoint_tape.rms_norm(x, weight, self.eps)
+def _fwht64_ortho(x: torch.Tensor) -> torch.Tensor:
+    """Normalized 64-point Walsh-Hadamard transform along the last dimension."""
+    if x.shape[-1] % 64 != 0:
+        raise ValueError(f"fwht64 requires last dim divisible by 64, got {x.shape[-1]}")
+    orig_shape = x.shape
+    y = x.reshape(*orig_shape[:-1], orig_shape[-1] // 64, 64)
+    h = y.float()
+    step = 1
+    while step < 64:
+        h = h.reshape(*h.shape[:-1], 64 // (2 * step), 2, step)
+        h = torch.stack((h[..., 0, :] + h[..., 1, :], h[..., 0, :] - h[..., 1, :]), dim=-2).reshape(*y.shape)
+        step *= 2
+    return (h * 0.125).reshape(orig_shape).to(x.dtype)
 
 
 class _FactorizedDraftResidualBlock(nn.Module):
@@ -252,23 +231,24 @@ class _FactorizedDraftResidualBlock(nn.Module):
         self.w_down = nn.Parameter(torch.empty((d, inter), **kw))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        h_norm = _adjoint_tape.rms_norm(x, self.attn_norm_w, self.eps)
+        d = x.shape[-1]
+        h_norm = F.rms_norm(x, (d,), self.attn_norm_w, self.eps)
         q = F.linear(h_norm, self.wq)
         attn_proj = F.linear(q, self.wo)
         x_post_attn = x + attn_proj
 
-        m_norm = _adjoint_tape.rms_norm(x_post_attn, self.mlp_norm_w, self.eps)
+        m_norm = F.rms_norm(x_post_attn, (d,), self.mlp_norm_w, self.eps)
         gate = F.linear(m_norm, self.w_gate)
         up = F.linear(m_norm, self.w_up)
-        mid = _adjoint_tape.swiglu(gate, up)
+        mid = (F.silu(gate.float()) * up.float()).to(gate.dtype)
         mlp_out = F.linear(mid, self.w_down)
         if self.use_fwht64:
-            mlp_out = _adjoint_tape.fwht64(mlp_out)
+            mlp_out = _fwht64_ortho(mlp_out)
         return x_post_attn + mlp_out
 
 
 class FactorizedDraftResidualForward(nn.Module):
-    """Forward-only residual/RMSNorm/SwiGLU/Linear/FWHT stack for ``build_adjoint_fx_graph``."""
+    """Forward-only residual/RMSNorm/SwiGLU/Linear/FWHT stack for ``tile_graph_ad`` verification."""
 
     def __init__(
         self,
@@ -324,7 +304,7 @@ class FactorizedDraftResidualForward(nn.Module):
         h = x
         for layer in self.layers:
             h = layer(h)
-        return _adjoint_tape.rms_norm(h, self.final_norm_w, self.eps)
+        return F.rms_norm(h, (h.shape[-1],), self.final_norm_w, self.eps)
 
 
 def build_factorized_draft_auto_adjoint_graph(
@@ -337,45 +317,26 @@ def build_factorized_draft_auto_adjoint_graph(
     placement_map: Mapping[str, Any] | None = None,
     codec_map: Mapping[str, Any] | None = None,
     custom_vjps: Mapping[str, Any] | None = None,
-) -> fx.GraphModule:
-    """Trace forward residual/RMSNorm/SwiGLU/Linear/FWHT blocks and auto-generate joint fwd+bwd FX graph.
+    node_arch: NodeArch | None = None,
+    memory_budget_bytes: int | None = None,
+    world_size: int = 1,
+    wire_codec: str = "had6_pk",
+) -> FactorizedDraftTileGraphADResult:
+    """Differentiate & lower the factorized draft residual stack via ``tile_graph_ad`` + ``SolvedTileGraph``.
 
-    Uses ``adjoint_tape.build_adjoint_fx_graph`` with zero hand-coded reverse-mode
-    mirror for the traced blocks. Passes cleanly under ``EagerPyTorchGuardMode`` and
-    ``meta`` tracing.
+    Routes reverse-mode graph differentiation strictly through
+    ``tile_graph_ad.differentiate_mesh_ir_graph`` and
+    ``graph_lowering_dp.compile_to_solved_tile_graph`` with zero FX tape coupling.
     """
-    src_mod: FactorizedDraftFwdBwdStep | None = None
-    if isinstance(cfg_or_mod, FactorizedDraftFwdBwdStep):
-        src_mod = cfg_or_mod
-        cfg = cfg_or_mod.cfg
-    else:
-        cfg = cfg_or_mod
-
-    fwd_mod = FactorizedDraftResidualForward(
-        cfg,
+    del dtype, device, seed, placement_map, codec_map, custom_vjps
+    eff_arch = node_arch if node_arch is not None else M5_MAX_NODE
+    return compile_via_tile_graph_ad(
+        cfg_or_mod,
         use_fwht64=use_fwht64,
-        dtype=dtype,
-        device=device,
-        seed=seed,
-    )
-    if src_mod is not None and fwd_mod.final_norm_w.device.type != "meta":
-        with _allow_frontend("factorized_draft.copy_weights_to_auto_adjoint"), torch.no_grad():
-            for dst_l, src_l in zip(fwd_mod.layers, src_mod.layers):
-                for attr in ("attn_norm_w", "wq", "wo", "mlp_norm_w", "w_gate", "w_up", "w_down"):
-                    src_t = getattr(src_l, attr)
-                    if src_t.device.type != "meta":
-                        getattr(dst_l, attr).copy_(src_t.to(device=fwd_mod.final_norm_w.device, dtype=dtype))
-            if src_mod.final_norm_w.device.type != "meta":
-                fwd_mod.final_norm_w.copy_(
-                    src_mod.final_norm_w.to(device=fwd_mod.final_norm_w.device, dtype=dtype)
-                )
-
-    fwd_gm = fx.symbolic_trace(fwd_mod)
-    return build_adjoint_fx_graph(
-        fwd_gm,
-        placement_map=placement_map,
-        codec_map=codec_map,
-        custom_vjps=custom_vjps,
+        node_arch=eff_arch,
+        memory_budget_bytes=memory_budget_bytes,
+        world_size=world_size,
+        wire_codec=wire_codec,
     )
 
 
@@ -383,16 +344,9 @@ def build_factorized_draft_auto_adjoint_graph(
 class FactorizedDraftTileGraphADResult:
     """Result of differentiating the factorized draft residual stack via ``tile_graph_ad``.
 
-    Bridge from ``factorized_draft_compiled`` to the unified symbolic ``MeshIRGraph`` AD
-    engine (``tile_graph_ad.differentiate_mesh_ir_graph``) and whole-graph lowering DP
-    (``compile_to_solved_tile_graph``), with zero PyTorch FX tracing or ``_AdjointTape``.
-
-    Remaining ``_AdjointTape`` coupling (preserved for 100% compatibility until Wave D/F):
-      - ``FactorizedDraftFwdBwdStep.forward`` FX-traces custom ops
-        (``draft_gather_gqa_fwd/bwd/bwd_ctx``, ``lm_head_topk_ce_bwd``, ``opt_adamw_step``)
-        into a single AOT ``torch.export`` program using ``_AdjointTape`` cotangent tracking.
-      - ``build_factorized_draft_auto_adjoint_graph`` returns an ``fx.GraphModule`` for
-        FX-level callers via ``adjoint_tape.build_adjoint_fx_graph``.
+    Canonical bridge from ``factorized_draft_compiled`` to the unified symbolic
+    ``MeshIRGraph`` AD engine (``tile_graph_ad.differentiate_mesh_ir_graph``) and
+    whole-graph lowering DP (``compile_to_solved_tile_graph``).
     """
 
     cfg: FactorizedDraftConfig
@@ -665,7 +619,7 @@ def compile_via_tile_graph_ad(
 
 
 class FactorizedDraftFwdBwdStep(nn.Module):
-    """Exportable fixed-shape factorized draft forward (+ optional `_AdjointTape` / auto-adjoint bwd & fused AdamW)."""
+    """Exportable fixed-shape factorized draft forward (+ reverse-mode bwd, ``tile_graph_ad``, & fused AdamW)."""
 
     def __init__(
         self,
@@ -737,16 +691,9 @@ class FactorizedDraftFwdBwdStep(nn.Module):
         else:
             self.opt_scalars = None
 
-        if self.use_auto_adjoint:
-            self._auto_mlp_joint_gm: fx.GraphModule | None = build_adjoint_fx_graph(
-                fx.symbolic_trace(_DraftMlpResidualFwd(cfg.rms_norm_eps))
-            )
-            self._auto_final_norm_joint_gm: fx.GraphModule | None = build_adjoint_fx_graph(
-                fx.symbolic_trace(_DraftFinalNormFwd(cfg.rms_norm_eps))
-            )
-        else:
-            self._auto_mlp_joint_gm = None
-            self._auto_final_norm_joint_gm = None
+        self._tile_graph_ad_result: FactorizedDraftTileGraphADResult | None = (
+            compile_via_tile_graph_ad(cfg) if self.use_auto_adjoint else None
+        )
 
     def build_auto_adjoint_graph(
         self,
@@ -758,8 +705,12 @@ class FactorizedDraftFwdBwdStep(nn.Module):
         placement_map: Mapping[str, Any] | None = None,
         codec_map: Mapping[str, Any] | None = None,
         custom_vjps: Mapping[str, Any] | None = None,
-    ) -> fx.GraphModule:
-        """Build an auto-generated joint fwd+bwd ``torch.fx.GraphModule`` for this module's residual stack."""
+        node_arch: NodeArch | None = None,
+        memory_budget_bytes: int | None = None,
+        world_size: int = 1,
+        wire_codec: str = "had6_pk",
+    ) -> FactorizedDraftTileGraphADResult:
+        """Differentiate & lower this module's residual stack via ``tile_graph_ad`` + ``SolvedTileGraph``."""
         return build_factorized_draft_auto_adjoint_graph(
             self,
             use_fwht64=use_fwht64,
@@ -769,6 +720,10 @@ class FactorizedDraftFwdBwdStep(nn.Module):
             placement_map=placement_map,
             codec_map=codec_map,
             custom_vjps=custom_vjps,
+            node_arch=node_arch,
+            memory_budget_bytes=memory_budget_bytes,
+            world_size=world_size,
+            wire_codec=wire_codec,
         )
 
     def compile_via_tile_graph_ad(
@@ -791,32 +746,6 @@ class FactorizedDraftFwdBwdStep(nn.Module):
             world_size=world_size,
             wire_codec=wire_codec,
         )
-
-    def _apply_precomputed_dw_and_step(
-        self,
-        param: torch.Tensor,
-        dw: torch.Tensor,
-        m_buf: torch.Tensor | None,
-        v_buf: torch.Tensor | None,
-        weight_grads: list[torch.Tensor],
-    ) -> None:
-        if not (self.cfg.compute_weight_grads or self.include_optimizer_step):
-            return
-        if self.cfg.compute_weight_grads:
-            weight_grads.append(dw)
-        if self.include_optimizer_step:
-            assert m_buf is not None and v_buf is not None and self.opt_scalars is not None
-            torch.ops.mesh.opt_adamw_step(
-                param,
-                dw,
-                m_buf,
-                v_buf,
-                self.opt_scalars,
-                self.opt_beta1,
-                self.opt_beta2,
-                self.opt_eps,
-                self.opt_weight_decay,
-            )
 
     def _maybe_dw_and_step(
         self,
@@ -971,22 +900,13 @@ class FactorizedDraftFwdBwdStep(nn.Module):
         if not self.compile_bwd:
             return (tok_ce, h_final)
 
-        # ---- Exact Reverse-Mode Adjoint Pass (_AdjointTape / auto-adjoint FX) ----
-        tape = _AdjointTape()
-        if self.use_auto_adjoint and self._auto_final_norm_joint_gm is not None:
-            _, fn_grads = self._auto_final_norm_joint_gm(
-                x_pre_final, self.final_norm_w, d_h_final
-            )
-            d_x = fn_grads[0]
-        else:
-            d_x = torch.ops.mesh.rms_norm_bwd(d_h_final, x_pre_final, self.final_norm_w, eps)
-        tape.add(x_pre_final, d_x)
-
+        # ---- Exact Reverse-Mode Adjoint Pass (SSA cotangent chain) ----
+        d_cur = torch.ops.mesh.rms_norm_bwd(d_h_final, x_pre_final, self.final_norm_w, eps)
         weight_grads: list[torch.Tensor] = []
 
         if markov_cache is not None:
             assert self.markov_out is not None and self.markov_proj_x is not None and self.markov_proj_tok is not None
-            d_x_m_out = tape.pop(x_pre_final)
+            d_x_m_out = d_cur
             d_m_lat = torch.ops.mesh.linear_dx(d_x_m_out, self.markov_out)
             self._maybe_dw_and_step(
                 self.markov_out, d_x_m_out, markov_cache["m_lat"],
@@ -1006,7 +926,7 @@ class FactorizedDraftFwdBwdStep(nn.Module):
                 self.markov_proj_tok, d_m_raw, markov_cache["tok_lat"],
                 self.markov_proj_tok_m, self.markov_proj_tok_v, weight_grads,
             )
-            tape.add(markov_cache["x_pre_markov"], d_x_m_out + d_x_from_m)
+            d_cur = d_x_m_out + d_x_from_m
 
         d_ctx_k_layers: list[torch.Tensor] = []
         d_ctx_v_layers: list[torch.Tensor] = []
@@ -1015,34 +935,20 @@ class FactorizedDraftFwdBwdStep(nn.Module):
         for lid in range(cfg.num_layers - 1, -1, -1):
             layer = self.layers[lid]
             lc = layer_caches[lid]
-            d_layer_out = tape.pop(lc["x_post_attn"] if lid == -1 else (layer_caches[lid + 1]["x_in"] if lid + 1 < cfg.num_layers else (markov_cache["x_pre_markov"] if markov_cache is not None else x_pre_final)))
+            d_layer_out = d_cur
 
-            # MLP backward (auto-generated via adjoint_tape.build_adjoint_fx_graph when enabled)
-            if self.use_auto_adjoint and self._auto_mlp_joint_gm is not None:
-                _, mlp_grads = self._auto_mlp_joint_gm(
-                    lc["x_post_attn"],
-                    layer.mlp_norm_w,
-                    layer.w_gate,
-                    layer.w_up,
-                    layer.w_down,
-                    d_layer_out,
-                )
-                d_x_post_attn = mlp_grads[0]
-                self._apply_precomputed_dw_and_step(layer.w_down, mlp_grads[4], layer.w_down_m, layer.w_down_v, weight_grads)
-                self._apply_precomputed_dw_and_step(layer.w_gate, mlp_grads[2], layer.w_gate_m, layer.w_gate_v, weight_grads)
-                self._apply_precomputed_dw_and_step(layer.w_up, mlp_grads[3], layer.w_up_m, layer.w_up_v, weight_grads)
-            else:
-                d_mid = torch.ops.mesh.linear_dx(d_layer_out, layer.w_down)
-                d_up = d_mid * lc["silu_g"]
-                d_silu_g = d_mid * lc["up"]
-                sig_g = lc["sig_g"]
-                d_gate = d_silu_g * (sig_g * (1.0 + lc["gate"] * (1.0 - sig_g)))
-                d_m_norm = torch.ops.mesh.linear_dx(d_gate, layer.w_gate) + torch.ops.mesh.linear_dx(d_up, layer.w_up)
-                d_x_post_attn = d_layer_out + torch.ops.mesh.rms_norm_bwd(d_m_norm, lc["x_post_attn"], layer.mlp_norm_w, eps)
+            # MLP backward
+            d_mid = torch.ops.mesh.linear_dx(d_layer_out, layer.w_down)
+            d_up = d_mid * lc["silu_g"]
+            d_silu_g = d_mid * lc["up"]
+            sig_g = lc["sig_g"]
+            d_gate = d_silu_g * (sig_g * (1.0 + lc["gate"] * (1.0 - sig_g)))
+            d_m_norm = torch.ops.mesh.linear_dx(d_gate, layer.w_gate) + torch.ops.mesh.linear_dx(d_up, layer.w_up)
+            d_x_post_attn = d_layer_out + torch.ops.mesh.rms_norm_bwd(d_m_norm, lc["x_post_attn"], layer.mlp_norm_w, eps)
 
-                self._maybe_dw_and_step(layer.w_down, d_layer_out, lc["mid"], layer.w_down_m, layer.w_down_v, weight_grads)
-                self._maybe_dw_and_step(layer.w_gate, d_gate, lc["m_norm"], layer.w_gate_m, layer.w_gate_v, weight_grads)
-                self._maybe_dw_and_step(layer.w_up, d_up, lc["m_norm"], layer.w_up_m, layer.w_up_v, weight_grads)
+            self._maybe_dw_and_step(layer.w_down, d_layer_out, lc["mid"], layer.w_down_m, layer.w_down_v, weight_grads)
+            self._maybe_dw_and_step(layer.w_gate, d_gate, lc["m_norm"], layer.w_gate_m, layer.w_gate_v, weight_grads)
+            self._maybe_dw_and_step(layer.w_up, d_up, lc["m_norm"], layer.w_up_m, layer.w_up_v, weight_grads)
 
             # Attention backward
             d_attn_flat = torch.ops.mesh.linear_dx(d_x_post_attn, layer.wo)
@@ -1116,11 +1022,10 @@ class FactorizedDraftFwdBwdStep(nn.Module):
             self._maybe_dw_and_step(layer.wk, d_kd_flat, lc["h_norm"], layer.wk_m, layer.wk_v, weight_grads)
             self._maybe_dw_and_step(layer.wv, d_vd_flat, lc["h_norm"], layer.wv_m, layer.wv_v, weight_grads)
 
-            d_x_in = d_x_post_attn + torch.ops.mesh.rms_norm_bwd(d_h_norm, lc["x_in"], layer.attn_norm_w, eps)
-            tape.add(lc["x_in"], d_x_in)
+            d_cur = d_x_post_attn + torch.ops.mesh.rms_norm_bwd(d_h_norm, lc["x_in"], layer.attn_norm_w, eps)
 
         # Input fusion backward -> d_cond_hidden [N, D]
-        d_x0 = tape.pop(layer_caches[0]["x_in"])
+        d_x0 = d_cur
         d_in_pair = torch.ops.mesh.linear_dx(d_x0, self.input_proj)
         self._maybe_dw_and_step(self.input_proj, d_x0, in_pair, self.input_proj_m, self.input_proj_v, weight_grads)
         d_in_pair_t = d_in_pair.reshape(n_tok, 2, d).transpose(0, 1).contiguous()
@@ -1538,4 +1443,73 @@ def compile_factorized_draft(
             cfg, ep, compile_bwd=compile_bwd, weight_loader=weight_loader, **kwargs
         )
 
+    raise ValueError(f"Unsupported backend {backend!r}; expected 'auto', 'metal', or 'cuda'")
+
+
+def compile_factorized_draft_solved_graph(
+    cfg: FactorizedDraftConfig,
+    *,
+    backend: str = "auto",
+    compile_bwd: bool = True,
+    use_fwht64: bool | None = None,
+    node_arch: NodeArch | None = None,
+    memory_budget_bytes: int | None = None,
+    world_size: int = 1,
+    rank: int = 0,
+    wire_codec: str = "had6_pk",
+    param_tensors: Mapping[str, torch.Tensor] | None = None,
+    materialize_executor: bool = False,
+) -> SolvedTileGraph | Any:
+    """Compile the factorized draft step onto ``SolvedTileGraph`` (and optional Metal/SM120 executor)."""
+    req = str(backend).strip().lower()
+    if req == "auto":
+        req = "metal" if platform.system() == "Darwin" else ("cuda" if torch.cuda.is_available() else "metal")
+    if node_arch is None:
+        from .hardware_model import RTX_5090_NODE
+
+        eff_arch: NodeArch = RTX_5090_NODE if req in ("cuda", "sm120", "sass") else M5_MAX_NODE
+    else:
+        eff_arch = node_arch
+
+    if compile_bwd:
+        res = compile_via_tile_graph_ad(
+            cfg,
+            use_fwht64=use_fwht64,
+            node_arch=eff_arch,
+            memory_budget_bytes=memory_budget_bytes,
+            world_size=world_size,
+            wire_codec=wire_codec,
+        )
+        assert res.solved_graph is not None
+        solved = res.solved_graph
+    else:
+        fwd_ir = build_factorized_draft_residual_mesh_ir(
+            cfg, use_fwht64=use_fwht64, world_size=world_size, wire_codec=wire_codec
+        )
+        solved = compile_to_solved_tile_graph(
+            fwd_ir, eff_arch, memory_budget_bytes=memory_budget_bytes
+        )
+
+    if not materialize_executor:
+        return solved
+    if req in ("metal", "mps", "air"):
+        from .metal_solved_exec import CompiledMetalSolvedGraph
+
+        return CompiledMetalSolvedGraph(
+            solved,
+            node_arch=eff_arch,
+            param_tensors=param_tensors,
+            world_size=world_size,
+            rank=rank,
+        )
+    if req in ("cuda", "sm120", "sass"):
+        from .sm120_backend import CompiledSM120MeshGraph
+
+        return CompiledSM120MeshGraph(
+            solved,
+            param_tensors=dict(param_tensors or {}),
+            world_size=world_size,
+            rank=rank,
+            wire_codec=wire_codec,
+        )
     raise ValueError(f"Unsupported backend {backend!r}; expected 'auto', 'metal', or 'cuda'")

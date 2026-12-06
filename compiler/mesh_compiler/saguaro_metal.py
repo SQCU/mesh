@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 import math
+import platform
 import threading
 import time
 from typing import Any
@@ -11,9 +13,26 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
+from .basis_gauge_types import IndirectMode
+from .codec_registry import DataDomain, StorageCodec
 from .fx_metal import CompiledFXMetal
+from .graph_lowering_dp import SolvedTileGraph, compile_to_solved_tile_graph
+from .hardware_model import M5_MAX_NODE, NodeArch
 from .inkling2_compiled import compute_tau, reset_inkling2_state
 from .inkling2_draft import Inkling2MTPDrafter, Inkling2SpeculativeRunner
+from .numerics_ir import (
+    IRNode,
+    IRValue,
+    MG_BUF_ARENA,
+    MG_BUF_WEIGHT,
+    MG_DTYPE_BF16,
+    MG_DTYPE_I32,
+    MG_OP_LINEAR,
+    MG_OP_RMS_NORM,
+    MeshIRGraph,
+)
+from .solver_dispatch import IndirectGridSpec
+from .tile_monoid_ir import IndirectTileDomain, RaggedExtent
 
 
 @dataclass
@@ -856,6 +875,226 @@ class Inkling2MetalVerifier(MetalVerifierAdapter):
         return start_pos + n_commit
 
 
+class SolvedGraphMetalVerifier(MetalVerifierAdapter):
+    """Canonical ``SolvedTileGraph`` verifier wrapping ``CompiledMetalSolvedGraph`` / ``CompiledSM120MeshGraph``."""
+
+    def __init__(
+        self,
+        decode_graph: Any,
+        verify_graph: Any,
+        vocab_size: int,
+        verify_len: int,
+        *,
+        input_name: str = "x",
+    ) -> None:
+        self.decode_graph = decode_graph
+        self.verify_graph = verify_graph
+        self.vocab_size = int(vocab_size)
+        self.verify_len = int(verify_len)
+        self.input_name = str(input_name)
+        self._pending_logits: torch.Tensor | None = None
+        self._pending_ms: float = 0.0
+
+    def reset(self) -> None:
+        self._pending_logits = None
+        self._pending_ms = 0.0
+
+    def _run_graph(self, graph: Any, tok_ids: list[int]) -> tuple[torch.Tensor, float]:
+        t0 = time.perf_counter()
+        if hasattr(graph, "execute"):
+            out = graph.execute({self.input_name: torch.tensor(tok_ids, dtype=torch.int32)})
+            lg = out[0] if isinstance(out, (tuple, list)) else next(iter(out.values()))
+        else:
+            out = graph.run(torch.tensor(tok_ids, dtype=torch.int32))
+            lg = out[0] if isinstance(out, (tuple, list)) else out
+        return lg[..., : self.vocab_size].float().clone(), (time.perf_counter() - t0) * 1000.0
+
+    def prefill(self, prompt_ids: list[int]) -> tuple[torch.Tensor, Any, float]:
+        t0 = time.perf_counter()
+        last_lg: torch.Tensor | None = None
+        for p, tid in enumerate(prompt_ids):
+            last_lg, _ = self.step_decode(int(tid), p)
+        assert last_lg is not None
+        return last_lg, len(prompt_ids), (time.perf_counter() - t0) * 1000.0
+
+    def step_decode(self, tok_id: int, pos: int) -> tuple[torch.Tensor, float]:
+        del pos
+        lg, ms = self._run_graph(self.decode_graph, [int(tok_id)])
+        return (lg[0] if lg.ndim >= 2 else lg), ms
+
+    def submit_verify(self, block_toks: list[int], start_pos: int, step_idx: int = 0) -> int:
+        del start_pos
+        self._pending_logits, self._pending_ms = self._run_graph(self.verify_graph, [int(t) for t in block_toks])
+        return int(step_idx)
+
+    def wait_verify(self, cb_handle: int) -> tuple[torch.Tensor, Any, float]:
+        del cb_handle
+        assert self._pending_logits is not None
+        return self._pending_logits, None, self._pending_ms
+
+
+def build_saguaro_verify_indirect_grid_spec(
+    cfg: SaguaroConfig,
+    *,
+    indirect_edge: str = "saguaro_verify_dispatch_args",
+    predicate_edge: str | None = "saguaro_hit_pred",
+    ragged_offsets_edge: str | None = "saguaro_fanout_offsets",
+    offset_bytes: int = 0,
+) -> IndirectGridSpec:
+    """Build GPU-driven ``IndirectGridSpec`` for Saguaro K+1 verify & fan-out dispatch."""
+    n_verify = max(1, int(cfg.K) + 1)
+    n_fanout = max(1, int(cfg.budget))
+    return IndirectGridSpec(
+        indirect_edge=indirect_edge,
+        offset_bytes=int(offset_bytes),
+        max_grid=(n_verify, n_fanout, 1),
+        predicate_edge=predicate_edge,
+        ragged_offsets_edge=ragged_offsets_edge,
+    )
+
+
+def compile_saguaro_verify_solved_graph(
+    cfg: SaguaroConfig,
+    *,
+    hidden_size: int = 2304,
+    vocab_size: int = 200058,
+    node_arch: NodeArch | None = None,
+    memory_budget_bytes: int | None = None,
+    indirect_edge: str = "saguaro_verify_dispatch_args",
+    predicate_edge: str | None = "saguaro_hit_pred",
+    ragged_offsets_edge: str | None = "saguaro_fanout_offsets",
+) -> SolvedTileGraph:
+    """Compile the Saguaro K+1 indirect verify projection step into ``SolvedTileGraph``."""
+    m_ver = max(1, int(cfg.K) + 1)
+    d = max(64, int(hidden_size))
+    v = max(64, int(vocab_size))
+    eps = 1e-6
+    ind_spec = build_saguaro_verify_indirect_grid_spec(
+        cfg,
+        indirect_edge=indirect_edge,
+        predicate_edge=predicate_edge,
+        ragged_offsets_edge=ragged_offsets_edge,
+    )
+    ind_domain = IndirectTileDomain(
+        mode=IndirectMode.RAGGED_EP,
+        group_count=max(1, int(cfg.budget)),
+        ragged_extent=RaggedExtent(
+            offsets_buf=ragged_offsets_edge or "saguaro_fanout_offsets",
+            counts_buf=indirect_edge,
+            max_extent=m_ver,
+            total_extent=m_ver * max(1, int(cfg.budget)),
+        ),
+    )
+
+    def _ir_val(name: str, shape: tuple[int, ...], is_wgt: bool = False) -> IRValue:
+        return IRValue(
+            name=name,
+            shape=shape,
+            mg_dtype=MG_DTYPE_BF16,
+            nbytes=math.prod(shape) * 2,
+            buf_kind=MG_BUF_WEIGHT if is_wgt else MG_BUF_ARENA,
+            is_persistent=is_wgt,
+            domain=DataDomain.WEIGHT if is_wgt else DataDomain.RESIDUAL_ACT,
+            storage_codec=StorageCodec.BF16,
+        )
+
+    values: dict[str, IRValue] = {
+        "x": _ir_val("x", (m_ver, d)),
+        "final_norm_w": _ir_val("final_norm_w", (d,), is_wgt=True),
+        "h_norm": _ir_val("h_norm", (m_ver, d)),
+        "lm_head_w": _ir_val("lm_head_w", (v, d), is_wgt=True),
+        "logits": _ir_val("logits", (m_ver, v)),
+        indirect_edge: IRValue(
+            name=indirect_edge,
+            shape=(3,),
+            mg_dtype=MG_DTYPE_I32,
+            nbytes=12,
+            buf_kind=MG_BUF_ARENA,
+            is_persistent=True,
+        ),
+    }
+    common_ind = {
+        "indirect_grid_spec": ind_spec,
+        "indirect_domain": ind_domain,
+        "indirect_mode": IndirectMode.RAGGED_EP.value,
+    }
+    nodes = [
+        IRNode(
+            kind=MG_OP_RMS_NORM,
+            mg_dtype=MG_DTYPE_BF16,
+            inputs=["x", None, "final_norm_w"],
+            outputs=["h_norm"],
+            u=[m_ver, d, 0, 0, 0, 0, 0, 0],
+            f=[eps, 0.0, 0.0, 0.0],
+            attrs={"node_id": "saguaro_verify_norm", "eps": eps, **common_ind},
+        ),
+        IRNode(
+            kind=MG_OP_LINEAR,
+            mg_dtype=MG_DTYPE_BF16,
+            inputs=["h_norm", "lm_head_w"],
+            outputs=["logits"],
+            u=[m_ver, v, d, 0, 0, 0, 0, 0],
+            attrs={"node_id": "saguaro_verify_lm_head", "K": int(cfg.K), "budget": int(cfg.budget), **common_ind},
+        ),
+    ]
+    ir_graph = MeshIRGraph(
+        nodes=nodes,
+        values=values,
+        pass_log=["saguaro_metal:build_verify_mesh_ir"],
+        metadata={"K": int(cfg.K), "budget": int(cfg.budget), "max_grid": ind_spec.max_grid},
+    )
+    eff_arch = node_arch if node_arch is not None else M5_MAX_NODE
+    return compile_to_solved_tile_graph(
+        ir_graph, eff_arch, output_names=["logits"], memory_budget_bytes=memory_budget_bytes
+    )
+
+
+def compile_saguaro_verify_executor(
+    cfg: SaguaroConfig,
+    *,
+    backend: str = "auto",
+    hidden_size: int = 2304,
+    vocab_size: int = 200058,
+    node_arch: NodeArch | None = None,
+    world_size: int = 1,
+    rank: int = 0,
+    memory_budget_bytes: int | None = None,
+    param_tensors: Mapping[str, torch.Tensor] | None = None,
+    materialize_executor: bool = False,
+) -> SolvedTileGraph | Any:
+    """Compile Saguaro verify step onto ``SolvedTileGraph`` (and optional Metal/SM120 executor)."""
+    req = str(backend).strip().lower()
+    if req == "auto":
+        req = "metal" if platform.system() == "Darwin" else ("cuda" if torch.cuda.is_available() else "metal")
+    if node_arch is None:
+        from .hardware_model import RTX_5090_NODE
+        eff_arch: NodeArch = RTX_5090_NODE if req in ("cuda", "sm120", "sass") else M5_MAX_NODE
+    else:
+        eff_arch = node_arch
+    solved = compile_saguaro_verify_solved_graph(
+        cfg,
+        hidden_size=hidden_size,
+        vocab_size=vocab_size,
+        node_arch=eff_arch,
+        memory_budget_bytes=memory_budget_bytes,
+    )
+    if not materialize_executor:
+        return solved
+    if req in ("metal", "mps", "air"):
+        from .metal_solved_exec import CompiledMetalSolvedGraph
+
+        return CompiledMetalSolvedGraph(
+            solved, node_arch=eff_arch, param_tensors=param_tensors, world_size=world_size, rank=rank
+        )
+    if req in ("cuda", "sm120", "sass"):
+        from .sm120_backend import CompiledSM120MeshGraph
+
+        return CompiledSM120MeshGraph(
+            solved, param_tensors=dict(param_tensors or {}), world_size=world_size, rank=rank
+        )
+    raise ValueError(f"Unsupported backend {backend!r}; expected 'auto', 'metal', or 'cuda'")
+
+
 class SaguaroMetalSession:
     """Lossless Saguaro/SSD decoding session over a compiled Metal 4 verifier + async speculator."""
 
@@ -871,6 +1110,22 @@ class SaguaroMetalSession:
             raise ValueError(
                 f"Verifier verify_len={self.verifier.verify_len} must equal K+1={self.cfg.K + 1}"
             )
+
+    def compile_verify_solved_graph(
+        self,
+        *,
+        hidden_size: int = 2304,
+        node_arch: NodeArch | None = None,
+        memory_budget_bytes: int | None = None,
+    ) -> SolvedTileGraph:
+        """Compile this session's K+1 verify step onto ``SolvedTileGraph`` + ``IndirectGridSpec``."""
+        return compile_saguaro_verify_solved_graph(
+            self.cfg,
+            hidden_size=hidden_size,
+            vocab_size=self.verifier.vocab_size,
+            node_arch=node_arch,
+            memory_budget_bytes=memory_budget_bytes,
+        )
 
     @torch.no_grad()
     def verify_outcome(

@@ -3,14 +3,24 @@ from __future__ import annotations
 import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .basis_gauge_types import IndirectMode
+    from .graph_lowering_dp import SolvedTileGraph
+    from .hardware_model import NodeArch
+    from .solver_dispatch import IndirectGridSpec
+    from .tile_monoid_ir import IndirectTileDomain
 
 __all__ = [
     "AdaptiveKController",
     "AdaptiveKState",
     "BatchedBudgetDecision",
     "MoEBandwidthModel",
+    "build_adaptive_k_indirect_domain",
+    "build_adaptive_k_indirect_grid_spec",
     "choose_batched_verify_budget",
+    "compile_adaptive_k_step_solved_graph",
 ]
 
 
@@ -639,3 +649,290 @@ class AdaptiveKController:
             "dram_bw_saved_vs_fixed_pct": round(bw_saved_vs_fixed, 2),
             "dram_bw_saved_vs_ar_pct": round(bw_saved_vs_ar, 2),
         }
+
+    def build_indirect_grid_spec(
+        self,
+        *,
+        num_reqs: int = 1,
+        indirect_edge: str = "adaptive_k_dispatch_args",
+        predicate_edge: str | None = "adaptive_k_active_pred",
+        ragged_offsets_edge: str | None = "adaptive_k_ragged_offsets",
+        offset_bytes: int = 0,
+        grid_y: int = 1,
+        grid_z: int = 1,
+        mode: IndirectMode | str = "ragged_ep",
+    ) -> IndirectGridSpec:
+        """Build GPU-driven ``IndirectGridSpec`` for adaptive-K early-exit step dispatch."""
+        return build_adaptive_k_indirect_grid_spec(
+            self,
+            num_reqs=num_reqs,
+            indirect_edge=indirect_edge,
+            predicate_edge=predicate_edge,
+            ragged_offsets_edge=ragged_offsets_edge,
+            offset_bytes=offset_bytes,
+            grid_y=grid_y,
+            grid_z=grid_z,
+            mode=mode,
+        )
+
+    def compile_step_solved_graph(
+        self,
+        *,
+        num_reqs: int = 1,
+        node_arch: NodeArch | None = None,
+        mode: IndirectMode | str = "ragged_ep",
+        indirect_edge: str = "adaptive_k_dispatch_args",
+        predicate_edge: str | None = "adaptive_k_active_pred",
+        ragged_offsets_edge: str | None = "adaptive_k_ragged_offsets",
+        memory_budget_bytes: int | None = None,
+    ) -> SolvedTileGraph:
+        """Compile an indirect-dispatch adaptive-K verify/draft step onto ``SolvedTileGraph``."""
+        return compile_adaptive_k_step_solved_graph(
+            self,
+            num_reqs=num_reqs,
+            node_arch=node_arch,
+            mode=mode,
+            indirect_edge=indirect_edge,
+            predicate_edge=predicate_edge,
+            ragged_offsets_edge=ragged_offsets_edge,
+            memory_budget_bytes=memory_budget_bytes,
+        )
+
+
+def _resolve_adaptive_k_extent(
+    max_k_or_decision: int | BatchedBudgetDecision | AdaptiveKController,
+    num_reqs: int,
+) -> tuple[int, int, int]:
+    """Return ``(group_count, max_extent_per_group, total_extent)`` for adaptive-K dispatch."""
+    if isinstance(max_k_or_decision, BatchedBudgetDecision):
+        n_grp = max(1, len(max_k_or_decision.per_req_budgets))
+        max_ext = max((int(b) + 1 for b in max_k_or_decision.per_req_budgets), default=1)
+        total_ext = max(1, int(max_k_or_decision.total_draft_budget) + n_grp)
+        return n_grp, max_ext, total_ext
+    n_grp = max(1, int(num_reqs))
+    k_val = int(max_k_or_decision.k_max) if isinstance(max_k_or_decision, AdaptiveKController) else int(max_k_or_decision)
+    max_ext = max(1, k_val + 1)
+    return n_grp, max_ext, n_grp * max_ext
+
+
+def build_adaptive_k_indirect_domain(
+    max_k_or_decision: int | BatchedBudgetDecision | AdaptiveKController,
+    *,
+    num_reqs: int = 1,
+    indirect_edge: str = "adaptive_k_dispatch_args",
+    ragged_offsets_edge: str = "adaptive_k_ragged_offsets",
+    mode: IndirectMode | str = "ragged_ep",
+    page_size: int = 16,
+) -> IndirectTileDomain:
+    """Build a canonical ``IndirectTileDomain`` describing adaptive-K ragged token extent."""
+    from .basis_gauge_types import IndirectMode as _IndirectMode, parse_indirect_mode
+    from .tile_monoid_ir import IndirectTileDomain as _IndirectTileDomain, RaggedExtent
+
+    resolved_mode = parse_indirect_mode(mode)
+    n_grp, max_ext, total_ext = _resolve_adaptive_k_extent(max_k_or_decision, num_reqs)
+    return _IndirectTileDomain(
+        mode=resolved_mode,
+        group_count=n_grp,
+        ragged_extent=RaggedExtent(
+            offsets_buf=str(ragged_offsets_edge),
+            counts_buf=str(indirect_edge),
+            max_extent=max_ext,
+            total_extent=total_ext,
+        ),
+        page_size=max(1, int(page_size)) if resolved_mode == _IndirectMode.PAGED_KV else 0,
+    )
+
+
+def build_adaptive_k_indirect_grid_spec(
+    max_k_or_decision: int | BatchedBudgetDecision | AdaptiveKController,
+    *,
+    num_reqs: int = 1,
+    indirect_edge: str = "adaptive_k_dispatch_args",
+    predicate_edge: str | None = "adaptive_k_active_pred",
+    ragged_offsets_edge: str | None = "adaptive_k_ragged_offsets",
+    offset_bytes: int = 0,
+    grid_y: int = 1,
+    grid_z: int = 1,
+    mode: IndirectMode | str = "ragged_ep",
+) -> IndirectGridSpec:
+    """Connect adaptive-K early-exit step dispatch directly onto ``IndirectGridSpec``."""
+    from .basis_gauge_types import parse_indirect_mode
+    from .solver_dispatch import IndirectGridSpec as _IndirectGridSpec
+
+    parse_indirect_mode(mode)
+    _, _, total_ext = _resolve_adaptive_k_extent(max_k_or_decision, num_reqs)
+    return _IndirectGridSpec(
+        indirect_edge=indirect_edge,
+        offset_bytes=int(offset_bytes),
+        max_grid=(max(1, total_ext), max(1, int(grid_y)), max(1, int(grid_z))),
+        predicate_edge=predicate_edge,
+        ragged_offsets_edge=ragged_offsets_edge,
+    )
+
+
+def compile_adaptive_k_step_solved_graph(
+    controller_or_bw: AdaptiveKController | MoEBandwidthModel,
+    *,
+    k_max: int | None = None,
+    num_reqs: int = 1,
+    node_arch: NodeArch | None = None,
+    mode: IndirectMode | str = "ragged_ep",
+    indirect_edge: str = "adaptive_k_dispatch_args",
+    predicate_edge: str | None = "adaptive_k_active_pred",
+    ragged_offsets_edge: str | None = "adaptive_k_ragged_offsets",
+    memory_budget_bytes: int | None = None,
+) -> SolvedTileGraph:
+    """Compile an adaptive-K indirect-dispatch step into a canonical ``SolvedTileGraph``."""
+    from .basis_gauge_types import parse_indirect_mode
+    from .codec_registry import DataDomain, StorageCodec
+    from .graph_lowering_dp import compile_to_solved_tile_graph
+    from .hardware_model import M5_MAX_NODE
+    from .numerics_ir import (
+        IRNode,
+        IRValue,
+        MG_BUF_ARENA,
+        MG_BUF_WEIGHT,
+        MG_DTYPE_BF16,
+        MG_DTYPE_I32,
+        MG_OP_LINEAR,
+        MG_OP_RMS_NORM,
+        MeshIRGraph,
+    )
+
+    if isinstance(controller_or_bw, AdaptiveKController):
+        bw = controller_or_bw.bw_model
+        eff_k = int(controller_or_bw.k_max) if k_max is None else int(k_max)
+    else:
+        bw = controller_or_bw
+        eff_k = 7 if k_max is None else int(k_max)
+
+    resolved_mode = parse_indirect_mode(mode)
+    ind_spec = build_adaptive_k_indirect_grid_spec(
+        eff_k,
+        num_reqs=num_reqs,
+        indirect_edge=indirect_edge,
+        predicate_edge=predicate_edge,
+        ragged_offsets_edge=ragged_offsets_edge,
+        mode=resolved_mode,
+    )
+    ind_domain = build_adaptive_k_indirect_domain(
+        eff_k,
+        num_reqs=num_reqs,
+        indirect_edge=indirect_edge,
+        ragged_offsets_edge=ragged_offsets_edge or "adaptive_k_ragged_offsets",
+        mode=resolved_mode,
+    )
+
+    m_max = ind_spec.max_grid[0]
+    d = max(64, int(bw.hidden_size))
+    eps = 1e-6
+
+    values: dict[str, IRValue] = {
+        "x": IRValue(
+            name="x",
+            shape=(m_max, d),
+            mg_dtype=MG_DTYPE_BF16,
+            nbytes=m_max * d * 2,
+            buf_kind=MG_BUF_ARENA,
+            is_persistent=False,
+            domain=DataDomain.RESIDUAL_ACT,
+            storage_codec=StorageCodec.BF16,
+        ),
+        "norm_w": IRValue(
+            name="norm_w",
+            shape=(d,),
+            mg_dtype=MG_DTYPE_BF16,
+            nbytes=d * 2,
+            buf_kind=MG_BUF_WEIGHT,
+            is_persistent=True,
+            domain=DataDomain.WEIGHT,
+            storage_codec=StorageCodec.BF16,
+        ),
+        "x_norm": IRValue(
+            name="x_norm",
+            shape=(m_max, d),
+            mg_dtype=MG_DTYPE_BF16,
+            nbytes=m_max * d * 2,
+            buf_kind=MG_BUF_ARENA,
+            is_persistent=False,
+            domain=DataDomain.RESIDUAL_ACT,
+            storage_codec=StorageCodec.BF16,
+        ),
+        "w_step": IRValue(
+            name="w_step",
+            shape=(d, d),
+            mg_dtype=MG_DTYPE_BF16,
+            nbytes=d * d * 2,
+            buf_kind=MG_BUF_WEIGHT,
+            is_persistent=True,
+            domain=DataDomain.WEIGHT,
+            storage_codec=StorageCodec.BF16,
+        ),
+        "y": IRValue(
+            name="y",
+            shape=(m_max, d),
+            mg_dtype=MG_DTYPE_BF16,
+            nbytes=m_max * d * 2,
+            buf_kind=MG_BUF_ARENA,
+            is_persistent=False,
+            domain=DataDomain.RESIDUAL_ACT,
+            storage_codec=StorageCodec.BF16,
+        ),
+        indirect_edge: IRValue(
+            name=indirect_edge,
+            shape=(3,),
+            mg_dtype=MG_DTYPE_I32,
+            nbytes=12,
+            buf_kind=MG_BUF_ARENA,
+            is_persistent=True,
+        ),
+    }
+
+    nodes = [
+        IRNode(
+            kind=MG_OP_RMS_NORM,
+            mg_dtype=MG_DTYPE_BF16,
+            inputs=["x", None, "norm_w"],
+            outputs=["x_norm"],
+            u=[m_max, d, 0, 0, 0, 0, 0, 0],
+            f=[eps, 0.0, 0.0, 0.0],
+            attrs={
+                "node_id": "adaptive_k_norm",
+                "eps": eps,
+                "indirect_grid_spec": ind_spec,
+                "indirect_domain": ind_domain,
+                "indirect_mode": resolved_mode.value,
+            },
+        ),
+        IRNode(
+            kind=MG_OP_LINEAR,
+            mg_dtype=MG_DTYPE_BF16,
+            inputs=["x_norm", "w_step"],
+            outputs=["y"],
+            u=[m_max, d, d, 0, 0, 0, 0, 0],
+            attrs={
+                "node_id": "adaptive_k_proj",
+                "indirect_grid_spec": ind_spec,
+                "indirect_domain": ind_domain,
+                "indirect_mode": resolved_mode.value,
+                "k_max": eff_k,
+            },
+        ),
+    ]
+    ir_graph = MeshIRGraph(
+        nodes=nodes,
+        values=values,
+        pass_log=["adaptive_k:build_indirect_step_mesh_ir"],
+        metadata={
+            "indirect_mode": resolved_mode.value,
+            "k_max": eff_k,
+            "max_grid": ind_spec.max_grid,
+        },
+    )
+    eff_arch = node_arch if node_arch is not None else M5_MAX_NODE
+    return compile_to_solved_tile_graph(
+        ir_graph,
+        eff_arch,
+        output_names=["y"],
+        memory_budget_bytes=memory_budget_bytes,
+    )

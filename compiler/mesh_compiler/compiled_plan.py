@@ -18,6 +18,7 @@ from dataclasses import asdict, dataclass, is_dataclass
 from enum import Enum
 from typing import TYPE_CHECKING, Any
 
+from .abi_schema import EDGE_BUFFER_ALIGN_BYTES
 from .codec_registry import (
     IMPLEMENTATION_PROFILES,
     EquivalenceWitness,
@@ -32,7 +33,10 @@ from .codec_registry import (
 )
 
 if TYPE_CHECKING:
+    from .graph_lowering_dp import EdgeReprState, SolvedTileGraph
+    from .hardware_model import NodeArch
     from .numerics_ir import MeshIRGraph
+    from .wave_arena_ir import PersistentStatePort
 
 _VALID_WITNESS_KINDS = frozenset(
     {
@@ -58,7 +62,7 @@ class WorkspaceSlotSpec:
     slot_id: int
     byte_offset: int
     nbytes: int
-    align: int = 256
+    align: int = EDGE_BUFFER_ALIGN_BYTES
     value_names: tuple[str, ...] = ()
     mem_scope: MemScope = MemScope.TRANSIENT_ARENA
 
@@ -166,7 +170,7 @@ class ScopedWorkspaceOwner:
         import torch
 
         dev = torch.device("cpu") if device is None else torch.device(device)
-        idx = dev.index
+        idx: int | None = dev.index
         if dev.type == "cuda" and idx is None:
             idx = torch.cuda.current_device() if torch.cuda.is_available() else 0
             dev = torch.device("cuda", idx)
@@ -591,6 +595,39 @@ class CompiledOpPlan:
 
         # Ensure profile admits at least one pair matching node codec if specified
         _ = profile
+
+    def to_solved_tile_graph(
+        self,
+        node: str | NodeArch | None = None,
+        *,
+        candidate_states: tuple[EdgeReprState, ...] | list[EdgeReprState] | None = None,
+        input_names: tuple[str, ...] | list[str] | None = None,
+        output_names: tuple[str, ...] | list[str] | None = None,
+        memory_budget_bytes: int | None = None,
+        enforce_weight_basis: bool = True,
+        run_egraph: bool = True,
+        state_pairs: tuple[tuple[str, str], ...] = (),
+        persistent_ports: tuple[PersistentStatePort, ...] = (),
+        pinned_edge_states: dict[str, EdgeReprState] | None = None,
+    ) -> SolvedTileGraph:
+        """Lower this Entry-B ``CompiledOpPlan`` to a canonical ``SolvedTileGraph``."""
+        from .codec_algebra import resolve_target_node
+        from .graph_lowering_dp import compile_to_solved_tile_graph
+
+        target_arch = resolve_target_node(self.target if node is None else node)
+        return compile_to_solved_tile_graph(
+            self.ir_graph,
+            target_arch,
+            candidate_states=candidate_states,
+            input_names=input_names,
+            output_names=output_names,
+            memory_budget_bytes=memory_budget_bytes,
+            enforce_weight_basis=enforce_weight_basis,
+            run_egraph=run_egraph,
+            state_pairs=state_pairs,
+            persistent_ports=persistent_ports,
+            pinned_edge_states=pinned_edge_states,
+        )
 
 
 def build_compiled_op_plan(

@@ -20,7 +20,8 @@ Pure PyTorch tensor operations only (zero ``numpy`` imports).
 """
 from __future__ import annotations
 
-from contextlib import nullcontext
+from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, replace
 from typing import Any, Mapping, Sequence
 
@@ -43,11 +44,18 @@ from .codec_algebra import (
 from .codec_registry import EquivalenceWitness
 from .tile_monoid_ir import TileTransferEdge
 
+_allow_frontend: Callable[[str], AbstractContextManager[None]]
 try:
-    from .eager_guard import allow_compiler_frontend as _allow_frontend
+    from .eager_guard import allow_compiler_frontend as _eager_allow_frontend
+
+    _allow_frontend = _eager_allow_frontend
 except ImportError:  # pragma: no cover - standalone usage
-    def _allow_frontend(_reason: str = "ortho_weight_absorb"):
+    def _fallback_allow_frontend(
+        _reason: str = "ortho_weight_absorb",
+    ) -> AbstractContextManager[None]:
         return nullcontext()
+
+    _allow_frontend = _fallback_allow_frontend
 
 
 _FWHT_BLOCK = 64

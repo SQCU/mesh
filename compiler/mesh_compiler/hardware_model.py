@@ -1858,12 +1858,12 @@ class DmaDriverCaps:
             active_peers = paired_peers if paired_peers else peer_dicts
             peer_profiles: list[LinkTransportProfile] = []
             for p in active_peers:
-                tr = p.get("transport")
+                peer_tr = p.get("transport")
                 bw = p.get("bandwidth")
-                if tr is None and bw is None:
+                if peer_tr is None and bw is None:
                     continue
                 bps = float(bw) if (bw is not None and float(bw) > 0.0) else 40e9
-                peer_profiles.append(resolve_link_transport_profile(bps, str(tr or "ibv")))
+                peer_profiles.append(resolve_link_transport_profile(bps, str(peer_tr or "ibv")))
             if peer_profiles:
                 return cls.from_link_profiles(peer_profiles, structural=structural)
 

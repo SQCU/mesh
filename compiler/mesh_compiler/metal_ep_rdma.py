@@ -22,7 +22,6 @@ import ctypes
 import hashlib
 import json
 import math
-import os
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -60,6 +59,7 @@ from .abi_schema import (
     wire_row_bytes,
 )
 from .algebra import ALG_C1_LIFTED, RED_ONLINE_SOFTMAX_F32
+from .metal_ffi import load_metal_dylib
 from .codec import CODEC_BF16, CODEC_HAD_INT6_PK, CODEC_HAD_INT8
 from .codec_registry import (
     ALG_C0_COMM,
@@ -141,7 +141,8 @@ _NVFP4_E2M1_LUT: tuple[float, ...] = (
 )
 
 _LIB_LOCK = threading.Lock()
-_LIB_CACHE: dict[Path, ctypes.CDLL] = {}
+_BOUND_METAL_GRAPH_LIBS: set[int] = set()
+_BOUND_TILE_TRANSFER_LIBS: set[int] = set()
 
 _PING_PONG_SLOTS = 2
 _SIM_WAIT_TIMEOUT_S = 10.0
@@ -181,21 +182,6 @@ class MeshGraphOpStruct(ctypes.Structure):
         ("u", ctypes.c_uint32 * 8),
         ("f", ctypes.c_float * 4),
     ]
-
-
-def _candidate_metal_graph_lib_paths(
-    lib_path: str | Path | None = None,
-) -> list[Path]:
-    if lib_path is not None:
-        return [Path(lib_path)]
-    cands: list[Path] = []
-    env_path = os.environ.get("MESH_GRAPH_LIB")
-    if env_path:
-        cands.append(Path(env_path))
-    repo_root = Path(__file__).resolve().parents[2]
-    cands.append(repo_root / "rdma" / ".build" / "libmesh-graph.dylib")
-    cands.append(repo_root / "rdma" / "libmesh-graph.dylib")
-    return cands
 
 
 def _bind_metal_graph_symbols(lib: ctypes.CDLL) -> ctypes.CDLL:
@@ -362,27 +348,23 @@ def _bind_metal_graph_symbols(lib: ctypes.CDLL) -> ctypes.CDLL:
 
 def load_metal_graph_lib(lib_path: str | Path | None = None) -> ctypes.CDLL:
     """Locate, load, and bind ``libmesh-graph.dylib``, failing closed if absent."""
-    candidates = _candidate_metal_graph_lib_paths(lib_path)
-    chosen = next((p.resolve() for p in candidates if p.is_file()), None)
-    if chosen is None:
-        searched = ", ".join(str(p) for p in candidates)
-        raise MetalEpRdmaPlanError(
-            "Missing compiled Metal 4 graph library libmesh-graph.dylib; "
-            f"searched [{searched}]. Build with "
-            "`make -C rdma .build/libmesh-graph.dylib`."
+    try:
+        raw_lib = (
+            load_metal_dylib("", (str(Path(lib_path).expanduser().resolve()),))
+            if lib_path is not None
+            else load_metal_dylib("MESH_GRAPH_LIB", ("libmesh-graph.dylib",))
         )
+    except (FileNotFoundError, OSError) as exc:
+        raise MetalEpRdmaPlanError(
+            f"Missing or unloadable Metal 4 graph library libmesh-graph.dylib ({exc}). "
+            "Build with `make -C rdma .build/libmesh-graph.dylib`."
+        ) from exc
     with _LIB_LOCK:
-        cached = _LIB_CACHE.get(chosen)
-        if cached is None:
-            try:
-                raw_lib = ctypes.CDLL(str(chosen))
-            except OSError as exc:
-                raise MetalEpRdmaPlanError(
-                    f"Failed to load Metal 4 graph library {chosen}: {exc}"
-                ) from exc
-            cached = _bind_metal_graph_symbols(raw_lib)
-            _LIB_CACHE[chosen] = cached
-        return cached
+        lib_id = id(raw_lib)
+        if lib_id not in _BOUND_METAL_GRAPH_LIBS:
+            _bind_metal_graph_symbols(raw_lib)
+            _BOUND_METAL_GRAPH_LIBS.add(lib_id)
+    return raw_lib
 
 
 @dataclass(frozen=True)
@@ -2019,7 +2001,7 @@ def verify_metal_bundle_attestation(
                 )
         try:
             parsed = json.loads(raw_bytes.decode("utf-8"))
-        except Exception as exc:
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
             raise MetalEpRdmaError(
                 f"Malformed ClusterPlan JSON at {bundle_path}: {exc}"
             ) from exc
@@ -3169,34 +3151,34 @@ def make_metal_tile_await_fold_desc(
 
 def load_metal_tile_transfer_lib(lib_path: str | Path | None = None) -> ctypes.CDLL:
     """Load and bind ``libmesh-tile-transfer.dylib`` (unified 2-primitive Metal 4 runtime)."""
-    repo_root = Path(__file__).resolve().parents[2]
-    cands = (
-        [Path(lib_path)]
-        if lib_path is not None
-        else [
-            repo_root / "rdma" / ".build" / "libmesh-tile-transfer.dylib",
-            repo_root / "rdma" / "libmesh-tile-transfer.dylib",
-        ]
-    )
-    chosen = next((p.resolve() for p in cands if p.is_file()), None)
-    if chosen is None:
-        raise MetalEpRdmaPlanError(
-            "Missing libmesh-tile-transfer.dylib; build with `make -C rdma .build/libmesh-tile-transfer.dylib`."
+    try:
+        lib = (
+            load_metal_dylib("", (str(Path(lib_path).expanduser().resolve()),))
+            if lib_path is not None
+            else load_metal_dylib("", ("libmesh-tile-transfer.dylib",))
         )
-    lib = ctypes.CDLL(str(chosen))
-    lib.mg_tile_ctx_create.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
-    lib.mg_tile_ctx_create.restype = ctypes.c_void_p
-    lib.mg_tile_ctx_destroy.argtypes = [ctypes.c_void_p]
-    lib.mg_tile_ctx_destroy.restype = None
-    lib.mg_tile_run_batch.argtypes = [
-        ctypes.c_void_p,
-        ctypes.POINTER(MgTilePublishDesc),
-        ctypes.c_uint32,
-        ctypes.POINTER(MgTileAwaitFoldDesc),
-        ctypes.c_uint32,
-        ctypes.POINTER(ctypes.c_double),
-    ]
-    lib.mg_tile_run_batch.restype = ctypes.c_int
+    except (FileNotFoundError, OSError) as exc:
+        raise MetalEpRdmaPlanError(
+            f"Missing or unloadable libmesh-tile-transfer.dylib ({exc}); "
+            "build with `make -C rdma .build/libmesh-tile-transfer.dylib`."
+        ) from exc
+    with _LIB_LOCK:
+        lib_id = id(lib)
+        if lib_id not in _BOUND_TILE_TRANSFER_LIBS:
+            lib.mg_tile_ctx_create.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+            lib.mg_tile_ctx_create.restype = ctypes.c_void_p
+            lib.mg_tile_ctx_destroy.argtypes = [ctypes.c_void_p]
+            lib.mg_tile_ctx_destroy.restype = None
+            lib.mg_tile_run_batch.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(MgTilePublishDesc),
+                ctypes.c_uint32,
+                ctypes.POINTER(MgTileAwaitFoldDesc),
+                ctypes.c_uint32,
+                ctypes.POINTER(ctypes.c_double),
+            ]
+            lib.mg_tile_run_batch.restype = ctypes.c_int
+            _BOUND_TILE_TRANSFER_LIBS.add(lib_id)
     return lib
 
 

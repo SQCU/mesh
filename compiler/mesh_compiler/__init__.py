@@ -51,11 +51,14 @@ from .codec_optimizer import (
     LayerCodecCandidate,
     LayerCodecSpec,
     NetworkCodecPlan,
+    PackedWeightBundle,
+    PackedWeightEntry,
     extract_codec_pack_spec,
     fwht64_antithetic_torch,
     optimize_network_codecs,
     pack_residual_svd_mmse,
     pack_wcodec_2d,
+    pack_weights_for_solved_graph,
     quantize_block64_ldlq,
     solve_diagonal_gauge,
 )
@@ -305,6 +308,10 @@ from .magnitude_ir import (
 from .tile_air_lowering import (
     lower_coded_ir_to_air,
 )
+from .whole_model_lift import (
+    WholeModelSolvedBundle,
+    compile_whole_model_to_solved_tile_graph,
+)
 from .codec_algebra import (
     ATOM_ZERO,
     DEFAULT_MINIMAL_ACT_CODEC,
@@ -439,12 +446,17 @@ __all__ = [
     "LayerCodecCandidate",
     "LayerCodecSpec",
     "NetworkCodecPlan",
+    "PackedWeightBundle",
+    "PackedWeightEntry",
     "RoundingMode",
+    "WholeModelSolvedBundle",
+    "compile_whole_model_to_solved_tile_graph",
     "extract_codec_pack_spec",
     "fwht64_antithetic_torch",
     "optimize_network_codecs",
     "pack_residual_svd_mmse",
     "pack_wcodec_2d",
+    "pack_weights_for_solved_graph",
     "quantize_block64_ldlq",
     "solve_diagonal_gauge",
     "QualityEvidence",

@@ -2,7 +2,7 @@
 """Architectural Regression Linter for ``mesh_compiler`` and ``rdma/``.
 
 Pure-Python stdlib static & dispatch-closure verifier (zero ``numpy``, zero
-``torch``, zero ``subprocess``) enforcing 19 architectural invariants split
+``torch``, zero ``subprocess``) enforcing 20 architectural invariants split
 into two tiers:
 
 - **Tier 1 (``hard_zero``)**: zero-tolerance architectural invariants
@@ -16,7 +16,8 @@ into two tiers:
   fallbacks, no silent broad ``except`` handlers in pure solver and
   transducer core modules, zero duplicate top-level public class names,
   dtype hygiene in pure solver and transducer core modules, zero backend
-  imports in core IR modules, and no hidden policy ``os.environ`` overrides).
+  imports in core IR modules, no hidden policy ``os.environ`` overrides,
+  and zero retired legacy modules).
 - **Tier 2 (``ratchet``)**: monotonic shrinking per-file ceilings (monolith
   LoC caps).
 
@@ -100,6 +101,17 @@ SOLVER_CORE_NO_SILENT_EXCEPT_MODULES: tuple[str, ...] = (
     "codec_algebra.py",
     "contract_ir.py",
     "hardware_model.py",
+    "air_target.py",
+    "artifact_cache.py",
+    "metal_ffi.py",
+    "sm120_nvrtc_runtime.py",
+    "agcache_compiled.py",
+)
+
+RETIRED_LEGACY_MODULES: tuple[str, ...] = (
+    "sm120_pareto_registry.py",
+    "metal_cross_pollinate.py",
+    "sm120_draft_backend.py",
 )
 
 BROAD_EXCEPTION_NAMES: frozenset[str] = frozenset({"Exception", "BaseException"})
@@ -281,7 +293,7 @@ class RuleReport:
 
 @dataclass(frozen=True)
 class ArchitectureLintReport:
-    """Aggregate report across all 19 architectural regression gates."""
+    """Aggregate report across all 20 architectural regression gates."""
 
     ok: bool
     rules: tuple[RuleReport, ...]
@@ -511,7 +523,7 @@ def _collect_type_names(node: ast.expr) -> set[str]:
 
 
 # ============================================================================
-# Tier 1 — Hard-Zero Gates (Rules 1-18)
+# Tier 1 — Hard-Zero Gates (Rules 1-19)
 # ============================================================================
 
 
@@ -1931,8 +1943,42 @@ def _check_no_policy_env_var_overrides(
     )
 
 
+def _check_zero_retired_legacy_modules(repo_root: Path) -> RuleReport:
+    rule = "zero_retired_legacy_modules"
+    mc_dir = repo_root / "compiler" / "mesh_compiler"
+    violations: list[LintViolation] = []
+
+    for fname in RETIRED_LEGACY_MODULES:
+        candidate = mc_dir / fname
+        if candidate.exists():
+            violations.append(
+                LintViolation(
+                    rule=rule,
+                    tier=TIER_HARD_ZERO,
+                    path=f"compiler/mesh_compiler/{fname}",
+                    lineno=0,
+                    message=(
+                        f"retired legacy module '{fname}' must not reappear "
+                        "in compiler/mesh_compiler/"
+                    ),
+                )
+            )
+
+    return RuleReport(
+        rule=rule,
+        tier=TIER_HARD_ZERO,
+        ok=len(violations) == 0,
+        checked=len(RETIRED_LEGACY_MODULES),
+        violations=tuple(violations),
+        detail=(
+            f"0 retired legacy modules present "
+            f"({', '.join(RETIRED_LEGACY_MODULES)})"
+        ),
+    )
+
+
 # ============================================================================
-# Tier 2 — Monotonic Ratchet Gates (Rule 19)
+# Tier 2 — Monotonic Ratchet Gates (Rule 20)
 # ============================================================================
 
 
@@ -2058,13 +2104,13 @@ def run_architecture_lint(
     strict_ratchets: bool = False,
     check_dispatch_closure: bool = True,
 ) -> ArchitectureLintReport:
-    """Run all 19 architectural regression rules and return a frozen report."""
+    """Run all 20 architectural regression rules and return a frozen report."""
     t0 = time.perf_counter()
     root = (repo_root or default_repo_root()).resolve()
     modules = _load_python_modules(root)
 
     rules: tuple[RuleReport, ...] = (
-        # Tier 1: Hard-Zero Gates (18 rules)
+        # Tier 1: Hard-Zero Gates (19 rules)
         _check_zero_numpy_imports(modules),
         _check_zero_raw_sasser_cubins(modules),
         _check_single_fx_lifter(modules),
@@ -2086,6 +2132,7 @@ def run_architecture_lint(
         _check_dtype_hygiene_in_solvers(modules),
         _check_zero_core_ir_backend_imports(modules),
         _check_no_policy_env_var_overrides(modules),
+        _check_zero_retired_legacy_modules(root),
         # Tier 2: Monotonic Ratchet Gates (1 rule)
         _check_monolith_loc_ratchet(
             modules,
@@ -2164,6 +2211,7 @@ __all__ = [
     "POLICY_ENV_VAR_EXCLUDED_MODULES",
     "RAW_SASSER_ALLOWLIST",
     "RDMA_SOURCE_EXTENSIONS",
+    "RETIRED_LEGACY_MODULES",
     "RuleReport",
     "SINGLE_FX_LIFTER_ALLOWLIST",
     "SKU_MAGIC_ALLOWLIST",
