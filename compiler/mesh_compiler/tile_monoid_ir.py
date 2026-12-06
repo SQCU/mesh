@@ -873,11 +873,13 @@ def _codec_physical_profile(codec: Any, node: NodeArch) -> tuple[float, int, flo
         elif isinstance(op, LoadBitsOp) and op.bitwidth not in (0, 8, 16, 32):
             dec_ops += 0.5
     bf16_tf = node.mma_tflops(HwOperand.BF16)
-    if deq_ops and all(o.atom_kind.upper() == "NVFP4" for o in deq_ops) and node.mma_tflops(HwOperand.FP4) >= max(1e-9, bf16_tf):
+    has_nvfp4 = any(o.atom_kind.upper() == "NVFP4" for o in deq_ops)
+    has_int_bulk = any(o.output_codomain == "i8" or o.atom_kind.upper() in _INT_CODEC_ATOMS for o in deq_ops)
+    if deq_ops and has_nvfp4 and node.mma_tflops(HwOperand.FP4) >= max(1e-9, bf16_tf):
         cd = "fp4"
     elif deq_ops and all(o.atom_kind.upper() == "MXFP8" for o in deq_ops) and node.mma_tflops(HwOperand.FP8) >= max(1e-9, bf16_tf):
         cd = "fp8"
-    elif deq_ops and all(o.output_codomain == "i8" or o.atom_kind.upper() in _INT_CODEC_ATOMS for o in deq_ops) and node.mma_tflops(HwOperand.I8) >= max(1e-9, bf16_tf):
+    elif deq_ops and (has_int_bulk or has_nvfp4) and node.mma_tflops(HwOperand.I8) >= max(1e-9, bf16_tf):
         cd = "i8"
     else:
         cd = "bf16" if (bf16_tf > 0.0 or node.mma_tflops(HwOperand.F16) > 0.0) else "f32"
@@ -1248,22 +1250,18 @@ def pass_select_pareto_tile_plans(prog: TileMonoidProgram, node: NodeArch, *, ma
                     if otf > 0.0:
                         add(obm, obn, 64, 1, 1, False, 1, "mma", o_isa)
         else:
-            is_pure_nvfp4_wc = (
-                prog.weight_codec is not None
-                and type(prog.weight_codec).__name__ == "CodecAtom"
-                and getattr(getattr(prog.weight_codec, "kind", None), "value", "") == "fp4_e2m1"
-            )
+            is_nvfp4_wc = bool(cp is not None and cp[3] == "fp4")
             sm120_sh = (
+                *(
+                    ((128, 128, 128, 3, 8), (128, 128, 128, 2, 8), (128, 64, 128, 2, 4), (64, 128, 128, 2, 4), (64, 64, 128, 2, 4))
+                    if is_nvfp4_wc else ()
+                ),
                 (64, 64, 32, 2, 4), (64, 64, 64, 2, 4), (64, 64, 64, 3, 4),
                 (64, 128, 64, 2, 4), (64, 128, 64, 3, 4), (128, 64, 64, 3, 4),
                 (128, 128, 64, 2, 8), (128, 128, 64, 3, 8),
-                *(
-                    ((64, 64, 128, 2, 4), (64, 128, 128, 2, 4), (128, 64, 128, 2, 4), (128, 128, 128, 2, 8))
-                    if is_pure_nvfp4_wc else ()
-                ),
             )
             for bm, bn, bk, st, nsg in sm120_sh:
-                if (prog.weight_codec is None and not is_fp8) or bk == 64 or (is_pure_nvfp4_wc and bk == 128):
+                if (prog.weight_codec is None and not is_fp8) or bk == 64 or (is_nvfp4_wc and bk == 128):
                     for sp in (1, 2, 4, 8):
                         if sp == 1 or (prog.k >= sp * bk and (prog.k % (sp * bk)) == 0):
                             add(bm, bn, bk, st, nsg, False, sp, "mma", LoweringISA.SM120_TC_JIT_SPLITK if sp > 1 else LoweringISA.SM120_TC_JIT_UNSPLIT)

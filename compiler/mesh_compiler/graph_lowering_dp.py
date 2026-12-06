@@ -252,6 +252,7 @@ def default_candidate_states_for_node(node: NodeArch) -> tuple[EdgeReprState, ..
     ]
     if node.supports_mma(HwOperand.I8):
         exprs.extend((
+            ATOM_INT8,
             OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT8),
             OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT4),
             OrthoWrap(RAD_FWHT64_BASIS, SparseOutlierSplit(2, 64, ATOM_WIRE_BF16, ATOM_INT4)),
@@ -833,8 +834,8 @@ def _node_legal_input_states(spec: _NodeSpec, cand_tuple: tuple[EdgeReprState, .
             return [s for s in legal if s.is_identity_basis and (s.is_fp8 or s.is_bf16)] or [s for s in legal if s.is_identity_basis] or legal
         if spec.w_is_i8:
             return [s for s in legal if s.is_identity_basis and (s.is_i8 or s.is_bf16)] or [s for s in legal if s.is_identity_basis] or legal
-        if spec.w_is_fp4 or spec.w_is_i4:
-            return [s for s in legal if s.is_identity_basis and (s.is_subbyte_4b or s.is_bf16)] or [s for s in legal if s.is_identity_basis] or legal
+        if spec.w_is_fp4 or spec.w_is_i4 or spec.w_is_wcodec:
+            return [s for s in legal if s.is_identity_basis and (s.is_subbyte_4b or s.is_i8 or s.is_bf16)] or [s for s in legal if s.is_identity_basis] or legal
         if (spec.w_is_f32 or spec.in_is_f32) and (filt := [s for s in legal if s.is_identity_basis and s.is_f32]): return filt
         if filt := [s for s in legal if s.is_identity_basis and s.is_bf16]: return filt
         raise BasisGaugeTypeError(f"{spec.node_id} ({kind}) BF16 weight requires Identity BF16 input", op=kind, expected="(Identity, Unit, bf16)", actual=", ".join(s.pretty() for s in legal))

@@ -125,6 +125,37 @@ __device__ __forceinline__ uint16_t pack_e4m3x2_rn(float a, float b) {
 }
 """
 
+_NVFP4_ENCODE_HELPER = """\
+__device__ __forceinline__ uint8_t f32_to_ue4m3_rn(float x) {
+    if (x <= 0.0f) return 0U;
+    uint16_t pk;
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\\n" : "=h"(pk) : "f"(x), "f"(0.0f));
+    return static_cast<uint8_t>(pk & 0x7FU);
+}
+__device__ __forceinline__ float ue4m3_to_f32_u(uint8_t u) {
+    uint32_t e = (static_cast<uint32_t>(u) >> 3) & 0xFU, m = static_cast<uint32_t>(u) & 7U;
+    if (e == 0U) return static_cast<float>(m) * 0.001953125f;
+    return __uint_as_float(((e + 120U) << 23) | (m << 20));
+}
+__device__ __forceinline__ uint8_t pack_e2m1x2_rn(float a, float b) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+    uint32_t out;
+    asm("{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, %2, %1; cvt.u32.u8 %0, t; }\\n" : "=r"(out) : "f"(a), "f"(b));
+    return static_cast<uint8_t>(out & 0xFFU);
+#else
+    float arr[2] = {a, b};
+    uint32_t w = 0U;
+    for (int j = 0; j < 2; ++j) {
+        uint32_t s = (arr[j] < 0.0f) ? 8U : 0U;
+        float av = fabsf(arr[j]);
+        uint32_t c = (av >= 0.25f) + (av >= 0.75f) + (av >= 1.25f) + (av >= 1.75f) + (av >= 2.5f) + (av >= 3.5f) + (av >= 5.0f);
+        w |= ((s | c) << (j * 4));
+    }
+    return static_cast<uint8_t>(w & 0xFFU);
+#endif
+}
+"""
+
 _POINTWISE_OP_KINDS = frozenset(
     {
         "add",
@@ -2353,6 +2384,8 @@ def _norm_repr_codomain(raw: str) -> str:
         return "i8"
     if k in ("fp8", "fp8_e4m3", "mxfp8", "had_fp8"):
         return "fp8"
+    if k in ("nvfp4", "fp4", "fp4_e2m1", "nvfp4_e2m1", "had_fp4", "had_nvfp4"):
+        return "nvfp4"
     return "bf16"
 
 
@@ -2758,9 +2791,11 @@ def _emit_repr_convert_kernel(
     do_fwht = bool(meta.get("emit_fwht64", False)) or ((src_basis != dst_basis) and ("fwht" in src_basis or "fwht" in dst_basis))
     src_is_quant = src_cod in ("i8", "fp8")
     dst_is_quant = dst_cod in ("i8", "fp8")
+    src_is_nvfp4 = src_cod == "nvfp4"
+    dst_is_nvfp4 = dst_cod == "nvfp4"
     is_identity = (not do_fwht) and (src_cod == dst_cod)
 
-    ty_map = {"f32": "float", "bf16": "uint16_t", "i8": "int8_t", "fp8": "uint8_t"}
+    ty_map = {"f32": "float", "bf16": "uint16_t", "i8": "int8_t", "fp8": "uint8_t", "nvfp4": "uint8_t"}
     in_ty, o_ty = ty_map[src_cod], ty_map[dst_cod]
 
     tx_params, tx_tail, tx_feats = _transfer_tail_params_and_stmt(transfer_mode)
@@ -2774,10 +2809,12 @@ def _emit_repr_convert_kernel(
     helpers = [_NVRTC_TYPE_PRELUDE]
     if src_cod == "bf16" or dst_cod == "bf16":
         helpers.append(_BF16_HELPERS)
-    if src_cod == "fp8":
+    if src_cod in ("fp8", "nvfp4"):
         helpers.append(_FP8_FP4_HELPERS)
     if dst_cod == "fp8":
         helpers.append(_FP8_ENCODE_HELPER)
+    if src_is_nvfp4 or dst_is_nvfp4:
+        helpers.append(_NVFP4_ENCODE_HELPER)
     if do_fwht:
         helpers.append(_emit_fwht64_helper(_SM120_FULL_WARP_XOR_MASKS_ASC))
     if dst_is_quant and not is_identity:
@@ -2814,6 +2851,14 @@ def _emit_repr_convert_kernel(
                 "    const int64_t total_scale_blks = total_elems >> 6;",
             ]
         )
+    if src_is_nvfp4 or dst_is_nvfp4:
+        nv_align = tail_scale_offset_bytes(
+            1, elem_bytes=1, align=TAIL_SCALE_ALIGN_BYTES
+        )
+        nv_off_expr = emit_tail_scale_offset_c_expr(
+            "(total_elems >> 1)", elem_bytes=1, align=nv_align
+        )
+        body_lines.append(f"    const int64_t nvfp4_sf_byte_off = {nv_off_expr};")
     if src_is_quant:
         body_lines.append(
             "    const float* x_scales = reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(X) + scale_byte_off);"
@@ -2821,6 +2866,14 @@ def _emit_repr_convert_kernel(
     if dst_is_quant:
         body_lines.append(
             "    float* o_scales = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(O) + scale_byte_off);"
+        )
+    if src_is_nvfp4:
+        body_lines.append(
+            "    const uint8_t* x_nvfp4_sf = reinterpret_cast<const uint8_t*>(X) + nvfp4_sf_byte_off;"
+        )
+    if dst_is_nvfp4:
+        body_lines.append(
+            "    uint8_t* o_nvfp4_sf = reinterpret_cast<uint8_t*>(O) + nvfp4_sf_byte_off;"
         )
 
     body_lines.extend(
@@ -2831,21 +2884,37 @@ def _emit_repr_convert_kernel(
         ]
     )
     if is_identity:
-        body_lines.extend(
-            [
-                "        if (c0 < cols) O[row_off + c0] = X[row_off + c0];",
-                "        if (c1 < cols) O[row_off + c1] = X[row_off + c1];",
-            ]
-        )
-        if src_is_quant:
+        if src_is_nvfp4:
+            body_lines.extend([
+                "        if (c1 < cols) O[(row_off >> 1) + (blk << 5) + lane] = X[(row_off >> 1) + (blk << 5) + lane];",
+                "        if ((lane & 7) == 0 && (c0 + 15) < cols) o_nvfp4_sf[(row_off >> 4) + (blk << 2) + (lane >> 3)] = x_nvfp4_sf[(row_off >> 4) + (blk << 2) + (lane >> 3)];",
+            ])
+        else:
             body_lines.extend(
                 [
-                    "        const int64_t sc_idx = (row_off + (static_cast<int64_t>(blk) << 6)) >> 6;",
-                    "        if (lane == 0 && sc_idx < total_scale_blks) o_scales[sc_idx] = x_scales[sc_idx];",
+                    "        if (c0 < cols) O[row_off + c0] = X[row_off + c0];",
+                    "        if (c1 < cols) O[row_off + c1] = X[row_off + c1];",
                 ]
             )
+            if src_is_quant:
+                body_lines.extend(
+                    [
+                        "        const int64_t sc_idx = (row_off + (static_cast<int64_t>(blk) << 6)) >> 6;",
+                        "        if (lane == 0 && sc_idx < total_scale_blks) o_scales[sc_idx] = x_scales[sc_idx];",
+                    ]
+                )
     else:
-        if src_is_quant:
+        if src_is_nvfp4:
+            body_lines.extend([
+                "        float v0 = 0.0f, v1 = 0.0f;",
+                "        if (c1 < cols) {",
+                "            const uint8_t pk = X[(row_off >> 1) + (blk << 5) + lane];",
+                "            const float sf = ue4m3_to_f32_u(x_nvfp4_sf[(row_off >> 4) + (blk << 2) + (lane >> 3)]);",
+                "            v0 = fp4_e2m1_to_f32(pk & 0x0FU) * sf;",
+                "            v1 = fp4_e2m1_to_f32(pk >> 4U) * sf;",
+                "        }",
+            ])
+        elif src_is_quant:
             body_lines.extend(
                 [
                     "        const int64_t sc_idx = (row_off + (static_cast<int64_t>(blk) << 6)) >> 6;",
@@ -2911,6 +2980,19 @@ def _emit_repr_convert_kernel(
                         else ["        const int64_t sc_idx = (row_off + (static_cast<int64_t>(blk) << 6)) >> 6;"]
                     ),
                     "        if (lane == 0 && sc_idx < total_scale_blks) o_scales[sc_idx] = out_sc;",
+                ]
+            )
+        elif dst_cod == "nvfp4":
+            body_lines.extend(
+                [
+                    "        float m16 = fmaxf(fabsf(v0), fabsf(v1));",
+                    "        m16 = fmaxf(m16, __shfl_xor_sync(0xFFFFFFFFU, m16, 4));",
+                    "        m16 = fmaxf(m16, __shfl_xor_sync(0xFFFFFFFFU, m16, 2));",
+                    "        m16 = fmaxf(m16, __shfl_xor_sync(0xFFFFFFFFU, m16, 1));",
+                    "        const uint8_t sfu = f32_to_ue4m3_rn(m16 * (1.0f / 6.0f));",
+                    "        const float inv_s = (sfu != 0U) ? (1.0f / ue4m3_to_f32_u(sfu)) : 0.0f;",
+                    "        if (c1 < cols) O[(row_off >> 1) + (blk << 5) + lane] = pack_e2m1x2_rn(v0 * inv_s, v1 * inv_s);",
+                    "        if ((lane & 7) == 0 && (c0 + 15) < cols) o_nvfp4_sf[(row_off >> 4) + (blk << 2) + (lane >> 3)] = sfu;",
                 ]
             )
         elif dst_cod == "bf16":

@@ -94,7 +94,7 @@ class LoweredDispatchArtifact:
 EmitterFn = Callable[[TileMonoidProgram, ParetoTilePlan, NodeArch], LoweredDispatchArtifact]
 
 _NAX_ATOM_STR = {TensorAtom.BF16: "bf16", TensorAtom.INT8_SYM: "i8", TensorAtom.INT4_SYM: "i4"}
-_ACT_CODOMAIN_STR = {TensorAtom.FP8_E4M3: "fp8", TensorAtom.INT8_SYM: "i8"}
+_ACT_CODOMAIN_STR = {TensorAtom.FP8_E4M3: "fp8", TensorAtom.INT8_SYM: "i8", TensorAtom.NVFP4_E2M1: "nvfp4"}
 _COPROCESSOR_TABLE: dict[LoweringISA, tuple[str, str, str, dict[str, tuple[str, str, str]]]] = {
     LoweringISA.APPLE_ANE: ("apple_ane", "libmesh-as4-ane.dylib", "create_symbol", {"i4": ("mesh_as4_ane_create_w4a8", "mesh_as4_ane_exec_w8a8", "w4a8"), "i8": ("mesh_as4_ane_create_w8a8", "mesh_as4_ane_exec_w8a8", "w8a8"), "bf16": ("mesh_as4_ane_create_fp16", "mesh_as4_ane_exec_fp16", "fp16")}),
     LoweringISA.APPLE_SME2: ("apple_sme2", "libmesh-sme2.dylib", "pack_symbol", {"i4": ("mesh_sme2_pack_w_i4", "mesh_sme2_gemm_i8_bf16", "i4_bf16"), "i8": ("mesh_sme2_pack_w_i8", "mesh_sme2_gemm_i8_bf16", "i8_bf16"), "bf16": ("mesh_sme2_pack_w_bf16", "mesh_sme2_gemm_bf16", "bf16")}),
@@ -238,6 +238,47 @@ def _emit_apple_air_nax_mixed_stratum(prog: TileMonoidProgram, plan: ParetoTileP
     return _air_artifact(isa, prog, plan, node, compile_air_metallib(mb.build_ir(), cap, validate=True), specs=(spec,))
 
 
+def _classify_apple_i8_codec_gemm(weight_codec: Any, k_dim: int, *, skip_fwht: bool) -> tuple[str, int] | None:
+    """Classify a ``CodecExpr`` into Apple M5 Max fast-MMA ``(bulk_kind, k_hi)`` for ``emit_nax_codec_i8_gemm``."""
+    from .codec_algebra import (
+        AtomKind, CodecAtom, OrthoWrap, StreamLutCode, WireCodecExpr, resolve_k_axis_block_split_strata,
+    )
+
+    def _single_kind(expr: Any) -> str | None:
+        cur = expr.payload if isinstance(expr, WireCodecExpr) else expr
+        while isinstance(cur, OrthoWrap) and skip_fwht:
+            cur = cur.inner
+        if isinstance(cur, CodecAtom):
+            if cur.kind is AtomKind.INT4:
+                return "int4"
+            if cur.kind is AtomKind.INT6:
+                return "int6"
+            if cur.kind is AtomKind.INT8:
+                return "int8"
+            if cur.kind is AtomKind.FP4_E2M1:
+                return "nvfp4"
+            if cur.kind is AtomKind.STREAM_LUT_I8:
+                return "lut4_i8"
+        if isinstance(cur, StreamLutCode) and cur.codebook_codomain == "int8":
+            return "lut2_i8" if int(cur.bits_per_index) == 2 else ("lut4_i8" if int(cur.bits_per_index) == 4 else None)
+        return None
+
+    k_strata = resolve_k_axis_block_split_strata(weight_codec, int(k_dim))
+    if k_strata is not None:
+        if len(k_strata) == 2:
+            (k0_a, kl_a, c_a), (k0_b, kl_b, c_b) = k_strata
+            a_core = c_a.payload if isinstance(c_a, WireCodecExpr) else c_a
+            while isinstance(a_core, OrthoWrap) and skip_fwht:
+                a_core = a_core.inner
+            if k0_a == 0 and isinstance(a_core, CodecAtom) and a_core.kind is AtomKind.BF16 and (kl_a % 16) == 0 and k0_b == kl_a and (kl_b % 64) == 0:
+                bk = _single_kind(c_b)
+                if bk is not None:
+                    return (bk, int(kl_a))
+        return None
+    sk = _single_kind(weight_codec)
+    return (sk, 0) if (sk is not None and (int(k_dim) % 64) == 0) else None
+
+
 def _emit_apple_tile_air(isa: LoweringISA, prog: TileMonoidProgram, plan: ParetoTilePlan, node: NodeArch) -> LoweredDispatchArtifact:
     from .tile_air_lowering import compile_chunked_c2_affine_scan_air_metallib, compile_split_reduction_air_metallib, compile_tile_monoid_air_metallib
 
@@ -255,14 +296,30 @@ def _emit_apple_tile_air(isa: LoweringISA, prog: TileMonoidProgram, plan: Pareto
             cap = _require_air_cap()
             pub_mode = bool(meta.get("direct_ring_publish", False))
             ep_spec = _extract_nax_epilogue(prog)
+            mb = AirModuleBuilder(cap, module_name="mesh_solver_nax_codec")
+            esfx = (f"_{ep_spec.act}" if (ep_spec and ep_spec.act) else "") + ("_cap" if (ep_spec and ep_spec.softcap != 0.0) else "") + ("_sc" if (ep_spec and ep_spec.scale != 1.0) else "")
+            act_cd_apple = str(meta.get("act_codomain", "")).strip().lower()
+            use_i8_image = (
+                not pub_mode
+                and int(plan.bm) == 64 and int(plan.bn) == 64 and int(plan.num_subgroups) == 4
+                and (
+                    (prog.inputs and prog.inputs[0].primary_atom is TensorAtom.INT8_SYM)
+                    or act_cd_apple in ("i8", "mixed_bf16_i8")
+                )
+            )
+            i8_cls = _classify_apple_i8_codec_gemm(prog.weight_codec, int(prog.k), skip_fwht=skip_fwht) if use_i8_image else None
+            if i8_cls is not None:
+                bulk_kind, k_hi = i8_cls
+                kname = f"air_nax_i8_{bulk_kind}_hi{k_hi}_{prog.name}_{int(plan.bm)}x{int(plan.bn)}_sg{int(plan.num_subgroups)}{esfx}"
+                spec = mb.emit_nax_codec_i8_gemm(kname, M=int(prog.m), N=int(prog.n), K=int(prog.k), bulk_kind=bulk_kind, k_hi=k_hi, BM=int(plan.bm), BN=int(plan.bn), nsg=int(plan.num_subgroups), bk_step=64, epilogue_spec=ep_spec)
+                art = _air_artifact(isa, prog, plan, node, compile_air_metallib(mb.build_ir(), cap, validate=True), specs=(spec,))
+                return replace(art, metadata=art.metadata + (("dyn_args", tuple(spec.dyn_args)), ("fast_mma_image", f"int8@int8:{bulk_kind}:hi{k_hi}")))
             k_strata = resolve_k_axis_block_split_strata(prog.weight_codec, int(prog.k))
             nax_strata = (
                 tuple((k0, kl, lower_codec_expr(sc, direction="decode", skip_fwht=skip_fwht), f"w_s{si}_") for si, (k0, kl, sc) in enumerate(k_strata))
                 if k_strata is not None else None
             )
             w_micro = None if nax_strata is not None else lower_codec_expr(prog.weight_codec, direction="decode", skip_fwht=skip_fwht)
-            mb = AirModuleBuilder(cap, module_name="mesh_solver_nax_codec")
-            esfx = (f"_{ep_spec.act}" if (ep_spec and ep_spec.act) else "") + ("_cap" if (ep_spec and ep_spec.softcap != 0.0) else "") + ("_sc" if (ep_spec and ep_spec.scale != 1.0) else "")
             kname = f"air_nax_codec_{prog.name}_{int(plan.bm)}x{int(plan.bn)}_sg{int(plan.num_subgroups)}{esfx}{'_pub' if pub_mode else ''}"
             spec = mb.emit_nax_codec_gemm(kname, K=int(prog.k), N=int(prog.n), BM=int(plan.bm), BN=int(plan.bn), weight_micro=w_micro, nsg=int(plan.num_subgroups), M_exact=int(prog.m), pub_mode=pub_mode, epilogue_spec=ep_spec, strata=nax_strata)
             art = _air_artifact(isa, prog, plan, node, compile_air_metallib(mb.build_ir(), cap, validate=True), specs=(spec,))
@@ -311,8 +368,10 @@ def _emit_sm120_aot_fa4(prog: TileMonoidProgram, plan: ParetoTilePlan, node: Nod
 
 
 def _emit_sm120_cuda(isa: LoweringISA, prog: TileMonoidProgram, plan: ParetoTilePlan, node: NodeArch) -> LoweredDispatchArtifact:
-    act_cd = _ACT_CODOMAIN_STR.get(prog.inputs[0].primary_atom, "bf16") if prog.inputs else "bf16"
-    skip_fwht = bool(dict(prog.metadata).get("skip_fwht", False))
+    meta = dict(prog.metadata)
+    act_cd_ov = str(meta.get("act_codomain", "")).strip().lower()
+    act_cd = act_cd_ov if act_cd_ov else (_ACT_CODOMAIN_STR.get(prog.inputs[0].primary_atom, "bf16") if prog.inputs else "bf16")
+    skip_fwht = bool(meta.get("skip_fwht", False))
     srcs: Sequence[Any]
     if isa is LoweringISA.SM120_TC_JIT_UNSPLIT:
         from .sm120_tc_jit import lower_tc_fp8_gemm_to_sm120_cuda, lower_tc_gemm_to_sm120_cuda
