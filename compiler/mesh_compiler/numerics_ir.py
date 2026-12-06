@@ -5138,6 +5138,11 @@ class PassFuseContractionChains:
                 cg = gnd_.attrs["contract"]
                 cu = und_.attrs["contract"]
                 if (
+                    (cg.a_domain is not None and cg.b_domain is not None and cg.a_domain.mma_flavor(cg.b_domain) != "16@16_bf16")
+                    or (cu.a_domain is not None and cu.b_domain is not None and cu.a_domain.mma_flavor(cu.b_domain) != "16@16_bf16")
+                ):
+                    continue
+                if (
                     cg.total_batch != 1
                     or cu.total_batch != 1
                     or cg.trans_a
@@ -5170,6 +5175,9 @@ class PassFuseContractionChains:
                 stride_o_n=cg.stride_o_n,
                 trans_b_g=cg.trans_b,
                 trans_b_u=cu.trans_b,
+                x_domain=cg.a_domain,
+                wg_domain=cg.b_domain,
+                wu_domain=cu.b_domain,
             )
             mnd.kind = MG_OP_AIR_KERNEL
             mnd.inputs = [gnd_.inputs[0], gnd_.inputs[1], und_.inputs[1]]
