@@ -987,15 +987,29 @@ def _emit_had_pack_block_ir(
         q_pos, q_neg, sc_base = "1.270000e+02", "-1.270000e+02", 960
         body = f"""  %{pfx}_q0 = call i8 @air.convert.s.i8.f.f32(float %{pfx}_c0) #4
   %{pfx}_q1 = call i8 @air.convert.s.i8.f.f32(float %{pfx}_c1) #4
-  %{pfx}_u0 = zext i8 %{pfx}_q0 to i16
-  %{pfx}_u1 = zext i8 %{pfx}_q1 to i16
-  %{pfx}_u1s = shl nuw i16 %{pfx}_u1, 8
-  %{pfx}_pk = or i16 %{pfx}_u0, %{pfx}_u1s
-  %{pfx}_b32 = shl nuw i32 {b_var}, 5
-  %{pfx}_o16 = add nuw i32 %{pfx}_b32, %tid
-  %{pfx}_o16_64 = zext i32 %{pfx}_o16 to i64
-  %{pfx}_dp16 = getelementptr inbounds i16, i16 addrspace(1)* {dst_i16}, i64 %{pfx}_o16_64
-  call void @air.store.system_coherent.volatile.i16.p1i16(i16 %{pfx}_pk, i16 addrspace(1)* noundef align 2 %{pfx}_dp16) #9
+  %{pfx}_u0 = zext i8 %{pfx}_q0 to i32
+  %{pfx}_u1 = zext i8 %{pfx}_q1 to i32
+  %{pfx}_u1s = shl nuw i32 %{pfx}_u1, 8
+  %{pfx}_pk = or i32 %{pfx}_u0, %{pfx}_u1s
+  %{pfx}_pn = or i32 %{pfx}_pk, 1065353216
+  %{pfx}_pf = bitcast i32 %{pfx}_pn to float
+  %{pfx}_pxf = call fast float @air.simd_shuffle_xor.f32(float %{pfx}_pf, i16 1) #15
+  %{pfx}_pxi = bitcast float %{pfx}_pxf to i32
+  %{pfx}_px16 = and i32 %{pfx}_pxi, 65535
+  %{pfx}_pxhi = shl nuw i32 %{pfx}_px16, 16
+  %{pfx}_w32 = or i32 %{pfx}_pk, %{pfx}_pxhi
+  %{pfx}_evn = and i32 %lane, 1
+  %{pfx}_do32 = icmp eq i32 %{pfx}_evn, 0
+  br i1 %{pfx}_do32, label %{pfx}_wst, label %{pfx}_wdn
+{pfx}_wst:
+  %{pfx}_b16 = shl nuw i32 {b_var}, 4
+  %{pfx}_l2 = lshr i32 %lane, 1
+  %{pfx}_o32 = add nuw i32 %{pfx}_b16, %{pfx}_l2
+  %{pfx}_o32_64 = zext i32 %{pfx}_o32 to i64
+  %{pfx}_dp32 = getelementptr inbounds i32, i32 addrspace(1)* {dst_i32}, i64 %{pfx}_o32_64
+  call void @air.store.system_coherent.volatile.i32.p1i32(i32 %{pfx}_w32, i32 addrspace(1)* noundef align 4 %{pfx}_dp32) #9
+  br label %{pfx}_wdn
+{pfx}_wdn:
 """
     else:  # had6_pk
         q_pos, q_neg, sc_base = "3.100000e+01", "-3.100000e+01", 912
@@ -1015,8 +1029,8 @@ def _emit_had_pack_block_ir(
   %{pfx}_px3i = bitcast float %{pfx}_px3f to i32
   %{pfx}_px1 = and i32 %{pfx}_px1i, 4095
   %{pfx}_px3 = and i32 %{pfx}_px3i, 4095
-  %{pfx}_q = and i32 %tid, 3
-  %{pfx}_g = lshr i32 %tid, 2
+  %{pfx}_q = and i32 %lane, 3
+  %{pfx}_g = lshr i32 %lane, 2
   %{pfx}_p1lo = and i32 %{pfx}_px1, 15
   %{pfx}_p1los = shl nuw i32 %{pfx}_p1lo, 12
   %{pfx}_h0 = or i32 %{pfx}_p, %{pfx}_p1los
@@ -1059,7 +1073,7 @@ def _emit_had_pack_block_ir(
   %{pfx}_r1 = call fast float @air.fast_rint.f32(float %{pfx}_s1) #4
   %{pfx}_c0 = call fast float @air.fast_clamp.f32(float %{pfx}_r0, float {q_neg}, float {q_pos}) #4
   %{pfx}_c1 = call fast float @air.fast_clamp.f32(float %{pfx}_r1, float {q_neg}, float {q_pos}) #4
-{body}  %{pfx}_t0 = icmp eq i32 %tid, 0
+{body}  %{pfx}_t0 = icmp eq i32 %lane, 0
   br i1 %{pfx}_t0, label %{pfx}_scw, label %{pfx}_scd
 {pfx}_scw:
   %{pfx}_sco = add nuw i32 {sc_base}, {b_var}
@@ -1073,20 +1087,59 @@ def _emit_had_pack_block_ir(
 
 
 def _emit_had_unpack_block_ir(
-    codec: str, src_i16: str, src_i32: str, b_var: str, pfx: str,
+    codec: str, src_i16: str, src_i32: str, b_var: str, pfx: str, *, coherent: bool = True,
 ) -> tuple[str, str, str]:
     """Emit register-resident HAD8 or HAD6_PK block unpack -> (ir, f32_v0, f32_v1) in Hadamard space."""
-    if codec == "had8":
-        ir = f"""  %{pfx}_sco = add nuw i32 960, {b_var}
+    sc_base = 960 if codec == "had8" else 912
+    ld32_sc = (
+        f"call i32 @air.load.system_coherent.volatile.i32.p1i32(i32 addrspace(1)* noundef align 4 %{pfx}_scp) #9"
+        if coherent else f"load i32, i32 addrspace(1)* %{pfx}_scp, align 4"
+    )
+    sc_ir = f"""  %{pfx}_is0s = icmp eq i32 %lane, 0
+  br i1 %{pfx}_is0s, label %{pfx}_scl, label %{pfx}_scz
+{pfx}_scl:
+  %{pfx}_sco = add nuw i32 {sc_base}, {b_var}
   %{pfx}_sco64 = zext i32 %{pfx}_sco to i64
   %{pfx}_scp = getelementptr inbounds i32, i32 addrspace(1)* {src_i32}, i64 %{pfx}_sco64
-  %{pfx}_sci = call i32 @air.load.system_coherent.volatile.i32.p1i32(i32 addrspace(1)* noundef align 4 %{pfx}_scp) #9
-  %{pfx}_sc = bitcast i32 %{pfx}_sci to float
-  %{pfx}_b32 = shl nuw i32 {b_var}, 5
-  %{pfx}_o16 = add nuw i32 %{pfx}_b32, %tid
-  %{pfx}_o16_64 = zext i32 %{pfx}_o16 to i64
-  %{pfx}_sp16 = getelementptr inbounds i16, i16 addrspace(1)* {src_i16}, i64 %{pfx}_o16_64
-  %{pfx}_pk = call i16 @air.load.system_coherent.volatile.i16.p1i16(i16 addrspace(1)* noundef align 2 %{pfx}_sp16) #9
+  %{pfx}_sci = {ld32_sc}
+  %{pfx}_scf0 = bitcast i32 %{pfx}_sci to float
+  br label %{pfx}_scm
+{pfx}_scz:
+  br label %{pfx}_scm
+{pfx}_scm:
+  %{pfx}_sc_in = phi float [ %{pfx}_scf0, %{pfx}_scl ], [ 0.000000e+00, %{pfx}_scz ]
+  %{pfx}_sc = call fast float @air.simd_max.f32(float %{pfx}_sc_in) #15
+"""
+    if codec == "had8":
+        ld32_d = (
+            f"call i32 @air.load.system_coherent.volatile.i32.p1i32(i32 addrspace(1)* noundef align 4 %{pfx}_sp32) #9"
+            if coherent else f"load i32, i32 addrspace(1)* %{pfx}_sp32, align 4"
+        )
+        ir = f"""{sc_ir}  %{pfx}_evn = and i32 %lane, 1
+  %{pfx}_do32 = icmp eq i32 %{pfx}_evn, 0
+  br i1 %{pfx}_do32, label %{pfx}_ld, label %{pfx}_ldz
+{pfx}_ld:
+  %{pfx}_b16 = shl nuw i32 {b_var}, 4
+  %{pfx}_l2 = lshr i32 %lane, 1
+  %{pfx}_o32 = add nuw i32 %{pfx}_b16, %{pfx}_l2
+  %{pfx}_o32_64 = zext i32 %{pfx}_o32 to i64
+  %{pfx}_sp32 = getelementptr inbounds i32, i32 addrspace(1)* {src_i32}, i64 %{pfx}_o32_64
+  %{pfx}_w32 = {ld32_d}
+  %{pfx}_wlo = and i32 %{pfx}_w32, 65535
+  %{pfx}_whi = lshr i32 %{pfx}_w32, 16
+  br label %{pfx}_ldm
+{pfx}_ldz:
+  br label %{pfx}_ldm
+{pfx}_ldm:
+  %{pfx}_lo = phi i32 [ %{pfx}_wlo, %{pfx}_ld ], [ 0, %{pfx}_ldz ]
+  %{pfx}_hi = phi i32 [ %{pfx}_whi, %{pfx}_ld ], [ 0, %{pfx}_ldz ]
+  %{pfx}_hn = or i32 %{pfx}_hi, 1065353216
+  %{pfx}_hf = bitcast i32 %{pfx}_hn to float
+  %{pfx}_hxf = call fast float @air.simd_shuffle_xor.f32(float %{pfx}_hf, i16 1) #15
+  %{pfx}_hxi = bitcast float %{pfx}_hxf to i32
+  %{pfx}_hx = and i32 %{pfx}_hxi, 65535
+  %{pfx}_pk32 = select i1 %{pfx}_do32, i32 %{pfx}_lo, i32 %{pfx}_hx
+  %{pfx}_pk = trunc i32 %{pfx}_pk32 to i16
   %{pfx}_lo8 = trunc i16 %{pfx}_pk to i8
   %{pfx}_hi16 = ashr i16 %{pfx}_pk, 8
   %{pfx}_hi8 = trunc i16 %{pfx}_hi16 to i8
@@ -1096,13 +1149,12 @@ def _emit_had_unpack_block_ir(
   %{pfx}_v1 = fmul fast float %{pfx}_f1, %{pfx}_sc
 """
         return ir, f"%{pfx}_v0", f"%{pfx}_v1"
-    ir = f"""  %{pfx}_sco = add nuw i32 912, {b_var}
-  %{pfx}_sco64 = zext i32 %{pfx}_sco to i64
-  %{pfx}_scp = getelementptr inbounds i32, i32 addrspace(1)* {src_i32}, i64 %{pfx}_sco64
-  %{pfx}_sci = call i32 @air.load.system_coherent.volatile.i32.p1i32(i32 addrspace(1)* noundef align 4 %{pfx}_scp) #9
-  %{pfx}_sc = bitcast i32 %{pfx}_sci to float
-  %{pfx}_q = and i32 %tid, 3
-  %{pfx}_g = lshr i32 %tid, 2
+    ld16_d = (
+        f"call i16 @air.load.system_coherent.volatile.i16.p1i16(i16 addrspace(1)* noundef align 2 %{pfx}_sp16) #9"
+        if coherent else f"load i16, i16 addrspace(1)* %{pfx}_sp16, align 2"
+    )
+    ir = f"""{sc_ir}  %{pfx}_q = and i32 %lane, 3
+  %{pfx}_g = lshr i32 %lane, 2
   %{pfx}_rd = icmp ult i32 %{pfx}_q, 3
   br i1 %{pfx}_rd, label %{pfx}_rdo, label %{pfx}_rdz
 {pfx}_rdo:
@@ -1112,7 +1164,7 @@ def _emit_had_unpack_block_ir(
   %{pfx}_o16 = add nuw i32 %{pfx}_bg, %{pfx}_q
   %{pfx}_o16_64 = zext i32 %{pfx}_o16 to i64
   %{pfx}_sp16 = getelementptr inbounds i16, i16 addrspace(1)* {src_i16}, i64 %{pfx}_o16_64
-  %{pfx}_h16 = call i16 @air.load.system_coherent.volatile.i16.p1i16(i16 addrspace(1)* noundef align 2 %{pfx}_sp16) #9
+  %{pfx}_h16 = {ld16_d}
   %{pfx}_h32 = zext i16 %{pfx}_h16 to i32
   br label %{pfx}_rdm
 {pfx}_rdz:
@@ -1160,7 +1212,7 @@ def _emit_compressed_stage_kick_ir(
     kick_name: str, *, wire_codec: str, sharded_tx: bool,
 ) -> tuple[AirKernelSpec, str]:
     bpp = WIRE_CODEC_PAGE_SPEC[wire_codec][0]
-    fw_ir, za, zb = _emit_fwht64_ssa("%a0", "%a1", "%tid", "kfw", apply_sign=True)
+    fw_ir, za, zb = _emit_fwht64_ssa("%a0", "%a1", "%lane", "kfw", apply_sign=True)
     pk_ir = _emit_had_pack_block_ir(wire_codec, za, zb, "%tx_p16", "%tx_p32", "%b", "kpk")
     rad_ir = _emit_rad_sign_hoist(_RAD_SIGN_MASK)
     if not sharded_tx:
@@ -1210,7 +1262,9 @@ def _emit_compressed_stage_kick_ir(
     ir = f"""
 define void @{kick_name}({sig}) local_unnamed_addr #0 {{
 entry:
-  %lane2 = shl nuw i32 %tid, 1
+  %sg = lshr i32 %tid, 5
+  %lane = and i32 %tid, 31
+  %lane2 = shl nuw i32 %lane, 1
   %lane2_64 = zext i32 %lane2 to i64
 {rad_ir}
 {base_calc}  %tx_pg_off64 = shl nuw i64 %pg64, 9
@@ -1219,7 +1273,7 @@ entry:
   %tx_p32 = bitcast i64 addrspace(1)* %tx_p64 to i32 addrspace(1)*
   br label %bh
 bh:
-  %b = phi i32 [ 0, %entry ], [ %bn, %bl ]
+  %b = phi i32 [ %sg, %entry ], [ %bn, %bl ]
   %bok = icmp ult i32 %b, {bpp}
   br i1 %bok, label %bb, label %bx
 bb:
@@ -1258,13 +1312,13 @@ ld1_m:
 {fw_ir}
 {pk_ir}  br label %bl
 bl:
-  %bn = add nuw i32 %b, 1
+  %bn = add nuw i32 %b, 8
   br label %bh
 bx:
 {_emit_air_pub_epilogue_ir('%group', pfx='akpub')}  ret void
 }}
 """
-    return AirKernelSpec(kick_name, "air_dyn", 32, k_args), ir
+    return AirKernelSpec(kick_name, "air_dyn", 256, k_args), ir
 
 
 def _emit_stage_kick_ir(kick_name: str, *, sharded_tx: bool) -> tuple[AirKernelSpec, str]:
@@ -1451,7 +1505,7 @@ def compile_mesh0_aot_collective_metallib(
 
         if await_mode == "reduce":
             if local_cached:
-                lfw_ir, l0_v, l1_v = _emit_fwht64_ssa("%la0", "%la1", "%tid", "lfw", apply_sign=True)
+                lfw_ir, l0_v, l1_v = _emit_fwht64_ssa("%la0", "%la1", "%lane", "lfw", apply_sign=True)
                 loc_init_ir = f"""  %loc_bf = bitcast i64 addrspace(1)* %LOCAL_IN to bfloat addrspace(1)*
   br i1 %ok0, label %lld0_t, label %lld0_f
 lld0_t:
@@ -1476,10 +1530,10 @@ lld1_m:
 {lfw_ir}
 """
             else:
-                lu_ir, l0_v, l1_v = _emit_had_unpack_block_ir(wc, "%loc_p16", "%loc_p32", "%b", "lu")
+                lu_ir, l0_v, l1_v = _emit_had_unpack_block_ir(wc, "%loc_p16", "%loc_p32", "%b", "lu", coherent=False)
                 loc_init_ir = lu_ir
             if not multi_peer:
-                ru_ir, r0_v, r1_v = _emit_had_unpack_block_ir(wc, "%rx0_p16", "%rx0_p32", "%b", "ru0")
+                ru_ir, r0_v, r1_v = _emit_had_unpack_block_ir(wc, "%rx0_p16", "%rx0_p32", "%b", "ru0", coherent=True)
                 peer_fold_ir = f"""{ru_ir}  %sum0 = fadd fast float {l0_v}, {r0_v}
   %sum1 = fadd fast float {l1_v}, {r1_v}
 """
@@ -1488,7 +1542,7 @@ lld1_m:
   %rx0_p32 = bitcast i64 addrspace(1)* %rx0_p64 to i32 addrspace(1)*
 """
             else:
-                ru_ir, r0_v, r1_v = _emit_had_unpack_block_ir(wc, "%rxp_p16", "%rxp_p32", "%b", "rup")
+                ru_ir, r0_v, r1_v = _emit_had_unpack_block_ir(wc, "%rxp_p16", "%rxp_p32", "%b", "rup", coherent=True)
                 peer_fold_ir = f"""  br label %pf_h
 pf_h:
   %fp = phi i32 [ 0, %loc_dn ], [ %fp_n, %pf_l ]
@@ -1519,7 +1573,7 @@ pf_x:
   %out_p32 = bitcast i64 addrspace(1)* %out_p64 to i32 addrspace(1)*
 """
             else:
-                ifw_ir, iz0, iz1 = _emit_fwht64_ssa("%sum0", "%sum1", "%tid", "ifw", apply_sign=False)
+                ifw_ir, iz0, iz1 = _emit_fwht64_ssa("%sum0", "%sum1", "%lane", "ifw", apply_sign=False)
                 out_write_ir = f"""{ifw_ir}
   %ov0 = fmul fast float {iz0}, %rs0
   %ov1 = fmul fast float {iz1}, %rs1
@@ -1542,7 +1596,9 @@ st1_e:
             ir_fold = f"""
 define void @{fold_name}({", ".join(f_params_c)}) local_unnamed_addr #0 {{
 entry:
-  %lane2 = shl nuw i32 %tid, 1
+  %sg = lshr i32 %tid, 5
+  %lane = and i32 %tid, 31
+  %lane2 = shl nuw i32 %lane, 1
   %lane2_64 = zext i32 %lane2 to i64
 {rad_ir}
   %c0p = getelementptr inbounds i32, i32 addrspace(1)* %CFG, i64 0
@@ -1610,7 +1666,7 @@ aw_sync:
   %loc_p32 = bitcast i64 addrspace(1)* %loc_p64 to i32 addrspace(1)*
 {rx_ptr_setup}{out_ptr_setup}  br label %bh
 bh:
-  %b = phi i32 [ 0, %aw_sync ], [ %bn, %bl ]
+  %b = phi i32 [ %sg, %aw_sync ], [ %bn, %bl ]
   %bok = icmp ult i32 %b, {bpp}
   br i1 %bok, label %bb, label %bx
 bb:
@@ -1628,15 +1684,15 @@ do_b:
 loc_dn:
 {peer_fold_ir}{out_write_ir}  br label %bl
 bl:
-  %bn = add nuw i32 %b, 1
+  %bn = add nuw i32 %b, 8
   br label %bh
 bx:
 {chain_ir}  ret void
 }}
 """
         elif await_mode == "copy_rx":
-            ru_ir, r0_v, r1_v = _emit_had_unpack_block_ir(wc, "%rx0_p16", "%rx0_p32", "%b", "ru0")
-            ifw_ir, iz0, iz1 = _emit_fwht64_ssa(r0_v, r1_v, "%tid", "ifw", apply_sign=False)
+            ru_ir, r0_v, r1_v = _emit_had_unpack_block_ir(wc, "%rx0_p16", "%rx0_p32", "%b", "ru0", coherent=True)
+            ifw_ir, iz0, iz1 = _emit_fwht64_ssa(r0_v, r1_v, "%lane", "ifw", apply_sign=False)
             if multi_peer:
                 copy_rx_ptr_setup = """  %pg_boff = shl nuw i64 %pg64, 12
   %pbase = load i64, i64 addrspace(1)* %RX_PEER_VA, align 8
@@ -1653,7 +1709,9 @@ bx:
             ir_fold = f"""
 define void @{fold_name}({", ".join(f_params_c)}) local_unnamed_addr #0 {{
 entry:
-  %lane2 = shl nuw i32 %tid, 1
+  %sg = lshr i32 %tid, 5
+  %lane = and i32 %tid, 31
+  %lane2 = shl nuw i32 %lane, 1
   %lane2_64 = zext i32 %lane2 to i64
 {rad_ir}
   %c0p = getelementptr inbounds i32, i32 addrspace(1)* %CFG, i64 0
@@ -1699,7 +1757,7 @@ aw_sync:
   %tot_el64 = zext i32 %tot_el to i64
 {copy_rx_ptr_setup}  br label %bh
 bh:
-  %b = phi i32 [ 0, %aw_sync ], [ %bn, %bl ]
+  %b = phi i32 [ %sg, %aw_sync ], [ %bn, %bl ]
   %bok = icmp ult i32 %b, {bpp}
   br i1 %bok, label %bb, label %bx
 bb:
@@ -1732,7 +1790,7 @@ st1_t:
 st1_e:
   br label %bl
 bl:
-  %bn = add nuw i32 %b, 1
+  %bn = add nuw i32 %b, 8
   br label %bh
 bx:
 {chain_ir}  ret void
@@ -1742,7 +1800,7 @@ bx:
             # copy_local / gather compressed fallback -> exact bf16 path below (non-lossy local copy)
             wc = "bf16"
         if wc in ("had8", "had6_pk"):
-            sp_fold = AirKernelSpec(fold_name, "air_dyn", 32, tuple(f_args_c))
+            sp_fold = AirKernelSpec(fold_name, "air_dyn", 256, tuple(f_args_c))
             mb = AirModuleBuilder(resolved, module_name=f"mesh0_aot_{tag}")
             mb._register(sp_kick, ir_kick)
             mb._register(sp_fold, ir_fold)
