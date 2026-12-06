@@ -1062,7 +1062,8 @@ def _evaluate_candidate_plan(
     t_dep_us = 0.0
     if is_attn:
         m = dict(prog.metadata); dk, dv = int(m.get("D_k", 128)), int(m.get("D_v", 128))
-        cm = 0.5 if (m.get("causal", False) and prog.m == prog.k) else 1.0
+        is_causal = bool(m.get("causal", False) and prog.m == prog.k)
+        cm = 0.5 * (1.0 + float(bk) / max(1.0, float(prog.k)) + (0.35 * (float(bk) / max(1.0, float(bm))) if bk > bm else 0.0)) if is_causal else 1.0
         ame = 0.86 if lowering_isa is LoweringISA.SM120_AOT_FA4 else (0.72 if lowering_isa is LoweringISA.APPLE_AIR_NAX_ATTN else (0.78 if not is_apple else 0.30))
         if lowering_isa is LoweringISA.SM120_AOT_FA4 and total_tgs < node.total_cus and prog.k >= 512:
             wave_eff, occ_eff = min(1.0, max(wave_eff, 0.94)), min(1.0, max(occ_eff, 0.92))
@@ -1075,7 +1076,13 @@ def _evaluate_candidate_plan(
         if codec_profile and c_dec_ops > 0.0:
             t_comp = max(t_comp, prog.batch * prog.k * (dk + dv) * c_dec_ops / (alu_tf * 1e6))
         qb, kb, vb = _domain_avg_bpe(prog.inputs[0].domain), (c_bpe if codec_profile else _domain_avg_bpe(prog.inputs[1].domain)), (c_bpe if codec_profile else _domain_avg_bpe(prog.inputs[2].domain))
-        ai, tot_b = (2.0 * bm * bk * (dk + dv)) / max(1.0, bm * dk * qb + bk * dk * kb + bk * dv * vb), prog.batch * (prog.m * dk * qb + prog.k * dk * kb + prog.k * dv * vb + prog.m * dv * 2.0)
+        kv_bytes = float(prog.k) * (dk * kb + dv * vb)
+        n_q_tiles = max(1, math.ceil(prog.m / bm))
+        kv_l2_miss = 1.0 - min(0.92, float(max(1, node.total_l2_bytes)) / max(1.0, float(prog.batch) * kv_bytes))
+        kv_reuse = 1.0 + max(0, n_q_tiles - 1) * kv_l2_miss
+        n_kv_steps = max(1, math.ceil(prog.k / max(1, sp * bk)))
+        t_dep_us = float(n_kv_steps) * (1.0 / max(0.5, float(getattr(cu, "clock_ghz", 1.5)))) * 0.08 * (1.0 + (64.0 / max(16.0, float(bm * bk / 32.0))))
+        ai, tot_b = (2.0 * bm * bk * (dk + dv)) / max(1.0, bm * dk * qb + bk * dk * kb + bk * dv * vb), prog.batch * (prog.m * dk * qb + kv_bytes * kv_reuse + prog.m * dv * 2.0)
     elif is_c2:
         L_ext, D_ext = max(1, int(prog.fold.domain_extent)), max(1, int(prog.n))
         ab, bb = (_domain_avg_bpe(prog.inputs[0].domain) if prog.inputs else 4.0), (_domain_avg_bpe(prog.inputs[1].domain) if len(prog.inputs) > 1 else 2.0)
@@ -1221,10 +1228,17 @@ def pass_select_pareto_tile_plans(prog: TileMonoidProgram, node: NodeArch, *, ma
                 if msd is not None and msd[1] >= 256 and (msd[1] % 64) == 0:
                     add(32, 32, 64, 2, 4, False, 4, "mma", LoweringISA.APPLE_AIR_NAX_MIXED_STRATUM)
             if prog.weight_codec is not None:
-                for bm, bn, bk, nsg in nax_sh:
-                    for sp in (1, 2, 4, 8):
-                        if sp == 1 or prog.k >= sp * 64:
-                            add(bm, bn, bk, 2, nsg, False, sp, "mma", LoweringISA.APPLE_AIR_NAX_CODEC)
+                codec_sh = (
+                    ((16, 16, 64, 4), (16, 32, 64, 4), (16, 64, 64, 4))
+                    if prog.m <= 16
+                    else ((32, 32, 64, 4), (32, 64, 64, 4), (64, 32, 64, 4), (64, 64, 64, 4))
+                )
+                for bm, bn, bk, nsg in codec_sh:
+                    add(bm, bn, bk, 2, nsg, False, 1, "mma", LoweringISA.APPLE_AIR_NAX_CODEC)
+                    if prog.m <= 16 and prog.n <= 512:
+                        for sp in (2, 4):
+                            if prog.k >= sp * 64:
+                                add(bm, bn, bk, 2, nsg, False, sp, "mma", LoweringISA.APPLE_AIR_NAX_CODEC)
             for bm, bn, bk, nsg in ((32, 32, 32, 1), (64, 64, 32, 4)):
                 for sp in (1, 2, 4, 8):
                     if sp == 1 or prog.k >= sp * 64:
@@ -1234,8 +1248,22 @@ def pass_select_pareto_tile_plans(prog: TileMonoidProgram, node: NodeArch, *, ma
                     if otf > 0.0:
                         add(obm, obn, 64, 1, 1, False, 1, "mma", o_isa)
         else:
-            for bm, bn, bk, st, nsg in ((64, 64, 32, 2, 4), (64, 64, 64, 2, 4), (64, 64, 64, 3, 4), (64, 128, 64, 2, 4), (64, 128, 64, 3, 4), (128, 64, 64, 3, 4), (128, 128, 64, 2, 8), (128, 128, 64, 3, 8)):
-                if (prog.weight_codec is None and not is_fp8) or bk == 64:
+            is_pure_nvfp4_wc = (
+                prog.weight_codec is not None
+                and type(prog.weight_codec).__name__ == "CodecAtom"
+                and getattr(getattr(prog.weight_codec, "kind", None), "value", "") == "fp4_e2m1"
+            )
+            sm120_sh = (
+                (64, 64, 32, 2, 4), (64, 64, 64, 2, 4), (64, 64, 64, 3, 4),
+                (64, 128, 64, 2, 4), (64, 128, 64, 3, 4), (128, 64, 64, 3, 4),
+                (128, 128, 64, 2, 8), (128, 128, 64, 3, 8),
+                *(
+                    ((64, 64, 128, 2, 4), (64, 128, 128, 2, 4), (128, 64, 128, 2, 4), (128, 128, 128, 2, 8))
+                    if is_pure_nvfp4_wc else ()
+                ),
+            )
+            for bm, bn, bk, st, nsg in sm120_sh:
+                if (prog.weight_codec is None and not is_fp8) or bk == 64 or (is_pure_nvfp4_wc and bk == 128):
                     for sp in (1, 2, 4, 8):
                         if sp == 1 or (prog.k >= sp * bk and (prog.k % (sp * bk)) == 0):
                             add(bm, bn, bk, st, nsg, False, sp, "mma", LoweringISA.SM120_TC_JIT_SPLITK if sp > 1 else LoweringISA.SM120_TC_JIT_UNSPLIT)
@@ -1397,10 +1425,3 @@ class AppleAirTileBackend:
         r, c = lane_id // 8, lane_id % 8; return ((r, c), (r + 4, c))
     def derive_row_reduce_xor_masks(self, spec: MmaUnitSpec) -> tuple[int, ...]: return derive_row_reduce_xor_masks_from_morphism(self.node.primary_cu.warp_size, lambda l: self.mma_morphism(spec, l))
     def lower_plan_descriptor(self, prog: TileMonoidProgram) -> dict[str, Any]: return _lower_plan_desc(self, prog, "metal_air", "nsg", False)
-
-
-def eval_tile_monoid_program(prog: TileMonoidProgram, inputs: dict[str, Any]) -> Any:
-    """Reference semantic evaluator delegating to the canonical IR oracle."""
-    from .ir_oracle import eval_tile_monoid_ir
-
-    return eval_tile_monoid_ir(prog, inputs)

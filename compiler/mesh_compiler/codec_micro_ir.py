@@ -11,7 +11,7 @@ All 10 ``CodecExpr`` constructors lower recursively into ONE pure-functional SSA
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import math
 import struct
@@ -526,7 +526,7 @@ def _air_e4m3(u: str, out: str, p: str) -> str:
         f"  %{p}_e0 = lshr i32 {u}, 3\n  %{p}_e = and i32 %{p}_e0, 15\n  %{p}_m = and i32 {u}, 7\n"
         f"  %{p}_ez = icmp eq i32 %{p}_e, 0\n  %{p}_en = add i32 %{p}_e, 120\n"
         f"  %{p}_ns = shl i32 %{p}_en, 23\n  %{p}_ms = shl i32 %{p}_m, 20\n  %{p}_nb = or i32 %{p}_ns, %{p}_ms\n"
-        f"  %{p}_mf = sitofp i32 %{p}_m to float\n  %{p}_sub = fmul float %{p}_mf, 0x3F60000000000000\n"
+        f"  %{p}_mf = sitofp i32 %{p}_m to float\n  %{p}_sub = fmul fast float %{p}_mf, 0x3F60000000000000\n"
         f"  %{p}_si = bitcast float %{p}_sub to i32\n  %{p}_mag = select i1 %{p}_ez, i32 %{p}_si, i32 %{p}_nb\n"
         f"  %{p}_all = or i32 %{p}_sgn, %{p}_mag\n  {out} = bitcast i32 %{p}_all to float"
     )
@@ -536,7 +536,7 @@ def _air_e2m1(u: str, out: str, p: str) -> str:
     return (
         f"  %{p}_mag = and i32 {u}, 7\n  %{p}_neg = and i32 {u}, 8\n  %{p}_in = icmp ne i32 %{p}_neg, 0\n"
         f"  %{p}_sh = shl i32 %{p}_mag, 2\n  %{p}_enc = lshr i32 {0xC8643210}, %{p}_sh\n  %{p}_h = and i32 %{p}_enc, 15\n"
-        f"  %{p}_hf = sitofp i32 %{p}_h to float\n  %{p}_v = fmul float %{p}_hf, 5.000000e-01\n"
+        f"  %{p}_hf = sitofp i32 %{p}_h to float\n  %{p}_v = fmul fast float %{p}_hf, 5.000000e-01\n"
         f"  %{p}_nv = fneg float %{p}_v\n  {out} = select i1 %{p}_in, float %{p}_nv, float %{p}_v"
     )
 
@@ -544,8 +544,9 @@ def _air_e2m1(u: str, out: str, p: str) -> str:
 class CodecAirVisitor:
     """Table-driven AIR64 LLVM SSA emitter supporting ``f32`` and ``i8`` codomains."""
 
-    def __init__(self, codomain: Literal["f32", "i8"] = "f32") -> None:
+    def __init__(self, codomain: Literal["f32", "i8"] = "f32", tg_lut_bufs: Mapping[str, str] | None = None) -> None:
         self.codomain = codomain
+        self.tg_lut_bufs: dict[str, str] = dict(tg_lut_bufs) if tg_lut_bufs else {}
 
     def emit(self, prog: CodecMicroProgram, prefix: str = "c") -> str:
         if self.codomain == "i8" and prog.direction != "decode":
@@ -575,7 +576,7 @@ class CodecAirVisitor:
             elif isinstance(op, ResidualSubOp):
                 la, lb = ssa[op.lhs]
                 ra, rb = ssa[op.rhs]
-                out.append(f"  %{q}_a = fsub float {la}, {ra}\n  %{q}_b = fsub float {lb}, {rb}")
+                out.append(f"  %{q}_a = fsub fast float {la}, {ra}\n  %{q}_b = fsub fast float {lb}, {rb}")
                 ssa[op.dst] = (f"%{q}_a", f"%{q}_b")
             elif isinstance(op, SliceStratumOp):
                 sa, sb = ssa[op.src]
@@ -590,7 +591,7 @@ class CodecAirVisitor:
             out.append(f"  %{p}_out_i8a = add i8 {ra}, 0\n  %{p}_out_i8b = add i8 {rb}, 0")
         elif prog.direction == "decode":
             ra, rb = ssa.get(prog.result_ssa, ("0.000000e+00", "0.000000e+00"))
-            out.append(f"  %{p}_out_a = fadd float {ra}, 0.000000e+00\n  %{p}_out_b = fadd float {rb}, 0.000000e+00")
+            out.append(f"  %{p}_out_a = fadd fast float {ra}, 0.000000e+00\n  %{p}_out_b = fadd fast float {rb}, 0.000000e+00")
         return "\n".join(out) + "\n"
 
     def _load(self, op: LoadBitsOp, p: str, q: str, out: list[str]) -> tuple[str, str]:
@@ -630,7 +631,7 @@ class CodecAirVisitor:
                 out.append(f"  {va} = trunc i32 {sa} to i8\n  {vb} = trunc i32 {sb} to i8")
             return (va, vb)
         if ak == "ZERO":
-            out.append(f"  {va} = fadd float 0.000000e+00, 0.000000e+00\n  {vb} = fadd float 0.000000e+00, 0.000000e+00")
+            out.append(f"  {va} = fadd fast float 0.000000e+00, 0.000000e+00\n  {vb} = fadd fast float 0.000000e+00, 0.000000e+00")
         elif ak == "NVFP4":
             out.append(_air_e2m1(sa, va, f"{q}_a") + "\n" + _air_e2m1(sb, vb, f"{q}_b"))
         elif ak == "MXFP8":
@@ -646,11 +647,14 @@ class CodecAirVisitor:
         elif ak == "FP32":
             out.append(f"  {va} = bitcast i32 {sa} to float\n  {vb} = bitcast i32 {sb} to float")
         elif ak in ("LUT16", "LUT_I8") and op.lut_buf:
+            tg_ptr = self.tg_lut_bufs.get(op.lut_buf)
+            as_str = "addrspace(3)" if tg_ptr else "addrspace(1)"
+            ptr_sym = tg_ptr if tg_ptr else f"%{op.lut_buf}"
             for i, s, v in ((0, sa, va), (1, sb, vb)):
                 if ak == "LUT_I8":
-                    out.append(f"  %{q}_i{i} = zext i32 {s} to i64\n  %{q}_lp{i} = getelementptr inbounds i8, i8 addrspace(1)* %{op.lut_buf}, i64 %{q}_i{i}\n  %{q}_lv{i} = load i8, i8 addrspace(1)* %{q}_lp{i}, align 1\n  {v} = sitofp i8 %{q}_lv{i} to float")
+                    out.append(f"  %{q}_i{i} = zext i32 {s} to i64\n  %{q}_lp{i} = getelementptr inbounds i8, i8 {as_str}* {ptr_sym}, i64 %{q}_i{i}\n  %{q}_lv{i} = load i8, i8 {as_str}* %{q}_lp{i}, align 1\n  {v} = sitofp i8 %{q}_lv{i} to float")
                 else:
-                    out.append(f"  %{q}_i{i} = zext i32 {s} to i64\n  %{q}_lp{i} = getelementptr inbounds float, float addrspace(1)* %{op.lut_buf}, i64 %{q}_i{i}\n  {v} = load float, float addrspace(1)* %{q}_lp{i}, align 4")
+                    out.append(f"  %{q}_i{i} = zext i32 {s} to i64\n  %{q}_lp{i} = getelementptr inbounds float, float {as_str}* {ptr_sym}, i64 %{q}_i{i}\n  {v} = load float, float {as_str}* %{q}_lp{i}, align 4")
         else:
             out.append(f"  {va} = sitofp i32 {sa} to float\n  {vb} = sitofp i32 {sb} to float")
         return (va, vb)
@@ -676,19 +680,19 @@ class CodecAirVisitor:
         if op.row_scale_buf and op.global_scale_mode != "none":
             out.append(f"  %{q}_gs = load float, float addrspace(1)* %{op.row_scale_buf}, align 4")
             if sc != "1.000000e+00":
-                out.append(f"  %{q}_tot = fmul float {sc}, %{q}_gs")
+                out.append(f"  %{q}_tot = fmul fast float {sc}, %{q}_gs")
                 sc = f"%{q}_tot"
             else:
                 sc = f"%{q}_gs"
         if sc == "1.000000e+00":
             return src
-        out.append(f"  %{q}_a = fmul float {src[0]}, {sc}\n  %{q}_b = fmul float {src[1]}, {sc}")
+        out.append(f"  %{q}_a = fmul fast float {src[0]}, {sc}\n  %{q}_b = fmul fast float {src[1]}, {sc}")
         return (f"%{q}_a", f"%{q}_b")
 
     def _diag(self, op: DiagonalGaugeOp, src: tuple[str, str], p: str, q: str, out: list[str]) -> tuple[str, str]:
         if self.codomain == "i8" or op.folded_into_norm:
             return src
-        op_s = "fdiv" if op.inverse else "fmul"
+        op_s = "fdiv fast" if op.inverse else "fmul fast"
         for i, s, v, ls in ((0, src[0], f"%{q}_a", f"%{p}_lane2_64"), (1, src[1], f"%{q}_b", f"%{p}_lane2_1_64")):
             out.append(f"  %{q}_dp{i} = getelementptr inbounds float, float addrspace(1)* %{op.diag_buf}, i64 {ls}\n  %{q}_dv{i} = load float, float addrspace(1)* %{q}_dp{i}, align 4\n  {v} = {op_s} float {s}, %{q}_dv{i}")
         return (f"%{q}_a", f"%{q}_b")
@@ -703,12 +707,12 @@ class CodecAirVisitor:
             return (f"%{sp}_oa", f"%{sp}_ob")
         if op.apply_pre_sign and op.rad_sign_mask:
             a, b = _rad(a, b, f"{q}_pre")
-        out.append(f"  %{q}_s0a = fadd float {a}, {b}\n  %{q}_s0b = fsub float {a}, {b}")
+        out.append(f"  %{q}_s0a = fadd fast float {a}, {b}\n  %{q}_s0b = fsub fast float {a}, {b}")
         ca, cb = f"%{q}_s0a", f"%{q}_s0b"
         for i, mask in enumerate((1, 2, 4, 8, 16), start=1):
-            out.append(f"  %{q}_pa{i} = call float @air.simd_shuffle_xor.f32(float {ca}, i16 {mask})\n  %{q}_pb{i} = call float @air.simd_shuffle_xor.f32(float {cb}, i16 {mask})\n  %{q}_bt{i} = and i32 %lane, {mask}\n  %{q}_hi{i} = icmp ne i32 %{q}_bt{i}, 0\n  %{q}_da{i} = fsub float %{q}_pa{i}, {ca}\n  %{q}_sa{i} = fadd float {ca}, %{q}_pa{i}\n  %{q}_db{i} = fsub float %{q}_pb{i}, {cb}\n  %{q}_sb{i} = fadd float {cb}, %{q}_pb{i}\n  %{q}_na{i} = select i1 %{q}_hi{i}, float %{q}_da{i}, float %{q}_sa{i}\n  %{q}_nb{i} = select i1 %{q}_hi{i}, float %{q}_db{i}, float %{q}_sb{i}")
+            out.append(f"  %{q}_pa{i} = call float @air.simd_shuffle_xor.f32(float {ca}, i16 {mask})\n  %{q}_pb{i} = call float @air.simd_shuffle_xor.f32(float {cb}, i16 {mask})\n  %{q}_bt{i} = and i32 %lane, {mask}\n  %{q}_hi{i} = icmp ne i32 %{q}_bt{i}, 0\n  %{q}_da{i} = fsub fast float %{q}_pa{i}, {ca}\n  %{q}_sa{i} = fadd fast float {ca}, %{q}_pa{i}\n  %{q}_db{i} = fsub fast float %{q}_pb{i}, {cb}\n  %{q}_sb{i} = fadd fast float {cb}, %{q}_pb{i}\n  %{q}_na{i} = select i1 %{q}_hi{i}, float %{q}_da{i}, float %{q}_sa{i}\n  %{q}_nb{i} = select i1 %{q}_hi{i}, float %{q}_db{i}, float %{q}_sb{i}")
             ca, cb = f"%{q}_na{i}", f"%{q}_nb{i}"
-        out.append(f"  %{q}_oa = fmul float {ca}, 1.250000e-01\n  %{q}_ob = fmul float {cb}, 1.250000e-01")
+        out.append(f"  %{q}_oa = fmul fast float {ca}, 1.250000e-01\n  %{q}_ob = fmul fast float {cb}, 1.250000e-01")
         return _rad(f"%{q}_oa", f"%{q}_ob", f"{q}_post") if (op.apply_post_sign and op.rad_sign_mask) else (f"%{q}_oa", f"%{q}_ob")
 
     def _combine(self, op: CombineStrataOp, srcs: list[tuple[str, str]], p: str, q: str, out: list[str]) -> tuple[str, str]:
@@ -762,13 +766,13 @@ class CodecAirVisitor:
                         f"  %{q}_mb{si} = icmp eq i32 %{q}_iu{si}, %{p}_lane2_1\n"
                         f"  %{q}_da{si} = select i1 %{q}_ma{si}, float %{q}_vf{si}, float 0.000000e+00\n"
                         f"  %{q}_db{si} = select i1 %{q}_mb{si}, float %{q}_vf{si}, float 0.000000e+00\n"
-                        f"  %{q}_na{si} = fadd float {ca}, %{q}_da{si}\n"
-                        f"  %{q}_nb{si} = fadd float {cb}, %{q}_db{si}"
+                        f"  %{q}_na{si} = fadd fast float {ca}, %{q}_da{si}\n"
+                        f"  %{q}_nb{si} = fadd fast float {cb}, %{q}_db{si}"
                     )
                 ca, cb = f"%{q}_na{si}", f"%{q}_nb{si}"
             return (ca, cb)
         ca, cb = srcs[0]
-        add_op = "add i8" if self.codomain == "i8" else "fadd float"
+        add_op = "add i8" if self.codomain == "i8" else "fadd fast float"
         for i, (xa, xb) in enumerate(srcs[1:], start=1):
             out.append(f"  %{q}_s{i}a = {add_op} {ca}, {xa}\n  %{q}_s{i}b = {add_op} {cb}, {xb}")
             ca, cb = f"%{q}_s{i}a", f"%{q}_s{i}b"
@@ -1009,8 +1013,10 @@ def emit_codec_ptx(prog: CodecMicroProgram, fn_name: str, *, emit_header: bool =
 # 5. Public Wrappers + Pure-Python Reference Interpreter + Epilogue Spec
 # ---------------------------------------------------------------------------
 
-def emit_codec_air_ssa(prog: CodecMicroProgram, prefix: str = "c") -> str:
-    return CodecAirVisitor("f32").emit(prog, prefix)
+def emit_codec_air_ssa(
+    prog: CodecMicroProgram, prefix: str = "c", *, tg_lut_bufs: Mapping[str, str] | None = None
+) -> str:
+    return CodecAirVisitor("f32", tg_lut_bufs=tg_lut_bufs).emit(prog, prefix)
 
 
 def emit_codec_air_ssa_i8(prog: CodecMicroProgram, prefix: str = "ci8") -> str:

@@ -1078,6 +1078,25 @@ def _build_nax_attn(op: SolvedTileOp, art: LoweredDispatchArtifact, prog: TileMo
 
 def _build_tile_air(op: SolvedTileOp, art: LoweredDispatchArtifact, prog: TileMonoidProgram, pipes: dict[str, MetalPipeline], ctx: _DispatchContext) -> list[_MetalKernelDispatch]:
     b, m, n = max(1, int(prog.batch)), max(1, int(prog.m)), max(1, int(prog.n))
+    if art.isa is LoweringISA.APPLE_AIR_NAX_CODEC and not art.air_reports:
+        dyn_args = dict(art.metadata).get("dyn_args")
+        if dyn_args:
+            bm, bn = int(art.plan.bm), int(art.plan.bn)
+            pub_ov_nc: dict[str, _BufBinding] | None = None
+            if any(anm == "pub_ring" for _, _, anm in dyn_args):
+                out_b = ctx.edge_binding(op.out_edges[0])
+                pub_ov_nc = {"pub_ring": out_b, "pub_done": out_b, "pub_cfg": out_b}
+            return [
+                _MetalKernelDispatch(
+                    op.op_id,
+                    art.isa,
+                    pipes[art.kernel_names[0]],
+                    (_ceil_div(m, bm), _ceil_div(n, bn), b),
+                    _contract_tg(art, 0),
+                    ctx.bind_from_arg_schema(op, dyn_args, named_overrides=pub_ov_nc),
+                    arg_schema=tuple(dyn_args),
+                )
+            ]
     if art.isa is LoweringISA.APPLE_AIR_C2_CHUNKED:
         splits = int(art.plan.split_factor)
         ca, cb = ctx.scratch_binding(op, "c2_chunk_a", b * splits * n * 4), ctx.scratch_binding(op, "c2_chunk_b", b * splits * n * 4)
@@ -1107,6 +1126,8 @@ def _build_tile_air(op: SolvedTileOp, art: LoweredDispatchArtifact, prog: TileMo
         grid = (_ceil_div(n, tn), _ceil_div(m, tm), b) if rep.monoid_kind == "sum" else (_ceil_div(m, tm), b, 1)
     elif prog.kind == "rms_norm":
         grid = (b * m, 1, 1)
+    elif prog.kind == "repr_convert" and wg == 128:
+        grid = (_ceil_div(_ceil_div(n, 64), 4), b * m, 1)
     elif prog.kind in ("pointwise", "vector", "rope", "repr_convert", "recurrent_carry"):
         grid = (_ceil_div(n, 64), b * m, 1)
     elif rep.monoid_kind in ("affine_scan", "matrix_scan"):
@@ -1648,7 +1669,7 @@ class CompiledMetalSolvedGraph:
         if fused_prod_id is not None and fused_prod_id in op_dispatch_pos:
             p_idx, p_op = op_dispatch_pos[fused_prod_id]
             p_disp = dispatches[p_idx]
-            if p_disp.isa in (LoweringISA.APPLE_AIR_NAX_FULLK, LoweringISA.APPLE_AIR_NAX_KS4):
+            if p_disp.isa in (LoweringISA.APPLE_AIR_NAX_FULLK, LoweringISA.APPLE_AIR_NAX_KS4) or (p_disp.isa is LoweringISA.APPLE_AIR_NAX_CODEC and p_disp.threadgroup[0] == 128):
                 row_grid, col_grid = int(p_disp.grid[0]), int(p_disp.grid[1])
             else:
                 row_grid, col_grid = int(p_disp.grid[1]), int(p_disp.grid[0])

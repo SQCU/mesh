@@ -242,8 +242,32 @@ def _emit_apple_tile_air(isa: LoweringISA, prog: TileMonoidProgram, plan: Pareto
     from .tile_air_lowering import compile_chunked_c2_affine_scan_air_metallib, compile_split_reduction_air_metallib, compile_tile_monoid_air_metallib
 
     if isa is LoweringISA.APPLE_AIR_NAX_CODEC:
-        _check_in(plan.bm, (32, 64), "bm", isa); _check_in(plan.bn, (32, 64), "bn", isa); _check_range(plan.num_subgroups, 1, 4, "num_subgroups", isa)
+        from .air_emitter import AirModuleBuilder, compile_air_metallib
+        from .codec_algebra import resolve_k_axis_block_split_strata
+        from .codec_micro_ir import lower_codec_expr
+
+        _check_in(plan.bm, (16, 32, 64), "bm", isa); _check_in(plan.bn, (16, 32, 64), "bn", isa); _check_range(plan.num_subgroups, 1, 4, "num_subgroups", isa)
         splits = _check_ge(plan.split_factor, 1, "split_factor", isa)
+        meta = dict(prog.metadata)
+        skip_fwht = bool(meta.get("skip_fwht", False))
+        trans_a, trans_b = bool(meta.get("trans_a", False)), bool(meta.get("trans_b", True))
+        if splits == 1 and prog.weight_codec is not None and prog.batch == 1 and (int(prog.k) % 64) == 0 and (int(plan.bn) % int(plan.num_subgroups)) == 0 and not trans_a and trans_b:
+            cap = _require_air_cap()
+            pub_mode = bool(meta.get("direct_ring_publish", False))
+            ep_spec = _extract_nax_epilogue(prog)
+            k_strata = resolve_k_axis_block_split_strata(prog.weight_codec, int(prog.k))
+            nax_strata = (
+                tuple((k0, kl, lower_codec_expr(sc, direction="decode", skip_fwht=skip_fwht), f"w_s{si}_") for si, (k0, kl, sc) in enumerate(k_strata))
+                if k_strata is not None else None
+            )
+            w_micro = None if nax_strata is not None else lower_codec_expr(prog.weight_codec, direction="decode", skip_fwht=skip_fwht)
+            mb = AirModuleBuilder(cap, module_name="mesh_solver_nax_codec")
+            esfx = (f"_{ep_spec.act}" if (ep_spec and ep_spec.act) else "") + ("_cap" if (ep_spec and ep_spec.softcap != 0.0) else "") + ("_sc" if (ep_spec and ep_spec.scale != 1.0) else "")
+            kname = f"air_nax_codec_{prog.name}_{int(plan.bm)}x{int(plan.bn)}_sg{int(plan.num_subgroups)}{esfx}{'_pub' if pub_mode else ''}"
+            spec = mb.emit_nax_codec_gemm(kname, K=int(prog.k), N=int(prog.n), BM=int(plan.bm), BN=int(plan.bn), weight_micro=w_micro, nsg=int(plan.num_subgroups), M_exact=int(prog.m), pub_mode=pub_mode, epilogue_spec=ep_spec, strata=nax_strata)
+            art = _air_artifact(isa, prog, plan, node, compile_air_metallib(mb.build_ir(), cap, validate=True), specs=(spec,))
+            extra_md: tuple[tuple[str, Any], ...] = (("dyn_args", tuple(spec.dyn_args)),) + ((("direct_ring_publish", True),) if pub_mode else ())
+            return replace(art, metadata=art.metadata + extra_md)
         if splits > 1:
             sp = pass_split_reduction_axis(prog, splits=splits)
             mlib, reps = compile_tile_monoid_air_metallib((sp.stage1_partial_prog, sp.stage2_combine_prog), weight_codec=(prog.weight_codec, None), kv_codec=(prog.kv_codec, None), use_matrix_units=(True, False)) if (prog.weight_codec is not None or prog.kv_codec is not None) else compile_split_reduction_air_metallib(sp)
@@ -288,6 +312,7 @@ def _emit_sm120_aot_fa4(prog: TileMonoidProgram, plan: ParetoTilePlan, node: Nod
 
 def _emit_sm120_cuda(isa: LoweringISA, prog: TileMonoidProgram, plan: ParetoTilePlan, node: NodeArch) -> LoweredDispatchArtifact:
     act_cd = _ACT_CODOMAIN_STR.get(prog.inputs[0].primary_atom, "bf16") if prog.inputs else "bf16"
+    skip_fwht = bool(dict(prog.metadata).get("skip_fwht", False))
     srcs: Sequence[Any]
     if isa is LoweringISA.SM120_TC_JIT_UNSPLIT:
         from .sm120_tc_jit import lower_tc_fp8_gemm_to_sm120_cuda, lower_tc_gemm_to_sm120_cuda
@@ -296,22 +321,24 @@ def _emit_sm120_cuda(isa: LoweringISA, prog: TileMonoidProgram, plan: ParetoTile
         _check_in(plan.split_factor, (1,), "split_factor", isa)
         is_fp8 = prog.weight_codec is None and any(isinstance(n, ContractNode) for n in prog.fold.body) and len(prog.inputs) >= 2 and prog.inputs[0].primary_atom is TensorAtom.FP8_E4M3 and prog.inputs[1].primary_atom is TensorAtom.FP8_E4M3
         is_nvfp4 = prog.weight_codec is None and len(prog.inputs) >= 2 and prog.inputs[0].primary_atom is TensorAtom.NVFP4_E2M1 and prog.inputs[1].primary_atom is TensorAtom.NVFP4_E2M1
-        bk = _check_in(plan.bk, (64,) if (prog.weight_codec is not None or is_fp8 or is_nvfp4) else (32, 64), "bk", isa)
-        srcs = (lower_tc_fp8_gemm_to_sm120_cuda(prog, bm=bm, bn=bn, bk=bk, stages=stages) if is_fp8 else lower_tc_gemm_to_sm120_cuda(prog, bm=bm, bn=bn, bk=bk, stages=stages, weight_codec=prog.weight_codec, act_codomain=act_cd),)
+        bk = _check_in(plan.bk, (64, 128) if (prog.weight_codec is not None or is_nvfp4) else ((64,) if is_fp8 else (32, 64)), "bk", isa)
+        srcs = (lower_tc_fp8_gemm_to_sm120_cuda(prog, bm=bm, bn=bn, bk=bk, stages=stages) if is_fp8 else lower_tc_gemm_to_sm120_cuda(prog, bm=bm, bn=bn, bk=bk, stages=stages, weight_codec=prog.weight_codec, act_codomain=act_cd, skip_fwht=skip_fwht),)
     elif isa is LoweringISA.SM120_TC_JIT_SPLITK:
         from .sm120_tc_jit import lower_tc_splitk_gemm_to_sm120_cuda
 
-        bm, bn, bk = _check_in(plan.bm, (64, 128), "bm", isa), _check_in(plan.bn, (64, 128), "bn", isa), _check_in(plan.bk, (64,) if prog.weight_codec is not None else (32, 64), "bk", isa)
-        srcs = lower_tc_splitk_gemm_to_sm120_cuda(prog, split_k=_check_ge(plan.split_factor, 2, "split_factor", isa), bm=bm, bn=bn, bk=bk, stages=_check_range(plan.stages, 2, 3, "stages", isa), weight_codec=prog.weight_codec, act_codomain=act_cd)
+        bm, bn, bk = _check_in(plan.bm, (64, 128), "bm", isa), _check_in(plan.bn, (64, 128), "bn", isa), _check_in(plan.bk, (64, 128) if prog.weight_codec is not None else (32, 64), "bk", isa)
+        srcs = lower_tc_splitk_gemm_to_sm120_cuda(prog, split_k=_check_ge(plan.split_factor, 2, "split_factor", isa), bm=bm, bn=bn, bk=bk, stages=_check_range(plan.stages, 2, 3, "stages", isa), weight_codec=prog.weight_codec, act_codomain=act_cd, skip_fwht=skip_fwht)
     elif isa is LoweringISA.SM120_TC_FA:
         from .sm120_tc_jit import lower_tc_fa_to_sm120_cuda
 
         _check_in(plan.split_factor, (1,), "split_factor", isa)
-        srcs = (lower_tc_fa_to_sm120_cuda(prog, bq=_check_in(plan.bm, (64,), "bm", isa), bkv=_check_in(plan.bk, (32, 64), "bk", isa)),)
+        save_lse = bool(dict(prog.metadata).get("save_lse", False))
+        srcs = (lower_tc_fa_to_sm120_cuda(prog, bq=_check_in(plan.bm, (64,), "bm", isa), bkv=_check_in(plan.bk, (32, 64), "bk", isa), save_lse=save_lse),)
     elif isa is LoweringISA.SM120_TC_SPLITKV_FA:
         from .sm120_tc_jit import lower_tc_splitkv_fa_to_sm120_cuda
 
-        srcs = lower_tc_splitkv_fa_to_sm120_cuda(prog, split_kv=_check_ge(plan.split_factor, 2, "split_factor", isa), bq=_check_in(plan.bm, (64,), "bm", isa), bkv=_check_in(plan.bk, (32, 64), "bk", isa))
+        save_lse = bool(dict(prog.metadata).get("save_lse", False))
+        srcs = lower_tc_splitkv_fa_to_sm120_cuda(prog, split_kv=_check_ge(plan.split_factor, 2, "split_factor", isa), bq=_check_in(plan.bm, (64,), "bm", isa), bkv=_check_in(plan.bk, (32, 64), "bk", isa), save_lse=save_lse)
     elif isa is LoweringISA.SM120_C2_CHUNKED:
         from .sm120_jit_codegen import lower_chunked_c2_affine_scan_to_sm120_cuda
 
@@ -320,7 +347,7 @@ def _emit_sm120_cuda(isa: LoweringISA, prog: TileMonoidProgram, plan: ParetoTile
         from .sm120_jit_codegen import lower_tile_monoid_to_sm120_cuda
 
         _check_ge(plan.split_factor, 1, "split_factor", isa)
-        srcs = (lower_tile_monoid_to_sm120_cuda(prog, weight_codec=prog.weight_codec, kv_codec=prog.kv_codec),)
+        srcs = (lower_tile_monoid_to_sm120_cuda(prog, weight_codec=prog.weight_codec, kv_codec=prog.kv_codec, skip_fwht=skip_fwht),)
     else:
         from .sm120_jit_codegen import lower_tile_monoid_to_sm120_cuda
         from .sm120_moe_sass import build_moe_nvfp4_grouped_cubin

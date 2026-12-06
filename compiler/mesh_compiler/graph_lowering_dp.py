@@ -28,7 +28,7 @@ from .bisim_rewrites import canonicalize_graph_via_egraph, fuse_epilogue_and_tra
 from .codec_algebra import (
     ATOM_FP4_E2M1, ATOM_FP8_E4M3, ATOM_FP32, ATOM_INT4, ATOM_INT8,
     ATOM_WIRE_BF16, ATOM_ZERO, AtomKind, BlockSplitSum, CodecAtom, CodecExpr,
-    DataDomain, DiagonalGauge, KVCacheCodec, OrthoWrap, RAD_FWHT64_BASIS,
+    DataDomain, DiagonalGauge, KVCacheCodec, OrthoKind, OrthoWrap, RAD_FWHT64_BASIS,
     RecurrentCarryCodec, ResidualCode, SparseOutlierSplit, StreamLutCode,
     SubspaceSplitSum, WireCodecExpr, antithetic_fwht64_basis, effective_bpe,
     infer_wire_codec_expr,
@@ -1251,8 +1251,40 @@ def compile_to_solved_tile_graph(
                         matched_wc = wc_cand
                         estate[we] = EdgeReprState(basis=estate[we].basis, gauge=estate[we].gauge, codec=wc_cand)
                         break
+        op_in_state = ch.input_state
         if matched_wc is not None:
-            tp_obj = dc_replace(tp_obj, weight_codec=matched_wc)
+            # Parseval basis propagation: pull FWHT64 / RAD_FWHT64 onto A when M <= N (0 weight shuffles in K-loop)
+            wc_ob = next((b for b in matched_wc.unwrap_transforms().ortho_bases if b.is_hadamard and int(b.block_size) == 64), None)
+            if wc_ob is not None and rewired_in and sp.m <= sp.n and (sp.k % 64) == 0 and not ch.input_state.is_fwht64:
+                a_in = rewired_in[0]
+                a_st = estate.get(a_in, ch.input_state)
+                rad_m = int(wc_ob.rad_sign_mask) & ((1 << 64) - 1) if wc_ob.kind == OrthoKind.RADEMACHER_FWHT else 0
+                fw_st = EdgeReprState(basis=FWHT64_BASIS_TYPE, gauge=a_st.gauge, codec=a_st.codec)
+                fw_key = (f"{a_in}__rad{rad_m:016x}", fw_st)
+                if (ce := conv_cache.get(fw_key)) is None:
+                    cid = f"seam_{seam_ctr}_{a_in}_fwht64"
+                    ce, seam_ctr = f"{a_in}__seam_{seam_ctr}_fwht64", seam_ctr + 1
+                    csh = eshape.get(a_in, (sp.m, sp.k))
+                    cel = eelems.get(a_in, sp.m * sp.k)
+                    sprog = lift_repr_convert_to_tile_ir(
+                        max(1, int(math.prod(csh[:-1]))) if len(csh) >= 2 else 1,
+                        max(1, int(csh[-1])) if csh else max(1, int(sp.k)),
+                        src_basis="identity", dst_basis="fwht64",
+                        src_codomain=a_st.exec_codomain, dst_codomain=a_st.exec_codomain,
+                        src_gauge="unit" if isinstance(a_st.gauge, UnitGauge) else "diag",
+                        dst_gauge="unit" if isinstance(a_st.gauge, UnitGauge) else "diag",
+                        name=cid,
+                    )
+                    sprog = dc_replace(sprog, metadata=tuple(sprog.metadata) + (("emit_fwht64", True), ("rad_sign_mask", rad_m)))
+                    ssolved, splan = _solve_program_and_plan(sprog, node)
+                    final_ops.append(SolvedTileOp(cid, "repr_convert", ssolved, (a_in,), (ce,), a_st, fw_st, splan.lowering_isa, splan, (), True, a_st, fw_st, float(splan.est_us), None, (("reason", "parseval_act_fwht64"), ("rad_sign_mask", rad_m), ("source_edge", a_in))))
+                    conv_cache[fw_key] = ce
+                    eshape[ce], eelems[ce], estate[ce], eprod[ce], eprod_us[ce], eis_w[ce] = csh, cel, fw_st, cid, float(splan.est_us), False
+                rewired_in[0] = ce
+                op_in_state = fw_st
+                tp_obj = dc_replace(tp_obj, weight_codec=matched_wc, metadata=tuple((k, v) for k, v in tp_obj.metadata if k != "skip_fwht") + (("skip_fwht", True),))
+            else:
+                tp_obj = dc_replace(tp_obj, weight_codec=matched_wc)
         if ep_ops and not dict(tp_obj.metadata).get("epilogue_op_kinds"):
             tp_obj = dc_replace(tp_obj, metadata=tuple((k, v) for k, v in tp_obj.metadata if k != "epilogue_op_kinds") + (("epilogue_op_kinds", ep_ops),))
         op_plan, op_isa = ch.plan, ch.isa
@@ -1265,7 +1297,7 @@ def compile_to_solved_tile_graph(
             w_row = int(sp.layer_idx) & 63
             op_attrs_d.setdefault("walsh_row", w_row)
             op_attrs_d.setdefault("antithetic_basis", antithetic_fwht64_basis(w_row))
-        final_ops.append(SolvedTileOp(sp.node_id, sp.op_kind, tp_obj, tuple(rewired_in), out_names, ch.input_state, eo, op_isa, op_plan, ep_ops, False, None, None, est_idx[u], nd, tuple(sorted((str(k), v) for k, v in op_attrs_d.items()))))
+        final_ops.append(SolvedTileOp(sp.node_id, sp.op_kind, tp_obj, tuple(rewired_in), out_names, op_in_state, eo, op_isa, op_plan, ep_ops, False, None, None, est_idx[u], nd, tuple(sorted((str(k), v) for k, v in op_attrs_d.items()))))
 
     consumed: set[str] = set()
     produced: set[str] = set()

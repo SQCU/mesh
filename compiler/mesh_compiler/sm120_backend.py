@@ -320,17 +320,30 @@ def _infer_grid_for_kernel(src: Any, sop: Any, solved: Any) -> tuple[int, int, i
         bn = max(1, int(tcfg.get("bn", getattr(plan, "bn", 64))))
         sk = max(1, int(tcfg.get("split_k", getattr(plan, "split_factor", 1))))
         return ((n + bn - 1) // bn, (m + bm - 1) // bm, b * sk)
-    if kind == "contract":
-        m_tile = max(1, int(tcfg.get("m_tile", min(m, 16))))
-        return ((n + 3) // 4, (m + m_tile - 1) // m_tile, b)
-    if kind == "recurrent_carry":
+    if kind in ("contract", "gemm", "linear"):
+        if int(tcfg.get("n_per_cta", 0)) == 4:
+            m_tile = max(1, int(tcfg.get("m_tile", min(m, 16))))
+            return ((n + 3) // 4, (m + m_tile - 1) // m_tile, b)
+        if bool(tcfg.get("has_fwht64", False)):
+            return ((n + 63) // 64, (m + 3) // 4, b)
+        return ((n + 15) // 16, (m + 15) // 16, b)
+    if kind == "repr_convert":
+        return (b * m, max(1, ((n + 63) // 64 + 3) // 4), 1)
+    if kind in ("recurrent_carry", "repr_convert_fwht64"):
         return ((n + 63) // 64, b * m, 1)
-    if kind.startswith("tc_fa"):
-        bq = max(1, int(tcfg.get("bm", getattr(plan, "bm", 64))))
-        skv = max(1, int(tcfg.get("split_k", getattr(plan, "split_factor", 1))))
-        return ((m + bq - 1) // bq, b * skv, 1)
+    if kind == "tc_splitkv_fa_s1":
+        bq = max(1, int(tcfg.get("bq", tcfg.get("bm", getattr(plan, "bm", 64)))))
+        skv = max(1, int(tcfg.get("split_kv", getattr(plan, "split_factor", 1))))
+        return ((m + bq - 1) // bq, skv, b)
+    if kind == "tc_splitkv_fa_s2":
+        return (m, b, 1)
+    if kind.startswith("tc_fa") or kind in ("tc_paged_fa", "tc_dual_view_fa"):
+        bq = max(1, int(tcfg.get("bq", tcfg.get("bm", getattr(plan, "bm", 64)))))
+        return ((m + bq - 1) // bq, b, 1)
+    if kind == "online_softmax":
+        return (m, b, 1)
     if kind in ("rms_norm", "rope") or kind.startswith("reduce_"):
-        return (m, 1, 1)
+        return (b * m, 1, 1)
     if kind.startswith("c2_affine_scan"):
         sk = max(1, int(getattr(plan, "split_factor", 1)))
         return ((n + 127) // 128, sk if sk > 1 else b, b if sk > 1 else 1)
@@ -373,13 +386,16 @@ def _infer_kernel_args(src: Any, sop: Any, solved: Any) -> list[Any]:
         return float(default if v is None else v)
 
     scalars: dict[str, Any] = {
-        "b": b, "batch": b, "m": (b * m) if kind == "recurrent_carry" else m, "rows": m,
-        "n": nel if is_flat_numel else n, "cols": n, "h": n, "d": n, "k": k,
-        "split_k": sk, "splits": sk, "numel": nel, "total": nel, "flags": rc_flags,
+        "b": b, "batch": b, "bh": b, "m": (b * m) if kind == "recurrent_carry" else m,
+        "rows": (b * m) if kind in ("repr_convert", "rms_norm", "rope") else m,
+        "q_len": m, "sq": m, "kv_len": k, "skv": k, "l": k,
+        "n": nel if is_flat_numel else n, "cols": n, "dim": n, "h": n, "d": n, "head_dim": n, "dk": int(meta.get("D_k", n)), "dv": int(meta.get("D_v", n)), "k": k,
+        "split_k": sk, "split_kv": int(tcfg.get("split_kv", sk)), "splits": sk, "numel": nel, "total": nel, "flags": rc_flags,
         "eps": _fscalar("eps", 1e-6),
         "alpha": _fscalar("alpha", 1.0),
         "beta": _fscalar("beta", 0.0),
         "softcap": _fscalar("softcap", 0.0),
+        "scale": _fscalar("scale", 1.0),
         "scale_a": 1.0, "scale_b": 1.0,
     }
     if tp is not None and len(getattr(tp, "inputs", ())) >= 2 and getattr(tp.inputs[1], "domain", None) is not None:
@@ -709,7 +725,28 @@ class CompiledSM120MeshGraph:
             srcs = tuple(art.cuda_sources)
             s1_kind = str(getattr(srcs[1], "kernel_kind", "")).lower() if len(srcs) == 2 else ""
             stage_bindings: tuple[tuple[Any, list[int], list[int]], ...]
-            if len(srcs) == 2 and ("splitk_s2" in s1_kind or "reduce" in s1_kind):
+            if len(srcs) == 2 and ("splitkv_fa_s2" in s1_kind):
+                tp = getattr(sop, "tile_program", None)
+                tcfg = dict(getattr(srcs[0], "tile_config", ()) or ())
+                skv = max(1, int(tcfg.get("split_kv", getattr(getattr(sop, "plan", None), "split_factor", 1))))
+                hd = max(1, int(tcfg.get("head_dim", getattr(tp, "n", 128))))
+                b_d = max(1, int(getattr(tp, "batch", 1)))
+                q_d = max(1, int(getattr(tp, "m", 1)))
+                op_sid = len(slot_names)
+                slot_names.append(f"__splitkv_o_{sop.op_id}")
+                slot_bytes.append(max(16, skv * b_d * q_d * hd * 4))
+                slot_alias_base.append(-1)
+                slot_alias_offset.append(0)
+                lp_sid = len(slot_names)
+                slot_names.append(f"__splitkv_lse_{sop.op_id}")
+                slot_bytes.append(max(16, skv * b_d * q_d * 4))
+                slot_alias_base.append(-1)
+                slot_alias_offset.append(0)
+                stage_bindings = (
+                    (srcs[0], in_slots, [op_sid, lp_sid]),
+                    (srcs[1], [op_sid, lp_sid], out_slots),
+                )
+            elif len(srcs) == 2 and ("splitk_s2" in s1_kind or "reduce" in s1_kind):
                 tp = getattr(sop, "tile_program", None)
                 tcfg = dict(getattr(srcs[0], "tile_config", ()) or ())
                 sk = max(1, int(tcfg.get("split_k", getattr(getattr(sop, "plan", None), "split_factor", 1))))

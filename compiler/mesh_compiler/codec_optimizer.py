@@ -1190,6 +1190,11 @@ def _pack_streams_recursive(
             out[f"{pfx}mmse_gain"] = g.contiguous()
             tot = tot * g
         return tot
+    if (k_strata := ca.resolve_k_axis_block_split_strata(expr, k)) is not None:
+        hat = torch.zeros_like(wf)
+        for i, (k0, kl, s_codec) in enumerate(k_strata):
+            hat[:, k0 : k0 + kl] = _pack_streams_recursive(wf[:, k0 : k0 + kl].contiguous(), s_codec, f"{pfx}s{i}_", out)
+        return hat
     if isinstance(expr, ca.BlockSplitSum):
         active = [s for s in expr.strata if s.width > 0]
         if len(active) == 1:
@@ -1274,8 +1279,17 @@ def pack_codec_streams_for_micro_ir(
     wf = weight.detach().to(torch.float32).contiguous()
     streams: dict[str, torch.Tensor] = {}
     _pack_streams_recursive(wf, expr, "", streams)
-    micro = lower_codec_expr(expr, direction="decode", skip_fwht=False)
-    ordered_names = [sp.name for sp in micro.inputs if not sp.is_scalar and sp.name in streams]
+    k_strata = ca.resolve_k_axis_block_split_strata(expr, int(wf.shape[-1]))
+    if k_strata is not None:
+        ordered_names = [
+            f"s{i}_{sp.name}"
+            for i, (_k0, _kl, sc) in enumerate(k_strata)
+            for sp in lower_codec_expr(sc, direction="decode", skip_fwht=False).inputs
+            if not sp.is_scalar and f"s{i}_{sp.name}" in streams
+        ]
+    else:
+        micro = lower_codec_expr(expr, direction="decode", skip_fwht=False)
+        ordered_names = [sp.name for sp in micro.inputs if not sp.is_scalar and sp.name in streams]
     for k_nm in streams:
         if k_nm not in ordered_names:
             ordered_names.append(k_nm)

@@ -596,6 +596,68 @@ def unwrap_codec_transforms(expr: CodecExpr) -> UnwrappedCodecExpr:
     return UnwrappedCodecExpr(cur, tuple(gauges), tuple(bases), tuple(wraps), tuple(seq))
 
 
+def resolve_k_axis_block_split_strata(
+    expr: CodecExpr, k_dim: int,
+) -> tuple[tuple[int, int, CodecExpr], ...] | None:
+    """Resolve a multi-stratum ``BlockSplitSum`` into 64-aligned K-axis direct-sum partitions.
+
+    Returns ``((k_start, k_len, stratum_codec), ...)`` with ``sum(k_len) == k_dim`` and
+    every ``k_len >= 64`` divisible by 64, or ``None`` if ``expr`` is not a multi-stratum
+    ``BlockSplitSum`` or ``k_dim`` cannot host at least one 64-block per active stratum.
+    Outer 64-block orthogonal wrappers (e.g. ``FWHT64``) distribute block-diagonally onto
+    each stratum.
+    """
+    k_i = int(k_dim)
+    if k_i < 128 or (k_i % 64) != 0:
+        return None
+    base_e: CodecExpr = expr.payload if isinstance(expr, WireCodecExpr) else expr
+    unw = unwrap_codec_transforms(base_e)
+    if unw.gauges or not isinstance(unw.core, BlockSplitSum):
+        return None
+    if any((not b.is_hadamard) or int(b.block_size) != 64 for b in unw.ortho_bases):
+        return None
+    active = [s for s in unw.core.strata if int(s.width) > 0]
+    if len(active) < 2:
+        return None
+    nb = k_i // 64
+    if nb < len(active):
+        return None
+    tot_w = sum(int(s.width) for s in active)
+    if tot_w == k_i and all((int(s.width) % 64) == 0 for s in active):
+        widths = [int(s.width) for s in active]
+    else:
+        blks = [max(1, int(round(nb * float(s.width) / float(tot_w)))) for s in active]
+        diff = nb - sum(blks)
+        if diff != 0:
+            # Adjust the widest stratum (keeping >= 1 block everywhere)
+            idx_adj = max(range(len(blks)), key=lambda i: blks[i])
+            if blks[idx_adj] + diff >= 1:
+                blks[idx_adj] += diff
+            else:
+                for i in range(len(blks) - 1, -1, -1):
+                    take = min(blks[i] - 1, -diff) if diff < 0 else diff
+                    blks[i] += take if diff > 0 else -take
+                    diff += -take if diff > 0 else take
+                    if diff == 0:
+                        break
+        if sum(blks) != nb or any(b < 1 for b in blks):
+            return None
+        widths = [b * 64 for b in blks]
+
+    def _rewrap(c: CodecExpr) -> CodecExpr:
+        out_c = c
+        for ow in reversed(unw.ortho_wraps):
+            out_c = OrthoWrap(ow.basis, out_c)
+        return out_c
+
+    res: list[tuple[int, int, CodecExpr]] = []
+    pos = 0
+    for s, w_s in zip(active, widths):
+        res.append((pos, w_s, _rewrap(s.codec)))
+        pos += w_s
+    return tuple(res)
+
+
 # ============================================================================
 # 4. Compositional Catamorphisms (BPE, Bulk BPE, Operator Moments, Latency)
 # ============================================================================
@@ -1653,7 +1715,7 @@ __all__ = [
     "lower_expr_to_descriptor", "lower_to_micro_ir",
     "make_default_minimal_act_codec", "make_default_minimal_weight_codec",
     "make_fractional_rope_kv_codec", "make_lm_head_block_split_codec",
-    "project_wire_codec_expr", "recover_walsh_row64", "resolve_target_node",
+    "project_wire_codec_expr", "recover_walsh_row64", "resolve_k_axis_block_split_strata", "resolve_target_node",
     "resolve_wire_codec_fields", "select_wire_codec_expr", "synthesize_codec_expr",
     "synthesize_codec_frontier", "unwrap_codec_transforms", "verify_antithetic_pair_correlation",
     "walsh_row_mask64",
