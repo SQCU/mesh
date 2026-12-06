@@ -639,14 +639,6 @@ class MetalDevice:
             raise RuntimeError("MetalDevice queue has been closed")
         return self._queue_handle
 
-    @property
-    def max_buffer_length(self) -> int:
-        return int(self._rt.msg_u64(self.device_handle, self._rt.sel(b"maxBufferLength")))
-
-    @property
-    def recommended_max_working_set_size(self) -> int:
-        return int(self._rt.msg_u64(self.device_handle, self._rt.sel(b"recommendedMaxWorkingSetSize")))
-
     def wrap_nocopy_view(self, aligned_ptr: int, map_bytes: int) -> MetalBuffer:
         h = int(
             self._rt.msg_ptr_ptr_u64_u64_ptr(

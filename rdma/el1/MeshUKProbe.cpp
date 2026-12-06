@@ -362,8 +362,7 @@ public:
 
 private:
 	struct MeshUKArenaExtent {
-		IOMemoryDescriptor *txMD;
-		IOMemoryDescriptor *rxMD;
+		IOMemoryDescriptor *md;
 		IODMACommand *txDMA;
 		IODMACommand *rxDMA;
 		IOMapper *txMapper;
@@ -880,15 +879,10 @@ void MeshUKProbeUserClient::destroyArenaExtent(MeshUKArenaExtent &ext) {
 		ext.rxDMA->release();
 		ext.rxDMA = nullptr;
 	}
-	if (ext.txMD) {
-		ext.txMD->complete(kIODirectionInOut);
-		ext.txMD->release();
-		ext.txMD = nullptr;
-	}
-	if (ext.rxMD) {
-		ext.rxMD->complete(kIODirectionInOut);
-		ext.rxMD->release();
-		ext.rxMD = nullptr;
+	if (ext.md) {
+		ext.md->complete(kIODirectionInOut);
+		ext.md->release();
+		ext.md = nullptr;
 	}
 	if (ext.txMapper) {
 		ext.txMapper->release();
@@ -2699,36 +2693,19 @@ IOReturn MeshUKProbeUserClient::pinArenaSlot(uint32_t slot, uint64_t va, uint64_
 		return kIOReturnUnsupported;
 	}
 
-	IOMemoryDescriptor *txMD = IOMemoryDescriptor::withAddressRange(
+	IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(
 	    static_cast<mach_vm_address_t>(va), static_cast<mach_vm_size_t>(len),
 	    kIODirectionInOut, fTask);
-	IOMemoryDescriptor *rxMD = IOMemoryDescriptor::withAddressRange(
-	    static_cast<mach_vm_address_t>(va), static_cast<mach_vm_size_t>(len),
-	    kIODirectionInOut, fTask);
-	if (!txMD || !rxMD) {
-		OSSafeReleaseNULL(txMD);
-		OSSafeReleaseNULL(rxMD);
+	if (!md) {
 		txMap->release();
 		rxMap->release();
 		txq->release();
 		rxq->release();
 		return kIOReturnNoMemory;
 	}
-	IOReturn kr = txMD->prepare(kIODirectionInOut);
+	IOReturn kr = md->prepare(kIODirectionInOut);
 	if (kr != kIOReturnSuccess) {
-		txMD->release();
-		rxMD->release();
-		txMap->release();
-		rxMap->release();
-		txq->release();
-		rxq->release();
-		return kr;
-	}
-	kr = rxMD->prepare(kIODirectionInOut);
-	if (kr != kIOReturnSuccess) {
-		txMD->complete(kIODirectionInOut);
-		txMD->release();
-		rxMD->release();
+		md->release();
 		txMap->release();
 		rxMap->release();
 		txq->release();
@@ -2748,39 +2725,33 @@ IOReturn MeshUKProbeUserClient::pinArenaSlot(uint32_t slot, uint64_t va, uint64_
 	if (!txDma || !rxDma) {
 		OSSafeReleaseNULL(txDma);
 		OSSafeReleaseNULL(rxDma);
-		txMD->complete(kIODirectionInOut);
-		txMD->release();
-		rxMD->complete(kIODirectionInOut);
-		rxMD->release();
+		md->complete(kIODirectionInOut);
+		md->release();
 		txMap->release();
 		rxMap->release();
 		txq->release();
 		rxq->release();
 		return kIOReturnNoMemory;
 	}
-	kr = txDma->setMemoryDescriptor(txMD, true);
+	kr = txDma->setMemoryDescriptor(md, true);
 	if (kr != kIOReturnSuccess) {
 		txDma->release();
 		rxDma->release();
-		txMD->complete(kIODirectionInOut);
-		txMD->release();
-		rxMD->complete(kIODirectionInOut);
-		rxMD->release();
+		md->complete(kIODirectionInOut);
+		md->release();
 		txMap->release();
 		rxMap->release();
 		txq->release();
 		rxq->release();
 		return kr;
 	}
-	kr = rxDma->setMemoryDescriptor(rxMD, true);
+	kr = rxDma->setMemoryDescriptor(md, true);
 	if (kr != kIOReturnSuccess) {
 		txDma->clearMemoryDescriptor();
 		txDma->release();
 		rxDma->release();
-		txMD->complete(kIODirectionInOut);
-		txMD->release();
-		rxMD->complete(kIODirectionInOut);
-		rxMD->release();
+		md->complete(kIODirectionInOut);
+		md->release();
 		txMap->release();
 		rxMap->release();
 		txq->release();
@@ -2821,7 +2792,7 @@ IOReturn MeshUKProbeUserClient::pinArenaSlot(uint32_t slot, uint64_t va, uint64_
 		iter++;
 	}
 
-	MeshUKArenaExtent ext = {txMD, rxMD, txDma, rxDma, txMap, rxMap, len};
+	MeshUKArenaExtent ext = {md, txDma, rxDma, txMap, rxMap, len};
 
 	// Enforce single contiguous DART IOVA window per extent so EL0 arithmetic (iova[off >> shift] + (off & mask)) is exact.
 	if (txSegs != 1u || rxSegs != 1u || txMapped != len || rxMapped != len) {
@@ -2833,7 +2804,7 @@ IOReturn MeshUKProbeUserClient::pinArenaSlot(uint32_t slot, uint64_t va, uint64_
 
 	bool stored = false;
 	IOLockLock(fSessionLock);
-	if (!fQuiesced && fTxQueue == txq && fRxQueue == rxq && fArenaExtents[slot].txMD == nullptr) {
+	if (!fQuiesced && fTxQueue == txq && fRxQueue == rxq && fArenaExtents[slot].md == nullptr) {
 		fArenaExtents[slot] = ext;
 		fArenaTotalBytes += len;
 		OSAddAtomic64(static_cast<SInt64>(len), &gMeshUKGlobalPinnedBytes);

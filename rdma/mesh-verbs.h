@@ -136,8 +136,7 @@ static __attribute__((unused)) void die(const char*m){ say("%s\n",m); exit(1); }
    *refused to its code (EFBIG: the region's extents past the device's max_mr; else ibv_reg_mr's errno), logged with
    the extent, and keeps the device and the extents it registered, so its next turn registers the rest
    (design/transport.md). */
-static __attribute__((unused)) int device_up(struct mesh_device *device,struct wire_mapping *wire,int *refused){
-  *refused=0;
+static __attribute__((unused)) int device_probe(struct mesh_device *device){
   if(!device->context){
     struct ibv_device **list=ibv_get_device_list(NULL);
     for(int i=0;list && list[i];i++)if(!strcmp(device->name,ibv_get_device_name(list[i]))){device->context=ibv_open_device(list[i]);break;}
@@ -147,6 +146,18 @@ static __attribute__((unused)) int device_up(struct mesh_device *device,struct w
   if(ibv_query_port(device->context,1,&device->port))return errno?errno:EIO;
   if(device->port.state!=IBV_PORT_ACTIVE)return ENETDOWN;
   if(device->frame_capacity)return 0;
+  struct ibv_device_attr capabilities;
+  if(ibv_query_device(device->context,&capabilities))return errno?errno:EIO;
+  device->max_pairs=capabilities.max_qp>1?(uint32_t)capabilities.max_qp-1:0;
+  uint32_t capacity=capabilities.max_qp_wr<QD?capabilities.max_qp_wr:QD;
+  if(capabilities.max_cqe<=1 || !capacity)return EOPNOTSUPP;
+  device->frame_capacity=capacity>=(uint32_t)capabilities.max_cqe?(uint32_t)capabilities.max_cqe-1:capacity;
+  return 0;
+}
+static __attribute__((unused)) int device_register(struct mesh_device *device,struct wire_mapping *wire,int *refused){
+  *refused=0;
+  if(!device->context)return ENODEV;
+  if(device->wire && device->extent_mrs)return 0;
   struct ibv_device_attr capabilities;
   if(ibv_query_device(device->context,&capabilities))return errno?errno:EIO;
   if(!device->domain && !(device->domain=ibv_alloc_pd(device->context)))return errno?errno:EIO;
@@ -172,11 +183,14 @@ static __attribute__((unused)) int device_up(struct mesh_device *device,struct w
   }
   say("%s: region of %zu bytes (%u extents) registered in %.3f s\n",device->name,wire->length,device->extents,
     (double)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-began)/1e9);
-  device->wire=wire->data;device->max_pairs=capabilities.max_qp>1?(uint32_t)capabilities.max_qp-1:0;
-  uint32_t capacity=capabilities.max_qp_wr<QD?capabilities.max_qp_wr:QD;
-  if(capabilities.max_cqe<=1 || !capacity)return EOPNOTSUPP;
-  device->frame_capacity=capacity>=(uint32_t)capabilities.max_cqe?(uint32_t)capabilities.max_cqe-1:capacity;
+  device->wire=wire->data;
   return 0;
+}
+static __attribute__((unused)) int device_up(struct mesh_device *device,struct wire_mapping *wire,int *refused){
+  *refused=0;
+  const int error=device_probe(device);
+  if(error)return error;
+  return device_register(device,wire,refused);
 }
 /* design/transport.md */
 /* queue pair q made on the provider's completion queues, UC, its capacities read, and moved to INIT (d6dceac verbs_up's

@@ -1432,7 +1432,8 @@ static int edge_post_direct_bulk(struct link *l,uint32_t j0,uint32_t j1,uint32_t
 static int ibv_make(struct link *l){
   struct mesh_verbs *p=&l->provider;
   struct ibv_port_attr attributes;
-  int error=0;
+  int error=0,refused=0;
+  if((error=device_register(&l->device,&wire,&refused)))return error;
   if(ibv_query_port(l->device.context,1,&attributes))return errno?errno:EIO;
   l->device.port=attributes;
   if((error=device_gid(&l->device,l->name)) || (error=link_lapsed(l)) || (error=pair_up(p,plan_lanes(l->plan))))return error;
@@ -3033,7 +3034,7 @@ static struct child_message device_open(struct link *l){
   struct mesh_nhi_caps ncaps={0};
   const int nhi_ok=(mesh_nhi_probe(l->name,(uint64_t)wire.length,&nctrl,&nport,&ncaps)==0);
   if(nhi_ok){l->nhi_ctrl=nctrl;l->nhi_port=nport;}
-  if(!said.result)said.result=device_up(&l->device,&wire,&refused);
+  if(!said.result)said.result=nhi_ok?device_probe(&l->device):device_up(&l->device,&wire,&refused);
   const int nhi_only=(said.result!=0 && said.result!=ENETDOWN && nhi_ok);
   if(nhi_only){said.result=0;refused=0;}
   if(!said.result)said.result=link_lapsed(l);
