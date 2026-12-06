@@ -292,24 +292,10 @@ class Mesh0DirectRingSession:
             is_direct_nhi=float(raw_caps.doorbell_alpha_us) < 0.05,
         )
 
-        # 4. Create zero-copy Metal views over /mesh0 W table, banked P arena, and direct_rings.
+        # 4. Create zero-copy Metal views over /mesh0 W table, 1 GiB page-table extents, and direct_rings.
         self.gpu_ring_buf, self.gpu_ring_bias = self._wrap_nocopy(int(ri.base_ptr), int(ri.map_bytes))
         self.table_buf, self.table_bias = self._wrap_nocopy(m_base + int(hdr.table_off), self.table_entries * 8)
-
-        max_buf_len = int(device.max_buffer_length)
-        rec_ws = int(getattr(device, "recommended_max_working_set_size", max_buf_len))
-        max_bank_pages = max(4, ((max_buf_len - _MTL_PAGE_ALIGN) // _MESH_PAGE_BYTES) & ~3)
-        self.bank_pages = min(self.flat_pages, max_bank_pages)
-        data_base = m_base + int(hdr.data_off)
-        self.arena0_buf, self.arena0_bias = self._wrap_nocopy(data_base, self.bank_pages * _MESH_PAGE_BYTES)
-        total_arena_bytes = self.flat_pages * _MESH_PAGE_BYTES
-        # Only bind a second arena bank when total /mesh0 fits inside IOGPU recommendedMaxWorkingSetSize
-        # with headroom for weights/activations; otherwise bank 0 covers ports 0..5 (up to 75% of RAM).
-        if self.flat_pages > self.bank_pages and total_arena_bytes + (4 << 30) <= rec_ws:
-            rem_pages = min(self.flat_pages - self.bank_pages, max_bank_pages)
-            self.arena1_buf, self.arena1_bias = self._wrap_nocopy(data_base + self.bank_pages * _MESH_PAGE_BYTES, rem_pages * _MESH_PAGE_BYTES)
-        else:
-            self.arena1_buf, self.arena1_bias = self.arena0_buf, self.arena0_bias
+        self._extents, self.extent_va_buf, self.extent_resources = self._device.ensure_mesh0_extents()
 
     def _wrap_nocopy(self, ptr: int, nbytes: int) -> tuple[Any, int]:
         aligned_ptr, bias, map_len = _align_nocopy_region(ptr, nbytes)
@@ -557,7 +543,7 @@ class Mesh0DirectRingSession:
                     w_off += 3
             cr.pub_cfg_bufs[g_slot].copy_from_bytes(struct.pack(f"<{len(words)}I", *words))
             cr.await_cfg_bufs[g_slot].copy_from_bytes(
-                struct.pack("<5I", wire_epoch, cr.total_elems, cr.n_peers, cr.pages_per_frame, self.bank_pages)
+                struct.pack("<4I", wire_epoch, cr.total_elems, cr.n_peers, cr.pages_per_frame)
             )
         return g_slot
 
@@ -659,12 +645,11 @@ st_x:
 """
     sp_kick = AirKernelSpec(kick_name, "air_dyn", 32, k_args)
 
-    # 2. Page-streaming in-GPU W[land_idx] spin-await + 2-bank coherent arena load + monoid fold.
-    # TABLE, ARENA0, ARENA1, LOCAL_IN MUST be buf_rw (no readonly) so AGX never RO-caches live DMA words.
+    # 2. Page-streaming in-GPU W[land_idx] spin-await + 1 GiB extent-table coherent load + monoid fold.
+    # TABLE and LOCAL_IN MUST be buf_rw (no readonly) so AGX never RO-caches live DMA/coherent words.
     f_args = (
         ("buf_rw", "i64", "TABLE"),
-        ("buf_rw", "i64", "ARENA0"),
-        ("buf_rw", "i64", "ARENA1"),
+        ("buf_r", "i64", "EXTENT_VA"),
         ("buf_rw", "i64", "LOCAL_IN"),
         ("buf_w", out_ty, "OUT"),
         ("buf_r", "i32", "LAND_IDXS"),
@@ -731,7 +716,7 @@ st_x:
 
     ir_fold = f"""
 {tg_sym} = internal addrspace(3) global [32 x i32] undef, align 16
-define void @{fold_name}(i64 addrspace(1)* noundef %TABLE, i64 addrspace(1)* noundef %ARENA0, i64 addrspace(1)* noundef %ARENA1, i64 addrspace(1)* noundef %LOCAL_IN, {out_ty} addrspace(1)* nocapture noundef writeonly %OUT, i32 addrspace(1)* nocapture noundef readonly %LAND_IDXS, i32 addrspace(1)* nocapture noundef readonly %CFG, i32 noundef %lane, i32 noundef %group) local_unnamed_addr #0 {{
+define void @{fold_name}(i64 addrspace(1)* noundef %TABLE, i64 addrspace(1)* nocapture noundef readonly %EXTENT_VA, i64 addrspace(1)* noundef %LOCAL_IN, {out_ty} addrspace(1)* nocapture noundef writeonly %OUT, i32 addrspace(1)* nocapture noundef readonly %LAND_IDXS, i32 addrspace(1)* nocapture noundef readonly %CFG, i32 noundef %lane, i32 noundef %group) local_unnamed_addr #0 {{
 entry:
   %c0p = getelementptr inbounds i32, i32 addrspace(1)* %CFG, i64 0
   %exp_ep = load i32, i32 addrspace(1)* %c0p, align 4
@@ -741,8 +726,6 @@ entry:
   %n_peers = load i32, i32 addrspace(1)* %c2p, align 4
   %c3p = getelementptr inbounds i32, i32 addrspace(1)* %CFG, i64 3
   %ppf = load i32, i32 addrspace(1)* %c3p, align 4
-  %c4p = getelementptr inbounds i32, i32 addrspace(1)* %CFG, i64 4
-  %bank_pg = load i32, i32 addrspace(1)* %c4p, align 4
   %is0 = icmp eq i32 %lane, 0
   br i1 %is0, label %aw_h, label %aw_sync
 aw_h:
@@ -819,23 +802,18 @@ pf_b:
   %fp64 = zext i32 %fp to i64
   %ftgp = getelementptr inbounds [32 x i32], [32 x i32] addrspace(3)* {tg_sym}, i64 0, i64 %fp64
   %rpp = load i32, i32 addrspace(3)* %ftgp, align 4
-  %ib0 = icmp ult i32 %rpp, %bank_pg
-  %rsub = sub i32 %rpp, %bank_pg
-  %rlp = select i1 %ib0, i32 %rpp, i32 %rsub
-  %rp64 = zext i32 %rlp to i64
-  %rqb = shl nuw i64 %rp64, 9
-  %rqw = add nuw i64 %rqb, %fq64
-  br i1 %ib0, label %ld_b0, label %ld_b1
-ld_b0:
-  %a0p = getelementptr inbounds i64, i64 addrspace(1)* %ARENA0, i64 %rqw
-  %a0v = call i64 @air.load.system_coherent.volatile.i64.p1i64(i64 addrspace(1)* noundef align 8 %a0p) #9
-  br label %ld_m
-ld_b1:
-  %a1p = getelementptr inbounds i64, i64 addrspace(1)* %ARENA1, i64 %rqw
-  %a1v = call i64 @air.load.system_coherent.volatile.i64.p1i64(i64 addrspace(1)* noundef align 8 %a1p) #9
-  br label %ld_m
-ld_m:
-  %rw = phi i64 [ %a0v, %ld_b0 ], [ %a1v, %ld_b1 ]
+  %rext = lshr i32 %rpp, 18
+  %rext64 = zext i32 %rext to i64
+  %rvap = getelementptr inbounds i64, i64 addrspace(1)* %EXTENT_VA, i64 %rext64
+  %rbase = load i64, i64 addrspace(1)* %rvap, align 8
+  %rpe = and i32 %rpp, 262143
+  %rpe64 = zext i32 %rpe to i64
+  %rpb = shl nuw i64 %rpe64, 12
+  %rqwb = shl nuw i64 %fq64, 3
+  %roff = add nuw i64 %rpb, %rqwb
+  %rva = add i64 %rbase, %roff
+  %rap = inttoptr i64 %rva to i64 addrspace(1)*
+  %rw = call i64 @air.load.system_coherent.volatile.i64.p1i64(i64 addrspace(1)* noundef align 8 %rap) #9
 {ru_ir}
 {comb_ir}
   br label %pf_l

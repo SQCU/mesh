@@ -14,6 +14,7 @@ import ctypes
 from dataclasses import dataclass, replace
 import math
 from pathlib import Path
+import struct
 from typing import Any, Iterator
 
 import torch
@@ -189,6 +190,9 @@ def _fe_ctx(reason: str) -> Iterator[None]:
 
 _MESH_PAGE_BYTES = 4096
 _MTL_PAGE_ALIGN_BYTES = 16384
+_MESH0_EXTENT_SHIFT = 18
+_MESH0_EXTENT_PAGES = 1 << _MESH0_EXTENT_SHIFT
+_MESH0_EXTENT_MASK = _MESH0_EXTENT_PAGES - 1
 
 
 class _MeshCtx(ctypes.Structure):
@@ -267,11 +271,19 @@ class MetalBuffer:
         nbytes: int,
         ptr: int,
         *,
+        base_offset: int = 0,
+        owns_handle: bool = True,
         mesh0_owner: tuple[_Mesh0Allocator, int, int] | None = None,
     ) -> None:
         self._rt = _ObjCRuntime.get()
         self._handle, self.nbytes, self.ptr = int(handle), int(nbytes), int(ptr)
+        self.base_offset = int(base_offset)
+        self._owns_handle = bool(owns_handle)
         self._mesh0_owner = mesh0_owner
+
+    @property
+    def gpu_address(self) -> int:
+        return int(self._rt.msg_u64(self.handle, self._rt.sel(b"gpuAddress"))) + self.base_offset
 
     @property
     def is_mesh0_backed(self) -> bool:
@@ -322,7 +334,8 @@ class MetalBuffer:
 
     def close(self) -> None:
         if self._handle:
-            self._rt.release(self._handle)
+            if self._owns_handle:
+                self._rt.release(self._handle)
             self._handle = self.ptr = 0
         if self._mesh0_owner is not None:
             alloc, base_page, npages = self._mesh0_owner
@@ -427,7 +440,7 @@ class MetalPendingCommandBuffer:
 class MetalCommandEncoder:
     """Single-``MTLCommandBuffer`` compute + blit + ``MTLSharedEvent`` encoder."""
 
-    def __init__(self, device: MetalDevice) -> None:
+    def __init__(self, device: MetalDevice, *, resident_resources: tuple[Any, int] | None = None) -> None:
         self._rt = _ObjCRuntime.get()
         self._pool = int(self._rt._pool_push() or 0)
         self._cmd_buf = int(self._rt.msg_ptr(device.queue_handle, self._rt.sel(b"commandBuffer")) or 0)
@@ -440,6 +453,8 @@ class MetalCommandEncoder:
             raise RuntimeError("Failed to allocate MTLComputeCommandEncoder")
         self._blit_enc = 0
         self._committed = False
+        self._resident_resources = resident_resources
+        self._compute_res_bound = False
 
     def _pop_pool(self) -> None:
         if self._pool:
@@ -452,6 +467,7 @@ class MetalCommandEncoder:
             if h:
                 self._rt.msg_void(h, self._rt.sel(b"endEncoding"))
                 setattr(self, attr, 0)
+        self._compute_res_bound = False
 
     def _ensure_compute(self) -> int:
         if self._committed:
@@ -463,6 +479,18 @@ class MetalCommandEncoder:
             self._compute_enc = int(self._rt.msg_ptr(self._cmd_buf, self._rt.sel(b"computeCommandEncoder")) or 0)
             if not self._compute_enc:
                 raise RuntimeError("Failed to re-open MTLComputeCommandEncoder")
+            self._compute_res_bound = False
+        if not self._compute_res_bound and self._resident_resources is not None:
+            res_arr, count = self._resident_resources
+            if count > 0:
+                self._rt.msg_void_ptr_u64_u64(
+                    self._compute_enc,
+                    self._rt.sel(b"useResources:count:usage:"),
+                    ctypes.cast(res_arr, ctypes.c_void_p),
+                    int(count),
+                    1,
+                )
+            self._compute_res_bound = True
         return self._compute_enc
 
     def _ensure_blit(self) -> int:
@@ -471,6 +499,7 @@ class MetalCommandEncoder:
         if self._compute_enc:
             self._rt.msg_void(self._compute_enc, self._rt.sel(b"endEncoding"))
             self._compute_enc = 0
+            self._compute_res_bound = False
         if not self._blit_enc:
             self._blit_enc = int(self._rt.msg_ptr(self._cmd_buf, self._rt.sel(b"blitCommandEncoder")) or 0)
             if not self._blit_enc:
@@ -481,7 +510,7 @@ class MetalCommandEncoder:
         self._rt.msg_void_ptr(self._ensure_compute(), self._rt.sel(b"setComputePipelineState:"), pipeline.handle)
 
     def set_buffer(self, buf: MetalBuffer, offset: int, index: int) -> None:
-        self._rt.msg_void_ptr_u64_u64(self._ensure_compute(), self._rt.sel(b"setBuffer:offset:atIndex:"), buf.handle, int(offset), int(index))
+        self._rt.msg_void_ptr_u64_u64(self._ensure_compute(), self._rt.sel(b"setBuffer:offset:atIndex:"), buf.handle, buf.base_offset + int(offset), int(index))
 
     def set_bytes(self, data: bytes, index: int) -> None:
         raw = ctypes.create_string_buffer(data, len(data))
@@ -519,7 +548,7 @@ class MetalCommandEncoder:
         self._rt.msg_void_ptr_u64_size(
             self._ensure_compute(),
             self._rt.sel(b"dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:"),
-            indirect_buf.handle, off, t,
+            indirect_buf.handle, indirect_buf.base_offset + off, t,
         )
 
     def blit_copy(self, src: MetalBuffer, src_offset: int, dst: MetalBuffer, dst_offset: int, size: int) -> None:
@@ -527,7 +556,7 @@ class MetalCommandEncoder:
             self._rt.msg_void_blit(
                 self._ensure_blit(),
                 self._rt.sel(b"copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:"),
-                src.handle, int(src_offset), dst.handle, int(dst_offset), int(size),
+                src.handle, src.base_offset + int(src_offset), dst.handle, dst.base_offset + int(dst_offset), int(size),
             )
 
     def encode_signal_event(self, event: MetalSharedEvent, value: int) -> None:
@@ -579,6 +608,10 @@ class MetalDevice:
             self.name = self._rt.nsstring_to_str(int(self._rt.msg_ptr(self._device_handle, self._rt.sel(b"name")) or 0))
         self._artifact_cache = ArtifactCache(namespace="metal_metallib", cache_dir=cache_dir, enable_disk=enable_disk_cache)
         self._mesh0: _Mesh0Allocator | None = _Mesh0Allocator.try_attach()
+        self._mesh0_extents: tuple[MetalBuffer, ...] = ()
+        self._mesh0_extent_vas: tuple[int, ...] = ()
+        self._mesh0_extent_res: tuple[Any, int] | None = None
+        self._mesh0_extent_va_buf: MetalBuffer | None = None
 
     @property
     def is_mesh0_backed(self) -> bool:
@@ -630,40 +663,49 @@ class MetalDevice:
             raise MemoryError(f"newBufferWithBytesNoCopy:{map_bytes} failed for /mesh0 view")
         return MetalBuffer(h, int(map_bytes), int(aligned_ptr), mesh0_owner=None)
 
-    def alloc_buffer(self, nbytes: int) -> MetalBuffer:
-        req = max(16, int(nbytes))
-        if self._mesh0 is not None:
-            ptr, alloc_bytes, base_page, npages = self._mesh0.alloc_aligned(req)
-            h = int(
-                self._rt.msg_ptr_ptr_u64_u64_ptr(
-                    self.device_handle,
-                    self._rt.sel(b"newBufferWithBytesNoCopy:length:options:deallocator:"),
-                    ptr,
-                    alloc_bytes,
-                    _MTL_RESOURCE_STORAGE_MODE_SHARED,
-                    None,
-                )
-                or 0
-            )
-            if not h:
-                self._mesh0.release_run(base_page, npages)
-                raise MemoryError(f"newBufferWithBytesNoCopy:{alloc_bytes} failed for /mesh0 pages [{base_page}, {base_page + npages})")
-            ctypes.memset(ptr, 0, alloc_bytes)
-            return MetalBuffer(h, alloc_bytes, ptr, mesh0_owner=(self._mesh0, base_page, npages))
-        h = int(self._rt.msg_ptr_u64_u64(self.device_handle, self._rt.sel(b"newBufferWithLength:options:"), req, _MTL_RESOURCE_STORAGE_MODE_SHARED) or 0)
-        if not h:
-            raise RuntimeError(f"newBufferWithLength:{req} failed")
-        ptr = int(self._rt.msg_ptr(h, self._rt.sel(b"contents")) or 0)
-        if not ptr:
-            self._rt.release(h)
-            raise RuntimeError("MTLBuffer contents returned NULL")
-        ctypes.memset(ptr, 0, req)
-        return MetalBuffer(h, req, ptr)
-
-    def defrag_gather_pages(self, src_pages: Sequence[int]) -> MetalBuffer:
+    def ensure_mesh0_extents(self) -> tuple[tuple[MetalBuffer, ...], MetalBuffer, tuple[Any, int]]:
+        """Map 100% of `/mesh0` once as 1 GiB page-table extents matching DART geometry (zero maxBufferLength ceiling, zero double-wiring)."""
         if self._mesh0 is None:
-            raise RuntimeError("defrag_gather_pages requires an attached /mesh0 arena")
-        ptr, alloc_bytes, base_page, npages = self._mesh0.defrag_gather(src_pages)
+            raise RuntimeError("ensure_mesh0_extents requires an attached /mesh0 arena")
+        if not self._mesh0_extents:
+            m_base = int(self._mesh0._ctx.M)
+            hdr_vals = struct.unpack_from("<IIIIIIIIQQQQQQQQQQQQQQQQQ", (ctypes.c_ubyte * 200).from_address(m_base))
+            data_base = m_base + int(hdr_vals[15])
+            flat_pages = int(hdr_vals[24])
+            n_ext = max(1, (flat_pages + _MESH0_EXTENT_PAGES - 1) // _MESH0_EXTENT_PAGES)
+            ext_bufs: list[MetalBuffer] = []
+            ext_vas: list[int] = []
+            for e in range(n_ext):
+                p0 = e * _MESH0_EXTENT_PAGES
+                np = min(_MESH0_EXTENT_PAGES, flat_pages - p0)
+                nb = ((np * _MESH_PAGE_BYTES + _MTL_PAGE_ALIGN_BYTES - 1) // _MTL_PAGE_ALIGN_BYTES) * _MTL_PAGE_ALIGN_BYTES
+                eb = self.wrap_nocopy_view(data_base + p0 * _MESH_PAGE_BYTES, nb)
+                ext_bufs.append(eb)
+                ext_vas.append(eb.gpu_address)
+            self._mesh0_extents = tuple(ext_bufs)
+            self._mesh0_extent_vas = tuple(ext_vas)
+            res_arr = (ctypes.c_void_p * len(ext_bufs))(*(eb.handle for eb in ext_bufs))
+            self._mesh0_extent_res = (res_arr, len(ext_bufs))
+        if self._mesh0_extent_va_buf is None:
+            va_bytes = struct.pack(f"<{len(self._mesh0_extent_vas)}Q", *self._mesh0_extent_vas)
+            vb = self.alloc_buffer(max(64, len(va_bytes)))
+            vb.copy_from_bytes(va_bytes, 0)
+            self._mesh0_extent_va_buf = vb
+        assert self._mesh0_extent_res is not None
+        return self._mesh0_extents, self._mesh0_extent_va_buf, self._mesh0_extent_res
+
+    @property
+    def mesh0_extent_resources(self) -> tuple[Any, int] | None:
+        return self._mesh0_extent_res
+
+    def _wrap_mesh0_run(self, ptr: int, alloc_bytes: int, base_page: int, npages: int) -> MetalBuffer:
+        assert self._mesh0 is not None
+        ext0 = base_page >> _MESH0_EXTENT_SHIFT
+        ext1 = (base_page + max(1, npages) - 1) >> _MESH0_EXTENT_SHIFT
+        if ext0 == ext1 and ext0 < len(self._mesh0_extents):
+            eb = self._mesh0_extents[ext0]
+            off = (base_page & _MESH0_EXTENT_MASK) * _MESH_PAGE_BYTES
+            return MetalBuffer(eb.handle, alloc_bytes, ptr, base_offset=off, owns_handle=False, mesh0_owner=(self._mesh0, base_page, npages))
         map_bytes = ((alloc_bytes + _MTL_PAGE_ALIGN_BYTES - 1) // _MTL_PAGE_ALIGN_BYTES) * _MTL_PAGE_ALIGN_BYTES
         h = int(
             self._rt.msg_ptr_ptr_u64_u64_ptr(
@@ -678,8 +720,34 @@ class MetalDevice:
         )
         if not h:
             self._mesh0.release_run(base_page, npages)
-            raise MemoryError(f"newBufferWithBytesNoCopy:{map_bytes} failed after /mesh0 defrag_gather")
-        return MetalBuffer(h, alloc_bytes, ptr, mesh0_owner=(self._mesh0, base_page, npages))
+            raise MemoryError(f"newBufferWithBytesNoCopy:{map_bytes} failed for /mesh0 pages [{base_page}, {base_page + npages})")
+        return MetalBuffer(h, alloc_bytes, ptr, owns_handle=True, mesh0_owner=(self._mesh0, base_page, npages))
+
+    def alloc_buffer(self, nbytes: int) -> MetalBuffer:
+        req = max(16, int(nbytes))
+        if self._mesh0 is not None:
+            if not self._mesh0_extents:
+                self.ensure_mesh0_extents()
+            ptr, alloc_bytes, base_page, npages = self._mesh0.alloc_aligned(req)
+            ctypes.memset(ptr, 0, alloc_bytes)
+            return self._wrap_mesh0_run(ptr, alloc_bytes, base_page, npages)
+        h = int(self._rt.msg_ptr_u64_u64(self.device_handle, self._rt.sel(b"newBufferWithLength:options:"), req, _MTL_RESOURCE_STORAGE_MODE_SHARED) or 0)
+        if not h:
+            raise RuntimeError(f"newBufferWithLength:{req} failed")
+        ptr = int(self._rt.msg_ptr(h, self._rt.sel(b"contents")) or 0)
+        if not ptr:
+            self._rt.release(h)
+            raise RuntimeError("MTLBuffer contents returned NULL")
+        ctypes.memset(ptr, 0, req)
+        return MetalBuffer(h, req, ptr)
+
+    def defrag_gather_pages(self, src_pages: Sequence[int]) -> MetalBuffer:
+        if self._mesh0 is None:
+            raise RuntimeError("defrag_gather_pages requires an attached /mesh0 arena")
+        if not self._mesh0_extents:
+            self.ensure_mesh0_extents()
+        ptr, alloc_bytes, base_page, npages = self._mesh0.defrag_gather(src_pages)
+        return self._wrap_mesh0_run(ptr, alloc_bytes, base_page, npages)
 
     def new_shared_event(self) -> MetalSharedEvent:
         h = int(self._rt.msg_ptr(self.device_handle, self._rt.sel(b"newSharedEvent")) or 0)
@@ -742,10 +810,18 @@ class MetalDevice:
                 self._rt.release(lib)
             return pipes
 
-    def new_command_encoder(self) -> MetalCommandEncoder:
-        return MetalCommandEncoder(self)
+    def new_command_encoder(self, *, resident_resources: tuple[Any, int] | None = None) -> MetalCommandEncoder:
+        return MetalCommandEncoder(self, resident_resources=resident_resources)
 
     def close(self) -> None:
+        if self._mesh0_extent_va_buf is not None:
+            self._mesh0_extent_va_buf.close()
+            self._mesh0_extent_va_buf = None
+        for eb in self._mesh0_extents:
+            eb.close()
+        self._mesh0_extents = ()
+        self._mesh0_extent_vas = ()
+        self._mesh0_extent_res = None
         if self._mesh0 is not None:
             self._mesh0.close()
             self._mesh0 = None
@@ -1601,7 +1677,7 @@ class CompiledMetalSolvedGraph:
             )
 
         blob, (kick_nm, fold_nm) = compile_mesh0_direct_transfer_metallib(dtype=dtype_str, monoid_kind=mk, validate=True)
-        pmap = self.device.compile_metallib_pipelines(blob, (kick_nm, fold_nm), target_arch=self.node_arch.sku_id, toolchain_hash="mesh0_direct_ring")
+        pmap = self.device.compile_metallib_pipelines(blob, (kick_nm, fold_nm), target_arch=self.node_arch.sku_id, toolchain_hash="mesh0_direct_ring_ext1g")
         self._pipelines.extend(pmap.values())
 
         out_dispatches: list[_MetalKernelDispatch] = []
@@ -1627,12 +1703,11 @@ class CompiledMetalSolvedGraph:
         fold_gen = tuple(
             (
                 (0, session.table_buf, session.table_bias),
-                (1, session.arena0_buf, session.arena0_bias),
-                (2, session.arena1_buf, session.arena1_bias),
-                (3, crossing.tx_bufs[g], 0),
-                (4, out_b.buf, out_b.offset),
-                (5, crossing.land_idx_bufs[g], 0),
-                (6, crossing.await_cfg_bufs[g], 0),
+                (1, session.extent_va_buf, 0),
+                (2, crossing.tx_bufs[g], 0),
+                (3, out_b.buf, out_b.offset),
+                (4, crossing.land_idx_bufs[g], 0),
+                (5, crossing.await_cfg_bufs[g], 0),
             )
             for g in range(self._gen_slots)
         )
@@ -1706,7 +1781,8 @@ class CompiledMetalSolvedGraph:
         if self._direct_ring is not None:
             self._direct_ring.prepare_step(step_gen)
 
-        enc = self.device.new_command_encoder()
+        res_ext = self.device.mesh0_extent_resources if self._direct_ring is not None else None
+        enc = self.device.new_command_encoder(resident_resources=res_ext)
         if step_gen > 0:
             enc.encode_wait_event(self._step_event, step_gen)
         has_gpu = False
@@ -1722,7 +1798,7 @@ class CompiledMetalSolvedGraph:
             elif d.host_fn is not None:
                 if has_gpu:
                     enc.commit_async().wait()
-                    enc = self.device.new_command_encoder()
+                    enc = self.device.new_command_encoder(resident_resources=res_ext)
                     has_gpu = False
                 d.host_fn()
             else:

@@ -115,6 +115,14 @@ wire_check() {
     if [ "$(id -u)" = 0 ]; then sysctl -w vm.global_user_wire_limit="$want"
     else sudo -n sysctl -w vm.global_user_wire_limit="$want"; fi
   fi
+  gpu_mb=$(( (region_bytes + 4294967296) / 1048576 ))
+  max_gpu_mb=$(( (memory - 4294967296) / 1048576 ))
+  [ "$gpu_mb" -le "$max_gpu_mb" ] || gpu_mb=$max_gpu_mb
+  cur_gpu_mb=$(sysctl -n iogpu.wired_limit_mb 2>/dev/null || echo 0)
+  if [ "$gpu_mb" -gt 0 ] && [ "$cur_gpu_mb" -lt "$gpu_mb" ]; then
+    if [ "$(id -u)" = 0 ]; then sysctl -w iogpu.wired_limit_mb="$gpu_mb" >/dev/null 2>&1 || true
+    else sudo -n sysctl -w iogpu.wired_limit_mb="$gpu_mb" >/dev/null 2>&1 || true; fi
+  fi
 }
 
 # the job's definition put in place (tag bin/mesh-launchd-agent.sh: parsed before it replaces the one in place;
