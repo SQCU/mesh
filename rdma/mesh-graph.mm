@@ -4793,7 +4793,8 @@ struct mesh_graph {
   NSUInteger arena_bias = 0;
   id<MTLBuffer> tx_slab_buf = nil;
   NSUInteger tx_slab_bias = 0;
-  uint32_t tx_slab_base_page = 0;
+  uint32_t tx_slab_base_page = MESH_PAGE_NONE;
+  uint32_t tx_slab_pages = 0;
   id<MTLBuffer> db_buf = nil;
   Doorbell *db = nullptr;
   int gpu_ring_id = -1;
@@ -15538,6 +15539,7 @@ int mesh_graph_compile(mesh_graph_t *g) {
         const uintptr_t tx_aln = tx_addr & ~static_cast<uintptr_t>(16383u);
         const size_t tx_bytes = ((static_cast<size_t>(total_tx_pages) * MESH_PAGE_BYTES + (tx_addr - tx_aln) + 16383u) & ~static_cast<size_t>(16383u));
         g->tx_slab_base_page = tx_base_page;
+        g->tx_slab_pages = total_tx_pages;
         g->tx_slab_bias = static_cast<NSUInteger>(tx_addr - tx_aln);
         g->tx_slab_buf = [g->dev newBufferWithBytesNoCopy:reinterpret_cast<void *>(tx_aln)
                                                   length:tx_bytes
@@ -15554,7 +15556,11 @@ int mesh_graph_compile(mesh_graph_t *g) {
       mesh_clear_indices(&g->ctx, my_all_land.data(), total_land_idx);
 
       std::vector<uint32_t> gathered(static_cast<size_t>(g->world_size) * total_land_idx, 0);
-      if (mesh0_allgather(g, my_all_land.data(), gathered.data(), total_land_idx * sizeof(uint32_t)) != 0) return -1;
+      if (mesh0_allgather(g, my_all_land.data(), gathered.data(), total_land_idx * sizeof(uint32_t)) != 0) {
+        mesh_clear_indices(&g->ctx, my_all_land.data(), total_land_idx);
+        mesh_free_indices(&g->ctx, my_all_land.data(), total_land_idx);
+        return -1;
+      }
 
       std::vector<id<MTLBuffer>> slab_land_bufs(slabs.size(), nil);
       for (size_t si = 0; si < slabs.size(); ++si) {
@@ -16464,6 +16470,14 @@ void mesh_graph_destroy(mesh_graph_t *g) {
       }
       std::unordered_set<uint32_t> released_pages;
       std::unordered_set<uint32_t> released_land;
+      if (g->tx_slab_base_page != MESH_PAGE_NONE && g->tx_slab_pages > 0u) {
+        for (uint32_t k = 0; k < g->tx_slab_pages; k++) {
+          const uint32_t pg = g->tx_slab_base_page + k;
+          if (released_pages.insert(pg).second) mesh_release(&g->ctx, pg);
+        }
+        g->tx_slab_base_page = MESH_PAGE_NONE;
+        g->tx_slab_pages = 0u;
+      }
       for (auto &c : g->crossings) {
         if (c.src_base_page != MESH_PAGE_NONE) {
           for (uint32_t k = 0; k < c.total_src_pages; k++) {

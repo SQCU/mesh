@@ -1378,25 +1378,30 @@ class InterconnectFabric:
         hop_latency_us: Optional[float] = None,
         fabric_id: str = "live_mesh_stat",
         num_virtual_channels: int = 8,
+        consensus: bool = True,
     ) -> "InterconnectFabric":
         """Build an exact ``InterconnectFabric`` directly from live ``mesh-stat`` JSON.
 
-        Transduces per-peer live measured ``rate_gbs``, ``hop_alpha_us``, ``post_alpha_us``,
-        and ``dma_caps`` directly from ``/mesh0`` with zero hardcoded TB5/15us distortion.
+        When ``consensus=True`` (default, required for multi-rank compilation), link bandwidths
+        and latencies are derived strictly from the globally consistent ``map.links`` topology
+        and ``DmaDriverCaps.consensus_caps()`` so all ranks synthesize identical collective plans.
+        When ``consensus=False``, overlays local-port EWMA ``rate_gbs`` / ``hop_alpha_us``.
         """
-        caps = DmaDriverCaps.from_mesh_stat(stat)
+        raw_caps = DmaDriverCaps.from_mesh_stat(stat)
+        caps = raw_caps.consensus_caps() if consensus else raw_caps
         local_node = int(stat.get("node", 0))
         peer_obs: dict[tuple[int, int], tuple[float, float]] = {}
-        for pr in (stat.get("peers") or ()):
-            if not isinstance(pr, Mapping):
-                continue
-            pnode = int(pr.get("node", 0))
-            if pnode <= 0:
-                continue
-            r_obs = float(pr.get("rate_gbs", 0.0))
-            h_obs = float(pr.get("hop_alpha_us", 0.0))
-            peer_obs[(local_node, pnode)] = (r_obs, h_obs)
-            peer_obs[(pnode, local_node)] = (r_obs, h_obs)
+        if not consensus:
+            for pr in (stat.get("peers") or ()):
+                if not isinstance(pr, Mapping):
+                    continue
+                pnode = int(pr.get("node", 0))
+                if pnode <= 0:
+                    continue
+                r_obs = float(pr.get("rate_gbs", 0.0))
+                h_obs = float(pr.get("hop_alpha_us", 0.0))
+                peer_obs[(local_node, pnode)] = (r_obs, h_obs)
+                peer_obs[(pnode, local_node)] = (r_obs, h_obs)
 
         eff_default_lat = (
             float(hop_latency_us)
@@ -1404,11 +1409,16 @@ class InterconnectFabric:
             else float(caps.hop_alpha_us)
         )
         m = stat.get("map") or {}
-        raw_links = m.get("links") or ()
+        raw_links = sorted(
+            (
+                (min(int(e[0]), int(e[1])), max(int(e[0]), int(e[1])),
+                 float(e[2]) if (len(e) > 2 and e[2] is not None) else 40e9)
+                for e in (m.get("links") or ())
+            ),
+            key=lambda t: (t[0], t[1], t[2]),
+        )
         links: list[InterconnectLink] = []
-        for i, entry in enumerate(raw_links):
-            u, v = int(entry[0]), int(entry[1])
-            bps = float(entry[2]) if (len(entry) > 2 and entry[2] is not None) else 40e9
+        for i, (u, v, bps) in enumerate(raw_links):
             obs_r, obs_h = peer_obs.get((u, v), (0.0, 0.0))
             if cable_bw_gbs is not None:
                 bw = max(0.05, float(cable_bw_gbs) * (bps / 40e9))
