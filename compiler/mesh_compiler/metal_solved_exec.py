@@ -1669,7 +1669,7 @@ class CompiledMetalSolvedGraph:
             )
 
         blob, (kick_nm, fold_nm) = compile_mesh0_direct_transfer_metallib(dtype=dtype_str, monoid_kind=mk, validate=True)
-        pmap = self.device.compile_metallib_pipelines(blob, (kick_nm, fold_nm), target_arch=self.node_arch.sku_id, toolchain_hash="mesh0_direct_ring_ext1g")
+        pmap = self.device.compile_metallib_pipelines(blob, (kick_nm, fold_nm), target_arch=self.node_arch.sku_id, toolchain_hash="mesh0_direct_ring_ext1g_v2")
         self._pipelines.extend(pmap.values())
 
         out_dispatches: list[_MetalKernelDispatch] = []

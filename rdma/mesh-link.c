@@ -1863,25 +1863,36 @@ static int nhi_poll_rx(struct link *l,uint32_t served,struct ibv_wc *done,int ca
   struct mesh_nhi_chan *ch=&l->nhi[0];
   const uint16_t mask=ch->mask;
   int count=0;
+  int fenced=0;
   const int lim=cap<64?cap:64;
   while(count<lim && ch->rx_cons!=ch->rx_prod){
+    const uint16_t base=ch->rx_cons;
     uint32_t nf=0u;
     int incomplete=0;
+    uint32_t fctrl[8];
     for(uint32_t k=0u;k<8u;k++){
-      const uint16_t idx=(uint16_t)((ch->rx_cons+k)&mask);
+      const uint16_t idx=(uint16_t)((base+k)&mask);
       const uint32_t fc=__atomic_load_n(&ch->rx_ring[idx].ctrl,__ATOMIC_RELAXED);
       if((fc&MESH_NHI_CTRL_DD)==0u){incomplete=1;break;}
+      fctrl[k]=fc;
       if((fc&0xF000u)==MESH_NHI_CTRL_EOF3){nf=k+1u;break;}
     }
     if(incomplete)break;
-    __asm__ volatile("dmb ishld" ::: "memory");
+    if(!fenced){__asm__ volatile("dmb ishld" ::: "memory");fenced=1;}
     if(nf==2u){
-      l->nhi_rx_pkt_pgs[count][0]=l->nhi_rx_pg[ch->rx_cons];
-      l->nhi_rx_pkt_pgs[count][1]=l->nhi_rx_pg[(ch->rx_cons+1u)&mask];
-      uint32_t l0=0,l1=0,re=0;
-      mesh_nhi_rx_harvest_2frag(ch,&l0,&l1,&re);
+      const uint16_t i1=(uint16_t)((base+1u)&mask);
+      l->nhi_rx_pkt_pgs[count][0]=l->nhi_rx_pg[base];
+      l->nhi_rx_pkt_pgs[count][1]=l->nhi_rx_pg[i1];
+      const uint32_t c0=fctrl[0],c1=fctrl[1];
+      const uint32_t e0=ch->rx_ring[base].err,e1=ch->rx_ring[i1].err;
+      const uint32_t l0=(c0&0xFFFu)?(c0&0xFFFu):4096u;
+      const uint32_t l1=(c1&0xFFFu)?(c1&0xFFFu):4096u;
+      const int bad=(e0!=0u || e1!=0u ||
+                     ((c0|c1)&(MESH_NHI_CTRL_CRC_ERR|MESH_NHI_CTRL_RS))!=0u ||
+                     (c0&0xF000u)==MESH_NHI_CTRL_EOF3 || (c1&0xF000u)!=MESH_NHI_CTRL_EOF3);
+      ch->rx_cons=(uint16_t)((base+2u)&mask);
       l->nhi_rx_h+=1u;
-      const int ok=(re==0u && l0>0u && l1>0u && l0<=MESH_PAGE_BYTES && l1<=MESH_PAGE_BYTES);
+      const int ok=(!bad && l0>0u && l1>0u && l0<=MESH_PAGE_BYTES && l1<=MESH_PAGE_BYTES);
       done[count]=(struct ibv_wc){
         .wr_id=(uint64_t)count,
         .status=ok?IBV_WC_SUCCESS:IBV_WC_GENERAL_ERR,
@@ -1891,13 +1902,20 @@ static int nhi_poll_rx(struct link *l,uint32_t served,struct ibv_wc *done,int ca
       };
       count++;
     }else if(nf==8u){
-      for(uint32_t k=0u;k<8u;k++)l->nhi_rx_pkt_pgs[count][k]=l->nhi_rx_pg[(ch->rx_cons+k)&mask];
-      uint32_t rb=0,re=0;
-      mesh_nhi_rx_harvest_nfrag(ch,8u,&rb,&re);
+      uint32_t rb=0u,bad=0u;
+      for(uint32_t k=0u;k<8u;k++){
+        const uint16_t idx=(uint16_t)((base+k)&mask);
+        l->nhi_rx_pkt_pgs[count][k]=l->nhi_rx_pg[idx];
+        const uint32_t fc=fctrl[k];
+        const uint32_t fe=ch->rx_ring[idx].err;
+        rb+=(fc&0xFFFu)?(fc&0xFFFu):4096u;
+        bad|=fe | (fc&(MESH_NHI_CTRL_CRC_ERR|MESH_NHI_CTRL_RS));
+      }
+      ch->rx_cons=(uint16_t)((base+8u)&mask);
       l->nhi_rx_h+=4u;
       done[count]=(struct ibv_wc){
         .wr_id=(uint64_t)count,
-        .status=(re!=0u || rb!=8u*MESH_PAGE_BYTES)?IBV_WC_GENERAL_ERR:IBV_WC_SUCCESS,
+        .status=(bad!=0u || rb!=8u*MESH_PAGE_BYTES)?IBV_WC_GENERAL_ERR:IBV_WC_SUCCESS,
         .byte_len=rb,
         .qp_num=l->qpn[1],
       };

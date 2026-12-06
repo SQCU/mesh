@@ -699,7 +699,49 @@ st_x:
     ru_ir, rv = _unpack("%rw", "rv")
     phis_pf = "\n".join(f"  %pa{k} = phi float [ {lv[k]}, %fl_b ], [ %cb{k}, %pf_l ]" for k in range(n_el))
     comb_ir = "\n".join(_comb(f"%pa{k}", rv[k], f"%cb{k}") for k in range(n_el))
-    store_blocks: list[str] = []
+    if is_f32:
+        pack_fast = (
+            "  %pf0 = bitcast float %pa0 to i32\n"
+            "  %pf1 = bitcast float %pa1 to i32\n"
+            "  %pz0 = zext i32 %pf0 to i64\n"
+            "  %pz1 = zext i32 %pf1 to i64\n"
+            "  %ps1 = shl nuw i64 %pz1, 32\n"
+            "  %pw = or i64 %pz0, %ps1\n"
+            "  %op64 = bitcast float addrspace(1)* %OUT to i64 addrspace(1)*\n"
+            "  %opw = getelementptr inbounds i64, i64 addrspace(1)* %op64, i64 %lqw\n"
+            "  store i64 %pw, i64 addrspace(1)* %opw, align 8\n"
+        )
+    else:
+        pack_fast = (
+            "  %pb0 = fptrunc float %pa0 to bfloat\n"
+            "  %pb1 = fptrunc float %pa1 to bfloat\n"
+            "  %pb2 = fptrunc float %pa2 to bfloat\n"
+            "  %pb3 = fptrunc float %pa3 to bfloat\n"
+            "  %pu0 = bitcast bfloat %pb0 to i16\n"
+            "  %pu1 = bitcast bfloat %pb1 to i16\n"
+            "  %pu2 = bitcast bfloat %pb2 to i16\n"
+            "  %pu3 = bitcast bfloat %pb3 to i16\n"
+            "  %pz0 = zext i16 %pu0 to i64\n"
+            "  %pz1 = zext i16 %pu1 to i64\n"
+            "  %pz2 = zext i16 %pu2 to i64\n"
+            "  %pz3 = zext i16 %pu3 to i64\n"
+            "  %ps1 = shl nuw i64 %pz1, 16\n"
+            "  %ps2 = shl nuw i64 %pz2, 32\n"
+            "  %ps3 = shl nuw i64 %pz3, 48\n"
+            "  %po01 = or i64 %pz0, %ps1\n"
+            "  %po23 = or i64 %ps2, %ps3\n"
+            "  %pw = or i64 %po01, %po23\n"
+            "  %op64 = bitcast bfloat addrspace(1)* %OUT to i64 addrspace(1)*\n"
+            "  %opw = getelementptr inbounds i64, i64 addrspace(1)* %op64, i64 %lqw\n"
+            "  store i64 %pw, i64 addrspace(1)* %opw, align 8\n"
+        )
+    store_blocks: list[str] = [
+        f"  %eb_end = add nuw i64 %eb, {n_el}\n"
+        f"  %wo_full = icmp ule i64 %eb_end, %tel64\n"
+        f"  br i1 %wo_full, label %wo_fast, label %wo_slow\n"
+        f"wo_fast:\n{pack_fast}  br label %wo_done\n"
+        f"wo_slow:"
+    ]
     for k in range(n_el):
         eidx = "%eb" if k == 0 else f"%ei{k}"
         eidx_def = "" if k == 0 else f"  {eidx} = add nuw i64 %eb, {k}\n"
@@ -712,6 +754,7 @@ st_x:
             f"  br i1 %eok{k}, label %wo{k}_t, label %wo{k}_e\n"
             f"wo{k}_t:\n{st_op}\n  br label %wo{k}_e\nwo{k}_e:"
         )
+    store_blocks.append("  br label %wo_done\nwo_done:")
     stores_ir = "\n".join(store_blocks)
 
     ir_fold = f"""
