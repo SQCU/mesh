@@ -17,6 +17,14 @@ import hashlib
 import struct
 from typing import Any
 
+from .air_emitter import (
+    AirKernelSpec,
+    AirModuleBuilder,
+    _emit_air_pub_epilogue_ir,
+    compile_air_metallib,
+)
+from .air_target import AirCapability, resolve_air_capability
+
 _MESH_PAGE_BYTES = 4096
 _MTL_PAGE_ALIGN = 16384
 _MESH_PAGE_NONE = 0xFFFFFFFF
@@ -572,8 +580,275 @@ class Mesh0DirectRingSession:
             self._coord = 0
 
 
+def compile_mesh0_direct_transfer_metallib(
+    cap: AirCapability | None = None,
+    *,
+    dtype: str = "bf16",
+    monoid_kind: str = "c0_sum",
+    validate: bool = True,
+) -> tuple[bytes, tuple[str, str]]:
+    """Compile pure-AIR64 waitless `/mesh0` DIRECT_RING stage-kick + page-streaming await-fold kernels."""
+    resolved = cap or resolve_air_capability()
+    if resolved is None:
+        raise RuntimeError("No profiled Apple Silicon AirCapability available for current host")
+    is_f32 = str(dtype).strip().lower() in ("f32", "fp32", "float32")
+    mk = str(monoid_kind).strip().lower()
+    if mk not in ("c0_sum", "c0_max", "c0_min", "overwrite"):
+        raise ValueError(f"Unsupported /mesh0 direct await-fold monoid_kind={monoid_kind!r}")
+    out_ty = "float" if is_f32 else "bfloat"
+    tag = f"{'f32' if is_f32 else 'bf16'}_{mk}"
+    kick_name = f"air_mesh0_direct_stage_kick_{tag}"
+    fold_name = f"air_mesh0_await_fold_{tag}"
+
+    # 1. Stage-and-kick: coalesced 32-lane system-coherent copy + strip DIRECT_RING doorbell.
+    k_args = (
+        ("buf_r", "i64", "SRC"),
+        ("buf_rw", "i64", "TX"),
+        ("buf_rw", "i64", "pub_ring"),
+        ("buf_rw", "i32", "pub_done"),
+        ("buf_r", "i32", "pub_cfg"),
+        ("tid", "", "tid"),
+        ("group_u1", "", "group"),
+    )
+    ir_kick = f"""
+define void @{kick_name}(i64 addrspace(1)* nocapture noundef readonly %SRC, i64 addrspace(1)* noundef %TX, i64 addrspace(1)* noundef %pub_ring, i32 addrspace(1)* noundef %pub_done, i32 addrspace(1)* nocapture noundef readonly %pub_cfg, i32 noundef %tid, i32 noundef %group) local_unnamed_addr #0 {{
+entry:
+  %tqp = getelementptr inbounds i32, i32 addrspace(1)* %pub_cfg, i64 3
+  %tqw = load i32, i32 addrspace(1)* %tqp, align 4
+  %pg64 = zext i32 %group to i64
+  %pg_qw = shl nuw i64 %pg64, 9
+  %tqw64 = zext i32 %tqw to i64
+  br label %st_h
+st_h:
+  %it = phi i32 [ 0, %entry ], [ %it_n, %st_l ]
+  %it_ok = icmp ult i32 %it, 16
+  br i1 %it_ok, label %st_b, label %st_x
+st_b:
+  %it5 = shl nuw i32 %it, 5
+  %qin = or i32 %it5, %tid
+  %q64 = zext i32 %qin to i64
+  %qidx = add nuw i64 %pg_qw, %q64
+  %qok = icmp ult i64 %qidx, %tqw64
+  br i1 %qok, label %st_cp, label %st_l
+st_cp:
+  %sp = getelementptr inbounds i64, i64 addrspace(1)* %SRC, i64 %qidx
+  %sv = load i64, i64 addrspace(1)* %sp, align 8
+  %dp = getelementptr inbounds i64, i64 addrspace(1)* %TX, i64 %qidx
+  call void @air.store.system_coherent.volatile.i64.p1i64(i64 %sv, i64 addrspace(1)* noundef align 8 %dp) #9
+  br label %st_l
+st_l:
+  %it_n = add nuw i32 %it, 1
+  br label %st_h
+st_x:
+{_emit_air_pub_epilogue_ir('%group', pfx='skpub')}  ret void
+}}
+"""
+    sp_kick = AirKernelSpec(kick_name, "air_dyn", 32, k_args)
+
+    # 2. Page-streaming in-GPU W[land_idx] spin-await + 2-bank coherent arena load + monoid fold.
+    # TABLE, ARENA0, ARENA1, LOCAL_IN MUST be buf_rw (no readonly) so AGX never RO-caches live DMA words.
+    f_args = (
+        ("buf_rw", "i64", "TABLE"),
+        ("buf_rw", "i64", "ARENA0"),
+        ("buf_rw", "i64", "ARENA1"),
+        ("buf_rw", "i64", "LOCAL_IN"),
+        ("buf_w", out_ty, "OUT"),
+        ("buf_r", "i32", "LAND_IDXS"),
+        ("buf_r", "i32", "CFG"),
+        ("lane", "", "lane"),
+        ("group_u1", "", "group"),
+    )
+    tg_sym = f"@tg_{fold_name}_phys"
+    n_el = 2 if is_f32 else 4
+
+    def _unpack(w_var: str, pfx: str) -> tuple[str, tuple[str, ...]]:
+        ls: list[str] = []
+        vs: list[str] = []
+        if is_f32:
+            for k in (0, 1):
+                if k == 0:
+                    sh = w_var
+                else:
+                    sh = f"%{pfx}_s{k}"
+                    ls.append(f"  {sh} = lshr i64 {w_var}, 32")
+                ls.append(f"  %{pfx}_u{k} = trunc i64 {sh} to i32")
+                ls.append(f"  %{pfx}_f{k} = bitcast i32 %{pfx}_u{k} to float")
+                vs.append(f"%{pfx}_f{k}")
+        else:
+            for k in (0, 1, 2, 3):
+                if k == 0:
+                    sh = w_var
+                else:
+                    sh = f"%{pfx}_s{k}"
+                    ls.append(f"  {sh} = lshr i64 {w_var}, {k * 16}")
+                ls.append(f"  %{pfx}_u{k} = trunc i64 {sh} to i16")
+                ls.append(f"  %{pfx}_b{k} = bitcast i16 %{pfx}_u{k} to bfloat")
+                ls.append(f"  %{pfx}_f{k} = fpext bfloat %{pfx}_b{k} to float")
+                vs.append(f"%{pfx}_f{k}")
+        return "\n".join(ls), tuple(vs)
+
+    def _comb(a: str, b: str, dst: str) -> str:
+        if mk == "c0_sum":
+            return f"  {dst} = fadd fast float {a}, {b}"
+        if mk == "c0_max":
+            return f"  {dst} = call fast float @air.fast_fmax.f32(float {a}, float {b}) #11"
+        if mk == "c0_min":
+            return f"  {dst}_lt = fcmp fast olt float {a}, {b}\n  {dst} = select i1 {dst}_lt, float {a}, float {b}"
+        return f"  {dst} = fadd fast float {b}, 0.000000e+00"
+
+    lu_ir, lv = _unpack("%lw", "lv")
+    ru_ir, rv = _unpack("%rw", "rv")
+    phis_pf = "\n".join(f"  %pa{k} = phi float [ {lv[k]}, %fl_b ], [ %cb{k}, %pf_l ]" for k in range(n_el))
+    comb_ir = "\n".join(_comb(f"%pa{k}", rv[k], f"%cb{k}") for k in range(n_el))
+    store_blocks: list[str] = []
+    for k in range(n_el):
+        eidx = "%eb" if k == 0 else f"%ei{k}"
+        eidx_def = "" if k == 0 else f"  {eidx} = add nuw i64 %eb, {k}\n"
+        if is_f32:
+            st_op = f"  %op{k} = getelementptr inbounds float, float addrspace(1)* %OUT, i64 {eidx}\n  store float %pa{k}, float addrspace(1)* %op{k}, align 4"
+        else:
+            st_op = f"  %ob{k} = fptrunc float %pa{k} to bfloat\n  %op{k} = getelementptr inbounds bfloat, bfloat addrspace(1)* %OUT, i64 {eidx}\n  store bfloat %ob{k}, bfloat addrspace(1)* %op{k}, align 2"
+        store_blocks.append(
+            f"{eidx_def}  %eok{k} = icmp ult i64 {eidx}, %tel64\n"
+            f"  br i1 %eok{k}, label %wo{k}_t, label %wo{k}_e\n"
+            f"wo{k}_t:\n{st_op}\n  br label %wo{k}_e\nwo{k}_e:"
+        )
+    stores_ir = "\n".join(store_blocks)
+
+    ir_fold = f"""
+{tg_sym} = internal addrspace(3) global [32 x i32] undef, align 16
+define void @{fold_name}(i64 addrspace(1)* noundef %TABLE, i64 addrspace(1)* noundef %ARENA0, i64 addrspace(1)* noundef %ARENA1, i64 addrspace(1)* noundef %LOCAL_IN, {out_ty} addrspace(1)* nocapture noundef writeonly %OUT, i32 addrspace(1)* nocapture noundef readonly %LAND_IDXS, i32 addrspace(1)* nocapture noundef readonly %CFG, i32 noundef %lane, i32 noundef %group) local_unnamed_addr #0 {{
+entry:
+  %c0p = getelementptr inbounds i32, i32 addrspace(1)* %CFG, i64 0
+  %exp_ep = load i32, i32 addrspace(1)* %c0p, align 4
+  %c1p = getelementptr inbounds i32, i32 addrspace(1)* %CFG, i64 1
+  %tot_el = load i32, i32 addrspace(1)* %c1p, align 4
+  %c2p = getelementptr inbounds i32, i32 addrspace(1)* %CFG, i64 2
+  %n_peers = load i32, i32 addrspace(1)* %c2p, align 4
+  %c3p = getelementptr inbounds i32, i32 addrspace(1)* %CFG, i64 3
+  %ppf = load i32, i32 addrspace(1)* %c3p, align 4
+  %c4p = getelementptr inbounds i32, i32 addrspace(1)* %CFG, i64 4
+  %bank_pg = load i32, i32 addrspace(1)* %c4p, align 4
+  %is0 = icmp eq i32 %lane, 0
+  br i1 %is0, label %aw_h, label %aw_sync
+aw_h:
+  %ap = phi i32 [ 0, %entry ], [ %ap_n, %aw_l ]
+  %ap_ok = icmp ult i32 %ap, %n_peers
+  br i1 %ap_ok, label %aw_b, label %aw_sync
+aw_b:
+  %pm = mul nuw i32 %ap, %ppf
+  %lo = add nuw i32 %pm, %group
+  %lo64 = zext i32 %lo to i64
+  %lip = getelementptr inbounds i32, i32 addrspace(1)* %LAND_IDXS, i64 %lo64
+  %lidx = load i32, i32 addrspace(1)* %lip, align 4
+  %li64 = zext i32 %lidx to i64
+  %tp = getelementptr inbounds i64, i64 addrspace(1)* %TABLE, i64 %li64
+  br label %spin_h
+spin_h:
+  %sp = phi i32 [ 0, %aw_b ], [ %sp_n, %spin_st ]
+  %wv = call i64 @air.load.system_coherent.volatile.i64.p1i64(i64 addrspace(1)* noundef align 8 %tp) #9
+  %wlo = trunc i64 %wv to i32
+  %wsh = lshr i64 %wv, 48
+  %wep = trunc i64 %wsh to i32
+  %nz = icmp ne i32 %wlo, 0
+  %nf = icmp ne i32 %wlo, -1
+  %lok = and i1 %nz, %nf
+  %eok = icmp eq i32 %wep, %exp_ep
+  %hit = and i1 %lok, %eok
+  br i1 %hit, label %spin_hit, label %spin_c
+spin_c:
+  %spm = and i32 %sp, 3
+  %spf = icmp eq i32 %spm, 0
+  br i1 %spf, label %spin_fn, label %spin_st
+spin_fn:
+  call void @air.atomic.fence(i32 1, i32 5, i32 3) #9
+  br label %spin_st
+spin_st:
+  %sp_n = add nuw i32 %sp, 1
+  %sp_more = icmp ult i32 %sp_n, 33554432
+  br i1 %sp_more, label %spin_h, label %spin_hit
+spin_hit:
+  %pp = sub i32 %wlo, 1
+  %ap64 = zext i32 %ap to i64
+  %tgp = getelementptr inbounds [32 x i32], [32 x i32] addrspace(3)* {tg_sym}, i64 0, i64 %ap64
+  store i32 %pp, i32 addrspace(3)* %tgp, align 4
+  br label %aw_l
+aw_l:
+  %ap_n = add nuw i32 %ap, 1
+  br label %aw_h
+aw_sync:
+  call void @air.wg.barrier(i32 2, i32 1) #15
+  call void @air.atomic.fence(i32 1, i32 5, i32 3) #9
+  %fpg64 = zext i32 %group to i64
+  %fpg_qw = shl nuw i64 %fpg64, 9
+  %tel64 = zext i32 %tot_el to i64
+  br label %fl_h
+fl_h:
+  %it = phi i32 [ 0, %aw_sync ], [ %it_n, %fl_l ]
+  %it_ok = icmp ult i32 %it, 16
+  br i1 %it_ok, label %fl_b, label %fl_x
+fl_b:
+  %fi5 = shl nuw i32 %it, 5
+  %fqin = or i32 %fi5, %lane
+  %fq64 = zext i32 %fqin to i64
+  %lqw = add nuw i64 %fpg_qw, %fq64
+  %lp = getelementptr inbounds i64, i64 addrspace(1)* %LOCAL_IN, i64 %lqw
+  %lw = call i64 @air.load.system_coherent.volatile.i64.p1i64(i64 addrspace(1)* noundef align 8 %lp) #9
+{lu_ir}
+  br label %pf_h
+pf_h:
+  %fp = phi i32 [ 0, %fl_b ], [ %fp_n, %pf_l ]
+{phis_pf}
+  %fp_ok = icmp ult i32 %fp, %n_peers
+  br i1 %fp_ok, label %pf_b, label %pf_x
+pf_b:
+  %fp64 = zext i32 %fp to i64
+  %ftgp = getelementptr inbounds [32 x i32], [32 x i32] addrspace(3)* {tg_sym}, i64 0, i64 %fp64
+  %rpp = load i32, i32 addrspace(3)* %ftgp, align 4
+  %ib0 = icmp ult i32 %rpp, %bank_pg
+  %rsub = sub i32 %rpp, %bank_pg
+  %rlp = select i1 %ib0, i32 %rpp, i32 %rsub
+  %rp64 = zext i32 %rlp to i64
+  %rqb = shl nuw i64 %rp64, 9
+  %rqw = add nuw i64 %rqb, %fq64
+  br i1 %ib0, label %ld_b0, label %ld_b1
+ld_b0:
+  %a0p = getelementptr inbounds i64, i64 addrspace(1)* %ARENA0, i64 %rqw
+  %a0v = call i64 @air.load.system_coherent.volatile.i64.p1i64(i64 addrspace(1)* noundef align 8 %a0p) #9
+  br label %ld_m
+ld_b1:
+  %a1p = getelementptr inbounds i64, i64 addrspace(1)* %ARENA1, i64 %rqw
+  %a1v = call i64 @air.load.system_coherent.volatile.i64.p1i64(i64 addrspace(1)* noundef align 8 %a1p) #9
+  br label %ld_m
+ld_m:
+  %rw = phi i64 [ %a0v, %ld_b0 ], [ %a1v, %ld_b1 ]
+{ru_ir}
+{comb_ir}
+  br label %pf_l
+pf_l:
+  %fp_n = add nuw i32 %fp, 1
+  br label %pf_h
+pf_x:
+  %eb = shl nuw i64 %lqw, {1 if is_f32 else 2}
+{stores_ir}
+  br label %fl_l
+fl_l:
+  %it_n = add nuw i32 %it, 1
+  br label %fl_h
+fl_x:
+  ret void
+}}
+"""
+    sp_fold = AirKernelSpec(fold_name, "air_dyn", 32, f_args)
+    mb = AirModuleBuilder(resolved, module_name=f"mesh0_direct_xfer_{tag}")
+    mb._register(sp_kick, ir_kick)
+    mb._register(sp_fold, ir_fold)
+    return compile_air_metallib(mb.build_ir(), resolved, validate=validate), (kick_name, fold_name)
+
+
 __all__ = [
     "DirectRingCrossing",
     "LiveMeshDmaCaps",
     "Mesh0DirectRingSession",
+    "compile_mesh0_direct_transfer_metallib",
 ]

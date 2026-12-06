@@ -1508,7 +1508,7 @@ class CompiledMetalSolvedGraph:
         if ck != "allreduce" or mk not in ("c0_sum", "c0_max", "c0_min", "overwrite"):
             raise RuntimeError(f"Unsupported multi-rank GPU DIRECT_RING collective kind={ck!r} monoid={mk!r} for {op.op_id!r}")
 
-        from .tile_air_lowering import compile_mesh0_direct_transfer_metallib
+        from .metal_direct_ring import compile_mesh0_direct_transfer_metallib
 
         session = self._ensure_direct_ring_session()
         in_dt = _edge_torch_dtype(op.in_state)
