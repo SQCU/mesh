@@ -287,7 +287,7 @@ int mesh_coord_barrier(struct mesh_coord *c, uint32_t timeout_ms) {
 				const struct coord_bar_msg *rm = (const struct coord_bar_msg *)ei.data;
 				if (rm->magic == MESH_COORD_MAGIC_BAR &&
 				    rm->comm_hash == c->comm_hash &&
-				    rm->seq == seq &&
+				    rm->seq >= seq &&
 				    rm->rank == (uint32_t)r) {
 					seen[r] = true;
 					n_seen++;
