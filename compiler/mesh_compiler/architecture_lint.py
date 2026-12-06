@@ -2,7 +2,7 @@
 """Architectural Regression Linter for ``mesh_compiler`` and ``rdma/``.
 
 Pure-Python stdlib static & dispatch-closure verifier (zero ``numpy``, zero
-``torch``, zero ``subprocess``) enforcing 18 architectural invariants split
+``torch``, zero ``subprocess``) enforcing 19 architectural invariants split
 into two tiers:
 
 - **Tier 1 (``hard_zero``)**: zero-tolerance architectural invariants
@@ -15,8 +15,8 @@ into two tiers:
   no opt-in solver shadow flags, zero SM120 eager PyTorch compute
   fallbacks, no silent broad ``except`` handlers in pure solver and
   transducer core modules, zero duplicate top-level public class names,
-  dtype hygiene in pure solver and transducer core modules, and zero
-  backend imports in core IR modules).
+  dtype hygiene in pure solver and transducer core modules, zero backend
+  imports in core IR modules, and no hidden policy ``os.environ`` overrides).
 - **Tier 2 (``ratchet``)**: monotonic shrinking per-file ceilings (monolith
   LoC caps).
 
@@ -187,6 +187,31 @@ OPT_IN_SOLVER_FLAG_ALLOWLIST: frozenset[str] = frozenset(
     {"architecture_lint.py", "ir_oracle.py"}
 )
 
+ALLOWED_LOCATOR_ENV_VARS: frozenset[str] = frozenset(
+    {
+        "DEVELOPER_DIR",
+        "MESH_AIR_DEVELOPER_DIR",
+        "MESH_GRAPH_LIB",
+        "MESH_GROUP",
+        "MESH_PROGRAM",
+        "INKLING2_SPEC_LIB",
+        "SM120_EP_IPC_LIB",
+        "SM120_FA4_OPS_LIB",
+        "SM120_CONTRACT_OPS_LIB",
+        "SM120_DRAFT_KERNELS_LIB",
+        "SM120_CUDART_LIB",
+        "SM120_CUDA_LIB",
+        "SM120_NVRTC_LIB",
+        "TMPDIR",
+        "HOME",
+        "PATH",
+        "CUDA_VISIBLE_DEVICES",
+        "METAL_DEVICE_WRAPPER_TYPE",
+    }
+)
+
+POLICY_ENV_VAR_EXCLUDED_MODULES: frozenset[str] = frozenset({"fx_metal.py"})
+
 # Tier 2 monotonic ratchet ceilings (filename -> max allowed LoC; unlisted = default cap).
 MONOLITH_LOC_DEFAULT_CEILING: int = 3500
 MONOLITH_LOC_SLACK_MARGIN: int = 300
@@ -256,7 +281,7 @@ class RuleReport:
 
 @dataclass(frozen=True)
 class ArchitectureLintReport:
-    """Aggregate report across all 18 architectural regression gates."""
+    """Aggregate report across all 19 architectural regression gates."""
 
     ok: bool
     rules: tuple[RuleReport, ...]
@@ -420,6 +445,9 @@ _EAGER_TORCH_PREFILTER_RE: re.Pattern[str] = re.compile(
 _CODEC_UNWRAP_PREFILTER_RE: re.Pattern[str] = re.compile(
     r"\bwhile\b[^\n]*\bisinstance\s*\("
 )
+_ENV_VAR_PREFILTER_RE: re.Pattern[str] = re.compile(
+    r"\b(?:environ|getenv)\b"
+)
 
 
 def _strip_c_comments_preserve_lines(text: str) -> str:
@@ -483,7 +511,7 @@ def _collect_type_names(node: ast.expr) -> set[str]:
 
 
 # ============================================================================
-# Tier 1 — Hard-Zero Gates (Rules 1-17)
+# Tier 1 — Hard-Zero Gates (Rules 1-18)
 # ============================================================================
 
 
@@ -1798,8 +1826,113 @@ def _check_zero_core_ir_backend_imports(
     )
 
 
+def _extract_env_call_literal_key(node: ast.Call) -> str | None:
+    if node.args and isinstance(node.args[0], ast.Constant) and isinstance(
+        node.args[0].value, str
+    ):
+        return node.args[0].value
+    for kw in node.keywords:
+        if (
+            kw.arg == "key"
+            and isinstance(kw.value, ast.Constant)
+            and isinstance(kw.value.value, str)
+        ):
+            return kw.value.value
+    return None
+
+
+def _is_environ_ref(node: ast.expr) -> bool:
+    chain = _dotted_chain(node)
+    return chain in ("os.environ", "environ")
+
+
+def _check_no_policy_env_var_overrides(
+    modules: Sequence[_ModuleEntry],
+) -> RuleReport:
+    rule = "no_policy_env_var_overrides"
+    violations: list[LintViolation] = []
+    checked = 0
+
+    for mod in modules:
+        if (
+            mod.name in POLICY_ENV_VAR_EXCLUDED_MODULES
+            or mod.name.startswith("test_")
+            or mod.name.endswith("_test.py")
+        ):
+            continue
+        checked += 1
+        if _ENV_VAR_PREFILTER_RE.search(mod.source) is None:
+            continue
+        for node in ast.walk(mod.tree):
+            env_key: str | None = None
+            kind = ""
+            lineno = 0
+            if isinstance(node, ast.Call):
+                fn = node.func
+                chain = _dotted_chain(fn)
+                if chain in ("os.getenv", "getenv"):
+                    env_key = _extract_env_call_literal_key(node)
+                    kind = f"{chain}(...)"
+                    lineno = node.lineno
+                elif (
+                    isinstance(fn, ast.Attribute)
+                    and fn.attr in ("get", "pop", "setdefault")
+                    and _is_environ_ref(fn.value)
+                ):
+                    env_key = _extract_env_call_literal_key(node)
+                    kind = f"os.environ.{fn.attr}(...)"
+                    lineno = node.lineno
+            elif isinstance(node, ast.Subscript) and _is_environ_ref(node.value):
+                if isinstance(node.slice, ast.Constant) and isinstance(
+                    node.slice.value, str
+                ):
+                    env_key = node.slice.value
+                    kind = "os.environ[...]"
+                    lineno = node.lineno
+            elif isinstance(node, ast.Compare):
+                if (
+                    isinstance(node.left, ast.Constant)
+                    and isinstance(node.left.value, str)
+                    and any(
+                        isinstance(op, (ast.In, ast.NotIn)) and _is_environ_ref(comp)
+                        for op, comp in zip(node.ops, node.comparators)
+                    )
+                ):
+                    env_key = node.left.value
+                    kind = "'...' in os.environ"
+                    lineno = node.lineno
+
+            if env_key is not None and env_key not in ALLOWED_LOCATOR_ENV_VARS:
+                violations.append(
+                    LintViolation(
+                        rule=rule,
+                        tier=TIER_HARD_ZERO,
+                        path=mod.rel_path,
+                        lineno=lineno,
+                        message=(
+                            f"forbidden policy env var '{env_key}' read via {kind} "
+                            "(use explicit solver/API parameter; only path/toolchain/"
+                            "rank-group locators are allowlisted)"
+                        ),
+                    )
+                )
+
+    violations.sort(key=lambda v: (v.path, v.lineno, v.message))
+    return RuleReport(
+        rule=rule,
+        tier=TIER_HARD_ZERO,
+        ok=len(violations) == 0,
+        checked=checked,
+        violations=tuple(violations),
+        detail=(
+            f"0 policy env-var overrides across {checked} modules "
+            f"({len(ALLOWED_LOCATOR_ENV_VARS)} locator keys allowlisted)"
+        ),
+    )
+
+
 # ============================================================================
-# Tier 2 — Monotonic Ratchet Gates (Rule 18)
+# Tier 2 — Monotonic Ratchet Gates (Rule 19)
 # ============================================================================
 
 
@@ -1925,13 +2058,13 @@ def run_architecture_lint(
     strict_ratchets: bool = False,
     check_dispatch_closure: bool = True,
 ) -> ArchitectureLintReport:
-    """Run all 18 architectural regression rules and return a frozen report."""
+    """Run all 19 architectural regression rules and return a frozen report."""
     t0 = time.perf_counter()
     root = (repo_root or default_repo_root()).resolve()
     modules = _load_python_modules(root)
 
     rules: tuple[RuleReport, ...] = (
-        # Tier 1: Hard-Zero Gates (17 rules)
+        # Tier 1: Hard-Zero Gates (18 rules)
         _check_zero_numpy_imports(modules),
         _check_zero_raw_sasser_cubins(modules),
         _check_single_fx_lifter(modules),
@@ -1952,6 +2085,7 @@ def run_architecture_lint(
         _check_zero_duplicate_core_class_names(modules),
         _check_dtype_hygiene_in_solvers(modules),
         _check_zero_core_ir_backend_imports(modules),
+        _check_no_policy_env_var_overrides(modules),
         # Tier 2: Monotonic Ratchet Gates (1 rule)
         _check_monolith_loc_ratchet(
             modules,
@@ -2009,6 +2143,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 __all__ = [
+    "ALLOWED_LOCATOR_ENV_VARS",
     "ArchitectureLintReport",
     "BACKEND_MODULE_EXACT",
     "BACKEND_MODULE_PREFIXES",
@@ -2026,6 +2161,7 @@ __all__ = [
     "MONOLITH_LOC_DEFAULT_CEILING",
     "MONOLITH_LOC_SLACK_MARGIN",
     "OPT_IN_SOLVER_FLAG_ALLOWLIST",
+    "POLICY_ENV_VAR_EXCLUDED_MODULES",
     "RAW_SASSER_ALLOWLIST",
     "RDMA_SOURCE_EXTENSIONS",
     "RuleReport",

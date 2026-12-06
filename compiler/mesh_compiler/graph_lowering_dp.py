@@ -48,6 +48,7 @@ from .basis_gauge_types import (
     MonoidKind,
     RopeBasis,
     ScanGainMode,
+    SyncEdge,
     UNIT_GAUGE_TYPE,
     UnitGauge,
     check_add,
@@ -56,6 +57,7 @@ from .basis_gauge_types import (
     check_c2_affine_scan,
     check_c2_matrix_scan,
     check_rms_norm,
+    derive_sync_edges_from_ops,
     parse_scan_gain_mode,
 )
 from .bisim_rewrites import canonicalize_graph_via_egraph
@@ -2553,6 +2555,7 @@ class SolvedTileGraph:
     egraph_report: Any = None
     extensive_digest: str | None = None
     timing_duals_summary: dict[str, dict[str, Any]] | None = None
+    sync_edges: tuple[SyncEdge, ...] = ()
 
     def to_page_table_entry(
         self,
@@ -2593,6 +2596,7 @@ class SolvedTileGraph:
             ),
             "extensive_digest": self.extensive_digest,
             "timing_duals_summary": self.timing_duals_summary,
+            "sync_edge_count": len(self.sync_edges),
             "fused_seam_count": int(self.fused_seam_count),
             "materialized_seam_count": int(self.materialized_seam_count),
             "eliminated_seam_bytes": int(self.eliminated_seam_bytes),
@@ -3382,6 +3386,8 @@ def compile_to_solved_tile_graph(
 
     fused_seam_count = sum(1 for s in dp_plan.seams if s.fused)
     materialized_seam_count = sum(1 for op in final_ops if op.is_inserted_seam)
+    is_apple_node = "metal" in node.backend.lower() or node.backend.lower().startswith(("as5", "apple"))
+    sync_edges = derive_sync_edges_from_ops(final_ops, is_apple=is_apple_node)
 
     return SolvedTileGraph(
         node_sku=node.sku_id,
@@ -3404,6 +3410,7 @@ def compile_to_solved_tile_graph(
         egraph_report=egraph_report,
         extensive_digest=eff_digest,
         timing_duals_summary=eff_duals_summary,
+        sync_edges=sync_edges,
     )
 
 

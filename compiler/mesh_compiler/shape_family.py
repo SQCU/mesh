@@ -365,6 +365,7 @@ def compile_symbolic_shape_family(
     rank: int = 0,
     comm_id: str = "sym_family",
     wire_mode: str | None = None,
+    wire_codec: str | None = None,
     lib_path: str | pathlib.Path | None = None,
     hardware: str = "m5_ultra",
     kv_policy: MixedKVPolicy | None = None,
@@ -374,8 +375,6 @@ def compile_symbolic_shape_family(
     absorb_kv_buffers: tuple[str, ...] = (),
 ) -> CompiledShapeFamily:
     """Lift `mod` ONCE into a fail-closed affine symbolic `MeshIRGraph` and return a `CompiledShapeFamily`."""
-    import os
-
     max_s = int(max_size)
     min_s = int(min_size)
     if probe_sizes is None:
@@ -388,7 +387,7 @@ def compile_symbolic_shape_family(
     else:
         s1, s2 = int(probe_sizes[0]), int(probe_sizes[1])
 
-    wm_str = wire_mode or os.environ.get("MESH_FX_WIRE", "auto")
+    wm_str = wire_mode or wire_codec or "auto"
     wm_int = WIRE_MODE_MAP[wm_str]
 
     ep1 = torch.export.export(mod, make_sample_inputs(s1))

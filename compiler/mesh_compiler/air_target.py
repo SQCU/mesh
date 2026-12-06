@@ -113,7 +113,7 @@ def detect_host_sme_units() -> int:
         p_cores = int(out)
         if p_cores > 0:
             return max(1, p_cores // 4)
-    except Exception:
+    except (OSError, subprocess.SubprocessError, ValueError):
         pass
     return 0
 
@@ -133,7 +133,7 @@ def detect_host_ane_cores() -> int:
             return 32
         if p_cores > 0:
             return 16
-    except Exception:
+    except (OSError, subprocess.SubprocessError, ValueError):
         pass
     return 0
 
@@ -151,7 +151,7 @@ def detect_host_gpu_cores() -> int:
         m = re.search(r"Total Number of Cores:\s*(\d+)", out)
         if m:
             return int(m.group(1))
-    except Exception:
+    except (OSError, subprocess.SubprocessError, ValueError):
         pass
     return 0
 
@@ -184,7 +184,7 @@ def query_host_wired_headroom_bytes(
             if mb > 0:
                 limit_bytes = mb * 1024 * 1024
                 return max(0, limit_bytes - int(resident_weight_bytes) - int(mesh0_arena_bytes) - extra_margin)
-        except Exception:
+        except (OSError, subprocess.SubprocessError, ValueError):
             continue
     return None
 
@@ -201,7 +201,7 @@ def detect_host_identity() -> Tuple[str, str, str]:
         build_ver = subprocess.check_output(
             ["sw_vers", "-buildVersion"], text=True, stderr=subprocess.DEVNULL
         ).strip()
-    except Exception:
+    except (OSError, subprocess.SubprocessError):
         pass
 
     gpu_name = ""
@@ -215,7 +215,7 @@ def detect_host_identity() -> Tuple[str, str, str]:
         m = re.search(r"Chipset Model:\s*(.+)", out)
         if m:
             gpu_name = m.group(1).strip()
-    except Exception:
+    except (OSError, subprocess.SubprocessError):
         pass
     return prod_ver, build_ver, gpu_name
 
@@ -408,7 +408,7 @@ def find_air_toolchain(developer_dir: Optional[str] = None) -> Optional[AirToolc
                 text=True,
                 stderr=subprocess.DEVNULL,
             ).strip()
-        except Exception:
+        except (OSError, subprocess.SubprocessError):
             continue
         tdir = os.path.dirname(metal_path)
         air_as = os.path.join(tdir, "air-as")

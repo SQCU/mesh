@@ -27,6 +27,20 @@ from typing import Any, Iterator
 
 import torch
 
+from .algebra import ALG_C0_COMM, ALG_C1_LIFTED, ALG_C2_INTERVAL
+from .basis_gauge_types import check_tile_transfer_edge
+from .codec_algebra import CodecExpr
+from .fabric_flow_ir import (
+    WIRE_CODEC_BF16,
+    WIRE_CODEC_HAD6_PK,
+    WIRE_CODEC_HAD8,
+    WIRE_CODEC_HAD8_GATHER,
+    WIRE_CODEC_RAW_U8,
+    MemorySpace,
+    Placement,
+    TileTransferEdge,
+    WireCodecSpec,
+)
 from .graph_lowering_dp import (
     EdgeReprState,
     SolvedTileEdge,
@@ -43,7 +57,7 @@ from .solver_dispatch import (
     extract_indirect_grid_spec,
     lower_solved_tile_graph,
 )
-from .tile_monoid_ir import LoweringISA, TileMonoidProgram
+from .tile_monoid_ir import LoweringISA, ParetoTilePlan, TileMonoidProgram
 from .wave_arena_ir import CooperativePageTablePlan, PersistentStatePort
 
 # ============================================================================
@@ -843,6 +857,15 @@ class _BufBinding:
 
 
 @dataclass(frozen=True)
+class _MetalBlitStep:
+    src_buf: MetalBuffer
+    src_offset: int
+    dst_buf: MetalBuffer
+    dst_offset: int
+    size: int
+
+
+@dataclass(frozen=True)
 class _MetalKernelDispatch:
     op_id: str
     isa: LoweringISA
@@ -854,6 +877,7 @@ class _MetalKernelDispatch:
     indirect_buffer: MetalBuffer | None = None
     indirect_offset_bytes: int = 0
     host_fn: Callable[[], None] | None = None
+    blit_step: _MetalBlitStep | None = None
     label: str = ""
 
 
@@ -1763,6 +1787,212 @@ _ISA_DISPATCH_BUILDERS: dict[LoweringISA, DispatchBuilderFn] = _APPLE_DISPATCH_B
 # ============================================================================
 
 
+_TRANSFER_OP_KINDS: frozenset[str] = frozenset({"transfer", "allreduce"})
+
+_COLLECTIVE_KIND_ALIASES: dict[str, str] = {
+    "allreduce": "allreduce",
+    "all_reduce": "allreduce",
+    "ar": "allreduce",
+    "allgather": "allgather",
+    "all_gather": "allgather",
+    "ag": "allgather",
+    "reducescatter": "reducescatter",
+    "reduce_scatter": "reducescatter",
+    "rs": "reducescatter",
+    "ep_combine": "reducescatter",
+    "all_to_all": "all_to_all",
+    "alltoall": "all_to_all",
+    "a2a": "all_to_all",
+    "ep_dispatch": "all_to_all",
+    "p2p": "p2p",
+    "send": "p2p",
+    "recv": "p2p",
+    "send_recv": "p2p",
+    "ring_fetch": "p2p",
+    "weight_ring_fetch": "p2p",
+}
+
+_MONOID_TO_SPEC: dict[str, tuple[str, int]] = {
+    "c0_sum": ("c0_sum", ALG_C0_COMM),
+    "c0_add": ("c0_sum", ALG_C0_COMM),
+    "sum": ("c0_sum", ALG_C0_COMM),
+    "add": ("c0_sum", ALG_C0_COMM),
+    "c1_online_softmax": ("c1_online_softmax", ALG_C1_LIFTED),
+    "online_softmax": ("c1_online_softmax", ALG_C1_LIFTED),
+    "lse": ("c1_online_softmax", ALG_C1_LIFTED),
+    "c2_affine_scan": ("c2_affine_scan", ALG_C2_INTERVAL),
+    "affine_scan": ("c2_affine_scan", ALG_C2_INTERVAL),
+    "overwrite": ("overwrite", ALG_C0_COMM),
+    "none": ("overwrite", ALG_C0_COMM),
+}
+
+_NAMED_WIRE_CODECS: dict[str, WireCodecSpec] = {
+    "bf16": WIRE_CODEC_BF16,
+    "had6_pk": WIRE_CODEC_HAD6_PK,
+    "had_int6_pk": WIRE_CODEC_HAD6_PK,
+    "had8": WIRE_CODEC_HAD8,
+    "had_int8": WIRE_CODEC_HAD8,
+    "had8_gather": WIRE_CODEC_HAD8_GATHER,
+    "raw_u8": WIRE_CODEC_RAW_U8,
+}
+
+
+def _extract_transfer_spec(
+    op: SolvedTileOp,
+    solved: SolvedTileGraph,
+    *,
+    rank: int,
+    world_size: int,
+) -> tuple[str, str, WireCodecSpec, TileTransferEdge]:
+    """Extract collective kind, monoid, wire codec, and verified ``TileTransferEdge``."""
+    op_attrs: dict[str, Any] = dict(op.attrs)
+    ir_attrs: dict[str, Any] = (
+        dict(op.orig_ir_node.attrs)
+        if (
+            op.orig_ir_node is not None
+            and isinstance(getattr(op.orig_ir_node, "attrs", None), Mapping)
+        )
+        else {}
+    )
+    prog_meta: dict[str, Any] = (
+        dict(op.tile_program.metadata) if op.tile_program is not None else {}
+    )
+
+    def _lookup(key: str, default: Any = None) -> Any:
+        if key in op_attrs:
+            return op_attrs[key]
+        if key in ir_attrs:
+            return ir_attrs[key]
+        if key in prog_meta:
+            return prog_meta[key]
+        return default
+
+    raw_te = _lookup("transfer_edge")
+    raw_ck: Any = _lookup("collective_kind")
+    if raw_ck is None:
+        coll = _lookup("collective")
+        if isinstance(coll, str):
+            raw_ck = coll
+    if raw_ck is None and isinstance(raw_te, str):
+        raw_ck = raw_te
+    if raw_ck is not None and str(raw_ck).strip():
+        ck_key = str(raw_ck).strip().lower()
+        if ck_key not in _COLLECTIVE_KIND_ALIASES:
+            raise ValueError(
+                f"Unknown collective kind {raw_ck!r} for transfer op {op.op_id!r}"
+            )
+        collective_kind = _COLLECTIVE_KIND_ALIASES[ck_key]
+    else:
+        collective_kind = "allreduce"
+
+    raw_monoid = _lookup("monoid_kind", _lookup("monoid"))
+    if raw_monoid is None and op.tile_program is not None:
+        raw_monoid = getattr(op.tile_program.fold.monoid, "combine_kind", None)
+    if raw_monoid is not None and str(raw_monoid).strip():
+        mk_key = str(raw_monoid).strip().lower()
+        if mk_key not in _MONOID_TO_SPEC:
+            raise ValueError(
+                f"Unknown transfer monoid {raw_monoid!r} for op {op.op_id!r}"
+            )
+        monoid_kind, alg_class = _MONOID_TO_SPEC[mk_key]
+    elif collective_kind in ("allreduce", "reducescatter"):
+        monoid_kind, alg_class = ("c0_sum", ALG_C0_COMM)
+    else:
+        monoid_kind, alg_class = ("overwrite", ALG_C0_COMM)
+
+    raw_alg = _lookup("alg_class")
+    if isinstance(raw_alg, int) and not isinstance(raw_alg, bool):
+        alg_class = int(raw_alg)
+
+    wc_expr = _lookup("wire_codec_expr", _lookup("codec_expr"))
+    raw_wc = _lookup("wire_codec")
+    if isinstance(wc_expr, CodecExpr):
+        wire_codec = WireCodecSpec.from_codec_expr(wc_expr)
+    elif isinstance(raw_wc, CodecExpr):
+        wire_codec = WireCodecSpec.from_codec_expr(raw_wc)
+    elif isinstance(raw_wc, WireCodecSpec):
+        wire_codec = raw_wc
+    elif isinstance(raw_wc, str) and raw_wc.strip():
+        wc_key = raw_wc.strip().lower()
+        wire_codec = _NAMED_WIRE_CODECS.get(wc_key, WireCodecSpec(name=wc_key))
+    elif bool(_lookup("egraph_wire_hadamard_legal", False)) or op.in_state.is_fwht64:
+        wire_codec = WIRE_CODEC_HAD6_PK
+    else:
+        wire_codec = WIRE_CODEC_BF16
+
+    src_is_fwht64 = bool(op.in_state.is_fwht64) or bool(_lookup("src_fwht64", False))
+    dst_is_fwht64 = bool(op.out_state.is_fwht64) or bool(_lookup("dst_fwht64", False))
+    wire_homomorphic = bool(wire_codec.is_orthogonal) and monoid_kind in (
+        "overwrite",
+        "c0_sum",
+        "c1_online_softmax",
+        "c2_affine_scan",
+    )
+    skip_encode_fwht = src_is_fwht64 and wire_homomorphic
+    skip_decode_fwht = dst_is_fwht64 and wire_homomorphic
+
+    edge_name = op.in_edges[0] if op.in_edges else (op.out_edges[0] if op.out_edges else "")
+    se = solved.edges.get(edge_name) if edge_name else None
+    if se is not None and len(se.shape) >= 2:
+        num_rows = max(1, math.prod(int(d) for d in se.shape[:-1]))
+        row_elems = max(1, int(se.shape[-1]))
+    elif se is not None and len(se.shape) == 1:
+        num_rows = 1
+        row_elems = max(1, int(se.shape[0]))
+    else:
+        num_rows = 1
+        row_elems = max(1, int(se.num_elems) if se is not None else 1)
+
+    if isinstance(raw_te, TileTransferEdge):
+        transfer_edge = raw_te
+    else:
+        dst_node = (rank + 1) % world_size if world_size > 1 else rank
+        transfer_edge = TileTransferEdge(
+            edge_id=f"{op.op_id}_{collective_kind}_r{rank}_w{world_size}",
+            src=Placement(node_id=rank, device_id=0, space=MemorySpace.UNIFIED),
+            dst=Placement(node_id=dst_node, device_id=0, space=MemorySpace.UNIFIED),
+            num_rows=num_rows,
+            row_elems=row_elems,
+            wire_codec=wire_codec,
+            monoid_kind=monoid_kind,
+            alg_class=alg_class,
+            src_basis="had64" if src_is_fwht64 else "identity",
+            dst_basis="had64" if dst_is_fwht64 else "identity",
+            skip_encode_fwht=skip_encode_fwht,
+            skip_decode_fwht=skip_decode_fwht,
+        )
+    check_tile_transfer_edge(transfer_edge)
+    return (collective_kind, monoid_kind, wire_codec, transfer_edge)
+
+
+def _fallback_transfer_plan(op: SolvedTileOp) -> ParetoTilePlan:
+    if op.plan is not None:
+        return op.plan
+    return ParetoTilePlan(
+        way_tag="metal_transfer",
+        bm=1,
+        bn=1,
+        bk=1,
+        stages=1,
+        num_subgroups=1,
+        split_factor=1,
+        q_in_regs=False,
+        swizzle_bits=0,
+        swizzle_base=0,
+        swizzle_shift=0,
+        sram_bytes=0,
+        est_regs_per_thread=0,
+        active_tgs_per_cu=1,
+        total_tgs=1,
+        arithmetic_intensity=0.0,
+        est_us=float(op.est_us),
+        uses_hw_oob_zero=False,
+        exec_mode="vector",
+        lowering_isa=op.lowering_isa,
+        exec_codomain=str(op.out_state.exec_codomain),
+    )
+
+
 class CompiledMetalSolvedGraph:
     """Thin, zero-heuristic Apple Silicon Metal 4 executor over ``SolvedTileGraph``.
 
@@ -1789,7 +2019,16 @@ class CompiledMetalSolvedGraph:
         program_id: str | None = None,
         shared_page_table_buf: MetalBuffer | None = None,
         device: MetalDevice | None = None,
+        world_size: int = 1,
+        rank: int = 0,
     ) -> None:
+        eff_ws, eff_rank = int(world_size), int(rank)
+        if eff_ws < 1:
+            raise ValueError(f"world_size must be >= 1, got {world_size}")
+        if not (0 <= eff_rank < eff_ws):
+            raise ValueError(
+                f"rank must satisfy 0 <= rank < world_size ({eff_ws}), got {rank}"
+            )
         eff_node = node_arch if node_arch is not None else M5_MAX_NODE
         if isinstance(graph_or_solved, SolvedTileGraph):
             solved = graph_or_solved
@@ -1814,6 +2053,8 @@ class CompiledMetalSolvedGraph:
 
         self.node_arch: NodeArch = eff_node
         self.solved_tile_graph: SolvedTileGraph = solved
+        self.world_size: int = eff_ws
+        self.rank: int = eff_rank
         self.device: MetalDevice = (
             device if device is not None else MetalDevice.system_default()
         )
@@ -1834,7 +2075,8 @@ class CompiledMetalSolvedGraph:
         self._persistent_port_bindings: dict[str, _BufBinding] = {}
         self._writebacks: tuple[_BlitWriteback, ...] = ()
         self._dispatches: tuple[_MetalKernelDispatch, ...] = ()
-        self.lowered_graph: LoweredSolvedGraph = lower_solved_tile_graph(
+        self.transfer_edges: tuple[TileTransferEdge, ...] = ()
+        self.lowered_graph: LoweredSolvedGraph = self._lower_graph_with_transfers(
             solved, eff_node
         )
         self.solver_artifacts: tuple[tuple[str, LoweredDispatchArtifact], ...] = (
@@ -1842,6 +2084,54 @@ class CompiledMetalSolvedGraph:
         )
         self.num_ops: int = len(solved.ops)
         self._compile_runtime()
+
+    def _lower_graph_with_transfers(
+        self, solved: SolvedTileGraph, eff_node: NodeArch
+    ) -> LoweredSolvedGraph:
+        has_transfer = any(op.op_kind in _TRANSFER_OP_KINDS for op in solved.ops)
+        if not has_transfer:
+            return lower_solved_tile_graph(solved, eff_node)
+        compute_ops = tuple(
+            op for op in solved.ops if op.op_kind not in _TRANSFER_OP_KINDS
+        )
+        compute_lowered = lower_solved_tile_graph(
+            replace(solved, ops=compute_ops), eff_node
+        )
+        comp_by_id: dict[str, LoweredDispatchArtifact] = dict(compute_lowered.artifacts)
+        merged: list[tuple[str, LoweredDispatchArtifact]] = []
+        for op in solved.ops:
+            if op.op_kind in _TRANSFER_OP_KINDS:
+                ckind, mkind, wspec, edge = _extract_transfer_spec(
+                    op, solved, rank=self.rank, world_size=self.world_size
+                )
+                merged.append(
+                    (
+                        op.op_id,
+                        LoweredDispatchArtifact(
+                            isa=op.lowering_isa,
+                            plan=_fallback_transfer_plan(op),
+                            node_name=eff_node.sku_id,
+                            est_us=float(op.est_us),
+                            stage_count=1,
+                            kernel_names=(f"metal_transfer_{ckind}",),
+                            launch_contracts=(),
+                            metallib_bytes=None,
+                            metadata=(
+                                ("op_kind", op.op_kind),
+                                ("collective_kind", ckind),
+                                ("monoid_kind", mkind),
+                                ("wire_codec", wspec.name),
+                                ("world_size", self.world_size),
+                                ("edge_id", edge.edge_id),
+                            ),
+                        ),
+                    )
+                )
+            else:
+                merged.append((op.op_id, comp_by_id[op.op_id]))
+        return replace(
+            compute_lowered, solved_graph=solved, artifacts=tuple(merged)
+        )
 
     @classmethod
     def from_solved_tile_graph(
@@ -1854,6 +2144,8 @@ class CompiledMetalSolvedGraph:
         program_id: str | None = None,
         shared_page_table_buf: MetalBuffer | None = None,
         device: MetalDevice | None = None,
+        world_size: int = 1,
+        rank: int = 0,
     ) -> CompiledMetalSolvedGraph:
         """Build a native Metal 4 executor directly from a ``SolvedTileGraph``."""
         return cls(
@@ -1864,6 +2156,8 @@ class CompiledMetalSolvedGraph:
             program_id=program_id,
             shared_page_table_buf=shared_page_table_buf,
             device=device,
+            world_size=world_size,
+            rank=rank,
         )
 
     def _alloc_owned(self, nbytes: int) -> MetalBuffer:
@@ -2050,11 +2344,17 @@ class CompiledMetalSolvedGraph:
             cleanup_fns=self._cleanup_fns,
         )
         dispatches: list[_MetalKernelDispatch] = []
+        transfer_edges: list[TileTransferEdge] = []
         for op, (art_op_id, art) in zip(solved.ops, self.solver_artifacts):
             if art_op_id != op.op_id:
                 raise RuntimeError(
                     f"Artifact order mismatch: op {op.op_id!r} vs artifact {art_op_id!r}"
                 )
+            if op.op_kind in _TRANSFER_OP_KINDS:
+                xfer_dispatches, xfer_edge = self._compile_transfer_op(op, ctx)
+                transfer_edges.append(xfer_edge)
+                dispatches.extend(xfer_dispatches)
+                continue
             builder = _ISA_DISPATCH_BUILDERS.get(art.isa)
             if builder is None:
                 raise RuntimeError(
@@ -2110,6 +2410,128 @@ class CompiledMetalSolvedGraph:
                         )
             dispatches.extend(op_dispatches)
         self._dispatches = tuple(dispatches)
+        self.transfer_edges = tuple(transfer_edges)
+
+    def _compile_transfer_op(
+        self,
+        op: SolvedTileOp,
+        ctx: _DispatchContext,
+    ) -> tuple[list[_MetalKernelDispatch], TileTransferEdge]:
+        if not op.in_edges or not op.out_edges:
+            raise ValueError(
+                f"Transfer op {op.op_id!r} requires at least one input and one output edge"
+            )
+        in_b = ctx.edge_binding(op.in_edges[0])
+        out_b = ctx.edge_binding(op.out_edges[0])
+        collective_kind, monoid_kind, wire_codec, edge = _extract_transfer_spec(
+            op, ctx.solved, rank=self.rank, world_size=self.world_size
+        )
+
+        if self.world_size == 1:
+            if in_b.buf is out_b.buf and in_b.offset == out_b.offset:
+                return ([], edge)
+            copy_bytes = min(int(in_b.nbytes), int(out_b.nbytes))
+            return (
+                [
+                    _MetalKernelDispatch(
+                        op_id=op.op_id,
+                        isa=op.lowering_isa,
+                        pipeline=None,
+                        grid=(1, 1, 1),
+                        threadgroup=(1, 1, 1),
+                        buffer_bindings=(
+                            (0, in_b.buf, in_b.offset),
+                            (1, out_b.buf, out_b.offset),
+                        ),
+                        blit_step=_MetalBlitStep(
+                            src_buf=in_b.buf,
+                            src_offset=in_b.offset,
+                            dst_buf=out_b.buf,
+                            dst_offset=out_b.offset,
+                            size=copy_bytes,
+                        ),
+                        label=f"transfer_{collective_kind}_blit",
+                    )
+                ],
+                edge,
+            )
+
+        from .abi_schema import resolve_tile_monoid_op, resolve_tile_wire_codec
+        from .bridge import MeshTransportClient
+        from .metal_ep_rdma import MetalEpRdmaPlanError, MetalTileTransferRuntime
+
+        client = MeshTransportClient()
+        if not client.is_mesh0_up():
+            raise RuntimeError(
+                f"Multi-rank transfer op {op.op_id!r} ({collective_kind}, "
+                f"monoid={monoid_kind}, wire_codec={wire_codec.name}, "
+                f"rank={self.rank}/{self.world_size}, edge={edge.edge_id!r}) "
+                "requires initialized /mesh0 multi-rank transport (mesh-stat reports /mesh0 down)."
+            )
+        try:
+            fb = client.flat_page_bridge()
+        except (OSError, FileNotFoundError) as exc:
+            raise RuntimeError(
+                f"Failed to attach /mesh0 FlatBridge for transfer op {op.op_id!r} "
+                f"(rank={self.rank}/{self.world_size}): {exc}"
+            ) from exc
+
+        reached = fb.reached()
+        live_nodes = len({fb.node, *(nid for nid, _ in reached)})
+        if live_nodes < self.world_size:
+            fb.close()
+            raise RuntimeError(
+                f"Multi-rank transfer op {op.op_id!r} requires world_size={self.world_size}, "
+                f"but /mesh0 reports only {live_nodes} reachable node(s)."
+            )
+        self._cleanup_fns.append(fb.close)
+
+        try:
+            xfer_rt = MetalTileTransferRuntime(max_vcs=4, ring_slots=2)
+        except (OSError, FileNotFoundError, MetalEpRdmaPlanError) as exc:
+            raise RuntimeError(
+                f"Failed to initialize MetalTileTransferRuntime for transfer op {op.op_id!r} "
+                f"(rank={self.rank}/{self.world_size}): {exc}"
+            ) from exc
+        self._cleanup_fns.append(xfer_rt.destroy)
+
+        wire_codec_id = int(resolve_tile_wire_codec(wire_codec.name, allow_raw_u8=False))
+        monoid_op_id = int(resolve_tile_monoid_op(monoid_kind))
+        in_shape = (edge.num_rows, edge.row_elems)
+        in_dt = _edge_torch_dtype(op.in_state)
+        out_dt = _edge_torch_dtype(op.out_state)
+        skip_fwht = bool(edge.skip_encode_fwht and edge.skip_decode_fwht)
+
+        def _run_multi_rank_transfer() -> None:
+            src_t = in_b.buf.as_tensor(in_shape, in_dt, in_b.offset)
+            dst_t = out_b.buf.as_tensor(in_shape, out_dt, out_b.offset)
+            xfer_rt.publish_and_fold(
+                src_t,
+                dst_t,
+                local_src=src_t,
+                wire_codec=wire_codec_id,
+                monoid_op=monoid_op_id,
+                skip_fwht=skip_fwht,
+            )
+
+        return (
+            [
+                _MetalKernelDispatch(
+                    op_id=op.op_id,
+                    isa=op.lowering_isa,
+                    pipeline=None,
+                    grid=(1, 1, 1),
+                    threadgroup=(1, 1, 1),
+                    buffer_bindings=(
+                        (0, in_b.buf, in_b.offset),
+                        (1, out_b.buf, out_b.offset),
+                    ),
+                    host_fn=_run_multi_rank_transfer,
+                    label=f"transfer_{collective_kind}_mesh0",
+                )
+            ],
+            edge,
+        )
 
     @property
     def dispatch_count(self) -> int:
@@ -2175,6 +2597,16 @@ class CompiledMetalSolvedGraph:
         enc = self.device.new_command_encoder()
         has_gpu_work = False
         for d in self._dispatches:
+            if d.blit_step is not None:
+                bs = d.blit_step
+                if bs.size > 0 and (
+                    bs.src_buf is not bs.dst_buf or bs.src_offset != bs.dst_offset
+                ):
+                    enc.blit_copy(
+                        bs.src_buf, bs.src_offset, bs.dst_buf, bs.dst_offset, bs.size
+                    )
+                    has_gpu_work = True
+                continue
             if d.host_fn is not None:
                 if has_gpu_work:
                     enc.commit_and_wait()

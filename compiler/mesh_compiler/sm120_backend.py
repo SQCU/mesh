@@ -1570,6 +1570,7 @@ class SM120CollectiveBinding:
     fabric_schedule: Any = None
     wire_codec_id: int = 3
     monoid_op_id: int = 1
+    transfer_edge: Any = None
 
 
 def _sm120_tile_codec_id(codec_name: str) -> int:
@@ -1600,6 +1601,17 @@ def _resolve_sm120_collective_symbols(alg_class: int, wire_codec_name: str) -> t
     """Map (ALG_C0/C1/C2, wire_codec) -> unified csrc/sm120_ep_ipc.cu tile-transport symbols."""
     _resolve_sm120_collective_descriptor_ids(alg_class, wire_codec_name)
     return ("sm120_tile_publish", "sm120_tile_await_fold")
+
+
+_SM120_COLLECTIVE_KINDS: dict[str, str] = {
+    "allreduce": "allreduce", "all_reduce": "allreduce", "ar": "allreduce",
+    "allgather": "allgather", "all_gather": "allgather", "ag": "allgather",
+    "reducescatter": "reducescatter", "reduce_scatter": "reducescatter", "rs": "reducescatter",
+    "ep_combine": "reducescatter", "all_to_all": "all_to_all", "alltoall": "all_to_all",
+    "a2a": "all_to_all", "ep_dispatch": "all_to_all", "p2p": "p2p", "send": "p2p",
+    "recv": "p2p", "send_recv": "p2p", "ring_fetch": "p2p", "weight_ring_fetch": "p2p",
+    "linear_publish": "linear_publish", "crossing_sum_norm": "crossing_sum_norm", "cp_softmax": "cp_softmax",
+}
 
 
 _CUBIN_PARAM_KIND_TO_CTYPE: dict[str, str] = {"u64": "ptr", "u32": "u32", "f32": "f32"}
@@ -1895,13 +1907,16 @@ class CompiledSM120MeshGraph:
         ir_graph: Any = None, workspace: Optional[SM120DraftWorkspaceManager] = None,
         page_table_plan: Any = None, program_id: str | None = None,
         shared_page_table_buf: Optional[torch.Tensor] = None,
+        world_size: int = 1, rank: int = 0, wire_codec: str = "had6_pk",
+        collective_transport: Any = None, fabric: Any = None, participants: Sequence[int] | None = None,
     ) -> "CompiledSM120MeshGraph":
         """Build a native SM120 CUDA-Graph executor directly from a ``SolvedTileGraph``."""
         from .numerics_ir import MeshIRGraph
         obj = cls.__new__(cls)
-        obj.min_snr_db, obj.use_cuda_graph, obj.world_size = 28.0, bool(use_cuda_graph), 1
-        obj.solved_tile_graph, obj.rank, obj.wire_codec_name = solved, 0, "had6_pk"
-        obj.collective_transport = obj.fabric = obj.participants = None
+        obj.min_snr_db, obj.use_cuda_graph, obj.world_size = 28.0, bool(use_cuda_graph), max(1, int(world_size))
+        obj.solved_tile_graph, obj.rank, obj.wire_codec_name = solved, int(rank), str(wire_codec)
+        obj.collective_transport, obj.fabric = collective_transport, fabric
+        obj.participants = tuple(participants) if participants is not None else None
         obj.collective_bindings, obj.solver_artifacts, obj.total_exposed_comm_us = (), (), 0.0
         obj.workspace = workspace or SM120DraftWorkspaceManager("compiled_sm120_mesh_graph")
         obj._lib, obj._handle, obj._device = None, 0, None
@@ -1983,17 +1998,26 @@ class CompiledSM120MeshGraph:
             RED_SUM_F32,
             REGISTRY as ALG_REG,
         )
+        from .basis_gauge_types import check_tile_transfer_edge
+        from .codec_algebra import CodecExpr
+        from .fabric_flow_ir import (
+            WIRE_CODEC_BF16, WIRE_CODEC_HAD6_PK, WIRE_CODEC_HAD8, WIRE_CODEC_HAD8_GATHER,
+            MemorySpace, Placement, TileTransferEdge, WireCodecSpec,
+        )
         from .hardware_model import RTX_5090_NODE
         from .tile_monoid_ir import (
-            WIRE_CODEC_HAD6_PK,
-            WIRE_CODEC_HAD8_GATHER,
             ClusterCollectiveSpec,
             build_ws1_ws2_fabric,
             compile_tile_monoid_program,
             lift_contract_to_tile_ir,
         )
 
-        req_alg = int(attrs.get("alg_class", ALG_C1_LIFTED if kind == "cp_softmax" else ALG_C0_COMM))
+        ck_key = str(kind).strip().lower()
+        if ck_key not in _SM120_COLLECTIVE_KINDS:
+            raise ValueError(f"Unknown SM120 collective kind {kind!r} at op_index={op_index}")
+        norm_kind = _SM120_COLLECTIVE_KINDS[ck_key]
+
+        req_alg = int(attrs.get("alg_class", ALG_C1_LIFTED if norm_kind == "cp_softmax" else ALG_C0_COMM))
         if req_alg == ALG_C1_LIFTED:
             alg_op = ALG_REG[RED_ONLINE_SOFTMAX_F32]
         elif req_alg == ALG_C2_INTERVAL:
@@ -2001,15 +2025,22 @@ class CompiledSM120MeshGraph:
         else:
             alg_op = ALG_REG[RED_SUM_F32]
 
-        wc_name = str(attrs.get("wire_codec", self.wire_codec_name)).strip().lower()
-        wire_codec = WIRE_CODEC_HAD8_GATHER if wc_name == "had8_gather" else WIRE_CODEC_HAD6_PK
+        wc_expr = attrs.get("wire_codec_expr") or attrs.get("codec_expr") or (attrs.get("wire_codec") if isinstance(attrs.get("wire_codec"), CodecExpr) else None)
+        if isinstance(wc_expr, CodecExpr):
+            wire_codec = WireCodecSpec.from_codec_expr(wc_expr)
+        elif isinstance(attrs.get("wire_codec"), WireCodecSpec):
+            wire_codec = attrs["wire_codec"]
+        else:
+            wc_name = str(attrs.get("wire_codec", self.wire_codec_name)).strip().lower()
+            wire_codec = {"had8_gather": WIRE_CODEC_HAD8_GATHER, "had8": WIRE_CODEC_HAD8, "bf16": WIRE_CODEC_BF16, "had6_pk": WIRE_CODEC_HAD6_PK}.get(wc_name, WireCodecSpec(name=wc_name))
+
         eff_fabric = self.fabric
         if eff_fabric is None and self.world_size > 2:
             eff_fabric = build_ws1_ws2_fabric()
         spec = ClusterCollectiveSpec(
             world_size=self.world_size,
             rank=self.rank,
-            group_name=str(attrs.get("group_name", f"sm120_{kind}_ws{self.world_size}")),
+            group_name=str(attrs.get("group_name", f"sm120_{norm_kind}_ws{self.world_size}")),
             transport=str(attrs.get("transport", "pcie_p2p" if eff_fabric is None else "ws1_ws2_2d_dual_rail")),
             alg_op=alg_op,
             wire_codec=wire_codec,
@@ -2018,6 +2049,24 @@ class CompiledSM120MeshGraph:
             pipeline_tiles=int(attrs.get("pipeline_tiles", 0)),
         )
         m_e, n_e, k_e = max(1, int(rows)), max(1, int(cols)), max(1, int(k_dim))
+        raw_te = attrs.get("transfer_edge")
+        if isinstance(raw_te, TileTransferEdge):
+            t_edge = raw_te
+        else:
+            mk_def = "c1_online_softmax" if req_alg == ALG_C1_LIFTED else ("c2_affine_scan" if req_alg == ALG_C2_INTERVAL else ("overwrite" if norm_kind in ("allgather", "all_to_all", "p2p") else "c0_sum"))
+            mk = str(attrs.get("monoid_kind", attrs.get("monoid", mk_def))).strip().lower()
+            src_b, dst_b = ("had64" if bool(attrs.get("src_fwht64", False)) else "identity"), ("had64" if bool(attrs.get("dst_fwht64", False)) else "identity")
+            peer_id = (self.rank + 1) % max(1, self.world_size)
+            t_edge = TileTransferEdge(
+                edge_id=f"sm120_{norm_kind}_op{op_index}_r{self.rank}_w{self.world_size}",
+                src=Placement(node_id=self.rank, device_id=self.rank, space=MemorySpace.HBM),
+                dst=Placement(node_id=peer_id, device_id=peer_id, space=MemorySpace.HBM),
+                num_rows=m_e, row_elems=n_e, wire_codec=wire_codec, monoid_kind=mk, alg_class=int(alg_op.alg_class),
+                src_basis=src_b, dst_basis=dst_b,
+                skip_encode_fwht=(src_b == "had64" and wire_codec.is_orthogonal),
+                skip_decode_fwht=(dst_b == "had64" and wire_codec.is_orthogonal),
+            )
+        check_tile_transfer_edge(t_edge)
         ec = TensorContract.from_matmul((m_e, k_e), (n_e, k_e), trans_b=True)
         prog = compile_tile_monoid_program(
             lift_contract_to_tile_ir(ec),
@@ -2030,7 +2079,7 @@ class CompiledSM120MeshGraph:
         codec_id, monoid_id = _resolve_sm120_collective_descriptor_ids(alg_op.alg_class, wire_codec.name)
         return SM120CollectiveBinding(
             op_index=int(op_index),
-            kind=kind,
+            kind=norm_kind,
             alg_class=int(alg_op.alg_class),
             red_op=int(alg_op.op),
             wire_codec=wire_codec.name,
@@ -2046,6 +2095,7 @@ class CompiledSM120MeshGraph:
             fabric_schedule=prog.fabric_schedule,
             wire_codec_id=codec_id,
             monoid_op_id=monoid_id,
+            transfer_edge=t_edge,
         )
 
     def _fold_static_weight_packs(self) -> None:
@@ -2719,15 +2769,44 @@ class CompiledSM120MeshGraph:
             return True
 
         def _aot_transfer(_idx: int, nd: Any, sop: Any = None) -> bool:
-            if int(nd.kind) != MG_OP_ALLREDUCE:
+            attrs: dict[str, Any] = {}
+            if sop is not None and sop.tile_program is not None:
+                attrs.update(dict(sop.tile_program.metadata))
+            if nd is not None and isinstance(getattr(nd, "attrs", None), dict):
+                attrs.update(nd.attrs)
+            if sop is not None:
+                attrs.update(dict(sop.attrs))
+            in_nm = sop.in_edges[0] if (sop is not None and sop.in_edges) else (nd.inputs[0] if (nd is not None and nd.inputs) else None)
+            out_nm = sop.out_edges[0] if (sop is not None and sop.out_edges) else (nd.outputs[0] if (nd is not None and nd.outputs) else None)
+            if in_nm is None or out_nm is None:
                 return False
-            attrs = nd.attrs
-            ar_rows, ar_cols = max(1, int(nd.u[1])), max(1, int(nd.u[2]))
-            in_nm = sop.in_edges[0] if (sop is not None and sop.in_edges) else nd.inputs[0]
-            out_nm = sop.out_edges[0] if (sop is not None and sop.out_edges) else nd.outputs[0]
+            se_ref = solved.edges.get(in_nm) or solved.edges.get(out_nm)
+            if nd is not None and len(getattr(nd, "u", ())) >= 3 and int(nd.u[1]) > 0 and int(nd.u[2]) > 0:
+                ar_rows, ar_cols = int(nd.u[1]), int(nd.u[2])
+            elif se_ref is not None and len(se_ref.shape) >= 2:
+                ar_rows, ar_cols = max(1, math.prod(int(d) for d in se_ref.shape[:-1])), max(1, int(se_ref.shape[-1]))
+            else:
+                ar_rows, ar_cols = 1, max(1, int(se_ref.num_elems) if se_ref is not None else 1)
+            raw_ck = attrs.get("collective_kind") or (attrs.get("collective") if isinstance(attrs.get("collective"), str) else None) or (attrs.get("transfer_edge") if isinstance(attrs.get("transfer_edge"), str) else None)
+            if raw_ck is not None and str(raw_ck).strip():
+                ck_key = str(raw_ck).strip().lower()
+                if ck_key not in _SM120_COLLECTIVE_KINDS:
+                    raise ValueError(f"Unknown SM120 collective kind {raw_ck!r} in transfer op #{_idx}")
+                coll_kind = _SM120_COLLECTIVE_KINDS[ck_key]
+            else:
+                coll_kind = "allreduce"
+            if coll_kind == "allreduce" and int(attrs.get("alg_class", 0)) == 2:
+                coll_kind = "cp_softmax"
+            if sop is not None:
+                attrs.setdefault("src_fwht64", bool(sop.in_state.is_fwht64))
+                attrs.setdefault("dst_fwht64", bool(sop.out_state.is_fwht64))
             in_sid, out_sid = _ensure_slot(in_nm), _ensure_slot(out_nm)
+            is_f32 = (str(sop.out_state.exec_codomain).lower() in ("f32", "fp32", "i32", "u32")) if sop is not None else (int(nd.mg_dtype) == MG_DTYPE_F32 if nd is not None else self._val_is_f32(out_nm))
+            in_root = (slot_alias_base[in_sid], slot_alias_offset[in_sid]) if slot_alias_base[in_sid] >= 0 else (in_sid, 0)
+            out_root = (slot_alias_base[out_sid], slot_alias_offset[out_sid]) if slot_alias_base[out_sid] >= 0 else (out_sid, 0)
+            aliased_same = in_root == out_root
             if self.world_size > 1:
-                binding = self._elaborate_collective_binding(op_index=len(descs), kind="cp_softmax" if int(attrs.get("alg_class", 0)) == 2 else "allreduce", rows=ar_rows, cols=ar_cols, k_dim=ar_cols, slot_in=in_sid, slot_out=out_sid, attrs=attrs)
+                binding = self._elaborate_collective_binding(op_index=len(descs), kind=coll_kind, rows=ar_rows, cols=ar_cols, k_dim=ar_cols, slot_in=in_sid, slot_out=out_sid, attrs=attrs)
                 collective_bindings.append(binding)
                 fsched = binding.fabric_schedule
                 if fsched is not None and (self.collective_transport is not None or bool(attrs.get("emit_tile_transfer_ops", False))):
@@ -2744,10 +2823,10 @@ class CompiledSM120MeshGraph:
                         else:
                             flags = pack_sm120_tile_fold_op_flags(wire_codec=wc_id, index_mode=SM120_TILE_IDX_CONTIG, monoid_op=_sm120_tile_monoid_id(edge.monoid_kind), vc_id=vc_id)
                             descs.append(_make_op_desc(SM120_GRAPH_OP_TILE_AWAIT_FOLD, flags=flags, in_slots=[in_sid, peer_slot, -1, -1, -1, flag_slot, seq_slot, -1], out_slots=[out_sid, -1, -1, -1], u=[chunk_rows, ar_cols, int(tok.row_lo), int(tok.slot_id)]))
-                elif in_sid != out_sid:
-                    descs.append(_make_op_desc(SM120_GRAPH_OP_ELEMENTWISE, flags=1 if int(nd.mg_dtype) == MG_DTYPE_F32 else 0, in_slots=[in_sid], out_slots=[out_sid], u=[ar_rows * ar_cols, SM120_EW_COPY, 0, 0]))
-            elif in_sid != out_sid:
-                descs.append(_make_op_desc(SM120_GRAPH_OP_ELEMENTWISE, flags=1 if int(nd.mg_dtype) == MG_DTYPE_F32 else 0, in_slots=[in_sid], out_slots=[out_sid], u=[ar_rows * ar_cols, SM120_EW_COPY, 0, 0]))
+                elif not aliased_same:
+                    descs.append(_make_op_desc(SM120_GRAPH_OP_ELEMENTWISE, flags=1 if is_f32 else 0, in_slots=[in_sid], out_slots=[out_sid], u=[ar_rows * ar_cols, SM120_EW_COPY, 0, 0]))
+            elif not aliased_same:
+                descs.append(_make_op_desc(SM120_GRAPH_OP_ELEMENTWISE, flags=1 if is_f32 else 0, in_slots=[in_sid], out_slots=[out_sid], u=[ar_rows * ar_cols, SM120_EW_COPY, 0, 0]))
             return True
 
         def _aot_contract(idx: int, nd: Any, sop: Any = None) -> bool:
@@ -2954,6 +3033,8 @@ class CompiledSM120MeshGraph:
             if okind in ("affine_scan", "c2_affine_scan", "c2_scalar", "c2_diag") or "affine_scan" in op_attrs or getattr(getattr(getattr(tp, "fold", None), "monoid", None), "combine_kind", None) == "affine_scan":
                 nd_p = orig_nd if orig_nd is not None else type("_ND", (), {"attrs": {**op_attrs, **({"tile_program": tp} if tp is not None else {})}, "inputs": list(sop.in_edges), "outputs": list(sop.out_edges), "u": []})()
                 _emit_solver_c2_affine_scan(idx, nd_p, sop=sop)
+                return
+            if okind in ("transfer", "allreduce") and _aot_transfer(idx, orig_nd, sop):
                 return
             if orig_nd is not None and (aot_fn := _AOT_OP_HANDLERS.get(okind)) is not None and aot_fn(idx, orig_nd, sop):
                 return

@@ -14,7 +14,12 @@ import weakref
 
 from torch.export.graph_signature import InputKind
 
-from .flat_bridge import FlatBridge, PhaseExecutor, compile_flat_reduce_plan
+from .flat_bridge import (
+    MESH_PAGE_BYTES,
+    FlatBridge,
+    PhaseExecutor,
+    compile_flat_reduce_plan,
+)
 from .hardware_model import ClusterGraph, NodeArch
 from .topology import DirectedLink, PhaseStrategy, TopologyGraph, select_phase_strategy
 
@@ -205,10 +210,60 @@ def prepare(scheduled, entry=None, *, topo: TopologyGraph | None = None, phase_t
         raise
 
 
+class MeshTransportClient:
+    """Unified transport facade over ``flat_bridge.py`` and live ``/mesh0`` status probes."""
+
+    def __init__(self, lib_path: str | Path | None = None) -> None:
+        self.lib_path: str | Path | None = lib_path
+
+    def live_stats(self) -> dict[str, Any] | None:
+        """Return live ``/mesh0`` JSON stats from ``mesh-stat``, or ``None`` if unavailable."""
+        return probe_live_mesh0_stat()
+
+    @staticmethod
+    def _stats_up(stats: dict[str, Any] | None) -> bool:
+        return isinstance(stats, dict) and bool(stats.get("up"))
+
+    def is_mesh0_up(self) -> bool:
+        """Return ``True`` iff the live ``/mesh0`` kernel transport reports ``up``."""
+        return self._stats_up(self.live_stats())
+
+    def flat_page_bridge(self, lib_path: str | Path | None = None) -> FlatBridge:
+        """Attach and return a live ``FlatBridge`` over ``/mesh0`` flat page tables."""
+        eff_path = self.lib_path if lib_path is None else lib_path
+        return FlatBridge(eff_path)
+
+    def describe_rank(self, rank: int, world_size: int) -> dict[str, Any]:
+        """Describe transport readiness and addressing for ``(rank, world_size)``."""
+        r, ws = int(rank), int(world_size)
+        if ws < 1:
+            raise ValueError(f"world_size must be >= 1, got {world_size}")
+        if not (0 <= r < ws):
+            raise ValueError(f"rank must satisfy 0 <= rank < {ws}, got {rank}")
+        stats = self.live_stats()
+        up = self._stats_up(stats)
+        if ws == 1:
+            mode = "local_single_rank"
+        elif up:
+            mode = "mesh0_flat_page"
+        else:
+            mode = "mesh0_uninitialized"
+        return {
+            "rank": r,
+            "world_size": ws,
+            "transport": mode,
+            "mesh0_up": up,
+            "page_bytes": MESH_PAGE_BYTES,
+            "lib_path": str(self.lib_path) if self.lib_path is not None else None,
+            "stats": stats,
+        }
+
+
 __all__ = [
     "FlatBridge",
     "FlatPlanning",
     "FlatPublished",
+    "MeshTransportClient",
     "PhaseExecutor",
     "PhaseStrategy",
     "Published",

@@ -152,15 +152,15 @@ flowchart TD
 | **#21** | Vertical op silos duplicated across backends (7 Attention impls, 4 MoE/EP stacks, 3 LM-Head stacks) | Backends | `D3` | `[x]` Wave D (`wire_row_bytes`/`validate_positive_int`/`fwht64` unified + `hardware_model` purity restored) |
 | **#22** | `16,692 LoC` of hand-wired speculative-decoding/model runners bypassing `SolvedTileGraph` | Backends | `F2` | `[ ]` |
 | **#23** | 6 fragmented offline weight-packing & checkpoint-ingestion pipelines | Backends | `F1` | `[ ]` |
-| **#24** | `TransferNode` collectives & `/mesh0` flat-page DMA bridge not closed into `SolvedTileGraph` | Transport | `E1` | `[ ]` |
-| **#25** | 5 disjoint synchronization, hazard & memory-ordering models | Transport | `E2` | `[ ]` |
+| **#24** | `TransferNode` collectives & `/mesh0` flat-page DMA bridge not closed into `SolvedTileGraph` | Transport | `E1` | `[x]` Wave E (`CompiledMetalSolvedGraph` + `CompiledSM120MeshGraph` + `MeshTransportClient`) |
+| **#25** | 5 disjoint synchronization, hazard & memory-ordering models | Transport | `E2` | `[x]` Wave E (`SyncDomainKind`/`SyncEdge`/`verify_solved_sync_edges` in `basis_gauge_types.py` + wired on `SolvedTileGraph`) |
 | **#26** | 6 disjoint memory-layout, alignment, stride & swizzle systems | Transport | `A3` | `[x]` Wave A |
-| **#27** | Fragmented FFI (`21` modules `dlopen`ing `11` libs) + `25` `subprocess` calls across `7` modules | Infrastructure | `E3` | `[ ]` |
+| **#27** | Fragmented FFI (`21` modules `dlopen`ing `11` libs) + `25` `subprocess` calls across `7` modules | Infrastructure | `E3` | `[x]` Wave E (`metal_ffi.py` + `sm120_nvrtc_runtime.py` FFI facades + `air_target.py` broad-except cleanup; strictly typed 20/20) |
 | **#28** | Partial `abi_schema.py` coverage (`mesh-graph.h`, `mesh-caps.h`, `mesh-wcodec.h`, `mesh-kvcodec.h` manual) | Transport | `C5` | `[x]` Wave C (`MG_OP_*` C/Py parity + generator wired in `abi_schema.py`) |
-| **#29** | `rdma/` Python utilities (`8,529 LoC`: `allocate.py`, `mesh_nodes.py`, `whole.py`, `torch-mesh/`) duplicating `mesh_compiler` | Infrastructure | `E4` | `[ ]` |
-| **#30** | 12+ hidden `os.environ` control-plane overrides bypassing the parametric solver | Policy | `E4` | `[ ]` |
+| **#29** | `rdma/` Python utilities (`8,529 LoC`: `allocate.py`, `mesh_nodes.py`, `whole.py`, `torch-mesh/`) duplicating `mesh_compiler` | Infrastructure | `E4`, `F3` | `[~]` Deferred `rdma/` Python retirement to `F3` |
+| **#30** | 12+ hidden `os.environ` control-plane overrides bypassing the parametric solver | Policy | `E4` | `[x]` Wave E (0 policy env-var overrides + Tier-1 `no_policy_env_var_overrides` gate) |
 | **#31** | 5 separate numeric-soundness & error-budget models + `dtype_lint.py` outside `architecture_lint.py` | Policy | `B4` | `[x]` Wave B |
-| **#32** | 12+ separate compilation, cubin, metallib, library & spec caches | Infrastructure | `E3` | `[ ]` |
+| **#32** | 12+ separate compilation, cubin, metallib, library & spec caches | Infrastructure | `E3` | `[x]` Wave E (`artifact_cache.py` L1/L2 content-addressed `ArtifactCache` + `Sm120NvrtcCacheBase` wired) |
 | **#33** | Strict `mypy` only 17/86 files; open Tier-2 ratchets; broad `except Exception:` in `air_target`/`agcache`/`fx_metal` | Verification | `F4` | `[ ]` |
 | **#34** | Verification chasm (`3` pytest files for `263k LoC`) & `26` zero/single-importer orphan modules (`~31k LoC`) | Verification | `F3`, `F4` | `[ ]` |
 

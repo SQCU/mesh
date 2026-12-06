@@ -7,7 +7,6 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from enum import IntEnum
 import math
-import os
 from typing import Any, Callable
 
 from .codec_registry import (
@@ -5350,8 +5349,15 @@ class PassPlanAirLowering:
     tile heuristics.
     """
 
-    def __init__(self, cap: Any) -> None:
+    def __init__(
+        self, cap: Any, *, as4_hetero: bool = True, as4_fused_reducer: bool = True,
+        as4_mode: str = "tri", as4_split: str = "",
+    ) -> None:
         self.cap = cap
+        self.as4_hetero = bool(as4_hetero)
+        self.as4_fused_reducer = bool(as4_fused_reducer)
+        self.as4_mode = as4_mode.strip().lower() or "tri"
+        self.as4_split = as4_split.strip()
 
     def run(self, graph: MeshIRGraph) -> int:
         cap = self.cap
@@ -5366,7 +5372,10 @@ class PassPlanAirLowering:
                 planned += 1
 
         if cap.has_feature("as4_hetero_engine"):
-            reducers = self._detect_as4_fused_reducers(graph, cap)
+            reducers = self._detect_as4_fused_reducers(
+                graph, cap,
+                as4_hetero=self.as4_hetero, as4_fused_reducer=self.as4_fused_reducer, as4_mode=self.as4_mode,
+            )
             if reducers:
                 graph.metadata["as4_fused_reducers"] = reducers
             else:
@@ -5431,17 +5440,16 @@ class PassPlanAirLowering:
         return planned
 
     @staticmethod
-    def _detect_as4_fused_reducers(graph: MeshIRGraph, cap: Any) -> list[tuple[int, int, int, int, int, int]]:
+    def _detect_as4_fused_reducers(
+        graph: MeshIRGraph, cap: Any, *,
+        as4_hetero: bool = True, as4_fused_reducer: bool = True, as4_mode: str = "tri",
+    ) -> list[tuple[int, int, int, int, int, int]]:
         """Detect 4-op W8A8 Streaming Reducer motifs:
             (op_g: I8@I8, op_u: I8@I8 sharing X,SX) -> op_s: SWIGLU_QI8 -> op_r: I8@I8[_PUBLISH]
         Eligible for whole-block zero-DRAM ANE fusion (compile-time FWHT64 un-rotation of W_red).
         Returns list of (op_g, op_u, op_s, op_r, act_kind, walsh_row_red).
         """
-        if (
-            os.environ.get("MESH_AS4_HETERO", "1") == "0"
-            or os.environ.get("MESH_AS4_FUSED_REDUCER", "1") == "0"
-            or os.environ.get("MESH_AS4_MODE", "tri").strip().lower() == "gpu"
-        ):
+        if not as4_hetero or not as4_fused_reducer or as4_mode.strip().lower() == "gpu":
             return []
         from .codec_algebra import AtomId, CodecDescriptor, ScaleFmt
 
@@ -5522,19 +5530,13 @@ class PassPlanAirLowering:
             used_ops.update((op_g, op_u, op_s, op_r))
         return reducers
 
-    @staticmethod
     def _as4_split_cols(
-        N: int,
-        cap: Any,
-        *,
-        kind: str,
-        M: int,
-        K: int = 0,
-        op_mult: int = 1,
+        self, N: int, cap: Any, *, kind: str, M: int, K: int = 0, op_mult: int = 1,
+        as4_mode: str | None = None, as4_split: str | None = None,
     ) -> tuple[int, int, int]:
         node_arch = _node_arch_from_air_cap(cap)
         col_grain = max(1, int(node_arch.fwht_quantum))
-        mode = os.environ.get("MESH_AS4_MODE", "tri").strip().lower()
+        mode = (self.as4_mode if as4_mode is None else as4_mode).strip().lower() or "tri"
         if mode == "gpu" or (N % col_grain) != 0:
             return 0, 0, N
         if mode == "ane":
@@ -5552,7 +5554,7 @@ class PassPlanAirLowering:
                 min(N - col_grain, ((int(round(N * fa)) + (col_grain // 2)) // col_grain) * col_grain),
             )
             return n_ane, N - n_ane, 0
-        custom = os.environ.get("MESH_AS4_SPLIT", "").strip()
+        custom = (self.as4_split if as4_split is None else as4_split).strip()
         if custom and "," in custom:
             parts = custom.split(",")
             fa, fs = float(parts[0]), float(parts[1])
@@ -6077,7 +6079,7 @@ class PassPlanAirLowering:
                         and not has_sparse
                         and x_dt == 3
                         and cap.has_feature("as4_hetero_engine")
-                        and os.environ.get("MESH_AS4_HETERO", "1") != "0"
+                        and self.as4_hetero
                         and (N % fwht_q) == 0
                     ):
                         n_ane, n_sme, n_gpu = self._as4_split_cols(N, cap, kind="i8", M=M, K=K)
@@ -6169,7 +6171,7 @@ class PassPlanAirLowering:
                         and x_dt == 3
                         and cap.has_feature("as4_hetero_engine")
                         and cap.has_feature("ane_w4a8")
-                        and os.environ.get("MESH_AS4_HETERO", "1") != "0"
+                        and self.as4_hetero
                     ):
                         n_ane, n_sme, n_gpu = self._as4_split_cols(N, cap, kind="i4", M=M, K=K)
                         if n_ane > 0 or n_sme > 0:
@@ -6273,7 +6275,7 @@ class PassPlanAirLowering:
                     if (
                         cd.atom in (AtomId.INT4_SYM, AtomId.INT8_SYM)
                         and cap.has_feature("as4_hetero_engine")
-                        and os.environ.get("MESH_AS4_HETERO", "1") != "0"
+                        and self.as4_hetero
                     ):
                         n_ane, n_sme, n_gpu = self._as4_split_cols(N, cap, kind="db64", M=M, K=K)
                         if n_ane > 0 or n_sme > 0:
@@ -6333,7 +6335,7 @@ class PassPlanAirLowering:
             if (
                 nd.mg_dtype == MG_DTYPE_BF16
                 and cap.has_feature("as4_hetero_engine")
-                and os.environ.get("MESH_AS4_HETERO", "1") != "0"
+                and self.as4_hetero
                 and (N % fwht_q) == 0
                 and (K % fwht_q) == 0
             ):
@@ -6663,7 +6665,7 @@ class PassPlanAirLowering:
         if (
             k_aligned_64
             and cap.has_feature("as4_hetero_engine")
-            and os.environ.get("MESH_AS4_HETERO", "1") != "0"
+            and self.as4_hetero
             and (N % fwht_q) == 0
         ):
             n_ane, n_sme, n_gpu = self._as4_split_cols(N, cap, kind="bf16", M=M, K=K)

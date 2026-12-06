@@ -1241,6 +1241,250 @@ class ErrorCertificate:
             )
 
 
+# ============================================================================
+# 10. Typed Inter-Op Synchronization Edges (SolvedTileGraph Sync Topology)
+# ============================================================================
+
+
+class SyncDomainKind(str, Enum):
+    """Closed set of typed inter-op synchronization domains on ``SolvedTileGraph``."""
+
+    COMPUTE_BARRIER = "compute_barrier"
+    CUDA_IPC_EVENT = "cuda_ipc_event"
+    METAL_SHARED_EVENT = "metal_shared_event"
+    RDMA_DMA_COMPLETION = "rdma_dma_completion"
+    HOST_ENGINE_FENCE = "host_engine_fence"
+
+
+@dataclass(frozen=True)
+class SyncEdge:
+    """Typed inter-op synchronization edge connecting a producer and consumer op."""
+
+    src_op_id: str
+    dst_op_id: str
+    sync_domain: SyncDomainKind
+    edge_name: str
+    is_cross_engine: bool = False
+    is_cross_rank: bool = False
+
+
+_CROSS_RANK_OP_KINDS: frozenset[str] = frozenset({
+    "transfer",
+    "transfer_node",
+    "allreduce",
+    "router_subspace_allreduce",
+    "ep_rdma_dispatch",
+    "ep_rdma_combine",
+    "hier_softmax_reduce",
+    "weight_ring_fetch",
+    "crossing_sum_norm",
+    "crossing_sum_sconv",
+    "linear_publish",
+    "wcodec_linear_publish",
+    "moe_grouped_wcodec_publish",
+})
+
+_MULTI_STAGE_ISAS: frozenset[str] = frozenset({
+    "sm120_tc_jit_splitk",
+    "sm120_tc_splitkv_fa",
+    "sm120_c2_chunked",
+    "apple_air_split_reduce",
+    "apple_air_c2_chunked",
+})
+
+_C2_MULTI_STAGE_KINDS: frozenset[str] = frozenset({
+    "c2_affine_scan",
+    "c2_matrix_scan",
+    "affine_scan",
+    "matrix_scan",
+    "c2_diag",
+    "c2_scalar",
+})
+
+
+def _sync_isa_value(op: Any) -> str:
+    raw = getattr(op, "lowering_isa", "")
+    val = getattr(raw, "value", raw)
+    return str(val or "").strip().lower()
+
+
+def _sync_engine_class(isa_val: str) -> str:
+    if isa_val == "apple_ane":
+        return "ane"
+    if isa_val == "apple_sme2":
+        return "sme2"
+    if isa_val.startswith("apple_air"):
+        return "apple_gpu"
+    if isa_val.startswith("sm120_"):
+        return "cuda_gpu"
+    return ""
+
+
+def _op_attrs_dict(op: Any) -> dict[str, Any]:
+    raw_attrs = getattr(op, "attrs", ())
+    out: dict[str, Any] = {}
+    if isinstance(raw_attrs, Mapping):
+        for k, v in raw_attrs.items():
+            out[str(k)] = v
+    elif isinstance(raw_attrs, Sequence) and not isinstance(raw_attrs, (str, bytes)):
+        for item in raw_attrs:
+            if isinstance(item, tuple) and len(item) == 2:
+                out[str(item[0])] = item[1]
+    orig = getattr(op, "orig_ir_node", None)
+    orig_attrs = getattr(orig, "attrs", None)
+    if isinstance(orig_attrs, Mapping):
+        for k, v in orig_attrs.items():
+            out.setdefault(str(k), v)
+    return out
+
+
+def _is_cross_rank_op(op: Any) -> bool:
+    kind = str(getattr(op, "op_kind", "") or "").strip().lower()
+    if kind in _CROSS_RANK_OP_KINDS:
+        return True
+    tp = getattr(op, "tile_program", None)
+    if tp is not None and str(getattr(tp, "kind", "") or "").strip().lower() == "transfer":
+        return True
+    attrs = _op_attrs_dict(op)
+    return bool(attrs.get("collective") or attrs.get("transfer_edge"))
+
+
+def _is_multi_stage_op(op: Any, isa_val: str) -> bool:
+    if isa_val in _MULTI_STAGE_ISAS:
+        return True
+    plan = getattr(op, "plan", None)
+    if plan is not None and int(getattr(plan, "split_factor", 1) or 1) > 1:
+        return True
+    kind = str(getattr(op, "op_kind", "") or "").strip().lower()
+    if kind in _C2_MULTI_STAGE_KINDS:
+        return True
+    tp = getattr(op, "tile_program", None)
+    if tp is not None and str(getattr(tp, "kind", "") or "").strip().lower() in (
+        "affine_scan",
+        "matrix_scan",
+    ):
+        return True
+    return False
+
+
+def derive_sync_edges_from_ops(
+    ops: Sequence[Any],
+    *,
+    is_apple: bool = False,
+) -> tuple[SyncEdge, ...]:
+    """Deterministically derive typed ``SyncEdge``s from topologically ordered solved ops."""
+    producer_by_edge: dict[str, tuple[int, Any]] = {}
+    for idx, op in enumerate(ops):
+        for raw_edge in getattr(op, "out_edges", ()) or ():
+            edge_name = str(raw_edge)
+            if edge_name and edge_name not in producer_by_edge:
+                producer_by_edge[edge_name] = (idx, op)
+
+    sync_edges: list[SyncEdge] = []
+    seen: set[tuple[str, str, str, SyncDomainKind]] = set()
+    for dst_idx, dst_op in enumerate(ops):
+        dst_id = str(getattr(dst_op, "op_id", ""))
+        dst_isa = _sync_isa_value(dst_op)
+        dst_engine = _sync_engine_class(dst_isa)
+        dst_xrank = _is_cross_rank_op(dst_op)
+        dst_mstage = _is_multi_stage_op(dst_op, dst_isa)
+
+        for raw_edge in getattr(dst_op, "in_edges", ()) or ():
+            edge_name = str(raw_edge)
+            prod = producer_by_edge.get(edge_name)
+            if prod is None:
+                continue
+            src_idx, src_op = prod
+            src_id = str(getattr(src_op, "op_id", ""))
+            if src_idx >= dst_idx or not src_id or not dst_id or src_id == dst_id:
+                continue
+
+            src_isa = _sync_isa_value(src_op)
+            src_engine = _sync_engine_class(src_isa)
+            src_xrank = _is_cross_rank_op(src_op)
+            src_mstage = _is_multi_stage_op(src_op, src_isa)
+
+            eff_apple = (
+                bool(is_apple)
+                or src_isa.startswith("apple_")
+                or dst_isa.startswith("apple_")
+            )
+            is_cross_engine = bool(
+                src_engine and dst_engine and src_engine != dst_engine
+            )
+            is_cross_rank = src_xrank or dst_xrank
+
+            domain: SyncDomainKind | None = None
+            if is_cross_engine:
+                domain = SyncDomainKind.HOST_ENGINE_FENCE
+            elif src_xrank:
+                domain = (
+                    SyncDomainKind.RDMA_DMA_COMPLETION
+                    if eff_apple
+                    else SyncDomainKind.CUDA_IPC_EVENT
+                )
+            elif dst_xrank or src_mstage or dst_mstage:
+                domain = (
+                    SyncDomainKind.METAL_SHARED_EVENT
+                    if eff_apple
+                    else SyncDomainKind.COMPUTE_BARRIER
+                )
+
+            if domain is None:
+                continue
+            key = (src_id, dst_id, edge_name, domain)
+            if key in seen:
+                continue
+            seen.add(key)
+            sync_edges.append(
+                SyncEdge(
+                    src_op_id=src_id,
+                    dst_op_id=dst_id,
+                    sync_domain=domain,
+                    edge_name=edge_name,
+                    is_cross_engine=is_cross_engine,
+                    is_cross_rank=is_cross_rank,
+                )
+            )
+    return tuple(sync_edges)
+
+
+class SyncTypestateError(ValueError):
+    """Raised when ``SolvedTileGraph.sync_edges`` violates causal or linear typestate."""
+
+
+def verify_solved_sync_edges(
+    sync_edges: Sequence[SyncEdge],
+    op_ids: Sequence[str],
+) -> None:
+    """Fail-closed linear typestate verifier for ``SolvedTileGraph.sync_edges``."""
+    op_index: dict[str, int] = {}
+    for idx, oid in enumerate(op_ids):
+        if oid in op_index:
+            raise SyncTypestateError(f"Duplicate op_id in solved op sequence: {oid!r}")
+        op_index[oid] = idx
+    seen: set[tuple[str, str, str, str]] = set()
+    for edge in sync_edges:
+        if edge.src_op_id not in op_index:
+            raise SyncTypestateError(
+                f"SyncEdge references unknown src_op_id {edge.src_op_id!r} (edge={edge.edge_name!r})"
+            )
+        if edge.dst_op_id not in op_index:
+            raise SyncTypestateError(
+                f"SyncEdge references unknown dst_op_id {edge.dst_op_id!r} (edge={edge.edge_name!r})"
+            )
+        src_i, dst_i = op_index[edge.src_op_id], op_index[edge.dst_op_id]
+        if src_i >= dst_i:
+            raise SyncTypestateError(
+                f"SyncEdge violates causal topological order: {edge.src_op_id!r} (idx={src_i}) "
+                f"-> {edge.dst_op_id!r} (idx={dst_i}) on edge {edge.edge_name!r}"
+            )
+        key = (edge.src_op_id, edge.dst_op_id, edge.edge_name, edge.sync_domain.value)
+        if key in seen:
+            raise SyncTypestateError(f"Duplicate SyncEdge double-consume hazard: {key!r}")
+        seen.add(key)
+
+
 __all__ = [
     "AlgebraicFrame",
     "BasisGaugeCheckReport",
@@ -1269,6 +1513,9 @@ __all__ = [
     "RopeBasis",
     "ScanDirection",
     "ScanGainMode",
+    "SyncDomainKind",
+    "SyncEdge",
+    "SyncTypestateError",
     "TileMonoidMetadataDict",
     "TypedLinearWeight",
     "TypedTensor",
@@ -1286,6 +1533,7 @@ __all__ = [
     "check_monoid_fold",
     "check_rms_norm",
     "check_tile_transfer_edge",
+    "derive_sync_edges_from_ops",
     "invert_gauge",
     "parse_enode_payload",
     "parse_frame",
@@ -1296,5 +1544,6 @@ __all__ = [
     "parse_tile_monoid_metadata",
     "type_check_codec_micro_program",
     "type_check_program",
+    "verify_solved_sync_edges",
     "worst_tier",
 ]

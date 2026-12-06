@@ -813,10 +813,9 @@ def _solve_mtp_weight_codec(
     """
     import warnings
 
-    raw_env = os.environ.get("WEIGHT_CODEC", "").strip().lower()
     if isinstance(weight_codec, StorageCodec):
         return weight_codec, None
-    raw = (raw_env if weight_codec is None else str(weight_codec).strip().lower())
+    raw = "" if weight_codec is None else str(weight_codec).strip().lower()
     if raw and raw != "auto":
         if raw in _MTP_CODEC_NAME_MAP:
             warnings.warn(
@@ -3459,9 +3458,9 @@ def compile_inkling2_mtp_drafter(
     from .codec_algebra import CodecDescriptor
 
     raw_wc = (
-        os.environ.get("WEIGHT_CODEC", "").strip().lower()
-        if weight_codec is None
-        else ("" if isinstance(weight_codec, (StorageCodec, CodecExpr, CodecDescriptor)) else str(weight_codec).strip().lower())
+        ""
+        if (weight_codec is None or isinstance(weight_codec, (StorageCodec, CodecExpr, CodecDescriptor)))
+        else str(weight_codec).strip().lower()
     )
     use_algebra = isinstance(weight_codec, (CodecExpr, CodecDescriptor)) or (
         not isinstance(weight_codec, StorageCodec)

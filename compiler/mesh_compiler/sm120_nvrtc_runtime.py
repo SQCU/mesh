@@ -41,6 +41,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Generic, Protocol, TypeVar
 
+from .artifact_cache import ArtifactCache, ArtifactKey
 from .codec_micro_ir import BufferSpec, CodecMicroProgram
 from .hardware_model import ComputeUnitArch, get_node_arch
 from .tile_monoid_ir import (
@@ -1393,6 +1394,11 @@ class Sm120NvrtcCacheBase(Generic[TSource, TCompiled]):
         self.prefer_nvrtc = bool(prefer_nvrtc)
         self._lock = threading.Lock()
         self._mem_cache: dict[tuple[str, str, int], TCompiled] = {}
+        self._artifact_cache: ArtifactCache = ArtifactCache(
+            namespace=self._nvcc_prefix.rstrip("_") or "sm120_jit",
+            cache_dir=self.cache_dir,
+            enable_disk=self.cache_dir is not None,
+        )
         self._driver: CudaDriverBinding | None = None
         self._nvrtc: NvrtcBinding | None = None
         self._nvrtc_probed = False
@@ -1412,10 +1418,34 @@ class Sm120NvrtcCacheBase(Generic[TSource, TCompiled]):
                     self._nvrtc = None
         return self._nvrtc
 
-    def _disk_cache_path(self, sha256: str, arch: str) -> Path | None:
-        if self.cache_dir is None:
-            return None
-        return self.cache_dir / f"{sha256}_{arch}.ptx"
+    def _artifact_key(
+        self,
+        sha256: str,
+        arch: str,
+        extra_nvrtc_options: Sequence[str] = (),
+    ) -> ArtifactKey:
+        toolchain = (
+            "nvrtc_ptx"
+            if not extra_nvrtc_options
+            else "nvrtc_ptx:" + "|".join(extra_nvrtc_options)
+        )
+        return ArtifactKey(
+            target_arch=arch,
+            ir_hash=sha256,
+            toolchain_hash=toolchain,
+            artifact_kind="ptx",
+            ext=".ptx",
+        )
+
+    def _disk_cache_path(
+        self,
+        sha256: str,
+        arch: str,
+        extra_nvrtc_options: Sequence[str] = (),
+    ) -> Path | None:
+        return self._artifact_cache.path_for(
+            self._artifact_key(sha256, arch, extra_nvrtc_options)
+        )
 
     def compile_ptx(
         self,
@@ -1426,12 +1456,17 @@ class Sm120NvrtcCacheBase(Generic[TSource, TCompiled]):
     ) -> tuple[bytes, str, bool]:
         """Compile ``source`` to PTX via NVRTC primary or nvcc fallback."""
         target_arch = arch or self.arch
-        disk_path = self._disk_cache_path(source.source_sha256, target_arch)
-        if disk_path is not None and disk_path.is_file():
-            raw = disk_path.read_bytes()
-            if not raw.endswith(b"\x00"):
-                raw += b"\x00"
-            return raw, "disk_cache", True
+        artifact_key = self._artifact_key(
+            source.source_sha256,
+            target_arch,
+            extra_nvrtc_options,
+        )
+        if self.cache_dir is not None:
+            cached = self._artifact_cache.get(artifact_key)
+            if cached is not None:
+                if not cached.endswith(b"\x00"):
+                    cached += b"\x00"
+                return cached, "disk_cache", True
 
         ptx: bytes | None = None
         backend = "nvrtc"
@@ -1445,7 +1480,7 @@ class Sm120NvrtcCacheBase(Generic[TSource, TCompiled]):
                     extra_options=extra_nvrtc_options,
                     program_name=self._program_name,
                 )
-            except Exception as exc:
+            except (RuntimeError, OSError, ctypes.ArgumentError) as exc:
                 nvrtc_err = exc
                 ptx = None
 
@@ -1458,7 +1493,7 @@ class Sm120NvrtcCacheBase(Generic[TSource, TCompiled]):
                     work_dir=self.cache_dir,
                     prefix=self._nvcc_prefix,
                 )
-            except Exception as nvcc_err:
+            except (RuntimeError, OSError, subprocess.SubprocessError) as nvcc_err:
                 if nvrtc_err is not None:
                     raise RuntimeError(
                         f"Both NVRTC and nvcc fallback failed.\n"
@@ -1466,11 +1501,7 @@ class Sm120NvrtcCacheBase(Generic[TSource, TCompiled]):
                     ) from nvcc_err
                 raise
 
-        if disk_path is not None:
-            disk_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp_path = disk_path.with_suffix(".ptx.tmp")
-            tmp_path.write_bytes(ptx)
-            tmp_path.replace(disk_path)
+        self._artifact_cache.put(artifact_key, ptx)
 
         return ptx, backend, False
 
@@ -1529,6 +1560,7 @@ class Sm120NvrtcCacheBase(Generic[TSource, TCompiled]):
                 "arch": self.arch,
                 "mem_entries": len(self._mem_cache),
                 "cache_dir": str(self.cache_dir) if self.cache_dir else None,
+                "artifact_cache": self._artifact_cache.stats().to_dict(),
             }
 
     def clear(self) -> None:
@@ -1537,6 +1569,7 @@ class Sm120NvrtcCacheBase(Generic[TSource, TCompiled]):
                 for entry in self._mem_cache.values():
                     self._driver.unload_module(entry.module_handle)
             self._mem_cache.clear()
+            self._artifact_cache.clear()
 
 
 __all__ = [
