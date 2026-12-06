@@ -1327,17 +1327,18 @@ def _extract_transfer_spec(op: SolvedTileOp, solved: SolvedTileGraph, *, rank: i
     if isinstance(merged.get("alg_class"), int) and not isinstance(merged.get("alg_class"), bool):
         alg_cls = int(merged["alg_class"])
 
-    wc_expr, raw_wc = merged.get("wire_codec_expr", merged.get("codec_expr")), merged.get("wire_codec")
-    if isinstance(wc_expr, CodecExpr):
+    solved_wc = solved.solver_ledger.get("wire_codec", op.op_id) if getattr(solved, "solver_ledger", None) is not None else None
+    wc_expr, raw_wc = merged.get("wire_codec_expr", merged.get("codec_expr")), (solved_wc if solved_wc is not None else merged.get("wire_codec"))
+    if isinstance(raw_wc, str) and raw_wc.strip():
+        wspec = _NAMED_WIRE_CODECS.get(raw_wc.strip().lower(), WireCodecSpec(name=raw_wc.strip().lower()))
+    elif isinstance(wc_expr, CodecExpr):
         wspec = WireCodecSpec.from_codec_expr(wc_expr)
     elif isinstance(raw_wc, CodecExpr):
         wspec = WireCodecSpec.from_codec_expr(raw_wc)
     elif isinstance(raw_wc, WireCodecSpec):
         wspec = raw_wc
-    elif isinstance(raw_wc, str) and raw_wc.strip():
-        wspec = _NAMED_WIRE_CODECS.get(raw_wc.strip().lower(), WireCodecSpec(name=raw_wc.strip().lower()))
     else:
-        wspec = WIRE_CODEC_HAD6_PK if (bool(merged.get("egraph_wire_hadamard_legal", False)) or op.in_state.is_fwht64) else WIRE_CODEC_BF16
+        wspec = WIRE_CODEC_BF16
 
     src_fw = bool(op.in_state.is_fwht64 or merged.get("src_fwht64", False))
     dst_fw = bool(op.out_state.is_fwht64 or merged.get("dst_fwht64", False))
@@ -1381,45 +1382,7 @@ def _resolve_op_prog(op: SolvedTileOp) -> TileMonoidProgram:
     return prog
 
 
-_FUSIBLE_PUB_ISAS = frozenset({
-    LoweringISA.APPLE_AIR_NAX_FULLK,
-    LoweringISA.APPLE_AIR_NAX_KS4,
-    LoweringISA.APPLE_AIR_SG8X8,
-    LoweringISA.APPLE_AIR_SPLIT_REDUCE,
-    LoweringISA.APPLE_AIR_SIMT,
-})
 _DEFAULT_GEN_SLOTS = 4
-
-
-def _identify_fused_producers(solved: SolvedTileGraph) -> dict[str, str]:
-    """Map transfer op_id -> immediately preceding fusible contraction producer op_id."""
-    out_set = set(solved.output_edges)
-    consumer_counts: dict[str, int] = {}
-    for op in solved.ops:
-        for e in op.in_edges:
-            consumer_counts[e] = consumer_counts.get(e, 0) + 1
-    fused: dict[str, str] = {}
-    for idx in range(1, len(solved.ops)):
-        prev_op, cur_op = solved.ops[idx - 1], solved.ops[idx]
-        if cur_op.op_kind not in _TRANSFER_OP_KINDS or prev_op.op_kind in _TRANSFER_OP_KINDS:
-            continue
-        if not prev_op.out_edges or not cur_op.in_edges or prev_op.out_edges[0] != cur_op.in_edges[0]:
-            continue
-        edge_nm = prev_op.out_edges[0]
-        if edge_nm in out_set or consumer_counts.get(edge_nm, 0) != 1:
-            continue
-        if prev_op.lowering_isa not in _FUSIBLE_PUB_ISAS or prev_op.tile_program is None:
-            continue
-        prog = prev_op.tile_program
-        if int(prog.batch) != 1:
-            continue
-        if not any(isinstance(n, ContractNode) for n in prog.fold.body):
-            continue
-        if prev_op.lowering_isa in (LoweringISA.APPLE_AIR_NAX_FULLK, LoweringISA.APPLE_AIR_NAX_KS4):
-            if prog.inputs and prog.outputs and prog.outputs[0].primary_atom.name != "BF16":
-                continue
-        fused[cur_op.op_id] = prev_op.op_id
-    return fused
 
 
 class CompiledMetalSolvedGraph:
@@ -1512,17 +1475,7 @@ class CompiledMetalSolvedGraph:
             work_graph = graph_or_solved.derive(
                 nodes=copied_nodes, values=copied_values, pass_name="CompiledMetalSolvedGraph.copy",
             )
-            _unpinned_wc_nodes = [
-                nd for nd in work_graph.nodes
-                if isinstance(getattr(nd, "attrs", None), dict)
-                and "wire_codec" not in nd.attrs
-                and "wire_mode" not in nd.attrs
-                and "wire_codec_expr" not in nd.attrs
-            ]
             lift_mesh_ir_to_tile_graph(work_graph)
-            for _nd in _unpinned_wc_nodes:
-                _nd.attrs.pop("wire_codec", None)
-                _nd.attrs.pop("wire_codec_expr", None)
             _tx_kinds = (
                 MG_OP_ALLREDUCE, MG_OP_ROUTER_SUBSPACE_ALLREDUCE, MG_OP_EP_RDMA_DISPATCH,
                 MG_OP_EP_RDMA_COMBINE, MG_OP_HIER_SOFTMAX_REDUCE, MG_OP_WEIGHT_RING_FETCH,
@@ -1582,11 +1535,16 @@ class CompiledMetalSolvedGraph:
         self.transfer_edges: tuple[TileTransferEdge, ...] = ()
         self._fused_producer_map: dict[str, str] = {}
         if eff_ws > 1:
-            for _tid, _pid in _identify_fused_producers(solved).items():
-                _cex = solved.solver_ledger.get("collective_execution", _tid)
-                _twc = str(solved.solver_ledger.get("wire_codec", _tid) or "bf16").lower()
-                if (_cex is None or len(getattr(_cex, "stages", ())) == 1) and _twc not in ("had8", "had6_pk"):
-                    self._fused_producer_map[_tid] = _pid
+            _out_set_fp = set(solved.output_edges)
+            _ops_by_id = {op.op_id: op for op in solved.ops}
+            for _op in solved.ops:
+                if _op.op_kind not in _TRANSFER_OP_KINDS:
+                    continue
+                _pid = solved.solver_ledger.get("direct_ring_publish", _op.op_id)
+                if isinstance(_pid, str) and _pid in _ops_by_id:
+                    _pop = _ops_by_id[_pid]
+                    if _pop.out_edges and _pop.out_edges[0] not in _out_set_fp and _pop.tile_program is not None and int(_pop.tile_program.batch) == 1:
+                        self._fused_producer_map[_op.op_id] = _pid
         self._chained_transfer_map: dict[str, str] = {}
         if eff_ws > 1:
             out_set = set(solved.output_edges)

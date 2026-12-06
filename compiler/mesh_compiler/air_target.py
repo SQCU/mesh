@@ -67,11 +67,6 @@ class AirCapability:
     def has_feature(self, name: str) -> bool:
         return bool(self.features.get(name, False))
 
-    @property
-    def as4_ridgeline_rates(self) -> dict[str, float]:
-        s = max(1.0, float(self.ane_cores) / 16.0)
-        return {"gpu_i8": max(1.0, self.gpu_cores * 0.365), "gpu_bf16": max(1.0, self.gpu_cores * 0.385), "sme_i8": max(1.0, self.sme_units * 3.45), "sme_bf16": max(1.0, self.sme_units * 2.15), "ane_i8": 11.0 * s, "ane_i4": 14.0 * s, "ane_bf16": 8.0 * s}
-
 
 def _cmd_out(cmd: list[str], *, timeout: float = 2.0, env: dict[str, str] | None = None) -> str:
     try:

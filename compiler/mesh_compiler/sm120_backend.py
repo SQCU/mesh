@@ -53,7 +53,6 @@ SM120_TILE_IDX_CONTIG = int(TileIndexMode.CONTIG)
 SM120_CU_FUNC_FLAG_INDIRECT_GRID: int = 1 << 1
 from .basis_gauge_types import ErrorBudget
 from .hardware_model import NodeArch, get_node_arch
-from .sm120_ep_ipc import load_sm120_ep_ipc_lib
 from .sm120_nvrtc_runtime import (
     CUDA_SUCCESS,
     CudaDriverBinding,
@@ -73,6 +72,44 @@ assert ctypes.sizeof(Sm120OpDesc) == 136, f"Sm120OpDesc ABI mismatch: {ctypes.si
 assert ctypes.sizeof(Sm120CuFuncLaunchDesc) == 48, f"Sm120CuFuncLaunchDesc ABI mismatch: {ctypes.sizeof(Sm120CuFuncLaunchDesc)}"
 
 _ARENA_ALIGN_BYTES = 256
+_EP_IPC_LIB_LOCK = threading.Lock()
+_EP_IPC_LIB_CACHE: dict[Path, ctypes.CDLL] = {}
+
+
+def load_sm120_ep_ipc_lib(lib_path: str | Path | None = None) -> ctypes.CDLL:
+    """Locate, load, and bind ``libsm120_ep_ipc.so`` for SM120 tile-crossing graph ops."""
+    here = Path(__file__).resolve().parent
+    cands: list[Path] = []
+    if lib_path is not None:
+        cands.append(Path(lib_path))
+    if os.environ.get("SM120_EP_IPC_LIB"):
+        cands.append(Path(os.environ["SM120_EP_IPC_LIB"]))
+    cands.extend((here / "libsm120_ep_ipc.so", here / "csrc" / "libsm120_ep_ipc.so", Path("/usr/local/lib/libsm120_ep_ipc.so")))
+    chosen = next((p.resolve() for p in cands if p.is_file()), None)
+    if chosen is None:
+        raise RuntimeError(f"Missing libsm120_ep_ipc.so; searched [{', '.join(str(p) for p in cands)}]")
+    with _EP_IPC_LIB_LOCK:
+        cached = _EP_IPC_LIB_CACHE.get(chosen)
+        if cached is None:
+            lib = ctypes.CDLL(str(chosen))
+            vp, i32, i64, u32, u64, rc = ctypes.c_void_p, ctypes.c_int32, ctypes.c_int64, ctypes.c_uint32, ctypes.c_uint64, ctypes.c_int
+            for sym, at in {
+                "sm120_tile_publish": [vp, vp],
+                "sm120_tile_await_fold": [vp, vp],
+                "sm120_ep_ipc_compact_peer_mask": [vp, vp, vp, vp, i64, i32, i32, i32, vp],
+                "sm120_nic_rail_create": [ctypes.c_int, u64, ctypes.c_int, vp, vp, vp, vp, u32, vp],
+                "sm120_nic_rail_get_vc_ptrs": [vp, ctypes.c_int, vp],
+                "sm120_nic_rail_set_vc_bytes": [vp, ctypes.c_int, u64],
+                "sm120_nic_rail_bind_vc_rail": [vp, ctypes.c_int, ctypes.c_int],
+                "sm120_nic_rail_publish_graph_op": [vp, vp],
+                "sm120_nic_rail_await_fold_graph_op": [vp, vp],
+                "sm120_nic_rail_destroy": [vp],
+            }.items():
+                if hasattr(lib, sym):
+                    fn = getattr(lib, sym)
+                    fn.argtypes, fn.restype = at, rc
+            _EP_IPC_LIB_CACHE[chosen] = cached = lib
+        return cached
 _CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED = 704
 _CUDA_IPC_MEM_LAZY_ENABLE_PEER_ACCESS = 1
 _CUDA_IPC_HANDLE_BYTES = 64

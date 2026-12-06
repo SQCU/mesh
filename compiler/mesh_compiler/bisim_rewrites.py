@@ -10,7 +10,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, is_dataclass, replace
 from typing import Any
 
-from .algebra import ALG_C0_COMM, ALG_C1_LIFTED, RED_SUM_F32
+from .algebra import ALG_C0_COMM, RED_SUM_F32
 from .basis_gauge_types import (
     FWHT64_FRAME, IDENTITY_BASIS_TYPE, AlgebraicFrame, BasisGaugeTypeError,
     CollectiveAxisPayload, DiagGauge, DiagonalGaugePayload, ENodePayload,
@@ -20,17 +20,13 @@ from .basis_gauge_types import (
 from .codec_algebra import (
     ATOM_FP4_E2M1, ATOM_FP8_E4M3, ATOM_INT6, ATOM_WIRE_BF16,
     IDENTITY_BASIS, RAD_FWHT64_BASIS, BlockSplitSum, CodecExpr, DataDomain,
-    DiagonalGauge, EquivalenceWitness, KVCacheCodec, KVViewMode, OrthoBasis,
+    DiagonalGauge, EquivalenceWitness, OrthoBasis,
     OrthoWrap, WireCodecExpr, can_absorb_ortho_into_weight, effective_bpe,
     evaluate_operator_moments, is_homomorphic_for_monoid, is_ortho_invariant_op,
 )
 from .hardware_model import (
     ClusterGraph, DmaDriverCaps, NodeArch, TransportProfile,
     resolve_node_arch_from_model, resolve_transport_profile,
-)
-from .placement_ir import (
-    DeviceMesh, OpAlgebraicKind, ReshardMorphism, TensorType,
-    TypedIRNode, TypedLayerGraph, type_check_graph,
 )
 
 
@@ -45,138 +41,7 @@ def certificate_for_witnesses(witnesses: Sequence[EquivalenceWitness]) -> ErrorC
 
 
 # ---------------------------------------------------------------------------
-# 1. Tier-1 Weak-Bisim Graph Passes over TypedLayerGraph
-# ---------------------------------------------------------------------------
-
-@dataclass(frozen=True)
-class RewriteResult:
-    graph: TypedLayerGraph
-    edge_morphisms: dict[tuple[str, str], tuple[ReshardMorphism, ...]]
-    witnesses: tuple[EquivalenceWitness, ...]
-    applied_rules: tuple[str, ...]
-    iterations: int
-    error_certificate: ErrorCertificate = field(default_factory=ErrorCertificate.identity)
-
-
-def _kv_codec_ortho_basis(kv_codec: Any) -> OrthoBasis:
-    if isinstance(kv_codec, KVCacheCodec):
-        cb = _kv_codec_ortho_basis(kv_codec.cold)
-        return cb if cb != IDENTITY_BASIS else _kv_codec_ortho_basis(kv_codec.hot)
-    if isinstance(kv_codec, WireCodecExpr):
-        return _kv_codec_ortho_basis(kv_codec.payload)
-    if isinstance(kv_codec, BlockSplitSum):
-        for st in kv_codec.strata:
-            sb = _kv_codec_ortho_basis(st.codec)
-            if sb != IDENTITY_BASIS:
-                return sb
-        return IDENTITY_BASIS
-    if callable(unw_fn := getattr(kv_codec, "unwrap_transforms", None)):
-        for b in getattr(unw_fn(), "ortho_bases", ()):
-            if isinstance(b, OrthoBasis) and b != IDENTITY_BASIS:
-                return b
-        return IDENTITY_BASIS
-    if isinstance(kv_codec, str) and kv_codec.strip():
-        kl = kv_codec.strip().lower()
-        if any(tok in kl for tok in ("had", "fwht", "bs46", "kalomaze")):
-            return RAD_FWHT64_BASIS
-    return IDENTITY_BASIS
-
-
-def _rewrite_cancel_orthogonal_kv(graph: TypedLayerGraph) -> tuple[TypedLayerGraph, list[EquivalenceWitness], list[str]]:
-    out, ws, rs = [], [], []
-    for nd in graph.nodes:
-        kv_codec = nd.attrs.get("kv_codec")
-        kv_basis = _kv_codec_ortho_basis(kv_codec) if (nd.op_kind == OpAlgebraicKind.PAGED_ATTENTION and not nd.attrs.get("ortho_cancelled", False) and kv_codec) else IDENTITY_BASIS
-        kv_v = nd.out_type.kv_view
-        if kv_basis != IDENTITY_BASIS and ((kv_v is not None and kv_v.mode == KVViewMode.IDENTICAL) or (kv_v is None and nd.attrs.get("independent_kv") is True)):
-            bv = kv_basis.kind.value
-            out.append(replace(nd, attrs={**nd.attrs, "ortho_cancelled": True, "q_pre_rotate": bv, "o_post_inv_rotate": bv, "per_token_inv_fwht": False}))
-            ws.append(EquivalenceWitness("weak_bisim", f"cancel_orthogonal_kv:{nd.name}:{bv}", 60.0, 0.0, (f"{nd.name}.q_rotate", f"{nd.name}.o_inv_rotate"))); rs.append(f"cancel_orthogonal_kv:{nd.name}")
-        else: out.append(nd)
-    return replace(graph, nodes=tuple(out)), ws, rs
-
-
-def _rewrite_coalesce_linear_allreduce(graph: TypedLayerGraph) -> tuple[TypedLayerGraph, list[EquivalenceWitness], list[str]]:
-    ptypes = {**graph.input_types, **{n.output: n.out_type for n in graph.nodes}}
-    consumed, out, ws, rs = {v for n in graph.nodes for v in n.inputs} - set(graph.outputs), [], [], []
-    for nd in graph.nodes:
-        if nd.op_kind == OpAlgebraicKind.RESIDUAL_ADD and len(nd.inputs) == 2 and nd.output in consumed and nd.in_types == (nd.out_type, nd.out_type) and not nd.out_type.reduction.is_partial:
-            inputs, types = list(nd.inputs), [ptypes[v] for v in nd.inputs]
-            partials = [t for t in types if t.reduction.is_partial]
-            if partials and partials[0].reduction.alg_class == ALG_C0_COMM and partials[0].reduction.red_op == RED_SUM_F32 and all(t == partials[0] for t in partials) and all(replace(t, reduction=nd.out_type.reduction) == nd.out_type for t in types):
-                nt, axes = partials[0], partials[0].reduction.pending_axes
-                for i, t in enumerate(types):
-                    if not t.reduction.is_partial:
-                        val = f"{nd.name}_rank_zero_{i}"
-                        while val in ptypes: val += "_"
-                        out.append(TypedIRNode(val, OpAlgebraicKind.RANK_ZERO_INJECT, (inputs[i],), val, (t,), nt, attrs={"axes": axes}))
-                        ptypes[val], inputs[i] = nt, val
-                out.append(replace(nd, inputs=tuple(inputs), in_types=(nt, nt), out_type=nt, allow_partial_input=True, attrs={**nd.attrs, "coalesced_linear_allreduce_axes": axes}))
-                ptypes[nd.output] = nt
-                ws.append(EquivalenceWitness("weak_bisim", f"coalesce_linear_allreduce:{nd.name}:{axes}", 60.0, 0.0, (f"{nd.name}.sum_before_ar",))); rs.append(f"coalesce_linear_allreduce:{nd.name}")
-                continue
-        out.append(nd)
-    return replace(graph, nodes=tuple(out)), ws, rs
-
-
-def _rewrite_commute_softcap_before_gather(graph: TypedLayerGraph) -> tuple[TypedLayerGraph, list[EquivalenceWitness], list[str]]:
-    ptypes = {**graph.input_types, **{n.output: n.out_type for n in graph.nodes}}
-    consumed, out, ws, rs = {v for n in graph.nodes for v in n.inputs} - set(graph.outputs), [], [], []
-    for nd in graph.nodes:
-        if nd.op_kind == OpAlgebraicKind.ROW_LOCAL_NONLINEAR and nd.output in consumed and len(nd.inputs) == 1 and nd.attrs.get("elementwise_op") == "softcap" and not nd.attrs.get("commuted_before_gather", False):
-            st, rt = ptypes.get(nd.inputs[0]), nd.in_types[0]
-            if st is not None and not st.reduction.is_partial and nd.out_type == rt and st.placement != rt.placement and all(isinstance(d, int) for d, _ in st.placement.dim_map) and all(st.placement.axes_for(d)[: len(ax)] == ax for d, ax in rt.placement.dim_map):
-                nout = replace(nd.out_type, placement=st.placement)
-                out.append(replace(nd, in_types=(replace(rt, placement=st.placement),), out_type=nout, attrs={**nd.attrs, "commuted_before_gather": True}))
-                ptypes[nd.output] = nout
-                ws.append(EquivalenceWitness("weak_bisim", f"commute_softcap_before_gather:{nd.name}", 60.0, 0.0, (f"{nd.name}.shard_local_softcap",))); rs.append(f"commute_softcap_before_gather:{nd.name}")
-                continue
-        out.append(nd)
-    return replace(graph, nodes=tuple(out)), ws, rs
-
-
-def _rewrite_unify_lifted_softmax_tree(graph: TypedLayerGraph) -> tuple[TypedLayerGraph, list[EquivalenceWitness], list[str]]:
-    out, ws, rs = [], [], []
-    for nd in graph.nodes:
-        if nd.op_kind == OpAlgebraicKind.PAGED_ATTENTION and nd.out_type.reduction.alg_class == ALG_C1_LIFTED and nd.out_type.reduction.is_partial and not nd.attrs.get("unified_c1_lifted_tree", False):
-            axes = nd.out_type.reduction.pending_axes
-            out.append(replace(nd, attrs={**nd.attrs, "unified_c1_lifted_tree": True, "empty_partition_safe": True, "merge_levels": ("sm_split_k", *axes)}))
-            ws.append(EquivalenceWitness("weak_bisim", f"unify_c1_lifted_softmax_tree:{nd.name}:{axes}", 60.0, 0.0, (f"{nd.name}.c1_lifted_tree",))); rs.append(f"unify_c1_lifted_softmax_tree:{nd.name}")
-        else: out.append(nd)
-    return replace(graph, nodes=tuple(out)), ws, rs
-
-
-def _rewrite_commute_quant_before_dispatch(graph: TypedLayerGraph) -> tuple[TypedLayerGraph, list[EquivalenceWitness], list[str]]:
-    out, ws, rs = [], [], []
-    for nd in graph.nodes:
-        is_disp = (nd.op_kind == OpAlgebraicKind.MOE_BLOCK and nd.attrs.get("ep_dispatch", True) is not False) or nd.attrs.get("ep_dispatch") is True
-        width_ok = not (nd.in_types and nd.in_types[0].shape and isinstance(nd.in_types[0].shape[-1], int) and nd.in_types[0].shape[-1] % 16 != 0)
-        if is_disp and width_ok and nd.attrs.get("input_quant_dtype") == "nvfp4" and not nd.attrs.get("quant_commuted_before_dispatch", False) and bool(nd.attrs.get("regime_accepts_nvfp4", True)) and not bool(nd.attrs.get("cross_row_input_op", False)):
-            out.append(replace(nd, wire_codec="nvfp4_wire_v1", attrs={**nd.attrs, "quant_commuted_before_dispatch": True, "dispatch_wire_codec": "nvfp4_wire_v1", "dispatch_bytes_per_elem": 0.5625, "post_dispatch_quant_eliminated": True}))
-            ws.append(EquivalenceWitness("weak_bisim", f"commute_quant_before_dispatch:{nd.name}:nvfp4", 60.0, 0.0, (f"{nd.name}.pre_dispatch_nvfp4_quant",))); rs.append(f"commute_quant_before_dispatch:{nd.name}")
-        else: out.append(nd)
-    return replace(graph, nodes=tuple(out)), ws, rs
-
-
-PassCommuteQuantBeforeDispatch = _rewrite_commute_quant_before_dispatch
-
-
-def run_weak_bisim_rewrites(graph: TypedLayerGraph, mesh: DeviceMesh, *, max_iterations: int = 8, error_budget: ErrorBudget | None = None) -> RewriteResult:
-    type_check_graph(graph, mesh)
-    cur, all_ws, all_rs, iters = graph, [], [], 0
-    for iters in range(1, max_iterations + 1):
-        changed = False
-        for fn in (_rewrite_cancel_orthogonal_kv, _rewrite_coalesce_linear_allreduce, _rewrite_commute_softcap_before_gather, _rewrite_unify_lifted_softmax_tree, _rewrite_commute_quant_before_dispatch):
-            nxt, ws, rs = fn(cur)
-            if rs: cur, changed = nxt, True; all_ws.extend(ws); all_rs.extend(rs)
-        if not changed: break
-    edges, cert = type_check_graph(cur, mesh), certificate_for_witnesses(all_ws)
-    if error_budget is not None: cert.verify_within_budget(error_budget, context="run_weak_bisim_rewrites")
-    return RewriteResult(cur, edges, tuple(all_ws), tuple(all_rs), iters, cert)
-
-
-# ---------------------------------------------------------------------------
-# 2. Typed E-Node Payloads, Homomorphism Judgments & FabricCodecCostModel
+# 1. Typed E-Node Payloads, Homomorphism Judgments & FabricCodecCostModel
 # ---------------------------------------------------------------------------
 
 DEFAULT_EGRAPH_RULE_GROUPS: frozenset[str] = frozenset({"weak_bisim", "collective_monoid", "ortho_hadamard", "adjoint", "rope_so2", "diag_gauge", "quant_gather_layout"})
@@ -351,13 +216,6 @@ class FabricCodecCostModel:
         return (max(0.05, min(pair_bw.values()) if pair_bw else fb_bw), max(0.0, max(pair_lat.values()) if pair_lat else fb_a), world)
 
     def fabric_params(self, axis: str | None = None) -> tuple[float, float, int, float, float]:
-        if isinstance(self.fabric, DeviceMesh):
-            narch = self.node_arch or self.fabric.rank_node_arch(0)
-            dbw, lu = max(1.0, float(narch.total_dram_bw_gbs)), float(narch.launch_alpha_us)
-            if axis is not None and axis in self.fabric.communication_axes:
-                ax = self.fabric.communication_axes[axis]
-                return (max(0.05, float(ax.bw_gBps)), max(0.0, float(ax.latency_us)), max(1, int(ax.size)), dbw, lu)
-            return (*self._fabric_link_stats(self.fabric.interconnect_fabric)[:2], max(1, int(self.fabric.world_size)), dbw, lu)
         if isinstance(self.fabric, ClusterGraph):
             dbw, lu = self._resolve_node_dram_and_launch(tuple(a for _, a in self.fabric.nodes))
             bw, a = (max(0.05, float(self.fabric.topology.bottleneck_rate_gbs(self.fabric.node_ids))), max(0.0, float(self.fabric.subgroup_diameter_us(self.fabric.node_ids)))) if (self.fabric.topology.links and self.fabric.world_size > 1) else self._resolve_fallback_bw_and_alpha(self.fabric)
@@ -883,14 +741,6 @@ def canonicalize_graph_via_egraph(ir_graph: Any) -> EGraphCanonicalizationReport
             mk = str(ad.get("monoid_kind", ad.get("monoid", "c0_add"))).strip().lower()
             if not (ck in ("all_gather", "all_to_all", "p2p") or _fold_monoid_is_fwht_homomorphic(ENode("fold_monoid", (), (("monoid_kind", mk),)))[0]):
                 stays, reason = False, f"{ck}_non_homomorphic_monoid:{mk}"
-            elif (fab := ad.get("fabric") or meta_d.get("fabric") or meta_d.get("mesh")) is not None:
-                in0 = (getattr(nd, "inputs", ()) or (None,))[0]
-                u_s: Sequence[Any] = getattr(nd, "u", None) or ()
-                sh = tuple(int(d) for d in getattr(values_d.get(in0), "shape", ()) or ()) if in0 else ()
-                ntok, hdim = (math.prod(sh[:-1]) if len(sh) >= 2 else (int(u_s[1]) if len(u_s) > 1 and u_s[1] else 1)), (sh[-1] if sh else (int(u_s[2]) if len(u_s) > 2 and u_s[2] else 64))
-                we = ad.get("wire_codec_expr") if isinstance(ad.get("wire_codec_expr"), CodecExpr) else OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT6)
-                stays, c_us, u_us = decide_quant_commutation_via_egraph(num_tokens=max(1, int(ntok)), hidden_dim=max(1, int(hdim)), top_k=max(1, int(ad.get("top_k", 1))), fabric_or_mesh=fab, codec_expr=we, max_kl_budget=ad.get("max_kl_budget", meta_d.get("max_kl_budget")))
-                reason = f"{ck}_hadamard_homomorphic({mk};comm={c_us}us<base={u_us}us)" if stays else f"{ck}_wire_rejected({mk};comm={c_us}us,base={u_us}us)"
             else:
                 stays, reason = True, f"{ck}_hadamard_homomorphic({mk})"
             if isinstance(getattr(nd, "attrs", None), dict): nd.attrs["egraph_wire_hadamard_legal"] = stays
@@ -1397,32 +1247,7 @@ def fuse_epilogue_and_transfer_ops(
             changed = True
             break
 
-    # Rule 2: Contract -> TransferEdge strip-publish tagging
-    uses_after: dict[str, list[int]] = {}
-    for idx, nd in enumerate(nodes):
-        for inp in nd.inputs:
-            if inp is not None:
-                uses_after.setdefault(inp, []).append(idx)
-    is_apple = (
-        str(getattr(node, "backend", "")).strip().lower() in ("apple_metal", "metal", "apple_air", "as5_metal4")
-        or str(getattr(node, "sku_id", "")).strip().lower().startswith(("m4", "m5", "m6", "apple", "as5"))
-    ) if node is not None else None
     n_tx_tagged = 0
-    for pi, p_nd in enumerate(nodes):
-        if not _is_fusible_contract_node(p_nd, contract_kinds):
-            continue
-        p_outs = [o for o in p_nd.outputs if o is not None]
-        if not p_outs:
-            continue
-        for ti in uses_after.get(p_outs[0], ()):
-            if ti != pi and _is_strip_publish_transfer_node(nodes[ti], transfer_kinds):
-                if (is_apple is None or is_apple) and "direct_ring_publish" not in p_nd.attrs:
-                    p_nd.attrs["direct_ring_publish"] = True
-                if (is_apple is None or not is_apple) and not str(p_nd.attrs.get("transfer_mode", "") or "").strip():
-                    p_nd.attrs["transfer_mode"] = "signal_vc"
-                p_nd.attrs["strip_publish_target"] = _ir_node_id(nodes[ti], ti)
-                n_tx_tagged += 1
-                break
 
     if dead_vals:
         live = {nm for nd in nodes for nm in (*nd.inputs, *nd.outputs) if nm is not None}
@@ -1454,9 +1279,9 @@ def fuse_epilogue_and_transfer_ops(
 __all__ = [
     "AbsorbedLinearSpec", "DEFAULT_EGRAPH_RULE_GROUPS", "EGraph", "EGraphCanonicalizationReport",
     "ENode", "ErrorBudget", "ErrorCertificate", "ExtractedExpr", "FabricCodecCostModel",
-    "OrthoAbsorptionPlan", "PassCommuteQuantBeforeDispatch", "RewriteResult", "WitnessTier",
+    "OrthoAbsorptionPlan", "WitnessTier",
     "_fold_monoid_is_diag_gauge_homomorphic", "_fold_monoid_is_fwht_homomorphic",
     "adjoint_op", "canonicalize_graph_via_egraph", "certificate_for_witnesses",
     "decide_quant_commutation_via_egraph", "fuse_epilogue_and_transfer_ops",
-    "plan_ortho_weight_absorption", "run_weak_bisim_rewrites",
+    "plan_ortho_weight_absorption",
 ]

@@ -46,10 +46,8 @@
           "nax_b16_tg_b16": true,
           "coop_load_dv_b16": true,
           "coop_store_dv_b16": true,
-          "allow_128x64_tile": true,
           "cpu_sme2": true,
           "ane_w8a8_2x": true,
-          "as4_hetero_engine": false,
           "air_opt_o3": true
         }
       }
@@ -93,10 +91,8 @@
           "nax_b16_tg_b16": true,
           "coop_load_dv_b16": true,
           "coop_store_dv_b16": true,
-          "allow_128x64_tile": true,
           "cpu_sme2": true,
           "ane_w8a8_2x": true,
-          "as4_hetero_engine": false,
           "air_opt_o3": true
         }
       }
@@ -140,11 +136,9 @@
           "nax_b16_tg_b16": true,
           "coop_load_dv_b16": true,
           "coop_store_dv_b16": true,
-          "allow_128x64_tile": false,
           "cpu_sme2": true,
           "ane_w8a8_2x": true,
           "ane_w4a8": true,
-          "as4_hetero_engine": true,
           "air_opt_o3": true
         }
       }
@@ -175,10 +169,8 @@
           "nax_b16_tg_b16": true,
           "coop_load_dv_b16": true,
           "coop_store_dv_b16": true,
-          "allow_128x64_tile": false,
           "cpu_sme2": true,
           "ane_w8a8_2x": true,
-          "as4_hetero_engine": false,
           "air_opt_o3": true
         }
       }

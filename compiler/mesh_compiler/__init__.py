@@ -21,8 +21,8 @@ from .codec_algebra import (
 from .codec_micro_ir import ResidualSubOp, SliceStratumOp
 from .codec_optimizer import (
     LayerCodecAssignment, LayerCodecCandidate, LayerCodecSpec, NetworkCodecPlan,
-    PackedWeightBundle, PackedWeightEntry, extract_codec_pack_spec, fwht64_antithetic_torch,
-    optimize_network_codecs, pack_residual_svd_mmse, pack_wcodec_2d,
+    PackedWeightBundle, PackedWeightEntry, extract_codec_pack_spec, extract_edge_timing_duals,
+    fwht64_antithetic_torch, optimize_network_codecs, pack_residual_svd_mmse, pack_wcodec_2d,
     pack_weights_for_solved_graph, quantize_block64_ldlq, solve_diagonal_gauge, solve_representations,
 )
 from .eager_guard import (
@@ -35,7 +35,6 @@ from .graph_lowering_dp import (
     EdgeReprState, GraphLoweringPlan, SolvedTileEdge, SolvedTileGraph, SolvedTileOp,
     compile_coded_ir_to_solved_tile_graph, compile_to_solved_tile_graph,
 )
-from .graph_solver import extract_edge_timing_duals
 from .hardware_model import (
     M4_PRO_NODE, M5_MAX_NODE, M5_ULTRA_NODE, NODE_REGISTRY, RTX_5090_NODE,
     ClusterGraph, CodecStructure, ComputeUnitArch, CutCommCost, DieArch, HwOperand,
@@ -56,10 +55,6 @@ from .no_numpy_guard import (
     lint_no_numpy_source, lint_shell_command_no_numpy,
 )
 from .numerics_ir import IRNode, IRValue, MeshIRGraph
-from .shape_family import (
-    ShapeBucketSpec, SolvedShapeFamilyBundle, SymAffine,
-    compile_shape_family_to_solved_tile_graphs,
-)
 from .sm120_backend import CompiledSM120MeshGraph
 from .solver_dispatch import IndirectGridSpec, LoweredSolvedGraph, lower_solved_tile_graph
 from .solver_ledger import (
@@ -67,13 +62,11 @@ from .solver_ledger import (
     SCOPE_EXECUTION_BACKEND, SCOPE_LOWERING, SCOPE_VERIFICATION, SolverLedger, SolverProperty,
     SolverPropertyError, SolverPropertyIgnoredError, SolverPropertyLostError, require_solver_ledger,
 )
-from .tile_air_lowering import lower_coded_ir_to_air
 from .tile_graph_ad import DifferentiatedGraphResult, differentiate_mesh_ir_graph
 from .wave_arena_ir import (
     CooperativePageTablePlan, NodePageTablePlan, PersistentStatePort, WaveArenaPlan,
     pack_cooperative_page_table, pack_node_page_table,
 )
-from .whole_model_lift import WholeModelSolvedBundle, compile_whole_model_to_solved_tile_graph
 
 install_no_numpy_guard()
 install_eager_pytorch_guard()
@@ -99,16 +92,15 @@ __all__ = [
     "NodeArch", "NodePageTablePlan", "NumpyForbiddenError", "NumpyTensorNamespaceForbiddenError",
     "OperatorMoments", "OrthoWrap", "PackedWeightBundle", "PackedWeightEntry", "PersistentStatePort",
     "PureMonoid", "RecurrentCarryCodec", "ResidualCode", "ResidualSubOp", "RoundingMode",
-    "SCOPE_ADVISORY", "SCOPE_EXECUTION_BACKEND", "SCOPE_LOWERING", "SCOPE_VERIFICATION", "ShapeBucketSpec",
-    "SliceStratumOp", "SolvedShapeFamilyBundle", "SolvedTileEdge", "SolvedTileGraph", "SolvedTileOp",
+    "SCOPE_ADVISORY", "SCOPE_EXECUTION_BACKEND", "SCOPE_LOWERING", "SCOPE_VERIFICATION",
+    "SliceStratumOp", "SolvedTileEdge", "SolvedTileGraph", "SolvedTileOp",
     "SolverLedger", "SolverProperty", "SolverPropertyError", "SolverPropertyIgnoredError", "SolverPropertyLostError",
-    "SparseOutlierSplit", "StreamLutCode", "SubspaceSplitSum", "SymAffine", "TilingFeasibility",
-    "Unencoded", "WaveArenaPlan", "WholeModelSolvedBundle", "WireCodecExpr",
+    "SparseOutlierSplit", "StreamLutCode", "SubspaceSplitSum", "TilingFeasibility",
+    "Unencoded", "WaveArenaPlan", "WireCodecExpr",
     "allow_compiler_frontend", "antithetic_fwht64_basis", "assert_no_numpy_in_tensor_namespace",
     "best_hw_operand_for_codec", "bulk_bpe_of", "calibrate_node_arch_from_points",
     "codec_expr_to_wire_codec_name", "compile_coded_ir_to_solved_tile_graph",
-    "compile_shape_family_to_solved_tile_graphs",
-    "compile_to_solved_tile_graph", "compile_whole_model_to_solved_tile_graph",
+    "compile_to_solved_tile_graph",
     "derive_active_die_bw", "derive_codec_bw", "derive_cut_comm_cost", "derive_gemv_mma_crossover_m",
     "derive_heterogeneous_shares", "derive_local_linear_cost", "derive_split_k",
     "derive_tiling_and_occupancy", "differentiate_mesh_ir_graph", "eager_guard_status",
@@ -117,7 +109,7 @@ __all__ = [
     "install_eager_pytorch_guard", "install_no_numpy_guard", "install_numpy_tensor_guard",
     "lift_host_tensor", "lint_no_numpy_paths", "lint_no_numpy_source",
     "lint_shell_command_no_numpy", "load_node_registry_json",
-    "lower_coded_ir_to_air", "lower_solved_tile_graph", "optimize_network_codecs",
+    "lower_solved_tile_graph", "optimize_network_codecs",
     "pack_cooperative_page_table", "pack_node_page_table", "pack_residual_svd_mmse",
     "pack_wcodec_2d", "pack_weights_for_solved_graph", "probe_live_mesh0_stat",
     "quantize_block64_ldlq", "query_host_wired_headroom_bytes", "rebalance_cluster_from_observations",

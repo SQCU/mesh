@@ -184,7 +184,7 @@ def _validate_restricted_epilogue(
     if ep_plan.ortho_transform is not None:
         raise ValueError(f"{isa.value} does not support fused ortho_transform epilogue")
 
-    is_attn_isa = isa in (LoweringISA.APPLE_AIR_NAX_ATTN, LoweringISA.SM120_AOT_FA4)
+    is_attn_isa = isa is LoweringISA.APPLE_AIR_NAX_ATTN
     if allow_scalar_only:
         if expr_k not in allowed_expr_kinds and expr_k not in _NAX_SCALAR_ACTS:
             raise ValueError(f"{isa.value} does not support epilogue expr_kind={expr_k!r}")
@@ -530,43 +530,6 @@ def _emit_apple_coprocessor(isa: LoweringISA, prog: TileMonoidProgram, plan: Par
     return LoweredDispatchArtifact(isa, plan, node.sku_id, plan.est_us, 1, (kname,), (KernelLaunchContract(kname, (1, 1, 1), 0, min_ptr_align_bytes=64),), aot_library=aot_lib, aot_symbol=exec_sym, frontier=prog.pareto_frontier, metadata=(("engine", engine), (aux_key, aux_sym), ("exec_symbol", exec_sym), ("dtype_tag", dtype_tag), ("m", int(prog.m)), ("n", int(prog.n)), ("k", int(prog.k)), ("bm", bm), ("bn", bn), ("bk", bk), ("split_factor", int(plan.split_factor)), ("a_atom", a_atom.value), ("b_atom", b_atom.value)))
 
 
-def _emit_sm120_aot_fa4(prog: TileMonoidProgram, plan: ParetoTilePlan, node: NodeArch) -> LoweredDispatchArtifact:
-    isa = LoweringISA.SM120_AOT_FA4
-    _validate_restricted_epilogue(prog, isa, allow_scalar_only=False, allowed_expr_kinds=("", "identity", "normalize_lse"))
-    _check_in(plan.bm, (64, 128), "bm", isa); _check_in(plan.bk, (64,), "bk", isa); _check_in(plan.split_factor, (1,), "split_factor", isa)
-    raise NotImplementedError(
-        f"{isa.value} AOT lowering is not wired in solver_dispatch (no runnable cuda_sources for {prog.name!r} on {node.sku_id!r}); "
-        "use SM120_TC_FA or SM120_TC_SPLITKV_FA"
-    )
-
-
-def _resolve_vreg_sass_moe_config(prog: TileMonoidProgram, isa: LoweringISA) -> tuple[bool, str]:
-    meta = dict(prog.metadata)
-    ep_params = dict(prog.epilogue.params)
-    raw_fc1 = meta.get("fc1", ep_params.get("fc1"))
-    if isinstance(raw_fc1, bool):
-        fc1 = raw_fc1
-    else:
-        role = str(meta.get("moe_stage", meta.get("moe_role", ep_params.get("moe_stage", ep_params.get("moe_role", "")))) or "").strip().lower()
-        if role in ("fc1", "gate_up", "up", "w13"):
-            fc1 = True
-        elif role in ("fc2", "down", "w2"):
-            fc1 = False
-        else:
-            raise ValueError(
-                f"{isa.value} grouped_moe requires explicit 'fc1' (bool) or 'moe_stage' ('fc1'/'fc2') "
-                f"in metadata/epilogue for {prog.name!r}; refusing to hardcode fc1=True"
-            )
-    act = str(ep_params.get("activation", ep_params.get("act", meta.get("activation", meta.get("act", ""))) or "")).strip().lower()
-    if not act:
-        ek = str(getattr(prog.epilogue, "expr_kind", "") or "").strip().lower()
-        if ek and ek not in ("identity", "linear_epilogue"):
-            act = ek
-    if not fc1 and act:
-        raise ValueError(f"{isa.value} grouped_moe fc2 does not support fused activation={act!r}")
-    return fc1, (act or "gelu_tanh")
-
-
 def _emit_sm120_cuda(isa: LoweringISA, prog: TileMonoidProgram, plan: ParetoTilePlan, node: NodeArch) -> LoweredDispatchArtifact:
     meta = dict(prog.metadata)
     act_cd_ov = str(meta.get("act_codomain", "")).strip().lower()
@@ -668,40 +631,6 @@ def _emit_sm120_cuda(isa: LoweringISA, prog: TileMonoidProgram, plan: ParetoTile
 
         _check_ge(plan.split_factor, 1, "split_factor", isa)
         srcs = (lower_tile_monoid_to_sm120_cuda(prog, plan=plan, weight_codec=prog.weight_codec, kv_codec=prog.kv_codec, skip_fwht=skip_fwht),)
-    elif isa is LoweringISA.SM120_VREG_SASS:
-        from .codec_algebra import AtomKind, CodecAtom, WireCodecExpr
-        from .sm120_moe_sass import build_moe_nvfp4_grouped_cubin
-
-        _check_in(plan.split_factor, (1,), "split_factor", isa)
-        _check_ge(plan.bm, 1, "bm", isa)
-        _check_ge(plan.bn, 1, "bn", isa)
-        _check_ge(plan.bk, 16, "bk", isa)
-        _check_ge(plan.num_subgroups, 1, "num_subgroups", isa)
-        if int(prog.m) < 1 or int(prog.n) < 1 or int(prog.k) < 16 or (int(prog.k) % 16) != 0:
-            raise ValueError(
-                f"Infeasible {isa.value} NVFP4 MoE dimensions (m={prog.m}, n={prog.n}, k={prog.k}): "
-                "requires m>=1, n>=1, k>=16 and k%16==0"
-            )
-        if prog.weight_codec is not None:
-            wc_core = prog.weight_codec.payload if isinstance(prog.weight_codec, WireCodecExpr) else prog.weight_codec
-            if not (isinstance(wc_core, CodecAtom) and wc_core.kind is AtomKind.FP4_E2M1):
-                raise ValueError(
-                    f"{isa.value} requires NVFP4 weight_codec (AtomKind.FP4_E2M1), got {prog.weight_codec!r}"
-                )
-        else:
-            b_is_fp4 = len(prog.inputs) >= 2 and prog.inputs[1].primary_atom is TensorAtom.NVFP4_E2M1
-            if not (is_nvfp4 or b_is_fp4):
-                raise ValueError(
-                    f"{isa.value} requires NVFP4 weights (exec_codomain={plan.exec_codomain!r}, "
-                    f"rhs_atom={prog.inputs[1].primary_atom if len(prog.inputs) >= 2 else None!r})"
-                )
-        if prog.indirect_domain is None or prog.indirect_domain.mode != "grouped_moe":
-            raise ValueError(
-                f"{isa.value} requires IndirectTileDomain(mode='grouped_moe'), got {prog.indirect_domain!r}; "
-                "refusing silent downgrade to SM120_SIMT_JIT"
-            )
-        fc1, moe_act = _resolve_vreg_sass_moe_config(prog, isa)
-        srcs = (build_moe_nvfp4_grouped_cubin(fc1=fc1, activation=moe_act),)
     else:
         raise ValueError(f"Unsupported SM120 ISA in _emit_sm120_cuda: {isa!r}")
     return _cuda_artifact(isa, prog, plan, node, srcs)
@@ -719,14 +648,12 @@ EMITTERS: dict[LoweringISA, EmitterFn] = {
     LoweringISA.APPLE_AIR_SIMT: lambda p, pl, n: _emit_apple_tile_air(LoweringISA.APPLE_AIR_SIMT, p, pl, n),
     LoweringISA.APPLE_ANE: lambda p, pl, n: _emit_apple_coprocessor(LoweringISA.APPLE_ANE, p, pl, n),
     LoweringISA.APPLE_SME2: lambda p, pl, n: _emit_apple_coprocessor(LoweringISA.APPLE_SME2, p, pl, n),
-    LoweringISA.SM120_AOT_FA4: _emit_sm120_aot_fa4,
     LoweringISA.SM120_TC_JIT_UNSPLIT: lambda p, pl, n: _emit_sm120_cuda(LoweringISA.SM120_TC_JIT_UNSPLIT, p, pl, n),
     LoweringISA.SM120_TC_JIT_SPLITK: lambda p, pl, n: _emit_sm120_cuda(LoweringISA.SM120_TC_JIT_SPLITK, p, pl, n),
     LoweringISA.SM120_TC_FA: lambda p, pl, n: _emit_sm120_cuda(LoweringISA.SM120_TC_FA, p, pl, n),
     LoweringISA.SM120_TC_SPLITKV_FA: lambda p, pl, n: _emit_sm120_cuda(LoweringISA.SM120_TC_SPLITKV_FA, p, pl, n),
     LoweringISA.SM120_C2_CHUNKED: lambda p, pl, n: _emit_sm120_cuda(LoweringISA.SM120_C2_CHUNKED, p, pl, n),
     LoweringISA.SM120_SIMT_JIT: lambda p, pl, n: _emit_sm120_cuda(LoweringISA.SM120_SIMT_JIT, p, pl, n),
-    LoweringISA.SM120_VREG_SASS: lambda p, pl, n: _emit_sm120_cuda(LoweringISA.SM120_VREG_SASS, p, pl, n),
 }
 
 assert set(EMITTERS.keys()) == set(LoweringISA), "Incomplete LoweringISA emitter table"

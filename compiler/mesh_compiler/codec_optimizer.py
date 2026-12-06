@@ -21,7 +21,11 @@ from .codec_algebra import (
 )
 from .codec_micro_ir import lower_codec_expr
 from .codec_algebra import RAD_FWHT64_BASIS, DataDomain, NoFeasiblePlanError, OrthoBasis, OrthoKind
-from .hardware_model import ClusterGraph, CrossingTransportPlan, DmaDriverCaps, HwOperand, M5_ULTRA_NODE, NodeArch, TilePlan, derive_cut_comm_cost
+from .hardware_model import (
+    ClusterGraph, DmaDriverCaps, HwOperand, M5_ULTRA_NODE, NodeArch, TransportProfile,
+    derive_cut_comm_cost,
+)
+from .magnitude_ir import AlgContractNode, AlgCrossingNode, AlgOnlineMonoidNode, EdgeTimingDual
 
 if TYPE_CHECKING:
     from .graph_lowering_dp import SolvedTileGraph
@@ -873,14 +877,132 @@ def _codec_expr_allowed(expr: CodecExpr, *, allow_ldlq: bool, allow_lut_atoms: b
         )
 
 
+def _resolve_link_capability(
+    *, link_gbs: float | None = None, link_latency_us: float | None = None,
+    cluster: ClusterGraph | None = None, fabric: Any = None, transport_profile: TransportProfile | None = None,
+    node_arch: NodeArch | None = None, dma_caps: DmaDriverCaps | None = None,
+    require_bw: bool = True, caller: str = "codec_optimizer",
+) -> tuple[float, float]:
+    caps = dma_caps or (
+        DmaDriverCaps.from_transport_profile(transport_profile) if transport_profile is not None
+        else (getattr(fabric, "dma_caps", None) if fabric is not None else None) or DmaDriverCaps.from_live_mesh0()
+    )
+    bw: float | None = float(link_gbs) if (link_gbs is not None and float(link_gbs) > 0.0) else None
+    lat: float | None = float(link_latency_us) if link_latency_us is not None else None
+    if transport_profile is not None:
+        bw = bw if bw is not None else (float(transport_profile.rate_gbs) if float(transport_profile.rate_gbs) > 0.0 else None)
+        lat = lat if lat is not None else float(transport_profile.eff_hop_alpha_us)
+    if cluster is not None and cluster.world_size > 1:
+        bw = bw if bw is not None else (float(cluster.topology.bottleneck_rate_gbs(cluster.node_ids)) if cluster.topology.links else None)
+        lat = lat if lat is not None else max(float(cluster.subgroup_diameter_us(cluster.node_ids)), float(caps.hop_alpha_us))
+    if fabric is not None and (bw is None or lat is None) and (links := getattr(fabric, "links", None)):
+        active = [lk for lk in links if not getattr(lk, "is_intra_node", False)] or list(links)
+        bws = [float(lk.effective_bw_gbs()) if callable(getattr(lk, "effective_bw_gbs", None)) else float(getattr(lk, "rate_gbs", getattr(lk, "bandwidth_gbs", 0.0))) for lk in active]
+        lats = [float(getattr(lk, "latency_us", 0.0)) for lk in active if float(getattr(lk, "latency_us", 0.0)) > 0.0]
+        bw = bw if bw is not None else min((b for b in bws if b > 0.0), default=None)
+        lat = lat if lat is not None else (max(max(lats), float(caps.hop_alpha_us)) if lats else None)
+    if bw is None and node_arch is not None and node_arch.inter_die_links and math.isfinite(node_arch.inter_die_bw_gbs) and node_arch.inter_die_bw_gbs > 0.0:
+        bw = float(node_arch.inter_die_bw_gbs)
+        lat = lat if lat is not None else max(float(lk.latency_us) for lk in node_arch.inter_die_links)
+    if bw is None or lat is None:
+        from .bisim_rewrites import _probe_live_mesh0_fabric_stats
+        lbw, llat, _ = _probe_live_mesh0_fabric_stats()
+        bw = bw if bw is not None else lbw
+        lat = lat if lat is not None else (max(llat, float(caps.hop_alpha_us)) if llat is not None else None)
+    eff_lat = float(caps.hop_alpha_us) if lat is None else lat
+    if bw is None:
+        if require_bw:
+            raise ValueError(f"{caller} requires cluster, fabric, transport_profile, link_gbs, or live /mesh0")
+        bw = 0.0
+    return bw, eff_lat
+
+
+def _asap_alap(n: int, preds: dict[int, set[int]], succs: dict[int, set[int]], dur: dict[int, float]) -> tuple[float, dict[int, float], dict[int, float]]:
+    ef: dict[int, float] = {}
+    lf: dict[int, float] = {}
+    ls: dict[int, float] = {}
+    for i in range(n):
+        ef[i] = max((ef[p] for p in preds[i]), default=0.0) + dur[i]
+    makespan = max(ef.values(), default=0.0)
+    for i in range(n - 1, -1, -1):
+        lf[i] = min((ls[s] for s in succs[i]), default=makespan)
+        ls[i] = lf[i] - dur[i]
+    return makespan, ef, lf
+
+
+def extract_edge_timing_duals(
+    alg_ir: Any, edge_durations_us: Mapping[str, float], edge_bytes: Mapping[str, float], *,
+    dram_bw_gbs: float | None = None, link_gbs: float | None = None, link_latency_us: float | None = None,
+    cluster: ClusterGraph | None = None, node_arch: NodeArch | None = None, fabric: Any = None,
+    transport_profile: TransportProfile | None = None, dma_caps: DmaDriverCaps | None = None,
+) -> tuple[float, dict[str, EdgeTimingDual]]:
+    """Exact ASAP/ALAP critical-path makespan and per-edge shadow-price duals for ``AlgIR``."""
+    nodes = list(alg_ir.nodes)
+    if not nodes:
+        return 0.0, {}
+    eff_dram = float(dram_bw_gbs) if dram_bw_gbs is not None else (
+        float(node_arch.total_dram_bw_gbs) * float(node_arch.mem_bw_efficiency) if node_arch is not None else (
+            min(float(a.total_dram_bw_gbs) * float(a.mem_bw_efficiency) for _, a in cluster.nodes) if (cluster is not None and cluster.nodes) else (
+                min((float(a.total_dram_bw_gbs) * float(a.mem_bw_efficiency) for a in getattr(fabric, "node_arches", {}).values()), default=0.0) if fabric is not None else 0.0
+            )
+        )
+    )
+    if eff_dram <= 0.0:
+        raise ValueError("extract_edge_timing_duals requires dram_bw_gbs, node_arch, cluster, or fabric with node_arches")
+    eff_link, eff_lat = _resolve_link_capability(
+        link_gbs=link_gbs, link_latency_us=link_latency_us, cluster=cluster, fabric=fabric,
+        transport_profile=transport_profile, node_arch=node_arch, dma_caps=dma_caps,
+        require_bw=any(isinstance(nd, AlgCrossingNode) for nd in nodes), caller="extract_edge_timing_duals",
+    )
+    prod_of: dict[str, int] = {}
+    preds: dict[int, set[int]] = {i: set() for i in range(len(nodes))}
+    succs: dict[int, set[int]] = {i: set() for i in range(len(nodes))}
+    node_edges: dict[int, list[str]] = {}
+    is_comm: dict[int, bool] = {}
+    for i, nd in enumerate(nodes):
+        if isinstance(nd, AlgContractNode):
+            ins: Sequence[str] = (nd.lhs, nd.rhs)
+            out, node_edges[i], is_comm[i] = nd.out, [nd.rhs, nd.lhs, nd.out], False
+        elif isinstance(nd, AlgOnlineMonoidNode):
+            ins, out, node_edges[i], is_comm[i] = nd.inputs, nd.out, [*nd.inputs, nd.out], False
+        elif isinstance(nd, AlgCrossingNode):
+            ins, out, node_edges[i], is_comm[i] = (nd.src,), nd.dst, [nd.node_id, nd.src, nd.dst], True
+        else:
+            ins, out, node_edges[i], is_comm[i] = (), "", [], False
+        for nm in ins:
+            if nm in prod_of:
+                preds[i].add(prod_of[nm])
+                succs[prod_of[nm]].add(i)
+        if out:
+            prod_of[out] = i
+    dur = {i: max(0.0, max((float(edge_durations_us.get(eid, 0.0)) for eid in (nd.node_id, *node_edges[i])), default=0.0)) for i, nd in enumerate(nodes)}
+    makespan, ef, lf = _asap_alap(len(nodes), preds, succs, dur)
+    duals: dict[str, EdgeTimingDual] = {}
+    dram_sp, wire_sp = 1e6 / max(eff_dram * 1e9, 1.0), 1e6 / max(eff_link * 1e9, 1.0)
+    for i, nd in enumerate(nodes):
+        nslack, comm = max(0.0, lf[i] - ef[i]), is_comm[i]
+        unit: tuple[str, ...] = ("tb5_dma",) if comm else ("dram", "nax_i8")
+        base_sp = wire_sp if comm else dram_sp
+        for eid in (nd.node_id, *node_edges[i]):
+            if not eid:
+                continue
+            ed, eb = float(edge_durations_us.get(eid, 0.0)), float(edge_bytes.get(eid, 0.0))
+            tslack = nslack + max(0.0, dur[i] - ed)
+            crit = tslack <= 1e-6 and dur[i] > 0.0
+            sp = (max(ed / eb, base_sp) if eb > 0.0 else base_sp) if crit else 0.0
+            prev = duals.get(eid)
+            if prev is None or (crit and not prev.is_critical) or sp > prev.shadow_price_us_per_byte:
+                duals[eid] = EdgeTimingDual(eid, sp, tslack, unit, eff_link if comm else 0.0, eff_lat if comm else 0.0, crit)
+    return makespan, duals
+
+
 def solve_representations(
     alg_ir: Any, target: str | NodeArch = M5_ULTRA_NODE, *, max_total_kl: float | None = None,
     timing_duals: Mapping[str, Any] | None = None, temperature: float = 0.7, max_fixed_point_iters: int = 3,
     link_gbs: float = 10.0, link_latency_us: float = 1.5, allow_ldlq: bool = True, allow_lut_atoms: bool = True,
     cluster: ClusterGraph | None = None, dma_caps: DmaDriverCaps | None = None, src_rank: Any = 0,
 ) -> Any:
-    from .graph_solver import extract_edge_timing_duals, solve_crossing_transports_for_dag
-    from .magnitude_ir import AlgContractNode, AlgCrossingNode, AlgOnlineMonoidNode, CodedIR, EdgeRepresentation, _mint_coded_ir
+    from .magnitude_ir import CodedIR, EdgeRepresentation, _mint_coded_ir
 
     node, depth_L, sup_duals = ca.resolve_target_node(target), max(1, len(alg_ir.nodes)), {**alg_ir.timing_duals, **(timing_duals or {})}
     eff_bw = max(node.total_dram_bw_gbs * node.mem_bw_efficiency * 1e9, 1.0)
@@ -1037,7 +1159,6 @@ def solve_representations(
             reps[eid] = replace(rep, shadow_price_us_per_byte=fd.shadow_price_us_per_byte, slack_us=fd.slack_us)
     from .solver_ledger import SCOPE_EXECUTION_BACKEND, SCOPE_LOWERING, SolverLedger, SolverProperty
 
-    t_plans, c_plans = solve_crossing_transports_for_dag(alg_ir, cluster=cluster, node_arch=node, dma_caps=eff_dma, src_rank=src_rank, link_gbs=link_gbs, link_latency_us=link_latency_us, edge_bytes=edge_bytes, edge_durations_us=edge_us)
     props: list[SolverProperty] = [
         SolverProperty("edge_representation", eid, rep, "codec_optimizer.solve_representations", SCOPE_LOWERING)
         for eid, rep in reps.items()
@@ -1047,10 +1168,6 @@ def solve_representations(
     props.append(SolverProperty("dma_caps", "graph", eff_dma, "codec_optimizer.solve_representations", SCOPE_EXECUTION_BACKEND))
     if cluster is not None:
         props.append(SolverProperty("cluster_placement", "graph", cluster, "codec_optimizer.solve_representations", SCOPE_LOWERING))
-    for nid, tp in t_plans.items():
-        props.append(SolverProperty("tile_plan", str(nid), tp, "graph_solver.solve_crossing_transports_for_dag", SCOPE_LOWERING))
-    for cid, cp in c_plans.items():
-        props.append(SolverProperty("crossing_transport", str(cid), cp, "graph_solver.solve_crossing_transports_for_dag", SCOPE_EXECUTION_BACKEND))
     ledger = SolverLedger.from_properties(props, origin="codec_optimizer.solve_representations")
     return _mint_coded_ir(
         alg_ir=alg_ir.with_timing_duals(f_duals) if f_duals else alg_ir,
@@ -1435,9 +1552,57 @@ def _needs_micro_ir_stream_pack(cexpr: CodecExpr) -> bool:
     return ca.effective_bpe(cexpr) < 8.0
 
 
+def fwht64_blocks(x: torch.Tensor, *, dim: int = -1) -> torch.Tensor:
+    """Exact normalized block-64 Walsh-Hadamard transform (H_64 = H_64^T = H_64^{-1})."""
+    from .eager_guard import allow_compiler_frontend
+
+    if x.ndim == 0:
+        raise ValueError("fwht64_blocks requires ndim >= 1")
+    nd = dim if dim >= 0 else x.ndim + dim
+    if not (0 <= nd < x.ndim):
+        raise ValueError(f"dim={dim} out of range for ndim={x.ndim}")
+    ext = int(x.shape[nd])
+    if ext == 0 or (ext % 64) != 0:
+        raise ValueError(f"fwht64_blocks requires dim {dim} (size {ext}) divisible by 64")
+    with allow_compiler_frontend("codec_optimizer.fwht64_blocks"):
+        m = x if nd == x.ndim - 1 else x.movedim(nd, -1)
+        sh = m.shape
+        h = m.reshape(*sh[:-1], ext // 64, 64).float()
+        step = 1
+        while step < 64:
+            h = h.reshape(*h.shape[:-1], 64 // (2 * step), 2, step)
+            a, b = h[..., 0, :], h[..., 1, :]
+            h = torch.stack((a + b, a - b), dim=-2).reshape(*sh[:-1], ext // 64, 64)
+            step *= 2
+        out = (h * 0.125).reshape(sh).to(x.dtype)
+        return (out if nd == x.ndim - 1 else out.movedim(-1, nd)).contiguous()
+
+
+def absorb_fwht64_into_linear_weight(
+    weight: torch.Tensor, *, side: str = "in", norm_weight: torch.Tensor | None = None
+) -> torch.Tensor:
+    """Absorb block-64 FWHT and optional RMSNorm gamma into ``W`` (..., out, in)."""
+    from .eager_guard import allow_compiler_frontend
+
+    if weight.ndim < 2 or side not in ("in", "out", "both"):
+        raise ValueError(f"Invalid weight.ndim={weight.ndim} or side={side!r}")
+    if norm_weight is not None and side == "out":
+        raise ValueError("norm_weight requires side in ('in', 'both')")
+    with allow_compiler_frontend("codec_optimizer.absorb_linear"):
+        w = weight.float()
+        if norm_weight is not None:
+            if norm_weight.ndim != 1 or norm_weight.shape[0] != w.shape[-1]:
+                raise ValueError(f"norm_weight shape {tuple(norm_weight.shape)} != ({w.shape[-1]},)")
+            w = w * norm_weight.to(device=w.device, dtype=torch.float32).reshape((1,) * (w.ndim - 1) + (w.shape[-1],))
+        if side in ("in", "both"):
+            w = fwht64_blocks(w, dim=-1)
+        if side in ("out", "both"):
+            w = fwht64_blocks(w, dim=-2)
+        return w.to(weight.dtype).contiguous()
+
+
 def pack_weights_for_solved_graph(solved: SolvedTileGraph, state_dict: Mapping[str, Any], *, absorb_fwht64: bool = True, weight_key_map: Mapping[str, str] | None = None, codec_exprs: Mapping[str, CodecExpr] | None = None) -> PackedWeightBundle:
     from .eager_guard import allow_compiler_frontend
-    from .ortho_weight_absorb import absorb_fwht64_into_linear_weight, fwht64_blocks
 
     w_edges = list(dict.fromkeys([e for e in solved.weight_edges if e in solved.edges] + [e for e in sorted(solved.edges) if solved.edges[e].is_weight]))
     packed, entries, fwht_edges, cursor, tot_p, tot_r = {}, {}, [], 0, 0, 0
@@ -1506,10 +1671,12 @@ def pack_weights_for_solved_graph(solved: SolvedTileGraph, state_dict: Mapping[s
 __all__ = [
     "CalibrationStats", "LLOYD_MAX_G16", "LayerCodecAssignment", "LayerCodecCandidate", "LayerCodecSpec",
     "NetworkCodecPlan", "NoFeasiblePlanError", "PackedCodecTree", "PackedWeightBundle", "PackedWeightEntry",
-    "_fit_codec_expr_to_k", "accumulate_block64_hessian", "dequant_codec_descriptor", "dequant_codec_tree",
-    "extract_codec_pack_spec", "finalize_calibration_stats", "fit_weighted_lloyd_max_16", "fwht64_antithetic_torch",
-    "measure_tensor_moments", "optimize_network_codecs", "pack_codec_descriptor", "pack_codec_expr", "pack_codec_streams_for_micro_ir",
-    "pack_residual_svd_mmse", "pack_wcodec_2d", "pack_weights_for_solved_graph", "quantize_block64_ldlq",
-    "quantize_nvfp4_2d", "quantize_nvfp4_ldlq_2d", "rotate_hessian_64", "solve_diagonal_gauge",
+    "_fit_codec_expr_to_k", "absorb_fwht64_into_linear_weight", "accumulate_block64_hessian",
+    "dequant_codec_descriptor", "dequant_codec_tree", "extract_codec_pack_spec", "extract_edge_timing_duals",
+    "finalize_calibration_stats", "fit_weighted_lloyd_max_16", "fwht64_antithetic_torch", "fwht64_blocks",
+    "measure_tensor_moments", "optimize_network_codecs", "pack_codec_descriptor", "pack_codec_expr",
+    "pack_codec_streams_for_micro_ir", "pack_residual_svd_mmse", "pack_wcodec_2d",
+    "pack_weights_for_solved_graph", "quantize_block64_ldlq", "quantize_nvfp4_2d", "quantize_nvfp4_ldlq_2d",
+    "rotate_hessian_64", "solve_diagonal_gauge",
     "solve_optimal_diagonal_gauge", "solve_representations",
 ]

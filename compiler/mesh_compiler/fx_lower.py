@@ -63,7 +63,7 @@ from .contract_ir import (
     row_major_strides,
 )
 from .fabric_flow_ir import ClusterCollectiveSpec, WireCodecSpec
-from .hardware_model import M5_ULTRA_NODE, NodeArch, TilePlan, get_node_arch, solve_tile_plan
+from .hardware_model import M5_ULTRA_NODE, NodeArch, TilePlan, get_node_arch
 from .numerics_ir import IRNode, IRValue, MeshIRGraph, run_numerics_ir_pipeline
 from .tile_monoid_ir import (
     AffineGuard,
@@ -476,8 +476,9 @@ def pack_stream_lut_tile_plan_u6(u6: int, codec_id: int, node_arch: NodeArch, M:
     cd = CodecDescriptor.from_u32(int(codec_id), depth_idx=depth_idx)
     if cd.atom not in (AtomId.STREAM_LUT_I8, AtomId.ZERO):
         return int(u6), None
-    tp = existing_plan if isinstance(existing_plan, TilePlan) else solve_tile_plan(node_arch, M, N, K, bpe=0.0 if cd.atom == AtomId.ZERO else float(((int(u6) >> 22) & 0x7) or 2))
-    return (int(u6) & ~(0x7 << 16)) | ((int(tp.tile_plan_id) & 0x7) << 16), tp
+    if not isinstance(existing_plan, TilePlan):
+        raise ValueError("pack_stream_lut_tile_plan_u6 requires an upstream solved TilePlan; refusing narrow-case local re-solve")
+    return (int(u6) & ~(0x7 << 16)) | ((int(existing_plan.tile_plan_id) & 0x7) << 16), existing_plan
 
 
 def decode_codec_descriptor(codec_id: int, depth_idx: int = 0) -> CodecDescriptor:
@@ -1313,13 +1314,16 @@ def _lift_transfer_tile(node: Any, attrs: Mapping[str, Any], vals: Mapping[str, 
     raw_wce = attrs.get("wire_codec_expr")
     if not isinstance(raw_wce, CodecExpr) and isinstance(rwc, CodecExpr):
         raw_wce = rwc
+    explicit_wc = isinstance(raw_wce, CodecExpr) or (isinstance(rwc, int) and not isinstance(rwc, bool)) or (isinstance(rwc, str) and bool(rwc.strip()))
     if isinstance(raw_wce, CodecExpr):
         wc, bt, _, _ = project_wire_codec_expr(raw_wce)
         wce: CodecExpr = raw_wce
-    else:
-        wc = _MG_WIRE_NAMES.get(rwc, "bf16") if (isinstance(rwc, int) and not isinstance(rwc, bool)) else (_WIRE_ALIASES.get(rwc.strip().lower(), rwc.strip().lower()) if (isinstance(rwc, str) and rwc.strip()) else ("had6_pk" if attrs.get("egraph_wire_hadamard_legal") is True else "bf16"))
+    elif explicit_wc:
+        wc = _MG_WIRE_NAMES.get(rwc, "bf16") if (isinstance(rwc, int) and not isinstance(rwc, bool)) else _WIRE_ALIASES.get(rwc.strip().lower(), rwc.strip().lower())
         bt = "fwht64" if "had" in wc else "id"
         wce = infer_wire_codec_expr(wc, -1.0, bt)
+    else:
+        wc, bt, wce = "bf16", "id", ATOM_WIRE_BF16
     ws = max(1, int(attrs.get("world_size", attrs.get("tp_size", 2 if kind in (_a.MG_OP_ALLREDUCE, _a.MG_OP_ROUTER_SUBSPACE_ALLREDUCE, _a.MG_OP_EP_RDMA_DISPATCH, _a.MG_OP_EP_RDMA_COMBINE) else 1)) or 1))
     is_red = ck in ("all_reduce", "reduce_scatter")
     sh = _vsh(in0, vals) or _vsh(out0, vals)
@@ -1332,11 +1336,11 @@ def _lift_transfer_tile(node: Any, attrs: Mapping[str, Any], vals: Mapping[str, 
     meta_list: list[tuple[str, Any]] = [
         ("op_family", "transfer"),
         ("collective_kind", ck),
-        ("wire_codec", wc),
-        ("wire_codec_expr", wce),
         ("world_size", ws),
         ("is_linear_homomorphic", (str(attrs.get("monoid_kind", attrs.get("monoid", "c0_add"))).strip().lower() in ("c0_add", "sum", "add", "c0_sum")) if is_red else True),
     ]
+    if explicit_wc:
+        meta_list.extend((("wire_codec", wc), ("wire_codec_expr", wce)))
     if cspec_node is not None:
         meta_list.append(("crossing_spec", cspec_node))
     if eff_coll is not None:
@@ -1640,7 +1644,7 @@ def lift_mesh_ir_to_tile_graph(ir_graph: Any, *, fail_closed_on_codec_fallback: 
             if isinstance(raw_a, dict):
                 raw_a["tile_program"] = prog
                 raw_a.setdefault("tile_op_family", fam)
-                for ck in ("weight_codec", "kv_codec", "b_domain", "wire_codec", "wire_codec_expr"):
+                for ck in ("weight_codec", "kv_codec", "b_domain"):
                     if ck in na:
                         raw_a.setdefault(ck, na[ck])
         else:

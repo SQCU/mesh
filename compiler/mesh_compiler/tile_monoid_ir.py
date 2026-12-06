@@ -374,14 +374,12 @@ class LoweringISA(str, Enum):
     APPLE_AIR_SIMT = "apple_air_simt"
     APPLE_ANE = "apple_ane"
     APPLE_SME2 = "apple_sme2"
-    SM120_AOT_FA4 = "sm120_aot_fa4"
     SM120_TC_JIT_UNSPLIT = "sm120_tc_jit_unsplit"
     SM120_TC_JIT_SPLITK = "sm120_tc_jit_splitk"
     SM120_TC_FA = "sm120_tc_fa"
     SM120_TC_SPLITKV_FA = "sm120_tc_splitkv_fa"
     SM120_C2_CHUNKED = "sm120_c2_chunked"
     SM120_SIMT_JIT = "sm120_simt_jit"
-    SM120_VREG_SASS = "sm120_vreg_sass"
 
 
 @dataclass(frozen=True)
@@ -769,7 +767,7 @@ def lift_paged_attention_to_tile_ir(
 
 
 def _cu_supports_hw_oob_zero(cu: ComputeUnitArch) -> bool:
-    return cu.sram_bytes >= 96 * 1024 and cu.uniform_reg_count >= 64 and cu.mma_for(HwOperand.FP8) is not None
+    return bool(cu.supports_hw_oob_zero)
 
 
 def pass_elaborate_multi_stratum_domains(prog: TileMonoidProgram, node: NodeArch) -> TileMonoidProgram:
@@ -1356,17 +1354,6 @@ def _is_apple_nax_attn_eligible(prog: TileMonoidProgram, node: NodeArch) -> bool
     return node.primary_cu.mma_for(_stratum_pair_hw_operand(prog.inputs[0].primary_atom, prog.inputs[1].primary_atom)) is not None and node.primary_cu.mma_for(HwOperand.BF16) is not None
 
 
-def _is_sm120_aot_fa4_eligible(prog: TileMonoidProgram, node: NodeArch) -> bool:
-    if _is_apple_gpu_node(node) or prog.indirect_domain is not None or prog.dual_view_kv is not None or prog.kv_codec is not None:
-        return False
-    m = dict(prog.metadata); dk = int(m.get("D_k", 128))
-    return dk in (64, 128) and int(m.get("D_v", dk)) == dk and not _program_has_non_trivial_epilogue(prog, allowed_expr_kinds=("normalize_lse", "identity"))
-
-
-def _is_sm120_vreg_sass_eligible(prog: TileMonoidProgram, node: NodeArch) -> bool:
-    return (not _is_apple_gpu_node(node)) and not _program_has_non_trivial_epilogue(prog, allowed_expr_kinds=("identity", "linear_epilogue"))
-
-
 def _resolve_default_exec_codomain(prog: TileMonoidProgram, node: NodeArch, sops: tuple[StratumMmaOp, ...], exec_mode: str, has_c: bool) -> str:
     if not has_c or exec_mode in ("gemv", "vector"):
         return "f32"
@@ -1504,8 +1491,10 @@ def _evaluate_candidate_plan(
         if is_apple:
             if lowering_isa is LoweringISA.APPLE_AIR_NAX_KS4:
                 sram_b = int(math.ceil(stages * bn * min(bk, 64) + bm * bn * 4 + (bm + bn) * 4)) + lut_b
+            elif lowering_isa is LoweringISA.APPLE_AIR_NAX_FULLK:
+                sram_b = int((bm + bn) * 4) + lut_b
             else:
-                sram_b = int(math.ceil(stages * bn * min(bk, 64) * (max(1.0, min(2.0, bb)) if codec_profile else 1.0) + (bm + bn) * 4)) + lut_b
+                sram_b = int(math.ceil(stages * bn * min(bk, 64) * max(1.0, min(2.0, bb)) + (bm + bn) * 4)) + lut_b
         elif (exec_cd == "fp4") if codec_profile else any(s.rhs_atom == TensorAtom.NVFP4_E2M1 for s in sops):
             sram_b = int(stages * (bm + bn) * (bk // 2 + bk // 16)) + stages * 8 + lut_b
         else:
@@ -1537,17 +1526,18 @@ def _evaluate_candidate_plan(
     cu_slots = max(1, math.ceil(total_tgs / max(1, node.total_cus)) * node.total_cus)
     wave_eff = min(1.0, total_tgs / max(1.0, node.total_cus)) if total_tgs < node.total_cus else (0.25 + 0.75 * (total_tgs / float(cu_slots)))
     actual_warps = min(float(active_tgs), float(total_tgs) / max(1.0, float(node.total_cus))) * num_subgroups
-    occ_eff = min(1.0, 0.50 + 0.50 * min(1.0, actual_warps / max(4.0, cu.max_warps_per_cu * 0.25)))
+    pdie = node.primary_die
+    mem_req_warps = (float(pdie.dram_bw_gbs) / max(1.0, float(pdie.cus_per_die))) * float(pdie.dram_latency_ns) / max(1.0, float(cu.cacheline_bytes))
+    lat_warps = max(float(cu.warp_schedulers), float(cu.mma_latency_cycles) * float(cu.warp_schedulers) / 6.0, mem_req_warps)
+    occ_eff = 1.0 if is_offload else min(1.0, actual_warps / max(1.0, lat_warps))
 
     t_dep_us = 0.0
     if is_attn:
         m = dict(prog.metadata); dk, dv = int(m.get("D_k", 128)), int(m.get("D_v", 128))
         is_causal = bool(m.get("causal", False) and prog.m == prog.k)
         cm = 0.5 * (1.0 + float(bk) / max(1.0, float(prog.k)) + (0.35 * (float(bk) / max(1.0, float(bm))) if bk > bm else 0.0)) if is_causal else 1.0
-        ame = 0.86 if lowering_isa is LoweringISA.SM120_AOT_FA4 else (0.72 if lowering_isa is LoweringISA.APPLE_AIR_NAX_ATTN else (0.78 if not is_apple else 0.30))
-        if lowering_isa is LoweringISA.SM120_AOT_FA4 and total_tgs < node.total_cus and prog.k >= 512:
-            wave_eff, occ_eff = min(1.0, max(wave_eff, 0.94)), min(1.0, max(occ_eff, 0.92))
-        elif lowering_isa is LoweringISA.APPLE_AIR_NAX_ATTN:
+        ame = 0.72 if lowering_isa is LoweringISA.APPLE_AIR_NAX_ATTN else (0.78 if not is_apple else 0.30)
+        if lowering_isa is LoweringISA.APPLE_AIR_NAX_ATTN:
             occ_eff = min(1.0, max(occ_eff, 0.80 + 0.20 * min(1.0, actual_warps / 6.0)))
         t_qk = sum((2.0 * prog.batch * prog.m * prog.k * s.col_extent * cm) / (max(0.1, node.mma_tflops(s.hw_operand) if s.mma_spec else alu_tf) * pipe_eff * occ_eff * wave_eff * ame * 1e6) for s in (sops or (StratumMmaOp(0, 0, dk, TensorAtom.BF16, TensorAtom.BF16, HwOperand.BF16, cu.mma_for(HwOperand.BF16)),)))
         pvs = cnodes[1].stratum_ops if (len(cnodes) > 1 and cnodes[1].stratum_ops) else ()
@@ -1561,7 +1551,7 @@ def _evaluate_candidate_plan(
         kv_l2_miss = 1.0 - min(0.92, float(max(1, node.total_l2_bytes)) / max(1.0, float(prog.batch) * kv_bytes))
         kv_reuse = 1.0 + max(0, n_q_tiles - 1) * kv_l2_miss
         n_kv_steps = max(1, math.ceil(prog.k / max(1, sp * bk)))
-        t_dep_us = float(n_kv_steps) * (1.0 / max(0.5, float(getattr(cu, "clock_ghz", 1.5)))) * 0.08 * (1.0 + (64.0 / max(16.0, float(bm * bk / 32.0))))
+        t_dep_us = float(n_kv_steps) * (1.0 / max(0.5, float(cu.clock_ghz))) * 0.08 * (1.0 + (64.0 / max(16.0, float(bm * bk / 32.0))))
         ai, tot_b = (2.0 * bm * bk * (dk + dv)) / max(1.0, bm * dk * qb + bk * dk * kb + bk * dv * vb), prog.batch * (prog.m * dk * qb + kv_bytes * kv_reuse + prog.m * dv * 2.0)
     elif is_c2:
         L_ext, D_ext = max(1, int(prog.fold.domain_extent)), max(1, int(prog.n))
@@ -1569,7 +1559,7 @@ def _evaluate_candidate_plan(
         ob, in_eff = (_domain_avg_bpe(prog.epilogue.out_type.domain) if prog.epilogue.out_type else bb), ((ab / max(1, D_ext) if mon.is_block_scalar_gain else ab) + bb)
         in_p, sum_b = (2.0 - 1.0 / sp, float(prog.batch * sp * D_ext) * 16.0) if sp > 1 else (1.0, 0.0)
         tot_b, fl = float(prog.batch * L_ext * D_ext) * (in_p * in_eff + ob) + sum_b, 4.0 * float(prog.batch * L_ext * D_ext) * (2.0 if sp > 1 else 1.0)
-        t_comp, t_dep_us = fl / (max(0.1, alu_tf) * pipe_eff * occ_eff * wave_eff * 1e6), (float(math.ceil(L_ext / max(1, sp))) * 6.0) / (max(0.5, float(getattr(cu, "clock_ghz", 1.5))) * 1e3)
+        t_comp, t_dep_us = fl / (max(0.1, alu_tf) * pipe_eff * occ_eff * wave_eff * 1e6), (float(math.ceil(L_ext / max(1, sp))) * 6.0) / (max(0.5, float(cu.clock_ghz)) * 1e3)
         occ_eff, ai = min(1.0, actual_warps / max(8.0, cu.max_warps_per_cu * 0.50)), fl / max(1.0, tot_b)
     elif is_simt:
         m = dict(prog.metadata)
@@ -1587,11 +1577,10 @@ def _evaluate_candidate_plan(
     else:
         m_eff, n_eff = (prog.m, prog.n) if exec_mode == "gemv" else (math.ceil(prog.m / bm) * bm, math.ceil(prog.n / bn) * bn)
         tm_c, tn_c, l2_b, ab_eff = math.ceil(prog.m / bm), math.ceil(prog.n / bn), float(max(1, node.total_l2_bytes)), _domain_avg_bpe(prog.inputs[0].domain)
-        t_comp, ab_tot = 0.0, 0.0
+        t_comp, ab_tot, l2_tot = 0.0, 0.0, 0.0
         l2_cap = 0.72 if exec_mode == "gemv" else 0.96
         l2p = lambda wb, ab_: (1.0 + max(0, tm_c - 1) * (1.0 - min(l2_cap, l2_b / max(1.0, wb))), 1.0 + max(0, tn_c - 1) * (1.0 - min(l2_cap, l2_b / max(1.0, ab_))))
-        large_nax_pen = 0.72 if (apple_nax and (not cu.allow_large_nax_tile) and (bm * bn) >= 4096) else 1.0
-        rfe = lambda fp4: (min(1.0, 0.72 + 0.28 * (float(bm * bn) / max(1.0, float(bm + bn) * 42.6667))) * large_nax_pen) if apple_nax else (min(1.0, float(bm * bn) / max(1.0, float(bm + bn) * 48.0)) * (0.72 if bk < 128 else 1.0) if (exec_mode == "mma" and (not is_apple) and fp4) else 1.0)
+        rfe = lambda fp4: (min(1.0, float(bm * bn) / max(1.0, float(bm + bn) * 48.0)) * (0.72 if bk < 128 else 1.0) if (exec_mode == "mma" and (not is_apple) and fp4) else 1.0)
         if is_offload:
             aa, ba = prog.inputs[0].primary_atom, (prog.inputs[1].primary_atom if len(prog.inputs) > 1 else prog.inputs[0].primary_atom)
             is_iq = (aa is TensorAtom.INT8_SYM or ba in (TensorAtom.INT8_SYM, TensorAtom.INT4_SYM))
@@ -1605,20 +1594,24 @@ def _evaluate_candidate_plan(
         elif lowering_isa is LoweringISA.APPLE_AIR_NAX_MIXED_STRATUM and (msd := _extract_mixed_stratum_dims(prog)) is not None:
             k_bf, k_q, qb = msd; bq = 0.5 if qb == 4 else 1.0
             wb, ab_ = float(prog.n) * (k_bf * 2.0 + k_q * bq), float(prog.m) * (k_bf * 2.0 + k_q * 1.0)
-            ew, ea = l2p(wb, ab_); ab_tot, rf = prog.batch * (ab_ * ea + wb * ew), rfe(False)
+            ew, ea = l2p(wb, ab_); ab_tot, l2_tot, rf = prog.batch * (ab_ * ea + wb * ew), prog.batch * (ab_ * tn_c + wb * tm_c), rfe(False)
             t_hi = (2.0 * prog.batch * m_eff * n_eff * k_bf) / (max(0.1, node.mma_tflops(HwOperand.BF16)) * pipe_eff * occ_eff * wave_eff * rf * 1e6)
             t_lo = (2.0 * prog.batch * m_eff * n_eff * k_q) / (max(0.1, node.mma_tflops(HwOperand.I8)) * pipe_eff * occ_eff * wave_eff * rf * 1e6)
             t_comp, bb_eff = t_hi + (max(t_lo, prog.batch * n_eff * k_q * 1.5 / (alu_tf * 1e6)) if qb == 4 else t_lo), (k_bf * 2.0 + k_q * bq) / max(1, prog.k)
         elif codec_profile is not None:
-            bb_eff = c_bpe; ew, ea = l2p(float(prog.n * prog.k) * bb_eff, float(prog.m * prog.k) * ab_eff)
-            ab_tot = prog.batch * (float(prog.m * prog.k) * ab_eff * ea + float(prog.n * prog.k) * bb_eff * ew)
+            bb_eff = c_bpe; wb_c, ab_c = float(prog.n * prog.k) * bb_eff, float(prog.m * prog.k) * ab_eff
+            ew, ea = l2p(wb_c, ab_c)
+            ab_tot, l2_tot = prog.batch * (ab_c * ea + wb_c * ew), prog.batch * (ab_c * tn_c + wb_c * tm_c)
             chw = _CODOMAIN_TO_HW_OPERAND.get(exec_cd, HwOperand.BF16)
             raw_tf = (alu_tf * 0.48) / 2.2 if exec_mode == "gemv" else (alu_tf * 0.88 if lowering_isa in (LoweringISA.APPLE_AIR_SG8X8, LoweringISA.APPLE_AIR_SPLIT_REDUCE) else (node.mma_tflops(chw) if node.supports_mma(chw) else (node.mma_tflops(HwOperand.BF16) or alu_tf)))
             t_dec = (prog.batch * n_eff * prog.k * c_dec_ops) / (alu_tf * 1e6)
             t_comp = max((2.0 * prog.batch * m_eff * n_eff * prog.k) / (max(0.1, raw_tf) * pipe_eff * occ_eff * wave_eff * rfe(exec_cd == "fp4") * 1e6), t_dec) + 0.15 * t_dec
         else:
             its = sops or (StratumMmaOp(0, 0, prog.k, TensorAtom.BF16, TensorAtom.BF16, HwOperand.BF16, cu.mma_for(HwOperand.BF16)),)
-            ew, ea = l2p(sum(prog.n * int(s.col_extent) * _ATOM_BPE.get(s.rhs_atom, 2.0) for s in its), sum(prog.m * int(s.col_extent) * _ATOM_BPE.get(s.lhs_atom, 2.0) for s in its))
+            wb_s = sum(prog.n * int(s.col_extent) * _ATOM_BPE.get(s.rhs_atom, 2.0) for s in its)
+            ab_s = sum(prog.m * int(s.col_extent) * _ATOM_BPE.get(s.lhs_atom, 2.0) for s in its)
+            ew, ea = l2p(wb_s, ab_s)
+            l2_tot = float(prog.batch) * (ab_s * tn_c + wb_s * tm_c)
             for s in its:
                 ks = int(s.col_extent)
                 ab_tot += prog.batch * (prog.m * ks * _ATOM_BPE.get(s.lhs_atom, 2.0) * ea + prog.n * ks * _ATOM_BPE.get(s.rhs_atom, 2.0) * ew)
@@ -1627,15 +1620,17 @@ def _evaluate_candidate_plan(
                 t_comp += max(ts, prog.batch * n_eff * ks * 1.5 / (alu_tf * 1e6)) if (s.rhs_atom == TensorAtom.INT4_SYM and exec_mode == "mma") else ts
             bb_eff = _domain_avg_bpe(prog.inputs[1].domain) if len(prog.inputs) > 1 else ab_eff
         ai, tot_b = (2.0 * min(prog.m, bm) * bn * bk) / max(1.0, min(prog.m, bm) * bk * ab_eff + bn * bk * bb_eff), ab_tot + prog.batch * prog.m * prog.n * 2.0
+        if l2_tot > 0.0 and not is_offload:
+            l2_bw_eff = max(1.0, sum(float(d.l2_bw_gbs) for d in node.dies) * wave_eff * occ_eff)
+            t_dep_us = max(t_dep_us, (l2_tot / (l2_bw_eff * 1e9)) * 1e6)
 
     if is_offload:
         es_off = node.engine_spec("ane" if is_ane else "sme2")
-        off_eff = float(es_off.dram_bw_eff) if es_off is not None else (0.45 if is_ane else 0.35)
+        off_eff = float(es_off.dram_bw_eff) if es_off is not None else (0.55 if is_ane else 0.45)
         l_us = float(es_off.launch_alpha_us) if es_off is not None else (105.0 if is_ane else 6.0)
         eff_bw = max(1.0, node.total_dram_bw_gbs * node.mem_bw_efficiency * off_eff)
     else:
-        large_bw_pen = 0.72 if (apple_nax and (not cu.allow_large_nax_tile) and (bm * bn) >= 4096 and prog.m >= 128) else 1.0
-        eff_bw, l_us = max(1.0, node.total_dram_bw_gbs * node.mem_bw_efficiency * wave_eff * large_bw_pen * (occ_eff if is_c2 else min(1.0, 0.70 + 0.30 * occ_eff))), node.launch_alpha_us
+        eff_bw, l_us = max(1.0, node.total_dram_bw_gbs * node.mem_bw_efficiency * wave_eff * occ_eff), node.launch_alpha_us
     t_mem = (tot_b / (eff_bw * 1e9)) * 1e6
     t_comb = ((float(total_tgs) * float(bm * bn * 4) * 4.0) / (alu_tf * 1e6) + 0.03 * max(t_comp, t_mem)) if intra_ks4 else ((node.launch_alpha_us if sp > 1 else 0.0) if is_c2 else ((node.launch_alpha_us + (prog.batch * prog.m * prog.n * 8.0 * sp) / (eff_bw * 1e9) * 1e6) if sp > 1 else 0.0))
     bits, base, shift, deg = solve_zero_conflict_swizzle(swz_row, cu.sram_banks, cu.sram_bank_width_bytes)
@@ -1643,8 +1638,8 @@ def _evaluate_candidate_plan(
     return ParetoTilePlan(tag, bm, bn, bk, stages, num_subgroups, sp, q_in_regs, bits, base, shift, sram_b, est_regs, active_tgs, total_tgs, round(ai, 2), round(l_us + max(t_comp, t_mem, t_dep_us) + t_comb, 3), _cu_supports_hw_oob_zero(cu), deg, exec_mode, lowering_isa, exec_cd, lut_b, warp_grid, vector_lanes, use_vec_4sg)
 
 
-def pass_select_pareto_tile_plans(prog: TileMonoidProgram, node: NodeArch, *, max_frontier: int = 6, measure_fn: Callable[[ParetoTilePlan], float] | None = None) -> TileMonoidProgram:
-    """Reflectively generate & prune multi-ISA polytope plans strictly from ``ComputeUnitArch``."""
+def pass_select_pareto_tile_plans(prog: TileMonoidProgram, node: NodeArch, *, max_frontier: int = 6, measure_fn: Callable[[ParetoTilePlan], float] | None = None, engine_id: str | None = None) -> TileMonoidProgram:
+    """Reflectively generate & prune tile plans for a given execution engine strictly from ``ComputeUnitArch``."""
     is_apple, mon = _is_apple_gpu_node(node), prog.monoid
     has_c = any(isinstance(n, ContractNode) for n in prog.fold.body)
     is_attn = mon.requires_rescaling and mon.combine_kind == "online_softmax" and len(prog.inputs) >= 3
@@ -1653,8 +1648,9 @@ def pass_select_pareto_tile_plans(prog: TileMonoidProgram, node: NodeArch, *, ma
     skip_fwht = bool(dict(prog.metadata).get("skip_fwht", False))
     cp = _codec_physical_profile(ac, node, skip_fwht=skip_fwht) if ac is not None else None
     is_fp8 = has_c and prog.weight_codec is None and len(prog.inputs) >= 2 and prog.inputs[0].primary_atom is TensorAtom.FP8_E4M3 and prog.inputs[1].primary_atom is TensorAtom.FP8_E4M3
+    req_eng = str(engine_id).strip().lower() if engine_id is not None else None
     cands: list[ParetoTilePlan] = []
-    add = lambda bm, bn, bk, st, nsg, qr, sp, mode, isa: (cands.append(p) if (p := _evaluate_candidate_plan(prog, node, bm, bn, bk, st, nsg, qr, split_override=sp, exec_mode=mode, lowering_isa=isa, codec_profile=cp)) is not None else None)
+    add = lambda bm, bn, bk, st, nsg, qr, sp, mode, isa: (cands.append(p) if ((req_eng is None or isa_engine_id(isa) == req_eng) and (p := _evaluate_candidate_plan(prog, node, bm, bn, bk, st, nsg, qr, split_override=sp, exec_mode=mode, lowering_isa=isa, codec_profile=cp)) is not None) else None)
 
     if is_attn:
         dv = int(dict(prog.metadata).get("D_v", 128))
@@ -1662,9 +1658,6 @@ def pass_select_pareto_tile_plans(prog: TileMonoidProgram, node: NodeArch, *, ma
         if prog.indirect_domain is not None and prog.indirect_domain.mode == "paged_kv":
             ps = max(1, int(prog.indirect_domain.page_size))
             bkvs = tuple(b for b in bkvs if (b % ps) == 0 or (ps % b) == 0) or ((ps, ps * 2) if ps >= 16 else bkvs)
-        if _is_sm120_aot_fa4_eligible(prog, node):
-            for bq, bkv, st, nsg in ((64, 64, 3, 4), (64, 64, 3, 8), (128, 64, 3, 8)):
-                add(bq, dv, bkv, st, nsg, True, 1, "mma", LoweringISA.SM120_AOT_FA4)
         if _is_apple_nax_attn_eligible(prog, node):
             for bq, bkv in ((32, 32), (32, 64), (64, 32), (64, 64)):
                 for sp in ((1, 2, 4, 8, 16) if bkv <= max(64, prog.k) else ()):
@@ -1753,20 +1746,14 @@ def pass_select_pareto_tile_plans(prog: TileMonoidProgram, node: NodeArch, *, ma
                             add(bm, bn, bk, st, nsg, False, sp, "mma", LoweringISA.SM120_TC_JIT_SPLITK if sp > 1 else LoweringISA.SM120_TC_JIT_UNSPLIT)
 
     if not cands:
-        raise ValueError(f"No feasible ParetoTilePlan for {prog.name!r} ({prog.kind}, {prog.m}x{prog.n}x{prog.k}) on {node.sku_id!r}")
+        raise ValueError(f"No feasible ParetoTilePlan for {prog.name!r} ({prog.kind}, {prog.m}x{prog.n}x{prog.k}, engine={req_eng!r}) on {node.sku_id!r}")
     cands.sort(key=lambda c: (c.est_us, -c.active_tgs_per_cu, -c.arithmetic_intensity))
-    by_eng: dict[str, list[ParetoTilePlan]] = {}
+    frontier: list[ParetoTilePlan] = []
     for c in cands:
-        eid = isa_engine_id(c.lowering_isa)
-        ef = by_eng.setdefault(eid, [])
-        if len(ef) >= max_frontier:
-            continue
-        if not any((f.est_us <= c.est_us and f.active_tgs_per_cu >= c.active_tgs_per_cu and f.arithmetic_intensity >= c.arithmetic_intensity) and (f.est_us < c.est_us or f.active_tgs_per_cu > c.active_tgs_per_cu or f.arithmetic_intensity > c.arithmetic_intensity) for f in ef):
-            ef.append(c)
-    frontier: list[ParetoTilePlan] = sorted(
-        (p for ef in by_eng.values() for p in ef),
-        key=lambda c: (c.est_us, -c.active_tgs_per_cu, -c.arithmetic_intensity),
-    )
+        if len(frontier) >= max_frontier:
+            break
+        if not any((f.est_us <= c.est_us and f.active_tgs_per_cu >= c.active_tgs_per_cu and f.arithmetic_intensity >= c.arithmetic_intensity) and (f.est_us < c.est_us or f.active_tgs_per_cu > c.active_tgs_per_cu or f.arithmetic_intensity > c.arithmetic_intensity) for f in frontier):
+            frontier.append(c)
     if measure_fn is not None and frontier:
         frontier = [replace(c, est_us=round(float(measure_fn(c)), 3)) for c in frontier]
         frontier.sort(key=lambda c: (c.est_us, -c.active_tgs_per_cu, -c.arithmetic_intensity))
@@ -1812,9 +1799,9 @@ def pass_schedule_async_collectives(prog: TileMonoidProgram, node: NodeArch, col
     return replace(prog, arch_name=arch_name, collective_spec=replace(spec, pipeline_tiles=max((nc for _, nc in fs.chunk_counts), default=1)), collective_schedule=tuple(ops), fabric_schedule=fs, est_exposed_comm_us=fs.est_exposed_comm_us)
 
 
-def compile_tile_monoid_program(prog: TileMonoidProgram, node: NodeArch, *, measure_fn: Callable[[ParetoTilePlan], float] | None = None, collective: ClusterCollectiveSpec | None = None, fabric: InterconnectFabric | None = None, participants: Sequence[Placement] | None = None) -> TileMonoidProgram:
+def compile_tile_monoid_program(prog: TileMonoidProgram, node: NodeArch, *, measure_fn: Callable[[ParetoTilePlan], float] | None = None, collective: ClusterCollectiveSpec | None = None, fabric: InterconnectFabric | None = None, participants: Sequence[Placement] | None = None, engine_id: str | None = None) -> TileMonoidProgram:
     p = pass_elaborate_multi_stratum_domains(prog, node)
-    p = pass_select_pareto_tile_plans(p, node, measure_fn=measure_fn)
+    p = pass_select_pareto_tile_plans(p, node, measure_fn=measure_fn, engine_id=engine_id)
     p = pass_split_affine_domains(p, node)
     p = pass_solve_sram_swizzle(p, node)
     p = pass_elaborate_uniformity_and_lifetimes(p, node)

@@ -4950,107 +4950,10 @@ def _micro_supports_i8_air(prog: CodecMicroProgram, *, defer_row_scale: bool = T
     return True
 
 
-def lower_coded_ir_to_air(
-    coded_ir: Any,
-    *,
-    prefix: str = "coded",
-) -> dict[str, Any]:
-    """Sealed lowering entry point: accepts ONLY a solver-minted ``CodedIR``."""
-    from .algebra import resolve_wire_op
-    from .codec_algebra import ATOM_ZERO
-    from .codec_micro_ir import emit_codec_air_ssa, emit_codec_air_ssa_i8, lower_codec_expr
-    from .magnitude_ir import (
-        AlgContractNode, AlgCrossingNode, AlgOnlineMonoidNode, _decompose_codec_for_lowering, require_coded_ir,
-    )
-
-    cir = require_coded_ir(coded_ir)
-    kernels: list[dict[str, Any]] = []
-    for nd in cir.alg_ir.nodes:
-        if isinstance(nd, AlgContractNode):
-            rw, rx = cir.representation_for(nd.rhs), cir.representation_for(nd.lhs)
-            if rw.is_measure_zero or rx.is_measure_zero or rw.codec == ATOM_ZERO or rx.codec == ATOM_ZERO:
-                kernels.append({
-                    "node_id": nd.node_id,
-                    "kind": "zero_elided_contract",
-                    "weight_codec": rw.codec.label(),
-                    "act_codec": rx.codec.label(),
-                    "mma_intrinsic": "none_zero_elided",
-                    "air_ssa": f"  ; {nd.node_id}: ATOM_ZERO measure-zero elided (0 payload bytes)\n  %{prefix}_{nd.node_id}_z = add i8 0, 0\n",
-                    "payload_bytes": 0,
-                })
-                continue
-            _, w_basis, w_in_had, _, _, _, _ = _decompose_codec_for_lowering(rw.codec)
-            _, x_basis, x_in_had, _, _, _, _ = _decompose_codec_for_lowering(rx.codec)
-            skip_fwht = bool(w_in_had and x_in_had and w_basis == x_basis)
-            w_prog = lower_codec_expr(rw.codec, direction="decode", skip_fwht=skip_fwht)
-            x_prog = lower_codec_expr(rx.codec, direction="decode", skip_fwht=skip_fwht)
-            use_i8_w = _is_i8_exec_codomain(rw.exec_codomain) and _micro_supports_i8_air(w_prog, defer_row_scale=True)
-            use_i8_x = _is_i8_exec_codomain(rx.exec_codomain) and _micro_supports_i8_air(x_prog, defer_row_scale=True)
-            w_ssa = (
-                emit_codec_air_ssa_i8(w_prog, f"{prefix}_{nd.node_id}_w", defer_row_scale=True)
-                if use_i8_w
-                else emit_codec_air_ssa(w_prog, f"{prefix}_{nd.node_id}_w")
-            )
-            x_ssa = (
-                emit_codec_air_ssa_i8(x_prog, f"{prefix}_{nd.node_id}_x", defer_row_scale=True)
-                if use_i8_x
-                else emit_codec_air_ssa(x_prog, f"{prefix}_{nd.node_id}_x")
-            )
-            ec_name = str(getattr(rw.exec_codomain, "name", rw.exec_codomain))
-            kernels.append({
-                "node_id": nd.node_id,
-                "kind": "coded_contract",
-                "weight_codec": rw.codec.label(),
-                "act_codec": rx.codec.label(),
-                "exec_codomain": ec_name,
-                "skip_fwht": skip_fwht,
-                "used_honest_default": bool(rw.used_honest_default or rx.used_honest_default),
-                "mma_intrinsic": (
-                    "@__tensorops_impl_matmul2d_op_run_cooperative_dv_i8_tg_i8_i32_v2"
-                    if use_i8_w
-                    else "@__tensorops_impl_matmul2d_op_run_cooperative_dv_b16_dv_b16_f32_v2"
-                ),
-                "weight_air_ssa": w_ssa,
-                "act_air_ssa": x_ssa,
-            })
-        elif isinstance(nd, AlgCrossingNode):
-            rc = cir.representation_for(nd.node_id)
-            if rc.is_measure_zero or rc.codec == ATOM_ZERO:
-                kernels.append({"node_id": nd.node_id, "kind": "zero_elided_crossing", "wire_op": 0, "wire_bytes": 0})
-                continue
-            kernels.append({
-                "node_id": nd.node_id,
-                "kind": "coded_crossing",
-                "monoid": nd.monoid.kind.value,
-                "wire_codec": rc.codec.label(),
-                "wire_op": resolve_wire_op(nd.monoid, rc.codec),
-                "effective_bpe": rc.effective_bpe,
-                "slack_us": rc.slack_us,
-                "shadow_price_us_per_byte": rc.shadow_price_us_per_byte,
-            })
-        elif isinstance(nd, AlgOnlineMonoidNode):
-            kernels.append({
-                "node_id": nd.node_id,
-                "kind": "coded_online_monoid",
-                "monoid": nd.monoid.kind.value,
-                "reduce_extent": nd.reduce_extent,
-            })
-    return {
-        "target": cir.target_name,
-        "alg_hash": cir.alg_ir.structural_hash(),
-        "total_payload_bytes": cir.total_payload_bytes(),
-        "total_kl": cir.total_kl,
-        "predicted_makespan_us": cir.predicted_makespan_us,
-        "fixed_point_iters": cir.fixed_point_iters,
-        "kernels": kernels,
-    }
-
-
 __all__ = [
     "TileAirLoweringReport",
     "compile_chunked_c2_affine_scan_air_metallib",
     "compile_split_reduction_air_metallib",
     "compile_tile_monoid_air_metallib",
-    "lower_coded_ir_to_air",
     "lower_tile_monoid_to_air",
 ]

@@ -10,8 +10,6 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from .codec_algebra import CodecExpr
-    from .compiled_plan import ScopedWorkspacePlan
-    from .placement_ir import DeviceMesh
     from .tile_monoid_ir import ConcurrentTileTransferSchedule, FabricTileTransferSchedule, TileTransferGraph
 
 _KEQV_SLOT_BYTES: dict[str, int] = {"keqv_had6_v1": 400, "keqv_bs46_v1": 304, "keqv_kalomaze_v1": 264}
@@ -717,47 +715,12 @@ class TenancyConfig:
     lm_head_codec: str | CodecExpr = "lm_head_bs_lt8_v1"
     workspace_bytes: int = 128 * 1024 * 1024
     ep_backend: str = ""
-    ipc_workspace: ScopedWorkspacePlan | None = None
 
     def __post_init__(self) -> None:
-        from .placement_ir import PlacementTypeError
-
         if not self.ep_backend:
             object.__setattr__(self, "ep_backend", "none" if self.ep_size == 1 else "ag_rs_bf16")
         if self.ep_backend not in (("none",) if self.ep_size == 1 else ("ag_rs_bf16", "mesh_ipc_p2p", "metal_rdma_ep")):
-            raise PlacementTypeError(f"Invalid {self.ep_backend=} for {self.ep_size=}")
-        if self.ipc_workspace is not None:
-            if self.ep_backend not in ("mesh_ipc_p2p", "metal_rdma_ep"):
-                raise PlacementTypeError("IPC/RDMA workspace requires mesh_ipc_p2p or metal_rdma_ep")
-            self.ipc_workspace.validate()
-
-
-def ipc_peer_workspace(max_tokens: int, ep_size: int, wire_codec: str | Any, hidden: int = 2816, top_k: int = 8, *, dispatch_wire_codec: str | Any | None = None) -> ScopedWorkspacePlan:
-    from .abi_schema import wire_row_bytes
-    from .codec_algebra import MemScope, codec_expr_to_wire_codec_name, effective_bpe
-    from .compiled_plan import ScopedWorkspacePlan, WorkspaceSlotSpec
-
-    def _row_b(wc: Any) -> int:
-        if isinstance(wc, str):
-            try:
-                return int(wire_row_bytes(hidden, wc))
-            except ValueError:
-                return int(round(hidden * 2.0))
-        bpe = effective_bpe(wc)
-        try:
-            return int(wire_row_bytes(hidden, codec_expr_to_wire_codec_name(wc)))
-        except ValueError:
-            return int((hidden * bpe + 7.0) // 8.0)
-
-    c_row = _row_b(wire_codec)
-    d_row = _row_b(wire_codec if dispatch_wire_codec is None else dispatch_wire_codec)
-    peer_rows, off = max_tokens * (ep_size - 1), 0
-    slots: list[WorkspaceSlotSpec] = []
-    for name, stride in (("dispatch", d_row + 4 + 8 * top_k), ("combine", c_row)):
-        off = _align_up(off, 256)
-        slots.append(WorkspaceSlotSpec(len(slots), off, peer_rows * stride, value_names=(name,), mem_scope=MemScope.P2P_VISIBLE))
-        off += peer_rows * stride
-    return ScopedWorkspacePlan("ep_peer_windows", "moe", True, off, tuple(slots))
+            raise ValueError(f"Invalid {self.ep_backend=} for {self.ep_size=}")
 
 
 @dataclass(frozen=True)
@@ -885,7 +848,6 @@ def _kv_extra_slot_bytes_per_head(kv_codec: str | Any, head_dim: int, *, is_keqv
 def kv_slot_bytes_per_head(codec_id: str | Any, head_dim: int, *, is_keqv: bool) -> int:
     from .abi_schema import kv_slot_bytes
     from .codec_algebra import KVCacheCodec, effective_bpe
-    from .placement_ir import PlacementTypeError
 
     if not isinstance(codec_id, str):
         nv = 2 if isinstance(codec_id, KVCacheCodec) else (1 if is_keqv else 2)
@@ -900,14 +862,12 @@ def kv_slot_bytes_per_head(codec_id: str | Any, head_dim: int, *, is_keqv: bool)
     try:
         return int(kv_slot_bytes(codec_id, head_dim))
     except ValueError as exc:
-        raise PlacementTypeError(f"Unknown KV codec {codec_id!r}") from exc
+        raise ValueError(f"Unknown KV codec {codec_id!r}") from exc
 
 
-def compute_vram_breakdown(model: ModelWeightSpec, tenancy: TenancyConfig, mesh: DeviceMesh, regime: WorkloadRegime, *, unified_hybrid_page_sizing: bool = True) -> VRAMBreakdown:
-    from .placement_ir import PlacementTypeError
-
+def compute_vram_breakdown(model: ModelWeightSpec, tenancy: TenancyConfig, mesh: Any, regime: WorkloadRegime, *, unified_hybrid_page_sizing: bool = True) -> VRAMBreakdown:
     if min(tenancy.tp_dense, tenancy.ep_size, tenancy.cp_size, tenancy.dp_size) < 1:
-        raise PlacementTypeError(f"All sharding factors must be >= 1, got {tenancy}")
+        raise ValueError(f"All sharding factors must be >= 1, got {tenancy}")
     dense_b, expert_b, embed_b = model.dense_attn_mlp_bytes // tenancy.tp_dense, model.expert_moe_bytes // tenancy.ep_size, model.embed_and_head_bytes // tenancy.tp_dense
     detached_b = _detached_lm_head_bytes(tenancy.lm_head_codec, embed_b, model.hidden_size)
     weights_b = dense_b + expert_b + embed_b + model.non_sharded_misc_bytes
@@ -920,7 +880,13 @@ def compute_vram_breakdown(model: ModelWeightSpec, tenancy: TenancyConfig, mesh:
     gl_extra = gl_h * _kv_extra_slot_bytes_per_head(tenancy.global_kv_codec, model.global_head_dim, is_keqv=model.global_k_eq_v) if (gl_h and isinstance(tenancy.global_kv_codec, str)) else 0
     sw_b, gl_b = model.num_sliding_layers * sw_lb, model.num_global_layers * (gl_lb + gl_extra)
     kv_tok, bs_rep = (sw_b + gl_b) / tenancy.cp_size, max(1, (regime.batch_seqs + tenancy.dp_size - 1) // tenancy.dp_size)
-    ep_oh = int(2.92 * 1024**3) if (tenancy.ep_backend == "ag_rs_bf16" and tenancy.tp_dense == 1) else ((tenancy.ipc_workspace or ipc_peer_workspace(bs_rep * regime.query_tokens_per_seq, tenancy.ep_size, "bf16", hidden=model.hidden_size, top_k=model.moe_topk)).total_bytes if tenancy.ep_backend == "mesh_ipc_p2p" else 0)
+    if tenancy.ep_backend == "ag_rs_bf16" and tenancy.tp_dense == 1:
+        ep_oh = int(2.92 * 1024**3)
+    elif tenancy.ep_backend == "mesh_ipc_p2p":
+        peer_rows, row_b = bs_rep * regime.query_tokens_per_seq * max(0, tenancy.ep_size - 1), model.hidden_size * 2
+        ep_oh = _align_up(peer_rows * (row_b + 4 + 8 * model.moe_topk), 256) + peer_rows * row_b
+    else:
+        ep_oh = 0
     ws_b, fix_b = ep_oh + model.activation_peak_bytes + tenancy.workspace_bytes, model.cudagraph_pool_bytes + (int(0.63 * 1024**3) if tenancy.tp_dense == 1 else 0) + model.runtime_headroom_bytes
     sh_len, eff_sw = int(regime.ctx_len * max(0.0, min(1.0, regime.shared_prefix_frac))), (min(regime.ctx_len, model.sliding_window) if model.sliding_window > 0 else regime.ctx_len)
     sh_sw = max(0, sh_len - (regime.ctx_len - eff_sw))
@@ -1219,7 +1185,7 @@ __all__ = [
     "WaveSlabLifetime", "WaveSlabSlotAssignment", "WorkloadRegime",
     "check_vram_capacity_budget", "compute_coupled_vram_footprint", "compute_vram_breakdown",
     "extract_slab_lifetimes_from_fabric_schedule", "extract_slab_lifetimes_from_transfer_graph",
-    "infer_op_scratch_specs", "ipc_peer_workspace", "kv_slot_bytes_per_head",
+    "infer_op_scratch_specs", "kv_slot_bytes_per_head",
     "pack_cooperative_page_table", "pack_node_page_table", "pass_allocate_wave_arena_slots",
     "plan_aot_defrag_compactions", "plan_cross_step_page_windows", "scratch_specs_to_lifetimes", "solve_ring_pingpong_plan",
     "verify_wave_slab_safety",

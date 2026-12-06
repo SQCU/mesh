@@ -734,10 +734,10 @@ def _infer_specs_for_graph(ir_graph: MeshIRGraph) -> list[_NodeSpec]:
     return specs
 
 
-def _solve_program_and_plan(prog: TileMonoidProgram, node: NodeArch) -> tuple[TileMonoidProgram, ParetoTilePlan]:
+def _solve_program_and_plan(prog: TileMonoidProgram, node: NodeArch, *, engine_id: str | None = None) -> tuple[TileMonoidProgram, ParetoTilePlan]:
     elab = pass_elaborate_multi_stratum_domains(prog, node)
-    solved = pass_select_pareto_tile_plans(elab, node)
-    if solved.selected_plan is None: raise RuntimeError(f"pass_select_pareto_tile_plans returned no plan for {prog.name!r} on {node.sku_id!r}")
+    solved = pass_select_pareto_tile_plans(elab, node, engine_id=engine_id)
+    if solved.selected_plan is None: raise RuntimeError(f"pass_select_pareto_tile_plans returned no plan for {prog.name!r} (engine={engine_id!r}) on {node.sku_id!r}")
     return solved, solved.selected_plan
 
 
@@ -1135,7 +1135,7 @@ def _evaluate_node_choice(
         elif node.inter_die_links: lbw, llat = max(0.1, float(node.inter_die_bw_gbs)), max(float(lk.latency_us) for lk in node.inter_die_links)
         elif (live := _probe_live_mesh0_link_caps()) is not None: lbw, llat = max(0.1, float(live[0])), max(float(live[1]), float(caps.hop_alpha_us))
         else: lbw, llat = max(0.1, float(node.primary_die.host_dma_bw_gbs or 9.48)), float(caps.hop_alpha_us)
-        wb = float(max(1, spec.out_elems)) * in_state.bytes_per_elem * (0.5 if (spec.wire_hadamard_legal and in_state.is_fwht64 and in_state.bytes_per_elem >= 2.0) else 1.0)
+        wb = float(max(1, spec.out_elems)) * in_state.bytes_per_elem
         n_pg, bp = max(1, int(math.ceil(wb / float(max(1, int(caps.page_bytes)))))), max(1, int(caps.bulk_stride_pages))
         x_us = round(max(float(node.launch_alpha_us), llat + float(1 + max(1, (n_pg + bp - 1) // bp)) * float(caps.doorbell_alpha_us) + wb / (lbw * 1e3)), 4)
         return (OpNodeLoweringChoice(spec.node_id, spec.op_kind, in_state, out_state, None, _seam_convert_isa(node), x_us, False, None), 0.0)
@@ -1144,12 +1144,12 @@ def _evaluate_node_choice(
     nat = _producer_native_output_state(spec, in_state)
     dp_ep = _epilogue_ops_for_transition(nat, out_state) if (spec.producer_supports_fused_epilogue and out_state != nat) else ()
     eff_dp_ep = tuple(dict.fromkeys((*alg_eps, *dp_ep)))
-    ckey = (spec.idx, in_state, out_state, eff_dp_ep)
+    ckey = (spec.idx, in_state, out_state, eff_dp_ep, "gpu")
     if (cached := plan_cache.get(ckey)) is None:
         built = _build_tile_program_for_node(spec, in_state, out_state, epilogue_ops=eff_dp_ep)
         if eff_dp_ep and not dict(built.metadata).get("epilogue_op_kinds"):
             built = dc_replace(built, metadata=tuple((k, v) for k, v in built.metadata if k != "epilogue_op_kinds") + (("epilogue_op_kinds", eff_dp_ep),))
-        cached = plan_cache[ckey] = _solve_program_and_plan(built, node)
+        cached = plan_cache[ckey] = _solve_program_and_plan(built, node, engine_id="gpu")
     solved_prog, plan = cached
     bw = _eff_dram_bytes_per_us(node)
     out_bf16_us = (float(spec.out_elems) * 2.0) / bw
@@ -1167,7 +1167,7 @@ def _evaluate_node_choice(
 
 def _evaluate_node_choices(
     spec: _NodeSpec, in_state: EdgeReprState, out_state: EdgeReprState, node: NodeArch,
-    plan_cache: dict[tuple[int, EdgeReprState, EdgeReprState, tuple[str, ...]], tuple[TileMonoidProgram, ParetoTilePlan]],
+    plan_cache: dict[tuple[Any, ...], tuple[TileMonoidProgram, ParetoTilePlan]],
     *, cluster: ClusterGraph | None = None, fabric: Any = None, dma_caps: DmaDriverCaps | None = None,
     transport_profile: TransportProfile | None = None, link_bw_hint_gbs: float | None = None,
 ) -> list[tuple[OpNodeLoweringChoice, float]]:
@@ -1175,27 +1175,32 @@ def _evaluate_node_choices(
         spec, in_state, out_state, node, plan_cache, cluster=cluster, fabric=fabric,
         dma_caps=dma_caps, transport_profile=transport_profile, link_bw_hint_gbs=link_bw_hint_gbs,
     )
-    spg = base_ch.tile_program
-    if spec.op_kind == "transfer" or spg is None or not spg.pareto_frontier:
+    if spec.op_kind == "transfer" or spec.op_kind not in _LINEAR_C0_OPS:
         return [(base_ch, ep_us)]
-    best_by_eng: dict[str, ParetoTilePlan] = {}
-    for p in spg.pareto_frontier:
-        eid = isa_engine_id(p.lowering_isa)
-        if eid not in best_by_eng or p.est_us < best_by_eng[eid].est_us - 1e-9:
-            best_by_eng[eid] = p
-    if len(best_by_eng) <= 1:
-        return [(base_ch, ep_us)]
+    raw_alg_eps = spec.ir_node.attrs.get("epilogue_ops", ()) if spec.ir_node is not None else ()
+    alg_eps = tuple(str(e).strip().lower() for e in raw_alg_eps if str(e).strip()) if isinstance(raw_alg_eps, (tuple, list)) else ()
+    nat = _producer_native_output_state(spec, in_state)
+    dp_ep = _epilogue_ops_for_transition(nat, out_state) if (spec.producer_supports_fused_epilogue and out_state != nat) else ()
+    eff_dp_ep = tuple(dict.fromkeys((*alg_eps, *dp_ep)))
     bw = _eff_dram_bytes_per_us(node)
-    delta_us = (float(spec.out_elems) * (out_state.bytes_per_elem - 2.0)) / bw if (spec.op_kind in _LINEAR_C0_OPS or spec.op_kind in _ATTN_OPS) else ((float(spec.out_elems) * (out_state.bytes_per_elem - in_state.bytes_per_elem)) / bw if spec.op_kind in ("welford", "layer_norm") else 0.0)
-    out: list[tuple[OpNodeLoweringChoice, float]] = []
-    for p_e in best_by_eng.values():
-        if base_ch.plan is not None and p_e == base_ch.plan:
-            out.append((base_ch, ep_us))
-        else:
-            nf = dc_replace(spg.fold, tile_size=p_e.bk, split_factor=p_e.split_factor, requires_combine=(p_e.split_factor > 1))
-            tp_e = dc_replace(spg, fold=nf, selected_plan=p_e)
-            est_e = round(max(float(node.launch_alpha_us), float(p_e.est_us) + delta_us + ep_us), 4)
-            out.append((OpNodeLoweringChoice(spec.node_id, spec.op_kind, in_state, out_state, p_e, p_e.lowering_isa, est_e, base_ch.fused_boundary_pack, tp_e), ep_us))
+    delta_us = (float(spec.out_elems) * (out_state.bytes_per_elem - 2.0)) / bw
+    out: list[tuple[OpNodeLoweringChoice, float]] = [(base_ch, ep_us)]
+    for eid in ("ane", "sme2"):
+        if node.engine_spec(eid) is None:
+            continue
+        ckey = (spec.idx, in_state, out_state, eff_dp_ep, eid)
+        cached = plan_cache.get(ckey)
+        if cached is None:
+            built = _build_tile_program_for_node(spec, in_state, out_state, epilogue_ops=eff_dp_ep)
+            if eff_dp_ep and not dict(built.metadata).get("epilogue_op_kinds"):
+                built = dc_replace(built, metadata=tuple((k, v) for k, v in built.metadata if k != "epilogue_op_kinds") + (("epilogue_op_kinds", eff_dp_ep),))
+            try:
+                cached = plan_cache[ckey] = _solve_program_and_plan(built, node, engine_id=eid)
+            except ValueError:
+                continue
+        spg_e, p_e = cached
+        est_e = round(max(float(node.launch_alpha_us), float(p_e.est_us) + delta_us + ep_us), 4)
+        out.append((OpNodeLoweringChoice(spec.node_id, spec.op_kind, in_state, out_state, p_e, p_e.lowering_isa, est_e, base_ch.fused_boundary_pack, spg_e), ep_us))
     return out
 
 
@@ -1328,7 +1333,7 @@ def solve_graph_lowering_plan(
     last_cons = {u: max((pos_topo[e.dst_idx] for e in out_by_src[u]), default=-1) for u in range(len(specs))}
     ec_g, ef_g, etp_g, elink = cluster or ir_graph.metadata.get("cluster_graph"), fabric or ir_graph.metadata.get("resolved_fabric"), transport_profile or ir_graph.metadata.get("transport_profile"), ir_graph.metadata.get("link_gbs")
     edma = dma_caps or (DmaDriverCaps.from_transport_profile(etp_g) if etp_g is not None else getattr(ef_g, "dma_caps", None) or DmaDriverCaps.from_live_mesh0())
-    pcache: dict[tuple[int, EdgeReprState, EdgeReprState, tuple[str, ...]], tuple[TileMonoidProgram, ParetoTilePlan]] = {}
+    pcache: dict[tuple[Any, ...], tuple[TileMonoidProgram, ParetoTilePlan]] = {}
     node_opts: dict[int, list[tuple[OpNodeLoweringChoice, float]]] = {}
     for u in topo:
         sp, nd = specs[u], ir_graph.nodes[u]
@@ -1364,12 +1369,6 @@ def solve_graph_lowering_plan(
             for s_out in _feasible_output_states(sp, s_in, cand_tuple, enforce_weight_basis=enforce_weight_basis, pinned_out=p_out)
             for opt in _evaluate_node_choices(sp, s_in, s_out, node, pcache, cluster=ec_g, fabric=ef_g, dma_caps=edma, transport_profile=etp_g, link_bw_hint_gbs=elink)
         ]
-    eng_min_us: dict[tuple[int, str], float] = {}
-    for u in topo:
-        for ch_opt, _ in node_opts[u]:
-            ek = (u, isa_engine_id(ch_opt.isa))
-            if ek not in eng_min_us or ch_opt.node_est_us < eng_min_us[ek]:
-                eng_min_us[ek] = float(ch_opt.node_est_us)
     ext_in_map, ext_out_map, out_set = {}, {}, (set(output_names) if output_names is not None else None)
     for i, nd in enumerate(ir_graph.nodes):
         if not in_by_dst[i]:
@@ -1378,50 +1377,79 @@ def solve_graph_lowering_plan(
         if enforce_weight_basis and (any(o is not None and o in out_set for o in nd.outputs) if out_set is not None else not out_by_src[i]):
             if (ov := next((ir_graph.values[o] for o in nd.outputs if o is not None and o in ir_graph.values and (out_set is None or o in out_set) and int(ir_graph.values[o].mg_dtype) not in (3, 4)), None)) is not None:
                 ext_out_map[i] = (_infer_external_value_state(ov), _value_elems(ov) or specs[i].out_elems)
-    dp_cost: dict[tuple[tuple[int, EdgeReprState, str], ...], float] = {(): 0.0}
+    dp_state: dict[tuple[tuple[int, EdgeReprState, str], ...], tuple[float, float, dict[str, float], dict[int, tuple[float, float, int]]]] = {(): (0.0, 0.0, {}, {})}
     backptrs: list[dict[tuple[tuple[int, EdgeReprState, str], ...], tuple[tuple[tuple[int, EdgeReprState, str], ...], int]]] = []
+    max_row_strips = max(1, int(edma.max_row_strips))
     for step, u in enumerate(topo):
         sp_u, inc, ein, eout = specs[u], in_by_dst[u], ext_in_map.get(u), ext_out_map.get(u)
-        ncost: dict[tuple[tuple[int, EdgeReprState, str], ...], float] = {}
+        nstate: dict[tuple[tuple[int, EdgeReprState, str], ...], tuple[float, float, dict[str, float], dict[int, tuple[float, float, int]]]] = {}
         sbp: dict[tuple[tuple[int, EdgeReprState, str], ...], tuple[tuple[tuple[int, EdgeReprState, str], ...], int]] = {}
-        for fkey, pc in dp_cost.items():
+        for fkey, (cur_ms, cur_work, eng_avail, pred_times) in dp_state.items():
             fmap = {p: (s, eng) for p, s, eng in fkey}
             kept = [(p, s, eng) for p, s, eng in fkey if last_cons[p] > step]
             for oi, (chu, _) in enumerate(node_opts[u]):
-                u_eng = isa_engine_id(chu.isa)
+                u_eng = "dma_nhi" if sp_u.op_kind == "transfer" else isa_engine_id(chu.isa)
+                t_dur = float(chu.node_est_us)
+                t_start = float(eng_avail.get(u_eng, 0.0))
                 ssum = 0.0
                 if ein:
-                    ssum += estimate_seam_transition_us(ein[0], chu.input_state, ein[1], node, producer_supports_fused_epilogue=False, consumer_op_kind=sp_u.op_kind, consumer_gain_mode=sp_u.gain_mode, consumer_monoid_kind=sp_u.monoid_kind, consumer_scalar_norm_weight=sp_u.scalar_norm_weight, consumer_wire_hadamard_legal=sp_u.wire_hadamard_legal)[0]
-                    ssum += node.engine_handoff_us("gpu", u_eng, int(round(ein[1] * ein[0].bytes_per_elem)))
+                    e_seam = estimate_seam_transition_us(ein[0], chu.input_state, ein[1], node, producer_supports_fused_epilogue=False, consumer_op_kind=sp_u.op_kind, consumer_gain_mode=sp_u.gain_mode, consumer_monoid_kind=sp_u.monoid_kind, consumer_scalar_norm_weight=sp_u.scalar_norm_weight, consumer_wire_hadamard_legal=sp_u.wire_hadamard_legal)[0]
+                    e_ho = node.engine_handoff_us("gpu", u_eng, int(round(ein[1] * ein[0].bytes_per_elem)))
+                    ssum += e_seam + e_ho
+                    t_start = max(t_start, e_seam + e_ho)
+                pipelined_end: float | None = None
                 for e in inc:
                     ssp = specs[e.src_idx]
                     src_st, src_eng = fmap[e.src_idx]
+                    p_start, p_end, p_bm = pred_times.get(e.src_idx, (0.0, cur_ms, 32))
                     cf = ssp.producer_supports_fused_epilogue and len(out_by_src[e.src_idx]) == 1 and src_st == STD_BF16_STATE and src_eng == u_eng and not (enforce_weight_basis and ssp.op_kind in _LINEAR_C0_OPS)
-                    ssum += estimate_seam_transition_us(src_st, chu.input_state, e.num_elems, node, producer_supports_fused_epilogue=cf, consumer_op_kind=sp_u.op_kind, consumer_gain_mode=sp_u.gain_mode, consumer_monoid_kind=sp_u.monoid_kind, consumer_scalar_norm_weight=sp_u.scalar_norm_weight, consumer_wire_hadamard_legal=sp_u.wire_hadamard_legal)[0]
-                    ssum += node.engine_handoff_us(src_eng, u_eng, int(round(e.num_elems * src_st.bytes_per_elem)))
+                    s_seam = estimate_seam_transition_us(src_st, chu.input_state, e.num_elems, node, producer_supports_fused_epilogue=cf, consumer_op_kind=sp_u.op_kind, consumer_gain_mode=sp_u.gain_mode, consumer_monoid_kind=sp_u.monoid_kind, consumer_scalar_norm_weight=sp_u.scalar_norm_weight, consumer_wire_hadamard_legal=sp_u.wire_hadamard_legal)[0]
+                    s_ho = node.engine_handoff_us(src_eng, u_eng, int(round(e.num_elems * src_st.bytes_per_elem)))
+                    ssum += s_seam + s_ho
                     if (
                         sp_u.op_kind == "transfer"
                         and ssp.op_kind in _LINEAR_C0_OPS
                         and len(out_by_src[e.src_idx]) == 1
+                        and len(inc) == 1
+                        and s_seam <= 1e-9
                         and node.engine_supports_doorbell(src_eng, "dma_nhi")
                     ):
-                        prod_us_e = eng_min_us.get((e.src_idx, src_eng), 0.0)
-                        ssum -= 0.75 * min(prod_us_e, float(chu.node_est_us))
+                        grid_r = max(1, (int(ssp.m) + max(1, p_bm) - 1) // max(1, p_bm))
+                        strips = max(1, min(grid_r, max_row_strips))
+                        p_dur = max(0.0, p_end - p_start)
+                        t_first = max(t_start, p_start + p_dur / float(strips) + s_ho)
+                        pipelined_end = max(p_end + t_dur / float(strips) + s_ho, t_first + t_dur)
+                    else:
+                        t_start = max(t_start, p_end + s_seam + s_ho)
+                t_end = pipelined_end if pipelined_end is not None else (t_start + t_dur)
+                ext_tail = 0.0
                 if eout:
-                    ssum += estimate_seam_transition_us(chu.output_state, eout[0], eout[1], node, producer_supports_fused_epilogue=False)[0]
-                    ssum += node.engine_handoff_us(u_eng, "gpu", int(round(eout[1] * eout[0].bytes_per_elem)))
-                nkey, tot = (tuple(sorted([*kept, (u, chu.output_state, u_eng)], key=lambda x: x[0])) if last_cons[u] > step else tuple(kept)), pc + chu.node_est_us + ssum
-                if nkey not in ncost or tot < ncost[nkey]: ncost[nkey], sbp[nkey] = tot, (fkey, oi)
-        if len(ncost) > _MAX_FRONTIER_STATES:
-            ncost = dict(sorted(ncost.items(), key=lambda kv: kv[1])[:_BEAM_WIDTH]); sbp = {k: sbp[k] for k in ncost}
-        dp_cost = ncost; backptrs.append(sbp)
-    cur_k, chosen_i = min(dp_cost, key=dp_cost.__getitem__), {}
+                    ext_tail = estimate_seam_transition_us(chu.output_state, eout[0], eout[1], node, producer_supports_fused_epilogue=False)[0] + node.engine_handoff_us(u_eng, "gpu", int(round(eout[1] * eout[0].bytes_per_elem)))
+                    ssum += ext_tail
+                n_eng = dict(eng_avail)
+                n_eng[u_eng] = max(float(n_eng.get(u_eng, 0.0)), t_end)
+                n_ms = max(cur_ms, t_end + ext_tail)
+                n_work = cur_work + t_dur + ssum
+                u_bm = int(getattr(chu.plan, "bm", 32) or 32) if chu.plan is not None else 32
+                n_pt = {p: pred_times[p] for p, _, _ in kept if p in pred_times}
+                if last_cons[u] > step:
+                    n_pt[u] = (t_start, t_end, u_bm)
+                nkey = tuple(sorted([*kept, (u, chu.output_state, u_eng)], key=lambda x: x[0])) if last_cons[u] > step else tuple(kept)
+                prev = nstate.get(nkey)
+                if prev is None or (n_ms, n_work) < (prev[0] - 1e-9, prev[1]) or (abs(n_ms - prev[0]) <= 1e-9 and n_work < prev[1] - 1e-9):
+                    nstate[nkey], sbp[nkey] = (n_ms, n_work, n_eng, n_pt), (fkey, oi)
+        if len(nstate) > _MAX_FRONTIER_STATES:
+            nstate = dict(sorted(nstate.items(), key=lambda kv: (kv[1][0], kv[1][1]))[:_BEAM_WIDTH]); sbp = {k: sbp[k] for k in nstate}
+        dp_state = nstate; backptrs.append(sbp)
+    cur_k, chosen_i = min(dp_state, key=lambda k: (dp_state[k][0], dp_state[k][1])), {}
     for step in range(len(topo) - 1, -1, -1): cur_k, chosen_i[topo[step]] = backptrs[step][cur_k]
     ch_idx, ep_idx = {u: node_opts[u][chosen_i[u]][0] for u in topo}, {u: node_opts[u][chosen_i[u]][1] for u in topo}
     seams, tot_seam, elim_b, elim_us, c_ep, c_ent, c_ext = [], 0.0, 0, 0.0, set(), set(), set()
     for e in edges:
         sch, dch, ssp, dsp = ch_idx[e.src_idx], ch_idx[e.dst_idx], specs[e.src_idx], specs[e.dst_idx]
-        cf = ssp.producer_supports_fused_epilogue and len(out_by_src[e.src_idx]) == 1 and sch.output_state == STD_BF16_STATE and not (enforce_weight_basis and ssp.op_kind in _LINEAR_C0_OPS)
+        s_eng = "dma_nhi" if ssp.op_kind == "transfer" else isa_engine_id(sch.isa)
+        d_eng = "dma_nhi" if dsp.op_kind == "transfer" else isa_engine_id(dch.isa)
+        cf = ssp.producer_supports_fused_epilogue and len(out_by_src[e.src_idx]) == 1 and sch.output_state == STD_BF16_STATE and s_eng == d_eng and not (enforce_weight_basis and ssp.op_kind in _LINEAR_C0_OPS)
         ts, isf, rsn = estimate_seam_transition_us(sch.output_state, dch.input_state, e.num_elems, node, producer_supports_fused_epilogue=cf, consumer_op_kind=dsp.op_kind, consumer_gain_mode=dsp.gain_mode, consumer_monoid_kind=dsp.monoid_kind, consumer_scalar_norm_weight=dsp.scalar_norm_weight, consumer_wire_hadamard_legal=dsp.wire_hadamard_legal)
         seams.append(SeamTransition(sch.node_id, dch.node_id, sch.output_state, dch.input_state, ts, isf, rsn)); tot_seam += ts
         nb, nu = 0, 0.0
@@ -1839,7 +1867,11 @@ def _solve_collective_plans_into_ledger(
 
         best_cexec = None
         best_wc = wc_candidates[0]
+        best_fused = False
         best_key = (float("inf"), float("inf"))
+        peer_arches = {**{int(k): v for k, v in (getattr(eff_fab, "node_arches", None) or {}).items()}, int(eff_parts[min(int(rank), len(eff_parts) - 1)].node_id): node}
+        for p_part in eff_parts:
+            peer_arches.setdefault(int(p_part.node_id), node)
         for cand_wc in wc_candidates:
             c_is_comp = cand_wc in ("had8", "had6_pk")
             if c_is_comp:
@@ -1855,7 +1887,7 @@ def _solve_collective_plans_into_ledger(
             cand_plan = solve_collective_execution_plan(
                 rows=rows, cols=cols, elem_bytes=elem_b, wire_ratio=c_ratio, is_packed_wire=c_packed,
                 grid_row=(grid_row if c_fused else 1), producer_compute_us=prod_us, fabric=eff_fab, participants=eff_parts,
-                rank=int(rank), node_arches={int(p.node_id): node for p in eff_parts}, dma_caps=eff_caps,
+                rank=int(rank), node_arches=peer_arches, dma_caps=eff_caps,
                 remaining_ring_slots=rem_slots, allow_factorize=(not c_fused and ck == "allreduce"),
                 allow_strips=c_fused, collective_kind=ck, root_rank=root_r, src_rank=src_r, dst_rank=dst_r,
                 in_bytes=eff_in_b, out_bytes=out_b, forced_strip_count=(eff_forced_s if c_fused else None),
@@ -1876,7 +1908,7 @@ def _solve_collective_plans_into_ledger(
                     continue
             cand_key = (float(cand_plan.est_us) + t_codec_us, c_kl)
             if cand_key < (best_key[0] - 1e-9, best_key[1]):
-                best_key, best_cexec, best_wc = cand_key, cand_plan, cand_wc
+                best_key, best_cexec, best_wc, best_fused = cand_key, cand_plan, cand_wc, c_fused
 
         assert best_cexec is not None
         cexec = best_cexec
@@ -1896,6 +1928,14 @@ def _solve_collective_plans_into_ledger(
             derived_from=(("collective_execution", op.op_id),),
             allow_refine=True,
         )
+        if best_fused and prod_op is not None and len(cexec.stages) == 1 and best_wc not in ("had8", "had6_pk"):
+            ledger = ledger.with_property(
+                "direct_ring_publish", op.op_id, prod_op.op_id,
+                producer="graph_lowering_dp._solve_collective_plans_into_ledger",
+                consumer_scope=SCOPE_EXECUTION_BACKEND,
+                derived_from=(("collective_execution", op.op_id), ("wire_codec", op.op_id)),
+                allow_refine=True,
+            )
     return ledger
 
 
@@ -2523,12 +2563,6 @@ def solve_tile_graph(ir_graph: MeshIRGraph | CodedIR, node: NodeArch, **kwargs: 
     return compile_to_solved_tile_graph(ir_graph, node, **kwargs)
 
 
-def solve_joint_cluster_and_tile_graph(*args: Any, **kwargs: Any) -> Any:
-    """Delegate joint cluster+tile dual fixed-point solving to ``graph_solver``."""
-    from .graph_solver import solve_joint_cluster_and_tile_graph as _solve_joint
-    return _solve_joint(*args, **kwargs)
-
-
 __all__ = [
     "EdgeReprState", "ErrorBudget", "ErrorCertificate", "GraphLoweringPlan",
     "HAD64_BF16_STATE", "HAD64_FP8_STATE", "HAD64_I4_STATE", "HAD64_I8_STATE",
@@ -2539,5 +2573,5 @@ __all__ = [
     "compile_coded_ir_to_solved_tile_graph", "compile_to_solved_tile_graph",
     "default_candidate_states_for_node", "edge_repr_state_from_codec",
     "estimate_seam_transition_us", "solve_graph_lowering_plan",
-    "solve_joint_cluster_and_tile_graph", "solve_tile_graph",
+    "solve_tile_graph",
 ]

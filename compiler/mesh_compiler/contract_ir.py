@@ -416,35 +416,3 @@ class ChunkedOnlineLSEContract:
     @property
     def flops(self) -> int:
         return (2 + (2 if self.compute_dh else 0) + (2 if self.compute_dw else 0)) * self.N * self.V * self.D
-
-
-def select_streaming_softmax_schedule(
-    sc: StreamingSoftmaxContract, *, target: str = "apple_air", abi_version: int = 2,
-    q_domain: Optional[MixedTensorDomain] = None, k_domain: Optional[MixedTensorDomain] = None,
-    v_domain: Optional[MixedTensorDomain] = None, p_quant_atom: Optional[TensorAtom] = None,
-    node_arch: Any = None,
-) -> StreamingSoftmaxSchedule:
-    """Select canonical FlashAttention IR schedule via ``TileMonoidProgram`` + ``NodeArch``."""
-    from .hardware_model import M4_PRO_NODE, M5_ULTRA_NODE, NODE_REGISTRY, NodeArch, RTX_5090_NODE
-    from .tile_monoid_ir import compile_tile_monoid_program, lift_streaming_softmax_to_tile_ir
-
-    node = (
-        node_arch if isinstance(node_arch, NodeArch)
-        else NODE_REGISTRY[node_arch.strip()] if (isinstance(node_arch, str) and node_arch.strip() in NODE_REGISTRY)
-        else (RTX_5090_NODE if target == "sm120_sass" else (M4_PRO_NODE if int(abi_version) < 2 else M5_ULTRA_NODE))
-    )
-    qd = q_domain or sc.q_domain or MixedTensorDomain.uniform(sc.D_k, TensorAtom.BF16)
-    kd = k_domain or sc.k_domain or qd
-    vd = v_domain or sc.v_domain or MixedTensorDomain.uniform(sc.D_v, TensorAtom.BF16)
-    q_atoms = (TensorAtom.FP8_E4M3, TensorAtom.INT8_SYM, TensorAtom.NVFP4_E2M1, TensorAtom.INT4_SYM)
-    pa = p_quant_atom if p_quant_atom is not None else (vd.primary_atom if (vd.is_uniform and vd.primary_atom in q_atoms) else TensorAtom.BF16)
-    prog = compile_tile_monoid_program(lift_streaming_softmax_to_tile_ir(_dc_replace(sc, q_domain=qd, k_domain=kd, v_domain=vd)), node)
-    plan = prog.selected_plan
-    assert plan is not None, "TileMonoidIR failed to produce a feasible ParetoTilePlan"
-    return StreamingSoftmaxSchedule(
-        bq=max(32, min(64, int(plan.bm))), bkv=max(32, min(64, int(plan.bk))), full_dv_resident=(int(sc.D_v) <= 128),
-        use_exp2=True, split_causal_loops=True, conditional_rescale=True, rescale_threshold=0.0,
-        reverse_causal_grid=sc.causal, pipeline_stages=int(plan.stages), num_warps=int(plan.num_subgroups),
-        q_domain=qd, k_domain=kd, v_domain=vd, p_quant_atom=pa,
-        split_kv=int(prog.fold.split_factor), swizzle_bits=int(plan.swizzle_bits), tile_program=prog,
-    )

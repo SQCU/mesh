@@ -92,7 +92,12 @@ class ComputeUnitArch:
     mma_units: tuple[MmaUnitSpec, ...]
     reg_word_bytes: int = 4
     uniform_reg_count: int = 64
-    allow_large_nax_tile: bool = True
+    clock_ghz: float = 1.60
+    sram_latency_cycles: int = 4
+    l1_latency_ns: float = 12.0
+    mma_latency_cycles: int = 16
+    barrier_latency_cycles: int = 32
+    supports_hw_oob_zero: bool = False
     to_dict = _dc_to_dict
 
     usable_sram_bytes = property(lambda self: max(0, self.sram_bytes - self.reserved_sram_bytes))
@@ -121,9 +126,34 @@ class DieArch:
     clock_ghz: float
     memory_model: str = "unified_zero_copy"
     host_dma_bw_gbs: float = 0.0
+    l2_latency_ns: float = 28.0
+    slc_bytes: int = 0
+    slc_bw_gbs: float = 0.0
+    slc_latency_ns: float = 42.0
+    dram_latency_ns: float = 95.0
+    p_cores: int = 0
+    e_cores: int = 0
+    cpu_clock_ghz: float = 4.0
+    cpu_l1d_bytes: int = 131072
+    cpu_l1d_latency_ns: float = 1.0
+    cpu_l2_bytes: int = 16777216
+    cpu_l2_latency_ns: float = 5.0
+    sme_units: int = 0
+    sme_svl_bytes: int = 64
+    sme_za_bytes: int = 4096
+    sme_mopa_bf16_ops_per_cycle: float = 0.0
+    sme_mopa_i8_ops_per_cycle: float = 0.0
+    ane_cores: int = 0
+    ane_clock_ghz: float = 1.5
+    ane_sram_bytes: int = 0
+    ane_macs_per_core_per_cycle: float = 0.0
     to_dict = _dc_to_dict
     alu_f32_tflops = property(lambda self: self.cus_per_die * self.cu.alu_f32_ops_per_cycle * self.clock_ghz * 1e-3)
     alu_int_tops = property(lambda self: self.cus_per_die * self.cu.alu_int_ops_per_cycle * self.clock_ghz * 1e-3)
+    sme_bf16_tflops = property(lambda self: self.sme_units * self.sme_mopa_bf16_ops_per_cycle * self.cpu_clock_ghz * 1e-3)
+    sme_i8_tops = property(lambda self: self.sme_units * self.sme_mopa_i8_ops_per_cycle * self.cpu_clock_ghz * 1e-3)
+    ane_fp16_tflops = property(lambda self: self.ane_cores * self.ane_macs_per_core_per_cycle * self.ane_clock_ghz * 1e-3)
+    ane_i8_tops = property(lambda self: 2.0 * self.ane_fp16_tflops)
     def mma_tflops(self, operand: HwOperand) -> float:
         spec = self.cu.mma_for(operand)
         return 0.0 if spec is None else self.cus_per_die * spec.ops_per_cycle * self.clock_ghz * 1e-3
@@ -187,6 +217,8 @@ class NodeArch:
     mem_bw_efficiency: float = 0.86
     max_grid_dims: tuple[int, int, int] = (0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF)
     fwht_quantum: int = 64
+    direct_doorbell_edges: tuple[tuple[str, str], ...] = (("gpu", "gpu"), ("gpu", "dma_nhi"), ("dma_nhi", "gpu"))
+    os_dispatch_trap_us: float = 140.0
     engines: tuple[EngineSpec, ...] = ()
     handoff_matrix: tuple[EngineHandoffSpec, ...] = ()
     to_dict = _dc_to_dict
@@ -215,19 +247,36 @@ class NodeArch:
         return max(sup, key=self.mma_tflops) if sup else None
     def engine_spec(self, engine_id: str) -> EngineSpec | None:
         eid = str(engine_id).strip().lower()
-        return next((e for e in self.engines if e.engine_id == eid), None)
+        explicit = next((e for e in self.engines if e.engine_id == eid), None)
+        if explicit is not None:
+            return explicit
+        if eid == "gpu":
+            f16 = self.mma_tflops(HwOperand.BF16) or self.mma_tflops(HwOperand.F16) or self.alu_f32_tflops
+            i8 = self.mma_tflops(HwOperand.I8) or f16
+            db = tuple(d for s, d in self.direct_doorbell_edges if s == "gpu")
+            return EngineSpec("gpu", f16, i8, self.mem_bw_efficiency, self.launch_alpha_us, db)
+        if eid == "ane":
+            f16 = sum(d.ane_fp16_tflops for d in self.dies)
+            if f16 <= 0.0:
+                return None
+            return EngineSpec("ane", f16, sum(d.ane_i8_tops for d in self.dies), 0.55, self.os_dispatch_trap_us * 0.75, ("ane",))
+        if eid == "sme2":
+            f16 = sum(d.sme_bf16_tflops for d in self.dies)
+            if f16 <= 0.0:
+                return None
+            return EngineSpec("sme2", f16, sum(d.sme_i8_tops for d in self.dies), 0.45, self.primary_die.cpu_l2_latency_ns * 1e-3 + 4.0, ("sme2",))
+        return None
     def engine_supports_doorbell(self, src_engine: str, dst_engine: str) -> bool:
-        es = self.engine_spec(src_engine)
-        if es is None:
-            return str(src_engine).strip().lower() == str(dst_engine).strip().lower()
-        return str(dst_engine).strip().lower() in es.direct_doorbell_targets
+        s, d = str(src_engine).strip().lower(), str(dst_engine).strip().lower()
+        return (s == d) or ((s, d) in self.direct_doorbell_edges)
     def engine_handoff_us(self, src_engine: str, dst_engine: str, nbytes: int = 0) -> float:
         s, d = str(src_engine).strip().lower(), str(dst_engine).strip().lower()
-        for h in self.handoff_matrix:
-            if h.src_engine == s and h.dst_engine == d:
-                tx = 0.0 if (not math.isfinite(h.bw_gbs) or h.bw_gbs <= 0.0 or nbytes <= 0) else (float(nbytes) / (float(h.bw_gbs) * 1e3))
-                return float(h.alpha_us) + tx
-        return 0.0 if s == d else (180.0 + (float(nbytes) / (max(1.0, self.total_dram_bw_gbs) * 1e3) if nbytes > 0 else 0.0))
+        if s == d:
+            return float(self.primary_cu.barrier_latency_cycles) / (max(0.5, float(self.primary_die.clock_ghz)) * 1e3)
+        if (s, d) in self.direct_doorbell_edges:
+            return float(self.primary_die.dram_latency_ns) * 1e-3
+        tx = (float(nbytes) / (max(1.0, self.total_dram_bw_gbs) * 1e3)) if nbytes > 0 else 0.0
+        return float(self.os_dispatch_trap_us) + float(self.primary_die.dram_latency_ns) * 2e-3 + tx
     def to_json(self) -> str: return json.dumps(self.to_dict(), indent=2, sort_keys=True)
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> NodeArch: return _dc_from_dict(cls, data)
@@ -241,93 +290,79 @@ class NodeArch:
 
 _M4_PRO_CU = ComputeUnitArch(
     256 * 1024, 256, 8, 32 * 1024, 0, 32, 4, 128.0, 32 * 1024, 128, 64, 32, 4, 32, 1024, 16,
-    288.0, 288.0, 64.0, (MmaUnitSpec(HwOperand.F16, 8, 8, 8, 576.0), MmaUnitSpec(HwOperand.BF16, 8, 8, 8, 576.0)),
+    256.0, 256.0, 64.0, (MmaUnitSpec(HwOperand.F16, 8, 8, 8, 512.0), MmaUnitSpec(HwOperand.BF16, 8, 8, 8, 512.0)),
+    clock_ghz=1.60, sram_latency_cycles=4, l1_latency_ns=12.0, mma_latency_cycles=16, barrier_latency_cycles=32, supports_hw_oob_zero=False,
 )
 _M5_NAX_CU = replace(
-    _M4_PRO_CU, max_warps_per_cu=48, max_resident_tgs_per_cu=24, alu_f32_ops_per_cycle=336.0, alu_int_ops_per_cycle=336.0,
-    mma_units=(MmaUnitSpec(HwOperand.F16, 16, 16, 8, 843.75), MmaUnitSpec(HwOperand.BF16, 16, 16, 8, 843.75), MmaUnitSpec(HwOperand.I8, 16, 16, 16, 1437.5)),
+    _M4_PRO_CU, max_warps_per_cu=48, max_resident_tgs_per_cu=24, alu_f32_ops_per_cycle=256.0, alu_int_ops_per_cycle=256.0,
+    mma_units=(MmaUnitSpec(HwOperand.F16, 16, 16, 8, 1024.0), MmaUnitSpec(HwOperand.BF16, 16, 16, 8, 1024.0), MmaUnitSpec(HwOperand.I8, 16, 16, 16, 2048.0)),
+    clock_ghz=1.60, mma_latency_cycles=16,
 )
 _M6_NAX_CU = replace(
     _M5_NAX_CU,
-    mma_units=(MmaUnitSpec(HwOperand.F16, 16, 16, 8, 1030.86), MmaUnitSpec(HwOperand.BF16, 16, 16, 8, 1030.86), MmaUnitSpec(HwOperand.I8, 16, 16, 16, 1756.7)),
-    allow_large_nax_tile=False,
+    reg_file_bytes=128 * 1024, max_warps_per_cu=32, max_resident_tgs_per_cu=16,
+    clock_ghz=1.62, mma_latency_cycles=18,
 )
 _SM120_CU = ComputeUnitArch(
     256 * 1024, 255, 8, 100 * 1024, 1024, 32, 4, 128.0, 28 * 1024, 128, 32, 32, 4, 48, 1024, 24, 256.0, 256.0, 32.0,
     (
         MmaUnitSpec(HwOperand.F16, 16, 8, 16, 512.0), MmaUnitSpec(HwOperand.BF16, 16, 8, 16, 512.0),
         MmaUnitSpec(HwOperand.I8, 16, 8, 32, 1024.0), MmaUnitSpec(HwOperand.FP8, 16, 8, 32, 1024.0),
-        MmaUnitSpec(HwOperand.FP4, 16, 8, 64, 2540.0),
+        MmaUnitSpec(HwOperand.FP4, 16, 8, 64, 2048.0),
     ),
+    clock_ghz=2.41, sram_latency_cycles=23, l1_latency_ns=15.0, mma_latency_cycles=16, barrier_latency_cycles=20, supports_hw_oob_zero=True,
 )
-
-def _apple_handoff_matrix(gpu_fence_us: float, dram_gbs: float, ane_chain_us: float = 8.0) -> tuple[EngineHandoffSpec, ...]:
-    return (
-        EngineHandoffSpec("gpu", "gpu", 0.5, math.inf, "compute_barrier"),
-        EngineHandoffSpec("gpu", "dma_nhi", 0.02, math.inf, "rdma_dma_completion"),
-        EngineHandoffSpec("dma_nhi", "gpu", 0.02, math.inf, "rdma_dma_completion"),
-        EngineHandoffSpec("gpu", "ane", gpu_fence_us, dram_gbs, "host_engine_fence"),
-        EngineHandoffSpec("ane", "gpu", gpu_fence_us, dram_gbs, "host_engine_fence"),
-        EngineHandoffSpec("ane", "ane", ane_chain_us, math.inf, "compute_barrier"),
-        EngineHandoffSpec("gpu", "sme2", gpu_fence_us, dram_gbs, "host_engine_fence"),
-        EngineHandoffSpec("sme2", "gpu", gpu_fence_us, dram_gbs, "host_engine_fence"),
-        EngineHandoffSpec("sme2", "sme2", 2.0, math.inf, "compute_barrier"),
-        EngineHandoffSpec("ane", "sme2", gpu_fence_us, dram_gbs, "host_engine_fence"),
-        EngineHandoffSpec("sme2", "ane", gpu_fence_us, dram_gbs, "host_engine_fence"),
-    )
 
 
 M4_PRO_NODE = NodeArch(
     "m4_pro", "as5_metal4",
-    (DieArch(_M4_PRO_CU, 20, 2, 2, 24 * 1024**2, 900.0, 128, 48 * 1024**3, 273.0, 1.60, "unified_zero_copy", 273.0),),
+    (DieArch(
+        _M4_PRO_CU, 20, 2, 2, 24 * 1024**2, 900.0, 128, 48 * 1024**3, 273.0, 1.60, "unified_zero_copy", 273.0,
+        l2_latency_ns=24.0, slc_bytes=24 * 1024**2, slc_bw_gbs=900.0, slc_latency_ns=38.0, dram_latency_ns=90.0,
+        p_cores=10, e_cores=4, cpu_clock_ghz=4.4, sme_units=2, sme_mopa_bf16_ops_per_cycle=512.0, sme_mopa_i8_ops_per_cycle=1024.0,
+        ane_cores=16, ane_clock_ghz=1.5, ane_sram_bytes=32 * 1024**2, ane_macs_per_core_per_cycle=512.0,
+    ),),
     launch_alpha_us=2.4, mem_bw_efficiency=0.84,
-    engines=(
-        EngineSpec("gpu", 18.43, 18.43, 0.84, 2.4, ("gpu", "dma_nhi")),
-        EngineSpec("ane", 11.0, 22.0, 0.45, 130.0, ("ane",)),
-        EngineSpec("sme2", 4.0, 8.0, 0.35, 6.0, ("sme2",)),
-    ),
-    handoff_matrix=_apple_handoff_matrix(175.0, 273.0),
 )
 M5_MAX_NODE = NodeArch(
     "m5_max", "as5_metal4",
-    (DieArch(_M5_NAX_CU, 40, 4, 4, 48 * 1024**2, 1800.0, 128, 128 * 1024**3, 546.0, 1.60, "unified_zero_copy", 546.0),),
+    (DieArch(
+        _M5_NAX_CU, 40, 4, 4, 48 * 1024**2, 1800.0, 128, 128 * 1024**3, 546.0, 1.60, "unified_zero_copy", 546.0,
+        l2_latency_ns=26.0, slc_bytes=48 * 1024**2, slc_bw_gbs=1800.0, slc_latency_ns=42.0, dram_latency_ns=95.0,
+        p_cores=12, e_cores=4, cpu_clock_ghz=4.5, sme_units=2, sme_mopa_bf16_ops_per_cycle=512.0, sme_mopa_i8_ops_per_cycle=1024.0,
+        ane_cores=16, ane_clock_ghz=1.5, ane_sram_bytes=32 * 1024**2, ane_macs_per_core_per_cycle=512.0,
+    ),),
     launch_alpha_us=2.2, mem_bw_efficiency=0.86,
-    engines=(
-        EngineSpec("gpu", 54.0, 92.0, 0.86, 2.2, ("gpu", "dma_nhi")),
-        EngineSpec("ane", 10.35, 20.7, 0.45, 165.0, ("ane",)),
-        EngineSpec("sme2", 4.5, 9.0, 0.35, 6.0, ("sme2",)),
-    ),
-    handoff_matrix=_apple_handoff_matrix(195.0, 546.0),
 )
-_M5_ULTRA_DIE = DieArch(_M5_NAX_CU, 40, 4, 4, 48 * 1024**2, 1800.0, 128, 128 * 1024**3, 400.0, 1.60, "unified_zero_copy", 400.0)
+_M5_ULTRA_DIE = DieArch(
+    _M5_NAX_CU, 40, 4, 4, 48 * 1024**2, 1800.0, 128, 128 * 1024**3, 400.0, 1.60, "unified_zero_copy", 400.0,
+    l2_latency_ns=26.0, slc_bytes=48 * 1024**2, slc_bw_gbs=1800.0, slc_latency_ns=42.0, dram_latency_ns=95.0,
+    p_cores=12, e_cores=4, cpu_clock_ghz=4.5, sme_units=2, sme_mopa_bf16_ops_per_cycle=512.0, sme_mopa_i8_ops_per_cycle=1024.0,
+    ane_cores=16, ane_clock_ghz=1.5, ane_sram_bytes=32 * 1024**2, ane_macs_per_core_per_cycle=512.0,
+)
 M5_ULTRA_NODE = NodeArch(
     "m5_ultra", "as5_metal4", (_M5_ULTRA_DIE, _M5_ULTRA_DIE),
     (DirectedLink(0, 1, 1, 1250.0, 0.15), DirectedLink(1, 0, 1, 1250.0, 0.15)),
     0.25, 0.85, 2.0, 0.88,
-    engines=(
-        EngineSpec("gpu", 97.0, 204.0, 0.88, 2.0, ("gpu", "dma_nhi")),
-        EngineSpec("ane", 10.35, 20.7, 0.45, 165.7, ("ane",)),
-        EngineSpec("sme2", 9.0, 18.0, 0.35, 6.0, ("sme2",)),
-    ),
-    handoff_matrix=_apple_handoff_matrix(210.0, 800.0),
 )
 M6_NODE = NodeArch(
     "apple_m6", "as5_metal4",
-    (DieArch(_M6_NAX_CU, 12, 2, 2, 16 * 1024**2, 600.0, 128, 16 * 1024**3, 142.0, 1.62, "unified_zero_copy", 142.0),),
+    (DieArch(
+        _M6_NAX_CU, 12, 2, 2, 16 * 1024**2, 600.0, 128, 16 * 1024**3, 142.0, 1.62, "unified_zero_copy", 142.0,
+        l2_latency_ns=22.0, slc_bytes=16 * 1024**2, slc_bw_gbs=600.0, slc_latency_ns=36.0, dram_latency_ns=90.0,
+        p_cores=4, e_cores=6, cpu_clock_ghz=4.6, sme_units=1, sme_mopa_bf16_ops_per_cycle=512.0, sme_mopa_i8_ops_per_cycle=1024.0,
+        ane_cores=16, ane_clock_ghz=1.6, ane_sram_bytes=32 * 1024**2, ane_macs_per_core_per_cycle=512.0,
+    ),),
     launch_alpha_us=2.2, mem_bw_efficiency=0.85,
-    engines=(
-        EngineSpec("gpu", 20.04, 34.15, 0.85, 2.2, ("gpu", "dma_nhi")),
-        EngineSpec("ane", 14.18, 28.36, 0.55, 105.5, ("ane",)),
-        EngineSpec("sme2", 4.5, 9.0, 0.35, 6.0, ("sme2",)),
-    ),
-    handoff_matrix=_apple_handoff_matrix(160.0, 137.4),
 )
 RTX_5090_NODE = NodeArch(
     "sm120_rtx5090", "cuda_sm120",
-    (DieArch(_SM120_CU, 170, 11, 2, 96 * 1024**2, 6500.0, 128, 32 * 1024**3, 1792.0, 2.41, "discrete_dma", 50.0),),
+    (DieArch(
+        _SM120_CU, 170, 11, 2, 96 * 1024**2, 6500.0, 128, 32 * 1024**3, 1792.0, 2.41, "discrete_dma", 50.0,
+        l2_latency_ns=32.0, dram_latency_ns=130.0,
+    ),),
     launch_alpha_us=2.0, mem_bw_efficiency=0.90, max_grid_dims=(0x7FFFFFFF, 65535, 65535),
-    engines=(EngineSpec("gpu", 209.5, 419.0, 0.90, 2.0, ("gpu", "dma_ipc")),),
-    handoff_matrix=(EngineHandoffSpec("gpu", "gpu", 0.5, math.inf, "compute_barrier"),),
+    direct_doorbell_edges=(("gpu", "gpu"), ("gpu", "dma_ipc"), ("dma_ipc", "gpu")),
 )
 
 NODE_REGISTRY: dict[str, NodeArch] = {
@@ -947,48 +982,6 @@ class TilePlan:
     est_us: float
 
 
-_NAX_TILE_GEOMETRIES: tuple[tuple[int, int, int, int, int], ...] = (
-    (TILE_PLAN_16X16_KS2, 16, 16, 2, 2), (TILE_PLAN_32X32_KS4, 32, 32, 4, 4), (TILE_PLAN_64X64_DB, 64, 64, 1, 4),
-)
-
-
-def solve_tile_plan(node: NodeArch, M: int, N: int, K: int, bpe: float = 2.0) -> TilePlan:
-    m_v, n_v, k_v, bpe_v = max(1, int(M)), max(1, int(N)), max(1, int(K)), max(0.0, float(bpe))
-    cu, k_step, n_cores, clk = node.primary_cu, max(1, int(node.fwht_quantum)), max(1, int(node.total_cus)), max(0.1, float(node.primary_die.clock_ghz))
-    mma_spec = cu.mma_for(HwOperand.I8) or cu.mma_for(HwOperand.BF16) or cu.mma_for(HwOperand.F16) or cu.mma_units[0]
-    cu_mma, cu_alu, sram_b_us = float(mma_spec.ops_per_cycle) * clk * 1e3, float(cu.alu_f32_ops_per_cycle) * clk * 1e3, float(cu.sram_bw_bytes_per_cycle) * clk * 1e3
-    dram_bw = max(1e-6, float(node.total_dram_bw_gbs) * float(node.mem_bw_efficiency))
-    l2_bw = max(dram_bw, float(sum(d.l2_bw_gbs for d in node.dies)))
-    w_tot, x_tot, y_tot = float(n_v) * float(k_v) * (bpe_v / 8.0), float(m_v) * float(k_v), float(m_v) * float(n_v) * 2.0
-    l2_hit = min(1.0, float(node.total_l2_bytes) / max(w_tot + x_tot, 1.0))
-    cu_mem, t_cold = ((l2_hit * l2_bw + (1.0 - l2_hit) * dram_bw) * 1e3) / float(n_cores), (w_tot + x_tot + y_tot) / (dram_bw * 1e3)
-    bar_us, hide, n_k_steps = 64.0 / (clk * 1e3), max(1.0, float(cu.warp_schedulers) / 2.0), (k_v + k_step - 1) // k_step
-    best: TilePlan | None = None
-    for pid, tm, tn, ks, n_sg in _NAX_TILE_GEOMETRIES:
-        sram_b = (2 if ks == 1 else ks) * tn * k_step + ((ks * tm * tn * 4) if ks > 1 else 0) + 64 + (tm + tn) * 4
-        if sram_b > cu.usable_sram_bytes or (ks > 1 and k_v < ks * k_step):
-            continue
-        w_res = max(1, min(cu.max_resident_tgs_per_cu, cu.usable_sram_bytes // max(1, sram_b), cu.max_warps_per_cu // max(1, n_sg)))
-        tot_tgs = ((m_v + tm - 1) // tm) * ((n_v + tn - 1) // tn)
-        occ = min(float(w_res), float(tot_tgs) / float(n_cores))
-        cu_eff = min(1.0, (max(1.0, occ) * float(n_sg)) / float(max(1, cu.warp_schedulers))) * (0.55 + 0.45 * min(1.0, (occ * float(ks)) / hide))
-        t_mma = (2.0 * float(tm) * float(tn) * float(k_v)) / max(cu_mma * cu_eff, 1e-6)
-        t_unp = (float(tn) * float(k_v) * (4.0 + bpe_v)) / max(cu_alu * cu_eff, 1e-6)
-        t_mem = (float(tm) * float(k_v) + float(tn) * float(k_v) * (bpe_v / 8.0) + float(tm) * float(tn) * 2.0) / max(cu_mem * cu_eff, 1e-6)
-        if ks == 1:
-            t_body, t_sync, t_red = max(t_mma, t_mem, t_unp), (float(n_k_steps) * bar_us) / max(1.0, occ), 0.0
-        else:
-            t_body, t_sync = max(t_mma, t_mem) + t_unp, bar_us / max(1.0, occ)
-            t_red = (2.0 * float(ks) * float(tm) * float(tn) * 4.0) / max(sram_b_us, 1e-6) + (float(ks) * float(tm) * float(tn)) / max(cu_alu, 1e-6)
-        est = round(float(node.launch_alpha_us) + max(float((tot_tgs + n_cores - 1) // n_cores) * (t_body + t_sync + t_red), t_cold), 4)
-        cand = TilePlan(pid, tm, tn, ks, n_sg, sram_b, est)
-        if best is None or cand.est_us < best.est_us - 1e-9 or (abs(cand.est_us - best.est_us) <= 1e-9 and cand.tile_plan_id > best.tile_plan_id):
-            best = cand
-    if best is None:
-        raise ValueError(f"No SRAM-feasible NAX tile geometry for node={node.sku_id!r} (M={M}, N={N}, K={K})")
-    return best
-
-
 @dataclass(frozen=True)
 class CrossingLinkSummary:
     src_rank: Any
@@ -1158,58 +1151,6 @@ def verify_crossing_plan(
     return (not viols, tuple(viols))
 
 
-def solve_graph_transport_plan(crossings_spec: Sequence[CrossingSpec | Mapping[str, Any]], caps: DmaDriverCaps | None = None) -> tuple[CrossingTransportPlan, ...]:
-    eff = caps if caps is not None else DmaDriverCaps.from_live_mesh0()
-    specs = tuple(_coerce_crossing_spec(s, i) for i, s in enumerate(crossings_spec))
-    if not specs:
-        return ()
-    eff_slots = min(int(eff.direct_ring_slots), int(eff.gpu_ring_slots)) if int(eff.gpu_ring_slots) > 0 else int(eff.direct_ring_slots)
-    r_budget, bulk = max(0, (eff_slots - 1) // max(1, int(eff.gen_slots))), max(1, int(eff.bulk_stride_pages))
-    menus: list[list[tuple[int, float, CrossingTransportPlan]]] = []
-    for sp in specs:
-        lk, ppf, c_us = sp.link_summary, int(sp.pages_per_frame), float(sp.compute_us)
-        db_mp, _ = solve_multipath_flow(eff, ppf, lk.min_hop, lk.min_hop_bw_gbs, lk.mp_bw_gbs, lk.extra_mp_hops)
-        t_db = c_us + float(lk.max_hop) * float(eff.hop_alpha_us) + (float(ppf) * float(eff.page_bytes)) / (max(1e-6, float(lk.db_gather_bw_gbs)) * 1e3) + float(eff.db_gather_alpha_us)
-        opts: list[tuple[int, float, CrossingTransportPlan]] = [(0, t_db, CrossingTransportPlan(sp.crossing_id, TRANSPORT_DB_GATHER, 1, db_mp, round(t_db, 4), 0, True))]
-        max_s, k_ports, n_peers = (min(int(eff.max_row_strips), r_budget) if sp.allow_strips else min(1, r_budget)), max(1, int(lk.n_direct_ports)), max(1, int(lk.n_peers))
-        cables_p = max(1, k_ports // n_peers)
-        for s_c in range(1, max_s + 1):
-            if not _check_single_crossing_direct_ring(sp, s_c, eff)[0]:
-                continue
-            sp_pages = max(1, ppf // s_c)
-            n_b8 = max(1, sp_pages // bulk)
-            k_eff = min(cables_p, n_b8)
-            eff_mp = float(lk.mp_bw_gbs) * (float(k_eff) / float(cables_p)) if (k_eff < cables_p and lk.extra_mp_hops == 0) else float(lk.mp_bw_gbs)
-            eff_mh = min(float(lk.min_hop_bw_gbs), eff_mp) if (k_eff < cables_p and lk.extra_mp_hops == 0) else float(lk.min_hop_bw_gbs)
-            mp, _ = solve_multipath_flow(eff, sp_pages, lk.min_hop, eff_mh, eff_mp, lk.extra_mp_hops)
-            t_wire = float(int(lk.min_hop) + (int(lk.extra_mp_hops) if mp else 0)) * float(eff.hop_alpha_us) + (float(ppf) * float(eff.page_bytes)) / (max(1e-6, eff_mp if mp else eff_mh) * 1e3)
-            t_dir = c_us + t_wire + float(s_c * (min(k_ports, n_peers * n_b8) + 1)) * float(eff.doorbell_alpha_us) - (float(s_c - 1) / float(s_c)) * min(c_us, t_wire)
-            opts.append((s_c, t_dir, CrossingTransportPlan(sp.crossing_id, TRANSPORT_DIRECT_RING, s_c, mp, round(t_dir, 4), int(eff.gen_slots) * s_c, True)))
-        menus.append(opts)
-    n_c = len(specs)
-    dp_fb, dp_us = [n_c + 1] * (r_budget + 1), [math.inf] * (r_budget + 1)
-    dp_fb[0], dp_us[0] = 0, 0.0
-    back: list[list[tuple[int, CrossingTransportPlan] | None]] = []
-    for i in range(n_c):
-        nfb, nus = [n_c + 1] * (r_budget + 1), [math.inf] * (r_budget + 1)
-        brow: list[tuple[int, CrossingTransportPlan] | None] = [None] * (r_budget + 1)
-        for rp in range(r_budget + 1):
-            if math.isfinite(dp_us[rp]):
-                for cost_r, est_us, pl in menus[i]:
-                    if (rn := rp + cost_r) <= r_budget:
-                        cfb, cc = dp_fb[rp] + (1 if pl.transport_mode == TRANSPORT_DB_GATHER else 0), dp_us[rp] + est_us
-                        if cfb < nfb[rn] or (cfb == nfb[rn] and cc < nus[rn] - 1e-9):
-                            nfb[rn], nus[rn], brow[rn] = cfb, cc, (rp, pl)
-        dp_fb, dp_us = nfb, nus; back.append(brow)
-    cur, chosen = min(range(r_budget + 1), key=lambda r: (dp_fb[r], dp_us[r])), []
-    for i in range(n_c - 1, -1, -1):
-        step = back[i][cur]; assert step is not None; cur, pl = step; chosen.append(pl)
-    chosen.reverse()
-    ok_all, viols = verify_crossing_plan(chosen, specs, eff)
-    if not ok_all: raise ValueError(f"Crossing transport certificate violation: {viols}")
-    return tuple(chosen)
-
-
 __all__ = [
     "ClusterGraph", "CodecStructure", "ComputeUnitArch", "CrossingLinkSummary", "CrossingSpec", "CrossingTransportPlan",
     "CutCommCost", "DieArch", "DmaDriverCaps", "EngineHandoffSpec", "EngineSpec", "FLEET_TRANSPORT_PROFILES", "HwOperand", "LinkTransportProfile",
@@ -1220,6 +1161,6 @@ __all__ = [
     "derive_gemv_mma_crossover_m", "derive_heterogeneous_shares", "derive_local_linear_cost", "derive_split_k",
     "derive_tiling_and_occupancy", "extract_link_summary_from_cluster", "get_node_arch", "isa_engine_id", "load_node_registry_json",
     "rebalance_cluster_from_observations", "register_node_arch", "resolve_link_transport_profile",
-    "resolve_node_arch_from_model", "resolve_transport_profile", "solve_graph_transport_plan",
-    "solve_multipath_flow", "solve_tile_plan", "verify_crossing_plan",
+    "resolve_node_arch_from_model", "resolve_transport_profile",
+    "solve_multipath_flow", "verify_crossing_plan",
 ]

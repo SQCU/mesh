@@ -382,7 +382,7 @@ class Mesh0AotSession:
             hop_alpha_us=float(raw_caps.hop_alpha_us),
             doorbell_alpha_us=float(raw_caps.doorbell_alpha_us),
             db_gather_alpha_us=float(raw_caps.db_gather_alpha_us),
-            is_direct_nhi=float(raw_caps.doorbell_alpha_us) < 0.05,
+            is_direct_nhi=True,
             is_aot_nhi=True,
         )
 
@@ -444,7 +444,7 @@ class Mesh0AotSession:
         """Build the authoritative live ``(InterconnectFabric, DmaDriverCaps, rank_nodes)`` from live ``/mesh0``."""
         from .bridge import probe_live_mesh0_stat
         from .fabric_flow_ir import InterconnectFabric, InterconnectLink, SyncDomain, TransferMechanism
-        from .hardware_model import DmaDriverCaps, resolve_transport_profile
+        from .hardware_model import DmaDriverCaps, resolve_node_arch_from_model, resolve_transport_profile
 
         live_caps = DmaDriverCaps(
             page_bytes=int(self.caps.page_bytes),
@@ -484,7 +484,17 @@ class Mesh0AotSession:
                     links.append(InterconnectLink(f"aot_c{ci:02d}_n{nu}_to_n{nv}_{lid}", tr, bw, lat, True, 8, nu, nv, 0, 0, bw, bw, TransferMechanism.TB5_MESH0_RDMA_WRITE, SyncDomain.MTL_SHARED_EVENT))
                     links.append(InterconnectLink(f"aot_c{ci:02d}_n{nv}_to_n{nu}_{lid}", tr, bw, lat, True, 8, nv, nu, 0, 0, bw, bw, TransferMechanism.TB5_MESH0_RDMA_WRITE, SyncDomain.MTL_SHARED_EVENT))
                     lid += 1
-        arches = ({int(nid): node_arch for nid in self.rank_nodes} if node_arch is not None else {})
+        arches: dict[int, Any] = {}
+        if isinstance(stat, dict) and stat.get("up"):
+            for nd_info in ((stat.get("map") or {}).get("nodes") or ()):
+                if isinstance(nd_info, dict) and "id" in nd_info:
+                    nid_i = int(nd_info["id"])
+                    mdl = str(nd_info.get("model") or "")
+                    if mdl:
+                        arches[nid_i] = resolve_node_arch_from_model(mdl, fallback=node_arch)
+        if node_arch is not None:
+            for nid in self.rank_nodes:
+                arches.setdefault(int(nid), node_arch)
         return InterconnectFabric("live_mesh0_aot", tuple(links), dma_caps=live_caps, node_arches=arches), live_caps, self.rank_nodes
 
     def register_crossing(
@@ -518,9 +528,9 @@ class Mesh0AotSession:
         ck = str(stage_plan.collective_kind).strip().lower()
         if ck not in _VALID_COLLECTIVES:
             raise ValueError(f"Unsupported collective_kind={ck!r}")
-        wc = str(getattr(stage_plan, "wire_codec", "bf16") or "bf16").strip().lower()
+        wc = str(getattr(stage_plan, "wire_codec", "") or "").strip().lower()
         if wc not in WIRE_CODEC_PAGE_SPEC:
-            wc = "bf16"
+            raise ValueError(f"Unsupported solved wire_codec={wc!r} for {op_id!r}; supported={sorted(WIRE_CODEC_PAGE_SPEC)}")
         role = str(stage_plan.role).strip().lower()
         shard_bytes = max(1, int(stage_plan.shard_bytes))
         shard_pages = max(1, int(stage_plan.shard_pages))

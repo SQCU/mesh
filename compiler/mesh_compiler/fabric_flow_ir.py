@@ -17,10 +17,10 @@ from .codec_algebra import (
     lower_expr_to_descriptor, project_wire_codec_expr, resolve_wire_codec_fields, select_wire_codec_expr,
 )
 from .hardware_model import (
-    RTX_5090_NODE, TRANSPORT_DB_GATHER, TRANSPORT_DIRECT_RING, ClusterGraph, CrossingLinkSummary,
-    CrossingSpec, CrossingTransportPlan, DmaDriverCaps, HwOperand, NodeArch, TransportProfile,
-    extract_link_summary_from_cluster, get_node_arch, resolve_node_arch_from_model,
-    resolve_transport_profile, solve_graph_transport_plan, solve_multipath_flow, solve_tile_plan,
+    RTX_5090_NODE, TRANSPORT_DB_GATHER, TRANSPORT_DIRECT_RING, ClusterGraph, CodecStructure,
+    CrossingLinkSummary, CrossingSpec, CrossingTransportPlan, DmaDriverCaps, HwOperand, NodeArch,
+    TransportProfile, derive_local_linear_cost, extract_link_summary_from_cluster, get_node_arch,
+    resolve_node_arch_from_model, resolve_transport_profile, solve_multipath_flow,
 )
 from .topology import (
     AcyclicDirectPhase, AcyclicDirectSchedule, DirectedLink, DirectPhaseEdge,
@@ -331,6 +331,32 @@ def adjoint_tile_transfer_graph(graph: TileTransferGraph) -> TileTransferGraph:
     adj = tuple(replace(ne, tier=tsum - e.tier, depends_on=tuple(rdeps[e.edge_id]), stream_depends_on=tuple(rsdeps[e.edge_id])) for e in reversed(graph.edges) for ne in exp[e.edge_id])
     nm, na, nd = (("c0_add", ALG_C0_COMM, graph.scan_direction) if graph.monoid_kind.lower() in ("c1_online_softmax", "online_softmax") else ((graph.monoid_kind, ALG_C2_INTERVAL, "reverse" if graph.scan_direction == "forward" else "forward") if is_c2 else (graph.monoid_kind, graph.alg_class, graph.scan_direction)))
     return TileTransferGraph(graph.graph_id, adj, graph.participants, na, nm, nd, graph.scan_gain_mode, graph.metadata)
+
+
+def adjoint_collective_op(op_kind: str, *, root_rank: int | None = None, scan_direction: str = "forward") -> str | tuple[str, ...]:
+    """Return the linear-algebraic adjoint collective kind(s) for a forward collective op."""
+    k = str(op_kind).strip().lower()
+    if k in ("affine_scan", "c2_affine_scan", "affine_scan_fwd", "affine_scan_rev"):
+        return "affine_scan_rev" if (k == "affine_scan_fwd" or (k in ("affine_scan", "c2_affine_scan") and scan_direction == "forward")) else "affine_scan_fwd"
+    if k in ("hier_softmax_reduce", "online_softmax", "online_softmax_cp", "c1_online_softmax"):
+        return ("all_reduce", "reduce_scatter")
+    if k in ("all_gather", "allgather", "local_slice"):
+        return "reduce_scatter" if k != "local_slice" else "all_gather"
+    if k in ("reduce_scatter", "reducescatter", "reducescatter_sum"):
+        return "all_gather"
+    if k == "broadcast":
+        return "all_reduce"
+    if k in ("all_reduce", "allreduce", "allreduce_sum"):
+        return "broadcast" if root_rank is not None else "all_reduce"
+    dual = {
+        "all_to_all": "all_to_all", "alltoall": "all_to_all",
+        "all_to_all_dispatch": "all_to_all_combine", "ep_dispatch": "all_to_all_combine",
+        "all_to_all_combine": "all_to_all_dispatch", "ep_combine": "all_to_all_dispatch",
+        "p2p": "p2p", "basis_transform": "basis_transform", "codec_transcode": "codec_transcode",
+    }
+    if k in dual:
+        return dual[k]
+    raise ValueError(f"Unsupported collective op kind for adjoint: {op_kind!r}")
 
 
 # ============================================================================
@@ -669,11 +695,8 @@ def pass_schedule_concurrent_tile_transfers(edges: Sequence[TileTransferEdge], l
     remote = [e for e in edges if not e.is_local_fusable]
     if not remote: return ConcurrentTileTransferSchedule(link, (), (), 0.0, 0.0, 0)
     if len(remote) > link.num_virtual_channels: raise LinearTypestateError(f"Need {len(remote)} VCs on link {link.link_id!r}, hardware provides {link.num_virtual_channels}")
-    caps = dma_caps if dma_caps is not None else DmaDriverCaps.from_transport_profiles((resolve_transport_profile(int(round(max(0.05, float(link.effective_bw_gbs())) * 8e9)), link.transport),))
-    pb = max(1, int(caps.page_bytes))
-    plans = solve_graph_transport_plan(tuple(CrossingSpec(i, max(1, int(math.ceil(e.wire_bytes / pb))), max(1, int(e.num_rows)), max(0.0, float(e.compute_overlap_us)), CrossingLinkSummary(e.src.node_id, (e.dst.node_id,), 1, 1, 1, 0, 1, bw := max(1e-6, float(link.effective_bw_gbs(e.transfer_mechanism))), bw, 0, bw), allow_direct_ring=True, allow_strips=True) for i, e in enumerate(remote)), caps)
     vc_asgns = [(e.edge_id, VirtualChannel(link.link_id, i, max(1, int(ring_slots)))) for i, e in enumerate(remote)]
-    per_e = [(e, vc, _chunk_edge_tokens(e, vc, max(1, min(e.num_rows, int(e.preferred_chunks if e.preferred_chunks > 0 else plans[i].strip_count))))) for i, (e, (_, vc)) in enumerate(zip(remote, vc_asgns))]
+    per_e = [(e, vc, _chunk_edge_tokens(e, vc, max(1, min(e.num_rows, int(e.preferred_chunks if e.preferred_chunks > 0 else 1))))) for i, (e, (_, vc)) in enumerate(zip(remote, vc_asgns))]
     ops, pend = [], [[] for _ in per_e]
     for c in range(max((len(t) for _, _, t in per_e), default=0)):
         for i, (e, vc, toks) in enumerate(per_e):
@@ -1107,10 +1130,11 @@ def solve_collective_execution_plan(
     pbytes, bstride, gslots, mstrips, rem_sl0 = max(1, int(caps.page_bytes)), max(1, int(caps.bulk_stride_pages)), max(1, int(caps.gen_slots)), max(1, int(caps.max_row_strips)), max(0, int(remaining_ring_slots))
     arches = {**dict(getattr(fabric, "node_arches", None) or {}), **({int(k): v for k, v in node_arches.items()} if node_arches else {})}
     bn_nid, bn_c, p_arches = pn[0], -1.0, []
+    p_codec = CodecStructure(bpe_payload=float(producer_bpe))
     for nid in pn:
         if (a := arches.get(nid)) is not None:
             p_arches.append(a)
-            if (eu := float(solve_tile_plan(a, max(1, int(rows)), max(1, int(cols)), max(1, int(producer_k or cols)), bpe=float(producer_bpe)).est_us)) > bn_c: bn_c, bn_nid = eu, nid
+            if (eu := float(derive_local_linear_cost(a, p_codec, max(1, int(rows)), max(1, int(cols)), max(1, int(producer_k or cols))).time_us)) > bn_c: bn_c, bn_nid = eu, nid
     comp_us, min_fq = max(0.0, float(producer_compute_us)) or (bn_c if producer_k > 0 and bn_c > 0.0 else 0.0), max((max(1, int(a.fwht_quantum)) for a in p_arches), default=64)
     use_dev = len(set(pn)) < ws
     p_eps: list[Any] = [(int(p.node_id), int(p.device_id)) for p in participants] if use_dev else list(pn)
@@ -1423,7 +1447,7 @@ __all__ = [
     "TileIndexMap", "TileIndexMapKind", "TileOpExpr", "TileStageToken", "TileTransferEdge",
     "TileTransferGraph", "TileTransferOp", "TileTransferToken", "TransferMechanism", "VirtualChannel",
     "WIRE_CODEC_BF16", "WIRE_CODEC_HAD6_PK", "WIRE_CODEC_HAD8", "WIRE_CODEC_HAD8_GATHER", "WIRE_CODEC_RAW_U8",
-    "WireCodecSpec", "adjoint_tile_transfer_edge", "adjoint_tile_transfer_graph", "build_ws1_ws2_fabric",
+    "WireCodecSpec", "adjoint_collective_op", "adjoint_tile_transfer_edge", "adjoint_tile_transfer_graph", "build_ws1_ws2_fabric",
     "decompose_row_pipeline", "ir_ortho", "ir_pack", "ir_row_op", "ir_source",
     "pass_cancel_ortho_basis_transfers", "pass_decompose_hierarchical_collective",
     "pass_schedule_concurrent_tile_transfers", "pass_schedule_fabric_tile_transfers",
