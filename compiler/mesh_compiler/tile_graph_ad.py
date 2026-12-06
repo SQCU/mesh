@@ -11,8 +11,7 @@ from typing import Any
 
 from . import fabric_flow_ir as ff, numerics_ir as nir, tile_monoid_ir as tmi
 from .algebra import RED_SUM_F32, REGISTRY as ALGEBRA_REGISTRY
-from .codec_algebra import CodecExpr, infer_wire_codec_expr
-from .codec_algebra import DataDomain, StorageCodec
+from .codec_algebra import CodecExpr, DataDomain, infer_wire_codec_expr
 from .contract_ir import MixedTensorDomain, TensorAtom, TensorContract
 from .graph_lowering_dp import compile_to_solved_tile_graph
 from .hardware_model import NodeArch
@@ -127,7 +126,8 @@ def _classify(node: IRNode) -> str:
         ("transpose", k == nir.MG_OP_TRANSPOSE or ok == "transpose"),
         ("concat", k == nir.MG_OP_CONCAT or ok == "concat"),
         ("gated_act", ok in ("swiglu", "geglu")),
-        ("affine_scan", k == nir.MG_OP_RECURRENT_CARRY_STEP or "affine_scan" in a or "scan_gain_mode" in a or ok in ("affine_scan", "c2_affine_scan", "c2_scalar", "c2_diag") or tpk == "affine_scan"),
+        ("affine_scan", bool(a.get("affine_scan")) or "scan_gain_mode" in a or ok in ("affine_scan", "c2_affine_scan", "c2_scalar", "c2_diag") or tpk == "affine_scan"),
+        ("recurrent_carry", k == nir.MG_OP_RECURRENT_CARRY_STEP or ok == "recurrent_carry" or tpk == "recurrent_carry"),
         ("rope", k == nir.MG_OP_HEAD_NORM_ROPE or ok == "rope" or tpk == "rope" or bool(a.get("standalone_rope"))),
         ("repr_convert", k in _REPR_KINDS or ok in ("repr_convert", "fwht64", "ifwht64", "fwht", "inv_fwht") or tpk == "repr_convert"),
         ("rms_norm", k == nir.MG_OP_RMS_NORM or ok == "rms_norm" or tpk == "rms_norm"),
@@ -488,12 +488,26 @@ class _ReverseModeEmitter:
         is_sc = bool(at.get("is_block_scalar_gain", tpm.get("is_block_scalar_gain"))) if ("is_block_scalar_gain" in at or "is_block_scalar_gain" in tpm) else (False if (str(at.get("op_kind", "")).strip().lower() == "c2_diag" or gm in ("diag", "diagonal", "vector", "per_channel")) else (len(self.values[anm].shape) == 0 or int(self.values[anm].shape[-1]) == 1 if (anm and anm in self.values) else True))
         rdir = "forward" if str(at.get("scan_direction", at.get("direction", tpm.get("scan_direction", "forward")))).strip().lower() == "reverse" else "reverse"
         db = self.reg(f"d_{bnm}", bnm, shape=(bsz, lsz, dsz) if bsz > 1 else (lsz, dsz), dtype=int(nd.mg_dtype))
-        self.bwd_nodes.append(IRNode(nir.MG_OP_RECURRENT_CARRY_STEP, self.values[db].mg_dtype, [anm, dy] if anm else [dy], [db], [lsz, dsz, bsz, 0, 0, 0, 0, 0], attrs={"ad_phase": "bwd", "op_kind": "c2_affine_scan", "node_id": self._nid(f"affine_scan_rev_{bnm}"), "affine_scan": True, "batch": bsz, "seq_len": lsz, "d_state": dsz, "is_block_scalar_gain": is_sc, "scan_gain_mode": "scalar" if is_sc else "diag", "scan_direction": rdir, "direction": rdir, "tile_program": tmi.lift_affine_scan_to_tile_ir(bsz, lsz, dsz, is_block_scalar_gain=is_sc, direction=rdir, atom=_mg_atom(self.values[db].mg_dtype))}))
+        self.bwd_nodes.append(IRNode(nir.MG_OP_AIR_KERNEL, self.values[db].mg_dtype, [anm, dy] if anm else [dy], [db], [lsz, dsz, bsz, 0, 0, 0, 0, 0], attrs={"ad_phase": "bwd", "op_kind": "c2_affine_scan", "node_id": self._nid(f"affine_scan_rev_{bnm}"), "affine_scan": True, "batch": bsz, "seq_len": lsz, "d_state": dsz, "is_block_scalar_gain": is_sc, "scan_gain_mode": "scalar" if is_sc else "diag", "scan_direction": rdir, "direction": rdir, "tile_program": tmi.lift_affine_scan_to_tile_ir(bsz, lsz, dsz, is_block_scalar_gain=is_sc, direction=rdir, atom=_mg_atom(self.values[db].mg_dtype))}))
         if nb:
             self.accum(bnm, db)
         if na and anm:
             av = self.values.get(anm)
             self.accum(anm, self._pw([db, out], f"d_{anm}", anm, nir.MG_EW_MUL, "mul", extra={"scan_shift": -1, "reduce_d_to_scalar": bool(is_sc and av and av.shape and int(av.shape[-1]) == 1)}))
+
+    def _vjp_recurrent_carry(self, nd: IRNode) -> None:
+        if (od := self._od(nd)) is None:
+            return
+        dy = od[1]
+        hb = nd.inputs[0] if len(nd.inputs) > 0 else None
+        u_nm = nd.inputs[3] if len(nd.inputs) > 3 else None
+        a_nm = nd.inputs[4] if len(nd.inputs) > 4 else None
+        if u_nm and u_nm in self.needs_grad:
+            self.accum(u_nm, dy)
+        if hb and hb in self.needs_grad:
+            self.accum(hb, self._pw([dy, a_nm], f"d_{hb}_carry", hb, nir.MG_EW_MUL, "mul") if a_nm else dy)
+        if a_nm and a_nm in self.needs_grad and hb:
+            self.accum(a_nm, self._pw([dy, hb], f"d_{a_nm}_carry", a_nm, nir.MG_EW_MUL, "mul"))
 
     def _vjp_transfer(self, nd: IRNode) -> None:
         if (od := self._od(nd)) is not None and (x := next((i for i in nd.inputs if i), None)) and x in self.needs_grad:
@@ -536,6 +550,7 @@ _VJP_TABLE: dict[str, Callable[[_ReverseModeEmitter, IRNode], None]] = {
     "transpose": _ReverseModeEmitter._vjp_transpose, "concat": _ReverseModeEmitter._vjp_concat,
     "elementwise": _ReverseModeEmitter._vjp_elementwise, "rope": _ReverseModeEmitter._vjp_rope,
     "repr_convert": _ReverseModeEmitter._vjp_repr_convert, "affine_scan": _ReverseModeEmitter._vjp_affine_scan,
+    "recurrent_carry": _ReverseModeEmitter._vjp_recurrent_carry,
     "transfer": _ReverseModeEmitter._vjp_transfer, "rms_norm": _ReverseModeEmitter._vjp_rms_norm,
 }
 

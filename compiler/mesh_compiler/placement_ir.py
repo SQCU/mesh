@@ -12,11 +12,26 @@ from itertools import product
 from typing import Any
 
 from . import algebra as alg
-from .codec_algebra import CODEC_DEFINITIONS, RAD_FWHT64_BASIS, ExecCodomain, KVViewSpec, MemScope, NoFeasiblePlanError, OrthoBasis
+from .codec_algebra import (
+    IDENTITY_BASIS, RAD_FWHT64_BASIS, CodecExpr, KVViewSpec, MemScope, NoFeasiblePlanError,
+    OrthoBasis, codec_expr_to_wire_codec_name, effective_bpe, infer_wire_codec_expr,
+)
 from .hardware_model import ClusterGraph, DmaDriverCaps, HwOperand, M5_ULTRA_NODE, NodeArch, RTX_5090_NODE
 from .topology import DirectedLink, TopologyGraph
 
-DEFAULT_STORAGE_CODEC_ID: str = "stream_lut_i8_b2_v1"
+DEFAULT_STORAGE_CODEC_ID: str = "had4"
+
+
+def _resolve_codec_expr(codec: str | CodecExpr) -> CodecExpr:
+    if isinstance(codec, CodecExpr):
+        return codec
+    low = str(codec).strip().lower()
+    return infer_wire_codec_expr(codec, -1.0, "fwht64" if ("had" in low or "lut" in low) else "id")
+
+
+def _codec_expr_basis(expr: CodecExpr) -> OrthoBasis:
+    unw = expr.unwrap_transforms()
+    return unw.ortho_bases[0] if unw.ortho_bases else IDENTITY_BASIS
 
 
 class PlacementTypeError(NoFeasiblePlanError):
@@ -42,7 +57,7 @@ class DeviceMesh:
     topology: TopologyGraph | None
     vram_bytes_per_rank: int
     hbm_bw_gBps: float
-    peak_tflops: tuple[tuple[ExecCodomain, float], ...] = ((ExecCodomain.MPP_F16, 419.0), (ExecCodomain.MPP_I8, 838.0), (ExecCodomain.SIMD_GEMV, 105.0), (ExecCodomain.ADC_LUT, 185.0))
+    peak_tflops: tuple[tuple[HwOperand, float], ...] = ((HwOperand.BF16, 419.0), (HwOperand.I8, 838.0), (HwOperand.F32, 105.0), (HwOperand.FP4, 838.0))
     hardware_profile: NodeArch | None = None
     rank_shares: tuple[float, ...] | None = None
     node_archs: tuple[NodeArch, ...] | None = None
@@ -79,9 +94,9 @@ class DeviceMesh:
     def rank_bw_gbs(self, rank: int) -> float:
         return self.node_archs[rank].total_dram_bw_gbs if self.node_archs is not None else self.hbm_bw_gBps
 
-    def peak_tflops_for(self, codomain: ExecCodomain) -> float:
+    def peak_tflops_for(self, operand: HwOperand) -> float:
         default_tf = float(self.hardware_profile.mma_tflops(HwOperand.BF16) or self.hardware_profile.alu_f32_tflops) if self.hardware_profile is not None else 209.0
-        return next((tf for cd, tf in self.peak_tflops if cd == codomain), default_tf)
+        return next((tf for op, tf in self.peak_tflops if op == operand), default_tf)
 
     def to_cluster_graph(self) -> ClusterGraph:
         topo = self.topology or TopologyGraph(tuple(range(self.world_size)), [])
@@ -153,7 +168,15 @@ class DeviceMesh:
             pbw = [max(min(float(archs[i].total_dram_bw_gbs), sum(float(l.rate_gbs) for l in cluster.topology.links if l.src == n)) if any(l.src == n for l in cluster.topology.links) else float(archs[i].total_dram_bw_gbs), 0.1) for i, n in enumerate(ids)]
             st = tuple(round(x / sum(pbw), 6) for x in pbw) if len({round(x, 2) for x in pbw}) > 1 else None
         mi8 = min(a.mma_tflops(HwOperand.I8) for a in archs)
-        pks = [(ExecCodomain.MPP_F16, round(min(a.mma_tflops(HwOperand.BF16) or a.alu_f32_tflops for a in archs), 2)), (ExecCodomain.SIMD_GEMV, round(min(a.alu_f32_tflops for a in archs), 2))] + ([(ExecCodomain.MPP_I8, round(mi8, 2))] if mi8 > 0.0 else [])
+        mfp4 = min(a.mma_tflops(HwOperand.FP4) for a in archs)
+        pks: list[tuple[HwOperand, float]] = [
+            (HwOperand.BF16, round(min(a.mma_tflops(HwOperand.BF16) or a.alu_f32_tflops for a in archs), 2)),
+            (HwOperand.F32, round(min(a.alu_f32_tflops for a in archs), 2)),
+        ]
+        if mi8 > 0.0:
+            pks.append((HwOperand.I8, round(mi8, 2)))
+        if mfp4 > 0.0:
+            pks.append((HwOperand.FP4, round(mfp4, 2)))
         return cls(axes, cluster.topology, int(min(a.total_dram_bytes for a in archs) * vram_utilization), min(a.total_dram_bw_gbs for a in archs), tuple(pks), archs[0], st, archs, tuple(tuple(g) for g in tight))
 
     @classmethod
@@ -161,7 +184,7 @@ class DeviceMesh:
         hw = hardware_profile
         sh = tuple(shares[r] for r in topology.nodes) if isinstance(shares, Mapping) else (None if shares is None else tuple(shares))
         peak = float(hw.mma_tflops(HwOperand.BF16) or hw.alu_f32_tflops)
-        return cls((MeshAxis("node", len(topology.nodes), "tb5_rdma", topology.bottleneck_rate_gbs(), 4.5),), topology, vram_bytes_per_rank, hw.total_dram_bw_gbs, ((ExecCodomain.MPP_F16, peak),), hw, sh)
+        return cls((MeshAxis("node", len(topology.nodes), "tb5_rdma", topology.bottleneck_rate_gbs(), 4.5),), topology, vram_bytes_per_rank, hw.total_dram_bw_gbs, ((HwOperand.BF16, peak),), hw, sh)
 
     @classmethod
     def m5_ultra_cluster(cls, nodes: int = 2, *, topology: TopologyGraph | None = None, vram_bytes_per_rank: int = 256 * 1024**3, shares: Mapping[Any, float] | Sequence[float] | None = None, hardware_profile: NodeArch = M5_ULTRA_NODE, link_gbs: float = 29.5) -> DeviceMesh:
@@ -174,7 +197,13 @@ class DeviceMesh:
     def rtx5090_cluster(cls, nodes: int = 2, gpus_per_node: int = 2, *, gpu_memory_utilization: float = 0.88, total_vram_gib: float = 31.40, pcie_gbs: float = 50.0, pcie_latency_us: float = 3.5, fabric_gbs: float = 3.04, fabric_latency_us: float = 12.0) -> DeviceMesh:
         topo = TopologyGraph.rtx5090_cluster(nodes=nodes, gpus_per_node=gpus_per_node, pcie_gbs=pcie_gbs, pcie_latency_us=pcie_latency_us, fabric_gbs=fabric_gbs, fabric_latency_us=fabric_latency_us)
         axes = ([MeshAxis("node", nodes, "inter_node_fabric", fabric_gbs, fabric_latency_us)] if nodes > 1 else []) + ([MeshAxis("gpu", gpus_per_node, "intra_node_pcie", pcie_gbs, pcie_latency_us)] if gpus_per_node > 1 else []) or [MeshAxis("gpu", 1, "sm_local", 1790.0, 0.0)]
-        pks = ((ExecCodomain.MPP_F16, round(RTX_5090_NODE.mma_tflops(HwOperand.BF16), 2)), (ExecCodomain.MPP_I8, round(RTX_5090_NODE.mma_tflops(HwOperand.I8), 2)), (ExecCodomain.SIMD_GEMV, round(RTX_5090_NODE.alu_f32_tflops, 2)))
+        pks = (
+            (HwOperand.BF16, round(RTX_5090_NODE.mma_tflops(HwOperand.BF16), 2)),
+            (HwOperand.I8, round(RTX_5090_NODE.mma_tflops(HwOperand.I8), 2)),
+            (HwOperand.FP8, round(RTX_5090_NODE.mma_tflops(HwOperand.FP8), 2)),
+            (HwOperand.FP4, round(RTX_5090_NODE.mma_tflops(HwOperand.FP4), 2)),
+            (HwOperand.F32, round(RTX_5090_NODE.alu_f32_tflops, 2)),
+        )
         return cls(tuple(axes), topo, int(total_vram_gib * (1024**3) * gpu_memory_utilization), RTX_5090_NODE.total_dram_bw_gbs, pks, node_archs=tuple(RTX_5090_NODE for _ in range(nodes * gpus_per_node)))
 
 
@@ -216,15 +245,14 @@ class DistributedTensorType:
     shape: tuple[int | str, ...]
     placement: PlacementSpec = field(default_factory=PlacementSpec.replicated)
     reduction: ReductionState = field(default_factory=ReductionState.concrete)
-    storage_codec: str = DEFAULT_STORAGE_CODEC_ID
+    storage_codec: str | CodecExpr = DEFAULT_STORAGE_CODEC_ID
     ortho_basis: OrthoBasis | None = None
     mem_scope: MemScope = MemScope.LOCAL_HBM
     kv_view: KVViewSpec | None = None
 
     def __post_init__(self) -> None:
         if self.ortho_basis is None:
-            cdef = CODEC_DEFINITIONS.get(self.storage_codec)
-            object.__setattr__(self, "ortho_basis", cdef.basis if cdef else RAD_FWHT64_BASIS)
+            object.__setattr__(self, "ortho_basis", _codec_expr_basis(_resolve_codec_expr(self.storage_codec)))
 
     def validate(self, mesh: DeviceMesh) -> None:
         seen: set[str] = set()
@@ -233,7 +261,8 @@ class DistributedTensorType:
             if a in seen:
                 raise PlacementTypeError(f"Mesh axis {a!r} duplicated across placement/reduction")
             seen.add(a)
-        if bool(self.reduction.pending_axes) != (self.reduction.alg_class != alg.ALG_NONE) or self.storage_codec not in CODEC_DEFINITIONS or CODEC_DEFINITIONS[self.storage_codec].basis != self.ortho_basis:
+        expr = _resolve_codec_expr(self.storage_codec)
+        if bool(self.reduction.pending_axes) != (self.reduction.alg_class != alg.ALG_NONE) or _codec_expr_basis(expr) != self.ortho_basis:
             raise PlacementTypeError(f"Invalid DistributedTensorType({self.storage_codec!r}, {self.reduction})")
         if self.kv_view is not None:
             self.kv_view.validate()
@@ -266,9 +295,9 @@ class ReshardMorphism:
     root_rank: int | None = None
 
     def wire_ratio(self) -> float:
-        if (cdef := CODEC_DEFINITIONS.get(self.wire_codec)) is None:
-            raise PlacementTypeError(f"Unknown wire_codec {self.wire_codec!r}")
-        return cdef.avg_bpe_payload / 16.0
+        if not self.wire_codec:
+            raise PlacementTypeError("Empty wire_codec")
+        return effective_bpe(_resolve_codec_expr(self.wire_codec)) / 16.0
 
     def aux_bytes_per_row(self, row_elems: int) -> int:
         if self.red_op in (alg.RED_WELFORD_F32, alg.RED_GUMBEL_MAX_F32):
@@ -296,13 +325,15 @@ class ReshardMorphism:
         if self.kind in (CollectiveKind.CODEC_TRANSCODE, CollectiveKind.BASIS_TRANSFORM):
             return 1.0 + logical_bytes / (nbw * 0.78 * 1e3)
         if mesh.topology and mesh.topology.links and self.kind in (CollectiveKind.ALL_REDUCE, CollectiveKind.REDUCE_SCATTER, CollectiveKind.ALL_GATHER, CollectiveKind.HIER_SOFTMAX_REDUCE, CollectiveKind.AFFINE_SCAN, CollectiveKind.BROADCAST) and mesh.interconnect_fabric.links:
-            from .tile_monoid_ir import WIRE_CODEC_BF16, WIRE_CODEC_HAD6_PK, WIRE_CODEC_HAD8, Placement as TilePlacement, pass_decompose_hierarchical_collective, pass_schedule_fabric_tile_transfers
+            from .fabric_flow_ir import WireCodecSpec
+            from .tile_monoid_ir import Placement as TilePlacement, pass_decompose_hierarchical_collective, pass_schedule_fabric_tile_transfers
 
             fab, eb = mesh.interconnect_fabric, max(1e-6, float(elem_bytes))
             re, nr = (int(tensor_shape[-1]), max(1, math.prod(max(1, int(d)) for d in tensor_shape[:-1])) if len(tensor_shape) > 1 else 1) if tensor_shape else (min(max(1, int(round(logical_bytes / eb))), max(1, int((dma_caps or DmaDriverCaps.default_mesh0()).page_bytes // eb))), max(1, math.ceil(max(1, int(round(logical_bytes / eb))) / max(1, min(max(1, int(round(logical_bytes / eb))), max(1, int((dma_caps or DmaDriverCaps.default_mesh0()).page_bytes // eb)))))))
             mk, ealg = self._tile_monoid_kind_and_alg()
-            wc_ov = {"had_int6_pk": WIRE_CODEC_HAD6_PK, "had_int8": WIRE_CODEC_HAD8, "bf16": WIRE_CODEC_BF16}.get(self.wire_codec)
-            edges = [replace(e, wire_codec=wc_ov) if wc_ov else e for gi, g in enumerate(mesh._rank_groups(self.axes)) if len(g) > 1 for e in pass_decompose_hierarchical_collective(f"reshard_{self.kind.value}_g{gi}", tuple(TilePlacement(int(r), 0) for r in g), num_rows=nr, row_elems=re, monoid_kind=mk, alg_class=ealg, fabric=fab, aux_bytes_per_row=self.aux_bytes_per_row(re), broadcast_result=self.kind != CollectiveKind.REDUCE_SCATTER)]
+            w_expr = _resolve_codec_expr(self.wire_codec)
+            wc_ov = WireCodecSpec.from_codec_expr(w_expr, name=codec_expr_to_wire_codec_name(w_expr))
+            edges = [replace(e, wire_codec=wc_ov) for gi, g in enumerate(mesh._rank_groups(self.axes)) if len(g) > 1 for e in pass_decompose_hierarchical_collective(f"reshard_{self.kind.value}_g{gi}", tuple(TilePlacement(int(r), 0) for r in g), num_rows=nr, row_elems=re, monoid_kind=mk, alg_class=ealg, fabric=fab, aux_bytes_per_row=self.aux_bytes_per_row(re), broadcast_result=self.kind != CollectiveKind.REDUCE_SCATTER)]
             if edges and (worst := float(pass_schedule_fabric_tile_transfers(edges, fab).est_makespan_us)) > 0.0:
                 return worst + (0.0 if self.wire_codec == "bf16" else (1.5 + logical_bytes / (nbw * 0.78 * 1e3)))
         rho, tot, gsz, inner = self.wire_ratio(), 0.0, mesh.group_size(self.axes), 1

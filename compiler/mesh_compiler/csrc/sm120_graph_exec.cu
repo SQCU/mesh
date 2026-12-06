@@ -904,6 +904,12 @@ int sm120_graph_dispatch_ops(Sm120GraphPlan* p, cudaStream_t st) {
     auto sp = [&](int32_t s) -> void* { return get_slot_ptr(p, s); };
     uint32_t active_aux_mask = 0u;
     uint32_t forked_aux_mask = 0u;
+    int32_t lane_out_slot[kGraphMaxAuxStreams];
+    int32_t lane_aux_out_slot[kGraphMaxAuxStreams];
+    for (int k = 0; k < kGraphMaxAuxStreams; ++k) {
+        lane_out_slot[k] = -1;
+        lane_aux_out_slot[k] = -1;
+    }
     auto join_aux_streams = [&](uint32_t mask) -> int {
         uint32_t to_join = active_aux_mask & mask;
         if (to_join == 0u) return 0;
@@ -913,6 +919,8 @@ int sm120_graph_dispatch_ops(Sm120GraphPlan* p, cudaStream_t st) {
             if (e1 != cudaSuccess) return static_cast<int>(e1);
             cudaError_t e2 = cudaStreamWaitEvent(st, p->join_evs[k], 0);
             if (e2 != cudaSuccess) return static_cast<int>(e2);
+            lane_out_slot[k] = -1;
+            lane_aux_out_slot[k] = -1;
         }
         active_aux_mask &= ~to_join;
         forked_aux_mask &= ~to_join;
@@ -964,11 +972,26 @@ int sm120_graph_dispatch_ops(Sm120GraphPlan* p, cudaStream_t st) {
              op.op_kind == SM120_GRAPH_OP_NIC_PUBLISH ||
              op.op_kind == SM120_GRAPH_OP_NIC_AWAIT_FOLD);
         const int32_t tile_lane = is_tile_op ? sm120_unpack_tile_stream_lane(op.flags) : 0;
-        // Main-stream compute ops after an active aux wave implicitly see completed aux joins
-        // ONLY when bit 27 (explicit join) is set on a tile op or when a non-tile op has bit 30 set.
-        if (!is_tile_op && active_aux_mask != 0u && ((op.flags & (1 << SM120_GRAPH_NON_TILE_JOIN_BIT)) != 0)) {
-            rc = join_aux_streams(0x7Fu);
-            if (rc != 0) return rc;
+        // Selectively join ONLY aux lanes whose output slot is referenced by op.in_slots.
+        if (!is_tile_op && active_aux_mask != 0u) {
+            uint32_t dep_mask = 0u;
+            for (int k = 0; k < kGraphMaxAuxStreams; ++k) {
+                if ((active_aux_mask & (1u << k)) == 0u) continue;
+                const int32_t s0 = lane_out_slot[k];
+                const int32_t s1 = lane_aux_out_slot[k];
+                if (s0 < 0 && s1 < 0) continue;
+                for (int j = 0; j < 8; ++j) {
+                    const int32_t in_s = op.in_slots[j];
+                    if (in_s >= 0 && (in_s == s0 || in_s == s1)) {
+                        dep_mask |= (1u << k);
+                        break;
+                    }
+                }
+            }
+            if (dep_mask != 0u) {
+                rc = join_aux_streams(dep_mask);
+                if (rc != 0) return rc;
+            }
         }
         switch (op.op_kind) {
             case SM120_GRAPH_OP_LINEAR:
@@ -1277,8 +1300,13 @@ int sm120_graph_dispatch_ops(Sm120GraphPlan* p, cudaStream_t st) {
                 d.vc_id = uf.vc_id;
                 d.flags = uf.tile_flags;
                 rc = p->fa4_tbl.tile_publish(&d, op_st_vp);
-                if (rc == 0 && tile_lane > 0 && uf.explicit_join) {
-                    rc = join_aux_streams(1u << (tile_lane - 1));
+                if (rc == 0 && tile_lane > 0) {
+                    if (uf.explicit_join) {
+                        rc = join_aux_streams(1u << (tile_lane - 1));
+                    } else {
+                        lane_out_slot[tile_lane - 1] = op.out_slots[0];
+                        lane_aux_out_slot[tile_lane - 1] = op.out_slots[1];
+                    }
                 }
                 break;
             }
@@ -1306,8 +1334,13 @@ int sm120_graph_dispatch_ops(Sm120GraphPlan* p, cudaStream_t st) {
                 d.vc_id = uf.vc_id;
                 d.flags = uf.tile_flags;
                 rc = p->fa4_tbl.tile_await_fold(&d, op_st_vp);
-                if (rc == 0 && tile_lane > 0 && uf.explicit_join) {
-                    rc = join_aux_streams(1u << (tile_lane - 1));
+                if (rc == 0 && tile_lane > 0) {
+                    if (uf.explicit_join) {
+                        rc = join_aux_streams(1u << (tile_lane - 1));
+                    } else {
+                        lane_out_slot[tile_lane - 1] = op.out_slots[0];
+                        lane_aux_out_slot[tile_lane - 1] = op.out_slots[1];
+                    }
                 }
                 break;
             }
@@ -1339,8 +1372,13 @@ int sm120_graph_dispatch_ops(Sm120GraphPlan* p, cudaStream_t st) {
                 d.vc_id = uf.vc_id;
                 d.flags = uf.tile_flags;
                 rc = fn(&d, op_st_vp);
-                if (rc == 0 && tile_lane > 0 && uf.explicit_join) {
-                    rc = join_aux_streams(1u << (tile_lane - 1));
+                if (rc == 0 && tile_lane > 0) {
+                    if (uf.explicit_join) {
+                        rc = join_aux_streams(1u << (tile_lane - 1));
+                    } else {
+                        lane_out_slot[tile_lane - 1] = op.out_slots[0];
+                        lane_aux_out_slot[tile_lane - 1] = op.out_slots[1];
+                    }
                 }
                 break;
             }

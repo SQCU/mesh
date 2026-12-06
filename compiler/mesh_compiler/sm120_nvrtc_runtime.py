@@ -588,14 +588,14 @@ class NvrtcBinding:
         finally:
             self.lib.nvrtcDestroyProgram(ctypes.byref(prog))
 
-    def compile_to_ptx(self, cuda_source: str, *, arch: str = "sm_120", extra_options: Sequence[str] = (), program_name: str = "sm120_jit_kernel.cu") -> bytes:
+    def compile_to_ptx(self, cuda_source: str, *, arch: str = "sm_120a", extra_options: Sequence[str] = (), program_name: str = "sm120_jit_kernel.cu") -> bytes:
         return self._compile(cuda_source, arch.replace("sm_", "compute_") if arch.startswith("sm_") else arch, extra_options, program_name, False)
 
     def compile_to_cubin(self, cuda_source: str, *, arch: str = "sm_120a", extra_options: Sequence[str] = (), program_name: str = "sm120_jit_kernel.cu") -> bytes:
         return self._compile(cuda_source, arch, extra_options, program_name, True)
 
 
-def compile_ptx_with_nvcc(cuda_source: str, *, arch: str = "sm_120", nvcc: str = "nvcc", work_dir: Path | None = None, prefix: str = "sm120_jit_") -> bytes:
+def compile_ptx_with_nvcc(cuda_source: str, *, arch: str = "sm_120a", nvcc: str = "nvcc", work_dir: Path | None = None, prefix: str = "sm120_jit_") -> bytes:
     nvcc_bin = shutil.which(nvcc) or ("/usr/local/cuda/bin/nvcc" if Path("/usr/local/cuda/bin/nvcc").is_file() else None)
     if nvcc_bin is None:
         raise RuntimeError(f"nvcc fallback requested but {nvcc!r} not found")
@@ -689,7 +689,7 @@ class Sm120NvrtcCacheBase(Generic[TSource, TCompiled]):
     _pass_smem_on_load: bool = True
     _compiled_cls: type[TCompiled]
 
-    def __init__(self, *, arch: str = "sm_120", cache_dir: str | Path | None = None, prefer_nvrtc: bool = True) -> None:
+    def __init__(self, *, arch: str = "sm_120a", cache_dir: str | Path | None = None, prefer_nvrtc: bool = True) -> None:
         self.arch = arch
         env_dir = os.environ.get(self._env_cache_dir_var)
         self.cache_dir: Path | None = Path(cache_dir) if cache_dir is not None else (Path(env_dir) if env_dir else None)

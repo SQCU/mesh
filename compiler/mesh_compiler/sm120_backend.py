@@ -33,19 +33,23 @@ import torch
 from .abi_schema import (
     SM120_CU_FUNC_FLAG_BIND_SLOTS,
     SM120_CU_FUNC_MAX_PARAMS,
-    SM120_GRAPH_OP_CU_FUNCTION,
-    SM120_GRAPH_OP_STREAM_JOIN,
-    SM120_GRAPH_OP_TILE_AWAIT_FOLD,
-    SM120_GRAPH_OP_TILE_PUBLISH,
-    SM120_TILE_IDX_CONTIG,
+    SM120_GRAPH_MAX_AUX_STREAMS,
     Sm120CuFuncLaunchDesc,
     Sm120Fa4FnTable,
+    Sm120GraphOpKind,
     Sm120OpDesc,
+    TileIndexMode,
     pack_sm120_tile_fold_op_flags,
     pack_sm120_tile_publish_op_flags,
     resolve_tile_monoid_op,
     resolve_tile_wire_codec,
 )
+
+SM120_GRAPH_OP_CU_FUNCTION = int(Sm120GraphOpKind.CU_FUNCTION)
+SM120_GRAPH_OP_STREAM_JOIN = int(Sm120GraphOpKind.STREAM_JOIN)
+SM120_GRAPH_OP_TILE_AWAIT_FOLD = int(Sm120GraphOpKind.TILE_AWAIT_FOLD)
+SM120_GRAPH_OP_TILE_PUBLISH = int(Sm120GraphOpKind.TILE_PUBLISH)
+SM120_TILE_IDX_CONTIG = int(TileIndexMode.CONTIG)
 from .hardware_model import NodeArch, get_node_arch
 from .sm120_ep_ipc import load_sm120_ep_ipc_lib
 from .sm120_nvrtc_runtime import (
@@ -66,6 +70,9 @@ assert ctypes.sizeof(Sm120OpDesc) == 136, f"Sm120OpDesc ABI mismatch: {ctypes.si
 assert ctypes.sizeof(Sm120CuFuncLaunchDesc) == 48, f"Sm120CuFuncLaunchDesc ABI mismatch: {ctypes.sizeof(Sm120CuFuncLaunchDesc)}"
 
 _ARENA_ALIGN_BYTES = 256
+_CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED = 704
+_CUDA_IPC_MEM_LAZY_ENABLE_PEER_ACCESS = 1
+_CUDA_IPC_HANDLE_BYTES = 64
 _CSRC_DIR = Path(__file__).resolve().parent / "csrc"
 _OPS_CU_PATH = _CSRC_DIR / "sm120_contract_ops.cu"
 _GRAPH_EXEC_CU_PATH = _CSRC_DIR / "sm120_graph_exec.cu"
@@ -237,7 +244,7 @@ class _Sm120CuFuncEntry:
     """Persistent host owner for one SM120_GRAPH_OP_CU_FUNCTION node."""
 
     kernel_name: str
-    launch_desc: Sm120CuFuncLaunchDesc
+    launch_desc: Any
     arg_storage: tuple[Any, ...]
     param_ptrs: Any
     grid: tuple[int, int, int]
@@ -254,18 +261,22 @@ class _Sm120CuFuncEntry:
 def _make_op_desc(
     op_kind: int, *, flags: int = 0, in_slots: Sequence[int] = (), out_slots: Sequence[int] = (),
     u: Sequence[int] = (), f: Sequence[float] = (),
-) -> Sm120OpDesc:
+) -> Any:
     desc = Sm120OpDesc()
     desc.op_kind, desc.flags = int(op_kind), int(flags)
     desc.num_in, desc.num_out = len(in_slots), len(out_slots)
+    for k in range(8):
+        desc.in_slots[k] = -1
+    for k in range(4):
+        desc.out_slots[k] = -1
     for k, s in enumerate(in_slots[:8]):
         desc.in_slots[k] = int(s)
     for k, s in enumerate(out_slots[:4]):
         desc.out_slots[k] = int(s)
-    for k, v in enumerate(u[:8]):
-        desc.u[k] = int(v)
-    for k, v in enumerate(f[:4]):
-        desc.f[k] = float(v)
+    for k, u_val in enumerate(u[:8]):
+        desc.u[k] = int(u_val)
+    for k, f_val in enumerate(f[:4]):
+        desc.f[k] = float(f_val)
     return desc
 
 
@@ -304,13 +315,16 @@ def _infer_grid_for_kernel(src: Any, sop: Any, solved: Any) -> tuple[int, int, i
     if "splitk_s2" in kind or ("reduce" in kind and "splitk" in kind):
         bx = max(1, int(getattr(src, "default_block", (256, 1, 1))[0]))
         return ((b * m * n + bx - 1) // bx, 1, 1)
-    if kind.startswith("tc_gemm"):
+    if kind.startswith("tc_") and "gemm" in kind:
         bm = max(1, int(tcfg.get("bm", getattr(plan, "bm", 64))))
         bn = max(1, int(tcfg.get("bn", getattr(plan, "bn", 64))))
         sk = max(1, int(tcfg.get("split_k", getattr(plan, "split_factor", 1))))
         return ((n + bn - 1) // bn, (m + bm - 1) // bm, b * sk)
     if kind == "contract":
-        return ((n + 3) // 4, m, b)
+        m_tile = max(1, int(tcfg.get("m_tile", min(m, 16))))
+        return ((n + 3) // 4, (m + m_tile - 1) // m_tile, b)
+    if kind == "recurrent_carry":
+        return ((n + 63) // 64, b * m, 1)
     if kind.startswith("tc_fa"):
         bq = max(1, int(tcfg.get("bm", getattr(plan, "bm", 64))))
         skv = max(1, int(tcfg.get("split_k", getattr(plan, "split_factor", 1))))
@@ -336,7 +350,9 @@ def _infer_kernel_args(src: Any, sop: Any, solved: Any) -> list[Any]:
     plan = getattr(sop, "plan", None)
     tcfg = dict(getattr(src, "tile_config", ()) or ())
     ep_p = dict(getattr(getattr(tp, "epilogue", None), "params", ()) or ())
+    meta = dict(getattr(tp, "metadata", ()) or ())
     attrs = dict(getattr(sop, "attrs", ()) or ())
+    kind = str(getattr(src, "kernel_kind", getattr(src, "program_kind", ""))).lower()
     b = max(1, int(getattr(tp, "batch", 1)))
     m = max(1, int(getattr(tp, "m", 1)))
     n = max(1, int(getattr(tp, "n", 1)))
@@ -346,15 +362,29 @@ def _infer_kernel_args(src: Any, sop: Any, solved: Any) -> list[Any]:
     nel = max(1, int(getattr(out_e, "num_elems", b * m * n)))
     pnames_lower = {p.lower() for p in pnames}
     is_flat_numel = ("m" not in pnames_lower) and ("rows" not in pnames_lower)
+    raw_rc_flags = attrs.get("flags")
+    if raw_rc_flags is None:
+        raw_rc_flags = meta.get("flags", (1 if meta.get("decay_aware", True) else 0) | (4 if meta.get("one_minus_decay", False) else 0))
+    rc_flags = int(raw_rc_flags or 0)
+    def _fscalar(key: str, default: float) -> float:
+        v = ep_p.get(key)
+        if v is None:
+            v = attrs.get(key)
+        return float(default if v is None else v)
+
     scalars: dict[str, Any] = {
-        "b": b, "batch": b, "m": m, "rows": m, "n": nel if is_flat_numel else n, "cols": n, "h": n, "k": k,
-        "split_k": sk, "splits": sk, "numel": nel, "total": nel,
-        "eps": float(ep_p.get("eps", attrs.get("eps", 1e-6))),
-        "alpha": float(ep_p.get("alpha", attrs.get("alpha", 1.0))),
-        "beta": float(ep_p.get("beta", attrs.get("beta", 0.0))),
-        "softcap": float(ep_p.get("softcap", attrs.get("softcap", 0.0))),
+        "b": b, "batch": b, "m": (b * m) if kind == "recurrent_carry" else m, "rows": m,
+        "n": nel if is_flat_numel else n, "cols": n, "h": n, "d": n, "k": k,
+        "split_k": sk, "splits": sk, "numel": nel, "total": nel, "flags": rc_flags,
+        "eps": _fscalar("eps", 1e-6),
+        "alpha": _fscalar("alpha", 1.0),
+        "beta": _fscalar("beta", 0.0),
+        "softcap": _fscalar("softcap", 0.0),
         "scale_a": 1.0, "scale_b": 1.0,
     }
+    if tp is not None and len(getattr(tp, "inputs", ())) >= 2 and getattr(tp.inputs[1], "domain", None) is not None:
+        for s_idx, spec in enumerate(getattr(tp.inputs[1].domain, "strata", ()) or ()):
+            scalars[f"k_s{s_idx}"] = int(getattr(spec, "col_extent", 0))
     args: list[Any] = []
     for idx, ct in enumerate(pctypes):
         if ct == "ptr":
@@ -387,6 +417,9 @@ class CompiledSM120MeshGraph:
         wire_codec: str = "had6_pk",
         page_table_plan: Any = None,
         shared_page_table_buf: torch.Tensor | None = None,
+        peer_ipc_handles: Sequence[Any] | Mapping[int, Any] | None = None,
+        peer_device_ids: Sequence[int] | None = None,
+        peer_ptrs: Sequence[int] | Mapping[str, int] | None = None,
         node: NodeArch | None = None,
         **_unused: Any,
     ) -> None:
@@ -397,6 +430,9 @@ class CompiledSM120MeshGraph:
         self.wire_codec_name = str(wire_codec)
         self.param_tensors: dict[str, torch.Tensor] = dict(param_tensors or {})
         self.shared_page_table_buf = shared_page_table_buf
+        self.peer_ipc_handles = peer_ipc_handles
+        self.peer_device_ids: tuple[int, ...] = tuple(int(d) for d in peer_device_ids) if peer_device_ids is not None else ()
+        self.peer_ptrs = peer_ptrs
         self.node_arch: NodeArch = node or get_node_arch("sm120_rtx5090")
 
         self._lib: ctypes.CDLL | None = None
@@ -414,12 +450,15 @@ class CompiledSM120MeshGraph:
         self._cu_func_entries: list[_Sm120CuFuncEntry] = []
         self._cu_memcpy_dtod_async: Any = None
         self._sync_events: list[SM120SyncEventBinding] = []
+        self._opened_ipc_ptrs: list[int] = []
+        self._peer_dev_ptrs: list[int] = []
+        self._peer_access_enabled: set[tuple[int, int]] = set()
 
         self.solved_tile_graph: Any = None
         self.lowered_graph: LoweredSolvedGraph | None = None
         self.collective_bindings: tuple[SM120CollectiveBinding, ...] = ()
         self.indirect_bindings: dict[str, IndirectGridSpec] = {}
-        self.op_descs: tuple[Sm120OpDesc, ...] = ()
+        self.op_descs: tuple[Any, ...] = ()
         self.slot_names: tuple[str, ...] = ()
         self.slot_bytes: tuple[int, ...] = ()
         self.slot_alias_base: tuple[int, ...] = ()
@@ -451,12 +490,16 @@ class CompiledSM120MeshGraph:
         world_size: int = 1,
         rank: int = 0,
         wire_codec: str = "had6_pk",
+        peer_ipc_handles: Sequence[Any] | Mapping[int, Any] | None = None,
+        peer_device_ids: Sequence[int] | None = None,
+        peer_ptrs: Sequence[int] | Mapping[str, int] | None = None,
     ) -> CompiledSM120MeshGraph:
         """Build a branchless SM120 CUDA Graph executor directly from a ``SolvedTileGraph``."""
         return cls(
             solved, node=node, param_tensors=param_tensors, use_cuda_graph=use_cuda_graph,
             page_table_plan=page_table_plan, shared_page_table_buf=shared_page_table_buf,
             world_size=world_size, rank=rank, wire_codec=wire_codec,
+            peer_ipc_handles=peer_ipc_handles, peer_device_ids=peer_device_ids, peer_ptrs=peer_ptrs,
         )
 
     def _resolve_to_solved_tile_graph(
@@ -472,12 +515,9 @@ class CompiledSM120MeshGraph:
         if isinstance(graph_or_program, MeshIRGraph):
             ir_graph = graph_or_program
         else:
-            ir_graph = lift_fx_to_mesh_ir(
-                graph_or_program, sample_inputs=sample_inputs,
-                input_names=input_names, output_names=output_names,
-            )
-        tile_graph = lift_mesh_ir_to_tile_graph(ir_graph)
-        return solve_tile_graph(tile_graph, self.node_arch)
+            ir_graph, _fx_map = lift_fx_to_mesh_ir(graph_or_program)
+        _ = sample_inputs
+        return solve_tile_graph(ir_graph, self.node_arch, input_names=input_names, output_names=output_names)
 
     def _compile_solved_tile_graph(self, solved: Any, *, page_table_plan: Any = None) -> None:
         self.solved_tile_graph = solved
@@ -553,15 +593,24 @@ class CompiledSM120MeshGraph:
                 _ensure_slot(ename, alias_base=ab, alias_off=ao)
 
         # 3. Emit branchless OpDescs from LoweredSolvedGraph artifacts + TransferEdges + SyncEdges
-        descs: list[Sm120OpDesc] = []
+        descs: list[Any] = []
         coll_bindings: list[SM120CollectiveBinding] = []
         art_by_id = dict(lowered.artifacts)
         sync_before: dict[str, list[Any]] = {}
         for se in getattr(solved, "sync_edges", ()) or ():
             sync_before.setdefault(str(getattr(se, "consumer_op", "")), []).append(se)
+        active_async_lanes: dict[int, int] = {}
+
+        def _emit_selective_join(lane_mask: int) -> None:
+            if lane_mask == 0:
+                return
+            descs.append(_make_op_desc(SM120_GRAPH_OP_STREAM_JOIN, u=[lane_mask]))
+            for s_key in [s for s, ln in active_async_lanes.items() if lane_mask & (1 << (ln - 1))]:
+                del active_async_lanes[s_key]
 
         for op_idx, sop in enumerate(solved.ops):
-            # SyncEdge stream join / CUDA event wait
+            # SyncEdge stream join: ONLY emit when an active async aux lane is referenced
+            sync_join_mask = 0
             for se in sync_before.get(str(sop.op_id), ()):
                 bind = SM120SyncEventBinding(
                     edge_id=str(getattr(se, "edge_id", f"sync_{op_idx}")),
@@ -571,7 +620,10 @@ class CompiledSM120MeshGraph:
                     stream_dst=int(getattr(se, "dst_stream", 0)),
                 )
                 self._sync_events.append(bind)
-                descs.append(_make_op_desc(SM120_GRAPH_OP_STREAM_JOIN, u=[bind.stream_src, bind.stream_dst]))
+                if 1 <= bind.stream_src <= SM120_GRAPH_MAX_AUX_STREAMS:
+                    bit = 1 << (bind.stream_src - 1)
+                    if any((1 << (ln - 1)) == bit for ln in active_async_lanes.values()):
+                        sync_join_mask |= bit
 
             # IndirectGridSpec metadata capture
             ind = extract_indirect_grid_spec(getattr(sop, "attrs", None), getattr(sop, "tile_program", None))
@@ -579,19 +631,38 @@ class CompiledSM120MeshGraph:
                 self.indirect_bindings[str(sop.op_id)] = ind
                 _ensure_slot(ind.indirect_edge)
 
-            # TransferEdge -> CUDA-IPC tile publish / await-fold
+            # TransferEdge -> asynchronous aux_streams[] CUDA-IPC tile publish / await-fold
             tx = getattr(sop, "transfer_edge", None) or (getattr(sop.tile_program, "transfer", None) if sop.tile_program is not None else None)
             if tx is not None:
                 in_s = _ensure_slot(sop.in_edges[0]) if sop.in_edges else 0
                 out_s = _ensure_slot(sop.out_edges[0]) if sop.out_edges else in_s
+                if in_s in active_async_lanes:
+                    sync_join_mask |= 1 << (active_async_lanes[in_s] - 1)
+                _emit_selective_join(sync_join_mask)
                 wc = str(getattr(tx, "wire_codec", self.wire_codec_name))
                 mon = str(getattr(tx, "monoid_op", "c0_add"))
                 cid, mid = int(resolve_tile_wire_codec(wc)), int(resolve_tile_monoid_op(mon))
-                vc = int(getattr(tx, "vc_id", 0))
+                vc = int(getattr(tx, "vc_id", op_idx))
+                tile_lane = (vc % SM120_GRAPH_MAX_AUX_STREAMS) + 1
                 rows = max(1, int(getattr(tx, "rows", 1)))
                 cols = max(1, int(getattr(tx, "cols", 1)))
-                descs.append(_make_op_desc(SM120_GRAPH_OP_TILE_PUBLISH, flags=pack_sm120_tile_publish_op_flags(wire_codec=wc, index_mode=SM120_TILE_IDX_CONTIG), in_slots=[in_s], out_slots=[out_s], u=[rows, cols, vc, cid]))
-                descs.append(_make_op_desc(SM120_GRAPH_OP_TILE_AWAIT_FOLD, flags=pack_sm120_tile_fold_op_flags(wire_codec=wc, index_mode=SM120_TILE_IDX_CONTIG, monoid_op=mid), in_slots=[in_s], out_slots=[out_s], u=[rows, cols, vc, mid]))
+                pub_flags = pack_sm120_tile_publish_op_flags(
+                    wire_codec=cid, index_mode=SM120_TILE_IDX_CONTIG,
+                    vc_id=vc & 0xFF, stream_lane=tile_lane, explicit_join=False,
+                )
+                fold_flags = pack_sm120_tile_fold_op_flags(
+                    wire_codec=cid, index_mode=SM120_TILE_IDX_CONTIG, monoid_op=mid,
+                    vc_id=vc & 0xFF, stream_lane=tile_lane, explicit_join=False,
+                )
+                descs.append(_make_op_desc(
+                    SM120_GRAPH_OP_TILE_PUBLISH, flags=pub_flags,
+                    in_slots=[in_s], out_slots=[out_s], u=[rows, cols, rows, 0, vc, cid, tile_lane],
+                ))
+                descs.append(_make_op_desc(
+                    SM120_GRAPH_OP_TILE_AWAIT_FOLD, flags=fold_flags,
+                    in_slots=[in_s], out_slots=[out_s], u=[rows, cols, vc, mid, tile_lane],
+                ))
+                active_async_lanes[out_s] = tile_lane
                 coll_bindings.append(SM120CollectiveBinding(
                     op_index=len(descs) - 2, kind=str(getattr(tx, "kind", "allreduce")),
                     alg_class=int(getattr(tx, "alg_class", 0)), red_op=int(getattr(tx, "red_op", 0)),
@@ -601,14 +672,21 @@ class CompiledSM120MeshGraph:
                 ))
                 continue
 
+            # Selective join ONLY on active async collective lanes producing an input read by this op
+            in_slots = [_ensure_slot(e) for e in sop.in_edges]
+            out_slots = [_ensure_slot(e) for e in sop.out_edges]
+            for s in in_slots:
+                if s in active_async_lanes:
+                    sync_join_mask |= 1 << (active_async_lanes[s] - 1)
+            _emit_selective_join(sync_join_mask)
+
             # Lowered kernel handle(s) from solver_dispatch -> SM120_GRAPH_OP_CU_FUNCTION
             art = art_by_id.get(sop.op_id)
             if art is None or not getattr(art, "cuda_sources", ()):
                 raise UnsupportedMeshIROpError(f"SolvedTileOp {sop.op_id!r} ({sop.op_kind!r}) produced no lowered SM120 kernel")
-            in_slots = [_ensure_slot(e) for e in sop.in_edges]
-            out_slots = [_ensure_slot(e) for e in sop.out_edges]
             srcs = tuple(art.cuda_sources)
             s1_kind = str(getattr(srcs[1], "kernel_kind", "")).lower() if len(srcs) == 2 else ""
+            stage_bindings: tuple[tuple[Any, list[int], list[int]], ...]
             if len(srcs) == 2 and ("splitk_s2" in s1_kind or "reduce" in s1_kind):
                 tp = getattr(sop, "tile_program", None)
                 tcfg = dict(getattr(srcs[0], "tile_config", ()) or ())
@@ -660,7 +738,7 @@ class CompiledSM120MeshGraph:
         param_ctypes: Sequence[str] | None = None, in_slot_params: Sequence[tuple[int, int]] = (),
         out_slot_params: Sequence[tuple[int, int]] = (), shape_dims: Mapping[str, int] | None = None,
         launch_contract: Any = None, indirect_grid: IndirectGridSpec | None = None,
-    ) -> Sm120OpDesc:
+    ) -> Any:
         cu_func, ksrc, ckern = 0, None, None
         eff_block, eff_smem, eff_ctypes, eff_contract = block, smem_bytes, tuple(param_ctypes) if param_ctypes else None, launch_contract
         if isinstance(kernel, int) and not isinstance(kernel, bool):
@@ -738,14 +816,70 @@ class CompiledSM120MeshGraph:
                     drv.ensure_context(device=dev_idx)
                     mod_h, fn_h = drv.load_module_data(src.cubin, src.name, smem_bytes=entry.smem_bytes, use_ex=False)
                     entry.owned_cubin_module, entry.driver, entry.launch_desc.cu_func = int(mod_h), drv, int(fn_h)
-                elif hasattr(src, "tile_config"):
+                elif hasattr(src, "kernel_kind"):
                     from .sm120_tc_jit import get_default_sm120_tc_jit_cache
-                    ck = get_default_sm120_tc_jit_cache().get_or_compile(src, device=dev_idx)
-                    entry.compiled_kernel, entry.launch_desc.cu_func = ck, int(ck.function_handle)
+                    ck_tc = get_default_sm120_tc_jit_cache().get_or_compile(src, device=dev_idx)
+                    entry.compiled_kernel, entry.launch_desc.cu_func = ck_tc, int(ck_tc.function_handle)
                 else:
                     from .sm120_jit_codegen import get_default_sm120_jit_cache
-                    ck = get_default_sm120_jit_cache().get_or_compile(src, device=dev_idx)
-                    entry.compiled_kernel, entry.launch_desc.cu_func = ck, int(ck.function_handle)
+                    ck_simt = get_default_sm120_jit_cache().get_or_compile(src, device=dev_idx)
+                    entry.compiled_kernel, entry.launch_desc.cu_func = ck_simt, int(ck_simt.function_handle)
+
+    def _prepare_peer_ipc_table(self, device: torch.device) -> tuple[tuple[int, ...], tuple[float, ...]]:
+        """Enable P2P peer access and resolve peer IPC handles for world_size > 1."""
+        if self.world_size <= 1:
+            return self.aux_i64, self.aux_f32
+        dev_idx = 0 if device.index is None else int(device.index)
+        cudart = get_libcudart()
+        peers = self.peer_device_ids or tuple(d for d in range(torch.cuda.device_count()) if d != dev_idx)
+        for pdev in peers:
+            if pdev == dev_idx or (dev_idx, pdev) in self._peer_access_enabled:
+                continue
+            can = ctypes.c_int(0)
+            if cudart.cudaDeviceCanAccessPeer(ctypes.byref(can), int(dev_idx), int(pdev)) == CUDA_SUCCESS and can.value:
+                rc = cudart.cudaDeviceEnablePeerAccess(int(pdev), 0)
+                if rc == _CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED:
+                    cudart.cudaGetLastError()
+                elif rc != CUDA_SUCCESS:
+                    check_cuda_rc(rc, f"cudaDeviceEnablePeerAccess({dev_idx}->{pdev})", lib=cudart)
+                self._peer_access_enabled.add((dev_idx, pdev))
+
+        resolved_ptrs: list[int] = []
+        raw_handles: Sequence[Any] = (
+            tuple(self.peer_ipc_handles.values())
+            if isinstance(self.peer_ipc_handles, Mapping)
+            else tuple(self.peer_ipc_handles or ())
+        )
+        if raw_handles and hasattr(cudart, "cudaIpcOpenMemHandle"):
+            open_fn = cudart.cudaIpcOpenMemHandle
+            open_fn.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_char * _CUDA_IPC_HANDLE_BYTES, ctypes.c_uint]
+            open_fn.restype = ctypes.c_int
+            for h in raw_handles:
+                if isinstance(h, (bytes, bytearray, memoryview)) and len(h) == _CUDA_IPC_HANDLE_BYTES:
+                    dev_p = ctypes.c_void_p(0)
+                    h_buf = (ctypes.c_char * _CUDA_IPC_HANDLE_BYTES).from_buffer_copy(bytes(h))
+                    check_cuda_rc(open_fn(ctypes.byref(dev_p), h_buf, _CUDA_IPC_MEM_LAZY_ENABLE_PEER_ACCESS), "cudaIpcOpenMemHandle", lib=cudart)
+                    ptr_i = int(dev_p.value or 0)
+                    self._opened_ipc_ptrs.append(ptr_i)
+                    resolved_ptrs.append(ptr_i)
+                elif hasattr(h, "data_ptr"):
+                    resolved_ptrs.append(int(h.data_ptr()))
+                elif isinstance(h, int):
+                    resolved_ptrs.append(int(h))
+        elif raw_handles:
+            for h in raw_handles:
+                resolved_ptrs.append(int(h.data_ptr()) if hasattr(h, "data_ptr") else int(h))
+
+        if isinstance(self.peer_ptrs, Mapping):
+            resolved_ptrs.extend(int(v) for v in self.peer_ptrs.values())
+        elif self.peer_ptrs is not None:
+            resolved_ptrs.extend(int(v) for v in self.peer_ptrs)
+
+        self._peer_dev_ptrs = resolved_ptrs
+        if resolved_ptrs or peers:
+            aux_i64 = (*self.aux_i64, self.world_size, self.rank, len(resolved_ptrs), *resolved_ptrs)
+            return aux_i64, self.aux_f32
+        return self.aux_i64, self.aux_f32
 
     def _ensure_native_handle(self, device: torch.device) -> None:
         if self._handle != 0 and self._device == device:
@@ -767,12 +901,17 @@ class CompiledSM120MeshGraph:
         ab_arr = (ctypes.c_int32 * max(1, self.num_slots))(*self.slot_alias_base) if self.num_slots > 0 else None
         ao_arr = (ctypes.c_int64 * max(1, self.num_slots))(*self.slot_alias_offset) if self.num_slots > 0 else None
         with torch.cuda.device(device):
+            eff_aux_i64, eff_aux_f32 = self._prepare_peer_ipc_table(device)
+            aux_i64_arr = (ctypes.c_int64 * len(eff_aux_i64))(*eff_aux_i64) if eff_aux_i64 else None
+            aux_f32_arr = (ctypes.c_float * len(eff_aux_f32))(*eff_aux_f32) if eff_aux_f32 else None
             h = lib.sm120_graph_create(
                 ctypes.byref(ops_arr) if ops_arr else None, n_ops,
                 ctypes.byref(sb_arr) if sb_arr else None, self.num_slots, self.num_io,
                 ctypes.byref(ab_arr) if ab_arr else None, ctypes.byref(ao_arr) if ao_arr else None,
                 int(self.scratch_bytes), 1 if self.use_cuda_graph else 0,
-                ctypes.byref(fa4_tbl) if fa4_tbl else None, None, 0, None, 0,
+                ctypes.byref(fa4_tbl) if fa4_tbl else None,
+                ctypes.byref(aux_i64_arr) if aux_i64_arr else None, len(eff_aux_i64),
+                ctypes.byref(aux_f32_arr) if aux_f32_arr else None, len(eff_aux_f32),
             )
         if not h:
             raise RuntimeError(f"sm120_graph_create failed (ops={n_ops}, slots={self.num_slots})")
@@ -902,7 +1041,18 @@ class CompiledSM120MeshGraph:
                 entry.owned_cubin_module = 0
                 if entry.kernel_source is not None:
                     entry.launch_desc.cu_func = 0
-        for attr in ("_device_params", "_out_bufs", "_step_stage_bufs"):
+        opened_ipc = getattr(self, "_opened_ipc_ptrs", None)
+        if opened_ipc:
+            with contextlib.suppress(RuntimeError, OSError):
+                cudart = get_libcudart()
+                if hasattr(cudart, "cudaIpcCloseMemHandle"):
+                    close_fn = cudart.cudaIpcCloseMemHandle
+                    close_fn.argtypes, close_fn.restype = [ctypes.c_void_p], ctypes.c_int
+                    for ptr_i in opened_ipc:
+                        if ptr_i:
+                            close_fn(ctypes.c_void_p(ptr_i))
+            opened_ipc.clear()
+        for attr in ("_device_params", "_out_bufs", "_step_stage_bufs", "_peer_dev_ptrs"):
             if hasattr(self, attr):
                 getattr(self, attr).clear()
 

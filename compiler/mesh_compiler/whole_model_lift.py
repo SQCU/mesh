@@ -14,32 +14,52 @@ from .abi_schema import EDGE_BUFFER_ALIGN_BYTES
 from .bisim_rewrites import RewriteResult, run_weak_bisim_rewrites
 from .cluster_solver import ClusterPlan, QualityBudgetContract, RuntimeCapabilityMatrix, build_typed_layer_graph, solve_cluster_plans
 from .codec_algebra import (
-    CODEC_DEFINITIONS,
+    ATOM_INT6,
     RAD_FWHT64_BASIS,
+    BlockSplitSum,
+    CodecExpr,
     DataDomain,
     EffectSpec,
     EquivalenceWitness,
-    ExecCodomain,
     KVViewMode,
     KVViewSpec,
     LoweringCertificate,
     MemScope,
     NumericsContract,
-    StorageCodec,
+    OrthoWrap,
     WorkloadContract,
+    codec_expr_to_wire_codec_name,
+    effective_bpe,
+    evaluate_operator_moments,
+    infer_wire_codec_expr,
+    lower_expr_to_descriptor,
+    make_fractional_rope_kv_codec,
+    make_lm_head_block_split_codec,
+    resolve_target_node,
+    synthesize_codec_frontier,
 )
 from .compiled_plan import CompiledOpPlan, EntrypointKind, ScopedWorkspacePlan, WorkspaceSlotSpec
 from .placement_ir import DeviceMesh, OpAlgebraicKind, PlacementSpec, ReductionState, TensorType, TypedIRNode, TypedLayerGraph, type_check_graph
 from .wave_arena_ir import ModelWeightSpec, WorkloadRegime
 
 if TYPE_CHECKING:
-    from .codec_algebra import CodecExpr
     from .codec_optimizer import PackedWeightBundle
     from .graph_lowering_dp import EdgeReprState, SolvedTileGraph
     from .hardware_model import NodeArch
     from .metal_ep_rdma import MetalEpRdmaPlan
     from .numerics_ir import MeshIRGraph
     from .wave_arena_ir import NodePageTablePlan, PersistentStatePort
+
+
+def _resolve_lift_codec(codec: str | CodecExpr, *, head_dim: int = 512, hidden_size: int = 2816) -> CodecExpr:
+    if isinstance(codec, CodecExpr):
+        return codec
+    low = str(codec).strip().lower()
+    if "blocksplit" in low and "rope" in low:
+        return make_fractional_rope_kv_codec(head_dim)
+    if "blocksplit" in low or "lm_head" in low:
+        return make_lm_head_block_split_codec(hidden_size)
+    return infer_wire_codec_expr(codec, -1.0, "fwht64" if ("had" in low or "lut" in low) else "id")
 
 
 @dataclass(frozen=True)
@@ -62,10 +82,15 @@ class LiftedStratum:
     tile_algebra_summary: dict[str, Any] | None = None
 
 
-def resolve_vllm_kv_cache_dtype(global_kv_codec: str, sliding_kv_codec: str) -> str:
-    if global_kv_codec == "keqv_bs46_v1":
-        return {"sw_had6_v1": "keqv_bs46_sw6", "sw_had4_v1": "keqv_bs46_sw4"}.get(sliding_kv_codec, "keqv_bs46")
-    return {"keqv_kalomaze_v1": "keqv_kalomaze", "keqv_had6_v1": "keqv_had6"}.get(global_kv_codec, "auto" if (global_kv_codec == "bf16" and sliding_kv_codec == "bf16") else "fp8_e4m3")
+def resolve_vllm_kv_cache_dtype(global_kv_codec: str | CodecExpr, sliding_kv_codec: str | CodecExpr) -> str:
+    gl = _resolve_lift_codec(global_kv_codec)
+    sw = _resolve_lift_codec(sliding_kv_codec)
+    if isinstance(gl, BlockSplitSum):
+        return f"keqv_block_split_{codec_expr_to_wire_codec_name(sw)}"
+    g_tag, s_tag = codec_expr_to_wire_codec_name(gl), codec_expr_to_wire_codec_name(sw)
+    if g_tag == "bf16" and s_tag == "bf16":
+        return "auto"
+    return "fp8_e4m3" if g_tag == "fp8" else f"keqv_{g_tag}"
 
 
 @dataclass(frozen=True)
@@ -95,7 +120,7 @@ class LiftedModelGraph:
             "vocab_head": {"lm_head_codec": ten.lm_head_codec, "softcap_mode": "fp32_fused_mufu" if cap else "none", "logit_softcap": cap, "vocab_size": spec.vocab_size, "hidden_size": spec.hidden_size, "tp_sharded_vocab": ten.tp_dense > 1, "apply_to_draft": True},
             "mesh": {"world_size": self.cluster_plan.mesh.world_size, "axes": [{"name": a.name, "size": a.size, "domain": a.domain, "bw_gBps": a.bw_gBps, "latency_us": a.latency_us} for a in self.cluster_plan.mesh.axes], "vram_bytes_per_rank": self.cluster_plan.mesh.vram_bytes_per_rank},
             "parallelism": {"tp_dense": ten.tp_dense, "ep_size": ten.ep_size, "ep_backend": ten.ep_backend, "cp_size": ten.cp_size, "dp_size": ten.dp_size, "enable_expert_parallel": ten.ep_size > 1, "tp_axes": list(self.cluster_plan.assignment.tp_axes), "ep_axes": list(self.cluster_plan.assignment.ep_axes), "cp_axes": list(self.cluster_plan.assignment.cp_axes), "dp_axes": list(self.cluster_plan.assignment.dp_axes)},
-            "codecs": {"sliding_kv_codec": ten.sliding_kv_codec, "global_kv_codec": ten.global_kv_codec, "lm_head_codec": ten.lm_head_codec, "lm_head_target_bpe": CODEC_DEFINITIONS[ten.lm_head_codec].avg_bpe_payload, "wire_codec": self.cluster_plan.wire_codec, "vllm_kv_cache_dtype": resolve_vllm_kv_cache_dtype(ten.global_kv_codec, ten.sliding_kv_codec), "vllm_lm_head_block_split_mode": "block_split_lt8" if ten.lm_head_codec == "lm_head_bs_lt8_v1" else "off"},
+            "codecs": {"sliding_kv_codec": ten.sliding_kv_codec, "global_kv_codec": ten.global_kv_codec, "lm_head_codec": ten.lm_head_codec, "lm_head_target_bpe": round(effective_bpe(_resolve_lift_codec(ten.lm_head_codec, hidden_size=spec.hidden_size)), 3), "wire_codec": self.cluster_plan.wire_codec, "vllm_kv_cache_dtype": resolve_vllm_kv_cache_dtype(ten.global_kv_codec, ten.sliding_kv_codec), "vllm_lm_head_block_split_mode": "block_split" if isinstance(_resolve_lift_codec(ten.lm_head_codec, hidden_size=spec.hidden_size), BlockSplitSum) else "off"},
             "quality": {"total_weighted_kl": self.cluster_plan.quality_report.total_weighted_kl, "max_total_kl": self.cluster_plan.quality_report.max_total_kl, "min_snr_margin_db": self.cluster_plan.quality_report.min_snr_margin_db, "passes": self.cluster_plan.quality_report.passes},
             "strata": [{"name": s.name, "layer_count": s.layer_count, "applied_bisim_rules": list(s.rewrite.applied_rules), "workspace_bytes": s.workspace_bytes, "workspace_slots": list(s.workspace_slots), "tile_algebra": s.tile_algebra_summary, "entry_refs": [{"node": r.node_name, "entrypoint": r.entrypoint.value, "op_kind": r.op_kind, "plan_digest": r.plan_digest, "workspace_bytes": r.workspace_bytes} for r in s.entry_refs], "collectives": [{"src": u, "dst": v, "morphisms": [{"kind": m.kind.value, "axes": list(m.axes), "wire_codec": m.wire_codec} for m in ms]} for (u, v), ms in s.rewrite.edge_morphisms.items() if ms]} for s in self.strata],
             "regimes": [{"name": rm.regime_name, "step_ms": round(rm.step_ms, 3), "tok_s_stream": round(rm.tok_s_stream, 1), "tok_s_gpu": round(rm.tok_s_gpu, 1), "collectives_per_step": rm.collectives_per_step, "max_kv_tokens_per_replica": rm.vram.max_kv_tokens_per_replica, "fits": rm.vram.fits} for rm in self.cluster_plan.regime_metrics],
@@ -132,14 +157,18 @@ def _annotate_tile_geom(graph: TypedLayerGraph, alg: Any) -> tuple[TypedLayerGra
 
 
 def _build_keqv_compiled_plan(
-    *, num_heads: int, num_kv_heads: int, head_dim: int, max_batch: int, max_splits: int, codec_id: str, scope_id: str,
+    *, num_heads: int, num_kv_heads: int, head_dim: int, max_batch: int, max_splits: int, kv_codec: str | CodecExpr, scope_id: str,
 ) -> CompiledOpPlan:
-    from .codec_algebra import ATOM_INT4, ATOM_INT6, OrthoWrap
     from .numerics_ir import IRNode, IRValue, MG_BUF_TRANSIENT, MG_DTYPE_BF16, MG_DTYPE_F32, MG_OP_ATTN_SPLIT_MERGE, MG_OP_PAGED_MIXED_ATTENTION, MeshIRGraph
 
-    is_bs46 = codec_id in ("keqv_bs46_v1", "keqv_bs46")
-    sc = StorageCodec.BS46 if is_bs46 else StorageCodec.HAD_INT6
-    kv_expr = OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT4 if is_bs46 else ATOM_INT6)
+    kv_expr: CodecExpr = (
+        kv_codec
+        if isinstance(kv_codec, CodecExpr)
+        else (OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT6) if "had6" in str(kv_codec).lower() else make_fractional_rope_kv_codec(head_dim))
+    )
+    kv_desc = lower_expr_to_descriptor(kv_expr)
+    kv_u32 = kv_desc.pack_u32() if kv_desc is not None else 0
+    kv_mom = evaluate_operator_moments(kv_expr)
     al = lambda n: ((int(n) + EDGE_BUFFER_ALIGN_BYTES - 1) // EDGE_BUFFER_ALIGN_BYTES) * EDGE_BUFFER_ALIGN_BYTES
     seg_m_b = max_batch * num_heads * max_splits * 4
     seg_o_b = seg_m_b * head_dim
@@ -153,7 +182,7 @@ def _build_keqv_compiled_plan(
         ),
         escaped_values=("q", "kv_cache", "k_norm_w", "rope_cos_sin", "out"),
     )
-    q_b, slot_b = max_batch * num_heads * head_dim * 2, max(64, int(round(head_dim * CODEC_DEFINITIONS[codec_id].avg_bpe_payload / 8.0)))
+    q_b, slot_b = max_batch * num_heads * head_dim * 2, max(64, int(round(head_dim * effective_bpe(kv_expr) / 8.0)))
     vals = {
         "q": IRValue("q", (max_batch, num_heads, head_dim), MG_DTYPE_BF16, q_b, is_persistent=True, domain=DataDomain.RESIDUAL_ACT, mem_scope=MemScope.LOCAL_HBM),
         "kv_cache": IRValue("kv_cache", (1, num_kv_heads, 1, slot_b), MG_DTYPE_BF16, num_kv_heads * slot_b, is_persistent=True, domain=DataDomain.KV_HOT, basis=RAD_FWHT64_BASIS, mem_scope=MemScope.KV_POOL, codec_expr=kv_expr),
@@ -164,14 +193,14 @@ def _build_keqv_compiled_plan(
         "seg_l": IRValue("seg_l", (max_batch, num_heads, max_splits), MG_DTYPE_F32, seg_m_b, buf_kind=MG_BUF_TRANSIENT, mem_scope=MemScope.TRANSIENT_ARENA),
         "out": IRValue("out", (max_batch, num_heads, head_dim), MG_DTYPE_BF16, q_b, is_persistent=True, domain=DataDomain.RESIDUAL_ACT, mem_scope=MemScope.LOCAL_HBM),
     }
-    w_a = EquivalenceWitness("approx_variant", f"keqv:{codec_id}", CODEC_DEFINITIONS[codec_id].snr_db, CODEC_DEFINITIONS[codec_id].kl_ref)
+    w_a = EquivalenceWitness("approx_variant", f"keqv:{kv_expr.label()}", kv_mom.snr_db, kv_mom.analytical_kl(depth_L=1))
     w_m = EquivalenceWitness("bounded_rounding", "alg_c1_lifted_online_softmax_merge", 52.0, 0.0)
     n0 = IRNode(
         kind=MG_OP_PAGED_MIXED_ATTENTION, mg_dtype=MG_DTYPE_BF16, inputs=["q", "kv_cache", "k_norm_w", "rope_cos_sin"], outputs=["seg_o", "seg_m", "seg_l"],
-        u=[max_batch, num_heads, num_kv_heads, head_dim, max_splits, int(sc), int(ExecCodomain.MPP_F16), int(ExecCodomain.MPP_F16)],
+        u=[max_batch, num_heads, num_kv_heads, head_dim, max_splits, kv_u32, 0, 0],
         effects=EffectSpec(reads=("q", "kv_cache", "k_norm_w", "rope_cos_sin"), writes=("seg_o", "seg_m", "seg_l")),
         numerics=NumericsContract.APPROX_VARIANT,
-        attrs={"codec_id": codec_id, "exec_codomain": int(ExecCodomain.MPP_F16), "kv_view_mode": KVViewMode.SHARED_PAYLOAD_DUAL_VIEW.value},
+        attrs={"codec_expr": kv_expr, "kv_view_mode": KVViewMode.SHARED_PAYLOAD_DUAL_VIEW.value},
         cert=LoweringCertificate(node_idx=0, witnesses=(w_a,), uniform_barrier_ok=True, alignment_ok=True, workspace_scope_id=scope_id),
     )
     n1 = IRNode(
@@ -186,7 +215,7 @@ def _build_keqv_compiled_plan(
     return CompiledOpPlan(
         op_kind="keqv_paged_attention", target="sm120_rtx5090",
         contract=WorkloadContract(numerics=NumericsContract.APPROX_VARIANT, mandatory_features=("softcap", "cudagraph")),
-        profile_id="sm120_keqv_had6_dual_view", ir_graph=g, workspace_plan=ws, witnesses=(w_a, w_m), digest=f"keqv:{codec_id}:{head_dim}",
+        profile_id="sm120_keqv_dual_view", ir_graph=g, workspace_plan=ws, witnesses=(w_a, w_m), digest=f"keqv:{kv_expr.label()}:{head_dim}",
     )
 
 
@@ -195,22 +224,26 @@ def lift_cluster_plan(model: ModelWeightSpec, plan: ClusterPlan) -> LiftedModelG
 
     plan.verify(model=model)
     mesh, ten = plan.mesh, plan.tenancy
-    keqv_plan = _build_keqv_compiled_plan(num_heads=max(1, model.num_heads // ten.tp_dense), num_kv_heads=max(1, model.global_kv_heads // ten.tp_dense), head_dim=model.global_head_dim, max_batch=128, max_splits=8, codec_id="keqv_had6_v1" if ten.global_kv_codec == "keqv_had6_v1" else "keqv_bs46_v1", scope_id=f"lifted_{'keqv_had6_v1' if ten.global_kv_codec == 'keqv_had6_v1' else 'keqv_bs46_v1'}") if (model.num_global_layers > 0 and model.global_k_eq_v) else None
+    gl_kv_expr = _resolve_lift_codec(ten.global_kv_codec, head_dim=model.global_head_dim)
+    keqv_plan = _build_keqv_compiled_plan(num_heads=max(1, model.num_heads // ten.tp_dense), num_kv_heads=max(1, model.global_kv_heads // ten.tp_dense), head_dim=model.global_head_dim, max_batch=128, max_splits=8, kv_codec=gl_kv_expr, scope_id=f"lifted_keqv_{codec_expr_to_wire_codec_name(gl_kv_expr)}") if (model.num_global_layers > 0 and model.global_k_eq_v) else None
     if keqv_plan:
         keqv_plan.verify()
     has_moe = model.expert_moe_bytes > 0 and model.moe_topk > 0
     ep_plan: CompiledOpPlan | MetalEpRdmaPlan | None = None
+    w_expr = _resolve_lift_codec(plan.wire_codec, hidden_size=model.hidden_size)
+    w_tag = codec_expr_to_wire_codec_name(w_expr)
     if has_moe and plan.ep_backend == "mesh_ipc_p2p" and ten.ep_size == 2:
         from .sm120_ep_ipc import build_ep_ipc_compiled_plan
 
         cs = next((s for s in ten.ipc_workspace.slots if "combine" in s.value_names), None) if ten.ipc_workspace else None
-        max_tok = max(1, cs.nbytes // (max(1, ten.ep_size - 1) * max(1, ((model.hidden_size + CODEC_DEFINITIONS[plan.wire_codec].block_elems - 1) // CODEC_DEFINITIONS[plan.wire_codec].block_elems) * CODEC_DEFINITIONS[plan.wire_codec].block_bytes))) if (cs and plan.wire_codec in CODEC_DEFINITIONS) else 8192
+        row_b = max(1, int(round(model.hidden_size * effective_bpe(w_expr) / 8.0)))
+        max_tok = max(1, cs.nbytes // (max(1, ten.ep_size - 1) * row_b)) if cs else 8192
         ep_plan = build_ep_ipc_compiled_plan(max_tokens=max_tok, hidden_dim=model.hidden_size, topk=model.moe_topk, ep_size=ten.ep_size, wire_codec=plan.wire_codec)
         ep_plan.verify()
     elif has_moe and plan.ep_backend == "metal_rdma_ep" and ten.ep_size in (2, 4):
         from .metal_ep_rdma import build_metal_ep_rdma_compiled_plan
 
-        ep_plan = build_metal_ep_rdma_compiled_plan(hidden_dim=model.hidden_size, topk=model.moe_topk, ep_size=ten.ep_size, wire_codec={"had_int8_wire_v1": "had_int8", "had_int6_wire_v1": "had_int6_pk"}.get(plan.wire_codec, plan.wire_codec))
+        ep_plan = build_metal_ep_rdma_compiled_plan(hidden_dim=model.hidden_size, topk=model.moe_topk, ep_size=ten.ep_size, wire_codec=w_tag)
         ep_plan.verify()
 
     peer_b = ep_plan.workspace_plan.total_bytes if ep_plan else (ten.ipc_workspace.total_bytes if ten.ipc_workspace else 0)
@@ -375,7 +408,6 @@ def compile_whole_model_to_solved_tile_graph(
     program_id: str = "whole_model", kv_cache_bytes: int = 0, page_bytes: int = 4096,
 ) -> WholeModelSolvedBundle:
     """Unified Entry-A / Entry-B driver -> ``SolvedTileGraph`` + packed weights + node page table."""
-    from .codec_algebra import resolve_target_node
     from .codec_optimizer import pack_weights_for_solved_graph
     from .graph_lowering_dp import compile_to_solved_tile_graph
     from .magnitude_ir import CodedIR, coded_ir_to_mesh_ir_graph
@@ -428,7 +460,25 @@ def compile_whole_model_to_solved_tile_graph(
 
     arch = resolve_target_node(eff_t)
     solved = compile_to_solved_tile_graph(solve_in, arch, candidate_states=candidate_states, input_names=input_names, output_names=output_names if output_names is not None else (inf_o or None), memory_budget_bytes=memory_budget_bytes, enforce_weight_basis=enforce_weight_basis, run_egraph=run_egraph, state_pairs=state_pairs, persistent_ports=persistent_ports, pinned_edge_states=pinned_edge_states)
-    pw = pack_weights_for_solved_graph(solved, eff_sd, absorb_fwht64=absorb_fwht64, weight_key_map=wk_map or None, codec_exprs=codec_exprs) if (pack_weights and eff_sd is not None and solved.weight_edges) else None
+    eff_codec_exprs: Mapping[str, CodecExpr] | None = codec_exprs
+    if pack_weights and eff_codec_exprs is None and eff_sd is not None:
+        import torch
+        from .codec_optimizer import measure_tensor_moments
+
+        synth: dict[str, CodecExpr] = {}
+        for sd_k, w in eff_sd.items():
+            if isinstance(w, torch.Tensor) and w.ndim == 2:
+                n_out, k_in = int(w.shape[0]), int(w.shape[1])
+                if k_in >= 64 and (k_in % 64) == 0:
+                    fr = synthesize_codec_frontier(
+                        eff_t, tensor_moments=measure_tensor_moments(w), max_bulk_bpe=4.5,
+                        allow_high_prec_fallback=False, m=8, n=n_out, k=k_in,
+                    )
+                    if fr:
+                        synth[str(sd_k)] = min(fr, key=lambda pt: (pt.time_us, pt.kl, pt.bpe)).expr
+        if synth:
+            eff_codec_exprs = synth
+    pw = pack_weights_for_solved_graph(solved, eff_sd, absorb_fwht64=absorb_fwht64, weight_key_map=wk_map or None, codec_exprs=eff_codec_exprs) if (pack_weights and eff_sd is not None and solved.weight_edges) else None
     pt = pack_node_page_table((solved.to_page_table_entry(program_id, phase_start=0),), memory_budget_bytes=memory_budget_bytes, weight_bytes=pw.aligned_packed_bytes if pw else sum(int(solved.edges[w].nbytes) for w in solved.weight_edges if w in solved.edges), kv_cache_bytes=kv_cache_bytes, align=EDGE_BUFFER_ALIGN_BYTES, page_bytes=page_bytes) if (solved.buffer_lifetimes or solved.persistent_state_ports) else None
     return WholeModelSolvedBundle(ep_k, arch.sku_id, ir_g, solved, pw, pt, src_plan, tuple(sorted(wk_map.items())))
 

@@ -47,16 +47,16 @@ from .abi_schema import (
 )
 from .algebra import ALG_C0_COMM
 from .codec_algebra import (
+    ATOM_FP4_E2M1,
+    ATOM_WIRE_BF16,
     CollectiveEffect,
     DataDomain,
     EffectSpec,
     EquivalenceWitness,
-    ExecCodomain,
     LoweringCertificate,
     MemScope,
     NoFeasiblePlanError,
     NumericsContract,
-    StorageCodec,
     WorkloadContract,
 )
 from .compiled_plan import CompiledOpPlan, ScopedWorkspacePlan, WorkspaceSlotSpec, build_compiled_op_plan
@@ -425,15 +425,15 @@ def build_ep_ipc_compiled_plan(
     ws_plan = ScopedWorkspacePlan(scope_id=scope_id, stream_key=stream_key, capture_safe=True, total_bytes=total, slots=slots, escaped_values=escaped)
 
     act_shape = (max_tokens, hidden_dim // 2) if has_scale else (max_tokens, hidden_dim)
-    act_codec = StorageCodec.NVFP4 if has_scale else StorageCodec.BF16
+    act_codec = ATOM_FP4_E2M1 if has_scale else ATOM_WIRE_BF16
     values: dict[str, IRValue] = {
-        "a1q": IRValue("a1q", act_shape, MG_DTYPE_BF16, max_tokens * act_rb, is_persistent=True, domain=DataDomain.WIRE_COMM, storage_codec=act_codec, mem_scope=MemScope.LOCAL_HBM),
+        "a1q": IRValue("a1q", act_shape, MG_DTYPE_BF16, max_tokens * act_rb, is_persistent=True, domain=DataDomain.WIRE_COMM, codec_expr=act_codec, mem_scope=MemScope.LOCAL_HBM),
         "topk_weights": IRValue("topk_weights", (max_tokens, topk), MG_DTYPE_F32, max_tokens * topk * 4, is_persistent=True, domain=DataDomain.ROUTER_ACT, mem_scope=MemScope.LOCAL_HBM),
         "topk_ids": IRValue("topk_ids", (max_tokens, topk), MG_DTYPE_I32, max_tokens * topk * 8, is_persistent=True, domain=DataDomain.ROUTER_ACT, mem_scope=MemScope.LOCAL_HBM),
         "dispatch_buf": IRValue("dispatch_buf", (dispatch_bytes,), MG_DTYPE_BF16, dispatch_bytes, buf_kind=MG_BUF_TRANSIENT, domain=DataDomain.WIRE_COMM, mem_scope=MemScope.P2P_VISIBLE),
         "combine_buf": IRValue("combine_buf", (combine_bytes,), MG_DTYPE_BF16, combine_bytes, buf_kind=MG_BUF_TRANSIENT, domain=DataDomain.WIRE_COMM, mem_scope=MemScope.P2P_VISIBLE),
         "flags_buf": IRValue("flags_buf", (_FLAGS_REGION_BYTES // 4,), MG_DTYPE_I32, _FLAGS_REGION_BYTES, buf_kind=MG_BUF_TRANSIENT, domain=DataDomain.ROUTER_ACT, mem_scope=MemScope.P2P_VISIBLE),
-        "dispatched_a1q": IRValue("dispatched_a1q", act_shape, MG_DTYPE_BF16, max_tokens * act_rb, is_persistent=True, domain=DataDomain.WIRE_COMM, storage_codec=act_codec, mem_scope=MemScope.LOCAL_HBM),
+        "dispatched_a1q": IRValue("dispatched_a1q", act_shape, MG_DTYPE_BF16, max_tokens * act_rb, is_persistent=True, domain=DataDomain.WIRE_COMM, codec_expr=act_codec, mem_scope=MemScope.LOCAL_HBM),
         "dispatched_topk_weights": IRValue("dispatched_topk_weights", (max_tokens, topk), MG_DTYPE_F32, max_tokens * topk * 4, is_persistent=True, domain=DataDomain.ROUTER_ACT, mem_scope=MemScope.LOCAL_HBM),
         "dispatched_topk_ids": IRValue("dispatched_topk_ids", (max_tokens, topk), MG_DTYPE_I32, max_tokens * topk * 8, is_persistent=True, domain=DataDomain.ROUTER_ACT, mem_scope=MemScope.LOCAL_HBM),
         "partial_out": IRValue("partial_out", (max_tokens, hidden_dim), MG_DTYPE_BF16, max_tokens * hidden_dim * 2, is_persistent=True, domain=DataDomain.WIRE_COMM, mem_scope=MemScope.LOCAL_HBM),
@@ -455,12 +455,12 @@ def build_ep_ipc_compiled_plan(
     n_disp = IRNode(
         kind=MG_OP_ACT_WIRE_CODEC, mg_dtype=MG_DTYPE_BF16, inputs=d_in, outputs=d_out, u=[max_tokens, hidden_dim, topk, ep_size, 0, 0, 0, 0],
         effects=EffectSpec(reads=tuple(d_in), writes=tuple(d_out), mutates=("dispatch_buf", "flags_buf"), collective=CollectiveEffect("ep_ipc_dispatch", ALG_C0_COMM, 0, (0, 1), "ep_ipc_p2p", len(d_in), "device_monotonic_epoch")),
-        numerics=NumericsContract.BIT_EXACT, attrs={"codec_id": "bf16", "exec_codomain": int(ExecCodomain.MPP_F16), "comm_group": "ep_ipc_p2p", "ep_size": ep_size},
+        numerics=NumericsContract.BIT_EXACT, attrs={"codec_id": "bf16", "comm_group": "ep_ipc_p2p", "ep_size": ep_size},
     )
     n_comb = IRNode(
         kind=MG_OP_ALLREDUCE, mg_dtype=MG_DTYPE_BF16, inputs=["partial_out"], outputs=["combined_out"], u=[max_tokens, hidden_dim, ep_size, 0, 0, 0, 0, 0],
         effects=EffectSpec(reads=("partial_out",), writes=("combined_out",), mutates=("combine_buf", "flags_buf"), collective=CollectiveEffect("ep_ipc_combine", ALG_C0_COMM, 0, (0, 1), "ep_ipc_p2p", 1, "device_monotonic_epoch")),
-        numerics=numerics, attrs={"codec_id": str(wire_codec), "exec_codomain": int(ExecCodomain.MPP_F16), "comm_group": "ep_ipc_p2p", "ep_size": ep_size},
+        numerics=numerics, attrs={"codec_id": str(wire_codec), "comm_group": "ep_ipc_p2p", "ep_size": ep_size},
     )
     certs = (
         LoweringCertificate(node_idx=0, witnesses=(w_disp,), uniform_barrier_ok=True, p2p_sync_cert=dict(sync_cert), alignment_ok=True, workspace_scope_id=scope_id),

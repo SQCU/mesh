@@ -21,7 +21,6 @@ from .codec_algebra import (
     CodecAtom,
     CodecExpr,
     DataDomain,
-    ExecCodomain,
     KVCacheCodec,
     ResidualCode,
     SparseOutlierSplit,
@@ -207,7 +206,7 @@ class AlgIR(Generic[R]):
 class EdgeRepresentation:
     edge_id: str
     codec: CodecExpr
-    exec_codomain: ExecCodomain
+    exec_codomain: Any
     effective_bpe: float
     predicted_us: float
     analytical_kl: float
@@ -332,7 +331,7 @@ def _decompose_codec_for_lowering(
         lbl = f"had_{ec}" if (in_had and ec != "zero") else ec
         return (desc, basis_obj, in_had, mg_dt, ec, lbl, unfolded_diag)
     if isinstance(core, StreamLutCode):
-        ec = "i8" if (core.codebook_codomain == "int8" or core.exec_codomain == ExecCodomain.MPP_I8) else "bf16"
+        ec = "i8" if core.codebook_codomain == "int8" else "bf16"
         return (desc, basis_obj, in_had, 0, ec, f"had_{ec}" if in_had else ec, unfolded_diag)
     ec = "i8" if in_had else "bf16"
     return (desc, basis_obj, in_had, 0, ec, f"had_{ec}" if in_had else ec, unfolded_diag)
@@ -342,8 +341,8 @@ def coded_ir_to_mesh_ir_graph(coded_ir: CodedIR) -> MeshIRGraph:
     """Lower a sealed ``CodedIR`` into a factored ``MeshIRGraph``."""
     from .basis_gauge_types import MonoidAlgebraClass
     from .numerics_ir import (
-        IRNode, IRValue, MG_BUF_ARENA, MG_BUF_WEIGHT, MG_OP_ALLREDUCE, MG_OP_ELEMENTWISE,
-        MG_OP_PAGED_MIXED_ATTENTION, MG_OP_RECURRENT_CARRY_STEP, MG_OP_RMS_NORM,
+        IRNode, IRValue, MG_BUF_ARENA, MG_BUF_WEIGHT, MG_OP_AIR_KERNEL, MG_OP_ALLREDUCE,
+        MG_OP_ELEMENTWISE, MG_OP_PAGED_MIXED_ATTENTION, MG_OP_RMS_NORM,
         MG_OP_VOCAB_ARGMAX, MG_OP_WCODEC_LINEAR, MeshIRGraph,
     )
 
@@ -378,6 +377,7 @@ def coded_ir_to_mesh_ir_graph(coded_ir: CodedIR) -> MeshIRGraph:
         dom = domains.get(vid, DataDomain.RESIDUAL_ACT)
         numel = math.prod(max(1, int(d)) for d in shp) if shp else 1
         is_zero = (mv is not None and mv.is_measure_zero) or (rep is not None and _is_zero_codec_expr(rep.codec, is_zero_flag=rep.is_measure_zero))
+        c_expr: CodecExpr | None
         if is_zero:
             desc, basis_obj, in_had, mg_dt, nbytes, c_expr = CodecDescriptor(AtomId.ZERO, ScaleFmt.NONE), IDENTITY_BASIS, False, 0, 0, ATOM_ZERO
         elif rep is not None:
@@ -394,8 +394,8 @@ def coded_ir_to_mesh_ir_graph(coded_ir: CodedIR) -> MeshIRGraph:
         MonoidKind.WELFORD: (MG_OP_RMS_NORM, "welford", MonoidAlgebraClass.C1_WELFORD),
         MonoidKind.ONLINE_SOFTMAX: (MG_OP_PAGED_MIXED_ATTENTION, "attention", MonoidAlgebraClass.C1_ONLINE_SOFTMAX),
         MonoidKind.ONLINE_LSE: (MG_OP_PAGED_MIXED_ATTENTION, "attention", MonoidAlgebraClass.C1_ONLINE_LSE),
-        MonoidKind.AFFINE_SCAN: (MG_OP_RECURRENT_CARRY_STEP, "c2_affine_scan", MonoidAlgebraClass.C2_AFFINE_SCAN),
-        MonoidKind.MATRIX_SCAN: (MG_OP_RECURRENT_CARRY_STEP, "c2_matrix_scan", MonoidAlgebraClass.C2_MATRIX_SCAN),
+        MonoidKind.AFFINE_SCAN: (MG_OP_AIR_KERNEL, "c2_affine_scan", MonoidAlgebraClass.C2_AFFINE_SCAN),
+        MonoidKind.MATRIX_SCAN: (MG_OP_AIR_KERNEL, "c2_matrix_scan", MonoidAlgebraClass.C2_MATRIX_SCAN),
         MonoidKind.MAX: (MG_OP_VOCAB_ARGMAX, "c0_max", MonoidAlgebraClass.C0_MAX),
         MonoidKind.GUMBEL_MAX: (MG_OP_VOCAB_ARGMAX, "c0_max", MonoidAlgebraClass.C0_MAX),
         MonoidKind.MIN: (MG_OP_VOCAB_ARGMAX, "c0_min", MonoidAlgebraClass.C0_MIN),
@@ -421,6 +421,10 @@ def coded_ir_to_mesh_ir_graph(coded_ir: CodedIR) -> MeshIRGraph:
         elif isinstance(nd, AlgOnlineMonoidNode):
             mg_op, okind, bg_mk = _monoid_map.get(nd.monoid.kind, (MG_OP_ELEMENTWISE, "elementwise", None))
             m_attrs: dict[str, Any] = {"node_id": nd.node_id, "op_kind": okind, "layer_idx": int(nd.layer_idx)}
+            if nd.monoid.kind == MonoidKind.AFFINE_SCAN:
+                m_attrs["affine_scan"] = True
+            elif nd.monoid.kind == MonoidKind.MATRIX_SCAN:
+                m_attrs["matrix_scan"] = True
             if bg_mk is not None:
                 m_attrs["monoid_kind"] = bg_mk
             if (rep_o := cir.representations.get(nd.out)) is not None:

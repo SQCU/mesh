@@ -13,7 +13,7 @@ import math
 from typing import Any, Callable
 
 from .basis_gauge_types import type_check_program
-from .contract_ir import TensorAtom
+from .contract_ir import EpilogueSpec, TensorAtom
 from .graph_lowering_dp import SolvedTileGraph, SolvedTileOp
 from .hardware_model import NodeArch
 from .tile_monoid_ir import (
@@ -151,21 +151,45 @@ def _nax_atom(atom: TensorAtom) -> str:
     return res
 
 
+def _extract_nax_epilogue(prog: TileMonoidProgram) -> EpilogueSpec | None:
+    ep = prog.epilogue
+    params = dict(ep.params)
+    meta = dict(prog.metadata)
+    scale = float(params.get("alpha", params.get("scale", 1.0)))
+    if scale == 1.0:
+        scale = float(meta.get("alpha", meta.get("scale", 1.0)))
+    softcap = float(params.get("softcap", 0.0) or meta.get("softcap", 0.0))
+    act = str(params.get("activation", params.get("act", meta.get("activation", meta.get("act", ""))) or "")).strip().lower()
+    if not act and str(getattr(ep, "expr_kind", "")).strip().lower() in ("silu", "gelu", "relu", "tanh"):
+        act = str(ep.expr_kind).strip().lower()
+    if not act:
+        for cand in (*(meta.get("epilogue_op_kinds", ()) or ()), *(params.get("epilogue_ops", ()) or ())):
+            ck = str(getattr(cand, "expr_kind", cand) or "").strip().lower()
+            if ck in ("silu", "gelu", "relu", "tanh"):
+                act = ck
+                break
+    if scale == 1.0 and softcap == 0.0 and not act:
+        return None
+    return EpilogueSpec(scale=scale, act=act, softcap=softcap)
+
+
 def _emit_apple_air_nax_gemm(prog: TileMonoidProgram, plan: ParetoTilePlan, node: NodeArch, *, ks4: bool) -> LoweredDispatchArtifact:
     from .air_emitter import AirModuleBuilder, compile_air_metallib
 
     isa, cap = (LoweringISA.APPLE_AIR_NAX_KS4 if ks4 else LoweringISA.APPLE_AIR_NAX_FULLK), _require_air_cap()
     a_atom, b_atom = _nax_atom(prog.inputs[0].primary_atom), _nax_atom(prog.inputs[1].primary_atom)
     pub_mode = bool(dict(prog.metadata).get("direct_ring_publish", False))
+    ep_spec = _extract_nax_epilogue(prog)
     mb = AirModuleBuilder(cap, module_name="mesh_solver_nax_ks4" if ks4 else "mesh_solver_nax_fullk")
-    sfx = "_pub" if pub_mode else ""
+    esfx = (f"_{ep_spec.act}" if (ep_spec and ep_spec.act) else "") + ("_cap" if (ep_spec and ep_spec.softcap != 0.0) else "") + ("_sc" if (ep_spec and ep_spec.scale != 1.0) else "")
+    sfx = f"{esfx}{'_pub' if pub_mode else ''}"
     if ks4:
         _check_in(plan.bm, (32,), "bm", isa); _check_in(plan.bn, (32,), "bn", isa); _check_in(plan.num_subgroups, (4,), "num_subgroups", isa); _check_in(plan.split_factor, (4,), "split_factor", isa)
-        spec = mb.emit_nax_ks4_32x32_gemm(f"air_nax_ks4_{prog.name}_32x32{sfx}", K=int(prog.k), N=int(prog.n), atom_a=a_atom, atom_b=b_atom, M_exact=int(prog.m), pub_mode=pub_mode)
+        spec = mb.emit_nax_ks4_32x32_gemm(f"air_nax_ks4_{prog.name}_32x32{sfx}", K=int(prog.k), N=int(prog.n), atom_a=a_atom, atom_b=b_atom, M_exact=int(prog.m), pub_mode=pub_mode, epilogue_spec=ep_spec)
     else:
-        bm, bn, nsg = _check_in(plan.bm, (32, 64), "bm", isa), _check_in(plan.bn, (32, 64), "bn", isa), _check_range(plan.num_subgroups, 1, 4, "num_subgroups", isa)
+        bm, bn, nsg = _check_in(plan.bm, (16, 32, 64), "bm", isa), _check_in(plan.bn, (16, 32, 64), "bn", isa), _check_range(plan.num_subgroups, 1, 4, "num_subgroups", isa)
         _check_in(plan.split_factor, (1,), "split_factor", isa)
-        spec = mb.emit_nax_fullk_gemm(f"air_nax_fullk_{prog.name}_{bm}x{bn}_sg{nsg}{sfx}", K=int(prog.k), N=int(prog.n), BM=bm, BN=bn, atom_a=a_atom, atom_b=b_atom, nsg=nsg, M_exact=int(prog.m), pub_mode=pub_mode)
+        spec = mb.emit_nax_fullk_gemm(f"air_nax_fullk_{prog.name}_{bm}x{bn}_sg{nsg}{sfx}", K=int(prog.k), N=int(prog.n), BM=bm, BN=bn, atom_a=a_atom, atom_b=b_atom, nsg=nsg, M_exact=int(prog.m), pub_mode=pub_mode, epilogue_spec=ep_spec)
     art = _air_artifact(isa, prog, plan, node, compile_air_metallib(mb.build_ir(), cap, validate=True), specs=(spec,))
     return replace(art, metadata=art.metadata + (("direct_ring_publish", True),)) if pub_mode else art
 
@@ -225,6 +249,9 @@ def _emit_apple_tile_air(isa: LoweringISA, prog: TileMonoidProgram, plan: Pareto
             mlib, reps = compile_tile_monoid_air_metallib((sp.stage1_partial_prog, sp.stage2_combine_prog), weight_codec=(prog.weight_codec, None), kv_codec=(prog.kv_codec, None), use_matrix_units=(True, False)) if (prog.weight_codec is not None or prog.kv_codec is not None) else compile_split_reduction_air_metallib(sp)
         else:
             mlib, reps = compile_tile_monoid_air_metallib([prog], weight_codec=prog.weight_codec, kv_codec=prog.kv_codec, use_matrix_units=True)
+    elif prog.kind == "recurrent_carry" or prog.monoid.combine_kind == "recurrent_carry":
+        _check_ge(plan.split_factor, 1, "split_factor", isa)
+        mlib, reps = compile_tile_monoid_air_metallib([prog], use_simdgroup_matrix=False)
     elif isa is LoweringISA.APPLE_AIR_SG8X8:
         _check_in(plan.split_factor, (1,), "split_factor", isa)
         mlib, reps = compile_tile_monoid_air_metallib([prog], use_simdgroup_matrix=True)

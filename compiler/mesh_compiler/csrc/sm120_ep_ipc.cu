@@ -1856,60 +1856,6 @@ __global__ void sm120_lut4_16_gemv_bf16_kernel(
     }
 }
 
-__global__ void sm120_recurrent_carry_step_bf16_i8_kernel(
-    const __nv_bfloat16* __restrict__ h_base,
-    const int8_t* __restrict__ h_carry_q,
-    const __half* __restrict__ h_carry_sc,
-    const __nv_bfloat16* __restrict__ u_in,
-    const __nv_bfloat16* __restrict__ decay,
-    __nv_bfloat16* __restrict__ out_base,
-    int8_t* __restrict__ out_carry_q,
-    __half* __restrict__ out_carry_sc,
-    uint32_t M,
-    uint32_t D,
-    uint32_t flags) {
-    __shared__ float sm_max[2];
-    const uint32_t row = blockIdx.y;
-    const uint32_t blk = blockIdx.x;
-    const uint32_t tid = threadIdx.x;  // 0..63
-    if (row >= M) return;
-    const uint32_t n_blk = (D + 63U) >> 6U;
-    const uint32_t col = (blk << 6U) + tid;
-    const bool valid = (col < D);
-
-    float rem = 0.0f;
-    if (valid) {
-        const uint64_t idx = static_cast<uint64_t>(row) * D + col;
-        const uint64_t bidx = static_cast<uint64_t>(row) * n_blk + blk;
-        const float hb = __bfloat162float(h_base[idx]);
-        const float hc = ((flags & 2U) != 0U)
-                             ? 0.0f
-                             : (static_cast<float>(h_carry_q[idx]) * __half2float(h_carry_sc[bidx]));
-        const float u = __bfloat162float(u_in[idx]);
-        float a = 1.0f;
-        if ((flags & 1U) != 0U && decay != nullptr) {
-            const float d_val = __bfloat162float(decay[idx]);
-            a = ((flags & 4U) != 0U) ? (1.0f - d_val) : d_val;
-        }
-        const float s = fmaf(a, hb + hc, u);
-        const __nv_bfloat16 qb = __float2bfloat16_rn(s);
-        out_base[idx] = qb;
-        rem = s - __bfloat162float(qb);
-    }
-
-    const float bmax = sm120_block_reduce_max<64>(fabsf(rem), sm_max);
-    const float sc = fmaxf(bmax / 127.0f, 1e-12f);
-    if (valid) {
-        const uint64_t idx = static_cast<uint64_t>(row) * D + col;
-        int q = __float2int_rn(rem / sc);
-        q = q < -127 ? -127 : (q > 127 ? 127 : q);
-        out_carry_q[idx] = static_cast<int8_t>(q);
-    }
-    if (tid == 0U) {
-        out_carry_sc[static_cast<uint64_t>(row) * n_blk + blk] = __float2half_rn(sc);
-    }
-}
-
 extern "C" {
 
 int sm120_fwht64_antithetic_pack_bf16(
@@ -1989,26 +1935,6 @@ int sm120_lut4_16_gemv_bf16(
         reinterpret_cast<const float*>(w_codebook16),
         reinterpret_cast<__nv_bfloat16*>(Y),
         M, N, K);
-    return static_cast<int>(cudaGetLastError());
-}
-
-int sm120_recurrent_carry_step_bf16_i8(
-    const void* h_base, const void* h_carry_q, const void* h_carry_sc,
-    const void* u_in, const void* decay,
-    void* out_base, void* out_carry_q, void* out_carry_sc,
-    uint32_t M, uint32_t D, uint32_t flags, cudaStream_t stream) {
-    if (M == 0U || D == 0U) return static_cast<int>(cudaSuccess);
-    dim3 grid((D + 63U) >> 6U, M, 1U);
-    sm120_recurrent_carry_step_bf16_i8_kernel<<<grid, 64U, 0, stream>>>(
-        reinterpret_cast<const __nv_bfloat16*>(h_base),
-        reinterpret_cast<const int8_t*>(h_carry_q),
-        reinterpret_cast<const __half*>(h_carry_sc),
-        reinterpret_cast<const __nv_bfloat16*>(u_in),
-        reinterpret_cast<const __nv_bfloat16*>(decay),
-        reinterpret_cast<__nv_bfloat16*>(out_base),
-        reinterpret_cast<int8_t*>(out_carry_q),
-        reinterpret_cast<__half*>(out_carry_sc),
-        M, D, flags);
     return static_cast<int>(cudaGetLastError());
 }
 

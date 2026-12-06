@@ -145,7 +145,33 @@ class QuantEncodeOp:
     global_scale_mode: str = "none"
 
 
-CodecMicroOp = LoadBitsOp | DequantAtomOp | ScaleApplyOp | DiagonalGaugeOp | OrthoTransformOp | CombineStrataOp | QuantEncodeOp
+@dataclass(frozen=True)
+class ResidualSubOp:
+    dst: str
+    lhs: str
+    rhs: str
+
+    @property
+    def out(self) -> str:
+        return self.dst
+
+
+@dataclass(frozen=True)
+class SliceStratumOp:
+    dst: str
+    src: str
+    col_start: int
+    col_width: int
+
+    @property
+    def out(self) -> str:
+        return self.dst
+
+
+CodecMicroOp = (
+    LoadBitsOp | DequantAtomOp | ScaleApplyOp | DiagonalGaugeOp | OrthoTransformOp
+    | CombineStrataOp | QuantEncodeOp | ResidualSubOp | SliceStratumOp
+)
 
 
 @dataclass(frozen=True)
@@ -232,6 +258,8 @@ class _LowerBuilder:
         return name
 
     def add_input(self, spec: BufferSpec) -> None:
+        if self.direction == "encode" and spec.name in self._out_names:
+            return
         if spec.name not in self._in_names:
             self._in_names.add(spec.name)
             self.inputs.append(spec)
@@ -349,10 +377,9 @@ class _LowerBuilder:
                 return self.lower_decode(active[0].codec, pfx)
             vals = tuple(self.lower_decode(s.codec, f"{pfx}s{i}_") for i, s in enumerate(active))
             ranges, pos = [], 0
-            if sum(s.width for s in active) == 64:
-                for s in active:
-                    ranges.append((pos, pos + s.width))
-                    pos += s.width
+            for s in active:
+                ranges.append((pos, pos + int(s.width)))
+                pos += int(s.width)
             ov = self.next_ssa("bsplit")
             self.ops.append(CombineStrataOp(ov, vals, "add", tuple(ranges), kind="block_split"))
             return ov
@@ -441,11 +468,26 @@ class _LowerBuilder:
                 raise ValueError("BlockSplitSum has no active strata with width > 0")
             if len(active) == 1:
                 return self.lower_encode(active[0].codec, src, pfx)
-            last = src
+            pos, last = 0, src
             for i, s in enumerate(active):
-                last = self.lower_encode(s.codec, src, f"{pfx}s{i}_")
+                sl = self.next_ssa(f"slice_s{i}")
+                self.ops.append(SliceStratumOp(sl, src, pos, int(s.width)))
+                last = self.lower_encode(s.codec, sl, f"{pfx}s{i}_")
+                pos += int(s.width)
             return last
-        for cls, fa, fb, pa, pb in ((SubspaceSplitSum, "subspace", "complement", "sub_", "comp_"), (ResidualCode, "base", "residual", "base_", "res_"), (SparseOutlierSplit, "bulk", "outlier", "bulk_", "out_"), (RecurrentCarryCodec, "base", "carry", "base_", "carry_"), (KVCacheCodec, "hot", "cold", "hot_", "cold_")):
+        if isinstance(expr, ResidualCode):
+            self.lower_encode(expr.base, src, f"{pfx}base_")
+            base_hat = self.lower_decode(expr.base, f"{pfx}base_")
+            rem = self.next_ssa("rem")
+            self.ops.append(ResidualSubOp(rem, src, base_hat))
+            return self.lower_encode(expr.residual, rem, f"{pfx}res_")
+        if isinstance(expr, RecurrentCarryCodec):
+            self.lower_encode(expr.base, src, f"{pfx}base_")
+            base_hat = self.lower_decode(expr.base, f"{pfx}base_")
+            xi = self.next_ssa("carry_err")
+            self.ops.append(ResidualSubOp(xi, src, base_hat))
+            return self.lower_encode(expr.carry, xi, f"{pfx}carry_")
+        for cls, fa, fb, pa, pb in ((SubspaceSplitSum, "subspace", "complement", "sub_", "comp_"), (SparseOutlierSplit, "bulk", "outlier", "bulk_", "out_"), (KVCacheCodec, "hot", "cold", "hot_", "cold_")):
             if isinstance(expr, cls):
                 self.lower_encode(getattr(expr, fa), src, f"{pfx}{pa}")
                 return self.lower_encode(getattr(expr, fb), src, f"{pfx}{pb}")
@@ -515,9 +557,22 @@ class CodecAirVisitor:
             elif isinstance(op, OrthoTransformOp):
                 ssa[op.out] = self._ortho(op, ssa[op.src], p, q, out)
             elif isinstance(op, CombineStrataOp):
-                ssa[op.out] = self._combine(op, [ssa[s] for s in op.sources], q, out)
+                ssa[op.out] = self._combine(op, [ssa[s] for s in op.sources], p, q, out)
             elif isinstance(op, QuantEncodeOp):
                 ssa[op.out] = self._qenc(op, ssa[op.src], p, q, out)
+            elif isinstance(op, ResidualSubOp):
+                la, lb = ssa[op.lhs]
+                ra, rb = ssa[op.rhs]
+                out.append(f"  %{q}_a = fsub float {la}, {ra}\n  %{q}_b = fsub float {lb}, {rb}")
+                ssa[op.dst] = (f"%{q}_a", f"%{q}_b")
+            elif isinstance(op, SliceStratumOp):
+                sa, sb = ssa[op.src]
+                lo, hi = int(op.col_start), int(op.col_start) + int(op.col_width)
+                out.append(
+                    f"  %{q}_age = icmp uge i32 %{p}_lane2, {lo}\n  %{q}_alt = icmp ult i32 %{p}_lane2, {hi}\n  %{q}_ain = and i1 %{q}_age, %{q}_alt\n  %{q}_a = select i1 %{q}_ain, float {sa}, float 0.000000e+00\n"
+                    f"  %{q}_bge = icmp uge i32 %{p}_lane2_1, {lo}\n  %{q}_blt = icmp ult i32 %{p}_lane2_1, {hi}\n  %{q}_bin = and i1 %{q}_bge, %{q}_blt\n  %{q}_b = select i1 %{q}_bin, float {sb}, float 0.000000e+00"
+                )
+                ssa[op.dst] = (f"%{q}_a", f"%{q}_b")
         if self.codomain == "i8":
             ra, rb = ssa.get(prog.result_ssa, ("0", "0"))
             out.append(f"  %{p}_out_i8a = add i8 {ra}, 0\n  %{p}_out_i8b = add i8 {rb}, 0")
@@ -644,13 +699,23 @@ class CodecAirVisitor:
         out.append(f"  %{q}_oa = fmul float {ca}, 1.250000e-01\n  %{q}_ob = fmul float {cb}, 1.250000e-01")
         return _rad(f"%{q}_oa", f"%{q}_ob", f"{q}_post") if (op.apply_post_sign and op.rad_sign_mask) else (f"%{q}_oa", f"%{q}_ob")
 
-    def _combine(self, op: CombineStrataOp, srcs: list[tuple[str, str]], q: str, out: list[str]) -> tuple[str, str]:
+    def _combine(self, op: CombineStrataOp, srcs: list[tuple[str, str]], p: str, q: str, out: list[str]) -> tuple[str, str]:
         if not srcs:
             return ("0", "0") if self.codomain == "i8" else ("0.000000e+00", "0.000000e+00")
         if op.op == "select" and len(srcs) >= 2 and op.selector:
             ty = "i8" if self.codomain == "i8" else "float"
             out.append(f"  %{q}_sel = icmp ne i32 %{op.selector}, 0\n  %{q}_a = select i1 %{q}_sel, {ty} {srcs[0][0]}, {ty} {srcs[1][0]}\n  %{q}_b = select i1 %{q}_sel, {ty} {srcs[0][1]}, {ty} {srcs[1][1]}")
             return (f"%{q}_a", f"%{q}_b")
+        if op.kind == "block_split" and op.stratum_ranges and len(op.stratum_ranges) == len(srcs):
+            ty, z = ("i8", "0") if self.codomain == "i8" else ("float", "0.000000e+00")
+            ca, cb = z, z
+            for i, ((xa, xb), (lo, hi)) in enumerate(zip(srcs, op.stratum_ranges)):
+                out.append(
+                    f"  %{q}_r{i}_age = icmp uge i32 %{p}_lane2, {lo}\n  %{q}_r{i}_alt = icmp ult i32 %{p}_lane2, {hi}\n  %{q}_r{i}_ain = and i1 %{q}_r{i}_age, %{q}_r{i}_alt\n  %{q}_r{i}_a = select i1 %{q}_r{i}_ain, {ty} {xa}, {ty} {ca}\n"
+                    f"  %{q}_r{i}_bge = icmp uge i32 %{p}_lane2_1, {lo}\n  %{q}_r{i}_blt = icmp ult i32 %{p}_lane2_1, {hi}\n  %{q}_r{i}_bin = and i1 %{q}_r{i}_bge, %{q}_r{i}_blt\n  %{q}_r{i}_b = select i1 %{q}_r{i}_bin, {ty} {xb}, {ty} {cb}"
+                )
+                ca, cb = f"%{q}_r{i}_a", f"%{q}_r{i}_b"
+            return (ca, cb)
         ca, cb = srcs[0]
         add_op = "add i8" if self.codomain == "i8" else "fadd float"
         for i, (xa, xb) in enumerate(srcs[1:], start=1):
@@ -801,6 +866,11 @@ class CodecCStyleVisitor:
                 srcs = [vmap[s] for s in op.sources]
                 if op.op == "select" and len(srcs) >= 2 and op.selector:
                     lines.append(f"    {out_ty} {va} = {op.selector} ? {srcs[0][0]} : {srcs[1][0]}, {vb} = {op.selector} ? {srcs[0][1]} : {srcs[1][1]};")
+                elif op.kind == "block_split" and op.stratum_ranges and len(op.stratum_ranges) == len(srcs):
+                    z = "0" if is_i8 else "0.0f"
+                    lines.append(f"    {out_ty} {va} = {z}, {vb} = {z};")
+                    for (sa, sb), (lo, hi) in zip(srcs, op.stratum_ranges):
+                        lines.append(f"    if (lane * 2u >= {lo}u && lane * 2u < {hi}u) {va} = {sa}; if (lane * 2u + 1u >= {lo}u && lane * 2u + 1u < {hi}u) {vb} = {sb};")
                 else:
                     lines.append(f"    {out_ty} {va} = ({out_ty})({' + '.join(s[0] for s in srcs) or '0'}), {vb} = ({out_ty})({' + '.join(s[1] for s in srcs) or '0'});")
                 vmap[op.out] = (va, vb)
@@ -812,6 +882,16 @@ class CodecCStyleVisitor:
                 else:
                     lines.append(f"    {op.out_buf}[lane * 2u] = (uint8_t)(int8_t){sa}; {op.out_buf}[lane * 2u + 1u] = (uint8_t)(int8_t){sb};")
                 vmap[op.out] = (sa, sb)
+            elif isinstance(op, ResidualSubOp):
+                la, lb = vmap[op.lhs]
+                ra, rb = vmap[op.rhs]
+                lines.append(f"    float {va} = {la} - {ra}, {vb} = {lb} - {rb};")
+                vmap[op.dst] = (va, vb)
+            elif isinstance(op, SliceStratumOp):
+                sa, sb = vmap[op.src]
+                lo, hi = int(op.col_start), int(op.col_start) + int(op.col_width)
+                lines.append(f"    float {va} = (lane * 2u >= {lo}u && lane * 2u < {hi}u) ? {sa} : 0.0f, {vb} = (lane * 2u + 1u >= {lo}u && lane * 2u + 1u < {hi}u) ? {sb} : 0.0f;")
+                vmap[op.dst] = (va, vb)
         if prog.direction == "decode":
             ra, rb = vmap.get(prog.result_ssa, ("0", "0"))
             lines.append(f"    out_a = {ra}; out_b = {rb};")
@@ -847,6 +927,11 @@ def emit_codec_ptx(prog: CodecMicroProgram, fn_name: str, *, emit_header: bool =
             for mask in (1, 2, 4, 8, 16):
                 lines.append(f"    shfl.sync.bfly.b32 %f4, %f0, {mask}, 31, 0xffffffff;\n    shfl.sync.bfly.b32 %f5, %f1, {mask}, 31, 0xffffffff;\n    and.b32 %r10, %r0, {mask};\n    setp.ne.u32 %p1, %r10, 0;\n    add.f32 %f6, %f0, %f4;\n    sub.f32 %f7, %f4, %f0;\n    selp.f32 %f0, %f7, %f6, %p1;\n    add.f32 %f8, %f1, %f5;\n    sub.f32 %f9, %f5, %f1;\n    selp.f32 %f1, %f9, %f8, %p1;")
             lines.append("    mul.f32 %f0, %f0, 0f3e000000;\n    mul.f32 %f1, %f1, 0f3e000000;")
+        elif isinstance(op, ResidualSubOp):
+            lines.append("    sub.f32 %f0, %f0, %f2;\n    sub.f32 %f1, %f1, %f3;")
+        elif isinstance(op, SliceStratumOp):
+            lo, hi = int(op.col_start), int(op.col_start) + int(op.col_width)
+            lines.append(f"    shl.b32 %r11, %r0, 1;\n    setp.ge.u32 %p2, %r11, {lo};\n    setp.lt.u32 %p3, %r11, {hi};\n    and.pred %p4, %p2, %p3;\n    selp.f32 %f0, %f0, 0f00000000, %p4;\n    add.u32 %r12, %r11, 1;\n    setp.ge.u32 %p5, %r12, {lo};\n    setp.lt.u32 %p6, %r12, {hi};\n    and.pred %p7, %p5, %p6;\n    selp.f32 %f1, %f1, 0f00000000, %p7;")
     if prog.direction == "decode":
         lines.append("    ld.param.u64 %rd30, [out_a_ptr];\n    ld.param.u64 %rd31, [out_b_ptr];\n    st.global.f32 [%rd30], %f0;\n    st.global.f32 [%rd31], %f1;")
     lines.append("    ret;\n}")
@@ -893,17 +978,51 @@ def _e4m3_to_float(u: int) -> float:
     return -v if s else v
 
 
-def eval_codec_micro_program(prog: CodecMicroProgram, buffers: dict[str, Any], *, input_vec: list[float] | None = None) -> tuple[list[float], dict[str, list[int]]]:
+_E4M3_POS_LUT: tuple[float, ...] = tuple(_e4m3_to_float(u) for u in range(127))
+_LLOYD_MAX_G16_REF: tuple[float, ...] = (
+    -2.7326, -2.0690, -1.6180, -1.2562, -0.9424, -0.6568, -0.3881, -0.1284,
+    0.1284, 0.3881, 0.6568, 0.9424, 1.2562, 1.6180, 2.0690, 2.7326,
+)
+_DYADIC_I8_REF: tuple[float, ...] = (-64.0, 0.0, 32.0, 64.0)
+
+
+def _float_to_e4m3(x: float) -> int:
+    sign = 0x80 if x < 0.0 else 0
+    ax = min(abs(float(x)), 448.0)
+    best_u = min(range(127), key=lambda u: abs(_E4M3_POS_LUT[u] - ax))
+    return sign | best_u
+
+
+def _float_to_fp16_u16(x: float) -> tuple[int, float]:
+    clamped = max(-65504.0, min(65504.0, float(x)))
+    u16 = struct.unpack("<H", struct.pack("<e", clamped))[0]
+    val = float(struct.unpack("<e", struct.pack("<H", u16))[0])
+    return int(u16), (val if abs(val) > 0.0 else 1e-8)
+
+
+def _float_to_bf16_u16(x: float) -> int:
+    u = struct.unpack("<I", struct.pack("<f", float(x)))[0]
+    u = (u + 0x7FFF + ((u >> 16) & 1)) & 0xFFFFFFFF
+    return (u >> 16) & 0xFFFF
+
+
+def eval_codec_micro_program(
+    prog: CodecMicroProgram, buffers: dict[str, Any], *, input_vec: list[float] | None = None
+) -> tuple[list[float], dict[str, Any]]:
     """Pure-Python reference interpreter over a 64-element block."""
     env: dict[str, Sequence[float | int]] = {}
-    out_bufs: dict[str, list[int]] = {}
+    out_bufs: dict[str, Any] = {}
+
+    def _get_buf(name: str) -> Any:
+        return out_bufs[name] if name in out_bufs else buffers.get(name, [])
+
     if prog.direction == "encode":
         if input_vec is None or len(input_vec) != 64:
             raise ValueError("eval_codec_micro_program(encode) requires 64-element input_vec")
         env["in_pair"] = [float(x) for x in input_vec]
     for op in prog.ops:
         if isinstance(op, LoadBitsOp):
-            raw, vals, pk = buffers.get(op.buf_name, []), [0] * 64, op.packing
+            raw, vals, pk = _get_buf(op.buf_name), [0] * 64, op.packing
             if pk == "packed_b1":
                 vals = [(int(raw[i >> 3]) >> (i & 7)) & 1 for i in range(64)]
             elif pk == "packed_b2":
@@ -943,23 +1062,32 @@ def eval_codec_micro_program(prog: CodecMicroProgram, buffers: dict[str, Any], *
             elif ak == "FP32":
                 env[op.out] = [float(struct.unpack("<f", struct.pack("<I", u & 0xFFFFFFFF))[0]) for u in src]
             elif ak in ("LUT16", "LUT_I8") and op.lut_buf:
-                env[op.out] = [float(buffers[op.lut_buf][u]) for u in src]
+                lut = _get_buf(op.lut_buf)
+                if not lut:
+                    lut = _DYADIC_I8_REF if ak == "LUT_I8" else _LLOYD_MAX_G16_REF
+                env[op.out] = [float(lut[u % len(lut)]) for u in src]
             else:
                 env[op.out] = [float(u) for u in src]
         elif isinstance(op, ScaleApplyOp):
             src_f = [float(x) for x in env[op.src]]
-            gs = float(buffers[op.row_scale_buf][0]) if (op.row_scale_buf and op.global_scale_mode != "none") else 1.0
+            gs = 1.0
+            if op.row_scale_buf and op.global_scale_mode != "none":
+                rb = _get_buf(op.row_scale_buf)
+                if rb:
+                    gs = float(rb[0])
             out_f = []
+            sb_arr = _get_buf(op.scale_buf) if (op.scale_buf and op.scale_fmt != "none") else []
             for i, xv in enumerate(src_f):
                 sc = 1.0
-                if op.scale_buf and op.scale_fmt != "none":
-                    rs = buffers[op.scale_buf][i // op.block_size]
+                if op.scale_buf and op.scale_fmt != "none" and sb_arr:
+                    rs = sb_arr[i // op.block_size]
                     sc = float(struct.unpack("<e", struct.pack("<H", int(rs) & 0xFFFF))[0]) if (op.scale_fmt == "fp16" and isinstance(rs, int)) else (_e4m3_to_float(int(rs)) if op.scale_fmt == "e4m3" else (math.ldexp(1.0, int(rs) - 127) if op.scale_fmt == "e8m0" else float(rs)))
                 out_f.append(xv * sc * gs)
             env[op.out] = out_f
         elif isinstance(op, DiagonalGaugeOp):
             src_f = [float(x) for x in env[op.src]]
-            env[op.out] = src_f if op.folded_into_norm else [(src_f[i] / float(buffers[op.diag_buf][i])) if op.inverse else (src_f[i] * float(buffers[op.diag_buf][i])) for i in range(64)]
+            db = _get_buf(op.diag_buf)
+            env[op.out] = src_f if (op.folded_into_norm or not db) else [(src_f[i] / float(db[i])) if op.inverse else (src_f[i] * float(db[i])) for i in range(64)]
         elif isinstance(op, OrthoTransformOp):
             cur = [float(x) for x in env[op.src]]
             if op.kind in ("fwht64", "ifwht64", "rad_fwht64", "rad_ifwht64"):
@@ -969,15 +1097,106 @@ def eval_codec_micro_program(prog: CodecMicroProgram, buffers: dict[str, Any], *
                 if op.apply_post_sign and op.rad_sign_mask:
                     cur = [-cur[i] if ((op.rad_sign_mask >> i) & 1) else cur[i] for i in range(64)]
             env[op.out] = cur
+        elif isinstance(op, ResidualSubOp):
+            la, ra = [float(x) for x in env[op.lhs]], [float(x) for x in env[op.rhs]]
+            env[op.dst] = [la[i] - ra[i] for i in range(64)]
+        elif isinstance(op, SliceStratumOp):
+            src_f = [float(x) for x in env[op.src]]
+            lo, hi = int(op.col_start), int(op.col_start) + int(op.col_width)
+            env[op.dst] = [src_f[i] if (lo <= i < hi) else 0.0 for i in range(64)]
         elif isinstance(op, CombineStrataOp):
             srcs = [[float(x) for x in env[s]] for s in op.sources]
-            env[op.out] = (srcs[0] if int(buffers.get(op.selector, 0)) else srcs[1]) if (op.op == "select" and len(srcs) >= 2 and op.selector) else ([sum(s[i] for s in srcs) for i in range(64)] if srcs else [0.0] * 64)
+            if op.op == "select" and len(srcs) >= 2 and op.selector:
+                env[op.out] = srcs[0] if int(buffers.get(op.selector, 0)) else srcs[1]
+            elif op.kind == "block_split" and op.stratum_ranges and len(op.stratum_ranges) == len(srcs):
+                out_v = [0.0] * 64
+                for s_vec, (lo, hi) in zip(srcs, op.stratum_ranges):
+                    for i in range(max(0, int(lo)), min(64, int(hi))):
+                        out_v[i] = s_vec[i]
+                env[op.out] = out_v
+            else:
+                env[op.out] = [sum(s[i] for s in srcs) for i in range(64)] if srcs else [0.0] * 64
         elif isinstance(op, QuantEncodeOp):
             src_f = [float(x) for x in env[op.src]]
+            ak = op.atom_kind
             if op.packing == "u16":
-                out_bufs[op.out_buf] = [(struct.unpack("<I", struct.pack("<f", x))[0] >> 16) & 0xFFFF for x in src_f]
+                out_bufs[op.out_buf] = [_float_to_bf16_u16(x) for x in src_f]
             elif op.packing == "u32":
                 out_bufs[op.out_buf] = [struct.unpack("<I", struct.pack("<f", x))[0] for x in src_f]
+            elif ak == "INT8":
+                amax = max((abs(x) for x in src_f), default=0.0)
+                sc_u16, sc_f = _float_to_fp16_u16(max(amax / 127.0, 1e-8))
+                out_bufs[op.out_buf] = [max(-127, min(127, int(round(x / sc_f)))) & 0xFF for x in src_f]
+                if op.scale_buf:
+                    out_bufs[op.scale_buf] = [sc_u16]
+            elif ak == "INT4":
+                amax = max((abs(x) for x in src_f), default=0.0)
+                sc_u16, sc_f = _float_to_fp16_u16(max(amax / 7.0, 1e-8))
+                q4 = [max(-7, min(7, int(round(x / sc_f)))) & 0xF for x in src_f]
+                out_bufs[op.out_buf] = [q4[2 * i] | (q4[2 * i + 1] << 4) for i in range(32)]
+                if op.scale_buf:
+                    out_bufs[op.scale_buf] = [sc_u16]
+            elif ak == "INT6":
+                amax = max((abs(x) for x in src_f), default=0.0)
+                sc_u16, sc_f = _float_to_fp16_u16(max(amax / 31.0, 1e-8))
+                q6 = [max(0, min(62, int(round(x / sc_f)) + 31)) for x in src_f]
+                words = [0] * 13
+                for lane in range(32):
+                    u12 = (q6[2 * lane] & 63) | ((q6[2 * lane + 1] & 63) << 6)
+                    wi, sh = (lane * 12) >> 5, (lane * 12) & 31
+                    words[wi] |= (u12 << sh) & 0xFFFFFFFF
+                    if sh > 20:
+                        words[wi + 1] |= u12 >> (32 - sh)
+                out_bufs[op.out_buf] = words[:12]
+                if op.scale_buf:
+                    out_bufs[op.scale_buf] = [sc_u16]
+            elif ak == "NVFP4":
+                amax = max((abs(x) for x in src_f), default=0.0)
+                gsc = max(amax / (6.0 * 448.0), 1e-12)
+                e4_scales: list[int] = []
+                nibs: list[int] = []
+                for blk in range(4):
+                    sub = src_f[blk * 16 : (blk + 1) * 16]
+                    bmax = max((abs(x) for x in sub), default=0.0)
+                    sc_u8 = _float_to_e4m3(min(448.0, bmax / (6.0 * gsc)))
+                    sc_val = max(_e4m3_to_float(sc_u8) * gsc, 1e-12)
+                    e4_scales.append(sc_u8)
+                    for x in sub:
+                        z = x / sc_val
+                        nibs.append(min(range(16), key=lambda idx: abs(_E2M1_LUT[idx] - z)))
+                out_bufs[op.out_buf] = [nibs[2 * i] | (nibs[2 * i + 1] << 4) for i in range(32)]
+                if op.scale_buf:
+                    out_bufs[op.scale_buf] = e4_scales
+                if op.row_scale_buf:
+                    out_bufs[op.row_scale_buf] = [gsc]
+            elif ak == "MXFP8":
+                e8_scales: list[int] = []
+                q8: list[int] = []
+                for blk in range(2):
+                    sub = src_f[blk * 32 : (blk + 1) * 32]
+                    bmax = max((abs(x) for x in sub), default=0.0)
+                    exp_i = max(-126, min(127, int(math.ceil(math.log2(max(bmax, 1e-12) / 448.0)))))
+                    sc_val = math.ldexp(1.0, exp_i)
+                    e8_scales.append(exp_i + 127)
+                    for x in sub:
+                        q8.append(_float_to_e4m3(x / sc_val))
+                out_bufs[op.out_buf] = q8
+                if op.scale_buf:
+                    out_bufs[op.scale_buf] = e8_scales
+            elif ak in ("LUT16", "LUT_I8"):
+                lut = _DYADIC_I8_REF if ak == "LUT_I8" else _LLOYD_MAX_G16_REF
+                rms = math.sqrt(sum(x * x for x in src_f) / 64.0)
+                sc_u16, sc_f = _float_to_fp16_u16(max(rms, 1e-8) / (64.0 if ak == "LUT_I8" else 1.0))
+                idxs = [min(range(len(lut)), key=lambda ci: abs(lut[ci] * sc_f - x)) for x in src_f]
+                if op.packing == "packed_b2":
+                    out_bufs[op.out_buf] = [
+                        (idxs[4 * i] & 3) | ((idxs[4 * i + 1] & 3) << 2) | ((idxs[4 * i + 2] & 3) << 4) | ((idxs[4 * i + 3] & 3) << 6)
+                        for i in range(16)
+                    ]
+                else:
+                    out_bufs[op.out_buf] = [(idxs[2 * i] & 0xF) | ((idxs[2 * i + 1] & 0xF) << 4) for i in range(32)]
+                if op.scale_buf:
+                    out_bufs[op.scale_buf] = [sc_u16]
             else:
                 out_bufs[op.out_buf] = [max(-128, min(127, int(round(x)))) & 0xFF for x in src_f]
             env[op.out] = src_f
@@ -1004,14 +1223,22 @@ class StreamLutScaleEpilogueSpec:
     online_monoid_scale_ops: tuple[CodecMicroOp, ...]
     c2_scan_carry_ops: tuple[CodecMicroOp, ...]
     inputs: tuple[BufferSpec, ...]
+    has_residual: bool = False
+    has_carry: bool = False
+    residual_expr: CodecExpr | None = None
+    carry_expr: CodecExpr | None = None
 
 
 def emit_stream_lut_scale_epilogue_spec(codec_expr: CodecExpr, *, prefix: str = "") -> StreamLutScaleEpilogueSpec:
     sl, atom_leaf = None, None
-    needs_fwht = has_diag = has_mmse = False
+    needs_fwht = has_diag = has_mmse = has_residual = has_carry = False
+    residual_expr: CodecExpr | None = None
+    carry_expr: CodecExpr | None = None
     diag_alpha, sparse_k, cur = 0.5, 0, codec_expr
     for _ in range(16):
         if isinstance(cur, WireCodecExpr):
+            if cur.carry_codec is not None:
+                has_carry, carry_expr = True, cur.carry_codec.carry
             cur = cur.payload
         elif isinstance(cur, OrthoWrap):
             needs_fwht, cur = needs_fwht or (cur.basis != IDENTITY_BASIS and bool(cur.basis.is_hadamard)), cur.inner
@@ -1020,9 +1247,9 @@ def emit_stream_lut_scale_epilogue_spec(codec_expr: CodecExpr, *, prefix: str = 
         elif isinstance(cur, SparseOutlierSplit):
             sparse_k, cur = max(sparse_k, int(cur.k_outliers)), cur.bulk
         elif isinstance(cur, ResidualCode):
-            has_mmse, cur = has_mmse or bool(cur.mmse_gauge), cur.base
+            has_mmse, has_residual, residual_expr, cur = has_mmse or bool(cur.mmse_gauge), True, cur.residual, cur.base
         elif isinstance(cur, RecurrentCarryCodec):
-            cur = cur.base
+            has_carry, carry_expr, cur = True, cur.carry, cur.base
         elif isinstance(cur, BlockSplitSum):
             active = [s for s in cur.strata if s.width > 0]
             cur = next((s.codec for s in active if _contains_stream_lut(s.codec)), active[0].codec if active else cur)
@@ -1072,10 +1299,20 @@ def emit_stream_lut_scale_epilogue_spec(codec_expr: CodecExpr, *, prefix: str = 
             ops_out.append(ScaleApplyOp(f"{prefix}{tag}_mmse", ops_out[-1].out, None, "none", 64, mb, "global_f32"))
         return ops_out
     monoid_ops, carry_ops = _ext("acc_raw", "om"), _ext("carry_raw", "c2")
-    if sl is not None:
+    if has_carry and carry_expr is not None:
+        carry_ops.append(ResidualSubOp(f"{prefix}c2_err", "carry_raw", carry_ops[-1].out))
+        carry_ops.append(QuantEncodeOp(f"{prefix}c2_carry_pack", f"{prefix}c2_err", f"{prefix}carry_out", f"{prefix}carry_scale", "INT8", "fp16", 8, "byte", 64))
+    elif sl is not None:
         b = int(sl.bits_per_index)
         carry_ops.append(QuantEncodeOp(f"{prefix}c2_pack", carry_ops[-1].out, f"{prefix}carry_out", sb, "LUT_I8" if sl.codebook_codomain == "int8" else "LUT16", sf, b, _BITS_TO_PACKING[b], bs, rb, gm))
-    return StreamLutScaleEpilogueSpec(sl is not None, int(sl.bits_per_index) if sl else 0, int(sl.stages) if sl else 1, sl.codebook_codomain if sl else "f32", sf, gm, bs, shift, bool(sl and sl.scale_fmt == ScaleFmt.PER_ROW_FP32), needs_fwht, has_mmse, sparse_k > 0, sparse_k, sl.lattice_coset if sl else None, sl.entropy_wrap if sl else None, tuple(monoid_ops), tuple(carry_ops), tuple(in_specs))
+    return StreamLutScaleEpilogueSpec(
+        sl is not None, int(sl.bits_per_index) if sl else 0, int(sl.stages) if sl else 1,
+        sl.codebook_codomain if sl else "f32", sf, gm, bs, shift,
+        bool(sl and sl.scale_fmt == ScaleFmt.PER_ROW_FP32), needs_fwht, has_mmse, sparse_k > 0, sparse_k,
+        sl.lattice_coset if sl else None, sl.entropy_wrap if sl else None,
+        tuple(monoid_ops), tuple(carry_ops), tuple(in_specs),
+        has_residual=has_residual, has_carry=has_carry, residual_expr=residual_expr, carry_expr=carry_expr,
+    )
 
 
 lower_codec_expr_to_micro_ir = lower_codec_expr
@@ -1083,8 +1320,8 @@ lower_codec_expr_to_micro_ir = lower_codec_expr
 __all__ = [
     "BufferSpec", "CodecAirVisitor", "CodecCStyleVisitor", "CodecMicroOp", "CodecMicroProgram",
     "CombineStrataOp", "DequantAtomOp", "DiagonalGaugeOp", "LoadBitsOp", "OrthoTransformOp",
-    "QuantEncodeOp", "ScaleApplyOp", "StreamLutScaleEpilogueSpec", "emit_codec_air_ssa",
-    "emit_codec_air_ssa_i8", "emit_codec_cuda", "emit_codec_msl", "emit_codec_msl_i8",
-    "emit_codec_ptx", "emit_stream_lut_scale_epilogue_spec", "eval_codec_micro_program",
-    "lower_codec_expr", "lower_codec_expr_to_micro_ir",
+    "QuantEncodeOp", "ResidualSubOp", "ScaleApplyOp", "SliceStratumOp", "StreamLutScaleEpilogueSpec",
+    "emit_codec_air_ssa", "emit_codec_air_ssa_i8", "emit_codec_cuda", "emit_codec_msl",
+    "emit_codec_msl_i8", "emit_codec_ptx", "emit_stream_lut_scale_epilogue_spec",
+    "eval_codec_micro_program", "lower_codec_expr", "lower_codec_expr_to_micro_ir",
 ]

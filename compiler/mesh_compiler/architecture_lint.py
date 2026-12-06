@@ -2,7 +2,7 @@
 """Architectural Regression Linter for ``mesh_compiler`` and ``rdma/``.
 
 Pure-Python stdlib static & dispatch-closure verifier (zero ``numpy``, zero
-``torch``, zero ``subprocess``) enforcing 19 Tier-1 ``hard_zero`` invariants
+``torch``, zero ``subprocess``) enforcing 21 Tier-1 ``hard_zero`` invariants
 (including self-contained AST dtype hygiene folded from retired ``dtype_lint.py``)
 and 1 Tier-2 monotonic LoC ratchet (2,000 LoC cap).
 """
@@ -93,6 +93,16 @@ ALLOWED_LOCATOR_ENV_VARS: frozenset[str] = frozenset({
     "SM120_NVRTC_LIB", "TMPDIR", "HOME", "PATH", "CUDA_VISIBLE_DEVICES", "METAL_DEVICE_WRAPPER_TYPE",
 })
 POLICY_ENV_VAR_EXCLUDED_MODULES: frozenset[str] = frozenset()
+FORBIDDEN_COMBINATORIAL_CODEC_SYMBOLS: frozenset[str] = frozenset({
+    "StorageCodec", "STORAGE_CODEC_STRUCTURES", "CODEC_DEFINITIONS",
+    "ExecCodomain", "IMPLEMENTATION_PROFILES", "_WIRE_STRUCTURES", "CODEC_HAD_INT6_PK",
+})
+COMBINATORIAL_CODEC_ALLOWLIST: frozenset[str] = frozenset({"architecture_lint.py"})
+HOST_SYNC_COLLECTIVE_MODULES: frozenset[str] = frozenset({"metal_solved_exec.py", "sm120_backend.py"})
+FORBIDDEN_HOST_SYNC_CALLS: frozenset[str] = frozenset({"commit_and_wait", "memmove"})
+_TRANSFER_DISPATCH_FN_TOKENS: tuple[str, ...] = (
+    "transfer", "collective", "allreduce", "xfer", "tile_publish", "tile_await_fold",
+)
 
 MONOLITH_LOC_DEFAULT_CEILING: int = 2000
 MONOLITH_LOC_SLACK_MARGIN: int = 300
@@ -239,7 +249,7 @@ _MANUAL_CODEC_KWARGS = frozenset({"weight_codec", "mtp_codec", "kv_codec", "act_
 _ALLOW_DTYPE_RE = re.compile(r"mesh-dtype-allow\s*:\s*\S+")
 _PTX_F16_RE = re.compile(r"\.f16\.f16\b|\bmma\.sync\.[^\n\"']*\.f16\b")
 _TA_FP16_RE = re.compile(r"\bTensorAtom\.FP16\b")
-_ADMITTED_ABI_RE = re.compile(r"\b(?:ScaleFmt\.BLK64_FP16(?:_ZP)?|SparseDtype\.FP16|ExecCodomain\.MPP_F16|MPP_F16(?:_CODECS)?|MG_DTYPE_F16|MG_WIRE_WRITE_F16|BLK64_FP16(?:_ZP)?)\b")
+_ADMITTED_ABI_RE = re.compile(r"\b(?:ScaleFmt\.BLK64_FP16(?:_ZP)?|SparseDtype\.FP16|MPP_F16(?:_CODECS)?|MG_DTYPE_F16|MG_WIRE_WRITE_F16|BLK64_FP16(?:_ZP)?)\b")
 _SCALE_CTX_RE = re.compile(r"(?i)\b(?:w_scale|scales_raw|scales|scale_f16|blk_scale|scale_trailer|trailer|blk64_fp16|w_min|scale_ptr|d_scale|s_f16)\b")
 
 
@@ -453,6 +463,55 @@ def _vis_policy_env(mod: _ModuleEntry) -> list[tuple[int, str]]:
             key, kind = n.left.value, "'...' in os.environ"
         if key is not None and key not in ALLOWED_LOCATOR_ENV_VARS:
             out.append((int(getattr(n, "lineno", 0)), f"forbidden policy env var '{key}' read via {kind} (use explicit solver/API parameter)"))
+    return out
+
+
+def _vis_combinatorial_codec_tables(mod: _ModuleEntry) -> list[tuple[int, str]]:
+    seen: set[tuple[int, str]] = set()
+    out: list[tuple[int, str]] = []
+
+    def _rec(ln: int, sym: str, kind: str) -> None:
+        if sym in FORBIDDEN_COMBINATORIAL_CODEC_SYMBOLS and (ln, sym) not in seen:
+            seen.add((ln, sym))
+            out.append((ln, f"forbidden flat combinatorial codec {kind} '{sym}'; use compositional CodecExpr"))
+
+    for n in ast.walk(mod.tree):
+        ln = int(getattr(n, "lineno", 0))
+        if isinstance(n, ast.ClassDef):
+            _rec(ln, n.name, "class")
+        elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            _rec(ln, n.name, "function")
+        elif isinstance(n, ast.Name):
+            _rec(ln, n.id, "reference")
+        elif isinstance(n, ast.Attribute):
+            _rec(ln, n.attr, "attribute")
+        elif isinstance(n, ast.alias):
+            _rec(ln, n.name, "import")
+            if n.asname:
+                _rec(ln, n.asname, "import alias")
+        elif isinstance(n, ast.arg):
+            _rec(ln, n.arg, "parameter")
+    return out
+
+
+def _vis_host_sync_collectives(mod: _ModuleEntry) -> list[tuple[int, str]]:
+    out: list[tuple[int, str]] = []
+    seen: set[tuple[int, str]] = set()
+    for fn in ast.walk(mod.tree):
+        if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        lname = fn.name.lower()
+        if fn.name != "_compile_transfer_op" and not any(tok in lname for tok in _TRANSFER_DISPATCH_FN_TOKENS):
+            continue
+        for n in ast.walk(fn):
+            if not isinstance(n, ast.Call):
+                continue
+            callee = n.func.id if isinstance(n.func, ast.Name) else (n.func.attr if isinstance(n.func, ast.Attribute) else None)
+            if callee in FORBIDDEN_HOST_SYNC_CALLS:
+                ln = int(getattr(n, "lineno", 0))
+                if (ln, callee) not in seen:
+                    seen.add((ln, callee))
+                    out.append((ln, f"forbidden host-sync collective call '{callee}(...)' inside '{fn.name}'"))
     return out
 
 
@@ -724,7 +783,7 @@ def _check_monolith_loc_ratchet(modules: Sequence[_ModuleEntry], *, strict_ratch
 
 
 def run_architecture_lint(*, repo_root: Path | None = None, strict_ratchets: bool = False, check_dispatch_closure: bool = True) -> ArchitectureLintReport:
-    """Run all 20 architectural regression rules (19 hard_zero + 1 ratchet)."""
+    """Run all 22 architectural regression rules (21 hard_zero + 1 ratchet)."""
     t0 = time.perf_counter()
     root = (repo_root or default_repo_root()).resolve()
     mc_dir = root / "compiler" / "mesh_compiler"
@@ -749,6 +808,8 @@ def run_architecture_lint(*, repo_root: Path | None = None, strict_ratchets: boo
         _check_dtype_hygiene_in_solvers(modules),
         _check_zero_core_ir_backend_imports(modules),
         _scan_modules("no_policy_env_var_overrides", modules, include=lambda m: m.name not in POLICY_ENV_VAR_EXCLUDED_MODULES and not _is_test_mod(m.name), prefilter=lambda s: "environ" in s or "getenv" in s, collect=_vis_policy_env, detail=f"0 policy env-var overrides ({len(ALLOWED_LOCATOR_ENV_VARS)} locator keys allowlisted)"),
+        _scan_modules("zero_combinatorial_codec_tables", modules, include=lambda m: m.name not in COMBINATORIAL_CODEC_ALLOWLIST, prefilter=lambda s: any(sym in s for sym in FORBIDDEN_COMBINATORIAL_CODEC_SYMBOLS), collect=_vis_combinatorial_codec_tables, detail="0 flat combinatorial codec tables/enums across compiler/mesh_compiler/*.py"),
+        _scan_modules("zero_host_sync_collectives", modules, include=lambda m: m.name in HOST_SYNC_COLLECTIVE_MODULES, prefilter=lambda s: any(c in s for c in FORBIDDEN_HOST_SYNC_CALLS), collect=_vis_host_sync_collectives, detail="0 commit_and_wait/memmove host drains inside collective/transfer dispatch paths"),
         _check_zero_retired_legacy_modules(root),
         _check_monolith_loc_ratchet(modules, strict_ratchets=strict_ratchets),
     )
@@ -770,10 +831,12 @@ def main(argv: Sequence[str] | None = None) -> int:
 __all__ = [
     "ALLOWED_LOCATOR_ENV_VARS", "ArchitectureLintReport", "BACKEND_MODULE_EXACT",
     "BACKEND_MODULE_PREFIXES", "BROAD_EXCEPTION_NAMES", "CODEC_UNWRAP_ALLOWLIST",
-    "CORE_HW_FREE_MODULES", "CSRC_SOURCE_EXTENSIONS", "DIRECT_EMITTER_ALLOWLIST",
-    "DIRECT_EMITTER_FUNCTIONS", "EAGER_TORCH_COMPUTE_OPS", "FORBIDDEN_OPT_IN_SOLVER_FLAGS",
-    "LintViolation", "MG_OP_DEF_ALLOWLIST", "MONOLITH_LOC_BASELINES",
-    "MONOLITH_LOC_DEFAULT_CEILING", "MONOLITH_LOC_SLACK_MARGIN", "OPT_IN_SOLVER_FLAG_ALLOWLIST",
+    "COMBINATORIAL_CODEC_ALLOWLIST", "CORE_HW_FREE_MODULES", "CSRC_SOURCE_EXTENSIONS",
+    "DIRECT_EMITTER_ALLOWLIST", "DIRECT_EMITTER_FUNCTIONS", "EAGER_TORCH_COMPUTE_OPS",
+    "FORBIDDEN_COMBINATORIAL_CODEC_SYMBOLS", "FORBIDDEN_HOST_SYNC_CALLS",
+    "FORBIDDEN_OPT_IN_SOLVER_FLAGS", "HOST_SYNC_COLLECTIVE_MODULES", "LintViolation",
+    "MG_OP_DEF_ALLOWLIST", "MONOLITH_LOC_BASELINES", "MONOLITH_LOC_DEFAULT_CEILING",
+    "MONOLITH_LOC_SLACK_MARGIN", "OPT_IN_SOLVER_FLAG_ALLOWLIST",
     "POLICY_ENV_VAR_EXCLUDED_MODULES", "RAW_SASSER_ALLOWLIST", "RDMA_SOURCE_EXTENSIONS",
     "RETIRED_LEGACY_MODULES", "RuleReport", "SINGLE_FX_LIFTER_ALLOWLIST",
     "SKU_MAGIC_ALLOWLIST", "SKU_MAGIC_COMPARE_STRINGS", "SKU_MAGIC_FLOATS",

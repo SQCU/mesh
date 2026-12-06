@@ -12,8 +12,14 @@ from typing import TYPE_CHECKING, Any
 
 from .algebra import ALG_C0_COMM, ALG_C1_LIFTED, ALG_NONE, RED_NONE, RED_ONLINE_SOFTMAX_F32, RED_SUM_F32
 from .bisim_rewrites import run_weak_bisim_rewrites
-from .codec_algebra import ATOM_FP8_E4M3, ATOM_INT4, ATOM_INT6, ATOM_INT8, ATOM_WIRE_BF16, RAD_FWHT64_BASIS, CodecExpr, OrthoWrap, WireCodecExpr
-from .codec_algebra import CODEC_DEFINITIONS, STORAGE_CODEC_STRUCTURES, EffectSpec, EquivalenceWitness, KVViewMode, KVViewSpec, NoFeasiblePlanError, StorageCodec
+from .codec_algebra import (
+    ATOM_FP4_E2M1, ATOM_FP8_E4M3, ATOM_INT4, ATOM_INT6, ATOM_INT8, ATOM_WIRE_BF16,
+    RAD_FWHT64_BASIS, BlockSplitSum, CodecExpr, EffectSpec, EquivalenceWitness,
+    KVViewMode, KVViewSpec, NoFeasiblePlanError, OrthoWrap, SparseOutlierSplit,
+    WireCodecExpr, codec_expr_structure, codec_expr_to_wire_codec_name, effective_bpe,
+    evaluate_operator_moments, infer_wire_codec_expr, make_fractional_rope_kv_codec,
+    make_lm_head_block_split_codec, select_wire_codec_expr, synthesize_codec_frontier,
+)
 from .hardware_model import ClusterGraph, HwOperand, derive_cut_comm_cost, derive_heterogeneous_shares, derive_local_linear_cost
 from .numerics_ir import IRNode, MeshIRGraph
 from .placement_ir import (
@@ -25,12 +31,31 @@ from .tile_monoid_ir import TileTransferGraph, pass_schedule_prefix_scan_c2
 from .topology import AcyclicDirectSchedule, TopologyGraph, solve_acyclic_direct_phases
 from .wave_arena_ir import (
     ModelWeightSpec, TenancyConfig, VRAMBreakdown, WorkloadRegime,
-    compute_vram_breakdown, ipc_peer_workspace, kv_slot_bytes_per_head,
+    compute_vram_breakdown, ipc_peer_workspace,
 )
 
 if TYPE_CHECKING:
     from .graph_solver import AdjointSchedulePlan, EGraphOptimizedCommPlan, JointSolvedPlan
     from .magnitude_ir import AlgIR
+
+
+def _resolve_stratum_codec(codec: str | CodecExpr, *, head_dim: int = 512, hidden_size: int = 2816) -> CodecExpr:
+    if isinstance(codec, CodecExpr):
+        return codec
+    low = str(codec).strip().lower()
+    if "blocksplit" in low and "rope" in low:
+        return make_fractional_rope_kv_codec(head_dim)
+    if "blocksplit" in low or "lm_head" in low:
+        return make_lm_head_block_split_codec(hidden_size)
+    if "kalomaze" in low or "bs46" in low:
+        return make_fractional_rope_kv_codec(head_dim)
+    return infer_wire_codec_expr(codec, -1.0, "fwht64" if ("had" in low or "lut" in low) else "id")
+
+
+def _kv_slot_bytes(codec: str | CodecExpr, head_dim: int, *, is_keqv: bool) -> int:
+    expr = _resolve_stratum_codec(codec, head_dim=head_dim)
+    nv = 1 if is_keqv else 2
+    return max(64, int(round(nv * head_dim * effective_bpe(expr) / 8.0)))
 
 
 @dataclass(frozen=True)
@@ -55,16 +80,23 @@ class QualityBudgetReport:
     passes: bool
 
 
-def evaluate_quality_budget(tenancy: TenancyConfig, wire_codec: str, contract: QualityBudgetContract, *, has_wire_collectives: bool) -> QualityBudgetReport:
-    sw, gl, hd, wr = (CODEC_DEFINITIONS[c] for c in (tenancy.sliding_kv_codec, tenancy.global_kv_codec, tenancy.lm_head_codec, wire_codec))
-    hd_kl = 0.0 if tenancy.lm_head_codec in ("bf16", "lm_head_bs_lt8_v1") else hd.kl_ref
-    wr_kl = wr.kl_ref if has_wire_collectives else 0.0
-    tot_kl = contract.w_sliding_kv * sw.kl_ref + contract.w_global_kv * gl.kl_ref + contract.w_lm_head * hd_kl + contract.w_wire_comm * wr_kl
+def evaluate_quality_budget(tenancy: TenancyConfig, wire_codec: str | CodecExpr, contract: QualityBudgetContract, *, has_wire_collectives: bool) -> QualityBudgetReport:
+    sw_e = _resolve_stratum_codec(tenancy.sliding_kv_codec)
+    gl_e = _resolve_stratum_codec(tenancy.global_kv_codec)
+    hd_e = _resolve_stratum_codec(tenancy.lm_head_codec)
+    wr_e = _resolve_stratum_codec(wire_codec)
+    sw, gl, hd, wr = (evaluate_operator_moments(e) for e in (sw_e, gl_e, hd_e, wr_e))
+    sw_kl, gl_kl = sw.analytical_kl(depth_L=1), gl.analytical_kl(depth_L=1)
+    hd_kl = 0.0 if (tenancy.lm_head_codec == "bf16" or isinstance(hd_e, BlockSplitSum)) else hd.analytical_kl(depth_L=1)
+    wr_tag = codec_expr_to_wire_codec_name(wr_e)
+    wr_kl = wr.analytical_kl(depth_L=1) if has_wire_collectives else 0.0
+    tot_kl = contract.w_sliding_kv * sw_kl + contract.w_global_kv * gl_kl + contract.w_lm_head * hd_kl + contract.w_wire_comm * wr_kl
     margins = [sw.snr_db - contract.min_sliding_kv_snr_db, gl.snr_db - contract.min_global_kv_snr_db, (100.0 if tenancy.lm_head_codec == "bf16" else hd.snr_db) - contract.min_lm_head_snr_db]
-    if has_wire_collectives and wire_codec != "bf16":
+    if has_wire_collectives and wr_tag != "bf16":
         margins.append(wr.snr_db - contract.min_wire_snr_db)
     mm = min(margins)
-    strata = (("sliding_kv", tenancy.sliding_kv_codec, sw.kl_ref, sw.snr_db), ("global_kv", tenancy.global_kv_codec, gl.kl_ref, gl.snr_db), ("lm_head", tenancy.lm_head_codec, hd_kl, hd.snr_db), ("wire_comm", wire_codec if has_wire_collectives else "none", wr_kl, wr.snr_db))
+    wr_lbl = wr_tag if has_wire_collectives else "none"
+    strata = (("sliding_kv", str(tenancy.sliding_kv_codec), sw_kl, sw.snr_db), ("global_kv", str(tenancy.global_kv_codec), gl_kl, gl.snr_db), ("lm_head", str(tenancy.lm_head_codec), hd_kl, hd.snr_db), ("wire_comm", wr_lbl, wr_kl, wr.snr_db))
     return QualityBudgetReport(tot_kl, contract.max_total_kl, mm, strata, tot_kl <= contract.max_total_kl and mm >= 0.0)
 
 
@@ -82,7 +114,7 @@ class RuntimeCapabilityMatrix:
     allow_mesh_ipc_p2p: bool = False
     allow_experimental_wire_codecs: bool = False
     allow_metal_rdma_ep: bool = False
-    metal_wire_codecs: tuple[str, ...] = ("bf16", "had_int8", "had_int6_pk")
+    metal_wire_codecs: tuple[str, ...] = ("bf16", "had8", "had6_pk", "had4", "nvfp4_pk", "sp2_had4", "had_int8", "had_int6_pk")
 
     def backends(self, assign: AxisAssignment, mesh: DeviceMesh) -> tuple[str, ...]:
         if mesh.group_size(assign.cp_axes) != 1:
@@ -100,11 +132,12 @@ class RuntimeCapabilityMatrix:
                 return ("mesh_ipc_p2p",)
         return ("metal_rdma_ep",) if is_rdma else ("ag_rs_bf16",)
 
-    def admits_wire(self, backend: str, wire: str) -> bool:
-        c = CODEC_DEFINITIONS.get(wire)
+    def admits_wire(self, backend: str, wire: str | CodecExpr) -> bool:
+        expr = _resolve_stratum_codec(wire)
+        tag = codec_expr_to_wire_codec_name(expr)
         if backend == "metal_rdma_ep":
-            return self.allow_metal_rdma_ep and wire in self.metal_wire_codecs and (wire == "bf16" or (c is not None and c.family == "metal_activation_wire"))
-        return wire == "bf16" or (self.allow_experimental_wire_codecs and backend != "ag_rs_bf16" and c is not None and c.family == "activation_wire")
+            return self.allow_metal_rdma_ep and (tag == "bf16" or tag in self.metal_wire_codecs or str(wire) in self.metal_wire_codecs)
+        return tag == "bf16" or (self.allow_experimental_wire_codecs and backend != "ag_rs_bf16" and effective_bpe(expr) <= 16.0)
 
 
 def enumerate_axis_assignments(mesh: DeviceMesh) -> tuple[AxisAssignment, ...]:
@@ -151,9 +184,12 @@ def build_typed_layer_graph(assign: AxisAssignment, tenancy: TenancyConfig, wire
     o_in = replace(a_out, reduction=ReductionState.concrete())
     tp_part = TensorType(("B", h), dp, ReductionState.partial_sum(*assign.tp_axes) if assign.tp_axes else ReductionState.concrete())
 
+    kv_expr = _resolve_stratum_codec(kv_c, head_dim=hd)
+    kv_bases = kv_expr.unwrap_transforms().ortho_bases
+    kv_basis_val = kv_bases[0].kind.value if kv_bases else ("rademacher_fwht" if isinstance(kv_expr, BlockSplitSum) else "none")
     nlist = [
         TypedIRNode("rms1", OpAlgebraicKind.ROW_REDUCE_NONLINEAR, ("x_in",), "h1", (t_h,), t_h),
-        TypedIRNode("paged_attn", OpAlgebraicKind.PAGED_ATTENTION, ("h1",), "attn_o", (t_h,), a_out, attrs={"kv_codec": kv_c, "kv_basis": CODEC_DEFINITIONS[kv_c].basis.kind.value, "independent_kv": not keqv}),
+        TypedIRNode("paged_attn", OpAlgebraicKind.PAGED_ATTENTION, ("h1",), "attn_o", (t_h,), a_out, attrs={"kv_codec": kv_c, "kv_codec_expr": kv_expr, "kv_basis": kv_basis_val, "independent_kv": not keqv}),
         TypedIRNode("o_proj", OpAlgebraicKind.CONTRACTION, ("attn_o",), "o_out", (o_in,), tp_part, wire_codec=wire_codec),
         TypedIRNode("rms2", OpAlgebraicKind.ROW_REDUCE_NONLINEAR, ("o_out",), "h2", (t_h,), t_h, wire_codec=wire_codec),
         TypedIRNode("dense_mlp", OpAlgebraicKind.CONTRACTION, ("h2",), "mlp_out", (t_h,), tp_part, wire_codec=wire_codec),
@@ -307,16 +343,19 @@ def _estimate_regime_metrics(
         moe_ms = 0.0
 
     eff_sw, q_am = (min(reg.ctx_len, model.sliding_window) if model.sliding_window > 0 else reg.ctx_len), min(8.0, float(reg.query_tokens_per_seq))
+    sw_expr = _resolve_stratum_codec(tenancy.sliding_kv_codec, head_dim=model.sliding_head_dim)
+    gl_expr = _resolve_stratum_codec(tenancy.global_kv_codec, head_dim=model.global_head_dim)
+    hd_expr = _resolve_stratum_codec(tenancy.lm_head_codec, hidden_size=model.hidden_size)
     sw_ms = 0.0
     if model.num_sliding_layers > 0 and model.sliding_kv_heads > 0:
-        sw_kb = model.num_sliding_layers * bs_rep * (eff_sw / tenancy.cp_size) * max(1, model.sliding_kv_heads // tenancy.tp_dense) * kv_slot_bytes_per_head(tenancy.sliding_kv_codec, model.sliding_head_dim, is_keqv=False) * (reg.query_tokens_per_seq / q_am)
-        sw_ms = (sw_kb / (hbw * 0.715 * 1e6) + (0.23 if reg.query_tokens_per_seq == 1 else 0.35 * (reg.query_tokens_per_seq / 8.0))) if tenancy.sliding_kv_codec in ("sw_had6_v1", "sw_had4_v1") else (sw_kb / (hbw * 0.547 * 1e6) + 0.85)
+        sw_kb = model.num_sliding_layers * bs_rep * (eff_sw / tenancy.cp_size) * max(1, model.sliding_kv_heads // tenancy.tp_dense) * _kv_slot_bytes(sw_expr, model.sliding_head_dim, is_keqv=False) * (reg.query_tokens_per_seq / q_am)
+        sw_ms = (sw_kb / (hbw * 0.715 * 1e6) + (0.23 if reg.query_tokens_per_seq == 1 else 0.35 * (reg.query_tokens_per_seq / 8.0))) if effective_bpe(sw_expr) <= 6.5 else (sw_kb / (hbw * 0.547 * 1e6) + 0.85)
     gl_ms = 0.0
     if model.num_global_layers > 0 and model.global_kv_heads > 0:
-        gl_kb = model.num_global_layers * bs_rep * (reg.ctx_len / tenancy.cp_size) * max(1, model.global_kv_heads // tenancy.tp_dense) * kv_slot_bytes_per_head(tenancy.global_kv_codec, model.global_head_dim, is_keqv=model.global_k_eq_v) * (reg.query_tokens_per_seq / q_am)
-        gl_bw = hbw * (0.435 if tenancy.global_kv_codec == "keqv_kalomaze_v1" else (0.681 if tenancy.global_kv_codec == "keqv_bs46_v1" else 0.659))
+        gl_kb = model.num_global_layers * bs_rep * (reg.ctx_len / tenancy.cp_size) * max(1, model.global_kv_heads // tenancy.tp_dense) * _kv_slot_bytes(gl_expr, model.global_head_dim, is_keqv=model.global_k_eq_v) * (reg.query_tokens_per_seq / q_am)
+        gl_bw = hbw * (0.681 if isinstance(gl_expr, BlockSplitSum) else 0.659)
         gl_ms = gl_kb / (gl_bw * 1e6) + 0.32
-    lm_w = (model.embed_and_head_bytes / tenancy.tp_dense) * ((5.89 / 16.0) if tenancy.lm_head_codec == "lm_head_bs_lt8_v1" else 1.0)
+    lm_w = (model.embed_and_head_bytes / tenancy.tp_dense) * (effective_bpe(hd_expr) / 16.0)
     lm_ms = max(lm_w / (mbw * 1e6), (bs_rep * 2.0 * model.vocab_size * h / tenancy.tp_dense) / (max(bf16_tf * 1.43, ref.alu_f32_tflops) * 1e9)) + 0.08
 
     pay, comm_us, colls = mt * h * 2, 0.0, 0
@@ -346,15 +385,18 @@ def _estimate_regime_metrics(
 def solve_cluster_plans(
     model: ModelWeightSpec, mesh: DeviceMesh, regimes: tuple[WorkloadRegime, ...], *,
     quality_contract: QualityBudgetContract | None = None, sliding_kv_candidates: tuple[str, ...] | None = None,
-    global_kv_candidates: tuple[str, ...] | None = None, lm_head_candidates: tuple[str, ...] = ("bf16", "lm_head_bs_lt8_v1"),
-    wire_codec_candidates: tuple[str, ...] = ("bf16", "had_int6_wire_v1", "sel_top2_had_int4_wire_v1"),
+    global_kv_candidates: tuple[str, ...] | None = None, lm_head_candidates: tuple[str, ...] | None = None,
+    wire_codec_candidates: tuple[str, ...] = ("bf16", "had6_pk", "sp2_had4", "nvfp4_pk"),
     assignments: tuple[AxisAssignment, ...] | None = None, capabilities: RuntimeCapabilityMatrix | None = None, dma_caps: Any = None,
 ) -> list[ClusterPlan]:
     if not regimes:
         raise ValueError("regimes must be non-empty")
     caps, qc = capabilities or RuntimeCapabilityMatrix(), quality_contract or QualityBudgetContract()
-    sw_cands = sliding_kv_candidates or (("kv_fp8_v1", "sw_had6_v1", "sw_had4_v1") if model.num_sliding_layers > 0 else ("bf16",))
-    gl_cands = global_kv_candidates or (("keqv_had6_v1", "keqv_bs46_v1", "keqv_kalomaze_v1") if model.global_k_eq_v else ("kv_fp8_v1", "bf16"))
+    sw_cands = sliding_kv_candidates or (("fp8", "had6_pk", "had4") if model.num_sliding_layers > 0 else ("bf16",))
+    gl_bs_lbl = make_fractional_rope_kv_codec(model.global_head_dim).label()
+    gl_cands = global_kv_candidates or (("had6_pk", gl_bs_lbl) if model.global_k_eq_v else ("fp8", "bf16"))
+    hd_bs_lbl = make_lm_head_block_split_codec(model.hidden_size).label()
+    hd_cands = lm_head_candidates or ("bf16", hd_bs_lbl)
     if assignments is not None:
         cands = assignments
     else:
@@ -383,9 +425,7 @@ def solve_cluster_plans(
             if not caps.admits_wire(backend, wr) or (not has_comm and wr != "bf16"):
                 continue
             ws = ipc_peer_workspace(max(((r.batch_seqs + dp - 1) // dp) * r.query_tokens_per_seq for r in regimes), ep, wr, hidden=model.hidden_size, top_k=model.moe_topk) if backend == "mesh_ipc_p2p" else None
-            for sw, gl, hd in product(sw_cands, gl_cands, lm_head_candidates):
-                if hd not in ("bf16", "lm_head_bs_lt8_v1"):
-                    continue
+            for sw, gl, hd in product(sw_cands, gl_cands, hd_cands):
                 ten = TenancyConfig(tp, ep, cp, dp, sw, gl, hd, ep_backend=backend, ipc_workspace=ws)
                 if any(not compute_vram_breakdown(model, ten, mesh, r).fits for r in regimes):
                     continue
@@ -398,7 +438,11 @@ def solve_cluster_plans(
                 mets = [_estimate_regime_metrics(model, assign, ten, moe_side, mesh, r, sw_rw.edge_morphisms, gl_rw.edge_morphisms) for r in regimes]
                 if any(r.latency_sla_ms is not None and m.step_ms > r.latency_sla_ms for r, m in zip(regimes, mets)):
                     continue
-                wits = (*sw_rw.witnesses, *gl_rw.witnesses, EquivalenceWitness("truth_relative_refinement" if hd == "lm_head_bs_lt8_v1" else "bounded_rounding", f"lm_head:{hd}", CODEC_DEFINITIONS[hd].snr_db, 0.0), EquivalenceWitness("approx_variant", f"kv:{gl}+{sw}_wire:{wr}", min(CODEC_DEFINITIONS[sw].snr_db, CODEC_DEFINITIONS[gl].snr_db), qrep.total_weighted_kl))
+                hd_m = evaluate_operator_moments(_resolve_stratum_codec(hd, hidden_size=model.hidden_size))
+                sw_m = evaluate_operator_moments(_resolve_stratum_codec(sw, head_dim=model.sliding_head_dim))
+                gl_m = evaluate_operator_moments(_resolve_stratum_codec(gl, head_dim=model.global_head_dim))
+                is_bs_hd = isinstance(_resolve_stratum_codec(hd, hidden_size=model.hidden_size), BlockSplitSum)
+                wits = (*sw_rw.witnesses, *gl_rw.witnesses, EquivalenceWitness("truth_relative_refinement" if is_bs_hd else "bounded_rounding", f"lm_head:{hd}", hd_m.snr_db, 0.0), EquivalenceWitness("approx_variant", f"kv:{gl}+{sw}_wire:{wr}", min(sw_m.snr_db, gl_m.snr_db), qrep.total_weighted_kl))
                 feasible.append(ClusterPlan(
                     "mesh_cluster_plan_v1", model.model_id, f"{assign.label}|{gl}+{sw}|{hd}|w={wr}|ep={backend}", assign, ten, wr, mesh,
                     tuple((u, v, m) for (u, v), m in sw_rw.edge_morphisms.items() if m),
@@ -430,7 +474,7 @@ class HeterogeneousCutPlan:
 class HeterogeneousClusterPlan:
     connected: bool
     tight_subgroups: tuple[tuple[object, ...], ...]
-    node_weight_codecs: dict[object, StorageCodec]
+    node_weight_codecs: dict[object, CodecExpr]
     node_shares: dict[object, float]
     node_local_us: dict[object, float]
     subgroup_plans: tuple[HeterogeneousCutPlan, ...]
@@ -459,30 +503,46 @@ def solve_cluster_acyclic_direct_schedule(cluster_or_mesh: ClusterGraph | Device
 def solve_heterogeneous_cluster_plan(
     cluster: ClusterGraph, *, m: int, n_total: int, k: int, total_resident_bytes: float = 0.0,
     max_weight_kl: float = 0.015, max_wire_kl: float = 0.010,
-    candidate_weight_codecs: tuple[StorageCodec, ...] = (StorageCodec.HAD_INT8, StorageCodec.SEL2_HAD_INT6, StorageCodec.HAD_INT6, StorageCodec.SEL2_HAD_INT4, StorageCodec.NVFP4, StorageCodec.MXFP8, StorageCodec.BF16),
-    candidate_wire_codecs: tuple[str, ...] = ("bf16", "had_int8_wire_v1", "had_int6_wire_v1", "router_subspace_5b_v1", "router_subspace_7b_v1"),
+    candidate_weight_codecs: tuple[CodecExpr, ...] | None = None,
+    candidate_wire_codecs: tuple[CodecExpr | str, ...] | None = None,
     basis_hoisted: bool = True, dma_caps: Any = None,
 ) -> HeterogeneousClusterPlan:
     ids = cluster.node_ids
     if not cluster.is_connected(ids):
         raise NoFeasiblePlanError(f"ClusterGraph {ids} is disconnected")
     tight, probe_n = cluster.discover_tight_subgroups(), max(64, n_total // max(1, len(ids)))
-    ncodecs: dict[object, StorageCodec] = {}
+    ncodecs: dict[object, CodecExpr] = {}
     for nid in ids:
         arch = cluster.node_arch(nid)
-        elig = [
-            sc for sc in candidate_weight_codecs
-            if sc in STORAGE_CODEC_STRUCTURES and STORAGE_CODEC_STRUCTURES[sc].kl_ref <= max_weight_kl
-        ] if hasattr(next(iter(STORAGE_CODEC_STRUCTURES.values()), None), "kl_ref") else [
-            sc for sc in candidate_weight_codecs if sc in STORAGE_CODEC_STRUCTURES
-        ]
-        ncodecs[nid] = min(elig, key=lambda sc: derive_local_linear_cost(arch, STORAGE_CODEC_STRUCTURES[sc], m, probe_n, k, basis_hoisted=basis_hoisted).time_us) if elig else StorageCodec.BF16
-    nstructs = {nid: STORAGE_CODEC_STRUCTURES[c] for nid, c in ncodecs.items()}
+        if candidate_weight_codecs is not None:
+            pool_w: Sequence[CodecExpr] = candidate_weight_codecs
+        else:
+            fr = synthesize_codec_frontier(arch, max_bulk_bpe=4.5, allow_high_prec_fallback=True, m=m, n=probe_n, k=k)
+            pool_w = tuple(pt.expr for pt in fr) or (ATOM_WIRE_BF16,)
+        elig = [ex for ex in pool_w if evaluate_operator_moments(ex).analytical_kl(depth_L=1) <= max_weight_kl] or list(pool_w)
+        ncodecs[nid] = min(elig, key=lambda ex: derive_local_linear_cost(arch, codec_expr_structure(ex), m, probe_n, k, basis_hoisted=basis_hoisted).time_us)
+    nstructs = {nid: codec_expr_structure(c) for nid, c in ncodecs.items()}
     shares = derive_heterogeneous_shares(cluster, ids, nstructs, m=m, n_total=n_total, k=k, total_resident_bytes=total_resident_bytes)
     lus = {nid: round(derive_local_linear_cost(cluster.node_arch(nid), nstructs[nid], m, max(64, int(round(n_total * shares[nid]))), k, basis_hoisted=basis_hoisted).time_us, 3) for nid in ids}
 
     def _best_wire(sub: tuple[object, ...], role: str) -> HeterogeneousCutPlan:
-        scored = [(derive_cut_comm_cost(cluster, sub, m * k, CODEC_DEFINITIONS[w].codec_structure(), op_kind="allreduce", shares=shares, basis_hoisted=basis_hoisted and CODEC_DEFINITIONS[w].basis.is_hadamard), w) for w in candidate_wire_codecs if CODEC_DEFINITIONS[w].kl_ref <= max_wire_kl]
+        if candidate_wire_codecs is not None:
+            w_exprs = [_resolve_stratum_codec(w) for w in candidate_wire_codecs]
+        else:
+            arch0 = cluster.node_arch(sub[0])
+            bn = max(0.1, cluster.topology.bottleneck_rate_gbs(sub))
+            lat = cluster.subgroup_diameter_us(sub)
+            sel = select_wire_codec_expr(max(128, int(m) * int(k) * 2), bn, lat, node=arch0, max_kl=max_wire_kl)
+            w_exprs = [sel.payload, ATOM_WIRE_BF16, OrthoWrap(RAD_FWHT64_BASIS, SparseOutlierSplit(2, 64, ATOM_WIRE_BF16, ATOM_INT4)), OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT6), OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT8)]
+        scored = []
+        for ex in w_exprs:
+            if evaluate_operator_moments(ex).analytical_kl(depth_L=1) <= max_wire_kl + 1e-12:
+                has_had = any(b.is_hadamard for b in ex.unwrap_transforms().ortho_bases)
+                cost = derive_cut_comm_cost(cluster, sub, m * k, codec_expr_structure(ex), op_kind="allreduce", shares=shares, basis_hoisted=basis_hoisted and has_had)
+                scored.append((cost, codec_expr_to_wire_codec_name(ex)))
+        if not scored:
+            cost = derive_cut_comm_cost(cluster, sub, m * k, codec_expr_structure(ATOM_WIRE_BF16), op_kind="allreduce", shares=shares, basis_hoisted=False)
+            scored.append((cost, "bf16"))
         bc, bw = min(scored, key=lambda x: x[0].time_us)
         return HeterogeneousCutPlan(sub, role, round(bc.bottleneck_gbs, 2), round(cluster.subgroup_diameter_us(sub), 2), bw, round(bc.time_us, 3))
 

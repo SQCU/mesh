@@ -19,10 +19,10 @@ from .basis_gauge_types import (
 )
 from .codec_algebra import (
     ATOM_FP4_E2M1, ATOM_FP8_E4M3, ATOM_INT6, ATOM_WIRE_BF16,
-    CODEC_DEFINITIONS, IDENTITY_BASIS, RAD_FWHT64_BASIS, CodecExpr,
-    DiagonalGauge, EquivalenceWitness, KVViewMode, OrthoWrap, WireCodecExpr,
-    can_absorb_ortho_into_weight, effective_bpe, evaluate_operator_moments,
-    is_homomorphic_for_monoid, is_ortho_invariant_op,
+    IDENTITY_BASIS, RAD_FWHT64_BASIS, BlockSplitSum, CodecExpr,
+    DiagonalGauge, EquivalenceWitness, KVCacheCodec, KVViewMode, OrthoBasis,
+    OrthoWrap, WireCodecExpr, can_absorb_ortho_into_weight, effective_bpe,
+    evaluate_operator_moments, is_homomorphic_for_monoid, is_ortho_invariant_op,
 )
 from .hardware_model import (
     ClusterGraph, DmaDriverCaps, NodeArch, TransportProfile,
@@ -58,14 +58,38 @@ class RewriteResult:
     error_certificate: ErrorCertificate = field(default_factory=ErrorCertificate.identity)
 
 
+def _kv_codec_ortho_basis(kv_codec: Any) -> OrthoBasis:
+    if isinstance(kv_codec, KVCacheCodec):
+        cb = _kv_codec_ortho_basis(kv_codec.cold)
+        return cb if cb != IDENTITY_BASIS else _kv_codec_ortho_basis(kv_codec.hot)
+    if isinstance(kv_codec, WireCodecExpr):
+        return _kv_codec_ortho_basis(kv_codec.payload)
+    if isinstance(kv_codec, BlockSplitSum):
+        for st in kv_codec.strata:
+            sb = _kv_codec_ortho_basis(st.codec)
+            if sb != IDENTITY_BASIS:
+                return sb
+        return IDENTITY_BASIS
+    if callable(unw_fn := getattr(kv_codec, "unwrap_transforms", None)):
+        for b in getattr(unw_fn(), "ortho_bases", ()):
+            if isinstance(b, OrthoBasis) and b != IDENTITY_BASIS:
+                return b
+        return IDENTITY_BASIS
+    if isinstance(kv_codec, str) and kv_codec.strip():
+        kl = kv_codec.strip().lower()
+        if any(tok in kl for tok in ("had", "fwht", "bs46", "kalomaze")):
+            return RAD_FWHT64_BASIS
+    return IDENTITY_BASIS
+
+
 def _rewrite_cancel_orthogonal_kv(graph: TypedLayerGraph) -> tuple[TypedLayerGraph, list[EquivalenceWitness], list[str]]:
     out, ws, rs = [], [], []
     for nd in graph.nodes:
         kv_codec = nd.attrs.get("kv_codec")
-        cdef = CODEC_DEFINITIONS.get(kv_codec) if (nd.op_kind == OpAlgebraicKind.PAGED_ATTENTION and not nd.attrs.get("ortho_cancelled", False) and isinstance(kv_codec, str) and kv_codec) else None
+        kv_basis = _kv_codec_ortho_basis(kv_codec) if (nd.op_kind == OpAlgebraicKind.PAGED_ATTENTION and not nd.attrs.get("ortho_cancelled", False) and kv_codec) else IDENTITY_BASIS
         kv_v = nd.out_type.kv_view
-        if cdef is not None and cdef.basis != IDENTITY_BASIS and ((kv_v is not None and kv_v.mode == KVViewMode.IDENTICAL) or (kv_v is None and nd.attrs.get("independent_kv") is True)):
-            bv = cdef.basis.kind.value
+        if kv_basis != IDENTITY_BASIS and ((kv_v is not None and kv_v.mode == KVViewMode.IDENTICAL) or (kv_v is None and nd.attrs.get("independent_kv") is True)):
+            bv = kv_basis.kind.value
             out.append(replace(nd, attrs={**nd.attrs, "ortho_cancelled": True, "q_pre_rotate": bv, "o_post_inv_rotate": bv, "per_token_inv_fwht": False}))
             ws.append(EquivalenceWitness("weak_bisim", f"cancel_orthogonal_kv:{nd.name}:{bv}", 60.0, 0.0, (f"{nd.name}.q_rotate", f"{nd.name}.o_inv_rotate"))); rs.append(f"cancel_orthogonal_kv:{nd.name}")
         else: out.append(nd)
@@ -967,11 +991,237 @@ def plan_ortho_weight_absorption(ir_graph: Any, *, basis: str = "hadamard64", em
     return OrthoAbsorptionPlan(nb, tuple(specs), tuple((k, tuple(v)) for k, v in norm_wmap.items()), tuple(shared_g), tuple(rot_w), tuple(rot_b), tuple(abs_n), eff_e, eff_lm, eff_fn, tuple(cancelled), tuple(hom_e), tuple(ref_e), 2 * len(cancelled) + sum(s.eliminated_runtime_fwhts for s in specs), max(len(norm_idxs), len(specs)), tuple(ws_all))
 
 
+_FUSIBLE_CONTRACT_OP_KINDS = frozenset({"linear", "gemm", "matmul", "wcodec_linear"})
+_FUSIBLE_ACT_OPS = frozenset({"silu", "gelu", "relu", "tanh"})
+_FUSIBLE_POINTWISE_OPS = _FUSIBLE_ACT_OPS | frozenset({"softcap", "scale"})
+_STRIP_PUBLISH_COLL_KINDS = frozenset({"all_reduce", "allreduce", "reduce_scatter", "reducescatter", "tile_publish", "transfer"})
+
+
+def _clone_ir_node_for_fusion(nd: Any, nir: Any) -> Any:
+    return nir.IRNode(
+        int(nd.kind), int(nd.mg_dtype), list(nd.inputs), list(nd.outputs),
+        list(nd.u), list(nd.f), nd.crossing_spec, dict(nd.attrs),
+        int(nd.region_id), int(nd.branch_id), replace(nd.effects), nd.numerics, nd.cert,
+    )
+
+
+def _is_fusible_contract_node(nd: Any, contract_kinds: frozenset[int]) -> bool:
+    ad = getattr(nd, "attrs", None) or {}
+    opk = str(ad.get("op_kind", "")).strip().lower()
+    if opk in ("linear_dx", "linear_dw", "gate_up_act", "moe"):
+        return False
+    if int(getattr(nd, "kind", -1)) in contract_kinds or opk in _FUSIBLE_CONTRACT_OP_KINDS or "contract" in ad:
+        return True
+    tp = ad.get("tile_program")
+    return tp is not None and str(getattr(tp, "kind", "")).strip().lower() in ("gemm", "contract")
+
+
+def _extract_fusible_unary_pointwise(nd: Any, nir: Any) -> tuple[str, float] | None:
+    ad = getattr(nd, "attrs", None) or {}
+    eff = getattr(nd, "effects", None)
+    if eff is not None and (eff.mutates or eff.collective is not None):
+        return None
+    non_none_in = [x for x in (getattr(nd, "inputs", ()) or ()) if x is not None]
+    non_none_out = [x for x in (getattr(nd, "outputs", ()) or ()) if x is not None]
+    if len(non_none_in) != 1 or len(non_none_out) != 1:
+        return None
+    opk = str(ad.get("op_kind", "")).strip().lower()
+    tp = ad.get("tile_program")
+    if (not opk or opk in ("elementwise", "pointwise")) and tp is not None and str(getattr(tp, "kind", "")).strip().lower() == "pointwise":
+        opk = str(dict(getattr(tp, "metadata", ())).get("op_kind", "")).strip().lower()
+    if (not opk or opk in ("elementwise", "pointwise")) and int(getattr(nd, "kind", -1)) == nir.MG_OP_ELEMENTWISE:
+        u: Sequence[Any] = getattr(nd, "u", None) or ()
+        sub = int(u[1]) if len(u) > 1 else -1
+        opk = {
+            nir.MG_EW_SILU: "silu", nir.MG_EW_GELU: "gelu", nir.MG_EW_RELU: "relu",
+            nir.MG_EW_TANH: "tanh", nir.MG_EW_SOFTCAP: "softcap", nir.MG_EW_SCALE: "scale",
+        }.get(sub, "")
+    if opk not in _FUSIBLE_POINTWISE_OPS:
+        return None
+    f_vals: Sequence[Any] = getattr(nd, "f", None) or ()
+    param = 1.0 if opk == "scale" else 0.0
+    if opk == "scale":
+        if "alpha" in ad or "scale" in ad:
+            param = float(ad.get("alpha", ad.get("scale", 1.0)))
+        elif f_vals:
+            param = float(f_vals[0])
+    elif opk == "softcap":
+        if "softcap" in ad or "cap" in ad:
+            param = float(ad.get("softcap", ad.get("cap", 0.0)))
+        elif f_vals:
+            param = float(f_vals[0])
+    return opk, param
+
+
+def _is_strip_publish_transfer_node(nd: Any, transfer_kinds: frozenset[int]) -> bool:
+    ad = getattr(nd, "attrs", None) or {}
+    kind = int(getattr(nd, "kind", -1))
+    opk = str(ad.get("op_kind", "")).strip().lower()
+    ck = str(ad.get("collective_kind", "") or (ad.get("collective") if isinstance(ad.get("collective"), str) else "")).strip().lower()
+    return bool(
+        kind in transfer_kinds
+        or ad.get("collective")
+        or ad.get("transfer_edge")
+        or opk in _STRIP_PUBLISH_COLL_KINDS
+        or ck in _STRIP_PUBLISH_COLL_KINDS
+    )
+
+
+def fuse_epilogue_and_transfer_ops(
+    ir_graph: Any, *, node: NodeArch | None = None, output_names: Sequence[str] | None = None
+) -> Any:
+    """Algebraic producer-consumer fusion over ``MeshIRGraph``.
+
+    Rule 1 (Contract -> Pointwise Epilogue Absorption): absorbs single-use unary
+    pointwise ops (``silu``, ``gelu``, ``relu``, ``tanh``, ``softcap``, ``scale``)
+    directly into the producer contraction's epilogue attributes and rewires output.
+    Rule 2 (Contract -> TransferEdge Strip-Publish Tagging): tags contractions
+    feeding collective/transfer ops for direct strip-publish streaming.
+    """
+    from . import numerics_ir as nir
+    from .contract_ir import TensorContract
+    from .tile_monoid_ir import TileMonoidProgram
+
+    raw_nodes = list(getattr(ir_graph, "nodes", ()) or ())
+    if not raw_nodes:
+        return ir_graph
+    contract_kinds = frozenset({
+        nir.MG_OP_LINEAR, nir.MG_OP_LINEAR_PUBLISH,
+        nir.MG_OP_WCODEC_LINEAR, nir.MG_OP_WCODEC_LINEAR_PUBLISH,
+    })
+    transfer_kinds = frozenset({
+        nir.MG_OP_ALLREDUCE, nir.MG_OP_ROUTER_SUBSPACE_ALLREDUCE, nir.MG_OP_EP_RDMA_COMBINE,
+    })
+    nodes = [_clone_ir_node_for_fusion(nd, nir) for nd in raw_nodes]
+    values = {k: replace(v) for k, v in (getattr(ir_graph, "values", {}) or {}).items()}
+    meta = dict(getattr(ir_graph, "metadata", {}) or {})
+    explicit_outs: set[str] = set(str(nm) for nm in (output_names or ()))
+    if isinstance(mo := meta.get("output_names"), (list, tuple, set, frozenset)):
+        explicit_outs.update(str(nm) for nm in mo)
+    for nd in nodes:
+        if nd.attrs.get("is_graph_output"):
+            explicit_outs.update(nm for nm in nd.inputs if nm is not None)
+
+    n_ep_fused = 0
+    dead_vals: set[str] = set()
+    changed = True
+    while changed:
+        changed = False
+        uses: dict[str, list[int]] = {}
+        for idx, nd in enumerate(nodes):
+            for inp in nd.inputs:
+                if inp is not None:
+                    uses.setdefault(inp, []).append(idx)
+        for pi, p_nd in enumerate(nodes):
+            if not _is_fusible_contract_node(p_nd, contract_kinds):
+                continue
+            p_outs = [o for o in p_nd.outputs if o is not None]
+            if len(p_outs) != 1:
+                continue
+            p_out = p_outs[0]
+            if p_out in explicit_outs:
+                continue
+            if p_out in values and bool(getattr(values[p_out], "is_persistent", False)):
+                continue
+            cons = uses.get(p_out, [])
+            if len(cons) != 1 or cons[0] == pi:
+                continue
+            ci = cons[0]
+            c_nd = nodes[ci]
+            pw_info = _extract_fusible_unary_pointwise(c_nd, nir)
+            if pw_info is None:
+                continue
+            pw_op, param = pw_info
+            prev_act = str(p_nd.attrs.get("act", p_nd.attrs.get("act_kind", ""))).strip().lower()
+            if pw_op in _FUSIBLE_ACT_OPS and prev_act in _FUSIBLE_ACT_OPS and prev_act != pw_op:
+                continue
+            c_out = next(o for o in c_nd.outputs if o is not None)
+            ep_list = [str(e).strip().lower() for e in (p_nd.attrs.get("epilogue_ops", ()) if isinstance(p_nd.attrs.get("epilogue_ops"), (list, tuple)) else ()) if str(e).strip()]
+            if pw_op not in ep_list:
+                ep_list.append(pw_op)
+            p_nd.attrs["epilogue_ops"] = tuple(ep_list)
+            if pw_op in _FUSIBLE_ACT_OPS:
+                p_nd.attrs["act"] = pw_op
+                p_nd.attrs["act_kind"] = pw_op
+            elif pw_op == "softcap":
+                p_nd.attrs["softcap"] = float(param)
+            elif pw_op == "scale":
+                new_sc = float(p_nd.attrs.get("alpha", p_nd.attrs.get("scale", 1.0))) * float(param)
+                p_nd.attrs["alpha"] = new_sc
+                p_nd.attrs["scale"] = new_sc
+            if isinstance(ec := p_nd.attrs.get("contract"), TensorContract):
+                new_ep = replace(
+                    ec.epilogue,
+                    act=str(p_nd.attrs.get("act", ec.epilogue.act)),
+                    softcap=float(p_nd.attrs.get("softcap", ec.epilogue.softcap)),
+                    scale=float(p_nd.attrs.get("scale", ec.epilogue.scale)),
+                )
+                p_nd.attrs["contract"] = replace(ec, epilogue=new_ep)
+            if isinstance(tp := p_nd.attrs.get("tile_program"), TileMonoidProgram):
+                ep_d = dict(tp.epilogue.params)
+                ep_d["act"] = str(p_nd.attrs.get("act", ep_d.get("act", "")))
+                ep_d["softcap"] = float(p_nd.attrs.get("softcap", ep_d.get("softcap", 0.0)))
+                ep_d["alpha"] = float(p_nd.attrs.get("alpha", ep_d.get("alpha", 1.0)))
+                ep_d["epilogue_ops"] = tuple(ep_list)
+                md_d = dict(tp.metadata)
+                md_d["epilogue_op_kinds"] = tuple(ep_list)
+                p_nd.attrs["tile_program"] = replace(
+                    tp,
+                    epilogue=replace(tp.epilogue, params=tuple(ep_d.items())),
+                    metadata=tuple(md_d.items()),
+                    pareto_frontier=(),
+                    selected_plan=None,
+                )
+            p_nd.outputs = [c_out if o == p_out else o for o in p_nd.outputs]
+            nodes.pop(ci)
+            dead_vals.add(p_out)
+            n_ep_fused += 1
+            changed = True
+            break
+
+    # Rule 2: Contract -> TransferEdge strip-publish tagging
+    uses_after: dict[str, list[int]] = {}
+    for idx, nd in enumerate(nodes):
+        for inp in nd.inputs:
+            if inp is not None:
+                uses_after.setdefault(inp, []).append(idx)
+    is_apple = (
+        "metal" in str(node.backend).lower() or str(node.backend).lower().startswith(("as5", "apple"))
+    ) if node is not None else None
+    n_tx_tagged = 0
+    for pi, p_nd in enumerate(nodes):
+        if not _is_fusible_contract_node(p_nd, contract_kinds):
+            continue
+        p_outs = [o for o in p_nd.outputs if o is not None]
+        if not p_outs:
+            continue
+        for ti in uses_after.get(p_outs[0], ()):
+            if ti != pi and _is_strip_publish_transfer_node(nodes[ti], transfer_kinds):
+                if is_apple is None or is_apple:
+                    p_nd.attrs["direct_ring_publish"] = True
+                if is_apple is None or not is_apple:
+                    p_nd.attrs["transfer_mode"] = "signal_vc"
+                p_nd.attrs["strip_publish_target"] = _ir_node_id(nodes[ti], ti)
+                n_tx_tagged += 1
+                break
+
+    if dead_vals:
+        live = {nm for nd in nodes for nm in (*nd.inputs, *nd.outputs) if nm is not None}
+        for dv in dead_vals - live:
+            values.pop(dv, None)
+    pass_log = list(getattr(ir_graph, "pass_log", ()) or ())
+    if n_ep_fused > 0 or n_tx_tagged > 0:
+        pass_log.append(f"fuse_epilogue_and_transfer_ops(epilogue_fusions={n_ep_fused},transfer_tags={n_tx_tagged})")
+        meta["algebraic_fusion"] = {"epilogue_fusions": n_ep_fused, "transfer_tags": n_tx_tagged}
+    return nir.MeshIRGraph(nodes=nodes, values=values, pass_log=pass_log, metadata=meta)
+
+
 __all__ = [
     "AbsorbedLinearSpec", "DEFAULT_EGRAPH_RULE_GROUPS", "EGraph", "EGraphCanonicalizationReport",
     "ENode", "ErrorBudget", "ErrorCertificate", "ExtractedExpr", "FabricCodecCostModel",
     "OrthoAbsorptionPlan", "PassCommuteQuantBeforeDispatch", "RewriteResult", "WitnessTier",
     "_fold_monoid_is_diag_gauge_homomorphic", "_fold_monoid_is_fwht_homomorphic",
     "adjoint_op", "canonicalize_graph_via_egraph", "certificate_for_witnesses",
-    "decide_quant_commutation_via_egraph", "plan_ortho_weight_absorption", "run_weak_bisim_rewrites",
+    "decide_quant_commutation_via_egraph", "fuse_epilogue_and_transfer_ops",
+    "plan_ortho_weight_absorption", "run_weak_bisim_rewrites",
 ]

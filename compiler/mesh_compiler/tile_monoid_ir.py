@@ -6,7 +6,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field, replace
 from enum import Enum
 import math
-from typing import Any, Callable, Protocol, Sequence
+from typing import Any, Callable, Mapping, Protocol, Sequence
 
 from .abi_schema import MatmulTileFactorization, align_up_bytes
 from .algebra import (
@@ -460,7 +460,7 @@ _ATOM_BPE: dict[TensorAtom, float] = {TensorAtom.BF16: 2.0, TensorAtom.FP8_E4M3:
 _CODOMAIN_TO_ATOM: dict[str, TensorAtom] = {"bf16": TensorAtom.BF16, "f32": TensorAtom.FP32, "fp32": TensorAtom.FP32, "fp8": TensorAtom.FP8_E4M3, "fp8_e4m3": TensorAtom.FP8_E4M3, "i8": TensorAtom.INT8_SYM, "int8": TensorAtom.INT8_SYM, "i4": TensorAtom.INT4_SYM, "int4": TensorAtom.INT4_SYM, "fp4": TensorAtom.NVFP4_E2M1, "nvfp4": TensorAtom.NVFP4_E2M1}
 _BINARY_POINTWISE_OPS = frozenset({"add", "sub", "mul", "swiglu", "geglu", "add_scale", "res_scale", "mul_slice"})
 _NONLIN_POINTWISE_OPS = frozenset({"silu", "gelu", "swiglu", "geglu", "sigmoid", "tanh", "softcap"})
-_SIMT_TILE_KINDS = frozenset({"rms_norm", "pointwise", "rope", "repr_convert"})
+_SIMT_TILE_KINDS = frozenset({"rms_norm", "pointwise", "rope", "repr_convert", "recurrent_carry"})
 
 
 def _row_major_layout(shape: tuple[int, ...], atom: TensorAtom) -> LayoutMorphism:
@@ -503,7 +503,15 @@ def lift_streaming_softmax_to_tile_ir(sc: StreamingSoftmaxContract, *, fp_contra
     return TileMonoidProgram(f"attn_b{B}_q{Q}_kv{KV}_d{Dk}x{Dv}", "streaming_softmax", B, Q, Dv, KV, (tQ, tK, tV), fold, ep, metadata=(("D_k", Dk), ("D_v", Dv), ("causal", bool(sc.causal)), ("window_size", int(sc.window_size)), ("softcap", float(sc.softcap)), ("save_lse", bool(sc.save_lse)), ("p_atom", int(p_atom))))
 
 
-def lift_contract_to_tile_ir(ec: TensorContract, *, fp_contract: FpContract = FpContract.FMA_FUSED, out_domain: MixedTensorDomain | None = None) -> TileMonoidProgram:
+def lift_contract_to_tile_ir(
+    ec: TensorContract,
+    *,
+    fp_contract: FpContract = FpContract.FMA_FUSED,
+    out_domain: MixedTensorDomain | None = None,
+    epilogue_ops: Sequence[str] = (),
+    act: str = "",
+    attrs: Mapping[str, Any] | None = None,
+) -> TileMonoidProgram:
     B, M, N, K = max(1, int(ec.total_batch)), int(ec.M), int(ec.N), int(ec.K)
     da = validate_library_compute_atom(ec.compute_atom)
     ad, bd, od = ec.a_domain or MixedTensorDomain.uniform(K, da), ec.b_domain or MixedTensorDomain.uniform(K, da), out_domain or MixedTensorDomain.uniform(N, TensorAtom.BF16)
@@ -511,8 +519,65 @@ def lift_contract_to_tile_ir(ec: TensorContract, *, fp_contract: FpContract = Fp
     tB = TensorType("B", (B, N, K), bd, LayoutMorphism((B, N, K), (int(ec.batch_strides_b[-1]) if ec.batch_strides_b else N * K, int(ec.stride_b_n), int(ec.stride_b_k)), _ATOM_BYTES.get(bd.primary_atom, 2)))
     tO = TensorType("O", (B, M, N), od, LayoutMorphism((B, M, N), (int(ec.batch_strides_o[-1]) if ec.batch_strides_o else M * N, int(ec.stride_o_m), int(ec.stride_o_n)), _ATOM_BYTES.get(od.primary_atom, 2)))
     fold = MonoidFoldNode("k_fold", "k_blk", K, 64, sum_monoid(M, N), (ContractNode("gemm_k", tA, tB, M, N, K, fp_contract=fp_contract),))
-    ep = EpilogueNode("gemm_ep", ("acc",), "linear_epilogue", (("alpha", float(ec.scale_a) * float(ec.epilogue.scale)), ("beta", float(ec.scale_b)), ("softcap", float(ec.epilogue.softcap)), ("act", str(ec.epilogue.act)), ("sym_upper_mirror", bool(ec.sym_upper_mirror))), tO)
-    return TileMonoidProgram(f"gemm_b{B}_m{M}_n{N}_k{K}", "gemm", B, M, N, K, (tA, tB), fold, ep, metadata=(("sym_upper_mirror", bool(ec.sym_upper_mirror)), ("has_accum", bool(ec.accum_src is not None and (float(ec.scale_b) != 0.0 or ec.epilogue.accum_out))), ("trans_a", bool(ec.trans_a)), ("trans_b", bool(ec.trans_b)), ("k_raw", int(ad.effective_k_raw)), ("has_perm", bool(ad.has_perm))))
+    ad_m = dict(attrs) if attrs is not None else {}
+    raw_eps = [*epilogue_ops, *(ad_m.get("epilogue_ops", ()) if isinstance(ad_m.get("epilogue_ops"), (tuple, list)) else ())]
+    ep_names = tuple(dict.fromkeys(str(e).strip().lower() for e in raw_eps if str(e).strip()))
+    eff_act = str(act or ad_m.get("act") or ad_m.get("act_kind") or ec.epilogue.act or "").strip().lower()
+    if not eff_act:
+        eff_act = next((e for e in ep_names if e in ("silu", "gelu", "relu", "tanh")), "")
+    eff_softcap = float(ec.epilogue.softcap) if float(ec.epilogue.softcap) != 0.0 else float(ad_m.get("softcap", 0.0))
+    base_alpha = float(ec.scale_a) * float(ec.epilogue.scale)
+    eff_alpha = base_alpha if base_alpha != 1.0 else float(ad_m.get("alpha", ad_m.get("scale", 1.0)))
+    ep_params: list[tuple[str, Any]] = [
+        ("alpha", eff_alpha), ("beta", float(ec.scale_b)), ("softcap", eff_softcap),
+        ("act", eff_act), ("sym_upper_mirror", bool(ec.sym_upper_mirror)),
+    ]
+    if ep_names:
+        ep_params.append(("epilogue_ops", ep_names))
+    if "walsh_row" in ad_m:
+        ep_params.append(("walsh_row", int(ad_m["walsh_row"]) & 63))
+    ep = EpilogueNode("gemm_ep", ("acc",), "linear_epilogue", tuple(ep_params), tO)
+    meta: list[tuple[str, Any]] = [
+        ("sym_upper_mirror", bool(ec.sym_upper_mirror)),
+        ("has_accum", bool(ec.accum_src is not None and (float(ec.scale_b) != 0.0 or ec.epilogue.accum_out))),
+        ("trans_a", bool(ec.trans_a)), ("trans_b", bool(ec.trans_b)),
+        ("k_raw", int(ad.effective_k_raw)), ("has_perm", bool(ad.has_perm)),
+    ]
+    if ep_names:
+        meta.append(("epilogue_op_kinds", ep_names))
+    if "walsh_row" in ad_m:
+        meta.append(("walsh_row", int(ad_m["walsh_row"]) & 63))
+    if "transfer_mode" in ad_m and str(ad_m["transfer_mode"]).strip():
+        meta.append(("transfer_mode", str(ad_m["transfer_mode"]).strip()))
+    return TileMonoidProgram(f"gemm_b{B}_m{M}_n{N}_k{K}", "gemm", B, M, N, K, (tA, tB), fold, ep, metadata=tuple(meta))
+
+
+def lift_recurrent_carry_to_tile_ir(
+    batch: int,
+    m: int,
+    d: int,
+    *,
+    decay_aware: bool = True,
+    one_minus_decay: bool = False,
+    atom: TensorAtom = TensorAtom.BF16,
+    block_size: int = 64,
+    name: str = "recurrent_carry",
+) -> TileMonoidProgram:
+    """Lift a decay-aware ΣΔ ``MG_OP_RECURRENT_CARRY_STEP`` into first-class Tile IR."""
+    B, M, D, blk = max(1, int(batch)), max(1, int(m)), max(1, int(d)), max(1, int(block_size))
+    n_blk, ia = max(1, (D + blk - 1) // blk), validate_library_compute_atom(atom)
+    t_base = _uniform_tensor("H_base", (B, M, D), ia)
+    t_carry = _uniform_tensor("H_carry", (B, M, D), TensorAtom.INT8_SYM)
+    t_scale = _uniform_tensor("H_scale", (B, M, n_blk), TensorAtom.FP32)
+    t_u = _uniform_tensor("U", (B, M, D), ia)
+    inputs: tuple[TensorType, ...] = (t_base, t_carry, t_scale, t_u, _uniform_tensor("A", (B, M, D), ia)) if decay_aware else (t_base, t_carry, t_scale, t_u)
+    t_out = _uniform_tensor("H_out", (B, M, D), ia)
+    params = (("decay_aware", bool(decay_aware)), ("one_minus_decay", bool(one_minus_decay)), ("block_size", blk))
+    step = MapCoordNode("recurrent_carry_step", "H_base", ("row_idx", "col_idx"), "recurrent_carry", params, AffineGuard.bounds(D))
+    fold = MonoidFoldNode("recurrent_carry_fold", "col_blk", D, min(blk, D), _overwrite_monoid(M, D), (step,))
+    ep = EpilogueNode("recurrent_carry_ep", ("out",), "recurrent_carry_epilogue", params, t_out)
+    meta = (("op_family", "recurrent_carry"), ("decay_aware", bool(decay_aware)), ("one_minus_decay", bool(one_minus_decay)), ("block_size", blk), ("D_state", D))
+    return TileMonoidProgram(name or f"recurrent_carry_b{B}_m{M}_d{D}", "recurrent_carry", B, M, D, D, inputs, fold, ep, metadata=meta)
 
 
 def lift_affine_scan_to_tile_ir(batch: int, seq_len: int, d_state: int, *, is_block_scalar_gain: bool = True, direction: str = "forward", atom: TensorAtom = TensorAtom.BF16, fp_contract: FpContract = FpContract.FMA_FUSED, name: str | None = None) -> TileMonoidProgram:
@@ -859,19 +924,23 @@ def _apple_ane_tflops(node: NodeArch) -> float: return max(0.0, float(ex)) if (e
 def _apple_sme2_tflops(node: NodeArch) -> float: return max(0.0, float(ex)) if (ex := getattr(node, "cpu_sme2_tflops", None)) is not None else (4.5 * float(node.num_dies) if (_is_apple_gpu_node(node) and node.memory_model == "unified_zero_copy") else 0.0)
 
 
-def _is_simple_c0_contract(prog: TileMonoidProgram) -> bool:
-    return prog.batch == 1 and prog.indirect_domain is None and prog.monoid.alg_class == ALG_C0_COMM and prog.monoid.combine_kind == "sum" and sum(isinstance(n, ContractNode) for n in prog.fold.body) == 1 and len(prog.inputs) >= 2 and prog.epilogue.expr_kind in ("identity", "linear_epilogue") and not dict(prog.epilogue.params).get("ops")
+def _is_simple_c0_contract(prog: TileMonoidProgram, *, allow_scalar_epilogue: bool = False) -> bool:
+    ep = dict(prog.epilogue.params)
+    has_buf_ep = float(ep.get("beta", 0.0)) != 0.0 or bool(ep.get("has_bias", False))
+    has_scalar_ep = bool(ep.get("ops")) or bool(str(ep.get("act", "")).strip()) or float(ep.get("softcap", 0.0)) != 0.0 or float(ep.get("alpha", 1.0)) != 1.0
+    ep_ok = (not has_buf_ep) if allow_scalar_epilogue else (not has_buf_ep and not has_scalar_ep)
+    return prog.batch == 1 and prog.indirect_domain is None and prog.monoid.alg_class == ALG_C0_COMM and prog.monoid.combine_kind == "sum" and sum(isinstance(n, ContractNode) for n in prog.fold.body) == 1 and len(prog.inputs) >= 2 and prog.epilogue.expr_kind in ("identity", "linear_epilogue") and ep_ok
 
 
 def _is_apple_offload_contract_eligible(prog: TileMonoidProgram) -> bool:
-    if prog.weight_codec is not None or not _is_simple_c0_contract(prog):
+    if prog.weight_codec is not None or not _is_simple_c0_contract(prog, allow_scalar_epilogue=False):
         return False
     a, b, ok = prog.inputs[0].domain, prog.inputs[1].domain, (TensorAtom.BF16, TensorAtom.INT8_SYM, TensorAtom.INT4_SYM)
     return len(a.strata) == 1 and len(b.strata) == 1 and a.strata[0].atom in ok and b.strata[0].atom in ok
 
 
 def _is_nax_contract_eligible(prog: TileMonoidProgram, node: NodeArch) -> bool:
-    if not _is_apple_gpu_node(node) or prog.weight_codec is not None or not _is_simple_c0_contract(prog):
+    if not _is_apple_gpu_node(node) or prog.weight_codec is not None or not _is_simple_c0_contract(prog, allow_scalar_epilogue=True):
         return False
     a, b = prog.inputs[0].domain, prog.inputs[1].domain
     if len(a.strata) != 1 or len(b.strata) != 1:
@@ -951,7 +1020,7 @@ def _evaluate_candidate_plan(
         sram_b = int(math.ceil(stages * bm * min(bk, 64) * ib) + bm * max(16, mon.aux_bytes_per_row) + stages * 8) + lut_b
         est_regs, swz_row = min(cu.max_regs_per_thread + 32, max(24, math.ceil((bm * max(4, mon.aux_bytes_per_row) / 4.0) / threads) + 32)), max(32, int(math.ceil(min(bk, 64) * ib)))
     elif exec_mode == "gemv":
-        sram_b, est_regs, swz_row = max(256, num_subgroups * 64) + lut_b, min(cu.max_regs_per_thread + 32, max(24, bm * 12 + 32)), 64
+        sram_b, est_regs, swz_row = max(256, num_subgroups * 64) + lut_b, min(cu.max_regs_per_thread + 32, max(24, (bm * 2 + 28) if not is_apple else (bm * 12 + 32))), 64
     elif is_offload:
         sram_b, est_regs, swz_row = 0, 0, 64
     else:
@@ -1017,7 +1086,7 @@ def _evaluate_candidate_plan(
         occ_eff, ai = min(1.0, actual_warps / max(8.0, cu.max_warps_per_cu * 0.50)), fl / max(1.0, tot_b)
     elif is_simt:
         m = dict(prog.metadata)
-        ope = 6.0 if prog.kind in ("rms_norm", "rope") else ((8.0 if m.get("needs_fwht", False) else 3.0) if prog.kind == "repr_convert" else (4.0 if str(m.get("op_kind", "")) in _NONLIN_POINTWISE_OPS else 2.0))
+        ope = 8.0 if prog.kind == "recurrent_carry" else (6.0 if prog.kind in ("rms_norm", "rope") else ((8.0 if m.get("needs_fwht", False) else 3.0) if prog.kind == "repr_convert" else (4.0 if str(m.get("op_kind", "")) in _NONLIN_POINTWISE_OPS else 2.0)))
         fl = ope * prog.batch * prog.m * prog.n
         t_comp = fl / (max(0.1, alu_tf) * pipe_eff * occ_eff * wave_eff * 1e6)
         ot = prog.epilogue.out_type
@@ -1032,7 +1101,8 @@ def _evaluate_candidate_plan(
         m_eff, n_eff = (prog.m, prog.n) if exec_mode == "gemv" else (math.ceil(prog.m / bm) * bm, math.ceil(prog.n / bn) * bn)
         tm_c, tn_c, l2_b, ab_eff = math.ceil(prog.m / bm), math.ceil(prog.n / bn), float(max(1, node.total_l2_bytes)), _domain_avg_bpe(prog.inputs[0].domain)
         t_comp, ab_tot = 0.0, 0.0
-        l2p = lambda wb, ab_: (1.0 + max(0, tm_c - 1) * (1.0 - min(0.96, l2_b / max(1.0, wb))), 1.0 + max(0, tn_c - 1) * (1.0 - min(0.96, l2_b / max(1.0, ab_))))
+        l2_cap = 0.72 if exec_mode == "gemv" else 0.96
+        l2p = lambda wb, ab_: (1.0 + max(0, tm_c - 1) * (1.0 - min(l2_cap, l2_b / max(1.0, wb))), 1.0 + max(0, tn_c - 1) * (1.0 - min(l2_cap, l2_b / max(1.0, ab_))))
         rfe = lambda fp4: min(1.0, 0.72 + 0.28 * (float(bm * bn) / max(1.0, float(bm + bn) * 42.6667))) if apple_nax else (min(1.0, float(bm * bn) / max(1.0, float(bm + bn) * 48.0)) if (exec_mode == "mma" and (not is_apple) and fp4) else 1.0)
         if is_offload:
             aa, ba = prog.inputs[0].primary_atom, (prog.inputs[1].primary_atom if len(prog.inputs) > 1 else prog.inputs[0].primary_atom)
@@ -1132,13 +1202,15 @@ def pass_select_pareto_tile_plans(prog: TileMonoidProgram, node: NodeArch, *, ma
         # SM120 SIMT exclusion for quantized activations (has_quant_act -> TC-MMA only!)
         has_quant_act = bool(prog.inputs) and prog.inputs[0].primary_atom in (TensorAtom.INT8_SYM, TensorAtom.FP8_E4M3)
         if mon.alg_class == ALG_C0_COMM and mon.combine_kind == "sum" and prog.batch == 1 and prog.m <= 64 and prog.weight_codec is None and not (not is_apple and has_quant_act):
-            for mt in sorted({min(prog.m, 4), min(prog.m, 8)}):
+            mt_cands = sorted({min(prog.m, 4), min(prog.m, 8)}) if is_apple else sorted({min(prog.m, 4), min(prog.m, 8), min(prog.m, 16)})
+            for mt in mt_cands:
                 for bng in ((4, 8) if is_apple else (8,)):
                     add(mt, bng, min(prog.k, 128), 1, 4 if is_apple else 8, False, 1, "gemv", LoweringISA.APPLE_AIR_SIMT if is_apple else LoweringISA.SM120_SIMT_JIT)
         if is_apple:
             nax_sh = ((32, 32, 64, 1), (32, 64, 64, 2), (64, 32, 64, 2), (64, 64, 64, 4))
+            fullk_sh = (((16, 32, 64, 1), (16, 32, 64, 2), (16, 32, 64, 4), (16, 64, 64, 2), (16, 64, 64, 4)) + nax_sh) if prog.m <= 16 else nax_sh
             if _is_nax_contract_eligible(prog, node):
-                for bm, bn, bk, nsg in nax_sh:
+                for bm, bn, bk, nsg in fullk_sh:
                     add(bm, bn, bk, 2, nsg, False, 1, "mma", LoweringISA.APPLE_AIR_NAX_FULLK)
                 if prog.k >= 256 and (prog.k % 64) == 0:
                     add(32, 32, 64, 2, 4, False, 4, "mma", LoweringISA.APPLE_AIR_NAX_KS4)

@@ -19,7 +19,7 @@ from .codec_algebra import (
     RoundingMode, ScaleFmt, SparseDtype, SparseOutlierSplit, StreamLutCode, SubspaceSplitSum,
     TensorMoments, WireCodecExpr,
 )
-from .codec_algebra import RAD_FWHT64_BASIS, DataDomain, ExecCodomain, NoFeasiblePlanError, OrthoBasis, OrthoKind, StorageCodec
+from .codec_algebra import RAD_FWHT64_BASIS, DataDomain, NoFeasiblePlanError, OrthoBasis, OrthoKind
 from .hardware_model import ClusterGraph, CrossingTransportPlan, DmaDriverCaps, HwOperand, M5_ULTRA_NODE, NodeArch, TilePlan, derive_cut_comm_cost
 
 if TYPE_CHECKING:
@@ -177,7 +177,14 @@ def _build_layer_frontier(
         wire_leaves: list[CodecExpr] = [ca.ATOM_WIRE_BF16, ca.ATOM_FP8_E4M3, OrthoWrap(RAD_FWHT64_BASIS, ca.ATOM_INT8), OrthoWrap(RAD_FWHT64_BASIS, ca.ATOM_INT6), SparseOutlierSplit(2, 64, ca.ATOM_INT8, OrthoWrap(RAD_FWHT64_BASIS, ca.ATOM_INT4)), OrthoWrap(RAD_FWHT64_BASIS, ca.ATOM_INT4), ca.ATOM_FP4_E2M1]
         if allow_lut_atoms:
             wire_leaves.append(OrthoWrap(RAD_FWHT64_BASIS, ca.ATOM_LUT4_16))
-        cands = [WireCodecExpr(lv, link_gbs=lgbs, latency_us=llat, pipelined=bool(spec.pipelined), in_switch_reduce=bool(spec.in_switch_reduce), error_feedback=bool(spec.error_feedback)) for lv in wire_leaves]
+        cands = [
+            WireCodecExpr(
+                lv, link_gbs=lgbs, latency_us=llat, pipelined=bool(spec.pipelined),
+                in_switch_reduce=bool(spec.in_switch_reduce),
+                carry_codec=(RecurrentCarryCodec(base=lv, carry=ca.ATOM_INT8, decay_aware=True, block_size=64) if spec.error_feedback else None),
+            )
+            for lv in wire_leaves
+        ]
     else:
         nt, kt = int(spec.n), int(spec.k)
         energies = [float(v) ** 2 for v in spec.channel_norms] if (spec.channel_norms and len(spec.channel_norms) == kt) else [10.0 / ((i + 1) ** 1.15) for i in range(kt)]
@@ -569,8 +576,9 @@ def _pack_sparse_blk64(wb: torch.Tensor, sk: int, sdt: SparseDtype, h_diag: torc
     idx = torch.topk(sc, k=sk, dim=-1, largest=True, sorted=True).indices
     val = torch.gather(res, dim=-1, index=idx)
     res.scatter_(dim=-1, index=idx, value=0.0)
-    dt, sz = (torch.float32, 4) if sdt == SparseDtype.FP32 else ((torch.float16, 2) if sdt == SparseDtype.FP16 else (torch.bfloat16, 2))
-    return res, torch.cat([idx.to(torch.uint8), val.to(dt).contiguous().view(torch.uint8).reshape(n, nb, sk * sz)], dim=-1).contiguous()
+    dt, sz = (torch.float32, 4) if sdt == SparseDtype.FP32 else ((torch.int8, 1) if sdt == SparseDtype.INT8 else ((torch.float16, 2) if sdt == SparseDtype.FP16 else (torch.bfloat16, 2)))
+    val_q = torch.round(val).clamp(-127, 127).to(torch.int8) if sdt == SparseDtype.INT8 else val.to(dt)
+    return res, torch.cat([idx.to(torch.uint8), val_q.contiguous().view(torch.uint8).reshape(n, nb, sk * sz)], dim=-1).contiguous()
 
 
 def _unpack_sparse_blk64(wm: torch.Tensor, desc: CodecDescriptor, n: int, nb: int, dev: torch.device) -> torch.Tensor:
@@ -579,7 +587,7 @@ def _unpack_sparse_blk64(wm: torch.Tensor, desc: CodecDescriptor, n: int, nb: in
         return out
     k, hdr, rb = desc.sparse_k, desc.meta_header_bytes(), desc.block64_sparse_bytes()
     sp = wm.contiguous().view(torch.uint8).reshape(-1)[hdr : hdr + n * nb * rb].reshape(n, nb, rb)
-    dt = torch.float32 if desc.sparse_dt == SparseDtype.FP32 else (torch.float16 if desc.sparse_dt == SparseDtype.FP16 else torch.bfloat16)
+    dt = torch.float32 if desc.sparse_dt == SparseDtype.FP32 else (torch.int8 if desc.sparse_dt == SparseDtype.INT8 else (torch.float16 if desc.sparse_dt == SparseDtype.FP16 else torch.bfloat16))
     return out.scatter_add_(dim=-1, index=sp[..., :k].to(torch.int64).clamp(0, 63), src=sp[..., k:].contiguous().view(dt).reshape(n, nb, k).to(torch.float32))
 
 
@@ -679,8 +687,23 @@ def dequant_codec_descriptor(w_data: torch.Tensor, w_scale: torch.Tensor, w_meta
     return fwht64_antithetic_torch(wb, depth_idx=int(desc.walsh_row) & 63, inverse=True) if desc.basis in (BasisKind.FWHT64, BasisKind.RHT64) else wb
 
 
-def pack_wcodec_2d(weight: torch.Tensor, codec: StorageCodec | CodecDescriptor | int, *, depth_idx: int = 0, hessian_64: torch.Tensor | None = None, use_ldlq: bool = True, codebook: Sequence[float] = LLOYD_MAX_G16) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    return pack_codec_descriptor(weight, codec if isinstance(codec, CodecDescriptor) else ca.descriptor_from_storage_codec(codec, depth_idx=depth_idx), hessian_64=hessian_64, use_ldlq=use_ldlq, codebook=codebook)
+def pack_wcodec_2d(
+    weight: torch.Tensor, codec: CodecExpr | CodecDescriptor | int, *, depth_idx: int = 0,
+    hessian_64: torch.Tensor | None = None, use_ldlq: bool = True, codebook: Sequence[float] = LLOYD_MAX_G16,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    if isinstance(codec, CodecDescriptor):
+        desc = codec
+    elif isinstance(codec, int):
+        if codec & ca.CODEC_DESC_MAGIC:
+            desc = CodecDescriptor.unpack_u32(codec)
+        else:
+            raise ValueError(f"pack_wcodec_2d requires a CodecExpr or packed CodecDescriptor, got raw int {codec}")
+    else:
+        desc_opt = ca.lower_expr_to_descriptor(codec)
+        if desc_opt is None:
+            raise ValueError(f"CodecExpr {codec.label()!r} is composite; use pack_codec_expr()")
+        desc = replace(desc_opt, walsh_row=int(depth_idx) & 0x3F) if (depth_idx and desc_opt.basis == BasisKind.FWHT64) else desc_opt
+    return pack_codec_descriptor(weight, desc, hessian_64=hessian_64, use_ldlq=use_ldlq, codebook=codebook)
 
 
 @dataclass
@@ -762,8 +785,18 @@ def extract_codec_pack_spec(expr: CodecExpr, *, has_hessian: bool | None = None)
             if (dr := ca.recover_walsh_row64(int(nd.basis.rad_sign_mask) ^ int(RAD_FWHT64_BASIS.rad_sign_mask))) is not None:
                 depth_idx = dr
             _scan(nd.inner)
-        elif isinstance(nd, (SparseOutlierSplit, ResidualCode, SubspaceSplitSum)):
-            _scan(nd.bulk if isinstance(nd, SparseOutlierSplit) else (nd.base if isinstance(nd, ResidualCode) else nd.complement))
+        elif isinstance(nd, SparseOutlierSplit):
+            _scan(nd.bulk)
+            _scan(nd.outlier)
+        elif isinstance(nd, ResidualCode):
+            _scan(nd.base)
+            _scan(nd.residual)
+        elif isinstance(nd, RecurrentCarryCodec):
+            _scan(nd.base)
+            _scan(nd.carry)
+        elif isinstance(nd, SubspaceSplitSum):
+            _scan(nd.subspace)
+            _scan(nd.complement)
         elif isinstance(nd, CodecAtom) and nd.rounding == RoundingMode.LDLQ_HESSIAN:
             use_ldlq = True
         elif isinstance(nd, BlockSplitSum):
@@ -774,16 +807,22 @@ def extract_codec_pack_spec(expr: CodecExpr, *, has_hessian: bool | None = None)
     eff_l = use_ldlq if has_hessian is None else (use_ldlq and bool(has_hessian))
     base_kw = {"use_ldlq": eff_l, "realized_rounding": "ldlq" if eff_l else "rtn", "use_diagonal_gauge": use_diag, "gauge_alpha": alpha, "rank_r": 0, "mmse_gauge": False}
     if (d := ca.lower_expr_to_descriptor(expr)) is not None:
-        return {"kind": "wcodec", "expr": expr, "codec_desc": d, "base_codec": ca.descriptor_to_storage_codec(d) or StorageCodec.LUT4_16, "depth_idx": d.walsh_row, **base_kw}
+        return {"kind": "wcodec", "expr": expr, "codec_desc": d, "base_expr": expr, "codec_label": expr.label(), "depth_idx": d.walsh_row, **base_kw}
     cur = expr.unwrap_transforms().core
     if isinstance(cur, BlockSplitSum):
         s0 = ca.lower_expr_to_descriptor(cur.strata[0].codec) if cur.strata else None
-        return {"kind": "block_split", "expr": cur, "codec_desc": s0, "base_codec": (ca.descriptor_to_storage_codec(s0) if s0 else None) or StorageCodec.HAD_INT4, "depth_idx": depth_idx, **base_kw}
+        return {"kind": "block_split", "expr": cur, "codec_desc": s0, "base_expr": cur.strata[0].codec if cur.strata else cur, "codec_label": cur.label(), "depth_idx": depth_idx, **base_kw}
+    if isinstance(cur, RecurrentCarryCodec):
+        bd = ca.lower_expr_to_descriptor(cur.base)
+        cd = ca.lower_expr_to_descriptor(cur.carry)
+        return {"kind": "recurrent_carry", "expr": cur, "codec_desc": bd, "carry_desc": cd, "base_expr": cur.base, "carry_expr": cur.carry, "codec_label": cur.label(), "depth_idx": bd.walsh_row if bd else depth_idx, **base_kw}
     if isinstance(cur, (ResidualCode, SubspaceSplitSum)):
-        bd = ca.lower_expr_to_descriptor(cur.base if isinstance(cur, ResidualCode) else cur.complement)
-        return {"kind": "residual", "expr": cur, "codec_desc": bd, "base_codec": (ca.descriptor_to_storage_codec(bd) if bd else None) or StorageCodec.HAD_INT4, "depth_idx": bd.walsh_row if bd else depth_idx, **{**base_kw, "rank_r": int(cur.rank_r) or 16, "mmse_gauge": bool(getattr(cur, "mmse_gauge", True))}}
-    sc = ca.lower_atom_to_storage_codec(cur) or StorageCodec.HAD_INT6
-    return {"kind": "wcodec", "expr": cur, "codec_desc": ca.descriptor_from_storage_codec(sc, depth_idx), "base_codec": sc, "depth_idx": depth_idx, **base_kw}
+        base_sub = cur.base if isinstance(cur, ResidualCode) else cur.complement
+        res_sub = cur.residual if isinstance(cur, ResidualCode) else cur.subspace
+        bd = ca.lower_expr_to_descriptor(base_sub)
+        rd = ca.lower_expr_to_descriptor(res_sub)
+        return {"kind": "residual", "expr": cur, "codec_desc": bd, "residual_desc": rd, "base_expr": base_sub, "residual_expr": res_sub, "codec_label": cur.label(), "depth_idx": bd.walsh_row if bd else depth_idx, **{**base_kw, "rank_r": int(cur.rank_r) or 16, "mmse_gauge": bool(getattr(cur, "mmse_gauge", True))}}
+    return {"kind": "wcodec", "expr": cur, "codec_desc": ca.lower_expr_to_descriptor(cur), "base_expr": cur, "codec_label": cur.label(), "depth_idx": depth_idx, **base_kw}
 
 
 # ============================================================================
@@ -818,37 +857,54 @@ def solve_representations(
             sm = emeta.get(nd.src, {})
             emeta[nd.node_id] = {"domain": DataDomain.WIRE_COMM, "m": 1, "n": nd.num_elems, "k": 64, "numel": nd.num_elems, "layer_idx": nd.layer_idx, "is_zero": bool(sm.get("is_zero", False)), "moments": sm.get("moments", TensorMoments()), "contract": nd.distortion_contract or sm.get("contract"), "sensitivity": float(sm.get("sensitivity", 1.0))}
 
-    def _pool(meta: dict[str, Any], dual: Any) -> list[tuple[CodecExpr, float, float, float, float, ExecCodomain]]:
+    def _pool(meta: dict[str, Any], dual: Any) -> list[tuple[CodecExpr, float, float, float, float, HwOperand]]:
         dom, di = meta["domain"], int(meta["layer_idx"]) & 63
         bas, mv, nv, kv = ca.antithetic_fwht64_basis(di) if di > 0 else RAD_FWHT64_BASIS, max(1, int(meta["m"])), max(1, int(meta["n"])), max(64, int(meta["k"]))
         lg, ll = (dual.link_gbs if (dual and dual.link_gbs > 0.0) else link_gbs), (dual.link_latency_us if (dual and dual.link_latency_us > 0.0) else link_latency_us)
+        exs: list[CodecExpr]
         if dom == DataDomain.WIRE_COMM:
-            exs: list[CodecExpr] = [WireCodecExpr(lv, link_gbs=lg, latency_us=ll) for lv in (StreamLutCode(bits_per_index=2, codebook_codomain="int8", dyadic_default=True, scale_fmt=ScaleFmt.PER_ROW_FP32), ca.ATOM_FP4_E2M1, OrthoWrap(bas, ca.ATOM_INT4), OrthoWrap(bas, ca.ATOM_INT6), OrthoWrap(bas, ca.ATOM_INT8), ca.ATOM_WIRE_BF16)]
+            w_sel = ca.select_wire_codec_expr(max(128, int(meta["numel"]) * 2), lg, ll, node=node, tensor_moments=meta["moments"])
+            exs = [w_sel, *(
+                WireCodecExpr(lv, link_gbs=lg, latency_us=ll)
+                for lv in (
+                    OrthoWrap(bas, SparseOutlierSplit(2, 64, ca.ATOM_WIRE_BF16, ca.ATOM_INT4)),
+                    ca.ATOM_FP4_E2M1, OrthoWrap(bas, ca.ATOM_INT4), OrthoWrap(bas, ca.ATOM_INT6),
+                    OrthoWrap(bas, ca.ATOM_INT8), ca.ATOM_WIRE_BF16,
+                )
+            )]
         elif dom == DataDomain.WEIGHT:
-            exs = [ca.make_default_minimal_weight_codec(kv, depth_idx=di)] + [x for bl in (2, 3, 4, 6) for lc in (OrthoWrap(bas, StreamLutCode(bits_per_index=bl, codebook_codomain="int8", dyadic_default=(bl <= 2))),) for x in (lc, SparseOutlierSplit(2, 64, ca.ATOM_INT8, lc))] + [OrthoWrap(bas, ca.ATOM_INT4), SparseOutlierSplit(2, 64, ca.ATOM_INT8, OrthoWrap(bas, ca.ATOM_INT4)), ca.ATOM_FP4_E2M1, OrthoWrap(bas, ca.ATOM_INT6), OrthoWrap(bas, ca.ATOM_INT8), ca.ATOM_FP8_E4M3]
+            fr = ca.synthesize_codec_frontier(node, tensor_moments=meta["moments"], max_bulk_bpe=4.5, allow_high_prec_fallback=True, depth_L=depth_L, temperature=temperature, m=mv, n=nv, k=kv)
+            exs = [ca.make_default_minimal_weight_codec(kv, depth_idx=di)] + [pt.expr for pt in fr]
         else:
-            exs = [ca.make_default_minimal_act_codec(kv, depth_idx=di), OrthoWrap(bas, ca.ATOM_INT4), ca.ATOM_FP4_E2M1, OrthoWrap(bas, ca.ATOM_INT6), OrthoWrap(bas, ca.ATOM_INT8), ca.ATOM_FP8_E4M3, ca.ATOM_WIRE_BF16]
-        out = []
+            fr = ca.synthesize_codec_frontier(node, tensor_moments=meta["moments"], max_bulk_bpe=4.5, allow_high_prec_fallback=True, depth_L=depth_L, temperature=temperature, m=mv, n=nv, k=kv)
+            exs = [ca.make_default_minimal_act_codec(kv, depth_idx=di)] + [pt.expr for pt in fr] + [ca.ATOM_WIRE_BF16]
+        out: list[tuple[CodecExpr, float, float, float, float, HwOperand]] = []
+        seen_lbls: set[str] = set()
         for ex in exs:
+            lbl = ex.label()
+            if lbl in seen_lbls:
+                continue
+            seen_lbls.add(lbl)
             bpe, snr, kl, tus = ca.evaluate_codec_expr(ex, tensor_moments=meta["moments"], m=mv, n=nv, k=kv, node_arch=node, depth_L=depth_L, temperature=temperature)
             eb = float(meta["numel"]) * (bpe / 8.0)
             tus = (ll + (eb / max(lg * 1e9, 1.0)) * 1e6) if dom == DataDomain.WIRE_COMM else ((eb / eff_bw) * 1e6 if dom != DataDomain.WEIGHT else tus)
-            ec = ex.exec_codomain if isinstance(ex, (CodecAtom, StreamLutCode)) else (ex.payload.exec_codomain if isinstance(ex, WireCodecExpr) and isinstance(ex.payload, CodecAtom) else ExecCodomain.MPP_I8)
+            ec = ca.best_hw_operand_for_codec(ex, node)
             out.append((ex, bpe, snr, kl * float(meta["sensitivity"]), tus, ec))
         return sorted(out, key=lambda r: (r[1], r[4], r[3]))
 
     reps: dict[str, EdgeRepresentation] = {}
     edge_us, edge_bytes = {}, {}
+    default_op = HwOperand.I8 if node.supports_mma(HwOperand.I8) else HwOperand.BF16
     for eid, meta in emeta.items():
         if meta["is_zero"]:
-            reps[eid] = EdgeRepresentation(eid, ca.ATOM_ZERO, ExecCodomain.MPP_I8, 0.0, 0.0, 0.0, 140.0, used_honest_default=False, is_measure_zero=True)
+            reps[eid] = EdgeRepresentation(eid, ca.ATOM_ZERO, default_op, 0.0, 0.0, 0.0, 140.0, used_honest_default=False, is_measure_zero=True)
         elif meta["contract"] is None and max_total_kl is None:
             di, kv = int(meta["layer_idx"]) & 63, max(64, int(meta["k"]))
             ex = ca.make_default_minimal_weight_codec(kv, depth_idx=di) if meta["domain"] == DataDomain.WEIGHT else (WireCodecExpr(ca.make_default_minimal_act_codec(kv, depth_idx=di), link_gbs=link_gbs, latency_us=link_latency_us) if meta["domain"] == DataDomain.WIRE_COMM else ca.make_default_minimal_act_codec(kv, depth_idx=di))
             bpe, snr, kl, tus = ca.evaluate_codec_expr(ex, tensor_moments=meta["moments"], m=max(1, int(meta["m"])), n=max(1, int(meta["n"])), k=kv, node_arch=node, depth_L=depth_L, temperature=temperature)
             eb = float(meta["numel"]) * (bpe / 8.0)
             tus = (link_latency_us + (eb / max(link_gbs * 1e9, 1.0)) * 1e6) if meta["domain"] == DataDomain.WIRE_COMM else ((eb / eff_bw) * 1e6 if meta["domain"] != DataDomain.WEIGHT else tus)
-            reps[eid] = EdgeRepresentation(eid, ex, ExecCodomain.MPP_I8, bpe, tus, kl * float(meta["sensitivity"]), snr, used_honest_default=True, is_measure_zero=False)
+            reps[eid] = EdgeRepresentation(eid, ex, ca.best_hw_operand_for_codec(ex, node), bpe, tus, kl * float(meta["sensitivity"]), snr, used_honest_default=True, is_measure_zero=False)
         else:
             pool, c = _pool(meta, sup_duals.get(eid)), meta["contract"]
             ex, bpe, snr, kl, tus, ec = next((r for r in pool if c is None or (r[3] <= c.max_kl and r[2] >= c.min_snr_db)), pool[-1])
@@ -996,6 +1052,20 @@ def _pack_tail_scaled(w: torch.Tensor, shape: tuple[int, ...], num_elems: int, *
     return buf, soff + rows * 4, soff, rows, tag
 
 
+def _flatten_packed_tree_bytes(tree: PackedCodecTree) -> torch.Tensor:
+    parts: list[torch.Tensor] = []
+    for t in (tree.w_data, tree.w_scale, tree.w_meta, tree.u_res, tree.v_res):
+        if t is not None and t.numel() > 0:
+            parts.append(t.contiguous().view(torch.uint8).reshape(-1))
+    if tree.base_tree is not None:
+        parts.append(_flatten_packed_tree_bytes(tree.base_tree))
+    if tree.res_tree is not None:
+        parts.append(_flatten_packed_tree_bytes(tree.res_tree))
+    for _, _, st in tree.strata:
+        parts.append(_flatten_packed_tree_bytes(st))
+    return torch.cat(parts, dim=0).contiguous() if parts else torch.empty((0,), dtype=torch.uint8)
+
+
 def pack_weights_for_solved_graph(solved: SolvedTileGraph, state_dict: Mapping[str, Any], *, absorb_fwht64: bool = True, weight_key_map: Mapping[str, str] | None = None, codec_exprs: Mapping[str, CodecExpr] | None = None) -> PackedWeightBundle:
     from .eager_guard import allow_compiler_frontend
     from .ortho_weight_absorb import absorb_fwht64_into_linear_weight, fwht64_blocks
@@ -1014,23 +1084,32 @@ def pack_weights_for_solved_graph(solved: SolvedTileGraph, state_dict: Mapping[s
             cexpr = ((codec_exprs.get(ename) or codec_exprs.get(sd_key)) if codec_exprs else None) or next((ce for op in solved.ops if ename in op.in_edges for ce in (dict(op.attrs).get("codec_expr"), getattr(op.orig_ir_node, "attrs", {}).get("codec_expr") if op.orig_ir_node else None) if isinstance(ce, CodecExpr)), None)
             ck, lk = st.exec_codomain.strip().lower(), st.codec_label.strip().lower()
             is_had = bool(st.is_fwht64) or lk.startswith("had") or ck.startswith("had") or (cexpr is not None and any(b.kind in (OrthoKind.PLAIN_FWHT, OrthoKind.RADEMACHER_FWHT) and int(b.block_size) == 64 for b in cexpr.unwrap_transforms().ortho_bases))
-            ww, did_fwht = (absorb_fwht64_into_linear_weight(w_raw, side="in") if w_raw.ndim >= 2 else fwht64_blocks(w_raw, dim=-1), True) if (is_had and absorb_fwht64 and nel > 0) else (w_raw, False)
-            if did_fwht:
-                fwht_edges.append(ename)
             tsoff, sc_cnt = None, 0
-            if ck in ("zero", "null", "null_support", "atom_zero"):
-                pt, pb, sdt = torch.empty((0,), dtype=torch.uint8, device=w_raw.device), 0, "zero"
-            elif ck in ("i8", "int8", "mpp_i8", "had_int8", "had64_i8", "int8_sym") or lk in ("i8", "int8", "had_int8", "had64_i8", "int8_sym"):
-                pt, pb, tsoff, sc_cnt, sdt = _pack_tail_scaled(ww, sh, nel, fp8=False)
-            elif ck in ("fp8", "fp8_e4m3", "mxfp8", "had_fp8", "had64_fp8") or lk in ("fp8", "fp8_e4m3", "mxfp8", "had_fp8", "had64_fp8"):
-                pt, pb, tsoff, sc_cnt, sdt = _pack_tail_scaled(ww, sh, nel, fp8=True)
+            eff_label = st.codec_label
+            if cexpr is not None and ca.effective_bpe(cexpr) < 8.0 and w_raw.ndim == 2 and sh[1] >= 64 and (sh[1] % 64) == 0:
+                tree = pack_codec_expr(w_raw, cexpr, use_ldlq=False)
+                pt = _flatten_packed_tree_bytes(tree)
+                pb, sdt, did_fwht = int(pt.numel()), cexpr.label(), bool(is_had)
+                eff_label = cexpr.label()
+                if did_fwht:
+                    fwht_edges.append(ename)
             else:
-                pt, sdt = (ww.contiguous(), ck) if ck in ("i32", "u32", "i64") else (ww.to(dt_map.get(ck, (torch.bfloat16, "bf16"))[0]).contiguous(), dt_map.get(ck, (torch.bfloat16, "bf16"))[1])
-                pb = int(pt.numel() * pt.element_size())
+                ww, did_fwht = (absorb_fwht64_into_linear_weight(w_raw, side="in") if w_raw.ndim >= 2 else fwht64_blocks(w_raw, dim=-1), True) if (is_had and absorb_fwht64 and nel > 0) else (w_raw, False)
+                if did_fwht:
+                    fwht_edges.append(ename)
+                if ck in ("zero", "null", "null_support", "atom_zero"):
+                    pt, pb, sdt = torch.empty((0,), dtype=torch.uint8, device=w_raw.device), 0, "zero"
+                elif ck in ("i8", "int8", "mpp_i8", "had_int8", "had64_i8", "int8_sym") or lk in ("i8", "int8", "had_int8", "had64_i8", "int8_sym"):
+                    pt, pb, tsoff, sc_cnt, sdt = _pack_tail_scaled(ww, sh, nel, fp8=False)
+                elif ck in ("fp8", "fp8_e4m3", "mxfp8", "had_fp8", "had64_fp8") or lk in ("fp8", "fp8_e4m3", "mxfp8", "had_fp8", "had64_fp8"):
+                    pt, pb, tsoff, sc_cnt, sdt = _pack_tail_scaled(ww, sh, nel, fp8=True)
+                else:
+                    pt, sdt = (ww.contiguous(), ck) if ck in ("i32", "u32", "i64") else (ww.to(dt_map.get(ck, (torch.bfloat16, "bf16"))[0]).contiguous(), dt_map.get(ck, (torch.bfloat16, "bf16"))[1])
+                    pb = int(pt.numel() * pt.element_size())
             boff, abytes = align_up_bytes(cursor, EDGE_BUFFER_ALIGN_BYTES), align_up_bytes(pb, EDGE_BUFFER_ALIGN_BYTES)
             cursor, tot_p, tot_r = boff + abytes, tot_p + pb, tot_r + rbytes
             packed[ename] = pt
-            entries[ename] = PackedWeightEntry(ename, sd_key, sh, nel, st.codec_label, st.exec_codomain, "fwht64" if is_had else ("rope" if st.is_rope else "identity"), did_fwht, rbytes, pb, abytes, boff, tsoff, EDGE_BUFFER_ALIGN_BYTES, sdt, sc_cnt)
+            entries[ename] = PackedWeightEntry(ename, sd_key, sh, nel, eff_label, st.exec_codomain, "fwht64" if is_had else ("rope" if st.is_rope else "identity"), did_fwht, rbytes, pb, abytes, boff, tsoff, EDGE_BUFFER_ALIGN_BYTES, sdt, sc_cnt)
     return PackedWeightBundle(str(solved.node_sku), packed, entries, tot_p, tot_r, cursor, tuple(fwht_edges), EDGE_BUFFER_ALIGN_BYTES)
 
 

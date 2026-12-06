@@ -13,10 +13,10 @@ from typing import TYPE_CHECKING, Any
 
 from .abi_schema import EDGE_BUFFER_ALIGN_BYTES
 from .codec_algebra import (
-    IMPLEMENTATION_PROFILES, EquivalenceWitness, ImplementationProfile, LoweringCertificate,
-    MemScope, NoFeasiblePlanError, NumericsContract, WorkloadContract,
-    admit_codec_pair, admit_storage_codec_pair,
+    CodecExpr, EquivalenceWitness, LoweringCertificate, MemScope, NoFeasiblePlanError,
+    NumericsContract, WorkloadContract, best_hw_operand_for_codec, resolve_target_node,
 )
+from .hardware_model import HwOperand
 
 if TYPE_CHECKING:
     from .graph_lowering_dp import EdgeReprState, SolvedTileGraph
@@ -182,10 +182,22 @@ class CompiledOpPlan:
     def verify(self) -> None:
         if not self.op_kind or not self.ir_graph.nodes:
             raise NoFeasiblePlanError("CompiledOpPlan requires non-empty op_kind and >= 1 IR node")
-        prof: ImplementationProfile | None = IMPLEMENTATION_PROFILES.get(self.profile_id)
-        if prof is None or prof.target != self.target or (self.workspace_plan.capture_safe and not prof.cudagraph_safe):
-            raise NoFeasiblePlanError(f"Invalid profile {self.profile_id!r} for target {self.target!r}")
-        feats = {prof.backend_kind, prof.scope.value, *(str(f) for n in self.ir_graph.nodes for f in n.attrs.get("features", ())), *({"fp32_native"} if prof.fp32_native else ()), *({"softcap"} if prof.supports_softcap else ()), *({"cudagraph", "cudagraph_safe"} if (prof.cudagraph_safe and self.workspace_plan.capture_safe) else ()), *({"fp32_provenance"} if any(v.provenance is not None and v.provenance.is_fp32_true for v in self.ir_graph.values.values()) else ())}
+        if not self.profile_id:
+            raise NoFeasiblePlanError("CompiledOpPlan requires a non-empty profile_id")
+        try:
+            arch = resolve_target_node(self.target)
+        except KeyError as exc:
+            raise NoFeasiblePlanError(f"Unknown target {self.target!r} for profile {self.profile_id!r}") from exc
+        is_cuda = arch.backend == "cuda_sm120"
+        if self.workspace_plan.capture_safe and not is_cuda:
+            raise NoFeasiblePlanError(f"Capture-safe CUDA graph plan is not supported on backend {arch.backend!r}")
+        feats = {
+            arch.backend, arch.sku_id,
+            *(str(f) for n in self.ir_graph.nodes for f in n.attrs.get("features", ())),
+            "fp32_native", "softcap",
+            *({"cudagraph", "cudagraph_safe"} if (is_cuda and self.workspace_plan.capture_safe) else ()),
+            *({"fp32_provenance"} if any(v.provenance is not None and v.provenance.is_fp32_true for v in self.ir_graph.values.values()) else ()),
+        }
         if missing_f := [r for r in self.contract.mandatory_features if r not in feats]:
             raise NoFeasiblePlanError(f"Unsupported mandatory features {missing_f}")
         if len(self.ir_graph.preds) != len(self.ir_graph.nodes):
@@ -207,24 +219,19 @@ class CompiledOpPlan:
             covered.add(c.node_idx)
         if len(covered) < len(self.ir_graph.nodes):
             raise NoFeasiblePlanError(f"Uncertified IR nodes: {sorted(set(range(len(self.ir_graph.nodes))) - covered)}")
-        req_fp32 = "fp32_native" in self.contract.mandatory_features
         for i, nd in enumerate(self.ir_graph.nodes):
             if nd.numerics not in _ALLOWED_NODE_NUMERICS[num]:
                 raise NoFeasiblePlanError(f"Node {i} numerics {nd.numerics.value} violates {num.value}")
             if nd.effects.collective is not None and len(set(nd.effects.collective.group_ranks)) != len(nd.effects.collective.group_ranks):
                 raise NoFeasiblePlanError(f"Node {i} collective has duplicate group_ranks")
-            cid, ec = nd.attrs.get("codec_id"), nd.attrs.get("exec_codomain")
-            if isinstance(cid, str) and ec is not None:
-                from .codec_algebra import ExecCodomain
-
-                if (ece := ExecCodomain(int(ec))) != ExecCodomain.AUTO:
-                    admit_codec_pair(cid, ece, target=self.target, require_fp32_native=req_fp32)
-            elif nd.kind in (67, 68, 70) and len(nd.u) > 5:
-                from .codec_algebra import ExecCodomain, StorageCodec
-
-                si, ei = (3, 4) if nd.kind != 70 else (4, 5)
-                if (ecv := ExecCodomain(int(nd.u[ei]))) != ExecCodomain.AUTO:
-                    admit_storage_codec_pair(StorageCodec(int(nd.u[si])), ecv, target=self.target, require_fp32_native=req_fp32)
+            ce = nd.attrs.get("codec_expr")
+            if isinstance(ce, CodecExpr):
+                best_op = best_hw_operand_for_codec(ce, arch)
+                if best_op != HwOperand.F32 and not arch.supports_mma(best_op):
+                    raise NoFeasiblePlanError(f"Node {i} codec {ce.label()!r} requires unsupported operand {best_op.value} on {arch.sku_id!r}")
+            hw_op = nd.attrs.get("hw_operand")
+            if isinstance(hw_op, HwOperand) and hw_op != HwOperand.F32 and not arch.supports_mma(hw_op):
+                raise NoFeasiblePlanError(f"Node {i} requires unsupported HwOperand {hw_op.value} on {arch.sku_id!r}")
         if num == NumericsContract.TRUTH_RELATIVE_REFINEMENT:
             provs = [v.provenance for v in self.ir_graph.values.values() if v.provenance is not None]
             if not any(w.kind == "truth_relative_refinement" for w in all_w) or not any(p.is_fp32_true for p in provs) or any(p.has_bf16_downcast for p in provs):

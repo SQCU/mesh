@@ -131,6 +131,7 @@ class Sm120JitKernelSource:
     features: tuple[str, ...]
     transfer_emit_mode: str = "none"
     launch_contract: KernelLaunchContract | None = None
+    tile_config: tuple[tuple[str, Any], ...] = ()
 
     def __post_init__(self) -> None:
         if self.launch_contract is None:
@@ -174,6 +175,12 @@ def _collect_epilogues(prog: TileMonoidProgram, extra: Sequence[Any]) -> tuple[E
             merged.append(EpilogueOp(act))
     elif prog.epilogue.expr_kind in _SUPPORTED_EPILOGUES and prog.epilogue.expr_kind not in seen:
         merged.append(EpilogueOp(prog.epilogue.expr_kind, tuple(prog.epilogue.params)))
+        seen.add(prog.epilogue.expr_kind)
+    for k_raw in dict(prog.metadata).get("epilogue_op_kinds", ()) or ():
+        k = str(k_raw).strip().lower()
+        if k in _SUPPORTED_EPILOGUES and k not in seen:
+            merged.append(EpilogueOp(k))
+            seen.add(k)
     merged.extend(explicit)
     return tuple(merged)
 
@@ -193,6 +200,7 @@ def _assemble_source(
     *, kname: str, prog_kind: str, mon_kind: str, ep_ops: tuple[EpilogueOp, ...],
     helpers: Sequence[str], params: Sequence[tuple[str, str, str]], body: Sequence[str],
     block: tuple[int, int, int], smem_bytes: int, features: Sequence[str], tx_mode: str,
+    tile_config: tuple[tuple[str, Any], ...] = (),
 ) -> Sm120JitKernelSource:
     p_decls = ",\n    ".join(p[0] for p in params)
     src = "\n".join([
@@ -205,6 +213,7 @@ def _assemble_source(
     return Sm120JitKernelSource(
         kname, src, hashlib.sha256(src.encode()).hexdigest(), prog_kind, mon_kind, ep_ops,
         tuple(p[1] for p in params), tuple(p[2] for p in params), block, smem_bytes, tuple(features), tx_mode,
+        tile_config=tile_config,
     )
 
 
@@ -364,7 +373,9 @@ def _emit_c0_contract_or_reduce(
     if op_kind == "contract":
         meta = dict(prog.metadata)
         ta, tb = bool(meta.get("trans_a", False)), bool(meta.get("trans_b", True))
-        ep_s, ep_p, ep_f = emit_scalar_epilogue_ops("acc", ep_ops, col_expr="n", out_idx_expr="(int64_t)b * M * N + (int64_t)m * N + n", res_is_bf16=out_bf16, indent="        ")
+        m_tile = min(max(1, int(prog.m)), 16)
+        tcfg = (("m_tile", m_tile), ("trans_a", ta), ("trans_b", tb))
+        ep_s, ep_p, ep_f = emit_scalar_epilogue_ops("v", ep_ops, col_expr="n", out_idx_expr="(int64_t)b * M * N + (int64_t)m * N + n", res_is_bf16=out_bf16, indent="            ")
         if weight_micro is not None:
             w_fn = f"{kname}_decode_w"
             helpers = [FWHT64_HELPER, FP8_FP4_CONVERT_HELPERS, emit_codec_cuda(weight_micro, w_fn), *helpers]
@@ -375,39 +386,116 @@ def _emit_c0_contract_or_reduce(
                 *(["    extern __shared__ uint4 s_lut_raw[];"] if lut_smem else []),
                 "    int32_t tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;",
                 *lut_lines,
-                "    int32_t n = blockIdx.x * 4 + wid, m = blockIdx.y, b = blockIdx.z;",
-                "    if (m >= M || n >= N || b >= B) return;",
-                "    int32_t num_kb = K >> 6; float acc = 0.0f;",
-                "    int64_t a_row = ((int64_t)b * M + m) * K;",
-                "    for (int32_t kb = 0; kb < num_kb; ++kb) {",
-                f"        float w0 = 0.0f, w1 = 0.0f; {w_fn}({', '.join(w_call)}, lane, w0, w1);",
-                f"        int32_t k0 = (kb << 6) + (lane << 1);",
-                f"        acc = fmaf({_ld('A[a_row + k0]', in_bf16)}, w0, acc);",
-                f"        acc = fmaf({_ld('A[a_row + k0 + 1]', in_bf16)}, w1, acc);",
-                "    }",
-                "    acc = warp_reduce_sum(acc);",
-                f"    if (lane == 0) {{ {chr(10).join(ep_s)} O[((int64_t)b * M + m) * N + n] = {_st('acc', out_bf16)}; }}",
-                *tx_s,
+                f"    int32_t n = blockIdx.x * 4 + wid, m0 = blockIdx.y * {m_tile}, b = blockIdx.z;",
+                "    if (m0 < M && n < N && b < B) {",
+                f"        int32_t num_kb = K >> 6; float acc[{m_tile}];",
+                f"        #pragma unroll\n        for (int32_t mi = 0; mi < {m_tile}; ++mi) acc[mi] = 0.0f;",
+                "        int64_t a_batch = (int64_t)b * M * K;",
+                "        for (int32_t kb = 0; kb < num_kb; ++kb) {",
+                f"            float w0 = 0.0f, w1 = 0.0f; {w_fn}({', '.join(w_call)}, lane, w0, w1);",
+                "            int32_t k0 = (kb << 6) + (lane << 1);",
+                f"            #pragma unroll\n            for (int32_t mi = 0; mi < {m_tile}; ++mi) {{",
+                "                int32_t m = m0 + mi;",
+                "                if (m < M) {",
+                "                    int64_t a_row = a_batch + (int64_t)m * K;",
+                f"                    acc[mi] = fmaf({_ld('A[a_row + k0]', in_bf16)}, w0, acc[mi]);",
+                f"                    acc[mi] = fmaf({_ld('A[a_row + k0 + 1]', in_bf16)}, w1, acc[mi]);",
+                "                }",
+                "            }",
+                "        }",
+                f"        #pragma unroll\n        for (int32_t mi = 0; mi < {m_tile}; ++mi) {{",
+                "            float v = warp_reduce_sum(acc[mi]);",
+                "            int32_t m = m0 + mi;",
+                "            if (lane == 0 && m < M) {",
+                *ep_s,
+                f"                O[((int64_t)b * M + m) * N + n] = {_st('v', out_bf16)};",
+                "            }",
+                "        }",
+                "    }", *tx_s,
             ]
-            return _assemble_source(kname=kname, prog_kind="contract", mon_kind="c0_add", ep_ops=ep_ops, helpers=helpers, params=params, body=body, block=(128, 1, 1), smem_bytes=lut_smem, features=["c0_codec_gemv", *lut_f, *ep_f, *tx_f], tx_mode=tx_mode)
+            return _assemble_source(kname=kname, prog_kind="contract", mon_kind="c0_add", ep_ops=ep_ops, helpers=helpers, params=params, body=body, block=(128, 1, 1), smem_bytes=lut_smem, features=[f"c0_codec_gemv:mt{m_tile}", *lut_f, *ep_f, *tx_f], tx_mode=tx_mode, tile_config=tcfg)
 
         params = [
             (f"const {ty_i}* __restrict__ A", "A", "ptr"), (f"const {ty_i}* __restrict__ B", "B", "ptr"),
             (f"{ty_o}* __restrict__ O", "O", "ptr"), ("int32_t batch", "batch", "i32"), ("int32_t M", "M", "i32"), ("int32_t N", "N", "i32"), ("int32_t K", "K", "i32"), *ep_p, *tx_p,
         ]
-        a_ix = "((int64_t)b * K + k) * M + m" if ta else "((int64_t)b * M + m) * K + k"
-        b_ix = "((int64_t)b * N + n) * K + k" if tb else "((int64_t)b * K + k) * N + n"
+        if (not ta) and tb and in_bf16:
+            k_loop = [
+                "        const int64_t a_batch = (int64_t)b * M * K, b_batch = (int64_t)b * N * K;",
+                "        const bool aligned_v4 = ((K & 7) == 0)"
+                " && ((reinterpret_cast<uintptr_t>(A + a_batch) & 15ULL) == 0ULL)"
+                " && ((reinterpret_cast<uintptr_t>(B + b_batch) & 15ULL) == 0ULL);",
+                "        if (aligned_v4) {",
+                "            const uint4* __restrict__ b_row4 = reinterpret_cast<const uint4*>(B + b_batch + (int64_t)n * K);",
+                "            const int32_t k8_lim = K >> 3;",
+                "            for (int32_t k8 = lane; k8 < k8_lim; k8 += 32) {",
+                "                const uint4 bv = b_row4[k8];",
+                "                const float w0 = __uint_as_float(bv.x << 16U);",
+                "                const float w1 = __uint_as_float(bv.x & 0xFFFF0000U);",
+                "                const float w2 = __uint_as_float(bv.y << 16U);",
+                "                const float w3 = __uint_as_float(bv.y & 0xFFFF0000U);",
+                "                const float w4 = __uint_as_float(bv.z << 16U);",
+                "                const float w5 = __uint_as_float(bv.z & 0xFFFF0000U);",
+                "                const float w6 = __uint_as_float(bv.w << 16U);",
+                "                const float w7 = __uint_as_float(bv.w & 0xFFFF0000U);",
+                f"                #pragma unroll\n                for (int32_t mi = 0; mi < {m_tile}; ++mi) {{",
+                "                    const int32_t m = m0 + mi;",
+                "                    if (m < M) {",
+                "                        const uint4 av = reinterpret_cast<const uint4*>(A + a_batch + (int64_t)m * K)[k8];",
+                "                        float s = acc[mi];",
+                "                        s = fmaf(__uint_as_float(av.x << 16U), w0, s);",
+                "                        s = fmaf(__uint_as_float(av.x & 0xFFFF0000U), w1, s);",
+                "                        s = fmaf(__uint_as_float(av.y << 16U), w2, s);",
+                "                        s = fmaf(__uint_as_float(av.y & 0xFFFF0000U), w3, s);",
+                "                        s = fmaf(__uint_as_float(av.z << 16U), w4, s);",
+                "                        s = fmaf(__uint_as_float(av.z & 0xFFFF0000U), w5, s);",
+                "                        s = fmaf(__uint_as_float(av.w << 16U), w6, s);",
+                "                        s = fmaf(__uint_as_float(av.w & 0xFFFF0000U), w7, s);",
+                "                        acc[mi] = s;",
+                "                    }",
+                "                }",
+                "            }",
+                "        } else {",
+                "            const int64_t b_row = b_batch + (int64_t)n * K;",
+                "            for (int32_t k = lane; k < K; k += 32) {",
+                "                const float w = bf16_to_f32(B[b_row + k]);",
+                f"                #pragma unroll\n                for (int32_t mi = 0; mi < {m_tile}; ++mi) {{",
+                "                    const int32_t m = m0 + mi;",
+                "                    if (m < M) acc[mi] = fmaf(bf16_to_f32(A[a_batch + (int64_t)m * K + k]), w, acc[mi]);",
+                "                }",
+                "            }",
+                "        }",
+            ]
+        else:
+            a_ix = "((int64_t)b * K + k) * M + m" if ta else "((int64_t)b * M + m) * K + k"
+            b_ix = "((int64_t)b * N + n) * K + k" if tb else "((int64_t)b * K + k) * N + n"
+            k_loop = [
+                "        for (int32_t k = lane; k < K; k += 32) {",
+                f"            const float w = {_ld(f'B[{b_ix}]', in_bf16)};",
+                f"            #pragma unroll\n            for (int32_t mi = 0; mi < {m_tile}; ++mi) {{",
+                "                const int32_t m = m0 + mi;",
+                f"                if (m < M) acc[mi] = fmaf({_ld(f'A[{a_ix}]', in_bf16)}, w, acc[mi]);",
+                "            }",
+                "        }",
+            ]
         body = [
             "    int32_t tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;",
-            "    int32_t n = blockIdx.x * 4 + wid, m = blockIdx.y, b = blockIdx.z;",
-            "    if (m >= M || n >= N || b >= batch) return;",
-            "    float acc = 0.0f;",
-            f"    for (int32_t k = lane; k < K; k += 32) acc = fmaf({_ld(f'A[{a_ix}]', in_bf16)}, {_ld(f'B[{b_ix}]', in_bf16)}, acc);",
-            "    acc = warp_reduce_sum(acc);",
-            f"    if (lane == 0) {{ {chr(10).join(ep_s)} O[((int64_t)b * M + m) * N + n] = {_st('acc', out_bf16)}; }}",
-            *tx_s,
+            f"    int32_t n = blockIdx.x * 4 + wid, m0 = blockIdx.y * {m_tile}, b = blockIdx.z;",
+            "    if (m0 < M && n < N && b < batch) {",
+            f"        float acc[{m_tile}];",
+            f"        #pragma unroll\n        for (int32_t mi = 0; mi < {m_tile}; ++mi) acc[mi] = 0.0f;",
+            *k_loop,
+            f"        #pragma unroll\n        for (int32_t mi = 0; mi < {m_tile}; ++mi) {{",
+            "            float v = warp_reduce_sum(acc[mi]);",
+            "            const int32_t m = m0 + mi;",
+            "            if (lane == 0 && m < M) {",
+            *ep_s,
+            f"                O[((int64_t)b * M + m) * N + n] = {_st('v', out_bf16)};",
+            "            }",
+            "        }",
+            "    }", *tx_s,
         ]
-        return _assemble_source(kname=kname, prog_kind="contract", mon_kind="c0_add", ep_ops=ep_ops, helpers=helpers, params=params, body=body, block=(128, 1, 1), smem_bytes=0, features=[f"c0_gemv:ta{int(ta)}_tb{int(tb)}", *ep_f, *tx_f], tx_mode=tx_mode)
+        return _assemble_source(kname=kname, prog_kind="contract", mon_kind="c0_add", ep_ops=ep_ops, helpers=helpers, params=params, body=body, block=(128, 1, 1), smem_bytes=0, features=[f"c0_gemv_vec4:mt{m_tile}:ta{int(ta)}_tb{int(tb)}", *ep_f, *tx_f], tx_mode=tx_mode, tile_config=tcfg)
 
     # Generic row reduction: sum / max / min / welford / online_lse
     init_v = {"sum": "0.0f", "max": "-3.402823466e+38f", "min": "3.402823466e+38f", "welford": "0.0f", "online_lse": "-3.402823466e+38f"}[op_kind]
@@ -450,7 +538,8 @@ def _emit_simt_online_softmax(prog: TileMonoidProgram, ep_ops: tuple[EpilogueOp,
     in_bf16 = _is_bf16(prog.inputs[0].primary_atom if prog.inputs else TensorAtom.BF16)
     out_bf16 = _is_bf16(prog.outputs[0].primary_atom if prog.outputs else TensorAtom.BF16)
     ty_i, ty_o = _cty(in_bf16), _cty(out_bf16)
-    has_c, diag, win = extract_guard_bounds(prog.fold.guard)
+    fold_guard = getattr(prog.fold, "guard", None) or getattr(prog, "guard", None)
+    has_c, diag, win = extract_guard_bounds(fold_guard) if fold_guard is not None else (False, 1, 0)
     tx_p, tx_s, tx_f = _transfer_tail(tx_mode)
     helpers = [WARP_SUM_HELPER, ONLINE_LSE_PAIR_HELPER] + ([TRANSFER_SYS_HELPERS] if tx_mode == "signal_vc" else [])
     params: list[tuple[str, str, str]] = [
@@ -489,10 +578,95 @@ def _emit_simt_online_softmax(prog: TileMonoidProgram, ep_ops: tuple[EpilogueOp,
     return _assemble_source(kname=kname, prog_kind="online_softmax", mon_kind="c1_online_softmax", ep_ops=ep_ops, helpers=helpers, params=params, body=body, block=(32, 1, 1), smem_bytes=1024, features=feats, tx_mode=tx_mode)
 
 
+def _emit_recurrent_carry(prog: TileMonoidProgram, ep_ops: tuple[EpilogueOp, ...], kname: str, tx_mode: str) -> Sm120JitKernelSource:
+    """Emit canonical SM120 block-64 Sigma-Delta recurrent carry kernel (32 lanes x 2 elems)."""
+    tx_p, tx_s, tx_f = _transfer_tail(tx_mode)
+    f16_cvt = (
+        "__device__ __forceinline__ __half f32_to_f16_rn(float x) {\n"
+        "    uint16_t h;\n"
+        '    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(h) : "f"(x));\n'
+        "    return __ushort_as_half(h);\n"
+        "}\n"
+    )
+    helpers = [WARP_MAX_HELPER, f16_cvt] + ([TRANSFER_SYS_HELPERS] if tx_mode == "signal_vc" else [])
+    params = [
+        ("const uint16_t* __restrict__ h_base", "h_base", "ptr"),
+        ("const int8_t* __restrict__ h_carry_q", "h_carry_q", "ptr"),
+        ("const __half* __restrict__ h_carry_sc", "h_carry_sc", "ptr"),
+        ("const uint16_t* __restrict__ u_in", "u_in", "ptr"),
+        ("const uint16_t* __restrict__ decay", "decay", "ptr"),
+        ("uint16_t* __restrict__ out_base", "out_base", "ptr"),
+        ("int8_t* __restrict__ out_carry_q", "out_carry_q", "ptr"),
+        ("__half* __restrict__ out_carry_sc", "out_carry_sc", "ptr"),
+        ("int32_t M", "M", "i32"),
+        ("int32_t D", "D", "i32"),
+        ("uint32_t flags", "flags", "u32"),
+        *tx_p,
+    ]
+    body = [
+        "    const int32_t blk = blockIdx.x, row = blockIdx.y, lane = threadIdx.x & 31;",
+        "    const int32_t n_blk = (D + 63) >> 6;",
+        "    if (row < M && blk < n_blk) {",
+        "        const int64_t bidx = (int64_t)row * n_blk + blk;",
+        "        const bool has_carry = ((flags & 2U) == 0U) && (h_carry_q != nullptr) && (h_carry_sc != nullptr);",
+        "        const float prev_sc = has_carry ? __half2float(h_carry_sc[bidx]) : 0.0f;",
+        "        const bool use_decay = ((flags & 1U) != 0U) && (decay != nullptr);",
+        "        const bool omd = (flags & 4U) != 0U;",
+        "        const int32_t c0 = (blk << 6) + (lane << 1), c1 = c0 + 1;",
+        "        float rem0 = 0.0f, rem1 = 0.0f;",
+        "        if (c0 < D) {",
+        "            const int64_t i0 = (int64_t)row * D + c0;",
+        "            const float hb = bf16_to_f32(h_base[i0]);",
+        "            const float hc = has_carry ? (static_cast<float>(h_carry_q[i0]) * prev_sc) : 0.0f;",
+        "            const float u = bf16_to_f32(u_in[i0]);",
+        "            float a = 1.0f;",
+        "            if (use_decay) { const float dv = bf16_to_f32(decay[i0]); a = omd ? (1.0f - dv) : dv; }",
+        "            const float s = fmaf(a, hb + hc, u);",
+        "            const uint16_t ob = f32_to_bf16_rn(s);",
+        "            out_base[i0] = ob;",
+        "            rem0 = s - bf16_to_f32(ob);",
+        "        }",
+        "        if (c1 < D) {",
+        "            const int64_t i1 = (int64_t)row * D + c1;",
+        "            const float hb = bf16_to_f32(h_base[i1]);",
+        "            const float hc = has_carry ? (static_cast<float>(h_carry_q[i1]) * prev_sc) : 0.0f;",
+        "            const float u = bf16_to_f32(u_in[i1]);",
+        "            float a = 1.0f;",
+        "            if (use_decay) { const float dv = bf16_to_f32(decay[i1]); a = omd ? (1.0f - dv) : dv; }",
+        "            const float s = fmaf(a, hb + hc, u);",
+        "            const uint16_t ob = f32_to_bf16_rn(s);",
+        "            out_base[i1] = ob;",
+        "            rem1 = s - bf16_to_f32(ob);",
+        "        }",
+        "        const float amax = warp_reduce_max(fmaxf(fabsf(rem0), fabsf(rem1)));",
+        "        const float sc = fmaxf(amax / 127.0f, 1e-12f);",
+        "        const float inv_sc = 1.0f / sc;",
+        "        if (c0 < D) {",
+        "            int q0 = __float2int_rn(rem0 * inv_sc);",
+        "            q0 = q0 < -127 ? -127 : (q0 > 127 ? 127 : q0);",
+        "            out_carry_q[(int64_t)row * D + c0] = static_cast<int8_t>(q0);",
+        "        }",
+        "        if (c1 < D) {",
+        "            int q1 = __float2int_rn(rem1 * inv_sc);",
+        "            q1 = q1 < -127 ? -127 : (q1 > 127 ? 127 : q1);",
+        "            out_carry_q[(int64_t)row * D + c1] = static_cast<int8_t>(q1);",
+        "        }",
+        "        if (lane == 0) out_carry_sc[bidx] = f32_to_f16_rn(sc);",
+        "    }",
+        *tx_s,
+    ]
+    return _assemble_source(
+        kname=kname, prog_kind="recurrent_carry", mon_kind="recurrent_carry", ep_ops=ep_ops,
+        helpers=helpers, params=params, body=body, block=(32, 1, 1), smem_bytes=0,
+        features=["recurrent_carry:blk64_bf16_i8", *tx_f], tx_mode=tx_mode,
+        tile_config=(("block_size", 64),),
+    )
+
+
 def _emit_c2_affine_scan(prog: TileMonoidProgram, ep_ops: tuple[EpilogueOp, ...], kname: str, tx_mode: str, *, splits: int = 1) -> tuple[Sm120JitKernelSource, ...]:
     meta = parse_tile_monoid_metadata(prog.metadata)
     is_rev = parse_scan_direction(str(meta.get("scan_direction", meta.get("direction", "forward")))) == ScanDirection.REVERSE
-    is_bf16_io = _is_bf16(prog.outputs[0].primary_atom if prog.outputs else TensorAtom.F32)
+    is_bf16_io = _is_bf16(prog.outputs[0].primary_atom if prog.outputs else TensorAtom.FP32)
     ty = _cty(is_bf16_io)
     tx_p, tx_s, tx_f = _transfer_tail(tx_mode)
     helpers = [TRANSFER_SYS_HELPERS] if tx_mode == "signal_vc" else []
@@ -579,6 +753,8 @@ def lower_tile_monoid_to_sm120_cuda(
     step = next((n for n in prog.fold.body if isinstance(n, MapCoordNode)), None)
     ekind = str(step.expr_kind).strip().lower() if step is not None else ""
 
+    if pkind == "recurrent_carry" or ekind == "recurrent_carry":
+        return _emit_recurrent_carry(prog, eff_eps, kname, tx_mode)
     if pkind in _INDEX_MAP_OPS or ekind in _INDEX_MAP_OPS or pkind == "repr_convert" or ekind == "repr_convert":
         return _emit_index_map_kernel(prog, ekind if ekind in _INDEX_MAP_OPS else pkind, eff_eps, kname, tx_mode)
     if pkind == "rms_norm" or ekind == "rms_norm":

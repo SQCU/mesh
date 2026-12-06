@@ -12,9 +12,9 @@ from typing import Any, Mapping, Optional, Sequence
 from .algebra import ALG_C0_COMM, ALG_C2_INTERVAL, RED_SUM_F32, RED_SUM_HAD_I6, RED_SUM_HAD_I8, AlgebraicOp
 from .basis_gauge_types import SyncEdge, check_tile_transfer_edge
 from .codec_algebra import (
-    ATOM_INT6, ATOM_INT8, ATOM_WIRE_BF16, CODEC_BF16, CODEC_HAD_INT6_PK, CODEC_HAD_INT8, RAD_FWHT64_BASIS,
-    CodecDescriptor, CodecExpr, CodecPolicy, OrthoWrap, build_wire_codec_table, infer_wire_codec_expr,
-    lower_expr_to_descriptor, project_wire_codec_expr, resolve_wire_codec_fields, select_codec_route,
+    ATOM_INT4, ATOM_INT6, ATOM_INT8, ATOM_WIRE_BF16, RAD_FWHT64_BASIS,
+    CodecDescriptor, CodecExpr, OrthoWrap, codec_expr_to_wire_codec_name, infer_wire_codec_expr,
+    lower_expr_to_descriptor, project_wire_codec_expr, resolve_wire_codec_fields, select_wire_codec_expr,
 )
 from .hardware_model import (
     RTX_5090_NODE, TRANSPORT_DB_GATHER, TRANSPORT_DIRECT_RING, ClusterGraph, CrossingLinkSummary,
@@ -436,9 +436,11 @@ def _select_edge_codec(link: InterconnectLink, num_rows: int, row_elems: int, *,
         else: return WIRE_CODEC_BF16
     if raw_b <= 0 or (row_elems % max(1, int(arch.fwht_quantum))) != 0 or (min_compress_bytes is not None and raw_b < int(min_compress_bytes)):
         return WIRE_CODEC_BF16
-    wtab = tuple(s for s in build_wire_codec_table(arch) if s.codec_id in (CODEC_BF16, CODEC_HAD_INT8, CODEC_HAD_INT6_PK))
-    dec = select_codec_route(raw_b, max(1e-6, float(link.effective_bw_gbs())) * 8.0, CodecPolicy(mode="sync", max_kl=0.01, require_in_switch_reduce=not is_relay_or_bottleneck), table=wtab, node=arch)
-    return {CODEC_HAD_INT6_PK: WIRE_CODEC_HAD6_PK, CODEC_HAD_INT8: WIRE_CODEC_HAD8}.get(dec.codec_id, WIRE_CODEC_BF16)
+    wexpr = select_wire_codec_expr(
+        raw_b, max(1e-6, float(link.effective_bw_gbs())), float(link.latency_us),
+        node=arch, max_kl=0.01, max_bulk_bpe=4.5, pipelined=True,
+    )
+    return WireCodecSpec.from_codec_expr(wexpr.payload, name=codec_expr_to_wire_codec_name(wexpr))
 
 
 def pass_decompose_hierarchical_collective(

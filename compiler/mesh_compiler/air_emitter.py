@@ -184,6 +184,24 @@ def _emit_scalar_epilogue_f32(val_var: str, ep: Any, pfx: str = "ep") -> Tuple[s
     return "\n".join(lines), cur
 
 
+def _epilogue_is_active(ep: Any) -> bool:
+    return ep is not None and (float(getattr(ep, "scale", 1.0)) != 1.0 or float(getattr(ep, "softcap", 0.0)) != 0.0 or bool(getattr(ep, "act", "")))
+
+
+def _emit_nax_epilogue_f32(val_var: str, has_softcap: bool, epilogue_spec: Any, pfx: str, dst_var: str) -> str:
+    lines: List[str] = []
+    cur = val_var
+    if has_softcap:
+        lines += [f"  %{pfx}_scd = fdiv fast float {cur}, %sc_val", f"  %{pfx}_sct = call fast float @air.fast_tanh.f32(float %{pfx}_scd) #11", f"  %{pfx}_scf = fmul fast float %{pfx}_sct, %sc_val"]
+        cur = f"%{pfx}_scf"
+    if _epilogue_is_active(epilogue_spec):
+        e_ir, cur = _emit_scalar_epilogue_f32(cur, epilogue_spec, pfx=pfx)
+        if e_ir:
+            lines.append(e_ir)
+    lines.append(f"  {dst_var} = fadd fast float {cur}, 0.000000e+00")
+    return "\n".join(lines) + "\n"
+
+
 def _emit_air_pub_epilogue_ir(row_tg_var: str, pfx: str = "pub") -> str:
     """Strip-aware AIR64 one-sided /mesh0 DIRECT_RING publish epilogue."""
     return f"""  call void @air.wg.barrier(i32 1, i32 1) #15
@@ -479,6 +497,7 @@ class AirModuleBuilder:
         self, name: str, K: int, N: int, BM: int, BN: int, atom_a: str, atom_b: str,
         nsg: int = 4, *, accum_out: bool = False, M_exact: Optional[int] = None,
         has_softcap: bool = False, n_col_offset: int = 0, pub_mode: bool = False,
+        epilogue_spec: Any = None,
     ) -> AirKernelSpec:
         is_bf16, b_is_i4 = (atom_a == "bf16" and atom_b == "bf16"), (atom_a == "i8" and atom_b == "i4")
         if (atom_a, atom_b) not in _NAX_OP_RUN:
@@ -499,9 +518,9 @@ class AirModuleBuilder:
         ext_m, ext_n = ("%s_rows", "%s_cols") if pred else (str(BM), str(BN))
         sc_arg = ', float addrspace(2)* nocapture noundef readonly align 4 dereferenceable(4) "air-buffer-no-alias" %SC' if has_softcap else ""
         sc_load = "  %sc_val = load float, float addrspace(2)* %SC, align 4\n" if has_softcap else ""
-        clamp_ext = _emit_clamp_ext(M_exact, N, BM, BN) if pred else ""
+        clamp_ext = _emit_clamp_ext(int(M_exact), N, BM, BN) if (pred and M_exact is not None) else ""
         tY_init = f"  %y_row = mul nuw i64 %row0_64, {N}\n  %y_off = add nuw i64 %y_row, %col0_64\n  %y_ptr = getelementptr inbounds bfloat, bfloat addrspace(1)* %Y, i64 %y_off\n  %y_i8 = bitcast bfloat addrspace(1)* %y_ptr to i8 addrspace(1)*\n{_emit_strided_tensor_2d('Y', '%y_i8', ext_n, ext_m, 1, N, tc_bf16)}\n"
-        sc_epi = "  %sc_d = fdiv fast float %pre_f, %sc_val\n  %sc_t = call fast float @air.fast_tanh.f32(float %sc_d) #11\n  %fin_f = fmul fast float %sc_t, %sc_val\n" if has_softcap else "  %fin_f = fadd fast float %pre_f, 0.000000e+00\n"
+        sc_epi = _emit_nax_epilogue_f32("%pre_f", has_softcap, epilogue_spec, "nfk", "%fin_f")
 
         if pub_mode and not accum_out:
             accum_load, store_init = "", ""
@@ -598,7 +617,7 @@ do_store:
     def emit_nax_ks4_32x32_gemm(
         self, name: str, K: int, N: int, atom_a: str, atom_b: str, *,
         accum_out: bool = False, M_exact: Optional[int] = None,
-        has_softcap: bool = False, pub_mode: bool = False,
+        has_softcap: bool = False, pub_mode: bool = False, epilogue_spec: Any = None,
     ) -> AirKernelSpec:
         is_bf16, b_is_i4 = (atom_a == "bf16" and atom_b == "bf16"), (atom_a == "i8" and atom_b == "i4")
         if (atom_a, atom_b) not in _NAX_OP_RUN:
@@ -620,7 +639,7 @@ do_store:
         sc_arg = ', float addrspace(2)* nocapture noundef readonly align 4 dereferenceable(4) "air-buffer-no-alias" %SC' if has_softcap else ""
         sc_load = "  %sc_val = load float, float addrspace(2)* %SC, align 4\n" if has_softcap else ""
         ext_m, ext_n = ("%s_rows", "%s_cols") if pred else ("32", "32")
-        clamp_ext = _emit_clamp_ext(M_exact, N, 32, 32) if pred else ""
+        clamp_ext = _emit_clamp_ext(int(M_exact), N, 32, 32) if (pred and M_exact is not None) else ""
 
         if pred:
             epi_lines = [f"  %row_ok = icmp ult i32 %rg, {M_exact}", "  br i1 %row_ok, label %epi_row, label %epi_done", "epi_row:"]
@@ -638,7 +657,7 @@ do_store:
                     epi_lines += [f"  %{p}_s01 = add i32 %{p}_v0, %{p}_v1", f"  %{p}_s23 = add i32 %{p}_v2, %{p}_v3", f"  %{p}_tot = add i32 %{p}_s01, %{p}_s23", f"  %{p}_f = call fast float @air.convert.f.f32.s.i32(i32 %{p}_tot) #11", f"  %{p}_swp = getelementptr inbounds [32 x float], [32 x float] addrspace(3)* {sm_sw}, i64 0, i64 %{p}_lc64", f"  %{p}_sw = load float, float addrspace(3)* %{p}_swp, align 4", f"  %{p}_m0 = fmul fast float %{p}_f, %sx_s", f"  %{p}_val = fmul fast float %{p}_m0, %{p}_sw"]
                 epi_lines += [f"  %{p}_yoff = add nuw i64 %y_rbase, %{p}_lc64", f"  %{p}_yp = getelementptr inbounds bfloat, bfloat addrspace(1)* %Y, i64 %{p}_yoff"]
                 epi_lines += ([f"  %{p}_ob = load bfloat, bfloat addrspace(1)* %{p}_yp, align 2", f"  %{p}_of = fpext bfloat %{p}_ob to float", f"  %{p}_pre = fadd fast float %{p}_of, %{p}_val"] if accum_out else [f"  %{p}_pre = fadd fast float %{p}_val, 0.000000e+00"])
-                epi_lines += ([f"  %{p}_scd = fdiv fast float %{p}_pre, %sc_val", f"  %{p}_sct = call fast float @air.fast_tanh.f32(float %{p}_scd) #11", f"  %{p}_fin = fmul fast float %{p}_sct, %sc_val"] if has_softcap else [f"  %{p}_fin = fadd fast float %{p}_pre, 0.000000e+00"])
+                epi_lines.append(_emit_nax_epilogue_f32(f"%{p}_pre", has_softcap, epilogue_spec, p, f"%{p}_fin").rstrip())
                 epi_lines.append(f"  %{p}_outb = fptrunc float %{p}_fin to bfloat")
                 if pub_mode:
                     epi_lines += [f"  %{p}_outi = bitcast bfloat %{p}_outb to i16", f"  %{p}_ypi = bitcast bfloat addrspace(1)* %{p}_yp to i16 addrspace(1)*", f"  call void @air.store.system_coherent.volatile.i16.p1i16(i16 %{p}_outi, i16 addrspace(1)* noundef align 2 %{p}_ypi) #9"]
@@ -660,9 +679,10 @@ do_store:
                     ls += [f"  %{p}_s01 = add <4 x i32> %{p}_v0, %{p}_v1", f"  %{p}_s23 = add <4 x i32> %{p}_v2, %{p}_v3", f"  %{p}_tot = add <4 x i32> %{p}_s01, %{p}_s23", f"  %{p}_fv = tail call fast <4 x float> @air.convert.f.v4f32.s.v4i32(<4 x i32> %{p}_tot) #11", f"  %{p}_swp = getelementptr inbounds [32 x float], [32 x float] addrspace(3)* {sm_sw}, i64 0, i64 %{p}_col64", f"  %{p}_swvp = bitcast float addrspace(3)* %{p}_swp to <4 x float> addrspace(3)*", f"  %{p}_swv = load <4 x float>, <4 x float> addrspace(3)* %{p}_swvp, align 16", f"  %{p}_sc0 = fmul fast <4 x float> %{p}_fv, %sx_vec", f"  %{p}_val = fmul fast <4 x float> %{p}_sc0, %{p}_swv"]
                 ls += [f"  %{p}_yoff = add nuw i64 %y_rbase, %{p}_col64", f"  %{p}_yp = getelementptr inbounds bfloat, bfloat addrspace(1)* %Y, i64 %{p}_yoff", f"  %{p}_yvp = bitcast bfloat addrspace(1)* %{p}_yp to <4 x bfloat> addrspace(1)*"]
                 ls += ([f"  %{p}_oldb = load <4 x bfloat>, <4 x bfloat> addrspace(1)* %{p}_yvp, align 8", f"  %{p}_oldf = fpext <4 x bfloat> %{p}_oldb to <4 x float>", f"  %{p}_pref = fadd fast <4 x float> %{p}_oldf, %{p}_val"] if accum_out else [f"  %{p}_pref = fadd fast <4 x float> %{p}_val, zeroinitializer"])
-                if has_softcap:
+                if has_softcap or _epilogue_is_active(epilogue_spec):
                     for k4 in range(4):
-                        ls += [f"  %{p}_se{k4} = extractelement <4 x float> %{p}_pref, i64 {k4}", f"  %{p}_sd{k4} = fdiv fast float %{p}_se{k4}, %sc_val", f"  %{p}_st{k4} = call fast float @air.fast_tanh.f32(float %{p}_sd{k4}) #11", f"  %{p}_sf{k4} = fmul fast float %{p}_st{k4}, %sc_val"]
+                        ls.append(f"  %{p}_se{k4} = extractelement <4 x float> %{p}_pref, i64 {k4}")
+                        ls.append(_emit_nax_epilogue_f32(f"%{p}_se{k4}", has_softcap, epilogue_spec, f"{p}_k{k4}", f"%{p}_sf{k4}").rstrip())
                     ls += [f"  %{p}_sv0 = insertelement <4 x float> undef, float %{p}_sf0, i64 0", f"  %{p}_sv1 = insertelement <4 x float> %{p}_sv0, float %{p}_sf1, i64 1", f"  %{p}_sv2 = insertelement <4 x float> %{p}_sv1, float %{p}_sf2, i64 2", f"  %{p}_finf = insertelement <4 x float> %{p}_sv2, float %{p}_sf3, i64 3"]
                 else:
                     ls.append(f"  %{p}_finf = fadd fast <4 x float> %{p}_pref, zeroinitializer")
@@ -1622,7 +1642,10 @@ define linkonce_odr hidden i64 @mesh_tensor_size() local_unnamed_addr #2 {{
             "air_3b_skv_red_tid_u2": (("buf_r", "float", "A"), ("buf_r", "float", "B"), ("buf_w", "bfloat", "O"), ("tid", "", "tid"), ("group_u2", "", "group")),
         }
 
-        k_meta_ids, k_meta_defs, schema_cache, mid = [], [], {}, 400
+        k_meta_ids: List[str] = []
+        k_meta_defs: List[str] = []
+        schema_cache: Dict[Tuple[Tuple[str, str, str], ...], Tuple[str, str]] = {}
+        mid = 400
         for sp in self._specs:
             args_schema = tuple(sp.dyn_args) if sp.kind == "air_dyn" else _SCHEMAS[sp.kind]
             cached = schema_cache.get(args_schema)

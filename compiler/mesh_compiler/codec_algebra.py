@@ -1,18 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 """Inductive Algebraic Representation of Composable Multi-Dtype Tensor Codecs.
 
-Every tensor representation is a recursive ``CodecExpr`` lowering to a single
-factorized 32-bit ``CodecDescriptor`` (from ``abi_schema``) — zero flat legacy
-enum cross-products. Pure Python stdlib only.
+Every tensor representation across weights, activations, KV-cache, and wire
+transfers is a recursive ``CodecExpr`` lowering to a factorized 32-bit
+``CodecDescriptor`` (``abi_schema``) or ``CodecMicroProgram`` (``codec_micro_ir``).
+Hardware execution capabilities are matched directly against ``NodeArch`` /
+``HwOperand`` with zero flat combinatorial codec/dtype tables.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
-from enum import Enum, IntEnum
+from enum import Enum
 import math
-from types import MappingProxyType
 from typing import Any
 
 from .abi_schema import (
@@ -24,7 +25,7 @@ from .abi_schema import (
     ScaleFmt,
     SparseDtype,
 )
-from .algebra import ALG_C0_COMM, RED_NONE, RED_SUM_F16, RED_SUM_F32, RED_SUM_HAD_I6, RED_SUM_HAD_I8
+from .algebra import ALG_C0_COMM
 from .basis_gauge_types import IDENTITY_BASIS, RAD_FWHT64_BASIS, OrthoBasis, OrthoKind
 from .hardware_model import (
     CodecStructure,
@@ -35,42 +36,15 @@ from .hardware_model import (
     derive_local_linear_cost,
     get_node_arch,
 )
+from .topology import DirectedLink
 
 # ============================================================================
-# 1. Canonical Domain, Memory, Sharding, and Wire-Policy Types
+# 1. Canonical Domain, Memory, Sharding, and Contract Types
 # ============================================================================
 
 
 class NoFeasiblePlanError(RuntimeError):
     """Raised fail-closed when no codec, kernel, or plan meets constraints."""
-
-
-class StorageCodec(IntEnum):
-    BF16 = 0
-    HAD_INT4 = 1
-    SEL2_HAD_INT4 = 2
-    HAD_INT6 = 3
-    HAD_INT8 = 4
-    LUT4_16 = 5
-    NVFP4 = 6
-    MXFP8 = 7
-    RVQ_27B = 8
-    BS46 = 9
-    TURBOQUANT_4B = 10
-    INT4_RHT_ZP = 11
-    SEL2_HAD_INT6 = 12
-    ROUTER_SUBSPACE_4B = 13
-    ROUTER_SUBSPACE_6B = 14
-    ZERO = 15
-    STREAM_LUT_I8 = 16
-
-
-class ExecCodomain(IntEnum):
-    AUTO = 0
-    SIMD_GEMV = 1
-    MPP_I8 = 2
-    MPP_F16 = 3
-    ADC_LUT = 4
 
 
 class DataDomain(str, Enum):
@@ -235,381 +209,6 @@ class LoweringCertificate:
     workspace_scope_id: str | None = None
 
 
-@dataclass(frozen=True)
-class CodecDefinition:
-    canonical_id: str
-    family: str
-    avg_bpe_payload: float
-    block_elems: int
-    block_bytes: int
-    k_align: int
-    basis: OrthoBasis
-    abi_ids: Mapping[str, int]
-    storage_codec: StorageCodec | None = None
-    kl_ref: float = 0.0
-    snr_db: float = 52.0
-    structure: CodecStructure | None = None
-
-    def codec_structure(self) -> CodecStructure:
-        if self.structure is not None:
-            return self.structure
-        if self.storage_codec is not None and self.storage_codec in STORAGE_CODEC_STRUCTURES:
-            base = STORAGE_CODEC_STRUCTURES[self.storage_codec]
-            return replace(
-                base,
-                bpe_payload=self.avg_bpe_payload,
-                block_elems=self.block_elems,
-                k_align=self.k_align,
-                basis_ops_per_elem=18.0 if self.basis.is_hadamard else 0.0,
-            )
-        return CodecStructure(
-            bpe_payload=self.avg_bpe_payload,
-            block_elems=self.block_elems,
-            k_align=self.k_align,
-            basis_ops_per_elem=18.0 if self.basis.is_hadamard else 0.0,
-        )
-
-
-@dataclass(frozen=True)
-class ImplementationProfile:
-    recipe_id: str
-    target: str
-    backend_kind: str
-    scope: KernelScope
-    admitted_pairs: tuple[tuple[str, ExecCodomain], ...]
-    accepted_input_dtypes: tuple[str, ...]
-    m_range: tuple[int, int]
-    supports_softcap: bool
-    cudagraph_safe: bool
-    cost: CostParams
-    quality_evidence: tuple[QualityEvidence, ...] = ()
-
-    @property
-    def fp32_native(self) -> bool:
-        return "fp32" in self.accepted_input_dtypes
-
-
-STORAGE_CODEC_STRUCTURES: dict[StorageCodec, CodecStructure] = {
-    StorageCodec.BF16: CodecStructure(bpe_payload=16.00, block_elems=1, k_align=8, basis_ops_per_elem=0.0, unpack_ops_by_operand=((HwOperand.BF16, 0.0), (HwOperand.F16, 0.5)), pack_ops_per_elem=0.0, load_efficiency=1.0, store_efficiency=1.0),
-    StorageCodec.HAD_INT4: CodecStructure(bpe_payload=4.25, block_elems=64, k_align=64, basis_ops_per_elem=18.0, unpack_ops_by_operand=((HwOperand.I8, 2.5), (HwOperand.FP8, 4.0), (HwOperand.FP4, 3.0), (HwOperand.BF16, 4.0), (HwOperand.F16, 4.0)), pack_ops_per_elem=4.0, supports_had_passthrough=True, load_efficiency=0.96, store_efficiency=0.92),
-    StorageCodec.SEL2_HAD_INT4: CodecStructure(bpe_payload=5.00, block_elems=64, k_align=64, basis_ops_per_elem=18.0, unpack_ops_by_operand=((HwOperand.BF16, 7.0), (HwOperand.F16, 7.0)), pack_ops_per_elem=10.0, supports_had_passthrough=True, load_efficiency=0.92, store_efficiency=0.86),
-    StorageCodec.HAD_INT6: CodecStructure(bpe_payload=6.25, block_elems=64, k_align=64, basis_ops_per_elem=18.0, unpack_ops_by_operand=((HwOperand.I8, 4.5), (HwOperand.FP8, 5.0), (HwOperand.BF16, 5.5), (HwOperand.F16, 5.5)), pack_ops_per_elem=7.0, supports_had_passthrough=True, load_efficiency=0.95, store_efficiency=0.88),
-    StorageCodec.SEL2_HAD_INT6: CodecStructure(bpe_payload=7.00, block_elems=64, k_align=64, basis_ops_per_elem=18.0, unpack_ops_by_operand=((HwOperand.BF16, 8.5), (HwOperand.F16, 8.5)), pack_ops_per_elem=13.0, supports_had_passthrough=True, load_efficiency=0.90, store_efficiency=0.84),
-    StorageCodec.HAD_INT8: CodecStructure(bpe_payload=8.25, block_elems=64, k_align=64, basis_ops_per_elem=18.0, unpack_ops_by_operand=((HwOperand.I8, 1.0), (HwOperand.FP8, 2.0), (HwOperand.BF16, 2.5), (HwOperand.F16, 2.5)), pack_ops_per_elem=3.0, supports_had_passthrough=True, load_efficiency=0.98, store_efficiency=0.95),
-    StorageCodec.LUT4_16: CodecStructure(bpe_payload=4.25, block_elems=64, k_align=64, basis_ops_per_elem=18.0, unpack_ops_by_operand=((HwOperand.I8, 2.0), (HwOperand.FP8, 4.5), (HwOperand.BF16, 4.5), (HwOperand.F16, 4.5)), pack_ops_per_elem=12000.0, sram_lut_bytes=64, requires_aot=True, supports_had_passthrough=True, load_efficiency=0.95, store_efficiency=0.80),
-    StorageCodec.NVFP4: CodecStructure(bpe_payload=4.50, block_elems=64, k_align=64, basis_ops_per_elem=18.0, unpack_ops_by_operand=((HwOperand.FP4, 0.0), (HwOperand.BF16, 7.5), (HwOperand.F16, 7.5)), pack_ops_per_elem=6.0, supports_had_passthrough=True, load_efficiency=0.97, store_efficiency=0.92),
-    StorageCodec.MXFP8: CodecStructure(bpe_payload=8.25, block_elems=64, k_align=16, basis_ops_per_elem=0.0, unpack_ops_by_operand=((HwOperand.FP8, 0.0), (HwOperand.BF16, 2.5), (HwOperand.F16, 2.5)), pack_ops_per_elem=3.0, load_efficiency=0.98, store_efficiency=0.95),
-    StorageCodec.RVQ_27B: CodecStructure(bpe_payload=3.75, block_elems=64, k_align=64, basis_ops_per_elem=0.0, unpack_ops_by_operand=((HwOperand.I8, 3.0), (HwOperand.BF16, 3.0), (HwOperand.F16, 3.0)), pack_ops_per_elem=15000.0, sram_lut_bytes=4096, requires_aot=True, load_efficiency=0.96, store_efficiency=0.80),
-    StorageCodec.ZERO: CodecStructure(bpe_payload=0.0, block_elems=64, k_align=1, basis_ops_per_elem=0.0, unpack_ops_by_operand=((HwOperand.I8, 0.0), (HwOperand.BF16, 0.0), (HwOperand.F16, 0.0)), pack_ops_per_elem=0.0, supports_had_passthrough=True, load_efficiency=1.0, store_efficiency=1.0),
-    StorageCodec.STREAM_LUT_I8: CodecStructure(bpe_payload=2.0, block_elems=64, k_align=64, basis_ops_per_elem=18.0, unpack_ops_by_operand=((HwOperand.I8, 1.5), (HwOperand.BF16, 3.5), (HwOperand.F16, 3.5)), pack_ops_per_elem=14000.0, sram_lut_bytes=64, requires_aot=True, supports_had_passthrough=True, load_efficiency=0.97, store_efficiency=0.85),
-    StorageCodec.BS46: CodecStructure(bpe_payload=5.25, block_elems=64, k_align=64, basis_ops_per_elem=18.0, unpack_ops_by_operand=((HwOperand.BF16, 6.0), (HwOperand.F16, 6.0)), pack_ops_per_elem=8.0, supports_had_passthrough=True, load_efficiency=0.92, store_efficiency=0.88),
-    StorageCodec.TURBOQUANT_4B: CodecStructure(bpe_payload=4.25, block_elems=64, k_align=64, basis_ops_per_elem=18.0, unpack_ops_by_operand=((HwOperand.BF16, 5.5), (HwOperand.F16, 5.5)), pack_ops_per_elem=12.0, load_efficiency=0.94, store_efficiency=0.86),
-    StorageCodec.INT4_RHT_ZP: CodecStructure(bpe_payload=4.50, block_elems=64, k_align=64, basis_ops_per_elem=18.0, unpack_ops_by_operand=((HwOperand.BF16, 4.5), (HwOperand.F16, 4.5)), pack_ops_per_elem=6.0, supports_had_passthrough=True, load_efficiency=0.94, store_efficiency=0.90),
-    StorageCodec.ROUTER_SUBSPACE_4B: CodecStructure(bpe_payload=5.06, block_elems=64, k_align=64, basis_ops_per_elem=0.0, unpack_ops_by_operand=((HwOperand.BF16, 9.0), (HwOperand.F16, 9.0)), pack_ops_per_elem=14.0, load_efficiency=0.90, store_efficiency=0.86),
-    StorageCodec.ROUTER_SUBSPACE_6B: CodecStructure(bpe_payload=7.06, block_elems=64, k_align=64, basis_ops_per_elem=0.0, unpack_ops_by_operand=((HwOperand.BF16, 10.5), (HwOperand.F16, 10.5)), pack_ops_per_elem=16.0, load_efficiency=0.90, store_efficiency=0.85),
-}
-
-STORAGE_CODEC_TO_CANONICAL: dict[StorageCodec, str] = {
-    StorageCodec.BF16: "bf16",
-    StorageCodec.HAD_INT4: "had_int4_w34b64_v1",
-    StorageCodec.SEL2_HAD_INT4: "sel2_had_int4_w40b64_v1",
-    StorageCodec.HAD_INT6: "had_int6_w50b64_v1",
-    StorageCodec.HAD_INT8: "had_int8_w66b64_v1",
-    StorageCodec.LUT4_16: "lut_27b_w_v1",
-    StorageCodec.NVFP4: "nvfp4_w_v1",
-    StorageCodec.MXFP8: "mxfp8_w_v1",
-    StorageCodec.BS46: "keqv_bs46_v1",
-    StorageCodec.ROUTER_SUBSPACE_4B: "router_subspace_5b_v1",
-    StorageCodec.ROUTER_SUBSPACE_6B: "router_subspace_7b_v1",
-    StorageCodec.ZERO: "zero_null_v1",
-    StorageCodec.STREAM_LUT_I8: "stream_lut_i8_b2_v1",
-}
-
-
-def _cdef(cid: str, fam: str, bpe: float, be: int, bb: int, ka: int, basis: OrthoBasis, abi: dict[str, int], sc: StorageCodec | None, kl: float, snr: float) -> CodecDefinition:
-    return CodecDefinition(cid, fam, bpe, be, bb, ka, basis, MappingProxyType(abi), sc, kl, snr)
-
-
-CODEC_DEFINITIONS: dict[str, CodecDefinition] = {
-    d.canonical_id: d
-    for d in (
-        _cdef("bf16", "weight", 16.00, 1, 2, 8, IDENTITY_BASIS, {"mesh_wcodec_h": 0, "sm120_pareto_h": 0}, StorageCodec.BF16, 0.0, 52.0),
-        _cdef("had_int4_w34b64_v1", "weight", 4.25, 64, 34, 64, RAD_FWHT64_BASIS, {"mesh_wcodec_h": 1, "sm120_wcodec_cu": 0}, StorageCodec.HAD_INT4, 0.0055, 19.4),
-        _cdef("sel2_had_int4_w40b64_v1", "weight", 5.00, 64, 40, 64, RAD_FWHT64_BASIS, {"mesh_wcodec_h": 2, "sm120_wcodec_cu": 1}, StorageCodec.SEL2_HAD_INT4, 0.0032, 22.8),
-        _cdef("had_int6_w50b64_v1", "weight", 6.25, 64, 50, 64, RAD_FWHT64_BASIS, {"mesh_wcodec_h": 3, "sm120_wcodec_cu": 2}, StorageCodec.HAD_INT6, 0.0010, 31.9),
-        _cdef("had_int8_w66b64_v1", "weight", 8.25, 64, 66, 64, RAD_FWHT64_BASIS, {"mesh_wcodec_h": 4, "sm120_wcodec_cu": 3}, StorageCodec.HAD_INT8, 0.0003, 39.7),
-        _cdef("nvfp4_w_v1", "weight", 4.50, 64, 36, 64, RAD_FWHT64_BASIS, {"mesh_wcodec_h": 6}, StorageCodec.NVFP4, 0.0045, 22.5),
-        _cdef("nvfp4_2term_w_v1", "weight", 9.00, 64, 72, 64, RAD_FWHT64_BASIS, {"sm120_wcodec_cu": 4}, StorageCodec.NVFP4, 0.0038, 20.8),
-        _cdef("lut_27b_w_v1", "weight", 4.25, 64, 34, 64, RAD_FWHT64_BASIS, {"mesh_wcodec_h": 5, "sm120_wcodec_cu": 5}, StorageCodec.LUT4_16, 0.0046, 19.9),
-        _cdef("mxfp8_w_v1", "weight", 8.25, 64, 66, 16, IDENTITY_BASIS, {"mesh_wcodec_h": 7}, StorageCodec.MXFP8, 0.0005, 34.0),
-        _cdef("zero_null_v1", "weight", 0.0, 64, 0, 1, IDENTITY_BASIS, {"mesh_wcodec_h": 15}, StorageCodec.ZERO, 0.0, 140.0),
-        _cdef("stream_lut_i8_b2_v1", "weight", 2.0, 64, 16, 64, RAD_FWHT64_BASIS, {"mesh_wcodec_h": 16}, StorageCodec.STREAM_LUT_I8, 0.085, 15.5),
-        _cdef("keqv_had6_v1", "kv_cache", 6.25, 64, 50, 64, RAD_FWHT64_BASIS, {}, StorageCodec.HAD_INT6, 0.0015, 32.4),
-        _cdef("keqv_bs46_v1", "kv_cache", 4.75, 64, 38, 64, RAD_FWHT64_BASIS, {"mesh_wcodec_h": 9}, StorageCodec.BS46, 0.0016, 27.5),
-        _cdef("keqv_kalomaze_v1", "kv_cache", 4.125, 64, 33, 64, RAD_FWHT64_BASIS, {}, StorageCodec.BS46, 0.0063, 24.5),
-        _cdef("kv_fp8_v1", "kv_cache", 8.0, 64, 64, 16, IDENTITY_BASIS, {}, StorageCodec.MXFP8, 0.0020, 28.4),
-        _cdef("sw_had6_v1", "kv_cache", 6.25, 64, 50, 64, RAD_FWHT64_BASIS, {}, StorageCodec.HAD_INT6, 0.0010, 32.0),
-        _cdef("sw_had4_v1", "kv_cache", 4.25, 64, 34, 64, RAD_FWHT64_BASIS, {}, StorageCodec.HAD_INT4, 0.0045, 19.2),
-        _cdef("lm_head_bs_lt8_v1", "weight", 5.89, 64, 47, 64, IDENTITY_BASIS, {}, StorageCodec.NVFP4, 0.0004, 21.9),
-        _cdef("had_int8_wire_v1", "activation_wire", 8.50, 64, 68, 64, RAD_FWHT64_BASIS, {"sm120_wcodec_wire_cu": 1, "sm120_pareto_h": 1}, StorageCodec.HAD_INT8, 0.00103, 38.0),
-        _cdef("had_int6_wire_v1", "activation_wire", 6.50, 64, 52, 64, RAD_FWHT64_BASIS, {"sm120_wcodec_wire_cu": 2, "sm120_pareto_h": 2}, StorageCodec.HAD_INT6, 0.00420, 32.5),
-        _cdef("had_int4_wire_v1", "activation_wire", 4.50, 64, 36, 64, RAD_FWHT64_BASIS, {"sm120_wcodec_wire_cu": 3, "sm120_pareto_h": 11}, StorageCodec.HAD_INT4, 0.01200, 19.4),
-        _cdef("sel_top2_had_int6_wire_v1", "activation_wire", 7.25, 64, 58, 64, RAD_FWHT64_BASIS, {"sm120_pareto_h": 9}, StorageCodec.SEL2_HAD_INT6, 0.00180, 33.5),
-        _cdef("sel_top2_had_int4_wire_v1", "activation_wire", 5.25, 64, 42, 64, RAD_FWHT64_BASIS, {"sm120_pareto_h": 10}, StorageCodec.SEL2_HAD_INT4, 0.00650, 20.2),
-        _cdef("router_subspace_5b_v1", "activation_wire", 5.06, 64, 40, 64, IDENTITY_BASIS, {"mesh_wcodec_h": 13, "sm120_pareto_h": 12}, StorageCodec.ROUTER_SUBSPACE_4B, 0.00010, 28.0),
-        _cdef("router_subspace_7b_v1", "activation_wire", 7.06, 64, 56, 64, IDENTITY_BASIS, {"mesh_wcodec_h": 14, "sm120_pareto_h": 13}, StorageCodec.ROUTER_SUBSPACE_6B, 0.00001, 36.0),
-        _cdef("nvfp4_wire_v1", "quant_commuted_wire", 4.50, 16, 9, 16, IDENTITY_BASIS, {}, StorageCodec.NVFP4, 0.0, 60.0),
-    )
-}
-for _mname, _canon_id in (("had_int8", "had_int8_wire_v1"), ("had_int6_pk", "had_int6_wire_v1")):
-    CODEC_DEFINITIONS[_mname] = replace(CODEC_DEFINITIONS[_canon_id], canonical_id=_mname, family="metal_activation_wire", abi_ids=MappingProxyType({}))
-
-
-def derive_profile_cost(
-    target: str | NodeArch,
-    canonical_id: str,
-    *,
-    operand: HwOperand | None = None,
-    use_simd: bool = False,
-    link_gbps: float = 0.0,
-    basis_hoisted: bool = False,
-) -> CostParams:
-    node = get_node_arch(target)
-    struct = CODEC_DEFINITIONS[canonical_id].codec_structure()
-    enc_gbs, dec_gbs = derive_codec_bw(node, struct, basis_hoisted=basis_hoisted)
-    if use_simd:
-        peak_tf = node.alu_f32_tflops
-    elif operand is not None and node.supports_mma(operand):
-        peak_tf = node.mma_tflops(operand)
-    else:
-        best_op = node.best_mma_operand(struct.supported_operands())
-        peak_tf = node.mma_tflops(best_op) if best_op is not None else node.alu_f32_tflops
-    return CostParams(
-        peak_tflops=round(peak_tf, 2),
-        bw_gBps=round(node.total_dram_bw_gbs, 2),
-        link_gbps=link_gbps,
-        enc_gBps=enc_gbs,
-        dec_gBps=dec_gbs,
-        alpha_us=node.launch_alpha_us,
-    )
-
-
-_METAL_I8_PAIRS: tuple[tuple[str, ExecCodomain], ...] = (
-    ("bf16", ExecCodomain.MPP_F16), ("bf16", ExecCodomain.SIMD_GEMV),
-    ("had_int4_w34b64_v1", ExecCodomain.MPP_I8), ("had_int4_w34b64_v1", ExecCodomain.SIMD_GEMV),
-    ("sel2_had_int4_w40b64_v1", ExecCodomain.MPP_F16), ("sel2_had_int4_w40b64_v1", ExecCodomain.SIMD_GEMV),
-    ("had_int6_w50b64_v1", ExecCodomain.MPP_I8), ("had_int6_w50b64_v1", ExecCodomain.SIMD_GEMV),
-    ("had_int8_w66b64_v1", ExecCodomain.MPP_I8), ("had_int8_w66b64_v1", ExecCodomain.SIMD_GEMV),
-    ("nvfp4_w_v1", ExecCodomain.MPP_F16), ("mxfp8_w_v1", ExecCodomain.MPP_F16), ("lut_27b_w_v1", ExecCodomain.MPP_F16),
-)
-_METAL_F16_PAIRS: tuple[tuple[str, ExecCodomain], ...] = tuple(
-    (cid, ExecCodomain.MPP_F16 if ec == ExecCodomain.MPP_I8 else ec) for cid, ec in _METAL_I8_PAIRS
-)
-
-IMPLEMENTATION_PROFILES: dict[str, ImplementationProfile] = {
-    p.recipe_id: p
-    for p in (
-        ImplementationProfile("sm120_sass_bf16_gemv_v1", "sm120_rtx5090", "sm120_literal_sass", KernelScope.LINEAR_GEMM, (("bf16", ExecCodomain.SIMD_GEMV),), ("bf16",), (1, 16), False, True, derive_profile_cost("sm120_rtx5090", "bf16", use_simd=True), (QualityEvidence("gemma4_26b", snr_db=52.0, source_provenance="bf16"),)),
-        ImplementationProfile("sm120_sass_block_split_gemv_v1", "sm120_rtx5090", "sm120_literal_sass", KernelScope.LINEAR_GEMM, (("nvfp4_w_v1", ExecCodomain.SIMD_GEMV), ("bf16", ExecCodomain.SIMD_GEMV)), ("bf16",), (1, 16), False, True, derive_profile_cost("sm120_rtx5090", "nvfp4_w_v1", use_simd=True), (QualityEvidence("gemma4_26b", snr_db=28.0, source_provenance="bf16"),)),
-        ImplementationProfile("sm120_sass_block_split_tiled_v1", "sm120_rtx5090", "sm120_literal_sass", KernelScope.LINEAR_GEMM, (("nvfp4_w_v1", ExecCodomain.SIMD_GEMV), ("bf16", ExecCodomain.SIMD_GEMV)), ("bf16",), (1, 16), True, True, derive_profile_cost("sm120_rtx5090", "nvfp4_w_v1", use_simd=True)),
-        ImplementationProfile("sm120_sass_moe_grouped_me8_v1", "sm120_rtx5090", "sm120_literal_sass", KernelScope.MOE_GEMM, (("nvfp4_w_v1", ExecCodomain.SIMD_GEMV),), ("bf16",), (1, 8), True, True, derive_profile_cost("sm120_rtx5090", "nvfp4_w_v1", use_simd=True), (QualityEvidence("gemma4_26b", snr_db=24.0, source_provenance="bf16"),)),
-        ImplementationProfile("sm120_tc_wcodec_gemm_s8_v1", "sm120_rtx5090", "sm120_certified_tc_cuda", KernelScope.LINEAR_GEMM, (("had_int4_w34b64_v1", ExecCodomain.MPP_I8), ("had_int6_w50b64_v1", ExecCodomain.MPP_I8), ("had_int8_w66b64_v1", ExecCodomain.MPP_I8)), ("bf16",), (17, 65536), False, True, derive_profile_cost("sm120_rtx5090", "had_int6_w50b64_v1", operand=HwOperand.I8), (QualityEvidence("gemma4_26b", kl_weight=0.0010, snr_db=31.9, source_provenance="bf16"),)),
-        ImplementationProfile("sm120_tc_wcodec_gemm_bf16_v1", "sm120_rtx5090", "sm120_certified_tc_cuda", KernelScope.LINEAR_GEMM, (("had_int4_w34b64_v1", ExecCodomain.SIMD_GEMV), ("sel2_had_int4_w40b64_v1", ExecCodomain.SIMD_GEMV), ("sel2_had_int4_w40b64_v1", ExecCodomain.MPP_F16), ("had_int6_w50b64_v1", ExecCodomain.SIMD_GEMV), ("had_int8_w66b64_v1", ExecCodomain.SIMD_GEMV)), ("bf16",), (1, 65536), False, True, derive_profile_cost("sm120_rtx5090", "sel2_had_int4_w40b64_v1", operand=HwOperand.BF16), (QualityEvidence("gemma4_26b", kl_weight=0.0032, snr_db=21.6, source_provenance="bf16"),)),
-        ImplementationProfile("sm120_tc_wcodec_gemm_nvfp4_v1", "sm120_rtx5090", "sm120_certified_tc_cuda", KernelScope.LINEAR_GEMM, (("had_int4_w34b64_v1", ExecCodomain.MPP_F16), ("had_int6_w50b64_v1", ExecCodomain.MPP_F16), ("nvfp4_2term_w_v1", ExecCodomain.MPP_F16), ("lut_27b_w_v1", ExecCodomain.MPP_F16)), ("bf16",), (1, 65536), False, True, derive_profile_cost("sm120_rtx5090", "nvfp4_2term_w_v1", operand=HwOperand.FP4), (QualityEvidence("gemma4_26b", kl_weight=0.0038, snr_db=20.8, source_provenance="bf16"),)),
-        ImplementationProfile("sm120_tc_wcodec_gemm_f8f6f4_v1", "sm120_rtx5090", "sm120_certified_tc_cuda", KernelScope.LINEAR_GEMM, (("had_int4_w34b64_v1", ExecCodomain.MPP_F16), ("had_int6_w50b64_v1", ExecCodomain.MPP_F16), ("had_int8_w66b64_v1", ExecCodomain.MPP_F16), ("lut_27b_w_v1", ExecCodomain.MPP_F16)), ("bf16",), (1, 65536), False, True, derive_profile_cost("sm120_rtx5090", "had_int6_w50b64_v1", operand=HwOperand.FP8), (QualityEvidence("gemma4_26b", kl_weight=0.0014, snr_db=27.1, source_provenance="bf16"),)),
-        ImplementationProfile("sm120_tc_fwht64_nvfp4_f32_v1", "sm120_rtx5090", "sm120_certified_tc_cuda", KernelScope.LINEAR_GEMM, (("nvfp4_w_v1", ExecCodomain.MPP_F16),), ("fp32", "bf16"), (1, 65536), False, True, derive_profile_cost("sm120_rtx5090", "nvfp4_w_v1", operand=HwOperand.FP4), (QualityEvidence("gemma4_26b", kl_weight=0.0045, snr_db=22.5, source_provenance="fp32"),)),
-        ImplementationProfile("sm120_tc_keqv_had6_wmma_q8_v1", "sm120_rtx5090", "sm120_certified_tc_cuda", KernelScope.ATTN_GLOBAL, (("keqv_had6_v1", ExecCodomain.MPP_F16), ("keqv_bs46_v1", ExecCodomain.MPP_F16)), ("bf16",), (1, 65536), True, True, derive_profile_cost("sm120_rtx5090", "keqv_had6_v1", operand=HwOperand.BF16), (QualityEvidence("gemma4_26b", kl_kv=0.0015, snr_db=32.4, source_provenance="bf16"),)),
-        ImplementationProfile("sm120_act_wire_comm_v1", "sm120_rtx5090", "sm120_certified_tc_cuda", KernelScope.ACT_COMM, (("bf16", ExecCodomain.MPP_F16), ("had_int8_wire_v1", ExecCodomain.MPP_I8), ("had_int6_wire_v1", ExecCodomain.MPP_I8), ("had_int4_wire_v1", ExecCodomain.MPP_I8), ("sel_top2_had_int6_wire_v1", ExecCodomain.MPP_F16), ("sel_top2_had_int4_wire_v1", ExecCodomain.MPP_F16), ("router_subspace_5b_v1", ExecCodomain.MPP_F16), ("router_subspace_7b_v1", ExecCodomain.MPP_F16)), ("fp32", "bf16"), (1, 65536), False, True, derive_profile_cost("sm120_rtx5090", "had_int8_wire_v1", link_gbps=80.0)),
-        ImplementationProfile("m5_ultra_metal_msl_v1", "m5_ultra", "metal_msl", KernelScope.LINEAR_GEMM, _METAL_I8_PAIRS, ("fp32", "bf16", "fp16"), (1, 65536), True, False, derive_profile_cost("m5_ultra", "had_int8_w66b64_v1", operand=HwOperand.BF16, link_gbps=80.0)),
-        ImplementationProfile("m5_max_metal_msl_v1", "m5_max", "metal_msl", KernelScope.LINEAR_GEMM, _METAL_I8_PAIRS, ("fp32", "bf16", "fp16"), (1, 65536), True, False, derive_profile_cost("m5_max", "had_int8_w66b64_v1", operand=HwOperand.BF16, link_gbps=80.0)),
-        ImplementationProfile("m4_pro_metal_msl_v1", "m4_pro", "metal_msl", KernelScope.LINEAR_GEMM, _METAL_F16_PAIRS, ("fp32", "bf16", "fp16"), (1, 65536), True, False, derive_profile_cost("m4_pro", "had_int8_w66b64_v1", operand=HwOperand.BF16, link_gbps=80.0)),
-        ImplementationProfile("m6_metal_msl_v1", "m6", "metal_msl", KernelScope.LINEAR_GEMM, _METAL_I8_PAIRS, ("fp32", "bf16", "fp16"), (1, 65536), True, False, derive_profile_cost("m6", "had_int8_w66b64_v1", operand=HwOperand.BF16, link_gbps=37.9)),
-    )
-}
-
-
-def admit_codec_pair(
-    canonical_id: str,
-    exec_codomain: ExecCodomain,
-    *,
-    target: str = "sm120_rtx5090",
-    require_fp32_native: bool = False,
-) -> ImplementationProfile:
-    if canonical_id not in CODEC_DEFINITIONS:
-        raise NoFeasiblePlanError(f"Unknown canonical codec {canonical_id!r}")
-    for profile in IMPLEMENTATION_PROFILES.values():
-        if profile.target != target:
-            continue
-        if require_fp32_native and not profile.fp32_native:
-            continue
-        if (canonical_id, exec_codomain) in profile.admitted_pairs:
-            return profile
-    raise NoFeasiblePlanError(
-        f"Codec pair ({canonical_id!r}, {exec_codomain.name}) is not admitted on "
-        f"target={target!r} (require_fp32_native={require_fp32_native})"
-    )
-
-
-def admit_storage_codec_pair(
-    codec: StorageCodec,
-    exec_codomain: ExecCodomain,
-    *,
-    target: str = "sm120_rtx5090",
-    require_fp32_native: bool = False,
-) -> ImplementationProfile:
-    canonical_id = STORAGE_CODEC_TO_CANONICAL.get(codec)
-    if canonical_id is None:
-        raise NoFeasiblePlanError(f"StorageCodec.{codec.name} has no canonical mapping for admission")
-    return admit_codec_pair(canonical_id, exec_codomain, target=target, require_fp32_native=require_fp32_native)
-
-
-# ---- Parametric Wire Codec Routing (folded from deleted codec.py) ----
-
-CODEC_BF16 = 0
-CODEC_HAD_INT8 = 1
-CODEC_HAD_INT6_PK = 2
-WORKLOAD_ACT = 0
-WORKLOAD_KV = 1
-DEEP_LAYER_KL_SCALE = 0.189
-
-
-@dataclass(frozen=True)
-class CodecSpec:
-    codec_id: int
-    name: str
-    bpe_inf: float
-    hdr_bytes_fixed: float
-    enc_gbps_bf16: float
-    dec_gbps_bf16: float
-    sw_red_gbps_bf16: float
-    alpha_enc_us: float
-    alpha_dec_us: float
-    kl_act: float
-    kl_kv: float
-    requires_aot: bool
-    in_switch_op: int | None = None
-
-
-@dataclass(frozen=True)
-class CodecPolicy:
-    mode: str = "sync"
-    workload: int = WORKLOAD_ACT
-    max_kl: float = 0.01
-    layer_idx: int | None = None
-    n_layers: int | None = None
-    allow_aot: bool = False
-    allow_error_feedback: bool = False
-    preserve_bos: bool = True
-    require_in_switch_reduce: bool = False
-    force_codec: int | None = None
-
-
-@dataclass(frozen=True)
-class CodecRouteDecision:
-    codec_id: int
-    codec_name: str
-    mode: str
-    bpe: float
-    wire_ratio: float
-    num_chunks: int
-    preserve_bos: bool
-    predicted_us: float
-    wire_op: int
-
-
-_WIRE_STRUCTURES: tuple[tuple[int, str, CodecStructure, float, float, float, int | None], ...] = (
-    (CODEC_BF16, "bf16", CodecStructure(bpe_payload=16.0, unpack_ops_by_operand=((HwOperand.BF16, 0.0),)), 1.0, 0.0, 0.0, RED_SUM_F16),
-    (CODEC_HAD_INT8, "had_int8", CodecStructure(bpe_payload=8.5, basis_ops_per_elem=18.0, unpack_ops_by_operand=((HwOperand.I8, 1.0), (HwOperand.BF16, 2.5)), pack_ops_per_elem=3.0, supports_had_passthrough=True, load_efficiency=0.98, store_efficiency=0.95), 0.78, 0.00103, 0.00083, RED_SUM_HAD_I8),
-    (CODEC_HAD_INT6_PK, "had_int6_pk", CodecStructure(bpe_payload=6.5, basis_ops_per_elem=18.0, unpack_ops_by_operand=((HwOperand.I8, 4.5), (HwOperand.BF16, 5.5)), pack_ops_per_elem=7.0, supports_had_passthrough=True, load_efficiency=0.95, store_efficiency=0.88), 0.18, 0.00420, 0.00150, RED_SUM_HAD_I6),
-)
-
-
-def build_wire_codec_table(target: str | NodeArch = "m5_max", *, sw_base_gbps: float = 45.0) -> tuple[CodecSpec, ...]:
-    node = get_node_arch(target)
-    specs: list[CodecSpec] = []
-    for cid, name, st, sw_frac, kl_act, kl_kv, sw_op in _WIRE_STRUCTURES:
-        enc_g, dec_g = derive_codec_bw(node, st, basis_hoisted=False)
-        a_enc = 0.0 if cid == CODEC_BF16 else round(node.launch_alpha_us + (0.8 if st.basis_ops_per_elem > 0 else 0.0), 2)
-        a_dec = 0.0 if cid == CODEC_BF16 else round(node.launch_alpha_us + (0.8 if st.basis_ops_per_elem > 0 else 0.0), 2)
-        specs.append(CodecSpec(cid, name, st.bpe_payload, st.header_bytes_fixed, enc_g, dec_g, round(sw_base_gbps * sw_frac, 2), a_enc, a_dec, kl_act, kl_kv, st.requires_aot, sw_op))
-    return tuple(specs)
-
-
-def codec_time_us(
-    spec: CodecSpec, nbytes_bf16: int, link_gbps: float,
-    slack_us: float = 0.0, pipelined_rx: bool = False, in_switch_reduce: bool = False, rtt_us: float = 0.0,
-) -> float:
-    bf16_b = float(nbytes_bf16)
-    t_enc = (spec.alpha_enc_us + (bf16_b / (spec.enc_gbps_bf16 * 1e9)) * 1e6) if spec.enc_gbps_bf16 > 0.0 else 0.0
-    t_dec = (spec.alpha_dec_us + (bf16_b / (spec.dec_gbps_bf16 * 1e9)) * 1e6) if spec.dec_gbps_bf16 > 0.0 else 0.0
-    t_wire = ((spec.hdr_bytes_fixed + bf16_b * (spec.bpe_inf / 16.0)) / (max(link_gbps, 1.0) * 1e9 / 8.0)) * 1e6
-    if in_switch_reduce and spec.sw_red_gbps_bf16 > 0.0:
-        t_wire = max(t_wire, (bf16_b / (spec.sw_red_gbps_bf16 * 1e9)) * 1e6)
-    exp_enc = max(0.0, t_enc - slack_us)
-    return rtt_us + exp_enc + (max(t_wire, t_dec) if pipelined_rx else (t_wire + t_dec))
-
-
-def select_codec_route(
-    nbytes_bf16: int, link_gbps: float, policy: CodecPolicy,
-    *, slack_us: float = 0.0, base_op: int = RED_NONE, table: tuple[CodecSpec, ...] | None = None,
-    node: str | NodeArch | None = None, rtt_us: float | None = None, doorbell_alpha_us: float | None = None,
-) -> CodecRouteDecision:
-    if policy.mode not in ("sync", "async"):
-        raise ValueError(f"mode must be 'sync' or 'async', got {policy.mode!r}")
-    eff_table = table if table is not None else build_wire_codec_table(node if node is not None else "m6")
-    by_id = {c.codec_id: c for c in eff_table}
-    if rtt_us is None or doorbell_alpha_us is None:
-        from .hardware_model import DmaDriverCaps
-
-        live = DmaDriverCaps.from_live_mesh0()
-        eff_rtt = float(rtt_us) if rtt_us is not None else float(live.hop_alpha_us) * 2.0
-        eff_db = float(doorbell_alpha_us) if doorbell_alpha_us is not None else float(live.doorbell_alpha_us)
-    else:
-        eff_rtt, eff_db = float(rtt_us), float(doorbell_alpha_us)
-    link_Bps = max(link_gbps, 1.0) * 1e9 / 8.0
-    pipelined = policy.mode == "async"
-    early = (
-        policy.layer_idx is not None and policy.n_layers is not None
-        and policy.n_layers >= 6 and policy.layer_idx < (policy.n_layers // 3)
-    )
-
-    def _op(spec: CodecSpec) -> int:
-        if base_op in (RED_SUM_F32, RED_SUM_F16, RED_SUM_HAD_I8, RED_SUM_HAD_I6) and spec.codec_id != CODEC_BF16 and spec.in_switch_op is not None:
-            return spec.in_switch_op
-        return base_op
-
-    def _chunks(spec: CodecSpec) -> int:
-        if not pipelined or spec.codec_id == CODEC_BF16 or nbytes_bf16 < 32768:
-            return 1
-        t_w = ((spec.hdr_bytes_fixed + float(nbytes_bf16) * (spec.bpe_inf / 16.0)) / link_Bps) * 1e6
-        return 4 if (t_w * 0.5 > max(0.05, eff_db) * 3.0 and (nbytes_bf16 // 4) >= 4096) else 1
-
-    if policy.force_codec is not None:
-        spec = by_id[policy.force_codec]
-        t = codec_time_us(spec, nbytes_bf16, link_gbps, slack_us if pipelined else 0.0, pipelined, policy.require_in_switch_reduce, eff_rtt)
-        return CodecRouteDecision(spec.codec_id, spec.name, policy.mode, spec.bpe_inf, spec.bpe_inf / 16.0, _chunks(spec), policy.preserve_bos and spec.codec_id != CODEC_BF16, round(t, 3), _op(spec))
-    if policy.workload == WORKLOAD_ACT and early and policy.max_kl <= 0.015 and not policy.allow_error_feedback:
-        raw_us = eff_rtt + (float(nbytes_bf16) / link_Bps) * 1e6
-        return CodecRouteDecision(CODEC_BF16, "bf16", policy.mode, 16.0, 1.0, 1, False, round(raw_us, 3), base_op)
-    kl_scale = DEEP_LAYER_KL_SCALE if (policy.workload == WORKLOAD_ACT and policy.layer_idx is not None and not early) else 1.0
-    best, best_t = by_id[CODEC_BF16], math.inf
-    for spec in eff_table:
-        if policy.require_in_switch_reduce and (spec.in_switch_op is None or spec.sw_red_gbps_bf16 <= 0.0):
-            continue
-        if spec.requires_aot and not policy.allow_aot:
-            continue
-        kl = (spec.kl_act if policy.workload == WORKLOAD_ACT else spec.kl_kv) * kl_scale
-        if not policy.allow_error_feedback and kl > policy.max_kl:
-            continue
-        t = codec_time_us(spec, nbytes_bf16, link_gbps, slack_us if pipelined else 0.0, pipelined, policy.require_in_switch_reduce, eff_rtt)
-        if t < best_t:
-            best, best_t = spec, t
-    return CodecRouteDecision(best.codec_id, best.name, policy.mode, best.bpe_inf, best.bpe_inf / 16.0, _chunks(best), policy.preserve_bos and best.codec_id != CODEC_BF16, round(best_t, 3), _op(best))
-
-
-select_wire_codec = select_codec_route
-
-
 # ============================================================================
 # 2. Antithetic Walsh-Hadamard Basis Algebra
 # ============================================================================
@@ -659,7 +258,7 @@ def antithetic_fwht64_basis(depth_idx: int, *, axis: int = -1) -> OrthoBasis:
 
 
 # ============================================================================
-# 3. Inductive CodecExpr ADT
+# 3. Inductive CodecExpr ADT (Sole Representation Across All Domains)
 # ============================================================================
 
 
@@ -698,8 +297,8 @@ _ATOM_STRUCTURES: dict[AtomKind, CodecStructure] = {
     AtomKind.INT8: CodecStructure(bpe_payload=8.25, block_elems=64, k_align=64, unpack_ops_by_operand=((HwOperand.I8, 0.5), (HwOperand.BF16, 2.0)), pack_ops_per_elem=2.5, supports_had_passthrough=True),
     AtomKind.FP4_E2M1: CodecStructure(bpe_payload=4.50, block_elems=16, k_align=64, unpack_ops_by_operand=((HwOperand.FP4, 0.5), (HwOperand.BF16, 3.0)), pack_ops_per_elem=4.0),
     AtomKind.FP8_E4M3: CodecStructure(bpe_payload=8.25, block_elems=32, k_align=64, unpack_ops_by_operand=((HwOperand.FP8, 0.5), (HwOperand.BF16, 2.0)), pack_ops_per_elem=2.0),
-    AtomKind.LUT4_16: CodecStructure(bpe_payload=4.25, block_elems=64, k_align=64, unpack_ops_by_operand=((HwOperand.BF16, 3.5), (HwOperand.F16, 3.5)), sram_lut_bytes=64, requires_aot=True, supports_had_passthrough=True),
-    AtomKind.RVQ_27B: CodecStructure(bpe_payload=3.75, block_elems=64, k_align=64, unpack_ops_by_operand=((HwOperand.BF16, 3.0),), sram_lut_bytes=4096, requires_aot=True),
+    AtomKind.LUT4_16: CodecStructure(bpe_payload=4.25, block_elems=64, k_align=64, unpack_ops_by_operand=((HwOperand.BF16, 3.5), (HwOperand.F16, 3.5)), pack_ops_per_elem=12000.0, sram_lut_bytes=64, requires_aot=True, supports_had_passthrough=True),
+    AtomKind.RVQ_27B: CodecStructure(bpe_payload=3.75, block_elems=64, k_align=64, unpack_ops_by_operand=((HwOperand.BF16, 3.0),), pack_ops_per_elem=15000.0, sram_lut_bytes=4096, requires_aot=True),
     AtomKind.ZERO: CodecStructure(bpe_payload=0.0, block_elems=1, k_align=1, unpack_ops_by_operand=((HwOperand.I8, 0.0), (HwOperand.BF16, 0.0))),
 }
 
@@ -710,7 +309,6 @@ class CodecAtom(_MicroIRMixin):
     bpe: float
     snr_db: float
     kl_weight: float
-    exec_codomain: ExecCodomain
     is_orthogonal_friendly: bool = True
     rounding: RoundingMode = RoundingMode.RTN
     is_adjoint: bool = False
@@ -728,17 +326,26 @@ class CodecAtom(_MicroIRMixin):
             CodecStructure(bpe_payload=self.bpe, block_elems=64, k_align=64, unpack_ops_by_operand=((HwOperand.BF16, 1.0),)),
         )
 
+    def supported_hw_operands(self) -> tuple[HwOperand, ...]:
+        return self.codec_structure().supported_operands()
 
-ATOM_WIRE_BF16 = CodecAtom(AtomKind.BF16, 16.00, 48.0, 0.0, ExecCodomain.MPP_F16, False)
-ATOM_FP32 = CodecAtom(AtomKind.FP32, 32.00, 140.0, 0.0, ExecCodomain.SIMD_GEMV, False)
-ATOM_INT8 = CodecAtom(AtomKind.INT8, 8.25, 45.8, 0.000562, ExecCodomain.MPP_I8)
-ATOM_INT6 = CodecAtom(AtomKind.INT6, 6.25, 34.5, 0.007092, ExecCodomain.MPP_I8)
-ATOM_INT4 = CodecAtom(AtomKind.INT4, 4.25, 21.7, 0.115249, ExecCodomain.MPP_I8)
-ATOM_LUT4_16 = CodecAtom(AtomKind.LUT4_16, 4.25, 24.6, 0.032000, ExecCodomain.MPP_F16, True)
-ATOM_RVQ_27B = CodecAtom(AtomKind.RVQ_27B, 3.75, 21.2, 0.055000, ExecCodomain.ADC_LUT, False)
-ATOM_FP8_E4M3 = CodecAtom(AtomKind.FP8_E4M3, 8.25, 33.2, 0.007179, ExecCodomain.MPP_F16, False)
-ATOM_FP4_E2M1 = CodecAtom(AtomKind.FP4_E2M1, 4.50, 22.6, 0.106946, ExecCodomain.MPP_F16, False)
-ATOM_ZERO = CodecAtom(AtomKind.ZERO, 0.0, 140.0, 0.0, ExecCodomain.MPP_I8, True)
+    def best_hw_operand(self, node: NodeArch) -> HwOperand:
+        best = node.best_mma_operand(self.supported_hw_operands())
+        if best is not None:
+            return best
+        return HwOperand.BF16 if node.supports_mma(HwOperand.BF16) else HwOperand.F32
+
+
+ATOM_WIRE_BF16 = CodecAtom(AtomKind.BF16, 16.00, 48.0, 0.0, False)
+ATOM_FP32 = CodecAtom(AtomKind.FP32, 32.00, 140.0, 0.0, False)
+ATOM_INT8 = CodecAtom(AtomKind.INT8, 8.25, 45.8, 0.000562)
+ATOM_INT6 = CodecAtom(AtomKind.INT6, 6.25, 34.5, 0.007092)
+ATOM_INT4 = CodecAtom(AtomKind.INT4, 4.25, 21.7, 0.115249)
+ATOM_LUT4_16 = CodecAtom(AtomKind.LUT4_16, 4.25, 24.6, 0.032000, True)
+ATOM_RVQ_27B = CodecAtom(AtomKind.RVQ_27B, 3.75, 21.2, 0.055000, False)
+ATOM_FP8_E4M3 = CodecAtom(AtomKind.FP8_E4M3, 8.25, 33.2, 0.007179, False)
+ATOM_FP4_E2M1 = CodecAtom(AtomKind.FP4_E2M1, 4.50, 22.6, 0.106946, False)
+ATOM_ZERO = CodecAtom(AtomKind.ZERO, 0.0, 140.0, 0.0, True)
 DYADIC_LUT2_I8: tuple[int, int, int, int] = (-64, 0, 32, 64)
 
 
@@ -780,9 +387,14 @@ class StreamLutCode(_MicroIRMixin):
         pen = 1.2 if (self.dyadic_default and self.bits_per_index <= 2 and self.stages == 1) else 0.0
         return max(6.0, 6.02 * r - 1.2 + shaping - pen)
 
-    @property
-    def exec_codomain(self) -> ExecCodomain:
-        return ExecCodomain.MPP_I8 if self.codebook_codomain == "int8" else ExecCodomain.MPP_F16
+    def supported_hw_operands(self) -> tuple[HwOperand, ...]:
+        return (HwOperand.I8, HwOperand.BF16, HwOperand.F16) if self.codebook_codomain == "int8" else (HwOperand.BF16, HwOperand.F16)
+
+    def best_hw_operand(self, node: NodeArch) -> HwOperand:
+        if self.codebook_codomain == "int8" and node.supports_mma(HwOperand.I8):
+            return HwOperand.I8
+        best = node.best_mma_operand(self.supported_hw_operands())
+        return best if best is not None else (HwOperand.BF16 if node.supports_mma(HwOperand.BF16) else HwOperand.F32)
 
     def codec_structure(self) -> CodecStructure:
         unpack_i8 = 1.2 + 0.35 * float(self.stages) + (0.8 if self.entropy_wrap else 0.0)
@@ -943,11 +555,12 @@ class WireCodecExpr(_MicroIRMixin):
     latency_us: float = 1.5
     pipelined: bool = True
     in_switch_reduce: bool = False
-    error_feedback: bool = False
+    carry_codec: RecurrentCarryCodec | None = None
     is_adjoint: bool = False
 
     def label(self) -> str:
-        return f"Wire{'^T' if self.is_adjoint else ''}({self.payload.label()}@{self.link_gbs:.1f}GB/s)"
+        c = f"+carry:{self.carry_codec.carry.label()}" if self.carry_codec is not None else ""
+        return f"Wire{'^T' if self.is_adjoint else ''}({self.payload.label()}{c}@{self.link_gbs:.1f}GB/s)"
 
 
 CodecExpr = (
@@ -967,7 +580,10 @@ class UnwrappedCodecExpr:
 
 
 def unwrap_codec_transforms(expr: CodecExpr) -> UnwrappedCodecExpr:
-    gauges, bases, wraps, seq = [], [], [], []
+    gauges: list[DiagonalGauge] = []
+    bases: list[OrthoBasis] = []
+    wraps: list[OrthoWrap] = []
+    seq: list[DiagonalGauge | OrthoWrap] = []
     cur: CodecExpr = expr
     while isinstance(cur, (DiagonalGauge, OrthoWrap)):
         seq.append(cur)
@@ -981,7 +597,7 @@ def unwrap_codec_transforms(expr: CodecExpr) -> UnwrappedCodecExpr:
 
 
 # ============================================================================
-# 4. Compositional Catamorphisms (BPE, Operator Moments, Latency)
+# 4. Compositional Catamorphisms (BPE, Bulk BPE, Operator Moments, Latency)
 # ============================================================================
 
 
@@ -1053,6 +669,35 @@ def effective_bpe(expr: CodecExpr) -> float:
     raise TypeError(f"Unsupported CodecExpr: {type(expr)}")
 
 
+def bulk_bpe_of(expr: CodecExpr) -> float:
+    """Return the non-outlier bulk bits/elem of any compositional ``CodecExpr``."""
+    if isinstance(expr, CodecAtom):
+        return expr.bpe
+    if isinstance(expr, StreamLutCode):
+        return expr.effective_rate_bpe
+    if isinstance(expr, (DiagonalGauge, OrthoWrap)):
+        return bulk_bpe_of(expr.inner)
+    if isinstance(expr, WireCodecExpr):
+        return bulk_bpe_of(expr.payload)
+    if isinstance(expr, SparseOutlierSplit):
+        return bulk_bpe_of(expr.bulk)
+    if isinstance(expr, BlockSplitSum):
+        active = [s for s in expr.strata if s.width > 0]
+        if not active:
+            return 0.0
+        widest = max(active, key=lambda s: s.width)
+        return bulk_bpe_of(widest.codec)
+    if isinstance(expr, SubspaceSplitSum):
+        return bulk_bpe_of(expr.complement)
+    if isinstance(expr, ResidualCode):
+        return bulk_bpe_of(expr.base)
+    if isinstance(expr, RecurrentCarryCodec):
+        return bulk_bpe_of(expr.base)
+    if isinstance(expr, KVCacheCodec):
+        return bulk_bpe_of(expr.cold)
+    raise TypeError(f"Unsupported CodecExpr: {type(expr)}")
+
+
 def _leaf_moments(
     expr: CodecExpr, *, tensor_moments: TensorMoments | None = None,
     inside_basis: bool = False, inside_sparse_k: int = 0, partner_bases: Sequence[OrthoBasis] | None = None,
@@ -1112,16 +757,16 @@ def _leaf_moments(
         for s in expr.strata:
             if s.width > 0:
                 w = float(s.width) / float(tot)
-                for i, v in enumerate(_leaf_moments(s.codec, partner_bases=partner_bases)):
+                for i, v in enumerate(_leaf_moments(s.codec, tensor_moments=tensor_moments, partner_bases=partner_bases)):
                     acc[i] += w * v
         return (acc[0], acc[1], acc[2], acc[3])
     if isinstance(expr, SubspaceSplitSum):
         f = min(1.0, float(expr.rank_r) / max(1.0, float(expr.k_total)))
         bs, es, _, ls = _leaf_moments(expr.subspace, partner_bases=partner_bases)
-        bc, ec, rc, lc = _leaf_moments(expr.complement, partner_bases=partner_bases)
+        bc, ec, rc, lc = _leaf_moments(expr.complement, tensor_moments=tensor_moments, partner_bases=partner_bases)
         return (f * bs + (1.0 - f) * bc * 0.25, f * es + (1.0 - f) * ec, rc * 0.25, f * ls + (1.0 - f) * lc * 0.20)
     if isinstance(expr, ResidualCode):
-        bb, eb, rb, lb = _leaf_moments(expr.base, partner_bases=partner_bases)
+        bb, eb, rb, lb = _leaf_moments(expr.base, tensor_moments=tensor_moments, partner_bases=partner_bases)
         br, er, rr, lr = _leaf_moments(expr.residual, partner_bases=partner_bases)
         if expr.rank_r > 0:
             dm = float(min(expr.n_total, expr.k_total)) if (expr.n_total > 0 and expr.k_total > 0) else 2048.0
@@ -1132,19 +777,23 @@ def _leaf_moments(
             be, ee, le = bb * sr + br * sb, eb * er, lb * sr
         return (be * (0.60 if expr.mmse_gauge else 1.0), ee, min(rb, rr) * 0.35, le * (0.50 if expr.mmse_gauge else 1.0))
     if isinstance(expr, RecurrentCarryCodec):
-        _, eb, _, _ = _leaf_moments(expr.base)
+        _, eb, _, _ = _leaf_moments(expr.base, tensor_moments=tensor_moments, partner_bases=partner_bases)
         bc, ec, _, lc = _leaf_moments(expr.carry)
         sb = math.sqrt(max(eb, 1e-12))
         return (bc * sb, eb * ec, 0.0, lc * sb)
     if isinstance(expr, KVCacheCodec):
         hf = expr.hot_fraction
-        bh, eh, rh, lh = _leaf_moments(expr.hot)
-        bc, ec, rc, lc = _leaf_moments(expr.cold)
+        bh, eh, rh, lh = _leaf_moments(expr.hot, tensor_moments=tensor_moments)
+        bc, ec, rc, lc = _leaf_moments(expr.cold, tensor_moments=tensor_moments)
         sc = 0.65 if expr.preserve_sink >= 4 else 1.0
         return (hf * bh + (1.0 - hf) * bc * sc, hf * eh + (1.0 - hf) * ec, min(0.05, hf * rh + (1.0 - hf) * rc * 0.5), hf * lh + (1.0 - hf) * lc * sc)
     if isinstance(expr, WireCodecExpr):
-        bp, ep, rp, lp = _leaf_moments(expr.payload)
-        return (bp * 0.35, ep * 0.65, 0.0, lp * 0.30) if expr.error_feedback else (bp, ep, rp, lp)
+        bp, ep, rp, lp = _leaf_moments(expr.payload, tensor_moments=tensor_moments, inside_basis=inside_basis, inside_sparse_k=inside_sparse_k, partner_bases=partner_bases)
+        if expr.carry_codec is not None:
+            bc, ec, _, lc = _leaf_moments(expr.carry_codec.carry)
+            sb = math.sqrt(max(ep, 1e-12))
+            return (min(bp, bc * sb), min(ep, ep * ec), 0.0, min(lp, lc * sb))
+        return (bp, ep, rp, lp)
     raise TypeError(f"Unsupported CodecExpr: {type(expr)}")
 
 
@@ -1170,16 +819,18 @@ def evaluate_operator_moments(
     return OperatorMoments(round(bpe, 3), b_rms, eps, rho, lyap, round(10.0 * math.log10(1.0 / max(eps + b_rms * b_rms, 1e-30)), 2))
 
 
-def _codec_expr_structure(expr: CodecExpr) -> CodecStructure:
+def codec_expr_structure(expr: CodecExpr) -> CodecStructure:
     if isinstance(expr, DiagonalGauge):
-        return _codec_expr_structure(expr.inner)
+        return codec_expr_structure(expr.inner)
+    if isinstance(expr, WireCodecExpr):
+        return codec_expr_structure(expr.payload)
     if isinstance(expr, (CodecAtom, StreamLutCode)):
         return expr.codec_structure()
     if isinstance(expr, OrthoWrap):
-        b = _codec_expr_structure(expr.inner)
+        b = codec_expr_structure(expr.inner)
         return replace(b, basis_ops_per_elem=18.0 if expr.basis.is_hadamard else b.basis_ops_per_elem, supports_had_passthrough=expr.basis.is_hadamard or b.supports_had_passthrough)
     if isinstance(expr, SparseOutlierSplit):
-        b = _codec_expr_structure(expr.bulk)
+        b = codec_expr_structure(expr.bulk)
         ex = 1.5 * float(expr.k_outliers)
         return replace(
             b, bpe_payload=effective_bpe(expr), block_elems=expr.block_size, k_align=expr.block_size,
@@ -1187,7 +838,47 @@ def _codec_expr_structure(expr: CodecExpr) -> CodecStructure:
             pack_ops_per_elem=b.pack_ops_per_elem + 3.0 * float(expr.k_outliers),
             load_efficiency=max(0.82, b.load_efficiency - 0.04), store_efficiency=max(0.80, b.store_efficiency - 0.05),
         )
+    if isinstance(expr, BlockSplitSum):
+        active = [s for s in expr.strata if s.width > 0]
+        if active:
+            widest = max(active, key=lambda s: s.width)
+            b = codec_expr_structure(widest.codec)
+            return replace(b, bpe_payload=effective_bpe(expr), load_efficiency=max(0.85, b.load_efficiency - 0.03))
+    if isinstance(expr, ResidualCode):
+        b = codec_expr_structure(expr.base)
+        r = codec_expr_structure(expr.residual)
+        return replace(
+            b, bpe_payload=effective_bpe(expr),
+            pack_ops_per_elem=b.pack_ops_per_elem + r.pack_ops_per_elem + 2.0,
+            requires_aot=b.requires_aot or r.requires_aot,
+            load_efficiency=max(0.82, b.load_efficiency - 0.04),
+        )
+    if isinstance(expr, SubspaceSplitSum):
+        b = codec_expr_structure(expr.complement)
+        return replace(b, bpe_payload=effective_bpe(expr))
+    if isinstance(expr, RecurrentCarryCodec):
+        b = codec_expr_structure(expr.base)
+        return replace(b, bpe_payload=effective_bpe(expr))
+    if isinstance(expr, KVCacheCodec):
+        b = codec_expr_structure(expr.cold)
+        return replace(b, bpe_payload=effective_bpe(expr))
     return CodecStructure(bpe_payload=effective_bpe(expr))
+
+
+_codec_expr_structure = codec_expr_structure
+
+
+def best_hw_operand_for_codec(expr: CodecExpr, node: str | NodeArch) -> HwOperand:
+    """Match a ``CodecExpr`` to the fastest supported ``HwOperand`` on ``node``."""
+    arch = resolve_target_node(node)
+    unw = unwrap_codec_transforms(expr.payload if isinstance(expr, WireCodecExpr) else expr)
+    if isinstance(unw.core, (CodecAtom, StreamLutCode)):
+        return unw.core.best_hw_operand(arch)
+    st = codec_expr_structure(expr)
+    best = arch.best_mma_operand(st.supported_operands())
+    if best is not None:
+        return best
+    return HwOperand.BF16 if arch.supports_mma(HwOperand.BF16) else HwOperand.F32
 
 
 def evaluate_codec_expr(
@@ -1197,10 +888,11 @@ def evaluate_codec_expr(
     node_arch: str | NodeArch = M5_ULTRA_NODE, basis_hoisted: bool = True,
     depth_L: int = 3, temperature: float = 0.7,
 ) -> tuple[float, float, float, float]:
-    node = get_node_arch(node_arch)
+    node = resolve_target_node(node_arch)
     mom = evaluate_operator_moments(expr, channel_energies=channel_energies, tensor_moments=tensor_moments, partner_bases=partner_bases)
     kl_val = mom.analytical_kl(depth_L=depth_L, temperature=temperature)
     eff_bw = max((bw_gbs if bw_gbs is not None else node.total_dram_bw_gbs) * node.mem_bw_efficiency, 1.0)
+
     def _sub_t(
         sub: CodecExpr,
         *,
@@ -1209,16 +901,8 @@ def evaluate_codec_expr(
         bh: bool = basis_hoisted,
     ) -> float:
         return evaluate_codec_expr(
-            sub,
-            channel_energies=ce,
-            m=m,
-            n=n,
-            k=k_val,
-            bw_gbs=bw_gbs,
-            node_arch=node,
-            basis_hoisted=bh,
-            depth_L=depth_L,
-            temperature=temperature,
+            sub, channel_energies=ce, m=m, n=n, k=k_val, bw_gbs=bw_gbs,
+            node_arch=node, basis_hoisted=bh, depth_L=depth_L, temperature=temperature,
         )[3]
 
     if isinstance(expr, DiagonalGauge):
@@ -1235,12 +919,12 @@ def evaluate_codec_expr(
             t_us += _sub_t(s.codec, k_val=s.width, bh=n_act == 1 and basis_hoisted)
     elif isinstance(expr, SubspaceSplitSum):
         t_c = _sub_t(expr.complement)
-        st = _codec_expr_structure(expr.subspace)
+        st = codec_expr_structure(expr.subspace)
         t_us = t_c + derive_local_linear_cost(node, st, m, expr.rank_r, k, basis_hoisted=True).time_us + derive_local_linear_cost(node, st, m, n, expr.rank_r, basis_hoisted=True).time_us
     elif isinstance(expr, ResidualCode):
         t_b = _sub_t(expr.base)
         if expr.rank_r > 0:
-            st = _codec_expr_structure(expr.residual)
+            st = codec_expr_structure(expr.residual)
             t_us = t_b + derive_local_linear_cost(node, st, m, expr.rank_r, k, basis_hoisted=True).time_us + derive_local_linear_cost(node, st, m, n, expr.rank_r, basis_hoisted=True).time_us
         else:
             t_us = t_b + _sub_t(expr.residual)
@@ -1249,11 +933,11 @@ def evaluate_codec_expr(
     elif isinstance(expr, KVCacheCodec):
         hf = expr.hot_fraction
         tot_e = float(m) * float(expr.effective_seq_len) * float(n) * float(k) * 2.0 * expr.effective_storage_factor
-        _, hbw = derive_codec_bw(node, _codec_expr_structure(expr.hot), basis_hoisted=expr.basis_hoisted_qk)
-        _, cbw = derive_codec_bw(node, _codec_expr_structure(expr.cold), basis_hoisted=expr.basis_hoisted_qk)
+        _, hbw = derive_codec_bw(node, codec_expr_structure(expr.hot), basis_hoisted=expr.basis_hoisted_qk)
+        _, cbw = derive_codec_bw(node, codec_expr_structure(expr.cold), basis_hoisted=expr.basis_hoisted_qk)
         t_us = node.launch_alpha_us + (hf * tot_e * 2.0 / ((hbw or eff_bw) * 1e9) + (1.0 - hf) * tot_e * 2.0 / ((cbw or eff_bw) * 1e9)) * 1e6
     elif isinstance(expr, WireCodecExpr):
-        ps = _codec_expr_structure(expr.payload)
+        ps = codec_expr_structure(expr.payload)
         bf16_b = float(m) * float(n) * 2.0
         wire_b = ps.header_bytes_fixed + float(m) * float(n) * (mom.bpe / 8.0)
         enc_g, dec_g = derive_codec_bw(node, ps, basis_hoisted=basis_hoisted)
@@ -1262,7 +946,7 @@ def evaluate_codec_expr(
         t_wire = (wire_b / (max(expr.link_gbs, 0.1) * 1e9)) * 1e6
         t_us = expr.latency_us + t_enc + (max(t_wire, t_dec) if expr.pipelined else (t_wire + t_dec))
     else:
-        t_us = derive_local_linear_cost(node, _codec_expr_structure(expr), m, n, k, basis_hoisted=basis_hoisted).time_us
+        t_us = derive_local_linear_cost(node, codec_expr_structure(expr), m, n, k, basis_hoisted=basis_hoisted).time_us
     return (round(mom.bpe, 3), round(mom.snr_db, 2), kl_val, round(t_us, 3))
 
 
@@ -1319,6 +1003,8 @@ def lower_expr_to_descriptor(expr: CodecExpr) -> CodecDescriptor | None:
         if isinstance(cur, DiagonalGauge):
             cur = cur.inner
         elif isinstance(cur, WireCodecExpr):
+            if cur.carry_codec is not None:
+                return None
             cur = cur.payload
         elif isinstance(cur, KVCacheCodec):
             cur = cur.cold
@@ -1356,74 +1042,56 @@ def lower_expr_to_descriptor(expr: CodecExpr) -> CodecDescriptor | None:
     return CodecDescriptor(aid, _ATOM_DEFAULT_SCALE[aid], basis, walsh_row, sparse_k, sparse_dt, _ATOM_DEFAULT_LUT.get(aid, LutKind.NONE))
 
 
-def descriptor_from_storage_codec(codec: StorageCodec | int, depth_idx: int = 0) -> CodecDescriptor:
-    if isinstance(codec, int) and (codec & CODEC_DESC_MAGIC):
-        return CodecDescriptor.unpack_u32(codec)
-    sc = StorageCodec(int(codec))
-    wr = int(depth_idx) & 0x3F
-    if sc == StorageCodec.BF16:
-        return CodecDescriptor(AtomId.BF16, ScaleFmt.NONE, BasisKind.IDENTITY, 0, 0, SparseDtype.BF16, LutKind.NONE)
-    if sc == StorageCodec.HAD_INT4:
-        return CodecDescriptor(AtomId.INT4_SYM, ScaleFmt.BLK64_FP16, BasisKind.FWHT64, wr)
-    if sc == StorageCodec.SEL2_HAD_INT4:
-        return CodecDescriptor(AtomId.INT4_SYM, ScaleFmt.BLK64_FP16, BasisKind.FWHT64, wr, sparse_k=2)
-    if sc == StorageCodec.HAD_INT6:
-        return CodecDescriptor(AtomId.INT6_SYM, ScaleFmt.BLK64_FP16, BasisKind.FWHT64, wr)
-    if sc == StorageCodec.SEL2_HAD_INT6:
-        return CodecDescriptor(AtomId.INT6_SYM, ScaleFmt.BLK64_FP16, BasisKind.FWHT64, wr, sparse_k=2)
-    if sc == StorageCodec.HAD_INT8:
-        return CodecDescriptor(AtomId.INT8_SYM, ScaleFmt.BLK64_FP16, BasisKind.FWHT64, wr)
-    if sc == StorageCodec.LUT4_16:
-        return CodecDescriptor(AtomId.LUT4_16, ScaleFmt.BLK64_FP16, BasisKind.FWHT64, wr, lut_kind=LutKind.LUT16_F32)
-    if sc == StorageCodec.NVFP4:
-        return CodecDescriptor(AtomId.FP4_E2M1, ScaleFmt.BLK16_FP8_E4M3, BasisKind.IDENTITY, 0, lut_kind=LutKind.NVFP4_GSCALE)
-    if sc == StorageCodec.MXFP8:
-        return CodecDescriptor(AtomId.FP8_E4M3, ScaleFmt.BLK32_E8M0, BasisKind.IDENTITY, 0)
-    if sc == StorageCodec.INT4_RHT_ZP:
-        return CodecDescriptor(AtomId.INT4_ASYM_ZP, ScaleFmt.BLK64_FP16_ZP, BasisKind.RHT64, wr)
-    if sc == StorageCodec.RVQ_27B:
-        return CodecDescriptor(AtomId.RVQ_27B, ScaleFmt.BLK64_FP16, BasisKind.FWHT64, wr)
-    if sc == StorageCodec.ROUTER_SUBSPACE_4B:
-        return CodecDescriptor(AtomId.INT4_SYM, ScaleFmt.BLK64_FP16, BasisKind.FWHT64, wr)
-    if sc == StorageCodec.ROUTER_SUBSPACE_6B:
-        return CodecDescriptor(AtomId.INT6_SYM, ScaleFmt.BLK64_FP16, BasisKind.FWHT64, wr)
-    if sc == StorageCodec.ZERO:
-        return CodecDescriptor(AtomId.ZERO, ScaleFmt.NONE, BasisKind.IDENTITY, 0)
-    if sc == StorageCodec.STREAM_LUT_I8:
-        return CodecDescriptor(AtomId.STREAM_LUT_I8, ScaleFmt.PER_ROW_FP32, BasisKind.FWHT64, wr, lut_kind=LutKind.LUT_I8_SRAM)
-    return CodecDescriptor(AtomId.STREAM_LUT_I8, ScaleFmt.PER_ROW_FP32, BasisKind.FWHT64, wr, sparse_k=2, lut_kind=LutKind.LUT_I8_SRAM)
+def codec_expr_to_wire_codec_name(expr: CodecExpr) -> str:
+    """Map any composed ``CodecExpr`` to its canonical ABI wire codec tag."""
+    payload = expr.payload if isinstance(expr, WireCodecExpr) else expr
+    unw = unwrap_codec_transforms(payload)
+    has_had = any(b.is_hadamard for b in unw.ortho_bases)
+    core: CodecExpr = unw.core
+    sparse_k = 0
+    if isinstance(core, SparseOutlierSplit):
+        sparse_k = int(core.k_outliers)
+        bu = unwrap_codec_transforms(core.bulk)
+        has_had = has_had or any(b.is_hadamard for b in bu.ortho_bases)
+        core = bu.core
+    elif isinstance(core, BlockSplitSum):
+        active = [s for s in core.strata if s.width > 0]
+        if active:
+            widest = max(active, key=lambda s: s.width)
+            return codec_expr_to_wire_codec_name(widest.codec)
+    elif isinstance(core, ResidualCode):
+        return codec_expr_to_wire_codec_name(core.base)
+    elif isinstance(core, RecurrentCarryCodec):
+        return codec_expr_to_wire_codec_name(core.base)
+    elif isinstance(core, KVCacheCodec):
+        return codec_expr_to_wire_codec_name(core.cold)
 
-
-def descriptor_to_storage_codec(desc: CodecDescriptor) -> StorageCodec | None:
-    if desc.atom == AtomId.ZERO:
-        return StorageCodec.ZERO
-    if desc.atom == AtomId.STREAM_LUT_I8 or desc.scale_fmt == ScaleFmt.PER_ROW_FP32:
-        return None
-    if desc.sparse_k == 0 and desc.basis == BasisKind.IDENTITY:
-        return {
-            AtomId.BF16: StorageCodec.BF16,
-            AtomId.FP4_E2M1: StorageCodec.NVFP4,
-            AtomId.FP8_E4M3: StorageCodec.MXFP8,
-        }.get(desc.atom)
-    if desc.sparse_k == 0 and desc.basis == BasisKind.FWHT64:
-        return {
-            AtomId.INT4_SYM: StorageCodec.HAD_INT4,
-            AtomId.INT6_SYM: StorageCodec.HAD_INT6,
-            AtomId.INT8_SYM: StorageCodec.HAD_INT8,
-            AtomId.LUT4_16: StorageCodec.LUT4_16,
-            AtomId.RVQ_27B: StorageCodec.RVQ_27B,
-        }.get(desc.atom)
-    if desc.sparse_k == 2 and desc.sparse_dt == SparseDtype.BF16 and desc.basis == BasisKind.FWHT64:
-        return {
-            AtomId.INT4_SYM: StorageCodec.SEL2_HAD_INT4,
-            AtomId.INT6_SYM: StorageCodec.SEL2_HAD_INT6,
-        }.get(desc.atom)
-    return None
-
-
-def lower_atom_to_storage_codec(expr: CodecExpr) -> StorageCodec | None:
-    desc = lower_expr_to_descriptor(expr)
-    return descriptor_to_storage_codec(desc) if desc is not None else None
+    if isinstance(core, CodecAtom):
+        if core.kind == AtomKind.BF16:
+            base = "bf16"
+        elif core.kind == AtomKind.FP32:
+            base = "fp32"
+        elif core.kind == AtomKind.ZERO:
+            base = "zero"
+        elif core.kind == AtomKind.FP4_E2M1:
+            base = "nvfp4_pk"
+        elif core.kind == AtomKind.FP8_E4M3:
+            base = "fp8"
+        elif core.kind == AtomKind.INT8:
+            base = "had8" if has_had else "int8"
+        elif core.kind == AtomKind.INT6:
+            base = "had6_pk" if has_had else "int6"
+        elif core.kind == AtomKind.INT4:
+            base = "had4" if has_had else "int4"
+        elif core.kind == AtomKind.LUT4_16:
+            base = "had_lut4" if has_had else "lut4"
+        else:
+            base = core.kind.value
+    elif isinstance(core, StreamLutCode):
+        base = f"had_slut{core.bits_per_index}b" if has_had else f"slut{core.bits_per_index}b"
+    else:
+        base = payload.label()
+    return f"sp{sparse_k}_{base}" if sparse_k > 0 else base
 
 
 def project_wire_codec_expr(expr: CodecExpr) -> tuple[str, str, float, int]:
@@ -1434,40 +1102,68 @@ def project_wire_codec_expr(expr: CodecExpr) -> tuple[str, str, float, int]:
         "id",
     )
     core = unw.core
+    if isinstance(core, SparseOutlierSplit):
+        bu = unwrap_codec_transforms(core.bulk)
+        if basis == "id" and any(b.is_hadamard for b in bu.ortho_bases):
+            basis = "fwht64"
+        return codec_expr_to_wire_codec_name(payload), basis, float(effective_bpe(expr)), max(1, int(core.block_size))
     if isinstance(core, CodecAtom):
-        if basis == "fwht64":
-            name = {AtomKind.INT8: "had8", AtomKind.INT6: "had6_pk", AtomKind.INT4: "had4"}.get(core.kind, f"had_{core.kind.value}")
-        else:
-            name = "nvfp4" if core.kind == AtomKind.FP4_E2M1 else core.kind.value
+        name = codec_expr_to_wire_codec_name(payload)
         blk = {AtomKind.BF16: 1, AtomKind.FP32: 1, AtomKind.ZERO: 1, AtomKind.FP4_E2M1: 16, AtomKind.FP8_E4M3: 32}.get(core.kind, 64)
     else:
-        name = payload.label()
-        blk = max(1, int(core.block_size)) if isinstance(core, (StreamLutCode, SparseOutlierSplit)) else (64 if basis != "id" else 1)
+        name = codec_expr_to_wire_codec_name(payload)
+        blk = max(1, int(core.block_size)) if isinstance(core, StreamLutCode) else (64 if basis != "id" else 1)
     return name, basis, float(effective_bpe(expr)), blk
-
-
-_WIRE_NAME_ATOMS: dict[str, CodecAtom] = {
-    "bf16": ATOM_WIRE_BF16, "bfloat16": ATOM_WIRE_BF16, "fp32": ATOM_FP32, "f32": ATOM_FP32, "float32": ATOM_FP32,
-    "raw_u8": ATOM_INT8, "int8": ATOM_INT8, "i8": ATOM_INT8, "had8": ATOM_INT8, "had8_gather": ATOM_INT8, "had_int8": ATOM_INT8, "had_int8_wire_v1": ATOM_INT8,
-    "int6": ATOM_INT6, "i6": ATOM_INT6, "had6": ATOM_INT6, "had6_pk": ATOM_INT6, "had_int6": ATOM_INT6, "had_int6_pk": ATOM_INT6, "had_int6_wire_v1": ATOM_INT6,
-    "int4": ATOM_INT4, "i4": ATOM_INT4, "had4": ATOM_INT4, "had_int4": ATOM_INT4,
-    "fp8": ATOM_FP8_E4M3, "fp8_e4m3": ATOM_FP8_E4M3, "mxfp8": ATOM_FP8_E4M3, "had_fp8": ATOM_FP8_E4M3,
-    "nvfp4": ATOM_FP4_E2M1, "nvfp4_wire_v1": ATOM_FP4_E2M1, "nvfp4_pk": ATOM_FP4_E2M1, "fp4": ATOM_FP4_E2M1, "fp4_e2m1": ATOM_FP4_E2M1,
-    "lut4": ATOM_LUT4_16, "lut4_16": ATOM_LUT4_16, "rvq_27b": ATOM_RVQ_27B, "rvq27b": ATOM_RVQ_27B,
-}
 
 
 def infer_wire_codec_expr(name: str, bits_per_elem: float, basis: str) -> CodecExpr:
     key, bkey = name.strip().lower(), basis.strip().lower()
     if key in ("zero", "null", "atom_zero") or bits_per_elem == 0.0:
         return ATOM_ZERO
-    core: CodecExpr = _WIRE_NAME_ATOMS.get(
-        key,
-        ATOM_ZERO if bits_per_elem <= 0.0 else (ATOM_INT4 if bits_per_elem <= 4.5 else (ATOM_INT6 if bits_per_elem <= 6.5 else (ATOM_INT8 if bits_per_elem <= 8.5 else (ATOM_WIRE_BF16 if bits_per_elem <= 16.0 else ATOM_FP32)))),
-    )
-    if bkey in ("fwht64", "had64", "fwht"):
+    sparse_k = 0
+    if key.startswith("sp") and "_" in key:
+        head, tail = key.split("_", 1)
+        if head[2:].isdigit():
+            sparse_k, key = int(head[2:]), tail
+    elif key.startswith("sel_top") or key.startswith("sel"):
+        for k_cand in (4, 2, 1):
+            if f"top{k_cand}" in key or f"sel{k_cand}" in key:
+                sparse_k = k_cand
+                break
+    use_had = bkey in ("fwht64", "had64", "fwht") or ("had" in key) or ("slut" in key) or ("stream_lut" in key)
+    use_rot = bkey in ("rht64", "rot", "rotation")
+    if "bf16" in key or "bfloat16" in key:
+        core: CodecExpr = ATOM_WIRE_BF16
+        use_had = False
+    elif "fp32" in key or "f32" in key or "float32" in key:
+        core = ATOM_FP32
+        use_had = False
+    elif "nvfp4" in key or "fp4" in key:
+        core = ATOM_FP4_E2M1
+    elif "fp8" in key or "mxfp8" in key:
+        core = ATOM_FP8_E4M3
+    elif "slut" in key or "stream_lut" in key:
+        bits = 4 if "4b" in key else (3 if "3b" in key else 2)
+        core = StreamLutCode(bits_per_index=bits, codebook_codomain="int8", dyadic_default=(bits <= 2), scale_fmt=ScaleFmt.PER_ROW_FP32)
+    elif "lut4" in key:
+        core = ATOM_LUT4_16
+    elif "rvq" in key:
+        core = ATOM_RVQ_27B
+    elif "int4" in key or "had4" in key or key == "i4":
+        core = ATOM_INT4
+    elif "int6" in key or "had6" in key or key == "i6":
+        core = ATOM_INT6
+    elif "int8" in key or "had8" in key or "raw_u8" in key or key == "i8":
+        core = ATOM_INT8
+    elif bits_per_elem > 0.0:
+        core = ATOM_INT4 if bits_per_elem <= 4.5 else (ATOM_INT6 if bits_per_elem <= 6.5 else (ATOM_INT8 if bits_per_elem <= 8.5 else (ATOM_WIRE_BF16 if bits_per_elem <= 16.0 else ATOM_FP32)))
+    else:
+        core = ATOM_WIRE_BF16
+    if sparse_k > 0:
+        core = SparseOutlierSplit(sparse_k, 64, ATOM_WIRE_BF16, core)
+    if use_had:
         return OrthoWrap(RAD_FWHT64_BASIS, core)
-    if bkey in ("rht64", "rot", "rotation"):
+    if use_rot:
         return OrthoWrap(OrthoBasis(OrthoKind.ROTATION, axis=-1, block_size=64), core)
     return core
 
@@ -1478,14 +1174,215 @@ def resolve_wire_codec_fields(
     if codec_expr is not None:
         dn, db, dbpe, _ = project_wire_codec_expr(codec_expr)
         return dn, (basis or db), (bits_per_elem if bits_per_elem >= 0.0 else dbpe), codec_expr
-    eb = basis or "fwht64"
+    eb = basis or ("fwht64" if "had" in name.lower() else "id")
     inf = infer_wire_codec_expr(name, bits_per_elem, eb)
     return name, eb, (bits_per_elem if bits_per_elem >= 0.0 else float(effective_bpe(inf))), inf
 
 
 # ============================================================================
-# 6. Synthesis, Target Resolution, Adjoint, and Monoid Homomorphism Algebra
+# 6. Pareto Image Synthesis, Wire Codec Selection, and Compositional Helpers
 # ============================================================================
+
+
+@dataclass(frozen=True)
+class CodecFrontierPoint:
+    expr: CodecExpr
+    bpe: float
+    snr_db: float
+    kl: float
+    time_us: float
+    lyapunov_shift: float
+    bulk_bpe: float
+    is_high_prec_fallback: bool = False
+    infeasibility_certificate: str = ""
+
+
+def _convex_lower_hull_2d(pts: list[CodecFrontierPoint], x_attr: str) -> list[CodecFrontierPoint]:
+    pareto: list[CodecFrontierPoint] = []
+    best_kl = math.inf
+    for p in sorted(pts, key=lambda pt: (float(getattr(pt, x_attr)), pt.kl, pt.time_us, pt.bpe)):
+        if p.kl < best_kl - 1e-12:
+            pareto.append(p)
+            best_kl = p.kl
+    hull: list[CodecFrontierPoint] = []
+    for p in pareto:
+        while len(hull) >= 2:
+            a, b = hull[-2], hull[-1]
+            xa, xb, xp = float(getattr(a, x_attr)), float(getattr(b, x_attr)), float(getattr(p, x_attr))
+            if (b.kl - a.kl) * (xp - xb) >= (p.kl - b.kl) * (xb - xa):
+                hull.pop()
+            else:
+                break
+        hull.append(p)
+    return hull
+
+
+def synthesize_codec_frontier(
+    node_or_link: str | NodeArch | DirectedLink,
+    *,
+    tensor_moments: TensorMoments | None = None,
+    max_bulk_bpe: float = 4.5,
+    allow_high_prec_fallback: bool = False,
+    depth_L: int = 3,
+    temperature: float = 0.7,
+    m: int = 8,
+    n: int = 4096,
+    k: int = 4096,
+    max_lyapunov_shift: float = 0.015,
+) -> tuple[CodecFrontierPoint, ...]:
+    """Return the convex Pareto image in ``(bpe, snr_db/kl, time_us)`` composed
+    from ~4 bpe non-outlier bulk atoms + ``OrthoWrap(FWHT64)`` +
+    ``SparseOutlierSplit(k in {0,1,2,4})`` + ``BlockSplitSum`` + ``ResidualCode``.
+
+    High-precision bulk (``bulk_bpe > max_bulk_bpe``) is admitted ONLY when
+    ``allow_high_prec_fallback=True`` or no ``<= max_bulk_bpe`` candidate is
+    Lyapunov-feasible.
+    """
+    if isinstance(node_or_link, DirectedLink):
+        is_link, node = True, M5_ULTRA_NODE
+        link_gbs, link_lat = float(node_or_link.rate_gbs), float(node_or_link.latency_us)
+    else:
+        is_link, node = False, resolve_target_node(node_or_link)
+        link_gbs, link_lat = 0.0, 0.0
+    nt, kt = max(1, int(n)), max(1, int(k))
+
+    def _maybe_wire(ex: CodecExpr) -> CodecExpr:
+        return WireCodecExpr(ex, link_gbs=link_gbs, latency_us=link_lat, pipelined=True) if is_link else ex
+
+    bulk_atoms: list[CodecExpr] = [
+        ATOM_INT4,
+        ATOM_FP4_E2M1,
+        ATOM_LUT4_16,
+        StreamLutCode(bits_per_index=2, codebook_codomain="int8", dyadic_default=True, scale_fmt=ScaleFmt.PER_ROW_FP32),
+    ]
+    low_bulk_leaves = [a for a in bulk_atoms if bulk_bpe_of(a) <= max_bulk_bpe + 1e-9]
+    outliers: tuple[CodecAtom, ...] = (ATOM_FP8_E4M3, ATOM_WIRE_BF16) if node.supports_mma(HwOperand.FP8) else (ATOM_WIRE_BF16, ATOM_FP8_E4M3)
+    hp_stratum: CodecExpr = ATOM_FP8_E4M3 if node.supports_mma(HwOperand.FP8) else OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT8)
+
+    low_cands: list[CodecExpr] = []
+    for leaf in low_bulk_leaves:
+        if isinstance(leaf, CodecAtom) and leaf.kind == AtomKind.FP4_E2M1:
+            low_cands.append(_maybe_wire(leaf))
+        low_cands.append(_maybe_wire(OrthoWrap(RAD_FWHT64_BASIS, leaf)))
+        for k_out in (1, 2, 4):
+            for out_atom in outliers:
+                low_cands.append(_maybe_wire(OrthoWrap(RAD_FWHT64_BASIS, SparseOutlierSplit(k_out, 64, out_atom, leaf))))
+    if not is_link and kt >= 128 and (kt % 64) == 0:
+        for k_hp in (64, 128):
+            if k_hp < kt and (kt - k_hp) >= kt // 2:
+                k_blk = kt - k_hp
+                for bc in (OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT4), ATOM_FP4_E2M1, OrthoWrap(RAD_FWHT64_BASIS, ATOM_LUT4_16)):
+                    if bulk_bpe_of(bc) <= max_bulk_bpe + 1e-9:
+                        low_cands.append(BlockSplitSum((BlockStratum("bulk", k_blk, bc), BlockStratum("hp", k_hp, hp_stratum)), k_total=kt))
+    if not is_link and min(nt, kt) >= 128:
+        for bc in (OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT4), ATOM_FP4_E2M1):
+            if bulk_bpe_of(bc) <= max_bulk_bpe + 1e-9:
+                low_cands.append(ResidualCode(bc, ATOM_INT8, rank_r=16, n_total=nt, k_total=kt, mmse_gauge=True))
+                low_cands.append(ResidualCode(bc, bc, rank_r=0, n_total=nt, k_total=kt, mmse_gauge=True))
+    elif is_link:
+        low_cands.append(_maybe_wire(ResidualCode(OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT4), OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT4), 0, nt, kt, True)))
+
+    def _score(exprs: Sequence[CodecExpr], *, is_fallback: bool, cert: str) -> list[CodecFrontierPoint]:
+        pts: list[CodecFrontierPoint] = []
+        for ex in exprs:
+            mom = evaluate_operator_moments(ex, tensor_moments=tensor_moments)
+            bpe, snr, kl, tus = evaluate_codec_expr(
+                ex, tensor_moments=tensor_moments, m=m, n=nt, k=kt,
+                node_arch=node, basis_hoisted=not is_link, depth_L=depth_L, temperature=temperature,
+            )
+            pts.append(CodecFrontierPoint(
+                expr=ex, bpe=bpe, snr_db=snr, kl=kl, time_us=tus,
+                lyapunov_shift=mom.lyapunov_shift, bulk_bpe=round(bulk_bpe_of(ex), 3),
+                is_high_prec_fallback=is_fallback, infeasibility_certificate=cert,
+            ))
+        return pts
+
+    low_scored = _score(low_cands, is_fallback=False, cert="")
+    low_feasible = [p for p in low_scored if p.lyapunov_shift <= max_lyapunov_shift]
+
+    pool: list[CodecFrontierPoint] = list(low_feasible)
+    need_fallback = allow_high_prec_fallback or (len(low_feasible) == 0)
+    if need_fallback:
+        cert = ""
+        if not low_feasible and not allow_high_prec_fallback:
+            min_sh = min((p.lyapunov_shift for p in low_scored), default=math.inf)
+            cert = f"no_bulk_le_{max_bulk_bpe:.2f}_lyapunov_feasible(min_shift={min_sh:.6g}>{max_lyapunov_shift:.6g})"
+        hp_cands: list[CodecExpr] = [
+            _maybe_wire(OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT6)),
+            _maybe_wire(OrthoWrap(RAD_FWHT64_BASIS, SparseOutlierSplit(2, 64, ATOM_WIRE_BF16, ATOM_INT6))),
+            _maybe_wire(OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT8)),
+            _maybe_wire(ATOM_FP8_E4M3),
+            _maybe_wire(ATOM_WIRE_BF16),
+        ]
+        hp_scored = _score(hp_cands, is_fallback=not allow_high_prec_fallback, cert=cert)
+        pool.extend([p for p in hp_scored if p.lyapunov_shift <= max_lyapunov_shift] or hp_scored)
+
+    if not pool:
+        pool = low_scored
+
+    hull_bpe = _convex_lower_hull_2d(pool, "bpe")
+    hull_time = _convex_lower_hull_2d(pool, "time_us")
+    merged: dict[str, CodecFrontierPoint] = {}
+    for p in (*hull_bpe, *hull_time):
+        key = p.expr.label()
+        if key not in merged or (p.time_us, p.kl, p.bpe) < (merged[key].time_us, merged[key].kl, merged[key].bpe):
+            merged[key] = p
+    return tuple(sorted(merged.values(), key=lambda p: (p.bpe, p.time_us, p.kl)))
+
+
+def select_wire_codec_expr(
+    nbytes_bf16: int,
+    link_gbs: float,
+    latency_us: float = 1.5,
+    *,
+    node: str | NodeArch = "m5_max",
+    max_kl: float = 0.01,
+    max_bulk_bpe: float = 4.5,
+    pipelined: bool = True,
+    tensor_moments: TensorMoments | None = None,
+) -> WireCodecExpr:
+    """Select the fastest KL-feasible Pareto-optimal ``WireCodecExpr`` directly
+    from ``synthesize_codec_frontier`` (including ~4 bpe bulk + sparse-outlier
+    wire codecs).
+    """
+    arch = resolve_target_node(node)
+    n_elems = max(1, int(nbytes_bf16) // 2)
+    bf16_wire = WireCodecExpr(ATOM_WIRE_BF16, link_gbs=float(link_gbs), latency_us=float(latency_us), pipelined=bool(pipelined))
+    if n_elems < 64 or (n_elems % 64) != 0 or max_kl <= 0.0:
+        return bf16_wire
+
+    wire_link = DirectedLink(0, 1, 1, max(0.1, float(link_gbs)), max(0.0, float(latency_us)))
+    frontier = synthesize_codec_frontier(
+        wire_link, tensor_moments=tensor_moments, max_bulk_bpe=max_bulk_bpe,
+        allow_high_prec_fallback=False, depth_L=1, m=1, n=n_elems, k=64,
+    )
+    online_ok = [pt for pt in frontier if pt.kl <= max_kl and not codec_expr_structure(pt.expr).requires_aot]
+    if not online_ok:
+        frontier_hp = synthesize_codec_frontier(
+            wire_link, tensor_moments=tensor_moments, max_bulk_bpe=max_bulk_bpe,
+            allow_high_prec_fallback=True, depth_L=1, m=1, n=n_elems, k=64,
+        )
+        online_ok = [pt for pt in frontier_hp if pt.kl <= max_kl and not codec_expr_structure(pt.expr).requires_aot]
+
+    candidates: list[WireCodecExpr] = [bf16_wire] + [
+        WireCodecExpr(
+            pt.expr.payload if isinstance(pt.expr, WireCodecExpr) else pt.expr,
+            link_gbs=float(link_gbs), latency_us=float(latency_us), pipelined=bool(pipelined),
+        )
+        for pt in online_ok
+    ]
+    best_expr = bf16_wire
+    best_key = (math.inf, math.inf, math.inf)
+    for wexpr in candidates:
+        bpe, _, kl, t_us = evaluate_codec_expr(
+            wexpr, tensor_moments=tensor_moments, m=1, n=n_elems, k=64,
+            node_arch=arch, basis_hoisted=False, depth_L=1,
+        )
+        if kl <= max_kl + 1e-12:
+            key = (t_us, kl, bpe)
+            if key < best_key:
+                best_key, best_expr = key, wexpr
+    return best_expr
 
 
 @dataclass(frozen=True)
@@ -1509,7 +1406,7 @@ def synthesize_codec_expr(
     temperature: float = 0.7, max_lyapunov_shift: float = 0.015, bw_gbs: float | None = None,
     node_arch: str | NodeArch = M5_ULTRA_NODE, basis_hoisted: bool = True,
 ) -> CodecSynthesisResult:
-    node, kt, nt = get_node_arch(node_arch), int(k), int(n)
+    node, kt, nt = resolve_target_node(node_arch), int(k), int(n)
     energies = [float(v) ** 2 for v in channel_norms] if (channel_norms is not None and len(channel_norms) == kt) else [10.0 / ((i + 1) ** 1.15) for i in range(kt)]
     ranked_asc = tuple(sorted(range(kt), key=lambda i: energies[i]))
     basis = antithetic_fwht64_basis(depth_idx) if depth_idx > 0 else RAD_FWHT64_BASIS
@@ -1619,7 +1516,11 @@ def adjoint_codec_expr(expr: CodecExpr) -> CodecExpr:
     if isinstance(expr, KVCacheCodec):
         return replace(expr, hot=adjoint_codec_expr(expr.hot), cold=adjoint_codec_expr(expr.cold), is_adjoint=not expr.is_adjoint)
     if isinstance(expr, WireCodecExpr):
-        return replace(expr, payload=adjoint_codec_expr(expr.payload), is_adjoint=not expr.is_adjoint)
+        adj_carry = (
+            replace(expr.carry_codec, base=adjoint_codec_expr(expr.carry_codec.base), carry=adjoint_codec_expr(expr.carry_codec.carry), is_adjoint=not expr.carry_codec.is_adjoint)
+            if expr.carry_codec is not None else None
+        )
+        return replace(expr, payload=adjoint_codec_expr(expr.payload), carry_codec=adj_carry, is_adjoint=not expr.is_adjoint)
     raise TypeError(f"Unsupported CodecExpr: {type(expr)}")
 
 
@@ -1709,32 +1610,51 @@ def make_default_minimal_act_codec(k_total: int = 0, *, depth_idx: int = 0) -> C
     return single
 
 
+def make_fractional_rope_kv_codec(head_dim: int = 512, *, rope_frac: float = 0.25) -> BlockSplitSum:
+    """Express fractional-RoPE KV-cache compositionally as ``BlockSplitSum``."""
+    hd = max(64, int(head_dim))
+    rope_w = max(64, min(hd - 64, (int(round(hd * rope_frac)) // 64) * 64)) if hd >= 128 else hd
+    nope_w = hd - rope_w
+    strata: list[BlockStratum] = [BlockStratum("rope_hi", rope_w, OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT6))]
+    if nope_w > 0:
+        strata.append(BlockStratum("nope_bulk", nope_w, OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT4)))
+    return BlockSplitSum(tuple(strata), k_total=hd)
+
+
+def make_lm_head_block_split_codec(hidden_size: int = 2816) -> BlockSplitSum:
+    """Express ``lm_head`` mixed precision compositionally as ``BlockSplitSum``."""
+    k = max(64, int(hidden_size))
+    hp_w = max(64, min(k - 64, (int(round(k * 0.125)) // 64) * 64)) if k >= 128 else k
+    bulk_w = k - hp_w
+    strata: list[BlockStratum] = [BlockStratum("outlier_hp", hp_w, ATOM_FP8_E4M3)]
+    if bulk_w > 0:
+        strata.append(BlockStratum("bulk_fp4", bulk_w, ATOM_FP4_E2M1))
+    return BlockSplitSum(tuple(strata), k_total=k)
+
+
 __all__ = [
     "ALG_C0_COMM", "ATOM_FP32", "ATOM_FP4_E2M1", "ATOM_FP8_E4M3", "ATOM_INT4", "ATOM_INT6",
     "ATOM_INT8", "ATOM_LUT4_16", "ATOM_RVQ_27B", "ATOM_WIRE_BF16", "ATOM_ZERO", "AtomId",
-    "AtomKind", "BasisKind", "BlockSplitSum", "BlockStratum", "CODEC_BF16", "CODEC_DEFINITIONS",
-    "CODEC_DESC_MAGIC", "CODEC_HAD_INT6_PK", "CODEC_HAD_INT8", "CodecAtom", "CodecDefinition",
-    "CodecDescriptor", "CodecExpr", "CodecPolicy", "CodecRouteDecision", "CodecSpec",
+    "AtomKind", "BasisKind", "BlockSplitSum", "BlockStratum",
+    "CODEC_DESC_MAGIC", "CodecAtom", "CodecDescriptor", "CodecExpr", "CodecFrontierPoint",
     "CodecSynthesisResult", "CollectiveEffect", "CostParams", "DEFAULT_MINIMAL_ACT_CODEC",
     "DEFAULT_MINIMAL_WEIGHT_CODEC", "DYADIC_LUT2_I8", "DataDomain", "DiagonalGauge",
-    "EffectSpec", "EquivalenceWitness", "ExecCodomain", "IDENTITY_BASIS",
-    "IMPLEMENTATION_PROFILES", "ImplementationProfile", "KVCacheCodec", "KVViewMode", "KVViewSpec",
+    "EffectSpec", "EquivalenceWitness", "IDENTITY_BASIS", "KVCacheCodec", "KVViewMode", "KVViewSpec",
     "KernelScope", "LoweringCertificate", "LutKind", "MemScope", "NoFeasiblePlanError",
     "NumericalProvenance", "NumericsContract", "OperatorMoments", "OrthoBasis", "OrthoKind",
     "OrthoWrap", "QualityEvidence", "RAD_FWHT64_BASIS", "RecurrentCarryCodec", "ResidualCode",
-    "RoundingMode", "STORAGE_CODEC_STRUCTURES", "STORAGE_CODEC_TO_CANONICAL", "ScaleFmt",
-    "ShardSpec", "SparseDtype", "SparseOutlierSplit", "StorageCodec", "StreamLutCode",
-    "SubspaceSplitSum", "TensorMoments", "UnwrappedCodecExpr", "WORKLOAD_ACT", "WORKLOAD_KV",
-    "WireCodecExpr", "WorkloadContract", "adjoint_codec_expr", "admit_codec_pair",
-    "admit_storage_codec_pair", "antithetic_fwht64_basis", "build_wire_codec_table",
-    "can_absorb_ortho_into_weight", "codec_time_us", "derive_profile_cost",
-    "descriptor_from_storage_codec", "descriptor_to_codec_expr", "descriptor_to_storage_codec",
-    "effective_bpe", "effects_conflict", "evaluate_codec_expr",
-    "evaluate_operator_moments", "infer_wire_codec_expr", "is_homomorphic_for_monoid",
-    "is_ortho_invariant_op", "lower_atom_to_storage_codec", "lower_expr_to_descriptor", "lower_to_micro_ir",
+    "RoundingMode", "ScaleFmt", "ShardSpec", "SparseDtype", "SparseOutlierSplit", "StreamLutCode",
+    "SubspaceSplitSum", "TensorMoments", "UnwrappedCodecExpr",
+    "WireCodecExpr", "WorkloadContract", "adjoint_codec_expr", "antithetic_fwht64_basis",
+    "best_hw_operand_for_codec", "bulk_bpe_of", "can_absorb_ortho_into_weight",
+    "codec_expr_structure", "codec_expr_to_wire_codec_name", "descriptor_to_codec_expr",
+    "effective_bpe", "effects_conflict", "evaluate_codec_expr", "evaluate_operator_moments",
+    "infer_wire_codec_expr", "is_homomorphic_for_monoid", "is_ortho_invariant_op",
+    "lower_expr_to_descriptor", "lower_to_micro_ir",
     "make_default_minimal_act_codec", "make_default_minimal_weight_codec",
+    "make_fractional_rope_kv_codec", "make_lm_head_block_split_codec",
     "project_wire_codec_expr", "recover_walsh_row64", "resolve_target_node",
-    "resolve_wire_codec_fields", "select_codec_route", "select_wire_codec",
-    "synthesize_codec_expr", "unwrap_codec_transforms", "verify_antithetic_pair_correlation",
+    "resolve_wire_codec_fields", "select_wire_codec_expr", "synthesize_codec_expr",
+    "synthesize_codec_frontier", "unwrap_codec_transforms", "verify_antithetic_pair_correlation",
     "walsh_row_mask64",
 ]

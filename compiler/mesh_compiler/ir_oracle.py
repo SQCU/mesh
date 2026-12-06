@@ -94,12 +94,19 @@ def _rms_err_ratio(ref: Sequence[float], est: Sequence[float]) -> float:
 # ============================================================================
 
 
-def eval_codec_micro_ir(prog: CodecMicroProgram, x: Sequence[float], *, gauge_scales: Sequence[float] | None = None, inverse: bool = False) -> list[float]:
+def eval_codec_micro_ir(
+    prog: CodecMicroProgram,
+    x: Sequence[float],
+    *,
+    gauge_scales: Sequence[float] | None = None,
+    inverse: bool = False,
+    encoded_bufs: dict[str, list[float]] | None = None,
+) -> list[float]:
     """Execute ``CodecMicroProgram`` step-by-step in FP64 (zero numpy)."""
     n = len(x)
     cur = [float(v) for v in x]
     g_sc = list(gauge_scales) if gauge_scales is not None else [1.0] * n
-    reg: dict[str, list[float]] = {"in": list(cur)}
+    reg: dict[str, list[float]] = {"in": list(cur), "in_pair": list(cur)}
     scales: dict[str, list[float]] = {}
     q_meta: dict[str, tuple[int, int]] = {}
     ops = tuple(reversed(prog.ops)) if inverse else prog.ops
@@ -129,8 +136,24 @@ def eval_codec_micro_ir(prog: CodecMicroProgram, x: Sequence[float], *, gauge_sc
         return q_out, sc_out
 
     for op in ops:
+        op_cls = type(op).__name__
         if isinstance(op, LoadBitsOp):
+            if encoded_bufs is not None and op.buf_name in encoded_bufs:
+                cur = list(encoded_bufs[op.buf_name])
             reg[op.out] = list(cur)
+        elif op_cls in ("SubOp", "ResidualSubOp"):
+            lhs_k = getattr(op, "lhs", getattr(op, "a", getattr(op, "src_a", "in_pair")))
+            rhs_k = getattr(op, "rhs", getattr(op, "b", getattr(op, "src_b", "in_pair")))
+            va, vb = reg.get(str(lhs_k), cur), reg.get(str(rhs_k), cur)
+            cur = [va[i] - vb[i] for i in range(min(len(va), len(vb)))]
+            reg[str(getattr(op, "out", getattr(op, "dst", "")))] = list(cur)
+        elif op_cls == "SliceStratumOp":
+            src = reg.get(str(getattr(op, "src", "in_pair")), cur)
+            st = int(getattr(op, "col_start", getattr(op, "start", getattr(op, "offset", 0))))
+            w = int(getattr(op, "col_width", getattr(op, "width", len(src) - st)))
+            en = int(getattr(op, "end", st + w))
+            cur = list(src[st:en])
+            reg[str(getattr(op, "out", getattr(op, "dst", "")))] = list(cur)
         elif isinstance(op, DiagonalGaugeOp):
             src = reg.get(op.src, cur)
             inv_flag = op.inverse ^ inverse
@@ -156,6 +179,8 @@ def eval_codec_micro_ir(prog: CodecMicroProgram, x: Sequence[float], *, gauge_sc
             sfmt = str(getattr(op, "scale_fmt", "")).lower()
             cur, sc = _quant(src, atom, bsz, sfmt)
             reg[op.out] = list(cur)
+            if isinstance(op, QuantEncodeOp) and encoded_bufs is not None:
+                encoded_bufs[op.out_buf] = list(cur)
             scales[op.out] = sc
             q_meta[op.out] = (bsz, len(cur))
         elif isinstance(op, ScaleApplyOp):
@@ -163,7 +188,14 @@ def eval_codec_micro_ir(prog: CodecMicroProgram, x: Sequence[float], *, gauge_sc
             cur = reg[op.out]
         elif isinstance(op, CombineStrataOp):
             parts = [reg.get(s, cur) for s in op.sources]
-            if op.op in ("add", "sum"):
+            if op.stratum_ranges:
+                out_len = max((hi for _, hi in op.stratum_ranges), default=n)
+                stitched = [0.0] * out_len
+                for p, (lo, hi) in zip(parts, op.stratum_ranges):
+                    seg = p if len(p) == (hi - lo) else p[lo:hi]
+                    stitched[lo:hi] = seg[: hi - lo]
+                cur = stitched
+            elif op.op in ("add", "sum"):
                 cur = [sum(p[i] for p in parts) for i in range(len(parts[0]))]
             else:
                 cur = [v for p in parts for v in p][:n]
@@ -257,8 +289,11 @@ def check_abi_oracle(*, repo_root: Path | None = None) -> OracleSuiteResult:
 
 def check_ir_interpreters_oracle() -> OracleSuiteResult:
     t0 = time.perf_counter()
-    from .codec_algebra import ATOM_FP4_E2M1, ATOM_FP8_E4M3, ATOM_INT4, ATOM_INT6, ATOM_INT8, ATOM_WIRE_BF16, DiagonalGauge, OrthoWrap, WireCodecExpr
-    from .codec_algebra import RAD_FWHT64_BASIS
+    from .codec_algebra import (
+        ATOM_FP4_E2M1, ATOM_FP8_E4M3, ATOM_INT4, ATOM_INT6, ATOM_INT8, ATOM_WIRE_BF16,
+        RAD_FWHT64_BASIS, BlockSplitSum, BlockStratum, DiagonalGauge, OrthoWrap,
+        RecurrentCarryCodec, ResidualCode, WireCodecExpr,
+    )
     from .contract_ir import MixedTensorDomain, TensorAtom, TensorContract
     from .tile_monoid_ir import lift_affine_scan_to_tile_ir, lift_contract_to_tile_ir, lift_rms_norm_to_tile_ir
 
@@ -272,10 +307,37 @@ def check_ir_interpreters_oracle() -> OracleSuiteResult:
         (WireCodecExpr(OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT6), link_gbs=29.5, latency_us=1.5), 6e-2),
         (ATOM_FP4_E2M1, 0.35),
     ):
-        enc_y = eval_codec_micro_ir(lower_codec_expr(ex, direction="encode"), x, gauge_scales=g)
-        y = eval_codec_micro_ir(lower_codec_expr(ex, direction="decode"), enc_y, gauge_scales=g)
+        bufs: dict[str, list[float]] = {}
+        enc_y = eval_codec_micro_ir(lower_codec_expr(ex, direction="encode"), x, gauge_scales=g, encoded_bufs=bufs)
+        y = eval_codec_micro_ir(lower_codec_expr(ex, direction="decode"), enc_y, gauge_scales=g, encoded_bufs=bufs)
         assert _rms_err_ratio(x, y) < tol, f"CodecMicroIR error too large for {ex}: {_rms_err_ratio(x, y):.4f}"
         checks += 1
+
+    # Issue #2: ResidualCode & RecurrentCarryCodec encode->decode roundtrip must recover x (NOT 2x!)
+    x64 = _det_vec(64, seed=19)
+    x64_2x = [2.0 * v for v in x64]
+    for comb_ex, tol in (
+        (ResidualCode(ATOM_INT4, ATOM_INT8), 0.05),
+        (RecurrentCarryCodec(ATOM_WIRE_BF16, ATOM_INT8), 1e-2),
+    ):
+        cbufs: dict[str, list[float]] = {}
+        enc_p = lower_codec_expr(comb_ex, direction="encode")
+        dec_p = lower_codec_expr(comb_ex, direction="decode")
+        enc_v = eval_codec_micro_ir(enc_p, x64, encoded_bufs=cbufs)
+        rec_v = eval_codec_micro_ir(dec_p, enc_v, encoded_bufs=cbufs)
+        err_x = _rms_err_ratio(x64, rec_v)
+        err_2x = _rms_err_ratio(x64_2x, rec_v)
+        assert err_x < tol and err_2x > 0.45, f"{type(comb_ex).__name__} roundtrip failed: err(x)={err_x:.4f}, err(2x)={err_2x:.4f}"
+        checks += 1
+
+    # Issue #3: BlockSplitSum encode->decode must slice each stratum cleanly
+    bs_ex = BlockSplitSum(strata=(BlockStratum("hi", 16, ATOM_WIRE_BF16), BlockStratum("lo", 48, ATOM_INT4)), k_total=64)
+    bs_bufs: dict[str, list[float]] = {}
+    bs_enc_v = eval_codec_micro_ir(lower_codec_expr(bs_ex, direction="encode"), x64, encoded_bufs=bs_bufs)
+    assert len(bs_bufs.get("s0_data", ())) == 16 and len(bs_bufs.get("s1_data", ())) == 48, f"BlockSplitSum did not slice strata: { {k: len(v) for k, v in bs_bufs.items()} }"
+    bs_rec_v = eval_codec_micro_ir(lower_codec_expr(bs_ex, direction="decode"), bs_enc_v, encoded_bufs=bs_bufs)
+    assert len(bs_rec_v) == 64 and _rms_err_ratio(x64[:16], bs_rec_v[:16]) < 1e-2 and _rms_err_ratio(x64[16:], bs_rec_v[16:]) < 0.25
+    checks += 1
     a, b = _det_mat(4, 8, seed=21), _det_mat(6, 8, seed=22)
     gemm_p = lift_contract_to_tile_ir(TensorContract.from_matmul((4, 8), (6, 8), trans_a=False, trans_b=True, a_domain=MixedTensorDomain.uniform(8, TensorAtom.BF16), b_domain=MixedTensorDomain.uniform(8, TensorAtom.BF16)))
     assert len(eval_tile_monoid_ir(gemm_p, {"A": a, "B": b})) == 4
@@ -454,12 +516,17 @@ def check_multi_isa_solver_dispatch_oracle() -> OracleSuiteResult:
     t0 = time.perf_counter()
     from .codec_algebra import ATOM_INT4, ATOM_INT6, ATOM_LUT4_16, ATOM_RVQ_27B, ATOM_WIRE_BF16, OrthoWrap, StreamLutCode
     from .codec_algebra import RAD_FWHT64_BASIS
-    from .contract_ir import MixedTensorDomain, TensorAtom, TensorContract
+    from .contract_ir import MixedTensorDomain, StratumSpec, TensorAtom, TensorContract
     from .graph_lowering_dp import compile_to_solved_tile_graph
     from .hardware_model import M5_MAX_NODE, RTX_5090_NODE
-    from .numerics_ir import IRNode, IRValue, MG_BUF_WEIGHT, MG_DTYPE_BF16, MG_OP_ELEMENTWISE, MG_OP_LINEAR, MG_OP_RMS_NORM, MeshIRGraph
+    from .numerics_ir import (
+        IRNode, IRValue, MG_BUF_WEIGHT, MG_DTYPE_BF16, MG_EW_SILU, MG_OP_ELEMENTWISE,
+        MG_OP_LINEAR, MG_OP_RECURRENT_CARRY_STEP, MG_OP_RMS_NORM, MeshIRGraph,
+    )
+    from .sm120_jit_codegen import lower_tile_monoid_to_sm120_cuda
+    from .sm120_tc_jit import lower_tc_gemm_to_sm120_cuda, lower_tc_nvfp4_gemm_to_sm120_cuda
     from .solver_dispatch import EMITTERS, lower_solved_tile_graph, solve_and_lower
-    from .tile_monoid_ir import LoweringISA, lift_affine_scan_to_tile_ir, lift_contract_to_tile_ir, pass_select_pareto_tile_plans
+    from .tile_monoid_ir import ContractNode, LoweringISA, lift_affine_scan_to_tile_ir, lift_contract_to_tile_ir, pass_select_pareto_tile_plans
     from .wave_arena_ir import BufferLifetime, PersistentStatePort, ProgramPageTableEntry, pack_cooperative_page_table, pack_node_page_table
 
     checks = 0
@@ -484,6 +551,56 @@ def check_multi_isa_solver_dispatch_oracle() -> OracleSuiteResult:
         if node is RTX_5090_NODE:
             assert len(lower_solved_tile_graph(sg, node).artifacts) == len(sg.ops)
         checks += 1
+
+    # Issue #2: MG_OP_RECURRENT_CARRY_STEP must lower to recurrent_carry (NOT c2_affine_scan)
+    rc_vals = {
+        "hb": IRValue("hb", (16, 128), MG_DTYPE_BF16, 16 * 128 * 2),
+        "hcq": IRValue("hcq", (16, 128), MG_DTYPE_BF16, 16 * 128),
+        "hcs": IRValue("hcs", (16, 2), MG_DTYPE_BF16, 16 * 2 * 2),
+        "u": IRValue("u", (16, 128), MG_DTYPE_BF16, 16 * 128 * 2),
+        "dec": IRValue("dec", (16, 128), MG_DTYPE_BF16, 16 * 128 * 2),
+        "ob": IRValue("ob", (16, 128), MG_DTYPE_BF16, 16 * 128 * 2),
+        "ocq": IRValue("ocq", (16, 128), MG_DTYPE_BF16, 16 * 128),
+        "ocs": IRValue("ocs", (16, 2), MG_DTYPE_BF16, 16 * 2 * 2),
+    }
+    rc_g = MeshIRGraph([IRNode(MG_OP_RECURRENT_CARRY_STEP, MG_DTYPE_BF16, ["hb", "hcq", "hcs", "u", "dec"], ["ob", "ocq", "ocs"], u=[16, 128, 1, 0, 0, 0, 0, 0])], rc_vals)
+    rc_sg = compile_to_solved_tile_graph(rc_g, RTX_5090_NODE)
+    assert len(rc_sg.ops) == 1 and rc_sg.ops[0].op_kind == "recurrent_carry" and rc_sg.ops[0].op_kind != "c2_affine_scan", f"Expected recurrent_carry, got {rc_sg.ops[0].op_kind!r}"
+    assert rc_sg.ops[0].tile_program is not None and rc_sg.ops[0].tile_program.kind == "recurrent_carry"
+    rc_low = lower_solved_tile_graph(rc_sg, RTX_5090_NODE)
+    assert rc_low.artifacts[0][1].cuda_sources[0].program_kind == "recurrent_carry"
+    checks += 1
+
+    # Issue #5: linear -> silu must fuse into 1 ContractNode with act='silu' epilogue
+    fus_vals = {
+        "x": IRValue("x", (128, 1024), MG_DTYPE_BF16, 128 * 1024 * 2),
+        "w": IRValue("w", (1024, 1024), MG_DTYPE_BF16, 1024 * 1024 * 2, buf_kind=MG_BUF_WEIGHT),
+        "h": IRValue("h", (128, 1024), MG_DTYPE_BF16, 128 * 1024 * 2),
+        "y": IRValue("y", (128, 1024), MG_DTYPE_BF16, 128 * 1024 * 2),
+    }
+    fus_g = MeshIRGraph([
+        IRNode(MG_OP_LINEAR, MG_DTYPE_BF16, ["x", "w"], ["h"], u=[128, 1024, 1024, 0, 0, 0, 0, 0]),
+        IRNode(MG_OP_ELEMENTWISE, MG_DTYPE_BF16, ["h"], ["y"], u=[128 * 1024, MG_EW_SILU, 0, 0, 0, 0, 0, 0]),
+    ], fus_vals)
+    fus_sg = compile_to_solved_tile_graph(fus_g, RTX_5090_NODE)
+    assert len(fus_sg.ops) == 1, f"Expected linear->silu to fuse into 1 op, got {len(fus_sg.ops)}"
+    fus_tp = fus_sg.ops[0].tile_program
+    assert fus_tp is not None and any(isinstance(n, ContractNode) for n in fus_tp.fold.body)
+    assert dict(fus_tp.epilogue.params).get("act") == "silu" or "silu" in fus_sg.ops[0].fused_epilogue_ops
+    fus_low = lower_solved_tile_graph(fus_sg, RTX_5090_NODE)
+    assert any("expf(-" in s.cuda_source for s in fus_low.artifacts[0][1].cuda_sources), "Fused silu missing from SM120 CUDA output"
+    checks += 1
+
+    # Issues #3 & #6: SM120 vectorized M-batched decode GEMV, NVFP4 m16n8k64, and multi-stratum BlockSplit TC GEMM
+    dec_src = lower_tile_monoid_to_sm120_cuda(gemm(8))
+    assert "uint4" in dec_src.cuda_source and dict(dec_src.tile_config).get("m_tile") == 8
+    nv4_src = lower_tc_nvfp4_gemm_to_sm120_cuda(bm=64, bn=64, bk=128)
+    assert "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3" in nv4_src.cuda_source
+    ms_dom = MixedTensorDomain(strata=(StratumSpec(0, 64, TensorAtom.BF16, 0, "id", 0), StratumSpec(64, 192, TensorAtom.NVFP4_E2M1, 16, "id", 1)))
+    ms_prog = lift_contract_to_tile_ir(TensorContract.from_matmul((64, 256), (64, 256), trans_a=False, trans_b=True, a_domain=ms_dom, b_domain=ms_dom))
+    ms_src = lower_tc_gemm_to_sm120_cuda(ms_prog, bm=64, bn=64, bk=64)
+    assert "multi_stratum" in ms_src.features and "mma_bf16_m16n8k16" in ms_src.cuda_source and "mma_nvfp4_e2m1_m16n8k64" in ms_src.cuda_source
+    checks += 3
     port = PersistentStatePort("carry", "c_in", "c_out", 4096)
     e0 = ProgramPageTableEntry("p0", 0, (BufferLifetime("a", 8192, 0, 1),), persistent_ports=(port,))
     e1 = ProgramPageTableEntry("p1", 2, (BufferLifetime("b", 8192, 0, 1),), persistent_ports=(port,))

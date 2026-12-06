@@ -655,12 +655,25 @@ class TenancyConfig:
             self.ipc_workspace.validate()
 
 
-def ipc_peer_workspace(max_tokens: int, ep_size: int, wire_codec: str, hidden: int = 2816, top_k: int = 8, *, dispatch_wire_codec: str | None = None) -> ScopedWorkspacePlan:
-    from .codec_algebra import CODEC_DEFINITIONS, MemScope
+def ipc_peer_workspace(max_tokens: int, ep_size: int, wire_codec: str | Any, hidden: int = 2816, top_k: int = 8, *, dispatch_wire_codec: str | Any | None = None) -> ScopedWorkspacePlan:
+    from .abi_schema import wire_row_bytes
+    from .codec_algebra import MemScope, codec_expr_to_wire_codec_name, effective_bpe
     from .compiled_plan import ScopedWorkspacePlan, WorkspaceSlotSpec
 
-    c_comb, c_disp = CODEC_DEFINITIONS[wire_codec], CODEC_DEFINITIONS[wire_codec if dispatch_wire_codec is None else dispatch_wire_codec]
-    d_row, c_row = ((hidden + c_disp.block_elems - 1) // c_disp.block_elems) * c_disp.block_bytes, ((hidden + c_comb.block_elems - 1) // c_comb.block_elems) * c_comb.block_bytes
+    def _row_b(wc: Any) -> int:
+        if isinstance(wc, str):
+            try:
+                return int(wire_row_bytes(hidden, wc))
+            except ValueError:
+                return int(round(hidden * 2.0))
+        bpe = effective_bpe(wc)
+        try:
+            return int(wire_row_bytes(hidden, codec_expr_to_wire_codec_name(wc)))
+        except ValueError:
+            return int((hidden * bpe + 7.0) // 8.0)
+
+    c_row = _row_b(wire_codec)
+    d_row = _row_b(wire_codec if dispatch_wire_codec is None else dispatch_wire_codec)
     peer_rows, off = max_tokens * (ep_size - 1), 0
     slots: list[WorkspaceSlotSpec] = []
     for name, stride in (("dispatch", d_row + 4 + 8 * top_k), ("combine", c_row)):
@@ -685,16 +698,25 @@ class VRAMBreakdown:
     total_used_bytes: int
 
 
-def kv_slot_bytes_per_head(codec_id: str, head_dim: int, *, is_keqv: bool) -> int:
-    from .codec_algebra import CODEC_DEFINITIONS
+def kv_slot_bytes_per_head(codec_id: str | Any, head_dim: int, *, is_keqv: bool) -> int:
+    from .abi_schema import kv_slot_bytes
+    from .codec_algebra import effective_bpe
     from .placement_ir import PlacementTypeError
 
-    if codec_id not in CODEC_DEFINITIONS:
-        raise PlacementTypeError(f"Unknown KV codec {codec_id!r}")
+    if not isinstance(codec_id, str):
+        nv = 1 if is_keqv else 2
+        return round(nv * head_dim * effective_bpe(codec_id) / 8.0)
     if (fixed := (_KEQV_SLOT_BYTES if is_keqv else _SW_SLOT_BYTES).get(codec_id)) is not None:
         return fixed
     nv = 1 if is_keqv else 2
-    return head_dim * nv if codec_id == "kv_fp8_v1" else (head_dim * 2 * nv if codec_id == "bf16" else round(nv * head_dim * CODEC_DEFINITIONS[codec_id].avg_bpe_payload / 8.0))
+    if codec_id in ("kv_fp8_v1", "fp8", "keqv_fp8"):
+        return head_dim * nv
+    if codec_id in ("bf16", "keqv_bf16"):
+        return head_dim * 2 * nv
+    try:
+        return int(kv_slot_bytes(codec_id, head_dim))
+    except ValueError as exc:
+        raise PlacementTypeError(f"Unknown KV codec {codec_id!r}") from exc
 
 
 def compute_vram_breakdown(model: ModelWeightSpec, tenancy: TenancyConfig, mesh: DeviceMesh, regime: WorkloadRegime, *, unified_hybrid_page_sizing: bool = True) -> VRAMBreakdown:

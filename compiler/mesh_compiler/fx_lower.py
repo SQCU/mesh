@@ -39,7 +39,6 @@ from .codec_algebra import (
     DEFAULT_MINIMAL_WEIGHT_CODEC,
     CodecExpr,
     DataDomain,
-    ExecCodomain,
     ResidualCode,
     lower_expr_to_descriptor,
 )
@@ -67,6 +66,7 @@ from .tile_monoid_ir import (
     lift_matrix_scan_to_tile_ir,
     lift_paged_attention_to_tile_ir,
     lift_pointwise_to_tile_ir,
+    lift_recurrent_carry_to_tile_ir,
     lift_repr_convert_to_tile_ir,
     lift_rms_norm_to_tile_ir,
     lift_rope_to_tile_ir,
@@ -737,7 +737,7 @@ def _lift_linear(n: fx.Node, c: _LiftCtx) -> bool:
     w_sh, w_dt, w_dev = node_meta_info(w_a)
     if x_sh is None or w_sh is None or not x_sh or x_sh[-1] is None or len(w_sh) != 2 or x_sh[-1] != w_sh[1] or x_dt != w_dt or x_dev != w_dev:
         return False
-    c.nodes.append(IRNode(_a.MG_OP_LINEAR, torch_to_mg_dtype(x_dt), [n.args[0].name, w_a.name], [n.name], [leading_m_from_dims(x_sh), w_sh[0], w_sh[1], _BF16_DESC.pack_u32(), int(ExecCodomain.AUTO), 0, 0, 0], branch_id=c.branch, attrs={"fx_node": n.name, "torch_dtype": x_dt, "weight_dtype": w_dt, "device": x_dev, "via_mm_t": via_mm}))
+    c.nodes.append(IRNode(_a.MG_OP_LINEAR, torch_to_mg_dtype(x_dt), [n.args[0].name, w_a.name], [n.name], [leading_m_from_dims(x_sh), w_sh[0], w_sh[1], _BF16_DESC.pack_u32(), 0, 0, 0, 0], branch_id=c.branch, attrs={"fx_node": n.name, "torch_dtype": x_dt, "weight_dtype": w_dt, "device": x_dev, "via_mm_t": via_mm}))
     return True
 
 
@@ -828,7 +828,7 @@ def _lift_wcodec_linear(n: fx.Node, c: _LiftCtx, *, residual: bool = False) -> b
         be = cd.to_codec_expr()
         ce: CodecExpr = ResidualCode(be, ATOM_INT8, rank, no, ki, True) if rank > 0 else be
         inps = [x_a.name, wp.name, ws.name if isinstance(ws, fx.Node) else None, wm.name if isinstance(wm, fx.Node) else None, None, None, ur.name if isinstance(ur, fx.Node) else None, vr.name]
-        u, extra = [leading_m_from_dims(x_sh) if x_sh else 1, no, ki, cd.pack_u32(), int(ExecCodomain.AUTO), 0, 0, 0], {"codec_expr": ce, "residual_rank": rank}
+        u, extra = [leading_m_from_dims(x_sh) if x_sh else 1, no, ki, cd.pack_u32(), 0, 0, 0, 0], {"codec_expr": ce, "residual_rank": rank}
     else:
         x_a, wp, ws, wm = n.args[:4]
         cid, ecd, no, ki = _arg_int(n.args[4]), _arg_int(n.args[5]), _arg_int(n.args[6]), _arg_int(n.args[7])
@@ -1139,12 +1139,12 @@ def lift_ir_node_to_tile_program(node: Any, values: Mapping[str, Any]) -> tuple[
     oka, out_a = str(attrs.get("op_kind", "")).strip().lower(), (TensorAtom.FP32 if int(dt) == _a.MG_DTYPE_F32 else TensorAtom.BF16)
 
     if isinstance(ec := attrs.get("contract"), TensorContract):
-        prog = lift_contract_to_tile_ir(ec)
+        prog = lift_contract_to_tile_ir(ec, attrs=attrs)
         return ("gemm", replace(prog, weight_codec=wc) if ((wc := attrs.get("weight_codec", attrs.get("codec_expr"))) is not None and prog.weight_codec is None) else prog)
     if kind in (_a.MG_OP_LINEAR, _a.MG_OP_LINEAR_PUBLISH, _a.MG_OP_WCODEC_LINEAR, _a.MG_OP_WCODEC_LINEAR_PUBLISH):
         xs, ws, os_ = _vsh(in0, values), _vsh(in1, values), _vsh(out0, values)
         M, N, K = _nu(node, 0) or (math.prod(xs[:-1]) if len(xs) >= 2 else 1), _nu(node, 1) or (ws[0] if len(ws) >= 2 else (os_[-1] if os_ else 1)), _nu(node, 2) or (xs[-1] if xs else (ws[1] if len(ws) >= 2 else 1))
-        prog = lift_contract_to_tile_ir(_mk_contract(M, N, K, batch=max(1, int(attrs.get("batch", attrs.get("B", 1)))), in_a=_vatom(in0, values, dt), act=str(attrs.get("act_kind", "")).strip().lower(), softcap=float(attrs.get("softcap", _nf(node, 0)))), out_domain=MixedTensorDomain.uniform(max(1, N), out_a))
+        prog = lift_contract_to_tile_ir(_mk_contract(M, N, K, batch=max(1, int(attrs.get("batch", attrs.get("B", 1)))), in_a=_vatom(in0, values, dt), act=str(attrs.get("act", attrs.get("act_kind", ""))).strip().lower(), softcap=float(attrs.get("softcap", _nf(node, 0)))), out_domain=MixedTensorDomain.uniform(max(1, N), out_a), attrs=attrs)
         if (wc := attrs.get("weight_codec", attrs.get("codec_expr"))) is not None:
             prog = replace(prog, weight_codec=wc)
         return ("gemm", replace(prog, metadata=prog.metadata + (("publish", True),)) if kind in (_a.MG_OP_LINEAR_PUBLISH, _a.MG_OP_WCODEC_LINEAR_PUBLISH) else prog)
@@ -1193,9 +1193,18 @@ def lift_ir_node_to_tile_program(node: Any, values: Mapping[str, Any]) -> tuple[
     if "matrix_scan" in attrs or oka in ("matrix_scan", "c2_matrix_scan"):
         xs, Dk = _vsh(in0, values), max(1, int(attrs.get("d_k", attrs.get("D_k", _nu(node, 1) or 64))))
         return ("matrix_scan", lift_matrix_scan_to_tile_ir(max(1, int(attrs.get("batch", attrs.get("B", xs[0] if len(xs) >= 3 else 1)))), max(1, int(attrs.get("seq_len", attrs.get("L", _nu(node, 0) or 64)))), Dk, max(1, int(attrs.get("d_v", attrs.get("D_v", Dk)))), wy_rank=int(attrs["wy_rank"]) if attrs.get("wy_rank") is not None else None, direction=str(attrs.get("scan_direction", attrs.get("direction", "forward"))), atom=_vatom(in0, values, dt)))
-    if kind == _a.MG_OP_RECURRENT_CARRY_STEP or "affine_scan" in attrs or "scan_gain_mode" in attrs or oka in ("affine_scan", "c2_affine_scan", "c2_scalar", "c2_diag"):
+    if attrs.get("affine_scan") or "scan_gain_mode" in attrs or oka in ("affine_scan", "c2_affine_scan", "c2_scalar", "c2_diag"):
         xs, gm = _vsh(in0, values), str(attrs.get("scan_gain_mode", attrs.get("gain_mode", ""))).strip().lower()
         return ("affine_scan", lift_affine_scan_to_tile_ir(max(1, int(attrs.get("batch", attrs.get("B", xs[0] if len(xs) >= 3 else 1)))), max(1, int(attrs.get("seq_len", attrs.get("L", _nu(node, 0) or (xs[-2] if len(xs) >= 2 else 1))))), max(1, int(attrs.get("d_state", attrs.get("D", _nu(node, 1) or (xs[-1] if xs else 64))))), is_block_scalar_gain=bool(attrs.get("is_block_scalar_gain", oka != "c2_diag" and gm not in ("diag", "diagonal", "vector", "per_channel"))), direction=str(attrs.get("scan_direction", attrs.get("direction", "forward"))), atom=_vatom(in0, values, dt)))
+    if kind == _a.MG_OP_RECURRENT_CARRY_STEP or oka == "recurrent_carry":
+        xs = _vsh(in0, values)
+        bsz = max(1, int(attrs.get("batch", attrs.get("B", xs[0] if len(xs) >= 3 else 1))))
+        msz = max(1, int(attrs.get("m", attrs.get("M", _nu(node, 0) or (xs[-2] if len(xs) >= 2 else 1)))))
+        dsz = max(1, int(attrs.get("d", attrs.get("D", attrs.get("d_state", _nu(node, 1) or (xs[-1] if xs else 64))))))
+        dec_aware = bool(attrs.get("decay_aware", len(inps) >= 5 and inps[4] is not None))
+        omd = bool(attrs.get("one_minus_decay", bool(_nu(node, 2) & 4)))
+        blk = max(1, int(attrs.get("block_size", 64)))
+        return ("recurrent_carry", lift_recurrent_carry_to_tile_ir(bsz, msz, dsz, decay_aware=dec_aware, one_minus_decay=omd, atom=_vatom(in0, values, dt), block_size=blk))
     if kind in (_a.MG_OP_ACT_WIRE_CODEC, _a.MG_OP_WIRE_TO_WCODEC_ACT, _a.MG_OP_QUANT_MATERIALIZE) or oka == "repr_convert":
         xs = _vsh(in0, values)
         return ("repr_convert", lift_repr_convert_to_tile_ir(int(attrs.get("rows", _nu(node, 0) or (math.prod(xs[:-1]) if len(xs) >= 2 else 1))), int(attrs.get("cols", _nu(node, 1) or (xs[-1] if xs else 1))), src_basis=str(attrs.get("src_basis", "identity")), dst_basis=str(attrs.get("dst_basis", "identity")), src_codomain=str(attrs.get("src_codomain", "bf16")), dst_codomain=str(attrs.get("dst_codomain", "bf16")), src_gauge=str(attrs.get("src_gauge", "unit")), dst_gauge=str(attrs.get("dst_gauge", "unit"))))
