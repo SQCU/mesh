@@ -214,7 +214,9 @@ def _emit_air_pub_epilogue_ir(row_tg_var: str, pfx: str = "pub", *, sync_contrac
     """Strip-aware AIR64 one-sided /mesh0 DIRECT_RING publish epilogue driven purely by solver sync_contract."""
     ao = int(getattr(sync_contract, "pub_atomic_order", 0))
     asc = int(getattr(sync_contract, "pub_atomic_scope", 2))
-    pre_fence = f"  call void @air.atomic.fence(i32 1, i32 5, i32 {asc}) #9\n" if bool(getattr(sync_contract, "pub_fence_all_warps", False)) else ""
+    all_w = bool(getattr(sync_contract, "pub_fence_all_warps", False))
+    pre_fence = f"  call void @air.atomic.fence(i32 1, i32 5, i32 {asc}) #9\n" if all_w else ""
+    acq_fence = f"  call void @air.atomic.fence(i32 1, i32 5, i32 {asc}) #9\n" if all_w else ""
     return (
         f"{pre_fence}  call void @air.wg.barrier(i32 1, i32 1) #15\n"
         f"  %{pfx}_is0 = icmp eq i32 %tid, 0\n  br i1 %{pfx}_is0, label %{pfx}_t0, label %{pfx}_done\n{pfx}_t0:\n"
@@ -234,7 +236,7 @@ def _emit_air_pub_epilogue_ir(row_tg_var: str, pfx: str = "pub", *, sync_contrac
         f"  %{pfx}_old = call i32 @air.atomic.global.add.u.i32(i32 addrspace(1)* nocapture %{pfx}_dp, i32 1, i32 {ao}, i32 {asc}, i1 true) #9\n"
         f"  %{pfx}_em1 = sub i32 %{pfx}_exp, 1\n  %{pfx}_last = icmp eq i32 %{pfx}_old, %{pfx}_em1\n"
         f"  br i1 %{pfx}_last, label %{pfx}_fire, label %{pfx}_done\n{pfx}_fire:\n"
-        f"  call void @air.atomic.global.store.i32(i32 addrspace(1)* nocapture %{pfx}_dp, i32 0, i32 {ao}, i32 {asc}, i1 true) #9\n"
+        f"{acq_fence}  call void @air.atomic.global.store.i32(i32 addrspace(1)* nocapture %{pfx}_dp, i32 0, i32 {ao}, i32 {asc}, i1 true) #9\n"
         f"  %{pfx}_s2 = shl nuw i64 %{pfx}_s64, 1\n  %{pfx}_woi = add nuw i64 %{pfx}_s2, 4\n"
         f"  %{pfx}_wop = getelementptr inbounds i32, i32 addrspace(1)* %pub_cfg, i64 %{pfx}_woi\n"
         f"  %{pfx}_wo = load i32, i32 addrspace(1)* %{pfx}_wop, align 4\n  %{pfx}_cti = add nuw i64 %{pfx}_s2, 5\n"
