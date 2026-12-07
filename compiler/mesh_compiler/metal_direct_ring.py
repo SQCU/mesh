@@ -337,10 +337,13 @@ class Mesh0AotSession:
                     for s_n, d_n in ((nu, nv), (nv, nu)):
                         links.append(InterconnectLink(f"aot_c{ci:02d}_n{s_n}_to_n{d_n}_{lid}", tr, bw, lat, True, 8, s_n, d_n, 0, 0, bw, bw, TransferMechanism.TB5_MESH0_RDMA_WRITE, SyncDomain.MTL_SHARED_EVENT))
                     lid += 1
-        arches: dict[int, Any] = {
-            int(nd["id"]): resolve_node_arch_from_model(str(nd["model"]))
-            for nd in (smap.get("nodes") or ()) if isinstance(nd, dict) and "id" in nd and str(nd.get("model") or "")
-        }
+        arches: dict[int, Any] = {}
+        for src_list in ((stat.get("nodes") if isinstance(stat, dict) else ()), (smap.get("nodes") or ())):
+            for nd in (src_list or ()):
+                if isinstance(nd, dict) and str(nd.get("model") or ""):
+                    nid = nd.get("node") if "node" in nd else nd.get("id")
+                    if nid is not None:
+                        arches[int(nid)] = resolve_node_arch_from_model(str(nd["model"]))
         if node_arch is not None:
             for nid in self.rank_nodes:
                 arches.setdefault(int(nid), node_arch)
