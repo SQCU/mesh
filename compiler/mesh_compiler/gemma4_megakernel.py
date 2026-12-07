@@ -2566,7 +2566,7 @@ def choose_persistent_grid(node_arch: NodeArch, *, batch_size: int = 1) -> int:
         if cus >= 36:
             return 120
         if cus >= 20:
-            return 80
+            return 48
         return 48
     if cus >= 72:
         return 320  # M5 Ultra (80 CUs * 4 TGs/core = 320 TGs)
