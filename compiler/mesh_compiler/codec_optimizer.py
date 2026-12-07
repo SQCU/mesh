@@ -612,8 +612,14 @@ def _pack_streams_recursive(wf: torch.Tensor, expr: CodecExpr, pfx: str, out: di
         cp, bw, qmax = max(1, int(expr.col_pack)), int(expr.base_w), max(1, int(expr.q_w_max))
         if (n % cp) != 0:
             raise ValueError(f"MixedRadixPack col_pack={cp} must divide N={n}")
-        sc = (wf.abs().amax(dim=-1) / float(qmax)).clamp_min(1e-7)
-        q = torch.round(wf / sc.unsqueeze(-1)).clamp(-qmax, qmax).to(torch.int32)
+        if qmax == 1:
+            thr = wf.abs().mean(dim=-1).clamp_min(1e-7)
+            q = torch.round(wf / thr.unsqueeze(-1)).clamp(-1, 1).to(torch.int32)
+            qf = q.float()
+            sc = ((wf * qf).sum(dim=-1) / qf.abs().sum(dim=-1).clamp_min(1.0)).clamp_min(1e-7)
+        else:
+            sc = (wf.abs().amax(dim=-1) / float(qmax)).clamp_min(1e-7)
+            q = torch.round(wf / sc.unsqueeze(-1)).clamp(-qmax, qmax).to(torch.int32)
         pk = torch.zeros((n // cp, k), dtype=torch.int32, device=wf.device)
         for v in range(cp):
             pk = pk + q[v::cp, :] * (bw ** v)

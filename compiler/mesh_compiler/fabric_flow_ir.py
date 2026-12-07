@@ -666,6 +666,11 @@ def solve_collective_execution_plan(
                 if (cnt := (ppf - ap) if pi + 1 == len(paths) else max(0, min(ppf - ap, int(round(ppf * (bw / tbw)))))) > 0:
                     oe.append({"dst_rank": int(pr), "relay_node": int(pth[0].dst_node) if len(pth) > 1 else 0, "page_start": ap, "page_count": cnt}); ap += cnt
         return tuple(oe) if rel else ()
+    bpp_wc = resolve_wire_page_spec(wc_norm, page_bytes=pbytes)[0] if is_comp_wc else 0
+    def _strip_aligned_comp_pages(sr_v: int, s_v: int) -> int:
+        tot_b_v = max(1, (max(1, int(sr_v)) * max(1, int(cols))) // 64)
+        bps_v = max(1, tot_b_v // max(1, int(s_v)))
+        return max(1, int(s_v)) * max(1, (bps_v + bpp_wc - 1) // bpp_wc)
     def _solve_st(pms: Sequence[int], sr: int, sg: int, sc: float, allow_s: bool, asl: int, eppf: Optional[int] = None, efb: Optional[float] = None, forced_s: Optional[int] = None) -> tuple[int, int, int, float, int]:
         fb = max(1.0, float(efb)) if efb is not None else max(1.0, float(sr) * float(cols) * float(wire_ratio))
         ppf = max(1, int(eppf)) if eppf is not None else max(1, int(math.ceil(fb / float(pbytes))))
@@ -700,15 +705,21 @@ def solve_collective_execution_plan(
                 ea, eb_ = [p_eps[r] for r in ca], [p_eps[r] for r in cb]
                 cw = max(cw, (lab * fb) / (max(1e-6, _cflow(ea, eb_)) * 1e3), (lba * fb) / (max(1e-6, _cflow(eb_, ea)) * 1e3))
         def _eval_s(s: int) -> tuple[float, int]:
-            mp_s, _ = solve_multipath_flow(caps, max(1, ppf // s), min_h, min_mh, min_mp, max_emp)
-            wus = max(fb / (max(1e-6, min_mp if mp_s else min_mh) * 1e3), cw if mp_s else cw * (min_mp / max(1e-6, min_mh)))
+            ep_s = _strip_aligned_comp_pages(sr, s) if (is_comp_wc and s > 1 and sr % s == 0 and (cols % 64) == 0) else ppf
+            fb_s = float(ep_s * pbytes) if (is_comp_wc and s > 1 and sr % s == 0 and (cols % 64) == 0) else fb
+            mp_s, _ = solve_multipath_flow(caps, max(1, ep_s // s), min_h, min_mh, min_mp, max_emp)
+            cw_s = cw * (fb_s / max(1.0, fb))
+            wus = max(fb_s / (max(1e-6, min_mp if mp_s else min_mh) * 1e3), cw_s if mp_s else cw_s * (min_mp / max(1e-6, min_mh)))
             doms, die_fence_us = max(1, int(my_df.coherence_domains)), float(my_df.cross_die_fence_us)
             die_pen = (s * die_fence_us + (die_fence_us if (s > 1 and (s % doms) != 0) else 0.0)) if doms > 1 else 0.0
             return (max(sc + wus / s, sc / s + wus) if (sc > 0.0 and s > 1) else (sc + wus)) + (max_h + (max_emp if mp_s else 0)) * float(caps.hop_alpha_us) + s * float(caps.doorbell_alpha_us) + 0.05 * (s - 1) + die_pen, int(mp_s)
         bu, bmp = _eval_s(1); bm, bs, bsl = TRANSPORT_DIRECT_RING, 1, gslots if asl >= gslots else 0
-        if bye or is_packed_wire or asl < gslots: return (bm, bs, bmp, round(bu, 4), bsl)
-        strip_align = min(4, bstride)
-        cand_s = [1] + ([s for s in range(2, min(mstrips, int(sg), ppf) + 1) if sg % s == 0 and ppf % s == 0 and (ppf // s) >= 8 and (ppf // s) % strip_align == 0 and gslots * s <= asl] if allow_s and sg >= 2 else [])
+        if bye or asl < gslots or (is_packed_wire and not is_comp_wc): return (bm, bs, bmp, round(bu, 4), bsl)
+        if is_comp_wc:
+            cand_s = [1] + ([s for s in range(2, min(mstrips, int(sg), int(sr)) + 1) if sg % s == 0 and sr % s == 0 and (cols % 64) == 0 and (_strip_aligned_comp_pages(sr, s) // s) >= 4 and gslots * s <= asl] if allow_s and sg >= 2 else [])
+        else:
+            strip_align = min(4, bstride)
+            cand_s = [1] + ([s for s in range(2, min(mstrips, int(sg), ppf) + 1) if sg % s == 0 and ppf % s == 0 and (ppf // s) >= 8 and (ppf // s) % strip_align == 0 and gslots * s <= asl] if allow_s and sg >= 2 else [])
         if forced_s is not None:
             fs = int(forced_s); cand_s = [fs] if fs in cand_s else [max((s for s in cand_s if s <= fs), default=1)]; bu = float("inf")
         for s in cand_s:
@@ -718,7 +729,7 @@ def solve_collective_execution_plan(
         tm, sc, mp, est, sl = res; pm, roff, tx = int(all_pms[my_r]), int(all_rx[my_r]), int(all_tx[my_r])
         prs = tuple(r for r in range(ws) if r != my_r and (pm == 0 or ((pm >> r) & 1) != 0))
         sh_b = int(shard_b_ov) if shard_b_ov is not None else max(1, int(round(rcnt * cols * float(wire_ratio))))
-        ppf = max(1, int(eppf)) if eppf is not None else max(1, (sh_b + pbytes - 1) // pbytes)
+        ppf = _strip_aligned_comp_pages(rcnt, sc) if (is_comp_wc and sc > 1 and rcnt % sc == 0 and (cols % 64) == 0) else (max(1, int(eppf)) if eppf is not None else max(1, (sh_b + pbytes - 1) // pbytes))
         fpairs = tuple(flow_pairs_ov) if flow_pairs_ov is not None else tuple((u, v, 0) for u in range(ws) for v in range(ws) if u != v and (int(all_pms[u]) == 0 or ((int(all_pms[u]) >> v) & 1) != 0))
         fslices = _build_stage_flow_slices(fabric, p_eps, fpairs, shard_pages=ppf, strip_count=sc, multipath=mp, stage_idx=idx, use_dev=use_dev)
         return CollectiveStagePlan(idx, role, pm, roff, rcnt, skip, sc, tm, mp, _route(my_r, prs, ppf, mp), est, tx, src_s, own_s, dfin, sl, st_ck, sh_b, ppf, int(tx_pages_ov) if tx_pages_ov is not None else ppf, tuple(int(x) for x in all_pms), tuple(int(x) for x in all_rx), tuple(int(x) for x in all_tx), fslices, int(root_rank) % ws, int(src_rank) % ws, int(dst_rank) % ws, wc_norm, stage_sync)

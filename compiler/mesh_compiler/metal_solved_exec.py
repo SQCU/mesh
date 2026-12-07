@@ -649,10 +649,12 @@ class _DispatchContext:
         p_s = "s1" if "s1_data" in w_smap else "s0"
         w_lookup: dict[str, tuple[str, ...]] = {
             "W_hi": ("s0_data",), "W_data": (f"{p_s}_data", "data") if p_s == "s1" else ("data", "s0_data"),
+            "W_pk": (f"{p_s}_data", "data") if p_s == "s1" else ("data", "s0_data"),
             "W_scale": (f"{p_s}_scale", "scale") if p_s == "s1" else ("scale", "s0_scale"),
             "W_gscale": (f"{p_s}_gscale", "gscale") if p_s == "s1" else ("gscale", "s0_gscale"),
             "W_lut": (f"{p_s}_lut", "lut") if p_s == "s1" else ("lut", "s0_lut"),
             "sW": (f"{p_s}_rscale", "rscale") if p_s == "s1" else ("rscale", "s0_rscale"),
+            "SW": (f"{p_s}_rscale", "rscale") if p_s == "s1" else ("rscale", "s0_rscale"),
         }
         for ak, aty, anm in arg_schema:
             if ak not in ("buf_r", "buf_w", "buf_rw", "const_f32"):
@@ -666,11 +668,11 @@ class _DispatchContext:
                 if not isinstance(hi_e := (op_ad.get("act_hi_edge") or (op.in_edges[0] if op.in_edges else None)), str):
                     raise ValueError(f"Op {op.op_id!r} arg 'A_hi' missing BF16 activation edge")
                 b = self.edge_binding(hi_e)
-            elif ak == "buf_r" and anm == "A_lo":
+            elif ak == "buf_r" and anm in ("A_lo", "X") and in_c == 0:
                 if not op.in_edges:
-                    raise ValueError(f"Op {op.op_id!r} arg 'A_lo' missing activation edge")
+                    raise ValueError(f"Op {op.op_id!r} arg {anm!r} missing activation edge")
                 b, in_c = self.edge_binding(op.in_edges[0]), max(in_c, 1)
-            elif ak == "buf_r" and anm in ("sA", "SX_IN"):
+            elif ak == "buf_r" and anm in ("sA", "SX", "SX_IN"):
                 if not isinstance(sa_e := op_ad.get("act_scale_edge"), str):
                     raise ValueError(f"Op {op.op_id!r} arg {anm!r} missing per-row activation scale edge (in_edges={op.in_edges!r})")
                 b = self.edge_binding(sa_e)
@@ -730,7 +732,9 @@ def _build_nax_attn(op: SolvedTileOp, art: LoweredDispatchArtifact, prog: TileMo
 def _build_tile_air(op: SolvedTileOp, art: LoweredDispatchArtifact, prog: TileMonoidProgram, pipes: dict[str, MetalPipeline], ctx: _DispatchContext) -> list[_MetalKernelDispatch]:
     b, m, n = max(1, int(prog.batch)), max(1, int(prog.m)), max(1, int(prog.n))
     if art.isa is LoweringISA.APPLE_AIR_NAX_CODEC and not art.air_reports and (dyn := dict(art.metadata).get("dyn_args")):
-        return [_MetalKernelDispatch(op.op_id, art.isa, pipes[art.kernel_names[0]], (ceil_div(m, int(art.plan.bm)), ceil_div(n, int(art.plan.bn)), b), _contract_tg(art, 0), ctx.bind_from_arg_schema(op, dyn, named_overrides=_with_pub_ov(dyn, op, ctx)), arg_schema=tuple(dyn))]
+        amd = dict(art.metadata)
+        eff_bm, eff_bn = int(amd.get("logical_bm", int(art.plan.bm))), int(amd.get("logical_bn", int(art.plan.bn)))
+        return [_MetalKernelDispatch(op.op_id, art.isa, pipes[art.kernel_names[0]], (ceil_div(m, eff_bm), ceil_div(n, eff_bn), b), _contract_tg(art, 0), ctx.bind_from_arg_schema(op, dyn, named_overrides=_with_pub_ov(dyn, op, ctx)), arg_schema=tuple(dyn))]
     if art.isa is LoweringISA.APPLE_AIR_C2_CHUNKED:
         splits = int(art.plan.split_factor)
         ca, cb = ctx.scratch_binding(op, "c2_chunk_a", b * splits * n * 4), ctx.scratch_binding(op, "c2_chunk_b", b * splits * n * 4)
@@ -767,7 +771,7 @@ def _build_tile_air(op: SolvedTileOp, art: LoweredDispatchArtifact, prog: TileMo
         grid = (ceil_div(max(1, n // 2), wg), b * m, 1)
     elif prog.kind == "repr_convert":
         is_v4 = bool(op.plan.use_vec_4sg) if op.plan is not None else bool(rep.launch_contract and rep.launch_contract.required_block_dim and int(rep.launch_contract.required_block_dim[0]) == 128)
-        grid = (b * m, 1, 1) if str(p_meta.get("scale_mode", "")).strip().lower() == "per_row" else (ceil_div(ceil_div(n, 64), 4) if is_v4 else ceil_div(n, 64), b * m, 1)
+        grid = (ceil_div(b * m, rp_rows), 1, 1) if (rp_rows > 1 or str(p_meta.get("scale_mode", "")).strip().lower() == "per_row") else (ceil_div(ceil_div(n, 64), 4) if is_v4 else ceil_div(n, 64), b * m, 1)
     elif prog.kind == "pointwise" and any(ak == "gid_u1" for ak, _, _ in rep.arg_schema):
         grid = (ceil_div(b * m * n, wg), 1, 1)
     elif prog.kind == "pointwise" and any(ak == "group_u2" for ak, _, _ in rep.arg_schema):

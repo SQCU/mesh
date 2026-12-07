@@ -1119,7 +1119,8 @@ def _evaluate_candidate_plan(
                     vec_pub = True; sram_b += extra_vp
             c_regs, d_regs = math.ceil((bm * bn) / threads), math.ceil((bm * bn * 0.5) / threads)
             mr_mult = (1 + mr_r.row_pack * mr_r.col_pack) if (mr_r is not None and 0 < int(codec_profile.acc_guard_k) < max(1, prog.k - int(codec_profile.k_hi))) else 1
-            est_regs = min(cu.max_regs_per_thread + 64, max(c_regs * mr_mult + (36 if (lowering_isa is LoweringISA.APPLE_AIR_NAX_FULLK or is_direct_i8_nax) else 44), c_regs + d_regs + 28))
+            mr_epi_extra = (4 * mr_r.row_pack * mr_r.col_pack) if mr_r is not None else 0
+            est_regs = min(cu.max_regs_per_thread + 64, max(c_regs * mr_mult + mr_epi_extra + (36 if (lowering_isa is LoweringISA.APPLE_AIR_NAX_FULLK or is_direct_i8_nax) else 44), c_regs + d_regs + 28))
         else: est_regs = min(cu.max_regs_per_thread + 64, math.ceil((bm * bn) / threads) + math.ceil(((bm + bn) * min(bk, 32) * max(ab, max(0.5, bb)) / 4.0) / threads) + 36)
         swz_row = max(32, int(math.ceil(bk * max(ab, max(0.5, bb)))))
     if sram_b > cu.usable_sram_bytes or est_regs > cu.max_regs_per_thread: return None
@@ -1321,7 +1322,8 @@ def pass_select_pareto_tile_plans(prog: TileMonoidProgram, node: NodeArch, *, ma
                     k_hi_g, mr_p = int(cp.k_hi), cp.mixed_radix_spec
                     is_direct_i8 = cp.is_direct_hw_i8 or cp.is_direct_hw_i4
                     if mr_p is not None:
-                        mr_sh = ((32, 32, 64, 1), (32, 32, 64, 2), (32, 32, 64, 4), (32, 64, 64, 2), (32, 64, 64, 4), (64, 32, 64, 2), (64, 32, 64, 4), (64, 64, 64, 4), *big_sh)
+                        mr_base = ((32, 32, 64, 1), (32, 32, 64, 2), (32, 32, 64, 4), (32, 64, 64, 2), (32, 64, 64, 4), (64, 32, 64, 2), (64, 32, 64, 4), (64, 64, 64, 4))
+                        mr_sh = mr_base if (mr_p.row_pack * mr_p.col_pack >= 3) else (*mr_base, *big_sh)
                         for bm, bn, bk, nsg in mr_sh:
                             if (prog.n % (mr_p.col_pack * bn)) == 0:
                                 add(bm, bn, bk, 2, nsg, False, 1, "mma", LoweringISA.APPLE_AIR_NAX_CODEC)

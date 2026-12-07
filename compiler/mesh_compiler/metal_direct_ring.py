@@ -596,8 +596,10 @@ class Mesh0AotSession:
             if cr.sharded_tx:
                 words.extend((cr.pages_per_frame, cr.shard_bytes))
             cr.pub_cfg_bufs[g_slot].copy_from_bytes(struct.pack(f"<{len(words)}I", *words))
+            pps_aw = max(1, cr.pages_per_frame // max(1, cr.strip_count))
+            bps_aw = max(1, ((cr.total_elems + 63) // 64) // max(1, cr.strip_count))
             cr.await_cfg_bufs[g_slot].copy_from_bytes(
-                struct.pack("<8I", epoch64 & 0xFFFFFFFF, (epoch64 >> 32) & 0xFFFFFFFF, cr.total_elems, cr.n_peers, cr.slots_per_peer, cr.pages_per_frame, cr.shard_bytes, self.rank)
+                struct.pack("<10I", epoch64 & 0xFFFFFFFF, (epoch64 >> 32) & 0xFFFFFFFF, cr.total_elems, cr.n_peers, cr.slots_per_peer, cr.pages_per_frame, cr.shard_bytes, self.rank, pps_aw, bps_aw)
             )
         return g_slot
 
@@ -782,15 +784,37 @@ def _emit_pub_had_flush_ir(
     pg_ir, p8 = _emit_page_i8_ptr(tx64_var, f"{p}_pgoff", f"{pfx}_pg")
     pk_ir = _emit_codec_page_op_ir(wc, "encode", p8, f"{p}_b", f"{pfx}_pk", in_pair=(za, zb), lane_var=f"{p}_lane", coherent=True)
     ep_ir = _emit_air_pub_epilogue_ir(row_tg_var, pfx=f"{pfx}_pub", sync_contract=sync_contract) if emit_pub_epilogue else ""
+    strip_setup_ir = (
+        f"  {p}_c0p = getelementptr inbounds i32, i32 addrspace(1)* %pub_cfg, i64 0\n"
+        f"  {p}_ns = load i32, i32 addrspace(1)* {p}_c0p, align 4\n"
+        f"  {p}_c2p = getelementptr inbounds i32, i32 addrspace(1)* %pub_cfg, i64 2\n"
+        f"  {p}_rpsr = load i32, i32 addrspace(1)* {p}_c2p, align 4\n"
+        f"  {p}_ms = icmp ugt i32 {p}_ns, 1\n"
+        f"  {p}_rps = select i1 {p}_ms, i32 {p}_rpsr, i32 1\n"
+        f"  {p}_sid = udiv i32 {row_tg_var}, {p}_rps\n"
+        f"  {p}_gxin = urem i32 {row_tg_var}, {p}_rps\n"
+        f"  {p}_srows = mul nuw i32 {p}_rps, {BM}\n"
+        f"  {p}_sblks = mul nuw i32 {p}_srows, {n_row_blks}\n"
+        f"  {p}_sblkp = add nuw i32 {p}_sblks, {bpp - 1}\n"
+        f"  {p}_pps = udiv i32 {p}_sblkp, {bpp}\n"
+        f"  {p}_sid64 = zext i32 {p}_sid to i64\n"
+        f"  {p}_pps64 = zext i32 {p}_pps to i64\n"
+        f"  {p}_pgbm = mul nuw i64 {p}_sid64, {p}_pps64\n"
+        f"  {p}_pgb = select i1 {p}_ms, i64 {p}_pgbm, i64 0\n"
+        f"  {p}_rbm = mul nuw i32 {p}_gxin, {BM}\n"
+        f"  {p}_rbe = select i1 {p}_ms, i32 {p}_rbm, i32 {row_base}\n"
+        if emit_pub_epilogue else
+        f"  {p}_pgb = add nuw i64 0, 0\n  {p}_rbe = add nuw i32 {row_base}, 0\n"
+    )
     return (
         f"  call void @air.wg.barrier(i32 2, i32 1) #15\n  br label %{pfx}_pre\n{pfx}_pre:\n"
         f"  {p}_sg = lshr i32 %tid, 5\n  {p}_lane = and i32 %tid, 31\n  {p}_lane2 = shl nuw i32 {p}_lane, 1\n  {p}_j0_64 = zext i32 {p}_lane2 to i64\n  {p}_j1_64 = or i64 {p}_j0_64, 1\n"
-        f"{rs_ir}{tx_cast}  br label %{pfx}_hdr\n{pfx}_hdr:\n  {p}_bi = phi i32 [ {p}_sg, %{pfx}_pre ], [ {p}_bn, %{pfx}_latch ]\n"
+        f"{rs_ir}{tx_cast}{strip_setup_ir}  br label %{pfx}_hdr\n{pfx}_hdr:\n  {p}_bi = phi i32 [ {p}_sg, %{pfx}_pre ], [ {p}_bn, %{pfx}_latch ]\n"
         f"  {p}_bok = icmp ult i32 {p}_bi, {BM * n_col_blks}\n  br i1 {p}_bok, label %{pfx}_body, label %{pfx}_done\n{pfx}_body:\n{lr_calc}{pguard}"
         f"  {p}_c0 = add nuw i32 {p}_lc, {p}_lane2\n  {p}_rm = mul nuw i32 {p}_lr, {BN}\n  {p}_si0 = add nuw i32 {p}_rm, {p}_c0\n  {p}_si0_64 = zext i32 {p}_si0 to i64\n{ld_ir}"
         f"  {p}_b0 = extractelement <2 x bfloat> {p}_v2, i64 0\n  {p}_b1 = extractelement <2 x bfloat> {p}_v2, i64 1\n  {p}_f0 = fpext bfloat {p}_b0 to float\n  {p}_f1 = fpext bfloat {p}_b1 to float\n{cguard}{sign_apply_ir}"
-        f"  {p}_gr = add nuw i32 {row_base}, {p}_lr\n  {p}_gc = add nuw i32 {col_base}, {p}_lc\n  {p}_gr64 = zext i32 {p}_gr to i64\n  {p}_gcb = lshr i32 {p}_gc, 6\n  {p}_gcb64 = zext i32 {p}_gcb to i64\n"
-        f"  {p}_grm = mul nuw i64 {p}_gr64, {n_row_blks}\n  {p}_gblk = add nuw i64 {p}_grm, {p}_gcb64\n  {p}_pg = udiv i64 {p}_gblk, {bpp}\n  {p}_rem = urem i64 {p}_gblk, {bpp}\n  {p}_b = trunc i64 {p}_rem to i32\n"
+        f"  {p}_gr = add nuw i32 {p}_rbe, {p}_lr\n  {p}_gc = add nuw i32 {col_base}, {p}_lc\n  {p}_gr64 = zext i32 {p}_gr to i64\n  {p}_gcb = lshr i32 {p}_gc, 6\n  {p}_gcb64 = zext i32 {p}_gcb to i64\n"
+        f"  {p}_grm = mul nuw i64 {p}_gr64, {n_row_blks}\n  {p}_gblk = add nuw i64 {p}_grm, {p}_gcb64\n  {p}_pgi = udiv i64 {p}_gblk, {bpp}\n  {p}_pg = add nuw i64 {p}_pgb, {p}_pgi\n  {p}_rem = urem i64 {p}_gblk, {bpp}\n  {p}_b = trunc i64 {p}_rem to i32\n"
         f"  {p}_pgoff = shl nuw i64 {p}_pg, 9\n{pg_ir}{pk_ir}  br label %{pfx}_latch\n{pfx}_latch:\n  {p}_bn = add nuw i32 {p}_bi, {nsg}\n  br label %{pfx}_hdr\n{pfx}_done:\n{ep_ir}"
     )
 
@@ -1015,11 +1039,11 @@ def compile_mesh0_aot_collective_metallib(
                 )
                 rx_ptr_setup = ""
             out_ptr_setup, out_write_ir = ((_emit_page_i8_ptr("%OUT", "%pg_qoff", "out")[0], _emit_codec_page_op_ir(wc, "encode", "%out_p8", "%b", "cpk", in_pair=("%sum0", "%sum1"), coherent=True)) if chain_pub else ("", _comp_exit("%sum0", "%sum1")))
-            cfg_ir, spin_ir = _emit_cfg_epoch_ir(((2, "tot_el"), (3, "n_peers"), (4, "spp"), (5, "sh_pg"))), _emit_trailer_spin_ir(mode="all_peers", bounded=False, barrier_order="fence_then_wg")
+            cfg_ir, spin_ir = _emit_cfg_epoch_ir(((2, "tot_el"), (3, "n_peers"), (4, "spp"), (5, "sh_pg"), (8, "pps"), (9, "bps"))), _emit_trailer_spin_ir(mode="all_peers", bounded=False, barrier_order="fence_then_wg")
             ptr_setup = f"  %pg_qoff = shl nuw i64 %pg64, 9\n  %pg_boff = shl nuw i64 %pg64, 12\n{loc_ir}{rx_ptr_setup}{out_ptr_setup}"
             blk_body = f"{loc_init_ir}  br label %loc_dn\nloc_dn:\n{peer_fold_ir}{out_write_ir}"
         else:
-            cfg_ir, spin_ir = _emit_cfg_epoch_ir(((2, "tot_el"),)), _emit_trailer_spin_ir(mode="single_rx", bounded=False, barrier_order="fence_then_wg")
+            cfg_ir, spin_ir = _emit_cfg_epoch_ir(((2, "tot_el"), (8, "pps"), (9, "bps"))), _emit_trailer_spin_ir(mode="single_rx", bounded=False, barrier_order="fence_then_wg")
             if multi_peer:
                 va_ir, rx0_p8 = _emit_peer_va_ptr(None, "%pg_boff", "i8", "srx")
                 ptr_setup = f"  %pg_boff = shl nuw i64 %pg64, 12\n{va_ir}"
@@ -1028,7 +1052,17 @@ def compile_mesh0_aot_collective_metallib(
                 ptr_setup = f"  %pg_qoff = shl nuw i64 %pg64, 9\n{rx_ir}"
             blk_body = _emit_codec_page_op_ir(wc, "decode", rx0_p8, "%b", "ru0", coherent=True) + _comp_exit("%ru0_out_a", "%ru0_out_b")
         rad_hoist_ir = "" if ((not has_fwht) or ((is_fwht64_i8 or is_fwht64_bf16) and not local_cached)) else f"{_emit_rad_sign_hoist(eff_rad_mask)}\n"
-        pre_ir = f"{rad_hoist_ir}{cfg_ir}{spin_ir}  %pg64 = zext i32 %group to i64\n  %blk_pg_base = mul nuw i64 %pg64, {bpp}\n  %tot_el64 = zext i32 %tot_el to i64\n{ptr_setup}"
+        strip_map_ir = (
+            f"  %pps_ok = icmp ugt i32 %pps, 0\n  %pps_s = select i1 %pps_ok, i32 %pps, i32 1\n"
+            f"  %s_id = udiv i32 %group, %pps_s\n  %pg_ins = urem i32 %group, %pps_s\n"
+            f"  %s_id64 = zext i32 %s_id to i64\n  %pg_ins64 = zext i32 %pg_ins to i64\n  %bps64 = zext i32 %bps to i64\n"
+            f"  %s_bbase = mul nuw i64 %s_id64, %bps64\n  %pg_bins = mul nuw i64 %pg_ins64, {bpp}\n"
+            f"  %blk_pg_base = add nuw i64 %s_bbase, %pg_bins\n"
+            f"  %s_blim = add nuw i64 %s_bbase, %bps64\n  %s_elim = shl nuw i64 %s_blim, 6\n"
+            f"  %tot_el_r = zext i32 %tot_el to i64\n  %use_sl = icmp ult i64 %s_elim, %tot_el_r\n"
+            f"  %tot_el64 = select i1 %use_sl, i64 %s_elim, i64 %tot_el_r\n"
+        )
+        pre_ir = f"{rad_hoist_ir}{cfg_ir}{spin_ir}  %pg64 = zext i32 %group to i64\n{strip_map_ir}{ptr_setup}"
         ir_fold, fold_threads = _emit_compressed_blk_kernel(fold_name, ", ".join(f_params), pre_ir, blk_body, bpp, "aw_sync", chain_ir), 256
     else:
         sp_kick, ir_kick = _emit_stage_kick_ir(kick_name, sharded_tx=sharded_tx, sync_contract=sync_contract)
