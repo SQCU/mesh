@@ -3160,6 +3160,7 @@ class DistributedGemma4Megakernel:
         kv_len_global: int = 512,
         mqa_splits: int = 32,
         force_switch_role: bool = False,
+        role_override: str | None = None,
     ) -> None:
         from .fabric_flow_ir import Placement, solve_collective_execution_plan, solve_streaming_switch_placement
         from .metal_direct_ring import Mesh0AotSession, build_transfer_bindings, compile_mesh0_aot_collective_metallib
@@ -3212,7 +3213,12 @@ class DistributedGemma4Megakernel:
         )
         role_by_node = {int(r.node_id): r for r in self.placement.roles}
         my_role = role_by_node[int(self.rank_nodes[self.rank])]
-        self.role = "stream_reduce_switch" if (force_switch_role or my_role.role == "stream_reduce_switch") else "compute"
+        if role_override is not None:
+            self.role = str(role_override)
+        elif force_switch_role or my_role.role == "stream_reduce_switch":
+            self.role = "stream_reduce_switch"
+        else:
+            self.role = "compute"
         self.is_switch = self.role == "stream_reduce_switch"
 
         # Solve AOT /mesh0 AllReduce plan for [B, D] BF16 (1 page for B=1, 3 pages for B=4!)
