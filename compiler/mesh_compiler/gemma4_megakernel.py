@@ -343,26 +343,37 @@ def _codec_params(codec: str) -> tuple[int, int, int]:
     raise ValueError(f"Unsupported codec: {codec!r}")
 
 
-def _emit_grid_barrier(bar_gen: str, G: int, pfx: str) -> tuple[str, str]:
-    """Emit a deadlock-free monotonic coherent device-atomic grid barrier across G resident TGs."""
+def _emit_grid_barrier(
+    bar_gen: str,
+    G: int,
+    pfx: str,
+    *,
+    atomic_order: int = 0,
+    atomic_scope: int = 2,
+    fence_all_warps: bool = False,
+) -> tuple[str, str]:
+    """Emit a deadlock-free monotonic coherent grid barrier driven by DieFabricCaps (single-die L2 or dual-die UltraFusion SLC)."""
     ng = f"%{pfx}_bg"
+    pre_f = f"  call void @air.atomic.fence(i32 1, i32 5, i32 {atomic_scope}) #9\n" if fence_all_warps else ""
     ir = (
         f"  {ng} = add nuw i32 {bar_gen}, 1\n"
+        f"{pre_f}"
         f"  call void @air.wg.barrier(i32 1, i32 1) #15\n"
         f"  br i1 %is_t0, label %{pfx}_t0, label %{pfx}_join\n"
         f"{pfx}_t0:\n"
-        f"  call void @air.atomic.fence(i32 1, i32 5, i32 2) #9\n"
+        f"  call void @air.atomic.fence(i32 1, i32 5, i32 {atomic_scope}) #9\n"
         f"  %{pfx}_tgt = mul nuw i32 {ng}, {G}\n"
-        f"  %{pfx}_arr = call i32 @air.atomic.global.add.u.i32(i32 addrspace(1)* nocapture %p_sync, i32 1, i32 0, i32 2, i1 true) #9\n"
+        f"  %{pfx}_arr = call i32 @air.atomic.global.add.u.i32(i32 addrspace(1)* nocapture %p_sync, i32 1, i32 {atomic_order}, i32 {atomic_scope}, i1 true) #9\n"
         f"  %{pfx}_a1 = add nuw i32 %{pfx}_arr, 1\n"
         f"  %{pfx}_d0 = icmp uge i32 %{pfx}_a1, %{pfx}_tgt\n"
         f"  br i1 %{pfx}_d0, label %{pfx}_join, label %{pfx}_spin\n"
         f"{pfx}_spin:\n"
-        f"  %{pfx}_cur = call i32 @air.atomic.global.add.u.i32(i32 addrspace(1)* nocapture %p_sync, i32 0, i32 0, i32 2, i1 true) #9\n"
+        f"  %{pfx}_cur = call i32 @air.atomic.global.add.u.i32(i32 addrspace(1)* nocapture %p_sync, i32 0, i32 {atomic_order}, i32 {atomic_scope}, i1 true) #9\n"
         f"  %{pfx}_d1 = icmp uge i32 %{pfx}_cur, %{pfx}_tgt\n"
         f"  br i1 %{pfx}_d1, label %{pfx}_join, label %{pfx}_spin\n"
         f"{pfx}_join:\n"
-        f"  call void @air.atomic.fence(i32 1, i32 5, i32 2) #9\n"
+        f"  call void @air.wg.barrier(i32 1, i32 1) #15\n"
+        f"  call void @air.atomic.fence(i32 1, i32 5, i32 {atomic_scope}) #9\n"
         f"  call void @air.wg.barrier(i32 1, i32 1) #15\n"
     )
     return ir, ng
@@ -531,6 +542,7 @@ def _emit_tg0_postnorm_fwht_broadcast(
     out_stride: int = 2048,
     xrot_stride: int = 1536,
     y_buf: str = "%ACT",
+    bar_kw: Mapping[str, Any] = (),
     pfx: str = "pn",
     eps: float = 1e-6,
 ) -> tuple[str, str]:
@@ -717,7 +729,7 @@ def _emit_tg0_postnorm_fwht_broadcast(
                 f"  store half %{pfx}_h1_{bi}, half addrspace(1)* %{pfx}_gp1_{bi}, align 2\n"
             )
     lines.append(f"  br label %{pfx}_gb\n{pfx}_gb:\n")
-    gb_ir, bg_out = _emit_grid_barrier(bar_gen_in, G, f"{pfx}_bar")
+    gb_ir, bg_out = _emit_grid_barrier(bar_gen_in, G, f"{pfx}_bar", **dict(bar_kw))
     lines.append(gb_ir)
     if load_all_tgs:
         lines.append(_emit_load_acth_to_smx(xrot_off, B * D, f"{pfx}_lx"))
@@ -1583,6 +1595,7 @@ def _emit_mqa_shared_kv_inline(
     B: int = 1,
     q_stride: int = 6144,
     ao_stride: int = 4096,
+    bar_kw: Mapping[str, Any] = (),
     pfx: str = "mqa",
 ) -> tuple[str, str]:
     """Emit inline 8-head shared-KV split-K MQA (B * num_splits TGs in parallel) + barrier + B-TG C1 combine + barrier."""
@@ -1743,7 +1756,7 @@ def _emit_mqa_shared_kv_inline(
         f"  br label %{pfx}_b1\n"
         f"{pfx}_b1:\n"
     )
-    b1_ir, bg1 = _emit_grid_barrier(bar_gen_in, G, f"{pfx}_gb1")
+    b1_ir, bg1 = _emit_grid_barrier(bar_gen_in, G, f"{pfx}_gb1", **dict(bar_kw))
     lines.append(b1_ir)
     # TG 0..B-1 (each 8 simdgroups = 8 Q heads!) run associative C1 split-K combine IN PARALLEL!
     cb_cond = f"  br i1 %is_g0, label %{pfx}_cb, label %{pfx}_b2\n" if B == 1 else f"  %{pfx}_cbok = icmp ult i32 %group, {B}\n  br i1 %{pfx}_cbok, label %{pfx}_cb, label %{pfx}_b2\n"
@@ -1820,7 +1833,7 @@ def _emit_mqa_shared_kv_inline(
             f"  store <4 x bfloat> %{pfx}_aobf_{g}, <4 x bfloat> addrspace(1)* %{pfx}_aovp_{g}, align 8\n"
         )
     lines.append(f"  br label %{pfx}_b2\n{pfx}_b2:\n")
-    b2_ir, bg2 = _emit_grid_barrier(bg1, G, f"{pfx}_gb2")
+    b2_ir, bg2 = _emit_grid_barrier(bg1, G, f"{pfx}_gb2", **dict(bar_kw))
     lines.append(b2_ir)
     return "".join(lines), bg2
 
@@ -2036,6 +2049,7 @@ def emit_gemma4_e2b_persistent_megakernel(
     batch_size: int = 1,
     include_lm_head_code: bool = True,
     softcap: float = 30.0,
+    bar_kw: Mapping[str, Any] = (),
 ) -> AirKernelSpec:
     """Emit ONE single persistent cooperative Metal AIR kernel executing all 35 Gemma-4-E2B layers (+ optional 262k lm_head) for B=1..4 tokens."""
     B = int(batch_size)
@@ -2207,7 +2221,7 @@ def emit_gemma4_e2b_persistent_megakernel(
                 f"  store half %ih1_{bi}, half addrspace(1)* %igp1_{bi}, align 2\n"
             )
         b_init.append("  br label %init_gb\ninit_gb:\n")
-        ib_ir, ib_bg = _emit_grid_barrier("0", G, "init_bar")
+        ib_ir, ib_bg = _emit_grid_barrier("0", G, "init_bar", **dict(bar_kw))
         b_init.append(ib_ir + _emit_load_acth_to_smx(OFF_XROT, B * D, "init_lx") + "  br label %init_b_done\ninit_b_done:\n  br label %lyr_hdr\n")
         init_ir = "".join(b_init)
         init_pred = "%init_b_done"
@@ -2241,18 +2255,18 @@ def emit_gemma4_e2b_persistent_megakernel(
         codec=attn_codec, G=G, K=D, N_var="%qkv_n",
         w_off_var="%o_wqkv", sw_off_var="%o_swqkv", out_act_off=OFF_Q, R=R_sm, B=B, out_stride=STR_Q, pfx="qkv",
     )
-    b1_ir, bg1 = _emit_grid_barrier("%bg_cur", G, "gb_qkv")
+    b1_ir, bg1 = _emit_grid_barrier("%bg_cur", G, "gb_qkv", **dict(bar_kw))
 
     # Stage 2: Shared-KV split-K MQA
     mqa_s_ir, bg_ms = _emit_mqa_shared_kv_inline(
         head_dim=256, kv_len=kv_len_sliding, num_splits=eff_mqa_splits,
         q_act_off=OFF_Q, ao_act_off=OFF_AO, k_buf="%K_SLID", v_buf="%V_SLID",
-        bar_gen_in=bg1, G=G, B=B, q_stride=STR_Q, ao_stride=STR_AO, pfx="mqs",
+        bar_gen_in=bg1, G=G, B=B, q_stride=STR_Q, ao_stride=STR_AO, bar_kw=bar_kw, pfx="mqs",
     )
     mqa_g_ir, bg_mg = _emit_mqa_shared_kv_inline(
         head_dim=512, kv_len=kv_len_global, num_splits=eff_mqa_splits,
         q_act_off=OFF_Q, ao_act_off=OFF_AO, k_buf="%K_GLOB", v_buf="%V_GLOB",
-        bar_gen_in=bg1, G=G, B=B, q_stride=STR_Q, ao_stride=STR_AO, pfx="mqg",
+        bar_gen_in=bg1, G=G, B=B, q_stride=STR_Q, ao_stride=STR_AO, bar_kw=bar_kw, pfx="mqg",
     )
     st2 = (
         _ld_meta(18, "is_g64")
@@ -2274,13 +2288,13 @@ def emit_gemma4_e2b_persistent_megakernel(
             tile_k=o_tile_k, x_is_half_scaled64=False, B=B, x_stride=STR_AO, out_stride=STR_D, pfx="oproj",
         )
     )
-    b4_ir, bg4 = _emit_grid_barrier("%bg_mqa", G, "gb_o")
+    b4_ir, bg4 = _emit_grid_barrier("%bg_mqa", G, "gb_o", **dict(bar_kw))
 
     st3_post_raw, bg4p = _emit_tg0_postnorm_fwht_broadcast(
         D=D, G=G, y_off=OFF_TMP, res_off=OFF_X, nw_off_var="%o_panw",
         store_out_off=OFF_RES, xrot_off=OFF_XROT, lsc_off_var=None,
         apply_rms=True, apply_fwht64=use_fwht64, bar_gen_in=bg4, load_all_tgs=True,
-        B=B, y_stride=STR_D, res_stride=STR_D, out_stride=STR_D, xrot_stride=STR_XROT, pfx="pa",
+        B=B, y_stride=STR_D, res_stride=STR_D, out_stride=STR_D, xrot_stride=STR_XROT, bar_kw=bar_kw, pfx="pa",
     )
     st3_post = _ld_meta(4, "o_panw") + st3_post_raw
 
@@ -2307,9 +2321,9 @@ def emit_gemma4_e2b_persistent_megakernel(
             wg_off_var="%o_wg", swg_off_var="%o_swg", wu_off_var="%o_wg", swu_off_var="%o_swg",
             out_act_off=OFF_HACT, R_pair=R_gu, B=B, out_stride=STR_HACT, pfx="gu",
         )
-        b5_ir, bg5 = _emit_grid_barrier(bg4p, G, "gb_gu")
+        b5_ir, bg5 = _emit_grid_barrier(bg4p, G, "gb_gu", **dict(bar_kw))
         st5 = ld_dn + _mk_wd(ffn_base_codec, "%o_wd", "%o_swd", "wdn")
-        b6_ir, bg6 = _emit_grid_barrier(bg5, G, "gb_dn")
+        b6_ir, bg6 = _emit_grid_barrier(bg5, G, "gb_dn", **dict(bar_kw))
         ffn_ir = st4 + b5_ir + st5 + b6_ir
         bg_after_ffn = bg6
     else:
@@ -2318,18 +2332,18 @@ def emit_gemma4_e2b_persistent_megakernel(
             wg_off_var="%o_wg", swg_off_var="%o_swg", wu_off_var="%o_wg", swu_off_var="%o_swg",
             out_act_off=OFF_HACT, R_pair=R_gu, B=B, out_stride=STR_HACT, pfx="gub",
         )
-        b5b, bg5b = _emit_grid_barrier(bg4p, G, "gb_gub")
+        b5b, bg5b = _emit_grid_barrier(bg4p, G, "gb_gub", **dict(bar_kw))
         dn_b = _mk_wd(ffn_base_codec, "%o_wd", "%o_swd", "dnb")
-        b6b, bg6b = _emit_grid_barrier(bg5b, G, "gb_dnb")
+        b6b, bg6b = _emit_grid_barrier(bg5b, G, "gb_dnb", **dict(bar_kw))
 
         gu_w = _emit_geglu_gate_up_stage(
             codec=ffn_wide_codec, G=G, D=D, FF_var="%ff_l",
             wg_off_var="%o_wg", swg_off_var="%o_swg", wu_off_var="%o_wg", swu_off_var="%o_swg",
             out_act_off=OFF_HACT, R_pair=R_gu, B=B, out_stride=STR_HACT, pfx="guw",
         )
-        b5w, bg5w = _emit_grid_barrier(bg4p, G, "gb_guw")
+        b5w, bg5w = _emit_grid_barrier(bg4p, G, "gb_guw", **dict(bar_kw))
         dn_w = _mk_wd(ffn_wide_codec, "%o_wdw", "%o_swdw", "dnw")
-        b6w, bg6w = _emit_grid_barrier(bg5w, G, "gb_dnw")
+        b6w, bg6w = _emit_grid_barrier(bg5w, G, "gb_dnw", **dict(bar_kw))
         ffn_ir = (
             ld_gu + _ld_meta(21, "is_sh64")
             + "  %is_sh = icmp ne i64 %is_sh64, 0\n"
@@ -2347,7 +2361,7 @@ def emit_gemma4_e2b_persistent_megakernel(
         D=D, G=G, y_off=OFF_YP_USE, res_off=OFF_RES, nw_off_var="%o_pfnw",
         store_out_off=OFF_TMP, xrot_off=OFF_XROT, lsc_off_var=None,
         apply_rms=False, apply_fwht64=False, bar_gen_in=bg_after_ffn, load_all_tgs=False,
-        n_strips=(4 if use_wd4 else 1), B=B, y_stride=STR_D, res_stride=STR_D, out_stride=STR_D, xrot_stride=STR_XROT, pfx="pffn",
+        n_strips=(4 if use_wd4 else 1), B=B, y_stride=STR_D, res_stride=STR_D, out_stride=STR_D, xrot_stride=STR_XROT, bar_kw=bar_kw, pfx="pffn",
     )
     st5_post = (
         _ld_meta(11, "o_pfnw") + st5_post_raw
@@ -2367,7 +2381,7 @@ def emit_gemma4_e2b_persistent_megakernel(
         + "  br label %plg_skip\n"
         "plg_skip:\n"
     )
-    b7_ir, bg7 = _emit_grid_barrier(bg6p, G, "gb_plg")
+    b7_ir, bg7 = _emit_grid_barrier(bg6p, G, "gb_plg", **dict(bar_kw))
 
     pa_loads: list[str] = [_ld_meta(14, "o_wpp") + _ld_meta(15, "o_swpp")]
     for b in range(B):
@@ -2386,13 +2400,13 @@ def emit_gemma4_e2b_persistent_megakernel(
         codec=ple_codec, G=G, K=PLE, N_var=str(D),
         w_off_var="%o_wpp", sw_off_var="%o_swpp", out_act_off=OFF_YP, R=R_sm, B=B, out_stride=STR_D, pfx="plp",
     )
-    b8_ir, bg8 = _emit_grid_barrier(bg7, G, "gb_plp")
+    b8_ir, bg8 = _emit_grid_barrier(bg7, G, "gb_plp", **dict(bar_kw))
 
     st6_post_raw, bg8p = _emit_tg0_postnorm_fwht_broadcast(
         D=D, G=G, y_off=OFF_YP, res_off=OFF_TMP, nw_off_var="%o_ppnw",
         store_out_off=OFF_X, xrot_off=OFF_XROT, lsc_off_var="%o_lsc",
         apply_rms=True, apply_fwht64=use_fwht64, bar_gen_in=bg8, load_all_tgs=True,
-        B=B, y_stride=STR_D, res_stride=STR_D, out_stride=STR_D, xrot_stride=STR_XROT, pfx="pple",
+        B=B, y_stride=STR_D, res_stride=STR_D, out_stride=STR_D, xrot_stride=STR_XROT, bar_kw=bar_kw, pfx="pple",
     )
     st6_post = (
         _ld_meta(16, "o_ppnw") + _ld_meta(17, "o_lsc") + st6_post_raw
@@ -2613,8 +2627,14 @@ class CompiledGemma4Megakernel:
         max_tk = max(3072, self.B * D) // self.B
         wd_tile_k = next((tk for tk in (3072, 2048, 1536, 1024, 512) if tk <= max_tk and (ff_gcd % tk) == 0), 512)
 
+        df = node_arch.die_fabric
+        bar_kw = {
+            "atomic_order": int(df.pub_atomic_order),
+            "atomic_scope": int(df.pub_atomic_scope),
+            "fence_all_warps": bool(df.pub_fence_all_warps),
+        }
         cap = air_capability_for_node(node_arch)
-        b = AirModuleBuilder(cap, module_name=f"gemma4_mega_{m['profile']}_b{self.B}_g{self.G}_s{wd_splits}_sl{int(self.separate_lm_head)}")
+        b = AirModuleBuilder(cap, module_name=f"gemma4_mega_{m['profile']}_b{self.B}_g{self.G}_s{wd_splits}_sl{int(self.separate_lm_head)}_sc{bar_kw['atomic_scope']}")
         emit_gemma4_e2b_persistent_megakernel(
             b, "gemma4_mega", G=self.G, n_layers=int(m["n_layers"]), D=D, PLE=int(m["PLE"]),
             V_shard=int(m["V_shard"]), attn_codec=m["attn_codec"], ffn_base_codec=m["ffn_base_codec"],
@@ -2622,6 +2642,7 @@ class CompiledGemma4Megakernel:
             use_fwht64=bool(m["use_fwht64"]), kv_len_sliding=self.kv_len_sliding,
             kv_len_global=self.kv_len_global, mqa_splits=self.mqa_splits, wd_splits=wd_splits,
             wd_tile_k=wd_tile_k, batch_size=self.B, include_lm_head_code=(not self.separate_lm_head),
+            bar_kw=bar_kw,
         )
         kern_names = ["gemma4_mega"]
         if self.separate_lm_head:
@@ -2788,6 +2809,7 @@ def emit_gemma4_e2b_dist_layer_kernels(
     mqa_splits: int = 32,
     wd_tile_k: int = 1536,
     batch_size: int = 1,
+    bar_kw: Mapping[str, Any] = (),
 ) -> tuple[AirKernelSpec, AirKernelSpec]:
     """Emit per-layer persistent (gemma4_dist_pre, gemma4_dist_post) kernels straddling the /mesh0 AllReduce."""
     B = int(batch_size)
@@ -2936,7 +2958,7 @@ def emit_gemma4_e2b_dist_layer_kernels(
                 f"  store half %ih0_{bi}, half addrspace(1)* %igp0_{bi}, align 2\n  store half %ih1_{bi}, half addrspace(1)* %igp1_{bi}, align 2\n"
             )
         bi_lines.append("  br label %init_gb\ninit_gb:\n")
-        ib_ir, ib_bg = _emit_grid_barrier("0", G, "init_bar")
+        ib_ir, ib_bg = _emit_grid_barrier("0", G, "init_bar", **dict(bar_kw))
         bi_lines.append(ib_ir + _emit_load_acth_to_smx(OFF_XROT, B * D, "init_lx") + "  br label %init_b_done\ninit_b_done:\n  br label %pre_run\n")
         init_blk = "".join(bi_lines)
         init_pred, init_bg = "%init_b_done", ib_bg
@@ -2952,9 +2974,9 @@ def emit_gemma4_e2b_dist_layer_kernels(
         + "  %qkv_n = trunc i64 %qkv_n64 to i32\n"
     )
     st1 = _emit_smallk_gemv_stage(codec=attn_codec, G=G, K=D, N_var="%qkv_n", w_off_var="%o_wqkv", sw_off_var="%o_swqkv", out_act_off=OFF_Q, R=R_sm, B=B, out_stride=STR_Q, pfx="qkv")
-    b1_ir, bg1 = _emit_grid_barrier("%bg_cur", G, "gb_qkv")
-    mqa_s_ir, bg_ms = _emit_mqa_shared_kv_inline(head_dim=256, kv_len=kv_len_sliding, num_splits=eff_mqa_splits, q_act_off=OFF_Q, ao_act_off=OFF_AO, k_buf="%K_SLID", v_buf="%V_SLID", bar_gen_in=bg1, G=G, B=B, q_stride=STR_Q, ao_stride=STR_AO, pfx="mqs")
-    mqa_g_ir, bg_mg = _emit_mqa_shared_kv_inline(head_dim=512, kv_len=kv_len_global, num_splits=eff_mqa_splits, q_act_off=OFF_Q, ao_act_off=OFF_AO, k_buf="%K_GLOB", v_buf="%V_GLOB", bar_gen_in=bg1, G=G, B=B, q_stride=STR_Q, ao_stride=STR_AO, pfx="mqg")
+    b1_ir, bg1 = _emit_grid_barrier("%bg_cur", G, "gb_qkv", **dict(bar_kw))
+    mqa_s_ir, bg_ms = _emit_mqa_shared_kv_inline(head_dim=256, kv_len=kv_len_sliding, num_splits=eff_mqa_splits, q_act_off=OFF_Q, ao_act_off=OFF_AO, k_buf="%K_SLID", v_buf="%V_SLID", bar_gen_in=bg1, G=G, B=B, q_stride=STR_Q, ao_stride=STR_AO, bar_kw=bar_kw, pfx="mqs")
+    mqa_g_ir, bg_mg = _emit_mqa_shared_kv_inline(head_dim=512, kv_len=kv_len_global, num_splits=eff_mqa_splits, q_act_off=OFF_Q, ao_act_off=OFF_AO, k_buf="%K_GLOB", v_buf="%V_GLOB", bar_gen_in=bg1, G=G, B=B, q_stride=STR_Q, ao_stride=STR_AO, bar_kw=bar_kw, pfx="mqg")
     st2 = (
         _ld_meta(18, "is_g64") + "  %is_g = icmp ne i64 %is_g64, 0\n  br i1 %is_g, label %mqa_glob, label %mqa_slid\n"
         "mqa_slid:\n" + mqa_s_ir + "  br label %mqa_done\nmqa_glob:\n" + mqa_g_ir + "  br label %mqa_done\nmqa_done:\n"
@@ -2964,23 +2986,23 @@ def emit_gemma4_e2b_dist_layer_kernels(
         _ld_meta(2, "o_wo") + _ld_meta(3, "o_swo") + _ld_meta(22, "ao_k64") + "  %ao_k = trunc i64 %ao_k64 to i32\n"
         + _emit_tiled_gemv_stage(codec=attn_codec, G=G, N_var=str(D), K_var="%ao_k", x_act_off=OFF_AO, w_off_var="%o_wo", sw_off_var="%o_swo", out_act_off=OFF_TMP, tile_k=o_tile_k, x_is_half_scaled64=False, B=B, x_stride=STR_AO, out_stride=STR_D, pfx="oproj")
     )
-    b4_ir, bg4 = _emit_grid_barrier("%bg_mqa", G, "gb_o")
-    st3_post_raw, bg4p = _emit_tg0_postnorm_fwht_broadcast(D=D, G=G, y_off=OFF_TMP, res_off=OFF_X, nw_off_var="%o_panw", store_out_off=OFF_RES, xrot_off=OFF_XROT, lsc_off_var=None, apply_rms=True, apply_fwht64=use_fwht64, bar_gen_in=bg4, load_all_tgs=True, B=B, y_stride=STR_D, res_stride=STR_D, out_stride=STR_D, xrot_stride=STR_XROT, pfx="pa")
+    b4_ir, bg4 = _emit_grid_barrier("%bg_mqa", G, "gb_o", **dict(bar_kw))
+    st3_post_raw, bg4p = _emit_tg0_postnorm_fwht_broadcast(D=D, G=G, y_off=OFF_TMP, res_off=OFF_X, nw_off_var="%o_panw", store_out_off=OFF_RES, xrot_off=OFF_XROT, lsc_off_var=None, apply_rms=True, apply_fwht64=use_fwht64, bar_gen_in=bg4, load_all_tgs=True, B=B, y_stride=STR_D, res_stride=STR_D, out_stride=STR_D, xrot_stride=STR_XROT, bar_kw=bar_kw, pfx="pa")
     st3_post = _ld_meta(4, "o_panw") + st3_post_raw
 
     ld_gu = _ld_meta(5, "o_wg") + _ld_meta(6, "o_swg") + _ld_meta(20, "ff_l64") + "  %ff_l = trunc i64 %ff_l64 to i32\n"
     ld_dn = _ld_meta(9, "o_wd") + _ld_meta(10, "o_swd")
     if ffn_base_codec == ffn_wide_codec:
         st4 = ld_gu + _emit_geglu_gate_up_stage(codec=ffn_base_codec, G=G, D=D, FF_var="%ff_l", wg_off_var="%o_wg", swg_off_var="%o_swg", wu_off_var="%o_wg", swu_off_var="%o_swg", out_act_off=OFF_HACT, R_pair=R_gu, B=B, out_stride=STR_HACT, pfx="gu")
-        b5_ir, bg5 = _emit_grid_barrier(bg4p, G, "gb_gu")
+        b5_ir, bg5 = _emit_grid_barrier(bg4p, G, "gb_gu", **dict(bar_kw))
         st5 = ld_dn + _emit_tiled_gemv_stage(codec=ffn_base_codec, G=G, N_var=str(D), K_var="%ff_l", x_act_off=OFF_HACT, w_off_var="%o_wd", sw_off_var="%o_swd", out_act_off=0, tile_k=eff_wd_tile_k, x_is_half_scaled64=True, B=B, x_stride=STR_HACT, out_stride=D, out_buf="%AR_IN", pfx="wdn")
         ffn_ir = st4 + b5_ir + st5
     else:
         gu_b = _emit_geglu_gate_up_stage(codec=ffn_base_codec, G=G, D=D, FF_var="%ff_l", wg_off_var="%o_wg", swg_off_var="%o_swg", wu_off_var="%o_wg", swu_off_var="%o_swg", out_act_off=OFF_HACT, R_pair=R_gu, B=B, out_stride=STR_HACT, pfx="gub")
-        b5b, _ = _emit_grid_barrier(bg4p, G, "gb_gub")
+        b5b, _ = _emit_grid_barrier(bg4p, G, "gb_gub", **dict(bar_kw))
         dn_b = _emit_tiled_gemv_stage(codec=ffn_base_codec, G=G, N_var=str(D), K_var="%ff_l", x_act_off=OFF_HACT, w_off_var="%o_wd", sw_off_var="%o_swd", out_act_off=0, tile_k=eff_wd_tile_k, x_is_half_scaled64=True, B=B, x_stride=STR_HACT, out_stride=D, out_buf="%AR_IN", pfx="dnb")
         gu_w = _emit_geglu_gate_up_stage(codec=ffn_wide_codec, G=G, D=D, FF_var="%ff_l", wg_off_var="%o_wg", swg_off_var="%o_swg", wu_off_var="%o_wg", swu_off_var="%o_swg", out_act_off=OFF_HACT, R_pair=R_gu, B=B, out_stride=STR_HACT, pfx="guw")
-        b5w, _ = _emit_grid_barrier(bg4p, G, "gb_guw")
+        b5w, _ = _emit_grid_barrier(bg4p, G, "gb_guw", **dict(bar_kw))
         dn_w = _emit_tiled_gemv_stage(codec=ffn_wide_codec, G=G, N_var=str(D), K_var="%ff_l", x_act_off=OFF_HACT, w_off_var="%o_wdw", sw_off_var="%o_swdw", out_act_off=0, tile_k=eff_wd_tile_k, x_is_half_scaled64=True, B=B, x_stride=STR_HACT, out_stride=D, out_buf="%AR_IN", pfx="dnw")
         ffn_ir = (
             ld_gu + _ld_meta(21, "is_sh64") + "  %is_sh = icmp ne i64 %is_sh64, 0\n  br i1 %is_sh, label %ffn_wide, label %ffn_base\n"
@@ -3025,14 +3047,14 @@ def emit_gemma4_e2b_dist_layer_kernels(
         "  %lyr64 = zext i32 %lyr to i64\n  %mbase = mul nuw i64 %lyr64, 24\n"
         f"{rad_hoist}"
     )
-    p5_raw, pbg6 = _emit_tg0_postnorm_fwht_broadcast(D=D, G=G, y_off=0, res_off=OFF_RES, nw_off_var="%o_pfnw", store_out_off=OFF_TMP, xrot_off=OFF_XROT, lsc_off_var=None, apply_rms=False, apply_fwht64=False, bar_gen_in="0", load_all_tgs=False, B=B, y_stride=D, res_stride=STR_D, out_stride=STR_D, xrot_stride=STR_XROT, y_buf="%AR_OUT", pfx="pffn")
+    p5_raw, pbg6 = _emit_tg0_postnorm_fwht_broadcast(D=D, G=G, y_off=0, res_off=OFF_RES, nw_off_var="%o_pfnw", store_out_off=OFF_TMP, xrot_off=OFF_XROT, lsc_off_var=None, apply_rms=False, apply_fwht64=False, bar_gen_in="0", load_all_tgs=False, B=B, y_stride=D, res_stride=STR_D, out_stride=STR_D, xrot_stride=STR_XROT, y_buf="%AR_OUT", bar_kw=bar_kw, pfx="pffn")
     p5 = (
         _ld_meta(11, "o_pfnw") + p5_raw
         + "  %do_plg = icmp ult i32 %group, 32\n  br i1 %do_plg, label %plg_run, label %plg_skip\nplg_run:\n"
         + _ld_meta(12, "o_wpg") + _ld_meta(13, "o_swpg") + _emit_load_acth_to_smx(OFF_XROT, B * D, "pg_lx")
     )
     p6a = _emit_smallk_gemv_stage(codec=ple_codec, G=32, K=D, N_var=str(PLE), w_off_var="%o_wpg", sw_off_var="%o_swpg", out_act_off=OFF_PA, R=1, apply_gelu_ep_off=OFF_EP, B=B, out_stride=STR_PA, ep_stride=STR_EP, pfx="plg") + "  br label %plg_skip\nplg_skip:\n"
-    pb7, pbg7 = _emit_grid_barrier(pbg6, G, "gb_plg")
+    pb7, pbg7 = _emit_grid_barrier(pbg6, G, "gb_plg", **dict(bar_kw))
     pa_lds = [_ld_meta(14, "o_wpp") + _ld_meta(15, "o_swpp")]
     for b in range(B):
         pa_lds.append(
@@ -3046,8 +3068,8 @@ def emit_gemma4_e2b_dist_layer_kernels(
         )
     pa_lds.append("  call void @air.wg.barrier(i32 2, i32 1) #15\n")
     p6b = "".join(pa_lds) + _emit_smallk_gemv_stage(codec=ple_codec, G=G, K=PLE, N_var=str(D), w_off_var="%o_wpp", sw_off_var="%o_swpp", out_act_off=OFF_YP, R=R_sm, B=B, out_stride=STR_D, pfx="plp")
-    pb8, pbg8 = _emit_grid_barrier(pbg7, G, "gb_plp")
-    p6_post_raw, _ = _emit_tg0_postnorm_fwht_broadcast(D=D, G=G, y_off=OFF_YP, res_off=OFF_TMP, nw_off_var="%o_ppnw", store_out_off=OFF_X, xrot_off=OFF_XROT, lsc_off_var="%o_lsc", apply_rms=True, apply_fwht64=use_fwht64, bar_gen_in=pbg8, load_all_tgs=False, B=B, y_stride=STR_D, res_stride=STR_D, out_stride=STR_D, xrot_stride=STR_XROT, pfx="pple")
+    pb8, pbg8 = _emit_grid_barrier(pbg7, G, "gb_plp", **dict(bar_kw))
+    p6_post_raw, _ = _emit_tg0_postnorm_fwht_broadcast(D=D, G=G, y_off=OFF_YP, res_off=OFF_TMP, nw_off_var="%o_ppnw", store_out_off=OFF_X, xrot_off=OFF_XROT, lsc_off_var="%o_lsc", apply_rms=True, apply_fwht64=use_fwht64, bar_gen_in=pbg8, load_all_tgs=False, B=B, y_stride=STR_D, res_stride=STR_D, out_stride=STR_D, xrot_stride=STR_XROT, bar_kw=bar_kw, pfx="pple")
     p6_post = _ld_meta(16, "o_ppnw") + _ld_meta(17, "o_lsc") + p6_post_raw
 
     post_ir = (
@@ -3191,14 +3213,20 @@ class DistributedGemma4Megakernel:
         max_tk = max(3072, self.B * D) // self.B
         wd_tile_k = next((tk for tk in (3072, 2048, 1536, 1024, 512) if tk <= max_tk and (ff_gcd % tk) == 0), 512)
 
-        b = AirModuleBuilder(cap, module_name=f"g4dist_{m['profile']}_b{self.B}_g{self.G}_w{self.world_size}")
+        df = node_arch.die_fabric
+        bar_kw = {
+            "atomic_order": int(df.pub_atomic_order),
+            "atomic_scope": int(df.pub_atomic_scope),
+            "fence_all_warps": bool(df.pub_fence_all_warps),
+        }
+        b = AirModuleBuilder(cap, module_name=f"g4dist_{m['profile']}_b{self.B}_g{self.G}_w{self.world_size}_sc{bar_kw['atomic_scope']}")
         emit_gemma4_e2b_dist_layer_kernels(
             b, G=self.G, D=D, PLE=int(m["PLE"]),
             attn_codec=m["attn_codec"], ffn_base_codec=m["ffn_base_codec"],
             ffn_wide_codec=m["ffn_wide_codec"], ple_codec=m["ple_codec"],
             use_fwht64=bool(m["use_fwht64"]), kv_len_sliding=self.kv_len_sliding,
             kv_len_global=self.kv_len_global, mqa_splits=self.mqa_splits,
-            wd_tile_k=wd_tile_k, batch_size=self.B,
+            wd_tile_k=wd_tile_k, batch_size=self.B, bar_kw=bar_kw,
         )
         emit_gemma4_lm_head_topk_kernel(
             b, "gemma4_lm_head", G=self.G_lm, D=D, lm_head_codec=m["lm_head_codec"],
