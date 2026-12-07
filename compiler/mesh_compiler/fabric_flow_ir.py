@@ -8,7 +8,7 @@ from enum import Enum
 from itertools import combinations, permutations
 import math
 from typing import Any, Mapping, Optional, Sequence
-from .abi_schema import WIRE_CODEC_PAGE_SPEC, is_compressed_wire_codec, resolve_wire_page_spec
+from .abi_schema import is_compressed_wire_codec, resolve_wire_page_spec
 from .algebra import ALG_C0_COMM, ALG_C2_INTERVAL, RED_SUM_F32, RED_SUM_HAD_I6, RED_SUM_HAD_I8, AlgebraicOp
 from .basis_gauge_types import SyncEdge, SyncTypestateError, verify_solved_sync_edges as _verify_sync_edges_bg
 from .codec_algebra import (
@@ -16,7 +16,7 @@ from .codec_algebra import (
     infer_wire_codec_expr, lower_expr_to_descriptor, project_wire_codec_expr, resolve_wire_codec_fields,
 )
 from .hardware_model import (
-    RTX_5090_NODE, TRANSPORT_DIRECT_RING, ClusterGraph, CodecStructure, CrossingLinkSummary, DieFabricCaps,
+    TRANSPORT_DIRECT_RING, ClusterGraph, CodecStructure, CrossingLinkSummary, DieFabricCaps,
     DmaDriverCaps, InterDieSyncContract, NodeArch, derive_local_linear_cost, extract_link_summary_from_cluster,
     resolve_node_arch_from_model, resolve_transport_profile, solve_inter_die_overlap, solve_multipath_flow,
 )
@@ -226,7 +226,15 @@ class InterconnectFabric:
             if isinstance(pr, Mapping) and (pn := int(pr.get("node", 0))) > 0 and (tr := str(pr.get("transport", "")).strip().lower()):
                 tn, pair = ("direct-nhi" if tr in ("direct-nhi", "direct_nhi", "nhi") else tr), (min(lnode, pn), max(lnode, pn))
                 if pair not in peer_tr or tn == "ibv": peer_tr[pair] = tn
-        parsed = sorted((min(int(e[0]), int(e[1])), max(int(e[0]), int(e[1])), int(e[2]) if (len(e) > 2 and e[2] is not None and float(e[2]) > 0.0) else 40_000_000_000, str(e[3]).strip().lower() if (len(e) > 3 and e[3] is not None and str(e[3]).strip()) else peer_tr.get((min(int(e[0]), int(e[1])), max(int(e[0]), int(e[1]))), "ibv")) for e in ((stat.get("map") or {}).get("links") or ()) if isinstance(e, Sequence) and not isinstance(e, (str, bytes)) and len(e) >= 2)
+        parsed = []
+        for e in ((stat.get("map") or {}).get("links") or ()):
+            if not (isinstance(e, Sequence) and not isinstance(e, (str, bytes)) and len(e) >= 2): continue
+            u, v = min(int(e[0]), int(e[1])), max(int(e[0]), int(e[1]))
+            if len(e) <= 2 or e[2] is None or float(e[2]) <= 0.0:
+                raise ValueError(f"InterconnectFabric.from_mesh_stat link ({u}, {v}) missing positive rate_bps; refusing hardcoded default")
+            tr_e = str(e[3]).strip().lower() if (len(e) > 3 and e[3] is not None and str(e[3]).strip()) else peer_tr.get((u, v), "ibv")
+            parsed.append((u, v, int(e[2]), tr_e))
+        parsed.sort()
         profs, links = [], []
         for i, (u, v, bps, tr_e) in enumerate(parsed):
             prof = resolve_transport_profile(bps, tr_e); profs.append(prof)
@@ -869,19 +877,20 @@ def solve_mixed_stratum_tp_plan(
     streaming reduction), comparing against uniform TP across all ``W`` ranks.
     """
     from .codec_algebra import (
-        HomomorphismClass, WireCodecExpr, codec_expr_structure, codec_expr_to_wire_codec_name,
-        effective_bpe, evaluate_codec_expr, price_chain_homomorphic_flow, solve_compositional_codec_dp,
-        term_homomorphic_classes, to_bilinear_terms,
+        HomomorphismClass, codec_expr_structure, codec_expr_to_wire_codec_name,
+        effective_bpe, price_chain_homomorphic_flow, solve_compositional_codec_dp,
+        term_homomorphic_classes,
     )
-    from .topology import DirectedLink
-    ws = len(participants)
-    pn = tuple(int(p.node_id) for p in participants)
+    ws, pn = len(participants), tuple(int(p.node_id) for p in participants)
     arches = {**dict(getattr(fabric, "node_arches", None) or {}), **({int(kk): vv for kk, vv in node_arches.items()} if node_arches else {})}
-    ref_arch = next((arches[nid] for nid in pn if nid in arches), RTX_5090_NODE)
+    ref_arch = next((arches[nid] for nid in pn if nid in arches), None)
+    if ref_arch is None:
+        raise ValueError(f"solve_mixed_stratum_tp_plan requires NodeArch in fabric.node_arches or node_arches for participants={pn!r}")
     inter_lks = [lk for lk in fabric.links if not lk.is_intra_node] or list(fabric.links)
-    link_bw = max(0.1, sum(float(lk.effective_bw_gbs()) for lk in inter_lks) / max(1, len(inter_lks))) if inter_lks else 4.74
-    link_lat = max((float(lk.latency_us) for lk in inter_lks), default=2.6)
-    bt = to_bilinear_terms(expr, total_width=max(1, int(k)))
+    if not inter_lks:
+        raise ValueError(f"solve_mixed_stratum_tp_plan requires at least one link in InterconnectFabric {fabric.fabric_id!r}")
+    link_bw = max(0.1, sum(float(lk.effective_bw_gbs()) for lk in inter_lks) / len(inter_lks))
+    link_lat = max(float(lk.latency_us) for lk in inter_lks)
     cls_list = term_homomorphic_classes(expr, "c0_sum", total_width=max(1, int(k)))
     # Group terms by interval strata (keep distinct interval strata; if single interval, single group)
     interval_terms = [(t, c) for t, c in cls_list if t.support_kind == "interval" and t.width > 0]

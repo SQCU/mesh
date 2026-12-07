@@ -152,10 +152,14 @@ _FWHT_CODEC_TOKS = ("had", "fwht", "nvfp4", "fp4", "bs46", "block_split", "k6v4"
 def tile_algebra_for_target(target_hint: Any) -> HardwareTileAlgebra:
     if isinstance(target_hint, HardwareTileAlgebra): return target_hint
     if isinstance(target_hint, NodeArch): return HardwareTileAlgebra.from_node_arch(target_hint)
-    if isinstance(target_hint, str) and (key := target_hint.strip().lower().replace("-", "_")) in NODE_REGISTRY and key != "as5_metal4":
-        return HardwareTileAlgebra.from_node_arch(NODE_REGISTRY[key])
+    if isinstance(target_hint, str):
+        key = target_hint.strip().lower().replace("-", "_")
+        if key == "as5_metal4": return AS5_METAL4_TILE_ALGEBRA
+        if key in NODE_REGISTRY: return HardwareTileAlgebra.from_node_arch(NODE_REGISTRY[key])
     hint = str(getattr(target_hint[0], "name", target_hint[0]) if isinstance(target_hint, (tuple, list)) and target_hint else (target_hint or "")).lower()
-    return AS5_METAL4_TILE_ALGEBRA if any(t in hint for t in ("as5", "m5", "m4", "metal", "mps", "tb5", "rdma")) else SM120_TILE_ALGEBRA
+    if any(t in hint for t in ("as5", "m5", "m4", "metal", "mps", "tb5", "rdma")): return AS5_METAL4_TILE_ALGEBRA
+    if any(t in hint for t in ("sm120", "sm100", "rtx", "cuda", "hopper", "blackwell", "5090", "b200", "h100")): return SM120_TILE_ALGEBRA
+    raise ValueError(f"Unknown tile algebra target {target_hint!r}; pass an explicit NodeArch, HardwareTileAlgebra, or known SKU key")
 
 def tile_quantum_for_op(algebra: HardwareTileAlgebra, *, op_family: str, dtype_or_codec: str | int | None = None) -> tuple[int, int, int]:
     fam, cs = op_family.lower(), ("" if dtype_or_codec is None else str(dtype_or_codec).lower())
@@ -1194,7 +1198,8 @@ def _evaluate_candidate_plan(
         if is_offload:
             aa, ba = prog.inputs[0].primary_atom, (prog.inputs[1].primary_atom if len(prog.inputs) > 1 else prog.inputs[0].primary_atom)
             is_iq, es_off = (aa is TensorAtom.INT8_SYM or ba in (TensorAtom.INT8_SYM, TensorAtom.INT4_SYM)), node.engine_spec("ane" if is_ane else "sme2")
-            btf = (float(es_off.peak_i8_tops if is_iq else es_off.peak_fp16_tflops) if es_off is not None else ((_apple_ane_tflops(node) if is_ane else _apple_sme2_tflops(node)) * (2.0 if is_iq else 1.0)))
+            if es_off is None: return None
+            btf = float(es_off.peak_i8_tops if is_iq else es_off.peak_fp16_tflops)
             if btf <= 0.0: return None
             bb_eff = _domain_avg_bpe(prog.inputs[1].domain) if len(prog.inputs) > 1 else ab_eff
             ab_tot, t_comp, exec_cd = float(prog.batch) * (prog.m * prog.k * ab_eff + prog.n * prog.k * bb_eff), (2.0 * prog.batch * m_eff * n_eff * prog.k) / (max(0.1, btf) * 1e6), ("i8" if is_iq else "bf16")
@@ -1245,8 +1250,8 @@ def _evaluate_candidate_plan(
         if l2_tot > 0.0 and not is_offload: t_dep_us = max(t_dep_us, (l2_tot / (max(1.0, sum(float(d.l2_bw_gbs) for d in node.dies) * wave_eff * occ_eff) * 1e9)) * 1e6)
     if is_offload:
         es_off = node.engine_spec("ane" if is_ane else "sme2")
-        eff_bw = max(1.0, node.total_dram_bw_gbs * node.mem_bw_efficiency * (float(es_off.dram_bw_eff) if es_off is not None else (0.55 if is_ane else 0.45)))
-        l_us = float(es_off.launch_alpha_us) if es_off is not None else (105.0 if is_ane else 6.0)
+        if es_off is None: return None
+        eff_bw, l_us = max(1.0, node.total_dram_bw_gbs * node.mem_bw_efficiency * float(es_off.dram_bw_eff)), float(es_off.launch_alpha_us)
     else: eff_bw, l_us = max(1.0, node.total_dram_bw_gbs * node.mem_bw_efficiency * wave_eff * mem_occ_eff), node.launch_alpha_us
     t_mem = (tot_b / (eff_bw * 1e9)) * 1e6
     t_l2_ov = (0.15 * min(t_comp, t_dep_us)) if (apple_nax and has_c and not is_attn and not is_offload) else 0.0
@@ -1345,8 +1350,7 @@ def pass_select_pareto_tile_plans(prog: TileMonoidProgram, node: NodeArch, *, ma
                 for sp in (1, 2, 4, 8):
                     if sp == 1 or prog.k >= sp * 64: add(bm, bn, bk, 2, nsg, False, sp, "mma", LoweringISA.APPLE_AIR_SPLIT_REDUCE if sp > 1 else LoweringISA.APPLE_AIR_SG8X8)
             if _is_apple_offload_contract_eligible(prog):
-                ane_sram = int(getattr(node.primary_die, "ane_sram_bytes", 33554432) or 33554432)
-                ane_fits = (int(prog.k) * int(prog.n) * 2) <= ane_sram
+                ane_fits = (int(prog.k) * int(prog.n) * 2) <= int(node.primary_die.ane_sram_bytes)
                 for o_isa, obm, obn, otf in ((LoweringISA.APPLE_ANE, 128, 128, _apple_ane_tflops(node) if ane_fits else 0.0), (LoweringISA.APPLE_SME2, 32, 32, _apple_sme2_tflops(node))):
                     if otf > 0.0: add(obm, obn, 64, 1, 1, False, 1, "mma", o_isa)
         else:
