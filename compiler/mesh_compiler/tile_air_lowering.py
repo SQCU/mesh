@@ -2450,7 +2450,7 @@ def _lower_rms_norm_kernel(prog: TileMonoidProgram, kernel_name: str, plan: _Fus
         if do_fwht:
             em.emit_block(_emit_rad_sign_hoist((~_effective_rad_walsh_mask(plan.walsh_row)) & ((1 << 64) - 1)))
         if do_qi8 and scale_mode == "per_row":
-            use_tg_cache = D <= 4096
+            use_tg_cache = bool(tile_plan.use_tg_cache) if tile_plan is not None else (D <= 4096)
             sm_buf = em.add_tg_array("rms_buf", D, "float") if use_tg_cache else ""
             sm_mx = em.add_tg_array("rms_mx", nsg, "float") if nsg > 1 else ""
             blk_init_pr: str | int = em.i32_shl("%sg", 6, "sgb0") if nsg > 1 else 0
@@ -2687,7 +2687,7 @@ def _lower_pointwise_kernel(prog: TileMonoidProgram, kernel_name: str, plan: _Fu
             return c0, c1, z0, z1, ok0, ok1
 
         if do_qi8 and scale_mode == "per_row":
-            use_tg_cache = C <= 4096
+            use_tg_cache = bool(tile_plan.use_tg_cache) if tile_plan is not None else (C <= 4096)
             sm_mx = em.add_tg_array("pw_mx", pr_nsg, "float")
             sm_buf = em.add_tg_array("pw_buf", C, "float") if use_tg_cache else ""
 
@@ -2828,7 +2828,7 @@ def _lower_repr_convert_kernel(prog: TileMonoidProgram, kernel_name: str, plan: 
     if dst_a == TensorAtom.INT8_SYM and not src_q and not needs_gauge and scale_mode == "per_row":
         pr_nsg = 4
         pr_wg = pr_nsg * 32
-        use_tg_cache = C <= 4096
+        use_tg_cache = bool(tile_plan.use_tg_cache) if tile_plan is not None else (C <= 4096)
         args_pr = (("buf_r", _atom_llvm_ty(src_a)[1], "X"), ("buf_w", "i8", "Y"), ("buf_w", "float", "SY_OUT"), ("tid", "", "tid"), ("group_u2", "", "group"))
         em = _AirFuncEmitter(kernel_name)
         sm_mx = em.add_tg_array("rc_mx", pr_nsg, "float")

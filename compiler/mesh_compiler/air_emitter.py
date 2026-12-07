@@ -987,7 +987,8 @@ class AirModuleBuilder:
         sg_sh, bm_sh, bn_sh = _log2_exact(nsg), _log2_exact(BM), _log2_exact(BN)
         sm_sx, sm_sw, desc_g, sz_c = f"@{name}_sx", f"@{name}_sw", f"@{name}_desc", f"@{name}_szc"
         lm, ln = n_sx, n_sw
-        vec_pub = pub_mode and (N_logical % 4) == 0 and (ln % 4) == 0 and (lm * ln * 2 + (n_sx + n_sw) * 4) <= 32768
+        sram_cap = int(getattr(self.cap, "max_threadgroup_memory_bytes", 32768) or 32768)
+        vec_pub = bool(plan.vec_pub) if (plan is not None and hasattr(plan, "vec_pub")) else (pub_mode and (N_logical % 4) == 0 and (ln % 4) == 0 and (lm * ln * 2 + (n_sx + n_sw) * 4) <= sram_cap)
         sm_pub = f"@{name}_pub"
         sm_pub_decl = f"{sm_pub} = internal addrspace(3) global [{lm * ln} x bfloat] undef, align 16\n" if vec_pub else ""
         sm_pub_init = f"  %sm_pub_base = getelementptr inbounds [{lm * ln} x bfloat], [{lm * ln} x bfloat] addrspace(3)* {sm_pub}, i64 0, i64 0\n  %sm_pub_i32 = bitcast bfloat addrspace(3)* %sm_pub_base to i32 addrspace(3)*\n" if vec_pub else ""
