@@ -38,18 +38,6 @@ def fmt_f32(val: float) -> str:
 def sanitize_ident(name: str) -> str:
     c = re.sub(r"[^0-9A-Za-z_]", "_", name)
     return ("k_" + c) if (not c or c[0].isdigit()) else c
-def make_smem_layout_morphism(
-    rows: int, cols: int, elem_bytes: int, *, swizzle_base: int = 4, cu: ComputeUnitArch | None = None,
-) -> LayoutMorphism:
-    target_cu = cu if cu is not None else SM120_CU
-    cl_bytes = max(1, int(target_cu.cacheline_bytes)); cl_log2 = int(round(math.log2(cl_bytes)))
-    row_bytes = cols * elem_bytes
-    if row_bytes < (1 << int(swizzle_base)) or (row_bytes & (row_bytes - 1)) != 0:
-        return LayoutMorphism((rows, cols), (cols, 1), elem_bytes, 0, swizzle_base, cl_log2)
-    row_log2 = int(round(math.log2(row_bytes)))
-    bits = max(0, (cl_log2 if row_bytes >= cl_bytes else row_log2) - int(swizzle_base))
-    shift = cl_log2 if row_bytes == (cl_bytes // 2) else row_log2
-    return LayoutMorphism((rows, cols), (cols, 1), elem_bytes, bits, swizzle_base, shift)
 def emit_smem_swizzle_fn(fn_name: str, layout: LayoutMorphism) -> tuple[str, str]:
     if layout.swizzle_bits <= 0:
         return f"__device__ __forceinline__ int {fn_name}(int r, int c16) {{ (void)r; return c16; }}", "swz_none"
@@ -516,6 +504,6 @@ __all__ = [
     "compile_ptx_with_nvcc", "cuda_codec_params_and_call_args", "cuda_codec_spec_type",
     "emit_fwht64_helper", "emit_scalar_epilogue_ops", "emit_smem_swizzle_fn",
     "emit_warp_reduce_helper", "emit_xor_reduce_stmts", "extract_guard_bounds",
-    "find_library", "fmt_f32", "get_libcudart", "make_smem_layout_morphism",
+    "find_library", "fmt_f32", "get_libcudart",
     "pack_kernel_args", "plan_sm120_cta_lut_preload", "sanitize_ident",
 ]

@@ -2453,78 +2453,8 @@ def lower_tile_monoid_to_sm120_cuda(
 
 
 # ---------------------------------------------------------------------------
-# 2-Stage Split-Reduction Lowering (C1_ONLINE_LSE & C2_AFFINE_SCAN)
+# 2-Stage Chunked C2 Affine Scan Lowering
 # ---------------------------------------------------------------------------
-
-
-def _emit_split_c1_online_lse_kernels(
-    prog: TileMonoidProgram,
-    splits: int,
-    ep_ops: tuple[EpilogueOp, ...],
-    base_kname: str,
-    *,
-    plan: ParetoTilePlan | None = None,
-) -> tuple[Sm120JitKernelSource, Sm120JitKernelSource]:
-    """Emit 2-stage Split-Vocab ``C1_ONLINE_LSE`` kernels (``ALG_C1_LIFTED``)."""
-    _require_supported_epilogues(ep_ops, _SCALAR_EPILOGUE_KINDS, emitter="_emit_split_c1_online_lse_kernels")
-    n_warps = _plan_num_warps(plan, 4, max_warps=32)
-    threads = n_warps * _SM120_WARP_SIZE
-    contract_node = next((n for n in prog.fold.body if isinstance(n, ContractNode)), None)
-    mod_stmts, mod_feats = _extract_lse_score_mods(prog)
-    ep_stmts, ep_params, ep_feats = _emit_scalar_epilogue_stmts("lse", ep_ops, col_expr="row", out_idx_expr="out_idx", res_is_bf16=False, indent="    ")
-    io_dims, s1_loop, s1_part_idx, need_bf16, c_feats = _build_online_lse_input_loop(prog, contract_node, mod_stmts, splits=splits)
-    n_in = 2 if contract_node is not None else 1
-    s1_name, s2_name = _sanitize_ident(f"{base_kname}_s1_partial"), _sanitize_ident(f"{base_kname}_s2_combine")
-    s1_params = [*io_dims[:n_in], ("float* __restrict__ partial_m", "partial_m", "ptr"), ("float* __restrict__ partial_s", "partial_s", "ptr"), *io_dims[n_in:]]
-    if contract_node is not None:
-        s2_params = [("const float* __restrict__ partial_m", "partial_m", "ptr"), ("const float* __restrict__ partial_s", "partial_s", "ptr"), ("float* __restrict__ out_lse", "out_lse", "ptr"), ("int32_t M", "M", "i32"), *ep_params]
-        s2_coord = ["    if (row >= M) return;", "    const int64_t base = static_cast<int64_t>(row) * SPLITS, out_idx = static_cast<int64_t>(row);"]
-    else:
-        s2_params = [("const float* __restrict__ partial_m", "partial_m", "ptr"), ("const float* __restrict__ partial_s", "partial_s", "ptr"), ("float* __restrict__ out_lse", "out_lse", "ptr"), ("int32_t batch", "batch", "i32"), ("int32_t M", "M", "i32"), *ep_params]
-        s2_coord = ["    const int32_t b = static_cast<int32_t>(blockIdx.y); if (b >= batch || row >= M) return;", "    const int64_t base = (static_cast<int64_t>(b) * M + row) * SPLITS, out_idx = static_cast<int64_t>(b) * M + row;"]
-
-    s1_body = [
-        f'extern "C" __global__ void {s1_name}(\n    ' + ",\n    ".join(p[0] for p in s1_params) + ") {",
-        f"    constexpr int32_t SPLITS = {splits}; __shared__ float sm_m[{n_warps}], sm_s[{n_warps}];",
-        "    const int32_t row = static_cast<int32_t>(blockIdx.x), sp = static_cast<int32_t>(blockIdx.y), tid = static_cast<int32_t>(threadIdx.x), warp = tid >> 5, lane = tid & 31;",
-        *s1_loop, *_warp_online_lse_reduce_lines(),
-        "    if (lane == 0) { sm_m[warp] = m_loc; sm_s[warp] = s_loc; }",
-        "    __syncthreads();",
-        "    if (tid == 0) {",
-        "        float tm = sm_m[0], ts = sm_s[0];",
-        f"        #pragma unroll\n        for (int w = 1; w < {n_warps}; ++w) online_lse_pair(tm, ts, sm_m[w], sm_s[w]);",
-        f"        const int64_t part_idx = {s1_part_idx}; partial_m[part_idx] = tm; partial_s[part_idx] = ts;",
-        "    }",
-        "}",
-    ]
-    s2_body = [
-        f'extern "C" __global__ void {s2_name}(\n    ' + ",\n    ".join(p[0] for p in s2_params) + ") {",
-        f"    constexpr int32_t SPLITS = {splits};",
-        "    const int32_t row = static_cast<int32_t>(blockIdx.x) * static_cast<int32_t>(blockDim.x) + static_cast<int32_t>(threadIdx.x);",
-        *s2_coord,
-        "    float tm = -__uint_as_float(0x7F800000U), ts = 0.0f;",
-        "    #pragma unroll\n    for (int32_t sp = 0; sp < SPLITS; ++sp) online_lse_pair(tm, ts, partial_m[base + sp], partial_s[base + sp]);",
-        "    float lse = (ts > 0.0f) ? (tm + logf(ts)) : -__uint_as_float(0x7F800000U); (void)out_idx;",
-        *ep_stmts, "    out_lse[out_idx] = lse;", "}",
-    ]
-    feats_common = ["c1_online_lse", f"splits={splits}", *mod_feats, *c_feats]
-    tcfg = (("splits", splits), ("num_warps", n_warps))
-    s1 = _build_jit_source(
-        kernel_name=s1_name, helpers=[_NVRTC_TYPE_PRELUDE, _ONLINE_LSE_PAIR_HELPER, *([_BF16_HELPERS] if need_bf16 else [])],
-        body_lines=s1_body, program_kind=f"{prog.kind}_split_s1", monoid_kind="online_lse", epilogue_ops=(),
-        params=s1_params, default_block=(threads, 1, 1), smem_bytes=n_warps * 8,
-        features=[*feats_common, "stage1:split_vocab_lse", "deferred_epilogue"], tile_config=tcfg,
-        stage_role="online_lse_split_s1", output_param_names=("partial_m", "partial_s"),
-        weight_param_names=("W",) if contract_node is not None else (),
-    )
-    s2 = _build_jit_source(
-        kernel_name=s2_name, helpers=[_NVRTC_TYPE_PRELUDE, _ONLINE_LSE_PAIR_HELPER],
-        body_lines=s2_body, program_kind=f"{prog.kind}_split_s2", monoid_kind="online_lse", epilogue_ops=ep_ops,
-        params=s2_params, default_block=(threads, 1, 1), smem_bytes=0,
-        features=[*feats_common, "stage2:c1_lifted_lse_combine", *ep_feats], tile_config=tcfg,
-        stage_role="online_lse_split_s2", output_param_names=("out_lse",), weight_param_names=(),
-    )
-    return s1, s2
 
 
 def lower_chunked_c2_affine_scan_to_sm120_cuda(
@@ -2548,32 +2478,6 @@ def lower_chunked_c2_affine_scan_to_sm120_cuda(
     base_kname = _sanitize_ident(kernel_name or f"sm120_jit_c2_chunked_{prog.name}_sp{eff_splits}_{ep_tag}")
     s1, s2 = _emit_c2_affine_scan_family(prog, eff_eps, base_kname, mode="zero_scratch", splits=eff_splits, plan=eff_plan)
     return s1, s2
-
-
-def lower_split_reduction_to_sm120_cuda(
-    prog: TileMonoidProgram,
-    *,
-    splits: int | None = None,
-    plan: ParetoTilePlan | None = None,
-    epilogue_ops: Sequence[Any] = (),
-    kernel_name: str | None = None,
-) -> tuple[Sm120JitKernelSource, Sm120JitKernelSource]:
-    """Lower a ``TileMonoidProgram`` into a 2-stage split-reduction kernel pair ``(stage1, stage2)``."""
-    eff_plan = plan if plan is not None else prog.selected_plan
-    eff_splits = int(eff_plan.split_factor) if (splits is None and eff_plan is not None) else int(4 if splits is None else splits)
-    if eff_splits < 1:
-        raise ValueError(f"splits must be >= 1, got splits={eff_splits}")
-    type_check_program(prog)
-    eff_eps = _collect_effective_epilogues(prog, epilogue_ops)
-    mon_kind = str(prog.fold.monoid.combine_kind).lower()
-    ep_sig = "_".join(op.kind for op in eff_eps) if eff_eps else "id"
-    base_kname = _sanitize_ident(kernel_name or f"sm120_jit_split{eff_splits}_{prog.name}_{mon_kind}_{ep_sig}")
-    if mon_kind == "online_lse":
-        return _emit_split_c1_online_lse_kernels(prog, eff_splits, eff_eps, base_kname, plan=eff_plan)
-    if mon_kind == "affine_scan":
-        s1, s2 = _emit_c2_affine_scan_family(prog, eff_eps, base_kname, mode="split", splits=eff_splits, plan=eff_plan)
-        return s1, s2
-    raise ValueError(f"lower_split_reduction_to_sm120_cuda supports 'online_lse' and 'affine_scan', got monoid={mon_kind!r} in program {prog.name!r}")
 
 
 # ---------------------------------------------------------------------------
@@ -2639,7 +2543,6 @@ __all__ = [
     "TransferNode",
     "get_default_sm120_jit_cache",
     "lower_chunked_c2_affine_scan_to_sm120_cuda",
-    "lower_split_reduction_to_sm120_cuda",
     "lower_tile_monoid_to_sm120_cuda",
     "normalize_epilogue_ops",
 ]

@@ -201,10 +201,6 @@ def parse_frame(
     )
 
 @dataclass(frozen=True)
-class TypedTensor:
-    name: str; shape: tuple[int, ...]; dtype: str = "bf16"; frame: AlgebraicFrame = IDENTITY_FRAME
-
-@dataclass(frozen=True)
 class TypedLinearWeight:
     name: str; in_frame: AlgebraicFrame = IDENTITY_FRAME; out_frame: AlgebraicFrame = IDENTITY_FRAME; shape: tuple[int, ...] = ()
 
@@ -419,23 +415,6 @@ def type_check_program(
         _ = RopeBasis("dual_view_kv", -1 if bool(getattr(dual_kv, "rope_inverse", False)) else 1); checked_contracts += 1
     return BasisGaugeCheckReport(str(getattr(prog, "name", "<anon>")), monoid, gm, checked_frame, checked_edges, checked_contracts)
 
-def type_check_codec_micro_program(micro: Any) -> AlgebraicFrame:
-    direction = str(getattr(micro, "direction", "decode")).strip().lower()
-    if direction not in ("encode", "decode"):
-        raise _fail(f"Invalid direction {direction!r}", "type_check_codec_micro_program", "encode | decode", repr(direction))
-    frame = IDENTITY_FRAME
-    for op in getattr(micro, "ops", ()):
-        cls_name = type(op).__name__
-        if cls_name == "OrthoTransformOp":
-            kind = str(getattr(op, "kind", "fwht64")).strip().lower()
-            if "fwht" in kind: frame = AlgebraicFrame(IDENTITY_BASIS_TYPE if frame.is_fwht64 else FWHT64_BASIS_TYPE, frame.gauge)
-            elif "rope" in kind: frame = AlgebraicFrame(RopeBasis("codec", -1 if bool(getattr(op, "inverse", False)) else 1), frame.gauge)
-        elif cls_name == "DiagonalGaugeOp":
-            sid = str(getattr(op, "buf_name", "diag"))
-            g: GaugeType = DiagInvGauge(sid, True) if bool(getattr(op, "inverse", False)) else DiagGauge(sid, True)
-            frame = AlgebraicFrame(frame.basis, g)
-    return frame
-
 
 # 5. Composable Numeric-Soundness ErrorBudget & ErrorCertificate Monoid
 
@@ -599,12 +578,12 @@ __all__ = [
     "MonoidAlgebraClass", "MonoidKind", "OrthoBasis", "OrthoBasisPayload", "OrthoKind",
     "RAD_FWHT64_BASIS", "RopeBasis", "ScanDirection", "ScanGainMode", "SyncDomainKind",
     "SyncEdge", "SyncTypestateError", "TileMonoidMetadataDict", "TypedLinearWeight",
-    "TypedTensor", "UNIT_GAUGE_TYPE", "UnitGauge", "WitnessTier", "adjoint_basis",
+    "UNIT_GAUGE_TYPE", "UnitGauge", "WitnessTier", "adjoint_basis",
     "check_add", "check_c0_order_monoid", "check_c1_monoid", "check_c2_affine_scan",
     "check_c2_matrix_scan", "check_dot", "check_linear", "check_monoid_fold",
     "check_rms_norm", "check_tile_transfer_edge", "derive_sync_edges_from_ops",
     "invert_gauge", "parse_enode_payload", "parse_frame", "parse_indirect_mode",
     "parse_monoid_kind", "parse_scan_direction", "parse_scan_gain_mode",
-    "parse_tile_monoid_metadata", "type_check_codec_micro_program", "type_check_program",
+    "parse_tile_monoid_metadata", "type_check_program",
     "verify_solved_sync_edges", "worst_tier",
 ]

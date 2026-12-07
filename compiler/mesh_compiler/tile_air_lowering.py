@@ -44,7 +44,6 @@ from .tile_monoid_ir import (
     MapCoordNode,
     MonoidFoldNode,
     MonoidSpec,
-    OrthoTransformKind,
     ParetoTilePlan,
     SplitReductionPlan,
     TileMonoidProgram,
@@ -110,25 +109,6 @@ class TileAirLoweringReport:
                 self, "launch_contract",
                 KernelLaunchContract(kernel_name=self.kernel_name, required_block_dim=(wg, 1, 1), min_smem_bytes=0, min_ptr_align_bytes=16),
             )
-
-
-@dataclass(frozen=True)
-class _FusedEpiloguePlan:
-    scale: float = 1.0
-    beta: float = 0.0
-    softcap: float = 0.0
-    act: str = ""
-    has_bias: bool = False
-    has_residual: bool = False
-    has_fwht64: bool = False
-    skip_fwht: bool = False
-    walsh_row: int = 0
-    rad_sign_mask: int = 0
-    direct_ring_publish: bool = False
-
-    @property
-    def emit_fwht64(self) -> bool:
-        return self.has_fwht64 and not self.skip_fwht
 
 
 def _sanitize_ident(name: str) -> str:
@@ -198,7 +178,7 @@ def _save_lse_flag(prog: TileMonoidProgram) -> bool:
 
 
 def _c0_epilogue_dyn_args(
-    base_args: Sequence[tuple[str, str, str]], plan: _FusedEpiloguePlan, o_dty: str, tail_args: Sequence[tuple[str, str, str]],
+    base_args: Sequence[tuple[str, str, str]], plan: CanonicalEpiloguePlan, o_dty: str, tail_args: Sequence[tuple[str, str, str]],
 ) -> tuple[tuple[str, str, str], ...]:
     out = [(("buf_rw", aty, anm) if (plan.direct_ring_publish and ak == "buf_w" and anm in ("O", "Y")) else (ak, aty, anm)) for ak, aty, anm in base_args]
     if plan.has_bias:
@@ -219,74 +199,6 @@ def _log2_pow2(val: int) -> int:
     if val <= 0 or (val & (val - 1)) != 0:
         raise ValueError(f"Expected positive power of 2, got {val}")
     return val.bit_length() - 1
-
-
-def _monoid_is_had64_homomorphic(monoid: MonoidSpec) -> bool:
-    """Exact algebraic soundness predicate for ``H(a*x + b) = a*H(x) + H(b)``."""
-    return monoid.combine_kind in ("sum", "online_softmax", "online_lse") or (monoid.combine_kind == "affine_scan" and bool(monoid.is_block_scalar_gain))
-
-
-def _extract_epilogue_plan(prog: TileMonoidProgram, epilogue_expr: TileOpExpr | None) -> _FusedEpiloguePlan:
-    """Extract composable epilogue, FWHT64, and ``SKIP_FWHT`` flags via ``resolve_canonical_epilogue``."""
-    cep: CanonicalEpiloguePlan = resolve_canonical_epilogue(prog)
-    if prog.monoid.combine_kind == "online_softmax":
-        # QK logit scale/softcap in prog.metadata are applied in score_map before softmax, not to O.
-        ep_p = dict(prog.epilogue.params)
-        scale = float(ep_p.get("alpha", ep_p.get("scale", 1.0)))
-        softcap = float(ep_p.get("softcap", 0.0))
-    elif prog.kind == "pointwise":
-        # Pointwise kernels consume alpha/beta/softcap directly inside _eval_pw, not as a second epilogue multiply.
-        scale, softcap = 1.0, 0.0
-    else:
-        scale, softcap = float(cep.alpha), float(cep.softcap)
-    beta, act = float(cep.beta), str(cep.act or "")
-    has_bias, has_residual = bool(cep.has_bias), bool(cep.has_residual)
-    has_fwht64, skip_fwht = bool(cep.has_fwht64), bool(cep.skip_fwht)
-    walsh_row, rad_sign_mask, direct_ring = int(cep.walsh_row) & 63, int(cep.rad_sign_mask) & ((1 << 64) - 1), bool(cep.direct_ring_publish)
-
-    if epilogue_expr is not None:
-        for st in epilogue_expr.stages():
-            pd, op = st.param_dict(), st.op.lower()
-            if op == "ortho":
-                if str(pd.get("kind", "")).lower() == OrthoTransformKind.FWHT64.value:
-                    has_fwht64, walsh_row = True, int(pd.get("walsh_row", walsh_row)) & 63
-                skip_fwht = skip_fwht or bool(pd.get("skip_fwht", False))
-            elif op in ("wire_encode", "wire_decode"):
-                codec = str(pd.get("codec", "")).lower()
-                has_fwht64 = has_fwht64 or ("had" in codec or "fwht" in codec)
-                skip_fwht = skip_fwht or bool(pd.get("skip_fwht", False))
-            elif op == "skip_fwht":
-                has_fwht64, skip_fwht = True, bool(pd.get("skip_fwht", True))
-            elif op == "scale":
-                scale *= float(pd.get("scale", pd.get("alpha", pd.get("value", 1.0))))
-            elif op == "softcap":
-                softcap = float(pd.get("softcap", pd.get("cap", pd.get("value", softcap))))
-            elif op in ("act", "activation"):
-                act = str(pd.get("act", pd.get("kind", act)) or "")
-            elif op in ("silu", "gelu", "relu", "tanh"):
-                act = op
-            elif op in ("bias", "add_bias"):
-                has_bias = True
-            elif op in ("residual", "add_residual", "residual_add"):
-                has_residual = True
-                if "beta" in pd:
-                    beta = float(pd["beta"])
-            elif op == "row_op" and bool(pd.get("has_residual", False)):
-                has_residual = True
-            elif op == "monoid_fold" and str(pd.get("basis", "")).lower() == "had64":
-                has_fwht64 = skip_fwht = True
-            if "softcap" in pd and op != "softcap":
-                softcap = float(pd["softcap"])
-            if "act" in pd and op not in ("act", "activation"):
-                act = str(pd["act"] or "")
-            if bool(pd.get("skip_fwht", False)):
-                has_fwht64 = skip_fwht = True
-
-    if has_residual and beta == 0.0:
-        beta = 1.0
-    if skip_fwht and not _monoid_is_had64_homomorphic(prog.monoid):
-        skip_fwht = False
-    return _FusedEpiloguePlan(scale, beta, softcap, act, has_bias, has_residual, has_fwht64, skip_fwht, walsh_row, rad_sign_mask, direct_ring)
 
 
 # ---------------------------------------------------------------------------
@@ -793,7 +705,7 @@ def _emit_codec_pv_accum(
 
 
 def _emit_fused_epilogue_f32(
-    em: _AirFuncEmitter, val_var: str, plan: _FusedEpiloguePlan, *,
+    em: _AirFuncEmitter, val_var: str, plan: CanonicalEpiloguePlan, *,
     bias_buf: str | None = None, bias_idx64: str | None = None, bias_atom: TensorAtom = TensorAtom.FP32,
     res_buf: str | None = None, res_idx64: str | None = None, res_atom: TensorAtom = TensorAtom.BF16, pfx: str = "ep",
 ) -> str:
@@ -806,13 +718,13 @@ def _emit_fused_epilogue_f32(
             rv = em.f32_mul(rv, _f32_llvm_hex(plan.beta), f"{pfx}_rb")
         cur = em.f32_add(cur, rv, f"{pfx}_ra")
     if plan.softcap != 0.0 or plan.act:
-        ir_txt, cur = _emit_scalar_epilogue_f32(cur, EpilogueSpec(scale=1.0, softcap=plan.softcap, act=plan.act), pfx=em.ssa(pfx)[1:])
+        ir_txt, cur = _emit_scalar_epilogue_f32(cur, EpilogueSpec(scale=1.0, softcap=plan.softcap, act=plan.act or ""), pfx=em.ssa(pfx)[1:])
         em.emit_block(ir_txt)
     return cur
 
 
 def _emit_c0_epilogue_for_col(
-    em: _AirFuncEmitter, val: str, maps: Sequence[MapCoordNode], plan: _FusedEpiloguePlan,
+    em: _AirFuncEmitter, val: str, maps: Sequence[MapCoordNode], plan: CanonicalEpiloguePlan,
     n_var: str, o_strides: tuple[int, int, int], o_atom: TensorAtom, pfx: str = "ep",
 ) -> str:
     val = _emit_apply_maps_f32(em, maps, val, f"{pfx}_mc")
@@ -828,7 +740,7 @@ def _emit_c0_epilogue_for_col(
 
 
 def _emit_c0_col_dispatch_and_store(
-    em: _AirFuncEmitter, plan: _FusedEpiloguePlan,
+    em: _AirFuncEmitter, plan: CanonicalEpiloguePlan,
     compute_col_fn: Callable[[str, str], tuple[str, str]], store_col_fn: Callable[[str, str, str], None], ret_blk: str,
 ) -> None:
     if plan.emit_fwht64:
@@ -920,7 +832,7 @@ def _emit_lse_lane0_store(
 
 def _emit_o_slots_store(
     em: _AirFuncEmitter, o_slots: Sequence[str], o_base64: str, o_buf: str, o_atom: TensorAtom,
-    inv_l: str, d_v: int, plan: _FusedEpiloguePlan | None, pfx: str = "ost",
+    inv_l: str, d_v: int, plan: CanonicalEpiloguePlan | None, pfx: str = "ost",
 ) -> None:
     for di, slot in enumerate(o_slots):
         d_var = "%lane" if di == 0 else em.i32_add("%lane", di * 32, f"{pfx}_d{di}")
@@ -934,7 +846,7 @@ def _emit_o_slots_store(
 
 def _emit_codec_o_slots_store(
     em: _AirFuncEmitter, o_slots_a: Sequence[str], o_slots_b: Sequence[str], o_base64: str, o_atom: TensorAtom,
-    inv_l: str, dv_blocks: int, lane2: str, lane2_1: str, plan: _FusedEpiloguePlan | None, pfx: str = "cost", *, o_buf: str = "%O",
+    inv_l: str, dv_blocks: int, lane2: str, lane2_1: str, plan: CanonicalEpiloguePlan | None, pfx: str = "cost", *, o_buf: str = "%O",
 ) -> None:
     for vb in range(dv_blocks):
         for slot, lvar, tag in ((o_slots_a[vb], lane2, f"a{vb}"), (o_slots_b[vb], lane2_1, f"b{vb}")):
@@ -1065,7 +977,7 @@ def _extract_attn_contracts(prog: TileMonoidProgram, label: str) -> tuple[Contra
 
 
 def _lower_c0_contract_codec_kernel(
-    prog: TileMonoidProgram, kernel_name: str, plan: _FusedEpiloguePlan, weight_micro: CodecMicroProgram, *, tile_plan: ParetoTilePlan | None = None,
+    prog: TileMonoidProgram, kernel_name: str, plan: CanonicalEpiloguePlan, weight_micro: CodecMicroProgram, *, tile_plan: ParetoTilePlan | None = None,
 ) -> tuple[AirKernelSpec, str]:
     contracts, maps = _find_nodes(prog.fold)
     if not contracts:
@@ -1094,7 +1006,7 @@ def _lower_c0_contract_codec_kernel(
     return em.finish_kernel(dyn_args, ret_blk)
 
 
-def _lower_c0_multi_stratum_contract_kernel(prog: TileMonoidProgram, kernel_name: str, plan: _FusedEpiloguePlan) -> tuple[AirKernelSpec, str]:
+def _lower_c0_multi_stratum_contract_kernel(prog: TileMonoidProgram, kernel_name: str, plan: CanonicalEpiloguePlan) -> tuple[AirKernelSpec, str]:
     contracts, maps = _find_nodes(prog.fold)
     if not contracts:
         raise ValueError(f"C0 program {prog.name!r} has no ContractNode in fold.body")
@@ -1207,7 +1119,7 @@ def _lower_c0_multi_stratum_contract_kernel(prog: TileMonoidProgram, kernel_name
 
 
 def _lower_c0_contract_kernel(
-    prog: TileMonoidProgram, kernel_name: str, plan: _FusedEpiloguePlan, *, weight_micro: CodecMicroProgram | None = None, tile_plan: ParetoTilePlan | None = None,
+    prog: TileMonoidProgram, kernel_name: str, plan: CanonicalEpiloguePlan, *, weight_micro: CodecMicroProgram | None = None, tile_plan: ParetoTilePlan | None = None,
 ) -> tuple[AirKernelSpec, str]:
     if weight_micro is not None:
         return _lower_c0_contract_codec_kernel(prog, kernel_name, plan, weight_micro, tile_plan=tile_plan)
@@ -1285,7 +1197,7 @@ def _lse_args_and_base(
     return dyn_x, x_atom, em.linear_offset_i64([("%b_idx", M * dom_n), ("%m_idx", dom_n)], "xb")
 
 
-def _lower_c1_row_reduce_kernel(prog: TileMonoidProgram, kernel_name: str, plan: _FusedEpiloguePlan) -> tuple[AirKernelSpec, str]:
+def _lower_c1_row_reduce_kernel(prog: TileMonoidProgram, kernel_name: str, plan: CanonicalEpiloguePlan) -> tuple[AirKernelSpec, str]:
     combine_kind = prog.monoid.combine_kind
     contracts, maps = _find_nodes(prog.fold)
     B, M, dom_n = int(prog.batch), int(prog.m), int(prog.fold.domain_extent)
@@ -1334,7 +1246,7 @@ def _lower_c1_row_reduce_kernel(prog: TileMonoidProgram, kernel_name: str, plan:
 
 def _emit_softmax_finalize(
     em: _AirFuncEmitter, m_fin: str, l_fin: str, o_buf: str, o_base: str, o_atom: TensorAtom, d_v: int,
-    save_lse: bool, lse_buf: str, lse_idx_fn: Callable[[], str], ret_blk: str, plan: _FusedEpiloguePlan | None,
+    save_lse: bool, lse_buf: str, lse_idx_fn: Callable[[], str], ret_blk: str, plan: CanonicalEpiloguePlan | None,
     *, o_slots: Sequence[str] | None = None, o_slots_ab: tuple[Sequence[str], Sequence[str], int, str, str] | None = None, pfx: str = "ost",
 ) -> None:
     row_ok, l_safe, inv_l = _emit_online_softmax_inv_l(em, l_fin, f"{pfx}_inv")
@@ -1350,7 +1262,7 @@ def _emit_softmax_finalize(
 
 
 def _emit_c1_online_softmax_streaming(
-    prog: TileMonoidProgram, kernel_name: str, plan: _FusedEpiloguePlan | None, *,
+    prog: TileMonoidProgram, kernel_name: str, plan: CanonicalEpiloguePlan | None, *,
     kv_micro: CodecMicroProgram | None = None, is_split_stage1: bool = False, tile_plan: ParetoTilePlan | None = None,
 ) -> tuple[AirKernelSpec, str]:
     """Unified streaming ``C1_ONLINE_SOFTMAX`` lowerer (raw or ``CodecMicroIR`` KV, full or Split-KV Stage 1)."""
@@ -1436,7 +1348,7 @@ def _emit_c1_online_softmax_streaming(
 
 
 def _lower_c1_online_softmax_dual_view_kernel(
-    prog: TileMonoidProgram, kernel_name: str, plan: _FusedEpiloguePlan, *, tile_plan: ParetoTilePlan | None = None,
+    prog: TileMonoidProgram, kernel_name: str, plan: CanonicalEpiloguePlan, *, tile_plan: ParetoTilePlan | None = None,
 ) -> tuple[AirKernelSpec, str]:
     """Lower Gemma-4 ``DualViewPayloadMorphism`` FlashAttention over ONE shared pool ``U``."""
     dv = prog.dual_view_kv
@@ -1554,7 +1466,7 @@ def _lower_c1_online_softmax_dual_view_kernel(
 
 
 def _lower_c1_online_softmax_kernel(
-    prog: TileMonoidProgram, kernel_name: str, plan: _FusedEpiloguePlan, *, kv_micro: CodecMicroProgram | None = None, tile_plan: ParetoTilePlan | None = None,
+    prog: TileMonoidProgram, kernel_name: str, plan: CanonicalEpiloguePlan, *, kv_micro: CodecMicroProgram | None = None, tile_plan: ParetoTilePlan | None = None,
 ) -> tuple[AirKernelSpec, str]:
     if kv_micro is not None and prog.dual_view_kv is not None:
         raise ValueError(f"online_softmax program {prog.name!r} cannot combine kv_codec with dual_view_kv in AIR SIMT lowering")
@@ -1601,7 +1513,7 @@ def _emit_affine_scan_load_a(
     return t64, avs
 
 
-def _lower_c2_affine_scan_kernel(prog: TileMonoidProgram, kernel_name: str, plan: _FusedEpiloguePlan) -> tuple[AirKernelSpec, str]:
+def _lower_c2_affine_scan_kernel(prog: TileMonoidProgram, kernel_name: str, plan: CanonicalEpiloguePlan) -> tuple[AirKernelSpec, str]:
     B, L, D, is_scalar, is_rev, inclusive, a_atom, b_atom, y_atom = _parse_affine_scan_spec(prog)
     dyn_args = (("buf_r", _atom_llvm_ty(a_atom)[1], "A"), ("buf_r", _atom_llvm_ty(b_atom)[1], "B"), ("buf_w", _atom_llvm_ty(y_atom)[1], "Y"), ("lane", "", "lane"), ("group_u2", "", "group"))
     em = _AirFuncEmitter(kernel_name)
@@ -1646,7 +1558,7 @@ def _lower_c2_affine_scan_kernel(prog: TileMonoidProgram, kernel_name: str, plan
     return em.finish_kernel(dyn_args, ret_blk)
 
 
-def _lower_c2_matrix_scan_kernel(prog: TileMonoidProgram, kernel_name: str, plan: _FusedEpiloguePlan) -> tuple[AirKernelSpec, str]:
+def _lower_c2_matrix_scan_kernel(prog: TileMonoidProgram, kernel_name: str, plan: CanonicalEpiloguePlan) -> tuple[AirKernelSpec, str]:
     meta = dict(prog.metadata)
     B, L, Dk, Dv = int(prog.batch), int(meta.get("seq_len", prog.fold.domain_extent)), int(meta.get("D_k", prog.m)), int(meta.get("D_v", prog.n))
     wy_rank, is_rev = int(meta.get("wy_rank", 0)), str(meta.get("scan_direction", "forward")) == "reverse"
@@ -1786,7 +1698,7 @@ def _check_sg8x8_hw_limits(label: str, max_wg: int, sram_bytes: int, node: NodeA
 
 
 def _lower_c0_contract_sg8x8_kernel(
-    prog: TileMonoidProgram, kernel_name: str, plan: _FusedEpiloguePlan, *, tile_plan: ParetoTilePlan, node: NodeArch | None = None,
+    prog: TileMonoidProgram, kernel_name: str, plan: CanonicalEpiloguePlan, *, tile_plan: ParetoTilePlan, node: NodeArch | None = None,
 ) -> tuple[AirKernelSpec, str, int, int]:
     contracts, maps = _find_nodes(prog.fold)
     if not contracts:
@@ -1899,7 +1811,7 @@ def _lower_c0_contract_sg8x8_kernel(
 
 
 def _lower_c1_online_softmax_sg8x8_kernel(
-    prog: TileMonoidProgram, kernel_name: str, plan: _FusedEpiloguePlan, *, tile_plan: ParetoTilePlan, node: NodeArch | None = None,
+    prog: TileMonoidProgram, kernel_name: str, plan: CanonicalEpiloguePlan, *, tile_plan: ParetoTilePlan, node: NodeArch | None = None,
 ) -> tuple[AirKernelSpec, str, int, int]:
     qk_node, pv_node, score_map = _extract_attn_contracts(prog, "online_softmax")
     B, Q_len, KV_len, D_k, D_v = int(prog.batch), int(qk_node.m), int(qk_node.n), int(qk_node.k), int(pv_node.n)
@@ -2041,7 +1953,7 @@ def _lower_c1_online_softmax_sg8x8_kernel(
 
 
 def _lower_indirect_grouped_moe_kernel(
-    prog: TileMonoidProgram, kernel_name: str, plan: _FusedEpiloguePlan, *, weight_micro: CodecMicroProgram | None = None, tile_plan: ParetoTilePlan | None = None,
+    prog: TileMonoidProgram, kernel_name: str, plan: CanonicalEpiloguePlan, *, weight_micro: CodecMicroProgram | None = None, tile_plan: ParetoTilePlan | None = None,
 ) -> tuple[AirKernelSpec, str]:
     ind = prog.indirect_domain
     if ind is None or ind.mode != "grouped_moe":
@@ -2096,7 +2008,7 @@ def _lower_indirect_grouped_moe_kernel(
 
 
 def _lower_indirect_paged_kv_kernel(
-    prog: TileMonoidProgram, kernel_name: str, plan: _FusedEpiloguePlan, *, kv_micro: CodecMicroProgram | None = None, tile_plan: ParetoTilePlan | None = None,
+    prog: TileMonoidProgram, kernel_name: str, plan: CanonicalEpiloguePlan, *, kv_micro: CodecMicroProgram | None = None, tile_plan: ParetoTilePlan | None = None,
 ) -> tuple[AirKernelSpec, str]:
     ind = prog.indirect_domain
     if ind is None or ind.mode != "paged_kv":
@@ -2196,7 +2108,7 @@ def _lower_indirect_paged_kv_kernel(
     return em.finish_kernel(dyn_args, ret_blk)
 
 
-def _lower_indirect_ragged_ep_kernel(prog: TileMonoidProgram, kernel_name: str, plan: _FusedEpiloguePlan) -> tuple[AirKernelSpec, str]:
+def _lower_indirect_ragged_ep_kernel(prog: TileMonoidProgram, kernel_name: str, plan: CanonicalEpiloguePlan) -> tuple[AirKernelSpec, str]:
     ind = prog.indirect_domain
     if ind is None or ind.mode != "ragged_ep":
         raise ValueError(f"Expected IndirectTileDomain(mode='ragged_ep'), got {ind!r}")
@@ -2300,7 +2212,7 @@ def _lower_split_c0_stage1_kernel(
     return em.finish_kernel(dyn_args, ret_blk)
 
 
-def _lower_split_c0_stage2_kernel(prog: TileMonoidProgram, kernel_name: str, plan: _FusedEpiloguePlan) -> tuple[AirKernelSpec, str]:
+def _lower_split_c0_stage2_kernel(prog: TileMonoidProgram, kernel_name: str, plan: CanonicalEpiloguePlan) -> tuple[AirKernelSpec, str]:
     B, M, N = int(prog.batch), int(prog.m), int(prog.n)
     splits = max(1, int(dict(prog.metadata).get("split_factor", prog.fold.domain_extent)))
     o_atom = _out_atom(prog)
@@ -2323,7 +2235,7 @@ def _lower_split_c0_stage2_kernel(prog: TileMonoidProgram, kernel_name: str, pla
     return em.finish_kernel(dyn_args, ret_blk)
 
 
-def _lower_split_c1_softmax_stage2_kernel(prog: TileMonoidProgram, kernel_name: str, plan: _FusedEpiloguePlan) -> tuple[AirKernelSpec, str]:
+def _lower_split_c1_softmax_stage2_kernel(prog: TileMonoidProgram, kernel_name: str, plan: CanonicalEpiloguePlan) -> tuple[AirKernelSpec, str]:
     meta = dict(prog.metadata)
     B, Q_len, D_v = int(prog.batch), int(prog.m), int(meta.get("D_v", prog.n))
     splits = max(1, int(meta.get("split_factor", prog.fold.domain_extent)))
@@ -2392,8 +2304,7 @@ def _emit_block_quant_pair(em: _AirFuncEmitter, v0: str, v1: str, qmax: float, s
     return em.f32_mul(v0, inv_s, f"{pfx}_q0"), em.f32_mul(v1, inv_s, f"{pfx}_q1")
 
 
-def _reject_unsupported_simt_epilogue(kind: str, prog: TileMonoidProgram, plan: _FusedEpiloguePlan, *, allowed_op_kinds: frozenset[str] = frozenset(), allow_fwht: bool = False) -> CanonicalEpiloguePlan:
-    cep = resolve_canonical_epilogue(prog)
+def _reject_unsupported_simt_epilogue(kind: str, prog: TileMonoidProgram, plan: CanonicalEpiloguePlan, *, allowed_op_kinds: frozenset[str] = frozenset(), allow_fwht: bool = False) -> CanonicalEpiloguePlan:
     for bad, msg in (
         (plan.scale != 1.0, f"scale={plan.scale!r}"), (bool(plan.act), f"act={plan.act!r}"),
         (plan.softcap != 0.0, f"softcap={plan.softcap!r}"), (plan.has_bias, "bias"),
@@ -2402,10 +2313,10 @@ def _reject_unsupported_simt_epilogue(kind: str, prog: TileMonoidProgram, plan: 
     ):
         if bad:
             raise ValueError(f"{kind} kernel ({prog.name!r}) does not support fused epilogue {msg}")
-    bad_ops = tuple(k for k in cep.op_kinds if k not in allowed_op_kinds)
+    bad_ops = tuple(k for k in plan.op_kinds if k not in allowed_op_kinds)
     if bad_ops:
         raise ValueError(f"{kind} kernel ({prog.name!r}) does not support fused epilogue ops={bad_ops!r}")
-    return cep
+    return plan
 
 
 def _rms_norm_common_meta(prog: TileMonoidProgram, tile_plan: ParetoTilePlan | None, label: str) -> tuple[int, int, int, int, int, float, bool]:
@@ -2453,7 +2364,7 @@ def _emit_ternary_quant_pack_i8(em: _AirFuncEmitter, y0: str, inv_thr0: str, y1:
     return pk, q0_f, q1_f, em.air_f32("fast_fabs", q0_f, pfx=f"{pfx}_aq0"), em.air_f32("fast_fabs", q1_f, pfx=f"{pfx}_aq1")
 
 
-def _lower_rms_norm_kernel(prog: TileMonoidProgram, kernel_name: str, plan: _FusedEpiloguePlan, *, tile_plan: ParetoTilePlan | None = None) -> tuple[AirKernelSpec, str]:
+def _lower_rms_norm_kernel(prog: TileMonoidProgram, kernel_name: str, plan: CanonicalEpiloguePlan, *, tile_plan: ParetoTilePlan | None = None) -> tuple[AirKernelSpec, str]:
     cep = _reject_unsupported_simt_epilogue("rms_norm", prog, plan, allowed_op_kinds=_RMS_NORM_ALLOWED_OP_KINDS, allow_fwht=True)
     nsg, max_wg, B, R, D, eps, gemma = _rms_norm_common_meta(prog, tile_plan, "rms_norm")
     meta = dict(prog.metadata)
@@ -2666,7 +2577,7 @@ def _lower_rms_norm_kernel(prog: TileMonoidProgram, kernel_name: str, plan: _Fus
     return em.finish_kernel(tuple(args), ret_blk, max_wg=max_wg)
 
 
-def _lower_rms_norm_bwd_kernel(prog: TileMonoidProgram, kernel_name: str, plan: _FusedEpiloguePlan, *, tile_plan: ParetoTilePlan | None = None) -> tuple[AirKernelSpec, str]:
+def _lower_rms_norm_bwd_kernel(prog: TileMonoidProgram, kernel_name: str, plan: CanonicalEpiloguePlan, *, tile_plan: ParetoTilePlan | None = None) -> tuple[AirKernelSpec, str]:
     """Lower ``rms_norm_bwd``: ``dx = inv_rms * (dy*w - x * mean(dy*w*x) * inv_rms^2)``."""
     _reject_unsupported_simt_epilogue("rms_norm_bwd", prog, plan)
     nsg, max_wg, B, R, D, eps, gemma = _rms_norm_common_meta(prog, tile_plan, "rms_norm_bwd")
@@ -2727,7 +2638,7 @@ def _load_bf16_pair_f32(em: _AirFuncEmitter, buf: str, idx64: str, pfx: str) -> 
     return v0, v1
 
 
-def _lower_pointwise_kernel(prog: TileMonoidProgram, kernel_name: str, plan: _FusedEpiloguePlan, *, tile_plan: ParetoTilePlan | None = None) -> tuple[AirKernelSpec, str]:
+def _lower_pointwise_kernel(prog: TileMonoidProgram, kernel_name: str, plan: CanonicalEpiloguePlan, *, tile_plan: ParetoTilePlan | None = None) -> tuple[AirKernelSpec, str]:
     _, maps = _find_nodes(prog.fold)
     meta = dict(prog.metadata)
     op = str(meta.get("op_kind", maps[0].expr_kind if maps else "add")).strip().lower()
@@ -2736,11 +2647,10 @@ def _lower_pointwise_kernel(prog: TileMonoidProgram, kernel_name: str, plan: _Fu
     x_atom = prog.inputs[0].primary_atom if prog.inputs else TensorAtom.BF16
     is_bin = len(prog.inputs) >= 2 or op in ("relu_bwd", "sigmoid_bwd", "silu_bwd", "tanh_bwd", "softcap_bwd", "gelu_bwd")
     y_atom = prog.inputs[1].primary_atom if len(prog.inputs) >= 2 else x_atom
-    cep = resolve_canonical_epilogue(prog)
     R_pw, C_pw = max(1, int(prog.batch) * max(1, int(prog.m))), max(1, int(prog.n))
     radix_pack, outlier_split_k = _parse_streaming_ext_meta(meta, C_pw, f"pointwise ({prog.name!r})")
     do_fwht = bool(plan.emit_fwht64)
-    do_qi8 = bool(_out_atom(prog, x_atom) == TensorAtom.INT8_SYM or ("quant_i8" in cep.op_kinds) or radix_pack == (2, 8) or outlier_split_k > 0)
+    do_qi8 = bool(_out_atom(prog, x_atom) == TensorAtom.INT8_SYM or ("quant_i8" in plan.op_kinds) or radix_pack == (2, 8) or outlier_split_k > 0)
     o_atom = TensorAtom.INT8_SYM if do_qi8 else _out_atom(prog, x_atom)
 
     def _eval_pw(em: _AirFuncEmitter, vx: str, vy: str) -> str:
@@ -2988,7 +2898,7 @@ def _lower_pointwise_kernel(prog: TileMonoidProgram, kernel_name: str, plan: _Fu
     return em.finish_kernel(tuple(args), ret_blk, max_wg=(int(tile_plan.num_subgroups) * 32) if (tile_plan is not None and int(tile_plan.num_subgroups) > 0) else 256)
 
 
-def _lower_rope_kernel(prog: TileMonoidProgram, kernel_name: str, plan: _FusedEpiloguePlan, *, tile_plan: ParetoTilePlan | None = None) -> tuple[AirKernelSpec, str]:
+def _lower_rope_kernel(prog: TileMonoidProgram, kernel_name: str, plan: CanonicalEpiloguePlan, *, tile_plan: ParetoTilePlan | None = None) -> tuple[AirKernelSpec, str]:
     _reject_unsupported_simt_epilogue("rope", prog, plan)
     meta = dict(prog.metadata)
     rows, head_dim, total_rows = max(1, int(meta.get("rows", 1))), max(2, int(meta.get("head_dim", int(prog.n)))), max(1, int(prog.m))
@@ -3011,7 +2921,7 @@ def _lower_rope_kernel(prog: TileMonoidProgram, kernel_name: str, plan: _FusedEp
     return em.finish_kernel(dyn_args, ret_blk, max_wg=(int(tile_plan.num_subgroups) * 32) if (tile_plan is not None and int(tile_plan.num_subgroups) > 0) else 64)
 
 
-def _lower_repr_convert_kernel(prog: TileMonoidProgram, kernel_name: str, plan: _FusedEpiloguePlan, *, tile_plan: ParetoTilePlan | None = None) -> tuple[AirKernelSpec, str]:
+def _lower_repr_convert_kernel(prog: TileMonoidProgram, kernel_name: str, plan: CanonicalEpiloguePlan, *, tile_plan: ParetoTilePlan | None = None) -> tuple[AirKernelSpec, str]:
     R, C = max(1, int(prog.batch) * max(1, int(prog.m))), max(1, int(prog.n))
     n_blks, meta = (C + 63) // 64, dict(prog.metadata)
     src_a = prog.inputs[0].primary_atom if prog.inputs else TensorAtom.BF16
@@ -3159,7 +3069,7 @@ def _lower_repr_convert_kernel(prog: TileMonoidProgram, kernel_name: str, plan: 
     return em.finish_kernel(tuple(args), ret_blk)
 
 
-def _lower_recurrent_carry(prog: TileMonoidProgram, kname: str, plan: _FusedEpiloguePlan, *, tile_plan: ParetoTilePlan | None = None) -> tuple[AirKernelSpec, str]:
+def _lower_recurrent_carry(prog: TileMonoidProgram, kname: str, plan: CanonicalEpiloguePlan, *, tile_plan: ParetoTilePlan | None = None) -> tuple[AirKernelSpec, str]:
     _reject_unsupported_simt_epilogue("recurrent_carry", prog, plan)
     if tile_plan is not None:
         if int(tile_plan.num_subgroups) < 1:
@@ -3268,7 +3178,7 @@ def _lower_program_into_builder(
     want_sg8x8 = (use_matrix_units is True) or (use_matrix_units is None and bool(use_simdgroup_matrix))
 
     eff_plan = plan if plan is not None else prog.selected_plan
-    kname, ep_plan = _sanitize_ident(kernel_name or f"air_tm_{prog.name}"), _extract_epilogue_plan(prog, epilogue_expr)
+    kname, ep_plan = _sanitize_ident(kernel_name or f"air_tm_{prog.name}"), resolve_canonical_epilogue(prog, epilogue_expr)
     contracts, maps = _find_nodes(prog.fold)
     alg_cls, mk = int(prog.monoid.alg_class), prog.monoid.combine_kind
     split_stage = int(dict(prog.metadata).get("split_stage", 0))
@@ -3446,7 +3356,7 @@ def compile_tile_monoid_air_metallib(
 
 
 def _lower_chunked_c2_affine_scan_air_pair(
-    prog: TileMonoidProgram, splits: int, base_kernel_name: str, plan: _FusedEpiloguePlan,
+    prog: TileMonoidProgram, splits: int, base_kernel_name: str, plan: CanonicalEpiloguePlan,
 ) -> tuple[tuple[AirKernelSpec, str], tuple[AirKernelSpec, str]]:
     """Zero-scratch 2-stage chunked associative C2 affine scan in Metal 4 AIR."""
     if plan.emit_fwht64:
@@ -3527,7 +3437,7 @@ def compile_chunked_c2_affine_scan_air_metallib(
     if prog.monoid.combine_kind != "affine_scan":
         raise ValueError(f"Expected affine_scan monoid, got {prog.monoid.combine_kind!r}")
     c = _resolve_air_cap_for_lowering(cap, node)
-    pfx, ep_plan = _sanitize_ident(kernel_prefix or f"air_tm_c2_chunked_{prog.name}_sp{eff_splits}"), _extract_epilogue_plan(prog, epilogue_expr)
+    pfx, ep_plan = _sanitize_ident(kernel_prefix or f"air_tm_c2_chunked_{prog.name}_sp{eff_splits}"), resolve_canonical_epilogue(prog, epilogue_expr)
     (sp1, ir1), (sp2, ir2) = _lower_chunked_c2_affine_scan_air_pair(prog, eff_splits, pfx, ep_plan)
     mb = AirModuleBuilder(c, module_name="mesh_tile_monoid_c2_chunked_air")
     mb._register(sp1, ir1); mb._register(sp2, ir2)

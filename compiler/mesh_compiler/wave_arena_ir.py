@@ -179,21 +179,27 @@ class CooperativePageTablePlan:
 @dataclass(frozen=True)
 class NodePageTablePlan:
     page_table: CooperativePageTablePlan
-    total_page_table_bytes: int
     total_vram_bytes: int
     memory_budget_bytes: int | None
     fits_memory_budget: bool
-    slab_offsets: dict[str, int]
     align_bytes: int
+
+    @property
+    def total_page_table_bytes(self) -> int:
+        return int(self.page_table.total_page_table_bytes)
+
+    @property
+    def slab_offsets(self) -> dict[str, int]:
+        return dict(self.page_table.slab_offsets)
 
     def to_summary_dict(self) -> dict[str, Any]:
         return {
             "page_table": self.page_table.to_summary_dict(),
-            "total_page_table_bytes": int(self.total_page_table_bytes),
+            "total_page_table_bytes": self.total_page_table_bytes,
             "total_vram_bytes": int(self.total_vram_bytes),
             "memory_budget_bytes": self.memory_budget_bytes,
             "fits_memory_budget": bool(self.fits_memory_budget),
-            "slab_offsets": dict(self.slab_offsets),
+            "slab_offsets": self.slab_offsets,
             "align_bytes": int(self.align_bytes),
         }
 
@@ -416,7 +422,7 @@ def pack_node_page_table(
     fits = True if budget is None else total_vram <= budget
     if not fits:
         raise ValueError(f"Coupled VRAM capacity exceeded by {total_vram - (budget or 0)} bytes ({total_vram} > {budget})")
-    return NodePageTablePlan(coop, coop.total_page_table_bytes, total_vram, budget, fits, dict(coop.slab_offsets), align_i)
+    return NodePageTablePlan(coop, total_vram, budget, fits, align_i)
 
 
 __all__ = [

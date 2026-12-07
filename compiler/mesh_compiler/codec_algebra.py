@@ -54,16 +54,6 @@ class NumericalProvenance:
     @property
     def is_fp32_true(self) -> bool: return self.source_dtype == "fp32" and not self.has_bf16_downcast
 
-@dataclass(frozen=True)
-class CostParams:
-    peak_tflops: float = 0.0; bw_gBps: float = 0.0; link_gbps: float = 0.0; enc_gBps: float = 0.0
-    dec_gBps: float = 0.0; alpha_us: float = 0.0; alpha_enc_us: float = 0.0; alpha_dec_us: float = 0.0
-
-@dataclass(frozen=True)
-class QualityEvidence:
-    stratum: str = "gemma4_26b"; kl_weight: float = 0.0; kl_act: float = 0.0; kl_kv: float = 0.0; kl_router: float = 0.0
-    snr_db: float = 52.0; source_provenance: str = "bf16"
-
 class NumericsContract(str, Enum):
     BIT_EXACT, BOUNDED_ROUNDING, TRUTH_RELATIVE_REFINEMENT, APPROX_VARIANT = "bit_exact", "bounded_rounding", "truth_relative_refinement", "approx_variant"
 
@@ -1030,12 +1020,12 @@ __all__ = [
     "ATOM_INT8", "ATOM_LUT4_16", "ATOM_RVQ_27B", "ATOM_WIRE_BF16", "ATOM_ZERO", "AtomId",
     "AtomKind", "BasisKind", "BlockSplitSum", "BlockStratum",
     "CODEC_DESC_MAGIC", "CodecAtom", "CodecDescriptor", "CodecExpr", "CodecFrontierPoint",
-    "CodecSynthesisResult", "CollectiveEffect", "CostParams", "DEFAULT_MINIMAL_ACT_CODEC",
+    "CodecSynthesisResult", "CollectiveEffect", "DEFAULT_MINIMAL_ACT_CODEC",
     "DEFAULT_MINIMAL_WEIGHT_CODEC", "DYADIC_LUT2_I8", "DataDomain", "DiagonalGauge",
     "EffectSpec", "EquivalenceWitness", "IDENTITY_BASIS", "KVCacheCodec", "KVViewMode", "KVViewSpec",
     "KernelScope", "LoweringCertificate", "LutKind", "MemScope", "MixedRadixPack", "NoFeasiblePlanError",
     "NumericalProvenance", "NumericsContract", "OperatorMoments", "OrthoBasis", "OrthoKind",
-    "OrthoWrap", "QualityEvidence", "RAD_FWHT64_BASIS", "RecurrentCarryCodec", "ResidualCode",
+    "OrthoWrap", "RAD_FWHT64_BASIS", "RecurrentCarryCodec", "ResidualCode",
     "RoundingMode", "ScaleFmt", "ShardSpec", "SparseDtype", "SparseOutlierSplit", "StreamLutCode",
     "SubspaceSplitSum", "TensorMoments", "UnwrappedCodecExpr",
     "WireCodecExpr", "WorkloadContract", "adjoint_codec_expr", "antithetic_fwht64_basis",

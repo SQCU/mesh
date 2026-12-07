@@ -241,9 +241,13 @@ class MetalBuffer(_MetalHandle):
 
     _closed_label = "MetalBuffer"
 
-    def __init__(self, handle: int, nbytes: int, ptr: int, *, base_offset: int = 0, owns_handle: bool = True, mesh0_owner: tuple[_Mesh0Allocator, int, int] | None = None) -> None:
+    def __init__(
+        self, handle: int, nbytes: int, ptr: int, *, base_offset: int = 0, owns_handle: bool = True,
+        mesh0_owner: tuple[_Mesh0Allocator, int, int] | None = None, mesh0_base_page: int | None = None,
+    ) -> None:
         super().__init__(handle, owns_handle=owns_handle)
         self.nbytes, self.ptr, self.base_offset, self._mesh0_owner = int(nbytes), int(ptr), int(base_offset), mesh0_owner
+        self._mesh0_base_page: int | None = mesh0_owner[1] if mesh0_owner is not None else mesh0_base_page
 
     @property
     def gpu_address(self) -> int:
@@ -251,15 +255,22 @@ class MetalBuffer(_MetalHandle):
 
     @property
     def is_mesh0_backed(self) -> bool:
-        return self._mesh0_owner is not None
+        return self._mesh0_base_page is not None
 
     @property
     def mesh0_base_page(self) -> int | None:
-        return self._mesh0_owner[1] if self._mesh0_owner is not None else None
+        return self._mesh0_base_page
 
     def _check_range(self, op: str, offset: int, length: int) -> None:
         if offset < 0 or length < 0 or offset + length > self.nbytes:
             raise ValueError(f"{op} [{offset}, {offset + length}) exceeds {self.nbytes}")
+
+    def slice(self, byte_offset: int, nbytes: int) -> MetalBuffer:
+        """Return a non-owning sub-buffer view at ``byte_offset`` (4KB-aligned views inherit ``mesh0_base_page``)."""
+        off, sz = int(byte_offset), int(nbytes)
+        self._check_range("slice", off, sz)
+        sub_page = (self._mesh0_base_page + (off // _MESH_PAGE_BYTES)) if (self._mesh0_base_page is not None and (off % _MESH_PAGE_BYTES) == 0) else None
+        return MetalBuffer(self.handle, sz, self.ptr + off, base_offset=self.base_offset + off, owns_handle=False, mesh0_owner=None, mesh0_base_page=sub_page)
 
     def copy_from_bytes(self, data: bytes | bytearray | memoryview, offset: int = 0) -> None:
         raw = data if isinstance(data, bytes) else bytes(data)

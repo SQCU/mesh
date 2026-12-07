@@ -112,8 +112,6 @@ class InterconnectLink:
 PCIE5_X16_P2P_LINK = InterconnectLink("pcie5_p2p_0", "pcie_p2p", 56.0, 2.5, True, 8, write_bw_gbs=56.0, read_bw_gbs=22.0, preferred_mechanism=TransferMechanism.POSTED_P2P_WRITE, sync_domain=SyncDomain.SYS_RELEASE_ACQUIRE)
 _TB5_PROF = resolve_transport_profile(80_000_000_000, "direct-nhi")
 TB5_MESH0_RDMA_LINK = InterconnectLink("mesh0_one_sided_0", getattr(_TB5_PROF, "transport", "direct-nhi"), _TB5_PROF.rate_gbs, _TB5_PROF.latency_us, True, 8, write_bw_gbs=_TB5_PROF.rate_gbs, read_bw_gbs=_TB5_PROF.rate_gbs, preferred_mechanism=TransferMechanism.TB5_MESH0_RDMA_WRITE, sync_domain=SyncDomain.MTL_SHARED_EVENT)
-@dataclass(frozen=True)
-class VirtualChannel: link_id: str; vc_id: int; ring_slots: int = 2
 
 # 2. TileTransferEdge, Ortho Cancellation, C2 Prefix Scan, & Adjoint Functor
 
@@ -815,7 +813,7 @@ __all__ = [
     "CollectiveOp", "CollectiveStagePlan", "CollectiveStageToken", "InterconnectFabric", "InterconnectLink",
     "LinearTypestateError", "MemorySpace", "OrthoTransformKind", "PCIE5_X16_P2P_LINK", "Placement", "RowOpKind",
     "StageFlowSlice", "StratumPackKind", "SyncDomain", "TB5_MESH0_RDMA_LINK", "TileIndexMap", "TileIndexMapKind",
-    "TileOpExpr", "TileStageToken", "TileTransferEdge", "TransferMechanism", "VirtualChannel",
+    "TileOpExpr", "TileStageToken", "TileTransferEdge", "TransferMechanism",
     "WIRE_CODEC_BF16", "WIRE_CODEC_HAD6_PK", "WIRE_CODEC_HAD8", "WIRE_CODEC_HAD8_GATHER", "WIRE_CODEC_RAW_U8",
     "WireCodecSpec", "adjoint_collective_op", "adjoint_tile_transfer_edge",
     "ir_ortho", "ir_pack", "ir_row_op", "ir_source", "solve_collective_execution_plan", "solve_fabric_rank_permutation", "verify_disjoint_aliases",

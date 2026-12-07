@@ -125,7 +125,7 @@ def _validate_restricted_epilogue(
 ) -> EpilogueSpec | None:
     """Validate and extract epilogue via ``resolve_canonical_epilogue``; fail closed on unsupported ops."""
     ep_plan: CanonicalEpiloguePlan = resolve_canonical_epilogue(prog)
-    ep_params, expr_k, ep_ops, act = dict(prog.epilogue.params), ep_plan.expr_kind, ep_plan.op_kinds, ep_plan.act or ""
+    expr_k, ep_ops, act = ep_plan.expr_kind, ep_plan.op_kinds, ep_plan.act or ""
     if ep_plan.has_residual: raise ValueError(f"{isa.value} does not support fused residual/beta/accum epilogue (beta={ep_plan.beta!r})")
     if ep_plan.has_bias: raise ValueError(f"{isa.value} does not support fused bias epilogue")
     if ep_plan.ortho_transform is not None: raise ValueError(f"{isa.value} does not support fused ortho_transform epilogue")
@@ -143,13 +143,10 @@ def _validate_restricted_epilogue(
     if expr_k not in allowed_expr_kinds: raise ValueError(f"{isa.value} does not support epilogue expr_kind={expr_k!r}")
     if ep_ops: raise ValueError(f"{isa.value} does not support fused epilogue ops={ep_ops!r}")
     if act: raise ValueError(f"{isa.value} does not support fused epilogue activation={act!r}")
-    is_attn_isa = isa is LoweringISA.APPLE_AIR_NAX_ATTN
-    if (float(ep_params.get("softcap", 0.0) or 0.0) if is_attn_isa else ep_plan.softcap) != 0.0:
+    if ep_plan.softcap != 0.0:
         raise ValueError(f"{isa.value} does not support fused epilogue softcap")
-    ep_alpha = float(ep_params["alpha"]) if ep_params.get("alpha") is not None else (float(ep_params["scale"]) if ep_params.get("scale") is not None else 1.0)
-    eff_alpha = ep_alpha if is_attn_isa else ep_plan.alpha
-    if not allow_alpha_only and eff_alpha != 1.0:
-        raise ValueError(f"{isa.value} does not support fused epilogue scale={eff_alpha!r}")
+    if not allow_alpha_only and ep_plan.alpha != 1.0:
+        raise ValueError(f"{isa.value} does not support fused epilogue scale={ep_plan.alpha!r}")
     return None
 
 def _emit_apple_air_nax_gemm(prog: TileMonoidProgram, plan: ParetoTilePlan, node: NodeArch, *, ks4: bool) -> LoweredDispatchArtifact:
@@ -442,14 +439,23 @@ def solve_and_lower(prog: TileMonoidProgram, node: NodeArch, *, measure_fn: Call
 
 @dataclass(frozen=True)
 class LoweredSolvedGraph:
-    node_sku: str; solved_graph: Any; artifacts: tuple[tuple[str, LoweredDispatchArtifact], ...]
-    total_est_us: float; total_arena_bytes: int; fused_seam_count: int; materialized_seam_count: int
+    solved_graph: Any; artifacts: tuple[tuple[str, LoweredDispatchArtifact], ...]; total_est_us: float
     solver_ledger: SolverLedger = EMPTY_SOLVER_LEDGER
 
     def __post_init__(self) -> None:
         require_solver_ledger(self.solver_ledger, context="LoweredSolvedGraph")
         if (parent := getattr(self.solved_graph, "solver_ledger", None)) is not None:
             self.solver_ledger.assert_preserves(parent, pass_name="LoweredSolvedGraph")
+
+    @property
+    def node_sku(self) -> str: return str(getattr(self.solved_graph, "node_sku", ""))
+    @property
+    def total_arena_bytes(self) -> int: return int(getattr(self.solved_graph, "total_arena_bytes", 0))
+    @property
+    def fused_seam_count(self) -> int: return int(getattr(self.solved_graph, "fused_seam_count", 0))
+    @property
+    def materialized_seam_count(self) -> int: return int(getattr(self.solved_graph, "materialized_seam_count", 0))
+    def recover_source(self) -> Any: return self.solved_graph.recover_source()
 
 
 def lower_solved_tile_graph(solved: SolvedTileGraph, node: NodeArch, *, measure_fn: Callable[[Any], float] | None = None) -> LoweredSolvedGraph:
@@ -474,7 +480,7 @@ def lower_solved_tile_graph(solved: SolvedTileGraph, node: NodeArch, *, measure_
     else:
         total_est_us = float(solved.dp_plan.total_est_us)
         out_solved = solved if all(u is o for u, o in zip(updated_ops, solved.ops)) else replace(solved, ops=tuple(updated_ops))
-    return LoweredSolvedGraph(node.sku_id, out_solved, tuple(lowered), total_est_us, int(out_solved.total_arena_bytes), int(out_solved.fused_seam_count), int(out_solved.materialized_seam_count), solver_ledger=out_solved.solver_ledger)
+    return LoweredSolvedGraph(out_solved, tuple(lowered), total_est_us, solver_ledger=out_solved.solver_ledger)
 
 
 __all__ = [

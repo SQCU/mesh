@@ -53,39 +53,15 @@ from .algebra import ALG_C0_COMM, ALG_C1_LIFTED, ALG_C2_INTERVAL, ALG_NONE
 from .basis_gauge_types import IDENTITY_BASIS, RAD_FWHT64_BASIS, OrthoBasis, OrthoKind
 from .solver_ledger import EMPTY_SOLVER_LEDGER, SolverLedger, require_solver_ledger
 from .codec_algebra import (
-    ATOM_INT8, ATOM_RVQ_27B, ATOM_WIRE_BF16, DEFAULT_MINIMAL_ACT_CODEC, CodecExpr,
+    DEFAULT_MINIMAL_ACT_CODEC, CodecExpr,
     CollectiveEffect, DataDomain, EffectSpec, EquivalenceWitness, KernelScope, KVViewMode,
     KVViewSpec, LoweringCertificate, MemScope, NoFeasiblePlanError, NumericalProvenance,
-    NumericsContract, OrthoWrap, ShardSpec, WorkloadContract, effects_conflict,
+    NumericsContract, ShardSpec, WorkloadContract, effects_conflict,
     lower_expr_to_descriptor,
 )
 
 # ============================================================================
-# 1. Paged KV Policy
-# ============================================================================
-
-
-@dataclass(frozen=True)
-class MixedKVPolicy:
-    """Factored heterogeneous paged-KV codec policy over ``CodecExpr``."""
-
-    bos_codec: CodecExpr = ATOM_WIRE_BF16
-    hot_codec: CodecExpr = OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT8)
-    cold_codec: CodecExpr = OrthoWrap(RAD_FWHT64_BASIS, ATOM_RVQ_27B)
-    hot_window_pages: int = 8
-    column_split_hi_blocks: int = 1
-    compact_slots: bool = False
-
-    def codec_for_page(self, page_idx: int, total_pages: int, *, has_bos: bool = False) -> CodecExpr:
-        if has_bos or page_idx == 0:
-            return self.bos_codec
-        if total_pages - page_idx <= self.hot_window_pages:
-            return self.hot_codec
-        return self.cold_codec
-
-
-# ============================================================================
-# 2. Canonical Factored MeshIRGraph Data Structures
+# 1. Canonical Factored MeshIRGraph Data Structures
 # ============================================================================
 
 _GLOBAL_FENCE_SCOPES = frozenset({"SYSTEM", "ALL", "GLOBAL", "BARRIER"})
@@ -546,7 +522,7 @@ __all__ = sorted({
     "ALG_C0_COMM", "ALG_C1_LIFTED", "ALG_C2_INTERVAL", "ALG_NONE", "CodecDescriptor", "CodecExpr",
     "CollectiveEffect", "DEFAULT_MINIMAL_ACT_CODEC", "DataDomain", "EffectSpec",
     "EquivalenceWitness", "IDENTITY_BASIS", "IRNode", "IRValue", "KVViewMode",
-    "KVViewSpec", "KernelScope", "LoweringCertificate", "MemScope", "MeshIRGraph", "MixedKVPolicy",
+    "KVViewSpec", "KernelScope", "LoweringCertificate", "MemScope", "MeshIRGraph",
     "NoFeasiblePlanError", "NumericalProvenance", "NumericsContract", "OrthoBasis", "OrthoKind",
     "PassBuildPartialOrderAndEffects", "PassHoistTransientBuffers", "PassVerifyTypedDomains",
     "RAD_FWHT64_BASIS", "ShardSpec", "WorkloadContract", "effects_conflict",

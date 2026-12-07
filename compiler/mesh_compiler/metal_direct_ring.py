@@ -25,6 +25,7 @@ from .air_emitter import (
     compile_air_metallib,
 )
 from .air_target import AirCapability, resolve_air_capability
+from .wave_arena_ir import CooperativePageTablePlan, PersistentStatePort, ProgramPageTableEntry, pack_cooperative_page_table
 
 _MTL_PAGE_ALIGN = 16384
 _MESH_PORTS = 8
@@ -106,6 +107,7 @@ class DirectRingCrossing:
     pub_done_bufs: tuple[Any, ...]; await_cfg_bufs: tuple[Any, ...]; page_slot_buf: Any
     strip_plans: tuple[tuple[_GenStripPlan, ...], ...]; relay_bufs: tuple[Any, ...] = ()
     is_aot_nhi: bool = True; wire_codec: str = "bf16"; sync_contract: Any = None
+    slab_buf: Any = None; page_table_plan: CooperativePageTablePlan | None = None
 
 
 def _bind_mesh0_aot_symbols(lib: ctypes.CDLL, ctx_ptr_ty: Any) -> None:
@@ -407,56 +409,93 @@ class Mesh0AotSession:
                 for pg in range(int(sl.page_start), min(shard_pages, int(sl.page_start) + int(sl.page_count))):
                     page_slot_map[p_slot * shard_pages + pg] = sid
 
-        page_slot_buf = self._device.alloc_buffer(max(256, len(page_slot_map) * 4))
-        page_slot_buf.copy_from_bytes(struct.pack(f"<{len(page_slot_map)}I", *page_slot_map))
-        tx_bufs = tuple(self._device.alloc_buffer(tx_pages * _MESH_PAGE_BYTES) for _ in range(self.gen_slots))
+        tx_events, rx_events = [], []
+        for sl in flow_slices:
+            path = sl.path_ranks
+            if self.rank not in path:
+                continue
+            pos = path.index(self.rank)
+            is_src, is_dst = (pos == 0), (pos == len(path) - 1)
+            is_relay = not is_src and not is_dst
+            s_r, d_r, st, sid = int(sl.src_rank), int(sl.dst_rank), int(sl.strip_idx), int(sl.slot_id)
+            spg, npg, spb = int(sl.page_start), int(sl.page_count), int(sl.src_page_base)
+            if is_src or is_relay:
+                nxt = int(path[pos + 1])
+                if not (out_ports := self._rank_direct_ports.get(nxt, ())):
+                    raise RuntimeError(f"Solved path hop {self.rank}->{nxt} has 0 live AOT ports")
+                tx_events.append((pos, s_r, d_r, st, sid, nxt, int(sl.cable_indices[pos]) % len(out_ports), spb, spg, npg, is_relay))
+            if is_dst or is_relay:
+                prv = int(path[pos - 1])
+                if not (in_ports := self._rank_direct_ports.get(prv, ())):
+                    raise RuntimeError(f"Solved path hop {prv}->{self.rank} has 0 live AOT ports")
+                rx_events.append((pos - 1, s_r, d_r, st, sid, prv, int(sl.cable_indices[pos - 1]) % len(in_ports), spg, npg, is_relay))
+        tx_events.sort(key=lambda e: e[:5])
+        rx_events.sort(key=lambda e: e[:5])
+
+        # Pack ALL crossing buffers (DMA TX/RX/trailers/relay + GPU control) into ONE cooperative page-table slab.
+        page_slot_sz = max(256, len(page_slot_map) * 4)
         total_rx_trailer_bytes = max(_MESH_PAGE_BYTES, ((max(1, n_rx_peers) * slots_per_peer * _AOT_TRAILER_BYTES + _MESH_PAGE_BYTES - 1) // _MESH_PAGE_BYTES) * _MESH_PAGE_BYTES)
+        n_non_relay_tx = sum(1 for e in tx_events if not e[10])
+        pub_cfg_sz = max(256, (6 + 2 * strip_count + 3 * n_non_relay_tx) * 4)
+        pub_done_sz = max(256, strip_count * 64)
+        va_sz = max(256, n_rx_peers * 8)
+        def _port(pid: str, sz: int, al: int) -> PersistentStatePort:
+            return PersistentStatePort(pid, pid, pid, sz, align_bytes=al)
+
+        ports: list[PersistentStatePort] = [_port("page_slot", page_slot_sz, 256)]
+        for g in range(self.gen_slots):
+            ports.extend((
+                _port(f"tx_{g}", tx_pages * _MESH_PAGE_BYTES, _MESH_PAGE_BYTES),
+                _port(f"tx_tr_{g}", _MESH_PAGE_BYTES, _MESH_PAGE_BYTES),
+                _port(f"rx_tr_{g}", total_rx_trailer_bytes, _MESH_PAGE_BYTES),
+            ))
+            for p_idx in range(n_rx_peers):
+                ports.append(_port(f"rx_{g}_{p_idx}", shard_pages * _MESH_PAGE_BYTES, _MESH_PAGE_BYTES))
+            if n_rx_peers >= 2:
+                ports.append(_port(f"rx_va_{g}", va_sz, 256))
+            for r_idx, ev in enumerate(tx_events):
+                if ev[10]:
+                    ports.append(_port(f"relay_{g}_{r_idx}", (ev[9] + 1) * _MESH_PAGE_BYTES, _MESH_PAGE_BYTES))
+            ports.extend((
+                _port(f"pub_cfg_{g}", pub_cfg_sz, 256),
+                _port(f"pub_done_{g}", pub_done_sz, 256),
+                _port(f"await_cfg_{g}", 256, 256),
+            ))
+        pt_plan = pack_cooperative_page_table(
+            (ProgramPageTableEntry(f"crossing_{len(self.crossings)}_{op_id}", 0, (), (), tuple(ports)),),
+            page_bytes=_MESH_PAGE_BYTES,
+        )
+        slab_buf = self._device.alloc_buffer(pt_plan.total_page_table_bytes)
+        po = pt_plan.persistent_offsets
+
+        def _slice(pid: str, sz: int) -> Any:
+            return slab_buf.slice(po[pid], sz)
+
+        page_slot_buf = _slice("page_slot", page_slot_sz)
+        page_slot_buf.copy_from_bytes(struct.pack(f"<{len(page_slot_map)}I", *page_slot_map))
+        tx_bufs = tuple(_slice(f"tx_{g}", tx_pages * _MESH_PAGE_BYTES) for g in range(self.gen_slots))
+        if n_rx_peers >= 2:
+            self._rx_resident_bufs.append(slab_buf)
+            self._rx_resident_cache = None
 
         rx_bufs, rx_peer_va_bufs, tx_trailer_bufs, rx_trailer_bufs = [], [], [], []
         pub_cfg_bufs, pub_done_bufs, await_cfg_bufs, strip_plans_all, relay_bufs_all = [], [], [], [], []
 
         for g in range(self.gen_slots):
             tx_p0 = _require_page(tx_bufs[g], "TX")
-            tx_tr = self._device.alloc_buffer(_MESH_PAGE_BYTES)
-            tx_tr.copy_from_bytes(b"\x00" * 64)
-            rx_tr = self._device.alloc_buffer(total_rx_trailer_bytes)
-            rx_tr.copy_from_bytes(b"\x00" * total_rx_trailer_bytes)
+            tx_tr = _slice(f"tx_tr_{g}", _MESH_PAGE_BYTES)
+            rx_tr = _slice(f"rx_tr_{g}", total_rx_trailer_bytes)
             tx_tr_p0, rx_tr_p0 = _require_page(tx_tr, "trailer"), _require_page(rx_tr, "trailer")
 
-            g_rx_peers = tuple(self._device.alloc_buffer(shard_pages * _MESH_PAGE_BYTES) for _ in range(n_rx_peers))
+            g_rx_peers = tuple(_slice(f"rx_{g}_{p_idx}", shard_pages * _MESH_PAGE_BYTES) for p_idx in range(n_rx_peers))
             if n_rx_peers >= 2:
-                va_buf = self._device.alloc_buffer(max(256, n_rx_peers * 8))
+                va_buf = _slice(f"rx_va_{g}", va_sz)
                 va_buf.copy_from_bytes(struct.pack(f"<{n_rx_peers}Q", *(int(b.gpu_address) for b in g_rx_peers)))
                 rx_peer_va_bufs.append(va_buf)
-                self._rx_resident_bufs.extend(g_rx_peers)
-                self._rx_resident_cache = None
 
             strip_pushes: list[list[tuple[int, int]]] = [[] for _ in range(strip_count)]
-            tx_events, rx_events = [], []
-            for sl in flow_slices:
-                path = sl.path_ranks
-                if self.rank not in path:
-                    continue
-                pos = path.index(self.rank)
-                is_src, is_dst = (pos == 0), (pos == len(path) - 1)
-                is_relay = not is_src and not is_dst
-                s_r, d_r, st, sid = int(sl.src_rank), int(sl.dst_rank), int(sl.strip_idx), int(sl.slot_id)
-                spg, npg, spb = int(sl.page_start), int(sl.page_count), int(sl.src_page_base)
-                if is_src or is_relay:
-                    nxt = int(path[pos + 1])
-                    if not (out_ports := self._rank_direct_ports.get(nxt, ())):
-                        raise RuntimeError(f"Solved path hop {self.rank}->{nxt} has 0 live AOT ports")
-                    tx_events.append((pos, s_r, d_r, st, sid, nxt, int(sl.cable_indices[pos]) % len(out_ports), spb, spg, npg, is_relay))
-                if is_dst or is_relay:
-                    prv = int(path[pos - 1])
-                    if not (in_ports := self._rank_direct_ports.get(prv, ())):
-                        raise RuntimeError(f"Solved path hop {prv}->{self.rank} has 0 live AOT ports")
-                    rx_events.append((pos - 1, s_r, d_r, st, sid, prv, int(sl.cable_indices[pos - 1]) % len(in_ports), spg, npg, is_relay))
-            tx_events.sort(key=lambda e: e[:5])
-            rx_events.sort(key=lambda e: e[:5])
-
             relay_stg: dict[tuple[int, int, int, int], tuple[int, int, int, int, int]] = {}
-            for _pos, s_r, d_r, st, sid, nxt, out_cab, spb, spg, npg, is_relay in tx_events:
+            for r_idx, (_pos, s_r, d_r, st, sid, nxt, out_cab, spb, spg, npg, is_relay) in enumerate(tx_events):
                 out_port = self._rank_direct_ports[nxt][out_cab]
                 tx_list = self._port_tx_ops_by_gen[out_port][g]
                 local_tx_idx = len(tx_list)
@@ -464,7 +503,7 @@ class Mesh0AotSession:
                     tx_list.append(_MeshAotTxOp(tx_p0 + spb + spg, npg, 0, tx_tr_p0, 0))
                     strip_pushes[st].append((out_port, local_tx_idx))
                 else:
-                    stg_buf = self._device.alloc_buffer((npg + 1) * _MESH_PAGE_BYTES)
+                    stg_buf = _slice(f"relay_{g}_{r_idx}", (npg + 1) * _MESH_PAGE_BYTES)
                     relay_bufs_all.append(stg_buf)
                     stg_p0 = _require_page(stg_buf, "relay")
                     tx_list.append(_MeshAotTxOp(stg_p0, npg, 0, stg_p0 + npg, 0))
@@ -488,9 +527,9 @@ class Mesh0AotSession:
             tx_trailer_bufs.append(tx_tr)
             rx_trailer_bufs.append(rx_tr)
             strip_plans_all.append(g_plans)
-            pub_cfg_bufs.append(self._device.alloc_buffer(max(256, (6 + 2 * strip_count + 3 * sum(len(sp.pushes) for sp in g_plans)) * 4)))
-            pub_done_bufs.append(self._device.alloc_buffer(max(256, strip_count * 64)))
-            await_cfg_bufs.append(self._device.alloc_buffer(256))
+            pub_cfg_bufs.append(_slice(f"pub_cfg_{g}", pub_cfg_sz))
+            pub_done_bufs.append(_slice(f"pub_done_{g}", pub_done_sz))
+            await_cfg_bufs.append(_slice(f"await_cfg_{g}", 256))
 
         crossing = DirectRingCrossing(
             len(self.crossings), op_id, ck, fused_producer_op_id, in_b, out_b, shard_bytes, shard_bytes, int(total_elems),
@@ -498,7 +537,7 @@ class Mesh0AotSession:
             expected_tgs_per_strip, row_tiles_per_strip, n_rx_peers, slots_per_peer, tx_bufs, tuple(rx_bufs),
             tuple(rx_peer_va_bufs), tuple(tx_trailer_bufs), tuple(rx_trailer_bufs), tuple(pub_cfg_bufs),
             tuple(pub_done_bufs), tuple(await_cfg_bufs), page_slot_buf, tuple(strip_plans_all), tuple(relay_bufs_all),
-            True, wc, getattr(stage_plan, "sync_contract", None),
+            True, wc, getattr(stage_plan, "sync_contract", None), slab_buf, pt_plan,
         )
         self.crossings.append(crossing)
         return crossing
@@ -575,11 +614,8 @@ class Mesh0AotSession:
                 self._lib.mesh_aot_release_ports(ctypes.byref(self._ctx), (_u32 * len(self._all_aot_ports))(*self._all_aot_ports), len(self._all_aot_ports))
                 self._aot_acquired = False
         for cr in self.crossings:
-            for bgroup in (cr.tx_bufs, cr.rx_peer_va_bufs, cr.tx_trailer_bufs, cr.rx_trailer_bufs, cr.pub_cfg_bufs, cr.pub_done_bufs, cr.await_cfg_bufs, cr.relay_bufs, *cr.rx_bufs):
-                for b in bgroup:
-                    b.close()
-            if cr.page_slot_buf is not None:
-                cr.page_slot_buf.close()
+            if cr.slab_buf is not None:
+                cr.slab_buf.close()
         self.crossings.clear()
         self._rx_resident_bufs.clear()
         self._rx_resident_cache = None

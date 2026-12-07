@@ -592,10 +592,6 @@ def _solve_monoid_split_factor(prog: TileMonoidProgram, node: NodeArch, bm: int,
         cand *= 2
     return best
 
-def pass_factor_monoid_fold(prog: TileMonoidProgram, node: NodeArch) -> TileMonoidProgram:
-    s = max(1, int(prog.selected_plan.split_factor)) if prog.selected_plan is not None else _solve_monoid_split_factor(prog, node, 64 if prog.m >= 64 else 32, 64 if prog.n >= 64 else 32, max(32, prog.fold.tile_size))
-    return replace(prog, fold=replace(prog.fold, split_factor=s, requires_combine=(s > 1)))
-
 @dataclass(frozen=True)
 class SplitReductionPlan:
     original_prog: TileMonoidProgram; splits: int; axis: str; partition_ranges: tuple[tuple[int, int], ...]
@@ -891,18 +887,26 @@ class CanonicalEpiloguePlan:
     direct_ring_publish: bool; is_identity: bool; is_scalar_only: bool; has_non_trivial_ops: bool
     rad_sign_mask: int = 0; has_fwht64: bool = False
 
+    @property
+    def scale(self) -> float: return self.alpha
+
 def _monoid_is_had64_homomorphic(monoid: MonoidSpec) -> bool:
     return monoid.combine_kind in ("sum", "online_softmax", "online_lse") or (monoid.combine_kind == "affine_scan" and bool(monoid.is_block_scalar_gain))
 
-def resolve_canonical_epilogue(prog: TileMonoidProgram) -> CanonicalEpiloguePlan:
+def resolve_canonical_epilogue(prog: TileMonoidProgram, epilogue_expr: Any = None) -> CanonicalEpiloguePlan:
     """Resolve all epilogue parameters, activations, FWHT64 flags, and eligibility predicates once."""
     ep, meta, expr_k = dict(prog.epilogue.params), dict(prog.metadata), str(getattr(prog.epilogue, "expr_kind", "") or "").strip().lower()
     raw_ops = [x for src in (ep.get("ops"), ep.get("epilogue_ops"), ep.get("epilogue_op_kinds"), meta.get("epilogue_ops"), meta.get("epilogue_op_kinds")) if src for x in (src if isinstance(src, (tuple, list)) else (src,))]
     op_kinds = tuple(dict.fromkeys(k for item in raw_ops if (k := str(getattr(item, "expr_kind", item) or "").strip().lower())))
     _al = lambda d: float(d["alpha"]) if d.get("alpha") is not None else (float(d["scale"]) if d.get("scale") is not None else 1.0)
-    alpha = ep_a if (ep_a := _al(ep)) != 1.0 else _al(meta)
+    if prog.monoid.combine_kind == "online_softmax":
+        alpha, softcap = _al(ep), float(ep.get("softcap", 0.0) or 0.0)
+    elif prog.kind == "pointwise":
+        alpha, softcap = 1.0, 0.0
+    else:
+        alpha = ep_a if (ep_a := _al(ep)) != 1.0 else _al(meta)
+        softcap = ep_sc if (ep_sc := float(ep.get("softcap", 0.0) or 0.0)) != 0.0 else float(meta.get("softcap", 0.0) or 0.0)
     beta = float(ep.get("beta", meta.get("beta", 0.0)) or 0.0)
-    softcap = ep_sc if (ep_sc := float(ep.get("softcap", 0.0) or 0.0)) != 0.0 else float(meta.get("softcap", 0.0) or 0.0)
     has_bias = bool(ep.get("has_bias", False)) or bool(meta.get("has_bias", False))
     has_residual = bool(ep.get("has_residual", False)) or bool(meta.get("has_residual", False)) or bool(ep.get("has_accum", False)) or bool(meta.get("has_accum", False)) or (beta != 0.0)
     ortho_transform = ep.get("ortho_transform", meta.get("ortho_transform", None))
@@ -912,7 +916,6 @@ def resolve_canonical_epilogue(prog: TileMonoidProgram) -> CanonicalEpiloguePlan
         if not eff_act: eff_act = expr_k
         elif eff_act != expr_k: act_conflict = True
     if not eff_act and len(op_kinds) == 1 and op_kinds[0] in _NAX_SCALAR_ACTS: eff_act = op_kinds[0]
-    act = eff_act or None
     walsh_row, rad_sign_mask = int(ep.get("walsh_row", meta.get("walsh_row", 0)) or 0) & 63, int(ep.get("rad_sign_mask", meta.get("rad_sign_mask", 0)) or 0) & ((1 << 64) - 1)
     has_fwht64 = (
         bool(ep.get("emit_fwht64", meta.get("emit_fwht64", False))) or bool(meta.get("needs_fwht", False))
@@ -925,6 +928,33 @@ def resolve_canonical_epilogue(prog: TileMonoidProgram) -> CanonicalEpiloguePlan
         for edge in getattr(prog.fabric_schedule, "edges", ()):
             if edge.wire_codec.basis == "fwht64": has_fwht64 = True
             if edge.skip_encode_fwht or edge.skip_decode_fwht: skip_fwht = True
+    if epilogue_expr is not None:
+        for st in epilogue_expr.stages():
+            pd, op = st.param_dict(), st.op.lower()
+            if op == "ortho":
+                if str(pd.get("kind", "")).lower() == OrthoTransformKind.FWHT64.value:
+                    has_fwht64, walsh_row = True, int(pd.get("walsh_row", walsh_row)) & 63
+                skip_fwht = skip_fwht or bool(pd.get("skip_fwht", False))
+            elif op in ("wire_encode", "wire_decode"):
+                codec = str(pd.get("codec", "")).lower()
+                has_fwht64 = has_fwht64 or ("had" in codec or "fwht" in codec)
+                skip_fwht = skip_fwht or bool(pd.get("skip_fwht", False))
+            elif op == "skip_fwht": has_fwht64, skip_fwht = True, bool(pd.get("skip_fwht", True))
+            elif op == "scale": alpha *= float(pd.get("scale", pd.get("alpha", pd.get("value", 1.0))))
+            elif op == "softcap": softcap = float(pd.get("softcap", pd.get("cap", pd.get("value", softcap))))
+            elif op in ("act", "activation"): eff_act = str(pd.get("act", pd.get("kind", eff_act)) or "").strip().lower()
+            elif op in _NAX_SCALAR_ACTS: eff_act = op
+            elif op in ("bias", "add_bias"): has_bias = True
+            elif op in ("residual", "add_residual", "residual_add"):
+                has_residual = True
+                if "beta" in pd: beta = float(pd["beta"])
+            elif op == "row_op" and bool(pd.get("has_residual", False)): has_residual = True
+            elif op == "monoid_fold" and str(pd.get("basis", "")).lower() == "had64": has_fwht64 = skip_fwht = True
+            if "softcap" in pd and op != "softcap": softcap = float(pd["softcap"])
+            if "act" in pd and op not in ("act", "activation"): eff_act = str(pd["act"] or "").strip().lower()
+            if bool(pd.get("skip_fwht", False)): has_fwht64 = skip_fwht = True
+    act = eff_act or None
+    if has_residual and beta == 0.0: beta = 1.0
     if skip_fwht and not _monoid_is_had64_homomorphic(prog.monoid): skip_fwht = False
     direct_ring_publish = bool(ep.get("direct_ring_publish", meta.get("direct_ring_publish", False))) or (str(ep.get("publish_mode", meta.get("publish_mode", ""))).strip().upper() == "DIRECT_RING")
     is_scalar_only = (not has_bias and not has_residual and ortho_transform is None and not act_conflict and (expr_k in _TRIVIAL_EPILOGUE_EXPR_KINDS or expr_k in _NAX_SCALAR_ACTS) and (act is None or act in _NAX_SCALAR_ACTS) and all(op in _NAX_SCALAR_ACTS for op in op_kinds) and len(op_kinds) <= 1 and (act is None or all(op == act for op in op_kinds)))
@@ -1372,12 +1402,6 @@ def adjoint_tile_monoid_program(prog: TileMonoidProgram) -> TileMonoidProgram:
     has_stale = bool(prog.selected_plan is not None or prog.pareto_frontier or prog.sram_layouts or prog.uniform_values or prog.lane_values or prog.async_schedule or prog.alias_slices or prog.collective_schedule or prog.fabric_schedule is not None or prog.est_exposed_comm_us != 0.0)
     return replace(prog, **clear_sched) if has_stale else prog
 
-class TileMachineBackend(Protocol):
-    node: NodeArch
-    def mma_morphism(self, spec: MmaUnitSpec, lane_id: int) -> tuple[tuple[int, int], ...]: ...
-    def derive_row_reduce_xor_masks(self, spec: MmaUnitSpec) -> tuple[int, ...]: ...
-    def lower_plan_descriptor(self, prog: TileMonoidProgram) -> dict[str, Any]: ...
-
 def derive_row_reduce_xor_masks_from_morphism(warp_size: int, mma_morphism_fn: Callable[[int], tuple[tuple[int, int], ...]]) -> tuple[int, ...]:
     r2l: dict[int, set[int]] = {}
     for lane in range(warp_size):
@@ -1429,7 +1453,7 @@ __all__ = [
     "LayoutMorphism", "LinearTypestateError", "LoweringISA", "MapCoordNode", "MixedRadixSpec", "MonoidFoldNode", "MonoidSpec",
     "OrthoTransformKind", "ParetoTilePlan", "Placement", "RaggedExtent", "RowOpKind", "SM120TileBackend", "SM120_TILE_ALGEBRA",
     "SplitReductionPlan", "StratumMmaOp", "StratumPackKind", "SyncDomain", "TB5_MESH0_RDMA_LINK", "TensorType",
-    "TileMachineBackend", "TileMonoidProgram", "TileOpExpr", "TileRegion", "TileStageToken", "TileTransferEdge",
+    "TileMonoidProgram", "TileOpExpr", "TileRegion", "TileStageToken", "TileTransferEdge",
     "TransferMechanism", "Uniformity", "WIRE_CODEC_BF16", "WIRE_CODEC_HAD6_PK", "WIRE_CODEC_HAD8",
     "_is_apple_gpu_node", "adjoint_tile_monoid_program", "adjoint_tile_transfer_edge",
     "affine_scan_monoid", "compile_tile_monoid_program", "derive_row_reduce_xor_masks_from_morphism", "factorize_matmul_dims",
@@ -1438,7 +1462,7 @@ __all__ = [
     "lift_recurrent_carry_to_tile_ir", "lift_repr_convert_to_tile_ir", "lift_rms_norm_to_tile_ir", "lift_rope_to_tile_ir",
     "lift_streaming_softmax_to_tile_ir", "lift_welford_to_tile_ir", "matrix_scan_monoid", "online_lse_monoid",
     "online_softmax_monoid", "pass_elaborate_multi_stratum_domains", "pass_elaborate_uniformity_and_lifetimes",
-    "pass_factor_monoid_fold", "pass_select_pareto_tile_plans", "pass_solve_sram_swizzle", "pass_split_affine_domains",
+    "pass_select_pareto_tile_plans", "pass_solve_sram_swizzle", "pass_split_affine_domains",
     "pass_split_reduction_axis", "project_codec_physical_profile", "resolve_canonical_epilogue", "solve_zero_conflict_swizzle", "sum_monoid",
     "tile_algebra_for_target", "tile_quantum_for_op", "verify_disjoint_aliases", "verify_linear_collective_tokens",
     "verify_linear_tokens", "welford_monoid",

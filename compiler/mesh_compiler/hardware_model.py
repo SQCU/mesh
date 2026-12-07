@@ -809,14 +809,6 @@ class CrossingLinkSummary:
     src_rank: Any; peer_ranks: tuple[Any, ...]; n_peers: int; min_hop: int; max_hop: int
     n_relayed_peers: int; n_direct_ports: int; min_hop_bw_gbs: float; mp_bw_gbs: float; extra_mp_hops: int; db_gather_bw_gbs: float
 
-@dataclass(frozen=True)
-class CrossingSpec:
-    crossing_id: int; pages_per_frame: int; grid_x: int; compute_us: float; link_summary: CrossingLinkSummary; allow_direct_ring: bool = True; allow_strips: bool = True
-
-@dataclass(frozen=True)
-class CrossingTransportPlan:
-    crossing_id: int; transport_mode: int; strip_count: int; multipath: int; est_us: float; ring_slots_used: int; certificate_ok: bool
-
 def _resolve_cluster_node(cluster: ClusterGraph, rank_or_node: Any) -> Any:
     if rank_or_node in cluster.topology.nodes: return rank_or_node
     if isinstance(rank_or_node, int) and 0 <= rank_or_node < len(cluster.node_ids): return cluster.node_ids[rank_or_node]
@@ -873,50 +865,9 @@ def solve_multipath_flow(caps: DmaDriverCaps, strip_pages: int, min_hop: int, mi
     t_mh, t_mp = float(h_min) * float(caps.hop_alpha_us) + b_s / (bw_mh * 1e3), float(h_min + dh) * float(caps.hop_alpha_us) + b_s / (bw_mp * 1e3)
     return (1, round(t_mp, 4)) if (bw_mp > bw_mh + 1e-9 and t_mp < t_mh - 1e-9) else (0, round(t_mh, 4))
 
-def _coerce_crossing_spec(item: CrossingSpec | Mapping[str, Any], default_idx: int) -> CrossingSpec:
-    if isinstance(item, CrossingSpec): return item
-    if (ls := item.get("link_summary")) is None:
-        if "cluster" in item: ls = extract_link_summary_from_cluster(item["cluster"], item.get("src_rank", 0), item.get("peer_ranks", ()))
-        else:
-            n_p, max_h, mh_bw = max(1, int(item.get("n_peers", 1))), max(1, int(item.get("max_hop", 1))), float(item.get("min_hop_bw_gbs", 10.0))
-            mp_bw = float(item.get("mp_bw_gbs", mh_bw))
-            ls = CrossingLinkSummary(item.get("src_rank", 0), tuple(item.get("peer_ranks", tuple(range(1, n_p + 1)))), n_p, max(1, int(item.get("min_hop", 1))), max_h, int(item.get("n_relayed_peers", 0 if max_h <= 1 else 1)), max(1, int(item.get("n_direct_ports", 1))), mh_bw, mp_bw, int(item.get("extra_mp_hops", 0)), float(item.get("db_gather_bw_gbs", mp_bw)))
-    return CrossingSpec(int(item.get("crossing_id", default_idx)), max(1, int(item["pages_per_frame"])), max(1, int(item.get("grid_x", 1))), max(0.0, float(item.get("compute_us", 0.0))), ls, bool(item.get("allow_direct_ring", True)), bool(item.get("allow_strips", True)))
-
-def verify_crossing_plan(
-    plans: CrossingTransportPlan | Sequence[CrossingTransportPlan],
-    crossings_spec: CrossingSpec | Mapping[str, Any] | Sequence[CrossingSpec | Mapping[str, Any]],
-    caps: DmaDriverCaps | None = None,
-) -> tuple[bool, tuple[str, ...]]:
-    eff = caps if caps is not None else DmaDriverCaps.from_live_mesh0()
-    plist = (plans,) if isinstance(plans, CrossingTransportPlan) else tuple(plans)
-    sraw = (crossings_spec,) if isinstance(crossings_spec, (CrossingSpec, Mapping)) else tuple(crossings_spec)
-    if len(plist) != len(sraw): return (False, (f"plan count {len(plist)} != spec count {len(sraw)}",))
-    specs, viols, tot_strips, bulk = tuple(_coerce_crossing_spec(s, i) for i, s in enumerate(sraw)), [], 0, max(1, int(eff.bulk_stride_pages))
-    for pl, sp in zip(plist, specs):
-        if pl.transport_mode == TRANSPORT_DB_GATHER:
-            if pl.strip_count != 1 or pl.ring_slots_used != 0: viols.append(f"crossing[{sp.crossing_id}]: DB_GATHER requires strip_count=1 and ring_slots_used=0")
-        elif pl.transport_mode == TRANSPORT_DIRECT_RING:
-            s_c, ppf, gx, link = int(pl.strip_count), int(sp.pages_per_frame), int(sp.grid_x), sp.link_summary
-            if not sp.allow_direct_ring: viols.append(f"crossing[{sp.crossing_id}]: direct_ring disallowed")
-            if s_c < 1 or s_c > int(eff.max_row_strips): viols.append(f"crossing[{sp.crossing_id}]: strip_count={s_c} outside [1, {eff.max_row_strips}]")
-            if s_c > 1 and (not sp.allow_strips or gx % s_c != 0 or ppf % s_c != 0 or (ppf // s_c) % bulk != 0): viols.append(f"crossing[{sp.crossing_id}]: strip divisibility/allow check failed for S={s_c}")
-            strip_wrs = max(1, int(link.n_peers)) * ((max(1, ppf // max(1, s_c)) + bulk - 1) // bulk)
-            if link.max_hop > 1:
-                win = int(eff.lane_wr_depth) // max(1, int(eff.gen_slots) * max(1, int(link.n_relayed_peers)))
-                if max(strip_wrs, max(1, int(link.n_peers)) * ((ppf + bulk - 1) // bulk)) > win: viols.append(f"crossing[{sp.crossing_id}]: relay WR credit exceeded (> {win})")
-            elif (strip_wrs + max(1, int(link.n_direct_ports)) - 1) // max(1, int(link.n_direct_ports)) > int(eff.lane_wr_depth):
-                viols.append(f"crossing[{sp.crossing_id}]: direct-port WR depth exceeded (> {eff.lane_wr_depth})")
-            tot_strips += s_c
-        else:
-            viols.append(f"crossing[{sp.crossing_id}]: unknown transport_mode={pl.transport_mode}")
-    eff_slots = min(int(eff.direct_ring_slots), int(eff.gpu_ring_slots)) if int(eff.gpu_ring_slots) > 0 else int(eff.direct_ring_slots)
-    if int(eff.gen_slots) * tot_strips >= eff_slots: viols.append(f"ring_slot_conservation violated: {int(eff.gen_slots) * tot_strips} >= {eff_slots}")
-    return (not viols, tuple(viols))
-
 __all__ = [
     "AirCapability", "AirToolchain", "ClusterGraph", "CodecStructure", "ComputeUnitArch", "CrossingLinkSummary",
-    "CrossingSpec", "CrossingTransportPlan", "CutCommCost", "DEFAULT_CAPABILITIES_PATH", "DieArch", "DmaDriverCaps",
+    "CutCommCost", "DEFAULT_CAPABILITIES_PATH", "DieArch", "DmaDriverCaps",
     "EngineHandoffSpec", "EngineSpec", "FLEET_TRANSPORT_PROFILES", "HwOperand", "LinkTransportProfile",
     "LocalKernelCost", "M4_PRO_NODE", "M5_MAX_NODE", "M5_ULTRA_NODE", "M6_NODE", "MmaUnitSpec", "NODE_REGISTRY",
     "NodeArch", "RTX_5090_NODE", "TILE_PLAN_16X16_KS2", "TILE_PLAN_32X32_KS4", "TILE_PLAN_64X64_DB",
@@ -928,5 +879,5 @@ __all__ = [
     "find_air_toolchain", "get_node_arch", "isa_engine_id", "load_capabilities_db", "load_node_registry_json",
     "query_host_wired_headroom_bytes", "rebalance_cluster_from_observations", "register_node_arch",
     "resolve_air_capability", "resolve_link_transport_profile", "resolve_node_arch_from_model",
-    "resolve_transport_profile", "solve_multipath_flow", "verify_crossing_plan",
+    "resolve_transport_profile", "solve_multipath_flow",
 ]

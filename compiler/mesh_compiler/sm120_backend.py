@@ -485,7 +485,7 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
         if len(non_tx) == len(solved.ops):
             return lower_solved_tile_graph(solved, self.node_arch)
         if not non_tx:
-            return LoweredSolvedGraph(self.node_arch.sku_id, solved, (), float(getattr(getattr(solved, "dp_plan", None), "total_est_us", 0.0)), int(getattr(solved, "total_arena_bytes", 0)), int(getattr(solved, "fused_seam_count", 0)), int(getattr(solved, "materialized_seam_count", 0)), solver_ledger=solved.solver_ledger)
+            return LoweredSolvedGraph(solved, (), float(getattr(getattr(solved, "dp_plan", None), "total_est_us", 0.0)), solver_ledger=solved.solver_ledger)
         return replace(lower_solved_tile_graph(replace(solved, ops=non_tx), self.node_arch), solved_graph=solved)
 
     def _plan_stage_bindings(self, sop: Any, op_idx: int, srcs: Sequence[Any], in_slots: list[int], out_slots: list[int], resolve_scratch: Callable[..., int]) -> tuple[tuple[Any, list[int], list[int], list[int]], ...]:
