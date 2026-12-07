@@ -604,6 +604,12 @@ def _air_e2m1(u: str, out: str, p: str) -> str:
     )
 
 
+def _air_scale_u8_decode(fmt: str, su: str, dst: str, p: str) -> str:
+    if fmt == "e4m3":
+        return _air_e4m3(su, dst, p)
+    return f"  %{p}_sl = shl i32 {su}, 23\n  {dst} = bitcast i32 %{p}_sl to float"
+
+
 def _air_gep_load(ty: str, ptr: str, idx: str, dst_p: str, dst_v: str, align: int, addrspace: str = "addrspace(1)", *, coherent: bool = False) -> str:
     if coherent and addrspace == "addrspace(1)" and ty in ("i16", "i32", "i64"):
         return f"  {dst_p} = getelementptr inbounds {ty}, {ty} addrspace(1)* {ptr}, i64 {idx}\n  {dst_v} = call {ty} @air.load.system_coherent.volatile.{ty}.p1{ty}({ty} addrspace(1)* noundef align {align} {dst_p})"
@@ -840,22 +846,24 @@ class CodecAirVisitor:
             out.append(f"  %{q}_gb = shl nuw i32 {sa}, {gd_sh}\n  %{q}_sg = and i32 {self.lane_var}, {(gd // 2) - 1}\n  %{q}_se = shl nuw i32 %{q}_sg, 1\n  %{q}_e0 = or i32 %{q}_gb, %{q}_se\n  %{q}_i0 = zext i32 %{q}_e0 to i64\n  %{q}_i1 = or i64 %{q}_i0, 1")
         return (f"%{q}_i0", f"%{q}_i1")
 
+    def _lut_ptr_and_idx(self, lut_buf: str, ty: str, sa: str, sb: str, gd: int, q: str, tag: str, out: list[str]) -> tuple[str, str, str, str]:
+        tg_ptr = self.tg_lut_bufs.get(lut_buf)
+        as_s, ps = ("addrspace(3)", tg_ptr) if tg_ptr else ("addrspace(1)", self._ptr_as(lut_buf, ty, f"{q}_{tag}", out))
+        i0, i1 = self._lut_indices(sa, sb, gd, q, out)
+        return (as_s, ps, i0, i1)
+
     def _deq(self, op: DequantAtomOp, src: tuple[str, str], p: str, q: str, out: list[str]) -> tuple[str, str]:
         sa, sb, va, vb, ak, gd = src[0], src[1], f"%{q}_a", f"%{q}_b", op.atom_kind, max(1, int(op.group_dim))
         if self.codomain == "i8":
             if ak == "ZERO": out.append(f"  {va} = add i8 0, 0\n  {vb} = add i8 0, 0")
-            elif ak == "LUT_I8" and op.lut_buf:
-                tg_ptr = self.tg_lut_bufs.get(op.lut_buf)
-                as_s, ps = ("addrspace(3)", tg_ptr) if tg_ptr else ("addrspace(1)", self._ptr_as(op.lut_buf, "i8", f"{q}_l8", out))
-                i0, i1 = self._lut_indices(sa, sb, gd, q, out)
+            elif ak in ("LUT_I8", "LUT16") and op.lut_buf:
+                is_i8 = ak == "LUT_I8"
+                as_s, ps, i0, i1 = self._lut_ptr_and_idx(op.lut_buf, "i8" if is_i8 else "float", sa, sb, gd, q, "l8" if is_i8 else "lf", out)
                 for i, ix, v in ((0, i0, va), (1, i1, vb)):
-                    out.append(_air_gep_load("i8", ps, ix, f"%{q}_lp{i}", v, 1, as_s))
-            elif ak == "LUT16" and op.lut_buf:
-                tg_ptr = self.tg_lut_bufs.get(op.lut_buf)
-                as_s, ps = ("addrspace(3)", tg_ptr) if tg_ptr else ("addrspace(1)", self._ptr_as(op.lut_buf, "float", f"{q}_lf", out))
-                i0, i1 = self._lut_indices(sa, sb, gd, q, out)
-                for i, ix, v in ((0, i0, va), (1, i1, vb)):
-                    out.append(_air_gep_load("float", ps, ix, f"%{q}_lp{i}", f"%{q}_lf{i}", 4, as_s) + f"\n  %{q}_li{i} = fptosi float %{q}_lf{i} to i32\n  %{q}_lo{i} = icmp slt i32 %{q}_li{i}, -128\n  %{q}_c0{i} = select i1 %{q}_lo{i}, i32 -128, i32 %{q}_li{i}\n  %{q}_hi{i} = icmp sgt i32 %{q}_c0{i}, 127\n  %{q}_c1{i} = select i1 %{q}_hi{i}, i32 127, i32 %{q}_c0{i}\n  {v} = trunc i32 %{q}_c1{i} to i8")
+                    if is_i8:
+                        out.append(_air_gep_load("i8", ps, ix, f"%{q}_lp{i}", v, 1, as_s))
+                    else:
+                        out.append(_air_gep_load("float", ps, ix, f"%{q}_lp{i}", f"%{q}_lf{i}", 4, as_s) + f"\n  %{q}_li{i} = fptosi float %{q}_lf{i} to i32\n  %{q}_lo{i} = icmp slt i32 %{q}_li{i}, -128\n  %{q}_c0{i} = select i1 %{q}_lo{i}, i32 -128, i32 %{q}_li{i}\n  %{q}_hi{i} = icmp sgt i32 %{q}_c0{i}, 127\n  %{q}_c1{i} = select i1 %{q}_hi{i}, i32 127, i32 %{q}_c0{i}\n  {v} = trunc i32 %{q}_c1{i} to i8")
             elif ak in ("LATTICE_E8_I8", "LATTICE_D4_I8") and op.coset_buf:
                 cp = self._ptr_as(op.coset_buf, "i8", f"{q}_cs", out)
                 out.append(f"  %{q}_ci = lshr i32 {self.lane_var}, {2 if ak == 'LATTICE_E8_I8' else 1}\n  %{q}_ci64 = zext i32 %{q}_ci to i64\n" + _air_gep_load("i8", cp, f"%{q}_ci64", f"%{q}_cp", f"%{q}_cb", 1) + f"\n  %{q}_m = and i8 %{q}_cb, 1\n  {va} = xor i8 {sa}, %{q}_m\n  {vb} = xor i8 {sb}, %{q}_m")
@@ -882,9 +890,7 @@ class CodecAirVisitor:
         elif ak == "BF16": out.append(f"  %{q}_s0 = shl i32 {sa}, 16\n  {va} = bitcast i32 %{q}_s0 to float\n  %{q}_s1 = shl i32 {sb}, 16\n  {vb} = bitcast i32 %{q}_s1 to float")
         elif ak == "FP32": out.append(f"  {va} = bitcast i32 {sa} to float\n  {vb} = bitcast i32 {sb} to float")
         elif ak in ("LUT16", "LUT_I8") and op.lut_buf:
-            tg_ptr = self.tg_lut_bufs.get(op.lut_buf)
-            as_s, ps = ("addrspace(3)", tg_ptr) if tg_ptr else ("addrspace(1)", self._ptr_as(op.lut_buf, "i8" if ak == "LUT_I8" else "float", f"{q}_lb", out))
-            i0, i1 = self._lut_indices(sa, sb, gd, q, out)
+            as_s, ps, i0, i1 = self._lut_ptr_and_idx(op.lut_buf, "i8" if ak == "LUT_I8" else "float", sa, sb, gd, q, "lb", out)
             for i, ix, v in ((0, i0, va), (1, i1, vb)):
                 if ak == "LUT_I8": out.append(_air_gep_load("i8", ps, ix, f"%{q}_lp{i}", f"%{q}_lv{i}", 1, as_s) + f"\n  {v} = sitofp i8 %{q}_lv{i} to float")
                 else: out.append(_air_gep_load("float", ps, ix, f"%{q}_lp{i}", v, 4, as_s))
@@ -921,8 +927,7 @@ class CodecAirVisitor:
                     ty, al, sh = ("i32", 4, 3) if op.scale_fmt == "e4m3" else ("i16", 2, 4)
                     sp_c = self._ptr_as(op.scale_buf, ty, f"{q}_scc", out)
                     ext = f"\n  %{q}_sw = zext i16 %{q}_swr to i32" if ty == "i16" else f"\n  %{q}_sw = add i32 %{q}_swr, 0"
-                    dec = _air_e4m3(f"%{q}_su", f"%{q}_sf", f"{q}_sc") if op.scale_fmt == "e4m3" else f"  %{q}_sl = shl i32 %{q}_su, 23\n  %{q}_sf = bitcast i32 %{q}_sl to float"
-                    out.append(_air_gep_load(ty, sp_c, "0", f"%{q}_sp", f"%{q}_swr", al, coherent=True) + f"{ext}\n  %{q}_si = lshr i32 {lv}, {sh}\n  %{q}_ss = shl nuw i32 %{q}_si, 3\n  %{q}_sr = lshr i32 %{q}_sw, %{q}_ss\n  %{q}_su = and i32 %{q}_sr, 255\n" + dec)
+                    out.append(_air_gep_load(ty, sp_c, "0", f"%{q}_sp", f"%{q}_swr", al, coherent=True) + f"{ext}\n  %{q}_si = lshr i32 {lv}, {sh}\n  %{q}_ss = shl nuw i32 %{q}_si, 3\n  %{q}_sr = lshr i32 %{q}_sw, %{q}_ss\n  %{q}_su = and i32 %{q}_sr, 255\n" + _air_scale_u8_decode(op.scale_fmt, f"%{q}_su", f"%{q}_sf", f"{q}_sc"))
                     sc = f"%{q}_sf"
                 else:
                     sc = self._lane0_coh_f32(op.scale_buf, op.scale_fmt == "fp16", f"{q}_sc", out)
@@ -933,8 +938,7 @@ class CodecAirVisitor:
                 if op.scale_fmt == "fp16":
                     out.append(_air_gep_load("half", self._ptr_as(op.scale_buf, "half", f"{q}_sh", out), idx, f"%{q}_sp", f"%{q}_shv", 2) + f"\n  %{q}_sf = fpext half %{q}_shv to float")
                 elif op.scale_fmt in ("e4m3", "e8m0"):
-                    dec = _air_e4m3(f"%{q}_su", f"%{q}_sf", f"{q}_sc") if op.scale_fmt == "e4m3" else f"  %{q}_sl = shl i32 %{q}_su, 23\n  %{q}_sf = bitcast i32 %{q}_sl to float"
-                    out.append(_air_gep_load("i8", self._ptr_as(op.scale_buf, "i8", f"{q}_sb", out), idx, f"%{q}_sp", f"%{q}_sbv", 1) + f"\n  %{q}_su = zext i8 %{q}_sbv to i32\n" + dec)
+                    out.append(_air_gep_load("i8", self._ptr_as(op.scale_buf, "i8", f"{q}_sb", out), idx, f"%{q}_sp", f"%{q}_sbv", 1) + f"\n  %{q}_su = zext i8 %{q}_sbv to i32\n" + _air_scale_u8_decode(op.scale_fmt, f"%{q}_su", f"%{q}_sf", f"{q}_sc"))
                 else:
                     out.append(_air_gep_load("float", self._ptr_as(op.scale_buf, "float", f"{q}_sfp", out), idx, f"%{q}_sp", f"%{q}_sf", 4))
                 sc = f"%{q}_sf"
@@ -991,43 +995,36 @@ class CodecAirVisitor:
                 ca, cb = f"%{q}_r{i}_a", f"%{q}_r{i}_b"
             return (ca, cb)
         if op.kind == "sparse_outlier" and op.sparse_k > 0 and op.sparse_idx_buf and op.sparse_val_buf:
-            ca, cb, svdt, k = srcs[0][0], srcs[0][1], op.sparse_val_dtype, int(op.sparse_k)
-            if self.coherent and self.codomain == "f32":
+            ca, cb, svdt, k, coh_f32 = srcs[0][0], srcs[0][1], op.sparse_val_dtype, int(op.sparse_k), (self.coherent and self.codomain == "f32")
+            if coh_f32:
                 iu_vars = self._load_coh_u8_arr(op.sparse_idx_buf, k, f"{q}_ix", out)
                 vu_vars = self._load_coh_u8_arr(op.sparse_val_buf, k, f"{q}_vl", out) if svdt in ("fp8", "i8") else []
-                vp_w = self._ptr_as(op.sparse_val_buf, "i32" if svdt == "f32" else "i16", f"{q}_svw", out) if svdt not in ("fp8", "i8") else ""
-                for si in range(k):
-                    if svdt == "f32":
-                        out.append(_air_gep_load("i32", vp_w, str(si), f"%{q}_vp{si}", f"%{q}_vu{si}", 4, coherent=True) + f"\n  %{q}_vf{si} = bitcast i32 %{q}_vu{si} to float")
-                    elif svdt == "fp8":
-                        out.append(_air_e4m3(vu_vars[si], f"%{q}_vf{si}", f"{q}_fp8_{si}"))
-                    elif svdt == "i8":
-                        out.append(f"  %{q}_vsh{si} = shl i32 {vu_vars[si]}, 24\n  %{q}_vsx{si} = ashr i32 %{q}_vsh{si}, 24\n  %{q}_vf{si} = sitofp i32 %{q}_vsx{si} to float")
-                    else:
-                        out.append(_air_gep_load("i16", vp_w, str(si), f"%{q}_vp{si}", f"%{q}_vh{si}", 2, coherent=True) + f"\n  %{q}_vz{si} = zext i16 %{q}_vh{si} to i32\n  %{q}_vs{si} = shl i32 %{q}_vz{si}, 16\n  %{q}_vf{si} = bitcast i32 %{q}_vs{si} to float")
-                    out.append(f"  %{q}_ma{si} = icmp eq i32 {iu_vars[si]}, %{p}_lane2\n  %{q}_mb{si} = icmp eq i32 {iu_vars[si]}, %{p}_lane2_1\n  %{q}_da{si} = select i1 %{q}_ma{si}, float %{q}_vf{si}, float 0.000000e+00\n  %{q}_db{si} = select i1 %{q}_mb{si}, float %{q}_vf{si}, float 0.000000e+00\n  %{q}_na{si} = fadd fast float {ca}, %{q}_da{si}\n  %{q}_nb{si} = fadd fast float {cb}, %{q}_db{si}")
-                    ca, cb = f"%{q}_na{si}", f"%{q}_nb{si}"
-                return (ca, cb)
-            ip8 = self._ptr_as(op.sparse_idx_buf, "i8", f"{q}_si8", out)
+                vp_c = self._ptr_as(op.sparse_val_buf, "i32" if svdt == "f32" else "i16", f"{q}_svw", out) if svdt not in ("fp8", "i8") else ""
+            else:
+                ip8 = self._ptr_as(op.sparse_idx_buf, "i8", f"{q}_si8", out)
+                iu_vars, vu_vars, vp_c = [f"%{q}_iu{si}" for si in range(k)], [], ""
+                vp_c = self._ptr_as(op.sparse_val_buf, "i8" if (self.codomain == "i8" or svdt in ("i8", "fp8")) else ("float" if svdt == "f32" else "i16"), f"{q}_sv", out)
             for si in range(k):
-                out.append(_air_gep_load("i8", ip8, str(si), f"%{q}_ip{si}", f"%{q}_ib{si}", 1) + f"\n  %{q}_iu{si} = zext i8 %{q}_ib{si} to i32")
+                if not coh_f32:
+                    out.append(_air_gep_load("i8", ip8, str(si), f"%{q}_ip{si}", f"%{q}_ib{si}", 1) + f"\n  %{q}_iu{si} = zext i8 %{q}_ib{si} to i32")
                 if self.codomain == "i8":
-                    vp8 = self._ptr_as(op.sparse_val_buf, "i8", f"{q}_sv8_{si}", out)
-                    out.append(_air_gep_load("i8", vp8, str(si), f"%{q}_vp{si}", f"%{q}_vv{si}", 1) + f"\n  %{q}_ma{si} = icmp eq i32 %{q}_iu{si}, %{p}_lane2\n  %{q}_mb{si} = icmp eq i32 %{q}_iu{si}, %{p}_lane2_1\n  %{q}_da{si} = select i1 %{q}_ma{si}, i8 %{q}_vv{si}, i8 0\n  %{q}_db{si} = select i1 %{q}_mb{si}, i8 %{q}_vv{si}, i8 0\n" + self._add_i8(ca, f"%{q}_da{si}", f"%{q}_na{si}", f"{q}_sa{si}", saturate=bool(op.saturate_i8)) + "\n" + self._add_i8(cb, f"%{q}_db{si}", f"%{q}_nb{si}", f"{q}_sb{si}", saturate=bool(op.saturate_i8)))
+                    out.append(_air_gep_load("i8", vp_c, str(si), f"%{q}_vp{si}", f"%{q}_vv{si}", 1))
+                    vv = f"%{q}_vv{si}"
                 else:
+                    vv = f"%{q}_vf{si}"
                     if svdt == "f32":
-                        vp = self._ptr_as(op.sparse_val_buf, "float", f"{q}_svf_{si}", out)
-                        out.append(_air_gep_load("float", vp, str(si), f"%{q}_vp{si}", f"%{q}_vf{si}", 4))
-                    elif svdt == "i8":
-                        vp = self._ptr_as(op.sparse_val_buf, "i8", f"{q}_sv8_{si}", out)
-                        out.append(_air_gep_load("i8", vp, str(si), f"%{q}_vp{si}", f"%{q}_vb{si}", 1) + f"\n  %{q}_vf{si} = sitofp i8 %{q}_vb{si} to float")
+                        out.append((_air_gep_load("i32", vp_c, str(si), f"%{q}_vp{si}", f"%{q}_vu{si}", 4, coherent=True) + f"\n  {vv} = bitcast i32 %{q}_vu{si} to float") if coh_f32 else _air_gep_load("float", vp_c, str(si), f"%{q}_vp{si}", vv, 4))
                     elif svdt == "fp8":
-                        vp = self._ptr_as(op.sparse_val_buf, "i8", f"{q}_sv8_{si}", out)
-                        out.append(_air_gep_load("i8", vp, str(si), f"%{q}_vp{si}", f"%{q}_vb{si}", 1) + f"\n  %{q}_vu{si} = zext i8 %{q}_vb{si} to i32\n" + _air_e4m3(f"%{q}_vu{si}", f"%{q}_vf{si}", f"{q}_fp8_{si}"))
+                        out.append(_air_e4m3(vu_vars[si], vv, f"{q}_fp8_{si}") if coh_f32 else (_air_gep_load("i8", vp_c, str(si), f"%{q}_vp{si}", f"%{q}_vb{si}", 1) + f"\n  %{q}_vu{si} = zext i8 %{q}_vb{si} to i32\n" + _air_e4m3(f"%{q}_vu{si}", vv, f"{q}_fp8_{si}")))
+                    elif svdt == "i8":
+                        out.append(f"  %{q}_vsh{si} = shl i32 {vu_vars[si]}, 24\n  %{q}_vsx{si} = ashr i32 %{q}_vsh{si}, 24\n  {vv} = sitofp i32 %{q}_vsx{si} to float" if coh_f32 else (_air_gep_load("i8", vp_c, str(si), f"%{q}_vp{si}", f"%{q}_vb{si}", 1) + f"\n  {vv} = sitofp i8 %{q}_vb{si} to float"))
                     else:
-                        vp = self._ptr_as(op.sparse_val_buf, "i16", f"{q}_sv16_{si}", out)
-                        out.append(_air_gep_load("i16", vp, str(si), f"%{q}_vp{si}", f"%{q}_vh{si}", 2) + f"\n  %{q}_vz{si} = zext i16 %{q}_vh{si} to i32\n  %{q}_vs{si} = shl i32 %{q}_vz{si}, 16\n  %{q}_vf{si} = bitcast i32 %{q}_vs{si} to float")
-                    out.append(f"  %{q}_ma{si} = icmp eq i32 %{q}_iu{si}, %{p}_lane2\n  %{q}_mb{si} = icmp eq i32 %{q}_iu{si}, %{p}_lane2_1\n  %{q}_da{si} = select i1 %{q}_ma{si}, float %{q}_vf{si}, float 0.000000e+00\n  %{q}_db{si} = select i1 %{q}_mb{si}, float %{q}_vf{si}, float 0.000000e+00\n  %{q}_na{si} = fadd fast float {ca}, %{q}_da{si}\n  %{q}_nb{si} = fadd fast float {cb}, %{q}_db{si}")
+                        out.append(_air_gep_load("i16", vp_c, str(si), f"%{q}_vp{si}", f"%{q}_vh{si}", 2, coherent=coh_f32) + f"\n  %{q}_vz{si} = zext i16 %{q}_vh{si} to i32\n  %{q}_vs{si} = shl i32 %{q}_vz{si}, 16\n  {vv} = bitcast i32 %{q}_vs{si} to float")
+                out.append(f"  %{q}_ma{si} = icmp eq i32 {iu_vars[si]}, %{p}_lane2\n  %{q}_mb{si} = icmp eq i32 {iu_vars[si]}, %{p}_lane2_1\n  %{q}_da{si} = select i1 %{q}_ma{si}, {ty} {vv}, {ty} {z}\n  %{q}_db{si} = select i1 %{q}_mb{si}, {ty} {vv}, {ty} {z}")
+                if self.codomain == "i8":
+                    out.append(self._add_i8(ca, f"%{q}_da{si}", f"%{q}_na{si}", f"{q}_sa{si}", saturate=bool(op.saturate_i8)) + "\n" + self._add_i8(cb, f"%{q}_db{si}", f"%{q}_nb{si}", f"{q}_sb{si}", saturate=bool(op.saturate_i8)))
+                else:
+                    out.append(f"  %{q}_na{si} = fadd fast float {ca}, %{q}_da{si}\n  %{q}_nb{si} = fadd fast float {cb}, %{q}_db{si}")
                 ca, cb = f"%{q}_na{si}", f"%{q}_nb{si}"
             return (ca, cb)
         if op.op == "fma":
@@ -1114,60 +1111,41 @@ class CodecAirVisitor:
         out.append(f"  br label %{q}_dn\n{q}_dn:")
         return (ca, cb)
 
+    def _emit_guarded_store(self, pred_var: str, out_buf: str, ty: str, align: int, pre_ir: str, val_var: str, idx_var: str, tag: str, out: list[str]) -> None:
+        out.append(f"  br i1 {pred_var}, label %{tag}_st, label %{tag}_dn\n{tag}_st:")
+        ptr = self._ptr_as(out_buf, ty, f"{tag}_op", out)
+        out.append((f"{pre_ir}\n" if pre_ir else "") + _air_gep_store(ty, val_var, ptr, idx_var, f"%{tag}_wp", align, coherent=self.coherent) + f"\n  br label %{tag}_dn\n{tag}_dn:")
+
     def _emit_store_scale_blk64(self, sc_var: str, buf_name: str | None, scale_fmt: str, q: str, out: list[str]) -> str:
         if not buf_name or scale_fmt == "none":
             return sc_var
-        lv = self.lane_var
-        if scale_fmt == "fp16":
-            out.append(
-                f"  %{q}_sch = fptrunc float {sc_var} to half\n  %{q}_scu = bitcast half %{q}_sch to i16\n"
-                f"  %{q}_screc = fpext half %{q}_sch to float\n  %{q}_sl0 = icmp eq i32 {lv}, 0\n  br i1 %{q}_sl0, label %{q}_sst, label %{q}_sdn\n{q}_sst:"
-            )
-            sp16 = self._ptr_as(buf_name, "i16", f"{q}_sp16", out)
-            out.append(_air_gep_store("i16", f"%{q}_scu", sp16, "0", f"%{q}_ssp", 2, coherent=self.coherent) + f"\n  br label %{q}_sdn\n{q}_sdn:")
-            return f"%{q}_screc"
-        out.append(f"  %{q}_scu = bitcast float {sc_var} to i32\n  %{q}_sl0 = icmp eq i32 {lv}, 0\n  br i1 %{q}_sl0, label %{q}_sst, label %{q}_sdn\n{q}_sst:")
-        sp32 = self._ptr_as(buf_name, "i32", f"{q}_sp32", out)
-        out.append(_air_gep_store("i32", f"%{q}_scu", sp32, "0", f"%{q}_ssp", 4, coherent=self.coherent) + f"\n  br label %{q}_sdn\n{q}_sdn:")
-        return sc_var
+        is_f16 = scale_fmt == "fp16"
+        ty, al = ("i16", 2) if is_f16 else ("i32", 4)
+        out.append((f"  %{q}_sch = fptrunc float {sc_var} to half\n  %{q}_scu = bitcast half %{q}_sch to i16\n  %{q}_screc = fpext half %{q}_sch to float\n" if is_f16 else f"  %{q}_scu = bitcast float {sc_var} to i32\n") + f"  %{q}_sl0 = icmp eq i32 {self.lane_var}, 0")
+        self._emit_guarded_store(f"%{q}_sl0", buf_name, ty, al, "", f"%{q}_scu", "0", f"{q}_s", out)
+        return f"%{q}_screc" if is_f16 else sc_var
 
     def _emit_pack_store(self, ua: str, ub: str, out_buf: str, pk: str, p: str, q: str, out: list[str]) -> None:
         lv = self.lane_var
-        if pk == "byte":
-            out.append(f"  %{q}_b1s = shl nuw i32 {ub}, 8\n  %{q}_pk16 = or i32 {ua}, %{q}_b1s")
-            hi16 = _air_simd_xor_u16(f"%{q}_pk16", 1, f"{q}_bx", out)
-            out.append(f"  %{q}_ev = and i32 {lv}, 1\n  %{q}_wr = icmp eq i32 %{q}_ev, 0\n  br i1 %{q}_wr, label %{q}_wst, label %{q}_wdn\n{q}_wst:")
-            p32 = self._ptr_as(out_buf, "i32", f"{q}_op32", out)
-            out.append(
-                f"  %{q}_hi32 = shl i32 {hi16}, 16\n  %{q}_w32 = or i32 %{q}_pk16, %{q}_hi32\n"
-                f"  %{q}_wi = lshr i32 {lv}, 1\n  %{q}_w64 = zext i32 %{q}_wi to i64\n"
-                + _air_gep_store("i32", f"%{q}_w32", p32, f"%{q}_w64", f"%{q}_wp", 4, coherent=self.coherent)
-                + f"\n  br label %{q}_wdn\n{q}_wdn:"
-            )
-        elif pk == "nibble":
-            out.append(f"  %{q}_n1s = shl nuw i32 {ub}, 4\n  %{q}_by = or i32 {ua}, %{q}_n1s")
-            hi8 = _air_simd_xor_u16(f"%{q}_by", 1, f"{q}_nx", out)
-            out.append(f"  %{q}_ev = and i32 {lv}, 1\n  %{q}_wr = icmp eq i32 %{q}_ev, 0\n  br i1 %{q}_wr, label %{q}_wst, label %{q}_wdn\n{q}_wst:")
-            p16 = self._ptr_as(out_buf, "i16", f"{q}_op16", out)
-            out.append(
-                f"  %{q}_hi = shl nuw i32 {hi8}, 8\n  %{q}_w32 = or i32 %{q}_by, %{q}_hi\n  %{q}_w16 = trunc i32 %{q}_w32 to i16\n"
-                f"  %{q}_wi = lshr i32 {lv}, 1\n  %{q}_w64 = zext i32 %{q}_wi to i64\n"
-                + _air_gep_store("i16", f"%{q}_w16", p16, f"%{q}_w64", f"%{q}_wp", 2, coherent=self.coherent)
-                + f"\n  br label %{q}_wdn\n{q}_wdn:"
-            )
-        elif pk == "packed_b2":
-            out.append(f"  %{q}_t1s = shl nuw i32 {ub}, 2\n  %{q}_nib = or i32 {ua}, %{q}_t1s")
-            n1 = _air_simd_xor_u16(f"%{q}_nib", 1, f"{q}_x1", out)
-            out.append(f"  %{q}_n1s = shl nuw i32 {n1}, 4\n  %{q}_b01 = or i32 %{q}_nib, %{q}_n1s")
-            b23 = _air_simd_xor_u16(f"%{q}_b01", 2, f"{q}_x2", out)
-            out.append(f"  %{q}_q4 = and i32 {lv}, 3\n  %{q}_wr = icmp eq i32 %{q}_q4, 0\n  br i1 %{q}_wr, label %{q}_wst, label %{q}_wdn\n{q}_wst:")
-            p16 = self._ptr_as(out_buf, "i16", f"{q}_op16", out)
-            out.append(
-                f"  %{q}_hi = shl nuw i32 {b23}, 8\n  %{q}_w32 = or i32 %{q}_b01, %{q}_hi\n  %{q}_w16 = trunc i32 %{q}_w32 to i16\n"
-                f"  %{q}_wi = lshr i32 {lv}, 2\n  %{q}_w64 = zext i32 %{q}_wi to i64\n"
-                + _air_gep_store("i16", f"%{q}_w16", p16, f"%{q}_w64", f"%{q}_wp", 2, coherent=self.coherent)
-                + f"\n  br label %{q}_wdn\n{q}_wdn:"
-            )
+        if pk in ("byte", "nibble", "packed_b2"):
+            if pk == "byte":
+                out.append(f"  %{q}_b1s = shl nuw i32 {ub}, 8\n  %{q}_lo = or i32 {ua}, %{q}_b1s")
+                hi = _air_simd_xor_u16(f"%{q}_lo", 1, f"{q}_bx", out)
+                mask_l, lsh, hi_sh, ty, al = 1, 1, 16, "i32", 4
+            elif pk == "nibble":
+                out.append(f"  %{q}_n1s = shl nuw i32 {ub}, 4\n  %{q}_lo = or i32 {ua}, %{q}_n1s")
+                hi = _air_simd_xor_u16(f"%{q}_lo", 1, f"{q}_nx", out)
+                mask_l, lsh, hi_sh, ty, al = 1, 1, 8, "i16", 2
+            else:
+                out.append(f"  %{q}_t1s = shl nuw i32 {ub}, 2\n  %{q}_nib = or i32 {ua}, %{q}_t1s")
+                n1 = _air_simd_xor_u16(f"%{q}_nib", 1, f"{q}_x1", out)
+                out.append(f"  %{q}_n1s = shl nuw i32 {n1}, 4\n  %{q}_lo = or i32 %{q}_nib, %{q}_n1s")
+                hi = _air_simd_xor_u16(f"%{q}_lo", 2, f"{q}_x2", out)
+                mask_l, lsh, hi_sh, ty, al = 3, 2, 8, "i16", 2
+            out.append(f"  %{q}_ev = and i32 {lv}, {mask_l}\n  %{q}_wr = icmp eq i32 %{q}_ev, 0")
+            tr = f"\n  %{q}_wv = trunc i32 %{q}_w32 to i16" if ty == "i16" else ""
+            pre = f"  %{q}_hi = shl i32 {hi}, {hi_sh}\n  %{q}_w32 = or i32 %{q}_lo, %{q}_hi{tr}\n  %{q}_wi = lshr i32 {lv}, {lsh}\n  %{q}_w64 = zext i32 %{q}_wi to i64"
+            self._emit_guarded_store(f"%{q}_wr", out_buf, ty, al, pre, f"%{q}_wv" if ty == "i16" else f"%{q}_w32", f"%{q}_w64", f"{q}_w", out)
         elif pk == "packed6_3w8l":
             out.append(f"  %{q}_u1s = shl nuw i32 {ub}, 6\n  %{q}_pk = or i32 {ua}, %{q}_u1s")
             x1 = _air_simd_xor_u16(f"%{q}_pk", 1, f"{q}_x1", out)
@@ -1179,38 +1157,41 @@ class CodecAirVisitor:
                 f"  %{q}_pkhi4 = lshr i32 %{q}_pk, 8\n  %{q}_x1sh4 = shl nuw i32 {x1}, 4\n  %{q}_w2 = or i32 %{q}_pkhi4, %{q}_x1sh4\n"
                 f"  %{q}_is0 = icmp eq i32 %{q}_q4, 0\n  %{q}_is1 = icmp eq i32 %{q}_q4, 1\n"
                 f"  %{q}_w12 = select i1 %{q}_is1, i32 %{q}_w1, i32 %{q}_w2\n  %{q}_w = select i1 %{q}_is0, i32 %{q}_w0, i32 %{q}_w12\n"
-                f"  %{q}_wr = icmp ult i32 %{q}_q4, 3\n  br i1 %{q}_wr, label %{q}_wst, label %{q}_wdn\n{q}_wst:"
+                f"  %{q}_wr = icmp ult i32 %{q}_q4, 3"
             )
-            p16 = self._ptr_as(out_buf, "i16", f"{q}_op16", out)
-            out.append(
-                f"  %{q}_w16 = trunc i32 %{q}_w to i16\n  %{q}_g3 = mul nuw i32 %{q}_g4, 3\n  %{q}_o16 = add nuw i32 %{q}_g3, %{q}_q4\n"
-                f"  %{q}_o64 = zext i32 %{q}_o16 to i64\n"
-                + _air_gep_store("i16", f"%{q}_w16", p16, f"%{q}_o64", f"%{q}_wp", 2, coherent=self.coherent)
-                + f"\n  br label %{q}_wdn\n{q}_wdn:"
-            )
-        elif pk == "u16":
-            p16 = self._ptr_as(out_buf, "i16", f"{q}_op16", out)
-            for i, u, ls in ((0, ua, f"%{p}_lane2_64"), (1, ub, f"%{p}_lane2_1_64")):
-                out.append(f"  %{q}_t{i} = trunc i32 {u} to i16\n" + _air_gep_store("i16", f"%{q}_t{i}", p16, ls, f"%{q}_wp{i}", 2, coherent=self.coherent))
+            pre = f"  %{q}_w16 = trunc i32 %{q}_w to i16\n  %{q}_g3 = mul nuw i32 %{q}_g4, 3\n  %{q}_o16 = add nuw i32 %{q}_g3, %{q}_q4\n  %{q}_o64 = zext i32 %{q}_o16 to i64"
+            self._emit_guarded_store(f"%{q}_wr", out_buf, "i16", 2, pre, f"%{q}_w16", f"%{q}_o64", f"{q}_w", out)
         else:
-            p32 = self._ptr_as(out_buf, "i32", f"{q}_op32", out)
+            is_u16 = pk == "u16"
+            ty, al = ("i16", 2) if is_u16 else ("i32", 4)
+            pt = self._ptr_as(out_buf, ty, f"{q}_op", out)
             for i, u, ls in ((0, ua, f"%{p}_lane2_64"), (1, ub, f"%{p}_lane2_1_64")):
-                out.append(_air_gep_store("i32", u, p32, ls, f"%{q}_wp{i}", 4, coherent=self.coherent))
+                out.append((f"  %{q}_t{i} = trunc i32 {u} to i16\n" if is_u16 else "") + _air_gep_store(ty, f"%{q}_t{i}" if is_u16 else u, pt, ls, f"%{q}_wp{i}", al, coherent=self.coherent))
+
+    @staticmethod
+    def _emit_pair_absmax(sa: str, sb: str, q: str, out: list[str], *, simd_max: bool = False, xor_masks: tuple[int, ...] = ()) -> tuple[str, str]:
+        out.append(f"  %{q}_aa = call fast float @air.fast_fabs.f32(float {sa})\n  %{q}_ab = call fast float @air.fast_fabs.f32(float {sb})\n  %{q}_lm = call fast float @air.fast_fmax.f32(float %{q}_aa, float %{q}_ab)")
+        bm = ""
+        if simd_max:
+            out.append(f"  %{q}_bm = call fast float @air.simd_max.f32(float %{q}_lm)"); bm = f"%{q}_bm"
+        cur = f"%{q}_lm"
+        for m in xor_masks:
+            out.append(f"  %{q}_x{m} = call fast float @air.simd_shuffle_xor.f32(float {cur}, i16 {m})\n  %{q}_xm{m} = call fast float @air.fast_fmax.f32(float {cur}, float %{q}_x{m})")
+            cur = f"%{q}_xm{m}"
+        return (bm or cur, cur)
 
     def _qenc(self, op: QuantEncodeOp, src: tuple[str, str], p: str, q: str, out: list[str]) -> tuple[str, str]:
         sa, sb, ak, pk, lv = src[0], src[1], op.atom_kind, op.packing, self.lane_var
         if ak in ("INT8", "INT6", "INT4", "MIXED_RADIX_I8"):
             qmax, mask_bits, bias_add = (127.0, 255, 0) if ak in ("INT8", "MIXED_RADIX_I8") else ((31.0, 63, -int(op.bias)) if ak == "INT6" else (7.0, 15, 0))
             hqm, hmqm, hinv_qm = _air_f32_hex(qmax), _air_f32_hex(-qmax), _air_f32_hex(1.0 / qmax)
+            bm, _ = self._emit_pair_absmax(sa, sb, q, out, simd_max=True)
             out.append(
-                f"  %{q}_aa = call fast float @air.fast_fabs.f32(float {sa})\n  %{q}_ab = call fast float @air.fast_fabs.f32(float {sb})\n"
-                f"  %{q}_lm = call fast float @air.fast_fmax.f32(float %{q}_aa, float %{q}_ab)\n  %{q}_bm = call fast float @air.simd_max.f32(float %{q}_lm)\n"
-                f"  %{q}_nz = fcmp fast ogt float %{q}_bm, {_air_f32_hex(1e-12)}\n  %{q}_bms = select i1 %{q}_nz, float %{q}_bm, float 1.000000e+00\n"
-                f"  %{q}_sc = fmul fast float %{q}_bm, {hinv_qm}\n  %{q}_inv0 = fdiv fast float {hqm}, %{q}_bms\n  %{q}_inv = select i1 %{q}_nz, float %{q}_inv0, float 0.000000e+00"
+                f"  %{q}_nz = fcmp fast ogt float {bm}, {_air_f32_hex(1e-12)}\n  %{q}_bms = select i1 %{q}_nz, float {bm}, float 1.000000e+00\n"
+                f"  %{q}_sc = fmul fast float {bm}, {hinv_qm}\n  %{q}_inv0 = fdiv fast float {hqm}, %{q}_bms\n  %{q}_inv = select i1 %{q}_nz, float %{q}_inv0, float 0.000000e+00"
             )
             sc_rec = self._emit_store_scale_blk64(f"%{q}_sc", op.scale_buf, op.scale_fmt, q, out)
-            us: list[str] = []
-            recs: list[str] = []
+            us, recs = [], []
             for i, s in ((0, sa), (1, sb)):
                 out.append(
                     f"  %{q}_m{i} = fmul fast float {s}, %{q}_inv\n  %{q}_c{i} = call fast float @air.fast_clamp.f32(float %{q}_m{i}, float {hmqm}, float {hqm})\n"
@@ -1250,16 +1231,12 @@ class CodecAirVisitor:
             out.append(f"  %{q}_rec0 = fmul fast float {lrs[0]}, {sc_rec}\n  %{q}_rec1 = fmul fast float {lrs[1]}, {sc_rec}")
             return (f"%{q}_rec0", f"%{q}_rec1")
         if ak == "NVFP4":
+            bm, sbm = self._emit_pair_absmax(sa, sb, q, out, simd_max=True, xor_masks=(1, 2, 4))
             out.append(
-                f"  %{q}_aa = call fast float @air.fast_fabs.f32(float {sa})\n  %{q}_ab = call fast float @air.fast_fabs.f32(float {sb})\n"
-                f"  %{q}_m0 = call fast float @air.fast_fmax.f32(float %{q}_aa, float %{q}_ab)\n  %{q}_bm = call fast float @air.simd_max.f32(float %{q}_m0)\n"
-                f"  %{q}_gnz = fcmp fast ogt float %{q}_bm, {_air_f32_hex(1e-12)}\n  %{q}_bms = select i1 %{q}_gnz, float %{q}_bm, float 1.000000e+00\n"
-                f"  %{q}_gsc = fmul fast float %{q}_bm, {_air_f32_hex(1.0 / (6.0 * 448.0))}\n"
+                f"  %{q}_gnz = fcmp fast ogt float {bm}, {_air_f32_hex(1e-12)}\n  %{q}_bms = select i1 %{q}_gnz, float {bm}, float 1.000000e+00\n"
+                f"  %{q}_gsc = fmul fast float {bm}, {_air_f32_hex(1.0 / (6.0 * 448.0))}\n"
                 f"  %{q}_inv6g0 = fdiv fast float {_air_f32_hex(448.0)}, %{q}_bms\n  %{q}_inv6g = select i1 %{q}_gnz, float %{q}_inv6g0, float 0.000000e+00\n"
-                f"  %{q}_x1 = call fast float @air.simd_shuffle_xor.f32(float %{q}_m0, i16 1)\n  %{q}_m1 = call fast float @air.fast_fmax.f32(float %{q}_m0, float %{q}_x1)\n"
-                f"  %{q}_x2 = call fast float @air.simd_shuffle_xor.f32(float %{q}_m1, i16 2)\n  %{q}_m2 = call fast float @air.fast_fmax.f32(float %{q}_m1, float %{q}_x2)\n"
-                f"  %{q}_x4 = call fast float @air.simd_shuffle_xor.f32(float %{q}_m2, i16 4)\n  %{q}_sbm = call fast float @air.fast_fmax.f32(float %{q}_m2, float %{q}_x4)\n"
-                f"  %{q}_sbt = fmul fast float %{q}_sbm, %{q}_inv6g"
+                f"  %{q}_sbt = fmul fast float {sbm}, %{q}_inv6g"
             )
             sb_u8, sb_rec = _air_f32_to_e4m3(f"%{q}_sbt", f"{q}_sbe", out)
             s8 = _air_simd_xor_u16(sb_u8, 8, f"{q}_sb8", out)
@@ -1269,12 +1246,9 @@ class CodecAirVisitor:
                 f"  %{q}_shi32 = shl i32 {shi16}, 16\n  %{q}_sbw32 = or i32 %{q}_slo16, %{q}_shi32\n"
                 f"  %{q}_gscu = bitcast float %{q}_gsc to i32\n  %{q}_l0 = icmp eq i32 {lv}, 0\n  br i1 %{q}_l0, label %{q}_nvst, label %{q}_nvdn\n{q}_nvst:"
             )
-            if op.scale_buf:
-                sp32 = self._ptr_as(op.scale_buf, "i32", f"{q}_nvsp", out)
-                out.append(_air_gep_store("i32", f"%{q}_sbw32", sp32, "0", f"%{q}_nvs_p", 4, coherent=self.coherent))
-            if op.row_scale_buf:
-                gp32 = self._ptr_as(op.row_scale_buf, "i32", f"{q}_nvgp", out)
-                out.append(_air_gep_store("i32", f"%{q}_gscu", gp32, "0", f"%{q}_nvg_p", 4, coherent=self.coherent))
+            for sbuf, sv, stg in ((op.scale_buf, f"%{q}_sbw32", "s"), (op.row_scale_buf, f"%{q}_gscu", "g")):
+                if sbuf:
+                    out.append(_air_gep_store("i32", sv, self._ptr_as(sbuf, "i32", f"{q}_nv{stg}p", out), "0", f"%{q}_nv{stg}_p", 4, coherent=self.coherent))
             out.append(
                 f"  br label %{q}_nvdn\n{q}_nvdn:\n"
                 f"  %{q}_eff = fmul fast float {sb_rec}, %{q}_gsc\n  %{q}_enz = fcmp fast ogt float %{q}_eff, {_air_f32_hex(1e-20)}\n"
@@ -1288,14 +1262,9 @@ class CodecAirVisitor:
             out.append(f"  %{q}_rec0 = fmul fast float {lra}, %{q}_eff\n  %{q}_rec1 = fmul fast float {lrb}, %{q}_eff")
             return (f"%{q}_rec0", f"%{q}_rec1")
         if ak == "MXFP8":
+            _, sbm = self._emit_pair_absmax(sa, sb, q, out, xor_masks=(1, 2, 4, 8))
             out.append(
-                f"  %{q}_aa = call fast float @air.fast_fabs.f32(float {sa})\n  %{q}_ab = call fast float @air.fast_fabs.f32(float {sb})\n"
-                f"  %{q}_m0 = call fast float @air.fast_fmax.f32(float %{q}_aa, float %{q}_ab)\n"
-                f"  %{q}_x1 = call fast float @air.simd_shuffle_xor.f32(float %{q}_m0, i16 1)\n  %{q}_m1 = call fast float @air.fast_fmax.f32(float %{q}_m0, float %{q}_x1)\n"
-                f"  %{q}_x2 = call fast float @air.simd_shuffle_xor.f32(float %{q}_m1, i16 2)\n  %{q}_m2 = call fast float @air.fast_fmax.f32(float %{q}_m1, float %{q}_x2)\n"
-                f"  %{q}_x4 = call fast float @air.simd_shuffle_xor.f32(float %{q}_m2, i16 4)\n  %{q}_m4 = call fast float @air.fast_fmax.f32(float %{q}_m2, float %{q}_x4)\n"
-                f"  %{q}_x8 = call fast float @air.simd_shuffle_xor.f32(float %{q}_m4, i16 8)\n  %{q}_sbm = call fast float @air.fast_fmax.f32(float %{q}_m4, float %{q}_x8)\n"
-                f"  %{q}_nz = fcmp fast ogt float %{q}_sbm, {_air_f32_hex(1e-20)}\n  %{q}_tgt = fmul fast float %{q}_sbm, {_air_f32_hex(1.0 / 448.0)}\n"
+                f"  %{q}_nz = fcmp fast ogt float {sbm}, {_air_f32_hex(1e-20)}\n  %{q}_tgt = fmul fast float {sbm}, {_air_f32_hex(1.0 / 448.0)}\n"
                 f"  %{q}_tb = bitcast float %{q}_tgt to i32\n  %{q}_tr = add i32 %{q}_tb, 8388607\n  %{q}_e0 = lshr i32 %{q}_tr, 23\n  %{q}_e1 = and i32 %{q}_e0, 255\n"
                 f"  %{q}_e2 = icmp ult i32 %{q}_e1, 1\n  %{q}_e3 = select i1 %{q}_e2, i32 1, i32 %{q}_e1\n  %{q}_e4 = icmp ugt i32 %{q}_e3, 254\n"
                 f"  %{q}_e5 = select i1 %{q}_e4, i32 254, i32 %{q}_e3\n  %{q}_e8m0 = select i1 %{q}_nz, i32 %{q}_e5, i32 127\n"
@@ -1304,9 +1273,9 @@ class CodecAirVisitor:
             )
             e16 = _air_simd_xor_u16(f"%{q}_e8m0", 16, f"{q}_mx16", out)
             if op.scale_buf:
-                out.append(f"  %{q}_l0 = icmp eq i32 {lv}, 0\n  br i1 %{q}_l0, label %{q}_mxst, label %{q}_mxdn\n{q}_mxst:")
-                sp16 = self._ptr_as(op.scale_buf, "i16", f"{q}_mxsp", out)
-                out.append(f"  %{q}_eh = shl nuw i32 {e16}, 8\n  %{q}_ew = or i32 %{q}_e8m0, %{q}_eh\n  %{q}_ew16 = trunc i32 %{q}_ew to i16\n" + _air_gep_store("i16", f"%{q}_ew16", sp16, "0", f"%{q}_mxs_p", 2, coherent=self.coherent) + f"\n  br label %{q}_mxdn\n{q}_mxdn:")
+                out.append(f"  %{q}_l0 = icmp eq i32 {lv}, 0")
+                pre = f"  %{q}_eh = shl nuw i32 {e16}, 8\n  %{q}_ew = or i32 %{q}_e8m0, %{q}_eh\n  %{q}_ew16 = trunc i32 %{q}_ew to i16"
+                self._emit_guarded_store(f"%{q}_l0", op.scale_buf, "i16", 2, pre, f"%{q}_ew16", "0", f"{q}_mx", out)
             ua, lra = _air_f32_to_e4m3(f"%{q}_na", f"{q}_m0", out)
             ub, lrb = _air_f32_to_e4m3(f"%{q}_nb", f"{q}_m1", out)
             self._emit_pack_store(ua, ub, op.out_buf, pk, p, q, out)
@@ -1341,6 +1310,13 @@ class CodecCStyleVisitor:
         shfl = lambda v, m: f"__shfl_xor_sync(0xFFFFFFFFu, {v}, {m})"
         f16_ld = lambda b, ix: f"__half2float(*reinterpret_cast<const __half*>(&{b}[{ix}]))"
         sc_st = lambda buf, fmt, val: f"*reinterpret_cast<__half*>(&{buf}[0]) = __float2half({val});" if fmt == "fp16" else f"{buf}[0] = {val};"
+        max_red = lambda sa, sb, q, ms: f"    float {q}_mx = fmaxf(fabsf({sa}), fabsf({sb})); " + " ".join(f"{q}_mx = fmaxf({q}_mx, {shfl(f'{q}_mx', m)});" for m in ms)
+        sym_q = lambda sa, sb, va, vb, q, qm, sbuf, sfmt: (
+            max_red(sa, sb, q, (16, 8, 4, 2, 1))
+            + f"\n    float {q}_sc = fmaxf({q}_mx / {qm}f, 1e-7f), {q}_inv = 1.0f / {q}_sc;"
+            + (f"\n    if (lane == 0u) {{ {sc_st(sbuf, sfmt, f'{q}_sc')} }}" if sbuf else "")
+            + f"\n    int32_t {q}_i0 = max(-{int(qm)}, min({int(qm)}, (int32_t)rintf({sa} * {q}_inv))), {q}_i1 = max(-{int(qm)}, min({int(qm)}, (int32_t)rintf({sb} * {q}_inv)));\n    float {va} = float({q}_i0) * {q}_sc, {vb} = float({q}_i1) * {q}_sc;"
+        )
         lines = [f"__device__ __forceinline__ void {fn_name}(\n    " + ",\n    ".join(params) + ") {"]
         if prog.direction == "encode": lines.append("    float in_pair_a_v = in_pair_a, in_pair_b_v = in_pair_b;")
         vmap: dict[str, tuple[str, str]] = {"in_pair": ("in_pair_a_v", "in_pair_b_v")} if prog.direction == "encode" else {}
@@ -1504,11 +1480,7 @@ class CodecCStyleVisitor:
                             f"    {op.out_buf}[lane] = (uint8_t)(({q}_c0 & 0xFu) | (({q}_c1 & 0xFu) << 4u));"
                         )
                 elif ak in ("INT8", "INT6", "INT4"):
-                    qmax = 127.0 if ak == "INT8" else (31.0 if ak == "INT6" else 7.0)
-                    lines.append(f"    float {q}_mx = fmaxf(fabsf({sa}), fabsf({sb})); " + " ".join(f"{q}_mx = fmaxf({q}_mx, {shfl(f'{q}_mx', m)});" for m in (16, 8, 4, 2, 1)))
-                    lines.append(f"    float {q}_sc = fmaxf({q}_mx / {qmax}f, 1e-7f), {q}_inv = 1.0f / {q}_sc;")
-                    if op.scale_buf: lines.append(f"    if (lane == 0u) {{ {sc_st(op.scale_buf, op.scale_fmt, f'{q}_sc')} }}")
-                    lines.append(f"    int32_t {q}_i0 = max(-{int(qmax)}, min({int(qmax)}, (int32_t)rintf({sa} * {q}_inv))), {q}_i1 = max(-{int(qmax)}, min({int(qmax)}, (int32_t)rintf({sb} * {q}_inv)));\n    float {va} = float({q}_i0) * {q}_sc, {vb} = float({q}_i1) * {q}_sc;")
+                    lines.append(sym_q(sa, sb, va, vb, q, 127.0 if ak == "INT8" else (31.0 if ak == "INT6" else 7.0), op.scale_buf, op.scale_fmt))
                     if ak == "INT8": lines.append(f"    {op.out_buf}[lane * 2u] = (uint8_t)(int8_t){q}_i0; {op.out_buf}[lane * 2u + 1u] = (uint8_t)(int8_t){q}_i1;")
                     elif ak == "INT4": lines.append(f"    {op.out_buf}[lane] = (uint8_t)((((uint32_t){q}_i0) & 0xFu) | ((((uint32_t){q}_i1) & 0xFu) << 4u));")
                     else:
@@ -1520,7 +1492,7 @@ class CodecCStyleVisitor:
                             f"    if ({q}_gl == 6u) {{ {op.out_buf}[{q}_gb + 2u] = ({q}_x3 >> 4u) | ({q}_p12 << 8u) | ({q}_x1 << 20u); }}"
                         )
                 elif ak == "NVFP4":
-                    lines.append(f"    float {q}_mx = fmaxf(fabsf({sa}), fabsf({sb})); " + " ".join(f"{q}_mx = fmaxf({q}_mx, {shfl(f'{q}_mx', m)});" for m in (4, 2, 1)))
+                    lines.append(max_red(sa, sb, q, (4, 2, 1)))
                     lines.append(
                         f"    float {q}_sc = fmaxf({q}_mx / 6.0f, 1e-7f), {q}_inv = 1.0f / {q}_sc;\n"
                         f"    auto {q}_fp4 = [&](float x, float& rec) -> uint32_t {{ float z = x * {q}_inv, az = fabsf(z); uint32_t mag = (az > 0.25f) + (az >= 0.75f) + (az > 1.25f) + (az >= 1.75f) + (az > 2.5f) + (az >= 3.5f) + (az > 5.0f); float rv = 0.5f * float((0xC8643210u >> (mag * 4u)) & 0xFu); rec = ((z < 0.0f) ? -rv : rv) * {q}_sc; return ((z < 0.0f) ? 8u : 0u) | mag; }};\n"
@@ -1529,7 +1501,7 @@ class CodecCStyleVisitor:
                     )
                     if op.scale_buf: lines.append(f"    if ((lane & 7u) == 0u) {{ union {{ float f; uint32_t i; }} _su{{ fminf({q}_sc, 448.0f) }}; uint32_t _e = ((_su.i >> 23u) & 0xFFu); uint32_t _e4 = (_e > 120u) ? min(15u, _e - 120u) : 0u; uint32_t _m3 = (_su.i >> 20u) & 7u; {op.scale_buf}[lane >> 3u] = (uint8_t)((_e4 << 3u) | _m3); }}")
                 elif ak == "MXFP8":
-                    lines.append(f"    float {q}_mx = fmaxf(fabsf({sa}), fabsf({sb})); " + " ".join(f"{q}_mx = fmaxf({q}_mx, {shfl(f'{q}_mx', m)});" for m in (8, 4, 2, 1)))
+                    lines.append(max_red(sa, sb, q, (8, 4, 2, 1)))
                     lines.append(
                         f"    union {{ float f; uint32_t i; }} {q}_mu{{ fmaxf({q}_mx / 448.0f, 1e-12f) }}; uint32_t {q}_e8 = min(254u, (({q}_mu.i >> 23u) & 0xFFu) + 1u);\n"
                         f"    union {{ uint32_t i; float f; }} {q}_su{{ {q}_e8 << 23u }}; float {q}_sc = {q}_su.f, {q}_inv = 1.0f / {q}_sc;\n"
@@ -1541,15 +1513,8 @@ class CodecCStyleVisitor:
                     lines.append(f"    {op.out_buf}[lane * 2u] = (uint8_t)(int8_t){sa}; {op.out_buf}[lane * 2u + 1u] = (uint8_t)(int8_t){sb};\n    float {va} = {sa}, {vb} = {sb};")
                 vmap[op.out] = (va, vb)
             elif isinstance(op, RadixPackOp):
-                sa, sb, q, qmax = *vmap[op.src], op.out, float(max(1, int(op.q_w_max)))
-                lines.append(
-                    f"    float {q}_mx = fmaxf(fabsf({sa}), fabsf({sb})); " + " ".join(f"{q}_mx = fmaxf({q}_mx, {shfl(f'{q}_mx', m)});" for m in (16, 8, 4, 2, 1))
-                    + f"\n    float {q}_sc = fmaxf({q}_mx / {qmax}f, 1e-7f), {q}_inv = 1.0f / {q}_sc;\n"
-                    f"    int32_t {q}_i0 = max(-{int(qmax)}, min({int(qmax)}, (int32_t)rintf({sa} * {q}_inv))), {q}_i1 = max(-{int(qmax)}, min({int(qmax)}, (int32_t)rintf({sb} * {q}_inv)));\n"
-                    f"    {op.out_buf}[lane * 2u] = (int8_t){q}_i0; {op.out_buf}[lane * 2u + 1u] = (int8_t){q}_i1;\n"
-                    f"    float {va} = float({q}_i0) * {q}_sc, {vb} = float({q}_i1) * {q}_sc;"
-                    + (f"\n    if (lane == 0u) {op.scale_buf}[0] = {q}_sc;" if op.scale_buf else "")
-                )
+                sa, sb, q = *vmap[op.src], op.out
+                lines.append(sym_q(sa, sb, va, vb, q, float(max(1, int(op.q_w_max))), op.scale_buf, "f32") + f"\n    {op.out_buf}[lane * 2u] = (int8_t){q}_i0; {op.out_buf}[lane * 2u + 1u] = (int8_t){q}_i1;")
                 vmap[op.out] = (va, vb)
             elif isinstance(op, RadixUnpackOp):
                 sa, sb = vmap[op.src]
@@ -1596,27 +1561,23 @@ def emit_codec_cuda(prog: CodecMicroProgram, fn_name: str) -> str:
 
 
 def _emit_codec_page_cuda(expr: CodecExpr, fn_name: str, *, direction: Literal["encode", "decode"], page_bytes: int = 4096, skip_fwht: bool = True) -> str:
+    is_enc = direction == "encode"
     enc_prog = lower_codec_expr(expr, direction="encode", skip_fwht=skip_fwht, wire_page_mode=True)
-    prog = enc_prog if direction == "encode" else lower_codec_expr(expr, direction="decode", skip_fwht=skip_fwht, wire_page_mode=True)
+    prog = enc_prog if is_enc else lower_codec_expr(expr, direction="decode", skip_fwht=skip_fwht, wire_page_mode=True)
     smap, inner_fn = codec_page_layout(enc_prog, page_bytes=page_bytes).stream_map(), f"{fn_name}_core"
     core_src = CodecCStyleVisitor("cuda", "f32").emit(prog, inner_fn)
     ptr_lines: list[str] = []
-    if direction == "encode":
-        call_args = ["in_a", "in_b"] + ["0u" if sp.is_scalar else "nullptr" for sp in prog.inputs]
-        for sp in prog.outputs:
+    call_args = (["in_a", "in_b"] + ["0u" if sp.is_scalar else "nullptr" for sp in prog.inputs]) if is_enc else []
+    qual = "" if is_enc else "const "
+    for sp in (prog.outputs if is_enc else prog.inputs):
+        if not is_enc and sp.is_scalar:
+            call_args.append("0u")
+        else:
             dt, bb, off, _ = smap[sp.name]; cty = _C_DTYPE[dt]
-            ptr_lines.append(f"    {cty}* p_{sp.name} = reinterpret_cast<{cty}*>(page_base + {off}u + blk_idx * {bb}u);")
+            ptr_lines.append(f"    {qual}{cty}* p_{sp.name} = reinterpret_cast<{qual}{cty}*>(page_base + {off}u + blk_idx * {bb}u);")
             call_args.append(f"p_{sp.name}")
-        sig, tail = "float in_a, float in_b, uint8_t* __restrict__ page_base, uint32_t blk_idx, uint32_t lane", ["lane"]
-    else:
-        call_args = []
-        for sp in prog.inputs:
-            if sp.is_scalar: call_args.append("0u")
-            else:
-                dt, bb, off, _ = smap[sp.name]; cty = _C_DTYPE[dt]
-                ptr_lines.append(f"    const {cty}* p_{sp.name} = reinterpret_cast<const {cty}*>(page_base + {off}u + blk_idx * {bb}u);")
-                call_args.append(f"p_{sp.name}")
-        sig, tail = "const uint8_t* __restrict__ page_base, uint32_t blk_idx, uint32_t lane, float& out_a, float& out_b", ["lane", "out_a", "out_b"]
+    sig = "float in_a, float in_b, uint8_t* __restrict__ page_base, uint32_t blk_idx, uint32_t lane" if is_enc else "const uint8_t* __restrict__ page_base, uint32_t blk_idx, uint32_t lane, float& out_a, float& out_b"
+    tail = ["lane"] if is_enc else ["lane", "out_a", "out_b"]
     return core_src + f"\n__device__ __forceinline__ void {fn_name}({sig}) {{\n" + "\n".join(ptr_lines) + f"\n    {inner_fn}(" + ", ".join(call_args + tail) + ");\n}\n"
 
 

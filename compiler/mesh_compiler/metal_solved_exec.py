@@ -98,6 +98,10 @@ def _req(h: int, msg: str, exc: type[Exception] = RuntimeError) -> int:
     return h
 
 
+def _align_mtl_page(nbytes: int) -> int:
+    return ((max(_MTL_PAGE_ALIGN_BYTES, int(nbytes)) + _MTL_PAGE_ALIGN_BYTES - 1) // _MTL_PAGE_ALIGN_BYTES) * _MTL_PAGE_ALIGN_BYTES
+
+
 class _ObjCRuntime:
     """Typed ARM64-safe ``objc_msgSend`` bindings."""
 
@@ -185,7 +189,7 @@ class _Mesh0Allocator:
     def alloc_aligned(self, nbytes: int) -> tuple[int, int, int, int]:
         if not self._attached:
             raise RuntimeError("/mesh0 allocator has been detached")
-        alloc_bytes = ((max(_MTL_PAGE_ALIGN_BYTES, int(nbytes)) + _MTL_PAGE_ALIGN_BYTES - 1) // _MTL_PAGE_ALIGN_BYTES) * _MTL_PAGE_ALIGN_BYTES
+        alloc_bytes = _align_mtl_page(nbytes)
         npages, bp, ptr = alloc_bytes // _MESH_PAGE_BYTES, ctypes.c_uint32(0), ctypes.c_void_p(0)
         rc = int(self._lib.mesh_alloc_contiguous_defrag(ctypes.byref(self._ctx), npages, 4, ctypes.byref(bp), ctypes.byref(ptr)))
         if rc != 0 or not ptr.value:
@@ -480,7 +484,7 @@ class MetalDevice:
             hdr = struct.unpack_from("<IIIIIIIIQQQQQQQQQQQQQQQQQ", (ctypes.c_ubyte * 200).from_address(m_base))
             data_base, flat_pages = m_base + int(hdr[15]), int(hdr[24])
             ext_bufs = [
-                self.wrap_nocopy_view(data_base + e * _MESH0_EXTENT_PAGES * _MESH_PAGE_BYTES, ((min(_MESH0_EXTENT_PAGES, flat_pages - e * _MESH0_EXTENT_PAGES) * _MESH_PAGE_BYTES + _MTL_PAGE_ALIGN_BYTES - 1) // _MTL_PAGE_ALIGN_BYTES) * _MTL_PAGE_ALIGN_BYTES)
+                self.wrap_nocopy_view(data_base + e * _MESH0_EXTENT_PAGES * _MESH_PAGE_BYTES, _align_mtl_page(min(_MESH0_EXTENT_PAGES, flat_pages - e * _MESH0_EXTENT_PAGES) * _MESH_PAGE_BYTES))
                 for e in range(max(1, (flat_pages + _MESH0_EXTENT_PAGES - 1) // _MESH0_EXTENT_PAGES))
             ]
             self._mesh0_extents, self._mesh0_extent_vas = tuple(ext_bufs), tuple(eb.gpu_address for eb in ext_bufs)
@@ -498,7 +502,7 @@ class MetalDevice:
         ext0, ext1 = base_page >> _MESH0_EXTENT_SHIFT, (base_page + max(1, npages) - 1) >> _MESH0_EXTENT_SHIFT
         if ext0 == ext1 and ext0 < len(self._mesh0_extents):
             return MetalBuffer(self._mesh0_extents[ext0].handle, alloc_bytes, ptr, base_offset=(base_page & _MESH0_EXTENT_MASK) * _MESH_PAGE_BYTES, owns_handle=False, mesh0_owner=(self._mesh0, base_page, npages))
-        map_bytes = ((alloc_bytes + _MTL_PAGE_ALIGN_BYTES - 1) // _MTL_PAGE_ALIGN_BYTES) * _MTL_PAGE_ALIGN_BYTES
+        map_bytes = _align_mtl_page(alloc_bytes)
         if not (h := self._new_nocopy_handle(ptr, map_bytes)):
             self._mesh0.release_run(base_page, npages)
             raise MemoryError(f"newBufferWithBytesNoCopy:{map_bytes} failed for /mesh0 pages [{base_page}, {base_page + npages})")
@@ -647,14 +651,10 @@ class _DispatchContext:
         w_edge, w_smap = resolve_weight_stream_map(op, self.packed_weights)
         w_edge_b = self.edge_binding(w_edge) if (w_edge and w_smap) else None
         p_s = "s1" if "s1_data" in w_smap else "s0"
+        _ws = lambda suf: (f"{p_s}_{suf}", suf) if p_s == "s1" else (suf, f"s0_{suf}")
         w_lookup: dict[str, tuple[str, ...]] = {
-            "W_hi": ("s0_data",), "W_data": (f"{p_s}_data", "data") if p_s == "s1" else ("data", "s0_data"),
-            "W_pk": (f"{p_s}_data", "data") if p_s == "s1" else ("data", "s0_data"),
-            "W_scale": (f"{p_s}_scale", "scale") if p_s == "s1" else ("scale", "s0_scale"),
-            "W_gscale": (f"{p_s}_gscale", "gscale") if p_s == "s1" else ("gscale", "s0_gscale"),
-            "W_lut": (f"{p_s}_lut", "lut") if p_s == "s1" else ("lut", "s0_lut"),
-            "sW": (f"{p_s}_rscale", "rscale") if p_s == "s1" else ("rscale", "s0_rscale"),
-            "SW": (f"{p_s}_rscale", "rscale") if p_s == "s1" else ("rscale", "s0_rscale"),
+            "W_hi": ("s0_data",), "W_data": _ws("data"), "W_pk": _ws("data"), "W_scale": _ws("scale"),
+            "W_gscale": _ws("gscale"), "W_lut": _ws("lut"), "sW": _ws("rscale"), "SW": _ws("rscale"),
         }
         for ak, aty, anm in arg_schema:
             if ak not in ("buf_r", "buf_w", "buf_rw", "const_f32"):
@@ -813,12 +813,12 @@ def _build_coprocessor(op: SolvedTileOp, art: LoweredDispatchArtifact, prog: Til
     x_b, w_b, y_b = ctx.edge_binding(op.in_edges[0]), ctx.edge_binding(op.in_edges[1]), ctx.edge_binding(op.out_edges[0])
     dtype_tag = str(meta.get("dtype_tag", "fp16" if art.isa is LoweringISA.APPLE_ANE else "bf16"))
     vp, ci, cf = ctypes.c_void_p, ctypes.c_int, ctypes.c_float
-    p_x, p_w, p_y = vp(x_b.buf.ptr + x_b.offset), vp(w_b.buf.ptr + w_b.offset), vp(y_b.buf.ptr + y_b.offset)
+    _bvp = lambda b: vp(b.buf.ptr + b.offset)
+    p_x, p_w, p_y = _bvp(x_b), _bvp(w_b), _bvp(y_b)
     if art.isa is LoweringISA.APPLE_ANE:
         csym, esym = str(meta.get("create_symbol", "mesh_as4_ane_create_fp16")), str(art.aot_symbol or meta.get("exec_symbol", "mesh_as4_ane_exec_fp16"))
         lib = _load_native_lib(art.aot_library or "libmesh-as4-ane.dylib", "mesh_as4_ane_available", (csym, esym, "mesh_as4_ane_destroy"), art.isa)
-        sx = () if dtype_tag == "fp16" else (vp(ctx.edge_binding(op.in_edges[2]).buf.ptr + ctx.edge_binding(op.in_edges[2]).offset),)
-        sw = () if dtype_tag == "fp16" else (vp(ctx.edge_binding(op.in_edges[3]).buf.ptr + ctx.edge_binding(op.in_edges[3]).offset),)
+        sx, sw = ((), ()) if dtype_tag == "fp16" else ((_bvp(ctx.edge_binding(op.in_edges[2])),), (_bvp(ctx.edge_binding(op.in_edges[3])),))
         destroy_fn = _bind_c(lib, "mesh_as4_ane_destroy", [vp], None)
         plan_ptr = _req(int(_bind_c(lib, csym, [vp, *([vp] if sw else []), ci, ci, ci, ci], vp)(p_w, *sw, m, k, 0, n) or 0), f"APPLE_ANE {csym} returned NULL for {op.op_id!r}")
         exec_fn = _bind_c(lib, esym, [vp, vp, *([vp] if sx else []), vp, ci, ci, cf], ci)
@@ -837,11 +837,10 @@ def _build_coprocessor(op: SolvedTileOp, art: LoweredDispatchArtifact, prog: Til
     wp_buf = ctx.device.alloc_buffer(req_wp)
     ctx.owned_extra_bufs.append(wp_buf)
     wp_b = _BufBinding(wp_buf, 0, req_wp)
-    p_wp = vp(wp_b.buf.ptr + wp_b.offset)
-    _bind_c(lib, psym, [vp, vp, ci, ci, ci], None)(p_w, p_wp, 0, n, k)
-    scales: tuple[Any, ...] = () if dtype_tag == "bf16" else tuple(vp(ctx.edge_binding(op.in_edges[i]).buf.ptr + ctx.edge_binding(op.in_edges[i]).offset) for i in (2, 3))
+    _bind_c(lib, psym, [vp, vp, ci, ci, ci], None)(p_w, _bvp(wp_b), 0, n, k)
+    scales: tuple[Any, ...] = () if dtype_tag == "bf16" else tuple(_bvp(ctx.edge_binding(op.in_edges[i])) for i in (2, 3))
     gemm_fn = _bind_c(lib, esym, [vp, vp, *([vp, vp] if scales else []), vp, ci, ci, ci, ci, ci, ci, cf, ci], None)
-    s_args: tuple[Any, ...] = (p_x, p_wp, *scales, p_y, m, n, 0, n, k, 0, 0.0, 0)
+    s_args: tuple[Any, ...] = (p_x, _bvp(wp_b), *scales, p_y, m, n, 0, n, k, 0, 0.0, 0)
     return [_MetalKernelDispatch(op.op_id, art.isa, None, (1, 1, 1), (1, 1, 1), ((0, x_b.buf, x_b.offset), (1, wp_b.buf, wp_b.offset), (2, y_b.buf, y_b.offset)), host_fn=lambda: gemm_fn(*s_args), label=art.kernel_names[0])]
 
 
@@ -928,10 +927,8 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
         tx_k = (MG_OP_ALLREDUCE, MG_OP_ROUTER_SUBSPACE_ALLREDUCE, MG_OP_EP_RDMA_DISPATCH, MG_OP_EP_RDMA_COMBINE, MG_OP_HIER_SOFTMAX_REDUCE, MG_OP_WEIGHT_RING_FETCH, MG_OP_CROSSING_SUM_NORM, MG_OP_CROSSING_SUM_SCONV)
         live_fab = live_caps = live_parts = None
         if self.world_size > 1 and any(getattr(nd, "attrs", {}).get("collective") or getattr(nd, "attrs", {}).get("transfer_edge") or getattr(nd, "attrs", {}).get("op_kind") == "transfer" or getattr(nd, "kind", -1) in tx_k for nd in work_graph.nodes):
-            from .metal_direct_ring import Mesh0AotSession
             raw_sig = "|".join(f"{i}:{nd.kind}:{nd.inputs}:{nd.outputs}" for i, nd in enumerate(work_graph.nodes))
-            self._direct_ring = Mesh0AotSession(self.device, rank=self.rank, world_size=self.world_size, comm_id=self._comm_id, graph_sig=raw_sig, gpu_cores=max(8, int(eff_node.total_cus)), gen_slots=self._gen_slots, total_crossings=max(1, len(work_graph.nodes)))
-            live_fab, live_caps, live_parts = self._direct_ring.build_live_fabric(eff_node)
+            live_fab, live_caps, live_parts = self._init_direct_ring(eff_node, raw_sig, max(1, len(work_graph.nodes))).build_live_fabric(eff_node)
         return compile_to_solved_tile_graph(work_graph, eff_node, input_names=input_names, output_names=output_names, state_pairs=state_pairs, persistent_ports=persistent_ports, fabric=live_fab, dma_caps=live_caps, participants=live_parts, world_size=self.world_size, rank=self.rank, forced_strip_count=forced_strip_count, weight_codecs=weight_codecs)
 
     def _lower_graph_with_transfers(self, solved: SolvedTileGraph, node: NodeArch) -> LoweredSolvedGraph:
@@ -1046,8 +1043,7 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                     if art.isa not in (LoweringISA.APPLE_ANE, LoweringISA.APPLE_SME2):
                         if art.metallib_bytes is None:
                             raise RuntimeError(f"Op {op.op_id!r} ({art.isa.value}) missing metallib_bytes")
-                        pmap = self.device.compile_metallib_pipelines(art.metallib_bytes, art.kernel_names, target_arch=self.node_arch.sku_id, toolchain_hash=art.isa.value)
-                        self._pipelines.extend(pmap.values())
+                        pmap = self._load_pipelines(art.metallib_bytes, art.kernel_names, art.isa.value)
                     prog = resolve_op_prog(op)
                     op_d = builder(op, art, prog, pmap, ctx)
                     ind, is_explicit = resolve_indirect_grid_binding(op, prog)
@@ -1083,19 +1079,27 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
         for ins_idx, fd in sorted(fences, key=lambda x: x[0], reverse=True):
             dispatches.insert(ins_idx, fd)
 
+    def _load_pipelines(self, blob: bytes, kernel_names: Sequence[str], toolchain_hash: str) -> dict[str, MetalPipeline]:
+        pmap = self.device.compile_metallib_pipelines(blob, kernel_names, target_arch=self.node_arch.sku_id, toolchain_hash=toolchain_hash)
+        self._pipelines.extend(pmap.values())
+        return pmap
+
+    def _init_direct_ring(self, node: NodeArch, graph_sig: str, total_crossings: int) -> Any:
+        from .metal_direct_ring import Mesh0AotSession
+        self._direct_ring = Mesh0AotSession(self.device, rank=self.rank, world_size=self.world_size, comm_id=self._comm_id, graph_sig=graph_sig, gpu_cores=max(8, int(node.total_cus)), gen_slots=self._gen_slots, total_crossings=total_crossings)
+        return self._direct_ring
+
     def _ensure_direct_ring_session(self) -> Any:
         if self._direct_ring is None:
-            from .metal_direct_ring import Mesh0AotSession
             sig = "|".join(f"{op.op_id}:{op.op_kind}:{op.in_edges}:{op.out_edges}" for op in self.solved_tile_graph.ops)
-            self._direct_ring = Mesh0AotSession(self.device, rank=self.rank, world_size=self.world_size, comm_id=self._comm_id, graph_sig=sig, gpu_cores=max(8, int(self.node_arch.total_cus)), gen_slots=self._gen_slots, total_crossings=max(1, sum(1 for op in self.solved_tile_graph.ops if op.op_kind in TRANSFER_OP_KINDS)))
+            return self._init_direct_ring(self.node_arch, sig, max(1, sum(1 for op in self.solved_tile_graph.ops if op.op_kind in TRANSFER_OP_KINDS)))
         return self._direct_ring
 
     def _emit_aot_crossing(self, session: Any, crossing: Any, *, op_id: str, isa: LoweringISA, role_tag: str, dtype_str: str, monoid_kind: str, wire_codec: str, tx_buf: MetalBuffer, tx_off: int, dst_buf: MetalBuffer, dst_off: int, local_cached: bool, sharded_tx: bool, chain_pub: bool, emit_kick: bool, emit_await: bool, await_grid_x: int, local_in_buf: MetalBuffer | None = None, local_in_off: int = 0, out_basis: str = "id", out_scale_buf: MetalBuffer | None = None, out_scale_off: int = 0) -> list[_MetalKernelDispatch]:
         from .abi_schema import is_compressed_wire_codec
         from .metal_direct_ring import build_transfer_bindings, compile_mesh0_aot_collective_metallib
         blob, (kick_nm, fold_nm) = compile_mesh0_aot_collective_metallib(air_capability_for_node(self.node_arch), dtype=dtype_str, monoid_kind=monoid_kind, await_mode=crossing.await_mode, n_peers=crossing.n_peers, local_cached=local_cached, sharded_tx=sharded_tx, chain_pub=chain_pub, wire_codec=wire_codec, out_basis=out_basis, sync_contract=getattr(crossing, "sync_contract", None), validate=True)
-        pmap = self.device.compile_metallib_pipelines(blob, (kick_nm, fold_nm), target_arch=self.node_arch.sku_id, toolchain_hash="mesh0_aot_v2")
-        self._pipelines.extend(pmap.values())
+        pmap = self._load_pipelines(blob, (kick_nm, fold_nm), "mesh0_aot_v2")
         kick_gen, fold_gen = build_transfer_bindings(session, crossing, in_buf=tx_buf, in_off=tx_off, out_buf=dst_buf, out_off=dst_off, local_cached=local_cached, chain_pub=chain_pub, local_in_buf=local_in_buf, local_in_off=local_in_off, out_scale_buf=out_scale_buf, out_scale_off=out_scale_off)
         tg_x = 256 if is_compressed_wire_codec(wire_codec) else 32
         return [
@@ -1184,20 +1188,21 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
         reg_out_bytes = (total_elems * elem_b) if out_is_fwht64_i8 else out_b.nbytes
         pub_ok = ck in ("allreduce", "allgather", "broadcast", "p2p")
         fused_id, chain_id = (self._fused_producer_map.get(op.op_id) if pub_ok else None), (self._chained_transfer_map.get(op.op_id) if pub_ok else None)
+        patch_info: tuple[int, SolvedTileOp, bool] | None = None
         if fused_id is not None and fused_id in op_pos:
             p_idx, p_op = op_pos[fused_id]
             p_disp = dispatches[p_idx]
             rm = p_disp.isa in (LoweringISA.APPLE_AIR_NAX_FULLK, LoweringISA.APPLE_AIR_NAX_KS4, LoweringISA.APPLE_AIR_NAX_CODEC, LoweringISA.APPLE_AIR_SPLIT_REDUCE, LoweringISA.APPLE_AIR_SG8X8, LoweringISA.APPLE_AIR_SIMT)
             gx, gy = (int(p_disp.grid[0]), int(p_disp.grid[1])) if rm else (int(p_disp.grid[1]), int(p_disp.grid[0]))
-            crossing = session.register_crossing(op_id=op.op_id, stage_plan=st0, fused_producer_op_id=fused_id, total_elems=total_elems, dtype_str=dtype_str, monoid_kind=mk, grid_x=gx, grid_y=gy, in_bytes=in_b.nbytes, out_bytes=reg_out_bytes, participants=cexec.participants)
-            self._patch_producer_publish(dispatches, p_idx, p_op, ctx, session, crossing, is_chained=False)
+            patch_info = (p_idx, p_op, False)
         elif chain_id is not None and chain_id in op_pos:
             fused_id, (p_idx, p_op) = chain_id, op_pos[chain_id]
-            crossing = session.register_crossing(op_id=op.op_id, stage_plan=st0, fused_producer_op_id=chain_id, total_elems=total_elems, dtype_str=dtype_str, monoid_kind=mk, grid_x=int(dispatches[p_idx].grid[0]), grid_y=1, in_bytes=in_b.nbytes, out_bytes=reg_out_bytes, participants=cexec.participants)
-            self._patch_producer_publish(dispatches, p_idx, p_op, ctx, session, crossing, is_chained=True)
+            gx, gy, patch_info = int(dispatches[p_idx].grid[0]), 1, (p_idx, p_op, True)
         else:
-            fused_id = None
-            crossing = session.register_crossing(op_id=op.op_id, stage_plan=st0, fused_producer_op_id=None, total_elems=total_elems, dtype_str=dtype_str, monoid_kind=mk, grid_x=max(1, int(st0.shard_pages)), grid_y=1, in_bytes=in_b.nbytes, out_bytes=reg_out_bytes, participants=cexec.participants)
+            fused_id, gx, gy = None, max(1, int(st0.shard_pages)), 1
+        crossing = session.register_crossing(op_id=op.op_id, stage_plan=st0, fused_producer_op_id=fused_id, total_elems=total_elems, dtype_str=dtype_str, monoid_kind=mk, grid_x=gx, grid_y=gy, in_bytes=in_b.nbytes, out_bytes=reg_out_bytes, participants=cexec.participants)
+        if patch_info is not None:
+            self._patch_producer_publish(dispatches, patch_info[0], patch_info[1], ctx, session, crossing, is_chained=patch_info[2])
         local_in_off = (self.rank * crossing.shard_bytes) if ck in ("reducescatter", "all_to_all") else 0
         st0_wc, chain_pub = str(getattr(st0, "wire_codec", wire_codec) or "bf16").strip().lower(), op.op_id in self._chain_pub_ops
         st0_comp, out_b_mode, use_fwht_i8 = _fwht_exit(st0_wc, not chain_pub)
