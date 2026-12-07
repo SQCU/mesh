@@ -419,6 +419,7 @@ def _describe_seam_change(src: EdgeReprState, dst: EdgeReprState, *, fused: bool
         f"sb_{'_'.join(dst.sideband) or 'none'}" if src.sideband != dst.sideband else "",
         f"radix_{dst.radix_pack[0]}x{dst.radix_pack[1]}" if src.radix_pack != dst.radix_pack else "",
         f"osplit_{dst.outlier_split_k}" if src.outlier_split_k != dst.outlier_split_k else "",
+        f"skipmask_{dst.skip_mask_block}" if src.skip_mask_block != dst.skip_mask_block else "",
     ) if p]
     return f"{'fused_epilogue' if fused else 'materialized_seam'}_{'_'.join(parts)}" if parts else "zero_copy_identity_seam"
 
@@ -851,6 +852,7 @@ def _can_reuse_attached_program(spec: _NodeSpec, in_state: EdgeReprState, out_st
         if (tk not in ("gemm", "grouped_moe", "contract") and tf not in ("gemm", "gate_up_act", "moe")) or (kind == "linear_dx" and (bool(tm.get("trans_a", False)) or bool(tm.get("trans_b", True)))) or (kind == "linear_dw" and (not bool(tm.get("trans_a", False)) or bool(tm.get("trans_b", True)))): return False
         if str(ad.get("act", ad.get("act_kind", ""))).strip().lower() != str(dict(tp.epilogue.params).get("act", "")).strip().lower() or (spec.layer_idx & 63) != int(tm.get("walsh_row", 0)): return False
         if spec.weight_b_domain is not None and len(tp.inputs) >= 2 and tp.inputs[1].domain != spec.weight_b_domain: return False
+        if int(tm.get("skip_mask_block", 0) or 0) != in_state.skip_mask_block: return False
     if kind in _ATTN_OPS and tk not in ("streaming_softmax", "paged_attention") and tf != "attention": return False
     if kind in _C2_SCAN_OPS and (tk != "affine_scan" or bool(tp.monoid.is_block_scalar_gain) != (spec.gain_mode is ScanGainMode.SCALAR)): return False
     if (kind == "recurrent_carry" and tk != "recurrent_carry") or (kind in ("c2_matrix_scan", "matrix_scan") and tk != "matrix_scan") or (kind == "rms_norm" and tk != "rms_norm") or (kind in ("welford", "layer_norm") and tk not in ("rms_norm", "welford") and tf != "rms_norm") or (kind == "rope" and tk != "rope") or (kind in _POINTWISE_LIFT_OPS and tk != "pointwise") or (kind == "transfer" and tk != "transfer" and tf != "transfer"): return False
@@ -859,7 +861,7 @@ def _can_reuse_attached_program(spec: _NodeSpec, in_state: EdgeReprState, out_st
     if kind == "rms_norm" or kind in _POINTWISE_LIFT_OPS:
         raw_tm_rp = tm.get("radix_pack", (1, 1))
         tm_rp = (int(raw_tm_rp[0]), int(raw_tm_rp[1])) if isinstance(raw_tm_rp, (tuple, list)) and len(raw_tm_rp) == 2 else (1, 1)
-        if tm_rp != out_state.radix_pack or int(tm.get("outlier_split_k", 0) or 0) != out_state.outlier_split_k or int(tm.get("q_a_max", 127) or 127) != _sideband_qa_max(out_state.sideband): return False
+        if tm_rp != out_state.radix_pack or int(tm.get("outlier_split_k", 0) or 0) != out_state.outlier_split_k or int(tm.get("q_a_max", 127) or 127) != _sideband_qa_max(out_state.sideband) or int(tm.get("skip_mask_block", 0) or 0) != out_state.skip_mask_block: return False
     chk_b, wib, wob = (kind in _LINEAR_C0_OPS or kind in _ATTN_OPS), ("fwht64" if in_state.is_fwht64 else "id"), ("fwht64" if out_state.is_fwht64 else "id")
     if tp.inputs:
         idom = tp.inputs[1 if (tk == "affine_scan" and len(tp.inputs) >= 2) else 0].domain
@@ -896,6 +898,9 @@ def _stream_ext_meta(out_state: EdgeReprState) -> dict[str, Any]:
     if out_state.is_radix_packed: m["radix_pack"] = out_state.radix_pack
     if (qa := _sideband_qa_max(out_state.sideband)) < 127: m["q_a_max"] = qa
     if out_state.has_outlier_split: m["outlier_split_k"] = out_state.outlier_split_k
+    if out_state.has_skip_mask:
+        m["skip_mask_block"] = out_state.skip_mask_block
+        m["active_block_frac"] = out_state.active_block_frac
     return m
 
 
@@ -939,6 +944,9 @@ def _build_tile_program_for_node(spec: _NodeSpec, in_state: EdgeReprState, out_s
         pfields, pmeta = _resolve_preserved_attrs(spec, in_state)
         c_attrs: dict[str, Any] = {**pmeta, **ad, "walsh_row": w_row}
         if in_state.is_fwht64: c_attrs["skip_fwht"] = True
+        if in_state.has_skip_mask:
+            c_attrs["skip_mask_block"] = in_state.skip_mask_block
+            c_attrs["active_block_frac"] = in_state.active_block_frac
         for fk, fv in pfields.items(): c_attrs.setdefault(fk, fv)
         if eff_wc is not None: c_attrs["weight_codec"] = eff_wc
         prog = lift_contract_to_tile_ir(ec_built, out_domain=o_dom, epilogue_ops=epilogue_ops, attrs=c_attrs)
@@ -1982,7 +1990,10 @@ def compile_to_solved_tile_graph(
         s_rows = max(1, int(math.prod(csh[:-1]))) if len(csh) >= 2 else 1
         s_cols = max(1, int(csh[-1])) if csh else max(1, int(cel))
         sprog = lift_repr_convert_to_tile_ir(s_rows, s_cols, src_basis=_basis_str(cur_st), dst_basis=_basis_str(tgt_st), src_codomain=cur_st.exec_codomain, dst_codomain=tgt_st.exec_codomain, src_gauge="unit" if isinstance(cur_st.gauge, UnitGauge) else "diag", dst_gauge="unit" if isinstance(tgt_st.gauge, UnitGauge) else "diag", name=cid)
-        if extra_md: sprog = dc_replace(sprog, metadata=tuple(sprog.metadata) + tuple(extra_md))
+        seam_md = list(extra_md)
+        if tgt_st.has_skip_mask:
+            seam_md += [("skip_mask_block", tgt_st.skip_mask_block), ("active_block_frac", tgt_st.active_block_frac)]
+        if seam_md: sprog = dc_replace(sprog, metadata=tuple(sprog.metadata) + tuple(seam_md))
         ssolved, splan = _solve_program_and_plan(sprog, node)
         sus = float(splan.est_us) if override_us is None else override_us
         seam_outs: tuple[str, ...] = (ce,)

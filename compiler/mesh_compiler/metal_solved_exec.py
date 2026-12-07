@@ -357,10 +357,11 @@ class MetalPendingCommandBuffer:
 class MetalCommandEncoder:
     """Single-``MTLCommandBuffer`` compute + blit + ``MTLSharedEvent`` encoder."""
 
-    def __init__(self, device: MetalDevice, *, resident_resources: tuple[Any, int] | None = None) -> None:
+    def __init__(self, device: MetalDevice, *, resident_resources: tuple[Any, int] | None = None, queue_handle: int | None = None, use_autorelease_pool: bool = True) -> None:
         self._rt = _ObjCRuntime.get()
-        self._pool = int(self._rt._pool_push() or 0)
-        self._cmd_buf = self._rt.p(device.queue_handle, b"commandBuffer")
+        self._pool = int(self._rt._pool_push() or 0) if use_autorelease_pool else 0
+        qh = int(queue_handle) if queue_handle is not None else device.queue_handle
+        self._cmd_buf = self._rt.p(qh, b"commandBuffer")
         self._compute_enc = self._rt.p(self._cmd_buf, b"computeCommandEncoder") if self._cmd_buf else 0
         if not self._cmd_buf or not self._compute_enc:
             self._pop_pool()
@@ -456,6 +457,7 @@ class MetalDevice:
         self._mesh0_extent_vas: tuple[int, ...] = ()
         self._mesh0_extent_res: tuple[Any, int] | None = None
         self._mesh0_extent_va_buf: MetalBuffer | None = None
+        self._extra_queues: dict[int, int] = {}
 
     @property
     def is_mesh0_backed(self) -> bool: return self._mesh0 is not None
@@ -467,6 +469,14 @@ class MetalDevice:
     def device_handle(self) -> int: return _req(self._device_handle, "MetalDevice has been closed")
     @property
     def queue_handle(self) -> int: return _req(self._queue_handle, "MetalDevice queue has been closed")
+    def queue_handle_for_stream(self, stream_id: int = 0) -> int:
+        sid = int(stream_id)
+        if sid <= 0:
+            return self.queue_handle
+        if (qh := self._extra_queues.get(sid)) is None:
+            qh = _req(self._rt.p(self.device_handle, b"newCommandQueue"), f"Failed to create MTLCommandQueue for stream_id={sid}")
+            self._extra_queues[sid] = qh
+        return qh
     @classmethod
     def system_default(cls) -> MetalDevice:
         if cls._default is None or not cls._default._device_handle: cls._default = cls()
@@ -566,8 +576,8 @@ class MetalDevice:
                 self._rt.release(lib)
             return pipes
 
-    def new_command_encoder(self, *, resident_resources: tuple[Any, int] | None = None) -> MetalCommandEncoder:
-        return MetalCommandEncoder(self, resident_resources=resident_resources)
+    def new_command_encoder(self, *, resident_resources: tuple[Any, int] | None = None, stream_id: int = 0, use_autorelease_pool: bool = True) -> MetalCommandEncoder:
+        return MetalCommandEncoder(self, resident_resources=resident_resources, queue_handle=self.queue_handle_for_stream(stream_id), use_autorelease_pool=use_autorelease_pool)
 
     def close(self) -> None:
         for b in (*([self._mesh0_extent_va_buf] if self._mesh0_extent_va_buf else ()), *self._mesh0_extents):
@@ -576,6 +586,10 @@ class MetalDevice:
         if self._mesh0 is not None:
             self._mesh0.close()
             self._mesh0 = None
+        for qh in self._extra_queues.values():
+            if qh:
+                self._rt.release(qh)
+        self._extra_queues.clear()
         for attr in ("_queue_handle", "_device_handle"):
             if h := getattr(self, attr):
                 self._rt.release(h)
@@ -608,11 +622,11 @@ class _MetalKernelDispatch:
     buffer_bindings: tuple[tuple[int, MetalBuffer, int], ...]; const_bindings: tuple[tuple[int, bytes], ...] = ()
     indirect_buffer: MetalBuffer | None = None; indirect_offset_bytes: int = 0; host_fn: Callable[[], None] | None = None
     blit_step: _MetalBlitStep | None = None; label: str = ""; gen_buffer_bindings: tuple[tuple[tuple[int, MetalBuffer, int], ...], ...] = ()
-    arg_schema: tuple[tuple[str, str, str], ...] = ()
+    arg_schema: tuple[tuple[str, str, str], ...] = (); stream_id: int = 0
 
 @dataclass
 class MetalPendingStep:
-    step_gen: int; g_slot: int; cmd: MetalPendingCommandBuffer
+    step_gen: int; g_slot: int; cmd: MetalPendingCommandBuffer; extra_cmds: tuple[MetalPendingCommandBuffer, ...] = ()
 
 @dataclass(frozen=True)
 class _OutputSpec:
@@ -655,6 +669,7 @@ class _DispatchContext:
         w_lookup: dict[str, tuple[str, ...]] = {
             "W_hi": ("s0_data",), "W_data": _ws("data"), "W_pk": _ws("data"), "W_scale": _ws("scale"),
             "W_gscale": _ws("gscale"), "W_lut": _ws("lut"), "sW": _ws("rscale"), "SW": _ws("rscale"),
+            "C": _ws("lut"), "P": _ws("data"),
         }
         for ak, aty, anm in arg_schema:
             if ak not in ("buf_r", "buf_w", "buf_rw", "const_f32"):
@@ -676,6 +691,16 @@ class _DispatchContext:
                 if not isinstance(sa_e := op_ad.get("act_scale_edge"), str):
                     raise ValueError(f"Op {op.op_id!r} arg {anm!r} missing per-row activation scale edge (in_edges={op.in_edges!r})")
                 b = self.edge_binding(sa_e)
+            elif anm == "K_MASK":
+                km_e = op_ad.get("skip_mask_edge")
+                if not isinstance(km_e, str):
+                    if ak == "buf_rw" and out_c < len(op.out_edges):
+                        km_e, out_c = op.out_edges[out_c], out_c + 1
+                    elif ak == "buf_r" and in_c < len(op.in_edges):
+                        km_e, in_c = op.in_edges[in_c], in_c + 1
+                    else:
+                        raise ValueError(f"Op {op.op_id!r} arg 'K_MASK' missing skip_mask_edge binding")
+                b = self.edge_binding(km_e)
             elif ak == "buf_r" and w_edge_b is not None and (wk := next((k for k in (w_lookup[anm] if anm in w_lookup else ((anm[2:],) if anm.startswith("w_") else ())) if k in w_smap), None)) is not None:
                 soff, slen = w_smap[wk]
                 b, in_c = _BufBinding(w_edge_b.buf, w_edge_b.offset + soff, max(16, slen)), max(in_c, 2)
@@ -706,10 +731,13 @@ def _with_pub_ov(schema: Sequence[tuple[str, str, str]], op: SolvedTileOp, ctx: 
 
 
 def _build_nax_gemm(op: SolvedTileOp, art: LoweredDispatchArtifact, prog: TileMonoidProgram, pipes: dict[str, MetalPipeline], ctx: _DispatchContext) -> list[_MetalKernelDispatch]:
-    bm, bn = (32, 32) if art.isa is LoweringISA.APPLE_AIR_NAX_KS4 else (int(art.plan.bm), int(art.plan.bn))
-    allowed = (16, 32, 64, 128) if art.isa is LoweringISA.APPLE_AIR_NAX_FULLK else (32, 64)
-    if bm not in allowed or bn not in allowed:
-        raise ValueError(f"{art.isa.value} requires bm, bn in {allowed}, got ({bm}, {bn})")
+    amd = dict(art.metadata)
+    if not art.air_reports and (dyn := amd.get("dyn_args")):
+        eff_bm, eff_bn = int(amd.get("logical_bm", int(art.plan.bm))), int(amd.get("logical_bn", int(art.plan.bn)))
+        return [_MetalKernelDispatch(op.op_id, art.isa, pipes[art.kernel_names[0]], (ceil_div(int(prog.m), eff_bm), ceil_div(int(prog.n), eff_bn), max(1, int(prog.batch))), _contract_tg(art, 0), ctx.bind_from_arg_schema(op, dyn, named_overrides=_with_pub_ov(dyn, op, ctx)), arg_schema=tuple(dyn))]
+    bm, bn = int(art.plan.bm), int(art.plan.bn)
+    if bm not in (16, 32, 64, 128) or bn not in (16, 32, 64, 128):
+        raise ValueError(f"{art.isa.value} requires bm, bn in (16, 32, 64, 128), got ({bm}, {bn})")
     return [_MetalKernelDispatch(op.op_id, art.isa, pipes[art.kernel_names[0]], (ceil_div(int(prog.m), bm), ceil_div(int(prog.n), bn), max(1, int(prog.batch))), _contract_tg(art, 0), _flat_io_bindings(op, ctx))]
 
 
@@ -731,10 +759,6 @@ def _build_nax_attn(op: SolvedTileOp, art: LoweredDispatchArtifact, prog: TileMo
 
 def _build_tile_air(op: SolvedTileOp, art: LoweredDispatchArtifact, prog: TileMonoidProgram, pipes: dict[str, MetalPipeline], ctx: _DispatchContext) -> list[_MetalKernelDispatch]:
     b, m, n = max(1, int(prog.batch)), max(1, int(prog.m)), max(1, int(prog.n))
-    if art.isa is LoweringISA.APPLE_AIR_NAX_CODEC and not art.air_reports and (dyn := dict(art.metadata).get("dyn_args")):
-        amd = dict(art.metadata)
-        eff_bm, eff_bn = int(amd.get("logical_bm", int(art.plan.bm))), int(amd.get("logical_bn", int(art.plan.bn)))
-        return [_MetalKernelDispatch(op.op_id, art.isa, pipes[art.kernel_names[0]], (ceil_div(m, eff_bm), ceil_div(n, eff_bn), b), _contract_tg(art, 0), ctx.bind_from_arg_schema(op, dyn, named_overrides=_with_pub_ov(dyn, op, ctx)), arg_schema=tuple(dyn))]
     if art.isa is LoweringISA.APPLE_AIR_C2_CHUNKED:
         splits = int(art.plan.split_factor)
         ca, cb = ctx.scratch_binding(op, "c2_chunk_a", b * splits * n * 4), ctx.scratch_binding(op, "c2_chunk_b", b * splits * n * 4)
@@ -771,7 +795,8 @@ def _build_tile_air(op: SolvedTileOp, art: LoweredDispatchArtifact, prog: TileMo
         grid = (ceil_div(max(1, n // 2), wg), b * m, 1)
     elif prog.kind == "repr_convert":
         is_v4 = bool(op.plan.use_vec_4sg) if op.plan is not None else bool(rep.launch_contract and rep.launch_contract.required_block_dim and int(rep.launch_contract.required_block_dim[0]) == 128)
-        grid = (ceil_div(b * m, rp_rows), 1, 1) if (rp_rows > 1 or str(p_meta.get("scale_mode", "")).strip().lower() == "per_row") else (ceil_div(ceil_div(n, 64), 4) if is_v4 else ceil_div(n, 64), b * m, 1)
+        has_km = any(anm == "K_MASK" for _, _, anm in rep.arg_schema)
+        grid = (ceil_div(b * m, rp_rows), 1, 1) if (rp_rows > 1 or has_km or str(p_meta.get("scale_mode", "")).strip().lower() == "per_row") else (ceil_div(ceil_div(n, 64), 4) if is_v4 else ceil_div(n, 64), b * m, 1)
     elif prog.kind == "pointwise" and any(ak == "gid_u1" for ak, _, _ in rep.arg_schema):
         grid = (ceil_div(b * m * n, wg), 1, 1)
     elif prog.kind == "pointwise" and any(ak == "group_u2" for ak, _, _ in rep.arg_schema):
@@ -845,11 +870,11 @@ def _build_coprocessor(op: SolvedTileOp, art: LoweredDispatchArtifact, prog: Til
 
 
 _APPLE_DISPATCH_BUILDERS: dict[LoweringISA, DispatchBuilderFn] = {
-    LoweringISA.APPLE_AIR_NAX_FULLK: _build_nax_gemm, LoweringISA.APPLE_AIR_NAX_KS4: _build_nax_gemm,
-    LoweringISA.APPLE_AIR_NAX_ATTN: _build_nax_attn, LoweringISA.APPLE_AIR_NAX_MIXED_STRATUM: _build_nax_gemm,
-    LoweringISA.APPLE_AIR_NAX_CODEC: _build_tile_air, LoweringISA.APPLE_AIR_SG8X8: _build_tile_air,
-    LoweringISA.APPLE_AIR_SPLIT_REDUCE: _build_tile_air, LoweringISA.APPLE_AIR_C2_CHUNKED: _build_tile_air,
-    LoweringISA.APPLE_AIR_SIMT: _build_tile_air, LoweringISA.APPLE_ANE: _build_coprocessor, LoweringISA.APPLE_SME2: _build_coprocessor,
+    LoweringISA.APPLE_AIR_NAX_GEMM: _build_nax_gemm,
+    LoweringISA.APPLE_AIR_NAX_ATTN: _build_nax_attn,
+    LoweringISA.APPLE_AIR_SG8X8: _build_tile_air, LoweringISA.APPLE_AIR_SPLIT_REDUCE: _build_tile_air,
+    LoweringISA.APPLE_AIR_C2_CHUNKED: _build_tile_air, LoweringISA.APPLE_AIR_SIMT: _build_tile_air,
+    LoweringISA.APPLE_ANE: _build_coprocessor, LoweringISA.APPLE_SME2: _build_coprocessor,
 }
 
 
@@ -895,6 +920,13 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
         self.page_table_plan, self.program_id, self.shared_page_table_buf = page_table_plan, program_id, shared_page_table_buf
         self._owned_bufs, self._pipelines, self._cleanup_fns = list[MetalBuffer](), list[MetalPipeline](), list[Callable[[], None]]()
         self._step_event: MetalSharedEvent = self.device.new_shared_event()
+        self._stream_events: dict[int, MetalSharedEvent] = {}
+        self._has_multi_stream = False
+        self._secondary_streams: tuple[int, ...] = ()
+        self._stream_wait_before: dict[int, tuple[tuple[int, int], ...]] = {}
+        self._stream_signal_after: dict[int, int] = {}
+        self._stream_done_ev: dict[int, int] = {}
+        self._stream_ev_stride: dict[int, int] = {}
         self._step_gen = self.arena_bytes = 0
         self._inflight, self._input_bindings, self._output_specs = list[MetalPendingStep](), list[tuple[str, _BufBinding]](), list[_OutputSpec]()
         self.user_input_names: tuple[str, ...] = ()
@@ -1056,10 +1088,14 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                         elif is_explicit:
                             raise KeyError(f"Unbound indirect grid edge {ind.indirect_edge!r} for {op.op_id!r}")
                 if op_d:
+                    op_sid = max(0, int(dict(op.attrs).get("stream_id", dict(op.tile_program.metadata).get("stream_id", 0) if op.tile_program is not None else 0) or 0))
+                    if op_sid > 0:
+                        op_d = [replace(d, stream_id=op_sid) for d in op_d]
                     s_i, e_i = len(dispatches), len(dispatches) + len(op_d) - 1
                     op_pos[op.op_id], op_span[op.op_id] = (e_i, op), (s_i, e_i)
                     dispatches.extend(op_d)
         self._apply_sync_edges(solved.sync_edges, dispatches, op_span, op_xfer)
+        self._plan_multi_stream_schedule(solved, dispatches, op_span)
         self._verified_sync_edges, self._dispatches, self.transfer_edges = tuple(solved.sync_edges), tuple(dispatches), tuple(xfers)
         if self._direct_ring is not None:
             self._direct_ring.finalize()
@@ -1078,6 +1114,57 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                     fences.append((ds[0], _MetalKernelDispatch(f"__sync_fence_{se.src_op_id}_to_{se.dst_op_id}", LoweringISA.APPLE_AIR_SIMT, None, (1, 1, 1), (1, 1, 1), (), host_fn=lambda: None, label=f"host_engine_fence:{se.edge_name}")))
         for ins_idx, fd in sorted(fences, key=lambda x: x[0], reverse=True):
             dispatches.insert(ins_idx, fd)
+
+    def _plan_multi_stream_schedule(self, solved: SolvedTileGraph, dispatches: Sequence[_MetalKernelDispatch], op_span: Mapping[str, tuple[int, int]]) -> None:
+        sec = sorted({d.stream_id for d in dispatches if d.stream_id > 0})
+        if not sec:
+            self._has_multi_stream = False
+            return
+        self._has_multi_stream = True
+        self._secondary_streams = tuple(sec)
+        all_sids = (0, *sec)
+        self._stream_events = {sid: self.device.new_shared_event() for sid in all_sids}
+        edge_prod = {oe: op.op_id for op in solved.ops for oe in op.out_edges}
+        op_first: dict[str, int] = {}
+        op_last: dict[str, int] = {}
+        for i, d in enumerate(dispatches):
+            base_id = d.op_id.split("__", 1)[0]
+            for oid in (d.op_id, base_id):
+                if oid not in op_first:
+                    op_first[oid] = i
+                op_last[oid] = i
+        cross_pairs: list[tuple[int, int]] = []
+        seen_pairs: set[tuple[int, int]] = set()
+        def _add_dep(src_op: str, dst_op: str) -> None:
+            if src_op not in op_last or dst_op not in op_first:
+                return
+            si, di = op_last[src_op], op_first[dst_op]
+            if si < di and dispatches[si].stream_id != dispatches[di].stream_id and (si, di) not in seen_pairs:
+                seen_pairs.add((si, di))
+                cross_pairs.append((si, di))
+        for op in solved.ops:
+            for ie in op.in_edges:
+                if (src_op := edge_prod.get(ie)) is not None:
+                    _add_dep(src_op, op.op_id)
+        for se in solved.sync_edges:
+            _add_dep(se.src_op_id, se.dst_op_id)
+        next_ev: dict[int, int] = {0: 2, **{sid: 1 for sid in sec}}
+        sig_map: dict[int, int] = {}
+        wait_map: dict[int, list[tuple[int, int]]] = {}
+        for si, di in cross_pairs:
+            src_sid = dispatches[si].stream_id
+            if si not in sig_map:
+                sig_map[si] = next_ev[src_sid]
+                next_ev[src_sid] += 1
+            wait_map.setdefault(di, []).append((src_sid, sig_map[si]))
+        done_map: dict[int, int] = {}
+        for sid in sec:
+            done_map[sid] = next_ev[sid]
+            next_ev[sid] += 1
+        self._stream_signal_after = sig_map
+        self._stream_wait_before = {k: tuple(v) for k, v in wait_map.items()}
+        self._stream_done_ev = done_map
+        self._stream_ev_stride = next_ev
 
     def _load_pipelines(self, blob: bytes, kernel_names: Sequence[str], toolchain_hash: str) -> dict[str, MetalPipeline]:
         pmap = self.device.compile_metallib_pipelines(blob, kernel_names, target_arch=self.node_arch.sku_id, toolchain_hash=toolchain_hash)
@@ -1192,7 +1279,7 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
         if fused_id is not None and fused_id in op_pos:
             p_idx, p_op = op_pos[fused_id]
             p_disp = dispatches[p_idx]
-            rm = p_disp.isa in (LoweringISA.APPLE_AIR_NAX_FULLK, LoweringISA.APPLE_AIR_NAX_KS4, LoweringISA.APPLE_AIR_NAX_CODEC, LoweringISA.APPLE_AIR_SPLIT_REDUCE, LoweringISA.APPLE_AIR_SG8X8, LoweringISA.APPLE_AIR_SIMT)
+            rm = p_disp.isa in (LoweringISA.APPLE_AIR_NAX_GEMM, LoweringISA.APPLE_AIR_SPLIT_REDUCE, LoweringISA.APPLE_AIR_SG8X8, LoweringISA.APPLE_AIR_SIMT)
             gx, gy = (int(p_disp.grid[0]), int(p_disp.grid[1])) if rm else (int(p_disp.grid[1]), int(p_disp.grid[0]))
             patch_info = (p_idx, p_op, False)
         elif chain_id is not None and chain_id in op_pos:
@@ -1247,6 +1334,8 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
         if self._direct_ring is not None:
             self._direct_ring.prepare_step(step_gen)
         res_ext = self._direct_ring.rx_resident_resources if self._direct_ring is not None else None
+        if self._has_multi_stream:
+            return self._submit_step_multi_stream(step_gen, g_slot, in_ring, res_ext)
         enc = self.device.new_command_encoder(resident_resources=res_ext)
         if step_gen > 0:
             enc.encode_wait_event(self._step_event, step_gen)
@@ -1287,13 +1376,78 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
         self._inflight.append(pending)
         return pending
 
+    def _submit_step_multi_stream(self, step_gen: int, g_slot: int, in_ring: tuple[MetalBuffer, ...], res_ext: tuple[Any, int] | None) -> MetalPendingStep:
+        ev_base = {sid: step_gen * stride for sid, stride in self._stream_ev_stride.items()}
+        ev0 = self._stream_events[0]
+        extra_cmds: list[MetalPendingCommandBuffer] = []
+        with self.device._rt.autorelease_pool():
+            enc0 = self.device.new_command_encoder(resident_resources=res_ext, stream_id=0, use_autorelease_pool=False)
+            if step_gen > 0:
+                enc0.encode_wait_event(self._step_event, step_gen)
+            for (_nm, dst_b), src_ib in zip(self._input_bindings, in_ring):
+                enc0.blit_copy(src_ib, 0, dst_b.buf, dst_b.offset, dst_b.nbytes)
+            extra_cmds.append(enc0.commit_async(ev0, ev_base[0] + 1))
+            encs: dict[int, MetalCommandEncoder] = {0: self.device.new_command_encoder(resident_resources=res_ext, stream_id=0, use_autorelease_pool=False)}
+            for sid in self._secondary_streams:
+                es = self.device.new_command_encoder(resident_resources=res_ext, stream_id=sid, use_autorelease_pool=False)
+                es.encode_wait_event(ev0, ev_base[0] + 1)
+                encs[sid] = es
+            for d_idx, d in enumerate(self._dispatches):
+                sid = d.stream_id
+                enc = encs[sid]
+                for src_sid, wev in self._stream_wait_before.get(d_idx, ()):
+                    enc.encode_wait_event(self._stream_events[src_sid], ev_base[src_sid] + wev)
+                if d.blit_step is not None:
+                    bs = d.blit_step
+                    if bs.size > 0 and (bs.src_buf is not bs.dst_buf or bs.src_offset != bs.dst_offset):
+                        enc.blit_copy(bs.src_buf, bs.src_offset, bs.dst_buf, bs.dst_offset, bs.size)
+                elif d.host_fn is not None:
+                    enc.commit_async().wait()
+                    encs[sid] = self.device.new_command_encoder(resident_resources=res_ext, stream_id=sid, use_autorelease_pool=False)
+                    d.host_fn()
+                    enc = encs[sid]
+                else:
+                    if d.pipeline is None:
+                        raise RuntimeError(f"Dispatch {d.op_id!r} missing pipeline and host_fn")
+                    binds = d.gen_buffer_bindings[g_slot] if d.gen_buffer_bindings else d.buffer_bindings
+                    if d.indirect_buffer is not None:
+                        enc.dispatch_indirect(d.pipeline, binds, d.indirect_buffer, d.indirect_offset_bytes, d.threadgroup, const_bindings=d.const_bindings)
+                    else:
+                        enc.set_pipeline(d.pipeline)
+                        for idx, buf, off in binds:
+                            enc.set_buffer(buf, off, idx)
+                        for idx, raw in d.const_bindings:
+                            enc.set_bytes(raw, idx)
+                        enc.dispatch(d.grid, d.threadgroup)
+                if (sev := self._stream_signal_after.get(d_idx)) is not None:
+                    extra_cmds.append(enc.commit_async(self._stream_events[sid], ev_base[sid] + sev))
+                    encs[sid] = self.device.new_command_encoder(resident_resources=res_ext, stream_id=sid, use_autorelease_pool=False)
+            for sid in self._secondary_streams:
+                extra_cmds.append(encs[sid].commit_async(self._stream_events[sid], ev_base[sid] + self._stream_done_ev[sid]))
+            enc_fin = encs[0]
+            for sid in self._secondary_streams:
+                enc_fin.encode_wait_event(self._stream_events[sid], ev_base[sid] + self._stream_done_ev[sid])
+            for wb in self._writebacks:
+                enc_fin.blit_copy(wb.src_buf, wb.src_offset, wb.dst_buf, wb.dst_offset, wb.size)
+            for sp, out_ob in zip(self._output_specs, self._gen_output_bufs[g_slot]):
+                enc_fin.blit_copy(sp.binding.buf, sp.binding.offset, out_ob, 0, sp.binding.nbytes)
+            pending = MetalPendingStep(step_gen, g_slot, enc_fin.commit_async(self._step_event, step_gen + 1), tuple(extra_cmds))
+        self._inflight.append(pending)
+        return pending
+
     def wait_step(self, pending: MetalPendingStep) -> Any:
         pending.cmd.wait()
+        for ec in pending.extra_cmds:
+            ec.wait()
         if pending in self._inflight: self._inflight.remove(pending)
         outs = [ob.as_tensor(sp.shape, sp.dtype, 0) for sp, ob in zip(self._output_specs, self._gen_output_bufs[pending.g_slot])]
         return None if not outs else (outs[0] if len(outs) == 1 else tuple(outs))
     def wait_all(self) -> None:
-        while self._inflight: self._inflight.pop(0).cmd.wait()
+        while self._inflight:
+            p = self._inflight.pop(0)
+            p.cmd.wait()
+            for ec in p.extra_cmds:
+                ec.wait()
     def run(self, *inputs: torch.Tensor) -> Any: return self.wait_step(self.submit_step(*inputs))
     def __call__(self, *inputs: torch.Tensor) -> Any: return self.run(*inputs)
     def run_steps(self, step_inputs: Sequence[torch.Tensor | Sequence[torch.Tensor]], *, max_in_flight: int | None = None) -> Any:
@@ -1312,6 +1466,9 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
         for p in self._pipelines: p.close()
         for b in self._owned_bufs: b.close()
         self._cleanup_fns.clear(); self._pipelines.clear(); self._owned_bufs.clear()
+        for ev in self._stream_events.values():
+            ev.close()
+        self._stream_events.clear()
         if self._step_event is not None:
             self._step_event.close()
             self._step_event = None  # type: ignore[assignment]

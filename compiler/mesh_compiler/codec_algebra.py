@@ -175,7 +175,7 @@ class StreamLutCode(_MicroIRMixin):
     dyadic_default: bool = True; lattice_coset: str | None = None; entropy_wrap: str | None = None
     block_size: int = 64; scale_fmt: ScaleFmt = ScaleFmt.PER_ROW_FP32; is_adjoint: bool = False
     def __post_init__(self) -> None:
-        if self.bits_per_index not in (1, 2, 3, 4, 6) or self.group_dim not in (1, 2, 4, 8) or not (1 <= self.stages <= 4):
+        if self.bits_per_index not in (1, 2, 3, 4, 6) or self.group_dim not in (1, 2, 4, 8, 16, 32, 64) or not (1 <= self.stages <= 4):
             raise ValueError(f"Invalid StreamLutCode geometry: {self}")
         if self.codebook_codomain not in ("int8", "f32") or self.lattice_coset not in (None, "e8", "d8", "d4") or self.entropy_wrap not in (None, "mealy_rans", "rans"):
             raise ValueError(f"Invalid StreamLutCode options: {self}")
@@ -326,8 +326,10 @@ class RadixSpec:
         qa, qw, kw = int(self.q_a_max), int(self.q_w_max), max(1, int(self.k_window))
         half_gap, dense_peak = 0.5 * self.min_radix_ratio(), float(kw * qa * qw)
         if dense_peak < half_gap: return 0.0
-        crest = max(1.0, float(peak_to_rms2)) / 7.3
-        var_win = max(1e-6, float(kw) * max(1e-3, float(self.active_fraction)) * float((qa * qw) ** 2) * crest)
+        pr2 = max(4.0, float(peak_to_rms2))
+        va = 0.54 if qa <= 1 else float(qa * qa) / pr2
+        vw = 0.54 if qw <= 1 else float(qw * qw) / pr2
+        var_win = max(1e-6, float(kw) * max(1e-3, float(self.active_fraction)) * va * vw)
         return min(1.0, 2.0 * math.exp(-(half_gap * half_gap) / (2.0 * var_win)))
 
 
@@ -342,6 +344,9 @@ def _legal_radix_bases(q_max: int, pack: int, q_hw_max: int, min_base: int) -> t
             break
     if max_b < lo: return ()
     cands: list[int] = [lo, max_b]
+    sq_b = math.isqrt(max(1, int(q_hw_max) // max(1, int(q_max))))
+    if lo <= sq_b <= max_b:
+        cands.append(sq_b)
     p2 = 1
     while p2 <= max_b:
         if p2 >= lo: cands.append(p2)
@@ -562,10 +567,10 @@ def _leaf_moments(expr: CodecExpr, *, tensor_moments: TensorMoments | None = Non
             mk = f"{'rot' if inside_basis else 'raw'}:{expr.label()}"
             if (mm := tensor_moments.lookup_measured_mse(mk)) is not None:
                 return (math.sqrt(mm) * 0.14, mm, 0.12, 0.035 * math.sqrt(mm))
-        pr2 = tensor_moments.lookup(rotated=inside_basis, k_outliers=inside_sparse_k)[0] if tensor_moments is not None else 7.3
-        p_ov = expr.radix_spec.overflow_prob(peak_to_rms2=pr2)
-        digit_snr = max(6.0, 6.02 * expr.digit_bits - 1.5)
-        eps = min(1.0, (10.0 ** (-digit_snr / 10.0)) + 0.5 * p_ov) * _tm(inside_basis, inside_sparse_k)
+        # Drop-on-overflow reparameterization eliminates carry corruption from distortion
+        # (overflow rate p_ov is priced as re-execution overhead in evaluate_codec_expr).
+        digit_snr = max(8.5, 6.02 * expr.digit_bits - 0.5)
+        eps = min(1.0, 10.0 ** (-digit_snr / 10.0)) * _tm(inside_basis, inside_sparse_k)
         return (math.sqrt(eps) * 0.14, eps, 0.12, 0.035 * math.sqrt(eps))
     if isinstance(expr, DiagonalGauge):
         unw_in = unwrap_codec_transforms(expr.inner)
@@ -824,6 +829,12 @@ def evaluate_codec_expr(
         t_us = expr.latency_us + t_enc + (max(t_wire, t_dec) if expr.pipelined else (t_wire + t_dec))
     else:
         t_us = derive_local_linear_cost(node, codec_expr_structure(expr), m, n, k, basis_hoisted=basis_hoisted).time_us
+        unw_c = unwrap_codec_transforms(expr)
+        if isinstance(unw_c.core, MixedRadixPack):
+            in_rot = any(b != IDENTITY_BASIS for b in unw_c.ortho_bases)
+            pr2 = tensor_moments.lookup(rotated=in_rot, k_outliers=0)[0] if tensor_moments is not None else 7.3
+            p_ov = unw_c.core.radix_spec.overflow_prob(peak_to_rms2=pr2)
+            t_us *= (1.0 + 1.5 * p_ov)
     return (round(mom.bpe, 3), round(mom.snr_db, 2), kl_val, round(t_us, 3))
 
 
@@ -1314,8 +1325,8 @@ def solve_compositional_codec_dp(
         l0_atoms.extend(log_cands)
     mr_atoms: list[MixedRadixPack] = []
     if not is_link and arch.supports_mma(HwOperand.I8):
-        for qa, qw in ((1, 1), (3, 1), (3, 2), (7, 1)):
-            for rsp in synthesize_radix_configs(q_a_max=qa, q_w_max=qw, hw_a_bits=8, hw_w_bits=8, k_windows=(32, 64, 128), active_fraction=1.0):
+        for qa, qw in ((1, 1), (3, 1), (3, 2), (7, 1), (7, 3)):
+            for rsp in synthesize_radix_configs(q_a_max=qa, q_w_max=qw, hw_a_bits=8, hw_w_bits=8, k_windows=(16, 32, 64, 128), active_fraction=1.0):
                 mr_ex = MixedRadixPack(ATOM_INT8, rsp.row_pack, rsp.col_pack, rsp.base_a, rsp.base_w, rsp.k_window, rsp.active_fraction, q_a_max=rsp.q_a_max, q_w_max=rsp.q_w_max)
                 mr_atoms.append(mr_ex)
                 l0_atoms.append(mr_ex)
