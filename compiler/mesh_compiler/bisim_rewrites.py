@@ -243,7 +243,16 @@ class FabricCodecCostModel:
         if op in ("affine_scan_fwd", "affine_scan_rev", "online_softmax_cp", "c0_sum_dq_rs_dkv"): return (float(2 * max(1, math.ceil(math.log2(max(2, p))))) * alpha if op.startswith("affine_") else hop_s) + wire_s + kl_pen
         if op in _QUANT_CODEC_OPS: return lu + ((eff_b + wire_b) / (dbw * 1e9)) * 1e6 + kl_pen
         if op in _FWHT_OPS or op in _LOCAL_DRAM_OPS: return dram_2x
-        if op in ("absorb_fwht64", "absorb_diag_gauge", "absorb_diag_gauge_inv", "compose"): return 0.05
+        if op in ("absorb_diag_gauge", "absorb_diag_gauge_inv"):
+            fdr = float(pd.get("fold_distortion_ratio", 1.0))
+            if fdr > 1.001:
+                base_eps = float(pd.get("base_quant_mse", 0.005))
+                t_eff = max(float(self.temperature), 0.05)
+                fold_kl = 14.0 * max(0.0, fdr - 1.0) * base_eps / (2.0 * t_eff * t_eff)
+                if self.max_kl_budget is not None and fold_kl > float(self.max_kl_budget): return math.inf
+                return 0.05 + self.kl_penalty_weight * fold_kl
+            return 0.05
+        if op in ("absorb_fwht64", "compose"): return 0.05
         if op == "fold_monoid": return lu + (3.0 * n_b / (dbw * 1e9)) * 1e6 + kl_pen
         if op == "fused_gather_res_norm": return (hop_s + wire_s if pd.get("collective") == "allgather" else 0.0) + lu + (2.5 * n_b / (dbw * 1e9)) * 1e6 + kl_pen
         if op == "seq_barrier": return 4.0 * alpha

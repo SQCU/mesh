@@ -1028,6 +1028,25 @@ inline half4 dq_slut4b(uint pk, uint sh, half sc) {{
     half4 q = half4((pk >> sh) & 15u, (pk >> (sh + 4u)) & 15u, (pk >> (sh + 8u)) & 15u, (pk >> (sh + 12u)) & 15u);
     return fma(q, half4(sc), half4(-7.5h * sc));
 }}
+inline half4 dq_asym4_g64(uint pk, uint sh, half2 sz) {{
+    half4 q = half4((pk >> sh) & 15u, (pk >> (sh + 4u)) & 15u, (pk >> (sh + 8u)) & 15u, (pk >> (sh + 12u)) & 15u);
+    return fma(q, half4(sz.x), half4(sz.y));
+}}
+inline float decode_norm_val(device const bfloat* W_BF16, long c_off, long m_off, bool is_blk64, uint d) {{
+    if (c_off < 0l) return 1.0f;
+    if (m_off == -2l) return float(W_BF16[ulong(c_off) + ulong(d)]);
+    device const uchar* W_U8 = (device const uchar*)W_BF16;
+    device const half* W_F16 = (device const half*)W_BF16;
+    uchar c = W_U8[ulong(c_off) + ulong(d)];
+    ulong b = is_blk64 ? ulong(d >> 6) : 0ul;
+    float lmin = float(W_F16[ulong(m_off) + b * 2ul]);
+    float sstep = float(W_F16[ulong(m_off) + b * 2ul + 1ul]);
+    bool is_neg_blk = (sstep < 0.0f);
+    uint mag = is_neg_blk ? (uint(c) & 127u) : uint(c);
+    if (mag == 0u) return 0.0f;
+    float sgn = (is_neg_blk && ((uint(c) & 128u) != 0u)) ? -1.0f : 1.0f;
+    return sgn * exp2(fma(float(mag - 1u), fabs(sstep), lmin));
+}}
 inline half4 dq_bin1b(uint pk, uint sh, half sc) {{
     ushort4 s16 = as_type<ushort4>(half4(sc));
     ushort4 b = ushort4(
@@ -1086,13 +1105,15 @@ def _metal4_na_linear_src(
     separate_x_buf: bool = False,
     k_splits: int = 1,
     x_ple_strips: int = 0,
+    meta_stride: int = 24,
 ) -> str:
     wpu, s_sh, _ = _codec_params(codec)
-    kchunk = 256 if codec == "slut4b" else 512
+    is_asym4 = codec == "asym4_g64"
+    kchunk = 256 if codec in ("slut4b", "asym4_g64") else 512
     nsub = kchunk // 128
-    sh_step = 16 if codec == "slut4b" else 8
-    wsh = 3 if codec == "slut4b" else (4 if codec == "slut2b" else 5)
-    dq_fn = {"slut4b": "dq_slut4b", "slut2b": "dq_slut2b", "bin1b": "dq_bin1b"}[codec]
+    sh_step = 16 if codec in ("slut4b", "asym4_g64") else 8
+    wsh = 3 if codec in ("slut4b", "asym4_g64") else (4 if codec == "slut2b" else 5)
+    dq_fn = {"asym4_g64": "dq_asym4_g64", "slut4b": "dq_slut4b", "slut2b": "dq_slut2b", "bin1b": "dq_bin1b"}[codec]
     wi_e = "((kc >> 5) + ((s32 & 1u) * 8u) + l8)" if codec == "bin1b" else f"((kc >> {wsh}) + s32 * 8u + l8)"
     sh0_e = "((s32 >> 1) << 2)" if codec == "bin1b" else "0u"
     r_per_g8 = NT // 16
@@ -1131,16 +1152,28 @@ def _metal4_na_linear_src(
         x_load_body = f"half4(float4(*(device const bfloat4*)(&{'X_IN' if separate_x_buf else 'ACT'}[{x_base_off}ul + ulong(b) * {x_stride}ul + ulong(kg + k4)])))"
     x_guard = "" if (B * 8 == 128) else f"if (tid < {B * 8}u) "
 
-    pk_loads = "\n".join(
-        f"            uint rr{r} = min(row0 + g8 * {r_per_g8}u + {r}u, N_val - 1u);\n"
-        f"            uint pk{r} = W_U32[o_w + ulong(rr{r}) * WPR + ulong(wi)];\n"
-        f"            half sc{r} = W_F16[o_sw + ulong(rr{r}) * SPR + ulong(si)];"
-        for r in range(r_per_g8)
-    )
-    dq_stores = "\n".join(
-        f"                *(threadgroup half4*)(&sm.ab.b[bi][(g8 * {r_per_g8}u + {r}u) * 32u + l8 * 4u]) = {dq_fn}(pk{r}, sh, sc{r});"
-        for r in range(r_per_g8)
-    )
+    if is_asym4:
+        pk_loads = "\n".join(
+            f"            uint rr{r} = min(row0 + g8 * {r_per_g8}u + {r}u, N_val - 1u);\n"
+            f"            uint pk{r} = W_U32[o_w + ulong(rr{r}) * WPR + ulong(wi)];"
+            for r in range(r_per_g8)
+        )
+        dq_stores = "\n".join(
+            f"                half2 sz{r} = *(device const half2*)(&W_F16[o_sw + ulong(rr{r}) * SPR + ulong(blk64) * 2ul]);\n"
+            f"                *(threadgroup half4*)(&sm.ab.b[bi][(g8 * {r_per_g8}u + {r}u) * 32u + l8 * 4u]) = dq_asym4_g64(pk{r}, sh, sz{r});"
+            for r in range(r_per_g8)
+        )
+    else:
+        pk_loads = "\n".join(
+            f"            uint rr{r} = min(row0 + g8 * {r_per_g8}u + {r}u, N_val - 1u);\n"
+            f"            uint pk{r} = W_U32[o_w + ulong(rr{r}) * WPR + ulong(wi)];\n"
+            f"            half sc{r} = W_F16[o_sw + ulong(rr{r}) * SPR + ulong(si)];"
+            for r in range(r_per_g8)
+        )
+        dq_stores = "\n".join(
+            f"                *(threadgroup half4*)(&sm.ab.b[bi][(g8 * {r_per_g8}u + {r}u) * 32u + l8 * 4u]) = {dq_fn}(pk{r}, sh, sc{r});"
+            for r in range(r_per_g8)
+        )
 
     if epilogue == "geglu_half_div64":
         ep_code = f"""    const uint n_pairs = {B * (NT // 2)}u;
@@ -1190,7 +1223,7 @@ kernel void {name}(
     uint gid [[threadgroup_position_in_grid]])
 {{
     device half* ACT_H = (device half*)ACT;
-    const ulong mbase = ulong(LYR_CFG[0]) * 24ul;
+    const ulong mbase = ulong(LYR_CFG[0]) * {meta_stride}ul;
     const ulong o_w = ulong(META[mbase + {w_meta_idx}]);
     const ulong o_sw = ulong(META[mbase + {sw_meta_idx}]);
 {n_decl}
@@ -1204,7 +1237,7 @@ kernel void {name}(
     const uint k_end = k_start + k_len;
     const ulong out_base = {out_act_off}ul + ulong(split_id) * {B * out_stride}ul;
     const ulong WPR = ulong(K_val / {wpu}u);
-    const ulong SPR = ulong(K_val >> 7);
+    const ulong SPR = ulong({"K_val >> 5" if is_asym4 else "K_val >> 7"});
 
     threadgroup union {{
         struct {{ half a[2][{B * 32}]; half b[2][{NT * 32}]; }} ab;
@@ -1240,6 +1273,7 @@ kernel void {name}(
                     *(threadgroup half4*)(&sm.ab.a[bi][b * 32u + k4]) = {x_load_body};
                 }}
                 const uint sh = sh0 + g * {sh_step}u;
+                {"const uint blk64 = (kc >> 6) + (g << 1) + (s32 >> 1);" if is_asym4 else ""}
 {dq_stores}
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 if (bi == 0u) op.run(tA0, tB0, cT); else op.run(tA1, tB1, cT);
@@ -1266,14 +1300,15 @@ def _metal4_na_lm_head_src(
     softcap: float = 30.0,
 ) -> str:
     wpu, s_sh, _ = _codec_params(codec)
-    kchunk = 256 if codec == "slut4b" else 512
+    is_asym4 = codec == "asym4_g64"
+    kchunk = 256 if codec in ("slut4b", "asym4_g64") else 512
     nsub = kchunk // 128
-    sh_step = 16 if codec == "slut4b" else 8
-    wsh = 3 if codec == "slut4b" else (4 if codec == "slut2b" else 5)
-    dq_fn = {"slut4b": "dq_slut4b", "slut2b": "dq_slut2b", "bin1b": "dq_bin1b"}[codec]
+    sh_step = 16 if codec in ("slut4b", "asym4_g64") else 8
+    wsh = 3 if codec in ("slut4b", "asym4_g64") else (4 if codec == "slut2b" else 5)
+    dq_fn = {"asym4_g64": "dq_asym4_g64", "slut4b": "dq_slut4b", "slut2b": "dq_slut2b", "bin1b": "dq_bin1b"}[codec]
     wi_e = "((kc >> 5) + ((s32 & 1u) * 8u) + l8)" if codec == "bin1b" else f"((kc >> {wsh}) + s32 * 8u + l8)"
     sh0_e = "((s32 >> 1) << 2)" if codec == "bin1b" else "0u"
-    WPR, SPR = D // wpu, D // 128
+    WPR, SPR = D // wpu, (D // 32 if is_asym4 else D // 128)
     x_guard = "" if (B * 8 == 128) else f"if (tid < {B * 8}u) "
     tpb = 128 // B  # 16 threads/token for B=8, 8 threads/token for B=16
     cpt = 64 // tpb # 4 cols/thread for B=8, 8 cols/thread for B=16
@@ -1282,6 +1317,25 @@ def _metal4_na_lm_head_src(
         if softcap > 0.0
         else ""
     )
+    if is_asym4:
+        lm_pk_loads = "\n".join(
+            f"                uint r{r} = min(row0 + g8 * 4u + {r}u, re - 1u); uint pk{r} = W_U32[lm_wo + ulong(r{r}) * {WPR}ul + ulong(wi)];"
+            for r in range(4)
+        )
+        lm_dq_stores = "                    const uint blk64 = (kc >> 6) + (g << 1) + (s32 >> 1);\n" + "\n".join(
+            f"                    half2 sz{r} = *(device const half2*)(&W_F16[lm_so + ulong(r{r}) * {SPR}ul + ulong(blk64) * 2ul]);\n"
+            f"                    *(threadgroup half4*)(&sm.ab.b[bi][(g8 * 4u + {r}u) * 32u + l8 * 4u]) = dq_asym4_g64(pk{r}, sh, sz{r});"
+            for r in range(4)
+        )
+    else:
+        lm_pk_loads = "\n".join(
+            f"                uint r{r} = min(row0 + g8 * 4u + {r}u, re - 1u); uint pk{r} = W_U32[lm_wo + ulong(r{r}) * {WPR}ul + ulong(wi)]; half sc{r} = W_F16[lm_so + ulong(r{r}) * {SPR}ul + ulong(si)];"
+            for r in range(4)
+        )
+        lm_dq_stores = "\n".join(
+            f"                    *(threadgroup half4*)(&sm.ab.b[bi][(g8 * 4u + {r}u) * 32u + l8 * 4u]) = {dq_fn}(pk{r}, sh, sc{r});"
+            for r in range(4)
+        )
     return f"""
 kernel void {name}(
     device const uint* W_U32 [[buffer(0)]],
@@ -1333,10 +1387,7 @@ kernel void {name}(
                 const uint wi = {wi_e};
                 const uint si = wi >> {s_sh}u;
                 const uint sh0 = {sh0_e};
-                uint r0 = min(row0 + g8 * 4u + 0u, re - 1u); uint pk0 = W_U32[lm_wo + ulong(r0) * {WPR}ul + ulong(wi)]; half sc0 = W_F16[lm_so + ulong(r0) * {SPR}ul + ulong(si)];
-                uint r1 = min(row0 + g8 * 4u + 1u, re - 1u); uint pk1 = W_U32[lm_wo + ulong(r1) * {WPR}ul + ulong(wi)]; half sc1 = W_F16[lm_so + ulong(r1) * {SPR}ul + ulong(si)];
-                uint r2 = min(row0 + g8 * 4u + 2u, re - 1u); uint pk2 = W_U32[lm_wo + ulong(r2) * {WPR}ul + ulong(wi)]; half sc2 = W_F16[lm_so + ulong(r2) * {SPR}ul + ulong(si)];
-                uint r3 = min(row0 + g8 * 4u + 3u, re - 1u); uint pk3 = W_U32[lm_wo + ulong(r3) * {WPR}ul + ulong(wi)]; half sc3 = W_F16[lm_so + ulong(r3) * {SPR}ul + ulong(si)];
+{lm_pk_loads}
                 #pragma clang loop unroll(full)
                 for (uint g = 0u; g < {nsub}u; ++g) {{
                     const uint kg = kc + g * 128u + s32 * 32u;
@@ -1347,10 +1398,7 @@ kernel void {name}(
                         *(threadgroup half4*)(&sm.ab.a[bi][b * 32u + k4]) = *(device const half4*)(&ACT_H[{xrot_off}ul + ulong(b) * {D}ul + ulong(kg + k4)]);
                     }}
                     const uint sh = sh0 + g * {sh_step}u;
-                    *(threadgroup half4*)(&sm.ab.b[bi][(g8 * 4u + 0u) * 32u + l8 * 4u]) = {dq_fn}(pk0, sh, sc0);
-                    *(threadgroup half4*)(&sm.ab.b[bi][(g8 * 4u + 1u) * 32u + l8 * 4u]) = {dq_fn}(pk1, sh, sc1);
-                    *(threadgroup half4*)(&sm.ab.b[bi][(g8 * 4u + 2u) * 32u + l8 * 4u]) = {dq_fn}(pk2, sh, sc2);
-                    *(threadgroup half4*)(&sm.ab.b[bi][(g8 * 4u + 3u) * 32u + l8 * 4u]) = {dq_fn}(pk3, sh, sc3);
+{lm_dq_stores}
                     threadgroup_barrier(mem_flags::mem_threadgroup);
                     if (bi == 0u) op.run(tA0, tB0, cT); else op.run(tA1, tB1, cT);
                 }}
@@ -1403,6 +1451,7 @@ def _metal4_aux_src(
     oproj_splits: int = 4,
     wd_splits: int = 6,
     include_draft_pffn: bool = False,
+    solved_v2: bool = False,
 ) -> str:
     OFF_X, OFF_RES, OFF_TMP, OFF_YP = lay["OFF_X"], lay["OFF_RES"], lay["OFF_TMP"], lay["OFF_YP"]
     OFF_Q, OFF_AO, OFF_XROT = lay["OFF_Q"], lay["OFF_AO"], lay["OFF_XROT"]
@@ -1412,7 +1461,51 @@ def _metal4_aux_src(
     parts: list[str] = []
 
     # 1. st_init_rms
-    parts.append(f"""
+    if solved_v2:
+        parts.append(f"""
+kernel void st_init_rms(
+    device const bfloat* W_BF16 [[buffer(0)]],
+    device const long* META [[buffer(1)]],
+    device bfloat* ACT [[buffer(2)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint gid [[threadgroup_position_in_grid]])
+{{
+    threadgroup float sm_f[{D}];
+    threadgroup float sm_r[8];
+    device half* ACT_H = (device half*)ACT;
+    const uint sg = tid >> 5;
+    const uint lane = tid & 31u;
+    const long in_c = META[24];
+    const long in_m = META[25];
+    const ulong flg = ulong(META[31]);
+    const bool in_b64 = ((flg >> 2) & 1ul) != 0ul;
+    const bool do_fw = (flg & 1ul) != 0ul;
+    const ulong xb = ulong(gid) * {STR_D}ul;
+    const ulong ro = ulong(gid) * {STR_XROT}ul + {OFF_XROT}ul;
+    float sq = 0.0f;
+    for (uint d = tid; d < {D}u; d += 256u) {{
+        float v = float(ACT[xb + d]);
+        sm_f[d] = v;
+        sq = fma(v, v, sq);
+    }}
+    float sgs = simd_sum(sq);
+    if (lane == 0u) sm_r[sg] = sgs;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot = simd_sum(lane < 8u ? sm_r[lane] : 0.0f);
+    float irms = rsqrt(tot * {inv_d:.9e}f + 1e-6f);
+    #pragma clang loop unroll(full)
+    for (uint bi = 0u; bi < {D // 512}u; ++bi) {{
+        uint c0 = bi * 512u + sg * 64u + lane * 2u;
+        float v0 = sm_f[c0] * irms * decode_norm_val(W_BF16, in_c, in_m, in_b64, c0);
+        float v1 = sm_f[c0 + 1u] * irms * decode_norm_val(W_BF16, in_c, in_m, in_b64, c0 + 1u);
+        if (do_fw) fwht64_pair(v0, v1, lane);
+        ACT_H[ro + c0] = half(v0);
+        ACT_H[ro + c0 + 1u] = half(v1);
+    }}
+}}
+""")
+    else:
+        parts.append(f"""
 kernel void st_init_rms(device bfloat* ACT [[buffer(0)]], uint tid [[thread_index_in_threadgroup]], uint gid [[threadgroup_position_in_grid]]) {{
     threadgroup float sm_f[{D}];
     threadgroup float sm_r[8];
@@ -1605,19 +1698,73 @@ kernel void st_mqa_comb_{tag}(
     def _postnorm(
         nm: str, y_off: int, res_off: int, out_off: int, nw_idx: int,
         lsc_idx: int | None, apply_rms: bool, apply_fw: bool, n_strips: int, has_tap: bool,
+        nw_meta_idx: int = -1, nw_b64_bit: int = -1,
+        next_nw_kind: str = "",  # "" | "ffn" | "next_in"
     ) -> str:
+        m_str = 32 if solved_v2 else 24
         strip_sum = " + ".join(f"float(ACT[yb + {si * B * STR_D}ul + d])" for si in range(max(1, n_strips)))
         lsc_load = f"    const float lscf = float(W_BF16[ulong(META[mbase + {lsc_idx}])]);" if lsc_idx is not None else ""
         lsc_mul = " * lscf" if lsc_idx is not None else ""
         tap_arg = "    device bfloat* CTX_TAP [[buffer(4)]],\n" if has_tap else ""
-        cfg_idx = 5 if has_tap else 4
         tap_decl = "    const int tap_slot = LYR_CFG[1];\n" if has_tap else ""
         tap_st = (
             f"        if (tap_slot >= 0) CTX_TAP[ulong(gid) * {len(DFLASH2_TAP_LAYERS) * D}ul + ulong(tap_slot) * {D}ul + d] = ob;\n"
             if has_tap else ""
         )
-        fw_c = "fwht64_pair(v0, v1, lane);" if (apply_rms and apply_fw) else ""
-        if apply_rms:
+        if solved_v2:
+            nw_setup = (
+                f"    const long o_nw = META[mbase + {nw_idx}];\n"
+                f"    const long o_nwm = META[mbase + {nw_meta_idx}];\n"
+                f"    const ulong flg = ulong(META[mbase + 31]);\n"
+                f"    const bool nw_b64 = ((flg >> {nw_b64_bit}) & 1ul) != 0ul;"
+            )
+            nw_read = "decode_norm_val(W_BF16, o_nw, o_nwm, nw_b64, d)"
+        else:
+            nw_setup = f"    const ulong o_nw = ulong(META[mbase + {nw_idx}]);"
+            nw_read = "float(W_BF16[o_nw + d])"
+
+        if apply_rms and solved_v2 and next_nw_kind == "ffn":
+            tail = f"""    float sgs2 = simd_sum(sq2);
+    if (lane == 0u) sm_r[sg] = sgs2;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot2 = simd_sum(lane < 8u ? sm_r[lane] : 0.0f);
+    float irms2 = rsqrt(tot2 * {inv_d:.9e}f + 1e-6f);
+    const long nx_c = META[mbase + 26];
+    const long nx_m = META[mbase + 27];
+    const bool nx_b64 = ((flg >> 3) & 1ul) != 0ul;
+    const bool nx_fw = ((flg >> 1) & 1ul) != 0ul;
+    #pragma clang loop unroll(full)
+    for (uint bi = 0u; bi < {D // 512}u; ++bi) {{
+        uint c0 = bi * 512u + sg * 64u + lane * 2u;
+        float v0 = sm_f[c0] * irms2 * decode_norm_val(W_BF16, nx_c, nx_m, nx_b64, c0);
+        float v1 = sm_f[c0 + 1u] * irms2 * decode_norm_val(W_BF16, nx_c, nx_m, nx_b64, c0 + 1u);
+        if (nx_fw) fwht64_pair(v0, v1, lane);
+        ACT_H[xb + c0] = half(v0);
+        ACT_H[xb + c0 + 1u] = half(v1);
+    }}"""
+        elif apply_rms and solved_v2 and next_nw_kind == "next_in":
+            tail = f"""    float sgs2 = simd_sum(sq2);
+    if (lane == 0u) sm_r[sg] = sgs2;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot2 = simd_sum(lane < 8u ? sm_r[lane] : 0.0f);
+    float irms2 = rsqrt(tot2 * {inv_d:.9e}f + 1e-6f);
+    const ulong nbase = ulong(LYR_CFG[0] + 1) * 32ul;
+    const long nx_c = META[nbase + 24];
+    const long nx_m = META[nbase + 25];
+    const ulong nflg = ulong(META[nbase + 31]);
+    const bool nx_b64 = ((nflg >> 2) & 1ul) != 0ul;
+    const bool nx_fw = (nflg & 1ul) != 0ul;
+    #pragma clang loop unroll(full)
+    for (uint bi = 0u; bi < {D // 512}u; ++bi) {{
+        uint c0 = bi * 512u + sg * 64u + lane * 2u;
+        float v0 = sm_f[c0] * irms2 * decode_norm_val(W_BF16, nx_c, nx_m, nx_b64, c0);
+        float v1 = sm_f[c0 + 1u] * irms2 * decode_norm_val(W_BF16, nx_c, nx_m, nx_b64, c0 + 1u);
+        if (nx_fw) fwht64_pair(v0, v1, lane);
+        ACT_H[xb + c0] = half(v0);
+        ACT_H[xb + c0 + 1u] = half(v1);
+    }}"""
+        elif apply_rms:
+            fw_c = "fwht64_pair(v0, v1, lane);" if apply_fw else ""
             tail = f"""    float sgs2 = simd_sum(sq2);
     if (lane == 0u) sm_r[sg] = sgs2;
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1649,8 +1796,8 @@ kernel void {nm}(
     device half* ACT_H = (device half*)ACT;
     const uint sg = tid >> 5;
     const uint lane = tid & 31u;
-    const ulong mbase = ulong(LYR_CFG[0]) * 24ul;
-    const ulong o_nw = ulong(META[mbase + {nw_idx}]);
+    const ulong mbase = ulong(LYR_CFG[0]) * {m_str}ul;
+{nw_setup}
 {lsc_load}
 {tap_decl}    const ulong yb = {y_off}ul + ulong(gid) * {STR_D}ul;
     const ulong rb = {res_off}ul + ulong(gid) * {STR_D}ul;
@@ -1669,7 +1816,7 @@ kernel void {nm}(
     float irms1 = rsqrt(tot1 * {inv_d:.9e}f + 1e-6f);
     float sq2 = 0.0f;
     for (uint d = tid; d < {D}u; d += 256u) {{
-        float yw = sm_f[d] * irms1 * float(W_BF16[o_nw + d]);
+        float yw = sm_f[d] * irms1 * {nw_read};
         float ov = (yw + float(ACT[rb + d])){lsc_mul};
         sm_f[d] = ov;
         sq2 = fma(ov, ov, sq2);
@@ -1680,9 +1827,9 @@ kernel void {nm}(
 }}
 """
 
-    parts.append(_postnorm("st_pa_norm", OFF_TMP, OFF_X, OFF_RES, 4, None, True, use_fwht64, oproj_splits, False))
-    parts.append(_postnorm("st_pffn_norm", OFF_YP, OFF_RES, OFF_TMP, 11, None, False, False, wd_splits, False))
-    parts.append(_postnorm("st_pple_norm", OFF_YP, OFF_TMP, OFF_X, 16, 17, True, use_fwht64, 1, True))
+    parts.append(_postnorm("st_pa_norm", OFF_TMP, OFF_X, OFF_RES, 4, None, True, use_fwht64, oproj_splits, False, nw_meta_idx=28, nw_b64_bit=4, next_nw_kind="ffn"))
+    parts.append(_postnorm("st_pffn_norm", OFF_YP, OFF_RES, OFF_TMP, 11, None, False, False, wd_splits, False, nw_meta_idx=29, nw_b64_bit=5))
+    parts.append(_postnorm("st_pple_norm", OFF_YP, OFF_TMP, OFF_X, 16, 17, True, use_fwht64, 1, True, nw_meta_idx=30, nw_b64_bit=6, next_nw_kind="next_in"))
     if include_draft_pffn:
         parts.append(_postnorm("df_pffn_rms", OFF_YP, OFF_RES, OFF_X, 11, None, True, True, wd_splits, False))
     return "".join(parts)
@@ -1732,6 +1879,8 @@ class CompiledGemma4MMAVerifier:
         self.D = int(m["D"])
         self.PLE = int(m["PLE"])
         self.n_layers = int(m["n_layers"])
+        self._is_v2 = m.get("format") == "megapack_v2_solved"
+        self._meta_stride = int(m.get("layer_meta_stride", 32 if self._is_v2 else 24))
         self._oproj_splits = 4 if self.backend == "metal4_na" else 2
         self._wd_splits = 6 if self.backend == "metal4_na" else 4
         self._lay = _mma_act_layout(self.B, self.D)
@@ -1742,73 +1891,136 @@ class CompiledGemma4MMAVerifier:
         self.weight_blob.copy_from_tensor(torch.frombuffer(bytearray(blob), dtype=torch.uint8), 0)
 
         cap = air_capability_for_node(node_arch)
+        self._id_to_codec = ("asym4_g64", "slut4b", "slut2b", "bin1b")
         if self.backend == "metal4_na":
             eff_mask = (~_effective_rad_walsh_mask(0)) & ((1 << 64) - 1)
             src_parts = [
                 _metal4_common_header(eff_mask),
                 _metal4_aux_src(
-                    D=self.D, B=self.B, use_fwht64=bool(m["use_fwht64"]),
+                    D=self.D, B=self.B, use_fwht64=bool(m.get("use_fwht64", False)),
                     kv_len_sliding=self.kv_len_sliding, kv_len_global=self.kv_len_global,
                     mqa_splits=self.mqa_splits, lay=lay,
                     oproj_splits=self._oproj_splits, wd_splits=self._wd_splits,
-                ),
-                _metal4_na_linear_src(
-                    "mm_qkv", codec=m["attn_codec"], B=self.B, NT=32, w_meta_idx=0, sw_meta_idx=1,
-                    n_expr="meta:19", k_expr=self.D, x_base_off=lay["OFF_XROT"], x_stride=lay["STR_XROT"],
-                    x_is_half=True, x_scale64=False, out_act_off=lay["OFF_Q"], out_stride=lay["STR_Q"],
-                ),
-                _metal4_na_linear_src(
-                    "mm_oproj", codec=m["attn_codec"], B=self.B, NT=64, w_meta_idx=2, sw_meta_idx=3,
-                    n_expr=self.D, k_expr="meta:22", x_base_off=lay["OFF_AO"], x_stride=lay["STR_AO"],
-                    x_is_half=False, x_scale64=False, out_act_off=lay["OFF_TMP"], out_stride=lay["STR_D"],
-                    post_scale=1.0, k_splits=self._oproj_splits,
-                ),
-                _metal4_na_linear_src(
-                    "mm_gu_base", codec=m["ffn_base_codec"], B=self.B, NT=64, w_meta_idx=5, sw_meta_idx=6,
-                    n_expr="meta:20:2", k_expr=self.D, x_base_off=lay["OFF_XROT"], x_stride=lay["STR_XROT"],
-                    x_is_half=True, x_scale64=False, out_act_off=lay["OFF_HACT"], out_stride=lay["STR_HACT"],
-                    epilogue="geglu_half_div64",
-                ),
-                _metal4_na_linear_src(
-                    "mm_wd_base", codec=m["ffn_base_codec"], B=self.B, NT=64, w_meta_idx=9, sw_meta_idx=10,
-                    n_expr=self.D, k_expr="meta:20", x_base_off=lay["OFF_HACT"], x_stride=lay["STR_HACT"],
-                    x_is_half=True, x_scale64=False, out_act_off=lay["OFF_YP"], out_stride=lay["STR_D"],
-                    post_scale=64.0, k_splits=self._wd_splits,
-                ),
-                _metal4_na_linear_src(
-                    "mm_gu_wide", codec=m["ffn_wide_codec"], B=self.B, NT=64, w_meta_idx=5, sw_meta_idx=6,
-                    n_expr="meta:20:2", k_expr=self.D, x_base_off=lay["OFF_XROT"], x_stride=lay["STR_XROT"],
-                    x_is_half=True, x_scale64=False, out_act_off=lay["OFF_HACT"], out_stride=lay["STR_HACT"],
-                    epilogue="geglu_half_div64",
-                ),
-                _metal4_na_linear_src(
-                    "mm_wd_wide", codec=m["ffn_wide_codec"], B=self.B, NT=64, w_meta_idx=9, sw_meta_idx=10,
-                    n_expr=self.D, k_expr="meta:20", x_base_off=lay["OFF_HACT"], x_stride=lay["STR_HACT"],
-                    x_is_half=True, x_scale64=False, out_act_off=lay["OFF_YP"], out_stride=lay["STR_D"],
-                    post_scale=64.0, k_splits=self._wd_splits,
-                ),
-                _metal4_na_linear_src(
-                    "mm_ple_gate", codec=m["ple_codec"], B=self.B, NT=16, w_meta_idx=12, sw_meta_idx=13,
-                    n_expr=self.PLE, k_expr=self.D, x_base_off=lay["OFF_XROT"], x_stride=lay["STR_XROT"],
-                    x_is_half=True, x_scale64=False, out_act_off=lay["OFF_PA"], out_stride=lay["STR_PA"],
-                    k_splits=3,
-                ),
-                _metal4_na_linear_src(
-                    "mm_ple_proj", codec=m["ple_codec"], B=self.B, NT=32, w_meta_idx=14, sw_meta_idx=15,
-                    n_expr=self.D, k_expr=self.PLE, x_base_off=lay["OFF_PA"], x_stride=lay["STR_PA"],
-                    x_is_half=False, x_scale64=False, out_act_off=lay["OFF_YP"], out_stride=lay["STR_D"],
-                    ep_off=lay["OFF_EP"], ep_stride=lay["STR_EP"], x_ple_strips=3,
-                ),
-                _metal4_na_lm_head_src(
-                    "mm_lm_head", codec=m["lm_head_codec"], B=self.B, G=self.G_lm, D=self.D, xrot_off=lay["OFF_XROT"],
+                    solved_v2=self._is_v2,
                 ),
             ]
             knames = [
                 "st_init_rms", "st_mqa_split_s", "st_mqa_comb_s", "st_mqa_split_g", "st_mqa_comb_g",
                 "st_pa_norm", "st_pffn_norm", "st_pple_norm",
-                "mm_qkv", "mm_oproj", "mm_gu_base", "mm_wd_base", "mm_gu_wide", "mm_wd_wide",
-                "mm_ple_gate", "mm_ple_proj", "mm_lm_head",
             ]
+            if self._is_v2:
+                lmeta_rows = m["layer_meta"]
+                def _used(shift: int) -> list[str]:
+                    return sorted({self._id_to_codec[(int(r[31]) >> shift) & 3] for r in lmeta_rows})
+                for c in _used(7):
+                    kn = f"mm_qkv_{c}"; knames.append(kn)
+                    src_parts.append(_metal4_na_linear_src(
+                        kn, codec=c, B=self.B, NT=32, w_meta_idx=0, sw_meta_idx=1,
+                        n_expr="meta:19", k_expr=self.D, x_base_off=lay["OFF_XROT"], x_stride=lay["STR_XROT"],
+                        x_is_half=True, x_scale64=False, out_act_off=lay["OFF_Q"], out_stride=lay["STR_Q"],
+                        meta_stride=self._meta_stride,
+                    ))
+                for c in _used(9):
+                    kn = f"mm_oproj_{c}"; knames.append(kn)
+                    src_parts.append(_metal4_na_linear_src(
+                        kn, codec=c, B=self.B, NT=64, w_meta_idx=2, sw_meta_idx=3,
+                        n_expr=self.D, k_expr="meta:22", x_base_off=lay["OFF_AO"], x_stride=lay["STR_AO"],
+                        x_is_half=False, x_scale64=False, out_act_off=lay["OFF_TMP"], out_stride=lay["STR_D"],
+                        post_scale=1.0, k_splits=self._oproj_splits, meta_stride=self._meta_stride,
+                    ))
+                for c in _used(11):
+                    kn = f"mm_gu_{c}"; knames.append(kn)
+                    src_parts.append(_metal4_na_linear_src(
+                        kn, codec=c, B=self.B, NT=64, w_meta_idx=5, sw_meta_idx=6,
+                        n_expr="meta:20:2", k_expr=self.D, x_base_off=lay["OFF_XROT"], x_stride=lay["STR_XROT"],
+                        x_is_half=True, x_scale64=False, out_act_off=lay["OFF_HACT"], out_stride=lay["STR_HACT"],
+                        epilogue="geglu_half_div64", meta_stride=self._meta_stride,
+                    ))
+                for c in _used(13):
+                    kn = f"mm_wd_{c}"; knames.append(kn)
+                    src_parts.append(_metal4_na_linear_src(
+                        kn, codec=c, B=self.B, NT=64, w_meta_idx=9, sw_meta_idx=10,
+                        n_expr=self.D, k_expr="meta:20", x_base_off=lay["OFF_HACT"], x_stride=lay["STR_HACT"],
+                        x_is_half=True, x_scale64=False, out_act_off=lay["OFF_YP"], out_stride=lay["STR_D"],
+                        post_scale=64.0, k_splits=self._wd_splits, meta_stride=self._meta_stride,
+                    ))
+                for c in _used(15):
+                    kn = f"mm_ple_gate_{c}"; knames.append(kn)
+                    src_parts.append(_metal4_na_linear_src(
+                        kn, codec=c, B=self.B, NT=16, w_meta_idx=12, sw_meta_idx=13,
+                        n_expr=self.PLE, k_expr=self.D, x_base_off=lay["OFF_XROT"], x_stride=lay["STR_XROT"],
+                        x_is_half=True, x_scale64=False, out_act_off=lay["OFF_PA"], out_stride=lay["STR_PA"],
+                        k_splits=3, meta_stride=self._meta_stride,
+                    ))
+                for c in _used(17):
+                    kn = f"mm_ple_proj_{c}"; knames.append(kn)
+                    src_parts.append(_metal4_na_linear_src(
+                        kn, codec=c, B=self.B, NT=32, w_meta_idx=14, sw_meta_idx=15,
+                        n_expr=self.D, k_expr=self.PLE, x_base_off=lay["OFF_PA"], x_stride=lay["STR_PA"],
+                        x_is_half=False, x_scale64=False, out_act_off=lay["OFF_YP"], out_stride=lay["STR_D"],
+                        ep_off=lay["OFF_EP"], ep_stride=lay["STR_EP"], x_ple_strips=3, meta_stride=self._meta_stride,
+                    ))
+                knames.append("mm_lm_head")
+                src_parts.append(_metal4_na_lm_head_src(
+                    "mm_lm_head", codec=m["lm_head_codec"], B=self.B, G=self.G_lm, D=self.D, xrot_off=lay["OFF_XROT"],
+                ))
+            else:
+                src_parts.extend([
+                    _metal4_na_linear_src(
+                        "mm_qkv", codec=m["attn_codec"], B=self.B, NT=32, w_meta_idx=0, sw_meta_idx=1,
+                        n_expr="meta:19", k_expr=self.D, x_base_off=lay["OFF_XROT"], x_stride=lay["STR_XROT"],
+                        x_is_half=True, x_scale64=False, out_act_off=lay["OFF_Q"], out_stride=lay["STR_Q"],
+                    ),
+                    _metal4_na_linear_src(
+                        "mm_oproj", codec=m["attn_codec"], B=self.B, NT=64, w_meta_idx=2, sw_meta_idx=3,
+                        n_expr=self.D, k_expr="meta:22", x_base_off=lay["OFF_AO"], x_stride=lay["STR_AO"],
+                        x_is_half=False, x_scale64=False, out_act_off=lay["OFF_TMP"], out_stride=lay["STR_D"],
+                        post_scale=1.0, k_splits=self._oproj_splits,
+                    ),
+                    _metal4_na_linear_src(
+                        "mm_gu_base", codec=m["ffn_base_codec"], B=self.B, NT=64, w_meta_idx=5, sw_meta_idx=6,
+                        n_expr="meta:20:2", k_expr=self.D, x_base_off=lay["OFF_XROT"], x_stride=lay["STR_XROT"],
+                        x_is_half=True, x_scale64=False, out_act_off=lay["OFF_HACT"], out_stride=lay["STR_HACT"],
+                        epilogue="geglu_half_div64",
+                    ),
+                    _metal4_na_linear_src(
+                        "mm_wd_base", codec=m["ffn_base_codec"], B=self.B, NT=64, w_meta_idx=9, sw_meta_idx=10,
+                        n_expr=self.D, k_expr="meta:20", x_base_off=lay["OFF_HACT"], x_stride=lay["STR_HACT"],
+                        x_is_half=True, x_scale64=False, out_act_off=lay["OFF_YP"], out_stride=lay["STR_D"],
+                        post_scale=64.0, k_splits=self._wd_splits,
+                    ),
+                    _metal4_na_linear_src(
+                        "mm_gu_wide", codec=m["ffn_wide_codec"], B=self.B, NT=64, w_meta_idx=5, sw_meta_idx=6,
+                        n_expr="meta:20:2", k_expr=self.D, x_base_off=lay["OFF_XROT"], x_stride=lay["STR_XROT"],
+                        x_is_half=True, x_scale64=False, out_act_off=lay["OFF_HACT"], out_stride=lay["STR_HACT"],
+                        epilogue="geglu_half_div64",
+                    ),
+                    _metal4_na_linear_src(
+                        "mm_wd_wide", codec=m["ffn_wide_codec"], B=self.B, NT=64, w_meta_idx=9, sw_meta_idx=10,
+                        n_expr=self.D, k_expr="meta:20", x_base_off=lay["OFF_HACT"], x_stride=lay["STR_HACT"],
+                        x_is_half=True, x_scale64=False, out_act_off=lay["OFF_YP"], out_stride=lay["STR_D"],
+                        post_scale=64.0, k_splits=self._wd_splits,
+                    ),
+                    _metal4_na_linear_src(
+                        "mm_ple_gate", codec=m["ple_codec"], B=self.B, NT=16, w_meta_idx=12, sw_meta_idx=13,
+                        n_expr=self.PLE, k_expr=self.D, x_base_off=lay["OFF_XROT"], x_stride=lay["STR_XROT"],
+                        x_is_half=True, x_scale64=False, out_act_off=lay["OFF_PA"], out_stride=lay["STR_PA"],
+                        k_splits=3,
+                    ),
+                    _metal4_na_linear_src(
+                        "mm_ple_proj", codec=m["ple_codec"], B=self.B, NT=32, w_meta_idx=14, sw_meta_idx=15,
+                        n_expr=self.D, k_expr=self.PLE, x_base_off=lay["OFF_PA"], x_stride=lay["STR_PA"],
+                        x_is_half=False, x_scale64=False, out_act_off=lay["OFF_YP"], out_stride=lay["STR_D"],
+                        ep_off=lay["OFF_EP"], ep_stride=lay["STR_EP"], x_ple_strips=3,
+                    ),
+                    _metal4_na_lm_head_src(
+                        "mm_lm_head", codec=m["lm_head_codec"], B=self.B, G=self.G_lm, D=self.D, xrot_off=lay["OFF_XROT"],
+                    ),
+                ])
+                knames.extend([
+                    "mm_qkv", "mm_oproj", "mm_gu_base", "mm_wd_base", "mm_gu_wide", "mm_wd_wide",
+                    "mm_ple_gate", "mm_ple_proj", "mm_lm_head",
+                ])
             self.metallib = _compile_metal4_metallib("".join(src_parts), cap)
         else:
             b = AirModuleBuilder(cap, module_name=f"g4mma2_{m['profile']}_b{self.B}")
@@ -1860,6 +2072,13 @@ class CompiledGemma4MMAVerifier:
         self.pipes = self.dev.compile_metallib_pipelines(self.metallib, knames)
 
         flat = [int(v) for row in m["layer_meta"] for v in row]
+        if self._is_v2:
+            # Sentinel row at index n_layers carries final_nw + lm_head_fwht64 so st_pple_norm needs zero branches!
+            sentinel = [0] * 32
+            sentinel[24] = int(m.get("final_nw_c_off", -1))
+            sentinel[25] = int(m.get("final_nw_m_off", -1))
+            sentinel[31] = (int(bool(m.get("lm_head_fwht64", False))) << 0) | (int(bool(m.get("final_nw_is_blk64", False))) << 2)
+            flat.extend(sentinel)
         self.b_meta = _alloc_private_shared_buffer(self.dev, len(flat) * 8)
         self.b_meta.copy_from_tensor(torch.tensor(flat, dtype=torch.int64), 0)
         self.b_lm_meta = _alloc_private_shared_buffer(self.dev, 32)
@@ -1908,7 +2127,10 @@ class CompiledGemma4MMAVerifier:
         tap_idx = {lyr: ti for ti, lyr in enumerate(DFLASH2_TAP_LAYERS)}
 
         enc.set_pipeline(p["st_init_rms"])
-        enc.set_buffer(self.b_act, 0, 0)
+        if self._is_v2 and self.backend == "metal4_na":
+            enc.set_buffer(self.weight_blob, 0, 0); enc.set_buffer(self.b_meta, 0, 1); enc.set_buffer(self.b_act, 0, 2)
+        else:
+            enc.set_buffer(self.b_act, 0, 0)
         enc.dispatch((self.B, 1, 1), (256, 1, 1))
 
         is_na = self.backend == "metal4_na"
@@ -1927,8 +2149,19 @@ class CompiledGemma4MMAVerifier:
             is_sh = l >= first_sh
             qkv_n = int(lmeta[l][19])
             ff_l = int(lmeta[l][20])
+            if self._is_v2 and is_na:
+                fl = int(lmeta[l][31])
+                k_qkv = f"mm_qkv_{self._id_to_codec[(fl >> 7) & 3]}"
+                k_op = f"mm_oproj_{self._id_to_codec[(fl >> 9) & 3]}"
+                k_gu = f"mm_gu_{self._id_to_codec[(fl >> 11) & 3]}"
+                k_wd = f"mm_wd_{self._id_to_codec[(fl >> 13) & 3]}"
+                k_pg = f"mm_ple_gate_{self._id_to_codec[(fl >> 15) & 3]}"
+                k_pp = f"mm_ple_proj_{self._id_to_codec[(fl >> 17) & 3]}"
+            else:
+                ft = "wide" if is_sh else "base"
+                k_qkv, k_op, k_gu, k_wd, k_pg, k_pp = "mm_qkv", "mm_oproj", f"mm_gu_{ft}", f"mm_wd_{ft}", "mm_ple_gate", "mm_ple_proj"
 
-            enc.set_pipeline(p["mm_qkv"])
+            enc.set_pipeline(p[k_qkv])
             enc.set_buffer(self.weight_blob, 0, 0); enc.set_buffer(self.weight_blob, 0, 1); enc.set_buffer(self.b_meta, 0, 2); enc.set_buffer(self.b_act, 0, 3); enc.set_buffer(self.b_lyr_cfg, co, 4)
             enc.dispatch(((qkv_n + nt_qkv - 1) // nt_qkv, 1, 1), (128, 1, 1))
             mt = "g" if is_g else "s"
@@ -1938,26 +2171,25 @@ class CompiledGemma4MMAVerifier:
             enc.set_pipeline(p[f"st_mqa_comb_{mt}"])
             enc.set_buffer(self.b_mqa_p, 0, 0); enc.set_buffer(self.b_act, 0, 1)
             enc.dispatch((self.B, 1, 1), (256, 1, 1))
-            enc.set_pipeline(p["mm_oproj"])
+            enc.set_pipeline(p[k_op])
             enc.set_buffer(self.weight_blob, 0, 0); enc.set_buffer(self.weight_blob, 0, 1); enc.set_buffer(self.b_meta, 0, 2); enc.set_buffer(self.b_act, 0, 3); enc.set_buffer(self.b_lyr_cfg, co, 4)
             enc.dispatch((((self.D + nt_main - 1) // nt_main) * self._oproj_splits, 1, 1), (128, 1, 1))
             enc.set_pipeline(p["st_pa_norm"])
             enc.set_buffer(self.weight_blob, 0, 0); enc.set_buffer(self.b_meta, 0, 1); enc.set_buffer(self.b_act, 0, 2); enc.set_buffer(self.b_lyr_cfg, co, 3)
             enc.dispatch((self.B, 1, 1), (256, 1, 1))
-            ft = "wide" if is_sh else "base"
-            enc.set_pipeline(p[f"mm_gu_{ft}"])
+            enc.set_pipeline(p[k_gu])
             enc.set_buffer(self.weight_blob, 0, 0); enc.set_buffer(self.weight_blob, 0, 1); enc.set_buffer(self.b_meta, 0, 2); enc.set_buffer(self.b_act, 0, 3); enc.set_buffer(self.b_lyr_cfg, co, 4)
             enc.dispatch(((2 * ff_l + nt_main - 1) // nt_main, 1, 1), (128, 1, 1))
-            enc.set_pipeline(p[f"mm_wd_{ft}"])
+            enc.set_pipeline(p[k_wd])
             enc.set_buffer(self.weight_blob, 0, 0); enc.set_buffer(self.weight_blob, 0, 1); enc.set_buffer(self.b_meta, 0, 2); enc.set_buffer(self.b_act, 0, 3); enc.set_buffer(self.b_lyr_cfg, co, 4)
             enc.dispatch((((self.D + nt_main - 1) // nt_main) * self._wd_splits, 1, 1), (128, 1, 1))
             enc.set_pipeline(p["st_pffn_norm"])
             enc.set_buffer(self.weight_blob, 0, 0); enc.set_buffer(self.b_meta, 0, 1); enc.set_buffer(self.b_act, 0, 2); enc.set_buffer(self.b_lyr_cfg, co, 3)
             enc.dispatch((self.B, 1, 1), (256, 1, 1))
-            enc.set_pipeline(p["mm_ple_gate"])
+            enc.set_pipeline(p[k_pg])
             enc.set_buffer(self.weight_blob, 0, 0); enc.set_buffer(self.weight_blob, 0, 1); enc.set_buffer(self.b_meta, 0, 2); enc.set_buffer(self.b_act, 0, 3); enc.set_buffer(self.b_lyr_cfg, co, 4)
             enc.dispatch((((self.PLE + nt_ple_g - 1) // nt_ple_g) * ple_g_splits, 1, 1), (thr_ple, 1, 1))
-            enc.set_pipeline(p["mm_ple_proj"])
+            enc.set_pipeline(p[k_pp])
             enc.set_buffer(self.weight_blob, 0, 0); enc.set_buffer(self.weight_blob, 0, 1); enc.set_buffer(self.b_meta, 0, 2); enc.set_buffer(self.b_act, 0, 3); enc.set_buffer(self.b_lyr_cfg, co, 4)
             enc.dispatch(((self.D + nt_ple_p - 1) // nt_ple_p, 1, 1), (thr_ple, 1, 1))
             enc.set_pipeline(p["st_pple_norm"])

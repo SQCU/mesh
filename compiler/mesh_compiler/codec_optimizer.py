@@ -802,8 +802,8 @@ def measure_1d_norm_moments(nw: torch.Tensor) -> TensorMoments:
         codes, meta = pack_log_range_1d(wf, bits=bits, block_size=blk)
         rec = unpack_log_range_1d(codes, meta, n, bits=bits, block_size=blk)
         measured.append((lc.label(), _rel_mse_1d(wf, rec)))
-    e4_rec = wf.clamp(-448.0, 448.0).to(torch.float8_e4m3fn).float()
-    measured.append(("raw:fp8_e4m3", _rel_mse_1d(wf, e4_rec)))
+    e4_rec = wf.cpu().clamp(-448.0, 448.0).to(torch.float8_e4m3fn).float()
+    measured.append(("raw:fp8_e4m3", _rel_mse_1d(wf.cpu(), e4_rec)))
     return TensorMoments(
         is_measured=True, norm_dynamic_range=dr, norm_log2_span_global=span_g, norm_log2_span_blk64=span_64,
         norm_has_neg=has_neg, measured_codec_mse=tuple(measured),

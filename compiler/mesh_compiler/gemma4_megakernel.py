@@ -89,15 +89,35 @@ def fwht64_rotate_rows(w_2d: torch.Tensor) -> torch.Tensor:
 
 
 def pack_blk128_codec(w_2d: torch.Tensor, codec: str, *, fwht64: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
-    """Pack W[N, K] into lane-coalesced block-128 u32 codes + half scales for the persistent megakernel.
+    """Pack W[N, K] into lane-coalesced u32 codes + half scales for the persistent megakernel / Metal 4 NA.
 
     Layouts (all 100% coalesced across 32 warp lanes, zero padding on all Gemma-4-E2B K dims):
-      - slut4b (4.125 bpe): chunk=256 (32 lanes x 2 groups x 4), 8 w/u32, scale per 16 u32 (128 w).
-      - slut2b (2.125 bpe): chunk=512 (32 lanes x 4 groups x 4), 16 w/u32, scale per 8 u32 (128 w).
-      - bin1b  (1.125 bpe): chunk=512 (16 lanes x 8 groups x 4), 32 w/u32, scale per 4 u32 (128 w).
+      - asym4_g64 (4.500 bpe): chunk=256 (32 lanes x 2 groups x 4), 8 w/u32, half2(scale, zp) per contiguous 64-elem K block.
+      - slut4b    (4.125 bpe): chunk=256 (32 lanes x 2 groups x 4), 8 w/u32, scale per 16 u32 (128 w).
+      - slut2b    (2.125 bpe): chunk=512 (32 lanes x 4 groups x 4), 16 w/u32, scale per 8 u32 (128 w).
+      - bin1b     (1.125 bpe): chunk=512 (16 lanes x 8 groups x 4), 32 w/u32, scale per 4 u32 (128 w).
     """
     N, K = int(w_2d.shape[0]), int(w_2d.shape[1])
     wf = fwht64_rotate_rows(w_2d) if fwht64 else w_2d.float()
+    if codec == "asym4_g64":
+        if (K % 256) != 0:
+            raise ValueError(f"asym4_g64 requires K % 256 == 0, got K={K}")
+        # Contiguous 64-element K blocks for (scale, zp), packed into the exact same 32-lane chunk=256 uint32 stream as slut4b
+        wb64 = wf.view(N, K // 64, 64)
+        lo = wb64.amin(dim=-1)
+        hi = wb64.amax(dim=-1)
+        sc = ((hi - lo) / 15.0).clamp(min=1e-6).to(torch.float16)
+        zp = lo.to(torch.float16)
+        scf = sc.float().unsqueeze(-1)
+        zpf = zp.float().unsqueeze(-1)
+        q64 = torch.round((wb64 - zpf) / scf).clamp(0.0, 15.0).to(torch.int32).view(N, K)
+        # Reorder into lane-coalesced chunk=256: (N, K//256, 2 groups, 32 lanes, 4 elems) -> (N, K//256, 32 lanes, 8 elems)
+        qp = q64.view(N, K // 256, 2, 32, 4).permute(0, 1, 3, 2, 4).contiguous().view(N, K // 8, 8)
+        pk = torch.zeros(N, K // 8, dtype=torch.int32)
+        for j in range(8):
+            pk = pk | (qp[:, :, j] << (j * 4))
+        sz = torch.stack([sc, zp], dim=-1).reshape(N, (K // 64) * 2).contiguous()
+        return pk.contiguous(), sz
     if codec == "slut4b":
         if (K % 256) != 0:
             raise ValueError(f"slut4b requires K % 256 == 0, got K={K}")
@@ -149,14 +169,30 @@ def pack_gemma4_e2b_megapack(
     model_dir: str | Path,
     out_path: str | Path,
     *,
-    profile: str | MegaProfile = "had_2b",
+    profile: str | MegaProfile = "solved",
+    max_avg_bpe: float = 4.55,
+    max_total_kl: float | None = None,
+    node_arch: str | NodeArch = "m5_max",
     ff_slice: tuple[int, int] | None = None,
     ff_frac_slice: tuple[float, float] | None = None,
     vocab_slice: tuple[int, int] | None = None,
     max_layers: int | None = None,
     wd_splits: int = 1,
+    allow_unpriced_fold: bool = False,
 ) -> dict[str, Any]:
-    """Stream Gemma-4-E2B safetensors offline into a single-buffer FWHT64 block-128 .megapack."""
+    """Stream Gemma-4-E2B safetensors offline into a `.megapack` (operand-measured solver by default)."""
+    if profile == "solved":
+        return solve_and_pack_gemma4_e2b_megapack(
+            model_dir, out_path, max_avg_bpe=max_avg_bpe, max_total_kl=max_total_kl,
+            node_arch=node_arch, ff_slice=ff_slice, ff_frac_slice=ff_frac_slice,
+            vocab_slice=vocab_slice, max_layers=max_layers, wd_splits=wd_splits,
+        )
+    if not allow_unpriced_fold:
+        from .codec_algebra import NoFeasiblePlanError
+        raise NoFeasiblePlanError(
+            f"Legacy hardcoded profile={profile!r} unconditionally folds high-DR RMSNorm weights without operand pricing; "
+            "use profile='solved' / solve_and_pack_gemma4_e2b_megapack(...) or pass allow_unpriced_fold=True explicitly."
+        )
     prof = MEGA_PROFILES[profile] if isinstance(profile, str) else profile
     mdir = Path(model_dir)
     cfg = json.loads((mdir / "config.json").read_text())["text_config"]
@@ -328,13 +364,487 @@ def pack_gemma4_e2b_megapack(
     return meta_obj
 
 
+_EXEC_CODEC_BPE: dict[str, float] = {
+    "bin1b": 1.125,
+    "slut2b": 2.125,
+    "slut4b": 4.125,
+    "asym4_g64": 4.500,
+}
+_EXEC_CODEC_ATOM_KEY: dict[str, str] = {
+    "bin1b": "stream_lut1b_int8",
+    "slut2b": "stream_lut2b_int8",
+    "slut4b": "stream_lut4b_int8",
+    "asym4_g64": "int4_asym",
+}
+_EXEC_CODEC_ID: dict[str, int] = {"asym4_g64": 0, "slut4b": 1, "slut2b": 2, "bin1b": 3}
+_NORM_CODEC_BPE: dict[str, float] = {"slog8": 8.0, "slog8_g64": 8.5, "bf16": 16.0}
+
+
+def _solve_frontier_hull(cands: list[tuple[float, float, Any]]) -> list[tuple[float, float, Any]]:
+    """Lower convex hull of (bytes, kl, payload) — exact Lagrangian frontier."""
+    pareto: list[tuple[float, float, Any]] = []
+    best_kl = math.inf
+    for b, kl, pay in sorted(cands, key=lambda x: (x[0], x[1])):
+        if kl < best_kl - 1e-12:
+            pareto.append((b, kl, pay))
+            best_kl = kl
+    hull: list[tuple[float, float, Any]] = []
+    for pt in pareto:
+        while len(hull) >= 2:
+            a, b_pt = hull[-2], hull[-1]
+            if (b_pt[1] - a[1]) * (pt[0] - b_pt[0]) >= (pt[1] - b_pt[1]) * (b_pt[0] - a[0]):
+                hull.pop()
+            else:
+                break
+        hull.append(pt)
+    return hull
+
+
+def solve_and_pack_gemma4_e2b_megapack(
+    model_dir: str | Path,
+    out_path: str | Path,
+    *,
+    max_avg_bpe: float = 4.55,
+    max_total_kl: float | None = None,
+    node_arch: str | NodeArch = "m5_max",
+    ff_slice: tuple[int, int] | None = None,
+    ff_frac_slice: tuple[float, float] | None = None,
+    vocab_slice: tuple[int, int] | None = None,
+    max_layers: int | None = None,
+    wd_splits: int = 1,
+    temperature: float = 0.7,
+    allow_bf16_norm: bool = False,
+    sample_rows: int = 256,
+) -> dict[str, Any]:
+    """Operand-measured Lagrangian RD + gauge-folding + minimum-bitrate 1D norm solver & packer (`megapack_v2_solved`).
+
+    Zero hardcoded profiles, zero synthetic moments, zero blind norm folding:
+      1. Measures every 2D projection + paired 1D norm weight directly from `model.safetensors` using
+         scale-invariant channel-balanced relative MSE + FP16 activation-basis mixing error.
+      2. Prices BOTH `folded_into_norm=True` and `folded_into_norm=False` (with compressed 1D `LogRangeCode` norms)
+         and BOTH `raw` and `fwht64` bases from actual measured operand values.
+      3. Solves the global Lagrangian convex-hull marginal-dKL/dByte allocation across all 2D projections and all
+         1D norm tensors simultaneously, then packs the exact solved `.megapack` binary.
+    """
+    import heapq
+    from .codec_optimizer import measure_1d_norm_moments, measure_2d_operand_moments, pack_log_range_1d
+    from .eager_guard import allow_compiler_frontend
+
+    mdir = Path(model_dir)
+    cfg = json.loads((mdir / "config.json").read_text())["text_config"]
+    n_layers = min(int(cfg["num_hidden_layers"]), int(max_layers)) if max_layers else int(cfg["num_hidden_layers"])
+    D = int(cfg["hidden_size"])
+    PLE = int(cfg["hidden_size_per_layer_input"])
+    V = int(cfg["vocab_size"])
+    layer_types: list[str] = list(cfg["layer_types"])[:n_layers]
+    n_kv_shared = int(cfg.get("num_kv_shared_layers", 20))
+    first_shared = int(cfg["num_hidden_layers"]) - n_kv_shared
+    kl_scale = 14.0 / (2.0 * max(float(temperature), 0.05) ** 2)
+    meas_dev = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
+
+    t0 = time.perf_counter()
+    # Pass 1: Measure every 2D projection & 1D norm operand directly from safetensors!
+    item_names: list[str] = []
+    item_elems: list[int] = []
+    item_frontiers: list[list[tuple[float, float, Any]]] = []
+    item_diag: dict[str, dict[str, Any]] = {}
+
+    def _add_1d_norm_item(name: str, nw_cpu: torch.Tensor) -> None:
+        nw = nw_cpu.to(meas_dev)
+        nm = measure_1d_norm_moments(nw)
+        n_el = int(nw.numel())
+        cands: list[tuple[float, float, Any]] = []
+        sgn = "s" if nm.norm_has_neg else "u"
+        for nc_name, lbl in (("slog8", f"{sgn}log8"), ("slog8_g64", f"{sgn}log8_g64")):
+            mse = nm.lookup_measured_mse(lbl)
+            if mse is None:
+                mse = 1e-4
+            bpe = _NORM_CODEC_BPE[nc_name]
+            cands.append((n_el * (bpe / 8.0), kl_scale * mse, {"kind": "norm", "codec": nc_name, "bpe": bpe, "mse": mse}))
+        if allow_bf16_norm:
+            cands.append((n_el * 2.0, kl_scale * 1e-5, {"kind": "norm", "codec": "bf16", "bpe": 16.0, "mse": 1e-5}))
+        item_names.append(name)
+        item_elems.append(n_el)
+        item_frontiers.append(_solve_frontier_hull(cands))
+        item_diag[name] = {
+            "domain": "norm_weight", "norm_dr": round(nm.norm_dynamic_range, 2),
+            "log2_span_global": round(nm.norm_log2_span_global, 2),
+            "log2_span_blk64": round(nm.norm_log2_span_blk64, 2), "has_neg": nm.norm_has_neg,
+        }
+
+    def _add_2d_item(
+        name: str, w_cpu: torch.Tensor, *, nw_cpu: torch.Tensor | None = None,
+        allow_fwht: bool = True, fisher: float = 1.0,
+    ) -> None:
+        w = w_cpu.to(meas_dev)
+        nw = nw_cpu.to(meas_dev) if nw_cpu is not None else None
+        tm, _ = measure_2d_operand_moments(w, norm_weight=nw, sample_rows=sample_rows)
+        N, K = int(w.shape[0]), int(w.shape[1])
+        n_el = N * K
+        valid_codecs = ["asym4_g64", "slut4b"] + (["slut2b", "bin1b"] if (K % 512 == 0) else [])
+        bases = ("raw", "rot") if (allow_fwht and K >= 64 and K % 64 == 0) else ("raw",)
+        modes = ("unfolded", "folded") if nw is not None else ("unfolded",)
+        # Unfolded norm overhead is accounted in the paired 1D norm item (plus exact 1D relative MSE floor for folded vs unfolded comparison)
+        sgn = "s" if tm.norm_has_neg else "u"
+        unfold_norm_mse = (tm.lookup_measured_mse(f"{sgn}log8_g64") or 3e-5) if nw is not None else 0.0
+        unfold_norm_bytes = (K * (8.5 / 8.0)) if nw is not None else 0.0
+        cands: list[tuple[float, float, Any]] = []
+        for ck in valid_codecs:
+            ak = _EXEC_CODEC_ATOM_KEY[ck]
+            bpe = _EXEC_CODEC_BPE[ck]
+            for bas in bases:
+                for mode in modes:
+                    mse = tm.lookup_measured_mse(f"{mode}:{bas}:{ak}")
+                    if mse is None:
+                        continue
+                    eff_mse = mse + (unfold_norm_mse if mode == "unfolded" else 0.0)
+                    eff_bytes = n_el * (bpe / 8.0) + (unfold_norm_bytes if mode == "unfolded" else 0.0)
+                    cands.append((
+                        eff_bytes,
+                        fisher * kl_scale * eff_mse,
+                        {"kind": "weight", "codec": ck, "fwht64": (bas == "rot"), "fold_norm": (mode == "folded"), "bpe": bpe, "mse": eff_mse},
+                    ))
+        item_names.append(name)
+        item_elems.append(n_el)
+        item_frontiers.append(_solve_frontier_hull(cands))
+        item_diag[name] = {
+            "domain": "weight", "shape": [N, K],
+            "norm_dr": round(tm.norm_dynamic_range, 2),
+            "fold_ratio_raw": round(tm.fold_distortion_ratio_raw, 2),
+            "fold_ratio_rot": round(tm.fold_distortion_ratio_rot, 2),
+            "rot_vs_raw_unfold": round(tm.rot_vs_raw_mse_ratio_unfolded, 3),
+        }
+
+    with allow_compiler_frontend("gemma4_solve_megapack"), open(mdir / "model.safetensors", "rb") as f:
+        hlen = struct.unpack("<Q", f.read(8))[0]
+        hdr = json.loads(f.read(hlen))
+        base = 8 + hlen
+
+        for l in range(n_layers):
+            pfx = f"model.language_model.layers.{l}"
+            is_sh = 1 if l >= first_shared else 0
+            in_nw = _read_sf(f, base, hdr, f"{pfx}.input_layernorm.weight")
+            wq = _read_sf(f, base, hdr, f"{pfx}.self_attn.q_proj.weight")
+            if not is_sh:
+                wk = _read_sf(f, base, hdr, f"{pfx}.self_attn.k_proj.weight")
+                wv = _read_sf(f, base, hdr, f"{pfx}.self_attn.v_proj.weight")
+                wqkv = torch.cat([wq, wk, wv], dim=0)
+            else:
+                wqkv = wq
+            wo = _read_sf(f, base, hdr, f"{pfx}.self_attn.o_proj.weight")
+            _add_2d_item(f"l{l}.wqkv", wqkv, nw_cpu=in_nw, allow_fwht=True, fisher=1.2)
+            _add_2d_item(f"l{l}.wo", wo, nw_cpu=None, allow_fwht=False, fisher=1.1)
+            _add_1d_norm_item(f"l{l}.in_nw", in_nw)
+            _add_1d_norm_item(f"l{l}.post_attn_nw", _read_sf(f, base, hdr, f"{pfx}.post_attention_layernorm.weight"))
+
+            ffn_nw = _read_sf(f, base, hdr, f"{pfx}.pre_feedforward_layernorm.weight")
+            wg_full = _read_sf(f, base, hdr, f"{pfx}.mlp.gate_proj.weight")
+            wu_full = _read_sf(f, base, hdr, f"{pfx}.mlp.up_proj.weight")
+            wd_full = _read_sf(f, base, hdr, f"{pfx}.mlp.down_proj.weight")
+            ff_full = int(wg_full.shape[0])
+            if ff_frac_slice is not None:
+                c0 = max(0, min(ff_full, int(round((ff_full * float(ff_frac_slice[0])) / 512.0)) * 512))
+                c1 = max(c0, min(ff_full, int(round((ff_full * float(ff_frac_slice[1])) / 512.0)) * 512))
+            elif ff_slice is None:
+                c0, c1 = 0, ff_full
+            else:
+                c0, c1 = int(ff_slice[0]), min(ff_full, int(ff_slice[1]))
+            ff_l = max(0, c1 - c0)
+            if ff_l > 0:
+                wgu = torch.stack([wg_full[c0:c1], wu_full[c0:c1]], dim=1).reshape(2 * ff_l, D)
+                _add_2d_item(f"l{l}.wgu", wgu, nw_cpu=ffn_nw, allow_fwht=True, fisher=1.0)
+                _add_2d_item(f"l{l}.wd", wd_full[:, c0:c1], nw_cpu=None, allow_fwht=False, fisher=1.0)
+            _add_1d_norm_item(f"l{l}.ffn_nw", ffn_nw)
+            _add_1d_norm_item(f"l{l}.post_ffn_nw", _read_sf(f, base, hdr, f"{pfx}.post_feedforward_layernorm.weight"))
+
+            wpg = _read_sf(f, base, hdr, f"{pfx}.per_layer_input_gate.weight")
+            wpp = _read_sf(f, base, hdr, f"{pfx}.per_layer_projection.weight")
+            _add_2d_item(f"l{l}.wpg", wpg, nw_cpu=None, allow_fwht=False, fisher=1.0)
+            _add_2d_item(f"l{l}.wpp", wpp, nw_cpu=None, allow_fwht=False, fisher=1.0)
+            _add_1d_norm_item(f"l{l}.post_ple_nw", _read_sf(f, base, hdr, f"{pfx}.post_per_layer_input_norm.weight"))
+
+        final_nw = _read_sf(f, base, hdr, "model.language_model.norm.weight")
+        emb_full = _read_sf(f, base, hdr, "model.language_model.embed_tokens.weight")
+        v0, v1 = (0, V) if vocab_slice is None else (int(vocab_slice[0]), min(V, int(vocab_slice[1])))
+        v_shard = max(0, v1 - v0)
+        if v_shard > 0:
+            _add_2d_item("lm_head", emb_full[v0:v1], nw_cpu=final_nw, allow_fwht=True, fisher=1.5)
+        _add_1d_norm_item("final_nw", final_nw)
+
+    # Pass 2: Global Lagrangian convex-hull allocation across ALL 2D projections & ALL 1D norms!
+    tot_elems = sum(item_elems)
+    byte_cap = tot_elems * (float(max_avg_bpe) / 8.0)
+    pos = [0] * len(item_names)
+    cur_b = sum(fr[0][0] for fr in item_frontiers)
+    cur_kl = sum(fr[0][1] for fr in item_frontiers)
+    heap: list[tuple[float, int, int]] = []
+
+    def _push(i: int) -> None:
+        j = pos[i]
+        fr = item_frontiers[i]
+        if j + 1 < len(fr) and fr[j][1] > fr[j + 1][1]:
+            slope = (fr[j][1] - fr[j + 1][1]) / max(fr[j + 1][0] - fr[j][0], 1e-9)
+            heapq.heappush(heap, (-slope, i, j))
+
+    for i in range(len(item_names)):
+        _push(i)
+    while heap and (max_total_kl is None or cur_kl > float(max_total_kl)):
+        _, i, j = heapq.heappop(heap)
+        fr = item_frontiers[i]
+        if pos[i] == j and cur_b + (fr[j + 1][0] - fr[j][0]) <= byte_cap + 1e-6:
+            cur_b += fr[j + 1][0] - fr[j][0]
+            cur_kl += fr[j + 1][1] - fr[j][1]
+            pos[i] = j + 1
+            _push(i)
+
+    solved: dict[str, dict[str, Any]] = {}
+    for i, nm in enumerate(item_names):
+        b_i, kl_i, pay = item_frontiers[i][pos[i]]
+        solved[nm] = {**pay, "bytes": round(b_i, 1), "predicted_kl": round(kl_i, 6), **item_diag[nm]}
+
+    t_solve = time.perf_counter() - t0
+
+    # Pass 3: Pack the exact solver-chosen binary `.megapack` (`megapack_v2_solved`)!
+    entries: list[dict[str, Any]] = []
+    blobs: list[bytes] = []
+    cur_off = 0
+
+    def _add(name: str, t: torch.Tensor) -> int:
+        nonlocal cur_off
+        tc = t.contiguous()
+        nbytes = int(tc.numel()) * int(tc.element_size())
+        raw = ctypes.string_at(tc.data_ptr(), nbytes) if nbytes > 0 else b""
+        pad = (-len(raw)) % 256
+        off = cur_off
+        entries.append({"name": name, "dtype": str(tc.dtype).replace("torch.", ""), "shape": list(tc.shape), "offset": off, "nbytes": len(raw)})
+        blobs.append(raw + (b"\x00" * pad))
+        cur_off += len(raw) + pad
+        return off
+
+    def _pack_1d_norm(tag: str, nw_t: torch.Tensor, nc: str) -> tuple[int, int, int]:
+        """Return (code_byte_off, meta_half_off, is_blk64_flag). If nc == 'bf16', meta_half_off = -2, code_byte_off = half_off."""
+        if nc == "bf16":
+            return _add(tag, nw_t.to(torch.bfloat16)) // 2, -2, 0
+        blk = 64 if nc == "slog8_g64" else 0
+        c_u8, m_f16 = pack_log_range_1d(nw_t, bits=8, block_size=blk)
+        c_off = _add(f"{tag}.c", c_u8)
+        m_off = _add(f"{tag}.m", m_f16) // 2
+        return c_off, m_off, (1 if blk == 64 else 0)
+
+    layer_meta: list[list[int]] = []
+    with allow_compiler_frontend("gemma4_pack_solved"), open(mdir / "model.safetensors", "rb") as f:
+        hlen = struct.unpack("<Q", f.read(8))[0]
+        hdr = json.loads(f.read(hlen))
+        base = 8 + hlen
+
+        for l in range(n_layers):
+            pfx = f"model.language_model.layers.{l}"
+            is_g = 1 if layer_types[l] == "full_attention" else 0
+            is_sh = 1 if l >= first_shared else 0
+            s_qkv = solved[f"l{l}.wqkv"]
+            s_wo = solved[f"l{l}.wo"]
+            s_innw = solved[f"l{l}.in_nw"]
+            s_panw = solved[f"l{l}.post_attn_nw"]
+
+            in_nw = _read_sf(f, base, hdr, f"{pfx}.input_layernorm.weight").float()
+            wq = _read_sf(f, base, hdr, f"{pfx}.self_attn.q_proj.weight").float()
+            if not is_sh:
+                wk = _read_sf(f, base, hdr, f"{pfx}.self_attn.k_proj.weight").float()
+                wv = _read_sf(f, base, hdr, f"{pfx}.self_attn.v_proj.weight").float()
+                wqkv = torch.cat([wq, wk, wv], dim=0)
+            else:
+                wqkv = wq
+            if s_qkv["fold_norm"]:
+                wqkv = wqkv * in_nw.unsqueeze(0)
+                o_innw_c, o_innw_m, in_b64 = -1, -1, 0
+            else:
+                o_innw_c, o_innw_m, in_b64 = _pack_1d_norm(f"l{l}.in_nw", in_nw, s_innw["codec"])
+            qkv_n = int(wqkv.shape[0])
+            pqkv, sqkv = pack_blk128_codec(wqkv, s_qkv["codec"], fwht64=bool(s_qkv["fwht64"]))
+            wo = _read_sf(f, base, hdr, f"{pfx}.self_attn.o_proj.weight")
+            po, so = pack_blk128_codec(wo, s_wo["codec"], fwht64=False)
+            o_wqkv = _add(f"l{l}.wqkv", pqkv) // 4
+            o_swqkv = _add(f"l{l}.swqkv", sqkv) // 2
+            o_wo = _add(f"l{l}.wo", po) // 4
+            o_swo = _add(f"l{l}.swo", so) // 2
+            o_panw_c, o_panw_m, pa_b64 = _pack_1d_norm(
+                f"l{l}.post_attn_nw", _read_sf(f, base, hdr, f"{pfx}.post_attention_layernorm.weight"), s_panw["codec"]
+            )
+
+            ffn_nw = _read_sf(f, base, hdr, f"{pfx}.pre_feedforward_layernorm.weight").float()
+            wg_full = _read_sf(f, base, hdr, f"{pfx}.mlp.gate_proj.weight")
+            wu_full = _read_sf(f, base, hdr, f"{pfx}.mlp.up_proj.weight")
+            wd_full = _read_sf(f, base, hdr, f"{pfx}.mlp.down_proj.weight")
+            ff_full = int(wg_full.shape[0])
+            if ff_frac_slice is not None:
+                c0 = max(0, min(ff_full, int(round((ff_full * float(ff_frac_slice[0])) / 512.0)) * 512))
+                c1 = max(c0, min(ff_full, int(round((ff_full * float(ff_frac_slice[1])) / 512.0)) * 512))
+            elif ff_slice is None:
+                c0, c1 = 0, ff_full
+            else:
+                c0, c1 = int(ff_slice[0]), min(ff_full, int(ff_slice[1]))
+            ff_l = max(0, c1 - c0)
+            s_ffnnw = solved[f"l{l}.ffn_nw"]
+            s_pfnw = solved[f"l{l}.post_ffn_nw"]
+            if ff_l > 0:
+                s_wgu = solved[f"l{l}.wgu"]
+                s_wd = solved[f"l{l}.wd"]
+                wg = wg_full[c0:c1].float()
+                wu = wu_full[c0:c1].float()
+                if s_wgu["fold_norm"]:
+                    wg = wg * ffn_nw.unsqueeze(0)
+                    wu = wu * ffn_nw.unsqueeze(0)
+                    o_ffnnw_c, o_ffnnw_m, ffn_b64 = -1, -1, 0
+                else:
+                    o_ffnnw_c, o_ffnnw_m, ffn_b64 = _pack_1d_norm(f"l{l}.ffn_nw", ffn_nw, s_ffnnw["codec"])
+                wgu = torch.stack([wg, wu], dim=1).reshape(2 * ff_l, D)
+                wd = wd_full[:, c0:c1]
+                wd_s = 4 if (int(wd_splits) == 4 and (ff_l % 2048) == 0) else 1
+                wd_pack_in = wd.view(D, 4, ff_l // 4).permute(1, 0, 2).contiguous().view(4 * D, ff_l // 4) if wd_s == 4 else wd
+                pwgu, swgu = pack_blk128_codec(wgu, s_wgu["codec"], fwht64=bool(s_wgu["fwht64"]))
+                pwd, swd = pack_blk128_codec(wd_pack_in, s_wd["codec"], fwht64=False)
+                o_wg = _add(f"l{l}.wgu", pwgu) // 4
+                o_swg = _add(f"l{l}.swgu", swgu) // 2
+                o_wu, o_swu = o_wg, o_swg
+                o_wd = _add(f"l{l}.wd", pwd) // 4
+                o_swd = _add(f"l{l}.swd", swd) // 2
+                ffn_fw = int(bool(s_wgu["fwht64"]))
+                ffn_cid = _EXEC_CODEC_ID[s_wgu["codec"]]
+                wd_cid = _EXEC_CODEC_ID[s_wd["codec"]]
+            else:
+                o_wg = o_swg = o_wu = o_swu = o_wd = o_swd = 0
+                o_ffnnw_c, o_ffnnw_m, ffn_b64, ffn_fw, ffn_cid, wd_cid, wd_s = -1, -1, 0, 0, 0, 0, 1
+            o_pfnw_c, o_pfnw_m, pf_b64 = _pack_1d_norm(
+                f"l{l}.post_ffn_nw", _read_sf(f, base, hdr, f"{pfx}.post_feedforward_layernorm.weight"), s_pfnw["codec"]
+            )
+
+            s_wpg = solved[f"l{l}.wpg"]
+            s_wpp = solved[f"l{l}.wpp"]
+            s_ppnw = solved[f"l{l}.post_ple_nw"]
+            wpg = _read_sf(f, base, hdr, f"{pfx}.per_layer_input_gate.weight")
+            wpp = _read_sf(f, base, hdr, f"{pfx}.per_layer_projection.weight")
+            ppg, spg = pack_blk128_codec(wpg, s_wpg["codec"], fwht64=False)
+            ppp, spp = pack_blk128_codec(wpp, s_wpp["codec"], fwht64=False)
+            o_wpg = _add(f"l{l}.wpg", ppg) // 4
+            o_swpg = _add(f"l{l}.swpg", spg) // 2
+            o_wpp = _add(f"l{l}.wpp", ppp) // 4
+            o_swpp = _add(f"l{l}.swpp", spp) // 2
+            o_ppnw_c, o_ppnw_m, pp_b64 = _pack_1d_norm(
+                f"l{l}.post_ple_nw", _read_sf(f, base, hdr, f"{pfx}.post_per_layer_input_norm.weight"), s_ppnw["codec"]
+            )
+            o_lsc = _add(f"l{l}.layer_scalar", _read_sf(f, base, hdr, f"{pfx}.layer_scalar").to(torch.bfloat16).view(1)) // 2
+
+            flags = (
+                (int(bool(s_qkv["fwht64"])) << 0)
+                | (ffn_fw << 1)
+                | (in_b64 << 2)
+                | (ffn_b64 << 3)
+                | (pa_b64 << 4)
+                | (pf_b64 << 5)
+                | (pp_b64 << 6)
+                | (_EXEC_CODEC_ID[s_qkv["codec"]] << 7)
+                | (_EXEC_CODEC_ID[s_wo["codec"]] << 9)
+                | (ffn_cid << 11)
+                | (wd_cid << 13)
+                | (_EXEC_CODEC_ID[s_wpg["codec"]] << 15)
+                | (_EXEC_CODEC_ID[s_wpp["codec"]] << 17)
+            )
+            layer_meta.append([
+                o_wqkv, o_swqkv, o_wo, o_swo, o_panw_c,
+                o_wg, o_swg, o_wu, o_swu, o_wd, o_swd, o_pfnw_c,
+                o_wpg, o_swpg, o_wpp, o_swpp, o_ppnw_c, o_lsc,
+                is_g, qkv_n, ff_l, is_sh, 4096 if is_g else 2048, wd_s if ff_l > 0 else 1,
+                o_innw_c, o_innw_m, o_ffnnw_c, o_ffnnw_m, o_panw_m, o_pfnw_m, o_ppnw_m, flags,
+            ])
+
+        final_nw = _read_sf(f, base, hdr, "model.language_model.norm.weight").float()
+        emb_full = _read_sf(f, base, hdr, "model.language_model.embed_tokens.weight")
+        v0, v1 = (0, V) if vocab_slice is None else (int(vocab_slice[0]), min(V, int(vocab_slice[1])))
+        v_shard = max(0, v1 - v0)
+        s_fnw = solved["final_nw"]
+        if v_shard > 0:
+            s_lm = solved["lm_head"]
+            w_lm = emb_full[v0:v1].float()
+            if s_lm["fold_norm"]:
+                w_lm = w_lm * final_nw.unsqueeze(0)
+                o_fnw_c, o_fnw_m, fnw_b64 = -1, -1, 0
+            else:
+                o_fnw_c, o_fnw_m, fnw_b64 = _pack_1d_norm("final_nw", final_nw, s_fnw["codec"])
+            plm, slm = pack_blk128_codec(w_lm, s_lm["codec"], fwht64=bool(s_lm["fwht64"]))
+            o_lmw = _add("lm_head.w", plm) // 4
+            o_lmsw = _add("lm_head.sw", slm) // 2
+            lm_codec = s_lm["codec"]
+            lm_fwht = bool(s_lm["fwht64"])
+        else:
+            o_lmw = o_lmsw = 0
+            o_fnw_c, o_fnw_m, fnw_b64 = -1, -1, 0
+            lm_codec, lm_fwht = "asym4_g64", False
+
+    # Summarize solver decisions
+    def _count_by(pred) -> dict[str, int]:
+        out_c: dict[str, int] = {}
+        for nm, info in solved.items():
+            if pred(info):
+                k = f"{info['codec']}{'+fwht64' if info.get('fwht64') else ''}{'+fold' if info.get('fold_norm') else ''}"
+                out_c[k] = out_c.get(k, 0) + 1
+        return out_c
+
+    meta_obj = {
+        "model": "gemma-4-E2B-it",
+        "format": "megapack_v2_solved",
+        "profile": f"solved_bpe{max_avg_bpe:.2f}",
+        "solver_node": str(node_arch.sku_id if isinstance(node_arch, NodeArch) else node_arch),
+        "max_avg_bpe": float(max_avg_bpe),
+        "realized_avg_bpe": round((cur_b * 8.0 / max(1, tot_elems)), 3),
+        "predicted_total_kl": round(cur_kl, 5),
+        "weight_codec_histogram": _count_by(lambda x: x["kind"] == "weight"),
+        "norm_codec_histogram": _count_by(lambda x: x["kind"] == "norm"),
+        "folded_count": sum(1 for x in solved.values() if x["kind"] == "weight" and x.get("fold_norm")),
+        "unfolded_count": sum(1 for x in solved.values() if x["kind"] == "weight" and not x.get("fold_norm") and x.get("norm_dr", 1.0) > 1.001),
+        "lm_head_codec": lm_codec,
+        "lm_head_fwht64": lm_fwht,
+        "final_nw_c_off": o_fnw_c,
+        "final_nw_m_off": o_fnw_m,
+        "final_nw_is_blk64": fnw_b64,
+        "n_layers": n_layers,
+        "first_shared": first_shared,
+        "D": D,
+        "PLE": PLE,
+        "V_shard": v_shard,
+        "V_offset": v0,
+        "lm_w_off": o_lmw,
+        "lm_sw_off": o_lmsw,
+        "layer_types": layer_types,
+        "layer_meta": layer_meta,
+        "layer_meta_stride": 32,
+        "solved_plan": solved,
+        "total_blob_bytes": cur_off,
+        "entries": entries,
+    }
+    hdr_bytes = json.dumps(meta_obj, separators=(",", ":")).encode("utf-8")
+    hdr_pad = (-(16 + len(hdr_bytes))) % _ALIGN
+    out_p = Path(out_path)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    with open(out_p, "wb") as out_f:
+        out_f.write(_MEGA_MAGIC)
+        out_f.write(struct.pack("<Q", len(hdr_bytes)))
+        out_f.write(hdr_bytes)
+        out_f.write(b"\x00" * hdr_pad)
+        for bl in blobs:
+            out_f.write(bl)
+    meta_obj["solve_seconds"] = round(t_solve, 2)
+    meta_obj["pack_seconds"] = round(time.perf_counter() - t0, 2)
+    meta_obj["file_bytes"] = out_p.stat().st_size
+    return meta_obj
+
+
 # =============================================================================
 # Persistent Cooperative Megakernel AIR Codegen Helpers
 # =============================================================================
 
 def _codec_params(codec: str) -> tuple[int, int, int]:
     """Return (weights_per_u32, scale_shift, u32_per_blk128)."""
-    if codec == "slut4b":
+    if codec in ("slut4b", "asym4_g64"):
         return 8, 4, 16
     if codec == "slut2b":
         return 16, 3, 8
