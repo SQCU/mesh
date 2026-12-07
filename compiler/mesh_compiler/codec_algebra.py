@@ -1222,6 +1222,60 @@ def _convex_lower_hull_2d(pts: list[CodecFrontierPoint], x_attr: str) -> list[Co
     return hull
 
 
+_BARE_DENSE_ATOM_KINDS: frozenset[AtomKind] = frozenset({
+    AtomKind.BF16, AtomKind.FP32, AtomKind.INT8, AtomKind.FP8_E4M3,
+    AtomKind.INT4, AtomKind.INT4_ASYM, AtomKind.FP4_E2M1,
+})
+FP16_EQUIV_KL: float = 1e-4
+
+
+def is_bare_dense_codec(expr: CodecExpr) -> bool:
+    """True iff ``expr`` is an uncomposed uniform dense 16/8/4-bit tensor representation."""
+    cur: CodecExpr = expr.payload if isinstance(expr, WireCodecExpr) else expr
+    core = unwrap_codec_transforms(cur).core
+    if isinstance(core, CodecAtom):
+        return core.kind in _BARE_DENSE_ATOM_KINDS
+    if isinstance(core, BlockSplitSum):
+        active = [s for s in core.strata if int(s.width) > 0]
+        if not active:
+            return True
+        if len(active) == 1 or len({s.codec.label() for s in active}) == 1:
+            return is_bare_dense_codec(active[0].codec)
+        return False
+    if isinstance(core, SparseOutlierSplit):
+        return int(core.k_outliers) <= 0 and is_bare_dense_codec(core.bulk)
+    if isinstance(core, KVCacheCodec):
+        return is_bare_dense_codec(core.cold)
+    return False
+
+
+def select_roofline_pareto_optimal(
+    pts: Sequence[CodecFrontierPoint], *, max_kl: float = FP16_EQUIV_KL,
+    min_snr_db: float | None = None, max_bpe: float | None = None,
+    latency_slack_frac: float = 0.02,
+) -> CodecFrontierPoint:
+    """Select the end-to-end latency roofline winner that Pareto-dominates in KL reduction for free."""
+    if not pts:
+        raise NoFeasiblePlanError("Empty codec frontier")
+    feas = [
+        p for p in pts
+        if p.kl <= max_kl + 1e-12
+        and (min_snr_db is None or p.snr_db >= min_snr_db)
+        and (max_bpe is None or p.bpe <= max_bpe + 1e-9)
+    ]
+    if feas:
+        t_min = min(p.time_us for p in feas)
+        t_cap = t_min * (1.0 + max(0.0, float(latency_slack_frac))) + 1e-9
+        return min((p for p in feas if p.time_us <= t_cap), key=lambda p: (p.kl, p.time_us, p.bpe))
+    if max_bpe is not None and (fit := [p for p in pts if p.bpe <= max_bpe + 1e-9]):
+        mk = min(p.kl for p in fit)
+        near = [p for p in fit if p.kl <= max(mk * 1.25, mk + 5e-4)]
+        t_min = min(p.time_us for p in near)
+        t_cap = t_min * (1.0 + max(0.0, float(latency_slack_frac))) + 1e-9
+        return min((p for p in near if p.time_us <= t_cap), key=lambda p: (p.kl, p.time_us, p.bpe))
+    return min(pts, key=lambda p: (p.kl, p.time_us, p.bpe))
+
+
 def solve_compositional_codec_dp(
     node_or_link: str | NodeArch | DirectedLink, *, channel_energies: Sequence[float] | None = None,
     tensor_moments: TensorMoments | None = None, partner_bases: Sequence[OrthoBasis] | None = None,
@@ -1270,17 +1324,18 @@ def solve_compositional_codec_dp(
 
     cands: list[CodecExpr] = []
     for lv in l0_atoms:
-        cands.append(_w(lv))
-        if not is_link:
-            cands.append(_g_fold(lv))
-            cands.append(_g_fold(OrthoWrap(basis, lv)))
-            if has_norm_gauge:
-                for nc in norm_cands:
-                    cands.append(_g_unfold(lv, nc))
-                    cands.append(_g_unfold(OrthoWrap(basis, lv), nc))
-        else:
-            cands.append(_w(OrthoWrap(basis, lv)))
-        if bulk_bpe_of(lv) < 8.0:
+        if not is_bare_dense_codec(lv):
+            cands.append(_w(lv))
+            if not is_link:
+                cands.append(_g_fold(lv))
+                cands.append(_g_fold(OrthoWrap(basis, lv)))
+                if has_norm_gauge:
+                    for nc in norm_cands:
+                        cands.append(_g_unfold(lv, nc))
+                        cands.append(_g_unfold(OrthoWrap(basis, lv), nc))
+            else:
+                cands.append(_w(OrthoWrap(basis, lv)))
+        if bulk_bpe_of(lv) < 12.0:
             for ko in (1, 2, 4):
                 for oa in outliers:
                     cands.append(_w(_g(OrthoWrap(basis, SparseOutlierSplit(ko, 64, oa, lv)))))
@@ -1315,7 +1370,7 @@ def solve_compositional_codec_dp(
 
     scored: list[CodecFrontierPoint] = []; seen_l: set[str] = set()
     for ex in cands:
-        if (lbl := ex.label()) in seen_l: continue
+        if is_bare_dense_codec(ex) or (lbl := ex.label()) in seen_l: continue
         seen_l.add(lbl)
         mom = evaluate_operator_moments(ex, channel_energies=channel_energies, tensor_moments=tensor_moments, partner_bases=partner_bases)
         bpe, snr, kl, tus = evaluate_codec_expr(ex, channel_energies=channel_energies, tensor_moments=tensor_moments, partner_bases=partner_bases, m=m, n=nt, k=kt, bw_gbs=bw_gbs, node_arch=arch, basis_hoisted=eff_bh, depth_L=depth_L, temperature=temperature)
@@ -1359,16 +1414,24 @@ def select_wire_codec_expr(
     max_kl: float = 0.01, pipelined: bool = True, tensor_moments: TensorMoments | None = None,
 ) -> WireCodecExpr:
     arch, n_elems = resolve_target_node(node), max(1, int(nbytes_bf16) // 2)
-    bf16_wire = WireCodecExpr(ATOM_WIRE_BF16, float(link_gbs), float(latency_us), bool(pipelined))
-    if n_elems < 64 or (n_elems % 64) != 0 or max_kl <= 0.0: return bf16_wire
+    i6_wire = WireCodecExpr(ATOM_INT6, float(link_gbs), float(latency_us), bool(pipelined))
+    if n_elems < 64 or (n_elems % 64) != 0:
+        return i6_wire
     wire_link = DirectedLink(0, 1, 1, max(0.1, float(link_gbs)), max(0.0, float(latency_us)))
     fr = synthesize_codec_frontier(wire_link, tensor_moments=tensor_moments, depth_L=1, m=1, n=n_elems, k=64, node=arch)
-    online_ok = [pt for pt in fr if pt.kl <= max_kl and not codec_expr_structure(pt.expr).requires_aot]
-    best_expr, best_key = bf16_wire, (math.inf, math.inf, math.inf)
-    for wexpr in [bf16_wire] + [WireCodecExpr(pt.expr.payload if isinstance(pt.expr, WireCodecExpr) else pt.expr, float(link_gbs), float(latency_us), bool(pipelined)) for pt in online_ok]:
+    online_ok = [pt for pt in fr if not codec_expr_structure(pt.expr).requires_aot and not is_bare_dense_codec(pt.expr)]
+    scored_w: list[tuple[WireCodecExpr, float, float, float]] = []
+    for pt in online_ok:
+        wexpr = WireCodecExpr(pt.expr.payload if isinstance(pt.expr, WireCodecExpr) else pt.expr, float(link_gbs), float(latency_us), bool(pipelined))
         bpe, _, kl, t_us = evaluate_codec_expr(wexpr, tensor_moments=tensor_moments, m=1, n=n_elems, k=64, node_arch=arch, basis_hoisted=False, depth_L=1)
-        if kl <= max_kl + 1e-12 and (key := (t_us, kl, bpe)) < best_key: best_key, best_expr = key, wexpr
-    return best_expr
+        scored_w.append((wexpr, t_us, kl, bpe))
+    if not scored_w:
+        return WireCodecExpr(OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT6), float(link_gbs), float(latency_us), bool(pipelined))
+    feas_w = [x for x in scored_w if x[2] <= max_kl + 1e-12]
+    pool_w = feas_w or scored_w
+    t_min = min(x[1] for x in pool_w)
+    t_cap = t_min * 1.02 + 1e-9
+    return min((x for x in pool_w if x[1] <= t_cap), key=lambda x: (x[2], x[1], x[3]))[0]
 
 
 @dataclass(frozen=True)
@@ -1389,13 +1452,7 @@ def synthesize_codec_expr(
         m=m, n=nt, k=kt, bw_gbs=bw_gbs, basis_hoisted=basis_hoisted, max_lyapunov_shift=max_lyapunov_shift,
     )
     stable = [p for p in pts if p.lyapunov_shift <= max_lyapunov_shift] or list(pts)
-    if (feas := [p for p in stable if p.snr_db >= min_snr_db and p.kl <= max_kl and (max_bpe is None or p.bpe <= max_bpe)]):
-        best = min(feas, key=lambda p: (p.time_us, p.kl, p.bpe))
-    elif max_bpe is not None and (fit := [p for p in stable if p.bpe <= max_bpe]):
-        mk = min(p.kl for p in fit)
-        best = min([p for p in fit if p.kl <= max(mk * 1.25, mk + 5e-4)], key=lambda p: (p.time_us, p.kl, p.bpe))
-    else:
-        best = min(stable, key=lambda p: (p.kl, p.time_us))
+    best = select_roofline_pareto_optimal(stable, max_kl=max_kl, min_snr_db=min_snr_db, max_bpe=max_bpe)
     bt = max(best.time_us, 1e-6)
     return CodecSynthesisResult(best.expr, best.bpe, best.snr_db, best.kl, best.time_us, len(pts), round(2.0 * float(m) * float(nt) * float(kt) / (bt * 1e6), 2), round(2.0 * (float(nt) * float(kt) + float(m) * float(kt) + float(m) * float(nt)) / (bt * 1e3), 1))
 
@@ -1470,7 +1527,7 @@ __all__ = [
     "BlockSplitSum", "BlockStratum",
     "CODEC_DESC_MAGIC", "ChainHomomorphicCost", "CodecAtom", "CodecDescriptor", "CodecExpr", "CodecFrontierPoint",
     "CodecSynthesisResult", "CollectiveEffect", "DYADIC_LUT2_I8", "DataDomain", "DiagonalGauge",
-    "EffectSpec", "EquivalenceWitness", "HomomorphismClass", "IDENTITY_BASIS", "KVCacheCodec", "KVViewMode", "KVViewSpec",
+    "EffectSpec", "EquivalenceWitness", "FP16_EQUIV_KL", "HomomorphismClass", "IDENTITY_BASIS", "KVCacheCodec", "KVViewMode", "KVViewSpec",
     "KernelScope", "LogRangeCode", "LoweringCertificate", "LutKind", "MemScope", "MixedRadixPack", "NoFeasiblePlanError",
     "NumericalProvenance", "NumericsContract", "OperandTupleChoice", "OperatorMoments", "OrthoBasis", "OrthoKind",
     "OrthoWrap", "RAD_FWHT64_BASIS", "RadixSpec", "RecurrentCarryCodec", "ResidualCode",
@@ -1480,10 +1537,10 @@ __all__ = [
     "best_hw_operand_for_codec", "bulk_bpe_of", "can_absorb_ortho_into_weight",
     "codec_expr_structure", "codec_expr_to_wire_codec_name", "codec_roofline_factors", "descriptor_to_codec_expr",
     "effective_bpe", "effects_conflict", "evaluate_bilinear_pair", "evaluate_codec_expr", "evaluate_operator_moments",
-    "infer_wire_codec_expr", "is_homomorphic_for_monoid", "is_ortho_invariant_op",
+    "infer_wire_codec_expr", "is_bare_dense_codec", "is_homomorphic_for_monoid", "is_ortho_invariant_op",
     "lower_expr_to_descriptor", "lower_to_micro_ir", "price_chain_homomorphic_flow",
     "project_wire_codec_expr", "recover_walsh_row64", "resolve_k_axis_block_split_strata", "resolve_target_node",
-    "resolve_wire_codec_fields", "select_wire_codec_expr", "solve_blocksplit_waterfilling",
+    "resolve_wire_codec_fields", "select_roofline_pareto_optimal", "select_wire_codec_expr", "solve_blocksplit_waterfilling",
     "solve_compositional_codec_dp", "solve_operand_tuple_dp", "synthesize_radix_configs",
     "synthesize_codec_expr", "synthesize_codec_frontier", "term_homomorphic_classes", "to_bilinear_terms",
     "unwrap_codec_transforms", "verify_antithetic_pair_correlation", "walsh_row_mask64",

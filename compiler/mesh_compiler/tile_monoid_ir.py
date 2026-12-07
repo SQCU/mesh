@@ -278,6 +278,7 @@ class ParetoTilePlan:
     warp_grid: tuple[int, int] = (0, 0); vector_lanes: int = 0; use_vec_4sg: bool = False
     sync_contract: InterDieSyncContract = InterDieSyncContract()
     use_tg_cache: bool = False; vec_pub: bool = False; full_dv_resident: bool = True
+    skip_mask_block: int = 0; codebook_space_s: int = 0; codebook_group_dim: int = 1
 
     def workspace_demands(
         self, op_step: int, op_id: str, *, batch: int = 1, m: int = 0, n: int = 0,
@@ -349,7 +350,7 @@ class TileMonoidProgram:
 
 _ATOM_BYTES = {TensorAtom.BF16: 2, TensorAtom.FP8_E4M3: 1, TensorAtom.INT8_SYM: 1, TensorAtom.INT4_SYM: 1, TensorAtom.NVFP4_E2M1: 1, TensorAtom.FP32: 4}
 _ATOM_BPE = {TensorAtom.BF16: 2.0, TensorAtom.FP8_E4M3: 1.0, TensorAtom.INT8_SYM: 1.0, TensorAtom.INT4_SYM: 0.5, TensorAtom.NVFP4_E2M1: 0.5, TensorAtom.FP32: 4.0}
-_CODOMAIN_TO_ATOM = {"bf16": TensorAtom.BF16, "f32": TensorAtom.FP32, "fp32": TensorAtom.FP32, "fp8": TensorAtom.FP8_E4M3, "fp8_e4m3": TensorAtom.FP8_E4M3, "i8": TensorAtom.INT8_SYM, "int8": TensorAtom.INT8_SYM, "i4": TensorAtom.INT4_SYM, "int4": TensorAtom.INT4_SYM, "fp4": TensorAtom.NVFP4_E2M1, "nvfp4": TensorAtom.NVFP4_E2M1}
+_CODOMAIN_TO_ATOM = {"bf16": TensorAtom.BF16, "f32": TensorAtom.FP32, "fp32": TensorAtom.FP32, "fp8": TensorAtom.FP8_E4M3, "fp8_e4m3": TensorAtom.FP8_E4M3, "i8": TensorAtom.INT8_SYM, "int8": TensorAtom.INT8_SYM, "i6": TensorAtom.INT8_SYM, "int6": TensorAtom.INT8_SYM, "i4": TensorAtom.INT4_SYM, "int4": TensorAtom.INT4_SYM, "fp4": TensorAtom.NVFP4_E2M1, "nvfp4": TensorAtom.NVFP4_E2M1}
 _BINARY_POINTWISE_OPS = frozenset({"add", "sub", "mul", "swiglu", "geglu", "add_scale", "res_scale", "mul_slice"})
 _NONLIN_POINTWISE_OPS = frozenset({"silu", "gelu", "swiglu", "geglu", "sigmoid", "tanh", "softcap"})
 _SIMT_TILE_KINDS = frozenset({"rms_norm", "pointwise", "rope", "repr_convert", "recurrent_carry"})
@@ -735,6 +736,7 @@ class CodecPhysicalProfile:
     mixed_radix_spec: MixedRadixSpec | None = None; strata_specs: tuple[CodecStratumProfile, ...] = ()
     fast_unpack_kind: str | None = None; bulk_codec: Any = None
     bulk_macs_per_hw_op: float = 1.0; bulk_active_fraction: float = 1.0
+    codebook_space_s: int = 0; codebook_group_dim: int = 1
 
 def _node_has_hw_i4_fullk(node: NodeArch) -> bool:
     if not is_apple_gpu_node(node): return False
@@ -842,6 +844,15 @@ def project_codec_physical_profile(
             strata_list.append(CodecStratumProfile(0, int(k_dim), codec, "i8" if can_i8 else "bf16", is_dir_i8, is_dir_i4, mr_spec, fast_kind, is_hadamard=c_had, stratum_name="main"))
 
     bulk_m, bulk_af, _ = codec_roofline_factors(bulk_codec)
+    cb_s, cb_g = 0, 1
+    if isinstance(core, StreamLutCode) and int(core.group_dim) > 1:
+        cb_s, cb_g = int(core.lut_entries), int(core.group_dim)
+    else:
+        from .codec_algebra import ResidualCode, SubspaceSplitSum
+        if isinstance(core, SubspaceSplitSum) and int(core.rank_r) > 0:
+            cb_s, cb_g = int(core.rank_r), 1
+        elif isinstance(core, ResidualCode) and int(core.rank_r) > 0:
+            cb_s, cb_g = int(core.rank_r), 1
     bf16_tf = node.mma_tflops(HwOperand.BF16)
     has_nvfp4 = any(o.atom_kind.upper() == "NVFP4" for o in deq_ops)
     act_is_i8 = (act_atom is None) or (act_atom is TensorAtom.INT8_SYM) or (k_hi > 0 and any(s.atom is TensorAtom.INT8_SYM for s in act_strata))
@@ -855,6 +866,7 @@ def project_codec_physical_profile(
         max(0.0, bpw / 8.0), lut_b, dec_ops, cd, macs_op, act_frac, guard_k,
         is_dir_i8, is_dir_i4, k_hi if cd == "i8" else 0, mr_spec if cd in ("i8", "fp4") else None,
         tuple(strata_list), fast_kind if cd == "i8" else None, bulk_codec, bulk_m, bulk_af,
+        cb_s, cb_g,
     )
 
 _codec_physical_profile = project_codec_physical_profile
@@ -1215,6 +1227,19 @@ def _evaluate_candidate_plan(
             t_hi = (2.0 * prog.batch * m_eff * n_eff * k_bf) / (max(0.1, node.mma_tflops(HwOperand.BF16)) * pipe_eff * occ_eff * wave_eff * rf * 1e6)
             t_lo = (2.0 * prog.batch * m_eff * n_eff * k_q) / (max(0.1, node.mma_tflops(HwOperand.I8)) * pipe_eff * occ_eff * wave_eff * rf * 1e6)
             t_comp, bb_eff = t_hi + (max(t_lo, prog.batch * n_eff * k_q * 1.5 / (alu_tf * 1e6)) if qb == 4 else t_lo), (k_bf * 2.0 + k_q * bq) / max(1, prog.k)
+        elif exec_mode == "codebook_space" and codec_profile is not None and int(codec_profile.codebook_space_s) > 0:
+            cb_s, cb_g = int(codec_profile.codebook_space_s), max(1, int(codec_profile.codebook_group_dim))
+            n_subg = max(1, prog.k // cb_g)
+            cb_tf = node.mma_tflops(HwOperand.BF16) or alu_tf
+            t_cb_mma = (2.0 * prog.batch * m_eff * float(cb_s) * float(prog.k)) / (max(0.1, cb_tf) * pipe_eff * occ_eff * wave_eff * 1e6)
+            t_cb_gather = (prog.batch * m_eff * n_eff * float(n_subg) * 1.5) / (max(0.1, alu_tf) * occ_eff * wave_eff * 1e6)
+            t_comp = t_cb_mma + t_cb_gather
+            idx_bpe = 1.0 if cb_s <= 256 else 2.0
+            wb_c = float(cb_s * prog.k) * 2.0 + float(prog.n * n_subg) * idx_bpe
+            ab_c = float(prog.m * prog.k) * ab_eff
+            ew, ea = l2p(wb_c, ab_c)
+            ab_tot, l2_tot = prog.batch * (ab_c * ea + wb_c * ew), prog.batch * (ab_c * tn_c + wb_c * tm_c)
+            bb_eff = wb_c / max(1.0, float(prog.n * prog.k))
         elif codec_profile is not None:
             mr = codec_profile.mixed_radix_spec if (exec_cd == "i8" and exec_mode != "gemv") else None
             rp, cp_col = (mr.row_pack, mr.col_pack) if mr is not None else (1, 1)
@@ -1252,6 +1277,14 @@ def _evaluate_candidate_plan(
                 ts = (2.0 * prog.batch * m_eff * n_eff * ks) / (max(0.1, raw_tf) * pipe_eff * occ_eff * wave_eff * rfe(s.rhs_atom == TensorAtom.NVFP4_E2M1) * 1e6)
                 t_comp += max(ts, prog.batch * n_eff * ks * 1.5 / (alu_tf * 1e6)) if (s.rhs_atom == TensorAtom.INT4_SYM and exec_mode == "mma") else ts
             bb_eff = _domain_avg_bpe(prog.inputs[1].domain) if len(prog.inputs) > 1 else ab_eff
+        pm_md = dict(prog.metadata)
+        skip_blk = int(pm_md.get("skip_mask_block", 0))
+        act_blk_f = max(1e-3, min(1.0, float(pm_md.get("active_block_frac", 1.0))))
+        if skip_blk > 0 and (prog.k % skip_blk) == 0 and act_blk_f < 1.0 and not is_offload:
+            mask_b = float(prog.batch * tm_c) * max(8.0, float(math.ceil((prog.k // skip_blk) / 64)) * 8.0)
+            t_comp *= act_blk_f
+            ab_tot = ab_tot * act_blk_f + mask_b
+            l2_tot = l2_tot * act_blk_f
         ai, tot_b = (2.0 * min(prog.m, bm) * bn * bk) / max(1.0, min(prog.m, bm) * bk * ab_eff + bn * bk * bb_eff), ab_tot + prog.batch * prog.m * prog.n * 2.0
         if l2_tot > 0.0 and not is_offload: t_dep_us = max(t_dep_us, (l2_tot / (max(1.0, sum(float(d.l2_bw_gbs) for d in node.dies) * wave_eff * occ_eff) * 1e9)) * 1e6)
     if is_offload:
@@ -1265,8 +1298,12 @@ def _evaluate_candidate_plan(
     x_die_b = (float(prog.batch) * float(prog.m) * float(prog.k) * ab_eff) if (has_c and not is_offload and node.die_fabric.coherence_domains > 1) else 0.0
     sync_c = solve_inter_die_overlap(node, t_comp_us=max(t_comp, t_mem), cross_die_bytes=x_die_b, grid_tgs=total_tgs, sram_bytes=sram_b, reg_pressure=float(est_regs) / max(1.0, float(cu.max_regs_per_thread)), spans_domains=(not is_offload))
     bits, base, shift, deg = solve_zero_conflict_swizzle(swz_row, cu.sram_banks, cu.sram_bank_width_bytes)
-    tag = f"{lowering_isa.value}_{bm}x{bn}x{bk}_s{stages}_sg{num_subgroups}_sk{sp}{'_qreg' if q_in_regs else ''}{'_tgc' if use_tg_cache else ''}"
-    return ParetoTilePlan(tag, bm, bn, bk, stages, num_subgroups, sp, q_in_regs, bits, base, shift, sram_b, est_regs, active_tgs, total_tgs, round(ai, 2), round(l_us + max(t_comp, t_mem, t_dep_us) + t_l2_ov + t_comb + sync_c.t_inter_die_us, 3), _cu_supports_hw_oob_zero(cu), deg, exec_mode, lowering_isa, exec_cd, lut_b, warp_grid, vector_lanes, use_vec_4sg, sync_c, use_tg_cache, vec_pub, full_dv_resident)
+    pm_md_out = dict(prog.metadata)
+    skip_blk_out = int(pm_md_out.get("skip_mask_block", 0)) if (has_c and not is_attn and not is_offload and int(pm_md_out.get("skip_mask_block", 0)) > 0 and (prog.k % max(1, int(pm_md_out.get("skip_mask_block", 0)))) == 0) else 0
+    cb_s_out = int(codec_profile.codebook_space_s) if (exec_mode == "codebook_space" and codec_profile is not None) else 0
+    cb_g_out = int(codec_profile.codebook_group_dim) if (exec_mode == "codebook_space" and codec_profile is not None) else 1
+    tag = f"{lowering_isa.value}_{bm}x{bn}x{bk}_s{stages}_sg{num_subgroups}_sk{sp}{'_qreg' if q_in_regs else ''}{'_tgc' if use_tg_cache else ''}{f'_cb{cb_s_out}g{cb_g_out}' if cb_s_out > 0 else ''}{f'_sm{skip_blk_out}' if skip_blk_out > 0 else ''}"
+    return ParetoTilePlan(tag, bm, bn, bk, stages, num_subgroups, sp, q_in_regs, bits, base, shift, sram_b, est_regs, active_tgs, total_tgs, round(ai, 2), round(l_us + max(t_comp, t_mem, t_dep_us) + t_l2_ov + t_comb + sync_c.t_inter_die_us, 3), _cu_supports_hw_oob_zero(cu), deg, exec_mode, lowering_isa, exec_cd, lut_b, warp_grid, vector_lanes, use_vec_4sg, sync_c, use_tg_cache, vec_pub, full_dv_resident, skip_blk_out, cb_s_out, cb_g_out)
 
 def pass_select_pareto_tile_plans(prog: TileMonoidProgram, node: NodeArch, *, max_frontier: int = 6, measure_fn: Callable[[ParetoTilePlan], float] | None = None, engine_id: str | None = None) -> TileMonoidProgram:
     """Reflectively generate & prune tile plans for a given execution engine strictly from ``ComputeUnitArch``."""
@@ -1329,6 +1366,9 @@ def pass_select_pareto_tile_plans(prog: TileMonoidProgram, node: NodeArch, *, ma
                 for bm, bn, bk, nsg in mixed_sh: add(bm, bn, bk, 2, nsg, False, 1, "mma", LoweringISA.APPLE_AIR_NAX_MIXED_STRATUM)
                 if msd is not None and msd[1] >= 256 and (msd[1] % 64) == 0: add(32, 32, 64, 2, 4, False, 4, "mma", LoweringISA.APPLE_AIR_NAX_MIXED_STRATUM)
             if prog.weight_codec is not None and not _program_has_non_trivial_epilogue(prog, allow_scalar_only=True, allowed_expr_kinds=("identity", "linear_epilogue")):
+                if cp is not None and int(cp.codebook_space_s) > 0 and int(cp.codebook_space_s) < prog.n:
+                    for bm, bn, bk, nsg in (((16, 64, 64, 4), (32, 64, 64, 4)) if prog.m <= 32 else ((32, 64, 64, 4), (64, 64, 64, 4))):
+                        add(bm, bn, bk, 2, nsg, False, 1, "codebook_space", LoweringISA.APPLE_AIR_NAX_CODEC)
                 if cp is not None and cp.exec_codomain == "i8":
                     k_hi_g, mr_p = int(cp.k_hi), cp.mixed_radix_spec
                     is_direct_i8 = cp.is_direct_hw_i8 or cp.is_direct_hw_i4

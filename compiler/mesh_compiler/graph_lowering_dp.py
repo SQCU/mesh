@@ -30,13 +30,13 @@ from .basis_gauge_types import (
 )
 from .bisim_rewrites import canonicalize_graph_via_egraph, fuse_epilogue_and_transfer_ops
 from .codec_algebra import (
-    ATOM_FP4_E2M1, ATOM_FP8_E4M3, ATOM_FP32, ATOM_INT4, ATOM_INT8, ATOM_WIRE_BF16, ATOM_ZERO,
+    ATOM_FP4_E2M1, ATOM_FP8_E4M3, ATOM_FP32, ATOM_INT4, ATOM_INT6, ATOM_INT8, ATOM_WIRE_BF16, ATOM_ZERO,
     IDENTITY_BASIS, AtomKind, BilinearTermExpr, BlockSplitSum, CodecAtom, CodecExpr, DataDomain,
     DiagonalGauge, KVCacheCodec, MixedRadixPack, OrthoBasis, OrthoKind, OrthoWrap,
-    RAD_FWHT64_BASIS, RadixSpec, RecurrentCarryCodec, ResidualCode, SparseOutlierSplit,
+    RAD_FWHT64_BASIS, RadixSpec, RecurrentCarryCodec, ResidualCode, ScaleFmt, SparseOutlierSplit,
     StreamLutCode, SubspaceSplitSum, WireCodecExpr, antithetic_fwht64_basis, codec_expr_structure,
     codec_expr_to_wire_codec_name, effective_bpe, evaluate_codec_expr, evaluate_operator_moments,
-    infer_wire_codec_expr, lower_expr_to_descriptor, price_chain_homomorphic_flow,
+    infer_wire_codec_expr, is_bare_dense_codec, lower_expr_to_descriptor, price_chain_homomorphic_flow,
     solve_compositional_codec_dp, to_bilinear_terms,
     unwrap_codec_transforms,
 )
@@ -152,6 +152,8 @@ class EdgeReprState:
     sideband: tuple[str, ...] = ()
     radix_pack: tuple[int, int] = (1, 1)
     outlier_split_k: int = 0
+    skip_mask_block: int = 0
+    active_block_frac: float = 1.0
 
     def __post_init__(self) -> None:
         raw_c: Any = self.codec
@@ -173,17 +175,26 @@ class EdgeReprState:
         if osk < 0:
             raise ValueError(f"EdgeReprState.outlier_split_k must be >= 0, got {osk!r}")
         object.__setattr__(self, "outlier_split_k", osk)
+        smb = int(self.skip_mask_block)
+        if smb < 0 or (smb > 0 and (smb & (smb - 1)) != 0):
+            raise ValueError(f"EdgeReprState.skip_mask_block must be 0 or a power of two, got {smb!r}")
+        object.__setattr__(self, "skip_mask_block", smb)
+        abf = float(self.active_block_frac)
+        if not (0.0 < abf <= 1.0):
+            raise ValueError(f"EdgeReprState.active_block_frac must be in (0, 1], got {abf!r}")
+        object.__setattr__(self, "active_block_frac", abf)
 
     @classmethod
     def from_codec(
         cls, codec: CodecExpr, *, basis: BasisType | None = None, gauge: GaugeType | None = None,
         is_measure_zero: bool = False, index_dtype: str = "", sideband: tuple[str, ...] = (),
         radix_pack: tuple[int, int] = (1, 1), outlier_split_k: int = 0,
+        skip_mask_block: int = 0, active_block_frac: float = 1.0,
     ) -> EdgeReprState:
-        if index_dtype: return cls(IDENTITY_BASIS_TYPE, UNIT_GAUGE_TYPE, ATOM_FP32, index_dtype, sideband, radix_pack, outlier_split_k)
-        if _is_zero_codec_expr(codec, is_zero_flag=is_measure_zero): return cls(IDENTITY_BASIS_TYPE, UNIT_GAUGE_TYPE, ATOM_ZERO, "", sideband, radix_pack, outlier_split_k)
+        if index_dtype: return cls(IDENTITY_BASIS_TYPE, UNIT_GAUGE_TYPE, ATOM_FP32, index_dtype, sideband, radix_pack, outlier_split_k, skip_mask_block, active_block_frac)
+        if _is_zero_codec_expr(codec, is_zero_flag=is_measure_zero): return cls(IDENTITY_BASIS_TYPE, UNIT_GAUGE_TYPE, ATOM_ZERO, "", sideband, radix_pack, outlier_split_k, skip_mask_block, active_block_frac)
         _, _, in_had, _, _, _, unfolded_diag = _decompose_codec_for_lowering(codec, is_zero=False)
-        return cls(basis if basis is not None else (FWHT64_BASIS_TYPE if in_had else IDENTITY_BASIS_TYPE), gauge if gauge is not None else (DiagGauge("coded", positive=True) if unfolded_diag else UNIT_GAUGE_TYPE), codec, "", sideband, radix_pack, outlier_split_k)
+        return cls(basis if basis is not None else (FWHT64_BASIS_TYPE if in_had else IDENTITY_BASIS_TYPE), gauge if gauge is not None else (DiagGauge("coded", positive=True) if unfolded_diag else UNIT_GAUGE_TYPE), codec, "", sideband, radix_pack, outlier_split_k, skip_mask_block, active_block_frac)
 
     def with_sideband(self, *tags: str) -> EdgeReprState:
         return dc_replace(self, sideband=tuple(dict.fromkeys((*self.sideband, *tags))))
@@ -218,6 +229,7 @@ class EdgeReprState:
     is_index = property(lambda self: bool(self.index_dtype))
     is_radix_packed = property(lambda self: self.radix_pack != (1, 1))
     has_outlier_split = property(lambda self: self.outlier_split_k > 0)
+    has_skip_mask = property(lambda self: self.skip_mask_block > 0)
     codec_label = property(lambda self: self.index_dtype if self.index_dtype else self.codec.label())
     bytes_per_elem = property(lambda self: 8.0 if self.index_dtype == "i64" else (4.0 if self.index_dtype in ("i32", "u32") else ((1.0 / float(self.radix_pack[0])) if self.radix_pack[0] > 1 else float(effective_bpe(self.codec)) / 8.0)))
     exec_codomain = property(lambda self: self._leaf_info()[0])
@@ -235,7 +247,8 @@ class EdgeReprState:
         sb = f", sideband={'+'.join(self.sideband)}" if self.sideband else ""
         rp = f", radix_pack={self.radix_pack[0]}x{self.radix_pack[1]}" if self.radix_pack != (1, 1) else ""
         os_k = f", outlier_split_k={self.outlier_split_k}" if self.outlier_split_k > 0 else ""
-        return f"({self.basis.pretty()}, {self.gauge.pretty()}, {self.exec_codomain}, {self.codec_label}{sb}{rp}{os_k})"
+        sm_s = f", skip_mask={self.skip_mask_block}@{self.active_block_frac:.2f}" if self.skip_mask_block > 0 else ""
+        return f"({self.basis.pretty()}, {self.gauge.pretty()}, {self.exec_codomain}, {self.codec_label}{sb}{rp}{os_k}{sm_s})"
 
 
 STD_F32_STATE = EdgeReprState.from_codec(ATOM_FP32)
@@ -249,7 +262,15 @@ STD_FP8_STATE = EdgeReprState.from_codec(ATOM_FP8_E4M3)
 HAD64_FP8_STATE = EdgeReprState.from_codec(OrthoWrap(RAD_FWHT64_BASIS, ATOM_FP8_E4M3))
 HAD64_I4_STATE = EdgeReprState.from_codec(OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT4))
 STD_FP4_STATE = EdgeReprState.from_codec(ATOM_FP4_E2M1)
+STD_I6_STATE = EdgeReprState.from_codec(ATOM_INT6)
+HAD64_I6_STATE = EdgeReprState.from_codec(OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT6))
+SEL2_I4_STATE = EdgeReprState.from_codec(SparseOutlierSplit(2, 64, ATOM_WIRE_BF16, ATOM_INT4))
 HAD64_SEL2_I4_STATE = EdgeReprState.from_codec(OrthoWrap(RAD_FWHT64_BASIS, SparseOutlierSplit(2, 64, ATOM_WIRE_BF16, ATOM_INT4)))
+SEL2_FP8_STATE = EdgeReprState.from_codec(SparseOutlierSplit(2, 64, ATOM_WIRE_BF16, ATOM_FP8_E4M3))
+SEL2_FP4_STATE = EdgeReprState.from_codec(SparseOutlierSplit(2, 64, ATOM_FP8_E4M3, ATOM_FP4_E2M1))
+MR1X2_I8_STATE = EdgeReprState.from_codec(MixedRadixPack(ATOM_INT8, 1, 2, 1, 64, 64, 1.0, q_a_max=15, q_w_max=1), sideband=("qa15",))
+HAD64_MR1X2_I8_STATE = EdgeReprState.from_codec(OrthoWrap(RAD_FWHT64_BASIS, MixedRadixPack(ATOM_INT8, 1, 2, 1, 64, 64, 1.0, q_a_max=15, q_w_max=1)), sideband=("qa15",))
+HAD64_SLUT4_STATE = EdgeReprState.from_codec(OrthoWrap(RAD_FWHT64_BASIS, StreamLutCode(4, 1, 1, "int8", True, scale_fmt=ScaleFmt.BLK64_FP16)))
 STD_ZERO_STATE = EdgeReprState.from_codec(ATOM_ZERO)
 
 
@@ -258,11 +279,14 @@ def edge_repr_state_from_codec(codec: CodecExpr, *, is_measure_zero: bool = Fals
 
 
 def default_candidate_states_for_node(node: NodeArch) -> tuple[EdgeReprState, ...]:
-    exprs: list[CodecExpr] = [ATOM_WIRE_BF16, OrthoWrap(RAD_FWHT64_BASIS, ATOM_WIRE_BF16)]
-    for hw_op, atom in ((HwOperand.I8, ATOM_INT8), (HwOperand.FP8, ATOM_FP8_E4M3), (HwOperand.FP4, ATOM_FP4_E2M1)):
-        if node.supports_mma(hw_op):
-            exprs.extend((atom, OrthoWrap(RAD_FWHT64_BASIS, atom)))
-    return tuple(EdgeReprState.from_codec(e) for e in exprs)
+    states: list[EdgeReprState] = [STD_I6_STATE, HAD64_I6_STATE, SEL2_I4_STATE, HAD64_SEL2_I4_STATE]
+    if node.supports_mma(HwOperand.I8):
+        states.extend((MR1X2_I8_STATE, HAD64_MR1X2_I8_STATE, HAD64_SLUT4_STATE))
+    if node.supports_mma(HwOperand.FP8):
+        states.append(SEL2_FP8_STATE)
+    if node.supports_mma(HwOperand.FP4):
+        states.append(SEL2_FP4_STATE)
+    return tuple(states)
 
 
 @dataclass(frozen=True)
@@ -1101,7 +1125,6 @@ def _node_legal_input_states(spec: _NodeSpec, cand_tuple: tuple[EdgeReprState, .
     pool = list(cand_tuple)
     if pinned_in is not None and pinned_in != STD_ZERO_STATE and pinned_in not in pool: pool.append(pinned_in)
     if (spec.in_is_f32 or spec.w_is_f32) and STD_F32_STATE not in pool: pool.append(STD_F32_STATE)
-    if (spec.w_is_i8 or spec.w_is_i4 or spec.w_is_fp4 or spec.w_is_wcodec) and not spec.w_is_had and STD_I8_STATE not in pool and any(s.is_i8 for s in pool): pool.append(STD_I8_STATE)
     legal, last_err = [], None
     for st in pool:
         try:
@@ -1116,8 +1139,8 @@ def _node_legal_input_states(spec: _NodeSpec, cand_tuple: tuple[EdgeReprState, .
         plain_legal = [s for s in legal if not s.is_radix_packed and not s.has_outlier_split and _sideband_qa_max(s.sideband) == 127]
         if plain_legal: legal = plain_legal
     if kind in _INDEX_MAP_OPS:
-        pref = STD_F32_STATE if spec.in_is_f32 else STD_BF16_STATE
-        return [pref] if pref in legal else ([s for s in legal if s.is_identity_basis and (s.is_bf16 or s.is_f32)] or [STD_BF16_STATE])
+        non_dense_id = [s for s in legal if s.is_identity_basis and not is_bare_dense_codec(s.codec)]
+        return non_dense_id or [s for s in legal if s.is_identity_basis] or [STD_I6_STATE]
     if kind in _LINEAR_C0_OPS:
         basis_pool = [
             s for s in legal
@@ -1131,13 +1154,12 @@ def _node_legal_input_states(spec: _NodeSpec, cand_tuple: tuple[EdgeReprState, .
         elif spec.w_q_a_max < 127:
             filt = [s for s in basis_pool if _sideband_qa_max(s.sideband) == spec.w_q_a_max and s.is_i8 and (s.outlier_split_k == spec.w_outlier_split_k if spec.w_outlier_split_k > 0 else True)]
         elif spec.w_outlier_split_k > 0:
-            filt = [s for s in basis_pool if (s.outlier_split_k == spec.w_outlier_split_k and s.is_i8) or (s.outlier_split_k == 0 and s.is_bf16)]
-        elif spec.w_is_fp8: filt = [s for s in basis_pool if s.is_fp8 or s.is_bf16]
-        elif spec.w_is_i8: filt = [s for s in basis_pool if s.is_i8 or s.is_bf16]
-        elif spec.w_is_fp4 or spec.w_is_i4 or spec.w_is_wcodec: filt = [s for s in basis_pool if s.is_subbyte_4b or s.is_i8 or s.is_bf16]
-        elif spec.w_is_had: filt = [s for s in basis_pool if s.is_bf16] or basis_pool
-        elif (spec.w_is_f32 or spec.in_is_f32) and (f32 := [s for s in basis_pool if s.is_f32]): return f32
-        else: filt = [s for s in basis_pool if s.is_bf16]
+            filt = [s for s in basis_pool if (s.outlier_split_k == spec.w_outlier_split_k and s.is_i8) or (s.outlier_split_k == 0 and not is_bare_dense_codec(s.codec))]
+        elif spec.w_is_fp8: filt = [s for s in basis_pool if s.is_fp8 or not is_bare_dense_codec(s.codec)]
+        elif spec.w_is_i8: filt = [s for s in basis_pool if s.is_i8 or not is_bare_dense_codec(s.codec)]
+        elif spec.w_is_fp4 or spec.w_is_i4 or spec.w_is_wcodec: filt = [s for s in basis_pool if s.is_subbyte_4b or s.is_i8 or not is_bare_dense_codec(s.codec)]
+        elif spec.w_is_had: filt = [s for s in basis_pool if not is_bare_dense_codec(s.codec)] or basis_pool
+        else: filt = [s for s in basis_pool if not is_bare_dense_codec(s.codec)] or basis_pool
         if spec.w_is_had:
             if not filt: raise BasisGaugeTypeError(f"{spec.node_id} ({kind}) Hadamard weight requires FWHT64 input", op=kind, expected="(FWHT64, Unit)", actual=", ".join(s.pretty() for s in legal))
             return filt
@@ -1145,43 +1167,42 @@ def _node_legal_input_states(spec: _NodeSpec, cand_tuple: tuple[EdgeReprState, .
             if not filt:
                 raise BasisGaugeTypeError(f"{spec.node_id} ({kind}) mixed-radix/quant weight requires matching radix_pack={spec.w_radix_pack}, q_a_max={spec.w_q_a_max} input", op=kind, expected=f"(i8, radix_pack={spec.w_radix_pack}, q_a_max={spec.w_q_a_max})", actual=", ".join(s.pretty() for s in legal))
             return filt
-        if spec.w_is_fp8 or spec.w_is_i8 or spec.w_is_fp4 or spec.w_is_i4 or spec.w_is_wcodec:
-            return filt or basis_pool or legal
         if filt: return filt
-        raise BasisGaugeTypeError(f"{spec.node_id} ({kind}) BF16 weight requires Identity BF16 input", op=kind, expected="(Identity, Unit, bf16)", actual=", ".join(s.pretty() for s in legal))
-    if kind in _C2_SCAN_OPS: return ([s for s in legal if s.is_identity_basis and s.is_f32] if spec.in_is_f32 else [s for s in legal if s.is_bf16]) or legal
-    if kind in ("recurrent_carry", "transfer"): return [s for s in legal if s.is_identity_basis and (s.is_f32 if spec.in_is_f32 else s.is_bf16)] or legal
-    if kind in ("rms_norm", "welford", "layer_norm", "rope") or kind in _NONLINEAR_COORD_OPS or kind in _POINTWISE_LIFT_OPS: return [s for s in legal if (s.is_f32 if spec.in_is_f32 else s.is_bf16)] or legal
+        return basis_pool or legal
+    non_dense_legal = [s for s in legal if not is_bare_dense_codec(s.codec)]
+    if kind in _C2_SCAN_OPS or kind in ("recurrent_carry", "transfer"):
+        return [s for s in non_dense_legal if s.is_identity_basis] or non_dense_legal or legal
+    if kind in ("rms_norm", "welford", "layer_norm", "rope") or kind in _NONLINEAR_COORD_OPS or kind in _POINTWISE_LIFT_OPS:
+        return non_dense_legal or legal
     return legal
 
 
 def _feasible_output_states(spec: _NodeSpec, in_state: EdgeReprState, candidates: tuple[EdgeReprState, ...], *, enforce_weight_basis: bool = True, pinned_out: EdgeReprState | None = None) -> tuple[EdgeReprState, ...]:
     if pinned_out is not None and pinned_out != STD_ZERO_STATE: return (pinned_out,)
+    default_id_out = in_state if (in_state.is_identity_basis and not is_bare_dense_codec(in_state.codec)) else next((s for s in candidates if s.is_identity_basis and not is_bare_dense_codec(s.codec)), STD_I6_STATE)
     if spec.op_kind == "transfer":
         outs = [in_state]
         ck, mk_str, max_wire_kl, raw_wc, raw_wce = _transfer_node_meta(spec)
         elem_b = 4 if in_state.is_f32 else 2
         _, _, pinned_wc = _resolve_wire_codec_pin(raw_wc, raw_wce, in_state, elem_b)
-        can_had_exit = _can_compress_transfer(ck, mk_str, spec.out_elems, in_state.is_bf16 and spec.wire_hadamard_legal) and ((pinned_wc is not None and _is_hadamard_wire_codec(pinned_wc)) or (pinned_wc is None and max_wire_kl > 0.0))
+        can_had_exit = _can_compress_transfer(ck, mk_str, spec.out_elems, spec.wire_hadamard_legal) and ((pinned_wc is not None and _is_hadamard_wire_codec(pinned_wc)) or (pinned_wc is None and max_wire_kl > 0.0))
         if can_had_exit:
-            if any(s.is_fwht64 and s.is_i8 and not s.is_radix_packed and not s.has_outlier_split and (int(spec.n) == 64 or "blk64_scale" in s.sideband) for s in candidates):
-                outs.append(HAD64_I8_STATE if int(spec.n) == 64 else HAD64_I8_STATE.with_sideband("blk64_scale"))
-            if any(s.is_fwht64 and s.is_bf16 and not s.is_radix_packed and not s.has_outlier_split for s in candidates):
-                outs.append(HAD64_BF16_STATE)
+            for hs in candidates:
+                if hs.is_fwht64 and not is_bare_dense_codec(hs.codec) and not hs.is_radix_packed and not hs.has_outlier_split:
+                    outs.append(hs)
         return tuple(dict.fromkeys(outs))
-    if spec.op_kind in _INDEX_MAP_OPS or spec.op_kind == "recurrent_carry": return (STD_F32_STATE,) if spec.out_is_f32 else (STD_BF16_STATE,)
-    if spec.op_kind in _C2_SCAN_OPS: return (STD_F32_STATE,) if spec.out_is_f32 else ((in_state,) if (in_state.is_fwht64 and in_state.is_bf16) else (STD_BF16_STATE,))
+    if spec.op_kind in _INDEX_MAP_OPS or spec.op_kind == "recurrent_carry": return (default_id_out,)
+    if spec.op_kind in _C2_SCAN_OPS: return (in_state,) if (in_state.is_fwht64 and not is_bare_dense_codec(in_state.codec)) else (default_id_out,)
     if enforce_weight_basis and spec.op_kind in _LINEAR_C0_OPS:
-        if spec.out_is_f32: return (STD_F32_STATE,)
-        return tuple(dict.fromkeys([STD_BF16_STATE, *(s for s in candidates if s.is_fwht64 and isinstance(s.gauge, UnitGauge) and not s.is_radix_packed and not s.has_outlier_split and (s.is_bf16 or s == in_state))])) if spec.w_is_had else (STD_BF16_STATE,)
+        had_outs = [s for s in candidates if s.is_fwht64 and isinstance(s.gauge, UnitGauge) and not s.is_radix_packed and not s.has_outlier_split and not is_bare_dense_codec(s.codec)]
+        return tuple(dict.fromkeys([default_id_out, *had_outs])) if spec.w_is_had else (default_id_out,)
     if spec.producer_supports_fused_epilogue:
         can_stream_ext = spec.op_kind == "rms_norm" or spec.op_kind in _POINTWISE_LIFT_OPS
         allow_diag = bool(spec.shared_gauge_group)
-        out = [s for s in candidates if not s.is_rope and (isinstance(s.gauge, UnitGauge) or allow_diag) and (can_stream_ext or (not s.is_radix_packed and not s.has_outlier_split and _sideband_qa_max(s.sideband) == 127))]
-        if spec.out_is_f32 and STD_F32_STATE not in out: out.append(STD_F32_STATE)
-        if in_state not in out and not in_state.is_rope and (can_stream_ext or (not in_state.is_radix_packed and not in_state.has_outlier_split and _sideband_qa_max(in_state.sideband) == 127)): out.append(in_state)
-        return tuple(out) if out else (STD_BF16_STATE,)
-    return (STD_F32_STATE,) if spec.out_is_f32 else tuple(dict.fromkeys([in_state, *([STD_BF16_STATE] if in_state.is_identity_basis else [])]))
+        out = [s for s in candidates if not s.is_rope and not is_bare_dense_codec(s.codec) and (isinstance(s.gauge, UnitGauge) or allow_diag) and (can_stream_ext or (not s.is_radix_packed and not s.has_outlier_split and _sideband_qa_max(s.sideband) == 127))]
+        if in_state not in out and not in_state.is_rope and not is_bare_dense_codec(in_state.codec) and (can_stream_ext or (not in_state.is_radix_packed and not in_state.has_outlier_split and _sideband_qa_max(in_state.sideband) == 127)): out.append(in_state)
+        return tuple(out) if out else (default_id_out,)
+    return tuple(dict.fromkeys([in_state, *([default_id_out] if in_state.is_identity_basis else [])])) if not is_bare_dense_codec(in_state.codec) else (default_id_out,)
 
 
 def _extract_dataflow_dag(ir_graph: MeshIRGraph, specs: Sequence[_NodeSpec]) -> tuple[list[int], list[_DataEdge]]:
@@ -1211,14 +1232,15 @@ def _extract_dataflow_dag(ir_graph: MeshIRGraph, specs: Sequence[_NodeSpec]) -> 
 
 def _infer_external_value_state(val: IRValue) -> EdgeReprState:
     if _val_is_zero(val): return STD_ZERO_STATE
-    if isinstance(ce := getattr(val, "codec_expr", None), CodecExpr): return EdgeReprState.from_codec(ce)
+    if isinstance(ce := getattr(val, "codec_expr", None), CodecExpr) and not is_bare_dense_codec(ce):
+        return EdgeReprState.from_codec(ce)
     in_had = bool(val.in_hadamard_basis or val.basis.is_hadamard)
     if int(val.mg_dtype) in (3, 4): return STD_I32_STATE
-    if int(val.mg_dtype) == 2: return EdgeReprState.from_codec(OrthoWrap(RAD_FWHT64_BASIS, ATOM_FP32) if in_had else ATOM_FP32)
     if (cd := getattr(val, "codec_descriptor", None)) is not None:
         desc_expr = cd.to_codec_expr()
-        return EdgeReprState.from_codec(OrthoWrap(RAD_FWHT64_BASIS, desc_expr) if (in_had and not _weight_codec_is_hadamard(desc_expr)) else desc_expr)
-    return HAD64_BF16_STATE if in_had else STD_BF16_STATE
+        if not is_bare_dense_codec(desc_expr):
+            return EdgeReprState.from_codec(OrthoWrap(RAD_FWHT64_BASIS, desc_expr) if (in_had and not _weight_codec_is_hadamard(desc_expr)) else desc_expr)
+    return HAD64_I6_STATE if in_had else STD_I6_STATE
 
 
 _MAX_FRONTIER_STATES, _BEAM_WIDTH = 4096, 512
@@ -1553,7 +1575,7 @@ def _cached_wire_frontier_names(
 ) -> tuple[str, ...]:
     max_wire_kl = float(kl_q) * 1e-6
     wire_link = DirectedLink(0, 1, 1, max(0.1, float(bw_q) * 0.1), max(0.0, float(lat_q) * 0.1))
-    cands: list[str] = [] if is_fwht64_exit else ["bf16"]
+    cands: list[str] = []
     fr = solve_compositional_codec_dp(
         wire_link, depth_L=1, m=1, n=max(64, int(n_elems)), k=64, op_chain=op_chain or None,
     )
@@ -1599,7 +1621,7 @@ def _wire_codec_candidates_for_link(
     if dp_wc and (dp_wc in ("bf16", "fp32") or is_compressed_wire_codec(dp_wc)) and (not is_fwht64_exit or _is_hadamard_wire_codec(dp_wc)) and dp_wc not in cands:
         cands.append(dp_wc)
     if not cands:
-        return () if is_fwht64_exit else (("fp32",) if elem_b == 4 else ("bf16",))
+        return () if is_fwht64_exit else ("had6_pk",)
     return tuple(cands)
 
 
@@ -1988,7 +2010,7 @@ def compile_to_solved_tile_graph(
             if orig_act_in is None: orig_act_in = inp
             if inp not in estate:
                 ish, iel = _infer_edge_shape_and_elems(inp, mg.values, sp)
-                _reg_edge(inp, ish, iel, _infer_external_value_state(val) if val is not None else STD_BF16_STATE, None, 0.0)
+                _reg_edge(inp, ish, iel, _infer_external_value_state(val) if val is not None else STD_I6_STATE, None, 0.0)
             cur_st, tgt_st = estate[inp], ch.input_state
             if cur_st == tgt_st or _skip_edge_state_check(sp.op_kind, ii, len(nd.inputs), cur_st):
                 rewired_in.append(inp); continue
