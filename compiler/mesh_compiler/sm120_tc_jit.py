@@ -22,6 +22,7 @@ from .codec_algebra import (
 from .codec_micro_ir import CodecMicroProgram, emit_codec_cuda, lower_codec_expr
 from .contract_ir import MixedTensorDomain, StratumSpec, TensorAtom
 from .sm120_jit_codegen import (
+    _NVFP4_ENCODE_HELPER,
     _SCALAR_EPILOGUE_KINDS,
     EpilogueOp,
     Sm120CompiledKernel,
@@ -62,18 +63,15 @@ from .tile_monoid_ir import (
 _SUPPORTED_TC_EPILOGUES = _SCALAR_EPILOGUE_KINDS
 _RAW_CTY_MAP = {"u8": "uint8_t", "i8": "int8_t", "u16": "uint16_t", "u32": "uint32_t", "bf16": "uint16_t", "f16": "uint16_t", "f32": "float"}
 
-_NVFP4_MMA_HELPER = """\
+_NVFP4_MMA_HELPER = _NVFP4_ENCODE_HELPER + """\
 __device__ __forceinline__ void mma_nvfp4_e2m1_m16n8k64(
     float& d0, float& d1, float& d2, float& d3,
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
-    uint32_t b0, uint32_t b1,
-    uint32_t sfa, uint32_t sfb) {
+    uint32_t b0, uint32_t b1, uint32_t sfa, uint32_t sfb) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
-    asm(
-        "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3 "
+    asm("mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3 "
         "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},{%10},{0,0},{%11},{0,0};\\n"
-        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
-        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sfa), "r"(sfb));
+        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sfa), "r"(sfb));
 #else
     (void)a0; (void)a1; (void)a2; (void)a3; (void)b0; (void)b1; (void)sfa; (void)sfb;
 #endif
@@ -82,46 +80,15 @@ __device__ __forceinline__ uint32_t load_sf4_u32(
     const uint8_t* base, int32_t row, int32_t max_r, int32_t sf_cols, int32_t sf_c0, int32_t sf_end) {
     if (row >= max_r || sf_c0 >= sf_end) return 0U;
     const uint8_t* p = base + (int64_t)row * sf_cols + sf_c0;
-    if (sf_c0 + 4 <= sf_end && ((reinterpret_cast<uintptr_t>(p) & 3ULL) == 0ULL)) {
-        return *reinterpret_cast<const uint32_t*>(p);
-    }
+    if (sf_c0 + 4 <= sf_end && ((reinterpret_cast<uintptr_t>(p) & 3ULL) == 0ULL)) return *reinterpret_cast<const uint32_t*>(p);
     uint32_t v = 0U;\n#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        if (sf_c0 + i < sf_end) v |= (static_cast<uint32_t>(p[i]) << (i * 8));
-    }
+    for (int i = 0; i < 4; ++i) if (sf_c0 + i < sf_end) v |= (static_cast<uint32_t>(p[i]) << (i * 8));
     return v;
-}
-__device__ __forceinline__ uint8_t f32_to_ue4m3_rn(float x) {
-    if (x <= 0.0f) return 0U;
-    uint16_t pk;
-    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\\n" : "=h"(pk) : "f"(x), "f"(0.0f));
-    return static_cast<uint8_t>(pk & 0x7FU);
-}
-__device__ __forceinline__ float ue4m3_to_f32_u(uint8_t u) {
-    uint32_t e = (static_cast<uint32_t>(u) >> 3) & 0xFU, m = static_cast<uint32_t>(u) & 7U;
-    if (e == 0U) return static_cast<float>(m) * 0.001953125f;
-    return __uint_as_float(((e + 120U) << 23) | (m << 20));
 }
 __device__ __forceinline__ uint32_t pack_e2m1x8_f32(
     float v0, float v1, float v2, float v3, float v4, float v5, float v6, float v7) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
-    uint32_t b0, b1, b2, b3;
-    asm("{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, %2, %1; cvt.u32.u8 %0, t; }\\n" : "=r"(b0) : "f"(v0), "f"(v1));
-    asm("{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, %2, %1; cvt.u32.u8 %0, t; }\\n" : "=r"(b1) : "f"(v2), "f"(v3));
-    asm("{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, %2, %1; cvt.u32.u8 %0, t; }\\n" : "=r"(b2) : "f"(v4), "f"(v5));
-    asm("{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, %2, %1; cvt.u32.u8 %0, t; }\\n" : "=r"(b3) : "f"(v6), "f"(v7));
-    return b0 | (b1 << 8U) | (b2 << 16U) | (b3 << 24U);
-#else
-    float arr[8] = {v0, v1, v2, v3, v4, v5, v6, v7};
-    uint32_t w = 0U;
-    for (int j = 0; j < 8; ++j) {
-        uint32_t s = (arr[j] < 0.0f) ? 8U : 0U;
-        float a = fabsf(arr[j]);
-        uint32_t c = (a >= 0.25f) + (a >= 0.75f) + (a >= 1.25f) + (a >= 1.75f) + (a >= 2.5f) + (a >= 3.5f) + (a >= 5.0f);
-        w |= ((s | c) << (j * 4));
-    }
-    return w;
-#endif
+    return static_cast<uint32_t>(pack_e2m1x2_rn(v0, v1)) | (static_cast<uint32_t>(pack_e2m1x2_rn(v2, v3)) << 8U)
+         | (static_cast<uint32_t>(pack_e2m1x2_rn(v4, v5)) << 16U) | (static_cast<uint32_t>(pack_e2m1x2_rn(v6, v7)) << 24U);
 }
 """
 
@@ -131,39 +98,10 @@ def _collect_epilogues(prog: TileMonoidProgram | None, epilogue_ops: Sequence[An
 
 
 def _emit_epilogue_fn(ep_ops: tuple[EpilogueOp, ...], *, res_is_bf16: bool) -> tuple[list[str], list[tuple[str, str, str]], list[str], str]:
-    if not ep_ops:
-        return [], [], [], ""
+    if not ep_ops: return [], [], [], ""
     stmts, extra_p, feats = _emit_scalar_epilogue_stmts("v", ep_ops, col_expr="col", out_idx_expr="out_idx", res_is_bf16=res_is_bf16, indent="    ")
-    p_decls = "".join(f", {d}" for d, _, _ in extra_p)
-    call_suf = "".join(f", {n}" for _, n, _ in extra_p)
-    fn = [f"__device__ __forceinline__ float tc_apply_ep(float v, int32_t col, int64_t out_idx{p_decls}) {{", *stmts, "    return v;", "}"]
-    return fn, extra_p, feats, call_suf
-
-
-def _build_tc_source(
-    *,
-    kernel_name: str,
-    helpers: list[str],
-    body_lines: list[str],
-    kernel_kind: str,
-    monoid_kind: str,
-    tile_config: tuple[tuple[str, Any], ...],
-    epilogue_ops: tuple[EpilogueOp, ...],
-    params: Sequence[tuple[str, str, str]],
-    default_block: tuple[int, int, int],
-    smem_bytes: int,
-    features: Sequence[str],
-    stage_role: str,
-    output_param_names: tuple[str, ...],
-    weight_param_names: tuple[str, ...],
-) -> Sm120JitKernelSource:
-    return _build_jit_source(
-        kernel_name=kernel_name, helpers=helpers, body_lines=body_lines,
-        program_kind=kernel_kind, monoid_kind=monoid_kind, epilogue_ops=epilogue_ops,
-        params=params, default_block=default_block, smem_bytes=smem_bytes, features=features,
-        tile_config=tile_config, stage_role=stage_role,
-        output_param_names=output_param_names, weight_param_names=weight_param_names,
-    )
+    fn = [f"__device__ __forceinline__ float tc_apply_ep(float v, int32_t col, int64_t out_idx{''.join(f', {d}' for d, _, _ in extra_p)}) {{", *stmts, "    return v;", "}"]
+    return fn, extra_p, feats, "".join(f", {n}" for _, n, _ in extra_p)
 
 
 def _resolve_out_bf16(prog: TileMonoidProgram | None, out_bf16: bool | None) -> bool:
@@ -300,10 +238,36 @@ def _warp_layout(
 # ---- 1. Shared TC GEMM Building Blocks ----
 
 
-def _emit_tc_gemm_lut_preload(
-    micro: CodecMicroProgram, prefix: str, *, smem_base_expr: str, threads: int, budget_bytes: int | None,
-) -> tuple[list[str], dict[str, str], int, list[str]]:
-    return plan_sm120_cta_lut_preload(micro, prefix, smem_base_expr=smem_base_expr, threads=threads, lut_budget_bytes=budget_bytes)
+def _emit_tc_raw_b_cp_async(*, smem_braw_v4: int, raw_v4: int, threads: int, raw_ptr: str, nkb_expr: str, block_bytes: int, zfill_ptr: str, indent: str = "            ") -> list[str]:
+    return [
+        f"{indent}#pragma unroll",
+        f"{indent}for (int idx = tid; idx < {smem_braw_v4}; idx += {threads}) {{",
+        f"{indent}    const int r = idx / {raw_v4}, c16 = idx - r * {raw_v4}, gr = bn0 + r; u128_t* dst_p = sB_raw + r * {raw_v4} + c16;",
+        f"{indent}    if (gr < N) cp_async_16B(dst_p, reinterpret_cast<const uint8_t*>({raw_ptr}) + ((int64_t)gr * {nkb_expr} + k_tile) * {block_bytes}LL + c16 * 16);",
+        f"{indent}    else cp_async_16B_zfill_u32(cvta_shared_u32(dst_p), reinterpret_cast<const uint8_t*>({zfill_ptr}), 0);",
+        f"{indent}}}",
+    ]
+
+
+def _emit_tc_codec_b_unpack(*, bn: int, total_warps: int, dec_fn: str, call_args: str, row_v4: int, swz_fn: str, indent: str = "            ") -> list[str]:
+    return [
+        f"{indent}#pragma unroll",
+        f"{indent}for (int r = wid; r < {bn}; r += {total_warps}) {{",
+        f"{indent}    int n_row = bn0 + r; float w0 = 0.0f, w1 = 0.0f; if (n_row < N) {dec_fn}({call_args}, lane, w0, w1);",
+        f"{indent}    reinterpret_cast<uint32_t*>(sB + r * {row_v4} + {swz_fn}(r, (lane << 1) >> 3))[lane & 3] = pack_bf16x2(w0, w1);",
+        f"{indent}}}",
+    ]
+
+
+def _emit_tc_nvfp4_dequant_a(*, bm: int, threads: int, a_nv_ptr: str, k_off_expr: str, dst_stmt: str, indent: str = "            ") -> list[str]:
+    return [
+        f"{indent}for (int idx = tid; idx < {bm * 64}; idx += {threads}) {{",
+        f"{indent}    const int r = idx >> 6, c = idx & 63, gr = bm0 + r, gc = {k_off_expr} + c; uint16_t bv = 0;",
+        f"{indent}    if (gr < M && gc < K) {{ uint8_t pk = {a_nv_ptr}[a_nv_batch + (int64_t)gr * k_half + (gc >> 1)], nib = (gc & 1) ? (pk >> 4) : (pk & 0x0FU);",
+        f"{indent}        bv = f32_to_bf16_rn(fp4_e2m1_to_f32(nib) * ue4m3_to_f32_u(sfA_tail[a_sf_batch + (int64_t)gr * sf_cols + (gc >> 4)])); }}",
+        f"{indent}    {dst_stmt}",
+        f"{indent}}}",
+    ]
 
 
 def _emit_tc_gemm_cp_async_stage(
@@ -537,62 +501,41 @@ def _emit_mma_inner_loop(
 
 
 def _emit_stratum_pipeline(
-    *,
-    stages: int,
-    split_k: int,
-    sk_tot_expr: str,
-    stg_v4: int,
-    sa_v4: int,
-    sb_v4: int,
-    bm: int,
-    kps: int,
-    k_off_expr: str,
-    ld_body: list[str],
-    mma_lines: list[str],
-    is_nvfp4_sf: bool = False,
-    use_raw_b: bool = False,
-    post_wait_unpack: list[str] | None = None,
-    post_mma_decode: list[str] | None = None,
+    *, stages: int, split_k: int, sk_tot_expr: str, stg_v4: int, sa_v4: int, sb_v4: int, bm: int, kps: int,
+    k_off_expr: str, ld_body: list[str], mma_lines: list[str], is_nvfp4_sf: bool = False, use_raw_b: bool = False,
+    post_wait_unpack: list[str] | None = None, post_mma_decode: list[str] | None = None,
+    pre_computed_kt: bool = False, post_sync: bool = True,
 ) -> list[str]:
     """Emit multi-stage ``cp.async`` prologue + main loop for a single stratum."""
     wait_line = ["            cp_async_wait<0>();"] if stages == 2 else [f"            if (step + {stages - 1} < n_kt) {{ cp_async_wait<{stages - 2}>(); }} else {{ cp_async_wait<0>(); }}"]
     sf_ld = [f"            uint32_t* sSFA = reinterpret_cast<uint32_t*>(sB + {sb_v4}); uint32_t* sSFB = sSFA + {bm * kps};"] if is_nvfp4_sf else []
     sf_use = [f"            const uint32_t* sSFA = reinterpret_cast<const uint32_t*>(sB + {sb_v4}); const uint32_t* sSFB = sSFA + {bm * kps};"] if is_nvfp4_sf else []
     sb_sym = "sB_raw" if use_raw_b else "sB"
-    kt_lines = (
-        ["        const int32_t sk_per = (sk_tot + split_k - 1) / split_k, kt0 = sp * sk_per, kt1 = min(sk_tot, kt0 + sk_per);"]
-        if split_k > 1 else ["        const int32_t kt0 = 0, kt1 = sk_tot;"]
+    kt_hdr = (
+        ["        const int32_t kt0 = kt_start, kt1 = kt_end, n_kt = kt1 - kt0;"]
+        if pre_computed_kt else [
+            f"        const int32_t sk_tot = {sk_tot_expr};",
+            "        const int32_t sk_per = (sk_tot + split_k - 1) / split_k, kt0 = sp * sk_per, kt1 = min(sk_tot, kt0 + sk_per);" if split_k > 1 else "        const int32_t kt0 = 0, kt1 = sk_tot;",
+            "        const int32_t n_kt = kt1 - kt0;",
+        ]
     )
     use_stage = (
-        [
-            f"            const u128_t* sA = smem + (step % {stages}) * {stg_v4}; const u128_t* sB_raw = sA + {sa_v4};",
-            "            u128_t* sB = sB_scratch; const int32_t k_tile = kt0 + step;",
-            *(post_wait_unpack or []),
-            "            __syncthreads();",
-        ]
+        [f"            const u128_t* sA = smem + (step % {stages}) * {stg_v4}; const u128_t* sB_raw = sA + {sa_v4};", "            u128_t* sB = sB_scratch; const int32_t k_tile = kt0 + step;", *(post_wait_unpack or []), "            __syncthreads();"]
         if use_raw_b else [f"            const u128_t* sA = smem + (step % {stages}) * {stg_v4}; const u128_t* sB = sA + {sa_v4};", *sf_use]
     )
+    pre_extra = [f"        auto dec_b = [&](int stg, int k_tile) {{ u128_t* sB = smem + stg * {stg_v4} + {sa_v4};", *post_mma_decode, "        };"] if post_mma_decode else []
+    pre_call = f"        for (int p_i = 0; p_i < {stages - 1}; ++p_i) if (p_i < n_kt) {{ ld_stg(p_i, kt0 + p_i); dec_b(p_i, kt0 + p_i); }}" if post_mma_decode else f"        for (int p_i = 0; p_i < {stages - 1}; ++p_i) if (p_i < n_kt) ld_stg(p_i, kt0 + p_i);"
+    post_call = [f"            if (pf < n_kt) dec_b(pf % {stages}, kt0 + pf);"] if post_mma_decode else []
     return [
-        f"        const int32_t sk_tot = {sk_tot_expr};",
-        *kt_lines,
-        "        const int32_t n_kt = kt1 - kt0;",
-        "        auto ld_stg = [&](int stg, int k_tile) {",
-        f"            const int32_t k_off = {k_off_expr};",
-        f"            u128_t* sA = smem + stg * {stg_v4}; u128_t* {sb_sym} = sA + {sa_v4};",
-        *sf_ld,
-        *ld_body,
-        "        };",
-        f"        for (int p_i = 0; p_i < {stages - 1}; ++p_i) if (p_i < n_kt) ld_stg(p_i, kt0 + p_i);",
+        *kt_hdr,
+        f"        auto ld_stg = [&](int stg, int k_tile) {{\n            const int32_t k_off = {k_off_expr};\n            u128_t* sA = smem + stg * {stg_v4}; u128_t* {sb_sym} = sA + {sa_v4};",
+        *sf_ld, *ld_body, "        };",
+        *pre_extra, pre_call,
         "        for (int step = 0; step < n_kt; ++step) {",
-        *wait_line,
-        "            __syncthreads();",
-        f"            const int pf = step + {stages - 1};",
+        *wait_line, "            __syncthreads();", f"            const int pf = step + {stages - 1};",
         f"            if (pf < n_kt) ld_stg(pf % {stages}, kt0 + pf);",
-        *use_stage,
-        *mma_lines,
-        *(post_mma_decode or []),
-        "        }",
-        "        cp_async_wait<0>(); __syncthreads();",
+        *use_stage, *mma_lines, *post_call, "        }",
+        *(["        cp_async_wait<0>(); __syncthreads();"] if post_sync else []),
     ]
 
 
@@ -722,76 +665,43 @@ def _emit_multi_stratum_tc_gemm(
             stg_v4 = sa_v4 + sb_v4
             max_stage_v4 = max(max_stage_v4, stg_v4)
             l_var = f"s_lut_s{s_idx}"
-            l_lines, ptr_ov, l_smem, l_feats = _emit_tc_gemm_lut_preload(s_micro, f"w_s{s_idx}_", smem_base_expr=l_var, threads=threads, budget_bytes=max(0, lut_budget_total - lut_total) if lut_budget_total is not None else None)
+            l_lines, ptr_ov, l_smem, l_feats = plan_sm120_cta_lut_preload(s_micro, f"w_s{s_idx}_", smem_base_expr=l_var, threads=threads, lut_budget_bytes=max(0, lut_budget_total - lut_total) if lut_budget_total is not None else None)
             if l_smem:
                 lut_decls.append(f"    u128_t* {l_var} = s_lut_root + {lut_total // 16};")
-                lut_preload_lines.extend(l_lines)
-                lut_total += l_smem
-                stratum_feats.extend(l_feats)
+                lut_preload_lines.extend(l_lines); lut_total += l_smem; stratum_feats.extend(l_feats)
             w_p, w_call = cuda_codec_params_and_call_args(s_micro, f"w_s{s_idx}_", "(int64_t)n_row * sk_tot + k_tile", "k_tile", ptr_overrides=ptr_ov)
             params.extend([(f"const uint16_t* __restrict__ A_s{s_idx}", f"A_s{s_idx}", "ptr"), *w_p])
-            b_call_str = ", ".join(w_call)
             mma_lines = _emit_mma_inner_loop(tm=tm, tn=tn, k_per_stage=kps, row_v4=rv4, swz_fn=swz_fn, mma_fn="mma_bf16_m16n8k16", indent="            ")
-            ld_a = [
-                *_emit_tc_gemm_cp_async_stage(smem_ptr="sA", total_v4=sa_v4, row_v4=rv4, threads=threads, row_base="bm0", row_lim="M", k_off_expr="k_off", k_lim_expr=k_sym, epv=8, elem_bytes=2, g_ptr_expr=f"A_s{s_idx} + ab + (int64_t)gr * {k_sym} + gc", fast_flag="fa", swz_fn=swz_fn, indent="            "),
-                "            cp_async_commit();",
-            ]
-            ld_b_fn = [
-                "        auto ld_b = [&](u128_t* sB, int k_tile) {",
-                f"            for (int r = wid; r < {bn}; r += {total_warps}) {{",
-                f"                int n_row = bn0 + r; float w0 = 0.0f, w1 = 0.0f; if (n_row < N) {s_dec_fn}({b_call_str}, lane, w0, w1);",
-                f"                reinterpret_cast<uint32_t*>(sB + r * {rv4} + {swz_fn}(r, (lane << 1) >> 3))[lane & 3] = pack_bf16x2(w0, w1);",
-                "            }",
-                "        };",
-            ]
+            ld_a = [*_emit_tc_gemm_cp_async_stage(smem_ptr="sA", total_v4=sa_v4, row_v4=rv4, threads=threads, row_base="bm0", row_lim="M", k_off_expr="k_off", k_lim_expr=k_sym, epv=8, elem_bytes=2, g_ptr_expr=f"A_s{s_idx} + ab + (int64_t)gr * {k_sym} + gc", fast_flag="fa", swz_fn=swz_fn, indent="            "), "            cp_async_commit();"]
+            dec_b = _emit_tc_codec_b_unpack(bn=bn, total_warps=total_warps, dec_fn=s_dec_fn, call_args=", ".join(w_call), row_v4=rv4, swz_fn=swz_fn)
             stratum_blocks.append([
                 f"    if ({k_sym} > 0 && A_s{s_idx} != nullptr) {{",
-                f"        const int32_t sk_tot = ({k_sym} + 63) / 64;",
-                *(["        const int32_t sk_per = (sk_tot + split_k - 1) / split_k, kt0 = sp * sk_per, kt1 = min(sk_tot, kt0 + sk_per);"] if split_k > 1 else ["        const int32_t kt0 = 0, kt1 = sk_tot;"]),
-                f"        const int32_t n_kt = kt1 - kt0; const int64_t ab = (int64_t)b * M * {k_sym};",
-                f"        const bool fa = (({k_sym} & 7) == 0) && ((reinterpret_cast<uintptr_t>(A_s{s_idx} + ab) & 15ULL) == 0ULL);",
-                "        auto ld_a = [&](u128_t* sA, int k_off) {", *ld_a, "        };",
-                *ld_b_fn,
-                f"        for (int p_i = 0; p_i < {stages - 1}; ++p_i) if (p_i < n_kt) {{ u128_t* sA = smem + p_i * {stg_v4}; ld_a(sA, (kt0 + p_i) * 64); ld_b(sA + {sa_v4}, kt0 + p_i); }}",
-                "        for (int step = 0; step < n_kt; ++step) {",
-                *(["            cp_async_wait<0>();"] if stages == 2 else [f"            if (step + {stages - 1} < n_kt) {{ cp_async_wait<{stages - 2}>(); }} else {{ cp_async_wait<0>(); }}"]),
-                f"            __syncthreads(); const int pf = step + {stages - 1};",
-                f"            if (pf < n_kt) ld_a(smem + (pf % {stages}) * {stg_v4}, (kt0 + pf) * 64);",
-                f"            const u128_t* sA = smem + (step % {stages}) * {stg_v4}; const u128_t* sB = sA + {sa_v4};",
-                *mma_lines,
-                f"            if (pf < n_kt) ld_b(smem + (pf % {stages}) * {stg_v4} + {sa_v4}, kt0 + pf);",
-                "        }",
-                "        cp_async_wait<0>(); __syncthreads();",
+                f"        const int64_t ab = (int64_t)b * M * {k_sym}; const bool fa = (({k_sym} & 7) == 0) && ((reinterpret_cast<uintptr_t>(A_s{s_idx} + ab) & 15ULL) == 0ULL);",
+                *_emit_stratum_pipeline(stages=stages, split_k=split_k, sk_tot_expr=f"({k_sym} + 63) / 64", stg_v4=stg_v4, sa_v4=sa_v4, sb_v4=sb_v4, bm=bm, kps=kps, k_off_expr="k_tile * 64", ld_body=ld_a, mma_lines=mma_lines, post_mma_decode=dec_b),
                 "    }",
             ])
             stratum_feats.append(f"codec_s{s_idx}:{s_micro.effective_bpe:.2f}bpe")
 
-    if need_nv4:
-        helpers.insert(1, _NVFP4_MMA_HELPER)
-    if need_fwht:
-        helpers.insert(3, FWHT64_HELPER)
+    if need_nv4: helpers.insert(1, _NVFP4_MMA_HELPER)
+    if need_fwht: helpers.insert(3, FWHT64_HELPER)
 
     params.extend([(f"{o_ty}* __restrict__ O", "O", "ptr"), ("int32_t B", "B", "i32"), ("int32_t M", "M", "i32"), ("int32_t N", "N", "i32")])
     params.extend((f"int32_t K_s{i}", f"K_s{i}", "i32") for i, b_s in enumerate(b_strata) if b_s.atom != TensorAtom.ZERO and b_s.col_extent > 0)
-    if split_k > 1:
-        params.append(("int32_t split_k", "split_k", "i32"))
+    if split_k > 1: params.append(("int32_t split_k", "split_k", "i32"))
     params.extend(ep_params)
 
     total_smem = stages * max_stage_v4 * 16 + lut_total
     smem_decls = [f"    u128_t* s_lut_root = smem + {stages * max_stage_v4};", *lut_decls] if lut_total else []
     body = [
         *_emit_tc_gemm_cta_prologue(bm=bm, bn=bn, wn=wn, split_k=split_k, smem_decls=smem_decls),
-        *lut_preload_lines,
-        *_emit_tc_gemm_acc_zero(tm, tn),
-        *[ln for blk in stratum_blocks for ln in blk],
+        *lut_preload_lines, *_emit_tc_gemm_acc_zero(tm, tn), *[ln for blk in stratum_blocks for ln in blk],
         *_emit_tc_gemm_epilogue_store(tm=tm, tn=tn, eff_out_bf16=eff_out_bf16, eff_eps=eff_eps, ep_call=ep_call, split_k=split_k),
     ]
-    p_decls = ",\n    ".join(p[0] for p in params)
     w_pnames = tuple(p[1] for p in params if p[2] == "ptr" and (p[1].startswith("B_s") or p[1].startswith("sB_s") or p[1].startswith("w_")))
-    return _build_tc_source(
+    return _build_jit_source(
         kernel_name=kname, helpers=[*helpers, *ep_fn],
-        body_lines=[f'extern "C" __global__ void __launch_bounds__({threads}) {kname}(\n    {p_decls}\n) {{', *body, "}"],
-        kernel_kind="tc_gemm_splitk_s1" if split_k > 1 else "tc_gemm_multi_stratum", monoid_kind="c0_add",
+        body_lines=[f'extern "C" __global__ void __launch_bounds__({threads}) {kname}(\n    ' + ",\n    ".join(p[0] for p in params) + "\n) {", *body, "}"],
+        program_kind="tc_gemm_splitk_s1" if split_k > 1 else "tc_gemm_multi_stratum", monoid_kind="c0_add",
         tile_config=(("bm", bm), ("bn", bn), ("bk", eff_bk), ("stages", stages), ("split_k", split_k), ("num_strata", len(b_strata)), ("trans_a", trans_a), ("trans_b", trans_b)),
         epilogue_ops=eff_eps, params=params, default_block=(threads, 1, 1), smem_bytes=total_smem,
         features=[*stratum_feats, f"tile={bm}x{bn}", f"stages={stages}", *ep_feats],
@@ -873,7 +783,7 @@ def _emit_k_axis_block_split_tc_gemm(
             s_stage_v4 = smem_a_bf16_v4 + s_braw_v4
             max_stage_v4 = max(max_stage_v4, s_stage_v4)
             l_var = f"s_lut_s{si}"
-            l_lines, ptr_ov, l_sm, _ = _emit_tc_gemm_lut_preload(s_micro, pfx, smem_base_expr=l_var, threads=threads, budget_bytes=max(0, lut_budget_total - lut_total) if lut_budget_total is not None else None)
+            l_lines, ptr_ov, l_sm, _ = plan_sm120_cta_lut_preload(s_micro, pfx, smem_base_expr=l_var, threads=threads, lut_budget_bytes=max(0, lut_budget_total - lut_total) if lut_budget_total is not None else None)
             if l_sm:
                 lut_decls.append(f"    u128_t* {l_var} = s_lut_root + {lut_total // 16};")
                 lut_preload.extend(l_lines)
@@ -927,16 +837,7 @@ def _emit_k_axis_block_split_tc_gemm(
 
         nkb, s_stage_v4 = kl // 64, ms["stage_v4"]
         ld_a_bf16 = (
-            [
-                f"            for (int idx = tid; idx < {bm * 64}; idx += {threads}) {{",
-                "                const int r = idx >> 6, c = idx & 63, gr = bm0 + r, gc = k_off + c; uint16_t bv = 0;",
-                "                if (gr < M && gc < K) {",
-                f"                    uint8_t pk = {a_nv_ptr}[a_nv_batch + (int64_t)gr * k_half + (gc >> 1)], nib = (gc & 1) ? (pk >> 4) : (pk & 0x0FU);",
-                "                    bv = f32_to_bf16_rn(fp4_e2m1_to_f32(nib) * ue4m3_to_f32_u(sfA_tail[a_sf_batch + (int64_t)gr * sf_cols + (gc >> 4)]));",
-                "                }",
-                f"                reinterpret_cast<uint16_t*>(sA + r * {row_v4_bf16} + tc_swz(r, c >> 3))[c & 7] = bv;",
-                "            }",
-            ]
+            _emit_tc_nvfp4_dequant_a(bm=bm, threads=threads, a_nv_ptr=a_nv_ptr, k_off_expr="k_off", dst_stmt=f"reinterpret_cast<uint16_t*>(sA + r * {row_v4_bf16} + tc_swz(r, c >> 3))[c & 7] = bv;")
             if eff_act == "nvfp4"
             else _emit_tc_gemm_cp_async_stage(smem_ptr="sA", total_v4=smem_a_bf16_v4, row_v4=row_v4_bf16, threads=threads, row_base="bm0", row_lim="M", k_off_expr="k_off", k_lim_expr="K", epv=8, elem_bytes=2, g_ptr_expr="A + a_batch + (int64_t)gr * K + gc", fast_flag="fast_a", swz_fn="tc_swz", indent="            ")
         )
@@ -946,22 +847,8 @@ def _emit_k_axis_block_split_tc_gemm(
             stratum_blocks.append("\n".join([f"    {{ // Stratum {si} (BF16 direct)", *pipe, "    }"]))
         else:
             use_raw, raw_sp, raw_v4, s_braw_v4 = ms["use_raw"], ms["raw_sp"], ms["raw_v4"], ms["s_braw_v4"]
-            s_dec_fn, b_dec = ms["s_dec_fn"], ms["b_dec"]
-            ld_raw = [
-                "            #pragma unroll",
-                f"            for (int idx = tid; idx < {s_braw_v4}; idx += {threads}) {{",
-                f"                const int r = idx / {raw_v4}, c16 = idx - r * {raw_v4}, gr = bn0 + r; u128_t* dst_p = sB_raw + r * {raw_v4} + c16;",
-                f"                if (gr < N) cp_async_16B(dst_p, reinterpret_cast<const uint8_t*>({pfx}{raw_sp.name}) + ((int64_t)gr * {nkb} + k_tile) * {int(raw_sp.block_bytes)}LL + c16 * 16);",
-                f"                else cp_async_16B_zfill_u32(cvta_shared_u32(dst_p), reinterpret_cast<const uint8_t*>({pfx}{raw_sp.name}), 0);",
-                "            }",
-            ] if (use_raw and raw_sp is not None) else []
-            unpack = [
-                "            #pragma unroll",
-                f"            for (int r = wid; r < {bn}; r += {total_warps}) {{",
-                f"                int n_row = bn0 + r; float w0 = 0.0f, w1 = 0.0f; if (n_row < N) {s_dec_fn}({b_dec}, lane, w0, w1);",
-                f"                reinterpret_cast<uint32_t*>(sB + r * {row_v4_bf16} + tc_swz(r, (lane << 1) >> 3))[lane & 3] = pack_bf16x2(w0, w1);",
-                "            }",
-            ]
+            ld_raw = _emit_tc_raw_b_cp_async(smem_braw_v4=s_braw_v4, raw_v4=raw_v4, threads=threads, raw_ptr=f"{pfx}{raw_sp.name}", nkb_expr=str(nkb), block_bytes=int(raw_sp.block_bytes), zfill_ptr=f"{pfx}{raw_sp.name}") if (use_raw and raw_sp is not None) else []
+            unpack = _emit_tc_codec_b_unpack(bn=bn, total_warps=total_warps, dec_fn=ms["s_dec_fn"], call_args=ms["b_dec"], row_v4=row_v4_bf16, swz_fn="tc_swz")
             ld_body = [*ld_a_bf16, *ld_raw, "            cp_async_commit();"] if use_raw else [*ld_a_bf16, "            cp_async_commit();", *unpack]
             pipe = _emit_stratum_pipeline(stages=stages, split_k=split_k, sk_tot_expr=str(nkb), stg_v4=s_stage_v4, sa_v4=smem_a_bf16_v4, sb_v4=s_braw_v4, bm=bm, kps=4, k_off_expr=f"{k0} + k_tile * 64", ld_body=ld_body, mma_lines=mma_bf16_lines, use_raw_b=use_raw, post_wait_unpack=unpack if use_raw else None)
             stratum_blocks.append("\n".join([f"    {{ // Stratum {si} (CodecMicroIR -> BF16 TC)", *pipe, "    }"]))
@@ -998,10 +885,10 @@ def _emit_k_axis_block_split_tc_gemm(
     p_decls = ",\n    ".join(p[0] for p in params)
     mma_feats = (["mma:mma_nvfp4_e2m1_m16n8k64"] if has_nvfp4 else []) + (["mma:mma_bf16_m16n8k16"] if has_bf16_mma else [])
     w_pnames = tuple(p[1] for p in params if p[2] == "ptr" and (p[1].startswith("w_") or p[1] in ("B", "B_mat", "sB", "sfB")))
-    return _build_tc_source(
+    return _build_jit_source(
         kernel_name=kname, helpers=[*helpers, *ep_fn],
         body_lines=[f'extern "C" __global__ void __launch_bounds__({threads}) {kname}(\n    {p_decls}\n) {{', *body, "}"],
-        kernel_kind="tc_gemm_splitk_s1" if split_k > 1 else "tc_gemm", monoid_kind="c0_add",
+        program_kind="tc_gemm_splitk_s1" if split_k > 1 else "tc_gemm", monoid_kind="c0_add",
         tile_config=(("bm", bm), ("bn", bn), ("bk", eff_bk), ("stages", stages), ("split_k", split_k), ("trans_a", False), ("trans_b", True)),
         epilogue_ops=eff_eps, params=params, default_block=(threads, 1, 1), smem_bytes=total_smem,
         features=(*mma_feats, f"block_split_strata={len(k_strata)}", f"act:{eff_act}", f"tile={bm}x{bn}", f"stages={stages}", swz_tag, *ep_feats),
@@ -1144,7 +1031,7 @@ def _emit_parametric_tc_gemm(
             sp_cty = {"bf16": "uint16_t", "fp8": "uint8_t", "f32": "float"}[sp_nvfp4[1]]
             params.extend([("const uint8_t* __restrict__ w_sp_idx", "w_sp_idx", "ptr"), (f"const {sp_cty}* __restrict__ w_sp_val", "w_sp_val", "ptr")])
     elif weight_micro is not None:
-        lut_lines, ptr_ov, lut_smem, lut_feats = _emit_tc_gemm_lut_preload(weight_micro, "w_", smem_base_expr="s_lut_base", threads=threads, budget_bytes=int(eff_plan.lut_sram_bytes) if eff_plan is not None else None)
+        lut_lines, ptr_ov, lut_smem, lut_feats = plan_sm120_cta_lut_preload(weight_micro, "w_", smem_base_expr="s_lut_base", threads=threads, lut_budget_bytes=int(eff_plan.lut_sram_bytes))
         if stage_raw_b and raw_b_spec is not None:
             ptr_ov = {**ptr_ov, raw_b_spec.name: f"reinterpret_cast<const {_RAW_CTY_MAP.get(raw_b_spec.dtype, 'uint8_t')}*>(sB_raw + r * {raw_b_v4})"}
         w_p, w_call = cuda_codec_params_and_call_args(weight_micro, "w_", "(int64_t)n_row * num_k_tiles + k_tile", "k_tile", row_idx_expr="n_row", ptr_overrides=ptr_ov)
@@ -1228,35 +1115,20 @@ def _emit_parametric_tc_gemm(
     if not eff_nvfp4 and not use_w4a4_nvfp4_tc:
         if weight_micro is not None:
             if stage_raw_b and raw_b_spec is not None:
-                load_b_raw = [
-                    "        #pragma unroll",
-                    f"        for (int idx = tid; idx < {smem_braw_v4}; idx += {threads}) {{",
-                    f"            const int r = idx / {raw_b_v4}, c16 = idx - r * {raw_b_v4}, gr = bn0 + r; u128_t* dst_p = sB_raw + r * {raw_b_v4} + c16;",
-                    f"            if (gr < N) cp_async_16B(dst_p, reinterpret_cast<const uint8_t*>(w_{raw_b_spec.name}) + ((int64_t)gr * num_k_tiles + k_tile) * {int(raw_b_spec.block_bytes)}LL + c16 * 16);",
-                    "            else cp_async_16B_zfill_u32(cvta_shared_u32(dst_p), reinterpret_cast<const uint8_t*>(A), 0);",
-                    "        }",
-                ]
-            load_b = [
-                "        #pragma unroll",
-                f"        for (int r = wid; r < {bn}; r += {total_warps}) {{",
-                f"            int n_row = bn0 + r; float w0 = 0.0f, w1 = 0.0f; if (n_row < N) {w_dec_fn}({b_dec_args}, lane, w0, w1);",
-                f"            reinterpret_cast<uint32_t*>(sB + r * {row_v4} + tc_swz(r, (lane << 1) >> 3))[lane & 3] = pack_bf16x2(w0, w1);",
-                "        }",
-            ]
+                load_b_raw = _emit_tc_raw_b_cp_async(smem_braw_v4=smem_braw_v4, raw_v4=raw_b_v4, threads=threads, raw_ptr=f"w_{raw_b_spec.name}", nkb_expr="num_k_tiles", block_bytes=int(raw_b_spec.block_bytes), zfill_ptr="A", indent="            ")
+            load_b = _emit_tc_codec_b_unpack(bn=bn, total_warps=total_warps, dec_fn=w_dec_fn, call_args=b_dec_args, row_v4=row_v4, swz_fn="tc_swz")
         elif trans_b:
-            load_b = _emit_tc_gemm_cp_async_stage(smem_ptr="sB", total_v4=smem_b_v4, row_v4=row_v4, threads=threads, row_base="bn0", row_lim="N", k_off_expr="k_off", k_lim_expr="K", epv=epv, elem_bytes=elem_bytes, g_ptr_expr="B_mat + b_batch + (int64_t)gr * K + gc", fast_flag="fast_b", swz_fn="tc_swz")
+            load_b = _emit_tc_gemm_cp_async_stage(smem_ptr="sB", total_v4=smem_b_v4, row_v4=row_v4, threads=threads, row_base="bn0", row_lim="N", k_off_expr="k_off", k_lim_expr="K", epv=epv, elem_bytes=elem_bytes, g_ptr_expr="B_mat + b_batch + (int64_t)gr * K + gc", fast_flag="fast_b", swz_fn="tc_swz", indent="            ")
         else:
             load_b = [
-                f"        for (int idx = tid; idx < {bn * bk}; idx += {threads}) {{",
-                f"            int r = idx / {bk}, c = idx % {bk}, gr = bn0 + r, gc = k_off + c;",
-                f"            reinterpret_cast<{c_ty}*>(sB + r * {row_v4} + tc_swz(r, c >> {sh}))[c & {msk}] = (gr < N && gc < K) ? B_mat[b_batch + (int64_t)gc * N + gr] : 0;",
-                "        }",
+                f"            for (int idx = tid; idx < {bn * bk}; idx += {threads}) {{",
+                f"                int r = idx / {bk}, c = idx % {bk}, gr = bn0 + r, gc = k_off + c;",
+                f"                reinterpret_cast<{c_ty}*>(sB + r * {row_v4} + tc_swz(r, c >> {sh}))[c & {msk}] = (gr < N && gc < K) ? B_mat[b_batch + (int64_t)gc * N + gr] : 0;",
+                "            }",
             ]
 
     fp8_sc = ("" if sp_nvfp4 is not None else " * w_gscale[0]") if use_w4a4_nvfp4_tc else (" * (scale_a * scale_b)" if ((is_fp8 or eff_nvfp4) and scale_mode == "per_tensor") else "")
-    mma_lines = _emit_mma_inner_loop(tm=tm, tn=tn, k_per_stage=k_per_stage, row_v4=row_v4, swz_fn="tc_swz", mma_fn=mma_fn, is_nvfp4_sf=use_nvfp4_mma, indent="        ")
-    sf_ptr_decls = [f"            uint32_t* sSFA = reinterpret_cast<uint32_t*>(sB + {smem_b_v4}); uint32_t* sSFB = sSFA + {bm * k_per_stage};"] if use_nvfp4_mma else []
-    sf_const_decls = [f"        const uint32_t* sSFA = reinterpret_cast<const uint32_t*>(sB + {smem_b_v4}); const uint32_t* sSFB = sSFA + {bm * k_per_stage};"] if use_nvfp4_mma else []
+    mma_lines = _emit_mma_inner_loop(tm=tm, tn=tn, k_per_stage=k_per_stage, row_v4=row_v4, swz_fn="tc_swz", mma_fn=mma_fn, is_nvfp4_sf=use_nvfp4_mma, indent="            ")
 
     sparse_tail_lines: list[str] = []
     if use_w4a4_nvfp4_tc and sp_nvfp4 is not None:
@@ -1264,20 +1136,17 @@ def _emit_parametric_tc_gemm(
         val_dec = (lambda e: f"bf16_to_f32({e})") if sp_vty_tag == "bf16" else ((lambda e: f"fp8_e4m3_to_f32({e})") if sp_vty_tag == "fp8" else (lambda e: e))
         sp_sa_v4, sp_i_v4, sp_v_v4 = bm * 8, (bn * sp_k + 15) // 16, (bn * sp_k * 4 + 15) // 16
         total_smem = max(total_smem, (sp_sa_v4 + sp_i_v4 + sp_v_v4) * 16)
-        sp_ld_a = [
-            f"            for (int idx = tid; idx < {bm * 64}; idx += {threads}) {{",
-            "                const int r = idx >> 6, c = idx & 63, gr = bm0 + r, gc = k_base + c; uint16_t bv = 0;",
-            "                if (gr < M && gc < K) { uint8_t pk = A[a_nv_batch + (int64_t)gr * k_half + (gc >> 1)], nib = (gc & 1) ? (pk >> 4) : (pk & 0x0FU); bv = f32_to_bf16_rn(fp4_e2m1_to_f32(nib) * ue4m3_to_f32_u(sfA_tail[a_sf_batch + (int64_t)gr * sf_cols + (gc >> 4)])); }",
-            "                sA_sp[r * 64 + c] = bv;",
-            "            }",
-        ] if eff_act == "nvfp4" else [
-            "            #pragma unroll",
-            f"            for (int idx = tid; idx < {sp_sa_v4}; idx += {threads}) {{",
-            "                const int r = idx >> 3, c8 = idx & 7, gr = bm0 + r, gc = k_base + (c8 << 3); u128_t* dst_p = smem + r * 8 + c8;",
-            "                if (gr < M && gc + 7 < K) cp_async_16B(dst_p, A + a_batch + (int64_t)gr * K + gc); else cp_async_16B_zfill_u32(cvta_shared_u32(dst_p), A + a_batch, 0);",
-            "            }",
-            "            cp_async_commit();",
-        ]
+        sp_ld_a = (
+            _emit_tc_nvfp4_dequant_a(bm=bm, threads=threads, a_nv_ptr="A", k_off_expr="k_base", dst_stmt="sA_sp[r * 64 + c] = bv;")
+            if eff_act == "nvfp4" else [
+                "            #pragma unroll",
+                f"            for (int idx = tid; idx < {sp_sa_v4}; idx += {threads}) {{",
+                "                const int r = idx >> 3, c8 = idx & 7, gr = bm0 + r, gc = k_base + (c8 << 3); u128_t* dst_p = smem + r * 8 + c8;",
+                "                if (gr < M && gc + 7 < K) cp_async_16B(dst_p, A + a_batch + (int64_t)gr * K + gc); else cp_async_16B_zfill_u32(cvta_shared_u32(dst_p), A + a_batch, 0);",
+                "            }",
+                "            cp_async_commit();",
+            ]
+        )
         sparse_tail_lines = [
             "    { // Fused SMEM-staged SparseOutlierSplit stratum",
             "        const float gs_bulk = w_bulk_gscale[0];",
@@ -1286,26 +1155,10 @@ def _emit_parametric_tc_gemm(
             f"        uint16_t* sA_sp = reinterpret_cast<uint16_t*>(smem); uint8_t* s_sp_i = reinterpret_cast<uint8_t*>(smem + {sp_sa_v4}); float* s_sp_v = reinterpret_cast<float*>(smem + {sp_sa_v4 + sp_i_v4});",
             f"        const int32_t sp_kb_tot = K >> 6, sp_kb0 = kt_start * {bk // 64}, sp_kb1 = min(sp_kb_tot, kt_end * {bk // 64}), g_id_sp = lane >> 2, t_id_sp = (lane & 3) << 1;",
             "        for (int32_t kb = sp_kb0; kb < sp_kb1; ++kb) {",
-            "            const int32_t k_base = kb << 6;",
-            *sp_ld_a,
-            f"            for (int idx = tid; idx < {bn * sp_k}; idx += {threads}) {{",
-            f"                const int r = idx / {sp_k}, s = idx - r * {sp_k}, gr = bn0 + r;",
-            f"                if (gr < N) {{ int64_t off = ((int64_t)gr * sp_kb_tot + kb) * {sp_k} + s; s_sp_i[idx] = w_sp_idx[off]; s_sp_v[idx] = {val_dec('w_sp_val[off]')}; }} else {{ s_sp_i[idx] = 0U; s_sp_v[idx] = 0.0f; }}",
-            "            }",
-            *(["            cp_async_wait<0>();"] if eff_act != "nvfp4" else []),
-            "            __syncthreads();",
-            f"            #pragma unroll\n            for (int ni = 0; ni < {tn}; ++ni) {{",
-            f"                const int lc0 = wn_id * {tn * 8} + ni * 8 + t_id_sp, lc1 = lc0 + 1;",
-            f"                #pragma unroll\n                for (int s = 0; s < {sp_k}; ++s) {{",
-            f"                    const float v0 = s_sp_v[lc0 * {sp_k} + s], v1 = s_sp_v[lc1 * {sp_k} + s];",
-            f"                    const int32_t k0 = static_cast<int32_t>(s_sp_i[lc0 * {sp_k} + s]), k1 = static_cast<int32_t>(s_sp_i[lc1 * {sp_k} + s]);",
-            f"                    #pragma unroll\n                    for (int mi = 0; mi < {tm}; ++mi) {{",
-            f"                        const int lr0 = wm_id * {tm * 16} + mi * 16 + g_id_sp, lr1 = lr0 + 8;",
-            "                        if (v0 != 0.0f) { acc[mi][ni][0] = fmaf(bf16_to_f32(sA_sp[(lr0 << 6) + k0]), v0, acc[mi][ni][0]); acc[mi][ni][2] = fmaf(bf16_to_f32(sA_sp[(lr1 << 6) + k0]), v0, acc[mi][ni][2]); }",
-            "                        if (v1 != 0.0f) { acc[mi][ni][1] = fmaf(bf16_to_f32(sA_sp[(lr0 << 6) + k1]), v1, acc[mi][ni][1]); acc[mi][ni][3] = fmaf(bf16_to_f32(sA_sp[(lr1 << 6) + k1]), v1, acc[mi][ni][3]); }",
-            "                    }",
-            "                }",
-            "            }",
+            "            const int32_t k_base = kb << 6;", *sp_ld_a,
+            f"            for (int idx = tid; idx < {bn * sp_k}; idx += {threads}) {{ const int r = idx / {sp_k}, s = idx - r * {sp_k}, gr = bn0 + r; if (gr < N) {{ int64_t off = ((int64_t)gr * sp_kb_tot + kb) * {sp_k} + s; s_sp_i[idx] = w_sp_idx[off]; s_sp_v[idx] = {val_dec('w_sp_val[off]')}; }} else {{ s_sp_i[idx] = 0U; s_sp_v[idx] = 0.0f; }} }}",
+            *(["            cp_async_wait<0>();"] if eff_act != "nvfp4" else []), "            __syncthreads();",
+            f"            #pragma unroll\n            for (int ni = 0; ni < {tn}; ++ni) {{ const int lc0 = wn_id * {tn * 8} + ni * 8 + t_id_sp, lc1 = lc0 + 1;\n#pragma unroll\n                for (int s = 0; s < {sp_k}; ++s) {{ const float v0 = s_sp_v[lc0 * {sp_k} + s], v1 = s_sp_v[lc1 * {sp_k} + s]; const int32_t k0 = static_cast<int32_t>(s_sp_i[lc0 * {sp_k} + s]), k1 = static_cast<int32_t>(s_sp_i[lc1 * {sp_k} + s]);\n#pragma unroll\n                    for (int mi = 0; mi < {tm}; ++mi) {{ const int lr0 = wm_id * {tm * 16} + mi * 16 + g_id_sp, lr1 = lr0 + 8; if (v0 != 0.0f) {{ acc[mi][ni][0] = fmaf(bf16_to_f32(sA_sp[(lr0 << 6) + k0]), v0, acc[mi][ni][0]); acc[mi][ni][2] = fmaf(bf16_to_f32(sA_sp[(lr1 << 6) + k0]), v0, acc[mi][ni][2]); }} if (v1 != 0.0f) {{ acc[mi][ni][1] = fmaf(bf16_to_f32(sA_sp[(lr0 << 6) + k1]), v1, acc[mi][ni][1]); acc[mi][ni][3] = fmaf(bf16_to_f32(sA_sp[(lr1 << 6) + k1]), v1, acc[mi][ni][3]); }} }} }} }}",
             "            __syncthreads();",
             "        }",
             "    }",
@@ -1340,61 +1193,28 @@ def _emit_parametric_tc_gemm(
             ]
         )
     )
-    smem_decls = (
-        ([f"    u128_t* sB_scratch = smem + {stages * stage_v4};"] if stage_raw_b else [])
-        + ([f"    u128_t* s_lut_base = smem + {stages * stage_v4 + sb_scratch_v4};"] if lut_smem else [])
-    )
+    smem_decls = ([f"    u128_t* sB_scratch = smem + {stages * stage_v4};"] if stage_raw_b else []) + ([f"    u128_t* s_lut_base = smem + {stages * stage_v4 + sb_scratch_v4};"] if lut_smem else [])
     is_codec_bf16 = weight_micro is not None and not use_w4a4_nvfp4_tc
+    ld_pipe_body = [*load_a, *(load_b_raw if stage_raw_b else ([] if is_codec_bf16 else load_b)), "            cp_async_commit();"]
+    pipe_lines = _emit_stratum_pipeline(
+        stages=stages, split_k=split_k, sk_tot_expr="", stg_v4=stage_v4, sa_v4=smem_a_v4, sb_v4=smem_braw_v4 if stage_raw_b else smem_b_v4,
+        bm=bm, kps=k_per_stage, k_off_expr=f"k_tile * {bk}", ld_body=ld_pipe_body, mma_lines=mma_lines,
+        is_nvfp4_sf=use_nvfp4_mma, use_raw_b=stage_raw_b, post_wait_unpack=load_b if stage_raw_b else None,
+        post_mma_decode=load_b if (is_codec_bf16 and not stage_raw_b) else None, pre_computed_kt=True, post_sync=False,
+    )
     body = [
         *_emit_tc_gemm_cta_prologue(bm=bm, bn=bn, wn=wn, split_k=split_k, bk=bk, smem_decls=smem_decls),
-        *batch_setup,
-        *([f"    const int32_t num_k_tiles = (K + {bk} - 1) / {bk};"] if is_codec_bf16 else []),
-        *setup, *lut_lines,
-        *_emit_tc_gemm_acc_zero(tm, tn),
-        "    const int32_t num_kt = kt_end - kt_start;",
-        f"    const int32_t pre_kt = num_kt < {stages - 1} ? num_kt : {stages - 1};",
-        "    #pragma unroll",
-        f"    for (int32_t p_i = 0; p_i < {stages - 1}; ++p_i) {{",
-        "        if (p_i < pre_kt) {",
-        f"            int stg = p_i, k_tile = kt_start + p_i, k_off = k_tile * {bk};",
-        f"            u128_t* sA = smem + stg * {stage_v4}; u128_t* {'sB_raw' if stage_raw_b else 'sB'} = sA + {smem_a_v4};",
-        *sf_ptr_decls, *load_a,
-        *([*load_b_raw, "            cp_async_commit();"] if stage_raw_b else (["            cp_async_commit();", *load_b] if is_codec_bf16 else [*load_b, "            cp_async_commit();"])),
-        "        }",
-        "    }",
-        "    for (int32_t step = 0; step < num_kt; ++step) {",
-        *(["        cp_async_wait<0>();"] if stages == 2 else [f"        if (step + {stages - 1} < num_kt) {{ cp_async_wait<{stages - 2}>(); }} else {{ cp_async_wait<0>(); }}"]),
-        "        __syncthreads();",
-        f"        const int32_t pf_step = step + {stages - 1};",
-        "        if (pf_step < num_kt) {",
-        f"            int stg = pf_step % {stages}, k_tile = kt_start + pf_step, k_off = k_tile * {bk};",
-        f"            u128_t* sA = smem + stg * {stage_v4}; u128_t* {'sB_raw' if stage_raw_b else 'sB'} = sA + {smem_a_v4};",
-        *sf_ptr_decls, *load_a,
-        *(load_b_raw if stage_raw_b else ([] if is_codec_bf16 else load_b)),
-        "            cp_async_commit();",
-        "        }",
-        f"        int stg_c = step % {stages};",
-        *(
-            [f"        const u128_t* sA = smem + stg_c * {stage_v4}; const u128_t* sB_raw = sA + {smem_a_v4};", "        u128_t* sB = sB_scratch;", "        const int32_t k_tile = kt_start + step;", *load_b, "        __syncthreads();"]
-            if stage_raw_b else [f"        const u128_t* sA = smem + stg_c * {stage_v4}; const u128_t* sB = sA + {smem_a_v4};"]
-        ),
-        *sf_const_decls, *mma_lines,
-        *(
-            [f"        if (pf_step < num_kt) {{", f"            int stg = pf_step % {stages}, k_tile = kt_start + pf_step;", f"            u128_t* sB = smem + stg * {stage_v4} + {smem_a_v4};", *load_b, "        }"]
-            if (is_codec_bf16 and not stage_raw_b) else []
-        ),
-        "    }",
+        *batch_setup, *([f"    const int32_t num_k_tiles = (K + {bk} - 1) / {bk};"] if is_codec_bf16 else []),
+        *setup, *lut_lines, *_emit_tc_gemm_acc_zero(tm, tn), "    {", *pipe_lines, "    }",
         *sparse_tail_lines,
         *_emit_tc_gemm_epilogue_store(tm=tm, tn=tn, eff_out_bf16=eff_out_bf16, eff_eps=eff_eps, ep_call=ep_call, split_k=split_k, scale_mul=fp8_sc),
     ]
-    p_decls = ",\n    ".join(p[0] for p in params)
     w_pnames = tuple(p[1] for p in params if p[2] == "ptr" and (p[1].startswith("w_") or p[1] in ("B_mat", "sfB")))
-    return _build_tc_source(
+    return _build_jit_source(
         kernel_name=kname, helpers=[*helpers, *ep_fn],
-        body_lines=[f'extern "C" __global__ void __launch_bounds__({threads}) {kname}(\n    {p_decls}\n) {{', *body, "}"],
-        kernel_kind="tc_gemm_splitk_s1" if split_k > 1 else ("tc_nvfp4_gemm" if eff_nvfp4 else ("tc_fp8_gemm" if is_fp8 else "tc_gemm")),
-        monoid_kind="c0_add",
-        tile_config=(("bm", bm), ("bn", bn), ("bk", bk), ("stages", stages), ("split_k", split_k), ("trans_a", trans_a), ("trans_b", trans_b)),
+        body_lines=[f'extern "C" __global__ void __launch_bounds__({threads}) {kname}(\n    ' + ",\n    ".join(p[0] for p in params) + "\n) {", *body, "}"],
+        program_kind="tc_gemm_splitk_s1" if split_k > 1 else ("tc_nvfp4_gemm" if eff_nvfp4 else ("tc_fp8_gemm" if is_fp8 else "tc_gemm")),
+        monoid_kind="c0_add", tile_config=(("bm", bm), ("bn", bn), ("bk", bk), ("stages", stages), ("split_k", split_k), ("trans_a", trans_a), ("trans_b", trans_b)),
         epilogue_ops=eff_eps, params=params, default_block=(threads, 1, 1), smem_bytes=total_smem,
         features=[f"mma:{mma_fn}", f"tile={bm}x{bn}x{bk}", f"stages={stages}", swz_tag, f"act:{eff_act}", *lut_feats, *ep_feats],
         stage_role="tc_splitk_s1" if split_k > 1 else "tc_gemm", output_param_names=("O",), weight_param_names=w_pnames,
@@ -1408,102 +1228,51 @@ def _emit_splitk_reduce(kname: str, eff_eps: tuple[EpilogueOp, ...], out_bf16: b
     val = f"tc_apply_ep(sum, col, idx{ep_call})" if eff_eps else "sum"
     body = [
         f'extern "C" __global__ void {kname}(\n    ' + ",\n    ".join(p[0] for p in params) + "\n) {",
-        "    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x, mn = (int64_t)M * N;",
-        "    if (idx >= (int64_t)B * mn) return;",
+        "    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x, mn = (int64_t)M * N; if (idx >= (int64_t)B * mn) return;",
         "    int32_t b = (int32_t)(idx / mn), rem = (int32_t)(idx % mn), col = rem % N; float sum = 0.0f;",
         "    for (int32_t sp = 0; sp < split_k; ++sp) sum += partial[((int64_t)b * split_k + sp) * mn + rem];",
         f"    O[idx] = {'f32_to_bf16_rn(' + val + ')' if out_bf16 else val};",
         "}",
     ]
-    return _build_tc_source(
+    return _build_jit_source(
         kernel_name=kname, helpers=[TC_NVRTC_PRELUDE, *ep_fn], body_lines=body,
-        kernel_kind="tc_gemm_splitk_s2", monoid_kind="c0_add", tile_config=(("split_k", split_k),),
+        program_kind="tc_gemm_splitk_s2", monoid_kind="c0_add", tile_config=(("split_k", split_k),),
         epilogue_ops=eff_eps, params=params, default_block=(256, 1, 1), smem_bytes=0,
         features=("tc_splitk_reduce", *ep_f), stage_role="tc_splitk_s2", output_param_names=("O",), weight_param_names=(),
     )
 
 
-def _resolve_gemm_tile(
-    eff_plan: ParetoTilePlan | None, bm: int | None, bn: int | None, bk: int | None, stages: int | None,
-    *, def_bk: int, def_stages: int,
-) -> tuple[int, int, int, int]:
-    return (
-        int(eff_plan.bm) if (bm is None and eff_plan is not None) else int(64 if bm is None else bm),
-        int(eff_plan.bn) if (bn is None and eff_plan is not None) else int(64 if bn is None else bn),
-        int(eff_plan.bk) if (bk is None and eff_plan is not None) else int(def_bk if bk is None else bk),
-        int(eff_plan.stages) if (stages is None and eff_plan is not None) else int(def_stages if stages is None else stages),
-    )
+def _resolve_gemm_tile(eff_plan: ParetoTilePlan, bm: int | None, bn: int | None, bk: int | None, stages: int | None) -> tuple[int, int, int, int]:
+    return (int(eff_plan.bm if bm is None else bm), int(eff_plan.bn if bn is None else bn), int(eff_plan.bk if bk is None else bk), int(eff_plan.stages if stages is None else stages))
 
 
-def lower_tc_gemm_to_sm120_cuda(
-    prog: TileMonoidProgram | None = None, *, bm: int | None = None, bn: int | None = None, bk: int | None = None,
-    stages: int | None = None, plan: ParetoTilePlan | None = None,
-    swizzle_bits: int | None = None, swizzle_base: int | None = None, swizzle_shift: int | None = None,
-    epilogue_ops: Sequence[Any] = (), out_bf16: bool | None = None,
-    weight_codec: CodecExpr | None = None, act_codomain: str | None = None, skip_fwht: bool = False, kernel_name: str | None = None,
-) -> Sm120JitKernelSource:
+def lower_tc_gemm_to_sm120_cuda(prog: TileMonoidProgram | None = None, *, bm: int | None = None, bn: int | None = None, bk: int | None = None, stages: int | None = None, plan: ParetoTilePlan | None = None, swizzle_bits: int | None = None, swizzle_base: int | None = None, swizzle_shift: int | None = None, epilogue_ops: Sequence[Any] = (), out_bf16: bool | None = None, weight_codec: CodecExpr | None = None, act_codomain: str | None = None, skip_fwht: bool = False, kernel_name: str | None = None) -> Sm120JitKernelSource:
     eff_plan = _resolve_plan(prog, plan)
     eff_wc = weight_codec if weight_codec is not None else (getattr(prog, "weight_codec", None) if prog is not None else None)
-    eff_bm, eff_bn, eff_bk, eff_stages = _resolve_gemm_tile(eff_plan, bm, bn, bk, stages, def_bk=64 if eff_wc is not None else 32, def_stages=3)
-    return _emit_parametric_tc_gemm(
-        prog, bm=eff_bm, bn=eff_bn, bk=eff_bk, stages=eff_stages, weight_codec=eff_wc, act_codomain=act_codomain,
-        out_bf16=out_bf16, epilogue_ops=epilogue_ops, skip_fwht=skip_fwht, kernel_name=kernel_name,
-        plan=eff_plan, swizzle_bits=swizzle_bits, swizzle_base=swizzle_base, swizzle_shift=swizzle_shift,
-    )
+    eff_bm, eff_bn, eff_bk, eff_stages = _resolve_gemm_tile(eff_plan, bm, bn, bk, stages)
+    return _emit_parametric_tc_gemm(prog, bm=eff_bm, bn=eff_bn, bk=eff_bk, stages=eff_stages, weight_codec=eff_wc, act_codomain=act_codomain, out_bf16=out_bf16, epilogue_ops=epilogue_ops, skip_fwht=skip_fwht, kernel_name=kernel_name, plan=eff_plan, swizzle_bits=swizzle_bits, swizzle_base=swizzle_base, swizzle_shift=swizzle_shift)
 
 
-def lower_tc_fp8_gemm_to_sm120_cuda(
-    prog: TileMonoidProgram | None = None, *, bm: int | None = None, bn: int | None = None, bk: int | None = None,
-    stages: int | None = None, plan: ParetoTilePlan | None = None,
-    swizzle_bits: int | None = None, swizzle_base: int | None = None, swizzle_shift: int | None = None,
-    epilogue_ops: Sequence[Any] = (), scale_mode: str = "per_tensor",
-    out_bf16: bool | None = None, skip_fwht: bool = False, kernel_name: str | None = None,
-) -> Sm120JitKernelSource:
+def lower_tc_fp8_gemm_to_sm120_cuda(prog: TileMonoidProgram | None = None, *, bm: int | None = None, bn: int | None = None, bk: int | None = None, stages: int | None = None, plan: ParetoTilePlan | None = None, swizzle_bits: int | None = None, swizzle_base: int | None = None, swizzle_shift: int | None = None, epilogue_ops: Sequence[Any] = (), scale_mode: str = "per_tensor", out_bf16: bool | None = None, skip_fwht: bool = False, kernel_name: str | None = None) -> Sm120JitKernelSource:
     eff_plan = _resolve_plan(prog, plan)
-    eff_bm, eff_bn, eff_bk, eff_stages = _resolve_gemm_tile(eff_plan, bm, bn, bk, stages, def_bk=64, def_stages=2)
-    return _emit_parametric_tc_gemm(
-        prog, bm=eff_bm, bn=eff_bn, bk=eff_bk, stages=eff_stages, is_fp8=True, scale_mode=scale_mode,
-        out_bf16=out_bf16, epilogue_ops=epilogue_ops, skip_fwht=skip_fwht, kernel_name=kernel_name,
-        plan=eff_plan, swizzle_bits=swizzle_bits, swizzle_base=swizzle_base, swizzle_shift=swizzle_shift,
-    )
+    eff_bm, eff_bn, eff_bk, eff_stages = _resolve_gemm_tile(eff_plan, bm, bn, bk, stages)
+    return _emit_parametric_tc_gemm(prog, bm=eff_bm, bn=eff_bn, bk=eff_bk, stages=eff_stages, is_fp8=True, scale_mode=scale_mode, out_bf16=out_bf16, epilogue_ops=epilogue_ops, skip_fwht=skip_fwht, kernel_name=kernel_name, plan=eff_plan, swizzle_bits=swizzle_bits, swizzle_base=swizzle_base, swizzle_shift=swizzle_shift)
 
 
-def lower_tc_nvfp4_gemm_to_sm120_cuda(
-    prog: TileMonoidProgram | None = None, *, bm: int | None = None, bn: int | None = None, bk: int | None = None,
-    stages: int | None = None, plan: ParetoTilePlan | None = None,
-    swizzle_bits: int | None = None, swizzle_base: int | None = None, swizzle_shift: int | None = None,
-    epilogue_ops: Sequence[Any] = (), scale_mode: str = "none",
-    block_scale_ptx: bool = True, out_bf16: bool | None = None, skip_fwht: bool = False, kernel_name: str | None = None,
-) -> Sm120JitKernelSource:
+def lower_tc_nvfp4_gemm_to_sm120_cuda(prog: TileMonoidProgram | None = None, *, bm: int | None = None, bn: int | None = None, bk: int | None = None, stages: int | None = None, plan: ParetoTilePlan | None = None, swizzle_bits: int | None = None, swizzle_base: int | None = None, swizzle_shift: int | None = None, epilogue_ops: Sequence[Any] = (), scale_mode: str = "none", block_scale_ptx: bool = True, out_bf16: bool | None = None, skip_fwht: bool = False, kernel_name: str | None = None) -> Sm120JitKernelSource:
     eff_plan = _resolve_plan(prog, plan)
-    eff_bm, eff_bn, eff_bk, eff_stages = _resolve_gemm_tile(eff_plan, bm, bn, bk, stages, def_bk=128, def_stages=2)
-    return _emit_parametric_tc_gemm(
-        prog, bm=eff_bm, bn=eff_bn, bk=eff_bk, stages=eff_stages, is_nvfp4=True, block_scale_ptx=block_scale_ptx,
-        scale_mode=scale_mode, out_bf16=out_bf16, epilogue_ops=epilogue_ops, skip_fwht=skip_fwht, kernel_name=kernel_name,
-        plan=eff_plan, swizzle_bits=swizzle_bits, swizzle_base=swizzle_base, swizzle_shift=swizzle_shift,
-    )
+    eff_bm, eff_bn, eff_bk, eff_stages = _resolve_gemm_tile(eff_plan, bm, bn, bk, stages)
+    return _emit_parametric_tc_gemm(prog, bm=eff_bm, bn=eff_bn, bk=eff_bk, stages=eff_stages, is_nvfp4=True, block_scale_ptx=block_scale_ptx, scale_mode=scale_mode, out_bf16=out_bf16, epilogue_ops=epilogue_ops, skip_fwht=skip_fwht, kernel_name=kernel_name, plan=eff_plan, swizzle_bits=swizzle_bits, swizzle_base=swizzle_base, swizzle_shift=swizzle_shift)
 
 
-def lower_tc_splitk_gemm_to_sm120_cuda(
-    prog: TileMonoidProgram | None = None, *, split_k: int | None = None, bm: int | None = None, bn: int | None = None, bk: int | None = None,
-    stages: int | None = None, plan: ParetoTilePlan | None = None,
-    swizzle_bits: int | None = None, swizzle_base: int | None = None, swizzle_shift: int | None = None,
-    epilogue_ops: Sequence[Any] = (), out_bf16: bool | None = None,
-    weight_codec: CodecExpr | None = None, act_codomain: str | None = None, skip_fwht: bool = False, kernel_name: str | None = None,
-) -> tuple[Sm120JitKernelSource, Sm120JitKernelSource]:
+def lower_tc_splitk_gemm_to_sm120_cuda(prog: TileMonoidProgram | None = None, *, split_k: int | None = None, bm: int | None = None, bn: int | None = None, bk: int | None = None, stages: int | None = None, plan: ParetoTilePlan | None = None, swizzle_bits: int | None = None, swizzle_base: int | None = None, swizzle_shift: int | None = None, epilogue_ops: Sequence[Any] = (), out_bf16: bool | None = None, weight_codec: CodecExpr | None = None, act_codomain: str | None = None, skip_fwht: bool = False, kernel_name: str | None = None) -> tuple[Sm120JitKernelSource, Sm120JitKernelSource]:
     eff_plan = _resolve_plan(prog, plan)
     eff_wc = weight_codec if weight_codec is not None else (getattr(prog, "weight_codec", None) if prog is not None else None)
-    eff_sk = int(eff_plan.split_factor) if (split_k is None and eff_plan is not None) else int(4 if split_k is None else split_k)
-    if eff_sk < 2:
-        raise ValueError(f"split_k must be >= 2, got {eff_sk}")
-    eff_bm, eff_bn, eff_bk, eff_stages = _resolve_gemm_tile(eff_plan, bm, bn, bk, stages, def_bk=64 if eff_wc is not None else 32, def_stages=2)
-    s1 = _emit_parametric_tc_gemm(
-        prog, bm=eff_bm, bn=eff_bn, bk=eff_bk, stages=eff_stages, split_k=eff_sk, weight_codec=eff_wc,
-        act_codomain=act_codomain, out_bf16=False, skip_fwht=skip_fwht, kernel_name=(f"{kernel_name}_s1" if kernel_name else None),
-        plan=eff_plan, swizzle_bits=swizzle_bits, swizzle_base=swizzle_base, swizzle_shift=swizzle_shift,
-    )
-    s2 = _emit_splitk_reduce(sanitize_ident(f"{kernel_name or s1.kernel_name}_reduce"), _collect_epilogues(prog, epilogue_ops), _resolve_out_bf16(prog, out_bf16), eff_sk)
-    return s1, s2
+    eff_sk = int(eff_plan.split_factor if split_k is None else split_k)
+    if eff_sk < 2: raise ValueError(f"split_k must be >= 2, got {eff_sk}")
+    eff_bm, eff_bn, eff_bk, eff_stages = _resolve_gemm_tile(eff_plan, bm, bn, bk, stages)
+    s1 = _emit_parametric_tc_gemm(prog, bm=eff_bm, bn=eff_bn, bk=eff_bk, stages=eff_stages, split_k=eff_sk, weight_codec=eff_wc, act_codomain=act_codomain, out_bf16=False, skip_fwht=skip_fwht, kernel_name=(f"{kernel_name}_s1" if kernel_name else None), plan=eff_plan, swizzle_bits=swizzle_bits, swizzle_base=swizzle_base, swizzle_shift=swizzle_shift)
+    return s1, _emit_splitk_reduce(sanitize_ident(f"{kernel_name or s1.kernel_name}_reduce"), _collect_epilogues(prog, epilogue_ops), _resolve_out_bf16(prog, out_bf16), eff_sk)
 
 
 # ---- 3. Composable SM120 Tensor-Core FlashAttention Suite (Fwd, Paged, Split-KV, Dual-View, Bwd) ----
@@ -1518,38 +1287,14 @@ def _ep_wrap(val_expr: str, col_expr: str, idx_expr: str, has_ep: bool, ep_call_
 
 @dataclass(frozen=True)
 class _FaConfig:
-    bq: int
-    bkv: int
-    head_dim: int
-    causal: bool
-    causal_diag: int
-    window_size: int
-    softcap: float
-    scale: float
-    save_lse: bool
-    d16: int
-    k_tiles: int
-    d_n8: int
-    kv_n8: int
-    kv_k16: int
-    rows_per_it: int
-    load_iters: int
-    smem_it_bytes: int
-    row16_bytes: int
-    scale_l2: float
-    has_softcap: bool
-    has_window: bool
-
+    bq: int; bkv: int; head_dim: int; causal: bool; causal_diag: int; window_size: int; softcap: float; scale: float; save_lse: bool
+    d16: int; k_tiles: int; d_n8: int; kv_n8: int; kv_k16: int; rows_per_it: int; load_iters: int; smem_it_bytes: int; row16_bytes: int
+    scale_l2: float; has_softcap: bool; has_window: bool
 
 @dataclass(frozen=True)
 class _FaFwdCtx:
-    plan: ParetoTilePlan | None
-    cfg: _FaConfig
-    eff_eps: tuple[EpilogueOp, ...]
-    ep_fn_lines: list[str]
-    ep_params: list[tuple[str, str, str]]
-    ep_feats: list[str]
-    ep_call_suffix: str
+    plan: ParetoTilePlan; cfg: _FaConfig; eff_eps: tuple[EpilogueOp, ...]; ep_fn_lines: list[str]
+    ep_params: list[tuple[str, str, str]]; ep_feats: list[str]; ep_call_suffix: str
 
 
 def _resolve_fa_config(
@@ -1634,40 +1379,25 @@ def _fa_guard_features(cfg: _FaConfig, *, dynamic_diag: bool = False) -> list[st
     ]
 
 
-def _emit_fa_qk_mma_fn(fn_name: str, kv_n8: int, k_tiles: int, row16_bytes: int) -> list[str]:
-    return [
-        f"__device__ __forceinline__ void {fn_name}(float (&s)[{kv_n8}][4], const uint32_t (&rA)[{k_tiles}][4], const uint32_t (&sB_ld_base)[4]) {{",
-        f"    constexpr int NP_CNT = {kv_n8 // 2}, QK_STEPS = {k_tiles * (kv_n8 // 2)}; constexpr uint32_t ROW16_BYTES = {row16_bytes}U;",
-        "    uint32_t b0, b1, b2, b3, nb0, nb1, nb2, nb3; ldmatrix_x4_u32(b0, b1, b2, b3, sB_ld_base[0]);",
-        "    #pragma unroll\n    for (int step = 0; step < QK_STEPS; ++step) {",
-        "        const int kt = step / NP_CNT, np = step - kt * NP_CNT;",
-        "        if (step + 1 < QK_STEPS) { const int nkt = (step + 1) / NP_CNT, nnp = (step + 1) - nkt * NP_CNT; ldmatrix_x4_u32(nb0, nb1, nb2, nb3, sB_ld_base[nkt & 3] + static_cast<uint32_t>((nkt >> 2) * 128U + nnp * ROW16_BYTES)); }",
-        "        if (kt == 0) { mma_bf16_m16n8k16_zero(s[2*np][0], s[2*np][1], s[2*np][2], s[2*np][3], rA[0][0], rA[0][1], rA[0][2], rA[0][3], b0, b1); mma_bf16_m16n8k16_zero(s[2*np+1][0], s[2*np+1][1], s[2*np+1][2], s[2*np+1][3], rA[0][0], rA[0][1], rA[0][2], rA[0][3], b2, b3); }",
-        "        else { mma_bf16_m16n8k16(s[2*np][0], s[2*np][1], s[2*np][2], s[2*np][3], rA[kt][0], rA[kt][1], rA[kt][2], rA[kt][3], b0, b1); mma_bf16_m16n8k16(s[2*np+1][0], s[2*np+1][1], s[2*np+1][2], s[2*np+1][3], rA[kt][0], rA[kt][1], rA[kt][2], rA[kt][3], b2, b3); }",
-        "        b0 = nb0; b1 = nb1; b2 = nb2; b3 = nb3;",
-        "    }",
-        "}",
-    ]
-
-
-def _emit_fa_pv_mma_fn(fn_name: str, d_n8: int, kv_k16: int, row16_bytes: int, *, zero_init: bool = False) -> list[str]:
+def _emit_fa_mma_fn(fn_name: str, out_n8: int, k_steps: int, row16_bytes: int, *, trans_b: bool, zero_init: bool) -> list[str]:
+    ld = "ldmatrix_x4_trans_u32" if trans_b else "ldmatrix_x4_u32"
+    off_expr = "sB_base[np_n & 3] + static_cast<uint32_t>((np_n >> 2) * 128U + nk * ROW16_BYTES)" if trans_b else "sB_base[nk & 3] + static_cast<uint32_t>((nk >> 2) * 128U + np_n * ROW16_BYTES)"
     mma_lines = (
         [
-            "        if (ks == 0) { mma_bf16_m16n8k16_zero(rO[2*dp][0], rO[2*dp][1], rO[2*dp][2], rO[2*dp][3], p[0][0], p[0][1], p[0][2], p[0][3], b0, b1); mma_bf16_m16n8k16_zero(rO[2*dp+1][0], rO[2*dp+1][1], rO[2*dp+1][2], rO[2*dp+1][3], p[0][0], p[0][1], p[0][2], p[0][3], b2, b3); }",
-            "        else { mma_bf16_m16n8k16(rO[2*dp][0], rO[2*dp][1], rO[2*dp][2], rO[2*dp][3], p[ks][0], p[ks][1], p[ks][2], p[ks][3], b0, b1); mma_bf16_m16n8k16(rO[2*dp+1][0], rO[2*dp+1][1], rO[2*dp+1][2], rO[2*dp+1][3], p[ks][0], p[ks][1], p[ks][2], p[ks][3], b2, b3); }",
-        ]
-        if zero_init else [
-            "        mma_bf16_m16n8k16(rO[2*dp][0], rO[2*dp][1], rO[2*dp][2], rO[2*dp][3], p[ks][0], p[ks][1], p[ks][2], p[ks][3], b0, b1);",
-            "        mma_bf16_m16n8k16(rO[2*dp+1][0], rO[2*dp+1][1], rO[2*dp+1][2], rO[2*dp+1][3], p[ks][0], p[ks][1], p[ks][2], p[ks][3], b2, b3);",
+            "        if (ks == 0) { mma_bf16_m16n8k16_zero(acc[2*np][0], acc[2*np][1], acc[2*np][2], acc[2*np][3], rA[0][0], rA[0][1], rA[0][2], rA[0][3], b0, b1); mma_bf16_m16n8k16_zero(acc[2*np+1][0], acc[2*np+1][1], acc[2*np+1][2], acc[2*np+1][3], rA[0][0], rA[0][1], rA[0][2], rA[0][3], b2, b3); }",
+            "        else { mma_bf16_m16n8k16(acc[2*np][0], acc[2*np][1], acc[2*np][2], acc[2*np][3], rA[ks][0], rA[ks][1], rA[ks][2], rA[ks][3], b0, b1); mma_bf16_m16n8k16(acc[2*np+1][0], acc[2*np+1][1], acc[2*np+1][2], acc[2*np+1][3], rA[ks][0], rA[ks][1], rA[ks][2], rA[ks][3], b2, b3); }",
+        ] if zero_init else [
+            "        mma_bf16_m16n8k16(acc[2*np][0], acc[2*np][1], acc[2*np][2], acc[2*np][3], rA[ks][0], rA[ks][1], rA[ks][2], rA[ks][3], b0, b1);",
+            "        mma_bf16_m16n8k16(acc[2*np+1][0], acc[2*np+1][1], acc[2*np+1][2], acc[2*np+1][3], rA[ks][0], rA[ks][1], rA[ks][2], rA[ks][3], b2, b3);",
         ]
     )
     return [
-        f"__device__ __forceinline__ void {fn_name}(float (&rO)[{d_n8}][4], const uint32_t (&p)[{kv_k16}][4], const uint32_t (&sV_ld_base)[4]) {{",
-        f"    constexpr int DP_CNT = {d_n8 // 2}, PV_STEPS = {kv_k16 * (d_n8 // 2)}; constexpr uint32_t ROW16_BYTES = {row16_bytes}U;",
-        "    uint32_t b0, b1, b2, b3, nb0, nb1, nb2, nb3; ldmatrix_x4_trans_u32(b0, b1, b2, b3, sV_ld_base[0]);",
-        "    #pragma unroll\n    for (int step = 0; step < PV_STEPS; ++step) {",
-        "        const int ks = step / DP_CNT, dp = step - ks * DP_CNT;",
-        "        if (step + 1 < PV_STEPS) { const int nks = (step + 1) / DP_CNT, ndp = (step + 1) - nks * DP_CNT; ldmatrix_x4_trans_u32(nb0, nb1, nb2, nb3, sV_ld_base[ndp & 3] + static_cast<uint32_t>((ndp >> 2) * 128U + nks * ROW16_BYTES)); }",
+        f"__device__ __forceinline__ void {fn_name}(float (&acc)[{out_n8}][4], const uint32_t (&rA)[{k_steps}][4], const uint32_t (&sB_base)[4]) {{",
+        f"    constexpr int NP_CNT = {out_n8 // 2}, STEPS = {k_steps * (out_n8 // 2)}; constexpr uint32_t ROW16_BYTES = {row16_bytes}U;",
+        f"    uint32_t b0, b1, b2, b3, nb0, nb1, nb2, nb3; {ld}(b0, b1, b2, b3, sB_base[0]);",
+        "    #pragma unroll\n    for (int step = 0; step < STEPS; ++step) {",
+        "        const int ks = step / NP_CNT, np = step - ks * NP_CNT;",
+        f"        if (step + 1 < STEPS) {{ const int nk = (step + 1) / NP_CNT, np_n = (step + 1) - nk * NP_CNT; {ld}(nb0, nb1, nb2, nb3, {off_expr}); }}",
         *mma_lines,
         "        b0 = nb0; b1 = nb1; b2 = nb2; b3 = nb3;",
         "    }",
@@ -1821,7 +1551,7 @@ def _emit_fa_standard_tile_body(cfg: _FaConfig, *, is_inner: bool, qk_fn: str, p
 def _emit_fa_3zone_loop(
     *, swz_fn: str, ptr_inits: list[str], first_tile_inner: str, first_tile_bound: str,
     advance_line: str, bound_body: list[str], inner_body: list[str],
-    pre_ld_lines: list[str] = [], dual_u: bool = False,
+    pre_ld_lines: Sequence[str] = (), dual_u: bool = False,
 ) -> list[str]:
     """Emit shared 3-zone ``[t_beg..inner_beg, inner_beg..inner_end, inner_end..t_end]`` KV loop."""
     return [
@@ -1978,8 +1708,8 @@ __device__ __forceinline__ int32_t mr_round_div(int32_t v, int32_t b) {
         "              int32_t cn = nc_e[e] * RW + v;",
         "              if (cn >= N) continue;",
         "              float val = f_acc[e][u][v] * sa_v * SW[cn];",
-        f"              {'val = tc_epilogue(val, static_cast<int64_t>(rm) * N + cn, cn' + ep_call + ');' if ep_fn else ''}",
-        f"              O[static_cast<int64_t>(rm) * N + cn] = {'f32_to_bf16(val)' if eff_out_bf16 else 'val'};",
+        f"              {'val = tc_apply_ep(val, cn, static_cast<int64_t>(rm) * N + cn' + ep_call + ');' if ep_fn else ''}",
+        f"              O[static_cast<int64_t>(rm) * N + cn] = {'f32_to_bf16_rn(val)' if eff_out_bf16 else 'val'};",
         "            }",
         "          }",
         "        }",
@@ -1987,9 +1717,9 @@ __device__ __forceinline__ int32_t mr_round_div(int32_t v, int32_t b) {
         "    }",
         "}",
     ]
-    return _build_tc_source(
+    return _build_jit_source(
         kernel_name=kname, helpers=[TC_NVRTC_PRELUDE, s8_helper, *ep_fn], body_lines=body,
-        kernel_kind="tc_mixed_radix_s8_gemm", monoid_kind="sum",
+        program_kind="tc_mixed_radix_s8_gemm", monoid_kind="sum",
         tile_config=(("bm", bm), ("bn", bn), ("bk", bk), ("stages", stages), ("row_pack", ra), ("col_pack", rw), ("base_a", ba), ("base_w", bw), ("k_window", kw)),
         epilogue_ops=eff_eps, params=params, default_block=(128, 1, 1), smem_bytes=0,
         features=["mma.sync.m16n8k32.s8", f"mixed_radix_{ra}x{rw}", f"base_a={ba}", f"base_w={bw}", f"k_window={kw}", *ep_feats],
@@ -2006,37 +1736,77 @@ def _emit_fa_fwd_kernel(
 ) -> Sm120JitKernelSource:
     """Composable forward TC-FlashAttention kernel assembler."""
     cfg = ctx.cfg
-    smem_bytes = smem_tiles * cfg.bkv * cfg.d16 * 16
-    swz_fn_decl, swz_tag = emit_smem_swizzle_fn(
-        swz_fn_name, _build_smem_layout(cfg.bkv, cfg.head_dim, 2, plan=ctx.plan, swizzle_bits=swizzle_bits, swizzle_base=swizzle_base, swizzle_shift=swizzle_shift)
-    )
-    ep_fn = [] if partial_f32 else ctx.ep_fn_lines
-    ep_suf = "" if partial_f32 else ctx.ep_call_suffix
-    eff_eps = () if partial_f32 else ctx.eff_eps
-    sig_params = ",\n    ".join(p[0] for p in params)
+    swz_fn_decl, swz_tag = emit_smem_swizzle_fn(swz_fn_name, _build_smem_layout(cfg.bkv, cfg.head_dim, 2, plan=ctx.plan, swizzle_bits=swizzle_bits, swizzle_base=swizzle_base, swizzle_shift=swizzle_shift))
+    ep_fn, ep_suf, eff_eps = ([], "", ()) if partial_f32 else (ctx.ep_fn_lines, ctx.ep_call_suffix, ctx.eff_eps)
     helpers = [
         TC_NVRTC_PRELUDE, swz_fn_decl, *extra_helpers, *ep_fn,
-        *_emit_fa_qk_mma_fn(qk_fn_name, cfg.kv_n8, cfg.k_tiles, cfg.row16_bytes),
-        *_emit_fa_pv_mma_fn(pv_fn_name, cfg.d_n8, cfg.kv_k16, cfg.row16_bytes),
+        *_emit_fa_mma_fn(qk_fn_name, cfg.kv_n8, cfg.k_tiles, cfg.row16_bytes, trans_b=False, zero_init=True),
+        *_emit_fa_mma_fn(pv_fn_name, cfg.d_n8, cfg.kv_k16, cfg.row16_bytes, trans_b=True, zero_init=False),
     ]
     body_lines = [
-        f'extern "C" __global__ void __launch_bounds__(128)\n{kname}(\n    {sig_params}) {{',
-        f"    constexpr int BQ = {cfg.bq}, BKV = {cfg.bkv}, HEAD_DIM = {cfg.head_dim};",
-        *extra_constexprs,
+        f'extern "C" __global__ void __launch_bounds__(128)\n{kname}(\n    ' + ",\n    ".join(p[0] for p in params) + ") {",
+        f"    constexpr int BQ = {cfg.bq}, BKV = {cfg.bkv}, HEAD_DIM = {cfg.head_dim};", *extra_constexprs,
         f"    constexpr int D16 = {cfg.d16}, K_TILES = {cfg.k_tiles}, D_N8 = {cfg.d_n8}, KV_N8 = {cfg.kv_n8}, KV_K16 = {cfg.kv_k16};",
         f"    constexpr int ROWS_PER_IT = {cfg.rows_per_it}, LOAD_ITERS = {cfg.load_iters}; constexpr uint32_t SMEM_IT_BYTES = {cfg.smem_it_bytes}U;",
-        "    extern __shared__ u128_t smem_raw[];",
-        *smem_decls, *header_setup, *main_loop_lines,
+        "    extern __shared__ u128_t smem_raw[];", *smem_decls, *header_setup, *main_loop_lines,
         *_emit_fa_output_store(cfg, batch_var=batch_var, has_ep=bool(ep_fn), ep_call_suffix=ep_suf, partial_f32=partial_f32),
         "}",
     ]
-    fa_outs = tuple(p[1] for p in params if p[2] == "ptr" and p[1] in ("O", "O_partial", "LSE", "LSE_partial"))
-    return _build_tc_source(
-        kernel_name=kname, helpers=helpers, body_lines=body_lines, kernel_kind=kernel_kind, monoid_kind="online_softmax",
-        tile_config=tile_config, epilogue_ops=eff_eps, params=params, default_block=(128, 1, 1), smem_bytes=smem_bytes,
+    return _build_jit_source(
+        kernel_name=kname, helpers=helpers, body_lines=body_lines, program_kind=kernel_kind, monoid_kind="online_softmax",
+        tile_config=tile_config, epilogue_ops=eff_eps, params=params, default_block=(128, 1, 1), smem_bytes=smem_tiles * cfg.bkv * cfg.d16 * 16,
         features=[swz_tag if f == "__SWZ_TAG__" else f for f in features],
         stage_role="tc_splitkv_fa_s1" if kernel_kind == "tc_splitkv_fa_s1" else "tc_fa",
-        output_param_names=fa_outs, weight_param_names=(),
+        output_param_names=tuple(p[1] for p in params if p[2] == "ptr" and p[1] in ("O", "O_partial", "LSE", "LSE_partial")), weight_param_names=(),
+    )
+
+
+def _emit_standard_fa_stage1(
+    ctx: _FaFwdCtx, *, kname: str, pfx: str, split_kv: int | None, extra_helpers: Sequence[str] = (),
+    extra_feats: Sequence[str] = (), extra_tcfg: tuple[tuple[str, Any], ...] = (),
+    swizzle_bits: int | None = None, swizzle_base: int | None = None, swizzle_shift: int | None = None,
+) -> Sm120JitKernelSource:
+    cfg, is_skv = ctx.cfg, split_kv is not None
+    swz, qk, pv = f"{pfx}_swz16", f"{pfx}_qk_mma", f"{pfx}_pv_mma"
+    params: list[tuple[str, str, str]] = [
+        ("const uint16_t* __restrict__ Q", "Q", "ptr"), ("const uint16_t* __restrict__ K", "K", "ptr"), ("const uint16_t* __restrict__ V", "V", "ptr"),
+        *(
+            [("float* __restrict__ O_partial", "O_partial", "ptr"), ("float* __restrict__ LSE_partial", "LSE_partial", "ptr")]
+            if is_skv else [("uint16_t* __restrict__ O", "O", "ptr"), *([("float* __restrict__ LSE", "LSE", "ptr")] if cfg.save_lse else [])]
+        ),
+        ("int32_t batch", "batch", "i32"), ("int32_t Q_len", "Q_len", "i32"), ("int32_t KV_len", "KV_len", "i32"),
+        *([] if is_skv else ctx.ep_params),
+    ]
+    header_setup = [
+        "    const int32_t q0 = static_cast<int32_t>(blockIdx.x) * BQ, sp = static_cast<int32_t>(blockIdx.y), b = static_cast<int32_t>(blockIdx.z);\n    if (b >= batch || sp >= SPLIT_KV || q0 >= Q_len) return;"
+        if is_skv else "    const int32_t q0 = static_cast<int32_t>(blockIdx.x) * BQ, b = static_cast<int32_t>(blockIdx.y);\n    if (b >= batch || q0 >= Q_len) return;",
+        *_emit_fa_common_thread_and_ro_init(),
+        "    const uint16_t* Q_b = Q + static_cast<int64_t>(b) * Q_len * HEAD_DIM, *K_b = K + static_cast<int64_t>(b) * KV_len * HEAD_DIM, *V_b = V + static_cast<int64_t>(b) * KV_len * HEAD_DIM;",
+        "    const int64_t part_bh = static_cast<int64_t>(sp) * batch + b; float* O_part_b = O_partial + part_bh * Q_len * HEAD_DIM, *LSE_part_b = LSE_partial + part_bh * Q_len;"
+        if is_skv else "    uint16_t* O_b = O + static_cast<int64_t>(b) * Q_len * HEAD_DIM;",
+        f"    const uint32_t sK_base_u32 = cvta_shared_u32(&sK[ld_r0 * D16 + {swz}(ld_r0, ld_c16)]), sV_base_u32 = cvta_shared_u32(&sV[ld_r0 * D16 + {swz}(ld_r0, ld_c16)]);",
+        "    const int64_t kv_row_step = static_cast<int64_t>(ROWS_PER_IT) * HEAD_DIM, kv_tile_step = static_cast<int64_t>(BKV) * HEAD_DIM;",
+        *_emit_fa_kv_cp_async_lambdas("load_kv_inner", "load_kv_bound", "K_b"),
+        *([] if is_skv else _emit_fa_q_stage_and_ldmatrix(swz)),
+        *_emit_fa_ro_zero_init(), *_emit_fa_kv_bounds(cfg, split_kv=split_kv),
+    ]
+    sp_v = "sp_u" if is_skv else "sp"
+    main_loop = _emit_fa_3zone_loop(
+        swz_fn=swz, pre_ld_lines=_emit_fa_q_stage_and_ldmatrix(swz, indent="        ") if is_skv else (),
+        ptr_inits=["        const uint16_t* gK_cur = K_b + static_cast<int64_t>(t_beg * BKV + ld_r0) * HEAD_DIM + ld_c16 * 8;", "        const uint16_t* gV_cur = V_b + static_cast<int64_t>(t_beg * BKV + ld_r0) * HEAD_DIM + ld_c16 * 8;"],
+        first_tile_inner="load_kv_inner(sK_base_u32, gK_cur, kv_row_step);", first_tile_bound="load_kv_bound(sK_base_u32, gK_cur, kv_row_step, t_beg * BKV, KV_len);",
+        advance_line="gK_cur += kv_tile_step;",
+        bound_body=_emit_fa_standard_tile_body(cfg, is_inner=False, qk_fn=qk, pv_fn=pv, sp_var=sp_v),
+        inner_body=_emit_fa_standard_tile_body(cfg, is_inner=True, qk_fn=qk, pv_fn=pv, sp_var=sp_v),
+    )
+    base_tcfg = (("bq", cfg.bq), ("bkv", cfg.bkv), ("head_dim", cfg.head_dim), ("causal", cfg.causal), ("causal_diag", cfg.causal_diag), ("window_size", cfg.window_size), ("softcap", cfg.softcap), ("scale", cfg.scale))
+    return _emit_fa_fwd_kernel(
+        ctx, kname=kname, kernel_kind="tc_splitkv_fa_s1" if is_skv else "tc_fa", swz_fn_name=swz, qk_fn_name=qk, pv_fn_name=pv,
+        smem_tiles=2, params=params, extra_constexprs=[f"    constexpr int SPLIT_KV = {split_kv};"] if is_skv else [],
+        smem_decls=["    u128_t* sK = smem_raw; u128_t* sV = smem_raw + BKV * D16;"], header_setup=header_setup, main_loop_lines=main_loop, batch_var="b",
+        tile_config=((("split_kv", split_kv),) + base_tcfg) if is_skv else (base_tcfg + (("save_lse", cfg.save_lse), *extra_tcfg)),
+        features=["mma.sync.m16n8k16.bf16.qk", "mma.sync.m16n8k16.bf16.pv", "ldmatrix.m8n8.x4", "ldmatrix.m8n8.x4.trans", "cp.async.kv_double_buf", "__SWZ_TAG__", *(["empty_partition_neginf_safe", f"split_kv={split_kv}"] if is_skv else []), f"head_dim={cfg.head_dim}", f"tile={cfg.bq}x{cfg.bkv}", *_fa_guard_features(cfg), *extra_feats],
+        partial_f32=is_skv, swizzle_bits=swizzle_bits, swizzle_base=swizzle_base, swizzle_shift=swizzle_shift, extra_helpers=extra_helpers,
     )
 
 
@@ -2047,56 +1817,13 @@ def lower_tc_fa_to_sm120_cuda(
     plan: ParetoTilePlan | None = None, swizzle_bits: int | None = None, swizzle_base: int | None = None, swizzle_shift: int | None = None,
     kv_codec: CodecExpr | None = None,
 ) -> Sm120JitKernelSource:
-    """Lower a ``TileMonoidProgram`` ``ReduceNode(online_softmax)`` into SM120 TC FlashAttention."""
+    """Lower a ``TileMonoidProgram`` ``MonoidFoldNode(online_softmax)`` into SM120 TC FlashAttention."""
     ctx = _prepare_fa_fwd(prog, bq=bq, bkv=bkv, head_dim=head_dim, causal=causal, softcap=softcap, window_size=window_size, scale=scale, causal_diag=causal_diag, save_lse=save_lse, epilogue_ops=epilogue_ops, plan=plan, default_save_lse=True)
     cfg = ctx.cfg
     eff_kvc = kv_codec if kv_codec is not None else (getattr(prog, "kv_codec", None) if prog is not None else None)
-    kv_extra_helpers: list[str] = []
-    kv_feats: list[str] = []
-    if eff_kvc is not None:
-        kv_micro = lower_codec_expr(eff_kvc, direction="decode", skip_fwht=bool(getattr(eff_kvc, "basis_hoisted_qk", True)))
-        kv_extra_helpers.extend([NVRTC_FP16_HELPERS, FP8_FP4_CONVERT_HELPERS, emit_codec_cuda(kv_micro, "tc_fa_kv_codec_decode")])
-        kv_feats.append(f"kv_codec:{eff_kvc.label()}")
+    kv_helpers, kv_feats = ([NVRTC_FP16_HELPERS, FP8_FP4_CONVERT_HELPERS, emit_codec_cuda(lower_codec_expr(eff_kvc, direction="decode", skip_fwht=bool(getattr(eff_kvc, "basis_hoisted_qk", True))), "tc_fa_kv_codec_decode")], [f"kv_codec:{eff_kvc.label()}"]) if eff_kvc is not None else ([], [])
     kname = sanitize_ident(kernel_name or f"sm120_tc_fa_{prog.name if prog is not None else 'fa'}_{'_'.join([f'd{cfg.head_dim}', f'q{cfg.bq}kv{cfg.bkv}', *_fa_guard_tags(cfg, eff_eps=ctx.eff_eps)])}")
-    params: list[tuple[str, str, str]] = [
-        ("const uint16_t* __restrict__ Q", "Q", "ptr"), ("const uint16_t* __restrict__ K", "K", "ptr"),
-        ("const uint16_t* __restrict__ V", "V", "ptr"), ("uint16_t* __restrict__ O", "O", "ptr"),
-        *([("float* __restrict__ LSE", "LSE", "ptr")] if cfg.save_lse else []),
-        ("int32_t batch", "batch", "i32"), ("int32_t Q_len", "Q_len", "i32"), ("int32_t KV_len", "KV_len", "i32"), *ctx.ep_params,
-    ]
-    header_setup = [
-        "    const int32_t q0 = static_cast<int32_t>(blockIdx.x) * BQ, b = static_cast<int32_t>(blockIdx.y);",
-        "    if (b >= batch || q0 >= Q_len) return;",
-        *_emit_fa_common_thread_and_ro_init(),
-        "    const uint16_t* Q_b = Q + static_cast<int64_t>(b) * Q_len * HEAD_DIM, *K_b = K + static_cast<int64_t>(b) * KV_len * HEAD_DIM, *V_b = V + static_cast<int64_t>(b) * KV_len * HEAD_DIM;",
-        "    uint16_t* O_b = O + static_cast<int64_t>(b) * Q_len * HEAD_DIM;",
-        "    const uint32_t sK_base_u32 = cvta_shared_u32(&sK[ld_r0 * D16 + tc_fa_swz16(ld_r0, ld_c16)]), sV_base_u32 = cvta_shared_u32(&sV[ld_r0 * D16 + tc_fa_swz16(ld_r0, ld_c16)]);",
-        "    const int64_t kv_row_step = static_cast<int64_t>(ROWS_PER_IT) * HEAD_DIM, kv_tile_step = static_cast<int64_t>(BKV) * HEAD_DIM;",
-        *_emit_fa_kv_cp_async_lambdas("load_kv_inner", "load_kv_bound", "K_b"),
-        *_emit_fa_q_stage_and_ldmatrix("tc_fa_swz16"),
-        *_emit_fa_ro_zero_init(),
-        *_emit_fa_kv_bounds(cfg),
-    ]
-    main_loop = _emit_fa_3zone_loop(
-        swz_fn="tc_fa_swz16",
-        ptr_inits=[
-            "        const uint16_t* gK_cur = K_b + static_cast<int64_t>(t_beg * BKV + ld_r0) * HEAD_DIM + ld_c16 * 8;",
-            "        const uint16_t* gV_cur = V_b + static_cast<int64_t>(t_beg * BKV + ld_r0) * HEAD_DIM + ld_c16 * 8;",
-        ],
-        first_tile_inner="load_kv_inner(sK_base_u32, gK_cur, kv_row_step);",
-        first_tile_bound="load_kv_bound(sK_base_u32, gK_cur, kv_row_step, t_beg * BKV, KV_len);",
-        advance_line="gK_cur += kv_tile_step;",
-        bound_body=_emit_fa_standard_tile_body(cfg, is_inner=False, qk_fn="tc_fa_qk_mma", pv_fn="tc_fa_pv_mma"),
-        inner_body=_emit_fa_standard_tile_body(cfg, is_inner=True, qk_fn="tc_fa_qk_mma", pv_fn="tc_fa_pv_mma"),
-    )
-    return _emit_fa_fwd_kernel(
-        ctx, kname=kname, kernel_kind="tc_fa", swz_fn_name="tc_fa_swz16", qk_fn_name="tc_fa_qk_mma", pv_fn_name="tc_fa_pv_mma",
-        smem_tiles=2, params=params, extra_constexprs=[], smem_decls=["    u128_t* sK = smem_raw; u128_t* sV = smem_raw + BKV * D16;"],
-        header_setup=header_setup, main_loop_lines=main_loop, batch_var="b",
-        tile_config=(("bq", cfg.bq), ("bkv", cfg.bkv), ("head_dim", cfg.head_dim), ("causal", cfg.causal), ("causal_diag", cfg.causal_diag), ("window_size", cfg.window_size), ("softcap", cfg.softcap), ("scale", cfg.scale), ("save_lse", cfg.save_lse), *( (("kv_codec", eff_kvc.label()),) if eff_kvc is not None else () )),
-        features=["mma.sync.m16n8k16.bf16.qk", "mma.sync.m16n8k16.bf16.pv", "ldmatrix.m8n8.x4", "ldmatrix.m8n8.x4.trans", "cp.async.kv_double_buf", "__SWZ_TAG__", f"head_dim={cfg.head_dim}", f"tile={cfg.bq}x{cfg.bkv}", *_fa_guard_features(cfg), *(["save_lse"] if cfg.save_lse else []), *kv_feats, *ctx.ep_feats],
-        swizzle_bits=swizzle_bits, swizzle_base=swizzle_base, swizzle_shift=swizzle_shift, extra_helpers=kv_extra_helpers,
-    )
+    return _emit_standard_fa_stage1(ctx, kname=kname, pfx="tc_fa", split_kv=None, extra_helpers=kv_helpers, extra_feats=[*(["save_lse"] if cfg.save_lse else []), *kv_feats, *ctx.ep_feats], extra_tcfg=(("kv_codec", eff_kvc.label()),) if eff_kvc is not None else (), swizzle_bits=swizzle_bits, swizzle_base=swizzle_base, swizzle_shift=swizzle_shift)
 
 
 def lower_tc_fa_bwd_to_sm120_cuda(
@@ -2144,8 +1871,8 @@ def lower_tc_fa_bwd_to_sm120_cuda(
     helpers = [
         TC_NVRTC_PRELUDE, bwd_swz_decl,
         emit_warp_reduce_helper("tc_bwd_warp_sum", "sum", _SM120_FULL_WARP_XOR_MASKS_DESC),
-        *_emit_fa_qk_mma_fn("tc_fa_bwd_qk_mma", cfg.kv_n8, cfg.k_tiles, cfg.row16_bytes),
-        *_emit_fa_pv_mma_fn("tc_fa_bwd_dq_mma", cfg.d_n8, cfg.kv_k16, cfg.row16_bytes, zero_init=True),
+        *_emit_fa_mma_fn("tc_fa_bwd_qk_mma", cfg.kv_n8, cfg.k_tiles, cfg.row16_bytes, trans_b=False, zero_init=True),
+        *_emit_fa_mma_fn("tc_fa_bwd_dq_mma", cfg.d_n8, cfg.kv_k16, cfg.row16_bytes, trans_b=True, zero_init=True),
         f"__device__ __forceinline__ void tc_fa_bwd_dkv_mma(float (&rAcc)[{cfg.d_n8}][4], uint32_t sMatT_base, const uint32_t (&sB_trans_base)[4]) {{",
         f"    constexpr int DP_CNT = {cfg.d_n8 // 2}; constexpr uint32_t ROW16_BYTES = {cfg.row16_bytes}U, P_ROW16_BYTES = {p_row16_bytes}U;",
         f"    #pragma unroll\n    for (int qs = 0; qs < {q_k16}; ++qs) {{",
@@ -2250,8 +1977,8 @@ def lower_tc_fa_bwd_to_sm120_cuda(
         *([f"window({cfg.window_size})"] if cfg.has_window else []),
         *([f"softcap_deriv({cfg.softcap:g})"] if cfg.has_softcap else []),
     ]
-    return _build_tc_source(
-        kernel_name=kname, helpers=helpers, body_lines=body, kernel_kind="tc_fa_bwd", monoid_kind="online_softmax",
+    return _build_jit_source(
+        kernel_name=kname, helpers=helpers, body_lines=body, program_kind="tc_fa_bwd", monoid_kind="online_softmax",
         tile_config=(("bq", eff_bq), ("bkv", eff_bkv), ("head_dim", cfg.head_dim), ("causal", cfg.causal), ("causal_diag", cfg.causal_diag), ("window_size", cfg.window_size), ("softcap", cfg.softcap), ("scale", cfg.scale)),
         epilogue_ops=(), params=params, default_block=(128, 1, 1), smem_bytes=smem_bytes, features=feats,
         stage_role="tc_fa_bwd", output_param_names=("dQ", "dK", "dV"), weight_param_names=(),
@@ -2348,52 +2075,12 @@ def lower_tc_splitkv_fa_to_sm120_cuda(
     """Lower 2-stage Split-KV SM120 Tensor-Core FlashDecoding (``C1_ONLINE_SOFTMAX``)."""
     ctx = _prepare_fa_fwd(prog, bq=bq, bkv=bkv, head_dim=head_dim, causal=causal, softcap=softcap, window_size=window_size, scale=scale, causal_diag=causal_diag, save_lse=save_lse, epilogue_ops=epilogue_ops, plan=plan, default_save_lse=True)
     cfg = ctx.cfg
-    eff_skv = int(ctx.plan.split_factor) if (split_kv is None and ctx.plan is not None) else int(4 if split_kv is None else split_kv)
-    if eff_skv < 1:
-        raise ValueError(f"split_kv must be >= 1, got split_kv={split_kv}")
+    eff_skv = int(ctx.plan.split_factor if split_kv is None else split_kv)
+    if eff_skv < 1: raise ValueError(f"split_kv must be >= 1, got split_kv={split_kv}")
     kbase = sanitize_ident(kernel_name or f"sm120_tc_splitkv_{prog.name if prog is not None else 'fa'}_{'_'.join([f'skv{eff_skv}', f'd{cfg.head_dim}', f'q{cfg.bq}kv{cfg.bkv}', *_fa_guard_tags(cfg, include_lse=False)])}")
     s1_name, s2_name = sanitize_ident(f"{kbase}_s1_partial"), sanitize_ident(f"{kbase}_s2_combine")
-
-    s1_params: list[tuple[str, str, str]] = [
-        ("const uint16_t* __restrict__ Q", "Q", "ptr"), ("const uint16_t* __restrict__ K", "K", "ptr"),
-        ("const uint16_t* __restrict__ V", "V", "ptr"), ("float* __restrict__ O_partial", "O_partial", "ptr"),
-        ("float* __restrict__ LSE_partial", "LSE_partial", "ptr"),
-        ("int32_t batch", "batch", "i32"), ("int32_t Q_len", "Q_len", "i32"), ("int32_t KV_len", "KV_len", "i32"),
-    ]
-    header_setup = [
-        "    const int32_t q0 = static_cast<int32_t>(blockIdx.x) * BQ, sp = static_cast<int32_t>(blockIdx.y), b = static_cast<int32_t>(blockIdx.z);",
-        "    if (b >= batch || sp >= SPLIT_KV || q0 >= Q_len) return;",
-        *_emit_fa_common_thread_and_ro_init(),
-        "    const uint16_t* Q_b = Q + static_cast<int64_t>(b) * Q_len * HEAD_DIM, *K_b = K + static_cast<int64_t>(b) * KV_len * HEAD_DIM, *V_b = V + static_cast<int64_t>(b) * KV_len * HEAD_DIM;",
-        "    const int64_t part_bh = static_cast<int64_t>(sp) * batch + b; float* O_part_b = O_partial + part_bh * Q_len * HEAD_DIM, *LSE_part_b = LSE_partial + part_bh * Q_len;",
-        "    const uint32_t sK_base_u32 = cvta_shared_u32(&sK[ld_r0 * D16 + tc_skv_swz16(ld_r0, ld_c16)]), sV_base_u32 = cvta_shared_u32(&sV[ld_r0 * D16 + tc_skv_swz16(ld_r0, ld_c16)]);",
-        "    const int64_t kv_row_step = static_cast<int64_t>(ROWS_PER_IT) * HEAD_DIM, kv_tile_step = static_cast<int64_t>(BKV) * HEAD_DIM;",
-        *_emit_fa_kv_cp_async_lambdas("load_kv_inner", "load_kv_bound", "K_b"),
-        *_emit_fa_ro_zero_init(),
-        *_emit_fa_kv_bounds(cfg, split_kv=eff_skv),
-    ]
-    main_loop = _emit_fa_3zone_loop(
-        swz_fn="tc_skv_swz16",
-        pre_ld_lines=_emit_fa_q_stage_and_ldmatrix("tc_skv_swz16", indent="        "),
-        ptr_inits=[
-            "        const uint16_t* gK_cur = K_b + static_cast<int64_t>(t_beg * BKV + ld_r0) * HEAD_DIM + ld_c16 * 8;",
-            "        const uint16_t* gV_cur = V_b + static_cast<int64_t>(t_beg * BKV + ld_r0) * HEAD_DIM + ld_c16 * 8;",
-        ],
-        first_tile_inner="load_kv_inner(sK_base_u32, gK_cur, kv_row_step);",
-        first_tile_bound="load_kv_bound(sK_base_u32, gK_cur, kv_row_step, t_beg * BKV, KV_len);",
-        advance_line="gK_cur += kv_tile_step;",
-        bound_body=_emit_fa_standard_tile_body(cfg, is_inner=False, qk_fn="tc_skv_qk_mma", pv_fn="tc_skv_pv_mma", sp_var="sp_u"),
-        inner_body=_emit_fa_standard_tile_body(cfg, is_inner=True, qk_fn="tc_skv_qk_mma", pv_fn="tc_skv_pv_mma", sp_var="sp_u"),
-    )
     common_feats = [f"split_kv={eff_skv}", f"head_dim={cfg.head_dim}", f"tile={cfg.bq}x{cfg.bkv}", *_fa_guard_features(cfg)]
-    stage1 = _emit_fa_fwd_kernel(
-        ctx, kname=s1_name, kernel_kind="tc_splitkv_fa_s1", swz_fn_name="tc_skv_swz16", qk_fn_name="tc_skv_qk_mma", pv_fn_name="tc_skv_pv_mma",
-        smem_tiles=2, params=s1_params, extra_constexprs=[f"    constexpr int SPLIT_KV = {eff_skv};"],
-        smem_decls=["    u128_t* sK = smem_raw; u128_t* sV = smem_raw + BKV * D16;"], header_setup=header_setup, main_loop_lines=main_loop, batch_var="b",
-        tile_config=(("split_kv", eff_skv), ("bq", cfg.bq), ("bkv", cfg.bkv), ("head_dim", cfg.head_dim), ("causal", cfg.causal), ("causal_diag", cfg.causal_diag), ("window_size", cfg.window_size), ("softcap", cfg.softcap), ("scale", cfg.scale)),
-        features=["mma.sync.m16n8k16.bf16.qk", "mma.sync.m16n8k16.bf16.pv", "ldmatrix.m8n8.x4", "ldmatrix.m8n8.x4.trans", "cp.async.kv_double_buf", "__SWZ_TAG__", "empty_partition_neginf_safe", *common_feats],
-        partial_f32=True, swizzle_bits=swizzle_bits, swizzle_base=swizzle_base, swizzle_shift=swizzle_shift,
-    )
+    stage1 = _emit_standard_fa_stage1(ctx, kname=s1_name, pfx="tc_skv", split_kv=eff_skv, swizzle_bits=swizzle_bits, swizzle_base=swizzle_base, swizzle_shift=swizzle_shift)
 
     s2_params: list[tuple[str, str, str]] = [
         ("const float* __restrict__ O_partial", "O_partial", "ptr"), ("const float* __restrict__ LSE_partial", "LSE_partial", "ptr"),
@@ -2419,9 +2106,9 @@ def lower_tc_splitkv_fa_to_sm120_cuda(
         *(["    if (d == 0 && LSE != nullptr) LSE[lse_off] = final_lse;"] if save_lse else []),
         "}",
     ]
-    stage2 = _build_tc_source(
+    stage2 = _build_jit_source(
         kernel_name=s2_name, helpers=[TC_NVRTC_PRELUDE, *ctx.ep_fn_lines], body_lines=s2_body,
-        kernel_kind="tc_splitkv_fa_s2", monoid_kind="online_softmax",
+        program_kind="tc_splitkv_fa_s2", monoid_kind="online_softmax",
         tile_config=(("split_kv", eff_skv), ("head_dim", cfg.head_dim), ("save_lse", bool(save_lse))),
         epilogue_ops=ctx.eff_eps, params=s2_params, default_block=(cfg.head_dim, 1, 1), smem_bytes=0,
         features=["alg_c1_lifted_lse_combine", "empty_partition_neginf_safe", *common_feats, *(["save_lse"] if save_lse else []), *ctx.ep_feats],
