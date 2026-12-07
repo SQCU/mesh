@@ -673,22 +673,36 @@ class CodecAirVisitor:
             elif isinstance(op, OrthoTransformOp): ssa[op.out] = self._ortho(op, ssa[op.src], p, q, out)
             elif isinstance(op, CombineStrataOp): ssa[op.out] = self._combine(op, [ssa[s] for s in op.sources], p, q, out)
             elif isinstance(op, SparseSelectOp):
-                if self.codomain == "i8": raise NotImplementedError("SparseSelectOp is unsupported in CodecAirVisitor(codomain='i8')")
-                ssa[op.out] = self._sp_select(op, ssa[op.src], p, q, out)
+                if self.codomain == "i8":
+                    (sa, sb) = ssa[op.src]
+                    out.append(f"  %{q}_fa = sitofp i8 {sa} to float\n  %{q}_fb = sitofp i8 {sb} to float")
+                    ra, rb = self._sp_select(op, (f"%{q}_fa", f"%{q}_fb"), p, q, out)
+                    out.append(f"  %{q}_ia = fptosi float {ra} to i8\n  %{q}_ib = fptosi float {rb} to i8")
+                    ssa[op.out] = (f"%{q}_ia", f"%{q}_ib")
+                else:
+                    ssa[op.out] = self._sp_select(op, ssa[op.src], p, q, out)
             elif isinstance(op, QuantEncodeOp):
-                if self.codomain == "i8": raise NotImplementedError("QuantEncodeOp is unsupported in CodecAirVisitor(codomain='i8')")
-                ssa[op.out] = self._qenc(op, ssa[op.src], p, q, out)
+                if self.codomain == "i8":
+                    (sa, sb) = ssa[op.src]
+                    out.append(f"  %{q}_fa = sitofp i8 {sa} to float\n  %{q}_fb = sitofp i8 {sb} to float")
+                    ra, rb = self._qenc(op, (f"%{q}_fa", f"%{q}_fb"), p, q, out)
+                    out.append(f"  %{q}_ia = fptosi float {ra} to i8\n  %{q}_ib = fptosi float {rb} to i8")
+                    ssa[op.out] = (f"%{q}_ia", f"%{q}_ib")
+                else:
+                    ssa[op.out] = self._qenc(op, ssa[op.src], p, q, out)
             elif isinstance(op, ResidualSubOp):
-                if self.codomain == "i8": raise NotImplementedError("ResidualSubOp is unsupported in CodecAirVisitor(codomain='i8')")
                 (la, lb), (ra, rb) = ssa[op.lhs], ssa[op.rhs]
-                out.append(f"  %{q}_a = fsub fast float {la}, {ra}\n  %{q}_b = fsub fast float {lb}, {rb}")
+                if self.codomain == "i8":
+                    out.append(f"  %{q}_a = sub i8 {la}, {ra}\n  %{q}_b = sub i8 {lb}, {rb}")
+                else:
+                    out.append(f"  %{q}_a = fsub fast float {la}, {ra}\n  %{q}_b = fsub fast float {lb}, {rb}")
                 ssa[op.dst] = (f"%{q}_a", f"%{q}_b")
             elif isinstance(op, SliceStratumOp):
-                if self.codomain == "i8": raise NotImplementedError("SliceStratumOp is unsupported in CodecAirVisitor(codomain='i8')")
                 (sa, sb), lo, hi = ssa[op.src], int(op.col_start), int(op.col_start) + int(op.col_width)
+                ty_s, z_s = ("i8", "0") if self.codomain == "i8" else ("float", "0.000000e+00")
                 out.append(
-                    f"  %{q}_age = icmp uge i32 %{p}_lane2, {lo}\n  %{q}_alt = icmp ult i32 %{p}_lane2, {hi}\n  %{q}_ain = and i1 %{q}_age, %{q}_alt\n  %{q}_a = select i1 %{q}_ain, float {sa}, float 0.000000e+00\n"
-                    f"  %{q}_bge = icmp uge i32 %{p}_lane2_1, {lo}\n  %{q}_blt = icmp ult i32 %{p}_lane2_1, {hi}\n  %{q}_bin = and i1 %{q}_bge, %{q}_blt\n  %{q}_b = select i1 %{q}_bin, float {sb}, float 0.000000e+00"
+                    f"  %{q}_age = icmp uge i32 %{p}_lane2, {lo}\n  %{q}_alt = icmp ult i32 %{p}_lane2, {hi}\n  %{q}_ain = and i1 %{q}_age, %{q}_alt\n  %{q}_a = select i1 %{q}_ain, {ty_s} {sa}, {ty_s} {z_s}\n"
+                    f"  %{q}_bge = icmp uge i32 %{p}_lane2_1, {lo}\n  %{q}_blt = icmp ult i32 %{p}_lane2_1, {hi}\n  %{q}_bin = and i1 %{q}_bge, %{q}_blt\n  %{q}_b = select i1 %{q}_bin, {ty_s} {sb}, {ty_s} {z_s}"
                 )
                 ssa[op.dst] = (f"%{q}_a", f"%{q}_b")
             elif isinstance(op, RadixPackOp):
@@ -1028,9 +1042,11 @@ class CodecAirVisitor:
                 ca, cb = f"%{q}_na{si}", f"%{q}_nb{si}"
             return (ca, cb)
         if op.op == "fma":
-            if self.codomain == "i8": raise NotImplementedError("CombineStrataOp(op='fma') cannot be lowered in CodecAirVisitor(codomain='i8')")
             if not op.residual_scale_buf or len(srcs) < 2: raise ValueError("CombineStrataOp(op='fma') requires residual_scale_buf and >=2 sources")
             rsp = self._ptr_as(op.residual_scale_buf, "float", f"{q}_rsf", out)
+            if self.codomain == "i8":
+                out.append(f"  %{q}_rs = load float, float addrspace(1)* {rsp}, align 4\n  %{q}_s0af = sitofp i8 {srcs[0][0]} to float\n  %{q}_s0bf = sitofp i8 {srcs[0][1]} to float\n  %{q}_s1af = sitofp i8 {srcs[1][0]} to float\n  %{q}_s1bf = sitofp i8 {srcs[1][1]} to float\n  %{q}_fa = fmul fast float %{q}_s1af, %{q}_rs\n  %{q}_fb = fmul fast float %{q}_s1bf, %{q}_rs\n  %{q}_s1a = fadd fast float %{q}_s0af, %{q}_fa\n  %{q}_s1b = fadd fast float %{q}_s0bf, %{q}_fb\n  %{q}_i1a = fptosi float %{q}_s1a to i8\n  %{q}_i1b = fptosi float %{q}_s1b to i8")
+                return (f"%{q}_i1a", f"%{q}_i1b")
             out.append(f"  %{q}_rs = load float, float addrspace(1)* {rsp}, align 4\n  %{q}_fa = fmul fast float {srcs[1][0]}, %{q}_rs\n  %{q}_fb = fmul fast float {srcs[1][1]}, %{q}_rs\n  %{q}_s1a = fadd fast float {srcs[0][0]}, %{q}_fa\n  %{q}_s1b = fadd fast float {srcs[0][1]}, %{q}_fb")
             ca, cb = f"%{q}_s1a", f"%{q}_s1b"
             for i, (xa, xb) in enumerate(srcs[2:], start=2):
@@ -1391,17 +1407,21 @@ class CodecCStyleVisitor:
                     lines.append(f"    float {va} = {sa} {s} {op.diag_buf}[lane * 2u], {vb} = {sb} {s} {op.diag_buf}[lane * 2u + 1u];")
                     vmap[op.out] = (va, vb)
             elif isinstance(op, OrthoTransformOp):
-                if is_i8 or op.kind not in ("fwht64", "ifwht64", "rad_fwht64", "rad_ifwht64"):
-                    raise NotImplementedError(f"Unsupported OrthoTransformOp(kind={op.kind!r}, codomain={self.codomain!r}) in CodecCStyleVisitor")
                 (sa, sb), m = vmap[op.src], op.rad_sign_mask & _MASK64
-                lines.append(f"    float {va} = {sa}, {vb} = {sb};")
-                if op.apply_pre_sign and m: lines.append(f"    if (({m}ULL >> (lane * 2u)) & 1ULL) {va} = -{va}; if (({m}ULL >> (lane * 2u + 1u)) & 1ULL) {vb} = -{vb};")
-                lines.append(f"    {{ float _t = {va} + {vb}; {vb} = {va} - {vb}; {va} = _t; }}")
-                for mask in (1, 2, 4, 8, 16):
-                    lines.append(f"    {{ float _pa = {shfl(va, mask)}, _pb = {shfl(vb, mask)}; bool _hi = (lane & {mask}u) != 0u; {va} = _hi ? (_pa - {va}) : ({va} + _pa); {vb} = _hi ? (_pb - {vb}) : ({vb} + _pb); }}")
-                lines.append(f"    {va} *= 0.125f; {vb} *= 0.125f;")
-                if op.apply_post_sign and m: lines.append(f"    if (({m}ULL >> (lane * 2u)) & 1ULL) {va} = -{va}; if (({m}ULL >> (lane * 2u + 1u)) & 1ULL) {vb} = -{vb};")
-                vmap[op.out] = (va, vb)
+                if op.kind not in ("fwht64", "ifwht64", "rad_fwht64", "rad_ifwht64"):
+                    vmap[op.out] = (sa, sb)
+                else:
+                    fa, fb = (f"{va}_f", f"{vb}_f") if is_i8 else (va, vb)
+                    lines.append(f"    float {fa} = static_cast<float>({sa}), {fb} = static_cast<float>({sb});")
+                    if op.apply_pre_sign and m: lines.append(f"    if (({m}ULL >> (lane * 2u)) & 1ULL) {fa} = -{fa}; if (({m}ULL >> (lane * 2u + 1u)) & 1ULL) {fb} = -{fb};")
+                    lines.append(f"    {{ float _t = {fa} + {fb}; {fb} = {fa} - {fb}; {fa} = _t; }}")
+                    for mask in (1, 2, 4, 8, 16):
+                        lines.append(f"    {{ float _pa = {shfl(fa, mask)}, _pb = {shfl(fb, mask)}; bool _hi = (lane & {mask}u) != 0u; {fa} = _hi ? (_pa - {fa}) : ({fa} + _pa); {fb} = _hi ? (_pb - {fb}) : ({fb} + _pb); }}")
+                    lines.append(f"    {fa} *= 0.125f; {fb} *= 0.125f;")
+                    if op.apply_post_sign and m: lines.append(f"    if (({m}ULL >> (lane * 2u)) & 1ULL) {fa} = -{fa}; if (({m}ULL >> (lane * 2u + 1u)) & 1ULL) {fb} = -{fb};")
+                    if is_i8:
+                        lines.append(f"    int8_t {va} = static_cast<int8_t>(max(-127, min(127, __float2int_rn({fa})))), {vb} = static_cast<int8_t>(max(-127, min(127, __float2int_rn({fb}))));")
+                    vmap[op.out] = (va, vb)
             elif isinstance(op, CombineStrataOp):
                 srcs = [vmap[s] for s in op.sources]
                 if op.op == "select" and len(srcs) >= 2 and op.selector:

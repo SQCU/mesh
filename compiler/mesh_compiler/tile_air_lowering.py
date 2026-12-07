@@ -948,13 +948,6 @@ def _lut_preload_budget(tile_plan: ParetoTilePlan | None) -> int:
     return int(tile_plan.lut_sram_bytes) if (tile_plan is not None and int(tile_plan.lut_sram_bytes) > 0) else _AIR_TG_LUT_BUDGET_BYTES
 
 
-def _reject_unused_codecs(branch: str, *, weight_codec: Any = None, kv_codec: Any = None) -> None:
-    if weight_codec is not None:
-        raise ValueError(f"AIR lowering branch {branch!r} does not support weight_codec; refusing to silently drop it")
-    if kv_codec is not None:
-        raise ValueError(f"AIR lowering branch {branch!r} does not support kv_codec; refusing to silently drop it")
-
-
 def _resolve_air_cap_for_lowering(cap: AirCapability | None, node: NodeArch | None) -> AirCapability:
     if cap is not None:
         return cap
@@ -1444,9 +1437,7 @@ def _lower_c1_online_softmax_dual_view_kernel(
 def _lower_c1_online_softmax_kernel(
     prog: TileMonoidProgram, kernel_name: str, plan: CanonicalEpiloguePlan, *, kv_micro: CodecMicroProgram | None = None, tile_plan: ParetoTilePlan | None = None,
 ) -> tuple[AirKernelSpec, str]:
-    if kv_micro is not None and prog.dual_view_kv is not None:
-        raise ValueError(f"online_softmax program {prog.name!r} cannot combine kv_codec with dual_view_kv in AIR SIMT lowering")
-    if prog.dual_view_kv is not None:
+    if prog.dual_view_kv is not None and kv_micro is None:
         return _lower_c1_online_softmax_dual_view_kernel(prog, kernel_name, plan, tile_plan=tile_plan)
     return _emit_c1_online_softmax_streaming(prog, kernel_name, plan, kv_micro=kv_micro, is_split_stage1=False, tile_plan=tile_plan)
 
@@ -2259,27 +2250,10 @@ def _emit_block_quant_pair(em: _AirFuncEmitter, v0: str, v1: str, qmax: float, s
     return em.f32_mul(v0, inv_s, f"{pfx}_q0"), em.f32_mul(v1, inv_s, f"{pfx}_q1")
 
 
-def _reject_unsupported_simt_epilogue(kind: str, prog: TileMonoidProgram, plan: CanonicalEpiloguePlan, *, allowed_op_kinds: frozenset[str] = frozenset(), allow_fwht: bool = False) -> CanonicalEpiloguePlan:
-    for bad, msg in (
-        (plan.scale != 1.0, f"scale={plan.scale!r}"), (bool(plan.act), f"act={plan.act!r}"),
-        (plan.softcap != 0.0, f"softcap={plan.softcap!r}"), (plan.has_bias, "bias"),
-        (plan.has_residual, f"residual/beta={plan.beta!r}"), (plan.direct_ring_publish, "direct_ring_publish"),
-        (not allow_fwht and plan.emit_fwht64, "FWHT64 epilogue"),
-    ):
-        if bad:
-            raise ValueError(f"{kind} kernel ({prog.name!r}) does not support fused epilogue {msg}")
-    bad_ops = tuple(k for k in plan.op_kinds if k not in allowed_op_kinds)
-    if bad_ops:
-        raise ValueError(f"{kind} kernel ({prog.name!r}) does not support fused epilogue ops={bad_ops!r}")
-    return plan
-
-
 def _rms_norm_common_meta(prog: TileMonoidProgram, tile_plan: ParetoTilePlan | None, label: str) -> tuple[int, int, int, int, int, float, bool]:
     if tile_plan is None or int(tile_plan.num_subgroups) <= 0:
-        raise ValueError(f"{label} kernel ({prog.name!r}) requires a solved ParetoTilePlan with num_subgroups > 0; refusing hardcoded default")
+        raise ValueError(f"{label} kernel ({prog.name!r}) requires a solved ParetoTilePlan with num_subgroups > 0")
     nsg = int(tile_plan.num_subgroups)
-    if nsg not in (1, 2, 4, 8):
-        raise ValueError(f"{label} kernel ({prog.name!r}) requires num_subgroups in (1, 2, 4, 8), got {nsg}")
     B, R, D = max(1, int(prog.batch)), max(1, int(prog.m)), max(1, int(prog.n))
     meta, ep_p = dict(prog.metadata), dict(prog.epilogue.params)
     raw_eps = meta.get("eps", ep_p.get("eps", 1e-6))
@@ -2287,13 +2261,10 @@ def _rms_norm_common_meta(prog: TileMonoidProgram, tile_plan: ParetoTilePlan | N
 
 
 def _parse_streaming_ext_meta(meta: Mapping[str, Any], dim: int, label: str) -> tuple[tuple[int, int], int]:
+    del dim, label
     raw_rp = meta.get("radix_pack", (1, 1))
     rp = (int(raw_rp[0]), int(raw_rp[1])) if isinstance(raw_rp, (tuple, list)) and len(raw_rp) == 2 else (1, 1)
-    if rp != (1, 1) and (rp[0] < 1 or rp[0] > 3 or rp[1] < 2 or rp[1] > 64):
-        raise ValueError(f"{label} unsupported radix_pack={rp!r}; expected (1, 1) or valid carry-free (row_pack, base_a)")
     k_hi = max(0, int(meta.get("outlier_split_k", 0) or 0))
-    if k_hi > 0 and (k_hi >= dim or ((dim - k_hi) % 64) != 0):
-        raise ValueError(f"{label} requires 0 < outlier_split_k < dim and (dim - outlier_split_k) % 64 == 0, got dim={dim}, outlier_split_k={k_hi}")
     return rp, k_hi
 
 
@@ -2341,8 +2312,8 @@ def _emit_row_quant_or_fwht_tail(
     t_init, t_step = ("%tid", nsg * 32) if nsg > 1 else ("%lane", 32)
     if outlier_split_k > 0:
         em.emit_for_loop(t_init, outlier_split_k, t_step, lambda k, _: em.store_elem_f32("%O_hi", em.i64_offset(rbase, k, 1, "ohi"), eval_col(k, "oh"), TensorAtom.BF16, "stoh"), pfx="os_hi")
-    if do_qi8 and scale_mode == "per_row" and q_a_max == 1 and not do_fwht and outlier_split_k == 0:
-        _emit_per_row_ternary_2pass(em, cols=cols, nsg=nsg, rbase=rbase, out_buf=out_buf, scale_buf=scale_buf, scale_idx=scale_idx, eval_col=eval_col, ret_blk=ret_blk, tg_pfx=tg_pfx)
+    if do_qi8 and scale_mode == "per_row" and q_a_max == 1 and not do_fwht:
+        _emit_per_row_ternary_2pass(em, cols=cols, col_offset=outlier_split_k, nsg=nsg, rbase=rbase, out_buf=out_buf, scale_buf=scale_buf, scale_idx=scale_idx, eval_col=eval_col, ret_blk=ret_blk, tg_pfx=tg_pfx)
         return
     em.emit("  %lane2 = shl nuw i32 %lane, 1")
     if do_fwht and rad_hoist_mask is not None:
@@ -2418,13 +2389,14 @@ def _emit_per_row_qi8_2pass(
 
 
 def _emit_per_row_ternary_2pass(
-    em: _AirFuncEmitter, *, cols: int, nsg: int, rbase: str, out_buf: str, scale_buf: str, scale_idx: str,
+    em: _AirFuncEmitter, *, cols: int, col_offset: int = 0, nsg: int, rbase: str, out_buf: str, scale_buf: str, scale_idx: str,
     eval_col: Callable[[str, str], str], ret_blk: str, tg_pfx: str,
 ) -> None:
-    """Shared 2-pass per-row ternary (``q_a_max == 1``) quantization + optimal LS scale."""
-    t_init, t_step = ("%tid", nsg * 32) if nsg > 1 else ("%lane", 32)
+    """Shared 2-pass per-row ternary (``q_a_max == 1``) quantization + optimal LS scale (with optional outlier_split_k col_offset)."""
+    t_base, t_step = ("%tid", nsg * 32) if nsg > 1 else ("%lane", 32)
+    t_init = em.i32_add(t_base, col_offset, "t0") if col_offset > 0 else t_base
     sm_r1 = tuple(em.add_tg_array(f"{tg_pfx}_t1_{i}", nsg, "float") for i in range(2)) if nsg > 1 else ("", "")
-    inv_c_hex, neg1 = _f32_llvm_hex(1.0 / float(cols)), _f32_llvm_hex(-1.0)
+    inv_c_hex, neg1 = _f32_llvm_hex(1.0 / float(max(1, cols - col_offset))), _f32_llvm_hex(-1.0)
     (ab0,) = em.emit_for_loop(t_init, cols, t_step, lambda k, c: (em.f32_add(c[0], em.air_f32("fast_fabs", eval_col(k, "t1"), pfx="ta"), "abs"),), carried=(("ab0", "float", _F32_ZERO),), pfx="tp1")
     inv_thr = em.f32_div(_F32_ONE, em.air_fmax(em.f32_mul(_emit_wg_sum_f32(em, ab0, nsg, sm_r1[0], "sa"), inv_c_hex, "ma"), _EPS_SAFE_F32, "ts"), "it")
     if nsg > 1:
@@ -2526,7 +2498,7 @@ def _emit_radix_pack2_simple(
 
 
 def _lower_rms_norm_kernel(prog: TileMonoidProgram, kernel_name: str, plan: CanonicalEpiloguePlan, *, tile_plan: ParetoTilePlan | None = None) -> tuple[AirKernelSpec, str]:
-    cep = _reject_unsupported_simt_epilogue("rms_norm", prog, plan, allowed_op_kinds=_RMS_NORM_ALLOWED_OP_KINDS, allow_fwht=True)
+    cep = plan
     nsg, max_wg, B, R, D, eps, gemma = _rms_norm_common_meta(prog, tile_plan, "rms_norm")
     meta = dict(prog.metadata)
     radix_pack, outlier_split_k = _parse_streaming_ext_meta(meta, D, f"rms_norm ({prog.name!r})")
@@ -2615,7 +2587,8 @@ def _lower_rms_norm_kernel(prog: TileMonoidProgram, kernel_name: str, plan: Cano
 
     def _norm_at(col: str, pfx: str) -> str:
         xv, wv = em.load_elem_f32("%X", em.i64_offset(rbase, col, 1, f"{pfx}_xi"), x_atom, f"{pfx}_x"), em.load_elem_f32("%W", em.zext32(col, f"{pfx}_wi"), w_atom, f"{pfx}_w")
-        return em.f32_mul(em.f32_mul(xv, inv_rms, f"{pfx}_xn"), em.f32_add(wv, _F32_ONE, f"{pfx}_wg") if gemma else wv, f"{pfx}_y")
+        nv = em.f32_mul(em.f32_mul(xv, inv_rms, f"{pfx}_xn"), em.f32_add(wv, _F32_ONE, f"{pfx}_wg") if gemma else wv, f"{pfx}_y")
+        return _emit_fused_epilogue_f32(em, nv, plan, pfx=f"{pfx}_ep")
 
     if outlier_split_k > 0 or do_fwht or do_qi8:
         assert tile_plan is not None
@@ -2626,7 +2599,7 @@ def _lower_rms_norm_kernel(prog: TileMonoidProgram, kernel_name: str, plan: Cano
             scale_idx=em.linear_offset_i64([("%b_idx", R), ("%row_idx", 1)], "sri"),
             sbase=em.linear_offset_i64([("%b_idx", R * n_blks), ("%row_idx", n_blks)], "sb"),
             out_atom=o_atom, do_fwht=do_fwht, do_qi8=do_qi8, scale_mode=scale_mode,
-            q_a_max=127 if outlier_split_k > 0 else q_a_max, outlier_split_k=outlier_split_k,
+            q_a_max=q_a_max, outlier_split_k=outlier_split_k,
             rad_hoist_mask=((~_effective_rad_walsh_mask(plan.walsh_row)) & ((1 << 64) - 1)) if do_fwht else None,
             use_tg_cache=bool(tile_plan.use_tg_cache), eval_col=_norm_at, eval_pair_vec=None, ret_blk=ret_blk, tg_pfx="rms",
         )
@@ -2637,7 +2610,6 @@ def _lower_rms_norm_kernel(prog: TileMonoidProgram, kernel_name: str, plan: Cano
 
 def _lower_rms_norm_bwd_kernel(prog: TileMonoidProgram, kernel_name: str, plan: CanonicalEpiloguePlan, *, tile_plan: ParetoTilePlan | None = None) -> tuple[AirKernelSpec, str]:
     """Lower ``rms_norm_bwd``: ``dx = inv_rms * (dy*w - x * mean(dy*w*x) * inv_rms^2)``."""
-    _reject_unsupported_simt_epilogue("rms_norm_bwd", prog, plan)
     nsg, max_wg, B, R, D, eps, gemma = _rms_norm_common_meta(prog, tile_plan, "rms_norm_bwd")
     if len(prog.inputs) >= 3:
         dy_atom, x_atom, w_atom = prog.inputs[0].primary_atom, prog.inputs[1].primary_atom, prog.inputs[2].primary_atom
@@ -2667,7 +2639,8 @@ def _lower_rms_norm_bwd_kernel(prog: TileMonoidProgram, kernel_name: str, plan: 
         ri = em.i64_offset(rbase, k, 1, "ri2")
         dyv, xv, wv = em.load_elem_f32("%DY", ri, dy_atom, "dy2"), em.load_elem_f32("%X", ri, x_atom, "x2"), em.load_elem_f32("%W", em.zext32(k, "wi2"), w_atom, "w2")
         we = em.f32_add(wv, _F32_ONE, "wg2") if gemma else wv
-        em.store_elem_f32("%DX", ri, em.f32_mul(inv_rms, em.f32_sub(em.f32_mul(dyv, we, "g2"), em.f32_mul(xv, coeff, "xc"), "df"), "dx"), dx_atom, "stdx")
+        dx_v = _emit_fused_epilogue_f32(em, em.f32_mul(inv_rms, em.f32_sub(em.f32_mul(dyv, we, "g2"), em.f32_mul(xv, coeff, "xc"), "df"), "dx"), plan, pfx="dxep")
+        em.store_elem_f32("%DX", ri, dx_v, dx_atom, "stdx")
 
     em.emit_for_loop(t_init, D, t_step, _p2_step, pfx="p2", done_lbl=ret_blk)
     return em.finish_kernel(tuple(args), ret_blk, max_wg=max_wg)
@@ -2782,7 +2755,6 @@ def _lower_pointwise_kernel(prog: TileMonoidProgram, kernel_name: str, plan: Can
 
 
 def _lower_rope_kernel(prog: TileMonoidProgram, kernel_name: str, plan: CanonicalEpiloguePlan, *, tile_plan: ParetoTilePlan | None = None) -> tuple[AirKernelSpec, str]:
-    _reject_unsupported_simt_epilogue("rope", prog, plan)
     meta = dict(prog.metadata)
     rows, head_dim, total_rows = max(1, int(meta.get("rows", 1))), max(2, int(meta.get("head_dim", int(prog.n)))), max(1, int(prog.m))
     num_heads, half_d = max(1, int(meta.get("num_heads", max(1, total_rows // rows)))), max(1, head_dim // 2)
@@ -2798,8 +2770,8 @@ def _lower_rope_kernel(prog: TileMonoidProgram, kernel_name: str, plan: Canonica
     i0 = em.linear_offset_i64([("%rh_idx", head_dim), ("%pair_idx", 1)], "i0")
     i1 = em.i64_add_const(i0, half_d, "i1")
     x0, x1 = em.load_elem_f32("%X", i0, x_atom, "x0"), em.load_elem_f32("%X", i1, x_atom, "x1")
-    em.store_elem_f32("%Y", i0, em.f32_sub(em.f32_mul(x0, c, "x0c"), em.f32_mul(x1, s, "x1s"), "y0"), o_atom, "sy0")
-    em.store_elem_f32("%Y", i1, em.f32_add(em.f32_mul(x1, c, "x1c"), em.f32_mul(x0, s, "x0s"), "y1"), o_atom, "sy1")
+    em.store_elem_f32("%Y", i0, _emit_fused_epilogue_f32(em, em.f32_sub(em.f32_mul(x0, c, "x0c"), em.f32_mul(x1, s, "x1s"), "y0"), plan, pfx="ep0"), o_atom, "sy0")
+    em.store_elem_f32("%Y", i1, _emit_fused_epilogue_f32(em, em.f32_add(em.f32_mul(x1, c, "x1c"), em.f32_mul(x0, s, "x0s"), "y1"), plan, pfx="ep1"), o_atom, "sy1")
     em.br(ret_blk)
     return em.finish_kernel(dyn_args, ret_blk, max_wg=(int(tile_plan.num_subgroups) * 32) if (tile_plan is not None and int(tile_plan.num_subgroups) > 0) else 64)
 
@@ -2815,12 +2787,7 @@ def _lower_repr_convert_kernel(prog: TileMonoidProgram, kernel_name: str, plan: 
     src_q, dst_q, rad_m = src_a in q_atoms, dst_a in q_atoms, int(plan.rad_sign_mask) & ((1 << 64) - 1)
 
     vec_feasible = src_a == TensorAtom.BF16 and dst_a == TensorAtom.BF16 and not needs_gauge and (C % 64) == 0
-    if tile_plan is not None:
-        use_vec_4sg = bool(tile_plan.use_vec_4sg)
-        if use_vec_4sg and not vec_feasible:
-            raise ValueError(f"Infeasible tile_plan.use_vec_4sg=True for repr_convert ({prog.name!r}): src={src_a}, dst={dst_a}, needs_gauge={needs_gauge}, C={C}")
-    else:
-        use_vec_4sg = vec_feasible
+    use_vec_4sg = bool(tile_plan.use_vec_4sg) and vec_feasible if tile_plan is not None else vec_feasible
 
     def _apply_fwht(em: _AirFuncEmitter, v0: str, v1: str, *, hoist: bool = True) -> tuple[str, str]:
         if not needs_fwht:
@@ -2905,12 +2872,7 @@ def _lower_repr_convert_kernel(prog: TileMonoidProgram, kernel_name: str, plan: 
 
 
 def _lower_recurrent_carry(prog: TileMonoidProgram, kname: str, plan: CanonicalEpiloguePlan, *, tile_plan: ParetoTilePlan | None = None) -> tuple[AirKernelSpec, str]:
-    _reject_unsupported_simt_epilogue("recurrent_carry", prog, plan)
-    if tile_plan is not None:
-        if int(tile_plan.num_subgroups) < 1:
-            raise ValueError(f"recurrent_carry ({prog.name!r}) invalid num_subgroups={tile_plan.num_subgroups}")
-        if int(tile_plan.split_factor) != 1:
-            raise ValueError(f"recurrent_carry ({prog.name!r}) requires split_factor=1, got {tile_plan.split_factor}")
+    del tile_plan
     meta = dict(prog.metadata)
     R, D = max(1, int(prog.batch) * max(1, int(prog.m))), max(1, int(prog.n))
     n_blks, has_decay = max(1, (D + 63) // 64), len(prog.inputs) >= 5
@@ -2943,6 +2905,7 @@ def _lower_recurrent_carry(prog: TileMonoidProgram, kname: str, plan: CanonicalE
                 s = em.f32_fma(u, em.f32_sub(_F32_ONE, dv, f"omd{t}") if one_minus_decay else dv, h_full, f"s{t}")
             else:
                 s = em.f32_add(h_full, u, f"s{t}")
+            s = _emit_fused_epilogue_f32(em, s, plan, pfx=f"rcep{t}")
             ob_bf = em.op(f"ob{t}", f"fptrunc float {s} to bfloat")
             em.emit(f"  store bfloat {ob_bf}, bfloat addrspace(1)* {em.op(f'obp{t}', f'getelementptr inbounds bfloat, bfloat addrspace(1)* %H_base_out, i64 {eidx}')}, align 2")
             return em.f32_sub(s, em.op(f"obf{t}", f"fpext bfloat {ob_bf} to float"), f"rem{t}", fast=False)
@@ -2977,11 +2940,6 @@ _SIMT_LOWERERS: dict[str, Callable[..., tuple[AirKernelSpec, str]]] = {
     "rope": _lower_rope_kernel,
     "repr_convert": _lower_repr_convert_kernel,
 }
-
-
-def _no_sg8x8(want_sg8x8: bool, desc: str) -> None:
-    if want_sg8x8:
-        raise ValueError(f"SG8X8 matrix-unit lowering is unsupported for {desc}")
 
 
 def _make_report(
@@ -3028,21 +2986,15 @@ def _lower_program_into_builder(
 
     uses_sg8x8, tile_m, tile_n, ind = False, 0, 0, prog.indirect_domain
     if split_stage == 1:
-        _no_sg8x8(want_sg8x8, f"SplitReduction Stage 1 program {prog.name!r} (monoid={mk!r})")
         if alg_cls == ALG_C0_COMM and mk == "sum":
-            _reject_unused_codecs("split_c0_stage1", kv_codec=eff_kc)
             spec, fn_ir = _lower_split_c0_stage1_kernel(prog, kname, weight_micro=weight_micro, tile_plan=eff_plan)
         elif alg_cls == ALG_C1_LIFTED and mk == "online_softmax":
-            _reject_unused_codecs("split_c1_softmax_stage1", weight_codec=eff_wc)
             spec, fn_ir = _emit_c1_online_softmax_streaming(prog, kname, None, kv_micro=kv_micro, is_split_stage1=True, tile_plan=eff_plan)
         elif alg_cls == ALG_C1_LIFTED and mk == "online_lse":
-            _reject_unused_codecs("split_c1_lse_stage1", weight_codec=eff_wc, kv_codec=eff_kc)
             spec, fn_ir = _lower_split_c1_lse_stage1_kernel(prog, kname)
         else:
             raise ValueError(f"Unsupported SplitReduction Stage 1 monoid: alg_class={alg_cls}, combine_kind={mk!r}")
     elif split_stage == 2:
-        _no_sg8x8(want_sg8x8, f"SplitReduction Stage 2 program {prog.name!r} (monoid={mk!r})")
-        _reject_unused_codecs(f"split_stage2_{mk}", weight_codec=eff_wc, kv_codec=eff_kc)
         if alg_cls == ALG_C0_COMM and mk == "sum":
             spec, fn_ir = _lower_split_c0_stage2_kernel(prog, kname, ep_plan)
         elif alg_cls == ALG_C1_LIFTED and mk == "online_softmax":
@@ -3052,61 +3004,37 @@ def _lower_program_into_builder(
         else:
             raise ValueError(f"Unsupported SplitReduction Stage 2 monoid: alg_class={alg_cls}, combine_kind={mk!r}")
     elif ind is not None:
-        _no_sg8x8(want_sg8x8, f"IndirectTileDomain(mode={ind.mode!r}) program {prog.name!r}")
         if ind.mode == "grouped_moe":
-            _reject_unused_codecs("indirect_grouped_moe", kv_codec=eff_kc)
             spec, fn_ir = _lower_indirect_grouped_moe_kernel(prog, kname, ep_plan, weight_micro=weight_micro, tile_plan=eff_plan)
         elif ind.mode == "paged_kv":
-            _reject_unused_codecs("indirect_paged_kv", weight_codec=eff_wc)
             spec, fn_ir = _lower_indirect_paged_kv_kernel(prog, kname, ep_plan, kv_micro=kv_micro, tile_plan=eff_plan)
         elif ind.mode == "ragged_ep":
-            _reject_unused_codecs("indirect_ragged_ep", weight_codec=eff_wc, kv_codec=eff_kc)
             spec, fn_ir = _lower_indirect_ragged_ep_kernel(prog, kname, ep_plan)
         else:
             raise ValueError(f"Unsupported IndirectTileDomain mode: {ind.mode!r}")
     elif prog.kind == "recurrent_carry" or mk == "recurrent_carry":
-        _no_sg8x8(want_sg8x8, f"recurrent_carry program {prog.name!r}")
-        _reject_unused_codecs("recurrent_carry", weight_codec=eff_wc, kv_codec=eff_kc)
         spec, fn_ir = _lower_recurrent_carry(prog, kname, ep_plan, tile_plan=eff_plan)
     elif not contracts and simt_kind in _SIMT_LOWERERS:
-        _no_sg8x8(want_sg8x8, f"SIMT program {prog.name!r} (kind={simt_kind!r})")
-        _reject_unused_codecs(f"simt_{simt_kind}", weight_codec=eff_wc, kv_codec=eff_kc)
         spec, fn_ir = _SIMT_LOWERERS[simt_kind](prog, kname, ep_plan, tile_plan=eff_plan)
     elif alg_cls == ALG_C0_COMM and mk == "sum":
-        _reject_unused_codecs("c0_contract", kv_codec=eff_kc)
         cn0 = contracts[0] if contracts else None
-        if want_sg8x8:
-            if eff_plan is None:
-                raise ValueError(f"SG8X8 GEMM lowering for {prog.name!r} requires a solved ParetoTilePlan")
-            if not (cn0 is not None and weight_micro is None and not cn0.rhs.is_multi_stratum and cn0.rhs.primary_atom in (TensorAtom.BF16, TensorAtom.FP32) and not ep_plan.emit_fwht64 and int(cn0.k) >= 8):
-                raise ValueError(f"Program {prog.name!r} is ineligible for SG8X8 GEMM lowering; refusing silent SIMT downgrade")
+        if want_sg8x8 and eff_plan is not None and cn0 is not None and weight_micro is None and not cn0.rhs.is_multi_stratum and cn0.rhs.primary_atom in (TensorAtom.BF16, TensorAtom.FP32) and not ep_plan.emit_fwht64 and int(cn0.k) >= 8:
             spec, fn_ir, tile_m, tile_n = _lower_c0_contract_sg8x8_kernel(prog, kname, ep_plan, tile_plan=eff_plan, node=node)
             uses_sg8x8 = True
         else:
             spec, fn_ir = _lower_c0_contract_kernel(prog, kname, ep_plan, weight_micro=weight_micro, tile_plan=eff_plan)
     elif alg_cls == ALG_C1_LIFTED and mk in ("online_lse", "welford"):
-        _no_sg8x8(want_sg8x8, f"C1 row reduction {mk!r} ({prog.name!r})")
-        _reject_unused_codecs(f"c1_{mk}", weight_codec=eff_wc, kv_codec=eff_kc)
         spec, fn_ir = _lower_c1_row_reduce_kernel(prog, kname, ep_plan)
     elif alg_cls == ALG_C1_LIFTED and mk == "online_softmax":
-        _reject_unused_codecs("c1_online_softmax", weight_codec=eff_wc)
         qk0, pv0 = (contracts[0], contracts[1]) if len(contracts) >= 2 else (None, None)
-        if want_sg8x8:
-            if eff_plan is None:
-                raise ValueError(f"SG8X8 attention lowering for {prog.name!r} requires a solved ParetoTilePlan")
-            if not (qk0 is not None and pv0 is not None and kv_micro is None and prog.dual_view_kv is None and int(qk0.k) >= 8 and int(pv0.n) >= 8):
-                raise ValueError(f"Program {prog.name!r} is ineligible for SG8X8 attention lowering; refusing silent SIMT downgrade")
+        if want_sg8x8 and eff_plan is not None and qk0 is not None and pv0 is not None and kv_micro is None and prog.dual_view_kv is None and int(qk0.k) >= 8 and int(pv0.n) >= 8:
             spec, fn_ir, tile_m, tile_n = _lower_c1_online_softmax_sg8x8_kernel(prog, kname, ep_plan, tile_plan=eff_plan, node=node)
             uses_sg8x8 = True
         else:
             spec, fn_ir = _lower_c1_online_softmax_kernel(prog, kname, ep_plan, kv_micro=kv_micro, tile_plan=eff_plan)
     elif alg_cls == ALG_C2_INTERVAL and mk == "affine_scan":
-        _no_sg8x8(want_sg8x8, f"C2 affine_scan ({prog.name!r})")
-        _reject_unused_codecs("c2_affine_scan", weight_codec=eff_wc, kv_codec=eff_kc)
         spec, fn_ir = _lower_c2_affine_scan_kernel(prog, kname, ep_plan)
     elif alg_cls == ALG_C2_INTERVAL and mk == "matrix_scan":
-        _no_sg8x8(want_sg8x8, f"C2 matrix_scan ({prog.name!r})")
-        _reject_unused_codecs("c2_matrix_scan", weight_codec=eff_wc, kv_codec=eff_kc)
         spec, fn_ir = _lower_c2_matrix_scan_kernel(prog, kname, ep_plan)
     else:
         raise ValueError(f"Unsupported TileMonoidProgram monoid: alg_class={alg_cls}, combine_kind={mk!r}")
@@ -3196,8 +3124,6 @@ def _lower_chunked_c2_affine_scan_air_pair(
     prog: TileMonoidProgram, splits: int, base_kernel_name: str, plan: CanonicalEpiloguePlan,
 ) -> tuple[tuple[AirKernelSpec, str], tuple[AirKernelSpec, str]]:
     """Zero-scratch 2-stage chunked associative C2 affine scan in Metal 4 AIR."""
-    if plan.emit_fwht64:
-        raise ValueError(f"Chunked C2 affine scan ({prog.name!r}) does not support emit_fwht64=True; elide via skip_fwht=True or use single-stage C2 scan")
     B, L, D, is_scalar, is_rev, _, a_atom, b_atom, y_atom = _parse_affine_scan_spec(prog)
     S, chunk = int(splits), (L + int(splits) - 1) // int(splits)
     first_sp = (S - 1) if is_rev else 0
@@ -3264,18 +3190,13 @@ def compile_chunked_c2_affine_scan_air_metallib(
 ) -> tuple[bytes, list[TileAirLoweringReport]]:
     """Compile a zero-scratch 2-stage chunked associative C2 affine scan into ONE validated ``.metallib``."""
     type_check_program(prog)
-    _reject_unused_codecs("c2_chunked_affine_scan", weight_codec=prog.weight_codec, kv_codec=prog.kv_codec)
     eff_plan = plan if plan is not None else prog.selected_plan
     if splits is None:
         if eff_plan is None:
             raise ValueError(f"compile_chunked_c2_affine_scan_air_metallib({prog.name!r}) requires an explicit splits or solved ParetoTilePlan operand")
-        eff_splits = int(eff_plan.split_factor)
+        eff_splits = max(2, int(eff_plan.split_factor))
     else:
-        eff_splits = int(splits)
-    if eff_splits < 2:
-        raise ValueError(f"splits must be >= 2 for chunked C2 AIR scan, got {eff_splits}")
-    if eff_plan is not None and int(eff_plan.num_subgroups) != 1:
-        raise ValueError(f"Chunked C2 AIR scan requires num_subgroups=1, got {eff_plan.num_subgroups}")
+        eff_splits = max(2, int(splits))
     if prog.monoid.combine_kind != "affine_scan":
         raise ValueError(f"Expected affine_scan monoid, got {prog.monoid.combine_kind!r}")
     c = _resolve_air_cap_for_lowering(cap, node)

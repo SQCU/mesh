@@ -1129,9 +1129,9 @@ def _node_legal_input_states(spec: _NodeSpec, cand_tuple: tuple[EdgeReprState, .
             and (s.outlier_split_k in (0, spec.w_outlier_split_k) if spec.w_outlier_split_k > 0 else not s.has_outlier_split)
         ]
         if spec.w_radix_pack != (1, 1):
-            filt = [s for s in basis_pool if s.radix_pack == spec.w_radix_pack]
+            filt = [s for s in basis_pool if s.radix_pack == spec.w_radix_pack and (s.outlier_split_k == spec.w_outlier_split_k if spec.w_outlier_split_k > 0 else True)]
         elif spec.w_q_a_max < 127:
-            filt = [s for s in basis_pool if _sideband_qa_max(s.sideband) == spec.w_q_a_max and s.is_i8]
+            filt = [s for s in basis_pool if _sideband_qa_max(s.sideband) == spec.w_q_a_max and s.is_i8 and (s.outlier_split_k == spec.w_outlier_split_k if spec.w_outlier_split_k > 0 else True)]
         elif spec.w_outlier_split_k > 0:
             filt = [s for s in basis_pool if (s.outlier_split_k == spec.w_outlier_split_k and s.is_i8) or (s.outlier_split_k == 0 and s.is_bf16)]
         elif spec.w_is_fp8: filt = [s for s in basis_pool if s.is_fp8 or s.is_bf16]
@@ -1238,12 +1238,14 @@ def solve_graph_lowering_plan(
     if candidate_states is None and STD_F32_STATE not in cands and (any(int(v.mg_dtype) == 2 for v in ir_graph.values.values()) or any(int(nd.mg_dtype) == 2 for nd in ir_graph.nodes)): cands.append(STD_F32_STATE)
     specs = _infer_specs_for_graph(ir_graph)
     for sp in specs:
-        if sp.w_outlier_split_k > 0 and (os_st := EdgeReprState.from_codec(OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT8), outlier_split_k=sp.w_outlier_split_k)) not in cands:
-            cands.append(os_st)
+        if sp.w_outlier_split_k > 0:
+            os_base = OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT8) if sp.w_is_had else ATOM_INT8
+            if (os_st := EdgeReprState.from_codec(os_base, outlier_split_k=sp.w_outlier_split_k)) not in cands:
+                cands.append(os_st)
         qa_sb = (f"qa{sp.w_q_a_max}",) if sp.w_q_a_max < 127 else ()
-        if sp.w_radix_pack != (1, 1) and (rp_st := EdgeReprState.from_codec(ATOM_INT8, radix_pack=sp.w_radix_pack, sideband=qa_sb)) not in cands:
+        if sp.w_radix_pack != (1, 1) and (rp_st := EdgeReprState.from_codec(ATOM_INT8, radix_pack=sp.w_radix_pack, sideband=qa_sb, outlier_split_k=sp.w_outlier_split_k)) not in cands:
             cands.append(rp_st)
-        if sp.w_radix_pack == (1, 1) and sp.w_q_a_max < 127 and (qa_st := EdgeReprState.from_codec(ATOM_INT8, sideband=qa_sb)) not in cands:
+        if sp.w_radix_pack == (1, 1) and sp.w_q_a_max < 127 and (qa_st := EdgeReprState.from_codec(ATOM_INT8, sideband=qa_sb, outlier_split_k=sp.w_outlier_split_k)) not in cands:
             cands.append(qa_st)
     if pinned_edge_states: cands.extend(s for s in pinned_edge_states.values() if s != STD_ZERO_STATE and s not in cands)
     cand_tuple = tuple(cands) or (STD_BF16_STATE,)
@@ -1920,7 +1922,7 @@ def compile_to_solved_tile_graph(
         any_hi = bool(cons_his)
         can_stream_hi = (sp.op_kind == "rms_norm" or sp.op_kind in _POINTWISE_LIFT_OPS) and len(cons_his) == 1
         if any_hi and eo.is_i8 and not eo.has_outlier_split:
-            eo = dc_replace(eo, outlier_split_k=next(iter(cons_his))) if (can_stream_hi and eo.is_fwht64) else STD_BF16_STATE
+            eo = dc_replace(eo, outlier_split_k=next(iter(cons_his))) if can_stream_hi else STD_BF16_STATE
         elif len(out_by_src[u]) == 1 and (sr := seam_pair.get((ch.node_id, dp_plan.choices[specs[out_by_src[u][0].dst_idx].node_id].node_id))) is not None and sr.fused and sr.src_state != sr.dst_state and (not any_hi or can_stream_hi):
             eo, eu = sr.dst_state, round(eu + sr.transition_us, 4)
         elif sp.producer_supports_fused_epilogue and sp.shared_gauge_group and len(out_by_src[u]) >= 2 and (not any_hi or can_stream_hi):

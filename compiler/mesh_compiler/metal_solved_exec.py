@@ -668,7 +668,7 @@ class _DispatchContext:
                 if not isinstance(hi_e := (op_ad.get("act_hi_edge") or (op.in_edges[0] if op.in_edges else None)), str):
                     raise ValueError(f"Op {op.op_id!r} arg 'A_hi' missing BF16 activation edge")
                 b = self.edge_binding(hi_e)
-            elif ak == "buf_r" and anm in ("A_lo", "X") and in_c == 0:
+            elif ak == "buf_r" and anm in ("A_lo", "X"):
                 if not op.in_edges:
                     raise ValueError(f"Op {op.op_id!r} arg {anm!r} missing activation edge")
                 b, in_c = self.edge_binding(op.in_edges[0]), max(in_c, 1)

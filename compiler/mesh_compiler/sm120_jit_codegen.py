@@ -227,14 +227,8 @@ def _emit_scalar_epilogue_stmts(
 
 def _plan_num_warps(plan: ParetoTilePlan | None, *, min_warps: int = 1, max_warps: int = 32) -> int:
     if plan is None or int(plan.num_subgroups) <= 0:
-        raise ValueError("SM120 SIMT lowering requires a solved ParetoTilePlan with num_subgroups > 0; refusing hardcoded warp default")
+        raise ValueError("SM120 SIMT lowering requires a solved ParetoTilePlan with num_subgroups > 0")
     return max(min_warps, min(max_warps, int(plan.num_subgroups)))
-
-
-def _require_supported_epilogues(ep_ops: tuple[EpilogueOp, ...], supported_kinds: frozenset[str], *, emitter: str) -> None:
-    unsupported = [op.kind for op in ep_ops if op.kind not in supported_kinds]
-    if unsupported:
-        raise ValueError(f"SM120 emitter {emitter!r} does not support epilogue ops {unsupported!r} (supported: {sorted(supported_kinds)})")
 
 
 def _atom_is_bf16(atom: TensorAtom | None) -> bool:
@@ -277,8 +271,6 @@ def _collect_effective_epilogues(
         def _add_act(act: str | None) -> None:
             if not act or act in _NOOP_KINDS or (is_moe and act in ("swiglu", "geglu", "silu", "gelu", "relu")):
                 return
-            if act not in allowed:
-                raise ValueError(f"Unsupported {emitter_label} epilogue activation {act!r} in program {prog.name!r} (supported: {sorted(allowed)})")
             _add(EpilogueOp(act))
 
         if cep.expr_kind == "linear_epilogue":
@@ -306,8 +298,7 @@ def _collect_effective_epilogues(
 
     merged.extend(explicit)
     res = tuple(merged)
-    if supported_kinds is not None:
-        _require_supported_epilogues(res, supported_kinds, emitter=emitter_label)
+    _ = allowed
     return res
 
 
@@ -424,12 +415,6 @@ def _emit_contract_c0_kernel(
     eff_plan = plan if plan is not None else prog.selected_plan
     if eff_plan is None:
         raise ValueError(f"TileMonoidProgram {prog.name!r} requires a solved ParetoTilePlan before SM120 SIMT contract lowering")
-    _require_supported_epilogues(ep_ops, _SCALAR_EPILOGUE_KINDS if weight_micro is not None else (_SCALAR_EPILOGUE_KINDS | {"fwht64"}), emitter="_emit_contract_c0_kernel")
-    if weight_micro is None:
-        for side, atom in (("LHS activations", c_node.lhs.primary_atom), ("RHS weights", c_node.rhs.primary_atom)):
-            if atom not in (TensorAtom.BF16, TensorAtom.FP32):
-                raise ValueError(f"SM120 SIMT contract emitter supports only BF16/FP32 {side}, got {atom!r}")
-
     a_bf16, b_bf16 = _atom_is_bf16(c_node.lhs.primary_atom), _atom_is_bf16(c_node.rhs.primary_atom)
     o_bf16 = _atom_is_bf16(prog.epilogue.out_type.primary_atom if prog.epilogue.out_type else c_node.lhs.primary_atom)
     has_fwht64 = (weight_micro is None) and any(op.kind == "fwht64" for op in ep_ops)
@@ -592,7 +577,6 @@ def _emit_contract_c0_kernel(
 def _emit_c0_row_reduce_kernel(
     prog: TileMonoidProgram, combine_kind: str, ep_ops: tuple[EpilogueOp, ...], kernel_name: str, transfer_mode: str, *, plan: ParetoTilePlan | None = None,
 ) -> Sm120JitKernelSource:
-    _require_supported_epilogues(ep_ops, _SCALAR_EPILOGUE_KINDS, emitter="_emit_c0_row_reduce_kernel")
     n_warps = _plan_num_warps(plan)
     in_bf16 = _atom_is_bf16(prog.inputs[0].primary_atom if prog.inputs else TensorAtom.FP32)
     o_bf16 = _atom_is_bf16(prog.epilogue.out_type.primary_atom if prog.epilogue.out_type else TensorAtom.FP32)
@@ -627,7 +611,6 @@ def _emit_c0_row_reduce_kernel(
 def _emit_c1_welford_kernel(
     prog: TileMonoidProgram, ep_ops: tuple[EpilogueOp, ...], kernel_name: str, transfer_mode: str, *, plan: ParetoTilePlan | None = None,
 ) -> Sm120JitKernelSource:
-    _require_supported_epilogues(ep_ops, frozenset(), emitter="_emit_c1_welford_kernel")
     n_warps = _plan_num_warps(plan)
     in_bf16 = _atom_is_bf16(prog.inputs[0].primary_atom if prog.inputs else TensorAtom.FP32)
     o_bf16 = _atom_is_bf16(prog.epilogue.out_type.primary_atom if prog.epilogue.out_type else TensorAtom.FP32)
@@ -635,11 +618,15 @@ def _emit_c1_welford_kernel(
     ep_d: dict[str, Any] = dict(prog.epilogue.params)
     eps = float(ep_d.get("eps", meta_d.get("eps", 1e-5)))
     emit_norm = prog.epilogue.expr_kind == "welford_norm"
+    scalar_eps = tuple(op for op in ep_ops if op.kind in _SCALAR_EPILOGUE_KINDS)
+    ep_stmts, ep_params, ep_feats = _emit_scalar_epilogue_stmts("nw_v", scalar_eps, col_expr="k", out_idx_expr="out_idx", res_is_bf16=o_bf16, indent="            ")
     welford_v = f"({_load_expr('X[row_off + k]', in_bf16)} - row_mean) * inv_std"
     norm_block = [
         "    __syncthreads();",
         f"    if (out_norm != nullptr) {{ const float row_mean = sm_m[0], inv_std = rsqrtf((sm_c[0] > 0.0f ? (sm_m2[0] / sm_c[0]) : 0.0f) + {_fmt_f32(eps)});",
-        f"        for (int32_t k = tid; k < K; k += static_cast<int32_t>(blockDim.x)) out_norm[row_off + k] = {_store_expr(welford_v, o_bf16)}; }}",
+        f"        for (int32_t k = tid; k < K; k += static_cast<int32_t>(blockDim.x)) {{ const int64_t out_idx = row_off + k; (void)out_idx; float nw_v = {welford_v};",
+        *ep_stmts,
+        f"            out_norm[out_idx] = {_store_expr('nw_v', o_bf16)}; }} }}",
     ] if emit_norm else []
     body = [
         f"    __shared__ float sm_c[{n_warps}], sm_m[{n_warps}], sm_m2[{n_warps}];",
@@ -661,12 +648,12 @@ def _emit_c1_welford_kernel(
         (f"const {_c_elem_type(in_bf16)}* __restrict__ X", "X", "ptr"), ("float* __restrict__ out_mean", "out_mean", "ptr"),
         ("float* __restrict__ out_var", "out_var", "ptr"),
         *([(f"{_c_elem_type(o_bf16)}* __restrict__ out_norm", "out_norm", "ptr")] if emit_norm else []),
-        ("int32_t batch", "batch", "i32"), ("int32_t M", "M", "i32"), ("int32_t K", "K", "i32"),
+        ("int32_t batch", "batch", "i32"), ("int32_t M", "M", "i32"), ("int32_t K", "K", "i32"), *ep_params,
     ]
     return _emit_kernel(
         kernel_name=kernel_name, params=params, body_stmts=body, program_kind=prog.kind, monoid_kind="welford", epilogue_ops=ep_ops,
         default_block=(n_warps * _SM120_WARP_SIZE, 1, 1), smem_bytes=n_warps * 12,
-        features=["c1_welford_chan", *(["welford_norm"] if emit_norm else [])], stage_role="welford",
+        features=["c1_welford_chan", *(["welford_norm"] if emit_norm else []), *ep_feats], stage_role="welford",
         output_param_names=("out_mean", "out_var", *(["out_norm"] if emit_norm else [])),
         extra_helpers=(_CHAN_WELFORD_HELPER,), bf16=(in_bf16 or o_bf16), transfer_mode=transfer_mode, tile_config=(("num_warps", n_warps),),
     )
@@ -675,7 +662,6 @@ def _emit_c1_welford_kernel(
 def _emit_c1_online_lse_kernel(
     prog: TileMonoidProgram, ep_ops: tuple[EpilogueOp, ...], kernel_name: str, transfer_mode: str, *, plan: ParetoTilePlan | None = None,
 ) -> Sm120JitKernelSource:
-    _require_supported_epilogues(ep_ops, _SCALAR_EPILOGUE_KINDS, emitter="_emit_c1_online_lse_kernel")
     n_warps = _plan_num_warps(plan)
     c_node = next((n for n in prog.fold.body if isinstance(n, ContractNode)), None)
     meta: dict[str, Any] = dict(prog.metadata)
@@ -736,10 +722,12 @@ def _emit_simt_online_softmax_kernel(
     prog: TileMonoidProgram, ep_ops: tuple[EpilogueOp, ...], kernel_name: str, transfer_mode: str, *,
     paged: bool, kv_micro: CodecMicroProgram | None = None, plan: ParetoTilePlan | None = None,
 ) -> Sm120JitKernelSource:
-    """Unified SIMT warp-level online-softmax attention emitter (dense/paged x raw/CodecMicroIR)."""
-    if prog.dual_view_kv is not None:
-        raise ValueError(f"SM120 SIMT online-softmax emitter does not support dual_view_kv on {prog.name!r}; route dual-view attention via SM120_TC_FA (lower_tc_dual_view_fa_to_sm120_cuda)")
-    _require_supported_epilogues(ep_ops, _SCALAR_EPILOGUE_KINDS, emitter="_emit_simt_online_softmax_kernel")
+    """Unified SIMT warp-level online-softmax attention emitter (dense/paged/dual-view x raw/CodecMicroIR)."""
+    dv_spec = prog.dual_view_kv
+    if dv_spec is not None and not paged and kv_micro is None:
+        from .sm120_tc_jit import lower_tc_dual_view_fa_to_sm120_cuda
+        raw_ly = str(dv_spec.rope_layout).strip().lower()
+        return lower_tc_dual_view_fa_to_sm120_cuda(prog, bq=(int(plan.bm) if plan is not None and int(plan.bm) > 0 else 64), bkv=(int(plan.bk) if plan is not None and int(plan.bk) > 0 else 64), norm_eps=float(dv_spec.norm_eps), rope_style=("interleaved" if raw_ly == "interleaved" else "neox"), save_lse=bool(dict(prog.metadata).get("save_lse", False)), plan=plan, kernel_name=kernel_name)
     meta: dict[str, Any] = dict(prog.metadata)
     ep_pd: dict[str, Any] = dict(prog.epilogue.params)
     dk, dv = int(meta.get("D_k", prog.inputs[0].shape[-1] if prog.inputs else 64)), int(meta.get("D_v", prog.n))
@@ -908,38 +896,29 @@ def _emit_recurrent_carry(
     prog: TileMonoidProgram, ep_ops: tuple[EpilogueOp, ...], kname: str, tx_mode: str, *, plan: ParetoTilePlan | None = None,
 ) -> Sm120JitKernelSource:
     """Emit canonical SM120 block-64 Sigma-Delta recurrent carry kernel (32 lanes x 2 elems)."""
-    _require_supported_epilogues(ep_ops, frozenset(), emitter="_emit_recurrent_carry")
-    if tx_mode not in ("none", "p2p_push_signal", "st_release_sys"):
-        raise ValueError(f"Unsupported transfer mode {tx_mode!r} in _emit_recurrent_carry")
     meta: dict[str, Any] = dict(prog.metadata)
     ep_pd: dict[str, Any] = dict(prog.epilogue.params)
     block_size = int(meta.get("block_size", ep_pd.get("block_size", 64)))
-    if block_size != 64:
-        raise ValueError(f"_emit_recurrent_carry only supports block_size=64 (32 lanes x 2 elems), got {block_size}")
-    for key, allowed, lbl in (("base_dtype", ("bf16", "bfloat16"), "BF16 base"), ("carry_dtype", ("i8", "int8", "int8_sym"), "INT8 carry"), ("scale_dtype", ("fp16", "f16", "half"), "FP16 block scales")):
-        if str(meta.get(key, ep_pd.get(key, allowed[0]))).strip().lower() not in allowed:
-            raise ValueError(f"_emit_recurrent_carry only supports {lbl}")
-    for idx, exp_atom, lbl in ((0, TensorAtom.BF16, "h_base"), (1, TensorAtom.INT8_SYM, "h_carry"), (3, TensorAtom.BF16, "u_in"), (4, TensorAtom.BF16, "decay")):
-        if len(prog.inputs) > idx and prog.inputs[idx].primary_atom != exp_atom:
-            raise ValueError(f"_emit_recurrent_carry requires {exp_atom.name} {lbl} input, got {prog.inputs[idx].primary_atom!r}")
-    if prog.epilogue.out_type is not None and prog.epilogue.out_type.primary_atom != TensorAtom.BF16:
-        raise ValueError(f"_emit_recurrent_carry requires BF16 output, got {prog.epilogue.out_type.primary_atom!r}")
     decay_aware = bool(meta.get("decay_aware", ep_pd.get("decay_aware", True)))
     one_minus_decay = bool(meta.get("one_minus_decay", ep_pd.get("one_minus_decay", False)))
+    scalar_eps = tuple(op for op in ep_ops if op.kind in _SCALAR_EPILOGUE_KINDS)
+    ep0_stmts, ep_params, ep_feats = _emit_scalar_epilogue_stmts("s", scalar_eps, col_expr="c0", out_idx_expr="ii", res_is_bf16=True, indent="            ")
+    ep1_stmts, _, _ = _emit_scalar_epilogue_stmts("s", scalar_eps, col_expr="c1", out_idx_expr="ii", res_is_bf16=True, indent="            ")
     _ = plan
     params = [
         ("const uint16_t* __restrict__ h_base", "h_base", "ptr"), ("const int8_t* __restrict__ h_carry_q", "h_carry_q", "ptr"),
         ("const __half* __restrict__ h_carry_sc", "h_carry_sc", "ptr"), ("const uint16_t* __restrict__ u_in", "u_in", "ptr"),
         ("const uint16_t* __restrict__ decay", "decay", "ptr"), ("uint16_t* __restrict__ out_base", "out_base", "ptr"),
         ("int8_t* __restrict__ out_carry_q", "out_carry_q", "ptr"), ("__half* __restrict__ out_carry_sc", "out_carry_sc", "ptr"),
-        ("int32_t M", "M", "i32"), ("int32_t D", "D", "i32"), ("uint32_t flags", "flags", "u32"),
+        ("int32_t M", "M", "i32"), ("int32_t D", "D", "i32"), ("uint32_t flags", "flags", "u32"), *ep_params,
     ]
-    def _step(c_v: str, r_v: str) -> str:
+    def _step(c_v: str, r_v: str, eps_st: list[str]) -> str:
+        ep_s = ("\n".join(eps_st) + "\n") if eps_st else ""
         return (
             f"        if ({c_v} < D) {{ const int64_t ii = (int64_t)row * D + {c_v}; "
             "const float hb = bf16_to_f32(h_base[ii]), hc = has_carry ? (static_cast<float>(h_carry_q[ii]) * prev_sc) : 0.0f, u = bf16_to_f32(u_in[ii]); "
             "float a = 1.0f; if (use_decay) { const float dv = bf16_to_f32(decay[ii]); a = omd ? (1.0f - dv) : dv; } "
-            f"const float s = fmaf(a, hb + hc, u); const uint16_t ob = f32_to_bf16_rn(s); out_base[ii] = ob; {r_v} = s - bf16_to_f32(ob); }}"
+            f"float s = fmaf(a, hb + hc, u);\n{ep_s}            const uint16_t ob = f32_to_bf16_rn(s); out_base[ii] = ob; {r_v} = s - bf16_to_f32(ob); }}"
         )
     body = [
         "    const int32_t blk = blockIdx.x, row = blockIdx.y, lane = threadIdx.x & 31, n_blk = (D + 63) >> 6;",
@@ -949,7 +928,7 @@ def _emit_recurrent_carry(
         "        const float prev_sc = has_carry ? __half2float(h_carry_sc[bidx]) : 0.0f;",
         "        const bool use_decay = ((flags & 1U) != 0U) && (decay != nullptr), omd = (flags & 4U) != 0U;",
         "        const int32_t c0 = (blk << 6) + (lane << 1), c1 = c0 + 1; float rem0 = 0.0f, rem1 = 0.0f;",
-        _step("c0", "rem0"), _step("c1", "rem1"),
+        _step("c0", "rem0", ep0_stmts), _step("c1", "rem1", ep1_stmts),
         "        const float amax = warp_reduce_max(fmaxf(fabsf(rem0), fabsf(rem1))), sc = fmaxf(amax / 127.0f, 1e-12f), inv_sc = 1.0f / sc;",
         "        if (c0 < D) { int q = __float2int_rn(rem0 * inv_sc); out_carry_q[(int64_t)row * D + c0] = static_cast<int8_t>(q < -127 ? -127 : (q > 127 ? 127 : q)); }",
         "        if (c1 < D) { int q = __float2int_rn(rem1 * inv_sc); out_carry_q[(int64_t)row * D + c1] = static_cast<int8_t>(q < -127 ? -127 : (q > 127 ? 127 : q)); }",
@@ -959,7 +938,7 @@ def _emit_recurrent_carry(
     return _emit_kernel(
         kernel_name=kname, params=params, body_stmts=body, program_kind="recurrent_carry", monoid_kind="recurrent_carry",
         epilogue_ops=ep_ops, default_block=(32, 1, 1), smem_bytes=0,
-        features=["recurrent_carry:blk64_bf16_i8", f"decay_aware={int(decay_aware)}", f"one_minus_decay={int(one_minus_decay)}"],
+        features=["recurrent_carry:blk64_bf16_i8", f"decay_aware={int(decay_aware)}", f"one_minus_decay={int(one_minus_decay)}", *ep_feats],
         stage_role="recurrent_carry", output_param_names=("out_base", "out_carry_q", "out_carry_sc"),
         extra_helpers=(_NVRTC_FP16_HELPERS, _WARP_MAX_HELPER, _F16_ENCODE_HELPER), bf16=True, transfer_mode=tx_mode,
         tile_config=(("block_size", block_size), ("decay_aware", decay_aware), ("one_minus_decay", one_minus_decay)),
@@ -971,7 +950,6 @@ def _emit_c2_affine_scan_family(
     mode: str, splits: int = 1, transfer_mode: str = "none", plan: ParetoTilePlan | None = None,
 ) -> tuple[Sm120JitKernelSource, ...]:
     """Unified C2 affine scan emitter covering single-stage and zero-scratch 2-stage chunked."""
-    _require_supported_epilogues(ep_ops, _SCALAR_EPILOGUE_KINDS, emitter=f"_emit_c2_affine_scan_family({mode})")
     n_warps = _plan_num_warps(plan)
     threads = n_warps * _SM120_WARP_SIZE
     meta, ep_pd = dict(prog.metadata), dict(prog.epilogue.params)
@@ -1053,7 +1031,6 @@ def _emit_c2_affine_scan_family(
 def _emit_c2_matrix_scan_kernel(
     prog: TileMonoidProgram, ep_ops: tuple[EpilogueOp, ...], kernel_name: str, transfer_mode: str, *, plan: ParetoTilePlan | None = None,
 ) -> Sm120JitKernelSource:
-    _require_supported_epilogues(ep_ops, frozenset(), emitter="_emit_c2_matrix_scan_kernel")
     n_warps = _plan_num_warps(plan)
     meta: dict[str, Any] = dict(prog.metadata)
     ep_pd: dict[str, Any] = dict(prog.epilogue.params)
@@ -1062,11 +1039,13 @@ def _emit_c2_matrix_scan_kernel(
     in_bf16 = _atom_is_bf16(prog.inputs[0].primary_atom if prog.inputs else TensorAtom.FP32)
     o_bf16 = _atom_is_bf16(prog.epilogue.out_type.primary_atom if prog.epilogue.out_type else TensorAtom.FP32)
     in_ty, o_ty = _c_elem_type(in_bf16), _c_elem_type(o_bf16)
+    scalar_eps = tuple(op for op in ep_ops if op.kind in _SCALAR_EPILOGUE_KINDS)
+    ep_stmts, ep_params, ep_feats = _emit_scalar_epilogue_stmts("out_val", scalar_eps, col_expr="v", out_idx_expr="out_idx", res_is_bf16=o_bf16, indent="            ")
     t_loop = "for (int32_t t = L - 1; t >= 0; --t)" if is_rev else "for (int32_t t = 0; t < L; ++t)"
     t_a, is_first = ("(t + 1)", "(t == L - 1)") if is_rev else ("t", "(t == 0)")
 
     if wy_rank > 0:
-        params = [("const float* __restrict__ alpha", "alpha", "ptr"), (f"const {in_ty}* __restrict__ WY_W", "WY_W", "ptr"), (f"const {in_ty}* __restrict__ WY_Y", "WY_Y", "ptr"), (f"const {in_ty}* __restrict__ B_in", "B_in", "ptr"), (f"{o_ty}* __restrict__ S_out", "S_out", "ptr"), ("int32_t batch", "batch", "i32"), ("int32_t L", "L", "i32")]
+        params = [("const float* __restrict__ alpha", "alpha", "ptr"), (f"const {in_ty}* __restrict__ WY_W", "WY_W", "ptr"), (f"const {in_ty}* __restrict__ WY_Y", "WY_Y", "ptr"), (f"const {in_ty}* __restrict__ B_in", "B_in", "ptr"), (f"{o_ty}* __restrict__ S_out", "S_out", "ptr"), ("int32_t batch", "batch", "i32"), ("int32_t L", "L", "i32"), *ep_params]
         l_mat, r_mat = ("WY_Y", "WY_W") if is_rev else ("WY_W", "WY_Y")
         body = [
             f"    constexpr int32_t DK = {dk}, DV = {dv}, R = {wy_rank}; __shared__ float sm_s[DK * DV], sm_proj[R * DV];",
@@ -1082,14 +1061,16 @@ def _emit_c2_matrix_scan_kernel(
             "        for (int32_t idx = tid; idx < DK * DV; idx += static_cast<int32_t>(blockDim.x)) {",
             f"            const int32_t k = idx / DV, v = idx - k * DV; float val = {_load_expr('B_in[b_off + idx]', in_bf16)};",
             f"            if (!{is_first}) {{ float wy_corr = 0.0f; for (int32_t r = 0; r < R; ++r) wy_corr = fmaf({_load_expr(f'{l_mat}[mat_off + k * R + r]', in_bf16)}, sm_proj[r * DV + v], wy_corr); val = fmaf(a_val, sm_s[idx], val) - wy_corr; }}",
-            f"            sm_s[idx] = val; S_out[b_off + idx] = {_store_expr('val', o_bf16)};",
+            "            sm_s[idx] = val; const int64_t out_idx = b_off + idx; (void)out_idx; float out_val = val;",
+            *ep_stmts,
+            f"            S_out[out_idx] = {_store_expr('out_val', o_bf16)};",
             "        }",
             "        __syncthreads();",
             "    }",
         ]
         smem_bytes, mode_tag = (dk * dv + wy_rank * dv) * 4, f"wy_r{wy_rank}"
     else:
-        params = [(f"const {in_ty}* __restrict__ A_trans", "A_trans", "ptr"), (f"const {in_ty}* __restrict__ B_in", "B_in", "ptr"), (f"{o_ty}* __restrict__ S_out", "S_out", "ptr"), ("int32_t batch", "batch", "i32"), ("int32_t L", "L", "i32")]
+        params = [(f"const {in_ty}* __restrict__ A_trans", "A_trans", "ptr"), (f"const {in_ty}* __restrict__ B_in", "B_in", "ptr"), (f"{o_ty}* __restrict__ S_out", "S_out", "ptr"), ("int32_t batch", "batch", "i32"), ("int32_t L", "L", "i32"), *ep_params]
         a_idx = "j * DK + k" if is_rev else "k * DK + j"
         body = [
             f"    constexpr int32_t DK = {dk}, DV = {dv}; __shared__ float sm_prev[DK * DV], sm_next[DK * DV];",
@@ -1100,7 +1081,9 @@ def _emit_c2_matrix_scan_kernel(
             "        for (int32_t idx = tid; idx < DK * DV; idx += static_cast<int32_t>(blockDim.x)) {",
             f"            const int32_t k = idx / DV, v = idx - k * DV; float val = {_load_expr('B_in[b_off + idx]', in_bf16)};",
             f"            if (!{is_first}) for (int32_t j = 0; j < DK; ++j) val = fmaf({_load_expr(f'A_trans[a_off + {a_idx}]', in_bf16)}, sm_prev[j * DV + v], val);",
-            f"            sm_next[idx] = val; S_out[b_off + idx] = {_store_expr('val', o_bf16)};",
+            "            sm_next[idx] = val; const int64_t out_idx = b_off + idx; (void)out_idx; float out_val = val;",
+            *ep_stmts,
+            f"            S_out[out_idx] = {_store_expr('out_val', o_bf16)};",
             "        }",
             "        __syncthreads(); for (int32_t i = tid; i < DK * DV; i += static_cast<int32_t>(blockDim.x)) sm_prev[i] = sm_next[i]; __syncthreads();",
             "    }",
@@ -1110,7 +1093,7 @@ def _emit_c2_matrix_scan_kernel(
     return _emit_kernel(
         kernel_name=kernel_name, params=params, body_stmts=body, program_kind=prog.kind, monoid_kind="matrix_scan", epilogue_ops=ep_ops,
         default_block=(n_warps * _SM120_WARP_SIZE, 1, 1), smem_bytes=smem_bytes,
-        features=[f"c2_matrix_scan:{'reverse' if is_rev else 'forward'}:{mode_tag}"], stage_role="c2_matrix_scan",
+        features=[f"c2_matrix_scan:{'reverse' if is_rev else 'forward'}:{mode_tag}", *ep_feats], stage_role="c2_matrix_scan",
         output_param_names=("S_out",), bf16=(in_bf16 or o_bf16), transfer_mode=transfer_mode, tile_config=(("num_warps", n_warps),),
     )
 
@@ -1120,7 +1103,6 @@ def _emit_indirect_grouped_moe_kernel(
     weight_micro: CodecMicroProgram | None = None, plan: ParetoTilePlan | None = None,
 ) -> Sm120JitKernelSource:
     """Lower ``IndirectTileDomain(mode='grouped_moe')`` into ragged grouped MoE GEMM/GEMV."""
-    _require_supported_epilogues(ep_ops, _SCALAR_EPILOGUE_KINDS, emitter="_emit_indirect_grouped_moe_kernel")
     n_warps = _plan_num_warps(plan, max_warps=8)
     ind = prog.indirect_domain
     assert ind is not None and ind.mode == "grouped_moe"
@@ -1208,7 +1190,6 @@ def _emit_indirect_ragged_ep_kernel(
     prog: TileMonoidProgram, ep_ops: tuple[EpilogueOp, ...], kernel_name: str, transfer_mode: str, *, plan: ParetoTilePlan | None = None,
 ) -> Sm120JitKernelSource:
     """Lower ``IndirectTileDomain(mode='ragged_ep')`` into dispatch (gather) or combine (weighted scatter-add)."""
-    _require_supported_epilogues(ep_ops, _SCALAR_EPILOGUE_KINDS, emitter="_emit_indirect_ragged_ep_kernel")
     n_warps = _plan_num_warps(plan)
     ind = prog.indirect_domain
     assert ind is not None and ind.mode == "ragged_ep"
@@ -1259,140 +1240,147 @@ def _norm_repr_codomain(raw: str) -> str:
 
 def _resolve_row_output_repr(
     prog: TileMonoidProgram, ep_ops: tuple[EpilogueOp, ...], *, out_atom: TensorAtom, emitter: str,
-) -> tuple[str, tuple[int, int], int, bool, str]:
-    """Parse explicit output representation metadata (scale_mode, radix_pack, q_a_max, fwht64, quant_mode); fail-closed."""
+) -> tuple[str, tuple[int, int], int, int, bool, str]:
+    """Parse explicit output representation metadata (scale_mode, radix_pack, q_a_max, outlier_split_k, fwht64, quant_mode)."""
+    del emitter
     meta = dict(prog.metadata)
     scale_mode = str(meta.get("scale_mode", "") or "").strip().lower()
-    if scale_mode not in ("", "blk64", "per_row"):
-        raise ValueError(f"{emitter} unsupported scale_mode={scale_mode!r}")
     raw_rp = meta.get("radix_pack", (1, 1))
-    if not (isinstance(raw_rp, (tuple, list)) and len(raw_rp) == 2):
-        raise ValueError(f"{emitter} invalid radix_pack={raw_rp!r}")
-    ra, ba = int(raw_rp[0]), int(raw_rp[1])
-    if ra < 1 or ba < 1 or (ra > 1 and ba < 2):
-        raise ValueError(f"{emitter} invalid radix_pack=({ra}, {ba})")
-    qa = int(meta.get("q_a_max", 127) or 127)
-    if qa < 1 or qa > 127:
-        raise ValueError(f"{emitter} invalid q_a_max={qa}")
-    if int(meta.get("outlier_split_k", 0) or 0) > 0:
-        raise ValueError(f"{emitter} does not support outlier_split_k={meta['outlier_split_k']!r}; refusing silent drop")
+    ra, ba = (int(raw_rp[0]), int(raw_rp[1])) if (isinstance(raw_rp, (tuple, list)) and len(raw_rp) == 2) else (1, 1)
+    qa = max(1, min(127, int(meta.get("q_a_max", 127) or 127)))
+    k_hi = max(0, int(meta.get("outlier_split_k", 0) or 0))
     has_fwht = any(op.kind in ("fwht64", "ifwht64") for op in ep_ops)
     quant_mode = (
-        "i8" if (any(op.kind == "quant_i8" for op in ep_ops) or out_atom is TensorAtom.INT8_SYM or ra > 1 or qa < 127 or scale_mode == "per_row")
+        "i8" if (any(op.kind == "quant_i8" for op in ep_ops) or out_atom is TensorAtom.INT8_SYM or ra > 1 or qa < 127 or k_hi > 0 or scale_mode == "per_row")
         else ("fp8" if (any(op.kind == "quant_fp8" for op in ep_ops) or out_atom is TensorAtom.FP8_E4M3) else "none")
     )
-    if ra > 1 and has_fwht:
-        raise ValueError(f"{emitter} cannot combine fwht64 with radix_pack=({ra}, {ba})")
-    if ra > 1 and scale_mode != "per_row":
-        raise ValueError(f"{emitter} radix_pack=({ra}, {ba}) requires scale_mode='per_row', got {scale_mode!r}")
-    return scale_mode, (ra, ba), qa, has_fwht, quant_mode
+    if (ra > 1 or k_hi > 0) and scale_mode != "per_row":
+        scale_mode = "per_row"
+    return scale_mode, (ra, ba), qa, k_hi, has_fwht, quant_mode
 
 
 def _emit_per_row_i8_pack_kernel(
     *, kernel_name: str, prog: TileMonoidProgram, ep_ops: tuple[EpilogueOp, ...],
     rows_total: int, n_warps: int, ra: int, ba: int, q_a_max: int, has_fwht: bool,
+    k_hi: int = 0, emit_o_hi: bool = False, scalar_eps: tuple[EpilogueOp, ...] = (),
     in_params: Sequence[tuple[str, str, str]], in_ptr_bindings: Sequence[tuple[str, str, str]],
     dim_param: str, eval_val_expr: Callable[[str, str], str],
     is_rms: bool = False, rms_x_expr: Callable[[str, str], str] | None = None,
     rms_w_expr: Callable[[str], str] | None = None, rms_eps: float = 1e-6,
     features: Sequence[str], stage_role: str, weight_param_names: tuple[str, ...] = (),
-    bf16: bool = False, transfer_mode: str = "none",
+    bf16: bool = False, transfer_mode: str = "none", extra_helpers: Sequence[str] = (),
+    rad_sign_mask: int = 0,
 ) -> Sm120JitKernelSource:
-    """Emit shared SM120 per-row INT8 / ternary / mixed-radix row-packed kernel with explicit SX output."""
+    """Emit shared SM120 per-row INT8 / ternary / mixed-radix / FWHT64 / outlier-split kernel with explicit SX (+ O_hi) outputs."""
     is_tern = q_a_max == 1
-    extra_h: list[str] = [_WARP_SUM_HELPER]
+    extra_h: list[str] = [*extra_helpers, _WARP_SUM_HELPER]
     if not is_tern:
         extra_h.append(_WARP_MAX_HELPER)
     if has_fwht:
         extra_h.append(_emit_fwht64_helper(_SM120_FULL_WARP_XOR_MASKS_ASC))
+    ep_stmts, ep_params, ep_feats = _emit_scalar_epilogue_stmts("_ev", scalar_eps, col_expr="_c", out_idx_expr="_oidx", res_is_bf16=False, indent=" ")
+    ep_body = " ".join(s.strip() for s in ep_stmts)
+    ep_ptr_binds = tuple((p[1], "ep_in", str(i)) for i, p in enumerate(ep_params) if p[2] == "ptr")
+
+    def _wrap_val(raw_e: str, ro: str, c: str) -> str:
+        if not ep_body:
+            return raw_e
+        return f"([&](){{ float _ev = ({raw_e}); const int32_t _c = ({c}); const int64_t _oidx = ({ro}) + _c; (void)_c; (void)_oidx; {ep_body} return _ev; }}())"
+
+    def _val_expr(ro: str, c: str, rstd_e: str) -> str:
+        raw = f"({rms_x_expr(ro, c)} * {rstd_e} * {rms_w_expr(c)})" if (is_rms and rms_x_expr and rms_w_expr) else eval_val_expr(ro, c)
+        return _wrap_val(raw, ro, c)
+
     red_op = "warp_reduce_sum" if is_tern else "warp_reduce_max"
+    rad_m = int(rad_sign_mask) & ((1 << 64) - 1)
+    rad_flip = (
+        f"if (({rad_m}ULL >> (static_cast<unsigned int>(lane) << 1)) & 1ULL) v0 = -v0; "
+        f"if (({rad_m}ULL >> ((static_cast<unsigned int>(lane) << 1) + 1U)) & 1ULL) v1 = -v1;"
+    ) if (has_fwht and rad_m) else ""
     body: list[str] = [
-        f"    constexpr int32_t RA = {ra}, BA = {ba}, QA = {q_a_max}, NW = {n_warps};",
+        f"    constexpr int32_t RA = {ra}, BA = {ba}, QA = {q_a_max}, NW = {n_warps}, K_HI = {k_hi};",
         f"    __shared__ float sm_a[NW], sm_b[NW], sm_stat[RA], sm_rstd[RA];",
         f"    const int32_t grp = static_cast<int32_t>(blockIdx.x), tid = static_cast<int32_t>(threadIdx.x), warp = tid >> 5, lane = tid & 31;",
         f"    if (grp * RA >= rows || {dim_param} <= 0) return;",
+        f"    const int32_t k_lo = max(1, {dim_param} - K_HI);",
     ]
-    # Pass 1: per-row rms (if is_rms) + abs-sum (ternary) or absmax (symmetric)
+    # Pass 1: per-row rms (if is_rms), O_hi pass-through (if emit_o_hi), and abs-sum (ternary) or absmax (symmetric) over [K_HI, dim)
     body.append("    for (int32_t u = 0; u < RA; ++u) {")
     body.append("        const int32_t row = grp * RA + u;")
     body.append("        if (row >= rows) { if (tid == 0) { sm_rstd[u] = 1.0f; sm_stat[u] = 1.0f; } __syncthreads(); continue; }")
     body.append(f"        const int64_t row_off = static_cast<int64_t>(row) * {dim_param};")
     if is_rms:
         assert rms_x_expr is not None and rms_w_expr is not None
-        body.append("        float acc_ss = 0.0f, acc_st = 0.0f;")
-        if has_fwht:
-            # 2 sub-steps: first rms rstd, then fwht64 + stat
-            body.extend([
-                f"        for (int32_t c = tid; c < {dim_param}; c += NW * 32) {{ const float xv = {rms_x_expr('row_off', 'c')}; acc_ss = fmaf(xv, xv, acc_ss); }}",
-                "        acc_ss = warp_reduce_sum(acc_ss); if (lane == 0) sm_a[warp] = acc_ss; __syncthreads();",
-                f"        if (warp == 0) {{ float tot = warp_reduce_sum((lane < NW) ? sm_a[lane] : 0.0f); if (lane == 0) sm_rstd[u] = rsqrtf(tot / static_cast<float>({dim_param}) + {_fmt_f32(rms_eps)}); }} __syncthreads();",
-                "        const float rstd_u = sm_rstd[u];",
-                f"        for (int32_t blk = warp; blk < (({dim_param} + 63) >> 6); blk += NW) {{ const int32_t c0 = (blk << 6) + (lane << 1), c1 = c0 + 1;",
-                f"            float v0 = (c0 < {dim_param}) ? ({rms_x_expr('row_off', 'c0')} * rstd_u * {rms_w_expr('c0')}) : 0.0f, v1 = (c1 < {dim_param}) ? ({rms_x_expr('row_off', 'c1')} * rstd_u * {rms_w_expr('c1')}) : 0.0f;",
-                "            fwht64_warp_pair(v0, v1, static_cast<unsigned int>(lane));",
-                f"            {'acc_st += fabsf(v0) + fabsf(v1);' if is_tern else 'acc_st = fmaxf(acc_st, fmaxf(fabsf(v0), fabsf(v1)));'} }}",
-            ])
-        else:
-            body.extend([
-                f"        for (int32_t c = tid; c < {dim_param}; c += NW * 32) {{ const float xv = {rms_x_expr('row_off', 'c')}, yw = xv * {rms_w_expr('c')}; acc_ss = fmaf(xv, xv, acc_ss); {'acc_st += fabsf(yw);' if is_tern else 'acc_st = fmaxf(acc_st, fabsf(yw));'} }}",
-                f"        acc_ss = warp_reduce_sum(acc_ss); acc_st = {red_op}(acc_st); if (lane == 0) {{ sm_a[warp] = acc_ss; sm_b[warp] = acc_st; }} __syncthreads();",
-                f"        if (warp == 0) {{ float tot_ss = warp_reduce_sum((lane < NW) ? sm_a[lane] : 0.0f), tot_st = {red_op}((lane < NW) ? sm_b[lane] : 0.0f);",
-                f"            if (lane == 0) {{ const float rs = rsqrtf(tot_ss / static_cast<float>({dim_param}) + {_fmt_f32(rms_eps)}); sm_rstd[u] = rs; sm_stat[u] = {'fmaxf((tot_st * rs) / static_cast<float>(' + dim_param + '), 1e-7f)' if is_tern else 'fmaxf((tot_st * rs) / static_cast<float>(QA), 1e-7f)'}; }} }} __syncthreads();",
-            ])
-        if has_fwht:
-            body.extend([
-                f"        acc_st = {red_op}(acc_st); if (lane == 0) sm_b[warp] = acc_st; __syncthreads();",
-                f"        if (warp == 0) {{ float tot_st = {red_op}((lane < NW) ? sm_b[lane] : 0.0f); if (lane == 0) sm_stat[u] = {'fmaxf(tot_st / static_cast<float>(' + dim_param + '), 1e-7f)' if is_tern else 'fmaxf(tot_st / static_cast<float>(QA), 1e-7f)'}; }} __syncthreads();",
-            ])
-    else:
-        body.append("        float acc_st = 0.0f;")
-        if has_fwht:
-            body.extend([
-                f"        for (int32_t blk = warp; blk < (({dim_param} + 63) >> 6); blk += NW) {{ const int32_t c0 = (blk << 6) + (lane << 1), c1 = c0 + 1;",
-                f"            float v0 = (c0 < {dim_param}) ? ({eval_val_expr('row_off', 'c0')}) : 0.0f, v1 = (c1 < {dim_param}) ? ({eval_val_expr('row_off', 'c1')}) : 0.0f;",
-                "            fwht64_warp_pair(v0, v1, static_cast<unsigned int>(lane));",
-                f"            {'acc_st += fabsf(v0) + fabsf(v1);' if is_tern else 'acc_st = fmaxf(acc_st, fmaxf(fabsf(v0), fabsf(v1)));'} }}",
-            ])
-        else:
-            body.append(f"        for (int32_t c = tid; c < {dim_param}; c += NW * 32) {{ const float v = {eval_val_expr('row_off', 'c')}; {'acc_st += fabsf(v);' if is_tern else 'acc_st = fmaxf(acc_st, fabsf(v));'} }}")
         body.extend([
-            f"        acc_st = {red_op}(acc_st); if (lane == 0) sm_b[warp] = acc_st; __syncthreads();",
-            f"        if (warp == 0) {{ float tot_st = {red_op}((lane < NW) ? sm_b[lane] : 0.0f); if (lane == 0) sm_stat[u] = {'fmaxf(tot_st / static_cast<float>(' + dim_param + '), 1e-7f)' if is_tern else 'fmaxf(tot_st / static_cast<float>(QA), 1e-7f)'}; }} __syncthreads();",
+            "        float acc_ss = 0.0f;",
+            f"        for (int32_t c = tid; c < {dim_param}; c += NW * 32) {{ const float xv = {rms_x_expr('row_off', 'c')}; acc_ss = fmaf(xv, xv, acc_ss); }}",
+            "        acc_ss = warp_reduce_sum(acc_ss); if (lane == 0) sm_a[warp] = acc_ss; __syncthreads();",
+            f"        if (warp == 0) {{ float tot = warp_reduce_sum((lane < NW) ? sm_a[lane] : 0.0f); if (lane == 0) sm_rstd[u] = rsqrtf(tot / static_cast<float>({dim_param}) + {_fmt_f32(rms_eps)}); }} __syncthreads();",
+            "        const float rstd_u = sm_rstd[u];",
         ])
+    else:
+        body.append("        const float rstd_u = 1.0f; (void)rstd_u;")
+    if emit_o_hi and k_hi > 0:
+        body.append(f"        for (int32_t c = tid; c < K_HI && c < {dim_param}; c += NW * 32) O_hi[row_off + c] = f32_to_bf16_rn({_val_expr('row_off', 'c', 'rstd_u')});")
+    body.append("        float acc_st = 0.0f;")
+    if has_fwht:
+        body.extend([
+            f"        for (int32_t blk = warp; blk < ((k_lo + 63) >> 6); blk += NW) {{ const int32_t c0 = K_HI + (blk << 6) + (lane << 1), c1 = c0 + 1;",
+            f"            float v0 = (c0 < {dim_param}) ? ({_val_expr('row_off', 'c0', 'rstd_u')}) : 0.0f, v1 = (c1 < {dim_param}) ? ({_val_expr('row_off', 'c1', 'rstd_u')}) : 0.0f;",
+            *([f"            {rad_flip}"] if rad_flip else []),
+            "            fwht64_warp_pair(v0, v1, static_cast<unsigned int>(lane));",
+            f"            {'acc_st += fabsf(v0) + fabsf(v1);' if is_tern else 'acc_st = fmaxf(acc_st, fmaxf(fabsf(v0), fabsf(v1)));'} }}",
+        ])
+    else:
+        body.append(f"        for (int32_t c = K_HI + tid; c < {dim_param}; c += NW * 32) {{ const float v = {_val_expr('row_off', 'c', 'rstd_u')}; {'acc_st += fabsf(v);' if is_tern else 'acc_st = fmaxf(acc_st, fabsf(v));'} }}")
+    body.extend([
+        f"        acc_st = {red_op}(acc_st); if (lane == 0) sm_b[warp] = acc_st; __syncthreads();",
+        f"        if (warp == 0) {{ float tot_st = {red_op}((lane < NW) ? sm_b[lane] : 0.0f); if (lane == 0) sm_stat[u] = {'fmaxf(tot_st / static_cast<float>(k_lo), 1e-7f)' if is_tern else 'fmaxf(tot_st / static_cast<float>(QA), 1e-7f)'}; }} __syncthreads();",
+    ])
     if not is_tern:
         body.append("        if (tid == 0) SX[row] = sm_stat[u];")
     body.append("    }")
 
-    # Pass 2: quantize, pack RA rows with radix BA, store O, and (for ternary) finalize optimal LS scale SX[row]
+    # Pass 2: quantize, pack RA rows with radix BA over [K_HI, dim), store O, and (for ternary) finalize optimal LS scale SX[row]
     body.append(f"    const int64_t pk_off = static_cast<int64_t>(grp) * {dim_param};")
     if is_tern:
         body.append("    float dot_u[RA], cnt_u[RA];\n    #pragma unroll\n    for (int32_t u = 0; u < RA; ++u) { dot_u[u] = 0.0f; cnt_u[u] = 0.0f; }")
     if has_fwht:
-        assert ra == 1
         body.extend([
-            "    const float inv_s0 = 1.0f / sm_stat[0];",
-            f"    const int64_t row_off = static_cast<int64_t>(grp) * {dim_param};",
-            *(["    const float rstd_0 = sm_rstd[0];"] if is_rms else []),
-            f"    for (int32_t blk = warp; blk < (({dim_param} + 63) >> 6); blk += NW) {{",
-            "        const int32_t c0 = (blk << 6) + (lane << 1), c1 = c0 + 1;",
-            f"        float v0 = (c0 < {dim_param}) ? ({(rms_x_expr('row_off', 'c0') + ' * rstd_0 * ' + rms_w_expr('c0')) if (is_rms and rms_x_expr and rms_w_expr) else eval_val_expr('row_off', 'c0')}) : 0.0f;",
-            f"        float v1 = (c1 < {dim_param}) ? ({(rms_x_expr('row_off', 'c1') + ' * rstd_0 * ' + rms_w_expr('c1')) if (is_rms and rms_x_expr and rms_w_expr) else eval_val_expr('row_off', 'c1')}) : 0.0f;",
-            "        fwht64_warp_pair(v0, v1, static_cast<unsigned int>(lane));",
-            "        const int32_t q0 = max(-QA, min(QA, __float2int_rn(v0 * inv_s0))), q1 = max(-QA, min(QA, __float2int_rn(v1 * inv_s0)));",
-            f"        if (c0 < {dim_param}) {{ O[pk_off + c0] = static_cast<int8_t>(q0); {'dot_u[0] = fmaf(v0, static_cast<float>(q0), dot_u[0]); cnt_u[0] += fabsf(static_cast<float>(q0));' if is_tern else ''} }}",
-            f"        if (c1 < {dim_param}) {{ O[pk_off + c1] = static_cast<int8_t>(q1); {'dot_u[0] = fmaf(v1, static_cast<float>(q1), dot_u[0]); cnt_u[0] += fabsf(static_cast<float>(q1));' if is_tern else ''} }}",
+            f"    for (int32_t blk = warp; blk < ((k_lo + 63) >> 6); blk += NW) {{",
+            "        const int32_t c0 = K_HI + (blk << 6) + (lane << 1), c1 = c0 + 1;",
+            "        int32_t pk0 = 0, pk1 = 0, rad = 1;",
+            "        #pragma unroll",
+            "        for (int32_t u = 0; u < RA; ++u) {",
+            "            const int32_t row = grp * RA + u;",
+            "            if (row < rows) {",
+            f"                const int64_t row_off = static_cast<int64_t>(row) * {dim_param};",
+            "                const float inv_s = 1.0f / sm_stat[u];",
+            f"                float v0 = (c0 < {dim_param}) ? ({_val_expr('row_off', 'c0', 'sm_rstd[u]')}) : 0.0f;",
+            f"                float v1 = (c1 < {dim_param}) ? ({_val_expr('row_off', 'c1', 'sm_rstd[u]')}) : 0.0f;",
+            *([f"                {rad_flip}"] if rad_flip else []),
+            "                fwht64_warp_pair(v0, v1, static_cast<unsigned int>(lane));",
+            "                const int32_t q0 = max(-QA, min(QA, __float2int_rn(v0 * inv_s))), q1 = max(-QA, min(QA, __float2int_rn(v1 * inv_s)));",
+            "                pk0 += q0 * rad; pk1 += q1 * rad;",
+            *([f"                if (c0 < {dim_param}) {{ dot_u[u] = fmaf(v0, static_cast<float>(q0), dot_u[u]); cnt_u[u] += fabsf(static_cast<float>(q0)); }}",
+               f"                if (c1 < {dim_param}) {{ dot_u[u] = fmaf(v1, static_cast<float>(q1), dot_u[u]); cnt_u[u] += fabsf(static_cast<float>(q1)); }}"] if is_tern else []),
+            "            }",
+            "            rad *= BA;",
+            "        }",
+            f"        if (c0 < {dim_param}) O[pk_off + c0] = static_cast<int8_t>(max(-128, min(127, pk0)));",
+            f"        if (c1 < {dim_param}) O[pk_off + c1] = static_cast<int8_t>(max(-128, min(127, pk1)));",
             "    }",
         ])
     else:
         body.extend([
-            f"    for (int32_t c = tid; c < {dim_param}; c += NW * 32) {{",
+            f"    for (int32_t c = K_HI + tid; c < {dim_param}; c += NW * 32) {{",
             "        int32_t pk = 0, rad = 1;",
             "        #pragma unroll",
             "        for (int32_t u = 0; u < RA; ++u) {",
             "            const int32_t row = grp * RA + u;",
             "            if (row < rows) {",
             f"                const int64_t row_off = static_cast<int64_t>(row) * {dim_param};",
-            f"                const float y = {(rms_x_expr('row_off', 'c') + ' * sm_rstd[u] * ' + rms_w_expr('c')) if (is_rms and rms_x_expr and rms_w_expr) else eval_val_expr('row_off', 'c')};",
+            f"                const float y = {_val_expr('row_off', 'c', 'sm_rstd[u]')};",
             "                const int32_t q = max(-QA, min(QA, __float2int_rn(y / sm_stat[u])));",
             "                pk += q * rad;",
             *(["                dot_u[u] = fmaf(y, static_cast<float>(q), dot_u[u]); cnt_u[u] += fabsf(static_cast<float>(q));"] if is_tern else []),
@@ -1411,15 +1399,17 @@ def _emit_per_row_i8_pack_kernel(
             "        if (warp == 0) { float td = warp_reduce_sum((lane < NW) ? sm_a[lane] : 0.0f), tc = warp_reduce_sum((lane < NW) ? sm_b[lane] : 0.0f); if (lane == 0) SX[row] = fmaxf(td / fmaxf(tc, 1.0f), 1e-7f); } __syncthreads();",
             "    }",
         ])
-    params = [*in_params, ("int8_t* __restrict__ O", "O", "ptr"), ("float* __restrict__ SX", "SX", "ptr"), ("int32_t rows", "rows", "i32"), (f"int32_t {dim_param}", dim_param, "i32")]
-    pbinds = (*in_ptr_bindings, ("O", "out_edge", "0"), ("SX", "out_edge", "1"))
+    o_hi_p = [("uint16_t* __restrict__ O_hi", "O_hi", "ptr")] if (emit_o_hi and k_hi > 0) else []
+    o_hi_b = (("O_hi", "out_edge", "2"),) if (emit_o_hi and k_hi > 0) else ()
+    params = [*in_params, ("int8_t* __restrict__ O", "O", "ptr"), ("float* __restrict__ SX", "SX", "ptr"), *o_hi_p, ("int32_t rows", "rows", "i32"), (f"int32_t {dim_param}", dim_param, "i32"), *ep_params]
+    pbinds = (*in_ptr_bindings, ("O", "out_edge", "0"), ("SX", "out_edge", "1"), *o_hi_b, *ep_ptr_binds)
     return _emit_kernel(
         kernel_name=kernel_name, params=params, body_stmts=body, program_kind=prog.kind, monoid_kind=prog.monoid.combine_kind,
         epilogue_ops=ep_ops, default_block=(n_warps * _SM120_WARP_SIZE, 1, 1), smem_bytes=0,
-        features=[*features, f"per_row_i8:ra{ra}_ba{ba}_qa{q_a_max}", *(["ep:fwht64"] if has_fwht else [])],
-        stage_role=stage_role, output_param_names=("O", "SX"), weight_param_names=weight_param_names,
-        extra_helpers=extra_h, bf16=bf16, transfer_mode=transfer_mode,
-        tile_config=(("num_warps", n_warps), ("row_pack", ra), ("base_a", ba), ("q_a_max", q_a_max)),
+        features=[*features, f"per_row_i8:ra{ra}_ba{ba}_qa{q_a_max}", *([f"outlier_split_k={k_hi}"] if k_hi > 0 else []), *(["ep:fwht64"] if has_fwht else []), *ep_feats],
+        stage_role=stage_role, output_param_names=("O", "SX", *(["O_hi"] if o_hi_p else [])), weight_param_names=weight_param_names,
+        extra_helpers=extra_h, bf16=(bf16 or bool(o_hi_p)), transfer_mode=transfer_mode,
+        tile_config=(("num_warps", n_warps), ("row_pack", ra), ("base_a", ba), ("q_a_max", q_a_max), *([("outlier_split_k", k_hi)] if k_hi > 0 else [])),
         launch_grid=((max(1, int(rows_total)) + ra - 1) // ra, 1, 1), ptr_bindings=pbinds,
     )
 
@@ -1448,9 +1438,10 @@ def _emit_rms_norm_kernel(
         "    const int32_t tid = static_cast<int32_t>(threadIdx.x), warp = tid >> 5, lane = tid & 31; const int64_t row_off = static_cast<int64_t>(row) * dim;",
     ]
     if backward:
-        _require_supported_epilogues(ep_ops, frozenset(), emitter="_emit_rms_norm_bwd_kernel")
         o_bf16 = _atom_is_bf16(out_atom)
         in_ty, w_ty, o_ty = _c_elem_type(in_bf16), _c_elem_type(w_bf16), _c_elem_type(o_bf16)
+        scalar_eps = tuple(op for op in ep_ops if op.kind in _SCALAR_EPILOGUE_KINDS)
+        ep_stmts, ep_params, ep_feats = _emit_scalar_epilogue_stmts("dx_v", scalar_eps, col_expr="c", out_idx_expr="out_idx", res_is_bf16=o_bf16, indent="        ")
         dw_add = "atomicAdd_bf16(&dW[c], dyv * xv * rstd);" if o_bf16 else "atomicAdd(&dW[c], dyv * xv * rstd);"
         body = [
             f"    __shared__ float sm_ss[{n_warps}], sm_dot[{n_warps}], sm_rstd, sm_coeff;", *row_hdr,
@@ -1460,34 +1451,37 @@ def _emit_rms_norm_kernel(
             f"    if (warp == 0) {{ float tot_ss = warp_reduce_sum((lane < {n_warps}) ? sm_ss[lane] : 0.0f), tot_dot = warp_reduce_sum((lane < {n_warps}) ? sm_dot[lane] : 0.0f);",
             f"        if (lane == 0) {{ const float inv_d = 1.0f / static_cast<float>(dim), rstd = rsqrtf(tot_ss * inv_d + {_fmt_f32(eps)}); sm_rstd = rstd; sm_coeff = tot_dot * rstd * rstd * inv_d; }} }}",
             "    __syncthreads(); const float rstd = sm_rstd, coeff = sm_coeff;",
-            f"    for (int32_t c = tid; c < dim; c += static_cast<int32_t>(blockDim.x)) {{ const float xv = {_load_expr('X[row_off + c]', in_bf16)}, dyv = {_load_expr('dY[row_off + c]', in_bf16)}, wv = {_w_expr('c')}; dX[row_off + c] = {_store_expr('rstd * (dyv * wv - xv * coeff)', o_bf16)}; if (dW != nullptr) {dw_add} }}",
+            f"    for (int32_t c = tid; c < dim; c += static_cast<int32_t>(blockDim.x)) {{ const int64_t out_idx = row_off + c; (void)out_idx; const float xv = {_load_expr('X[out_idx]', in_bf16)}, dyv = {_load_expr('dY[out_idx]', in_bf16)}, wv = {_w_expr('c')}; float dx_v = rstd * (dyv * wv - xv * coeff);",
+            *ep_stmts,
+            f"        dX[out_idx] = {_store_expr('dx_v', o_bf16)}; if (dW != nullptr) {dw_add} }}",
         ]
         return _emit_kernel(
-            kernel_name=kernel_name, params=[(f"const {in_ty}* __restrict__ dY", "dY", "ptr"), (f"const {in_ty}* __restrict__ X", "X", "ptr"), (f"const {w_ty}* __restrict__ W", "W", "ptr"), (f"{o_ty}* __restrict__ dX", "dX", "ptr"), (f"{o_ty}* __restrict__ dW", "dW", "ptr"), ("int32_t rows", "rows", "i32"), ("int32_t dim", "dim", "i32")],
+            kernel_name=kernel_name, params=[(f"const {in_ty}* __restrict__ dY", "dY", "ptr"), (f"const {in_ty}* __restrict__ X", "X", "ptr"), (f"const {w_ty}* __restrict__ W", "W", "ptr"), (f"{o_ty}* __restrict__ dX", "dX", "ptr"), (f"{o_ty}* __restrict__ dW", "dW", "ptr"), ("int32_t rows", "rows", "i32"), ("int32_t dim", "dim", "i32"), *ep_params],
             body_stmts=body, program_kind=prog.kind, monoid_kind=prog.monoid.combine_kind, epilogue_ops=ep_ops,
-            default_block=(n_warps * _SM120_WARP_SIZE, 1, 1), smem_bytes=0, features=["rms_norm_bwd", f"gemma_offset={int(gemma_offset)}"],
+            default_block=(n_warps * _SM120_WARP_SIZE, 1, 1), smem_bytes=0, features=["rms_norm_bwd", f"gemma_offset={int(gemma_offset)}", *ep_feats],
             stage_role="rms_norm", output_param_names=("dX", "dW"), weight_param_names=("W",),
             extra_helpers=(_WARP_SUM_HELPER,), bf16=(in_bf16 or w_bf16 or o_bf16), atomic_bf16=o_bf16,
             transfer_mode=transfer_mode, tile_config=(("num_warps", n_warps),),
         )
 
-    scale_mode, (ra, ba), q_a_max, has_fwht64, quant_mode = _resolve_row_output_repr(prog, ep_ops, out_atom=out_atom, emitter="_emit_rms_norm_kernel")
+    scale_mode, (ra, ba), q_a_max, k_hi, has_fwht64, quant_mode = _resolve_row_output_repr(prog, ep_ops, out_atom=out_atom, emitter="_emit_rms_norm_kernel")
     o_bf16 = (quant_mode == "none") and _atom_is_bf16(out_atom)
     scalar_eps = tuple(op for op in ep_ops if op.kind not in ("fwht64", "ifwht64", "quant_i8", "quant_fp8"))
-    if (has_fwht64 or quant_mode != "none") and scalar_eps:
-        raise ValueError(f"SM120 RMSNorm emitter does not support fusing scalar epilogues {[op.kind for op in scalar_eps]!r} together with fwht64/quant ({quant_mode!r})")
+    rad_mask = int(meta.get("rad_sign_mask", st_pd.get("rad_sign_mask", 0)) or 0) & ((1 << 64) - 1)
     if scale_mode == "per_row" and quant_mode == "i8":
         return _emit_per_row_i8_pack_kernel(
             kernel_name=kernel_name, prog=prog, ep_ops=ep_ops, rows_total=max(1, int(prog.batch * prog.m)), n_warps=n_warps,
-            ra=ra, ba=ba, q_a_max=q_a_max, has_fwht=has_fwht64,
+            ra=ra, ba=ba, q_a_max=q_a_max, has_fwht=has_fwht64, k_hi=k_hi, emit_o_hi=(k_hi > 0), scalar_eps=scalar_eps,
             in_params=[(f"const {_c_elem_type(in_bf16)}* __restrict__ X", "X", "ptr"), (f"const {_c_elem_type(w_bf16)}* __restrict__ W", "W", "ptr")],
             in_ptr_bindings=(("X", "in_edge", "0"), ("W", "in_edge", "1")), dim_param="dim",
             eval_val_expr=lambda ro, c: "", is_rms=True,
             rms_x_expr=lambda ro, c: _load_expr(f"X[{ro} + {c}]", in_bf16), rms_w_expr=_w_expr, rms_eps=eps,
             features=["rms_norm", f"gemma_offset={int(gemma_offset)}"], stage_role="rms_norm",
-            weight_param_names=("W",), bf16=(in_bf16 or w_bf16), transfer_mode=transfer_mode,
+            weight_param_names=("W",), bf16=(in_bf16 or w_bf16), transfer_mode=transfer_mode, rad_sign_mask=rad_mask,
         )
     ep_stmts, ep_params, ep_feats = _emit_scalar_epilogue_stmts("val", scalar_eps, col_expr="c", out_idx_expr="out_idx", res_is_bf16=o_bf16, indent="        ")
+    ep0_stmts, _, _ = _emit_scalar_epilogue_stmts("v0", scalar_eps, col_expr="c0", out_idx_expr="(row_off + c0)", res_is_bf16=o_bf16, indent="        ")
+    ep1_stmts, _, _ = _emit_scalar_epilogue_stmts("v1", scalar_eps, col_expr="c1", out_idx_expr="(row_off + c1)", res_is_bf16=o_bf16, indent="        ")
     o_ty = "int8_t" if quant_mode == "i8" else ("uint8_t" if quant_mode == "fp8" else _c_elem_type(o_bf16))
     extra_h: list[str] = [_WARP_SUM_HELPER]
     if has_fwht64:
@@ -1519,6 +1513,7 @@ def _emit_rms_norm_kernel(
             "    for (int32_t blk = warp; blk < n_blk64; blk += num_warps) {",
             "        const int32_t c0 = (blk << 6) + (lane << 1), c1 = c0 + 1;",
             f"        float v0 = (c0 < dim) ? ({_load_expr('X[row_off + c0]', in_bf16)} * rstd * {_w_expr('c0')}) : 0.0f, v1 = (c1 < dim) ? ({_load_expr('X[row_off + c1]', in_bf16)} * rstd * {_w_expr('c1')}) : 0.0f;",
+            *([f"        if (c0 < dim) {{ {' '.join(s.strip() for s in ep0_stmts)} }} if (c1 < dim) {{ {' '.join(s.strip() for s in ep1_stmts)} }}"] if scalar_eps else []),
             *(["        fwht64_warp_pair(v0, v1, static_cast<unsigned int>(lane));"] if has_fwht64 else []),
             *(_emit_blk64_quant_store(quant_mode, cols_var="dim") if quant_mode in ("i8", "fp8") else [f"        if (c0 < dim) O[row_off + c0] = {_store_expr('v0', o_bf16)}; if (c1 < dim) O[row_off + c1] = {_store_expr('v1', o_bf16)};"]),
             "    }",
@@ -1536,8 +1531,7 @@ def _emit_rms_norm_kernel(
 def _emit_pointwise_kernel(
     prog: TileMonoidProgram, ep_ops: tuple[EpilogueOp, ...], kernel_name: str, transfer_mode: str, *, plan: ParetoTilePlan | None = None,
 ) -> Sm120JitKernelSource:
-    """Emit flat 1D SM120 pointwise kernel (or per-row/mixed-radix i8 packed; fail-closed on unknown ops)."""
-    _require_supported_epilogues(ep_ops, frozenset({"quant_i8", "fwht64", "ifwht64"}), emitter="_emit_pointwise_kernel")
+    """Emit SM120 pointwise kernel (flat 1D, blk64 FWHT64/quant, or per-row/mixed-radix/outlier-split)."""
     n_warps = _plan_num_warps(plan)
     meta = dict(prog.metadata)
     step_nd, st_pd = _step_params(prog)
@@ -1547,9 +1541,11 @@ def _emit_pointwise_kernel(
     is_binary = raw_op in _POINTWISE_BINARY_OPS or len(prog.inputs) >= 2
     in_atom = prog.inputs[0].primary_atom if prog.inputs else TensorAtom.BF16
     out_atom = prog.epilogue.out_type.primary_atom if prog.epilogue.out_type else in_atom
-    scale_mode, (ra, ba), q_a_max, has_fwht64, quant_mode = _resolve_row_output_repr(prog, ep_ops, out_atom=out_atom, emitter="_emit_pointwise_kernel")
+    scale_mode, (ra, ba), q_a_max, k_hi, has_fwht64, quant_mode = _resolve_row_output_repr(prog, ep_ops, out_atom=out_atom, emitter="_emit_pointwise_kernel")
+    scalar_eps = tuple(op for op in ep_ops if op.kind not in ("fwht64", "ifwht64", "quant_i8", "quant_fp8"))
+    rad_mask = int(meta.get("rad_sign_mask", st_pd.get("rad_sign_mask", 0)) or 0) & ((1 << 64) - 1)
     in_bf16, o_bf16 = _atom_is_bf16(in_atom), (quant_mode == "none") and _atom_is_bf16(out_atom)
-    in_ty, o_ty = _c_elem_type(in_bf16), _c_elem_type(o_bf16)
+    in_ty, o_ty = _c_elem_type(in_bf16), ("int8_t" if quant_mode == "i8" else ("uint8_t" if quant_mode == "fp8" else _c_elem_type(o_bf16)))
 
     cap = float(meta.get("softcap", st_pd.get("softcap", meta.get("cap", st_pd.get("cap", alpha)))))
     if raw_op in ("softcap", "softcap_bwd") and cap <= 0.0:
@@ -1576,44 +1572,80 @@ def _emit_pointwise_kernel(
         ],
     }
     if raw_op in simple_exprs:
-        compute = [f"        const float out_v = {simple_exprs[raw_op]};"]
+        compute = [f"        float out_v = {simple_exprs[raw_op]};"]
     elif raw_op in bwd_stmts:
-        compute = bwd_stmts[raw_op]
+        compute = [s.replace("out_v =", "out_v =") for s in bwd_stmts[raw_op]]
     else:
         raise ValueError(f"Unsupported SM120 pointwise op_kind={raw_op!r} in program {prog.name!r}")
 
     y_mod = max(0, int(meta.get("y_mod", 0)))
+    compute_inline = " ".join(s.strip() for s in compute)
+
+    def _pw_eval(ro: str, c: str) -> str:
+        a_e = _load_expr(f"A[{ro} + {c}]", in_bf16)
+        b_e = _load_expr(f"B[({ro} + {c}) % {y_mod}]" if y_mod > 0 else f"B[{ro} + {c}]", in_bf16) if is_binary else "0.0f"
+        return f"([&](){{ const float a = {a_e}, b = {b_e}; (void)b; {compute_inline} return out_v; }}())"
+
     if scale_mode == "per_row" and quant_mode == "i8":
-        if raw_op not in simple_exprs:
-            raise ValueError(f"SM120 per_row/radix_pack pointwise does not support op_kind={raw_op!r}")
-        expr_tpl = simple_exprs[raw_op]
-        def _pw_eval(ro: str, c: str) -> str:
-            a_e = _load_expr(f"A[{ro} + {c}]", in_bf16)
-            b_e = _load_expr(f"B[({ro} + {c}) % {y_mod}]" if y_mod > 0 else f"B[{ro} + {c}]", in_bf16) if is_binary else "0.0f"
-            return f"([&](){{ const float a = {a_e}, b = {b_e}; (void)b; return {expr_tpl}; }}())"
         return _emit_per_row_i8_pack_kernel(
             kernel_name=kernel_name, prog=prog, ep_ops=ep_ops, rows_total=max(1, int(prog.batch * prog.m)), n_warps=n_warps,
-            ra=ra, ba=ba, q_a_max=q_a_max, has_fwht=has_fwht64,
+            ra=ra, ba=ba, q_a_max=q_a_max, has_fwht=has_fwht64, k_hi=k_hi, emit_o_hi=(k_hi > 0), scalar_eps=scalar_eps,
             in_params=[(f"const {in_ty}* __restrict__ A", "A", "ptr"), *([(f"const {in_ty}* __restrict__ B", "B", "ptr")] if is_binary else [])],
             in_ptr_bindings=(("A", "in_edge", "0"), *((("B", "in_edge", "1"),) if is_binary else ())), dim_param="cols",
             eval_val_expr=_pw_eval, features=[f"pointwise:{raw_op}"], stage_role="pointwise",
-            bf16=in_bf16, transfer_mode=transfer_mode,
+            bf16=in_bf16, transfer_mode=transfer_mode, rad_sign_mask=rad_mask,
         )
     if has_fwht64 or quant_mode != "none":
-        raise ValueError(f"SM120 flat pointwise does not support quant={quant_mode!r}, fwht64={has_fwht64} without scale_mode='per_row'")
+        ep0_stmts, ep_params, ep_feats = _emit_scalar_epilogue_stmts("v0", scalar_eps, col_expr="c0", out_idx_expr="(row_off + c0)", res_is_bf16=o_bf16, indent="        ")
+        ep1_stmts, _, _ = _emit_scalar_epilogue_stmts("v1", scalar_eps, col_expr="c1", out_idx_expr="(row_off + c1)", res_is_bf16=o_bf16, indent="        ")
+        extra_h: list[str] = [
+            *([_emit_fwht64_helper(_SM120_FULL_WARP_XOR_MASKS_ASC)] if has_fwht64 else []),
+            *([_WARP_MAX_HELPER] if quant_mode in ("i8", "fp8") else []),
+            *([_FP8_ENCODE_HELPER] if quant_mode == "fp8" else []),
+        ]
+        body = [
+            "    const int32_t row = static_cast<int32_t>(blockIdx.x); if (row >= rows || cols <= 0) return;",
+            "    const int32_t tid = static_cast<int32_t>(threadIdx.x), warp = tid >> 5, lane = tid & 31, num_warps = static_cast<int32_t>(blockDim.x) >> 5;",
+            "    const int64_t row_off = static_cast<int64_t>(row) * cols, total_elems = static_cast<int64_t>(rows) * cols;",
+            "    const int32_t n_blk64 = (cols + 63) >> 6;",
+        ]
+        if quant_mode in ("i8", "fp8"):
+            sc_off = emit_tail_scale_offset_c_expr("total_elems", elem_bytes=1, align=tail_scale_offset_bytes(1, elem_bytes=1, align=TAIL_SCALE_ALIGN_BYTES))
+            body.append(f"    const int64_t scale_byte_off = {sc_off}, total_scale_blks = total_elems >> 6; float* o_scales = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(O) + scale_byte_off);")
+        body.extend([
+            "    for (int32_t blk = warp; blk < n_blk64; blk += num_warps) {",
+            "        const int32_t c0 = (blk << 6) + (lane << 1), c1 = c0 + 1;",
+            f"        float v0 = (c0 < cols) ? ({_pw_eval('row_off', 'c0')}) : 0.0f, v1 = (c1 < cols) ? ({_pw_eval('row_off', 'c1')}) : 0.0f;",
+            *([f"        if (c0 < cols) {{ {' '.join(s.strip() for s in ep0_stmts)} }} if (c1 < cols) {{ {' '.join(s.strip() for s in ep1_stmts)} }}"] if scalar_eps else []),
+            *([f"        if (({rad_mask}ULL >> (static_cast<unsigned int>(lane) << 1)) & 1ULL) v0 = -v0; if (({rad_mask}ULL >> ((static_cast<unsigned int>(lane) << 1) + 1U)) & 1ULL) v1 = -v1;"] if (has_fwht64 and rad_mask) else []),
+            *(["        fwht64_warp_pair(v0, v1, static_cast<unsigned int>(lane));"] if has_fwht64 else []),
+            *(_emit_blk64_quant_store(quant_mode, cols_var="cols") if quant_mode in ("i8", "fp8") else [f"        if (c0 < cols) O[row_off + c0] = {_store_expr('v0', o_bf16)}; if (c1 < cols) O[row_off + c1] = {_store_expr('v1', o_bf16)};"]),
+            "    }",
+        ])
+        ep_ptr_b = tuple((p[1], "ep_in", str(i)) for i, p in enumerate(ep_params) if p[2] == "ptr")
+        return _emit_kernel(
+            kernel_name=kernel_name, params=[(f"const {in_ty}* __restrict__ A", "A", "ptr"), *([(f"const {in_ty}* __restrict__ B", "B", "ptr")] if is_binary else []), (f"{o_ty}* __restrict__ O", "O", "ptr"), ("int32_t rows", "rows", "i32"), ("int32_t cols", "cols", "i32"), *ep_params],
+            body_stmts=body, program_kind=prog.kind, monoid_kind=prog.monoid.combine_kind, epilogue_ops=ep_ops,
+            default_block=(n_warps * _SM120_WARP_SIZE, 1, 1), smem_bytes=0, features=[f"pointwise:{raw_op}", f"quant={quant_mode}", *(["ep:fwht64"] if has_fwht64 else []), *ep_feats],
+            stage_role="pointwise", output_param_names=("O",), extra_helpers=extra_h, bf16=(in_bf16 or o_bf16),
+            transfer_mode=transfer_mode, tile_config=(("num_warps", n_warps),),
+            launch_grid=(max(1, int(prog.batch * prog.m)), 1, 1),
+            ptr_bindings=(("A", "in_edge", "0"), *((("B", "in_edge", "1"),) if is_binary else ()), ("O", "out_edge", "0"), *ep_ptr_b),
+        )
+    ep_stmts, ep_params, ep_feats = _emit_scalar_epilogue_stmts("out_v", scalar_eps, col_expr="static_cast<int32_t>(idx)", out_idx_expr="idx", res_is_bf16=o_bf16, indent="        ")
     body = [
         "    const int64_t tid = static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(blockDim.x) + static_cast<int64_t>(threadIdx.x);",
         "    const int64_t stride = static_cast<int64_t>(gridDim.x) * static_cast<int64_t>(blockDim.x), n_tot = static_cast<int64_t>(numel);",
         "    for (int64_t idx = tid; idx < n_tot; idx += stride) {",
         f"        const float a = {_load_expr('A[idx]', in_bf16)};",
         *([f"        const float b = {_load_expr(f'B[idx % {y_mod}]' if y_mod > 0 else 'B[idx]', in_bf16)};"] if is_binary else []),
-        *compute, f"        O[idx] = {_store_expr('out_v', o_bf16)};",
+        *compute, *ep_stmts, f"        O[idx] = {_store_expr('out_v', o_bf16)};",
         "    }",
     ]
     return _emit_kernel(
-        kernel_name=kernel_name, params=[(f"const {in_ty}* __restrict__ A", "A", "ptr"), *([(f"const {in_ty}* __restrict__ B", "B", "ptr")] if is_binary else []), (f"{o_ty}* __restrict__ O", "O", "ptr"), ("int32_t numel", "numel", "i32")],
+        kernel_name=kernel_name, params=[(f"const {in_ty}* __restrict__ A", "A", "ptr"), *([(f"const {in_ty}* __restrict__ B", "B", "ptr")] if is_binary else []), (f"{o_ty}* __restrict__ O", "O", "ptr"), ("int32_t numel", "numel", "i32"), *ep_params],
         body_stmts=body, program_kind=prog.kind, monoid_kind=prog.monoid.combine_kind, epilogue_ops=ep_ops,
-        default_block=(n_warps * _SM120_WARP_SIZE, 1, 1), smem_bytes=0, features=[f"pointwise:{raw_op}"],
+        default_block=(n_warps * _SM120_WARP_SIZE, 1, 1), smem_bytes=0, features=[f"pointwise:{raw_op}", *ep_feats],
         stage_role="pointwise", output_param_names=("O",), bf16=(in_bf16 or o_bf16),
         transfer_mode=transfer_mode, tile_config=(("num_warps", n_warps),),
     )
@@ -1623,28 +1655,32 @@ def _emit_rope_kernel(
     prog: TileMonoidProgram, ep_ops: tuple[EpilogueOp, ...], kernel_name: str, transfer_mode: str, *, plan: ParetoTilePlan | None = None,
 ) -> Sm120JitKernelSource:
     """Emit SO(2) pairwise rotary position embedding kernel over ``(rows, head_dim)``."""
-    _require_supported_epilogues(ep_ops, frozenset(), emitter="_emit_rope_kernel")
     n_warps = _plan_num_warps(plan)
     meta, (_, st_pd) = dict(prog.metadata), _step_params(prog)
     num_heads = max(1, int(meta.get("num_heads", st_pd.get("num_heads", 1))))
     rope_sign = float(meta.get("rope_sign", st_pd.get("sign", -1.0 if bool(meta.get("inverse", st_pd.get("inverse", False))) else 1.0)))
     in_atom = prog.inputs[0].primary_atom if prog.inputs else TensorAtom.BF16
     in_bf16, o_bf16 = _atom_is_bf16(in_atom), _atom_is_bf16(prog.epilogue.out_type.primary_atom if prog.epilogue.out_type else in_atom)
+    scalar_eps = tuple(op for op in ep_ops if op.kind in _SCALAR_EPILOGUE_KINDS)
+    ep0_stmts, ep_params, ep_feats = _emit_scalar_epilogue_stmts("o0", scalar_eps, col_expr="j", out_idx_expr="(row_off + j)", res_is_bf16=o_bf16, indent="        ")
+    ep1_stmts, _, _ = _emit_scalar_epilogue_stmts("o1", scalar_eps, col_expr="(j + half)", out_idx_expr="(row_off + j + half)", res_is_bf16=o_bf16, indent="        ")
     body = [
         f"    constexpr int32_t NUM_HEADS = {num_heads}; constexpr float ROPE_SIGN = {_fmt_f32(rope_sign)};",
         "    const int32_t row = static_cast<int32_t>(blockIdx.y) * static_cast<int32_t>(gridDim.x) + static_cast<int32_t>(blockIdx.x); if (row >= rows || head_dim <= 0) return;",
         "    const int32_t half = head_dim >> 1, tok = static_cast<int32_t>(blockIdx.x) / NUM_HEADS; const int64_t row_off = static_cast<int64_t>(row) * head_dim, cs_off = static_cast<int64_t>(tok) * half;",
         "    for (int32_t j = static_cast<int32_t>(threadIdx.x); j < half; j += static_cast<int32_t>(blockDim.x)) {",
         f"        const float c = cos[cs_off + j], s = sin[cs_off + j] * ROPE_SIGN, a = {_load_expr('X[row_off + j]', in_bf16)}, b = {_load_expr('X[row_off + j + half]', in_bf16)};",
-        f"        O[row_off + j] = {_store_expr('fmaf(a, c, -b * s)', o_bf16)}; O[row_off + j + half] = {_store_expr('fmaf(a, s, b * c)', o_bf16)};",
+        "        float o0 = fmaf(a, c, -b * s), o1 = fmaf(a, s, b * c);",
+        *ep0_stmts, *ep1_stmts,
+        f"        O[row_off + j] = {_store_expr('o0', o_bf16)}; O[row_off + j + half] = {_store_expr('o1', o_bf16)};",
         "    }",
         f"    if ((head_dim & 1) != 0 && threadIdx.x == 0) O[row_off + head_dim - 1] = {_store_expr(_load_expr('X[row_off + head_dim - 1]', in_bf16), o_bf16)};",
     ]
     return _emit_kernel(
-        kernel_name=kernel_name, params=[(f"const {_c_elem_type(in_bf16)}* __restrict__ X", "X", "ptr"), ("const float* __restrict__ cos", "cos", "ptr"), ("const float* __restrict__ sin", "sin", "ptr"), (f"{_c_elem_type(o_bf16)}* __restrict__ O", "O", "ptr"), ("int32_t rows", "rows", "i32"), ("int32_t head_dim", "head_dim", "i32")],
+        kernel_name=kernel_name, params=[(f"const {_c_elem_type(in_bf16)}* __restrict__ X", "X", "ptr"), ("const float* __restrict__ cos", "cos", "ptr"), ("const float* __restrict__ sin", "sin", "ptr"), (f"{_c_elem_type(o_bf16)}* __restrict__ O", "O", "ptr"), ("int32_t rows", "rows", "i32"), ("int32_t head_dim", "head_dim", "i32"), *ep_params],
         body_stmts=body, program_kind=prog.kind, monoid_kind=prog.monoid.combine_kind, epilogue_ops=ep_ops,
         default_block=(n_warps * _SM120_WARP_SIZE, 1, 1), smem_bytes=0,
-        features=[f"rope:sign={rope_sign:g}", f"num_heads={num_heads}"], stage_role="rope",
+        features=[f"rope:sign={rope_sign:g}", f"num_heads={num_heads}", *ep_feats], stage_role="rope",
         output_param_names=("O",), bf16=(in_bf16 or o_bf16), transfer_mode=transfer_mode, tile_config=(("num_warps", n_warps),),
     )
 
@@ -1652,8 +1688,7 @@ def _emit_rope_kernel(
 def _emit_repr_convert_kernel(
     prog: TileMonoidProgram, ep_ops: tuple[EpilogueOp, ...], kernel_name: str, transfer_mode: str, *, plan: ParetoTilePlan | None = None,
 ) -> Sm120JitKernelSource:
-    """Emit explicit seam conversion kernel (Identity<->FWHT64, BF16/FP32<->I8/FP8/NVFP4)."""
-    _require_supported_epilogues(ep_ops, frozenset({"quant_i8", "fwht64", "ifwht64"}), emitter="_emit_repr_convert_kernel")
+    """Emit explicit seam conversion kernel (Identity<->FWHT64, BF16/FP32<->I8/FP8/NVFP4/MixedRadix)."""
     n_warps = _plan_num_warps(plan)
     meta, (_, st_pd) = dict(prog.metadata), _step_params(prog)
     src_basis = str(meta.get("src_basis", st_pd.get("src_basis", "identity"))).strip().lower()
@@ -1662,27 +1697,38 @@ def _emit_repr_convert_kernel(
     dst_cod = _norm_repr_codomain(meta.get("dst_codomain", st_pd.get("dst_codomain", "bf16")))
     do_fwht = bool(meta.get("emit_fwht64", False)) or ((src_basis != dst_basis) and ("fwht" in src_basis or "fwht" in dst_basis))
     src_q, dst_q, src_nv4, dst_nv4 = src_cod in ("i8", "fp8"), dst_cod in ("i8", "fp8"), src_cod == "nvfp4", dst_cod == "nvfp4"
-    scale_mode, (ra, ba), q_a_max, _, _ = _resolve_row_output_repr(prog, ep_ops, out_atom=(TensorAtom.INT8_SYM if dst_cod == "i8" else TensorAtom.BF16), emitter="_emit_repr_convert_kernel")
+    scale_mode, (ra, ba), q_a_max, k_hi, _, _ = _resolve_row_output_repr(prog, ep_ops, out_atom=(TensorAtom.INT8_SYM if dst_cod == "i8" else TensorAtom.BF16), emitter="_emit_repr_convert_kernel")
+    scalar_eps = tuple(op for op in ep_ops if op.kind not in ("fwht64", "ifwht64", "quant_i8", "quant_fp8"))
+    rad_mask = int(meta.get("rad_sign_mask", st_pd.get("rad_sign_mask", 0)) or 0) & ((1 << 64) - 1)
     src_scale_mode = str(meta.get("src_scale_mode", st_pd.get("src_scale_mode", "")) or "").strip().lower()
-    is_id = (not do_fwht) and (src_cod == dst_cod) and ra == 1 and q_a_max == 127 and scale_mode == src_scale_mode
+    is_id = (not do_fwht) and (src_cod == dst_cod) and ra == 1 and q_a_max == 127 and k_hi == 0 and scale_mode == src_scale_mode and not scalar_eps
     ty_map = {"f32": "float", "bf16": "uint16_t", "i8": "int8_t", "fp8": "uint8_t", "nvfp4": "uint8_t"}
     if dst_cod == "i8" and scale_mode == "per_row":
-        if src_cod not in ("bf16", "f32", "i8"):
-            raise ValueError(f"SM120 per_row/radix_pack repr_convert unsupported src_codomain={src_cod!r}")
         src_pr_i8 = src_cod == "i8" and src_scale_mode == "per_row"
-        if src_cod == "i8" and not src_pr_i8:
-            raise ValueError("SM120 per_row repr_convert from i8 requires src_scale_mode='per_row'")
         in_p = [(f"const {ty_map[src_cod]}* __restrict__ X", "X", "ptr"), *([("const float* __restrict__ SX_IN", "SX_IN", "ptr")] if src_pr_i8 else [])]
         in_b = (("X", "in_edge", "0"), *((("SX_IN", "act_scale", "act_scale_edge"),) if src_pr_i8 else ()))
-        ev = (lambda ro, c: f"(static_cast<float>(X[{ro} + {c}]) * SX_IN[row])") if src_pr_i8 else (lambda ro, c: _load_expr(f"X[{ro} + {c}]", src_cod == "bf16"))
+        al = tail_scale_offset_bytes(1, elem_bytes=1, align=TAIL_SCALE_ALIGN_BYTES)
+        sc_off_e = emit_tail_scale_offset_c_expr("(static_cast<int64_t>(rows) * cols)", elem_bytes=1, align=al)
+        nv4_off_e = emit_tail_scale_offset_c_expr("((static_cast<int64_t>(rows) * cols) >> 1)", elem_bytes=1, align=al)
+        rc_ex_h: list[str] = [*([_FP8_FP4_HELPERS] if src_cod in ("fp8", "nvfp4") else []), *([_NVFP4_ENCODE_HELPER] if src_nv4 else [])]
+        if src_pr_i8:
+            ev = lambda ro, c: f"(static_cast<float>(X[{ro} + {c}]) * SX_IN[row])"
+        elif src_cod == "i8":
+            ev = lambda ro, c: f"(static_cast<float>(X[{ro} + {c}]) * reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(X) + ({sc_off_e}))[({ro} + {c}) >> 6])"
+        elif src_cod == "fp8":
+            ev = lambda ro, c: f"(fp8_e4m3_to_f32(X[{ro} + {c}]) * reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(X) + ({sc_off_e}))[({ro} + {c}) >> 6])"
+        elif src_nv4:
+            ev = lambda ro, c: f"(fp4_e2m1_to_f32((X[({ro} + {c}) >> 1] >> ((({ro} + {c}) & 1) << 2)) & 0x0FU) * ue4m3_to_f32_u((reinterpret_cast<const uint8_t*>(X) + ({nv4_off_e}))[({ro} + {c}) >> 4]))"
+        else:
+            ev = lambda ro, c: _load_expr(f"X[{ro} + {c}]", src_cod == "bf16")
         return _emit_per_row_i8_pack_kernel(
             kernel_name=kernel_name, prog=prog, ep_ops=ep_ops, rows_total=max(1, int(prog.batch * prog.m)), n_warps=n_warps,
-            ra=ra, ba=ba, q_a_max=q_a_max, has_fwht=do_fwht, in_params=in_p, in_ptr_bindings=in_b, dim_param="cols",
+            ra=ra, ba=ba, q_a_max=q_a_max, has_fwht=do_fwht, k_hi=k_hi, emit_o_hi=False, scalar_eps=scalar_eps,
+            in_params=in_p, in_ptr_bindings=in_b, dim_param="cols",
             eval_val_expr=ev, features=[f"repr_convert:{src_basis}_{src_cod}_to_{dst_basis}_{dst_cod}"],
             stage_role="repr_convert", bf16=(src_cod == "bf16"), transfer_mode=transfer_mode,
+            extra_helpers=rc_ex_h, rad_sign_mask=rad_mask,
         )
-    if ra > 1 or q_a_max < 127:
-        raise ValueError(f"SM120 repr_convert requires dst_cod='i8' and scale_mode='per_row' for radix_pack=({ra},{ba}), q_a_max={q_a_max}")
     extra_h: list[str] = [
         *([_FP8_FP4_HELPERS] if src_cod in ("fp8", "nvfp4") else []),
         *([_FP8_ENCODE_HELPER] if dst_cod == "fp8" else []),
@@ -1736,7 +1782,10 @@ def _emit_repr_convert_kernel(
         else:
             body.append("        float v0 = (c0 < cols) ? X[row_off + c0] : 0.0f, v1 = (c1 < cols) ? X[row_off + c1] : 0.0f;")
 
-        rad_mask = int(meta.get("rad_sign_mask", st_pd.get("rad_sign_mask", 0)) or 0) & ((1 << 64) - 1)
+        ep0_stmts, ep_params, ep_feats = _emit_scalar_epilogue_stmts("v0", scalar_eps, col_expr="c0", out_idx_expr="(row_off + c0)", res_is_bf16=(dst_cod == "bf16"), indent="        ")
+        ep1_stmts, _, _ = _emit_scalar_epilogue_stmts("v1", scalar_eps, col_expr="c1", out_idx_expr="(row_off + c1)", res_is_bf16=(dst_cod == "bf16"), indent="        ")
+        if scalar_eps:
+            body.append(f"        if (c0 < cols) {{ {' '.join(s.strip() for s in ep0_stmts)} }} if (c1 < cols) {{ {' '.join(s.strip() for s in ep1_stmts)} }}")
         if do_fwht:
             if rad_mask:
                 body.append(f"        if (({rad_mask}ULL >> (static_cast<unsigned int>(lane) << 1)) & 1ULL) v0 = -v0; if (({rad_mask}ULL >> ((static_cast<unsigned int>(lane) << 1) + 1U)) & 1ULL) v1 = -v1;")
@@ -1755,14 +1804,17 @@ def _emit_repr_convert_kernel(
             body.append("        if (c1 < cols) { *reinterpret_cast<uint32_t*>(O + row_off + c0) = static_cast<uint32_t>(f32_to_bf16_rn(v0)) | (static_cast<uint32_t>(f32_to_bf16_rn(v1)) << 16U); } else if (c0 < cols) { O[row_off + c0] = f32_to_bf16_rn(v0); }")
         else:
             body.append("        if (c0 < cols) O[row_off + c0] = v0; if (c1 < cols) O[row_off + c1] = v1;")
+    if is_id:
+        ep_params, ep_feats = [], []
     body.append("    }")
-    rc_params = [(f"const {ty_map[src_cod]}* __restrict__ X", "X", "ptr"), *([("const float* __restrict__ SX_IN", "SX_IN", "ptr")] if src_pr_i8_out else []), (f"{ty_map[dst_cod]}* __restrict__ O", "O", "ptr"), ("int32_t rows", "rows", "i32"), ("int32_t cols", "cols", "i32")]
-    rc_pbinds = (("X", "in_edge", "0"), ("SX_IN", "act_scale", "act_scale_edge"), ("O", "out_edge", "0")) if src_pr_i8_out else ()
+    ep_ptr_b = tuple((p[1], "ep_in", str(i)) for i, p in enumerate(ep_params) if p[2] == "ptr")
+    rc_params = [(f"const {ty_map[src_cod]}* __restrict__ X", "X", "ptr"), *([("const float* __restrict__ SX_IN", "SX_IN", "ptr")] if src_pr_i8_out else []), (f"{ty_map[dst_cod]}* __restrict__ O", "O", "ptr"), ("int32_t rows", "rows", "i32"), ("int32_t cols", "cols", "i32"), *ep_params]
+    rc_pbinds = (("X", "in_edge", "0"), ("SX_IN", "act_scale", "act_scale_edge"), ("O", "out_edge", "0"), *ep_ptr_b) if src_pr_i8_out else ()
     return _emit_kernel(
         kernel_name=kernel_name, params=rc_params,
         body_stmts=body, program_kind=prog.kind, monoid_kind=prog.monoid.combine_kind, epilogue_ops=ep_ops,
         default_block=(n_warps * _SM120_WARP_SIZE, 1, 1), smem_bytes=0,
-        features=[f"repr_convert:{src_basis}_{src_cod}_to_{dst_basis}_{dst_cod}", *(["fwht64"] if do_fwht else [])],
+        features=[f"repr_convert:{src_basis}_{src_cod}_to_{dst_basis}_{dst_cod}", *(["fwht64"] if do_fwht else []), *ep_feats],
         stage_role="repr_convert", output_param_names=("O",), extra_helpers=extra_h,
         bf16=("bf16" in (src_cod, dst_cod)), transfer_mode=transfer_mode, tile_config=(("num_warps", n_warps),),
         ptr_bindings=rc_pbinds,

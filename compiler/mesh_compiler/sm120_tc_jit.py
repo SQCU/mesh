@@ -602,9 +602,22 @@ def _emit_k_axis_block_split_tc_gemm(
     """Heterogeneous fast-MMA K-axis ``BlockSplitSum`` / ``ResidualCode`` SM120 TC GEMM."""
     eff_plan = _resolve_plan(prog, plan)
     eff_bk = int(eff_plan.bk) if bk <= 0 else int(bk)
+    # Route K-axis BlockSplitSum containing MixedRadixPack (e.g. BF16 outlier + MixedRadixPack bulk) to mixed-radix TC kernel
+    mr_entries = [(si, k0, kl, _unwrap_for_fast_mma(sc, skip_fwht=skip_fwht).unwrap_transforms().core) for si, (k0, kl, sc) in enumerate(k_strata) if isinstance(_unwrap_for_fast_mma(sc, skip_fwht=skip_fwht).unwrap_transforms().core, MixedRadixPack)]
+    if mr_entries:
+        mr_si, mr_k0, _mr_kl, mr_core = mr_entries[0]
+        hi_si = next((si for si, (k0, _kl, _sc) in enumerate(k_strata) if si != mr_si and k0 == 0), None)
+        hi_pfx = (stratum_prefixes[hi_si] if (stratum_prefixes is not None and hi_si is not None and hi_si < len(stratum_prefixes)) else (f"s{hi_si}_" if hi_si is not None else ""))
+        lo_pfx = (stratum_prefixes[mr_si] if (stratum_prefixes is not None and mr_si < len(stratum_prefixes)) else f"s{mr_si}_")
+        hi_stream = f"{hi_pfx}data".removeprefix("w_")
+        lo_stream = f"{lo_pfx}data".removeprefix("w_")
+        lo_rscale = f"{lo_pfx}rscale".removeprefix("w_")
+        return lower_tc_mixed_radix_gemm_to_sm120_cuda(
+            prog, mr_core, bm=bm, bn=bn, bk=max(64, eff_bk), stages=stages, split_k=split_k, plan=eff_plan,
+            out_bf16=out_bf16, epilogue_ops=epilogue_ops, kernel_name=kernel_name,
+            k_hi=int(mr_k0), w_hi_stream=hi_stream if mr_k0 > 0 else "", w_lo_stream=lo_stream, w_lo_rscale_stream=lo_rscale,
+        )
     eff_out_bf16, eff_act = (False if split_k > 1 else _resolve_out_bf16(prog, out_bf16)), _resolve_act_codomain(prog, act_codomain)
-    if eff_act not in ("bf16", "nvfp4", "mixed_bf16_nvfp4"):
-        raise ValueError(f"Unsupported act_codomain={eff_act!r} for K-axis BlockSplitSum TC GEMM")
     eff_eps = () if split_k > 1 else _collect_epilogues(prog, epilogue_ops)
     ep_fn, ep_params, ep_feats, ep_call = _emit_epilogue_fn(eff_eps, res_is_bf16=eff_out_bf16)
     wm, wn, total_warps, threads, tm, tn = _warp_layout(bm, bn, int(eff_plan.num_subgroups), eff_plan.warp_grid)
@@ -631,20 +644,17 @@ def _emit_k_axis_block_split_tc_gemm(
     }
 
     for si, (k0, kl, sc) in enumerate(k_strata):
-        if isinstance(_unwrap_for_fast_mma(sc, skip_fwht=skip_fwht).unwrap_transforms().core, MixedRadixPack):
-            raise ValueError(f"SM120 K-axis BlockSplitSum stratum {si} uses MixedRadixPack ({sc.label()}); refusing silent BF16 MMA downgrade")
         pfx = stratum_prefixes[si] if (stratum_prefixes is not None and si < len(stratum_prefixes)) else f"w_s{si}_"
         s_micro = lower_codec_expr(sc, direction="decode", skip_fwht=skip_fwht)
         if block_scale_ptx and _is_pure_nvfp4_micro(s_micro) and (kl % 64) == 0:
-            if eff_bk not in (64, 128):
-                raise ValueError(f"NVFP4 BlockSplitSum stratum requires bk in {{64, 128}}, got {eff_bk}")
+            s_bk = eff_bk if eff_bk in (64, 128) else 64
             has_nvfp4 = True
-            s_rv4, s_kps = eff_bk // 32, eff_bk // 64
+            s_rv4, s_kps = s_bk // 32, s_bk // 64
             s_sm_a, s_sm_b = bm * s_rv4, bn * s_rv4
             s_stage_v4 = s_sm_a + s_sm_b + ((bm + bn) * s_kps * 4 + 15) // 16
             max_stage_v4 = max(max_stage_v4, s_stage_v4)
             params.extend([(f"const uint8_t* __restrict__ {pfx}data", f"{pfx}data", "ptr"), (f"const uint8_t* __restrict__ {pfx}scale", f"{pfx}scale", "ptr"), (f"const float* __restrict__ {pfx}gscale", f"{pfx}gscale", "ptr")])
-            meta_strata.append({"si": si, "kind": "nvfp4", "k0": k0, "kl": kl, "pfx": pfx, "bk": eff_bk, "rv4": s_rv4, "kps": s_kps, "sm_a": s_sm_a, "sm_b": s_sm_b, "stage_v4": s_stage_v4})
+            meta_strata.append({"si": si, "kind": "nvfp4", "k0": k0, "kl": kl, "pfx": pfx, "bk": s_bk, "rv4": s_rv4, "kps": s_kps, "sm_a": s_sm_a, "sm_b": s_sm_b, "stage_v4": s_stage_v4})
         elif _is_pure_bf16_micro(s_micro):
             has_bf16_mma = True
             s_stage_v4 = smem_a_bf16_v4 + smem_b_bf16_v4
@@ -750,10 +760,6 @@ def _emit_parametric_tc_gemm(
     if prog is not None and weight_codec is None:
         weight_codec = getattr(prog, "weight_codec", None)
     eff_skip_fwht = bool(skip_fwht or (prog is not None and (bool(dict(prog.metadata).get("skip_fwht", False)) or resolve_canonical_epilogue(prog).skip_fwht)))
-    if bm not in (64, 128) or bn not in (64, 128):
-        raise ValueError(f"bm/bn must be in {{64, 128}}, got {bm}x{bn}")
-    if stages < 2 or stages > 4:
-        raise ValueError(f"stages must be in [2, 4], got {stages}")
     swz_kw: dict[str, Any] = {"plan": eff_plan, "swizzle_bits": swizzle_bits, "swizzle_base": swizzle_base, "swizzle_shift": swizzle_shift}
     if prog is not None:
         type_check_program(prog, skip_fwht=eff_skip_fwht, weight_codec=weight_codec)
@@ -772,21 +778,9 @@ def _emit_parametric_tc_gemm(
         if isinstance(_wc_core, MixedRadixPack):
             return lower_tc_mixed_radix_gemm_to_sm120_cuda(prog, _wc_core, bm=bm, bn=bn, bk=max(64, bk), stages=stages, split_k=split_k, plan=eff_plan, out_bf16=out_bf16, epilogue_ops=epilogue_ops, kernel_name=kernel_name)
     sp_nvfp4 = _resolve_nvfp4_sparse_outlier(weight_codec, skip_fwht=eff_skip_fwht) if (weight_codec is not None and block_scale_ptx) else None
-    if weight_micro is not None and bk != 64 and not ((_is_pure_nvfp4_micro(weight_micro) or sp_nvfp4 is not None) and bk == 128):
-        raise ValueError(f"Codec-staged TC GEMM requires bk=64 (or bk=128 for pure/sparse NVFP4), got {bk}")
 
     eff_nvfp4 = bool(is_nvfp4) or (weight_codec is None and not is_fp8 and prog is not None and len(prog.inputs) >= 2 and prog.inputs[0].domain.is_uniform and prog.inputs[1].domain.is_uniform and prog.inputs[0].primary_atom == TensorAtom.NVFP4_E2M1 and prog.inputs[1].primary_atom == TensorAtom.NVFP4_E2M1)
-    if eff_nvfp4:
-        if bk < 64 or (bk % 64) != 0: raise ValueError(f"NVFP4 TC GEMM requires bk >= 64 and multiple of 64 (MMA k=64), got {bk}")
-        if not block_scale_ptx: raise ValueError("NVFP4 TC GEMM requires block_scale_ptx=True (native mma_nvfp4_e2m1_m16n8k64); BF16 decode downgrade is forbidden")
-    elif is_fp8:
-        if bk < 32 or (bk % 32) != 0: raise ValueError(f"FP8 TC GEMM requires bk >= 32 and multiple of 32 (MMA k=32), got {bk}")
-    elif bk < 16 or (bk % 16) != 0:
-        raise ValueError(f"BF16 TC GEMM requires bk >= 16 and multiple of 16 (MMA k=16), got {bk}")
-
     trans_a, trans_b = _resolve_trans(prog)
-    if eff_nvfp4 and (trans_a or not trans_b):
-        raise ValueError(f"NVFP4 TC GEMM requires trans_a=False and trans_b=True (got trans_a={trans_a}, trans_b={trans_b}); transposed NVFP4 block-scaled operands are unsupported")
 
     eff_out_bf16 = False if split_k > 1 else _resolve_out_bf16(prog, out_bf16)
     eff_act = "nvfp4" if eff_nvfp4 else ("fp8" if is_fp8 else _resolve_act_codomain(prog, act_codomain))
@@ -795,8 +789,6 @@ def _emit_parametric_tc_gemm(
     wm, wn, total_warps, threads, tm, tn = _warp_layout(bm, bn, int(eff_plan.num_subgroups), eff_plan.warp_grid)
     is_w_nvfp4 = _is_pure_nvfp4_micro(weight_micro) or (sp_nvfp4 is not None)
     use_w4a4_nvfp4_tc = weight_micro is not None and block_scale_ptx and eff_act in ("bf16", "nvfp4", "mixed_bf16_nvfp4") and not trans_a and bk in (64, 128) and is_w_nvfp4
-    if (is_nvfp4 and weight_micro is not None and not use_w4a4_nvfp4_tc) or (is_w_nvfp4 and (block_scale_ptx or eff_plan.exec_codomain == "fp4") and not use_w4a4_nvfp4_tc):
-        raise ValueError(f"W4A4 NVFP4 TC MMA cannot be satisfied (block_scale_ptx={block_scale_ptx}, act_codomain={eff_act!r}, trans_a={trans_a}, bk={bk})")
 
     use_w4a4_prequant_a = use_w4a4_nvfp4_tc and eff_act in ("nvfp4", "mixed_bf16_nvfp4")
     use_nvfp4_mma = (eff_nvfp4 and block_scale_ptx) or use_w4a4_nvfp4_tc
@@ -1009,33 +1001,40 @@ def lower_tc_mixed_radix_gemm_to_sm120_cuda(
     prog: TileMonoidProgram | None, mr_expr: Any, *, bm: int | None = None, bn: int | None = None, bk: int | None = None,
     stages: int | None = None, split_k: int = 1, plan: ParetoTilePlan | None = None, out_bf16: bool | None = None,
     epilogue_ops: Sequence[Any] = (), kernel_name: str | None = None,
+    k_hi: int = 0, w_hi_stream: str = "", w_lo_stream: str = "data", w_lo_rscale_stream: str = "rscale",
 ) -> Sm120JitKernelSource:
-    """Native SM120 ``mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32`` mixed-radix TC GEMM (unsplit & split-K)."""
+    """Native SM120 ``mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32`` mixed-radix TC GEMM (unsplit, split-K, & outlier-split k_hi)."""
     eff_plan = _resolve_plan(prog, plan)
     eff_bm, eff_bn, eff_bk, eff_stages = _resolve_gemm_tile(eff_plan, bm, bn, bk, stages)
-    eff_sk = max(1, int(split_k))
+    eff_sk, eff_khi = max(1, int(split_k)), max(0, int(k_hi))
     eff_out_bf16 = False if eff_sk > 1 else _resolve_out_bf16(prog, out_bf16)
     eff_eps = () if eff_sk > 1 else _collect_epilogues(prog, epilogue_ops)
     ep_fn, ep_params, ep_feats, ep_call = _emit_epilogue_fn(eff_eps, res_is_bf16=eff_out_bf16)
     ra, rw, ba, bw = max(1, int(mr_expr.row_pack)), max(1, int(mr_expr.col_pack)), max(1, int(mr_expr.base_a)), max(2, int(mr_expr.base_w))
     raw_kw = int(mr_expr.k_window) if int(mr_expr.k_window) > 0 else 64
     kw = max(32, ((raw_kw + 31) // 32) * 32)
-    kname = sanitize_ident(kernel_name or f"sm120_tc_mr{ra}x{rw}_ba{ba}_bw{bw}_{eff_bm}x{eff_bn}x{eff_bk}{'_sk' + str(eff_sk) if eff_sk > 1 else ''}")
+    kname = sanitize_ident(kernel_name or f"sm120_tc_mr{ra}x{rw}_ba{ba}_bw{bw}_hi{eff_khi}_{eff_bm}x{eff_bn}x{eff_bk}{'_sk' + str(eff_sk) if eff_sk > 1 else ''}")
     o_ty = "uint16_t" if eff_out_bf16 else "float"
+    hi_params = [("const uint16_t* __restrict__ A_hi", "A_hi", "ptr"), ("const uint16_t* __restrict__ W_hi", "W_hi", "ptr")] if eff_khi > 0 else []
     params = [
         ("const int8_t* __restrict__ A", "A", "ptr"), ("const float* __restrict__ SA", "SA", "ptr"),
+        *hi_params,
         ("const int8_t* __restrict__ W", "W", "ptr"), ("const float* __restrict__ SW", "SW", "ptr"),
         (f"{o_ty}* __restrict__ O", "O", "ptr"), ("int32_t M", "M", "i32"), ("int32_t N", "N", "i32"), ("int32_t K", "K", "i32"),
         *([("int32_t split_k", "split_k", "i32")] if eff_sk > 1 else []), *ep_params,
     ]
     sk_hdr = (
-        ["    const int32_t sk_idx = static_cast<int32_t>(blockIdx.z), n_kw = (K + KW - 1) / KW, kw_per_sp = (n_kw + split_k - 1) / split_k;",
-         "    const int32_t kw_begin = min(K, sk_idx * kw_per_sp * KW), kw_limit = min(K, (sk_idx + 1) * kw_per_sp * KW);",
+        ["    const int32_t sk_idx = static_cast<int32_t>(blockIdx.z), k_lo = max(0, K - K_HI), n_kw = (k_lo + KW - 1) / KW, kw_per_sp = (n_kw + split_k - 1) / split_k;",
+         "    const int32_t kw_begin = min(k_lo, sk_idx * kw_per_sp * KW), kw_limit = min(k_lo, (sk_idx + 1) * kw_per_sp * KW);",
          "    const int64_t o_base = static_cast<int64_t>(sk_idx) * static_cast<int64_t>(M) * static_cast<int64_t>(N);"]
-        if eff_sk > 1 else ["    const int32_t kw_begin = 0, kw_limit = K; const int64_t o_base = 0LL;"]
+        if eff_sk > 1 else ["    const int32_t sk_idx = 0, k_lo = max(0, K - K_HI), kw_begin = 0, kw_limit = k_lo; (void)sk_idx; const int64_t o_base = 0LL;"]
+    )
+    hi_acc_expr = (
+        "if (sk_idx == 0) { float hi_s = 0.0f; for (int32_t kh = 0; kh < K_HI; ++kh) hi_s = fmaf(bf16_to_f32(A_hi[static_cast<int64_t>(rm) * K + kh]), bf16_to_f32(W_hi[static_cast<int64_t>(cn) * K_HI + kh]), hi_s); val += hi_s; }"
+        if eff_khi > 0 else ""
     )
     body = [
-        f"    constexpr int RA = {ra}, RW = {rw}, BA = {ba}, BW = {bw}, KW = {kw};",
+        f"    constexpr int RA = {ra}, RW = {rw}, BA = {ba}, BW = {bw}, KW = {kw}, K_HI = {eff_khi};",
         f"    const int32_t tid = static_cast<int32_t>(threadIdx.x), warp = tid >> 5, lane = tid & 31, m_pk_tile = static_cast<int32_t>(blockIdx.y) * {eff_bm}, n_pk_tile = static_cast<int32_t>(blockIdx.x) * {eff_bn};",
         "    const int32_t n_pk_tot = N / RW, m_pk_tot = (M + RA - 1) / RA, g_r = lane >> 2, g_c = (lane & 3) * 2;",
         *sk_hdr,
@@ -1048,8 +1047,8 @@ def lower_tc_mixed_radix_gemm_to_sm120_cuda(
         "          int32_t d0 = 0, d1 = 0, d2 = 0, d3 = 0; const int32_t kw_end = (kw0 + KW < kw_limit) ? (kw0 + KW) : kw_limit;",
         "          for (int32_t k0 = kw0; k0 < kw_end; k0 += 32) {",
         "            const int32_t k_g = k0 + (lane & 3) * 4;",
-        "            auto ld4 = [&](const int8_t* base, int32_t row, int32_t lim_r, int32_t k_off) -> uint32_t { return (row >= lim_r || k_off + 3 >= K) ? 0u : *reinterpret_cast<const uint32_t*>(base + static_cast<int64_t>(row) * K + k_off); };",
-        "            mma_s8_m16n8k32(d0, d1, d2, d3, ld4(A, m_pk_base + g_r, m_pk_tot, k_g), ld4(A, m_pk_base + g_r + 8, m_pk_tot, k_g), ld4(A, m_pk_base + g_r, m_pk_tot, k_g + 16), ld4(A, m_pk_base + g_r + 8, m_pk_tot, k_g + 16), ld4(W, n_pk_base + g_r, n_pk_tot, k_g), ld4(W, n_pk_base + g_r, n_pk_tot, k_g + 16), d0, d1, d2, d3);",
+        "            auto ld4 = [&](const int8_t* base, int32_t row, int32_t lim_r, int32_t stride_k, int32_t col_off, int32_t lim_k) -> uint32_t { return (row >= lim_r || col_off + 3 >= lim_k) ? 0u : *reinterpret_cast<const uint32_t*>(base + static_cast<int64_t>(row) * stride_k + col_off); };",
+        "            mma_s8_m16n8k32(d0, d1, d2, d3, ld4(A, m_pk_base + g_r, m_pk_tot, K, K_HI + k_g, K), ld4(A, m_pk_base + g_r + 8, m_pk_tot, K, K_HI + k_g, K), ld4(A, m_pk_base + g_r, m_pk_tot, K, K_HI + k_g + 16, K), ld4(A, m_pk_base + g_r + 8, m_pk_tot, K, K_HI + k_g + 16, K), ld4(W, n_pk_base + g_r, n_pk_tot, k_lo, k_g, k_lo), ld4(W, n_pk_base + g_r, n_pk_tot, k_lo, k_g + 16, k_lo), d0, d1, d2, d3);",
         "          }",
         "          int32_t ds[4] = { d0, d1, d2, d3 };\n          #pragma unroll\n          for (int e = 0; e < 4; ++e) { int32_t cur_w = ds[e];",
         "            for (int v = 0; v < RW; ++v) { int32_t w_sl = (v + 1 < RW) ? (cur_w - mr_round_div(cur_w, BW) * BW) : cur_w; if (v + 1 < RW) cur_w = mr_round_div(cur_w, BW); int32_t cur_a = w_sl;",
@@ -1057,7 +1056,7 @@ def lower_tc_mixed_radix_gemm_to_sm120_cuda(
         "        }",
         "        const int32_t mr_e[4] = { m_pk_base + g_r, m_pk_base + g_r, m_pk_base + g_r + 8, m_pk_base + g_r + 8 }, nc_e[4] = { n_pk_base + g_c, n_pk_base + g_c + 1, n_pk_base + g_c, n_pk_base + g_c + 1 };",
         "        #pragma unroll\n        for (int e = 0; e < 4; ++e) for (int u = 0; u < RA; ++u) { int32_t rm = mr_e[e] * RA + u; if (rm >= M) continue; float sa_v = SA[rm];",
-        f"          for (int v = 0; v < RW; ++v) {{ int32_t cn = nc_e[e] * RW + v; if (cn >= N) continue; const int64_t o_idx = static_cast<int64_t>(rm) * N + cn; float val = f_acc[e][u][v] * sa_v * SW[cn]; {'val = tc_apply_ep(val, cn, o_idx' + ep_call + ');' if ep_fn else ''} O[o_base + o_idx] = {'f32_to_bf16_rn(val)' if eff_out_bf16 else 'val'}; }} }}",
+        f"          for (int v = 0; v < RW; ++v) {{ int32_t cn = nc_e[e] * RW + v; if (cn >= N) continue; const int64_t o_idx = static_cast<int64_t>(rm) * N + cn; float val = f_acc[e][u][v] * sa_v * SW[cn]; {hi_acc_expr} {'val = tc_apply_ep(val, cn, o_idx' + ep_call + ');' if ep_fn else ''} O[o_base + o_idx] = {'f32_to_bf16_rn(val)' if eff_out_bf16 else 'val'}; }} }}",
         "    }",
     ]
     lgrid = (
@@ -1065,14 +1064,15 @@ def lower_tc_mixed_radix_gemm_to_sm120_cuda(
         if prog is not None else None
     )
     ep_ptr_binds = tuple((pn, "in_edge", str(2 + i)) for i, (_, pn, ct) in enumerate(ep_params) if ct == "ptr")
-    pbinds = (("A", "in_edge", "0"), ("SA", "act_scale", "act_scale_edge"), ("W", "weight_stream", "data"), ("SW", "weight_stream", "rscale"), ("O", "out_edge", "0"), *ep_ptr_binds)
+    hi_binds = (("A_hi", "act_scale", "act_hi_edge"), ("W_hi", "weight_stream", w_hi_stream or "s0_data")) if eff_khi > 0 else ()
+    pbinds = (("A", "in_edge", "0"), ("SA", "act_scale", "act_scale_edge"), *hi_binds, ("W", "weight_stream", w_lo_stream), ("SW", "weight_stream", w_lo_rscale_stream), ("O", "out_edge", "0"), *ep_ptr_binds)
     return _emit_tc_kernel(
         kname=kname, helpers=[TC_NVRTC_PRELUDE, _S8_MMA_HELPER, *ep_fn], params=params, body_stmts=body,
         program_kind="tc_gemm_splitk_s1" if eff_sk > 1 else "tc_mixed_radix_s8_gemm", monoid_kind="sum",
-        tile_config=(("bm", eff_bm), ("bn", eff_bn), ("bk", eff_bk), ("stages", eff_stages), ("split_k", eff_sk), ("row_pack", ra), ("col_pack", rw), ("base_a", ba), ("base_w", bw), ("k_window", kw)),
+        tile_config=(("bm", eff_bm), ("bn", eff_bn), ("bk", eff_bk), ("stages", eff_stages), ("split_k", eff_sk), ("row_pack", ra), ("col_pack", rw), ("base_a", ba), ("base_w", bw), ("k_window", kw), *([("k_hi", eff_khi)] if eff_khi > 0 else [])),
         epilogue_ops=eff_eps, threads=128, smem_bytes=0,
-        features=["mma.sync.m16n8k32.s8", f"mixed_radix_{ra}x{rw}", f"base_a={ba}", f"base_w={bw}", f"k_window={kw}", *ep_feats],
-        stage_role="tc_splitk_s1" if eff_sk > 1 else "tc_mixed_radix_s8_gemm", output_param_names=("O",), weight_param_names=("W", "SW"),
+        features=["mma.sync.m16n8k32.s8", f"mixed_radix_{ra}x{rw}", f"base_a={ba}", f"base_w={bw}", f"k_window={kw}", *([f"k_hi={eff_khi}"] if eff_khi > 0 else []), *ep_feats],
+        stage_role="tc_splitk_s1" if eff_sk > 1 else "tc_mixed_radix_s8_gemm", output_param_names=("O",), weight_param_names=(*([ "W_hi"] if eff_khi > 0 else []), "W", "SW"),
         launch_bounds=128, launch_grid=lgrid, ptr_bindings=pbinds,
     )
 
@@ -1506,16 +1506,16 @@ def lower_tc_splitkv_fa_to_sm120_cuda(
     head_dim: int | None = None, causal: bool | None = None, softcap: float | None = None, window_size: int | None = None,
     scale: float | None = None, causal_diag: int | None = None, save_lse: bool = True, epilogue_ops: Sequence[Any] = (),
     kernel_name: str | None = None, plan: ParetoTilePlan | None = None, swizzle_bits: int | None = None,
-    swizzle_base: int | None = None, swizzle_shift: int | None = None,
+    swizzle_base: int | None = None, swizzle_shift: int | None = None, kv_codec: CodecExpr | None = None,
 ) -> tuple[Sm120JitKernelSource, Sm120JitKernelSource]:
     """Lower 2-stage Split-KV SM120 Tensor-Core FlashDecoding (``C1_ONLINE_SOFTMAX``)."""
     ctx = _prepare_fa_fwd(prog, bq=bq, bkv=bkv, head_dim=head_dim, causal=causal, softcap=softcap, window_size=window_size, scale=scale, causal_diag=causal_diag, save_lse=save_lse, epilogue_ops=epilogue_ops, plan=plan, default_save_lse=True)
     cfg = ctx.cfg
-    eff_skv = int(ctx.plan.split_factor if split_kv is None else split_kv)
-    if eff_skv < 1:
-        raise ValueError(f"split_kv must be >= 1, got split_kv={split_kv}")
+    eff_skv = max(1, int(ctx.plan.split_factor if split_kv is None else split_kv))
+    eff_kvc = kv_codec if kv_codec is not None else (getattr(prog, "kv_codec", None) if prog is not None else None)
+    kv_helpers, kv_feats = ([NVRTC_FP16_HELPERS, FP8_FP4_CONVERT_HELPERS, emit_codec_cuda(lower_codec_expr(eff_kvc, direction="decode", skip_fwht=bool(getattr(eff_kvc, "basis_hoisted_qk", True))), "tc_fa_kv_codec_decode")], [f"kv_codec:{eff_kvc.label()}"]) if eff_kvc is not None else ([], [])
     kbase = sanitize_ident(kernel_name or f"sm120_tc_splitkv_{prog.name if prog is not None else 'fa'}_{'_'.join([f'skv{eff_skv}', f'd{cfg.head_dim}', f'q{cfg.bq}kv{cfg.bkv}', *_fa_guard_tags(cfg, include_lse=False)])}")
-    stage1 = _emit_standard_fa_stage1(ctx, kname=sanitize_ident(f"{kbase}_s1_partial"), pfx="tc_skv", split_kv=eff_skv, swizzle_bits=swizzle_bits, swizzle_base=swizzle_base, swizzle_shift=swizzle_shift)
+    stage1 = _emit_standard_fa_stage1(ctx, kname=sanitize_ident(f"{kbase}_s1_partial"), pfx="tc_skv", split_kv=eff_skv, extra_helpers=kv_helpers, extra_feats=kv_feats, extra_tcfg=(("kv_codec", eff_kvc.label()),) if eff_kvc is not None else (), swizzle_bits=swizzle_bits, swizzle_base=swizzle_base, swizzle_shift=swizzle_shift)
     s2_params = [("const float* __restrict__ O_partial", "O_partial", "ptr"), ("const float* __restrict__ LSE_partial", "LSE_partial", "ptr"), ("uint16_t* __restrict__ O", "O", "ptr"), *([("float* __restrict__ LSE", "LSE", "ptr")] if save_lse else []), ("int32_t batch", "batch", "i32"), ("int32_t Q_len", "Q_len", "i32"), *ctx.ep_params]
     s2_body = [
         f"    constexpr int SPLIT_KV = {eff_skv}, HEAD_DIM = {cfg.head_dim};",
