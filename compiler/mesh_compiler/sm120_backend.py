@@ -57,12 +57,11 @@ assert ctypes.sizeof(Sm120CuFuncLaunchDesc) == 48, f"Sm120CuFuncLaunchDesc ABI m
 
 _CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED, _CUDA_IPC_MEM_LAZY_ENABLE_PEER_ACCESS, _CUDA_IPC_HANDLE_BYTES = 704, 1, 64
 _CSRC_DIR = Path(__file__).resolve().parent / "csrc"
-_OPS_CU_PATH, _GRAPH_EXEC_CU_PATH, _FA4_CU_PATH = _CSRC_DIR / "sm120_contract_ops.cu", _CSRC_DIR / "sm120_graph_exec.cu", _CSRC_DIR / "sm120_fa4_ops.cu"
+_GRAPH_EXEC_CU_PATH = _CSRC_DIR / "sm120_graph_exec.cu"
 _CACHE_DIR = Path.home() / ".cache" / "mesh" / "sm120"
 _LIB_LOCK = threading.Lock()
 _EP_IPC_LIB_CACHE: dict[Path, ctypes.CDLL] = {}
 _OPS_LIB_CACHE: dict[Path, ctypes.CDLL] = {}
-_FA4_LIB_CACHE: ctypes.CDLL | None = None
 _CUBIN_PARAM_CTYPE = {"u64": "ptr", "u32": "u32", "f32": "f32"}
 
 
@@ -134,14 +133,14 @@ def _build_cached_cuda_so(sources: Sequence[Path], name_prefix: str, *, extra_fl
 
 
 def load_sm120_ops_lib(lib_path: str | Path | None = None, *, arch: str = "sm_120a", force_rebuild: bool = False) -> ctypes.CDLL:
-    """Load (or compile and cache) ``libsm120_contract_ops.so``."""
+    """Load (or compile and cache) the zero-allocation ``libsm120_graph_exec.so`` runtime."""
     with _LIB_LOCK:
         if lib_path is not None:
             p = Path(lib_path).resolve()
         elif (env_p := os.environ.get("SM120_OPS_LIB")) and Path(env_p).is_file():
             p = Path(env_p).resolve()
         else:
-            p = _build_cached_cuda_so([s for s in (_OPS_CU_PATH, _GRAPH_EXEC_CU_PATH) if s.is_file()], "libsm120_contract_ops", arch=arch, force_rebuild=force_rebuild)
+            p = _build_cached_cuda_so((_GRAPH_EXEC_CU_PATH,), "libsm120_graph_exec", arch=arch, force_rebuild=force_rebuild)
         if p not in _OPS_LIB_CACHE:
             for soname in ("libcuda.so.1", "libcuda.so"):
                 with contextlib.suppress(OSError):
@@ -153,14 +152,6 @@ def load_sm120_ops_lib(lib_path: str | Path | None = None, *, arch: str = "sm_12
                 "sm120_graph_run": ([vp, vp, i32, vp], rc), "sm120_graph_is_captured": ([vp], i32), "sm120_graph_destroy": ([vp], None),
             })
         return _OPS_LIB_CACHE[p]
-
-
-def load_sm120_fa4_lib(*, force_rebuild: bool = False, maxrregcount: int = 168) -> ctypes.CDLL:
-    global _FA4_LIB_CACHE
-    with _LIB_LOCK:
-        if _FA4_LIB_CACHE is None or force_rebuild:
-            _FA4_LIB_CACHE = ctypes.CDLL(str(_build_cached_cuda_so((_FA4_CU_PATH,), f"libsm120_fa4_ops_r{maxrregcount}", extra_flags=(f"--maxrregcount={maxrregcount}",), force_rebuild=force_rebuild)))
-        return _FA4_LIB_CACHE
 
 
 def is_sm120_ops_backend_available(device: Any = None) -> bool:
@@ -578,9 +569,9 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
         if not self._explicit_node and isinstance(sku := getattr(solved, "node_sku", None), str) and sku.strip() and sku.strip() != self.node_arch.sku_id:
             self.node_arch = get_node_arch(sku.strip())
         self.lowered_graph = lowered = self._lower_graph_with_transfers(solved)
-        layout = prepare_graph_memory_layout(solved, param_tensors=self.param_tensors, packed_weights=self.packed_weights, page_table_plan=page_table_plan, program_id=self.program_id, pack_unmapped_ports_in_arena=True, min_edge_bytes=4, prefer_param_bytes=True, missing_codomain_exc=UnsupportedMeshIROpError)
+        layout = prepare_graph_memory_layout(solved, param_tensors=self.param_tensors, packed_weights=self.packed_weights, page_table_plan=page_table_plan, program_id=self.program_id, min_edge_bytes=4, prefer_param_bytes=True, missing_codomain_exc=UnsupportedMeshIROpError)
         self.program_id, self.page_table_slab_offsets = layout.program_id, dict(layout.slab_offsets)
-        if layout.use_page_table and self.shared_page_table_buf is not None:
+        if self.shared_page_table_buf is not None:
             if (bb := int(self.shared_page_table_buf.numel() * self.shared_page_table_buf.element_size())) < layout.total_bytes:
                 raise ValueError(f"shared_page_table_buf ({bb}B) smaller than total_page_table_bytes ({layout.total_bytes}B)")
 
@@ -628,14 +619,24 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
             ab, ao = _pt_alias(o.name)
             self._io_output_specs.append((_ensure_slot(o.name, alias_base=ab, alias_off=ao), o.name, o.shape, o.dtype))
         self.num_io = len(slot_names)
-        for ename in edges:
+        for ename, se in edges.items():
             if ename not in slot_of:
                 ab, ao = _pt_alias(ename)
+                if ab < 0:
+                    raise KeyError(f"Transient edge {ename!r} missing from global page table (private bump-allocated arena forbidden)")
                 _ensure_slot(ename, alias_base=ab, alias_off=ao)
-        sc_slots = {sc_id: _ensure_slot(sc_id, alias_base=_pt_alias(sc_id)[0], alias_off=_pt_alias(sc_id)[1], nbytes=max(16, int(getattr(sp, "aligned_size_bytes", getattr(sp, "size_bytes", 16))))) for sc_id, sp in layout.scratch_spec_by_id.items()}
+        sc_slots: dict[str, int] = {}
+        for sc_id, sp in layout.scratch_spec_by_id.items():
+            ab, ao = _pt_alias(sc_id)
+            if ab < 0:
+                raise KeyError(f"Workspace demand {sc_id!r} missing from global page table")
+            sc_slots[sc_id] = _ensure_slot(sc_id, alias_base=ab, alias_off=ao, nbytes=max(16, int(getattr(sp, "aligned_size_bytes", getattr(sp, "size_bytes", 16)))))
 
         def _resolve_scratch(sop_obj: Any, step_idx: int, purpose: str, fb_name: str, fb_bytes: int) -> int:
-            return sc_slots[sid] if ((sid := layout.resolve_scratch_id(sop_obj, purpose, step_idx=step_idx)) is not None and sid in sc_slots) else _ensure_slot(fb_name, nbytes=max(16, int(fb_bytes)))
+            del fb_name
+            if (sid := layout.resolve_scratch_id(sop_obj, purpose, step_idx=step_idx)) is not None and sid in sc_slots:
+                return sc_slots[sid]
+            raise KeyError(f"Op {getattr(sop_obj, 'op_id', '?')!r} workspace demand {purpose!r} ({fb_bytes} B) missing from global page table (private bump-allocated scratch forbidden)")
 
         raw_syncs = tuple(getattr(solved, "sync_edges", ()) or ())
         if raw_syncs and all(isinstance(se, SyncEdge) for se in raw_syncs):
@@ -713,8 +714,7 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
         self.op_descs, self.collective_bindings = tuple(descs), tuple(colls)
         self.slot_names, self.slot_bytes, self.slot_alias_base, self.slot_alias_offset = tuple(slot_names), tuple(slot_bytes), tuple(slot_ab), tuple(slot_ao)
         self.num_slots, self.num_ops, self.fused_ops = len(slot_names), len(descs), len(descs)
-        unaliased = sum(max(ARENA_ALIGN_BYTES, align_up(slot_bytes[s])) for s in range(self.num_io, self.num_slots) if slot_ab[s] < 0)
-        self.arena_bytes = (align_up(layout.total_bytes) if self._shared_pt_slot >= 0 else 0) + unaliased
+        self.arena_bytes = align_up(layout.total_bytes) if self._shared_pt_slot >= 0 else 0
 
     def slot_index(self, name: str) -> int:
         try: return self.slot_names.index(name)
@@ -977,5 +977,5 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
 
 __all__ = [
     "CompiledSM120MeshGraph", "SM120CollectiveBinding", "SM120SyncEventBinding",
-    "UnsupportedMeshIROpError", "is_sm120_ops_backend_available", "load_sm120_fa4_lib", "load_sm120_ops_lib",
+    "UnsupportedMeshIROpError", "is_sm120_ops_backend_available", "load_sm120_ops_lib",
 ]

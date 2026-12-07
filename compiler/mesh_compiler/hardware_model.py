@@ -805,10 +805,6 @@ class DmaDriverCaps:
 _LIVE_DMA_CAPS_CACHE: tuple[float, DmaDriverCaps] | None = None
 
 @dataclass(frozen=True)
-class TilePlan:
-    tile_plan_id: int; tile_m: int; tile_n: int; split_k: int; n_sg: int; sram_bytes: int; est_us: float
-
-@dataclass(frozen=True)
 class CrossingLinkSummary:
     src_rank: Any; peer_ranks: tuple[Any, ...]; n_peers: int; min_hop: int; max_hop: int
     n_relayed_peers: int; n_direct_ports: int; min_hop_bw_gbs: float; mp_bw_gbs: float; extra_mp_hops: int; db_gather_bw_gbs: float
@@ -924,7 +920,7 @@ __all__ = [
     "EngineHandoffSpec", "EngineSpec", "FLEET_TRANSPORT_PROFILES", "HwOperand", "LinkTransportProfile",
     "LocalKernelCost", "M4_PRO_NODE", "M5_MAX_NODE", "M5_ULTRA_NODE", "M6_NODE", "MmaUnitSpec", "NODE_REGISTRY",
     "NodeArch", "RTX_5090_NODE", "TILE_PLAN_16X16_KS2", "TILE_PLAN_32X32_KS4", "TILE_PLAN_64X64_DB",
-    "TRANSPORT_DB_GATHER", "TRANSPORT_DIRECT_RING", "TilePlan", "TilingFeasibility", "TransportProfile",
+    "TRANSPORT_DB_GATHER", "TRANSPORT_DIRECT_RING", "TilingFeasibility", "TransportProfile",
     "air_capability_for_node", "air_toolchain_hash", "calibrate_node_arch_from_points", "derive_active_die_bw",
     "derive_codec_bw", "derive_cut_comm_cost", "derive_gemv_mma_crossover_m", "derive_heterogeneous_shares",
     "derive_local_linear_cost", "derive_split_k", "derive_tiling_and_occupancy", "detect_host_ane_cores",

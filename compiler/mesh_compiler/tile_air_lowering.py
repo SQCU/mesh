@@ -1368,7 +1368,7 @@ def _emit_c1_online_softmax_streaming(
     kv_args = ([*_codec_air_dyn_args(kv_micro, "K_"), *_codec_air_dyn_args(kv_micro, "V_")] if kv_micro is not None
                else [("buf_r", _atom_llvm_ty(k_atom)[1], "K"), ("buf_r", _atom_llvm_ty(v_atom)[1], "V")])
     if is_split_stage1:
-        splits = max(1, int(meta.get("split_factor", prog.fold.split_factor)))
+        splits = max(1, int(meta.get("split_factor", prog.selected_plan.split_factor if prog.selected_plan is not None else prog.fold.split_factor)))
         chunk = max(1, int(meta.get("split_chunk", math.ceil(KV_len / splits))))
         dyn_args: tuple[tuple[str, str, str], ...] = (("buf_r", _atom_llvm_ty(q_atom)[1], "Q"), *kv_args, ("buf_w", "float", "PARTIAL_O"), ("buf_w", "float", "PARTIAL_LSE"), ("lane", "", "lane"), ("group_u3", "", "group"))
         ret_blk = em.extract_group_and_guard(3, (("q_idx", Q_len), ("s_idx", splits), ("b_idx", B)), do_pfx="do_q")
@@ -2259,7 +2259,7 @@ def _lower_split_c0_stage1_kernel(
         raise ValueError(f"Split-K Stage 1 program {prog.name!r} has no ContractNode in fold.body")
     cn, meta = contracts[0], dict(prog.metadata)
     B, M, N, K = int(prog.batch), int(cn.m), int(cn.n), int(cn.k)
-    splits = max(1, int(meta.get("split_factor", prog.fold.split_factor)))
+    splits = max(1, int(meta.get("split_factor", prog.selected_plan.split_factor if prog.selected_plan is not None else prog.fold.split_factor)))
     if tile_plan is not None and int(tile_plan.split_factor) > 1 and int(tile_plan.split_factor) != splits:
         raise ValueError(f"Split-K Stage 1 split_factor mismatch: prog={splits} vs tile_plan={tile_plan.split_factor}")
     a_atom, b_atom = cn.lhs.primary_atom, cn.rhs.primary_atom
@@ -2358,7 +2358,7 @@ def _lower_split_c1_lse_stage1_kernel(prog: TileMonoidProgram, kernel_name: str)
     contracts, maps = _find_nodes(prog.fold)
     meta = dict(prog.metadata)
     B, M, dom_n = int(prog.batch), int(prog.m), int(prog.fold.domain_extent)
-    splits = max(1, int(meta.get("split_factor", prog.fold.split_factor)))
+    splits = max(1, int(meta.get("split_factor", prog.selected_plan.split_factor if prog.selected_plan is not None else prog.fold.split_factor)))
     em = _AirFuncEmitter(kernel_name)
     ret_blk = em.extract_group_and_guard(3, (("m_idx", M), ("s_idx", splits), ("b_idx", B)), do_pfx="do_row")
     dyn_args, x_atom, base = _lse_args_and_base(em, prog, contracts, M, dom_n, "PARTIAL_LSE", 3)

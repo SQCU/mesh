@@ -59,9 +59,8 @@ from .tile_monoid_ir import (
     pass_elaborate_multi_stratum_domains, pass_select_pareto_tile_plans, sum_monoid,
 )
 from .wave_arena_ir import (
-    BufferLifetime, OpScratchSpec, PersistentStatePort, ProgramPageTableEntry, WaveArenaPlan,
-    infer_op_scratch_specs, pass_allocate_wave_arena_slots, scratch_specs_to_lifetimes,
-    verify_wave_slab_safety,
+    BufferLifetime, CooperativePageTablePlan, OpScratchSpec, PersistentStatePort, ProgramPageTableEntry,
+    pack_cooperative_page_table, scratch_specs_to_lifetimes,
 )
 
 # ---------------------------------------------------------------------------
@@ -1354,10 +1353,21 @@ class SolvedTileOp:
 
 
 @dataclass(frozen=True)
+class LoweringResidual:
+    """Lossless residual witness for ``MeshIRGraph -> SolvedTileGraph`` (``IR -> IR' -> (IR, RESIDUAL)``)."""
+
+    inserted_seam_op_ids: tuple[str, ...]
+    fused_epilogue_op_ids: tuple[str, ...]
+    rewired_edge_map: tuple[tuple[str, str], ...]
+    stripped_output_sentinels: tuple[str, ...] = ()
+    egraph_report: Any = None
+
+
+@dataclass(frozen=True)
 class SolvedTileGraph:
     node_sku: str; ops: tuple[SolvedTileOp, ...]; edges: dict[str, SolvedTileEdge]
     input_edges: tuple[str, ...]; output_edges: tuple[str, ...]; weight_edges: tuple[str, ...]
-    arena_plan: WaveArenaPlan; total_arena_bytes: int; dp_plan: GraphLoweringPlan
+    page_table_plan: CooperativePageTablePlan; total_arena_bytes: int; dp_plan: GraphLoweringPlan
     fused_seam_count: int; materialized_seam_count: int; eliminated_seam_bytes: int; eliminated_seam_us: float
     scratch_specs: tuple[OpScratchSpec, ...] = (); scratch_offsets: dict[str, int] = field(default_factory=dict)
     buffer_lifetimes: tuple[BufferLifetime, ...] = (); persistent_state_ports: tuple[PersistentStatePort, ...] = ()
@@ -1365,17 +1375,35 @@ class SolvedTileGraph:
     sync_edges: tuple[SyncEdge, ...] = (); error_budget: ErrorBudget = field(default_factory=ErrorBudget)
     error_certificate: ErrorCertificate = field(default_factory=ErrorCertificate.identity)
     solver_ledger: SolverLedger = field(default_factory=lambda: EMPTY_SOLVER_LEDGER)
+    source_graph: MeshIRGraph | None = field(default=None, repr=False)
+    lowering_residual: LoweringResidual | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None: require_solver_ledger(self.solver_ledger, context="SolvedTileGraph")
+
+    @property
+    def arena_plan(self) -> CooperativePageTablePlan:
+        return self.page_table_plan
+
+    @property
+    def total_page_table_bytes(self) -> int:
+        return int(self.page_table_plan.total_page_table_bytes)
+
+    def recover_source(self) -> tuple[MeshIRGraph, LoweringResidual]:
+        """Exact left-arrow inverse ``SolvedTileGraph -> (MeshIRGraph, LoweringResidual)``."""
+        if self.source_graph is None or self.lowering_residual is None:
+            raise ValueError("SolvedTileGraph missing source_graph/lowering_residual witness")
+        return self.source_graph, self.lowering_residual
+
     def to_page_table_entry(self, program_id: str, *, phase_start: int = 0) -> ProgramPageTableEntry:
-        return ProgramPageTableEntry(program_id, phase_start, self.buffer_lifetimes, (), self.persistent_state_ports, arena_plan=self.arena_plan)
+        return ProgramPageTableEntry(program_id, phase_start, self.buffer_lifetimes, (), self.persistent_state_ports)
 
     def to_summary_dict(self) -> dict[str, Any]:
         return {
             "node_sku": self.node_sku, "num_ops": len(self.ops), "num_inserted_seams": sum(1 for o in self.ops if o.is_inserted_seam),
             "num_edges": len(self.edges), "num_inputs": len(self.input_edges), "num_outputs": len(self.output_edges), "num_weights": len(self.weight_edges),
-            "total_arena_bytes": int(self.total_arena_bytes), "unaliased_activation_bytes": int(self.arena_plan.unaliased_activation_bytes),
-            "arena_compression_ratio": round(self.arena_plan.compression_ratio, 4), "scratch_count": len(self.scratch_specs),
+            "total_arena_bytes": int(self.total_arena_bytes), "total_page_table_bytes": int(self.page_table_plan.total_page_table_bytes),
+            "unaliased_activation_bytes": int(self.page_table_plan.unaliased_transient_bytes),
+            "arena_compression_ratio": round(self.page_table_plan.compression_ratio, 4), "scratch_count": len(self.scratch_specs),
             "scratch_unaliased_bytes": sum(sp.aligned_size_bytes for sp in self.scratch_specs), "buffer_lifetime_count": len(self.buffer_lifetimes),
             "persistent_state_ports": len(self.persistent_state_ports), "egraph_canonicalization": self.egraph_report.to_summary_dict() if self.egraph_report is not None else None,
             "extensive_digest": self.extensive_digest, "timing_duals_summary": self.timing_duals_summary, "sync_edge_count": len(self.sync_edges),
@@ -1406,10 +1434,11 @@ def _infer_solved_op_scratch_specs(op_step: int, sop: SolvedTileOp, edge_shape: 
         elif len(osh) == 2: m_dim, n_dim = m_dim or int(osh[0]), n_dim or int(osh[1])
         elif len(ish) >= 2: m_dim, n_dim = m_dim or int(math.prod(ish[:-1])), n_dim or int(ish[-1])
     if sop.op_kind == "draft_gather_gqa_fwd" and len(osh) >= 3: batch, q_len, head_dim = max(1, int(math.prod(osh[:-2]))), int(osh[-2]), int(osh[-1])
-    return infer_op_scratch_specs(
-        op_step, sop.op_id, sop.lowering_isa.value, batch=batch, m=m_dim, n=n_dim,
+    if sop.plan is None:
+        return ()
+    return sop.plan.workspace_demands(
+        op_step, sop.op_id, batch=batch, m=m_dim, n=n_dim,
         d_state=d_state or n_dim, head_dim=head_dim or n_dim, q_len=q_len or m_dim,
-        split_factor=int(sop.plan.split_factor) if sop.plan is not None else 1,
         needs_gate_up_scratch=(sop.op_kind == "gate_up_act" and len(sop.out_edges) < 2),
         needs_fa4_lse_scratch=(sop.op_kind == "draft_gather_gqa_fwd" and len(sop.out_edges) < 2),
         is_attention=(tp is not None and tp.kind == "streaming_softmax") or sop.op_kind in _ATTN_OPS,
@@ -1696,6 +1725,7 @@ def compile_to_solved_tile_graph(
     forced_strip_count: int | None = None,
 ) -> SolvedTileGraph:
     """Compile a canonical ``MeshIRGraph`` into a seam-closed ``SolvedTileGraph``."""
+    orig_source_graph = ir_graph
     eff_pinned = dict(pinned_edge_states) if pinned_edge_states is not None else None
     eff_weight_codecs = dict(weight_codecs) if weight_codecs is not None else None
     eff_duals = {k: dict(v) for k, v in timing_duals_summary.items()} if timing_duals_summary is not None else None
@@ -1704,9 +1734,11 @@ def compile_to_solved_tile_graph(
     eff_cluster = cluster if cluster is not None else parent_ledger.get("cluster_placement", "graph")
     eff_dma_caps = dma_caps if dma_caps is not None else parent_ledger.get("dma_caps", "graph")
     eff_fabric = fabric if fabric is not None else parent_ledger.get("fabric_topology", "graph")
+    stripped_sentinels: tuple[str, ...] = ()
     if any(nd.attrs.get("is_graph_output") and not nd.outputs for nd in ir_graph.nodes):
+        stripped_sentinels = tuple(dict.fromkeys(inp for nd in ir_graph.nodes if nd.attrs.get("is_graph_output") and not nd.outputs for inp in nd.inputs if inp is not None))
         if output_names is None:
-            output_names = tuple(dict.fromkeys(inp for nd in ir_graph.nodes if nd.attrs.get("is_graph_output") and not nd.outputs for inp in nd.inputs if inp is not None))
+            output_names = stripped_sentinels
         ir_graph = ir_graph.derive(nodes=[nd for nd in ir_graph.nodes if not (nd.attrs.get("is_graph_output") and not nd.outputs)], pass_name="compile_to_solved_tile_graph.strip_output_sentinels")
     if eff_weight_codecs: ir_graph = _bind_weight_codecs_to_graph(ir_graph, eff_weight_codecs, pinned_edge_states=eff_pinned)
     egraph_rep = canonicalize_graph_via_egraph(ir_graph) if (run_egraph and ir_graph.nodes) else None
@@ -1721,8 +1753,9 @@ def compile_to_solved_tile_graph(
         ledger = mg.solver_ledger.with_property("error_certificate", "graph", err_cert, producer="graph_lowering_dp.compile_to_solved_tile_graph", consumer_scope=SCOPE_VERIFICATION, allow_refine=True)
         seen_p = {(p.in_edge, p.out_edge) for p in persistent_ports}
         e_ports = (*persistent_ports, *(PersistentStatePort(f"state_{ie}", ie, oe, max(int(getattr(mg.values.get(ie), "nbytes", 0)), int(getattr(mg.values.get(oe), "nbytes", 0)))) for ie, oe in state_pairs if (ie, oe) not in seen_p))
+        empty_pt = pack_cooperative_page_table((ProgramPageTableEntry("main", 0, (), (), e_ports),), max_total_bytes=memory_budget_bytes)
         ledger.assert_preserves(parent_ledger, pass_name="compile_to_solved_tile_graph(empty)")
-        return SolvedTileGraph(node.sku_id, (), {}, (), (), (), pass_allocate_wave_arena_slots((), max_activation_bytes=memory_budget_bytes), 0, dp_plan, 0, 0, 0, 0.0, persistent_state_ports=e_ports, egraph_report=egraph_rep, extensive_digest=eff_digest, timing_duals_summary=eff_duals, error_budget=eff_budget, error_certificate=err_cert, solver_ledger=ledger)
+        return SolvedTileGraph(node.sku_id, (), {}, (), (), (), empty_pt, int(empty_pt.transient_peak_bytes), dp_plan, 0, 0, 0, 0.0, persistent_state_ports=e_ports, egraph_report=egraph_rep, extensive_digest=eff_digest, timing_duals_summary=eff_duals, error_budget=eff_budget, error_certificate=err_cert, solver_ledger=ledger, source_graph=orig_source_graph, lowering_residual=LoweringResidual((), (), (), stripped_sentinels, egraph_rep))
 
     specs = _infer_specs_for_graph(mg); topo, dedges = _extract_dataflow_dag(mg, specs)
     out_by_src: dict[int, list[_DataEdge]] = {i: [] for i in range(len(specs))}
@@ -1920,7 +1953,7 @@ def compile_to_solved_tile_graph(
         if (ie, oe) not in seen_sp:
             sz = lambda en: enbytes[en] if en in enbytes else (int(mg.values[en].nbytes) if (en in mg.values and mg.values[en].nbytes > 0) else _compute_edge_nbytes(_infer_edge_shape_and_elems(en, mg.values)[1], _infer_external_value_state(mg.values[en]) if en in mg.values else STD_BF16_STATE))
             rports.append(PersistentStatePort(f"state_{ie}", ie, oe, max(sz(ie), sz(oe)))); seen_sp.add((ie, oe))
-    def _pack_arena_with_scratch() -> tuple[list[OpScratchSpec], tuple[BufferLifetime, ...], WaveArenaPlan]:
+    def _pack_page_table_with_workspaces() -> tuple[list[OpScratchSpec], tuple[BufferLifetime, ...], CooperativePageTablePlan]:
         sc_l: list[OpScratchSpec] = []
         for si, sop in enumerate(final_ops):
             osp = _infer_solved_op_scratch_specs(si, sop, eshape)
@@ -1928,11 +1961,11 @@ def compile_to_solved_tile_graph(
             new_sids = tuple(s.scratch_id for s in osp)
             if new_sids != sop.scratch_ids: final_ops[si] = dc_replace(sop, scratch_ids=new_sids)
         lt_t = tuple(lifetimes) + scratch_specs_to_lifetimes(sc_l)
-        return sc_l, lt_t, pass_allocate_wave_arena_slots(lt_t, max_activation_bytes=memory_budget_bytes)
+        return sc_l, lt_t, pack_cooperative_page_table((ProgramPageTableEntry("main", 0, lt_t, (), tuple(rports)),), max_total_bytes=memory_budget_bytes)
 
-    all_sc, all_lt, arena = _pack_arena_with_scratch()
+    all_sc, all_lt, pt_plan = _pack_page_table_with_workspaces()
     if memory_budget_bytes is not None:
-        while arena.checkpoint_ids or int(arena.peak_activation_bytes) > int(memory_budget_bytes):
+        while pt_plan.remat_checkpoints or int(pt_plan.total_page_table_bytes) > int(memory_budget_bytes):
             best_swap: tuple[float, int, ParetoTilePlan] | None = None
             for si, sop in enumerate(final_ops):
                 if sop.plan is None or int(sop.plan.split_factor) <= 1 or sop.tile_program is None or not sop.tile_program.pareto_frontier: continue
@@ -1951,17 +1984,15 @@ def compile_to_solved_tile_graph(
             old_op = final_ops[swap_i]
             new_tp = dc_replace(old_op.tile_program, selected_plan=swap_pl) if old_op.tile_program is not None else None
             final_ops[swap_i] = dc_replace(old_op, tile_program=new_tp, plan=swap_pl, lowering_isa=swap_pl.lowering_isa, est_us=float(swap_pl.est_us))
-            all_sc, all_lt, arena = _pack_arena_with_scratch()
-    ok_s, viols = verify_wave_slab_safety(arena, all_lt)
-    if not ok_s: raise RuntimeError("SolvedTileGraph WaveArenaIR verification failed: " + "; ".join(viols))
-    slot_id, ckpt_set, final_edges = {s.buf_id: s for s in arena.buffer_slots}, set(arena.checkpoint_ids), {}
-    sc_off = {sp.scratch_id: int(slot_id[sp.scratch_id].byte_offset) for sp in all_sc if sp.scratch_id in slot_id}
+            all_sc, all_lt, pt_plan = _pack_page_table_with_workspaces()
+    main_offs, ckpt_set, final_edges = pt_plan.program_buffer_offsets.get("main", {}), set(pt_plan.remat_checkpoints), {}
+    sc_off = {sp.scratch_id: int(main_offs[sp.scratch_id]) for sp in all_sc if sp.scratch_id in main_offs}
     for nm in ref_order:
         ii, io, iw = nm in in_set, nm in out_set, nm in w_set
         if ii or io or iw or nm in pers_set or nm in ckpt_set: off = -1
-        elif (sl := arena.slot_for_buffer(nm)) is not None:
-            if (off := int(sl.byte_offset)) < 0: raise RuntimeError(f"Intermediate edge {nm!r} received negative arena_offset_bytes={off}")
-        else: raise RuntimeError(f"Intermediate edge {nm!r} has no WaveArenaIR slot assignment")
+        elif (poff := main_offs.get(nm)) is not None:
+            if (off := int(poff)) < 0: raise RuntimeError(f"Intermediate edge {nm!r} received negative page_table offset={off}")
+        else: raise RuntimeError(f"Intermediate edge {nm!r} has no page-table slot assignment")
         final_edges[nm] = SolvedTileEdge(nm, eshape.get(nm, ()), eelems.get(nm, 0), estate[nm], enbytes[nm], off, ii, io, iw, eprod.get(nm))
     for op in final_ops:
         for ei, enm in enumerate(op.in_edges):
@@ -1979,7 +2010,14 @@ def compile_to_solved_tile_graph(
             ledger = ledger.remap_target(orig_nid, op.op_id, reason="compile_to_solved_tile_graph.op_id")
     ledger = _solve_collective_plans_into_ledger(ledger, final_ops, final_edges, node, world_size=world_size, rank=rank, participants=participants, fabric=eff_fabric, cluster=eff_cluster, dma_caps=eff_dma_caps, forced_strip_count=forced_strip_count, output_edges=out_list, edge_shape=eshape)
     ledger.assert_preserves(parent_ledger, pass_name="compile_to_solved_tile_graph")
-    return SolvedTileGraph(node.sku_id, tuple(final_ops), final_edges, tuple(in_list), tuple(out_list), tuple(w_list), arena, int(arena.peak_activation_bytes), dp_plan, sum(1 for s in dp_plan.seams if s.fused), sum(1 for o in final_ops if o.is_inserted_seam), int(dp_plan.eliminated_seam_bytes), float(dp_plan.eliminated_seam_us), tuple(all_sc), sc_off, all_lt, tuple(rports), egraph_rep, eff_digest, eff_duals, sync_edges, eff_budget, err_cert, solver_ledger=ledger)
+    residual = LoweringResidual(
+        inserted_seam_op_ids=tuple(o.op_id for o in final_ops if o.is_inserted_seam),
+        fused_epilogue_op_ids=tuple(o.op_id for o in final_ops if o.fused_epilogue_ops),
+        rewired_edge_map=tuple((o.out_edges[0], o.in_edges[0]) for o in final_ops if o.is_inserted_seam and o.in_edges and o.out_edges),
+        stripped_output_sentinels=stripped_sentinels,
+        egraph_report=egraph_rep,
+    )
+    return SolvedTileGraph(node.sku_id, tuple(final_ops), final_edges, tuple(in_list), tuple(out_list), tuple(w_list), pt_plan, int(pt_plan.transient_peak_bytes), dp_plan, sum(1 for s in dp_plan.seams if s.fused), sum(1 for o in final_ops if o.is_inserted_seam), int(dp_plan.eliminated_seam_bytes), float(dp_plan.eliminated_seam_us), tuple(all_sc), sc_off, all_lt, tuple(rports), egraph_rep, eff_digest, eff_duals, sync_edges, eff_budget, err_cert, solver_ledger=ledger, source_graph=orig_source_graph, lowering_residual=residual)
 
 
 def solve_tile_graph(ir_graph: MeshIRGraph, node: NodeArch, **kwargs: Any) -> SolvedTileGraph:
@@ -1990,7 +2028,7 @@ def solve_tile_graph(ir_graph: MeshIRGraph, node: NodeArch, **kwargs: Any) -> So
 __all__ = [
     "EdgeReprState", "ErrorBudget", "ErrorCertificate", "GraphLoweringPlan",
     "HAD64_BF16_STATE", "HAD64_FP8_STATE", "HAD64_I4_STATE", "HAD64_I8_STATE",
-    "HAD64_SEL2_I4_STATE", "OpNodeLoweringChoice", "RADIX2X8_I8_STATE",
+    "HAD64_SEL2_I4_STATE", "LoweringResidual", "OpNodeLoweringChoice", "RADIX2X8_I8_STATE",
     "STD_BF16_STATE", "STD_F32_STATE", "STD_FP4_STATE", "STD_FP8_STATE", "STD_I32_STATE",
     "STD_I8_STATE", "STD_ZERO_STATE", "SeamTransition", "SolvedTileEdge", "SolvedTileGraph",
     "SolvedTileOp", "_AOT_PASSTHROUGH_OPS", "check_op_state_legality",

@@ -652,13 +652,7 @@ class _DispatchContext:
             sp = self._scratch_by_id.get(sid)
             if ((sp is not None and sp.purpose == purpose) or sid.endswith(f"_{purpose}")) and (b := self.scratch_bindings.get(sid)) is not None and b.nbytes >= nbytes:
                 return b
-        return self.alloc_extra(max(ARENA_ALIGN_BYTES, int(nbytes)))
-
-    def alloc_extra(self, nbytes: int) -> _BufBinding:
-        req = max(ARENA_ALIGN_BYTES, int(nbytes))
-        buf = self.device.alloc_buffer(req)
-        self.owned_extra_bufs.append(buf)
-        return _BufBinding(buf, 0, req)
+        raise KeyError(f"Op {op.op_id!r} workspace demand {purpose!r} ({nbytes} B) missing from global page table (private scratch allocation forbidden; op.scratch_ids={op.scratch_ids!r})")
 
     def bind_from_arg_schema(self, op: SolvedTileOp, arg_schema: Sequence[tuple[str, str, str]], *, named_overrides: Mapping[str, _BufBinding] | None = None) -> tuple[tuple[int, MetalBuffer, int], ...]:
         ov, op_ad, in_c, out_c, buf_idx = named_overrides or {}, dict(op.attrs), 0, 0, 0
@@ -703,8 +697,7 @@ class _DispatchContext:
             elif out_c < len(op.out_edges):
                 b, out_c = self.edge_binding(op.out_edges[out_c]), out_c + 1
             else:
-                elems = self.solved.edges[op.out_edges[0]].num_elems if (op.out_edges and op.out_edges[0] in self.solved.edges) else 256
-                b = self.alloc_extra(max(ARENA_ALIGN_BYTES, elems * 4))
+                raise ValueError(f"Op {op.op_id!r} arg {anm!r} needs output #{out_c}, only {len(op.out_edges)} declared in SolvedTileGraph (private output allocation forbidden)")
             bound.append((idx, b.buf, b.offset))
         return tuple(bound)
 
@@ -849,7 +842,10 @@ def _build_coprocessor(op: SolvedTileOp, art: LoweredDispatchArtifact, prog: Til
     psym, esym = str(meta.get("pack_symbol", "mesh_sme2_pack_w_bf16")), str(art.aot_symbol or meta.get("exec_symbol", "mesh_sme2_gemm_bf16"))
     pbsym = "mesh_sme2_packed_bf16_bytes" if dtype_tag == "bf16" else "mesh_sme2_packed_i8_bytes"
     lib = _load_native_lib(art.aot_library or "libmesh-sme2.dylib", "mesh_sme2_available", (pbsym, psym, esym), art.isa)
-    wp_b = ctx.alloc_extra(max(ARENA_ALIGN_BYTES, int(_bind_c(lib, pbsym, [ci, ci], ctypes.c_size_t)(n, k))))
+    req_wp = max(ARENA_ALIGN_BYTES, int(_bind_c(lib, pbsym, [ci, ci], ctypes.c_size_t)(n, k)))
+    wp_buf = ctx.device.alloc_buffer(req_wp)
+    ctx.owned_extra_bufs.append(wp_buf)
+    wp_b = _BufBinding(wp_buf, 0, req_wp)
     p_wp = vp(wp_b.buf.ptr + wp_b.offset)
     _bind_c(lib, psym, [vp, vp, ci, ci, ci], None)(p_w, p_wp, 0, n, k)
     scales: tuple[Any, ...] = () if dtype_tag == "bf16" else tuple(vp(ctx.edge_binding(op.in_edges[i]).buf.ptr + ctx.edge_binding(op.in_edges[i]).offset) for i in (2, 3))
@@ -905,7 +901,6 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
         self._owned_bufs, self._pipelines, self._cleanup_fns = list[MetalBuffer](), list[MetalPipeline](), list[Callable[[], None]]()
         self._step_event: MetalSharedEvent = self.device.new_shared_event()
         self._step_gen = self.arena_bytes = 0
-        self._arena_buf: MetalBuffer | None = None
         self._inflight, self._input_bindings, self._output_specs = list[MetalPendingStep](), list[tuple[str, _BufBinding]](), list[_OutputSpec]()
         self.user_input_names: tuple[str, ...] = ()
         self.output_names: tuple[str, ...] = ()
@@ -924,7 +919,7 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
         self._compile_runtime()
 
     def _compile_mesh_ir_to_solved(self, graph: Any, eff_node: NodeArch, *, input_names: Sequence[str] | None, output_names: Sequence[str] | None, state_pairs: Sequence[tuple[str, str]], persistent_ports: Sequence[PersistentStatePort], forced_strip_count: int | None, weight_codecs: Mapping[str, Any] | None) -> SolvedTileGraph:
-        from .fx_lower import lift_mesh_ir_to_tile_graph
+        from .fx_lower import annotate_mesh_ir_with_tile_programs
         from .numerics_ir import MG_OP_ALLREDUCE, MG_OP_CROSSING_SUM_NORM, MG_OP_CROSSING_SUM_SCONV, MG_OP_EP_RDMA_COMBINE, MG_OP_EP_RDMA_DISPATCH, MG_OP_HIER_SOFTMAX_REDUCE, MG_OP_ROUTER_SUBSPACE_ALLREDUCE, MG_OP_WEIGHT_RING_FETCH, MeshIRGraph
         if not isinstance(graph, MeshIRGraph):
             raise TypeError(f"Expected SolvedTileGraph or MeshIRGraph, got {type(graph).__name__}")
@@ -933,7 +928,7 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
             values={k: (replace(v, metadata=dict(v.metadata)) if hasattr(v, "metadata") else replace(v)) for k, v in graph.values.items()},
             pass_name="CompiledMetalSolvedGraph.copy",
         )
-        lift_mesh_ir_to_tile_graph(work_graph)
+        annotate_mesh_ir_with_tile_programs(work_graph)
         tx_k = (MG_OP_ALLREDUCE, MG_OP_ROUTER_SUBSPACE_ALLREDUCE, MG_OP_EP_RDMA_DISPATCH, MG_OP_EP_RDMA_COMBINE, MG_OP_HIER_SOFTMAX_REDUCE, MG_OP_WEIGHT_RING_FETCH, MG_OP_CROSSING_SUM_NORM, MG_OP_CROSSING_SUM_SCONV)
         live_fab = live_caps = live_parts = None
         if self.world_size > 1 and any(getattr(nd, "attrs", {}).get("collective") or getattr(nd, "attrs", {}).get("transfer_edge") or getattr(nd, "attrs", {}).get("op_kind") == "transfer" or getattr(nd, "kind", -1) in tx_k for nd in work_graph.nodes):
@@ -984,24 +979,23 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
 
     def _compile_runtime(self) -> None:
         solved, edges = self.solved_tile_graph, self.solved_tile_graph.edges
-        layout = prepare_graph_memory_layout(solved, param_tensors=self.param_tensors, packed_weights=self.packed_weights, page_table_plan=self.page_table_plan, program_id=self.program_id, pack_unmapped_ports_in_arena=False, min_edge_bytes=16)
+        layout = prepare_graph_memory_layout(solved, param_tensors=self.param_tensors, packed_weights=self.packed_weights, page_table_plan=self.page_table_plan, program_id=self.program_id, min_edge_bytes=16)
         self.program_id = layout.program_id
-        backing: MetalBuffer | None
-        if layout.use_page_table:
+        self.arena_bytes = layout.total_bytes
+        if layout.total_bytes > 0:
             if self.shared_page_table_buf is None:
                 self.shared_page_table_buf = self._alloc_owned(layout.total_bytes)
             elif self.shared_page_table_buf.nbytes < layout.total_bytes:
                 raise ValueError("shared_page_table_buf smaller than total_page_table_bytes")
-            self.arena_bytes, self._arena_buf, backing = 0, None, self.shared_page_table_buf
-        else:
-            self.arena_bytes = layout.total_bytes
-            self._arena_buf = backing = self._alloc_owned(self.arena_bytes) if self.arena_bytes > 0 else None
+        backing = self.shared_page_table_buf
 
         edge_b, scratch_b = dict[str, _BufBinding](), dict[str, _BufBinding]()
         for p in layout.ports:
             psz = layout.port_sizes[p.port_id]
             if p.port_id not in self._persistent_port_bindings:
-                self._persistent_port_bindings[p.port_id] = _BufBinding(self.shared_page_table_buf, layout.persistent_offsets[p.port_id], psz) if (layout.use_page_table and self.shared_page_table_buf is not None) else _BufBinding(self._alloc_owned(psz), 0, psz)
+                if backing is None or p.port_id not in layout.persistent_offsets:
+                    raise KeyError(f"Persistent state port {p.port_id!r} missing from global page table")
+                self._persistent_port_bindings[p.port_id] = _BufBinding(backing, layout.persistent_offsets[p.port_id], psz)
             if p.in_edge in edges or p.out_edge in edges:
                 edge_b[p.in_edge if p.in_edge in edges else p.out_edge] = self._persistent_port_bindings[p.port_id]
         for nm in (*solved.weight_edges, *self.param_tensors.keys()):
@@ -1018,10 +1012,16 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
         self._input_bindings = [(nm, edge_b[nm]) for nm in self.user_input_names]
         for nm, se in edges.items():
             if nm not in edge_b:
-                edge_b[nm] = _BufBinding(backing, layout.prog_offsets[nm], int(se.nbytes)) if (backing is not None and nm in layout.prog_offsets) else _BufBinding(self._alloc_owned(max(16, int(se.nbytes))), 0, max(16, int(se.nbytes)))
+                if backing is not None and nm in layout.prog_offsets:
+                    edge_b[nm] = _BufBinding(backing, layout.prog_offsets[nm], int(se.nbytes))
+                elif se.is_output:
+                    edge_b[nm] = _BufBinding(self._alloc_owned(max(16, int(se.nbytes))), 0, max(16, int(se.nbytes)))
+                else:
+                    raise KeyError(f"Transient edge {nm!r} missing from global page table (private arena fallback forbidden)")
         for sid, sp in layout.scratch_spec_by_id.items():
-            if backing is not None and sid in layout.prog_offsets:
-                scratch_b[sid] = _BufBinding(backing, layout.prog_offsets[sid], int(sp.size_bytes))
+            if backing is None or sid not in layout.prog_offsets:
+                raise KeyError(f"Workspace demand {sid!r} missing from global page table")
+            scratch_b[sid] = _BufBinding(backing, layout.prog_offsets[sid], int(sp.size_bytes))
 
         self.output_names = tuple(o.name for o in layout.output_layouts)
         self._output_specs = [_OutputSpec(o.name, edge_b[o.name], o.shape, o.dtype) for o in layout.output_layouts]
@@ -1153,7 +1153,7 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
         out_sc_b: _BufBinding | None = None
         if out_is_fwht64_i8:
             sc_nm = op.out_edges[1] if len(op.out_edges) >= 2 else f"{op.out_edges[0]}__row_scale"
-            out_sc_b = ctx.edge_bindings.get(sc_nm) or ctx.alloc_extra(max(ARENA_ALIGN_BYTES, ((logical_elems + 63) // 64) * 4))
+            out_sc_b = ctx.edge_binding(sc_nm)
         if len(cexec.stages) > 1:
             row_bytes, out_d = max(elem_b, int(cexec.row_bytes)), list[_MetalKernelDispatch]()
             for st_i, st in enumerate(cexec.stages):
@@ -1310,7 +1310,7 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
         if self._step_event is not None:
             self._step_event.close()
             self._step_event = None  # type: ignore[assignment]
-        self._arena_buf, self._dispatches, self._writebacks, self._gen_input_bufs, self._gen_output_bufs = None, (), (), (), ()
+        self._dispatches, self._writebacks, self._gen_input_bufs, self._gen_output_bufs = (), (), (), ()
     def __del__(self) -> None:
         try: self.close()
         except (OSError, RuntimeError, AttributeError): pass

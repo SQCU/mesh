@@ -27,9 +27,9 @@ from .fabric_flow_ir import (
     AliasSlice, AsyncOp, ClusterCollectiveSpec, CollectiveOp, CollectiveStageToken,
     InterconnectFabric, InterconnectLink, LinearTypestateError, OrthoTransformKind, Placement,
     RowOpKind, StratumPackKind, SyncDomain, TB5_MESH0_RDMA_LINK, TileOpExpr, TileStageToken,
-    TileTransferEdge, TileTransferGraph, TransferMechanism, WIRE_CODEC_BF16,
+    TileTransferEdge, TransferMechanism, WIRE_CODEC_BF16,
     WIRE_CODEC_HAD6_PK, WIRE_CODEC_HAD8, adjoint_tile_transfer_edge,
-    adjoint_tile_transfer_graph, ir_ortho, ir_pack, ir_row_op, ir_source,
+    ir_ortho, ir_pack, ir_row_op, ir_source,
     verify_disjoint_aliases, verify_linear_collective_tokens, verify_linear_tokens,
 )
 from .hardware_model import (
@@ -275,6 +275,31 @@ class ParetoTilePlan:
     sync_contract: InterDieSyncContract = InterDieSyncContract()
     use_tg_cache: bool = False; vec_pub: bool = False; full_dv_resident: bool = True
 
+    def workspace_demands(
+        self, op_step: int, op_id: str, *, batch: int = 1, m: int = 0, n: int = 0,
+        d_state: int = 0, head_dim: int = 0, q_len: int = 0,
+        needs_gate_up_scratch: bool = False, needs_fa4_lse_scratch: bool = False,
+        is_attention: bool = False, align_bytes: int = 256,
+    ) -> tuple[Any, ...]:
+        """Declare exact symbolic page-table workspace demands for this plan (no private allocators)."""
+        from .wave_arena_ir import OpScratchSpec
+        isa, b, sf = self.lowering_isa, max(1, int(batch)), max(1, int(self.split_factor))
+        eff_q, eff_hd = (q_len if q_len > 0 else m), (head_dim if head_dim > 0 else n)
+        sr_attn = isa is LoweringISA.APPLE_AIR_SPLIT_REDUCE and (is_attention or (m <= 0 and n <= 0 and q_len > 0 and head_dim > 0))
+        split_kv = isa in (LoweringISA.SM120_TC_SPLITKV_FA, LoweringISA.APPLE_AIR_NAX_ATTN) or sr_attn
+        split_k = isa in (LoweringISA.SM120_TC_JIT_SPLITK, LoweringISA.APPLE_AIR_NAX_CODEC) or (isa is LoweringISA.APPLE_AIR_SPLIT_REDUCE and not sr_attn)
+        c2_chunk = isa in (LoweringISA.SM120_C2_CHUNKED, LoweringISA.APPLE_AIR_C2_CHUNKED) and sf > 1 and d_state > 0
+        rules = (
+            (split_k and sf > 1 and m > 0 and n > 0, "splitk_partial", b * sf * m * n * 4),
+            (c2_chunk, "c2_chunk_a", b * sf * d_state * 4),
+            (c2_chunk, "c2_chunk_b", b * sf * d_state * 4),
+            (split_kv and sf > 1 and eff_q > 0 and eff_hd > 0, "splitkv_partial", b * sf * eff_q * eff_hd * 4),
+            (split_kv and sf > 1 and eff_q > 0 and eff_hd > 0, "splitkv_lse", b * sf * eff_q * 4),
+            (needs_gate_up_scratch and m > 0 and n > 0, "gate_up_scratch", b * m * n * 2),
+            (needs_fa4_lse_scratch and eff_q > 0, "fa4_lse", b * eff_q * 4),
+        )
+        return tuple(OpScratchSpec(f"__scratch_{op_id}_{p}", int(op_step), int(sz), p, int(align_bytes)) for ok, p, sz in rules if ok)
+
 @dataclass(frozen=True)
 class RaggedExtent:
     offsets_buf: str; counts_buf: str; max_extent: int; total_extent: int
@@ -312,6 +337,7 @@ class TileMonoidProgram:
     fabric_schedule: Any = None; est_exposed_comm_us: float = 0.0; arch_name: str = ""; metadata: tuple[tuple[str, Any], ...] = ()
     indirect_domain: IndirectTileDomain | None = None; dual_view_kv: DualViewPayloadMorphism | None = None
     weight_codec: Any = None; kv_codec: Any = None
+    source_contract: Any = None
     monoid = property(lambda self: self.fold.monoid)
     outputs = property(lambda self: (self.epilogue.out_type,) if self.epilogue.out_type is not None else ())
 
@@ -366,7 +392,7 @@ def lift_streaming_softmax_to_tile_ir(sc: StreamingSoftmaxContract, *, fp_contra
         ("stride_k_l", int(sc.stride_k_l)), ("stride_k_d", int(sc.stride_k_d)), ("stride_v_l", int(sc.stride_v_l)), ("stride_v_d", int(sc.stride_v_d)),
         ("stride_o_m", int(sc.stride_o_m)), ("stride_o_d", int(sc.stride_o_d)), ("adjoint_scatter", bool(sc.adjoint_scatter)),
     ] + ([("index_gather", sc.index_gather)] if sc.index_gather is not None else []) + ([("schedule", sc.schedule)] if sc.schedule is not None else [])
-    return TileMonoidProgram(f"attn_b{B}_q{Q}_kv{KV}_d{Dk}x{Dv}", "streaming_softmax", B, Q, Dv, KV, (tQ, tK, tV), fold, ep, metadata=tuple(meta))
+    return TileMonoidProgram(f"attn_b{B}_q{Q}_kv{KV}_d{Dk}x{Dv}", "streaming_softmax", B, Q, Dv, KV, (tQ, tK, tV), fold, ep, metadata=tuple(meta), source_contract=sc)
 
 def lift_contract_to_tile_ir(
     ec: TensorContract, *, fp_contract: FpContract = FpContract.FMA_FUSED, out_domain: MixedTensorDomain | None = None,
@@ -429,6 +455,7 @@ def lift_contract_to_tile_ir(
         indirect_domain=raw_ind if isinstance(raw_ind, IndirectTileDomain) else None,
         dual_view_kv=raw_dv if isinstance(raw_dv, DualViewPayloadMorphism) else None,
         weight_codec=ad_m.get("weight_codec", ad_m.get("codec_expr")), kv_codec=ad_m.get("kv_codec"),
+        source_contract=ec,
     )
 
 def lift_recurrent_carry_to_tile_ir(batch: int, m: int, d: int, *, decay_aware: bool = True, one_minus_decay: bool = False, atom: TensorAtom = TensorAtom.BF16, block_size: int = 64, name: str = "recurrent_carry") -> TileMonoidProgram:
@@ -1298,8 +1325,7 @@ def pass_select_pareto_tile_plans(prog: TileMonoidProgram, node: NodeArch, *, ma
     if measure_fn is not None and frontier:
         frontier = sorted((replace(c, est_us=round(float(measure_fn(c)), 3)) for c in frontier), key=lambda c: (c.est_us, -c.active_tgs_per_cu, -c.arithmetic_intensity))
     selected = frontier[0] if frontier else None
-    new_fold = replace(prog.fold, tile_size=selected.bk, split_factor=selected.split_factor, requires_combine=(selected.split_factor > 1)) if selected else prog.fold
-    return replace(prog, fold=new_fold, pareto_frontier=tuple(frontier), selected_plan=selected)
+    return replace(prog, pareto_frontier=tuple(frontier), selected_plan=selected)
 
 # 6. Collectives, Pipeline Driver, Adjoint Functor, & Machine Backends
 
@@ -1371,7 +1397,7 @@ def _lower_plan_desc(backend: Any, prog: TileMonoidProgram, bname: str, sg_key: 
     if (plan := prog.selected_plan) is None: raise ValueError("TileMonoidProgram must be elaborated before lowering")
     return {
         "backend": bname, "exec_mode": plan.exec_mode, "way_tag": plan.way_tag, "bm": plan.bm, "bn": plan.bn, "bk": plan.bk, "stages": plan.stages, sg_key: plan.num_subgroups,
-        "threads": plan.num_subgroups * backend.node.primary_cu.warp_size, "split_factor": prog.fold.split_factor, "requires_combine": prog.fold.requires_combine,
+        "threads": plan.num_subgroups * backend.node.primary_cu.warp_size, "split_factor": plan.split_factor, "requires_combine": plan.split_factor > 1,
         "swizzle_bits": plan.swizzle_bits, "uses_tma_oob_zero": tma_oob and plan.uses_hw_oob_zero, "row_reduce_xor_masks": backend.derive_row_reduce_xor_masks(_dominant_mma_spec(prog, backend.node)),
         "domain_partitions": prog.fold.domain_partitions, "sram_bytes": plan.sram_bytes, "collective_ops": len(prog.collective_schedule),
         "collective_wire_codec": prog.collective_spec.wire_codec.name if prog.collective_spec else "none", "est_exposed_comm_us": prog.est_exposed_comm_us,
@@ -1404,8 +1430,8 @@ __all__ = [
     "OrthoTransformKind", "ParetoTilePlan", "Placement", "RaggedExtent", "RowOpKind", "SM120TileBackend", "SM120_TILE_ALGEBRA",
     "SplitReductionPlan", "StratumMmaOp", "StratumPackKind", "SyncDomain", "TB5_MESH0_RDMA_LINK", "TensorType",
     "TileMachineBackend", "TileMonoidProgram", "TileOpExpr", "TileRegion", "TileStageToken", "TileTransferEdge",
-    "TileTransferGraph", "TransferMechanism", "Uniformity", "WIRE_CODEC_BF16", "WIRE_CODEC_HAD6_PK", "WIRE_CODEC_HAD8",
-    "_is_apple_gpu_node", "adjoint_tile_monoid_program", "adjoint_tile_transfer_edge", "adjoint_tile_transfer_graph",
+    "TransferMechanism", "Uniformity", "WIRE_CODEC_BF16", "WIRE_CODEC_HAD6_PK", "WIRE_CODEC_HAD8",
+    "_is_apple_gpu_node", "adjoint_tile_monoid_program", "adjoint_tile_transfer_edge",
     "affine_scan_monoid", "compile_tile_monoid_program", "derive_row_reduce_xor_masks_from_morphism", "factorize_matmul_dims",
     "gumbel_max_monoid", "ir_ortho", "ir_pack", "ir_row_op", "ir_source", "is_apple_gpu_node", "lift_affine_scan_to_tile_ir",
     "lift_contract_to_tile_ir", "lift_matrix_scan_to_tile_ir", "lift_paged_attention_to_tile_ir", "lift_pointwise_to_tile_ir",

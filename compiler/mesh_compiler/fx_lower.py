@@ -757,17 +757,7 @@ def lower_fx_to_mesh_ir(
     if enable_ir_passes: ir_graph = run_numerics_ir_pipeline(ir_graph, tp_size=max(1, int(world_size)), tp_rank=int(rank), min_snr_db=min_snr_db, enable_auto_residual_carry=enable_auto_residual_carry)
     return ir_graph
 
-# 4. Hardware-Free TileGraph & MeshIRGraph -> TileGraph Lifter
-@dataclass(frozen=True)
-class TileGraphNode:
-    node_id: str; op_family: str; tile_program: TileMonoidProgram | None; inputs: tuple[str, ...]; outputs: tuple[str, ...]
-    orig_ir_node: Any = None; attrs: dict[str, Any] = field(default_factory=dict)
-
-@dataclass(frozen=True)
-class TileGraph:
-    nodes: tuple[TileGraphNode, ...]; value_shapes: dict[str, tuple[int, ...]]; value_dtypes: dict[str, int]
-    weights: frozenset[str]; inputs: tuple[str, ...]; outputs: tuple[str, ...]; lifted_count: int; fallback_count: int
-    solver_ledger: Any = None; metadata: dict[str, Any] = field(default_factory=dict)
+# 4. Concatenative MeshIRGraph -> TileMonoidProgram Annotation Pass
 
 _EW_SUB_TO_OP = {
     _a.MG_EW_ADD: "add", _a.MG_EW_MUL: "mul", _a.MG_EW_SCALE: "scale", _a.MG_EW_ADD_SCALE: "add_scale",
@@ -1013,23 +1003,19 @@ def _propagate_indirect_grid_attrs(na: dict[str, Any], raw_a: Any, prog: TileMon
         for mk in _INDIRECT_KEYS:
             if mk in na: raw_a.setdefault(mk, na[mk])
 
-def lift_mesh_ir_to_tile_graph(ir_graph: Any, *, fail_closed_on_codec_fallback: bool = True) -> TileGraph:
+def annotate_mesh_ir_with_tile_programs(ir_graph: Any, *, fail_closed_on_codec_fallback: bool = True) -> Any:
+    """Concatenatively attach ``TileMonoidProgram`` annotations onto ``MeshIRGraph`` nodes."""
     raw_vals: Mapping[str, Any] = getattr(ir_graph, "values", {}) or {}
-    v_shapes = {nm: tuple(int(d) for d in getattr(v, "shape", ())) for nm, v in raw_vals.items()}
-    v_dtypes = {nm: int(getattr(v, "mg_dtype", _a.MG_DTYPE_BF16)) for nm, v in raw_vals.items()}
-    weights = frozenset(nm for nm, v in raw_vals.items() if int(getattr(v, "buf_kind", _a.MG_BUF_ARENA)) == _a.MG_BUF_WEIGHT or getattr(v, "domain", None) == DataDomain.WEIGHT)
-    tile_nodes: list[TileGraphNode] = []; produced: set[str] = set(); consumed: set[str] = set(); explicit_outs: list[str] = []
-    lifted = fallback = 0
     for idx, nd in enumerate(getattr(ir_graph, "nodes", ()) or ()):
         raw_a = getattr(nd, "attrs", None); attrs: dict[str, Any] = raw_a if isinstance(raw_a, dict) else {}
         inps, outs = tuple(x for x in (getattr(nd, "inputs", ()) or ()) if x is not None), tuple(x for x in (getattr(nd, "outputs", ()) or ()) if x is not None)
         if attrs.get("is_graph_output") and not outs:
-            explicit_outs.extend(nm for nm in inps if nm not in explicit_outs); continue
+            continue
         fam, prog = lift_ir_node_to_tile_program(nd, raw_vals)
         nid = str(attrs.get("node_id") or attrs.get("fx_node") or attrs.get("name") or f"n{idx}_{fam}")
         na = dict(attrs)
         if prog is not None:
-            lifted += 1; na["tile_program"] = prog
+            na["tile_program"] = prog
             if prog.weight_codec is not None: na.setdefault("weight_codec", prog.weight_codec)
             if prog.kv_codec is not None: na.setdefault("kv_codec", prog.kv_codec)
             if fam in ("gemm", "gate_up_act") and len(prog.inputs) >= 2:
@@ -1051,18 +1037,11 @@ def lift_mesh_ir_to_tile_graph(ir_graph: Any, *, fail_closed_on_codec_fallback: 
             tagged = tuple(k for k in _CODEC_SOLVER_TAG_KEYS if (v := attrs.get(k)) is not None and (not isinstance(v, bool) or v) and (not isinstance(v, str) or bool(v.strip())))
             if tagged and fail_closed_on_codec_fallback:
                 raise ValueError(f"Fail-closed: IRNode {nid!r} (kind={getattr(nd, 'kind', -1)}, op_family={fam!r}) carries codec/wire/solver annotations {tagged} but could not be lifted to a TileMonoidProgram")
-            fallback += 1; na["fallback_reason"] = f"unhandled_ir_op:{fam}"
-            if tagged: na["preserved_codec_tags"] = tagged
             if isinstance(raw_a, dict):
-                raw_a.setdefault("fallback_reason", na["fallback_reason"])
+                raw_a.setdefault("fallback_reason", f"unhandled_ir_op:{fam}")
                 if tagged: raw_a.setdefault("preserved_codec_tags", tagged)
         _propagate_indirect_grid_attrs(na, raw_a, prog)
-        tile_nodes.append(TileGraphNode(nid, fam, prog, inps, outs, nd, na))
-        produced.update(outs); consumed.update(inps)
-    g_in = tuple(nm for nm in raw_vals if nm not in produced and nm not in weights)
-    g_out = tuple(explicit_outs) if explicit_outs else tuple([nm for nm in raw_vals if nm in produced and (nm not in consumed or bool(getattr(raw_vals[nm], "is_persistent", False)))] or (list(tile_nodes[-1].outputs) if tile_nodes else []))
-    raw_meta = getattr(ir_graph, "metadata", None)
-    return TileGraph(tuple(tile_nodes), v_shapes, v_dtypes, weights, g_in, g_out, lifted, fallback, solver_ledger=getattr(ir_graph, "solver_ledger", None), metadata=dict(raw_meta) if isinstance(raw_meta, Mapping) else {})
+    return ir_graph
 
 __all__ = [
     "DRAFT_GATHER_GQA_BWD_CTX_TARGETS", "DRAFT_GATHER_GQA_BWD_TARGETS", "DRAFT_GATHER_GQA_FWD_TARGETS",
@@ -1071,10 +1050,10 @@ __all__ = [
     "FX_OP_OPAQUE_USE", "LM_HEAD_TOPK_CE_BWD_TARGETS", "MG_OP_AIR_KERNEL", "MG_OP_DRAFT_GATHER_GQA_BWD",
     "MG_OP_DRAFT_GATHER_GQA_BWD_CTX", "MG_OP_DRAFT_GATHER_GQA_FWD", "MG_OP_LM_HEAD_TOPK_CE_BWD",
     "MG_OP_OPT_ADAMW", "MG_OP_OPT_MUON_NS", "OPT_ADAMW_TARGETS", "OPT_MUON_NS_TARGETS",
-    "TileGraph", "TileGraphNode", "collect_fx_node_inputs", "decompose_multi_einsum", "desugar_binary_einsum",
+    "annotate_mesh_ir_with_tile_programs", "collect_fx_node_inputs", "decompose_multi_einsum", "desugar_binary_einsum",
     "desugar_unary_einsum_permute", "dtype_itemsize", "extract_2d_transpose_source", "extract_const_float",
     "is_einsum_op", "is_exact_target", "is_linear_op", "is_op", "leading_m_from_dims", "lift_fx_to_mesh_ir",
-    "lift_ir_node_to_tile_program", "lift_mesh_ir_to_tile_graph", "linear_args", "linear_bias",
+    "lift_ir_node_to_tile_program", "linear_args", "linear_bias",
     "lower_fx_to_mesh_ir", "match_attention_pattern", "match_gated_ffn_pattern", "node_meta_info",
     "node_meta_info_sym", "normalize_einsum_equation", "parse_draft_mask_mode", "resolve_rms_norm_weight",
     "shape_nbytes", "shapes_structurally_equal", "target_name", "torch_nbytes", "torch_to_mg_dtype", "unwrap_cast",

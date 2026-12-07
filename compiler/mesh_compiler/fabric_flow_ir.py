@@ -140,17 +140,6 @@ class TileTransferEdge:
     is_local_fusable = property(lambda self: self.src.node_id == self.dst.node_id and self.src.device_id == self.dst.device_id)
     wire_bytes = property(lambda self: int(math.ceil(self.num_rows * self.row_elems * self.wire_codec.bytes_per_elem)) + self.num_rows * self.aux_bytes_per_row)
 
-@dataclass(frozen=True)
-class TileTransferGraph:
-    graph_id: str; edges: tuple[TileTransferEdge, ...]; participants: tuple[Placement, ...] = ()
-    alg_class: int = ALG_C0_COMM; monoid_kind: str = "overwrite"; scan_direction: str = "forward"
-    scan_gain_mode: str = "scalar"; metadata: tuple[tuple[str, Any], ...] = ()
-    num_ranks = property(lambda self: len(self.participants))
-    def edges_by_tier(self) -> dict[int, tuple[TileTransferEdge, ...]]:
-        b: dict[int, list[TileTransferEdge]] = {}
-        for e in self.edges: b.setdefault(e.tier, []).append(e)
-        return {t: tuple(es) for t, es in sorted(b.items())}
-
 def _adjoint_index_map(imap: TileIndexMap) -> TileIndexMap:
     swap = {TileIndexMapKind.GATHER: TileIndexMapKind.SCATTER, TileIndexMapKind.SCATTER: TileIndexMapKind.GATHER}
     return replace(imap, kind=swap[imap.kind]) if imap.kind in swap else imap
@@ -171,23 +160,6 @@ def adjoint_tile_transfer_edge(edge: TileTransferEdge) -> TileTransferEdge | tup
         is_m = mk in _C2_MATRIX_SCAN_MONOIDS or edge.scan_gain_mode == "matrix_wy"
         return replace(base, scan_direction="reverse" if edge.scan_direction == "forward" else "forward", operand_order="local_left" if edge.operand_order == "peer_left" else "peer_left", transition_transpose=(not edge.transition_transpose) if is_m else edge.transition_transpose)
     return base
-
-def adjoint_tile_transfer_graph(graph: TileTransferGraph) -> TileTransferGraph:
-    is_c2 = graph.alg_class == ALG_C2_INTERVAL or graph.monoid_kind.lower() in _C2_SCAN_MONOIDS
-    if not graph.edges:
-        return replace(graph, scan_direction=("reverse" if graph.scan_direction == "forward" else "forward") if graph.alg_class == ALG_C2_INTERVAL else graph.scan_direction)
-    tsum = max(e.tier for e in graph.edges) + min(e.tier for e in graph.edges)
-    exp = {e.edge_id: (r if isinstance(r, tuple) else (r,)) for e in graph.edges for r in (adjoint_tile_transfer_edge(e),)}
-    rdeps, rsdeps = {e.edge_id: [] for e in graph.edges}, {e.edge_id: [] for e in graph.edges}
-    for e in reversed(graph.edges):
-        eids = tuple(ne.edge_id for ne in exp[e.edge_id])
-        for d in e.depends_on:
-            if d in rdeps: rdeps[d].extend(eids)
-        for sd in e.stream_depends_on:
-            if sd in rsdeps: rsdeps[sd].extend(eids)
-    adj = tuple(replace(ne, tier=tsum - e.tier, depends_on=tuple(rdeps[e.edge_id]), stream_depends_on=tuple(rsdeps[e.edge_id])) for e in reversed(graph.edges) for ne in exp[e.edge_id])
-    nm, na, nd = (("c0_add", ALG_C0_COMM, graph.scan_direction) if graph.monoid_kind.lower() in ("c1_online_softmax", "online_softmax") else ((graph.monoid_kind, ALG_C2_INTERVAL, "reverse" if graph.scan_direction == "forward" else "forward") if is_c2 else (graph.monoid_kind, graph.alg_class, graph.scan_direction)))
-    return TileTransferGraph(graph.graph_id, adj, graph.participants, na, nm, nd, graph.scan_gain_mode, graph.metadata)
 
 _ADJOINT_DUAL_OPS = {
     "all_gather": "reduce_scatter", "allgather": "reduce_scatter", "local_slice": "all_gather",
@@ -843,9 +815,9 @@ __all__ = [
     "CollectiveOp", "CollectiveStagePlan", "CollectiveStageToken", "InterconnectFabric", "InterconnectLink",
     "LinearTypestateError", "MemorySpace", "OrthoTransformKind", "PCIE5_X16_P2P_LINK", "Placement", "RowOpKind",
     "StageFlowSlice", "StratumPackKind", "SyncDomain", "TB5_MESH0_RDMA_LINK", "TileIndexMap", "TileIndexMapKind",
-    "TileOpExpr", "TileStageToken", "TileTransferEdge", "TileTransferGraph", "TransferMechanism", "VirtualChannel",
+    "TileOpExpr", "TileStageToken", "TileTransferEdge", "TransferMechanism", "VirtualChannel",
     "WIRE_CODEC_BF16", "WIRE_CODEC_HAD6_PK", "WIRE_CODEC_HAD8", "WIRE_CODEC_HAD8_GATHER", "WIRE_CODEC_RAW_U8",
-    "WireCodecSpec", "adjoint_collective_op", "adjoint_tile_transfer_edge", "adjoint_tile_transfer_graph",
+    "WireCodecSpec", "adjoint_collective_op", "adjoint_tile_transfer_edge",
     "ir_ortho", "ir_pack", "ir_row_op", "ir_source", "solve_collective_execution_plan", "solve_fabric_rank_permutation", "verify_disjoint_aliases",
     "verify_linear_collective_tokens", "verify_linear_tokens", "verify_solved_sync_edges",
 ]

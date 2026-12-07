@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Unified Interval-Graph Page-Table & Wave Crossing-Slab Arena Solver."""
+"""Unified Global Cooperative Page-Table & Wave Crossing-Slab Allocator."""
 
 from __future__ import annotations
 
@@ -87,46 +87,6 @@ class WaveSlabLifetime:
 
 
 @dataclass(frozen=True)
-class ArenaSlotAssignment:
-    buf_id: str
-    slot_index: int
-    byte_offset: int
-    size_bytes: int
-    start_step: int
-    end_step: int
-
-
-@dataclass(frozen=True)
-class WaveSlabSlotAssignment:
-    slab_id: str
-    physical_slab_idx: int
-    byte_offset: int
-    publish_wave: int
-    retire_horizon_wave: int
-
-
-@dataclass(frozen=True)
-class WaveArenaPlan:
-    buffer_slots: tuple[ArenaSlotAssignment, ...]
-    slab_slots: tuple[WaveSlabSlotAssignment, ...]
-    peak_activation_bytes: int
-    unaliased_activation_bytes: int
-    num_physical_slabs: int
-    slab_horizon_waves: int
-    checkpoint_ids: tuple[str, ...]
-
-    @property
-    def compression_ratio(self) -> float:
-        return 1.0 if self.peak_activation_bytes <= 0 else float(self.unaliased_activation_bytes) / float(self.peak_activation_bytes)
-
-    def slot_for_buffer(self, buf_id: str) -> ArenaSlotAssignment | None:
-        return next((s for s in self.buffer_slots if s.buf_id == buf_id), None)
-
-    def slot_for_slab(self, slab_id: str) -> WaveSlabSlotAssignment | None:
-        return next((s for s in self.slab_slots if s.slab_id == slab_id), None)
-
-
-@dataclass(frozen=True)
 class PersistentStatePort:
     port_id: str
     in_edge: str
@@ -148,12 +108,13 @@ class PersistentStatePort:
 
 @dataclass(frozen=True)
 class ProgramPageTableEntry:
+    """Symbolic lifetime/port demands for one program projected into the global page table."""
+
     program_id: str
     phase_start: int
     buffer_lifetimes: tuple[BufferLifetime, ...]
     slab_lifetimes: tuple[WaveSlabLifetime, ...] = ()
     persistent_ports: tuple[PersistentStatePort, ...] = ()
-    arena_plan: WaveArenaPlan | None = None
 
     def __post_init__(self) -> None:
         if not self.program_id:
@@ -171,6 +132,8 @@ class ProgramPageTableEntry:
 
 @dataclass(frozen=True)
 class CooperativePageTablePlan:
+    """Single canonical global page-table offset assignment for 1 or N cooperative programs."""
+
     program_ids: tuple[str, ...]
     page_bytes: int
     persistent_bytes: int
@@ -182,6 +145,23 @@ class CooperativePageTablePlan:
     program_buffer_offsets: dict[str, dict[str, int]]
     slab_offsets: dict[str, int]
     remat_checkpoints: tuple[str, ...]
+    num_physical_slabs: int = 0
+    slab_horizon_waves: int = 0
+
+    @property
+    def peak_activation_bytes(self) -> int:
+        return int(self.transient_peak_bytes)
+
+    @property
+    def unaliased_activation_bytes(self) -> int:
+        return int(self.unaliased_transient_bytes)
+
+    @property
+    def checkpoint_ids(self) -> tuple[str, ...]:
+        return self.remat_checkpoints
+
+    def offset_for(self, program_id: str, buf_id: str) -> int | None:
+        return self.program_buffer_offsets.get(program_id, {}).get(buf_id)
 
     def to_summary_dict(self) -> dict[str, Any]:
         return {
@@ -251,24 +231,19 @@ def _pack_order(ordered: Sequence[BufferLifetime], *, best_fit: bool) -> tuple[d
     return assigns, peak
 
 
-def _allocate_compute_buffers(buffers: Sequence[BufferLifetime]) -> tuple[tuple[ArenaSlotAssignment, ...], int]:
+def _allocate_compute_buffers(buffers: Sequence[BufferLifetime]) -> tuple[dict[str, tuple[int, int]], int]:
     if not buffers:
-        return (), 0
+        return {}, 0
     keys = (
         (lambda b: (-b.aligned_size_bytes, -b.step_span, b.def_step, b.buf_id), True),
         (lambda b: (b.def_step, -b.aligned_size_bytes, b.last_use_step, b.buf_id), False),
         (lambda b: (b.def_step, -b.aligned_size_bytes, b.last_use_step, b.buf_id), True),
         (lambda b: (-(b.aligned_size_bytes * max(1, b.step_span)), b.def_step, b.buf_id), True),
     )
-    assigns, peak = min((_pack_order(sorted(buffers, key=k), best_fit=bf) for k, bf in keys), key=lambda x: x[1])
-    off_idx = {o: i for i, o in enumerate(sorted({o for o, _ in assigns.values()}))}
-    return tuple(
-        ArenaSlotAssignment(b.buf_id, off_idx[assigns[b.buf_id][0]], assigns[b.buf_id][0], assigns[b.buf_id][1], int(b.def_step), int(b.last_use_step))
-        for b in buffers
-    ), peak
+    return min((_pack_order(sorted(buffers, key=k), best_fit=bf) for k, bf in keys), key=lambda x: x[1])
 
 
-def _select_remat_victim(active: Sequence[BufferLifetime], slots: Sequence[ArenaSlotAssignment], peak: int) -> BufferLifetime | None:
+def _select_remat_victim(active: Sequence[BufferLifetime], assigns: dict[str, tuple[int, int]], peak: int) -> BufferLifetime | None:
     elig = [b for b in active if not b.pinned and not b.is_checkpoint]
     if not elig:
         return None
@@ -276,15 +251,15 @@ def _select_remat_victim(active: Sequence[BufferLifetime], slots: Sequence[Arena
     pst = {st for st, sz in live.items() if sz == max(live.values(), default=0)}
     contrib = (
         [b for b in elig if any(int(b.def_step) <= st <= int(b.last_use_step) for st in pst)]
-        or [b for b in elig if b.buf_id in {s.buf_id for s in slots if s.byte_offset + s.size_bytes >= peak}]
+        or [b for b in elig if (a := assigns.get(b.buf_id)) is not None and a[0] + a[1] >= peak]
         or elig
     )
     return min(contrib, key=lambda b: (float(b.remat_cost_us), -(b.aligned_size_bytes * max(1, b.step_span)), -b.aligned_size_bytes, b.buf_id))
 
 
-def _allocate_wave_slabs(slabs: Sequence[WaveSlabLifetime], *, retire_guard_waves: int, slab_align_bytes: int = 256) -> tuple[tuple[WaveSlabSlotAssignment, ...], int, int]:
+def _allocate_wave_slabs(slabs: Sequence[WaveSlabLifetime], *, retire_guard_waves: int, slab_align_bytes: int = 256) -> tuple[dict[str, tuple[int, int, int]], int, int]:
     if not slabs:
-        return (), 0, 0
+        return {}, 0, 0
     guard = max(0, int(retire_guard_waves))
     free_at: list[int] = []
     max_sz: list[int] = []
@@ -304,153 +279,57 @@ def _allocate_wave_slabs(slabs: Sequence[WaveSlabLifetime], *, retire_guard_wave
     for sz in max_sz:
         offs.append(cur)
         cur += max(slab_align_bytes, sz)
-    assigns = tuple(
-        WaveSlabSlotAssignment(s.slab_id, phys_of[s.slab_id][0], offs[phys_of[s.slab_id][0]], int(s.publish_wave), phys_of[s.slab_id][1])
-        for s in slabs
-    )
-    return assigns, len(max_sz), max((a.retire_horizon_wave - a.publish_wave for a in assigns), default=0)
+    assigns = {s.slab_id: (phys_of[s.slab_id][0], offs[phys_of[s.slab_id][0]], phys_of[s.slab_id][1]) for s in slabs}
+    return assigns, len(max_sz), max((hor - int(s.publish_wave) for s in slabs for _, _, hor in (assigns[s.slab_id],)), default=0)
 
 
-def pass_allocate_wave_arena_slots(
-    buffer_lifetimes: Sequence[BufferLifetime],
-    slab_lifetimes: Sequence[WaveSlabLifetime] = (),
+def _verify_page_table_packing(
+    buf_assigns: dict[str, tuple[int, int]],
+    peak: int,
+    buffers: Sequence[BufferLifetime],
+    ckpts: set[str],
+    slab_assigns: dict[str, tuple[int, int, int]],
+    n_phys: int,
+    slabs: Sequence[WaveSlabLifetime],
     *,
-    retire_guard_waves: int = 1,
-    max_activation_bytes: int | None = None,
-) -> WaveArenaPlan:
-    bufs, slabs = list(buffer_lifetimes), list(slab_lifetimes)
-    if len({b.buf_id for b in bufs}) != len(bufs) or len({s.slab_id for s in slabs}) != len(slabs):
-        raise ValueError("Duplicate buf_id or slab_id")
-    unaliased, active, remat = sum(b.aligned_size_bytes for b in bufs), list(bufs), []
-    slots, peak = _allocate_compute_buffers(active)
-    if max_activation_bytes is not None:
-        while peak > max(0, int(max_activation_bytes)) and (victim := _select_remat_victim(active, slots, peak)) is not None:
-            remat.append(victim.buf_id)
-            active = [b for b in active if b.buf_id != victim.buf_id]
-            slots, peak = _allocate_compute_buffers(active)
-    s_slots, n_phys, hor = _allocate_wave_slabs(slabs, retire_guard_waves=retire_guard_waves)
-    return WaveArenaPlan(slots, s_slots, peak, unaliased, n_phys, hor, tuple(remat))
-
-
-def verify_wave_slab_safety(
-    plan: WaveArenaPlan,
-    buffer_lifetimes: Sequence[BufferLifetime],
-    slab_lifetimes: Sequence[WaveSlabLifetime] = (),
-    *,
-    retire_guard_waves: int = 1,
+    retire_guard_waves: int,
 ) -> tuple[bool, list[str]]:
     viols, guard = [], max(0, int(retire_guard_waves))
-    bmap, smap, ckpts = {b.buf_id: b for b in buffer_lifetimes}, {}, set(plan.checkpoint_ids)
-    for s in plan.buffer_slots:
-        if s.buf_id in smap:
-            viols.append(f"Duplicate ArenaSlotAssignment {s.buf_id!r}")
-            continue
-        smap[s.buf_id], lt = s, bmap.get(s.buf_id)
-        if s.byte_offset < 0 or s.size_bytes < 0 or s.byte_offset + s.size_bytes > plan.peak_activation_bytes:
-            viols.append(f"Bounds error for {s.buf_id!r}")
-        if lt and (s.byte_offset % max(1, lt.align_bytes) != 0 or s.size_bytes < lt.size_bytes or s.start_step > lt.def_step or s.end_step < lt.last_use_step):
-            viols.append(f"Invariant violation for {s.buf_id!r}")
-    viols.extend(f"Missing/evicted buffer {lt.buf_id!r}" for lt in buffer_lifetimes if lt.buf_id not in smap and (lt.buf_id not in ckpts or lt.pinned))
-    bs = list(plan.buffer_slots)
-    for i, a in enumerate(bs):
-        a0, a1 = (bmap[a.buf_id].def_step, bmap[a.buf_id].last_use_step) if a.buf_id in bmap else (a.start_step, a.end_step)
-        for b in bs[i + 1 :]:
-            b0, b1 = (bmap[b.buf_id].def_step, bmap[b.buf_id].last_use_step) if b.buf_id in bmap else (b.start_step, b.end_step)
-            if _steps_overlap(a0, a1, b0, b1) and _ranges_overlap(a.byte_offset, a.size_bytes, b.byte_offset, b.size_bytes):
-                viols.append(f"Compute buffer overlap {a.buf_id!r} vs {b.buf_id!r}")
-    sl_map, ss_map = {s.slab_id: s for s in slab_lifetimes}, {}
-    for ss in plan.slab_slots:
-        if ss.slab_id in ss_map:
-            viols.append(f"Duplicate WaveSlabSlotAssignment {ss.slab_id!r}")
-            continue
-        ss_map[ss.slab_id] = ss
-        if ss.physical_slab_idx < 0 or (plan.num_physical_slabs > 0 and ss.physical_slab_idx >= plan.num_physical_slabs):
-            viols.append(f"Slab {ss.slab_id!r} index out of range")
-        if (sl := sl_map.get(ss.slab_id)) and ss.retire_horizon_wave < int(sl.max_peer_retire_wave) + guard:
-            viols.append(f"Slab {ss.slab_id!r} retire horizon below guard")
-    viols.extend(f"Missing WaveSlabSlotAssignment {sl.slab_id!r}" for sl in slab_lifetimes if sl.slab_id not in ss_map)
-    ssl = list(plan.slab_slots)
-    for i, sa in enumerate(ssl):
-        pa, ra, sza = (int(sl_map[sa.slab_id].publish_wave), int(sl_map[sa.slab_id].max_peer_retire_wave), int(sl_map[sa.slab_id].size_bytes)) if sa.slab_id in sl_map else (int(sa.publish_wave), int(sa.retire_horizon_wave) - guard, 0)
-        for sb in ssl[i + 1 :]:
-            pb, rb, szb = (int(sl_map[sb.slab_id].publish_wave), int(sl_map[sb.slab_id].max_peer_retire_wave), int(sl_map[sb.slab_id].size_bytes)) if sb.slab_id in sl_map else (int(sb.publish_wave), int(sb.retire_horizon_wave) - guard, 0)
-            (ep, er), lp = ((pa, ra), pb) if (pa, ra) <= (pb, rb) else ((pb, rb), pa)
+    bmap = {b.buf_id: b for b in buffers}
+    for bid, (off, sz) in buf_assigns.items():
+        if off < 0 or sz < 0 or off + sz > peak:
+            viols.append(f"Bounds error for {bid!r}")
+        if (lt := bmap.get(bid)) and (off % max(1, lt.align_bytes) != 0 or sz < lt.size_bytes):
+            viols.append(f"Alignment/size violation for {bid!r}")
+    viols.extend(f"Missing/evicted buffer {lt.buf_id!r}" for lt in buffers if lt.buf_id not in buf_assigns and (lt.buf_id not in ckpts or lt.pinned))
+    placed = [(bmap[bid], off, sz) for bid, (off, sz) in buf_assigns.items() if bid in bmap]
+    for i, (la, oa, sza) in enumerate(placed):
+        for lb, ob, szb in placed[i + 1 :]:
+            if _steps_overlap(la.def_step, la.last_use_step, lb.def_step, lb.last_use_step) and _ranges_overlap(oa, sza, ob, szb):
+                viols.append(f"Buffer overlap {la.buf_id!r} vs {lb.buf_id!r}")
+    smap = {s.slab_id: s for s in slabs}
+    for sid, (pidx, _off, hor) in slab_assigns.items():
+        if pidx < 0 or (n_phys > 0 and pidx >= n_phys):
+            viols.append(f"Slab {sid!r} index out of range")
+        if (sl := smap.get(sid)) and hor < int(sl.max_peer_retire_wave) + guard:
+            viols.append(f"Slab {sid!r} retire horizon below guard")
+    viols.extend(f"Missing slab assignment {sl.slab_id!r}" for sl in slabs if sl.slab_id not in slab_assigns)
+    slist = list(slab_assigns.items())
+    for i, (sa_id, (pa_idx, oa, _ha)) in enumerate(slist):
+        sa = smap[sa_id]
+        for sb_id, (pb_idx, ob, _hb) in slist[i + 1 :]:
+            sb = smap[sb_id]
+            (ep, er), lp = ((int(sa.publish_wave), int(sa.max_peer_retire_wave)), int(sb.publish_wave)) if (int(sa.publish_wave), int(sa.max_peer_retire_wave)) <= (int(sb.publish_wave), int(sb.max_peer_retire_wave)) else ((int(sb.publish_wave), int(sb.max_peer_retire_wave)), int(sa.publish_wave))
             if (lp < er + guard) or (guard == 0 and lp <= ep):
-                if sa.physical_slab_idx == sb.physical_slab_idx:
-                    viols.append(f"Premature physical slab {sa.physical_slab_idx} reuse: {sa.slab_id!r} vs {sb.slab_id!r}")
-                elif _ranges_overlap(sa.byte_offset, sza, sb.byte_offset, szb):
-                    viols.append(f"Concurrent slab byte overlap {sa.slab_id!r} vs {sb.slab_id!r}")
+                if pa_idx == pb_idx:
+                    viols.append(f"Premature physical slab {pa_idx} reuse: {sa_id!r} vs {sb_id!r}")
+                elif _ranges_overlap(oa, int(sa.size_bytes), ob, int(sb.size_bytes)):
+                    viols.append(f"Concurrent slab byte overlap {sa_id!r} vs {sb_id!r}")
     return (not viols, viols)
-
-
-def infer_op_scratch_specs(
-    op_step: int, op_id: str, lowering_isa_value: str, *, batch: int = 1, m: int = 0, n: int = 0,
-    d_state: int = 0, head_dim: int = 0, q_len: int = 0, split_factor: int = 1,
-    needs_gate_up_scratch: bool = False, needs_fa4_lse_scratch: bool = False,
-    is_attention: bool = False, align_bytes: int = 256,
-) -> tuple[OpScratchSpec, ...]:
-    isa, b, sf = lowering_isa_value.strip().lower(), max(1, int(batch)), max(1, int(split_factor))
-    eff_q, eff_hd = (q_len if q_len > 0 else m), (head_dim if head_dim > 0 else n)
-    sr_attn = isa == "apple_air_split_reduce" and (is_attention or (m <= 0 and n <= 0 and q_len > 0 and head_dim > 0))
-    split_kv = isa in ("sm120_tc_splitkv_fa", "apple_air_nax_attn") or sr_attn
-    split_k = isa in ("sm120_tc_jit_splitk", "apple_air_nax_codec") or (isa == "apple_air_split_reduce" and not sr_attn)
-    c2_chunk = isa in ("sm120_c2_chunked", "apple_air_c2_chunked") and sf > 1 and d_state > 0
-    rules = (
-        (split_k and sf > 1 and m > 0 and n > 0, "splitk_partial", b * sf * m * n * 4),
-        (c2_chunk, "c2_chunk_a", b * sf * d_state * 4),
-        (c2_chunk, "c2_chunk_b", b * sf * d_state * 4),
-        (split_kv and sf > 1 and eff_q > 0 and eff_hd > 0, "splitkv_partial", b * sf * eff_q * eff_hd * 4),
-        (split_kv and sf > 1 and eff_q > 0 and eff_hd > 0, "splitkv_lse", b * sf * eff_q * 4),
-        (needs_gate_up_scratch and m > 0 and n > 0, "gate_up_scratch", b * m * n * 2),
-        (needs_fa4_lse_scratch and eff_q > 0, "fa4_lse", b * eff_q * 4),
-    )
-    return tuple(OpScratchSpec(f"__scratch_{op_id}_{p}", int(op_step), int(sz), p, int(align_bytes)) for ok, p, sz in rules if ok)
 
 
 def scratch_specs_to_lifetimes(specs: Sequence[OpScratchSpec]) -> tuple[BufferLifetime, ...]:
     return tuple(BufferLifetime(s.scratch_id, s.size_bytes, s.op_step, s.op_step, s.align_bytes, pinned=True) for s in specs if s.size_bytes > 0)
-
-
-def _try_reuse_allocated_arenas(
-    programs: Sequence[ProgramPageTableEntry],
-    g_bufs: Sequence[BufferLifetime],
-    g_slabs: Sequence[WaveSlabLifetime],
-    *,
-    max_activation_bytes: int | None,
-    retire_guard_waves: int,
-) -> WaveArenaPlan | None:
-    if not g_bufs and not g_slabs:
-        return WaveArenaPlan((), (), 0, 0, 0, 0, ())
-    if not programs or any(p.arena_plan is None for p in programs):
-        return None
-    if len(programs) > 1 and (g_slabs or any(_steps_overlap(pa.phase_start, pa.phase_end, pb.phase_start, pb.phase_end) for i, pa in enumerate(programs) for pb in programs[i + 1 :])):
-        return None
-    raw_slots: list[ArenaSlotAssignment] = []
-    raw_slabs: list[WaveSlabSlotAssignment] = []
-    peak = unaliased = n_phys = hor = 0
-    ckpts: list[str] = []
-    for prog in programs:
-        ap = prog.arena_plan
-        if ap is None:
-            return None
-        ps = int(prog.phase_start)
-        peak, unaliased = max(peak, int(ap.peak_activation_bytes)), unaliased + int(ap.unaliased_activation_bytes)
-        n_phys, hor = max(n_phys, int(ap.num_physical_slabs)), max(hor, int(ap.slab_horizon_waves))
-        ckpts.extend(f"{prog.program_id}::{cid}" for cid in ap.checkpoint_ids)
-        raw_slots.extend(
-            ArenaSlotAssignment(f"{prog.program_id}::{sl.buf_id}", sl.slot_index, int(sl.byte_offset), int(sl.size_bytes), ps + int(sl.start_step), ps + int(sl.end_step))
-            for sl in ap.buffer_slots
-        )
-        raw_slabs.extend(
-            WaveSlabSlotAssignment(f"{prog.program_id}::{ss.slab_id}", int(ss.physical_slab_idx), int(ss.byte_offset), ps + int(ss.publish_wave), ps + int(ss.retire_horizon_wave))
-            for ss in ap.slab_slots
-        )
-    if max_activation_bytes is not None and peak > max(0, int(max_activation_bytes)):
-        return None
-    off_idx = {o: i for i, o in enumerate(sorted({s.byte_offset for s in raw_slots}))}
-    cand = WaveArenaPlan(tuple(replace(s, slot_index=off_idx[s.byte_offset]) for s in raw_slots), tuple(raw_slabs), peak, unaliased, n_phys, hor, tuple(ckpts))
-    ok, _ = verify_wave_slab_safety(cand, g_bufs, g_slabs, retire_guard_waves=retire_guard_waves)
-    return cand if ok else None
 
 
 def pack_cooperative_page_table(
@@ -490,26 +369,34 @@ def pack_cooperative_page_table(
             g_bufs.append(replace(b, buf_id=gid, def_step=ps + int(b.def_step), last_use_step=ps + int(b.last_use_step)))
         for s in prog.slab_lifetimes:
             sh = replace(s, slab_id=f"{prog.program_id}::{s.slab_id}", publish_wave=ps + int(s.publish_wave), max_peer_retire_wave=ps + int(s.max_peer_retire_wave))
+            if sh.slab_id in s_by_id:
+                raise ValueError(f"Duplicate slab {sh.slab_id!r}")
             g_slabs.append(sh)
             s_by_id[sh.slab_id] = sh
+    unaliased = sum(b.aligned_size_bytes for b in g_bufs)
+    active, remat = list(g_bufs), list[str]()
+    buf_assigns, peak = _allocate_compute_buffers(active)
     max_act_b = max(0, int(max_total_bytes) - p_bytes) if max_total_bytes is not None else None
-    arena = _try_reuse_allocated_arenas(programs, g_bufs, g_slabs, max_activation_bytes=max_act_b, retire_guard_waves=retire_guard_waves)
-    if arena is None:
-        arena = pass_allocate_wave_arena_slots(g_bufs, g_slabs, retire_guard_waves=retire_guard_waves, max_activation_bytes=max_act_b)
-        ok, viols = verify_wave_slab_safety(arena, g_bufs, g_slabs, retire_guard_waves=retire_guard_waves)
-        if not ok:
-            raise RuntimeError("CooperativePageTablePlan verification failed: " + "; ".join(viols))
+    if max_act_b is not None:
+        while peak > max_act_b and (victim := _select_remat_victim(active, buf_assigns, peak)) is not None:
+            remat.append(victim.buf_id)
+            active = [b for b in active if b.buf_id != victim.buf_id]
+            buf_assigns, peak = _allocate_compute_buffers(active)
+    slab_assigns, n_phys, hor = _allocate_wave_slabs(g_slabs, retire_guard_waves=retire_guard_waves)
+    ok, viols = _verify_page_table_packing(buf_assigns, peak, g_bufs, set(remat), slab_assigns, n_phys, g_slabs, retire_guard_waves=retire_guard_waves)
+    if not ok:
+        raise RuntimeError("CooperativePageTablePlan verification failed: " + "; ".join(viols))
     pb_offs: dict[str, dict[str, int]] = {p.program_id: {} for p in programs}
-    for sl in arena.buffer_slots:
-        pid, orig = b_orig[sl.buf_id]
-        pb_offs[pid][orig] = p_bytes + int(sl.byte_offset)
-    t_peak = _align_up(arena.peak_activation_bytes, page_sz)
+    for gid, (off, _sz) in buf_assigns.items():
+        pid, orig = b_orig[gid]
+        pb_offs[pid][orig] = p_bytes + int(off)
+    t_peak = _align_up(peak, page_sz) if peak > 0 else 0
     s_base = p_bytes + t_peak
-    s_offs = {ss.slab_id: s_base + int(ss.byte_offset) for ss in arena.slab_slots}
-    s_end = max((int(ss.byte_offset) + max(256, _align_up(s_by_id[ss.slab_id].size_bytes, 256)) for ss in arena.slab_slots), default=0)
-    unaliased = int(arena.unaliased_activation_bytes)
+    s_offs = {sid: s_base + int(off) for sid, (_pidx, off, _hor) in slab_assigns.items()}
+    s_end = max((int(off) + max(256, _align_up(s_by_id[sid].size_bytes, 256)) for sid, (_pidx, off, _hor) in slab_assigns.items()), default=0)
     ratio = 1.0 if (unaliased == 0 and t_peak == 0) else float(unaliased) / float(max(1, t_peak))
-    return CooperativePageTablePlan(tuple(p.program_id for p in programs), page_sz, p_bytes, t_peak, s_base + _align_up(s_end, page_sz), unaliased, ratio, p_offs, pb_offs, s_offs, arena.checkpoint_ids)
+    remat_out = tuple(b_orig[gid][1] for gid in remat) if len(programs) == 1 else tuple(remat)
+    return CooperativePageTablePlan(tuple(p.program_id for p in programs), page_sz, p_bytes, t_peak, s_base + _align_up(s_end, page_sz), unaliased, ratio, p_offs, pb_offs, s_offs, remat_out, n_phys, hor)
 
 
 def pack_node_page_table(
@@ -533,9 +420,8 @@ def pack_node_page_table(
 
 
 __all__ = [
-    "ArenaSlotAssignment", "BufferLifetime", "CooperativePageTablePlan",
-    "NodePageTablePlan", "OpScratchSpec", "PersistentStatePort",
-    "ProgramPageTableEntry", "WaveArenaPlan", "WaveSlabLifetime", "WaveSlabSlotAssignment",
-    "infer_op_scratch_specs", "pack_cooperative_page_table", "pack_node_page_table",
-    "pass_allocate_wave_arena_slots", "scratch_specs_to_lifetimes", "verify_wave_slab_safety",
+    "BufferLifetime", "CooperativePageTablePlan", "NodePageTablePlan",
+    "OpScratchSpec", "PersistentStatePort", "ProgramPageTableEntry",
+    "WaveSlabLifetime", "pack_cooperative_page_table", "pack_node_page_table",
+    "scratch_specs_to_lifetimes",
 ]

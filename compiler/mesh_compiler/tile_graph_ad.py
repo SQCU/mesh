@@ -149,7 +149,7 @@ def _transfer_prog(ck: str, r: int, c: int, ws: int, wc: str, lin: bool, ia: Ten
     fold = tmi.MonoidFoldNode(f"transfer_{ck}_fold", "rank_blk", ws if red else 1, 1, mon, (tmi.MapCoordNode(f"transfer_{ck}", "X", ("row_idx", "col_idx"), "transfer", meta, tmi.AffineGuard.bounds(c)),))
     return TileMonoidProgram(f"transfer_{ck}_w{ws}_r{r}_c{c}", "transfer", 1, r, c, ws if red else 1, (tin,), fold, tmi.EpilogueNode(f"transfer_{ck}_ep", ("acc",) if red else ("out",), "transfer_epilogue", meta, tout), metadata=meta)
 
-def _adj_transfer(nd: IRNode, ck: str, ws: int, wc: str, lin: bool, r: int, c: int) -> tuple[str, ff.TileTransferEdge, CodecExpr, bool, ff.TileTransferGraph | None]:
+def _adj_transfer(nd: IRNode, ck: str, ws: int, wc: str, lin: bool, r: int, c: int) -> tuple[str, ff.TileTransferEdge, CodecExpr, bool]:
     a, rex, eed = nd.attrs, nd.attrs.get("wire_codec_expr"), nd.attrs.get("transfer_edge")
     if isinstance(eed, ff.TileTransferEdge):
         fe, bex = eed, (rex if isinstance(rex, CodecExpr) else eed.wire_codec.to_codec_expr())
@@ -161,8 +161,8 @@ def _adj_transfer(nd: IRNode, ck: str, ws: int, wc: str, lin: bool, r: int, c: i
         sb, db = str(a.get("src_basis", "had64" if (ihad and lin) else "id")), str(a.get("dst_basis", "had64" if (ihad and lin) else "id"))
         fe = ff.TileTransferEdge(f"{a.get('node_id', f'xfer_{ck}')}_edge", ff.Placement(0, int(a.get("src_rank", 0))), ff.Placement(0, int(a.get("dst_rank", 1 if ws > 1 else 0))), r, c, src_index_map=ff.TileIndexMap(sk), dst_index_map=ff.TileIndexMap(dk), wire_codec=wsp, monoid_kind=str(a.get("monoid_kind", "c0_add")).strip().lower() if red else "overwrite", src_basis=sb, dst_basis=db, skip_encode_fwht=bool(a.get("skip_encode_fwht", sb == "had64" and wsp.is_orthogonal and lin)), skip_decode_fwht=bool(a.get("skip_decode_fwht", db == "had64" and wsp.is_orthogonal and lin)))
     ar = ff.adjoint_tile_transfer_edge(fe); ae: ff.TileTransferEdge = ar[0] if isinstance(ar, tuple) else ar
-    adj_c = ff.adjoint_collective_op(ck); ack = adj_c[0] if isinstance(adj_c, tuple) else adj_c; rg = a.get("transfer_graph")
-    return ack, ae, (bex if isinstance(rex, CodecExpr) else ae.wire_codec.to_codec_expr()), bool(lin and (ae.wire_codec.is_orthogonal or ae.src_basis == "had64" or ae.dst_basis == "had64" or bool(a.get("egraph_wire_hadamard_legal", False)))), (ff.adjoint_tile_transfer_graph(rg) if isinstance(rg, ff.TileTransferGraph) else None)
+    adj_c = ff.adjoint_collective_op(ck); ack = adj_c[0] if isinstance(adj_c, tuple) else adj_c
+    return ack, ae, (bex if isinstance(rex, CodecExpr) else ae.wire_codec.to_codec_expr()), bool(lin and (ae.wire_codec.is_orthogonal or ae.src_basis == "had64" or ae.dst_basis == "had64" or bool(a.get("egraph_wire_hadamard_legal", False))))
 
 
 class _ReverseModeEmitter:
@@ -252,10 +252,9 @@ class _ReverseModeEmitter:
         ref = next((x for x in fwd.inputs if x), None) or next((x for x in fwd.outputs if x), None)
         _, r, c = _shape_rc(self.values[ref].shape if (ref and ref in self.values) else (), _u(fwd, 0, 1))
         if sov: r, c = max(1, int(sov[0])), max(1, int(sov[1]))
-        ack, ae, aex, ahad, ag = _adj_transfer(fwd, ck, ws, wc, lin, r, c)
+        ack, ae, aex, ahad = _adj_transfer(fwd, ck, ws, wc, lin, r, c)
         dx = self.reg(base, tmpl, shape=(r, c), dtype=int(fwd.mg_dtype)); dt = self.values[dx].mg_dtype; at = _mg_atom(dt)
         ba: dict[str, Any] = {"ad_phase": "bwd", "op_kind": "transfer", "node_id": self._nid(f"transfer_{ack}_{suf}"), "adjoint_of_transfer": True, "collective": True, "collective_kind": ack, "fwd_collective_kind": ck, "world_size": ws, "wire_codec": wc, "wire_codec_expr": aex, "transfer_edge": ae, "src_rank": int(ae.src.device_id), "dst_rank": int(ae.dst.device_id), "src_basis": ae.src_basis, "dst_basis": ae.dst_basis, "skip_encode_fwht": ae.skip_encode_fwht, "skip_decode_fwht": ae.skip_decode_fwht, "egraph_wire_hadamard_legal": ahad, "tile_program": _transfer_prog(ack, r, c, ws, wc, lin, at, at)}
-        if ag is not None: ba["transfer_graph"] = ag
         self._emit_bwd(IRNode(nir.MG_OP_ALLREDUCE if (ack == "all_reduce" or k not in _XFER_KINDS) else k, dt, [ig], [dx], [r * c, r, c, 0, 0, 0, 0, 0], attrs=ba), fwd=fwd)
         return dx
 
@@ -487,7 +486,7 @@ def _saved_acts(nodes: Sequence[IRNode], fwd_order: Sequence[str]) -> tuple[str,
     return tuple(nm for nm in fwd_order if nm in bin_)
 
 def _apply_remat(g: MeshIRGraph, arch: NodeArch, fwd_prod: Mapping[str, IRNode], fwd_order: Sequence[str], ext_in: Sequence[str], out_nms: Sequence[str], budget: int) -> tuple[MeshIRGraph, tuple[str, ...], int]:
-    evicted = set(compile_to_solved_tile_graph(g, arch, input_names=list(ext_in), output_names=list(out_nms), memory_budget_bytes=int(budget)).arena_plan.checkpoint_ids)
+    evicted = set(compile_to_solved_tile_graph(g, arch, input_names=list(ext_in), output_names=list(out_nms), memory_budget_bytes=int(budget)).page_table_plan.remat_checkpoints)
     if not evicted: return g, (), 0
     nodes, values = [_clone_node(nd) for nd in g.nodes], {k: dc_replace(v) for k, v in g.values.items()}
     saved, used = set(_saved_acts(nodes, fwd_order)), {str(nd.attrs["node_id"]) for nd in nodes if "node_id" in nd.attrs}
@@ -530,7 +529,7 @@ def differentiate_mesh_ir_graph(
     ir_graph: MeshIRGraph, *, wrt_inputs: Sequence[str] | None = None, output_names: Sequence[str] | None = None,
     node_arch: NodeArch | None = None, memory_budget_bytes: int | None = None,
 ) -> DifferentiatedGraphResult:
-    from .fx_lower import lift_mesh_ir_to_tile_graph
+    from .fx_lower import annotate_mesh_ir_with_tile_programs
     if memory_budget_bytes is not None and node_arch is None:
         raise ValueError("differentiate_mesh_ir_graph requires node_arch when memory_budget_bytes is specified")
     used: set[str] = set(); cnodes = []
@@ -538,7 +537,7 @@ def differentiate_mesh_ir_graph(
         nid = _uniq(str(nd.attrs.get("node_id") or nd.attrs.get("name") or f"fwd_{i}_{_classify(nd)}"), used)
         used.add(nid); cnodes.append(_clone_node(nd, {"ad_phase": "fwd", "node_id": nid}))
     cloned = ir_graph.derive(nodes=cnodes, values={k: dc_replace(v) for k, v in ir_graph.values.items()}, pass_log=list(ir_graph.pass_log), metadata=dict(ir_graph.metadata), pass_name="tile_graph_ad.clone")
-    lift_mesh_ir_to_tile_graph(cloned); fwd_cnt, topo = len(cloned.nodes), _topo_order(cloned)
+    annotate_mesh_ir_with_tile_programs(cloned); fwd_cnt, topo = len(cloned.nodes), _topo_order(cloned)
     if output_names is not None: outs = tuple(dict.fromkeys(str(nm) for nm in output_names))
     else:
         cons = {i for nd in cloned.nodes for i in nd.inputs if i is not None}

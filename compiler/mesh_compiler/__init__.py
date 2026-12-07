@@ -59,7 +59,7 @@ from .solver_ledger import (
 )
 from .tile_graph_ad import DifferentiatedGraphResult, differentiate_mesh_ir_graph
 from .wave_arena_ir import (
-    CooperativePageTablePlan, NodePageTablePlan, PersistentStatePort, WaveArenaPlan,
+    CooperativePageTablePlan, NodePageTablePlan, PersistentStatePort,
     pack_cooperative_page_table, pack_node_page_table,
 )
 
@@ -90,7 +90,7 @@ __all__ = [
     "SliceStratumOp", "SolvedTileEdge", "SolvedTileGraph", "SolvedTileOp",
     "SolverLedger", "SolverProperty", "SolverPropertyError", "SolverPropertyIgnoredError", "SolverPropertyLostError",
     "SparseOutlierSplit", "StreamLutCode", "SubspaceSplitSum", "TilingFeasibility",
-    "WaveArenaPlan", "WireCodecExpr",
+    "WireCodecExpr",
     "allow_compiler_frontend", "antithetic_fwht64_basis", "assert_no_numpy_in_tensor_namespace",
     "best_hw_operand_for_codec", "bulk_bpe_of", "calibrate_node_arch_from_points",
     "codec_expr_to_wire_codec_name",

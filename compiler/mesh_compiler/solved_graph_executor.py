@@ -262,7 +262,6 @@ class OutputEdgeLayout:
 
 @dataclass(frozen=True)
 class GraphMemoryLayout:
-    use_page_table: bool
     program_id: str | None
     prog_offsets: dict[str, int]
     persistent_offsets: dict[str, int]
@@ -282,39 +281,34 @@ class GraphMemoryLayout:
         if step_idx is not None and purpose in self.scratch_by_step.get(step_idx, {}): return self.scratch_by_step[step_idx][purpose]
         return can if (can := f"__scratch_{getattr(op, 'op_id', '')}_{purpose}") in self.scratch_spec_by_id else None
 
-def prepare_graph_memory_layout(solved: Any, *, param_tensors: Mapping[str, torch.Tensor], packed_weights: Any = None, page_table_plan: Any = None, program_id: str | None = None, pack_unmapped_ports_in_arena: bool = False, min_edge_bytes: int = 16, prefer_param_bytes: bool = False, missing_codomain_exc: type[Exception] = ValueError) -> GraphMemoryLayout:
+def prepare_graph_memory_layout(solved: Any, *, param_tensors: Mapping[str, torch.Tensor], packed_weights: Any = None, page_table_plan: Any = None, program_id: str | None = None, min_edge_bytes: int = 16, prefer_param_bytes: bool = False, missing_codomain_exc: type[Exception] = ValueError) -> GraphMemoryLayout:
     edges: Mapping[str, Any] = getattr(solved, "edges", None) or {}
-    ports, eff_pid, use_pt = tuple(getattr(solved, "persistent_state_ports", ()) or ()), program_id, page_table_plan is not None
+    ports, eff_pid = tuple(getattr(solved, "persistent_state_ports", ()) or ()), program_id
+    eff_pt = page_table_plan if page_table_plan is not None else getattr(solved, "page_table_plan", None)
+    if eff_pt is None:
+        raise ValueError("SolvedTileGraph missing global page_table_plan (private arenas are prohibited)")
+    coop_pt = getattr(eff_pt, "page_table", eff_pt)
     prog_off, pers_off, slab_off = dict[str, int](), dict[str, int](), dict[str, int]()
-    if use_pt:
-        coop_pt = getattr(page_table_plan, "page_table", page_table_plan)
-        if isinstance(raw_pbo := getattr(coop_pt, "program_buffer_offsets", None), Mapping) and raw_pbo:
-            pids = tuple(getattr(coop_pt, "program_ids", None) or tuple(raw_pbo.keys()))
-            if eff_pid is None:
-                if len(pids) != 1: raise ValueError(f"program_id required for multi-program page_table_plan (program_ids={pids!r})")
-                eff_pid = str(pids[0])
-            if eff_pid not in raw_pbo: raise KeyError(f"program_id {eff_pid!r} not found in page_table_plan.program_buffer_offsets (available: {sorted(raw_pbo.keys())!r})")
-            prog_off.update({str(k): int(v) for k, v in raw_pbo[eff_pid].items()})
-        if isinstance(raw_pers := getattr(coop_pt, "persistent_offsets", None), Mapping): pers_off.update({str(k): int(v) for k, v in raw_pers.items()})
-        if isinstance(raw_slabs := (getattr(page_table_plan, "slab_offsets", None) or getattr(coop_pt, "slab_offsets", None)), Mapping):
-            slab_off.update({str(k): int(v) for k, v in raw_slabs.items()})
-            for k, v in slab_off.items(): prog_off.setdefault(k, v)
-        total_bytes = int(getattr(page_table_plan, "total_page_table_bytes", 0) or getattr(coop_pt, "total_page_table_bytes", 0))
-    else:
-        prog_off = {**{str(k): int(a) for k, e in edges.items() if (a := int(getattr(e, "arena_offset_bytes", -1))) >= 0}, **{str(k): int(v) for k, v in (getattr(solved, "scratch_offsets", None) or {}).items() if int(v) >= 0}}
-        total_bytes = int(getattr(solved, "total_arena_bytes", 0) or 0)
+    if isinstance(raw_pbo := getattr(coop_pt, "program_buffer_offsets", None), Mapping) and raw_pbo:
+        pids = tuple(getattr(coop_pt, "program_ids", None) or tuple(raw_pbo.keys()))
+        if eff_pid is None:
+            if len(pids) != 1: raise ValueError(f"program_id required for multi-program page_table_plan (program_ids={pids!r})")
+            eff_pid = str(pids[0])
+        if eff_pid not in raw_pbo: raise KeyError(f"program_id {eff_pid!r} not found in page_table_plan.program_buffer_offsets (available: {sorted(raw_pbo.keys())!r})")
+        prog_off.update({str(k): int(v) for k, v in raw_pbo[eff_pid].items()})
+    if isinstance(raw_pers := getattr(coop_pt, "persistent_offsets", None), Mapping): pers_off.update({str(k): int(v) for k, v in raw_pers.items()})
+    if isinstance(raw_slabs := (getattr(eff_pt, "slab_offsets", None) or getattr(coop_pt, "slab_offsets", None)), Mapping):
+        slab_off.update({str(k): int(v) for k, v in raw_slabs.items()})
+        for k, v in slab_off.items(): prog_off.setdefault(k, v)
+    total_bytes = int(getattr(eff_pt, "total_page_table_bytes", 0) or getattr(coop_pt, "total_page_table_bytes", 0))
     eb = lambda nm: resolve_edge_bytes(nm, edges, param_tensors, packed_weights=packed_weights, min_bytes=min_edge_bytes, prefer_param_bytes=prefer_param_bytes)  # noqa: E731
-    port_sizes, wb_pairs, cur_off = dict[str, int](), list[tuple[str, str, int]](), (align_up(total_bytes) if total_bytes > 0 else 0)
+    port_sizes, wb_pairs = dict[str, int](), list[tuple[str, str, int]]()
     for p in ports:
         pid, in_e, out_e = str(p.port_id), edges.get(p.in_edge), edges.get(p.out_edge)
         in_b, out_b = (eb(p.in_edge) if in_e is not None else 0), (eb(p.out_edge) if out_e is not None else 0)
-        psz = port_sizes[pid] = max(int(getattr(p, "size_bytes", 0)), in_b, out_b, ARENA_ALIGN_BYTES)
-        if not use_pt and pack_unmapped_ports_in_arena:
-            if p.in_edge in prog_off or p.out_edge in prog_off: pers_off[pid] = prog_off[p.in_edge] if p.in_edge in prog_off else prog_off[p.out_edge]
-            else: pers_off[pid], cur_off = cur_off, align_up(cur_off + psz)
+        port_sizes[pid] = max(int(getattr(p, "size_bytes", 0)), in_b, out_b, ARENA_ALIGN_BYTES)
         if in_e is not None and out_e is not None and p.in_edge != p.out_edge:
             wb_pairs.append((str(p.out_edge), str(p.in_edge), min(int(getattr(in_e, "nbytes", in_b)), int(getattr(out_e, "nbytes", out_b)))))
-    if not use_pt and pack_unmapped_ports_in_arena and ports: total_bytes = max(total_bytes, cur_off)
     port_ins = {str(p.in_edge) for p in ports}
     user_inputs = tuple(str(nm) for nm in (getattr(solved, "input_edges", ()) or ()) if nm not in param_tensors and str(nm) not in port_ins)
     out_layouts: list[OutputEdgeLayout] = []
@@ -327,7 +321,7 @@ def prepare_graph_memory_layout(solved: Any, *, param_tensors: Mapping[str, torc
     for sp in getattr(solved, "scratch_specs", ()) or ():
         sc_by_id[str(sp.scratch_id)] = sp
         sc_by_step.setdefault(int(sp.op_step), {})[str(sp.purpose)] = str(sp.scratch_id)
-    return GraphMemoryLayout(use_pt, eff_pid, prog_off, pers_off, slab_off, total_bytes, ports, port_sizes, tuple(wb_pairs), user_inputs, tuple(out_layouts), sc_by_id, sc_by_step)
+    return GraphMemoryLayout(eff_pid, prog_off, pers_off, slab_off, total_bytes, ports, port_sizes, tuple(wb_pairs), user_inputs, tuple(out_layouts), sc_by_id, sc_by_step)
 
 class BaseSolvedGraphExecutor:
     """Shared validation and factory helpers for flat ``SolvedTileGraph`` executors."""
