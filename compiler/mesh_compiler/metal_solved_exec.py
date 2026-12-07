@@ -773,20 +773,25 @@ def _build_tile_air(op: SolvedTileOp, art: LoweredDispatchArtifact, prog: TileMo
         ]
     rep = art.air_reports[0]
     wg = max(1, int(rep.max_wg_size))
+    p_meta = dict(prog.metadata)
+    raw_rp = p_meta.get("radix_pack", (1, 1))
+    rp_rows = max(1, int(raw_rp[0])) if isinstance(raw_rp, (tuple, list)) and len(raw_rp) == 2 else 1
     if rep.uses_simdgroup_matrix:
         tm, tn = max(8, int(rep.tile_m)), max(8, int(rep.tile_n))
         grid = (ceil_div(m, tm), ceil_div(n, tn), b) if rep.monoid_kind == "sum" else (ceil_div(m, tm), b, 1)
-    elif prog.kind == "rms_norm" or rep.monoid_kind in ("online_lse", "welford", "online_softmax"):
+    elif prog.kind == "rms_norm":
+        grid = (ceil_div(m, rp_rows), b, 1)
+    elif rep.monoid_kind in ("online_lse", "welford", "online_softmax"):
         grid = (m, b, 1)
     elif prog.kind == "rope":
         grid = (ceil_div(max(1, n // 2), wg), b * m, 1)
     elif prog.kind == "repr_convert":
         is_v4 = bool(op.plan.use_vec_4sg) if op.plan is not None else bool(rep.launch_contract and rep.launch_contract.required_block_dim and int(rep.launch_contract.required_block_dim[0]) == 128)
-        grid = (b * m, 1, 1) if str(dict(prog.metadata).get("scale_mode", "")).strip().lower() == "per_row" else (ceil_div(ceil_div(n, 64), 4) if is_v4 else ceil_div(n, 64), b * m, 1)
+        grid = (b * m, 1, 1) if str(p_meta.get("scale_mode", "")).strip().lower() == "per_row" else (ceil_div(ceil_div(n, 64), 4) if is_v4 else ceil_div(n, 64), b * m, 1)
     elif prog.kind == "pointwise" and any(ak == "gid_u1" for ak, _, _ in rep.arg_schema):
         grid = (ceil_div(b * m * n, wg), 1, 1)
     elif prog.kind == "pointwise" and any(ak == "group_u2" for ak, _, _ in rep.arg_schema):
-        grid = (b * m, 1, 1)
+        grid = (ceil_div(b * m, rp_rows), 1, 1)
     elif prog.kind in ("pointwise", "vector", "recurrent_carry"):
         grid = (ceil_div(n, 64), b * m, 1)
     elif rep.indirect_mode == "grouped_moe":
@@ -941,17 +946,20 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
     def _lower_graph_with_transfers(self, solved: SolvedTileGraph, node: NodeArch) -> LoweredSolvedGraph:
         if self.world_size == 1:
             solved = replace(solved, ops=tuple(
-                replace(op, tile_program=replace(op.tile_program, metadata=tuple((k, v) for k, v in op.tile_program.metadata if k != "direct_ring_publish")))
-                if (op.tile_program is not None and dict(op.tile_program.metadata).get("direct_ring_publish")) else op for op in solved.ops
+                replace(op, tile_program=replace(op.tile_program, metadata=tuple((k, v) for k, v in op.tile_program.metadata if k not in ("direct_ring_publish", "publish_wire_codec"))))
+                if (op.tile_program is not None and (dict(op.tile_program.metadata).get("direct_ring_publish") or dict(op.tile_program.metadata).get("publish_wire_codec"))) else op for op in solved.ops
             ))
         if not any(op.op_kind in TRANSFER_OP_KINDS for op in solved.ops):
             return lower_solved_tile_graph(solved, node)
         fused_ids, comp_ops, updated_by_id = set(self._fused_producer_map.values()), list[SolvedTileOp](), dict[str, SolvedTileOp]()
+        prod_to_xfer = {pid: xid for xid, pid in self._fused_producer_map.items()}
         for op in solved.ops:
             if op.op_kind in TRANSFER_OP_KINDS:
                 continue
             if op.op_id in fused_ids and op.tile_program is not None:
-                op = replace(op, tile_program=replace(op.tile_program, metadata=tuple((k, v) for k, v in op.tile_program.metadata if k != "direct_ring_publish") + (("direct_ring_publish", True),)))
+                xid = prod_to_xfer.get(op.op_id, "")
+                pub_wc = str(solved.solver_ledger.get("publish_wire_codec", op.op_id) or (solved.solver_ledger.get("wire_codec", xid) if xid else "") or "bf16").strip().lower()
+                op = replace(op, tile_program=replace(op.tile_program, metadata=tuple((k, v) for k, v in op.tile_program.metadata if k not in ("direct_ring_publish", "publish_wire_codec")) + (("direct_ring_publish", True), ("publish_wire_codec", pub_wc))))
             comp_ops.append(op)
             updated_by_id[op.op_id] = op
         comp = lower_solved_tile_graph(replace(solved, ops=tuple(comp_ops)), node)
@@ -1084,12 +1092,12 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
             self._direct_ring = Mesh0DirectRingSession(self.device, rank=self.rank, world_size=self.world_size, comm_id=self._comm_id, graph_sig=sig, gpu_cores=max(8, int(self.node_arch.total_cus)), gen_slots=self._gen_slots, total_crossings=max(1, sum(1 for op in self.solved_tile_graph.ops if op.op_kind in TRANSFER_OP_KINDS)))
         return self._direct_ring
 
-    def _emit_aot_crossing(self, session: Any, crossing: Any, *, op_id: str, isa: LoweringISA, role_tag: str, dtype_str: str, monoid_kind: str, wire_codec: str, tx_buf: MetalBuffer, tx_off: int, dst_buf: MetalBuffer, dst_off: int, local_cached: bool, sharded_tx: bool, chain_pub: bool, emit_kick: bool, emit_await: bool, await_grid_x: int, local_in_buf: MetalBuffer | None = None, local_in_off: int = 0) -> list[_MetalKernelDispatch]:
+    def _emit_aot_crossing(self, session: Any, crossing: Any, *, op_id: str, isa: LoweringISA, role_tag: str, dtype_str: str, monoid_kind: str, wire_codec: str, tx_buf: MetalBuffer, tx_off: int, dst_buf: MetalBuffer, dst_off: int, local_cached: bool, sharded_tx: bool, chain_pub: bool, emit_kick: bool, emit_await: bool, await_grid_x: int, local_in_buf: MetalBuffer | None = None, local_in_off: int = 0, out_basis: str = "id", out_scale_buf: MetalBuffer | None = None, out_scale_off: int = 0) -> list[_MetalKernelDispatch]:
         from .metal_direct_ring import build_transfer_bindings, compile_mesh0_aot_collective_metallib
-        blob, (kick_nm, fold_nm) = compile_mesh0_aot_collective_metallib(dtype=dtype_str, monoid_kind=monoid_kind, await_mode=crossing.await_mode, n_peers=crossing.n_peers, local_cached=local_cached, sharded_tx=sharded_tx, chain_pub=chain_pub, wire_codec=wire_codec, sync_contract=getattr(crossing, "sync_contract", None), validate=True)
+        blob, (kick_nm, fold_nm) = compile_mesh0_aot_collective_metallib(dtype=dtype_str, monoid_kind=monoid_kind, await_mode=crossing.await_mode, n_peers=crossing.n_peers, local_cached=local_cached, sharded_tx=sharded_tx, chain_pub=chain_pub, wire_codec=wire_codec, out_basis=out_basis, sync_contract=getattr(crossing, "sync_contract", None), validate=True)
         pmap = self.device.compile_metallib_pipelines(blob, (kick_nm, fold_nm), target_arch=self.node_arch.sku_id, toolchain_hash="mesh0_aot_v2")
         self._pipelines.extend(pmap.values())
-        kick_gen, fold_gen = build_transfer_bindings(session, crossing, in_buf=tx_buf, in_off=tx_off, out_buf=dst_buf, out_off=dst_off, local_cached=local_cached, chain_pub=chain_pub, local_in_buf=local_in_buf, local_in_off=local_in_off)
+        kick_gen, fold_gen = build_transfer_bindings(session, crossing, in_buf=tx_buf, in_off=tx_off, out_buf=dst_buf, out_off=dst_off, local_cached=local_cached, chain_pub=chain_pub, local_in_buf=local_in_buf, local_in_off=local_in_off, out_scale_buf=out_scale_buf, out_scale_off=out_scale_off)
         tg_x = 256 if wire_codec in ("had8", "had6_pk") else 32
         return [
             *([_MetalKernelDispatch(f"{op_id}__stage_kick", isa, pmap[kick_nm], (crossing.tx_pages, 1, 1), (tg_x, 1, 1), kick_gen[0], label=f"aot_stage_kick_{role_tag}", gen_buffer_bindings=kick_gen)] if emit_kick else ()),
@@ -1138,9 +1146,17 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
         session = self._ensure_direct_ring_session()
         dtype_str = "fp32" if edge_torch_dtype(op.in_state) == torch.float32 else "bf16"
         elem_b = 4 if dtype_str == "fp32" else 2
+        out_is_fwht64_i8 = bool(op.out_state.is_fwht64 and op.out_state.is_i8)
+        out_is_fwht64_bf16 = bool(op.out_state.is_fwht64 and op.out_state.is_bf16)
+        in_se, out_se = ctx.solved.edges.get(op.in_edges[0]), ctx.solved.edges.get(op.out_edges[0])
+        logical_elems = max(1, int(out_se.num_elems) if (ck == "reducescatter" and out_se is not None) else (int(in_se.num_elems) if in_se is not None else (min(in_b.nbytes, out_b.nbytes) // elem_b)))
+        out_sc_b: _BufBinding | None = None
+        if out_is_fwht64_i8:
+            sc_nm = op.out_edges[1] if len(op.out_edges) >= 2 else f"{op.out_edges[0]}__row_scale"
+            out_sc_b = ctx.edge_bindings.get(sc_nm) or ctx.alloc_extra(max(ARENA_ALIGN_BYTES, ((logical_elems + 63) // 64) * 4))
         if len(cexec.stages) > 1:
             row_bytes, out_d = max(elem_b, int(cexec.row_bytes)), list[_MetalKernelDispatch]()
-            for st in cexec.stages:
+            for st_i, st in enumerate(cexec.stages):
                 st_id, sh_bytes = f"{op.op_id}__s{st.stage_idx}_{st.role}", max(elem_b, int(st.shard_bytes))
                 rx_off_b, tx_off_b = int(st.row_offset) * row_bytes, int(st.tx_row_offset) * row_bytes
                 crossing = session.register_crossing(op_id=st_id, stage_plan=st, fused_producer_op_id=None, total_elems=max(1, sh_bytes // elem_b), dtype_str=dtype_str, monoid_kind=mk, grid_x=int(st.shard_pages), grid_y=1, in_bytes=sh_bytes, out_bytes=sh_bytes, participants=cexec.participants)
@@ -1154,10 +1170,14 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                         out_d.append(_MetalKernelDispatch(f"{st_id}__bye_copy", op.lowering_isa, None, (1, 1, 1), (1, 1, 1), ((0, loc_buf_s, loc_off_s), (1, dst_buf_s, dst_off_s)), blit_step=_MetalBlitStep(loc_buf_s, loc_off_s, dst_buf_s, dst_off_s, sh_bytes), label=f"aot_bye_copy_{st.role}"))
                     continue
                 st_wc = str(getattr(st, "wire_codec", wire_codec) or "bf16").strip().lower()
-                out_d.extend(self._emit_aot_crossing(session, crossing, op_id=st_id, isa=op.lowering_isa, role_tag=str(st.role), dtype_str=dtype_str, monoid_kind=mk, wire_codec=st_wc, tx_buf=tx_buf_s, tx_off=tx_off_s, dst_buf=dst_buf_s, dst_off=dst_off_s, local_cached=(loc_off_s % (2 if st_wc in ("had8", "had6_pk") else 8)) == 0, sharded_tx=False, chain_pub=False, emit_kick=bool(crossing.has_tx), emit_await=crossing.await_mode != "noop", await_grid_x=crossing.pages_per_frame, local_in_buf=loc_buf_s, local_in_off=loc_off_s))
+                st_fwht_i8 = out_is_fwht64_i8 and (st_i == len(cexec.stages) - 1) and st_wc in ("had8", "had6_pk") and out_sc_b is not None
+                st_fwht_bf16 = out_is_fwht64_bf16 and (st_i == len(cexec.stages) - 1) and st_wc in ("had8", "had6_pk")
+                st_ob = "fwht64_i8" if st_fwht_i8 else ("fwht64_bf16" if st_fwht_bf16 else "id")
+                out_d.extend(self._emit_aot_crossing(session, crossing, op_id=st_id, isa=op.lowering_isa, role_tag=str(st.role), dtype_str=dtype_str, monoid_kind=mk, wire_codec=st_wc, tx_buf=tx_buf_s, tx_off=tx_off_s, dst_buf=dst_buf_s, dst_off=dst_off_s if not st_fwht_i8 else (out_b.offset + rx_off_b // elem_b), local_cached=(loc_off_s % (2 if st_wc in ("had8", "had6_pk") else 8)) == 0, sharded_tx=False, chain_pub=False, emit_kick=bool(crossing.has_tx), emit_await=crossing.await_mode != "noop", await_grid_x=crossing.pages_per_frame, local_in_buf=loc_buf_s, local_in_off=loc_off_s, out_basis=st_ob, out_scale_buf=(out_sc_b.buf if st_fwht_i8 and out_sc_b is not None else None), out_scale_off=(out_sc_b.offset + (rx_off_b // (elem_b * 64)) * 4 if st_fwht_i8 and out_sc_b is not None else 0)))
             return out_d, edge
 
-        st0, total_elems = cexec.stages[0], max(1, min(in_b.nbytes, out_b.nbytes) // elem_b)
+        st0, total_elems = cexec.stages[0], logical_elems
+        reg_out_bytes = (total_elems * elem_b) if out_is_fwht64_i8 else out_b.nbytes
         pub_ok = ck in ("allreduce", "allgather", "broadcast", "p2p")
         fused_id = self._fused_producer_map.get(op.op_id) if pub_ok else None
         chain_id = self._chained_transfer_map.get(op.op_id) if pub_ok else None
@@ -1166,21 +1186,24 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
             p_disp = dispatches[p_idx]
             rm = p_disp.isa in (LoweringISA.APPLE_AIR_NAX_FULLK, LoweringISA.APPLE_AIR_NAX_KS4, LoweringISA.APPLE_AIR_NAX_CODEC, LoweringISA.APPLE_AIR_SPLIT_REDUCE, LoweringISA.APPLE_AIR_SG8X8, LoweringISA.APPLE_AIR_SIMT)
             gx, gy = (int(p_disp.grid[0]), int(p_disp.grid[1])) if rm else (int(p_disp.grid[1]), int(p_disp.grid[0]))
-            crossing = session.register_crossing(op_id=op.op_id, stage_plan=st0, fused_producer_op_id=fused_id, total_elems=total_elems, dtype_str=dtype_str, monoid_kind=mk, grid_x=gx, grid_y=gy, in_bytes=in_b.nbytes, out_bytes=out_b.nbytes, participants=cexec.participants)
+            crossing = session.register_crossing(op_id=op.op_id, stage_plan=st0, fused_producer_op_id=fused_id, total_elems=total_elems, dtype_str=dtype_str, monoid_kind=mk, grid_x=gx, grid_y=gy, in_bytes=in_b.nbytes, out_bytes=reg_out_bytes, participants=cexec.participants)
             self._patch_producer_publish(dispatches, p_idx, p_op, ctx, session, crossing, is_chained=False)
         elif chain_id is not None and chain_id in op_pos:
             fused_id, (p_idx, p_op) = chain_id, op_pos[chain_id]
-            crossing = session.register_crossing(op_id=op.op_id, stage_plan=st0, fused_producer_op_id=chain_id, total_elems=total_elems, dtype_str=dtype_str, monoid_kind=mk, grid_x=int(dispatches[p_idx].grid[0]), grid_y=1, in_bytes=in_b.nbytes, out_bytes=out_b.nbytes, participants=cexec.participants)
+            crossing = session.register_crossing(op_id=op.op_id, stage_plan=st0, fused_producer_op_id=chain_id, total_elems=total_elems, dtype_str=dtype_str, monoid_kind=mk, grid_x=int(dispatches[p_idx].grid[0]), grid_y=1, in_bytes=in_b.nbytes, out_bytes=reg_out_bytes, participants=cexec.participants)
             self._patch_producer_publish(dispatches, p_idx, p_op, ctx, session, crossing, is_chained=True)
         else:
             fused_id = None
-            crossing = session.register_crossing(op_id=op.op_id, stage_plan=st0, fused_producer_op_id=None, total_elems=total_elems, dtype_str=dtype_str, monoid_kind=mk, grid_x=max(1, int(st0.shard_pages)), grid_y=1, in_bytes=in_b.nbytes, out_bytes=out_b.nbytes, participants=cexec.participants)
+            crossing = session.register_crossing(op_id=op.op_id, stage_plan=st0, fused_producer_op_id=None, total_elems=total_elems, dtype_str=dtype_str, monoid_kind=mk, grid_x=max(1, int(st0.shard_pages)), grid_y=1, in_bytes=in_b.nbytes, out_bytes=reg_out_bytes, participants=cexec.participants)
         local_in_off = (self.rank * crossing.shard_bytes) if ck in ("reducescatter", "all_to_all") else 0
         st0_wc = str(getattr(st0, "wire_codec", wire_codec) or "bf16").strip().lower()
         local_cached = False if st0_wc in ("had8", "had6_pk") else ((fused_id is None) and (((in_b.offset + local_in_off) % 8) == 0))
         chain_pub = op.op_id in self._chain_pub_ops
+        use_fwht_i8 = out_is_fwht64_i8 and st0_wc in ("had8", "had6_pk") and not chain_pub and out_sc_b is not None
+        use_fwht_bf16 = out_is_fwht64_bf16 and st0_wc in ("had8", "had6_pk") and not chain_pub
+        out_b_mode = "fwht64_i8" if use_fwht_i8 else ("fwht64_bf16" if use_fwht_bf16 else "id")
         skip_copy = crossing.await_mode == "copy_local" and not chain_pub and fused_id is None and in_b.buf is out_b.buf and in_b.offset == out_b.offset
-        return self._emit_aot_crossing(session, crossing, op_id=op.op_id, isa=op.lowering_isa, role_tag=ck, dtype_str=dtype_str, monoid_kind=mk, wire_codec=st0_wc, tx_buf=in_b.buf, tx_off=in_b.offset, dst_buf=out_b.buf, dst_off=out_b.offset, local_cached=local_cached, sharded_tx=bool(crossing.sharded_tx), chain_pub=chain_pub, emit_kick=bool(crossing.has_tx and fused_id is None), emit_await=not skip_copy, await_grid_x=(self.world_size * crossing.pages_per_frame) if crossing.await_mode == "gather" else crossing.pages_per_frame), edge
+        return self._emit_aot_crossing(session, crossing, op_id=op.op_id, isa=op.lowering_isa, role_tag=ck, dtype_str=dtype_str, monoid_kind=mk, wire_codec=st0_wc, tx_buf=in_b.buf, tx_off=in_b.offset, dst_buf=out_b.buf, dst_off=out_b.offset, local_cached=local_cached, sharded_tx=bool(crossing.sharded_tx), chain_pub=chain_pub, emit_kick=bool(crossing.has_tx and fused_id is None), emit_await=not skip_copy, await_grid_x=(self.world_size * crossing.pages_per_frame) if crossing.await_mode == "gather" else crossing.pages_per_frame, out_basis=out_b_mode, out_scale_buf=(out_sc_b.buf if use_fwht_i8 and out_sc_b is not None else None), out_scale_off=(out_sc_b.offset if use_fwht_i8 and out_sc_b is not None else 0)), edge
 
     @property
     def direct_ring_summary(self) -> dict[str, Any]:

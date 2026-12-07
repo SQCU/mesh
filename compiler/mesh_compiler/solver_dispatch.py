@@ -17,7 +17,8 @@ from .solver_ledger import EMPTY_SOLVER_LEDGER, SolverLedger, require_solver_led
 from .tile_monoid_ir import (
     CanonicalEpiloguePlan, ContractNode, LoweringISA, MapCoordNode, ParetoTilePlan, TileMonoidProgram,
     _extract_mixed_stratum_dims, is_apple_gpu_node, pass_elaborate_multi_stratum_domains,
-    pass_select_pareto_tile_plans, pass_split_reduction_axis, resolve_canonical_epilogue,
+    pass_select_pareto_tile_plans, pass_split_reduction_axis, project_codec_physical_profile,
+    resolve_canonical_epilogue,
 )
 from .vreg_verifier import KernelLaunchContract
 
@@ -154,17 +155,18 @@ def _validate_restricted_epilogue(
 def _emit_apple_air_nax_gemm(prog: TileMonoidProgram, plan: ParetoTilePlan, node: NodeArch, *, ks4: bool) -> LoweredDispatchArtifact:
     from .air_emitter import AirModuleBuilder, compile_air_metallib
     isa, cap = (LoweringISA.APPLE_AIR_NAX_KS4 if ks4 else LoweringISA.APPLE_AIR_NAX_FULLK), _require_air_cap(node)
-    sram_b, pub_mode = int(node.primary_cu.usable_sram_bytes), bool(dict(prog.metadata).get("direct_ring_publish", False))
+    meta = dict(prog.metadata)
+    sram_b, pub_mode, pwc = int(node.primary_cu.usable_sram_bytes), bool(meta.get("direct_ring_publish", False)), str(meta.get("publish_wire_codec", "bf16") or "bf16").strip().lower()
     a_atom, b_atom = _nax_atom(prog.inputs[0].primary_atom), _nax_atom(prog.inputs[1].primary_atom)
     ep_spec = _validate_restricted_epilogue(prog, isa, allow_scalar_only=True)
     mb, sfx = AirModuleBuilder(cap, module_name="mesh_solver_nax_ks4" if ks4 else "mesh_solver_nax_fullk"), _ep_suffix(ep_spec, pub_mode)
     if ks4:
         _check_in(plan.bm, (32,), "bm", isa); _check_in(plan.bn, (32,), "bn", isa); _check_in(plan.num_subgroups, (4,), "num_subgroups", isa); _check_in(plan.split_factor, (4,), "split_factor", isa)
-        spec = mb.emit_nax_ks4_32x32_gemm(f"air_nax_ks4_{prog.name}_32x32{sfx}", K=int(prog.k), N=int(prog.n), atom_a=a_atom, atom_b=b_atom, M_exact=int(prog.m), pub_mode=pub_mode, epilogue_spec=ep_spec, plan=plan, sram_budget_bytes=sram_b)
+        spec = mb.emit_nax_ks4_32x32_gemm(f"air_nax_ks4_{prog.name}_32x32{sfx}", K=int(prog.k), N=int(prog.n), atom_a=a_atom, atom_b=b_atom, M_exact=int(prog.m), pub_mode=pub_mode, publish_wire_codec=pwc, epilogue_spec=ep_spec, plan=plan, sram_budget_bytes=sram_b)
     else:
         bm, bn, nsg = _check_in(plan.bm, (16, 32, 64, 128), "bm", isa), _check_in(plan.bn, (16, 32, 64, 128), "bn", isa), _check_range(plan.num_subgroups, 1, 4, "num_subgroups", isa)
         _check_in(plan.split_factor, (1,), "split_factor", isa)
-        spec = mb.emit_nax_fullk_gemm(f"air_nax_fullk_{prog.name}_{bm}x{bn}_sg{nsg}{sfx}", K=int(prog.k), N=int(prog.n), BM=bm, BN=bn, atom_a=a_atom, atom_b=b_atom, nsg=nsg, M_exact=int(prog.m), pub_mode=pub_mode, epilogue_spec=ep_spec, plan=plan)
+        spec = mb.emit_nax_fullk_gemm(f"air_nax_fullk_{prog.name}_{bm}x{bn}_sg{nsg}{sfx}", K=int(prog.k), N=int(prog.n), BM=bm, BN=bn, atom_a=a_atom, atom_b=b_atom, nsg=nsg, M_exact=int(prog.m), pub_mode=pub_mode, publish_wire_codec=pwc, epilogue_spec=ep_spec, plan=plan)
     art = _air_artifact(isa, prog, plan, node, compile_air_metallib(mb.build_ir(), cap, validate=True), specs=(spec,))
     return replace(art, metadata=art.metadata + (("direct_ring_publish", True),)) if pub_mode else art
 
@@ -240,12 +242,6 @@ def _emit_apple_air_nax_mixed_stratum(prog: TileMonoidProgram, plan: ParetoTileP
         spec = mb.add_mixed_stratum_contraction_air(f"air_nax_mixed_{prog.name}_kb{k_bf16}_kq{k_q}_q{q_bits}_{bm}x{bn}_sg{nsg}", M=int(prog.m), N=int(prog.n), K_bf16=k_bf16, K_q=k_q, q_bits=q_bits, scale=scale, BM=bm, BN=bn, nsg=nsg, bk_step=int(plan.bk), sram_budget_bytes=sram_b, plan=plan)
     return _air_artifact(isa, prog, plan, node, compile_air_metallib(mb.build_ir(), cap, validate=True), specs=(spec,))
 
-def _resolve_apple_i8_codec_layout(weight_codec: Any, k_dim: int, *, skip_fwht: bool) -> tuple[str, int]:
-    from .tile_monoid_ir import _apple_i8_codec_geom
-    if (geom := _apple_i8_codec_geom(weight_codec, int(k_dim), skip_fwht=skip_fwht)) is None:
-        raise ValueError(f"Unsupported weight_codec={weight_codec!r} (K={k_dim}) for APPLE_AIR_NAX_CODEC i8 image")
-    return geom
-
 def _emit_apple_nax_codec(prog: TileMonoidProgram, plan: ParetoTilePlan, node: NodeArch) -> LoweredDispatchArtifact:
     from .air_emitter import AirModuleBuilder, compile_air_metallib
     from .codec_algebra import resolve_k_axis_block_split_strata
@@ -258,18 +254,36 @@ def _emit_apple_nax_codec(prog: TileMonoidProgram, plan: ParetoTilePlan, node: N
     if prog.batch != 1 or (int(prog.k) % 64) != 0 or (bn % nsg) != 0 or trans_a or not trans_b:
         raise ValueError(f"Infeasible {isa.value} geometry: batch={prog.batch}, K={prog.k}, BN={bn}, nsg={nsg}, trans_a={trans_a}, trans_b={trans_b}; refusing silent SIMT fallback")
     ep_spec, cap, sram_b, pub_mode = _validate_restricted_epilogue(prog, isa, allow_scalar_only=True), _require_air_cap(node), int(node.primary_cu.usable_sram_bytes), bool(meta.get("direct_ring_publish", False))
+    pwc = str(meta.get("publish_wire_codec", "bf16") or "bf16").strip().lower()
     mb, sfx, exec_cd = AirModuleBuilder(cap, module_name="mesh_solver_nax_codec"), _ep_suffix(ep_spec, pub_mode), str(plan.exec_codomain).strip().lower()
     extra_md: tuple[tuple[str, Any], ...] = (("direct_ring_publish", True),) if pub_mode else ()
+    profile = project_codec_physical_profile(prog.weight_codec, node, skip_fwht=skip_fwht, act_atom=(prog.inputs[0].primary_atom if prog.inputs else None), act_strata=(prog.inputs[0].domain.strata if prog.inputs else ()), k_dim=int(prog.k))
     if exec_cd in ("i8", "int8", "mpp_i8"):
-        bulk_kind, k_hi = _resolve_apple_i8_codec_layout(prog.weight_codec, int(prog.k), skip_fwht=skip_fwht)
-        spec = mb.emit_nax_codec_i8_gemm(f"air_nax_i8_{bulk_kind}_hi{k_hi}_{prog.name}_{bm}x{bn}_sg{nsg}{sfx}", M=int(prog.m), N=int(prog.n), K=int(prog.k), bulk_kind=bulk_kind, k_hi=k_hi, BM=bm, BN=bn, nsg=nsg, bk_step=int(plan.bk), sram_budget_bytes=sram_b, plan=plan, pub_mode=pub_mode, epilogue_spec=ep_spec)
-        extra_md = (("dyn_args", tuple(spec.dyn_args)), ("fast_mma_image", f"int8@int8:{bulk_kind}:hi{k_hi}")) + extra_md
+        if profile.exec_codomain != "i8":
+            raise ValueError(f"Unsupported weight_codec={prog.weight_codec!r} (K={prog.k}) for {isa.value} i8 image")
+        k_hi = int(profile.k_hi)
+        if profile.mixed_radix_spec is not None:
+            mr = profile.mixed_radix_spec
+            spec = mb.emit_nax_composed_gemm(f"air_nax_mr_{mr.pack_mode}_hi{k_hi}_{prog.name}_{bm}x{bn}_sg{nsg}{sfx}", K=int(prog.k), N=int(prog.n), BM=bm, BN=bn, atom_a="i8", atom_b="i8", weight_mode="direct", k_hi=k_hi, nsg=nsg, pack_mode=mr.pack_mode, base_a=mr.base_a, base_w=mr.base_w, K_win=mr.k_window, M_exact=int(prog.m), epilogue_spec=ep_spec, pub_mode=pub_mode, publish_wire_codec=pwc, plan=plan, sram_budget_bytes=sram_b, spec_kind="air_dyn", buf_names={"A_hi": "A_hi", "W_hi": "W_hi", "A_lo": "X", "W_data": "W_pk", "sA": "SX", "sW": "SW", "O": "Y"}, use_coop_store=False)
+            img_tag = f"int8@int8:mr_{mr.pack_mode}:hi{k_hi}"
+        elif profile.fast_unpack_kind is not None:
+            bk = profile.fast_unpack_kind
+            w_mode = "direct" if (profile.is_direct_hw_i8 or profile.is_direct_hw_i4) else "fast_i8_tg"
+            spec = mb.emit_nax_composed_gemm(f"air_nax_i8_{bk}_hi{k_hi}_{prog.name}_{bm}x{bn}_sg{nsg}{sfx}", K=int(prog.k), N=int(prog.n), BM=bm, BN=bn, atom_a="i8", atom_b=("i4" if profile.is_direct_hw_i4 else "i8"), weight_mode=w_mode, bulk_kind=(None if w_mode == "direct" else bk), k_hi=k_hi, nsg=nsg, bk_step=int(plan.bk), sram_budget_bytes=sram_b, plan=plan, M_exact=int(prog.m), pub_mode=pub_mode, publish_wire_codec=pwc, epilogue_spec=ep_spec, spec_kind="air_dyn")
+            img_tag = f"int8@int8:{bk}:hi{k_hi}"
+        else:
+            lo_st = tuple(s for s in profile.strata_specs if s.exec_codomain == "i8")
+            nax_st = tuple((s.k_start, s.k_len, lower_codec_expr(s.codec, direction="decode", skip_fwht=skip_fwht), f"w_s{si}_") for si, s in enumerate(lo_st)) if len(lo_st) >= 2 else None
+            w_micro = None if nax_st is not None else lower_codec_expr(profile.bulk_codec, direction="decode", skip_fwht=skip_fwht)
+            spec = mb.emit_nax_composed_gemm(f"air_nax_i8_micro_hi{k_hi}_{prog.name}_{bm}x{bn}_sg{nsg}{sfx}", K=int(prog.k), N=int(prog.n), BM=bm, BN=bn, atom_a="i8", atom_b="i8", weight_mode="micro_tg_i8", weight_micro=w_micro, strata=nax_st, k_hi=k_hi, nsg=nsg, bk_step=int(plan.bk), sram_budget_bytes=sram_b, plan=plan, M_exact=int(prog.m), pub_mode=pub_mode, publish_wire_codec=pwc, epilogue_spec=ep_spec, spec_kind="air_dyn")
+            img_tag = f"int8@int8:micro:hi{k_hi}"
+        extra_md = (("dyn_args", tuple(spec.dyn_args)), ("fast_mma_image", img_tag)) + extra_md
     else:
         if exec_cd not in ("bf16", "f16", "fp16", "f32", "fp32", ""): raise ValueError(f"Unsupported exec_codomain={plan.exec_codomain!r} for {isa.value}")
         k_strata = resolve_k_axis_block_split_strata(prog.weight_codec, int(prog.k))
         nax_strata = tuple((k0, kl, lower_codec_expr(sc, direction="decode", skip_fwht=skip_fwht), f"w_s{si}_") for si, (k0, kl, sc) in enumerate(k_strata)) if k_strata is not None else None
         w_micro = None if nax_strata is not None else lower_codec_expr(prog.weight_codec, direction="decode", skip_fwht=skip_fwht)
-        spec = mb.emit_nax_codec_gemm(f"air_nax_codec_{prog.name}_{bm}x{bn}_sg{nsg}{sfx}", K=int(prog.k), N=int(prog.n), BM=bm, BN=bn, weight_micro=w_micro, nsg=nsg, bk_step=int(plan.bk), sram_budget_bytes=sram_b, plan=plan, M_exact=int(prog.m), pub_mode=pub_mode, epilogue_spec=ep_spec, strata=nax_strata)
+        spec = mb.emit_nax_composed_gemm(f"air_nax_codec_{prog.name}_{bm}x{bn}_sg{nsg}{sfx}", K=int(prog.k), N=int(prog.n), BM=bm, BN=bn, atom_a="bf16", atom_b="bf16", weight_mode="micro_tg_bf16", weight_micro=w_micro, strata=nax_strata, nsg=nsg, bk_step=int(plan.bk), sram_budget_bytes=sram_b, plan=plan, M_exact=int(prog.m), pub_mode=pub_mode, publish_wire_codec=pwc, epilogue_spec=ep_spec, spec_kind="air_dyn", buf_names={"A_lo": "X", "O": "Y"})
         extra_md = (("dyn_args", tuple(spec.dyn_args)),) + extra_md
     art = _air_artifact(isa, prog, plan, node, compile_air_metallib(mb.build_ir(), cap, validate=True), specs=(spec,))
     return replace(art, metadata=art.metadata + extra_md)

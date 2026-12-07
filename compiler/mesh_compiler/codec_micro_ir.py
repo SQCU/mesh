@@ -15,7 +15,7 @@ from typing import Any, Literal
 
 from .codec_algebra import (
     IDENTITY_BASIS, RAD_FWHT64_BASIS, AtomKind, BlockSplitSum, CodecAtom, CodecExpr,
-    DiagonalGauge, KVCacheCodec, OrthoKind, OrthoWrap, RecurrentCarryCodec, ResidualCode,
+    DiagonalGauge, KVCacheCodec, MixedRadixPack, OrthoKind, OrthoWrap, RecurrentCarryCodec, ResidualCode,
     ScaleFmt, SparseOutlierSplit, StreamLutCode, SubspaceSplitSum, WireCodecExpr, effective_bpe,
 )
 
@@ -31,7 +31,7 @@ class BufferSpec:
 
 @dataclass(frozen=True)
 class LoadBitsOp:
-    out: str; buf_name: str; bitwidth: int; packing: str; block_size: int = 64; byte_offset: int = 0; signed: bool = False; stratum: str = ""
+    out: str; buf_name: str; bitwidth: int; packing: str; block_size: int = 64; byte_offset: int = 0; signed: bool = False; stratum: str = ""; group_dim: int = 1
 
 @dataclass(frozen=True)
 class DequantAtomOp:
@@ -39,6 +39,7 @@ class DequantAtomOp:
     output_codomain: Literal["f32", "i8"] = "f32"; rvq_stages: int = 1; lattice_coset: str | None = None
     coset_buf: str | None = None; entropy_wrap: str | None = None; rans_words_buf: str | None = None
     rans_lut_buf: str | None = None; rans_state_buf: str | None = None; rans_count_buf: str | None = None; mealy_alpha_idx: int = 4
+    group_dim: int = 1
 
 @dataclass(frozen=True)
 class ScaleApplyOp:
@@ -114,6 +115,7 @@ def _match_trait_walsh_row(rad_sign_mask: int) -> tuple[bool, int, bool]:
 
 def _expr_is_adjoint(expr: CodecExpr) -> bool:
     if isinstance(expr, (CodecAtom, StreamLutCode)): return bool(expr.is_adjoint)
+    if isinstance(expr, MixedRadixPack): return bool(expr.is_adjoint) or _expr_is_adjoint(expr.inner)
     if isinstance(expr, DiagonalGauge): return _expr_is_adjoint(expr.inner)
     if isinstance(expr, OrthoWrap): return bool(expr.is_transposed) or _expr_is_adjoint(expr.inner)
     if isinstance(expr, BlockSplitSum): return bool(expr.is_adjoint) or any(_expr_is_adjoint(s.codec) for s in expr.strata)
@@ -124,7 +126,7 @@ def _expr_is_adjoint(expr: CodecExpr) -> bool:
 
 
 def _contains_stream_lut(expr: CodecExpr) -> bool:
-    return isinstance(expr, StreamLutCode) or (isinstance(expr, (OrthoWrap, DiagonalGauge)) and _contains_stream_lut(expr.inner)) or (isinstance(expr, WireCodecExpr) and _contains_stream_lut(expr.payload))
+    return isinstance(expr, StreamLutCode) or (isinstance(expr, (OrthoWrap, DiagonalGauge, MixedRadixPack)) and _contains_stream_lut(expr.inner)) or (isinstance(expr, WireCodecExpr) and _contains_stream_lut(expr.payload))
 
 
 class _LowerBuilder:
@@ -179,8 +181,10 @@ class _LowerBuilder:
         return src
 
     def _lower_stream_lut_decode(self, expr: StreamLutCode, pfx: str, *, apply_scale: bool = True) -> str:
-        b = int(expr.bits_per_index)
-        pk, dt, bb = _BITS_TO_PACKING[b], ("u32" if b == 6 else "u8"), (64 * b) // 8
+        b, gd = int(expr.bits_per_index), int(expr.group_dim)
+        pk = _BITS_TO_PACKING[b]
+        dt = "u32" if (b == 6 and gd == 1) else "u8"
+        bb = max(1, ((64 // gd) * b + 7) // 8)
         is_i8 = expr.codebook_codomain == "int8"
         cd: Literal["f32", "i8"] = "i8" if is_i8 else "f32"
         self.metal4_kernel, self.fc_lut_bits = getattr(expr, "metal4_kernel_name", f"stream_lut_{b}b"), b
@@ -199,9 +203,9 @@ class _LowerBuilder:
                 spfx = f"{pfx}s{st}_" if expr.stages > 1 else pfx
                 dn, ln = f"{spfx}data", f"{spfx}lut"
                 self.add_input(BufferSpec(dn, dt, "payload", bb))
-                self.add_input(BufferSpec(ln, "i8" if is_i8 else "f32", "lut", expr.lut_entries * (1 if is_i8 else 4)))
+                self.add_input(BufferSpec(ln, "i8" if is_i8 else "f32", "lut", expr.lut_entries * gd * (1 if is_i8 else 4)))
                 rv, dv = self.next_ssa(f"bits_s{st}" if expr.stages > 1 else "bits"), self.next_ssa(f"deq_s{st}" if expr.stages > 1 else "deq")
-                self.ops.extend([LoadBitsOp(rv, dn, b, pk, expr.block_size, signed=False, stratum=spfx.rstrip("_")), DequantAtomOp(dv, rv, "LUT_I8" if is_i8 else "LUT16", ln, 0, expr.lut_entries, cd, expr.stages)])
+                self.ops.extend([LoadBitsOp(rv, dn, b, pk, expr.block_size, signed=False, stratum=spfx.rstrip("_"), group_dim=gd), DequantAtomOp(dv, rv, "LUT_I8" if is_i8 else "LUT16", ln, 0, expr.lut_entries, cd, expr.stages, group_dim=gd)])
                 svals.append(dv)
             cur = self.next_ssa("rvq") if expr.stages > 1 else svals[0]
             if expr.stages > 1:
@@ -215,6 +219,16 @@ class _LowerBuilder:
 
     def lower_decode(self, expr: CodecExpr, pfx: str = "") -> str:
         if isinstance(expr, StreamLutCode): return self._lower_stream_lut_decode(expr, pfx, apply_scale=True)
+        if isinstance(expr, MixedRadixPack):
+            dn, rb, rv, dv, sv = f"{pfx}data", f"{pfx}rscale", self.next_ssa("mr_bits"), self.next_ssa("mr_deq"), self.next_ssa("mr_sc")
+            self.add_input(BufferSpec(dn, "i8", "payload", 64))
+            self.add_input(BufferSpec(rb, "f32", "row_scale", 4))
+            self.ops.extend([
+                LoadBitsOp(rv, dn, 8, "byte", 64, signed=True, stratum=pfx.rstrip("_")),
+                DequantAtomOp(dv, rv, "MIXED_RADIX_I8", None, 0, 0, "i8"),
+                ScaleApplyOp(sv, dv, None, "none", 64, rb, "row_f32"),
+            ])
+            return sv
         if isinstance(expr, WireCodecExpr): return self.lower_decode(expr.payload, pfx)
         if isinstance(expr, OrthoWrap): return self._emit_ortho(expr, self.lower_decode(expr.inner, pfx), is_encode=False)
         if isinstance(expr, DiagonalGauge):
@@ -278,7 +292,7 @@ class _LowerBuilder:
                 sv_dt, sv_eb = ("f32", 4) if out_atom == AtomKind.FP32 else (("u8", 1) if out_atom == AtomKind.FP8_E4M3 else (("i8", 1) if out_atom == AtomKind.INT8 else ("bf16", 2)))
                 self.add_input(BufferSpec(ib, "u8", "sparse_idx", k_out)); self.add_input(BufferSpec(valb, sv_dt, "sparse_val", k_out * sv_eb))
                 self.fc_sparse_outlier = max(self.fc_sparse_outlier, k_out)
-                self.ops.append(CombineStrataOp(sv, (vb,), "add", kind="sparse_outlier", sparse_k=k_out, sparse_idx_buf=ib, sparse_val_buf=valb, sparse_val_dtype="fp8" if out_atom == AtomKind.FP8_E4M3 else sv_dt))
+                self.ops.append(CombineStrataOp(sv, (vb,), "add", kind="sparse_outlier", sparse_k=k_out, sparse_idx_buf=ib, sparse_val_buf=valb, sparse_val_dtype="fp8" if out_atom == AtomKind.FP8_E4M3 else sv_dt, sparse_i8_codomain=(out_atom == AtomKind.INT8), saturate_i8=(out_atom == AtomKind.INT8)))
                 return sv
             ov = self.next_ssa("sparse")
             self.ops.append(CombineStrataOp(ov, (self.lower_decode(expr.bulk, f"{pfx}bulk_"), self.lower_decode(expr.outlier, f"{pfx}out_")), "add", kind="sparse_outlier", sparse_k=0))
@@ -297,6 +311,7 @@ class _LowerBuilder:
 
     def lower_encode(self, expr: CodecExpr, src: str, pfx: str = "") -> str:
         if isinstance(expr, WireCodecExpr): return self.lower_encode(expr.payload, src, pfx)
+        if isinstance(expr, MixedRadixPack): return self.lower_encode(expr.inner, src, pfx)
         if isinstance(expr, OrthoWrap): return self.lower_encode(expr.inner, self._emit_ortho(expr, src, is_encode=True), pfx)
         if isinstance(expr, DiagonalGauge):
             db, gv = f"{pfx}diag", self.next_ssa("diag")
@@ -304,8 +319,8 @@ class _LowerBuilder:
             self.ops.append(DiagonalGaugeOp(gv, src, db, False, float(expr.alpha), bool(expr.folded_into_norm)))
             return self.lower_encode(expr.inner, gv, pfx)
         if isinstance(expr, StreamLutCode):
-            b = int(expr.bits_per_index)
-            pk, dt, bb = _BITS_TO_PACKING[b], ("u32" if b == 6 else "u8"), (64 * b) // 8
+            b, gd = int(expr.bits_per_index), int(expr.group_dim)
+            pk, dt, bb = _BITS_TO_PACKING[b], ("u32" if (b == 6 and gd == 1) else "u8"), max(1, ((64 // gd) * b + 7) // 8)
             pfxs, qo = ([f"{pfx}s{st}_" for st in range(expr.stages)] if expr.stages > 1 else [pfx]), src
             for spfx in pfxs:
                 ob = f"{spfx}data"; self.add_output(BufferSpec(ob, dt, "output", bb, read_only=False))
@@ -381,8 +396,8 @@ def _air_gep_load(ty: str, ptr: str, idx: str, dst_p: str, dst_v: str, align: in
 class CodecAirVisitor:
     """Table-driven AIR64 LLVM SSA emitter supporting ``f32`` and ``i8`` codomains."""
 
-    def __init__(self, codomain: Literal["f32", "i8"] = "f32", tg_lut_bufs: Mapping[str, str] | None = None, *, defer_row_scale: bool = False) -> None:
-        self.codomain, self.tg_lut_bufs, self.defer_row_scale = codomain, (dict(tg_lut_bufs) if tg_lut_bufs else {}), bool(defer_row_scale)
+    def __init__(self, codomain: Literal["f32", "i8"] = "f32", tg_lut_bufs: Mapping[str, str] | None = None, *, defer_row_scale: bool = False, defer_blk_scale: bool = False) -> None:
+        self.codomain, self.tg_lut_bufs, self.defer_row_scale, self.defer_blk_scale = codomain, (dict(tg_lut_bufs) if tg_lut_bufs else {}), bool(defer_row_scale), bool(defer_blk_scale)
 
     @staticmethod
     def _add_i8(lhs: str, rhs: str, dst: str, tag: str, *, saturate: bool) -> str:
@@ -434,9 +449,21 @@ class CodecAirVisitor:
         return "\n".join(out) + "\n"
 
     def _load(self, op: LoadBitsOp, p: str, q: str, out: list[str]) -> tuple[str, str]:
-        va, vb, pk = f"%{q}_a", f"%{q}_b", op.packing
+        va, vb, pk, gd = f"%{q}_a", f"%{q}_b", op.packing, max(1, int(op.group_dim))
         if pk in ("zero", "rans", "mealy_rans"):
             out.append(f"  {va} = add i32 0, 0\n  {vb} = add i32 0, 0")
+        elif gd > 1:
+            g_sh = (gd // 2).bit_length() - 1
+            gi = "%lane" if g_sh == 0 else f"%{q}_gi"
+            pre = "" if g_sh == 0 else f"  {gi} = lshr i32 %lane, {g_sh}\n"
+            bw = int(op.bitwidth)
+            if bw in (1, 2, 4):
+                by_sh, lm, sm, vm = {1: (3, 7, 0, 1), 2: (2, 3, 1, 3), 4: (1, 1, 2, 15)}[bw]
+                sh_ir = f"  %{q}_s0 = and i32 {gi}, {lm}" if sm == 0 else f"  %{q}_m = and i32 {gi}, {lm}\n  %{q}_s0 = shl i32 %{q}_m, {sm}"
+                out.append(f"{pre}  %{q}_by = lshr i32 {gi}, {by_sh}\n  %{q}_by64 = zext i32 %{q}_by to i64\n" + _air_gep_load("i8", f"%{op.buf_name}", f"%{q}_by64", f"%{q}_p", f"%{q}_byte", 1) + f"\n  %{q}_u = zext i8 %{q}_byte to i32\n{sh_ir}\n  %{q}_r0 = lshr i32 %{q}_u, %{q}_s0\n  {va} = and i32 %{q}_r0, {vm}\n  {vb} = add i32 {va}, 0")
+            else:
+                max_by, vm = max(0, ((64 // gd) * bw + 7) // 8 - 1), (1 << bw) - 1
+                out.append(f"{pre}  %{q}_bt = mul nuw i32 {gi}, {bw}\n  %{q}_by = lshr i32 %{q}_bt, 3\n  %{q}_s0 = and i32 %{q}_bt, 7\n  %{q}_b1r = add nuw i32 %{q}_by, 1\n  %{q}_b1ok = icmp ule i32 %{q}_b1r, {max_by}\n  %{q}_b1c = select i1 %{q}_b1ok, i32 %{q}_b1r, i32 %{q}_by\n  %{q}_b64 = zext i32 %{q}_by to i64\n  %{q}_b1 = zext i32 %{q}_b1c to i64\n" + _air_gep_load("i8", f"%{op.buf_name}", f"%{q}_b64", f"%{q}_p0", f"%{q}_r0", 1) + "\n" + _air_gep_load("i8", f"%{op.buf_name}", f"%{q}_b1", f"%{q}_p1", f"%{q}_r1", 1) + f"\n  %{q}_z0 = zext i8 %{q}_r0 to i32\n  %{q}_z1 = zext i8 %{q}_r1 to i32\n  %{q}_z1s = shl i32 %{q}_z1, 8\n  %{q}_w = or i32 %{q}_z0, %{q}_z1s\n  %{q}_x0 = lshr i32 %{q}_w, %{q}_s0\n  {va} = and i32 %{q}_x0, {vm}\n  {vb} = add i32 {va}, 0")
         elif pk in ("packed_b1", "packed_b2"):
             sb, lm, sm, bw, vm = (2, 3, 1, 1, 1) if pk == "packed_b1" else (1, 1, 2, 2, 3)
             out.append(f"  %{q}_by = lshr i32 %lane, {sb}\n  %{q}_by64 = zext i32 %{q}_by to i64\n" + _air_gep_load("i8", f"%{op.buf_name}", f"%{q}_by64", f"%{q}_p", f"%{q}_byte", 1) + f"\n  %{q}_u = zext i8 %{q}_byte to i32\n  %{q}_m = and i32 %lane, {lm}\n  %{q}_s0 = shl i32 %{q}_m, {sm}\n  %{q}_s1 = add nuw i32 %{q}_s0, {bw}\n  %{q}_r0 = lshr i32 %{q}_u, %{q}_s0\n  %{q}_r1 = lshr i32 %{q}_u, %{q}_s1\n  {va} = and i32 %{q}_r0, {vm}\n  {vb} = and i32 %{q}_r1, {vm}")
@@ -453,30 +480,51 @@ class CodecAirVisitor:
                 out.append(_air_gep_load(ty, f"%{op.buf_name}", ls, f"%{q}_p{i}", f"%{q}_r{i}", al) + f"\n  {v} = {cvt}")
         return (va, vb)
 
+    def _lut_indices(self, sa: str, sb: str, gd: int, q: str, out: list[str]) -> tuple[str, str]:
+        if gd <= 1:
+            out.append(f"  %{q}_i0 = zext i32 {sa} to i64\n  %{q}_i1 = zext i32 {sb} to i64")
+            return (f"%{q}_i0", f"%{q}_i1")
+        gd_sh = gd.bit_length() - 1
+        if gd == 2:
+            out.append(f"  %{q}_gb = shl nuw i32 {sa}, 1\n  %{q}_i0 = zext i32 %{q}_gb to i64\n  %{q}_i1 = or i64 %{q}_i0, 1")
+        else:
+            out.append(f"  %{q}_gb = shl nuw i32 {sa}, {gd_sh}\n  %{q}_sg = and i32 %lane, {(gd // 2) - 1}\n  %{q}_se = shl nuw i32 %{q}_sg, 1\n  %{q}_e0 = or i32 %{q}_gb, %{q}_se\n  %{q}_i0 = zext i32 %{q}_e0 to i64\n  %{q}_i1 = or i64 %{q}_i0, 1")
+        return (f"%{q}_i0", f"%{q}_i1")
+
     def _deq(self, op: DequantAtomOp, src: tuple[str, str], p: str, q: str, out: list[str]) -> tuple[str, str]:
-        sa, sb, va, vb, ak = src[0], src[1], f"%{q}_a", f"%{q}_b", op.atom_kind
+        sa, sb, va, vb, ak, gd = src[0], src[1], f"%{q}_a", f"%{q}_b", op.atom_kind, max(1, int(op.group_dim))
         if self.codomain == "i8":
             if ak == "ZERO": out.append(f"  {va} = add i8 0, 0\n  {vb} = add i8 0, 0")
             elif ak == "LUT_I8" and op.lut_buf:
                 tg_ptr = self.tg_lut_bufs.get(op.lut_buf)
                 as_s, ps = ("addrspace(3)", tg_ptr) if tg_ptr else ("addrspace(1)", f"%{op.lut_buf}")
-                for i, s, v in ((0, sa, va), (1, sb, vb)):
-                    out.append(f"  %{q}_i{i} = zext i32 {s} to i64\n" + _air_gep_load("i8", ps, f"%{q}_i{i}", f"%{q}_lp{i}", v, 1, as_s))
+                i0, i1 = self._lut_indices(sa, sb, gd, q, out)
+                for i, ix, v in ((0, i0, va), (1, i1, vb)):
+                    out.append(_air_gep_load("i8", ps, ix, f"%{q}_lp{i}", v, 1, as_s))
+            elif ak == "LUT16" and op.lut_buf:
+                tg_ptr = self.tg_lut_bufs.get(op.lut_buf)
+                as_s, ps = ("addrspace(3)", tg_ptr) if tg_ptr else ("addrspace(1)", f"%{op.lut_buf}")
+                i0, i1 = self._lut_indices(sa, sb, gd, q, out)
+                for i, ix, v in ((0, i0, va), (1, i1, vb)):
+                    out.append(_air_gep_load("float", ps, ix, f"%{q}_lp{i}", f"%{q}_lf{i}", 4, as_s) + f"\n  %{q}_li{i} = fptosi float %{q}_lf{i} to i32\n  %{q}_lo{i} = icmp slt i32 %{q}_li{i}, -128\n  %{q}_c0{i} = select i1 %{q}_lo{i}, i32 -128, i32 %{q}_li{i}\n  %{q}_hi{i} = icmp sgt i32 %{q}_c0{i}, 127\n  %{q}_c1{i} = select i1 %{q}_hi{i}, i32 127, i32 %{q}_c0{i}\n  {v} = trunc i32 %{q}_c1{i} to i8")
             elif ak in ("LATTICE_E8_I8", "LATTICE_D4_I8") and op.coset_buf:
                 out.append(f"  %{q}_ci = lshr i32 %lane, {2 if ak == 'LATTICE_E8_I8' else 1}\n  %{q}_ci64 = zext i32 %{q}_ci to i64\n" + _air_gep_load("i8", f"%{op.coset_buf}", f"%{q}_ci64", f"%{q}_cp", f"%{q}_cb", 1) + f"\n  %{q}_m = and i8 %{q}_cb, 1\n  {va} = xor i8 {sa}, %{q}_m\n  {vb} = xor i8 {sb}, %{q}_m")
             elif ak in ("RANS_I8", "MEALY_RANS_I8") and op.rans_lut_buf and op.rans_state_buf:
                 out.append(_air_gep_load("i32", f"%{op.rans_state_buf}", f"%{p}_lane64", f"%{q}_sp", f"%{q}_st", 4) + f"\n  %{q}_sl = and i32 %{q}_st, 1023\n  %{q}_s64 = zext i32 %{q}_sl to i64\n" + _air_gep_load("i32", f"%{op.rans_lut_buf}", f"%{q}_s64", f"%{q}_lp", f"%{q}_en", 4) + f"\n  {va} = trunc i32 %{q}_en to i8\n  %{q}_e2 = lshr i32 %{q}_en, 8\n  {vb} = trunc i32 %{q}_e2 to i8")
-            elif ak == "INT8": out.append(f"  {va} = trunc i32 {sa} to i8\n  {vb} = trunc i32 {sb} to i8")
+            elif ak in ("INT8", "MIXED_RADIX_I8"): out.append(f"  {va} = trunc i32 {sa} to i8\n  {vb} = trunc i32 {sb} to i8")
             elif ak == "INT4":
                 for i, s, v in ((0, sa, va), (1, sb, vb)): out.append(f"  %{q}_s{i} = shl i32 {s}, 28\n  %{q}_x{i} = ashr i32 %{q}_s{i}, 28\n  {v} = trunc i32 %{q}_x{i} to i8")
             elif ak == "INT6": out.append(f"  %{q}_c0 = add i32 {sa}, {op.bias}\n  {va} = trunc i32 %{q}_c0 to i8\n  %{q}_c1 = add i32 {sb}, {op.bias}\n  {vb} = trunc i32 %{q}_c1 to i8")
+            elif ak == "NVFP4":
+                for i, s, v in ((0, sa, va), (1, sb, vb)):
+                    out.append(f"  %{q}_mg{i} = and i32 {s}, 7\n  %{q}_ng{i} = and i32 {s}, 8\n  %{q}_in{i} = icmp ne i32 %{q}_ng{i}, 0\n  %{q}_sh{i} = shl i32 %{q}_mg{i}, 2\n  %{q}_en{i} = lshr i32 {0xC8643210}, %{q}_sh{i}\n  %{q}_h{i} = and i32 %{q}_en{i}, 15\n  %{q}_nh{i} = sub nsw i32 0, %{q}_h{i}\n  %{q}_sv{i} = select i1 %{q}_in{i}, i32 %{q}_nh{i}, i32 %{q}_h{i}\n  {v} = trunc i32 %{q}_sv{i} to i8")
             else: raise NotImplementedError(f"DequantAtomOp(atom_kind={ak!r}) cannot be lowered in CodecAirVisitor(codomain='i8')")
             return (va, vb)
         if ak == "ZERO": out.append(f"  {va} = fadd fast float 0.000000e+00, 0.000000e+00\n  {vb} = fadd fast float 0.000000e+00, 0.000000e+00")
         elif ak == "NVFP4": out.append(_air_e2m1(sa, va, f"{q}_a") + "\n" + _air_e2m1(sb, vb, f"{q}_b"))
         elif ak == "MXFP8": out.append(_air_e4m3(sa, va, f"{q}_a") + "\n" + _air_e4m3(sb, vb, f"{q}_b"))
-        elif ak in ("INT8", "INT4"):
-            sh = 24 if ak == "INT8" else 28
+        elif ak in ("INT8", "MIXED_RADIX_I8", "INT4"):
+            sh = 28 if ak == "INT4" else 24
             for i, s, v in ((0, sa, va), (1, sb, vb)): out.append(f"  %{q}_s{i} = shl i32 {s}, {sh}\n  %{q}_x{i} = ashr i32 %{q}_s{i}, {sh}\n  {v} = sitofp i32 %{q}_x{i} to float")
         elif ak == "INT6": out.append(f"  %{q}_c0 = add i32 {sa}, {op.bias}\n  {va} = sitofp i32 %{q}_c0 to float\n  %{q}_c1 = add i32 {sb}, {op.bias}\n  {vb} = sitofp i32 %{q}_c1 to float")
         elif ak == "BF16": out.append(f"  %{q}_s0 = shl i32 {sa}, 16\n  {va} = bitcast i32 %{q}_s0 to float\n  %{q}_s1 = shl i32 {sb}, 16\n  {vb} = bitcast i32 %{q}_s1 to float")
@@ -484,9 +532,10 @@ class CodecAirVisitor:
         elif ak in ("LUT16", "LUT_I8") and op.lut_buf:
             tg_ptr = self.tg_lut_bufs.get(op.lut_buf)
             as_s, ps = ("addrspace(3)", tg_ptr) if tg_ptr else ("addrspace(1)", f"%{op.lut_buf}")
-            for i, s, v in ((0, sa, va), (1, sb, vb)):
-                if ak == "LUT_I8": out.append(f"  %{q}_i{i} = zext i32 {s} to i64\n" + _air_gep_load("i8", ps, f"%{q}_i{i}", f"%{q}_lp{i}", f"%{q}_lv{i}", 1, as_s) + f"\n  {v} = sitofp i8 %{q}_lv{i} to float")
-                else: out.append(f"  %{q}_i{i} = zext i32 {s} to i64\n" + _air_gep_load("float", ps, f"%{q}_i{i}", f"%{q}_lp{i}", v, 4, as_s))
+            i0, i1 = self._lut_indices(sa, sb, gd, q, out)
+            for i, ix, v in ((0, i0, va), (1, i1, vb)):
+                if ak == "LUT_I8": out.append(_air_gep_load("i8", ps, ix, f"%{q}_lp{i}", f"%{q}_lv{i}", 1, as_s) + f"\n  {v} = sitofp i8 %{q}_lv{i} to float")
+                else: out.append(_air_gep_load("float", ps, ix, f"%{q}_lp{i}", v, 4, as_s))
         else: out.append(f"  {va} = sitofp i32 {sa} to float\n  {vb} = sitofp i32 {sb} to float")
         return (va, vb)
 
@@ -496,6 +545,8 @@ class CodecAirVisitor:
             if not has_blk and not has_glob: return src
             if self.defer_row_scale and not has_blk and op.global_scale_mode == "row_f32":
                 out.append(f"  ; deferred epilogue row_f32 scale %{op.row_scale_buf}"); return src
+            if self.defer_blk_scale and op.scale_fmt in ("fp16", "none"):
+                out.append(f"  ; deferred row-folded scale ({op.scale_fmt})"); return src
             raise NotImplementedError(f"ScaleApplyOp(scale_fmt={op.scale_fmt!r}, global_scale_mode={op.global_scale_mode!r}) cannot be lowered in CodecAirVisitor(codomain='i8')")
         sc = "1.000000e+00"
         if op.scale_buf and op.scale_fmt != "none":
@@ -620,8 +671,17 @@ class CodecCStyleVisitor:
         for op in prog.ops:
             va, vb = f"{op.out}_a", f"{op.out}_b"
             if isinstance(op, LoadBitsOp):
-                pk = op.packing
+                pk, gd = op.packing, max(1, int(op.group_dim))
                 if pk in ("zero", "rans", "mealy_rans"): lines.append(f"    uint32_t {va} = 0u, {vb} = 0u;")
+                elif gd > 1:
+                    g_sh, bw = (gd // 2).bit_length() - 1, int(op.bitwidth)
+                    gi = f"(lane >> {g_sh}u)" if g_sh > 0 else "lane"
+                    if bw in (1, 2, 4):
+                        by_sh, lm, sm, vm = {1: (3, 7, 1, 1), 2: (2, 3, 2, 3), 4: (1, 1, 4, 15)}[bw]
+                        lines.append(f"    uint32_t {op.out}_gi = {gi}, {va} = ((uint32_t){op.buf_name}[{op.out}_gi >> {by_sh}u] >> (({op.out}_gi & {lm}u) * {sm}u)) & {vm}u, {vb} = {va};")
+                    else:
+                        max_by, vm = max(0, ((64 // gd) * bw + 7) // 8 - 1), (1 << bw) - 1
+                        lines.append(f"    uint32_t {op.out}_bt = ({gi}) * {bw}u, {op.out}_by = {op.out}_bt >> 3u, {op.out}_b1 = ({op.out}_by + 1u <= {max_by}u) ? ({op.out}_by + 1u) : {op.out}_by;\n    uint32_t {op.out}_w = (uint32_t){op.buf_name}[{op.out}_by] | ((uint32_t){op.buf_name}[{op.out}_b1] << 8u);\n    uint32_t {va} = ({op.out}_w >> ({op.out}_bt & 7u)) & {vm}u, {vb} = {va};")
                 elif pk in ("packed_b1", "packed_b2"):
                     sh_b, lm, sm, bw, vm = (2, 3, 2, 1, 1) if pk == "packed_b1" else (1, 1, 4, 2, 3)
                     lines.append(f"    uint32_t {op.out}_r = {op.buf_name}[lane >> {sh_b}u], {op.out}_s = (lane & {lm}u) * {sm}u;\n    uint32_t {va} = ({op.out}_r >> {op.out}_s) & {vm}u, {vb} = ({op.out}_r >> ({op.out}_s + {bw}u)) & {vm}u;")
@@ -631,23 +691,24 @@ class CodecCStyleVisitor:
                 else: lines.append(f"    uint32_t {va} = (uint32_t){op.buf_name}[lane * 2u], {vb} = (uint32_t){op.buf_name}[lane * 2u + 1u];")
                 vmap[op.out] = (va, vb)
             elif isinstance(op, DequantAtomOp):
-                (sa, sb), ak = vmap[op.src], op.atom_kind
+                (sa, sb), ak, gd = vmap[op.src], op.atom_kind, max(1, int(op.group_dim))
+                i0_c, i1_c = (f"(({sa}) * {gd}u + ((lane & {(gd // 2) - 1}u) << 1u))", f"(({sa}) * {gd}u + ((lane & {(gd // 2) - 1}u) << 1u) + 1u)") if gd > 2 else ((f"(({sa}) << 1u)", f"((({sa}) << 1u) | 1u)") if gd == 2 else (sa, sb))
                 if is_i8:
                     if ak == "ZERO": lines.append(f"    int8_t {va} = 0, {vb} = 0;")
-                    elif ak == "LUT_I8" and op.lut_buf: lines.append(f"    int8_t {va} = {op.lut_buf}[{sa}], {vb} = {op.lut_buf}[{sb}];")
+                    elif ak == "LUT_I8" and op.lut_buf: lines.append(f"    int8_t {va} = {op.lut_buf}[{i0_c}], {vb} = {op.lut_buf}[{i1_c}];")
                     elif ak in ("LATTICE_E8_I8", "LATTICE_D4_I8") and op.coset_buf: lines.append(f"    int8_t {op.out}_m = (int8_t)({op.coset_buf}[lane >> {2 if ak == 'LATTICE_E8_I8' else 1}u] & 1u);\n    int8_t {va} = (int8_t)({sa} ^ {op.out}_m), {vb} = (int8_t)({sb} ^ {op.out}_m);")
                     else: lines.append(f"    int8_t {va} = (int8_t){sa}, {vb} = (int8_t){sb};")
                 else:
                     if ak == "ZERO": lines.append(f"    float {va} = 0.0f, {vb} = 0.0f;")
                     elif ak == "NVFP4": lines.append(f"    auto {op.out}_d = [](uint32_t n) -> float {{ float v = 0.5f * float((0xC8643210u >> ((n & 7u) * 4u)) & 0xFu); return (n & 8u) ? -v : v; }};\n    float {va} = {op.out}_d({sa}), {vb} = {op.out}_d({sb});")
                     elif ak == "MXFP8": lines.append(f"    auto {op.out}_d = [](uint32_t u) -> float {{ uint32_t e = (u >> 3u) & 0xFu, m = u & 7u; union {{ uint32_t i; float f; }} cv{{ ((u & 0x80u) << 24u) | ((e + 120u) << 23u) | (m << 20u) }}; return (e == 0u) ? ((u & 0x80u ? -1.0f : 1.0f) * float(m) * 0.001953125f) : cv.f; }};\n    float {va} = {op.out}_d({sa}), {vb} = {op.out}_d({sb});")
-                    elif ak == "INT8": lines.append(f"    float {va} = float((int8_t){sa}), {vb} = float((int8_t){sb});")
+                    elif ak in ("INT8", "MIXED_RADIX_I8"): lines.append(f"    float {va} = float((int8_t){sa}), {vb} = float((int8_t){sb});")
                     elif ak == "INT4": lines.append(f"    float {va} = float(((int32_t)({sa} << 28u)) >> 28), {vb} = float(((int32_t)({sb} << 28u)) >> 28);")
                     elif ak == "INT6": lines.append(f"    float {va} = float((int32_t){sa} + ({op.bias})), {vb} = float((int32_t){sb} + ({op.bias}));")
                     elif ak in ("BF16", "FP32"):
                         shs = " << 16u" if ak == "BF16" else ""
                         lines.append(f"    union {{ uint32_t i; float f; }} {op.out}_ua{{ {sa}{shs} }}, {op.out}_ub{{ {sb}{shs} }};\n    float {va} = {op.out}_ua.f, {vb} = {op.out}_ub.f;")
-                    elif ak in ("LUT16", "LUT_I8") and op.lut_buf: lines.append(f"    float {va} = float({op.lut_buf}[{sa}]), {vb} = float({op.lut_buf}[{sb}]);")
+                    elif ak in ("LUT16", "LUT_I8") and op.lut_buf: lines.append(f"    float {va} = float({op.lut_buf}[{i0_c}]), {vb} = float({op.lut_buf}[{i1_c}]);")
                     else: lines.append(f"    float {va} = float((int32_t){sa}), {vb} = float((int32_t){sb});")
                 vmap[op.out] = (va, vb)
             elif isinstance(op, ScaleApplyOp):
@@ -723,11 +784,23 @@ class CodecCStyleVisitor:
 
 
 # 5. Public Wrappers
-def emit_codec_air_ssa(prog: CodecMicroProgram, prefix: str = "c", *, tg_lut_bufs: Mapping[str, str] | None = None) -> str:
-    return CodecAirVisitor("f32", tg_lut_bufs=tg_lut_bufs).emit(prog, prefix)
+def emit_codec_air_ssa(
+    prog: CodecMicroProgram,
+    prefix: str = "c",
+    *,
+    tg_lut_bufs: Mapping[str, str] | None = None,
+    target_atom: Literal["bf16", "f32", "i8"] = "bf16",
+    defer_row_scale: bool = False,
+    defer_blk_scale: bool = False,
+) -> str:
+    if target_atom == "i8":
+        return CodecAirVisitor("i8", tg_lut_bufs=tg_lut_bufs, defer_row_scale=defer_row_scale, defer_blk_scale=defer_blk_scale).emit(prog, prefix)
+    if target_atom in ("bf16", "f32"):
+        return CodecAirVisitor("f32", tg_lut_bufs=tg_lut_bufs).emit(prog, prefix)
+    raise ValueError(f"Unsupported target_atom={target_atom!r}; expected 'bf16', 'f32', or 'i8'")
 
-def emit_codec_air_ssa_i8(prog: CodecMicroProgram, prefix: str = "ci8", *, tg_lut_bufs: Mapping[str, str] | None = None, defer_row_scale: bool = False) -> str:
-    return CodecAirVisitor("i8", tg_lut_bufs=tg_lut_bufs, defer_row_scale=defer_row_scale).emit(prog, prefix)
+def emit_codec_air_ssa_i8(prog: CodecMicroProgram, prefix: str = "ci8", *, tg_lut_bufs: Mapping[str, str] | None = None, defer_row_scale: bool = False, defer_blk_scale: bool = False) -> str:
+    return emit_codec_air_ssa(prog, prefix, tg_lut_bufs=tg_lut_bufs, target_atom="i8", defer_row_scale=defer_row_scale, defer_blk_scale=defer_blk_scale)
 
 def emit_codec_cuda(prog: CodecMicroProgram, fn_name: str) -> str:
     return CodecCStyleVisitor("cuda", "f32").emit(prog, fn_name)

@@ -273,6 +273,24 @@ class KVCacheCodec(_MicroIRMixin):
         return f"{tag}{'^T' if self.is_adjoint else ''}(hot[{self.hot_window}]:{self.hot.label()}|cold:{self.cold.label()})"
 
 @dataclass(frozen=True)
+class MixedRadixPack(_MicroIRMixin):
+    inner: CodecExpr; row_pack: int = 1; col_pack: int = 2; base_a: int = 1; base_w: int = 64
+    k_window: int = 64; active_fraction: float = 1.0; is_adjoint: bool = False
+    def __post_init__(self) -> None:
+        if int(self.row_pack) < 1 or int(self.col_pack) < 1 or int(self.base_a) < 1 or int(self.base_w) < 2:
+            raise ValueError(f"Invalid MixedRadixPack geometry: {self}")
+        if int(self.k_window) < 0 or not (0.0 < float(self.active_fraction) <= 1.0):
+            raise ValueError(f"Invalid MixedRadixPack parameters: {self}")
+    @property
+    def macs_per_hw_op(self) -> float: return float(int(self.row_pack) * int(self.col_pack))
+    @property
+    def pack_mode(self) -> str: return f"{int(self.row_pack)}x{int(self.col_pack)}"
+    @property
+    def acc_guard_k(self) -> int: return int(self.k_window)
+    def label(self) -> str:
+        return f"MixedRadix[{self.row_pack}x{self.col_pack},b=({self.base_a},{self.base_w}),kw={self.k_window}]{'^T' if self.is_adjoint else ''}({self.inner.label()})"
+
+@dataclass(frozen=True)
 class WireCodecExpr(_MicroIRMixin):
     payload: CodecExpr; link_gbs: float = 10.0; latency_us: float = 1.5; pipelined: bool = True
     in_switch_reduce: bool = False; carry_codec: RecurrentCarryCodec | None = None; is_adjoint: bool = False
@@ -281,7 +299,7 @@ class WireCodecExpr(_MicroIRMixin):
         return f"Wire{'^T' if self.is_adjoint else ''}({self.payload.label()}{c}@{self.link_gbs:.1f}GB/s)"
 
 CodecExpr = (
-    CodecAtom | StreamLutCode | DiagonalGauge | OrthoWrap | SparseOutlierSplit
+    CodecAtom | StreamLutCode | MixedRadixPack | DiagonalGauge | OrthoWrap | SparseOutlierSplit
     | BlockSplitSum | SubspaceSplitSum | ResidualCode | RecurrentCarryCodec | KVCacheCodec | WireCodecExpr
 )
 
@@ -356,6 +374,7 @@ class TensorMoments:
 def effective_bpe(expr: CodecExpr) -> float:
     if isinstance(expr, CodecAtom): return expr.bpe
     if isinstance(expr, StreamLutCode): return expr.effective_rate_bpe
+    if isinstance(expr, MixedRadixPack): return (8.0 / float(expr.col_pack)) if expr.col_pack > 1 else effective_bpe(expr.inner)
     if isinstance(expr, (DiagonalGauge, OrthoWrap)): return effective_bpe(expr.inner)
     if isinstance(expr, WireCodecExpr): return effective_bpe(expr.payload)
     if isinstance(expr, SparseOutlierSplit): return effective_bpe(expr.bulk) + expr.effective_meta_bits_per_block / max(1, expr.block_size)
@@ -378,6 +397,7 @@ def effective_bpe(expr: CodecExpr) -> float:
 def bulk_bpe_of(expr: CodecExpr) -> float:
     if isinstance(expr, CodecAtom): return expr.bpe
     if isinstance(expr, StreamLutCode): return expr.effective_rate_bpe
+    if isinstance(expr, MixedRadixPack): return (8.0 / float(expr.col_pack)) if expr.col_pack > 1 else bulk_bpe_of(expr.inner)
     if isinstance(expr, (DiagonalGauge, OrthoWrap)): return bulk_bpe_of(expr.inner)
     if isinstance(expr, WireCodecExpr): return bulk_bpe_of(expr.payload)
     if isinstance(expr, SparseOutlierSplit): return bulk_bpe_of(expr.bulk)
@@ -407,6 +427,8 @@ def _leaf_moments(expr: CodecExpr, *, tensor_moments: TensorMoments | None = Non
     if isinstance(expr, StreamLutCode):
         eps, tm = 10.0 ** (-expr.estimated_snr_db / 10.0), _tm(inside_basis, inside_sparse_k)
         return (math.sqrt(eps * tm) * 0.10, eps * tm, 0.10, 0.03 * math.sqrt(eps * tm))
+    if isinstance(expr, MixedRadixPack):
+        return _leaf_moments(expr.inner, tensor_moments=tensor_moments, inside_basis=inside_basis, inside_sparse_k=inside_sparse_k, partner_bases=partner_bases)
     if isinstance(expr, DiagonalGauge):
         b, e, r, l = _leaf_moments(expr.inner, tensor_moments=tensor_moments, inside_basis=inside_basis, inside_sparse_k=inside_sparse_k, partner_bases=partner_bases)
         return (b * 0.65, e * 0.72, r * 0.75, l * 0.60)
@@ -482,10 +504,48 @@ def evaluate_operator_moments(expr: CodecExpr, *, channel_energies: Sequence[flo
     b_rms, eps, rho, lyap = _leaf_moments(expr, tensor_moments=tensor_moments, partner_bases=partner_bases)
     return OperatorMoments(round(bpe, 3), b_rms, eps, rho, lyap, round(10.0 * math.log10(1.0 / max(eps + b_rms * b_rms, 1e-30)), 2))
 
+def _combine_weighted_roofline(parts: Sequence[tuple[float, tuple[float, float, int]]]) -> tuple[float, float, int]:
+    tot_w = sum(w for w, _ in parts if w > 0.0)
+    if tot_w <= 0.0: return (1.0, 1.0, 0)
+    inv_rate, af_sum, min_gk = 0.0, 0.0, 0
+    for w, (m, af, gk) in parts:
+        if w <= 0.0: continue
+        wf, rate = w / tot_w, max(1e-6, float(m)) / max(1e-6, float(af))
+        inv_rate += wf / rate
+        af_sum += wf * max(1e-6, float(af))
+        if gk > 0: min_gk = gk if min_gk == 0 else min(min_gk, gk)
+    eff_af = max(1e-6, min(1.0, af_sum))
+    return ((1.0 / max(1e-9, inv_rate)) * eff_af, eff_af, min_gk)
+
+def codec_roofline_factors(expr: CodecExpr) -> tuple[float, float, int]:
+    """Structural roofline throughput factors ``(macs_per_hw_op, active_fraction, acc_guard_k)``."""
+    if isinstance(expr, (CodecAtom, StreamLutCode)): return (1.0, 1.0, 0)
+    if isinstance(expr, MixedRadixPack):
+        im, iaf, igk = codec_roofline_factors(expr.inner)
+        gk = int(expr.k_window) if igk <= 0 else (igk if int(expr.k_window) <= 0 else min(int(expr.k_window), igk))
+        return (float(expr.macs_per_hw_op) * im, max(1e-6, min(1.0, float(expr.active_fraction) * iaf)), gk)
+    if isinstance(expr, (DiagonalGauge, OrthoWrap)): return codec_roofline_factors(expr.inner)
+    if isinstance(expr, WireCodecExpr): return codec_roofline_factors(expr.payload)
+    if isinstance(expr, SparseOutlierSplit): return codec_roofline_factors(expr.bulk)
+    if isinstance(expr, BlockSplitSum):
+        return _combine_weighted_roofline([(float(s.width), codec_roofline_factors(s.codec)) for s in expr.strata if s.width > 0])
+    if isinstance(expr, SubspaceSplitSum):
+        f = min(1.0, float(expr.rank_r) / max(1.0, float(expr.k_total))) if expr.k_total > 0 else 0.0
+        return _combine_weighted_roofline([(f, codec_roofline_factors(expr.subspace)), (1.0 - f, codec_roofline_factors(expr.complement))])
+    if isinstance(expr, (ResidualCode, RecurrentCarryCodec)): return codec_roofline_factors(expr.base)
+    if isinstance(expr, KVCacheCodec):
+        hf = expr.hot_fraction
+        return _combine_weighted_roofline([(hf, codec_roofline_factors(expr.hot)), (1.0 - hf, codec_roofline_factors(expr.cold))])
+    raise TypeError(f"Unsupported CodecExpr: {type(expr)}")
+
 def codec_expr_structure(expr: CodecExpr) -> CodecStructure:
     if isinstance(expr, DiagonalGauge): return codec_expr_structure(expr.inner)
     if isinstance(expr, WireCodecExpr): return codec_expr_structure(expr.payload)
     if isinstance(expr, (CodecAtom, StreamLutCode)): return expr.codec_structure()
+    if isinstance(expr, MixedRadixPack):
+        b = codec_expr_structure(expr.inner)
+        m, af, gk = codec_roofline_factors(expr)
+        return replace(b, bpe_payload=effective_bpe(expr), unpack_ops_by_operand=((HwOperand.I8, 0.0), (HwOperand.BF16, 2.0)), supports_had_passthrough=True, macs_per_hw_op=m, acc_guard_k=gk, active_fraction=af)
     if isinstance(expr, OrthoWrap):
         b = codec_expr_structure(expr.inner)
         return replace(b, basis_ops_per_elem=18.0 if expr.basis.is_hadamard else b.basis_ops_per_elem, supports_had_passthrough=expr.basis.is_hadamard or b.supports_had_passthrough)
@@ -495,11 +555,14 @@ def codec_expr_structure(expr: CodecExpr) -> CodecStructure:
     if isinstance(expr, BlockSplitSum):
         if (active := [s for s in expr.strata if s.width > 0]):
             b = codec_expr_structure(max(active, key=lambda s: s.width).codec)
-            return replace(b, bpe_payload=effective_bpe(expr), load_efficiency=max(0.85, b.load_efficiency - 0.03))
+            m, af, gk = codec_roofline_factors(expr)
+            return replace(b, bpe_payload=effective_bpe(expr), load_efficiency=max(0.85, b.load_efficiency - 0.03), macs_per_hw_op=m, acc_guard_k=gk, active_fraction=af)
     if isinstance(expr, ResidualCode):
         b, r = codec_expr_structure(expr.base), codec_expr_structure(expr.residual)
         return replace(b, bpe_payload=effective_bpe(expr), pack_ops_per_elem=b.pack_ops_per_elem + r.pack_ops_per_elem + 2.0, requires_aot=b.requires_aot or r.requires_aot, load_efficiency=max(0.82, b.load_efficiency - 0.04))
-    if isinstance(expr, SubspaceSplitSum): return replace(codec_expr_structure(expr.complement), bpe_payload=effective_bpe(expr))
+    if isinstance(expr, SubspaceSplitSum):
+        m, af, gk = codec_roofline_factors(expr)
+        return replace(codec_expr_structure(expr.complement), bpe_payload=effective_bpe(expr), macs_per_hw_op=m, acc_guard_k=gk, active_fraction=af)
     if isinstance(expr, RecurrentCarryCodec): return replace(codec_expr_structure(expr.base), bpe_payload=effective_bpe(expr))
     if isinstance(expr, KVCacheCodec): return replace(codec_expr_structure(expr.cold), bpe_payload=effective_bpe(expr))
     return CodecStructure(bpe_payload=effective_bpe(expr))
@@ -641,6 +704,7 @@ def codec_expr_to_wire_codec_name(expr: CodecExpr) -> str:
         pair = _WIRE_NAME_TABLE.get(core.kind)
         base = (pair[1] if has_had else pair[0]) if pair is not None else core.kind.value
     elif isinstance(core, StreamLutCode): base = f"{'had_' if has_had else ''}slut{core.bits_per_index}b"
+    elif isinstance(core, MixedRadixPack): base = f"{'had_' if has_had else ''}mr{core.row_pack}x{core.col_pack}_{codec_expr_to_wire_codec_name(core.inner)}"
     else: base = payload.label()
     return f"sp{sparse_k}_{base}" if sparse_k > 0 else base
 
@@ -857,6 +921,7 @@ _WEIGHT_ABSORBABLE_OPS = frozenset({"linear", "matmul", "gemm", "gemv", "bmm", "
 
 def adjoint_codec_expr(expr: CodecExpr) -> CodecExpr:
     if isinstance(expr, (CodecAtom, StreamLutCode)): return replace(expr, is_adjoint=not expr.is_adjoint)
+    if isinstance(expr, MixedRadixPack): return replace(expr, inner=adjoint_codec_expr(expr.inner), is_adjoint=not expr.is_adjoint)
     if isinstance(expr, DiagonalGauge): return replace(expr, inner=adjoint_codec_expr(expr.inner))
     if isinstance(expr, OrthoWrap):
         self_adj = expr.basis == IDENTITY_BASIS or expr.basis.is_hadamard or expr.basis.kind == OrthoKind.NONE
@@ -879,6 +944,7 @@ def is_homomorphic_for_monoid(expr: CodecExpr, monoid_kind: str, *, block_scalar
     if isinstance(expr, WireCodecExpr): return rec(expr.payload)
     if isinstance(expr, CodecAtom): return True if mk in _OVERWRITE_MONOIDS else (expr.kind != AtomKind.RVQ_27B if mk in _NONLINEAR_MONOIDS else True)
     if isinstance(expr, StreamLutCode): return True if mk in _OVERWRITE_MONOIDS else ((expr.group_dim == 1 and expr.lattice_coset is None and expr.entropy_wrap is None) if mk in _NONLINEAR_MONOIDS else True)
+    if isinstance(expr, MixedRadixPack): return True if mk in _OVERWRITE_MONOIDS else (False if mk in _NONLINEAR_MONOIDS else rec(expr.inner))
     if isinstance(expr, OrthoWrap):
         if expr.basis == IDENTITY_BASIS or expr.basis.kind in (OrthoKind.NONE, OrthoKind.PERM): return rec(expr.inner)
         if expr.basis.kind in (OrthoKind.RADEMACHER_FWHT, OrthoKind.PLAIN_FWHT, OrthoKind.ROTATION):
@@ -937,14 +1003,14 @@ __all__ = [
     "CodecSynthesisResult", "CollectiveEffect", "CostParams", "DEFAULT_MINIMAL_ACT_CODEC",
     "DEFAULT_MINIMAL_WEIGHT_CODEC", "DYADIC_LUT2_I8", "DataDomain", "DiagonalGauge",
     "EffectSpec", "EquivalenceWitness", "IDENTITY_BASIS", "KVCacheCodec", "KVViewMode", "KVViewSpec",
-    "KernelScope", "LoweringCertificate", "LutKind", "MemScope", "NoFeasiblePlanError",
+    "KernelScope", "LoweringCertificate", "LutKind", "MemScope", "MixedRadixPack", "NoFeasiblePlanError",
     "NumericalProvenance", "NumericsContract", "OperatorMoments", "OrthoBasis", "OrthoKind",
     "OrthoWrap", "QualityEvidence", "RAD_FWHT64_BASIS", "RecurrentCarryCodec", "ResidualCode",
     "RoundingMode", "ScaleFmt", "ShardSpec", "SparseDtype", "SparseOutlierSplit", "StreamLutCode",
     "SubspaceSplitSum", "TensorMoments", "UnwrappedCodecExpr",
     "WireCodecExpr", "WorkloadContract", "adjoint_codec_expr", "antithetic_fwht64_basis",
     "best_hw_operand_for_codec", "bulk_bpe_of", "can_absorb_ortho_into_weight",
-    "codec_expr_structure", "codec_expr_to_wire_codec_name", "descriptor_to_codec_expr",
+    "codec_expr_structure", "codec_expr_to_wire_codec_name", "codec_roofline_factors", "descriptor_to_codec_expr",
     "effective_bpe", "effects_conflict", "evaluate_codec_expr", "evaluate_operator_moments",
     "infer_wire_codec_expr", "is_homomorphic_for_monoid", "is_ortho_invariant_op",
     "lower_expr_to_descriptor", "lower_to_micro_ir",
