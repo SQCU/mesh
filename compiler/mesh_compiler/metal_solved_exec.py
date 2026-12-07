@@ -592,51 +592,27 @@ def _contract_tg(art: LoweredDispatchArtifact, idx: int = 0) -> tuple[int, int, 
 
 @dataclass(frozen=True)
 class _BufBinding:
-    buf: MetalBuffer
-    offset: int
-    nbytes: int
-
+    buf: MetalBuffer; offset: int; nbytes: int
 
 @dataclass(frozen=True)
 class _MetalBlitStep:
-    src_buf: MetalBuffer
-    src_offset: int
-    dst_buf: MetalBuffer
-    dst_offset: int
-    size: int
-
+    src_buf: MetalBuffer; src_offset: int; dst_buf: MetalBuffer; dst_offset: int; size: int
 
 @dataclass(frozen=True)
 class _MetalKernelDispatch:
-    op_id: str
-    isa: LoweringISA
-    pipeline: MetalPipeline | None
-    grid: tuple[int, int, int]
-    threadgroup: tuple[int, int, int]
-    buffer_bindings: tuple[tuple[int, MetalBuffer, int], ...]
-    const_bindings: tuple[tuple[int, bytes], ...] = ()
-    indirect_buffer: MetalBuffer | None = None
-    indirect_offset_bytes: int = 0
-    host_fn: Callable[[], None] | None = None
-    blit_step: _MetalBlitStep | None = None
-    label: str = ""
-    gen_buffer_bindings: tuple[tuple[tuple[int, MetalBuffer, int], ...], ...] = ()
+    op_id: str; isa: LoweringISA; pipeline: MetalPipeline | None; grid: tuple[int, int, int]; threadgroup: tuple[int, int, int]
+    buffer_bindings: tuple[tuple[int, MetalBuffer, int], ...]; const_bindings: tuple[tuple[int, bytes], ...] = ()
+    indirect_buffer: MetalBuffer | None = None; indirect_offset_bytes: int = 0; host_fn: Callable[[], None] | None = None
+    blit_step: _MetalBlitStep | None = None; label: str = ""; gen_buffer_bindings: tuple[tuple[tuple[int, MetalBuffer, int], ...], ...] = ()
     arg_schema: tuple[tuple[str, str, str], ...] = ()
-
 
 @dataclass
 class MetalPendingStep:
-    step_gen: int
-    g_slot: int
-    cmd: MetalPendingCommandBuffer
-
+    step_gen: int; g_slot: int; cmd: MetalPendingCommandBuffer
 
 @dataclass(frozen=True)
 class _OutputSpec:
-    name: str
-    binding: _BufBinding
-    shape: tuple[int, ...]
-    dtype: torch.dtype
+    name: str; binding: _BufBinding; shape: tuple[int, ...]; dtype: torch.dtype
 
 
 class _DispatchContext:
@@ -1173,6 +1149,13 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
         if out_is_fwht64_i8:
             sc_nm = op.out_edges[1] if len(op.out_edges) >= 2 else f"{op.out_edges[0]}__row_scale"
             out_sc_b = ctx.edge_binding(sc_nm)
+        from .abi_schema import is_compressed_wire_codec
+        def _fwht_exit(wc_s: str, allow: bool) -> tuple[bool, str, bool]:
+            is_c = is_compressed_wire_codec(wc_s)
+            fi8 = bool(allow and out_is_fwht64_i8 and is_c and out_sc_b is not None)
+            fbf = bool(allow and out_is_fwht64_bf16 and is_c)
+            return is_c, ("fwht64_i8" if fi8 else ("fwht64_bf16" if fbf else "id")), fi8
+
         if len(cexec.stages) > 1:
             row_bytes, out_d = max(elem_b, int(cexec.row_bytes)), list[_MetalKernelDispatch]()
             for st_i, st in enumerate(cexec.stages):
@@ -1188,20 +1171,15 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                     if loc_buf_s is not dst_buf_s or loc_off_s != dst_off_s:
                         out_d.append(_MetalKernelDispatch(f"{st_id}__bye_copy", op.lowering_isa, None, (1, 1, 1), (1, 1, 1), ((0, loc_buf_s, loc_off_s), (1, dst_buf_s, dst_off_s)), blit_step=_MetalBlitStep(loc_buf_s, loc_off_s, dst_buf_s, dst_off_s, sh_bytes), label=f"aot_bye_copy_{st.role}"))
                     continue
-                from .abi_schema import is_compressed_wire_codec
                 st_wc = str(getattr(st, "wire_codec", wire_codec) or "bf16").strip().lower()
-                st_comp = is_compressed_wire_codec(st_wc)
-                st_fwht_i8 = out_is_fwht64_i8 and (st_i == len(cexec.stages) - 1) and st_comp and out_sc_b is not None
-                st_fwht_bf16 = out_is_fwht64_bf16 and (st_i == len(cexec.stages) - 1) and st_comp
-                st_ob = "fwht64_i8" if st_fwht_i8 else ("fwht64_bf16" if st_fwht_bf16 else "id")
+                st_comp, st_ob, st_fwht_i8 = _fwht_exit(st_wc, st_i == len(cexec.stages) - 1)
                 out_d.extend(self._emit_aot_crossing(session, crossing, op_id=st_id, isa=op.lowering_isa, role_tag=str(st.role), dtype_str=dtype_str, monoid_kind=mk, wire_codec=st_wc, tx_buf=tx_buf_s, tx_off=tx_off_s, dst_buf=dst_buf_s, dst_off=dst_off_s if not st_fwht_i8 else (out_b.offset + rx_off_b // elem_b), local_cached=(loc_off_s % (2 if st_comp else 8)) == 0, sharded_tx=False, chain_pub=False, emit_kick=bool(crossing.has_tx), emit_await=crossing.await_mode != "noop", await_grid_x=crossing.pages_per_frame, local_in_buf=loc_buf_s, local_in_off=loc_off_s, out_basis=st_ob, out_scale_buf=(out_sc_b.buf if st_fwht_i8 and out_sc_b is not None else None), out_scale_off=(out_sc_b.offset + (rx_off_b // (elem_b * 64)) * 4 if st_fwht_i8 and out_sc_b is not None else 0)))
             return out_d, edge
 
         st0, total_elems = cexec.stages[0], logical_elems
         reg_out_bytes = (total_elems * elem_b) if out_is_fwht64_i8 else out_b.nbytes
         pub_ok = ck in ("allreduce", "allgather", "broadcast", "p2p")
-        fused_id = self._fused_producer_map.get(op.op_id) if pub_ok else None
-        chain_id = self._chained_transfer_map.get(op.op_id) if pub_ok else None
+        fused_id, chain_id = (self._fused_producer_map.get(op.op_id) if pub_ok else None), (self._chained_transfer_map.get(op.op_id) if pub_ok else None)
         if fused_id is not None and fused_id in op_pos:
             p_idx, p_op = op_pos[fused_id]
             p_disp = dispatches[p_idx]
@@ -1217,14 +1195,9 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
             fused_id = None
             crossing = session.register_crossing(op_id=op.op_id, stage_plan=st0, fused_producer_op_id=None, total_elems=total_elems, dtype_str=dtype_str, monoid_kind=mk, grid_x=max(1, int(st0.shard_pages)), grid_y=1, in_bytes=in_b.nbytes, out_bytes=reg_out_bytes, participants=cexec.participants)
         local_in_off = (self.rank * crossing.shard_bytes) if ck in ("reducescatter", "all_to_all") else 0
-        from .abi_schema import is_compressed_wire_codec
-        st0_wc = str(getattr(st0, "wire_codec", wire_codec) or "bf16").strip().lower()
-        st0_comp = is_compressed_wire_codec(st0_wc)
+        st0_wc, chain_pub = str(getattr(st0, "wire_codec", wire_codec) or "bf16").strip().lower(), op.op_id in self._chain_pub_ops
+        st0_comp, out_b_mode, use_fwht_i8 = _fwht_exit(st0_wc, not chain_pub)
         local_cached = False if st0_comp else ((fused_id is None) and (((in_b.offset + local_in_off) % 8) == 0))
-        chain_pub = op.op_id in self._chain_pub_ops
-        use_fwht_i8 = out_is_fwht64_i8 and st0_comp and not chain_pub and out_sc_b is not None
-        use_fwht_bf16 = out_is_fwht64_bf16 and st0_comp and not chain_pub
-        out_b_mode = "fwht64_i8" if use_fwht_i8 else ("fwht64_bf16" if use_fwht_bf16 else "id")
         skip_copy = crossing.await_mode == "copy_local" and not chain_pub and fused_id is None and in_b.buf is out_b.buf and in_b.offset == out_b.offset
         return self._emit_aot_crossing(session, crossing, op_id=op.op_id, isa=op.lowering_isa, role_tag=ck, dtype_str=dtype_str, monoid_kind=mk, wire_codec=st0_wc, tx_buf=in_b.buf, tx_off=in_b.offset, dst_buf=out_b.buf, dst_off=out_b.offset, local_cached=local_cached, sharded_tx=bool(crossing.sharded_tx), chain_pub=chain_pub, emit_kick=bool(crossing.has_tx and fused_id is None), emit_await=not skip_copy, await_grid_x=(self.world_size * crossing.pages_per_frame) if crossing.await_mode == "gather" else crossing.pages_per_frame, out_basis=out_b_mode, out_scale_buf=(out_sc_b.buf if use_fwht_i8 and out_sc_b is not None else None), out_scale_off=(out_sc_b.offset if use_fwht_i8 and out_sc_b is not None else 0)), edge
 
