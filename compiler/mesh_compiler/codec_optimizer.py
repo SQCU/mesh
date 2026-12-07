@@ -75,8 +75,6 @@ def _spec_elems(s: LayerCodecSpec) -> float:
     if s.domain in (DataDomain.KV_HOT, DataDomain.KV_COLD):
         es = min(max(1, int(s.seq_len)), int(s.window_len)) if int(s.window_len) > 0 else max(1, int(s.seq_len))
         return 2.0 * es * max(1, s.n) * max(1, s.k)
-    if s.domain == DataDomain.NORM_WEIGHT:
-        return float(max(1, int(s.k)))
     return float(max(1, s.m) * max(1, s.n)) if s.domain == DataDomain.WIRE_COMM else float(s.n * s.k)
 
 def _build_layer_frontier(
@@ -87,12 +85,7 @@ def _build_layer_frontier(
 ) -> list[LayerCodecCandidate]:
     eff_bw, n_el, energies, rr, use_cut = max(node.total_dram_bw_gbs * node.mem_bw_efficiency * 1e9, 1.0), _spec_elems(spec), None, "rtn", False
     cands: list[CodecExpr]
-    if spec.domain == DataDomain.NORM_WEIGHT:
-        cands = [pt.expr for pt in ca.solve_1d_norm_codec_dp(
-            node, tensor_moments=spec.tensor_moments, k=max(1, int(spec.k)), depth_L=1,
-            temperature=temperature, max_lyapunov_shift=max_lyapunov_shift, require_measured=require_measured,
-        )]
-    elif spec.domain in (DataDomain.KV_HOT, DataDomain.KV_COLD):
+    if spec.domain in (DataDomain.KV_HOT, DataDomain.KV_COLD):
         hp_kv: CodecExpr = ca.ATOM_FP8_E4M3 if node.supports_mma(HwOperand.FP8) else OrthoWrap(RAD_FWHT64_BASIS, ca.ATOM_INT8)
         hots: tuple[CodecExpr, ...] = (hp_kv, OrthoWrap(RAD_FWHT64_BASIS, ca.ATOM_INT8), SparseOutlierSplit(2, 64, hp_kv, OrthoWrap(RAD_FWHT64_BASIS, ca.ATOM_INT6)))
         colds: list[CodecExpr] = [OrthoWrap(RAD_FWHT64_BASIS, ca.ATOM_INT8), SparseOutlierSplit(2, 64, hp_kv, OrthoWrap(RAD_FWHT64_BASIS, ca.ATOM_INT6)), OrthoWrap(RAD_FWHT64_BASIS, ca.ATOM_INT6), SparseOutlierSplit(2, 64, hp_kv, OrthoWrap(RAD_FWHT64_BASIS, ca.ATOM_INT4)), OrthoWrap(RAD_FWHT64_BASIS, ca.ATOM_INT4), ca.ATOM_RVQ_27B, OrthoWrap(RAD_FWHT64_BASIS, ca.ATOM_LUT4_16)]
@@ -962,6 +955,18 @@ def measure_2d_operand_moments(
     return tm, ch_norms
 
 
+def measure_operand_moments(
+    tensor: torch.Tensor, *, norm_weight: torch.Tensor | None = None, act_rms: torch.Tensor | None = None, sample_rows: int = 512,
+) -> tuple[TensorMoments, tuple[float, ...]]:
+    """Unified operand-measured moment extractor for ANY 1D/2D/ND tensor (weights, diagonal scales, activations, projections)."""
+    t = tensor.detach().to(torch.float32)
+    if t.ndim == 1:
+        tm = measure_1d_norm_moments(t)
+        return tm, tuple(float(v) for v in t.abs().tolist())
+    t2 = t.reshape(-1, int(t.shape[-1]))
+    return measure_2d_operand_moments(t2, norm_weight=norm_weight, act_rms=act_rms, sample_rows=sample_rows)
+
+
 def absorb_fwht64_into_linear_weight(weight: torch.Tensor, *, side: str = "in", norm_weight: torch.Tensor | None = None, allow_high_dr_fold: bool = False, max_norm_dynamic_range: float = 16.0) -> torch.Tensor:
     from .eager_guard import allow_compiler_frontend
     if weight.ndim < 2 or side not in ("in", "out", "both"): raise ValueError(f"Invalid weight.ndim={weight.ndim} or side={side!r}")
@@ -1029,7 +1034,7 @@ __all__ = [
     "NetworkCodecPlan", "NoFeasiblePlanError", "PackedWeightBundle", "PackedWeightEntry",
     "absorb_fwht64_into_linear_weight", "dequant_codec_descriptor", "extract_codec_pack_spec",
     "fit_weighted_lloyd_max_16", "fwht64_antithetic_torch", "fwht64_blocks",
-    "measure_1d_norm_moments", "measure_2d_operand_moments",
+    "measure_1d_norm_moments", "measure_2d_operand_moments", "measure_operand_moments",
     "optimize_network_codecs", "pack_codec_descriptor", "pack_codec_streams_for_micro_ir",
     "pack_log_range_1d", "pack_residual_svd_mmse", "pack_wcodec_2d", "pack_weights_for_solved_graph",
     "quantize_block64_ldlq", "quantize_nvfp4_2d", "quantize_nvfp4_ldlq_2d",

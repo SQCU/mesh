@@ -26,7 +26,7 @@ class NoFeasiblePlanError(RuntimeError):
 
 class DataDomain(str, Enum):
     WEIGHT, LM_HEAD_PROJ, EMBED_LOOKUP, RESIDUAL_ACT = "weight", "lm_head_proj", "embed_lookup", "residual_act"
-    KV_HOT, KV_COLD, ROUTER_ACT, WIRE_COMM, NORM_WEIGHT = "kv_hot", "kv_cold", "router_act", "wire_comm", "norm_weight"
+    KV_HOT, KV_COLD, ROUTER_ACT, WIRE_COMM = "kv_hot", "kv_cold", "router_act", "wire_comm"
 
 class KernelScope(str, Enum):
     LINEAR_GEMM, MOE_GEMM, ATTN_GLOBAL, ATTN_SLIDING, ACT_COMM, GRAD_COMM = "linear_gemm", "moe_gemm", "attn_global", "attn_sliding", "act_comm", "grad_comm"
@@ -1222,37 +1222,6 @@ def _convex_lower_hull_2d(pts: list[CodecFrontierPoint], x_attr: str) -> list[Co
     return hull
 
 
-def solve_1d_norm_codec_dp(
-    node_or_link: str | NodeArch | DirectedLink, *, tensor_moments: TensorMoments | None = None,
-    k: int = 1536, depth_L: int = 1, temperature: float = 0.7, max_lyapunov_shift: float = 0.015,
-    require_measured: bool = False,
-) -> tuple[CodecFrontierPoint, ...]:
-    if require_measured and (tensor_moments is None or not tensor_moments.is_measured):
-        raise NoFeasiblePlanError("solve_1d_norm_codec_dp requires measured TensorMoments (is_measured=True)")
-    node = M5_ULTRA_NODE if isinstance(node_or_link, DirectedLink) else resolve_target_node(node_or_link)
-    kt = max(1, int(k))
-    has_neg = bool(tensor_moments.norm_has_neg) if tensor_moments is not None else False
-    cands: list[CodecExpr] = [
-        LogRangeCode(4, 64, has_neg, 32.0),
-        LogRangeCode(6, 64, has_neg, 32.0),
-        LogRangeCode(8, 0, has_neg, 0.0),
-        LogRangeCode(8, 64, has_neg, 32.0),
-        LogRangeCode(10, 0, has_neg, 0.0),
-        LogRangeCode(10, 64, has_neg, 32.0),
-        LogRangeCode(12, 0, has_neg, 0.0),
-        ATOM_FP8_E4M3,
-        ATOM_WIRE_BF16,
-    ]
-    scored: list[CodecFrontierPoint] = []
-    for ex in cands:
-        mom = evaluate_operator_moments(ex, tensor_moments=tensor_moments)
-        bpe, snr, kl, tus = evaluate_codec_expr(ex, tensor_moments=tensor_moments, m=1, n=1, k=kt, node_arch=node, basis_hoisted=True, depth_L=depth_L, temperature=temperature)
-        scored.append(CodecFrontierPoint(ex, bpe, snr, kl, tus, mom.lyapunov_shift, round(bulk_bpe_of(ex), 3)))
-    pool = [p for p in scored if p.lyapunov_shift <= max_lyapunov_shift] or scored
-    hull = _convex_lower_hull_2d(pool, "bpe")
-    return tuple(sorted(hull, key=lambda p: (p.bpe, p.time_us, p.kl)))
-
-
 def solve_compositional_codec_dp(
     node_or_link: str | NodeArch | DirectedLink, *, channel_energies: Sequence[float] | None = None,
     tensor_moments: TensorMoments | None = None, partner_bases: Sequence[OrthoBasis] | None = None,
@@ -1271,6 +1240,12 @@ def solve_compositional_codec_dp(
     _w = (lambda ex: WireCodecExpr(ex, link_gbs=link_gbs, latency_us=link_lat, pipelined=True)) if is_link else (lambda ex: ex)
     has_norm_gauge = bool(tensor_moments is not None and tensor_moments.is_measured and tensor_moments.norm_dynamic_range > 1.001)
     norm_has_neg = bool(tensor_moments.norm_has_neg) if tensor_moments is not None else False
+    log_cands: tuple[CodecExpr, ...] = (
+        LogRangeCode(4, 64, norm_has_neg, 32.0), LogRangeCode(6, 64, norm_has_neg, 32.0),
+        LogRangeCode(8, 0, norm_has_neg, 0.0), LogRangeCode(8, 64, norm_has_neg, 32.0),
+        LogRangeCode(10, 0, norm_has_neg, 0.0), LogRangeCode(10, 64, norm_has_neg, 32.0),
+        LogRangeCode(12, 0, norm_has_neg, 0.0),
+    )
     norm_cands: tuple[CodecExpr, ...] = (LogRangeCode(8, 64, norm_has_neg, 32.0), LogRangeCode(8, 0, norm_has_neg, 0.0), LogRangeCode(6, 64, norm_has_neg, 32.0))
     _g_fold = (lambda ex: DiagonalGauge(ex, 1.0, True)) if not is_link else (lambda ex: ex)
     _g_unfold = (lambda ex, nc: DiagonalGauge(ex, 0.0, False, norm_codec=nc, fused_inline=True)) if not is_link else (lambda ex, nc: ex)
@@ -1281,6 +1256,8 @@ def solve_compositional_codec_dp(
     rvq2_4b, rvq2_2b = StreamLutCode(4, 1, 2, "int8", True, scale_fmt=sfmt), StreamLutCode(2, 1, 2, "int8", True, scale_fmt=sfmt)
 
     l0_atoms: list[CodecExpr] = [a.with_rounding(rm) if isinstance(a, CodecAtom) else a for a in (ATOM_INT4, ATOM_INT4_ASYM, ATOM_FP4_E2M1, lut4_i8, lut2_i8, ATOM_LUT4_16, rvq2_2b, ATOM_INT6, ATOM_INT8, ATOM_FP8_E4M3, ATOM_WIRE_BF16)]
+    if not is_link and tensor_moments is not None and tensor_moments.is_measured and (tensor_moments.norm_log2_span_global > 0.0 or tensor_moments.norm_log2_span_blk64 > 0.0):
+        l0_atoms.extend(log_cands)
     mr_atoms: list[MixedRadixPack] = []
     if not is_link and arch.supports_mma(HwOperand.I8):
         for qa, qw in ((1, 1), (3, 1), (3, 2), (7, 1)):
@@ -1506,7 +1483,7 @@ __all__ = [
     "infer_wire_codec_expr", "is_homomorphic_for_monoid", "is_ortho_invariant_op",
     "lower_expr_to_descriptor", "lower_to_micro_ir", "price_chain_homomorphic_flow",
     "project_wire_codec_expr", "recover_walsh_row64", "resolve_k_axis_block_split_strata", "resolve_target_node",
-    "resolve_wire_codec_fields", "select_wire_codec_expr", "solve_1d_norm_codec_dp", "solve_blocksplit_waterfilling",
+    "resolve_wire_codec_fields", "select_wire_codec_expr", "solve_blocksplit_waterfilling",
     "solve_compositional_codec_dp", "solve_operand_tuple_dp", "synthesize_radix_configs",
     "synthesize_codec_expr", "synthesize_codec_frontier", "term_homomorphic_classes", "to_bilinear_terms",
     "unwrap_codec_transforms", "verify_antithetic_pair_correlation", "walsh_row_mask64",
