@@ -1305,44 +1305,58 @@ def _emit_per_row_i8_pack_kernel(
         f"    const int32_t k_lo = max(1, {dim_param} - K_HI);",
     ]
     # Pass 1: per-row rms (if is_rms), O_hi pass-through (if emit_o_hi), and abs-sum (ternary) or absmax (symmetric) over [K_HI, dim)
+    fuse_rms_stat = bool(is_rms and rms_x_expr and rms_w_expr and not has_fwht and not scalar_eps)
     body.append("    for (int32_t u = 0; u < RA; ++u) {")
     body.append("        const int32_t row = grp * RA + u;")
     body.append("        if (row >= rows) { if (tid == 0) { sm_rstd[u] = 1.0f; sm_stat[u] = 1.0f; } __syncthreads(); continue; }")
     body.append(f"        const int64_t row_off = static_cast<int64_t>(row) * {dim_param};")
-    if is_rms:
+    if fuse_rms_stat:
         assert rms_x_expr is not None and rms_w_expr is not None
         body.extend([
-            "        float acc_ss = 0.0f;",
-            f"        for (int32_t c = tid; c < {dim_param}; c += NW * 32) {{ const float xv = {rms_x_expr('row_off', 'c')}; acc_ss = fmaf(xv, xv, acc_ss); }}",
-            "        acc_ss = warp_reduce_sum(acc_ss); if (lane == 0) sm_a[warp] = acc_ss; __syncthreads();",
-            f"        if (warp == 0) {{ float tot = warp_reduce_sum((lane < NW) ? sm_a[lane] : 0.0f); if (lane == 0) sm_rstd[u] = rsqrtf(tot / static_cast<float>({dim_param}) + {_fmt_f32(rms_eps)}); }} __syncthreads();",
+            "        float acc_ss = 0.0f, acc_st = 0.0f;",
+            f"        for (int32_t c = tid; c < {dim_param}; c += NW * 32) {{ const float xv = {rms_x_expr('row_off', 'c')}; acc_ss = fmaf(xv, xv, acc_ss); if (c >= K_HI) {{ const float vw = fabsf(xv * {rms_w_expr('c')}); {'acc_st += vw;' if is_tern else 'acc_st = fmaxf(acc_st, vw);'} }} }}",
+            f"        acc_ss = warp_reduce_sum(acc_ss); acc_st = {red_op}(acc_st); if (lane == 0) {{ sm_a[warp] = acc_ss; sm_b[warp] = acc_st; }} __syncthreads();",
+            f"        if (warp == 0) {{ float tot_ss = warp_reduce_sum((lane < NW) ? sm_a[lane] : 0.0f), tot_st = {red_op}((lane < NW) ? sm_b[lane] : 0.0f); if (lane == 0) {{ const float rstd_v = rsqrtf(tot_ss / static_cast<float>({dim_param}) + {_fmt_f32(rms_eps)}); sm_rstd[u] = rstd_v; sm_stat[u] = {'fmaxf((tot_st * rstd_v) / static_cast<float>(k_lo), 1e-7f)' if is_tern else 'fmaxf((tot_st * rstd_v) / static_cast<float>(QA), 1e-7f)'}; }} }} __syncthreads();",
             "        const float rstd_u = sm_rstd[u];",
         ])
+        if emit_o_hi and k_hi > 0:
+            body.append(f"        for (int32_t c = tid; c < K_HI && c < {dim_param}; c += NW * 32) O_hi[row_off + c] = f32_to_bf16_rn({_val_expr('row_off', 'c', 'rstd_u')});")
     else:
-        body.append("        const float rstd_u = 1.0f; (void)rstd_u;")
-    if emit_o_hi and k_hi > 0:
-        body.append(f"        for (int32_t c = tid; c < K_HI && c < {dim_param}; c += NW * 32) O_hi[row_off + c] = f32_to_bf16_rn({_val_expr('row_off', 'c', 'rstd_u')});")
-    body.append("        float acc_st = 0.0f;")
-    if has_fwht:
+        if is_rms:
+            assert rms_x_expr is not None and rms_w_expr is not None
+            body.extend([
+                "        float acc_ss = 0.0f;",
+                f"        for (int32_t c = tid; c < {dim_param}; c += NW * 32) {{ const float xv = {rms_x_expr('row_off', 'c')}; acc_ss = fmaf(xv, xv, acc_ss); }}",
+                "        acc_ss = warp_reduce_sum(acc_ss); if (lane == 0) sm_a[warp] = acc_ss; __syncthreads();",
+                f"        if (warp == 0) {{ float tot = warp_reduce_sum((lane < NW) ? sm_a[lane] : 0.0f); if (lane == 0) sm_rstd[u] = rsqrtf(tot / static_cast<float>({dim_param}) + {_fmt_f32(rms_eps)}); }} __syncthreads();",
+                "        const float rstd_u = sm_rstd[u];",
+            ])
+        else:
+            body.append("        if (tid == 0) sm_rstd[u] = 1.0f; const float rstd_u = 1.0f; (void)rstd_u;")
+        if emit_o_hi and k_hi > 0:
+            body.append(f"        for (int32_t c = tid; c < K_HI && c < {dim_param}; c += NW * 32) O_hi[row_off + c] = f32_to_bf16_rn({_val_expr('row_off', 'c', 'rstd_u')});")
+        body.append("        float acc_st = 0.0f;")
+        if has_fwht:
+            body.extend([
+                f"        for (int32_t blk = warp; blk < ((k_lo + 63) >> 6); blk += NW) {{ const int32_t c0 = K_HI + (blk << 6) + (lane << 1), c1 = c0 + 1;",
+                f"            float v0 = (c0 < {dim_param}) ? ({_val_expr('row_off', 'c0', 'rstd_u')}) : 0.0f, v1 = (c1 < {dim_param}) ? ({_val_expr('row_off', 'c1', 'rstd_u')}) : 0.0f;",
+                *([f"            {rad_flip}"] if rad_flip else []),
+                "            fwht64_warp_pair(v0, v1, static_cast<unsigned int>(lane));",
+                f"            {'acc_st += fabsf(v0) + fabsf(v1);' if is_tern else 'acc_st = fmaxf(acc_st, fmaxf(fabsf(v0), fabsf(v1)));'} }}",
+            ])
+        else:
+            body.append(f"        for (int32_t c = K_HI + tid; c < {dim_param}; c += NW * 32) {{ const float v = {_val_expr('row_off', 'c', 'rstd_u')}; {'acc_st += fabsf(v);' if is_tern else 'acc_st = fmaxf(acc_st, fabsf(v));'} }}")
         body.extend([
-            f"        for (int32_t blk = warp; blk < ((k_lo + 63) >> 6); blk += NW) {{ const int32_t c0 = K_HI + (blk << 6) + (lane << 1), c1 = c0 + 1;",
-            f"            float v0 = (c0 < {dim_param}) ? ({_val_expr('row_off', 'c0', 'rstd_u')}) : 0.0f, v1 = (c1 < {dim_param}) ? ({_val_expr('row_off', 'c1', 'rstd_u')}) : 0.0f;",
-            *([f"            {rad_flip}"] if rad_flip else []),
-            "            fwht64_warp_pair(v0, v1, static_cast<unsigned int>(lane));",
-            f"            {'acc_st += fabsf(v0) + fabsf(v1);' if is_tern else 'acc_st = fmaxf(acc_st, fmaxf(fabsf(v0), fabsf(v1)));'} }}",
+            f"        acc_st = {red_op}(acc_st); if (lane == 0) sm_b[warp] = acc_st; __syncthreads();",
+            f"        if (warp == 0) {{ float tot_st = {red_op}((lane < NW) ? sm_b[lane] : 0.0f); if (lane == 0) sm_stat[u] = {'fmaxf(tot_st / static_cast<float>(k_lo), 1e-7f)' if is_tern else 'fmaxf(tot_st / static_cast<float>(QA), 1e-7f)'}; }} __syncthreads();",
         ])
-    else:
-        body.append(f"        for (int32_t c = K_HI + tid; c < {dim_param}; c += NW * 32) {{ const float v = {_val_expr('row_off', 'c', 'rstd_u')}; {'acc_st += fabsf(v);' if is_tern else 'acc_st = fmaxf(acc_st, fabsf(v));'} }}")
-    body.extend([
-        f"        acc_st = {red_op}(acc_st); if (lane == 0) sm_b[warp] = acc_st; __syncthreads();",
-        f"        if (warp == 0) {{ float tot_st = {red_op}((lane < NW) ? sm_b[lane] : 0.0f); if (lane == 0) sm_stat[u] = {'fmaxf(tot_st / static_cast<float>(k_lo), 1e-7f)' if is_tern else 'fmaxf(tot_st / static_cast<float>(QA), 1e-7f)'}; }} __syncthreads();",
-    ])
     if not is_tern:
         body.append("        if (tid == 0) SX[row] = sm_stat[u];")
     body.append("    }")
 
     # Pass 2: quantize, pack RA rows with radix BA over [K_HI, dim), store O, and (for ternary) finalize optimal LS scale SX[row]
     body.append(f"    const int64_t pk_off = static_cast<int64_t>(grp) * {dim_param};")
+    body.append("    float inv_s_u[RA], rstd_l[RA];\n    #pragma unroll\n    for (int32_t u = 0; u < RA; ++u) { inv_s_u[u] = 1.0f / sm_stat[u]; rstd_l[u] = sm_rstd[u]; }")
     if is_tern:
         body.append("    float dot_u[RA], cnt_u[RA];\n    #pragma unroll\n    for (int32_t u = 0; u < RA; ++u) { dot_u[u] = 0.0f; cnt_u[u] = 0.0f; }")
     if has_fwht:
@@ -1355,12 +1369,11 @@ def _emit_per_row_i8_pack_kernel(
             "            const int32_t row = grp * RA + u;",
             "            if (row < rows) {",
             f"                const int64_t row_off = static_cast<int64_t>(row) * {dim_param};",
-            "                const float inv_s = 1.0f / sm_stat[u];",
-            f"                float v0 = (c0 < {dim_param}) ? ({_val_expr('row_off', 'c0', 'sm_rstd[u]')}) : 0.0f;",
-            f"                float v1 = (c1 < {dim_param}) ? ({_val_expr('row_off', 'c1', 'sm_rstd[u]')}) : 0.0f;",
+            f"                float v0 = (c0 < {dim_param}) ? ({_val_expr('row_off', 'c0', 'rstd_l[u]')}) : 0.0f;",
+            f"                float v1 = (c1 < {dim_param}) ? ({_val_expr('row_off', 'c1', 'rstd_l[u]')}) : 0.0f;",
             *([f"                {rad_flip}"] if rad_flip else []),
             "                fwht64_warp_pair(v0, v1, static_cast<unsigned int>(lane));",
-            "                const int32_t q0 = max(-QA, min(QA, __float2int_rn(v0 * inv_s))), q1 = max(-QA, min(QA, __float2int_rn(v1 * inv_s)));",
+            "                const int32_t q0 = max(-QA, min(QA, __float2int_rn(v0 * inv_s_u[u]))), q1 = max(-QA, min(QA, __float2int_rn(v1 * inv_s_u[u])));",
             "                pk0 += q0 * rad; pk1 += q1 * rad;",
             *([f"                if (c0 < {dim_param}) {{ dot_u[u] = fmaf(v0, static_cast<float>(q0), dot_u[u]); cnt_u[u] += fabsf(static_cast<float>(q0)); }}",
                f"                if (c1 < {dim_param}) {{ dot_u[u] = fmaf(v1, static_cast<float>(q1), dot_u[u]); cnt_u[u] += fabsf(static_cast<float>(q1)); }}"] if is_tern else []),
@@ -1380,8 +1393,8 @@ def _emit_per_row_i8_pack_kernel(
             "            const int32_t row = grp * RA + u;",
             "            if (row < rows) {",
             f"                const int64_t row_off = static_cast<int64_t>(row) * {dim_param};",
-            f"                const float y = {_val_expr('row_off', 'c', 'sm_rstd[u]')};",
-            "                const int32_t q = max(-QA, min(QA, __float2int_rn(y / sm_stat[u])));",
+            f"                const float y = {_val_expr('row_off', 'c', 'rstd_l[u]')};",
+            "                const int32_t q = max(-QA, min(QA, __float2int_rn(y * inv_s_u[u])));",
             "                pk += q * rad;",
             *(["                dot_u[u] = fmaf(y, static_cast<float>(q), dot_u[u]); cnt_u[u] += fabsf(static_cast<float>(q));"] if is_tern else []),
             "            }",

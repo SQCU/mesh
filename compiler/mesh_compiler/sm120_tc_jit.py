@@ -1003,17 +1003,46 @@ def lower_tc_mixed_radix_gemm_to_sm120_cuda(
     epilogue_ops: Sequence[Any] = (), kernel_name: str | None = None,
     k_hi: int = 0, w_hi_stream: str = "", w_lo_stream: str = "data", w_lo_rscale_stream: str = "rscale",
 ) -> Sm120JitKernelSource:
-    """Native SM120 ``mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32`` mixed-radix TC GEMM (unsplit, split-K, & outlier-split k_hi)."""
+    """Pipelined SM120 ``cp.async`` + swizzled SMEM + ``ldmatrix`` + ``mma.sync.m16n8k32.s8`` mixed-radix TC GEMM."""
     eff_plan = _resolve_plan(prog, plan)
-    eff_bm, eff_bn, eff_bk, eff_stages = _resolve_gemm_tile(eff_plan, bm, bn, bk, stages)
+    eff_bm, eff_bn, _eff_bk, eff_stages = _resolve_gemm_tile(eff_plan, bm, bn, bk, stages)
     eff_sk, eff_khi = max(1, int(split_k)), max(0, int(k_hi))
+    eff_stages = max(2, min(4, int(eff_stages)))
     eff_out_bf16 = False if eff_sk > 1 else _resolve_out_bf16(prog, out_bf16)
     eff_eps = () if eff_sk > 1 else _collect_epilogues(prog, epilogue_ops)
     ep_fn, ep_params, ep_feats, ep_call = _emit_epilogue_fn(eff_eps, res_is_bf16=eff_out_bf16)
     ra, rw, ba, bw = max(1, int(mr_expr.row_pack)), max(1, int(mr_expr.col_pack)), max(1, int(mr_expr.base_a)), max(2, int(mr_expr.base_w))
     raw_kw = int(mr_expr.k_window) if int(mr_expr.k_window) > 0 else 64
     kw = max(32, ((raw_kw + 31) // 32) * 32)
-    kname = sanitize_ident(kernel_name or f"sm120_tc_mr{ra}x{rw}_ba{ba}_bw{bw}_hi{eff_khi}_{eff_bm}x{eff_bn}x{eff_bk}{'_sk' + str(eff_sk) if eff_sk > 1 else ''}")
+
+    # Keep per-thread accumulator footprint (f_acc + i_acc = 4*tm*tn*(ra*rw+1)) <= 80 regs so total regs <= 128 (2+ CTAs/SM, 3-stage SMEM)
+    req_nw = max(4, int(eff_plan.num_subgroups))
+    wm, wn, total_warps, threads, tm, tn = _warp_layout(eff_bm, eff_bn, req_nw, eff_plan.warp_grid)
+    while tm * tn * (ra * rw + 1) > 20 and (eff_bn > 64 or eff_bm > 64 or req_nw < 8):
+        if eff_bn > 64:
+            eff_bn //= 2
+        elif eff_bm > 64:
+            eff_bm //= 2
+        elif req_nw < 8:
+            req_nw = 8
+        wm, wn, total_warps, threads, tm, tn = _warp_layout(eff_bm, eff_bn, req_nw)
+
+    # Prefer 128B K-stages (4 x mma_s8_m16n8k32 per sync) when 2+ stages fit in 48KB (enables 2 CTAs/SM on 100KB SMEM)
+    if 2 * (eff_bm + eff_bn) * 128 <= 49152:
+        stg_bk = 128
+        eff_stages = 3 if 3 * (eff_bm + eff_bn) * 128 <= 49152 else 2
+    else:
+        stg_bk = 64
+        eff_stages = 3 if 3 * (eff_bm + eff_bn) * 64 <= 49152 else 2
+    row_v4 = stg_bk // 16
+    k_per_stage = stg_bk // 32
+
+    smem_a_v4, smem_b_v4 = eff_bm * row_v4, eff_bn * row_v4
+    stg_v4 = smem_a_v4 + smem_b_v4
+    smem_bytes = eff_stages * stg_v4 * 16
+    swz_fn_src, swz_tag = emit_smem_swizzle_fn("tc_mr_swz", _build_smem_layout(max(eff_bm, eff_bn), stg_bk, 1, plan=eff_plan))
+    hi_swz_src = emit_smem_swizzle_fn("tc_mr_hi_swz", _build_smem_layout(max(eff_bm, eff_bn), 32, 2, plan=eff_plan))[0] if eff_khi > 0 else ""
+    kname = sanitize_ident(kernel_name or f"sm120_tc_mr{ra}x{rw}_ba{ba}_bw{bw}_hi{eff_khi}_{eff_bm}x{eff_bn}x{stg_bk}s{eff_stages}{'_sk' + str(eff_sk) if eff_sk > 1 else ''}")
     o_ty = "uint16_t" if eff_out_bf16 else "float"
     hi_params = [("const uint16_t* __restrict__ A_hi", "A_hi", "ptr"), ("const uint16_t* __restrict__ W_hi", "W_hi", "ptr")] if eff_khi > 0 else []
     params = [
@@ -1023,40 +1052,202 @@ def lower_tc_mixed_radix_gemm_to_sm120_cuda(
         (f"{o_ty}* __restrict__ O", "O", "ptr"), ("int32_t M", "M", "i32"), ("int32_t N", "N", "i32"), ("int32_t K", "K", "i32"),
         *([("int32_t split_k", "split_k", "i32")] if eff_sk > 1 else []), *ep_params,
     ]
-    sk_hdr = (
-        ["    const int32_t sk_idx = static_cast<int32_t>(blockIdx.z), k_lo = max(0, K - K_HI), n_kw = (k_lo + KW - 1) / KW, kw_per_sp = (n_kw + split_k - 1) / split_k;",
-         "    const int32_t kw_begin = min(k_lo, sk_idx * kw_per_sp * KW), kw_limit = min(k_lo, (sk_idx + 1) * kw_per_sp * KW);",
-         "    const int64_t o_base = static_cast<int64_t>(sk_idx) * static_cast<int64_t>(M) * static_cast<int64_t>(N);"]
-        if eff_sk > 1 else ["    const int32_t sk_idx = 0, k_lo = max(0, K - K_HI), kw_begin = 0, kw_limit = k_lo; (void)sk_idx; const int64_t o_base = 0LL;"]
+
+    # Fast zero-IDIV FP32 exact radix flush (exact for all carry-free |i_acc| < 2^24)
+    def _emit_radix_flush(indent: str) -> list[str]:
+        if ra == 1 and rw == 2:
+            return [
+                f"{indent}#pragma unroll\n{indent}for (int mi = 0; mi < {tm}; ++mi) for (int ni = 0; ni < {tn}; ++ni) for (int e = 0; e < 4; ++e) {{",
+                f"{indent}    const float df = static_cast<float>(i_acc[mi][ni][e]), q1 = rintf(df * {fmt_f32(1.0 / bw)});",
+                f"{indent}    f_acc[0][0][mi][ni][e] = fmaf(-q1, {fmt_f32(float(bw))}, f_acc[0][0][mi][ni][e] + df); f_acc[0][1][mi][ni][e] += q1; i_acc[mi][ni][e] = 0;",
+                f"{indent}}}",
+            ]
+        return [
+            f"{indent}#pragma unroll\n{indent}for (int mi = 0; mi < {tm}; ++mi) for (int ni = 0; ni < {tn}; ++ni) for (int e = 0; e < 4; ++e) {{",
+            f"{indent}    float cur_w = static_cast<float>(i_acc[mi][ni][e]); i_acc[mi][ni][e] = 0;",
+            f"{indent}    #pragma unroll\n{indent}    for (int v = 0; v < {rw}; ++v) {{",
+            f"{indent}        float qw = (v + 1 < {rw}) ? rintf(cur_w * {fmt_f32(1.0 / bw)}) : 0.0f;",
+            f"{indent}        float cur_a = (v + 1 < {rw}) ? fmaf(-qw, {fmt_f32(float(bw))}, cur_w) : cur_w; cur_w = qw;",
+            f"{indent}        #pragma unroll\n{indent}        for (int u = 0; u < {ra}; ++u) {{",
+            f"{indent}            float qa = (u + 1 < {ra}) ? rintf(cur_a * {fmt_f32(1.0 / ba)}) : 0.0f;",
+            f"{indent}            float dig = (u + 1 < {ra}) ? fmaf(-qa, {fmt_f32(float(ba))}, cur_a) : cur_a; cur_a = qa;",
+            f"{indent}            f_acc[u][v][mi][ni][e] += dig;",
+            f"{indent}        }}",
+            f"{indent}    }}",
+            f"{indent}}}",
+        ]
+
+    # Build inner MMA step for one 32-elem K slice
+    def _emit_s8_mma_step(kk_expr: str, indent: str) -> list[str]:
+        lines = [
+            f"{indent}uint32_t ra_m[{tm}][4];",
+            f"{indent}#pragma unroll\n{indent}for (int mi = 0; mi < {tm}; ++mi) {{",
+            f"{indent}    int ar = wm_id * {tm * 16} + mi * 16 + (lane & 15), ac16 = ({kk_expr}) * 2 + ((lane >> 4) & 1);",
+            f"{indent}    ldmatrix_x4(ra_m[mi][0], ra_m[mi][1], ra_m[mi][2], ra_m[mi][3], sA + ar * {row_v4} + tc_mr_swz(ar, ac16));",
+            f"{indent}}}",
+        ]
+        if tn % 2 == 0 and tn >= 2:
+            lines.extend([
+                f"{indent}#pragma unroll\n{indent}for (int np = 0; np < {tn // 2}; ++np) {{",
+                f"{indent}    int br = wn_id * {tn * 8} + np * 16 + ((lane & 7) | ((lane & 16) >> 1)), bc16 = ({kk_expr}) * 2 + ((lane >> 3) & 1);",
+                f"{indent}    uint32_t b0, b1, b2, b3; ldmatrix_x4(b0, b1, b2, b3, sB + br * {row_v4} + tc_mr_swz(br, bc16));",
+                f"{indent}    #pragma unroll\n{indent}    for (int mi = 0; mi < {tm}; ++mi) {{",
+                f"{indent}        mma_s8_m16n8k32(i_acc[mi][np * 2][0], i_acc[mi][np * 2][1], i_acc[mi][np * 2][2], i_acc[mi][np * 2][3], ra_m[mi][0], ra_m[mi][1], ra_m[mi][2], ra_m[mi][3], b0, b1, i_acc[mi][np * 2][0], i_acc[mi][np * 2][1], i_acc[mi][np * 2][2], i_acc[mi][np * 2][3]);",
+                f"{indent}        mma_s8_m16n8k32(i_acc[mi][np * 2 + 1][0], i_acc[mi][np * 2 + 1][1], i_acc[mi][np * 2 + 1][2], i_acc[mi][np * 2 + 1][3], ra_m[mi][0], ra_m[mi][1], ra_m[mi][2], ra_m[mi][3], b2, b3, i_acc[mi][np * 2 + 1][0], i_acc[mi][np * 2 + 1][1], i_acc[mi][np * 2 + 1][2], i_acc[mi][np * 2 + 1][3]);",
+                f"{indent}    }}",
+                f"{indent}}}",
+            ])
+        else:
+            lines.extend([
+                f"{indent}uint32_t rb_m[{tn}][2];",
+                f"{indent}#pragma unroll\n{indent}for (int ni = 0; ni < {tn}; ++ni) {{",
+                f"{indent}    int br = wn_id * {tn * 8} + ni * 8 + (lane & 7), bc16 = ({kk_expr}) * 2 + ((lane >> 3) & 1);",
+                f"{indent}    uint32_t t2, t3; ldmatrix_x4(rb_m[ni][0], rb_m[ni][1], t2, t3, sB + br * {row_v4} + tc_mr_swz(br, bc16));",
+                f"{indent}}}",
+                f"{indent}#pragma unroll\n{indent}for (int mi = 0; mi < {tm}; ++mi) for (int ni = 0; ni < {tn}; ++ni)",
+                f"{indent}    mma_s8_m16n8k32(i_acc[mi][ni][0], i_acc[mi][ni][1], i_acc[mi][ni][2], i_acc[mi][ni][3], ra_m[mi][0], ra_m[mi][1], ra_m[mi][2], ra_m[mi][3], rb_m[ni][0], rb_m[ni][1], i_acc[mi][ni][0], i_acc[mi][ni][1], i_acc[mi][ni][2], i_acc[mi][ni][3]);",
+            ])
+        return lines
+
+    stages_per_kw = max(1, kw // stg_bk)
+    if kw < stg_bk:
+        flush_every_kk = max(1, kw // 32)
+        mma_stage_lines = []
+        for kk_i in range(k_per_stage):
+            mma_stage_lines.extend(["            {", *_emit_s8_mma_step(str(kk_i), "                "), "            }"])
+            if (kk_i + 1) % flush_every_kk == 0:
+                mma_stage_lines.extend(_emit_radix_flush("            "))
+    elif stages_per_kw == 1:
+        mma_stage_lines = [
+            f"            #pragma unroll\n            for (int kk = 0; kk < {k_per_stage}; ++kk) {{",
+            *_emit_s8_mma_step("kk", "                "),
+            "            }",
+            *_emit_radix_flush("            "),
+        ]
+    else:
+        mma_stage_lines = [
+            f"            #pragma unroll\n            for (int kk = 0; kk < {k_per_stage}; ++kk) {{",
+            *_emit_s8_mma_step("kk", "                "),
+            "            }",
+            f"            if (((step + 1) % {stages_per_kw}) == 0 || (step + 1) == n_kt) {{",
+            *_emit_radix_flush("                "),
+            "            }",
+        ]
+
+    ld_body = [
+        *_emit_tc_gemm_cp_async_stage(smem_ptr="sA", total_v4=smem_a_v4, row_v4=row_v4, threads=threads, row_base="bm0", row_lim="m_pk_tot", k_off_expr="k_off", k_lim_expr="k_lo", epv=16, elem_bytes=1, g_ptr_expr="A + (int64_t)gr * K + K_HI + gc", fast_flag="fast_a", swz_fn="tc_mr_swz", indent="            "),
+        *_emit_tc_gemm_cp_async_stage(smem_ptr="sB", total_v4=smem_b_v4, row_v4=row_v4, threads=threads, row_base="bn0", row_lim="n_pk_tot", k_off_expr="k_off", k_lim_expr="k_lo", epv=16, elem_bytes=1, g_ptr_expr="W + (int64_t)gr * k_lo + gc", fast_flag="fast_w", swz_fn="tc_mr_swz", indent="            "),
+        "            cp_async_commit();",
+    ]
+    wait_line = ["            cp_async_wait<0>();"] if eff_stages == 2 else [f"            if (step + {eff_stages - 1} < n_kt) {{ cp_async_wait<{eff_stages - 2}>(); }} else {{ cp_async_wait<0>(); }}"]
+    sk_kt = (
+        [f"    const int32_t sp = blockIdx.z, total_kt = (k_lo + {stg_bk} - 1) / {stg_bk}, kt_gran = {stages_per_kw};",
+         "    const int32_t n_grp = (total_kt + kt_gran - 1) / kt_gran, grp_per = (n_grp + split_k - 1) / split_k;",
+         "    const int32_t kt0 = min(total_kt, sp * grp_per * kt_gran), kt1 = min(total_kt, (sp + 1) * grp_per * kt_gran), n_kt = kt1 - kt0;",
+         "    const int64_t o_base = static_cast<int64_t>(sp) * static_cast<int64_t>(M) * static_cast<int64_t>(N);"]
+        if eff_sk > 1 else
+        [f"    const int32_t sp = 0, kt0 = 0, kt1 = (k_lo + {stg_bk} - 1) / {stg_bk}, n_kt = kt1; (void)sp;",
+         "    const int64_t o_base = 0LL;"]
     )
-    hi_acc_expr = (
-        "if (sk_idx == 0) { float hi_s = 0.0f; for (int32_t kh = 0; kh < K_HI; ++kh) hi_s = fmaf(bf16_to_f32(A_hi[static_cast<int64_t>(rm) * K + kh]), bf16_to_f32(W_hi[static_cast<int64_t>(cn) * K_HI + kh]), hi_s); val += hi_s; }"
-        if eff_khi > 0 else ""
-    )
+
+    # Tensor-Core BF16 outlier stratum (reuses smem with mma_bf16_m16n8k16 directly into scaled f_acc[u][v])
+    hi_tc_lines: list[str] = []
+    if eff_khi > 0:
+        hi_mma_body = [
+            "                    #pragma unroll\n                    for (int kk = 0; kk < 2; ++kk) {",
+            f"                        uint32_t ra_h[{tm}][4];",
+            f"                        #pragma unroll\n                        for (int mi = 0; mi < {tm}; ++mi) {{",
+            f"                            int ar = wm_id * {tm * 16} + mi * 16 + (lane & 15), ac16 = kk * 2 + ((lane >> 4) & 1);",
+            "                            ldmatrix_x4(ra_h[mi][0], ra_h[mi][1], ra_h[mi][2], ra_h[mi][3], sA_hi + ar * 4 + tc_mr_hi_swz(ar, ac16));",
+            "                        }",
+        ]
+        if tn % 2 == 0 and tn >= 2:
+            hi_mma_body.extend([
+                f"                        #pragma unroll\n                        for (int np = 0; np < {tn // 2}; ++np) {{",
+                f"                            int br = wn_id * {tn * 8} + np * 16 + ((lane & 7) | ((lane & 16) >> 1)), bc16 = kk * 2 + ((lane >> 3) & 1);",
+                "                            uint32_t b0, b1, b2, b3; ldmatrix_x4(b0, b1, b2, b3, sB_hi + br * 4 + tc_mr_hi_swz(br, bc16));",
+                f"                            #pragma unroll\n                            for (int mi = 0; mi < {tm}; ++mi) {{",
+                "                                mma_bf16_m16n8k16(f_acc[u][v][mi][np * 2][0], f_acc[u][v][mi][np * 2][1], f_acc[u][v][mi][np * 2][2], f_acc[u][v][mi][np * 2][3], ra_h[mi][0], ra_h[mi][1], ra_h[mi][2], ra_h[mi][3], b0, b1);",
+                "                                mma_bf16_m16n8k16(f_acc[u][v][mi][np * 2 + 1][0], f_acc[u][v][mi][np * 2 + 1][1], f_acc[u][v][mi][np * 2 + 1][2], f_acc[u][v][mi][np * 2 + 1][3], ra_h[mi][0], ra_h[mi][1], ra_h[mi][2], ra_h[mi][3], b2, b3);",
+                "                            }",
+                "                        }",
+            ])
+        else:
+            hi_mma_body.extend([
+                f"                        uint32_t rb_h[{tn}][2];",
+                f"                        #pragma unroll\n                        for (int ni = 0; ni < {tn}; ++ni) {{",
+                f"                            int br = wn_id * {tn * 8} + ni * 8 + (lane & 7), bc16 = kk * 2 + ((lane >> 3) & 1);",
+                "                            uint32_t t2, t3; ldmatrix_x4(rb_h[ni][0], rb_h[ni][1], t2, t3, sB_hi + br * 4 + tc_mr_hi_swz(br, bc16));",
+                "                        }",
+                f"                        #pragma unroll\n                        for (int mi = 0; mi < {tm}; ++mi) for (int ni = 0; ni < {tn}; ++ni)",
+                "                            mma_bf16_m16n8k16(f_acc[u][v][mi][ni][0], f_acc[u][v][mi][ni][1], f_acc[u][v][mi][ni][2], f_acc[u][v][mi][ni][3], ra_h[mi][0], ra_h[mi][1], ra_h[mi][2], ra_h[mi][3], rb_h[ni][0], rb_h[ni][1]);",
+            ])
+        hi_mma_body.append("                    }")
+        hi_tc_lines = [
+            "    if (sp == 0) {",
+            "        cp_async_wait<0>(); __syncthreads();",
+            f"        u128_t* sA_hi = smem, *sB_hi = smem + {eff_bm * 4};",
+            "        const bool fast_ahi = ((K & 7) == 0) && ((reinterpret_cast<uintptr_t>(A_hi) & 15ULL) == 0ULL);",
+            "        const bool fast_whi = ((K_HI & 7) == 0) && ((reinterpret_cast<uintptr_t>(W_hi) & 15ULL) == 0ULL);",
+            "        for (int32_t kh0 = 0; kh0 < K_HI; kh0 += 32) {",
+            "            #pragma unroll\n            for (int u = 0; u < RA; ++u) {",
+            f"                #pragma unroll\n                for (int idx = tid; idx < {eff_bm * 4}; idx += {threads}) {{",
+            "                    const int r = idx >> 2, c16 = idx & 3, gr = (bm0 + r) * RA + u, gc = kh0 + (c16 << 3);",
+            "                    u128_t* dst_p = sA_hi + r * 4 + tc_mr_hi_swz(r, c16);",
+            "                    if (fast_ahi && gr < M && gc + 7 < K_HI) cp_async_16B(dst_p, A_hi + static_cast<int64_t>(gr) * K + gc);",
+            "                    else cp_async_16B_zfill_u32(cvta_shared_u32(dst_p), A_hi + static_cast<int64_t>(gr) * K + gc, (gr < M && gc < K_HI) ? min(16, (K_HI - gc) * 2) : 0);",
+            "                }",
+            "                #pragma unroll\n                for (int v = 0; v < RW; ++v) {",
+            f"                    #pragma unroll\n                    for (int idx = tid; idx < {eff_bn * 4}; idx += {threads}) {{",
+            "                        const int r = idx >> 2, c16 = idx & 3, gr = (bn0 + r) * RW + v, gc = kh0 + (c16 << 3);",
+            "                        u128_t* dst_p = sB_hi + r * 4 + tc_mr_hi_swz(r, c16);",
+            "                        if (fast_whi && gr < N && gc + 7 < K_HI) cp_async_16B(dst_p, W_hi + static_cast<int64_t>(gr) * K_HI + gc);",
+            "                        else cp_async_16B_zfill_u32(cvta_shared_u32(dst_p), W_hi + static_cast<int64_t>(gr) * K_HI + gc, (gr < N && gc < K_HI) ? min(16, (K_HI - gc) * 2) : 0);",
+            "                    }",
+            "                    cp_async_commit(); cp_async_wait<0>(); __syncthreads();",
+            *hi_mma_body,
+            "                    __syncthreads();",
+            "                }",
+            "            }",
+            "        }",
+            "    }",
+        ]
+
     body = [
-        f"    constexpr int RA = {ra}, RW = {rw}, BA = {ba}, BW = {bw}, KW = {kw}, K_HI = {eff_khi};",
-        f"    const int32_t tid = static_cast<int32_t>(threadIdx.x), warp = tid >> 5, lane = tid & 31, m_pk_tile = static_cast<int32_t>(blockIdx.y) * {eff_bm}, n_pk_tile = static_cast<int32_t>(blockIdx.x) * {eff_bn};",
-        "    const int32_t n_pk_tot = N / RW, m_pk_tot = (M + RA - 1) / RA, g_r = lane >> 2, g_c = (lane & 3) * 2;",
-        *sk_hdr,
-        f"    for (int32_t wm_off = warp * 16; wm_off < {eff_bm}; wm_off += 64) for (int32_t wn_off = 0; wn_off < {eff_bn}; wn_off += 8) {{",
-        "        const int32_t m_pk_base = m_pk_tile + wm_off, n_pk_base = n_pk_tile + wn_off;",
-        "        if (m_pk_base >= m_pk_tot || n_pk_base >= n_pk_tot) continue;",
-        "        float f_acc[4][RA][RW];",
-        "        #pragma unroll\n        for (int e = 0; e < 4; ++e) for (int u = 0; u < RA; ++u) for (int v = 0; v < RW; ++v) f_acc[e][u][v] = 0.0f;",
-        "        for (int32_t kw0 = kw_begin; kw0 < kw_limit; kw0 += KW) {",
-        "          int32_t d0 = 0, d1 = 0, d2 = 0, d3 = 0; const int32_t kw_end = (kw0 + KW < kw_limit) ? (kw0 + KW) : kw_limit;",
-        "          for (int32_t k0 = kw0; k0 < kw_end; k0 += 32) {",
-        "            const int32_t k_g = k0 + (lane & 3) * 4;",
-        "            auto ld4 = [&](const int8_t* base, int32_t row, int32_t lim_r, int32_t stride_k, int32_t col_off, int32_t lim_k) -> uint32_t { return (row >= lim_r || col_off + 3 >= lim_k) ? 0u : *reinterpret_cast<const uint32_t*>(base + static_cast<int64_t>(row) * stride_k + col_off); };",
-        "            mma_s8_m16n8k32(d0, d1, d2, d3, ld4(A, m_pk_base + g_r, m_pk_tot, K, K_HI + k_g, K), ld4(A, m_pk_base + g_r + 8, m_pk_tot, K, K_HI + k_g, K), ld4(A, m_pk_base + g_r, m_pk_tot, K, K_HI + k_g + 16, K), ld4(A, m_pk_base + g_r + 8, m_pk_tot, K, K_HI + k_g + 16, K), ld4(W, n_pk_base + g_r, n_pk_tot, k_lo, k_g, k_lo), ld4(W, n_pk_base + g_r, n_pk_tot, k_lo, k_g + 16, k_lo), d0, d1, d2, d3);",
-        "          }",
-        "          int32_t ds[4] = { d0, d1, d2, d3 };\n          #pragma unroll\n          for (int e = 0; e < 4; ++e) { int32_t cur_w = ds[e];",
-        "            for (int v = 0; v < RW; ++v) { int32_t w_sl = (v + 1 < RW) ? (cur_w - mr_round_div(cur_w, BW) * BW) : cur_w; if (v + 1 < RW) cur_w = mr_round_div(cur_w, BW); int32_t cur_a = w_sl;",
-        "              for (int u = 0; u < RA; ++u) { int32_t dig = (u + 1 < RA) ? (cur_a - mr_round_div(cur_a, BA) * BA) : cur_a; if (u + 1 < RA) cur_a = mr_round_div(cur_a, BA); f_acc[e][u][v] += static_cast<float>(dig); } } }",
-        "        }",
-        "        const int32_t mr_e[4] = { m_pk_base + g_r, m_pk_base + g_r, m_pk_base + g_r + 8, m_pk_base + g_r + 8 }, nc_e[4] = { n_pk_base + g_c, n_pk_base + g_c + 1, n_pk_base + g_c, n_pk_base + g_c + 1 };",
-        "        #pragma unroll\n        for (int e = 0; e < 4; ++e) for (int u = 0; u < RA; ++u) { int32_t rm = mr_e[e] * RA + u; if (rm >= M) continue; float sa_v = SA[rm];",
-        f"          for (int v = 0; v < RW; ++v) {{ int32_t cn = nc_e[e] * RW + v; if (cn >= N) continue; const int64_t o_idx = static_cast<int64_t>(rm) * N + cn; float val = f_acc[e][u][v] * sa_v * SW[cn]; {hi_acc_expr} {'val = tc_apply_ep(val, cn, o_idx' + ep_call + ');' if ep_fn else ''} O[o_base + o_idx] = {'f32_to_bf16_rn(val)' if eff_out_bf16 else 'val'}; }} }}",
+        f"    constexpr int RA = {ra}, RW = {rw}, K_HI = {eff_khi};",
+        "    extern __shared__ u128_t smem[];",
+        "    const int32_t tid = threadIdx.x, wid = tid >> 5, lane = tid & 31, g_r = lane >> 2, g_c = (lane & 3) << 1;",
+        f"    const int32_t m_pk_tot = (M + RA - 1) / RA, n_pk_tot = N / RW, k_lo = max(0, K - K_HI);",
+        f"    const int32_t wm_id = wid / {wn}, wn_id = wid % {wn}, g_m = (m_pk_tot + {eff_bm} - 1) / {eff_bm}, g_n = (n_pk_tot + {eff_bn} - 1) / {eff_bn};",
+        "    const int32_t lin_cta = blockIdx.y * g_n + blockIdx.x, swz_w = 8, grp_sz = g_m * swz_w, grp_id = lin_cta / grp_sz, rem_cta = lin_cta % grp_sz;",
+        f"    const int32_t first_n = grp_id * swz_w, cur_w = min(swz_w, g_n - first_n), bm0 = (rem_cta / cur_w) * {eff_bm}, bn0 = (first_n + (rem_cta % cur_w)) * {eff_bn};",
+        "    const bool fast_a = ((K & 15) == 0) && ((K_HI & 15) == 0) && ((reinterpret_cast<uintptr_t>(A) & 15ULL) == 0ULL);",
+        "    const bool fast_w = ((k_lo & 15) == 0) && ((reinterpret_cast<uintptr_t>(W) & 15ULL) == 0ULL);",
+        *sk_kt,
+        f"    int32_t i_acc[{tm}][{tn}][4]; float f_acc[RA][RW][{tm}][{tn}][4];",
+        f"    #pragma unroll\n    for (int mi = 0; mi < {tm}; ++mi) for (int ni = 0; ni < {tn}; ++ni) for (int e = 0; e < 4; ++e) {{ i_acc[mi][ni][e] = 0; for (int u = 0; u < RA; ++u) for (int v = 0; v < RW; ++v) f_acc[u][v][mi][ni][e] = 0.0f; }}",
+        f"    auto ld_stg = [&](int stg, int k_tile) {{\n        const int32_t k_off = k_tile * {stg_bk}; u128_t* sA = smem + stg * {stg_v4}, *sB = sA + {smem_a_v4};",
+        *ld_body,
+        "    };",
+        f"    for (int p_i = 0; p_i < {eff_stages - 1}; ++p_i) if (p_i < n_kt) ld_stg(p_i, kt0 + p_i);",
+        "    for (int step = 0; step < n_kt; ++step) {",
+        *wait_line,
+        f"        __syncthreads(); const int pf = step + {eff_stages - 1}; if (pf < n_kt) ld_stg(pf % {eff_stages}, kt0 + pf);",
+        f"        const u128_t* sA = smem + (step % {eff_stages}) * {stg_v4}, *sB = sA + {smem_a_v4};",
+        *mma_stage_lines,
+        "    }",
+        f"    #pragma unroll\n    for (int mi = 0; mi < {tm}; ++mi) for (int ni = 0; ni < {tn}; ++ni) {{",
+        f"        const int32_t mp0 = bm0 + wm_id * {tm * 16} + mi * 16 + g_r, np0 = bn0 + wn_id * {tn * 8} + ni * 8 + g_c;",
+        "        const int32_t mr_e[4] = { mp0, mp0, mp0 + 8, mp0 + 8 }, nc_e[4] = { np0, np0 + 1, np0, np0 + 1 };",
+        "        #pragma unroll\n        for (int e = 0; e < 4; ++e) for (int u = 0; u < RA; ++u) { int32_t rm = mr_e[e] * RA + u; float sa_v = (rm < M) ? SA[rm] : 0.0f;",
+        "            for (int v = 0; v < RW; ++v) { int32_t cn = nc_e[e] * RW + v; f_acc[u][v][mi][ni][e] *= sa_v * ((cn < N) ? SW[cn] : 0.0f); } }",
+        "    }",
+        *hi_tc_lines,
+        f"    #pragma unroll\n    for (int mi = 0; mi < {tm}; ++mi) for (int ni = 0; ni < {tn}; ++ni) {{",
+        f"        const int32_t mp0 = bm0 + wm_id * {tm * 16} + mi * 16 + g_r, np0 = bn0 + wn_id * {tn * 8} + ni * 8 + g_c;",
+        "        const int32_t mr_e[4] = { mp0, mp0, mp0 + 8, mp0 + 8 }, nc_e[4] = { np0, np0 + 1, np0, np0 + 1 };",
+        "        #pragma unroll\n        for (int e = 0; e < 4; ++e) for (int u = 0; u < RA; ++u) { int32_t rm = mr_e[e] * RA + u; if (rm >= M) continue;",
+        f"            for (int v = 0; v < RW; ++v) {{ int32_t cn = nc_e[e] * RW + v; if (cn >= N) continue; const int64_t o_idx = static_cast<int64_t>(rm) * N + cn; float val = f_acc[u][v][mi][ni][e]; {'val = tc_apply_ep(val, cn, o_idx' + ep_call + ');' if ep_fn else ''} O[o_base + o_idx] = {'f32_to_bf16_rn(val)' if eff_out_bf16 else 'val'}; }} }}",
         "    }",
     ]
     lgrid = (
@@ -1067,13 +1258,13 @@ def lower_tc_mixed_radix_gemm_to_sm120_cuda(
     hi_binds = (("A_hi", "act_scale", "act_hi_edge"), ("W_hi", "weight_stream", w_hi_stream or "s0_data")) if eff_khi > 0 else ()
     pbinds = (("A", "in_edge", "0"), ("SA", "act_scale", "act_scale_edge"), *hi_binds, ("W", "weight_stream", w_lo_stream), ("SW", "weight_stream", w_lo_rscale_stream), ("O", "out_edge", "0"), *ep_ptr_binds)
     return _emit_tc_kernel(
-        kname=kname, helpers=[TC_NVRTC_PRELUDE, _S8_MMA_HELPER, *ep_fn], params=params, body_stmts=body,
+        kname=kname, helpers=[TC_NVRTC_PRELUDE, swz_fn_src, *([hi_swz_src] if hi_swz_src else []), _S8_MMA_HELPER, *ep_fn], params=params, body_stmts=body,
         program_kind="tc_gemm_splitk_s1" if eff_sk > 1 else "tc_mixed_radix_s8_gemm", monoid_kind="sum",
-        tile_config=(("bm", eff_bm), ("bn", eff_bn), ("bk", eff_bk), ("stages", eff_stages), ("split_k", eff_sk), ("row_pack", ra), ("col_pack", rw), ("base_a", ba), ("base_w", bw), ("k_window", kw), *([("k_hi", eff_khi)] if eff_khi > 0 else [])),
-        epilogue_ops=eff_eps, threads=128, smem_bytes=0,
-        features=["mma.sync.m16n8k32.s8", f"mixed_radix_{ra}x{rw}", f"base_a={ba}", f"base_w={bw}", f"k_window={kw}", *([f"k_hi={eff_khi}"] if eff_khi > 0 else []), *ep_feats],
-        stage_role="tc_splitk_s1" if eff_sk > 1 else "tc_mixed_radix_s8_gemm", output_param_names=("O",), weight_param_names=(*([ "W_hi"] if eff_khi > 0 else []), "W", "SW"),
-        launch_bounds=128, launch_grid=lgrid, ptr_bindings=pbinds,
+        tile_config=(("bm", eff_bm), ("bn", eff_bn), ("bk", stg_bk), ("stages", eff_stages), ("split_k", eff_sk), ("row_pack", ra), ("col_pack", rw), ("base_a", ba), ("base_w", bw), ("k_window", kw), *([("k_hi", eff_khi)] if eff_khi > 0 else [])),
+        epilogue_ops=eff_eps, threads=threads, smem_bytes=smem_bytes,
+        features=["cp.async.s8_pipelined", "ldmatrix.m8n8.x4", swz_tag, "mma.sync.m16n8k32.s8", "rintf_radix_extract", f"mixed_radix_{ra}x{rw}", f"base_a={ba}", f"base_w={bw}", f"k_window={kw}", *([f"k_hi={eff_khi}", "mma.sync.m16n8k16.bf16"] if eff_khi > 0 else []), *ep_feats],
+        stage_role="tc_splitk_s1" if eff_sk > 1 else "tc_mixed_radix_s8_gemm", output_param_names=("O",), weight_param_names=(*(["W_hi"] if eff_khi > 0 else []), "W", "SW"),
+        launch_bounds=threads, launch_grid=lgrid, ptr_bindings=pbinds,
     )
 
 
