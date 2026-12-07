@@ -131,7 +131,7 @@ def open_execution_receipt(solved: Any, consumer_name: str, *, world_size: int =
 def discharge_transfer_receipt(receipt: Any, op_id: str, *, world_size: int, strict: bool = True, local_reason: str = "world_size==1 local blit") -> tuple[Any, Any]:
     if receipt is None: return None, None
     if strict and world_size == 1:
-        for k in ("crossing_transport", "collective_execution", "chained_transfer"):
+        for k in ("crossing_transport", "collective_execution", "chained_transfer", "mixed_stratum_tp_plan"):
             if receipt.has(k, op_id): receipt.acknowledge(k, op_id, reason=local_reason)
         if receipt.has("wire_codec", op_id): receipt.acknowledge("wire_codec", op_id, reason=local_reason)
         return None, None
@@ -140,6 +140,7 @@ def discharge_transfer_receipt(receipt: Any, op_id: str, *, world_size: int, str
     receipt.consume_optional("crossing_transport", op_id)
     receipt.consume_optional("direct_ring_publish", op_id)
     receipt.consume_optional("chained_transfer", op_id)
+    receipt.consume_optional("mixed_stratum_tp_plan", op_id)
     return cex, wc
 
 def resolve_op_prog(op: SolvedTileOp) -> TileMonoidProgram:
