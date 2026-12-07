@@ -612,6 +612,17 @@ def rebalance_cluster_from_observations(
 
 TRANSPORT_DIRECT_RING = 2
 
+def _match_fleet_profile(kinds: tuple[str, ...], bw: float) -> TransportProfile | None:
+    """Select closest declarative TransportProfile from loaded capabilities by (kind, bandwidth_bps)."""
+    cands = [p for p in FLEET_TRANSPORT_PROFILES.values() if p.kind in kinds and p.bandwidth_bps > 0]
+    if not cands:
+        return None
+    if bw <= 0.0:
+        return max(cands, key=lambda p: p.bandwidth_bps)
+    best = min(cands, key=lambda p: abs(math.log(max(1.0, bw) / float(p.bandwidth_bps))))
+    return best if (0.5 * float(best.bandwidth_bps) <= bw <= 1.5 * float(best.bandwidth_bps)) else None
+
+
 def resolve_transport_profile(bandwidth_bps: int | float, transport: str = "ibv", *, name: str | None = None) -> TransportProfile:
     for cand in (name, transport):
         if cand:
@@ -622,24 +633,31 @@ def resolve_transport_profile(bandwidth_bps: int | float, transport: str = "ibv"
     if tr_key in _DIRECT_PROFILE_ALIASES: return FLEET_TRANSPORT_PROFILES[_DIRECT_PROFILE_ALIASES[tr_key]]
     bw, bw_i = float(bandwidth_bps), max(0, int(round(float(bandwidth_bps))))
     nom_gbs, g_lbl = max(0.05, (bw / 8e9) * 0.948), max(1, int(round(bw / 1e9)))
-    if tr_key in ("roce", "rocev2", "roce_v2"):
-        return FLEET_TRANSPORT_PROFILES["roce_100g"] if bw >= 75e9 else (FLEET_TRANSPORT_PROFILES["roce_25g"] if bw >= 20e9 else TransportProfile(f"roce_{g_lbl}g", "roce_rdma", nom_gbs, 4.0, 0.090, 512, 128, 134217728, True, True, 1.0, bw_i, 4.0, 6.0))
-    if tr_key in ("ib", "infiniband", "connectx", "cx", "mlx", "mlx5", "rdma"):
-        for thr, k in ((300e9, "cx_ib_400g"), (150e9, "cx_ib_200g"), (90e9, "cx_ib_100g")):
-            if bw >= thr: return FLEET_TRANSPORT_PROFILES[k]
-        if tr_key == "rdma" and bw >= 20e9: return FLEET_TRANSPORT_PROFILES["tb5_ibv" if bw >= 60e9 else "tb4_ibv"]
+    if tr_key in ("roce", "rocev2", "roce_v2", "roce_rdma"):
+        if (m := _match_fleet_profile(("roce_rdma",), bw)) is not None: return m
+        return TransportProfile(f"roce_{g_lbl}g", "roce_rdma", nom_gbs, 4.0, 0.090, 512, 128, 134217728, True, True, 1.0, bw_i, 4.0, 6.0)
+    if tr_key in ("roce_staged", "rocev2_staged", "roce_rdma_staged"):
+        if (m := _match_fleet_profile(("roce_rdma_staged",), bw)) is not None: return m
+        return TransportProfile(f"roce_{g_lbl}g_staged", "roce_rdma_staged", nom_gbs * 0.9, 5.2, 0.10, 512, 256, 134217728, False, False, 2.0, bw_i, 5.2, 9.5)
+    if tr_key in ("ib_staged", "infiniband_staged", "infiniband_rdma_staged", "connectx_staged"):
+        if (m := _match_fleet_profile(("infiniband_rdma_staged",), bw)) is not None: return m
+        return TransportProfile(f"cx_ib_{g_lbl}g_staged", "infiniband_rdma_staged", nom_gbs * 0.9, 4.2, 0.08, 512, 256, 134217728, False, False, 2.0, bw_i, 4.2, 8.5)
+    if tr_key in ("ib", "infiniband", "infiniband_rdma", "connectx", "cx", "mlx", "mlx5", "rdma"):
+        kinds = ("infiniband_rdma", "point_to_point_rdma") if tr_key == "rdma" else ("infiniband_rdma",)
+        if (m := _match_fleet_profile(kinds, bw)) is not None: return m
         return TransportProfile(f"cx_ib_{g_lbl}g", "infiniband_rdma", nom_gbs, 1.80, 0.060, 512, 256, 134217728, True, True, 1.0, bw_i, 1.80, 3.0)
     if tr_key in ("direct_nhi", "nhi", "el0_nhi"):
-        return FLEET_TRANSPORT_PROFILES["tb5_direct_nhi"] if bw >= 60e9 else (FLEET_TRANSPORT_PROFILES["tb4_direct_nhi"] if bw >= 20e9 else TransportProfile(f"direct_nhi_{g_lbl}g", "point_to_point_el0_nhi", nom_gbs, 3.0, 0.015, 254, 9, 33554432, True, True, 1.0, bw_i, 3.0, 2.5))
+        if (m := _match_fleet_profile(("point_to_point_el0_nhi",), bw)) is not None: return m
+        return TransportProfile(f"direct_nhi_{g_lbl}g", "point_to_point_el0_nhi", nom_gbs, 3.0, 0.015, 254, 9, 33554432, True, True, 1.0, bw_i, 3.0, 2.5)
     if tr_key in ("tb_ip", "tb4_ip", "tb5_ip", "tb4_ip_mtu9000", "ip"):
-        if bw <= 0.0 or (20e9 <= bw < 60e9): return FLEET_TRANSPORT_PROFILES["tb_ip_mtu9000"]
-        if bw >= 60e9: return TransportProfile("tb5_ip_mtu9000", "point_to_point_ip", nom_gbs, 44.3, 12.0, 256, 0, 1048576, False, False, 2.0, bw_i, 44.3, 48.0)
+        if bw <= 0.0 or (m := _match_fleet_profile(("point_to_point_ip",), bw)) is not None:
+            return FLEET_TRANSPORT_PROFILES["tb_ip_mtu9000"] if bw <= 0.0 else m  # type: ignore[return-value]
+        return TransportProfile(f"tb_ip_{g_lbl}g", "point_to_point_ip", nom_gbs, 44.3, 12.0, 256, 0, 1048576, False, False, 2.0, bw_i, 44.3, 48.0)
     if tr_key in ("eth", "ethernet", "switch", "tcp"):
-        if 0.0 < bw <= 1.5e9: return FLEET_TRANSPORT_PROFILES["eth_1g_switch"]
+        if (m := _match_fleet_profile(("port_capacitated_switch",), bw)) is not None: return m
         lat, db_a, dbg_a = (25.0, 12.0, 48.0) if bw >= 10e9 else (294.0, 40.0, 120.0)
         return TransportProfile(f"eth_{g_lbl}g", "port_capacitated_switch", nom_gbs, lat, db_a, 128, 0, 1048576, False, False, 2.0, bw_i, lat, dbg_a)
-    for thr, k in ((300e9, "cx_ib_400g"), (150e9, "cx_ib_200g"), (90e9, "cx_ib_100g"), (60e9, "tb5_ibv"), (20e9, "tb4_ibv")):
-        if bw >= thr: return FLEET_TRANSPORT_PROFILES[k]
+    if (m := _match_fleet_profile(("infiniband_rdma", "point_to_point_rdma"), bw)) is not None: return m
     return TransportProfile(f"{tr_key or 'eth'}_{g_lbl}g", "point_to_point_ip", nom_gbs, 12.0, 0.250, 256, 0, 1048576, False, False, 2.0, bw_i, 12.0, 12.0)
 
 @dataclass(frozen=True)
