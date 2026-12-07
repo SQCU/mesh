@@ -396,6 +396,74 @@ def _enumerate_divisor_chains(world_size: int, max_depth: int = 3) -> list[tuple
     if world_size >= 4 and max_depth > 1: _rec(int(world_size), (), max(1, int(max_depth) - 1))
     return chains
 
+
+def _laminar_1hop_phases(ws: int, direct_bw: Mapping[tuple[int, int], float]) -> list[list[tuple[int, int, str]]]:
+    """Minimum-phase 1-hop laminar matching decomposition covering all ``ws`` ranks (zero double-counting)."""
+    def _is_lam(ms: Sequence[int]) -> bool:
+        d = tuple(set(ms))
+        return all((a & b) in (0, a, b) for i, a in enumerate(d) for b in d[i + 1 :])
+
+    known, full, phases = [1 << i for i in range(ws)], (1 << ws) - 1, []
+    while any(k != full for k in known):
+        cands: list[tuple[int, int, str, int, float]] = []
+        for u in range(ws):
+            ku = known[u]
+            for v in range(u + 1, ws):
+                kv = known[v]
+                if ku == kv: continue
+                inter = ku & kv
+                if inter == 0 and (b_uv := direct_bw.get((u, v), 0.0)) > 0.0 and (b_vu := direct_bw.get((v, u), 0.0)) > 0.0:
+                    cands.append((u, v, "sym", ku.bit_count() + kv.bit_count(), min(b_uv, b_vu)))
+                elif inter == ku and (b_vu := direct_bw.get((v, u), 0.0)) > 0.0:
+                    cands.append((u, v, "v2u", kv.bit_count() - ku.bit_count(), b_vu))
+                elif inter == kv and (b_uv := direct_bw.get((u, v), 0.0)) > 0.0:
+                    cands.append((u, v, "u2v", ku.bit_count() - kv.bit_count(), b_uv))
+        if not cands: return []
+        pick: list[tuple[int, int, str]] = []
+        if ws <= 8:
+            adj: list[list[int]] = [[] for _ in range(ws)]
+            for idx, c in enumerate(cands): adj[c[0]].append(idx)
+            best_k: tuple[int, int, float, float] | None = None
+            best_p: list[int] = []; chosen: list[int] = []
+            def _dfs(ui: int, used: int, ck: list[int], tg: int, ns: int, mb: float, sb: float) -> None:
+                nonlocal best_k, best_p
+                while ui < ws and (used & (1 << ui)): ui += 1
+                if ui >= ws:
+                    if chosen and _is_lam(ck):
+                        k = (tg, ns, mb, sb)
+                        if best_k is None or k > best_k: best_k, best_p = k, list(chosen)
+                    return
+                for ci in adj[ui]:
+                    u, v, md, g, bw = cands[ci]
+                    if used & (1 << v): continue
+                    ou, ov = ck[u], ck[v]
+                    if md == "sym": ck[u] = ck[v] = ou | ov
+                    elif md == "v2u": ck[u] = ov
+                    else: ck[v] = ou
+                    chosen.append(ci)
+                    _dfs(ui + 1, used | (1 << u) | (1 << v), ck, tg + g, ns + (md == "sym"), min(mb, bw), sb + bw)
+                    chosen.pop(); ck[u], ck[v] = ou, ov
+                _dfs(ui + 1, used, ck, tg, ns, mb, sb)
+            _dfs(0, 0, list(known), 0, 0, math.inf, 0.0)
+            pick = [(cands[i][0], cands[i][1], cands[i][2]) for i in best_p]
+        else:
+            used, ck = 0, list(known)
+            for u, v, md, _g, _bw in sorted(cands, key=lambda c: (-c[3], 0 if c[2] == "sym" else 1, -c[4], c[0], c[1])):
+                if used & ((1 << u) | (1 << v)): continue
+                ou, ov = ck[u], ck[v]
+                if md == "sym": ck[u] = ck[v] = ou | ov
+                elif md == "v2u": ck[u] = ov
+                else: ck[v] = ou
+                if _is_lam(ck): used |= (1 << u) | (1 << v); pick.append((u, v, md))
+                else: ck[u], ck[v] = ou, ov
+        if not pick: return []
+        phases.append(pick)
+        for u, v, md in pick:
+            if md == "sym": known[u] = known[v] = known[u] | known[v]
+            elif md == "v2u": known[u] = known[v]
+            else: known[v] = known[u]
+    return phases
+
 def _partition_ranks_balanced(rank_subset: tuple[int, ...], group_size: int, p_eps: Sequence[Any], dir_bw: Mapping[tuple[Any, Any], float], flow_fn: Any) -> tuple[tuple[int, ...], ...]:
     m, g, items = len(rank_subset), int(group_size), tuple(sorted(int(r) for r in rank_subset)); k = m // g
     _pd = lambda a, b: 0.5 * (dir_bw.get((p_eps[a], p_eps[b]), 0.0) + dir_bw.get((p_eps[b], p_eps[a]), 0.0))
@@ -591,13 +659,22 @@ def solve_collective_execution_plan(
         if max_p == 0: return (TRANSPORT_DIRECT_RING, 1, 0, round(sc, 4), 0)
         min_mh = min_mh if math.isfinite(min_mh) else min((float(lk.effective_bw_gbs()) for lk in fabric.links), default=1.0)
         min_mp, cw = (min_mp if math.isfinite(min_mp) else min_mh), 0.0
+        for u in range(ws):
+            pm = int(pms[u])
+            deg_u = sum(1 for v in range(ws) if v != u and (pm == 0 or ((pm >> v) & 1) != 0))
+            if deg_u > 0:
+                ebw = sum(bw for (s, _), bw in dir_bw.items() if s == p_eps[u])
+                ibw = sum(bw for (_, d), bw in dir_bw.items() if d == p_eps[u])
+                if ebw > 0.0 and ibw > 0.0: cw = max(cw, (deg_u * fb) / (min(ebw, ibw) * 1e3))
         for g in cohs:
             if len(g) == 2: cw = max(cw, fb / (max(1e-6, _flow(p_eps[g[0]], p_eps[g[1]])) * 1e3))
             elif len(g) >= 3:
                 ha = len(g) // 2; bi = _partition_ranks_balanced(g, ha, p_eps, dir_bw, _flow) if (len(g) >= 4 and len(g) % 2 == 0) else (g[:ha], g[ha:])
-                cw = max(cw, (float(max(len(bi[0]), len(bi[1]))) * fb) / (max(1e-6, _cflow([p_eps[r] for r in bi[0]], [p_eps[r] for r in bi[1]])) * 1e3))
+                n_cross = sum(1 for u in bi[0] for v in bi[1] if int(pms[u]) == 0 or ((int(pms[u]) >> v) & 1) != 0)
+                cw = max(cw, (float(max(1, n_cross)) * fb) / (max(1e-6, _cflow([p_eps[r] for r in bi[0]], [p_eps[r] for r in bi[1]])) * 1e3))
         for ca, cb in fcuts:
-            lab, lba = sum(len(set(g) & ca) for g in cohs if (set(g) & ca) and (set(g) & cb)), sum(len(set(g) & cb) for g in cohs if (set(g) & ca) and (set(g) & cb))
+            lab = sum(1 for u in ca for v in cb if int(pms[u]) == 0 or ((int(pms[u]) >> v) & 1) != 0)
+            lba = sum(1 for u in cb for v in ca if int(pms[u]) == 0 or ((int(pms[u]) >> v) & 1) != 0)
             if lab or lba:
                 ea, eb_ = [p_eps[r] for r in ca], [p_eps[r] for r in cb]
                 cw = max(cw, (lab * fb) / (max(1e-6, _cflow(ea, eb_)) * 1e3), (lba * fb) / (max(1e-6, _cflow(eb_, ea)) * 1e3))
@@ -693,6 +770,29 @@ def solve_collective_execution_plan(
                 bye = _round_robin_partner(gl, ri, rg[li][my_r][1]) is None
                 _run_stage("all_gather", _rms(li, gl, ri), rx, tx, sh, 0 if bye else 2, -1, -1, not bye)
         if best is None or (cand := _plan(tuple(stages), round(comp_us + cus, 4), int(bn_nid), 1, "allreduce")).est_us < best.est_us - 1e-9: best = cand
+    if can_fact and ws >= 3 and any(dir_bw.get((p_eps[u], p_eps[v]), 0.0) <= 0.0 for u in range(ws) for v in range(ws) if u != v):
+        r_dir_bw = {(u, v): dir_bw[(p_eps[u], p_eps[v])] for u in range(ws) for v in range(ws) if u != v and dir_bw.get((p_eps[u], p_eps[v]), 0.0) > 0.0}
+        if (l_phases := _laminar_1hop_phases(ws, r_dir_bw)):
+            sh_b_l = max(1, min(tot_in_b, tot_out_b)) if in_bytes is not None else max(1, int(rows * cols * eb))
+            ep_l, wfb_l = _sh_spec(sh_b_l)
+            l_stages, l_rsl, l_cus, last_w = [], rem_sl0, 0.0, [-1] * ws
+            for pi, matching in enumerate(l_phases):
+                pm_p, fp_p, my_skip = [1 << u for u in range(ws)], [], 2
+                for u, v, md in matching:
+                    pm_p[u] |= 1 << v; pm_p[v] |= 1 << u
+                    if md == "sym":
+                        fp_p.extend(((u, v, 0), (v, u, 0)))
+                        if my_r in (u, v): my_skip = 0
+                    else:
+                        fp_p.append((u, v, 0) if md == "u2v" else (v, u, 0))
+                res_p = _solve_st(pm_p, rows, 1, 0.0, False, l_rsl, ep_l, wfb_l)
+                l_rsl, l_cus = max(0, l_rsl - res_p[4]), l_cus + res_p[3]
+                l_stages.append(_mk(pi, "cut_exchange", pm_p, [0] * ws, [0] * ws, int(rows), my_skip, res_p, last_w[my_r], last_w[my_r], pi + 1 == len(l_phases), eppf=ep_l, st_ck="allreduce", shard_b_ov=sh_b_l, flow_pairs_ov=fp_p))
+                for u, v, md in matching:
+                    if md == "sym": last_w[u] = last_w[v] = pi
+                    elif md == "v2u": last_w[u] = pi
+                    else: last_w[v] = pi
+            if best is None or (cand_l := _plan(tuple(l_stages), round(comp_us + l_cus, 4), int(bn_nid), 1, "allreduce")).est_us < best.est_us - 1e-9: best = cand_l
     assert best is not None
     return best
 
