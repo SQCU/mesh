@@ -2384,6 +2384,7 @@ def _lower_rms_norm_kernel(prog: TileMonoidProgram, kernel_name: str, plan: Cano
 
     if radix_pack[0] == 2:
         R_pk = (R + 1) // 2
+        vec2 = (x_atom == TensorAtom.BF16) and (w_atom == TensorAtom.BF16) and ((D % 2) == 0) and ((R % 2) == 0)
         args_rp = [("buf_r", _atom_llvm_ty(x_atom)[1], "X"), ("buf_r", _atom_llvm_ty(w_atom)[1], "W"), ("buf_w", "i8", "Y"), ("buf_w", "float", "SX")]
         args_rp += [("tid", "", "tid"), ("group_u2", "", "group")] if nsg > 1 else [("lane", "", "lane"), ("group_u2", "", "group")]
         em = _AirFuncEmitter(kernel_name)
@@ -2398,19 +2399,36 @@ def _lower_rms_norm_kernel(prog: TileMonoidProgram, kernel_name: str, plan: Cano
         rbase1 = em.linear_offset_i64([("%b_idx", R * D), (row1, D)], "rb1")
         pbase = em.linear_offset_i64([("%b_idx", R_pk * D), ("%pair_idx", D)], "pb")
 
-        def _rp_p1(k: str, c: tuple[str, ...]) -> tuple[str, str, str, str]:
-            wv = em.load_elem_f32("%W", em.zext32(k, "wi"), w_atom, "w")
-            we = em.f32_add(wv, _F32_ONE, "wg") if gemma else wv
-            x0 = em.load_elem_f32("%X", em.i64_offset(rbase0, k, 1, "x0i"), x_atom, "x0")
-            x1 = em.emit_if_val(has_r1, lambda: em.load_elem_f32("%X", em.i64_offset(rbase1, k, 1, "x1i"), x_atom, "x1"), _F32_ZERO, pfx="lx1")
-            return (
-                em.f32_fma(c[0], x0, x0, "sq0"),
-                em.f32_add(c[1], em.air_f32("fast_fabs", em.f32_mul(x0, we, "xw0"), pfx="ax0"), "ab0"),
-                em.f32_fma(c[2], x1, x1, "sq1"),
-                em.f32_add(c[3], em.air_f32("fast_fabs", em.f32_mul(x1, we, "xw1"), pfx="ax1"), "ab1"),
-            )
-
-        sq0, ab0, sq1, ab1 = em.emit_for_loop(t_init, D, t_step, _rp_p1, carried=(("sq0", "float", _F32_ZERO), ("ab0", "float", _F32_ZERO), ("sq1", "float", _F32_ZERO), ("ab1", "float", _F32_ZERO)), pfx="rp1")
+        if vec2:
+            t_init2 = em.i32_shl(t_init, 1, "t2")
+            t_step2 = t_step * 2
+            def _rp_p1(k: str, c: tuple[str, ...]) -> tuple[str, str, str, str]:
+                wa, wb = _load_bf16_pair_f32(em, "%W", em.zext32(k, "wi"), "w")
+                wea = em.f32_add(wa, _F32_ONE, "wga") if gemma else wa
+                web = em.f32_add(wb, _F32_ONE, "wgb") if gemma else wb
+                x0a, x0b = _load_bf16_pair_f32(em, "%X", em.i64_offset(rbase0, k, 1, "x0i"), "x0")
+                x1a, x1b = _load_bf16_pair_f32(em, "%X", em.i64_offset(rbase1, k, 1, "x1i"), "x1")
+                x1a = em.f32_sel(has_r1, x1a, _F32_ZERO, "x1as")
+                x1b = em.f32_sel(has_r1, x1b, _F32_ZERO, "x1bs")
+                sq0 = em.f32_fma(em.f32_fma(c[0], x0a, x0a, "sq0a"), x0b, x0b, "sq0b")
+                ab0 = em.f32_add(em.f32_add(c[1], em.air_f32("fast_fabs", em.f32_mul(x0a, wea, "xw0a"), pfx="ax0a"), "ab0a"), em.air_f32("fast_fabs", em.f32_mul(x0b, web, "xw0b"), pfx="ax0b"), "ab0b")
+                sq1 = em.f32_fma(em.f32_fma(c[2], x1a, x1a, "sq1a"), x1b, x1b, "sq1b")
+                ab1 = em.f32_add(em.f32_add(c[3], em.air_f32("fast_fabs", em.f32_mul(x1a, wea, "xw1a"), pfx="ax1a"), "ab1a"), em.air_f32("fast_fabs", em.f32_mul(x1b, web, "xw1b"), pfx="ax1b"), "ab1b")
+                return sq0, ab0, sq1, ab1
+            sq0, ab0, sq1, ab1 = em.emit_for_loop(t_init2, D, t_step2, _rp_p1, carried=(("sq0", "float", _F32_ZERO), ("ab0", "float", _F32_ZERO), ("sq1", "float", _F32_ZERO), ("ab1", "float", _F32_ZERO)), pfx="rp1")
+        else:
+            def _rp_p1(k: str, c: tuple[str, ...]) -> tuple[str, str, str, str]:
+                wv = em.load_elem_f32("%W", em.zext32(k, "wi"), w_atom, "w")
+                we = em.f32_add(wv, _F32_ONE, "wg") if gemma else wv
+                x0 = em.load_elem_f32("%X", em.i64_offset(rbase0, k, 1, "x0i"), x_atom, "x0")
+                x1 = em.emit_if_val(has_r1, lambda: em.load_elem_f32("%X", em.i64_offset(rbase1, k, 1, "x1i"), x_atom, "x1"), _F32_ZERO, pfx="lx1")
+                return (
+                    em.f32_fma(c[0], x0, x0, "sq0"),
+                    em.f32_add(c[1], em.air_f32("fast_fabs", em.f32_mul(x0, we, "xw0"), pfx="ax0"), "ab0"),
+                    em.f32_fma(c[2], x1, x1, "sq1"),
+                    em.f32_add(c[3], em.air_f32("fast_fabs", em.f32_mul(x1, we, "xw1"), pfx="ax1"), "ab1"),
+                )
+            sq0, ab0, sq1, ab1 = em.emit_for_loop(t_init, D, t_step, _rp_p1, carried=(("sq0", "float", _F32_ZERO), ("ab0", "float", _F32_ZERO), ("sq1", "float", _F32_ZERO), ("ab1", "float", _F32_ZERO)), pfx="rp1")
         inv_rms0 = em.air_f32("fast_rsqrt", em.f32_add(em.f32_mul(_emit_wg_sum_f32(em, sq0, nsg, sm_r[0], "s0"), inv_d_hex, "ms0"), _f32_llvm_hex(eps), "me0"), pfx="ir0")
         inv_rms1 = em.air_f32("fast_rsqrt", em.f32_add(em.f32_mul(_emit_wg_sum_f32(em, sq1, nsg, sm_r[1], "s1"), inv_d_hex, "ms1"), _f32_llvm_hex(eps), "me1"), pfx="ir1")
         inv_thr0 = em.f32_div(_F32_ONE, em.air_fmax(em.f32_mul(em.f32_mul(_emit_wg_sum_f32(em, ab0, nsg, sm_r[2], "a0"), inv_d_hex, "ma0"), inv_rms0, "t0"), _EPS_SAFE_F32, "ts0"), "it0")
@@ -2418,19 +2436,44 @@ def _lower_rms_norm_kernel(prog: TileMonoidProgram, kernel_name: str, plan: Cano
         if nsg > 1:
             em.barrier()
 
-        def _rp_p2(k: str, c: tuple[str, ...]) -> tuple[str, str, str, str]:
-            wv = em.load_elem_f32("%W", em.zext32(k, "wi2"), w_atom, "w2")
-            we = em.f32_add(wv, _F32_ONE, "wg2") if gemma else wv
-            x0 = em.load_elem_f32("%X", em.i64_offset(rbase0, k, 1, "x0i2"), x_atom, "x02")
-            x1 = em.emit_if_val(has_r1, lambda: em.load_elem_f32("%X", em.i64_offset(rbase1, k, 1, "x1i2"), x_atom, "x12"), _F32_ZERO, pfx="lx12")
-            y0 = em.f32_mul(em.f32_mul(x0, inv_rms0, "yn0"), we, "y0")
-            y1 = em.f32_mul(em.f32_mul(x1, inv_rms1, "yn1"), we, "y1")
-            pk, q0_f, q1_f, aq0, aq1 = _emit_ternary_quant_pack_i8(em, y0, inv_thr0, y1, inv_thr1, has_r1, "rq", base_a=radix_pack[1])
-            pptr = em.op("yp", f"getelementptr inbounds i8, i8 addrspace(1)* %Y, i64 {em.i64_offset(pbase, k, 1, 'pi')}")
-            em.emit(f"  store i8 {pk}, i8 addrspace(1)* {pptr}, align 1")
-            return em.f32_fma(c[0], y0, q0_f, "d0"), em.f32_add(c[1], aq0, "c0"), em.f32_fma(c[2], y1, q1_f, "d1"), em.f32_add(c[3], aq1, "c1")
-
-        d0, c0_s, d1, c1_s = em.emit_for_loop(t_init, D, t_step, _rp_p2, carried=(("d0", "float", _F32_ZERO), ("c0", "float", _F32_ZERO), ("d1", "float", _F32_ZERO), ("c1", "float", _F32_ZERO)), pfx="rp2")
+        if vec2:
+            def _rp_p2(k: str, c: tuple[str, ...]) -> tuple[str, str, str, str]:
+                wa, wb = _load_bf16_pair_f32(em, "%W", em.zext32(k, "wi2"), "w2")
+                wea = em.f32_add(wa, _F32_ONE, "wg2a") if gemma else wa
+                web = em.f32_add(wb, _F32_ONE, "wg2b") if gemma else wb
+                x0a, x0b = _load_bf16_pair_f32(em, "%X", em.i64_offset(rbase0, k, 1, "x0i2"), "x02")
+                x1a, x1b = _load_bf16_pair_f32(em, "%X", em.i64_offset(rbase1, k, 1, "x1i2"), "x12")
+                y0a, y0b = em.f32_mul(em.f32_mul(x0a, inv_rms0, "yn0a"), wea, "y0a"), em.f32_mul(em.f32_mul(x0b, inv_rms0, "yn0b"), web, "y0b")
+                y1a, y1b = em.f32_mul(em.f32_mul(x1a, inv_rms1, "yn1a"), wea, "y1a"), em.f32_mul(em.f32_mul(x1b, inv_rms1, "yn1b"), web, "y1b")
+                pka, q0a, q1a, aq0a, aq1a = _emit_ternary_quant_pack_i8(em, y0a, inv_thr0, y1a, inv_thr1, has_r1, "rqa", base_a=radix_pack[1])
+                pkb, q0b, q1b, aq0b, aq1b = _emit_ternary_quant_pack_i8(em, y0b, inv_thr0, y1b, inv_thr1, has_r1, "rqb", base_a=radix_pack[1])
+                pka16 = em.op("pka16", f"zext i8 {pka} to i16")
+                pkb16 = em.op("pkb16", f"zext i8 {pkb} to i16")
+                pk16 = em.op("pk16", f"or i16 {pka16}, {em.op('pkbsh', f'shl nuw i16 {pkb16}, 8')}")
+                poff = em.i64_offset(pbase, k, 1, "pi")
+                yp = em.op("yp", f"getelementptr inbounds i8, i8 addrspace(1)* %Y, i64 {poff}")
+                yp16 = em.op("yp16", f"bitcast i8 addrspace(1)* {yp} to i16 addrspace(1)*")
+                em.emit(f"  store i16 {pk16}, i16 addrspace(1)* {yp16}, align 2")
+                return (
+                    em.f32_fma(em.f32_fma(c[0], y0a, q0a, "d0a"), y0b, q0b, "d0b"),
+                    em.f32_add(em.f32_add(c[1], aq0a, "c0a"), aq0b, "c0b"),
+                    em.f32_fma(em.f32_fma(c[2], y1a, q1a, "d1a"), y1b, q1b, "d1b"),
+                    em.f32_add(em.f32_add(c[3], aq1a, "c1a"), aq1b, "c1b"),
+                )
+            d0, c0_s, d1, c1_s = em.emit_for_loop(t_init2, D, t_step2, _rp_p2, carried=(("d0", "float", _F32_ZERO), ("c0", "float", _F32_ZERO), ("d1", "float", _F32_ZERO), ("c1", "float", _F32_ZERO)), pfx="rp2")
+        else:
+            def _rp_p2(k: str, c: tuple[str, ...]) -> tuple[str, str, str, str]:
+                wv = em.load_elem_f32("%W", em.zext32(k, "wi2"), w_atom, "w2")
+                we = em.f32_add(wv, _F32_ONE, "wg2") if gemma else wv
+                x0 = em.load_elem_f32("%X", em.i64_offset(rbase0, k, 1, "x0i2"), x_atom, "x02")
+                x1 = em.emit_if_val(has_r1, lambda: em.load_elem_f32("%X", em.i64_offset(rbase1, k, 1, "x1i2"), x_atom, "x12"), _F32_ZERO, pfx="lx12")
+                y0 = em.f32_mul(em.f32_mul(x0, inv_rms0, "yn0"), we, "y0")
+                y1 = em.f32_mul(em.f32_mul(x1, inv_rms1, "yn1"), we, "y1")
+                pk, q0_f, q1_f, aq0, aq1 = _emit_ternary_quant_pack_i8(em, y0, inv_thr0, y1, inv_thr1, has_r1, "rq", base_a=radix_pack[1])
+                pptr = em.op("yp", f"getelementptr inbounds i8, i8 addrspace(1)* %Y, i64 {em.i64_offset(pbase, k, 1, 'pi')}")
+                em.emit(f"  store i8 {pk}, i8 addrspace(1)* {pptr}, align 1")
+                return em.f32_fma(c[0], y0, q0_f, "d0"), em.f32_add(c[1], aq0, "c0"), em.f32_fma(c[2], y1, q1_f, "d1"), em.f32_add(c[3], aq1, "c1")
+            d0, c0_s, d1, c1_s = em.emit_for_loop(t_init, D, t_step, _rp_p2, carried=(("d0", "float", _F32_ZERO), ("c0", "float", _F32_ZERO), ("d1", "float", _F32_ZERO), ("c1", "float", _F32_ZERO)), pfx="rp2")
         sc0 = em.f32_div(_emit_wg_sum_f32(em, d0, nsg, sm_r[0], "rd0"), em.air_fmax(_emit_wg_sum_f32(em, c0_s, nsg, sm_r[1], "rc0"), _F32_ONE, "cn0"), "sc0")
         sc1 = em.f32_div(_emit_wg_sum_f32(em, d1, nsg, sm_r[2], "rd1"), em.air_fmax(_emit_wg_sum_f32(em, c1_s, nsg, sm_r[3], "rc1"), _F32_ONE, "cn1"), "sc1")
         sb0 = em.linear_offset_i64([("%b_idx", R), (row0, 1)], "sr0")
@@ -2729,6 +2772,7 @@ def _lower_pointwise_kernel(prog: TileMonoidProgram, kernel_name: str, plan: Can
     if radix_pack[0] == 2:
         R, C = R_pw, C_pw
         R_pk, pr_nsg, pr_wg = (R + 1) // 2, 4, 128
+        vec2_pw = (x_atom == TensorAtom.BF16) and ((not is_bin) or y_atom == TensorAtom.BF16) and ((C % 2) == 0) and ((R % 2) == 0)
         args_rp = [("buf_r", _atom_llvm_ty(x_atom)[1], "X")] + ([("buf_r", _atom_llvm_ty(y_atom)[1], "Y")] if is_bin else []) + [("buf_w", "i8", "Z"), ("buf_w", "float", "SX"), ("tid", "", "tid"), ("group_u2", "", "group")]
         em = _AirFuncEmitter(kernel_name)
         sm_r = tuple(em.add_tg_array(f"pw_rp{i}", pr_nsg, "float") for i in range(4))
@@ -2741,32 +2785,72 @@ def _lower_pointwise_kernel(prog: TileMonoidProgram, kernel_name: str, plan: Can
         pbase = em.linear_offset_i64([("%pair_idx", C)], "pb")
         inv_c_hex = _f32_llvm_hex(1.0 / float(C))
 
-        def _pw_at(rb: str, col: str, pfx: str) -> str:
-            ci = em.i64_offset(rb, col, 1, f"{pfx}_i")
-            yi = em.zext32(col, f"{pfx}_yi") if (y_mod == C and y_mod > 0) else ci
-            vx = em.load_elem_f32("%X", ci, x_atom, f"{pfx}_x")
-            vy = em.load_elem_f32("%Y", yi, y_atom, f"{pfx}_y") if is_bin else _F32_ZERO
-            return _eval_pw(em, vx, vy)
+        if vec2_pw:
+            t_init2, t_step2 = em.i32_shl("%tid", 1, "t2"), pr_wg * 2
+            def _pw_pair_at(rb: str, col: str, pfx: str) -> tuple[str, str]:
+                ci = em.i64_offset(rb, col, 1, f"{pfx}_i")
+                yi = em.zext32(col, f"{pfx}_yi") if (y_mod == C and y_mod > 0) else ci
+                vxa, vxb = _load_bf16_pair_f32(em, "%X", ci, f"{pfx}_x")
+                vya, vyb = _load_bf16_pair_f32(em, "%Y", yi, f"{pfx}_y") if is_bin else (_F32_ZERO, _F32_ZERO)
+                return _eval_pw(em, vxa, vya), _eval_pw(em, vxb, vyb)
+            def _pwrp_p1(k: str, c: tuple[str, ...]) -> tuple[str, str]:
+                y0a, y0b = _pw_pair_at(rbase0, k, "p10")
+                y1a, y1b = _pw_pair_at(rbase1, k, "p11")
+                y1a, y1b = em.f32_sel(has_r1, y1a, _F32_ZERO, "y1as"), em.f32_sel(has_r1, y1b, _F32_ZERO, "y1bs")
+                return (
+                    em.f32_add(em.f32_add(c[0], em.air_f32("fast_fabs", y0a, pfx="a0a"), "ab0a"), em.air_f32("fast_fabs", y0b, pfx="a0b"), "ab0b"),
+                    em.f32_add(em.f32_add(c[1], em.air_f32("fast_fabs", y1a, pfx="a1a"), "ab1a"), em.air_f32("fast_fabs", y1b, pfx="a1b"), "ab1b"),
+                )
+            ab0, ab1 = em.emit_for_loop(t_init2, C, t_step2, _pwrp_p1, carried=(("ab0", "float", _F32_ZERO), ("ab1", "float", _F32_ZERO)), pfx="p1")
+            inv_thr0 = em.f32_div(_F32_ONE, em.air_fmax(em.f32_mul(_emit_wg_sum_f32(em, ab0, pr_nsg, sm_r[0], "a0"), inv_c_hex, "ma0"), _EPS_SAFE_F32, "ts0"), "it0")
+            inv_thr1 = em.f32_div(_F32_ONE, em.air_fmax(em.f32_mul(_emit_wg_sum_f32(em, ab1, pr_nsg, sm_r[1], "a1"), inv_c_hex, "ma1"), _EPS_SAFE_F32, "ts1"), "it1")
+            em.barrier()
+            def _pwrp_p2(k: str, c: tuple[str, ...]) -> tuple[str, str, str, str]:
+                y0a, y0b = _pw_pair_at(rbase0, k, "p20")
+                y1a, y1b = _pw_pair_at(rbase1, k, "p21")
+                pka, q0a, q1a, aq0a, aq1a = _emit_ternary_quant_pack_i8(em, y0a, inv_thr0, y1a, inv_thr1, has_r1, "pqa", base_a=radix_pack[1])
+                pkb, q0b, q1b, aq0b, aq1b = _emit_ternary_quant_pack_i8(em, y0b, inv_thr0, y1b, inv_thr1, has_r1, "pqb", base_a=radix_pack[1])
+                pka16 = em.op("pka16", f"zext i8 {pka} to i16")
+                pkb16 = em.op("pkb16", f"zext i8 {pkb} to i16")
+                pk16 = em.op("pk16", f"or i16 {pka16}, {em.op('pkbsh', f'shl nuw i16 {pkb16}, 8')}")
+                poff = em.i64_offset(pbase, k, 1, "pi")
+                zp = em.op("zp", f"getelementptr inbounds i8, i8 addrspace(1)* %Z, i64 {poff}")
+                zp16 = em.op("zp16", f"bitcast i8 addrspace(1)* {zp} to i16 addrspace(1)*")
+                em.emit(f"  store i16 {pk16}, i16 addrspace(1)* {zp16}, align 2")
+                return (
+                    em.f32_fma(em.f32_fma(c[0], y0a, q0a, "d0a"), y0b, q0b, "d0b"),
+                    em.f32_add(em.f32_add(c[1], aq0a, "c0a"), aq0b, "c0b"),
+                    em.f32_fma(em.f32_fma(c[2], y1a, q1a, "d1a"), y1b, q1b, "d1b"),
+                    em.f32_add(em.f32_add(c[3], aq1a, "c1a"), aq1b, "c1b"),
+                )
+            d0, c0_s, d1, c1_s = em.emit_for_loop(t_init2, C, t_step2, _pwrp_p2, carried=(("d0", "float", _F32_ZERO), ("c0", "float", _F32_ZERO), ("d1", "float", _F32_ZERO), ("c1", "float", _F32_ZERO)), pfx="p2")
+        else:
+            def _pw_at(rb: str, col: str, pfx: str) -> str:
+                ci = em.i64_offset(rb, col, 1, f"{pfx}_i")
+                yi = em.zext32(col, f"{pfx}_yi") if (y_mod == C and y_mod > 0) else ci
+                vx = em.load_elem_f32("%X", ci, x_atom, f"{pfx}_x")
+                vy = em.load_elem_f32("%Y", yi, y_atom, f"{pfx}_y") if is_bin else _F32_ZERO
+                return _eval_pw(em, vx, vy)
 
-        def _pwrp_p1(k: str, c: tuple[str, ...]) -> tuple[str, str]:
-            y0 = _pw_at(rbase0, k, "p10")
-            y1 = em.emit_if_val(has_r1, lambda: _pw_at(rbase1, k, "p11"), _F32_ZERO, pfx="ly1")
-            return em.f32_add(c[0], em.air_f32("fast_fabs", y0, pfx="a0"), "ab0"), em.f32_add(c[1], em.air_f32("fast_fabs", y1, pfx="a1"), "ab1")
+            def _pwrp_p1(k: str, c: tuple[str, ...]) -> tuple[str, str]:
+                y0 = _pw_at(rbase0, k, "p10")
+                y1 = em.emit_if_val(has_r1, lambda: _pw_at(rbase1, k, "p11"), _F32_ZERO, pfx="ly1")
+                return em.f32_add(c[0], em.air_f32("fast_fabs", y0, pfx="a0"), "ab0"), em.f32_add(c[1], em.air_f32("fast_fabs", y1, pfx="a1"), "ab1")
 
-        ab0, ab1 = em.emit_for_loop("%tid", C, pr_wg, _pwrp_p1, carried=(("ab0", "float", _F32_ZERO), ("ab1", "float", _F32_ZERO)), pfx="p1")
-        inv_thr0 = em.f32_div(_F32_ONE, em.air_fmax(em.f32_mul(_emit_wg_sum_f32(em, ab0, pr_nsg, sm_r[0], "a0"), inv_c_hex, "ma0"), _EPS_SAFE_F32, "ts0"), "it0")
-        inv_thr1 = em.f32_div(_F32_ONE, em.air_fmax(em.f32_mul(_emit_wg_sum_f32(em, ab1, pr_nsg, sm_r[1], "a1"), inv_c_hex, "ma1"), _EPS_SAFE_F32, "ts1"), "it1")
-        em.barrier()
+            ab0, ab1 = em.emit_for_loop("%tid", C, pr_wg, _pwrp_p1, carried=(("ab0", "float", _F32_ZERO), ("ab1", "float", _F32_ZERO)), pfx="p1")
+            inv_thr0 = em.f32_div(_F32_ONE, em.air_fmax(em.f32_mul(_emit_wg_sum_f32(em, ab0, pr_nsg, sm_r[0], "a0"), inv_c_hex, "ma0"), _EPS_SAFE_F32, "ts0"), "it0")
+            inv_thr1 = em.f32_div(_F32_ONE, em.air_fmax(em.f32_mul(_emit_wg_sum_f32(em, ab1, pr_nsg, sm_r[1], "a1"), inv_c_hex, "ma1"), _EPS_SAFE_F32, "ts1"), "it1")
+            em.barrier()
 
-        def _pwrp_p2(k: str, c: tuple[str, ...]) -> tuple[str, str, str, str]:
-            y0 = _pw_at(rbase0, k, "p20")
-            y1 = em.emit_if_val(has_r1, lambda: _pw_at(rbase1, k, "p21"), _F32_ZERO, pfx="ly2")
-            pk, q0_f, q1_f, aq0, aq1 = _emit_ternary_quant_pack_i8(em, y0, inv_thr0, y1, inv_thr1, has_r1, "pq", base_a=radix_pack[1])
-            zptr = em.op("zp", f"getelementptr inbounds i8, i8 addrspace(1)* %Z, i64 {em.i64_offset(pbase, k, 1, 'pi')}")
-            em.emit(f"  store i8 {pk}, i8 addrspace(1)* {zptr}, align 1")
-            return em.f32_fma(c[0], y0, q0_f, "d0"), em.f32_add(c[1], aq0, "c0"), em.f32_fma(c[2], y1, q1_f, "d1"), em.f32_add(c[3], aq1, "c1")
+            def _pwrp_p2(k: str, c: tuple[str, ...]) -> tuple[str, str, str, str]:
+                y0 = _pw_at(rbase0, k, "p20")
+                y1 = em.emit_if_val(has_r1, lambda: _pw_at(rbase1, k, "p21"), _F32_ZERO, pfx="ly2")
+                pk, q0_f, q1_f, aq0, aq1 = _emit_ternary_quant_pack_i8(em, y0, inv_thr0, y1, inv_thr1, has_r1, "pq", base_a=radix_pack[1])
+                zptr = em.op("zp", f"getelementptr inbounds i8, i8 addrspace(1)* %Z, i64 {em.i64_offset(pbase, k, 1, 'pi')}")
+                em.emit(f"  store i8 {pk}, i8 addrspace(1)* {zptr}, align 1")
+                return em.f32_fma(c[0], y0, q0_f, "d0"), em.f32_add(c[1], aq0, "c0"), em.f32_fma(c[2], y1, q1_f, "d1"), em.f32_add(c[3], aq1, "c1")
 
-        d0, c0_s, d1, c1_s = em.emit_for_loop("%tid", C, pr_wg, _pwrp_p2, carried=(("d0", "float", _F32_ZERO), ("c0", "float", _F32_ZERO), ("d1", "float", _F32_ZERO), ("c1", "float", _F32_ZERO)), pfx="p2")
+            d0, c0_s, d1, c1_s = em.emit_for_loop("%tid", C, pr_wg, _pwrp_p2, carried=(("d0", "float", _F32_ZERO), ("c0", "float", _F32_ZERO), ("d1", "float", _F32_ZERO), ("c1", "float", _F32_ZERO)), pfx="p2")
         sc0 = em.f32_div(_emit_wg_sum_f32(em, d0, pr_nsg, sm_r[0], "rd0"), em.air_fmax(_emit_wg_sum_f32(em, c0_s, pr_nsg, sm_r[1], "rc0"), _F32_ONE, "cn0"), "sc0")
         sc1 = em.f32_div(_emit_wg_sum_f32(em, d1, pr_nsg, sm_r[2], "rd1"), em.air_fmax(_emit_wg_sum_f32(em, c1_s, pr_nsg, sm_r[3], "rc1"), _F32_ONE, "cn1"), "sc1")
         def _st_pw_sc() -> None:

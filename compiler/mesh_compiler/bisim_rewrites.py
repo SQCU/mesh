@@ -717,6 +717,12 @@ def fuse_epilogue_and_transfer_ops(ir_graph: Any, *, node: NodeArch | None = Non
             prev_act = str(p_nd.attrs.get("act", p_nd.attrs.get("act_kind", ""))).strip().lower()
             if pw_op in _FUSIBLE_ACT_OPS and prev_act in _FUSIBLE_ACT_OPS and prev_act != pw_op: continue
             c_out = next(o for o in c_nd.outputs if o is not None)
+            if any(
+                (nx := nodes[ni]).kind in contract_kinds
+                and (nx.attrs.get("weight_codec") is not None)
+                for ni in uses.get(c_out, ())
+            ):
+                continue
             ep_list = [str(e).strip().lower() for e in (p_nd.attrs.get("epilogue_ops", ()) if isinstance(p_nd.attrs.get("epilogue_ops"), (list, tuple)) else ()) if str(e).strip()]
             if pw_op not in ep_list: ep_list.append(pw_op)
             p_nd.attrs["epilogue_ops"] = tuple(ep_list)

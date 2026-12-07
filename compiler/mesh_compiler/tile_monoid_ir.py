@@ -1322,8 +1322,7 @@ def pass_select_pareto_tile_plans(prog: TileMonoidProgram, node: NodeArch, *, ma
                     k_hi_g, mr_p = int(cp.k_hi), cp.mixed_radix_spec
                     is_direct_i8 = cp.is_direct_hw_i8 or cp.is_direct_hw_i4
                     if mr_p is not None:
-                        mr_base = ((32, 32, 64, 1), (32, 32, 64, 2), (32, 32, 64, 4), (32, 64, 64, 2), (32, 64, 64, 4), (64, 32, 64, 2), (64, 32, 64, 4), (64, 64, 64, 4))
-                        mr_sh = mr_base if (mr_p.row_pack * mr_p.col_pack >= 3) else (*mr_base, *big_sh)
+                        mr_sh = ((32, 32, 64, 1), (32, 32, 64, 2), (32, 32, 64, 4), (32, 64, 64, 2), (32, 64, 64, 4), (64, 32, 64, 2), (64, 32, 64, 4), (64, 64, 64, 4))
                         for bm, bn, bk, nsg in mr_sh:
                             if (prog.n % (mr_p.col_pack * bn)) == 0:
                                 add(bm, bn, bk, 2, nsg, False, 1, "mma", LoweringISA.APPLE_AIR_NAX_CODEC)
@@ -1346,7 +1345,9 @@ def pass_select_pareto_tile_plans(prog: TileMonoidProgram, node: NodeArch, *, ma
                 for sp in (1, 2, 4, 8):
                     if sp == 1 or prog.k >= sp * 64: add(bm, bn, bk, 2, nsg, False, sp, "mma", LoweringISA.APPLE_AIR_SPLIT_REDUCE if sp > 1 else LoweringISA.APPLE_AIR_SG8X8)
             if _is_apple_offload_contract_eligible(prog):
-                for o_isa, obm, obn, otf in ((LoweringISA.APPLE_ANE, 128, 128, _apple_ane_tflops(node)), (LoweringISA.APPLE_SME2, 32, 32, _apple_sme2_tflops(node))):
+                ane_sram = int(getattr(node.primary_die, "ane_sram_bytes", 33554432) or 33554432)
+                ane_fits = (int(prog.k) * int(prog.n) * 2) <= ane_sram
+                for o_isa, obm, obn, otf in ((LoweringISA.APPLE_ANE, 128, 128, _apple_ane_tflops(node) if ane_fits else 0.0), (LoweringISA.APPLE_SME2, 32, 32, _apple_sme2_tflops(node))):
                     if otf > 0.0: add(obm, obn, 64, 1, 1, False, 1, "mma", o_isa)
         else:
             is_nvfp4_any = bool(cp is not None and cp.exec_codomain == "fp4") or (prog.weight_codec is None and len(prog.inputs) >= 2 and prog.inputs[0].primary_atom == TensorAtom.NVFP4_E2M1 and prog.inputs[1].primary_atom == TensorAtom.NVFP4_E2M1)

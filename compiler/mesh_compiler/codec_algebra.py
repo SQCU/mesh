@@ -317,15 +317,15 @@ def synthesize_carry_free_radix_configs(
     for ra in (1, 2, 3):
         for rw in (1, 2, 3):
             if ra == 1 and rw == 1: continue
-            for ba in ((1,) if ra == 1 else (4, 8, 16)):
+            for ba in ((1,) if ra == 1 else (3, 4, 8, 16)):
                 min_bw = max(4, (ba ** ra) if ra > 1 else 4)
-                for bw in (4, 8, 16, 32, 64):
+                for bw in (4, 8, 9, 10, 16, 32, 64, 126):
                     if bw < min_bw: continue
                     for kw in k_windows:
                         sp = RadixSpec(ra, rw, ba, bw, q_a_max, q_w_max, int(kw), hw_a_bits, hw_w_bits, acc_bits, active_fraction)
                         ok, _, p_ov = sp.check_carry_free(strict_dense=False)
                         key = (ra, rw, ba, bw, int(kw))
-                        if ok and p_ov < 0.05 and key not in seen: seen.add(key); out.append(sp)
+                        if ok and p_ov < 0.35 and key not in seen: seen.add(key); out.append(sp)
     return tuple(out)
 
 
@@ -1124,8 +1124,8 @@ def solve_compositional_codec_dp(
 
     l0_low: list[CodecExpr] = [a.with_rounding(rm) if isinstance(a, CodecAtom) else a for a in (ATOM_INT4, ATOM_FP4_E2M1, *((lut4_i8, lut2_i8, ATOM_LUT4_16, rvq2_2b) if allow_lut_atoms else ())) if bulk_bpe_of(a) <= max_bulk_bpe + 1e-9]
     if allow_mixed_radix and not is_link and node.supports_mma(HwOperand.I8):
-        for rsp in synthesize_carry_free_radix_configs(q_a_max=1, q_w_max=1, hw_a_bits=8, hw_w_bits=8, k_windows=(64,), active_fraction=0.5):
-            if rsp.row_pack <= 2 and rsp.col_pack <= 2 and bulk_bpe_of(mr := MixedRadixPack(ATOM_INT8, rsp.row_pack, rsp.col_pack, rsp.base_a, rsp.base_w, rsp.k_window, rsp.active_fraction)) <= max_bulk_bpe + 1e-9:
+        for rsp in synthesize_carry_free_radix_configs(q_a_max=1, q_w_max=1, hw_a_bits=8, hw_w_bits=8, k_windows=(64, 256, kt), active_fraction=0.5):
+            if rsp.row_pack <= 2 and rsp.col_pack <= 3 and bulk_bpe_of(mr := MixedRadixPack(ATOM_INT8, rsp.row_pack, rsp.col_pack, rsp.base_a, rsp.base_w, rsp.k_window, rsp.active_fraction)) <= max_bulk_bpe + 1e-9:
                 l0_low.append(mr)
     outliers = (ATOM_FP8_E4M3, ATOM_WIRE_BF16) if node.supports_mma(HwOperand.FP8) else (ATOM_WIRE_BF16, ATOM_FP8_E4M3)
     hp_stratum: CodecExpr = _g(outliers[0].with_rounding(rm))
@@ -1152,7 +1152,8 @@ def solve_compositional_codec_dp(
         cands.extend(SubspaceSplitSum(r, kt, hp_stratum, comp) for r in (16, 32, 64) if r * 8 <= kt for comp in comps)
     if not is_link and kt >= 128 and (kt % 64) == 0:
         eff_e = list(channel_energies) if (channel_energies is not None and len(channel_energies) == kt) else [10.0 / ((i + 1) ** 1.15) for i in range(kt)]
-        wf_pool: list[CodecExpr] = [hp_stratum, _g(OrthoWrap(basis, ATOM_INT8.with_rounding(rm))), _g(OrthoWrap(basis, ATOM_INT6.with_rounding(rm))), _g(OrthoWrap(basis, ATOM_INT4.with_rounding(rm))), _g(ATOM_FP4_E2M1.with_rounding(rm)), *((_g(OrthoWrap(basis, lut4_i8)), _g(OrthoWrap(basis, lut2_i8)), _g(OrthoWrap(basis, ATOM_LUT4_16))) if allow_lut_atoms else ()), *((MixedRadixPack(ATOM_INT8, 1, 2, 1, 64, 64, 1.0),) if (allow_mixed_radix and node.supports_mma(HwOperand.I8)) else ())]
+        mr_wf = (MixedRadixPack(ATOM_INT8, 1, 2, 1, 64, 128, 0.5), MixedRadixPack(ATOM_INT8, 2, 2, 8, 64, 256, 0.5), MixedRadixPack(ATOM_INT8, 2, 3, 3, 9, 256, 0.5)) if (allow_mixed_radix and node.supports_mma(HwOperand.I8)) else ()
+        wf_pool: list[CodecExpr] = [hp_stratum, _g(OrthoWrap(basis, ATOM_INT8.with_rounding(rm))), _g(OrthoWrap(basis, ATOM_INT6.with_rounding(rm))), _g(OrthoWrap(basis, ATOM_INT4.with_rounding(rm))), _g(ATOM_FP4_E2M1.with_rounding(rm)), *((_g(OrthoWrap(basis, lut4_i8)), _g(OrthoWrap(basis, lut2_i8)), _g(OrthoWrap(basis, ATOM_LUT4_16))) if allow_lut_atoms else ()), *mr_wf]
         cands.extend(solve_blocksplit_waterfilling(eff_e, wf_pool, k_total=kt, node_arch=node, m=m, n=nt, align_k=64, max_strata=3, depth_L=depth_L, temperature=temperature))
 
     def _score(exprs: Sequence[CodecExpr], *, is_fallback: bool, cert: str) -> list[CodecFrontierPoint]:
