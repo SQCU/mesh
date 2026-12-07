@@ -1527,7 +1527,7 @@ def _evaluate_candidate_plan(
     wave_eff = min(1.0, total_tgs / max(1.0, node.total_cus)) if total_tgs < node.total_cus else (0.25 + 0.75 * (total_tgs / float(cu_slots)))
     actual_warps = min(float(active_tgs), float(total_tgs) / max(1.0, float(node.total_cus))) * num_subgroups
     pdie = node.primary_die
-    warp_load_bytes = float(cu.warp_size) * 16.0 if exec_mode != "gemv" else float(cu.cacheline_bytes)
+    warp_load_bytes = float(cu.cacheline_bytes) * (2.0 if exec_mode != "gemv" else 1.0)
     mem_req_warps = (float(pdie.dram_bw_gbs) / max(1.0, float(pdie.cus_per_die))) * float(pdie.dram_latency_ns) / max(1.0, warp_load_bytes)
     comp_req_warps = max(float(cu.warp_schedulers), float(cu.mma_latency_cycles) / 2.0)
     occ_eff = 1.0 if is_offload else min(1.0, actual_warps / max(1.0, comp_req_warps))
@@ -1623,8 +1623,7 @@ def _evaluate_candidate_plan(
             bb_eff = _domain_avg_bpe(prog.inputs[1].domain) if len(prog.inputs) > 1 else ab_eff
         ai, tot_b = (2.0 * min(prog.m, bm) * bn * bk) / max(1.0, min(prog.m, bm) * bk * ab_eff + bn * bk * bb_eff), ab_tot + prog.batch * prog.m * prog.n * 2.0
         if l2_tot > 0.0 and not is_offload:
-            shared_bw = sum(float(d.slc_bw_gbs if d.slc_bw_gbs > 0.0 else d.l2_bw_gbs) for d in node.dies)
-            l2_bw_eff = max(1.0, shared_bw * wave_eff * mem_occ_eff)
+            l2_bw_eff = max(1.0, sum(float(d.l2_bw_gbs) for d in node.dies) * wave_eff * occ_eff)
             t_dep_us = max(t_dep_us, (l2_tot / (l2_bw_eff * 1e9)) * 1e6)
 
     if is_offload:
