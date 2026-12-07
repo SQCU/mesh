@@ -1056,20 +1056,6 @@ def _extract_fusible_unary_pointwise(nd: Any, nir: Any) -> tuple[str, float] | N
     return opk, param
 
 
-def _is_strip_publish_transfer_node(nd: Any, transfer_kinds: frozenset[int]) -> bool:
-    ad = getattr(nd, "attrs", None) or {}
-    kind = int(getattr(nd, "kind", -1))
-    opk = str(ad.get("op_kind", "")).strip().lower()
-    ck = str(ad.get("collective_kind", "") or (ad.get("collective") if isinstance(ad.get("collective"), str) else "")).strip().lower()
-    return bool(
-        kind in transfer_kinds
-        or ad.get("collective")
-        or ad.get("transfer_edge")
-        or opk in _STRIP_PUBLISH_COLL_KINDS
-        or ck in _STRIP_PUBLISH_COLL_KINDS
-    )
-
-
 def fuse_epilogue_and_transfer_ops(
     ir_graph: Any, *, node: NodeArch | None = None, output_names: Sequence[str] | None = None
 ) -> Any:

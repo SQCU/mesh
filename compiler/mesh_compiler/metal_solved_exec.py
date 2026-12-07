@@ -13,8 +13,10 @@ from contextlib import contextmanager
 import ctypes
 from dataclasses import dataclass, replace
 import math
+import os
 from pathlib import Path
 import struct
+import threading
 from typing import Any, Iterator
 
 import torch
@@ -49,7 +51,6 @@ from .graph_lowering_dp import (
 )
 from .solver_ledger import SCOPE_EXECUTION_BACKEND
 from .hardware_model import M5_MAX_NODE, NodeArch
-from .metal_ffi import load_apple_framework, load_metal_dylib
 from .solver_dispatch import (
     IndirectGridSpec,
     LoweredDispatchArtifact,
@@ -59,6 +60,44 @@ from .solver_dispatch import (
 )
 from .tile_monoid_ir import ContractNode, LoweringISA, ParetoTilePlan, TileMonoidProgram
 from .wave_arena_ir import CooperativePageTablePlan, PersistentStatePort
+
+_FFI_LOCK = threading.Lock()
+_DYLIB_CACHE: dict[Path, ctypes.CDLL] = {}
+_FRAMEWORK_CACHE: dict[str, ctypes.CDLL] = {}
+_APPLE_FW = {
+    "libobjc.A.dylib": "/usr/lib/libobjc.A.dylib", "objc": "/usr/lib/libobjc.A.dylib",
+    "libSystem.B.dylib": "/usr/lib/libSystem.B.dylib", "System": "/usr/lib/libSystem.B.dylib",
+}
+
+
+def load_apple_framework(name: str) -> ctypes.CDLL:
+    n = name.strip()
+    path = _APPLE_FW.get(n) or (n if n.startswith("/") else (f"/usr/lib/{n}" if n.endswith(".dylib") else f"/System/Library/Frameworks/{n.removesuffix('.framework')}.framework/{n.removesuffix('.framework')}"))
+    with _FFI_LOCK:
+        if path not in _FRAMEWORK_CACHE:
+            _FRAMEWORK_CACHE[path] = ctypes.CDLL(path)
+        return _FRAMEWORK_CACHE[path]
+
+
+def load_metal_dylib(env_var: str, filenames: Sequence[str], *, extra_dirs: Sequence[Path] = ()) -> ctypes.CDLL:
+    root = Path(__file__).resolve().parents[2]
+    dirs = [*map(Path, extra_dirs), root / "rdma" / ".build", root / "rdma", root / "compiler" / "mesh_compiler" / "csrc", Path("/usr/local/mesh/lib")]
+    cands: list[Path] = []
+    if env_var and (raw := os.environ.get(env_var, "").strip()):
+        ep = Path(raw).expanduser()
+        if ep.is_file():
+            cands.append(ep)
+        elif ep.is_dir():
+            cands.extend(ep / fn for fn in filenames)
+    cands.extend(Path(fn).expanduser() for fn in filenames if Path(fn).expanduser().is_absolute())
+    cands.extend(d.expanduser() / fn for d in dirs for fn in filenames if not Path(fn).is_absolute())
+    chosen = next((c.resolve() for c in cands if c.is_file()), None)
+    if chosen is None:
+        raise FileNotFoundError(f"Could not locate Metal dylib [{', '.join(filenames)}] (env={env_var!r})")
+    with _FFI_LOCK:
+        if chosen not in _DYLIB_CACHE:
+            _DYLIB_CACHE[chosen] = ctypes.CDLL(str(chosen))
+        return _DYLIB_CACHE[chosen]
 
 _MTL_RESOURCE_STORAGE_MODE_SHARED = 0
 _MTL_CMD_BUF_STATUS_COMPLETED = 4

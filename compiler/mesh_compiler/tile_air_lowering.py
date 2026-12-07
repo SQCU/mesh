@@ -4040,8 +4040,41 @@ def _lower_pointwise_kernel(
         em.emit_block(ir_txt)
     elif op == "sigmoid":
         res = em.f32_div(_F32_ONE, em.f32_add(em.air_f32("fast_exp", em.f32_neg(vx, "nx"), pfx="ex"), _F32_ONE, "dn"), "sig")
+    elif op == "scale":
+        res = em.f32_mul(vx, _f32_llvm_hex(alpha), "r")
+    elif op == "neg":
+        res = em.f32_neg(vx, "r")
+    elif op in ("copy", "cast"):
+        res = vx
+    elif op == "zero_f32":
+        res = _F32_ZERO
+    elif op == "relu_bwd" and is_bin:
+        res = em.f32_sel(em.op("rgt", f"fcmp fast ogt float {vy}, {_F32_ZERO}"), vx, _F32_ZERO, "rb")
+    elif op == "sigmoid_bwd" and is_bin:
+        sig = em.f32_div(_F32_ONE, em.f32_add(em.air_f32("fast_exp", em.f32_neg(vy, "ny"), pfx="ex"), _F32_ONE, "dn"), "sg")
+        res = em.f32_mul(vx, em.f32_mul(sig, em.f32_sub(_F32_ONE, sig, "oms"), "ds"), "sb")
+    elif op == "silu_bwd" and is_bin:
+        sig = em.f32_div(_F32_ONE, em.f32_add(em.air_f32("fast_exp", em.f32_neg(vy, "ny"), pfx="ex"), _F32_ONE, "dn"), "sg")
+        d = em.f32_mul(sig, em.f32_add(_F32_ONE, em.f32_mul(vy, em.f32_sub(_F32_ONE, sig, "oms"), "ym"), "op"), "ds")
+        res = em.f32_mul(vx, d, "sb")
+    elif op == "tanh_bwd" and is_bin:
+        t = em.air_f32("fast_tanh", vy, pfx="th")
+        res = em.f32_mul(vx, em.f32_sub(_F32_ONE, em.f32_mul(t, t, "t2"), "dt"), "tb")
+    elif op == "softcap_bwd" and is_bin:
+        cap = _f32_llvm_hex(alpha or 30.0)
+        t = em.air_f32("fast_tanh", em.f32_div(vy, cap, "vc"), pfx="th")
+        res = em.f32_mul(vx, em.f32_sub(_F32_ONE, em.f32_mul(t, t, "t2"), "dt"), "sb")
+    elif op == "gelu_bwd" and is_bin:
+        k0, k1, k2 = _f32_llvm_hex(0.7978845608), _f32_llvm_hex(0.044715), _f32_llvm_hex(0.134145)
+        y2 = em.f32_mul(vy, vy, "y2")
+        u = em.f32_mul(k0, em.f32_add(vy, em.f32_mul(k1, em.f32_mul(y2, vy, "y3"), "cy"), "inner"), "u")
+        t = em.air_f32("fast_tanh", u, pfx="th")
+        du = em.f32_mul(k0, em.f32_add(_F32_ONE, em.f32_mul(k2, y2, "c2"), "d1"), "du")
+        sech2 = em.f32_sub(_F32_ONE, em.f32_mul(t, t, "t2"), "s2")
+        d = em.f32_mul(_f32_llvm_hex(0.5), em.f32_add(em.f32_add(_F32_ONE, t, "ot"), em.f32_mul(vy, em.f32_mul(sech2, du, "sd"), "ys"), "gn"), "dg")
+        res = em.f32_mul(vx, d, "gb")
     else:
-        res = em.f32_mul(vx, _f32_llvm_hex(alpha), "r") if op == "scale" else vx
+        raise ValueError(f"Unsupported AIR pointwise op {op!r} (is_bin={is_bin})")
     em.store_elem_f32("%Z", idx, _emit_fused_epilogue_f32(em, res, plan, pfx="pwep"), o_atom, "stz")
     em.br(ret_blk)
     pw_wg = (int(tile_plan.num_subgroups) * 32) if (tile_plan is not None and int(tile_plan.num_subgroups) > 0) else 256
@@ -4913,41 +4946,6 @@ def compile_split_reduction_air_metallib(
         plan=(eff_plan, eff_plan),
         node=node,
     )
-
-
-def _is_i8_exec_codomain(ec: Any) -> bool:
-    if ec == HwOperand.I8:
-        return True
-    tag = str(getattr(ec, "value", getattr(ec, "name", ec))).strip().lower()
-    return tag in ("i8", "int8", "mpp_i8")
-
-
-def _micro_supports_i8_air(prog: CodecMicroProgram, *, defer_row_scale: bool = True) -> bool:
-    from .codec_micro_ir import (
-        CombineStrataOp, DequantAtomOp, DiagonalGaugeOp, OrthoTransformOp,
-        QuantEncodeOp, ResidualSubOp, ScaleApplyOp, SliceStratumOp,
-    )
-
-    if prog.direction != "decode":
-        return False
-    _i8_atoms = {"ZERO", "LUT_I8", "LATTICE_E8_I8", "LATTICE_D4_I8", "RANS_I8", "MEALY_RANS_I8", "INT8", "INT4", "INT6"}
-    for op in prog.ops:
-        if isinstance(op, (OrthoTransformOp, QuantEncodeOp, ResidualSubOp, SliceStratumOp)):
-            return False
-        if isinstance(op, DiagonalGaugeOp) and not op.folded_into_norm:
-            return False
-        if isinstance(op, DequantAtomOp) and op.atom_kind not in _i8_atoms:
-            return False
-        if isinstance(op, ScaleApplyOp):
-            has_blk = bool(op.scale_buf and op.scale_fmt != "none")
-            has_glob = bool(op.row_scale_buf and op.global_scale_mode != "none")
-            if has_blk:
-                return False
-            if has_glob and not (defer_row_scale and op.global_scale_mode == "row_f32"):
-                return False
-        if isinstance(op, CombineStrataOp) and op.op == "fma":
-            return False
-    return True
 
 
 __all__ = [

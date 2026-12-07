@@ -393,26 +393,3 @@ class StreamingSoftmaxContract:
     def flops(self) -> int:
         base = 2 * self.total_batch * self.Q_len * self.KV_len * (self.D_k + self.D_v)
         return base // 2 if (self.causal and self.Q_len == self.KV_len) else base
-
-
-@dataclass(frozen=True)
-class ChunkedOnlineLSEContract:
-    """Zero-[N, V] logits HBM streaming LM-head CE / Top-K KL fwd+bwd."""
-
-    N: int
-    D: int
-    V: int
-    K: int = 1
-    softcap: float = 0.0
-    compute_dh: bool = True
-    compute_dw: bool = False
-    save_lse: bool = False
-    compute_atom: TensorAtom = TensorAtom.BF16
-    debias_scheme: str = "none"
-
-    def __post_init__(self) -> None:
-        validate_library_compute_atom(self.compute_atom)
-
-    @property
-    def flops(self) -> int:
-        return (2 + (2 if self.compute_dh else 0) + (2 if self.compute_dw else 0)) * self.N * self.V * self.D

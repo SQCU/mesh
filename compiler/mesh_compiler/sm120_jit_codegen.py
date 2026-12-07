@@ -1887,20 +1887,6 @@ def _emit_simt_online_softmax_kernel(
     )
 
 
-def _emit_c1_online_softmax_codec_kernel(
-    prog: TileMonoidProgram,
-    ep_ops: tuple[EpilogueOp, ...],
-    kernel_name: str,
-    transfer_mode: str,
-    kv_micro: CodecMicroProgram,
-    *,
-    plan: ParetoTilePlan | None = None,
-) -> Sm120JitKernelSource:
-    return _emit_simt_online_softmax_kernel(
-        prog, ep_ops, kernel_name, transfer_mode, paged=False, kv_micro=kv_micro, plan=plan
-    )
-
-
 def _emit_c1_online_softmax_kernel(
     prog: TileMonoidProgram,
     ep_ops: tuple[EpilogueOp, ...],

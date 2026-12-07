@@ -217,7 +217,8 @@ def _adj_transfer(nd: IRNode, ck: str, ws: int, wc: str, lin: bool, r: int, c: i
         fe = ff.TileTransferEdge(f"{a.get('node_id', f'xfer_{ck}')}_edge", ff.Placement(0, int(a.get("src_rank", 0))), ff.Placement(0, int(a.get("dst_rank", 1 if ws > 1 else 0))), r, c, src_index_map=ff.TileIndexMap(sk), dst_index_map=ff.TileIndexMap(dk), wire_codec=wsp, monoid_kind=str(a.get("monoid_kind", "c0_add")).strip().lower() if red else "overwrite", src_basis=sb, dst_basis=db, skip_encode_fwht=bool(a.get("skip_encode_fwht", sb == "had64" and wsp.is_orthogonal and lin)), skip_decode_fwht=bool(a.get("skip_decode_fwht", db == "had64" and wsp.is_orthogonal and lin)))
     ar = ff.adjoint_tile_transfer_edge(fe)
     ae: ff.TileTransferEdge = ar[0] if isinstance(ar, tuple) else ar
-    ack = {(ff.TileIndexMapKind.SCATTER, ff.TileIndexMapKind.CONTIGUOUS): "reduce_scatter", (ff.TileIndexMapKind.CONTIGUOUS, ff.TileIndexMapKind.GATHER): "all_gather", (ff.TileIndexMapKind.GATHER, ff.TileIndexMapKind.SCATTER): "all_to_all"}.get((ae.src_index_map.kind, ae.dst_index_map.kind)) or ("all_reduce" if (ck in ("all_reduce", "broadcast") or ae.monoid_kind.lower() in ("c0_add", "c0_sum", "sum", "add")) else "p2p")
+    adj_c = ff.adjoint_collective_op(ck)
+    ack = adj_c[0] if isinstance(adj_c, tuple) else adj_c
     rg = a.get("transfer_graph")
     return ack, ae, (bex if isinstance(rex, CodecExpr) else ae.wire_codec.to_codec_expr()), bool(lin and (ae.wire_codec.is_orthogonal or ae.src_basis == "had64" or ae.dst_basis == "had64" or bool(a.get("egraph_wire_hadamard_legal", False)))), (ff.adjoint_tile_transfer_graph(rg) if isinstance(rg, ff.TileTransferGraph) else None)
 
@@ -648,7 +649,7 @@ class _ReverseModeEmitter:
         dx = self.reg(f"d_{x}_norm" if ic else f"d_{x}", x, shape=(r, d), dtype=int(nd.mg_dtype))
         dxdt = self.values[dx].mg_dtype
         dw = self.reg(f"d_{w}", w, shape=(d,), dtype=dxdt) if w else None
-        self._emit_bwd(IRNode(nir.MG_OP_RMS_NORM_BWD, dxdt, [dy, x, w] if w else [dy, x], [dx, dw] if dw else [dx], [r, d, 0, 0, 0, 0, 0, 0], [float(eps), 0.0, 0.0, 0.0], attrs={"ad_phase": "bwd", "op_kind": "rms_norm_bwd", "node_id": self._nid(f"rms_norm_bwd_{x}"), "eps": float(eps), "gemma_offset": goff, "rms_norm_bwd": {"rows": r, "dim": d, "eps": float(eps), "gemma_offset": goff}, "tile_program": tmi.lift_rms_norm_to_tile_ir(r, d, eps=eps, gemma_offset=goff, in_atom=_mg_atom(self.values[dy].mg_dtype if dy in self.values else dxdt), out_atom=_mg_atom(dxdt), name=f"rms_norm_bwd_r{r}_d{d}")}), fwd=nd)
+        self._emit_bwd(IRNode(nir.MG_OP_RMS_NORM_BWD, dxdt, [dy, x, w] if w else [dy, x], [dx, dw] if dw else [dx], [r, d, 0, 0, 0, 0, 0, 0], [float(eps), 0.0, 0.0, 0.0], attrs={"ad_phase": "bwd", "op_kind": "rms_norm_bwd", "node_id": self._nid(f"rms_norm_bwd_{x}"), "eps": float(eps), "gemma_offset": goff, "rms_norm_bwd": {"rows": r, "dim": d, "eps": float(eps), "gemma_offset": goff}, "tile_program": dc_replace(tmi.lift_rms_norm_to_tile_ir(r, d, eps=eps, gemma_offset=goff, in_atom=_mg_atom(self.values[dy].mg_dtype if dy in self.values else dxdt), out_atom=_mg_atom(dxdt), name=f"rms_norm_bwd_r{r}_d{d}"), kind="rms_norm_bwd")}), fwd=nd)
         edx = self._xfer(nd, dx, x, f"d_{x}", f"crossing_{x}", dck="all_reduce", sov=(r, d)) if (ic and nx) else dx
         if x in self.needs_grad:
             self.accum(x, edx)
@@ -661,8 +662,17 @@ class _ReverseModeEmitter:
         prev = self._cur_fwd
         self._cur_fwd = nd
         try:
-            if any(o in self.cot for o in nd.outputs if o is not None) and (fn := _VJP_TABLE.get(_classify(nd))) is not None:
+            if not any(o in self.cot for o in nd.outputs if o is not None):
+                return
+            fam = _classify(nd)
+            fn = _VJP_TABLE.get(fam)
+            if fn is not None:
                 fn(self, nd)
+            elif any(i in self.needs_grad for i in nd.inputs if i is not None):
+                raise NotImplementedError(
+                    f"Missing VJP rule for active op kind={nd.kind} family={fam!r} "
+                    f"op_kind={nd.attrs.get('op_kind')!r} node_id={nd.attrs.get('node_id')!r}"
+                )
         finally:
             self._cur_fwd = prev
 

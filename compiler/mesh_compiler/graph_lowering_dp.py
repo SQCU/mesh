@@ -104,13 +104,6 @@ def _codec_leaf(expr: CodecExpr) -> CodecExpr:
     return cur
 
 
-def _codec_leaf_atom_kind(expr: CodecExpr | None) -> AtomKind | None:
-    if expr is None:
-        return None
-    leaf = _codec_leaf(expr)
-    return leaf.kind if isinstance(leaf, CodecAtom) else None
-
-
 def _propagate_antithetic_walsh_row(expr: CodecExpr, walsh_row: int) -> CodecExpr:
     wr = int(walsh_row) & 63
     if wr == 0:
@@ -328,7 +321,12 @@ _EPILOGUE_CAPABLE_OPS = frozenset({"rms_norm", "welford", "layer_norm", "swiglu"
 _NONLINEAR_COORD_OPS = frozenset({"swiglu", "geglu", "silu", "gelu", "relu", "tanh", "sigmoid", "softcap", "mul", "elementwise_nonlin", "bias_add"})
 _C2_SCAN_OPS = frozenset({"c2_affine_scan", "affine_scan", "c2_diag", "c2_scalar"})
 _INDEX_MAP_OPS = frozenset({"embedding", "gather_rows", "transpose", "concat", "pack_domain", "lm_head_topk_ce_bwd", "opt_adamw", "opt_muon_ns"})
-_POINTWISE_LIFT_OPS = frozenset({"elementwise", "pointwise", "add", "c0_add", "residual_add", "bias_add", "sub", "mul", "silu", "gelu", "relu", "scale", "add_scale", "res_scale", "tanh", "sigmoid", "softcap", "copy", "cast", "zero_f32", "swiglu", "geglu"})
+_POINTWISE_LIFT_OPS = frozenset({
+    "elementwise", "pointwise", "add", "c0_add", "residual_add", "bias_add", "sub", "mul",
+    "silu", "gelu", "relu", "scale", "add_scale", "res_scale", "tanh", "sigmoid", "softcap",
+    "copy", "cast", "zero_f32", "neg", "swiglu", "geglu",
+    "silu_bwd", "gelu_bwd", "relu_bwd", "tanh_bwd", "sigmoid_bwd", "softcap_bwd", "swiglu_bwd", "geglu_bwd",
+})
 _MG_OP_KIND_MAP: dict[int, str] = {
     MG_OP_LINEAR_DX: "linear_dx", MG_OP_LINEAR_DW: "linear_dw",
     MG_OP_EMBEDDING: "embedding", MG_OP_GATHER_ROWS: "gather_rows",
@@ -561,17 +559,6 @@ def _val_is_plain_bf16(val: IRValue | None) -> bool:
         return isinstance(ce, CodecAtom) and ce.kind is AtomKind.BF16
     cd = getattr(val, "codec_descriptor", None)
     return True if cd is None else cd.atom == AtomId.BF16
-
-
-def _val_is_bf16_or_stream_lut(val: IRValue | None) -> bool:
-    if val is None:
-        return False
-    ce = getattr(val, "codec_expr", None)
-    if isinstance(ce, CodecExpr):
-        leaf = _codec_leaf(ce)
-        return isinstance(leaf, StreamLutCode) or (isinstance(leaf, CodecAtom) and leaf.kind in (AtomKind.BF16, AtomKind.STREAM_LUT_I8))
-    cd = getattr(val, "codec_descriptor", None)
-    return True if cd is None else cd.atom in (AtomId.BF16, AtomId.STREAM_LUT_I8)
 
 
 def _inspect_weight_repr(
@@ -1094,12 +1081,21 @@ def _build_tile_program_for_node(spec: _NodeSpec, in_state: EdgeReprState, out_s
     if kind == "rope":
         nh = int(ad.get("num_heads", ad.get("num_q_heads", 0))) or 1
         return _apply_preserved_program_fields(lift_rope_to_tile_ir(int(ad.get("rows", 0)) or (spec.m if nh > 1 else spec.batch * spec.m), nh, int(ad.get("head_dim", 0)) or spec.n, inverse=bool(ad.get("inverse", ad.get("rope_inverse", False))), atom=ia, name=spec.node_id), spec, in_state)
+    if kind == "rms_norm_bwd":
+        f0 = float(spec.ir_node.f[0]) if (spec.ir_node is not None and spec.ir_node.f) else 0.0
+        bwd_prog = dc_replace(
+            lift_rms_norm_to_tile_ir(spec.batch * spec.m, spec.k, eps=f0 if f0 > 0.0 else float(ad.get("eps", 1e-6)), gemma_offset=bool(ad.get("gemma_offset", False)), in_atom=ia, out_atom=oa, name=spec.node_id),
+            kind="rms_norm_bwd",
+        )
+        return _apply_preserved_program_fields(bwd_prog, spec, in_state)
     if kind in _POINTWISE_LIFT_OPS:
         pw = "add" if kind in ("elementwise", "pointwise", "c0_add", "residual_add", "bias_add") else ("copy" if kind == "zero_f32" else kind)
         r_pw, c_pw, fv = max(1, spec.batch * spec.m), max(1, spec.n), (spec.ir_node.f if spec.ir_node is not None else ())
         alpha = float(fv[0]) if len(fv) > 0 else float(ad.get("alpha", 1.0))
         return _apply_preserved_program_fields(lift_pointwise_to_tile_ir(max(1, spec.out_elems or (r_pw * c_pw)), pw, rows=r_pw, cols=c_pw, in_atom=ia, out_atom=oa, alpha=1.0 if (alpha == 0.0 and pw not in ("scale", "add_scale", "res_scale")) else alpha, beta=float(fv[1]) if len(fv) > 1 else float(ad.get("beta", 0.0)), epilogue_ops=tuple(EpilogueNode(f"ep_{i}", ("Z",), ek) for i, ek in enumerate(epilogue_ops)), name=spec.node_id), spec, in_state)
-    return _apply_preserved_program_fields(_build_vector_tile_program(spec.node_id, spec.batch, spec.m, spec.n, ia, oa, expr_kind=kind, extra_meta=(("op_family", "c0_index_map"), ("index_map_kind", kind)) if kind in _INDEX_MAP_OPS else ()), spec, in_state)
+    if kind in _INDEX_MAP_OPS:
+        return _apply_preserved_program_fields(_build_vector_tile_program(spec.node_id, spec.batch, spec.m, spec.n, ia, oa, expr_kind=kind, extra_meta=(("op_family", "c0_index_map"), ("index_map_kind", kind))), spec, in_state)
+    raise ValueError(f"Unsupported op_kind {kind!r} for node {spec.node_id!r} (refusing silent vector identity fallback)")
 
 
 # ---------------------------------------------------------------------------
@@ -1118,7 +1114,7 @@ def _seam_convert_isa(node: NodeArch) -> LoweringISA:
 
 def _evaluate_node_choice(
     spec: _NodeSpec, in_state: EdgeReprState, out_state: EdgeReprState, node: NodeArch,
-    plan_cache: dict[tuple[int, EdgeReprState, EdgeReprState, tuple[str, ...]], tuple[TileMonoidProgram, ParetoTilePlan]], *,
+    plan_cache: dict[tuple[Any, ...], tuple[TileMonoidProgram, ParetoTilePlan]], *,
     cluster: ClusterGraph | None = None, fabric: Any = None, dma_caps: DmaDriverCaps | None = None,
     transport_profile: TransportProfile | None = None, link_bw_hint_gbs: float | None = None,
 ) -> tuple[OpNodeLoweringChoice, float]:

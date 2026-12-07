@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from .codec_algebra import CodecExpr
-    from .tile_monoid_ir import ConcurrentTileTransferSchedule, FabricTileTransferSchedule, TileTransferGraph
+    from .tile_monoid_ir import TileTransferGraph
 
 _KEQV_SLOT_BYTES: dict[str, int] = {"keqv_had6_v1": 400, "keqv_bs46_v1": 304, "keqv_kalomaze_v1": 264}
 _SW_SLOT_BYTES: dict[str, int] = {"sw_had6_v1": 400, "sw_had4_v1": 272}
@@ -401,24 +401,6 @@ def extract_slab_lifetimes_from_transfer_graph(graph: TileTransferGraph, *, reti
         vc_ctr[lk] = vc + 1
         out.append(WaveSlabLifetime(e.edge_id, max(64, int(e.wire_bytes)), pw, max(pw + (max(lag, 2) if pm else lag), cons[e.edge_id]), vc, pm))
     return out
-
-
-def extract_slab_lifetimes_from_fabric_schedule(schedule: FabricTileTransferSchedule | ConcurrentTileTransferSchedule, *, retire_lag_waves: int = 2) -> list[WaveSlabLifetime]:
-    pubs = [op for op in schedule.ops if op.kind == "tile_publish"]
-    if not pubs:
-        return []
-    by_c: dict[str, list[int]] = {}
-    emap, tmap = {}, {}
-    for op in pubs:
-        by_c.setdefault(op.edge.edge_id, []).append(int(op.token.chunk_id))
-        emap[op.edge.edge_id], tmap[(op.edge.edge_id, int(op.token.chunk_id))] = op.edge, op.token
-    wave, cons = _topo_waves(
-        [(op.edge.edge_id, int(op.token.chunk_id)) for op in pubs],
-        lambda k: max(0, int(emap[k[0]].tier)) + k[1],
-        lambda k: [(d, dc) for d in emap[k[0]].depends_on for dc in by_c.get(d, ())] + [(sd, k[1] if (sd, k[1]) in tmap else by_c[sd][-1]) for sd in emap[k[0]].stream_depends_on if sd in by_c],
-    )
-    lag = max(0, int(retire_lag_waves))
-    return [WaveSlabLifetime(op.token.token_id, max(64, int(op.token.wire_bytes)), wave[(op.edge.edge_id, int(op.token.chunk_id))], max(wave[(op.edge.edge_id, int(op.token.chunk_id))] + (max(lag, 2) if _peer_mask(op.edge) else lag), cons[(op.edge.edge_id, int(op.token.chunk_id))]), int(op.token.vc.vc_id), _peer_mask(op.edge)) for op in pubs]
 
 
 def infer_op_scratch_specs(
@@ -1184,7 +1166,7 @@ __all__ = [
     "VRAMBreakdown", "VramCapacityEnvelope", "VramFootprintBreakdown", "WaveArenaPlan",
     "WaveSlabLifetime", "WaveSlabSlotAssignment", "WorkloadRegime",
     "check_vram_capacity_budget", "compute_coupled_vram_footprint", "compute_vram_breakdown",
-    "extract_slab_lifetimes_from_fabric_schedule", "extract_slab_lifetimes_from_transfer_graph",
+    "extract_slab_lifetimes_from_transfer_graph",
     "infer_op_scratch_specs", "kv_slot_bytes_per_head",
     "pack_cooperative_page_table", "pack_node_page_table", "pass_allocate_wave_arena_slots",
     "plan_aot_defrag_compactions", "plan_cross_step_page_windows", "scratch_specs_to_lifetimes", "solve_ring_pingpong_plan",

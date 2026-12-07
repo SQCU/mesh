@@ -25,15 +25,11 @@ from .contract_ir import (
 )
 from .fabric_flow_ir import (
     AliasSlice, AsyncOp, ClusterCollectiveSpec, CollectiveOp, CollectiveStageToken,
-    ConcurrentTileTransferSchedule, FabricTileTransferSchedule, InterconnectFabric,
-    InterconnectLink, LinearTypestateError, OrthoTransformKind, Placement, RowOpKind,
-    StratumPackKind, SyncDomain, TB5_MESH0_RDMA_LINK, TileOpExpr, TileStageToken,
+    InterconnectFabric, InterconnectLink, LinearTypestateError, OrthoTransformKind, Placement,
+    RowOpKind, StratumPackKind, SyncDomain, TB5_MESH0_RDMA_LINK, TileOpExpr, TileStageToken,
     TileTransferEdge, TileTransferGraph, TransferMechanism, WIRE_CODEC_BF16,
     WIRE_CODEC_HAD6_PK, WIRE_CODEC_HAD8, adjoint_tile_transfer_edge,
-    adjoint_tile_transfer_graph, decompose_row_pipeline, ir_ortho, ir_pack, ir_row_op,
-    ir_source, pass_decompose_hierarchical_collective,
-    pass_schedule_concurrent_tile_transfers, pass_schedule_fabric_tile_transfers,
-    pass_schedule_prefix_scan_c2, verify_concurrent_tile_transfers,
+    adjoint_tile_transfer_graph, ir_ortho, ir_pack, ir_row_op, ir_source,
     verify_disjoint_aliases, verify_linear_collective_tokens, verify_linear_tokens,
 )
 from .hardware_model import (
@@ -439,7 +435,7 @@ class TileMonoidProgram:
     sram_layouts: tuple[tuple[str, LayoutMorphism], ...] = ()
     pareto_frontier: tuple[ParetoTilePlan, ...] = (); selected_plan: ParetoTilePlan | None = None
     collective_spec: ClusterCollectiveSpec | None = None; collective_schedule: tuple[CollectiveOp, ...] = ()
-    fabric_schedule: FabricTileTransferSchedule | None = None; est_exposed_comm_us: float = 0.0
+    fabric_schedule: Any = None; est_exposed_comm_us: float = 0.0
     arch_name: str = ""; metadata: tuple[tuple[str, Any], ...] = ()
     indirect_domain: IndirectTileDomain | None = None; dual_view_kv: DualViewPayloadMorphism | None = None
     weight_codec: Any = None; kv_codec: Any = None
@@ -1295,11 +1291,6 @@ def resolve_canonical_epilogue(prog: TileMonoidProgram) -> CanonicalEpiloguePlan
     )
 
 
-def _program_epilogue_ops(prog: TileMonoidProgram) -> tuple[str, ...]:
-    """Collect all normalized epilogue op kinds via ``resolve_canonical_epilogue``."""
-    return resolve_canonical_epilogue(prog).op_kinds
-
-
 def _program_has_non_trivial_epilogue(
     prog: TileMonoidProgram,
     *,
@@ -1769,45 +1760,13 @@ def pass_select_pareto_tile_plans(prog: TileMonoidProgram, node: NodeArch, *, ma
 # ---------------------------------------------------------------------------
 
 
-def pass_schedule_async_collectives(prog: TileMonoidProgram, node: NodeArch, collective: ClusterCollectiveSpec | None = None, fabric: InterconnectFabric | None = None, participants: Sequence[Placement] | None = None) -> TileMonoidProgram:
-    spec = collective or prog.collective_spec
-    arch_name = prog.arch_name or node.sku_id
-    if spec is None or int(spec.world_size) <= 1:
-        return replace(prog, arch_name=arch_name, collective_spec=spec, collective_schedule=(), fabric_schedule=None, est_exposed_comm_us=0.0)
-    ac = int(spec.alg_op.alg_class)
-    if ac not in (ALG_C0_COMM, ALG_C1_LIFTED, ALG_C2_INTERVAL):
-        raise LinearTypestateError(f"Unsupported collective algebraic class: {ac}")
-    ws, mon, rows, cols, op_id = int(spec.world_size), prog.monoid, max(1, int(prog.batch * prog.m)), max(1, int(prog.n)), int(spec.alg_op.op)
-    if op_id == int(mon.alg_op.op):
-        mk, aux_b = mon.combine_kind, int(mon.aux_bytes_per_row)
-    else:
-        tbl = {RED_WELFORD_F32: ("welford", 12), RED_GUMBEL_MAX_F32: ("gumbel_max", 12), RED_ONLINE_LSE_F32: ("online_lse", 8), RED_ONLINE_SOFTMAX_F32: ("online_softmax", 8), RED_MATRIX_SCAN_F32: ("c2_matrix_scan", int(mon.aux_bytes_per_row) if mon.combine_kind == "matrix_scan" else cols * cols * 4), RED_AFFINE_SCAN_F32: ("affine_scan", 4 if mon.is_block_scalar_gain else cols * 4)}
-        mk, aux_b = tbl.get(op_id, ("online_softmax", 8) if ac == ALG_C1_LIFTED else (("affine_scan", 4 if mon.is_block_scalar_gain else cols * 4) if ac == ALG_C2_INTERVAL else ("add", 0)))
-    if fabric is None:
-        p2p = spec.transport == "pcie_p2p"
-        links = tuple(InterconnectLink(f"{spec.group_name}_{'g' if p2p else 'n'}{a}_{'g' if p2p else 'n'}{b}", spec.transport, float(spec.link_bw_gbs), float(spec.link_latency_us), 0 if p2p else a, 0 if p2p else b, a if p2p else 0, b if p2p else 0, float(spec.link_bw_gbs), float(spec.link_bw_gbs) * 0.4, TransferMechanism.POSTED_P2P_WRITE if p2p else TransferMechanism.TB5_MESH0_RDMA_WRITE, SyncDomain.SYS_RELEASE_ACQUIRE if p2p else SyncDomain.MTL_SHARED_EVENT) for a in range(ws) for b in range(ws) if a != b)
-        eff_parts, eff_fab = tuple(Placement(0 if p2p else r, r if p2p else 0, f"{'gpu' if p2p else 'node'}_{r}") for r in range(ws)), InterconnectFabric(f"{spec.group_name}_{spec.transport}", links)
-    else:
-        eff_fab = fabric
-        nodes = sorted({lk.src_node for lk in eff_fab.links} | {lk.dst_node for lk in eff_fab.links})
-        eff_parts = tuple(participants) if participants is not None else (tuple(Placement(n, 0, f"node_{n}") for n in nodes[:ws]) if len(nodes) >= ws else tuple(Placement(nodes[0] if nodes else 0, r, f"gpu_{r}") for r in range(ws)))
-    fallback_overlap = max(50.0, float(node.launch_alpha_us))
-    edges = pass_decompose_hierarchical_collective(spec.group_name, eff_parts, num_rows=rows, row_elems=cols, monoid_kind=mk, alg_class=ac, fabric=eff_fab, aux_bytes_per_row=aux_b, compute_overlap_us=(prog.selected_plan.est_us if prog.selected_plan else fallback_overlap), broadcast_result=True)
-    if spec.pipeline_tiles > 0:
-        edges = tuple(replace(e, preferred_chunks=int(spec.pipeline_tiles)) for e in edges)
-    fs = pass_schedule_fabric_tile_transfers(edges, eff_fab)
-    ops = [CollectiveOp("publish_tile" if o.kind == "tile_publish" else "await_collective", CollectiveStageToken(o.token.token_id, spec.group_name, o.token.chunk_id, o.token.slot_id, o.edge.wire_codec, o.token.alg_class, op_id, o.token.wire_bytes, o.token.row_lo, o.token.row_hi), overlapped_with_compute=(len(fs.ops) > 2)) for o in fs.ops]
-    verify_linear_collective_tokens(ops)
-    return replace(prog, arch_name=arch_name, collective_spec=replace(spec, pipeline_tiles=max((nc for _, nc in fs.chunk_counts), default=1)), collective_schedule=tuple(ops), fabric_schedule=fs, est_exposed_comm_us=fs.est_exposed_comm_us)
-
-
 def compile_tile_monoid_program(prog: TileMonoidProgram, node: NodeArch, *, measure_fn: Callable[[ParetoTilePlan], float] | None = None, collective: ClusterCollectiveSpec | None = None, fabric: InterconnectFabric | None = None, participants: Sequence[Placement] | None = None, engine_id: str | None = None) -> TileMonoidProgram:
     p = pass_elaborate_multi_stratum_domains(prog, node)
     p = pass_select_pareto_tile_plans(p, node, measure_fn=measure_fn, engine_id=engine_id)
     p = pass_split_affine_domains(p, node)
     p = pass_solve_sram_swizzle(p, node)
     p = pass_elaborate_uniformity_and_lifetimes(p, node)
-    return pass_schedule_async_collectives(p, node, collective=collective, fabric=fabric, participants=participants)
+    return replace(p, arch_name=p.arch_name or node.sku_id, collective_spec=collective or p.collective_spec)
 
 
 def _flip_params(params: tuple[tuple[str, Any], ...], flips: dict[str, dict[Any, Any]]) -> tuple[tuple[str, Any], ...]:
@@ -1942,9 +1901,9 @@ class AppleAirTileBackend:
 __all__ = [
     "AS5_METAL4_TILE_ALGEBRA", "AffineGuard", "AliasSlice", "AppleAirTileBackend",
     "AsyncOp", "CanonicalEpiloguePlan", "ClusterCollectiveSpec", "CollectiveOp",
-    "CollectiveStageToken", "ConcurrentTileTransferSchedule", "ContractNode",
+    "CollectiveStageToken", "ContractNode",
     "DomainPartition", "DualViewPayloadMorphism", "EpilogueNode",
-    "FabricTileTransferSchedule", "FpContract", "HardwareTileAlgebra",
+    "FpContract", "HardwareTileAlgebra",
     "IndirectTileDomain", "InterconnectFabric", "InterconnectLink", "LayoutMorphism",
     "LinearTypestateError", "LoweringISA", "MapCoordNode", "MonoidFoldNode",
     "MonoidSpec", "OrthoTransformKind", "ParetoTilePlan", "Placement",
@@ -1957,7 +1916,7 @@ __all__ = [
     "_is_apple_gpu_node",
     "adjoint_tile_monoid_program", "adjoint_tile_transfer_edge",
     "adjoint_tile_transfer_graph", "affine_scan_monoid",
-    "compile_tile_monoid_program", "decompose_row_pipeline",
+    "compile_tile_monoid_program",
     "derive_row_reduce_xor_masks_from_morphism", "factorize_matmul_dims",
     "gumbel_max_monoid", "ir_ortho", "ir_pack", "ir_row_op", "ir_source",
     "is_apple_gpu_node", "lift_affine_scan_to_tile_ir", "lift_contract_to_tile_ir",
@@ -1966,15 +1925,14 @@ __all__ = [
     "lift_repr_convert_to_tile_ir", "lift_rms_norm_to_tile_ir",
     "lift_rope_to_tile_ir", "lift_streaming_softmax_to_tile_ir",
     "lift_welford_to_tile_ir", "matrix_scan_monoid", "online_lse_monoid",
-    "online_softmax_monoid", "pass_decompose_hierarchical_collective",
+    "online_softmax_monoid",
     "pass_elaborate_multi_stratum_domains", "pass_elaborate_uniformity_and_lifetimes",
-    "pass_factor_monoid_fold", "pass_schedule_async_collectives",
-    "pass_schedule_concurrent_tile_transfers", "pass_schedule_fabric_tile_transfers",
-    "pass_schedule_prefix_scan_c2", "pass_select_pareto_tile_plans",
+    "pass_factor_monoid_fold",
+    "pass_select_pareto_tile_plans",
     "pass_solve_sram_swizzle", "pass_split_affine_domains",
     "pass_split_reduction_axis", "resolve_canonical_epilogue",
     "solve_zero_conflict_swizzle", "sum_monoid", "tile_algebra_for_target",
-    "tile_quantum_for_op", "verify_concurrent_tile_transfers",
+    "tile_quantum_for_op",
     "verify_disjoint_aliases", "verify_linear_collective_tokens",
     "verify_linear_tokens", "welford_monoid",
 ]
