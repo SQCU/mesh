@@ -52,6 +52,41 @@ def _effective_rad_walsh_mask(walsh_row: int) -> int:
     return mask
 
 
+_TY_META: Dict[str, Tuple[int, str]] = {
+    "bfloat": (2, "bfloat"), "half": (2, "half"), "float": (4, "float"),
+    "i32": (4, "int"), "i64": (8, "ulong"), "i8": (1, "char"), "u8": (1, "uchar"), "i16": (2, "short"),
+}
+_SYS_META: Dict[str, Tuple[str, str, str]] = {
+    "lane": ("i32", "air.thread_index_in_simdgroup", "uint"),
+    "sg": ("i32", "air.simdgroup_index_in_threadgroup", "uint"),
+    "tid": ("i32", "air.thread_index_in_threadgroup", "uint"),
+    "group_u1": ("i32", "air.threadgroup_position_in_grid", "uint"),
+    "group_u2": ("<2 x i32>", "air.threadgroup_position_in_grid", "uint2"),
+    "group_u3": ("<3 x i32>", "air.threadgroup_position_in_grid", "uint3"),
+    "gid_u1": ("i32", "air.thread_position_in_grid", "uint"),
+    "gid_u2": ("<2 x i32>", "air.thread_position_in_grid", "uint2"),
+}
+
+
+def _format_air_sig(args_schema: Sequence[Tuple[str, str, str]]) -> str:
+    """Format an LLVM/AIR64 function parameter list directly from a canonical ``dyn_args`` schema."""
+    parts: List[str] = []
+    for ak, aty, anm in args_schema:
+        if ak in ("buf_r", "buf_w", "buf_rw"):
+            ir_ty = "i8" if aty == "u8" else aty
+            if anm in ("pub_ring", "pub_done", "pub_cfg"):
+                q = "noundef readonly" if ak == "buf_r" else "noundef"
+            else:
+                acc = " readonly" if ak == "buf_r" else (" writeonly" if ak == "buf_w" else "")
+                q = f'nocapture noundef{acc} "air-buffer-no-alias"'
+            parts.append(f"{ir_ty} addrspace(1)* {q} %{anm}")
+        elif ak == "const_f32":
+            parts.append(f'float addrspace(2)* nocapture noundef readonly align 4 dereferenceable(4) "air-buffer-no-alias" %{anm}')
+        else:
+            parts.append(f"{_SYS_META[ak][0]} noundef %{anm}")
+    return ", ".join(parts)
+
+
 @dataclass(frozen=True)
 class AirKernelSpec:
     name: str
@@ -685,16 +720,6 @@ def _emit_i8_dbuf_kloop(
     )
 
 
-def _pub_gemm_dyn_args(is_bf16: bool, has_softcap: bool) -> Tuple[Tuple[str, str, str], ...]:
-    base: Tuple[Tuple[str, str, str], ...] = (
-        (("buf_r", "bfloat", "X"), ("buf_r", "bfloat", "W"), ("buf_rw", "bfloat", "Y"))
-        if is_bf16
-        else (("buf_r", "i8", "X"), ("buf_r", "u8", "W"), ("buf_r", "float", "SX"), ("buf_r", "float", "SW"), ("buf_rw", "bfloat", "Y"))
-    )
-    sc = (("const_f32", "float", "SC"),) if has_softcap else ()
-    return base + sc + (("buf_rw", "i64", "pub_ring"), ("buf_rw", "i32", "pub_done"), ("buf_r", "i32", "pub_cfg"), ("tid", "", "tid"), ("group_u2", "", "group"))
-
-
 def _emit_k_split4_ir(k_dim: int) -> Tuple[str, str]:
     n64 = k_dim // 64
     base_q, rem_q = (n64 // 4) * 64, n64 % 4
@@ -895,19 +920,11 @@ def _emit_radix_extract_ir(ci_var: str, pack_mode: str, base_a: int, base_w: int
             f"  %{tag}_s = mul nsw i32 {q_var}, {int(base)}\n"
             f"  {r_var} = sub nsw i32 {src}, %{tag}_s\n"
         )
-    if pack_mode == "1x2":
-        return _rdiv_rem(ci_var, int(base_w), f"%{pfx}s1", f"%{pfx}s0", f"{pfx}w")
-    if pack_mode == "2x2":
-        return (
-            _rdiv_rem(ci_var, int(base_w), f"%{pfx}hi_w", f"%{pfx}lo_w", f"{pfx}w")
-            + _rdiv_rem(f"%{pfx}lo_w", int(base_a), f"%{pfx}s10", f"%{pfx}s00", f"{pfx}a0")
-            + _rdiv_rem(f"%{pfx}hi_w", int(base_a), f"%{pfx}s11", f"%{pfx}s01", f"{pfx}a1")
-        )
     parts = pack_mode.split("x")
     ra, rw = (int(parts[0]), int(parts[1])) if len(parts) == 2 else (1, 2)
-    lines: list[str] = []
+    lines: List[str] = []
     cur = ci_var
-    w_slices: list[str] = []
+    w_slices: List[str] = []
     for v in range(rw - 1):
         nxt_q, rem_v = f"%{pfx}wq{v}", f"%{pfx}wr{v}"
         lines.append(_rdiv_rem(cur, int(base_w), nxt_q, rem_v, f"{pfx}w{v}"))
@@ -1132,7 +1149,15 @@ class AirModuleBuilder:
         eff_ahi_s = int(K) if a_hi_stride is None else int(a_hi_stride)
         eff_alo_s = int(K) if a_lo_stride is None else int(a_lo_stride)
         eff_alo_off = k_hi_i if a_lo_k_offset is None else int(a_lo_k_offset)
-        eff_bk = int(bk_step) if bk_step is not None else (int(plan.bk) if plan is not None else 64)
+        if weight_mode != "direct":
+            if bk_step is not None:
+                eff_bk = int(bk_step)
+            elif plan is not None and int(getattr(plan, "bk", 0)) > 0:
+                eff_bk = int(plan.bk)
+            else:
+                raise ValueError(f"emit_nax_composed_gemm({name!r}) weight_mode={weight_mode!r} requires explicit bk_step or plan.bk; refusing magic default")
+        else:
+            eff_bk = 0
         eff_strata: Tuple[Tuple[int, int, Any, str], ...] = ()
         if weight_mode in ("micro_tg_i8", "micro_tg_bf16"):
             eff_strata = tuple(strata) if strata is not None else ((eff_alo_off, k_lo, weight_micro, "w_"),)
@@ -1165,63 +1190,55 @@ class AirModuleBuilder:
         scales_in_tg = is_i8 and need_tid and not (spec_kind == "air_7b_mixed_tid_u3" and eff_alias) and not (k_hi_i > 0 and (LM * LN * 4) >= 16384)
         aux_sram = ((LM + LN) * 4 if scales_in_tg else 0) + (BN * 4 + 64 if bulk_kind == "nvfp4" else (16 if bulk_kind == "lut4_i8" else (4 if bulk_kind == "lut2_i8" else 0)))
         work_sram = (LM * LN * 4 if k_hi_i > 0 else 0) + (0 if eff_alias else sb_bytes)
-        sram_cap = int(sram_budget_bytes) if sram_budget_bytes is not None else int(getattr(self.cap, "max_threadgroup_memory_bytes", 32768) or 32768)
         vec_pub = pub_mode and (not accum_out) and ((N % 4) == 0) and ((LN % 4) == 0) and ((n_col_offset % 4) == 0)
         if pwc == "bf16" and plan is not None and hasattr(plan, "vec_pub") and not bool(plan.vec_pub) and k_hi_i == 0 and sb_bytes == 0:
             vec_pub = False
         if _is_compressed_wire_codec(pwc) and pub_mode and (not vec_pub or (LN % 64) != 0 or (N % 64) != 0):
             raise ValueError(f"publish_wire_codec={pwc!r} requires pub_mode with 64-aligned LN={LN} and N={N}")
+        if sram_budget_bytes is None and (vec_pub or weight_mode in ("micro_tg_i8", "micro_tg_bf16")):
+            raise ValueError(f"emit_nax_composed_gemm({name!r}) requires explicit sram_budget_bytes operand for TG-SRAM budgeting; refusing magic default")
         if vec_pub:
+            assert sram_budget_bytes is not None
             extra_pub_sram = 0 if (k_hi_i > 0 or (sb_bytes >= LM * LN * 2)) else (LM * LN * 2 - sb_bytes)
-            if (aux_sram + work_sram + extra_pub_sram) > sram_cap:
+            if (aux_sram + work_sram + extra_pub_sram) > int(sram_budget_bytes):
                 if pwc != "bf16":
-                    raise ValueError(f"publish_wire_codec={pwc!r} exceeds SRAM budget {sram_cap} B")
+                    raise ValueError(f"publish_wire_codec={pwc!r} exceeds SRAM budget {sram_budget_bytes} B")
                 vec_pub = False
         if sram_budget_bytes is not None and (aux_sram + work_sram) > int(sram_budget_bytes):
             raise ValueError(f"emit_nax_composed_gemm required TG SRAM ({aux_sram + work_sram} B) exceeds sram_budget_bytes={sram_budget_bytes}")
 
-        # Build exact argument schema & LLVM signature
+        # Build exact argument schema & LLVM signature from one source of truth
         dyn_args_list: List[Tuple[str, str, str]] = []
-        sig_parts: List[str] = []
-        def _add_buf(ak: str, mty: str, ir_ty: str, anm: str, ro: bool = True) -> None:
-            dyn_args_list.append((ak, mty, anm))
-            qual = 'nocapture noundef readonly "air-buffer-no-alias"' if ro else 'nocapture noundef "air-buffer-no-alias"'
-            sig_parts.append(f"{ir_ty} addrspace(1)* {qual} %{anm}")
         if k_hi_i > 0:
-            _add_buf("buf_r", "bfloat", "bfloat", bnm["A_hi"])
-            _add_buf("buf_r", "bfloat", "bfloat", bnm["W_hi"])
-        _add_buf("buf_r", "bfloat" if is_bf16 else "i8", "bfloat" if is_bf16 else "i8", bnm["A_lo"])
+            dyn_args_list += [("buf_r", "bfloat", bnm["A_hi"]), ("buf_r", "bfloat", bnm["W_hi"])]
+        dyn_args_list.append(("buf_r", "bfloat" if is_bf16 else "i8", bnm["A_lo"]))
         if weight_mode == "direct":
             w_mty = "bfloat" if is_bf16 else ("i8" if bnm["W_data"] == "W_pk" else "u8")
-            _add_buf("buf_r", w_mty, "bfloat" if is_bf16 else "i8", bnm["W_data"])
+            dyn_args_list.append(("buf_r", w_mty, bnm["W_data"]))
         elif weight_mode == "fast_i8_tg":
-            _add_buf("buf_r", "u8", "i8", bnm["W_data"])
+            dyn_args_list.append(("buf_r", "u8", bnm["W_data"]))
             if bulk_kind == "nvfp4":
-                _add_buf("buf_r", "u8", "i8", "W_scale"); _add_buf("buf_r", "float", "float", "W_gscale")
+                dyn_args_list += [("buf_r", "u8", "W_scale"), ("buf_r", "float", "W_gscale")]
             elif bulk_kind in ("lut4_i8", "lut2_i8"):
-                _add_buf("buf_r", "i8", "i8", "W_lut")
+                dyn_args_list.append(("buf_r", "i8", "W_lut"))
         else:
             for _ks, _kl, micro, wpfx in eff_strata:
                 for sp in micro.inputs:
                     if not sp.is_scalar and not (weight_mode == "micro_tg_i8" and sp.role in ("row_scale", "scale")):
-                        mty, ir_ty, _eb = _AIR_DT_MAP.get(sp.dtype, ("u8", "i8", 1))
-                        _add_buf("buf_r", mty, ir_ty, f"{wpfx}{sp.name}")
+                        dyn_args_list.append(("buf_r", _AIR_DT_MAP.get(sp.dtype, ("u8", "i8", 1))[0], f"{wpfx}{sp.name}"))
         if is_i8:
-            _add_buf("buf_r", "float", "float", bnm["sA"])
-            _add_buf("buf_r", "float", "float", bnm["sW"])
-        _add_buf("buf_rw", "bfloat", "bfloat", bnm["O"], ro=False)
+            dyn_args_list += [("buf_r", "float", bnm["sA"]), ("buf_r", "float", bnm["sW"])]
+        dyn_args_list.append(("buf_rw", "bfloat", bnm["O"]))
         if has_softcap:
             dyn_args_list.append(("const_f32", "float", "SC"))
-            sig_parts.append('float addrspace(2)* nocapture noundef readonly align 4 dereferenceable(4) "air-buffer-no-alias" %SC')
         if pub_mode:
             dyn_args_list += [("buf_rw", "i64", "pub_ring"), ("buf_rw", "i32", "pub_done"), ("buf_r", "i32", "pub_cfg")]
-            sig_parts += ["i64 addrspace(1)* noundef %pub_ring", "i32 addrspace(1)* noundef %pub_done", "i32 addrspace(1)* noundef readonly %pub_cfg"]
         if need_tid:
-            dyn_args_list.append(("tid", "", "tid")); sig_parts.append("i32 noundef %tid")
+            dyn_args_list.append(("tid", "", "tid"))
         grp_k, grp_ty = ("group_u3", "<3 x i32>") if group_dim == 3 else ("group_u2", "<2 x i32>")
-        dyn_args_list.append((grp_k, "", "group")); sig_parts.append(f"{grp_ty} noundef %group")
+        dyn_args_list.append((grp_k, "", "group"))
         eff_kind = spec_kind if spec_kind is not None else "air_dyn"
-        dyn_args = tuple(dyn_args_list) if eff_kind == "air_dyn" else ()
+        dyn_args = tuple(dyn_args_list)
         if name in self._seen:
             return AirKernelSpec(name, eff_kind, max_wg, dyn_args=dyn_args)
 
@@ -1287,11 +1304,12 @@ class AirModuleBuilder:
         if weight_mode == "fast_i8_tg" and bulk_kind == "nvfp4":
             sm_decls += [f"{sm_invsw} = internal addrspace(3) global [{BN} x float] undef, align 16", f"{sm_lut} = internal addrspace(3) global [16 x i32] undef, align 16"]
             lut_st = "\n".join(f"  %e2p_{i} = getelementptr inbounds [16 x i32], [16 x i32] addrspace(3)* {sm_lut}, i64 0, i64 {i}\n  store i32 {v}, i32 addrspace(3)* %e2p_{i}, align 4" for i, v in enumerate((0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12)))
+            inv_sw_ld = _emit_scale_ld(scales_in_tg, sm_sw, LN, f"%{bnm['sW']}", "%col0_64", "%inv_tz", "%inv_swv", "invsw")
             extra_init_ir = (
                 f"  %gs_v = load float, float addrspace(1)* %W_gscale, align 4\n  %gs_128 = fmul fast float %gs_v, {_f32_llvm_hex(128.0)}\n"
                 f"  %inv_ok = icmp ult i32 %tid, {ext_n_lo}\n  br i1 %inv_ok, label %ld_inv, label %ld_inv_dn\nld_inv:\n"
-                f"  %inv_tz = zext i32 %tid to i64\n  %inv_swp = getelementptr inbounds [{LN} x float], [{LN} x float] addrspace(3)* {sm_sw}, i64 0, i64 %inv_tz\n"
-                f"  %inv_swv = load float, float addrspace(3)* %inv_swp, align 4\n  %inv_rat = fdiv fast float %gs_128, %inv_swv\n"
+                f"  %inv_tz = zext i32 %tid to i64\n{inv_sw_ld}"
+                f"  %inv_rat = fdiv fast float %gs_128, %inv_swv\n"
                 f"  %inv_dp = getelementptr inbounds [{BN} x float], [{BN} x float] addrspace(3)* {sm_invsw}, i64 0, i64 %inv_tz\n  store float %inv_rat, float addrspace(3)* %inv_dp, align 4\n  br label %ld_inv_dn\n"
                 f"ld_inv_dn:\n  %is_t0_lut = icmp eq i32 %tid, 0\n  br i1 %is_t0_lut, label %st_e2m1, label %st_e2m1_dn\nst_e2m1:\n{lut_st}\n  br label %st_e2m1_dn\nst_e2m1_dn:\n  call void @air.wg.barrier(i32 2, i32 1) #15\n"
             )
@@ -1371,7 +1389,8 @@ class AirModuleBuilder:
             )
         else:
             is_tg_i8 = weight_mode == "micro_tg_i8"
-            lut_budget = max(0, int(lut_budget_bytes)) if lut_budget_bytes is not None else (int(plan.lut_sram_bytes) if (plan is not None and int(getattr(plan, "lut_sram_bytes", 0)) > 0) else (max(0, int(sram_budget_bytes) - aux_sram - work_sram) if sram_budget_bytes is not None else 4096))
+            assert sram_budget_bytes is not None
+            lut_budget = max(0, int(lut_budget_bytes)) if lut_budget_bytes is not None else (int(plan.lut_sram_bytes) if (plan is not None and int(getattr(plan, "lut_sram_bytes", 0)) > 0) else max(0, int(sram_budget_bytes) - aux_sram - work_sram))
             sb_base_init = (
                 f"  %smc_alias_sb = getelementptr inbounds [{LM * LN} x float], [{LM * LN} x float] addrspace(3)* {sm_c}, i64 0, i64 0\n  %sb_base = bitcast float addrspace(3)* %smc_alias_sb to i8 addrspace(3)*\n"
                 if eff_alias else
@@ -1550,7 +1569,7 @@ class AirModuleBuilder:
         ir = (
             f"\n{hi_decls}{ct_lo.desc_const(desc_lo)}\n" + ("\n".join(sm_decls) + "\n" if sm_decls else "")
             + f"{lut_glob_ir}{ct_lo.sz_fn(sz_lo, sg_sh)}\n{d_sz_def}"
-            f"define void @{name}({', '.join(sig_parts)}) local_unnamed_addr #0 {{\nentry:\n{coord_al}{_emit_strided_allocas('A', 'B')}\n{tY_ext_al}"
+            f"define void @{name}({_format_air_sig(dyn_args)}) local_unnamed_addr #0 {{\nentry:\n{coord_al}{_emit_strided_allocas('A', 'B')}\n{tY_ext_al}"
             f"  %desc = alloca {_DESC_TY}, align 4\n  %tsz = tail call i64 @mesh_tensor_size() #9\n"
             f"  %tA_raw = alloca i8, i64 %tsz, align 8\n  %tB_raw = alloca i8, i64 %tsz, align 8\n{tb1_al}{tY_raw_al}"
             f"  %lsz = tail call i64 {sz_lo}() #9\n  %c_raw = alloca i8, i64 %lsz, align 4\n{d_al}{hi_allocas}{acc_allocas}"
@@ -1562,65 +1581,7 @@ class AirModuleBuilder:
         )
         return self._register(AirKernelSpec(name, eff_kind, max_wg, dyn_args=dyn_args), ir)
 
-    def emit_nax_fullk_gemm(
-        self, name: str, K: int, N: int, BM: int, BN: int, atom_a: str, atom_b: str,
-        nsg: int = 4, *, accum_out: bool = False, M_exact: Optional[int] = None,
-        has_softcap: bool = False, n_col_offset: int = 0, pub_mode: bool = False,
-        publish_wire_codec: str = "bf16", epilogue_spec: Any = None, plan: Any = None,
-        sync_contract: Any = None, trans_a: bool = False, trans_b: bool = True,
-    ) -> AirKernelSpec:
-        is_bf16 = atom_a == "bf16" and atom_b == "bf16"
-        if (atom_a, atom_b) not in _NAX_OP_RUN:
-            raise ValueError(f"Unsupported NAX Full-K atom pair: ({atom_a!r}, {atom_b!r})")
-        kind = "air_dyn" if pub_mode else (("gemm_bf16_sc" if has_softcap else "gemm_bf16") if is_bf16 else ("gemm_i8_sc" if has_softcap else "gemm_i8"))
-        return self.emit_nax_composed_gemm(
-            name, K=K, N=N, BM=BM, BN=BN, atom_a=atom_a, atom_b=atom_b, weight_mode="direct",
-            nsg=nsg, accum_out=accum_out, M_exact=M_exact, has_softcap=has_softcap,
-            n_col_offset=n_col_offset, pub_mode=pub_mode, publish_wire_codec=publish_wire_codec,
-            epilogue_spec=epilogue_spec, plan=plan, sync_contract=sync_contract,
-            trans_a=trans_a, trans_b=trans_b, spec_kind=kind,
-            buf_names={"A_lo": "X", "W_data": "W", "sA": "SX", "sW": "SW", "O": "Y"},
-        )
-
-    def emit_nax_mixed_radix_gemm(
-        self, name: str, K: int, N_logical: int, BM: int, BN: int, *,
-        pack_mode: str = "1x2", base_a: int = 1, base_w: int = 64, K_win: Optional[int] = None,
-        k_hi: int = 0, nsg: int = 4, M_exact: Optional[int] = None, epilogue_spec: Any = None,
-        has_softcap: bool = False, pub_mode: bool = False, publish_wire_codec: str = "bf16",
-        sync_contract: Any = None, plan: Any = None, sram_budget_bytes: Optional[int] = None,
-        a_hi_stride: Optional[int] = None, a_lo_stride: Optional[int] = None, a_lo_k_offset: Optional[int] = None,
-    ) -> AirKernelSpec:
-        """Carry-free homomorphic mixed-radix packed NAX ``i8 x i8 -> i32`` GEMM (composes with ``k_hi``, epilogue, ``pub_mode``)."""
-        pm_p = str(pack_mode).strip().lower().split("x")
-        if len(pm_p) != 2 or not (pm_p[0].isdigit() and pm_p[1].isdigit()) or int(pm_p[0]) not in (1, 2, 3) or int(pm_p[1]) not in (1, 2, 3) or pack_mode == "1x1":
-            raise ValueError(f"Unsupported mixed-radix pack_mode={pack_mode!r}; expected '<ra>x<rw>' with ra,rw in (1,2,3)")
-        eff_ba = 8 if (int(pm_p[0]) > 1 and base_a == 1) else int(base_a)
-        return self.emit_nax_composed_gemm(
-            name, K=K, N=N_logical, BM=BM, BN=BN, atom_a="i8", atom_b="i8", weight_mode="direct",
-            k_hi=k_hi, nsg=nsg, pack_mode=pack_mode, base_a=eff_ba, base_w=int(base_w), K_win=K_win,
-            M_exact=M_exact, has_softcap=has_softcap, epilogue_spec=epilogue_spec,
-            pub_mode=pub_mode, publish_wire_codec=publish_wire_codec, sync_contract=sync_contract,
-            plan=plan, sram_budget_bytes=sram_budget_bytes, a_hi_stride=a_hi_stride,
-            a_lo_stride=a_lo_stride, a_lo_k_offset=a_lo_k_offset, spec_kind="air_dyn",
-            buf_names={"A_hi": "A_hi", "W_hi": "W_hi", "A_lo": "X", "W_data": "W_pk", "sA": "SX", "sW": "SW", "O": "Y"},
-            use_coop_store=False,
-        )
-
     def emit_nax_ks4_32x32_gemm(
-        self, name: str, K: int, N: int, atom_a: str, atom_b: str, *,
-        accum_out: bool = False, M_exact: Optional[int] = None,
-        has_softcap: bool = False, pub_mode: bool = False, publish_wire_codec: str = "bf16",
-        epilogue_spec: Any = None, plan: Any = None, sram_budget_bytes: Optional[int] = None,
-        trans_a: bool = False, trans_b: bool = True,
-    ) -> AirKernelSpec:
-        return self._emit_nax_ks4_core(
-            name, K=K, N=N, atom_a=atom_a, atom_b=atom_b, accum_out=accum_out, M_exact=M_exact,
-            has_softcap=has_softcap, pub_mode=pub_mode, publish_wire_codec=publish_wire_codec,
-            epilogue_spec=epilogue_spec, plan=plan, sram_budget_bytes=sram_budget_bytes,
-            trans_a=trans_a, trans_b=trans_b,
-        )
-
-    def _emit_nax_ks4_core(
         self, name: str, K: int, N: int, atom_a: str, atom_b: str, *,
         k_hi: int = 0, scale_const: Optional[float] = None,
         accum_out: bool = False, M_exact: Optional[int] = None,
@@ -1645,10 +1606,21 @@ class AirModuleBuilder:
             if req_sram > int(sram_budget_bytes):
                 raise ValueError(f"emit_nax_ks4_32x32_gemm required TG SRAM ({req_sram} B) exceeds sram_budget_bytes={sram_budget_bytes}")
 
-        pub_dyn_args = _pub_gemm_dyn_args(is_bf16, has_softcap) if pub_mode else ()
+        if mixed_abi:
+            ks4_args_l: List[Tuple[str, str, str]] = [("buf_r", "bfloat", "A_hi"), ("buf_r", "bfloat", "B_hi"), ("buf_r", "i8", "A_lo"), ("buf_r", "i8", "B_lo"), ("buf_r", "float", "sA"), ("buf_r", "float", "sB"), ("buf_w", "bfloat", "O")]
+        elif is_bf16:
+            ks4_args_l = [("buf_r", "bfloat", "X"), ("buf_r", "bfloat", "W"), ("buf_rw", "bfloat", "Y")]
+        else:
+            ks4_args_l = [("buf_r", "i8", "X"), ("buf_r", "u8", "W"), ("buf_r", "float", "SX"), ("buf_r", "float", "SW"), ("buf_rw", "bfloat", "Y")]
+        if has_softcap:
+            ks4_args_l.append(("const_f32", "float", "SC"))
+        if pub_mode:
+            ks4_args_l += [("buf_rw", "i64", "pub_ring"), ("buf_rw", "i32", "pub_done"), ("buf_r", "i32", "pub_cfg")]
+        ks4_args_l += [("tid", "", "tid"), ("group_u3" if mixed_abi else "group_u2", "", "group")]
+        ks4_args = tuple(ks4_args_l)
         kind = "air_7b_mixed_tid_u3" if mixed_abi else ("air_dyn" if pub_mode else (("gemm_bf16_ks4_sc" if has_softcap else "gemm_bf16_ks4") if is_bf16 else ("gemm_i8_sc" if has_softcap else "gemm_i8")))
         if name in self._seen:
-            return AirKernelSpec(name, kind, 128, dyn_args=pub_dyn_args)
+            return AirKernelSpec(name, kind, 128, dyn_args=ks4_args)
         pred = mixed_abi or (M_exact is not None and ((M_exact % 32) != 0 or (N % 32) != 0))
         if (not is_bf16) and (K < 256 or K % 64 != 0 or (not pred and N % 32 != 0)):
             raise ValueError(f"i8_ks4_32x32 requires K>=256, K%64==0, N%32==0 (unless pred), got K={K}, N={N}")
@@ -1659,7 +1631,6 @@ class AirModuleBuilder:
         acc_ty, tc_a, tc_b, tc_bf16, op_run = ("float" if is_bf16 else "i32"), tdc[atom_a], tdc[atom_b], tdc["bf16"], _NAX_OP_RUN[(atom_a, atom_b)]
         ct_c = _CtCfg(32, 32, _BK_FULL, dt_a, dt_b, dt_acc, ta=(1 if trans_a else 0), tb=(1 if trans_b else 0))
         desc_g, sz_c, sz_hi, sm_red, sm_hi, sm_sx, sm_sw = (f"@{name}_{x}" for x in ("desc", "szc", "szh", "red", "hi", "sx", "sw"))
-        sc_arg = ', float addrspace(2)* nocapture noundef readonly align 4 dereferenceable(4) "air-buffer-no-alias" %SC' if has_softcap else ""
         sc_load = "  %sc_val = load float, float addrspace(2)* %SC, align 4\n" if has_softcap else ""
         ext_m, ext_n = ("%s_rows", "%s_cols") if pred else ("32", "32")
         clamp_ext = _emit_clamp_ext(int(M_exact), N, 32, 32) if (pred and M_exact is not None) else ""
@@ -1718,13 +1689,6 @@ class AirModuleBuilder:
                 chunks.append("\n".join(ls))
             epi_ir = "\n".join(chunks)
 
-        pub_sig = ", i64 addrspace(1)* noundef %pub_ring, i32 addrspace(1)* noundef %pub_done, i32 addrspace(1)* noundef readonly %pub_cfg" if pub_mode else ""
-        if mixed_abi:
-            sig = f'bfloat addrspace(1)* nocapture noundef readonly "air-buffer-no-alias" %A_hi, bfloat addrspace(1)* nocapture noundef readonly "air-buffer-no-alias" %B_hi, i8 addrspace(1)* nocapture noundef readonly "air-buffer-no-alias" %A_lo, i8 addrspace(1)* nocapture noundef readonly "air-buffer-no-alias" %B_lo, float addrspace(1)* nocapture noundef readonly "air-buffer-no-alias" %sA, float addrspace(1)* nocapture noundef readonly "air-buffer-no-alias" %sB, bfloat addrspace(1)* nocapture noundef writeonly "air-buffer-no-alias" %O, i32 noundef %tid, {grp_ty} noundef %group'
-        elif is_bf16:
-            sig = f'bfloat addrspace(1)* noundef "air-buffer-no-alias" %X, bfloat addrspace(1)* noundef "air-buffer-no-alias" %W, bfloat addrspace(1)* noundef "air-buffer-no-alias" %Y{sc_arg}{pub_sig}, i32 noundef %tid, {grp_ty} noundef %group'
-        else:
-            sig = f'i8 addrspace(1)* noundef "air-buffer-no-alias" %X, i8 addrspace(1)* noundef "air-buffer-no-alias" %W, float addrspace(1)* nocapture noundef readonly "air-buffer-no-alias" %SX, float addrspace(1)* nocapture noundef readonly "air-buffer-no-alias" %SW, bfloat addrspace(1)* noundef "air-buffer-no-alias" %Y{sc_arg}{pub_sig}, i32 noundef %tid, {grp_ty} noundef %group'
         if is_bf16:
             sm_sc, ld_sc, mm_lbl, red_sx = "", "", "%entry", ""
         else:
@@ -1735,11 +1699,10 @@ class AirModuleBuilder:
             red_sx = f"  %r_loc64 = zext i32 %r_loc to i64\n  %sxp_r = getelementptr inbounds [32 x float], [32 x float] addrspace(3)* {sm_sx}, i64 0, i64 %r_loc64\n  %sx_s = load float, float addrspace(3)* %sxp_r, align 4\n{sx_vec_ir}"
 
         ab_ir = _emit_nax_ab_tensors(K=K, N=N, k_len=k_len_val, ext_m=ext_m, ext_n=ext_n, is_bf16=is_bf16, b_is_i4=b_is_i4, tc_a=tc_a, tc_b=tc_b, trans_a=trans_a, trans_b=trans_b, m_stride=M_exact, k_off="%k_off", buf_a=buf_a, buf_b=buf_b)
-        sc_done = "after_lo" if mixed_abi else "reduce"
-        after_lo = f"after_lo:\n{hi_run_ir}" if mixed_abi else ""
+        sc_done, after_lo = ("after_lo", f"after_lo:\n{hi_run_ir}") if mixed_abi else ("reduce", "")
         ir = (
             f"\n{ct_c.desc_const(desc_g)}\n{sm_red} = internal addrspace(3) global [4096 x {acc_ty}] undef, align 16\n{sm_sc}{hi_sz_def}{ct_c.sz_fn(sz_c)}\n"
-            f"define void @{name}({sig}) local_unnamed_addr #0 {{\nentry:\n  %coord = alloca [2 x i32], align 4\n{_emit_strided_allocas('A', 'B')}\n"
+            f"define void @{name}({_format_air_sig(ks4_args)}) local_unnamed_addr #0 {{\nentry:\n  %coord = alloca [2 x i32], align 4\n{_emit_strided_allocas('A', 'B')}\n"
             f"  %desc = alloca {_DESC_TY}, align 4\n  %tsz = tail call i64 @mesh_tensor_size() #9\n"
             f"  %tA_raw = alloca i8, i64 %tsz, align 8\n  %tB_raw = alloca i8, i64 %tsz, align 8\n  %csz = tail call i64 {sz_c}() #9\n  %c_raw = alloca i8, i64 %csz, align 4\n"
             f"{sc_load}  %gx = extractelement {grp_ty} %group, i64 0\n  %row0 = shl i32 %gx, 5\n  %gy = extractelement {grp_ty} %group, i64 1\n  %col0 = shl i32 %gy, 5\n  %sg = lshr i32 %tid, 5\n"
@@ -1751,7 +1714,7 @@ class AirModuleBuilder:
             f"{red_sx}  %rg = add nuw i32 %row0, %r_loc\n  %rg64 = zext i32 %rg to i64\n  %y_row = mul nuw i64 %rg64, {N}\n  %y_rbase = add nuw i64 %y_row, %col0_64\n"
             f"{epi_ir}\n{_emit_air_pub_epilogue_ir('%gx', pfx='ks4pub', sync_contract=getattr(plan, 'sync_contract', None)) if pub_mode else ''}  ret void\n}}\n"
         )
-        return self._register(AirKernelSpec(name, kind, 128, dyn_args=pub_dyn_args), ir)
+        return self._register(AirKernelSpec(name, kind, 128, dyn_args=ks4_args), ir)
 
     def emit_streaming_softmax(
         self, name: str, sc: Any, *, num_splits: int = 1, bv_tile: Optional[int] = None,
@@ -1791,12 +1754,26 @@ class AirModuleBuilder:
         eff_wg = num_warps * 32
 
         kind = ("air_7b_qattn_skv_tid_u3" if is_skv else "air_6b_qattn_tid_u3") if is_i8 else ("air_5b_skv_tid_u3" if is_skv else ("air_5b_lse_tid_u3" if sc.save_lse else "air_4b_tid_u3"))
+        qk_ty = "i8" if is_i8 else "bfloat"
+        has_lse = is_skv or bool(sc.save_lse)
+        fa_args: Tuple[Tuple[str, str, str], ...] = (
+            (("buf_r", qk_ty, "Q"), ("buf_r", qk_ty, "K"), ("buf_r", "bfloat", "V"))
+            + ((("buf_r", "float", "sQ"), ("buf_r", "float", "sK")) if is_i8 else ())
+            + (("buf_w" if is_skv else "buf_rw", "float" if is_skv else "bfloat", "O"),)
+            + ((("buf_w", "float", "LSE"),) if has_lse else ())
+            + (("tid", "", "tid"), ("group_u3", "", "group"))
+        )
         if name in self._seen:
-            return AirKernelSpec(name, kind, eff_wg)
+            return AirKernelSpec(name, kind, eff_wg, dyn_args=fa_args)
 
         BQ, BKV = int(sched.bq), int(sched.bkv)
         Q_len, KV_len, D_k, D_v = int(sc.Q_len), int(sc.KV_len), int(sc.D_k), int(sc.D_v)
-        BV = int(bv_tile) if bv_tile is not None else (int(eff_plan.bn) if (eff_plan is not None and int(getattr(eff_plan, "bn", 0)) in (32, 64, 128)) else (D_v if D_v in (32, 64, 128) else (128 if sched.full_dv_resident else 64)))
+        if bv_tile is not None:
+            BV = int(bv_tile)
+        elif eff_plan is not None and int(getattr(eff_plan, "bn", 0)) > 0:
+            BV = int(eff_plan.bn)
+        else:
+            raise ValueError(f"emit_streaming_softmax({name!r}) requires explicit bv_tile or plan.bn; refusing heuristic BV fallback")
         if BV not in (32, 64, 128):
             raise ValueError(f"emit_streaming_softmax requires BV in (32, 64, 128), got BV={BV}")
         bq_sh, bkv_sh, bv_sh = _log2_exact(BQ), _log2_exact(BKV), _log2_exact(BV)
@@ -1907,9 +1884,6 @@ class AirModuleBuilder:
             )
 
         extra_smem = f"{sm_sq} = internal addrspace(3) global [{BQ} x float] undef, align 16\n{sm_sk} = internal addrspace(3) global [{BKV} x float] undef, align 16\n" if is_i8 else ""
-        scale_sig = 'float addrspace(1)* noundef "air-buffer-no-alias" %sQ, float addrspace(1)* noundef "air-buffer-no-alias" %sK, ' if is_i8 else ""
-        has_lse = is_skv or bool(sc.save_lse)
-        out_sig = ('float addrspace(1)* noundef "air-buffer-no-alias" %O, float addrspace(1)* noundef "air-buffer-no-alias" %LSE' if is_skv else ('bfloat addrspace(1)* noundef "air-buffer-no-alias" %O, float addrspace(1)* noundef "air-buffer-no-alias" %LSE' if sc.save_lse else 'bfloat addrspace(1)* noundef "air-buffer-no-alias" %O'))
         o_store_ir = "  %o_ptr = getelementptr inbounds float, float addrspace(1)* %O, i64 %o_off\n  store float %no_fin, float addrspace(1)* %o_ptr, align 4" if is_skv else "  %no_bf = fptrunc float %no_fin to bfloat\n  %o_ptr = getelementptr inbounds bfloat, bfloat addrspace(1)* %O, i64 %o_off\n  store bfloat %no_bf, bfloat addrspace(1)* %o_ptr, align 2"
         lse_done = "do_lse_chk" if has_lse else "exit"
         lse_val_ir = (f"  %llog2 = fmul fast float %llog, {_f32_llvm_hex(LOG2E)}\n  %lse_out = fadd fast float %lmv_l2, %llog2") if is_skv else (f"  %lmv = fmul fast float %lmv_l2, {_f32_llvm_hex(LN2)}\n  %lse_out = fadd fast float %lmv, %llog")
@@ -1965,7 +1939,7 @@ class AirModuleBuilder:
             f"{sm_m} = internal addrspace(3) global [{BQ} x float] undef, align 16\n{sm_l} = internal addrspace(3) global [{BQ} x float] undef, align 16\n"
             f"{sm_a} = internal addrspace(3) global [{BQ} x float] undef, align 16\n{sm_rc} = internal addrspace(3) global [2 x i32] undef, align 4\n"
             f"{extra_smem}{ct_qk.sz_fn(sz_s, 2)}\n{ct_pv.sz_fn(sz_o, 2)}\n"
-            f'define void @{name}({qk_ty} addrspace(1)* noundef "air-buffer-no-alias" %Q, {qk_ty} addrspace(1)* noundef "air-buffer-no-alias" %K, bfloat addrspace(1)* noundef "air-buffer-no-alias" %V, {scale_sig}{out_sig}, i32 noundef %tid, <3 x i32> noundef %group) local_unnamed_addr #0 {{\nentry:\n'
+            f"define void @{name}({_format_air_sig(fa_args)}) local_unnamed_addr #0 {{\nentry:\n"
             f"  %coord = alloca [2 x i32], align 4\n{_emit_strided_allocas('Q', 'K', 'V', 'P')}\n"
             f"  %dqk = alloca {_DESC_TY}, align 4\n  %dpv = alloca {_DESC_TY}, align 4\n  %tsz = tail call i64 @mesh_tensor_size() #9\n"
             f"  %tQ_raw = alloca i8, i64 %tsz, align 8\n  %tK_raw = alloca i8, i64 %tsz, align 8\n  %tV_raw = alloca i8, i64 %tsz, align 8\n  %tP_raw = alloca i8, i64 %tsz, align 8\n{ts_alloc}\n"
@@ -2010,7 +1984,7 @@ class AirModuleBuilder:
             f"finalize:\n  br label %norm_hdr\n{ct_pv.iter_loop('norm', '%finalize', lse_done, '%o_raw', '%num_el_o', '%nt', norm_body, iv='%ni', ok_v='%nok')}\n"
             f"{lse_store_ir}\nexit:\n  ret void\n}}\n"
         )
-        return self._register(AirKernelSpec(name, kind, eff_wg), ir)
+        return self._register(AirKernelSpec(name, kind, eff_wg, dyn_args=fa_args), ir)
 
     def emit_monoid_split_combine(self, name: str, total_batch: int, Q_len: int, D_v: int, num_splits: int) -> AirKernelSpec:
         """L1 MonoidFold combine for ALG_C1_LIFTED (OnlineSoftmax) Split-KV partials."""
@@ -2018,8 +1992,9 @@ class AirModuleBuilder:
         if b_tot < 1 or q_len < 1 or d_v < 1 or splits < 2:
             raise ValueError(f"emit_monoid_split_combine({name!r}) invalid dims: total_batch={b_tot}, Q_len={q_len}, D_v={d_v}, num_splits={splits}")
         kind = "air_3b_skv_red_tid_u2"
+        comb_args: Tuple[Tuple[str, str, str], ...] = (("buf_r", "float", "O_part"), ("buf_r", "float", "LSE"), ("buf_w", "bfloat", "O"), ("tid", "", "tid"), ("group_u2", "", "group"))
         if name in self._seen:
-            return AirKernelSpec(name, kind, d_v)
+            return AirKernelSpec(name, kind, d_v, dyn_args=comb_args)
         lines: List[str] = []
         for s in range(splits):
             lines += [f"  %ls_b{s} = add nuw i64 %b_sp, {s}", f"  %ls_bq{s} = mul nuw i64 %ls_b{s}, {q_len}", f"  %ls_i{s} = add nuw i64 %ls_bq{s}, %q64", f"  %ls_p{s} = getelementptr inbounds float, float addrspace(1)* %LSE, i64 %ls_i{s}", f"  %lse{s} = load float, float addrspace(1)* %ls_p{s}, align 4"]
@@ -2042,58 +2017,14 @@ class AirModuleBuilder:
             "  store bfloat %o_bf, bfloat addrspace(1)* %out_p, align 2",
         ]
         ir = (
-            f'\ndefine void @{name}(float addrspace(1)* nocapture noundef readonly "air-buffer-no-alias" %O_part, float addrspace(1)* nocapture noundef readonly "air-buffer-no-alias" %LSE, bfloat addrspace(1)* nocapture noundef writeonly "air-buffer-no-alias" %O, i32 noundef %tid, <2 x i32> noundef %group) local_unnamed_addr #0 {{\nentry:\n'
+            f"\ndefine void @{name}({_format_air_sig(comb_args)}) local_unnamed_addr #0 {{\nentry:\n"
             f"  %q = extractelement <2 x i32> %group, i64 0\n  %b = extractelement <2 x i32> %group, i64 1\n"
             f"  %q_ok = icmp ult i32 %q, {q_len}\n  %b_ok = icmp ult i32 %b, {b_tot}\n  %d_ok = icmp ult i32 %tid, {d_v}\n"
             f"  %qb_ok = and i1 %q_ok, %b_ok\n  %inb = and i1 %qb_ok, %d_ok\n  br i1 %inb, label %body, label %exit\nbody:\n"
             f"  %q64 = zext i32 %q to i64\n  %b64 = zext i32 %b to i64\n  %d64 = zext i32 %tid to i64\n  %b_sp = mul nuw i64 %b64, {splits}\n"
             f"{chr(10).join(lines)}\n  br label %exit\nexit:\n  ret void\n}}\n"
         )
-        return self._register(AirKernelSpec(name, kind, d_v), ir)
-
-    def add_mixed_stratum_contraction_air(
-        self, name: str, M: int, N: int, K_bf16: int, K_q: int, *,
-        q_bits: int = 8, scale: float = 1.0, BM: int = 64, BN: int = 64, nsg: int = 4,
-        bk_step: Optional[int] = None, sram_budget_bytes: Optional[int] = None,
-        alias_sm: Optional[bool] = None, plan: Any = None,
-    ) -> AirKernelSpec:
-        """Single-kernel intra-tensor mixed-stratum BF16 + INT8/INT4 NAX contraction."""
-        if q_bits not in (4, 8):
-            raise ValueError(f"add_mixed_stratum_contraction_air requires q_bits in (4, 8), got q_bits={q_bits}")
-        unpack_i4_tg = (q_bits == 4) and (self.cap.abi_version < 2)
-        if bk_step is not None:
-            eff_lo_bk = int(bk_step)
-        elif plan is not None:
-            eff_lo_bk = int(plan.bk)
-        else:
-            raise ValueError(f"add_mixed_stratum_contraction_air({name!r}) requires an explicit bk_step or plan operand")
-        if unpack_i4_tg and eff_lo_bk != 64:
-            raise ValueError(f"add_mixed_stratum_contraction_air ABI-v1 i4 unpack requires bk_step=64, got bk_step={eff_lo_bk}")
-        b_is_i4 = (q_bits == 4) and (self.cap.abi_version >= 2)
-        return self.emit_nax_composed_gemm(
-            name, K=int(K_bf16) + int(K_q), N=N, BM=BM, BN=BN, atom_a="i8",
-            atom_b=("i4" if b_is_i4 else "i8"), weight_mode=("fast_i8_tg" if unpack_i4_tg else "direct"),
-            bulk_kind=("int4" if unpack_i4_tg else None), k_hi=int(K_bf16), nsg=nsg,
-            bk_step=eff_lo_bk, M_exact=M, scale_const=float(scale),
-            a_hi_stride=int(K_bf16), a_lo_stride=int(K_q), a_lo_k_offset=0,
-            sram_budget_bytes=sram_budget_bytes, alias_sm=alias_sm, plan=plan,
-            spec_kind=("air_7b_mixed_tid_u3" if unpack_i4_tg else "air_7b_mixed_u3"), group_dim=3,
-            buf_names={"A_hi": "A_hi", "W_hi": "B_hi", "A_lo": "A_lo", "W_data": "B_lo", "sA": "sA", "sW": "sB", "O": "O"},
-            use_coop_store=False,
-        )
-
-    def add_mixed_stratum_ks4_air(
-        self, name: str, M: int, N: int, K_bf16: int, K_q: int, *,
-        q_bits: int = 8, scale: float = 1.0, sram_budget_bytes: Optional[int] = None, plan: Any = None,
-    ) -> AirKernelSpec:
-        """4-SG in-TG 32x32 Split-K NAX mixed-stratum (BF16 + INT8/INT4) contraction."""
-        if q_bits not in (4, 8):
-            raise ValueError(f"add_mixed_stratum_ks4_air requires q_bits in (4, 8), got q_bits={q_bits}")
-        return self._emit_nax_ks4_core(
-            name, K=int(K_q), N=N, atom_a="i8", atom_b=("i4" if q_bits == 4 else "i8"),
-            k_hi=int(K_bf16), scale_const=float(scale), M_exact=M,
-            plan=plan, sram_budget_bytes=sram_budget_bytes, mixed_abi=True,
-        )
+        return self._register(AirKernelSpec(name, kind, d_v, dyn_args=comb_args), ir)
 
     @staticmethod
     def _lower_tensorops_abi_v2_to_v1(body: str) -> str:
@@ -2156,6 +2087,8 @@ class AirModuleBuilder:
             "declare float @air.fast_clamp.f32(float, float, float) local_unnamed_addr #4",
             "declare float @air.simd_sum.f32(float) local_unnamed_addr #15",
             "declare float @air.simd_max.f32(float) local_unnamed_addr #15",
+            "declare float @air.simd_shuffle.f32(float, i16) local_unnamed_addr #15",
+            "declare i32 @air.simd_shuffle.i32(i32, i16) local_unnamed_addr #15",
             "declare float @air.simd_shuffle_xor.f32(float, i16) local_unnamed_addr #15",
             "declare void @air.wg.barrier(i32, i32) local_unnamed_addr #15",
             *(f"declare i{w} @air.load.system_coherent.volatile.i{w}.p1i{w}(i{w} addrspace(1)* noundef) local_unnamed_addr #9" for w in (16, 32, 64)),
@@ -2180,42 +2113,19 @@ class AirModuleBuilder:
             "define linkonce_odr hidden i64 @mesh_tensor_size() local_unnamed_addr #2 {\n"
             "  %s = tail call i16 @air.get_descriptor_size_tensor(i16 2, i16 4) #11\n  %z = zext i16 %s to i64\n  ret i64 %z\n}\n"
         )
-        _TY_META = {"bfloat": (2, "bfloat"), "half": (2, "half"), "float": (4, "float"), "i32": (4, "int"), "i64": (8, "ulong"), "i8": (1, "char"), "u8": (1, "uchar"), "i16": (2, "short")}
-        _SYS_META = {
-            "lane": ("i32", "air.thread_index_in_simdgroup", "uint"), "sg": ("i32", "air.simdgroup_index_in_threadgroup", "uint"),
-            "tid": ("i32", "air.thread_index_in_threadgroup", "uint"), "group_u1": ("i32", "air.threadgroup_position_in_grid", "uint"),
-            "group_u2": ("<2 x i32>", "air.threadgroup_position_in_grid", "uint2"), "group_u3": ("<3 x i32>", "air.threadgroup_position_in_grid", "uint3"),
-            "gid_u1": ("i32", "air.thread_position_in_grid", "uint"), "gid_u2": ("<2 x i32>", "air.thread_position_in_grid", "uint2"),
-        }
-        _SCHEMAS: Dict[str, Tuple[Tuple[str, str, str], ...]] = {
-            "gemm_i8": (("buf_r", "i8", "X"), ("buf_r", "u8", "W"), ("buf_r", "float", "SX"), ("buf_r", "float", "SW"), ("buf_rw", "bfloat", "Y"), ("tid", "", "tid"), ("group_u2", "", "group")),
-            "gemm_i8_sc": (("buf_r", "i8", "X"), ("buf_r", "u8", "W"), ("buf_r", "float", "SX"), ("buf_r", "float", "SW"), ("buf_rw", "bfloat", "Y"), ("const_f32", "float", "SC"), ("tid", "", "tid"), ("group_u2", "", "group")),
-            "gemm_bf16": (("buf_r", "bfloat", "X"), ("buf_r", "bfloat", "W"), ("buf_rw", "bfloat", "Y"), ("group_u2", "", "group")),
-            "gemm_bf16_sc": (("buf_r", "bfloat", "X"), ("buf_r", "bfloat", "W"), ("buf_rw", "bfloat", "Y"), ("const_f32", "float", "SC"), ("group_u2", "", "group")),
-            "gemm_bf16_ks4": (("buf_r", "bfloat", "X"), ("buf_r", "bfloat", "W"), ("buf_rw", "bfloat", "Y"), ("tid", "", "tid"), ("group_u2", "", "group")),
-            "gemm_bf16_ks4_sc": (("buf_r", "bfloat", "X"), ("buf_r", "bfloat", "W"), ("buf_rw", "bfloat", "Y"), ("const_f32", "float", "SC"), ("tid", "", "tid"), ("group_u2", "", "group")),
-            "air_4b_tid_u3": (("buf_r", "bfloat", "X"), ("buf_r", "bfloat", "W"), ("buf_r", "bfloat", "B2"), ("buf_rw", "bfloat", "O"), ("tid", "", "tid"), ("group_u3", "", "group")),
-            "air_5b_lse_tid_u3": (("buf_r", "bfloat", "X"), ("buf_r", "bfloat", "W"), ("buf_r", "bfloat", "B2"), ("buf_rw", "bfloat", "O"), ("buf_w", "float", "LSE"), ("tid", "", "tid"), ("group_u3", "", "group")),
-            "air_5b_skv_tid_u3": (("buf_r", "bfloat", "X"), ("buf_r", "bfloat", "W"), ("buf_r", "bfloat", "B2"), ("buf_w", "float", "O"), ("buf_w", "float", "LSE"), ("tid", "", "tid"), ("group_u3", "", "group")),
-            "air_6b_qattn_tid_u3": (("buf_r", "i8", "Q"), ("buf_r", "i8", "K"), ("buf_r", "bfloat", "B2"), ("buf_r", "float", "sQ"), ("buf_r", "float", "sK"), ("buf_rw", "bfloat", "O"), ("tid", "", "tid"), ("group_u3", "", "group")),
-            "air_7b_mixed_u3": (("buf_r", "bfloat", "X"), ("buf_r", "bfloat", "W"), ("buf_r", "i8", "A_lo"), ("buf_r", "i8", "B_lo"), ("buf_r", "float", "sA"), ("buf_r", "float", "sB"), ("buf_rw", "bfloat", "O"), ("group_u3", "", "group")),
-            "air_7b_mixed_tid_u3": (("buf_r", "bfloat", "X"), ("buf_r", "bfloat", "W"), ("buf_r", "i8", "A_lo"), ("buf_r", "i8", "B_lo"), ("buf_r", "float", "sA"), ("buf_r", "float", "sB"), ("buf_rw", "bfloat", "O"), ("tid", "", "tid"), ("group_u3", "", "group")),
-            "air_7b_qattn_skv_tid_u3": (("buf_r", "i8", "Q"), ("buf_r", "i8", "K"), ("buf_r", "bfloat", "B2"), ("buf_r", "float", "sQ"), ("buf_r", "float", "sK"), ("buf_w", "float", "O"), ("buf_w", "float", "LSE"), ("tid", "", "tid"), ("group_u3", "", "group")),
-            "air_3b_skv_red_tid_u2": (("buf_r", "float", "A"), ("buf_r", "float", "B"), ("buf_w", "bfloat", "O"), ("tid", "", "tid"), ("group_u2", "", "group")),
-        }
-
         k_meta_ids: List[str] = []
         k_meta_defs: List[str] = []
         schema_cache: Dict[Tuple[Tuple[str, str, str], ...], Tuple[str, str]] = {}
         mid = 400
         for sp in self._specs:
-            args_schema = tuple(sp.dyn_args) if sp.kind == "air_dyn" else _SCHEMAS[sp.kind]
+            args_schema = tuple(sp.dyn_args)
+            if not args_schema:
+                raise ValueError(f"AirKernelSpec({sp.name!r}) missing explicit dyn_args schema; refusing hardcoded fallback")
             cached = schema_cache.get(args_schema)
             if cached is None:
                 sig_parts, arg_ids, buf_loc = [], [], 0
                 for a_idx, (ak, aty, anm) in enumerate(args_schema):
-                    aid = mid
-                    mid += 1
+                    aid, mid = mid, mid + 1
                     arg_ids.append(f"!{aid}")
                     if ak in ("buf_r", "buf_w", "buf_rw"):
                         sz, mty = _TY_META[aty]
@@ -2232,8 +2142,7 @@ class AirModuleBuilder:
                         ir_ty, air_attr, mty = _SYS_META[ak]
                         sig_parts.append(ir_ty)
                         k_meta_defs.append(f'!{aid} = !{{i32 {a_idx}, !"{air_attr}", !"air.arg_type_name", !"{mty}", !"air.arg_name", !"{anm}"}}')
-                al_id = mid
-                mid += 1
+                al_id, mid = mid, mid + 1
                 k_meta_defs.append(f'!{al_id} = !{{{", ".join(arg_ids)}}}')
                 cached = (f"void ({', '.join(sig_parts)})*", f"!{al_id}")
                 schema_cache[args_schema] = cached

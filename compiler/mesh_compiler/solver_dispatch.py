@@ -163,7 +163,8 @@ def _emit_apple_air_nax_gemm(prog: TileMonoidProgram, plan: ParetoTilePlan, node
     else:
         bm, bn, nsg = _check_in(plan.bm, (16, 32, 64, 128), "bm", isa), _check_in(plan.bn, (16, 32, 64, 128), "bn", isa), _check_range(plan.num_subgroups, 1, 4, "num_subgroups", isa)
         _check_in(plan.split_factor, (1,), "split_factor", isa)
-        spec = mb.emit_nax_fullk_gemm(f"air_nax_fullk_{prog.name}_{bm}x{bn}_sg{nsg}{sfx}", K=int(prog.k), N=int(prog.n), BM=bm, BN=bn, atom_a=a_atom, atom_b=b_atom, nsg=nsg, M_exact=int(prog.m), pub_mode=pub_mode, publish_wire_codec=pwc, epilogue_spec=ep_spec, plan=plan)
+        k_kind = "air_dyn" if pub_mode else ("gemm_bf16" if (a_atom == "bf16" and b_atom == "bf16") else "gemm_i8")
+        spec = mb.emit_nax_composed_gemm(f"air_nax_fullk_{prog.name}_{bm}x{bn}_sg{nsg}{sfx}", K=int(prog.k), N=int(prog.n), BM=bm, BN=bn, atom_a=a_atom, atom_b=b_atom, weight_mode="direct", nsg=nsg, M_exact=int(prog.m), pub_mode=pub_mode, publish_wire_codec=pwc, epilogue_spec=ep_spec, plan=plan, sram_budget_bytes=sram_b, spec_kind=k_kind, buf_names={"A_lo": "X", "W_data": "W", "sA": "SX", "sW": "SW", "O": "Y"})
     art = _air_artifact(isa, prog, plan, node, compile_air_metallib(mb.build_ir(), cap, validate=True), specs=(spec,))
     return replace(art, metadata=art.metadata + (("direct_ring_publish", True),)) if pub_mode else art
 
@@ -234,9 +235,11 @@ def _emit_apple_air_nax_mixed_stratum(prog: TileMonoidProgram, plan: ParetoTileP
     if splits == 4:
         _check_in(bm, (32,), "bm", isa); _check_in(bn, (32,), "bn", isa); _check_in(nsg, (4,), "num_subgroups", isa)
         if k_q < 256 or (k_q % 64) != 0: raise ValueError(f"Infeasible split_factor=4 for {isa.value}: k_q={k_q}")
-        spec = mb.add_mixed_stratum_ks4_air(f"air_nax_mixed_ks4_{prog.name}_kb{k_bf16}_kq{k_q}_q{q_bits}", M=int(prog.m), N=int(prog.n), K_bf16=k_bf16, K_q=k_q, q_bits=q_bits, scale=scale, sram_budget_bytes=sram_b, plan=plan)
+        spec = mb.emit_nax_ks4_32x32_gemm(f"air_nax_mixed_ks4_{prog.name}_kb{k_bf16}_kq{k_q}_q{q_bits}", K=k_q, N=int(prog.n), atom_a="i8", atom_b=("i4" if q_bits == 4 else "i8"), k_hi=k_bf16, scale_const=scale, M_exact=int(prog.m), plan=plan, sram_budget_bytes=sram_b, mixed_abi=True)
     else:
-        spec = mb.add_mixed_stratum_contraction_air(f"air_nax_mixed_{prog.name}_kb{k_bf16}_kq{k_q}_q{q_bits}_{bm}x{bn}_sg{nsg}", M=int(prog.m), N=int(prog.n), K_bf16=k_bf16, K_q=k_q, q_bits=q_bits, scale=scale, BM=bm, BN=bn, nsg=nsg, bk_step=int(plan.bk), sram_budget_bytes=sram_b, plan=plan)
+        unpack_i4_tg, b_is_i4 = (q_bits == 4 and cap.abi_version < 2), (q_bits == 4 and cap.abi_version >= 2)
+        if unpack_i4_tg and int(plan.bk) != 64: raise ValueError(f"ABI-v1 i4 mixed-stratum unpack requires bk=64, got {plan.bk}")
+        spec = mb.emit_nax_composed_gemm(f"air_nax_mixed_{prog.name}_kb{k_bf16}_kq{k_q}_q{q_bits}_{bm}x{bn}_sg{nsg}", K=k_bf16 + k_q, N=int(prog.n), BM=bm, BN=bn, atom_a="i8", atom_b=("i4" if b_is_i4 else "i8"), weight_mode=("fast_i8_tg" if unpack_i4_tg else "direct"), bulk_kind=("int4" if unpack_i4_tg else None), k_hi=k_bf16, nsg=nsg, bk_step=int(plan.bk), M_exact=int(prog.m), scale_const=scale, a_hi_stride=k_bf16, a_lo_stride=k_q, a_lo_k_offset=0, sram_budget_bytes=sram_b, plan=plan, spec_kind=("air_7b_mixed_tid_u3" if unpack_i4_tg else "air_7b_mixed_u3"), group_dim=3, buf_names={"A_hi": "A_hi", "W_hi": "B_hi", "A_lo": "A_lo", "W_data": "B_lo", "sA": "sA", "sW": "sB", "O": "O"}, use_coop_store=False)
     return _air_artifact(isa, prog, plan, node, compile_air_metallib(mb.build_ir(), cap, validate=True), specs=(spec,))
 
 def _emit_apple_nax_codec(prog: TileMonoidProgram, plan: ParetoTilePlan, node: NodeArch) -> LoweredDispatchArtifact:
