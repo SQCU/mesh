@@ -17,7 +17,7 @@ from functools import lru_cache
 from typing import Any
 
 from .abi_schema import (
-    AtomId, BasisKind, CodecDescriptor, ScaleFmt, WIRE_CODEC_PAGE_SPEC,
+    AtomId, BasisKind, CodecDescriptor, ScaleFmt,
     is_compressed_wire_codec, resolve_wire_page_spec,
 )
 from .algebra import RED_SUM_F32, REGISTRY as ALGEBRA_REGISTRY
@@ -37,7 +37,7 @@ from .codec_algebra import (
     StreamLutCode, SubspaceSplitSum, WireCodecExpr, antithetic_fwht64_basis, codec_expr_structure,
     codec_expr_to_wire_codec_name, effective_bpe, evaluate_codec_expr, evaluate_operator_moments,
     infer_wire_codec_expr, lower_expr_to_descriptor, price_chain_homomorphic_flow,
-    solve_compositional_codec_dp, synthesize_codec_frontier, to_bilinear_terms,
+    solve_compositional_codec_dp, to_bilinear_terms,
     unwrap_codec_transforms,
 )
 from .hardware_model import derive_codec_bw
@@ -413,36 +413,27 @@ def estimate_seam_transition_us(
     prem_pen = 0.0
     if downstream_op_chain and (src_state.is_fwht64 or src_state.is_quantized or src_state.is_multi_stratum) and dst_state.is_identity_basis and dst_state.is_bf16:
         prem_pen = price_chain_homomorphic_flow(src_state.codec, downstream_op_chain, node_arch=node, num_elems=n_el).premature_decode_penalty_us
+    b_in, b_out, alu_us, fused_alu_w = float(n_el) * src_state.bytes_per_elem, float(n_el) * dst_state.bytes_per_elem, 0.0, 0.0
     if src_state.is_multi_stratum or dst_state.is_multi_stratum:
-        s_bt, d_bt = src_state.strata_terms, dst_state.strata_terms
-        s_map = {(t.name, t.width, t.ortho_bases, t.codec.label()): t for t in s_bt.terms}
-        d_map = {(t.name, t.width, t.ortho_bases, t.codec.label()): t for t in d_bt.terms}
+        s_map = {(t.name, t.width, t.ortho_bases, t.codec.label()): t for t in src_state.strata_terms.terms}
+        d_map = {(t.name, t.width, t.ortho_bases, t.codec.label()): t for t in dst_state.strata_terms.terms}
         changed_frac = 0.0
-        alu_us = 0.0
         for tk, st_t in s_map.items():
             if tk not in d_map:
                 changed_frac += st_t.width_frac
-                _, dec_g = derive_codec_bw(node, codec_expr_structure(st_t.codec), basis_hoisted=False)
-                alu_us += (float(n_el) * st_t.width_frac * 2.0) / max(1e-6, dec_g * 1e3)
+                alu_us += (float(n_el) * st_t.width_frac * 2.0) / max(1e-6, derive_codec_bw(node, codec_expr_structure(st_t.codec), basis_hoisted=False)[1] * 1e3)
         for tk, dt_t in d_map.items():
             if tk not in s_map:
-                enc_g, _ = derive_codec_bw(node, codec_expr_structure(dt_t.codec), basis_hoisted=False)
-                alu_us += (float(n_el) * dt_t.width_frac * 2.0) / max(1e-6, enc_g * 1e3)
+                alu_us += (float(n_el) * dt_t.width_frac * 2.0) / max(1e-6, derive_codec_bw(node, codec_expr_structure(dt_t.codec), basis_hoisted=False)[0] * 1e3)
         frac = min(1.0, max(0.0, changed_frac if changed_frac > 0.0 else 1.0))
-        b_in, b_out = float(n_el) * frac * src_state.bytes_per_elem, float(n_el) * frac * dst_state.bytes_per_elem
-        if producer_supports_fused_epilogue and not src_state.is_quantized and not (src_state.basis != dst_state.basis and (src_state.is_rope or dst_state.is_rope)):
-            return (round(0.08 * (b_in / bw) + 0.25 * alu_us + prem_pen, 4), True, _describe_seam_change(src_state, dst_state, fused=True))
-        return (round(float(node.launch_alpha_us) + max((b_in + b_out) / bw, alu_us) + prem_pen, 4), False, _describe_seam_change(src_state, dst_state, fused=False))
-    b_in, b_out = float(n_el) * src_state.bytes_per_elem, float(n_el) * dst_state.bytes_per_elem
-    alu_us = 0.0
-    if src_state.is_quantized or src_state.is_fwht64:
-        _, dec_g = derive_codec_bw(node, codec_expr_structure(src_state.codec), basis_hoisted=not (src_state.is_fwht64 and not dst_state.is_fwht64))
-        alu_us += (float(n_el) * 2.0) / max(1e-6, dec_g * 1e3)
-    if dst_state.is_quantized or dst_state.is_fwht64:
-        enc_g, _ = derive_codec_bw(node, codec_expr_structure(dst_state.codec), basis_hoisted=not (dst_state.is_fwht64 and not src_state.is_fwht64))
-        alu_us += (float(n_el) * 2.0) / max(1e-6, enc_g * 1e3)
+        b_in, b_out, fused_alu_w = b_in * frac, b_out * frac, 0.25
+    else:
+        if src_state.is_quantized or src_state.is_fwht64:
+            alu_us += (float(n_el) * 2.0) / max(1e-6, derive_codec_bw(node, codec_expr_structure(src_state.codec), basis_hoisted=not (src_state.is_fwht64 and not dst_state.is_fwht64))[1] * 1e3)
+        if dst_state.is_quantized or dst_state.is_fwht64:
+            alu_us += (float(n_el) * 2.0) / max(1e-6, derive_codec_bw(node, codec_expr_structure(dst_state.codec), basis_hoisted=not (dst_state.is_fwht64 and not src_state.is_fwht64))[0] * 1e3)
     if producer_supports_fused_epilogue and not src_state.is_quantized and not (src_state.basis != dst_state.basis and (src_state.is_rope or dst_state.is_rope)):
-        return (round(0.08 * (b_in / bw) + prem_pen, 4), True, _describe_seam_change(src_state, dst_state, fused=True))
+        return (round(0.08 * (b_in / bw) + fused_alu_w * alu_us + prem_pen, 4), True, _describe_seam_change(src_state, dst_state, fused=True))
     return (round(float(node.launch_alpha_us) + max((b_in + b_out) / bw, alu_us) + prem_pen, 4), False, _describe_seam_change(src_state, dst_state, fused=False))
 
 
@@ -866,16 +857,30 @@ def _resolve_b_domain_for_linear(spec: _NodeSpec, a_dom: MixedTensorDomain, eff_
     return MixedTensorDomain.uniform(spec.k, atom, basis=wb)
 
 
+def _infer_collective_kind(ir_node: IRNode | None) -> tuple[str, str]:
+    ad = ir_node.attrs if ir_node is not None else {}
+    ir_kind = int(ir_node.kind) if ir_node is not None else MG_OP_ALLREDUCE
+    raw_ck = ad.get("collective_kind") or (ad.get("collective") if isinstance(ad.get("collective"), str) else None) or (ad.get("transfer_edge") if isinstance(ad.get("transfer_edge"), str) else None) or ""
+    if (pair := _COLL_KIND_MAP.get(str(raw_ck).strip().lower())) is not None: return pair
+    if ir_kind in (MG_OP_ALLREDUCE, MG_OP_CROSSING_SUM_NORM, MG_OP_ROUTER_SUBSPACE_ALLREDUCE): return ("all_reduce", "allreduce")
+    if ir_kind == MG_OP_EP_RDMA_DISPATCH: return ("all_to_all", "all_to_all")
+    if ir_kind == MG_OP_EP_RDMA_COMBINE: return ("reduce_scatter", "reducescatter")
+    return ("p2p", "p2p")
+
+
+def _stream_ext_meta(out_state: EdgeReprState) -> dict[str, Any]:
+    m: dict[str, Any] = {}
+    if out_state.is_i8: m["scale_mode"] = "per_row"
+    if out_state.is_radix_packed: m["radix_pack"] = out_state.radix_pack
+    if (qa := _sideband_qa_max(out_state.sideband)) < 127: m["q_a_max"] = qa
+    if out_state.has_outlier_split: m["outlier_split_k"] = out_state.outlier_split_k
+    return m
+
+
 def _build_transfer_tile_program(spec: _NodeSpec, in_state: EdgeReprState, out_state: EdgeReprState) -> TileMonoidProgram:
     ad = spec.ir_node.attrs if spec.ir_node is not None else {}
     ir_kind = int(spec.ir_node.kind) if spec.ir_node is not None else MG_OP_ALLREDUCE
-    raw_ck = ad.get("collective_kind") or (ad.get("collective") if isinstance(ad.get("collective"), str) else None) or (ad.get("transfer_edge") if isinstance(ad.get("transfer_edge"), str) else None) or ""
-    ck_pair = _COLL_KIND_MAP.get(str(raw_ck).strip().lower())
-    if ck_pair is not None: ck = ck_pair[0]
-    elif ir_kind in (MG_OP_ALLREDUCE, MG_OP_CROSSING_SUM_NORM, MG_OP_ROUTER_SUBSPACE_ALLREDUCE): ck = "all_reduce"
-    elif ir_kind == MG_OP_EP_RDMA_DISPATCH: ck = "all_to_all"
-    elif ir_kind == MG_OP_EP_RDMA_COMBINE: ck = "reduce_scatter"
-    else: ck = "p2p"
+    ck = _infer_collective_kind(spec.ir_node)[0]
     is_red = ck in ("all_reduce", "reduce_scatter")
     ws = max(1, int(ad.get("world_size", ad.get("tp_size", 2 if ir_kind in (MG_OP_ALLREDUCE, MG_OP_ROUTER_SUBSPACE_ALLREDUCE, MG_OP_EP_RDMA_DISPATCH, MG_OP_EP_RDMA_COMBINE) else 1)) or 1))
     ia, oa = in_state.tensor_atom, out_state.tensor_atom
@@ -952,12 +957,7 @@ def _build_tile_program_for_node(spec: _NodeSpec, in_state: EdgeReprState, out_s
     f0 = float(spec.ir_node.f[0]) if (spec.ir_node is not None and spec.ir_node.f) else 0.0
     if kind == "rms_norm":
         ep_k, roa = _rms_epilogue_and_atom(out_state, epilogue_ops)
-        ex_m: dict[str, Any] = {}
-        if out_state.is_i8: ex_m["scale_mode"] = "per_row"
-        if out_state.is_radix_packed: ex_m["radix_pack"] = out_state.radix_pack
-        if (qa_r := _sideband_qa_max(out_state.sideband)) < 127: ex_m["q_a_max"] = qa_r
-        if out_state.has_outlier_split: ex_m["outlier_split_k"] = out_state.outlier_split_k
-        return _apply_preserved_program_fields(lift_rms_norm_to_tile_ir(spec.batch * spec.m, spec.k, eps=f0 if f0 > 0.0 else float(ad.get("eps", 1e-6)), gemma_offset=bool(ad.get("gemma_offset", False)), in_atom=ia, out_atom=roa, epilogue_ops=tuple(EpilogueNode(f"ep_{i}", ("Y",), ek) for i, ek in enumerate(ep_k)), name=spec.node_id), spec, in_state, extra_meta=ex_m or None)
+        return _apply_preserved_program_fields(lift_rms_norm_to_tile_ir(spec.batch * spec.m, spec.k, eps=f0 if f0 > 0.0 else float(ad.get("eps", 1e-6)), gemma_offset=bool(ad.get("gemma_offset", False)), in_atom=ia, out_atom=roa, epilogue_ops=tuple(EpilogueNode(f"ep_{i}", ("Y",), ek) for i, ek in enumerate(ep_k)), name=spec.node_id), spec, in_state, extra_meta=_stream_ext_meta(out_state) or None)
     if kind in ("welford", "layer_norm"):
         return _apply_preserved_program_fields(lift_welford_to_tile_ir(spec.batch, spec.m, spec.k, eps=f0 if f0 > 0.0 else float(ad.get("eps", 1e-5)), atom=ia, name=spec.node_id), spec, in_state)
     if kind == "rope":
@@ -970,11 +970,7 @@ def _build_tile_program_for_node(spec: _NodeSpec, in_state: EdgeReprState, out_s
         ep_k, poa = _rms_epilogue_and_atom(out_state, epilogue_ops)
         r_pw, c_pw, fv = max(1, spec.batch * spec.m), max(1, spec.n), (spec.ir_node.f if spec.ir_node is not None else ())
         alpha = float(fv[0]) if len(fv) > 0 else float(ad.get("alpha", 1.0))
-        pw_meta: dict[str, Any] = {}
-        if out_state.is_i8: pw_meta["scale_mode"] = "per_row"
-        if out_state.is_radix_packed: pw_meta["radix_pack"] = out_state.radix_pack
-        if (qa_p := _sideband_qa_max(out_state.sideband)) < 127: pw_meta["q_a_max"] = qa_p
-        if out_state.has_outlier_split: pw_meta["outlier_split_k"] = out_state.outlier_split_k
+        pw_meta = _stream_ext_meta(out_state)
         if ad.get("is_bias_add") or kind == "bias_add":
             pw_meta["y_mod"] = int(ad["shape"][-1]) if isinstance(ad.get("shape"), (tuple, list)) and ad["shape"] else c_pw
         return _apply_preserved_program_fields(lift_pointwise_to_tile_ir(max(1, spec.out_elems or (r_pw * c_pw)), pw, rows=r_pw, cols=c_pw, in_atom=ia, out_atom=poa, alpha=1.0 if (alpha == 0.0 and pw not in ("scale", "add_scale", "res_scale", "add_const", "rsub_const")) else alpha, beta=float(fv[1]) if len(fv) > 1 else float(ad.get("beta", 0.0)), epilogue_ops=tuple(EpilogueNode(f"ep_{i}", ("Z",), ek) for i, ek in enumerate(ep_k)), name=spec.node_id), spec, in_state, extra_meta=pw_meta or None)
@@ -1014,19 +1010,10 @@ def _get_or_solve_cached_plan(
 
 def _transfer_node_meta(spec: _NodeSpec) -> tuple[str, str, float, Any, Any]:
     ad = spec.ir_node.attrs if spec.ir_node is not None else {}
-    ir_kind = int(spec.ir_node.kind) if spec.ir_node is not None else MG_OP_ALLREDUCE
-    raw_ck = ad.get("collective_kind") or (ad.get("collective") if isinstance(ad.get("collective"), str) else None) or (ad.get("transfer_edge") if isinstance(ad.get("transfer_edge"), str) else None) or ""
-    ck_pair = _COLL_KIND_MAP.get(str(raw_ck).strip().lower())
-    if ck_pair is not None: ck = ck_pair[1]
-    elif ir_kind in (MG_OP_ALLREDUCE, MG_OP_CROSSING_SUM_NORM, MG_OP_ROUTER_SUBSPACE_ALLREDUCE): ck = "allreduce"
-    elif ir_kind == MG_OP_EP_RDMA_DISPATCH: ck = "all_to_all"
-    elif ir_kind == MG_OP_EP_RDMA_COMBINE: ck = "reducescatter"
-    else: ck = "p2p"
+    ck = _infer_collective_kind(spec.ir_node)[1]
     raw_m = ad.get("monoid_kind", ad.get("monoid", "c0_sum"))
     mk_str = str(getattr(raw_m, "value", raw_m)).strip().lower()
-    if mk_str in ("add", "sum", "c0_add", "c0_sum"): mk_str = "c0_sum"
-    max_wire_kl = float(ad.get("max_wire_kl", 0.01))
-    return ck, mk_str, max_wire_kl, ad.get("wire_codec", ad.get("wire_mode")), ad.get("wire_codec_expr")
+    return ck, ("c0_sum" if mk_str in ("add", "sum", "c0_add", "c0_sum") else mk_str), float(ad.get("max_wire_kl", 0.01)), ad.get("wire_codec", ad.get("wire_mode")), ad.get("wire_codec_expr")
 
 
 def _evaluate_node_choices(
@@ -1267,7 +1254,8 @@ def solve_graph_lowering_plan(
     def _downstream_chain(u_idx: int, max_hops: int = 4) -> tuple[tuple[str, str], ...]:
         ch_list: list[tuple[str, str]] = []; cur_i = u_idx
         for _ in range(max_hops):
-            if len(outs_i := out_by_src.get(cur_i, ())) != 1: break
+            outs_i = out_by_src.get(cur_i)
+            if not outs_i or len(outs_i) != 1: break
             nxt = outs_i[0].dst_idx; nsp = specs[nxt]
             ch_list.append((nsp.op_kind, str(nsp.monoid_kind.value) if nsp.monoid_kind is not None else "c0_sum")); cur_i = nxt
         return tuple(ch_list)
@@ -1542,7 +1530,7 @@ def _cluster_to_interconnect_fabric(cluster: ClusterGraph, caps: DmaDriverCaps |
         for v, dlk in nbrs.items():
             if not isinstance(v, int): continue
             nc = max(1, int(getattr(dlk, "cables", 1)))
-            per_bw, lat = float(dlk.rate_gbs) / float(nc), float(getattr(dlk, "latency_us", 2.9))
+            per_bw, lat = float(dlk.rate_gbs) / float(nc), float(dlk.latency_us)
             for ci in range(nc):
                 links.append(InterconnectLink(f"cluster_c{ci}_n{u}_to_n{v}_{idx}", "direct-nhi", per_bw, lat, True, 8, int(u), int(v), 0, 0, per_bw, per_bw, TransferMechanism.TB5_MESH0_RDMA_WRITE, SyncDomain.MTL_SHARED_EVENT))
                 idx += 1
@@ -1732,7 +1720,7 @@ def _solve_collective_plans_into_ledger(
         can_comp = elem_b == 2 and (not bool(st_in.is_quantized) or any_prod_fused_had) and shard_el >= 64 and (shard_el % 64) == 0 and ((ck in ("allreduce", "reducescatter") and mk_str == "c0_sum") or ck in ("broadcast", "p2p"))
         dp_wc = str(op_a.get("dp_wire_codec") or "").strip().lower()
         inter_lks = [lk for lk in eff_fab.links if not lk.is_intra_node] or list(eff_fab.links)
-        if not inter_lks: raise ValueError(f"InterconnectFabric {eff_fab.name!r} has no links for collective op {op.op_id!r}")
+        if not inter_lks: raise ValueError(f"InterconnectFabric {eff_fab.fabric_id!r} has no links for collective op {op.op_id!r}")
         fab_bw = max(0.1, sum(float(lk.effective_bw_gbs()) for lk in inter_lks) / len(inter_lks))
         fab_lat = max((float(lk.latency_us) for lk in inter_lks), default=float(eff_caps.hop_alpha_us))
         wc_cands = _wire_codec_candidates_for_link(
@@ -1961,6 +1949,11 @@ def compile_to_solved_tile_graph(
     final_ops: list[SolvedTileOp] = []; conv_cache: dict[tuple[str, EdgeReprState], str] = {}
     scale_edge_of: dict[str, str] = {}; hi_edge_of: dict[str, str] = {}; seam_ctr = 0
 
+    def _packed_shape(sh: tuple[int, ...], el: int, rp_r: int) -> tuple[tuple[int, ...], int]:
+        if rp_r <= 1: return sh, el
+        pk_sh = (*sh[:-2], (int(sh[-2]) + rp_r - 1) // rp_r, int(sh[-1])) if len(sh) >= 2 else (((el + rp_r - 1) // rp_r),)
+        return pk_sh, int(math.prod(max(1, int(d)) for d in pk_sh))
+
     def _emit_seam(inp: str, cur_st: EdgeReprState, tgt_st: EdgeReprState, csh: tuple[int, ...], cel: int, cid: str, ce: str, extra_md: list[tuple[str, Any]], extra_attrs: list[tuple[str, Any]], *, override_us: float | None = None, add_row_scale: bool = False) -> str:
         s_rows = max(1, int(math.prod(csh[:-1]))) if len(csh) >= 2 else 1
         s_cols = max(1, int(csh[-1])) if csh else max(1, int(cel))
@@ -1973,12 +1966,7 @@ def compile_to_solved_tile_graph(
             se = f"{ce}__row_scale"; seam_outs = (ce, se); scale_edge_of[ce] = se
             eshape[se], eelems[se], estate[se], eprod[se], eprod_us[se], eis_w[se] = (s_rows,), s_rows, STD_F32_STATE, cid, sus, False
         final_ops.append(SolvedTileOp(cid, "repr_convert", ssolved, (inp,), seam_outs, cur_st, tgt_st, splan.lowering_isa, splan, (), True, cur_st, tgt_st, sus, None, tuple(extra_attrs)))
-        if tgt_st.radix_pack[0] > 1:
-            rp_r = int(tgt_st.radix_pack[0])
-            pk_sh = (*csh[:-2], (int(csh[-2]) + rp_r - 1) // rp_r, int(csh[-1])) if len(csh) >= 2 else (((cel + rp_r - 1) // rp_r),)
-            eshape[ce], eelems[ce] = pk_sh, int(math.prod(max(1, int(d)) for d in pk_sh))
-        else:
-            eshape[ce], eelems[ce] = csh, cel
+        eshape[ce], eelems[ce] = _packed_shape(csh, cel, int(tgt_st.radix_pack[0]))
         estate[ce], eprod[ce], eprod_us[ce], eis_w[ce] = tgt_st, cid, sus, False
         return ce
 
@@ -2021,12 +2009,7 @@ def compile_to_solved_tile_graph(
         for onm in raw_out_names:
             osh, oel = _infer_edge_shape_and_elems(onm, mg.values, sp)
             s_rows = max(1, int(math.prod(osh[:-1]))) if len(osh) >= 2 else max(1, int(sp.batch * sp.m))
-            if eo.radix_pack[0] > 1 and (sp.op_kind == "rms_norm" or sp.op_kind in _POINTWISE_LIFT_OPS):
-                rp_r = int(eo.radix_pack[0])
-                pk_sh = (*osh[:-2], (int(osh[-2]) + rp_r - 1) // rp_r, int(osh[-1])) if len(osh) >= 2 else (((oel + rp_r - 1) // rp_r),)
-                eshape[onm], eelems[onm] = pk_sh, int(math.prod(max(1, int(d)) for d in pk_sh))
-            else:
-                eshape[onm], eelems[onm] = osh, oel
+            eshape[onm], eelems[onm] = _packed_shape(osh, oel, int(eo.radix_pack[0]) if (sp.op_kind == "rms_norm" or sp.op_kind in _POINTWISE_LIFT_OPS) else 1)
             ov = mg.values.get(onm)
             estate[onm], eprod[onm], eprod_us[onm], eis_w[onm] = (_infer_external_value_state(ov) if (sp.op_kind in _INDEX_MAP_OPS and ov is not None) else eo), sp.node_id, est_idx[u], False
             if eo.is_i8 and (sp.op_kind == "rms_norm" or sp.op_kind in _POINTWISE_LIFT_OPS):
