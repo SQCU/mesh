@@ -306,9 +306,12 @@ class Mesh0AotSession:
 
         c = self.caps
         live_caps = DmaDriverCaps(
-            int(c.page_bytes), int(c.bulk_stride_pages), int(self.num_slots), int(self.num_slots), int(self.gen_slots),
-            int(c.lane_wr_depth), int(c.max_row_strips), max(0.1, float(c.hop_alpha_us)),
-            max(0.001, float(c.doorbell_alpha_us)), max(0.5, float(c.db_gather_alpha_us)),
+            page_bytes=int(c.page_bytes), bulk_stride_pages=int(c.bulk_stride_pages),
+            direct_ring_slots=int(self.num_slots), gpu_ring_slots=int(self.num_slots), gen_slots=int(self.gen_slots),
+            lane_wr_depth=int(c.lane_wr_depth), max_row_strips=int(c.max_row_strips),
+            hop_alpha_us=max(0.1, float(c.hop_alpha_us)),
+            doorbell_alpha_us=max(0.001, float(c.doorbell_alpha_us)),
+            db_gather_alpha_us=max(0.5, float(c.db_gather_alpha_us)),
         )
         stat = probe_live_mesh0_stat()
         smap = (stat.get("map") or {}) if (isinstance(stat, dict) and stat.get("up")) else {}
