@@ -13,9 +13,13 @@ import math
 from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace as dc_replace
+from functools import lru_cache
 from typing import Any
 
-from .abi_schema import AtomId, BasisKind, CodecDescriptor, ScaleFmt, WIRE_CODEC_PAGE_SPEC
+from .abi_schema import (
+    AtomId, BasisKind, CodecDescriptor, ScaleFmt, WIRE_CODEC_PAGE_SPEC,
+    is_compressed_wire_codec, resolve_wire_page_spec,
+)
 from .algebra import RED_SUM_F32, REGISTRY as ALGEBRA_REGISTRY
 from .basis_gauge_types import (
     FWHT64_BASIS_TYPE, IDENTITY_BASIS_TYPE, UNIT_GAUGE_TYPE, AlgebraicFrame, BasisGaugeTypeError,
@@ -30,9 +34,11 @@ from .codec_algebra import (
     IDENTITY_BASIS, AtomKind, BlockSplitSum, CodecAtom, CodecExpr, DataDomain, DiagonalGauge,
     KVCacheCodec, OrthoBasis, OrthoKind, OrthoWrap, RAD_FWHT64_BASIS, RecurrentCarryCodec,
     ResidualCode, SparseOutlierSplit, StreamLutCode, SubspaceSplitSum, WireCodecExpr,
-    antithetic_fwht64_basis, effective_bpe, evaluate_codec_expr, evaluate_operator_moments,
-    infer_wire_codec_expr, lower_expr_to_descriptor,
+    antithetic_fwht64_basis, codec_expr_structure, codec_expr_to_wire_codec_name, effective_bpe,
+    evaluate_codec_expr, evaluate_operator_moments, infer_wire_codec_expr,
+    lower_expr_to_descriptor, synthesize_codec_frontier, unwrap_codec_transforms,
 )
+from .topology import DirectedLink
 from .contract_ir import EpilogueSpec, MixedTensorDomain, StreamingSoftmaxContract, TensorAtom, TensorContract, row_major_strides
 from .hardware_model import ClusterGraph, DmaDriverCaps, HwOperand, NodeArch, TransportProfile, isa_engine_id
 from .numerics_ir import (
@@ -979,26 +985,22 @@ def _evaluate_node_choices(
         is_fwht64_bf16_exit = out_state.is_fwht64 and out_state.is_bf16
         is_fwht64_exit = is_fwht64_i8_exit or is_fwht64_bf16_exit
         can_comp = in_state.is_bf16 and spec.wire_hadamard_legal and spec.out_elems >= 64 and (spec.out_elems % 64) == 0 and ((ck in ("allreduce", "reducescatter") and mk_str == "c0_sum") or ck in ("broadcast", "p2p"))
-        if is_fwht64_exit:
-            if not can_comp: return []
-            wc_cands: tuple[str, ...] = ((pinned_wc,) if pinned_wc in ("had8", "had6_pk") else ()) if pinned_wc is not None else (("had8", "had6_pk") if max_wire_kl > 0.0 else ())
-        elif out_state.is_fwht64:
+        if out_state.is_fwht64 and not is_fwht64_exit:
             return []
-        elif pinned_wc is not None:
-            wc_cands = (pinned_wc,)
-        elif can_comp and max_wire_kl > 0.0:
-            wc_cands = ("bf16", "had8", "had6_pk")
-        else:
-            wc_cands = ("fp32",) if in_state.is_f32 else ("bf16",)
+        wc_cands = _wire_codec_candidates_for_link(
+            lbw_gbs=lbw, llat_us=llat, n_elems=spec.out_elems, elem_b=elem_b,
+            max_wire_kl=max_wire_kl, can_comp=can_comp, pinned_wc=pinned_wc,
+            is_fwht64_exit=is_fwht64_exit,
+        )
         dram_bw, bp, pg_b = _eff_dram_bytes_per_us(node), max(1, int(caps.bulk_stride_pages)), max(1, int(caps.page_bytes))
         x_opts: list[tuple[OpNodeLoweringChoice, float]] = []
         for cand_wc in wc_cands:
-            c_is_comp = cand_wc in ("had8", "had6_pk")
+            c_is_comp = is_compressed_wire_codec(cand_wc)
             if c_is_comp:
-                bpp = WIRE_CODEC_PAGE_SPEC[cand_wc][0]
+                bpp = resolve_wire_page_spec(cand_wc, page_bytes=pg_b)[0]
                 n_pg = max(1, (max(1, (max(1, spec.out_elems) + 63) // 64) + bpp - 1) // bpp)
                 wb = float(n_pg * pg_b)
-                c_wce = infer_wire_codec_expr(cand_wc, -1.0, "fwht64")
+                c_wce = infer_wire_codec_expr(cand_wc)
                 we_inf = WireCodecExpr(c_wce, link_gbs=1e9, latency_us=0.0, pipelined=True)
                 _, _, c_kl, c_enc_us = evaluate_codec_expr(we_inf, m=1, n=max(64, spec.out_elems), k=64, node_arch=node, basis_hoisted=in_state.is_fwht64, depth_L=1)
                 if pinned_wc is None and float(c_kl) > max_wire_kl + 1e-12: continue
@@ -1096,7 +1098,7 @@ def _feasible_output_states(spec: _NodeSpec, in_state: EdgeReprState, candidates
         ck, mk_str, max_wire_kl, raw_wc, raw_wce = _transfer_node_meta(spec)
         elem_b = 4 if in_state.is_f32 else 2
         _, _, pinned_wc = _resolve_wire_codec_pin(raw_wc, raw_wce, in_state, elem_b)
-        can_had_exit = in_state.is_bf16 and spec.wire_hadamard_legal and spec.out_elems >= 64 and (spec.out_elems % 64) == 0 and ((ck in ("allreduce", "reducescatter") and mk_str == "c0_sum") or ck in ("broadcast", "p2p")) and (pinned_wc in ("had8", "had6_pk") or (pinned_wc is None and max_wire_kl > 0.0))
+        can_had_exit = in_state.is_bf16 and spec.wire_hadamard_legal and spec.out_elems >= 64 and (spec.out_elems % 64) == 0 and ((ck in ("allreduce", "reducescatter") and mk_str == "c0_sum") or ck in ("broadcast", "p2p")) and ((pinned_wc is not None and _is_hadamard_wire_codec(pinned_wc)) or (pinned_wc is None and max_wire_kl > 0.0))
         if can_had_exit:
             if int(spec.n) == 64 and any(s.is_fwht64 and s.is_i8 and not s.is_radix_packed and not s.has_outlier_split for s in candidates):
                 outs.append(HAD64_I8_STATE)
@@ -1237,15 +1239,15 @@ def solve_graph_lowering_plan(
                     s_ho = node.engine_handoff_us(src_eng, u_eng, int(round(e.num_elems * src_st.bytes_per_elem)))
                     ssum += s_seam + s_ho
                     if sp_u.op_kind == "transfer" and ssp.op_kind in _LINEAR_C0_OPS and len(out_by_src[e.src_idx]) == 1 and len(inc) == 1 and s_seam <= 1e-9 and node.engine_supports_doorbell(src_eng, "dma_nhi"):
-                        if chu.wire_codec in ("had8", "had6_pk") and (int(ssp.n) % 64) == 0 and (p_bn % 64) == 0:
+                        if is_compressed_wire_codec(chu.wire_codec) and (int(ssp.n) % 64) == 0 and (p_bn % 64) == 0:
                             saved_us = float(node.launch_alpha_us) + (2.0 * float(e.num_elems) * 2.0) / dram_bw_dp
                             t_dur_eff = max(float(node.launch_alpha_us), t_dur - saved_us)
-                            bpp_c = WIRE_CODEC_PAGE_SPEC[chu.wire_codec][0]
+                            bpp_c = resolve_wire_page_spec(chu.wire_codec)[0]
                             strips = max(1, min(max(1, (int(ssp.m) + max(1, p_bm) - 1) // max(1, p_bm)), max_row_strips)) if ((p_bm * (int(ssp.n) // 64)) % bpp_c == 0) else 1
                             t_first = max(t_start, p_start + max(0.0, p_end - p_start) / float(strips) + s_ho)
                             pipelined_end = max(p_end + t_dur_eff / float(strips) + s_ho, t_first + t_dur_eff)
                             t_dur = t_dur_eff
-                        elif chu.wire_codec not in ("had8", "had6_pk"):
+                        elif not is_compressed_wire_codec(chu.wire_codec):
                             strips = max(1, min(max(1, (int(ssp.m) + max(1, p_bm) - 1) // max(1, p_bm)), max_row_strips))
                             t_first = max(t_start, p_start + max(0.0, p_end - p_start) / float(strips) + s_ho)
                             pipelined_end = max(p_end + t_dur / float(strips) + s_ho, t_first + t_dur)
@@ -1460,19 +1462,84 @@ def _cluster_to_interconnect_fabric(cluster: ClusterGraph, caps: DmaDriverCaps |
     return InterconnectFabric("cluster_fabric", tuple(links), dma_caps=caps, node_arches={int(nid): arch for nid, arch in cluster.nodes if isinstance(nid, int)})
 
 
+@lru_cache(maxsize=256)
+def _is_hadamard_wire_codec(wire_codec: str) -> bool:
+    return is_compressed_wire_codec(wire_codec) and any(
+        b.is_hadamard for b in unwrap_codec_transforms(infer_wire_codec_expr(wire_codec)).ortho_bases
+    )
+
+
+@lru_cache(maxsize=128)
+def _cached_wire_frontier_names(bw_q: int, lat_q: int, n_elems: int, kl_q: int, is_fwht64_exit: bool) -> tuple[str, ...]:
+    max_wire_kl = float(kl_q) * 1e-6
+    wire_link = DirectedLink(0, 1, 1, max(0.1, float(bw_q) * 0.1), max(0.0, float(lat_q) * 0.1))
+    cands: list[str] = [] if is_fwht64_exit else ["bf16"]
+    for fb in (False, True):
+        fr = synthesize_codec_frontier(
+            wire_link, max_bulk_bpe=4.5, allow_high_prec_fallback=fb,
+            depth_L=1, m=1, n=max(64, int(n_elems)), k=64,
+        )
+        for pt in fr:
+            if float(pt.kl) > max_wire_kl + 1e-12 or codec_expr_structure(pt.expr).requires_aot:
+                continue
+            nm = codec_expr_to_wire_codec_name(pt.expr)
+            if not is_compressed_wire_codec(nm):
+                continue
+            if is_fwht64_exit and not _is_hadamard_wire_codec(nm):
+                continue
+            if nm not in cands:
+                cands.append(nm)
+        if any(is_compressed_wire_codec(c) for c in cands):
+            break
+    return tuple(cands)
+
+
+def _wire_codec_candidates_for_link(
+    *, lbw_gbs: float, llat_us: float, n_elems: int, elem_b: int, max_wire_kl: float,
+    can_comp: bool, pinned_wc: str | None, is_fwht64_exit: bool, dp_wc: str = "",
+) -> tuple[str, ...]:
+    if is_fwht64_exit:
+        if not can_comp:
+            return ()
+        if pinned_wc is not None:
+            return (pinned_wc,) if _is_hadamard_wire_codec(pinned_wc) else ()
+        if dp_wc and _is_hadamard_wire_codec(dp_wc):
+            return (dp_wc,)
+        if max_wire_kl <= 0.0:
+            return ()
+    elif pinned_wc is not None:
+        return (pinned_wc,)
+    elif not (can_comp and max_wire_kl > 0.0):
+        return ("fp32",) if elem_b == 4 else ("bf16",)
+    cands = list(_cached_wire_frontier_names(
+        max(1, int(round(float(lbw_gbs) * 10.0))),
+        max(0, int(round(float(llat_us) * 10.0))),
+        max(64, int(n_elems)),
+        max(1, int(round(float(max_wire_kl) * 1e6))),
+        bool(is_fwht64_exit),
+    ))
+    if dp_wc and (dp_wc in ("bf16", "fp32") or is_compressed_wire_codec(dp_wc)) and (not is_fwht64_exit or _is_hadamard_wire_codec(dp_wc)) and dp_wc not in cands:
+        cands.append(dp_wc)
+    if not cands:
+        return () if is_fwht64_exit else (("fp32",) if elem_b == 4 else ("bf16",))
+    return tuple(cands)
+
+
 def _resolve_wire_codec_pin(raw_wc: Any, raw_wce: Any, in_state: EdgeReprState, elem_b: int) -> tuple[float, bool, str | None]:
     if isinstance(raw_wc, str) and raw_wc.strip():
         wl = raw_wc.strip().lower()
+        if wl in ("auto", "default", "none"): return (max(0.25, float(in_state.bytes_per_elem)), bool(in_state.is_quantized), None)
         if wl in ("bf16", "f16", "fp16"): return (2.0, False, "bf16")
         if wl in ("f32", "fp32", "i32", "u32"): return (4.0, False, "fp32")
-        inf = infer_wire_codec_expr(wl, -1.0, "fwht64" if (wl in ("had8", "had6_pk") or "had" in wl) else "id")
+        inf = infer_wire_codec_expr(wl)
         ratio = max(0.25, float(effective_bpe(inf)) / 8.0)
-        if wl in ("had8", "had6_pk"): return (ratio, True, wl)
+        if is_compressed_wire_codec(wl): return (ratio, True, codec_expr_to_wire_codec_name(inf))
         lw = _codec_leaf(inf)
         return (ratio, not (isinstance(lw, CodecAtom) and lw.kind in (AtomKind.BF16, AtomKind.FP32)), "bf16" if elem_b == 2 else "fp32")
     if isinstance(raw_wce, CodecExpr):
+        nm = codec_expr_to_wire_codec_name(raw_wce)
         lw = _codec_leaf(raw_wce)
-        pinned = "had8" if (isinstance(lw, CodecAtom) and lw.kind == AtomKind.INT8) else ("had6_pk" if (isinstance(lw, CodecAtom) and lw.kind == AtomKind.INT6) else ("fp32" if elem_b == 4 else "bf16"))
+        pinned = nm if is_compressed_wire_codec(nm) else ("fp32" if elem_b == 4 else "bf16")
         return (max(0.25, float(effective_bpe(raw_wce)) / 8.0), not (isinstance(lw, CodecAtom) and lw.kind in (AtomKind.BF16, AtomKind.FP32)), pinned)
     return (max(0.25, float(in_state.bytes_per_elem)), bool(in_state.is_quantized), None)
 
@@ -1573,24 +1640,24 @@ def _solve_collective_plans_into_ledger(
         any_prod_fused_had = any(has_fused_prod and (cols % 64) == 0 and (p_tn % 64) == 0 for _, _, _, p_tn, _ in prod_cands)
         can_comp = elem_b == 2 and (not bool(st_in.is_quantized) or any_prod_fused_had) and shard_el >= 64 and (shard_el % 64) == 0 and ((ck in ("allreduce", "reducescatter") and mk_str == "c0_sum") or ck in ("broadcast", "p2p"))
         dp_wc = str(op_a.get("dp_wire_codec") or "").strip().lower()
-        if out_is_fwht64_exit:
-            wc_cands: tuple[str, ...] = (pinned_wc,) if pinned_wc in ("had8", "had6_pk") else ((dp_wc,) if dp_wc in ("had8", "had6_pk") else ("had8", "had6_pk"))
-        elif pinned_wc is not None:
-            wc_cands = (pinned_wc,)
-        elif can_comp and max_wire_kl > 0.0:
-            wc_cands = ("bf16", "had8", "had6_pk")
-        else:
-            wc_cands = ("fp32",) if elem_b == 4 else ("bf16",)
+        inter_lks = [lk for lk in eff_fab.links if not lk.is_intra_node] or list(eff_fab.links)
+        fab_bw = max(0.1, sum(float(lk.effective_bw_gbs()) for lk in inter_lks) / max(1, len(inter_lks))) if inter_lks else 9.48
+        fab_lat = max((float(lk.latency_us) for lk in inter_lks), default=float(eff_caps.hop_alpha_us))
+        wc_cands = _wire_codec_candidates_for_link(
+            lbw_gbs=fab_bw, llat_us=fab_lat, n_elems=shard_el, elem_b=elem_b,
+            max_wire_kl=max_wire_kl, can_comp=can_comp, pinned_wc=pinned_wc,
+            is_fwht64_exit=out_is_fwht64_exit, dp_wc=dp_wc,
+        ) or (("fp32",) if elem_b == 4 else ("bf16",))
         dram_bw_c = _eff_dram_bytes_per_us(node)
         best_cexec, best_wc, best_fused, best_prod_plan, best_key = None, wc_cands[0], False, (prod_op.plan if prod_op is not None else None), (float("inf"), float("inf"))
         for p_plan, p_us, p_tm, p_tn, p_grow in prod_cands:
             p_can_fused_had = bool(has_fused_prod and (cols % 64) == 0 and (p_tn % 64) == 0)
             for cand_wc in wc_cands:
-                c_is_comp = cand_wc in ("had8", "had6_pk")
-                c_wce = infer_wire_codec_expr(cand_wc, -1.0, "fwht64") if c_is_comp else None
+                c_is_comp = is_compressed_wire_codec(cand_wc)
+                c_wce = infer_wire_codec_expr(cand_wc) if c_is_comp else None
                 c_ratio = max(0.25, float(effective_bpe(c_wce)) / 8.0) if c_wce is not None else (wire_ratio if pinned_wc is not None else float(elem_b))
                 c_packed, c_fused = (True if c_is_comp else (is_packed_wire if pinned_wc is not None else False)), (p_can_fused_had if c_is_comp else has_fused_prod)
-                c_allow_strips = c_fused and ((not c_is_comp) or ((p_tm * (cols // 64)) % WIRE_CODEC_PAGE_SPEC[cand_wc][0] == 0))
+                c_allow_strips = c_fused and ((not c_is_comp) or ((p_tm * (cols // 64)) % resolve_wire_page_spec(cand_wc)[0] == 0))
                 eff_in_b = in_b if (c_is_comp or not c_packed) else max(1, int(round(rows * cols * c_ratio)))
                 cand_plan = solve_collective_execution_plan(rows=rows, cols=cols, elem_bytes=elem_b, wire_ratio=c_ratio, is_packed_wire=c_packed, grid_row=(p_grow if c_fused else 1), producer_compute_us=p_us, fabric=eff_fab, participants=eff_parts, rank=int(rank), node_arches=peer_arches, dma_caps=eff_caps, remaining_ring_slots=rem_slots, allow_factorize=(not c_fused and ck == "allreduce"), allow_strips=c_allow_strips, collective_kind=ck, root_rank=root_r, src_rank=src_r, dst_rank=dst_r, in_bytes=eff_in_b, out_bytes=eff_out_b, forced_strip_count=(eff_forced_s if c_allow_strips else (1 if c_fused and c_is_comp else None)), wire_codec=cand_wc)
                 t_codec_us, c_kl = 0.0, 0.0
@@ -1625,7 +1692,7 @@ def _solve_collective_plans_into_ledger(
         if p.op_id not in xfer_meta or c.op_id not in xfer_meta: continue
         if not (p.out_edges and c.in_edges and p.out_edges[0] == c.in_edges[0] and p.out_edges[0] not in out_edge_set and edge_consumers.get(p.out_edges[0], 0) == 1): continue
         pck, p_nst, pwc = xfer_meta[p.op_id]; cck, c_nst, cwc = xfer_meta[c.op_id]
-        if p_nst == 1 and c_nst == 1 and pwc == cwc and ((pwc in ("had8", "had6_pk") and pck == "allreduce" and cck == "allreduce") or (pwc not in ("had8", "had6_pk") and pck in ("allreduce", "reducescatter", "allgather", "all_to_all") and cck in ("allreduce", "allgather"))):
+        if p_nst == 1 and c_nst == 1 and pwc == cwc and ((is_compressed_wire_codec(pwc) and pck == "allreduce" and cck == "allreduce") or ((not is_compressed_wire_codec(pwc)) and pck in ("allreduce", "reducescatter", "allgather", "all_to_all") and cck in ("allreduce", "allgather"))):
             ledger = ledger.with_property("chained_transfer", c.op_id, p.op_id, producer="graph_lowering_dp._solve_collective_plans_into_ledger", consumer_scope=SCOPE_EXECUTION_BACKEND, derived_from=(("collective_execution", p.op_id), ("collective_execution", c.op_id), ("wire_codec", p.op_id), ("wire_codec", c.op_id)), allow_refine=True)
     return ledger
 

@@ -8,7 +8,7 @@ from enum import Enum
 from itertools import combinations, permutations
 import math
 from typing import Any, Mapping, Optional, Sequence
-from .abi_schema import WIRE_CODEC_PAGE_SPEC
+from .abi_schema import WIRE_CODEC_PAGE_SPEC, is_compressed_wire_codec, resolve_wire_page_spec
 from .algebra import ALG_C0_COMM, ALG_C2_INTERVAL, RED_SUM_F32, RED_SUM_HAD_I6, RED_SUM_HAD_I8, AlgebraicOp
 from .basis_gauge_types import SyncEdge, SyncTypestateError, verify_solved_sync_edges as _verify_sync_edges_bg
 from .codec_algebra import (
@@ -564,8 +564,8 @@ def _build_stage_flow_slices(
 
 def _wire_codec_shard_pages(raw_bytes: int, elem_bytes: int, wire_codec: str, page_bytes: int) -> int:
     wc = str(wire_codec or "bf16").strip().lower()
-    if wc in ("had8", "had6_pk"):
-        bpp = WIRE_CODEC_PAGE_SPEC[wc][0]
+    if is_compressed_wire_codec(wc):
+        bpp = resolve_wire_page_spec(wc, page_bytes=max(1, int(page_bytes)))[0]
         return max(1, (max(1, (max(1, int(raw_bytes) // max(1, int(elem_bytes))) + 63) // 64) + bpp - 1) // bpp)
     return max(1, (max(1, int(raw_bytes)) + max(1, int(page_bytes)) - 1) // max(1, int(page_bytes)))
 
@@ -581,7 +581,7 @@ def solve_collective_execution_plan(
 ) -> CollectiveExecutionPlan:
     """Backend-agnostic AOT collective & streaming-tile polytope solver for any world size W >= 2."""
     ck, wc_norm = str(collective_kind or "allreduce").strip().lower(), str(wire_codec or "bf16").strip().lower()
-    is_comp_wc, eb = wc_norm in ("had8", "had6_pk"), max(1, int(elem_bytes))
+    is_comp_wc, eb = is_compressed_wire_codec(wc_norm), max(1, int(elem_bytes))
     ws, pn, my_r = len(participants), [int(p.node_id) for p in participants], max(0, min(int(rank), max(0, len(participants) - 1)))
     row_bytes_v = max(1, int(cols) * eb)
     tot_in_b = int(in_bytes) if in_bytes is not None else max(1, int(rows) * row_bytes_v)

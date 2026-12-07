@@ -825,7 +825,7 @@ def _emit_vec_pub_flush_ir(
     )
 
 
-_PUBLISH_WIRE_CODECS = frozenset({"bf16", "had8", "had6_pk"})
+from .abi_schema import is_compressed_wire_codec as _is_compressed_wire_codec
 _AIR_DT_MAP: Dict[str, Tuple[str, str, int]] = {
     "u8": ("u8", "i8", 1), "i8": ("i8", "i8", 1), "f16": ("half", "half", 2),
     "bf16": ("bfloat", "bfloat", 2), "u16": ("i16", "i16", 2), "u32": ("i32", "i32", 4), "f32": ("float", "float", 4),
@@ -1062,8 +1062,8 @@ class AirModuleBuilder:
     ) -> AirKernelSpec:
         """Compositional 6-stage NAX GEMM builder: Act ⊗ Weight ⊗ InnerMMA ⊗ WindowExtract ⊗ Epilogue ⊗ Publish."""
         pwc = str(publish_wire_codec or "bf16").strip().lower()
-        if pwc not in _PUBLISH_WIRE_CODECS:
-            raise ValueError(f"Unsupported publish_wire_codec={publish_wire_codec!r}; expected one of {sorted(_PUBLISH_WIRE_CODECS)}")
+        if pwc != "bf16" and not _is_compressed_wire_codec(pwc):
+            raise ValueError(f"Unsupported publish_wire_codec={publish_wire_codec!r}; expected 'bf16' or a compressed CodecExpr wire codec")
         if pack_mode not in ("1x1", "1x2", "2x2"):
             raise ValueError(f"Unsupported pack_mode={pack_mode!r}; expected '1x1', '1x2', or '2x2'")
         if weight_mode not in ("direct", "fast_i8_tg", "micro_tg_i8", "micro_tg_bf16"):
@@ -1131,7 +1131,7 @@ class AirModuleBuilder:
         vec_pub = pub_mode and (not accum_out) and ((N % 4) == 0) and ((LN % 4) == 0) and ((n_col_offset % 4) == 0)
         if pwc == "bf16" and plan is not None and hasattr(plan, "vec_pub") and not bool(plan.vec_pub) and k_hi_i == 0 and sb_bytes == 0:
             vec_pub = False
-        if pwc in ("had8", "had6_pk") and pub_mode and (not vec_pub or (LN % 64) != 0 or (N % 64) != 0):
+        if _is_compressed_wire_codec(pwc) and pub_mode and (not vec_pub or (LN % 64) != 0 or (N % 64) != 0):
             raise ValueError(f"publish_wire_codec={pwc!r} requires pub_mode with 64-aligned LN={LN} and N={N}")
         if vec_pub:
             extra_pub_sram = 0 if (k_hi_i > 0 or (sb_bytes >= LM * LN * 2)) else (LM * LN * 2 - sb_bytes)

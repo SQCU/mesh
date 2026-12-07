@@ -249,7 +249,8 @@ def build_transfer_plan_lookup(solved: SolvedTileGraph, *, world_size: int = 1, 
                 pwc, cwc = str(solved.solver_ledger.get("wire_codec", p.op_id) or "bf16").lower(), str(solved.solver_ledger.get("wire_codec", c.op_id) or "bf16").lower()
                 if (p_ex is None or len(p_ex.stages) == 1) and (c_ex is None or len(c_ex.stages) == 1) and pwc == cwc:
                     pck, cck = extract_transfer_spec(p, solved, rank=rank, world_size=world_size)[0], extract_transfer_spec(c, solved, rank=rank, world_size=world_size)[0]
-                    if (pwc in ("had8", "had6_pk") and pck == "allreduce" and cck == "allreduce") or (pwc not in ("had8", "had6_pk") and pck in ("allreduce", "reducescatter", "allgather", "all_to_all") and cck in ("allreduce", "allgather")):
+                    from .abi_schema import is_compressed_wire_codec
+                    if (is_compressed_wire_codec(pwc) and pck == "allreduce" and cck == "allreduce") or ((not is_compressed_wire_codec(pwc)) and pck in ("allreduce", "reducescatter", "allgather", "all_to_all") and cck in ("allreduce", "allgather")):
                         chained[c.op_id] = p.op_id
     return TransferPlanLookup(fused_prod, chained, frozenset(chained.values()))
 

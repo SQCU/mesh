@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import ast
 import ctypes
+from functools import lru_cache
 import re
 import sys
 import time
@@ -36,6 +37,36 @@ WIRE_CODEC_PAGE_SPEC: dict[str, tuple[int, int, int, float]] = {
     "had8": (MESH_HAD_I8_BLKS_PAGE, MESH_HAD_I8_BLK_ELEMS, MESH_HAD_I8_BLKS_PAGE * MESH_HAD_I8_BLK_ELEMS, round((MESH_PAGE_BYTES * 8.0) / float(MESH_HAD_I8_BLKS_PAGE * MESH_HAD_I8_BLK_ELEMS), 4)),
     "had6_pk": (MESH_HAD_I6_BLKS_PAGE, (MESH_HAD_I6_BLK_ELEMS * 6) // 8, MESH_HAD_I6_BLKS_PAGE * ((MESH_HAD_I6_BLK_ELEMS * 6) // 8), round((MESH_PAGE_BYTES * 8.0) / float(MESH_HAD_I6_BLKS_PAGE * MESH_HAD_I6_BLK_ELEMS), 4)),
 }
+
+_UNCOMPRESSED_WIRE_NAMES = frozenset({"", "bf16", "bfloat16", "fp32", "f32", "float32", "raw", "auto", "none", "identity"})
+
+
+@lru_cache(maxsize=256)
+def is_compressed_wire_codec(wire_codec: str) -> bool:
+    wc = str(wire_codec or "").strip().lower()
+    if wc in _UNCOMPRESSED_WIRE_NAMES:
+        return False
+    if wc in WIRE_CODEC_PAGE_SPEC:
+        return True
+    from .codec_algebra import codec_expr_structure, effective_bpe, infer_wire_codec_expr
+    expr = infer_wire_codec_expr(wc)
+    return float(effective_bpe(expr)) < 16.0 and not codec_expr_structure(expr).requires_aot
+
+
+@lru_cache(maxsize=256)
+def resolve_wire_page_spec(wire_codec: str, page_bytes: int = MESH_PAGE_BYTES) -> tuple[int, int, int, float]:
+    wc = str(wire_codec or "bf16").strip().lower()
+    if page_bytes == MESH_PAGE_BYTES and wc in WIRE_CODEC_PAGE_SPEC:
+        return WIRE_CODEC_PAGE_SPEC[wc]
+    if wc in ("bf16", "bfloat16"):
+        return (max(1, page_bytes // 128), 128, 0, 16.0)
+    if wc in ("fp32", "f32", "float32"):
+        return (max(1, page_bytes // 256), 256, 0, 32.0)
+    from .codec_algebra import infer_wire_codec_expr
+    from .codec_micro_ir import codec_page_layout
+    lay = codec_page_layout(infer_wire_codec_expr(wc), page_bytes=page_bytes)
+    sc_off = next((off for nm, _dt, _bb, off, _al in lay.stream_specs if "scale" in nm), 0)
+    return (lay.blocks_per_page, lay.block_bytes, sc_off, lay.effective_bpe)
 
 # 1. Canonical MeshIR Buffer / Dtype / Wire / Elementwise / Op ABI Constants
 MG_BUF_WEIGHT = 0; MG_BUF_ARENA = 1; MG_BUF_STATE = 2; MG_BUF_VIEW = 3; MG_BUF_TRANSIENT = 4; MG_BUF_PAGETABLE = 5
@@ -788,7 +819,7 @@ __all__ = sorted({
     "CANONICAL_CTYPES_MAP", "CODEC_DESC_MAGIC", "CodecDescriptor", "EDGE_BUFFER_ALIGN_BYTES", "FractionalRoPEGeometry",
     "LutKind", "MESH_HAD_I6_BLK_BYTES", "MESH_HAD_I6_BLK_ELEMS", "MESH_HAD_I6_BLKS_PAGE", "MESH_HAD_I8_BLK_BYTES",
     "MESH_HAD_I8_BLK_ELEMS", "MESH_HAD_I8_BLKS_PAGE", "MESH_PAGE_BYTES", "MESH_TILE_QUANTUM", "METAL_HEADER_STRUCT_SPECS",
-    "WIRE_CODEC_PAGE_SPEC", "MG_OP_MACRO_DOMAINS", "MG_TILE_AWAIT_FOLD_DESC_SPEC", "MG_TILE_FLAG_AUX_WELFORD3",
+    "WIRE_CODEC_PAGE_SPEC", "is_compressed_wire_codec", "resolve_wire_page_spec", "MG_OP_MACRO_DOMAINS", "MG_TILE_AWAIT_FOLD_DESC_SPEC", "MG_TILE_FLAG_AUX_WELFORD3",
     "MG_TILE_FLAG_SPIN_WAIT", "MG_TILE_PUBLISH_DESC_SPEC", "MatmulTileFactorization", "MgOpParityReport",
     "MgTileAwaitFoldDesc", "MgTilePublishDesc", "NON_FWHT_MONOID_OPS", "PodFieldSpec", "PodStructSpec",
     "ROPE_CODE_TO_LAYOUT", "ROPE_LAYOUT_CONTIGUOUS_NEOX", "ROPE_LAYOUT_INTERLEAVED", "ROPE_LAYOUT_PROPORTIONAL_NEOX",
