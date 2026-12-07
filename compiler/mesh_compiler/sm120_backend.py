@@ -71,20 +71,12 @@ class UnsupportedMeshIROpError(RuntimeError):
 
 def _bind_cdll_symbols(lib: ctypes.CDLL, specs: Mapping[str, tuple[list[Any], Any]]) -> ctypes.CDLL:
     for sym, (at, rt) in specs.items():
-        if hasattr(lib, sym):
-            fn = getattr(lib, sym)
-            fn.argtypes, fn.restype = at, rt
+        if hasattr(lib, sym): fn = getattr(lib, sym); fn.argtypes, fn.restype = at, rt
     return lib
 
-
 def load_sm120_ep_ipc_lib(lib_path: str | Path | None = None) -> ctypes.CDLL:
-    """Locate, load, and bind ``libsm120_ep_ipc.so`` for SM120 tile-crossing graph ops."""
     here = Path(__file__).resolve().parent
-    cands = [
-        *([Path(lib_path)] if lib_path is not None else ()),
-        *([Path(os.environ["SM120_EP_IPC_LIB"])] if os.environ.get("SM120_EP_IPC_LIB") else ()),
-        here / "libsm120_ep_ipc.so", here / "csrc" / "libsm120_ep_ipc.so", Path("/usr/local/lib/libsm120_ep_ipc.so"),
-    ]
+    cands = [*([Path(lib_path)] if lib_path is not None else ()), *([Path(os.environ["SM120_EP_IPC_LIB"])] if os.environ.get("SM120_EP_IPC_LIB") else ()), here / "libsm120_ep_ipc.so", here / "csrc" / "libsm120_ep_ipc.so", Path("/usr/local/lib/libsm120_ep_ipc.so")]
     if (chosen := next((p.resolve() for p in cands if p.is_file()), None)) is None:
         raise RuntimeError(f"Missing libsm120_ep_ipc.so; searched [{', '.join(str(p) for p in cands)}]")
     with _LIB_LOCK:
@@ -100,52 +92,31 @@ def load_sm120_ep_ipc_lib(lib_path: str | Path | None = None) -> ctypes.CDLL:
             })
         return _EP_IPC_LIB_CACHE[chosen]
 
-
-def _current_cuda_stream_ptr(device: torch.device) -> int:
-    return int(torch.cuda.current_stream(device).cuda_stream)
-
+def _current_cuda_stream_ptr(device: torch.device) -> int: return int(torch.cuda.current_stream(device).cuda_stream)
 
 def _find_nvcc(nvcc: str = "nvcc") -> str | None:
     return shutil.which(nvcc) or next((c for c in ("/usr/local/cuda/bin/nvcc", "/usr/local/cuda-13.3/bin/nvcc", "/usr/local/cuda-12.8/bin/nvcc") if Path(c).is_file()), None)
 
-
 def _build_cached_cuda_so(sources: Sequence[Path], name_prefix: str, *, extra_flags: Sequence[str] = (), output_path: str | Path | None = None, arch: str = "sm_120a", nvcc: str = "nvcc", force_rebuild: bool = False) -> Path:
     h = hashlib.sha256(f"{name_prefix}:{arch}:{extra_flags}".encode())
     for p in sources:
-        if not p.is_file():
-            raise FileNotFoundError(f"SM120 CUDA source not found: {p}")
-        h.update(p.name.encode())
-        h.update(p.read_bytes())
+        if not p.is_file(): raise FileNotFoundError(f"SM120 CUDA source not found: {p}")
+        h.update(p.name.encode()); h.update(p.read_bytes())
     out = Path(output_path).resolve() if output_path is not None else (_CACHE_DIR / f"{name_prefix}_{arch}_{h.hexdigest()[:16]}.so")
-    if out.is_file() and not force_rebuild:
-        return out
-    if (nvcc_bin := _find_nvcc(nvcc)) is None:
-        raise RuntimeError(f"nvcc not found; cannot build {out.name}")
+    if out.is_file() and not force_rebuild: return out
+    if (nvcc_bin := _find_nvcc(nvcc)) is None: raise RuntimeError(f"nvcc not found; cannot build {out.name}")
     out.parent.mkdir(parents=True, exist_ok=True)
-    num = arch.removeprefix("sm_").removeprefix("compute_")
-    tmp = out.with_suffix(f".{os.getpid()}.tmp.so")
+    num, tmp = arch.removeprefix("sm_").removeprefix("compute_"), out.with_suffix(f".{os.getpid()}.tmp.so")
     res = subprocess.run([nvcc_bin, "-O3", "--use_fast_math", f"-gencode=arch=compute_{num},code=sm_{num}", "--shared", "-Xcompiler", "-fPIC", *extra_flags, *(str(p) for p in sources), "-o", str(tmp)], capture_output=True, text=True, check=False)
-    if res.returncode != 0:
-        tmp.unlink(missing_ok=True)
-        raise RuntimeError(f"nvcc build failed ({res.returncode}):\n{res.stdout}\n{res.stderr}")
-    os.replace(tmp, out)
-    return out
-
+    if res.returncode != 0: tmp.unlink(missing_ok=True); raise RuntimeError(f"nvcc build failed ({res.returncode}):\n{res.stdout}\n{res.stderr}")
+    os.replace(tmp, out); return out
 
 def load_sm120_ops_lib(lib_path: str | Path | None = None, *, arch: str = "sm_120a", force_rebuild: bool = False) -> ctypes.CDLL:
-    """Load (or compile and cache) the zero-allocation ``libsm120_graph_exec.so`` runtime."""
     with _LIB_LOCK:
-        if lib_path is not None:
-            p = Path(lib_path).resolve()
-        elif (env_p := os.environ.get("SM120_OPS_LIB")) and Path(env_p).is_file():
-            p = Path(env_p).resolve()
-        else:
-            p = _build_cached_cuda_so((_GRAPH_EXEC_CU_PATH,), "libsm120_graph_exec", arch=arch, force_rebuild=force_rebuild)
+        p = Path(lib_path).resolve() if lib_path is not None else (Path(env_p).resolve() if ((env_p := os.environ.get("SM120_OPS_LIB")) and Path(env_p).is_file()) else _build_cached_cuda_so((_GRAPH_EXEC_CU_PATH,), "libsm120_graph_exec", arch=arch, force_rebuild=force_rebuild))
         if p not in _OPS_LIB_CACHE:
             for soname in ("libcuda.so.1", "libcuda.so"):
-                with contextlib.suppress(OSError):
-                    ctypes.CDLL(soname, mode=ctypes.RTLD_GLOBAL)
-                    break
+                with contextlib.suppress(OSError): ctypes.CDLL(soname, mode=ctypes.RTLD_GLOBAL); break
             vp, i32, rc = ctypes.c_void_p, ctypes.c_int32, ctypes.c_int
             _OPS_LIB_CACHE[p] = _bind_cdll_symbols(ctypes.CDLL(str(p)), {
                 "sm120_graph_create": ([vp, i32, vp, i32, i32, vp, vp, ctypes.c_int64, i32, vp, vp, i32, vp, i32], vp),
@@ -153,90 +124,43 @@ def load_sm120_ops_lib(lib_path: str | Path | None = None, *, arch: str = "sm_12
             })
         return _OPS_LIB_CACHE[p]
 
-
 def is_sm120_ops_backend_available(device: Any = None) -> bool:
     return bool(torch.cuda.is_available() and torch.cuda.get_device_capability(torch.device(device) if device is not None else torch.device("cuda"))[0] >= 12)
 
-
 @dataclass(frozen=True)
 class SM120CollectiveBinding:
-    """Verified TransferEdge CUDA-IPC / NVLink collective binding."""
-
-    op_index: int
-    kind: str
-    alg_class: int
-    red_op: int
-    wire_codec: str
-    native_push_symbol: str
-    native_wait_symbol: str
-    slot_in: int
-    slot_out: int
-    rows: int
-    cols: int
-    pipeline_tiles: int
-    est_exposed_comm_us: float
-    collective_schedule: tuple[Any, ...] = ()
-    fabric_schedule: Any = None
-    wire_codec_id: int = 3
-    monoid_op_id: int = 1
-    transfer_edge: Any = None
-
+    op_index: int; kind: str; alg_class: int; red_op: int; wire_codec: str; native_push_symbol: str; native_wait_symbol: str
+    slot_in: int; slot_out: int; rows: int; cols: int; pipeline_tiles: int; est_exposed_comm_us: float
+    collective_schedule: tuple[Any, ...] = (); fabric_schedule: Any = None; wire_codec_id: int = 3; monoid_op_id: int = 1; transfer_edge: Any = None
 
 @dataclass(frozen=True)
 class SM120SyncEventBinding:
-    """CUDA event record/wait binding lowered from a SolvedTileGraph SyncEdge."""
-
-    edge_id: str
-    producer_op: str
-    consumer_op: str
-    stream_src: int
-    stream_dst: int
-    event_handle: int = 0
-    sync_domain: str = ""
-    is_cross_engine: bool = False
-    is_cross_rank: bool = False
-
+    edge_id: str; producer_op: str; consumer_op: str; stream_src: int; stream_dst: int
+    event_handle: int = 0; sync_domain: str = ""; is_cross_engine: bool = False; is_cross_rank: bool = False
 
 @dataclass
 class _Sm120CuFuncEntry:
-    kernel_name: str
-    launch_desc: Any
-    arg_storage: tuple[Any, ...]
-    param_ptrs: Any
-    grid: tuple[int, int, int]
-    block: tuple[int, int, int]
-    smem_bytes: int
-    indirect_grid: IndirectGridSpec | None = None
-    launch_contract: Any = None
-    kernel_source: Any = None
-    compiled_kernel: Any = None
-    owned_cubin_module: int = 0
-    driver: Any = None
-
+    kernel_name: str; launch_desc: Any; arg_storage: tuple[Any, ...]; param_ptrs: Any
+    grid: tuple[int, int, int]; block: tuple[int, int, int]; smem_bytes: int
+    indirect_grid: IndirectGridSpec | None = None; launch_contract: Any = None
+    kernel_source: Any = None; compiled_kernel: Any = None; owned_cubin_module: int = 0; driver: Any = None
 
 def _make_op_desc(op_kind: int, *, flags: int = 0, in_slots: Sequence[int] = (), out_slots: Sequence[int] = (), u: Sequence[int] = (), f: Sequence[float] = ()) -> Any:
     desc = Sm120OpDesc()
     desc.op_kind, desc.flags, desc.num_in, desc.num_out = int(op_kind), int(flags), len(in_slots), len(out_slots)
-    for k in range(8):
-        desc.in_slots[k] = int(in_slots[k]) if k < len(in_slots) else -1
-    for k in range(4):
-        desc.out_slots[k] = int(out_slots[k]) if k < len(out_slots) else -1
-    for k, uv in enumerate(u[:8]):
-        desc.u[k] = int(uv)
-    for k, fv in enumerate(f[:4]):
-        desc.f[k] = float(fv)
+    for k in range(8): desc.in_slots[k] = int(in_slots[k]) if k < len(in_slots) else -1
+    for k in range(4): desc.out_slots[k] = int(out_slots[k]) if k < len(out_slots) else -1
+    for k, uv in enumerate(u[:8]): desc.u[k] = int(uv)
+    for k, fv in enumerate(f[:4]): desc.f[k] = float(fv)
     return desc
-
 
 def _pack_cu_func_slot_map(param_indices: Sequence[int], count: int) -> int:
     val = 0
     for k in range(count):
         pidx = 0xFF if (k >= len(param_indices) or int(param_indices[k]) < 0) else int(param_indices[k])
-        if pidx != 0xFF and pidx >= SM120_CU_FUNC_MAX_PARAMS:
-            raise ValueError(f"Param index {pidx} exceeds SM120_CU_FUNC_MAX_PARAMS={SM120_CU_FUNC_MAX_PARAMS}")
+        if pidx != 0xFF and pidx >= SM120_CU_FUNC_MAX_PARAMS: raise ValueError(f"Param index {pidx} exceeds SM120_CU_FUNC_MAX_PARAMS={SM120_CU_FUNC_MAX_PARAMS}")
         val |= (pidx & 0xFF) << (k * 8)
     return val - (1 << 64) if val >= (1 << 63) else val
-
 
 def _resolve_block_dim(src: Any, launch_contract: Any = None) -> tuple[int, int, int]:
     bd = getattr(launch_contract, "required_block_dim", None) if launch_contract is not None else None
@@ -245,84 +169,57 @@ def _resolve_block_dim(src: Any, launch_contract: Any = None) -> tuple[int, int,
         bd = raw_bd if (raw_bd is not None and len(raw_bd) == 3) else (128, 1, 1)
     return (max(1, int(bd[0])), max(1, int(bd[1])), max(1, int(bd[2])))
 
-
 def _normalize_kernel_role(role: str, kind: str, mon: str) -> str:
-    if role:
-        return role
-    if "splitk_s2" in kind or ("reduce" in kind and "splitk" in kind):
-        return "tc_splitk_s2"
-    if kind.startswith("tc_") and "gemm" in kind:
-        return "tc_gemm"
-    if kind in ("contract", "gemm", "linear"):
-        return "simt_gemm"
-    if kind in ("repr_convert", "tc_splitkv_fa_s1", "tc_splitkv_fa_s2", "tc_fa_bwd"):
-        return kind
-    if kind in ("recurrent_carry", "repr_convert_fwht64"):
-        return "recurrent_carry"
-    if kind.startswith("tc_fa") or kind in ("tc_paged_fa", "tc_dual_view_fa"):
-        return "tc_fa"
-    if kind == "online_softmax":
-        return "simt_softmax"
-    if mon == "online_lse" and ("split_s1" in kind or "split_s2" in kind):
-        return "online_lse_split_s1" if "split_s1" in kind else "online_lse_split_s2"
-    if kind in ("rms_norm", "rope", "welford", "online_lse") or kind.startswith("reduce_") or mon in ("welford", "online_lse"):
-        return "row_reduce"
-    if kind.startswith(("c2_affine_scan", "affine_scan")) or mon == "affine_scan":
-        return "c2_chunked_s1" if ("chunked" in kind or "split" in kind) else "c2_affine_scan"
+    if role: return role
+    if "splitk_s2" in kind or ("reduce" in kind and "splitk" in kind): return "tc_splitk_s2"
+    if kind.startswith("tc_") and "gemm" in kind: return "tc_gemm"
+    if kind in ("contract", "gemm", "linear"): return "simt_gemm"
+    if kind in ("repr_convert", "tc_splitkv_fa_s1", "tc_splitkv_fa_s2", "tc_fa_bwd"): return kind
+    if kind in ("recurrent_carry", "repr_convert_fwht64"): return "recurrent_carry"
+    if kind.startswith("tc_fa") or kind in ("tc_paged_fa", "tc_dual_view_fa"): return "tc_fa"
+    if kind == "online_softmax": return "simt_softmax"
+    if mon == "online_lse" and ("split_s1" in kind or "split_s2" in kind): return "online_lse_split_s1" if "split_s1" in kind else "online_lse_split_s2"
+    if kind in ("rms_norm", "rope", "welford", "online_lse") or kind.startswith("reduce_") or mon in ("welford", "online_lse"): return "row_reduce"
+    if kind.startswith(("c2_affine_scan", "affine_scan")) or mon == "affine_scan": return "c2_chunked_s1" if ("chunked" in kind or "split" in kind) else "c2_affine_scan"
     return "c2_matrix_scan" if (kind.startswith(("c2_matrix_scan", "matrix_scan")) or mon == "matrix_scan") else "pointwise"
 
-
 def _req_tile(val: int, label: str, kname: Any) -> int:
-    if val <= 0:
-        raise UnsupportedMeshIROpError(f"{label} kernel {kname!r} missing solved tile dim")
+    if val <= 0: raise UnsupportedMeshIROpError(f"{label} kernel {kname!r} missing solved tile dim")
     return val
 
-
 def _infer_grid_for_kernel(src: Any, sop: Any, solved: Any, *, launch_contract: Any = None) -> tuple[int, int, int]:
-    if (ind := extract_indirect_grid_spec(getattr(sop, "attrs", None), getattr(sop, "tile_program", None))) is not None:
-        return ind.max_grid
+    if (ind := extract_indirect_grid_spec(getattr(sop, "attrs", None), getattr(sop, "tile_program", None))) is not None: return ind.max_grid
     tp, plan, tcfg = getattr(sop, "tile_program", None), getattr(sop, "plan", None), dict(getattr(src, "tile_config", ()) or ())
     role = _normalize_kernel_role(str(getattr(src, "stage_role", "") or "").strip().lower(), str(getattr(src, "kernel_kind", getattr(src, "program_kind", ""))).lower(), str(getattr(src, "monoid_kind", "")).lower())
-    bx, by, _bz = _resolve_block_dim(src, launch_contract)
+    bx, by, _ = _resolve_block_dim(src, launch_contract)
     b, m, n, k = max(1, int(getattr(tp, "batch", 1))), max(1, int(getattr(tp, "m", 1))), max(1, int(getattr(tp, "n", 1))), max(1, int(getattr(tp, "k", 1)))
     nel = max(1, int(getattr(solved.edges.get(sop.out_edges[0]) if getattr(sop, "out_edges", ()) else None, "num_elems", b * m * n)))
     kname, plan_sf = getattr(src, "kernel_name", "?"), getattr(plan, "split_factor", 1)
-
     if role in ("tc_gemm", "tc_splitk_s1"):
         bm, bn = _req_tile(int(tcfg.get("bm", getattr(plan, "bm", 0))), "TC GEMM", kname), _req_tile(int(tcfg.get("bn", getattr(plan, "bn", 0))), "TC GEMM", kname)
         return ((n + bn - 1) // bn, (m + bm - 1) // bm, b * max(1, int(tcfg.get("split_k", plan_sf))))
     if role in ("simt_gemv", "simt_gemm"):
-        if (n_cta := int(tcfg.get("n_per_cta", 0))) > 0:
-            mt = max(1, int(tcfg.get("m_tile", min(m, 16))))
-            return ((n + n_cta - 1) // n_cta, (m + mt - 1) // mt, b)
-        if bool(tcfg.get("has_fwht64", False)):
-            return ((n + 63) // 64, (m + 3) // 4, b)
-        mt = max(1, int(tcfg.get("m_tile", 16)))
-        return ((n + mt - 1) // mt, (m + mt - 1) // mt, b)
+        if (n_cta := int(tcfg.get("n_per_cta", 0))) > 0: mt = max(1, int(tcfg.get("m_tile", min(m, 16)))); return ((n + n_cta - 1) // n_cta, (m + mt - 1) // mt, b)
+        if bool(tcfg.get("has_fwht64", False)): return ((n + 63) // 64, (m + 3) // 4, b)
+        mt = max(1, int(tcfg.get("m_tile", 16))); return ((n + mt - 1) // mt, (m + mt - 1) // mt, b)
     if role == "tc_splitkv_fa_s1":
         bq = _req_tile(int(tcfg.get("bq", tcfg.get("bm", getattr(plan, "bm", 0)))), "TC split-KV FA stage 1", kname)
         return ((m + bq - 1) // bq, max(1, int(tcfg.get("split_kv", plan_sf))), b)
     if role == "tc_fa_bwd":
-        bkv = _req_tile(int(tcfg.get("bkv", tcfg.get("bk", getattr(plan, "bk", 0)))), "TC FA backward", kname)
-        return ((k + bkv - 1) // bkv, b, 1)
+        bkv = _req_tile(int(tcfg.get("bkv", tcfg.get("bk", getattr(plan, "bk", 0)))), "TC FA backward", kname); return ((k + bkv - 1) // bkv, b, 1)
     if role == "tc_fa":
-        bq = _req_tile(int(tcfg.get("bq", tcfg.get("bm", getattr(plan, "bm", 0)))), "TC FA", kname)
-        return ((m + bq - 1) // bq, b, 1)
-    table: dict[str, tuple[int, int, int]] = {
+        bq = _req_tile(int(tcfg.get("bq", tcfg.get("bm", getattr(plan, "bm", 0)))), "TC FA", kname); return ((m + bq - 1) // bq, b, 1)
+    nw = max(1, int(tcfg.get("num_warps", max(1, bx // 32))))
+    return {
         "tc_splitk_s2": ((b * m * n + bx - 1) // bx, 1, 1),
-        "repr_convert": (b * m, max(1, ((n + 63) // 64 + max(1, int(tcfg.get("num_warps", max(1, bx // 32)))) - 1) // max(1, int(tcfg.get("num_warps", max(1, bx // 32))))), 1),
-        "recurrent_carry": ((n + 63) // 64, b * m, 1),
+        "repr_convert": (b * m, max(1, ((n + 63) // 64 + nw - 1) // nw), 1), "recurrent_carry": ((n + 63) // 64, b * m, 1),
         **dict.fromkeys(("tc_splitkv_fa_s2", "simt_softmax", "simt_paged_softmax", "rms_norm", "rope", "welford", "online_lse", "row_reduce"), (m, b, 1)),
-        "online_lse_split_s1": (m, max(1, int(tcfg.get("splits", plan_sf))), b),
-        "online_lse_split_s2": ((m + bx - 1) // bx, b, 1),
+        "online_lse_split_s1": (m, max(1, int(tcfg.get("splits", plan_sf))), b), "online_lse_split_s2": ((m + bx - 1) // bx, b, 1),
         **dict.fromkeys(("c2_chunked_s1", "c2_chunked_s2", "c2_affine_scan_split_s1", "c2_affine_scan_split_s2"), ((n + bx - 1) // bx, max(2, int(tcfg.get("splits", max(2, int(plan_sf))))), b)),
-        "c2_affine_scan": ((n + bx - 1) // bx, b, 1),
-        "c2_matrix_scan": (b, 1, 1),
+        "c2_affine_scan": ((n + bx - 1) // bx, b, 1), "c2_matrix_scan": (b, 1, 1),
         "grouped_moe": (n, max(1, (m + by - 1) // by), max(1, int(getattr(getattr(tp, "indirect_domain", None), "group_count", 1)))),
         "ragged_ep": ((n + bx - 1) // bx, m, 1),
-    }
-    return table.get(role, ((nel + bx - 1) // bx, 1, 1))
-
+    }.get(role, ((nel + bx - 1) // bx, 1, 1))
 
 def _infer_kernel_args(src: Any, sop: Any, solved: Any) -> list[Any]:
     pnames, pctypes = tuple(getattr(src, "param_names", ()) or ()), tuple(getattr(src, "param_ctypes", ()) or ())
@@ -336,14 +233,8 @@ def _infer_kernel_args(src: Any, sop: Any, solved: Any) -> list[Any]:
     nel = max(1, int(getattr(solved.edges.get(sop.out_edges[0]) if getattr(sop, "out_edges", ()) else None, "num_elems", b * m * n)))
     pn_low = {p.lower() for p in pnames}
     rc_flags = int((attrs["flags"] if attrs.get("flags") is not None else meta.get("flags", (1 if meta.get("decay_aware", True) else 0) | (4 if meta.get("one_minus_decay", False) else 0))) or 0)
-
     def _fscalar(key: str, default: float, *aliases: str) -> float:
-        for kc in (key, *aliases):
-            for sm in (ep_p, meta, attrs):
-                if sm.get(kc) is not None:
-                    return float(sm[kc])
-        return float(default)
-
+        return next((float(sm[kc]) for kc in (key, *aliases) for sm in (ep_p, meta, attrs) if sm.get(kc) is not None), float(default))
     cep = resolve_canonical_epilogue(tp) if tp is not None else None
     in_l: Sequence[Any] = getattr(tp, "inputs", ()) if tp is not None else ()
     in0_s, in1_s = (getattr(in_l[0], "scale", None) if len(in_l) >= 1 else None), (getattr(in_l[1], "scale", None) if len(in_l) >= 2 else None)
@@ -362,37 +253,24 @@ def _infer_kernel_args(src: Any, sop: Any, solved: Any) -> list[Any]:
     }
     if (idom := getattr(tp, "indirect_domain", None)) is not None:
         imode, gcnt = getattr(idom, "mode", ""), int(getattr(idom, "group_count", 1))
-        if imode == "grouped_moe":
-            scalars["num_experts"] = gcnt
-        elif imode == "ragged_ep":
-            scalars.update({"num_ranks": gcnt, "total_routed": int(m if (tr := attrs.get("total_routed", meta.get("total_routed", m))) is None else tr)})
+        if imode == "grouped_moe": scalars["num_experts"] = gcnt
+        elif imode == "ragged_ep": scalars.update({"num_ranks": gcnt, "total_routed": int(m if (tr := attrs.get("total_routed", meta.get("total_routed", m))) is None else tr)})
         elif imode == "paged_kv":
             scalars["batch_seqs"] = int(b if (bs := attrs.get("batch_seqs", meta.get("batch_seqs", b))) is None else bs)
-            if (mp := attrs.get("max_pages", meta.get("max_pages"))) is not None:
-                scalars["max_pages"] = int(mp)
+            if (mp := attrs.get("max_pages", meta.get("max_pages"))) is not None: scalars["max_pages"] = int(mp)
     for ok in ("num_experts", "num_ranks", "total_routed", "batch_seqs", "max_pages", "vc_id", "sf_expert_stride", "slot_div_magic"):
-        if ok in attrs or (ok in meta and ok not in scalars):
-            scalars[ok] = attrs[ok] if ok in attrs else meta[ok]
-    if (tx_e := extract_transfer_edge(sop)) is not None and "vc_id" not in scalars:
-        scalars["vc_id"] = int(getattr(tx_e, "vc_id", 0))
+        if ok in attrs or (ok in meta and ok not in scalars): scalars[ok] = attrs[ok] if ok in attrs else meta[ok]
+    if (tx_e := extract_transfer_edge(sop)) is not None and "vc_id" not in scalars: scalars["vc_id"] = int(getattr(tx_e, "vc_id", 0))
     if len(in_l) >= 2 and getattr(in_l[1], "domain", None) is not None:
-        for s_idx, spec in enumerate(getattr(in_l[1].domain, "strata", ()) or ()):
-            scalars[f"k_s{s_idx}"] = int(getattr(spec, "col_extent", 0))
+        for s_idx, spec in enumerate(getattr(in_l[1].domain, "strata", ()) or ()): scalars[f"k_s{s_idx}"] = int(getattr(spec, "col_extent", 0))
     args: list[Any] = []
     for idx, ct in enumerate(pctypes):
-        if ct == "ptr":
-            args.append(0)
-            continue
+        if ct == "ptr": args.append(0); continue
         raw_nm = pnames[idx] if idx < len(pnames) else ""
-        nm = raw_nm.lower()
-        if nm in scalars:
-            val = scalars[nm]
-        elif raw_nm in attrs:
-            val = attrs[raw_nm]
-        elif raw_nm in meta:
-            val = meta[raw_nm]
-        else:
-            raise UnsupportedMeshIROpError(f"Unknown SM120 scalar kernel parameter {raw_nm!r} (ctype={ct!r}) for op {getattr(sop, 'op_id', '?')!r} ({kind!r})")
+        if (nm := raw_nm.lower()) in scalars: val = scalars[nm]
+        elif raw_nm in attrs: val = attrs[raw_nm]
+        elif raw_nm in meta: val = meta[raw_nm]
+        else: raise UnsupportedMeshIROpError(f"Unknown SM120 scalar kernel parameter {raw_nm!r} (ctype={ct!r}) for op {getattr(sop, 'op_id', '?')!r} ({kind!r})")
         args.append(float(val) if ct == "f32" else int(val))
     return args
 
@@ -412,8 +290,7 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
         peer_ptrs: Sequence[int] | Mapping[str, int] | None = None, node: NodeArch | None = None,
     ) -> None:
         self.min_snr_db = float(min_snr_db)
-        if not math.isfinite(self.min_snr_db):
-            raise ValueError(f"min_snr_db must be finite, got {min_snr_db!r}")
+        if not math.isfinite(self.min_snr_db): raise ValueError(f"min_snr_db must be finite, got {min_snr_db!r}")
         self.use_cuda_graph, self.world_size, self.rank, self.wire_codec_name = bool(use_cuda_graph), int(world_size), int(rank), str(wire_codec)
         self.program_id: str | None = str(program_id) if program_id is not None else None
         self.packed_weights, self.shared_page_table_buf = packed_weights, shared_page_table_buf
@@ -421,53 +298,25 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
         self.peer_ipc_handles, self.peer_ptrs = peer_ipc_handles, peer_ptrs
         self.peer_device_ids: tuple[int, ...] = tuple(int(d) for d in peer_device_ids) if peer_device_ids is not None else ()
         sku = getattr(graph_or_program, "node_sku", None)
-        if node is not None:
-            self.node_arch: NodeArch = node
-        elif isinstance(sku, str) and sku.strip():
-            self.node_arch = get_node_arch(sku.strip())
-        else:
-            raise ValueError("CompiledSM120MeshGraph requires an explicit node operand (or SolvedTileGraph.node_sku)")
-        self._explicit_node = node is not None
-        self._lib: ctypes.CDLL | None = None
-        self._handle, self._shared_pt_slot = 0, -1
-        self._device: torch.device | None = None
-        self._io_ptrs_buf: Any = None
-        self._cu_memcpy_dtod_async: Any = None
-        self._device_params: list[tuple[int, torch.Tensor, int]] = []
-        self._out_bufs: list[torch.Tensor] = []
-        self._out_views: list[torch.Tensor | None] = []
-        self._step_stage_bufs: list[torch.Tensor] = []
-        self._persistent_dev_bufs: dict[str, torch.Tensor] = {}
-        self._persistent_port_slots: dict[str, tuple[int, int, int]] = {}
-        self._persistent_own_bufs: list[tuple[int, str, int]] = []
-        self.page_table_slab_offsets: dict[str, int] = {}
-        self._cu_func_entries: list[_Sm120CuFuncEntry] = []
-        self._sync_events: list[SM120SyncEventBinding] = []
-        self._opened_ipc_ptrs: list[int] = []
-        self._peer_dev_ptrs: list[int] = []
-        self._peer_access_enabled: set[tuple[int, int]] = set()
-        self.solved_tile_graph: Any = None
-        self.lowered_graph: LoweredSolvedGraph | None = None
-        self.collective_bindings: tuple[SM120CollectiveBinding, ...] = ()
-        self.indirect_bindings: dict[str, IndirectGridSpec] = {}
-        self.op_descs: tuple[Any, ...] = ()
-        self.slot_names: tuple[str, ...] = ()
-        self.slot_bytes: tuple[int, ...] = ()
-        self.slot_alias_base: tuple[int, ...] = ()
-        self.slot_alias_offset: tuple[int, ...] = ()
-        self.aux_i64: tuple[int, ...] = ()
-        self.aux_f32: tuple[float, ...] = ()
-        self.user_ph_names: list[str] = []
-        self.out_names: list[str] = []
-        self._io_param_slots: list[tuple[int, str]] = []
-        self._io_output_specs: list[tuple[int, str, tuple[int, ...], torch.dtype]] = []
+        if node is not None: self.node_arch: NodeArch = node
+        elif isinstance(sku, str) and sku.strip(): self.node_arch = get_node_arch(sku.strip())
+        else: raise ValueError("CompiledSM120MeshGraph requires an explicit node operand (or SolvedTileGraph.node_sku)")
+        self._explicit_node, self._handle, self._shared_pt_slot = (node is not None), 0, -1
+        self._lib: ctypes.CDLL | None = None; self._device: torch.device | None = None; self._io_ptrs_buf: Any = None; self._cu_memcpy_dtod_async: Any = None
+        self._device_params: list[tuple[int, torch.Tensor, int]] = []; self._out_bufs: list[torch.Tensor] = []; self._out_views: list[torch.Tensor | None] = []; self._step_stage_bufs: list[torch.Tensor] = []
+        self._persistent_dev_bufs: dict[str, torch.Tensor] = {}; self._persistent_port_slots: dict[str, tuple[int, int, int]] = {}; self._persistent_own_bufs: list[tuple[int, str, int]] = []
+        self.page_table_slab_offsets: dict[str, int] = {}; self._cu_func_entries: list[_Sm120CuFuncEntry] = []; self._sync_events: list[SM120SyncEventBinding] = []
+        self._opened_ipc_ptrs: list[int] = []; self._peer_dev_ptrs: list[int] = []; self._peer_access_enabled: set[tuple[int, int]] = set()
+        self.solved_tile_graph: Any = None; self.lowered_graph: LoweredSolvedGraph | None = None
+        self.collective_bindings: tuple[SM120CollectiveBinding, ...] = (); self.indirect_bindings: dict[str, IndirectGridSpec] = {}
+        self.op_descs: tuple[Any, ...] = (); self.slot_names: tuple[str, ...] = (); self.slot_bytes: tuple[int, ...] = ()
+        self.slot_alias_base: tuple[int, ...] = (); self.slot_alias_offset: tuple[int, ...] = (); self.aux_i64: tuple[int, ...] = (); self.aux_f32: tuple[float, ...] = ()
+        self.user_ph_names: list[str] = []; self.out_names: list[str] = []; self._io_param_slots: list[tuple[int, str]] = []; self._io_output_specs: list[tuple[int, str, tuple[int, ...], torch.dtype]] = []
         self.num_io = self.num_slots = self.num_ops = self.fused_ops = self.arena_bytes = self.scratch_bytes = 0
-
         solved = self._resolve_to_solved_tile_graph(graph_or_program, sample_inputs=sample_inputs, input_names=input_names, output_names=output_names)
         validate_error_certificate(solved, self.min_snr_db)
         self._compile_solved_tile_graph(solved, page_table_plan=page_table_plan)
-        if sample_inputs is not None:
-            validate_sample_inputs(sample_inputs, self.user_ph_names, getattr(solved, "edges", None) or {})
+        if sample_inputs is not None: validate_sample_inputs(sample_inputs, self.user_ph_names, getattr(solved, "edges", None) or {})
 
     @property
     def sync_events(self) -> tuple[SM120SyncEventBinding, ...]: return tuple(self._sync_events)
@@ -781,66 +630,49 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
     def _resolve_cu_func_entries(self, device: torch.device) -> None:
         dev_idx = 0 if device.index is None else int(device.index)
         for e in self._cu_func_entries:
-            if e.launch_desc.cu_func != 0:
-                continue
-            if (src := e.kernel_source) is None:
-                raise RuntimeError(f"CUfunction entry {e.kernel_name!r} has null handle and no source")
+            if e.launch_desc.cu_func != 0: continue
+            if (src := e.kernel_source) is None: raise RuntimeError(f"CUfunction entry {e.kernel_name!r} has null handle and no source")
             with torch.cuda.device(device):
                 if hasattr(src, "cubin") and hasattr(src, "param_layout"):
-                    drv = CudaDriverBinding()
-                    drv.ensure_context(device=dev_idx)
+                    drv = CudaDriverBinding(); drv.ensure_context(device=dev_idx)
                     mod_h, fn_h = drv.load_module_data(src.cubin, src.name, smem_bytes=e.smem_bytes, use_ex=False)
                     e.owned_cubin_module, e.driver, e.launch_desc.cu_func = int(mod_h), drv, int(fn_h)
-                elif hasattr(src, "kernel_kind"):
-                    from .sm120_jit_codegen import get_default_sm120_jit_cache
-                    e.compiled_kernel = get_default_sm120_jit_cache().get_or_compile(src, device=dev_idx)
-                    e.launch_desc.cu_func = int(e.compiled_kernel.function_handle)
                 else:
                     from .sm120_jit_codegen import get_default_sm120_jit_cache
                     e.compiled_kernel = get_default_sm120_jit_cache().get_or_compile(src, device=dev_idx)
                     e.launch_desc.cu_func = int(e.compiled_kernel.function_handle)
 
     def _prepare_peer_ipc_table(self, device: torch.device) -> tuple[tuple[int, ...], tuple[float, ...]]:
-        if self.world_size <= 1:
-            return self.aux_i64, self.aux_f32
+        if self.world_size <= 1: return self.aux_i64, self.aux_f32
         dev_idx, cudart = (0 if device.index is None else int(device.index)), get_libcudart()
         peers = self.peer_device_ids or tuple(d for d in range(torch.cuda.device_count()) if d != dev_idx)
         for pdev in peers:
-            if pdev == dev_idx or (dev_idx, pdev) in self._peer_access_enabled:
-                continue
+            if pdev == dev_idx or (dev_idx, pdev) in self._peer_access_enabled: continue
             can = ctypes.c_int(0)
             if cudart.cudaDeviceCanAccessPeer(ctypes.byref(can), dev_idx, int(pdev)) == CUDA_SUCCESS and can.value:
                 rc = cudart.cudaDeviceEnablePeerAccess(int(pdev), 0)
-                if rc == _CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED:
-                    cudart.cudaGetLastError()
-                elif rc != CUDA_SUCCESS:
-                    check_cuda_rc(rc, f"cudaDeviceEnablePeerAccess({dev_idx}->{pdev})", lib=cudart)
+                if rc == _CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED: cudart.cudaGetLastError()
+                elif rc != CUDA_SUCCESS: check_cuda_rc(rc, f"cudaDeviceEnablePeerAccess({dev_idx}->{pdev})", lib=cudart)
                 self._peer_access_enabled.add((dev_idx, pdev))
         resolved: list[int] = []
         raw_h: Sequence[Any] = tuple(self.peer_ipc_handles.values()) if isinstance(self.peer_ipc_handles, Mapping) else tuple(self.peer_ipc_handles or ())
         if raw_h and hasattr(cudart, "cudaIpcOpenMemHandle"):
-            open_fn = cudart.cudaIpcOpenMemHandle
-            open_fn.argtypes, open_fn.restype = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_char * _CUDA_IPC_HANDLE_BYTES, ctypes.c_uint], ctypes.c_int
+            open_fn = cudart.cudaIpcOpenMemHandle; open_fn.argtypes, open_fn.restype = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_char * _CUDA_IPC_HANDLE_BYTES, ctypes.c_uint], ctypes.c_int
             for h in raw_h:
                 if isinstance(h, (bytes, bytearray, memoryview)) and len(h) == _CUDA_IPC_HANDLE_BYTES:
                     dp = ctypes.c_void_p(0)
                     check_cuda_rc(open_fn(ctypes.byref(dp), (ctypes.c_char * _CUDA_IPC_HANDLE_BYTES).from_buffer_copy(bytes(h)), _CUDA_IPC_MEM_LAZY_ENABLE_PEER_ACCESS), "cudaIpcOpenMemHandle", lib=cudart)
-                    self._opened_ipc_ptrs.append(int(dp.value or 0))
-                    resolved.append(int(dp.value or 0))
-                elif hasattr(h, "data_ptr") or isinstance(h, int):
-                    resolved.append(int(h.data_ptr()) if hasattr(h, "data_ptr") else int(h))
+                    self._opened_ipc_ptrs.append(int(dp.value or 0)); resolved.append(int(dp.value or 0))
+                elif hasattr(h, "data_ptr") or isinstance(h, int): resolved.append(int(h.data_ptr()) if hasattr(h, "data_ptr") else int(h))
         elif raw_h:
             resolved.extend(int(h.data_ptr()) if hasattr(h, "data_ptr") else int(h) for h in raw_h)
-        if self.peer_ptrs is not None:
-            resolved.extend(int(v) for v in (self.peer_ptrs.values() if isinstance(self.peer_ptrs, Mapping) else self.peer_ptrs))
+        if self.peer_ptrs is not None: resolved.extend(int(v) for v in (self.peer_ptrs.values() if isinstance(self.peer_ptrs, Mapping) else self.peer_ptrs))
         self._peer_dev_ptrs = resolved
         return ((*self.aux_i64, self.world_size, self.rank, len(resolved), *resolved), self.aux_f32) if (resolved or peers) else (self.aux_i64, self.aux_f32)
 
     def _ensure_native_handle(self, device: torch.device) -> None:
-        if self._handle != 0 and self._device == device:
-            return
-        if self._handle != 0:
-            self.close()
+        if self._handle != 0 and self._device == device: return
+        if self._handle != 0: self.close()
         self._resolve_cu_func_entries(device)
         lib, fa4_tbl = load_sm120_ops_lib(), None
         if any(d.op_kind in (SM120_GRAPH_OP_TILE_PUBLISH, SM120_GRAPH_OP_TILE_AWAIT_FOLD) for d in self.op_descs):
@@ -853,105 +685,75 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
         ao_a = (ctypes.c_int64 * max(1, self.num_slots))(*self.slot_alias_offset) if self.num_slots else None
         with torch.cuda.device(device):
             eff_i64, eff_f32 = self._prepare_peer_ipc_table(device)
-            i64_a = (ctypes.c_int64 * len(eff_i64))(*eff_i64) if eff_i64 else None
-            f32_a = (ctypes.c_float * len(eff_f32))(*eff_f32) if eff_f32 else None
+            i64_a, f32_a = ((ctypes.c_int64 * len(eff_i64))(*eff_i64) if eff_i64 else None), ((ctypes.c_float * len(eff_f32))(*eff_f32) if eff_f32 else None)
             h = lib.sm120_graph_create(ctypes.byref(ops_a) if ops_a else None, n_ops, ctypes.byref(sb_a) if sb_a else None, self.num_slots, self.num_io, ctypes.byref(ab_a) if ab_a else None, ctypes.byref(ao_a) if ao_a else None, int(self.scratch_bytes), int(self.use_cuda_graph), ctypes.byref(fa4_tbl) if fa4_tbl else None, ctypes.byref(i64_a) if i64_a else None, len(eff_i64), ctypes.byref(f32_a) if f32_a else None, len(eff_f32))
-        if not h:
-            raise RuntimeError(f"sm120_graph_create failed (ops={n_ops}, slots={self.num_slots})")
+        if not h: raise RuntimeError(f"sm120_graph_create failed (ops={n_ops}, slots={self.num_slots})")
         self._lib, self._handle, self._device = lib, int(h), device
         self._io_ptrs_buf = (ctypes.c_void_p * max(1, self.num_io))()
         self._device_params, self._out_bufs, self._out_views = [], [], []
         with allow_frontend("sm120_backend_buffer_alloc"):
             for sid, nm in self._io_param_slots:
-                pt = self.param_tensors[nm]
-                td = pt if (pt.device == device and pt.is_contiguous()) else pt.detach().to(device=device).contiguous()
-                self._device_params.append((sid, td, int(td.data_ptr())))
-                self._io_ptrs_buf[sid] = int(td.data_ptr())
+                pt = self.param_tensors[nm]; td = pt if (pt.device == device and pt.is_contiguous()) else pt.detach().to(device=device).contiguous()
+                self._device_params.append((sid, td, int(td.data_ptr()))); self._io_ptrs_buf[sid] = int(td.data_ptr())
             if self._shared_pt_slot >= 0:
-                if self.shared_page_table_buf is None:
-                    self.shared_page_table_buf = torch.zeros((int(self.slot_bytes[self._shared_pt_slot]),), dtype=torch.uint8, device=device)
+                if self.shared_page_table_buf is None: self.shared_page_table_buf = torch.zeros((int(self.slot_bytes[self._shared_pt_slot]),), dtype=torch.uint8, device=device)
                 self._io_ptrs_buf[self._shared_pt_slot] = int(self.shared_page_table_buf.data_ptr())
             param_sids = {psid for psid, _ in self._io_param_slots}
             for sid, _nm, sh, dt in self._io_output_specs:
                 if sid < len(self.user_ph_names) or sid in param_sids:
-                    self._out_bufs.append(torch.empty((0,), dtype=torch.uint8, device=device))
-                    self._out_views.append(None)
-                    continue
+                    self._out_bufs.append(torch.empty((0,), dtype=torch.uint8, device=device)); self._out_views.append(None); continue
                 nb = (math.prod(sh) if sh else 1) * torch_dtype_nbytes(dt)
                 if self.slot_alias_base[sid] >= 0 and self.shared_page_table_buf is not None:
-                    off = self.slot_alias_offset[sid]
-                    raw = self.shared_page_table_buf.view(torch.uint8).reshape(-1)[off : off + nb].view(dt)
-                    self._out_bufs.append(torch.empty((0,), dtype=torch.uint8, device=device))
-                    self._out_views.append(raw.view(sh) if sh else raw.reshape(()))
+                    raw = self.shared_page_table_buf.view(torch.uint8).reshape(-1)[self.slot_alias_offset[sid] : self.slot_alias_offset[sid] + nb].view(dt)
+                    self._out_bufs.append(torch.empty((0,), dtype=torch.uint8, device=device)); self._out_views.append(raw.view(sh) if sh else raw.reshape(()))
                 else:
                     buf = torch.empty((max(self.slot_bytes[sid], nb),), dtype=torch.uint8, device=device)
-                    self._out_bufs.append(buf)
-                    self._out_views.append(buf[:nb].view(dt).view(sh) if sh else buf[:nb].view(dt).reshape(()))
-                    self._io_ptrs_buf[sid] = int(buf.data_ptr())
+                    self._out_bufs.append(buf); self._out_views.append(buf[:nb].view(dt).view(sh) if sh else buf[:nb].view(dt).reshape(())); self._io_ptrs_buf[sid] = int(buf.data_ptr())
 
     @property
-    def is_cuda_graph_captured(self) -> bool:
-        return bool(self._lib is not None and self._handle != 0 and self._lib.sm120_graph_is_captured(ctypes.c_void_p(self._handle)))
+    def is_cuda_graph_captured(self) -> bool: return bool(self._lib is not None and self._handle != 0 and self._lib.sm120_graph_is_captured(ctypes.c_void_p(self._handle)))
     def persistent_state_view(self, port_id: str, shape: Sequence[int] | None = None, dtype: torch.dtype | None = None) -> torch.Tensor:
         _, off, sz = self._persistent_port_slots[port_id]
         if self.shared_page_table_buf is None: self._ensure_native_handle(next((t.device for t in self.param_tensors.values() if t.is_cuda), torch.device("cuda")))
         assert self.shared_page_table_buf is not None
         sh, dt = (tuple(int(x) for x in shape) if shape is not None else (sz,)), (dtype or torch.bfloat16)
-        nb = (math.prod(sh) if sh else 1) * torch_dtype_nbytes(dt)
-        return self.shared_page_table_buf.view(torch.uint8).reshape(-1)[off : off + nb].view(dt).view(sh)
+        return self.shared_page_table_buf.view(torch.uint8).reshape(-1)[off : off + (math.prod(sh) if sh else 1) * torch_dtype_nbytes(dt)].view(dt).view(sh)
     def capture(self, *sample_inputs: torch.Tensor) -> None:
-        if not self.use_cuda_graph:
-            self.use_cuda_graph = True
-            self.close()
+        if not self.use_cuda_graph: self.use_cuda_graph = True; self.close()
         _ = self(*sample_inputs)
 
     def __call__(self, *inputs: torch.Tensor) -> Any:
-        if len(inputs) != len(self.user_ph_names):
-            raise ValueError(f"Expected {len(self.user_ph_names)} inputs ({self.user_ph_names}), got {len(inputs)}")
+        if len(inputs) != len(self.user_ph_names): raise ValueError(f"Expected {len(self.user_ph_names)} inputs ({self.user_ph_names}), got {len(inputs)}")
         dev = inputs[0].device if inputs else (self.shared_page_table_buf.device if self.shared_page_table_buf is not None else torch.device("cuda"))
-        if dev.type != "cuda":
-            raise RuntimeError(f"CompiledSM120MeshGraph requires CUDA tensors; got {dev}")
-        self._ensure_native_handle(dev)
-        assert self._lib is not None and self._handle != 0
+        if dev.type != "cuda": raise RuntimeError(f"CompiledSM120MeshGraph requires CUDA tensors; got {dev}")
+        self._ensure_native_handle(dev); assert self._lib is not None and self._handle != 0
         keep: list[torch.Tensor] = []
         for i, t in enumerate(inputs):
-            if not t.is_contiguous():
-                t = t.contiguous()
-                keep.append(t)
+            if not t.is_contiguous(): t = t.contiguous(); keep.append(t)
             self._io_ptrs_buf[i] = int(t.data_ptr())
-        if self._shared_pt_slot >= 0 and self.shared_page_table_buf is not None:
-            self._io_ptrs_buf[self._shared_pt_slot] = int(self.shared_page_table_buf.data_ptr())
-        rc = self._lib.sm120_graph_run(ctypes.c_void_p(self._handle), ctypes.byref(self._io_ptrs_buf), self.num_io, ctypes.c_void_p(_current_cuda_stream_ptr(dev)))
+        if self._shared_pt_slot >= 0 and self.shared_page_table_buf is not None: self._io_ptrs_buf[self._shared_pt_slot] = int(self.shared_page_table_buf.data_ptr())
+        check_cuda_rc(self._lib.sm120_graph_run(ctypes.c_void_p(self._handle), ctypes.byref(self._io_ptrs_buf), self.num_io, ctypes.c_void_p(_current_cuda_stream_ptr(dev))), "sm120_graph_run")
         _ = keep
-        check_cuda_rc(rc, "sm120_graph_run")
         outs = [inputs[sid].view(sh) if (sid < len(self.user_ph_names) and sh) else (inputs[sid] if sid < len(self.user_ph_names) else self._out_views[idx]) for idx, (sid, _nm, sh, _dt) in enumerate(self._io_output_specs)]
         return outs[0] if len(outs) == 1 else tuple(outs)
 
     def run_steps(self, step_inputs: Sequence[torch.Tensor | Sequence[torch.Tensor]]) -> Any:
-        if not step_inputs:
-            return None
+        if not step_inputs: return None
         steps = [((s,) if isinstance(s, torch.Tensor) else tuple(s)) for s in step_inputs]
         if not self.use_cuda_graph or len(steps) <= 1 or not self.user_ph_names:
             out: Any = None
-            for args in steps:
-                out = self(*args)
+            for args in steps: out = self(*args)
             return out
-        dev = steps[0][0].device
-        self._ensure_native_handle(dev)
-        assert self._lib is not None and self._handle != 0
+        dev = steps[0][0].device; self._ensure_native_handle(dev); assert self._lib is not None and self._handle != 0
         if len(self._step_stage_bufs) != len(self.user_ph_names):
             self._step_stage_bufs = [torch.empty((max(1, int(self.slot_bytes[i]), t.numel() * t.element_size()),), dtype=torch.uint8, device=dev) for i, t in enumerate(steps[0])]
         if self._cu_memcpy_dtod_async is None:
-            fn = CudaDriverBinding().lib.cuMemcpyDtoDAsync_v2
-            fn.argtypes, fn.restype = [ctypes.c_uint64, ctypes.c_uint64, ctypes.c_size_t, ctypes.c_void_p], ctypes.c_int
-            self._cu_memcpy_dtod_async = fn
+            fn = CudaDriverBinding().lib.cuMemcpyDtoDAsync_v2; fn.argtypes, fn.restype = [ctypes.c_uint64, ctypes.c_uint64, ctypes.c_size_t, ctypes.c_void_p], ctypes.c_int; self._cu_memcpy_dtod_async = fn
         st_ptr, stage_ptrs = _current_cuda_stream_ptr(dev), [int(b.data_ptr()) for b in self._step_stage_bufs]
-        for i, ptr in enumerate(stage_ptrs):
-            self._io_ptrs_buf[i] = ptr
+        for i, ptr in enumerate(stage_ptrs): self._io_ptrs_buf[i] = ptr
         for args in steps:
             for i, t in enumerate(args):
-                if not t.is_contiguous():
-                    raise RuntimeError("run_steps requires contiguous CUDA tensors")
+                if not t.is_contiguous(): raise RuntimeError("run_steps requires contiguous CUDA tensors")
                 if (rc_cp := self._cu_memcpy_dtod_async(stage_ptrs[i], int(t.data_ptr()), int(t.numel() * t.element_size()), ctypes.c_void_p(st_ptr))) != CUDA_SUCCESS:
                     raise RuntimeError(f"cuMemcpyDtoDAsync_v2 failed (CUresult={rc_cp})")
             check_cuda_rc(self._lib.sm120_graph_run(ctypes.c_void_p(self._handle), ctypes.byref(self._io_ptrs_buf), self.num_io, ctypes.c_void_p(st_ptr)), "sm120_graph_run")
@@ -969,10 +771,8 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                 if entry.kernel_source is not None: entry.launch_desc.cu_func = 0
         if opened_ipc := getattr(self, "_opened_ipc_ptrs", None):
             with contextlib.suppress(RuntimeError, OSError):
-                cudart = get_libcudart()
-                if hasattr(cudart, "cudaIpcCloseMemHandle"):
-                    cf = cudart.cudaIpcCloseMemHandle
-                    cf.argtypes, cf.restype = [ctypes.c_void_p], ctypes.c_int
+                if hasattr(cudart := get_libcudart(), "cudaIpcCloseMemHandle"):
+                    cf = cudart.cudaIpcCloseMemHandle; cf.argtypes, cf.restype = [ctypes.c_void_p], ctypes.c_int
                     for ptr_i in opened_ipc:
                         if ptr_i: cf(ctypes.c_void_p(ptr_i))
             opened_ipc.clear()
