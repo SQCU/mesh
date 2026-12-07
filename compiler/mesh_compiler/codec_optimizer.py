@@ -21,11 +21,7 @@ from .codec_algebra import (
 )
 from .codec_micro_ir import lower_codec_expr
 from .codec_algebra import RAD_FWHT64_BASIS, DataDomain, NoFeasiblePlanError, OrthoBasis, OrthoKind
-from .hardware_model import (
-    ClusterGraph, DmaDriverCaps, HwOperand, M5_ULTRA_NODE, NodeArch, TransportProfile,
-    derive_cut_comm_cost,
-)
-from .magnitude_ir import AlgContractNode, AlgCrossingNode, AlgOnlineMonoidNode, EdgeTimingDual
+from .hardware_model import M5_ULTRA_NODE, NodeArch, derive_cut_comm_cost
 
 if TYPE_CHECKING:
     from .graph_lowering_dp import SolvedTileGraph
@@ -198,33 +194,43 @@ def _build_layer_frontier(
         rm, rr = (RoundingMode.LDLQ_HESSIAN, "ldlq") if (allow_ldlq and (spec.has_hessian or spec.hessian_64 is not None)) else (RoundingMode.RTN, "rtn")
         def _g(ex: CodecExpr) -> CodecExpr:
             return DiagonalGauge(ex, alpha=0.5, folded_into_norm=True) if spec.allow_diagonal_gauge else ex
+        lut4_i8 = StreamLutCode(bits_per_index=4, codebook_codomain="int8", dyadic_default=True, scale_fmt=ScaleFmt.PER_ROW_FP32)
+        lut2_i8 = StreamLutCode(bits_per_index=2, codebook_codomain="int8", dyadic_default=True, scale_fmt=ScaleFmt.PER_ROW_FP32)
         i4, i6, i8, l4 = (_g(OrthoWrap(basis, a.with_rounding(rm))) for a in (ca.ATOM_INT4, ca.ATOM_INT6, ca.ATOM_INT8, ca.ATOM_LUT4_16))
+        sl4, sl2 = _g(OrthoWrap(basis, lut4_i8)), _g(OrthoWrap(basis, lut2_i8))
         fp4, fp8 = _g(ca.ATOM_FP4_E2M1.with_rounding(rm)), _g(ca.ATOM_FP8_E4M3.with_rounding(rm))
-        hp_w: CodecExpr = fp8 if node.supports_mma(HwOperand.FP8) else i8
-        leaves: list[CodecExpr] = [i4, *([l4] if allow_lut_atoms else []), fp4, _g(OrthoWrap(basis, ca.ATOM_FP4_E2M1.with_rounding(rm))), i6, fp8, _g(OrthoWrap(basis, ca.ATOM_FP8_E4M3.with_rounding(rm))), i8]
-        if allow_lut_atoms and int(spec.m) >= 16:
-            leaves.append(_g(OrthoWrap(basis, StreamLutCode(bits_per_index=2, codebook_codomain="int8", dyadic_default=True, scale_fmt=ScaleFmt.PER_ROW_FP32))))
-        cands = ([i4, fp4, _g(OrthoWrap(basis, ca.ATOM_FP4_E2M1.with_rounding(rm)))] + ([l4] if allow_lut_atoms else [])) if kt >= 64 else list(leaves)
+        hp_w: CodecExpr = fp8 if node.supports_mma(HwOperand.FP8) else ca.ATOM_WIRE_BF16
+        leaves: list[CodecExpr] = [
+            ca.ATOM_INT4.with_rounding(rm), i4,
+            *([lut4_i8, sl4, lut2_i8, sl2, l4] if allow_lut_atoms else []),
+            fp4, _g(OrthoWrap(basis, ca.ATOM_FP4_E2M1.with_rounding(rm))),
+            ca.ATOM_INT6.with_rounding(rm), i6,
+            fp8, _g(OrthoWrap(basis, ca.ATOM_FP8_E4M3.with_rounding(rm))),
+            ca.ATOM_INT8.with_rounding(rm), i8,
+        ]
+        cands = list(leaves)
         cands.extend(SparseOutlierSplit(ko, 64, hp_w, lv) for ko in (1, 2, 4) for lv in leaves)
         s_i4, s_l4, s_i6 = SparseOutlierSplit(2, 64, hp_w, i4), SparseOutlierSplit(2, 64, hp_w, l4), SparseOutlierSplit(2, 64, hp_w, i6)
         if min(nt, kt) >= 128:
-            cands.extend(ResidualCode(bc, ca.ATOM_INT8, rank_r=r, n_total=nt, k_total=kt, mmse_gauge=True) for bc in ([fp4, i4, s_i4, i6, s_i6] + ([l4, s_l4] if allow_lut_atoms else [])) for r in (16, 32) if r * 4 < min(nt, kt))
+            cands.extend(ResidualCode(bc, ca.ATOM_INT8, rank_r=r, n_total=nt, k_total=kt, mmse_gauge=True) for bc in ([fp4, i4, s_i4, i6, s_i6] + ([sl4, l4, s_l4] if allow_lut_atoms else [])) for r in (16, 32) if r * 4 < min(nt, kt))
             cands.append(ResidualCode(fp4, fp8, rank_r=0, n_total=nt, k_total=kt, mmse_gauge=True))
         if spec.allow_subspace_split and kt >= 256:
             cands.extend(SubspaceSplitSum(r, kt, hp_w, comp) for r in (16, 32, 64) if r * 8 <= kt for comp in (i4, s_i4, l4, s_l4, i6, s_i6, fp4))
         if kt >= 128 and (kt % 64) == 0:
-            bulks = [i4, s_i4, fp4] + ([l4, s_l4] if allow_lut_atoms else [])
-            for khp in (0, 64):
-                for mf in (0.125, 0.25):
-                    kmid = (int((kt - khp) * mf) // 64) * 64 if khp < kt else 0
-                    kblk = ((kt - khp - kmid) // 64) * 64 if khp < kt else 0
+            bulks = [ca.ATOM_INT4.with_rounding(rm), i4, s_i4, fp4] + ([lut4_i8, sl4, lut2_i8, sl2, l4, s_l4] if allow_lut_atoms else [])
+            for khp in (64, 128):
+                if khp >= kt:
+                    continue
+                for mf in (0.0, 0.125, 0.25):
+                    kmid = (int((kt - khp) * mf) // 64) * 64
+                    kblk = ((kt - khp - kmid) // 64) * 64
                     khpe = kt - kblk - kmid
                     if kblk > 0 and (kmid > 0 or khpe > 0):
                         for bc in bulks:
                             if kmid <= 0:
-                                cands.append(BlockSplitSum((BlockStratum("bulk", kblk, bc), BlockStratum("hp", khpe, hp_w)), ranked, kt))
+                                cands.append(BlockSplitSum((BlockStratum("hi", khpe, hp_w), BlockStratum("bulk", kblk, bc)), ranked, kt))
                             else:
-                                cands.extend(BlockSplitSum((BlockStratum("bulk", kblk, bc), BlockStratum("mid", kmid, mc), *((BlockStratum("hp", khpe, hp_w),) if khpe > 0 else ())), ranked, kt) for mc in (i6, s_i6, fp8, i8) if ca.effective_bpe(mc) > ca.effective_bpe(bc))
+                                cands.extend(BlockSplitSum((*((BlockStratum("hi", khpe, hp_w),) if khpe > 0 else ()), BlockStratum("mid", kmid, mc), BlockStratum("bulk", kblk, bc)), ranked, kt) for mc in (i6, s_i6, fp8, i8) if ca.effective_bpe(mc) > ca.effective_bpe(bc))
     pts, stable = [], []
     for ex in cands:
         mom = ca.evaluate_operator_moments(ex, channel_energies=energies, tensor_moments=spec.tensor_moments, partner_bases=partner_bases)
@@ -356,7 +362,7 @@ def fwht64_antithetic_torch(x: torch.Tensor, *, depth_idx: int = 0, inverse: boo
     if k % 64 != 0:
         raise ValueError(f"Last dimension must be divisible by 64, got {k}")
     mask = RAD_FWHT64_BASIS.rad_sign_mask ^ ca.walsh_row_mask64(depth_idx)
-    signs = torch.tensor([1.0 if ((mask >> j) & 1) else -1.0 for j in range(64)], dtype=torch.float32, device=x.device)
+    signs = torch.tensor([-1.0 if ((mask >> j) & 1) else 1.0 for j in range(64)], dtype=torch.float32, device=x.device)
     y = x.to(torch.float32).reshape(-1, k // 64, 64) * (1.0 if inverse else signs)
     for shift in range(6):
         step = 1 << shift
@@ -831,355 +837,7 @@ def extract_codec_pack_spec(expr: CodecExpr, *, has_hessian: bool | None = None)
 
 
 # ============================================================================
-# 3. Dual-Price Fixed-Point RD Solver (AlgIR -> CodedIR)
-# ============================================================================
-
-
-def _codec_expr_allowed(expr: CodecExpr, *, allow_ldlq: bool, allow_lut_atoms: bool) -> bool:
-    if isinstance(expr, CodecAtom):
-        if not allow_ldlq and expr.rounding == RoundingMode.LDLQ_HESSIAN:
-            return False
-        if not allow_lut_atoms and expr.kind in (AtomKind.LUT4_16, AtomKind.STREAM_LUT_I8, AtomKind.RVQ_27B):
-            return False
-        return True
-    if isinstance(expr, StreamLutCode):
-        return bool(allow_lut_atoms)
-    if isinstance(expr, WireCodecExpr):
-        return _codec_expr_allowed(expr.payload, allow_ldlq=allow_ldlq, allow_lut_atoms=allow_lut_atoms)
-    if isinstance(expr, (OrthoWrap, DiagonalGauge)):
-        return _codec_expr_allowed(expr.inner, allow_ldlq=allow_ldlq, allow_lut_atoms=allow_lut_atoms)
-    if isinstance(expr, SparseOutlierSplit):
-        return (
-            _codec_expr_allowed(expr.outlier, allow_ldlq=allow_ldlq, allow_lut_atoms=allow_lut_atoms)
-            and _codec_expr_allowed(expr.bulk, allow_ldlq=allow_ldlq, allow_lut_atoms=allow_lut_atoms)
-        )
-    if isinstance(expr, ResidualCode):
-        return (
-            _codec_expr_allowed(expr.base, allow_ldlq=allow_ldlq, allow_lut_atoms=allow_lut_atoms)
-            and _codec_expr_allowed(expr.residual, allow_ldlq=allow_ldlq, allow_lut_atoms=allow_lut_atoms)
-        )
-    if isinstance(expr, BlockSplitSum):
-        return all(_codec_expr_allowed(st.codec, allow_ldlq=allow_ldlq, allow_lut_atoms=allow_lut_atoms) for st in expr.strata)
-    if isinstance(expr, SubspaceSplitSum):
-        return (
-            _codec_expr_allowed(expr.subspace, allow_ldlq=allow_ldlq, allow_lut_atoms=allow_lut_atoms)
-            and _codec_expr_allowed(expr.complement, allow_ldlq=allow_ldlq, allow_lut_atoms=allow_lut_atoms)
-        )
-    if isinstance(expr, RecurrentCarryCodec):
-        return (
-            _codec_expr_allowed(expr.base, allow_ldlq=allow_ldlq, allow_lut_atoms=allow_lut_atoms)
-            and _codec_expr_allowed(expr.carry, allow_ldlq=allow_ldlq, allow_lut_atoms=allow_lut_atoms)
-        )
-    if isinstance(expr, KVCacheCodec):
-        return (
-            _codec_expr_allowed(expr.hot, allow_ldlq=allow_ldlq, allow_lut_atoms=allow_lut_atoms)
-            and _codec_expr_allowed(expr.cold, allow_ldlq=allow_ldlq, allow_lut_atoms=allow_lut_atoms)
-        )
-
-
-def _resolve_link_capability(
-    *, link_gbs: float | None = None, link_latency_us: float | None = None,
-    cluster: ClusterGraph | None = None, fabric: Any = None, transport_profile: TransportProfile | None = None,
-    node_arch: NodeArch | None = None, dma_caps: DmaDriverCaps | None = None,
-    require_bw: bool = True, caller: str = "codec_optimizer",
-) -> tuple[float, float]:
-    caps = dma_caps or (
-        DmaDriverCaps.from_transport_profile(transport_profile) if transport_profile is not None
-        else (getattr(fabric, "dma_caps", None) if fabric is not None else None) or DmaDriverCaps.from_live_mesh0()
-    )
-    bw: float | None = float(link_gbs) if (link_gbs is not None and float(link_gbs) > 0.0) else None
-    lat: float | None = float(link_latency_us) if link_latency_us is not None else None
-    if transport_profile is not None:
-        bw = bw if bw is not None else (float(transport_profile.rate_gbs) if float(transport_profile.rate_gbs) > 0.0 else None)
-        lat = lat if lat is not None else float(transport_profile.eff_hop_alpha_us)
-    if cluster is not None and cluster.world_size > 1:
-        bw = bw if bw is not None else (float(cluster.topology.bottleneck_rate_gbs(cluster.node_ids)) if cluster.topology.links else None)
-        lat = lat if lat is not None else max(float(cluster.subgroup_diameter_us(cluster.node_ids)), float(caps.hop_alpha_us))
-    if fabric is not None and (bw is None or lat is None) and (links := getattr(fabric, "links", None)):
-        active = [lk for lk in links if not getattr(lk, "is_intra_node", False)] or list(links)
-        bws = [float(lk.effective_bw_gbs()) if callable(getattr(lk, "effective_bw_gbs", None)) else float(getattr(lk, "rate_gbs", getattr(lk, "bandwidth_gbs", 0.0))) for lk in active]
-        lats = [float(getattr(lk, "latency_us", 0.0)) for lk in active if float(getattr(lk, "latency_us", 0.0)) > 0.0]
-        bw = bw if bw is not None else min((b for b in bws if b > 0.0), default=None)
-        lat = lat if lat is not None else (max(max(lats), float(caps.hop_alpha_us)) if lats else None)
-    if bw is None and node_arch is not None and node_arch.inter_die_links and math.isfinite(node_arch.inter_die_bw_gbs) and node_arch.inter_die_bw_gbs > 0.0:
-        bw = float(node_arch.inter_die_bw_gbs)
-        lat = lat if lat is not None else max(float(lk.latency_us) for lk in node_arch.inter_die_links)
-    if bw is None or lat is None:
-        from .bisim_rewrites import _probe_live_mesh0_fabric_stats
-        lbw, llat, _ = _probe_live_mesh0_fabric_stats()
-        bw = bw if bw is not None else lbw
-        lat = lat if lat is not None else (max(llat, float(caps.hop_alpha_us)) if llat is not None else None)
-    eff_lat = float(caps.hop_alpha_us) if lat is None else lat
-    if bw is None:
-        if require_bw:
-            raise ValueError(f"{caller} requires cluster, fabric, transport_profile, link_gbs, or live /mesh0")
-        bw = 0.0
-    return bw, eff_lat
-
-
-def _asap_alap(n: int, preds: dict[int, set[int]], succs: dict[int, set[int]], dur: dict[int, float]) -> tuple[float, dict[int, float], dict[int, float]]:
-    ef: dict[int, float] = {}
-    lf: dict[int, float] = {}
-    ls: dict[int, float] = {}
-    for i in range(n):
-        ef[i] = max((ef[p] for p in preds[i]), default=0.0) + dur[i]
-    makespan = max(ef.values(), default=0.0)
-    for i in range(n - 1, -1, -1):
-        lf[i] = min((ls[s] for s in succs[i]), default=makespan)
-        ls[i] = lf[i] - dur[i]
-    return makespan, ef, lf
-
-
-def extract_edge_timing_duals(
-    alg_ir: Any, edge_durations_us: Mapping[str, float], edge_bytes: Mapping[str, float], *,
-    dram_bw_gbs: float | None = None, link_gbs: float | None = None, link_latency_us: float | None = None,
-    cluster: ClusterGraph | None = None, node_arch: NodeArch | None = None, fabric: Any = None,
-    transport_profile: TransportProfile | None = None, dma_caps: DmaDriverCaps | None = None,
-) -> tuple[float, dict[str, EdgeTimingDual]]:
-    """Exact ASAP/ALAP critical-path makespan and per-edge shadow-price duals for ``AlgIR``."""
-    nodes = list(alg_ir.nodes)
-    if not nodes:
-        return 0.0, {}
-    eff_dram = float(dram_bw_gbs) if dram_bw_gbs is not None else (
-        float(node_arch.total_dram_bw_gbs) * float(node_arch.mem_bw_efficiency) if node_arch is not None else (
-            min(float(a.total_dram_bw_gbs) * float(a.mem_bw_efficiency) for _, a in cluster.nodes) if (cluster is not None and cluster.nodes) else (
-                min((float(a.total_dram_bw_gbs) * float(a.mem_bw_efficiency) for a in getattr(fabric, "node_arches", {}).values()), default=0.0) if fabric is not None else 0.0
-            )
-        )
-    )
-    if eff_dram <= 0.0:
-        raise ValueError("extract_edge_timing_duals requires dram_bw_gbs, node_arch, cluster, or fabric with node_arches")
-    eff_link, eff_lat = _resolve_link_capability(
-        link_gbs=link_gbs, link_latency_us=link_latency_us, cluster=cluster, fabric=fabric,
-        transport_profile=transport_profile, node_arch=node_arch, dma_caps=dma_caps,
-        require_bw=any(isinstance(nd, AlgCrossingNode) for nd in nodes), caller="extract_edge_timing_duals",
-    )
-    prod_of: dict[str, int] = {}
-    preds: dict[int, set[int]] = {i: set() for i in range(len(nodes))}
-    succs: dict[int, set[int]] = {i: set() for i in range(len(nodes))}
-    node_edges: dict[int, list[str]] = {}
-    is_comm: dict[int, bool] = {}
-    for i, nd in enumerate(nodes):
-        if isinstance(nd, AlgContractNode):
-            ins: Sequence[str] = (nd.lhs, nd.rhs)
-            out, node_edges[i], is_comm[i] = nd.out, [nd.rhs, nd.lhs, nd.out], False
-        elif isinstance(nd, AlgOnlineMonoidNode):
-            ins, out, node_edges[i], is_comm[i] = nd.inputs, nd.out, [*nd.inputs, nd.out], False
-        elif isinstance(nd, AlgCrossingNode):
-            ins, out, node_edges[i], is_comm[i] = (nd.src,), nd.dst, [nd.node_id, nd.src, nd.dst], True
-        else:
-            ins, out, node_edges[i], is_comm[i] = (), "", [], False
-        for nm in ins:
-            if nm in prod_of:
-                preds[i].add(prod_of[nm])
-                succs[prod_of[nm]].add(i)
-        if out:
-            prod_of[out] = i
-    dur = {i: max(0.0, max((float(edge_durations_us.get(eid, 0.0)) for eid in (nd.node_id, *node_edges[i])), default=0.0)) for i, nd in enumerate(nodes)}
-    makespan, ef, lf = _asap_alap(len(nodes), preds, succs, dur)
-    duals: dict[str, EdgeTimingDual] = {}
-    dram_sp, wire_sp = 1e6 / max(eff_dram * 1e9, 1.0), 1e6 / max(eff_link * 1e9, 1.0)
-    for i, nd in enumerate(nodes):
-        nslack, comm = max(0.0, lf[i] - ef[i]), is_comm[i]
-        unit: tuple[str, ...] = ("tb5_dma",) if comm else ("dram", "nax_i8")
-        base_sp = wire_sp if comm else dram_sp
-        for eid in (nd.node_id, *node_edges[i]):
-            if not eid:
-                continue
-            ed, eb = float(edge_durations_us.get(eid, 0.0)), float(edge_bytes.get(eid, 0.0))
-            tslack = nslack + max(0.0, dur[i] - ed)
-            crit = tslack <= 1e-6 and dur[i] > 0.0
-            sp = (max(ed / eb, base_sp) if eb > 0.0 else base_sp) if crit else 0.0
-            prev = duals.get(eid)
-            if prev is None or (crit and not prev.is_critical) or sp > prev.shadow_price_us_per_byte:
-                duals[eid] = EdgeTimingDual(eid, sp, tslack, unit, eff_link if comm else 0.0, eff_lat if comm else 0.0, crit)
-    return makespan, duals
-
-
-def solve_representations(
-    alg_ir: Any, target: str | NodeArch = M5_ULTRA_NODE, *, max_total_kl: float | None = None,
-    timing_duals: Mapping[str, Any] | None = None, temperature: float = 0.7, max_fixed_point_iters: int = 3,
-    link_gbs: float = 10.0, link_latency_us: float = 1.5, allow_ldlq: bool = True, allow_lut_atoms: bool = True,
-    cluster: ClusterGraph | None = None, dma_caps: DmaDriverCaps | None = None, src_rank: Any = 0,
-) -> Any:
-    from .magnitude_ir import CodedIR, EdgeRepresentation, _mint_coded_ir
-
-    node, depth_L, sup_duals = ca.resolve_target_node(target), max(1, len(alg_ir.nodes)), {**alg_ir.timing_duals, **(timing_duals or {})}
-    eff_bw = max(node.total_dram_bw_gbs * node.mem_bw_efficiency * 1e9, 1.0)
-    emeta: dict[str, dict[str, Any]] = {
-        vid: {"domain": mv.domain, "m": int(mv.shape[0]) if len(mv.shape) >= 2 else 1, "n": int(mv.shape[-2]) if len(mv.shape) >= 2 else max(1, mv.numel // max(1, int(mv.shape[-1]) if mv.shape else 64)), "k": int(mv.shape[-1]) if mv.shape else 64, "numel": mv.numel, "layer_idx": 0, "is_zero": mv.is_measure_zero, "moments": mv.moments, "contract": mv.distortion_contract, "sensitivity": mv.sensitivity}
-        for vid, mv in alg_ir.values.items()
-    }
-    produced_eids: set[str] = set()
-    for nd in alg_ir.nodes:
-        if isinstance(nd, (AlgContractNode, AlgOnlineMonoidNode)):
-            produced_eids.add(nd.out)
-        elif isinstance(nd, AlgCrossingNode):
-            produced_eids.add(nd.dst)
-    for nd in alg_ir.nodes:
-        if isinstance(nd, AlgContractNode):
-            for role, eid, dom in (("weight", nd.rhs, DataDomain.WEIGHT), ("act", nd.lhs, DataDomain.RESIDUAL_ACT)):
-                m = emeta.setdefault(eid, {"domain": dom, "numel": (nd.n * nd.k) if role == "weight" else (nd.m * nd.k), "is_zero": False, "moments": TensorMoments(), "contract": nd.distortion_contract, "sensitivity": nd.sensitivity})
-                m.update(m=nd.m, n=nd.n, k=nd.k, layer_idx=nd.layer_idx, contract=m["contract"] or nd.distortion_contract)
-                if role == "weight" and eid not in produced_eids and (
-                    eid not in alg_ir.values or alg_ir.values[eid].domain == DataDomain.WEIGHT
-                ):
-                    m["domain"] = DataDomain.WEIGHT
-            emeta.setdefault(nd.out, {"domain": DataDomain.RESIDUAL_ACT, "m": nd.m, "n": nd.n, "k": nd.n, "numel": nd.m * nd.n, "layer_idx": nd.layer_idx, "is_zero": False, "moments": TensorMoments(), "contract": nd.distortion_contract, "sensitivity": nd.sensitivity})
-        elif isinstance(nd, AlgCrossingNode):
-            sm = emeta.get(nd.src, {})
-            emeta[nd.node_id] = {"domain": DataDomain.WIRE_COMM, "m": 1, "n": nd.num_elems, "k": 64, "numel": nd.num_elems, "layer_idx": nd.layer_idx, "is_zero": bool(sm.get("is_zero", False)), "moments": sm.get("moments", TensorMoments()), "contract": nd.distortion_contract or sm.get("contract"), "sensitivity": float(sm.get("sensitivity", 1.0))}
-
-    def _pool(meta: dict[str, Any], dual: Any) -> list[tuple[CodecExpr, float, float, float, float, HwOperand]]:
-        dom, di = meta["domain"], int(meta["layer_idx"]) & 63
-        bas, mv, nv, kv = ca.antithetic_fwht64_basis(di) if di > 0 else RAD_FWHT64_BASIS, max(1, int(meta["m"])), max(1, int(meta["n"])), max(64, int(meta["k"]))
-        lg, ll = (dual.link_gbs if (dual and dual.link_gbs > 0.0) else link_gbs), (dual.link_latency_us if (dual and dual.link_latency_us > 0.0) else link_latency_us)
-        exs: list[CodecExpr]
-        if dom == DataDomain.WIRE_COMM:
-            w_sel = ca.select_wire_codec_expr(max(128, int(meta["numel"]) * 2), lg, ll, node=node, tensor_moments=meta["moments"])
-            exs = [w_sel, *(
-                WireCodecExpr(lv, link_gbs=lg, latency_us=ll)
-                for lv in (
-                    OrthoWrap(bas, SparseOutlierSplit(2, 64, ca.ATOM_WIRE_BF16, ca.ATOM_INT4)),
-                    ca.ATOM_FP4_E2M1, OrthoWrap(bas, ca.ATOM_INT4), OrthoWrap(bas, ca.ATOM_INT6),
-                    OrthoWrap(bas, ca.ATOM_INT8), ca.ATOM_WIRE_BF16,
-                )
-            )]
-        elif dom == DataDomain.WEIGHT:
-            fr = ca.synthesize_codec_frontier(node, tensor_moments=meta["moments"], max_bulk_bpe=4.5, allow_high_prec_fallback=True, depth_L=depth_L, temperature=temperature, m=mv, n=nv, k=kv)
-            exs = [ca.make_default_minimal_weight_codec(kv, depth_idx=di)] + [pt.expr for pt in fr]
-            if allow_ldlq:
-                exs.extend([
-                    OrthoWrap(bas, ca.ATOM_INT4.with_rounding(RoundingMode.LDLQ_HESSIAN)),
-                    ca.ATOM_FP4_E2M1.with_rounding(RoundingMode.LDLQ_HESSIAN),
-                    OrthoWrap(bas, ca.ATOM_INT6.with_rounding(RoundingMode.LDLQ_HESSIAN)),
-                    OrthoWrap(bas, ca.ATOM_INT8.with_rounding(RoundingMode.LDLQ_HESSIAN)),
-                ])
-                if allow_lut_atoms:
-                    exs.append(OrthoWrap(bas, ca.ATOM_LUT4_16.with_rounding(RoundingMode.LDLQ_HESSIAN)))
-        else:
-            fr = ca.synthesize_codec_frontier(node, tensor_moments=meta["moments"], max_bulk_bpe=4.5, allow_high_prec_fallback=True, depth_L=depth_L, temperature=temperature, m=mv, n=nv, k=kv)
-            exs = [ca.make_default_minimal_act_codec(kv, depth_idx=di)] + [pt.expr for pt in fr] + [ca.ATOM_WIRE_BF16]
-        exs = [ex for ex in exs if _codec_expr_allowed(ex, allow_ldlq=allow_ldlq, allow_lut_atoms=allow_lut_atoms)]
-        if not exs:
-            exs = [WireCodecExpr(ca.ATOM_WIRE_BF16, link_gbs=lg, latency_us=ll)] if dom == DataDomain.WIRE_COMM else [OrthoWrap(bas, ca.ATOM_INT4), OrthoWrap(bas, ca.ATOM_INT8), ca.ATOM_WIRE_BF16]
-        out: list[tuple[CodecExpr, float, float, float, float, HwOperand]] = []
-        seen_lbls: set[str] = set()
-        for ex in exs:
-            lbl = ex.label()
-            if lbl in seen_lbls:
-                continue
-            seen_lbls.add(lbl)
-            bpe, snr, kl, tus = ca.evaluate_codec_expr(ex, tensor_moments=meta["moments"], m=mv, n=nv, k=kv, node_arch=node, depth_L=depth_L, temperature=temperature)
-            eb = float(meta["numel"]) * (bpe / 8.0)
-            tus = (ll + (eb / max(lg * 1e9, 1.0)) * 1e6) if dom == DataDomain.WIRE_COMM else ((eb / eff_bw) * 1e6 if dom != DataDomain.WEIGHT else tus)
-            ec = ca.best_hw_operand_for_codec(ex, node)
-            out.append((ex, bpe, snr, kl * float(meta["sensitivity"]), tus, ec))
-        return sorted(out, key=lambda r: (r[1], r[4], r[3]))
-
-    reps: dict[str, EdgeRepresentation] = {}
-    edge_us, edge_bytes = {}, {}
-    default_op = HwOperand.I8 if node.supports_mma(HwOperand.I8) else HwOperand.BF16
-    for eid, meta in emeta.items():
-        if meta["is_zero"]:
-            reps[eid] = EdgeRepresentation(eid, ca.ATOM_ZERO, default_op, 0.0, 0.0, 0.0, 140.0, used_honest_default=False, is_measure_zero=True)
-        elif meta["contract"] is None and max_total_kl is None:
-            di, kv = int(meta["layer_idx"]) & 63, max(64, int(meta["k"]))
-            bas = ca.antithetic_fwht64_basis(di) if di > 0 else RAD_FWHT64_BASIS
-            ex = ca.make_default_minimal_weight_codec(kv, depth_idx=di) if meta["domain"] == DataDomain.WEIGHT else (WireCodecExpr(ca.make_default_minimal_act_codec(kv, depth_idx=di), link_gbs=link_gbs, latency_us=link_latency_us) if meta["domain"] == DataDomain.WIRE_COMM else ca.make_default_minimal_act_codec(kv, depth_idx=di))
-            if not _codec_expr_allowed(ex, allow_ldlq=allow_ldlq, allow_lut_atoms=allow_lut_atoms):
-                if meta["domain"] == DataDomain.WEIGHT:
-                    ex = OrthoWrap(bas, SparseOutlierSplit(2, 64, ca.ATOM_INT8, ca.ATOM_INT4))
-                elif meta["domain"] == DataDomain.WIRE_COMM:
-                    ex = WireCodecExpr(OrthoWrap(bas, ca.ATOM_INT6), link_gbs=link_gbs, latency_us=link_latency_us)
-                else:
-                    ex = OrthoWrap(bas, ca.ATOM_INT8)
-            bpe, snr, kl, tus = ca.evaluate_codec_expr(ex, tensor_moments=meta["moments"], m=max(1, int(meta["m"])), n=max(1, int(meta["n"])), k=kv, node_arch=node, depth_L=depth_L, temperature=temperature)
-            eb = float(meta["numel"]) * (bpe / 8.0)
-            tus = (link_latency_us + (eb / max(link_gbs * 1e9, 1.0)) * 1e6) if meta["domain"] == DataDomain.WIRE_COMM else ((eb / eff_bw) * 1e6 if meta["domain"] != DataDomain.WEIGHT else tus)
-            reps[eid] = EdgeRepresentation(eid, ex, ca.best_hw_operand_for_codec(ex, node), bpe, tus, kl * float(meta["sensitivity"]), snr, used_honest_default=True, is_measure_zero=False)
-        else:
-            pool, c = _pool(meta, sup_duals.get(eid)), meta["contract"]
-            ex, bpe, snr, kl, tus, ec = next((r for r in pool if c is None or (r[3] <= c.max_kl and r[2] >= c.min_snr_db)), pool[-1])
-            reps[eid] = EdgeRepresentation(eid, ex, ec, bpe, tus, kl, snr, used_honest_default=False, is_measure_zero=False)
-        edge_us[eid], edge_bytes[eid] = reps[eid].predicted_us, float(meta["numel"]) * (reps[eid].effective_bpe / 8.0)
-
-    eff_dma = dma_caps or DmaDriverCaps.default_mesh0()
-    iters = 0
-    for it in range(max(1, int(max_fixed_point_iters))):
-        iters = it + 1
-        _, duals = extract_edge_timing_duals(
-            alg_ir, edge_us, edge_bytes,
-            dram_bw_gbs=node.total_dram_bw_gbs * node.mem_bw_efficiency,
-            link_gbs=link_gbs, link_latency_us=link_latency_us,
-            cluster=cluster, node_arch=node, dma_caps=eff_dma,
-        )
-        duals = dict(sup_duals) if (not duals and sup_duals) else ({**duals, **(timing_duals or {})} if it == 0 else duals)
-        changed, slack_kl, crits = False, 0.0, []
-        for eid, meta in emeta.items():
-            rep = reps[eid]
-            if rep.is_measure_zero or rep.used_honest_default:
-                continue
-            d = duals.get(eid)
-            if d and not d.is_critical and d.slack_us > 1e-6:
-                pool = _pool(meta, d)
-                ex, bpe, snr, kl, tus, ec = min([r for r in pool if r[4] <= rep.predicted_us + d.slack_us + 1e-6] or [pool[0]], key=lambda r: (r[3], -r[2], r[4]))
-                changed, reps[eid] = changed or (ex != rep.codec), EdgeRepresentation(eid, ex, ec, bpe, tus, kl, snr, 0.0, d.slack_us, False, False)
-                edge_us[eid], edge_bytes[eid], slack_kl = tus, float(meta["numel"]) * (bpe / 8.0), slack_kl + kl
-            else:
-                crits.append(eid)
-        if crits:
-            cpools = {}
-            for eid in crits:
-                pool, c = _pool(emeta[eid], duals.get(eid)), emeta[eid]["contract"]
-                cpools[eid] = sorted([r for r in pool if c is None or (r[3] <= c.max_kl and r[2] >= c.min_snr_db)] or [min(pool, key=lambda r: (r[3], r[4]))], key=lambda r: (r[4], r[3]))
-            cidx = {e: 0 for e in crits}
-            if max_total_kl is not None:
-                rem, ckl = float(max_total_kl) - slack_kl, sum(cpools[e][0][3] for e in crits)
-                while ckl > rem + 1e-12 and (best := max((((cpools[e][cidx[e]][3] - cpools[e][ni][3]) / max(cpools[e][ni][4] - cpools[e][cidx[e]][4], 1e-4), e, ni) for e in crits for ni in range(cidx[e] + 1, len(cpools[e])) if cpools[e][cidx[e]][3] - cpools[e][ni][3] > 1e-12), default=None)):
-                    ckl -= cpools[best[1]][cidx[best[1]]][3] - cpools[best[1]][best[2]][3]
-                    cidx[best[1]] = best[2]
-            for eid in crits:
-                ex, bpe, snr, kl, tus, ec = cpools[eid][cidx[eid]]
-                d = duals.get(eid)
-                changed, reps[eid] = changed or (ex != reps[eid].codec), EdgeRepresentation(eid, ex, ec, bpe, tus, kl, snr, d.shadow_price_us_per_byte if d else 0.0, 0.0, False, False)
-                edge_us[eid], edge_bytes[eid] = tus, float(emeta[eid]["numel"]) * (bpe / 8.0)
-        if not changed and it >= 1:
-            break
-    f_ms, f_duals = extract_edge_timing_duals(
-        alg_ir, edge_us, edge_bytes,
-        dram_bw_gbs=node.total_dram_bw_gbs * node.mem_bw_efficiency,
-        link_gbs=link_gbs, link_latency_us=link_latency_us,
-        cluster=cluster, node_arch=node, dma_caps=eff_dma,
-    )
-    if not f_duals and sup_duals:
-        f_ms, f_duals = max(edge_us.values(), default=0.0), dict(sup_duals)
-    for eid, rep in list(reps.items()):
-        if (fd := f_duals.get(eid)) is not None:
-            reps[eid] = replace(rep, shadow_price_us_per_byte=fd.shadow_price_us_per_byte, slack_us=fd.slack_us)
-    from .solver_ledger import SCOPE_EXECUTION_BACKEND, SCOPE_LOWERING, SolverLedger, SolverProperty
-
-    props: list[SolverProperty] = [
-        SolverProperty("edge_representation", eid, rep, "codec_optimizer.solve_representations", SCOPE_LOWERING)
-        for eid, rep in reps.items()
-    ]
-    if f_duals:
-        props.append(SolverProperty("timing_duals", "graph", dict(f_duals), "codec_optimizer.solve_representations", SCOPE_LOWERING))
-    props.append(SolverProperty("dma_caps", "graph", eff_dma, "codec_optimizer.solve_representations", SCOPE_EXECUTION_BACKEND))
-    if cluster is not None:
-        props.append(SolverProperty("cluster_placement", "graph", cluster, "codec_optimizer.solve_representations", SCOPE_LOWERING))
-    ledger = SolverLedger.from_properties(props, origin="codec_optimizer.solve_representations")
-    return _mint_coded_ir(
-        alg_ir=alg_ir.with_timing_duals(f_duals) if f_duals else alg_ir,
-        representations=reps, target_name=node.sku_id,
-        total_kl=sum(r.analytical_kl for r in reps.values()),
-        predicted_makespan_us=f_ms, fixed_point_iters=iters,
-        solver_ledger=ledger,
-    )
-
-
-# ============================================================================
-# 4. Factored Offline Weight Packer for SolvedTileGraph
+# 3. Factored Offline Weight Packer for SolvedTileGraph
 # ============================================================================
 
 
@@ -1284,21 +942,22 @@ def _pack_streams_recursive(
     wf: torch.Tensor, expr: CodecExpr, pfx: str, out: dict[str, torch.Tensor], *,
     fixed_rscale: torch.Tensor | None = None,
     absorb_fwht64: bool = True,
+    per_row_i8: bool = False,
 ) -> torch.Tensor:
     """Pack ``wf`` into exact named tensors matching ``lower_codec_expr(expr, 'decode').inputs`` and return dequantized ``wf_hat``."""
     n, k = int(wf.shape[0]), int(wf.shape[1])
     nb = k // 64
     if isinstance(expr, ca.WireCodecExpr):
-        return _pack_streams_recursive(wf, expr.payload, pfx, out, fixed_rscale=fixed_rscale, absorb_fwht64=absorb_fwht64)
+        return _pack_streams_recursive(wf, expr.payload, pfx, out, fixed_rscale=fixed_rscale, absorb_fwht64=absorb_fwht64, per_row_i8=per_row_i8)
     if isinstance(expr, ca.DiagonalGauge):
         if not expr.folded_into_norm:
             out[f"{pfx}diag"] = torch.ones((64,), dtype=torch.float32, device=wf.device)
-        return _pack_streams_recursive(wf, expr.inner, pfx, out, fixed_rscale=fixed_rscale, absorb_fwht64=absorb_fwht64)
+        return _pack_streams_recursive(wf, expr.inner, pfx, out, fixed_rscale=fixed_rscale, absorb_fwht64=absorb_fwht64, per_row_i8=per_row_i8)
     if isinstance(expr, ca.OrthoWrap):
         if not absorb_fwht64:
-            return _pack_streams_recursive(wf, expr.inner, pfx, out, fixed_rscale=fixed_rscale, absorb_fwht64=False)
+            return _pack_streams_recursive(wf, expr.inner, pfx, out, fixed_rscale=fixed_rscale, absorb_fwht64=False, per_row_i8=per_row_i8)
         wt = _apply_ortho_encode_torch(wf, expr.basis)
-        wt_hat = _pack_streams_recursive(wt, expr.inner, pfx, out, fixed_rscale=fixed_rscale, absorb_fwht64=True)
+        wt_hat = _pack_streams_recursive(wt, expr.inner, pfx, out, fixed_rscale=fixed_rscale, absorb_fwht64=True, per_row_i8=per_row_i8)
         if expr.basis.kind == OrthoKind.PLAIN_FWHT:
             return _fwht64_plain_torch(wt_hat)
         if expr.basis.kind == OrthoKind.RADEMACHER_FWHT:
@@ -1309,7 +968,11 @@ def _pack_streams_recursive(
     if isinstance(expr, ca.StreamLutCode):
         b = int(expr.bits_per_index)
         is_i8 = expr.codebook_codomain == "int8"
-        if b == 2 and is_i8:
+        lut_max = 1.5104
+        if b == 4 and is_i8:
+            lut_max = float(max(abs(v) for v in LLOYD_MAX_G16))
+            lut = torch.round(torch.tensor(list(LLOYD_MAX_G16)[:16], dtype=torch.float32, device=wf.device) / lut_max * 127.0).clamp(-127, 127).to(torch.int8)
+        elif b == 2 and is_i8:
             lut = torch.tensor([-127, -38, 38, 127], dtype=torch.int8, device=wf.device)
         elif b == 1 and is_i8:
             lut = torch.tensor([-127, 127], dtype=torch.int8, device=wf.device)
@@ -1317,11 +980,11 @@ def _pack_streams_recursive(
             lut = torch.tensor(list(LLOYD_MAX_G16)[: max(2, min(16, 1 << b))], dtype=torch.float32, device=wf.device)
             is_i8 = False
         if expr.scale_fmt == ScaleFmt.PER_ROW_FP32:
-            rsc = fixed_rscale if fixed_rscale is not None else (wf.pow(2).mean(dim=-1).sqrt().clamp_min(1e-8) * (1.5104 / 127.0 if is_i8 else 1.0)).clamp_min(1e-8).to(torch.float32)
+            rsc = fixed_rscale if fixed_rscale is not None else (wf.pow(2).mean(dim=-1).sqrt().clamp_min(1e-8) * (lut_max / 127.0 if is_i8 else 1.0)).clamp_min(1e-8).to(torch.float32)
             out[f"{pfx}rscale"] = rsc.contiguous()
             sc_exp = rsc.reshape(n, 1, 1)
         elif expr.scale_fmt == ScaleFmt.BLK64_FP16:
-            bsc = (wf.reshape(n, nb, 64).pow(2).mean(dim=-1).sqrt().clamp_min(1e-8) * (1.5104 / 127.0 if is_i8 else 1.0)).clamp_min(1e-8).to(torch.float16)
+            bsc = (wf.reshape(n, nb, 64).pow(2).mean(dim=-1).sqrt().clamp_min(1e-8) * (lut_max / 127.0 if is_i8 else 1.0)).clamp_min(1e-8).to(torch.float16)
             out[f"{pfx}scale"] = bsc.contiguous()
             sc_exp = bsc.to(torch.float32).reshape(n, nb, 1)
         else:
@@ -1400,12 +1063,12 @@ def _pack_streams_recursive(
     if (k_strata := ca.resolve_k_axis_block_split_strata(expr, k)) is not None:
         hat = torch.zeros_like(wf)
         for i, (k0, kl, s_codec) in enumerate(k_strata):
-            hat[:, k0 : k0 + kl] = _pack_streams_recursive(wf[:, k0 : k0 + kl].contiguous(), s_codec, f"{pfx}s{i}_", out, absorb_fwht64=absorb_fwht64)
+            hat[:, k0 : k0 + kl] = _pack_streams_recursive(wf[:, k0 : k0 + kl].contiguous(), s_codec, f"{pfx}s{i}_", out, absorb_fwht64=absorb_fwht64, per_row_i8=per_row_i8)
         return hat
     if isinstance(expr, ca.BlockSplitSum):
         active = [s for s in expr.strata if s.width > 0]
         if len(active) == 1:
-            return _pack_streams_recursive(wf, active[0].codec, pfx, out, absorb_fwht64=absorb_fwht64)
+            return _pack_streams_recursive(wf, active[0].codec, pfx, out, absorb_fwht64=absorb_fwht64, per_row_i8=per_row_i8)
         wb = wf.reshape(n, nb, 64)
         hat = torch.zeros_like(wb)
         pos = 0
@@ -1440,6 +1103,12 @@ def _pack_streams_recursive(
             out[f"{pfx}data"] = wf.contiguous()
             return wf
         if ak == AtomKind.INT4:
+            if per_row_i8:
+                rsc = (wf.abs().amax(dim=-1) / 7.0).clamp_min(1e-7).to(torch.float32)
+                q = torch.round(wf / rsc.unsqueeze(-1)).clamp(-7, 7).to(torch.int32)
+                out[f"{pfx}data"] = _pack_nib4((q & 0xF).to(torch.int64), n, nb * 32)
+                out[f"{pfx}rscale"] = rsc.contiguous()
+                return (q.float() * rsc.unsqueeze(-1)).reshape(n, k)
             wb = wf.reshape(n, nb, 64)
             sc = (wb.abs().amax(dim=-1) / 7.0).clamp_min(1e-7).to(torch.float16)
             scf = sc.to(torch.float32)
@@ -1452,9 +1121,20 @@ def _pack_streams_recursive(
             out[f"{pfx}data"] = wd.contiguous()
             out[f"{pfx}scale"] = wsc.contiguous()
             out[f"{pfx}gscale"] = wg.to(torch.float32).reshape(1).contiguous()
-            return (torch.tensor(_FP4_LUT, dtype=torch.float32, device=wf.device)[_unpack_nib4(wd, n, k // 16, 16)] * wsc.view(torch.float8_e4m3fn).to(torch.float32).reshape(n, k // 16, 1) * float(wg.item())).reshape(n, k)
+            deq = (torch.tensor(_FP4_LUT, dtype=torch.float32, device=wf.device)[_unpack_nib4(wd, n, k // 16, 16)] * wsc.view(torch.float8_e4m3fn).to(torch.float32).reshape(n, k // 16, 1) * float(wg.item())).reshape(n, k)
+            out[f"{pfx}rscale"] = (deq.abs().amax(dim=-1) / 126.0).clamp_min(1e-7).to(torch.float32).contiguous()
+            return deq
         if ak == AtomKind.LUT4_16:
             cb = tuple(LLOYD_MAX_G16)[:16]
+            if per_row_i8:
+                lut_max = float(max(abs(v) for v in cb))
+                lut_i8 = torch.round(torch.tensor(list(cb), dtype=torch.float32, device=wf.device) / lut_max * 127.0).clamp(-127, 127).to(torch.int8)
+                rsc = (wf.pow(2).mean(dim=-1).sqrt().clamp_min(1e-8) * (lut_max / 127.0)).clamp_min(1e-8).to(torch.float32)
+                idxs = ((wf / rsc.unsqueeze(-1)).unsqueeze(-1) - lut_i8.float()).abs().argmin(dim=-1)
+                out[f"{pfx}data"] = _pack_nib4(idxs, n, nb * 32)
+                out[f"{pfx}lut"] = lut_i8.contiguous()
+                out[f"{pfx}rscale"] = rsc.contiguous()
+                return (lut_i8.float()[idxs] * rsc.unsqueeze(-1)).reshape(n, k)
             _, codes, sc = quantize_block64_ldlq(wf, None, bits=4, codebook=cb)
             lut_t = torch.tensor(list(cb), dtype=torch.float32, device=wf.device)
             sc16 = sc.to(torch.float16)
@@ -1463,6 +1143,15 @@ def _pack_streams_recursive(
             out[f"{pfx}scale"] = sc16.contiguous()
             return (lut_t[codes.reshape(n, nb, 64)] * sc16.to(torch.float32).unsqueeze(-1)).reshape(n, k)
         if ak == AtomKind.INT6:
+            if per_row_i8:
+                rsc = (wf.abs().amax(dim=-1) / 31.0).clamp_min(1e-7).to(torch.float32)
+                codes = torch.round(wf / rsc.unsqueeze(-1)).clamp(-31, 31).to(torch.int64) + 31
+                c = codes.clamp(0, 62).reshape(n, nb, 4, 8, 2).to(torch.int64)
+                p = (c[..., 0] & 63) | ((c[..., 1] & 63) << 6)
+                words = torch.stack((p[..., 0] | (p[..., 1] << 12) | ((p[..., 2] & 0xFF) << 24), (p[..., 2] >> 8) | (p[..., 3] << 4) | (p[..., 4] << 16) | ((p[..., 5] & 0xF) << 28), (p[..., 5] >> 4) | (p[..., 6] << 8) | (p[..., 7] << 20)), dim=-1).to(torch.int32)
+                out[f"{pfx}data"] = words.reshape(n, nb, 12).contiguous()
+                out[f"{pfx}rscale"] = rsc.contiguous()
+                return ((codes - 31).float() * rsc.unsqueeze(-1)).reshape(n, k)
             _, codes, sc = quantize_block64_ldlq(wf, None, bits=6)
             c = codes.clamp(0, 62).reshape(n, nb, 4, 8, 2).to(torch.int64)
             p = (c[..., 0] & 63) | ((c[..., 1] & 63) << 6)
@@ -1472,6 +1161,12 @@ def _pack_streams_recursive(
             out[f"{pfx}scale"] = sc16.contiguous()
             return ((codes.reshape(n, nb, 64) - 31).float() * sc16.to(torch.float32).unsqueeze(-1)).reshape(n, k)
         if ak == AtomKind.INT8:
+            if per_row_i8:
+                rsc = (wf.abs().amax(dim=-1) / 127.0).clamp_min(1e-7).to(torch.float32)
+                q = torch.round(wf / rsc.unsqueeze(-1)).clamp(-127, 127).to(torch.int8)
+                out[f"{pfx}data"] = q.reshape(n, k).contiguous()
+                out[f"{pfx}rscale"] = rsc.contiguous()
+                return (q.float() * rsc.unsqueeze(-1)).reshape(n, k)
             wb = wf.reshape(n, nb, 64)
             sc = (wb.abs().amax(dim=-1) / 127.0).clamp_min(1e-7).to(torch.float16)
             scf = sc.to(torch.float32)
@@ -1492,12 +1187,12 @@ def _pack_streams_recursive(
 
 def pack_codec_streams_for_micro_ir(
     weight: torch.Tensor, expr: CodecExpr, *, align_bytes: int = EDGE_BUFFER_ALIGN_BYTES,
-    absorb_fwht64: bool = True,
+    absorb_fwht64: bool = True, per_row_i8: bool = False,
 ) -> tuple[torch.Tensor, tuple[tuple[str, int, int], ...]]:
     """Pack ``weight`` into ONE 256B-aligned byte buffer with exact ``CodecMicroProgram`` stream offsets."""
     wf = weight.detach().to(torch.float32).contiguous()
     streams: dict[str, torch.Tensor] = {}
-    _pack_streams_recursive(wf, expr, "", streams, absorb_fwht64=absorb_fwht64)
+    _pack_streams_recursive(wf, expr, "", streams, absorb_fwht64=absorb_fwht64, per_row_i8=per_row_i8)
     k_strata = ca.resolve_k_axis_block_split_strata(expr, int(wf.shape[-1]))
     if k_strata is not None:
         ordered_names = [
@@ -1549,6 +1244,8 @@ def _needs_micro_ir_stream_pack(cexpr: CodecExpr) -> bool:
         return True
     if isinstance(core, ca.CodecAtom) and core.kind == AtomKind.ZERO:
         return False
+    if isinstance(core, ca.CodecAtom) and core.kind == AtomKind.INT8:
+        return True
     return ca.effective_bpe(cexpr) < 8.0
 
 
@@ -1641,8 +1338,12 @@ def pack_weights_for_solved_graph(solved: SolvedTileGraph, state_dict: Mapping[s
             eff_label = st.codec_label
             s_offsets: tuple[tuple[str, int, int], ...] = ()
             if cexpr is not None and _needs_micro_ir_stream_pack(cexpr) and w_raw.ndim == 2 and sh[1] >= 64 and (sh[1] % 64) == 0:
+                use_per_row_i8 = any(
+                    ename in op.in_edges and op.plan is not None and str(op.plan.exec_codomain).strip().lower() in ("i8", "int8", "mpp_i8")
+                    for op in solved.ops
+                )
                 pt, s_offsets = pack_codec_streams_for_micro_ir(
-                    w_raw, cexpr, align_bytes=EDGE_BUFFER_ALIGN_BYTES, absorb_fwht64=absorb_fwht64,
+                    w_raw, cexpr, align_bytes=EDGE_BUFFER_ALIGN_BYTES, absorb_fwht64=absorb_fwht64, per_row_i8=use_per_row_i8,
                 )
                 pb, sdt, did_fwht = int(pt.numel()), cexpr.label(), bool(is_had and absorb_fwht64)
                 eff_label = cexpr.label()
@@ -1672,11 +1373,11 @@ __all__ = [
     "CalibrationStats", "LLOYD_MAX_G16", "LayerCodecAssignment", "LayerCodecCandidate", "LayerCodecSpec",
     "NetworkCodecPlan", "NoFeasiblePlanError", "PackedCodecTree", "PackedWeightBundle", "PackedWeightEntry",
     "_fit_codec_expr_to_k", "absorb_fwht64_into_linear_weight", "accumulate_block64_hessian",
-    "dequant_codec_descriptor", "dequant_codec_tree", "extract_codec_pack_spec", "extract_edge_timing_duals",
+    "dequant_codec_descriptor", "dequant_codec_tree", "extract_codec_pack_spec",
     "finalize_calibration_stats", "fit_weighted_lloyd_max_16", "fwht64_antithetic_torch", "fwht64_blocks",
     "measure_tensor_moments", "optimize_network_codecs", "pack_codec_descriptor", "pack_codec_expr",
     "pack_codec_streams_for_micro_ir", "pack_residual_svd_mmse", "pack_wcodec_2d",
     "pack_weights_for_solved_graph", "quantize_block64_ldlq", "quantize_nvfp4_2d", "quantize_nvfp4_ldlq_2d",
     "rotate_hessian_64", "solve_diagonal_gauge",
-    "solve_optimal_diagonal_gauge", "solve_representations",
+    "solve_optimal_diagonal_gauge",
 ]

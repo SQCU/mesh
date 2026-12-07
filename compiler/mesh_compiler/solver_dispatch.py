@@ -379,45 +379,12 @@ def _emit_apple_air_nax_mixed_stratum(prog: TileMonoidProgram, plan: ParetoTileP
 
 def _resolve_apple_i8_codec_layout(weight_codec: Any, k_dim: int, *, skip_fwht: bool) -> tuple[str, int]:
     """Extract fail-closed ``(bulk_kind, k_hi)`` for ``emit_nax_codec_i8_gemm`` once solver selected ``exec_codomain='i8'``."""
-    from .codec_algebra import (
-        AtomKind, CodecAtom, OrthoWrap, StreamLutCode, WireCodecExpr, resolve_k_axis_block_split_strata,
-    )
+    from .tile_monoid_ir import _apple_i8_codec_geom
 
-    def _single_kind(expr: Any) -> str | None:
-        cur = expr.payload if isinstance(expr, WireCodecExpr) else expr
-        while isinstance(cur, OrthoWrap) and skip_fwht:
-            cur = cur.inner
-        if isinstance(cur, CodecAtom):
-            if cur.kind is AtomKind.INT4:
-                return "int4"
-            if cur.kind is AtomKind.INT6:
-                return "int6"
-            if cur.kind is AtomKind.INT8:
-                return "int8"
-            if cur.kind is AtomKind.FP4_E2M1:
-                return "nvfp4"
-            if cur.kind is AtomKind.STREAM_LUT_I8:
-                return "lut4_i8"
-        if isinstance(cur, StreamLutCode) and cur.codebook_codomain == "int8":
-            return "lut2_i8" if int(cur.bits_per_index) == 2 else ("lut4_i8" if int(cur.bits_per_index) == 4 else None)
-        return None
-
-    k_strata = resolve_k_axis_block_split_strata(weight_codec, int(k_dim))
-    if k_strata is not None:
-        if len(k_strata) == 2:
-            (k0_a, kl_a, c_a), (k0_b, kl_b, c_b) = k_strata
-            a_core = c_a.payload if isinstance(c_a, WireCodecExpr) else c_a
-            while isinstance(a_core, OrthoWrap) and skip_fwht:
-                a_core = a_core.inner
-            if k0_a == 0 and isinstance(a_core, CodecAtom) and a_core.kind is AtomKind.BF16 and (kl_a % 16) == 0 and k0_b == kl_a and (kl_b % 64) == 0:
-                bk = _single_kind(c_b)
-                if bk is not None:
-                    return (bk, int(kl_a))
-        raise ValueError(f"Unsupported multi-stratum weight_codec for APPLE_AIR_NAX_CODEC i8 image: {weight_codec!r}")
-    sk = _single_kind(weight_codec)
-    if sk is None or (int(k_dim) % 64) != 0:
+    geom = _apple_i8_codec_geom(weight_codec, int(k_dim), skip_fwht=skip_fwht)
+    if geom is None:
         raise ValueError(f"Unsupported weight_codec={weight_codec!r} (K={k_dim}) for APPLE_AIR_NAX_CODEC i8 image")
-    return (sk, 0)
+    return geom
 
 
 def _emit_apple_nax_codec(prog: TileMonoidProgram, plan: ParetoTilePlan, node: NodeArch) -> LoweredDispatchArtifact:
@@ -448,17 +415,16 @@ def _emit_apple_nax_codec(prog: TileMonoidProgram, plan: ParetoTilePlan, node: N
     esfx = (f"_{ep_spec.act}" if (ep_spec and ep_spec.act) else "") + ("_cap" if (ep_spec and ep_spec.softcap != 0.0) else "") + ("_sc" if (ep_spec and ep_spec.scale != 1.0) else "")
     exec_cd = str(plan.exec_codomain).strip().lower()
     if exec_cd in ("i8", "int8", "mpp_i8"):
-        if pub_mode:
-            raise ValueError(f"{isa.value} with exec_codomain={plan.exec_codomain!r} does not support direct_ring_publish")
         bulk_kind, k_hi = _resolve_apple_i8_codec_layout(prog.weight_codec, int(prog.k), skip_fwht=skip_fwht)
-        kname = f"air_nax_i8_{bulk_kind}_hi{k_hi}_{prog.name}_{bm}x{bn}_sg{nsg}{esfx}"
+        kname = f"air_nax_i8_{bulk_kind}_hi{k_hi}_{prog.name}_{bm}x{bn}_sg{nsg}{esfx}{'_pub' if pub_mode else ''}"
         spec = mb.emit_nax_codec_i8_gemm(
             kname, M=int(prog.m), N=int(prog.n), K=int(prog.k), bulk_kind=bulk_kind, k_hi=k_hi,
             BM=bm, BN=bn, nsg=nsg, bk_step=int(plan.bk), sram_budget_bytes=sram_budget,
-            plan=plan, epilogue_spec=ep_spec,
+            plan=plan, pub_mode=pub_mode, epilogue_spec=ep_spec,
         )
         art = _air_artifact(isa, prog, plan, node, compile_air_metallib(mb.build_ir(), cap, validate=True), specs=(spec,))
-        return replace(art, metadata=art.metadata + (("dyn_args", tuple(spec.dyn_args)), ("fast_mma_image", f"int8@int8:{bulk_kind}:hi{k_hi}")))
+        extra_i8: tuple[tuple[str, Any], ...] = (("dyn_args", tuple(spec.dyn_args)), ("fast_mma_image", f"int8@int8:{bulk_kind}:hi{k_hi}")) + ((("direct_ring_publish", True),) if pub_mode else ())
+        return replace(art, metadata=art.metadata + extra_i8)
     if exec_cd not in ("bf16", "f16", "fp16", "f32", "fp32", ""):
         raise ValueError(f"Unsupported exec_codomain={plan.exec_codomain!r} for {isa.value}")
     k_strata = resolve_k_axis_block_split_strata(prog.weight_codec, int(prog.k))

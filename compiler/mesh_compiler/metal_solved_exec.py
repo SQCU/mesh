@@ -1061,6 +1061,7 @@ class _DispatchContext:
         ov = named_overrides or {}
         in_c = out_c = buf_idx = 0
         bound: list[tuple[int, MetalBuffer, int]] = []
+        op_ad = dict(op.attrs)
         w_stream_map: dict[str, tuple[int, int]] | None = None
         w_edge_b: _BufBinding | None = None
         if self.packed_weights is not None and len(op.in_edges) >= 2:
@@ -1069,6 +1070,26 @@ class _DispatchContext:
             if pw_ent is not None and bool(getattr(pw_ent, "stream_offsets", None)):
                 w_stream_map = {nm: (int(off), int(sz)) for nm, off, sz in pw_ent.stream_offsets}
                 w_edge_b = self.edge_binding(w_edge)
+
+        def _w_stream(*cands: str) -> _BufBinding | None:
+            if w_stream_map is None or w_edge_b is None:
+                return None
+            for k in cands:
+                if k in w_stream_map:
+                    soff, slen = w_stream_map[k]
+                    return _BufBinding(w_edge_b.buf, w_edge_b.offset + soff, max(16, slen))
+            return None
+
+        has_k_hi = w_stream_map is not None and ("s1_data" in w_stream_map)
+        _i8_w_lookup: dict[str, tuple[str, ...]] = {
+            "W_hi": ("s0_data",),
+            "W_data": ("s1_data", "data") if has_k_hi else ("data", "s0_data"),
+            "W_scale": ("s1_scale", "scale") if has_k_hi else ("scale", "s0_scale"),
+            "W_gscale": ("s1_gscale", "gscale") if has_k_hi else ("gscale", "s0_gscale"),
+            "W_lut": ("s1_lut", "lut") if has_k_hi else ("lut", "s0_lut"),
+            "sW": ("s1_rscale", "rscale") if has_k_hi else ("rscale", "s0_rscale"),
+        }
+
         for ak, aty, anm in arg_schema:
             if ak not in ("buf_r", "buf_w", "buf_rw", "const_f32"):
                 continue
@@ -1080,6 +1101,25 @@ class _DispatchContext:
                 b = ov[anm]
             elif anm in ("pub_ring", "pub_done", "pub_cfg"):
                 continue
+            elif ak == "buf_r" and anm == "A_hi":
+                hi_e = op_ad.get("act_hi_edge") or (op.in_edges[0] if op.in_edges else None)
+                if not isinstance(hi_e, str):
+                    raise ValueError(f"Op {op.op_id!r} arg 'A_hi' missing BF16 activation edge")
+                b = self.edge_binding(hi_e)
+            elif ak == "buf_r" and anm == "A_lo":
+                if not op.in_edges:
+                    raise ValueError(f"Op {op.op_id!r} arg 'A_lo' missing activation edge")
+                b = self.edge_binding(op.in_edges[0])
+                in_c = max(in_c, 1)
+            elif ak == "buf_r" and anm in ("sA", "SX_IN"):
+                sa_e = op_ad.get("act_scale_edge")
+                if not isinstance(sa_e, str):
+                    raise ValueError(f"Op {op.op_id!r} arg {anm!r} missing per-row activation scale edge (in_edges={op.in_edges!r})")
+                b = self.edge_binding(sa_e)
+            elif ak == "buf_r" and anm in _i8_w_lookup and (wb := _w_stream(*_i8_w_lookup[anm])) is not None:
+                b = wb
+                if in_c < 2:
+                    in_c = 2
             elif ak == "buf_r" and anm.startswith("w_") and w_stream_map is not None and w_edge_b is not None and anm[2:] in w_stream_map:
                 soff, slen = w_stream_map[anm[2:]]
                 b = _BufBinding(w_edge_b.buf, w_edge_b.offset + soff, max(16, slen))
@@ -1211,13 +1251,16 @@ def _build_tile_air(op: SolvedTileOp, art: LoweredDispatchArtifact, prog: TileMo
     elif prog.kind == "rope":
         grid = (_ceil_div(max(1, n // 2), wg), b * m, 1)
     elif prog.kind == "repr_convert":
-        if op.plan is not None:
-            is_vec_4sg = bool(op.plan.use_vec_4sg)
-        elif rep.launch_contract is not None and rep.launch_contract.required_block_dim is not None:
-            is_vec_4sg = int(rep.launch_contract.required_block_dim[0]) == 128
+        if str(dict(prog.metadata).get("scale_mode", "")).strip().lower() == "per_row":
+            grid = (b * m, 1, 1)
         else:
-            is_vec_4sg = False
-        grid = (_ceil_div(_ceil_div(n, 64), 4), b * m, 1) if is_vec_4sg else (_ceil_div(n, 64), b * m, 1)
+            if op.plan is not None:
+                is_vec_4sg = bool(op.plan.use_vec_4sg)
+            elif rep.launch_contract is not None and rep.launch_contract.required_block_dim is not None:
+                is_vec_4sg = int(rep.launch_contract.required_block_dim[0]) == 128
+            else:
+                is_vec_4sg = False
+            grid = (_ceil_div(_ceil_div(n, 64), 4), b * m, 1) if is_vec_4sg else (_ceil_div(n, 64), b * m, 1)
     elif prog.kind == "pointwise" and any(ak == "gid_u1" for ak, _, _ in rep.arg_schema):
         grid = (_ceil_div(b * m * n, wg), 1, 1)
     elif prog.kind in ("pointwise", "vector", "recurrent_carry"):
@@ -1447,6 +1490,7 @@ class CompiledMetalSolvedGraph:
         comm_id: str | None = None,
         forced_strip_count: int | None = None,
         gen_slots: int = _DEFAULT_GEN_SLOTS,
+        weight_codecs: Mapping[str, Any] | None = None,
     ) -> None:
         eff_ws, eff_rank = int(world_size), int(rank)
         if eff_ws < 1 or not (0 <= eff_rank < eff_ws):
@@ -1543,15 +1587,27 @@ class CompiledMetalSolvedGraph:
                 state_pairs=state_pairs, persistent_ports=persistent_ports,
                 fabric=live_fab, dma_caps=live_caps, participants=live_parts,
                 world_size=eff_ws, rank=eff_rank, forced_strip_count=forced_strip_count,
+                weight_codecs=weight_codecs,
             )
+
+        if packed_weights is None and param_tensors:
+            from .codec_algebra import CodecExpr
+            from .codec_optimizer import pack_weights_for_solved_graph
+
+            if any(
+                isinstance(getattr(op.tile_program, "weight_codec", None), CodecExpr)
+                or isinstance(dict(op.attrs).get("weight_codec"), CodecExpr)
+                for op in solved.ops
+            ):
+                packed_weights = pack_weights_for_solved_graph(solved, param_tensors)
 
         self.solved_tile_graph = solved
         self.packed_weights = packed_weights
         merged_params: dict[str, torch.Tensor] = {}
-        if packed_weights is not None and hasattr(packed_weights, "packed_tensors"):
-            merged_params.update(packed_weights.packed_tensors)
         if param_tensors:
             merged_params.update(param_tensors)
+        if packed_weights is not None and hasattr(packed_weights, "packed_tensors"):
+            merged_params.update(packed_weights.packed_tensors)
         self.param_tensors = merged_params
         self.page_table_plan, self.program_id, self.shared_page_table_buf = page_table_plan, program_id, shared_page_table_buf
         self._owned_bufs: list[MetalBuffer] = []
@@ -2041,7 +2097,7 @@ class CompiledMetalSolvedGraph:
         if fused_prod_id is not None and fused_prod_id in op_dispatch_pos:
             p_idx, p_op = op_dispatch_pos[fused_prod_id]
             p_disp = dispatches[p_idx]
-            if p_disp.isa in (LoweringISA.APPLE_AIR_NAX_FULLK, LoweringISA.APPLE_AIR_NAX_KS4, LoweringISA.APPLE_AIR_SPLIT_REDUCE, LoweringISA.APPLE_AIR_SG8X8, LoweringISA.APPLE_AIR_SIMT) or (p_disp.isa is LoweringISA.APPLE_AIR_NAX_CODEC and p_disp.threadgroup[0] == 128):
+            if p_disp.isa in (LoweringISA.APPLE_AIR_NAX_FULLK, LoweringISA.APPLE_AIR_NAX_KS4, LoweringISA.APPLE_AIR_NAX_CODEC, LoweringISA.APPLE_AIR_SPLIT_REDUCE, LoweringISA.APPLE_AIR_SG8X8, LoweringISA.APPLE_AIR_SIMT):
                 row_grid, col_grid = int(p_disp.grid[0]), int(p_disp.grid[1])
             else:
                 row_grid, col_grid = int(p_disp.grid[1]), int(p_disp.grid[0])

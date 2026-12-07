@@ -295,10 +295,11 @@ _ATOM_STRUCTURES: dict[AtomKind, CodecStructure] = {
     AtomKind.INT4: CodecStructure(bpe_payload=4.25, block_elems=64, k_align=64, unpack_ops_by_operand=((HwOperand.I8, 2.0), (HwOperand.BF16, 4.0)), pack_ops_per_elem=4.0, supports_had_passthrough=True),
     AtomKind.INT6: CodecStructure(bpe_payload=6.25, block_elems=64, k_align=64, unpack_ops_by_operand=((HwOperand.I8, 3.5), (HwOperand.BF16, 5.0)), pack_ops_per_elem=6.0, supports_had_passthrough=True),
     AtomKind.INT8: CodecStructure(bpe_payload=8.25, block_elems=64, k_align=64, unpack_ops_by_operand=((HwOperand.I8, 0.5), (HwOperand.BF16, 2.0)), pack_ops_per_elem=2.5, supports_had_passthrough=True),
-    AtomKind.FP4_E2M1: CodecStructure(bpe_payload=4.50, block_elems=16, k_align=64, unpack_ops_by_operand=((HwOperand.FP4, 0.5), (HwOperand.BF16, 3.0)), pack_ops_per_elem=4.0),
+    AtomKind.FP4_E2M1: CodecStructure(bpe_payload=4.50, block_elems=16, k_align=64, unpack_ops_by_operand=((HwOperand.FP4, 0.5), (HwOperand.I8, 2.5), (HwOperand.BF16, 3.0)), pack_ops_per_elem=4.0),
     AtomKind.FP8_E4M3: CodecStructure(bpe_payload=8.25, block_elems=32, k_align=64, unpack_ops_by_operand=((HwOperand.FP8, 0.5), (HwOperand.BF16, 2.0)), pack_ops_per_elem=2.0),
-    AtomKind.LUT4_16: CodecStructure(bpe_payload=4.25, block_elems=64, k_align=64, unpack_ops_by_operand=((HwOperand.BF16, 3.5), (HwOperand.F16, 3.5)), pack_ops_per_elem=12000.0, sram_lut_bytes=64, requires_aot=True, supports_had_passthrough=True),
-    AtomKind.RVQ_27B: CodecStructure(bpe_payload=3.75, block_elems=64, k_align=64, unpack_ops_by_operand=((HwOperand.BF16, 3.0),), pack_ops_per_elem=15000.0, sram_lut_bytes=4096, requires_aot=True),
+    AtomKind.LUT4_16: CodecStructure(bpe_payload=4.25, block_elems=64, k_align=64, unpack_ops_by_operand=((HwOperand.I8, 2.0), (HwOperand.BF16, 3.5), (HwOperand.F16, 3.5)), pack_ops_per_elem=12000.0, sram_lut_bytes=64, requires_aot=True, supports_had_passthrough=True),
+    AtomKind.RVQ_27B: CodecStructure(bpe_payload=3.75, block_elems=64, k_align=64, unpack_ops_by_operand=((HwOperand.I8, 2.5), (HwOperand.BF16, 3.0)), pack_ops_per_elem=15000.0, sram_lut_bytes=4096, requires_aot=True),
+    AtomKind.STREAM_LUT_I8: CodecStructure(bpe_payload=2.0, block_elems=64, k_align=64, unpack_ops_by_operand=((HwOperand.I8, 1.55), (HwOperand.BF16, 3.55), (HwOperand.F16, 3.55)), pack_ops_per_elem=14000.0, sram_lut_bytes=4, requires_aot=True, supports_had_passthrough=True),
     AtomKind.ZERO: CodecStructure(bpe_payload=0.0, block_elems=1, k_align=1, unpack_ops_by_operand=((HwOperand.I8, 0.0), (HwOperand.BF16, 0.0))),
 }
 
@@ -401,7 +402,7 @@ class StreamLutCode(_MicroIRMixin):
         lut_b = self.lut_entries * self.group_dim * self.stages * (1 if self.codebook_codomain == "int8" else 4)
         return CodecStructure(
             bpe_payload=self.effective_rate_bpe, block_elems=self.block_size, k_align=self.block_size,
-            basis_ops_per_elem=18.0,
+            basis_ops_per_elem=0.0,
             unpack_ops_by_operand=((HwOperand.I8, unpack_i8), (HwOperand.BF16, unpack_i8 + 2.0), (HwOperand.F16, unpack_i8 + 2.0)),
             pack_ops_per_elem=14000.0, sram_lut_bytes=max(4, lut_b), requires_aot=True,
             supports_had_passthrough=True, load_efficiency=0.97, store_efficiency=0.85,
@@ -612,7 +613,7 @@ def resolve_k_axis_block_split_strata(
         return None
     base_e: CodecExpr = expr.payload if isinstance(expr, WireCodecExpr) else expr
     unw = unwrap_codec_transforms(base_e)
-    if unw.gauges or not isinstance(unw.core, BlockSplitSum):
+    if any(not g.folded_into_norm for g in unw.gauges) or not isinstance(unw.core, BlockSplitSum):
         return None
     if any((not b.is_hadamard) or int(b.block_size) != 64 for b in unw.ortho_bases):
         return None
@@ -972,13 +973,13 @@ def evaluate_codec_expr(
         t_us = t_in if expr.folded_into_norm else (t_in + node.launch_alpha_us + (float(m) * float(k) * 4.0 / (eff_bw * 1e9)) * 1e6)
     elif isinstance(expr, BlockSplitSum):
         active = [s for s in expr.strata if s.width > 0]
-        n_act = len(active)
-        t_us = (
-            sum(node.launch_alpha_us + (float(m) * float(s.width) * 4.0 / (eff_bw * 1e9)) * 1e6 for s in active)
-            + float(n_act - 1) * (node.launch_alpha_us + (float(m) * float(n) * 6.0 / (eff_bw * 1e9)) * 1e6)
-        ) if n_act > 1 else 0.0
-        for s in active:
-            t_us += _sub_t(s.codec, k_val=s.width, bh=n_act == 1 and basis_hoisted)
+        if not active:
+            t_us = 0.0
+        else:
+            t_us = node.launch_alpha_us + sum(
+                max(0.0, _sub_t(s.codec, k_val=s.width, bh=basis_hoisted) - node.launch_alpha_us)
+                for s in active
+            )
     elif isinstance(expr, SubspaceSplitSum):
         t_c = _sub_t(expr.complement)
         st = codec_expr_structure(expr.subspace)
@@ -989,7 +990,7 @@ def evaluate_codec_expr(
             st = codec_expr_structure(expr.residual)
             t_us = t_b + derive_local_linear_cost(node, st, m, expr.rank_r, k, basis_hoisted=True).time_us + derive_local_linear_cost(node, st, m, n, expr.rank_r, basis_hoisted=True).time_us
         else:
-            t_us = t_b + _sub_t(expr.residual)
+            t_us = t_b + max(0.0, _sub_t(expr.residual) - node.launch_alpha_us)
     elif isinstance(expr, RecurrentCarryCodec):
         t_us = node.launch_alpha_us + (float(m) * float(k) * (mom.bpe / 8.0) * 2.0 / (eff_bw * 1e9)) * 1e6
     elif isinstance(expr, KVCacheCodec):
@@ -1311,20 +1312,22 @@ def synthesize_codec_frontier(
     def _maybe_wire(ex: CodecExpr) -> CodecExpr:
         return WireCodecExpr(ex, link_gbs=link_gbs, latency_us=link_lat, pipelined=True) if is_link else ex
 
+    lut4_i8 = StreamLutCode(bits_per_index=4, codebook_codomain="int8", dyadic_default=True, scale_fmt=ScaleFmt.PER_ROW_FP32)
+    lut2_i8 = StreamLutCode(bits_per_index=2, codebook_codomain="int8", dyadic_default=True, scale_fmt=ScaleFmt.PER_ROW_FP32)
     bulk_atoms: list[CodecExpr] = [
         ATOM_INT4,
         ATOM_FP4_E2M1,
+        lut4_i8,
+        lut2_i8,
         ATOM_LUT4_16,
-        StreamLutCode(bits_per_index=2, codebook_codomain="int8", dyadic_default=True, scale_fmt=ScaleFmt.PER_ROW_FP32),
     ]
     low_bulk_leaves = [a for a in bulk_atoms if bulk_bpe_of(a) <= max_bulk_bpe + 1e-9]
     outliers: tuple[CodecAtom, ...] = (ATOM_FP8_E4M3, ATOM_WIRE_BF16) if node.supports_mma(HwOperand.FP8) else (ATOM_WIRE_BF16, ATOM_FP8_E4M3)
-    hp_stratum: CodecExpr = ATOM_FP8_E4M3 if node.supports_mma(HwOperand.FP8) else OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT8)
+    hp_stratum: CodecExpr = ATOM_FP8_E4M3 if node.supports_mma(HwOperand.FP8) else ATOM_WIRE_BF16
 
     low_cands: list[CodecExpr] = []
     for leaf in low_bulk_leaves:
-        if isinstance(leaf, CodecAtom) and leaf.kind == AtomKind.FP4_E2M1:
-            low_cands.append(_maybe_wire(leaf))
+        low_cands.append(_maybe_wire(leaf))
         low_cands.append(_maybe_wire(OrthoWrap(RAD_FWHT64_BASIS, leaf)))
         for k_out in (1, 2, 4):
             for out_atom in outliers:
@@ -1333,9 +1336,18 @@ def synthesize_codec_frontier(
         for k_hp in (64, 128):
             if k_hp < kt and (kt - k_hp) >= kt // 2:
                 k_blk = kt - k_hp
-                for bc in (OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT4), ATOM_FP4_E2M1, OrthoWrap(RAD_FWHT64_BASIS, ATOM_LUT4_16)):
+                for bc in (
+                    ATOM_INT4,
+                    OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT4),
+                    ATOM_FP4_E2M1,
+                    lut4_i8,
+                    OrthoWrap(RAD_FWHT64_BASIS, lut4_i8),
+                    lut2_i8,
+                    OrthoWrap(RAD_FWHT64_BASIS, lut2_i8),
+                    OrthoWrap(RAD_FWHT64_BASIS, ATOM_LUT4_16),
+                ):
                     if bulk_bpe_of(bc) <= max_bulk_bpe + 1e-9:
-                        low_cands.append(BlockSplitSum((BlockStratum("bulk", k_blk, bc), BlockStratum("hp", k_hp, hp_stratum)), k_total=kt))
+                        low_cands.append(BlockSplitSum((BlockStratum("hi", k_hp, hp_stratum), BlockStratum("bulk", k_blk, bc)), k_total=kt))
     if not is_link and min(nt, kt) >= 128:
         for bc in (OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT4), ATOM_FP4_E2M1):
             if bulk_bpe_of(bc) <= max_bulk_bpe + 1e-9:
@@ -1370,8 +1382,10 @@ def synthesize_codec_frontier(
             min_sh = min((p.lyapunov_shift for p in low_scored), default=math.inf)
             cert = f"no_bulk_le_{max_bulk_bpe:.2f}_lyapunov_feasible(min_shift={min_sh:.6g}>{max_lyapunov_shift:.6g})"
         hp_cands: list[CodecExpr] = [
+            _maybe_wire(ATOM_INT6),
             _maybe_wire(OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT6)),
             _maybe_wire(OrthoWrap(RAD_FWHT64_BASIS, SparseOutlierSplit(2, 64, ATOM_WIRE_BF16, ATOM_INT6))),
+            _maybe_wire(ATOM_INT8),
             _maybe_wire(OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT8)),
             _maybe_wire(ATOM_FP8_E4M3),
             _maybe_wire(ATOM_WIRE_BF16),
@@ -1474,18 +1488,22 @@ def synthesize_codec_expr(
     basis = antithetic_fwht64_basis(depth_idx) if depth_idx > 0 else RAD_FWHT64_BASIS
     rm = RoundingMode.LDLQ_HESSIAN if allow_ldlq else RoundingMode.RTN
     wrap = (lambda e: DiagonalGauge(e, 0.5, True)) if allow_diagonal_gauge else (lambda e: e)
+    lut4_i8 = StreamLutCode(bits_per_index=4, codebook_codomain="int8", dyadic_default=True, scale_fmt=ScaleFmt.PER_ROW_FP32)
+    lut2_i8 = StreamLutCode(bits_per_index=2, codebook_codomain="int8", dyadic_default=True, scale_fmt=ScaleFmt.PER_ROW_FP32)
     fwht_i4, fwht_i6, fwht_i8 = wrap(OrthoWrap(basis, ATOM_INT4.with_rounding(rm))), wrap(OrthoWrap(basis, ATOM_INT6.with_rounding(rm))), wrap(OrthoWrap(basis, ATOM_INT8.with_rounding(rm)))
-    fwht_lut4, g_fp4, g_fp8 = wrap(OrthoWrap(basis, ATOM_LUT4_16.with_rounding(rm))), wrap(ATOM_FP4_E2M1.with_rounding(rm)), wrap(ATOM_FP8_E4M3.with_rounding(rm))
-    hp = g_fp8 if node.supports_mma(HwOperand.FP8) else fwht_i8
+    fwht_lut4, fwht_lut4_i8, fwht_lut2_i8 = wrap(OrthoWrap(basis, ATOM_LUT4_16.with_rounding(rm))), wrap(OrthoWrap(basis, lut4_i8)), wrap(OrthoWrap(basis, lut2_i8))
+    g_fp4, g_fp8 = wrap(ATOM_FP4_E2M1.with_rounding(rm)), wrap(ATOM_FP8_E4M3.with_rounding(rm))
+    hp = g_fp8 if node.supports_mma(HwOperand.FP8) else ATOM_WIRE_BF16
     sel2_i4, sel2_i6, sel2_lut4 = SparseOutlierSplit(2, 64, hp, fwht_i4), SparseOutlierSplit(2, 64, hp, fwht_i6), SparseOutlierSplit(2, 64, hp, fwht_lut4)
 
-    cands: list[CodecExpr] = [sel2_i6, sel2_i4]
+    cands: list[CodecExpr] = [
+        ATOM_INT8.with_rounding(rm), ATOM_INT6.with_rounding(rm), ATOM_INT4.with_rounding(rm),
+        fwht_i8, fwht_i6, fwht_i4, g_fp8, g_fp4, sel2_i6, sel2_i4,
+    ]
     if allow_lut_atoms:
-        cands.append(sel2_lut4)
-    if kt < 64:
-        cands.extend([fwht_i8, fwht_i6, g_fp8, g_fp4, fwht_i4] + ([fwht_lut4] if allow_lut_atoms else []))
+        cands.extend((lut4_i8, lut2_i8, fwht_lut4_i8, fwht_lut2_i8, fwht_lut4, sel2_lut4))
     if allow_residual_code and min(nt, kt) >= 128:
-        for base_c in ([g_fp4, fwht_i4, fwht_i6] + ([fwht_lut4] if allow_lut_atoms else [])):
+        for base_c in ([g_fp4, fwht_i4, fwht_i6] + ([fwht_lut4_i8, fwht_lut4] if allow_lut_atoms else [])):
             for r in (16, 32):
                 if r * 4 < min(nt, kt):
                     cands.append(ResidualCode(base_c, ATOM_INT8, r, nt, kt, True))
@@ -1494,12 +1512,12 @@ def synthesize_codec_expr(
     if allow_subspace_split and kt >= 256:
         for r in (16, 32, 64):
             if r * 8 <= kt:
-                for comp in ([fwht_i4, sel2_i4, fwht_i6, g_fp4] + ([fwht_lut4] if allow_lut_atoms else [])):
+                for comp in ([fwht_i4, sel2_i4, fwht_i6, g_fp4] + ([fwht_lut4_i8, fwht_lut4] if allow_lut_atoms else [])):
                     cands.append(SubspaceSplitSum(r, kt, hp, comp))
     if kt >= 128 and (kt % 64) == 0:
-        bulks: list[CodecExpr] = [fwht_i4, sel2_i4, fwht_i6, sel2_i6, g_fp4] + ([fwht_lut4] if allow_lut_atoms else [])
+        bulks: list[CodecExpr] = [ATOM_INT4.with_rounding(rm), fwht_i4, sel2_i4, ATOM_INT6.with_rounding(rm), fwht_i6, sel2_i6, g_fp4] + ([lut4_i8, fwht_lut4_i8, lut2_i8, fwht_lut2_i8, fwht_lut4] if allow_lut_atoms else [])
         mids: tuple[CodecExpr, ...] = (fwht_i6, sel2_i6, g_fp8, fwht_i8)
-        for k_hp in sorted({w for w in (0, 16, 32, 64, 128) if w < kt}):
+        for k_hp in sorted({w for w in (0, 64, 128) if w < kt}):
             rem = kt - k_hp
             for mf in (0.0, 0.0625, 0.125, 0.25):
                 k_mid = (int(rem * mf) // 64) * 64
@@ -1509,11 +1527,11 @@ def synthesize_codec_expr(
                     continue
                 for bc in bulks:
                     if k_mid == 0 and k_hpe > 0:
-                        cands.append(BlockSplitSum((BlockStratum("bulk", k_bulk, bc), BlockStratum("hp", k_hpe, hp)), ranked_asc, kt))
+                        cands.append(BlockSplitSum((BlockStratum("hi", k_hpe, hp), BlockStratum("bulk", k_bulk, bc)), ranked_asc, kt))
                     elif k_mid > 0:
                         for mc in mids:
                             if effective_bpe(mc) > effective_bpe(bc):
-                                strata = (BlockStratum("bulk", k_bulk, bc), BlockStratum("mid", k_mid, mc)) + ((BlockStratum("hp", k_hpe, hp),) if k_hpe > 0 else ())
+                                strata = ((BlockStratum("hi", k_hpe, hp),) if k_hpe > 0 else ()) + (BlockStratum("mid", k_mid, mc), BlockStratum("bulk", k_bulk, bc))
                                 cands.append(BlockSplitSum(strata, ranked_asc, kt))
 
     scored = [
