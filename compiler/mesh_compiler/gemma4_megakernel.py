@@ -2596,12 +2596,13 @@ class CompiledGemma4Megakernel:
 
         self.node_arch = node_arch
         self.B = int(batch_size)
+        self.use_stage_dispatch = int(node_arch.die_fabric.coherence_domains) > 1
         self.G = int(grid_tgs) if grid_tgs is not None else choose_persistent_grid(node_arch, batch_size=self.B)
-        self.separate_lm_head = (self.B > 1) if separate_lm_head is None else bool(separate_lm_head)
+        self.separate_lm_head = True if self.use_stage_dispatch else ((self.B > 1) if separate_lm_head is None else bool(separate_lm_head))
         self.G_lm = 256 if self.separate_lm_head else self.G
         self.kv_len_sliding = int(kv_len_sliding)
         self.kv_len_global = int(kv_len_global)
-        self.mqa_splits = min(int(mqa_splits), max(1, self.G // self.B))
+        self.mqa_splits = int(mqa_splits) if self.use_stage_dispatch else min(int(mqa_splits), max(1, self.G // self.B))
 
         p = Path(megapack_path)
         with open(p, "rb") as f:
@@ -2634,27 +2635,32 @@ class CompiledGemma4Megakernel:
             "fence_all_warps": bool(df.pub_fence_all_warps),
         }
         cap = air_capability_for_node(node_arch)
-        b = AirModuleBuilder(cap, module_name=f"gemma4_mega_{m['profile']}_b{self.B}_g{self.G}_s{wd_splits}_sl{int(self.separate_lm_head)}_sc{bar_kw['atomic_scope']}")
-        emit_gemma4_e2b_persistent_megakernel(
-            b, "gemma4_mega", G=self.G, n_layers=int(m["n_layers"]), D=D, PLE=int(m["PLE"]),
-            V_shard=int(m["V_shard"]), attn_codec=m["attn_codec"], ffn_base_codec=m["ffn_base_codec"],
-            ffn_wide_codec=m["ffn_wide_codec"], ple_codec=m["ple_codec"], lm_head_codec=m["lm_head_codec"],
-            use_fwht64=bool(m["use_fwht64"]), kv_len_sliding=self.kv_len_sliding,
-            kv_len_global=self.kv_len_global, mqa_splits=self.mqa_splits, wd_splits=wd_splits,
-            wd_tile_k=wd_tile_k, batch_size=self.B, include_lm_head_code=(not self.separate_lm_head),
-            bar_kw=bar_kw,
-        )
-        kern_names = ["gemma4_mega"]
-        if self.separate_lm_head:
-            emit_gemma4_lm_head_topk_kernel(
-                b, "gemma4_lm_head", G=self.G_lm, D=D, lm_head_codec=m["lm_head_codec"],
-                B=self.B, xrot_off=lay["OFF_XROT"],
+        self._stage_pipes: dict[str, Any] = {}
+        self._cfg_stride = 256
+        if self.use_stage_dispatch:
+            self._build_stage_pipelines(cap, m, D, lay, wd_tile_k)
+        else:
+            b = AirModuleBuilder(cap, module_name=f"gemma4_mega_{m['profile']}_b{self.B}_g{self.G}_s{wd_splits}_sl{int(self.separate_lm_head)}_sc{bar_kw['atomic_scope']}")
+            emit_gemma4_e2b_persistent_megakernel(
+                b, "gemma4_mega", G=self.G, n_layers=int(m["n_layers"]), D=D, PLE=int(m["PLE"]),
+                V_shard=int(m["V_shard"]), attn_codec=m["attn_codec"], ffn_base_codec=m["ffn_base_codec"],
+                ffn_wide_codec=m["ffn_wide_codec"], ple_codec=m["ple_codec"], lm_head_codec=m["lm_head_codec"],
+                use_fwht64=bool(m["use_fwht64"]), kv_len_sliding=self.kv_len_sliding,
+                kv_len_global=self.kv_len_global, mqa_splits=self.mqa_splits, wd_splits=wd_splits,
+                wd_tile_k=wd_tile_k, batch_size=self.B, include_lm_head_code=(not self.separate_lm_head),
+                bar_kw=bar_kw,
             )
-            kern_names.append("gemma4_lm_head")
-        self.metallib = compile_air_metallib(b.build_ir(), cap, validate=True)
-        pipes = self.dev.compile_metallib_pipelines(self.metallib, kern_names)
-        self.ps = pipes["gemma4_mega"]
-        self.ps_lm = pipes.get("gemma4_lm_head")
+            kern_names = ["gemma4_mega"]
+            if self.separate_lm_head:
+                emit_gemma4_lm_head_topk_kernel(
+                    b, "gemma4_lm_head", G=self.G_lm, D=D, lm_head_codec=m["lm_head_codec"],
+                    B=self.B, xrot_off=lay["OFF_XROT"],
+                )
+                kern_names.append("gemma4_lm_head")
+            self.metallib = compile_air_metallib(b.build_ir(), cap, validate=True)
+            pipes = self.dev.compile_metallib_pipelines(self.metallib, kern_names)
+            self.ps = pipes["gemma4_mega"]
+            self.ps_lm = pipes.get("gemma4_lm_head")
 
         flat_full: list[int] = []
         for row in m["layer_meta"]:
@@ -2695,10 +2701,62 @@ class CompiledGemma4Megakernel:
             src = x2[b if b < int(x2.shape[0]) else 0].contiguous()
             self.b_act.copy_from_tensor(src, b * self._lay["STR_D"] * 2)
 
+    def _build_stage_pipelines(self, cap: Any, m: Mapping[str, Any], D: int, lay: Mapping[str, int], wd_tile_k: int) -> None:
+        b = AirModuleBuilder(cap, module_name=f"g4stage_{m['profile']}_b{self.B}_tk{wd_tile_k}")
+        knames = emit_gemma4_e2b_stage_kernels(
+            b, D=D, PLE=int(m["PLE"]),
+            attn_codec=m["attn_codec"], ffn_base_codec=m["ffn_base_codec"],
+            ffn_wide_codec=m["ffn_wide_codec"], ple_codec=m["ple_codec"],
+            lm_head_codec=m["lm_head_codec"], use_fwht64=bool(m["use_fwht64"]),
+            kv_len_sliding=self.kv_len_sliding, kv_len_global=self.kv_len_global,
+            mqa_splits=self.mqa_splits, wd_tile_k=wd_tile_k, batch_size=self.B,
+            G_lm=self.G_lm, y_out_compact=False,
+        )
+        self.metallib = compile_air_metallib(b.build_ir(), cap, validate=True)
+        self._stage_pipes = self.dev.compile_metallib_pipelines(self.metallib, knames)
+        self.ps = self._stage_pipes["st_qkv"]
+        self.ps_lm = self._stage_pipes["gemma4_lm_head"]
+        n_l = int(m["n_layers"])
+        cfg_t = torch.zeros(n_l * (self._cfg_stride // 4), dtype=torch.int32)
+        for l in range(n_l):
+            cfg_t[l * (self._cfg_stride // 4)] = l
+        self.b_lyr_cfg = _alloc_private_shared_buffer(self.dev, int(cfg_t.numel()) * 4)
+        self.b_lyr_cfg.copy_from_tensor(cfg_t, 0)
+
     def run_decode_step(self, x_in: torch.Tensor | None = None, *, include_lm_head: bool = True) -> float:
         """Execute ALL 35 Gemma-4-E2B layers (+ 262k lm_head top-k) for B tokens in ONE single Metal command buffer. Returns ms."""
         if x_in is not None:
             self.set_input(x_in)
+        if self.use_stage_dispatch:
+            enc = self.dev.new_command_encoder()
+            _encode_stage_init(enc, self._stage_pipes, self.b_act, self.B)
+            ltypes = self.meta["layer_types"]
+            first_sh = int(self.meta["first_shared"])
+            for l in range(int(self.meta["n_layers"])):
+                is_g = ltypes[l] == "full_attention"
+                is_sh = l >= first_sh
+                _encode_stage_layer_pre(
+                    enc, self._stage_pipes, self.weight_blob, self.b_meta_full, self.b_act,
+                    self.b_k_slid, self.b_v_slid, self.b_k_glob, self.b_v_glob, self.b_mqa_p,
+                    self.b_act, self.b_lyr_cfg, l * self._cfg_stride,
+                    B=self.B, mqa_splits=self.mqa_splits, is_global=is_g, is_wide=is_sh,
+                )
+                _encode_stage_layer_post(
+                    enc, self._stage_pipes, self.weight_blob, self.b_meta_full, self.b_act,
+                    self.b_act, self.b_lyr_cfg, l * self._cfg_stride, B=self.B,
+                )
+            if include_lm_head and self.ps_lm is not None:
+                enc.set_pipeline(self.ps_lm)
+                enc.set_buffer(self.weight_blob, 0, 0)
+                enc.set_buffer(self.weight_blob, 0, 1)
+                enc.set_buffer(self.b_lm_meta, 0, 2)
+                enc.set_buffer(self.b_act, 0, 3)
+                enc.set_buffer(self.b_out_val, 0, 4)
+                enc.set_buffer(self.b_out_id, 0, 5)
+                enc.dispatch((self.G_lm, 1, 1), (256, 1, 1))
+            t0 = time.perf_counter()
+            enc.commit_async().wait()
+            return (time.perf_counter() - t0) * 1e3
         self.b_sync.copy_from_tensor(self._zero_sync, 0)
         enc = self.dev.new_command_encoder()
         enc.set_pipeline(self.ps)
@@ -3110,11 +3168,12 @@ class DistributedGemma4Megakernel:
         self.rank, self.world_size = int(rank), int(world_size)
         self.node_arch = node_arch
         self.B = int(batch_size)
+        self.use_stage_dispatch = int(node_arch.die_fabric.coherence_domains) > 1
         self.G = int(grid_tgs) if grid_tgs is not None else choose_persistent_grid(node_arch, batch_size=self.B)
         self.G_lm = 256
         self.kv_len_sliding = int(kv_len_sliding)
         self.kv_len_global = int(kv_len_global)
-        self.mqa_splits = min(int(mqa_splits), max(1, self.G // self.B))
+        self.mqa_splits = int(mqa_splits) if self.use_stage_dispatch else min(int(mqa_splits), max(1, self.G // self.B))
 
         p = Path(megapack_path)
         with open(p, "rb") as f:
@@ -3219,22 +3278,38 @@ class DistributedGemma4Megakernel:
             "atomic_scope": int(df.pub_atomic_scope),
             "fence_all_warps": bool(df.pub_fence_all_warps),
         }
-        b = AirModuleBuilder(cap, module_name=f"g4dist_{m['profile']}_b{self.B}_g{self.G}_w{self.world_size}_sc{bar_kw['atomic_scope']}")
-        emit_gemma4_e2b_dist_layer_kernels(
-            b, G=self.G, D=D, PLE=int(m["PLE"]),
-            attn_codec=m["attn_codec"], ffn_base_codec=m["ffn_base_codec"],
-            ffn_wide_codec=m["ffn_wide_codec"], ple_codec=m["ple_codec"],
-            use_fwht64=bool(m["use_fwht64"]), kv_len_sliding=self.kv_len_sliding,
-            kv_len_global=self.kv_len_global, mqa_splits=self.mqa_splits,
-            wd_tile_k=wd_tile_k, batch_size=self.B, bar_kw=bar_kw,
-        )
-        emit_gemma4_lm_head_topk_kernel(
-            b, "gemma4_lm_head", G=self.G_lm, D=D, lm_head_codec=m["lm_head_codec"],
-            B=self.B, xrot_off=lay["OFF_XROT"],
-        )
-        self.metallib = compile_air_metallib(b.build_ir(), cap, validate=True)
-        pipes = self.dev.compile_metallib_pipelines(self.metallib, ["gemma4_dist_pre", "gemma4_dist_post", "gemma4_lm_head"])
-        self.ps_pre, self.ps_post, self.ps_lm = pipes["gemma4_dist_pre"], pipes["gemma4_dist_post"], pipes["gemma4_lm_head"]
+        self._stage_pipes: dict[str, Any] = {}
+        if self.use_stage_dispatch:
+            b = AirModuleBuilder(cap, module_name=f"g4dist_st_{m['profile']}_b{self.B}_w{self.world_size}_tk{wd_tile_k}")
+            knames = emit_gemma4_e2b_stage_kernels(
+                b, D=D, PLE=int(m["PLE"]),
+                attn_codec=m["attn_codec"], ffn_base_codec=m["ffn_base_codec"],
+                ffn_wide_codec=m["ffn_wide_codec"], ple_codec=m["ple_codec"],
+                lm_head_codec=m["lm_head_codec"], use_fwht64=bool(m["use_fwht64"]),
+                kv_len_sliding=self.kv_len_sliding, kv_len_global=self.kv_len_global,
+                mqa_splits=self.mqa_splits, wd_tile_k=wd_tile_k, batch_size=self.B,
+                G_lm=self.G_lm, y_out_compact=True,
+            )
+            self.metallib = compile_air_metallib(b.build_ir(), cap, validate=True)
+            self._stage_pipes = self.dev.compile_metallib_pipelines(self.metallib, knames)
+            self.ps_pre, self.ps_post, self.ps_lm = self._stage_pipes["st_qkv"], self._stage_pipes["st_pple_norm"], self._stage_pipes["gemma4_lm_head"]
+        else:
+            b = AirModuleBuilder(cap, module_name=f"g4dist_{m['profile']}_b{self.B}_g{self.G}_w{self.world_size}_sc{bar_kw['atomic_scope']}")
+            emit_gemma4_e2b_dist_layer_kernels(
+                b, G=self.G, D=D, PLE=int(m["PLE"]),
+                attn_codec=m["attn_codec"], ffn_base_codec=m["ffn_base_codec"],
+                ffn_wide_codec=m["ffn_wide_codec"], ple_codec=m["ple_codec"],
+                use_fwht64=bool(m["use_fwht64"]), kv_len_sliding=self.kv_len_sliding,
+                kv_len_global=self.kv_len_global, mqa_splits=self.mqa_splits,
+                wd_tile_k=wd_tile_k, batch_size=self.B, bar_kw=bar_kw,
+            )
+            emit_gemma4_lm_head_topk_kernel(
+                b, "gemma4_lm_head", G=self.G_lm, D=D, lm_head_codec=m["lm_head_codec"],
+                B=self.B, xrot_off=lay["OFF_XROT"],
+            )
+            self.metallib = compile_air_metallib(b.build_ir(), cap, validate=True)
+            pipes = self.dev.compile_metallib_pipelines(self.metallib, ["gemma4_dist_pre", "gemma4_dist_post", "gemma4_lm_head"])
+            self.ps_pre, self.ps_post, self.ps_lm = pipes["gemma4_dist_pre"], pipes["gemma4_dist_post"], pipes["gemma4_lm_head"]
 
         # Allocate standard shared scratch/meta/KV buffers (zero /mesh0 pressure!)
         flat: list[int] = []
@@ -3294,24 +3369,37 @@ class DistributedGemma4Megakernel:
         g_slot = self.session.prepare_step(self._step_gen)
         self._step_gen += 1
         enc = self.dev.new_command_encoder(resident_resources=self.session.rx_resident_resources)
+        ltypes = self.meta["layer_types"]
+        first_sh = int(self.meta["first_shared"])
+        if self.use_stage_dispatch and not self.is_switch:
+            _encode_stage_init(enc, self._stage_pipes, self.b_act, self.B)
 
         for l in range(self.n_layers):
             if not self.is_switch:
-                enc.set_pipeline(self.ps_pre)
-                enc.set_buffer(self.weight_blob, 0, 0)
-                enc.set_buffer(self.weight_blob, 0, 1)
-                enc.set_buffer(self.weight_blob, 0, 2)
-                enc.set_buffer(self.b_meta, 0, 3)
-                enc.set_buffer(self.b_sync, 0, 4)
-                enc.set_buffer(self.b_act, 0, 5)
-                enc.set_buffer(self.b_k_slid, 0, 6)
-                enc.set_buffer(self.b_v_slid, 0, 7)
-                enc.set_buffer(self.b_k_glob, 0, 8)
-                enc.set_buffer(self.b_v_glob, 0, 9)
-                enc.set_buffer(self.b_mqa_p, 0, 10)
-                enc.set_buffer(self.b_ar_in, 0, 11)
-                enc.set_buffer(self.b_lyr_cfg, l * self._cfg_stride, 12)
-                enc.dispatch((self.G, 1, 1), (256, 1, 1))
+                if self.use_stage_dispatch:
+                    _encode_stage_layer_pre(
+                        enc, self._stage_pipes, self.weight_blob, self.b_meta, self.b_act,
+                        self.b_k_slid, self.b_v_slid, self.b_k_glob, self.b_v_glob, self.b_mqa_p,
+                        self.b_ar_in, self.b_lyr_cfg, l * self._cfg_stride,
+                        B=self.B, mqa_splits=self.mqa_splits,
+                        is_global=(ltypes[l] == "full_attention"), is_wide=(l >= first_sh),
+                    )
+                else:
+                    enc.set_pipeline(self.ps_pre)
+                    enc.set_buffer(self.weight_blob, 0, 0)
+                    enc.set_buffer(self.weight_blob, 0, 1)
+                    enc.set_buffer(self.weight_blob, 0, 2)
+                    enc.set_buffer(self.b_meta, 0, 3)
+                    enc.set_buffer(self.b_sync, 0, 4)
+                    enc.set_buffer(self.b_act, 0, 5)
+                    enc.set_buffer(self.b_k_slid, 0, 6)
+                    enc.set_buffer(self.b_v_slid, 0, 7)
+                    enc.set_buffer(self.b_k_glob, 0, 8)
+                    enc.set_buffer(self.b_v_glob, 0, 9)
+                    enc.set_buffer(self.b_mqa_p, 0, 10)
+                    enc.set_buffer(self.b_ar_in, 0, 11)
+                    enc.set_buffer(self.b_lyr_cfg, l * self._cfg_stride, 12)
+                    enc.dispatch((self.G, 1, 1), (256, 1, 1))
             for cr, pk, pf, k_gen, f_gen, tx_pg, aw_pg, has_tx in self._ar_stages_by_layer[l]:
                 if has_tx:
                     enc.set_pipeline(pk)
@@ -3324,16 +3412,22 @@ class DistributedGemma4Megakernel:
                         enc.set_buffer(buf_i, off_i, slot_i)
                     enc.dispatch((aw_pg, 1, 1), (32, 1, 1))
             if not self.is_switch:
-                enc.set_pipeline(self.ps_post)
-                enc.set_buffer(self.weight_blob, 0, 0)
-                enc.set_buffer(self.weight_blob, 0, 1)
-                enc.set_buffer(self.weight_blob, 0, 2)
-                enc.set_buffer(self.b_meta, 0, 3)
-                enc.set_buffer(self.b_sync, 0, 4)
-                enc.set_buffer(self.b_act, 0, 5)
-                enc.set_buffer(self.b_ar_out, 0, 6)
-                enc.set_buffer(self.b_lyr_cfg, (self.n_layers + l) * self._cfg_stride, 7)
-                enc.dispatch((self.G, 1, 1), (256, 1, 1))
+                if self.use_stage_dispatch:
+                    _encode_stage_layer_post(
+                        enc, self._stage_pipes, self.weight_blob, self.b_meta, self.b_act,
+                        self.b_ar_out, self.b_lyr_cfg, l * self._cfg_stride, B=self.B,
+                    )
+                else:
+                    enc.set_pipeline(self.ps_post)
+                    enc.set_buffer(self.weight_blob, 0, 0)
+                    enc.set_buffer(self.weight_blob, 0, 1)
+                    enc.set_buffer(self.weight_blob, 0, 2)
+                    enc.set_buffer(self.b_meta, 0, 3)
+                    enc.set_buffer(self.b_sync, 0, 4)
+                    enc.set_buffer(self.b_act, 0, 5)
+                    enc.set_buffer(self.b_ar_out, 0, 6)
+                    enc.set_buffer(self.b_lyr_cfg, (self.n_layers + l) * self._cfg_stride, 7)
+                    enc.dispatch((self.G, 1, 1), (256, 1, 1))
 
         if include_lm_head and (not self.is_switch) and int(self.meta["V_shard"]) > 0:
             enc.set_pipeline(self.ps_lm)
@@ -3380,3 +3474,579 @@ class DistributedGemma4Megakernel:
 
     def close(self) -> None:
         self.session.close()
+
+
+# =============================================================================
+# Dual-Die Hardware-Coherent Single-CB Stage-Fused AIR Engine (coherence_domains > 1)
+# =============================================================================
+
+def _emit_stage_postnorm_kernel(
+    builder: AirModuleBuilder,
+    name: str,
+    *,
+    D: int,
+    B: int,
+    y_off: int,
+    y_stride: int,
+    res_off: int,
+    res_stride: int,
+    out_off: int,
+    out_stride: int,
+    xrot_off: int,
+    xrot_stride: int,
+    nw_meta_idx: int,
+    lsc_meta_idx: int | None,
+    apply_rms: bool,
+    apply_fwht64: bool,
+    separate_y_buf: bool = False,
+    eps: float = 1e-6,
+) -> str:
+    """Emit a lean B-TG PostNorm (+ optional RMSNorm + FWHT64) stage kernel with zero cross-die spin barriers."""
+    inv_d = _f32_llvm_hex(1.0 / float(D))
+    eps_h = _f32_llvm_hex(eps)
+    eff_mask = (~_effective_rad_walsh_mask(0)) & ((1 << 64) - 1)
+    rad_hoist = _emit_rad_sign_hoist(eff_mask) + "\n" if (apply_rms and apply_fwht64) else ""
+    args_list: list[tuple[str, str, str]] = [
+        ("buf_r",  "bfloat", "W_BF16"),
+        ("buf_r",  "i64",    "META"),
+        ("buf_rw", "bfloat", "ACT"),
+    ]
+    if separate_y_buf:
+        args_list.append(("buf_r", "bfloat", "Y_IN"))
+    args_list.extend([("buf_r", "i32", "LYR_CFG"), ("tid", "", "tid"), ("group_u1", "", "group")])
+    dyn_args = tuple(args_list)
+    y_buf = "%Y_IN" if separate_y_buf else "%ACT"
+
+    tg_decls = (
+        f"@{name}_smf = internal unnamed_addr addrspace(3) global [{D} x float] undef, align 16\n"
+        f"@{name}_smr = internal unnamed_addr addrspace(3) global [8 x float] undef, align 16\n"
+    )
+    lsc_ir = ""
+    if lsc_meta_idx is not None:
+        lsc_ir = (
+            f"  %m_lsc = add nuw i64 %mbase, {lsc_meta_idx}\n"
+            "  %mp_lsc = getelementptr inbounds i64, i64 addrspace(1)* %META, i64 %m_lsc\n"
+            "  %o_lsc = load i64, i64 addrspace(1)* %mp_lsc, align 8\n"
+            "  %lscp = getelementptr inbounds bfloat, bfloat addrspace(1)* %W_BF16, i64 %o_lsc\n"
+            "  %lscb = load bfloat, bfloat addrspace(1)* %lscp, align 2\n"
+            "  %lscf = fpext bfloat %lscb to float\n"
+        )
+    lsc_m = "  %ov = fmul fast float %h2, %lscf\n" if lsc_meta_idx is not None else f"  %ov = fadd fast float %h2, {_F32_ZERO}\n"
+    sq2_phi = f"  %sq2 = phi float [ {_F32_ZERO}, %sd ], [ %sq2n, %p2_b ]\n" if apply_rms else ""
+    sq2_upd = "  %sq2n = call fast float @air.fma.f32(float %ov, float %ov, float %sq2) #11\n" if apply_rms else ""
+
+    lines: list[str] = [
+        f"  %sm_f = bitcast [{D} x float] addrspace(3)* @{name}_smf to float addrspace(3)*\n"
+        "  %ACT_H = bitcast bfloat addrspace(1)* %ACT to half addrspace(1)*\n"
+        "  %sg = lshr i32 %tid, 5\n  %sg64_sh = shl nuw i32 %sg, 6\n"
+        "  %lane = and i32 %tid, 31\n  %lane2 = shl nuw i32 %lane, 1\n"
+        "  %sg64 = zext i32 %sg to i64\n  %g64 = zext i32 %group to i64\n"
+        "  %is_l0 = icmp eq i32 %lane, 0\n"
+        "  %lyr = load i32, i32 addrspace(1)* %LYR_CFG, align 4\n"
+        "  %lyr64 = zext i32 %lyr to i64\n  %mbase = mul nuw i64 %lyr64, 24\n"
+        f"  %m_nw = add nuw i64 %mbase, {nw_meta_idx}\n"
+        "  %mp_nw = getelementptr inbounds i64, i64 addrspace(1)* %META, i64 %m_nw\n"
+        "  %o_nw = load i64, i64 addrspace(1)* %mp_nw, align 8\n"
+        f"{lsc_ir}{rad_hoist}"
+        f"  %by = mul nuw i64 %g64, {y_stride}\n  %yb = add nuw i64 %by, {y_off}\n"
+        f"  %br = mul nuw i64 %g64, {res_stride}\n  %rb = add nuw i64 %br, {res_off}\n"
+        f"  %bo = mul nuw i64 %g64, {out_stride}\n  %ob = add nuw i64 %bo, {out_off}\n"
+        f"  %bx = mul nuw i64 %g64, {xrot_stride}\n  %xb = add nuw i64 %bx, {xrot_off}\n"
+        "  br label %p1_h\np1_h:\n"
+        "  %d1 = phi i32 [ %tid, %entry ], [ %d1n, %p1_b ]\n"
+        f"  %sq1 = phi float [ {_F32_ZERO}, %entry ], [ %sq1n, %p1_b ]\n"
+        f"  %ok1 = icmp ult i32 %d1, {D}\n  br i1 %ok1, label %p1_b, label %p1_d\np1_b:\n"
+        "  %d1_64 = zext i32 %d1 to i64\n  %yi = add nuw i64 %d1_64, %yb\n"
+        f"  %yp = getelementptr inbounds bfloat, bfloat addrspace(1)* {y_buf}, i64 %yi\n"
+        "  %yb0 = load bfloat, bfloat addrspace(1)* %yp, align 2\n  %yf = fpext bfloat %yb0 to float\n"
+        "  %sfp = getelementptr inbounds float, float addrspace(3)* %sm_f, i64 %d1_64\n"
+        "  store float %yf, float addrspace(3)* %sfp, align 4\n"
+        "  %sq1n = call fast float @air.fma.f32(float %yf, float %yf, float %sq1) #11\n"
+        "  %d1n = add nuw i32 %d1, 256\n  br label %p1_h\np1_d:\n"
+        "  %sgs = call fast float @air.simd_sum.f32(float %sq1) #15\n"
+        "  br i1 %is_l0, label %st, label %sd\nst:\n"
+        f"  %rp = getelementptr inbounds [8 x float], [8 x float] addrspace(3)* @{name}_smr, i64 0, i64 %sg64\n"
+        "  store float %sgs, float addrspace(3)* %rp, align 4\n  br label %sd\nsd:\n"
+        "  call void @air.wg.barrier(i32 2, i32 1) #15\n"
+        "  %lt = icmp ult i32 %lane, 8\n  %li = select i1 %lt, i32 %lane, i32 0\n  %li64 = zext i32 %li to i64\n"
+        f"  %lp = getelementptr inbounds [8 x float], [8 x float] addrspace(3)* @{name}_smr, i64 0, i64 %li64\n"
+        f"  %lv = load float, float addrspace(3)* %lp, align 4\n  %lm = select i1 %lt, float %lv, float {_F32_ZERO}\n"
+        f"  %tot = call fast float @air.simd_sum.f32(float %lm) #15\n  %ms = fmul fast float %tot, {inv_d}\n"
+        f"  %me = fadd fast float %ms, {eps_h}\n  %irms = call fast float @air.fast_rsqrt.f32(float %me) #11\n"
+        "  br label %p2_h\np2_h:\n"
+        "  %d2 = phi i32 [ %tid, %sd ], [ %d2n, %p2_b ]\n"
+        f"{sq2_phi}"
+        f"  %ok2 = icmp ult i32 %d2, {D}\n  br i1 %ok2, label %p2_b, label %p2_d\np2_b:\n"
+        "  %d2_64 = zext i32 %d2 to i64\n"
+        "  %sfp2 = getelementptr inbounds float, float addrspace(3)* %sm_f, i64 %d2_64\n"
+        "  %yv2 = load float, float addrspace(3)* %sfp2, align 4\n"
+        "  %nwi = add nuw i64 %o_nw, %d2_64\n"
+        "  %nwp = getelementptr inbounds bfloat, bfloat addrspace(1)* %W_BF16, i64 %nwi\n"
+        "  %nwb = load bfloat, bfloat addrspace(1)* %nwp, align 2\n  %nwf = fpext bfloat %nwb to float\n"
+        "  %yn = fmul fast float %yv2, %irms\n  %yw = fmul fast float %yn, %nwf\n"
+        "  %ri = add nuw i64 %d2_64, %rb\n"
+        "  %rsp = getelementptr inbounds bfloat, bfloat addrspace(1)* %ACT, i64 %ri\n"
+        "  %rsb = load bfloat, bfloat addrspace(1)* %rsp, align 2\n  %rsf = fpext bfloat %rsb to float\n"
+        f"  %h2 = fadd fast float %yw, %rsf\n{lsc_m}"
+        f"  store float %ov, float addrspace(3)* %sfp2, align 4\n{sq2_upd}"
+        "  %ob0 = fptrunc float %ov to bfloat\n  %oi = add nuw i64 %d2_64, %ob\n"
+        "  %op = getelementptr inbounds bfloat, bfloat addrspace(1)* %ACT, i64 %oi\n"
+        "  store bfloat %ob0, bfloat addrspace(1)* %op, align 2\n"
+    ]
+    if not apply_rms:
+        lines.append(
+            "  %oh = fptrunc float %ov to half\n  %ohi = add nuw i64 %d2_64, %xb\n"
+            "  %ohp = getelementptr inbounds half, half addrspace(1)* %ACT_H, i64 %ohi\n"
+            "  store half %oh, half addrspace(1)* %ohp, align 2\n"
+        )
+    lines.append("  %d2n = add nuw i32 %d2, 256\n  br label %p2_h\np2_d:\n")
+    if apply_rms:
+        lines.append(
+            "  %sgs2 = call fast float @air.simd_sum.f32(float %sq2) #15\n"
+            "  br i1 %is_l0, label %st2, label %sd2\nst2:\n"
+            f"  %rp2 = getelementptr inbounds [8 x float], [8 x float] addrspace(3)* @{name}_smr, i64 0, i64 %sg64\n"
+            "  store float %sgs2, float addrspace(3)* %rp2, align 4\n  br label %sd2\nsd2:\n"
+            "  call void @air.wg.barrier(i32 2, i32 1) #15\n"
+            "  %lv2 = load float, float addrspace(3)* %lp, align 4\n"
+            f"  %lm2 = select i1 %lt, float %lv2, float {_F32_ZERO}\n"
+            f"  %tot2 = call fast float @air.simd_sum.f32(float %lm2) #15\n  %ms2 = fmul fast float %tot2, {inv_d}\n"
+            f"  %me2 = fadd fast float %ms2, {eps_h}\n  %irms2 = call fast float @air.fast_rsqrt.f32(float %me2) #11\n"
+        )
+        for bi in range(D // 512):
+            lines.append(
+                f"  %c0_{bi} = add nuw i32 %sg64_sh, {bi * 512}\n  %c0l_{bi} = add nuw i32 %c0_{bi}, %lane2\n"
+                f"  %c1l_{bi} = or i32 %c0l_{bi}, 1\n  %i0_{bi} = zext i32 %c0l_{bi} to i64\n  %i1_{bi} = zext i32 %c1l_{bi} to i64\n"
+                f"  %p0_{bi} = getelementptr inbounds float, float addrspace(3)* %sm_f, i64 %i0_{bi}\n"
+                f"  %p1_{bi} = getelementptr inbounds float, float addrspace(3)* %sm_f, i64 %i1_{bi}\n"
+                f"  %v0_{bi} = load float, float addrspace(3)* %p0_{bi}, align 4\n  %v1_{bi} = load float, float addrspace(3)* %p1_{bi}, align 4\n"
+                f"  %n0_{bi} = fmul fast float %v0_{bi}, %irms2\n  %n1_{bi} = fmul fast float %v1_{bi}, %irms2\n"
+            )
+            v0, v1 = f"%n0_{bi}", f"%n1_{bi}"
+            if apply_fwht64:
+                fw_ir, v0, v1 = _emit_fwht64_ssa(v0, v1, "%lane", f"fw{bi}", apply_sign=True)
+                lines.append(fw_ir + "\n")
+            lines.append(
+                f"  %h0_{bi} = fptrunc float {v0} to half\n  %h1_{bi} = fptrunc float {v1} to half\n"
+                f"  %gi0_{bi} = add nuw i64 %i0_{bi}, %xb\n  %gi1_{bi} = add nuw i64 %i1_{bi}, %xb\n"
+                f"  %gp0_{bi} = getelementptr inbounds half, half addrspace(1)* %ACT_H, i64 %gi0_{bi}\n"
+                f"  %gp1_{bi} = getelementptr inbounds half, half addrspace(1)* %ACT_H, i64 %gi1_{bi}\n"
+                f"  store half %h0_{bi}, half addrspace(1)* %gp0_{bi}, align 2\n  store half %h1_{bi}, half addrspace(1)* %gp1_{bi}, align 2\n"
+            )
+    lines.append("  ret void\n}\n")
+    ir = f"\n{tg_decls}define void @{name}({_format_air_sig(dyn_args)}) local_unnamed_addr #0 {{\nentry:\n{''.join(lines)}"
+    builder._register(AirKernelSpec(name, "air_dyn", 256, dyn_args=dyn_args), ir)
+    return name
+
+
+def emit_gemma4_e2b_stage_kernels(
+    builder: AirModuleBuilder,
+    *,
+    D: int = 1536,
+    PLE: int = 256,
+    attn_codec: str = "slut2b",
+    ffn_base_codec: str = "slut2b",
+    ffn_wide_codec: str = "slut2b",
+    ple_codec: str = "slut4b",
+    lm_head_codec: str = "slut2b",
+    use_fwht64: bool = True,
+    kv_len_sliding: int = 512,
+    kv_len_global: int = 512,
+    mqa_splits: int = 32,
+    wd_tile_k: int = 3072,
+    batch_size: int = 1,
+    G_lm: int = 256,
+    y_out_compact: bool = False,
+) -> list[str]:
+    """Emit all lean zero-grid-barrier stage kernels for dual-die UltraFusion hardware coherency + peak DRAM BW."""
+    B = int(batch_size)
+    lay = _megakernel_act_layout(B, D)
+    OFF_X, OFF_RES, OFF_TMP, OFF_YP = lay["OFF_X"], lay["OFF_RES"], lay["OFF_TMP"], lay["OFF_YP"]
+    OFF_Q, OFF_AO, OFF_HACT = lay["OFF_Q"], lay["OFF_AO"], lay["OFF_HACT"]
+    OFF_PA, OFF_EP, OFF_XROT = lay["OFF_PA"], lay["OFF_EP"], lay["OFF_XROT"]
+    STR_D, STR_Q, STR_AO, STR_HACT = lay["STR_D"], lay["STR_Q"], lay["STR_AO"], lay["STR_HACT"]
+    STR_PA, STR_EP, STR_XROT = lay["STR_PA"], lay["STR_EP"], lay["STR_XROT"]
+
+    sm_halves = max(3072, B * D)
+    o_tile_k = 2048 if B == 1 else 1024
+    eff_wd_tile_k = max(512, (min(int(wd_tile_k), sm_halves // B) // 512) * 512)
+    eff_mask = (~_effective_rad_walsh_mask(0)) & ((1 << 64) - 1)
+    rad_hoist = _emit_rad_sign_hoist(eff_mask) + "\n" if use_fwht64 else ""
+    R_sm = 2 if B == 1 else 1
+    R_gu = 2 if B == 1 else 1
+    knames: list[str] = []
+
+    def _ld_meta(idx: int, nm: str) -> str:
+        return (
+            f"  %mp_{nm} = add nuw i64 %mbase, {idx}\n"
+            f"  %mptr_{nm} = getelementptr inbounds i64, i64 addrspace(1)* %META, i64 %mp_{nm}\n"
+            f"  %{nm} = load i64, i64 addrspace(1)* %mptr_{nm}, align 8\n"
+        )
+
+    # 1. st_init_rms (G = B)
+    inv_d, eps_h = _f32_llvm_hex(1.0 / float(D)), _f32_llvm_hex(1e-6)
+    init_args = (("buf_rw", "bfloat", "ACT"), ("tid", "", "tid"), ("group_u1", "", "group"))
+    init_lines = [
+        f"@st_init_smf = internal unnamed_addr addrspace(3) global [{D} x float] undef, align 16\n"
+        "@st_init_smr = internal unnamed_addr addrspace(3) global [8 x float] undef, align 16\n"
+        f"define void @st_init_rms({_format_air_sig(init_args)}) local_unnamed_addr #0 {{\nentry:\n"
+        f"  %sm_f = bitcast [{D} x float] addrspace(3)* @st_init_smf to float addrspace(3)*\n"
+        "  %ACT_H = bitcast bfloat addrspace(1)* %ACT to half addrspace(1)*\n"
+        "  %sg = lshr i32 %tid, 5\n  %sg64_sh = shl nuw i32 %sg, 6\n"
+        "  %lane = and i32 %tid, 31\n  %lane2 = shl nuw i32 %lane, 1\n"
+        "  %sg64 = zext i32 %sg to i64\n  %g64 = zext i32 %group to i64\n  %is_l0 = icmp eq i32 %lane, 0\n"
+        f"{rad_hoist}"
+        f"  %xb = mul nuw i64 %g64, {STR_D}\n  %rb = mul nuw i64 %g64, {STR_XROT}\n  %ro = add nuw i64 %rb, {OFF_XROT}\n"
+        "  br label %h\nh:\n  %ix = phi i32 [ %tid, %entry ], [ %ixn, %b ]\n"
+        f"  %sq = phi float [ {_F32_ZERO}, %entry ], [ %sqn, %b ]\n"
+        f"  %ok = icmp ult i32 %ix, {D}\n  br i1 %ok, label %b, label %d\nb:\n"
+        "  %ix64 = zext i32 %ix to i64\n  %ixi = add nuw i64 %xb, %ix64\n"
+        "  %ixp = getelementptr inbounds bfloat, bfloat addrspace(1)* %ACT, i64 %ixi\n"
+        "  %ixb = load bfloat, bfloat addrspace(1)* %ixp, align 2\n  %ixf = fpext bfloat %ixb to float\n"
+        "  %sfp = getelementptr inbounds float, float addrspace(3)* %sm_f, i64 %ix64\n"
+        "  store float %ixf, float addrspace(3)* %sfp, align 4\n"
+        "  %sqn = call fast float @air.fma.f32(float %ixf, float %ixf, float %sq) #11\n"
+        "  %ixn = add nuw i32 %ix, 256\n  br label %h\nd:\n"
+        "  %sgs = call fast float @air.simd_sum.f32(float %sq) #15\n  br i1 %is_l0, label %st, label %sd\nst:\n"
+        "  %rp = getelementptr inbounds [8 x float], [8 x float] addrspace(3)* @st_init_smr, i64 0, i64 %sg64\n"
+        "  store float %sgs, float addrspace(3)* %rp, align 4\n  br label %sd\nsd:\n"
+        "  call void @air.wg.barrier(i32 2, i32 1) #15\n"
+        "  %lt = icmp ult i32 %lane, 8\n  %li = select i1 %lt, i32 %lane, i32 0\n  %li64 = zext i32 %li to i64\n"
+        "  %lp = getelementptr inbounds [8 x float], [8 x float] addrspace(3)* @st_init_smr, i64 0, i64 %li64\n"
+        f"  %lv = load float, float addrspace(3)* %lp, align 4\n  %lm = select i1 %lt, float %lv, float {_F32_ZERO}\n"
+        f"  %tot = call fast float @air.simd_sum.f32(float %lm) #15\n  %ms = fmul fast float %tot, {inv_d}\n"
+        f"  %me = fadd fast float %ms, {eps_h}\n  %irms = call fast float @air.fast_rsqrt.f32(float %me) #11\n"
+    ]
+    for bi in range(D // 512):
+        init_lines.append(
+            f"  %c0_{bi} = add nuw i32 %sg64_sh, {bi * 512}\n  %c0l_{bi} = add nuw i32 %c0_{bi}, %lane2\n"
+            f"  %c1l_{bi} = or i32 %c0l_{bi}, 1\n  %i0_{bi} = zext i32 %c0l_{bi} to i64\n  %i1_{bi} = zext i32 %c1l_{bi} to i64\n"
+            f"  %p0_{bi} = getelementptr inbounds float, float addrspace(3)* %sm_f, i64 %i0_{bi}\n"
+            f"  %p1_{bi} = getelementptr inbounds float, float addrspace(3)* %sm_f, i64 %i1_{bi}\n"
+            f"  %v0_{bi} = load float, float addrspace(3)* %p0_{bi}, align 4\n  %v1_{bi} = load float, float addrspace(3)* %p1_{bi}, align 4\n"
+            f"  %n0_{bi} = fmul fast float %v0_{bi}, %irms\n  %n1_{bi} = fmul fast float %v1_{bi}, %irms\n"
+        )
+        v0, v1 = f"%n0_{bi}", f"%n1_{bi}"
+        if use_fwht64:
+            fw_ir, v0, v1 = _emit_fwht64_ssa(v0, v1, "%lane", f"fw{bi}", apply_sign=True)
+            init_lines.append(fw_ir + "\n")
+        init_lines.append(
+            f"  %h0_{bi} = fptrunc float {v0} to half\n  %h1_{bi} = fptrunc float {v1} to half\n"
+            f"  %gi0_{bi} = add nuw i64 %i0_{bi}, %ro\n  %gi1_{bi} = add nuw i64 %i1_{bi}, %ro\n"
+            f"  %gp0_{bi} = getelementptr inbounds half, half addrspace(1)* %ACT_H, i64 %gi0_{bi}\n"
+            f"  %gp1_{bi} = getelementptr inbounds half, half addrspace(1)* %ACT_H, i64 %gi1_{bi}\n"
+            f"  store half %h0_{bi}, half addrspace(1)* %gp0_{bi}, align 2\n  store half %h1_{bi}, half addrspace(1)* %gp1_{bi}, align 2\n"
+        )
+    init_lines.append("  ret void\n}\n")
+    builder._register(AirKernelSpec("st_init_rms", "air_dyn", 256, dyn_args=init_args), "\n" + "".join(init_lines))
+    knames.append("st_init_rms")
+
+    # Helper for standard GEMV stage wrapper
+    def _wrap_gemv(kname: str, body_ir: str, *, extra_out_y: bool = False) -> None:
+        args_l: list[tuple[str, str, str]] = [
+            ("buf_r", "i32", "W_U32"), ("buf_r", "half", "W_F16"),
+            ("buf_r", "i64", "META"), ("buf_rw", "bfloat", "ACT"),
+        ]
+        if extra_out_y:
+            args_l.append(("buf_w", "bfloat", "OUT_Y"))
+        args_l.extend([("buf_r", "i32", "LYR_CFG"), ("tid", "", "tid"), ("group_u1", "", "group")])
+        da = tuple(args_l)
+        ir = (
+            f"\n@{kname}_sm = internal unnamed_addr addrspace(3) global [{sm_halves} x half] undef, align 16\n"
+            f"define void @{kname}({_format_air_sig(da)}) local_unnamed_addr #0 {{\nentry:\n"
+            f"  %sm_x = bitcast [{sm_halves} x half] addrspace(3)* @{kname}_sm to half addrspace(3)*\n"
+            "  %ACT_H = bitcast bfloat addrspace(1)* %ACT to half addrspace(1)*\n"
+            "  %sg = lshr i32 %tid, 5\n  %lane = and i32 %tid, 31\n  %l4 = shl nuw i32 %lane, 2\n"
+            "  %tid64 = zext i32 %tid to i64\n  %sg64 = zext i32 %sg to i64\n  %g64 = zext i32 %group to i64\n"
+            "  %g8 = shl nuw i32 %group, 3\n  %sg_g = add nuw i32 %g8, %sg\n  %is_l0 = icmp eq i32 %lane, 0\n"
+            "  %lyr = load i32, i32 addrspace(1)* %LYR_CFG, align 4\n  %lyr64 = zext i32 %lyr to i64\n  %mbase = mul nuw i64 %lyr64, 24\n"
+            + body_ir + "  ret void\n}\n"
+        )
+        builder._register(AirKernelSpec(kname, "air_dyn", 256, dyn_args=da), ir)
+        knames.append(kname)
+
+    # 2. st_qkv (G=160)
+    _wrap_gemv(
+        "st_qkv",
+        _ld_meta(0, "o_wqkv") + _ld_meta(1, "o_swqkv") + _ld_meta(19, "qkv_n64") + "  %qkv_n = trunc i64 %qkv_n64 to i32\n"
+        + _emit_load_acth_to_smx(OFF_XROT, B * D, "qkv_lx")
+        + _emit_smallk_gemv_stage(codec=attn_codec, G=160, K=D, N_var="%qkv_n", w_off_var="%o_wqkv", sw_off_var="%o_swqkv", out_act_off=OFF_Q, R=R_sm, B=B, out_stride=STR_Q, pfx="qkv"),
+    )
+
+    # 3 & 4. MQA split + combine (sliding Dh=256 and global Dh=512; zero grid barriers!)
+    for tag, hd, kvl in (("s", 256, kv_len_sliding), ("g", 512, kv_len_global)):
+        v4_l = (hd // 32) // 4
+        sc_h = _f32_llvm_hex(1.0 / math.sqrt(float(hd)))
+        neg_inf, eps_s = _f32_llvm_hex(-1e30), _f32_llvm_hex(1e-9)
+        tot_sp = B * mqa_splits
+        chunk = (kvl + mqa_splits - 1) // mqa_splits
+        mp_off = tot_sp * 8 * 512
+        lp_off = mp_off + tot_sp * 8
+        sp_args = (("buf_r", "bfloat", "ACT"), ("buf_r", "bfloat", "K_B"), ("buf_r", "bfloat", "V_B"), ("buf_w", "float", "MQA_P"), ("tid", "", "tid"), ("group_u1", "", "group"))
+        sl = [
+            f"\n@mqa_sp_{tag}_sm = internal unnamed_addr addrspace(3) global [1024 x half] undef, align 16\n"
+            f"define void @st_mqa_split_{tag}({_format_air_sig(sp_args)}) local_unnamed_addr #0 {{\nentry:\n"
+            f"  %sm_x = bitcast [1024 x half] addrspace(3)* @mqa_sp_{tag}_sm to half addrspace(3)*\n"
+            "  %sg = lshr i32 %tid, 5\n  %lane = and i32 %tid, 31\n  %l4 = shl nuw i32 %lane, 2\n  %l4_64 = zext i32 %l4 to i64\n"
+            "  %tid64 = zext i32 %tid to i64\n  %sg64 = zext i32 %sg to i64\n  %g64 = zext i32 %group to i64\n  %is_l0 = icmp eq i32 %lane, 0\n"
+            f"  %bid = udiv i32 %group, {mqa_splits}\n  %sid = urem i32 %group, {mqa_splits}\n  %bid64 = zext i32 %bid to i64\n"
+            f"  %qbo = mul nuw i64 %bid64, {STR_Q}\n  %qb0 = mul nuw i64 %sg64, {hd}\n  %qb1 = add nuw i64 %qb0, %qbo\n  %qb = add nuw i64 %qb1, {OFF_Q}\n"
+        ]
+        qv4 = []
+        for g in range(v4_l):
+            sl.append(
+                f"  %qi_{g} = add nuw i64 %qb, {g * 128}\n  %qix_{g} = add nuw i64 %qi_{g}, %l4_64\n"
+                f"  %qp_{g} = getelementptr inbounds bfloat, bfloat addrspace(1)* %ACT, i64 %qix_{g}\n"
+                f"  %qvp_{g} = bitcast bfloat addrspace(1)* %qp_{g} to <4 x bfloat> addrspace(1)*\n"
+                f"  %qbb_{g} = load <4 x bfloat>, <4 x bfloat> addrspace(1)* %qvp_{g}, align 8\n"
+                f"  %qf_{g} = fpext <4 x bfloat> %qbb_{g} to <4 x float>\n"
+                f"  %qs_{g} = fmul fast <4 x float> %qf_{g}, <float {sc_h}, float {sc_h}, float {sc_h}, float {sc_h}>\n"
+            )
+            qv4.append(f"%qs_{g}")
+        sl.append(
+            f"  %ps = mul nuw i32 %sid, {chunk}\n  %pe0 = add nuw i32 %ps, {chunk}\n  %plt = icmp ult i32 %pe0, {kvl}\n  %pe = select i1 %plt, i32 %pe0, i32 {kvl}\n"
+            f"  br label %kvh\nkvh:\n  %pos = phi i32 [ %ps, %entry ], [ %posn, %kvb ]\n  %ma = phi float [ {neg_inf}, %entry ], [ %mn, %kvb ]\n  %la = phi float [ {_F32_ZERO}, %entry ], [ %ln, %kvb ]\n"
+        )
+        for g in range(v4_l):
+            sl.append(f"  %oa_{g} = phi <4 x float> [ zeroinitializer, %entry ], [ %on_{g}, %kvb ]\n")
+        sl.append(f"  %pok = icmp ult i32 %pos, %pe\n  br i1 %pok, label %kvb, label %kvd\nkvb:\n  %pos64 = zext i32 %pos to i64\n  %kvb0 = mul nuw i64 %pos64, {hd}\n")
+        for ei in range(hd // 256):
+            sl.append(
+                f"  %te_{ei} = add nuw i64 %tid64, {ei * 256}\n  %kvi_{ei} = add nuw i64 %kvb0, %te_{ei}\n"
+                f"  %kp_{ei} = getelementptr inbounds bfloat, bfloat addrspace(1)* %K_B, i64 %kvi_{ei}\n"
+                f"  %vp_{ei} = getelementptr inbounds bfloat, bfloat addrspace(1)* %V_B, i64 %kvi_{ei}\n"
+                f"  %kb_{ei} = load bfloat, bfloat addrspace(1)* %kp_{ei}, align 2\n  %vb_{ei} = load bfloat, bfloat addrspace(1)* %vp_{ei}, align 2\n"
+                f"  %kf_{ei} = fpext bfloat %kb_{ei} to float\n  %vf_{ei} = fpext bfloat %vb_{ei} to float\n"
+                f"  %kh_{ei} = fptrunc float %kf_{ei} to half\n  %vh_{ei} = fptrunc float %vf_{ei} to half\n"
+                f"  %skp_{ei} = getelementptr inbounds half, half addrspace(3)* %sm_x, i64 %te_{ei}\n"
+                f"  %svi_{ei} = add nuw i64 %te_{ei}, 512\n  %svp_{ei} = getelementptr inbounds half, half addrspace(3)* %sm_x, i64 %svi_{ei}\n"
+                f"  store half %kh_{ei}, half addrspace(3)* %skp_{ei}, align 2\n  store half %vh_{ei}, half addrspace(3)* %svp_{ei}, align 2\n"
+            )
+        sl.append("  call void @air.wg.barrier(i32 2, i32 1) #15\n")
+        dv = ""
+        for g in range(v4_l):
+            sl.append(
+                f"  %si_{g} = add nuw i64 %l4_64, {g * 128}\n  %skg_{g} = getelementptr inbounds half, half addrspace(3)* %sm_x, i64 %si_{g}\n"
+                f"  %skvp_{g} = bitcast half addrspace(3)* %skg_{g} to <4 x half> addrspace(3)*\n"
+                f"  %skh_{g} = load <4 x half>, <4 x half> addrspace(3)* %skvp_{g}, align 8\n  %skv_{g} = fpext <4 x half> %skh_{g} to <4 x float>\n"
+            )
+            if g == 0:
+                sl.append(f"  %dv_0 = fmul fast <4 x float> {qv4[0]}, %skv_0\n")
+                dv = "%dv_0"
+            else:
+                sl.append(f"  %dv_{g} = call fast <4 x float> @air.fma.v4f32(<4 x float> {qv4[g]}, <4 x float> %skv_{g}, <4 x float> {dv}) #11\n")
+                dv = f"%dv_{g}"
+        sl.append(
+            f"  %e0 = extractelement <4 x float> {dv}, i64 0\n  %e1 = extractelement <4 x float> {dv}, i64 1\n"
+            f"  %e2 = extractelement <4 x float> {dv}, i64 2\n  %e3 = extractelement <4 x float> {dv}, i64 3\n"
+            "  %s01 = fadd fast float %e0, %e1\n  %s23 = fadd fast float %e2, %e3\n  %s03 = fadd fast float %s01, %s23\n"
+            "  %sc = call fast float @air.simd_sum.f32(float %s03) #15\n  %mn = call fast float @air.fast_fmax.f32(float %ma, float %sc) #11\n"
+            "  %dmo = fsub fast float %ma, %mn\n  %dmc = fsub fast float %sc, %mn\n"
+            "  %al = call fast float @air.fast_exp.f32(float %dmo) #11\n  %pw = call fast float @air.fast_exp.f32(float %dmc) #11\n"
+            "  %ln = call fast float @air.fma.f32(float %la, float %al, float %pw) #11\n"
+            "  %av0 = insertelement <4 x float> undef, float %al, i64 0\n  %av = shufflevector <4 x float> %av0, <4 x float> undef, <4 x i32> zeroinitializer\n"
+            "  %pv0 = insertelement <4 x float> undef, float %pw, i64 0\n  %pv = shufflevector <4 x float> %pv0, <4 x float> undef, <4 x i32> zeroinitializer\n"
+        )
+        for g in range(v4_l):
+            sl.append(
+                f"  %svo_{g} = add nuw i64 %si_{g}, 512\n  %svg_{g} = getelementptr inbounds half, half addrspace(3)* %sm_x, i64 %svo_{g}\n"
+                f"  %svvp_{g} = bitcast half addrspace(3)* %svg_{g} to <4 x half> addrspace(3)*\n"
+                f"  %svh_{g} = load <4 x half>, <4 x half> addrspace(3)* %svvp_{g}, align 8\n  %svv_{g} = fpext <4 x half> %svh_{g} to <4 x float>\n"
+                f"  %os_{g} = fmul fast <4 x float> %oa_{g}, %av\n  %on_{g} = call fast <4 x float> @air.fma.v4f32(<4 x float> %pv, <4 x float> %svv_{g}, <4 x float> %os_{g}) #11\n"
+            )
+        sl.append(f"  call void @air.wg.barrier(i32 2, i32 1) #15\n  %posn = add nuw i32 %pos, 1\n  br label %kvh\nkvd:\n  %sho = mul nuw i64 %g64, 8\n  %shi = add nuw i64 %sho, %sg64\n  %obb = mul nuw i64 %shi, {hd}\n")
+        for g in range(v4_l):
+            sl.append(
+                f"  %oi_{g} = add nuw i64 %obb, {g * 128}\n  %oix_{g} = add nuw i64 %oi_{g}, %l4_64\n"
+                f"  %op_{g} = getelementptr inbounds float, float addrspace(1)* %MQA_P, i64 %oix_{g}\n"
+                f"  %ovp_{g} = bitcast float addrspace(1)* %op_{g} to <4 x float> addrspace(1)*\n"
+                f"  store <4 x float> %oa_{g}, <4 x float> addrspace(1)* %ovp_{g}, align 16\n"
+            )
+        sl.append(
+            f"  br i1 %is_l0, label %stml, label %ex\nstml:\n  %mi = add nuw i64 %shi, {mp_off}\n  %li = add nuw i64 %shi, {lp_off}\n"
+            "  %mp = getelementptr inbounds float, float addrspace(1)* %MQA_P, i64 %mi\n  %lp = getelementptr inbounds float, float addrspace(1)* %MQA_P, i64 %li\n"
+            "  store float %ma, float addrspace(1)* %mp, align 4\n  store float %la, float addrspace(1)* %lp, align 4\n  br label %ex\nex:\n  ret void\n}\n"
+        )
+        builder._register(AirKernelSpec(f"st_mqa_split_{tag}", "air_dyn", 256, dyn_args=sp_args), "".join(sl))
+        knames.append(f"st_mqa_split_{tag}")
+
+        cb_args = (("buf_r", "float", "MQA_P"), ("buf_w", "bfloat", "ACT"), ("tid", "", "tid"), ("group_u1", "", "group"))
+        cl = [
+            f"\ndefine void @st_mqa_comb_{tag}({_format_air_sig(cb_args)}) local_unnamed_addr #0 {{\nentry:\n"
+            "  %sg = lshr i32 %tid, 5\n  %lane = and i32 %tid, 31\n  %l4 = shl nuw i32 %lane, 2\n  %l4_64 = zext i32 %l4 to i64\n"
+            "  %sg64 = zext i32 %sg to i64\n  %g64 = zext i32 %group to i64\n"
+            f"  %sbase = mul nuw i32 %group, {mqa_splits}\n  br label %cbh\ncbh:\n"
+            f"  %s = phi i32 [ 0, %entry ], [ %sn, %cbb ]\n  %mg = phi float [ {neg_inf}, %entry ], [ %mgn, %cbb ]\n  %lg = phi float [ {_F32_ZERO}, %entry ], [ %lgn, %cbb ]\n"
+        ]
+        for g in range(v4_l):
+            cl.append(f"  %og_{g} = phi <4 x float> [ zeroinitializer, %entry ], [ %ogn_{g}, %cbb ]\n")
+        cl.append(
+            f"  %sok = icmp ult i32 %s, {mqa_splits}\n  br i1 %sok, label %cbb, label %cbd\ncbb:\n"
+            f"  %sgid = add nuw i32 %sbase, %s\n  %s64 = zext i32 %sgid to i64\n  %csho = mul nuw i64 %s64, 8\n  %cshi = add nuw i64 %csho, %sg64\n"
+            f"  %cmi = add nuw i64 %cshi, {mp_off}\n  %cli = add nuw i64 %cshi, {lp_off}\n"
+            "  %cmp = getelementptr inbounds float, float addrspace(1)* %MQA_P, i64 %cmi\n  %clp = getelementptr inbounds float, float addrspace(1)* %MQA_P, i64 %cli\n"
+            "  %ms = load float, float addrspace(1)* %cmp, align 4\n  %ls = load float, float addrspace(1)* %clp, align 4\n"
+            "  %mgn = call fast float @air.fast_fmax.f32(float %mg, float %ms) #11\n  %do1 = fsub fast float %mg, %mgn\n  %dc1 = fsub fast float %ms, %mgn\n"
+            "  %ao1 = call fast float @air.fast_exp.f32(float %do1) #11\n  %ac1 = call fast float @air.fast_exp.f32(float %dc1) #11\n"
+            "  %ls1 = fmul fast float %lg, %ao1\n  %lgn = call fast float @air.fma.f32(float %ls, float %ac1, float %ls1) #11\n"
+            "  %ao0 = insertelement <4 x float> undef, float %ao1, i64 0\n  %aov = shufflevector <4 x float> %ao0, <4 x float> undef, <4 x i32> zeroinitializer\n"
+            "  %ac0 = insertelement <4 x float> undef, float %ac1, i64 0\n  %acv = shufflevector <4 x float> %ac0, <4 x float> undef, <4 x i32> zeroinitializer\n"
+            f"  %cobb = mul nuw i64 %cshi, {hd}\n"
+        )
+        for g in range(v4_l):
+            cl.append(
+                f"  %coi_{g} = add nuw i64 %cobb, {g * 128}\n  %coix_{g} = add nuw i64 %coi_{g}, %l4_64\n"
+                f"  %cop_{g} = getelementptr inbounds float, float addrspace(1)* %MQA_P, i64 %coix_{g}\n"
+                f"  %covp_{g} = bitcast float addrspace(1)* %cop_{g} to <4 x float> addrspace(1)*\n"
+                f"  %cov_{g} = load <4 x float>, <4 x float> addrspace(1)* %covp_{g}, align 16\n"
+                f"  %cos_{g} = fmul fast <4 x float> %og_{g}, %aov\n  %ogn_{g} = call fast <4 x float> @air.fma.v4f32(<4 x float> %acv, <4 x float> %cov_{g}, <4 x float> %cos_{g}) #11\n"
+            )
+        cl.append(
+            f"  %sn = add nuw i32 %s, 1\n  br label %cbh\ncbd:\n  %lsf = call fast float @air.fast_fmax.f32(float %lg, float {eps_s}) #11\n"
+            f"  %il = fdiv fast float {_F32_ONE}, %lsf\n  %iv0 = insertelement <4 x float> undef, float %il, i64 0\n"
+            "  %iv = shufflevector <4 x float> %iv0, <4 x float> undef, <4 x i32> zeroinitializer\n"
+            f"  %aobo = mul nuw i64 %g64, {STR_AO}\n  %aob0 = mul nuw i64 %sg64, {hd}\n  %aob1 = add nuw i64 %aob0, %aobo\n  %aob = add nuw i64 %aob1, {OFF_AO}\n"
+        )
+        for g in range(v4_l):
+            cl.append(
+                f"  %aon_{g} = fmul fast <4 x float> %og_{g}, %iv\n  %aobf_{g} = fptrunc <4 x float> %aon_{g} to <4 x bfloat>\n"
+                f"  %aoi_{g} = add nuw i64 %aob, {g * 128}\n  %aoix_{g} = add nuw i64 %aoi_{g}, %l4_64\n"
+                f"  %aop_{g} = getelementptr inbounds bfloat, bfloat addrspace(1)* %ACT, i64 %aoix_{g}\n"
+                f"  %aovp_{g} = bitcast bfloat addrspace(1)* %aop_{g} to <4 x bfloat> addrspace(1)*\n"
+                f"  store <4 x bfloat> %aobf_{g}, <4 x bfloat> addrspace(1)* %aovp_{g}, align 8\n"
+            )
+        cl.append("  ret void\n}\n")
+        builder._register(AirKernelSpec(f"st_mqa_comb_{tag}", "air_dyn", 256, dyn_args=cb_args), "".join(cl))
+        knames.append(f"st_mqa_comb_{tag}")
+
+    # 5. st_oproj (G=192 -> exact 1 row/sg!)
+    _wrap_gemv(
+        "st_oproj",
+        _ld_meta(2, "o_wo") + _ld_meta(3, "o_swo") + _ld_meta(22, "ao_k64") + "  %ao_k = trunc i64 %ao_k64 to i32\n"
+        + _emit_tiled_gemv_stage(codec=attn_codec, G=192, N_var=str(D), K_var="%ao_k", x_act_off=OFF_AO, w_off_var="%o_wo", sw_off_var="%o_swo", out_act_off=OFF_TMP, tile_k=o_tile_k, x_is_half_scaled64=False, B=B, x_stride=STR_AO, out_stride=STR_D, pfx="op"),
+    )
+
+    # 6. st_pa_norm (G=B)
+    knames.append(_emit_stage_postnorm_kernel(
+        builder, "st_pa_norm", D=D, B=B, y_off=OFF_TMP, y_stride=STR_D, res_off=OFF_X, res_stride=STR_D,
+        out_off=OFF_RES, out_stride=STR_D, xrot_off=OFF_XROT, xrot_stride=STR_XROT,
+        nw_meta_idx=4, lsc_meta_idx=None, apply_rms=True, apply_fwht64=use_fwht64, separate_y_buf=False,
+    ))
+
+    # 7 & 8. st_gu_base/wide (G=256) + st_wd_base/wide (G=192 -> exact 1 row/sg!)
+    y_off_use = 0 if y_out_compact else OFF_YP
+    y_str_use = D if y_out_compact else STR_D
+    for tag, fc in (("base", ffn_base_codec), ("wide", ffn_wide_codec)):
+        _wrap_gemv(
+            f"st_gu_{tag}",
+            _ld_meta(5, "o_wg") + _ld_meta(6, "o_swg") + _ld_meta(20, "ff_l64") + "  %ff_l = trunc i64 %ff_l64 to i32\n"
+            + _emit_load_acth_to_smx(OFF_XROT, B * D, f"gu_{tag}_lx")
+            + _emit_geglu_gate_up_stage(codec=fc, G=256, D=D, FF_var="%ff_l", wg_off_var="%o_wg", swg_off_var="%o_swg", wu_off_var="%o_wg", swu_off_var="%o_swg", out_act_off=OFF_HACT, R_pair=R_gu, B=B, out_stride=STR_HACT, pfx=f"gu_{tag}"),
+        )
+        _wrap_gemv(
+            f"st_wd_{tag}",
+            _ld_meta(9, "o_wd") + _ld_meta(10, "o_swd") + _ld_meta(20, "ff_l64") + "  %ff_l = trunc i64 %ff_l64 to i32\n"
+            + _emit_tiled_gemv_stage(codec=fc, G=192, N_var=str(D), K_var="%ff_l", x_act_off=OFF_HACT, w_off_var="%o_wd", sw_off_var="%o_swd", out_act_off=y_off_use, tile_k=eff_wd_tile_k, x_is_half_scaled64=True, B=B, x_stride=STR_HACT, out_stride=y_str_use, out_buf="%OUT_Y", pfx=f"wd_{tag}"),
+            extra_out_y=True,
+        )
+
+    # 9. st_pffn_norm (G=B)
+    knames.append(_emit_stage_postnorm_kernel(
+        builder, "st_pffn_norm", D=D, B=B, y_off=y_off_use, y_stride=y_str_use, res_off=OFF_RES, res_stride=STR_D,
+        out_off=OFF_TMP, out_stride=STR_D, xrot_off=OFF_XROT, xrot_stride=STR_XROT,
+        nw_meta_idx=11, lsc_meta_idx=None, apply_rms=False, apply_fwht64=False, separate_y_buf=True,
+    ))
+
+    # 10 & 11. st_ple_gate (G=32) + st_ple_proj (G=192, R=1!)
+    _wrap_gemv(
+        "st_ple_gate",
+        _ld_meta(12, "o_wpg") + _ld_meta(13, "o_swpg") + _emit_load_acth_to_smx(OFF_XROT, B * D, "plg_lx")
+        + _emit_smallk_gemv_stage(codec=ple_codec, G=32, K=D, N_var=str(PLE), w_off_var="%o_wpg", sw_off_var="%o_swpg", out_act_off=OFF_PA, R=1, apply_gelu_ep_off=OFF_EP, B=B, out_stride=STR_PA, ep_stride=STR_EP, pfx="plg"),
+    )
+    pa_lds = [_ld_meta(14, "o_wpp") + _ld_meta(15, "o_swpp")]
+    for b_i in range(B):
+        pa_lds.append(
+            f"  %pa_i_{b_i} = add nuw i64 %tid64, {OFF_PA + b_i * STR_PA}\n"
+            f"  %pa_p_{b_i} = getelementptr inbounds bfloat, bfloat addrspace(1)* %ACT, i64 %pa_i_{b_i}\n"
+            f"  %pa_b_{b_i} = load bfloat, bfloat addrspace(1)* %pa_p_{b_i}, align 2\n"
+            f"  %pa_f_{b_i} = fpext bfloat %pa_b_{b_i} to float\n  %pa_h_{b_i} = fptrunc float %pa_f_{b_i} to half\n"
+            f"  %pa_si_{b_i} = add nuw i64 %tid64, {b_i * PLE}\n"
+            f"  %pa_sp_{b_i} = getelementptr inbounds half, half addrspace(3)* %sm_x, i64 %pa_si_{b_i}\n"
+            f"  store half %pa_h_{b_i}, half addrspace(3)* %pa_sp_{b_i}, align 2\n"
+        )
+    pa_lds.append("  call void @air.wg.barrier(i32 2, i32 1) #15\n")
+    _wrap_gemv(
+        "st_ple_proj",
+        "".join(pa_lds)
+        + _emit_smallk_gemv_stage(codec=ple_codec, G=192, K=PLE, N_var=str(D), w_off_var="%o_wpp", sw_off_var="%o_swpp", out_act_off=OFF_YP, R=1, B=B, out_stride=STR_D, pfx="plp"),
+    )
+
+    # 12. st_pple_norm (G=B)
+    knames.append(_emit_stage_postnorm_kernel(
+        builder, "st_pple_norm", D=D, B=B, y_off=OFF_YP, y_stride=STR_D, res_off=OFF_TMP, res_stride=STR_D,
+        out_off=OFF_X, out_stride=STR_D, xrot_off=OFF_XROT, xrot_stride=STR_XROT,
+        nw_meta_idx=16, lsc_meta_idx=17, apply_rms=True, apply_fwht64=use_fwht64, separate_y_buf=False,
+    ))
+
+    # 13. gemma4_lm_head (G=G_lm)
+    emit_gemma4_lm_head_topk_kernel(builder, "gemma4_lm_head", G=G_lm, D=D, lm_head_codec=lm_head_codec, B=B, xrot_off=OFF_XROT)
+    knames.append("gemma4_lm_head")
+    return knames
+
+
+def _encode_stage_init(enc: Any, pipes: Mapping[str, Any], b_act: Any, B: int) -> None:
+    enc.set_pipeline(pipes["st_init_rms"])
+    enc.set_buffer(b_act, 0, 0)
+    enc.dispatch((B, 1, 1), (256, 1, 1))
+
+
+def _encode_stage_layer_pre(
+    enc: Any, pipes: Mapping[str, Any], w_blob: Any, b_meta: Any, b_act: Any,
+    b_ks: Any, b_vs: Any, b_kg: Any, b_vg: Any, b_mqap: Any, b_out_y: Any,
+    b_cfg: Any, cfg_off: int, *, B: int, mqa_splits: int, is_global: bool, is_wide: bool,
+) -> None:
+    # QKV
+    enc.set_pipeline(pipes["st_qkv"])
+    enc.set_buffer(w_blob, 0, 0); enc.set_buffer(w_blob, 0, 1); enc.set_buffer(b_meta, 0, 2); enc.set_buffer(b_act, 0, 3); enc.set_buffer(b_cfg, cfg_off, 4)
+    enc.dispatch((160, 1, 1), (256, 1, 1))
+    # MQA split + combine
+    mt = "g" if is_global else "s"
+    enc.set_pipeline(pipes[f"st_mqa_split_{mt}"])
+    enc.set_buffer(b_act, 0, 0); enc.set_buffer(b_kg if is_global else b_ks, 0, 1); enc.set_buffer(b_vg if is_global else b_vs, 0, 2); enc.set_buffer(b_mqap, 0, 3)
+    enc.dispatch((B * mqa_splits, 1, 1), (256, 1, 1))
+    enc.set_pipeline(pipes[f"st_mqa_comb_{mt}"])
+    enc.set_buffer(b_mqap, 0, 0); enc.set_buffer(b_act, 0, 1)
+    enc.dispatch((B, 1, 1), (256, 1, 1))
+    # O_proj
+    enc.set_pipeline(pipes["st_oproj"])
+    enc.set_buffer(w_blob, 0, 0); enc.set_buffer(w_blob, 0, 1); enc.set_buffer(b_meta, 0, 2); enc.set_buffer(b_act, 0, 3); enc.set_buffer(b_cfg, cfg_off, 4)
+    enc.dispatch((192, 1, 1), (256, 1, 1))
+    # Post-attn norm + pre-FFN RMS + FWHT64
+    enc.set_pipeline(pipes["st_pa_norm"])
+    enc.set_buffer(w_blob, 0, 0); enc.set_buffer(b_meta, 0, 1); enc.set_buffer(b_act, 0, 2); enc.set_buffer(b_cfg, cfg_off, 3)
+    enc.dispatch((B, 1, 1), (256, 1, 1))
+    # Gate+Up+GeGLU + W_down
+    ft = "wide" if is_wide else "base"
+    enc.set_pipeline(pipes[f"st_gu_{ft}"])
+    enc.set_buffer(w_blob, 0, 0); enc.set_buffer(w_blob, 0, 1); enc.set_buffer(b_meta, 0, 2); enc.set_buffer(b_act, 0, 3); enc.set_buffer(b_cfg, cfg_off, 4)
+    enc.dispatch((256, 1, 1), (256, 1, 1))
+    enc.set_pipeline(pipes[f"st_wd_{ft}"])
+    enc.set_buffer(w_blob, 0, 0); enc.set_buffer(w_blob, 0, 1); enc.set_buffer(b_meta, 0, 2); enc.set_buffer(b_act, 0, 3); enc.set_buffer(b_out_y, 0, 4); enc.set_buffer(b_cfg, cfg_off, 5)
+    enc.dispatch((192, 1, 1), (256, 1, 1))
+
+
+def _encode_stage_layer_post(
+    enc: Any, pipes: Mapping[str, Any], w_blob: Any, b_meta: Any, b_act: Any,
+    b_in_y: Any, b_cfg: Any, cfg_off: int, *, B: int,
+) -> None:
+    enc.set_pipeline(pipes["st_pffn_norm"])
+    enc.set_buffer(w_blob, 0, 0); enc.set_buffer(b_meta, 0, 1); enc.set_buffer(b_act, 0, 2); enc.set_buffer(b_in_y, 0, 3); enc.set_buffer(b_cfg, cfg_off, 4)
+    enc.dispatch((B, 1, 1), (256, 1, 1))
+    enc.set_pipeline(pipes["st_ple_gate"])
+    enc.set_buffer(w_blob, 0, 0); enc.set_buffer(w_blob, 0, 1); enc.set_buffer(b_meta, 0, 2); enc.set_buffer(b_act, 0, 3); enc.set_buffer(b_cfg, cfg_off, 4)
+    enc.dispatch((32, 1, 1), (256, 1, 1))
+    enc.set_pipeline(pipes["st_ple_proj"])
+    enc.set_buffer(w_blob, 0, 0); enc.set_buffer(w_blob, 0, 1); enc.set_buffer(b_meta, 0, 2); enc.set_buffer(b_act, 0, 3); enc.set_buffer(b_cfg, cfg_off, 4)
+    enc.dispatch((192, 1, 1), (256, 1, 1))
+    enc.set_pipeline(pipes["st_pple_norm"])
+    enc.set_buffer(w_blob, 0, 0); enc.set_buffer(b_meta, 0, 1); enc.set_buffer(b_act, 0, 2); enc.set_buffer(b_cfg, cfg_off, 3)
+    enc.dispatch((B, 1, 1), (256, 1, 1))
