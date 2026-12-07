@@ -1285,8 +1285,16 @@ def pass_select_pareto_tile_plans(prog: TileMonoidProgram, node: NodeArch, *, ma
     frontier: list[ParetoTilePlan] = []
     for c in cands:
         if len(frontier) >= max_frontier: break
-        if not any((f.est_us <= c.est_us and f.active_tgs_per_cu >= c.active_tgs_per_cu and f.arithmetic_intensity >= c.arithmetic_intensity) and (f.est_us < c.est_us or f.active_tgs_per_cu > c.active_tgs_per_cu or f.arithmetic_intensity > c.arithmetic_intensity) for f in frontier):
+        if not any((f.est_us <= c.est_us and f.active_tgs_per_cu >= c.active_tgs_per_cu and f.arithmetic_intensity >= c.arithmetic_intensity and f.split_factor <= c.split_factor) and (f.est_us < c.est_us or f.active_tgs_per_cu > c.active_tgs_per_cu or f.arithmetic_intensity > c.arithmetic_intensity or f.split_factor < c.split_factor) for f in frontier):
             frontier.append(c)
+    if frontier:
+        f0 = frontier[0]
+        if f0.split_factor > 1 and not any(f.split_factor == 1 and f.exec_codomain == f0.exec_codomain for f in frontier):
+            if (sp1 := next((c for c in cands if c.split_factor == 1 and c.exec_codomain == f0.exec_codomain), None)) is not None:
+                frontier.append(sp1)
+        if (f0.bn % 64) != 0 and not any((f.bn % 64) == 0 and f.exec_codomain == f0.exec_codomain for f in frontier):
+            if (bn64 := next((c for c in cands if (c.bn % 64) == 0 and c.exec_codomain == f0.exec_codomain), None)) is not None:
+                frontier.append(bn64)
     if measure_fn is not None and frontier:
         frontier = sorted((replace(c, est_us=round(float(measure_fn(c)), 3)) for c in frontier), key=lambda c: (c.est_us, -c.active_tgs_per_cu, -c.arithmetic_intensity))
     selected = frontier[0] if frontier else None
