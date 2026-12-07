@@ -7,8 +7,7 @@ from .artifact_cache import ArtifactCache, ArtifactCacheStats, ArtifactKey
 from .bridge import MeshTransportClient, probe_live_mesh0_stat
 from .codec_algebra import (
     ATOM_FP4_E2M1, ATOM_FP8_E4M3, ATOM_FP32, ATOM_INT4, ATOM_INT6, ATOM_INT8,
-    ATOM_LUT4_16, ATOM_RVQ_27B, ATOM_WIRE_BF16, ATOM_ZERO, DEFAULT_MINIMAL_ACT_CODEC,
-    DEFAULT_MINIMAL_WEIGHT_CODEC, AtomKind, BlockSplitSum, BlockStratum, CodecAtom,
+    ATOM_LUT4_16, ATOM_RVQ_27B, ATOM_WIRE_BF16, ATOM_ZERO, AtomKind, BlockSplitSum, BlockStratum, CodecAtom,
     CodecDescriptor, CodecExpr, CodecFrontierPoint, CodecSynthesisResult, DiagonalGauge,
     KVCacheCodec, OperatorMoments, OrthoWrap, RecurrentCarryCodec, ResidualCode, RoundingMode,
     SparseOutlierSplit, StreamLutCode, SubspaceSplitSum, WireCodecExpr,
@@ -69,7 +68,7 @@ install_numpy_tensor_guard()
 __all__ = [
     "ASSENT_PHRASE", "ATOM_FP4_E2M1", "ATOM_FP8_E4M3", "ATOM_FP32", "ATOM_INT4", "ATOM_INT6",
     "ATOM_INT8", "ATOM_LUT4_16", "ATOM_RVQ_27B", "ATOM_WIRE_BF16", "ATOM_ZERO",
-    "DEFAULT_MINIMAL_ACT_CODEC", "DEFAULT_MINIMAL_WEIGHT_CODEC", "EMPTY_SOLVER_LEDGER", "M4_PRO_NODE", "M5_MAX_NODE",
+    "EMPTY_SOLVER_LEDGER", "M4_PRO_NODE", "M5_MAX_NODE",
     "M5_ULTRA_NODE", "NODE_REGISTRY", "RTX_5090_NODE",
     "ArtifactCache", "ArtifactCacheStats", "ArtifactKey", "AtomKind",
     "BlockSplitSum", "BlockStratum", "ClusterGraph", "CodecAtom",

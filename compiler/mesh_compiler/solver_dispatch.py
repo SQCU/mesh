@@ -113,7 +113,9 @@ def _require_air_cap(node: NodeArch) -> Any:
     return air_capability_for_node(node)
 
 def _nax_atom(atom: TensorAtom) -> str:
-    return _NAX_ATOM_STR.get(atom, "bf16")
+    if atom not in _NAX_ATOM_STR:
+        raise ValueError(f"Unsupported TensorAtom for NAX lowering: {atom!r}")
+    return _NAX_ATOM_STR[atom]
 
 def _emit_apple_air_nax_gemm(prog: TileMonoidProgram, plan: ParetoTilePlan, node: NodeArch, *, ks4: bool) -> LoweredDispatchArtifact:
     from .air_emitter import AirModuleBuilder, compile_air_metallib
@@ -288,7 +290,7 @@ def _emit_sm120_cuda(isa: LoweringISA, prog: TileMonoidProgram, plan: ParetoTile
             from .sm120_tc_jit import _collect_epilogues, _emit_parametric_tc_gemm, _emit_splitk_reduce, _resolve_out_bf16, lower_tc_splitk_gemm_to_sm120_cuda
             split_k = max(2, int(plan.split_factor))
             if is_fp8 or is_nvfp4:
-                s1 = _emit_parametric_tc_gemm(prog, bm=bm, bn=bn, bk=bk, stages=stages, split_k=split_k, is_fp8=is_fp8, is_nvfp4=is_nvfp4, scale_mode=("per_tensor" if is_fp8 else "none"), block_scale_ptx=True, out_bf16=False, plan=plan)
+                s1 = _emit_parametric_tc_gemm(prog, bm=bm, bn=bn, bk=bk, stages=stages, split_k=split_k, is_fp8=is_fp8, is_nvfp4=is_nvfp4, scale_mode=("per_tensor" if is_fp8 else "none"), out_bf16=False, plan=plan)
                 srcs = (s1, _emit_splitk_reduce(sanitize_ident(f"{s1.kernel_name}_reduce"), _collect_epilogues(prog, ()), _resolve_out_bf16(prog, None), split_k))
             else:
                 srcs = lower_tc_splitk_gemm_to_sm120_cuda(prog, split_k=split_k, bm=bm, bn=bn, bk=bk, stages=stages, plan=plan, weight_codec=prog.weight_codec, act_codomain=act_cd, skip_fwht=skip_fwht)

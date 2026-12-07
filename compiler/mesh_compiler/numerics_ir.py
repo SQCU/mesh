@@ -53,7 +53,7 @@ from .algebra import ALG_C0_COMM, ALG_C1_LIFTED, ALG_C2_INTERVAL, ALG_NONE
 from .basis_gauge_types import IDENTITY_BASIS, RAD_FWHT64_BASIS, OrthoBasis, OrthoKind
 from .solver_ledger import EMPTY_SOLVER_LEDGER, SolverLedger, require_solver_ledger
 from .codec_algebra import (
-    DEFAULT_MINIMAL_ACT_CODEC, CodecExpr,
+    CodecExpr,
     CollectiveEffect, DataDomain, EffectSpec, EquivalenceWitness, KernelScope, KVViewMode,
     KVViewSpec, LoweringCertificate, MemScope, NoFeasiblePlanError, NumericalProvenance,
     NumericsContract, ShardSpec, WorkloadContract, effects_conflict,
@@ -489,7 +489,6 @@ def run_numerics_ir_pipeline(
     tp_size: int = 1,
     tp_rank: int = 0,
     min_snr_db: float | None = None,
-    enable_auto_residual_carry: bool = False,
 ) -> MeshIRGraph:
     """Minimal factored IR pipeline: hoist transient buffers, build partial order, optionally verify."""
     opts: dict[str, Any] = {}
@@ -499,8 +498,6 @@ def run_numerics_ir_pipeline(
         opts["tp_rank"] = int(tp_rank)
     if min_snr_db is not None:
         opts["min_snr_db"] = float(min_snr_db)
-    if bool(enable_auto_residual_carry):
-        opts["enable_auto_residual_carry"] = True
     if opts:
         merged_meta = dict(graph.metadata)
         prev_opts = merged_meta.get("numerics_pipeline_opts")
@@ -518,7 +515,7 @@ def run_numerics_ir_pipeline(
 __all__ = sorted({
     *[k for k in _abi.__all__ if k.startswith(("MG_OP_", "MG_BUF_", "MG_DTYPE_", "MG_WIRE_", "MG_EW_", "MG_DRAFT_MASK_"))],
     "ALG_C0_COMM", "ALG_C1_LIFTED", "ALG_C2_INTERVAL", "ALG_NONE", "CodecDescriptor", "CodecExpr",
-    "CollectiveEffect", "DEFAULT_MINIMAL_ACT_CODEC", "DataDomain", "EffectSpec",
+    "CollectiveEffect", "DataDomain", "EffectSpec",
     "EquivalenceWitness", "IDENTITY_BASIS", "IRNode", "IRValue", "KVViewMode",
     "KVViewSpec", "KernelScope", "LoweringCertificate", "MemScope", "MeshIRGraph",
     "NoFeasiblePlanError", "NumericalProvenance", "NumericsContract", "OrthoBasis", "OrthoKind",

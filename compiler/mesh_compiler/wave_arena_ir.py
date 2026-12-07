@@ -409,14 +409,13 @@ def pack_node_page_table(
     programs: Sequence[ProgramPageTableEntry], *, memory_budget_bytes: int | None = None, weight_bytes: int = 0,
     kv_cache_bytes: int = 0, align: int = 256, page_bytes: int = 4096,
     retire_guard_waves: int = 1, detached_head_bytes: int = 0, fixed_runtime_bytes: int = 0,
-    allow_remat: bool = False,
 ) -> NodePageTablePlan:
     align_i, page_sz = int(align), int(page_bytes)
     if align_i < 1 or page_sz < 256:
         raise ValueError(f"Invalid align={align} or page_bytes={page_bytes}")
     fixed_non_pt = sum(_nonneg(nm, v) for nm, v in (("weight_bytes", weight_bytes), ("kv_cache_bytes", kv_cache_bytes), ("detached_head_bytes", detached_head_bytes), ("fixed_runtime_bytes", fixed_runtime_bytes)))
     budget = _nonneg("memory_budget_bytes", memory_budget_bytes) if memory_budget_bytes is not None else None
-    remat_cap = max(0, budget - fixed_non_pt) if (allow_remat and budget is not None) else None
+    remat_cap = max(0, budget - fixed_non_pt) if budget is not None else None
     coop = pack_cooperative_page_table(programs, page_bytes=page_sz, max_total_bytes=remat_cap, retire_guard_waves=retire_guard_waves)
     total_vram = fixed_non_pt + coop.total_page_table_bytes
     fits = True if budget is None else total_vram <= budget

@@ -112,7 +112,7 @@ class MixedTensorDomain:
         """Convert this domain losslessly into a canonical ``CodecExpr``."""
         from .codec_algebra import (
             ATOM_FP4_E2M1, ATOM_FP8_E4M3, ATOM_FP32, ATOM_INT4, ATOM_INT8,
-            ATOM_WIRE_BF16, ATOM_ZERO, DEFAULT_MINIMAL_WEIGHT_CODEC, RAD_FWHT64_BASIS,
+            ATOM_WIRE_BF16, ATOM_ZERO, RAD_FWHT64_BASIS,
             BlockSplitSum, BlockStratum, CodecExpr, OrthoWrap, StreamLutCode,
         )
 
@@ -122,12 +122,14 @@ class MixedTensorDomain:
             TensorAtom.NVFP4_E2M1: ATOM_FP4_E2M1, TensorAtom.FP32: ATOM_FP32,
             TensorAtom.ZERO: ATOM_ZERO, TensorAtom.STREAM_LUT_I8: StreamLutCode(bits_per_index=2, codebook_codomain="int8"),
         }
-        s_expr = lambda s: s.codec_expr if s.codec_expr is not None else (
-            OrthoWrap(RAD_FWHT64_BASIS, atom_map.get(s.atom, DEFAULT_MINIMAL_WEIGHT_CODEC))
-            if s.basis == "fwht64" else atom_map.get(s.atom, DEFAULT_MINIMAL_WEIGHT_CODEC)
-        )
+        def s_expr(s: StratumSpec) -> CodecExpr:
+            if s.codec_expr is not None: return s.codec_expr
+            if s.atom not in atom_map:
+                raise ValueError(f"MixedTensorDomain.to_codec_expr: unmapped TensorAtom {s.atom!r}")
+            base = atom_map[s.atom]
+            return OrthoWrap(RAD_FWHT64_BASIS, base) if s.basis == "fwht64" else base
         if not self.strata:
-            return DEFAULT_MINIMAL_WEIGHT_CODEC
+            raise ValueError("MixedTensorDomain.to_codec_expr requires at least one stratum")
         if len(self.strata) == 1 and not self.perm_indices:
             return s_expr(self.strata[0])
         return BlockSplitSum(

@@ -903,7 +903,7 @@ def solve_mixed_stratum_tp_plan(
         if not is_hom or max_wire_kl <= 0.0:
             return ("bf16", float(elem_bytes))
         wlink = DirectedLink(0, 1, 1, link_bw, link_lat)
-        fr = solve_compositional_codec_dp(wlink, allow_high_prec_fallback=True, allow_residual_code=True, depth_L=1, m=1, n=out_elems, k=64, op_chain=op_chain or None)
+        fr = solve_compositional_codec_dp(wlink, depth_L=1, m=1, n=out_elems, k=64, op_chain=op_chain or None)
         best_wc, best_r, best_t = "bf16", float(elem_bytes), math.inf
         for pt in fr:
             if float(pt.kl) <= max_wire_kl + 1e-12 and not codec_expr_structure(pt.expr).requires_aot:

@@ -722,8 +722,6 @@ def _infer_node_spec(idx: int, ir_node: IRNode, values: Mapping[str, IRValue], *
         w_rp = (max(1, int(raw_rp[0])), max(1, int(raw_rp[1])))
     elif mr_wc is not None and int(mr_wc.row_pack) > 1:
         w_rp = (int(mr_wc.row_pack), max(2, int(mr_wc.base_a)))
-    elif str(ad.get("pack_mode", "")).strip().lower() == "2x2":
-        w_rp = (2, 8)
     else:
         w_rp = (1, 1)
     w_qa = max(1, min(127, int(mr_wc.q_a_max))) if mr_wc is not None else 127
@@ -887,7 +885,7 @@ def _build_transfer_tile_program(spec: _NodeSpec, in_state: EdgeReprState, out_s
     r_dim, c_dim = max(1, spec.batch * spec.m), max(1, spec.n)
     wc = str(ad.get("wire_codec", ad.get("wire_mode", in_state.exec_codomain))).strip()
     if isinstance(ad.get("wire_codec_expr"), CodecExpr): wce = ad["wire_codec_expr"]
-    elif ("wire_codec" in ad or "wire_mode" in ad) and wc: wce = infer_wire_codec_expr(wc.lower(), -1.0, "fwht64" if ("had" in wc.lower() or in_state.is_fwht64) else "id")
+    elif ("wire_codec" in ad or "wire_mode" in ad) and wc: wce = infer_wire_codec_expr(wc.lower(), -1.0, "fwht64" if in_state.is_fwht64 else "id")
     else: wce = in_state.codec
     t_in = TensorType("X", (1, r_dim, c_dim), MixedTensorDomain.uniform(c_dim, ia, basis="fwht64" if in_state.is_fwht64 else "id"), LayoutMorphism((1, r_dim, c_dim), (r_dim * c_dim, c_dim, 1), elem_bytes=4 if ia is TensorAtom.FP32 else (2 if ia is TensorAtom.BF16 else 1)))
     t_out = TensorType("Y", (1, r_dim, c_dim), MixedTensorDomain.uniform(c_dim, oa, basis="fwht64" if out_state.is_fwht64 else "id"), LayoutMorphism((1, r_dim, c_dim), (r_dim * c_dim, c_dim, 1), elem_bytes=4 if oa is TensorAtom.FP32 else (2 if oa is TensorAtom.BF16 else 1)))
@@ -1556,23 +1554,19 @@ def _cached_wire_frontier_names(
     max_wire_kl = float(kl_q) * 1e-6
     wire_link = DirectedLink(0, 1, 1, max(0.1, float(bw_q) * 0.1), max(0.0, float(lat_q) * 0.1))
     cands: list[str] = [] if is_fwht64_exit else ["bf16"]
-    for fb in (False, True):
-        fr = solve_compositional_codec_dp(
-            wire_link, max_bulk_bpe=4.5, allow_high_prec_fallback=fb, allow_residual_code=True,
-            depth_L=1, m=1, n=max(64, int(n_elems)), k=64, op_chain=op_chain or None,
-        )
-        for pt in fr:
-            if float(pt.kl) > max_wire_kl + 1e-12 or codec_expr_structure(pt.expr).requires_aot:
-                continue
-            nm = codec_expr_to_wire_codec_name(pt.expr)
-            if not is_compressed_wire_codec(nm):
-                continue
-            if is_fwht64_exit and not _is_hadamard_wire_codec(nm):
-                continue
-            if nm not in cands:
-                cands.append(nm)
-        if any(is_compressed_wire_codec(c) for c in cands):
-            break
+    fr = solve_compositional_codec_dp(
+        wire_link, depth_L=1, m=1, n=max(64, int(n_elems)), k=64, op_chain=op_chain or None,
+    )
+    for pt in fr:
+        if float(pt.kl) > max_wire_kl + 1e-12 or codec_expr_structure(pt.expr).requires_aot:
+            continue
+        nm = codec_expr_to_wire_codec_name(pt.expr)
+        if not is_compressed_wire_codec(nm):
+            continue
+        if is_fwht64_exit and not _is_hadamard_wire_codec(nm):
+            continue
+        if nm not in cands:
+            cands.append(nm)
     return tuple(cands)
 
 
@@ -1868,7 +1862,7 @@ def compile_to_solved_tile_graph(
     ir_graph: MeshIRGraph, node: NodeArch, *,
     candidate_states: Sequence[EdgeReprState] | None = None, input_names: Sequence[str] | None = None,
     output_names: Sequence[str] | None = None, memory_budget_bytes: int | None = None,
-    enforce_weight_basis: bool = True, run_egraph: bool = True,
+    enforce_weight_basis: bool = True,
     state_pairs: Sequence[tuple[str, str]] = (), persistent_ports: Sequence[PersistentStatePort] = (),
     pinned_edge_states: Mapping[str, EdgeReprState] | None = None, extensive_digest: str | None = None,
     timing_duals_summary: Mapping[str, Mapping[str, Any]] | None = None, cluster: ClusterGraph | None = None,
@@ -1894,7 +1888,7 @@ def compile_to_solved_tile_graph(
             output_names = stripped_sentinels
         ir_graph = ir_graph.derive(nodes=[nd for nd in ir_graph.nodes if not (nd.attrs.get("is_graph_output") and not nd.outputs)], pass_name="compile_to_solved_tile_graph.strip_output_sentinels")
     if eff_weight_codecs: ir_graph = _bind_weight_codecs_to_graph(ir_graph, eff_weight_codecs, pinned_edge_states=eff_pinned)
-    egraph_rep = canonicalize_graph_via_egraph(ir_graph) if (run_egraph and ir_graph.nodes) else None
+    egraph_rep = canonicalize_graph_via_egraph(ir_graph) if ir_graph.nodes else None
     if egraph_rep is not None and isinstance(egraph_rep.graph, MeshIRGraph): ir_graph = egraph_rep.graph
     mg: MeshIRGraph = fuse_epilogue_and_transfer_ops(ir_graph, node=node, output_names=output_names) if ir_graph.nodes else ir_graph
     dp_plan = solve_graph_lowering_plan(mg, node, candidate_states=candidate_states, enforce_weight_basis=enforce_weight_basis, output_names=output_names, pinned_edge_states=eff_pinned, cluster=eff_cluster, dma_caps=eff_dma_caps, fabric=eff_fabric, transport_profile=transport_profile)

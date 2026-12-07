@@ -552,9 +552,10 @@ def _lift_wcodec_linear(n: fx.Node, c: _LiftCtx, *, residual: bool = False) -> b
         cid, no, ki = _arg_int(n.args[6]), _arg_int(n.args[7]), _arg_int(n.args[8])
         softcap, dep = (_arg_float(n.args[9]) if len(n.args) > 9 else 0.0), (_arg_int(n.args[10]) if len(n.args) > 10 else _arg_int(n.kwargs.get("depth_idx", 0)))
         if not (isinstance(x_a, fx.Node) and isinstance(wp, fx.Node) and isinstance(vr, fx.Node)): return False
-        x_sh, x_dt, x_dev, _ = node_meta_info_sym(x_a); vr_sh = node_meta_info(vr)[0]
+        x_sh, x_dt, x_dev, _ = node_meta_info_sym(x_a); vr_sh, vr_dt, _ = node_meta_info(vr)
         cd, rank = CodecDescriptor.from_u32(cid, depth_idx=dep & 63), (int(vr_sh[0]) if vr_sh else 0)
-        be = cd.to_codec_expr(); ce: CodecExpr = ResidualCode(be, ATOM_INT8, rank, no, ki, True) if rank > 0 else be
+        res_expr = _default_codec_for_torch_dtype(vr_dt)[0] if vr_dt is not None else ATOM_INT8
+        be = cd.to_codec_expr(); ce: CodecExpr = ResidualCode(be, res_expr, rank, no, ki, True) if rank > 0 else be
         inps = [x_a.name, wp.name, ws.name if isinstance(ws, fx.Node) else None, wm.name if isinstance(wm, fx.Node) else None, None, None, ur.name if isinstance(ur, fx.Node) else None, vr.name]
         b_dom = MixedTensorDomain.from_codec_expr(ce, max(1, ki))
         u, extra = [leading_m_from_dims(x_sh) if x_sh else 1, no, ki, cd.pack_u32(), 0, 0, 0, 0], {"codec_expr": ce, "weight_codec": ce, "b_domain": b_dom, "residual_rank": rank}
@@ -691,7 +692,6 @@ _PREFIX_LIFTERS: tuple[tuple[str, Callable[[fx.Node, _LiftCtx], bool]], ...] = (
 
 def lift_fx_to_mesh_ir(
     graph: fx.Graph | fx.GraphModule | Any, *, opaque_op_kind: int = FX_OP_OPAQUE_USE,
-    fuse_gated_ffn: bool = False, desugar_einsum: bool = True,
 ) -> tuple[MeshIRGraph, dict[str, fx.Node]]:
     """Pure table-driven FX/ATen/einsum -> factored ``MeshIRGraph`` lifter."""
     if isinstance(graph, fx.Graph): fx_graph, sig_weights, root_gm = graph, set(), None
@@ -703,10 +703,9 @@ def lift_fx_to_mesh_ir(
     values: dict[str, IRValue] = {}; nodes: list[IRNode] = []; fx_map: dict[str, fx.Node] = {}
     strided_views: dict[str, tuple[str, tuple[int, ...], tuple[int, ...] | None]] = {}
     consumed: set[fx.Node] = set(); gated_by_mul: dict[fx.Node, tuple[fx.Node, fx.Node, fx.Node, int]] = {}
-    if fuse_gated_ffn:
-        for fn in fx_graph.nodes:
-            if (m := match_gated_ffn_pattern(fn)) is not None and all(len(x.users) == 1 for x in m[4:]):
-                gated_by_mul[fn] = m[:4]; consumed.update(m[4:])
+    for fn in fx_graph.nodes:
+        if (m := match_gated_ffn_pattern(fn)) is not None and all(len(x.users) == 1 for x in m[4:]):
+            gated_by_mul[fn] = m[:4]; consumed.update(m[4:])
     for fn in fx_graph.nodes:
         fx_map[fn.name] = fn
         if fn in consumed: continue
@@ -733,7 +732,7 @@ def lift_fx_to_mesh_ir(
         ctx = _LiftCtx(mg_dt, dt, dev, shape, math.prod(shape) if shape else 0, reg, br, strided_views, values, nodes, root_gm)
         tname, matched = (target_name(fn.target) if fn.op == "call_function" else str(fn.target)), False
         if fn.op == "call_function":
-            if desugar_einsum and is_einsum_op(fn): matched = _lift_einsum(fn, ctx)
+            if is_einsum_op(fn): matched = _lift_einsum(fn, ctx)
             elif (handler := _EXACT_LIFTERS.get(tname)) is not None: matched = handler(fn, ctx)
             else:
                 for pfx, ph in _PREFIX_LIFTERS:
@@ -747,16 +746,14 @@ def lift_fx_to_mesh_ir(
 
 def lower_fx_to_mesh_ir(
     program_or_graph: fx.Graph | fx.GraphModule | Any, *, world_size: int = 1, rank: int = 0,
-    hardware: str | None = None, node_arch: NodeArch | None = None, enable_ir_passes: bool = True,
-    enable_auto_residual_carry: bool = False, min_snr_db: float = 28.0,
-    fuse_gated_ffn: bool = False, desugar_einsum: bool = True, opaque_op_kind: int = FX_OP_OPAQUE_USE,
+    hardware: str | None = None, node_arch: NodeArch | None = None,
+    min_snr_db: float = 28.0, opaque_op_kind: int = FX_OP_OPAQUE_USE,
 ) -> MeshIRGraph:
     if node_arch is None and hardware is None:
         raise ValueError("lower_fx_to_mesh_ir requires an explicit node_arch or hardware SKU operand")
-    ir_graph, _ = lift_fx_to_mesh_ir(program_or_graph, opaque_op_kind=opaque_op_kind, fuse_gated_ffn=fuse_gated_ffn, desugar_einsum=desugar_einsum)
+    ir_graph, _ = lift_fx_to_mesh_ir(program_or_graph, opaque_op_kind=opaque_op_kind)
     ir_graph.metadata["node_arch"] = node_arch if isinstance(node_arch, NodeArch) else get_node_arch(hardware)  # type: ignore[arg-type]
-    if enable_ir_passes: ir_graph = run_numerics_ir_pipeline(ir_graph, tp_size=max(1, int(world_size)), tp_rank=int(rank), min_snr_db=min_snr_db, enable_auto_residual_carry=enable_auto_residual_carry)
-    return ir_graph
+    return run_numerics_ir_pipeline(ir_graph, tp_size=max(1, int(world_size)), tp_rank=int(rank), min_snr_db=min_snr_db)
 
 # 4. Concatenative MeshIRGraph -> TileMonoidProgram Annotation Pass
 
