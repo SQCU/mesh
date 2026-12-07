@@ -24,6 +24,45 @@ from enum import IntEnum, IntFlag
 from pathlib import Path
 from typing import Any
 
+def _parse_c_uint_defines(path: Path) -> dict[str, int]:
+    """Parse ``#define NAME <uint>u`` constants directly from a canonical C header."""
+    text = re.sub(r"//[^\n]*", "", re.sub(r"/\*.*?\*/", "", path.read_text(encoding="utf-8"), flags=re.DOTALL))
+    out: dict[str, int] = {}
+    for m in re.finditer(r"^\s*#\s*define\s+([A-Z][A-Z0-9_]*)\s+(0x[0-9a-fA-F]+|\d+)[uUlL]*\b", text, re.MULTILINE):
+        out[m.group(1)] = int(m.group(2), 0)
+    return out
+
+
+_MESH_CODEC_H_PATH = Path(__file__).resolve().parents[2] / "rdma" / "mesh-codec.h"
+_MESH_CODEC_DEFS = _parse_c_uint_defines(_MESH_CODEC_H_PATH) if _MESH_CODEC_H_PATH.is_file() else {}
+MESH_PAGE_BYTES: int = 4096
+MESH_HAD_I8_BLK_ELEMS: int = _MESH_CODEC_DEFS.get("MESH_HAD_I8_BLK_ELEMS", 64)
+MESH_HAD_I8_BLK_BYTES: int = _MESH_CODEC_DEFS.get("MESH_HAD_I8_BLK_BYTES", 68)
+MESH_HAD_I8_BLKS_PAGE: int = _MESH_CODEC_DEFS.get("MESH_HAD_I8_BLKS_PAGE", 60)
+MESH_HAD_I6_BLK_ELEMS: int = _MESH_CODEC_DEFS.get("MESH_HAD_I6_BLK_ELEMS", 64)
+MESH_HAD_I6_BLK_BYTES: int = _MESH_CODEC_DEFS.get("MESH_HAD_I6_BLK_BYTES", 52)
+MESH_HAD_I6_BLKS_PAGE: int = _MESH_CODEC_DEFS.get("MESH_HAD_I6_BLKS_PAGE", 78)
+
+# Page-self-contained wire codec layout derived from rdma/mesh-codec.h:
+# (blocks_per_page, blk_payload_bytes, scale_off_bytes, eff_bpe)
+WIRE_CODEC_PAGE_SPEC: dict[str, tuple[int, int, int, float]] = {
+    "bf16": (32, 128, 0, 16.0),
+    "fp32": (16, 256, 0, 32.0),
+    "had8": (
+        MESH_HAD_I8_BLKS_PAGE,
+        MESH_HAD_I8_BLK_ELEMS,
+        MESH_HAD_I8_BLKS_PAGE * MESH_HAD_I8_BLK_ELEMS,
+        round((MESH_PAGE_BYTES * 8.0) / float(MESH_HAD_I8_BLKS_PAGE * MESH_HAD_I8_BLK_ELEMS), 4),
+    ),
+    "had6_pk": (
+        MESH_HAD_I6_BLKS_PAGE,
+        (MESH_HAD_I6_BLK_ELEMS * 6) // 8,
+        MESH_HAD_I6_BLKS_PAGE * ((MESH_HAD_I6_BLK_ELEMS * 6) // 8),
+        round((MESH_PAGE_BYTES * 8.0) / float(MESH_HAD_I6_BLKS_PAGE * MESH_HAD_I6_BLK_ELEMS), 4),
+    ),
+}
+
+
 # ============================================================================
 # 1. Canonical MeshIR Buffer / Dtype / Wire / Elementwise / Op ABI Constants
 # ============================================================================
@@ -1319,6 +1358,22 @@ def verify_cross_language_abi(*, repo_root: str | Path | None = None) -> AbiVeri
             errors.append(f"{spec.name} sizeof mismatch")
     checked.append(f"POD structs ({len(ALL_POD_STRUCT_SPECS)}) & bitfield soundness")
     try:
+        c_codec = _parse_c_uint_defines(root / "rdma" / "mesh-codec.h")
+        for cname, pyv in (
+            ("MESH_HAD_I8_BLKS_PAGE", MESH_HAD_I8_BLKS_PAGE),
+            ("MESH_HAD_I8_BLK_BYTES", MESH_HAD_I8_BLK_BYTES),
+            ("MESH_HAD_I6_BLKS_PAGE", MESH_HAD_I6_BLKS_PAGE),
+            ("MESH_HAD_I6_BLK_BYTES", MESH_HAD_I6_BLK_BYTES),
+        ):
+            if c_codec.get(cname) != pyv:
+                errors.append(f"mesh-codec.h mismatch {cname}: C={c_codec.get(cname)} != Py={pyv}")
+        for cname, (bpp, pay_b, sc_off, _) in WIRE_CODEC_PAGE_SPEC.items():
+            if cname in ("had8", "had6_pk") and (sc_off + bpp * 4 > MESH_PAGE_BYTES or sc_off != bpp * pay_b):
+                errors.append(f"WIRE_CODEC_PAGE_SPEC[{cname!r}] overflows 4096B page: sc_off={sc_off}, bpp={bpp}")
+        checked.append(f"mesh-codec.h wire page specs (had8={MESH_HAD_I8_BLKS_PAGE}, had6_pk={MESH_HAD_I6_BLKS_PAGE})")
+    except (FileNotFoundError, ValueError) as exc:
+        errors.append(str(exc))
+    try:
         rep = audit_mg_op_c_python_parity(root)
         for op_name, (cv, pv) in rep.value_mismatches.items():
             errors.append(f"MG_OP mismatch {op_name}: C={cv} != Py={pv}")
@@ -1350,7 +1405,10 @@ __all__ = sorted({
     *[k for k in globals() if k.startswith(("MG_OP_", "MG_BUF_", "MG_DTYPE_", "MG_WIRE_", "MG_EW_", "MG_DRAFT_MASK_"))],
     "ALL_POD_STRUCT_SPECS", "AbiVerificationReport", "AtomId", "BasisKind", "BitFieldLayout", "BitFieldSpec",
     "CANONICAL_CTYPES_MAP", "CODEC_DESC_MAGIC", "CodecDescriptor", "EDGE_BUFFER_ALIGN_BYTES",
-    "FractionalRoPEGeometry", "LutKind", "MESH_TILE_QUANTUM", "METAL_HEADER_STRUCT_SPECS",
+    "FractionalRoPEGeometry", "LutKind", "MESH_HAD_I6_BLK_BYTES", "MESH_HAD_I6_BLK_ELEMS",
+    "MESH_HAD_I6_BLKS_PAGE", "MESH_HAD_I8_BLK_BYTES", "MESH_HAD_I8_BLK_ELEMS",
+    "MESH_HAD_I8_BLKS_PAGE", "MESH_PAGE_BYTES", "MESH_TILE_QUANTUM", "METAL_HEADER_STRUCT_SPECS",
+    "WIRE_CODEC_PAGE_SPEC",
     "MG_OP_MACRO_DOMAINS", "MG_TILE_AWAIT_FOLD_DESC_SPEC", "MG_TILE_FLAG_AUX_WELFORD3",
     "MG_TILE_FLAG_SPIN_WAIT", "MG_TILE_PUBLISH_DESC_SPEC", "MatmulTileFactorization", "MgOpParityReport",
     "MgTileAwaitFoldDesc", "MgTilePublishDesc", "NON_FWHT_MONOID_OPS", "PodFieldSpec", "PodStructSpec",

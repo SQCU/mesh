@@ -9,6 +9,7 @@ from itertools import combinations, permutations
 import math
 from typing import Any, Mapping, Optional, Sequence
 
+from .abi_schema import WIRE_CODEC_PAGE_SPEC
 from .algebra import ALG_C0_COMM, ALG_C2_INTERVAL, RED_SUM_F32, RED_SUM_HAD_I6, RED_SUM_HAD_I8, AlgebraicOp
 from .basis_gauge_types import SyncEdge
 from .codec_algebra import (
@@ -727,12 +728,10 @@ def _build_stage_flow_slices(
 
 def _wire_codec_shard_pages(raw_bytes: int, elem_bytes: int, wire_codec: str, page_bytes: int) -> int:
     wc = str(wire_codec or "bf16").strip().lower()
-    if wc == "had8":
+    if wc in ("had8", "had6_pk"):
+        bpp = WIRE_CODEC_PAGE_SPEC[wc][0]
         n_blks = max(1, (max(1, int(raw_bytes) // max(1, int(elem_bytes))) + 63) // 64)
-        return max(1, (n_blks + 59) // 60)
-    if wc == "had6_pk":
-        n_blks = max(1, (max(1, int(raw_bytes) // max(1, int(elem_bytes))) + 63) // 64)
-        return max(1, (n_blks + 75) // 76)
+        return max(1, (n_blks + bpp - 1) // bpp)
     return max(1, (max(1, int(raw_bytes)) + max(1, int(page_bytes)) - 1) // max(1, int(page_bytes)))
 
 

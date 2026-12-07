@@ -1164,7 +1164,7 @@ _EW_SUB_TO_OP = {
 }
 _POINTWISE_OPS = frozenset({"add", "sub", "mul", "silu", "gelu", "swiglu", "geglu", "relu", "scale", "cast", "sigmoid", "tanh", "softcap", "add_scale", "res_scale"})
 _TRANSFER_ALIASES = {"all_reduce": "all_reduce", "allreduce": "all_reduce", "reduce_scatter": "reduce_scatter", "ep_combine": "reduce_scatter", "all_gather": "all_gather", "all_to_all": "all_to_all", "ep_dispatch": "all_to_all", "p2p": "p2p", "send": "p2p", "recv": "p2p"}
-_MG_WIRE_NAMES = {_a.MG_WIRE_BF16: "bf16", _a.MG_WIRE_F32: "bf16", _a.MG_WIRE_GATHER: "bf16", _a.MG_WIRE_HAD8: "had8", _a.MG_WIRE_HAD8_GATHER: "had8", _a.MG_WIRE_AUTO: "had6_pk", _a.MG_WIRE_HAD6_PK: "had6_pk"}
+_MG_WIRE_NAMES = {_a.MG_WIRE_BF16: "bf16", _a.MG_WIRE_F32: "fp32", _a.MG_WIRE_GATHER: "bf16", _a.MG_WIRE_HAD8: "had8", _a.MG_WIRE_HAD8_GATHER: "had8", _a.MG_WIRE_AUTO: "had6_pk", _a.MG_WIRE_HAD6_PK: "had6_pk"}
 _WIRE_ALIASES = {"had6_pk": "had6_pk", "had_int6_pk": "had6_pk", "had6": "had6_pk", "had_int6_wire_v1": "had6_pk", "had_int8": "had8", "had8": "had8", "had8_gather": "had8", "had_int8_wire_v1": "had8", "nvfp4_pk": "nvfp4_pk", "nvfp4": "nvfp4_pk", "fp4": "nvfp4_pk", "bf16": "bf16", "fp16": "bf16", "f16": "bf16"}
 _INDIRECT_KEYS = ("indirect_grid_edge", "indirect_offset_bytes", "indirect_max_grid", "predicate_edge", "ragged_offsets_edge")
 _CODEC_SOLVER_TAG_KEYS = ("weight_codec", "kv_codec", "wire_codec_expr", "wire_codec", "codec_expr", "b_domain", "direct_ring_publish", "skip_fwht", "act_codomain", "solver_plan", "selected_plan")
