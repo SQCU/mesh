@@ -19,10 +19,7 @@ from .codec_algebra import (
     OrthoWrap, WireCodecExpr, can_absorb_ortho_into_weight, effective_bpe,
     evaluate_operator_moments, is_homomorphic_for_monoid, is_ortho_invariant_op,
 )
-from .hardware_model import (
-    ClusterGraph, DmaDriverCaps, NodeArch, TransportProfile,
-    resolve_node_arch_from_model, resolve_transport_profile,
-)
+from .hardware_model import ClusterGraph, NodeArch, TransportProfile
 
 DEFAULT_EGRAPH_RULE_GROUPS: frozenset[str] = frozenset({"weak_bisim", "collective_monoid", "ortho_hadamard", "adjoint", "rope_so2", "diag_gauge", "quant_gather_layout"})
 _ADJOINT_OP_MAP: dict[str, str] = {"fwht64": "fwht64", "fwht": "fwht", "ifwht64": "ifwht64", "inv_fwht": "inv_fwht", "rope": "rope_inv", "rope_inv": "rope", "diag_gauge": "diag_gauge", "diag_gauge_inv": "diag_gauge_inv", "allgather": "reducescatter_sum", "reducescatter_sum": "allgather", "broadcast": "allreduce_sum", "allreduce_sum": "allreduce_sum", "allreduce": "allreduce", "alltoall": "alltoall_t", "alltoall_t": "alltoall", "affine_scan_fwd": "affine_scan_rev", "affine_scan_rev": "affine_scan_fwd", "online_softmax_cp": "c0_sum_dq_rs_dkv"}
@@ -135,30 +132,6 @@ class ExtractedExpr:
 
     def contains_op(self, op_name: str) -> bool:
         return self.op == op_name or any(c.contains_op(op_name) for c in self.children)
-
-
-def _probe_live_mesh0_fabric_stats() -> tuple[float | None, float | None, NodeArch | None]:
-    try:
-        from .bridge import probe_live_mesh0_stat
-        stat = probe_live_mesh0_stat()
-    except (ImportError, OSError, KeyError, ValueError, RuntimeError): return (None, None, None)
-    if not (isinstance(stat, Mapping) and stat.get("up")): return (None, None, None)
-    pair_bw: dict[tuple[int, int], float] = {}
-    max_lat, bw_gbs, alpha_us, narch = 0.0, None, None, None
-    for e in (stat.get("map", {}).get("links") or () if isinstance(stat.get("map"), Mapping) else ()):
-        if isinstance(e, Sequence) and not isinstance(e, (str, bytes)) and len(e) >= 3 and e[2] and float(e[2]) > 0.0:
-            prof = resolve_transport_profile(float(e[2]), str(e[3]) if (len(e) >= 4 and e[3] is not None) else "ibv")
-            pair = (min(int(e[0]), int(e[1])), max(int(e[0]), int(e[1])))
-            pair_bw[pair], max_lat = pair_bw.get(pair, 0.0) + float(prof.rate_gbs), max(max_lat, float(prof.eff_hop_alpha_us))
-    if pair_bw: bw_gbs, alpha_us = min(pair_bw.values()), (max_lat if max_lat > 0.0 else None)
-    elif (rates := [resolve_transport_profile(float(pr["bandwidth"]), str(pr.get("transport") or "ibv")) for pr in (stat.get("peers") or ()) if isinstance(pr, Mapping) and pr.get("bandwidth") and float(pr["bandwidth"]) > 0.0]):
-        bw_gbs, alpha_us = min(float(p.rate_gbs) for p in rates), max(float(p.eff_hop_alpha_us) for p in rates)
-    local_nid = stat.get("node")
-    for nd in sorted((n for n in (stat.get("nodes") or ()) if isinstance(n, Mapping)), key=lambda n: 0 if (local_nid is not None and n.get("node") == local_nid) else 1):
-        if ms := str(nd.get("model") or "").strip():
-            try: narch = resolve_node_arch_from_model(ms); break
-            except KeyError: continue
-    return bw_gbs, alpha_us, narch
 
 
 @dataclass(frozen=True)
