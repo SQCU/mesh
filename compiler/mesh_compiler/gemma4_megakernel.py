@@ -1085,9 +1085,11 @@ def _emit_tiled_gemv_stage(
                     f"  %{pfx}_go0_{b}_{vi} = add nuw i64 %{pfx}_xbase, {b * x_stride}\n"
                     f"  %{pfx}_go_{b}_{vi} = add nuw i64 %{pfx}_go0_{b}_{vi}, %{pfx}_lo_{b}_{vi}\n"
                     f"  %{pfx}_gp_{b}_{vi} = getelementptr inbounds bfloat, bfloat addrspace(1)* %ACT, i64 %{pfx}_go_{b}_{vi}\n"
-                    f"  %{pfx}_gv_{b}_{vi} = bitcast bfloat addrspace(1)* %{pfx}_gp_{b}_{vi} to <4 x bfloat> addrspace(1)*\n"
-                    f"  %{pfx}_xb_{b}_{vi} = load <4 x bfloat>, <4 x bfloat> addrspace(1)* %{pfx}_gv_{b}_{vi}, align 8\n"
-                    f"  %{pfx}_xf_{b}_{vi} = fpext <4 x bfloat> %{pfx}_xb_{b}_{vi} to <4 x float>\n"
+                    f"  %{pfx}_gv_{b}_{vi} = bitcast bfloat addrspace(1)* %{pfx}_gp_{b}_{vi} to <4 x i16> addrspace(1)*\n"
+                    f"  %{pfx}_xb_{b}_{vi} = load <4 x i16>, <4 x i16> addrspace(1)* %{pfx}_gv_{b}_{vi}, align 8\n"
+                    f"  %{pfx}_x32_{b}_{vi} = zext <4 x i16> %{pfx}_xb_{b}_{vi} to <4 x i32>\n"
+                    f"  %{pfx}_xsh_{b}_{vi} = shl nuw <4 x i32> %{pfx}_x32_{b}_{vi}, <i32 16, i32 16, i32 16, i32 16>\n"
+                    f"  %{pfx}_xf_{b}_{vi} = bitcast <4 x i32> %{pfx}_xsh_{b}_{vi} to <4 x float>\n"
                     f"  %{pfx}_xs_{b}_{vi} = fmul fast <4 x float> %{pfx}_xf_{b}_{vi}, <float 0x3F90000000000000, float 0x3F90000000000000, float 0x3F90000000000000, float 0x3F90000000000000>\n"
                     f"  %{pfx}_xh_{b}_{vi} = fptrunc <4 x float> %{pfx}_xs_{b}_{vi} to <4 x half>\n"
                     f"  %{pfx}_so_{b}_{vi} = add nuw i64 %{pfx}_lo_{b}_{vi}, {b * tile_k}\n"
@@ -1122,9 +1124,11 @@ def _emit_tiled_gemv_stage(
                     f"  %{pfx}_gor0_{b} = add nuw i64 %{pfx}_xbase, {b * x_stride}\n"
                     f"  %{pfx}_gor_{b} = add nuw i64 %{pfx}_gor0_{b}, %{pfx}_lor_{b}\n"
                     f"  %{pfx}_gpr_{b} = getelementptr inbounds bfloat, bfloat addrspace(1)* %ACT, i64 %{pfx}_gor_{b}\n"
-                    f"  %{pfx}_gvr_{b} = bitcast bfloat addrspace(1)* %{pfx}_gpr_{b} to <4 x bfloat> addrspace(1)*\n"
-                    f"  %{pfx}_xbr_{b} = load <4 x bfloat>, <4 x bfloat> addrspace(1)* %{pfx}_gvr_{b}, align 8\n"
-                    f"  %{pfx}_xfr_{b} = fpext <4 x bfloat> %{pfx}_xbr_{b} to <4 x float>\n"
+                    f"  %{pfx}_gvr_{b} = bitcast bfloat addrspace(1)* %{pfx}_gpr_{b} to <4 x i16> addrspace(1)*\n"
+                    f"  %{pfx}_xbr_{b} = load <4 x i16>, <4 x i16> addrspace(1)* %{pfx}_gvr_{b}, align 8\n"
+                    f"  %{pfx}_xr32_{b} = zext <4 x i16> %{pfx}_xbr_{b} to <4 x i32>\n"
+                    f"  %{pfx}_xrsh_{b} = shl nuw <4 x i32> %{pfx}_xr32_{b}, <i32 16, i32 16, i32 16, i32 16>\n"
+                    f"  %{pfx}_xfr_{b} = bitcast <4 x i32> %{pfx}_xrsh_{b} to <4 x float>\n"
                     f"  %{pfx}_xsr_{b} = fmul fast <4 x float> %{pfx}_xfr_{b}, <float 0x3F90000000000000, float 0x3F90000000000000, float 0x3F90000000000000, float 0x3F90000000000000>\n"
                     f"  %{pfx}_xhr_{b} = fptrunc <4 x float> %{pfx}_xsr_{b} to <4 x half>\n"
                     f"  %{pfx}_sor_{b} = add nuw i64 %{pfx}_lor_{b}, {b * tile_k}\n"
@@ -3505,6 +3509,8 @@ def _emit_stage_postnorm_kernel(
     apply_rms: bool,
     apply_fwht64: bool,
     separate_y_buf: bool = False,
+    n_strips: int = 1,
+    strip_stride: int = 0,
     eps: float = 1e-6,
 ) -> str:
     """Emit a lean B-TG PostNorm (+ optional RMSNorm + FWHT64) stage kernel with zero cross-die spin barriers."""
@@ -3541,6 +3547,22 @@ def _emit_stage_postnorm_kernel(
     sq2_phi = f"  %sq2 = phi float [ {_F32_ZERO}, %sd ], [ %sq2n, %p2_b ]\n" if apply_rms else ""
     sq2_upd = "  %sq2n = call fast float @air.fma.f32(float %ov, float %ov, float %sq2) #11\n" if apply_rms else ""
 
+    strip_ir = (
+        f"  %yp = getelementptr inbounds bfloat, bfloat addrspace(1)* {y_buf}, i64 %yi\n"
+        "  %yb0 = load bfloat, bfloat addrspace(1)* %yp, align 2\n"
+        "  %yf0 = fpext bfloat %yb0 to float\n"
+    )
+    yf_cur = "%yf0"
+    for si in range(1, max(1, int(n_strips))):
+        strip_ir += (
+            f"  %yi_s{si} = add nuw i64 %yi, {si * int(strip_stride)}\n"
+            f"  %yp_s{si} = getelementptr inbounds bfloat, bfloat addrspace(1)* {y_buf}, i64 %yi_s{si}\n"
+            f"  %yb_s{si} = load bfloat, bfloat addrspace(1)* %yp_s{si}, align 2\n"
+            f"  %yfe_s{si} = fpext bfloat %yb_s{si} to float\n"
+            f"  %yfa_s{si} = fadd fast float {yf_cur}, %yfe_s{si}\n"
+        )
+        yf_cur = f"%yfa_s{si}"
+
     lines: list[str] = [
         f"  %sm_f = bitcast [{D} x float] addrspace(3)* @{name}_smf to float addrspace(3)*\n"
         "  %ACT_H = bitcast bfloat addrspace(1)* %ACT to half addrspace(1)*\n"
@@ -3563,11 +3585,10 @@ def _emit_stage_postnorm_kernel(
         f"  %sq1 = phi float [ {_F32_ZERO}, %entry ], [ %sq1n, %p1_b ]\n"
         f"  %ok1 = icmp ult i32 %d1, {D}\n  br i1 %ok1, label %p1_b, label %p1_d\np1_b:\n"
         "  %d1_64 = zext i32 %d1 to i64\n  %yi = add nuw i64 %d1_64, %yb\n"
-        f"  %yp = getelementptr inbounds bfloat, bfloat addrspace(1)* {y_buf}, i64 %yi\n"
-        "  %yb0 = load bfloat, bfloat addrspace(1)* %yp, align 2\n  %yf = fpext bfloat %yb0 to float\n"
+        f"{strip_ir}"
         "  %sfp = getelementptr inbounds float, float addrspace(3)* %sm_f, i64 %d1_64\n"
-        "  store float %yf, float addrspace(3)* %sfp, align 4\n"
-        "  %sq1n = call fast float @air.fma.f32(float %yf, float %yf, float %sq1) #11\n"
+        f"  store float {yf_cur}, float addrspace(3)* %sfp, align 4\n"
+        f"  %sq1n = call fast float @air.fma.f32(float {yf_cur}, float {yf_cur}, float %sq1) #11\n"
         "  %d1n = add nuw i32 %d1, 256\n  br label %p1_h\np1_d:\n"
         "  %sgs = call fast float @air.simd_sum.f32(float %sq1) #15\n"
         "  br i1 %is_l0, label %st, label %sd\nst:\n"
