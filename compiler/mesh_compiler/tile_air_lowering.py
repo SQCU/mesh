@@ -229,7 +229,14 @@ def _monoid_is_had64_homomorphic(monoid: MonoidSpec) -> bool:
 def _extract_epilogue_plan(prog: TileMonoidProgram, epilogue_expr: TileOpExpr | None) -> _FusedEpiloguePlan:
     """Extract composable epilogue, FWHT64, and ``SKIP_FWHT`` flags via ``resolve_canonical_epilogue``."""
     cep: CanonicalEpiloguePlan = resolve_canonical_epilogue(prog)
-    scale, beta, softcap, act = float(cep.alpha), float(cep.beta), float(cep.softcap), str(cep.act or "")
+    if prog.monoid.combine_kind == "online_softmax":
+        # QK logit scale/softcap in prog.metadata are applied in score_map before softmax, not to O.
+        ep_p = dict(prog.epilogue.params)
+        scale = float(ep_p.get("alpha", ep_p.get("scale", 1.0)))
+        softcap = float(ep_p.get("softcap", 0.0))
+    else:
+        scale, softcap = float(cep.alpha), float(cep.softcap)
+    beta, act = float(cep.beta), str(cep.act or "")
     has_bias, has_residual = bool(cep.has_bias), bool(cep.has_residual)
     has_fwht64, skip_fwht = bool(cep.has_fwht64), bool(cep.skip_fwht)
     walsh_row, rad_sign_mask, direct_ring = int(cep.walsh_row) & 63, int(cep.rad_sign_mask) & ((1 << 64) - 1), bool(cep.direct_ring_publish)
@@ -2567,8 +2574,9 @@ def _lower_pointwise_kernel(prog: TileMonoidProgram, kernel_name: str, plan: _Fu
     op = str(meta.get("op_kind", maps[0].expr_kind if maps else "add")).strip().lower()
     numel = max(1, int(meta.get("numel", int(prog.batch) * int(prog.m) * int(prog.n))))
     alpha, beta = float(meta.get("alpha", 1.0)), float(meta.get("beta", 0.0))
-    x_atom, is_bin = (prog.inputs[0].primary_atom if prog.inputs else TensorAtom.BF16), len(prog.inputs) >= 2
-    y_atom, o_atom = (prog.inputs[1].primary_atom if is_bin else x_atom), _out_atom(prog, x_atom)
+    x_atom = prog.inputs[0].primary_atom if prog.inputs else TensorAtom.BF16
+    is_bin = len(prog.inputs) >= 2 or op in ("relu_bwd", "sigmoid_bwd", "silu_bwd", "tanh_bwd", "softcap_bwd", "gelu_bwd")
+    y_atom, o_atom = (prog.inputs[1].primary_atom if len(prog.inputs) >= 2 else x_atom), _out_atom(prog, x_atom)
     args = [("buf_r", _atom_llvm_ty(x_atom)[1], "X")] + ([("buf_r", _atom_llvm_ty(y_atom)[1], "Y")] if is_bin else []) + [("buf_w", _atom_llvm_ty(o_atom)[1], "Z"), ("gid_u1", "", "gid")]
 
     em = _AirFuncEmitter(kernel_name)
