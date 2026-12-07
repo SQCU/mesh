@@ -775,6 +775,7 @@ def _emit_pub_tg_stage(bn_sh: int, bf_var: str, sm_base_ptr: str, *, strided_f32
 def _emit_vec_pub_flush_ir(
     BM: int, BN: int, N: int, max_wg: int, ext_m: Any, ext_n: Any, pred: bool, out_buf: str,
     *, sm_base_ptr: str, strided_f32: bool = False, pfx: str = "vp",
+    row_base: str = "%row0", col_base: str = "%col0",
 ) -> str:
     n_v4, bn_sh = (BM * BN) // 4, _log2_exact(BN)
     pguard = (
@@ -804,7 +805,7 @@ def _emit_vec_pub_flush_ir(
         f"  %{pfx}_dn = icmp ult i32 %{pfx}_vi, {n_v4}\n  br i1 %{pfx}_dn, label %{pfx}_body, label %{pfx}_done\n{pfx}_body:\n"
         f"  %{pfx}_e0 = shl nuw i32 %{pfx}_vi, 2\n  %{pfx}_lr = lshr i32 %{pfx}_e0, {bn_sh}\n  %{pfx}_lc = and i32 %{pfx}_e0, {BN - 1}\n"
         f"{pguard}{ld_ir}"
-        f"  %{pfx}_gr = add nuw i32 %row0, %{pfx}_lr\n  %{pfx}_gc = add nuw i32 %col0, %{pfx}_lc\n"
+        f"  %{pfx}_gr = add nuw i32 {row_base}, %{pfx}_lr\n  %{pfx}_gc = add nuw i32 {col_base}, %{pfx}_lc\n"
         f"  %{pfx}_gr64 = zext i32 %{pfx}_gr to i64\n  %{pfx}_gc64 = zext i32 %{pfx}_gc to i64\n"
         f"  %{pfx}_yrr = mul nuw i64 %{pfx}_gr64, {N}\n  %{pfx}_yidx = add nuw i64 %{pfx}_yrr, %{pfx}_gc64\n"
         f"  %{pfx}_yep = getelementptr inbounds bfloat, bfloat addrspace(1)* {out_buf}, i64 %{pfx}_yidx\n"
@@ -985,6 +986,12 @@ class AirModuleBuilder:
         ct_c = _CtCfg(BM, BN, _BK_FULL, dt_i8, dt_i8, dt_i32, ta=0, tb=1, rel=0, mode=0)
         sg_sh, bm_sh, bn_sh = _log2_exact(nsg), _log2_exact(BM), _log2_exact(BN)
         sm_sx, sm_sw, desc_g, sz_c = f"@{name}_sx", f"@{name}_sw", f"@{name}_desc", f"@{name}_szc"
+        lm, ln = n_sx, n_sw
+        vec_pub = pub_mode and (N_logical % 4) == 0 and (ln % 4) == 0 and (lm * ln * 2 + (n_sx + n_sw) * 4) <= 32768
+        sm_pub = f"@{name}_pub"
+        sm_pub_decl = f"{sm_pub} = internal addrspace(3) global [{lm * ln} x bfloat] undef, align 16\n" if vec_pub else ""
+        sm_pub_init = f"  %sm_pub_base = getelementptr inbounds [{lm * ln} x bfloat], [{lm * ln} x bfloat] addrspace(3)* {sm_pub}, i64 0, i64 0\n  %sm_pub_i32 = bitcast bfloat addrspace(3)* %sm_pub_base to i32 addrspace(3)*\n" if vec_pub else ""
+        ln_i32_sh = _log2_exact(ln // 2)
 
         def _scale_ld(n_sc: int, buf: str, sm: str, base: str, tag: str) -> str:
             ls: List[str] = []
@@ -1052,7 +1059,23 @@ class AirModuleBuilder:
                 + (f"  call void @air.store.system_coherent.volatile.i32.p1i32(i32 {pk}, i32 addrspace(1)* noundef align 4 %{tag}_p32) #9\n" if pub_mode else f"  store i32 {pk}, i32 addrspace(1)* %{tag}_p32, align 4\n")
             )
 
+        def _stage_i32(pk: str, lr_v: str, lc_v: str, tag: str) -> str:
+            return (
+                f"  %{tag}_sr = zext i32 {lr_v} to i64\n  %{tag}_sc = zext i32 {lc_v} to i64\n"
+                f"  %{tag}_sro = shl nuw i64 %{tag}_sr, {ln_i32_sh}\n  %{tag}_si = or i64 %{tag}_sro, %{tag}_sc\n"
+                f"  %{tag}_sp = getelementptr inbounds i32, i32 addrspace(3)* %sm_pub_i32, i64 %{tag}_si\n"
+                f"  store i32 {pk}, i32 addrspace(3)* %{tag}_sp, align 4\n"
+            )
+
         if not is_2x2:
+            out_store_1x2 = (
+                _stage_i32("%pk32", "%lr", "%lc", "y")
+                if vec_pub
+                else (
+                    f"  %gr = add nuw i32 %row0, %lr\n  %gc = add nuw i32 %lcol0, %lc2\n  %gr64 = zext i32 %gr to i64\n  %gc64 = zext i32 %gc to i64\n"
+                    f"  %y_rr = mul nuw i64 %gr64, {N_logical}\n  %y_idx = add nuw i64 %y_rr, %gc64\n  %y_ep = getelementptr inbounds bfloat, bfloat addrspace(1)* %Y, i64 %y_idx\n{_st32('%pk32', '%y_ep', 'y')}"
+                )
+            )
             epi_body = (
                 f"{ct_c.coord('%c_raw', '%i', '%coord_i8', dt_i32, '%nt')}\n  %lc = load i32, i32* %coord_0, align 4\n  %lr = load i32, i32* %coord_1, align 4\n{load_lanes}"
                 f"  %f0 = call fast float @air.convert.f.f32.s.i32(i32 %s0) #11\n  %f1 = call fast float @air.convert.f.f32.s.i32(i32 %s1) #11\n"
@@ -1063,11 +1086,20 @@ class AirModuleBuilder:
                 f"  %m0a = fmul fast float %f0, %sx\n  %v0 = fmul fast float %m0a, %sw0\n  %m1a = fmul fast float %f1, %sx\n  %v1 = fmul fast float %m1a, %sw1\n"
                 f"  %bf0 = fptrunc float %v0 to bfloat\n  %bf1 = fptrunc float %v1 to bfloat\n  %u0 = bitcast bfloat %bf0 to i16\n  %u1 = bitcast bfloat %bf1 to i16\n"
                 f"  %u0_32 = zext i16 %u0 to i32\n  %u1_32 = zext i16 %u1 to i32\n  %u1_hi = shl nuw i32 %u1_32, 16\n  %pk32 = or i32 %u0_32, %u1_hi\n"
-                f"  %gr = add nuw i32 %row0, %lr\n  %gc = add nuw i32 %lcol0, %lc2\n  %gr64 = zext i32 %gr to i64\n  %gc64 = zext i32 %gc to i64\n"
-                f"  %y_rr = mul nuw i64 %gr64, {N_logical}\n  %y_idx = add nuw i64 %y_rr, %gc64\n  %y_ep = getelementptr inbounds bfloat, bfloat addrspace(1)* %Y, i64 %y_idx\n{_st32('%pk32', '%y_ep', 'y')}"
+                f"{out_store_1x2}"
             )
             a_base_ir, a_scale_base = "", "%row0"
         else:
+            out_store_2x2 = (
+                f"  %lr2_p1 = or i32 %lr2, 1\n{_stage_i32('%pk0', '%lr2', '%lc', 'y0')}{_stage_i32('%pk1', '%lr2_p1', '%lc', 'y1')}"
+                if vec_pub
+                else (
+                    f"  %gr0 = add nuw i32 %lrow0, %lr2\n  %gc = add nuw i32 %lcol0, %lc2\n  %gr0_64 = zext i32 %gr0 to i64\n  %gc_64 = zext i32 %gc to i64\n"
+                    f"  %y0_rr = mul nuw i64 %gr0_64, {N_logical}\n  %y0_idx = add nuw i64 %y0_rr, %gc_64\n  %y1_idx = add nuw i64 %y0_idx, {N_logical}\n"
+                    f"  %y0_ep = getelementptr inbounds bfloat, bfloat addrspace(1)* %Y, i64 %y0_idx\n  %y1_ep = getelementptr inbounds bfloat, bfloat addrspace(1)* %Y, i64 %y1_idx\n"
+                    f"{_st32('%pk0', '%y0_ep', 'y0')}{_st32('%pk1', '%y1_ep', 'y1')}"
+                )
+            )
             epi_body = (
                 f"{ct_c.coord('%c_raw', '%i', '%coord_i8', dt_i32, '%nt')}\n  %lc = load i32, i32* %coord_0, align 4\n  %lr = load i32, i32* %coord_1, align 4\n{load_lanes}"
                 + "".join(f"  %f{t} = call fast float @air.convert.f.f32.s.i32(i32 %s{t}) #11\n" for t in lanes)
@@ -1083,24 +1115,22 @@ class AirModuleBuilder:
                 f"  %u00 = bitcast bfloat %bf00 to i16\n  %u01 = bitcast bfloat %bf01 to i16\n  %u10 = bitcast bfloat %bf10 to i16\n  %u11 = bitcast bfloat %bf11 to i16\n"
                 f"  %u00_32 = zext i16 %u00 to i32\n  %u01_32 = zext i16 %u01 to i32\n  %u01_hi = shl nuw i32 %u01_32, 16\n  %pk0 = or i32 %u00_32, %u01_hi\n"
                 f"  %u10_32 = zext i16 %u10 to i32\n  %u11_32 = zext i16 %u11 to i32\n  %u11_hi = shl nuw i32 %u11_32, 16\n  %pk1 = or i32 %u10_32, %u11_hi\n"
-                f"  %gr0 = add nuw i32 %lrow0, %lr2\n  %gc = add nuw i32 %lcol0, %lc2\n  %gr0_64 = zext i32 %gr0 to i64\n  %gc_64 = zext i32 %gc to i64\n"
-                f"  %y0_rr = mul nuw i64 %gr0_64, {N_logical}\n  %y0_idx = add nuw i64 %y0_rr, %gc_64\n  %y1_idx = add nuw i64 %y0_idx, {N_logical}\n"
-                f"  %y0_ep = getelementptr inbounds bfloat, bfloat addrspace(1)* %Y, i64 %y0_idx\n  %y1_ep = getelementptr inbounds bfloat, bfloat addrspace(1)* %Y, i64 %y1_idx\n"
-                f"{_st32('%pk0', '%y0_ep', 'y0')}{_st32('%pk1', '%y1_ep', 'y1')}"
+                f"{out_store_2x2}"
             )
             a_base_ir, a_scale_base = "  %lrow0 = shl i32 %row0, 1\n", "%lrow0"
 
         pub_sig = ", i64 addrspace(1)* noundef %pub_ring, i32 addrspace(1)* noundef %pub_done, i32 addrspace(1)* noundef readonly %pub_cfg" if pub_mode else ""
         sig = f'i8 addrspace(1)* nocapture noundef readonly "air-buffer-no-alias" %X, i8 addrspace(1)* nocapture noundef readonly "air-buffer-no-alias" %W_pk, float addrspace(1)* nocapture noundef readonly "air-buffer-no-alias" %SX, float addrspace(1)* nocapture noundef readonly "air-buffer-no-alias" %SW, bfloat addrspace(1)* nocapture noundef "air-buffer-no-alias" %Y{pub_sig}, i32 noundef %tid, <2 x i32> noundef %group'
         eff_sc = sync_contract if sync_contract is not None else getattr(plan, "sync_contract", None)
-        do_store = _emit_air_pub_epilogue_ir("%gx", pfx="mrpub", sync_contract=eff_sc) if pub_mode else ""
+        flush_ir = _emit_vec_pub_flush_ir(lm, ln, N_logical, n_thr, str(lm), str(ln), False, "%Y", sm_base_ptr="%sm_pub_base", pfx="mr_vp", row_base=a_scale_base, col_base="%lcol0") if vec_pub else ""
+        do_store = (flush_ir + _emit_air_pub_epilogue_ir("%gx", pfx="mrpub", sync_contract=eff_sc)) if pub_mode else ""
         epi_loop = ct_c.iter_loop("epi", epi_pred, "do_store", "%c_raw", "%num_el", "%nt", epi_body)
         ir = (
             f"\n{ct_c.desc_const(desc_g)}\n{sm_sx} = internal addrspace(3) global [{n_sx} x float] undef, align 4\n"
-            f"{sm_sw} = internal addrspace(3) global [{n_sw} x float] undef, align 4\n{ct_c.sz_fn(sz_c, sg_sh)}\n"
+            f"{sm_sw} = internal addrspace(3) global [{n_sw} x float] undef, align 4\n{sm_pub_decl}{ct_c.sz_fn(sz_c, sg_sh)}\n"
             f"define void @{name}({sig}) local_unnamed_addr #0 {{\nentry:\n  %coord = alloca [2 x i32], align 4\n{_emit_strided_allocas('A', 'B')}\n"
             f"  %desc = alloca {_DESC_TY}, align 4\n  %tsz = tail call i64 @mesh_tensor_size() #9\n  %tA_raw = alloca i8, i64 %tsz, align 8\n  %tB_raw = alloca i8, i64 %tsz, align 8\n"
-            f"  %csz = tail call i64 {sz_c}() #9\n  %c_raw = alloca i8, i64 %csz, align 4\n{acc_allocas}"
+            f"  %csz = tail call i64 {sz_c}() #9\n  %c_raw = alloca i8, i64 %csz, align 4\n{acc_allocas}{sm_pub_init}"
             f"  %gx = extractelement <2 x i32> %group, i64 0\n  %row0 = shl i32 %gx, {bm_sh}\n{a_base_ir}"
             f"  %gy = extractelement <2 x i32> %group, i64 1\n  %col0 = shl i32 %gy, {bn_sh}\n  %lcol0 = shl i32 %col0, 1\n"
             f"{_scale_ld(n_sx, '%SX', sm_sx, a_scale_base, 'sa')}{_scale_ld(n_sw, '%SW', sm_sw, '%lcol0', 'sb')}"
