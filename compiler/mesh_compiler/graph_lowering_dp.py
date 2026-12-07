@@ -987,12 +987,6 @@ def _build_tile_program_for_node(spec: _NodeSpec, in_state: EdgeReprState, out_s
 # 4. Node Cost Evaluator, DAG Extraction & Exact Frontier/Viterbi Seam DP
 # ---------------------------------------------------------------------------
 
-def _probe_live_mesh0_link_caps() -> tuple[float, float] | None:
-    from .bisim_rewrites import _probe_live_mesh0_fabric_stats
-    bw, lat, _ = _probe_live_mesh0_fabric_stats()
-    return (bw, lat) if (bw is not None and lat is not None) else None
-
-
 def _seam_convert_isa(node: NodeArch) -> LoweringISA:
     return LoweringISA.APPLE_AIR_SIMT if is_apple_gpu_node(node) else LoweringISA.SM120_SIMT_JIT
 
@@ -1043,7 +1037,7 @@ def _evaluate_node_choices(
     op_chain: tuple[tuple[str, str], ...] = (),
 ) -> list[tuple[OpNodeLoweringChoice, float]]:
     if spec.op_kind == "transfer":
-        caps = dma_caps or (DmaDriverCaps.from_transport_profile(transport_profile) if transport_profile is not None else DmaDriverCaps.from_live_mesh0())
+        caps = dma_caps or (DmaDriverCaps.from_transport_profile(transport_profile) if transport_profile is not None else getattr(fabric, "dma_caps", None) or DmaDriverCaps())
         if cluster is not None and cluster.world_size > 1: lbw, llat = max(0.1, float(cluster.topology.bottleneck_rate_gbs(cluster.node_ids))), max(float(cluster.subgroup_diameter_us(cluster.node_ids)), float(caps.hop_alpha_us))
         elif fabric is not None and getattr(fabric, "links", None):
             active = [lk for lk in fabric.links if not getattr(lk, "is_intra_node", False)] or list(fabric.links)
@@ -1053,8 +1047,8 @@ def _evaluate_node_choices(
         elif transport_profile is not None and float(transport_profile.rate_gbs) > 0.0: lbw, llat = max(0.1, float(transport_profile.rate_gbs)), max(float(transport_profile.eff_hop_alpha_us), float(caps.hop_alpha_us))
         elif link_bw_hint_gbs is not None and float(link_bw_hint_gbs) > 0.0: lbw, llat = max(0.1, float(link_bw_hint_gbs)), float(caps.hop_alpha_us)
         elif node.inter_die_links: lbw, llat = max(0.1, float(node.inter_die_bw_gbs)), max(float(lk.latency_us) for lk in node.inter_die_links)
-        elif (live := _probe_live_mesh0_link_caps()) is not None: lbw, llat = max(0.1, float(live[0])), max(float(live[1]), float(caps.hop_alpha_us))
-        else: lbw, llat = max(0.1, float(node.primary_die.host_dma_bw_gbs or 9.48)), float(caps.hop_alpha_us)
+        elif float(node.primary_die.host_dma_bw_gbs) > 0.0: lbw, llat = max(0.1, float(node.primary_die.host_dma_bw_gbs)), float(caps.hop_alpha_us)
+        else: raise ValueError(f"Transfer op {spec.node_id!r} requires explicit cluster/fabric/transport_profile/link_bw_hint_gbs or positive node host_dma_bw_gbs")
         ck, mk_str, max_wire_kl, raw_wc, raw_wce = _transfer_node_meta(spec)
         elem_b = 4 if in_state.is_f32 else 2
         _, _, pinned_wc = _resolve_wire_codec_pin(raw_wc, raw_wce, in_state, elem_b)
@@ -1267,20 +1261,15 @@ def solve_graph_lowering_plan(
     for e in edges: in_by_dst[e.dst_idx].append(e); out_by_src[e.src_idx].append(e)
     last_cons = {u: max((pos_topo[e.dst_idx] for e in out_by_src[u]), default=-1) for u in range(len(specs))}
     ec_g, ef_g, etp_g, elink = cluster or ir_graph.metadata.get("cluster_graph"), fabric or ir_graph.metadata.get("resolved_fabric"), transport_profile or ir_graph.metadata.get("transport_profile"), ir_graph.metadata.get("link_gbs")
-    edma = dma_caps or (DmaDriverCaps.from_transport_profile(etp_g) if etp_g is not None else getattr(ef_g, "dma_caps", None) or DmaDriverCaps.from_live_mesh0())
+    edma = dma_caps or (DmaDriverCaps.from_transport_profile(etp_g) if etp_g is not None else getattr(ef_g, "dma_caps", None))
     pcache: dict[tuple[Any, ...], tuple[TileMonoidProgram, ParetoTilePlan]] = {}
     node_opts: dict[int, list[tuple[OpNodeLoweringChoice, float]]] = {}
     def _downstream_chain(u_idx: int, max_hops: int = 4) -> tuple[tuple[str, str], ...]:
-        ch_list: list[tuple[str, str]] = []
-        cur_i = u_idx
+        ch_list: list[tuple[str, str]] = []; cur_i = u_idx
         for _ in range(max_hops):
-            outs_i = out_by_src.get(cur_i, ())
-            if len(outs_i) != 1: break
-            nxt = outs_i[0].dst_idx
-            nsp = specs[nxt]
-            mk_s = str(nsp.monoid_kind.value) if nsp.monoid_kind is not None else "c0_sum"
-            ch_list.append((nsp.op_kind, mk_s))
-            cur_i = nxt
+            if len(outs_i := out_by_src.get(cur_i, ())) != 1: break
+            nxt = outs_i[0].dst_idx; nsp = specs[nxt]
+            ch_list.append((nsp.op_kind, str(nsp.monoid_kind.value) if nsp.monoid_kind is not None else "c0_sum")); cur_i = nxt
         return tuple(ch_list)
     for u in topo:
         sp, nd, p_in, p_out = specs[u], ir_graph.nodes[u], None, None
@@ -1311,7 +1300,7 @@ def solve_graph_lowering_plan(
                 ext_out_map[i] = (_infer_external_value_state(ov), _value_elems(ov) or specs[i].out_elems)
     dp_state: dict[tuple[tuple[int, EdgeReprState, str], ...], tuple[float, float, dict[str, float], dict[int, tuple[float, float, int, int]]]] = {(): (0.0, 0.0, {}, {})}
     backptrs: list[dict[tuple[tuple[int, EdgeReprState, str], ...], tuple[tuple[tuple[int, EdgeReprState, str], ...], int]]] = []
-    max_row_strips = max(1, int(edma.max_row_strips))
+    max_row_strips = max(1, int((edma or DmaDriverCaps()).max_row_strips))
     dram_bw_dp = _eff_dram_bytes_per_us(node)
     for step, u in enumerate(topo):
         sp_u, inc, ein, eout = specs[u], in_by_dst[u], ext_in_map.get(u), ext_out_map.get(u)
@@ -1660,18 +1649,13 @@ def _solve_collective_plans_into_ledger(
     eff_caps: DmaDriverCaps | None = dma_caps or ledger.get("dma_caps", "graph")
     eff_fab: InterconnectFabric | None = fabric if isinstance(fabric, InterconnectFabric) else ledger.get("fabric_topology", "graph")
     eff_cl: ClusterGraph | None = cluster if cluster is not None else ledger.get("cluster_placement", "graph")
-    live_stat: Mapping[str, Any] | None = None
     if eff_fab is None and eff_cl is not None and eff_cl.topology.adj: eff_fab = _cluster_to_interconnect_fabric(eff_cl, eff_caps)
-    if eff_fab is None:
-        from .bridge import probe_live_mesh0_stat
-        live_stat = probe_live_mesh0_stat()
-        if isinstance(live_stat, Mapping) and live_stat.get("up"): eff_fab = InterconnectFabric.from_mesh_stat(live_stat, fallback_node_arch=node)
     if eff_fab is None: return ledger
-    if eff_caps is None: eff_caps = eff_fab.dma_caps or DmaDriverCaps.default_mesh0()
+    if eff_caps is None: eff_caps = eff_fab.dma_caps or DmaDriverCaps()
     if participants is not None: eff_parts = tuple(p if isinstance(p, Placement) else Placement(int(p), 0) for p in participants)
     elif eff_cl is not None and len(eff_cl.node_ids) >= eff_ws: eff_parts = tuple(Placement(int(n), 0) for n in eff_cl.node_ids[:eff_ws])
     else:
-        nids = list(dict.fromkeys([*([int(n) for n in ((live_stat.get("map") or {}).get("nodes") or ())] if isinstance(live_stat, Mapping) else []), *(ep for lk in eff_fab.links for ep in (int(lk.src_node), int(lk.dst_node)))]))
+        nids = list(dict.fromkeys(ep for lk in eff_fab.links for ep in (int(lk.src_node), int(lk.dst_node))))
         if len(nids) < eff_ws: return ledger
         eff_parts = tuple(Placement(n, 0) for n in nids[:eff_ws])
     for pk, pv in (("fabric_topology", eff_fab), ("dma_caps", eff_caps)):
@@ -1748,7 +1732,8 @@ def _solve_collective_plans_into_ledger(
         can_comp = elem_b == 2 and (not bool(st_in.is_quantized) or any_prod_fused_had) and shard_el >= 64 and (shard_el % 64) == 0 and ((ck in ("allreduce", "reducescatter") and mk_str == "c0_sum") or ck in ("broadcast", "p2p"))
         dp_wc = str(op_a.get("dp_wire_codec") or "").strip().lower()
         inter_lks = [lk for lk in eff_fab.links if not lk.is_intra_node] or list(eff_fab.links)
-        fab_bw = max(0.1, sum(float(lk.effective_bw_gbs()) for lk in inter_lks) / max(1, len(inter_lks))) if inter_lks else 9.48
+        if not inter_lks: raise ValueError(f"InterconnectFabric {eff_fab.name!r} has no links for collective op {op.op_id!r}")
+        fab_bw = max(0.1, sum(float(lk.effective_bw_gbs()) for lk in inter_lks) / len(inter_lks))
         fab_lat = max((float(lk.latency_us) for lk in inter_lks), default=float(eff_caps.hop_alpha_us))
         wc_cands = _wire_codec_candidates_for_link(
             lbw_gbs=fab_bw, llat_us=fab_lat, n_elems=shard_el, elem_b=elem_b,

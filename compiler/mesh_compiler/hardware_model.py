@@ -5,7 +5,7 @@ and closed-form roofline, tiling, and transport solvers.
 
 from __future__ import annotations
 
-import glob, hashlib, json, math, os, subprocess, sys, time
+import glob, hashlib, json, math, os, subprocess, sys
 from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, fields, replace
@@ -670,25 +670,7 @@ class DmaDriverCaps:
     @classmethod
     def from_transport_profile(cls, prof: TransportProfile) -> DmaDriverCaps: return cls.from_transport_profiles((prof,))
     @classmethod
-    def from_live_mesh0(cls, *, force_refresh: bool = False) -> DmaDriverCaps:
-        global _LIVE_DMA_CAPS_CACHE
-        now_t = time.monotonic()
-        if not force_refresh and _LIVE_DMA_CAPS_CACHE is not None and (now_t - _LIVE_DMA_CAPS_CACHE[0]) < 2.0: return _LIVE_DMA_CAPS_CACHE[1]
-        caps = cls()
-        try:
-            from .bridge import probe_live_mesh0_stat
-            data = probe_live_mesh0_stat()
-        except ImportError:
-            data = None
-        if isinstance(data, Mapping) and data.get("up"): caps = cls.from_mesh_stat(data)
-        _LIVE_DMA_CAPS_CACHE = (now_t, caps)
-        return caps
-    @classmethod
-    def default_mesh0(cls) -> DmaDriverCaps: return cls.from_live_mesh0()
-    @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> DmaDriverCaps: return _dc_from_dict(cls, data)
-
-_LIVE_DMA_CAPS_CACHE: tuple[float, DmaDriverCaps] | None = None
 
 @dataclass(frozen=True)
 class CrossingLinkSummary:
