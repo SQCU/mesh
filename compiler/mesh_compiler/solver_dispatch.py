@@ -242,7 +242,7 @@ def _emit_apple_air_nax_gemm(prog: TileMonoidProgram, plan: ParetoTilePlan, node
             M_exact=int(prog.m), pub_mode=pub_mode, epilogue_spec=ep_spec, plan=plan, sram_budget_bytes=sram_budget,
         )
     else:
-        bm, bn, nsg = _check_in(plan.bm, (16, 32, 64), "bm", isa), _check_in(plan.bn, (16, 32, 64), "bn", isa), _check_range(plan.num_subgroups, 1, 4, "num_subgroups", isa)
+        bm, bn, nsg = _check_in(plan.bm, (16, 32, 64, 128), "bm", isa), _check_in(plan.bn, (16, 32, 64, 128), "bn", isa), _check_range(plan.num_subgroups, 1, 4, "num_subgroups", isa)
         _check_in(plan.split_factor, (1,), "split_factor", isa)
         spec = mb.emit_nax_fullk_gemm(
             f"air_nax_fullk_{prog.name}_{bm}x{bn}_sg{nsg}{sfx}", K=int(prog.k), N=int(prog.n), BM=bm, BN=bn,
@@ -395,8 +395,8 @@ def _emit_apple_nax_codec(prog: TileMonoidProgram, plan: ParetoTilePlan, node: N
     isa = LoweringISA.APPLE_AIR_NAX_CODEC
     if prog.weight_codec is None:
         raise ValueError(f"{isa.value} requires weight_codec; refusing silent SIMT fallback")
-    bm = _check_in(plan.bm, (16, 32, 64), "bm", isa)
-    bn = _check_in(plan.bn, (16, 32, 64), "bn", isa)
+    bm = _check_in(plan.bm, (16, 32, 64, 128), "bm", isa)
+    bn = _check_in(plan.bn, (16, 32, 64, 128), "bn", isa)
     nsg = _check_range(plan.num_subgroups, 1, 4, "num_subgroups", isa)
     _check_in(plan.split_factor, (1,), "split_factor", isa)
     meta = dict(prog.metadata)

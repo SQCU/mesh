@@ -379,7 +379,14 @@ class GraphLoweringPlan:
 _AOT_PASSTHROUGH_OPS: frozenset[str] = frozenset()
 _LINEAR_C0_OPS = frozenset({"linear", "gemm", "wcodec_linear", "moe", "gate_up_act", "dual_contract_act", "linear_dx", "linear_dw"})
 _ATTN_OPS = frozenset({"attention", "streaming_softmax", "online_softmax", "draft_gather_gqa_fwd"})
-_EPILOGUE_CAPABLE_OPS = frozenset({"rms_norm", "welford", "layer_norm", "swiglu", "geglu", "gate_up_act", "dual_contract_act", "linear", "gemm", "wcodec_linear", "moe", "linear_dx", "linear_dw", "attention", "streaming_softmax", "draft_gather_gqa_fwd"})
+_EPILOGUE_CAPABLE_OPS = frozenset({
+    "rms_norm", "welford", "layer_norm", "swiglu", "geglu", "gate_up_act", "dual_contract_act",
+    "linear", "gemm", "wcodec_linear", "moe", "linear_dx", "linear_dw",
+    "attention", "streaming_softmax", "draft_gather_gqa_fwd",
+    "elementwise", "pointwise", "add", "c0_add", "residual_add", "bias_add", "sub", "mul",
+    "silu", "gelu", "relu", "scale", "add_scale", "res_scale", "tanh", "sigmoid", "softcap",
+    "copy", "cast", "neg",
+})
 _NONLINEAR_COORD_OPS = frozenset({"swiglu", "geglu", "silu", "gelu", "relu", "tanh", "sigmoid", "softcap", "mul", "elementwise_nonlin", "bias_add"})
 _C2_SCAN_OPS = frozenset({"c2_affine_scan", "affine_scan", "c2_diag", "c2_scalar"})
 _INDEX_MAP_OPS = frozenset({"embedding", "gather_rows", "transpose", "concat", "pack_domain", "lm_head_topk_ce_bwd", "opt_adamw", "opt_muon_ns"})
@@ -1164,9 +1171,11 @@ def _build_tile_program_for_node(spec: _NodeSpec, in_state: EdgeReprState, out_s
         return _apply_preserved_program_fields(bwd_prog, spec, in_state)
     if kind in _POINTWISE_LIFT_OPS:
         pw = "add" if kind in ("elementwise", "pointwise", "c0_add", "residual_add", "bias_add") else ("copy" if kind == "zero_f32" else kind)
+        ep_k, poa = _rms_epilogue_and_atom(out_state, epilogue_ops)
         r_pw, c_pw, fv = max(1, spec.batch * spec.m), max(1, spec.n), (spec.ir_node.f if spec.ir_node is not None else ())
         alpha = float(fv[0]) if len(fv) > 0 else float(ad.get("alpha", 1.0))
-        return _apply_preserved_program_fields(lift_pointwise_to_tile_ir(max(1, spec.out_elems or (r_pw * c_pw)), pw, rows=r_pw, cols=c_pw, in_atom=ia, out_atom=oa, alpha=1.0 if (alpha == 0.0 and pw not in ("scale", "add_scale", "res_scale")) else alpha, beta=float(fv[1]) if len(fv) > 1 else float(ad.get("beta", 0.0)), epilogue_ops=tuple(EpilogueNode(f"ep_{i}", ("Z",), ek) for i, ek in enumerate(epilogue_ops)), name=spec.node_id), spec, in_state)
+        p_extra: dict[str, Any] = {"scale_mode": "per_row"} if out_state.is_i8 else {}
+        return _apply_preserved_program_fields(lift_pointwise_to_tile_ir(max(1, spec.out_elems or (r_pw * c_pw)), pw, rows=r_pw, cols=c_pw, in_atom=ia, out_atom=poa, alpha=1.0 if (alpha == 0.0 and pw not in ("scale", "add_scale", "res_scale")) else alpha, beta=float(fv[1]) if len(fv) > 1 else float(ad.get("beta", 0.0)), epilogue_ops=tuple(EpilogueNode(f"ep_{i}", ("Z",), ek) for i, ek in enumerate(ep_k)), name=spec.node_id), spec, in_state, extra_meta=p_extra)
     if kind in _INDEX_MAP_OPS:
         return _apply_preserved_program_fields(_build_vector_tile_program(spec.node_id, spec.batch, spec.m, spec.n, ia, oa, expr_kind=kind, extra_meta=(("op_family", "c0_index_map"), ("index_map_kind", kind))), spec, in_state)
     raise ValueError(f"Unsupported op_kind {kind!r} for node {spec.node_id!r} (refusing silent vector identity fallback)")
@@ -1225,8 +1234,8 @@ def _evaluate_node_choice(
     out_bf16_us = (float(spec.out_elems) * 2.0) / bw
     delta_us = (float(spec.out_elems) * (out_state.bytes_per_elem - 2.0)) / bw if (spec.op_kind in _LINEAR_C0_OPS or spec.op_kind in _ATTN_OPS) else ((float(spec.out_elems) * (out_state.bytes_per_elem - in_state.bytes_per_elem)) / bw if spec.op_kind in ("welford", "layer_norm") else 0.0)
     fused_pack, ep_us = False, 0.0
-    if spec.op_kind in ("rms_norm", "welford", "layer_norm", "swiglu", "geglu", "gate_up_act", "dual_contract_act"):
-        nb = in_state.basis if (spec.op_kind in ("rms_norm", "welford", "layer_norm") and spec.scalar_norm_weight) else IDENTITY_BASIS_TYPE
+    if spec.op_kind in ("rms_norm", "welford", "layer_norm", "swiglu", "geglu", "gate_up_act", "dual_contract_act") or spec.op_kind in _POINTWISE_LIFT_OPS:
+        nb = in_state.basis if ((spec.op_kind in ("rms_norm", "welford", "layer_norm") and spec.scalar_norm_weight) or (spec.op_kind in _POINTWISE_LIFT_OPS and spec.op_kind not in _NONLINEAR_COORD_OPS)) else IDENTITY_BASIS_TYPE
         if out_state.basis != nb or out_state.bytes_per_elem < 2.0: fused_pack, ep_us = True, 0.08 * out_bf16_us
     elif spec.op_kind in ("linear", "gemm", "wcodec_linear", "moe", "linear_dx", "linear_dw") and (out_state.bytes_per_elem < 2.0 or out_state.is_fwht64):
         fused_pack, ep_us = True, (0.04 if out_state.bytes_per_elem < 2.0 else 0.0) * out_bf16_us
@@ -2395,7 +2404,7 @@ def compile_to_solved_tile_graph(
             eshape[onm], eelems[onm] = _infer_edge_shape_and_elems(onm, mg.values, sp)
             ov = mg.values.get(onm)
             estate[onm], eprod[onm], eprod_us[onm], eis_w[onm] = (_infer_external_value_state(ov) if (sp.op_kind in _INDEX_MAP_OPS and ov is not None) else eo), sp.node_id, est_idx[u], False
-            if eo.is_i8 and sp.op_kind == "rms_norm":
+            if eo.is_i8 and (sp.op_kind == "rms_norm" or sp.op_kind in _POINTWISE_LIFT_OPS):
                 se = f"{onm}__row_scale"
                 osh = eshape[onm]
                 s_rows = max(1, int(math.prod(osh[:-1]))) if len(osh) >= 2 else max(1, int(sp.batch * sp.m))

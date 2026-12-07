@@ -725,7 +725,7 @@ def _with_pub_ov(schema: Sequence[tuple[str, str, str]], op: SolvedTileOp, ctx: 
 
 def _build_nax_gemm(op: SolvedTileOp, art: LoweredDispatchArtifact, prog: TileMonoidProgram, pipes: dict[str, MetalPipeline], ctx: _DispatchContext) -> list[_MetalKernelDispatch]:
     bm, bn = (32, 32) if art.isa is LoweringISA.APPLE_AIR_NAX_KS4 else (int(art.plan.bm), int(art.plan.bn))
-    allowed = (16, 32, 64) if art.isa is LoweringISA.APPLE_AIR_NAX_FULLK else (32, 64)
+    allowed = (16, 32, 64, 128) if art.isa is LoweringISA.APPLE_AIR_NAX_FULLK else (32, 64)
     if bm not in allowed or bn not in allowed:
         raise ValueError(f"{art.isa.value} requires bm, bn in {allowed}, got ({bm}, {bn})")
     return [_MetalKernelDispatch(op.op_id, art.isa, pipes[art.kernel_names[0]], (ceil_div(int(prog.m), bm), ceil_div(int(prog.n), bn), max(1, int(prog.batch))), _contract_tg(art, 0), _flat_io_bindings(op, ctx))]
@@ -785,6 +785,8 @@ def _build_tile_air(op: SolvedTileOp, art: LoweredDispatchArtifact, prog: TileMo
         grid = (b * m, 1, 1) if str(dict(prog.metadata).get("scale_mode", "")).strip().lower() == "per_row" else (ceil_div(ceil_div(n, 64), 4) if is_v4 else ceil_div(n, 64), b * m, 1)
     elif prog.kind == "pointwise" and any(ak == "gid_u1" for ak, _, _ in rep.arg_schema):
         grid = (ceil_div(b * m * n, wg), 1, 1)
+    elif prog.kind == "pointwise" and any(ak == "group_u2" for ak, _, _ in rep.arg_schema):
+        grid = (b * m, 1, 1)
     elif prog.kind in ("pointwise", "vector", "recurrent_carry"):
         grid = (ceil_div(n, 64), b * m, 1)
     elif rep.indirect_mode == "grouped_moe":

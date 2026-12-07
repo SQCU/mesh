@@ -1085,6 +1085,25 @@ def _apple_i8_codec_geom(codec: Any, k_dim: int, *, skip_fwht: bool = False) -> 
     return (sk, 0) if (sk is not None and (int(k_dim) <= 0 or (int(k_dim) % 64) == 0)) else None
 
 
+_HW_I4_CAP_CACHE: dict[tuple[str, str, int], bool] = {}
+
+
+def _node_has_hw_i4_fullk(node: NodeArch) -> bool:
+    if not _is_apple_gpu_node(node):
+        return False
+    ck = (str(node.sku_id), str(node.backend), int(node.total_cus))
+    if (hit := _HW_I4_CAP_CACHE.get(ck)) is not None:
+        return hit
+    from .air_target import air_capability_for_node
+    try:
+        cap = air_capability_for_node(node)
+        ok = cap.abi_version >= 2 and bool(cap.features.get("nax_i8_i4_hw_fullk", False))
+    except ValueError:
+        ok = False
+    _HW_I4_CAP_CACHE[ck] = ok
+    return ok
+
+
 def _codec_physical_profile(codec: Any, node: NodeArch, *, skip_fwht: bool = False, act_atom: TensorAtom | None = None, k_dim: int = 0) -> tuple[float, int, float, str]:
     from .codec_micro_ir import CombineStrataOp, DequantAtomOp, DiagonalGaugeOp, LoadBitsOp, OrthoTransformOp, ScaleApplyOp, lower_codec_expr
 
@@ -1112,7 +1131,7 @@ def _codec_physical_profile(codec: Any, node: NodeArch, *, skip_fwht: bool = Fal
         cd = "fp8"
     elif deq_ops and (has_int_bulk or has_nvfp4) and i8_geom is not None and act_is_i8 and node.mma_tflops(HwOperand.I8) >= max(1e-9, bf16_tf):
         cd = "i8"
-        if i8_geom[0] == "int8" and i8_geom[1] == 0:
+        if i8_geom[0] == "int8" or (i8_geom[0] == "int4" and _node_has_hw_i4_fullk(node)):
             dec_ops = 0.0
     else:
         cd = "bf16" if (bf16_tf > 0.0 or node.mma_tflops(HwOperand.F16) > 0.0) else "f32"
@@ -1527,6 +1546,7 @@ def _evaluate_candidate_plan(
         sram_b, est_regs, swz_row = 0, 0, 64
     else:
         ab, bb = _domain_avg_bpe(prog.inputs[0].domain), (c_bpe if codec_profile else (_domain_avg_bpe(prog.inputs[1].domain) if len(prog.inputs) > 1 else _domain_avg_bpe(prog.inputs[0].domain)))
+        is_direct_i8_nax = False
         if is_apple:
             if lowering_isa is LoweringISA.APPLE_AIR_NAX_KS4:
                 sram_b = int(math.ceil(stages * bn * min(bk, 64) + bm * bn * 4 + (bm + bn) * 4)) + lut_b
@@ -1534,9 +1554,10 @@ def _evaluate_candidate_plan(
                 sram_b = int((bm + bn) * 4) + lut_b
             elif lowering_isa is LoweringISA.APPLE_AIR_NAX_CODEC and exec_cd == "i8":
                 i8_g = _apple_i8_codec_geom(prog.weight_codec, int(prog.k), skip_fwht=bool(dict(prog.metadata).get("skip_fwht", False))) if prog.weight_codec is not None else None
+                is_direct_i8_nax = i8_g is not None and (i8_g[0] == "int8" or (i8_g[0] == "int4" and _node_has_hw_i4_fullk(node)))
                 if i8_g is not None and i8_g[1] > 0:
                     sram_b = int((bm + bn) * 4 + bm * bn * 4) + (bn * 4 + 64 if i8_g[0] == "nvfp4" else lut_b)
-                elif i8_g is not None and i8_g[0] == "int8":
+                elif is_direct_i8_nax:
                     sram_b = int((bm + bn) * 4)
                 else:
                     sram_b = int((bm + bn) * 4 + 2 * bn * bk) + (bn * 4 + 64 if (i8_g is not None and i8_g[0] == "nvfp4") else lut_b)
@@ -1546,7 +1567,13 @@ def _evaluate_candidate_plan(
             sram_b = int(stages * (bm + bn) * (bk // 2 + bk // 16)) + stages * 8 + lut_b
         else:
             sram_b = int(math.ceil(stages * (bm * bk * ab + bn * bk * (min(2.0, max(0.5, bb)) if codec_profile else bb)))) + stages * 8 + lut_b
-        est_regs = min(cu.max_regs_per_thread + 64, math.ceil((bm * bn) / threads) + math.ceil(((bm + bn) * min(bk, 32) * max(ab, max(0.5, bb)) / 4.0) / threads) + 36)
+        if lowering_isa in (LoweringISA.APPLE_AIR_NAX_FULLK, LoweringISA.APPLE_AIR_NAX_KS4, LoweringISA.APPLE_AIR_NAX_MIXED_STRATUM, LoweringISA.APPLE_AIR_NAX_CODEC):
+            c_regs = math.ceil((bm * bn) / threads)
+            d_regs = math.ceil((bm * bn * 0.5) / threads)
+            k_ov = 36 if (lowering_isa is LoweringISA.APPLE_AIR_NAX_FULLK or is_direct_i8_nax) else 44
+            est_regs = min(cu.max_regs_per_thread + 64, max(c_regs + k_ov, c_regs + d_regs + 28))
+        else:
+            est_regs = min(cu.max_regs_per_thread + 64, math.ceil((bm * bn) / threads) + math.ceil(((bm + bn) * min(bk, 32) * max(ab, max(0.5, bb)) / 4.0) / threads) + 36)
         swz_row = max(32, int(math.ceil(bk * max(ab, max(0.5, bb)))))
 
     if sram_b > cu.usable_sram_bytes or est_regs > cu.max_regs_per_thread:
@@ -1557,7 +1584,10 @@ def _evaluate_candidate_plan(
     alu_tf, cap_tgs = max(0.1, node.alu_f32_tflops), max(1, node.total_cus * active_tgs)
     apple_nax = lowering_isa in (LoweringISA.APPLE_AIR_NAX_FULLK, LoweringISA.APPLE_AIR_NAX_KS4, LoweringISA.APPLE_AIR_NAX_ATTN, LoweringISA.APPLE_AIR_NAX_MIXED_STRATUM, LoweringISA.APPLE_AIR_NAX_CODEC)
     intra_ks4 = (lowering_isa is LoweringISA.APPLE_AIR_NAX_KS4) or (lowering_isa is LoweringISA.APPLE_AIR_NAX_MIXED_STRATUM and sp == 4 and bm == 32 and bn == 32 and num_subgroups == 4)
-    pipe_eff = 0.92 if apple_nax else (min(1.0, 0.72 + 0.08 * min(stages, 4)) if exec_mode == "mma" else 0.92)
+    nax_subtiles = float(bm * bn) / max(1.0, float(num_subgroups * 1024)) if apple_nax else 1.0
+    nax_ilp = min(2.0, max(1.0, nax_subtiles)) if apple_nax else 1.0
+    reg_press = 1.0 if (not apple_nax or est_regs <= 0.75 * cu.max_regs_per_thread) else max(0.55, 1.0 - 2.0 * (est_regs / float(cu.max_regs_per_thread) - 0.75))
+    pipe_eff = ((0.84 + 0.11 * min(1.0, max(0.0, nax_subtiles - 1.0))) * reg_press) if (apple_nax and not is_attn) else (0.92 if apple_nax else (min(1.0, 0.72 + 0.08 * min(stages, 4)) if exec_mode == "mma" else 0.92))
 
     if is_c2:
         total_tgs = prog.batch * math.ceil(max(1, prog.n) / threads) * sp
@@ -1577,7 +1607,7 @@ def _evaluate_candidate_plan(
     warp_load_bytes = float(cu.cacheline_bytes) * (2.0 if exec_mode != "gemv" else 1.0)
     mem_req_warps = (float(pdie.dram_bw_gbs) / max(1.0, float(pdie.cus_per_die))) * float(pdie.dram_latency_ns) / max(1.0, warp_load_bytes)
     comp_req_warps = max(float(cu.warp_schedulers), float(cu.mma_latency_cycles) / 2.0)
-    occ_eff = 1.0 if is_offload else min(1.0, actual_warps / max(1.0, comp_req_warps))
+    occ_eff = 1.0 if is_offload else min(1.0, (actual_warps * nax_ilp) / max(1.0, comp_req_warps))
     mem_occ_eff = 1.0 if is_offload else min(1.0, actual_warps / max(1.0, mem_req_warps))
 
     t_dep_us = 0.0
@@ -1682,10 +1712,11 @@ def _evaluate_candidate_plan(
     else:
         eff_bw, l_us = max(1.0, node.total_dram_bw_gbs * node.mem_bw_efficiency * wave_eff * mem_occ_eff), node.launch_alpha_us
     t_mem = (tot_b / (eff_bw * 1e9)) * 1e6
+    t_l2_ov = (0.15 * min(t_comp, t_dep_us)) if (apple_nax and has_c and not is_attn and not is_offload) else 0.0
     t_comb = ((float(total_tgs) * float(bm * bn * 4) * 4.0) / (alu_tf * 1e6) + 0.03 * max(t_comp, t_mem)) if intra_ks4 else ((node.launch_alpha_us if sp > 1 else 0.0) if is_c2 else ((node.launch_alpha_us + (prog.batch * prog.m * prog.n * 8.0 * sp) / (eff_bw * 1e9) * 1e6) if sp > 1 else 0.0))
     bits, base, shift, deg = solve_zero_conflict_swizzle(swz_row, cu.sram_banks, cu.sram_bank_width_bytes)
     tag = f"{lowering_isa.value}_{bm}x{bn}x{bk}_s{stages}_sg{num_subgroups}_sk{sp}{'_qreg' if q_in_regs else ''}"
-    return ParetoTilePlan(tag, bm, bn, bk, stages, num_subgroups, sp, q_in_regs, bits, base, shift, sram_b, est_regs, active_tgs, total_tgs, round(ai, 2), round(l_us + max(t_comp, t_mem, t_dep_us) + t_comb, 3), _cu_supports_hw_oob_zero(cu), deg, exec_mode, lowering_isa, exec_cd, lut_b, warp_grid, vector_lanes, use_vec_4sg)
+    return ParetoTilePlan(tag, bm, bn, bk, stages, num_subgroups, sp, q_in_regs, bits, base, shift, sram_b, est_regs, active_tgs, total_tgs, round(ai, 2), round(l_us + max(t_comp, t_mem, t_dep_us) + t_l2_ov + t_comb, 3), _cu_supports_hw_oob_zero(cu), deg, exec_mode, lowering_isa, exec_cd, lut_b, warp_grid, vector_lanes, use_vec_4sg)
 
 
 def pass_select_pareto_tile_plans(prog: TileMonoidProgram, node: NodeArch, *, max_frontier: int = 6, measure_fn: Callable[[ParetoTilePlan], float] | None = None, engine_id: str | None = None) -> TileMonoidProgram:
@@ -1744,7 +1775,13 @@ def pass_select_pareto_tile_plans(prog: TileMonoidProgram, node: NodeArch, *, ma
                 for bng in ((4, 8) if is_apple else (8,)):
                     add(mt, bng, min(prog.k, 128), 1, 4 if is_apple else 8, False, 1, "gemv", LoweringISA.APPLE_AIR_SIMT if is_apple else LoweringISA.SM120_SIMT_JIT)
         if is_apple:
-            nax_sh = ((32, 32, 64, 1), (32, 64, 64, 2), (64, 32, 64, 2), (64, 64, 64, 4))
+            mixed_sh = ((32, 32, 64, 1), (32, 64, 64, 2), (64, 32, 64, 2), (64, 64, 64, 4))
+            nax_sh = (
+                *mixed_sh,
+                *(( (128, 64, 64, 4), ) if prog.m >= 128 else ()),
+                *(( (64, 128, 64, 4), ) if prog.n >= 128 else ()),
+                *(( (128, 128, 64, 4), ) if prog.m >= 128 and prog.n >= 128 else ()),
+            )
             fullk_sh = (((16, 32, 64, 1), (16, 32, 64, 2), (16, 32, 64, 4), (16, 64, 64, 2), (16, 64, 64, 4)) + nax_sh) if prog.m <= 16 else nax_sh
             if _is_nax_contract_eligible(prog, node):
                 for bm, bn, bk, nsg in fullk_sh:
@@ -1753,7 +1790,7 @@ def pass_select_pareto_tile_plans(prog: TileMonoidProgram, node: NodeArch, *, ma
                     add(32, 32, 64, 2, 4, False, 4, "mma", LoweringISA.APPLE_AIR_NAX_KS4)
             if _is_apple_nax_mixed_stratum_eligible(prog, node):
                 msd = _extract_mixed_stratum_dims(prog)
-                for bm, bn, bk, nsg in nax_sh:
+                for bm, bn, bk, nsg in mixed_sh:
                     add(bm, bn, bk, 2, nsg, False, 1, "mma", LoweringISA.APPLE_AIR_NAX_MIXED_STRATUM)
                 if msd is not None and msd[1] >= 256 and (msd[1] % 64) == 0:
                     add(32, 32, 64, 2, 4, False, 4, "mma", LoweringISA.APPLE_AIR_NAX_MIXED_STRATUM)
@@ -1761,20 +1798,26 @@ def pass_select_pareto_tile_plans(prog: TileMonoidProgram, node: NodeArch, *, ma
                 i8_g = _apple_i8_codec_geom(prog.weight_codec, int(prog.k), skip_fwht=skip_fwht) if (cp is not None and cp[3] == "i8") else None
                 if i8_g is not None:
                     b_kind, k_hi_g = i8_g
+                    is_direct_i8 = (b_kind == "int8") or (b_kind == "int4" and _node_has_hw_i4_fullk(node))
                     raw_i8_sh = (
                         ((16, 32, 64, 1), (16, 32, 64, 2), (16, 32, 64, 4), (16, 64, 64, 2), (16, 64, 64, 4), (32, 32, 64, 2), (32, 32, 64, 4), (32, 64, 64, 2), (32, 64, 64, 4))
                         if prog.m <= 16
                         else (
                             (32, 32, 64, 2), (32, 32, 64, 4), (32, 64, 64, 2), (32, 64, 64, 4),
                             (64, 32, 64, 2), (64, 32, 64, 4), (64, 64, 64, 2), (64, 64, 64, 4),
-                            *(( (64, 64, 128, 4), (64, 32, 128, 4) ) if ((int(prog.k) - k_hi_g) % 128) == 0 and k_hi_g == 0 else ()),
+                            *(( (128, 64, 64, 4), ) if prog.m >= 128 else ()),
+                            *(( (64, 128, 64, 4), ) if prog.n >= 128 else ()),
+                            *(( (128, 128, 64, 4), ) if prog.m >= 128 and prog.n >= 128 else ()),
+                            *(( (64, 64, 128, 4), (64, 32, 128, 4), *(( (128, 64, 128, 4), ) if prog.m >= 128 else ()) ) if (not is_direct_i8) and ((int(prog.k) - k_hi_g) % 128) == 0 and k_hi_g == 0 else ()),
                         )
                     )
                     for bm, bn, bk, nsg in raw_i8_sh:
                         wg_sz = nsg * 32
-                        if k_hi_g > 0 and bm * bn * 4 < 2 * bn * bk:
+                        if bm > wg_sz or bn > wg_sz:
                             continue
-                        if b_kind != "int8" and (((bn * (bk // 16)) % wg_sz) != 0 or (wg_sz % bn) != 0):
+                        if k_hi_g > 0 and (not is_direct_i8) and bm * bn * 4 < 2 * bn * bk:
+                            continue
+                        if (not is_direct_i8) and (((bn * (bk // 16)) % wg_sz) != 0 or (wg_sz % bn) != 0):
                             continue
                         add(bm, bn, bk, 2, nsg, False, 1, "mma", LoweringISA.APPLE_AIR_NAX_CODEC)
                 else:
