@@ -3122,10 +3122,12 @@ class DistributedGemma4Megakernel:
             gen_slots=4, total_crossings=self.n_layers,
         )
         self.fabric, self.live_caps, self.rank_nodes = self.session.build_live_fabric(node_arch)
+        parts = tuple(Placement(node_id=int(nid), device_id=0) for nid in self.rank_nodes)
         avg_bpe = (8.0 * float(m["total_blob_bytes"])) / 1.13e9
         self.placement = solve_streaming_switch_placement(
-            self.fabric, self.rank_nodes, hidden_d=D, ff_total=12288,
-            batch_m=self.B, weight_bpe=avg_bpe, num_crossings=self.n_layers,
+            fabric=self.fabric, participants=parts, node_arches=self.fabric.node_arches,
+            batch_m=self.B, hidden_d=D, ff_total=12288,
+            weight_bpe=avg_bpe, num_crossings=self.n_layers, dma_caps=self.live_caps,
         )
         role_by_node = {int(r.node_id): r for r in self.placement.roles}
         my_role = role_by_node[int(self.rank_nodes[self.rank])]
@@ -3133,7 +3135,6 @@ class DistributedGemma4Megakernel:
         self.is_switch = self.role == "stream_reduce_switch"
 
         # Solve AOT /mesh0 AllReduce plan for [B, D] BF16 (1 page for B=1, 3 pages for B=4!)
-        parts = tuple(Placement(node_id=int(nid), device_id=0) for nid in self.rank_nodes)
         self.ar_plan = solve_collective_execution_plan(
             rows=self.B, cols=D, elem_bytes=2, wire_ratio=1.0, is_packed_wire=False,
             grid_row=1, producer_compute_us=50.0, fabric=self.fabric, participants=parts,
