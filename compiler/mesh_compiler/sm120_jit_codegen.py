@@ -195,7 +195,7 @@ class Sm120JitKernelSource:
         if self.launch_contract is None:
             object.__setattr__(
                 self, "launch_contract",
-                KernelLaunchContract(self.kernel_name, self.default_block, max(0, int(self.smem_bytes)), 16),
+                KernelLaunchContract(kernel_name=self.kernel_name, required_block_dim=self.default_block, min_smem_bytes=max(0, int(self.smem_bytes)), min_ptr_align_bytes=16),
             )
 
 
