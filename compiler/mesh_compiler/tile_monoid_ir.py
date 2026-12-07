@@ -1358,11 +1358,12 @@ def pass_select_pareto_tile_plans(prog: TileMonoidProgram, node: NodeArch, *, ma
             mr_p_sm = cp.mixed_radix_spec if cp is not None else None
             sm120_sh = (*(((128, 128, 128, 3, 8), (128, 128, 128, 2, 8), (128, 64, 128, 2, 4), (64, 128, 128, 2, 4), (64, 64, 128, 2, 4)) if is_nvfp4_any else ()), (64, 64, 32, 2, 4), (64, 64, 64, 2, 4), (64, 64, 64, 3, 4), (64, 128, 64, 2, 4), (64, 128, 64, 3, 4), (128, 64, 64, 3, 4), (128, 128, 64, 2, 8), (128, 128, 64, 3, 8))
             for bm, bn, bk, st, nsg in sm120_sh:
-                if mr_p_sm is not None and (prog.n % (max(1, int(mr_p_sm.col_pack)) * bn)) != 0:
+                if mr_p_sm is not None and (prog.n % max(1, int(mr_p_sm.col_pack))) != 0:
                     continue
                 if (prog.weight_codec is None and not is_fp8 and not is_nvfp4_any) or bk == 64 or (is_nvfp4_any and bk == 128):
+                    min_sk_k = max(bk, int(mr_p_sm.k_window)) if mr_p_sm is not None else bk
                     for sp in (1, 2, 4, 8):
-                        if sp == 1 or (prog.k >= sp * bk and (prog.k % (sp * bk)) == 0): add(bm, bn, bk, st, nsg, False, sp, "mma", LoweringISA.SM120_TC_JIT_SPLITK if sp > 1 else LoweringISA.SM120_TC_JIT_UNSPLIT)
+                        if sp == 1 or (prog.k >= sp * min_sk_k and (prog.k % (sp * bk)) == 0): add(bm, bn, bk, st, nsg, False, sp, "mma", LoweringISA.SM120_TC_JIT_SPLITK if sp > 1 else LoweringISA.SM120_TC_JIT_UNSPLIT)
     if not cands: raise ValueError(f"No feasible ParetoTilePlan for {prog.name!r} ({prog.kind}, {prog.m}x{prog.n}x{prog.k}, engine={req_eng!r}) on {node.sku_id!r}")
     cands.sort(key=lambda c: (c.est_us, -c.active_tgs_per_cu, -c.arithmetic_intensity))
     frontier: list[ParetoTilePlan] = []

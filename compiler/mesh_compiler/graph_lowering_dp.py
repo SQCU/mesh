@@ -726,7 +726,7 @@ def _infer_node_spec(idx: int, ir_node: IRNode, values: Mapping[str, IRValue], *
         w_rp = (2, 8)
     else:
         w_rp = (1, 1)
-    w_qa = max(1, min(127, int(mr_wc.q_a_max))) if (mr_wc is not None and w_rp == (1, 1)) else 127
+    w_qa = max(1, min(127, int(mr_wc.q_a_max))) if mr_wc is not None else 127
     raw_sg = ad.get("egraph_shared_gauge_group")
     w_sg = tuple(str(x) for x in raw_sg if str(x)) if isinstance(raw_sg, (tuple, list)) else ()
     return _NodeSpec(idx, nid, op_kind, batch, m_dim, n_dim, k_dim, out_elems, sup_ep, _infer_scan_gain_mode(ir_node, op_kind), mk, bool(ad.get("scalar_norm_weight", False)), causal, d_k, d_v, kv_len, tp, ec, sc, w_had, w_fp8, w_i8, w_fp4, w_i4, w_wc, w_f32, w_zero, wc, w_bdom, kvc, in_f32, out_f32, wire_had, lidx, w_osplit, w_rp, w_qa, w_sg, ir_node)
@@ -1143,7 +1143,11 @@ def _node_legal_input_states(spec: _NodeSpec, cand_tuple: tuple[EdgeReprState, .
         if spec.w_is_had:
             if not filt: raise BasisGaugeTypeError(f"{spec.node_id} ({kind}) Hadamard weight requires FWHT64 input", op=kind, expected="(FWHT64, Unit)", actual=", ".join(s.pretty() for s in legal))
             return filt
-        if spec.w_radix_pack != (1, 1) or spec.w_q_a_max < 127 or spec.w_is_fp8 or spec.w_is_i8 or spec.w_is_fp4 or spec.w_is_i4 or spec.w_is_wcodec:
+        if spec.w_radix_pack != (1, 1) or spec.w_q_a_max < 127:
+            if not filt:
+                raise BasisGaugeTypeError(f"{spec.node_id} ({kind}) mixed-radix/quant weight requires matching radix_pack={spec.w_radix_pack}, q_a_max={spec.w_q_a_max} input", op=kind, expected=f"(i8, radix_pack={spec.w_radix_pack}, q_a_max={spec.w_q_a_max})", actual=", ".join(s.pretty() for s in legal))
+            return filt
+        if spec.w_is_fp8 or spec.w_is_i8 or spec.w_is_fp4 or spec.w_is_i4 or spec.w_is_wcodec:
             return filt or basis_pool or legal
         if filt: return filt
         raise BasisGaugeTypeError(f"{spec.node_id} ({kind}) BF16 weight requires Identity BF16 input", op=kind, expected="(Identity, Unit, bf16)", actual=", ".join(s.pretty() for s in legal))
@@ -1236,9 +1240,10 @@ def solve_graph_lowering_plan(
     for sp in specs:
         if sp.w_outlier_split_k > 0 and (os_st := EdgeReprState.from_codec(OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT8), outlier_split_k=sp.w_outlier_split_k)) not in cands:
             cands.append(os_st)
-        if sp.w_radix_pack != (1, 1) and (rp_st := EdgeReprState.from_codec(ATOM_INT8, radix_pack=sp.w_radix_pack)) not in cands:
+        qa_sb = (f"qa{sp.w_q_a_max}",) if sp.w_q_a_max < 127 else ()
+        if sp.w_radix_pack != (1, 1) and (rp_st := EdgeReprState.from_codec(ATOM_INT8, radix_pack=sp.w_radix_pack, sideband=qa_sb)) not in cands:
             cands.append(rp_st)
-        if sp.w_radix_pack == (1, 1) and sp.w_q_a_max < 127 and (qa_st := EdgeReprState.from_codec(ATOM_INT8, sideband=(f"qa{sp.w_q_a_max}",))) not in cands:
+        if sp.w_radix_pack == (1, 1) and sp.w_q_a_max < 127 and (qa_st := EdgeReprState.from_codec(ATOM_INT8, sideband=qa_sb)) not in cands:
             cands.append(qa_st)
     if pinned_edge_states: cands.extend(s for s in pinned_edge_states.values() if s != STD_ZERO_STATE and s not in cands)
     cand_tuple = tuple(cands) or (STD_BF16_STATE,)

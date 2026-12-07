@@ -189,6 +189,8 @@ def _req_tile(val: int, label: str, kname: Any) -> int:
 
 def _infer_grid_for_kernel(src: Any, sop: Any, solved: Any, *, launch_contract: Any = None) -> tuple[int, int, int]:
     if (ind := extract_indirect_grid_spec(getattr(sop, "attrs", None), getattr(sop, "tile_program", None))) is not None: return ind.max_grid
+    if (lg := getattr(src, "launch_grid", None)) is not None:
+        return (max(1, int(lg[0])), max(1, int(lg[1])), max(1, int(lg[2])))
     tp, plan, tcfg = getattr(sop, "tile_program", None), getattr(sop, "plan", None), dict(getattr(src, "tile_config", ()) or ())
     role = _normalize_kernel_role(str(getattr(src, "stage_role", "") or "").strip().lower(), str(getattr(src, "kernel_kind", getattr(src, "program_kind", ""))).lower(), str(getattr(src, "monoid_kind", "")).lower())
     bx, by, _ = _resolve_block_dim(src, launch_contract)
@@ -210,7 +212,8 @@ def _infer_grid_for_kernel(src: Any, sop: Any, solved: Any, *, launch_contract: 
     if role == "tc_fa":
         bq = _req_tile(int(tcfg.get("bq", tcfg.get("bm", getattr(plan, "bm", 0)))), "TC FA", kname); return ((m + bq - 1) // bq, b, 1)
     nw = max(1, int(tcfg.get("num_warps", max(1, bx // 32))))
-    return {
+    grid_tbl = {
+        "pointwise": ((nel + bx - 1) // bx, 1, 1),
         "tc_splitk_s2": ((b * m * n + bx - 1) // bx, 1, 1),
         "repr_convert": (b * m, max(1, ((n + 63) // 64 + nw - 1) // nw), 1), "recurrent_carry": ((n + 63) // 64, b * m, 1),
         **dict.fromkeys(("tc_splitkv_fa_s2", "simt_softmax", "simt_paged_softmax", "rms_norm", "rope", "welford", "online_lse", "row_reduce"), (m, b, 1)),
@@ -219,7 +222,10 @@ def _infer_grid_for_kernel(src: Any, sop: Any, solved: Any, *, launch_contract: 
         "c2_affine_scan": ((n + bx - 1) // bx, b, 1), "c2_matrix_scan": (b, 1, 1),
         "grouped_moe": (n, max(1, (m + by - 1) // by), max(1, int(getattr(getattr(tp, "indirect_domain", None), "group_count", 1)))),
         "ragged_ep": ((n + bx - 1) // bx, m, 1),
-    }.get(role, ((nel + bx - 1) // bx, 1, 1))
+    }
+    if role not in grid_tbl:
+        raise UnsupportedMeshIROpError(f"Unrecognized SM120 kernel stage_role={role!r} for {kname!r}; emitter must specify explicit launch_grid")
+    return grid_tbl[role]
 
 def _infer_kernel_args(src: Any, sop: Any, solved: Any) -> list[Any]:
     pnames, pctypes = tuple(getattr(src, "param_names", ()) or ()), tuple(getattr(src, "param_ctypes", ()) or ())
@@ -240,7 +246,7 @@ def _infer_kernel_args(src: Any, sop: Any, solved: Any) -> list[Any]:
     in0_s, in1_s = (getattr(in_l[0], "scale", None) if len(in_l) >= 1 else None), (getattr(in_l[1], "scale", None) if len(in_l) >= 2 else None)
     scalars: dict[str, Any] = {
         "b": b, "batch": b, "bh": b, "m": (b * m) if kind == "recurrent_carry" else m,
-        "rows": (b * m) if kind in ("repr_convert", "rms_norm", "rope") else m, "q_len": m, "sq": m, "kv_len": k, "skv": k, "l": k,
+        "rows": (b * m) if kind in ("repr_convert", "rms_norm", "rope", "pointwise") else m, "q_len": m, "sq": m, "kv_len": k, "skv": k, "l": k,
         "n": nel if ("m" not in pn_low and "rows" not in pn_low) else n, "n_out": n, "v": n, "cols": n, "dim": n, "h": n,
         "d": k if ("v" in pn_low and "d" in pn_low) else n, "head_dim": n, "dk": int(meta.get("D_k", n)), "dv": int(meta.get("D_v", n)),
         "k": k, "in_dim": k, "out_dim": n, "split_k": sk, "split_kv": int(tcfg.get("split_kv", sk)), "splits": sk, "numel": nel, "total": nel,
@@ -314,6 +320,12 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
         self.user_ph_names: list[str] = []; self.out_names: list[str] = []; self._io_param_slots: list[tuple[int, str]] = []; self._io_output_specs: list[tuple[int, str, tuple[int, ...], torch.dtype]] = []
         self.num_io = self.num_slots = self.num_ops = self.fused_ops = self.arena_bytes = self.scratch_bytes = 0
         solved = self._resolve_to_solved_tile_graph(graph_or_program, sample_inputs=sample_inputs, input_names=input_names, output_names=output_names)
+        if self.packed_weights is None and param_tensors:
+            from .codec_algebra import CodecExpr
+            from .codec_optimizer import pack_weights_for_solved_graph
+            if any(isinstance(getattr(op.tile_program, "weight_codec", None), CodecExpr) or isinstance(dict(getattr(op, "attrs", ()) or ()).get("weight_codec"), CodecExpr) for op in solved.ops):
+                self.packed_weights = pack_weights_for_solved_graph(solved, param_tensors)
+                self.param_tensors = merge_param_tensors(param_tensors, self.packed_weights, packed_overrides_param=True)
         validate_error_certificate(solved, self.min_snr_db)
         self._compile_solved_tile_graph(solved, page_table_plan=page_table_plan)
         if sample_inputs is not None: validate_sample_inputs(sample_inputs, self.user_ph_names, getattr(solved, "edges", None) or {})
@@ -364,7 +376,43 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
 
     def _bind_stage_ptr_slots(self, k_src: Any, sop: Any, s_in: list[int], s_out: list[int], s_ep_in: list[int], ensure_slot: Callable[..., int], slot_bytes: list[int]) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
         pnames = tuple(getattr(k_src, "param_names", ()) or ())
-        ptr_idx = [i for i, ct in enumerate(getattr(k_src, "param_ctypes", ())) if ct == "ptr"] or list(range(len(s_in) + len(s_out) + len(s_ep_in)))
+        pctypes = tuple(getattr(k_src, "param_ctypes", ()) or ())
+        if pbinds := tuple(getattr(k_src, "ptr_bindings", ()) or ()):
+            in_sp_b, out_sp_b = list[tuple[int, int]](), list[tuple[int, int]]()
+            op_attrs = dict(getattr(sop, "attrs", ()) or ())
+            w_edge, smap = resolve_weight_stream_map(sop, self.packed_weights)
+            pidx_of = {nm: i for i, nm in enumerate(pnames)}
+            for pnm, role, key in pbinds:
+                if pnm not in pidx_of or (pidx_of[pnm] < len(pctypes) and pctypes[pidx_of[pnm]] != "ptr"):
+                    raise UnsupportedMeshIROpError(f"Op {getattr(sop, 'op_id', '?')!r} explicit ptr_binding ({pnm!r}, {role!r}, {key!r}) not a ptr param in {pnames!r}")
+                pi = pidx_of[pnm]
+                if role == "in_edge":
+                    idx = int(key)
+                    if idx >= len(s_in): raise UnsupportedMeshIROpError(f"Op {sop.op_id!r} ptr_binding {pnm!r} needs in_edge[{idx}], only {len(s_in)} present")
+                    in_sp_b.append((s_in[idx], pi))
+                elif role == "out_edge":
+                    idx = int(key)
+                    if idx >= len(s_out): raise UnsupportedMeshIROpError(f"Op {sop.op_id!r} ptr_binding {pnm!r} needs out_edge[{idx}], only {len(s_out)} present")
+                    out_sp_b.append((s_out[idx], pi))
+                elif role == "act_scale":
+                    if not isinstance(sa_e := op_attrs.get(key), str) or not sa_e:
+                        raise UnsupportedMeshIROpError(f"Op {sop.op_id!r} ptr_binding {pnm!r} missing required attr {key!r}")
+                    in_sp_b.append((ensure_slot(sa_e), pi))
+                elif role == "weight_stream":
+                    if w_edge is None or key not in smap:
+                        raise UnsupportedMeshIROpError(f"Op {sop.op_id!r} ptr_binding {pnm!r} missing packed weight stream {key!r} (available={sorted(smap)})")
+                    soff, slen = smap[key]
+                    st_slot = ensure_slot(f"{w_edge}__stream__{key}", alias_base=s_in[1], alias_off=soff)
+                    slot_bytes[st_slot] = max(4, slen)
+                    in_sp_b.append((st_slot, pi))
+                elif role == "ep_in":
+                    idx = int(key)
+                    if idx >= len(s_ep_in): raise UnsupportedMeshIROpError(f"Op {sop.op_id!r} ptr_binding {pnm!r} needs ep_in[{idx}], only {len(s_ep_in)} present")
+                    in_sp_b.append((s_ep_in[idx], pi))
+                else:
+                    raise UnsupportedMeshIROpError(f"Op {sop.op_id!r} unsupported ptr_binding role={role!r}")
+            return in_sp_b[:8], out_sp_b[:4]
+        ptr_idx = [i for i, ct in enumerate(pctypes) if ct == "ptr"] or list(range(len(s_in) + len(s_out) + len(s_ep_in)))
         out_p, weight_p = frozenset(getattr(k_src, "output_param_names", ()) or ()), frozenset(getattr(k_src, "weight_param_names", ()) or ())
         w_cands = {pnames[pi] for pi in ptr_idx if pi < len(pnames) and pnames[pi].startswith("w_") and (not weight_p or pnames[pi] in weight_p)}
         w_edge, smap = resolve_weight_stream_map(sop, self.packed_weights)

@@ -119,6 +119,7 @@ def _emit_tc_kernel(
     program_kind: str, monoid_kind: str, tile_config: tuple[tuple[str, Any], ...], epilogue_ops: tuple[EpilogueOp, ...],
     threads: int, smem_bytes: int, features: Sequence[str], stage_role: str, output_param_names: tuple[str, ...],
     weight_param_names: tuple[str, ...] = (), launch_bounds: int | None = None,
+    launch_grid: tuple[int, int, int] | None = None, ptr_bindings: tuple[tuple[str, str, str], ...] = (),
 ) -> Sm120JitKernelSource:
     lb = f"__launch_bounds__({launch_bounds}) " if launch_bounds is not None else ""
     sig = ",\n    ".join(p[0] for p in params)
@@ -128,6 +129,7 @@ def _emit_tc_kernel(
         program_kind=program_kind, monoid_kind=monoid_kind, tile_config=tile_config, epilogue_ops=epilogue_ops,
         params=params, default_block=(threads, 1, 1), smem_bytes=smem_bytes, features=features,
         stage_role=stage_role, output_param_names=output_param_names, weight_param_names=weight_param_names,
+        launch_grid=launch_grid, ptr_bindings=ptr_bindings,
     )
 
 
@@ -629,6 +631,8 @@ def _emit_k_axis_block_split_tc_gemm(
     }
 
     for si, (k0, kl, sc) in enumerate(k_strata):
+        if isinstance(_unwrap_for_fast_mma(sc, skip_fwht=skip_fwht).unwrap_transforms().core, MixedRadixPack):
+            raise ValueError(f"SM120 K-axis BlockSplitSum stratum {si} uses MixedRadixPack ({sc.label()}); refusing silent BF16 MMA downgrade")
         pfx = stratum_prefixes[si] if (stratum_prefixes is not None and si < len(stratum_prefixes)) else f"w_s{si}_"
         s_micro = lower_codec_expr(sc, direction="decode", skip_fwht=skip_fwht)
         if block_scale_ptx and _is_pure_nvfp4_micro(s_micro) and (kl % 64) == 0:
@@ -766,7 +770,7 @@ def _emit_parametric_tc_gemm(
     if weight_codec is not None:
         _wc_core = (weight_codec.payload if isinstance(weight_codec, WireCodecExpr) else weight_codec).unwrap_transforms().core
         if isinstance(_wc_core, MixedRadixPack):
-            return lower_tc_mixed_radix_gemm_to_sm120_cuda(prog, _wc_core, bm=bm, bn=bn, bk=max(64, bk), stages=stages, plan=eff_plan, out_bf16=out_bf16, epilogue_ops=epilogue_ops, kernel_name=kernel_name)
+            return lower_tc_mixed_radix_gemm_to_sm120_cuda(prog, _wc_core, bm=bm, bn=bn, bk=max(64, bk), stages=stages, split_k=split_k, plan=eff_plan, out_bf16=out_bf16, epilogue_ops=epilogue_ops, kernel_name=kernel_name)
     sp_nvfp4 = _resolve_nvfp4_sparse_outlier(weight_codec, skip_fwht=eff_skip_fwht) if (weight_codec is not None and block_scale_ptx) else None
     if weight_micro is not None and bk != 64 and not ((_is_pure_nvfp4_micro(weight_micro) or sp_nvfp4 is not None) and bk == 128):
         raise ValueError(f"Codec-staged TC GEMM requires bk=64 (or bk=128 for pure/sparse NVFP4), got {bk}")
@@ -1003,28 +1007,45 @@ def lower_tc_splitk_gemm_to_sm120_cuda(prog: TileMonoidProgram | None = None, *,
 
 def lower_tc_mixed_radix_gemm_to_sm120_cuda(
     prog: TileMonoidProgram | None, mr_expr: Any, *, bm: int | None = None, bn: int | None = None, bk: int | None = None,
-    stages: int | None = None, plan: ParetoTilePlan | None = None, out_bf16: bool | None = None,
+    stages: int | None = None, split_k: int = 1, plan: ParetoTilePlan | None = None, out_bf16: bool | None = None,
     epilogue_ops: Sequence[Any] = (), kernel_name: str | None = None,
 ) -> Sm120JitKernelSource:
-    """Native SM120 ``mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32`` mixed-radix / Ozaki TC GEMM."""
+    """Native SM120 ``mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32`` mixed-radix TC GEMM (unsplit & split-K)."""
     eff_plan = _resolve_plan(prog, plan)
     eff_bm, eff_bn, eff_bk, eff_stages = _resolve_gemm_tile(eff_plan, bm, bn, bk, stages)
-    eff_out_bf16, eff_eps = _resolve_out_bf16(prog, out_bf16), _collect_epilogues(prog, epilogue_ops)
+    eff_sk = max(1, int(split_k))
+    eff_out_bf16 = False if eff_sk > 1 else _resolve_out_bf16(prog, out_bf16)
+    eff_eps = () if eff_sk > 1 else _collect_epilogues(prog, epilogue_ops)
     ep_fn, ep_params, ep_feats, ep_call = _emit_epilogue_fn(eff_eps, res_is_bf16=eff_out_bf16)
     ra, rw, ba, bw = max(1, int(mr_expr.row_pack)), max(1, int(mr_expr.col_pack)), max(1, int(mr_expr.base_a)), max(2, int(mr_expr.base_w))
-    kw = max(32, int(mr_expr.k_window) if int(mr_expr.k_window) > 0 else 64)
-    kname = sanitize_ident(kernel_name or f"sm120_tc_mr{ra}x{rw}_ba{ba}_bw{bw}_{eff_bm}x{eff_bn}x{eff_bk}")
+    raw_kw = int(mr_expr.k_window) if int(mr_expr.k_window) > 0 else 64
+    kw = max(32, ((raw_kw + 31) // 32) * 32)
+    kname = sanitize_ident(kernel_name or f"sm120_tc_mr{ra}x{rw}_ba{ba}_bw{bw}_{eff_bm}x{eff_bn}x{eff_bk}{'_sk' + str(eff_sk) if eff_sk > 1 else ''}")
     o_ty = "uint16_t" if eff_out_bf16 else "float"
-    params = [("const int8_t* __restrict__ A", "A", "ptr"), ("const float* __restrict__ SA", "SA", "ptr"), ("const int8_t* __restrict__ W", "W", "ptr"), ("const float* __restrict__ SW", "SW", "ptr"), (f"{o_ty}* __restrict__ O", "O", "ptr"), ("int32_t M", "M", "i32"), ("int32_t N", "N", "i32"), ("int32_t K", "K", "i32"), *ep_params]
+    params = [
+        ("const int8_t* __restrict__ A", "A", "ptr"), ("const float* __restrict__ SA", "SA", "ptr"),
+        ("const int8_t* __restrict__ W", "W", "ptr"), ("const float* __restrict__ SW", "SW", "ptr"),
+        (f"{o_ty}* __restrict__ O", "O", "ptr"), ("int32_t M", "M", "i32"), ("int32_t N", "N", "i32"), ("int32_t K", "K", "i32"),
+        *([("int32_t split_k", "split_k", "i32")] if eff_sk > 1 else []), *ep_params,
+    ]
+    sk_hdr = (
+        ["    const int32_t sk_idx = static_cast<int32_t>(blockIdx.z), n_kw = (K + KW - 1) / KW, kw_per_sp = (n_kw + split_k - 1) / split_k;",
+         "    const int32_t kw_begin = min(K, sk_idx * kw_per_sp * KW), kw_limit = min(K, (sk_idx + 1) * kw_per_sp * KW);",
+         "    const int64_t o_base = static_cast<int64_t>(sk_idx) * static_cast<int64_t>(M) * static_cast<int64_t>(N);"]
+        if eff_sk > 1 else ["    const int32_t kw_begin = 0, kw_limit = K; const int64_t o_base = 0LL;"]
+    )
     body = [
         f"    constexpr int RA = {ra}, RW = {rw}, BA = {ba}, BW = {bw}, KW = {kw};",
-        f"    const int32_t tid = static_cast<int32_t>(threadIdx.x), warp = tid >> 5, lane = tid & 31, m_tile = static_cast<int32_t>(blockIdx.y) * {eff_bm}, n_tile = static_cast<int32_t>(blockIdx.x) * {eff_bn};",
+        f"    const int32_t tid = static_cast<int32_t>(threadIdx.x), warp = tid >> 5, lane = tid & 31, m_pk_tile = static_cast<int32_t>(blockIdx.y) * {eff_bm}, n_pk_tile = static_cast<int32_t>(blockIdx.x) * {eff_bn};",
         "    const int32_t n_pk_tot = N / RW, m_pk_tot = (M + RA - 1) / RA, g_r = lane >> 2, g_c = (lane & 3) * 2;",
+        *sk_hdr,
         f"    for (int32_t wm_off = warp * 16; wm_off < {eff_bm}; wm_off += 64) for (int32_t wn_off = 0; wn_off < {eff_bn}; wn_off += 8) {{",
-        "        const int32_t m_pk_base = (m_tile + wm_off) / RA, n_pk_base = (n_tile + wn_off) / RW; float f_acc[4][RA][RW];",
+        "        const int32_t m_pk_base = m_pk_tile + wm_off, n_pk_base = n_pk_tile + wn_off;",
+        "        if (m_pk_base >= m_pk_tot || n_pk_base >= n_pk_tot) continue;",
+        "        float f_acc[4][RA][RW];",
         "        #pragma unroll\n        for (int e = 0; e < 4; ++e) for (int u = 0; u < RA; ++u) for (int v = 0; v < RW; ++v) f_acc[e][u][v] = 0.0f;",
-        "        for (int32_t kw0 = 0; kw0 < K; kw0 += KW) {",
-        "          int32_t d0 = 0, d1 = 0, d2 = 0, d3 = 0; const int32_t kw_end = (kw0 + KW < K) ? (kw0 + KW) : K;",
+        "        for (int32_t kw0 = kw_begin; kw0 < kw_limit; kw0 += KW) {",
+        "          int32_t d0 = 0, d1 = 0, d2 = 0, d3 = 0; const int32_t kw_end = (kw0 + KW < kw_limit) ? (kw0 + KW) : kw_limit;",
         "          for (int32_t k0 = kw0; k0 < kw_end; k0 += 32) {",
         "            const int32_t k_g = k0 + (lane & 3) * 4;",
         "            auto ld4 = [&](const int8_t* base, int32_t row, int32_t lim_r, int32_t k_off) -> uint32_t { return (row >= lim_r || k_off + 3 >= K) ? 0u : *reinterpret_cast<const uint32_t*>(base + static_cast<int64_t>(row) * K + k_off); };",
@@ -1036,16 +1057,23 @@ def lower_tc_mixed_radix_gemm_to_sm120_cuda(
         "        }",
         "        const int32_t mr_e[4] = { m_pk_base + g_r, m_pk_base + g_r, m_pk_base + g_r + 8, m_pk_base + g_r + 8 }, nc_e[4] = { n_pk_base + g_c, n_pk_base + g_c + 1, n_pk_base + g_c, n_pk_base + g_c + 1 };",
         "        #pragma unroll\n        for (int e = 0; e < 4; ++e) for (int u = 0; u < RA; ++u) { int32_t rm = mr_e[e] * RA + u; if (rm >= M) continue; float sa_v = SA[rm];",
-        f"          for (int v = 0; v < RW; ++v) {{ int32_t cn = nc_e[e] * RW + v; if (cn >= N) continue; float val = f_acc[e][u][v] * sa_v * SW[cn]; {'val = tc_apply_ep(val, cn, static_cast<int64_t>(rm) * N + cn' + ep_call + ');' if ep_fn else ''} O[static_cast<int64_t>(rm) * N + cn] = {'f32_to_bf16_rn(val)' if eff_out_bf16 else 'val'}; }} }}",
+        f"          for (int v = 0; v < RW; ++v) {{ int32_t cn = nc_e[e] * RW + v; if (cn >= N) continue; const int64_t o_idx = static_cast<int64_t>(rm) * N + cn; float val = f_acc[e][u][v] * sa_v * SW[cn]; {'val = tc_apply_ep(val, cn, o_idx' + ep_call + ');' if ep_fn else ''} O[o_base + o_idx] = {'f32_to_bf16_rn(val)' if eff_out_bf16 else 'val'}; }} }}",
         "    }",
     ]
+    lgrid = (
+        (((int(prog.n) // rw) + eff_bn - 1) // eff_bn, (((int(prog.m) + ra - 1) // ra) + eff_bm - 1) // eff_bm, eff_sk)
+        if prog is not None else None
+    )
+    ep_ptr_binds = tuple((pn, "in_edge", str(2 + i)) for i, (_, pn, ct) in enumerate(ep_params) if ct == "ptr")
+    pbinds = (("A", "in_edge", "0"), ("SA", "act_scale", "act_scale_edge"), ("W", "weight_stream", "data"), ("SW", "weight_stream", "rscale"), ("O", "out_edge", "0"), *ep_ptr_binds)
     return _emit_tc_kernel(
         kname=kname, helpers=[TC_NVRTC_PRELUDE, _S8_MMA_HELPER, *ep_fn], params=params, body_stmts=body,
-        program_kind="tc_mixed_radix_s8_gemm", monoid_kind="sum",
-        tile_config=(("bm", eff_bm), ("bn", eff_bn), ("bk", eff_bk), ("stages", eff_stages), ("row_pack", ra), ("col_pack", rw), ("base_a", ba), ("base_w", bw), ("k_window", kw)),
+        program_kind="tc_gemm_splitk_s1" if eff_sk > 1 else "tc_mixed_radix_s8_gemm", monoid_kind="sum",
+        tile_config=(("bm", eff_bm), ("bn", eff_bn), ("bk", eff_bk), ("stages", eff_stages), ("split_k", eff_sk), ("row_pack", ra), ("col_pack", rw), ("base_a", ba), ("base_w", bw), ("k_window", kw)),
         epilogue_ops=eff_eps, threads=128, smem_bytes=0,
         features=["mma.sync.m16n8k32.s8", f"mixed_radix_{ra}x{rw}", f"base_a={ba}", f"base_w={bw}", f"k_window={kw}", *ep_feats],
-        stage_role="tc_mixed_radix_s8_gemm", output_param_names=("O",), weight_param_names=("W", "SW"), launch_bounds=128,
+        stage_role="tc_splitk_s1" if eff_sk > 1 else "tc_mixed_radix_s8_gemm", output_param_names=("O",), weight_param_names=("W", "SW"),
+        launch_bounds=128, launch_grid=lgrid, ptr_bindings=pbinds,
     )
 
 
