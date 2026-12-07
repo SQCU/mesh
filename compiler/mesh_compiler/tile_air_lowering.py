@@ -26,6 +26,7 @@ from .air_emitter import (
     _emit_rad_sign_hoist,
     _emit_scalar_epilogue_f32,
     _f32_llvm_hex,
+    _format_air_sig,
     compile_air_metallib,
 )
 from .hardware_model import AirCapability, air_capability_for_node
@@ -446,24 +447,8 @@ class _AirFuncEmitter:
         self.emit(f"  tail call void @air.simdgroup_matrix_8x8_store.v64bf16.p1bf16(<64 x bfloat> {mat_bf}, bfloat addrspace(1)* nocapture writeonly {ptr_bf_p1}, <2 x i64> <i64 {ld}, i64 8>, <2 x i64> <i64 1, i64 {ld}>, <2 x i64> zeroinitializer) #18")
 
     def finalize_function(self, dyn_args: Sequence[tuple[str, str, str]], *, fn_attr: str = "#0") -> str:
-        params: list[str] = []
-        for ak, aty, anm in dyn_args:
-            if ak in ("buf_r", "buf_w", "buf_rw"):
-                ir_ty = "i8" if aty == "u8" else aty
-                qual = "readonly " if ak == "buf_r" else ("writeonly " if ak == "buf_w" else "")
-                params.append(f'{ir_ty} addrspace(1)* nocapture noundef {qual}"air-buffer-no-alias" %{anm}')
-            elif ak == "const_f32":
-                params.append(f'float addrspace(2)* nocapture noundef readonly align 4 dereferenceable(4) "air-buffer-no-alias" %{anm}')
-            elif ak in ("lane", "sg", "tid", "group_u1", "gid_u1"):
-                params.append(f"i32 noundef %{anm}")
-            elif ak in ("group_u2", "gid_u2"):
-                params.append(f"<2 x i32> noundef %{anm}")
-            elif ak == "group_u3":
-                params.append(f"<3 x i32> noundef %{anm}")
-            else:
-                raise ValueError(f"Unsupported AIR dyn arg kind: {ak!r}")
         g_hdr = ("\n".join(self.globals) + "\n") if self.globals else ""
-        return f"\n{g_hdr}define void @{self.kernel_name}({', '.join(params)}) local_unnamed_addr {fn_attr} {{\nentry:\n" + "\n".join(self.lines) + "\n}\n"
+        return f"\n{g_hdr}define void @{self.kernel_name}({_format_air_sig(dyn_args)}) local_unnamed_addr {fn_attr} {{\nentry:\n" + "\n".join(self.lines) + "\n}\n"
 
     def finish_kernel(self, dyn_args: tuple[tuple[str, str, str], ...], ret_blk: str, *, max_wg: int = 32, fn_attr: str = "#0") -> tuple[AirKernelSpec, str]:
         self.label(ret_blk); self.emit("  ret void")
@@ -1015,108 +1000,24 @@ def _lower_c0_contract_codec_kernel(
     return em.finish_kernel(dyn_args, ret_blk)
 
 
-def _lower_c0_multi_stratum_contract_kernel(prog: TileMonoidProgram, kernel_name: str, plan: CanonicalEpiloguePlan) -> tuple[AirKernelSpec, str]:
-    contracts, maps = _find_nodes(prog.fold)
-    if not contracts:
-        raise ValueError(f"C0 program {prog.name!r} has no ContractNode in fold.body")
-    cn = contracts[0]
+def _emit_c0_row_col_kernel(
+    prog: TileMonoidProgram, kernel_name: str, plan: CanonicalEpiloguePlan, cn: ContractNode, maps: Sequence[MapCoordNode],
+    rhs_args: Sequence[tuple[str, str, str]], dot_col_fn: Callable[[_AirFuncEmitter, str, str, str, int, TensorAtom, str], str],
+) -> tuple[AirKernelSpec, str]:
     B, M, N, K = int(prog.batch), int(cn.m), int(cn.n), int(cn.k)
-    strata = cn.rhs.domain.strata
-    if not strata:
-        raise ValueError(f"Multi-stratum ContractNode {cn.name!r} has empty rhs strata")
-
     a_atom, o_atom = cn.lhs.primary_atom, _out_atom(prog)
-    _, a_dty, _ = _atom_llvm_ty(a_atom)
-    _, o_dty, _ = _atom_llvm_ty(o_atom)
     (sa_b, sa_m, sa_k), _ = _resolve_ab_strides(prog, cn, M, N, K)
     o_st = _unpack_3d_strides(prog.epilogue.out_type.layout if prog.epilogue.out_type else None, M * N, N, 1)
     a_off, o_off = _layout_offset_elems(cn.lhs.layout), _layout_offset_elems(prog.epilogue.out_type.layout if prog.epilogue.out_type else None)
-
-    base_args: list[tuple[str, str, str]] = [("buf_r", a_dty, "A")]
-    stratum_bufs: list[dict[str, Any]] = []
-    for si, st in enumerate(strata):
-        col_ext, atom, sg = int(st.col_extent), st.atom, int(st.scale_group)
-        info: dict[str, Any] = {"idx": si, "col_start": int(st.col_start), "col_ext": col_ext, "atom": atom, "data_arg": "", "scale_arg": None, "n_groups": 0, "eff_sg": 0}
-        if atom in (TensorAtom.BF16, TensorAtom.FP32):
-            info["data_arg"] = f"B_S{si}"
-            base_args.append(("buf_r", _atom_llvm_ty(atom)[1], info["data_arg"]))
-        elif atom in (TensorAtom.NVFP4_E2M1, TensorAtom.INT4_SYM, TensorAtom.INT8_SYM, TensorAtom.FP8_E4M3):
-            if atom in (TensorAtom.NVFP4_E2M1, TensorAtom.INT4_SYM) and (col_ext % 2) != 0:
-                raise ValueError(f"Packed 4-bit stratum {si} requires even col_extent, got {col_ext}")
-            info["data_arg"] = f"B_S{si}_DATA"
-            base_args.append(("buf_r", "u8", info["data_arg"]))
-            if sg != 0:
-                eff_sg = col_ext if sg < 0 else sg
-                info.update({"eff_sg": eff_sg, "n_groups": 1 if sg < 0 else (col_ext + eff_sg - 1) // eff_sg, "scale_arg": f"B_S{si}_SCALE"})
-                base_args.append(("buf_r", "float", info["scale_arg"]))
-        else:
-            raise ValueError(f"Unsupported multi-stratum atom: {atom!r}")
-        stratum_bufs.append(info)
-
-    base_args.append(("buf_w", o_dty, "O"))
-    dyn_args = _c0_epilogue_dyn_args(base_args, plan, o_dty, [("lane", "", "lane"), ("group_u3", "", "group")])
+    o_dty = _atom_llvm_ty(o_atom)[1]
+    dyn_args = _c0_epilogue_dyn_args([("buf_r", _atom_llvm_ty(a_atom)[1], "A"), *rhs_args, ("buf_w", o_dty, "O")], plan, o_dty, [("lane", "", "lane"), ("group_u3", "", "group")])
     em = _AirFuncEmitter(kernel_name)
     ret_blk = em.extract_group_and_guard(3, (("m_idx", M), ("n_blk", None), ("b_idx", B)), do_pfx="do_row")
     a_base = em.i64_add_const(em.linear_offset_i64([("%b_idx", sa_b), ("%m_idx", sa_m)], "ab"), a_off, "ab_off")
 
-    def _ld_a(k_i32: str, pfx: str) -> str:
-        return em.load_elem_f32("%A", em.i64_offset(a_base, k_i32, sa_k, f"{pfx}_a"), a_atom, f"{pfx}_al")
-
-    def _ld_sc(scale_arg: str, s_base: str, n_groups: int, eff_sg: int, col_i32: str, pfx: str) -> str:
-        if n_groups == 1:
-            sc_idx = s_base
-        else:
-            g_i32 = em.i32_lshr(col_i32, eff_sg.bit_length() - 1, f"{pfx}_g") if (eff_sg & (eff_sg - 1)) == 0 else em.op(f"{pfx}_g", f"udiv i32 {col_i32}, {eff_sg}")
-            sc_idx = em.i64_offset(s_base, g_i32, 1, f"{pfx}_si")
-        return em.load_elem_f32(f"%{scale_arg}", sc_idx, TensorAtom.FP32, f"{pfx}_sc")
-
     def _compute_one_col(n_var: str, pfx: str) -> tuple[str, str]:
         n_ok = em.i32_cmp("ult", n_var, N, f"{pfx}_nok")
-        def _body() -> str:
-            acc_cur = _F32_ZERO
-            for info in stratum_bufs:
-                col_start, col_ext, atom = info["col_start"], info["col_ext"], info["atom"]
-                if col_ext <= 0:
-                    continue
-                data_buf, scale_arg, n_groups, eff_sg, spfx = f"%{info['data_arg']}", info["scale_arg"], info["n_groups"], info["eff_sg"], f"{pfx}_s{info['idx']}"
-                s_base = em.linear_offset_i64([("%b_idx", N * n_groups), (n_var, n_groups)], f"{spfx}_sb") if scale_arg is not None else None
-                if atom in (TensorAtom.BF16, TensorAtom.FP32):
-                    b_base = em.linear_offset_i64([("%b_idx", N * col_ext), (n_var, col_ext)], f"{spfx}_bb")
-                    def _step_fp(j: str, c: tuple[str, ...]) -> tuple[str]:
-                        kv = j if col_start == 0 else em.i32_add(j, col_start, f"{spfx}_kg")
-                        return (em.f32_fma(c[0], _ld_a(kv, f"{spfx}_al"), em.load_elem_f32(data_buf, em.i64_offset(b_base, j, 1, f"{spfx}_b"), atom, f"{spfx}_bl"), f"{spfx}_f"),)
-                    (acc_cur,) = em.emit_for_loop(0, col_ext, 1, _step_fp, carried=(("acc", "float", acc_cur),), pfx=spfx)
-                elif atom in (TensorAtom.NVFP4_E2M1, TensorAtom.INT4_SYM):
-                    n_bytes = col_ext // 2
-                    d_base = em.linear_offset_i64([("%b_idx", N * n_bytes), (n_var, n_bytes)], f"{spfx}_db")
-                    def _step_4b(bi: str, c: tuple[str, ...]) -> tuple[str]:
-                        u32 = em.op(f"{spfx}_u32", f"zext i8 {em.load_g_u8(data_buf, em.i64_offset(d_base, bi, 1, f'{spfx}_d'), f'{spfx}_rb')} to i32")
-                        lo, hi = em.i32_and(u32, 15, f"{spfx}_lo"), em.i32_lshr(u32, 4, f"{spfx}_hi")
-                        if atom == TensorAtom.NVFP4_E2M1:
-                            w0, w1 = _emit_e2m1_decode_f32(em, lo, f"{spfx}_w0"), _emit_e2m1_decode_f32(em, hi, f"{spfx}_w1")
-                        else:
-                            sh0 = em.i32_shl(lo, 28, f"{spfx}_sh0", flags="")
-                            sh1 = em.i32_shl(hi, 28, f"{spfx}_sh1", flags="")
-                            w0 = em.op(f"{spfx}_w0", f"sitofp i32 {em.op(f'{spfx}_sx0', f'ashr i32 {sh0}, 28')} to float")
-                            w1 = em.op(f"{spfx}_w1", f"sitofp i32 {em.op(f'{spfx}_sx1', f'ashr i32 {sh1}, 28')} to float")
-                        kl0 = em.i32_shl(bi, 1, f"{spfx}_kl0")
-                        if scale_arg is not None and s_base is not None:
-                            sc_v = _ld_sc(scale_arg, s_base, n_groups, eff_sg, kl0, spfx)
-                            w0, w1 = em.f32_mul(w0, sc_v, f"{spfx}_w0s"), em.f32_mul(w1, sc_v, f"{spfx}_w1s")
-                        kg0 = kl0 if col_start == 0 else em.i32_add(kl0, col_start, f"{spfx}_kg0")
-                        return (em.f32_fma(em.f32_fma(c[0], _ld_a(kg0, f"{spfx}_a0"), w0, f"{spfx}_f0"), _ld_a(em.i32_add(kg0, 1, f"{spfx}_kg1"), f"{spfx}_a1"), w1, f"{spfx}_f1"),)
-                    (acc_cur,) = em.emit_for_loop(0, n_bytes, 1, _step_4b, carried=(("acc", "float", acc_cur),), pfx=spfx)
-                else:
-                    d_base = em.linear_offset_i64([("%b_idx", N * col_ext), (n_var, col_ext)], f"{spfx}_db")
-                    def _step_8b(j: str, c: tuple[str, ...]) -> tuple[str]:
-                        raw = em.load_g_u8(data_buf, em.i64_offset(d_base, j, 1, f"{spfx}_d"), f"{spfx}_rb")
-                        wv = em.op(f"{spfx}_wv", f"sitofp i8 {raw} to float") if atom == TensorAtom.INT8_SYM else _emit_e4m3_decode_f32(em, em.op(f"{spfx}_u32", f"zext i8 {raw} to i32"), f"{spfx}_fp8")
-                        if scale_arg is not None and s_base is not None:
-                            wv = em.f32_mul(wv, _ld_sc(scale_arg, s_base, n_groups, eff_sg, j, spfx), f"{spfx}_wvs")
-                        return (em.f32_fma(c[0], _ld_a(j if col_start == 0 else em.i32_add(j, col_start, f"{spfx}_kg"), f"{spfx}_al"), wv, f"{spfx}_f"),)
-                    (acc_cur,) = em.emit_for_loop(0, col_ext, 1, _step_8b, carried=(("acc", "float", acc_cur),), pfx=spfx)
-            return _emit_c0_epilogue_for_col(em, acc_cur, maps, plan, n_var, o_st, o_atom, f"{pfx}_ep")
-        return em.emit_if_val(n_ok, _body, _F32_ZERO, pfx=pfx), n_ok
+        return em.emit_if_val(n_ok, lambda: _emit_c0_epilogue_for_col(em, dot_col_fn(em, n_var, pfx, a_base, sa_k, a_atom, "%A"), maps, plan, n_var, o_st, o_atom, f"{pfx}_ep"), _F32_ZERO, pfx=pfx), n_ok
 
     so_b, so_m, so_n = o_st
     _emit_c0_col_dispatch_and_store(
@@ -1125,6 +1026,86 @@ def _lower_c0_multi_stratum_contract_kernel(prog: TileMonoidProgram, kernel_name
         ret_blk,
     )
     return em.finish_kernel(dyn_args, ret_blk)
+
+
+def _lower_c0_multi_stratum_contract_kernel(prog: TileMonoidProgram, kernel_name: str, plan: CanonicalEpiloguePlan, cn: ContractNode, maps: Sequence[MapCoordNode]) -> tuple[AirKernelSpec, str]:
+    N, strata = int(cn.n), cn.rhs.domain.strata
+    if not strata:
+        raise ValueError(f"Multi-stratum ContractNode {cn.name!r} has empty rhs strata")
+    rhs_args: list[tuple[str, str, str]] = []
+    stratum_bufs: list[dict[str, Any]] = []
+    for si, st in enumerate(strata):
+        col_ext, atom, sg = int(st.col_extent), st.atom, int(st.scale_group)
+        info: dict[str, Any] = {"idx": si, "col_start": int(st.col_start), "col_ext": col_ext, "atom": atom, "data_arg": "", "scale_arg": None, "n_groups": 0, "eff_sg": 0}
+        if atom in (TensorAtom.BF16, TensorAtom.FP32):
+            info["data_arg"] = f"B_S{si}"
+            rhs_args.append(("buf_r", _atom_llvm_ty(atom)[1], info["data_arg"]))
+        elif atom in (TensorAtom.NVFP4_E2M1, TensorAtom.INT4_SYM, TensorAtom.INT8_SYM, TensorAtom.FP8_E4M3):
+            if atom in (TensorAtom.NVFP4_E2M1, TensorAtom.INT4_SYM) and (col_ext % 2) != 0:
+                raise ValueError(f"Packed 4-bit stratum {si} requires even col_extent, got {col_ext}")
+            info["data_arg"] = f"B_S{si}_DATA"
+            rhs_args.append(("buf_r", "u8", info["data_arg"]))
+            if sg != 0:
+                eff_sg = col_ext if sg < 0 else sg
+                info.update({"eff_sg": eff_sg, "n_groups": 1 if sg < 0 else (col_ext + eff_sg - 1) // eff_sg, "scale_arg": f"B_S{si}_SCALE"})
+                rhs_args.append(("buf_r", "float", info["scale_arg"]))
+        else:
+            raise ValueError(f"Unsupported multi-stratum atom: {atom!r}")
+        stratum_bufs.append(info)
+
+    def _dot_col(em: _AirFuncEmitter, n_var: str, pfx: str, a_base: str, sa_k: int, a_atom: TensorAtom, a_buf: str) -> str:
+        def _ld_a(k_i32: str, lpfx: str) -> str:
+            return em.load_elem_f32(a_buf, em.i64_offset(a_base, k_i32, sa_k, f"{lpfx}_a"), a_atom, f"{lpfx}_al")
+
+        def _ld_sc(scale_arg: str, s_base: str, n_groups: int, eff_sg: int, col_i32: str, lpfx: str) -> str:
+            if n_groups == 1:
+                sc_idx = s_base
+            else:
+                g_i32 = em.i32_lshr(col_i32, eff_sg.bit_length() - 1, f"{lpfx}_g") if (eff_sg & (eff_sg - 1)) == 0 else em.op(f"{lpfx}_g", f"udiv i32 {col_i32}, {eff_sg}")
+                sc_idx = em.i64_offset(s_base, g_i32, 1, f"{lpfx}_si")
+            return em.load_elem_f32(f"%{scale_arg}", sc_idx, TensorAtom.FP32, f"{lpfx}_sc")
+
+        acc_cur = _F32_ZERO
+        for info in stratum_bufs:
+            col_start, col_ext, atom = info["col_start"], info["col_ext"], info["atom"]
+            if col_ext <= 0:
+                continue
+            data_buf, scale_arg, n_groups, eff_sg, spfx = f"%{info['data_arg']}", info["scale_arg"], info["n_groups"], info["eff_sg"], f"{pfx}_s{info['idx']}"
+            s_base = em.linear_offset_i64([("%b_idx", N * n_groups), (n_var, n_groups)], f"{spfx}_sb") if scale_arg is not None else None
+            if atom in (TensorAtom.BF16, TensorAtom.FP32):
+                b_base = em.linear_offset_i64([("%b_idx", N * col_ext), (n_var, col_ext)], f"{spfx}_bb")
+                (acc_cur,) = em.emit_for_loop(0, col_ext, 1, lambda j, c: (em.f32_fma(c[0], _ld_a(j if col_start == 0 else em.i32_add(j, col_start, f"{spfx}_kg"), f"{spfx}_al"), em.load_elem_f32(data_buf, em.i64_offset(b_base, j, 1, f"{spfx}_b"), atom, f"{spfx}_bl"), f"{spfx}_f"),), carried=(("acc", "float", acc_cur),), pfx=spfx)
+            elif atom in (TensorAtom.NVFP4_E2M1, TensorAtom.INT4_SYM):
+                n_bytes = col_ext // 2
+                d_base = em.linear_offset_i64([("%b_idx", N * n_bytes), (n_var, n_bytes)], f"{spfx}_db")
+                def _step_4b(bi: str, c: tuple[str, ...]) -> tuple[str]:
+                    u32 = em.op(f"{spfx}_u32", f"zext i8 {em.load_g_u8(data_buf, em.i64_offset(d_base, bi, 1, f'{spfx}_d'), f'{spfx}_rb')} to i32")
+                    lo, hi = em.i32_and(u32, 15, f"{spfx}_lo"), em.i32_lshr(u32, 4, f"{spfx}_hi")
+                    if atom == TensorAtom.NVFP4_E2M1:
+                        w0, w1 = _emit_e2m1_decode_f32(em, lo, f"{spfx}_w0"), _emit_e2m1_decode_f32(em, hi, f"{spfx}_w1")
+                    else:
+                        sh0, sh1 = em.i32_shl(lo, 28, f"{spfx}_sh0", flags=""), em.i32_shl(hi, 28, f"{spfx}_sh1", flags="")
+                        w0 = em.op(f"{spfx}_w0", f"sitofp i32 {em.op(f'{spfx}_sx0', f'ashr i32 {sh0}, 28')} to float")
+                        w1 = em.op(f"{spfx}_w1", f"sitofp i32 {em.op(f'{spfx}_sx1', f'ashr i32 {sh1}, 28')} to float")
+                    kl0 = em.i32_shl(bi, 1, f"{spfx}_kl0")
+                    if scale_arg is not None and s_base is not None:
+                        sc_v = _ld_sc(scale_arg, s_base, n_groups, eff_sg, kl0, spfx)
+                        w0, w1 = em.f32_mul(w0, sc_v, f"{spfx}_w0s"), em.f32_mul(w1, sc_v, f"{spfx}_w1s")
+                    kg0 = kl0 if col_start == 0 else em.i32_add(kl0, col_start, f"{spfx}_kg0")
+                    return (em.f32_fma(em.f32_fma(c[0], _ld_a(kg0, f"{spfx}_a0"), w0, f"{spfx}_f0"), _ld_a(em.i32_add(kg0, 1, f"{spfx}_kg1"), f"{spfx}_a1"), w1, f"{spfx}_f1"),)
+                (acc_cur,) = em.emit_for_loop(0, n_bytes, 1, _step_4b, carried=(("acc", "float", acc_cur),), pfx=spfx)
+            else:
+                d_base = em.linear_offset_i64([("%b_idx", N * col_ext), (n_var, col_ext)], f"{spfx}_db")
+                def _step_8b(j: str, c: tuple[str, ...]) -> tuple[str]:
+                    raw = em.load_g_u8(data_buf, em.i64_offset(d_base, j, 1, f"{spfx}_d"), f"{spfx}_rb")
+                    wv = em.op(f"{spfx}_wv", f"sitofp i8 {raw} to float") if atom == TensorAtom.INT8_SYM else _emit_e4m3_decode_f32(em, em.op(f"{spfx}_u32", f"zext i8 {raw} to i32"), f"{spfx}_fp8")
+                    if scale_arg is not None and s_base is not None:
+                        wv = em.f32_mul(wv, _ld_sc(scale_arg, s_base, n_groups, eff_sg, j, spfx), f"{spfx}_wvs")
+                    return (em.f32_fma(c[0], _ld_a(j if col_start == 0 else em.i32_add(j, col_start, f"{spfx}_kg"), f"{spfx}_al"), wv, f"{spfx}_f"),)
+                (acc_cur,) = em.emit_for_loop(0, col_ext, 1, _step_8b, carried=(("acc", "float", acc_cur),), pfx=spfx)
+        return acc_cur
+
+    return _emit_c0_row_col_kernel(prog, kernel_name, plan, cn, maps, rhs_args, _dot_col)
 
 
 def _lower_c0_contract_kernel(
@@ -1137,35 +1118,14 @@ def _lower_c0_contract_kernel(
         raise ValueError(f"C0 program {prog.name!r} has no ContractNode in fold.body")
     cn = contracts[0]
     if cn.rhs.is_multi_stratum or cn.rhs.primary_atom not in (TensorAtom.BF16, TensorAtom.FP32):
-        return _lower_c0_multi_stratum_contract_kernel(prog, kernel_name, plan)
-
-    B, M, N, K = int(prog.batch), int(cn.m), int(cn.n), int(cn.k)
-    a_atom, b_atom, o_atom = cn.lhs.primary_atom, cn.rhs.primary_atom, _out_atom(prog)
-    (sa_b, sa_m, sa_k), (sb_b, sb_n, sb_k) = _resolve_ab_strides(prog, cn, M, N, K)
-    o_st = _unpack_3d_strides(prog.epilogue.out_type.layout if prog.epilogue.out_type else None, M * N, N, 1)
-    a_off, b_off = _layout_offset_elems(cn.lhs.layout), _layout_offset_elems(cn.rhs.layout)
-    o_off = _layout_offset_elems(prog.epilogue.out_type.layout if prog.epilogue.out_type else None)
-
-    o_dty = _atom_llvm_ty(o_atom)[1]
-    dyn_args = _c0_epilogue_dyn_args([("buf_r", _atom_llvm_ty(a_atom)[1], "A"), ("buf_r", _atom_llvm_ty(b_atom)[1], "B"), ("buf_w", o_dty, "O")], plan, o_dty, [("lane", "", "lane"), ("group_u3", "", "group")])
-    em = _AirFuncEmitter(kernel_name)
-    ret_blk = em.extract_group_and_guard(3, (("m_idx", M), ("n_blk", None), ("b_idx", B)), do_pfx="do_row")
-    a_base = em.i64_add_const(em.linear_offset_i64([("%b_idx", sa_b), ("%m_idx", sa_m)], "ab"), a_off, "ab_off")
-
-    def _compute_one_col(n_var: str, pfx: str) -> tuple[str, str]:
-        n_ok = em.i32_cmp("ult", n_var, N, f"{pfx}_nok")
-        def _body() -> str:
-            b_base = em.i64_add_const(em.linear_offset_i64([("%b_idx", sb_b), (n_var, sb_n)], f"{pfx}_bb"), b_off, f"{pfx}_bbo")
-            return _emit_c0_epilogue_for_col(em, _emit_contract_dot_f32(em, "%A", a_base, sa_k, a_atom, "%B", b_base, sb_k, b_atom, K, pfx=f"{pfx}_dot"), maps, plan, n_var, o_st, o_atom, f"{pfx}_ep")
-        return em.emit_if_val(n_ok, _body, _F32_ZERO, pfx=pfx), n_ok
-
-    so_b, so_m, so_n = o_st
-    _emit_c0_col_dispatch_and_store(
-        em, plan, _compute_one_col,
-        lambda nv, vf, pf: em.store_elem_f32("%O", em.i64_add_const(em.linear_offset_i64([("%b_idx", so_b), ("%m_idx", so_m), (nv, so_n)], f"{pf}_oi"), o_off, f"{pf}_oa"), vf, o_atom, f"{pf}_st", coherent=plan.direct_ring_publish),
-        ret_blk,
+        return _lower_c0_multi_stratum_contract_kernel(prog, kernel_name, plan, cn, maps)
+    M, N, K = int(cn.m), int(cn.n), int(cn.k)
+    b_atom, b_off = cn.rhs.primary_atom, _layout_offset_elems(cn.rhs.layout)
+    _, (sb_b, sb_n, sb_k) = _resolve_ab_strides(prog, cn, M, N, K)
+    return _emit_c0_row_col_kernel(
+        prog, kernel_name, plan, cn, maps, [("buf_r", _atom_llvm_ty(b_atom)[1], "B")],
+        lambda em, nv, pf, ab, sak, aa, abuf: _emit_contract_dot_f32(em, abuf, ab, sak, aa, "%B", em.i64_add_const(em.linear_offset_i64([("%b_idx", sb_b), (nv, sb_n)], f"{pf}_bb"), b_off, f"{pf}_bbo"), sb_k, b_atom, K, pfx=f"{pf}_dot"),
     )
-    return em.finish_kernel(dyn_args, ret_blk)
 
 
 def _emit_c1_lse_fold_and_store(
@@ -1271,6 +1231,45 @@ def _emit_softmax_finalize(
         em.br(ret_blk)
 
 
+def _init_kv_attn_state(
+    em: _AirFuncEmitter, kv_micro: CodecMicroProgram | None, d_k: int, d_v: int, tile_plan: ParetoTilePlan | None, pfx: str,
+) -> tuple[int, int, str, str, list[str], list[str], list[str], dict[str, tuple[str, str, int]] | None, dict[str, tuple[str, str, int]] | None]:
+    if kv_micro is None:
+        return 0, 0, "", "", em.alloc_f32_slots((d_v + 31) // 32, f"{pfx}_o"), [], [], None, None
+    if d_k <= 0 or (d_k % 64) != 0 or d_v <= 0 or (d_v % 64) != 0:
+        raise ValueError(f"Codec-fused attention requires D_k and D_v multiples of 64, got D_k={d_k}, D_v={d_v}")
+    dk_b, dv_b = d_k // 64, d_v // 64
+    l2 = em.i32_shl("%lane", 1, f"{pfx}_l2")
+    l21 = em.i32_or(l2, 1, f"{pfx}_l21")
+    lut_b = _lut_preload_budget(tile_plan)
+    return (
+        dk_b, dv_b, l2, l21, [], em.alloc_f32_slots(dv_b, f"{pfx}_oa"), em.alloc_f32_slots(dv_b, f"{pfx}_ob"),
+        _preload_codec_lut_to_tg(em, kv_micro, "K_", max_bytes=lut_b, pfx=f"{pfx}_klut"),
+        _preload_codec_lut_to_tg(em, kv_micro, "V_", max_bytes=lut_b, pfx=f"{pfx}_vlut"),
+    )
+
+
+def _emit_kv_attn_token_step(
+    em: _AirFuncEmitter, *, m_cur: str, l_cur: str, q_base: str, q_atom: TensorAtom, k_buf: str, v_buf: str,
+    k_row: str, v_row: str, k_atom: TensorAtom, v_atom: TensorAtom, d_k: int, d_v: int, score_map: MapCoordNode | None,
+    kv_micro: CodecMicroProgram | None, dk_blocks: int, dv_blocks: int, lane2: str, lane2_1: str,
+    o_slots: Sequence[str], o_slots_a: Sequence[str], o_slots_b: Sequence[str],
+    k_tg_lut: dict[str, tuple[str, str, int]] | None, v_tg_lut: dict[str, tuple[str, str, int]] | None, pfx: str,
+) -> tuple[str, str]:
+    if kv_micro is not None:
+        score = _emit_codec_qk_dot(em, q_base, q_atom, kv_micro, k_row, dk_blocks, lane2, lane2_1, f"{pfx}_cqk", tg_lut_ptrs=k_tg_lut)
+    else:
+        score = _emit_contract_dot_f32(em, "%Q", q_base, 1, q_atom, k_buf, k_row, 1, k_atom, d_k, cooperative_simd=True, pfx=f"{pfx}_qk")
+    if score_map is not None:
+        score = _emit_map_coord_value_f32(em, score_map, score, f"{pfx}_sm")
+    m_new, l_new, alpha, p_val = _emit_online_softmax_step(em, m_cur, l_cur, score, f"{pfx}_os")
+    if kv_micro is not None:
+        _emit_codec_pv_accum(em, kv_micro, v_row, dv_blocks, o_slots_a, o_slots_b, alpha, p_val, f"{pfx}_cpv", tg_lut_ptrs=v_tg_lut)
+    else:
+        _emit_pv_strided_accum(em, v_buf, v_row, v_atom, d_v, o_slots, alpha, p_val, f"{pfx}_pv")
+    return m_new, l_new
+
+
 def _emit_c1_online_softmax_streaming(
     prog: TileMonoidProgram, kernel_name: str, plan: CanonicalEpiloguePlan | None, *,
     kv_micro: CodecMicroProgram | None = None, is_split_stage1: bool = False, tile_plan: ParetoTilePlan | None = None,
@@ -1279,13 +1278,8 @@ def _emit_c1_online_softmax_streaming(
     qk_node, pv_node, score_map = _extract_attn_contracts(prog, "online_softmax")
     meta = dict(prog.metadata)
     B, Q_len, KV_len, D_k, D_v = int(prog.batch), int(qk_node.m), int(qk_node.n), int(qk_node.k), int(pv_node.n)
-    if kv_micro is not None and (D_k <= 0 or (D_k % 64) != 0 or D_v <= 0 or (D_v % 64) != 0):
-        raise ValueError(f"Codec-fused online_softmax requires D_k and D_v multiples of 64, got D_k={D_k}, D_v={D_v}")
-    dk_blocks, dv_blocks = (D_k // 64, D_v // 64) if kv_micro is not None else (0, 0)
     q_atom, k_atom, v_atom = qk_node.lhs.primary_atom, qk_node.rhs.primary_atom, pv_node.rhs.primary_atom
-    o_atom = TensorAtom.FP32 if is_split_stage1 else _out_atom(prog)
-    save_lse = True if is_split_stage1 else _save_lse_flag(prog)
-
+    o_atom, save_lse = (TensorAtom.FP32, True) if is_split_stage1 else (_out_atom(prog), _save_lse_flag(prog))
     em = _AirFuncEmitter(kernel_name)
     kv_args = ([*_codec_air_dyn_args(kv_micro, "K_"), *_codec_air_dyn_args(kv_micro, "V_")] if kv_micro is not None
                else [("buf_r", _atom_llvm_ty(k_atom)[1], "K"), ("buf_r", _atom_llvm_ty(v_atom)[1], "V")])
@@ -1301,59 +1295,31 @@ def _emit_c1_online_softmax_streaming(
         o_base = em.linear_offset_i64([("%b_idx", splits * Q_len * D_v), ("%s_idx", Q_len * D_v), ("%q_idx", D_v)], "pob")
         lse_idx_fn: Callable[[], str] = lambda: em.linear_offset_i64([("%b_idx", splits * Q_len), ("%s_idx", Q_len), ("%q_idx", 1)], "pli")
     else:
-        dyn_l: list[tuple[str, str, str]] = [("buf_r", _atom_llvm_ty(q_atom)[1], "Q"), *kv_args, ("buf_w", _atom_llvm_ty(o_atom)[1], "O")]
-        if save_lse:
-            dyn_l.append(("buf_w", "float", "LSE"))
-        dyn_l.extend([("lane", "", "lane"), ("group_u2", "", "group")])
-        dyn_args = tuple(dyn_l)
+        dyn_args = (("buf_r", _atom_llvm_ty(q_atom)[1], "Q"), *kv_args, ("buf_w", _atom_llvm_ty(o_atom)[1], "O"), *((("buf_w", "float", "LSE"),) if save_lse else ()), ("lane", "", "lane"), ("group_u2", "", "group"))
         ret_blk = em.extract_group_and_guard(2, (("q_idx", Q_len), ("b_idx", B)), do_pfx="do_q")
         k_start, k_end, o_buf, lse_buf = 0, KV_len, "%O", "%LSE"
         o_base = em.linear_offset_i64([("%b_idx", Q_len * D_v), ("%q_idx", D_v)], "ob")
         lse_idx_fn = lambda: em.linear_offset_i64([("%b_idx", Q_len), ("%q_idx", 1)], "lsei")
 
     q_base = em.linear_offset_i64([("%b_idx", Q_len * D_k), ("%q_idx", D_k)], "qb")
-    if kv_micro is not None:
-        k_b_base = em.linear_offset_i64([("%b_idx", KV_len * dk_blocks)], "kbb")
-        v_b_base = em.linear_offset_i64([("%b_idx", KV_len * dv_blocks)], "vbb")
-        lane2 = em.i32_shl("%lane", 1, "lane2")
-        lane2_1 = em.i32_or(lane2, 1, "lane2_1")
-        o_slots_a, o_slots_b = em.alloc_f32_slots(dv_blocks, "oa_reg"), em.alloc_f32_slots(dv_blocks, "ob_reg")
-        lut_b = _lut_preload_budget(tile_plan)
-        k_tg_lut, v_tg_lut = _preload_codec_lut_to_tg(em, kv_micro, "K_", max_bytes=lut_b, pfx="klut"), _preload_codec_lut_to_tg(em, kv_micro, "V_", max_bytes=lut_b, pfx="vlut")
-        o_slots: list[str] = []
-    else:
-        k_b_base, v_b_base = em.linear_offset_i64([("%b_idx", KV_len * D_k)], "kb"), em.linear_offset_i64([("%b_idx", KV_len * D_v)], "vb")
-        lane2 = lane2_1 = ""
-        o_slots_a, o_slots_b, k_tg_lut, v_tg_lut = [], [], None, None
-        o_slots = em.alloc_f32_slots((D_v + 31) // 32, "o_reg")
+    dk_b, dv_b, l2, l21, o_slots, oa, ob, klut, vlut = _init_kv_attn_state(em, kv_micro, D_k, D_v, tile_plan, "st")
+    k_str, v_str = (dk_b, dv_b) if kv_micro is not None else (D_k, D_v)
+    k_b_base, v_b_base = em.linear_offset_i64([("%b_idx", KV_len * k_str)], "kb"), em.linear_offset_i64([("%b_idx", KV_len * v_str)], "vb")
 
     def _kv_step(k_phi: str, carried: tuple[str, ...]) -> tuple[str, str]:
         m_cur, l_cur = carried
         guard_ok = _emit_affine_guard_i1(em, score_map.guard, "%q_idx", k_phi, "attn_g") if score_map else "true"
-        def _do_kv() -> tuple[str, str]:
-            if kv_micro is not None:
-                score = _emit_codec_qk_dot(em, q_base, q_atom, kv_micro, em.i64_offset(k_b_base, k_phi, dk_blocks, "krb"), dk_blocks, lane2, lane2_1, "cqk", tg_lut_ptrs=k_tg_lut)
-            else:
-                score = _emit_contract_dot_f32(em, "%Q", q_base, 1, q_atom, "%K", em.i64_offset(k_b_base, k_phi, D_k, "kr"), 1, k_atom, D_k, cooperative_simd=True, pfx="qk")
-            if score_map is not None:
-                score = _emit_map_coord_value_f32(em, score_map, score, "smod")
-            m_new, l_new, alpha, p_val = _emit_online_softmax_step(em, m_cur, l_cur, score, "sm")
-            if kv_micro is not None:
-                _emit_codec_pv_accum(em, kv_micro, em.i64_offset(v_b_base, k_phi, dv_blocks, "vrb"), dv_blocks, o_slots_a, o_slots_b, alpha, p_val, "cpv", tg_lut_ptrs=v_tg_lut)
-            else:
-                _emit_pv_strided_accum(em, "%V", em.i64_offset(v_b_base, k_phi, D_v, "vr"), v_atom, D_v, o_slots, alpha, p_val, "pv")
-            return m_new, l_new
-        res = em.emit_if_vals(guard_ok, _do_kv, (("float", m_cur), ("float", l_cur)), pfx="kvg")
+        res = em.emit_if_vals(guard_ok, lambda: _emit_kv_attn_token_step(
+            em, m_cur=m_cur, l_cur=l_cur, q_base=q_base, q_atom=q_atom, k_buf="%K", v_buf="%V",
+            k_row=em.i64_offset(k_b_base, k_phi, k_str, "kr"), v_row=em.i64_offset(v_b_base, k_phi, v_str, "vr"),
+            k_atom=k_atom, v_atom=v_atom, d_k=D_k, d_v=D_v, score_map=score_map, kv_micro=kv_micro,
+            dk_blocks=dk_b, dv_blocks=dv_b, lane2=l2, lane2_1=l21, o_slots=o_slots, o_slots_a=oa, o_slots_b=ob,
+            k_tg_lut=klut, v_tg_lut=vlut, pfx="st",
+        ), (("float", m_cur), ("float", l_cur)), pfx="kvg")
         return res[0], res[1]
 
     m_fin, l_fin = em.emit_for_loop(k_start, k_end, 1, _kv_step, carried=(("m", "float", _NEG_SENTINEL_F32), ("l", "float", _F32_ZERO)), pfx="kv")
-    _emit_softmax_finalize(
-        em, m_fin, l_fin, o_buf, o_base, o_atom, D_v, save_lse, lse_buf, lse_idx_fn, ret_blk,
-        None if is_split_stage1 else plan,
-        o_slots=None if kv_micro is not None else o_slots,
-        o_slots_ab=(o_slots_a, o_slots_b, dv_blocks, lane2, lane2_1) if kv_micro is not None else None,
-        pfx="ost",
-    )
+    _emit_softmax_finalize(em, m_fin, l_fin, o_buf, o_base, o_atom, D_v, save_lse, lse_buf, lse_idx_fn, ret_blk, None if is_split_stage1 else plan, o_slots=None if kv_micro is not None else o_slots, o_slots_ab=(oa, ob, dv_b, l2, l21) if kv_micro is not None else None, pfx="ost")
     return em.finish_kernel(dyn_args, ret_blk)
 
 
@@ -2034,9 +2000,6 @@ def _lower_indirect_paged_kv_kernel(
     max_pages = int(meta.get("max_pages_per_seq", (S_max + P - 1) // P))
     D_k, D_v = int(meta.get("D_k", qk_node.k)), int(meta.get("D_v", pv_node.n))
     causal, window_size, save_lse = bool(meta.get("causal", True)), int(meta.get("window_size", 0)), _save_lse_flag(prog)
-    if kv_micro is not None and (D_k <= 0 or (D_k % 64) != 0 or D_v <= 0 or (D_v % 64) != 0):
-        raise ValueError(f"Codec-fused paged_kv requires D_k and D_v multiples of 64, got D_k={D_k}, D_v={D_v}")
-    dk_blocks, dv_blocks = (D_k // 64, D_v // 64) if kv_micro is not None else (0, 0)
 
     q_atom, k_atom, v_atom, o_atom = qk_node.lhs.primary_atom, qk_node.rhs.primary_atom, pv_node.rhs.primary_atom, _out_atom(prog)
     kv_args = ([*_codec_air_dyn_args(kv_micro, "K_"), *_codec_air_dyn_args(kv_micro, "V_")] if kv_micro is not None
@@ -2066,18 +2029,8 @@ def _lower_indirect_paged_kv_kernel(
         k_start = "0"
 
     m_slot, l_slot = em.alloca_f32(_NEG_SENTINEL_F32, "m_slot"), em.alloca_f32(_F32_ZERO, "l_slot")
-    if kv_micro is not None:
-        lane2, lane2_1 = em.i32_shl("%lane", 1, "lane2"), ""
-        lane2_1 = em.i32_or(lane2, 1, "lane2_1")
-        o_slots_a, o_slots_b = em.alloc_f32_slots(dv_blocks, "poa"), em.alloc_f32_slots(dv_blocks, "pob")
-        lut_b = _lut_preload_budget(tile_plan)
-        k_tg_lut, v_tg_lut = _preload_codec_lut_to_tg(em, kv_micro, "K_", max_bytes=lut_b, pfx="pklut"), _preload_codec_lut_to_tg(em, kv_micro, "V_", max_bytes=lut_b, pfx="pvlut")
-        o_slots: list[str] = []
-    else:
-        lane2 = lane2_1 = ""
-        o_slots_a, o_slots_b, k_tg_lut, v_tg_lut = [], [], None, None
-        o_slots = em.alloc_f32_slots((D_v + 31) // 32, "po")
-
+    dk_b, dv_b, l2, l21, o_slots, oa, ob, klut, vlut = _init_kv_attn_state(em, kv_micro, D_k, D_v, tile_plan, "pg")
+    k_str, v_str = (dk_b, dv_b) if kv_micro is not None else (D_k, D_v)
     pg_start = "0" if k_start == "0" else _emit_udiv_urem_const(em, k_start, P, "pgs")[0]
     pg_has = em.i32_cmp("ugt", k_end, k_start, "pghas")
     pg_last, _ = _emit_udiv_urem_const(em, em.i32_sel(pg_has, em.i32_sub(k_end, 1, "kem1", flags=""), 0, "kes"), P, "pgl")
@@ -2093,29 +2046,20 @@ def _lower_indirect_paged_kv_kernel(
                 k_valid = em.i1_and(em.i32_cmp("uge", k_pos, k_start, "kge"), k_valid, "kval")
             def _do_slot() -> None:
                 slot64 = em.i64_add(slot_pg_base, em.zext32(po_phi, "po64"), "slot64")
-                if kv_micro is not None:
-                    score = _emit_codec_qk_dot(em, q_base, q_atom, kv_micro, em.i64_mul(slot64, dk_blocks, "pkbb"), dk_blocks, lane2, lane2_1, "pqk", tg_lut_ptrs=k_tg_lut)
-                else:
-                    score = _emit_contract_dot_f32(em, "%Q", q_base, 1, q_atom, "%K_CACHE", em.i64_mul(slot64, D_k, "pkrb"), 1, k_atom, D_k, cooperative_simd=True, pfx="pqk")
-                if score_map is not None:
-                    score = _emit_map_coord_value_f32(em, score_map, score, "psmod")
-                m_new, l_new, alpha, p_val = _emit_online_softmax_step(em, em.load_slot(m_slot, "pmo"), em.load_slot(l_slot, "plo"), score, "psm")
+                m_new, l_new = _emit_kv_attn_token_step(
+                    em, m_cur=em.load_slot(m_slot, "pmo"), l_cur=em.load_slot(l_slot, "plo"),
+                    q_base=q_base, q_atom=q_atom, k_buf="%K_CACHE", v_buf="%V_CACHE",
+                    k_row=em.i64_mul(slot64, k_str, "pkr"), v_row=em.i64_mul(slot64, v_str, "pvr"),
+                    k_atom=k_atom, v_atom=v_atom, d_k=D_k, d_v=D_v, score_map=score_map, kv_micro=kv_micro,
+                    dk_blocks=dk_b, dv_blocks=dv_b, lane2=l2, lane2_1=l21, o_slots=o_slots, o_slots_a=oa, o_slots_b=ob,
+                    k_tg_lut=klut, v_tg_lut=vlut, pfx="pg",
+                )
                 em.store_slot(m_slot, m_new); em.store_slot(l_slot, l_new)
-                if kv_micro is not None:
-                    _emit_codec_pv_accum(em, kv_micro, em.i64_mul(slot64, dv_blocks, "pvbb"), dv_blocks, o_slots_a, o_slots_b, alpha, p_val, "ppv", tg_lut_ptrs=v_tg_lut)
-                else:
-                    _emit_pv_strided_accum(em, "%V_CACHE", em.i64_mul(slot64, D_v, "pvrb"), v_atom, D_v, o_slots, alpha, p_val, "ppv")
             em.emit_if(k_valid, _do_slot, pfx="po")
         em.emit_for_loop(0, P, 1, _slot_step, pfx="po")
 
     em.emit_for_loop(pg_start, pg_end, 1, _page_step, pfx="pg")
-    _emit_softmax_finalize(
-        em, em.load_slot(m_slot, "mfin"), em.load_slot(l_slot, "lfin"), "%O", o_base, o_atom, D_v, save_lse, "%LSE",
-        lambda: em.linear_offset_i64([("%bh_idx", Q_len), ("%q_idx", 1)], "plsei"), ret_blk, plan,
-        o_slots=None if kv_micro is not None else o_slots,
-        o_slots_ab=(o_slots_a, o_slots_b, dv_blocks, lane2, lane2_1) if kv_micro is not None else None,
-        pfx="post",
-    )
+    _emit_softmax_finalize(em, em.load_slot(m_slot, "mfin"), em.load_slot(l_slot, "lfin"), "%O", o_base, o_atom, D_v, save_lse, "%LSE", lambda: em.linear_offset_i64([("%bh_idx", Q_len), ("%q_idx", 1)], "plsei"), ret_blk, plan, o_slots=None if kv_micro is not None else o_slots, o_slots_ab=(oa, ob, dv_b, l2, l21) if kv_micro is not None else None, pfx="post")
     return em.finish_kernel(dyn_args, ret_blk)
 
 
@@ -2374,6 +2318,68 @@ def _emit_ternary_quant_pack_i8(em: _AirFuncEmitter, y0: str, inv_thr0: str, y1:
     return em.op(f"{pfx}_pk", f"add i8 {q0_i}, {q1_s}"), q0_f, q1_f, em.air_f32("fast_fabs", q0_f, pfx=f"{pfx}_aq0"), em.air_f32("fast_fabs", q1_f, pfx=f"{pfx}_aq1")
 
 
+def _emit_store_pair_opt(
+    em: _AirFuncEmitter, c0: str, c1: str, z0: str, z1: str, ok0: str | None, ok1: str | None,
+    store_fn: Callable[[str, str, str], None], pfx: str,
+) -> None:
+    if ok0 is None:
+        store_fn(c0, z0, f"{pfx}0")
+        store_fn(c1, z1, f"{pfx}1")
+    else:
+        assert ok1 is not None
+        em.emit_if(ok0, lambda: store_fn(c0, z0, f"{pfx}0"), pfx=f"{pfx}_g0")
+        em.emit_if(ok1, lambda: store_fn(c1, z1, f"{pfx}1"), pfx=f"{pfx}_g1")
+
+
+def _emit_row_quant_or_fwht_tail(
+    em: _AirFuncEmitter, *, cols: int, nsg: int, rbase: str, out_buf: str, scale_buf: str, scale_idx: str,
+    sbase: str | None, out_atom: TensorAtom, do_fwht: bool, do_qi8: bool, scale_mode: str, q_a_max: int,
+    outlier_split_k: int, rad_hoist_mask: int | None, use_tg_cache: bool, eval_col: Callable[[str, str], str],
+    eval_pair_vec: Callable[[str, str], tuple[str, str]] | None, ret_blk: str, tg_pfx: str,
+) -> None:
+    """Shared FWHT64 / outlier-split / per-row ternary / per-row qi8 / block64 tail for RMSNorm, Pointwise, & ReprConvert."""
+    t_init, t_step = ("%tid", nsg * 32) if nsg > 1 else ("%lane", 32)
+    if outlier_split_k > 0:
+        em.emit_for_loop(t_init, outlier_split_k, t_step, lambda k, _: em.store_elem_f32("%O_hi", em.i64_offset(rbase, k, 1, "ohi"), eval_col(k, "oh"), TensorAtom.BF16, "stoh"), pfx="os_hi")
+    if do_qi8 and scale_mode == "per_row" and q_a_max == 1 and not do_fwht and outlier_split_k == 0:
+        _emit_per_row_ternary_2pass(em, cols=cols, nsg=nsg, rbase=rbase, out_buf=out_buf, scale_buf=scale_buf, scale_idx=scale_idx, eval_col=eval_col, ret_blk=ret_blk, tg_pfx=tg_pfx)
+        return
+    em.emit("  %lane2 = shl nuw i32 %lane, 1")
+    if do_fwht and rad_hoist_mask is not None:
+        em.emit_block(_emit_rad_sign_hoist(rad_hoist_mask))
+
+    def _eval_pair(blk: str, pfx: str, *, unguarded: bool = False) -> tuple[str, str, str, str, str | None, str | None]:
+        c0 = em.i32_add(blk, "%lane2", f"{pfx}_c0")
+        c1 = em.i32_or(c0, 1, f"{pfx}_c1")
+        ok0: str | None = None
+        ok1: str | None = None
+        if eval_pair_vec is not None:
+            z0, z1 = eval_pair_vec(c0, pfx)
+        elif unguarded:
+            z0, z1 = eval_col(c0, f"{pfx}_0"), eval_col(c1, f"{pfx}_1")
+        else:
+            ok0, ok1 = em.i32_cmp("ult", c0, cols, f"{pfx}_ok0"), em.i32_cmp("ult", c1, cols, f"{pfx}_ok1")
+            z0 = em.emit_if_val(ok0, lambda: eval_col(c0, f"{pfx}_0"), _F32_ZERO, pfx=f"{pfx}_v0")
+            z1 = em.emit_if_val(ok1, lambda: eval_col(c1, f"{pfx}_1"), _F32_ZERO, pfx=f"{pfx}_v1")
+        if do_fwht:
+            fw_ir, z0, z1 = _emit_fwht64_ssa(z0, z1, "%lane", em.ssa(f"{tg_pfx}fw")[1:], apply_sign=(rad_hoist_mask is not None))
+            em.emit_block(fw_ir)
+        return c0, c1, z0, z1, ok0, ok1
+
+    if outlier_split_k > 0:
+        _emit_per_row_qi8_2pass(em, cols=cols, col_offset=outlier_split_k, nsg=nsg, rbase=rbase, out_buf=out_buf, scale_buf=scale_buf, scale_idx=scale_idx, eval_pair=lambda blk, p: _eval_pair(blk, p, unguarded=True), use_tg_cache=use_tg_cache, q_a_max=q_a_max, ret_blk=ret_blk, tg_pfx=f"{tg_pfx}_o", out_atom=out_atom)
+    elif do_qi8 and scale_mode == "per_row":
+        _emit_per_row_qi8_2pass(em, cols=cols, col_offset=0, nsg=nsg, rbase=rbase, out_buf=out_buf, scale_buf=scale_buf, scale_idx=scale_idx, eval_pair=_eval_pair, use_tg_cache=use_tg_cache, q_a_max=q_a_max, ret_blk=ret_blk, tg_pfx=tg_pfx, out_atom=out_atom)
+    else:
+        assert sbase is not None or not do_qi8
+        def _blk_step(blk: str, _: tuple[str, ...]) -> None:
+            c0, c1, z0, z1, ok0, ok1 = _eval_pair(blk, "bl")
+            if do_qi8 and sbase is not None:
+                z0, z1 = _emit_block_quant_pair(em, z0, z1, 127.0, scale_buf, em.i64_offset(sbase, em.i32_lshr(blk, 6, "bi"), 1, "si"), "bq")
+            _emit_store_pair_opt(em, c0, c1, z0, z1, ok0, ok1, lambda col, v, p: em.store_elem_f32(out_buf, em.i64_offset(rbase, col, 1, f"{p}_i"), v, out_atom, f"{p}_s"), "st")
+        em.emit_for_loop(em.i32_shl("%sg", 6, "sgb0") if nsg > 1 else 0, cols, nsg * 64, _blk_step, pfx="bf", done_lbl=ret_blk)
+
+
 def _emit_per_row_qi8_2pass(
     em: _AirFuncEmitter, *, cols: int, col_offset: int, nsg: int, rbase: str, out_buf: str, scale_buf: str, scale_idx: str,
     eval_pair: Callable[[str, str], tuple[str, str, str, str, str | None, str | None]], use_tg_cache: bool,
@@ -2391,15 +2397,7 @@ def _emit_per_row_qi8_2pass(
     def _p1(blk: str, c: tuple[str, ...]) -> tuple[str]:
         c0, c1, z0, z1, ok0, ok1 = eval_pair(blk, "p1")
         if use_tg_cache:
-            bi0 = em.zext32(em.i32_sub(c0, col_offset, "l0") if col_offset > 0 else c0, "b0i")
-            bi1 = em.zext32(em.i32_sub(c1, col_offset, "l1") if col_offset > 0 else c1, "b1i")
-            if ok0 is None:
-                em.tg_store_f32(sm_buf, k_span, bi0, z0, "sb0")
-                em.tg_store_f32(sm_buf, k_span, bi1, z1, "sb1")
-            else:
-                assert ok1 is not None
-                em.emit_if(ok0, lambda: em.tg_store_f32(sm_buf, k_span, bi0, z0, "sb0"), pfx="st0")
-                em.emit_if(ok1, lambda: em.tg_store_f32(sm_buf, k_span, bi1, z1, "sb1"), pfx="st1")
+            _emit_store_pair_opt(em, c0, c1, z0, z1, ok0, ok1, lambda col, v, p: em.tg_store_f32(sm_buf, k_span, em.zext32(em.i32_sub(col, col_offset, f"{p}_l") if col_offset > 0 else col, f"{p}_bi"), v, f"{p}_sb"), "st")
         m0 = em.air_fmax(em.air_f32("fast_fabs", z0, pfx="a0"), em.air_f32("fast_fabs", z1, pfx="a1"), "m0")
         return (em.air_fmax(c[0], m0, "mx"),)
 
@@ -2415,13 +2413,7 @@ def _emit_per_row_qi8_2pass(
     else:
         def _p2(blk: str, _: tuple[str, ...]) -> None:
             c0, c1, z0, z1, ok0, ok1 = eval_pair(blk, "p2")
-            if ok0 is None:
-                em.store_elem_f32(out_buf, em.i64_offset(rbase, c0, 1, "yq0"), em.f32_mul(z0, inv_sc, "qs0"), out_atom, "sq0")
-                em.store_elem_f32(out_buf, em.i64_offset(rbase, c1, 1, "yq1"), em.f32_mul(z1, inv_sc, "qs1"), out_atom, "sq1")
-            else:
-                assert ok1 is not None
-                em.emit_if(ok0, lambda: em.store_elem_f32(out_buf, em.i64_offset(rbase, c0, 1, "yq0"), em.f32_mul(z0, inv_sc, "qs0"), out_atom, "sq0"), pfx="sqy0")
-                em.emit_if(ok1, lambda: em.store_elem_f32(out_buf, em.i64_offset(rbase, c1, 1, "yq1"), em.f32_mul(z1, inv_sc, "qs1"), out_atom, "sq1"), pfx="sqy1")
+            _emit_store_pair_opt(em, c0, c1, z0, z1, ok0, ok1, lambda col, v, p: em.store_elem_f32(out_buf, em.i64_offset(rbase, col, 1, f"{p}_yq"), em.f32_mul(v, inv_sc, f"{p}_qs"), out_atom, f"{p}_sq"), "sqy")
         em.emit_for_loop(blk_init, cols, nsg * 64, _p2, pfx="pr2b", done_lbl=ret_blk)
 
 
@@ -2625,61 +2617,19 @@ def _lower_rms_norm_kernel(prog: TileMonoidProgram, kernel_name: str, plan: Cano
         xv, wv = em.load_elem_f32("%X", em.i64_offset(rbase, col, 1, f"{pfx}_xi"), x_atom, f"{pfx}_x"), em.load_elem_f32("%W", em.zext32(col, f"{pfx}_wi"), w_atom, f"{pfx}_w")
         return em.f32_mul(em.f32_mul(xv, inv_rms, f"{pfx}_xn"), em.f32_add(wv, _F32_ONE, f"{pfx}_wg") if gemma else wv, f"{pfx}_y")
 
-    def _norm_pair(blk: str, pfx: str, *, guarded: bool) -> tuple[str, str, str, str, str | None, str | None]:
-        c0 = em.i32_add(blk, "%lane2", f"{pfx}_c0")
-        c1 = em.i32_or(c0, 1, f"{pfx}_c1")
-        if guarded:
-            ok0_v = em.i32_cmp("ult", c0, D, f"{pfx}_ok0")
-            ok1_v = em.i32_cmp("ult", c1, D, f"{pfx}_ok1")
-            z0 = em.emit_if_val(ok0_v, lambda: _norm_at(c0, f"{pfx}_0"), _F32_ZERO, pfx=f"{pfx}_v0")
-            z1 = em.emit_if_val(ok1_v, lambda: _norm_at(c1, f"{pfx}_1"), _F32_ZERO, pfx=f"{pfx}_v1")
-            ok0: str | None = ok0_v
-            ok1: str | None = ok1_v
-        else:
-            ok0 = ok1 = None
-            z0, z1 = _norm_at(c0, f"{pfx}_0"), _norm_at(c1, f"{pfx}_1")
-        if do_fwht:
-            fw_ir, z0, z1 = _emit_fwht64_ssa(z0, z1, "%lane", em.ssa("rfw")[1:], apply_sign=True)
-            em.emit_block(fw_ir)
-        return c0, c1, z0, z1, ok0, ok1
-
-    if outlier_split_k > 0:
-        em.emit_for_loop(t_init, outlier_split_k, t_step, lambda k, _: em.store_elem_f32("%O_hi", em.i64_offset(rbase, k, 1, "ohi"), _norm_at(k, "oh"), TensorAtom.BF16, "stoh"), pfx="os_hi")
-        em.emit("  %lane2 = shl nuw i32 %lane, 1")
-        if do_fwht:
-            em.emit_block(_emit_rad_sign_hoist((~_effective_rad_walsh_mask(plan.walsh_row)) & ((1 << 64) - 1)))
+    if outlier_split_k > 0 or do_fwht or do_qi8:
         assert tile_plan is not None
-        _emit_per_row_qi8_2pass(
-            em, cols=D, col_offset=outlier_split_k, nsg=nsg, rbase=rbase, out_buf="%Y", scale_buf="%SX",
-            scale_idx=em.linear_offset_i64([("%b_idx", R), ("%row_idx", 1)], "sri"),
-            eval_pair=lambda blk, p: _norm_pair(blk, p, guarded=False),
-            use_tg_cache=bool(tile_plan.use_tg_cache),
-            q_a_max=127, ret_blk=ret_blk, tg_pfx="rms_o",
-        )
-        return em.finish_kernel(tuple(args), ret_blk, max_wg=max_wg)
-
-    if do_fwht or do_qi8:
         scale_mode = str(meta.get("scale_mode", "block64")).strip().lower()
         n_blks = (D + 63) // 64
-        sbase = em.linear_offset_i64([("%b_idx", R * n_blks), ("%row_idx", n_blks)], "sb")
-        em.emit("  %lane2 = shl nuw i32 %lane, 1")
-        if do_fwht:
-            em.emit_block(_emit_rad_sign_hoist((~_effective_rad_walsh_mask(plan.walsh_row)) & ((1 << 64) - 1)))
-        srow_idx = em.linear_offset_i64([("%b_idx", R), ("%row_idx", 1)], "sri")
-        if do_qi8 and scale_mode == "per_row" and q_a_max == 1 and not do_fwht:
-            _emit_per_row_ternary_2pass(em, cols=D, nsg=nsg, rbase=rbase, out_buf="%Y", scale_buf="%SX", scale_idx=srow_idx, eval_col=_norm_at, ret_blk=ret_blk, tg_pfx="rms")
-        elif do_qi8 and scale_mode == "per_row":
-            assert tile_plan is not None
-            _emit_per_row_qi8_2pass(em, cols=D, col_offset=0, nsg=nsg, rbase=rbase, out_buf="%Y", scale_buf="%SX", scale_idx=srow_idx, eval_pair=lambda blk, p: _norm_pair(blk, p, guarded=True), use_tg_cache=bool(tile_plan.use_tg_cache), q_a_max=q_a_max, ret_blk=ret_blk, tg_pfx="rms", out_atom=o_atom)
-        else:
-            def _blk_step(blk: str, _: tuple[str, ...]) -> None:
-                c0, c1, z0, z1, ok0, ok1 = _norm_pair(blk, "rb", guarded=True)
-                assert ok0 is not None and ok1 is not None
-                if do_qi8:
-                    z0, z1 = _emit_block_quant_pair(em, z0, z1, 127.0, "%SX", em.i64_offset(sbase, em.i32_lshr(blk, 6, "bi"), 1, "si"), "rq")
-                em.emit_if(ok0, lambda: em.store_elem_f32("%Y", em.i64_offset(rbase, c0, 1, "y0"), z0, o_atom, "s0"), pfx="sy0")
-                em.emit_if(ok1, lambda: em.store_elem_f32("%Y", em.i64_offset(rbase, c1, 1, "y1"), z1, o_atom, "s1"), pfx="sy1")
-            em.emit_for_loop(em.i32_shl("%sg", 6, "sgb0") if nsg > 1 else 0, D, nsg * 64, _blk_step, pfx="rf", done_lbl=ret_blk)
+        _emit_row_quant_or_fwht_tail(
+            em, cols=D, nsg=nsg, rbase=rbase, out_buf="%Y", scale_buf="%SX",
+            scale_idx=em.linear_offset_i64([("%b_idx", R), ("%row_idx", 1)], "sri"),
+            sbase=em.linear_offset_i64([("%b_idx", R * n_blks), ("%row_idx", n_blks)], "sb"),
+            out_atom=o_atom, do_fwht=do_fwht, do_qi8=do_qi8, scale_mode=scale_mode,
+            q_a_max=127 if outlier_split_k > 0 else q_a_max, outlier_split_k=outlier_split_k,
+            rad_hoist_mask=((~_effective_rad_walsh_mask(plan.walsh_row)) & ((1 << 64) - 1)) if do_fwht else None,
+            use_tg_cache=bool(tile_plan.use_tg_cache), eval_col=_norm_at, eval_pair_vec=None, ret_blk=ret_blk, tg_pfx="rms",
+        )
     else:
         em.emit_for_loop(t_init, D, t_step, lambda k, _: em.store_elem_f32("%Y", em.i64_offset(rbase, k, 1, "yi"), _norm_at(k, "n"), o_atom, "sty"), pfx="rn", done_lbl=ret_blk)
     return em.finish_kernel(tuple(args), ret_blk, max_wg=max_wg)
@@ -2803,53 +2753,19 @@ def _lower_pointwise_kernel(prog: TileMonoidProgram, kernel_name: str, plan: Can
         args_rw += ([("buf_w", "float", "SX")] if do_qi8 else []) + ([("buf_w", "bfloat", "O_hi")] if outlier_split_k > 0 else []) + [("tid", "", "tid"), ("group_u2", "", "group")]
         em = _AirFuncEmitter(kernel_name)
         ret_blk = em.extract_group_and_guard(2, (("row_idx", R), ("dummy_y", 1)), do_pfx="do_pwpr")
-        em.emit("  %sg = lshr i32 %tid, 5\n  %lane = and i32 %tid, 31\n  %lane2 = shl nuw i32 %lane, 1")
+        em.emit("  %sg = lshr i32 %tid, 5\n  %lane = and i32 %tid, 31")
         rbase = em.linear_offset_i64([("%row_idx", C)], "rb")
-        if do_fwht:
-            rad_m = int(plan.rad_sign_mask) & ((1 << 64) - 1)
-            em.emit_block(_emit_rad_sign_hoist((~rad_m if rad_m != 0 else ~_effective_rad_walsh_mask(plan.walsh_row)) & ((1 << 64) - 1)))
+        rad_m = int(plan.rad_sign_mask) & ((1 << 64) - 1)
         vec_in = (x_atom == TensorAtom.BF16) and ((not is_bin) or y_atom == TensorAtom.BF16) and ((C % 64) == 0) and ((outlier_split_k % 2) == 0)
-
-        def _pw_pair(blk: str, pfx: str, *, force_unguarded: bool = False) -> tuple[str, str, str, str, str | None, str | None]:
-            c0 = em.i32_add(blk, "%lane2", f"{pfx}_c0")
-            c1 = em.i32_or(c0, 1, f"{pfx}_c1")
-            if vec_in:
-                z0, z1 = _pw_pair_bf16(em, rbase, c0, pfx)
-                ok0: str | None = None
-                ok1: str | None = None
-            elif force_unguarded:
-                ok0 = ok1 = None
-                z0, z1 = _pw_one(em, rbase, c0, f"{pfx}_0"), _pw_one(em, rbase, c1, f"{pfx}_1")
-            else:
-                ok0, ok1 = em.i32_cmp("ult", c0, C, f"{pfx}_ok0"), em.i32_cmp("ult", c1, C, f"{pfx}_ok1")
-                z0 = em.emit_if_val(ok0, lambda: _pw_one(em, rbase, c0, f"{pfx}_0"), _F32_ZERO, pfx=f"{pfx}_v0")
-                z1 = em.emit_if_val(ok1, lambda: _pw_one(em, rbase, c1, f"{pfx}_1"), _F32_ZERO, pfx=f"{pfx}_v1")
-            if do_fwht:
-                fw_ir, z0, z1 = _emit_fwht64_ssa(z0, z1, "%lane", em.ssa("pwfw")[1:], apply_sign=True)
-                em.emit_block(fw_ir)
-            return c0, c1, z0, z1, ok0, ok1
-
-        if outlier_split_k > 0:
-            em.emit_for_loop("%tid", outlier_split_k, pr_wg, lambda k, _: em.store_elem_f32("%O_hi", em.i64_offset(rbase, k, 1, "ohi"), _pw_one(em, rbase, k, "oh"), TensorAtom.BF16, "stoh"), pfx="os_hi")
-            _emit_per_row_qi8_2pass(em, cols=C, col_offset=outlier_split_k, nsg=pr_nsg, rbase=rbase, out_buf="%Z", scale_buf="%SX", scale_idx=em.zext32("%row_idx", "r64"), eval_pair=lambda blk, p: _pw_pair(blk, p, force_unguarded=True), use_tg_cache=((C - outlier_split_k) <= 4096), q_a_max=q_a_max, ret_blk=ret_blk, tg_pfx="pw_o")
-        elif do_qi8 and scale_mode == "per_row" and q_a_max == 1 and not do_fwht:
-            _emit_per_row_ternary_2pass(em, cols=C, nsg=pr_nsg, rbase=rbase, out_buf="%Z", scale_buf="%SX", scale_idx=em.zext32("%row_idx", "r64"), eval_col=lambda k, p: _pw_one(em, rbase, k, p), ret_blk=ret_blk, tg_pfx="pw")
-        elif do_qi8 and scale_mode == "per_row":
-            _emit_per_row_qi8_2pass(em, cols=C, col_offset=0, nsg=pr_nsg, rbase=rbase, out_buf="%Z", scale_buf="%SX", scale_idx=em.zext32("%row_idx", "r64"), eval_pair=_pw_pair, use_tg_cache=bool(tile_plan.use_tg_cache) if tile_plan is not None else (C <= 4096), q_a_max=q_a_max, ret_blk=ret_blk, tg_pfx="pw", out_atom=o_atom)
-        else:
-            sbase = em.linear_offset_i64([("%row_idx", (C + 63) // 64)], "sb")
-            def _pw_blk(blk: str, _: tuple[str, ...]) -> None:
-                c0, c1, z0, z1, ok0, ok1 = _pw_pair(blk, "pb")
-                if do_qi8:
-                    z0, z1 = _emit_block_quant_pair(em, z0, z1, 127.0, "%SX", em.i64_offset(sbase, em.i32_lshr(blk, 6, "bi"), 1, "si"), "pq")
-                if ok0 is None:
-                    em.store_elem_f32("%Z", em.i64_offset(rbase, c0, 1, "z0"), z0, o_atom, "s0")
-                    em.store_elem_f32("%Z", em.i64_offset(rbase, c1, 1, "z1"), z1, o_atom, "s1")
-                else:
-                    assert ok1 is not None
-                    em.emit_if(ok0, lambda: em.store_elem_f32("%Z", em.i64_offset(rbase, c0, 1, "z0"), z0, o_atom, "s0"), pfx="sz0")
-                    em.emit_if(ok1, lambda: em.store_elem_f32("%Z", em.i64_offset(rbase, c1, 1, "z1"), z1, o_atom, "s1"), pfx="sz1")
-            em.emit_for_loop(em.i32_shl("%sg", 6, "sgb0"), C, pr_nsg * 64, _pw_blk, pfx="pf", done_lbl=ret_blk)
+        _emit_row_quant_or_fwht_tail(
+            em, cols=C, nsg=pr_nsg, rbase=rbase, out_buf="%Z", scale_buf="%SX", scale_idx=em.zext32("%row_idx", "r64"),
+            sbase=em.linear_offset_i64([("%row_idx", (C + 63) // 64)], "sb"), out_atom=o_atom, do_fwht=do_fwht, do_qi8=do_qi8,
+            scale_mode=scale_mode, q_a_max=q_a_max, outlier_split_k=outlier_split_k,
+            rad_hoist_mask=((~rad_m if rad_m != 0 else ~_effective_rad_walsh_mask(plan.walsh_row)) & ((1 << 64) - 1)) if do_fwht else None,
+            use_tg_cache=((C - outlier_split_k) <= 4096) if outlier_split_k > 0 else (bool(tile_plan.use_tg_cache) if tile_plan is not None else (C <= 4096)),
+            eval_col=lambda k, p: _pw_one(em, rbase, k, p), eval_pair_vec=(lambda col, p: _pw_pair_bf16(em, rbase, col, p)) if vec_in else None,
+            ret_blk=ret_blk, tg_pfx="pw",
+        )
         return em.finish_kernel(tuple(args_rw), ret_blk, max_wg=pr_wg)
 
     args = [("buf_r", _atom_llvm_ty(x_atom)[1], "X")] + ([("buf_r", _atom_llvm_ty(y_atom)[1], "Y")] if is_bin else []) + [("buf_w", _atom_llvm_ty(o_atom)[1], "Z"), ("gid_u1", "", "gid")]
@@ -2949,28 +2865,17 @@ def _lower_repr_convert_kernel(prog: TileMonoidProgram, kernel_name: str, plan: 
         em = _AirFuncEmitter(kernel_name)
         ret_blk = em.extract_group_and_guard(2, (("row_idx", R), ("dummy_y", 1)), do_pfx="do_rcpr")
         em.emit("  %sg = lshr i32 %tid, 5\n  %lane = and i32 %tid, 31")
-        rbase, sr64 = em.linear_offset_i64([("%row_idx", C)], "rb"), em.zext32("%row_idx", "r64")
-        if q_a_max == 1 and not needs_fwht:
-            _emit_per_row_ternary_2pass(em, cols=C, nsg=pr_nsg, rbase=rbase, out_buf="%Y", scale_buf="%SY_OUT", scale_idx=sr64, eval_col=lambda k, p: em.load_elem_f32("%X", em.i64_offset(rbase, k, 1, f"{p}_i"), src_a, p), ret_blk=ret_blk, tg_pfx="rc")
-            return em.finish_kernel(args_pr, ret_blk, max_wg=pr_wg)
-        em.emit("  %lane2 = shl nuw i32 %lane, 1")
-        if needs_fwht and rad_m != 0:
-            em.emit_block(_emit_rad_sign_hoist((~rad_m) & ((1 << 64) - 1)))
+        rbase = em.linear_offset_i64([("%row_idx", C)], "rb")
         vec_rc = (src_a == TensorAtom.BF16) and ((C % 64) == 0)
-        def _rc_pair(blk: str, pfx: str) -> tuple[str, str, str, str, str | None, str | None]:
-            c0 = em.i32_add(blk, "%lane2", f"{pfx}_c0")
-            c1 = em.i32_or(c0, 1, f"{pfx}_c1")
-            if vec_rc:
-                v0, v1 = _load_bf16_pair_f32(em, "%X", em.i64_offset(rbase, c0, 1, f"{pfx}_x0i"), f"{pfx}_rcx")
-                ok0: str | None = None
-                ok1: str | None = None
-            else:
-                ok0, ok1 = em.i32_cmp("ult", c0, C, f"{pfx}_ok0"), em.i32_cmp("ult", c1, C, f"{pfx}_ok1")
-                v0 = em.emit_if_val(ok0, lambda: em.load_elem_f32("%X", em.i64_offset(rbase, c0, 1, f"{pfx}_x0i"), src_a, f"{pfx}_x0"), _F32_ZERO, pfx=f"{pfx}_v0")
-                v1 = em.emit_if_val(ok1, lambda: em.load_elem_f32("%X", em.i64_offset(rbase, c1, 1, f"{pfx}_x1i"), src_a, f"{pfx}_x1"), _F32_ZERO, pfx=f"{pfx}_v1")
-            v0, v1 = _apply_fwht(em, v0, v1, hoist=False)
-            return c0, c1, v0, v1, ok0, ok1
-        _emit_per_row_qi8_2pass(em, cols=C, col_offset=0, nsg=pr_nsg, rbase=rbase, out_buf="%Y", scale_buf="%SY_OUT", scale_idx=sr64, eval_pair=_rc_pair, use_tg_cache=bool(tile_plan.use_tg_cache) if tile_plan is not None else (C <= 4096), q_a_max=q_a_max, ret_blk=ret_blk, tg_pfx="rc")
+        _emit_row_quant_or_fwht_tail(
+            em, cols=C, nsg=pr_nsg, rbase=rbase, out_buf="%Y", scale_buf="%SY_OUT", scale_idx=em.zext32("%row_idx", "r64"),
+            sbase=None, out_atom=TensorAtom.INT8_SYM, do_fwht=needs_fwht, do_qi8=True, scale_mode="per_row", q_a_max=q_a_max,
+            outlier_split_k=0, rad_hoist_mask=((~rad_m) & ((1 << 64) - 1)) if (needs_fwht and rad_m != 0) else None,
+            use_tg_cache=bool(tile_plan.use_tg_cache) if tile_plan is not None else (C <= 4096),
+            eval_col=lambda k, p: em.load_elem_f32("%X", em.i64_offset(rbase, k, 1, f"{p}_i"), src_a, p),
+            eval_pair_vec=(lambda col, p: _load_bf16_pair_f32(em, "%X", em.i64_offset(rbase, col, 1, f"{p}_i"), f"{p}_rcx")) if vec_rc else None,
+            ret_blk=ret_blk, tg_pfx="rc",
+        )
         return em.finish_kernel(args_pr, ret_blk, max_wg=pr_wg)
 
     args = [("buf_r", _atom_llvm_ty(src_a)[1], "X")] + ([("buf_r", "float", "SX_IN")] if src_q else []) + ([("buf_r", "float", "GAUGE")] if needs_gauge else []) + [("buf_w", _atom_llvm_ty(dst_a)[1], "Y")] + ([("buf_w", "float", "SY_OUT")] if dst_q else []) + [("lane", "", "lane"), ("group_u2", "", "group")]
