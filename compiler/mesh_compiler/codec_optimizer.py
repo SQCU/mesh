@@ -21,7 +21,7 @@ from .codec_algebra import (
 )
 from .codec_micro_ir import lower_codec_expr
 from .codec_algebra import RAD_FWHT64_BASIS, DataDomain, NoFeasiblePlanError, OrthoBasis, OrthoKind
-from .hardware_model import M5_ULTRA_NODE, NodeArch, derive_cut_comm_cost
+from .hardware_model import ClusterGraph, HwOperand, M5_ULTRA_NODE, NodeArch, derive_cut_comm_cost
 
 if TYPE_CHECKING:
     from .graph_lowering_dp import SolvedTileGraph

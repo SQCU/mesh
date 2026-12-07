@@ -15,7 +15,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace as dc_replace
 from typing import Any
 
-from .abi_schema import AtomId, BasisKind
+from .abi_schema import AtomId, BasisKind, CodecDescriptor, ScaleFmt
 from .algebra import RED_SUM_F32, REGISTRY as ALGEBRA_REGISTRY
 from .basis_gauge_types import (
     FWHT64_BASIS_TYPE, IDENTITY_BASIS_TYPE, UNIT_GAUGE_TYPE, AlgebraicFrame,
@@ -28,11 +28,11 @@ from .basis_gauge_types import (
 from .bisim_rewrites import canonicalize_graph_via_egraph, fuse_epilogue_and_transfer_ops
 from .codec_algebra import (
     ATOM_FP4_E2M1, ATOM_FP8_E4M3, ATOM_FP32, ATOM_INT4, ATOM_INT8,
-    ATOM_WIRE_BF16, ATOM_ZERO, AtomKind, BlockSplitSum, CodecAtom, CodecExpr,
-    DataDomain, DiagonalGauge, KVCacheCodec, OrthoKind, OrthoWrap, RAD_FWHT64_BASIS,
+    ATOM_WIRE_BF16, ATOM_ZERO, IDENTITY_BASIS, AtomKind, BlockSplitSum, CodecAtom, CodecExpr,
+    DataDomain, DiagonalGauge, KVCacheCodec, OrthoBasis, OrthoKind, OrthoWrap, RAD_FWHT64_BASIS,
     RecurrentCarryCodec, ResidualCode, SparseOutlierSplit, StreamLutCode,
     SubspaceSplitSum, WireCodecExpr, antithetic_fwht64_basis, effective_bpe,
-    evaluate_codec_expr, evaluate_operator_moments, infer_wire_codec_expr,
+    evaluate_codec_expr, evaluate_operator_moments, infer_wire_codec_expr, lower_expr_to_descriptor,
 )
 from .contract_ir import (
     EpilogueSpec, MixedTensorDomain, StreamingSoftmaxContract, TensorAtom, TensorContract,
@@ -40,10 +40,6 @@ from .contract_ir import (
 )
 from .hardware_model import (
     ClusterGraph, DmaDriverCaps, HwOperand, NodeArch, TransportProfile, isa_engine_id, resolve_transport_profile,
-)
-from .magnitude_ir import (
-    CodedIR, EdgeTimingDual, _decompose_codec_for_lowering, _is_zero_codec_expr,
-    coded_ir_to_mesh_ir_graph, require_coded_ir,
 )
 from .solver_ledger import (
     EMPTY_SOLVER_LEDGER, SCOPE_EXECUTION_BACKEND, SCOPE_LOWERING, SCOPE_VERIFICATION,
@@ -103,6 +99,71 @@ def _codec_leaf(expr: CodecExpr) -> CodecExpr:
     if isinstance(cur, SparseOutlierSplit):
         cur = cur.bulk.unwrap_transforms().core
     return cur
+
+
+_ATOM_CODOMAIN_INFO: dict[AtomKind, tuple[int, str]] = {
+    AtomKind.ZERO: (0, "zero"), AtomKind.FP32: (2, "f32"), AtomKind.BF16: (0, "bf16"),
+    AtomKind.FP8_E4M3: (0, "fp8"), AtomKind.FP4_E2M1: (0, "fp4"), AtomKind.INT6: (0, "i6"),
+    AtomKind.INT4: (0, "i4"), AtomKind.LUT4_16: (0, "i4"), AtomKind.RVQ_27B: (0, "i4"),
+    AtomKind.INT8: (0, "i8"), AtomKind.STREAM_LUT_I8: (0, "i8"),
+}
+
+
+def _is_zero_codec_expr(codec: CodecExpr | None, *, is_zero_flag: bool = False) -> bool:
+    if is_zero_flag or codec == ATOM_ZERO:
+        return True
+    if codec is None:
+        return False
+    inner = codec.payload if isinstance(codec, WireCodecExpr) else codec
+    core = inner.unwrap_transforms().core
+    return core == ATOM_ZERO or (isinstance(core, CodecAtom) and core.kind == AtomKind.ZERO)
+
+
+def _decompose_codec_for_lowering(
+    codec: CodecExpr, *, is_zero: bool = False,
+) -> tuple[CodecDescriptor, OrthoBasis, bool, int, str, str, bool]:
+    zero_desc = CodecDescriptor(AtomId.ZERO, ScaleFmt.NONE, BasisKind.IDENTITY)
+    if _is_zero_codec_expr(codec, is_zero_flag=is_zero):
+        return (zero_desc, IDENTITY_BASIS, False, 0, "zero", "zero", False)
+    inner: CodecExpr = codec.payload if isinstance(codec, WireCodecExpr) else codec
+    unw = inner.unwrap_transforms()
+    bases = list(unw.ortho_bases)
+    unfolded_diag = any(not g.folded_into_norm for g in unw.gauges)
+    core: CodecExpr = unw.core
+    sub: CodecExpr | None = None
+    if isinstance(core, SparseOutlierSplit):
+        sub = core.bulk
+    elif isinstance(core, BlockSplitSum) and core.strata:
+        for st in core.strata:
+            bases.extend(st.codec.unwrap_transforms().ortho_bases)
+        sub = core.strata[0].codec
+    elif isinstance(core, SubspaceSplitSum):
+        sub = core.complement
+    elif isinstance(core, ResidualCode):
+        sub = core.base
+    elif isinstance(core, KVCacheCodec):
+        sub = core.hot
+    if sub is not None:
+        su = sub.unwrap_transforms()
+        bases.extend(su.ortho_bases)
+        unfolded_diag = unfolded_diag or any(not g.folded_into_norm for g in su.gauges)
+        core = su.core.bulk.unwrap_transforms().core if isinstance(su.core, SparseOutlierSplit) else su.core
+    had_basis = next((b for b in bases if b == RAD_FWHT64_BASIS or b.is_hadamard), None)
+    in_had = had_basis is not None
+    basis_obj = had_basis if had_basis is not None else IDENTITY_BASIS
+    desc = lower_expr_to_descriptor(inner) or lower_expr_to_descriptor(core) or CodecDescriptor(
+        AtomId.INT8_SYM if in_had else AtomId.BF16,
+        ScaleFmt.BLK64_FP16 if in_had else ScaleFmt.NONE,
+        BasisKind.FWHT64 if in_had else BasisKind.IDENTITY,
+    )
+    if isinstance(core, CodecAtom):
+        mg_dt, ec = _ATOM_CODOMAIN_INFO.get(core.kind, (0, "i8"))
+        return (desc, basis_obj, in_had, mg_dt, ec, f"had_{ec}" if (in_had and ec != "zero") else ec, unfolded_diag)
+    if isinstance(core, StreamLutCode):
+        ec = "i8" if core.codebook_codomain == "int8" else "bf16"
+        return (desc, basis_obj, in_had, 0, ec, f"had_{ec}" if in_had else ec, unfolded_diag)
+    ec = "i8" if in_had else "bf16"
+    return (desc, basis_obj, in_had, 0, ec, f"had_{ec}" if in_had else ec, unfolded_diag)
 
 
 def _propagate_antithetic_walsh_row(expr: CodecExpr, walsh_row: int) -> CodecExpr:
@@ -2174,22 +2235,8 @@ def _aggregate_error_certificate(
     return cert
 
 
-def _coded_ir_timing_duals_summary(duals: Mapping[str, EdgeTimingDual] | None) -> dict[str, dict[str, Any]] | None:
-    if not duals:
-        return None
-    return {
-        eid: {
-            "shadow_price_us_per_byte": round(float(d.shadow_price_us_per_byte), 12),
-            "slack_us": round(float(d.slack_us), 6),
-            "contended_units": tuple(d.contended_units),
-            "is_critical": bool(d.is_critical),
-        }
-        for eid, d in duals.items()
-    }
-
-
 def compile_to_solved_tile_graph(
-    ir_graph: MeshIRGraph | CodedIR, node: NodeArch, *,
+    ir_graph: MeshIRGraph, node: NodeArch, *,
     candidate_states: Sequence[EdgeReprState] | None = None, input_names: Sequence[str] | None = None,
     output_names: Sequence[str] | None = None, memory_budget_bytes: int | None = None,
     enforce_weight_basis: bool = True, run_egraph: bool = True,
@@ -2198,56 +2245,15 @@ def compile_to_solved_tile_graph(
     timing_duals_summary: Mapping[str, Mapping[str, Any]] | None = None, cluster: ClusterGraph | None = None,
     dma_caps: DmaDriverCaps | None = None, fabric: Any = None, transport_profile: TransportProfile | None = None,
     error_budget: ErrorBudget | None = None, weight_codecs: Mapping[str, CodecExpr] | None = None,
-    coded_ir: CodedIR | None = None,
     world_size: int = 1, rank: int = 0, participants: Sequence[Any] | None = None,
     forced_strip_count: int | None = None,
 ) -> SolvedTileGraph:
-    """Compile a ``MeshIRGraph`` or sealed ``CodedIR`` into a seam-closed ``SolvedTileGraph``."""
-    if not isinstance(ir_graph, MeshIRGraph):
-        return compile_coded_ir_to_solved_tile_graph(
-            require_coded_ir(ir_graph), node, candidate_states=candidate_states, input_names=input_names,
-            output_names=output_names, memory_budget_bytes=memory_budget_bytes, enforce_weight_basis=enforce_weight_basis,
-            run_egraph=run_egraph, state_pairs=state_pairs, persistent_ports=persistent_ports,
-            pinned_edge_states=pinned_edge_states, extensive_digest=extensive_digest,
-            timing_duals_summary=timing_duals_summary, cluster=cluster,
-            dma_caps=dma_caps, fabric=fabric, transport_profile=transport_profile, error_budget=error_budget,
-            weight_codecs=weight_codecs, world_size=world_size, rank=rank, participants=participants,
-            forced_strip_count=forced_strip_count,
-        )
-    cir_ref: CodedIR | None = None
+    """Compile a canonical ``MeshIRGraph`` into a seam-closed ``SolvedTileGraph``."""
     eff_pinned = dict(pinned_edge_states) if pinned_edge_states is not None else None
     eff_weight_codecs = dict(weight_codecs) if weight_codecs is not None else None
     eff_duals = {k: dict(v) for k, v in timing_duals_summary.items()} if timing_duals_summary is not None else None
     eff_digest = extensive_digest if extensive_digest is not None else (ir_graph.metadata.get("extensive_digest") if isinstance(ir_graph.metadata.get("extensive_digest"), str) else None)
     eff_cands = candidate_states
-    if coded_ir is not None:
-        cir_ref = require_coded_ir(coded_ir)
-        cir_pinned = {eid: edge_repr_state_from_codec(r.codec, is_measure_zero=r.is_measure_zero) for eid, r in cir_ref.representations.items()}
-        eff_pinned = _merge_pinned_edge_states(cir_pinned, eff_pinned, context="compile_to_solved_tile_graph(coded_ir)")
-        cir_wc = {
-            eid: r.codec
-            for eid, r in cir_ref.representations.items()
-            if (mv := cir_ref.alg_ir.values.get(eid)) is not None and mv.domain == DataDomain.WEIGHT
-        }
-        eff_weight_codecs = _merge_weight_codecs(cir_wc, eff_weight_codecs, context="compile_to_solved_tile_graph(coded_ir)")
-        if eff_digest is None:
-            eff_digest = cir_ref.alg_ir.structural_hash()
-        cir_duals = _coded_ir_timing_duals_summary(cir_ref.alg_ir.timing_duals or None)
-        if cir_duals:
-            eff_duals = {**cir_duals, **(eff_duals or {})}
-        merged_meta = {
-            **dict(ir_graph.metadata),
-            "coded_edge_reps": {**dict(ir_graph.metadata.get("coded_edge_reps") or {}), **dict(cir_ref.representations)},
-            "extensive_digest": eff_digest,
-        }
-        if cir_ref.alg_ir.timing_duals and "link_gbs" not in merged_meta:
-            if lbws := [float(d.link_gbs) for d in cir_ref.alg_ir.timing_duals.values() if float(getattr(d, "link_gbs", 0.0)) > 0.0]:
-                merged_meta["link_gbs"] = min(lbws)
-        merged_ledger = ir_graph.solver_ledger.merge(cir_ref.solver_ledger, allow_refine=True)
-        ir_graph = ir_graph.derive(metadata=merged_meta, solver_ledger=merged_ledger, pass_name="compile_to_solved_tile_graph.attach_coded_ir")
-        if eff_cands is None and eff_pinned:
-            base_c = default_candidate_states_for_node(node)
-            eff_cands = (*base_c, *(s for s in dict.fromkeys(eff_pinned.values()) if s != STD_ZERO_STATE and s not in base_c))
 
     parent_ledger = require_solver_ledger(ir_graph.solver_ledger, context="compile_to_solved_tile_graph")
     eff_cluster = cluster if cluster is not None else parent_ledger.get("cluster_placement", "graph")
@@ -2275,8 +2281,6 @@ def compile_to_solved_tile_graph(
         seen_p = {(p.in_edge, p.out_edge) for p in e_ports}
         e_ports.extend(PersistentStatePort(f"state_{ie}", ie, oe, max(int(getattr(mg.values.get(ie), "nbytes", 0)), int(getattr(mg.values.get(oe), "nbytes", 0)))) for ie, oe in state_pairs if (ie, oe) not in seen_p)
         ledger.assert_preserves(parent_ledger, pass_name="compile_to_solved_tile_graph(empty)")
-        if cir_ref is not None:
-            ledger.assert_preserves(cir_ref.solver_ledger, pass_name="compile_to_solved_tile_graph(empty,coded_ir)")
         return SolvedTileGraph(node.sku_id, (), {}, (), (), (), pass_allocate_wave_arena_slots((), max_activation_bytes=memory_budget_bytes), 0, dp_plan, 0, 0, 0, 0.0, persistent_state_ports=tuple(e_ports), egraph_report=egraph_rep, extensive_digest=eff_digest, timing_duals_summary=eff_duals, error_budget=eff_budget, error_certificate=err_cert, solver_ledger=ledger)
 
     specs = _infer_specs_for_graph(mg)
@@ -2570,59 +2574,11 @@ def compile_to_solved_tile_graph(
         forced_strip_count=forced_strip_count,
     )
     ledger.assert_preserves(parent_ledger, pass_name="compile_to_solved_tile_graph")
-    if cir_ref is not None:
-        ledger.assert_preserves(cir_ref.solver_ledger, pass_name="compile_to_solved_tile_graph(coded_ir)")
     return SolvedTileGraph(node.sku_id, tuple(final_ops), final_edges, tuple(in_list), tuple(out_list), tuple(w_list), arena, int(arena.peak_activation_bytes), dp_plan, sum(1 for s in dp_plan.seams if s.fused), sum(1 for o in final_ops if o.is_inserted_seam), int(dp_plan.eliminated_seam_bytes), float(dp_plan.eliminated_seam_us), tuple(all_sc), sc_off, all_lt, tuple(rports), egraph_rep, eff_digest, eff_duals, sync_edges, eff_budget, err_cert, solver_ledger=ledger)
 
 
-def compile_coded_ir_to_solved_tile_graph(
-    coded_ir: CodedIR, node_arch: NodeArch, *, candidate_states: Sequence[EdgeReprState] | None = None,
-    input_names: Sequence[str] | None = None, output_names: Sequence[str] | None = None,
-    memory_budget_bytes: int | None = None, enforce_weight_basis: bool = True, run_egraph: bool = True,
-    state_pairs: Sequence[tuple[str, str]] = (), persistent_ports: Sequence[PersistentStatePort] = (),
-    pinned_edge_states: Mapping[str, EdgeReprState] | None = None, extensive_digest: str | None = None,
-    timing_duals: Mapping[str, EdgeTimingDual] | None = None,
-    timing_duals_summary: Mapping[str, Mapping[str, Any]] | None = None,
-    cluster: ClusterGraph | None = None,
-    dma_caps: DmaDriverCaps | None = None, fabric: Any = None, transport_profile: TransportProfile | None = None,
-    error_budget: ErrorBudget | None = None, weight_codecs: Mapping[str, CodecExpr] | None = None,
-    world_size: int = 1, rank: int = 0, participants: Sequence[Any] | None = None,
-    forced_strip_count: int | None = None,
-) -> SolvedTileGraph:
-    """Strictly sealed ``CodedIR -> SolvedTileGraph`` lowering boundary."""
-    cir = require_coded_ir(coded_ir)
-    mg = coded_ir_to_mesh_ir_graph(cir)
-    cir_pinned = {eid: edge_repr_state_from_codec(r.codec, is_measure_zero=r.is_measure_zero) for eid, r in cir.representations.items()}
-    pinned = _merge_pinned_edge_states(cir_pinned, pinned_edge_states, context="compile_coded_ir_to_solved_tile_graph") or {}
-    cir_wc = {vid: v.codec_expr for vid, v in mg.values.items() if _is_weight_value(v) and isinstance(v.codec_expr, CodecExpr)}
-    merged_wc = _merge_weight_codecs(cir_wc, weight_codecs, context="compile_coded_ir_to_solved_tile_graph")
-    base = tuple(dict.fromkeys(candidate_states)) if candidate_states is not None else default_candidate_states_for_node(node_arch)
-    cands = (*base, *(s for s in dict.fromkeys(pinned.values()) if s != STD_ZERO_STATE and s not in base))
-    duals = timing_duals if timing_duals is not None else (cir.alg_ir.timing_duals or None)
-    if duals and "link_gbs" not in mg.metadata:
-        if lbws := [float(d.link_gbs) for d in duals.values() if float(getattr(d, "link_gbs", 0.0)) > 0.0]:
-            mg = mg.derive(metadata={**mg.metadata, "link_gbs": min(lbws)}, pass_name="bind_link_gbs")
-    base_dsumm = _coded_ir_timing_duals_summary(duals)
-    if timing_duals_summary is not None:
-        dsumm: dict[str, dict[str, Any]] | None = {**(base_dsumm or {}), **{k: dict(v) for k, v in timing_duals_summary.items()}}
-    else:
-        dsumm = base_dsumm
-    eff_digest = extensive_digest if extensive_digest is not None else cir.alg_ir.structural_hash()
-    solved = compile_to_solved_tile_graph(
-        mg, node_arch, candidate_states=cands, input_names=input_names, output_names=output_names,
-        memory_budget_bytes=memory_budget_bytes, enforce_weight_basis=enforce_weight_basis, run_egraph=run_egraph,
-        state_pairs=state_pairs, persistent_ports=persistent_ports, pinned_edge_states=pinned,
-        extensive_digest=eff_digest, timing_duals_summary=dsumm, cluster=cluster,
-        dma_caps=dma_caps, fabric=fabric, transport_profile=transport_profile, error_budget=error_budget,
-        weight_codecs=merged_wc, world_size=world_size, rank=rank, participants=participants,
-        forced_strip_count=forced_strip_count,
-    )
-    solved.solver_ledger.assert_preserves(cir.solver_ledger, pass_name="compile_coded_ir_to_solved_tile_graph")
-    return solved
-
-
-def solve_tile_graph(ir_graph: MeshIRGraph | CodedIR, node: NodeArch, **kwargs: Any) -> SolvedTileGraph:
-    """Canonical entry point compiling ``MeshIRGraph`` / ``CodedIR`` to ``SolvedTileGraph``."""
+def solve_tile_graph(ir_graph: MeshIRGraph, node: NodeArch, **kwargs: Any) -> SolvedTileGraph:
+    """Canonical entry point compiling ``MeshIRGraph`` to ``SolvedTileGraph``."""
     return compile_to_solved_tile_graph(ir_graph, node, **kwargs)
 
 
@@ -2633,7 +2589,7 @@ __all__ = [
     "STD_BF16_STATE", "STD_F32_STATE", "STD_FP4_STATE", "STD_FP8_STATE", "STD_I32_STATE",
     "STD_I8_STATE", "STD_ZERO_STATE", "SeamTransition", "SolvedTileEdge", "SolvedTileGraph",
     "SolvedTileOp", "_AOT_PASSTHROUGH_OPS", "check_op_state_legality",
-    "compile_coded_ir_to_solved_tile_graph", "compile_to_solved_tile_graph",
+    "compile_to_solved_tile_graph",
     "default_candidate_states_for_node", "edge_repr_state_from_codec",
     "estimate_seam_transition_us", "solve_graph_lowering_plan",
     "solve_tile_graph",
