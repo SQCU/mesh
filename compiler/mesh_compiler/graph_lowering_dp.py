@@ -18,57 +18,45 @@ from typing import Any
 from .abi_schema import AtomId, BasisKind, CodecDescriptor, ScaleFmt
 from .algebra import RED_SUM_F32, REGISTRY as ALGEBRA_REGISTRY
 from .basis_gauge_types import (
-    FWHT64_BASIS_TYPE, IDENTITY_BASIS_TYPE, UNIT_GAUGE_TYPE, AlgebraicFrame,
-    BasisGaugeTypeError, BasisType, DiagGauge, ErrorBudget, ErrorCertificate,
-    Fwht64Basis, GaugeType, IdentityBasis, MonoidKind, RopeBasis, ScanGainMode,
-    SyncEdge, UnitGauge, WitnessTier, check_add, check_c0_order_monoid, check_c1_monoid,
-    check_c2_affine_scan, check_c2_matrix_scan, check_rms_norm,
-    derive_sync_edges_from_ops, parse_scan_gain_mode,
+    FWHT64_BASIS_TYPE, IDENTITY_BASIS_TYPE, UNIT_GAUGE_TYPE, AlgebraicFrame, BasisGaugeTypeError,
+    BasisType, DiagGauge, ErrorBudget, ErrorCertificate, Fwht64Basis, GaugeType, IdentityBasis,
+    MonoidKind, RopeBasis, ScanGainMode, SyncEdge, UnitGauge, WitnessTier, check_add,
+    check_c0_order_monoid, check_c1_monoid, check_c2_affine_scan, check_c2_matrix_scan,
+    check_rms_norm, derive_sync_edges_from_ops, parse_scan_gain_mode,
 )
 from .bisim_rewrites import canonicalize_graph_via_egraph, fuse_epilogue_and_transfer_ops
 from .codec_algebra import (
-    ATOM_FP4_E2M1, ATOM_FP8_E4M3, ATOM_FP32, ATOM_INT4, ATOM_INT8,
-    ATOM_WIRE_BF16, ATOM_ZERO, IDENTITY_BASIS, AtomKind, BlockSplitSum, CodecAtom, CodecExpr,
-    DataDomain, DiagonalGauge, KVCacheCodec, OrthoBasis, OrthoKind, OrthoWrap, RAD_FWHT64_BASIS,
-    RecurrentCarryCodec, ResidualCode, SparseOutlierSplit, StreamLutCode,
-    SubspaceSplitSum, WireCodecExpr, antithetic_fwht64_basis, effective_bpe,
-    evaluate_codec_expr, evaluate_operator_moments, infer_wire_codec_expr, lower_expr_to_descriptor,
+    ATOM_FP4_E2M1, ATOM_FP8_E4M3, ATOM_FP32, ATOM_INT4, ATOM_INT8, ATOM_WIRE_BF16, ATOM_ZERO,
+    IDENTITY_BASIS, AtomKind, BlockSplitSum, CodecAtom, CodecExpr, DataDomain, DiagonalGauge,
+    KVCacheCodec, OrthoBasis, OrthoKind, OrthoWrap, RAD_FWHT64_BASIS, RecurrentCarryCodec,
+    ResidualCode, SparseOutlierSplit, StreamLutCode, SubspaceSplitSum, WireCodecExpr,
+    antithetic_fwht64_basis, effective_bpe, evaluate_codec_expr, evaluate_operator_moments,
+    infer_wire_codec_expr, lower_expr_to_descriptor,
 )
-from .contract_ir import (
-    EpilogueSpec, MixedTensorDomain, StreamingSoftmaxContract, TensorAtom, TensorContract,
-    row_major_strides,
-)
-from .hardware_model import (
-    ClusterGraph, DmaDriverCaps, HwOperand, NodeArch, TransportProfile, isa_engine_id, resolve_transport_profile,
-)
-from .solver_ledger import (
-    EMPTY_SOLVER_LEDGER, SCOPE_EXECUTION_BACKEND, SCOPE_LOWERING, SCOPE_VERIFICATION,
-    SolverLedger, require_solver_ledger,
-)
+from .contract_ir import EpilogueSpec, MixedTensorDomain, StreamingSoftmaxContract, TensorAtom, TensorContract, row_major_strides
+from .hardware_model import ClusterGraph, DmaDriverCaps, HwOperand, NodeArch, TransportProfile, isa_engine_id
 from .numerics_ir import (
-    IRNode, IRValue, MG_BUF_WEIGHT, MG_DTYPE_BF16, MG_DTYPE_F16, MG_DTYPE_F32,
-    MG_DTYPE_I32, MG_DTYPE_U32, MG_OP_AIR_KERNEL, MG_OP_ALLREDUCE, MG_OP_CONCAT,
-    MG_OP_CROSSING_SUM_NORM, MG_OP_CROSSING_SUM_SCONV, MG_OP_DRAFT_GATHER_GQA_FWD,
-    MG_OP_ELEMENTWISE, MG_OP_EMBEDDING, MG_OP_EP_RDMA_COMBINE, MG_OP_EP_RDMA_DISPATCH,
-    MG_OP_GATE_UP_ACT, MG_OP_GATHER_ROWS, MG_OP_HEAD_NORM_ROPE, MG_OP_HIER_SOFTMAX_REDUCE,
-    MG_OP_INKLING2_DENSE_ATTN_FWD, MG_OP_INKLING2_SPLIT_ATTN_FWD, MG_OP_KV_SDPA_DECODE,
-    MG_OP_LINEAR, MG_OP_LINEAR_DW, MG_OP_LINEAR_DX, MG_OP_LINEAR_PUBLISH,
+    IRNode, IRValue, MG_BUF_WEIGHT, MG_DTYPE_BF16, MG_DTYPE_F16, MG_DTYPE_F32, MG_DTYPE_I32,
+    MG_DTYPE_U32, MG_OP_ALLREDUCE, MG_OP_CONCAT, MG_OP_CROSSING_SUM_NORM, MG_OP_CROSSING_SUM_SCONV,
+    MG_OP_DRAFT_GATHER_GQA_FWD, MG_OP_ELEMENTWISE, MG_OP_EMBEDDING, MG_OP_EP_RDMA_COMBINE,
+    MG_OP_EP_RDMA_DISPATCH, MG_OP_GATE_UP_ACT, MG_OP_GATHER_ROWS, MG_OP_HEAD_NORM_ROPE,
+    MG_OP_HIER_SOFTMAX_REDUCE, MG_OP_INKLING2_DENSE_ATTN_FWD, MG_OP_INKLING2_SPLIT_ATTN_FWD,
+    MG_OP_KV_SDPA_DECODE, MG_OP_LINEAR, MG_OP_LINEAR_DW, MG_OP_LINEAR_DX, MG_OP_LINEAR_PUBLISH,
     MG_OP_LM_HEAD_TOPK_CE_BWD, MG_OP_LOOP_GATE_NORM, MG_OP_MOE_GROUPED_WCODEC,
     MG_OP_MOE_GROUPED_WCODEC_PUBLISH, MG_OP_MP_NORM, MG_OP_OPT_ADAMW, MG_OP_OPT_MUON_NS,
     MG_OP_PAGED_MIXED_ATTENTION, MG_OP_RECURRENT_CARRY_STEP, MG_OP_RMS_NORM,
-    MG_OP_ROUTER_SUBSPACE_ALLREDUCE, MG_OP_TRANSPOSE, MG_OP_VOCAB_ARGMAX,
-    MG_OP_WCODEC_LINEAR, MG_OP_WCODEC_LINEAR_PUBLISH, MG_OP_WEIGHT_RING_FETCH,
-    MG_OP_ZERO_F32, MeshIRGraph,
+    MG_OP_ROUTER_SUBSPACE_ALLREDUCE, MG_OP_TRANSPOSE, MG_OP_VOCAB_ARGMAX, MG_OP_WCODEC_LINEAR,
+    MG_OP_WCODEC_LINEAR_PUBLISH, MG_OP_WEIGHT_RING_FETCH, MG_OP_ZERO_F32, MeshIRGraph,
 )
+from .solver_ledger import EMPTY_SOLVER_LEDGER, SCOPE_EXECUTION_BACKEND, SCOPE_VERIFICATION, SolverLedger, require_solver_ledger
 from .tile_monoid_ir import (
-    AffineGuard, ClusterCollectiveSpec, DualViewPayloadMorphism, EpilogueNode,
-    IndirectTileDomain, LayoutMorphism, LoweringISA, MapCoordNode, MonoidFoldNode,
-    MonoidSpec, ParetoTilePlan, TensorType, TileMonoidProgram, is_apple_gpu_node,
-    lift_affine_scan_to_tile_ir, lift_contract_to_tile_ir, lift_matrix_scan_to_tile_ir,
-    lift_pointwise_to_tile_ir, lift_recurrent_carry_to_tile_ir, lift_repr_convert_to_tile_ir,
-    lift_rms_norm_to_tile_ir, lift_rope_to_tile_ir, lift_streaming_softmax_to_tile_ir,
-    lift_welford_to_tile_ir, pass_elaborate_multi_stratum_domains,
-    pass_select_pareto_tile_plans, sum_monoid,
+    AffineGuard, ClusterCollectiveSpec, DualViewPayloadMorphism, EpilogueNode, IndirectTileDomain,
+    LayoutMorphism, LoweringISA, MapCoordNode, MonoidFoldNode, MonoidSpec, ParetoTilePlan,
+    TensorType, TileMonoidProgram, is_apple_gpu_node, lift_affine_scan_to_tile_ir,
+    lift_contract_to_tile_ir, lift_matrix_scan_to_tile_ir, lift_pointwise_to_tile_ir,
+    lift_recurrent_carry_to_tile_ir, lift_repr_convert_to_tile_ir, lift_rms_norm_to_tile_ir,
+    lift_rope_to_tile_ir, lift_streaming_softmax_to_tile_ir, lift_welford_to_tile_ir,
+    pass_elaborate_multi_stratum_domains, pass_select_pareto_tile_plans, sum_monoid,
 )
 from .wave_arena_ir import (
     BufferLifetime, OpScratchSpec, PersistentStatePort, ProgramPageTableEntry, WaveArenaPlan,
@@ -80,205 +68,124 @@ from .wave_arena_ir import (
 # 1. Factored EdgeReprState & Plan Dataclasses
 # ---------------------------------------------------------------------------
 
-def _codec_leaf(expr: CodecExpr) -> CodecExpr:
-    cur: CodecExpr = expr.payload if isinstance(expr, WireCodecExpr) else expr
-    cur = cur.unwrap_transforms().core
-    if isinstance(cur, SparseOutlierSplit):
-        cur = cur.bulk.unwrap_transforms().core
-    elif isinstance(cur, BlockSplitSum) and cur.strata:
-        active = [s for s in cur.strata if int(s.width) > 0]
-        cur = (max(active, key=lambda s: int(s.width)) if active else cur.strata[0]).codec.unwrap_transforms().core
-    elif isinstance(cur, SubspaceSplitSum):
-        cur = cur.complement.unwrap_transforms().core
-    elif isinstance(cur, ResidualCode):
-        cur = cur.base.unwrap_transforms().core
-    elif isinstance(cur, RecurrentCarryCodec):
-        cur = cur.base.unwrap_transforms().core
-    elif isinstance(cur, KVCacheCodec):
-        cur = cur.hot.unwrap_transforms().core
-    if isinstance(cur, SparseOutlierSplit):
-        cur = cur.bulk.unwrap_transforms().core
-    return cur
-
-
-_ATOM_CODOMAIN_INFO: dict[AtomKind, tuple[int, str]] = {
-    AtomKind.ZERO: (0, "zero"), AtomKind.FP32: (2, "f32"), AtomKind.BF16: (0, "bf16"),
-    AtomKind.FP8_E4M3: (0, "fp8"), AtomKind.FP4_E2M1: (0, "fp4"), AtomKind.INT6: (0, "i6"),
-    AtomKind.INT4: (0, "i4"), AtomKind.LUT4_16: (0, "i4"), AtomKind.RVQ_27B: (0, "i4"),
-    AtomKind.INT8: (0, "i8"), AtomKind.STREAM_LUT_I8: (0, "i8"),
+_ATOM_CODOMAIN_INFO: dict[AtomKind, tuple[int, str, TensorAtom]] = {
+    AtomKind.ZERO: (0, "zero", TensorAtom.ZERO), AtomKind.FP32: (2, "f32", TensorAtom.FP32),
+    AtomKind.BF16: (0, "bf16", TensorAtom.BF16), AtomKind.FP8_E4M3: (0, "fp8", TensorAtom.FP8_E4M3),
+    AtomKind.FP4_E2M1: (0, "fp4", TensorAtom.NVFP4_E2M1), AtomKind.INT6: (0, "i6", TensorAtom.INT8_SYM),
+    AtomKind.INT4: (0, "i4", TensorAtom.INT4_SYM), AtomKind.LUT4_16: (0, "i4", TensorAtom.INT4_SYM),
+    AtomKind.RVQ_27B: (0, "i4", TensorAtom.INT4_SYM), AtomKind.INT8: (0, "i8", TensorAtom.INT8_SYM),
+    AtomKind.STREAM_LUT_I8: (0, "i8", TensorAtom.STREAM_LUT_I8),
 }
+_INDEX_DTYPES = frozenset({"i32", "u32", "i64"})
 
+def _sub_codec(core: CodecExpr, *, widest_stratum: bool = True) -> CodecExpr | None:
+    if isinstance(core, SparseOutlierSplit): return core.bulk
+    if isinstance(core, BlockSplitSum) and core.strata:
+        if widest_stratum:
+            active = [s for s in core.strata if int(s.width) > 0]
+            return (max(active, key=lambda s: int(s.width)) if active else core.strata[0]).codec
+        return core.strata[0].codec
+    if isinstance(core, SubspaceSplitSum): return core.complement
+    if isinstance(core, (ResidualCode, RecurrentCarryCodec)): return core.base
+    return core.hot if isinstance(core, KVCacheCodec) else None
+
+def _codec_leaf(expr: CodecExpr) -> CodecExpr:
+    cur = (expr.payload if isinstance(expr, WireCodecExpr) else expr).unwrap_transforms().core
+    if (sub := _sub_codec(cur, widest_stratum=True)) is not None: cur = sub.unwrap_transforms().core
+    return cur.bulk.unwrap_transforms().core if isinstance(cur, SparseOutlierSplit) else cur
 
 def _is_zero_codec_expr(codec: CodecExpr | None, *, is_zero_flag: bool = False) -> bool:
-    if is_zero_flag or codec == ATOM_ZERO:
-        return True
-    if codec is None:
-        return False
-    inner = codec.payload if isinstance(codec, WireCodecExpr) else codec
-    core = inner.unwrap_transforms().core
+    if is_zero_flag or codec == ATOM_ZERO: return True
+    if codec is None: return False
+    core = (codec.payload if isinstance(codec, WireCodecExpr) else codec).unwrap_transforms().core
     return core == ATOM_ZERO or (isinstance(core, CodecAtom) and core.kind == AtomKind.ZERO)
 
-
-def _decompose_codec_for_lowering(
-    codec: CodecExpr, *, is_zero: bool = False,
-) -> tuple[CodecDescriptor, OrthoBasis, bool, int, str, str, bool]:
-    zero_desc = CodecDescriptor(AtomId.ZERO, ScaleFmt.NONE, BasisKind.IDENTITY)
+def _decompose_codec_for_lowering(codec: CodecExpr, *, is_zero: bool = False) -> tuple[CodecDescriptor, OrthoBasis, bool, int, str, str, bool]:
     if _is_zero_codec_expr(codec, is_zero_flag=is_zero):
-        return (zero_desc, IDENTITY_BASIS, False, 0, "zero", "zero", False)
+        return (CodecDescriptor(AtomId.ZERO, ScaleFmt.NONE, BasisKind.IDENTITY), IDENTITY_BASIS, False, 0, "zero", "zero", False)
     inner: CodecExpr = codec.payload if isinstance(codec, WireCodecExpr) else codec
     unw = inner.unwrap_transforms()
-    bases = list(unw.ortho_bases)
-    unfolded_diag = any(not g.folded_into_norm for g in unw.gauges)
-    core: CodecExpr = unw.core
-    sub: CodecExpr | None = None
-    if isinstance(core, SparseOutlierSplit):
-        sub = core.bulk
-    elif isinstance(core, BlockSplitSum) and core.strata:
-        for st in core.strata:
-            bases.extend(st.codec.unwrap_transforms().ortho_bases)
-        sub = core.strata[0].codec
-    elif isinstance(core, SubspaceSplitSum):
-        sub = core.complement
-    elif isinstance(core, ResidualCode):
-        sub = core.base
-    elif isinstance(core, KVCacheCodec):
-        sub = core.hot
-    if sub is not None:
+    bases, unfolded_diag, core = list(unw.ortho_bases), any(not g.folded_into_norm for g in unw.gauges), unw.core
+    if isinstance(core, BlockSplitSum):
+        for st in core.strata: bases.extend(st.codec.unwrap_transforms().ortho_bases)
+    if not isinstance(core, RecurrentCarryCodec) and (sub := _sub_codec(core, widest_stratum=False)) is not None:
         su = sub.unwrap_transforms()
-        bases.extend(su.ortho_bases)
-        unfolded_diag = unfolded_diag or any(not g.folded_into_norm for g in su.gauges)
+        bases.extend(su.ortho_bases); unfolded_diag = unfolded_diag or any(not g.folded_into_norm for g in su.gauges)
         core = su.core.bulk.unwrap_transforms().core if isinstance(su.core, SparseOutlierSplit) else su.core
     had_basis = next((b for b in bases if b == RAD_FWHT64_BASIS or b.is_hadamard), None)
-    in_had = had_basis is not None
-    basis_obj = had_basis if had_basis is not None else IDENTITY_BASIS
-    desc = lower_expr_to_descriptor(inner) or lower_expr_to_descriptor(core) or CodecDescriptor(
-        AtomId.INT8_SYM if in_had else AtomId.BF16,
-        ScaleFmt.BLK64_FP16 if in_had else ScaleFmt.NONE,
-        BasisKind.FWHT64 if in_had else BasisKind.IDENTITY,
-    )
+    in_had, basis_obj = had_basis is not None, (had_basis or IDENTITY_BASIS)
+    desc = lower_expr_to_descriptor(inner) or lower_expr_to_descriptor(core) or CodecDescriptor(AtomId.INT8_SYM if in_had else AtomId.BF16, ScaleFmt.BLK64_FP16 if in_had else ScaleFmt.NONE, BasisKind.FWHT64 if in_had else BasisKind.IDENTITY)
     if isinstance(core, CodecAtom):
-        mg_dt, ec = _ATOM_CODOMAIN_INFO.get(core.kind, (0, "i8"))
+        mg_dt, ec, _ = _ATOM_CODOMAIN_INFO.get(core.kind, (0, "i8", TensorAtom.INT8_SYM))
         return (desc, basis_obj, in_had, mg_dt, ec, f"had_{ec}" if (in_had and ec != "zero") else ec, unfolded_diag)
-    if isinstance(core, StreamLutCode):
-        ec = "i8" if core.codebook_codomain == "int8" else "bf16"
-        return (desc, basis_obj, in_had, 0, ec, f"had_{ec}" if in_had else ec, unfolded_diag)
-    ec = "i8" if in_had else "bf16"
+    ec = ("i8" if core.codebook_codomain == "int8" else "bf16") if isinstance(core, StreamLutCode) else ("i8" if in_had else "bf16")
     return (desc, basis_obj, in_had, 0, ec, f"had_{ec}" if in_had else ec, unfolded_diag)
-
 
 def _propagate_antithetic_walsh_row(expr: CodecExpr, walsh_row: int) -> CodecExpr:
     wr = int(walsh_row) & 63
-    if wr == 0:
-        return expr
+    if wr == 0: return expr
     if isinstance(expr, OrthoWrap):
-        new_b = antithetic_fwht64_basis(wr, axis=expr.basis.axis) if expr.basis == RAD_FWHT64_BASIS else expr.basis
-        return dc_replace(expr, basis=new_b, inner=_propagate_antithetic_walsh_row(expr.inner, wr))
-    if isinstance(expr, DiagonalGauge):
-        return dc_replace(expr, inner=_propagate_antithetic_walsh_row(expr.inner, wr))
-    if isinstance(expr, SparseOutlierSplit):
-        return dc_replace(expr, bulk=_propagate_antithetic_walsh_row(expr.bulk, wr))
-    if isinstance(expr, BlockSplitSum):
-        return dc_replace(expr, strata=tuple(dc_replace(s, codec=_propagate_antithetic_walsh_row(s.codec, wr)) for s in expr.strata))
-    if isinstance(expr, WireCodecExpr):
-        return dc_replace(expr, payload=_propagate_antithetic_walsh_row(expr.payload, wr))
-    return expr
+        nb = antithetic_fwht64_basis(wr, axis=expr.basis.axis) if expr.basis == RAD_FWHT64_BASIS else expr.basis
+        return dc_replace(expr, basis=nb, inner=_propagate_antithetic_walsh_row(expr.inner, wr))
+    if isinstance(expr, DiagonalGauge): return dc_replace(expr, inner=_propagate_antithetic_walsh_row(expr.inner, wr))
+    if isinstance(expr, SparseOutlierSplit): return dc_replace(expr, bulk=_propagate_antithetic_walsh_row(expr.bulk, wr))
+    if isinstance(expr, BlockSplitSum): return dc_replace(expr, strata=tuple(dc_replace(s, codec=_propagate_antithetic_walsh_row(s.codec, wr)) for s in expr.strata))
+    return dc_replace(expr, payload=_propagate_antithetic_walsh_row(expr.payload, wr)) if isinstance(expr, WireCodecExpr) else expr
 
 
 @dataclass(frozen=True)
 class EdgeReprState:
-    """Compositional edge representation carrying ``(BasisType, GaugeType, CodecExpr)``."""
+    """Compositional edge representation carrying ``(BasisType, GaugeType, CodecExpr, sideband)``."""
 
     basis: BasisType = IDENTITY_BASIS_TYPE
     gauge: GaugeType = UNIT_GAUGE_TYPE
     codec: CodecExpr = ATOM_WIRE_BF16
     index_dtype: str = ""
+    sideband: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         raw_c: Any = self.codec
         if isinstance(raw_c, str):
             key = raw_c.strip().lower()
-            if key in ("i32", "u32", "i64"):
-                object.__setattr__(self, "codec", ATOM_FP32)
-                object.__setattr__(self, "index_dtype", key)
+            if key in _INDEX_DTYPES:
+                object.__setattr__(self, "codec", ATOM_FP32); object.__setattr__(self, "index_dtype", key)
             else:
-                bstr = "fwht64" if isinstance(self.basis, Fwht64Basis) else "identity"
-                object.__setattr__(self, "codec", infer_wire_codec_expr(key, -1.0, bstr))
-                if self.index_dtype and self.index_dtype not in ("i32", "u32", "i64"):
-                    object.__setattr__(self, "index_dtype", "")
+                object.__setattr__(self, "codec", infer_wire_codec_expr(key, -1.0, "fwht64" if isinstance(self.basis, Fwht64Basis) else "identity"))
+                if self.index_dtype and self.index_dtype not in _INDEX_DTYPES: object.__setattr__(self, "index_dtype", "")
+        raw_sb: Any = self.sideband
+        if not isinstance(raw_sb, tuple): object.__setattr__(self, "sideband", tuple(str(s) for s in raw_sb))
 
     @classmethod
     def from_codec(
-        cls,
-        codec: CodecExpr,
-        *,
-        basis: BasisType | None = None,
-        gauge: GaugeType | None = None,
-        is_measure_zero: bool = False,
-        index_dtype: str = "",
+        cls, codec: CodecExpr, *, basis: BasisType | None = None, gauge: GaugeType | None = None,
+        is_measure_zero: bool = False, index_dtype: str = "", sideband: tuple[str, ...] = (),
     ) -> EdgeReprState:
-        if index_dtype:
-            return cls(IDENTITY_BASIS_TYPE, UNIT_GAUGE_TYPE, ATOM_FP32, index_dtype)
-        if _is_zero_codec_expr(codec, is_zero_flag=is_measure_zero):
-            return cls(IDENTITY_BASIS_TYPE, UNIT_GAUGE_TYPE, ATOM_ZERO)
+        if index_dtype: return cls(IDENTITY_BASIS_TYPE, UNIT_GAUGE_TYPE, ATOM_FP32, index_dtype, sideband)
+        if _is_zero_codec_expr(codec, is_zero_flag=is_measure_zero): return cls(IDENTITY_BASIS_TYPE, UNIT_GAUGE_TYPE, ATOM_ZERO, "", sideband)
         _, _, in_had, _, _, _, unfolded_diag = _decompose_codec_for_lowering(codec, is_zero=False)
-        eff_basis = basis if basis is not None else (FWHT64_BASIS_TYPE if in_had else IDENTITY_BASIS_TYPE)
-        eff_gauge = gauge if gauge is not None else (DiagGauge("coded", positive=True) if unfolded_diag else UNIT_GAUGE_TYPE)
-        return cls(eff_basis, eff_gauge, codec)
+        return cls(basis if basis is not None else (FWHT64_BASIS_TYPE if in_had else IDENTITY_BASIS_TYPE), gauge if gauge is not None else (DiagGauge("coded", positive=True) if unfolded_diag else UNIT_GAUGE_TYPE), codec, "", sideband)
+
+    def with_sideband(self, *tags: str) -> EdgeReprState:
+        return dc_replace(self, sideband=tuple(dict.fromkeys((*self.sideband, *tags))))
+
+    def _leaf_info(self) -> tuple[str, TensorAtom]:
+        if self.index_dtype: return (self.index_dtype, TensorAtom.FP32)
+        leaf = _codec_leaf(self.codec)
+        if isinstance(leaf, CodecAtom):
+            _, ec, ta = _ATOM_CODOMAIN_INFO.get(leaf.kind, (0, "i4", TensorAtom.INT4_SYM))
+            return (ec, ta)
+        if isinstance(leaf, StreamLutCode): return ("i8", TensorAtom.STREAM_LUT_I8) if leaf.codebook_codomain == "int8" else ("bf16", TensorAtom.BF16)
+        return ("bf16", TensorAtom.BF16)
 
     frame = property(lambda self: AlgebraicFrame(self.basis, self.gauge))
     is_identity_basis = property(lambda self: isinstance(self.basis, IdentityBasis))
     is_fwht64 = property(lambda self: isinstance(self.basis, Fwht64Basis))
     is_rope = property(lambda self: isinstance(self.basis, RopeBasis))
     is_index = property(lambda self: bool(self.index_dtype))
-
-    @property
-    def exec_codomain(self) -> str:
-        if self.index_dtype:
-            return self.index_dtype
-        leaf = _codec_leaf(self.codec)
-        if isinstance(leaf, CodecAtom):
-            if leaf.kind is AtomKind.ZERO: return "zero"
-            if leaf.kind is AtomKind.FP32: return "f32"
-            if leaf.kind is AtomKind.BF16: return "bf16"
-            if leaf.kind is AtomKind.FP8_E4M3: return "fp8"
-            if leaf.kind is AtomKind.FP4_E2M1: return "fp4"
-            if leaf.kind is AtomKind.INT8 or leaf.kind is AtomKind.STREAM_LUT_I8: return "i8"
-            if leaf.kind is AtomKind.INT6: return "i6"
-            return "i4"
-        if isinstance(leaf, StreamLutCode):
-            return "i8" if leaf.codebook_codomain == "int8" else "bf16"
-        return "bf16"
-
-    @property
-    def codec_label(self) -> str:
-        return self.index_dtype if self.index_dtype else self.codec.label()
-
-    @property
-    def bytes_per_elem(self) -> float:
-        if self.index_dtype == "i64":
-            return 8.0
-        if self.index_dtype in ("i32", "u32"):
-            return 4.0
-        return float(effective_bpe(self.codec)) / 8.0
-
-    @property
-    def tensor_atom(self) -> TensorAtom:
-        if self.index_dtype:
-            return TensorAtom.FP32
-        leaf = _codec_leaf(self.codec)
-        if isinstance(leaf, CodecAtom):
-            if leaf.kind is AtomKind.ZERO: return TensorAtom.ZERO
-            if leaf.kind is AtomKind.FP32: return TensorAtom.FP32
-            if leaf.kind is AtomKind.BF16: return TensorAtom.BF16
-            if leaf.kind is AtomKind.FP8_E4M3: return TensorAtom.FP8_E4M3
-            if leaf.kind is AtomKind.FP4_E2M1: return TensorAtom.NVFP4_E2M1
-            if leaf.kind is AtomKind.INT8 or leaf.kind is AtomKind.INT6: return TensorAtom.INT8_SYM
-            if leaf.kind is AtomKind.STREAM_LUT_I8: return TensorAtom.STREAM_LUT_I8
-            return TensorAtom.INT4_SYM
-        if isinstance(leaf, StreamLutCode):
-            return TensorAtom.STREAM_LUT_I8 if leaf.codebook_codomain == "int8" else TensorAtom.BF16
-        return TensorAtom.BF16
-
+    codec_label = property(lambda self: self.index_dtype if self.index_dtype else self.codec.label())
+    bytes_per_elem = property(lambda self: 8.0 if self.index_dtype == "i64" else (4.0 if self.index_dtype in ("i32", "u32") else float(effective_bpe(self.codec)) / 8.0))
+    exec_codomain = property(lambda self: self._leaf_info()[0])
+    tensor_atom = property(lambda self: self._leaf_info()[1])
     is_zero = property(lambda self: not self.index_dtype and self.tensor_atom is TensorAtom.ZERO)
     is_f32 = property(lambda self: not self.index_dtype and self.tensor_atom is TensorAtom.FP32)
     is_bf16 = property(lambda self: not self.index_dtype and self.tensor_atom is TensorAtom.BF16)
@@ -289,7 +196,8 @@ class EdgeReprState:
     is_quantized = property(lambda self: not self.index_dtype and (self.is_fp8 or self.is_i8 or self.is_i6 or self.is_subbyte_4b))
 
     def pretty(self) -> str:
-        return f"({self.basis.pretty()}, {self.gauge.pretty()}, {self.exec_codomain}, {self.codec_label})"
+        sb = f", sideband={'+'.join(self.sideband)}" if self.sideband else ""
+        return f"({self.basis.pretty()}, {self.gauge.pretty()}, {self.exec_codomain}, {self.codec_label}{sb})"
 
 
 STD_F32_STATE = EdgeReprState.from_codec(ATOM_FP32)
@@ -306,70 +214,47 @@ HAD64_SEL2_I4_STATE = EdgeReprState.from_codec(OrthoWrap(RAD_FWHT64_BASIS, Spars
 STD_ZERO_STATE = EdgeReprState.from_codec(ATOM_ZERO)
 
 
-def edge_repr_state_from_codec(codec: CodecExpr, *, is_measure_zero: bool = False) -> EdgeReprState:
-    return EdgeReprState.from_codec(codec, is_measure_zero=is_measure_zero)
+def edge_repr_state_from_codec(codec: CodecExpr, *, is_measure_zero: bool = False, sideband: tuple[str, ...] = ()) -> EdgeReprState:
+    return EdgeReprState.from_codec(codec, is_measure_zero=is_measure_zero, sideband=sideband)
 
 
 def default_candidate_states_for_node(node: NodeArch) -> tuple[EdgeReprState, ...]:
-    exprs: list[CodecExpr] = [
-        ATOM_WIRE_BF16,
-        OrthoWrap(RAD_FWHT64_BASIS, ATOM_WIRE_BF16),
-    ]
-    if node.supports_mma(HwOperand.I8):
-        exprs.extend((
-            ATOM_INT8,
-            OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT8),
-        ))
-    if node.supports_mma(HwOperand.FP8):
-        exprs.extend((
-            ATOM_FP8_E4M3,
-            OrthoWrap(RAD_FWHT64_BASIS, ATOM_FP8_E4M3),
-        ))
-    if node.supports_mma(HwOperand.FP4):
-        exprs.extend((
-            ATOM_FP4_E2M1,
-            OrthoWrap(RAD_FWHT64_BASIS, ATOM_FP4_E2M1),
-        ))
+    exprs: list[CodecExpr] = [ATOM_WIRE_BF16, OrthoWrap(RAD_FWHT64_BASIS, ATOM_WIRE_BF16)]
+    for hw_op, atom in ((HwOperand.I8, ATOM_INT8), (HwOperand.FP8, ATOM_FP8_E4M3), (HwOperand.FP4, ATOM_FP4_E2M1)):
+        if node.supports_mma(hw_op):
+            exprs.extend((atom, OrthoWrap(RAD_FWHT64_BASIS, atom)))
     return tuple(EdgeReprState.from_codec(e) for e in exprs)
 
 
 @dataclass(frozen=True)
 class OpNodeLoweringChoice:
-    node_id: str
-    op_kind: str
-    input_state: EdgeReprState
-    output_state: EdgeReprState
-    plan: ParetoTilePlan | None
-    isa: LoweringISA
-    node_est_us: float
-    fused_boundary_pack: bool
+    node_id: str; op_kind: str; input_state: EdgeReprState; output_state: EdgeReprState
+    plan: ParetoTilePlan | None; isa: LoweringISA; node_est_us: float; fused_boundary_pack: bool
     tile_program: TileMonoidProgram | None = None
 
 
 @dataclass(frozen=True)
 class SeamTransition:
-    src_node: str
-    dst_node: str
-    src_state: EdgeReprState
-    dst_state: EdgeReprState
-    transition_us: float
-    fused: bool
-    reason: str
+    src_node: str; dst_node: str; src_state: EdgeReprState; dst_state: EdgeReprState
+    transition_us: float; fused: bool; reason: str
 
 
 @dataclass(frozen=True)
 class GraphLoweringPlan:
-    node_sku: str
-    choices: dict[str, OpNodeLoweringChoice]
-    seams: tuple[SeamTransition, ...]
-    total_est_us: float
-    eliminated_seam_bytes: int
-    eliminated_seam_us: float
-    _plan_cache: dict[tuple[int, EdgeReprState, EdgeReprState, tuple[str, ...]], tuple[TileMonoidProgram, ParetoTilePlan]] = field(default_factory=dict, repr=False, compare=False)
+    node_sku: str; choices: dict[str, OpNodeLoweringChoice]; seams: tuple[SeamTransition, ...]
+    total_est_us: float; eliminated_seam_bytes: int; eliminated_seam_us: float
+    _plan_cache: dict[tuple[Any, ...], tuple[TileMonoidProgram, ParetoTilePlan]] = field(default_factory=dict, repr=False, compare=False)
 
     def to_summary_dict(self) -> dict[str, Any]:
         fused = sum(1 for s in self.seams if s.fused)
-        return {"node_sku": self.node_sku, "num_nodes": len(self.choices), "num_seams": len(self.seams), "fused_seams": fused, "zero_copy_seams": sum(1 for s in self.seams if s.src_state == s.dst_state), "materialized_seams": len(self.seams) - fused, "total_est_us": round(self.total_est_us, 4), "eliminated_seam_bytes": int(self.eliminated_seam_bytes), "eliminated_seam_us": round(self.eliminated_seam_us, 4), "node_isas": {nid: ch.isa.value for nid, ch in self.choices.items()}, "node_states": {nid: {"op_kind": ch.op_kind, "input_state": ch.input_state.pretty(), "output_state": ch.output_state.pretty(), "isa": ch.isa.value, "node_est_us": round(ch.node_est_us, 4), "fused_boundary_pack": ch.fused_boundary_pack} for nid, ch in self.choices.items()}}
+        return {
+            "node_sku": self.node_sku, "num_nodes": len(self.choices), "num_seams": len(self.seams),
+            "fused_seams": fused, "zero_copy_seams": sum(1 for s in self.seams if s.src_state == s.dst_state),
+            "materialized_seams": len(self.seams) - fused, "total_est_us": round(self.total_est_us, 4),
+            "eliminated_seam_bytes": int(self.eliminated_seam_bytes), "eliminated_seam_us": round(self.eliminated_seam_us, 4),
+            "node_isas": {nid: ch.isa.value for nid, ch in self.choices.items()},
+            "node_states": {nid: {"op_kind": ch.op_kind, "input_state": ch.input_state.pretty(), "output_state": ch.output_state.pretty(), "isa": ch.isa.value, "node_est_us": round(ch.node_est_us, 4), "fused_boundary_pack": ch.fused_boundary_pack} for nid, ch in self.choices.items()},
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -377,37 +262,51 @@ class GraphLoweringPlan:
 # ---------------------------------------------------------------------------
 
 _AOT_PASSTHROUGH_OPS: frozenset[str] = frozenset()
-_LINEAR_C0_OPS = frozenset({"linear", "gemm", "wcodec_linear", "moe", "gate_up_act", "dual_contract_act", "linear_dx", "linear_dw"})
+_LINEAR_C0_OPS = frozenset({"linear", "gemm", "matmul", "bmm", "wcodec_linear", "moe", "gate_up_act", "dual_contract_act", "linear_dx", "linear_dw"})
 _ATTN_OPS = frozenset({"attention", "streaming_softmax", "online_softmax", "draft_gather_gqa_fwd"})
+_POINTWISE_BASE = frozenset({
+    "elementwise", "pointwise", "add", "c0_add", "residual_add", "bias_add", "sub", "mul",
+    "silu", "gelu", "relu", "scale", "add_scale", "res_scale", "tanh", "sigmoid", "softcap",
+    "copy", "cast", "neg", "add_const", "rsub_const",
+})
 _EPILOGUE_CAPABLE_OPS = frozenset({
     "rms_norm", "welford", "layer_norm", "swiglu", "geglu", "gate_up_act", "dual_contract_act",
-    "linear", "gemm", "wcodec_linear", "moe", "linear_dx", "linear_dw",
+    "linear", "gemm", "matmul", "bmm", "wcodec_linear", "moe", "linear_dx", "linear_dw",
     "attention", "streaming_softmax", "draft_gather_gqa_fwd",
-    "elementwise", "pointwise", "add", "c0_add", "residual_add", "bias_add", "sub", "mul",
-    "silu", "gelu", "relu", "scale", "add_scale", "res_scale", "tanh", "sigmoid", "softcap",
-    "copy", "cast", "neg",
+}) | _POINTWISE_BASE
+_NONLINEAR_COORD_OPS = frozenset({
+    "swiglu", "geglu", "silu", "gelu", "relu", "tanh", "sigmoid", "softcap", "mul",
+    "elementwise_nonlin", "bias_add", "add_const", "rsub_const",
 })
-_NONLINEAR_COORD_OPS = frozenset({"swiglu", "geglu", "silu", "gelu", "relu", "tanh", "sigmoid", "softcap", "mul", "elementwise_nonlin", "bias_add"})
 _C2_SCAN_OPS = frozenset({"c2_affine_scan", "affine_scan", "c2_diag", "c2_scalar"})
 _INDEX_MAP_OPS = frozenset({"embedding", "gather_rows", "transpose", "concat", "pack_domain", "lm_head_topk_ce_bwd", "opt_adamw", "opt_muon_ns"})
-_POINTWISE_LIFT_OPS = frozenset({
-    "elementwise", "pointwise", "add", "c0_add", "residual_add", "bias_add", "sub", "mul",
-    "silu", "gelu", "relu", "scale", "add_scale", "res_scale", "tanh", "sigmoid", "softcap",
-    "copy", "cast", "zero_f32", "neg", "swiglu", "geglu",
+_POINTWISE_LIFT_OPS = _POINTWISE_BASE | frozenset({
+    "zero_f32", "swiglu", "geglu",
     "silu_bwd", "gelu_bwd", "relu_bwd", "tanh_bwd", "sigmoid_bwd", "softcap_bwd", "swiglu_bwd", "geglu_bwd",
 })
 _MG_OP_KIND_MAP: dict[int, str] = {
-    MG_OP_LINEAR_DX: "linear_dx", MG_OP_LINEAR_DW: "linear_dw",
-    MG_OP_EMBEDDING: "embedding", MG_OP_GATHER_ROWS: "gather_rows",
-    MG_OP_TRANSPOSE: "transpose", MG_OP_CONCAT: "concat", MG_OP_ZERO_F32: "zero_f32",
-    MG_OP_ALLREDUCE: "transfer", MG_OP_ROUTER_SUBSPACE_ALLREDUCE: "transfer",
-    MG_OP_EP_RDMA_DISPATCH: "transfer", MG_OP_EP_RDMA_COMBINE: "transfer",
-    MG_OP_HIER_SOFTMAX_REDUCE: "transfer", MG_OP_WEIGHT_RING_FETCH: "transfer",
-    MG_OP_CROSSING_SUM_NORM: "transfer", MG_OP_CROSSING_SUM_SCONV: "transfer",
+    MG_OP_LINEAR_DX: "linear_dx", MG_OP_LINEAR_DW: "linear_dw", MG_OP_EMBEDDING: "embedding",
+    MG_OP_GATHER_ROWS: "gather_rows", MG_OP_TRANSPOSE: "transpose", MG_OP_CONCAT: "concat",
+    MG_OP_ZERO_F32: "zero_f32", MG_OP_ALLREDUCE: "transfer", MG_OP_ROUTER_SUBSPACE_ALLREDUCE: "transfer",
+    MG_OP_EP_RDMA_DISPATCH: "transfer", MG_OP_EP_RDMA_COMBINE: "transfer", MG_OP_HIER_SOFTMAX_REDUCE: "transfer",
+    MG_OP_WEIGHT_RING_FETCH: "transfer", MG_OP_CROSSING_SUM_NORM: "transfer", MG_OP_CROSSING_SUM_SCONV: "transfer",
     MG_OP_HEAD_NORM_ROPE: "rope", MG_OP_DRAFT_GATHER_GQA_FWD: "draft_gather_gqa_fwd",
     MG_OP_LM_HEAD_TOPK_CE_BWD: "lm_head_topk_ce_bwd", MG_OP_OPT_ADAMW: "opt_adamw", MG_OP_OPT_MUON_NS: "opt_muon_ns",
 }
-_EW_SUB_TO_KIND = {0: "add", 1: "mul", 2: "scale", 3: "add_scale", 4: "gelu", 5: "silu", 6: "relu", 7: "copy", 8: "elementwise_nonlin", 9: "res_scale", 10: "tanh", 11: "softcap", 12: "sigmoid", 13: "sub", 14: "elementwise_nonlin", 15: "elementwise_nonlin"}
+_EW_SUB_TO_KIND = {
+    0: "add", 1: "mul", 2: "scale", 3: "add_scale", 4: "gelu", 5: "silu", 6: "relu", 7: "copy",
+    8: "elementwise_nonlin", 9: "res_scale", 10: "tanh", 11: "softcap", 12: "sigmoid", 13: "sub",
+    14: "add_const", 15: "rsub_const",
+}
+_COLL_KIND_MAP: dict[str, tuple[str, str]] = {
+    "allreduce": ("all_reduce", "allreduce"), "all_reduce": ("all_reduce", "allreduce"),
+    "reduce": ("all_reduce", "allreduce"), "sum": ("all_reduce", "allreduce"),
+    "reducescatter": ("reduce_scatter", "reducescatter"), "reduce_scatter": ("reduce_scatter", "reducescatter"),
+    "allgather": ("all_gather", "allgather"), "all_gather": ("all_gather", "allgather"),
+    "alltoall": ("all_to_all", "all_to_all"), "all_to_all": ("all_to_all", "all_to_all"),
+    "bcast": ("broadcast", "broadcast"), "broadcast": ("broadcast", "broadcast"),
+    "sendrecv": ("p2p", "p2p"), "send_recv": ("p2p", "p2p"), "send": ("p2p", "p2p"), "recv": ("p2p", "p2p"), "p2p": ("p2p", "p2p"),
+}
 
 
 def _eff_dram_bytes_per_us(node: NodeArch) -> float:
@@ -449,7 +348,12 @@ def check_op_state_legality(
 
 
 def _describe_seam_change(src: EdgeReprState, dst: EdgeReprState, *, fused: bool) -> str:
-    parts = [p for p in (("enter_fwht64" if (src.is_identity_basis and dst.is_fwht64) else ("exit_fwht64" if (src.is_fwht64 and dst.is_identity_basis) else "basis_cast")) if src.basis != dst.basis else "", "gauge_scale" if src.gauge != dst.gauge else "", f"{src.exec_codomain}_to_{dst.exec_codomain}" if (src.exec_codomain != dst.exec_codomain or src.codec_label != dst.codec_label) else "") if p]
+    parts = [p for p in (
+        ("enter_fwht64" if (src.is_identity_basis and dst.is_fwht64) else ("exit_fwht64" if (src.is_fwht64 and dst.is_identity_basis) else "basis_cast")) if src.basis != dst.basis else "",
+        "gauge_scale" if src.gauge != dst.gauge else "",
+        f"{src.exec_codomain}_to_{dst.exec_codomain}" if (src.exec_codomain != dst.exec_codomain or src.codec_label != dst.codec_label) else "",
+        f"sb_{'_'.join(dst.sideband) or 'none'}" if src.sideband != dst.sideband else "",
+    ) if p]
     return f"{'fused_epilogue' if fused else 'materialized_seam'}_{'_'.join(parts)}" if parts else "zero_copy_identity_seam"
 
 
@@ -459,7 +363,8 @@ def estimate_seam_transition_us(
     consumer_gain_mode: ScanGainMode = ScanGainMode.SCALAR, consumer_monoid_kind: MonoidKind | None = None,
     consumer_scalar_norm_weight: bool = False, consumer_wire_hadamard_legal: bool = True,
 ) -> tuple[float, bool, str]:
-    if consumer_op_kind: check_op_state_legality(consumer_op_kind, dst_state, gain_mode=consumer_gain_mode, monoid_kind=consumer_monoid_kind, scalar_norm_weight=consumer_scalar_norm_weight, wire_hadamard_legal=consumer_wire_hadamard_legal)
+    if consumer_op_kind:
+        check_op_state_legality(consumer_op_kind, dst_state, gain_mode=consumer_gain_mode, monoid_kind=consumer_monoid_kind, scalar_norm_weight=consumer_scalar_norm_weight, wire_hadamard_legal=consumer_wire_hadamard_legal)
     if src_state == dst_state: return (0.0, True, "zero_copy_identity_seam")
     n_el, bw = max(1, int(num_elems)), _eff_dram_bytes_per_us(node)
     b_in, b_out = float(n_el) * src_state.bytes_per_elem, float(n_el) * dst_state.bytes_per_elem
@@ -478,91 +383,55 @@ def _seam_materialized_bytes(src: EdgeReprState, dst: EdgeReprState, num_elems: 
 
 @dataclass(frozen=True)
 class _NodeSpec:
-    idx: int
-    node_id: str
-    op_kind: str
-    batch: int
-    m: int
-    n: int
-    k: int
-    out_elems: int
-    producer_supports_fused_epilogue: bool
-    gain_mode: ScanGainMode
-    monoid_kind: MonoidKind | None
-    scalar_norm_weight: bool
-    causal: bool
-    d_k: int
-    d_v: int
-    kv_len: int
-    attached_program: TileMonoidProgram | None
-    attached_contract: TensorContract | None
-    attached_softmax: StreamingSoftmaxContract | None
-    w_is_had: bool = False
-    w_is_fp8: bool = False
-    w_is_i8: bool = False
-    w_is_fp4: bool = False
-    w_is_i4: bool = False
-    w_is_wcodec: bool = False
-    w_is_f32: bool = False
-    w_is_zero: bool = False
-    weight_codec: Any = None
-    weight_b_domain: MixedTensorDomain | None = None
-    kv_codec: Any = None
-    in_is_f32: bool = False
-    out_is_f32: bool = False
-    wire_hadamard_legal: bool = True
-    layer_idx: int = 0
+    idx: int; node_id: str; op_kind: str; batch: int; m: int; n: int; k: int; out_elems: int
+    producer_supports_fused_epilogue: bool; gain_mode: ScanGainMode; monoid_kind: MonoidKind | None
+    scalar_norm_weight: bool; causal: bool; d_k: int; d_v: int; kv_len: int
+    attached_program: TileMonoidProgram | None; attached_contract: TensorContract | None; attached_softmax: StreamingSoftmaxContract | None
+    w_is_had: bool = False; w_is_fp8: bool = False; w_is_i8: bool = False; w_is_fp4: bool = False
+    w_is_i4: bool = False; w_is_wcodec: bool = False; w_is_f32: bool = False; w_is_zero: bool = False
+    weight_codec: Any = None; weight_b_domain: MixedTensorDomain | None = None; kv_codec: Any = None
+    in_is_f32: bool = False; out_is_f32: bool = False; wire_hadamard_legal: bool = True; layer_idx: int = 0
     ir_node: IRNode | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)
 class _DataEdge:
-    src_idx: int
-    dst_idx: int
-    val_name: str
-    num_elems: int
+    src_idx: int; dst_idx: int; val_name: str; num_elems: int
 
 
 def _is_weight_value(val: IRValue | None) -> bool:
     return val is not None and (val.domain == DataDomain.WEIGHT or val.buf_kind == MG_BUF_WEIGHT)
 
 
-_MG_DTYPE_BYTES: dict[int, float] = {
-    MG_DTYPE_BF16: 2.0,
-    MG_DTYPE_F16: 2.0,
-    MG_DTYPE_F32: 4.0,
-    MG_DTYPE_I32: 4.0,
-    MG_DTYPE_U32: 4.0,
-}
+_MG_DTYPE_BYTES: dict[int, float] = {MG_DTYPE_BF16: 2.0, MG_DTYPE_F16: 2.0, MG_DTYPE_F32: 4.0, MG_DTYPE_I32: 4.0, MG_DTYPE_U32: 4.0}
 _ATOM_ID_BYTES: dict[AtomId, float] = {
-    AtomId.BF16: 2.0,
-    AtomId.FP32: 4.0,
-    AtomId.FP8_E4M3: 1.0,
-    AtomId.INT8_SYM: 1.0,
-    AtomId.STREAM_LUT_I8: 1.0,
-    AtomId.INT4_SYM: 0.5,
-    AtomId.FP4_E2M1: 0.5,
-    AtomId.LUT4_16: 0.5,
-    AtomId.ZERO: 0.0,
+    AtomId.BF16: 2.0, AtomId.FP32: 4.0, AtomId.FP8_E4M3: 1.0, AtomId.INT8_SYM: 1.0,
+    AtomId.STREAM_LUT_I8: 1.0, AtomId.INT4_SYM: 0.5, AtomId.FP4_E2M1: 0.5, AtomId.LUT4_16: 0.5, AtomId.ZERO: 0.0,
 }
 
 
 def _mg_dtype_nbytes(mg_dtype: int, codec_descriptor: Any = None) -> float:
-    if codec_descriptor is not None:
-        atom = getattr(codec_descriptor, "atom", None)
-        if atom in _ATOM_ID_BYTES:
-            return _ATOM_ID_BYTES[atom]
+    if codec_descriptor is not None and (atom := getattr(codec_descriptor, "atom", None)) in _ATOM_ID_BYTES:
+        return _ATOM_ID_BYTES[atom]
     return _MG_DTYPE_BYTES.get(int(mg_dtype), 2.0)
 
 
 def _value_elems(val: IRValue | None) -> int:
-    if val is None:
-        return 0
-    if val.shape:
-        return int(math.prod(max(1, int(d)) for d in val.shape))
+    if val is None: return 0
+    if val.shape: return int(math.prod(max(1, int(d)) for d in val.shape))
     bpe = _mg_dtype_nbytes(int(val.mg_dtype), getattr(val, "codec_descriptor", None))
     return max(0, int(round(float(val.nbytes) / bpe))) if bpe > 0.0 else 0
 
+
+_TP_KIND_ALIAS = {"streaming_softmax": "attention", "affine_scan": "c2_affine_scan", "matrix_scan": "c2_matrix_scan", "recurrent_carry": "recurrent_carry"}
+_MG_OP_POST_TP_MAP: dict[int, str] = {
+    MG_OP_WCODEC_LINEAR: "wcodec_linear", MG_OP_WCODEC_LINEAR_PUBLISH: "wcodec_linear",
+    MG_OP_MOE_GROUPED_WCODEC: "moe", MG_OP_MOE_GROUPED_WCODEC_PUBLISH: "moe",
+    MG_OP_RMS_NORM: "rms_norm", MG_OP_MP_NORM: "rms_norm", MG_OP_LOOP_GATE_NORM: "rms_norm",
+    MG_OP_GATE_UP_ACT: "gate_up_act", MG_OP_KV_SDPA_DECODE: "attention", MG_OP_PAGED_MIXED_ATTENTION: "attention",
+    MG_OP_INKLING2_DENSE_ATTN_FWD: "attention", MG_OP_INKLING2_SPLIT_ATTN_FWD: "attention",
+    MG_OP_VOCAB_ARGMAX: "c0_max", MG_OP_RECURRENT_CARRY_STEP: "recurrent_carry",
+}
 
 def _infer_op_kind(ir_node: IRNode) -> str:
     ad, k = ir_node.attrs, int(ir_node.kind)
@@ -582,18 +451,12 @@ def _infer_op_kind(ir_node: IRNode) -> str:
     if isinstance(tp := ad.get("tile_program"), TileMonoidProgram):
         tk, tm = str(tp.kind).strip().lower(), dict(tp.metadata)
         if tk == "transfer" or str(tm.get("op_family", "")).strip().lower() == "transfer": return "transfer"
-        if tk in ("streaming_softmax", "affine_scan", "matrix_scan", "recurrent_carry"): return {"streaming_softmax": "attention", "affine_scan": "c2_affine_scan", "matrix_scan": "c2_matrix_scan", "recurrent_carry": "recurrent_carry"}[tk]
+        if tk in _TP_KIND_ALIAS: return _TP_KIND_ALIAS[tk]
         if tk in ("gemm", "grouped_moe", "contract"): return "wcodec_linear" if (k in (MG_OP_WCODEC_LINEAR, MG_OP_WCODEC_LINEAR_PUBLISH) or ad.get("weight_codec") is not None) else "linear"
         if tk in ("welford", "rms_norm"): return "rms_norm"
         if tk == "pointwise" and (po := str(tm.get("op_kind", "")).strip().lower()): return po
-    if k in (MG_OP_WCODEC_LINEAR, MG_OP_WCODEC_LINEAR_PUBLISH): return "wcodec_linear"
+    if k in _MG_OP_POST_TP_MAP: return _MG_OP_POST_TP_MAP[k]
     if k in (MG_OP_LINEAR, MG_OP_LINEAR_PUBLISH): return "wcodec_linear" if ad.get("weight_codec") is not None else "linear"
-    if k in (MG_OP_MOE_GROUPED_WCODEC, MG_OP_MOE_GROUPED_WCODEC_PUBLISH): return "moe"
-    if k in (MG_OP_RMS_NORM, MG_OP_MP_NORM, MG_OP_LOOP_GATE_NORM): return "rms_norm"
-    if k == MG_OP_GATE_UP_ACT: return "gate_up_act"
-    if k in (MG_OP_KV_SDPA_DECODE, MG_OP_PAGED_MIXED_ATTENTION, MG_OP_INKLING2_DENSE_ATTN_FWD, MG_OP_INKLING2_SPLIT_ATTN_FWD): return "attention"
-    if k == MG_OP_VOCAB_ARGMAX: return "c0_max"
-    if k == MG_OP_RECURRENT_CARRY_STEP: return "recurrent_carry"
     return _EW_SUB_TO_KIND.get(int(ir_node.u[1]) if len(ir_node.u) > 1 else 0, "elementwise_nonlin") if k == MG_OP_ELEMENTWISE else "elementwise"
 
 
@@ -602,91 +465,68 @@ def _weight_codec_is_hadamard(wc: Any) -> bool:
     if isinstance(wc, WireCodecExpr): return _weight_codec_is_hadamard(wc.payload)
     if callable(unw := getattr(wc, "unwrap_transforms", None)):
         u = unw()
-        if any(b == RAD_FWHT64_BASIS or bool(getattr(b, "is_hadamard", False)) for b in getattr(u, "ortho_bases", ())):
-            return True
-        core = u.core
-        if isinstance(core, BlockSplitSum):
-            return any(_weight_codec_is_hadamard(s.codec) for s in core.strata if int(s.width) > 0)
-        if isinstance(core, SparseOutlierSplit):
-            return _weight_codec_is_hadamard(core.bulk)
-        if isinstance(core, ResidualCode):
-            return _weight_codec_is_hadamard(core.base)
+        if any(b == RAD_FWHT64_BASIS or bool(getattr(b, "is_hadamard", False)) for b in getattr(u, "ortho_bases", ())): return True
+        c = u.core
+        if isinstance(c, BlockSplitSum): return any(_weight_codec_is_hadamard(s.codec) for s in c.strata if int(s.width) > 0)
+        if isinstance(c, SparseOutlierSplit): return _weight_codec_is_hadamard(c.bulk)
+        if isinstance(c, ResidualCode): return _weight_codec_is_hadamard(c.base)
     ib = getattr(wc, "basis", None)
     return ib is not None and (ib == RAD_FWHT64_BASIS or bool(getattr(ib, "is_hadamard", False)))
 
 
 def _val_is_zero(val: IRValue | None) -> bool:
-    if val is None:
-        return False
-    ce = getattr(val, "codec_expr", None)
-    if isinstance(ce, CodecExpr) and _is_zero_codec_expr(ce):
-        return True
-    cd = getattr(val, "codec_descriptor", None)
-    return cd is not None and cd.atom == AtomId.ZERO
+    if val is None: return False
+    ce, cd = getattr(val, "codec_expr", None), getattr(val, "codec_descriptor", None)
+    return (isinstance(ce, CodecExpr) and _is_zero_codec_expr(ce)) or (cd is not None and cd.atom == AtomId.ZERO)
 
 
 def _is_non_trivial_codec_expr(expr: Any) -> bool:
-    if not isinstance(expr, CodecExpr):
-        return False
-    return not (isinstance(expr, CodecAtom) and expr.kind in (AtomKind.BF16, AtomKind.FP32))
+    return isinstance(expr, CodecExpr) and not (isinstance(expr, CodecAtom) and expr.kind in (AtomKind.BF16, AtomKind.FP32))
 
 
 def _val_is_plain_bf16(val: IRValue | None) -> bool:
-    if val is None:
-        return False
+    if val is None: return False
     ce = getattr(val, "codec_expr", None)
-    if isinstance(ce, CodecExpr):
-        return isinstance(ce, CodecAtom) and ce.kind is AtomKind.BF16
+    if isinstance(ce, CodecExpr): return isinstance(ce, CodecAtom) and ce.kind is AtomKind.BF16
     cd = getattr(val, "codec_descriptor", None)
     return True if cd is None else cd.atom == AtomId.BF16
 
 
 def _inspect_weight_repr(
-    ir_node: IRNode, values: Mapping[str, IRValue], ec: TensorContract | None,
-    tp: TileMonoidProgram | None = None,
+    ir_node: IRNode, values: Mapping[str, IRValue], ec: TensorContract | None, tp: TileMonoidProgram | None = None,
 ) -> tuple[bool, bool, bool, bool, bool, bool, bool, bool, Any, MixedTensorDomain | None]:
     w_val = (values.get(ir_node.inputs[1]) if (len(ir_node.inputs) > 1 and ir_node.inputs[1] is not None) else None) or next((values[inp] for inp in ir_node.inputs if inp is not None and _is_weight_value(values.get(inp))), None)
     w_ce = getattr(w_val, "codec_expr", None) if w_val is not None else None
     eff_tp = tp if isinstance(tp, TileMonoidProgram) else (ir_node.attrs.get("tile_program") if isinstance(ir_node.attrs.get("tile_program"), TileMonoidProgram) else None)
-    tp_wc = eff_tp.weight_codec if eff_tp is not None else None
-    wc = (
-        ir_node.attrs.get("weight_codec")
-        or ir_node.attrs.get("codec_expr")
-        or tp_wc
-        or (w_ce if _is_non_trivial_codec_expr(w_ce) else None)
-    )
+    wc = ir_node.attrs.get("weight_codec") or ir_node.attrs.get("codec_expr") or (eff_tp.weight_codec if eff_tp is not None else None) or (w_ce if _is_non_trivial_codec_expr(w_ce) else None)
     w_cd = getattr(w_val, "codec_descriptor", None) if w_val is not None else None
-    raw_b_dom: MixedTensorDomain | None = None
-    if isinstance(bd_a := ir_node.attrs.get("b_domain"), MixedTensorDomain):
-        raw_b_dom = bd_a
-    elif ec is not None and ec.b_domain is not None:
-        raw_b_dom = ec.b_domain
-    elif eff_tp is not None and len(eff_tp.inputs) >= 2:
-        raw_b_dom = eff_tp.inputs[1].domain
-    elif w_val is not None and isinstance(w_md := getattr(w_val, "mixed_domain", None), MixedTensorDomain):
-        raw_b_dom = w_md
+    raw_b_dom: MixedTensorDomain | None = (
+        ir_node.attrs["b_domain"] if isinstance(ir_node.attrs.get("b_domain"), MixedTensorDomain)
+        else (ec.b_domain if (ec is not None and ec.b_domain is not None)
+              else (eff_tp.inputs[1].domain if (eff_tp is not None and len(eff_tp.inputs) >= 2)
+                    else (w_val.mixed_domain if (w_val is not None and isinstance(getattr(w_val, "mixed_domain", None), MixedTensorDomain)) else None)))
+    )
     if _val_is_zero(w_val) or _is_zero_codec_expr(wc if isinstance(wc, CodecExpr) else None):
         return False, False, False, False, False, True, False, True, (wc if wc is not None else ATOM_ZERO), raw_b_dom
     w_b = getattr(w_val, "basis", None) if w_val is not None else None
     eff_ce = w_ce if isinstance(w_ce, CodecExpr) else (wc if isinstance(wc, CodecExpr) else None)
     w_leaf = _codec_leaf(eff_ce) if eff_ce is not None else None
     w_ak = w_leaf.kind if isinstance(w_leaf, CodecAtom) else None
-    w_is_stream_lut_i8 = isinstance(w_leaf, StreamLutCode) and w_leaf.codebook_codomain == "int8"
+    w_sl8 = isinstance(w_leaf, StreamLutCode) and w_leaf.codebook_codomain == "int8"
     w_had = bool(
         (w_val is not None and getattr(w_val, "in_hadamard_basis", False))
         or (w_b is not None and (w_b == RAD_FWHT64_BASIS or getattr(w_b, "is_hadamard", False)))
-        or ir_node.attrs.get("in_hadamard_basis", False)
-        or _weight_codec_is_hadamard(wc)
-        or _weight_codec_is_hadamard(w_ce)
+        or ir_node.attrs.get("in_hadamard_basis", False) or _weight_codec_is_hadamard(wc) or _weight_codec_is_hadamard(w_ce)
         or (w_cd is not None and w_cd.basis == BasisKind.FWHT64)
-        or (raw_b_dom is not None and any(getattr(s, "basis", "id") == "fwht64" for s in raw_b_dom.strata))
-        or (ec is not None and ec.b_domain is not None and any(getattr(s, "basis", "id") == "fwht64" for s in ec.b_domain.strata))
+        or any(getattr(s, "basis", "id") == "fwht64" for d in (raw_b_dom, ec.b_domain if ec is not None else None) if d is not None for s in d.strata)
     )
-    w_fp8 = bool(ir_node.attrs.get("fp8_scales") is not None or w_ak is AtomKind.FP8_E4M3 or (w_cd is not None and w_cd.atom == AtomId.FP8_E4M3) or (ec is not None and (ec.compute_atom == TensorAtom.FP8_E4M3 or (ec.b_domain is not None and ec.b_domain.primary_atom == TensorAtom.FP8_E4M3))))
-    w_i8 = bool(w_ak in (AtomKind.INT8, AtomKind.STREAM_LUT_I8) or w_is_stream_lut_i8 or (w_cd is not None and w_cd.atom in (AtomId.INT8_SYM, AtomId.STREAM_LUT_I8)) or (ec is not None and (ec.compute_atom in (TensorAtom.INT8_SYM, TensorAtom.STREAM_LUT_I8) or (ec.b_domain is not None and ec.b_domain.primary_atom in (TensorAtom.INT8_SYM, TensorAtom.STREAM_LUT_I8)))))
-    w_fp4 = bool(w_ak is AtomKind.FP4_E2M1 or (w_cd is not None and w_cd.atom == AtomId.FP4_E2M1) or (ec is not None and (ec.compute_atom == TensorAtom.NVFP4_E2M1 or (ec.b_domain is not None and ec.b_domain.primary_atom == TensorAtom.NVFP4_E2M1))))
-    w_i4 = bool(w_ak in (AtomKind.INT4, AtomKind.INT6, AtomKind.LUT4_16, AtomKind.RVQ_27B) or (w_cd is not None and w_cd.atom in (AtomId.INT4_SYM, AtomId.INT6_SYM, AtomId.LUT4_16, AtomId.RVQ_27B)) or (ec is not None and (ec.compute_atom == TensorAtom.INT4_SYM or (ec.b_domain is not None and ec.b_domain.primary_atom == TensorAtom.INT4_SYM))))
-    w_wc = bool(int(ir_node.kind) in (MG_OP_WCODEC_LINEAR, MG_OP_WCODEC_LINEAR_PUBLISH, MG_OP_MOE_GROUPED_WCODEC, MG_OP_MOE_GROUPED_WCODEC_PUBLISH) or wc is not None or w_is_stream_lut_i8 or (w_cd is not None and w_cd.atom not in (AtomId.BF16, AtomId.FP32, AtomId.FP8_E4M3, AtomId.INT8_SYM)))
+    ec_atoms = {a for a in (ec.compute_atom if ec is not None else None, ec.b_domain.primary_atom if (ec is not None and ec.b_domain is not None) else None) if a is not None}
+    cd_atom = w_cd.atom if w_cd is not None else None
+    w_fp8 = bool(ir_node.attrs.get("fp8_scales") is not None or w_ak is AtomKind.FP8_E4M3 or cd_atom == AtomId.FP8_E4M3 or TensorAtom.FP8_E4M3 in ec_atoms)
+    w_i8 = bool(w_ak in (AtomKind.INT8, AtomKind.STREAM_LUT_I8) or w_sl8 or cd_atom in (AtomId.INT8_SYM, AtomId.STREAM_LUT_I8) or bool(ec_atoms & {TensorAtom.INT8_SYM, TensorAtom.STREAM_LUT_I8}))
+    w_fp4 = bool(w_ak is AtomKind.FP4_E2M1 or cd_atom == AtomId.FP4_E2M1 or TensorAtom.NVFP4_E2M1 in ec_atoms)
+    w_i4 = bool(w_ak in (AtomKind.INT4, AtomKind.INT6, AtomKind.LUT4_16, AtomKind.RVQ_27B) or cd_atom in (AtomId.INT4_SYM, AtomId.INT6_SYM, AtomId.LUT4_16, AtomId.RVQ_27B) or TensorAtom.INT4_SYM in ec_atoms)
+    w_wc = bool(int(ir_node.kind) in (MG_OP_WCODEC_LINEAR, MG_OP_WCODEC_LINEAR_PUBLISH, MG_OP_MOE_GROUPED_WCODEC, MG_OP_MOE_GROUPED_WCODEC_PUBLISH) or wc is not None or w_sl8 or (cd_atom is not None and cd_atom not in (AtomId.BF16, AtomId.FP32, AtomId.FP8_E4M3, AtomId.INT8_SYM)))
     return w_had, w_fp8, w_i8, w_fp4, w_i4, w_wc, bool(w_val is not None and int(w_val.mg_dtype) == 2 and not (w_fp8 or w_i8 or w_fp4 or w_i4 or w_wc)), False, wc, raw_b_dom
 
 
@@ -712,8 +552,7 @@ def _c2_data_input(ir_node: IRNode, values: Mapping[str, IRValue]) -> IRValue | 
 
 
 def _infer_node_spec(idx: int, ir_node: IRNode, values: Mapping[str, IRValue], *, default_layer_idx: int = 0) -> _NodeSpec:
-    op_kind = _infer_op_kind(ir_node)
-    ad = ir_node.attrs
+    op_kind, ad = _infer_op_kind(ir_node), ir_node.attrs
     nid = str(ad.get("node_id", ad.get("name")) or f"n{idx}_{op_kind}")
     tp = ad.get("tile_program") if isinstance(ad.get("tile_program"), TileMonoidProgram) else None
     ec = ad.get("contract") if isinstance(ad.get("contract"), TensorContract) else None
@@ -733,9 +572,7 @@ def _infer_node_spec(idx: int, ir_node: IRNode, values: Mapping[str, IRValue], *
     else:
         ish, osh = (fin.shape if fin is not None else ()), (fout.shape if fout is not None else ())
         if op_kind in _C2_SCAN_OPS or op_kind == "recurrent_carry":
-            if op_kind == "recurrent_carry" and len(ir_node.u) >= 2:
-                m_dim = m_dim or int(ir_node.u[0])
-                n_dim = n_dim or int(ir_node.u[1])
+            if op_kind == "recurrent_carry" and len(ir_node.u) >= 2: m_dim, n_dim = m_dim or int(ir_node.u[0]), n_dim or int(ir_node.u[1])
             if len(ish) >= 3: batch, m_dim, n_dim = max(1, int(math.prod(ish[:-2]))), m_dim or int(ish[-2]), n_dim or int(ish[-1])
             elif len(ish) == 2: m_dim, n_dim = m_dim or int(ish[0]), n_dim or int(ish[1])
             k_dim = n_dim if op_kind == "recurrent_carry" else m_dim
@@ -761,10 +598,8 @@ def _infer_node_spec(idx: int, ir_node: IRNode, values: Mapping[str, IRValue], *
                 k_dim = k_dim or int(ish[-1])
             if len(osh) >= 2: n_dim, m_dim = n_dim or int(osh[-1]), m_dim or int(math.prod(osh[:-1]))
 
-    batch, m_dim = max(1, batch), max(1, m_dim or 64)
-    k_dim = max(1, k_dim or n_dim or 256)
-    n_dim = max(1, n_dim or k_dim)
-    kv_len = max(1, kv_len or m_dim) if op_kind in _ATTN_OPS else kv_len
+    batch, m_dim, k_dim = max(1, batch), max(1, m_dim or 64), max(1, k_dim or n_dim or 256)
+    n_dim, kv_len = max(1, n_dim or k_dim), (max(1, kv_len or m_dim) if op_kind in _ATTN_OPS else kv_len)
     out_elems = _value_elems(fout) or (batch * m_dim * n_dim)
     mk = ad.get("monoid_kind") if isinstance(ad.get("monoid_kind"), MonoidKind) else None
     ep_flag = ad.get("producer_supports_fused_epilogue")
@@ -774,12 +609,7 @@ def _infer_node_spec(idx: int, ir_node: IRNode, values: Mapping[str, IRValue], *
         w_bdom = MixedTensorDomain.from_codec_expr(wc, k_dim)
     kvc = ad.get("kv_codec") or (tp.kv_codec if tp is not None else None)
     if kvc is None and op_kind in _ATTN_OPS:
-        for inp in ir_node.inputs[1:]:
-            if inp is not None and (iv := values.get(inp)) is not None:
-                ce_kv = getattr(iv, "codec_expr", None)
-                if isinstance(ce_kv, KVCacheCodec) or (_is_non_trivial_codec_expr(ce_kv) and iv.domain in (DataDomain.KV_HOT, DataDomain.KV_COLD)):
-                    kvc = ce_kv
-                    break
+        kvc = next((ce_kv for inp in ir_node.inputs[1:] if inp is not None and (iv := values.get(inp)) is not None and (ce_kv := getattr(iv, "codec_expr", None)) is not None and (isinstance(ce_kv, KVCacheCodec) or (_is_non_trivial_codec_expr(ce_kv) and iv.domain in (DataDomain.KV_HOT, DataDomain.KV_COLD)))), None)
     in_f32 = bool((fin is not None and int(fin.mg_dtype) == 2) or (fin is None and int(ir_node.mg_dtype) == 2))
     out_f32 = bool((fout is not None and int(fout.mg_dtype) == 2) or (fout is None and int(ir_node.mg_dtype) == 2))
     wire_had = bool(ad["egraph_wire_hadamard_legal"]) if "egraph_wire_hadamard_legal" in ad else not (mk in (MonoidKind.C0_MAX, MonoidKind.C0_MIN) or str(ad.get("monoid_kind", ad.get("monoid", ""))).strip().lower() in ("c0_max", "c0_min", "max", "min"))
@@ -789,22 +619,18 @@ def _infer_node_spec(idx: int, ir_node: IRNode, values: Mapping[str, IRValue], *
 
 
 def _infer_specs_for_graph(ir_graph: MeshIRGraph) -> list[_NodeSpec]:
-    specs: list[_NodeSpec] = []
-    contract_depth = 0
+    specs, cdepth = [], 0
     for i, nd in enumerate(ir_graph.nodes):
-        ok = _infer_op_kind(nd)
-        is_c = ok in _LINEAR_C0_OPS
-        sp = _infer_node_spec(i, nd, ir_graph.values, default_layer_idx=contract_depth if is_c else 0)
-        if is_c:
-            contract_depth += 1
-        specs.append(sp)
+        is_c = _infer_op_kind(nd) in _LINEAR_C0_OPS
+        specs.append(_infer_node_spec(i, nd, ir_graph.values, default_layer_idx=cdepth if is_c else 0))
+        if is_c: cdepth += 1
     return specs
 
 
 def _solve_program_and_plan(prog: TileMonoidProgram, node: NodeArch, *, engine_id: str | None = None) -> tuple[TileMonoidProgram, ParetoTilePlan]:
-    elab = pass_elaborate_multi_stratum_domains(prog, node)
-    solved = pass_select_pareto_tile_plans(elab, node, engine_id=engine_id)
-    if solved.selected_plan is None: raise RuntimeError(f"pass_select_pareto_tile_plans returned no plan for {prog.name!r} (engine={engine_id!r}) on {node.sku_id!r}")
+    solved = pass_select_pareto_tile_plans(pass_elaborate_multi_stratum_domains(prog, node), node, engine_id=engine_id)
+    if solved.selected_plan is None:
+        raise RuntimeError(f"pass_select_pareto_tile_plans returned no plan for {prog.name!r} (engine={engine_id!r}) on {node.sku_id!r}")
     return solved, solved.selected_plan
 
 
@@ -817,157 +643,78 @@ def _build_vector_tile_program(name: str, batch: int, m: int, n: int, in_atom: T
 
 def _rms_epilogue_and_atom(out_state: EdgeReprState, epilogue_ops: tuple[str, ...]) -> tuple[tuple[str, ...], TensorAtom]:
     ep_k = tuple(str(e).strip().lower() for e in epilogue_ops if str(e).strip())
-    if "quant_i8" in ep_k or out_state.is_i8: return (ep_k if "quant_i8" in ep_k else (*ep_k, "quant_i8"), TensorAtom.INT8_SYM)
-    if "quant_fp8" in ep_k or out_state.is_fp8: return (ep_k if "quant_fp8" in ep_k else (*ep_k, "quant_fp8"), TensorAtom.FP8_E4M3)
-    if "quant_fp4" in ep_k or out_state.exec_codomain == "fp4": return (ep_k if "quant_fp4" in ep_k else (*ep_k, "quant_fp4"), TensorAtom.NVFP4_E2M1)
-    if "quant_i4" in ep_k or out_state.exec_codomain == "i4": return (ep_k if "quant_i4" in ep_k else (*ep_k, "quant_i4"), TensorAtom.INT4_SYM)
+    for tag, cond, atom in (("quant_i8", out_state.is_i8, TensorAtom.INT8_SYM), ("quant_fp8", out_state.is_fp8, TensorAtom.FP8_E4M3), ("quant_fp4", out_state.exec_codomain == "fp4", TensorAtom.NVFP4_E2M1), ("quant_i4", out_state.exec_codomain == "i4", TensorAtom.INT4_SYM)):
+        if tag in ep_k or cond: return (ep_k if tag in ep_k else (*ep_k, tag), atom)
     return ep_k, out_state.tensor_atom
 
-
-_PRESERVED_META_KEYS: tuple[str, ...] = (
-    "direct_ring_publish", "publish_mode", "skip_fwht", "act_codomain",
-    "transfer_mode", "wire_codec", "wire_codec_expr",
-    "indirect_grid_edge", "indirect_edge", "indirect_offset_bytes",
-    "indirect_max_grid", "predicate_edge", "ragged_offsets_edge",
-    "indirect_grid_spec",
-)
 _INTERNAL_PRESERVE_SKIP_KEYS: frozenset[str] = frozenset({
-    "contract", "tile_program", "streaming_softmax", "streaming_softmax_splitkv",
-    "weight_codec", "kv_codec", "codec_expr", "indirect_domain",
-    "dual_view_kv", "dual_view_morphism", "collective_spec",
-    "selected_plan", "solver_plan", "pareto_frontier",
-    "b_domain", "a_domain", "ops", "epilogue_ops", "epilogue_op_kinds",
+    "contract", "tile_program", "streaming_softmax", "streaming_softmax_splitkv", "weight_codec", "kv_codec", "codec_expr",
+    "indirect_domain", "dual_view_kv", "dual_view_morphism", "collective_spec", "selected_plan", "solver_plan",
+    "pareto_frontier", "b_domain", "a_domain", "ops", "epilogue_ops", "epilogue_op_kinds",
 })
 _STALE_TP_META_SKIP_KEYS: frozenset[str] = frozenset({
-    "k_raw", "has_perm", "trans_a", "trans_b", "split_stage", "split_factor",
-    "split_axis", "split_chunk", "split_domain_extent", "split_partition_ranges",
-    "deferred_epilogue", "src_basis", "dst_basis", "src_codomain", "dst_codomain",
-    "src_gauge", "dst_gauge", "needs_fwht", "needs_gauge", "needs_quant",
-    "antithetic_basis", "ortho_wrap", "walsh_row",
+    "k_raw", "has_perm", "trans_a", "trans_b", "split_stage", "split_factor", "split_axis", "split_chunk",
+    "split_domain_extent", "split_partition_ranges", "deferred_epilogue", "src_basis", "dst_basis", "src_codomain",
+    "dst_codomain", "src_gauge", "dst_gauge", "needs_fwht", "needs_gauge", "needs_quant", "antithetic_basis", "ortho_wrap", "walsh_row",
 })
-_PUBLISH_MG_OPS = frozenset({
-    MG_OP_LINEAR_PUBLISH, MG_OP_WCODEC_LINEAR_PUBLISH, MG_OP_MOE_GROUPED_WCODEC_PUBLISH,
-})
-
+_PUBLISH_MG_OPS = frozenset({MG_OP_LINEAR_PUBLISH, MG_OP_WCODEC_LINEAR_PUBLISH, MG_OP_MOE_GROUPED_WCODEC_PUBLISH})
+_TP_NONE_FIELDS = ("weight_codec", "kv_codec", "indirect_domain", "dual_view_kv", "collective_spec", "fabric_schedule")
 
 def _resolve_preserved_attrs(spec: _NodeSpec, in_state: EdgeReprState) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Collect preserved TileMonoidProgram fields and all non-internal metadata from node attrs & attached_program."""
-    ad = spec.ir_node.attrs if spec.ir_node is not None else {}
-    tp = spec.attached_program
-    tm = dict(tp.metadata) if tp is not None else {}
-    fields: dict[str, Any] = {}
-    wc = spec.weight_codec if spec.weight_codec is not None else (tp.weight_codec if tp is not None else None)
-    if wc is not None:
-        fields["weight_codec"] = wc
-    kvc = spec.kv_codec if spec.kv_codec is not None else (ad.get("kv_codec") or (tp.kv_codec if tp is not None else None))
-    if kvc is not None:
-        fields["kv_codec"] = kvc
-    raw_ind = ad.get("indirect_domain")
-    ind_dom = raw_ind if isinstance(raw_ind, IndirectTileDomain) else (tp.indirect_domain if tp is not None else None)
-    if ind_dom is not None:
-        fields["indirect_domain"] = ind_dom
+    ad, tp = (spec.ir_node.attrs if spec.ir_node is not None else {}), spec.attached_program
     raw_dv = ad.get("dual_view_kv", ad.get("dual_view_morphism"))
-    dv_kv = raw_dv if isinstance(raw_dv, DualViewPayloadMorphism) else (tp.dual_view_kv if tp is not None else None)
-    if dv_kv is not None:
-        fields["dual_view_kv"] = dv_kv
-    raw_coll = ad.get("collective_spec")
-    coll = raw_coll if isinstance(raw_coll, ClusterCollectiveSpec) else (tp.collective_spec if tp is not None else None)
-    if coll is not None:
-        fields["collective_spec"] = coll
+    fields: dict[str, Any] = {k: v for k, v in (
+        ("weight_codec", spec.weight_codec if spec.weight_codec is not None else (tp.weight_codec if tp is not None else None)),
+        ("kv_codec", spec.kv_codec if spec.kv_codec is not None else (ad.get("kv_codec") or (tp.kv_codec if tp is not None else None))),
+        ("indirect_domain", ad.get("indirect_domain") if isinstance(ad.get("indirect_domain"), IndirectTileDomain) else (tp.indirect_domain if tp is not None else None)),
+        ("dual_view_kv", raw_dv if isinstance(raw_dv, DualViewPayloadMorphism) else (tp.dual_view_kv if tp is not None else None)),
+        ("collective_spec", ad.get("collective_spec") if isinstance(ad.get("collective_spec"), ClusterCollectiveSpec) else (tp.collective_spec if tp is not None else None)),
+    ) if v is not None}
     if tp is not None:
-        if tp.collective_schedule:
-            fields["collective_schedule"] = tp.collective_schedule
-        if tp.fabric_schedule is not None:
-            fields["fabric_schedule"] = tp.fabric_schedule
-        if float(tp.est_exposed_comm_us) != 0.0:
-            fields["est_exposed_comm_us"] = float(tp.est_exposed_comm_us)
-        if tp.arch_name:
-            fields["arch_name"] = tp.arch_name
-
+        if tp.collective_schedule: fields["collective_schedule"] = tp.collective_schedule
+        if tp.fabric_schedule is not None: fields["fabric_schedule"] = tp.fabric_schedule
+        if float(tp.est_exposed_comm_us) != 0.0: fields["est_exposed_comm_us"] = float(tp.est_exposed_comm_us)
+        if tp.arch_name: fields["arch_name"] = tp.arch_name
     meta_out: dict[str, Any] = {}
-    for mk, mv in tm.items():
-        ks = str(mk)
-        if ks.startswith("_") or ks in _INTERNAL_PRESERVE_SKIP_KEYS or ks in _STALE_TP_META_SKIP_KEYS:
-            continue
-        if mv is not None and (not isinstance(mv, str) or mv.strip()):
-            meta_out[ks] = mv
-    for mk, mv in ad.items():
-        ks = str(mk)
-        if ks.startswith("_") or ks in _INTERNAL_PRESERVE_SKIP_KEYS:
-            continue
-        if mv is not None and (not isinstance(mv, str) or mv.strip()):
-            meta_out[ks] = mv
-    if "direct_ring_publish" not in meta_out:
-        if str(meta_out.get("publish_mode", "")).strip().upper() == "DIRECT_RING" or (
-            spec.ir_node is not None and int(spec.ir_node.kind) in _PUBLISH_MG_OPS
-        ):
-            meta_out["direct_ring_publish"] = True
-    if "act_codomain" in meta_out and isinstance(meta_out["act_codomain"], str):
-        meta_out["act_codomain"] = meta_out["act_codomain"].strip().lower()
-    if in_state.is_fwht64:
-        meta_out["skip_fwht"] = True
+    for src, skip in ((dict(tp.metadata) if tp is not None else {}, _INTERNAL_PRESERVE_SKIP_KEYS | _STALE_TP_META_SKIP_KEYS), (ad, _INTERNAL_PRESERVE_SKIP_KEYS)):
+        for mk, mv in src.items():
+            ks = str(mk)
+            if not ks.startswith("_") and ks not in skip and mv is not None and (not isinstance(mv, str) or mv.strip()): meta_out[ks] = mv
+    if "direct_ring_publish" not in meta_out and (str(meta_out.get("publish_mode", "")).strip().upper() == "DIRECT_RING" or (spec.ir_node is not None and int(spec.ir_node.kind) in _PUBLISH_MG_OPS)):
+        meta_out["direct_ring_publish"] = True
+    if isinstance(meta_out.get("act_codomain"), str): meta_out["act_codomain"] = meta_out["act_codomain"].strip().lower()
+    if in_state.is_fwht64: meta_out["skip_fwht"] = True
     return fields, meta_out
 
-
-def _apply_preserved_program_fields(
-    prog: TileMonoidProgram, spec: _NodeSpec, in_state: EdgeReprState, *, extra_meta: Mapping[str, Any] | None = None,
-) -> TileMonoidProgram:
+def _apply_preserved_program_fields(prog: TileMonoidProgram, spec: _NodeSpec, in_state: EdgeReprState, *, extra_meta: Mapping[str, Any] | None = None) -> TileMonoidProgram:
     fields, pmeta = _resolve_preserved_attrs(spec, in_state)
-    upd: dict[str, Any] = {}
-    if prog.weight_codec is None and "weight_codec" in fields:
-        upd["weight_codec"] = fields["weight_codec"]
-    if prog.kv_codec is None and "kv_codec" in fields:
-        upd["kv_codec"] = fields["kv_codec"]
-    if prog.indirect_domain is None and "indirect_domain" in fields:
-        upd["indirect_domain"] = fields["indirect_domain"]
-    if prog.dual_view_kv is None and "dual_view_kv" in fields:
-        upd["dual_view_kv"] = fields["dual_view_kv"]
-    if prog.collective_spec is None and "collective_spec" in fields:
-        upd["collective_spec"] = fields["collective_spec"]
-    if not prog.collective_schedule and "collective_schedule" in fields:
-        upd["collective_schedule"] = fields["collective_schedule"]
-    if prog.fabric_schedule is None and "fabric_schedule" in fields:
-        upd["fabric_schedule"] = fields["fabric_schedule"]
-    if float(prog.est_exposed_comm_us) == 0.0 and "est_exposed_comm_us" in fields:
-        upd["est_exposed_comm_us"] = fields["est_exposed_comm_us"]
-    if not prog.arch_name and "arch_name" in fields:
-        upd["arch_name"] = fields["arch_name"]
-    cur_meta = dict(prog.metadata)
-    merged_meta = dict(cur_meta)
+    upd: dict[str, Any] = {f: fields[f] for f in _TP_NONE_FIELDS if getattr(prog, f) is None and f in fields}
+    if not prog.collective_schedule and "collective_schedule" in fields: upd["collective_schedule"] = fields["collective_schedule"]
+    if float(prog.est_exposed_comm_us) == 0.0 and "est_exposed_comm_us" in fields: upd["est_exposed_comm_us"] = fields["est_exposed_comm_us"]
+    if not prog.arch_name and "arch_name" in fields: upd["arch_name"] = fields["arch_name"]
+    cur_meta = dict(prog.metadata); merged = dict(cur_meta)
     for k, v in pmeta.items():
         if k == "skip_fwht":
-            if bool(v) or k not in merged_meta:
-                merged_meta[k] = bool(v)
-        elif k not in merged_meta:
-            merged_meta[k] = v
-    if extra_meta:
-        merged_meta.update(extra_meta)
-    if merged_meta != cur_meta:
-        upd["metadata"] = tuple(merged_meta.items())
-        if prog.selected_plan is not None and merged_meta.get("skip_fwht") != cur_meta.get("skip_fwht"):
-            upd["selected_plan"] = None
+            if bool(v) or k not in merged: merged[k] = bool(v)
+        elif k not in merged: merged[k] = v
+    if extra_meta: merged.update(extra_meta)
+    if merged != cur_meta:
+        upd["metadata"] = tuple(merged.items())
+        if prog.selected_plan is not None and merged.get("skip_fwht") != cur_meta.get("skip_fwht"): upd["selected_plan"] = None
     return dc_replace(prog, **upd) if upd else prog
 
 
 def _can_reuse_attached_program(spec: _NodeSpec, in_state: EdgeReprState, out_state: EdgeReprState, epilogue_ops: tuple[str, ...] = ()) -> bool:
     tp = spec.attached_program
-    if tp is None or tp.weight_codec != spec.weight_codec: return False
-    if spec.kv_codec is not None and tp.kv_codec != spec.kv_codec: return False
+    if tp is None or tp.weight_codec != spec.weight_codec or (spec.kv_codec is not None and tp.kv_codec != spec.kv_codec): return False
     kind, tk, tm = spec.op_kind, str(tp.kind).strip().lower(), dict(tp.metadata)
-    tf = str(tm.get("op_family", "")).strip().lower()
-    ad = spec.ir_node.attrs if spec.ir_node is not None else {}
-    if "direct_ring_publish" in ad and bool(tm.get("direct_ring_publish", False)) != bool(ad["direct_ring_publish"]):
-        return False
-    if "act_codomain" in ad and str(ad["act_codomain"]).strip().lower() != str(tm.get("act_codomain", "")).strip().lower():
+    tf, ad = str(tm.get("op_family", "")).strip().lower(), (spec.ir_node.attrs if spec.ir_node is not None else {})
+    if ("direct_ring_publish" in ad and bool(tm.get("direct_ring_publish", False)) != bool(ad["direct_ring_publish"])) or ("act_codomain" in ad and str(ad["act_codomain"]).strip().lower() != str(tm.get("act_codomain", "")).strip().lower()):
         return False
     if kind in _LINEAR_C0_OPS:
         if (tk not in ("gemm", "grouped_moe", "contract") and tf not in ("gemm", "gate_up_act", "moe")) or (kind == "linear_dx" and (bool(tm.get("trans_a", False)) or bool(tm.get("trans_b", True)))) or (kind == "linear_dw" and (not bool(tm.get("trans_a", False)) or bool(tm.get("trans_b", True)))): return False
-        want_act = str(ad.get("act", ad.get("act_kind", ""))).strip().lower()
-        tp_act = str(dict(tp.epilogue.params).get("act", "")).strip().lower()
-        if want_act != tp_act: return False
-        if (spec.layer_idx & 63) != int(tm.get("walsh_row", 0)): return False
-        if spec.weight_b_domain is not None and len(tp.inputs) >= 2 and tp.inputs[1].domain != spec.weight_b_domain:
-            return False
+        if str(ad.get("act", ad.get("act_kind", ""))).strip().lower() != str(dict(tp.epilogue.params).get("act", "")).strip().lower() or (spec.layer_idx & 63) != int(tm.get("walsh_row", 0)): return False
+        if spec.weight_b_domain is not None and len(tp.inputs) >= 2 and tp.inputs[1].domain != spec.weight_b_domain: return False
     if kind in _ATTN_OPS and tk not in ("streaming_softmax", "paged_attention") and tf != "attention": return False
     if kind in _C2_SCAN_OPS and (tk != "affine_scan" or bool(tp.monoid.is_block_scalar_gain) != (spec.gain_mode is ScanGainMode.SCALAR)): return False
     if (kind == "recurrent_carry" and tk != "recurrent_carry") or (kind in ("c2_matrix_scan", "matrix_scan") and tk != "matrix_scan") or (kind == "rms_norm" and tk != "rms_norm") or (kind in ("welford", "layer_norm") and tk not in ("rms_norm", "welford") and tf != "rms_norm") or (kind == "rope" and tk != "rope") or (kind in _POINTWISE_LIFT_OPS and tk != "pointwise") or (kind == "transfer" and tk != "transfer" and tf != "transfer"): return False
@@ -984,80 +731,39 @@ def _can_reuse_attached_program(spec: _NodeSpec, in_state: EdgeReprState, out_st
 
 
 def _resolve_b_domain_for_linear(spec: _NodeSpec, a_dom: MixedTensorDomain, eff_wc: Any) -> MixedTensorDomain:
-    if spec.weight_b_domain is not None and int(spec.weight_b_domain.effective_k_raw) == int(spec.k):
-        return spec.weight_b_domain
-    if isinstance(eff_wc, CodecExpr) and not spec.w_is_zero:
-        return MixedTensorDomain.from_codec_expr(eff_wc, spec.k)
-    if spec.op_kind == "linear_dw":
-        return a_dom
+    if spec.weight_b_domain is not None and int(spec.weight_b_domain.effective_k_raw) == int(spec.k): return spec.weight_b_domain
+    if isinstance(eff_wc, CodecExpr) and not spec.w_is_zero: return MixedTensorDomain.from_codec_expr(eff_wc, spec.k)
+    if spec.op_kind == "linear_dw": return a_dom
     wb = "fwht64" if spec.w_is_had else "id"
-    if spec.w_is_f32:
-        return MixedTensorDomain.uniform(spec.k, TensorAtom.FP32, basis=wb)
-    if spec.w_is_fp8:
-        return MixedTensorDomain.uniform(spec.k, TensorAtom.FP8_E4M3, basis=wb)
-    if spec.w_is_i8:
-        return MixedTensorDomain.uniform(spec.k, TensorAtom.INT8_SYM, basis=wb)
-    if spec.w_is_fp4:
-        return MixedTensorDomain.uniform(spec.k, TensorAtom.NVFP4_E2M1, basis=wb)
-    if spec.w_is_i4:
-        return MixedTensorDomain.uniform(spec.k, TensorAtom.INT4_SYM, basis=wb)
-    return MixedTensorDomain.uniform(spec.k, TensorAtom.BF16, basis=wb)
+    atom = TensorAtom.FP32 if spec.w_is_f32 else (TensorAtom.FP8_E4M3 if spec.w_is_fp8 else (TensorAtom.INT8_SYM if spec.w_is_i8 else (TensorAtom.NVFP4_E2M1 if spec.w_is_fp4 else (TensorAtom.INT4_SYM if spec.w_is_i4 else TensorAtom.BF16))))
+    return MixedTensorDomain.uniform(spec.k, atom, basis=wb)
 
 
 def _build_transfer_tile_program(spec: _NodeSpec, in_state: EdgeReprState, out_state: EdgeReprState) -> TileMonoidProgram:
     ad = spec.ir_node.attrs if spec.ir_node is not None else {}
     ir_kind = int(spec.ir_node.kind) if spec.ir_node is not None else MG_OP_ALLREDUCE
     raw_ck = ad.get("collective_kind") or (ad.get("collective") if isinstance(ad.get("collective"), str) else None) or (ad.get("transfer_edge") if isinstance(ad.get("transfer_edge"), str) else None) or ""
-    ck_low = str(raw_ck).strip().lower()
-    if ck_low in ("allreduce", "all_reduce", "reduce", "sum"):
-        ck = "all_reduce"
-    elif ck_low in ("reducescatter", "reduce_scatter"):
-        ck = "reduce_scatter"
-    elif ck_low in ("allgather", "all_gather"):
-        ck = "all_gather"
-    elif ck_low in ("alltoall", "all_to_all"):
-        ck = "all_to_all"
-    elif ck_low in ("bcast", "broadcast"):
-        ck = "broadcast"
-    elif ck_low in ("sendrecv", "send_recv", "send", "recv", "p2p"):
-        ck = "p2p"
-    elif ir_kind in (MG_OP_ALLREDUCE, MG_OP_CROSSING_SUM_NORM, MG_OP_ROUTER_SUBSPACE_ALLREDUCE):
-        ck = "all_reduce"
-    elif ir_kind == MG_OP_EP_RDMA_DISPATCH:
-        ck = "all_to_all"
-    elif ir_kind == MG_OP_EP_RDMA_COMBINE:
-        ck = "reduce_scatter"
-    else:
-        ck = "p2p"
+    ck_pair = _COLL_KIND_MAP.get(str(raw_ck).strip().lower())
+    if ck_pair is not None: ck = ck_pair[0]
+    elif ir_kind in (MG_OP_ALLREDUCE, MG_OP_CROSSING_SUM_NORM, MG_OP_ROUTER_SUBSPACE_ALLREDUCE): ck = "all_reduce"
+    elif ir_kind == MG_OP_EP_RDMA_DISPATCH: ck = "all_to_all"
+    elif ir_kind == MG_OP_EP_RDMA_COMBINE: ck = "reduce_scatter"
+    else: ck = "p2p"
     is_red = ck in ("all_reduce", "reduce_scatter")
     ws = max(1, int(ad.get("world_size", ad.get("tp_size", 2 if ir_kind in (MG_OP_ALLREDUCE, MG_OP_ROUTER_SUBSPACE_ALLREDUCE, MG_OP_EP_RDMA_DISPATCH, MG_OP_EP_RDMA_COMBINE) else 1)) or 1))
     ia, oa = in_state.tensor_atom, out_state.tensor_atom
-    in_bt = "fwht64" if in_state.is_fwht64 else "id"
-    out_bt = "fwht64" if out_state.is_fwht64 else "id"
     r_dim, c_dim = max(1, spec.batch * spec.m), max(1, spec.n)
     wc = str(ad.get("wire_codec", ad.get("wire_mode", in_state.exec_codomain))).strip()
-    if isinstance(ad.get("wire_codec_expr"), CodecExpr):
-        wce = ad["wire_codec_expr"]
-    elif ("wire_codec" in ad or "wire_mode" in ad) and wc:
-        wc_low = wc.lower()
-        wce = infer_wire_codec_expr(wc_low, -1.0, "fwht64" if ("had" in wc_low or in_state.is_fwht64) else "id")
-    else:
-        wce = in_state.codec
-    t_in = TensorType("X", (1, r_dim, c_dim), MixedTensorDomain.uniform(c_dim, ia, basis=in_bt), LayoutMorphism((1, r_dim, c_dim), (r_dim * c_dim, c_dim, 1), elem_bytes=4 if ia is TensorAtom.FP32 else (2 if ia is TensorAtom.BF16 else 1)))
-    t_out = TensorType("Y", (1, r_dim, c_dim), MixedTensorDomain.uniform(c_dim, oa, basis=out_bt), LayoutMorphism((1, r_dim, c_dim), (r_dim * c_dim, c_dim, 1), elem_bytes=4 if oa is TensorAtom.FP32 else (2 if oa is TensorAtom.BF16 else 1)))
-    meta: tuple[tuple[str, Any], ...] = (
-        ("op_family", "transfer"),
-        ("collective_kind", ck),
-        ("wire_codec", wc),
-        ("wire_codec_expr", wce),
-        ("world_size", ws),
-        ("is_linear_homomorphic", spec.wire_hadamard_legal if is_red else True),
-    )
+    if isinstance(ad.get("wire_codec_expr"), CodecExpr): wce = ad["wire_codec_expr"]
+    elif ("wire_codec" in ad or "wire_mode" in ad) and wc: wce = infer_wire_codec_expr(wc.lower(), -1.0, "fwht64" if ("had" in wc.lower() or in_state.is_fwht64) else "id")
+    else: wce = in_state.codec
+    t_in = TensorType("X", (1, r_dim, c_dim), MixedTensorDomain.uniform(c_dim, ia, basis="fwht64" if in_state.is_fwht64 else "id"), LayoutMorphism((1, r_dim, c_dim), (r_dim * c_dim, c_dim, 1), elem_bytes=4 if ia is TensorAtom.FP32 else (2 if ia is TensorAtom.BF16 else 1)))
+    t_out = TensorType("Y", (1, r_dim, c_dim), MixedTensorDomain.uniform(c_dim, oa, basis="fwht64" if out_state.is_fwht64 else "id"), LayoutMorphism((1, r_dim, c_dim), (r_dim * c_dim, c_dim, 1), elem_bytes=4 if oa is TensorAtom.FP32 else (2 if oa is TensorAtom.BF16 else 1)))
+    meta: tuple[tuple[str, Any], ...] = (("op_family", "transfer"), ("collective_kind", ck), ("wire_codec", wc), ("wire_codec_expr", wce), ("world_size", ws), ("is_linear_homomorphic", spec.wire_hadamard_legal if is_red else True))
     mon = sum_monoid(r_dim, c_dim) if is_red else MonoidSpec(ALGEBRA_REGISTRY[RED_SUM_F32], "overwrite", ("out",), ((r_dim, c_dim),), 0, True, False)
     fold = MonoidFoldNode(f"{spec.node_id}_fold", "rank_blk", ws if is_red else 1, 1, mon, (MapCoordNode(f"{spec.node_id}_map", "X", ("row_idx", "col_idx"), "transfer", meta, AffineGuard.bounds(c_dim)),))
     ep = EpilogueNode(f"{spec.node_id}_ep", ("acc",) if is_red else ("out",), "transfer_epilogue", meta, t_out)
-    prog = TileMonoidProgram(spec.node_id, "transfer", 1, r_dim, c_dim, ws if is_red else 1, (t_in,), fold, ep, metadata=meta)
-    return _apply_preserved_program_fields(prog, spec, in_state)
+    return _apply_preserved_program_fields(TileMonoidProgram(spec.node_id, "transfer", 1, r_dim, c_dim, ws if is_red else 1, (t_in,), fold, ep, metadata=meta), spec, in_state)
 
 
 def _build_tile_program_for_node(spec: _NodeSpec, in_state: EdgeReprState, out_state: EdgeReprState, epilogue_ops: tuple[str, ...] = ()) -> TileMonoidProgram:
@@ -1074,108 +780,65 @@ def _build_tile_program_for_node(spec: _NodeSpec, in_state: EdgeReprState, out_s
         eff_wc = _propagate_antithetic_walsh_row(spec.weight_codec, w_row) if isinstance(spec.weight_codec, CodecExpr) else spec.weight_codec
         b_dom = _resolve_b_domain_for_linear(spec, a_dom, eff_wc)
         ec_ep = spec.attached_contract.epilogue if spec.attached_contract is not None else EpilogueSpec()
-        merged_ep = dc_replace(
-            ec_ep,
-            act=str(ad.get("act", ad.get("act_kind", ec_ep.act))).strip().lower(),
-            softcap=float(ad.get("softcap", ec_ep.softcap)),
-            scale=float(ad.get("scale", ad.get("alpha", ec_ep.scale))),
-        )
-        if spec.attached_contract is not None:
-            ec_built = dc_replace(
-                spec.attached_contract,
-                a_domain=a_dom,
-                b_domain=b_dom,
-                trans_a=ta,
-                trans_b=tb,
-                epilogue=merged_ep,
-            )
-        else:
-            ec_built = dc_replace(TensorContract.from_matmul(a_sh, b_sh, trans_a=ta, trans_b=tb, a_domain=a_dom, b_domain=b_dom), trans_a=ta, trans_b=tb, epilogue=merged_ep)
+        merged_ep = dc_replace(ec_ep, act=str(ad.get("act", ad.get("act_kind", ec_ep.act))).strip().lower(), softcap=float(ad.get("softcap", ec_ep.softcap)), scale=float(ad.get("scale", ad.get("alpha", ec_ep.scale))))
+        ec_built = dc_replace(spec.attached_contract, a_domain=a_dom, b_domain=b_dom, trans_a=ta, trans_b=tb, epilogue=merged_ep) if spec.attached_contract is not None else dc_replace(TensorContract.from_matmul(a_sh, b_sh, trans_a=ta, trans_b=tb, a_domain=a_dom, b_domain=b_dom), trans_a=ta, trans_b=tb, epilogue=merged_ep)
         pfields, pmeta = _resolve_preserved_attrs(spec, in_state)
         c_attrs: dict[str, Any] = {**pmeta, **ad, "walsh_row": w_row}
-        if in_state.is_fwht64:
-            c_attrs["skip_fwht"] = True
-        for fk, fv in pfields.items():
-            c_attrs.setdefault(fk, fv)
-        if eff_wc is not None:
-            c_attrs["weight_codec"] = eff_wc
+        if in_state.is_fwht64: c_attrs["skip_fwht"] = True
+        for fk, fv in pfields.items(): c_attrs.setdefault(fk, fv)
+        if eff_wc is not None: c_attrs["weight_codec"] = eff_wc
         prog = lift_contract_to_tile_ir(ec_built, out_domain=o_dom, epilogue_ops=epilogue_ops, attrs=c_attrs)
         extra_meta: dict[str, Any] = {"antithetic_basis": ant_basis}
-        if in_state.is_fwht64 or out_state.is_fwht64 or spec.w_is_had:
-            extra_meta["ortho_wrap"] = OrthoWrap(ant_basis, _codec_leaf(out_state.codec))
-        prog = dc_replace(prog, weight_codec=eff_wc if eff_wc is not None else prog.weight_codec)
-        return _apply_preserved_program_fields(prog, spec, in_state, extra_meta=extra_meta)
-    if kind == "transfer":
-        return _build_transfer_tile_program(spec, in_state, out_state)
+        if in_state.is_fwht64 or out_state.is_fwht64 or spec.w_is_had: extra_meta["ortho_wrap"] = OrthoWrap(ant_basis, _codec_leaf(out_state.codec))
+        return _apply_preserved_program_fields(dc_replace(prog, weight_codec=eff_wc if eff_wc is not None else prog.weight_codec), spec, in_state, extra_meta=extra_meta)
+    if kind == "transfer": return _build_transfer_tile_program(spec, in_state, out_state)
     if kind == "recurrent_carry":
         dec_aware = bool(ad.get("decay_aware", len(spec.ir_node.inputs) >= 5 and spec.ir_node.inputs[4] is not None if spec.ir_node is not None else True))
         omd = bool(ad.get("one_minus_decay", bool(spec.ir_node.u[2] & 4) if (spec.ir_node is not None and len(spec.ir_node.u) > 2) else False))
-        blk = max(1, int(ad.get("block_size", 64)))
-        return _apply_preserved_program_fields(lift_recurrent_carry_to_tile_ir(spec.batch, spec.m, spec.n, decay_aware=dec_aware, one_minus_decay=omd, atom=ia, block_size=blk, name=spec.node_id), spec, in_state)
+        return _apply_preserved_program_fields(lift_recurrent_carry_to_tile_ir(spec.batch, spec.m, spec.n, decay_aware=dec_aware, one_minus_decay=omd, atom=ia, block_size=max(1, int(ad.get("block_size", 64))), name=spec.node_id), spec, in_state)
     if kind in _ATTN_OPS:
         ib = "fwht64" if in_state.is_fwht64 else "id"
         qd, vd = MixedTensorDomain.uniform(spec.d_k, ia, basis=ib), MixedTensorDomain.uniform(spec.d_v, ia, basis=ib)
         if spec.attached_softmax is not None:
-            sc_eff = dc_replace(
-                spec.attached_softmax,
-                q_domain=qd,
-                k_domain=spec.attached_softmax.k_domain if spec.attached_softmax.k_domain is not None else qd,
-                v_domain=spec.attached_softmax.v_domain if spec.attached_softmax.v_domain is not None else vd,
-            )
+            sc_eff = dc_replace(spec.attached_softmax, q_domain=qd, k_domain=spec.attached_softmax.k_domain or qd, v_domain=spec.attached_softmax.v_domain or vd)
         else:
-            sc_scale = float(ad.get("scale", 1.0 / math.sqrt(float(max(1, spec.d_k)))))
             sc_eff = StreamingSoftmaxContract(
                 (spec.batch,), (spec.m * spec.d_k,), (spec.kv_len * spec.d_k,), (spec.kv_len * spec.d_v,), (spec.m * spec.d_v,),
                 spec.m, spec.kv_len, spec.d_k, spec.d_v, spec.d_k, 1, spec.d_k, 1, spec.d_v, 1, spec.d_v, 1,
-                scale=sc_scale, softcap=float(ad.get("softcap", 0.0)), causal=spec.causal,
-                causal_diag=int(ad.get("causal_diag", 1)), window_size=int(ad.get("window_size", 0)),
-                save_lse=bool(ad.get("save_lse", False)), q_domain=qd, k_domain=qd, v_domain=vd,
-                index_gather=ad.get("index_gather"), adjoint_scatter=bool(ad.get("adjoint_scatter", False)),
+                scale=float(ad.get("scale", 1.0 / math.sqrt(float(max(1, spec.d_k))))), softcap=float(ad.get("softcap", 0.0)), causal=spec.causal,
+                causal_diag=int(ad.get("causal_diag", 1)), window_size=int(ad.get("window_size", 0)), save_lse=bool(ad.get("save_lse", False)),
+                q_domain=qd, k_domain=qd, v_domain=vd, index_gather=ad.get("index_gather"), adjoint_scatter=bool(ad.get("adjoint_scatter", False)),
             )
-        prog = lift_streaming_softmax_to_tile_ir(sc_eff)
-        return _apply_preserved_program_fields(prog, spec, in_state)
+        return _apply_preserved_program_fields(lift_streaming_softmax_to_tile_ir(sc_eff), spec, in_state)
     if kind in _C2_SCAN_OPS:
         af = ad.get("affine_scan")
         sdir = str((af.get("direction") if isinstance(af, Mapping) else None) or ad.get("scan_direction", ad.get("direction", "forward"))).strip().lower()
         return _apply_preserved_program_fields(lift_affine_scan_to_tile_ir(spec.batch, spec.m, spec.n, is_block_scalar_gain=(spec.gain_mode is ScanGainMode.SCALAR), direction=sdir if sdir in ("forward", "reverse") else "forward", atom=ia, name=spec.node_id), spec, in_state)
     if kind in ("c2_matrix_scan", "matrix_scan"):
-        ms = ad.get("matrix_scan")
-        tpm = dict(spec.attached_program.metadata) if spec.attached_program is not None else {}
+        ms, tpm = ad.get("matrix_scan"), (dict(spec.attached_program.metadata) if spec.attached_program is not None else {})
         raw_wy = (ms.get("wy_rank") if isinstance(ms, Mapping) else None) if ms is not None else None
-        if raw_wy is None:
-            raw_wy = ad.get("wy_rank", tpm.get("wy_rank"))
+        raw_wy = ad.get("wy_rank", tpm.get("wy_rank")) if raw_wy is None else raw_wy
         wy_rk = int(raw_wy) if (raw_wy is not None and int(raw_wy) > 0) else None
         raw_dir = (ms.get("direction") if isinstance(ms, Mapping) else None) if ms is not None else None
-        if raw_dir is None:
-            raw_dir = ad.get("scan_direction", ad.get("direction", tpm.get("scan_direction", "forward")))
-        sdir = str(raw_dir or "forward").strip().lower()
+        sdir = str((ad.get("scan_direction", ad.get("direction", tpm.get("scan_direction", "forward"))) if raw_dir is None else raw_dir) or "forward").strip().lower()
         return _apply_preserved_program_fields(lift_matrix_scan_to_tile_ir(spec.batch, spec.m, spec.d_k, spec.d_v, wy_rank=wy_rk, direction=sdir if sdir in ("forward", "reverse") else "forward", atom=ia, name=spec.node_id), spec, in_state)
+    f0 = float(spec.ir_node.f[0]) if (spec.ir_node is not None and spec.ir_node.f) else 0.0
     if kind == "rms_norm":
         ep_k, roa = _rms_epilogue_and_atom(out_state, epilogue_ops)
-        f0 = float(spec.ir_node.f[0]) if (spec.ir_node is not None and spec.ir_node.f) else 0.0
-        r_extra: dict[str, Any] = {"scale_mode": "per_row"} if out_state.is_i8 else {}
-        return _apply_preserved_program_fields(lift_rms_norm_to_tile_ir(spec.batch * spec.m, spec.k, eps=f0 if f0 > 0.0 else float(ad.get("eps", 1e-6)), gemma_offset=bool(ad.get("gemma_offset", False)), in_atom=ia, out_atom=roa, epilogue_ops=tuple(EpilogueNode(f"ep_{i}", ("Y",), ek) for i, ek in enumerate(ep_k)), name=spec.node_id), spec, in_state, extra_meta=r_extra)
+        return _apply_preserved_program_fields(lift_rms_norm_to_tile_ir(spec.batch * spec.m, spec.k, eps=f0 if f0 > 0.0 else float(ad.get("eps", 1e-6)), gemma_offset=bool(ad.get("gemma_offset", False)), in_atom=ia, out_atom=roa, epilogue_ops=tuple(EpilogueNode(f"ep_{i}", ("Y",), ek) for i, ek in enumerate(ep_k)), name=spec.node_id), spec, in_state, extra_meta={"scale_mode": "per_row"} if out_state.is_i8 else None)
     if kind in ("welford", "layer_norm"):
-        f0 = float(spec.ir_node.f[0]) if (spec.ir_node is not None and spec.ir_node.f) else 0.0
-        eps_val = f0 if f0 > 0.0 else float(ad.get("eps", 1e-5))
-        return _apply_preserved_program_fields(lift_welford_to_tile_ir(spec.batch, spec.m, spec.k, eps=eps_val, atom=ia, name=spec.node_id), spec, in_state)
+        return _apply_preserved_program_fields(lift_welford_to_tile_ir(spec.batch, spec.m, spec.k, eps=f0 if f0 > 0.0 else float(ad.get("eps", 1e-5)), atom=ia, name=spec.node_id), spec, in_state)
     if kind == "rope":
         nh = int(ad.get("num_heads", ad.get("num_q_heads", 0))) or 1
         return _apply_preserved_program_fields(lift_rope_to_tile_ir(int(ad.get("rows", 0)) or (spec.m if nh > 1 else spec.batch * spec.m), nh, int(ad.get("head_dim", 0)) or spec.n, inverse=bool(ad.get("inverse", ad.get("rope_inverse", False))), atom=ia, name=spec.node_id), spec, in_state)
     if kind == "rms_norm_bwd":
-        f0 = float(spec.ir_node.f[0]) if (spec.ir_node is not None and spec.ir_node.f) else 0.0
-        bwd_prog = dc_replace(
-            lift_rms_norm_to_tile_ir(spec.batch * spec.m, spec.k, eps=f0 if f0 > 0.0 else float(ad.get("eps", 1e-6)), gemma_offset=bool(ad.get("gemma_offset", False)), in_atom=ia, out_atom=oa, name=spec.node_id),
-            kind="rms_norm_bwd",
-        )
-        return _apply_preserved_program_fields(bwd_prog, spec, in_state)
+        return _apply_preserved_program_fields(dc_replace(lift_rms_norm_to_tile_ir(spec.batch * spec.m, spec.k, eps=f0 if f0 > 0.0 else float(ad.get("eps", 1e-6)), gemma_offset=bool(ad.get("gemma_offset", False)), in_atom=ia, out_atom=oa, name=spec.node_id), kind="rms_norm_bwd"), spec, in_state)
     if kind in _POINTWISE_LIFT_OPS:
         pw = "add" if kind in ("elementwise", "pointwise", "c0_add", "residual_add", "bias_add") else ("copy" if kind == "zero_f32" else kind)
         ep_k, poa = _rms_epilogue_and_atom(out_state, epilogue_ops)
         r_pw, c_pw, fv = max(1, spec.batch * spec.m), max(1, spec.n), (spec.ir_node.f if spec.ir_node is not None else ())
         alpha = float(fv[0]) if len(fv) > 0 else float(ad.get("alpha", 1.0))
-        p_extra: dict[str, Any] = {"scale_mode": "per_row"} if out_state.is_i8 else {}
-        return _apply_preserved_program_fields(lift_pointwise_to_tile_ir(max(1, spec.out_elems or (r_pw * c_pw)), pw, rows=r_pw, cols=c_pw, in_atom=ia, out_atom=poa, alpha=1.0 if (alpha == 0.0 and pw not in ("scale", "add_scale", "res_scale")) else alpha, beta=float(fv[1]) if len(fv) > 1 else float(ad.get("beta", 0.0)), epilogue_ops=tuple(EpilogueNode(f"ep_{i}", ("Z",), ek) for i, ek in enumerate(ep_k)), name=spec.node_id), spec, in_state, extra_meta=p_extra)
+        return _apply_preserved_program_fields(lift_pointwise_to_tile_ir(max(1, spec.out_elems or (r_pw * c_pw)), pw, rows=r_pw, cols=c_pw, in_atom=ia, out_atom=poa, alpha=1.0 if (alpha == 0.0 and pw not in ("scale", "add_scale", "res_scale", "add_const", "rsub_const")) else alpha, beta=float(fv[1]) if len(fv) > 1 else float(ad.get("beta", 0.0)), epilogue_ops=tuple(EpilogueNode(f"ep_{i}", ("Z",), ek) for i, ek in enumerate(ep_k)), name=spec.node_id), spec, in_state, extra_meta={"scale_mode": "per_row"} if out_state.is_i8 else None)
     if kind in _INDEX_MAP_OPS:
         return _apply_preserved_program_fields(_build_vector_tile_program(spec.node_id, spec.batch, spec.m, spec.n, ia, oa, expr_kind=kind, extra_meta=(("op_family", "c0_index_map"), ("index_map_kind", kind))), spec, in_state)
     raise ValueError(f"Unsupported op_kind {kind!r} for node {spec.node_id!r} (refusing silent vector identity fallback)")
@@ -1195,12 +858,33 @@ def _seam_convert_isa(node: NodeArch) -> LoweringISA:
     return LoweringISA.APPLE_AIR_SIMT if is_apple_gpu_node(node) else LoweringISA.SM120_SIMT_JIT
 
 
-def _evaluate_node_choice(
+def _effective_dp_epilogue(spec: _NodeSpec, in_state: EdgeReprState, out_state: EdgeReprState) -> tuple[str, ...]:
+    raw_alg = spec.ir_node.attrs.get("epilogue_ops", ()) if spec.ir_node is not None else ()
+    alg_eps = tuple(str(e).strip().lower() for e in raw_alg if str(e).strip()) if isinstance(raw_alg, (tuple, list)) else ()
+    nat = _producer_native_output_state(spec, in_state)
+    dp_ep = _epilogue_ops_for_transition(nat, out_state) if (spec.producer_supports_fused_epilogue and out_state != nat) else ()
+    return tuple(dict.fromkeys((*alg_eps, *dp_ep)))
+
+
+def _get_or_solve_cached_plan(
+    spec: _NodeSpec, in_state: EdgeReprState, out_state: EdgeReprState, eff_dp_ep: tuple[str, ...],
+    eid: str, node: NodeArch, plan_cache: dict[tuple[Any, ...], tuple[TileMonoidProgram, ParetoTilePlan]],
+) -> tuple[TileMonoidProgram, ParetoTilePlan]:
+    ckey = (spec.idx, in_state, out_state, eff_dp_ep, eid)
+    if (cached := plan_cache.get(ckey)) is None:
+        built = _build_tile_program_for_node(spec, in_state, out_state, epilogue_ops=eff_dp_ep)
+        if eff_dp_ep and not dict(built.metadata).get("epilogue_op_kinds"):
+            built = dc_replace(built, metadata=tuple((k, v) for k, v in built.metadata if k != "epilogue_op_kinds") + (("epilogue_op_kinds", eff_dp_ep),))
+        cached = plan_cache[ckey] = _solve_program_and_plan(built, node, engine_id=eid)
+    return cached
+
+
+def _evaluate_node_choices(
     spec: _NodeSpec, in_state: EdgeReprState, out_state: EdgeReprState, node: NodeArch,
     plan_cache: dict[tuple[Any, ...], tuple[TileMonoidProgram, ParetoTilePlan]], *,
     cluster: ClusterGraph | None = None, fabric: Any = None, dma_caps: DmaDriverCaps | None = None,
     transport_profile: TransportProfile | None = None, link_bw_hint_gbs: float | None = None,
-) -> tuple[OpNodeLoweringChoice, float]:
+) -> list[tuple[OpNodeLoweringChoice, float]]:
     if spec.op_kind == "transfer":
         caps = dma_caps or (DmaDriverCaps.from_transport_profile(transport_profile) if transport_profile is not None else DmaDriverCaps.from_live_mesh0())
         if cluster is not None and cluster.world_size > 1: lbw, llat = max(0.1, float(cluster.topology.bottleneck_rate_gbs(cluster.node_ids))), max(float(cluster.subgroup_diameter_us(cluster.node_ids)), float(caps.hop_alpha_us))
@@ -1217,19 +901,9 @@ def _evaluate_node_choice(
         wb = float(max(1, spec.out_elems)) * in_state.bytes_per_elem
         n_pg, bp = max(1, int(math.ceil(wb / float(max(1, int(caps.page_bytes)))))), max(1, int(caps.bulk_stride_pages))
         x_us = round(max(float(node.launch_alpha_us), llat + float(1 + max(1, (n_pg + bp - 1) // bp)) * float(caps.doorbell_alpha_us) + wb / (lbw * 1e3)), 4)
-        return (OpNodeLoweringChoice(spec.node_id, spec.op_kind, in_state, out_state, None, _seam_convert_isa(node), x_us, False, None), 0.0)
-    raw_alg_eps = spec.ir_node.attrs.get("epilogue_ops", ()) if spec.ir_node is not None else ()
-    alg_eps = tuple(str(e).strip().lower() for e in raw_alg_eps if str(e).strip()) if isinstance(raw_alg_eps, (tuple, list)) else ()
-    nat = _producer_native_output_state(spec, in_state)
-    dp_ep = _epilogue_ops_for_transition(nat, out_state) if (spec.producer_supports_fused_epilogue and out_state != nat) else ()
-    eff_dp_ep = tuple(dict.fromkeys((*alg_eps, *dp_ep)))
-    ckey = (spec.idx, in_state, out_state, eff_dp_ep, "gpu")
-    if (cached := plan_cache.get(ckey)) is None:
-        built = _build_tile_program_for_node(spec, in_state, out_state, epilogue_ops=eff_dp_ep)
-        if eff_dp_ep and not dict(built.metadata).get("epilogue_op_kinds"):
-            built = dc_replace(built, metadata=tuple((k, v) for k, v in built.metadata if k != "epilogue_op_kinds") + (("epilogue_op_kinds", eff_dp_ep),))
-        cached = plan_cache[ckey] = _solve_program_and_plan(built, node, engine_id="gpu")
-    solved_prog, plan = cached
+        return [(OpNodeLoweringChoice(spec.node_id, spec.op_kind, in_state, out_state, None, _seam_convert_isa(node), x_us, False, None), 0.0)]
+    eff_dp_ep = _effective_dp_epilogue(spec, in_state, out_state)
+    solved_prog, plan = _get_or_solve_cached_plan(spec, in_state, out_state, eff_dp_ep, "gpu", node, plan_cache)
     bw = _eff_dram_bytes_per_us(node)
     out_bf16_us = (float(spec.out_elems) * 2.0) / bw
     delta_us = (float(spec.out_elems) * (out_state.bytes_per_elem - 2.0)) / bw if (spec.op_kind in _LINEAR_C0_OPS or spec.op_kind in _ATTN_OPS) else ((float(spec.out_elems) * (out_state.bytes_per_elem - in_state.bytes_per_elem)) / bw if spec.op_kind in ("welford", "layer_norm") else 0.0)
@@ -1237,49 +911,18 @@ def _evaluate_node_choice(
     if spec.op_kind in ("rms_norm", "welford", "layer_norm", "swiglu", "geglu", "gate_up_act", "dual_contract_act") or spec.op_kind in _POINTWISE_LIFT_OPS:
         nb = in_state.basis if ((spec.op_kind in ("rms_norm", "welford", "layer_norm") and spec.scalar_norm_weight) or (spec.op_kind in _POINTWISE_LIFT_OPS and spec.op_kind not in _NONLINEAR_COORD_OPS)) else IDENTITY_BASIS_TYPE
         if out_state.basis != nb or out_state.bytes_per_elem < 2.0: fused_pack, ep_us = True, 0.08 * out_bf16_us
-    elif spec.op_kind in ("linear", "gemm", "wcodec_linear", "moe", "linear_dx", "linear_dw") and (out_state.bytes_per_elem < 2.0 or out_state.is_fwht64):
+    elif spec.op_kind in ("linear", "gemm", "matmul", "bmm", "wcodec_linear", "moe", "linear_dx", "linear_dw") and (out_state.bytes_per_elem < 2.0 or out_state.is_fwht64):
         fused_pack, ep_us = True, (0.04 if out_state.bytes_per_elem < 2.0 else 0.0) * out_bf16_us
     elif spec.op_kind in _ATTN_OPS and (out_state.basis != in_state.basis or out_state.bytes_per_elem < 2.0):
         fused_pack, ep_us = True, 0.08 * out_bf16_us
-    return (OpNodeLoweringChoice(spec.node_id, spec.op_kind, in_state, out_state, plan, plan.lowering_isa, round(max(float(node.launch_alpha_us), float(plan.est_us) + delta_us + ep_us), 4), fused_pack, solved_prog), round(ep_us, 4))
-
-
-def _evaluate_node_choices(
-    spec: _NodeSpec, in_state: EdgeReprState, out_state: EdgeReprState, node: NodeArch,
-    plan_cache: dict[tuple[Any, ...], tuple[TileMonoidProgram, ParetoTilePlan]],
-    *, cluster: ClusterGraph | None = None, fabric: Any = None, dma_caps: DmaDriverCaps | None = None,
-    transport_profile: TransportProfile | None = None, link_bw_hint_gbs: float | None = None,
-) -> list[tuple[OpNodeLoweringChoice, float]]:
-    base_ch, ep_us = _evaluate_node_choice(
-        spec, in_state, out_state, node, plan_cache, cluster=cluster, fabric=fabric,
-        dma_caps=dma_caps, transport_profile=transport_profile, link_bw_hint_gbs=link_bw_hint_gbs,
-    )
-    if spec.op_kind == "transfer" or spec.op_kind not in _LINEAR_C0_OPS:
-        return [(base_ch, ep_us)]
-    raw_alg_eps = spec.ir_node.attrs.get("epilogue_ops", ()) if spec.ir_node is not None else ()
-    alg_eps = tuple(str(e).strip().lower() for e in raw_alg_eps if str(e).strip()) if isinstance(raw_alg_eps, (tuple, list)) else ()
-    nat = _producer_native_output_state(spec, in_state)
-    dp_ep = _epilogue_ops_for_transition(nat, out_state) if (spec.producer_supports_fused_epilogue and out_state != nat) else ()
-    eff_dp_ep = tuple(dict.fromkeys((*alg_eps, *dp_ep)))
-    bw = _eff_dram_bytes_per_us(node)
-    delta_us = (float(spec.out_elems) * (out_state.bytes_per_elem - 2.0)) / bw
-    out: list[tuple[OpNodeLoweringChoice, float]] = [(base_ch, ep_us)]
-    for eid in ("ane", "sme2"):
-        if node.engine_spec(eid) is None:
-            continue
-        ckey = (spec.idx, in_state, out_state, eff_dp_ep, eid)
-        cached = plan_cache.get(ckey)
-        if cached is None:
-            built = _build_tile_program_for_node(spec, in_state, out_state, epilogue_ops=eff_dp_ep)
-            if eff_dp_ep and not dict(built.metadata).get("epilogue_op_kinds"):
-                built = dc_replace(built, metadata=tuple((k, v) for k, v in built.metadata if k != "epilogue_op_kinds") + (("epilogue_op_kinds", eff_dp_ep),))
-            try:
-                cached = plan_cache[ckey] = _solve_program_and_plan(built, node, engine_id=eid)
-            except ValueError:
-                continue
-        spg_e, p_e = cached
-        est_e = round(max(float(node.launch_alpha_us), float(p_e.est_us) + delta_us + ep_us), 4)
-        out.append((OpNodeLoweringChoice(spec.node_id, spec.op_kind, in_state, out_state, p_e, p_e.lowering_isa, est_e, base_ch.fused_boundary_pack, spg_e), ep_us))
+    ep_r = round(ep_us, 4)
+    out: list[tuple[OpNodeLoweringChoice, float]] = [(OpNodeLoweringChoice(spec.node_id, spec.op_kind, in_state, out_state, plan, plan.lowering_isa, round(max(float(node.launch_alpha_us), float(plan.est_us) + delta_us + ep_us), 4), fused_pack, solved_prog), ep_r)]
+    if spec.op_kind in _LINEAR_C0_OPS:
+        for eid in ("ane", "sme2"):
+            if node.engine_spec(eid) is None: continue
+            try: spg_e, p_e = _get_or_solve_cached_plan(spec, in_state, out_state, eff_dp_ep, eid, node, plan_cache)
+            except ValueError: continue
+            out.append((OpNodeLoweringChoice(spec.node_id, spec.op_kind, in_state, out_state, p_e, p_e.lowering_isa, round(max(float(node.launch_alpha_us), float(p_e.est_us) + delta_us + ep_r), 4), fused_pack, spg_e), ep_r))
     return out
 
 
@@ -1302,27 +945,23 @@ def _node_legal_input_states(spec: _NodeSpec, cand_tuple: tuple[EdgeReprState, .
         pref = STD_F32_STATE if spec.in_is_f32 else STD_BF16_STATE
         return [pref] if pref in legal else ([s for s in legal if s.is_identity_basis and (s.is_bf16 or s.is_f32)] or [STD_BF16_STATE])
     if kind in _LINEAR_C0_OPS:
+        basis_pool = [s for s in legal if (s.is_fwht64 if spec.w_is_had else s.is_identity_basis)]
+        if spec.w_is_fp8: filt = [s for s in basis_pool if s.is_fp8 or s.is_bf16]
+        elif spec.w_is_i8: filt = [s for s in basis_pool if s.is_i8 or s.is_bf16]
+        elif spec.w_is_fp4 or spec.w_is_i4 or spec.w_is_wcodec: filt = [s for s in basis_pool if s.is_subbyte_4b or s.is_i8 or s.is_bf16]
+        elif spec.w_is_had: filt = [s for s in basis_pool if s.is_bf16] or basis_pool
+        elif (spec.w_is_f32 or spec.in_is_f32) and (f32 := [s for s in basis_pool if s.is_f32]): return f32
+        else: filt = [s for s in basis_pool if s.is_bf16]
         if spec.w_is_had:
-            hads = [s for s in legal if s.is_fwht64]
-            if spec.w_is_fp8: filt = [s for s in hads if s.is_fp8 or s.is_bf16]
-            elif spec.w_is_i8: filt = [s for s in hads if s.is_i8 or s.is_bf16]
-            elif spec.w_is_fp4 or spec.w_is_i4 or spec.w_is_wcodec: filt = [s for s in hads if s.is_subbyte_4b or s.is_i8 or s.is_bf16]
-            else: filt = [s for s in hads if s.is_bf16] or hads
             if not filt: raise BasisGaugeTypeError(f"{spec.node_id} ({kind}) Hadamard weight requires FWHT64 input", op=kind, expected="(FWHT64, Unit)", actual=", ".join(s.pretty() for s in legal))
             return filt
-        if spec.w_is_fp8:
-            return [s for s in legal if s.is_identity_basis and (s.is_fp8 or s.is_bf16)] or [s for s in legal if s.is_identity_basis] or legal
-        if spec.w_is_i8:
-            return [s for s in legal if s.is_identity_basis and (s.is_i8 or s.is_bf16)] or [s for s in legal if s.is_identity_basis] or legal
-        if spec.w_is_fp4 or spec.w_is_i4 or spec.w_is_wcodec:
-            return [s for s in legal if s.is_identity_basis and (s.is_subbyte_4b or s.is_i8 or s.is_bf16)] or [s for s in legal if s.is_identity_basis] or legal
-        if (spec.w_is_f32 or spec.in_is_f32) and (filt := [s for s in legal if s.is_identity_basis and s.is_f32]): return filt
-        if filt := [s for s in legal if s.is_identity_basis and s.is_bf16]: return filt
+        if spec.w_is_fp8 or spec.w_is_i8 or spec.w_is_fp4 or spec.w_is_i4 or spec.w_is_wcodec:
+            return filt or basis_pool or legal
+        if filt: return filt
         raise BasisGaugeTypeError(f"{spec.node_id} ({kind}) BF16 weight requires Identity BF16 input", op=kind, expected="(Identity, Unit, bf16)", actual=", ".join(s.pretty() for s in legal))
     if kind in _C2_SCAN_OPS: return ([s for s in legal if s.is_identity_basis and s.is_f32] if spec.in_is_f32 else [s for s in legal if s.is_bf16]) or legal
-    if kind == "recurrent_carry": return [s for s in legal if s.is_identity_basis and (s.is_f32 if spec.in_is_f32 else s.is_bf16)] or legal
+    if kind in ("recurrent_carry", "transfer"): return [s for s in legal if s.is_identity_basis and (s.is_f32 if spec.in_is_f32 else s.is_bf16)] or legal
     if kind in ("rms_norm", "welford", "layer_norm", "rope") or kind in _NONLINEAR_COORD_OPS or kind in _POINTWISE_LIFT_OPS: return [s for s in legal if (s.is_f32 if spec.in_is_f32 else s.is_bf16)] or legal
-    if kind == "transfer": return [s for s in legal if s.is_identity_basis and (s.is_f32 if spec.in_is_f32 else s.is_bf16)] or legal
     return legal
 
 
@@ -1344,12 +983,8 @@ def _feasible_output_states(spec: _NodeSpec, in_state: EdgeReprState, candidates
 
 def _extract_dataflow_dag(ir_graph: MeshIRGraph, specs: Sequence[_NodeSpec]) -> tuple[list[int], list[_DataEdge]]:
     n = len(ir_graph.nodes)
-    lw_exact: dict[str, int] = {}
-    lw_root: dict[str, int] = {}
-    edges: list[_DataEdge] = []
-    seen: set[tuple[int, int, str]] = set()
-    adj: dict[int, list[int]] = {i: [] for i in range(n)}
-    indeg = [0] * n
+    lw_exact: dict[str, int] = {}; lw_root: dict[str, int] = {}; edges: list[_DataEdge] = []; seen: set[tuple[int, int, str]] = set()
+    adj: dict[int, list[int]] = {i: [] for i in range(n)}; indeg = [0] * n
     for idx, nd in enumerate(ir_graph.nodes):
         for inp in nd.inputs:
             if inp is None or _is_weight_value(ir_graph.values.get(inp)): continue
@@ -1372,19 +1007,14 @@ def _extract_dataflow_dag(ir_graph: MeshIRGraph, specs: Sequence[_NodeSpec]) -> 
 
 
 def _infer_external_value_state(val: IRValue) -> EdgeReprState:
-    ce = getattr(val, "codec_expr", None)
     if _val_is_zero(val): return STD_ZERO_STATE
-    if isinstance(ce, CodecExpr): return EdgeReprState.from_codec(ce)
+    if isinstance(ce := getattr(val, "codec_expr", None), CodecExpr): return EdgeReprState.from_codec(ce)
     in_had = bool(val.in_hadamard_basis or val.basis.is_hadamard)
     if int(val.mg_dtype) in (3, 4): return STD_I32_STATE
-    if int(val.mg_dtype) == 2:
-        return EdgeReprState.from_codec(OrthoWrap(RAD_FWHT64_BASIS, ATOM_FP32) if in_had else ATOM_FP32)
-    cd = getattr(val, "codec_descriptor", None)
-    if cd is not None:
+    if int(val.mg_dtype) == 2: return EdgeReprState.from_codec(OrthoWrap(RAD_FWHT64_BASIS, ATOM_FP32) if in_had else ATOM_FP32)
+    if (cd := getattr(val, "codec_descriptor", None)) is not None:
         desc_expr = cd.to_codec_expr()
-        if in_had and not _weight_codec_is_hadamard(desc_expr):
-            desc_expr = OrthoWrap(RAD_FWHT64_BASIS, desc_expr)
-        return EdgeReprState.from_codec(desc_expr)
+        return EdgeReprState.from_codec(OrthoWrap(RAD_FWHT64_BASIS, desc_expr) if (in_had and not _weight_codec_is_hadamard(desc_expr)) else desc_expr)
     return HAD64_BF16_STATE if in_had else STD_BF16_STATE
 
 
@@ -1415,33 +1045,17 @@ def solve_graph_lowering_plan(
     pcache: dict[tuple[Any, ...], tuple[TileMonoidProgram, ParetoTilePlan]] = {}
     node_opts: dict[int, list[tuple[OpNodeLoweringChoice, float]]] = {}
     for u in topo:
-        sp, nd = specs[u], ir_graph.nodes[u]
-        p_in: EdgeReprState | None = None
-        p_out: EdgeReprState | None = None
+        sp, nd, p_in, p_out = specs[u], ir_graph.nodes[u], None, None
         if pinned_edge_states:
-            p_in_vals = [
-                (nm, pinned_edge_states[nm])
-                for nm in nd.inputs
-                if nm is not None and nm in pinned_edge_states and not _is_weight_value(ir_graph.values.get(nm))
-            ]
-            p_in = p_in_vals[0][1] if p_in_vals else None
-            p_out_vals = [
-                (nm, pinned_edge_states[nm])
-                for nm in nd.outputs
-                if nm is not None and nm in pinned_edge_states and pinned_edge_states[nm] != STD_ZERO_STATE
-            ]
+            p_in_vals = [pinned_edge_states[nm] for nm in nd.inputs if nm is not None and nm in pinned_edge_states and not _is_weight_value(ir_graph.values.get(nm))]
+            p_in = p_in_vals[0] if p_in_vals else None
+            p_out_vals = [(nm, pinned_edge_states[nm]) for nm in nd.outputs if nm is not None and nm in pinned_edge_states and pinned_edge_states[nm] != STD_ZERO_STATE]
             uniq_p_out = list(dict.fromkeys(st for _, st in p_out_vals))
             if len(uniq_p_out) > 1:
-                raise ValueError(
-                    f"Conflicting pinned_edge_states on outputs of node {sp.node_id!r}: "
-                    + ", ".join(f"{nm}={st.pretty()}" for nm, st in p_out_vals)
-                )
+                raise ValueError(f"Conflicting pinned_edge_states on outputs of node {sp.node_id!r}: " + ", ".join(f"{nm}={st.pretty()}" for nm, st in p_out_vals))
             p_out = uniq_p_out[0] if uniq_p_out else None
             if sp.op_kind == "transfer" and p_in is not None and p_out is not None and p_in != STD_ZERO_STATE and p_in != p_out:
-                raise ValueError(
-                    f"Conflicting pinned_edge_states on transfer node {sp.node_id!r}: "
-                    f"input={p_in.pretty()} != output={p_out.pretty()}"
-                )
+                raise ValueError(f"Conflicting pinned_edge_states on transfer node {sp.node_id!r}: input={p_in.pretty()} != output={p_out.pretty()}")
         node_opts[u] = [
             opt
             for s_in in _node_legal_input_states(sp, cand_tuple, enforce_weight_basis=enforce_weight_basis, pinned_in=p_in)
@@ -1467,52 +1081,31 @@ def solve_graph_lowering_plan(
             fmap = {p: (s, eng) for p, s, eng in fkey}
             kept = [(p, s, eng) for p, s, eng in fkey if last_cons[p] > step]
             for oi, (chu, _) in enumerate(node_opts[u]):
-                u_eng = "dma_nhi" if sp_u.op_kind == "transfer" else isa_engine_id(chu.isa)
-                t_dur = float(chu.node_est_us)
-                t_start = float(eng_avail.get(u_eng, 0.0))
-                ssum = 0.0
+                u_eng, t_dur = ("dma_nhi" if sp_u.op_kind == "transfer" else isa_engine_id(chu.isa)), float(chu.node_est_us)
+                t_start, ssum, pipelined_end = float(eng_avail.get(u_eng, 0.0)), 0.0, None
                 if ein:
-                    e_seam = estimate_seam_transition_us(ein[0], chu.input_state, ein[1], node, producer_supports_fused_epilogue=False, consumer_op_kind=sp_u.op_kind, consumer_gain_mode=sp_u.gain_mode, consumer_monoid_kind=sp_u.monoid_kind, consumer_scalar_norm_weight=sp_u.scalar_norm_weight, consumer_wire_hadamard_legal=sp_u.wire_hadamard_legal)[0]
-                    e_ho = node.engine_handoff_us("gpu", u_eng, int(round(ein[1] * ein[0].bytes_per_elem)))
-                    ssum += e_seam + e_ho
-                    t_start = max(t_start, e_seam + e_ho)
-                pipelined_end: float | None = None
+                    e_tot = estimate_seam_transition_us(ein[0], chu.input_state, ein[1], node, producer_supports_fused_epilogue=False, consumer_op_kind=sp_u.op_kind, consumer_gain_mode=sp_u.gain_mode, consumer_monoid_kind=sp_u.monoid_kind, consumer_scalar_norm_weight=sp_u.scalar_norm_weight, consumer_wire_hadamard_legal=sp_u.wire_hadamard_legal)[0] + node.engine_handoff_us("gpu", u_eng, int(round(ein[1] * ein[0].bytes_per_elem)))
+                    ssum += e_tot; t_start = max(t_start, e_tot)
                 for e in inc:
-                    ssp = specs[e.src_idx]
-                    src_st, src_eng = fmap[e.src_idx]
+                    ssp, (src_st, src_eng) = specs[e.src_idx], fmap[e.src_idx]
                     p_start, p_end, p_bm = pred_times.get(e.src_idx, (0.0, cur_ms, 32))
                     cf = ssp.producer_supports_fused_epilogue and len(out_by_src[e.src_idx]) == 1 and src_st == STD_BF16_STATE and src_eng == u_eng and not (enforce_weight_basis and ssp.op_kind in _LINEAR_C0_OPS)
                     s_seam = estimate_seam_transition_us(src_st, chu.input_state, e.num_elems, node, producer_supports_fused_epilogue=cf, consumer_op_kind=sp_u.op_kind, consumer_gain_mode=sp_u.gain_mode, consumer_monoid_kind=sp_u.monoid_kind, consumer_scalar_norm_weight=sp_u.scalar_norm_weight, consumer_wire_hadamard_legal=sp_u.wire_hadamard_legal)[0]
                     s_ho = node.engine_handoff_us(src_eng, u_eng, int(round(e.num_elems * src_st.bytes_per_elem)))
                     ssum += s_seam + s_ho
-                    if (
-                        sp_u.op_kind == "transfer"
-                        and ssp.op_kind in _LINEAR_C0_OPS
-                        and len(out_by_src[e.src_idx]) == 1
-                        and len(inc) == 1
-                        and s_seam <= 1e-9
-                        and node.engine_supports_doorbell(src_eng, "dma_nhi")
-                    ):
-                        grid_r = max(1, (int(ssp.m) + max(1, p_bm) - 1) // max(1, p_bm))
-                        strips = max(1, min(grid_r, max_row_strips))
-                        p_dur = max(0.0, p_end - p_start)
-                        t_first = max(t_start, p_start + p_dur / float(strips) + s_ho)
+                    if sp_u.op_kind == "transfer" and ssp.op_kind in _LINEAR_C0_OPS and len(out_by_src[e.src_idx]) == 1 and len(inc) == 1 and s_seam <= 1e-9 and node.engine_supports_doorbell(src_eng, "dma_nhi"):
+                        strips = max(1, min(max(1, (int(ssp.m) + max(1, p_bm) - 1) // max(1, p_bm)), max_row_strips))
+                        t_first = max(t_start, p_start + max(0.0, p_end - p_start) / float(strips) + s_ho)
                         pipelined_end = max(p_end + t_dur / float(strips) + s_ho, t_first + t_dur)
                     else:
                         t_start = max(t_start, p_end + s_seam + s_ho)
                 t_end = pipelined_end if pipelined_end is not None else (t_start + t_dur)
-                ext_tail = 0.0
-                if eout:
-                    ext_tail = estimate_seam_transition_us(chu.output_state, eout[0], eout[1], node, producer_supports_fused_epilogue=False)[0] + node.engine_handoff_us(u_eng, "gpu", int(round(eout[1] * eout[0].bytes_per_elem)))
-                    ssum += ext_tail
-                n_eng = dict(eng_avail)
-                n_eng[u_eng] = max(float(n_eng.get(u_eng, 0.0)), t_end)
-                n_ms = max(cur_ms, t_end + ext_tail)
-                n_work = cur_work + t_dur + ssum
-                u_bm = int(getattr(chu.plan, "bm", 32) or 32) if chu.plan is not None else 32
+                ext_tail = (estimate_seam_transition_us(chu.output_state, eout[0], eout[1], node, producer_supports_fused_epilogue=False)[0] + node.engine_handoff_us(u_eng, "gpu", int(round(eout[1] * eout[0].bytes_per_elem)))) if eout else 0.0
+                ssum += ext_tail
+                n_eng = dict(eng_avail); n_eng[u_eng] = max(float(n_eng.get(u_eng, 0.0)), t_end)
+                n_ms, n_work = max(cur_ms, t_end + ext_tail), cur_work + t_dur + ssum
                 n_pt = {p: pred_times[p] for p, _, _ in kept if p in pred_times}
-                if last_cons[u] > step:
-                    n_pt[u] = (t_start, t_end, u_bm)
+                if last_cons[u] > step: n_pt[u] = (t_start, t_end, int(getattr(chu.plan, "bm", 32) or 32) if chu.plan is not None else 32)
                 nkey = tuple(sorted([*kept, (u, chu.output_state, u_eng)], key=lambda x: x[0])) if last_cons[u] > step else tuple(kept)
                 prev = nstate.get(nkey)
                 if prev is None or (n_ms, n_work) < (prev[0] - 1e-9, prev[1]) or (abs(n_ms - prev[0]) <= 1e-9 and n_work < prev[1] - 1e-9):
@@ -1537,8 +1130,7 @@ def solve_graph_lowering_plan(
         if sch.output_state != STD_BF16_STATE and sch.input_state == sch.output_state and e.src_idx not in c_ext:
             c_ext.add(e.src_idx); nu += estimate_seam_transition_us(sch.output_state, STD_BF16_STATE, e.num_elems, node)[0]; nb += _seam_materialized_bytes(sch.output_state, STD_BF16_STATE, e.num_elems)
         if sch.fused_boundary_pack and e.src_idx not in c_ep:
-            c_ep.add(e.src_idx)
-            au = ts + ep_idx[e.src_idx]
+            c_ep.add(e.src_idx); au = ts + ep_idx[e.src_idx]
         else:
             au = ts
         elim_b += max(0, nb - (0 if isf else _seam_materialized_bytes(sch.output_state, dch.input_state, e.num_elems))); elim_us += max(0.0, nu - au)
@@ -1589,69 +1181,36 @@ def _producer_native_output_state(spec: _NodeSpec, in_state: EdgeReprState) -> E
 
 @dataclass(frozen=True)
 class SolvedTileEdge:
-    name: str
-    shape: tuple[int, ...]
-    num_elems: int
-    state: EdgeReprState
-    nbytes: int
-    arena_offset_bytes: int
-    is_input: bool
-    is_output: bool
-    is_weight: bool
+    name: str; shape: tuple[int, ...]; num_elems: int; state: EdgeReprState
+    nbytes: int; arena_offset_bytes: int; is_input: bool; is_output: bool; is_weight: bool
     producer_op_id: str | None
 
 
 @dataclass(frozen=True)
 class SolvedTileOp:
-    op_id: str
-    op_kind: str
-    tile_program: TileMonoidProgram | None
-    in_edges: tuple[str, ...]
-    out_edges: tuple[str, ...]
-    in_state: EdgeReprState
-    out_state: EdgeReprState
-    lowering_isa: LoweringISA
-    plan: ParetoTilePlan | None
-    fused_epilogue_ops: tuple[str, ...] = ()
-    is_inserted_seam: bool = False
-    seam_src_state: EdgeReprState | None = None
-    seam_dst_state: EdgeReprState | None = None
-    est_us: float = 0.0
-    orig_ir_node: Any = None
-    attrs: tuple[tuple[str, Any], ...] = ()
-    scratch_ids: tuple[str, ...] = ()
+    op_id: str; op_kind: str; tile_program: TileMonoidProgram | None
+    in_edges: tuple[str, ...]; out_edges: tuple[str, ...]
+    in_state: EdgeReprState; out_state: EdgeReprState; lowering_isa: LoweringISA; plan: ParetoTilePlan | None
+    fused_epilogue_ops: tuple[str, ...] = (); is_inserted_seam: bool = False
+    seam_src_state: EdgeReprState | None = None; seam_dst_state: EdgeReprState | None = None
+    est_us: float = 0.0; orig_ir_node: Any = None
+    attrs: tuple[tuple[str, Any], ...] = (); scratch_ids: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
 class SolvedTileGraph:
-    node_sku: str
-    ops: tuple[SolvedTileOp, ...]
-    edges: dict[str, SolvedTileEdge]
-    input_edges: tuple[str, ...]
-    output_edges: tuple[str, ...]
-    weight_edges: tuple[str, ...]
-    arena_plan: WaveArenaPlan
-    total_arena_bytes: int
-    dp_plan: GraphLoweringPlan
-    fused_seam_count: int
-    materialized_seam_count: int
-    eliminated_seam_bytes: int
-    eliminated_seam_us: float
-    scratch_specs: tuple[OpScratchSpec, ...] = ()
-    scratch_offsets: dict[str, int] = field(default_factory=dict)
-    buffer_lifetimes: tuple[BufferLifetime, ...] = ()
-    persistent_state_ports: tuple[PersistentStatePort, ...] = ()
-    egraph_report: Any = None
-    extensive_digest: str | None = None
-    timing_duals_summary: dict[str, dict[str, Any]] | None = None
-    sync_edges: tuple[SyncEdge, ...] = ()
-    error_budget: ErrorBudget = field(default_factory=ErrorBudget)
+    node_sku: str; ops: tuple[SolvedTileOp, ...]; edges: dict[str, SolvedTileEdge]
+    input_edges: tuple[str, ...]; output_edges: tuple[str, ...]; weight_edges: tuple[str, ...]
+    arena_plan: WaveArenaPlan; total_arena_bytes: int; dp_plan: GraphLoweringPlan
+    fused_seam_count: int; materialized_seam_count: int; eliminated_seam_bytes: int; eliminated_seam_us: float
+    scratch_specs: tuple[OpScratchSpec, ...] = (); scratch_offsets: dict[str, int] = field(default_factory=dict)
+    buffer_lifetimes: tuple[BufferLifetime, ...] = (); persistent_state_ports: tuple[PersistentStatePort, ...] = ()
+    egraph_report: Any = None; extensive_digest: str | None = None; timing_duals_summary: dict[str, dict[str, Any]] | None = None
+    sync_edges: tuple[SyncEdge, ...] = (); error_budget: ErrorBudget = field(default_factory=ErrorBudget)
     error_certificate: ErrorCertificate = field(default_factory=ErrorCertificate.identity)
     solver_ledger: SolverLedger = field(default_factory=lambda: EMPTY_SOLVER_LEDGER)
 
-    def __post_init__(self) -> None:
-        require_solver_ledger(self.solver_ledger, context="SolvedTileGraph")
-
+    def __post_init__(self) -> None: require_solver_ledger(self.solver_ledger, context="SolvedTileGraph")
     def to_page_table_entry(self, program_id: str, *, phase_start: int = 0) -> ProgramPageTableEntry:
         return ProgramPageTableEntry(program_id, phase_start, self.buffer_lifetimes, (), self.persistent_state_ports, arena_plan=self.arena_plan)
 
@@ -1703,545 +1262,209 @@ def _infer_solved_op_scratch_specs(op_step: int, sop: SolvedTileOp, edge_shape: 
 
 def _cluster_to_interconnect_fabric(cluster: ClusterGraph, caps: DmaDriverCaps | None) -> Any:
     from .fabric_flow_ir import InterconnectFabric, InterconnectLink, SyncDomain, TransferMechanism
-
-    links: list[InterconnectLink] = []
-    idx = 0
+    links, idx = [], 0
     for u, nbrs in cluster.topology.adj.items():
-        if not isinstance(u, int):
-            continue
+        if not isinstance(u, int): continue
         for v, dlk in nbrs.items():
-            if not isinstance(v, int):
-                continue
+            if not isinstance(v, int): continue
             nc = max(1, int(getattr(dlk, "cables", 1)))
-            per_bw = float(dlk.rate_gbs) / float(nc)
-            lat = float(getattr(dlk, "latency_us", 2.9))
+            per_bw, lat = float(dlk.rate_gbs) / float(nc), float(getattr(dlk, "latency_us", 2.9))
             for ci in range(nc):
-                links.append(
-                    InterconnectLink(
-                        f"cluster_c{ci}_n{u}_to_n{v}_{idx}", "direct-nhi", per_bw, lat,
-                        True, 8, int(u), int(v), 0, 0, per_bw, per_bw,
-                        TransferMechanism.TB5_MESH0_RDMA_WRITE, SyncDomain.MTL_SHARED_EVENT,
-                    )
-                )
+                links.append(InterconnectLink(f"cluster_c{ci}_n{u}_to_n{v}_{idx}", "direct-nhi", per_bw, lat, True, 8, int(u), int(v), 0, 0, per_bw, per_bw, TransferMechanism.TB5_MESH0_RDMA_WRITE, SyncDomain.MTL_SHARED_EVENT))
                 idx += 1
-    arches = {int(nid): arch for nid, arch in cluster.nodes if isinstance(nid, int)}
-    return InterconnectFabric("cluster_fabric", tuple(links), dma_caps=caps, node_arches=arches)
+    return InterconnectFabric("cluster_fabric", tuple(links), dma_caps=caps, node_arches={int(nid): arch for nid, arch in cluster.nodes if isinstance(nid, int)})
+
+
+def _resolve_wire_codec_pin(raw_wc: Any, raw_wce: Any, in_state: EdgeReprState, elem_b: int) -> tuple[float, bool, str | None]:
+    if isinstance(raw_wc, str) and raw_wc.strip():
+        wl = raw_wc.strip().lower()
+        if wl in ("bf16", "f16", "fp16"): return (2.0, False, "bf16")
+        if wl in ("f32", "fp32", "i32", "u32"): return (4.0, False, "fp32")
+        inf = infer_wire_codec_expr(wl, -1.0, "fwht64" if (wl in ("had8", "had6_pk") or "had" in wl) else "id")
+        ratio = max(0.25, float(effective_bpe(inf)) / 8.0)
+        if wl in ("had8", "had6_pk"): return (ratio, True, wl)
+        lw = _codec_leaf(inf)
+        return (ratio, not (isinstance(lw, CodecAtom) and lw.kind in (AtomKind.BF16, AtomKind.FP32)), "bf16" if elem_b == 2 else "fp32")
+    if isinstance(raw_wce, CodecExpr):
+        lw = _codec_leaf(raw_wce)
+        pinned = "had8" if (isinstance(lw, CodecAtom) and lw.kind == AtomKind.INT8) else ("had6_pk" if (isinstance(lw, CodecAtom) and lw.kind == AtomKind.INT6) else ("fp32" if elem_b == 4 else "bf16"))
+        return (max(0.25, float(effective_bpe(raw_wce)) / 8.0), not (isinstance(lw, CodecAtom) and lw.kind in (AtomKind.BF16, AtomKind.FP32)), pinned)
+    return (max(0.25, float(in_state.bytes_per_elem)), bool(in_state.is_quantized), None)
 
 
 def _solve_collective_plans_into_ledger(
-    ledger: SolverLedger,
-    final_ops: Sequence[SolvedTileOp],
-    final_edges: Mapping[str, SolvedTileEdge],
-    node: NodeArch,
-    *,
-    world_size: int,
-    rank: int,
-    participants: Sequence[Any] | None,
-    fabric: Any,
-    cluster: ClusterGraph | None,
-    dma_caps: DmaDriverCaps | None,
-    forced_strip_count: int | None,
+    ledger: SolverLedger, final_ops: Sequence[SolvedTileOp], final_edges: Mapping[str, SolvedTileEdge], node: NodeArch, *,
+    world_size: int, rank: int, participants: Sequence[Any] | None, fabric: Any, cluster: ClusterGraph | None,
+    dma_caps: DmaDriverCaps | None, forced_strip_count: int | None,
 ) -> SolverLedger:
     transfer_ops = [op for op in final_ops if op.op_kind == "transfer"]
-    if not transfer_ops:
-        return ledger
-    eff_ws = int(world_size)
-    if participants is not None:
-        eff_ws = max(eff_ws, len(participants))
-    elif cluster is not None and cluster.world_size > 1:
-        eff_ws = max(eff_ws, int(cluster.world_size))
-    if eff_ws <= 1:
-        return ledger
-
+    eff_ws = max(int(world_size), len(participants) if participants is not None else (int(cluster.world_size) if (cluster is not None and cluster.world_size > 1) else 0))
+    if not transfer_ops or eff_ws <= 1: return ledger
     from .fabric_flow_ir import InterconnectFabric, Placement, solve_collective_execution_plan
-
     eff_caps: DmaDriverCaps | None = dma_caps or ledger.get("dma_caps", "graph")
     eff_fab: InterconnectFabric | None = fabric if isinstance(fabric, InterconnectFabric) else ledger.get("fabric_topology", "graph")
     eff_cl: ClusterGraph | None = cluster if cluster is not None else ledger.get("cluster_placement", "graph")
     live_stat: Mapping[str, Any] | None = None
-    if eff_fab is None and eff_cl is not None and eff_cl.topology.adj:
-        eff_fab = _cluster_to_interconnect_fabric(eff_cl, eff_caps)
+    if eff_fab is None and eff_cl is not None and eff_cl.topology.adj: eff_fab = _cluster_to_interconnect_fabric(eff_cl, eff_caps)
     if eff_fab is None:
         from .bridge import probe_live_mesh0_stat
-
         live_stat = probe_live_mesh0_stat()
-        if isinstance(live_stat, Mapping) and live_stat.get("up"):
-            eff_fab = InterconnectFabric.from_mesh_stat(live_stat, fallback_node_arch=node)
-    if eff_fab is None:
-        return ledger
-    if eff_caps is None:
-        eff_caps = eff_fab.dma_caps or DmaDriverCaps.default_mesh0()
-
-    eff_parts: tuple[Placement, ...]
-    if participants is not None:
-        eff_parts = tuple(p if isinstance(p, Placement) else Placement(int(p), 0) for p in participants)
-    elif eff_cl is not None and len(eff_cl.node_ids) >= eff_ws:
-        eff_parts = tuple(Placement(int(n), 0) for n in eff_cl.node_ids[:eff_ws])
+        if isinstance(live_stat, Mapping) and live_stat.get("up"): eff_fab = InterconnectFabric.from_mesh_stat(live_stat, fallback_node_arch=node)
+    if eff_fab is None: return ledger
+    if eff_caps is None: eff_caps = eff_fab.dma_caps or DmaDriverCaps.default_mesh0()
+    if participants is not None: eff_parts = tuple(p if isinstance(p, Placement) else Placement(int(p), 0) for p in participants)
+    elif eff_cl is not None and len(eff_cl.node_ids) >= eff_ws: eff_parts = tuple(Placement(int(n), 0) for n in eff_cl.node_ids[:eff_ws])
     else:
-        nids: list[int] = []
-        if isinstance(live_stat, Mapping):
-            nids = [int(n) for n in ((live_stat.get("map") or {}).get("nodes") or ())]
-        if len(nids) < eff_ws:
-            seen_n: set[int] = set(nids)
-            for lk in eff_fab.links:
-                for ep in (int(lk.src_node), int(lk.dst_node)):
-                    if ep not in seen_n:
-                        seen_n.add(ep); nids.append(ep)
-        if len(nids) < eff_ws:
-            return ledger
+        nids = list(dict.fromkeys([*([int(n) for n in ((live_stat.get("map") or {}).get("nodes") or ())] if isinstance(live_stat, Mapping) else []), *(ep for lk in eff_fab.links for ep in (int(lk.src_node), int(lk.dst_node)))]))
+        if len(nids) < eff_ws: return ledger
         eff_parts = tuple(Placement(n, 0) for n in nids[:eff_ws])
-
-    ledger = ledger.with_property(
-        "fabric_topology", "graph", eff_fab,
-        producer="graph_lowering_dp.compile_to_solved_tile_graph",
-        consumer_scope=SCOPE_EXECUTION_BACKEND, allow_refine=True,
-    )
-    ledger = ledger.with_property(
-        "dma_caps", "graph", eff_caps,
-        producer="graph_lowering_dp.compile_to_solved_tile_graph",
-        consumer_scope=SCOPE_EXECUTION_BACKEND, allow_refine=True,
-    )
-
-    edge_consumers: dict[str, int] = {}
+    for pk, pv in (("fabric_topology", eff_fab), ("dma_caps", eff_caps)):
+        ledger = ledger.with_property(pk, "graph", pv, producer="graph_lowering_dp.compile_to_solved_tile_graph", consumer_scope=SCOPE_EXECUTION_BACKEND, allow_refine=True)
+    edge_consumers: dict[str, int] = {}; prod_by_edge: dict[str, SolvedTileOp] = {}
     for op in final_ops:
-        for e in op.in_edges:
-            edge_consumers[e] = edge_consumers.get(e, 0) + 1
-    prod_by_edge: dict[str, SolvedTileOp] = {}
-    for op in final_ops:
-        for e in op.out_edges:
-            prod_by_edge[e] = op
-
+        for e in op.in_edges: edge_consumers[e] = edge_consumers.get(e, 0) + 1
+        for e in op.out_edges: prod_by_edge[e] = op
+    peer_arches = {**{int(k): v for k, v in (getattr(eff_fab, "node_arches", None) or {}).items()}, int(eff_parts[min(int(rank), len(eff_parts) - 1)].node_id): node}
+    for p_part in eff_parts: peer_arches.setdefault(int(p_part.node_id), node)
     rem_slots = max(1, int(eff_caps.direct_ring_slots) - 1)
     for op in transfer_ops:
-        if not op.in_edges or not op.out_edges:
-            continue
-        in_e = final_edges[op.in_edges[0]]
-        out_e = final_edges[op.out_edges[0]]
+        if not op.in_edges or not op.out_edges: continue
+        in_e, out_e = final_edges[op.in_edges[0]], final_edges[op.out_edges[0]]
         ir_a = dict(op.orig_ir_node.attrs) if (op.orig_ir_node is not None and isinstance(getattr(op.orig_ir_node, "attrs", None), Mapping)) else {}
-        tm_a = dict(op.tile_program.metadata) if op.tile_program is not None else {}
-        ma = {**tm_a, **ir_a, **dict(op.attrs)}
-        ck = str(ma.get("collective_kind", ma.get("transfer_kind", "allreduce"))).strip().lower()
-        if ck in ("all_reduce", "reduce", "sum"):
-            ck = "allreduce"
-        elif ck in ("reduce_scatter", "reducescatter"):
-            ck = "reducescatter"
-        elif ck in ("all_gather", "allgather"):
-            ck = "allgather"
-        elif ck in ("alltoall", "all_to_all"):
-            ck = "all_to_all"
-        elif ck in ("bcast", "broadcast"):
-            ck = "broadcast"
-        elif ck in ("sendrecv", "send_recv", "send", "recv", "p2p"):
-            ck = "p2p"
-        root_r = int(ma.get("root_rank", ma.get("root", 0)))
-        src_r = int(ma.get("src_rank", ma.get("src", 0)))
-        dst_r = int(ma.get("dst_rank", ma.get("dst", (src_r + 1) % len(eff_parts))))
-        if in_e.state.index_dtype == "i64":
-            elem_b = 8
-        elif in_e.state.index_dtype in ("i32", "u32") or in_e.state.is_f32:
-            elem_b = 4
-        elif in_e.state.is_bf16:
-            elem_b = 2
-        elif in_e.state.is_quantized:
-            elem_b = 1
-        elif op.orig_ir_node is not None and hasattr(op.orig_ir_node, "mg_dtype"):
-            elem_b = max(1, int(math.ceil(_mg_dtype_nbytes(int(op.orig_ir_node.mg_dtype)))))
-        else:
-            elem_b = max(1, int(math.ceil(float(in_e.state.bytes_per_elem))))
-        in_b = max(elem_b, int(in_e.nbytes))
-        out_b = max(elem_b, int(out_e.nbytes))
-        shp = in_e.shape if ck != "reducescatter" else out_e.shape
-        if len(shp) >= 2:
-            rows = max(1, int(math.prod(max(1, int(d)) for d in shp[:-1])))
-            cols = max(1, int(shp[-1]))
-        else:
-            nel = max(1, (min(in_b, out_b) // elem_b))
-            if nel >= 64 and nel % 64 == 0:
-                rows, cols = nel // 64, 64
-            else:
-                rows, cols = 1, nel
-
         op_a = dict(op.attrs)
-        raw_wce = op_a.get("wire_codec_expr") or ir_a.get("wire_codec_expr")
-        raw_wc = op_a.get("wire_codec", op_a.get("wire_mode", ir_a.get("wire_codec", ir_a.get("wire_mode"))))
-        pinned_wc: str | None = None
-        if isinstance(raw_wc, str) and raw_wc.strip():
-            wc_low = raw_wc.strip().lower()
-            if wc_low in ("bf16", "f16", "fp16"):
-                wire_ratio, is_packed_wire, pinned_wc = 2.0, False, "bf16"
-            elif wc_low in ("f32", "fp32", "i32", "u32"):
-                wire_ratio, is_packed_wire, pinned_wc = 4.0, False, "fp32"
-            elif wc_low in ("had8", "had6_pk"):
-                inf_wce = infer_wire_codec_expr(wc_low, -1.0, "fwht64")
-                wire_ratio = max(0.25, float(effective_bpe(inf_wce)) / 8.0)
-                is_packed_wire, pinned_wc = True, wc_low
-            else:
-                inf_wce = infer_wire_codec_expr(wc_low, -1.0, "fwht64" if "had" in wc_low else "id")
-                wire_ratio = max(0.25, float(effective_bpe(inf_wce)) / 8.0)
-                leaf_w = _codec_leaf(inf_wce)
-                is_packed_wire = not (isinstance(leaf_w, CodecAtom) and leaf_w.kind in (AtomKind.BF16, AtomKind.FP32))
-                pinned_wc = "bf16" if elem_b == 2 else "fp32"
-        elif isinstance(raw_wce, CodecExpr):
-            wire_ratio = max(0.25, float(effective_bpe(raw_wce)) / 8.0)
-            leaf_w = _codec_leaf(raw_wce)
-            is_packed_wire = not (isinstance(leaf_w, CodecAtom) and leaf_w.kind in (AtomKind.BF16, AtomKind.FP32))
-            if isinstance(leaf_w, CodecAtom) and leaf_w.kind == AtomKind.INT8:
-                pinned_wc = "had8"
-            elif isinstance(leaf_w, CodecAtom) and leaf_w.kind == AtomKind.INT6:
-                pinned_wc = "had6_pk"
-            else:
-                pinned_wc = "fp32" if elem_b == 4 else "bf16"
-        else:
-            wire_ratio = max(0.25, float(in_e.state.bytes_per_elem))
-            is_packed_wire = bool(in_e.state.is_quantized)
-
+        ma = {**(dict(op.tile_program.metadata) if op.tile_program is not None else {}), **ir_a, **op_a}
+        raw_ck = str(ma.get("collective_kind", ma.get("transfer_kind", "allreduce"))).strip().lower()
+        ck = _COLL_KIND_MAP[raw_ck][1] if raw_ck in _COLL_KIND_MAP else raw_ck
+        root_r, src_r = int(ma.get("root_rank", ma.get("root", 0))), int(ma.get("src_rank", ma.get("src", 0)))
+        dst_r = int(ma.get("dst_rank", ma.get("dst", (src_r + 1) % len(eff_parts))))
+        st_in = in_e.state
+        elem_b = 8 if st_in.index_dtype == "i64" else (4 if (st_in.index_dtype in ("i32", "u32") or st_in.is_f32) else (2 if st_in.is_bf16 else (1 if st_in.is_quantized else (max(1, int(math.ceil(_mg_dtype_nbytes(int(op.orig_ir_node.mg_dtype))))) if (op.orig_ir_node is not None and hasattr(op.orig_ir_node, "mg_dtype")) else max(1, int(math.ceil(float(st_in.bytes_per_elem))))))))
+        in_b, out_b = max(elem_b, int(in_e.nbytes)), max(elem_b, int(out_e.nbytes))
+        shp = in_e.shape if ck != "reducescatter" else out_e.shape
+        if len(shp) >= 2: rows, cols = max(1, int(math.prod(max(1, int(d)) for d in shp[:-1]))), max(1, int(shp[-1]))
+        else: nel = max(1, min(in_b, out_b) // elem_b); rows, cols = (nel // 64, 64) if (nel >= 64 and nel % 64 == 0) else (1, nel)
+        wire_ratio, is_packed_wire, pinned_wc = _resolve_wire_codec_pin(op_a.get("wire_codec", op_a.get("wire_mode", ir_a.get("wire_codec", ir_a.get("wire_mode")))), op_a.get("wire_codec_expr") or ir_a.get("wire_codec_expr"), st_in, elem_b)
         prod_op = prod_by_edge.get(op.in_edges[0])
-        has_fused_prod = (
-            prod_op is not None
-            and not prod_op.is_inserted_seam
-            and prod_op.op_kind in ("linear", "wcodec_linear", "air_kernel", "matmul", "gemm")
-            and node.engine_supports_doorbell(isa_engine_id(prod_op.lowering_isa), "dma_nhi")
-            and edge_consumers.get(op.in_edges[0], 0) == 1
-            and ck in ("allreduce", "broadcast", "p2p")
-        )
-        grid_row = 1
-        prod_us = 0.0
+        has_fused_prod = prod_op is not None and not prod_op.is_inserted_seam and prod_op.op_kind in ("linear", "wcodec_linear", "air_kernel", "matmul", "gemm") and node.engine_supports_doorbell(isa_engine_id(prod_op.lowering_isa), "dma_nhi") and edge_consumers.get(op.in_edges[0], 0) == 1 and ck in ("allreduce", "broadcast", "p2p")
+        grid_row, prod_us = 1, 0.0
         if has_fused_prod and prod_op is not None:
             prod_us = max(0.0, float(prod_op.est_us))
-            raw_bm = getattr(prod_op.plan, "bm", getattr(prod_op.plan, "tile_m", 32)) if prod_op.plan is not None else 32
-            tm_val = int(raw_bm) if int(raw_bm) > 0 else 32
-            if prod_op.lowering_isa.value == "apple_air_split_reduce":
-                grid_row = max(1, rows)
-            else:
-                grid_row = max(1, (rows + tm_val - 1) // tm_val)
-
-        up_cplan = ledger.get("crossing_transport", op.op_id)
-        eff_forced_s = forced_strip_count
-        used_up_cplan = False
-        if eff_forced_s is None and up_cplan is not None and getattr(up_cplan, "strip_count", None) is not None:
-            up_sc = int(getattr(up_cplan, "strip_count"))
-            if up_sc > 0:
-                eff_forced_s = up_sc
-                used_up_cplan = True
-
+            tm_val = int(getattr(prod_op.plan, "bm", getattr(prod_op.plan, "tile_m", 32)) or 32) if prod_op.plan is not None else 32
+            grid_row = max(1, rows) if prod_op.lowering_isa.value == "apple_air_split_reduce" else max(1, (rows + max(1, tm_val) - 1) // max(1, tm_val))
+        up_cplan, eff_forced_s, used_up_cplan = ledger.get("crossing_transport", op.op_id), forced_strip_count, False
+        if eff_forced_s is None and up_cplan is not None and getattr(up_cplan, "strip_count", None) is not None and (up_sc := int(getattr(up_cplan, "strip_count"))) > 0:
+            eff_forced_s, used_up_cplan = up_sc, True
         raw_m = ma.get("monoid_kind", ma.get("monoid", "c0_sum"))
         mk_str = str(getattr(raw_m, "value", raw_m)).strip().lower()
-        if mk_str in ("add", "sum", "c0_add", "c0_sum"):
-            mk_str = "c0_sum"
-        shard_elems_cand = max(1, (out_b if ck == "reducescatter" else min(in_b, out_b)) // elem_b)
-        max_wire_kl = float(ma.get("max_wire_kl", 0.01))
-        can_compress_wc = (
-            elem_b == 2
-            and not bool(in_e.state.is_quantized)
-            and shard_elems_cand >= 64
-            and (shard_elems_cand % 64) == 0
-            and ((ck in ("allreduce", "reducescatter") and mk_str == "c0_sum") or ck in ("broadcast", "p2p"))
-        )
-        if pinned_wc is not None:
-            wc_candidates: tuple[str, ...] = (pinned_wc,)
-        elif can_compress_wc and max_wire_kl > 0.0:
-            wc_candidates = ("bf16", "had8", "had6_pk")
-        else:
-            wc_candidates = ("fp32",) if elem_b == 4 else ("bf16",)
-
-        best_cexec = None
-        best_wc = wc_candidates[0]
-        best_fused = False
-        best_key = (float("inf"), float("inf"))
-        peer_arches = {**{int(k): v for k, v in (getattr(eff_fab, "node_arches", None) or {}).items()}, int(eff_parts[min(int(rank), len(eff_parts) - 1)].node_id): node}
-        for p_part in eff_parts:
-            peer_arches.setdefault(int(p_part.node_id), node)
-        for cand_wc in wc_candidates:
+        if mk_str in ("add", "sum", "c0_add", "c0_sum"): mk_str = "c0_sum"
+        shard_el, max_wire_kl = max(1, (out_b if ck == "reducescatter" else min(in_b, out_b)) // elem_b), float(ma.get("max_wire_kl", 0.01))
+        can_comp = elem_b == 2 and not bool(st_in.is_quantized) and shard_el >= 64 and (shard_el % 64) == 0 and ((ck in ("allreduce", "reducescatter") and mk_str == "c0_sum") or ck in ("broadcast", "p2p"))
+        wc_cands: tuple[str, ...] = (pinned_wc,) if pinned_wc is not None else (("bf16", "had8", "had6_pk") if (can_comp and max_wire_kl > 0.0) else (("fp32",) if elem_b == 4 else ("bf16",)))
+        best_cexec, best_wc, best_fused, best_key = None, wc_cands[0], False, (float("inf"), float("inf"))
+        for cand_wc in wc_cands:
             c_is_comp = cand_wc in ("had8", "had6_pk")
-            if c_is_comp:
-                c_wce = infer_wire_codec_expr(cand_wc, -1.0, "fwht64")
-                c_ratio = max(0.25, float(effective_bpe(c_wce)) / 8.0)
-                c_packed = True
-            else:
-                c_wce = None
-                c_ratio = wire_ratio if pinned_wc is not None else float(elem_b)
-                c_packed = is_packed_wire if pinned_wc is not None else False
-            c_fused = has_fused_prod and not c_is_comp
+            c_wce = infer_wire_codec_expr(cand_wc, -1.0, "fwht64") if c_is_comp else None
+            c_ratio = max(0.25, float(effective_bpe(c_wce)) / 8.0) if c_wce is not None else (wire_ratio if pinned_wc is not None else float(elem_b))
+            c_packed, c_fused = (True if c_is_comp else (is_packed_wire if pinned_wc is not None else False)), (has_fused_prod and not c_is_comp)
             eff_in_b = in_b if (c_is_comp or not c_packed) else max(1, int(round(rows * cols * c_ratio)))
-            cand_plan = solve_collective_execution_plan(
-                rows=rows, cols=cols, elem_bytes=elem_b, wire_ratio=c_ratio, is_packed_wire=c_packed,
-                grid_row=(grid_row if c_fused else 1), producer_compute_us=prod_us, fabric=eff_fab, participants=eff_parts,
-                rank=int(rank), node_arches=peer_arches, dma_caps=eff_caps,
-                remaining_ring_slots=rem_slots, allow_factorize=(not c_fused and ck == "allreduce"),
-                allow_strips=c_fused, collective_kind=ck, root_rank=root_r, src_rank=src_r, dst_rank=dst_r,
-                in_bytes=eff_in_b, out_bytes=out_b, forced_strip_count=(eff_forced_s if c_fused else None),
-                wire_codec=cand_wc,
-            )
-            t_codec_us = 0.0
-            c_kl = 0.0
+            cand_plan = solve_collective_execution_plan(rows=rows, cols=cols, elem_bytes=elem_b, wire_ratio=c_ratio, is_packed_wire=c_packed, grid_row=(grid_row if c_fused else 1), producer_compute_us=prod_us, fabric=eff_fab, participants=eff_parts, rank=int(rank), node_arches=peer_arches, dma_caps=eff_caps, remaining_ring_slots=rem_slots, allow_factorize=(not c_fused and ck == "allreduce"), allow_strips=c_fused, collective_kind=ck, root_rank=root_r, src_rank=src_r, dst_rank=dst_r, in_bytes=eff_in_b, out_bytes=out_b, forced_strip_count=(eff_forced_s if c_fused else None), wire_codec=cand_wc)
+            t_codec_us, c_kl = 0.0, 0.0
             if c_is_comp and c_wce is not None:
                 we_inf = WireCodecExpr(c_wce, link_gbs=1e9, latency_us=0.0, pipelined=True)
                 for st in cand_plan.stages:
-                    st_el = max(64, int(st.shard_bytes) // elem_b)
-                    _, _, st_kl, st_enc_us = evaluate_codec_expr(
-                        we_inf, m=1, n=st_el, k=64, node_arch=node, basis_hoisted=False, depth_L=1,
-                    )
-                    t_codec_us += float(st_enc_us)
-                    c_kl = max(c_kl, float(st_kl))
-                if pinned_wc is None and c_kl > max_wire_kl + 1e-12:
-                    continue
+                    _, _, st_kl, st_enc_us = evaluate_codec_expr(we_inf, m=1, n=max(64, int(st.shard_bytes) // elem_b), k=64, node_arch=node, basis_hoisted=False, depth_L=1)
+                    t_codec_us += float(st_enc_us); c_kl = max(c_kl, float(st_kl))
+                if pinned_wc is None and c_kl > max_wire_kl + 1e-12: continue
             cand_key = (float(cand_plan.est_us) + t_codec_us, c_kl)
-            if cand_key < (best_key[0] - 1e-9, best_key[1]):
-                best_key, best_cexec, best_wc, best_fused = cand_key, cand_plan, cand_wc, c_fused
-
+            if cand_key < (best_key[0] - 1e-9, best_key[1]): best_key, best_cexec, best_wc, best_fused = cand_key, cand_plan, cand_wc, c_fused
         assert best_cexec is not None
-        cexec = best_cexec
-        rem_slots = max(0, rem_slots - sum(int(st.ring_slots_used) for st in cexec.stages))
-        derived = (("crossing_transport", op.op_id),) if used_up_cplan else ()
-        ledger = ledger.with_property(
-            "collective_execution", op.op_id, cexec,
-            producer="fabric_flow_ir.solve_collective_execution_plan",
-            consumer_scope=SCOPE_EXECUTION_BACKEND,
-            derived_from=derived,
-            allow_refine=True,
-        )
-        ledger = ledger.with_property(
-            "wire_codec", op.op_id, best_wc,
-            producer="graph_lowering_dp._solve_collective_plans_into_ledger",
-            consumer_scope=SCOPE_EXECUTION_BACKEND,
-            derived_from=(("collective_execution", op.op_id),),
-            allow_refine=True,
-        )
+        cexec = best_cexec; rem_slots = max(0, rem_slots - sum(int(st.ring_slots_used) for st in cexec.stages))
+        ledger = ledger.with_property("collective_execution", op.op_id, cexec, producer="fabric_flow_ir.solve_collective_execution_plan", consumer_scope=SCOPE_EXECUTION_BACKEND, derived_from=(("crossing_transport", op.op_id),) if used_up_cplan else (), allow_refine=True)
+        ledger = ledger.with_property("wire_codec", op.op_id, best_wc, producer="graph_lowering_dp._solve_collective_plans_into_ledger", consumer_scope=SCOPE_EXECUTION_BACKEND, derived_from=(("collective_execution", op.op_id),), allow_refine=True)
         if best_fused and prod_op is not None and len(cexec.stages) == 1 and best_wc not in ("had8", "had6_pk"):
-            ledger = ledger.with_property(
-                "direct_ring_publish", op.op_id, prod_op.op_id,
-                producer="graph_lowering_dp._solve_collective_plans_into_ledger",
-                consumer_scope=SCOPE_EXECUTION_BACKEND,
-                derived_from=(("collective_execution", op.op_id), ("wire_codec", op.op_id)),
-                allow_refine=True,
-            )
+            ledger = ledger.with_property("direct_ring_publish", op.op_id, prod_op.op_id, producer="graph_lowering_dp._solve_collective_plans_into_ledger", consumer_scope=SCOPE_EXECUTION_BACKEND, derived_from=(("collective_execution", op.op_id), ("wire_codec", op.op_id)), allow_refine=True)
     return ledger
 
 
-def _lookup_weight_codec(
-    edge_name: str,
-    weight_codecs: Mapping[str, CodecExpr],
-    *,
-    val: IRValue | None = None,
-    node_attrs: Mapping[str, Any] | None = None,
-) -> CodecExpr | None:
-    if (wc := weight_codecs.get(edge_name)) is not None:
-        return wc
-    if val is not None and val.tied_param_id and (wc := weight_codecs.get(val.tied_param_id)) is not None:
-        return wc
-    if node_attrs is not None:
-        wkey = node_attrs.get("weight_key")
-        if isinstance(wkey, str) and wkey and (wc := weight_codecs.get(wkey)) is not None:
-            return wc
-    for pfx in ("p_", "b_", "c_", "l__self___"):
-        if edge_name.startswith(pfx) and edge_name[len(pfx):] in weight_codecs:
-            return weight_codecs[edge_name[len(pfx):]]
-    return None
+def _lookup_weight_codec(edge_name: str, weight_codecs: Mapping[str, CodecExpr], *, val: IRValue | None = None, node_attrs: Mapping[str, Any] | None = None) -> CodecExpr | None:
+    if (wc := weight_codecs.get(edge_name)) is not None: return wc
+    if val is not None and val.tied_param_id and (wc := weight_codecs.get(val.tied_param_id)) is not None: return wc
+    if node_attrs is not None and isinstance((wkey := node_attrs.get("weight_key")), str) and wkey and (wc := weight_codecs.get(wkey)) is not None: return wc
+    return next((weight_codecs[edge_name[len(p):]] for p in ("p_", "b_", "c_", "l__self___") if edge_name.startswith(p) and edge_name[len(p):] in weight_codecs), None)
 
 
-def _merge_pinned_edge_states(
-    base: Mapping[str, EdgeReprState] | None,
-    override: Mapping[str, EdgeReprState] | None,
-    *,
-    context: str,
-) -> dict[str, EdgeReprState] | None:
-    if not base and not override:
-        return None
-    merged: dict[str, EdgeReprState] = dict(base or {})
-    for eid, st in (override or {}).items():
-        if eid in merged and merged[eid] != st:
-            raise ValueError(
-                f"{context}: conflicting pinned_edge_states for edge {eid!r}: "
-                f"{merged[eid].pretty()} vs {st.pretty()}"
-            )
-        merged[eid] = st
-    return merged
-
-
-def _merge_weight_codecs(
-    base: Mapping[str, CodecExpr] | None,
-    override: Mapping[str, CodecExpr] | None,
-    *,
-    context: str,
-) -> dict[str, CodecExpr] | None:
-    if not base and not override:
-        return None
-    merged: dict[str, CodecExpr] = dict(base or {})
-    for eid, ce in (override or {}).items():
-        if eid in merged and merged[eid] != ce:
-            raise ValueError(
-                f"{context}: conflicting weight_codecs for edge {eid!r}: "
-                f"{merged[eid].label()} vs {ce.label()}"
-            )
-        merged[eid] = ce
-    return merged
-
-
-def _bind_weight_codecs_to_graph(
-    ir_graph: MeshIRGraph,
-    weight_codecs: Mapping[str, CodecExpr],
-    *,
-    pinned_edge_states: Mapping[str, EdgeReprState] | None = None,
-) -> MeshIRGraph:
-    if not weight_codecs:
-        return ir_graph
-    new_values: dict[str, IRValue] = dict(ir_graph.values)
-    updated_weights: dict[str, CodecExpr] = {}
+def _bind_weight_codecs_to_graph(ir_graph: MeshIRGraph, weight_codecs: Mapping[str, CodecExpr], *, pinned_edge_states: Mapping[str, EdgeReprState] | None = None) -> MeshIRGraph:
+    if not weight_codecs: return ir_graph
+    new_values, updated_weights, new_nodes, changed = dict(ir_graph.values), {}, [], False
 
     def _bind_val(we: str, wc: CodecExpr, k_hint: int = 0) -> bool:
         is_z = _is_zero_codec_expr(wc)
         desc, basis_obj, in_had, mg_dt, _, _, _ = _decompose_codec_for_lowering(wc, is_zero=is_z)
         if pinned_edge_states and we in pinned_edge_states:
-            pin_st = pinned_edge_states[we]
-            wc_st = EdgeReprState.from_codec(wc, is_measure_zero=is_z)
+            pin_st, wc_st = pinned_edge_states[we], EdgeReprState.from_codec(wc, is_measure_zero=is_z)
             if pin_st != STD_ZERO_STATE and pin_st != wc_st:
-                raise ValueError(
-                    f"Conflicting pinned_edge_states and weight_codecs for weight edge {we!r}: "
-                    f"pinned {pin_st.pretty()} vs codec {wc_st.pretty()}"
-                )
+                raise ValueError(f"Conflicting pinned_edge_states and weight_codecs for weight edge {we!r}: pinned {pin_st.pretty()} vs codec {wc_st.pretty()}")
         updated_weights[we] = wc
         if we in new_values:
-            ov = new_values[we]
-            nel = _value_elems(ov)
+            ov = new_values[we]; nel = _value_elems(ov)
             nb = 0 if is_z else (max(1, int(math.ceil(nel * effective_bpe(wc) / 8.0))) if nel > 0 else ov.nbytes)
-            k_ext = k_hint if k_hint > 0 else (int(ov.shape[-1]) if ov.shape else 0)
+            k_ext = k_hint or (int(ov.shape[-1]) if ov.shape else 0)
             md = MixedTensorDomain.from_codec_expr(wc, k_ext) if (not is_z and k_ext > 0) else ov.mixed_domain
-            new_values[we] = dc_replace(
-                ov,
-                mg_dtype=mg_dt if is_z or int(ov.mg_dtype) != 2 else ov.mg_dtype,
-                nbytes=nb,
-                buf_kind=MG_BUF_WEIGHT,
-                domain=DataDomain.WEIGHT,
-                in_hadamard_basis=in_had,
-                basis=basis_obj,
-                codec_expr=wc,
-                codec_descriptor=desc,
-                mixed_domain=md,
-            )
+            new_values[we] = dc_replace(ov, mg_dtype=mg_dt if is_z or int(ov.mg_dtype) != 2 else ov.mg_dtype, nbytes=nb, buf_kind=MG_BUF_WEIGHT, domain=DataDomain.WEIGHT, in_hadamard_basis=in_had, basis=basis_obj, codec_expr=wc, codec_descriptor=desc, mixed_domain=md)
         return in_had
 
-    new_nodes: list[IRNode] = []
-    changed = False
     for nd in ir_graph.nodes:
-        op_k = _infer_op_kind(nd)
-        if op_k not in _LINEAR_C0_OPS:
-            new_nodes.append(nd)
-            continue
-        matched: tuple[str, CodecExpr] | None = None
-        for we in nd.inputs[1:]:
-            if we is None:
-                continue
-            iv = new_values.get(we)
-            if (_is_weight_value(iv) or iv is None) and (wc_c := _lookup_weight_codec(we, weight_codecs, val=iv, node_attrs=nd.attrs)) is not None:
-                matched = (we, wc_c)
-                break
-        if matched is None:
-            new_nodes.append(nd)
-            continue
+        if _infer_op_kind(nd) not in _LINEAR_C0_OPS: new_nodes.append(nd); continue
+        matched = next(((we, wc_c) for we in nd.inputs[1:] if we is not None and (_is_weight_value(iv := new_values.get(we)) or iv is None) and (wc_c := _lookup_weight_codec(we, weight_codecs, val=iv, node_attrs=nd.attrs)) is not None), None)
+        if matched is None: new_nodes.append(nd); continue
         we, wc = matched
-        k_hint = int(nd.attrs.get("K", 0))
-        if k_hint <= 0 and isinstance(ec_a := nd.attrs.get("contract"), TensorContract):
-            k_hint = int(ec_a.K)
-        in_had = _bind_val(we, wc, k_hint=k_hint)
-        new_attrs = dict(nd.attrs)
-        new_attrs["weight_codec"] = wc
-        new_attrs["codec_expr"] = wc
-        if in_had:
-            new_attrs["in_hadamard_basis"] = True
-        if new_attrs.get("op_kind") in ("linear", "gemm") and _is_non_trivial_codec_expr(wc):
-            new_attrs["op_kind"] = "wcodec_linear"
+        k_hint = int(nd.attrs.get("K", 0)) or (int(ec_a.K) if isinstance(ec_a := nd.attrs.get("contract"), TensorContract) else 0)
+        in_had, new_attrs = _bind_val(we, wc, k_hint=k_hint), dict(nd.attrs)
+        new_attrs["weight_codec"] = new_attrs["codec_expr"] = wc
+        if in_had: new_attrs["in_hadamard_basis"] = True
+        if new_attrs.get("op_kind") in ("linear", "gemm") and _is_non_trivial_codec_expr(wc): new_attrs["op_kind"] = "wcodec_linear"
         if isinstance(ec_a := new_attrs.get("contract"), TensorContract) and not _is_zero_codec_expr(wc):
             new_attrs["contract"] = dc_replace(ec_a, b_domain=MixedTensorDomain.from_codec_expr(wc, int(ec_a.K)))
         if isinstance(tp_a := new_attrs.get("tile_program"), TileMonoidProgram):
-            tp_upd: dict[str, Any] = {}
-            if tp_a.weight_codec != wc:
-                tp_upd["weight_codec"] = wc
-                tp_upd["selected_plan"] = None
-            if len(tp_a.inputs) >= 2 and not _is_zero_codec_expr(wc):
-                b_dom = MixedTensorDomain.from_codec_expr(wc, max(1, int(tp_a.k)))
-                if tp_a.inputs[1].domain != b_dom:
-                    tp_upd["inputs"] = (tp_a.inputs[0], dc_replace(tp_a.inputs[1], domain=b_dom), *tp_a.inputs[2:])
-                    tp_upd["selected_plan"] = None
-            if tp_upd:
-                new_attrs["tile_program"] = dc_replace(tp_a, **tp_upd)
-        new_nodes.append(dc_replace(nd, attrs=new_attrs))
-        changed = True
-
+            tp_upd: dict[str, Any] = {"weight_codec": wc, "selected_plan": None} if tp_a.weight_codec != wc else {}
+            if len(tp_a.inputs) >= 2 and not _is_zero_codec_expr(wc) and tp_a.inputs[1].domain != (b_dom := MixedTensorDomain.from_codec_expr(wc, max(1, int(tp_a.k)))):
+                tp_upd["inputs"], tp_upd["selected_plan"] = (tp_a.inputs[0], dc_replace(tp_a.inputs[1], domain=b_dom), *tp_a.inputs[2:]), None
+            if tp_upd: new_attrs["tile_program"] = dc_replace(tp_a, **tp_upd)
+        new_nodes.append(dc_replace(nd, attrs=new_attrs)); changed = True
     for vn, iv in list(new_values.items()):
-        if vn not in updated_weights and _is_weight_value(iv):
-            if (wc_c := _lookup_weight_codec(vn, weight_codecs, val=iv)) is not None:
-                _bind_val(vn, wc_c)
-                changed = True
-
-    if not changed:
-        return ir_graph
-    return ir_graph.derive(nodes=new_nodes, values=new_values, pass_name="graph_lowering_dp._bind_weight_codecs")
-
+        if vn not in updated_weights and _is_weight_value(iv) and (wc_c := _lookup_weight_codec(vn, weight_codecs, val=iv)) is not None: _bind_val(vn, wc_c); changed = True
+    return ir_graph.derive(nodes=new_nodes, values=new_values, pass_name="graph_lowering_dp._bind_weight_codecs") if changed else ir_graph
 
 def _is_lossy_codec_expr(expr: CodecExpr) -> bool:
-    if _is_zero_codec_expr(expr):
-        return False
-    inner: CodecExpr = expr.payload if isinstance(expr, WireCodecExpr) else expr
-    unw = inner.unwrap_transforms()
-    core = unw.core
-    if isinstance(core, CodecAtom) and core.kind in (AtomKind.FP32, AtomKind.BF16, AtomKind.ZERO):
-        return False
-    return True
+    if _is_zero_codec_expr(expr): return False
+    core = (expr.payload if isinstance(expr, WireCodecExpr) else expr).unwrap_transforms().core
+    return not (isinstance(core, CodecAtom) and core.kind in (AtomKind.FP32, AtomKind.BF16, AtomKind.ZERO))
 
-
-def _aggregate_error_certificate(
-    final_ops: Sequence[SolvedTileOp],
-    final_edges: Mapping[str, SolvedTileEdge],
-    coded_edge_reps: Mapping[str, Any] | None = None,
-) -> ErrorCertificate:
-    cert = ErrorCertificate.identity()
-    seen: set[tuple[str, str]] = set()
-    reps = coded_edge_reps or {}
-
+def _aggregate_error_certificate(final_ops: Sequence[SolvedTileOp], final_edges: Mapping[str, SolvedTileEdge], coded_edge_reps: Mapping[str, Any] | None = None) -> ErrorCertificate:
+    cert, seen, reps = ErrorCertificate.identity(), set(), coded_edge_reps or {}
     def _add_codec(name: str, expr: CodecExpr) -> None:
         nonlocal cert
         lbl = expr.label()
-        if (name, lbl) in seen:
-            return
+        if (name, lbl) in seen or _is_zero_codec_expr(expr): return
         seen.add((name, lbl))
-        if _is_zero_codec_expr(expr):
-            return
         if not _is_lossy_codec_expr(expr):
-            inner: CodecExpr = expr.payload if isinstance(expr, WireCodecExpr) else expr
-            if inner.unwrap_transforms().ortho_bases:
+            if (expr.payload if isinstance(expr, WireCodecExpr) else expr).unwrap_transforms().ortho_bases:
                 cert = cert.compose(ErrorCertificate(0.0, 0.0, WitnessTier.WEAK_BISIM, 32, (f"{name}:{lbl}",)))
             return
         rep = reps.get(name)
-        if rep is not None and getattr(rep, "codec", None) == expr:
-            kl = max(0.0, float(getattr(rep, "analytical_kl", 0.0)))
-            snr_db = float(getattr(rep, "snr_db", 140.0))
-        else:
-            mom = evaluate_operator_moments(expr)
-            kl = max(0.0, float(mom.analytical_kl(depth_L=1)))
-            snr_db = float(mom.snr_db)
-        rel_rmse = 0.0 if snr_db >= 140.0 else max(0.0, 10.0 ** (-snr_db / 20.0))
-        cert = cert.compose(
-            ErrorCertificate(
-                kl_divergence=kl,
-                rel_rmse_bound=rel_rmse,
-                witness_tier=WitnessTier.RATE_DISTORTION,
-                min_acc_bits=32,
-                sources=(f"{name}:{lbl}",),
-            )
-        )
-
+        if rep is not None and getattr(rep, "codec", None) == expr: kl, snr_db = max(0.0, float(getattr(rep, "analytical_kl", 0.0))), float(getattr(rep, "snr_db", 140.0))
+        else: mom = evaluate_operator_moments(expr); kl, snr_db = max(0.0, float(mom.analytical_kl(depth_L=1))), float(mom.snr_db)
+        cert = cert.compose(ErrorCertificate(kl_divergence=kl, rel_rmse_bound=0.0 if snr_db >= 140.0 else max(0.0, 10.0 ** (-snr_db / 20.0)), witness_tier=WitnessTier.RATE_DISTORTION, min_acc_bits=32, sources=(f"{name}:{lbl}",)))
     for ename, edge in final_edges.items():
-        if edge.state.is_index or edge.state.is_zero:
-            continue
-        _add_codec(ename, edge.state.codec)
+        if not edge.state.is_index and not edge.state.is_zero: _add_codec(ename, edge.state.codec)
     for op in final_ops:
         if op.tile_program is not None:
-            if isinstance(wc := op.tile_program.weight_codec, CodecExpr):
-                w_nm = next((e for e in op.in_edges[1:] if e in final_edges and final_edges[e].is_weight), f"{op.op_id}:weight")
-                _add_codec(w_nm, wc)
-            if isinstance(kvc := op.tile_program.kv_codec, CodecExpr):
-                _add_codec(f"{op.op_id}:kv", kvc)
+            if isinstance(wc := op.tile_program.weight_codec, CodecExpr): _add_codec(next((e for e in op.in_edges[1:] if e in final_edges and final_edges[e].is_weight), f"{op.op_id}:weight"), wc)
+            if isinstance(kvc := op.tile_program.kv_codec, CodecExpr): _add_codec(f"{op.op_id}:kv", kvc)
     return cert
+
+def _basis_str(st: EdgeReprState) -> str:
+    return "fwht64" if st.is_fwht64 else ("rope" if st.is_rope else "identity")
 
 
 def compile_to_solved_tile_graph(
@@ -2262,94 +1485,79 @@ def compile_to_solved_tile_graph(
     eff_weight_codecs = dict(weight_codecs) if weight_codecs is not None else None
     eff_duals = {k: dict(v) for k, v in timing_duals_summary.items()} if timing_duals_summary is not None else None
     eff_digest = extensive_digest if extensive_digest is not None else (ir_graph.metadata.get("extensive_digest") if isinstance(ir_graph.metadata.get("extensive_digest"), str) else None)
-    eff_cands = candidate_states
-
     parent_ledger = require_solver_ledger(ir_graph.solver_ledger, context="compile_to_solved_tile_graph")
     eff_cluster = cluster if cluster is not None else parent_ledger.get("cluster_placement", "graph")
     eff_dma_caps = dma_caps if dma_caps is not None else parent_ledger.get("dma_caps", "graph")
     eff_fabric = fabric if fabric is not None else parent_ledger.get("fabric_topology", "graph")
-    if eff_weight_codecs:
-        ir_graph = _bind_weight_codecs_to_graph(ir_graph, eff_weight_codecs, pinned_edge_states=eff_pinned)
+    if eff_weight_codecs: ir_graph = _bind_weight_codecs_to_graph(ir_graph, eff_weight_codecs, pinned_edge_states=eff_pinned)
     egraph_rep = canonicalize_graph_via_egraph(ir_graph) if (run_egraph and ir_graph.nodes) else None
-    if egraph_rep is not None and isinstance(egraph_rep.graph, MeshIRGraph):
-        ir_graph = egraph_rep.graph
+    if egraph_rep is not None and isinstance(egraph_rep.graph, MeshIRGraph): ir_graph = egraph_rep.graph
     mg: MeshIRGraph = fuse_epilogue_and_transfer_ops(ir_graph, node=node, output_names=output_names) if ir_graph.nodes else ir_graph
-    dp_plan = solve_graph_lowering_plan(mg, node, candidate_states=eff_cands, enforce_weight_basis=enforce_weight_basis, output_names=output_names, pinned_edge_states=eff_pinned, cluster=eff_cluster, dma_caps=eff_dma_caps, fabric=eff_fabric, transport_profile=transport_profile)
+    dp_plan = solve_graph_lowering_plan(mg, node, candidate_states=candidate_states, enforce_weight_basis=enforce_weight_basis, output_names=output_names, pinned_edge_states=eff_pinned, cluster=eff_cluster, dma_caps=eff_dma_caps, fabric=eff_fabric, transport_profile=transport_profile)
     eff_budget = error_budget if error_budget is not None else ErrorBudget()
 
     if not mg.nodes:
         err_cert = ErrorCertificate.identity()
-        if error_budget is not None:
-            err_cert.verify_within_budget(error_budget, context="compile_to_solved_tile_graph(empty)")
-        ledger = mg.solver_ledger.with_property(
-            "error_certificate", "graph", err_cert,
-            producer="graph_lowering_dp.compile_to_solved_tile_graph",
-            consumer_scope=SCOPE_VERIFICATION, allow_refine=True,
-        )
-        e_ports = list(persistent_ports)
-        seen_p = {(p.in_edge, p.out_edge) for p in e_ports}
-        e_ports.extend(PersistentStatePort(f"state_{ie}", ie, oe, max(int(getattr(mg.values.get(ie), "nbytes", 0)), int(getattr(mg.values.get(oe), "nbytes", 0)))) for ie, oe in state_pairs if (ie, oe) not in seen_p)
+        if error_budget is not None: err_cert.verify_within_budget(error_budget, context="compile_to_solved_tile_graph(empty)")
+        ledger = mg.solver_ledger.with_property("error_certificate", "graph", err_cert, producer="graph_lowering_dp.compile_to_solved_tile_graph", consumer_scope=SCOPE_VERIFICATION, allow_refine=True)
+        seen_p = {(p.in_edge, p.out_edge) for p in persistent_ports}
+        e_ports = (*persistent_ports, *(PersistentStatePort(f"state_{ie}", ie, oe, max(int(getattr(mg.values.get(ie), "nbytes", 0)), int(getattr(mg.values.get(oe), "nbytes", 0)))) for ie, oe in state_pairs if (ie, oe) not in seen_p))
         ledger.assert_preserves(parent_ledger, pass_name="compile_to_solved_tile_graph(empty)")
-        return SolvedTileGraph(node.sku_id, (), {}, (), (), (), pass_allocate_wave_arena_slots((), max_activation_bytes=memory_budget_bytes), 0, dp_plan, 0, 0, 0, 0.0, persistent_state_ports=tuple(e_ports), egraph_report=egraph_rep, extensive_digest=eff_digest, timing_duals_summary=eff_duals, error_budget=eff_budget, error_certificate=err_cert, solver_ledger=ledger)
+        return SolvedTileGraph(node.sku_id, (), {}, (), (), (), pass_allocate_wave_arena_slots((), max_activation_bytes=memory_budget_bytes), 0, dp_plan, 0, 0, 0, 0.0, persistent_state_ports=e_ports, egraph_report=egraph_rep, extensive_digest=eff_digest, timing_duals_summary=eff_duals, error_budget=eff_budget, error_certificate=err_cert, solver_ledger=ledger)
 
-    specs = _infer_specs_for_graph(mg)
-    topo, dedges = _extract_dataflow_dag(mg, specs)
+    specs = _infer_specs_for_graph(mg); topo, dedges = _extract_dataflow_dag(mg, specs)
     out_by_src: dict[int, list[_DataEdge]] = {i: [] for i in range(len(specs))}
     for de in dedges: out_by_src[de.src_idx].append(de)
     seam_pair, eff_out_idx, ep_ops_idx, est_idx = {(s.src_node, s.dst_node): s for s in dp_plan.seams}, {}, {}, {}
     from .tile_monoid_ir import _apple_i8_codec_geom
-
-    def _needs_bf16_hi(dst_sp: _NodeSpec) -> bool:
-        if dst_sp.op_kind not in _LINEAR_C0_OPS or not isinstance(dst_sp.weight_codec, CodecExpr):
-            return False
-        g = _apple_i8_codec_geom(dst_sp.weight_codec, int(dst_sp.k), skip_fwht=True)
-        return g is not None and g[1] > 0
-
     for u in topo:
         sp, ch = specs[u], dp_plan.choices[specs[u].node_id]
         eo, eu, nat = ch.output_state, ch.node_est_us, _producer_native_output_state(sp, ch.input_state)
-        any_needs_hi = any(_needs_bf16_hi(specs[de.dst_idx]) for de in out_by_src[u])
-        if any_needs_hi and eo.is_i8:
-            eo = STD_BF16_STATE
-        elif len(out_by_src[u]) == 1 and (sr := seam_pair.get((ch.node_id, dp_plan.choices[specs[out_by_src[u][0].dst_idx].node_id].node_id))) is not None and sr.fused and sr.src_state != sr.dst_state and not any_needs_hi:
+        any_hi = any(specs[de.dst_idx].op_kind in _LINEAR_C0_OPS and isinstance(specs[de.dst_idx].weight_codec, CodecExpr) and (g := _apple_i8_codec_geom(specs[de.dst_idx].weight_codec, int(specs[de.dst_idx].k), skip_fwht=True)) is not None and g[1] > 0 for de in out_by_src[u])
+        if any_hi and eo.is_i8: eo = STD_BF16_STATE
+        elif len(out_by_src[u]) == 1 and (sr := seam_pair.get((ch.node_id, dp_plan.choices[specs[out_by_src[u][0].dst_idx].node_id].node_id))) is not None and sr.fused and sr.src_state != sr.dst_state and not any_hi:
             eo, eu = sr.dst_state, round(eu + sr.transition_us, 4)
         ep_ops_idx[u] = _epilogue_ops_for_transition(nat, eo) if (ch.fused_boundary_pack or eo != ch.output_state or (sp.producer_supports_fused_epilogue and eo != nat)) else ()
         eff_out_idx[u], est_idx[u] = eo, eu
 
-    estate: dict[str, EdgeReprState] = {}
-    eshape: dict[str, tuple[int, ...]] = {}
-    eelems: dict[str, int] = {}
-    eprod: dict[str, str | None] = {}
-    eprod_us: dict[str, float] = {}
-    eis_w: dict[str, bool] = {}
+    estate: dict[str, EdgeReprState] = {}; eshape: dict[str, tuple[int, ...]] = {}; eelems: dict[str, int] = {}
+    eprod: dict[str, str | None] = {}; eprod_us: dict[str, float] = {}; eis_w: dict[str, bool] = {}
     prod_ir = {o for nd in mg.nodes for o in nd.outputs if o is not None}
     for vn, iv in mg.values.items():
         if (wf := _is_weight_value(iv)) or vn not in prod_ir:
             eshape[vn], eelems[vn] = _infer_edge_shape_and_elems(vn, mg.values)
             estate[vn], eprod[vn], eprod_us[vn], eis_w[vn] = _infer_external_value_state(iv), None, 0.0, wf
-
-    w_states: dict[str, set[EdgeReprState]] = {}
-    w_kinds: dict[str, set[str]] = {}
+    w_states: dict[str, set[EdgeReprState]] = {}; w_kinds: dict[str, set[str]] = {}
     for u in topo:
         sp, ch = specs[u], dp_plan.choices[specs[u].node_id]
         for inp in mg.nodes[u].inputs:
-            if inp is not None and _is_weight_value(mg.values.get(inp)):
-                w_states.setdefault(inp, set()).add(ch.input_state); w_kinds.setdefault(inp, set()).add(sp.op_kind)
+            if inp is not None and _is_weight_value(mg.values.get(inp)): w_states.setdefault(inp, set()).add(ch.input_state); w_kinds.setdefault(inp, set()).add(sp.op_kind)
     for wn, ss in w_states.items():
-        if (val := mg.values.get(wn)) is not None and len(ss) == 1 and "wcodec_linear" not in w_kinds.get(wn, set()) and _val_is_plain_bf16(val):
-            estate[wn] = next(iter(ss))
+        if (val := mg.values.get(wn)) is not None and len(ss) == 1 and "wcodec_linear" not in w_kinds.get(wn, set()) and _val_is_plain_bf16(val): estate[wn] = next(iter(ss))
 
-    final_ops: list[SolvedTileOp] = []
-    conv_cache: dict[tuple[str, EdgeReprState], str] = {}
-    scale_edge_of: dict[str, str] = {}
-    hi_edge_of: dict[str, str] = {}
-    seam_ctr = 0
+    final_ops: list[SolvedTileOp] = []; conv_cache: dict[tuple[str, EdgeReprState], str] = {}
+    scale_edge_of: dict[str, str] = {}; hi_edge_of: dict[str, str] = {}; seam_ctr = 0
+
+    def _emit_seam(inp: str, cur_st: EdgeReprState, tgt_st: EdgeReprState, csh: tuple[int, ...], cel: int, cid: str, ce: str, extra_md: list[tuple[str, Any]], extra_attrs: list[tuple[str, Any]], *, override_us: float | None = None, add_row_scale: bool = False) -> str:
+        s_rows = max(1, int(math.prod(csh[:-1]))) if len(csh) >= 2 else 1
+        s_cols = max(1, int(csh[-1])) if csh else max(1, int(cel))
+        sprog = lift_repr_convert_to_tile_ir(s_rows, s_cols, src_basis=_basis_str(cur_st), dst_basis=_basis_str(tgt_st), src_codomain=cur_st.exec_codomain, dst_codomain=tgt_st.exec_codomain, src_gauge="unit" if isinstance(cur_st.gauge, UnitGauge) else "diag", dst_gauge="unit" if isinstance(tgt_st.gauge, UnitGauge) else "diag", name=cid)
+        if extra_md: sprog = dc_replace(sprog, metadata=tuple(sprog.metadata) + tuple(extra_md))
+        ssolved, splan = _solve_program_and_plan(sprog, node)
+        sus = float(splan.est_us) if override_us is None else override_us
+        seam_outs: tuple[str, ...] = (ce,)
+        if add_row_scale and tgt_st.is_i8:
+            se = f"{ce}__row_scale"; seam_outs = (ce, se); scale_edge_of[ce] = se
+            eshape[se], eelems[se], estate[se], eprod[se], eprod_us[se], eis_w[se] = (s_rows,), s_rows, STD_F32_STATE, cid, sus, False
+        final_ops.append(SolvedTileOp(cid, "repr_convert", ssolved, (inp,), seam_outs, cur_st, tgt_st, splan.lowering_isa, splan, (), True, cur_st, tgt_st, sus, None, tuple(extra_attrs)))
+        eshape[ce], eelems[ce], estate[ce], eprod[ce], eprod_us[ce], eis_w[ce] = csh, cel, tgt_st, cid, sus, False
+        return ce
+
     for u in topo:
         sp, nd, ch = specs[u], mg.nodes[u], dp_plan.choices[specs[u].node_id]
         raw_alg_eps = nd.attrs.get("epilogue_ops", ())
         alg_eps = tuple(str(e).strip().lower() for e in raw_alg_eps if str(e).strip()) if isinstance(raw_alg_eps, (tuple, list)) else ()
-        eo, ep_ops, rewired_in = eff_out_idx[u], tuple(dict.fromkeys((*alg_eps, *ep_ops_idx[u]))), []
-        orig_act_in: str | None = None
+        eo, ep_ops, rewired_in, orig_act_in = eff_out_idx[u], tuple(dict.fromkeys((*alg_eps, *ep_ops_idx[u]))), [], None
         for ii, inp in enumerate(nd.inputs):
             if inp is None: continue
             val = mg.values.get(inp)
@@ -2358,45 +1566,24 @@ def compile_to_solved_tile_graph(
                     eshape[inp], eelems[inp] = _infer_edge_shape_and_elems(inp, mg.values)
                     estate[inp], eprod[inp], eprod_us[inp] = (_infer_external_value_state(val) if val is not None else ch.input_state), None, 0.0
                 eis_w[inp] = True; w_kinds.setdefault(inp, set()).add(sp.op_kind); rewired_in.append(inp); continue
-            if orig_act_in is None:
-                orig_act_in = inp
+            if orig_act_in is None: orig_act_in = inp
             if inp not in estate:
                 eshape[inp], eelems[inp] = _infer_edge_shape_and_elems(inp, mg.values, sp)
                 estate[inp], eprod[inp], eprod_us[inp], eis_w[inp] = (_infer_external_value_state(val) if val is not None else STD_BF16_STATE), None, 0.0, False
             cur_st, tgt_st = estate[inp], ch.input_state
-            if cur_st == tgt_st or cur_st.exec_codomain in ("i32", "u32", "i64") or (sp.op_kind in _INDEX_MAP_OPS and cur_st.is_identity_basis) or (sp.op_kind in _C2_SCAN_OPS and ii == 0 and len(nd.inputs) >= 2 and cur_st == STD_F32_STATE) or (sp.op_kind == "recurrent_carry" and ii in (1, 2)):
+            if cur_st == tgt_st or cur_st.exec_codomain in _INDEX_DTYPES or (sp.op_kind in _INDEX_MAP_OPS and cur_st.is_identity_basis) or (sp.op_kind in _C2_SCAN_OPS and ii == 0 and len(nd.inputs) >= 2 and cur_st == STD_F32_STATE) or (sp.op_kind == "recurrent_carry" and ii in (1, 2)):
                 rewired_in.append(inp); continue
             if (ce := conv_cache.get((inp, tgt_st))) is None:
                 cid = f"seam_{seam_ctr}_{inp}"
                 tag = f"{'fwht64' if tgt_st.is_fwht64 else ('rope' if tgt_st.is_rope else 'id')}_{'u' if isinstance(tgt_st.gauge, UnitGauge) else 'd'}_{tgt_st.exec_codomain}"
-                ce, seam_ctr, cel, csh = f"{inp}__seam_{seam_ctr}_{tag}", seam_ctr + 1, eelems.get(inp, sp.out_elems), eshape.get(inp, ())
-                s_rows = max(1, int(math.prod(csh[:-1]))) if len(csh) >= 2 else 1
-                s_cols = max(1, int(csh[-1])) if csh else max(1, int(cel))
+                ce_nm, seam_ctr, cel, csh = f"{inp}__seam_{seam_ctr}_{tag}", seam_ctr + 1, eelems.get(inp, sp.out_elems), eshape.get(inp, ())
                 sus, _, srsn = estimate_seam_transition_us(cur_st, tgt_st, cel, node, consumer_op_kind=sp.op_kind, consumer_gain_mode=sp.gain_mode, consumer_monoid_kind=sp.monoid_kind, consumer_scalar_norm_weight=sp.scalar_norm_weight, consumer_wire_hadamard_legal=sp.wire_hadamard_legal)
-                sprog = lift_repr_convert_to_tile_ir(s_rows, s_cols, src_basis="fwht64" if cur_st.is_fwht64 else ("rope" if cur_st.is_rope else "identity"), dst_basis="fwht64" if tgt_st.is_fwht64 else ("rope" if tgt_st.is_rope else "identity"), src_codomain=cur_st.exec_codomain, dst_codomain=tgt_st.exec_codomain, src_gauge="unit" if isinstance(cur_st.gauge, UnitGauge) else "diag", dst_gauge="unit" if isinstance(tgt_st.gauge, UnitGauge) else "diag", name=cid)
-                s_extra_md: list[tuple[str, Any]] = []
-                if tgt_st.is_fwht64:
-                    s_extra_md.append(("rad_sign_mask", int(RAD_FWHT64_BASIS.rad_sign_mask)))
-                if tgt_st.is_i8:
-                    s_extra_md.append(("scale_mode", "per_row"))
-                seam_extra_attrs: list[tuple[str, Any]] = [("epilogue_ops", _epilogue_ops_for_transition(cur_st, tgt_st)), ("reason", srsn), ("source_edge", inp)]
+                s_md: list[tuple[str, Any]] = ([("rad_sign_mask", int(RAD_FWHT64_BASIS.rad_sign_mask))] if tgt_st.is_fwht64 else []) + ([("scale_mode", "per_row")] if tgt_st.is_i8 else [])
+                s_at: list[tuple[str, Any]] = [("epilogue_ops", _epilogue_ops_for_transition(cur_st, tgt_st)), ("reason", srsn), ("source_edge", inp)]
                 if cur_st.is_i8 and (se_in := scale_edge_of.get(inp)) is not None:
-                    seam_extra_attrs.append(("act_scale_edge", se_in))
-                    s_extra_md.append(("src_scale_mode", "per_row"))
-                if s_extra_md:
-                    sprog = dc_replace(sprog, metadata=tuple(sprog.metadata) + tuple(s_extra_md))
-                ssolved, splan = _solve_program_and_plan(sprog, node)
-                seam_outs: tuple[str, ...] = (ce,)
-                if tgt_st.is_i8:
-                    se = f"{ce}__row_scale"
-                    seam_outs = (ce, se)
-                    scale_edge_of[ce] = se
-                    eshape[se], eelems[se], estate[se], eprod[se], eprod_us[se], eis_w[se] = (s_rows,), s_rows, STD_F32_STATE, cid, sus, False
-                if cur_st.is_bf16 and cur_st.is_identity_basis:
-                    hi_edge_of[ce] = inp
-                final_ops.append(SolvedTileOp(cid, "repr_convert", ssolved, (inp,), seam_outs, cur_st, tgt_st, splan.lowering_isa, splan, (), True, cur_st, tgt_st, sus, None, tuple(seam_extra_attrs)))
-                conv_cache[(inp, tgt_st)] = ce
-                eshape[ce], eelems[ce], estate[ce], eprod[ce], eprod_us[ce], eis_w[ce] = csh, cel, tgt_st, cid, sus, False
+                    s_at.append(("act_scale_edge", se_in)); s_md.append(("src_scale_mode", "per_row"))
+                if cur_st.is_bf16 and cur_st.is_identity_basis: hi_edge_of[ce_nm] = inp
+                ce = conv_cache[(inp, tgt_st)] = _emit_seam(inp, cur_st, tgt_st, csh, cel, cid, ce_nm, s_md, s_at, override_us=sus, add_row_scale=True)
             rewired_in.append(ce)
         raw_out_names = tuple(o for o in nd.outputs if o is not None)
         out_names_list = list(raw_out_names)
@@ -2405,105 +1592,64 @@ def compile_to_solved_tile_graph(
             ov = mg.values.get(onm)
             estate[onm], eprod[onm], eprod_us[onm], eis_w[onm] = (_infer_external_value_state(ov) if (sp.op_kind in _INDEX_MAP_OPS and ov is not None) else eo), sp.node_id, est_idx[u], False
             if eo.is_i8 and (sp.op_kind == "rms_norm" or sp.op_kind in _POINTWISE_LIFT_OPS):
-                se = f"{onm}__row_scale"
-                osh = eshape[onm]
+                se, osh = f"{onm}__row_scale", eshape[onm]
                 s_rows = max(1, int(math.prod(osh[:-1]))) if len(osh) >= 2 else max(1, int(sp.batch * sp.m))
                 scale_edge_of[onm] = se
                 eshape[se], eelems[se], estate[se], eprod[se], eprod_us[se], eis_w[se] = (s_rows,), s_rows, STD_F32_STATE, sp.node_id, est_idx[u], False
                 out_names_list.append(se)
         out_names = tuple(out_names_list)
 
-        op_in_state = ch.input_state
-        op_plan, op_isa = ch.plan, ch.isa
-        tp_obj: TileMonoidProgram | None = None
+        op_in_state, op_plan, op_isa, tp_obj = ch.input_state, ch.plan, ch.isa, None
         if ch.tile_program is not None and op_plan is not None and ch.tile_program.selected_plan is not None and op_plan.lowering_isa is op_isa and eo == ch.output_state:
             ch_eps = tuple(str(e).strip().lower() for e in dict(ch.tile_program.metadata).get("epilogue_op_kinds", ()) if str(e).strip())
-            if (not ep_ops) or (tuple(dict.fromkeys((*ch_eps, *ep_ops))) == ch_eps):
-                tp_obj = ch.tile_program
-        if tp_obj is None and (cached_hit := dp_plan._plan_cache.get((u, ch.input_state, eo, ep_ops))) is not None:
-            tp_obj, op_plan = cached_hit
-            op_isa = op_plan.lowering_isa
+            if (not ep_ops) or (tuple(dict.fromkeys((*ch_eps, *ep_ops))) == ch_eps): tp_obj = ch.tile_program
+        if tp_obj is None and (cached_hit := dp_plan._plan_cache.get((u, ch.input_state, eo, ep_ops, "gpu")) or dp_plan._plan_cache.get((u, ch.input_state, eo, ep_ops))) is not None:
+            tp_obj, op_plan = cached_hit; op_isa = op_plan.lowering_isa
         if tp_obj is None:
             tp_obj = _build_tile_program_for_node(sp, ch.input_state, eo, epilogue_ops=ep_ops)
             if ep_ops and not dict(tp_obj.metadata).get("epilogue_op_kinds"):
                 tp_obj = dc_replace(tp_obj, metadata=tuple((k, v) for k, v in tp_obj.metadata if k != "epilogue_op_kinds") + (("epilogue_op_kinds", ep_ops),))
-            tp_obj, op_plan = _solve_program_and_plan(tp_obj, node)
-            op_isa = op_plan.lowering_isa
+            tp_obj, op_plan = _solve_program_and_plan(tp_obj, node); op_isa = op_plan.lowering_isa
 
         op_est_us = est_idx[u]
         active_wc = sp.weight_codec if isinstance(sp.weight_codec, CodecExpr) else (tp_obj.weight_codec if isinstance(tp_obj.weight_codec, CodecExpr) else None)
         if active_wc is not None and sp.op_kind in _LINEAR_C0_OPS and not op_in_state.is_fwht64:
-            # Fallback Parseval basis propagation if enforce_weight_basis=False left A in identity basis
             wc_ob = next((b for b in active_wc.unwrap_transforms().ortho_bases if b.is_hadamard and int(b.block_size) == 64), None)
             if wc_ob is not None and rewired_in and sp.m <= sp.n and (sp.k % 64) == 0:
-                a_in = rewired_in[0]
-                a_st = estate.get(a_in, op_in_state)
+                a_in = rewired_in[0]; a_st = estate.get(a_in, op_in_state)
                 rad_m = int(wc_ob.rad_sign_mask) & ((1 << 64) - 1) if wc_ob.kind == OrthoKind.RADEMACHER_FWHT else 0
-                fw_st = EdgeReprState(basis=FWHT64_BASIS_TYPE, gauge=a_st.gauge, codec=a_st.codec)
+                fw_st = EdgeReprState(basis=FWHT64_BASIS_TYPE, gauge=a_st.gauge, codec=a_st.codec, sideband=a_st.sideband)
                 fw_key = (f"{a_in}__rad{rad_m:016x}", fw_st)
                 if (ce := conv_cache.get(fw_key)) is None:
-                    cid = f"seam_{seam_ctr}_{a_in}_fwht64"
-                    ce, seam_ctr = f"{a_in}__seam_{seam_ctr}_fwht64", seam_ctr + 1
-                    csh = eshape.get(a_in, (sp.m, sp.k))
-                    cel = eelems.get(a_in, sp.m * sp.k)
-                    sprog = lift_repr_convert_to_tile_ir(
-                        max(1, int(math.prod(csh[:-1]))) if len(csh) >= 2 else 1,
-                        max(1, int(csh[-1])) if csh else max(1, int(sp.k)),
-                        src_basis="identity", dst_basis="fwht64",
-                        src_codomain=a_st.exec_codomain, dst_codomain=a_st.exec_codomain,
-                        src_gauge="unit" if isinstance(a_st.gauge, UnitGauge) else "diag",
-                        dst_gauge="unit" if isinstance(a_st.gauge, UnitGauge) else "diag",
-                        name=cid,
-                    )
-                    sprog = dc_replace(sprog, metadata=tuple(sprog.metadata) + (("emit_fwht64", True), ("rad_sign_mask", rad_m)))
-                    ssolved, splan = _solve_program_and_plan(sprog, node)
-                    final_ops.append(SolvedTileOp(cid, "repr_convert", ssolved, (a_in,), (ce,), a_st, fw_st, splan.lowering_isa, splan, (), True, a_st, fw_st, float(splan.est_us), None, (("reason", "parseval_act_fwht64"), ("rad_sign_mask", rad_m), ("source_edge", a_in))))
-                    conv_cache[fw_key] = ce
-                    eshape[ce], eelems[ce], estate[ce], eprod[ce], eprod_us[ce], eis_w[ce] = csh, cel, fw_st, cid, float(splan.est_us), False
-                rewired_in[0] = ce
-                op_in_state = fw_st
-                tp_obj = dc_replace(tp_obj, weight_codec=active_wc, selected_plan=None, metadata=tuple((k, v) for k, v in tp_obj.metadata if k != "skip_fwht") + (("skip_fwht", True),))
-                tp_obj, op_plan = _solve_program_and_plan(tp_obj, node)
-                op_isa = op_plan.lowering_isa
-                op_est_us = float(op_plan.est_us)
-                for onm in out_names:
-                    eprod_us[onm] = op_est_us
+                    cid, ce_nm, seam_ctr = f"seam_{seam_ctr}_{a_in}_fwht64", f"{a_in}__seam_{seam_ctr}_fwht64", seam_ctr + 1
+                    ce = conv_cache[fw_key] = _emit_seam(a_in, a_st, fw_st, eshape.get(a_in, (sp.m, sp.k)), eelems.get(a_in, sp.m * sp.k), cid, ce_nm, [("emit_fwht64", True), ("rad_sign_mask", rad_m)], [("reason", "parseval_act_fwht64"), ("rad_sign_mask", rad_m), ("source_edge", a_in)])
+                rewired_in[0], op_in_state = ce, fw_st
+                tp_obj, op_plan = _solve_program_and_plan(dc_replace(tp_obj, weight_codec=active_wc, selected_plan=None, metadata=tuple((k, v) for k, v in tp_obj.metadata if k != "skip_fwht") + (("skip_fwht", True),)), node)
+                op_isa, op_est_us = op_plan.lowering_isa, float(op_plan.est_us)
+                for onm in out_names: eprod_us[onm] = op_est_us
 
         op_attrs_d = dict(nd.attrs)
-        if active_wc is not None:
-            op_attrs_d["codec_expr"] = active_wc
-            op_attrs_d["weight_codec"] = active_wc
-        if bool(dict(tp_obj.metadata).get("skip_fwht", False)):
-            op_attrs_d["skip_fwht"] = True
+        if active_wc is not None: op_attrs_d["codec_expr"] = op_attrs_d["weight_codec"] = active_wc
+        if bool(dict(tp_obj.metadata).get("skip_fwht", False)): op_attrs_d["skip_fwht"] = True
         if sp.op_kind in _LINEAR_C0_OPS:
             w_row = 0 if op_in_state.is_fwht64 else (int(sp.layer_idx) & 63)
-            op_attrs_d.setdefault("walsh_row", w_row)
-            op_attrs_d.setdefault("antithetic_basis", antithetic_fwht64_basis(w_row))
+            op_attrs_d.setdefault("walsh_row", w_row); op_attrs_d.setdefault("antithetic_basis", antithetic_fwht64_basis(w_row))
             if op_in_state.is_i8 and rewired_in:
                 a_edge = rewired_in[0]
-                if (se_nm := scale_edge_of.get(a_edge)) is not None:
-                    op_attrs_d["act_scale_edge"] = se_nm
-                if (hi_nm := hi_edge_of.get(a_edge) or (orig_act_in if (orig_act_in is not None and orig_act_in != a_edge and estate.get(orig_act_in, STD_BF16_STATE).is_bf16) else None)) is not None:
-                    op_attrs_d["act_hi_edge"] = hi_nm
+                if (se_nm := scale_edge_of.get(a_edge)) is not None: op_attrs_d["act_scale_edge"] = se_nm
+                if (hi_nm := hi_edge_of.get(a_edge) or (orig_act_in if (orig_act_in is not None and orig_act_in != a_edge and estate.get(orig_act_in, STD_BF16_STATE).is_bf16) else None)) is not None: op_attrs_d["act_hi_edge"] = hi_nm
         final_ops.append(SolvedTileOp(sp.node_id, sp.op_kind, tp_obj, tuple(rewired_in), out_names, op_in_state, eo, op_isa, op_plan, ep_ops, False, None, None, op_est_us, nd, tuple(sorted((str(k), v) for k, v in op_attrs_d.items()))))
 
-    consumed: set[str] = set()
-    produced: set[str] = set()
-    fw_step: dict[str, int] = {}
-    lr_step: dict[str, int] = {}
-    ref_order: list[str] = []
-    seen_ref: set[str] = set()
+    consumed: set[str] = set(); produced: set[str] = set(); fw_step: dict[str, int] = {}; lr_step: dict[str, int] = {}; ref_order: list[str] = []; seen_ref: set[str] = set()
     for si, op in enumerate(final_ops):
         op_ad = dict(op.attrs)
-        extra_in = tuple(e for k in ("act_scale_edge", "act_hi_edge") if isinstance((e := op_ad.get(k)), str) and e in estate)
-        for ein in (*op.in_edges, *extra_in):
+        for ein in (*op.in_edges, *(e for k in ("act_scale_edge", "act_hi_edge") if isinstance((e := op_ad.get(k)), str) and e in estate)):
             if ein not in seen_ref: seen_ref.add(ein); ref_order.append(ein)
             consumed.add(ein); lr_step[ein] = max(lr_step.get(ein, si), si)
         for eout in op.out_edges:
             if eout not in seen_ref: seen_ref.add(eout); ref_order.append(eout)
             produced.add(eout); fw_step.setdefault(eout, si)
-    w_list = [nm for nm in ref_order if eis_w.get(nm, False)]
-    w_set, in_list, out_list = set(w_list), [], []
+    w_list = [nm for nm in ref_order if eis_w.get(nm, False)]; w_set, in_list, out_list = set(w_list), [], []
     for nm in (*(input_names or ()), *ref_order):
         if nm in estate and nm not in w_set and nm not in in_list and (nm in (input_names or ()) or nm not in produced):
             if nm not in seen_ref: seen_ref.add(nm); ref_order.append(nm)
@@ -2513,33 +1659,27 @@ def compile_to_solved_tile_graph(
             if nm in estate and nm not in w_set and nm not in out_list:
                 if nm not in seen_ref: seen_ref.add(nm); ref_order.append(nm)
                 out_list.append(nm)
-    else:
-        out_list = [nm for nm in ref_order if nm in produced and nm not in consumed and nm not in w_set]
+    else: out_list = [nm for nm in ref_order if nm in produced and nm not in consumed and nm not in w_set]
     in_set, out_set = set(in_list), set(out_list)
     pers_set = {e for p in state_pairs for e in p} | {e for p in persistent_ports for e in (p.in_edge, p.out_edge, p.step_cursor_edge) if e is not None}
-
     enbytes, lifetimes = {}, []
     for nm in ref_order:
         st, nel, val = estate[nm], eelems.get(nm, 0), mg.values.get(nm)
         if st.is_zero or st.bytes_per_elem <= 0.0 or _val_is_zero(val): nb = 0
         elif nm in w_set and val is not None and val.nbytes > 0: nb = int(val.nbytes) if ("wcodec_linear" in w_kinds.get(nm, set()) or not _val_is_plain_bf16(val)) else _compute_edge_nbytes(nel, st)
-        elif val is not None and val.nbytes > 0 and (int(val.mg_dtype) in (3, 4) or st.exec_codomain in ("i32", "u32", "i64") or st == _infer_external_value_state(val)): nb = int(val.nbytes)
+        elif val is not None and val.nbytes > 0 and (int(val.mg_dtype) in (3, 4) or st.exec_codomain in _INDEX_DTYPES or st == _infer_external_value_state(val)): nb = int(val.nbytes)
         else: nb = _compute_edge_nbytes(nel, st)
         enbytes[nm] = nb
         if nm not in in_set and nm not in out_set and nm not in w_set and nm not in pers_set:
             ds = fw_step[nm]; lifetimes.append(BufferLifetime(nm, nb, ds, max(ds, lr_step.get(nm, ds)), 256, False, remat_cost_us=eprod_us.get(nm, 0.0)))
-
-    rports = list(persistent_ports)
-    seen_sp = {(p.in_edge, p.out_edge) for p in rports}
+    rports, seen_sp = list(persistent_ports), {(p.in_edge, p.out_edge) for p in persistent_ports}
     for ie, oe in state_pairs:
         if (ie, oe) not in seen_sp:
             sz = lambda en: enbytes[en] if en in enbytes else (int(mg.values[en].nbytes) if (en in mg.values and mg.values[en].nbytes > 0) else _compute_edge_nbytes(_infer_edge_shape_and_elems(en, mg.values)[1], _infer_external_value_state(mg.values[en]) if en in mg.values else STD_BF16_STATE))
             rports.append(PersistentStatePort(f"state_{ie}", ie, oe, max(sz(ie), sz(oe)))); seen_sp.add((ie, oe))
-
     all_sc: list[OpScratchSpec] = []
     for si, sop in enumerate(final_ops):
-        if osp := _infer_solved_op_scratch_specs(si, sop, eshape):
-            all_sc.extend(osp); final_ops[si] = dc_replace(sop, scratch_ids=tuple(s.scratch_id for s in osp))
+        if osp := _infer_solved_op_scratch_specs(si, sop, eshape): all_sc.extend(osp); final_ops[si] = dc_replace(sop, scratch_ids=tuple(s.scratch_id for s in osp))
     all_lt = tuple(lifetimes) + scratch_specs_to_lifetimes(all_sc)
     arena = pass_allocate_wave_arena_slots(all_lt, max_activation_bytes=memory_budget_bytes)
     ok_s, viols = verify_wave_slab_safety(arena, all_lt)
@@ -2557,31 +1697,17 @@ def compile_to_solved_tile_graph(
         for ei, enm in enumerate(op.in_edges):
             if enm not in final_edges: raise RuntimeError(f"Op {op.op_id!r} references unknown input edge {enm!r}")
             ed = final_edges[enm]
-            if ed.is_weight or ed.state.exec_codomain in ("i32", "u32", "i64") or (op.op_kind in _INDEX_MAP_OPS and ed.state.is_identity_basis) or (op.op_kind in _C2_SCAN_OPS and ei == 0 and len(op.in_edges) >= 2 and ed.state == STD_F32_STATE) or (op.op_kind == "recurrent_carry" and ei in (1, 2)): continue
+            if ed.is_weight or ed.state.exec_codomain in _INDEX_DTYPES or (op.op_kind in _INDEX_MAP_OPS and ed.state.is_identity_basis) or (op.op_kind in _C2_SCAN_OPS and ei == 0 and len(op.in_edges) >= 2 and ed.state == STD_F32_STATE) or (op.op_kind == "recurrent_carry" and ei in (1, 2)): continue
             if ed.state != op.in_state: raise RuntimeError(f"Representation mismatch at {op.op_id!r} ({op.op_kind}): {enm!r} {ed.state.pretty()} != {op.in_state.pretty()}")
-
     raw_reps = mg.metadata.get("coded_edge_reps")
     err_cert = _aggregate_error_certificate(final_ops, final_edges, raw_reps if isinstance(raw_reps, Mapping) else None)
-    if error_budget is not None:
-        err_cert.verify_within_budget(error_budget, context="compile_to_solved_tile_graph")
-    ledger = mg.solver_ledger.with_property(
-        "error_certificate", "graph", err_cert,
-        producer="graph_lowering_dp.compile_to_solved_tile_graph",
-        consumer_scope=SCOPE_VERIFICATION, allow_refine=True,
-    )
-
+    if error_budget is not None: err_cert.verify_within_budget(error_budget, context="compile_to_solved_tile_graph")
+    ledger = mg.solver_ledger.with_property("error_certificate", "graph", err_cert, producer="graph_lowering_dp.compile_to_solved_tile_graph", consumer_scope=SCOPE_VERIFICATION, allow_refine=True)
     sync_edges = derive_sync_edges_from_ops(final_ops, is_apple=is_apple_gpu_node(node))
     for op in final_ops:
-        if op.orig_ir_node is not None and isinstance(getattr(op.orig_ir_node, "attrs", None), Mapping):
-            orig_nid = op.orig_ir_node.attrs.get("node_id")
-            if isinstance(orig_nid, str) and orig_nid and orig_nid != op.op_id:
-                ledger = ledger.remap_target(orig_nid, op.op_id, reason="compile_to_solved_tile_graph.op_id")
-    ledger = _solve_collective_plans_into_ledger(
-        ledger, final_ops, final_edges, node,
-        world_size=world_size, rank=rank, participants=participants,
-        fabric=eff_fabric, cluster=eff_cluster, dma_caps=eff_dma_caps,
-        forced_strip_count=forced_strip_count,
-    )
+        if op.orig_ir_node is not None and isinstance(getattr(op.orig_ir_node, "attrs", None), Mapping) and isinstance((orig_nid := op.orig_ir_node.attrs.get("node_id")), str) and orig_nid and orig_nid != op.op_id:
+            ledger = ledger.remap_target(orig_nid, op.op_id, reason="compile_to_solved_tile_graph.op_id")
+    ledger = _solve_collective_plans_into_ledger(ledger, final_ops, final_edges, node, world_size=world_size, rank=rank, participants=participants, fabric=eff_fabric, cluster=eff_cluster, dma_caps=eff_dma_caps, forced_strip_count=forced_strip_count)
     ledger.assert_preserves(parent_ledger, pass_name="compile_to_solved_tile_graph")
     return SolvedTileGraph(node.sku_id, tuple(final_ops), final_edges, tuple(in_list), tuple(out_list), tuple(w_list), arena, int(arena.peak_activation_bytes), dp_plan, sum(1 for s in dp_plan.seams if s.fused), sum(1 for o in final_ops if o.is_inserted_seam), int(dp_plan.eliminated_seam_bytes), float(dp_plan.eliminated_seam_us), tuple(all_sc), sc_off, all_lt, tuple(rports), egraph_rep, eff_digest, eff_duals, sync_edges, eff_budget, err_cert, solver_ledger=ledger)
 
@@ -2598,8 +1724,7 @@ __all__ = [
     "STD_BF16_STATE", "STD_F32_STATE", "STD_FP4_STATE", "STD_FP8_STATE", "STD_I32_STATE",
     "STD_I8_STATE", "STD_ZERO_STATE", "SeamTransition", "SolvedTileEdge", "SolvedTileGraph",
     "SolvedTileOp", "_AOT_PASSTHROUGH_OPS", "check_op_state_legality",
-    "compile_to_solved_tile_graph",
-    "default_candidate_states_for_node", "edge_repr_state_from_codec",
-    "estimate_seam_transition_us", "solve_graph_lowering_plan",
-    "solve_tile_graph",
+    "compile_to_solved_tile_graph", "default_candidate_states_for_node",
+    "edge_repr_state_from_codec", "estimate_seam_transition_us",
+    "solve_graph_lowering_plan", "solve_tile_graph",
 ]
