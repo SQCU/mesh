@@ -464,6 +464,30 @@ def _laminar_1hop_phases(ws: int, direct_bw: Mapping[tuple[int, int], float]) ->
             else: known[v] = known[u]
     return phases
 
+
+def solve_fabric_rank_permutation(fabric: InterconnectFabric, participants: Sequence[Placement] | Sequence[int]) -> tuple[tuple[int, ...], float]:
+    """Find physical node permutation minimizing weighted cut hop-latency across ``participants``."""
+    nodes = [int(p.node_id) if isinstance(p, Placement) else int(p) for p in participants]
+    ws = len(nodes)
+    if ws <= 2: return tuple(nodes), 1.0
+    dir_bw: dict[tuple[int, int], float] = {}
+    for lk in fabric.links:
+        if not lk.is_intra_node:
+            k = (int(lk.src_node), int(lk.dst_node)); dir_bw[k] = dir_bw.get(k, 0.0) + float(lk.effective_bw_gbs())
+    sym = lambda u, v: 0.5 * (dir_bw.get((u, v), 0.0) + dir_bw.get((v, u), 0.0))
+    def _ring_score(perm: Sequence[int]) -> tuple[float, float]:
+        adj = [sym(perm[i], perm[(i + 1) % ws]) for i in range(ws)]
+        return (round(min(adj), 6), round(sum(adj), 6))
+    if ws <= 6:
+        fixed, rest = nodes[0], nodes[1:]
+        best_p = max(((fixed, *p) for p in permutations(rest)), key=_ring_score)
+        return tuple(best_p), float(_ring_score(best_p)[0])
+    rem, order = list(nodes[1:]), [nodes[0]]
+    while rem:
+        nxt = max(rem, key=lambda v: (sym(order[-1], v), -v))
+        order.append(nxt); rem.remove(nxt)
+    return tuple(order), float(_ring_score(order)[0])
+
 def _partition_ranks_balanced(rank_subset: tuple[int, ...], group_size: int, p_eps: Sequence[Any], dir_bw: Mapping[tuple[Any, Any], float], flow_fn: Any) -> tuple[tuple[int, ...], ...]:
     m, g, items = len(rank_subset), int(group_size), tuple(sorted(int(r) for r in rank_subset)); k = m // g
     _pd = lambda a, b: 0.5 * (dir_bw.get((p_eps[a], p_eps[b]), 0.0) + dir_bw.get((p_eps[b], p_eps[a]), 0.0))
@@ -705,6 +729,24 @@ def solve_collective_execution_plan(
     def _sh_spec(sh_b: int, div_rows: int = 0) -> tuple[int, float]:
         ep = (max(1, ppf_ov // max(1, div_rows)) if div_rows > 0 else ppf_ov) if ppf_ov is not None else _wire_codec_shard_pages(sh_b, eb, wc_norm, pbytes)
         return ep, (float(ep * pbytes) if is_comp_wc else float(sh_b))
+    if ck in ("prefix_scan", "c2_scan", "c2_prefix_scan", "suffix_scan"):
+        is_rev = ck == "suffix_scan"
+        sh_b_c2 = max(1, min(tot_in_b, tot_out_b)) if in_bytes is not None else max(1, int(rows * cols * eb))
+        ep_c2, wfb_c2 = _sh_spec(sh_b_c2)
+        n_rnds = max(1, math.ceil(math.log2(ws)))
+        c2_st, c2_rsl, c2_cus, last_w = [], rem_sl0, 0.0, [-1] * ws
+        for rnd in range(n_rnds):
+            stride = 1 << rnd
+            pm_r, fp_r = [1 << u for u in range(ws)], []
+            for idx in range(ws - stride):
+                su, dv = (idx + stride, idx) if is_rev else (idx, idx + stride)
+                pm_r[su] |= 1 << dv; pm_r[dv] |= 1 << su; fp_r.append((su, dv, 0))
+            res_r = _solve_st(pm_r, rows, 1, 0.0, False, c2_rsl, ep_c2, wfb_c2)
+            c2_rsl, c2_cus = max(0, c2_rsl - res_r[4]), c2_cus + res_r[3]
+            c2_st.append(_mk(rnd, "cut_exchange", pm_r, [0] * ws, [0] * ws, int(rows), 0, res_r, last_w[my_r], last_w[my_r], rnd + 1 == n_rnds, eppf=ep_c2, st_ck=ck, shard_b_ov=sh_b_c2, flow_pairs_ov=fp_r))
+            for u in range(ws):
+                if last_w[u] < 0 or (u < ws - stride if is_rev else u >= stride): last_w[u] = rnd
+        return _plan(tuple(c2_st), round(comp_us + c2_cus, 4), int(bn_nid), 1, ck)
     if ck != "allreduce":
         rr, sr_p, dr_p = int(root_rank) % ws, int(src_rank) % ws, int(dst_rank) % ws
         _non_ar = {
@@ -804,6 +846,6 @@ __all__ = [
     "TileOpExpr", "TileStageToken", "TileTransferEdge", "TileTransferGraph", "TransferMechanism", "VirtualChannel",
     "WIRE_CODEC_BF16", "WIRE_CODEC_HAD6_PK", "WIRE_CODEC_HAD8", "WIRE_CODEC_HAD8_GATHER", "WIRE_CODEC_RAW_U8",
     "WireCodecSpec", "adjoint_collective_op", "adjoint_tile_transfer_edge", "adjoint_tile_transfer_graph",
-    "ir_ortho", "ir_pack", "ir_row_op", "ir_source", "solve_collective_execution_plan", "verify_disjoint_aliases",
+    "ir_ortho", "ir_pack", "ir_row_op", "ir_source", "solve_collective_execution_plan", "solve_fabric_rank_permutation", "verify_disjoint_aliases",
     "verify_linear_collective_tokens", "verify_linear_tokens", "verify_solved_sync_edges",
 ]

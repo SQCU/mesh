@@ -131,13 +131,15 @@ def open_execution_receipt(solved: Any, consumer_name: str, *, world_size: int =
 def discharge_transfer_receipt(receipt: Any, op_id: str, *, world_size: int, strict: bool = True, local_reason: str = "world_size==1 local blit") -> tuple[Any, Any]:
     if receipt is None: return None, None
     if strict and world_size == 1:
-        for k in ("crossing_transport", "collective_execution"): receipt.acknowledge(k, op_id, reason=local_reason)
+        for k in ("crossing_transport", "collective_execution", "chained_transfer"):
+            if receipt.has(k, op_id): receipt.acknowledge(k, op_id, reason=local_reason)
         if receipt.has("wire_codec", op_id): receipt.acknowledge("wire_codec", op_id, reason=local_reason)
         return None, None
     fn = receipt.consume if strict else receipt.consume_optional
     cex, wc = fn("collective_execution", op_id), fn("wire_codec", op_id)
     receipt.consume_optional("crossing_transport", op_id)
     receipt.consume_optional("direct_ring_publish", op_id)
+    receipt.consume_optional("chained_transfer", op_id)
     return cex, wc
 
 def resolve_op_prog(op: SolvedTileOp) -> TileMonoidProgram:
@@ -232,20 +234,23 @@ def build_transfer_plan_lookup(solved: SolvedTileGraph, *, world_size: int = 1, 
         return TransferPlanLookup(fused_prod, chained, frozenset())
     out_set, ops_by_id, cc = set(solved.output_edges), {op.op_id: op for op in solved.ops}, dict[str, int]()
     for op in solved.ops:
-        for e in op.in_edges:
-            cc[e] = cc.get(e, 0) + 1
-        if op.op_kind in TRANSFER_OP_KINDS and isinstance(pid := solved.solver_ledger.get("direct_ring_publish", op.op_id), str) and pid in ops_by_id:
+        for e in op.in_edges: cc[e] = cc.get(e, 0) + 1
+        if op.op_kind not in TRANSFER_OP_KINDS: continue
+        if isinstance(pid := solved.solver_ledger.get("direct_ring_publish", op.op_id), str) and pid in ops_by_id:
             pop = ops_by_id[pid]
             if pop.out_edges and pop.out_edges[0] not in out_set and pop.tile_program is not None and int(pop.tile_program.batch) == 1:
                 fused_prod[op.op_id] = pid
-    for p, c in zip(solved.ops, solved.ops[1:]):
-        if p.op_kind in TRANSFER_OP_KINDS and c.op_kind in TRANSFER_OP_KINDS and p.out_edges and c.in_edges and p.out_edges[0] == c.in_edges[0] and p.out_edges[0] not in out_set and cc.get(p.out_edges[0], 0) == 1:
-            p_ex, c_ex = solved.solver_ledger.get("collective_execution", p.op_id), solved.solver_ledger.get("collective_execution", c.op_id)
-            pwc, cwc = str(solved.solver_ledger.get("wire_codec", p.op_id) or "bf16").lower(), str(solved.solver_ledger.get("wire_codec", c.op_id) or "bf16").lower()
-            if (p_ex is None or len(p_ex.stages) == 1) and (c_ex is None or len(c_ex.stages) == 1) and pwc == cwc:
-                pck, cck = extract_transfer_spec(p, solved, rank=rank, world_size=world_size)[0], extract_transfer_spec(c, solved, rank=rank, world_size=world_size)[0]
-                if (pwc in ("had8", "had6_pk") and pck == "allreduce" and cck == "allreduce") or (pwc not in ("had8", "had6_pk") and pck in ("allreduce", "reducescatter", "allgather", "all_to_all") and cck in ("allreduce", "allgather")):
-                    chained[c.op_id] = p.op_id
+        if isinstance(cid := solved.solver_ledger.get("chained_transfer", op.op_id), str) and cid in ops_by_id:
+            chained[op.op_id] = cid
+    if not chained:
+        for p, c in zip(solved.ops, solved.ops[1:]):
+            if p.op_kind in TRANSFER_OP_KINDS and c.op_kind in TRANSFER_OP_KINDS and p.out_edges and c.in_edges and p.out_edges[0] == c.in_edges[0] and p.out_edges[0] not in out_set and cc.get(p.out_edges[0], 0) == 1:
+                p_ex, c_ex = solved.solver_ledger.get("collective_execution", p.op_id), solved.solver_ledger.get("collective_execution", c.op_id)
+                pwc, cwc = str(solved.solver_ledger.get("wire_codec", p.op_id) or "bf16").lower(), str(solved.solver_ledger.get("wire_codec", c.op_id) or "bf16").lower()
+                if (p_ex is None or len(p_ex.stages) == 1) and (c_ex is None or len(c_ex.stages) == 1) and pwc == cwc:
+                    pck, cck = extract_transfer_spec(p, solved, rank=rank, world_size=world_size)[0], extract_transfer_spec(c, solved, rank=rank, world_size=world_size)[0]
+                    if (pwc in ("had8", "had6_pk") and pck == "allreduce" and cck == "allreduce") or (pwc not in ("had8", "had6_pk") and pck in ("allreduce", "reducescatter", "allgather", "all_to_all") and cck in ("allreduce", "allgather")):
+                        chained[c.op_id] = p.op_id
     return TransferPlanLookup(fused_prod, chained, frozenset(chained.values()))
 
 @dataclass(frozen=True)
