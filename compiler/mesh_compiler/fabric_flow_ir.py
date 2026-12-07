@@ -8,7 +8,6 @@ from enum import Enum
 from itertools import combinations, permutations
 import math
 from typing import Any, Mapping, Optional, Sequence
-
 from .abi_schema import WIRE_CODEC_PAGE_SPEC
 from .algebra import ALG_C0_COMM, ALG_C2_INTERVAL, RED_SUM_F32, RED_SUM_HAD_I6, RED_SUM_HAD_I8, AlgebraicOp
 from .basis_gauge_types import SyncEdge, SyncTypestateError, verify_solved_sync_edges as _verify_sync_edges_bg
@@ -23,30 +22,24 @@ from .hardware_model import (
 )
 from .topology import DirectedLink, TopologyGraph
 
-# 1. Core Types, Wire Codec View, TileOpExpr, & Physical Links
-
 class LinearTypestateError(TypeError):
     """Raised when async stage tokens violate linearity or storage aliases overlap in time."""
-
 @dataclass(frozen=True)
 class TileStageToken: token_id: str; stage_id: int; phase_bit: int; buf_name: str; byte_offset: int; byte_len: int
 @dataclass(frozen=True)
 class AsyncOp: kind: str; token: TileStageToken; uses_hw_oob_zero: bool = False
 @dataclass(frozen=True)
 class AliasSlice: space: str; name: str; byte_offset: int; byte_len: int; live_start: int; live_end: int
-
 def _wire_red_op(name: str, basis: str) -> int:
-    if basis != "fwht64": return RED_SUM_F32
-    return RED_SUM_HAD_I8 if name in ("had8", "had8_gather", "had_int8") else (RED_SUM_HAD_I6 if name in ("had6_pk", "had_int6_pk") else RED_SUM_F32)
+    return RED_SUM_F32 if basis != "fwht64" else (RED_SUM_HAD_I8 if name in ("had8", "had8_gather", "had_int8") else (RED_SUM_HAD_I6 if name in ("had6_pk", "had_int6_pk") else RED_SUM_F32))
 
 @dataclass(frozen=True)
 class WireCodecSpec:
     """Typed network wire codec thin view projected over ``codec_algebra.CodecExpr``."""
     name: str; red_op: int = -1; bits_per_elem: float = -1.0; basis: str = ""; codec_expr: CodecExpr | None = None
     def __post_init__(self) -> None:
-        had_expr = self.codec_expr is not None
         d_name, eff_basis, eff_bpe, expr = resolve_wire_codec_fields(self.name, self.bits_per_elem, self.basis, self.codec_expr)
-        eff_red = self.red_op if self.red_op >= 0 else (_wire_red_op(d_name, eff_basis) if had_expr else RED_SUM_F32)
+        eff_red = self.red_op if self.red_op >= 0 else (_wire_red_op(d_name, eff_basis) if self.codec_expr is not None else RED_SUM_F32)
         for k, v in (("red_op", eff_red), ("bits_per_elem", eff_bpe), ("basis", eff_basis), ("codec_expr", expr)): object.__setattr__(self, k, v)
     @classmethod
     def from_codec_expr(cls, expr: CodecExpr, *, name: str | None = None, red_op: int | None = None, bits_per_elem: float | None = None) -> WireCodecSpec:
@@ -443,12 +436,10 @@ def _partition_ranks_balanced(rank_subset: tuple[int, ...], group_size: int, p_e
                 if bsw is None: break
                 ga, ia, gb, ib = bsw; cg[ga][ia], cg[gb][ib] = cg[gb][ib], cg[ga][ia]
             if (s := _sc(cg := sorted((sorted(gr) for gr in cg), key=lambda gr: gr[0]))) > best_s: best_s, best_g = s, cg
-    if not best_g:
-        raise AssertionError("No balanced partition found")
-    ordered: list[tuple[int, ...]] = [tuple(sorted(best_g[0]))]; cohorts = [[r] for r in ordered[0]]
+    if not best_g: raise AssertionError("No balanced partition found")
+    ordered, cohorts = [tuple(sorted(best_g[0]))], [[r] for r in sorted(best_g[0])]
     for cg_t in (tuple(sorted(g_)) for g_ in best_g[1:]):
-        if g <= 6:
-            cp = max(permutations(cg_t), key=lambda pm: (round(min(min(_pf(pm[p], u) for u in cohorts[p]) for p in range(g)), 6), round(sum(min(_pf(pm[p], u) for u in cohorts[p]) for p in range(g)), 6)))
+        if g <= 6: cp = max(permutations(cg_t), key=lambda pm: (round(min(min(_pf(pm[p], u) for u in cohorts[p]) for p in range(g)), 6), round(sum(min(_pf(pm[p], u) for u in cohorts[p]) for p in range(g)), 6)))
         else:
             rn, asg = list(cg_t), []
             for p in range(g): br = max(rn, key=lambda r: (min(_pf(r, u) for u in cohorts[p]), sum(_pf(r, u) for u in cohorts[p]), -r)); asg.append(br); rn.remove(br)
@@ -487,22 +478,17 @@ def _build_stage_flow_slices(
     if not flow_pairs or shard_pages <= 0: return ()
     ep_to_rank, all_eps, dir_links = {ep: r for r, ep in enumerate(p_eps)}, set(), {}
     for lk in fabric.links:
-        if use_dev or not lk.is_intra_node:
-            u, v = _ep(lk, use_dev, False), _ep(lk, use_dev, True); all_eps |= {u, v}; dir_links.setdefault((u, v), []).append(lk)
+        if use_dev or not lk.is_intra_node: u, v = _ep(lk, use_dev, False), _ep(lk, use_dev, True); all_eps |= {u, v}; dir_links.setdefault((u, v), []).append(lk)
     forbidden = frozenset(all_eps - frozenset(p_eps))
     link_cable_idx = {(u, v, lk.link_id): ci for (u, v), lks in dir_links.items() for ci, lk in enumerate(sorted(lks, key=lambda x: x.link_id))}
     path_cache: dict[tuple[int, int, int], list[tuple[tuple[int, ...], tuple[int, ...], float]]] = {}
     def _paths_for(sr: int, dr: int) -> list[tuple[tuple[int, ...], tuple[int, ...], float]]:
         ck = (sr, dr, int(multipath != 0))
-        if ck in path_cache: return path_cache[ck]
-        raw = next((p for mh, fb in ((4, forbidden), (8, forbidden), (8, frozenset())) if (p := fabric.max_flow_paths([p_eps[sr]], [p_eps[dr]], max_hops=mh, forbidden_nodes=fb, include_intra_node=use_dev))), ())
-        if not raw: raise LinearTypestateError(f"No directed fabric path from rank {sr} ({p_eps[sr]}) to rank {dr} ({p_eps[dr]}) in {fabric.fabric_id!r}")
-        sel = [x for x in raw if len(x[0]) == min(len(p) for p, _ in raw)] if multipath == 0 else list(raw)
-        path_cache[ck] = [
-            ((sr, *(ep_to_rank[v] for lk in pth if (v := _ep(lk, use_dev, True)) in ep_to_rank)),
-             tuple(link_cable_idx[(_ep(lk, use_dev, False), v, lk.link_id)] for lk in pth if (v := _ep(lk, use_dev, True)) in ep_to_rank), float(bw))
-            for pth, bw in sel
-        ]
+        if ck not in path_cache:
+            raw = next((p for mh, fb in ((4, forbidden), (8, forbidden), (8, frozenset())) if (p := fabric.max_flow_paths([p_eps[sr]], [p_eps[dr]], max_hops=mh, forbidden_nodes=fb, include_intra_node=use_dev))), ())
+            if not raw: raise LinearTypestateError(f"No directed fabric path from rank {sr} ({p_eps[sr]}) to rank {dr} ({p_eps[dr]}) in {fabric.fabric_id!r}")
+            sel = [x for x in raw if len(x[0]) == min(len(p) for p, _ in raw)] if multipath == 0 else list(raw)
+            path_cache[ck] = [((sr, *(ep_to_rank[v] for lk in pth if (v := _ep(lk, use_dev, True)) in ep_to_rank)), tuple(link_cable_idx[(_ep(lk, use_dev, False), v, lk.link_id)] for lk in pth if (v := _ep(lk, use_dev, True)) in ep_to_rank), float(bw)) for pth, bw in sel]
         return path_cache[ck]
     sc = max(1, int(strip_count)); pps, out = max(1, shard_pages // sc), []
     for s_r, d_r, src_pg_base in flow_pairs:
@@ -548,18 +534,13 @@ def solve_collective_execution_plan(
             p_arches.append(a)
             if (eu := float(derive_local_linear_cost(a, p_codec, max(1, int(rows)), max(1, int(cols)), max(1, int(producer_k or cols))).time_us)) > bn_c: bn_c, bn_nid = eu, nid
     comp_us, min_fq = max(0.0, float(producer_compute_us)) or (bn_c if producer_k > 0 and bn_c > 0.0 else 0.0), max((max(1, int(a.fwht_quantum)) for a in p_arches), default=64)
-    my_arch = arches.get(pn[my_r])
-    my_df = my_arch.die_fabric if my_arch is not None else DieFabricCaps()
-    stage_sync = (
-        solve_inter_die_overlap(my_arch, t_comp_us=comp_us, cross_die_bytes=float(tot_in_b), grid_tgs=max(1, int(grid_row)), spans_domains=True)
-        if my_arch is not None else InterDieSyncContract()
-    )
+    my_arch = arches.get(pn[my_r]); my_df = my_arch.die_fabric if my_arch is not None else DieFabricCaps()
+    stage_sync = solve_inter_die_overlap(my_arch, t_comp_us=comp_us, cross_die_bytes=float(tot_in_b), grid_tgs=max(1, int(grid_row)), spans_domains=True) if my_arch is not None else InterDieSyncContract()
     use_dev = len(set(pn)) < ws
     p_eps: list[Any] = [(int(p.node_id), int(p.device_id)) for p in participants] if use_dev else list(pn)
     dir_bw: dict[tuple[Any, Any], float] = {}; all_fab_eps: set[Any] = set()
     for lk in fabric.links:
-        if use_dev or not lk.is_intra_node:
-            u, v = _ep(lk, use_dev, False), _ep(lk, use_dev, True); all_fab_eps.add(u); all_fab_eps.add(v); dir_bw[(u, v)] = dir_bw.get((u, v), 0.0) + float(lk.effective_bw_gbs())
+        if use_dev or not lk.is_intra_node: u, v = _ep(lk, use_dev, False), _ep(lk, use_dev, True); all_fab_eps |= {u, v}; dir_bw[(u, v)] = dir_bw.get((u, v), 0.0) + float(lk.effective_bw_gbs())
     forbidden_relays, fcache, lscache = frozenset(all_fab_eps) - frozenset(p_eps), {}, {}
     def _cflow(sa: Sequence[Any], sb: Sequence[Any]) -> float:
         ka, kb = tuple(sorted(set(sa))), tuple(sorted(set(sb)))
@@ -623,11 +604,9 @@ def solve_collective_execution_plan(
         def _eval_s(s: int) -> tuple[float, int]:
             mp_s, _ = solve_multipath_flow(caps, max(1, ppf // s), min_h, min_mh, min_mp, max_emp)
             wus = max(fb / (max(1e-6, min_mp if mp_s else min_mh) * 1e3), cw if mp_s else cw * (min_mp / max(1e-6, min_mh)))
-            doms = max(1, int(my_df.coherence_domains))
-            die_fence_us = float(my_df.cross_die_fence_us)
+            doms, die_fence_us = max(1, int(my_df.coherence_domains)), float(my_df.cross_die_fence_us)
             die_pen = (s * die_fence_us + (die_fence_us if (s > 1 and (s % doms) != 0) else 0.0)) if doms > 1 else 0.0
-            t = (max(sc + wus / s, sc / s + wus) if (sc > 0.0 and s > 1) else (sc + wus)) + (max_h + (max_emp if mp_s else 0)) * float(caps.hop_alpha_us) + s * float(caps.doorbell_alpha_us) + 0.05 * (s - 1) + die_pen
-            return t, int(mp_s)
+            return (max(sc + wus / s, sc / s + wus) if (sc > 0.0 and s > 1) else (sc + wus)) + (max_h + (max_emp if mp_s else 0)) * float(caps.hop_alpha_us) + s * float(caps.doorbell_alpha_us) + 0.05 * (s - 1) + die_pen, int(mp_s)
         bu, bmp = _eval_s(1); bm, bs, bsl = TRANSPORT_DIRECT_RING, 1, gslots if asl >= gslots else 0
         if bye or is_packed_wire or asl < gslots: return (bm, bs, bmp, round(bu, 4), bsl)
         strip_align = min(4, bstride)
