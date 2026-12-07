@@ -845,7 +845,7 @@ def _emit_c0_col_dispatch_and_store(
     if plan.direct_ring_publish:
         em.emit_if(last_ok, last_fn, pfx=last_pfx)
         em.emit("  %tid = add i32 %lane, 0")
-        em.emit_block(_emit_air_pub_epilogue_ir("%m_idx", pfx="c0pub"))
+        em.emit_block(_emit_air_pub_epilogue_ir("%m_idx", pfx="c0pub", sync_contract=getattr(plan, "sync_contract", None)))
         em.br(ret_blk)
     else:
         em.emit_if(last_ok, last_fn, pfx=last_pfx, done_lbl=ret_blk)
@@ -1889,7 +1889,7 @@ def _lower_c0_contract_sg8x8_kernel(
                     em.emit_if(em.i1_and(em.i32_cmp("ult", gm, M, f"{ht}_mok"), em.i32_cmp("ult", gn, N, f"{ht}_nok"), f"{ht}_ok"), _st_elem, pfx=ht)
                 em.barrier()
     if plan.direct_ring_publish:
-        em.emit_block(_emit_air_pub_epilogue_ir("%gx", pfx="sgpub"))
+        em.emit_block(_emit_air_pub_epilogue_ir("%gx", pfx="sgpub", sync_contract=getattr(tile_plan, "sync_contract", None)))
     em.br(ret_blk)
     spec, fn_ir = em.finish_kernel(dyn_args, ret_blk, max_wg=max_wg, fn_attr="#16")
     return spec, fn_ir, BM, BN

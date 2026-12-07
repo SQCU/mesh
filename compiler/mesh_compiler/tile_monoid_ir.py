@@ -33,8 +33,8 @@ from .fabric_flow_ir import (
     verify_disjoint_aliases, verify_linear_collective_tokens, verify_linear_tokens,
 )
 from .hardware_model import (
-    ComputeUnitArch, HwOperand, M5_MAX_NODE, M5_ULTRA_NODE, MmaUnitSpec,
-    NODE_REGISTRY, NodeArch, RTX_5090_NODE, get_node_arch, isa_engine_id,
+    ComputeUnitArch, HwOperand, InterDieSyncContract, M5_MAX_NODE, M5_ULTRA_NODE, MmaUnitSpec,
+    NODE_REGISTRY, NodeArch, RTX_5090_NODE, get_node_arch, isa_engine_id, solve_inter_die_overlap,
 )
 
 # ---------------------------------------------------------------------------
@@ -386,6 +386,7 @@ class ParetoTilePlan:
     est_us: float; uses_hw_oob_zero: bool; bank_conflict_degree: int = 1; exec_mode: str = "mma"
     lowering_isa: LoweringISA = LoweringISA.SM120_TC_JIT_UNSPLIT; exec_codomain: str = "bf16"; lut_sram_bytes: int = 0
     warp_grid: tuple[int, int] = (0, 0); vector_lanes: int = 0; use_vec_4sg: bool = False
+    sync_contract: InterDieSyncContract = InterDieSyncContract()
 
 
 @dataclass(frozen=True)
@@ -1714,9 +1715,14 @@ def _evaluate_candidate_plan(
     t_mem = (tot_b / (eff_bw * 1e9)) * 1e6
     t_l2_ov = (0.15 * min(t_comp, t_dep_us)) if (apple_nax and has_c and not is_attn and not is_offload) else 0.0
     t_comb = ((float(total_tgs) * float(bm * bn * 4) * 4.0) / (alu_tf * 1e6) + 0.03 * max(t_comp, t_mem)) if intra_ks4 else ((node.launch_alpha_us if sp > 1 else 0.0) if is_c2 else ((node.launch_alpha_us + (prog.batch * prog.m * prog.n * 8.0 * sp) / (eff_bw * 1e9) * 1e6) if sp > 1 else 0.0))
+    x_die_b = (float(prog.batch) * float(prog.m) * float(prog.k) * ab_eff) if (has_c and not is_offload and node.die_fabric.coherence_domains > 1) else 0.0
+    sync_c = solve_inter_die_overlap(
+        node, t_comp_us=max(t_comp, t_mem), cross_die_bytes=x_die_b, grid_tgs=total_tgs,
+        sram_bytes=sram_b, reg_pressure=float(est_regs) / max(1.0, float(cu.max_regs_per_thread)), spans_domains=(not is_offload),
+    )
     bits, base, shift, deg = solve_zero_conflict_swizzle(swz_row, cu.sram_banks, cu.sram_bank_width_bytes)
     tag = f"{lowering_isa.value}_{bm}x{bn}x{bk}_s{stages}_sg{num_subgroups}_sk{sp}{'_qreg' if q_in_regs else ''}"
-    return ParetoTilePlan(tag, bm, bn, bk, stages, num_subgroups, sp, q_in_regs, bits, base, shift, sram_b, est_regs, active_tgs, total_tgs, round(ai, 2), round(l_us + max(t_comp, t_mem, t_dep_us) + t_l2_ov + t_comb, 3), _cu_supports_hw_oob_zero(cu), deg, exec_mode, lowering_isa, exec_cd, lut_b, warp_grid, vector_lanes, use_vec_4sg)
+    return ParetoTilePlan(tag, bm, bn, bk, stages, num_subgroups, sp, q_in_regs, bits, base, shift, sram_b, est_regs, active_tgs, total_tgs, round(ai, 2), round(l_us + max(t_comp, t_mem, t_dep_us) + t_l2_ov + t_comb + sync_c.t_inter_die_us, 3), _cu_supports_hw_oob_zero(cu), deg, exec_mode, lowering_isa, exec_cd, lut_b, warp_grid, vector_lanes, use_vec_4sg, sync_c)
 
 
 def pass_select_pareto_tile_plans(prog: TileMonoidProgram, node: NodeArch, *, max_frontier: int = 6, measure_fn: Callable[[ParetoTilePlan], float] | None = None, engine_id: str | None = None) -> TileMonoidProgram:

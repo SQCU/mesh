@@ -210,10 +210,13 @@ def _emit_nax_epilogue_f32(val_var: str, has_softcap: bool, epilogue_spec: Any, 
     return "\n".join(lines) + "\n"
 
 
-def _emit_air_pub_epilogue_ir(row_tg_var: str, pfx: str = "pub") -> str:
-    """Strip-aware AIR64 one-sided /mesh0 DIRECT_RING publish epilogue."""
+def _emit_air_pub_epilogue_ir(row_tg_var: str, pfx: str = "pub", *, sync_contract: Any = None) -> str:
+    """Strip-aware AIR64 one-sided /mesh0 DIRECT_RING publish epilogue driven purely by solver sync_contract."""
+    ao = int(getattr(sync_contract, "pub_atomic_order", 0))
+    asc = int(getattr(sync_contract, "pub_atomic_scope", 2))
+    pre_fence = f"  call void @air.atomic.fence(i32 1, i32 5, i32 {asc}) #9\n" if bool(getattr(sync_contract, "pub_fence_all_warps", False)) else ""
     return (
-        f"  call void @air.wg.barrier(i32 1, i32 1) #15\n"
+        f"{pre_fence}  call void @air.wg.barrier(i32 1, i32 1) #15\n"
         f"  %{pfx}_is0 = icmp eq i32 %tid, 0\n  br i1 %{pfx}_is0, label %{pfx}_t0, label %{pfx}_done\n{pfx}_t0:\n"
         f"  call void @air.atomic.fence(i32 1, i32 5, i32 3) #9\n"
         f"  %{pfx}_c0p = getelementptr inbounds i32, i32 addrspace(1)* %pub_cfg, i64 0\n"
@@ -228,10 +231,10 @@ def _emit_air_pub_epilogue_ir(row_tg_var: str, pfx: str = "pub") -> str:
         f"  %{pfx}_s = phi i32 [ 0, %{pfx}_act ], [ %{pfx}_sd, %{pfx}_div ]\n"
         f"  %{pfx}_s64 = zext i32 %{pfx}_s to i64\n  %{pfx}_doff = shl nuw i64 %{pfx}_s64, 4\n"
         f"  %{pfx}_dp = getelementptr inbounds i32, i32 addrspace(1)* %pub_done, i64 %{pfx}_doff\n"
-        f"  %{pfx}_old = call i32 @air.atomic.global.add.u.i32(i32 addrspace(1)* nocapture %{pfx}_dp, i32 1, i32 0, i32 2, i1 true) #9\n"
+        f"  %{pfx}_old = call i32 @air.atomic.global.add.u.i32(i32 addrspace(1)* nocapture %{pfx}_dp, i32 1, i32 {ao}, i32 {asc}, i1 true) #9\n"
         f"  %{pfx}_em1 = sub i32 %{pfx}_exp, 1\n  %{pfx}_last = icmp eq i32 %{pfx}_old, %{pfx}_em1\n"
         f"  br i1 %{pfx}_last, label %{pfx}_fire, label %{pfx}_done\n{pfx}_fire:\n"
-        f"  call void @air.atomic.global.store.i32(i32 addrspace(1)* nocapture %{pfx}_dp, i32 0, i32 0, i32 2, i1 true) #9\n"
+        f"  call void @air.atomic.global.store.i32(i32 addrspace(1)* nocapture %{pfx}_dp, i32 0, i32 {ao}, i32 {asc}, i1 true) #9\n"
         f"  %{pfx}_s2 = shl nuw i64 %{pfx}_s64, 1\n  %{pfx}_woi = add nuw i64 %{pfx}_s2, 4\n"
         f"  %{pfx}_wop = getelementptr inbounds i32, i32 addrspace(1)* %pub_cfg, i64 %{pfx}_woi\n"
         f"  %{pfx}_wo = load i32, i32 addrspace(1)* %{pfx}_wop, align 4\n  %{pfx}_cti = add nuw i64 %{pfx}_s2, 5\n"
@@ -848,7 +851,7 @@ class AirModuleBuilder:
         self, name: str, K: int, N: int, BM: int, BN: int, atom_a: str, atom_b: str,
         nsg: int = 4, *, accum_out: bool = False, M_exact: Optional[int] = None,
         has_softcap: bool = False, n_col_offset: int = 0, pub_mode: bool = False,
-        epilogue_spec: Any = None, plan: Any = None,
+        epilogue_spec: Any = None, plan: Any = None, sync_contract: Any = None,
         trans_a: bool = False, trans_b: bool = True,
     ) -> AirKernelSpec:
         is_bf16, b_is_i4 = (atom_a == "bf16" and atom_b == "bf16"), (atom_a == "i8" and atom_b == "i4")
@@ -929,7 +932,8 @@ class AirModuleBuilder:
         )
         if pub_mode and not accum_out:
             flush_ir = _emit_vec_pub_flush_ir(BM, BN, N, nsg * 32, ext_m, ext_n, pred, "%Y", sm_base_ptr="%sm_pub_base", pfx="fk_vp") if vec_pub else ""
-            do_store = flush_ir + _emit_air_pub_epilogue_ir("%gx", pfx="fkpub")
+            eff_sc = sync_contract if sync_contract is not None else getattr(plan, "sync_contract", None)
+            do_store = flush_ir + _emit_air_pub_epilogue_ir("%gx", pfx="fkpub", sync_contract=eff_sc)
         else:
             do_store = f"{store_init}{ct_d.store_dv_b16('%d_raw', '%tY_raw', '%nt')}\n"
         epi_loop = ct_c.iter_loop("epi", epi_pred, "do_store", "%c_raw", "%num_el", "%nt", epi_val + accum_body)
@@ -954,7 +958,7 @@ class AirModuleBuilder:
     def emit_nax_mixed_radix_gemm(
         self, name: str, K: int, N_logical: int, BM: int, BN: int, *,
         pack_mode: str = "1x2", K_win: Optional[int] = None, nsg: int = 4,
-        pub_mode: bool = False,
+        pub_mode: bool = False, sync_contract: Any = None, plan: Any = None,
     ) -> AirKernelSpec:
         """Carry-free homomorphic mixed-radix packed NAX ``i8 x i8 -> i32`` GEMM (``1x2`` Base-64 or ``2x2`` Base-(8,64))."""
         if pack_mode not in ("1x2", "2x2"):
@@ -1086,7 +1090,8 @@ class AirModuleBuilder:
 
         pub_sig = ", i64 addrspace(1)* noundef %pub_ring, i32 addrspace(1)* noundef %pub_done, i32 addrspace(1)* noundef readonly %pub_cfg" if pub_mode else ""
         sig = f'i8 addrspace(1)* nocapture noundef readonly "air-buffer-no-alias" %X, i8 addrspace(1)* nocapture noundef readonly "air-buffer-no-alias" %W_pk, float addrspace(1)* nocapture noundef readonly "air-buffer-no-alias" %SX, float addrspace(1)* nocapture noundef readonly "air-buffer-no-alias" %SW, bfloat addrspace(1)* nocapture noundef "air-buffer-no-alias" %Y{pub_sig}, i32 noundef %tid, <2 x i32> noundef %group'
-        do_store = ("  call void @air.atomic.fence(i32 1, i32 5, i32 3) #9\n" + _emit_air_pub_epilogue_ir("%gx", pfx="mrpub")) if pub_mode else ""
+        eff_sc = sync_contract if sync_contract is not None else getattr(plan, "sync_contract", None)
+        do_store = _emit_air_pub_epilogue_ir("%gx", pfx="mrpub", sync_contract=eff_sc) if pub_mode else ""
         epi_loop = ct_c.iter_loop("epi", epi_pred, "do_store", "%c_raw", "%num_el", "%nt", epi_body)
         ir = (
             f"\n{ct_c.desc_const(desc_g)}\n{sm_sx} = internal addrspace(3) global [{n_sx} x float] undef, align 4\n"
@@ -1250,7 +1255,7 @@ class AirModuleBuilder:
         c_load = f"{ct_c.ptr('%cp', '%c_raw', '%i')}\n  %cp_f = bitcast i8* %cp to float*\n  %val_f = load float, float* %cp_f, align 4\n  %pre_f = fadd fast float %val_f, 0.000000e+00\n{sc_epi}  %bf = fptrunc float %fin_f to bfloat\n"
         if pub_mode:
             epi_val = f"{ct_c.coord('%c_raw', '%i', '%coord_i8', dt_i32, '%nt')}\n  %lc = load i32, i32* %coord_0, align 4\n  %lr = load i32, i32* %coord_1, align 4\n{c_load}{_emit_pub_volatile_store(N, ext_m, ext_n, pred)}"
-            do_store = _emit_air_pub_epilogue_ir("%gx", pfx="ncpub")
+            do_store = _emit_air_pub_epilogue_ir("%gx", pfx="ncpub", sync_contract=getattr(plan, "sync_contract", None))
         else:
             epi_val = f"{c_load}{ct_d.ptr('%dp', '%d_raw', '%i')}\n  %dp_b = bitcast i8* %dp to bfloat*\n  store bfloat %bf, bfloat* %dp_b, align 2\n"
             do_store = f"{tY_init}{ct_d.store_dv_b16('%d_raw', '%tY_raw', '%nt')}\n"
@@ -1476,10 +1481,10 @@ class AirModuleBuilder:
                     BM, BN, N, max_wg, "%em", "%en", ((M % BM) != 0 or (N % BN) != 0), "%O",
                     sm_base_ptr=("%sm_pub_f32" if k_hi > 0 else "%sm_pub_base"), strided_f32=(k_hi > 0), pfx="i8c_vp",
                 )
-                do_store_ir = flush_ir + _emit_air_pub_epilogue_ir("%gx", pfx="i8cpub")
+                do_store_ir = flush_ir + _emit_air_pub_epilogue_ir("%gx", pfx="i8cpub", sync_contract=getattr(plan, "sync_contract", None))
             else:
                 epi_body = epi_core + _emit_pub_volatile_store(N, "%em", "%en", True, bf_var="%out_bf", out_buf="%O")
-                do_store_ir = _emit_air_pub_epilogue_ir("%gx", pfx="i8cpub")
+                do_store_ir = _emit_air_pub_epilogue_ir("%gx", pfx="i8cpub", sync_contract=getattr(plan, "sync_contract", None))
         else:
             epi_body = epi_core + f"{ct_d.ptr('%dp', '%d_raw', '%i')}\n  %dp_b = bitcast i8* %dp to bfloat*\n  store bfloat %out_bf, bfloat* %dp_b, align 2\n"
             tO_init = _emit_out_tensor_b16("O", "%O", N, "%em", "%en", tc_bf16)
@@ -1601,7 +1606,7 @@ class AirModuleBuilder:
             f"{ct_c.scatter_loop(mm_lbl, 'reduce', sm_red, acc_ty, dt_i32)}\nreduce:\n  call void @air.wg.barrier(i32 2, i32 1) #15\n"
             f"  %r_loc = lshr i32 %tid, 2\n  %r_sh5 = shl nuw i32 %r_loc, 5\n  %c_grp = and i32 %tid, 3\n  %col_base = shl nuw i32 %c_grp, 3\n"
             f"{red_sx}  %rg = add nuw i32 %row0, %r_loc\n  %rg64 = zext i32 %rg to i64\n  %y_row = mul nuw i64 %rg64, {N}\n  %y_rbase = add nuw i64 %y_row, %col0_64\n"
-            f"{epi_ir}\n{_emit_air_pub_epilogue_ir('%gx', pfx='ks4pub') if pub_mode else ''}  ret void\n}}\n"
+            f"{epi_ir}\n{_emit_air_pub_epilogue_ir('%gx', pfx='ks4pub', sync_contract=getattr(plan, 'sync_contract', None)) if pub_mode else ''}  ret void\n}}\n"
         )
         return self._register(AirKernelSpec(name, kind, 128, dyn_args=pub_dyn_args), ir)
 

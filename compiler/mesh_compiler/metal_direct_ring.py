@@ -196,6 +196,7 @@ class DirectRingCrossing:
     relay_bufs: tuple[Any, ...] = ()
     is_aot_nhi: bool = True
     wire_codec: str = "bf16"
+    sync_contract: Any = None
 
 
 def _bind_mesh0_aot_symbols(lib: ctypes.CDLL, ctx_ptr_ty: Any) -> None:
@@ -721,6 +722,7 @@ class Mesh0AotSession:
             strip_plans=tuple(strip_plans_all),
             relay_bufs=tuple(relay_bufs_all),
             wire_codec=wc,
+            sync_contract=getattr(stage_plan, "sync_contract", None),
         )
         self.crossings.append(crossing)
         return crossing
@@ -1212,7 +1214,7 @@ def _emit_had_unpack_block_ir(
 
 
 def _emit_compressed_stage_kick_ir(
-    kick_name: str, *, wire_codec: str, sharded_tx: bool,
+    kick_name: str, *, wire_codec: str, sharded_tx: bool, sync_contract: Any = None,
 ) -> tuple[AirKernelSpec, str]:
     bpp = WIRE_CODEC_PAGE_SPEC[wire_codec][0]
     fw_ir, za, zb = _emit_fwht64_ssa("%a0", "%a1", "%lane", "kfw", apply_sign=True)
@@ -1318,13 +1320,13 @@ bl:
   %bn = add nuw i32 %b, 8
   br label %bh
 bx:
-{_emit_air_pub_epilogue_ir('%group', pfx='akpub')}  ret void
+{_emit_air_pub_epilogue_ir('%group', pfx='akpub', sync_contract=sync_contract)}  ret void
 }}
 """
     return AirKernelSpec(kick_name, "air_dyn", 256, k_args), ir
 
 
-def _emit_stage_kick_ir(kick_name: str, *, sharded_tx: bool) -> tuple[AirKernelSpec, str]:
+def _emit_stage_kick_ir(kick_name: str, *, sharded_tx: bool, sync_contract: Any = None) -> tuple[AirKernelSpec, str]:
     if not sharded_tx:
         k_args = (
             ("buf_r", "i64", "SRC"),
@@ -1365,7 +1367,7 @@ st_l:
   %it_n = add nuw i32 %it, 1
   br label %st_h
 st_x:
-{_emit_air_pub_epilogue_ir('%group', pfx='akpub')}  ret void
+{_emit_air_pub_epilogue_ir('%group', pfx='akpub', sync_contract=sync_contract)}  ret void
 }}
 """
         return AirKernelSpec(kick_name, "air_dyn", 32, k_args), ir
@@ -1423,7 +1425,7 @@ st_l:
   %it_n = add nuw i32 %it, 1
   br label %st_h
 st_x:
-{_emit_air_pub_epilogue_ir('%group', pfx='akpub')}  ret void
+{_emit_air_pub_epilogue_ir('%group', pfx='akpub', sync_contract=sync_contract)}  ret void
 }}
 """
     return AirKernelSpec(kick_name, "air_dyn", 32, k_args), ir
@@ -1602,6 +1604,7 @@ def compile_mesh0_aot_collective_metallib(
     sharded_tx: bool = False,
     chain_pub: bool = False,
     wire_codec: str = "bf16",
+    sync_contract: Any = None,
     validate: bool = True,
 ) -> tuple[bytes, tuple[str, str]]:
     """Compile the singular SPEC-09 AOT stage-kick + await kernel for ALL collectives, codecs & world sizes (2..32)."""
@@ -1628,11 +1631,11 @@ def compile_mesh0_aot_collective_metallib(
         f"{'_lc' if local_cached else ''}{'_stx' if sharded_tx else ''}{'_cp' if chain_pub else ''}"
     )
     kick_name, fold_name = f"air_mesh0_aot_stage_kick_{tag}", f"air_mesh0_aot_await_{tag}"
-    chain_ir = _emit_air_pub_epilogue_ir("%group", pfx="afpub") if chain_pub else ""
+    chain_ir = _emit_air_pub_epilogue_ir("%group", pfx="afpub", sync_contract=sync_contract) if chain_pub else ""
 
     if wc in ("had8", "had6_pk"):
         bpp = WIRE_CODEC_PAGE_SPEC[wc][0]
-        sp_kick, ir_kick = _emit_compressed_stage_kick_ir(kick_name, wire_codec=wc, sharded_tx=sharded_tx)
+        sp_kick, ir_kick = _emit_compressed_stage_kick_ir(kick_name, wire_codec=wc, sharded_tx=sharded_tx, sync_contract=sync_contract)
         f_args_c, f_params_c = _emit_fold_abi_signature("i64" if chain_pub else "bfloat", local_cached=local_cached, multi_peer=multi_peer, chain_pub=chain_pub)
         rad_ir = _emit_rad_sign_hoist(_RAD_SIGN_MASK)
         if await_mode == "reduce":
@@ -1712,7 +1715,7 @@ def compile_mesh0_aot_collective_metallib(
         mb._register(sp_fold, ir_fold)
         return compile_air_metallib(mb.build_ir(), resolved, validate=validate), (kick_name, fold_name)
 
-    sp_kick, ir_kick = _emit_stage_kick_ir(kick_name, sharded_tx=sharded_tx)
+    sp_kick, ir_kick = _emit_stage_kick_ir(kick_name, sharded_tx=sharded_tx, sync_contract=sync_contract)
     f_args_list, f_params = _emit_fold_abi_signature(out_ty, local_cached=local_cached, multi_peer=multi_peer, chain_pub=chain_pub)
 
     if await_mode == "reduce":

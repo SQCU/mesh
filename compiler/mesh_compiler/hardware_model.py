@@ -32,6 +32,7 @@ def _dc_from_dict(cls: type, data: Mapping[str, Any], extra: Mapping[str, Any] |
         "inter_die_links": lambda v: tuple(DirectedLink(lk["src"], lk["dst"], int(lk["cables"]), float(lk["rate_gbs"]), float(lk["latency_us"])) for lk in v),
         "max_grid_dims": lambda v: (int(v[0]), int(v[1]), int(v[2])), "engines": lambda v: tuple(EngineSpec.from_dict(e) for e in v),
         "handoff_matrix": lambda v: tuple(EngineHandoffSpec.from_dict(h) for h in v), "direct_doorbell_targets": lambda v: tuple(str(x) for x in v),
+        "die_fabric": DieFabricCaps.from_dict, "die_dma_affinity": lambda v: tuple(int(x) for x in v),
     }
     return cls(**{f.name: (extra[f.name] if extra and f.name in extra else (casts[f.name](data[f.name]) if f.name in casts else data[f.name])) for f in fields(cls) if (extra and f.name in extra) or f.name in data})
 
@@ -110,6 +111,29 @@ def isa_engine_id(isa: Any) -> str:
     return "ane" if "ane" in v else ("sme2" if ("sme2" in v or "sme" in v) else "gpu")
 
 @dataclass(frozen=True)
+class DieFabricCaps:
+    coherence_domains: int = 1
+    pub_atomic_order: int = 0
+    pub_atomic_scope: int = 2
+    pub_fence_all_warps: bool = False
+    cross_die_fence_us: float = 0.0
+    die_dma_affinity: tuple[int, ...] = (0,)
+    supports_tile_die_swizzle: bool = False
+    max_dbo_microbatches: int = 1
+    to_dict = _dc_to_dict
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> DieFabricCaps: return _dc_from_dict(cls, data)
+
+@dataclass(frozen=True)
+class InterDieSyncContract:
+    pub_atomic_order: int = 0
+    pub_atomic_scope: int = 2
+    pub_fence_all_warps: bool = False
+    dbo_microbatches: int = 1
+    die_strip_partition: int = 1
+    t_inter_die_us: float = 0.0
+
+@dataclass(frozen=True)
 class NodeArch:
     sku_id: str; backend: str; dies: tuple[DieArch, ...]
     inter_die_links: tuple[DirectedLink, ...] = (); inter_die_coherence_penalty_us: float = 0.0; inter_die_bw_efficiency: float = 0.85
@@ -117,6 +141,7 @@ class NodeArch:
     max_grid_dims: tuple[int, int, int] = (0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF); fwht_quantum: int = 64
     direct_doorbell_edges: tuple[tuple[str, str], ...] = (("gpu", "gpu"), ("gpu", "dma_nhi"), ("dma_nhi", "gpu"))
     os_dispatch_trap_us: float = 140.0; engines: tuple[EngineSpec, ...] = (); handoff_matrix: tuple[EngineHandoffSpec, ...] = ()
+    die_fabric: DieFabricCaps = DieFabricCaps()
     to_dict = _dc_to_dict
     def __post_init__(self) -> None:
         if not self.dies: raise ValueError(f"NodeArch {self.sku_id!r} must contain at least one die")
@@ -183,18 +208,35 @@ def _apple_die(cu: ComputeUnitArch, cus: int, sub: int, l2_mb: int, l2_bw: float
 M4_PRO_NODE = NodeArch("m4_pro", "as5_metal4", (_apple_die(_M4_PRO_CU, 20, 2, 24, 1024.0, 48, 273.0, 1.60, 24.0, 900.0, 38.0, 90.0, 10, 4, 4.4, 2),), launch_alpha_us=2.4, mem_bw_efficiency=0.84)
 M5_MAX_NODE = NodeArch("m5_max", "as5_metal4", (_apple_die(_M5_NAX_CU, 40, 4, 48, 2048.0, 128, 546.0, 1.60, 26.0, 1800.0, 42.0, 95.0, 12, 4, 4.5, 2),), launch_alpha_us=2.2, mem_bw_efficiency=0.86)
 _M5_ULTRA_DIE = replace(M5_MAX_NODE.dies[0], dram_bw_gbs=400.0, host_dma_bw_gbs=400.0)
-M5_ULTRA_NODE = NodeArch("m5_ultra", "as5_metal4", (_M5_ULTRA_DIE, _M5_ULTRA_DIE), (DirectedLink(0, 1, 1, 1250.0, 0.15), DirectedLink(1, 0, 1, 1250.0, 0.15)), 0.25, 0.85, 2.0, 0.88)
+_DUAL_DIE_ULTRAFUSION = DieFabricCaps(
+    coherence_domains=2, pub_atomic_order=4, pub_atomic_scope=3, pub_fence_all_warps=True,
+    cross_die_fence_us=0.25, die_dma_affinity=(0, 1), supports_tile_die_swizzle=False, max_dbo_microbatches=2,
+)
+M5_ULTRA_NODE = NodeArch("m5_ultra", "as5_metal4", (_M5_ULTRA_DIE, _M5_ULTRA_DIE), (DirectedLink(0, 1, 1, 1250.0, 0.15), DirectedLink(1, 0, 1, 1250.0, 0.15)), 0.25, 0.85, 2.0, 0.88, die_fabric=_DUAL_DIE_ULTRAFUSION)
 M6_NODE = NodeArch("apple_m6", "as5_metal4", (_apple_die(_M6_NAX_CU, 12, 2, 16, 622.0, 16, 142.0, 1.62, 22.0, 600.0, 36.0, 90.0, 4, 6, 4.6, 1, 1.6),), launch_alpha_us=2.2, mem_bw_efficiency=0.85)
 RTX_5090_NODE = NodeArch("sm120_rtx5090", "cuda_sm120", (DieArch(_SM120_CU, 170, 11, 2, 96 * 1024**2, 6500.0, 128, 32 * 1024**3, 1792.0, 2.41, "discrete_dma", 50.0, l2_latency_ns=32.0, dram_latency_ns=130.0),), launch_alpha_us=2.0, mem_bw_efficiency=0.90, max_grid_dims=(0x7FFFFFFF, 65535, 65535), direct_doorbell_edges=(("gpu", "gpu"), ("gpu", "dma_ipc"), ("dma_ipc", "gpu")))
+_B300_CU = ComputeUnitArch(
+    256 * 1024, 255, 8, 228 * 1024, 1024, 32, 4, 128.0, 28 * 1024, 128, 32, 32, 4, 64, 1024, 32, 256.0, 256.0, 32.0,
+    (MmaUnitSpec(HwOperand.F16, 16, 8, 16, 2048.0), MmaUnitSpec(HwOperand.BF16, 16, 8, 16, 2048.0), MmaUnitSpec(HwOperand.I8, 16, 8, 32, 4096.0), MmaUnitSpec(HwOperand.FP8, 16, 8, 32, 4096.0), MmaUnitSpec(HwOperand.FP4, 16, 8, 64, 8192.0)),
+    clock_ghz=2.10, sram_latency_cycles=22, l1_latency_ns=14.0, mma_latency_cycles=16, barrier_latency_cycles=20, supports_hw_oob_zero=True,
+)
+_B300_DIE = DieArch(_B300_CU, 74, 8, 2, 64 * 1024**2, 12000.0, 128, 144 * 1024**3, 4000.0, 2.10, "discrete_dma", 900.0, l2_latency_ns=28.0, dram_latency_ns=120.0)
+_DUAL_DIE_NVHBI = DieFabricCaps(
+    coherence_domains=2, pub_atomic_order=4, pub_atomic_scope=3, pub_fence_all_warps=True,
+    cross_die_fence_us=0.18, die_dma_affinity=(0, 1), supports_tile_die_swizzle=True, max_dbo_microbatches=2,
+)
+B300_NODE = NodeArch("sm103_b300", "cuda_sm103", (_B300_DIE, _B300_DIE), (DirectedLink(0, 1, 1, 5000.0, 0.12), DirectedLink(1, 0, 1, 5000.0, 0.12)), 0.18, 0.88, 2.0, 0.90, max_grid_dims=(0x7FFFFFFF, 65535, 65535), direct_doorbell_edges=(("gpu", "gpu"), ("gpu", "dma_ipc"), ("dma_ipc", "gpu")), die_fabric=_DUAL_DIE_NVHBI)
 
 NODE_REGISTRY: dict[str, NodeArch] = {
     "m4_pro": M4_PRO_NODE, "m5_max": M5_MAX_NODE, "m5_ultra": M5_ULTRA_NODE,
-    "apple_m6": M6_NODE, "m6": M6_NODE, "sm120_rtx5090": RTX_5090_NODE, "rtx5090": RTX_5090_NODE, "as5_metal4": M5_ULTRA_NODE,
+    "apple_m6": M6_NODE, "m6": M6_NODE, "sm120_rtx5090": RTX_5090_NODE, "rtx5090": RTX_5090_NODE,
+    "sm103_b300": B300_NODE, "b300": B300_NODE, "as5_metal4": M5_ULTRA_NODE,
 }
 _MODEL_TO_NODE_ARCH: dict[str, NodeArch] = {
     "mac17,15": M5_ULTRA_NODE, "mac17,5": M5_MAX_NODE, "mac17,6": M5_MAX_NODE, "mac17,7": M5_MAX_NODE,
     "mac16,10": M4_PRO_NODE, "mac16,11": M4_PRO_NODE, "mac16,12": M4_PRO_NODE, "mac16,13": M4_PRO_NODE, "mac18,5": M6_NODE,
-    **{k: RTX_5090_NODE for k in ("rtx 5090", "rtx_5090", "rtx5090", "sm120", "sm_120", "sm120a", "sm_120a", "sm120_rtx5090", "gb202")},
+    **{k: RTX_5090_NODE for k in ("rtx 5090", "rtx_5090", "rtx5090", "sm120", "sm_120", "sm120a", "sm_120a", "gb202")},
+    **{k: B300_NODE for k in ("b300", "sm103", "sm_103", "sm103_b300", "gb300", "blackwell_ultra")},
 }
 
 def get_node_arch(sku_id: str | NodeArch) -> NodeArch:
@@ -443,6 +485,47 @@ def derive_codec_bw(node: NodeArch, codec: CodecStructure, *, basis_hoisted: boo
     dec = min((bw / max(ratio, 0.125)) * codec.load_efficiency, (alu_gops * 2.0) / max(1e-6, codec.min_unpack_ops() + basis))
     return (round(enc, 2), round(dec, 2))
 
+def solve_inter_die_overlap(
+    node: NodeArch,
+    *,
+    t_comp_us: float,
+    cross_die_bytes: float,
+    grid_tgs: int,
+    sram_bytes: int = 0,
+    reg_pressure: float = 0.0,
+    spans_domains: bool = True,
+) -> InterDieSyncContract:
+    df = node.die_fabric
+    doms = max(1, int(df.coherence_domains))
+    if doms <= 1 or not spans_domains or grid_tgs <= 0:
+        return InterDieSyncContract(0, 2, False, 1, 1, 0.0)
+    bw = float(node.inter_die_bw_gbs)
+    t_xfer = ((float(cross_die_bytes) / (bw * 1e9)) * 1e6) if (cross_die_bytes > 0.0 and math.isfinite(bw) and bw > 0.0) else 0.0
+    fence_us = max(float(df.cross_die_fence_us), float(node.inter_die_coherence_penalty_us))
+    die_part = min(doms, max(1, int(grid_tgs)))
+    if df.supports_tile_die_swizzle and die_part >= doms and (grid_tgs % doms) == 0 and cross_die_bytes <= 0.0:
+        return InterDieSyncContract(0, 2, False, 1, die_part, 0.0)
+    max_p = max(1, int(df.max_dbo_microbatches))
+    sram_lim = max(1, int(node.primary_cu.usable_sram_bytes))
+    wave_sw = float(node.primary_cu.barrier_latency_cycles) / (max(0.5, float(node.primary_die.clock_ghz)) * 1e3)
+    best_p, best_extra = 1, t_xfer + fence_us
+    tc = max(0.0, float(t_comp_us))
+    for p in range(2, max_p + 1):
+        if grid_tgs < p * doms or (sram_bytes * p) > sram_lim or reg_pressure > 0.80:
+            continue
+        pipe_us = max(tc + float(p - 1) * wave_sw, (tc / float(p)) + (t_xfer / float(p)) + fence_us)
+        extra = max(0.0, pipe_us - tc)
+        if extra < best_extra - 1e-6:
+            best_p, best_extra = p, extra
+    return InterDieSyncContract(
+        pub_atomic_order=int(df.pub_atomic_order),
+        pub_atomic_scope=int(df.pub_atomic_scope),
+        pub_fence_all_warps=bool(df.pub_fence_all_warps),
+        dbo_microbatches=best_p,
+        die_strip_partition=die_part,
+        t_inter_die_us=round(best_extra, 4),
+    )
+
 def derive_active_die_bw(node: NodeArch, grid_tgs: int | None, *, shared_cross_die_bytes: float = 0.0) -> tuple[float, float, int]:
     n_dies, agg_bw = node.num_dies, node.total_dram_bw_gbs * node.mem_bw_efficiency
     if n_dies <= 1 or grid_tgs is None: return (agg_bw, 0.0, n_dies)
@@ -468,7 +551,7 @@ def derive_local_linear_cost(
     w_b, a_b, o_b = float(n) * float(k) * (codec.bpe_payload / 8.0), float(m) * float(k) * (act_bpe / 8.0), float(m) * float(n) * 2.0
     phys_b, bf16_b, flops = w_b + a_b + o_b, float(n) * float(k) * 2.0 + float(m) * float(k) * 2.0 + o_b, 2.0 * float(m) * float(n) * float(k)
     est_tgs = grid_tgs if grid_tgs is not None else max(1, (n + 63) // 64) * max(1, (m + 15) // 16)
-    eff_bw_raw, t_inter, active_dies = derive_active_die_bw(node, est_tgs, shared_cross_die_bytes=a_b if node.num_dies > 1 else 0.0)
+    eff_bw_raw, _t_inter_raw, active_dies = derive_active_die_bw(node, est_tgs, shared_cross_die_bytes=a_b if node.die_fabric.coherence_domains > 1 else 0.0)
     eff_bw_mem = eff_bw_raw * codec.load_efficiency
     t_basis = max((float(m) * float(k) * codec.basis_ops_per_elem / (node.alu_f32_tflops * 1e12)) * 1e6, (2.0 * a_b / (eff_bw_raw * 1e9)) * 1e6) if (not basis_hoisted and codec.basis_ops_per_elem > 0.0) else 0.0
     gemv_cap = max(1, min(8, node.primary_cu.max_regs_per_thread_for(4, 2) // 16))
@@ -485,6 +568,7 @@ def derive_local_linear_cost(
             t_mem = ((w_b * float((m + gemv_cap - 1) // gemv_cap) + a_b + o_b) / (eff_bw_mem * max(0.35, occ) * 1e9)) * 1e6
             t_mma = (flops / (node.alu_f32_tflops * compute_scale * 1e12)) * 1e6
         body = max(t_mem, t_unpack, t_mma)
+        t_inter = solve_inter_die_overlap(node, t_comp_us=body, cross_die_bytes=a_b if active_dies > 1 else 0.0, grid_tgs=est_tgs, spans_domains=active_dies > 1).t_inter_die_us
         total = node.launch_alpha_us + body + t_basis + t_inter
         bneck = "inter_die" if t_inter > body else ("mem" if t_mem >= t_unpack and t_mem >= t_mma else ("unpack" if t_unpack >= t_mma else "mma"))
         cost = LocalKernelCost(total, flops / (total * 1e6) if total > 0 else 0.0, bf16_b / (total * 1e3) if total > 0 else 0.0, phys_b / (total * 1e3) if total > 0 else 0.0, cand_op, use_mma, bneck, active_dies, t_mem, t_unpack, t_mma, t_basis, t_inter)
