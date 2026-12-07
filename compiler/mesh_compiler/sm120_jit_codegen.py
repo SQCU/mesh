@@ -2113,6 +2113,8 @@ def _emit_pointwise_kernel(
         "tanh": "tanhf(a)",
         "softcap": f"{_fmt_f32(cap)} * tanhf(a * {_fmt_f32(1.0 / cap)})",
         "scale": f"fmaf(a, {_fmt_f32(alpha)}, {_fmt_f32(beta)})" if beta != 0.0 else f"(a * {_fmt_f32(alpha)})",
+        "add_const": f"(a + {_fmt_f32(alpha)})",
+        "rsub_const": f"({_fmt_f32(alpha)} - a)",
         "cast": "a",
         "copy": "a",
         "neg": "-a",
@@ -2137,6 +2139,8 @@ def _emit_pointwise_kernel(
     else:
         raise ValueError(f"Unsupported SM120 pointwise op_kind={raw_op!r} in program {prog.name!r}")
 
+    y_mod = max(0, int(meta.get("y_mod", 0)))
+    b_idx = f"B[idx % {y_mod}]" if y_mod > 0 else "B[idx]"
     sig = ",\n    ".join(p[0] for p in params)
     body = [
         f'extern "C" __global__ void {kernel_name}(\n    {sig}) {{',
@@ -2144,7 +2148,7 @@ def _emit_pointwise_kernel(
         "    const int64_t stride = static_cast<int64_t>(gridDim.x) * static_cast<int64_t>(blockDim.x), n_tot = static_cast<int64_t>(numel);",
         "    for (int64_t idx = tid; idx < n_tot; idx += stride) {",
         f"        const float a = {_load_expr('A[idx]', in_bf16)};",
-        *([f"        const float b = {_load_expr('B[idx]', in_bf16)};"] if is_binary else []),
+        *([f"        const float b = {_load_expr(b_idx, in_bf16)};"] if is_binary else []),
         *compute_lines,
         f"        O[idx] = {_store_expr('out_v', o_bf16)};",
         "    }",

@@ -234,6 +234,9 @@ def _extract_epilogue_plan(prog: TileMonoidProgram, epilogue_expr: TileOpExpr | 
         ep_p = dict(prog.epilogue.params)
         scale = float(ep_p.get("alpha", ep_p.get("scale", 1.0)))
         softcap = float(ep_p.get("softcap", 0.0))
+    elif prog.kind == "pointwise":
+        # Pointwise kernels consume alpha/beta/softcap directly inside _eval_pw, not as a second epilogue multiply.
+        scale, softcap = 1.0, 0.0
     else:
         scale, softcap = float(cep.alpha), float(cep.softcap)
     beta, act = float(cep.beta), str(cep.act or "")
@@ -2438,6 +2441,7 @@ def _lower_rms_norm_kernel(prog: TileMonoidProgram, kernel_name: str, plan: _Fus
         xv, wv = em.load_elem_f32("%X", em.i64_offset(rbase, col, 1, f"{pfx}_xi"), x_atom, f"{pfx}_x"), em.load_elem_f32("%W", em.zext32(col, f"{pfx}_wi"), w_atom, f"{pfx}_w")
         return em.f32_mul(em.f32_mul(xv, inv_rms, f"{pfx}_xn"), em.f32_add(wv, _F32_ONE, f"{pfx}_wg") if gemma else wv, f"{pfx}_y")
 
+    y_mod = max(0, int(meta.get("y_mod", 0)))
     if do_fwht or do_qi8:
         scale_mode = str(dict(prog.metadata).get("scale_mode", "block64")).strip().lower()
         n_blks = (D + 63) // 64
@@ -2610,6 +2614,10 @@ def _lower_pointwise_kernel(prog: TileMonoidProgram, kernel_name: str, plan: _Fu
             return _sig(vx)
         if op == "scale":
             return em.f32_mul(vx, _f32_llvm_hex(alpha), "r")
+        if op == "add_const":
+            return em.f32_add(vx, _f32_llvm_hex(alpha), "r")
+        if op == "rsub_const":
+            return em.f32_sub(_f32_llvm_hex(alpha), vx, "r")
         if op == "neg":
             return em.f32_neg(vx, "r")
         if op in ("copy", "cast"):
@@ -2634,6 +2642,7 @@ def _lower_pointwise_kernel(prog: TileMonoidProgram, kernel_name: str, plan: _Fu
             return em.f32_mul(vx, em.f32_mul(_f32_llvm_hex(0.5), em.f32_add(em.f32_add(_F32_ONE, t, "ot"), em.f32_mul(vy, em.f32_mul(sech2, du, "sd"), "ys"), "gn"), "dg"), "gb")
         raise ValueError(f"Unsupported AIR pointwise op {op!r} (is_bin={is_bin})")
 
+    y_mod = max(0, int(meta.get("y_mod", 0)))
     if do_fwht or do_qi8:
         R, C = max(1, int(prog.batch) * max(1, int(prog.m))), max(1, int(prog.n))
         pr_nsg, pr_wg = 4, 128
@@ -2656,8 +2665,9 @@ def _lower_pointwise_kernel(prog: TileMonoidProgram, kernel_name: str, plan: _Fu
             c1 = em.i32_or(c0, 1, f"{pfx}_c1")
             if vec_in:
                 idx0 = em.i64_offset(rbase, c0, 1, f"{pfx}_xi")
+                y_idx0 = em.zext32(c0, f"{pfx}_yi") if (y_mod == C and y_mod > 0) else idx0
                 vx0, vx1 = _load_bf16_pair_f32(em, "%X", idx0, f"{pfx}_x")
-                vy0, vy1 = _load_bf16_pair_f32(em, "%Y", idx0, f"{pfx}_y") if is_bin else (_F32_ZERO, _F32_ZERO)
+                vy0, vy1 = _load_bf16_pair_f32(em, "%Y", y_idx0, f"{pfx}_y") if is_bin else (_F32_ZERO, _F32_ZERO)
                 z0, z1 = _eval_pw(em, vx0, vy0), _eval_pw(em, vx1, vy1)
                 ok0: str | None = None
                 ok1: str | None = None
@@ -2665,8 +2675,9 @@ def _lower_pointwise_kernel(prog: TileMonoidProgram, kernel_name: str, plan: _Fu
                 ok0, ok1 = em.i32_cmp("ult", c0, C, f"{pfx}_ok0"), em.i32_cmp("ult", c1, C, f"{pfx}_ok1")
                 def _one(col: str, sp: str) -> str:
                     ci = em.i64_offset(rbase, col, 1, f"{sp}_i")
+                    yi = em.zext32(col, f"{sp}_yi") if (y_mod == C and y_mod > 0) else ci
                     vx = em.load_elem_f32("%X", ci, x_atom, f"{sp}_x")
-                    vy = em.load_elem_f32("%Y", ci, y_atom, f"{sp}_y") if is_bin else _F32_ZERO
+                    vy = em.load_elem_f32("%Y", yi, y_atom, f"{sp}_y") if is_bin else _F32_ZERO
                     return _eval_pw(em, vx, vy)
                 z0 = em.emit_if_val(ok0, lambda: _one(c0, f"{pfx}_0"), _F32_ZERO, pfx=f"{pfx}_v0")
                 z1 = em.emit_if_val(ok1, lambda: _one(c1, f"{pfx}_1"), _F32_ZERO, pfx=f"{pfx}_v1")
@@ -2736,7 +2747,8 @@ def _lower_pointwise_kernel(prog: TileMonoidProgram, kernel_name: str, plan: _Fu
     em.cbr(em.i32_cmp("ult", "%gid", numel, "ok"), do_lbl, ret_blk)
     em.label(do_lbl)
     idx = em.zext32("%gid", "idx")
-    vx, vy = em.load_elem_f32("%X", idx, x_atom, "vx"), (em.load_elem_f32("%Y", idx, y_atom, "vy") if is_bin else _F32_ZERO)
+    y_idx = em.zext32(em.op("ygid", f"urem i32 %gid, {y_mod}"), "yidx") if (is_bin and y_mod > 0) else idx
+    vx, vy = em.load_elem_f32("%X", idx, x_atom, "vx"), (em.load_elem_f32("%Y", y_idx, y_atom, "vy") if is_bin else _F32_ZERO)
     res = _eval_pw(em, vx, vy)
     em.store_elem_f32("%Z", idx, _emit_fused_epilogue_f32(em, res, plan, pfx="pwep"), o_atom, "stz")
     em.br(ret_blk)

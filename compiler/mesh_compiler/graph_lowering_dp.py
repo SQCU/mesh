@@ -838,7 +838,11 @@ def _build_tile_program_for_node(spec: _NodeSpec, in_state: EdgeReprState, out_s
         ep_k, poa = _rms_epilogue_and_atom(out_state, epilogue_ops)
         r_pw, c_pw, fv = max(1, spec.batch * spec.m), max(1, spec.n), (spec.ir_node.f if spec.ir_node is not None else ())
         alpha = float(fv[0]) if len(fv) > 0 else float(ad.get("alpha", 1.0))
-        return _apply_preserved_program_fields(lift_pointwise_to_tile_ir(max(1, spec.out_elems or (r_pw * c_pw)), pw, rows=r_pw, cols=c_pw, in_atom=ia, out_atom=poa, alpha=1.0 if (alpha == 0.0 and pw not in ("scale", "add_scale", "res_scale", "add_const", "rsub_const")) else alpha, beta=float(fv[1]) if len(fv) > 1 else float(ad.get("beta", 0.0)), epilogue_ops=tuple(EpilogueNode(f"ep_{i}", ("Z",), ek) for i, ek in enumerate(ep_k)), name=spec.node_id), spec, in_state, extra_meta={"scale_mode": "per_row"} if out_state.is_i8 else None)
+        pw_meta: dict[str, Any] = {}
+        if out_state.is_i8: pw_meta["scale_mode"] = "per_row"
+        if ad.get("is_bias_add") or kind == "bias_add":
+            pw_meta["y_mod"] = int(ad["shape"][-1]) if isinstance(ad.get("shape"), (tuple, list)) and ad["shape"] else c_pw
+        return _apply_preserved_program_fields(lift_pointwise_to_tile_ir(max(1, spec.out_elems or (r_pw * c_pw)), pw, rows=r_pw, cols=c_pw, in_atom=ia, out_atom=poa, alpha=1.0 if (alpha == 0.0 and pw not in ("scale", "add_scale", "res_scale", "add_const", "rsub_const")) else alpha, beta=float(fv[1]) if len(fv) > 1 else float(ad.get("beta", 0.0)), epilogue_ops=tuple(EpilogueNode(f"ep_{i}", ("Z",), ek) for i, ek in enumerate(ep_k)), name=spec.node_id), spec, in_state, extra_meta=pw_meta or None)
     if kind in _INDEX_MAP_OPS:
         return _apply_preserved_program_fields(_build_vector_tile_program(spec.node_id, spec.batch, spec.m, spec.n, ia, oa, expr_kind=kind, extra_meta=(("op_family", "c0_index_map"), ("index_map_kind", kind))), spec, in_state)
     raise ValueError(f"Unsupported op_kind {kind!r} for node {spec.node_id!r} (refusing silent vector identity fallback)")
@@ -1489,6 +1493,10 @@ def compile_to_solved_tile_graph(
     eff_cluster = cluster if cluster is not None else parent_ledger.get("cluster_placement", "graph")
     eff_dma_caps = dma_caps if dma_caps is not None else parent_ledger.get("dma_caps", "graph")
     eff_fabric = fabric if fabric is not None else parent_ledger.get("fabric_topology", "graph")
+    if any(nd.attrs.get("is_graph_output") and not nd.outputs for nd in ir_graph.nodes):
+        if output_names is None:
+            output_names = tuple(dict.fromkeys(inp for nd in ir_graph.nodes if nd.attrs.get("is_graph_output") and not nd.outputs for inp in nd.inputs if inp is not None))
+        ir_graph = ir_graph.derive(nodes=[nd for nd in ir_graph.nodes if not (nd.attrs.get("is_graph_output") and not nd.outputs)], pass_name="compile_to_solved_tile_graph.strip_output_sentinels")
     if eff_weight_codecs: ir_graph = _bind_weight_codecs_to_graph(ir_graph, eff_weight_codecs, pinned_edge_states=eff_pinned)
     egraph_rep = canonicalize_graph_via_egraph(ir_graph) if (run_egraph and ir_graph.nodes) else None
     if egraph_rep is not None and isinstance(egraph_rep.graph, MeshIRGraph): ir_graph = egraph_rep.graph
