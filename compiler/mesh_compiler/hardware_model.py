@@ -317,7 +317,7 @@ _SM120_CU = ComputeUnitArch(
 M4_PRO_NODE = NodeArch(
     "m4_pro", "as5_metal4",
     (DieArch(
-        _M4_PRO_CU, 20, 2, 2, 24 * 1024**2, 900.0, 128, 48 * 1024**3, 273.0, 1.60, "unified_zero_copy", 273.0,
+        _M4_PRO_CU, 20, 2, 2, 24 * 1024**2, 4096.0, 128, 48 * 1024**3, 273.0, 1.60, "unified_zero_copy", 273.0,
         l2_latency_ns=24.0, slc_bytes=24 * 1024**2, slc_bw_gbs=900.0, slc_latency_ns=38.0, dram_latency_ns=90.0,
         p_cores=10, e_cores=4, cpu_clock_ghz=4.4, sme_units=2, sme_mopa_bf16_ops_per_cycle=512.0, sme_mopa_i8_ops_per_cycle=1024.0,
         ane_cores=16, ane_clock_ghz=1.5, ane_sram_bytes=32 * 1024**2, ane_macs_per_core_per_cycle=512.0,
@@ -327,7 +327,7 @@ M4_PRO_NODE = NodeArch(
 M5_MAX_NODE = NodeArch(
     "m5_max", "as5_metal4",
     (DieArch(
-        _M5_NAX_CU, 40, 4, 4, 48 * 1024**2, 1800.0, 128, 128 * 1024**3, 546.0, 1.60, "unified_zero_copy", 546.0,
+        _M5_NAX_CU, 40, 4, 4, 48 * 1024**2, 8192.0, 128, 128 * 1024**3, 546.0, 1.60, "unified_zero_copy", 546.0,
         l2_latency_ns=26.0, slc_bytes=48 * 1024**2, slc_bw_gbs=1800.0, slc_latency_ns=42.0, dram_latency_ns=95.0,
         p_cores=12, e_cores=4, cpu_clock_ghz=4.5, sme_units=2, sme_mopa_bf16_ops_per_cycle=512.0, sme_mopa_i8_ops_per_cycle=1024.0,
         ane_cores=16, ane_clock_ghz=1.5, ane_sram_bytes=32 * 1024**2, ane_macs_per_core_per_cycle=512.0,
@@ -335,7 +335,7 @@ M5_MAX_NODE = NodeArch(
     launch_alpha_us=2.2, mem_bw_efficiency=0.86,
 )
 _M5_ULTRA_DIE = DieArch(
-    _M5_NAX_CU, 40, 4, 4, 48 * 1024**2, 1800.0, 128, 128 * 1024**3, 400.0, 1.60, "unified_zero_copy", 400.0,
+    _M5_NAX_CU, 40, 4, 4, 48 * 1024**2, 8192.0, 128, 128 * 1024**3, 400.0, 1.60, "unified_zero_copy", 400.0,
     l2_latency_ns=26.0, slc_bytes=48 * 1024**2, slc_bw_gbs=1800.0, slc_latency_ns=42.0, dram_latency_ns=95.0,
     p_cores=12, e_cores=4, cpu_clock_ghz=4.5, sme_units=2, sme_mopa_bf16_ops_per_cycle=512.0, sme_mopa_i8_ops_per_cycle=1024.0,
     ane_cores=16, ane_clock_ghz=1.5, ane_sram_bytes=32 * 1024**2, ane_macs_per_core_per_cycle=512.0,
@@ -348,7 +348,7 @@ M5_ULTRA_NODE = NodeArch(
 M6_NODE = NodeArch(
     "apple_m6", "as5_metal4",
     (DieArch(
-        _M6_NAX_CU, 12, 2, 2, 16 * 1024**2, 600.0, 128, 16 * 1024**3, 142.0, 1.62, "unified_zero_copy", 142.0,
+        _M6_NAX_CU, 12, 2, 2, 16 * 1024**2, 2488.0, 128, 16 * 1024**3, 142.0, 1.62, "unified_zero_copy", 142.0,
         l2_latency_ns=22.0, slc_bytes=16 * 1024**2, slc_bw_gbs=600.0, slc_latency_ns=36.0, dram_latency_ns=90.0,
         p_cores=4, e_cores=6, cpu_clock_ghz=4.6, sme_units=1, sme_mopa_bf16_ops_per_cycle=512.0, sme_mopa_i8_ops_per_cycle=1024.0,
         ane_cores=16, ane_clock_ghz=1.6, ane_sram_bytes=32 * 1024**2, ane_macs_per_core_per_cycle=512.0,

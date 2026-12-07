@@ -1527,9 +1527,11 @@ def _evaluate_candidate_plan(
     wave_eff = min(1.0, total_tgs / max(1.0, node.total_cus)) if total_tgs < node.total_cus else (0.25 + 0.75 * (total_tgs / float(cu_slots)))
     actual_warps = min(float(active_tgs), float(total_tgs) / max(1.0, float(node.total_cus))) * num_subgroups
     pdie = node.primary_die
-    mem_req_warps = (float(pdie.dram_bw_gbs) / max(1.0, float(pdie.cus_per_die))) * float(pdie.dram_latency_ns) / max(1.0, float(cu.cacheline_bytes))
-    lat_warps = max(float(cu.warp_schedulers), float(cu.mma_latency_cycles) * float(cu.warp_schedulers) / 6.0, mem_req_warps)
-    occ_eff = 1.0 if is_offload else min(1.0, actual_warps / max(1.0, lat_warps))
+    warp_load_bytes = float(cu.warp_size) * 16.0 if exec_mode != "gemv" else float(cu.cacheline_bytes)
+    mem_req_warps = (float(pdie.dram_bw_gbs) / max(1.0, float(pdie.cus_per_die))) * float(pdie.dram_latency_ns) / max(1.0, warp_load_bytes)
+    comp_req_warps = max(float(cu.warp_schedulers), float(cu.mma_latency_cycles) / 2.0)
+    occ_eff = 1.0 if is_offload else min(1.0, actual_warps / max(1.0, comp_req_warps))
+    mem_occ_eff = 1.0 if is_offload else min(1.0, actual_warps / max(1.0, mem_req_warps))
 
     t_dep_us = 0.0
     if is_attn:
@@ -1578,7 +1580,7 @@ def _evaluate_candidate_plan(
         m_eff, n_eff = (prog.m, prog.n) if exec_mode == "gemv" else (math.ceil(prog.m / bm) * bm, math.ceil(prog.n / bn) * bn)
         tm_c, tn_c, l2_b, ab_eff = math.ceil(prog.m / bm), math.ceil(prog.n / bn), float(max(1, node.total_l2_bytes)), _domain_avg_bpe(prog.inputs[0].domain)
         t_comp, ab_tot, l2_tot = 0.0, 0.0, 0.0
-        l2_cap = 0.72 if exec_mode == "gemv" else 0.96
+        l2_cap = 0.72 if exec_mode == "gemv" else 1.0
         l2p = lambda wb, ab_: (1.0 + max(0, tm_c - 1) * (1.0 - min(l2_cap, l2_b / max(1.0, wb))), 1.0 + max(0, tn_c - 1) * (1.0 - min(l2_cap, l2_b / max(1.0, ab_))))
         rfe = lambda fp4: (min(1.0, float(bm * bn) / max(1.0, float(bm + bn) * 48.0)) * (0.72 if bk < 128 else 1.0) if (exec_mode == "mma" and (not is_apple) and fp4) else 1.0)
         if is_offload:
@@ -1621,7 +1623,8 @@ def _evaluate_candidate_plan(
             bb_eff = _domain_avg_bpe(prog.inputs[1].domain) if len(prog.inputs) > 1 else ab_eff
         ai, tot_b = (2.0 * min(prog.m, bm) * bn * bk) / max(1.0, min(prog.m, bm) * bk * ab_eff + bn * bk * bb_eff), ab_tot + prog.batch * prog.m * prog.n * 2.0
         if l2_tot > 0.0 and not is_offload:
-            l2_bw_eff = max(1.0, sum(float(d.l2_bw_gbs) for d in node.dies) * wave_eff * occ_eff)
+            shared_bw = sum(float(d.slc_bw_gbs if d.slc_bw_gbs > 0.0 else d.l2_bw_gbs) for d in node.dies)
+            l2_bw_eff = max(1.0, shared_bw * wave_eff * mem_occ_eff)
             t_dep_us = max(t_dep_us, (l2_tot / (l2_bw_eff * 1e9)) * 1e6)
 
     if is_offload:
@@ -1630,7 +1633,7 @@ def _evaluate_candidate_plan(
         l_us = float(es_off.launch_alpha_us) if es_off is not None else (105.0 if is_ane else 6.0)
         eff_bw = max(1.0, node.total_dram_bw_gbs * node.mem_bw_efficiency * off_eff)
     else:
-        eff_bw, l_us = max(1.0, node.total_dram_bw_gbs * node.mem_bw_efficiency * wave_eff * occ_eff), node.launch_alpha_us
+        eff_bw, l_us = max(1.0, node.total_dram_bw_gbs * node.mem_bw_efficiency * wave_eff * mem_occ_eff), node.launch_alpha_us
     t_mem = (tot_b / (eff_bw * 1e9)) * 1e6
     t_comb = ((float(total_tgs) * float(bm * bn * 4) * 4.0) / (alu_tf * 1e6) + 0.03 * max(t_comp, t_mem)) if intra_ks4 else ((node.launch_alpha_us if sp > 1 else 0.0) if is_c2 else ((node.launch_alpha_us + (prog.batch * prog.m * prog.n * 8.0 * sp) / (eff_bw * 1e9) * 1e6) if sp > 1 else 0.0))
     bits, base, shift, deg = solve_zero_conflict_swizzle(swz_row, cu.sram_banks, cu.sram_bank_width_bytes)
