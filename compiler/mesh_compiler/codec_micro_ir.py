@@ -1564,18 +1564,13 @@ def emit_codec_air_ssa(
         return CodecAirVisitor("f32", tg_lut_bufs=tg_lut_bufs, coherent=coherent, lane_var=lane_var, in_pair=in_pair, buf_map=buf_map, buf_types=buf_types).emit(prog, prefix)
     raise ValueError(f"Unsupported target_atom={target_atom!r}; expected 'bf16', 'f32', or 'i8'")
 
-def emit_codec_air_ssa_i8(prog: CodecMicroProgram, prefix: str = "ci8", *, tg_lut_bufs: Mapping[str, str] | None = None, defer_row_scale: bool = False, defer_blk_scale: bool = False) -> str:
-    return emit_codec_air_ssa(prog, prefix, tg_lut_bufs=tg_lut_bufs, target_atom="i8", defer_row_scale=defer_row_scale, defer_blk_scale=defer_blk_scale)
-
 def emit_codec_cuda(prog: CodecMicroProgram, fn_name: str) -> str:
     return CodecCStyleVisitor("cuda", "f32").emit(prog, fn_name)
-
-lower_codec_expr_to_micro_ir = lower_codec_expr
 
 __all__ = [
     "BufferSpec", "CodecAirVisitor", "CodecCStyleVisitor", "CodecMicroOp", "CodecMicroProgram",
     "CodecPageLayout", "CombineStrataOp", "DequantAtomOp", "DiagonalGaugeOp", "LoadBitsOp", "OrthoTransformOp",
     "QuantEncodeOp", "ResidualSubOp", "ScaleApplyOp", "SliceStratumOp", "SparseSelectOp",
-    "codec_page_layout", "emit_codec_air_ssa", "emit_codec_air_ssa_i8", "emit_codec_cuda",
-    "lower_codec_expr", "lower_codec_expr_to_micro_ir",
+    "codec_page_layout", "emit_codec_air_ssa", "emit_codec_cuda",
+    "lower_codec_expr",
 ]

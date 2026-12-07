@@ -515,8 +515,6 @@ def run_numerics_ir_pipeline(
     return graph
 
 
-solve_numerics_plan = run_numerics_ir_pipeline
-
 __all__ = sorted({
     *[k for k in _abi.__all__ if k.startswith(("MG_OP_", "MG_BUF_", "MG_DTYPE_", "MG_WIRE_", "MG_EW_", "MG_DRAFT_MASK_"))],
     "ALG_C0_COMM", "ALG_C1_LIFTED", "ALG_C2_INTERVAL", "ALG_NONE", "CodecDescriptor", "CodecExpr",
@@ -526,5 +524,5 @@ __all__ = sorted({
     "NoFeasiblePlanError", "NumericalProvenance", "NumericsContract", "OrthoBasis", "OrthoKind",
     "PassBuildPartialOrderAndEffects", "PassHoistTransientBuffers", "PassVerifyTypedDomains",
     "RAD_FWHT64_BASIS", "ShardSpec", "WorkloadContract", "effects_conflict",
-    "run_numerics_ir_pipeline", "solve_numerics_plan",
+    "run_numerics_ir_pipeline",
 })

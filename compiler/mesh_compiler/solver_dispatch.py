@@ -112,7 +112,7 @@ def _cuda_artifact(isa: LoweringISA, prog: TileMonoidProgram, plan: ParetoTilePl
     return LoweredDispatchArtifact(isa, plan, node.sku_id, plan.est_us, len(sources), tuple(getattr(s, "kernel_name", getattr(s, "name", "")) for s in sources), contracts, cuda_sources=tuple(sources), frontier=prog.pareto_frontier)
 
 def _require_air_cap(node: NodeArch) -> Any:
-    from .air_target import air_capability_for_node
+    from .hardware_model import air_capability_for_node
     return air_capability_for_node(node)
 
 def _nax_atom(atom: TensorAtom) -> str:

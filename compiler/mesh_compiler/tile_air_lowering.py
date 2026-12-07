@@ -28,7 +28,7 @@ from .air_emitter import (
     _f32_llvm_hex,
     compile_air_metallib,
 )
-from .air_target import AirCapability, air_capability_for_node, resolve_air_capability
+from .hardware_model import AirCapability, air_capability_for_node
 from .algebra import ALG_C0_COMM, ALG_C1_LIFTED, ALG_C2_INTERVAL
 from .basis_gauge_types import type_check_program
 from .codec_algebra import CodecExpr
@@ -963,10 +963,11 @@ def _reject_unused_codecs(branch: str, *, weight_codec: Any = None, kv_codec: An
 
 
 def _resolve_air_cap_for_lowering(cap: AirCapability | None, node: NodeArch | None) -> AirCapability:
-    resolved = cap if cap is not None else (air_capability_for_node(node) if node is not None else resolve_air_capability())
-    if resolved is None:
-        raise RuntimeError("No profiled Apple Silicon AirCapability available (pass cap= or node=)")
-    return resolved
+    if cap is not None:
+        return cap
+    if node is not None:
+        return air_capability_for_node(node)
+    raise ValueError("AIR lowering requires an explicit AirCapability (cap=) or NodeArch (node=) operand; refusing host probing")
 
 
 def _extract_attn_contracts(prog: TileMonoidProgram, label: str) -> tuple[ContractNode, ContractNode, MapCoordNode | None]:
@@ -2320,7 +2321,9 @@ def _reject_unsupported_simt_epilogue(kind: str, prog: TileMonoidProgram, plan: 
 
 
 def _rms_norm_common_meta(prog: TileMonoidProgram, tile_plan: ParetoTilePlan | None, label: str) -> tuple[int, int, int, int, int, float, bool]:
-    nsg = int(tile_plan.num_subgroups) if (tile_plan is not None and int(tile_plan.num_subgroups) > 0) else 1
+    if tile_plan is None or int(tile_plan.num_subgroups) <= 0:
+        raise ValueError(f"{label} kernel ({prog.name!r}) requires a solved ParetoTilePlan with num_subgroups > 0; refusing hardcoded default")
+    nsg = int(tile_plan.num_subgroups)
     if nsg not in (1, 2, 4, 8):
         raise ValueError(f"{label} kernel ({prog.name!r}) requires num_subgroups in (1, 2, 4, 8), got {nsg}")
     B, R, D = max(1, int(prog.batch)), max(1, int(prog.m)), max(1, int(prog.n))
@@ -3277,7 +3280,9 @@ def _lower_program_into_builder(
         raise ValueError(f"Unsupported TileMonoidProgram monoid: alg_class={alg_cls}, combine_kind={mk!r}")
 
     if uses_sg8x8:
-        _be = AppleAirTileBackend(node=node) if node is not None else AppleAirTileBackend()
+        if node is None:
+            raise ValueError(f"SG8X8 AIR lowering ({prog.name!r}) requires an explicit NodeArch (node=) operand")
+        _be = AppleAirTileBackend(node=node)
         xor_masks = _be.derive_row_reduce_xor_masks(_be.node.primary_cu.mma_units[0])
     else:
         xor_masks = _resolve_row_reduce_xor_masks(32)
@@ -3429,7 +3434,12 @@ def compile_chunked_c2_affine_scan_air_metallib(
     type_check_program(prog)
     _reject_unused_codecs("c2_chunked_affine_scan", weight_codec=prog.weight_codec, kv_codec=prog.kv_codec)
     eff_plan = plan if plan is not None else prog.selected_plan
-    eff_splits = int(splits) if splits is not None else (int(eff_plan.split_factor) if eff_plan is not None else 16)
+    if splits is None:
+        if eff_plan is None:
+            raise ValueError(f"compile_chunked_c2_affine_scan_air_metallib({prog.name!r}) requires an explicit splits or solved ParetoTilePlan operand")
+        eff_splits = int(eff_plan.split_factor)
+    else:
+        eff_splits = int(splits)
     if eff_splits < 2:
         raise ValueError(f"splits must be >= 2 for chunked C2 AIR scan, got {eff_splits}")
     if eff_plan is not None and int(eff_plan.num_subgroups) != 1:

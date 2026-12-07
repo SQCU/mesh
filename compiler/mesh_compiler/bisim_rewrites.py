@@ -185,20 +185,16 @@ class FabricCodecCostModel:
     def _resolve_node_dram_and_launch(self, fab_arches: Sequence[NodeArch] = ()) -> tuple[float, float]:
         if self.node_arch is not None: return (max(1.0, float(self.node_arch.total_dram_bw_gbs)), float(self.node_arch.launch_alpha_us))
         if fab_arches: return (max(1.0, min(float(a.total_dram_bw_gbs) for a in fab_arches)), max(float(a.launch_alpha_us) for a in fab_arches))
-        if self.default_dram_bw_gbs is not None: return (max(1.0, float(self.default_dram_bw_gbs)), float(self.default_launch_us) if self.default_launch_us is not None else 1.0)
-        if (probed := _probe_live_mesh0_fabric_stats()[2]) is not None: return (max(1.0, float(probed.total_dram_bw_gbs)), float(probed.launch_alpha_us))
-        raise ValueError("FabricCodecCostModel requires node_arch, fabric with node_arches, or default_dram_bw_gbs")
+        if self.default_dram_bw_gbs is not None and self.default_launch_us is not None: return (max(1.0, float(self.default_dram_bw_gbs)), float(self.default_launch_us))
+        raise ValueError("FabricCodecCostModel requires explicit node_arch, fabric with node_arches, or (default_dram_bw_gbs, default_launch_us)")
 
     def _resolve_fallback_bw_and_alpha(self, fab: Any = None) -> tuple[float, float]:
         bw, alpha = self.default_bw_gbs, self.default_alpha_us
         if (tp := self.transport_profile or (fab if isinstance(fab, TransportProfile) else None)) is not None:
             bw, alpha = (bw if bw is not None else (float(tp.rate_gbs) if float(tp.rate_gbs) > 0.0 else None)), (alpha if alpha is not None else float(tp.eff_hop_alpha_us))
         if alpha is None and fab is not None and getattr(fab, "dma_caps", None) is not None: alpha = float(fab.dma_caps.hop_alpha_us)
-        if bw is None or alpha is None:
-            lbw, lalpha, _ = _probe_live_mesh0_fabric_stats()
-            bw, alpha = (bw if bw is not None else lbw), (alpha if alpha is not None else lalpha)
-        alpha = float(DmaDriverCaps.from_live_mesh0().hop_alpha_us) if alpha is None else alpha
-        if bw is None or float(bw) <= 0.0: raise ValueError("FabricCodecCostModel requires fabric, transport_profile, default_bw_gbs, or live /mesh0")
+        if bw is None or float(bw) <= 0.0 or alpha is None:
+            raise ValueError("FabricCodecCostModel requires explicit fabric links, transport_profile, or (default_bw_gbs, default_alpha_us)")
         return (max(0.05, float(bw)), max(0.0, float(alpha)))
 
     def _fabric_link_stats(self, fab: Any) -> tuple[float, float, int]:

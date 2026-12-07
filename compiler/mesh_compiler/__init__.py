@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-from .air_target import query_host_wired_headroom_bytes
 from .artifact_cache import ArtifactCache, ArtifactCacheStats, ArtifactKey
 from .bridge import MeshTransportClient, probe_live_mesh0_stat
 from .codec_algebra import (
@@ -42,7 +41,7 @@ from .hardware_model import (
     derive_active_die_bw, derive_codec_bw, derive_cut_comm_cost, derive_gemv_mma_crossover_m,
     derive_heterogeneous_shares, derive_local_linear_cost, derive_split_k,
     derive_tiling_and_occupancy, get_node_arch, load_node_registry_json,
-    rebalance_cluster_from_observations, register_node_arch,
+    query_host_wired_headroom_bytes, rebalance_cluster_from_observations, register_node_arch,
 )
 from .metal_solved_exec import CompiledMetalSolvedGraph
 from .no_numpy_guard import (

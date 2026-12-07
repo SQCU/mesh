@@ -435,23 +435,21 @@ class Sm120NvrtcCacheBase(Generic[TSource, TCompiled]):
     """Content-addressed L1/L2 ArtifactCache facade + NVRTC/CUDA driver compilation."""
     _env_cache_dir_var: str = "SM120_JIT_CACHE_DIR"; _program_name: str = "sm120_jit_kernel.cu"
     _nvcc_prefix: str = "sm120_jit_"; _pass_smem_on_load: bool = True; _compiled_cls: type[TCompiled]
-    def __init__(self, *, arch: str = "sm_120a", cache_dir: str | Path | None = None, prefer_nvrtc: bool = True) -> None:
-        self.arch, self.prefer_nvrtc = arch, bool(prefer_nvrtc)
+    def __init__(self, *, arch: str = "sm_120a", cache_dir: str | Path | None = None, compiler_backend: str = "nvrtc") -> None:
+        if compiler_backend not in ("nvrtc", "nvcc"):
+            raise ValueError(f"Unsupported SM120 compiler_backend={compiler_backend!r}; expected 'nvrtc' or 'nvcc'")
+        self.arch, self.compiler_backend = arch, compiler_backend
         env_dir = os.environ.get(self._env_cache_dir_var)
         self.cache_dir: Path | None = Path(cache_dir) if cache_dir is not None else (Path(env_dir) if env_dir else None)
         self._lock = threading.Lock()
         self._mem_cache: dict[tuple[str, str, int], TCompiled] = {}
         self._artifact_cache = ArtifactCache(namespace=self._nvcc_prefix.rstrip("_") or "sm120_jit", cache_dir=self.cache_dir, enable_disk=self.cache_dir is not None)
-        self._driver: CudaDriverBinding | None = None; self._nvrtc: NvrtcBinding | None = None; self._nvrtc_probed = False
+        self._driver: CudaDriverBinding | None = None; self._nvrtc: NvrtcBinding | None = None
     def _get_driver(self) -> CudaDriverBinding:
         if self._driver is None: self._driver = CudaDriverBinding()
         return self._driver
-    def _get_nvrtc(self) -> NvrtcBinding | None:
-        if not self._nvrtc_probed:
-            self._nvrtc_probed = True
-            if self.prefer_nvrtc:
-                try: self._nvrtc = NvrtcBinding()
-                except RuntimeError: self._nvrtc = None
+    def _get_nvrtc(self) -> NvrtcBinding:
+        if self._nvrtc is None: self._nvrtc = NvrtcBinding()
         return self._nvrtc
     def _artifact_key(self, sha256: str, arch: str, extra_opts: Sequence[str] = ()) -> ArtifactKey:
         return ArtifactKey(arch, sha256, "nvrtc_ptx" if not extra_opts else "nvrtc_ptx:" + "|".join(extra_opts), "ptx", ".ptx")
@@ -460,18 +458,12 @@ class Sm120NvrtcCacheBase(Generic[TSource, TCompiled]):
         akey = self._artifact_key(source.source_sha256, target_arch, extra_nvrtc_options)
         if self.cache_dir is not None and (cached := self._artifact_cache.get(akey)) is not None:
             return (cached if cached.endswith(b"\x00") else cached + b"\x00"), "disk_cache", True
-        ptx: bytes | None = None; backend = "nvrtc"; nvrtc_err: Exception | None = None
-        if (nvrtc := self._get_nvrtc()) is not None:
-            try: ptx = nvrtc.compile_to_ptx(source.cuda_source, arch=target_arch, extra_options=extra_nvrtc_options, program_name=self._program_name)
-            except (RuntimeError, OSError, ctypes.ArgumentError) as exc: nvrtc_err = exc
-        if ptx is None:
-            backend = "nvcc"
-            try: ptx = compile_ptx_with_nvcc(source.cuda_source, arch=target_arch, work_dir=self.cache_dir, prefix=self._nvcc_prefix)
-            except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
-                if nvrtc_err is not None: raise RuntimeError(f"NVRTC & nvcc failed.\nNVRTC: {nvrtc_err}\nNVCC: {exc}") from exc
-                raise
+        if self.compiler_backend == "nvrtc":
+            ptx = self._get_nvrtc().compile_to_ptx(source.cuda_source, arch=target_arch, extra_options=extra_nvrtc_options, program_name=self._program_name)
+        else:
+            ptx = compile_ptx_with_nvcc(source.cuda_source, arch=target_arch, work_dir=self.cache_dir, prefix=self._nvcc_prefix)
         self._artifact_cache.put(akey, ptx)
-        return ptx, backend, False
+        return ptx, self.compiler_backend, False
     def get_or_compile(self, source: TSource, *, device: int = 0, arch: str | None = None, extra_nvrtc_options: Sequence[str] = ()) -> TCompiled:
         target_arch = arch or self.arch; key = (source.source_sha256, target_arch, int(device))
         with self._lock:

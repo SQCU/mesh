@@ -236,10 +236,8 @@ class InterconnectFabric:
         for nd in stat.get("nodes") or ():
             if not isinstance(nd, Mapping) or nd.get("node") is None: continue
             nid, ms = int(nd["node"]), str(nd.get("model") or "").strip()
-            try: arches[nid] = resolve_node_arch_from_model(ms, fallback=fallback_node_arch) if ms else fallback_node_arch  # type: ignore[assignment]
-            except KeyError:
-                if fallback_node_arch is not None: arches[nid] = fallback_node_arch
-            if arches.get(nid) is None: arches.pop(nid, None)
+            if ms: arches[nid] = resolve_node_arch_from_model(ms)
+            elif fallback_node_arch is not None: arches[nid] = fallback_node_arch
         return cls(fabric_id, tuple(links), dma_caps=DmaDriverCaps.from_transport_profiles(profs, structural=raw_s), node_arches=arches)
 
     def max_flow_paths(self, src_nodes: Sequence[Any], dst_nodes: Sequence[Any], *, max_hops: int = 4, forbidden_nodes: frozenset[Any] = frozenset(), include_intra_node: bool = False) -> tuple[tuple[tuple[InterconnectLink, ...], float], ...]:
@@ -352,6 +350,24 @@ class CollectiveExecutionPlan:
     participants: tuple[int, ...] = (); collective_kind: str = "allreduce"; world_size: int = 1
     in_bytes: int = 0; out_bytes: int = 0; elem_bytes: int = 2; row_bytes: int = 0; wire_codec: str = "bf16"
     sync_contract: InterDieSyncContract = InterDieSyncContract()
+    rank_row_counts: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True)
+class StratumRankAssignment:
+    """Disjoint rank-subgroup assignment for a single stratum of a multi-stratum ``BlockSplitSum``."""
+    stratum_name: str; k_width: int; codec_label: str; is_homomorphic: bool
+    participants: tuple[int, ...]; wire_codec: str
+    compute_us: float; intra_comm_us: float; total_stratum_us: float
+    collective_plan: Optional[CollectiveExecutionPlan] = None
+
+
+@dataclass(frozen=True)
+class StratumPlacementPlan:
+    """Heterogeneous stratum-to-rank-group partition minimizing makespan across mixed homomorphic/non-homomorphic strata."""
+    assignments: tuple[StratumRankAssignment, ...]
+    merge_comm_us: float; partitioned_est_us: float; uniform_est_us: float
+    use_partitioned: bool; speedup: float; total_ranks: int
 def _round_robin_partner(group_size: int, round_idx: int, pos: int) -> Optional[int]:
     g, t, p = int(group_size), int(round_idx), int(pos)
     if g <= 1: return None
@@ -585,16 +601,22 @@ def solve_collective_execution_plan(
     tot_in_b = int(in_bytes) if in_bytes is not None else max(1, int(rows) * row_bytes_v)
     tot_out_b = int(out_bytes) if out_bytes is not None else tot_in_b
     stage_sync = InterDieSyncContract()
-    _plan = lambda sts, eu, bn, sc, kind: CollectiveExecutionPlan(sts, eu, bn, sc, tuple(pn), kind, ws, tot_in_b, tot_out_b, eb, row_bytes_v, wire_codec=wc_norm, sync_contract=stage_sync)
+    from .hardware_model import allocate_heterogeneous_blocks_minmax
+    raw_shares = [max(1e-6, float(fabric.node_share(nid))) for nid in pn]
+    has_hetero_shares = bool(getattr(fabric, "node_shares", ())) and (max(raw_shares) - min(raw_shares) > 1e-6)
+    rank_row_counts = tuple(allocate_heterogeneous_blocks_minmax(raw_shares, [max(1, int(rows))] * ws, max(1, int(rows)))) if (ws > 1 and rows > 0 and has_hetero_shares) else tuple([max(1, int(rows) // max(1, ws))] * ws if ws > 0 else ())
+    _plan = lambda sts, eu, bn, sc, kind: CollectiveExecutionPlan(sts, eu, bn, sc, tuple(pn), kind, ws, tot_in_b, tot_out_b, eb, row_bytes_v, wire_codec=wc_norm, sync_contract=stage_sync, rank_row_counts=rank_row_counts)
     if ws <= 1 or rows <= 0 or cols <= 0: return _plan((), 0.0, pn[0] if pn else 0, 1, ck)
     caps = _resolve_fabric_dma_caps(fabric, dma_caps)
     pbytes, bstride, gslots, mstrips, rem_sl0 = max(1, int(caps.page_bytes)), max(1, int(caps.bulk_stride_pages)), max(1, int(caps.gen_slots)), max(1, int(caps.max_row_strips)), max(0, int(remaining_ring_slots))
     arches = {**dict(getattr(fabric, "node_arches", None) or {}), **({int(k): v for k, v in node_arches.items()} if node_arches else {})}
     bn_nid, bn_c, p_arches, p_codec = pn[0], -1.0, [], CodecStructure(bpe_payload=float(producer_bpe))
-    for nid in pn:
+    tot_sh = max(1e-9, sum(raw_shares))
+    for ri, nid in enumerate(pn):
         if (a := arches.get(nid)) is not None:
             p_arches.append(a)
-            if (eu := float(derive_local_linear_cost(a, p_codec, max(1, int(rows)), max(1, int(cols)), max(1, int(producer_k or cols))).time_us)) > bn_c: bn_c, bn_nid = eu, nid
+            n_r = max(1, int(round(float(cols) * (raw_shares[ri] / tot_sh)))) if has_hetero_shares else max(1, int(cols))
+            if (eu := float(derive_local_linear_cost(a, p_codec, max(1, int(rows)), n_r, max(1, int(producer_k or cols))).time_us)) > bn_c: bn_c, bn_nid = eu, nid
     comp_us, min_fq = max(0.0, float(producer_compute_us)) or (bn_c if producer_k > 0 and bn_c > 0.0 else 0.0), max((max(1, int(a.fwht_quantum)) for a in p_arches), default=64)
     my_arch = arches.get(pn[my_r]); my_df = my_arch.die_fabric if my_arch is not None else DieFabricCaps()
     stage_sync = solve_inter_die_overlap(my_arch, t_comp_us=comp_us, cross_die_bytes=float(tot_in_b), grid_tgs=max(1, int(grid_row)), spans_domains=True) if my_arch is not None else InterDieSyncContract()
@@ -613,7 +635,12 @@ def solve_collective_execution_plan(
         return fcache[(ka, kb)]
     _flow = lambda nu, nv: 0.0 if nu == nv else _cflow((nu,), (nv,))
     topo = fabric.to_topology_graph(include_intra_node=True) if use_dev else fabric.to_topology_graph(pn)
-    cluster = ClusterGraph(tuple((ep, arches.get(ep[0] if use_dev else ep, p_arches[0] if p_arches else RTX_5090_NODE)) for ep in topo.nodes), topo) if len(topo.nodes) >= 2 else None
+    def _ep_arch(ep: Any) -> NodeArch:
+        k = ep[0] if use_dev else ep
+        if k in arches: return arches[k]
+        if p_arches: return p_arches[0]
+        raise ValueError(f"Missing NodeArch for fabric endpoint {ep!r}; provide fabric.node_arches or peer_arches")
+    cluster = ClusterGraph(tuple((ep, _ep_arch(ep)) for ep in topo.nodes), topo) if len(topo.nodes) >= 2 else None
     all_r, all_s, fcuts_l, seen_c = tuple(range(ws)), frozenset(range(ws)), [], set()
     for gc in range(2, ws // 2 + 1) if ws >= 4 else ():
         if ws % gc == 0:
@@ -808,14 +835,146 @@ def solve_collective_execution_plan(
     assert best is not None
     return best
 
+
+def solve_mixed_stratum_tp_plan(
+    expr: Any,
+    *,
+    m: int,
+    n: int,
+    k: int,
+    fabric: InterconnectFabric,
+    participants: Sequence[Placement],
+    node_arches: Optional[Mapping[int, NodeArch]] = None,
+    dma_caps: Optional[DmaDriverCaps] = None,
+    op_chain: Sequence[tuple[str, str]] = (),
+    max_wire_kl: float = 0.01,
+    elem_bytes: int = 2,
+) -> StratumPlacementPlan:
+    """Exact DP partitioning ``W`` ranks into disjoint subgroups across mixed homomorphic/non-homomorphic strata.
+
+    Solves e.g. 12 Mac Minis partitioned ``9 + 3`` across a ``BlockSplitSum`` matmul where the
+    non-homomorphic high-precision outlier stratum runs on one subgroup (uncompressed BF16 wire)
+    and the homomorphic FWHT64 bulk stratum runs on the complementary subgroup (compressed wire +
+    streaming reduction), comparing against uniform TP across all ``W`` ranks.
+    """
+    from .codec_algebra import (
+        HomomorphismClass, WireCodecExpr, codec_expr_structure, codec_expr_to_wire_codec_name,
+        effective_bpe, evaluate_codec_expr, price_chain_homomorphic_flow, solve_compositional_codec_dp,
+        term_homomorphic_classes, to_bilinear_terms,
+    )
+    from .topology import DirectedLink
+    ws = len(participants)
+    pn = tuple(int(p.node_id) for p in participants)
+    arches = {**dict(getattr(fabric, "node_arches", None) or {}), **({int(kk): vv for kk, vv in node_arches.items()} if node_arches else {})}
+    ref_arch = next((arches[nid] for nid in pn if nid in arches), RTX_5090_NODE)
+    inter_lks = [lk for lk in fabric.links if not lk.is_intra_node] or list(fabric.links)
+    link_bw = max(0.1, sum(float(lk.effective_bw_gbs()) for lk in inter_lks) / max(1, len(inter_lks))) if inter_lks else 4.74
+    link_lat = max((float(lk.latency_us) for lk in inter_lks), default=2.6)
+    bt = to_bilinear_terms(expr, total_width=max(1, int(k)))
+    cls_list = term_homomorphic_classes(expr, "c0_sum", total_width=max(1, int(k)))
+    # Group terms by interval strata (keep distinct interval strata; if single interval, single group)
+    interval_terms = [(t, c) for t, c in cls_list if t.support_kind == "interval" and t.width > 0]
+    if not interval_terms:
+        interval_terms = list(cls_list[:1])
+    S = len(interval_terms)
+    out_elems = max(64, int(m) * int(n))
+
+    def _pick_stratum_wire_codec(term_codec: Any, is_hom: bool) -> tuple[str, float]:
+        if not is_hom or max_wire_kl <= 0.0:
+            return ("bf16", float(elem_bytes))
+        wlink = DirectedLink(0, 1, 1, link_bw, link_lat)
+        fr = solve_compositional_codec_dp(wlink, allow_high_prec_fallback=True, allow_residual_code=True, depth_L=1, m=1, n=out_elems, k=64, op_chain=op_chain or None)
+        best_wc, best_r, best_t = "bf16", float(elem_bytes), math.inf
+        for pt in fr:
+            if float(pt.kl) <= max_wire_kl + 1e-12 and not codec_expr_structure(pt.expr).requires_aot:
+                nm = codec_expr_to_wire_codec_name(pt.expr)
+                if pt.time_us < best_t:
+                    best_t, best_wc, best_r = pt.time_us, nm, max(0.25, float(pt.bpe) / 8.0)
+        return (best_wc, best_r)
+
+    stratum_meta: list[tuple[str, int, Any, bool, str, float, CodecStructure]] = []
+    for t, hcls in interval_terms:
+        is_hom = bool(t.is_hadamard or hcls == HomomorphismClass.FRAME_EQUIVARIANT)
+        wc_s, wr_s = _pick_stratum_wire_codec(t.codec, is_hom)
+        stratum_meta.append((t.name, int(t.width), t.codec, is_hom, wc_s, wr_s, codec_expr_structure(t.codec)))
+
+    # Evaluate uniform baseline: all W ranks run every stratum sequentially and reduce over W ranks
+    uni_comp = sum(
+        derive_local_linear_cost(ref_arch, st_s, int(m), int(n), max(1, int(math.ceil(kw / max(1, ws)))), basis_hoisted=is_h).time_us
+        for _, kw, _, is_h, _, _, st_s in stratum_meta
+    )
+    uni_wc = "bf16" if any(not is_h for _, _, _, is_h, _, _, _ in stratum_meta) else stratum_meta[0][4]
+    uni_wr = float(elem_bytes) if uni_wc == "bf16" else stratum_meta[0][5]
+    uni_cplan = solve_collective_execution_plan(
+        rows=int(m), cols=int(n), elem_bytes=elem_bytes, wire_ratio=uni_wr, is_packed_wire=is_compressed_wire_codec(uni_wc),
+        grid_row=max(1, (int(m) + 31) // 32), producer_compute_us=uni_comp, fabric=fabric, participants=participants,
+        node_arches=arches, dma_caps=dma_caps, collective_kind="allreduce", wire_codec=uni_wc,
+    ) if ws >= 2 else None
+    uni_us = float(uni_cplan.est_us) if uni_cplan is not None else uni_comp
+    if op_chain and any(is_h for _, _, _, is_h, _, _, _ in stratum_meta) and uni_wc == "bf16":
+        uni_us += price_chain_homomorphic_flow(expr, op_chain, node_arch=ref_arch, num_elems=out_elems, link_gbs=link_bw, total_width=max(1, int(k))).premature_decode_penalty_us
+
+    if S <= 1 or ws < S:
+        nm, kw, tc, is_h, wc_s, _, _ = stratum_meta[0]
+        a0 = StratumRankAssignment(nm, kw, tc.label(), is_h, pn, wc_s, round(uni_comp, 4), round(max(0.0, uni_us - uni_comp), 4), round(uni_us, 4), uni_cplan)
+        return StratumPlacementPlan((a0,), 0.0, round(uni_us, 4), round(uni_us, 4), False, 1.0, ws)
+
+    # Order participants along fabric ring so contiguous slices minimize cut hops
+    perm_nids, _ = solve_fabric_rank_permutation(fabric, participants)
+    by_nid = {int(p.node_id): p for p in participants}
+    ordered_p = tuple(by_nid[nid] for nid in perm_nids if nid in by_nid) + tuple(p for p in participants if int(p.node_id) not in set(perm_nids))
+
+    # Exact DP over (stratum_idx, ranks_used) minimizing max_s (stratum_total_us)
+    # dp[(s, used)] = (makespan_us, tuple of (r_start, r_cnt, StratumRankAssignment))
+    def _eval_slice(s_idx: int, r0: int, r_cnt: int) -> StratumRankAssignment:
+        nm, kw, tc, is_h, wc_s, wr_s, st_s = stratum_meta[s_idx]
+        sub_p = ordered_p[r0 : r0 + r_cnt]
+        sub_nids = tuple(int(p.node_id) for p in sub_p)
+        k_local = max(1, int(math.ceil(float(kw) / float(r_cnt))))
+        c_us = max(derive_local_linear_cost(arches.get(nid, ref_arch), st_s, int(m), int(n), k_local, basis_hoisted=is_h).time_us for nid in sub_nids)
+        if r_cnt >= 2:
+            cplan = solve_collective_execution_plan(
+                rows=int(m), cols=int(n), elem_bytes=elem_bytes, wire_ratio=wr_s, is_packed_wire=is_compressed_wire_codec(wc_s),
+                grid_row=max(1, (int(m) + 31) // 32), producer_compute_us=c_us, fabric=fabric, participants=sub_p,
+                node_arches=arches, dma_caps=dma_caps, collective_kind="allreduce", wire_codec=wc_s,
+            )
+            tot_s, comm_s = float(cplan.est_us), max(0.0, float(cplan.est_us) - c_us)
+        else:
+            cplan, tot_s, comm_s = None, c_us, 0.0
+        return StratumRankAssignment(nm, kw, tc.label(), is_h, sub_nids, wc_s, round(c_us, 4), round(comm_s, 4), round(tot_s, 4), cplan)
+
+    dp: dict[tuple[int, int], tuple[float, tuple[StratumRankAssignment, ...]]] = {(0, 0): (0.0, ())}
+    for s_i in range(S):
+        rem_strata = S - 1 - s_i
+        nxt_dp: dict[tuple[int, int], tuple[float, tuple[StratumRankAssignment, ...]]] = {}
+        for (_, used), (cur_ms, cur_asgn) in dp.items():
+            max_cnt = ws - used - rem_strata
+            for cnt in range(1, max_cnt + 1):
+                asgn = _eval_slice(s_i, used, cnt)
+                cand_ms = max(cur_ms, asgn.total_stratum_us)
+                key = (s_i + 1, used + cnt)
+                if key not in nxt_dp or cand_ms < nxt_dp[key][0] - 1e-9:
+                    nxt_dp[key] = (cand_ms, cur_asgn + (asgn,))
+        dp = nxt_dp
+
+    best_ms, best_asgn = dp[(S, ws)]
+    # Cross-subgroup final merge cost: S-1 inter-group reductions over the leaders (using compressed wire if homomorphic!)
+    merge_wr = min(a.wire_codec == "bf16" and float(elem_bytes) or max(0.25, effective_bpe(stratum_meta[i][2]) / 8.0) for i, a in enumerate(best_asgn))
+    merge_bytes = float(out_elems) * float(merge_wr)
+    merge_us = (link_lat + (merge_bytes / (link_bw * 1e3))) * float(max(0, S - 1))
+    part_us = best_ms + merge_us
+    use_part = part_us < uni_us - 1e-6
+    speedup = round(uni_us / max(part_us, 1e-6), 4)
+    return StratumPlacementPlan(best_asgn, round(merge_us, 4), round(part_us, 4), round(uni_us, 4), use_part, speedup, ws)
+
 __all__ = [
     "ORTHO_INVARIANT_ENDPOINTS", "AliasSlice", "AsyncOp", "ClusterCollectiveSpec", "CollectiveExecutionPlan",
     "CollectiveOp", "CollectiveStagePlan", "CollectiveStageToken", "InterconnectFabric", "InterconnectLink",
     "LinearTypestateError", "MemorySpace", "OrthoTransformKind", "PCIE5_X16_P2P_LINK", "Placement", "RowOpKind",
-    "StageFlowSlice", "StratumPackKind", "SyncDomain", "TB5_MESH0_RDMA_LINK", "TileIndexMap", "TileIndexMapKind",
+    "StageFlowSlice", "StratumPackKind", "StratumPlacementPlan", "StratumRankAssignment", "SyncDomain", "TB5_MESH0_RDMA_LINK", "TileIndexMap", "TileIndexMapKind",
     "TileOpExpr", "TileStageToken", "TileTransferEdge", "TransferMechanism",
     "WIRE_CODEC_BF16", "WIRE_CODEC_HAD6_PK", "WIRE_CODEC_HAD8", "WIRE_CODEC_HAD8_GATHER", "WIRE_CODEC_RAW_U8",
     "WireCodecSpec", "adjoint_collective_op", "adjoint_tile_transfer_edge",
-    "ir_ortho", "ir_pack", "ir_row_op", "ir_source", "solve_collective_execution_plan", "solve_fabric_rank_permutation", "verify_disjoint_aliases",
+    "ir_ortho", "ir_pack", "ir_row_op", "ir_source", "solve_collective_execution_plan", "solve_fabric_rank_permutation", "solve_mixed_stratum_tp_plan", "verify_disjoint_aliases",
     "verify_linear_collective_tokens", "verify_linear_tokens", "verify_solved_sync_edges",
 ]

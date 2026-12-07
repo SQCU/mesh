@@ -262,9 +262,9 @@ def _emit_scalar_epilogue_stmts(
     return stmts, extra_params, features
 
 
-def _plan_num_warps(plan: ParetoTilePlan | None, default_warps: int, *, min_warps: int = 1, max_warps: int = 32) -> int:
+def _plan_num_warps(plan: ParetoTilePlan | None, *, min_warps: int = 1, max_warps: int = 32) -> int:
     if plan is None or int(plan.num_subgroups) <= 0:
-        return default_warps
+        raise ValueError("SM120 SIMT lowering requires a solved ParetoTilePlan with num_subgroups > 0; refusing hardcoded warp default")
     return max(min_warps, min(max_warps, int(plan.num_subgroups)))
 
 
@@ -788,7 +788,7 @@ def _emit_c0_row_reduce_kernel(
     plan: ParetoTilePlan | None = None,
 ) -> Sm120JitKernelSource:
     _require_supported_epilogues(ep_ops, _SCALAR_EPILOGUE_KINDS, emitter="_emit_c0_row_reduce_kernel")
-    n_warps = _plan_num_warps(plan, 4, max_warps=32)
+    n_warps = _plan_num_warps(plan, max_warps=32)
     threads = n_warps * _SM120_WARP_SIZE
     in_bf16 = _atom_is_bf16(prog.inputs[0].primary_atom if prog.inputs else TensorAtom.FP32)
     o_bf16 = _atom_is_bf16(prog.epilogue.out_type.primary_atom if prog.epilogue.out_type else TensorAtom.FP32)
@@ -854,7 +854,7 @@ def _emit_c1_welford_kernel(
     plan: ParetoTilePlan | None = None,
 ) -> Sm120JitKernelSource:
     _require_supported_epilogues(ep_ops, frozenset(), emitter="_emit_c1_welford_kernel")
-    n_warps = _plan_num_warps(plan, 4, max_warps=32)
+    n_warps = _plan_num_warps(plan, max_warps=32)
     threads = n_warps * _SM120_WARP_SIZE
     in_bf16 = _atom_is_bf16(prog.inputs[0].primary_atom if prog.inputs else TensorAtom.FP32)
     o_bf16 = _atom_is_bf16(prog.epilogue.out_type.primary_atom if prog.epilogue.out_type else TensorAtom.FP32)
@@ -994,7 +994,7 @@ def _emit_c1_online_lse_kernel(
     plan: ParetoTilePlan | None = None,
 ) -> Sm120JitKernelSource:
     _require_supported_epilogues(ep_ops, _SCALAR_EPILOGUE_KINDS, emitter="_emit_c1_online_lse_kernel")
-    n_warps = _plan_num_warps(plan, 4, max_warps=32)
+    n_warps = _plan_num_warps(plan, max_warps=32)
     threads = n_warps * _SM120_WARP_SIZE
     contract_node = next((n for n in prog.fold.body if isinstance(n, ContractNode)), None)
     mod_stmts, mod_feats = _extract_lse_score_mods(prog)
@@ -1384,7 +1384,7 @@ def _emit_c2_affine_scan_family(
 ) -> tuple[Sm120JitKernelSource, ...]:
     """Unified C2 affine scan emitter covering single-stage, 2-stage split, and zero-scratch chunked."""
     _require_supported_epilogues(ep_ops, _SCALAR_EPILOGUE_KINDS, emitter=f"_emit_c2_affine_scan_family({mode})")
-    n_warps = _plan_num_warps(plan, 4, max_warps=32)
+    n_warps = _plan_num_warps(plan, max_warps=32)
     threads = n_warps * _SM120_WARP_SIZE
     direction, is_scalar_gain, fp_contract, b_bf16, o_bf16 = _extract_affine_scan_attrs(prog)
     ep_stmts, ep_params, ep_feats = _emit_scalar_epilogue_stmts(
@@ -1545,7 +1545,7 @@ def _emit_c2_matrix_scan_kernel(
     plan: ParetoTilePlan | None = None,
 ) -> Sm120JitKernelSource:
     _require_supported_epilogues(ep_ops, frozenset(), emitter="_emit_c2_matrix_scan_kernel")
-    n_warps = _plan_num_warps(plan, 4, max_warps=32)
+    n_warps = _plan_num_warps(plan, max_warps=32)
     threads = n_warps * _SM120_WARP_SIZE
     meta, ep_pd = dict(prog.metadata), dict(prog.epilogue.params)
     dk, dv, wy_rank = int(meta.get("D_k", prog.m)), int(meta.get("D_v", prog.n)), int(meta.get("wy_rank", ep_pd.get("wy_rank", 0)))
@@ -1648,7 +1648,7 @@ def _emit_indirect_grouped_moe_kernel(
 ) -> Sm120JitKernelSource:
     """Lower ``IndirectTileDomain(mode='grouped_moe')`` into ragged grouped MoE GEMM/GEMV."""
     _require_supported_epilogues(ep_ops, _SCALAR_EPILOGUE_KINDS, emitter="_emit_indirect_grouped_moe_kernel")
-    n_warps = _plan_num_warps(plan, 4, max_warps=8)
+    n_warps = _plan_num_warps(plan, max_warps=8)
     ind = prog.indirect_domain
     assert ind is not None and ind.mode == "grouped_moe"
     is_bwd = str(ind.direction).lower() == "backward"
@@ -1778,7 +1778,7 @@ def _emit_indirect_ragged_ep_kernel(
 ) -> Sm120JitKernelSource:
     """Lower ``IndirectTileDomain(mode='ragged_ep')`` into dispatch (gather) or combine (weighted scatter-add)."""
     _require_supported_epilogues(ep_ops, _SCALAR_EPILOGUE_KINDS, emitter="_emit_indirect_ragged_ep_kernel")
-    n_warps = _plan_num_warps(plan, 4, max_warps=32)
+    n_warps = _plan_num_warps(plan, max_warps=32)
     threads = n_warps * _SM120_WARP_SIZE
     ind = prog.indirect_domain
     assert ind is not None and ind.mode == "ragged_ep"
@@ -1862,7 +1862,7 @@ def _emit_rms_norm_kernel(
     plan: ParetoTilePlan | None = None,
 ) -> Sm120JitKernelSource:
     """Emit warp-reduced BF16/FP32 RMSNorm with optional fused FWHT64 + I8/FP8 epilogue."""
-    n_warps = _plan_num_warps(plan, 8, max_warps=32)
+    n_warps = _plan_num_warps(plan, max_warps=32)
     threads = n_warps * _SM120_WARP_SIZE
     meta, ep_pd = dict(prog.metadata), dict(prog.epilogue.params)
     step_nd = next((n for n in prog.fold.body if isinstance(n, MapCoordNode)), None)
@@ -1977,7 +1977,7 @@ def _emit_rms_norm_bwd_kernel(
 ) -> Sm120JitKernelSource:
     """Emit compact warp-reduced RMSNorm backward kernel computing dX and optional atomic dW."""
     _require_supported_epilogues(ep_ops, frozenset(), emitter="_emit_rms_norm_bwd_kernel")
-    n_warps = _plan_num_warps(plan, 8, max_warps=32)
+    n_warps = _plan_num_warps(plan, max_warps=32)
     threads = n_warps * _SM120_WARP_SIZE
     meta, ep_pd = dict(prog.metadata), dict(prog.epilogue.params)
     step_nd = next((n for n in prog.fold.body if isinstance(n, MapCoordNode)), None)
@@ -2065,7 +2065,7 @@ def _emit_pointwise_kernel(
 ) -> Sm120JitKernelSource:
     """Emit flat 1D SM120 pointwise kernel (forward + backward activations; fail-closed on unknown ops)."""
     _require_supported_epilogues(ep_ops, frozenset(), emitter="_emit_pointwise_kernel")
-    n_warps = _plan_num_warps(plan, 8, max_warps=32)
+    n_warps = _plan_num_warps(plan, max_warps=32)
     threads = n_warps * _SM120_WARP_SIZE
     meta = dict(prog.metadata)
     step_nd = next((n for n in prog.fold.body if isinstance(n, MapCoordNode)), None)
@@ -2172,7 +2172,7 @@ def _emit_rope_kernel(
 ) -> Sm120JitKernelSource:
     """Emit SO(2) pairwise rotary position embedding kernel over ``(rows, head_dim)``."""
     _require_supported_epilogues(ep_ops, frozenset(), emitter="_emit_rope_kernel")
-    n_warps = _plan_num_warps(plan, 4, max_warps=32)
+    n_warps = _plan_num_warps(plan, max_warps=32)
     threads = n_warps * _SM120_WARP_SIZE
     meta = dict(prog.metadata)
     step_nd = next((n for n in prog.fold.body if isinstance(n, MapCoordNode)), None)
@@ -2226,7 +2226,7 @@ def _emit_repr_convert_kernel(
 ) -> Sm120JitKernelSource:
     """Emit explicit seam conversion kernel (Identity<->FWHT64, BF16/FP32<->I8/FP8/NVFP4)."""
     _require_supported_epilogues(ep_ops, frozenset(), emitter="_emit_repr_convert_kernel")
-    n_warps = _plan_num_warps(plan, 4, max_warps=32)
+    n_warps = _plan_num_warps(plan, max_warps=32)
     threads = n_warps * _SM120_WARP_SIZE
     meta = dict(prog.metadata)
     step_nd = next((n for n in prog.fold.body if isinstance(n, MapCoordNode)), None)
@@ -2467,7 +2467,12 @@ def lower_chunked_c2_affine_scan_to_sm120_cuda(
 ) -> tuple[Sm120JitKernelSource, Sm120JitKernelSource]:
     """Lower a ``C2_AFFINE_SCAN`` program into a zero-scratch 2-stage chunked prefix scan."""
     eff_plan = plan if plan is not None else prog.selected_plan
-    eff_splits = int(eff_plan.split_factor) if (splits is None and eff_plan is not None) else int(16 if splits is None else splits)
+    if splits is None:
+        if eff_plan is None:
+            raise ValueError(f"lower_chunked_c2_affine_scan_to_sm120_cuda({prog.name!r}) requires an explicit splits or solved ParetoTilePlan operand")
+        eff_splits = int(eff_plan.split_factor)
+    else:
+        eff_splits = int(splits)
     if eff_splits < 2:
         raise ValueError(f"splits must be >= 2 for chunked C2 affine scan, got {eff_splits}")
     type_check_program(prog)

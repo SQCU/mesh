@@ -248,13 +248,12 @@ def get_node_arch(sku_id: str | NodeArch) -> NodeArch:
 def register_node_arch(arch: NodeArch) -> None:
     NODE_REGISTRY[arch.sku_id.strip().lower().replace("-", "_")] = arch
 
-def resolve_node_arch_from_model(model: str, fallback: NodeArch | None = None) -> NodeArch:
+def resolve_node_arch_from_model(model: str) -> NodeArch:
     key = model.strip().lower() if isinstance(model, str) else ""
     for cand in (key, key.replace("-", "_")):
         if cand in _MODEL_TO_NODE_ARCH: return _MODEL_TO_NODE_ARCH[cand]
     if key.startswith("mac18,"): return M6_NODE
     if any(t in key for t in ("rtx 5090", "rtx_5090", "rtx-5090", "rtx5090", "sm120", "sm_120", "gb202")): return RTX_5090_NODE
-    if fallback is not None: return fallback
     raise KeyError(f"Unknown hardware model {model!r}; known={sorted(_MODEL_TO_NODE_ARCH)}")
 
 def load_node_registry_json(payload: str) -> dict[str, NodeArch]:
@@ -614,7 +613,7 @@ def derive_cut_comm_cost(
     if shares is not None and sum(ss := [float(shares[u]) for u in sub if u in shares]) > 0.0: vf *= max(1.0, (max(ss) / sum(ss)) * float(p))
     bf16_b = float(n_elems) * 2.0
     wire_b = (wire_codec.header_bytes_fixed + bf16_b * (wire_codec.bpe_payload / 16.0)) * vf
-    caps = dma_caps if dma_caps is not None else DmaDriverCaps.from_live_mesh0()
+    caps = dma_caps if dma_caps is not None else DmaDriverCaps()
     bn_gbs = sg.topology.bottleneck_rate_gbs(sub)
     n_pages, stride = max(1, int(math.ceil(wire_b / float(max(1, int(caps.page_bytes)))))), max(1, int(caps.bulk_stride_pages))
     lat_us = max(cluster.node_arch(u).launch_alpha_us for u in sub) + max(sg.subgroup_diameter_us(sub), float(caps.hop_alpha_us)) + float(1 + max(1, (n_pages + stride - 1) // stride)) * float(caps.doorbell_alpha_us)
@@ -649,6 +648,47 @@ def calibrate_node_arch_from_points(arch: NodeArch, points: Any, *, bytes_per_un
     obs = (((pairs[-1][0] - pairs[0][0]) * float(bytes_per_unit)) / ((pairs[-1][1] - pairs[0][1]) * 1e9)) if (len(pairs) >= 2 and pairs[-1][0] > pairs[0][0] and pairs[-1][1] > pairs[0][1]) else ((pairs[-1][0] * float(bytes_per_unit)) / (pairs[-1][1] * 1e9))
     return replace(arch, mem_bw_efficiency=round(max(float(min_eff), min(float(max_eff), obs / max(arch.total_dram_bw_gbs, 1e-6))), 4))
 
+def allocate_heterogeneous_blocks_minmax(
+    speeds: Sequence[float],
+    caps: Sequence[int],
+    total_blocks: int,
+) -> list[int]:
+    """Exact R5 greedy min-max discrete block allocation (heterogeneity.md).
+
+    Assigns ``total_blocks`` indivisible grain blocks across nodes with relative speeds
+    ``speeds[i] > 0`` and capacity caps ``caps[i] >= 0`` so that ``max_i (alloc[i] / speeds[i])``
+    is globally minimized (proven optimal for separable monotone completion times).
+    """
+    n = len(speeds)
+    if n == 0 or total_blocks <= 0:
+        return [0] * n
+    alloc = [0] * n
+    eff_s = [max(1e-9, float(s)) for s in speeds]
+    eff_c = [max(0, int(c)) for c in caps]
+    rem = min(int(total_blocks), sum(eff_c))
+    # Water-fill warm start strictly below floor, then exact greedy min-max for remainder
+    tot_s = sum(eff_s)
+    for i in range(n):
+        w = min(eff_c[i], max(0, int(math.floor(rem * (eff_s[i] / tot_s))) - 1))
+        alloc[i] = w
+    rem -= sum(alloc)
+    while rem > 0:
+        best_i = -1
+        best_t = math.inf
+        for i in range(n):
+            if alloc[i] >= eff_c[i]:
+                continue
+            cand_t = float(alloc[i] + 1) / eff_s[i]
+            if cand_t < best_t - 1e-12 or (abs(cand_t - best_t) <= 1e-12 and best_i >= 0 and eff_s[i] > eff_s[best_i]):
+                best_t = cand_t
+                best_i = i
+        if best_i < 0:
+            break
+        alloc[best_i] += 1
+        rem -= 1
+    return alloc
+
+
 def rebalance_cluster_from_observations(
     cluster: ClusterGraph, measured_points: Mapping[Any, Any], codec_per_node: Mapping[Any, CodecStructure] | CodecStructure, *,
     bytes_per_unit: float, m: int, n_total: int, k: int, subgroup: Sequence[Any] | None = None,
@@ -659,14 +699,8 @@ def rebalance_cluster_from_observations(
     shares = derive_heterogeneous_shares(cal, sub, codec_per_node, m=m, n_total=n_total, k=k, total_resident_bytes=total_resident_bytes, vram_headroom_frac=vram_headroom_frac)
     g, tot_g = max(1, int(grain)), int(n_total) // max(1, int(grain))
     caps_g = [max(0, int(math.floor(min(1.0, (cal.node_arch(u).total_dram_bytes * vram_headroom_frac) / total_resident_bytes) * tot_g))) if total_resident_bytes > 0.0 else tot_g for u in sub]
-    raw_g = [shares[u] * tot_g for u in sub]
-    alloc_g = [min(caps_g[i], int(math.floor(raw_g[i]))) for i in range(len(sub))]
-    rem = tot_g - sum(alloc_g)
-    for i in sorted(range(len(sub)), key=lambda idx: raw_g[idx] - alloc_g[idx], reverse=True):
-        if rem > 0 and alloc_g[i] < caps_g[i]: alloc_g[i] += 1; rem -= 1
-    while rem > 0 and any(alloc_g[i] < caps_g[i] for i in range(len(sub))):
-        for i in range(len(sub)):
-            if rem > 0 and alloc_g[i] < caps_g[i]: alloc_g[i] += 1; rem -= 1
+    speeds = [max(1e-9, float(shares[u])) for u in sub]
+    alloc_g = allocate_heterogeneous_blocks_minmax(speeds, caps_g, tot_g)
     return cal, shares, [c * g for c in alloc_g]
 
 # Interconnect Capability Solver Tables & Crossing Transport Verifier

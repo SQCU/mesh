@@ -705,14 +705,21 @@ _HW_I4_CAP_CACHE: dict[tuple[str, str, int], bool] = {}
 @dataclass(frozen=True)
 class MixedRadixSpec:
     row_pack: int = 1; col_pack: int = 2; base_a: int = 1; base_w: int = 64; k_window: int = 64
+    q_a_max: int = 1; q_w_max: int = 1; hw_a_bits: int = 8; hw_w_bits: int = 8; acc_bits: int = 32
     @property
     def pack_mode(self) -> str: return f"{int(self.row_pack)}x{int(self.col_pack)}"
+    @property
+    def horner_extract_ops(self) -> int: return max(0, int(self.row_pack) * int(self.col_pack) - 1) * 2
+    def check_carry_free(self, *, strict_dense: bool = False) -> tuple[bool, str, float]:
+        from .codec_algebra import RadixSpec
+        return RadixSpec(self.row_pack, self.col_pack, self.base_a, self.base_w, self.q_a_max, self.q_w_max, self.k_window, self.hw_a_bits, self.hw_w_bits, self.acc_bits).check_carry_free(strict_dense=strict_dense)
 
 @dataclass(frozen=True)
 class CodecStratumProfile:
     k_start: int; k_len: int; codec: Any; exec_codomain: str
     is_direct_hw_i8: bool = False; is_direct_hw_i4: bool = False
     mixed_radix_spec: MixedRadixSpec | None = None; fast_unpack_kind: str | None = None
+    is_hadamard: bool = False; stratum_name: str = ""
 
 @dataclass(frozen=True)
 class CodecPhysicalProfile:
@@ -724,10 +731,10 @@ class CodecPhysicalProfile:
     bulk_macs_per_hw_op: float = 1.0; bulk_active_fraction: float = 1.0
 
 def _node_has_hw_i4_fullk(node: NodeArch) -> bool:
-    if not _is_apple_gpu_node(node): return False
+    if not is_apple_gpu_node(node): return False
     ck = (str(node.sku_id), str(node.backend), int(node.total_cus))
     if (hit := _HW_I4_CAP_CACHE.get(ck)) is not None: return hit
-    from .air_target import air_capability_for_node
+    from .hardware_model import air_capability_for_node
     try: cap = air_capability_for_node(node); ok = cap.abi_version >= 2 and bool(cap.features.get("nax_i8_i4_hw_fullk", False))
     except ValueError: ok = False
     _HW_I4_CAP_CACHE[ck] = ok; return ok
@@ -759,7 +766,7 @@ def project_codec_physical_profile(
         return cur
     def _extract_mr(ex: Any) -> MixedRadixSpec | None:
         cur = _unwrap(ex)
-        return MixedRadixSpec(int(cur.row_pack), int(cur.col_pack), int(cur.base_a), int(cur.base_w), int(cur.k_window)) if isinstance(cur, MixedRadixPack) else None
+        return MixedRadixSpec(int(cur.row_pack), int(cur.col_pack), int(cur.base_a), int(cur.base_w), int(cur.k_window), int(cur.q_a_max), int(cur.q_w_max), int(cur.hw_a_bits), int(cur.hw_w_bits), int(cur.acc_bits)) if isinstance(cur, MixedRadixPack) else None
     def _fast_kind(ex: Any) -> str | None:
         cur = _unwrap(ex)
         if isinstance(cur, CodecAtom): return _FAST_MAP.get(cur.kind)
@@ -790,17 +797,23 @@ def project_codec_physical_profile(
             pos = 0
             for s in core.strata:
                 if int(s.width) > 0: raw_st.append((pos, int(s.width), s.codec)); pos += int(s.width)
-        for k0, kl, sc in raw_st:
+        for si, (k0, kl, sc) in enumerate(raw_st):
             sc_u = _unwrap(sc)
-            if isinstance(sc_u, CodecAtom) and sc_u.kind is AtomKind.BF16:
-                strata_list.append(CodecStratumProfile(k0, kl, sc, "bf16"))
+            sc_had = any(b.is_hadamard for b in sc.unwrap_transforms().ortho_bases) if callable(getattr(sc, "unwrap_transforms", None)) else False
+            s_nm = core.strata[si].name if si < len(core.strata) else f"s{si}"
+            if isinstance(sc_u, CodecAtom) and sc_u.kind in (AtomKind.BF16, AtomKind.FP32):
+                strata_list.append(CodecStratumProfile(k0, kl, sc, "f32" if sc_u.kind is AtomKind.FP32 else "bf16", is_hadamard=sc_had, stratum_name=s_nm))
+            elif isinstance(sc_u, CodecAtom) and sc_u.kind is AtomKind.FP4_E2M1:
+                strata_list.append(CodecStratumProfile(k0, kl, sc, "fp4" if node.mma_tflops(HwOperand.FP4) > 0.0 else "bf16", is_hadamard=sc_had, stratum_name=s_nm))
+            elif isinstance(sc_u, CodecAtom) and sc_u.kind is AtomKind.FP8_E4M3:
+                strata_list.append(CodecStratumProfile(k0, kl, sc, "fp8" if node.mma_tflops(HwOperand.FP8) > 0.0 else "bf16", is_hadamard=sc_had, stratum_name=s_nm))
             else:
                 sm = lower_codec_expr(sc, direction="decode", skip_fwht=bool(skip_fwht))
                 s_mr, s_fk = _extract_mr(sc), _fast_kind(sc)
                 s_i8 = _micro_is_i8_decodable(sm)
                 s_di8 = (s_fk == "int8") or (s_mr is not None)
                 s_di4 = (s_fk == "int4") and _node_has_hw_i4_fullk(node)
-                strata_list.append(CodecStratumProfile(k0, kl, sc, "i8" if s_i8 else "bf16", s_di8, s_di4, s_mr, s_fk if s_mr is None else None))
+                strata_list.append(CodecStratumProfile(k0, kl, sc, "i8" if s_i8 else "bf16", s_di8, s_di4, s_mr, s_fk if s_mr is None else None, is_hadamard=sc_had, stratum_name=s_nm))
         hi_idx = 0
         while hi_idx < len(strata_list) and strata_list[hi_idx].exec_codomain == "bf16": hi_idx += 1
         k_hi_cand = sum(s.k_len for s in strata_list[:hi_idx])
@@ -819,7 +832,8 @@ def project_codec_physical_profile(
         is_dir_i8 = (fast_kind == "int8") or (mr_spec is not None)
         is_dir_i4 = (fast_kind == "int4") and _node_has_hw_i4_fullk(node)
         if int(k_dim) > 0:
-            strata_list.append(CodecStratumProfile(0, int(k_dim), codec, "i8" if can_i8 else "bf16", is_dir_i8, is_dir_i4, mr_spec, fast_kind))
+            c_had = any(b.is_hadamard for b in codec.unwrap_transforms().ortho_bases) if callable(getattr(codec, "unwrap_transforms", None)) else False
+            strata_list.append(CodecStratumProfile(0, int(k_dim), codec, "i8" if can_i8 else "bf16", is_dir_i8, is_dir_i4, mr_spec, fast_kind, is_hadamard=c_had, stratum_name="main"))
 
     bulk_m, bulk_af, _ = codec_roofline_factors(bulk_codec)
     bf16_tf = node.mma_tflops(HwOperand.BF16)
@@ -833,14 +847,14 @@ def project_codec_physical_profile(
     else: cd = "bf16" if (bf16_tf > 0.0 or node.mma_tflops(HwOperand.F16) > 0.0) else "f32"
     return CodecPhysicalProfile(
         max(0.0, bpw / 8.0), lut_b, dec_ops, cd, macs_op, act_frac, guard_k,
-        is_dir_i8, is_dir_i4, k_hi if cd == "i8" else 0, mr_spec if cd == "i8" else None,
+        is_dir_i8, is_dir_i4, k_hi if cd == "i8" else 0, mr_spec if cd in ("i8", "fp4") else None,
         tuple(strata_list), fast_kind if cd == "i8" else None, bulk_codec, bulk_m, bulk_af,
     )
 
 _codec_physical_profile = project_codec_physical_profile
 
 def _extract_mixed_stratum_dims(prog: TileMonoidProgram) -> tuple[int, int, int] | None:
-    from .codec_algebra import AtomKind, BlockSplitSum, CodecAtom, DiagonalGauge, WireCodecExpr
+    from .codec_algebra import AtomKind, BlockSplitSum, CodecAtom, DiagonalGauge, MixedRadixPack, StreamLutCode, WireCodecExpr
     if prog.weight_codec is not None:
         wc = prog.weight_codec.payload if isinstance(prog.weight_codec, WireCodecExpr) else prog.weight_codec
         while isinstance(wc, DiagonalGauge) and wc.folded_into_norm: wc = wc.inner
@@ -850,9 +864,12 @@ def _extract_mixed_stratum_dims(prog: TileMonoidProgram) -> tuple[int, int, int]
         w_bf, w_q, qb = 0, 0, 8
         for s in st:
             leaf = s.codec.unwrap_transforms().core
-            if not isinstance(leaf, CodecAtom) or leaf.kind not in (AtomKind.BF16, AtomKind.INT8, AtomKind.INT4): return None
-            if leaf.kind == AtomKind.BF16: w_bf += int(s.width)
-            else: w_q += int(s.width); qb = 4 if leaf.kind == AtomKind.INT4 else qb
+            if isinstance(leaf, CodecAtom) and leaf.kind in (AtomKind.BF16, AtomKind.FP32): w_bf += int(s.width)
+            elif isinstance(leaf, CodecAtom) and leaf.kind in (AtomKind.INT8, AtomKind.INT6, AtomKind.INT4, AtomKind.LUT4_16, AtomKind.FP4_E2M1, AtomKind.FP8_E4M3):
+                w_q += int(s.width); qb = 4 if leaf.kind in (AtomKind.INT4, AtomKind.LUT4_16, AtomKind.FP4_E2M1) else (6 if leaf.kind == AtomKind.INT6 else qb)
+            elif isinstance(leaf, (StreamLutCode, MixedRadixPack)):
+                w_q += int(s.width); qb = 4 if isinstance(leaf, StreamLutCode) and leaf.bits_per_index <= 4 else 8
+            else: return None
         k_q = ((int(prog.k) * w_q) // tw // 64) * 64 if (w_bf > 0 and w_q > 0) else 0; k_bf = int(prog.k) - k_q
         return (k_bf, k_q, qb) if (k_bf > 0 and k_q >= 64 and (k_q % 64) == 0) else None
     if len(prog.inputs) < 2 or len(prog.inputs[1].domain.strata) < 2: return None
@@ -873,7 +890,6 @@ def is_apple_gpu_node(node: NodeArch) -> bool:
     if any(t in sku for t in ("sm120", "rtx", "cuda", "nvidia", "gb202")): return False
     return str(getattr(node, "memory_model", "") or "").strip().lower() == "unified_zero_copy"
 
-_is_apple_gpu_node = is_apple_gpu_node
 _apple_ane_tflops = lambda n: max(0.0, float(es.peak_fp16_tflops)) if (es := n.engine_spec("ane")) is not None else (max(0.0, float(ex)) if (ex := getattr(n, "ane_tflops", None)) is not None else 0.0)
 _apple_sme2_tflops = lambda n: max(0.0, float(es.peak_fp16_tflops)) if (es := n.engine_spec("sme2")) is not None else (max(0.0, float(ex)) if (ex := getattr(n, "cpu_sme2_tflops", None)) is not None else 0.0)
 _NAX_SCALAR_ACTS = frozenset({"silu", "gelu", "relu", "tanh"})
@@ -975,7 +991,7 @@ def _is_apple_offload_contract_eligible(prog: TileMonoidProgram) -> bool:
     return len(a.strata) == 1 and len(b.strata) == 1 and a.strata[0].atom in ok and b.strata[0].atom in ok
 
 def _is_nax_contract_eligible(prog: TileMonoidProgram, node: NodeArch) -> bool:
-    if not _is_apple_gpu_node(node) or prog.weight_codec is not None or not _is_simple_c0_contract(prog, allow_scalar_epilogue=True): return False
+    if not is_apple_gpu_node(node) or prog.weight_codec is not None or not _is_simple_c0_contract(prog, allow_scalar_epilogue=True): return False
     a, b = prog.inputs[0].domain, prog.inputs[1].domain
     if len(a.strata) != 1 or len(b.strata) != 1: return False
     aa, ba = a.strata[0].atom, b.strata[0].atom; hw = _stratum_pair_hw_operand(aa, ba)
@@ -983,10 +999,10 @@ def _is_nax_contract_eligible(prog: TileMonoidProgram, node: NodeArch) -> bool:
 
 def _is_apple_nax_mixed_stratum_eligible(prog: TileMonoidProgram, node: NodeArch) -> bool:
     cu = node.primary_cu
-    return _is_apple_gpu_node(node) and prog.weight_codec is None and _is_simple_c0_contract(prog) and cu.mma_for(HwOperand.BF16) is not None and cu.mma_for(HwOperand.I8) is not None and _extract_mixed_stratum_dims(prog) is not None
+    return is_apple_gpu_node(node) and prog.weight_codec is None and _is_simple_c0_contract(prog) and cu.mma_for(HwOperand.BF16) is not None and cu.mma_for(HwOperand.I8) is not None and _extract_mixed_stratum_dims(prog) is not None
 
 def _is_apple_nax_attn_eligible(prog: TileMonoidProgram, node: NodeArch) -> bool:
-    if not _is_apple_gpu_node(node) or prog.indirect_domain is not None or prog.dual_view_kv is not None or prog.kv_codec is not None or len(prog.inputs) < 3: return False
+    if not is_apple_gpu_node(node) or prog.indirect_domain is not None or prog.dual_view_kv is not None or prog.kv_codec is not None or len(prog.inputs) < 3: return False
     m = dict(prog.metadata); dk = int(m.get("D_k", 128))
     if dk not in (64, 128) or int(m.get("D_v", dk)) not in (64, 128) or _program_has_non_trivial_epilogue(prog, allowed_expr_kinds=("normalize_lse", "identity")): return False
     return node.primary_cu.mma_for(_stratum_pair_hw_operand(prog.inputs[0].primary_atom, prog.inputs[1].primary_atom)) is not None and node.primary_cu.mma_for(HwOperand.BF16) is not None
@@ -1242,7 +1258,7 @@ def _evaluate_candidate_plan(
 
 def pass_select_pareto_tile_plans(prog: TileMonoidProgram, node: NodeArch, *, max_frontier: int = 6, measure_fn: Callable[[ParetoTilePlan], float] | None = None, engine_id: str | None = None) -> TileMonoidProgram:
     """Reflectively generate & prune tile plans for a given execution engine strictly from ``ComputeUnitArch``."""
-    is_apple, mon, meta = _is_apple_gpu_node(node), prog.monoid, dict(prog.metadata)
+    is_apple, mon, meta = is_apple_gpu_node(node), prog.monoid, dict(prog.metadata)
     has_c = any(isinstance(n, ContractNode) for n in prog.fold.body)
     is_fa_bwd = prog.kind in ("online_softmax_bwd", "flash_attn_bwd", "streaming_softmax_bwd") or ((prog.kind in ("online_softmax", "streaming_softmax") or mon.combine_kind == "online_softmax") and str(meta.get("ad_phase", "")).strip().lower() == "bwd")
     is_attn = (mon.requires_rescaling and mon.combine_kind == "online_softmax" and len(prog.inputs) >= 3) or (is_fa_bwd and len(prog.inputs) >= 3)
@@ -1332,8 +1348,11 @@ def pass_select_pareto_tile_plans(prog: TileMonoidProgram, node: NodeArch, *, ma
                     if otf > 0.0: add(obm, obn, 64, 1, 1, False, 1, "mma", o_isa)
         else:
             is_nvfp4_any = bool(cp is not None and cp.exec_codomain == "fp4") or (prog.weight_codec is None and len(prog.inputs) >= 2 and prog.inputs[0].primary_atom == TensorAtom.NVFP4_E2M1 and prog.inputs[1].primary_atom == TensorAtom.NVFP4_E2M1)
+            mr_p_sm = cp.mixed_radix_spec if cp is not None else None
             sm120_sh = (*(((128, 128, 128, 3, 8), (128, 128, 128, 2, 8), (128, 64, 128, 2, 4), (64, 128, 128, 2, 4), (64, 64, 128, 2, 4)) if is_nvfp4_any else ()), (64, 64, 32, 2, 4), (64, 64, 64, 2, 4), (64, 64, 64, 3, 4), (64, 128, 64, 2, 4), (64, 128, 64, 3, 4), (128, 64, 64, 3, 4), (128, 128, 64, 2, 8), (128, 128, 64, 3, 8))
             for bm, bn, bk, st, nsg in sm120_sh:
+                if mr_p_sm is not None and (prog.n % (max(1, int(mr_p_sm.col_pack)) * bn)) != 0:
+                    continue
                 if (prog.weight_codec is None and not is_fp8 and not is_nvfp4_any) or bk == 64 or (is_nvfp4_any and bk == 128):
                     for sp in (1, 2, 4, 8):
                         if sp == 1 or (prog.k >= sp * bk and (prog.k % (sp * bk)) == 0): add(bm, bn, bk, st, nsg, False, sp, "mma", LoweringISA.SM120_TC_JIT_SPLITK if sp > 1 else LoweringISA.SM120_TC_JIT_UNSPLIT)
@@ -1455,7 +1474,7 @@ __all__ = [
     "SplitReductionPlan", "StratumMmaOp", "StratumPackKind", "SyncDomain", "TB5_MESH0_RDMA_LINK", "TensorType",
     "TileMonoidProgram", "TileOpExpr", "TileRegion", "TileStageToken", "TileTransferEdge",
     "TransferMechanism", "Uniformity", "WIRE_CODEC_BF16", "WIRE_CODEC_HAD6_PK", "WIRE_CODEC_HAD8",
-    "_is_apple_gpu_node", "adjoint_tile_monoid_program", "adjoint_tile_transfer_edge",
+    "adjoint_tile_monoid_program", "adjoint_tile_transfer_edge",
     "affine_scan_monoid", "compile_tile_monoid_program", "derive_row_reduce_xor_masks_from_morphism", "factorize_matmul_dims",
     "gumbel_max_monoid", "ir_ortho", "ir_pack", "ir_row_op", "ir_source", "is_apple_gpu_node", "lift_affine_scan_to_tile_ir",
     "lift_contract_to_tile_ir", "lift_matrix_scan_to_tile_ir", "lift_paged_attention_to_tile_ir", "lift_pointwise_to_tile_ir",

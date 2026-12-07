@@ -24,7 +24,7 @@ from .air_emitter import (
     _emit_rad_sign_hoist,
     compile_air_metallib,
 )
-from .air_target import AirCapability, resolve_air_capability
+from .hardware_model import AirCapability
 from .wave_arena_ir import CooperativePageTablePlan, PersistentStatePort, ProgramPageTableEntry, pack_cooperative_page_table
 
 _MTL_PAGE_ALIGN = 16384
@@ -335,7 +335,7 @@ class Mesh0AotSession:
                         links.append(InterconnectLink(f"aot_c{ci:02d}_n{s_n}_to_n{d_n}_{lid}", tr, bw, lat, True, 8, s_n, d_n, 0, 0, bw, bw, TransferMechanism.TB5_MESH0_RDMA_WRITE, SyncDomain.MTL_SHARED_EVENT))
                     lid += 1
         arches: dict[int, Any] = {
-            int(nd["id"]): resolve_node_arch_from_model(str(nd["model"]), fallback=node_arch)
+            int(nd["id"]): resolve_node_arch_from_model(str(nd["model"]))
             for nd in (smap.get("nodes") or ()) if isinstance(nd, dict) and "id" in nd and str(nd.get("model") or "")
         }
         if node_arch is not None:
@@ -625,9 +625,6 @@ class Mesh0AotSession:
         if self._coord:
             self._lib.mesh_coord_close(self._coord)
             self._coord = 0
-
-
-Mesh0DirectRingSession = Mesh0AotSession
 
 
 def _air_ld(w: int, ptr: str, coherent: bool) -> str:
@@ -1107,14 +1104,15 @@ def _emit_dual_width_copy_ir(*, out_ty: str, is_gather: bool, is_rx: bool, local
 
 
 def compile_mesh0_aot_collective_metallib(
-    cap: AirCapability | None = None, *, dtype: str = "bf16", monoid_kind: str = "c0_sum",
+    cap: AirCapability, *, dtype: str = "bf16", monoid_kind: str = "c0_sum",
     await_mode: str = "reduce", n_peers: int = 1, local_cached: bool = False, sharded_tx: bool = False,
     chain_pub: bool = False, wire_codec: str = "bf16", out_basis: str = "id", rad_sign_mask: int | None = None,
     sync_contract: Any = None, validate: bool = True,
 ) -> tuple[bytes, tuple[str, str]]:
     """Compile the singular SPEC-09 AOT stage-kick + await kernel for ALL collectives, codecs & world sizes (2..32)."""
-    if (resolved := cap or resolve_air_capability()) is None:
-        raise RuntimeError("No profiled Apple Silicon AirCapability available for current host")
+    if not isinstance(cap, AirCapability):
+        raise TypeError(f"compile_mesh0_aot_collective_metallib requires an explicit AirCapability operand; got {type(cap).__name__}")
+    resolved = cap
     is_f32 = str(dtype).strip().lower() in ("f32", "fp32", "float32")
     mk, wc = str(monoid_kind).strip().lower(), str(wire_codec or "bf16").strip().lower()
     ob = str(out_basis or "id").strip().lower()
@@ -1318,7 +1316,7 @@ def build_transfer_bindings(
 
 
 __all__ = [
-    "DirectRingCrossing", "LiveMeshDmaCaps", "Mesh0AotSession", "Mesh0DirectRingSession",
+    "DirectRingCrossing", "LiveMeshDmaCaps", "Mesh0AotSession",
     "WIRE_CODEC_PAGE_SPEC", "_emit_pub_had_flush_ir", "build_transfer_bindings",
     "compile_mesh0_aot_collective_metallib", "wire_codec_pages_for_elems",
 ]

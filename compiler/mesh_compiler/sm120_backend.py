@@ -421,7 +421,12 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
         self.peer_ipc_handles, self.peer_ptrs = peer_ipc_handles, peer_ptrs
         self.peer_device_ids: tuple[int, ...] = tuple(int(d) for d in peer_device_ids) if peer_device_ids is not None else ()
         sku = getattr(graph_or_program, "node_sku", None)
-        self.node_arch: NodeArch = node if node is not None else get_node_arch(sku.strip() if isinstance(sku, str) and sku.strip() else "sm120_rtx5090")
+        if node is not None:
+            self.node_arch: NodeArch = node
+        elif isinstance(sku, str) and sku.strip():
+            self.node_arch = get_node_arch(sku.strip())
+        else:
+            raise ValueError("CompiledSM120MeshGraph requires an explicit node operand (or SolvedTileGraph.node_sku)")
         self._explicit_node = node is not None
         self._lib: ctypes.CDLL | None = None
         self._handle, self._shared_pt_slot = 0, -1
@@ -785,8 +790,8 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                     mod_h, fn_h = drv.load_module_data(src.cubin, src.name, smem_bytes=e.smem_bytes, use_ex=False)
                     e.owned_cubin_module, e.driver, e.launch_desc.cu_func = int(mod_h), drv, int(fn_h)
                 elif hasattr(src, "kernel_kind"):
-                    from .sm120_tc_jit import get_default_sm120_tc_jit_cache
-                    e.compiled_kernel = get_default_sm120_tc_jit_cache().get_or_compile(src, device=dev_idx)
+                    from .sm120_jit_codegen import get_default_sm120_jit_cache
+                    e.compiled_kernel = get_default_sm120_jit_cache().get_or_compile(src, device=dev_idx)
                     e.launch_desc.cu_func = int(e.compiled_kernel.function_handle)
                 else:
                     from .sm120_jit_codegen import get_default_sm120_jit_cache

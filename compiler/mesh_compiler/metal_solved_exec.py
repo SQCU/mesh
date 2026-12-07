@@ -25,7 +25,7 @@ from .artifact_cache import ArtifactCache, ArtifactKey, sha256_hex
 from .basis_gauge_types import SyncDomainKind, SyncEdge, SyncTypestateError
 from .fabric_flow_ir import TileTransferEdge
 from .graph_lowering_dp import SolvedTileGraph, SolvedTileOp, compile_to_solved_tile_graph
-from .hardware_model import M5_MAX_NODE, NodeArch
+from .hardware_model import NodeArch, air_capability_for_node, get_node_arch
 from .solved_graph_executor import (
     ARENA_ALIGN_BYTES, TRANSFER_OP_KINDS, BaseSolvedGraphExecutor, allow_frontend,
     build_transfer_plan_lookup, ceil_div, discharge_transfer_receipt, edge_torch_dtype,
@@ -584,10 +584,10 @@ class MetalDevice:
             pass
 
 
-def _contract_tg(art: LoweredDispatchArtifact, idx: int = 0, default: tuple[int, int, int] = (128, 1, 1)) -> tuple[int, int, int]:
+def _contract_tg(art: LoweredDispatchArtifact, idx: int = 0) -> tuple[int, int, int]:
     if idx < len(art.launch_contracts) and (bd := art.launch_contracts[idx].required_block_dim) is not None:
         return (int(bd[0]), int(bd[1]), int(bd[2]))
-    return default
+    raise RuntimeError(f"Artifact {art.kernel_names!r} (isa={art.isa.value}) missing required_block_dim at launch_contracts[{idx}]")
 
 
 @dataclass(frozen=True)
@@ -891,7 +891,12 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
         weight_codecs: Mapping[str, Any] | None = None,
     ) -> None:
         eff_ws, eff_rank = self._validate_rank_world(rank, world_size)
-        eff_node = node_arch if node_arch is not None else M5_MAX_NODE
+        if node_arch is not None:
+            eff_node = node_arch
+        elif isinstance(graph_or_solved, SolvedTileGraph) and graph_or_solved.node_sku:
+            eff_node = get_node_arch(graph_or_solved.node_sku)
+        else:
+            raise ValueError("CompiledMetalSolvedGraph requires an explicit node_arch operand (or SolvedTileGraph.node_sku)")
         self.node_arch, self.world_size, self.rank, self._comm_id = eff_node, eff_ws, eff_rank, comm_id
         self._gen_slots, self.device = max(2, int(gen_slots)), (device if device is not None else MetalDevice.system_default())
         self._direct_ring: Any = None
@@ -974,7 +979,9 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
         for op in solved.ops:
             if op.op_kind in TRANSFER_OP_KINDS:
                 ck, mk, ws, edge = extract_transfer_spec(op, solved, rank=self.rank, world_size=self.world_size)
-                plan = op.plan or (op.tile_program.selected_plan if op.tile_program is not None else None) or ParetoTilePlan("metal_transfer", 1, 1, 1, 1, 1, 1, False, 0, 0, 0, 0, 0, 1, 1, 0.0, float(op.est_us), False, bank_conflict_degree=1, exec_mode="vector", lowering_isa=op.lowering_isa, exec_codomain=str(op.out_state.exec_codomain), lut_sram_bytes=0)
+                plan = op.plan or (op.tile_program.selected_plan if op.tile_program is not None else None)
+                if plan is None:
+                    raise ValueError(f"Transfer op {op.op_id!r} missing solved ParetoTilePlan; refusing synthetic fallback")
                 frontier = op.tile_program.pareto_frontier if (op.tile_program is not None and op.tile_program.pareto_frontier) else (plan,)
                 merged.append((op.op_id, LoweredDispatchArtifact(op.lowering_isa, plan, node.sku_id, float(op.est_us), 1, (f"metal_transfer_{ck}",), (), frontier=frontier, metadata=(("op_kind", op.op_kind), ("collective_kind", ck), ("monoid_kind", mk), ("wire_codec", str(solved.solver_ledger.get("wire_codec", op.op_id) or ws.name)), ("world_size", self.world_size), ("edge_id", edge.edge_id)))))
                 final_ops.append(op if op.plan is not None else replace(op, plan=plan))
@@ -1098,15 +1105,15 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
 
     def _ensure_direct_ring_session(self) -> Any:
         if self._direct_ring is None:
-            from .metal_direct_ring import Mesh0DirectRingSession
+            from .metal_direct_ring import Mesh0AotSession
             sig = "|".join(f"{op.op_id}:{op.op_kind}:{op.in_edges}:{op.out_edges}" for op in self.solved_tile_graph.ops)
-            self._direct_ring = Mesh0DirectRingSession(self.device, rank=self.rank, world_size=self.world_size, comm_id=self._comm_id, graph_sig=sig, gpu_cores=max(8, int(self.node_arch.total_cus)), gen_slots=self._gen_slots, total_crossings=max(1, sum(1 for op in self.solved_tile_graph.ops if op.op_kind in TRANSFER_OP_KINDS)))
+            self._direct_ring = Mesh0AotSession(self.device, rank=self.rank, world_size=self.world_size, comm_id=self._comm_id, graph_sig=sig, gpu_cores=max(8, int(self.node_arch.total_cus)), gen_slots=self._gen_slots, total_crossings=max(1, sum(1 for op in self.solved_tile_graph.ops if op.op_kind in TRANSFER_OP_KINDS)))
         return self._direct_ring
 
     def _emit_aot_crossing(self, session: Any, crossing: Any, *, op_id: str, isa: LoweringISA, role_tag: str, dtype_str: str, monoid_kind: str, wire_codec: str, tx_buf: MetalBuffer, tx_off: int, dst_buf: MetalBuffer, dst_off: int, local_cached: bool, sharded_tx: bool, chain_pub: bool, emit_kick: bool, emit_await: bool, await_grid_x: int, local_in_buf: MetalBuffer | None = None, local_in_off: int = 0, out_basis: str = "id", out_scale_buf: MetalBuffer | None = None, out_scale_off: int = 0) -> list[_MetalKernelDispatch]:
         from .abi_schema import is_compressed_wire_codec
         from .metal_direct_ring import build_transfer_bindings, compile_mesh0_aot_collective_metallib
-        blob, (kick_nm, fold_nm) = compile_mesh0_aot_collective_metallib(dtype=dtype_str, monoid_kind=monoid_kind, await_mode=crossing.await_mode, n_peers=crossing.n_peers, local_cached=local_cached, sharded_tx=sharded_tx, chain_pub=chain_pub, wire_codec=wire_codec, out_basis=out_basis, sync_contract=getattr(crossing, "sync_contract", None), validate=True)
+        blob, (kick_nm, fold_nm) = compile_mesh0_aot_collective_metallib(air_capability_for_node(self.node_arch), dtype=dtype_str, monoid_kind=monoid_kind, await_mode=crossing.await_mode, n_peers=crossing.n_peers, local_cached=local_cached, sharded_tx=sharded_tx, chain_pub=chain_pub, wire_codec=wire_codec, out_basis=out_basis, sync_contract=getattr(crossing, "sync_contract", None), validate=True)
         pmap = self.device.compile_metallib_pipelines(blob, (kick_nm, fold_nm), target_arch=self.node_arch.sku_id, toolchain_hash="mesh0_aot_v2")
         self._pipelines.extend(pmap.values())
         kick_gen, fold_gen = build_transfer_bindings(session, crossing, in_buf=tx_buf, in_off=tx_off, out_buf=dst_buf, out_off=dst_off, local_cached=local_cached, chain_pub=chain_pub, local_in_buf=local_in_buf, local_in_off=local_in_off, out_scale_buf=out_scale_buf, out_scale_off=out_scale_off)

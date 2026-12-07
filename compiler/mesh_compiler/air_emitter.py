@@ -13,7 +13,7 @@ import subprocess
 import tempfile
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-from .air_target import AirCapability, AirToolchain, find_air_toolchain
+from .hardware_model import AirCapability, AirToolchain, find_air_toolchain
 from .artifact_cache import ArtifactCache, ArtifactKey, sha256_hex
 
 _BK_FULL = 2147483647
@@ -2027,7 +2027,12 @@ class AirModuleBuilder:
         if q_bits not in (4, 8):
             raise ValueError(f"add_mixed_stratum_contraction_air requires q_bits in (4, 8), got q_bits={q_bits}")
         unpack_i4_tg = (q_bits == 4) and (self.cap.abi_version < 2)
-        eff_lo_bk = int(bk_step) if bk_step is not None else (int(plan.bk) if plan is not None else 64)
+        if bk_step is not None:
+            eff_lo_bk = int(bk_step)
+        elif plan is not None:
+            eff_lo_bk = int(plan.bk)
+        else:
+            raise ValueError(f"add_mixed_stratum_contraction_air({name!r}) requires an explicit bk_step or plan operand")
         if unpack_i4_tg and eff_lo_bk != 64:
             raise ValueError(f"add_mixed_stratum_contraction_air ABI-v1 i4 unpack requires bk_step=64, got bk_step={eff_lo_bk}")
         b_is_i4 = (q_bits == 4) and (self.cap.abi_version >= 2)

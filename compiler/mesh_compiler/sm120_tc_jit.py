@@ -59,14 +59,6 @@ from .tile_monoid_ir import (
     resolve_canonical_epilogue,
 )
 
-# Unified compatibility aliases backed by sm120_jit_codegen
-TcEpilogueOp = EpilogueOp
-normalize_tc_epilogue_ops = normalize_epilogue_ops
-Sm120TcKernelSource = Sm120JitKernelSource
-Sm120TcCompiledKernel = Sm120CompiledKernel
-Sm120TcJitCache = Sm120JitCache
-get_default_sm120_tc_jit_cache = get_default_sm120_jit_cache
-
 _SUPPORTED_TC_EPILOGUES = _SCALAR_EPILOGUE_KINDS
 _RAW_CTY_MAP = {"u8": "uint8_t", "i8": "int8_t", "u16": "uint16_t", "u32": "uint32_t", "bf16": "uint16_t", "f16": "uint16_t", "f32": "float"}
 
@@ -245,10 +237,10 @@ def _resolve_trans(prog: TileMonoidProgram | None) -> tuple[bool, bool]:
     return bool(m.get("trans_a", False)), bool(m.get("trans_b", True))
 
 
-def _resolve_plan(prog: TileMonoidProgram | None, plan: ParetoTilePlan | None) -> ParetoTilePlan | None:
+def _resolve_plan(prog: TileMonoidProgram | None, plan: ParetoTilePlan | None) -> ParetoTilePlan:
     eff = plan if plan is not None else (prog.selected_plan if prog is not None else None)
-    if prog is not None and eff is None:
-        raise ValueError("TileMonoidProgram must have selected_plan before SM120 TC lowering")
+    if eff is None:
+        raise ValueError("SM120 TC lowering requires a solved ParetoTilePlan operand; refusing silent default synthesis")
     return eff
 
 
@@ -257,27 +249,25 @@ def _build_smem_layout(
     swizzle_bits: int | None = None, swizzle_base: int | None = None, swizzle_shift: int | None = None,
 ) -> LayoutMorphism:
     """Construct SMEM LayoutMorphism purely arithmetically from a solved ParetoTilePlan."""
+    if plan is None and (swizzle_bits is None or swizzle_base is None or swizzle_shift is None):
+        raise ValueError("_build_smem_layout requires a solved ParetoTilePlan or explicit (swizzle_bits, swizzle_base, swizzle_shift) operands")
     row_bytes = int(cols) * int(elem_bytes)
-    sbase = int(swizzle_base) if swizzle_base is not None else (int(plan.swizzle_base) if plan is not None else 4)
+    sbase = int(swizzle_base) if swizzle_base is not None else int(plan.swizzle_base)  # type: ignore[union-attr]
+    p_shift = int(swizzle_shift) if swizzle_shift is not None else int(plan.swizzle_shift)  # type: ignore[union-attr]
     if row_bytes < (1 << sbase) or (row_bytes & (row_bytes - 1)) != 0:
-        sshift = int(swizzle_shift) if swizzle_shift is not None else (int(plan.swizzle_shift) if plan is not None else max(sbase + 1, 7))
-        return LayoutMorphism((int(rows), int(cols)), (int(cols), 1), int(elem_bytes), 0, sbase, sshift)
+        return LayoutMorphism((int(rows), int(cols)), (int(cols), 1), int(elem_bytes), 0, sbase, p_shift)
     row_log2 = int(round(math.log2(row_bytes)))
     max_col_bits = max(0, row_log2 - sbase)
-    raw_bits = int(swizzle_bits) if swizzle_bits is not None else (int(plan.swizzle_bits) if plan is not None else min(3, max_col_bits))
+    raw_bits = int(swizzle_bits) if swizzle_bits is not None else int(plan.swizzle_bits)  # type: ignore[union-attr]
     eff_bits = min(max(0, raw_bits), max_col_bits)
     if swizzle_shift is not None:
         eff_shift = int(swizzle_shift)
-    elif plan is not None:
-        p_shift = int(plan.swizzle_shift)
-        if eff_bits <= 0:
-            eff_shift = max(row_log2, p_shift)
-        elif eff_bits < raw_bits and row_log2 == sbase + 2:
-            eff_shift = row_log2 + 1
-        else:
-            eff_shift = row_log2 if row_log2 != p_shift else p_shift
+    elif eff_bits <= 0:
+        eff_shift = max(row_log2, p_shift)
+    elif eff_bits < raw_bits and row_log2 == sbase + 2:
+        eff_shift = row_log2 + 1
     else:
-        eff_shift = (row_log2 + 1) if (eff_bits == 2 and row_log2 == sbase + 2) else row_log2
+        eff_shift = row_log2 if row_log2 != p_shift else p_shift
     return LayoutMorphism((int(rows), int(cols)), (int(cols), 1), int(elem_bytes), eff_bits, sbase, eff_shift)
 
 
@@ -1443,7 +1433,7 @@ def lower_tc_gemm_to_sm120_cuda(
     swizzle_bits: int | None = None, swizzle_base: int | None = None, swizzle_shift: int | None = None,
     epilogue_ops: Sequence[Any] = (), out_bf16: bool | None = None,
     weight_codec: CodecExpr | None = None, act_codomain: str | None = None, skip_fwht: bool = False, kernel_name: str | None = None,
-) -> Sm120TcKernelSource:
+) -> Sm120JitKernelSource:
     eff_plan = _resolve_plan(prog, plan)
     eff_wc = weight_codec if weight_codec is not None else (getattr(prog, "weight_codec", None) if prog is not None else None)
     eff_bm, eff_bn, eff_bk, eff_stages = _resolve_gemm_tile(eff_plan, bm, bn, bk, stages, def_bk=64 if eff_wc is not None else 32, def_stages=3)
@@ -1460,7 +1450,7 @@ def lower_tc_fp8_gemm_to_sm120_cuda(
     swizzle_bits: int | None = None, swizzle_base: int | None = None, swizzle_shift: int | None = None,
     epilogue_ops: Sequence[Any] = (), scale_mode: str = "per_tensor",
     out_bf16: bool | None = None, skip_fwht: bool = False, kernel_name: str | None = None,
-) -> Sm120TcKernelSource:
+) -> Sm120JitKernelSource:
     eff_plan = _resolve_plan(prog, plan)
     eff_bm, eff_bn, eff_bk, eff_stages = _resolve_gemm_tile(eff_plan, bm, bn, bk, stages, def_bk=64, def_stages=2)
     return _emit_parametric_tc_gemm(
@@ -1476,7 +1466,7 @@ def lower_tc_nvfp4_gemm_to_sm120_cuda(
     swizzle_bits: int | None = None, swizzle_base: int | None = None, swizzle_shift: int | None = None,
     epilogue_ops: Sequence[Any] = (), scale_mode: str = "none",
     block_scale_ptx: bool = True, out_bf16: bool | None = None, skip_fwht: bool = False, kernel_name: str | None = None,
-) -> Sm120TcKernelSource:
+) -> Sm120JitKernelSource:
     eff_plan = _resolve_plan(prog, plan)
     eff_bm, eff_bn, eff_bk, eff_stages = _resolve_gemm_tile(eff_plan, bm, bn, bk, stages, def_bk=128, def_stages=2)
     return _emit_parametric_tc_gemm(
@@ -1492,7 +1482,7 @@ def lower_tc_splitk_gemm_to_sm120_cuda(
     swizzle_bits: int | None = None, swizzle_base: int | None = None, swizzle_shift: int | None = None,
     epilogue_ops: Sequence[Any] = (), out_bf16: bool | None = None,
     weight_codec: CodecExpr | None = None, act_codomain: str | None = None, skip_fwht: bool = False, kernel_name: str | None = None,
-) -> tuple[Sm120TcKernelSource, Sm120TcKernelSource]:
+) -> tuple[Sm120JitKernelSource, Sm120JitKernelSource]:
     eff_plan = _resolve_plan(prog, plan)
     eff_wc = weight_codec if weight_codec is not None else (getattr(prog, "weight_codec", None) if prog is not None else None)
     eff_sk = int(eff_plan.split_factor) if (split_k is None and eff_plan is not None) else int(4 if split_k is None else split_k)
@@ -1922,7 +1912,7 @@ def lower_tc_fa_to_sm120_cuda(
     causal: bool | None = None, softcap: float | None = None, window_size: int | None = None, scale: float | None = None,
     causal_diag: int | None = None, save_lse: bool | None = None, epilogue_ops: Sequence[Any] = (), kernel_name: str | None = None,
     plan: ParetoTilePlan | None = None, swizzle_bits: int | None = None, swizzle_base: int | None = None, swizzle_shift: int | None = None,
-) -> Sm120TcKernelSource:
+) -> Sm120JitKernelSource:
     """Lower a ``TileMonoidProgram`` ``ReduceNode(online_softmax)`` into SM120 TC FlashAttention."""
     ctx = _prepare_fa_fwd(prog, bq=bq, bkv=bkv, head_dim=head_dim, causal=causal, softcap=softcap, window_size=window_size, scale=scale, causal_diag=causal_diag, save_lse=save_lse, epilogue_ops=epilogue_ops, plan=plan, default_save_lse=True)
     cfg = ctx.cfg
@@ -1973,7 +1963,7 @@ def lower_tc_fa_bwd_to_sm120_cuda(
     causal: bool | None = None, softcap: float | None = None, window_size: int | None = None, scale: float | None = None,
     causal_diag: int | None = None, kernel_name: str | None = None, plan: ParetoTilePlan | None = None,
     swizzle_bits: int | None = None, swizzle_base: int | None = None, swizzle_shift: int | None = None,
-) -> Sm120TcKernelSource:
+) -> Sm120JitKernelSource:
     """Lower FlashAttention Backward (from ``adjoint_tile_monoid_program``) into SM120 TC CUDA."""
     eff_plan = _resolve_plan(prog, plan)
     eff_bq = int(eff_plan.bm) if (bq is None and eff_plan is not None) else int(64 if bq is None else bq)
@@ -2133,7 +2123,7 @@ def lower_tc_paged_fa_to_sm120_cuda(
     causal: bool | None = None, softcap: float | None = None, window_size: int | None = None, scale: float | None = None,
     causal_diag: int | None = None, save_lse: bool | None = None, epilogue_ops: Sequence[Any] = (), kernel_name: str | None = None,
     plan: ParetoTilePlan | None = None, swizzle_bits: int | None = None, swizzle_base: int | None = None, swizzle_shift: int | None = None,
-) -> Sm120TcKernelSource:
+) -> Sm120JitKernelSource:
     """Lower Paged-KV FlashAttention (``IndirectTileDomain(mode='paged_kv')``) to SM120 TC CUDA."""
     ctx = _prepare_fa_fwd(prog, bq=bq, bkv=bkv, head_dim=head_dim, causal=causal, softcap=softcap, window_size=window_size, scale=scale, causal_diag=causal_diag, save_lse=save_lse, epilogue_ops=epilogue_ops, plan=plan, default_save_lse=False)
     cfg = ctx.cfg
@@ -2213,7 +2203,7 @@ def lower_tc_splitkv_fa_to_sm120_cuda(
     scale: float | None = None, causal_diag: int | None = None, save_lse: bool = True, epilogue_ops: Sequence[Any] = (),
     kernel_name: str | None = None, plan: ParetoTilePlan | None = None, swizzle_bits: int | None = None,
     swizzle_base: int | None = None, swizzle_shift: int | None = None,
-) -> tuple[Sm120TcKernelSource, Sm120TcKernelSource]:
+) -> tuple[Sm120JitKernelSource, Sm120JitKernelSource]:
     """Lower 2-stage Split-KV SM120 Tensor-Core FlashDecoding (``C1_ONLINE_SOFTMAX``)."""
     ctx = _prepare_fa_fwd(prog, bq=bq, bkv=bkv, head_dim=head_dim, causal=causal, softcap=softcap, window_size=window_size, scale=scale, causal_diag=causal_diag, save_lse=save_lse, epilogue_ops=epilogue_ops, plan=plan, default_save_lse=True)
     cfg = ctx.cfg
@@ -2305,7 +2295,7 @@ def lower_tc_dual_view_fa_to_sm120_cuda(
     causal_diag: int | None = None, norm_eps: float | None = None, rope_style: str | None = None, dual_view_kv: Any = None,
     save_lse: bool | None = None, epilogue_ops: Sequence[Any] = (), kernel_name: str | None = None,
     plan: ParetoTilePlan | None = None, swizzle_bits: int | None = None, swizzle_base: int | None = None, swizzle_shift: int | None = None,
-) -> Sm120TcKernelSource:
+) -> Sm120JitKernelSource:
     """Lower Gemma-4 ``SHARED_PAYLOAD_DUAL_VIEW`` Tensor-Core FlashAttention to SM120 CUDA."""
     dv = dual_view_kv if dual_view_kv is not None else (getattr(prog, "dual_view_kv", None) if prog is not None else None)
     apply_k_norm = bool(getattr(dv, "apply_k_norm", True)) if dv is not None else True
@@ -2429,18 +2419,13 @@ def lower_tc_dual_view_fa_to_sm120_cuda(
 
 
 def compile_and_load_tc_kernel(
-    source: Sm120TcKernelSource, *, device: int = 0, cache: Sm120TcJitCache | None = None,
-) -> Sm120TcCompiledKernel:
-    return (cache or get_default_sm120_tc_jit_cache()).get_or_compile(source, device=device)
+    source: Sm120JitKernelSource, *, device: int = 0, cache: Sm120JitCache | None = None,
+) -> Sm120CompiledKernel:
+    return (cache or get_default_sm120_jit_cache()).get_or_compile(source, device=device)
 
 
 __all__ = [
-    "Sm120TcCompiledKernel",
-    "Sm120TcJitCache",
-    "Sm120TcKernelSource",
-    "TcEpilogueOp",
     "compile_and_load_tc_kernel",
-    "get_default_sm120_tc_jit_cache",
     "lower_tc_dual_view_fa_to_sm120_cuda",
     "lower_tc_fa_bwd_to_sm120_cuda",
     "lower_tc_fa_to_sm120_cuda",
@@ -2450,5 +2435,4 @@ __all__ = [
     "lower_tc_paged_fa_to_sm120_cuda",
     "lower_tc_splitk_gemm_to_sm120_cuda",
     "lower_tc_splitkv_fa_to_sm120_cuda",
-    "normalize_tc_epilogue_ops",
 ]

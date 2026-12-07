@@ -192,7 +192,7 @@ class CodecDescriptor:
 
 # 3. Canonical Cross-Silicon Tile-Transport & SM120 Graph Enums
 class TileWireCodec(IntEnum):
-    RAW_U8 = 0; BF16 = 1; HAD8 = 2; HAD6_PK = 3
+    RAW_U8 = 0; BF16 = 1; HAD8 = 2; HAD6_PK = 3; CODEC_EXPR = 4
 
 
 class TileIndexMode(IntEnum):
@@ -265,6 +265,8 @@ def resolve_tile_wire_codec(codec: str | int, *, allow_raw_u8: bool = True, stri
         val = TileWireCodec(int(codec))
     elif (k := str(codec).strip().lower()) in _WIRE_CODEC_STR_MAP:
         val = _WIRE_CODEC_STR_MAP[k]
+    elif is_compressed_wire_codec(k):
+        val = TileWireCodec.CODEC_EXPR
     elif strict:
         raise ValueError(f"Unsupported wire_codec={codec!r}")
     else:
@@ -272,6 +274,17 @@ def resolve_tile_wire_codec(codec: str | int, *, allow_raw_u8: bool = True, stri
     if not allow_raw_u8 and val == TileWireCodec.RAW_U8:
         raise ValueError("RAW_U8 wire codec is not valid for Metal 4 tile transfer")
     return val
+
+
+def resolve_wire_codec_abi(codec: str | int, *, page_bytes: int = MESH_PAGE_BYTES) -> tuple[TileWireCodec, int, int, int, int]:
+    """Resolve wire codec string/int to ``(TileWireCodec, blocks_per_page, payload_bytes, scale_off, scale_stride)``."""
+    enum_v = resolve_tile_wire_codec(codec, allow_raw_u8=True, strict=False)
+    name = str(codec).strip().lower() if not isinstance(codec, int) else enum_v.name.lower()
+    if is_compressed_wire_codec(name):
+        bpp, pay_b, sc_off, sc_str = resolve_wire_page_spec(name, page_bytes=page_bytes)
+        return (enum_v, int(bpp), int(pay_b), int(sc_off), int(sc_str))
+    eb = 4 if name in ("fp32", "f32", "i32", "u32") else (1 if enum_v == TileWireCodec.RAW_U8 else 2)
+    return (enum_v, max(1, int(page_bytes) // (64 * eb)), 64 * eb, 0, 0)
 
 
 def resolve_tile_index_mode(mode: str | int, *, strict: bool = False) -> TileIndexMode:
@@ -836,7 +849,7 @@ __all__ = sorted({
     "kv_half_bytes", "kv_half_data_bytes", "kv_half_scale_bytes", "kv_slot_bytes", "main", "normalize_rope_layout",
     "pack_sm120_tile_flags", "pack_sm120_tile_fold_op_flags", "pack_sm120_tile_publish_op_flags",
     "render_metal_tile_abi_check_h", "render_sm120_tile_abi_h", "require_tile_multiple", "resolve_tile_index_mode",
-    "resolve_tile_monoid_op", "resolve_tile_wire_codec", "sanitize_sm120_tile_flags", "sw_had_slot_bytes",
+    "resolve_tile_monoid_op", "resolve_tile_wire_codec", "resolve_wire_codec_abi", "sanitize_sm120_tile_flags", "sw_had_slot_bytes",
     "tail_scale_offset_bytes", "tail_scaled_buffer_nbytes", "unpack_sm120_tile_fold_op_flags",
     "unpack_sm120_tile_publish_op_flags", "validate_positive_int", "verify_cross_language_abi", "wire_row_bytes",
 })

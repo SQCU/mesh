@@ -33,7 +33,7 @@ from .contract_ir import (
     TensorContract, row_major_strides,
 )
 from .fabric_flow_ir import ClusterCollectiveSpec, WireCodecSpec
-from .hardware_model import M5_ULTRA_NODE, NodeArch, get_node_arch
+from .hardware_model import NodeArch, get_node_arch
 from .numerics_ir import IRNode, IRValue, MeshIRGraph, run_numerics_ir_pipeline
 from .tile_monoid_ir import (
     AffineGuard, DualViewPayloadMorphism, EpilogueNode, IndirectTileDomain,
@@ -747,13 +747,14 @@ def lift_fx_to_mesh_ir(
 
 def lower_fx_to_mesh_ir(
     program_or_graph: fx.Graph | fx.GraphModule | Any, *, world_size: int = 1, rank: int = 0,
-    hardware: str = "m5_ultra", node_arch: Any = None, enable_ir_passes: bool = True,
+    hardware: str | None = None, node_arch: NodeArch | None = None, enable_ir_passes: bool = True,
     enable_auto_residual_carry: bool = False, min_snr_db: float = 28.0,
     fuse_gated_ffn: bool = False, desugar_einsum: bool = True, opaque_op_kind: int = FX_OP_OPAQUE_USE,
 ) -> MeshIRGraph:
+    if node_arch is None and hardware is None:
+        raise ValueError("lower_fx_to_mesh_ir requires an explicit node_arch or hardware SKU operand")
     ir_graph, _ = lift_fx_to_mesh_ir(program_or_graph, opaque_op_kind=opaque_op_kind, fuse_gated_ffn=fuse_gated_ffn, desugar_einsum=desugar_einsum)
-    try: ir_graph.metadata["node_arch"] = node_arch if isinstance(node_arch, NodeArch) else get_node_arch(node_arch if node_arch is not None else hardware)
-    except KeyError: ir_graph.metadata["node_arch"] = M5_ULTRA_NODE
+    ir_graph.metadata["node_arch"] = node_arch if isinstance(node_arch, NodeArch) else get_node_arch(hardware)  # type: ignore[arg-type]
     if enable_ir_passes: ir_graph = run_numerics_ir_pipeline(ir_graph, tp_size=max(1, int(world_size)), tp_rank=int(rank), min_snr_db=min_snr_db, enable_auto_residual_carry=enable_auto_residual_carry)
     return ir_graph
 
