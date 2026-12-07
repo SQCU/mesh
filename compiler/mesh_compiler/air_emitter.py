@@ -858,19 +858,52 @@ def _emit_tg_scale_load_loop(n_sc: int, buf: str, sm: str, base: str, ext: str, 
 
 
 def _emit_radix_extract_ir(ci_var: str, pack_mode: str, base_a: int, base_w: int, pfx: str) -> str:
-    """Stage 4 helper: exact register mixed-radix extraction (``1x2`` Base-B or ``2x2`` Base-(Ba,Bw))."""
-    if pack_mode == "1x2":
-        sh, half = _log2_exact(base_w), base_w // 2
+    """Stage 4 helper: exact parametric Horner register mixed-radix extraction for arbitrary ``(r_a, r_w, B_a, B_w)``."""
+    def _rdiv_rem(src: str, base: int, q_var: str, r_var: str, tag: str) -> str:
+        half = int(base) // 2
+        if base > 0 and (base & (base - 1)) == 0:
+            sh = _log2_exact(base)
+            return (
+                f"  %{tag}_b = add nsw i32 {src}, {half}\n"
+                f"  {q_var} = ashr i32 %{tag}_b, {sh}\n"
+                f"  %{tag}_s = shl nsw i32 {q_var}, {sh}\n"
+                f"  {r_var} = sub nsw i32 {src}, %{tag}_s\n"
+            )
         return (
-            f"  %{pfx}cb = add nsw i32 {ci_var}, {half}\n  %{pfx}s1 = ashr i32 %{pfx}cb, {sh}\n"
-            f"  %{pfx}s1s = shl nsw i32 %{pfx}s1, {sh}\n  %{pfx}s0 = sub nsw i32 {ci_var}, %{pfx}s1s\n"
+            f"  %{tag}_neg = icmp slt i32 {src}, 0\n"
+            f"  %{tag}_adj = select i1 %{tag}_neg, i32 -{half}, i32 {half}\n"
+            f"  %{tag}_b = add nsw i32 {src}, %{tag}_adj\n"
+            f"  {q_var} = sdiv i32 %{tag}_b, {int(base)}\n"
+            f"  %{tag}_s = mul nsw i32 {q_var}, {int(base)}\n"
+            f"  {r_var} = sub nsw i32 {src}, %{tag}_s\n"
         )
-    sh, half = _log2_exact(base_a), base_a // 2
-    return (
-        f"  %{pfx}q1b = add nsw i32 {ci_var}, {half}\n  %{pfx}q1 = ashr i32 %{pfx}q1b, {sh}\n  %{pfx}q1s = shl nsw i32 %{pfx}q1, {sh}\n  %{pfx}s00 = sub nsw i32 {ci_var}, %{pfx}q1s\n"
-        f"  %{pfx}q2b = add nsw i32 %{pfx}q1, {half}\n  %{pfx}q2 = ashr i32 %{pfx}q2b, {sh}\n  %{pfx}q2s = shl nsw i32 %{pfx}q2, {sh}\n  %{pfx}s10 = sub nsw i32 %{pfx}q1, %{pfx}q2s\n"
-        f"  %{pfx}q3b = add nsw i32 %{pfx}q2, {half}\n  %{pfx}s11 = ashr i32 %{pfx}q3b, {sh}\n  %{pfx}q3s = shl nsw i32 %{pfx}s11, {sh}\n  %{pfx}s01 = sub nsw i32 %{pfx}q2, %{pfx}q3s\n"
-    )
+    if pack_mode == "1x2":
+        return _rdiv_rem(ci_var, int(base_w), f"%{pfx}s1", f"%{pfx}s0", f"{pfx}w")
+    if pack_mode == "2x2":
+        return (
+            _rdiv_rem(ci_var, int(base_w), f"%{pfx}hi_w", f"%{pfx}lo_w", f"{pfx}w")
+            + _rdiv_rem(f"%{pfx}lo_w", int(base_a), f"%{pfx}s10", f"%{pfx}s00", f"{pfx}a0")
+            + _rdiv_rem(f"%{pfx}hi_w", int(base_a), f"%{pfx}s11", f"%{pfx}s01", f"{pfx}a1")
+        )
+    parts = pack_mode.split("x")
+    ra, rw = (int(parts[0]), int(parts[1])) if len(parts) == 2 else (1, 2)
+    lines: list[str] = []
+    cur = ci_var
+    w_slices: list[str] = []
+    for v in range(rw - 1):
+        nxt_q, rem_v = f"%{pfx}wq{v}", f"%{pfx}wr{v}"
+        lines.append(_rdiv_rem(cur, int(base_w), nxt_q, rem_v, f"{pfx}w{v}"))
+        w_slices.append(rem_v)
+        cur = nxt_q
+    w_slices.append(cur)
+    for v, wv in enumerate(w_slices):
+        acur = wv
+        for u in range(ra - 1):
+            aq, ar = f"%{pfx}aq{u}_{v}", f"%{pfx}s{u}{v}"
+            lines.append(_rdiv_rem(acur, int(base_a), aq, ar, f"{pfx}a{u}_{v}"))
+            acur = aq
+        lines.append(f"  %{pfx}s{ra - 1}{v} = add nsw i32 {acur}, 0\n")
+    return "".join(lines)
 
 
 def _emit_nax_micro_tg_strata(

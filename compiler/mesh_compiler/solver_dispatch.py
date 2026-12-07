@@ -347,7 +347,8 @@ def _emit_sm120_cuda(isa: LoweringISA, prog: TileMonoidProgram, plan: ParetoTile
             else:
                 srcs = lower_tc_splitk_gemm_to_sm120_cuda(prog, split_k=split_k, bm=bm, bn=bn, bk=bk, stages=stages, plan=plan, weight_codec=prog.weight_codec, act_codomain=act_cd, skip_fwht=skip_fwht)
     elif isa in (LoweringISA.SM120_TC_FA, LoweringISA.SM120_TC_SPLITKV_FA):
-        if prog.kv_codec is not None: raise ValueError(f"{isa.value} does not support kv_codec; refusing to silently drop it")
+        if isa is LoweringISA.SM120_TC_SPLITKV_FA and prog.kv_codec is not None:
+            raise ValueError(f"{isa.value} does not support kv_codec; refusing to silently drop it")
         bq, bkv, save_lse = _check_in(plan.bm, (64,), "bm", isa), _check_in(plan.bk, (32, 64), "bk", isa), bool(meta.get("save_lse", False))
         is_fa_bwd = prog.kind in ("online_softmax_bwd", "flash_attn_bwd", "streaming_softmax_bwd") or ((prog.kind in ("online_softmax", "streaming_softmax") or prog.monoid.combine_kind == "online_softmax") and str(meta.get("ad_phase", "")).strip().lower() == "bwd")
         if isa is LoweringISA.SM120_TC_SPLITKV_FA:
@@ -374,7 +375,7 @@ def _emit_sm120_cuda(isa: LoweringISA, prog: TileMonoidProgram, plan: ParetoTile
                 if prog.indirect_domain.mode != "paged_kv": raise ValueError(f"{isa.value} does not support indirect_domain(mode={prog.indirect_domain.mode!r})")
                 srcs = (lower_tc_paged_fa_to_sm120_cuda(prog, bq=bq, bkv=bkv, save_lse=save_lse, plan=plan),)
             else:
-                srcs = (lower_tc_fa_to_sm120_cuda(prog, bq=bq, bkv=bkv, save_lse=save_lse, plan=plan),)
+                srcs = (lower_tc_fa_to_sm120_cuda(prog, bq=bq, bkv=bkv, save_lse=save_lse, plan=plan, kv_codec=prog.kv_codec),)
     elif isa is LoweringISA.SM120_C2_CHUNKED:
         from .sm120_jit_codegen import lower_chunked_c2_affine_scan_to_sm120_cuda
         srcs = lower_chunked_c2_affine_scan_to_sm120_cuda(prog, splits=_check_ge(plan.split_factor, 2, "split_factor", isa), plan=plan)

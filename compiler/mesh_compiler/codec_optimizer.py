@@ -97,40 +97,28 @@ def _build_layer_frontier(
                 raise NoFeasiblePlanError(f"Disconnected cut for wire spec {spec.name!r}: {spec.comm_cut_left} -> {spec.comm_cut_right}")
             llat = cluster.subgroup_diameter_us(tuple(dict.fromkeys((*spec.comm_cut_left, *spec.comm_cut_right))))
         else: lgbs, llat = float(spec.link_gbs), float(spec.link_latency_us)
-        wire_leaves: list[CodecExpr] = [ca.ATOM_WIRE_BF16, ca.ATOM_FP8_E4M3, OrthoWrap(RAD_FWHT64_BASIS, ca.ATOM_INT8), OrthoWrap(RAD_FWHT64_BASIS, ca.ATOM_INT6), SparseOutlierSplit(2, 64, ca.ATOM_INT8, OrthoWrap(RAD_FWHT64_BASIS, ca.ATOM_INT4)), OrthoWrap(RAD_FWHT64_BASIS, ca.ATOM_INT4), ca.ATOM_FP4_E2M1]
-        if allow_lut_atoms: wire_leaves.append(OrthoWrap(RAD_FWHT64_BASIS, ca.ATOM_LUT4_16))
+        wire_link = ca.DirectedLink(0, 1, 1, max(0.1, float(lgbs)), max(0.0, float(llat)))
+        wire_pts = ca.solve_compositional_codec_dp(
+            wire_link, tensor_moments=spec.tensor_moments, partner_bases=partner_bases,
+            allow_high_prec_fallback=True, allow_lut_atoms=allow_lut_atoms, allow_residual_code=True,
+            depth_L=1, depth_idx=depth_idx, temperature=temperature, m=max(1, int(spec.m)), n=max(64, int(spec.n)), k=64,
+            max_lyapunov_shift=max_lyapunov_shift,
+        )
+        wire_leaves = [pt.expr.payload if isinstance(pt.expr, WireCodecExpr) else pt.expr for pt in wire_pts]
         cands = [WireCodecExpr(lv, lgbs, llat, bool(spec.pipelined), bool(spec.in_switch_reduce), RecurrentCarryCodec(lv, ca.ATOM_INT8, True, 64) if spec.error_feedback else None) for lv in wire_leaves]
     else:
         nt, kt = int(spec.n), int(spec.k)
         energies = [float(v) ** 2 for v in spec.channel_norms] if (spec.channel_norms and len(spec.channel_norms) == kt) else [10.0 / ((i + 1) ** 1.15) for i in range(kt)]
-        ranked = tuple(sorted(range(kt), key=lambda i: energies[i]))
-        basis = ca.antithetic_fwht64_basis(depth_idx) if depth_idx > 0 else RAD_FWHT64_BASIS
-        rm, rr = (RoundingMode.LDLQ_HESSIAN, "ldlq") if (allow_ldlq and (spec.has_hessian or spec.hessian_64 is not None)) else (RoundingMode.RTN, "rtn")
-        _g = (lambda ex: DiagonalGauge(ex, 0.5, True)) if spec.allow_diagonal_gauge else (lambda ex: ex)
-        lut4_i8 = StreamLutCode(bits_per_index=4, codebook_codomain="int8", dyadic_default=True, scale_fmt=ScaleFmt.PER_ROW_FP32)
-        lut2_i8 = StreamLutCode(bits_per_index=2, codebook_codomain="int8", dyadic_default=True, scale_fmt=ScaleFmt.PER_ROW_FP32)
-        i4, i6, i8, l4 = (_g(OrthoWrap(basis, a.with_rounding(rm))) for a in (ca.ATOM_INT4, ca.ATOM_INT6, ca.ATOM_INT8, ca.ATOM_LUT4_16))
-        sl4, sl2, fp4, fp8 = _g(OrthoWrap(basis, lut4_i8)), _g(OrthoWrap(basis, lut2_i8)), _g(ca.ATOM_FP4_E2M1.with_rounding(rm)), _g(ca.ATOM_FP8_E4M3.with_rounding(rm))
-        hp_w: CodecExpr = fp8 if node.supports_mma(HwOperand.FP8) else ca.ATOM_WIRE_BF16
-        leaves: list[CodecExpr] = [ca.ATOM_INT4.with_rounding(rm), i4, *([lut4_i8, sl4, lut2_i8, sl2, l4] if allow_lut_atoms else []), fp4, _g(OrthoWrap(basis, ca.ATOM_FP4_E2M1.with_rounding(rm))), ca.ATOM_INT6.with_rounding(rm), i6, fp8, _g(OrthoWrap(basis, ca.ATOM_FP8_E4M3.with_rounding(rm))), ca.ATOM_INT8.with_rounding(rm), i8]
-        cands = list(leaves) + [SparseOutlierSplit(ko, 64, hp_w, lv) for ko in (1, 2, 4) for lv in leaves]
-        s_i4, s_l4, s_i6 = SparseOutlierSplit(2, 64, hp_w, i4), SparseOutlierSplit(2, 64, hp_w, l4), SparseOutlierSplit(2, 64, hp_w, i6)
-        if min(nt, kt) >= 128:
-            cands.extend(ResidualCode(bc, ca.ATOM_INT8, r, nt, kt, True) for bc in ([fp4, i4, s_i4, i6, s_i6] + ([sl4, l4, s_l4] if allow_lut_atoms else [])) for r in (16, 32) if r * 4 < min(nt, kt))
-            cands.append(ResidualCode(fp4, fp8, 0, nt, kt, True))
-        if spec.allow_subspace_split and kt >= 256:
-            cands.extend(SubspaceSplitSum(r, kt, hp_w, comp) for r in (16, 32, 64) if r * 8 <= kt for comp in (i4, s_i4, l4, s_l4, i6, s_i6, fp4))
-        if kt >= 128 and (kt % 64) == 0:
-            bulks = [ca.ATOM_INT4.with_rounding(rm), i4, s_i4, fp4] + ([lut4_i8, sl4, lut2_i8, sl2, l4, s_l4] if allow_lut_atoms else [])
-            for khp in (64, 128):
-                if khp >= kt: continue
-                for mf in (0.0, 0.125, 0.25):
-                    kmid, kblk = (int((kt - khp) * mf) // 64) * 64, ((kt - khp - (int((kt - khp) * mf) // 64) * 64) // 64) * 64
-                    khpe = kt - kblk - kmid
-                    if kblk > 0 and (kmid > 0 or khpe > 0):
-                        for bc in bulks:
-                            if kmid <= 0: cands.append(BlockSplitSum((BlockStratum("hi", khpe, hp_w), BlockStratum("bulk", kblk, bc)), ranked, kt))
-                            else: cands.extend(BlockSplitSum((*((BlockStratum("hi", khpe, hp_w),) if khpe > 0 else ()), BlockStratum("mid", kmid, mc), BlockStratum("bulk", kblk, bc)), ranked, kt) for mc in (i6, s_i6, fp8, i8) if ca.effective_bpe(mc) > ca.effective_bpe(bc))
+        use_l = bool(allow_ldlq and (spec.has_hessian or spec.hessian_64 is not None))
+        rr = "ldlq" if use_l else "rtn"
+        cands = [pt.expr for pt in ca.solve_compositional_codec_dp(
+            node, channel_energies=energies, tensor_moments=spec.tensor_moments, partner_bases=partner_bases,
+            allow_high_prec_fallback=True, allow_ldlq=use_l, allow_lut_atoms=allow_lut_atoms,
+            allow_diagonal_gauge=spec.allow_diagonal_gauge, allow_residual_code=True,
+            allow_subspace_split=spec.allow_subspace_split, allow_mixed_radix=True,
+            depth_L=depth_L, depth_idx=depth_idx, temperature=temperature, m=int(spec.m), n=nt, k=kt,
+            max_lyapunov_shift=max_lyapunov_shift,
+        )]
     pts, stable = [], []
     for ex in cands:
         mom = ca.evaluate_operator_moments(ex, channel_energies=energies, tensor_moments=spec.tensor_moments, partner_bases=partner_bases)
@@ -472,7 +460,8 @@ def extract_codec_pack_spec(expr: CodecExpr, *, has_hessian: bool | None = None)
         return {"kind": "wcodec", "expr": expr, "codec_desc": d, "base_expr": expr, "codec_label": expr.label(), "depth_idx": d.walsh_row, **base_kw}
     cur = expr.unwrap_transforms().core
     if isinstance(cur, BlockSplitSum):
-        return {"kind": "block_split", "expr": cur, "codec_desc": ca.lower_expr_to_descriptor(cur.strata[0].codec) if cur.strata else None, "base_expr": cur.strata[0].codec if cur.strata else cur, "codec_label": cur.label(), "depth_idx": depth_idx, **base_kw}
+        strata_descs = tuple((s.name, int(s.width), ca.lower_expr_to_descriptor(s.codec), s.codec) for s in cur.strata if int(s.width) > 0)
+        return {"kind": "block_split", "expr": cur, "codec_desc": strata_descs[0][2] if strata_descs else None, "base_expr": strata_descs[0][3] if strata_descs else cur, "strata_specs": strata_descs, "codec_label": cur.label(), "depth_idx": depth_idx, **base_kw}
     if isinstance(cur, RecurrentCarryCodec):
         bd, cd = ca.lower_expr_to_descriptor(cur.base), ca.lower_expr_to_descriptor(cur.carry)
         return {"kind": "recurrent_carry", "expr": cur, "codec_desc": bd, "carry_desc": cd, "base_expr": cur.base, "carry_expr": cur.carry, "codec_label": cur.label(), "depth_idx": bd.walsh_row if bd else depth_idx, **base_kw}
@@ -619,6 +608,17 @@ def _pack_streams_recursive(wf: torch.Tensor, expr: CodecExpr, pfx: str, out: di
     if isinstance(expr, ca.RecurrentCarryCodec):
         b_hat = _pack_streams_recursive(wf, expr.base, f"{pfx}base_", out, absorb_fwht64=absorb_fwht64)
         return b_hat + _pack_streams_recursive(wf - b_hat, expr.carry, f"{pfx}carry_", out, absorb_fwht64=absorb_fwht64)
+    if isinstance(expr, ca.MixedRadixPack):
+        cp, bw, qmax = max(1, int(expr.col_pack)), int(expr.base_w), max(1, int(expr.q_w_max))
+        if (n % cp) != 0:
+            raise ValueError(f"MixedRadixPack col_pack={cp} must divide N={n}")
+        sc = (wf.abs().amax(dim=-1) / float(qmax)).clamp_min(1e-7)
+        q = torch.round(wf / sc.unsqueeze(-1)).clamp(-qmax, qmax).to(torch.int32)
+        pk = torch.zeros((n // cp, k), dtype=torch.int32, device=wf.device)
+        for v in range(cp):
+            pk = pk + q[v::cp, :] * (bw ** v)
+        out[f"{pfx}data"], out[f"{pfx}rscale"] = pk.clamp(-128, 127).to(torch.int8).contiguous(), sc.to(torch.float32).contiguous()
+        return q.float() * sc.unsqueeze(-1)
     if isinstance(expr, ca.CodecAtom):
         ak = expr.kind
         if ak == AtomKind.ZERO: return torch.zeros_like(wf)
@@ -683,7 +683,7 @@ def pack_codec_streams_for_micro_ir(weight: torch.Tensor, expr: CodecExpr, *, al
 
 def _needs_micro_ir_stream_pack(cexpr: CodecExpr) -> bool:
     unw = (cexpr.payload if isinstance(cexpr, ca.WireCodecExpr) else cexpr).unwrap_transforms()
-    if any(not g.folded_into_norm for g in unw.gauges) or isinstance(unw.core, (ca.BlockSplitSum, ca.SparseOutlierSplit, ca.StreamLutCode, ca.ResidualCode, ca.SubspaceSplitSum, ca.RecurrentCarryCodec)):
+    if any(not g.folded_into_norm for g in unw.gauges) or isinstance(unw.core, (ca.BlockSplitSum, ca.SparseOutlierSplit, ca.StreamLutCode, ca.ResidualCode, ca.SubspaceSplitSum, ca.RecurrentCarryCodec, ca.MixedRadixPack)):
         return True
     if isinstance(unw.core, ca.CodecAtom) and unw.core.kind in (AtomKind.ZERO, AtomKind.INT8): return unw.core.kind == AtomKind.INT8
     return ca.effective_bpe(cexpr) < 8.0

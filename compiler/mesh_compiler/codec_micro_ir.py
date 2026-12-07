@@ -85,9 +85,21 @@ class SliceStratumOp:
     @property
     def out(self) -> str: return self.dst
 
+@dataclass(frozen=True)
+class RadixPackOp:
+    out: str; src: str; out_buf: str; scale_buf: str | None
+    row_pack: int = 1; col_pack: int = 2; base_a: int = 1; base_w: int = 64
+    q_a_max: int = 1; q_w_max: int = 1; k_window: int = 64
+
+@dataclass(frozen=True)
+class RadixUnpackOp:
+    out: str; src: str; row_pack: int = 1; col_pack: int = 2; base_a: int = 1; base_w: int = 64
+    slot_u: int = 0; slot_v: int = 0
+
 CodecMicroOp = (
     LoadBitsOp | DequantAtomOp | ScaleApplyOp | DiagonalGaugeOp | OrthoTransformOp
     | CombineStrataOp | QuantEncodeOp | SparseSelectOp | ResidualSubOp | SliceStratumOp
+    | RadixPackOp | RadixUnpackOp
 )
 
 @dataclass(frozen=True)
@@ -345,7 +357,12 @@ class _LowerBuilder:
 
     def lower_encode(self, expr: CodecExpr, src: str, pfx: str = "", *, need_recon: bool = False) -> str:
         if isinstance(expr, WireCodecExpr): return self.lower_encode(expr.payload, src, pfx, need_recon=need_recon)
-        if isinstance(expr, MixedRadixPack): return self.lower_encode(expr.inner, src, pfx, need_recon=need_recon)
+        if isinstance(expr, MixedRadixPack):
+            ob, sb, ro = f"{pfx}data", f"{pfx}rscale", self.next_ssa("rpack")
+            self.add_output(BufferSpec(ob, "i8", "output", 64, read_only=False))
+            self.add_output(BufferSpec(sb, "f32", "row_scale", 4, read_only=False))
+            self.ops.append(RadixPackOp(ro, src, ob, sb, int(expr.row_pack), int(expr.col_pack), int(expr.base_a), int(expr.base_w), int(expr.q_a_max), int(expr.q_w_max), int(expr.k_window)))
+            return ro
         if isinstance(expr, OrthoWrap):
             rec = self.lower_encode(expr.inner, self._emit_ortho(expr, src, is_encode=True), pfx, need_recon=need_recon)
             return self._emit_ortho(expr, rec, is_encode=False) if need_recon else rec
@@ -658,6 +675,14 @@ class CodecAirVisitor:
                     f"  %{q}_bge = icmp uge i32 %{p}_lane2_1, {lo}\n  %{q}_blt = icmp ult i32 %{p}_lane2_1, {hi}\n  %{q}_bin = and i1 %{q}_bge, %{q}_blt\n  %{q}_b = select i1 %{q}_bin, float {sb}, float 0.000000e+00"
                 )
                 ssa[op.dst] = (f"%{q}_a", f"%{q}_b")
+            elif isinstance(op, RadixPackOp):
+                ssa[op.out] = self._qenc(QuantEncodeOp(op.out, op.src, op.out_buf, op.scale_buf, "INT8", "f32" if op.scale_buf else "none", 8, "byte", 64), ssa[op.src], p, q, out)
+            elif isinstance(op, RadixUnpackOp):
+                sa, sb = ssa[op.src]
+                wt = float(int(op.base_a) ** int(op.slot_u) * int(op.base_w) ** int(op.slot_v))
+                inv_w = _air_f32_hex(1.0 / max(1.0, wt))
+                out.append(f"  %{q}_ra = fmul fast float {sa}, {inv_w}\n  %{q}_rb = fmul fast float {sb}, {inv_w}")
+                ssa[op.out] = (f"%{q}_ra", f"%{q}_rb")
         if self.codomain == "i8":
             ra, rb = ssa.get(prog.result_ssa, ("0", "0"))
             out.append(f"  %{p}_out_i8a = add i8 {ra}, 0\n  %{p}_out_i8b = add i8 {rb}, 0")
@@ -1469,6 +1494,13 @@ class CodecCStyleVisitor:
                         shs = " << 16u" if ak == "BF16" else ""
                         lines.append(f"    union {{ uint32_t i; float f; }} {op.out}_ua{{ {sa}{shs} }}, {op.out}_ub{{ {sb}{shs} }};\n    float {va} = {op.out}_ua.f, {vb} = {op.out}_ub.f;")
                     elif ak in ("LUT16", "LUT_I8") and op.lut_buf: lines.append(f"    float {va} = float({op.lut_buf}[{i0_c}]), {vb} = float({op.lut_buf}[{i1_c}]);")
+                    elif ak in ("LUT16", "LUT_I8") and not op.lut_buf:
+                        if int(op.lut_entries) <= 4:
+                            m0, m1 = _LLOYD_MAX_G4_MAG
+                            lines.append(f"    auto {op.out}_l4 = [](uint32_t c) -> float {{ float v = ((c & 1u) == 0u || c == 3u) ? {m1}f : {m0}f; return (c < 2u) ? -v : v; }};\n    float {va} = {op.out}_l4({sa}), {vb} = {op.out}_l4({sb});")
+                        else:
+                            mags = ", ".join(f"{x}f" for x in _LLOYD_MAX_G16_MAG)
+                            lines.append(f"    const float {op.out}_m[8] = {{ {mags} }};\n    auto {op.out}_l16 = [&](uint32_t c) -> float {{ uint32_t idx = (c < 8u) ? (7u - c) : (c - 8u); float v = {op.out}_m[idx & 7u]; return (c < 8u) ? -v : v; }};\n    float {va} = {op.out}_l16({sa}), {vb} = {op.out}_l16({sb});")
                     else: lines.append(f"    float {va} = float((int32_t){sa}), {vb} = float((int32_t){sb});")
                 vmap[op.out] = (va, vb)
             elif isinstance(op, ScaleApplyOp):
@@ -1520,15 +1552,146 @@ class CodecCStyleVisitor:
                         else:
                             vexpr = f"{op.sparse_val_buf}[{si}]" if svdt == "f32" else (f"float((int8_t){op.sparse_val_buf}[{si}])" if svdt == "i8" else (f"fp8_e4m3_to_f32({op.sparse_val_buf}[{si}])" if svdt == "fp8" else (f"__uint_as_float(((uint32_t){op.sparse_val_buf}[{si}]) << 16u)" if self.lang == "cuda" else f"as_type<float>(((uint32_t){op.sparse_val_buf}[{si}]) << 16u)")))
                             lines.append(f"    {{ uint32_t _si = (uint32_t){op.sparse_idx_buf}[{si}]; float _sv = {vexpr}; if (_si == lane * 2u) {va} += _sv; if (_si == lane * 2u + 1u) {vb} += _sv; }}")
+                elif op.op == "fma" and len(srcs) >= 2 and op.residual_scale_buf:
+                    if is_i8:
+                        lines.append(f"    int32_t {op.out}_sa = (int32_t){srcs[0][0]} + (int32_t)rintf(float({srcs[1][0]}) * {op.residual_scale_buf}[0]), {op.out}_sb = (int32_t){srcs[0][1]} + (int32_t)rintf(float({srcs[1][1]}) * {op.residual_scale_buf}[0]);\n    int8_t {va} = (int8_t)max(-127, min(127, {op.out}_sa)), {vb} = (int8_t)max(-127, min(127, {op.out}_sb));")
+                    else:
+                        lines.append(f"    float {va} = {srcs[0][0]} + {srcs[1][0]} * {op.residual_scale_buf}[0], {vb} = {srcs[0][1]} + {srcs[1][1]} * {op.residual_scale_buf}[0];")
+                elif is_i8 and op.saturate_i8:
+                    sa_s = " + ".join(f"(int32_t){s[0]}" for s in srcs) or "0"
+                    sb_s = " + ".join(f"(int32_t){s[1]}" for s in srcs) or "0"
+                    lines.append(f"    int8_t {va} = (int8_t)max(-127, min(127, {sa_s})), {vb} = (int8_t)max(-127, min(127, {sb_s}));")
                 else: lines.append(f"    {out_ty} {va} = ({out_ty})({' + '.join(s[0] for s in srcs) or '0'}), {vb} = ({out_ty})({' + '.join(s[1] for s in srcs) or '0'});")
+                vmap[op.out] = (va, vb)
+            elif isinstance(op, SparseSelectOp):
+                sa, sb = vmap[op.src]
+                k_out, svdt = int(op.sparse_k), op.val_dtype
+                lines.append(f"    float {va} = {sa}, {vb} = {sb};")
+                for ki in range(k_out):
+                    lines.append(
+                        f"    {{ float _aa = fabsf({va}), _ab = fabsf({vb}); float _bm = (_ab > _aa) ? _ab : _aa; uint32_t _bi = (_ab > _aa) ? (lane * 2u + 1u) : (lane * 2u); float _bv = (_ab > _aa) ? {vb} : {va};\n"
+                        + "".join(f"      {{ float _om = {shfl('_bm', m)}; uint32_t _oi = {shfl('_bi', m)}; float _ov = {shfl('_bv', m)}; if (_om > _bm || (_om == _bm && _oi < _bi)) {{ _bm = _om; _bi = _oi; _bv = _ov; }} }}\n" for m in (16, 8, 4, 2, 1))
+                        + f"      if (lane == 0u) {{ {op.idx_buf}[{ki}] = (uint8_t)_bi; "
+                        + (f"{op.val_buf}[{ki}] = _bv;" if svdt == "f32" else (f"{op.val_buf}[{ki}] = (int8_t)max(-127, min(127, (int)rintf(_bv)));" if svdt == "i8" else (f"union {{ float f; uint32_t i; }} _cu{{ _bv }}; uint32_t _r = _cu.i + 0x7FFFu + ((_cu.i >> 16u) & 1u); {op.val_buf}[{ki}] = (uint16_t)(_r >> 16u);")))
+                        + f" }}\n      if (_bi == lane * 2u) {va} = 0.0f; if (_bi == lane * 2u + 1u) {vb} = 0.0f; }}"
+                    )
                 vmap[op.out] = (va, vb)
             elif isinstance(op, QuantEncodeOp):
                 sa, sb = vmap[op.src]
-                if op.packing in ("u16", "u32"):
-                    cast = "(uint16_t)({x} >> 16u)" if op.packing == "u16" else "{x}"
-                    lines.append(f"    union {{ float f; uint32_t i; }} {op.out}_a{{ {sa} }}, {op.out}_b{{ {sb} }};\n    {op.out_buf}[lane * 2u] = {cast.format(x=f'{op.out}_a.i')}; {op.out_buf}[lane * 2u + 1u] = {cast.format(x=f'{op.out}_b.i')};")
-                else: lines.append(f"    {op.out_buf}[lane * 2u] = (uint8_t)(int8_t){sa}; {op.out_buf}[lane * 2u + 1u] = (uint8_t)(int8_t){sb};")
-                vmap[op.out] = (sa, sb)
+                ak, pk, q = op.atom_kind.upper(), op.packing, op.out
+                if ak == "BF16" or pk == "u16":
+                    lines.append(
+                        f"    union {{ float f; uint32_t i; }} {q}_ua{{ {sa} }}, {q}_ub{{ {sb} }};\n"
+                        f"    uint32_t {q}_ra = ({q}_ua.i + 0x7FFFu + (({q}_ua.i >> 16u) & 1u)) >> 16u, {q}_rb = ({q}_ub.i + 0x7FFFu + (({q}_ub.i >> 16u) & 1u)) >> 16u;\n"
+                        f"    {op.out_buf}[lane * 2u] = (uint16_t){q}_ra; {op.out_buf}[lane * 2u + 1u] = (uint16_t){q}_rb;\n"
+                        f"    union {{ uint32_t i; float f; }} {q}_fa{{ {q}_ra << 16u }}, {q}_fb{{ {q}_rb << 16u }};\n"
+                        f"    float {va} = {q}_fa.f, {vb} = {q}_fb.f;"
+                    )
+                elif ak == "FP32" or pk == "u32":
+                    lines.append(
+                        f"    union {{ float f; uint32_t i; }} {q}_ua{{ {sa} }}, {q}_ub{{ {sb} }};\n"
+                        f"    {op.out_buf}[lane * 2u] = {q}_ua.i; {op.out_buf}[lane * 2u + 1u] = {q}_ub.i;\n"
+                        f"    float {va} = {sa}, {vb} = {sb};"
+                    )
+                elif ak in ("LUT16", "LUT_I8"):
+                    lines.append(f"    float {q}_ss = ({sa}) * ({sa}) + ({sb}) * ({sb});")
+                    for m in (16, 8, 4, 2, 1):
+                        lines.append(f"    {q}_ss += {shfl(f'{q}_ss', m)};")
+                    lines.append(f"    float {q}_rms = fmaxf(sqrtf({q}_ss * 0.015625f), 1e-7f), {q}_inv = 1.0f / {q}_rms;")
+                    if op.scale_buf:
+                        sc_st = f"*reinterpret_cast<__half*>(&{op.scale_buf}[0]) = __float2half({q}_rms);" if (op.scale_fmt == "fp16" and self.lang == "cuda") else (f"{op.scale_buf}[0] = half({q}_rms);" if op.scale_fmt == "fp16" else f"{op.scale_buf}[0] = {q}_rms;")
+                        lines.append(f"    if (lane == 0u) {{ {sc_st} }}")
+                    if int(op.lut_entries) <= 4:
+                        m0, m1 = _LLOYD_MAX_G4_MAG
+                        lines.append(
+                            f"    auto {q}_q4 = [&](float x, float& rec) -> uint32_t {{ float z = x * {q}_inv, az = fabsf(z); bool hi = az >= {_LLOYD_MAX_G4_MID}f; uint32_t c = (z < 0.0f) ? (hi ? 0u : 1u) : (hi ? 3u : 2u); float rv = hi ? {m1}f : {m0}f; rec = ((z < 0.0f) ? -rv : rv) * {q}_rms; return c; }};\n"
+                            f"    float {va} = 0.0f, {vb} = 0.0f; uint32_t {q}_c0 = {q}_q4({sa}, {va}), {q}_c1 = {q}_q4({sb}, {vb});\n"
+                            f"    uint32_t {q}_p4 = ({q}_c0 & 3u) | (({q}_c1 & 3u) << 2u), {q}_pn = {shfl(f'{q}_p4', 1)};\n"
+                            f"    if ((lane & 1u) == 0u) {op.out_buf}[lane >> 1u] = (uint8_t)({q}_p4 | ({q}_pn << 4u));"
+                        )
+                    else:
+                        mags = ", ".join(f"{x}f" for x in _LLOYD_MAX_G16_MAG)
+                        mids = ", ".join(f"{x}f" for x in _LLOYD_MAX_G16_MID)
+                        lines.append(
+                            f"    const float {q}_mg[8] = {{ {mags} }}, {q}_md[7] = {{ {mids} }};\n"
+                            f"    auto {q}_q16 = [&](float x, float& rec) -> uint32_t {{ float z = x * {q}_inv, az = fabsf(z); uint32_t idx = 0u; for (uint32_t i = 0u; i < 7u; ++i) idx += (az >= {q}_md[i]) ? 1u : 0u; rec = ((z < 0.0f) ? -{q}_mg[idx] : {q}_mg[idx]) * {q}_rms; return (z < 0.0f) ? (7u - idx) : (8u + idx); }};\n"
+                            f"    float {va} = 0.0f, {vb} = 0.0f; uint32_t {q}_c0 = {q}_q16({sa}, {va}), {q}_c1 = {q}_q16({sb}, {vb});\n"
+                            f"    {op.out_buf}[lane] = (uint8_t)(({q}_c0 & 0xFu) | (({q}_c1 & 0xFu) << 4u));"
+                        )
+                elif ak in ("INT8", "INT6", "INT4"):
+                    qmax = 127.0 if ak == "INT8" else (31.0 if ak == "INT6" else 7.0)
+                    lines.append(f"    float {q}_mx = fmaxf(fabsf({sa}), fabsf({sb}));")
+                    for m in (16, 8, 4, 2, 1):
+                        lines.append(f"    {q}_mx = fmaxf({q}_mx, {shfl(f'{q}_mx', m)});")
+                    lines.append(f"    float {q}_sc = fmaxf({q}_mx / {qmax}f, 1e-7f), {q}_inv = 1.0f / {q}_sc;")
+                    if op.scale_buf:
+                        sc_st = f"*reinterpret_cast<__half*>(&{op.scale_buf}[0]) = __float2half({q}_sc);" if (op.scale_fmt == "fp16" and self.lang == "cuda") else (f"{op.scale_buf}[0] = half({q}_sc);" if op.scale_fmt == "fp16" else f"{op.scale_buf}[0] = {q}_sc;")
+                        lines.append(f"    if (lane == 0u) {{ {sc_st} }}")
+                    lines.append(
+                        f"    int32_t {q}_i0 = max(-{int(qmax)}, min({int(qmax)}, (int32_t)rintf({sa} * {q}_inv))), {q}_i1 = max(-{int(qmax)}, min({int(qmax)}, (int32_t)rintf({sb} * {q}_inv)));\n"
+                        f"    float {va} = float({q}_i0) * {q}_sc, {vb} = float({q}_i1) * {q}_sc;"
+                    )
+                    if ak == "INT8":
+                        lines.append(f"    {op.out_buf}[lane * 2u] = (uint8_t)(int8_t){q}_i0; {op.out_buf}[lane * 2u + 1u] = (uint8_t)(int8_t){q}_i1;")
+                    elif ak == "INT4":
+                        lines.append(f"    {op.out_buf}[lane] = (uint8_t)((((uint32_t){q}_i0) & 0xFu) | ((((uint32_t){q}_i1) & 0xFu) << 4u));")
+                    else:
+                        lines.append(
+                            f"    uint32_t {q}_p12 = (((uint32_t)({q}_i0 + 31)) & 63u) | ((((uint32_t)({q}_i1 + 31)) & 63u) << 6u);\n"
+                            f"    uint32_t {q}_gl = lane & 7u, {q}_gb = (lane >> 3u) * 3u;\n"
+                            f"    uint32_t {q}_x1 = {shfl(f'{q}_p12', 1)}, {q}_x2 = {shfl(f'{q}_p12', 2)}, {q}_x3 = {shfl(f'{q}_p12', 3)};\n"
+                            f"    uint32_t {q}_p2 = {q}_x2;\n"
+                            f"    if ({q}_gl == 0u) {{ {op.out_buf}[{q}_gb] = {q}_p12 | ({q}_x1 << 12u) | (({q}_p2 & 0xFFu) << 24u); }}\n"
+                            f"    if ({q}_gl == 3u) {{ uint32_t _p2 = {q}_x1, _p4 = {shfl(f'{q}_p12', 7)}, _p5 = {shfl(f'{q}_p12', 6)}; {op.out_buf}[{q}_gb + 1u] = (_p2 >> 8u) | ({q}_p12 << 4u) | (_p4 << 16u) | ((_p5 & 0xFu) << 28u); }}\n"
+                            f"    if ({q}_gl == 6u) {{ uint32_t _p5 = {q}_x3, _p7 = {q}_x1; {op.out_buf}[{q}_gb + 2u] = (_p5 >> 4u) | ({q}_p12 << 8u) | (_p7 << 20u); }}"
+                        )
+                elif ak == "NVFP4":
+                    lines.append(f"    float {q}_mx = fmaxf(fabsf({sa}), fabsf({sb}));")
+                    for m in (4, 2, 1):
+                        lines.append(f"    {q}_mx = fmaxf({q}_mx, {shfl(f'{q}_mx', m)});")
+                    lines.append(
+                        f"    float {q}_sc = fmaxf({q}_mx / 6.0f, 1e-7f), {q}_inv = 1.0f / {q}_sc;\n"
+                        f"    auto {q}_fp4 = [&](float x, float& rec) -> uint32_t {{ float z = x * {q}_inv, az = fabsf(z); uint32_t mag = (az > 0.25f) + (az >= 0.75f) + (az > 1.25f) + (az >= 1.75f) + (az > 2.5f) + (az >= 3.5f) + (az > 5.0f); float rv = 0.5f * float((0xC8643210u >> (mag * 4u)) & 0xFu); rec = ((z < 0.0f) ? -rv : rv) * {q}_sc; return ((z < 0.0f) ? 8u : 0u) | mag; }};\n"
+                        f"    float {va} = 0.0f, {vb} = 0.0f; uint32_t {q}_n0 = {q}_fp4({sa}, {va}), {q}_n1 = {q}_fp4({sb}, {vb});\n"
+                        f"    {op.out_buf}[lane] = (uint8_t)(({q}_n0 & 0xFu) | (({q}_n1 & 0xFu) << 4u));"
+                    )
+                    if op.scale_buf:
+                        lines.append(f"    if ((lane & 7u) == 0u) {{ union {{ float f; uint32_t i; }} _su{{ fminf({q}_sc, 448.0f) }}; uint32_t _e = ((_su.i >> 23u) & 0xFFu); uint32_t _e4 = (_e > 120u) ? min(15u, _e - 120u) : 0u; uint32_t _m3 = (_su.i >> 20u) & 7u; {op.scale_buf}[lane >> 3u] = (uint8_t)((_e4 << 3u) | _m3); }}")
+                elif ak == "MXFP8":
+                    lines.append(f"    float {q}_mx = fmaxf(fabsf({sa}), fabsf({sb}));")
+                    for m in (8, 4, 2, 1):
+                        lines.append(f"    {q}_mx = fmaxf({q}_mx, {shfl(f'{q}_mx', m)});")
+                    lines.append(
+                        f"    union {{ float f; uint32_t i; }} {q}_mu{{ fmaxf({q}_mx / 448.0f, 1e-12f) }}; uint32_t {q}_e8 = min(254u, (({q}_mu.i >> 23u) & 0xFFu) + 1u);\n"
+                        f"    union {{ uint32_t i; float f; }} {q}_su{{ {q}_e8 << 23u }}; float {q}_sc = {q}_su.f, {q}_inv = 1.0f / {q}_sc;\n"
+                        f"    auto {q}_f8 = [&](float x, float& rec) -> uint8_t {{ float z = fmaxf(-448.0f, fminf(448.0f, x * {q}_inv)); union {{ float f; uint32_t i; }} zu{{ z }}; uint32_t sg = (zu.i >> 24u) & 0x80u, e = (zu.i >> 23u) & 0xFFu, m3 = (zu.i >> 20u) & 7u; uint32_t e4 = (e > 120u) ? min(15u, e - 120u) : 0u; uint8_t c = (uint8_t)(sg | (e4 << 3u) | m3); rec = z * {q}_sc; return c; }};\n"
+                        f"    float {va} = 0.0f, {vb} = 0.0f; {op.out_buf}[lane * 2u] = {q}_f8({sa}, {va}); {op.out_buf}[lane * 2u + 1u] = {q}_f8({sb}, {vb});"
+                    )
+                    if op.scale_buf:
+                        lines.append(f"    if ((lane & 15u) == 0u) {op.scale_buf}[lane >> 4u] = (uint8_t){q}_e8;")
+                else:
+                    lines.append(f"    {op.out_buf}[lane * 2u] = (uint8_t)(int8_t){sa}; {op.out_buf}[lane * 2u + 1u] = (uint8_t)(int8_t){sb};\n    float {va} = {sa}, {vb} = {sb};")
+                vmap[op.out] = (va, vb)
+            elif isinstance(op, RadixPackOp):
+                sa, sb = vmap[op.src]
+                q, qmax = op.out, float(max(1, int(op.q_w_max)))
+                lines.append(f"    float {q}_mx = fmaxf(fabsf({sa}), fabsf({sb}));")
+                for m in (16, 8, 4, 2, 1):
+                    lines.append(f"    {q}_mx = fmaxf({q}_mx, {shfl(f'{q}_mx', m)});")
+                lines.append(
+                    f"    float {q}_sc = fmaxf({q}_mx / {qmax}f, 1e-7f), {q}_inv = 1.0f / {q}_sc;\n"
+                    f"    int32_t {q}_i0 = max(-{int(qmax)}, min({int(qmax)}, (int32_t)rintf({sa} * {q}_inv))), {q}_i1 = max(-{int(qmax)}, min({int(qmax)}, (int32_t)rintf({sb} * {q}_inv)));\n"
+                    f"    {op.out_buf}[lane * 2u] = (int8_t){q}_i0; {op.out_buf}[lane * 2u + 1u] = (int8_t){q}_i1;\n"
+                    f"    float {va} = float({q}_i0) * {q}_sc, {vb} = float({q}_i1) * {q}_sc;"
+                )
+                if op.scale_buf:
+                    lines.append(f"    if (lane == 0u) {op.scale_buf}[0] = {q}_sc;")
+                vmap[op.out] = (va, vb)
+            elif isinstance(op, RadixUnpackOp):
+                sa, sb = vmap[op.src]
+                wt = float(int(op.base_a) ** int(op.slot_u) * int(op.base_w) ** int(op.slot_v))
+                lines.append(f"    float {va} = {sa} * {1.0 / max(1.0, wt)}f, {vb} = {sb} * {1.0 / max(1.0, wt)}f;")
+                vmap[op.out] = (va, vb)
             elif isinstance(op, ResidualSubOp):
                 (la, lb), (ra, rb) = vmap[op.lhs], vmap[op.rhs]
                 lines.append(f"    float {va} = {la} - {ra}, {vb} = {lb} - {rb};"); vmap[op.dst] = (va, vb)
@@ -1567,10 +1730,61 @@ def emit_codec_air_ssa(
 def emit_codec_cuda(prog: CodecMicroProgram, fn_name: str) -> str:
     return CodecCStyleVisitor("cuda", "f32").emit(prog, fn_name)
 
+
+def emit_codec_page_pack_cuda(expr: CodecExpr, fn_name: str, *, page_bytes: int = 4096, skip_fwht: bool = True) -> str:
+    """Emit a self-contained CUDA ``__device__`` 64-elem block page packer driven purely by ``codec_page_layout``."""
+    prog = lower_codec_expr(expr, direction="encode", skip_fwht=skip_fwht, wire_page_mode=True)
+    lay = codec_page_layout(prog, page_bytes=page_bytes)
+    inner_fn = f"{fn_name}_core"
+    core_src = CodecCStyleVisitor("cuda", "f32").emit(prog, inner_fn)
+    smap = lay.stream_map()
+    call_args = ["in_a", "in_b"]
+    ptr_lines: list[str] = []
+    for sp in prog.inputs:
+        call_args.append("0u" if sp.is_scalar else "nullptr")
+    for sp in prog.outputs:
+        dt, bb, off, _al = smap[sp.name]
+        cty = _C_DTYPE[dt]
+        ptr_lines.append(f"    {cty}* p_{sp.name} = reinterpret_cast<{cty}*>(page_base + {off}u + blk_idx * {bb}u);")
+        call_args.append(f"p_{sp.name}")
+    call_args.append("lane")
+    wrapper = (
+        f"__device__ __forceinline__ void {fn_name}(float in_a, float in_b, uint8_t* __restrict__ page_base, uint32_t blk_idx, uint32_t lane) {{\n"
+        + "\n".join(ptr_lines) + f"\n    {inner_fn}(" + ", ".join(call_args) + ");\n}\n"
+    )
+    return core_src + "\n" + wrapper
+
+
+def emit_codec_page_unpack_cuda(expr: CodecExpr, fn_name: str, *, page_bytes: int = 4096, skip_fwht: bool = True) -> str:
+    """Emit a self-contained CUDA ``__device__`` 64-elem block page unpacker driven purely by ``codec_page_layout``."""
+    enc_prog = lower_codec_expr(expr, direction="encode", skip_fwht=skip_fwht, wire_page_mode=True)
+    dec_prog = lower_codec_expr(expr, direction="decode", skip_fwht=skip_fwht, wire_page_mode=True)
+    lay = codec_page_layout(enc_prog, page_bytes=page_bytes)
+    inner_fn = f"{fn_name}_core"
+    core_src = CodecCStyleVisitor("cuda", "f32").emit(dec_prog, inner_fn)
+    smap = lay.stream_map()
+    call_args: list[str] = []
+    ptr_lines: list[str] = []
+    for sp in dec_prog.inputs:
+        if sp.is_scalar:
+            call_args.append("0u")
+        else:
+            dt, bb, off, _al = smap[sp.name]
+            cty = _C_DTYPE[dt]
+            ptr_lines.append(f"    const {cty}* p_{sp.name} = reinterpret_cast<const {cty}*>(page_base + {off}u + blk_idx * {bb}u);")
+            call_args.append(f"p_{sp.name}")
+    call_args.extend(["lane", "out_a", "out_b"])
+    wrapper = (
+        f"__device__ __forceinline__ void {fn_name}(const uint8_t* __restrict__ page_base, uint32_t blk_idx, uint32_t lane, float& out_a, float& out_b) {{\n"
+        + "\n".join(ptr_lines) + f"\n    {inner_fn}(" + ", ".join(call_args) + ");\n}\n"
+    )
+    return core_src + "\n" + wrapper
+
+
 __all__ = [
     "BufferSpec", "CodecAirVisitor", "CodecCStyleVisitor", "CodecMicroOp", "CodecMicroProgram",
     "CodecPageLayout", "CombineStrataOp", "DequantAtomOp", "DiagonalGaugeOp", "LoadBitsOp", "OrthoTransformOp",
-    "QuantEncodeOp", "ResidualSubOp", "ScaleApplyOp", "SliceStratumOp", "SparseSelectOp",
-    "codec_page_layout", "emit_codec_air_ssa", "emit_codec_cuda",
-    "lower_codec_expr",
+    "QuantEncodeOp", "RadixPackOp", "RadixUnpackOp", "ResidualSubOp", "ScaleApplyOp", "SliceStratumOp",
+    "SparseSelectOp", "codec_page_layout", "emit_codec_air_ssa", "emit_codec_cuda",
+    "emit_codec_page_pack_cuda", "emit_codec_page_unpack_cuda", "lower_codec_expr",
 ]

@@ -2539,6 +2539,71 @@ def get_default_sm120_jit_cache() -> Sm120JitCache:
         return _GLOBAL_JIT_CACHE
 
 
+def emit_sm120_wire_codec_kernels(
+    wire_codec: str | CodecExpr,
+    *,
+    page_bytes: int = 4096,
+    skip_fwht: bool = False,
+) -> tuple[Sm120JitKernelSource, Sm120JitKernelSource]:
+    """Emit SM120 CUDA wire-page pack & unpack kernels purely from ``CodecMicroIR`` + ``codec_page_layout``."""
+    from .codec_algebra import CodecExpr as _CE, codec_expr_to_wire_codec_name, infer_wire_codec_expr
+    from .codec_micro_ir import codec_page_layout, emit_codec_page_pack_cuda, emit_codec_page_unpack_cuda
+    expr = wire_codec if isinstance(wire_codec, _CE) else infer_wire_codec_expr(str(wire_codec))
+    wname = _sanitize_ident(codec_expr_to_wire_codec_name(expr))
+    lay = codec_page_layout(expr, page_bytes=page_bytes)
+    bpp = int(lay.blocks_per_page)
+    pk_fn, up_fn = f"sm120_wire_pack_{wname}", f"sm120_wire_unpack_{wname}"
+    pk_dev = emit_codec_page_pack_cuda(expr, f"{pk_fn}_blk", page_bytes=page_bytes, skip_fwht=skip_fwht)
+    up_dev = emit_codec_page_unpack_cuda(expr, f"{up_fn}_blk", page_bytes=page_bytes, skip_fwht=skip_fwht)
+    pk_body = "\n".join([
+        _NVRTC_TYPE_PRELUDE, _BF16_HELPERS, pk_dev,
+        f'extern "C" __global__ void __launch_bounds__(128)\n{pk_fn}(const uint16_t* __restrict__ X, uint8_t* __restrict__ PAGES, int32_t total_elems) {{',
+        f"    constexpr int BPP = {bpp}, PAGE_B = {int(page_bytes)};",
+        "    const int32_t pg = static_cast<int32_t>(blockIdx.x), warp = static_cast<int32_t>(threadIdx.x) >> 5, lane = static_cast<int32_t>(threadIdx.x) & 31;",
+        "    uint8_t* pg_ptr = PAGES + static_cast<int64_t>(pg) * PAGE_B;",
+        "    for (int32_t b = warp; b < BPP; b += 4) {",
+        "        const int64_t eb = (static_cast<int64_t>(pg) * BPP + b) * 64;",
+        "        const int64_t i0 = eb + lane * 2, i1 = i0 + 1;",
+        "        float a = (i0 < total_elems) ? bf16_to_f32(X[i0]) : 0.0f, bb = (i1 < total_elems) ? bf16_to_f32(X[i1]) : 0.0f;",
+        f"        {pk_fn}_blk(a, bb, pg_ptr, static_cast<uint32_t>(b), static_cast<uint32_t>(lane));",
+        "    }",
+        "}",
+    ]) + "\n"
+    up_body = "\n".join([
+        _NVRTC_TYPE_PRELUDE, _BF16_HELPERS, up_dev,
+        f'extern "C" __global__ void __launch_bounds__(128)\n{up_fn}(const uint8_t* __restrict__ PAGES, uint16_t* __restrict__ O, int32_t total_elems) {{',
+        f"    constexpr int BPP = {bpp}, PAGE_B = {int(page_bytes)};",
+        "    const int32_t pg = static_cast<int32_t>(blockIdx.x), warp = static_cast<int32_t>(threadIdx.x) >> 5, lane = static_cast<int32_t>(threadIdx.x) & 31;",
+        "    const uint8_t* pg_ptr = PAGES + static_cast<int64_t>(pg) * PAGE_B;",
+        "    for (int32_t b = warp; b < BPP; b += 4) {",
+        "        const int64_t eb = (static_cast<int64_t>(pg) * BPP + b) * 64;",
+        "        const int64_t i0 = eb + lane * 2, i1 = i0 + 1;",
+        "        float oa = 0.0f, ob = 0.0f;",
+        f"        {up_fn}_blk(pg_ptr, static_cast<uint32_t>(b), static_cast<uint32_t>(lane), oa, ob);",
+        "        if (i0 < total_elems) O[i0] = f32_to_bf16(oa);",
+        "        if (i1 < total_elems) O[i1] = f32_to_bf16(ob);",
+        "    }",
+        "}",
+    ]) + "\n"
+    pk_src = Sm120JitKernelSource(
+        kernel_name=pk_fn, cuda_source=pk_body, source_sha256=hashlib.sha256(pk_body.encode("utf-8")).hexdigest(),
+        program_kind="wire_pack", monoid_kind="overwrite", epilogue_ops=(),
+        param_names=("X", "PAGES", "total_elems"), param_ctypes=("ptr", "ptr", "i32"),
+        default_block=(128, 1, 1), smem_bytes=0, features=(f"wire_codec:{wname}", "codec_micro_ir"),
+        tile_config=(("wire_codec", wname), ("blocks_per_page", bpp), ("page_bytes", int(page_bytes))),
+        stage_role="wire_pack", output_param_names=("PAGES",), weight_param_names=(),
+    )
+    up_src = Sm120JitKernelSource(
+        kernel_name=up_fn, cuda_source=up_body, source_sha256=hashlib.sha256(up_body.encode("utf-8")).hexdigest(),
+        program_kind="wire_unpack", monoid_kind="overwrite", epilogue_ops=(),
+        param_names=("PAGES", "O", "total_elems"), param_ctypes=("ptr", "ptr", "i32"),
+        default_block=(128, 1, 1), smem_bytes=0, features=(f"wire_codec:{wname}", "codec_micro_ir"),
+        tile_config=(("wire_codec", wname), ("blocks_per_page", bpp), ("page_bytes", int(page_bytes))),
+        stage_role="wire_unpack", output_param_names=("O",), weight_param_names=(),
+    )
+    return pk_src, up_src
+
+
 __all__ = [
     "EpilogueOp",
     "ReduceNode",
@@ -2546,6 +2611,7 @@ __all__ = [
     "Sm120JitCache",
     "Sm120JitKernelSource",
     "TransferNode",
+    "emit_sm120_wire_codec_kernels",
     "get_default_sm120_jit_cache",
     "lower_chunked_c2_affine_scan_to_sm120_cuda",
     "lower_tile_monoid_to_sm120_cuda",

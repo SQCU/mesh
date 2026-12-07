@@ -2334,11 +2334,9 @@ def _rms_norm_common_meta(prog: TileMonoidProgram, tile_plan: ParetoTilePlan | N
 def _parse_streaming_ext_meta(meta: Mapping[str, Any], dim: int, label: str) -> tuple[tuple[int, int], int]:
     raw_rp = meta.get("radix_pack", (1, 1))
     rp = (int(raw_rp[0]), int(raw_rp[1])) if isinstance(raw_rp, (tuple, list)) and len(raw_rp) == 2 else (1, 1)
-    if rp not in ((1, 1), (2, 8)):
-        raise ValueError(f"{label} unsupported radix_pack={rp!r}; expected (1, 1) or (2, 8)")
+    if rp != (1, 1) and (rp[0] < 1 or rp[0] > 3 or rp[1] < 2 or rp[1] > 64):
+        raise ValueError(f"{label} unsupported radix_pack={rp!r}; expected (1, 1) or valid carry-free (row_pack, base_a)")
     k_hi = max(0, int(meta.get("outlier_split_k", 0) or 0))
-    if rp != (1, 1) and k_hi > 0:
-        raise ValueError(f"{label} cannot combine radix_pack={rp!r} with outlier_split_k={k_hi}")
     if k_hi > 0 and (k_hi >= dim or ((dim - k_hi) % 64) != 0):
         raise ValueError(f"{label} requires 0 < outlier_split_k < dim and (dim - outlier_split_k) % 64 == 0, got dim={dim}, outlier_split_k={k_hi}")
     return rp, k_hi
@@ -2355,14 +2353,18 @@ def _emit_wg_max_f32(em: _AirFuncEmitter, val: str, nsg: int, sm_mx: str, pfx: s
     return em.op(f"{pfx}_tot", f"call fast float @air.simd_max.f32(float {em.f32_sel(lt_m, m_raw, _F32_ZERO, f'{pfx}_mv')}) #15")
 
 
-def _emit_ternary_quant_pack_i8(em: _AirFuncEmitter, y0: str, inv_thr0: str, y1: str, inv_thr1: str, has_r1: str, pfx: str) -> tuple[str, str, str, str, str]:
+def _emit_ternary_quant_pack_i8(em: _AirFuncEmitter, y0: str, inv_thr0: str, y1: str, inv_thr1: str, has_r1: str, pfx: str, *, base_a: int = 8) -> tuple[str, str, str, str, str]:
     neg1, pos1 = _f32_llvm_hex(-1.0), _F32_ONE
     q0_f = em.op(f"{pfx}_q0f", f"call fast float @air.fast_clamp.f32(float {em.air_f32('fast_rint', em.f32_mul(y0, inv_thr0, f'{pfx}_s0'), pfx=f'{pfx}_r0')}, float {neg1}, float {pos1}) #11")
     q1_raw = em.op(f"{pfx}_q1r", f"call fast float @air.fast_clamp.f32(float {em.air_f32('fast_rint', em.f32_mul(y1, inv_thr1, f'{pfx}_s1'), pfx=f'{pfx}_r1')}, float {neg1}, float {pos1}) #11")
     q1_f = em.f32_sel(has_r1, q1_raw, _F32_ZERO, f"{pfx}_q1f")
     q0_i = em.op(f"{pfx}_q0i", f"call i8 @air.convert.s.i8.f.f32(float {q0_f}) #11")
     q1_i = em.op(f"{pfx}_q1i", f"call i8 @air.convert.s.i8.f.f32(float {q1_f}) #11")
-    q1_s = em.op(f"{pfx}_q1s", f"shl i8 {q1_i}, 3")
+    ba = max(2, int(base_a))
+    if (ba & (ba - 1)) == 0:
+        q1_s = em.op(f"{pfx}_q1s", f"shl i8 {q1_i}, {ba.bit_length() - 1}")
+    else:
+        q1_s = em.op(f"{pfx}_q1s", f"mul i8 {q1_i}, {ba}")
     pk = em.op(f"{pfx}_pk", f"add i8 {q0_i}, {q1_s}")
     return pk, q0_f, q1_f, em.air_f32("fast_fabs", q0_f, pfx=f"{pfx}_aq0"), em.air_f32("fast_fabs", q1_f, pfx=f"{pfx}_aq1")
 

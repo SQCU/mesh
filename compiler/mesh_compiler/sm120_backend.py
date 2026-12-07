@@ -406,7 +406,7 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
         self, graph_or_program: Any, *, min_snr_db: float = 28.0, use_cuda_graph: bool = True,
         sample_inputs: Sequence[torch.Tensor] | None = None, input_names: Sequence[str] | None = None,
         output_names: Sequence[str] | None = None, param_tensors: Mapping[str, torch.Tensor] | None = None,
-        packed_weights: Any = None, world_size: int = 1, rank: int = 0, wire_codec: str = "had6_pk",
+        packed_weights: Any = None, world_size: int = 1, rank: int = 0, wire_codec: str = "auto",
         page_table_plan: Any = None, program_id: str | None = None, shared_page_table_buf: torch.Tensor | None = None,
         peer_ipc_handles: Sequence[Any] | Mapping[int, Any] | None = None, peer_device_ids: Sequence[int] | None = None,
         peer_ptrs: Sequence[int] | Mapping[str, int] | None = None, node: NodeArch | None = None,
@@ -558,6 +558,8 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
         emit_join(join_mask | ((1 << (active_lanes[in_s] - 1)) if in_s in active_lanes else 0))
         raw_wc = solved_wc if solved_wc is not None else (getattr(tx, "wire_codec", None) or attrs.get("wire_codec", self.wire_codec_name))
         wc = str(getattr(raw_wc, "name", raw_wc))
+        if wc.strip().lower() in ("auto", "default", "none", ""):
+            wc = "bf16"
         raw_mon = getattr(tx, "monoid_kind", None) or getattr(tx, "monoid_op", None) or (getattr(tx.alg_op, "name", None) if hasattr(tx, "alg_op") else None) or attrs.get("monoid_kind", "c0_add")
         cid, mid = int(resolve_tile_wire_codec(wc, strict=True)), int(resolve_tile_monoid_op(str(getattr(raw_mon, "value", raw_mon)), strict=True))
         vc = int(getattr(tx, "vc_id", attrs.get("vc_id", op_idx)) or 0)
