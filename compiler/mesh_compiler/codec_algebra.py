@@ -9,12 +9,17 @@ transfers is a recursive ``CodecExpr`` lowering to a factorized 32-bit
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, replace
 from enum import Enum
-from typing import Any
+from typing import Any, TypeVar
 
-from .abi_schema import CODEC_DESC_MAGIC, AtomId, BasisKind, CodecDescriptor, LutKind, ScaleFmt, SparseDtype
+_T = TypeVar("_T")
+
+from .abi_schema import (
+    ATOM_SPECS, ATOM_SPEC_BY_NAME, CODEC_DESC_MAGIC, DYADIC_LUT2_I8, SPARSE_DTYPE_SPECS,
+    AtomId, BasisKind, CodecDescriptor, LutKind, ScaleFmt, SparseDtype,
+)
 from .algebra import ALG_C0_COMM
 from .basis_gauge_types import IDENTITY_BASIS, RAD_FWHT64_BASIS, OrthoBasis, OrthoKind
 from .hardware_model import CodecStructure, HwOperand, M5_ULTRA_NODE, NodeArch, derive_codec_bw, derive_local_linear_cost, get_node_arch
@@ -71,12 +76,21 @@ class EffectSpec:
     reads: tuple[str, ...] = (); writes: tuple[str, ...] = (); mutates: tuple[str, ...] = ()
     fence_scope: str = "NONE"; collective: CollectiveEffect | None = None; engine: str = "default"
 
+def collectives_share_communicator(c1: CollectiveEffect, c2: CollectiveEffect) -> bool:
+    """Canonical communicator overlap predicate (rank intersection, not exact set equality)."""
+    if c1.group_name and c2.group_name:
+        return c1.group_name == c2.group_name
+    if c1.group_ranks and c2.group_ranks:
+        return bool(set(c1.group_ranks) & set(c2.group_ranks))
+    return (not c1.group_name and not c1.group_ranks) or (not c2.group_name and not c2.group_ranks)
+
+
 def effects_conflict(a: EffectSpec, b: EffectSpec) -> bool:
     if {*a.writes, *a.mutates}.intersection(b.writes + b.mutates): return True
     if a.engine not in ("", "default") and a.engine == b.engine: return True
     x, y = a.collective, b.collective
     if x is None or y is None: return False
-    return (x.group_name == y.group_name) if (x.group_name and y.group_name) else bool(x.group_ranks and set(x.group_ranks) == set(y.group_ranks))
+    return collectives_share_communicator(x, y)
 
 @dataclass(frozen=True)
 class EquivalenceWitness:
@@ -125,6 +139,17 @@ class AtomKind(str, Enum):
     LUT4_16, RVQ_27B, BF16, FP32, ZERO, STREAM_LUT_I8 = "lut4_16", "rvq_27b", "bf16", "fp32", "zero", "stream_lut_i8"
 
 class _MicroIRMixin:
+    def children(self) -> tuple[CodecExpr, ...]: return ()
+    def walk(self) -> Iterator[CodecExpr]:
+        yield self  # type: ignore[misc]
+        for ch in self.children():
+            yield from ch.walk()
+    @property
+    def is_adjoint_tree(self) -> bool:
+        return any(bool(getattr(nd, "is_adjoint", False)) or (isinstance(nd, OrthoWrap) and bool(nd.is_transposed)) for nd in self.walk())
+    @property
+    def has_hadamard_basis(self) -> bool:
+        return any(b.is_hadamard for b in self.unwrap_transforms().ortho_bases)
     def to_micro_ir(self, *, direction: str = "decode", skip_fwht: bool = False) -> Any:
         return lower_to_micro_ir(self, direction=direction, skip_fwht=skip_fwht)  # type: ignore[arg-type]
     def unwrap_transforms(self) -> UnwrappedCodecExpr:
@@ -156,18 +181,21 @@ class CodecAtom(_MicroIRMixin):
     def best_hw_operand(self, node: NodeArch) -> HwOperand:
         return best if (best := node.best_mma_operand(self.supported_hw_operands())) is not None else (HwOperand.BF16 if node.supports_mma(HwOperand.BF16) else HwOperand.F32)
 
-ATOM_WIRE_BF16 = CodecAtom(AtomKind.BF16, 16.00, 48.0, 0.0, False)
-ATOM_FP32 = CodecAtom(AtomKind.FP32, 32.00, 140.0, 0.0, False)
-ATOM_INT8 = CodecAtom(AtomKind.INT8, 8.25, 44.5, 0.000562)
-ATOM_INT6 = CodecAtom(AtomKind.INT6, 6.25, 32.3, 0.007092)
-ATOM_INT4 = CodecAtom(AtomKind.INT4, 4.25, 19.35, 0.115249)
-ATOM_INT4_ASYM = CodecAtom(AtomKind.INT4_ASYM, 4.50, 22.80, 0.052000)
-ATOM_LUT4_16 = CodecAtom(AtomKind.LUT4_16, 4.25, 20.35, 0.032000, True)
-ATOM_RVQ_27B = CodecAtom(AtomKind.RVQ_27B, 3.75, 21.2, 0.055000, False)
-ATOM_FP8_E4M3 = CodecAtom(AtomKind.FP8_E4M3, 8.25, 33.2, 0.007179, False)
-ATOM_FP4_E2M1 = CodecAtom(AtomKind.FP4_E2M1, 4.50, 20.4, 0.106946, False)
-ATOM_ZERO = CodecAtom(AtomKind.ZERO, 0.0, 140.0, 0.0, True)
-DYADIC_LUT2_I8: tuple[int, int, int, int] = (-64, 0, 32, 64)
+def _atom_from_spec(kind: AtomKind) -> CodecAtom:
+    sp = ATOM_SPEC_BY_NAME[kind.value]
+    return CodecAtom(kind, sp.nominal_bpe, sp.nominal_snr_db, sp.nominal_kl_weight, sp.is_orthogonal_friendly)
+
+ATOM_WIRE_BF16 = _atom_from_spec(AtomKind.BF16)
+ATOM_FP32 = _atom_from_spec(AtomKind.FP32)
+ATOM_INT8 = _atom_from_spec(AtomKind.INT8)
+ATOM_INT6 = _atom_from_spec(AtomKind.INT6)
+ATOM_INT4 = _atom_from_spec(AtomKind.INT4)
+ATOM_INT4_ASYM = _atom_from_spec(AtomKind.INT4_ASYM)
+ATOM_LUT4_16 = _atom_from_spec(AtomKind.LUT4_16)
+ATOM_RVQ_27B = _atom_from_spec(AtomKind.RVQ_27B)
+ATOM_FP8_E4M3 = _atom_from_spec(AtomKind.FP8_E4M3)
+ATOM_FP4_E2M1 = _atom_from_spec(AtomKind.FP4_E2M1)
+ATOM_ZERO = _atom_from_spec(AtomKind.ZERO)
 
 @dataclass(frozen=True)
 class StreamLutCode(_MicroIRMixin):
@@ -184,7 +212,7 @@ class StreamLutCode(_MicroIRMixin):
     @property
     def effective_rate_bpe(self) -> float:
         raw = (float(self.bits_per_index * self.stages) / float(self.group_dim)) * (0.85 if self.entropy_wrap == "mealy_rans" else (0.90 if self.entropy_wrap == "rans" else 1.0))
-        scale_bpe = 0.0 if self.scale_fmt in (ScaleFmt.NONE, ScaleFmt.PER_ROW_FP32) else (16.0 / max(1, self.block_size))
+        scale_bpe = 0.0 if self.scale_fmt in (ScaleFmt.NONE, ScaleFmt.PER_ROW_FP32) else ((16.0 * float(self.stages)) / max(1, self.block_size))
         coset_bpe = (1.0 / float(max(8, self.group_dim))) if self.lattice_coset in ("e8", "d8") else ((1.0 / float(max(4, self.group_dim))) if self.lattice_coset == "d4" else 0.0)
         return raw + scale_bpe + coset_bpe
     @property
@@ -241,6 +269,7 @@ class LogRangeCode(_MicroIRMixin):
 class DiagonalGauge(_MicroIRMixin):
     inner: CodecExpr; alpha: float = 0.5; folded_into_norm: bool = True
     norm_codec: CodecExpr | None = None; fused_inline: bool = True
+    def children(self) -> tuple[CodecExpr, ...]: return (self.inner,)
     def label(self) -> str:
         if self.folded_into_norm: return f"DiagFold({self.inner.label()})"
         nc = f"+{self.norm_codec.label()}" if self.norm_codec is not None else ""
@@ -249,11 +278,13 @@ class DiagonalGauge(_MicroIRMixin):
 @dataclass(frozen=True)
 class OrthoWrap(_MicroIRMixin):
     basis: OrthoBasis; inner: CodecExpr; is_transposed: bool = False
+    def children(self) -> tuple[CodecExpr, ...]: return (self.inner,)
     def label(self) -> str: return self.inner.label() if self.basis == IDENTITY_BASIS else f"FWHT64{'^T' if self.is_transposed else ''}({self.inner.label()})"
 
 @dataclass(frozen=True)
 class SparseOutlierSplit(_MicroIRMixin):
     k_outliers: int; block_size: int; outlier: CodecExpr; bulk: CodecExpr; meta_bits_per_block: float | None = None
+    def children(self) -> tuple[CodecExpr, ...]: return (self.outlier, self.bulk)
     @property
     def effective_meta_bits_per_block(self) -> float:
         if self.meta_bits_per_block is not None: return float(self.meta_bits_per_block)
@@ -268,16 +299,19 @@ class BlockStratum:
 @dataclass(frozen=True)
 class BlockSplitSum(_MicroIRMixin):
     strata: tuple[BlockStratum, ...]; perm_indices: tuple[int, ...] = (); k_total: int = 0; is_adjoint: bool = False
+    def children(self) -> tuple[CodecExpr, ...]: return tuple(s.codec for s in self.strata)
     def label(self) -> str: return f"BlockSplit{'^T' if self.is_adjoint else ''}(" + " + ".join(f"{s.name}:{s.width}@{s.codec.label()}" for s in self.strata if s.width > 0) + ")"
 
 @dataclass(frozen=True)
 class SubspaceSplitSum(_MicroIRMixin):
-    rank_r: int; k_total: int; subspace: CodecExpr; complement: CodecExpr; is_adjoint: bool = False
+    rank_r: int; k_total: int; subspace: CodecExpr; complement: CodecExpr; is_adjoint: bool = False; n_total: int = 0
+    def children(self) -> tuple[CodecExpr, ...]: return (self.subspace, self.complement)
     def label(self) -> str: return f"Subspace{'^T' if self.is_adjoint else ''}(r={self.rank_r}@{self.subspace.label()} + {self.complement.label()})"
 
 @dataclass(frozen=True)
 class ResidualCode(_MicroIRMixin):
     base: CodecExpr; residual: CodecExpr; rank_r: int = 0; n_total: int = 0; k_total: int = 0; mmse_gauge: bool = True; is_adjoint: bool = False
+    def children(self) -> tuple[CodecExpr, ...]: return (self.base, self.residual)
     def label(self) -> str:
         rhs = f"LR[r={self.rank_r}@{self.residual.label()}]" if self.rank_r > 0 else self.residual.label()
         return f"{'MMSE.' if self.mmse_gauge else ''}Residual{'^T' if self.is_adjoint else ''}({self.base.label()} + {rhs})"
@@ -285,6 +319,7 @@ class ResidualCode(_MicroIRMixin):
 @dataclass(frozen=True)
 class RecurrentCarryCodec(_MicroIRMixin):
     base: CodecExpr; carry: CodecExpr; decay_aware: bool = True; block_size: int = 64; is_adjoint: bool = False
+    def children(self) -> tuple[CodecExpr, ...]: return (self.base, self.carry)
     def label(self) -> str: return f"{'DecaySD' if self.decay_aware else 'SD'}{'^T' if self.is_adjoint else ''}({self.base.label()} x carry:{self.carry.label()})"
 
 @dataclass(frozen=True)
@@ -292,6 +327,7 @@ class KVCacheCodec(_MicroIRMixin):
     hot: CodecExpr; cold: CodecExpr; hot_window: int = 128; max_seq_len: int = 4096; key_value_tied: bool = False
     preserve_sink: int = 4; kv_mode: str = "standard"; kv_storage_factor: float | None = None
     window_len: int = 0; basis_hoisted_qk: bool = True; is_adjoint: bool = False
+    def children(self) -> tuple[CodecExpr, ...]: return (self.hot, self.cold)
     @property
     def effective_seq_len(self) -> int: return min(max(1, int(self.max_seq_len)), int(self.window_len)) if self.window_len > 0 else max(1, int(self.max_seq_len))
     @property
@@ -314,6 +350,11 @@ class RadixSpec:
     row_pack: int = 1; col_pack: int = 1; base_a: int = 1; base_w: int = 2
     q_a_max: int = 1; q_w_max: int = 1; k_window: int = 64
     hw_a_bits: int = 8; hw_w_bits: int = 8; acc_bits: int = 32; active_fraction: float = 1.0
+
+    @property
+    def pack_mode(self) -> str: return f"{int(self.row_pack)}x{int(self.col_pack)}"
+    @property
+    def horner_extract_ops(self) -> int: return max(0, int(self.row_pack) * int(self.col_pack) - 1) * 2
 
     def sorted_product_weights(self) -> tuple[int, ...]:
         return tuple(sorted(int(self.base_a) ** u * int(self.base_w) ** v for u in range(int(self.row_pack)) for v in range(int(self.col_pack))))
@@ -343,15 +384,30 @@ def _legal_radix_bases(q_max: int, pack: int, q_hw_max: int, min_base: int) -> t
         else:
             break
     if max_b < lo: return ()
-    cands: list[int] = [lo, max_b]
+    if max_b - lo <= 16:
+        return tuple(range(lo, max_b + 1))
+    cands: list[int] = list(range(lo, min(max_b, lo + 5) + 1))
+    cands.append(max_b)
     sq_b = math.isqrt(max(1, int(q_hw_max) // max(1, int(q_max))))
     if lo <= sq_b <= max_b:
         cands.append(sq_b)
+    ratio = float(max_b) / float(max(1, lo))
+    for j in range(1, 8):
+        gb = int(round(float(lo) * (ratio ** (float(j) / 8.0))))
+        if lo <= gb <= max_b:
+            cands.append(gb)
     p2 = 1
     while p2 <= max_b:
         if p2 >= lo: cands.append(p2)
         p2 <<= 1
     return tuple(sorted(set(cands)))
+
+
+def _max_signed_pack(q_max: int, q_hw_max: int) -> int:
+    b_min, p = max(2, 2 * int(q_max) + 1), 1
+    while int(q_max) * sum(b_min ** i for i in range(p + 1)) <= int(q_hw_max):
+        p += 1
+    return p
 
 
 def synthesize_radix_configs(
@@ -360,8 +416,9 @@ def synthesize_radix_configs(
 ) -> tuple[RadixSpec, ...]:
     out: list[RadixSpec] = []; seen: set[tuple[int, int, int, int, int, int, int]] = set()
     q_hw_a, q_hw_w = (1 << (int(hw_a_bits) - 1)) - 1, (1 << (int(hw_w_bits) - 1)) - 1
-    for ra in (1, 2, 3):
-        for rw in (1, 2, 3):
+    max_ra, max_rw = min(5, _max_signed_pack(q_a_max, q_hw_a)), min(5, _max_signed_pack(q_w_max, q_hw_w))
+    for ra in range(1, max_ra + 1):
+        for rw in range(1, max_rw + 1):
             if ra == 1 and rw == 1: continue
             ba_list = (1,) if ra == 1 else _legal_radix_bases(q_a_max, ra, q_hw_a, 2)
             for ba in ba_list:
@@ -376,41 +433,116 @@ def synthesize_radix_configs(
     return tuple(out)
 
 
+def synthesize_dense_radix_configs(
+    *, container_bits: Sequence[int] = (8, 16, 32), max_lanes: int = 8,
+    min_efficiency: float = 0.89, include_heterogeneous: bool = True,
+) -> tuple[MixedRadixPack, ...]:
+    """Synthesize dense non-power-of-2 integer-base and heterogeneous mixed-radix storage packings ``prod(B_i) <= 2^C``."""
+    out: list[MixedRadixPack] = []
+    seen_b: set[tuple[int, int, tuple[int, ...]]] = set()
+    # 1. Homogeneous maximal non-power-of-2 integer bases B = floor(2^(C/P))
+    best_by_bpe_bucket: dict[int, tuple[float, MixedRadixPack]] = {}
+    for c_bits in container_bits:
+        cb = int(c_bits)
+        cap = 1 << cb
+        for p in range(2, max(2, int(max_lanes)) + 1):
+            b_max = int(cap ** (1.0 / float(p)))
+            while (b_max + 1) ** p <= cap:
+                b_max += 1
+            while b_max ** p > cap:
+                b_max -= 1
+            if b_max < 3:
+                continue
+            # Prefer symmetric odd base when efficiency stays high; allow even base when B_max is even & strictly denser
+            for b_cand in sorted({b_max, b_max - (1 if (b_max % 2 == 0 and b_max > 3) else 0)}):
+                if b_cand < 3 or (b_cand & (b_cand - 1)) == 0:
+                    continue
+                bpe_p = float(cb) / float(p)
+                eff = math.log2(float(b_cand)) / bpe_p
+                if eff < float(min_efficiency) or bpe_p > 7.5:
+                    continue
+                key = (cb, p, (b_cand,) * p)
+                if key in seen_b:
+                    continue
+                seen_b.add(key)
+                qw = max(1, (b_cand - 1) // 2)
+                mr = MixedRadixPack(
+                    ATOM_INT8, row_pack=1, col_pack=p, base_a=1, base_w=b_cand, k_window=0,
+                    active_fraction=1.0, q_a_max=127, q_w_max=qw, hw_a_bits=8, hw_w_bits=cb,
+                    carry_free_mma=False, lane_radices=(), scale_fmt=ScaleFmt.BLK64_FP16,
+                )
+                # Keep highest-alphabet representative per 0.125-bpe bucket so DP stays compact
+                bkt = int(round(bpe_p * 8.0))
+                if bkt not in best_by_bpe_bucket or (math.log2(float(b_cand)), -cb) > (best_by_bpe_bucket[bkt][0], -best_by_bpe_bucket[bkt][1].hw_w_bits):
+                    best_by_bpe_bucket[bkt] = (math.log2(float(b_cand)), mr)
+    out.extend(mr for _, mr in sorted(best_by_bpe_bucket.values(), key=lambda x: x[1].hw_w_bits / float(x[1].col_pack)))
+    # 2. Heterogeneous mixed-radix lane tuples (B_0, ..., B_{P-1}) with prod(B_i) <= 2^C for skewed-variance lanes
+    if include_heterogeneous:
+        for cb, radices in (
+            (8, (3, 5, 17)),
+            (8, (5, 7, 7)),
+            (8, (3, 3, 5, 5)),
+            (16, (5, 7, 9, 13, 15)),
+            (16, (9, 13, 19, 29)),
+            (16, (15, 25, 173)),
+        ):
+            prod_r = 1
+            for r_v in radices:
+                prod_r *= int(r_v)
+            if prod_r <= (1 << cb):
+                p = len(radices)
+                qw_max = max(1, (max(radices) - 1) // 2)
+                out.append(MixedRadixPack(
+                    ATOM_INT8, row_pack=1, col_pack=p, base_a=1, base_w=max(radices), k_window=0,
+                    active_fraction=1.0, q_a_max=127, q_w_max=qw_max, hw_a_bits=8, hw_w_bits=cb,
+                    carry_free_mma=False, lane_radices=radices, scale_fmt=ScaleFmt.BLK64_FP16,
+                ))
+    return tuple(out)
+
+
 @dataclass(frozen=True)
 class MixedRadixPack(_MicroIRMixin):
     inner: CodecExpr; row_pack: int = 1; col_pack: int = 2; base_a: int = 1; base_w: int = 64
     k_window: int = 64; active_fraction: float = 1.0; is_adjoint: bool = False
     q_a_max: int = 1; q_w_max: int = 1; hw_a_bits: int = 8; hw_w_bits: int = 8; acc_bits: int = 32
+    carry_free_mma: bool = True; lane_radices: tuple[int, ...] = (); scale_fmt: ScaleFmt = ScaleFmt.PER_ROW_FP32
+    def children(self) -> tuple[CodecExpr, ...]: return (self.inner,)
     def __post_init__(self) -> None:
         if int(self.row_pack) < 1 or int(self.col_pack) < 1 or int(self.base_a) < 1 or int(self.base_w) < 2:
             raise ValueError(f"Invalid MixedRadixPack geometry: {self}")
         if int(self.k_window) < 0 or not (0.0 < float(self.active_fraction) <= 1.0):
             raise ValueError(f"Invalid MixedRadixPack parameters: {self}")
+        if self.lane_radices and len(self.lane_radices) != int(self.col_pack):
+            raise ValueError(f"lane_radices length {len(self.lane_radices)} != col_pack {self.col_pack}")
+    @property
+    def effective_radices(self) -> tuple[int, ...]:
+        if self.lane_radices:
+            return tuple(int(r) for r in self.lane_radices)
+        b_eff = int(self.base_w) if not self.carry_free_mma else max(3, 2 * int(self.q_w_max) + 1)
+        return (b_eff,) * int(self.col_pack)
     @property
     def radix_spec(self) -> RadixSpec:
         return RadixSpec(self.row_pack, self.col_pack, self.base_a, self.base_w, self.q_a_max, self.q_w_max, max(1, self.k_window), self.hw_a_bits, self.hw_w_bits, self.acc_bits, self.active_fraction)
     @property
-    def digit_bits(self) -> float: return math.log2(float(2 * max(1, int(self.q_w_max)) + 1))
+    def digit_bits(self) -> float:
+        rads = self.effective_radices
+        return sum(math.log2(float(max(2, r))) for r in rads) / float(len(rads))
     @property
-    def macs_per_hw_op(self) -> float: return float(int(self.row_pack) * int(self.col_pack))
+    def macs_per_hw_op(self) -> float: return float(int(self.row_pack) * int(self.col_pack)) if self.carry_free_mma else 1.0
     @property
     def pack_mode(self) -> str: return f"{int(self.row_pack)}x{int(self.col_pack)}"
     @property
-    def acc_guard_k(self) -> int: return int(self.k_window)
+    def acc_guard_k(self) -> int: return int(self.k_window) if self.carry_free_mma else 0
     def label(self) -> str:
-        return f"MixedRadix[{self.row_pack}x{self.col_pack},b=({self.base_a},{self.base_w}),kw={self.k_window}]{'^T' if self.is_adjoint else ''}({self.inner.label()})"
-
-@dataclass(frozen=True)
-class WireCodecExpr(_MicroIRMixin):
-    payload: CodecExpr; link_gbs: float = 10.0; latency_us: float = 1.5; pipelined: bool = True
-    in_switch_reduce: bool = False; carry_codec: RecurrentCarryCodec | None = None; is_adjoint: bool = False
-    def label(self) -> str:
-        c = f"+carry:{self.carry_codec.carry.label()}" if self.carry_codec is not None else ""
-        return f"Wire{'^T' if self.is_adjoint else ''}({self.payload.label()}{c}@{self.link_gbs:.1f}GB/s)"
+        if not self.carry_free_mma:
+            rtag = "x".join(str(r) for r in self.lane_radices) if self.lane_radices else f"B{self.base_w}^{self.col_pack}"
+            return f"RadixPack[{rtag}/u{self.hw_w_bits}]{'^T' if self.is_adjoint else ''}({self.inner.label()})"
+        af_s = f",af={self.active_fraction:.2f}" if self.active_fraction < 0.999 else ""
+        return f"MixedRadix[{self.row_pack}x{self.col_pack},b=({self.base_a},{self.base_w}),kw={self.k_window}{af_s}]{'^T' if self.is_adjoint else ''}({self.inner.label()})"
 
 CodecExpr = (
     CodecAtom | StreamLutCode | LogRangeCode | MixedRadixPack | DiagonalGauge | OrthoWrap | SparseOutlierSplit
-    | BlockSplitSum | SubspaceSplitSum | ResidualCode | RecurrentCarryCodec | KVCacheCodec | WireCodecExpr
+    | BlockSplitSum | SubspaceSplitSum | ResidualCode | RecurrentCarryCodec | KVCacheCodec
 )
 
 @dataclass(frozen=True)
@@ -432,7 +564,7 @@ def resolve_k_axis_block_split_strata(expr: CodecExpr, k_dim: int) -> tuple[tupl
     """Resolve a multi-stratum ``BlockSplitSum`` into 64-aligned K-axis direct-sum partitions."""
     k_i = int(k_dim)
     if k_i < 128 or (k_i % 64) != 0: return None
-    unw = unwrap_codec_transforms(expr.payload if isinstance(expr, WireCodecExpr) else expr)
+    unw = unwrap_codec_transforms(expr)
     if any(not g.folded_into_norm for g in unw.gauges) or not isinstance(unw.core, BlockSplitSum) or any((not b.is_hadamard) or int(b.block_size) != 64 for b in unw.ortho_bases):
         return None
     active, nb = [s for s in unw.core.strata if int(s.width) > 0], k_i // 64
@@ -485,6 +617,37 @@ class TensorMoments:
     norm_log2_span_blk64: float = 0.0
     norm_has_neg: bool = False
     measured_codec_mse: tuple[tuple[str, float], ...] = ()
+    subspace_energy_fracs: tuple[tuple[int, float], ...] = ()
+    residual_subspace_energy_fracs: tuple[tuple[int, float], ...] = ()
+    act_active_fraction: float = 1.0
+    block_size: int = 64
+    block_energy_fracs: tuple[float, ...] = ()
+    measured_block_codec_mse: tuple[tuple[str, tuple[float, ...]], ...] = ()
+    @property
+    def has_block_mse(self) -> bool:
+        return bool(self.measured_block_codec_mse and self.block_energy_fracs)
+    def lookup_block_mse(self, key: str) -> tuple[float, ...] | None:
+        for k, v in self.measured_block_codec_mse:
+            if k == key: return v
+        return None
+    def slice_for_blocks(self, block_indices: Sequence[int]) -> TensorMoments:
+        if not self.has_block_mse or not block_indices:
+            return self
+        nb = len(self.block_energy_fracs)
+        valid = [int(b) for b in block_indices if 0 <= int(b) < nb]
+        if not valid:
+            return self
+        weights = [max(0.0, float(self.block_energy_fracs[b])) for b in valid]
+        w_tot = sum(weights)
+        norm_w = [1.0 / float(len(valid))] * len(valid) if w_tot <= 1e-24 else [w / w_tot for w in weights]
+        blk_map: dict[str, float] = {}
+        for k, arr in self.measured_block_codec_mse:
+            if len(arr) >= nb:
+                blk_map[k] = sum(norm_w[i] * float(arr[b]) for i, b in enumerate(valid))
+        merged = tuple((k, blk_map.get(k, v)) for k, v in self.measured_codec_mse)
+        seen = {k for k, _ in self.measured_codec_mse}
+        extra = tuple((k, v) for k, v in blk_map.items() if k not in seen)
+        return replace(self, measured_codec_mse=merged + extra, block_energy_fracs=(), measured_block_codec_mse=())
     def lookup(self, *, rotated: bool, k_outliers: int) -> tuple[float, float]:
         peaks = self.rot_bulk_peak_to_rms2 if rotated else self.raw_bulk_peak_to_rms2
         efracs = self.rot_topk_energy_frac if rotated else self.raw_topk_energy_frac
@@ -494,13 +657,63 @@ class TensorMoments:
         for k, v in self.measured_codec_mse:
             if k == key: return float(v)
         return None
+    def lookup_radix_mse(self, base_b: int, *, rotated: bool, block_scaled: bool) -> float | None:
+        bas = "rot" if rotated else "raw"
+        pfx = f"{bas}:blk_base_" if block_scaled else f"{bas}:row_base_"
+        exact = self.lookup_measured_mse(f"{pfx}{int(base_b)}")
+        if exact is not None:
+            return exact
+        pts: list[tuple[int, float]] = []
+        for k, v in self.measured_codec_mse:
+            if k.startswith(pfx):
+                try:
+                    pts.append((int(k[len(pfx):]), max(1e-18, float(v))))
+                except ValueError:
+                    pass
+        if not pts:
+            return None
+        pts.sort()
+        b = int(base_b)
+        if b <= pts[0][0]:
+            b0, m0 = pts[0]
+            return min(1.0, m0 * (float(b0) / float(max(2, b))) ** 2)
+        if b >= pts[-1][0]:
+            b1, m1 = pts[-1]
+            return max(1e-12, m1 * (float(b1) / float(b)) ** 2)
+        lb = math.log2(float(b))
+        for i in range(len(pts) - 1):
+            b0, m0 = pts[i]
+            b1, m1 = pts[i + 1]
+            if b0 <= b <= b1:
+                t = (lb - math.log2(float(b0))) / max(1e-9, math.log2(float(b1)) - math.log2(float(b0)))
+                return math.exp(math.log(m0) * (1.0 - t) + math.log(m1) * t)
+        return None
+    def subspace_energy(self, rank_r: int, *, residual: bool = False) -> float | None:
+        tbl = self.residual_subspace_energy_fracs if residual else self.subspace_energy_fracs
+        if not tbl or int(rank_r) <= 0:
+            return None
+        r = int(rank_r)
+        pts = sorted((int(k), max(0.0, min(1.0, float(v)))) for k, v in tbl if int(k) > 0)
+        if not pts:
+            return None
+        for rk, ev in pts:
+            if rk == r:
+                return ev
+        prev_r, prev_e = 0, 0.0
+        for rk, ev in pts:
+            if r < rk:
+                t = float(r - prev_r) / float(max(1, rk - prev_r))
+                return max(0.0, min(1.0, prev_e + t * (ev - prev_e)))
+            prev_r, prev_e = rk, ev
+        return pts[-1][1]
 
 def _bpe_of(expr: CodecExpr, bulk: bool) -> float:
     if isinstance(expr, CodecAtom): return expr.bpe
     if isinstance(expr, (StreamLutCode, LogRangeCode)): return expr.effective_rate_bpe
-    if isinstance(expr, MixedRadixPack): return (float(expr.hw_w_bits) / float(expr.col_pack)) if expr.col_pack > 1 else _bpe_of(expr.inner, bulk)
+    if isinstance(expr, MixedRadixPack):
+        scale_bpe = 0.0 if (bulk or expr.scale_fmt in (ScaleFmt.NONE, ScaleFmt.PER_ROW_FP32)) else (16.0 / 64.0)
+        return ((float(expr.hw_w_bits) / float(expr.col_pack)) + scale_bpe) if expr.col_pack > 1 else (_bpe_of(expr.inner, bulk) + scale_bpe)
     if isinstance(expr, (DiagonalGauge, OrthoWrap)): return _bpe_of(expr.inner, bulk)
-    if isinstance(expr, WireCodecExpr): return _bpe_of(expr.payload, bulk)
     if isinstance(expr, SparseOutlierSplit): return _bpe_of(expr.bulk, bulk) + (0.0 if bulk else expr.effective_meta_bits_per_block / max(1, expr.block_size))
     if isinstance(expr, BlockSplitSum):
         active = [s for s in expr.strata if s.width > 0]
@@ -508,8 +721,10 @@ def _bpe_of(expr: CodecExpr, bulk: bool) -> float:
         return _bpe_of(max(active, key=lambda s: s.width).codec, True) if bulk else sum(s.width * _bpe_of(s.codec, False) for s in active) / float(sum(s.width for s in active))
     if isinstance(expr, SubspaceSplitSum):
         if bulk: return _bpe_of(expr.complement, True)
-        f = min(1.0, float(expr.rank_r) / float(expr.k_total)) if expr.k_total > 0 else 0.0
-        return (f * _bpe_of(expr.subspace, False) + (1.0 - f) * _bpe_of(expr.complement, False)) if expr.k_total > 0 else 0.0
+        if expr.k_total <= 0: return 0.0
+        b_sub, b_comp = _bpe_of(expr.subspace, False), _bpe_of(expr.complement, False)
+        f_lr = (float(expr.rank_r * (expr.n_total + expr.k_total)) / float(expr.n_total * expr.k_total)) if expr.n_total > 0 else min(1.0, 2.0 * float(expr.rank_r) / float(expr.k_total))
+        return b_comp + f_lr * b_sub
     if isinstance(expr, ResidualCode):
         b0 = _bpe_of(expr.base, bulk)
         if bulk: return b0
@@ -524,6 +739,18 @@ def _bpe_of(expr: CodecExpr, bulk: bool) -> float:
 
 def effective_bpe(expr: CodecExpr) -> float: return _bpe_of(expr, False)
 def bulk_bpe_of(expr: CodecExpr) -> float: return _bpe_of(expr, True)
+
+def _measured_sub_key(expr: CodecExpr) -> str | None:
+    """Canonical measurement key for leaf atoms inside composed SparseOutlierSplit / ResidualCode lookups."""
+    core = unwrap_codec_transforms(expr).core
+    if isinstance(core, CodecAtom):
+        return core.kind.value
+    if isinstance(core, StreamLutCode):
+        return core.label()
+    if isinstance(core, MixedRadixPack):
+        return f"mr_q{int(core.q_w_max)}"
+    return None
+
 
 def _leaf_moments(expr: CodecExpr, *, tensor_moments: TensorMoments | None = None, inside_basis: bool = False, inside_sparse_k: int = 0, partner_bases: Sequence[OrthoBasis] | None = None) -> tuple[float, float, float, float]:
     def _tm(rot: bool, sk: int) -> float:
@@ -564,8 +791,16 @@ def _leaf_moments(expr: CodecExpr, *, tensor_moments: TensorMoments | None = Non
         return (math.sqrt(eps) * 0.08, eps, 0.05, 0.02 * math.sqrt(eps))
     if isinstance(expr, MixedRadixPack):
         if tensor_moments is not None and tensor_moments.is_measured:
-            mk = f"{'rot' if inside_basis else 'raw'}:{expr.label()}"
-            if (mm := tensor_moments.lookup_measured_mse(mk)) is not None:
+            bas = "rot" if inside_basis else "raw"
+            if (mm := tensor_moments.lookup_measured_mse(f"{bas}:{expr.label()}")) is not None:
+                return (math.sqrt(mm) * 0.14, mm, 0.12, 0.035 * math.sqrt(mm))
+            is_blk = (not expr.carry_free_mma) and expr.scale_fmt == ScaleFmt.BLK64_FP16
+            rads = expr.effective_radices
+            lane_mses = [tensor_moments.lookup_radix_mse(r, rotated=inside_basis, block_scaled=is_blk) for r in rads]
+            if all(v is not None for v in lane_mses):
+                mm = sum(float(v) for v in lane_mses if v is not None) / float(len(lane_mses))
+                return (math.sqrt(mm) * 0.12, mm, 0.10 if inside_basis else 0.12, 0.03 * math.sqrt(mm))
+            if (mm := tensor_moments.lookup_measured_mse(f"{bas}:mr_q{int(expr.q_w_max)}")) is not None:
                 return (math.sqrt(mm) * 0.14, mm, 0.12, 0.035 * math.sqrt(mm))
         # Drop-on-overflow reparameterization eliminates carry corruption from distortion
         # (overflow rate p_ov is priced as re-execution overhead in evaluate_codec_expr).
@@ -576,15 +811,10 @@ def _leaf_moments(expr: CodecExpr, *, tensor_moments: TensorMoments | None = Non
         unw_in = unwrap_codec_transforms(expr.inner)
         in_rot = inside_basis or any(b != IDENTITY_BASIS for b in unw_in.ortho_bases)
         if tensor_moments is not None and tensor_moments.is_measured:
-            mode = "folded" if expr.folded_into_norm else "unfolded"
-            bas = "rot" if in_rot else "raw"
-            if (mm := tensor_moments.lookup_measured_mse(f"{mode}:{bas}:{unw_in.core.label()}")) is not None:
-                eb, bb, rb, lb = mm, math.sqrt(mm) * 0.10, (0.08 if in_rot else 0.15), 0.03 * math.sqrt(mm)
-                if not expr.folded_into_norm and expr.norm_codec is not None:
-                    bn, en, rn, ln = _leaf_moments(expr.norm_codec, tensor_moments=tensor_moments)
-                    return (math.hypot(bb, bn), eb + en, max(rb, rn), lb + ln)
-                return (bb, eb, rb, lb)
-            if isinstance(unw_in.core, CodecAtom) and (mm := tensor_moments.lookup_measured_mse(f"{mode}:{bas}:{unw_in.core.kind.value}")) is not None:
+            mode, bas = ("folded" if expr.folded_into_norm else "unfolded"), ("rot" if in_rot else "raw")
+            cand_keys = (unw_in.core.label(), *((unw_in.core.kind.value,) if isinstance(unw_in.core, CodecAtom) else ()))
+            mm = next((m for k_c in cand_keys if (m := tensor_moments.lookup_measured_mse(f"{mode}:{bas}:{k_c}")) is not None), None)
+            if mm is not None:
                 eb, bb, rb, lb = mm, math.sqrt(mm) * 0.10, (0.08 if in_rot else 0.15), 0.03 * math.sqrt(mm)
                 if not expr.folded_into_norm and expr.norm_codec is not None:
                     bn, en, rn, ln = _leaf_moments(expr.norm_codec, tensor_moments=tensor_moments)
@@ -607,7 +837,20 @@ def _leaf_moments(expr: CodecExpr, *, tensor_moments: TensorMoments | None = Non
         b, e, r, l = _leaf_moments(expr.inner, tensor_moments=tensor_moments, inside_basis=rot, inside_sparse_k=inside_sparse_k, partner_bases=partner_bases)
         if tensor_moments is not None and tensor_moments.is_measured:
             if rot:
-                ratio = max(0.10, float(tensor_moments.rot_vs_raw_mse_ratio_unfolded))
+                # If inner leaf already resolved a measured rot:* MSE directly, do not double-scale by rot_vs_raw_mse_ratio.
+                in_c = expr.inner
+                already_rot_meas = (
+                    (isinstance(in_c, CodecAtom) and tensor_moments.lookup_measured_mse(f"rot:{in_c.kind.value}") is not None)
+                    or (isinstance(in_c, StreamLutCode) and tensor_moments.lookup_measured_mse(f"rot:{in_c.label()}") is not None)
+                    or (isinstance(in_c, MixedRadixPack) and (
+                        tensor_moments.lookup_measured_mse(f"rot:{in_c.label()}") is not None
+                        or tensor_moments.lookup_measured_mse(f"rot:mr_q{int(in_c.q_w_max)}") is not None
+                        or all(tensor_moments.lookup_radix_mse(r, rotated=True, block_scaled=(not in_c.carry_free_mma) and in_c.scale_fmt == ScaleFmt.BLK64_FP16) is not None for r in in_c.effective_radices)
+                    ))
+                    or (isinstance(in_c, SparseOutlierSplit) and (ok_s := _measured_sub_key(in_c.outlier)) is not None and (bk_s := _measured_sub_key(in_c.bulk)) is not None and tensor_moments.lookup_measured_mse(f"rot:sp{int(in_c.k_outliers)}:{ok_s}+{bk_s}") is not None)
+                    or (isinstance(in_c, ResidualCode) and int(in_c.rank_r) == 0 and (b_s := _measured_sub_key(in_c.base)) is not None and (r_s := _measured_sub_key(in_c.residual)) is not None and tensor_moments.lookup_measured_mse(f"rot:res:{b_s}+{r_s}") is not None)
+                )
+                ratio = 1.0 if already_rot_meas else max(0.10, float(tensor_moments.rot_vs_raw_mse_ratio_unfolded))
                 unc = min(r, 0.12)
                 eff_r = verify_antithetic_pair_correlation(expr.basis, partner_bases, base_rho=unc) if (expr.basis.kind == OrthoKind.RADEMACHER_FWHT and partner_bases) else unc
                 return (b * math.sqrt(ratio), e * ratio, eff_r, l * math.sqrt(ratio))
@@ -618,9 +861,16 @@ def _leaf_moments(expr: CodecExpr, *, tensor_moments: TensorMoments | None = Non
         eff_r = verify_antithetic_pair_correlation(expr.basis, partner_bases, base_rho=unc) if (expr.basis.kind == OrthoKind.RADEMACHER_FWHT and partner_bases) else unc
         return (b * 0.55, e, eff_r, l * 0.45)
     if isinstance(expr, SparseOutlierSplit):
+        k_o = max(0, int(expr.k_outliers))
+        if tensor_moments is not None and tensor_moments.is_measured and k_o > 0:
+            ok_s, bk_s = _measured_sub_key(expr.outlier), _measured_sub_key(expr.bulk)
+            no_inner_rot = not any(b != IDENTITY_BASIS for b in unwrap_codec_transforms(expr.bulk).ortho_bases) and not any(b != IDENTITY_BASIS for b in unwrap_codec_transforms(expr.outlier).ortho_bases)
+            if ok_s is not None and bk_s is not None and no_inner_rot:
+                bas_sp = "rot" if inside_basis else "raw"
+                if (mm := tensor_moments.lookup_measured_mse(f"{bas_sp}:sp{k_o}:{ok_s}+{bk_s}")) is not None:
+                    return (math.sqrt(mm) * 0.10, mm, 0.06, 0.03 * math.sqrt(mm))
         bo, eo, ro, lo = _leaf_moments(expr.outlier)
         bb, eb, rb, lb = _leaf_moments(expr.bulk, tensor_moments=tensor_moments, inside_basis=inside_basis, inside_sparse_k=expr.k_outliers, partner_bases=partner_bases)
-        k_o = max(0, int(expr.k_outliers))
         if tensor_moments is not None:
             _, et = tensor_moments.lookup(rotated=inside_basis, k_outliers=k_o)
             cut = max(0.10, 1.0 - et)
@@ -639,16 +889,32 @@ def _leaf_moments(expr: CodecExpr, *, tensor_moments: TensorMoments | None = Non
                 for i, v in enumerate(_leaf_moments(s.codec, tensor_moments=tensor_moments, partner_bases=partner_bases)): acc[i] += w * v
         return (acc[0], acc[1], acc[2], acc[3])
     if isinstance(expr, SubspaceSplitSum):
-        f = min(1.0, float(expr.rank_r) / max(1.0, float(expr.k_total)))
+        meas_f = tensor_moments.subspace_energy(expr.rank_r, residual=False) if tensor_moments is not None else None
+        f = meas_f if meas_f is not None else min(1.0, float(expr.rank_r) / max(1.0, float(expr.k_total)))
         bs, es, _, ls = _leaf_moments(expr.subspace, partner_bases=partner_bases)
         bc, ec, rc, lc = _leaf_moments(expr.complement, tensor_moments=tensor_moments, partner_bases=partner_bases)
         return (f * bs + (1.0 - f) * bc * 0.25, f * es + (1.0 - f) * ec, rc * 0.25, f * ls + (1.0 - f) * lc * 0.20)
     if isinstance(expr, ResidualCode):
-        bb, eb, rb, lb = _leaf_moments(expr.base, tensor_moments=tensor_moments, partner_bases=partner_bases)
+        if expr.rank_r == 0 and tensor_moments is not None and tensor_moments.is_measured:
+            b_s, r_s = _measured_sub_key(expr.base), _measured_sub_key(expr.residual)
+            b_rot = any(b != IDENTITY_BASIS for b in unwrap_codec_transforms(expr.base).ortho_bases)
+            r_rot = any(b != IDENTITY_BASIS for b in unwrap_codec_transforms(expr.residual).ortho_bases)
+            if b_s is not None and r_s is not None and b_rot == r_rot:
+                bas_r = "rot" if (inside_basis or b_rot) else "raw"
+                if (mm := tensor_moments.lookup_measured_mse(f"{bas_r}:res:{b_s}+{r_s}")) is not None:
+                    be_m = math.sqrt(mm) * (0.08 if expr.mmse_gauge else 0.12)
+                    return (be_m, mm, 0.05, be_m * (0.35 if expr.mmse_gauge else 0.50))
+        bb, eb, rb, lb = _leaf_moments(expr.base, tensor_moments=tensor_moments, inside_basis=inside_basis, inside_sparse_k=inside_sparse_k, partner_bases=partner_bases)
         br, er, rr, lr = _leaf_moments(expr.residual, partner_bases=partner_bases)
         if expr.rank_r > 0:
+            vc_meas = tensor_moments.subspace_energy(expr.rank_r, residual=True) if tensor_moments is not None else None
+            if vc_meas is None and tensor_moments is not None:
+                p_meas = tensor_moments.subspace_energy(expr.rank_r, residual=False)
+                if p_meas is not None:
+                    vc_meas = min(0.85, 0.70 * p_meas)
             dm = float(min(expr.n_total, expr.k_total)) if (expr.n_total > 0 and expr.k_total > 0) else 2048.0
-            vc, bc_ = min(0.35, 3.0 * float(expr.rank_r) / max(1.0, dm)), min(0.75, 0.15 + 0.015 * expr.rank_r)
+            vc = vc_meas if vc_meas is not None else min(0.35, 3.0 * float(expr.rank_r) / max(1.0, dm))
+            bc_ = min(0.85, max(vc, 0.15 + 0.015 * expr.rank_r))
             be, ee, le = bb * (1.0 - bc_) + br * bc_, eb * (1.0 - vc) + eb * er * vc, lb * (1.0 - bc_) + lr * bc_
         else:
             sr, sb = math.sqrt(max(er, 1e-12)), math.sqrt(max(eb, 1e-12))
@@ -664,25 +930,33 @@ def _leaf_moments(expr: CodecExpr, *, tensor_moments: TensorMoments | None = Non
         bh, eh, rh, lh = _leaf_moments(expr.hot, tensor_moments=tensor_moments)
         bc, ec, rc, lc = _leaf_moments(expr.cold, tensor_moments=tensor_moments)
         return (hf * bh + (1.0 - hf) * bc * sc, hf * eh + (1.0 - hf) * ec, min(0.05, hf * rh + (1.0 - hf) * rc * 0.5), hf * lh + (1.0 - hf) * lc * sc)
-    if isinstance(expr, WireCodecExpr):
-        bp, ep, rp, lp = _leaf_moments(expr.payload, tensor_moments=tensor_moments, inside_basis=inside_basis, inside_sparse_k=inside_sparse_k, partner_bases=partner_bases)
-        if expr.carry_codec is not None:
-            bc, ec, _, lc = _leaf_moments(expr.carry_codec.carry); sb = math.sqrt(max(ep, 1e-12))
-            return (min(bp, bc * sb), min(ep, ep * ec), 0.0, min(lp, lc * sb))
-        return (bp, ep, rp, lp)
     raise TypeError(f"Unsupported CodecExpr: {type(expr)}")
 
 def evaluate_operator_moments(expr: CodecExpr, *, channel_energies: Sequence[float] | None = None, tensor_moments: TensorMoments | None = None, partner_bases: Sequence[OrthoBasis] | None = None) -> OperatorMoments:
     bpe = effective_bpe(expr)
-    if isinstance(expr, BlockSplitSum) and channel_energies:
-        ordered = [float(channel_energies[i]) for i in expr.perm_indices] if len(expr.perm_indices) == len(channel_energies) else [float(x) for x in channel_energies]
-        tot_e, cur, b2, eps, rho, lyap = max(sum(ordered), 1e-18), 0, 0.0, 0.0, 0.0, 0.0
-        for s in expr.strata:
-            if s.width <= 0: continue
-            ef = sum(ordered[cur : cur + s.width]) / tot_e; cur += s.width
-            bs, es, rs, ls = _leaf_moments(s.codec, tensor_moments=tensor_moments, partner_bases=partner_bases)
-            b2, eps, rho, lyap = b2 + ef * bs * bs, eps + ef * es, rho + ef * rs, lyap + ef * ls
-        return OperatorMoments(round(bpe, 3), math.sqrt(max(b2, 0.0)), eps, rho, lyap, round(10.0 * math.log10(1.0 / max(eps + b2, 1e-30)), 2))
+    if isinstance(expr, BlockSplitSum) and (channel_energies or (tensor_moments is not None and tensor_moments.has_block_mse)):
+        bs = int(tensor_moments.block_size) if (tensor_moments is not None and int(tensor_moments.block_size) > 0) else 64
+        kt_eff = int(expr.k_total) if int(expr.k_total) > 0 else sum(int(s.width) for s in expr.strata if s.width > 0)
+        use_blk = bool(tensor_moments is not None and tensor_moments.has_block_mse and kt_eff > 0 and (kt_eff % bs == 0) and len(tensor_moments.block_energy_fracs) == (kt_eff // bs))
+        if use_blk or channel_energies:
+            nb = len(tensor_moments.block_energy_fracs) if (use_blk and tensor_moments is not None) else 0
+            perm = expr.perm_indices if len(expr.perm_indices) == kt_eff else tuple(range(kt_eff))
+            ordered_ce = ([float(channel_energies[i]) for i in expr.perm_indices] if len(expr.perm_indices) == len(channel_energies) else [float(x) for x in channel_energies]) if channel_energies else []
+            tot_ce = max(sum(float(x) for x in channel_energies), 1e-18) if (channel_energies and (not use_blk or len(channel_energies) == kt_eff)) else 0.0
+            cur, b2, eps, rho, lyap = 0, 0.0, 0.0, 0.0, 0.0
+            for s in expr.strata:
+                if s.width <= 0: continue
+                if use_blk and tensor_moments is not None:
+                    cols = perm[cur : cur + s.width]
+                    blk_ids = tuple(dict.fromkeys(int(c) // bs for c in cols if 0 <= (int(c) // bs) < nb))
+                    ef = (sum(float(channel_energies[c]) for c in cols) / tot_ce) if (tot_ce > 0.0 and channel_energies is not None) else sum(float(tensor_moments.block_energy_fracs[b]) for b in blk_ids)
+                    tm_s: TensorMoments | None = tensor_moments.slice_for_blocks(blk_ids)
+                else:
+                    ef, tm_s = sum(ordered_ce[cur : cur + s.width]) / tot_ce, tensor_moments
+                cur += s.width
+                bs_m, es, rs, ls = _leaf_moments(s.codec, tensor_moments=tm_s, partner_bases=partner_bases)
+                b2, eps, rho, lyap = b2 + ef * bs_m * bs_m, eps + ef * es, rho + ef * rs, lyap + ef * ls
+            return OperatorMoments(round(bpe, 3), math.sqrt(max(b2, 0.0)), eps, rho, lyap, round(10.0 * math.log10(1.0 / max(eps + b2, 1e-30)), 2))
     b_rms, eps, rho, lyap = _leaf_moments(expr, tensor_moments=tensor_moments, partner_bases=partner_bases)
     return OperatorMoments(round(bpe, 3), b_rms, eps, rho, lyap, round(10.0 * math.log10(1.0 / max(eps + b_rms * b_rms, 1e-30)), 2))
 
@@ -707,7 +981,6 @@ def codec_roofline_factors(expr: CodecExpr) -> tuple[float, float, int]:
         gk = int(expr.k_window) if igk <= 0 else (igk if int(expr.k_window) <= 0 else min(int(expr.k_window), igk))
         return (float(expr.macs_per_hw_op) * im, max(1e-6, min(1.0, float(expr.active_fraction) * iaf)), gk)
     if isinstance(expr, (DiagonalGauge, OrthoWrap)): return codec_roofline_factors(expr.inner)
-    if isinstance(expr, WireCodecExpr): return codec_roofline_factors(expr.payload)
     if isinstance(expr, SparseOutlierSplit): return codec_roofline_factors(expr.bulk)
     if isinstance(expr, BlockSplitSum):
         return _combine_weighted_roofline([(float(s.width), codec_roofline_factors(s.codec)) for s in expr.strata if s.width > 0])
@@ -722,12 +995,12 @@ def codec_roofline_factors(expr: CodecExpr) -> tuple[float, float, int]:
 
 def codec_expr_structure(expr: CodecExpr) -> CodecStructure:
     if isinstance(expr, DiagonalGauge): return codec_expr_structure(expr.inner)
-    if isinstance(expr, WireCodecExpr): return codec_expr_structure(expr.payload)
     if isinstance(expr, (CodecAtom, StreamLutCode, LogRangeCode)): return expr.codec_structure()
     if isinstance(expr, MixedRadixPack):
         b = codec_expr_structure(expr.inner)
         m, af, gk = codec_roofline_factors(expr)
-        return replace(b, bpe_payload=effective_bpe(expr), unpack_ops_by_operand=((HwOperand.I8, 0.0), (HwOperand.BF16, 2.0)), supports_had_passthrough=True, macs_per_hw_op=m, acc_guard_k=gk, active_fraction=af)
+        unp = ((HwOperand.I8, 0.0), (HwOperand.BF16, 2.0)) if expr.carry_free_mma else ((HwOperand.I8, 2.2), (HwOperand.BF16, 3.0), (HwOperand.F16, 3.0))
+        return replace(b, bpe_payload=effective_bpe(expr), unpack_ops_by_operand=unp, supports_had_passthrough=True, macs_per_hw_op=m, acc_guard_k=gk, active_fraction=af)
     if isinstance(expr, OrthoWrap):
         b = codec_expr_structure(expr.inner)
         return replace(b, basis_ops_per_elem=18.0 if expr.basis.is_hadamard else b.basis_ops_per_elem, supports_had_passthrough=expr.basis.is_hadamard or b.supports_had_passthrough)
@@ -757,9 +1030,9 @@ def codec_expr_structure(expr: CodecExpr) -> CodecStructure:
     if isinstance(expr, ResidualCode):
         b, r = codec_expr_structure(expr.base), codec_expr_structure(expr.residual)
         r_unp = dict(r.unpack_ops_by_operand)
-        unp = tuple((op_hw, ops + r_unp.get(op_hw, 2.0) + 0.5) for op_hw, ops in b.unpack_ops_by_operand)
+        res_unp = tuple((op_hw, ops + r_unp.get(op_hw, 2.0) + 0.5) for op_hw, ops in b.unpack_ops_by_operand)
         return replace(
-            b, bpe_payload=effective_bpe(expr), unpack_ops_by_operand=unp,
+            b, bpe_payload=effective_bpe(expr), unpack_ops_by_operand=res_unp,
             pack_ops_per_elem=b.pack_ops_per_elem + r.pack_ops_per_elem + 2.5,
             sram_lut_bytes=max(b.sram_lut_bytes, r.sram_lut_bytes),
             requires_aot=b.requires_aot or r.requires_aot, load_efficiency=max(0.82, b.load_efficiency - 0.04),
@@ -775,7 +1048,7 @@ _codec_expr_structure = codec_expr_structure
 
 def best_hw_operand_for_codec(expr: CodecExpr, node: str | NodeArch) -> HwOperand:
     arch = resolve_target_node(node)
-    unw = unwrap_codec_transforms(expr.payload if isinstance(expr, WireCodecExpr) else expr)
+    unw = unwrap_codec_transforms(expr)
     if isinstance(unw.core, (CodecAtom, StreamLutCode)): return unw.core.best_hw_operand(arch)
     return best if (best := arch.best_mma_operand(codec_expr_structure(expr).supported_operands())) is not None else (HwOperand.BF16 if arch.supports_mma(HwOperand.BF16) else HwOperand.F32)
 
@@ -783,12 +1056,24 @@ def evaluate_codec_expr(
     expr: CodecExpr, *, channel_energies: Sequence[float] | None = None, tensor_moments: TensorMoments | None = None,
     partner_bases: Sequence[OrthoBasis] | None = None, m: int = 8, n: int = 4096, k: int = 4096,
     bw_gbs: float | None = None, node_arch: str | NodeArch = M5_ULTRA_NODE, basis_hoisted: bool = True, depth_L: int = 3, temperature: float = 0.7,
+    link: DirectedLink | None = None, pipelined: bool = True, write_output: bool = True,
+    moments: OperatorMoments | None = None,
 ) -> tuple[float, float, float, float]:
     node = resolve_target_node(node_arch)
-    mom = evaluate_operator_moments(expr, channel_energies=channel_energies, tensor_moments=tensor_moments, partner_bases=partner_bases)
+    mom = moments if moments is not None else evaluate_operator_moments(expr, channel_energies=channel_energies, tensor_moments=tensor_moments, partner_bases=partner_bases)
     kl_val, eff_bw = mom.analytical_kl(depth_L=depth_L, temperature=temperature), max((bw_gbs if bw_gbs is not None else node.total_dram_bw_gbs) * node.mem_bw_efficiency, 1.0)
-    def _sub_t(sub: CodecExpr, *, ce: Sequence[float] | None = None, k_val: int = k, bh: bool = basis_hoisted) -> float:
-        return evaluate_codec_expr(sub, channel_energies=ce, m=m, n=n, k=k_val, bw_gbs=bw_gbs, node_arch=node, basis_hoisted=bh, depth_L=depth_L, temperature=temperature)[3]
+    if link is not None:
+        ps, bf16_b = codec_expr_structure(expr), float(m) * float(n) * 2.0
+        tx_b = ps.header_bytes_fixed + float(m) * float(n) * (mom.bpe / 8.0)
+        enc_g, dec_g = derive_codec_bw(node, ps, basis_hoisted=basis_hoisted)
+        is_raw_passthrough = isinstance(expr, CodecAtom) and expr.kind in (AtomKind.BF16, AtomKind.FP32)
+        t_enc = 0.0 if is_raw_passthrough else (node.launch_alpha_us + (bf16_b / (max(enc_g, 1.0) * 1e9)) * 1e6)
+        t_dec = 0.0 if is_raw_passthrough else (node.launch_alpha_us + (bf16_b / (max(dec_g, 1.0) * 1e9)) * 1e6)
+        t_link = (tx_b / (max(float(link.rate_gbs), 0.1) * 1e9)) * 1e6
+        t_us = float(link.latency_us) + t_enc + (max(t_link, t_dec) if pipelined else (t_link + t_dec))
+        return (round(mom.bpe, 3), round(mom.snr_db, 2), kl_val, round(t_us, 3))
+    def _sub_t(sub: CodecExpr, *, ce: Sequence[float] | None = None, k_val: int = k, bh: bool = basis_hoisted, wo: bool = write_output) -> float:
+        return evaluate_codec_expr(sub, channel_energies=ce, tensor_moments=tensor_moments, m=m, n=n, k=k_val, bw_gbs=bw_gbs, node_arch=node, basis_hoisted=bh, depth_L=depth_L, temperature=temperature, write_output=wo)[3]
     if isinstance(expr, DiagonalGauge):
         t_in = _sub_t(expr.inner, ce=channel_energies)
         if expr.folded_into_norm:
@@ -798,11 +1083,20 @@ def evaluate_codec_expr(
             t_us = t_in + (float(k) * (nc_bpe / 8.0) / (eff_bw * 1e9)) * 1e6
         else:
             t_us = t_in + node.launch_alpha_us + (float(m) * float(k) * 4.0 / (eff_bw * 1e9)) * 1e6
+    elif isinstance(expr, OrthoWrap) and isinstance(expr.inner, (DiagonalGauge, OrthoWrap, BlockSplitSum, SubspaceSplitSum, ResidualCode, RecurrentCarryCodec, KVCacheCodec)):
+        t_in = _sub_t(expr.inner, ce=channel_energies, bh=basis_hoisted)
+        t_bas = (float(m) * float(k) * 18.0 / (max(node.alu_f32_tflops, 0.1) * 1e6)) if (not basis_hoisted and expr.basis.is_hadamard) else 0.0
+        t_us = t_in + t_bas
     elif isinstance(expr, LogRangeCode):
         t_us = (float(k) * (mom.bpe / 8.0) / (eff_bw * 1e9)) * 1e6
     elif isinstance(expr, BlockSplitSum):
         active = [s for s in expr.strata if s.width > 0]
-        t_us = 0.0 if not active else (node.launch_alpha_us + sum(max(0.0, _sub_t(s.codec, k_val=s.width, bh=basis_hoisted) - node.launch_alpha_us) for s in active))
+        if not active:
+            t_us = 0.0
+        else:
+            body_sum = sum(max(0.0, _sub_t(s.codec, k_val=s.width, bh=basis_hoisted, wo=False) - node.launch_alpha_us) for s in active)
+            t_epilogue = ((float(m) * float(n) * 2.0) / (eff_bw * 1e9)) * 1e6 if write_output else 0.0
+            t_us = node.launch_alpha_us + max(body_sum, t_epilogue)
     elif isinstance(expr, SubspaceSplitSum):
         st = codec_expr_structure(expr.subspace)
         t_us = _sub_t(expr.complement) + derive_local_linear_cost(node, st, m, expr.rank_r, k, basis_hoisted=True).time_us + derive_local_linear_cost(node, st, m, n, expr.rank_r, basis_hoisted=True).time_us
@@ -819,50 +1113,37 @@ def evaluate_codec_expr(
         _, hbw = derive_codec_bw(node, codec_expr_structure(expr.hot), basis_hoisted=expr.basis_hoisted_qk)
         _, cbw = derive_codec_bw(node, codec_expr_structure(expr.cold), basis_hoisted=expr.basis_hoisted_qk)
         t_us = node.launch_alpha_us + (hf * tot_e * 2.0 / ((hbw or eff_bw) * 1e9) + (1.0 - hf) * tot_e * 2.0 / ((cbw or eff_bw) * 1e9)) * 1e6
-    elif isinstance(expr, WireCodecExpr):
-        ps, bf16_b = codec_expr_structure(expr.payload), float(m) * float(n) * 2.0
-        wire_b = ps.header_bytes_fixed + float(m) * float(n) * (mom.bpe / 8.0)
-        enc_g, dec_g = derive_codec_bw(node, ps, basis_hoisted=basis_hoisted)
-        t_enc = 0.0 if mom.bpe >= 16.0 else (node.launch_alpha_us + (bf16_b / (max(enc_g, 1.0) * 1e9)) * 1e6)
-        t_dec = 0.0 if mom.bpe >= 16.0 else (node.launch_alpha_us + (bf16_b / (max(dec_g, 1.0) * 1e9)) * 1e6)
-        t_wire = (wire_b / (max(expr.link_gbs, 0.1) * 1e9)) * 1e6
-        t_us = expr.latency_us + t_enc + (max(t_wire, t_dec) if expr.pipelined else (t_wire + t_dec))
     else:
-        t_us = derive_local_linear_cost(node, codec_expr_structure(expr), m, n, k, basis_hoisted=basis_hoisted).time_us
+        t_us = derive_local_linear_cost(node, codec_expr_structure(expr), m, n, k, basis_hoisted=basis_hoisted, write_output=write_output).time_us
         unw_c = unwrap_codec_transforms(expr)
-        if isinstance(unw_c.core, MixedRadixPack):
+        mr_core: MixedRadixPack | None = unw_c.core if isinstance(unw_c.core, MixedRadixPack) else None
+        sp_ko = 0
+        if isinstance(unw_c.core, SparseOutlierSplit):
+            sp_ko = int(unw_c.core.k_outliers)
+            bu = unwrap_codec_transforms(unw_c.core.bulk)
+            if isinstance(bu.core, MixedRadixPack):
+                mr_core = bu.core
+        if mr_core is not None and mr_core.carry_free_mma:
             in_rot = any(b != IDENTITY_BASIS for b in unw_c.ortho_bases)
-            pr2 = tensor_moments.lookup(rotated=in_rot, k_outliers=0)[0] if tensor_moments is not None else 7.3
-            p_ov = unw_c.core.radix_spec.overflow_prob(peak_to_rms2=pr2)
-            t_us *= (1.0 + 1.5 * p_ov)
+            pr2 = tensor_moments.lookup(rotated=in_rot, k_outliers=sp_ko)[0] if tensor_moments is not None else 7.3
+            p_ov = mr_core.radix_spec.overflow_prob(peak_to_rms2=pr2)
+            t_us = node.launch_alpha_us + max(0.0, t_us - node.launch_alpha_us) * (1.0 + 1.5 * p_ov)
     return (round(mom.bpe, 3), round(mom.snr_db, 2), kl_val, round(t_us, 3))
 
 
-# 5. CodecExpr <-> CodecDescriptor Factorized Lowering & Wire Projection
-_ATOM_KIND_TO_ID: dict[AtomKind, AtomId] = {
-    AtomKind.BF16: AtomId.BF16, AtomKind.INT4: AtomId.INT4_SYM, AtomKind.INT4_ASYM: AtomId.INT4_ASYM_ZP, AtomKind.INT6: AtomId.INT6_SYM,
-    AtomKind.INT8: AtomId.INT8_SYM, AtomKind.LUT4_16: AtomId.LUT4_16, AtomKind.FP4_E2M1: AtomId.FP4_E2M1,
-    AtomKind.FP8_E4M3: AtomId.FP8_E4M3, AtomKind.RVQ_27B: AtomId.RVQ_27B, AtomKind.FP32: AtomId.FP32,
-    AtomKind.ZERO: AtomId.ZERO, AtomKind.STREAM_LUT_I8: AtomId.STREAM_LUT_I8,
-}
+# 5. CodecExpr <-> CodecDescriptor Factorized Lowering & Wire Projection (derived from abi_schema.ATOM_SPECS)
+_ATOM_KIND_TO_ID: dict[AtomKind, AtomId] = {ak: ATOM_SPEC_BY_NAME[ak.value].atom_id for ak in AtomKind}
 _ATOM_ID_TO_ATOM: dict[AtomId, CodecAtom] = {
     AtomId.BF16: ATOM_WIRE_BF16, AtomId.FP16: ATOM_WIRE_BF16, AtomId.FP32: ATOM_FP32,
     AtomId.INT4_SYM: ATOM_INT4, AtomId.INT4_ASYM_ZP: ATOM_INT4_ASYM, AtomId.INT6_SYM: ATOM_INT6,
     AtomId.INT8_SYM: ATOM_INT8, AtomId.LUT4_16: ATOM_LUT4_16, AtomId.FP4_E2M1: ATOM_FP4_E2M1,
     AtomId.FP8_E4M3: ATOM_FP8_E4M3, AtomId.RVQ_27B: ATOM_RVQ_27B, AtomId.ZERO: ATOM_ZERO,
 }
-_ATOM_DEFAULT_SCALE: dict[AtomId, ScaleFmt] = {
-    AtomId.BF16: ScaleFmt.NONE, AtomId.FP16: ScaleFmt.NONE, AtomId.FP32: ScaleFmt.NONE,
-    AtomId.INT4_SYM: ScaleFmt.BLK64_FP16, AtomId.INT6_SYM: ScaleFmt.BLK64_FP16, AtomId.INT8_SYM: ScaleFmt.BLK64_FP16,
-    AtomId.LUT4_16: ScaleFmt.BLK64_FP16, AtomId.FP4_E2M1: ScaleFmt.BLK16_FP8_E4M3, AtomId.FP8_E4M3: ScaleFmt.BLK32_E8M0,
-    AtomId.INT4_ASYM_ZP: ScaleFmt.BLK64_FP16_ZP, AtomId.RVQ_27B: ScaleFmt.BLK64_FP16, AtomId.QJL_1B: ScaleFmt.BLK64_FP16,
-    AtomId.ZERO: ScaleFmt.NONE, AtomId.STREAM_LUT_I8: ScaleFmt.PER_ROW_FP32,
-}
-_ATOM_DEFAULT_LUT: dict[AtomId, LutKind] = {AtomId.LUT4_16: LutKind.LUT16_F32, AtomId.FP4_E2M1: LutKind.NVFP4_GSCALE, AtomId.STREAM_LUT_I8: LutKind.LUT_I8_SRAM}
+_ATOM_DEFAULT_SCALE: dict[AtomId, ScaleFmt] = {aid: sp.default_scale_fmt for aid, sp in ATOM_SPECS.items()}
+_ATOM_DEFAULT_LUT: dict[AtomId, LutKind] = {aid: sp.default_lut_kind for aid, sp in ATOM_SPECS.items() if sp.default_lut_kind != LutKind.NONE}
 _WIRE_NAME_TABLE: dict[AtomKind, tuple[str, str]] = {
-    AtomKind.BF16: ("bf16", "bf16"), AtomKind.FP32: ("fp32", "fp32"), AtomKind.ZERO: ("zero", "zero"),
-    AtomKind.FP4_E2M1: ("nvfp4_pk", "nvfp4_pk"), AtomKind.FP8_E4M3: ("fp8", "fp8"),
-    AtomKind.INT8: ("int8", "had8"), AtomKind.INT6: ("int6", "had6_pk"), AtomKind.INT4: ("int4", "had4"), AtomKind.INT4_ASYM: ("asym4", "had_asym4"), AtomKind.LUT4_16: ("lut4", "had_lut4"),
+    ak: (ATOM_SPEC_BY_NAME[ak.value].wire_name_raw, ATOM_SPEC_BY_NAME[ak.value].wire_name_had)
+    for ak in AtomKind if ak != AtomKind.STREAM_LUT_I8 and ak != AtomKind.RVQ_27B
 }
 
 def descriptor_to_codec_expr(desc: CodecDescriptor) -> CodecExpr:
@@ -884,9 +1165,6 @@ def lower_expr_to_descriptor(expr: CodecExpr) -> CodecDescriptor | None:
     basis, walsh_row, sparse_k, sparse_dt, cur = BasisKind.IDENTITY, 0, 0, SparseDtype.BF16, expr
     while True:
         if isinstance(cur, DiagonalGauge): cur = cur.inner
-        elif isinstance(cur, WireCodecExpr):
-            if cur.carry_codec is not None: return None
-            cur = cur.payload
         elif isinstance(cur, KVCacheCodec): cur = cur.cold
         elif isinstance(cur, OrthoWrap):
             if cur.basis.kind == OrthoKind.RADEMACHER_FWHT:
@@ -907,9 +1185,8 @@ def lower_expr_to_descriptor(expr: CodecExpr) -> CodecDescriptor | None:
     aid = _ATOM_KIND_TO_ID[cur.kind]
     return CodecDescriptor(aid, _ATOM_DEFAULT_SCALE[aid], basis, walsh_row, sparse_k, sparse_dt, _ATOM_DEFAULT_LUT.get(aid, LutKind.NONE))
 
-def codec_expr_to_wire_codec_name(expr: CodecExpr) -> str:
-    payload = expr.payload if isinstance(expr, WireCodecExpr) else expr
-    unw = unwrap_codec_transforms(payload)
+def codec_expr_tag(expr: CodecExpr) -> str:
+    unw = unwrap_codec_transforms(expr)
     has_had, core, sparse_k, sparse_tag = any(b.is_hadamard for b in unw.ortho_bases), unw.core, 0, ""
     if isinstance(core, SparseOutlierSplit):
         sparse_k, out_ex, bu = int(core.k_outliers), core.outlier, unwrap_codec_transforms(core.bulk)
@@ -917,13 +1194,13 @@ def codec_expr_to_wire_codec_name(expr: CodecExpr) -> str:
         oa = out_ex.kind if isinstance(out_ex, CodecAtom) else AtomKind.BF16
         sparse_tag = "fp8" if oa == AtomKind.FP8_E4M3 else ("i8" if oa == AtomKind.INT8 else ("f32" if oa == AtomKind.FP32 else ""))
     elif isinstance(core, BlockSplitSum) and (active := [s for s in core.strata if s.width > 0]):
-        return codec_expr_to_wire_codec_name(max(active, key=lambda s: s.width).codec)
+        return codec_expr_tag(max(active, key=lambda s: s.width).codec)
     elif isinstance(core, ResidualCode):
         b_ex = OrthoWrap(unw.ortho_bases[0], core.base) if (has_had and not any(b.is_hadamard for b in unwrap_codec_transforms(core.base).ortho_bases)) else core.base
         r_ex = OrthoWrap(unw.ortho_bases[0], core.residual) if (has_had and not any(b.is_hadamard for b in unwrap_codec_transforms(core.residual).ortho_bases)) else core.residual
-        return f"res_{codec_expr_to_wire_codec_name(b_ex)}__{codec_expr_to_wire_codec_name(r_ex)}"
-    elif isinstance(core, RecurrentCarryCodec): return codec_expr_to_wire_codec_name(core.base)
-    elif isinstance(core, KVCacheCodec): return codec_expr_to_wire_codec_name(core.cold)
+        return f"res_{codec_expr_tag(b_ex)}__{codec_expr_tag(r_ex)}"
+    elif isinstance(core, RecurrentCarryCodec): return codec_expr_tag(core.base)
+    elif isinstance(core, KVCacheCodec): return codec_expr_tag(core.cold)
     if isinstance(core, CodecAtom):
         pair = _WIRE_NAME_TABLE.get(core.kind)
         base = (pair[1] if has_had else pair[0]) if pair is not None else core.kind.value
@@ -931,15 +1208,14 @@ def codec_expr_to_wire_codec_name(expr: CodecExpr) -> str:
         st_s = f"x{core.stages}" if int(core.stages) > 1 else ""
         base = f"{'had_' if has_had else ''}slut{core.bits_per_index}b{st_s}"
     elif isinstance(core, LogRangeCode): base = core.label()
-    elif isinstance(core, MixedRadixPack): base = f"{'had_' if has_had else ''}mr{core.row_pack}x{core.col_pack}_{codec_expr_to_wire_codec_name(core.inner)}"
-    else: base = payload.label()
+    elif isinstance(core, MixedRadixPack): base = f"{'had_' if has_had else ''}mr{core.row_pack}x{core.col_pack}_{codec_expr_tag(core.inner)}"
+    else: base = expr.label()
     return f"sp{sparse_k}{sparse_tag}_{base}" if sparse_k > 0 else base
 
-def project_wire_codec_expr(expr: CodecExpr) -> tuple[str, str, float, int]:
-    payload = expr.payload if isinstance(expr, WireCodecExpr) else expr
-    unw = unwrap_codec_transforms(payload)
+def project_codec_expr(expr: CodecExpr) -> tuple[str, str, float, int]:
+    unw = unwrap_codec_transforms(expr)
     basis = next(("fwht64" if b.is_hadamard else "rht64" for b in unw.ortho_bases if b.is_hadamard or b.kind == OrthoKind.ROTATION), "id")
-    core, name, bpe = unw.core, codec_expr_to_wire_codec_name(payload), float(effective_bpe(expr))
+    core, name, bpe = unw.core, codec_expr_tag(expr), float(effective_bpe(expr))
     if isinstance(core, SparseOutlierSplit):
         if basis == "id" and any(b.is_hadamard for b in unwrap_codec_transforms(core.bulk).ortho_bases): basis = "fwht64"
         return name, basis, bpe, max(1, int(core.block_size))
@@ -949,12 +1225,12 @@ def project_wire_codec_expr(expr: CodecExpr) -> tuple[str, str, float, int]:
         blk = max(1, int(core.block_size)) if isinstance(core, StreamLutCode) else (64 if basis != "id" else 1)
     return name, basis, bpe, blk
 
-def infer_wire_codec_expr(name: str, bits_per_elem: float = -1.0, basis: str = "") -> CodecExpr:
+def parse_codec_expr(name: str, bits_per_elem: float = -1.0, basis: str = "") -> CodecExpr:
     key, bkey = name.strip().lower(), basis.strip().lower()
     if key in ("zero", "null", "atom_zero") or bits_per_elem == 0.0: return ATOM_ZERO
     if key.startswith("res_") and "__" in key:
         p0, p1 = key[4:].split("__", 1)
-        e0, e1 = infer_wire_codec_expr(p0, -1.0, bkey), infer_wire_codec_expr(p1, -1.0, bkey)
+        e0, e1 = parse_codec_expr(p0, -1.0, bkey), parse_codec_expr(p1, -1.0, bkey)
         if isinstance(e0, OrthoWrap) and isinstance(e1, OrthoWrap) and e0.basis == e1.basis:
             return OrthoWrap(e0.basis, ResidualCode(e0.inner, e1.inner, 0, 0, 0, False))
         return ResidualCode(e0, e1, 0, 0, 0, False)
@@ -986,24 +1262,16 @@ def infer_wire_codec_expr(name: str, bits_per_elem: float = -1.0, basis: str = "
         mr_head, mr_tail = key.split("_", 1)
         rp_s, cp_s = mr_head[2:].split("x", 1)
         if not (rp_s.isdigit() and cp_s.isdigit()):
-            raise ValueError(f"Invalid mixed-radix wire codec specification: {name!r}")
-        core = MixedRadixPack(infer_wire_codec_expr(mr_tail, -1.0, "id"), row_pack=int(rp_s), col_pack=int(cp_s))
+            raise ValueError(f"Invalid mixed-radix codec specification: {name!r}")
+        core = MixedRadixPack(parse_codec_expr(mr_tail, -1.0, "id"), row_pack=int(rp_s), col_pack=int(cp_s))
     elif "int4" in key or "had4" in key or key == "i4": core = ATOM_INT4
     elif "int6" in key or "had6" in key or key == "i6": core = ATOM_INT6
     elif "int8" in key or "had8" in key or "raw_u8" in key or key == "i8": core = ATOM_INT8
     elif bits_per_elem > 0.0: core = ATOM_INT4 if bits_per_elem <= 4.5 else (ATOM_INT6 if bits_per_elem <= 6.5 else (ATOM_INT8 if bits_per_elem <= 8.5 else (ATOM_WIRE_BF16 if bits_per_elem <= 16.0 else ATOM_FP32)))
-    else: raise ValueError(f"Unrecognized wire codec specification: {name!r}")
+    else: raise ValueError(f"Unrecognized codec specification: {name!r}")
     if sparse_k > 0: core = SparseOutlierSplit(sparse_k, 64, sparse_out, core)
     if use_had: return OrthoWrap(RAD_FWHT64_BASIS, core)
     return OrthoWrap(OrthoBasis(OrthoKind.ROTATION, axis=-1, block_size=64), core) if use_rot else core
-
-def resolve_wire_codec_fields(name: str, bits_per_elem: float, basis: str, codec_expr: CodecExpr | None) -> tuple[str, str, float, CodecExpr]:
-    if codec_expr is not None:
-        dn, db, dbpe, _ = project_wire_codec_expr(codec_expr)
-        return dn, (basis or db), (bits_per_elem if bits_per_elem >= 0.0 else dbpe), codec_expr
-    eb = basis or ("fwht64" if "had" in name.lower() else "id")
-    inf = infer_wire_codec_expr(name, bits_per_elem, eb)
-    return name, eb, (bits_per_elem if bits_per_elem >= 0.0 else float(effective_bpe(inf))), inf
 
 
 # 6. Pareto Image Synthesis, Wire Codec Selection, and Compositional Helpers
@@ -1048,7 +1316,6 @@ def to_bilinear_terms(expr: CodecExpr, *, total_width: int = 4096, channel_energ
     _tag = lambda nm, sfx: f"{nm}:{sfx}" if nm else sfx
 
     def _emit(sub: CodecExpr, name: str, sup: str, w: int, e_off: int, e_frac: float, bases: tuple[OrthoBasis, ...], ga: float, gf: bool, stage: int) -> None:
-        if isinstance(sub, WireCodecExpr): _emit(sub.payload, name, sup, w, e_off, e_frac, bases, ga, gf, stage); return
         unw = unwrap_codec_transforms(sub)
         nb, nga, ngf, core = bases + unw.ortho_bases, (unw.gauges[-1].alpha if unw.gauges else ga), (all(g.folded_into_norm for g in unw.gauges) if unw.gauges else gf), unw.core
         if isinstance(core, BlockSplitSum):
@@ -1185,65 +1452,388 @@ def evaluate_bilinear_pair(
     return BilinearPairSpec(a_expr, w_expr, tuple(active_pairs), coupled_mse, round(10.0 * math.log10(1.0 / max(coupled_mse, 1e-30)), 2), (14.0 * coupled_mse) / (2.0 * t_temp * t_temp), round(tot_us, 3), round(effective_bpe(a_expr) + effective_bpe(w_expr), 3), best_op, basis_all_cancel)
 
 
-def solve_blocksplit_waterfilling(
-    channel_energies: Sequence[float], codec_pool: Sequence[CodecExpr], *, k_total: int, target_kl: float = 0.01,
-    node_arch: str | NodeArch = M5_ULTRA_NODE, m: int = 8, n: int = 4096, align_k: int = 64,
-    depth_L: int = 3, temperature: float = 0.7,
-) -> tuple[BlockSplitSum, ...]:
-    kt, ak = int(k_total), max(1, int(align_k))
-    if kt < 2 * ak or (kt % ak) != 0 or len(channel_energies) != kt or not codec_pool: return ()
-    node = resolve_target_node(node_arch)
-    ranked_desc = sorted(range(kt), key=lambda i: float(channel_energies[i]), reverse=True)
-    blk_e = [sum(float(channel_energies[ranked_desc[b * ak + j]]) for j in range(ak)) for b in range(kt // ak)]
-    tot_e = max(sum(blk_e), 1e-18); blk_ef = [e / tot_e for e in blk_e]
-    scored = [(c, *evaluate_codec_expr(c, m=m, n=n, k=ak, node_arch=node, basis_hoisted=True, depth_L=depth_L, temperature=temperature)) for c in codec_pool]
-    pareto_pool: list[tuple[CodecExpr, float, float, float]] = []; best_kl = math.inf
-    for c, bpe, _, kl_c, tus in sorted(scored, key=lambda x: (x[1], x[4], x[3])):
-        if kl_c < best_kl - 1e-12: pareto_pool.append((c, bpe, kl_c, tus)); best_kl = kl_c
-    if len(pareto_pool) < 2: return ()
-    out_splits: list[BlockSplitSum] = []; seen_sig: set[tuple[tuple[int, str], ...]] = set(); perm_hi = tuple(ranked_desc)
-    for lam_exp in (-2, -1, 0, 1, 2, 3, 4, 5):
-        lam = 10.0 ** float(lam_exp); runs: list[tuple[int, int]] = []
-        for ef in blk_ef:
-            ci = min(range(len(pareto_pool)), key=lambda idx: pareto_pool[idx][1] + lam * ef * pareto_pool[idx][2])
-            if runs and runs[-1][0] == ci: runs[-1] = (ci, runs[-1][1] + ak)
-            else: runs.append((ci, ak))
-        if len(runs) < 2 or (sig := tuple((w_r, pareto_pool[ci_r][0].label()) for ci_r, w_r in runs)) in seen_sig: continue
-        seen_sig.add(sig)
-        names = ("hi", "mid", "bulk") if len(runs) == 3 else (("hi", "bulk") if len(runs) == 2 else tuple(f"s{i}" for i in range(len(runs))))
-        out_splits.append(BlockSplitSum(tuple(BlockStratum(names[ri], w_r, pareto_pool[ci_r][0]) for ri, (ci_r, w_r) in enumerate(runs)), perm_hi, kt))
-    return tuple(out_splits)
-
-
 @dataclass(frozen=True)
 class CodecFrontierPoint:
     expr: CodecExpr; bpe: float; snr_db: float; kl: float; time_us: float; lyapunov_shift: float; bulk_bpe: float
 
-def _convex_lower_hull_2d(pts: list[CodecFrontierPoint], x_attr: str) -> list[CodecFrontierPoint]:
-    pareto, best_kl = [], math.inf
-    for p in sorted(pts, key=lambda pt: (float(getattr(pt, x_attr)), pt.kl, pt.time_us, pt.bpe)):
-        if p.kl < best_kl - 1e-12: pareto.append(p); best_kl = p.kl
-    hull: list[CodecFrontierPoint] = []
-    for p in pareto:
+
+def _default_codec_cost_vector(pt: CodecFrontierPoint) -> tuple[float, ...]:
+    return (pt.time_us, pt.bpe, pt.kl)
+
+
+def pareto_nondominated(
+    items: Sequence[_T], cost_fn: Callable[[_T], Sequence[float]], *, eps: float = 1e-12,
+) -> list[_T]:
+    """Return the exact N-dimensional Pareto-nondominated subset under an arbitrary cost-vector functor."""
+    vecs = [tuple(float(v) for v in cost_fn(it)) for it in items]
+    keep: list[_T] = []
+    for i, vi in enumerate(vecs):
+        dominated = False
+        for j, vj in enumerate(vecs):
+            if i == j:
+                continue
+            if all(b <= a + eps for a, b in zip(vi, vj)) and any(b < a - eps for a, b in zip(vi, vj)):
+                dominated = True
+                break
+        if not dominated:
+            keep.append(items[i])
+    return keep
+
+
+def select_by_cost_vector(
+    pts: Sequence[_T],
+    cost_fn: Callable[[_T], Sequence[float]],
+    *,
+    constraint_fn: Callable[[_T], bool] | None = None,
+) -> _T:
+    """Select the lexicographically optimal nondominated point for any caller-supplied cost-vector functor."""
+    if not pts:
+        raise NoFeasiblePlanError("Empty candidate frontier")
+    pool = [p for p in pts if constraint_fn(p)] if constraint_fn is not None else list(pts)
+    if not pool:
+        raise NoFeasiblePlanError("No candidate satisfies caller constraint_fn")
+    nd = pareto_nondominated(pool, cost_fn)
+    return min(nd, key=lambda p: tuple(float(v) for v in cost_fn(p)))
+
+
+@dataclass(frozen=True)
+class WaterfillingBreakpoint:
+    """One piecewise-constant interval ``[lam_lo, lam_hi)`` on the exact Lagrangian lower hull."""
+    lam_lo: float; lam_hi: float; codec_idx: int; codec: CodecExpr
+    resource_cost: float; unit_distortion: float
+
+
+@dataclass(frozen=True)
+class WaterfillingBreakpointTable:
+    """Exact algebraically derived closed-loop online codec dispatch table.
+
+    Maps any live block's effective Lagrangian slope ``eff_lam = lam * e_b * d_scale``
+    to its exact Pareto-optimal ``CodecExpr`` in ``O(log K)``, and supports exact
+    closed-loop ``dispatch_blocks_online`` bisecting ``lam`` to guarantee
+    ``sum_b e_b * d_scale_b * d(codec_b) <= max_kl`` under arbitrary runtime outlier shifts.
+    """
+    node_sku: str
+    block_size: int
+    resource_name: str
+    breakpoints: tuple[WaterfillingBreakpoint, ...]
+    candidate_codecs: tuple[CodecExpr, ...]
+    critical_lambdas: tuple[float, ...]
+    target_kl: float = 1e-4
+    depth_L: int = 3
+    temperature: float = 0.7
+
+    def select_for_effective_lambda(self, eff_lam: float) -> CodecExpr:
+        """Return the exact hull-optimal ``CodecExpr`` for effective slope ``eff_lam`` in O(log K)."""
+        if not self.breakpoints:
+            raise NoFeasiblePlanError("Empty WaterfillingBreakpointTable")
+        return self._select_bp(eff_lam).codec
+
+    def _select_bp(self, eff_lam: float) -> WaterfillingBreakpoint:
+        x = max(0.0, float(eff_lam))
+        lo, hi = 0, len(self.breakpoints) - 1
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if x >= self.breakpoints[mid].lam_hi:
+                lo = mid + 1
+            else:
+                hi = mid
+        return self.breakpoints[lo]
+
+    def dispatch_blocks_online(
+        self,
+        block_energies: Sequence[float],
+        *,
+        max_kl: float | None = None,
+        block_distortion_scales: Sequence[float] | None = None,
+    ) -> BlockSplitSum:
+        """Closed-loop online block-to-codec assignment guaranteeing total KL <= ``max_kl``."""
+        nb = len(block_energies)
+        if nb <= 0 or not self.breakpoints:
+            raise NoFeasiblePlanError("dispatch_blocks_online requires non-empty block_energies and breakpoints")
+        if block_distortion_scales is not None and len(block_distortion_scales) != nb:
+            raise ValueError(f"block_distortion_scales length {len(block_distortion_scales)} != {nb}")
+        tot_e = max(sum(max(0.0, float(e)) for e in block_energies), 1e-24)
+        ef = [max(0.0, float(e)) / tot_e for e in block_energies]
+        ds = [max(1e-6, float(s)) for s in block_distortion_scales] if block_distortion_scales is not None else [1.0] * nb
+        weights = [ef[b] * ds[b] for b in range(nb)]
+        kl_cap = float(self.target_kl if max_kl is None else max_kl)
+
+        def _eval_lam(lam: float) -> tuple[float, list[WaterfillingBreakpoint]]:
+            bps = [self._select_bp(lam * weights[b]) for b in range(nb)]
+            kl_tot = sum(weights[b] * bps[b].unit_distortion for b in range(nb))
+            return kl_tot, bps
+
+        cand_lams: list[float] = [0.0]
+        for b in range(nb):
+            wb = weights[b]
+            if wb <= 1e-18:
+                continue
+            for crit in self.critical_lambdas:
+                cand_lams.append((crit / wb) * (1.0 + 1e-9))
+        cand_lams = sorted(set(cand_lams))
+        lo, hi = 0, len(cand_lams) - 1
+        chosen_bps = _eval_lam(cand_lams[-1])[1]
+        if _eval_lam(cand_lams[0])[0] <= kl_cap + 1e-12:
+            chosen_bps = _eval_lam(cand_lams[0])[1]
+        elif _eval_lam(cand_lams[-1])[0] <= kl_cap + 1e-12:
+            while lo < hi:
+                mid = (lo + hi) // 2
+                if _eval_lam(cand_lams[mid])[0] <= kl_cap + 1e-12:
+                    hi = mid
+                else:
+                    lo = mid + 1
+            chosen_bps = _eval_lam(cand_lams[lo])[1]
+
+        by_idx: dict[int, list[int]] = {}
+        for b, bp in enumerate(chosen_bps):
+            by_idx.setdefault(bp.codec_idx, []).append(b)
+        bp_by_ci = {bp.codec_idx: bp for bp in self.breakpoints}
+        ordered = sorted(by_idx.items(), key=lambda kv: (bp_by_ci[kv[0]].unit_distortion, -bp_by_ci[kv[0]].resource_cost))
+        ak = max(1, int(self.block_size))
+        norm_g = [(ci, tuple(sorted(blks, key=lambda bb: -weights[bb]))) for ci, blks in ordered]
+        return _build_blocksplit_from_groups(norm_g, {ci: bp.codec for ci, bp in bp_by_ci.items()}, ak, nb * ak)
+
+
+def _stratum_names(n_strata: int) -> tuple[str, ...]:
+    return ("hi", "mid", "bulk") if n_strata == 3 else (("hi", "bulk") if n_strata == 2 else tuple(f"s{i}" for i in range(n_strata)))
+
+
+def _build_blocksplit_from_groups(
+    norm_groups: Sequence[tuple[int, tuple[int, ...]]],
+    codecs_by_idx: Sequence[CodecExpr] | dict[int, CodecExpr],
+    align_k: int,
+    k_total: int,
+) -> BlockSplitSum:
+    perm_cols = tuple(b * align_k + j for _, blks in norm_groups for b in blks for j in range(align_k))
+    names = _stratum_names(len(norm_groups))
+    strata = tuple(BlockStratum(names[ri], len(blks) * align_k, codecs_by_idx[ci]) for ri, (ci, blks) in enumerate(norm_groups))
+    return BlockSplitSum(strata, perm_cols, k_total)
+
+
+def _hull_critical_slopes(hull: Sequence[tuple[int, float, float]]) -> list[float]:
+    return [
+        (hull[i + 1][1] - hull[i][1]) / (hull[i][2] - hull[i + 1][2])
+        for i in range(len(hull) - 1)
+        if hull[i][2] > hull[i + 1][2] + 1e-15 and hull[i + 1][1] > hull[i][1]
+    ]
+
+
+def _sample_critical_midpoints(crits: Iterable[float], *, cap: int = 24, bracket_single: bool = False) -> tuple[float, ...]:
+    s_crits = sorted(c for c in crits if c > 0.0)
+    if not s_crits:
+        return ()
+    mids = [math.sqrt(s_crits[i] * s_crits[i + 1]) for i in range(len(s_crits) - 1) if s_crits[i + 1] > s_crits[i] * (1.0 + 1e-9)]
+    if not mids and bracket_single:
+        mids = [s_crits[0] * 0.5, s_crits[0] * 2.0]
+    if len(mids) > cap:
+        mids = mids[:: max(1, len(mids) // cap)]
+    return tuple(mids)
+
+
+def _lower_envelope_hull_indexed(
+    items: Sequence[tuple[int, float, float]],
+) -> list[tuple[int, float, float]]:
+    """Exact lower convex hull of ``(idx, resource_r, distortion_d)`` points ordered by ascending ``r``."""
+    ordered = sorted(items, key=lambda p: (p[1], p[2]))
+    hull: list[tuple[int, float, float]] = []
+    for idx, r, d in ordered:
+        if hull and d >= hull[-1][2] - 1e-15:
+            continue
         while len(hull) >= 2:
-            a, b = hull[-2], hull[-1]
-            if (b.kl - a.kl) * (float(getattr(p, x_attr)) - float(getattr(b, x_attr))) >= (p.kl - b.kl) * (float(getattr(b, x_attr)) - float(getattr(a, x_attr))): hull.pop()
-            else: break
-        hull.append(p)
+            _, r0, d0 = hull[-2]
+            _, r1, d1 = hull[-1]
+            if (d1 - d0) * (r - r1) >= (d - d1) * (r1 - r0):
+                hull.pop()
+            else:
+                break
+        hull.append((idx, r, d))
     return hull
 
 
-_BARE_DENSE_ATOM_KINDS: frozenset[AtomKind] = frozenset({
-    AtomKind.BF16, AtomKind.FP32, AtomKind.INT8, AtomKind.FP8_E4M3,
-    AtomKind.INT4, AtomKind.INT4_ASYM, AtomKind.FP4_E2M1,
-})
+def _is_k_local_stratum_codec(expr: CodecExpr) -> bool:
+    """True iff ``expr`` is local to a K-axis block stratum (excludes global K-axis decompositions)."""
+    core = unwrap_codec_transforms(expr).core
+    if isinstance(core, (BlockSplitSum, SubspaceSplitSum)):
+        return False
+    if isinstance(core, ResidualCode) and int(core.rank_r) > 0:
+        return False
+    return True
+
+
+def synthesize_waterfilling_breakpoint_table(
+    codec_pool: Sequence[CodecExpr] | None = None,
+    *,
+    node_arch: str | NodeArch = M5_ULTRA_NODE,
+    m: int = 8, n: int = 4096, align_k: int = 64,
+    depth_L: int = 3, temperature: float = 0.7,
+    tensor_moments: TensorMoments | None = None,
+    cost_fn: Callable[[CodecFrontierPoint], Sequence[float]] | None = None,
+    resource_fn: Callable[[CodecFrontierPoint], float] | None = None,
+    resource_name: str = "time_us",
+    target_kl: float = 1e-4,
+) -> WaterfillingBreakpointTable:
+    """Synthesize the exact piecewise-constant closed-loop ``WaterfillingBreakpointTable`` for runtime consumption.
+
+    When ``codec_pool`` is omitted, derives the candidate strata directly from the single
+    compositional polycodec solver ``solve_compositional_codec_dp`` for ``node_arch``
+    (zero hardcoded or cherry-picked codec lists).
+    """
+    node, ak = resolve_target_node(node_arch), max(1, int(align_k))
+    eff_cost_fn = cost_fn or _default_codec_cost_vector
+    if codec_pool is None:
+        dp_pts = solve_compositional_codec_dp(
+            node, tensor_moments=tensor_moments, depth_L=depth_L, temperature=temperature,
+            m=m, n=n, k=ak, cost_fn=cost_fn,
+        )
+        eff_pool: Sequence[CodecExpr] = tuple(p.expr for p in dp_pts if _is_k_local_stratum_codec(p.expr))
+    else:
+        eff_pool = codec_pool
+    if not eff_pool:
+        raise NoFeasiblePlanError("synthesize_waterfilling_breakpoint_table requires non-empty codec_pool")
+    pts: list[CodecFrontierPoint] = []
+    for c in eff_pool:
+        bpe, snr, kl_c, tus = evaluate_codec_expr(
+            c, tensor_moments=tensor_moments, m=m, n=n, k=ak, node_arch=node,
+            basis_hoisted=True, depth_L=depth_L, temperature=temperature, write_output=False,
+        )
+        pts.append(CodecFrontierPoint(c, bpe, snr, kl_c, max(1e-6, tus - node.launch_alpha_us), 0.0, round(bulk_bpe_of(c), 3)))
+    nd = pareto_nondominated(pts, eff_cost_fn)
+    eff_r_fn = resource_fn or (lambda p: float(eff_cost_fn(p)[0]))
+    hull = _lower_envelope_hull_indexed([(i, float(eff_r_fn(p)), float(eff_cost_fn(p)[-1])) for i, p in enumerate(nd)])
+    if not hull:
+        raise NoFeasiblePlanError("Empty lower envelope hull for WaterfillingBreakpointTable")
+    crits = _hull_critical_slopes(hull)
+    bps: list[WaterfillingBreakpoint] = []
+    for i, (ci, r_v, d_v) in enumerate(hull):
+        l_lo = 0.0 if i == 0 else crits[i - 1]
+        l_hi = math.inf if i + 1 == len(hull) else crits[i]
+        bps.append(WaterfillingBreakpoint(l_lo, l_hi, ci, nd[ci].expr, r_v, d_v))
+    return WaterfillingBreakpointTable(
+        node_sku=node.sku_id, block_size=ak, resource_name=resource_name,
+        breakpoints=tuple(bps), candidate_codecs=tuple(p.expr for p in nd),
+        critical_lambdas=tuple(crits), target_kl=float(target_kl),
+        depth_L=int(depth_L), temperature=float(temperature),
+    )
+
+
+def _exact_waterfilling_multipliers(
+    pairs_r_d: Sequence[tuple[float, float]], block_energies: Sequence[float],
+) -> tuple[float, ...]:
+    """Derive exact critical Lagrangian breakpoints from lower-envelope hull slopes and block energy shares."""
+    slopes = _hull_critical_slopes(_lower_envelope_hull_indexed([(i, float(r), float(d)) for i, (r, d) in enumerate(pairs_r_d)]))
+    if not slopes:
+        return ()
+    distinct_ef = sorted({round(float(ef), 12) for ef in block_energies if ef > 1e-15})
+    return _sample_critical_midpoints({s / ef for s in slopes for ef in distinct_ef if s > 0.0}, cap=24)
+
+
+def _exact_per_block_multipliers(
+    r_vals: Sequence[float], d_blk: Sequence[Sequence[float]], blk_ef: Sequence[float],
+) -> tuple[float, ...]:
+    """Derive exact critical Lagrangian breakpoints across heterogeneous per-block literal R-D hulls."""
+    crits_set: set[float] = set()
+    nc = len(r_vals)
+    for b, ef in enumerate(blk_ef):
+        if ef > 1e-15:
+            crits_set.update(_hull_critical_slopes(_lower_envelope_hull_indexed([(i, float(r_vals[i]), float(ef) * float(d_blk[b][i])) for i in range(nc)])))
+    return _sample_critical_midpoints(crits_set, cap=28, bracket_single=True)
+
+
+def solve_blocksplit_waterfilling(
+    channel_energies: Sequence[float], codec_pool: Sequence[CodecExpr], *, k_total: int, target_kl: float = 0.01,
+    node_arch: str | NodeArch = M5_ULTRA_NODE, m: int = 8, n: int = 4096, align_k: int = 64,
+    depth_L: int = 3, temperature: float = 0.7,
+    tensor_moments: TensorMoments | None = None,
+    cost_fn: Callable[[CodecFrontierPoint], Sequence[float]] | None = None,
+    resource_fns: Sequence[Callable[[CodecFrontierPoint], float]] | None = None,
+) -> tuple[BlockSplitSum, ...]:
+    """Functional K-axis BlockSplit waterfilling parameterized by an arbitrary cost-vector functor.
+
+    When ``tensor_moments`` carries per-block literal online-weighted MSEs (``has_block_mse``),
+    every 64-column block is assigned independently using its literal per-block distortion curve
+    ``e_b * d_b(c)`` rather than a uniform whole-matrix scalar guess.
+    """
+    kt, ak = int(k_total), max(1, int(align_k))
+    if kt < 2 * ak or (kt % ak) != 0 or len(channel_energies) != kt or not codec_pool: return ()
+    node = resolve_target_node(node_arch)
+    nb = kt // ak
+    eff_cost_fn = cost_fn or _default_codec_cost_vector
+    pts: list[CodecFrontierPoint] = []
+    for c in codec_pool:
+        bpe, snr, kl_c, tus = evaluate_codec_expr(c, tensor_moments=tensor_moments, m=m, n=n, k=ak, node_arch=node, basis_hoisted=True, depth_L=depth_L, temperature=temperature, write_output=False)
+        pts.append(CodecFrontierPoint(c, bpe, snr, kl_c, max(1e-6, tus - node.launch_alpha_us), 0.0, round(bulk_bpe_of(c), 3)))
+    pareto_pool = pareto_nondominated(pts, eff_cost_fn)
+    if len(pareto_pool) < 2: return ()
+    if resource_fns is not None:
+        r_fns: tuple[Callable[[CodecFrontierPoint], float], ...] = tuple(resource_fns)
+    else:
+        dim = len(eff_cost_fn(pareto_pool[0]))
+        r_fns = tuple((lambda idx: (lambda p: float(eff_cost_fn(p)[idx])))(j) for j in range(max(1, dim - 1)))
+    out_splits: list[BlockSplitSum] = []
+    use_blk_literal = bool(
+        tensor_moments is not None
+        and tensor_moments.has_block_mse
+        and int(tensor_moments.block_size) == ak
+        and len(tensor_moments.block_energy_fracs) == nb
+    )
+    if use_blk_literal:
+        assert tensor_moments is not None
+        blk_ef = [float(e) for e in tensor_moments.block_energy_fracs]
+        # Precompute exact literal per-block distortion for every block and Pareto candidate
+        d_blk: list[list[float]] = []
+        for b in range(nb):
+            tm_b = tensor_moments.slice_for_blocks((b,))
+            d_blk.append([
+                evaluate_operator_moments(p.expr, tensor_moments=tm_b).analytical_kl(depth_L=depth_L, temperature=temperature)
+                for p in pareto_pool
+            ])
+        seen_blk_sig: set[tuple[tuple[tuple[int, ...], str], ...]] = set()
+        for r_fn in r_fns:
+            r_vals = [float(r_fn(p)) for p in pareto_pool]
+            for lam in _exact_per_block_multipliers(r_vals, d_blk, blk_ef):
+                by_ci: dict[int, list[int]] = {}
+                for b in range(nb):
+                    ci = min(range(len(pareto_pool)), key=lambda idx: r_vals[idx] + lam * blk_ef[b] * d_blk[b][idx])
+                    by_ci.setdefault(ci, []).append(b)
+                if len(by_ci) < 2:
+                    continue
+                # Canonical stratum order: descending (bpe, -kl) so hi -> mid -> bulk
+                ordered_groups = sorted(by_ci.items(), key=lambda kv: (-pareto_pool[kv[0]].bpe, pareto_pool[kv[0]].kl))
+                # Within each stratum, sort blocks by descending energy share
+                norm_groups = [(ci_g, tuple(sorted(blks, key=lambda bb: -blk_ef[bb]))) for ci_g, blks in ordered_groups]
+                bsig = tuple((blks, pareto_pool[ci_g].expr.label()) for ci_g, blks in norm_groups)
+                if bsig in seen_blk_sig:
+                    continue
+                seen_blk_sig.add(bsig)
+                out_splits.append(_build_blocksplit_from_groups(norm_groups, [p.expr for p in pareto_pool], ak, kt))
+        return tuple(out_splits)
+    ranked_desc = sorted(range(kt), key=lambda i: float(channel_energies[i]), reverse=True)
+    blk_e = [sum(float(channel_energies[ranked_desc[b * ak + j]]) for j in range(ak)) for b in range(nb)]
+    tot_e = max(sum(blk_e), 1e-18); blk_ef = [e / tot_e for e in blk_e]
+    seen_sig: set[tuple[tuple[int, str], ...]] = set(); perm_hi = tuple(ranked_desc)
+    for r_fn in r_fns:
+        r_vals = [float(r_fn(p)) for p in pareto_pool]
+        d_vals = [float(eff_cost_fn(p)[-1]) for p in pareto_pool]
+        for lam in _exact_waterfilling_multipliers(list(zip(r_vals, d_vals)), blk_ef):
+            runs: list[tuple[int, int]] = []
+            for ef in blk_ef:
+                ci = min(range(len(pareto_pool)), key=lambda idx: r_vals[idx] + lam * ef * d_vals[idx])
+                if runs and runs[-1][0] == ci: runs[-1] = (ci, runs[-1][1] + ak)
+                else: runs.append((ci, ak))
+            if len(runs) < 2 or (sig := tuple((w_r, pareto_pool[ci_r].expr.label()) for ci_r, w_r in runs)) in seen_sig: continue
+            seen_sig.add(sig)
+            names = _stratum_names(len(runs))
+            out_splits.append(BlockSplitSum(tuple(BlockStratum(names[ri], w_r, pareto_pool[ci_r].expr) for ri, (ci_r, w_r) in enumerate(runs)), perm_hi, kt))
+    return tuple(out_splits)
+
+
+_BARE_DENSE_ATOM_KINDS: frozenset[AtomKind] = frozenset(ak for ak in AtomKind if ATOM_SPEC_BY_NAME[ak.value].is_bare_dense)
 FP16_EQUIV_KL: float = 1e-4
 
 
 def is_bare_dense_codec(expr: CodecExpr) -> bool:
     """True iff ``expr`` is an uncomposed uniform dense 16/8/4-bit tensor representation."""
-    cur: CodecExpr = expr.payload if isinstance(expr, WireCodecExpr) else expr
-    core = unwrap_codec_transforms(cur).core
+    core = unwrap_codec_transforms(expr).core
     if isinstance(core, CodecAtom):
         return core.kind in _BARE_DENSE_ATOM_KINDS
     if isinstance(core, BlockSplitSum):
@@ -1287,22 +1877,16 @@ def select_roofline_pareto_optimal(
     return min(pts, key=lambda p: (p.kl, p.time_us, p.bpe))
 
 
-def solve_compositional_codec_dp(
-    node_or_link: str | NodeArch | DirectedLink, *, channel_energies: Sequence[float] | None = None,
-    tensor_moments: TensorMoments | None = None, partner_bases: Sequence[OrthoBasis] | None = None,
-    depth_L: int = 3, depth_idx: int = 0, temperature: float = 0.7, m: int = 8, n: int = 4096, k: int = 4096,
-    bw_gbs: float | None = None, basis_hoisted: bool | None = None, max_lyapunov_shift: float = 0.015,
-    op_chain: Sequence[tuple[str, str]] | None = None, require_measured: bool = False,
-    node: str | NodeArch | None = None,
-) -> tuple[CodecFrontierPoint, ...]:
-    if require_measured and (tensor_moments is None or not tensor_moments.is_measured):
-        raise NoFeasiblePlanError("solve_compositional_codec_dp requires measured TensorMoments (is_measured=True)")
-    is_link = isinstance(node_or_link, DirectedLink)
-    arch, link_gbs, link_lat = (resolve_target_node(node) if node is not None else M5_ULTRA_NODE, float(node_or_link.rate_gbs), float(node_or_link.latency_us)) if isinstance(node_or_link, DirectedLink) else (resolve_target_node(node_or_link), 0.0, 0.0)
-    nt, kt, eff_bh = max(1, int(n)), max(1, int(k)), ((not is_link) if basis_hoisted is None else bool(basis_hoisted))
-    basis = antithetic_fwht64_basis(depth_idx) if depth_idx > 0 else RAD_FWHT64_BASIS
-    rm = RoundingMode.RTN if is_link else RoundingMode.LDLQ_HESSIAN
-    _w = (lambda ex: WireCodecExpr(ex, link_gbs=link_gbs, latency_us=link_lat, pipelined=True)) if is_link else (lambda ex: ex)
+def _enumerate_single_stratum_polycodecs(
+    arch: NodeArch, *, is_link: bool, basis: OrthoBasis, rm: RoundingMode,
+    nt: int, kt: int, tensor_moments: TensorMoments | None,
+) -> tuple[list[CodecExpr], list[CodecExpr]]:
+    """Single orthogonal compositional polycodec grammar returning ``(composed_cands, stratum_boundary_atoms)``.
+
+    Applies each algebraic combinator (Basis/Gauge, SparseOutlierSplit, full-rank ResidualCode,
+    low-rank SVD ResidualCode, SubspaceSplitSum) uniformly over the leaf alphabet with zero
+    duplicated or cherry-picked per-family loops.
+    """
     has_norm_gauge = bool(tensor_moments is not None and tensor_moments.is_measured and tensor_moments.norm_dynamic_range > 1.001)
     norm_has_neg = bool(tensor_moments.norm_has_neg) if tensor_moments is not None else False
     log_cands: tuple[CodecExpr, ...] = (
@@ -1318,25 +1902,55 @@ def solve_compositional_codec_dp(
     _g = (lambda ex: _g_unfold(ex, norm_cands[0])) if (has_norm_gauge and fold_bad) else _g_fold
     sfmt = ScaleFmt.BLK64_FP16 if is_link else ScaleFmt.PER_ROW_FP32
     lut4_i8, lut2_i8 = StreamLutCode(4, 1, 1, "int8", True, scale_fmt=sfmt), StreamLutCode(2, 1, 1, "int8", True, scale_fmt=sfmt)
-    rvq2_4b, rvq2_2b = StreamLutCode(4, 1, 2, "int8", True, scale_fmt=sfmt), StreamLutCode(2, 1, 2, "int8", True, scale_fmt=sfmt)
+    lut2_g64 = StreamLutCode(2, 1, 1, "int8", True, scale_fmt=ScaleFmt.BLK64_FP16)
+    rvq2_4b = StreamLutCode(4, 1, 2, "int8", True, scale_fmt=ScaleFmt.BLK64_FP16)
+    rvq2_2b = StreamLutCode(2, 1, 2, "int8", True, scale_fmt=ScaleFmt.BLK64_FP16)
+    rvq3_2b = StreamLutCode(2, 1, 3, "int8", True, scale_fmt=ScaleFmt.BLK64_FP16)
 
-    l0_atoms: list[CodecExpr] = [a.with_rounding(rm) if isinstance(a, CodecAtom) else a for a in (ATOM_INT4, ATOM_INT4_ASYM, ATOM_FP4_E2M1, lut4_i8, lut2_i8, ATOM_LUT4_16, rvq2_2b, ATOM_INT6, ATOM_INT8, ATOM_FP8_E4M3, ATOM_WIRE_BF16)]
-    if not is_link and tensor_moments is not None and tensor_moments.is_measured and (tensor_moments.norm_log2_span_global > 0.0 or tensor_moments.norm_log2_span_blk64 > 0.0):
+    l0_atoms: list[CodecExpr] = [a.with_rounding(rm) if isinstance(a, CodecAtom) else a for a in (ATOM_INT4, ATOM_INT4_ASYM, ATOM_FP4_E2M1, lut4_i8, lut2_i8, ATOM_LUT4_16, rvq2_2b, rvq3_2b, rvq2_4b, ATOM_INT6, ATOM_INT8, ATOM_FP8_E4M3, ATOM_WIRE_BF16)]
+    if not is_link and (nt == 1 or kt == 1) and tensor_moments is not None and tensor_moments.is_measured and (tensor_moments.norm_log2_span_global > 0.0 or tensor_moments.norm_log2_span_blk64 > 0.0):
         l0_atoms.extend(log_cands)
-    mr_atoms: list[MixedRadixPack] = []
+    if not is_link and nt > 1 and kt >= 64:
+        l0_atoms.extend(synthesize_dense_radix_configs(container_bits=(8, 16, 32), max_lanes=8, include_heterogeneous=True))
     if not is_link and arch.supports_mma(HwOperand.I8):
-        for qa, qw in ((1, 1), (3, 1), (3, 2), (7, 1), (7, 3)):
-            for rsp in synthesize_radix_configs(q_a_max=qa, q_w_max=qw, hw_a_bits=8, hw_w_bits=8, k_windows=(16, 32, 64, 128), active_fraction=1.0):
-                mr_ex = MixedRadixPack(ATOM_INT8, rsp.row_pack, rsp.col_pack, rsp.base_a, rsp.base_w, rsp.k_window, rsp.active_fraction, q_a_max=rsp.q_a_max, q_w_max=rsp.q_w_max)
-                mr_atoms.append(mr_ex)
-                l0_atoms.append(mr_ex)
+        i8_mma = arch.primary_cu.mma_for(HwOperand.I8)
+        min_kw = max(16, int(i8_mma.tile_k)) if i8_mma is not None else 16
+        kw_set = tuple(kw for kw in (16, 32, 64, 128) if kw >= min_kw) or (min_kw,)
+        af_meas = float(tensor_moments.act_active_fraction) if tensor_moments is not None else 1.0
+        af_set = (1.0, af_meas) if af_meas < 0.95 else (1.0,)
+        pr2_rot = tensor_moments.lookup(rotated=True, k_outliers=0)[0] if tensor_moments is not None else 7.3
+        pr2_post_sp = tensor_moments.lookup(rotated=True, k_outliers=2)[0] if tensor_moments is not None else 4.0
+        best_mr_cfg: dict[tuple[int, int, int, float], MixedRadixPack] = {}
+        for af_v in af_set:
+            for qa, qw in ((1, 1), (3, 1), (3, 2), (7, 1), (7, 2), (7, 3), (15, 1), (15, 4)):
+                for rsp in synthesize_radix_configs(q_a_max=qa, q_w_max=qw, hw_a_bits=8, hw_w_bits=8, k_windows=kw_set, active_fraction=af_v):
+                    if nt > 0 and (nt % max(1, int(rsp.col_pack))) != 0:
+                        continue
+                    mr_ex = MixedRadixPack(ATOM_INT8, rsp.row_pack, rsp.col_pack, rsp.base_a, rsp.base_w, rsp.k_window, rsp.active_fraction, q_a_max=rsp.q_a_max, q_w_max=rsp.q_w_max, carry_free_mma=True)
+                    ck = (mr_ex.row_pack, mr_ex.col_pack, int(mr_ex.q_w_max), round(af_v, 2))
+                    sc_new = (-mr_ex.radix_spec.overflow_prob(peak_to_rms2=pr2_rot), -mr_ex.radix_spec.overflow_prob(peak_to_rms2=pr2_post_sp), mr_ex.k_window)
+                    if ck not in best_mr_cfg:
+                        best_mr_cfg[ck] = mr_ex
+                    else:
+                        cur = best_mr_cfg[ck]
+                        sc_cur = (-cur.radix_spec.overflow_prob(peak_to_rms2=pr2_rot), -cur.radix_spec.overflow_prob(peak_to_rms2=pr2_post_sp), cur.k_window)
+                        if sc_new > sc_cur:
+                            best_mr_cfg[ck] = mr_ex
+        l0_atoms.extend(best_mr_cfg.values())
+
     outliers = (ATOM_FP8_E4M3, ATOM_WIRE_BF16) if arch.supports_mma(HwOperand.FP8) else (ATOM_WIRE_BF16, ATOM_FP8_E4M3)
     hp_stratum: CodecExpr = _g_unfold(outliers[0].with_rounding(rm), norm_cands[0]) if has_norm_gauge else _g(outliers[0].with_rounding(rm))
+    pr2_post_sp = tensor_moments.lookup(rotated=True, k_outliers=2)[0] if tensor_moments is not None else 4.0
 
+    # Combinator 1: Basis/Gauge lifting + Combinator 2: SparseOutlierSplit + Combinator 3: Full-rank ResidualCode
     cands: list[CodecExpr] = []
+    stratum_atoms: list[CodecExpr] = [hp_stratum]
+    wrapped_bases: list[CodecExpr] = []  # unified base pool for SVD residual & subspace split combinators
     for lv in l0_atoms:
-        if not is_bare_dense_codec(lv):
-            cands.append(_w(lv))
+        is_fp4 = isinstance(lv, CodecAtom) and lv.kind == AtomKind.FP4_E2M1
+        is_bare = is_bare_dense_codec(lv)
+        if not is_bare:
+            cands.append(lv)
             if not is_link:
                 cands.append(_g_fold(lv))
                 cands.append(_g_fold(OrthoWrap(basis, lv)))
@@ -1345,71 +1959,267 @@ def solve_compositional_codec_dp(
                         cands.append(_g_unfold(lv, nc))
                         cands.append(_g_unfold(OrthoWrap(basis, lv), nc))
             else:
-                cands.append(_w(OrthoWrap(basis, lv)))
+                cands.append(OrthoWrap(basis, lv))
+        elif not is_link:
+            # Bare dense atoms are never emitted standalone, but are legal strata inside multi-stratum BlockSplitSum
+            stratum_atoms.append(_g(lv) if is_fp4 or (isinstance(lv, CodecAtom) and lv.kind in (AtomKind.BF16, AtomKind.FP8_E4M3)) else _g(OrthoWrap(basis, lv)))
+
+        # Combinator 2: SparseOutlierSplit uniformly over sub-12-bit leaves
         if bulk_bpe_of(lv) < 12.0:
             for ko in (1, 2, 4):
                 for oa in outliers:
-                    cands.append(_w(_g(OrthoWrap(basis, SparseOutlierSplit(ko, 64, oa, lv)))))
+                    cands.append(_g(OrthoWrap(basis, SparseOutlierSplit(ko, 64, oa, lv))))
                     if not is_link:
                         cands.append(_g(SparseOutlierSplit(ko, 64, oa, OrthoWrap(basis, lv))))
+                        if is_fp4:
+                            cands.append(_g(SparseOutlierSplit(ko, 64, oa, lv)))
                         if has_norm_gauge:
                             cands.append(_g_unfold(SparseOutlierSplit(ko, 64, oa, lv), norm_cands[0]))
-    cands.extend((_w(_g(OrthoWrap(basis, ResidualCode(ATOM_LUT4_16, lut2_i8, 0, nt, kt, not is_link)))), _w(_g(OrthoWrap(basis, rvq2_4b)))))
-    cands.append(_w(_g(OrthoWrap(basis, ResidualCode(ATOM_INT4.with_rounding(rm), ATOM_INT4.with_rounding(rm), 0, nt, kt, not is_link)))))
-    best_mr_by_mode: dict[tuple[int, int], MixedRadixPack] = {}
-    if mr_atoms:
-        for mrx in mr_atoms:
-            mkey = (mrx.row_pack, mrx.col_pack)
-            if mkey not in best_mr_by_mode or (mrx.digit_bits, -mrx.radix_spec.overflow_prob()) > (best_mr_by_mode[mkey].digit_bits, -best_mr_by_mode[mkey].radix_spec.overflow_prob()):
-                best_mr_by_mode[mkey] = mrx
-        for mrx in best_mr_by_mode.values():
-            cands.append(_g(OrthoWrap(basis, ResidualCode(mrx, mrx, 0, nt, kt, True))))
-    if not is_link and min(nt, kt) >= 128:
-        for bc in (_g(OrthoWrap(basis, ATOM_INT4.with_rounding(rm))), _g(ATOM_FP4_E2M1.with_rounding(rm)), _g(OrthoWrap(basis, ATOM_LUT4_16))):
-            cands.extend(ResidualCode(bc, ATOM_INT8, r, nt, kt, True) for r in (16, 32) if r * 4 < min(nt, kt))
-        cands.extend((ResidualCode(_g(ATOM_FP4_E2M1.with_rounding(rm)), _g(ATOM_FP4_E2M1.with_rounding(rm)), 0, nt, kt, True), OrthoWrap(basis, ResidualCode(ATOM_INT8, ATOM_INT8, 0, nt, kt, True))))
-    if not is_link and kt >= 256:
-        comps = (_g(OrthoWrap(basis, ATOM_INT4.with_rounding(rm))), _g(ATOM_FP4_E2M1.with_rounding(rm)), _g(OrthoWrap(basis, ATOM_LUT4_16)))
-        cands.extend(SubspaceSplitSum(r, kt, hp_stratum, comp) for r in (16, 32, 64) if r * 8 <= kt for comp in comps)
+
+        # Combinator 3: Full-rank 2-pass ResidualCode uniformly over eligible leaves
+        lv_bpe = effective_bpe(lv)
+        if isinstance(lv, CodecAtom) and lv.kind in (AtomKind.INT4, AtomKind.INT4_ASYM, AtomKind.LUT4_16, AtomKind.INT6):
+            cands.append(_g(OrthoWrap(basis, ResidualCode(lv, lut2_g64, 0, nt, kt, not is_link))))
+            if lv.kind == AtomKind.INT4:
+                cands.append(_g(OrthoWrap(basis, ResidualCode(lv, lv, 0, nt, kt, not is_link))))
+        elif is_fp4:
+            cands.append(_g(ResidualCode(lv, lut2_g64, 0, nt, kt, not is_link)))
+            if not is_link:
+                cands.append(ResidualCode(_g(lv), _g(lv), 0, nt, kt, True))
+        elif isinstance(lv, CodecAtom) and lv.kind == AtomKind.INT8 and not is_link:
+            cands.append(OrthoWrap(basis, ResidualCode(lv, lv, 0, nt, kt, True)))
+        elif isinstance(lv, CodecAtom) and lv.kind == AtomKind.BF16:
+            cands.append(_g(ResidualCode(lv, ATOM_INT8, 0, nt, kt, not is_link)))
+        elif isinstance(lv, MixedRadixPack) and not lv.carry_free_mma and not lv.lane_radices and lv_bpe <= 5.75:
+            cands.append(_g(OrthoWrap(basis, ResidualCode(lv, lut2_g64, 0, nt, kt, True))))
+        elif isinstance(lv, MixedRadixPack) and lv.carry_free_mma and lv.radix_spec.overflow_prob(peak_to_rms2=pr2_post_sp) < 0.85:
+            mr_res = _g(OrthoWrap(basis, ResidualCode(lv, lv, 0, nt, kt, True)))
+            cands.append(mr_res)
+            wrapped_bases.append(mr_res)
+            if effective_bpe(mr_res) < 6.0:
+                cands.append(_g(OrthoWrap(basis, ResidualCode(ResidualCode(lv, lv, 0, nt, kt, True), lv, 0, nt, kt, True))))
+
+        # Collect uniform wrapped base for SVD-residual & SubspaceSplitSum combinators
+        if not is_link:
+            if is_fp4:
+                wrapped_bases.append(_g(lv))
+            elif (
+                (isinstance(lv, CodecAtom) and lv.kind in (AtomKind.INT4, AtomKind.INT4_ASYM, AtomKind.LUT4_16, AtomKind.INT6))
+                or (lv == rvq2_2b)
+                or (isinstance(lv, MixedRadixPack) and not lv.carry_free_mma and not lv.lane_radices and 2.5 <= lv_bpe <= 6.8)
+                or (isinstance(lv, MixedRadixPack) and lv.carry_free_mma and lv.radix_spec.overflow_prob(peak_to_rms2=pr2_post_sp) < 0.85)
+            ):
+                wrapped_bases.append(_g(OrthoWrap(basis, lv)))
+
+    # Combinator 4: Low-rank SVD ResidualCode & SubspaceSplitSum uniformly over ALL wrapped_bases
+    if not is_link:
+        ranks_svd = tuple(r for r in (16, 32, 64) if min(nt, kt) >= 128 and r * 4 < min(nt, kt))
+        ranks_sub = tuple(r for r in (16, 32, 64) if kt >= 256 and r * 8 <= kt)
+        for wb in wrapped_bases:
+            wb_bpe = effective_bpe(wb)
+            for r in ranks_svd:
+                if r <= 32 or wb_bpe <= 6.2:
+                    cands.append(ResidualCode(wb, ATOM_INT8, r, nt, kt, True))
+            for r in ranks_sub:
+                if r <= 32 or wb_bpe <= 5.5:
+                    cands.append(SubspaceSplitSum(r, kt, ATOM_INT8, wb, n_total=nt))
+                if r <= 32 and wb_bpe <= 5.5:
+                    cands.append(SubspaceSplitSum(r, kt, hp_stratum, wb, n_total=nt))
+    return cands, stratum_atoms
+
+
+def solve_compositional_codec_dp(
+    node_or_link: str | NodeArch | DirectedLink, *, channel_energies: Sequence[float] | None = None,
+    tensor_moments: TensorMoments | None = None, partner_bases: Sequence[OrthoBasis] | None = None,
+    depth_L: int = 3, depth_idx: int = 0, temperature: float = 0.7, m: int = 8, n: int = 4096, k: int = 4096,
+    bw_gbs: float | None = None, basis_hoisted: bool | None = None, max_lyapunov_shift: float = 0.015,
+    op_chain: Sequence[tuple[str, str]] | None = None, require_measured: bool = False,
+    node: str | NodeArch | None = None,
+    cost_fn: Callable[[CodecFrontierPoint], Sequence[float]] | None = None,
+) -> tuple[CodecFrontierPoint, ...]:
+    if require_measured and (tensor_moments is None or not tensor_moments.is_measured):
+        raise NoFeasiblePlanError("solve_compositional_codec_dp requires measured TensorMoments (is_measured=True)")
+    is_link = isinstance(node_or_link, DirectedLink)
+    link_obj: DirectedLink | None = node_or_link if isinstance(node_or_link, DirectedLink) else None
+    arch, link_gbs = (resolve_target_node(node) if node is not None else M5_ULTRA_NODE, float(node_or_link.rate_gbs)) if isinstance(node_or_link, DirectedLink) else (resolve_target_node(node_or_link), 0.0)
+    nt, kt, eff_bh = max(1, int(n)), max(1, int(k)), ((not is_link) if basis_hoisted is None else bool(basis_hoisted))
+    basis = antithetic_fwht64_basis(depth_idx) if depth_idx > 0 else RAD_FWHT64_BASIS
+    rm = RoundingMode.RTN if is_link else RoundingMode.LDLQ_HESSIAN
+    eff_cost_fn = cost_fn or _default_codec_cost_vector
+
+    # Stage A: Score the single compositional polycodec grammar
+    cands, stratum_atoms = _enumerate_single_stratum_polycodecs(
+        arch, is_link=is_link, basis=basis, rm=rm, nt=nt, kt=kt, tensor_moments=tensor_moments,
+    )
+
+    def _score_expr(ex: CodecExpr) -> CodecFrontierPoint:
+        mom = evaluate_operator_moments(ex, channel_energies=channel_energies, tensor_moments=tensor_moments, partner_bases=partner_bases)
+        bpe, snr, kl, tus = evaluate_codec_expr(ex, channel_energies=channel_energies, tensor_moments=tensor_moments, partner_bases=partner_bases, m=m, n=nt, k=kt, bw_gbs=bw_gbs, node_arch=arch, basis_hoisted=eff_bh, depth_L=depth_L, temperature=temperature, link=link_obj, moments=mom)
+        if op_chain:
+            tus = round(tus + price_chain_homomorphic_flow(ex, op_chain, node_arch=arch, num_elems=max(64, m * nt), link_gbs=link_gbs, channel_energies=channel_energies, total_width=kt).stay_encoded_us, 3)
+        return CodecFrontierPoint(ex, bpe, snr, kl, tus, mom.lyapunov_shift, round(bulk_bpe_of(ex), 3))
+
+    scored: list[CodecFrontierPoint] = []
+    stratum_scored: list[CodecFrontierPoint] = []
+    seen_l: set[str] = set()
+    for ex in cands:
+        if is_bare_dense_codec(ex) or (lbl := ex.label()) in seen_l:
+            continue
+        seen_l.add(lbl)
+        pt = _score_expr(ex)
+        scored.append(pt)
+        stratum_scored.append(pt)
+    for ex in stratum_atoms:
+        if (lbl := ex.label()) in seen_l:
+            continue
+        seen_l.add(lbl)
+        stratum_scored.append(_score_expr(ex))
+
+    # Stage B: K-axis BlockSplitSum waterfilling directly over K-local Stage-A Pareto frontier (zero hardcoded wf_pool!)
     if not is_link and kt >= 128 and (kt % 64) == 0:
         if channel_energies is not None and len(channel_energies) == kt:
-            mr_wf = tuple(_g(OrthoWrap(basis, mrx)) for mrx in best_mr_by_mode.values()) if best_mr_by_mode else ()
-            wf_pool: list[CodecExpr] = [hp_stratum, _g(OrthoWrap(basis, ATOM_INT8.with_rounding(rm))), _g(OrthoWrap(basis, ATOM_INT6.with_rounding(rm))), _g(OrthoWrap(basis, ATOM_INT4.with_rounding(rm))), _g(ATOM_FP4_E2M1.with_rounding(rm)), _g(OrthoWrap(basis, lut4_i8)), _g(OrthoWrap(basis, lut2_i8)), _g(OrthoWrap(basis, ATOM_LUT4_16)), *mr_wf]
-            cands.extend(solve_blocksplit_waterfilling(list(channel_energies), wf_pool, k_total=kt, node_arch=arch, m=m, n=nt, align_k=64, depth_L=depth_L, temperature=temperature))
+            stage_a_nd = pareto_nondominated([p for p in stratum_scored if _is_k_local_stratum_codec(p.expr)], eff_cost_fn)
+            wf_pool = [p.expr for p in stage_a_nd]
+            for bs_ex in solve_blocksplit_waterfilling(
+                list(channel_energies), wf_pool, k_total=kt, node_arch=arch, m=m, n=nt, align_k=64,
+                depth_L=depth_L, temperature=temperature, tensor_moments=tensor_moments, cost_fn=cost_fn,
+            ):
+                if is_bare_dense_codec(bs_ex) or (lbl := bs_ex.label()) in seen_l:
+                    continue
+                seen_l.add(lbl)
+                scored.append(_score_expr(bs_ex))
         elif require_measured:
             raise NoFeasiblePlanError(f"solve_compositional_codec_dp(require_measured=True) requires measured channel_energies of length {kt}")
 
-    scored: list[CodecFrontierPoint] = []; seen_l: set[str] = set()
-    for ex in cands:
-        if is_bare_dense_codec(ex) or (lbl := ex.label()) in seen_l: continue
-        seen_l.add(lbl)
-        mom = evaluate_operator_moments(ex, channel_energies=channel_energies, tensor_moments=tensor_moments, partner_bases=partner_bases)
-        bpe, snr, kl, tus = evaluate_codec_expr(ex, channel_energies=channel_energies, tensor_moments=tensor_moments, partner_bases=partner_bases, m=m, n=nt, k=kt, bw_gbs=bw_gbs, node_arch=arch, basis_hoisted=eff_bh, depth_L=depth_L, temperature=temperature)
-        if op_chain:
-            tus = round(tus + price_chain_homomorphic_flow(ex, op_chain, node_arch=arch, num_elems=max(64, m * nt), link_gbs=link_gbs, channel_energies=channel_energies, total_width=kt).stay_encoded_us, 3)
-        scored.append(CodecFrontierPoint(ex, bpe, snr, kl, tus, mom.lyapunov_shift, round(bulk_bpe_of(ex), 3)))
-
     pool = [p for p in scored if p.lyapunov_shift <= max_lyapunov_shift] or scored
-    merged: dict[str, CodecFrontierPoint] = {}
-    for p in (*_convex_lower_hull_2d(pool, "bpe"), *_convex_lower_hull_2d(pool, "time_us")):
-        key = p.expr.label()
-        if key not in merged or (p.time_us, p.kl, p.bpe) < (merged[key].time_us, merged[key].kl, merged[key].bpe): merged[key] = p
-    return tuple(sorted(merged.values(), key=lambda p: (p.bpe, p.time_us, p.kl)))
+    nd = pareto_nondominated(pool, eff_cost_fn)
+    return tuple(sorted(nd, key=lambda p: tuple(float(v) for v in eff_cost_fn(p))))
+
+
+def _default_operand_tuple_cost_vector(c: OperandTupleChoice) -> tuple[float, ...]:
+    return (c.total_us, c.total_bpe, c.coupled_kl)
+
+
+def _solve_joint_bilinear_blocksplit(
+    fa: Sequence[CodecFrontierPoint],
+    fw: Sequence[CodecFrontierPoint],
+    *,
+    node: NodeArch,
+    channel_energies: Sequence[float],
+    tensor_moments_a: TensorMoments | None,
+    tensor_moments_w: TensorMoments | None,
+    m: int, n: int, k: int, align_k: int = 64,
+    depth_L: int = 3, temperature: float = 0.7,
+) -> list[tuple[BlockSplitSum, BlockSplitSum]]:
+    """Joint per-block bilinear ``(A, W)`` waterfilling producing aligned ``BlockSplitSum`` pairs."""
+    ak = max(1, int(align_k))
+    if k < 2 * ak or (k % ak) != 0 or len(channel_energies) != k:
+        return []
+    nb = k // ak
+    # Keep compact endpoint-preserving non-BlockSplit single-stratum operands across full R-D range
+    def _span_sample(seq: list[CodecFrontierPoint], cap: int) -> list[CodecFrontierPoint]:
+        if len(seq) <= cap:
+            return seq
+        idxs = sorted({0, len(seq) - 1, *(int(round(i * (len(seq) - 1) / (cap - 1))) for i in range(cap))})
+        return [seq[i] for i in idxs]
+    a_single = _span_sample([p for p in fa if not isinstance(p.expr, BlockSplitSum)], 8)
+    w_single = _span_sample([p for p in fw if not isinstance(p.expr, BlockSplitSum)], 10)
+    if not a_single or not w_single:
+        return []
+    pair_specs: list[tuple[CodecExpr, CodecExpr, float, float]] = []
+    for pa in a_single:
+        for pw in w_single:
+            bp = evaluate_bilinear_pair(
+                pa.expr, pw.expr, node_arch=node, m=m, n=n, k=ak,
+                tensor_moments_a=tensor_moments_a, tensor_moments_w=tensor_moments_w,
+                depth_L=depth_L, temperature=temperature,
+            )
+            pair_specs.append((pa.expr, pw.expr, max(1e-6, bp.total_us - node.launch_alpha_us), bp.total_bpe))
+    # Nondominated filter on (marginal_time_us, total_bpe, coupled_kl)
+    use_blk_w = bool(tensor_moments_w is not None and tensor_moments_w.has_block_mse and len(tensor_moments_w.block_energy_fracs) == nb)
+    use_blk_a = bool(tensor_moments_a is not None and tensor_moments_a.has_block_mse and len(tensor_moments_a.block_energy_fracs) == nb)
+    if use_blk_w:
+        assert tensor_moments_w is not None
+        blk_ef = [float(e) for e in tensor_moments_w.block_energy_fracs]
+    else:
+        blk_raw = [sum(float(channel_energies[b * ak + j]) for j in range(ak)) for b in range(nb)]
+        tot_b = max(sum(blk_raw), 1e-18)
+        blk_ef = [v / tot_b for v in blk_raw]
+    t_temp = max(float(temperature), 0.05)
+    d_blk: list[list[float]] = []
+    for b in range(nb):
+        tma_b = tensor_moments_a.slice_for_blocks((b,)) if (use_blk_a and tensor_moments_a is not None) else tensor_moments_a
+        tmw_b = tensor_moments_w.slice_for_blocks((b,)) if (use_blk_w and tensor_moments_w is not None) else tensor_moments_w
+        row_d: list[float] = []
+        for ae, we, _, _ in pair_specs:
+            am = evaluate_operator_moments(ae, tensor_moments=tma_b)
+            wm = evaluate_operator_moments(we, tensor_moments=tmw_b)
+            ea, ew = am.variance_eps + am.bias_rms * am.bias_rms, wm.variance_eps + wm.bias_rms * wm.bias_rms
+            cmse = ea + ew + ea * ew
+            row_d.append((14.0 * cmse) / (2.0 * t_temp * t_temp))
+        d_blk.append(row_d)
+    out: list[tuple[BlockSplitSum, BlockSplitSum]] = []
+    seen_sig: set[tuple[tuple[tuple[int, ...], str, str], ...]] = set()
+    for r_vals in ([ps[2] for ps in pair_specs], [ps[3] for ps in pair_specs]):  # time_us and total_bpe basis functionals
+        for lam in _exact_per_block_multipliers(r_vals, d_blk, blk_ef):
+            by_pi: dict[int, list[int]] = {}
+            for b in range(nb):
+                pi = min(range(len(pair_specs)), key=lambda idx: r_vals[idx] + lam * blk_ef[b] * d_blk[b][idx])
+                by_pi.setdefault(pi, []).append(b)
+            if len(by_pi) < 2:
+                continue
+            ordered = sorted(by_pi.items(), key=lambda kv: (-pair_specs[kv[0]][3], -pair_specs[kv[0]][2]))
+            norm_g = [(pi_g, tuple(sorted(blks, key=lambda bb: -blk_ef[bb]))) for pi_g, blks in ordered]
+            sig = tuple((blks, pair_specs[pi_g][0].label(), pair_specs[pi_g][1].label()) for pi_g, blks in norm_g)
+            if sig in seen_sig:
+                continue
+            seen_sig.add(sig)
+            a_bs = _build_blocksplit_from_groups(norm_g, [ps[0] for ps in pair_specs], ak, k)
+            w_bs = _build_blocksplit_from_groups(norm_g, [ps[1] for ps in pair_specs], ak, k)
+            out.append((a_bs, w_bs))
+    return out
 
 
 def solve_operand_tuple_dp(
     node_arch: str | NodeArch, *, m: int = 8, n: int = 4096, k: int = 4096, max_kl: float = 0.01,
     tensor_moments_a: TensorMoments | None = None, tensor_moments_w: TensorMoments | None = None,
     channel_energies: Sequence[float] | None = None, trunc_stage: int | None = None, depth_L: int = 3, temperature: float = 0.7,
+    cost_fn: Callable[[OperandTupleChoice], Sequence[float]] | None = None,
+    require_measured: bool = False,
 ) -> tuple[OperandTupleChoice, ...]:
     node = resolve_target_node(node_arch)
-    fa = solve_compositional_codec_dp(node, tensor_moments=tensor_moments_a, m=m, n=k, k=k, depth_L=depth_L, temperature=temperature)
-    fw = solve_compositional_codec_dp(node, channel_energies=channel_energies, tensor_moments=tensor_moments_w, m=m, n=n, k=k, depth_L=depth_L, temperature=temperature)
-    raw = [OperandTupleChoice(pa.expr, pw.expr, bp.total_bpe, bp.coupled_snr_db, bp.coupled_kl, bp.total_us, bp.mma_operand, bp.basis_cancelled) for pa in fa for pw in fw if (bp := evaluate_bilinear_pair(pa.expr, pw.expr, node_arch=node, m=m, n=n, k=k, trunc_stage=trunc_stage, channel_energies=channel_energies, tensor_moments_a=tensor_moments_a, tensor_moments_w=tensor_moments_w, depth_L=depth_L, temperature=temperature)).coupled_kl <= max_kl + 1e-12]
-    pareto: list[OperandTupleChoice] = []; best_kl = math.inf
-    for ch in sorted(raw, key=lambda c: (c.total_us, c.coupled_kl, c.total_bpe)):
-        if ch.coupled_kl < best_kl - 1e-12: pareto.append(ch); best_kl = ch.coupled_kl
-    return tuple(pareto)
+    fa = solve_compositional_codec_dp(node, channel_energies=channel_energies, tensor_moments=tensor_moments_a, m=m, n=k, k=k, depth_L=depth_L, temperature=temperature, require_measured=require_measured)
+    fw = solve_compositional_codec_dp(node, channel_energies=channel_energies, tensor_moments=tensor_moments_w, m=m, n=n, k=k, depth_L=depth_L, temperature=temperature, require_measured=require_measured)
+    pairs: list[tuple[CodecExpr, CodecExpr]] = [
+        (pa.expr, pw.expr) for pa in fa for pw in fw
+        if not (
+            isinstance(pa.expr, BlockSplitSum)
+            and isinstance(pw.expr, BlockSplitSum)
+            and (
+                pa.expr.perm_indices != pw.expr.perm_indices
+                or tuple(s.width for s in pa.expr.strata) != tuple(s.width for s in pw.expr.strata)
+            )
+        )
+    ]
+    if channel_energies is not None and len(channel_energies) == k and k >= 128 and (k % 64) == 0:
+        pairs.extend(_solve_joint_bilinear_blocksplit(
+            fa, fw, node=node, channel_energies=channel_energies,
+            tensor_moments_a=tensor_moments_a, tensor_moments_w=tensor_moments_w,
+            m=m, n=n, k=k, align_k=64, depth_L=depth_L, temperature=temperature,
+        ))
+    raw: list[OperandTupleChoice] = []
+    seen_p: set[tuple[str, str]] = set()
+    for ae, we in pairs:
+        pk = (ae.label(), we.label())
+        if pk in seen_p:
+            continue
+        seen_p.add(pk)
+        bp = evaluate_bilinear_pair(ae, we, node_arch=node, m=m, n=n, k=k, trunc_stage=trunc_stage, channel_energies=channel_energies, tensor_moments_a=tensor_moments_a, tensor_moments_w=tensor_moments_w, depth_L=depth_L, temperature=temperature)
+        if bp.coupled_kl <= max_kl + 1e-12:
+            raw.append(OperandTupleChoice(ae, we, bp.total_bpe, bp.coupled_snr_db, bp.coupled_kl, bp.total_us, bp.mma_operand, bp.basis_cancelled))
+    eff_cost_fn = cost_fn or _default_operand_tuple_cost_vector
+    nd = pareto_nondominated(raw, eff_cost_fn)
+    return tuple(sorted(nd, key=lambda c: tuple(float(v) for v in eff_cost_fn(c))))
 
 
 def synthesize_codec_frontier(
@@ -1418,31 +2228,6 @@ def synthesize_codec_frontier(
     max_lyapunov_shift: float = 0.015, node: str | NodeArch | None = None,
 ) -> tuple[CodecFrontierPoint, ...]:
     return solve_compositional_codec_dp(node_or_link, tensor_moments=tensor_moments, depth_L=depth_L, temperature=temperature, m=m, n=n, k=k, max_lyapunov_shift=max_lyapunov_shift, node=node)
-
-
-def select_wire_codec_expr(
-    nbytes_bf16: int, link_gbs: float, latency_us: float = 1.5, *, node: str | NodeArch = "m5_max",
-    max_kl: float = 0.01, pipelined: bool = True, tensor_moments: TensorMoments | None = None,
-) -> WireCodecExpr:
-    arch, n_elems = resolve_target_node(node), max(1, int(nbytes_bf16) // 2)
-    i6_wire = WireCodecExpr(ATOM_INT6, float(link_gbs), float(latency_us), bool(pipelined))
-    if n_elems < 64 or (n_elems % 64) != 0:
-        return i6_wire
-    wire_link = DirectedLink(0, 1, 1, max(0.1, float(link_gbs)), max(0.0, float(latency_us)))
-    fr = synthesize_codec_frontier(wire_link, tensor_moments=tensor_moments, depth_L=1, m=1, n=n_elems, k=64, node=arch)
-    online_ok = [pt for pt in fr if not codec_expr_structure(pt.expr).requires_aot and not is_bare_dense_codec(pt.expr)]
-    scored_w: list[tuple[WireCodecExpr, float, float, float]] = []
-    for pt in online_ok:
-        wexpr = WireCodecExpr(pt.expr.payload if isinstance(pt.expr, WireCodecExpr) else pt.expr, float(link_gbs), float(latency_us), bool(pipelined))
-        bpe, _, kl, t_us = evaluate_codec_expr(wexpr, tensor_moments=tensor_moments, m=1, n=n_elems, k=64, node_arch=arch, basis_hoisted=False, depth_L=1)
-        scored_w.append((wexpr, t_us, kl, bpe))
-    if not scored_w:
-        return WireCodecExpr(OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT6), float(link_gbs), float(latency_us), bool(pipelined))
-    feas_w = [x for x in scored_w if x[2] <= max_kl + 1e-12]
-    pool_w = feas_w or scored_w
-    t_min = min(x[1] for x in pool_w)
-    t_cap = t_min * 1.02 + 1e-9
-    return min((x for x in pool_w if x[1] <= t_cap), key=lambda x: (x[2], x[1], x[3]))[0]
 
 
 @dataclass(frozen=True)
@@ -1495,16 +2280,12 @@ def adjoint_codec_expr(expr: CodecExpr) -> CodecExpr:
     if isinstance(expr, ResidualCode): return replace(expr, base=adjoint_codec_expr(expr.base), residual=adjoint_codec_expr(expr.residual), n_total=expr.k_total, k_total=expr.n_total, is_adjoint=not expr.is_adjoint)
     if isinstance(expr, RecurrentCarryCodec): return replace(expr, base=adjoint_codec_expr(expr.base), carry=adjoint_codec_expr(expr.carry), is_adjoint=not expr.is_adjoint)
     if isinstance(expr, KVCacheCodec): return replace(expr, hot=adjoint_codec_expr(expr.hot), cold=adjoint_codec_expr(expr.cold), is_adjoint=not expr.is_adjoint)
-    if isinstance(expr, WireCodecExpr):
-        adj_carry = replace(expr.carry_codec, base=adjoint_codec_expr(expr.carry_codec.base), carry=adjoint_codec_expr(expr.carry_codec.carry), is_adjoint=not expr.carry_codec.is_adjoint) if expr.carry_codec is not None else None
-        return replace(expr, payload=adjoint_codec_expr(expr.payload), carry_codec=adj_carry, is_adjoint=not expr.is_adjoint)
     raise TypeError(f"Unsupported CodecExpr: {type(expr)}")
 
 def is_homomorphic_for_monoid(expr: CodecExpr, monoid_kind: str, *, block_scalar_gain: bool = True) -> bool:
     mk = str(monoid_kind).strip().lower()
     if mk not in _ALL_MONOIDS: return False
     rec = lambda sub: is_homomorphic_for_monoid(sub, mk, block_scalar_gain=block_scalar_gain)
-    if isinstance(expr, WireCodecExpr): return rec(expr.payload)
     if isinstance(expr, CodecAtom): return True if mk in _OVERWRITE_MONOIDS else (expr.kind != AtomKind.RVQ_27B if mk in _NONLINEAR_MONOIDS else True)
     if isinstance(expr, StreamLutCode): return True if mk in _OVERWRITE_MONOIDS else ((expr.group_dim == 1 and expr.lattice_coset is None and expr.entropy_wrap is None) if mk in _NONLINEAR_MONOIDS else True)
     if isinstance(expr, LogRangeCode): return True if mk in _OVERWRITE_MONOIDS else (mk not in _NONLINEAR_MONOIDS)
@@ -1544,15 +2325,15 @@ __all__ = [
     "OrthoWrap", "RAD_FWHT64_BASIS", "RadixSpec", "RecurrentCarryCodec", "ResidualCode",
     "RoundingMode", "ScaleFmt", "ShardSpec", "SparseDtype", "SparseOutlierSplit", "StreamLutCode",
     "SubspaceSplitSum", "TensorMoments", "UnwrappedCodecExpr",
-    "WireCodecExpr", "WorkloadContract", "adjoint_codec_expr", "antithetic_fwht64_basis",
+    "WaterfillingBreakpoint", "WaterfillingBreakpointTable", "WorkloadContract", "adjoint_codec_expr", "antithetic_fwht64_basis",
     "best_hw_operand_for_codec", "bulk_bpe_of", "can_absorb_ortho_into_weight",
-    "codec_expr_structure", "codec_expr_to_wire_codec_name", "codec_roofline_factors", "descriptor_to_codec_expr",
+    "codec_expr_structure", "codec_expr_tag", "codec_roofline_factors", "collectives_share_communicator", "descriptor_to_codec_expr",
     "effective_bpe", "effects_conflict", "evaluate_bilinear_pair", "evaluate_codec_expr", "evaluate_operator_moments",
-    "infer_wire_codec_expr", "is_bare_dense_codec", "is_homomorphic_for_monoid", "is_ortho_invariant_op",
-    "lower_expr_to_descriptor", "lower_to_micro_ir", "price_chain_homomorphic_flow",
-    "project_wire_codec_expr", "recover_walsh_row64", "resolve_k_axis_block_split_strata", "resolve_target_node",
-    "resolve_wire_codec_fields", "select_roofline_pareto_optimal", "select_wire_codec_expr", "solve_blocksplit_waterfilling",
-    "solve_compositional_codec_dp", "solve_operand_tuple_dp", "synthesize_radix_configs",
-    "synthesize_codec_expr", "synthesize_codec_frontier", "term_homomorphic_classes", "to_bilinear_terms",
+    "is_bare_dense_codec", "is_homomorphic_for_monoid", "is_ortho_invariant_op",
+    "lower_expr_to_descriptor", "lower_to_micro_ir", "pareto_nondominated", "parse_codec_expr", "price_chain_homomorphic_flow",
+    "project_codec_expr", "recover_walsh_row64", "resolve_k_axis_block_split_strata", "resolve_target_node",
+    "select_by_cost_vector", "select_roofline_pareto_optimal", "solve_blocksplit_waterfilling",
+    "solve_compositional_codec_dp", "solve_operand_tuple_dp", "synthesize_dense_radix_configs", "synthesize_radix_configs",
+    "synthesize_codec_expr", "synthesize_codec_frontier", "synthesize_waterfilling_breakpoint_table", "term_homomorphic_classes", "to_bilinear_terms",
     "unwrap_codec_transforms", "verify_antithetic_pair_correlation", "walsh_row_mask64",
 ]

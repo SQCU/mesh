@@ -25,16 +25,19 @@ from .basis_gauge_types import IDENTITY_BASIS, RAD_FWHT64_BASIS, OrthoBasis
 from .codec_algebra import (
     ATOM_FP32, ATOM_FP8_E4M3, ATOM_INT8, ATOM_WIRE_BF16, AtomKind,
     BlockSplitSum, CodecAtom, CodecExpr, DataDomain, KVCacheCodec, ResidualCode,
-    SparseOutlierSplit, SubspaceSplitSum, WireCodecExpr, infer_wire_codec_expr,
-    lower_expr_to_descriptor, project_wire_codec_expr,
+    SparseOutlierSplit, SubspaceSplitSum, lower_expr_to_descriptor,
+    parse_codec_expr, project_codec_expr,
 )
 from .contract_ir import (
     EpilogueSpec, MixedTensorDomain, StreamingSoftmaxContract, TensorAtom,
     TensorContract, row_major_strides,
 )
-from .fabric_flow_ir import ClusterCollectiveSpec, WireCodecSpec
+from .fabric_flow_ir import ClusterCollectiveSpec
 from .hardware_model import NodeArch, get_node_arch
-from .numerics_ir import IRNode, IRValue, MeshIRGraph, run_numerics_ir_pipeline
+from .numerics_ir import (
+    COLLECTIVE_ALIASES as _COLLECTIVE_ALIASES, EW_SUB_TO_OP as _EW_SUB_TO_OP,
+    IRNode, IRValue, MeshIRGraph, run_numerics_ir_pipeline,
+)
 from .tile_monoid_ir import (
     AffineGuard, DualViewPayloadMorphism, EpilogueNode, IndirectTileDomain,
     LayoutMorphism, MapCoordNode, MonoidFoldNode, MonoidSpec, TensorType,
@@ -42,7 +45,7 @@ from .tile_monoid_ir import (
     lift_matrix_scan_to_tile_ir, lift_paged_attention_to_tile_ir,
     lift_pointwise_to_tile_ir, lift_recurrent_carry_to_tile_ir,
     lift_repr_convert_to_tile_ir, lift_rms_norm_to_tile_ir, lift_rope_to_tile_ir,
-    lift_streaming_softmax_to_tile_ir, sum_monoid,
+    lift_streaming_softmax_to_tile_ir, lift_transfer_to_tile_ir, sum_monoid,
 )
 
 FX_OP_OPAQUE_USE: int = 1004
@@ -103,11 +106,11 @@ def extract_const_float(val: Any) -> float | None: return float(val) if (isinsta
 def leading_m_from_dims(dims: tuple[int | None, ...]) -> int: return 1 if len(dims) <= 1 else (-1 if any(d is None for d in dims[:-1]) else math.prod(int(d) for d in dims[:-1] if d is not None))
 def shapes_structurally_equal(raw_a: tuple[Any, ...] | None, raw_b: tuple[Any, ...] | None) -> bool: return raw_a is not None and raw_b is not None and len(raw_a) == len(raw_b) and all((a is b) or (a == b if isinstance(a, int) and isinstance(b, int) else str(a) == str(b)) for a, b in zip(raw_a, raw_b))
 
-def torch_to_mg_dtype(dt: torch.dtype | None, *, strict: bool = False) -> int:
+def torch_to_mg_dtype(dt: torch.dtype | None) -> int:
+    if dt is None: return _a.MG_DTYPE_U32
     if dt in _TORCH_DT_MAP: return _TORCH_DT_MAP[dt]
-    if dt is not None and dt in (getattr(torch, "float8_e4m3fn", None), getattr(torch, "float8_e5m2", None)): return _a.MG_DTYPE_U32
-    if strict: raise ValueError(f"Unsupported dtype for mesh-graph lowering: {dt}")
-    return _a.MG_DTYPE_U32
+    if dt in (getattr(torch, "float8_e4m3fn", None), getattr(torch, "float8_e5m2", None)): return _a.MG_DTYPE_U32
+    raise ValueError(f"Unsupported dtype for mesh-graph lowering: {dt!r}")
 
 def target_name(target: Any) -> str:
     if target in _CANON_TARGETS: return _CANON_TARGETS[target]
@@ -292,7 +295,6 @@ def desugar_binary_einsum(
             (sam == 1 and sak != 1) if (M > 1 and Ka > 1) else False, (sbk == 1 and sbn != 1) if (N > 1 and Kb > 1) else (sbk <= sbn),
             m_dims=tuple(dm[c] for c in ma) if ma else (1,), m_strides_a=tuple(a_st[a_sub.index(c)] for c in ma) if ma else (Ka,),
             m_strides_o=tuple(out_st[out_sub.index(c)] for c in ma) if ma else (N,), epilogue=ep,
-            sym_upper_mirror=ep.sym_upper_mirror, accum_src=ep.accum_src, scale_a=ep.scale_a, scale_b=ep.scale_b, debias_scheme=ep.debias_scheme,
         )
 
     cands = [(b_ax, m_ax, n_ax, k_ax)] + [(b_ax + m_ax[:s], m_ax[s:], n_ax, k_ax) for s in range(1, len(m_ax))] + [(b_ax + n_ax[:s], m_ax, n_ax[s:], k_ax) for s in range(1, len(n_ax))]
@@ -326,7 +328,7 @@ def _default_codec_for_torch_dtype(dt: torch.dtype | None) -> tuple[CodecExpr, C
 def _sync_weight_value_codec(wv: Any, cexpr: CodecExpr, *, desc: CodecDescriptor | None = None, mixed_dom: MixedTensorDomain | None = None) -> None:
     wv.codec_expr = cexpr
     if (eff_desc := desc if desc is not None else lower_expr_to_descriptor(cexpr)) is not None: wv.codec_descriptor = eff_desc
-    unw = (cexpr.payload if isinstance(cexpr, WireCodecExpr) else cexpr).unwrap_transforms()
+    unw = cexpr.unwrap_transforms()
     bases, core = list(unw.ortho_bases), unw.core
     if isinstance(core, BlockSplitSum): bases.extend(b for st in core.strata for b in st.codec.unwrap_transforms().ortho_bases)
     elif isinstance(core, ResidualCode): bases.extend(core.base.unwrap_transforms().ortho_bases)
@@ -757,15 +759,8 @@ def lower_fx_to_mesh_ir(
 
 # 4. Concatenative MeshIRGraph -> TileMonoidProgram Annotation Pass
 
-_EW_SUB_TO_OP = {
-    _a.MG_EW_ADD: "add", _a.MG_EW_MUL: "mul", _a.MG_EW_SCALE: "scale", _a.MG_EW_ADD_SCALE: "add_scale",
-    _a.MG_EW_GELU: "gelu", _a.MG_EW_SILU: "silu", _a.MG_EW_RELU: "relu", _a.MG_EW_COPY: "cast",
-    _a.MG_EW_MUL_SLICE: "mul", _a.MG_EW_RES_SCALE: "scale", _a.MG_EW_TANH: "tanh", _a.MG_EW_SOFTCAP: "softcap",
-    _a.MG_EW_SIGMOID: "sigmoid", _a.MG_EW_SUB: "sub", _a.MG_EW_ADD_CONST: "add_const", _a.MG_EW_RSUB_CONST: "rsub_const",
-    16: "cast", 17: "cast",
-}
-_POINTWISE_OPS = frozenset({"add", "sub", "mul", "silu", "gelu", "swiglu", "geglu", "relu", "scale", "cast", "sigmoid", "tanh", "softcap", "add_scale", "res_scale", "add_const", "rsub_const", "bias_add"})
-_TRANSFER_ALIASES = {"all_reduce": "all_reduce", "allreduce": "all_reduce", "reduce_scatter": "reduce_scatter", "ep_combine": "reduce_scatter", "all_gather": "all_gather", "all_to_all": "all_to_all", "ep_dispatch": "all_to_all", "p2p": "p2p", "send": "p2p", "recv": "p2p"}
+_POINTWISE_OPS = frozenset({"add", "sub", "mul", "silu", "gelu", "swiglu", "geglu", "relu", "scale", "cast", "copy", "sigmoid", "tanh", "softcap", "add_scale", "res_scale", "add_const", "rsub_const", "bias_add"})
+_TRANSFER_ALIASES = {k: v[0] for k, v in _COLLECTIVE_ALIASES.items()}
 _MG_WIRE_NAMES = {_a.MG_WIRE_BF16: "bf16", _a.MG_WIRE_F32: "fp32", _a.MG_WIRE_GATHER: "bf16", _a.MG_WIRE_HAD8: "had8", _a.MG_WIRE_HAD8_GATHER: "had8", _a.MG_WIRE_AUTO: "had6_pk", _a.MG_WIRE_HAD6_PK: "had6_pk"}
 _WIRE_ALIASES = {"had6_pk": "had6_pk", "had_int6_pk": "had6_pk", "had6": "had6_pk", "had_int6_wire_v1": "had6_pk", "had_int8": "had8", "had8": "had8", "had8_gather": "had8", "had_int8_wire_v1": "had8", "nvfp4_pk": "nvfp4_pk", "nvfp4": "nvfp4_pk", "fp4": "nvfp4_pk", "bf16": "bf16", "fp16": "bf16", "f16": "bf16"}
 _INDIRECT_KEYS = ("indirect_grid_edge", "indirect_offset_bytes", "indirect_max_grid", "predicate_edge", "ragged_offsets_edge")
@@ -851,26 +846,33 @@ def _lift_transfer_tile(node: Any, attrs: Mapping[str, Any], vals: Mapping[str, 
     rwc, raw_wce = attrs.get("wire_codec", attrs.get("wire_mode")), attrs.get("wire_codec_expr")
     if not isinstance(raw_wce, CodecExpr) and isinstance(rwc, CodecExpr): raw_wce = rwc
     explicit_wc = isinstance(raw_wce, CodecExpr) or (isinstance(rwc, int) and not isinstance(rwc, bool)) or (isinstance(rwc, str) and bool(rwc.strip()))
-    if isinstance(raw_wce, CodecExpr): wc, bt, _, _ = project_wire_codec_expr(raw_wce); wce: CodecExpr = raw_wce
+    if isinstance(raw_wce, CodecExpr): wc, bt, _, _ = project_codec_expr(raw_wce); wce: CodecExpr = raw_wce
     elif explicit_wc:
         wc = _MG_WIRE_NAMES.get(rwc, "bf16") if (isinstance(rwc, int) and not isinstance(rwc, bool)) else _WIRE_ALIASES.get(rwc.strip().lower(), rwc.strip().lower())
-        bt = "fwht64" if "had" in wc else "id"; wce = infer_wire_codec_expr(wc, -1.0, bt)
+        bt = "fwht64" if "had" in wc else "id"; wce = parse_codec_expr(wc, -1.0, bt)
     else: wc, bt, wce = "bf16", "id", ATOM_WIRE_BF16
     ws = max(1, int(attrs.get("world_size", attrs.get("tp_size", 2 if kind in (_a.MG_OP_ALLREDUCE, _a.MG_OP_ROUTER_SUBSPACE_ALLREDUCE, _a.MG_OP_EP_RDMA_DISPATCH, _a.MG_OP_EP_RDMA_COMBINE) else 1)) or 1))
     is_red, sh = ck in ("all_reduce", "reduce_scatter"), _vsh(in0, vals) or _vsh(out0, vals)
     R, C = max(1, (math.prod(sh[:-1]) if len(sh) >= 2 else (_nu(node, 1) or _nu(node, 0) or 1))), max(1, (sh[-1] if sh else (_nu(node, 2) or _nu(node, 1) or 1)))
     ia, oa = _vatom(in0, vals, dt), (TensorAtom.FP32 if int(dt) == _a.MG_DTYPE_F32 else TensorAtom.BF16)
-    tX, tO = TensorType("X", (1, R, C), MixedTensorDomain.uniform(C, ia, basis=bt), LayoutMorphism((1, R, C), (R * C, C, 1), 4 if ia == TensorAtom.FP32 else 2)), TensorType("Y", (1, R, C), MixedTensorDomain.uniform(C, oa, basis=bt), LayoutMorphism((1, R, C), (R * C, C, 1), 4 if oa == TensorAtom.FP32 else 2))
     eff_coll, cspec_node = getattr(getattr(node, "effects", None), "collective", None), getattr(node, "crossing_spec", None)
-    meta = (("op_family", "transfer"), ("collective_kind", ck), ("world_size", ws), ("is_linear_homomorphic", (str(attrs.get("monoid_kind", attrs.get("monoid", "c0_add"))).strip().lower() in ("c0_add", "sum", "add", "c0_sum")) if is_red else True), *((("wire_codec", wc), ("wire_codec_expr", wce)) if explicit_wc else ()), *((("crossing_spec", cspec_node),) if cspec_node is not None else ()), *((("collective_effect", eff_coll),) if eff_coll is not None else ()))
+    extra_meta = (*((("crossing_spec", cspec_node),) if cspec_node is not None else ()), *((("collective_effect", eff_coll),) if eff_coll is not None else ()))
+    is_lin = (str(attrs.get("monoid_kind", attrs.get("monoid", "c0_add"))).strip().lower() in ("c0_add", "sum", "add", "c0_sum")) if is_red else True
     if isinstance(raw_cs := attrs.get("collective_spec"), ClusterCollectiveSpec): coll_spec = raw_cs
     else:
         raw_red = getattr(eff_coll, "red_op", RED_SUM_F32) if eff_coll is not None else RED_SUM_F32
         red_id = int(raw_red) if (isinstance(raw_red, int) and not isinstance(raw_red, bool) and int(raw_red) in ALGEBRA_REGISTRY) else RED_SUM_F32
-        coll_spec = ClusterCollectiveSpec(ws, int(attrs.get("rank", attrs.get("tp_rank", 0)) or 0), str(attrs.get("group_name") or (getattr(eff_coll, "group_name", "") if eff_coll is not None else "") or ck), str(attrs.get("transport", "tb5_rdma") or "tb5_rdma"), ALGEBRA_REGISTRY[red_id], WireCodecSpec.from_codec_expr(wce, name=wc))
-    mon = sum_monoid(R, C) if is_red else MonoidSpec(ALGEBRA_REGISTRY[RED_SUM_F32], "overwrite", ("out",), ((R, C),), 0, True, False)
-    fold = MonoidFoldNode(f"transfer_{ck}_fold", "rank_blk", ws if is_red else 1, 1, mon, (MapCoordNode(f"transfer_{ck}", "X", ("row_idx", "col_idx"), "transfer", meta, AffineGuard.bounds(C)),))
-    return _preserve_node_annotations(TileMonoidProgram(f"transfer_{ck}_w{ws}_r{R}_c{C}", "transfer", 1, R, C, ws if is_red else 1, (tX,), fold, EpilogueNode(f"transfer_{ck}_ep", ("acc",) if is_red else ("out",), "transfer_epilogue", meta, tO), collective_spec=coll_spec, metadata=meta), attrs)
+        coll_spec = ClusterCollectiveSpec(ws, int(attrs.get("rank", attrs.get("tp_rank", 0)) or 0), str(attrs.get("group_name") or (getattr(eff_coll, "group_name", "") if eff_coll is not None else "") or ck), str(attrs.get("transport", "tb5_rdma") or "tb5_rdma"), ALGEBRA_REGISTRY[red_id], wce)
+    prog = lift_transfer_to_tile_ir(
+        ck, R, C, ws,
+        in_atom=ia, out_atom=oa, in_basis=bt, out_basis=bt,
+        wire_codec=wc if explicit_wc else None,
+        wire_codec_expr=wce if explicit_wc else None,
+        is_linear_homomorphic=is_lin,
+        collective_spec=coll_spec,
+        extra_meta=extra_meta,
+    )
+    return _preserve_node_annotations(prog, attrs)
 
 def _attach_attention_codecs(prog: TileMonoidProgram, attrs: Mapping[str, Any], in1: str | None, in2: str | None, values: Mapping[str, Any]) -> TileMonoidProgram:
     upd: dict[str, Any] = {}
@@ -1001,7 +1003,7 @@ def _propagate_indirect_grid_attrs(na: dict[str, Any], raw_a: Any, prog: TileMon
         for mk in _INDIRECT_KEYS:
             if mk in na: raw_a.setdefault(mk, na[mk])
 
-def annotate_mesh_ir_with_tile_programs(ir_graph: Any, *, fail_closed_on_codec_fallback: bool = True) -> Any:
+def annotate_mesh_ir_with_tile_programs(ir_graph: Any) -> Any:
     """Concatenatively attach ``TileMonoidProgram`` annotations onto ``MeshIRGraph`` nodes."""
     raw_vals: Mapping[str, Any] = getattr(ir_graph, "values", {}) or {}
     for idx, nd in enumerate(getattr(ir_graph, "nodes", ()) or ()):
@@ -1033,11 +1035,10 @@ def annotate_mesh_ir_with_tile_programs(ir_graph: Any, *, fail_closed_on_codec_f
                     if ck in na: raw_a.setdefault(ck, na[ck])
         else:
             tagged = tuple(k for k in _CODEC_SOLVER_TAG_KEYS if (v := attrs.get(k)) is not None and (not isinstance(v, bool) or v) and (not isinstance(v, str) or bool(v.strip())))
-            if tagged and fail_closed_on_codec_fallback:
+            if tagged:
                 raise ValueError(f"Fail-closed: IRNode {nid!r} (kind={getattr(nd, 'kind', -1)}, op_family={fam!r}) carries codec/wire/solver annotations {tagged} but could not be lifted to a TileMonoidProgram")
             if isinstance(raw_a, dict):
-                raw_a.setdefault("fallback_reason", f"unhandled_ir_op:{fam}")
-                if tagged: raw_a.setdefault("preserved_codec_tags", tagged)
+                raw_a.setdefault("unhandled_ir_op", fam)
         _propagate_indirect_grid_attrs(na, raw_a, prog)
     return ir_graph
 

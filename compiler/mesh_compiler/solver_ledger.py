@@ -314,19 +314,39 @@ class SolverLedger:
         *,
         allow_refine: bool = False,
     ) -> SolverLedger:
-        cur = self
-        for p in properties:
-            cur = cur.with_property(
-                p.domain,
-                p.target_id,
-                p.value,
-                producer=p.producer,
-                consumer_scope=p.consumer_scope,
-                derived_from=p.derived_from,
-                supersedes=p.supersedes,
-                allow_refine=allow_refine,
-            )
-        return cur
+        if not properties:
+            return self
+        ent = dict(self._entries)
+        rem = dict(self._remaps)
+        hist = list(self._history)
+        for prop in properties:
+            if not isinstance(prop, SolverProperty):
+                raise TypeError(f"Expected SolverProperty, got {type(prop).__name__}")
+            if prop.key in ent and not allow_refine:
+                prev = ent[prop.key]
+                if prev.value is not prop.value and prev.value != prop.value:
+                    raise SolverPropertyError(
+                        f"Cannot silently overwrite solver property {prop.key!r} "
+                        f"(previous producer={prev.producer!r}, new producer={prop.producer!r}); "
+                        "pass allow_refine=True with explicit derived_from provenance."
+                    )
+            if prop.key in ent and allow_refine and not prop.derived_from:
+                prop = SolverProperty(
+                    domain=prop.domain,
+                    target_id=prop.target_id,
+                    value=prop.value,
+                    producer=prop.producer,
+                    consumer_scope=prop.consumer_scope,
+                    derived_from=(prop.key,),
+                    supersedes=prop.supersedes,
+                )
+            ent[prop.key] = prop
+            for sup_k in prop.supersedes:
+                if sup_k != prop.key and sup_k in ent:
+                    ent.pop(sup_k, None)
+                    rem[sup_k] = (prop.key, f"superseded by {prop.producer}")
+            hist.append(f"+{prop.domain}:{prop.target_id}@{prop.producer}")
+        return SolverLedger(_seal=_LEDGER_SEAL, entries=ent, remaps=rem, history=tuple(hist))
 
     def remap_target(
         self,

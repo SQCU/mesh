@@ -10,6 +10,8 @@ import math
 import sys
 from typing import Any, Literal, TypedDict, TypeVar, assert_never
 
+from .abi_schema import RAD_SIGN_MASK64
+
 _E = TypeVar("_E", bound=Enum)
 
 
@@ -59,7 +61,7 @@ class OrthoBasis:
 
 
 IDENTITY_BASIS = OrthoBasis()
-RAD_FWHT64_BASIS = OrthoBasis(OrthoKind.RADEMACHER_FWHT, -1, 64, 0, None, 0x965A3C69A5C3695A, 0.125)
+RAD_FWHT64_BASIS = OrthoBasis(OrthoKind.RADEMACHER_FWHT, -1, 64, 0, None, RAD_SIGN_MASK64, 0.125)
 
 _MONOID_ALIASES: dict[str, MonoidAlgebraClass] = {
     "overwrite": MonoidAlgebraClass.OVERWRITE,
@@ -493,7 +495,7 @@ _CROSS_RANK_OP_KINDS = frozenset({
     "crossing_sum_sconv", "linear_publish", "wcodec_linear_publish", "moe_grouped_wcodec_publish",
 })
 _MULTI_STAGE_ISAS = frozenset({
-    "sm120_tc_jit_splitk", "sm120_tc_splitkv_fa", "sm120_c2_chunked", "apple_air_split_reduce", "apple_air_c2_chunked",
+    "sm120_tc_jit_splitk", "sm120_tc_splitkv_fa", "sm120_c2_chunked", "apple_air_c2_chunked",
 })
 _C2_MULTI_STAGE_KINDS = frozenset({"c2_affine_scan", "c2_matrix_scan", "affine_scan", "matrix_scan", "c2_diag", "c2_scalar"})
 

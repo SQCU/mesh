@@ -50,7 +50,7 @@ PURE_MONOIDS: dict[MonoidKind, PureMonoid] = {
     MonoidKind.ONLINE_SOFTMAX: PureMonoid(MonoidKind.ONLINE_SOFTMAX, ALG_C1_LIFTED, (-math.inf, 0.0, 0.0), 1.0),
     MonoidKind.WELFORD: PureMonoid(MonoidKind.WELFORD, ALG_C1_LIFTED, (0.0, 0.0, 0.0), 1.0),
     MonoidKind.ONLINE_LSE: PureMonoid(MonoidKind.ONLINE_LSE, ALG_C1_LIFTED, (-math.inf, 0.0), 1.0),
-    MonoidKind.GUMBEL_MAX: PureMonoid(MonoidKind.GUMBEL_MAX, ALG_C1_LIFTED, (-math.inf, 0.0), 1.0),
+    MonoidKind.GUMBEL_MAX: PureMonoid(MonoidKind.GUMBEL_MAX, ALG_C1_LIFTED, (-math.inf, -1.0, -math.inf), 1.0),
     MonoidKind.AFFINE_SCAN: PureMonoid(MonoidKind.AFFINE_SCAN, ALG_C2_INTERVAL, (1.0, 0.0), 1.0),
     MonoidKind.MATRIX_SCAN: PureMonoid(MonoidKind.MATRIX_SCAN, ALG_C2_INTERVAL, (1.0, 0.0), 1.0),
 }
@@ -165,28 +165,25 @@ class AlgebraicOp:
         return monoid_of_op(self.op)
 
 
+_INT_IDENT_OPS = frozenset({RED_SUM_I32, RED_SUM_I64, RED_SUM_HAD_I8, RED_SUM_HAD_I6})
+
 REGISTRY: dict[int, AlgebraicOp] = {
-    op: AlgebraicOp(name, op, alg, ident, amp)
-    for name, op, alg, ident, amp in (
-        ("sum_f32", RED_SUM_F32, ALG_C0_COMM, (0.0,), 1.0),
-        ("max_f32", RED_MAX_F32, ALG_C0_COMM, (-math.inf,), 1.0),
-        ("min_f32", RED_MIN_F32, ALG_C0_COMM, (math.inf,), 1.0),
-        ("sum_i32", RED_SUM_I32, ALG_C0_COMM, (0,), 1.0),
-        ("sum_i64", RED_SUM_I64, ALG_C0_COMM, (0,), 1.0),
-        ("sum_f16", RED_SUM_F16, ALG_C0_COMM, (0.0,), 1.0),
-        ("max_f16", RED_MAX_F16, ALG_C0_COMM, (-math.inf,), 1.0),
-        ("min_f16", RED_MIN_F16, ALG_C0_COMM, (math.inf,), 1.0),
-        ("sum_bf16", RED_SUM_BF16, ALG_C0_COMM, (0.0,), 1.0),
-        ("max_bf16", RED_MAX_BF16, ALG_C0_COMM, (-math.inf,), 1.0),
-        ("min_bf16", RED_MIN_BF16, ALG_C0_COMM, (math.inf,), 1.0),
-        ("sum_had_i8", RED_SUM_HAD_I8, ALG_C0_COMM, (0,), 8.5 / 16.0),
-        ("sum_had_i6", RED_SUM_HAD_I6, ALG_C0_COMM, (0,), 6.5 / 16.0),
-        ("online_softmax_f32", RED_ONLINE_SOFTMAX_F32, ALG_C1_LIFTED, (-math.inf, 0.0, 0.0), 1.0),
-        ("welford_f32", RED_WELFORD_F32, ALG_C1_LIFTED, (0.0, 0.0, 0.0), 1.0),
-        ("online_lse_f32", RED_ONLINE_LSE_F32, ALG_C1_LIFTED, (-math.inf, 0.0), 1.0),
-        ("gumbel_max_f32", RED_GUMBEL_MAX_F32, ALG_C1_LIFTED, (-math.inf, -1.0, -math.inf), 1.0),
-        ("affine_scan_f32", RED_AFFINE_SCAN_F32, ALG_C2_INTERVAL, (1.0, 0.0), 1.0),
-        ("matrix_scan_f32", RED_MATRIX_SCAN_F32, ALG_C2_INTERVAL, (1.0, 0.0), 1.0),
+    op: AlgebraicOp(
+        name,
+        op,
+        PURE_MONOIDS[_OP_TO_MONOID_KIND[op]].alg_class,
+        (0,) if op in _INT_IDENT_OPS else PURE_MONOIDS[_OP_TO_MONOID_KIND[op]].identity,
+        amp,
+    )
+    for name, op, amp in (
+        ("sum_f32", RED_SUM_F32, 1.0), ("max_f32", RED_MAX_F32, 1.0), ("min_f32", RED_MIN_F32, 1.0),
+        ("sum_i32", RED_SUM_I32, 1.0), ("sum_i64", RED_SUM_I64, 1.0),
+        ("sum_f16", RED_SUM_F16, 1.0), ("max_f16", RED_MAX_F16, 1.0), ("min_f16", RED_MIN_F16, 1.0),
+        ("sum_bf16", RED_SUM_BF16, 1.0), ("max_bf16", RED_MAX_BF16, 1.0), ("min_bf16", RED_MIN_BF16, 1.0),
+        ("sum_had_i8", RED_SUM_HAD_I8, 8.5 / 16.0), ("sum_had_i6", RED_SUM_HAD_I6, 6.5 / 16.0),
+        ("online_softmax_f32", RED_ONLINE_SOFTMAX_F32, 1.0), ("welford_f32", RED_WELFORD_F32, 1.0),
+        ("online_lse_f32", RED_ONLINE_LSE_F32, 1.0), ("gumbel_max_f32", RED_GUMBEL_MAX_F32, 1.0),
+        ("affine_scan_f32", RED_AFFINE_SCAN_F32, 1.0), ("matrix_scan_f32", RED_MATRIX_SCAN_F32, 1.0),
     )
 }
 

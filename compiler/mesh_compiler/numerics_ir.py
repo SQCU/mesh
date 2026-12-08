@@ -11,6 +11,8 @@ Pure Python stdlib only.
 
 from __future__ import annotations
 
+from collections import deque
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace as dc_replace
 from enum import Enum
 from typing import Any
@@ -56,8 +58,8 @@ from .codec_algebra import (
     CodecExpr,
     CollectiveEffect, DataDomain, EffectSpec, EquivalenceWitness, KernelScope, KVViewMode,
     KVViewSpec, LoweringCertificate, MemScope, NoFeasiblePlanError, NumericalProvenance,
-    NumericsContract, ShardSpec, WorkloadContract, effects_conflict,
-    lower_expr_to_descriptor,
+    NumericsContract, ShardSpec, WorkloadContract, collectives_share_communicator as _collectives_share_communicator,
+    effects_conflict, lower_expr_to_descriptor,
 )
 
 # ============================================================================
@@ -69,13 +71,37 @@ _COLLECTIVE_OP_KINDS = frozenset({
     MG_OP_ALLREDUCE, MG_OP_ROUTER_SUBSPACE_ALLREDUCE, MG_OP_DUAL_CROSSING_NORM, 1003, 1006,
 })
 
+# Canonical elementwise sub-op -> op-name taxonomy (single source of truth across FX, DP, AD).
+EW_SUB_TO_OP: dict[int, str] = {
+    MG_EW_ADD: "add", MG_EW_MUL: "mul", MG_EW_SCALE: "scale", MG_EW_ADD_SCALE: "add_scale",
+    MG_EW_GELU: "gelu", MG_EW_SILU: "silu", MG_EW_RELU: "relu", MG_EW_COPY: "copy",
+    MG_EW_MUL_SLICE: "mul", MG_EW_RES_SCALE: "res_scale", MG_EW_TANH: "tanh", MG_EW_SOFTCAP: "softcap",
+    MG_EW_SIGMOID: "sigmoid", MG_EW_SUB: "sub", MG_EW_ADD_CONST: "add_const", MG_EW_RSUB_CONST: "rsub_const",
+    16: "cast", 17: "cast",
+}
 
-def _collectives_share_communicator(c1: CollectiveEffect, c2: CollectiveEffect) -> bool:
-    if c1.group_name and c2.group_name:
-        return c1.group_name == c2.group_name
-    if c1.group_ranks and c2.group_ranks:
-        return bool(set(c1.group_ranks) & set(c2.group_ranks))
-    return (not c1.group_name and not c1.group_ranks) or (not c2.group_name and not c2.group_ranks)
+# Canonical collective alias table -> (snake_case, compact_name).
+COLLECTIVE_ALIASES: dict[str, tuple[str, str]] = {
+    "all_reduce": ("all_reduce", "allreduce"), "allreduce": ("all_reduce", "allreduce"),
+    "allreduce_sum": ("all_reduce", "allreduce"), "reduce": ("all_reduce", "allreduce"), "sum": ("all_reduce", "allreduce"),
+    "reduce_scatter": ("reduce_scatter", "reducescatter"), "reducescatter": ("reduce_scatter", "reducescatter"),
+    "reducescatter_sum": ("reduce_scatter", "reducescatter"), "ep_combine": ("reduce_scatter", "reducescatter"),
+    "all_gather": ("all_gather", "allgather"), "allgather": ("all_gather", "allgather"),
+    "all_to_all": ("all_to_all", "all_to_all"), "alltoall": ("all_to_all", "all_to_all"),
+    "all2all": ("all_to_all", "all_to_all"), "ep_dispatch": ("all_to_all", "all_to_all"),
+    "broadcast": ("broadcast", "broadcast"), "bcast": ("broadcast", "broadcast"),
+    "p2p": ("p2p", "p2p"), "send": ("p2p", "p2p"), "recv": ("p2p", "p2p"),
+    "send_recv": ("p2p", "p2p"), "recv_send": ("p2p", "p2p"), "sendrecv": ("p2p", "p2p"),
+}
+
+
+def normalize_collective_kind(
+    raw: str | None, *, default: tuple[str, str] | None = ("all_reduce", "allreduce"),
+) -> tuple[str, str] | None:
+    if raw:
+        if (hit := COLLECTIVE_ALIASES.get(str(raw).strip().lower())) is not None:
+            return hit
+    return default
 
 
 def _effective_collective_for_node(node: IRNode) -> CollectiveEffect | None:
@@ -131,6 +157,10 @@ class IRValue:
         if self.codec_descriptor is None and self.codec_expr is not None:
             self.codec_descriptor = lower_expr_to_descriptor(self.codec_expr)
 
+    @property
+    def is_weight(self) -> bool:
+        return int(self.buf_kind) == MG_BUF_WEIGHT or self.domain == DataDomain.WEIGHT
+
 
 @dataclass
 class IRNode:
@@ -149,6 +179,15 @@ class IRNode:
     effects: EffectSpec = field(default_factory=EffectSpec)
     numerics: NumericsContract = NumericsContract.BIT_EXACT
     cert: LoweringCertificate | None = None
+
+    def clone(self, extra_attrs: Mapping[str, Any] | None = None) -> IRNode:
+        return IRNode(
+            int(self.kind), int(self.mg_dtype), list(self.inputs), list(self.outputs),
+            list(self.u), list(self.f), self.crossing_spec,
+            {**self.attrs, **(extra_attrs or {})},
+            int(self.region_id), int(self.branch_id), dc_replace(self.effects),
+            self.numerics, self.cert,
+        )
 
 
 @dataclass
@@ -394,6 +433,45 @@ class MeshIRGraph:
     def producer_of(self, val_name: str) -> int | None:
         return next((i for i, n in enumerate(self.nodes) if val_name in n.outputs), None)
 
+    def dataflow_index(self) -> tuple[dict[str, int], dict[str, list[int]], list[int]]:
+        """O(V+E) pass returning ``(producer_of, users_of, kahn_topo_order)``."""
+        n = len(self.nodes)
+        first_w: dict[str, int] = {}
+        for i, nd in enumerate(self.nodes):
+            for o in nd.outputs:
+                if o is not None and o not in first_w:
+                    first_w[o] = i
+        last_w: dict[str, int] = {}
+        users: dict[str, list[int]] = {}
+        adj: dict[int, list[int]] = {i: [] for i in range(n)}
+        indeg = [0] * n
+        seen: set[tuple[int, int]] = set()
+        for i, nd in enumerate(self.nodes):
+            for inp in nd.inputs:
+                if inp is None:
+                    continue
+                users.setdefault(inp, []).append(i)
+                s = last_w.get(inp) if inp in last_w else first_w.get(inp)
+                if s is not None and s != i and (s, i) not in seen:
+                    seen.add((s, i))
+                    adj[s].append(i)
+                    indeg[i] += 1
+            for o in nd.outputs:
+                if o is not None:
+                    last_w[o] = i
+        q, order = deque(i for i in range(n) if indeg[i] == 0), []
+        while q:
+            u = q.popleft()
+            order.append(u)
+            for v in adj[u]:
+                indeg[v] -= 1
+                if indeg[v] == 0:
+                    q.append(v)
+        if len(order) < n:
+            seen_o = set(order)
+            order.extend(i for i in range(n) if i not in seen_o)
+        return last_w, users, order
+
     def replace_all_uses(self, old_name: str, new_name: str) -> None:
         if old_name == new_name:
             return
@@ -514,12 +592,13 @@ def run_numerics_ir_pipeline(
 
 __all__ = sorted({
     *[k for k in _abi.__all__ if k.startswith(("MG_OP_", "MG_BUF_", "MG_DTYPE_", "MG_WIRE_", "MG_EW_", "MG_DRAFT_MASK_"))],
-    "ALG_C0_COMM", "ALG_C1_LIFTED", "ALG_C2_INTERVAL", "ALG_NONE", "CodecDescriptor", "CodecExpr",
+    "ALG_C0_COMM", "ALG_C1_LIFTED", "ALG_C2_INTERVAL", "ALG_NONE", "COLLECTIVE_ALIASES",
+    "CodecDescriptor", "CodecExpr", "EW_SUB_TO_OP",
     "CollectiveEffect", "DataDomain", "EffectSpec",
     "EquivalenceWitness", "IDENTITY_BASIS", "IRNode", "IRValue", "KVViewMode",
     "KVViewSpec", "KernelScope", "LoweringCertificate", "MemScope", "MeshIRGraph",
     "NoFeasiblePlanError", "NumericalProvenance", "NumericsContract", "OrthoBasis", "OrthoKind",
     "PassBuildPartialOrderAndEffects", "PassHoistTransientBuffers", "PassVerifyTypedDomains",
     "RAD_FWHT64_BASIS", "ShardSpec", "WorkloadContract", "effects_conflict",
-    "run_numerics_ir_pipeline",
+    "normalize_collective_kind", "run_numerics_ir_pipeline",
 })

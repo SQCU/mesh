@@ -1,22 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 // AUTO-GENERATED FILE — DO NOT EDIT BY HAND.
 // Canonical source of truth: compiler/mesh_compiler/abi_schema.py
-// Regenerate: python -m mesh_compiler.abi_schema --generate
-// Verify:     python -m mesh_compiler.abi_schema --verify
 #pragma once
 
 #include <stddef.h>
 #include <stdint.h>
-
-// ============================================================================
-// Canonical SM120 Tile-Transport & Whole-Graph Executor Enums
-// ============================================================================
 
 enum Sm120TileWireCodec : int32_t {
     SM120_TILE_CODEC_RAW_U8 = 0,
     SM120_TILE_CODEC_BF16 = 1,
     SM120_TILE_CODEC_HAD8 = 2,
     SM120_TILE_CODEC_HAD6_PK = 3,
+    SM120_TILE_CODEC_CODEC_EXPR = 4,
 };
 
 enum Sm120TileIndexMode : int32_t {
@@ -44,27 +39,6 @@ enum Sm120TileFlags : int32_t {
 };
 
 enum Sm120GraphOpKind : int32_t {
-    SM120_GRAPH_OP_LINEAR = 1,
-    SM120_GRAPH_OP_CONTRACT = 2,
-    SM120_GRAPH_OP_GATE_UP_ACT = 3,
-    SM120_GRAPH_OP_RMS_NORM = 4,
-    SM120_GRAPH_OP_CROSSING_SUM_NORM = 5,
-    SM120_GRAPH_OP_HEAD_NORM_ROPE = 6,
-    SM120_GRAPH_OP_ELEMENTWISE = 7,
-    SM120_GRAPH_OP_EMBEDDING = 8,
-    SM120_GRAPH_OP_GATHER_ROWS = 9,
-    SM120_GRAPH_OP_CONCAT = 10,
-    SM120_GRAPH_OP_TRANSPOSE = 11,
-    SM120_GRAPH_OP_ZERO_F32 = 12,
-    SM120_GRAPH_OP_FA4_BF16 = 13,
-    SM120_GRAPH_OP_DRAFT_GATHER_GQA_FWD = 14,
-    SM120_GRAPH_OP_LM_HEAD_TOPK_CE_BWD = 15,
-    SM120_GRAPH_OP_OPT_ADAMW = 16,
-    SM120_GRAPH_OP_OPT_MUON_NS = 17,
-    SM120_GRAPH_OP_CONTRACT_FP8 = 18,
-    SM120_GRAPH_OP_PACK_DOMAIN = 19,
-    SM120_GRAPH_OP_FA4_TYPED = 20,
-    SM120_GRAPH_OP_CONTRACT_MIXED_NVFP4 = 21,
     SM120_GRAPH_OP_TILE_PUBLISH = 22,
     SM120_GRAPH_OP_TILE_AWAIT_FOLD = 23,
     SM120_GRAPH_OP_STREAM_JOIN = 24,
@@ -72,38 +46,6 @@ enum Sm120GraphOpKind : int32_t {
     SM120_GRAPH_OP_NIC_AWAIT_FOLD = 26,
     SM120_GRAPH_OP_CU_FUNCTION = 27,
 };
-
-enum Sm120EwSubOp : int32_t {
-    SM120_EW_ADD = 0,
-    SM120_EW_MUL = 1,
-    SM120_EW_SCALE = 2,
-    SM120_EW_ADD_SCALE = 3,
-    SM120_EW_GELU = 4,
-    SM120_EW_SILU = 5,
-    SM120_EW_RELU = 6,
-    SM120_EW_COPY = 7,
-    SM120_EW_MUL_SLICE = 8,
-    SM120_EW_RES_SCALE = 9,
-    SM120_EW_TANH = 10,
-    SM120_EW_SOFTCAP = 11,
-    SM120_EW_SIGMOID = 12,
-    SM120_EW_SUB = 13,
-    SM120_EW_ADD_CONST = 14,
-    SM120_EW_RSUB_CONST = 15,
-    SM120_EW_DIV = 16,
-    SM120_EW_EXP = 17,
-    SM120_EW_RSQRT = 18,
-    SM120_EW_NEG = 19,
-    SM120_EW_CLAMP = 20,
-    SM120_EW_SILU_MUL = 21,
-    SM120_EW_GELU_MUL = 22,
-    SM120_EW_CAST_BF16_F32 = 23,
-    SM120_EW_CAST_F32_BF16 = 24,
-};
-
-// ============================================================================
-// Verified Non-Overlapping Sm120OpDesc.flags Bitfield Layouts
-// ============================================================================
 
 constexpr int32_t SM120_TILE_PUB_FLAG_WIRE_CODEC_SHIFT = 0;
 constexpr int32_t SM120_TILE_PUB_FLAG_WIRE_CODEC_MASK = 0xF;
@@ -138,60 +80,6 @@ constexpr int32_t SM120_GRAPH_MAX_AUX_STREAMS = 7;
 constexpr int32_t SM120_CU_FUNC_FLAG_BIND_SLOTS = 1;
 constexpr int32_t SM120_CU_FUNC_MAX_PARAMS = 64;
 
-struct Sm120UnpackedTilePubFlags {
-    int32_t wire_codec;
-    int32_t index_mode;
-    int32_t vc_id;
-    int32_t tile_flags;
-    int32_t stream_lane;
-    bool explicit_join;
-};
-
-struct Sm120UnpackedTileFoldFlags {
-    int32_t wire_codec;
-    int32_t index_mode;
-    int32_t monoid_op;
-    int32_t vc_id;
-    int32_t tile_flags;
-    int32_t stream_lane;
-    bool explicit_join;
-};
-
-static inline int32_t sm120_unpack_tile_stream_lane(int32_t flags) {
-    return (flags >> SM120_TILE_PUB_FLAG_STREAM_LANE_SHIFT) & SM120_TILE_PUB_FLAG_STREAM_LANE_MASK;
-}
-
-static inline bool sm120_unpack_tile_explicit_join(int32_t flags) {
-    return ((flags >> SM120_TILE_PUB_FLAG_EXPLICIT_JOIN_SHIFT) & SM120_TILE_PUB_FLAG_EXPLICIT_JOIN_MASK) != 0;
-}
-
-static inline Sm120UnpackedTilePubFlags sm120_unpack_tile_pub_flags(int32_t flags) {
-    Sm120UnpackedTilePubFlags out{};
-    out.wire_codec = (flags >> SM120_TILE_PUB_FLAG_WIRE_CODEC_SHIFT) & SM120_TILE_PUB_FLAG_WIRE_CODEC_MASK;
-    out.index_mode = (flags >> SM120_TILE_PUB_FLAG_INDEX_MODE_SHIFT) & SM120_TILE_PUB_FLAG_INDEX_MODE_MASK;
-    out.vc_id = (flags >> SM120_TILE_PUB_FLAG_VC_ID_SHIFT) & SM120_TILE_PUB_FLAG_VC_ID_MASK;
-    out.tile_flags = (flags >> SM120_TILE_PUB_FLAG_TILE_FLAGS_SHIFT) & SM120_TILE_PUB_FLAG_TILE_FLAGS_MASK;
-    out.stream_lane = sm120_unpack_tile_stream_lane(flags);
-    out.explicit_join = sm120_unpack_tile_explicit_join(flags);
-    return out;
-}
-
-static inline Sm120UnpackedTileFoldFlags sm120_unpack_tile_fold_flags(int32_t flags) {
-    Sm120UnpackedTileFoldFlags out{};
-    out.wire_codec = (flags >> SM120_TILE_FOLD_FLAG_WIRE_CODEC_SHIFT) & SM120_TILE_FOLD_FLAG_WIRE_CODEC_MASK;
-    out.index_mode = (flags >> SM120_TILE_FOLD_FLAG_INDEX_MODE_SHIFT) & SM120_TILE_FOLD_FLAG_INDEX_MODE_MASK;
-    out.monoid_op = (flags >> SM120_TILE_FOLD_FLAG_MONOID_OP_SHIFT) & SM120_TILE_FOLD_FLAG_MONOID_OP_MASK;
-    out.vc_id = (flags >> SM120_TILE_FOLD_FLAG_VC_ID_SHIFT) & SM120_TILE_FOLD_FLAG_VC_ID_MASK;
-    out.tile_flags = (flags >> SM120_TILE_FOLD_FLAG_TILE_FLAGS_SHIFT) & SM120_TILE_FOLD_FLAG_TILE_FLAGS_MASK;
-    out.stream_lane = sm120_unpack_tile_stream_lane(flags);
-    out.explicit_join = sm120_unpack_tile_explicit_join(flags);
-    return out;
-}
-
-// ============================================================================
-// Canonical LP64 POD FFI Descriptor Structs + Static Layout Proofs
-// ============================================================================
-
 struct Sm120TilePublishDesc {
     const void* src;
     void* local_dst;
@@ -210,7 +98,7 @@ struct Sm120TilePublishDesc {
     void* aux_peer_dst[3];
     int64_t aux_row_bytes[3];
     int32_t vc_id;
-    int32_t flags;  // Sm120TileFlags bitmask
+    int32_t flags;
     const void* dev_seq;
     void* dev_done;
     void* peer_flag;
@@ -345,8 +233,8 @@ static_assert(offsetof(Sm120OpDesc, u) == 56, "Sm120OpDesc.u ABI offsetof mismat
 static_assert(offsetof(Sm120OpDesc, f) == 120, "Sm120OpDesc.f ABI offsetof mismatch");
 
 struct Sm120CuFuncLaunchDesc {
-    uint64_t cu_func;  // CUfunction handle (pre-loaded at compile time)
-    uint64_t kernel_params;  // void** array of packed arg pointers (persistent host memory)
+    uint64_t cu_func;
+    uint64_t kernel_params;
     uint32_t grid_x;
     uint32_t grid_y;
     uint32_t grid_z;

@@ -5,20 +5,23 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
+import ctypes
 from dataclasses import dataclass, replace
 import math
 from typing import Any, TypeVar
 
 import torch
 
+from .abi_schema import align_up_bytes
 from .algebra import ALG_C0_COMM, ALG_C1_LIFTED, ALG_C2_INTERVAL
 from .basis_gauge_types import check_tile_transfer_edge, verify_solved_sync_edges
-from .codec_algebra import CodecExpr
+from .codec_algebra import CodecExpr, parse_codec_expr, unwrap_codec_transforms
 from .fabric_flow_ir import (
-    WIRE_CODEC_BF16, WIRE_CODEC_HAD6_PK, WIRE_CODEC_HAD8, WIRE_CODEC_HAD8_GATHER,
-    WIRE_CODEC_RAW_U8, MemorySpace, Placement, TileTransferEdge, WireCodecSpec,
+    DEFAULT_TRANSFER_CODEC, CrossingEpilogueFusion, DagExecutionSchedule, MemorySpace,
+    OpConcurrencyPlan, Placement, TileTransferEdge,
 )
-from .graph_lowering_dp import SolvedTileGraph, SolvedTileOp
+from .graph_lowering_dp import SolvedTileGraph, SolvedTileOp, solve_dag_execution_schedule
+from .numerics_ir import COLLECTIVE_ALIASES as _IR_COLLECTIVE_ALIASES
 from .solver_dispatch import IndirectGridSpec, extract_indirect_grid_spec
 from .solver_ledger import SCOPE_EXECUTION_BACKEND
 from .tile_monoid_ir import TileMonoidProgram
@@ -37,19 +40,14 @@ CODOMAIN_TO_TORCH: dict[str, torch.dtype] = {
 }
 TORCH_DTYPE_BYTES: dict[torch.dtype, int] = {torch.float32: 4, torch.float16: 2, torch.bfloat16: 2, torch.int64: 8, torch.int32: 4, torch.int16: 2, torch.int8: 1, torch.uint8: 1, torch.bool: 1}
 COLLECTIVE_ALIASES: dict[str, str] = {
-    **dict.fromkeys(("allreduce", "all_reduce", "ar"), "allreduce"), **dict.fromkeys(("allgather", "all_gather", "ag"), "allgather"),
-    **dict.fromkeys(("reducescatter", "reduce_scatter", "rs", "ep_combine"), "reducescatter"),
-    **dict.fromkeys(("all_to_all", "alltoall", "a2a", "ep_dispatch"), "all_to_all"),
-    **dict.fromkeys(("broadcast", "bcast"), "broadcast"), **dict.fromkeys(("p2p", "send", "recv", "send_recv", "ring_fetch", "weight_ring_fetch"), "p2p"),
+    **{k: v[1] for k, v in _IR_COLLECTIVE_ALIASES.items()},
+    "ar": "allreduce", "ag": "allgather", "rs": "reducescatter", "a2a": "all_to_all",
+    "ring_fetch": "p2p", "weight_ring_fetch": "p2p",
 }
 MONOID_TO_SPEC: dict[str, tuple[str, int]] = {
     **dict.fromkeys(("c0_sum", "c0_add", "sum", "add"), ("c0_sum", ALG_C0_COMM)), **dict.fromkeys(("c0_max", "max"), ("c0_max", ALG_C0_COMM)),
     **dict.fromkeys(("c0_min", "min"), ("c0_min", ALG_C0_COMM)), **dict.fromkeys(("c1_online_softmax", "online_softmax", "lse"), ("c1_online_softmax", ALG_C1_LIFTED)),
     **dict.fromkeys(("c2_affine_scan", "affine_scan"), ("c2_affine_scan", ALG_C2_INTERVAL)), **dict.fromkeys(("overwrite", "none"), ("overwrite", ALG_C0_COMM)),
-}
-NAMED_WIRE_CODECS: dict[str, WireCodecSpec] = {
-    "bf16": WIRE_CODEC_BF16, "had6_pk": WIRE_CODEC_HAD6_PK, "had_int6_pk": WIRE_CODEC_HAD6_PK,
-    "had8": WIRE_CODEC_HAD8, "had_int8": WIRE_CODEC_HAD8, "had8_gather": WIRE_CODEC_HAD8_GATHER, "raw_u8": WIRE_CODEC_RAW_U8,
 }
 
 @contextmanager
@@ -57,8 +55,36 @@ def allow_frontend(reason: str) -> Iterator[None]:
     from .eager_guard import allow_compiler_frontend
     with allow_compiler_frontend(reason): yield
 
-def align_up(val: int, align: int = ARENA_ALIGN_BYTES) -> int: return (int(val) + align - 1) & ~(align - 1)
+def align_up(val: int, align: int = ARENA_ALIGN_BYTES) -> int: return align_up_bytes(int(val), int(align))
 def ceil_div(a: int, b: int) -> int: return max(1, (int(a) + max(1, int(b)) - 1) // max(1, int(b)))
+
+def bind_cdll_symbols(
+    lib: ctypes.CDLL,
+    specs: Mapping[str, tuple[Sequence[Any], Any]] | Sequence[tuple[str, Sequence[Any], Any, bool]],
+) -> ctypes.CDLL:
+    """Bind ``argtypes`` and ``restype`` for C FFI symbols (mapping=optional-if-missing; sequence allows required/optional)."""
+    if isinstance(specs, Mapping):
+        for sym, (at, rt) in specs.items():
+            if hasattr(lib, sym):
+                fn = getattr(lib, sym); fn.argtypes, fn.restype = list(at), rt
+    else:
+        for sym, at, rt, opt in specs:
+            if not opt or hasattr(lib, sym):
+                fn = getattr(lib, sym); fn.argtypes, fn.restype = list(at), rt
+    return lib
+
+def auto_pack_weights(solved: Any, param_tensors: Mapping[str, torch.Tensor] | None, packed_weights: Any = None) -> Any:
+    """Auto-pack ``CodecExpr`` weight streams once when not pre-supplied by the caller."""
+    if packed_weights is not None or not param_tensors:
+        return packed_weights
+    if any(
+        isinstance(getattr(op.tile_program, "weight_codec", None), CodecExpr)
+        or isinstance(dict(getattr(op, "attrs", ()) or ()).get("weight_codec"), CodecExpr)
+        for op in getattr(solved, "ops", ())
+    ):
+        from .codec_optimizer import pack_weights_for_solved_graph
+        return pack_weights_for_solved_graph(solved, param_tensors)
+    return None
 
 def torch_dtype_nbytes(dt: torch.dtype) -> int:
     if (sz := TORCH_DTYPE_BYTES.get(dt)) is not None: return sz
@@ -84,20 +110,13 @@ def resolve_bundle_kwargs(bundle: Any, kwargs: Mapping[str, Any], *, node_kw: st
     if node_kw not in kw and getattr(bundle, "node_sku", None): kw[node_kw] = resolve_target_node(bundle.node_sku)
     return kw
 
-def validate_solved_graph(solved: SolvedTileGraph, *, input_names: Sequence[str] | None = None, output_names: Sequence[str] | None = None, forced_strip_count: int | None = None) -> SolvedTileGraph:
+def validate_solved_graph(solved: SolvedTileGraph, *, input_names: Sequence[str] | None = None, output_names: Sequence[str] | None = None) -> SolvedTileGraph:
     def _chk(names: Sequence[str], label: str) -> tuple[str, ...]:
         tup = tuple(str(nm) for nm in names)
         if miss := [nm for nm in tup if nm not in solved.edges]: raise KeyError(f"Explicit {label} not in SolvedTileGraph.edges: {miss!r}")
         return tup
     if input_names is not None: solved = replace(solved, input_edges=_chk(input_names, "input_names"))
     if output_names is not None: solved = replace(solved, output_edges=_chk(output_names, "output_names"))
-    if forced_strip_count is not None:
-        if (fsc := int(forced_strip_count)) < 1: raise ValueError(f"forced_strip_count must be >= 1, got {fsc}")
-        for op in solved.ops:
-            if (cex := solved.solver_ledger.get("collective_execution", op.op_id)) is not None:
-                sc, st_scs = int(getattr(cex, "strip_count", 0) or 0), [int(getattr(st, "strip_count", 0) or 0) for st in getattr(cex, "stages", ())]
-                if (sc > 0 and sc != fsc) or any(s > 0 and s != fsc for s in st_scs):
-                    raise ValueError(f"forced_strip_count={fsc} conflicts with already-solved strip_count={sc} (stages={st_scs}) on op {op.op_id!r}")
     return solved
 
 def validate_error_certificate(solved: Any, min_snr_db: float) -> None:
@@ -128,15 +147,13 @@ def open_execution_receipt(solved: Any, consumer_name: str, *, world_size: int =
                 receipt.consume_optional(key, "graph")
         yield receipt
 
-def discharge_transfer_receipt(receipt: Any, op_id: str, *, world_size: int, strict: bool = True, local_reason: str = "world_size==1 local blit") -> tuple[Any, Any]:
+def discharge_transfer_receipt(receipt: Any, op_id: str, *, world_size: int, local_reason: str = "world_size==1 local blit") -> tuple[Any, Any]:
     if receipt is None: return None, None
-    if strict and world_size == 1:
-        for k in ("crossing_transport", "collective_execution", "chained_transfer", "mixed_stratum_tp_plan"):
+    if world_size == 1:
+        for k in ("crossing_transport", "collective_execution", "chained_transfer", "mixed_stratum_tp_plan", "wire_codec"):
             if receipt.has(k, op_id): receipt.acknowledge(k, op_id, reason=local_reason)
-        if receipt.has("wire_codec", op_id): receipt.acknowledge("wire_codec", op_id, reason=local_reason)
         return None, None
-    fn = receipt.consume if strict else receipt.consume_optional
-    cex, wc = fn("collective_execution", op_id), fn("wire_codec", op_id)
+    cex, wc = receipt.consume("collective_execution", op_id), receipt.consume("wire_codec", op_id)
     receipt.consume_optional("crossing_transport", op_id)
     receipt.consume_optional("direct_ring_publish", op_id)
     receipt.consume_optional("chained_transfer", op_id)
@@ -194,7 +211,7 @@ def resolve_transfer_rows_cols(op: Any, solved: Any, tx: Any = None) -> tuple[in
     tp = getattr(op, "tile_program", None)
     return rows or max(1, int(getattr(tp, "m", 1))), cols or max(1, int(getattr(tp, "n", 1)))
 
-def extract_transfer_spec(op: SolvedTileOp, solved: SolvedTileGraph, *, rank: int = 0, world_size: int = 1) -> tuple[str, str, WireCodecSpec, TileTransferEdge]:
+def extract_transfer_spec(op: SolvedTileOp, solved: SolvedTileGraph, *, rank: int = 0, world_size: int = 1) -> tuple[str, str, CodecExpr, TileTransferEdge]:
     orig = op.orig_ir_node
     merged = {**(dict(op.tile_program.metadata) if op.tile_program else {}), **(dict(orig.attrs) if (orig is not None and isinstance(getattr(orig, "attrs", None), Mapping)) else {}), **dict(op.attrs)}
     raw_te = merged.get("transfer_edge")
@@ -216,12 +233,17 @@ def extract_transfer_spec(op: SolvedTileOp, solved: SolvedTileGraph, *, rank: in
         alg_cls = int(merged["alg_class"])
     solved_wc = solved.solver_ledger.get("wire_codec", op.op_id) if getattr(solved, "solver_ledger", None) is not None else None
     wc_expr, raw_wc = merged.get("wire_codec_expr", merged.get("codec_expr")), (solved_wc if solved_wc is not None else merged.get("wire_codec"))
-    wspec = NAMED_WIRE_CODECS.get(raw_wc.strip().lower(), WireCodecSpec(name=raw_wc.strip().lower())) if isinstance(raw_wc, str) and raw_wc.strip() else (WireCodecSpec.from_codec_expr(wc_expr) if isinstance(wc_expr, CodecExpr) else (WireCodecSpec.from_codec_expr(raw_wc) if isinstance(raw_wc, CodecExpr) else (raw_wc if isinstance(raw_wc, WireCodecSpec) else WIRE_CODEC_BF16)))
+    cexpr: CodecExpr = (
+        parse_codec_expr(raw_wc)
+        if isinstance(raw_wc, str) and raw_wc.strip()
+        else (wc_expr if isinstance(wc_expr, CodecExpr) else (raw_wc if isinstance(raw_wc, CodecExpr) else DEFAULT_TRANSFER_CODEC))
+    )
     src_fw, dst_fw = bool(op.in_state.is_fwht64 or merged.get("src_fwht64", False)), bool(op.out_state.is_fwht64 or merged.get("dst_fwht64", False))
-    hom, (n_rows, row_e) = (bool(wspec.is_orthogonal) and mkind in ("overwrite", "c0_sum", "c1_online_softmax", "c2_affine_scan")), resolve_transfer_rows_cols(op, solved)
-    edge = raw_te if isinstance(raw_te, TileTransferEdge) else TileTransferEdge(edge_id=f"{op.op_id}_{ckind}_r{rank}_w{world_size}", src=Placement(node_id=rank, device_id=0, space=MemorySpace.UNIFIED), dst=Placement(node_id=(rank + 1) % world_size if world_size > 1 else rank, device_id=0, space=MemorySpace.UNIFIED), num_rows=n_rows, row_elems=row_e, wire_codec=wspec, monoid_kind=mkind, alg_class=alg_cls, src_basis="had64" if src_fw else "identity", dst_basis="had64" if dst_fw else "identity", skip_encode_fwht=src_fw and hom, skip_decode_fwht=dst_fw and hom)
+    is_ortho = any(b.is_hadamard for b in unwrap_codec_transforms(cexpr).ortho_bases)
+    hom, (n_rows, row_e) = (is_ortho and mkind in ("overwrite", "c0_sum", "c1_online_softmax", "c2_affine_scan")), resolve_transfer_rows_cols(op, solved)
+    edge = raw_te if isinstance(raw_te, TileTransferEdge) else TileTransferEdge(edge_id=f"{op.op_id}_{ckind}_r{rank}_w{world_size}", src=Placement(node_id=rank, device_id=0, space=MemorySpace.UNIFIED), dst=Placement(node_id=(rank + 1) % world_size if world_size > 1 else rank, device_id=0, space=MemorySpace.UNIFIED), num_rows=n_rows, row_elems=row_e, codec=cexpr, monoid_kind=mkind, alg_class=alg_cls, src_basis="had64" if src_fw else "identity", dst_basis="had64" if dst_fw else "identity", skip_encode_fwht=src_fw and hom, skip_decode_fwht=dst_fw and hom)
     check_tile_transfer_edge(edge)
-    return ckind, mkind, wspec, edge
+    return ckind, mkind, cexpr, edge
 
 @dataclass(frozen=True)
 class TransferPlanLookup:
@@ -230,30 +252,37 @@ class TransferPlanLookup:
     chain_pub_ops: frozenset[str]
 
 def build_transfer_plan_lookup(solved: SolvedTileGraph, *, world_size: int = 1, rank: int = 0) -> TransferPlanLookup:
+    del rank
     fused_prod, chained = dict[str, str](), dict[str, str]()
     if world_size <= 1:
         return TransferPlanLookup(fused_prod, chained, frozenset())
-    out_set, ops_by_id, cc = set(solved.output_edges), {op.op_id: op for op in solved.ops}, dict[str, int]()
+    out_set, ops_by_id = set(solved.output_edges), {op.op_id: op for op in solved.ops}
     for op in solved.ops:
-        for e in op.in_edges: cc[e] = cc.get(e, 0) + 1
         if op.op_kind not in TRANSFER_OP_KINDS: continue
         if isinstance(pid := solved.solver_ledger.get("direct_ring_publish", op.op_id), str) and pid in ops_by_id:
             pop = ops_by_id[pid]
-            if pop.out_edges and pop.out_edges[0] not in out_set and pop.tile_program is not None and int(pop.tile_program.batch) == 1:
+            if pop.out_edges and pop.out_edges[0] not in out_set and pop.tile_program is not None:
                 fused_prod[op.op_id] = pid
         if isinstance(cid := solved.solver_ledger.get("chained_transfer", op.op_id), str) and cid in ops_by_id:
             chained[op.op_id] = cid
-    if not chained:
-        for p, c in zip(solved.ops, solved.ops[1:]):
-            if p.op_kind in TRANSFER_OP_KINDS and c.op_kind in TRANSFER_OP_KINDS and p.out_edges and c.in_edges and p.out_edges[0] == c.in_edges[0] and p.out_edges[0] not in out_set and cc.get(p.out_edges[0], 0) == 1:
-                p_ex, c_ex = solved.solver_ledger.get("collective_execution", p.op_id), solved.solver_ledger.get("collective_execution", c.op_id)
-                pwc, cwc = str(solved.solver_ledger.get("wire_codec", p.op_id) or "bf16").lower(), str(solved.solver_ledger.get("wire_codec", c.op_id) or "bf16").lower()
-                if (p_ex is None or len(p_ex.stages) == 1) and (c_ex is None or len(c_ex.stages) == 1) and pwc == cwc:
-                    pck, cck = extract_transfer_spec(p, solved, rank=rank, world_size=world_size)[0], extract_transfer_spec(c, solved, rank=rank, world_size=world_size)[0]
-                    from .abi_schema import is_compressed_wire_codec
-                    if (is_compressed_wire_codec(pwc) and pck == "allreduce" and cck == "allreduce") or ((not is_compressed_wire_codec(pwc)) and pck in ("allreduce", "reducescatter", "allgather", "all_to_all") and cck in ("allreduce", "allgather")):
-                        chained[c.op_id] = p.op_id
     return TransferPlanLookup(fused_prod, chained, frozenset(chained.values()))
+
+
+def resolve_compiled_schedule(solved: SolvedTileGraph, receipt: Any = None, *, node_arch: Any = None, world_size: int = 1) -> DagExecutionSchedule:
+    if receipt is not None:
+        if receipt.has("outer_fission_plan", "graph"):
+            receipt.consume("outer_fission_plan", "graph")
+        if receipt.has("dag_execution_schedule", "graph"):
+            sched = receipt.consume("dag_execution_schedule", "graph")
+            if isinstance(sched, DagExecutionSchedule):
+                return sched
+        if solved.ops:
+            raise ValueError("SolvedTileGraph missing required SolverLedger property ('dag_execution_schedule', 'graph')")
+    if isinstance(sched := getattr(solved, "execution_schedule", None), DagExecutionSchedule):
+        return sched
+    if not solved.ops:
+        return DagExecutionSchedule({}, {}, {}, 0, None, 0.0)
+    raise ValueError("SolvedTileGraph missing compiled execution_schedule; compile via compile_to_solved_tile_graph")
 
 @dataclass(frozen=True)
 class OutputEdgeLayout:
@@ -282,6 +311,13 @@ class GraphMemoryLayout:
             if ((sp := self.scratch_spec_by_id.get(str(sid))) is not None and str(sp.purpose) == purpose) or str(sid).endswith(f"_{purpose}"): return str(sid)
         if step_idx is not None and purpose in self.scratch_by_step.get(step_idx, {}): return self.scratch_by_step[step_idx][purpose]
         return can if (can := f"__scratch_{getattr(op, 'op_id', '')}_{purpose}") in self.scratch_spec_by_id else None
+
+    def resolve_persistent_port_offset(self, port: Any) -> int:
+        pid = str(port.port_id)
+        off = self.persistent_offsets.get(pid, self.prog_offsets.get(port.in_edge, self.prog_offsets.get(port.out_edge, -1)))
+        if off < 0:
+            raise KeyError(f"Persistent state port {pid!r} (in={port.in_edge!r}, out={port.out_edge!r}) missing from page_table_plan.persistent_offsets; refusing to collapse to offset 0")
+        return int(off)
 
 def prepare_graph_memory_layout(solved: Any, *, param_tensors: Mapping[str, torch.Tensor], packed_weights: Any = None, page_table_plan: Any = None, program_id: str | None = None, min_edge_bytes: int = 16, prefer_param_bytes: bool = False, missing_codomain_exc: type[Exception] = ValueError) -> GraphMemoryLayout:
     edges: Mapping[str, Any] = getattr(solved, "edges", None) or {}
@@ -333,6 +369,14 @@ class BaseSolvedGraphExecutor:
         eff_ws, eff_rank = int(world_size), int(rank)
         if eff_ws < 1 or not (0 <= eff_rank < eff_ws): raise ValueError(f"Invalid rank={rank} for world_size={world_size}")
         return eff_ws, eff_rank
+    @staticmethod
+    def _resolve_node_arch(graph_or_solved: Any, node_arch: Any, *, label: str) -> Any:
+        if node_arch is not None:
+            return node_arch
+        if isinstance(sku := getattr(graph_or_solved, "node_sku", None), str) and sku.strip():
+            from .hardware_model import get_node_arch
+            return get_node_arch(sku.strip())
+        raise ValueError(f"{label} requires an explicit node_arch operand (or SolvedTileGraph.node_sku)")
     @classmethod
     def from_solved_tile_graph(cls: type[_ExecT], solved: Any, **kwargs: Any) -> _ExecT: return cls(solved, **kwargs)  # type: ignore[call-arg]
     @classmethod
@@ -340,10 +384,11 @@ class BaseSolvedGraphExecutor:
 
 __all__ = [
     "ARENA_ALIGN_BYTES", "BaseSolvedGraphExecutor", "CODOMAIN_TO_TORCH", "COLLECTIVE_ALIASES", "GraphMemoryLayout", "MONOID_TO_SPEC",
-    "NAMED_WIRE_CODECS", "OutputEdgeLayout", "SCOPE_EXECUTION_BACKEND", "TORCH_DTYPE_BYTES", "TRANSFER_OP_KINDS", "TransferPlanLookup",
-    "align_up", "allow_frontend", "build_transfer_plan_lookup", "ceil_div", "check_tile_transfer_edge", "codomain_to_torch_dtype",
+    "OutputEdgeLayout", "SCOPE_EXECUTION_BACKEND", "TORCH_DTYPE_BYTES", "TRANSFER_OP_KINDS", "TransferPlanLookup",
+    "align_up", "allow_frontend", "auto_pack_weights", "bind_cdll_symbols", "build_transfer_plan_lookup", "ceil_div", "check_tile_transfer_edge", "codomain_to_torch_dtype",
     "discharge_transfer_receipt", "edge_torch_dtype", "extract_transfer_edge", "extract_transfer_spec", "merge_param_tensors",
-    "open_execution_receipt", "prepare_graph_memory_layout", "resolve_bundle_kwargs", "resolve_edge_bytes", "resolve_indirect_grid_binding",
+    "open_execution_receipt", "prepare_graph_memory_layout", "resolve_bundle_kwargs", "resolve_compiled_schedule",
+    "resolve_edge_bytes", "resolve_indirect_grid_binding",
     "resolve_op_io_edges", "resolve_op_prog", "resolve_transfer_rows_cols", "resolve_weight_stream_map", "torch_dtype_nbytes",
     "validate_error_certificate", "validate_sample_inputs", "validate_solved_graph", "verify_solved_sync_edges",
 ]

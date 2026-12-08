@@ -19,13 +19,11 @@ from .codec_algebra import (
     OrthoWrap,
     ResidualCode,
     SparseOutlierSplit,
-    WireCodecExpr,
     resolve_k_axis_block_split_strata,
 )
 from .codec_micro_ir import CodecMicroProgram, emit_codec_cuda, lower_codec_expr
 from .contract_ir import MixedTensorDomain, StratumSpec, TensorAtom
 from .sm120_jit_codegen import (
-    _NVFP4_ENCODE_HELPER,
     _SCALAR_EPILOGUE_KINDS,
     EpilogueOp,
     Sm120CompiledKernel,
@@ -33,19 +31,15 @@ from .sm120_jit_codegen import (
     Sm120JitKernelSource,
     _build_jit_source,
     _collect_effective_epilogues,
-    _emit_scalar_epilogue_stmts,
     get_default_sm120_jit_cache,
 )
 from .sm120_nvrtc_runtime import (
-    FP8_FP4_CONVERT_HELPERS,
-    FWHT64_HELPER,
-    NVRTC_FP16_HELPERS,
     SM120_FULL_WARP_XOR_MASKS_DESC as _SM120_FULL_WARP_XOR_MASKS_DESC,
     SM120_QUAD_XOR_MASKS,
     TC_NVRTC_PRELUDE,
     cuda_codec_params_and_call_args,
+    emit_scalar_epilogue_ops as _emit_scalar_epilogue_stmts,
     emit_smem_swizzle_fn,
-    emit_warp_reduce_helper,
     emit_xor_reduce_stmts,
     extract_guard_bounds,
     fmt_f32,
@@ -66,7 +60,7 @@ _RAW_CTY_MAP = {"u8": "uint8_t", "i8": "int8_t", "u16": "uint16_t", "u32": "uint
 _LOG2E = 1.4426950408889634074
 _LN2 = 0.6931471805599453094
 
-_NVFP4_MMA_HELPER = _NVFP4_ENCODE_HELPER + """\
+_NVFP4_MMA_HELPER = """\
 __device__ __forceinline__ void mma_nvfp4_e2m1_m16n8k64(
     float& d0, float& d1, float& d2, float& d3,
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
@@ -88,10 +82,6 @@ __device__ __forceinline__ uint32_t load_sf4_u32(
     for (int i = 0; i < 4; ++i) if (sf_c0 + i < sf_end) v |= (static_cast<uint32_t>(p[i]) << (i * 8));
     return v;
 }
-__device__ __forceinline__ uint32_t pack_e2m1x8_f32(float v0, float v1, float v2, float v3, float v4, float v5, float v6, float v7) {
-    return static_cast<uint32_t>(pack_e2m1x2_rn(v0, v1)) | (static_cast<uint32_t>(pack_e2m1x2_rn(v2, v3)) << 8U)
-         | (static_cast<uint32_t>(pack_e2m1x2_rn(v4, v5)) << 16U) | (static_cast<uint32_t>(pack_e2m1x2_rn(v6, v7)) << 24U);
-}
 """
 _S8_MMA_HELPER = """\
 __device__ __forceinline__ void mma_s8_m16n8k32(
@@ -100,7 +90,6 @@ __device__ __forceinline__ void mma_s8_m16n8k32(
     asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\\n"
         : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(c0), "r"(c1), "r"(c2), "r"(c3));
 }
-__device__ __forceinline__ int32_t mr_round_div(int32_t v, int32_t b) { int32_t h = b >> 1; return (v >= 0) ? ((v + h) / b) : ((v - h) / b); }
 """
 
 
@@ -174,16 +163,20 @@ def _is_pure_bf16_micro(m: CodecMicroProgram | None) -> bool:
 
 
 def _unwrap_for_fast_mma(expr: CodecExpr, *, skip_fwht: bool) -> CodecExpr:
-    cur = expr.payload if isinstance(expr, WireCodecExpr) else expr
+    cur = expr
     while isinstance(cur, OrthoWrap) and skip_fwht:
         cur = cur.inner
     return cur
 
 
-def _resolve_nvfp4_residual_strata(expr: CodecExpr, k_dim: int, *, skip_fwht: bool) -> tuple[CodecExpr, CodecExpr] | None:
-    core = _unwrap_for_fast_mma(expr, skip_fwht=skip_fwht)
-    if not isinstance(core, ResidualCode) or (k_dim % 64) != 0:
+def _resolve_residual_strata(expr: CodecExpr, k_dim: int, *, skip_fwht: bool) -> tuple[CodecExpr, CodecExpr] | None:
+    core = _unwrap_for_fast_mma(expr, skip_fwht=skip_fwht).unwrap_transforms().core
+    if not isinstance(core, ResidualCode) or int(core.rank_r) > 0 or (k_dim % 64) != 0:
         return None
+    b_core = _unwrap_for_fast_mma(core.base, skip_fwht=skip_fwht).unwrap_transforms().core
+    r_core = _unwrap_for_fast_mma(core.residual, skip_fwht=skip_fwht).unwrap_transforms().core
+    if isinstance(b_core, MixedRadixPack) and isinstance(r_core, MixedRadixPack):
+        return (core.base, core.residual)
     if _is_pure_nvfp4_micro(lower_codec_expr(core.base, direction="decode", skip_fwht=skip_fwht)) and _is_pure_nvfp4_micro(lower_codec_expr(core.residual, direction="decode", skip_fwht=skip_fwht)):
         return (core.base, core.residual)
     return None
@@ -396,26 +389,30 @@ def _emit_tc_gemm_epilogue_store(*, tm: int, tn: int, eff_out_bf16: bool, eff_ep
     ]
 
 
-def _emit_mma_inner_loop(*, tm: int, tn: int, k_per_stage: int, row_v4: int, swz_fn: str, mma_fn: str, mma_k_v4: int = 2, is_nvfp4_sf: bool = False, indent: str = "        ") -> list[str]:
+def _emit_mma_inner_loop(
+    *, tm: int, tn: int, k_per_stage: int, row_v4: int, swz_fn: str, mma_fn: str, mma_k_v4: int = 2,
+    is_nvfp4_sf: bool = False, indent: str = "        ",
+    sa_sym: str = "sA", sb_sym: str = "sB", ssfa_sym: str = "sSFA", ssfb_sym: str = "sSFB", acc_sym: str = "acc",
+) -> list[str]:
     sf_a = ", sfa[mi]" if is_nvfp4_sf else ""
     lines = [
         f"{indent}#pragma unroll\n{indent}for (int kk = 0; kk < {k_per_stage}; ++kk) {{",
         f"{indent}    uint32_t ra[{tm}][4];" + (f" uint32_t sfa[{tm}];" if is_nvfp4_sf else ""),
         f"{indent}    #pragma unroll\n{indent}    for (int mi = 0; mi < {tm}; ++mi) {{",
         f"{indent}        int ar = wm_id * {tm * 16} + mi * 16 + (lane & 15), ac16 = kk * {mma_k_v4} + ((lane >> 4) & 1);",
-        f"{indent}        ldmatrix_x4(ra[mi][0], ra[mi][1], ra[mi][2], ra[mi][3], sA + ar * {row_v4} + {swz_fn}(ar, ac16));",
-        *([f"{indent}        sfa[mi] = sSFA[(wm_id * {tm * 16} + mi * 16 + gid + (tid4 & 1) * 8) * {k_per_stage} + kk];"] if is_nvfp4_sf else []),
+        f"{indent}        ldmatrix_x4(ra[mi][0], ra[mi][1], ra[mi][2], ra[mi][3], {sa_sym} + ar * {row_v4} + {swz_fn}(ar, ac16));",
+        *([f"{indent}        sfa[mi] = {ssfa_sym}[(wm_id * {tm * 16} + mi * 16 + gid + (tid4 & 1) * 8) * {k_per_stage} + kk];"] if is_nvfp4_sf else []),
         f"{indent}    }}",
     ]
     if tn % 2 == 0 and tn >= 2:
         lines.extend([
             f"{indent}    #pragma unroll\n{indent}    for (int np = 0; np < {tn // 2}; ++np) {{",
             f"{indent}        int br = wn_id * {tn * 8} + np * 16 + ((lane & 7) | ((lane & 16) >> 1)), bc16 = kk * {mma_k_v4} + ((lane >> 3) & 1);",
-            f"{indent}        uint32_t b0, b1, b2, b3; ldmatrix_x4(b0, b1, b2, b3, sB + br * {row_v4} + {swz_fn}(br, bc16));",
-            *([f"{indent}        uint32_t sfb0 = sSFB[(wn_id * {tn * 8} + np * 16 + gid) * {k_per_stage} + kk], sfb1 = sSFB[(wn_id * {tn * 8} + np * 16 + 8 + gid) * {k_per_stage} + kk];"] if is_nvfp4_sf else []),
+            f"{indent}        uint32_t b0, b1, b2, b3; ldmatrix_x4(b0, b1, b2, b3, {sb_sym} + br * {row_v4} + {swz_fn}(br, bc16));",
+            *([f"{indent}        uint32_t sfb0 = {ssfb_sym}[(wn_id * {tn * 8} + np * 16 + gid) * {k_per_stage} + kk], sfb1 = {ssfb_sym}[(wn_id * {tn * 8} + np * 16 + 8 + gid) * {k_per_stage} + kk];"] if is_nvfp4_sf else []),
             f"{indent}        #pragma unroll\n{indent}        for (int mi = 0; mi < {tm}; ++mi) {{",
-            f"{indent}            {mma_fn}(acc[mi][np * 2][0], acc[mi][np * 2][1], acc[mi][np * 2][2], acc[mi][np * 2][3], ra[mi][0], ra[mi][1], ra[mi][2], ra[mi][3], b0, b1{sf_a}{', sfb0' if is_nvfp4_sf else ''});",
-            f"{indent}            {mma_fn}(acc[mi][np * 2 + 1][0], acc[mi][np * 2 + 1][1], acc[mi][np * 2 + 1][2], acc[mi][np * 2 + 1][3], ra[mi][0], ra[mi][1], ra[mi][2], ra[mi][3], b2, b3{sf_a}{', sfb1' if is_nvfp4_sf else ''});",
+            f"{indent}            {mma_fn}({acc_sym}[mi][np * 2][0], {acc_sym}[mi][np * 2][1], {acc_sym}[mi][np * 2][2], {acc_sym}[mi][np * 2][3], ra[mi][0], ra[mi][1], ra[mi][2], ra[mi][3], b0, b1{sf_a}{', sfb0' if is_nvfp4_sf else ''});",
+            f"{indent}            {mma_fn}({acc_sym}[mi][np * 2 + 1][0], {acc_sym}[mi][np * 2 + 1][1], {acc_sym}[mi][np * 2 + 1][2], {acc_sym}[mi][np * 2 + 1][3], ra[mi][0], ra[mi][1], ra[mi][2], ra[mi][3], b2, b3{sf_a}{', sfb1' if is_nvfp4_sf else ''});",
             f"{indent}        }}",
             f"{indent}    }}",
         ])
@@ -424,11 +421,11 @@ def _emit_mma_inner_loop(*, tm: int, tn: int, k_per_stage: int, row_v4: int, swz
             f"{indent}    uint32_t rb[{tn}][2];" + (f" uint32_t sfb[{tn}];" if is_nvfp4_sf else ""),
             f"{indent}    #pragma unroll\n{indent}    for (int ni = 0; ni < {tn}; ++ni) {{",
             f"{indent}        int br = wn_id * {tn * 8} + ni * 8 + (lane & 7), bc16 = kk * {mma_k_v4} + ((lane >> 3) & 1);",
-            f"{indent}        uint32_t t2, t3; ldmatrix_x4(rb[ni][0], rb[ni][1], t2, t3, sB + br * {row_v4} + {swz_fn}(br, bc16));",
-            *([f"{indent}        sfb[ni] = sSFB[(wn_id * {tn * 8} + ni * 8 + gid) * {k_per_stage} + kk];"] if is_nvfp4_sf else []),
+            f"{indent}        uint32_t t2, t3; ldmatrix_x4(rb[ni][0], rb[ni][1], t2, t3, {sb_sym} + br * {row_v4} + {swz_fn}(br, bc16));",
+            *([f"{indent}        sfb[ni] = {ssfb_sym}[(wn_id * {tn * 8} + ni * 8 + gid) * {k_per_stage} + kk];"] if is_nvfp4_sf else []),
             f"{indent}    }}",
             f"{indent}    #pragma unroll\n{indent}    for (int mi = 0; mi < {tm}; ++mi) for (int ni = 0; ni < {tn}; ++ni)",
-            f"{indent}        {mma_fn}(acc[mi][ni][0], acc[mi][ni][1], acc[mi][ni][2], acc[mi][ni][3], ra[mi][0], ra[mi][1], ra[mi][2], ra[mi][3], rb[ni][0], rb[ni][1]{sf_a}{', sfb[ni]' if is_nvfp4_sf else ''});",
+            f"{indent}        {mma_fn}({acc_sym}[mi][ni][0], {acc_sym}[mi][ni][1], {acc_sym}[mi][ni][2], {acc_sym}[mi][ni][3], ra[mi][0], ra[mi][1], ra[mi][2], ra[mi][3], rb[ni][0], rb[ni][1]{sf_a}{', sfb[ni]' if is_nvfp4_sf else ''});",
         ])
     lines.append(f"{indent}}}")
     return lines
@@ -468,139 +465,6 @@ def _emit_stratum_pipeline(
 # ---- 2. Multi-Stratum, K-Axis BlockSplitSum & Parametric TC GEMM ----
 
 
-def _emit_multi_stratum_tc_gemm(
-    prog: TileMonoidProgram, *, b_strata: tuple[StratumSpec, ...], bm: int, bn: int, bk: int, stages: int,
-    split_k: int, out_bf16: bool | None, epilogue_ops: Sequence[Any], skip_fwht: bool,
-    kernel_name: str | None, act_codomain: str | None = None, plan: ParetoTilePlan | None = None,
-    swizzle_bits: int | None = None, swizzle_base: int | None = None, swizzle_shift: int | None = None,
-) -> Sm120JitKernelSource:
-    """Emit ONE fused SM120 TC GEMM iterating all BlockSplit strata into ONE FP32 acc tile."""
-    eff_plan = _resolve_plan(prog, plan)
-    eff_bk = int(eff_plan.bk) if bk <= 0 else int(bk)
-    eff_act = _resolve_act_codomain(prog, act_codomain)
-    a_strata = tuple(prog.inputs[0].domain.strata) if (prog.inputs and prog.inputs[0].domain is not None) else ()
-    eff_out_bf16, (trans_a, trans_b) = (False if split_k > 1 else _resolve_out_bf16(prog, out_bf16)), _resolve_trans(prog)
-    eff_eps = () if split_k > 1 else _collect_epilogues(prog, epilogue_ops)
-    ep_fn, ep_params, ep_feats, ep_call = _emit_epilogue_fn(eff_eps, res_is_bf16=eff_out_bf16)
-    wm, wn, total_warps, threads, tm, tn = _warp_layout(bm, bn, int(eff_plan.num_subgroups), eff_plan.warp_grid)
-    kname = sanitize_ident(kernel_name or f"sm120_tc_ms_{prog.name}_{bm}x{bn}_s{stages}{'_sk' + str(split_k) if split_k > 1 else ''}")
-
-    helpers: list[str] = [TC_NVRTC_PRELUDE, NVRTC_FP16_HELPERS, FP8_FP4_CONVERT_HELPERS]
-    need_nv4 = need_fwht = False
-    params: list[tuple[str, str, str]] = []
-    stratum_blocks: list[list[str]] = []
-    stratum_feats: list[str] = ["multi_stratum", f"strata={len(b_strata)}", f"act:{eff_act}"]
-    max_stage_v4 = lut_total = 0
-    lut_budget_total = int(eff_plan.lut_sram_bytes)
-    lut_preload_lines: list[str] = []
-    lut_decls: list[str] = []
-    swz_emitted: dict[int, str] = {}
-
-    def _get_swz(row_bytes: int) -> str:
-        if row_bytes not in swz_emitted:
-            fn_nm = f"tc_ms_swz_{row_bytes}"
-            helpers.append(emit_smem_swizzle_fn(fn_nm, _build_smem_layout(max(bm, bn), row_bytes, 1, plan=eff_plan, swizzle_bits=swizzle_bits, swizzle_base=swizzle_base, swizzle_shift=swizzle_shift))[0])
-            swz_emitted[row_bytes] = fn_nm
-        return swz_emitted[row_bytes]
-
-    act_ov = {"bf16": TensorAtom.BF16, "fp8": TensorAtom.FP8_E4M3, "i8": TensorAtom.INT8_SYM, "nvfp4": TensorAtom.NVFP4_E2M1}.get(eff_act) if act_codomain is not None else None
-    for s_idx, b_s in enumerate(b_strata):
-        a_s = a_strata[s_idx] if s_idx < len(a_strata) else (a_strata[0] if a_strata else StratumSpec(b_s.col_start, b_s.col_extent, act_ov or TensorAtom.BF16))
-        a_atom = act_ov if (act_ov is not None and len(a_strata) <= 1) else a_s.atom
-        b_atom, k_sym = b_s.atom, f"K_s{s_idx}"
-        stratum_feats.append(f"s{s_idx}:{a_atom.name.lower()}x{b_atom.name.lower()}")
-        if b_atom == TensorAtom.ZERO or b_s.col_extent <= 0:
-            continue
-        is_nv4 = b_atom == TensorAtom.NVFP4_E2M1 and a_atom == TensorAtom.NVFP4_E2M1
-        is_fp8 = b_atom == TensorAtom.FP8_E4M3 and a_atom == TensorAtom.FP8_E4M3 and b_s.codec_expr is None
-        is_bf16 = b_atom == TensorAtom.BF16 and a_atom == TensorAtom.BF16 and b_s.codec_expr is None
-
-        if is_nv4 or is_bf16 or is_fp8:
-            if is_nv4:
-                need_nv4 = True
-                if eff_bk not in (64, 128):
-                    raise ValueError(f"NVFP4 multi-stratum TC GEMM requires bk in {{64, 128}}, got {eff_bk}")
-                s_bk, mma_k, eb, epv, mma_fn, el_ty, row_bytes = eff_bk, 64, 1, 32, "mma_nvfp4_e2m1_m16n8k64", "uint8_t", eff_bk // 2
-            else:
-                eb, mma_k = (1, 32) if is_fp8 else (2, 16)
-                if eff_bk < mma_k or (eff_bk % mma_k) != 0:
-                    raise ValueError(f"{'FP8' if is_fp8 else 'BF16'} multi-stratum TC GEMM requires bk >= {mma_k} and multiple of {mma_k}, got {eff_bk}")
-                s_bk, epv, mma_fn, el_ty = min(64, eff_bk), 16 // eb, ("mma_fp8_e4m3_m16n8k32" if is_fp8 else "mma_bf16_m16n8k16"), ("uint8_t" if is_fp8 else "uint16_t")
-                row_bytes = s_bk * eb
-            kps, rv4, swz_fn = s_bk // mma_k, row_bytes // 16, _get_swz(row_bytes)
-            sa_v4, sb_v4 = bm * rv4, bn * rv4
-            stg_v4 = sa_v4 + sb_v4 + (((bm + bn) * kps * 4 + 15) // 16 if is_nv4 else 0)
-            max_stage_v4 = max(max_stage_v4, stg_v4)
-            params.extend([(f"const {el_ty}* __restrict__ A_s{s_idx}", f"A_s{s_idx}", "ptr"), (f"const {el_ty}* __restrict__ B_s{s_idx}", f"B_s{s_idx}", "ptr")])
-            if is_nv4:
-                params.extend([(f"const uint8_t* __restrict__ sA_s{s_idx}", f"sA_s{s_idx}", "ptr"), (f"const uint8_t* __restrict__ sB_s{s_idx}", f"sB_s{s_idx}", "ptr")])
-            g_a = f"A_s{s_idx} + ab + (int64_t)gr * k_half + (gc >> 1)" if is_nv4 else f"A_s{s_idx} + ab + (int64_t)gr * {k_sym} + gc"
-            g_b = f"B_s{s_idx} + bb + (int64_t)gr * k_half + (gc >> 1)" if is_nv4 else f"B_s{s_idx} + bb + (int64_t)gr * {k_sym} + gc"
-            ld_body = [
-                *_emit_tc_gemm_cp_async_stage(smem_ptr="sA", total_v4=sa_v4, row_v4=rv4, threads=threads, row_base="bm0", row_lim="M", k_off_expr="k_off", k_lim_expr=k_sym, epv=epv, elem_bytes=eb, g_ptr_expr=g_a, fast_flag="fa", swz_fn=swz_fn, is_nvfp4=is_nv4, indent="            "),
-                *_emit_tc_gemm_cp_async_stage(smem_ptr="sB", total_v4=sb_v4, row_v4=rv4, threads=threads, row_base="bn0", row_lim="N", k_off_expr="k_off", k_lim_expr=k_sym, epv=epv, elem_bytes=eb, g_ptr_expr=g_b, fast_flag="fb", swz_fn=swz_fn, is_nvfp4=is_nv4, indent="            "),
-                *([*_emit_tc_gemm_nvfp4_sf_stage(dst_sf="sSFA", src_sf_expr=f"sA_s{s_idx} + sab", rows=bm, threads=threads, row_base="bm0", row_lim="M", sf_cols_expr="sf_cols", sf_c0_expr="k_off >> 4", k_per_stage=kps, indent="            "),
-                   *_emit_tc_gemm_nvfp4_sf_stage(dst_sf="sSFB", src_sf_expr=f"sB_s{s_idx} + sbb", rows=bn, threads=threads, row_base="bn0", row_lim="N", sf_cols_expr="sf_cols", sf_c0_expr="k_off >> 4", k_per_stage=kps, indent="            ")] if is_nv4 else []),
-                "            cp_async_commit();",
-            ]
-            pre_lines = (
-                [f"        const int32_t k_half = {k_sym} >> 1, sf_cols = {k_sym} >> 4; const int64_t ab = (int64_t)b * M * k_half, bb = (int64_t)b * N * k_half, sab = (int64_t)b * M * sf_cols, sbb = (int64_t)b * N * sf_cols;",
-                 f"        const bool fa = ((k_half & 15) == 0) && ((reinterpret_cast<uintptr_t>(A_s{s_idx} + ab) & 15ULL) == 0ULL), fb = ((k_half & 15) == 0) && ((reinterpret_cast<uintptr_t>(B_s{s_idx} + bb) & 15ULL) == 0ULL);"]
-                if is_nv4 else [
-                    f"        const int64_t ab = (int64_t)b * M * {k_sym}, bb = (int64_t)b * N * {k_sym};",
-                    f"        const bool fa = (({k_sym} & {epv - 1}) == 0) && ((reinterpret_cast<uintptr_t>(A_s{s_idx} + ab) & 15ULL) == 0ULL), fb = (({k_sym} & {epv - 1}) == 0) && ((reinterpret_cast<uintptr_t>(B_s{s_idx} + bb) & 15ULL) == 0ULL);",
-                ]
-            )
-            guard = f"{k_sym} > 0 && A_s{s_idx} != nullptr && B_s{s_idx} != nullptr" + (f" && sA_s{s_idx} != nullptr && sB_s{s_idx} != nullptr" if is_nv4 else "")
-            stratum_blocks.append([f"    if ({guard}) {{", *pre_lines, *_emit_stratum_pipeline(stages=stages, split_k=split_k, sk_tot_expr=f"({k_sym} + {s_bk} - 1) / {s_bk}", stg_v4=stg_v4, sa_v4=sa_v4, sb_v4=sb_v4, bm=bm, kps=kps, k_off_expr=f"k_tile * {s_bk}", ld_body=ld_body, mma_lines=_emit_mma_inner_loop(tm=tm, tn=tn, k_per_stage=kps, row_v4=rv4, swz_fn=swz_fn, mma_fn=mma_fn, is_nvfp4_sf=is_nv4, indent="            "), is_nvfp4_sf=is_nv4), "    }"])
-            stratum_feats.append(f"mma:{mma_fn}")
-        else:
-            need_fwht = True
-            ce = b_s.codec_expr if b_s.codec_expr is not None else MixedTensorDomain.uniform(b_s.col_extent, b_atom, basis=b_s.basis).to_codec_expr()
-            s_micro = lower_codec_expr(ce, direction="decode", skip_fwht=skip_fwht)
-            s_dec_fn = sanitize_ident(f"{kname}_dec_s{s_idx}")
-            helpers.append(emit_codec_cuda(s_micro, s_dec_fn))
-            if eff_bk not in (64, 128):
-                raise ValueError(f"Codec multi-stratum TC GEMM requires bk in {{64, 128}}, got {eff_bk}")
-            swz_fn, sa_v4, sb_v4 = _get_swz(128), bm * 8, bn * 8
-            stg_v4 = sa_v4 + sb_v4
-            max_stage_v4 = max(max_stage_v4, stg_v4)
-            l_var = f"s_lut_s{s_idx}"
-            l_lines, ptr_ov, l_smem, l_feats = plan_sm120_cta_lut_preload(s_micro, f"w_s{s_idx}_", smem_base_expr=l_var, threads=threads, lut_budget_bytes=max(0, lut_budget_total - lut_total))
-            if l_smem:
-                lut_decls.append(f"    u128_t* {l_var} = s_lut_root + {lut_total // 16};"); lut_preload_lines.extend(l_lines); lut_total += l_smem; stratum_feats.extend(l_feats)
-            w_p, w_call = cuda_codec_params_and_call_args(s_micro, f"w_s{s_idx}_", "(int64_t)n_row * sk_tot + k_tile", "k_tile", ptr_overrides=ptr_ov)
-            params.extend([(f"const uint16_t* __restrict__ A_s{s_idx}", f"A_s{s_idx}", "ptr"), *w_p])
-            ld_a = [*_emit_tc_gemm_cp_async_stage(smem_ptr="sA", total_v4=sa_v4, row_v4=8, threads=threads, row_base="bm0", row_lim="M", k_off_expr="k_off", k_lim_expr=k_sym, epv=8, elem_bytes=2, g_ptr_expr=f"A_s{s_idx} + ab + (int64_t)gr * {k_sym} + gc", fast_flag="fa", swz_fn=swz_fn, indent="            "), "            cp_async_commit();"]
-            stratum_blocks.append([
-                f"    if ({k_sym} > 0 && A_s{s_idx} != nullptr) {{",
-                f"        const int64_t ab = (int64_t)b * M * {k_sym}; const bool fa = (({k_sym} & 7) == 0) && ((reinterpret_cast<uintptr_t>(A_s{s_idx} + ab) & 15ULL) == 0ULL);",
-                *_emit_stratum_pipeline(stages=stages, split_k=split_k, sk_tot_expr=f"({k_sym} + 63) / 64", stg_v4=stg_v4, sa_v4=sa_v4, sb_v4=sb_v4, bm=bm, kps=4, k_off_expr="k_tile * 64", ld_body=ld_a, mma_lines=_emit_mma_inner_loop(tm=tm, tn=tn, k_per_stage=4, row_v4=8, swz_fn=swz_fn, mma_fn="mma_bf16_m16n8k16", indent="            "), post_mma_decode=_emit_tc_codec_b_unpack(bn=bn, total_warps=total_warps, dec_fn=s_dec_fn, call_args=", ".join(w_call), row_v4=8, swz_fn=swz_fn)),
-                "    }",
-            ])
-            stratum_feats.append(f"codec_s{s_idx}:{s_micro.effective_bpe:.2f}bpe")
-
-    if need_nv4: helpers.insert(1, _NVFP4_MMA_HELPER)
-    if need_fwht: helpers.insert(3, FWHT64_HELPER)
-    o_ty = "uint16_t" if eff_out_bf16 else "float"
-    params.extend([(f"{o_ty}* __restrict__ O", "O", "ptr"), ("int32_t B", "B", "i32"), ("int32_t M", "M", "i32"), ("int32_t N", "N", "i32"), *((f"int32_t K_s{i}", f"K_s{i}", "i32") for i, b_s in enumerate(b_strata) if b_s.atom != TensorAtom.ZERO and b_s.col_extent > 0), *([("int32_t split_k", "split_k", "i32")] if split_k > 1 else []), *ep_params])
-    smem_decls = [f"    u128_t* s_lut_root = smem + {stages * max_stage_v4};", *lut_decls] if lut_total else []
-    body = [
-        *_emit_tc_gemm_cta_prologue(bm=bm, bn=bn, wn=wn, split_k=split_k, smem_decls=smem_decls), *lut_preload_lines,
-        *_emit_tc_gemm_acc_zero(tm, tn), *[ln for blk in stratum_blocks for ln in blk],
-        *_emit_tc_gemm_epilogue_store(tm=tm, tn=tn, eff_out_bf16=eff_out_bf16, eff_eps=eff_eps, ep_call=ep_call, split_k=split_k),
-    ]
-    w_pnames = tuple(p[1] for p in params if p[2] == "ptr" and (p[1].startswith(("B_s", "sB_s", "w_"))))
-    return _emit_tc_kernel(
-        kname=kname, helpers=[*helpers, *ep_fn], params=params, body_stmts=body,
-        program_kind="tc_gemm_splitk_s1" if split_k > 1 else "tc_gemm_multi_stratum", monoid_kind="c0_add",
-        tile_config=(("bm", bm), ("bn", bn), ("bk", eff_bk), ("stages", stages), ("split_k", split_k), ("num_strata", len(b_strata)), ("trans_a", trans_a), ("trans_b", trans_b)),
-        epilogue_ops=eff_eps, threads=threads, smem_bytes=stages * max_stage_v4 * 16 + lut_total,
-        features=[*stratum_feats, f"tile={bm}x{bn}", f"stages={stages}", *ep_feats],
-        stage_role="tc_splitk_s1" if split_k > 1 else "tc_gemm", output_param_names=("O",), weight_param_names=w_pnames, launch_bounds=threads,
-    )
-
-
 def _emit_k_axis_block_split_tc_gemm(
     prog: TileMonoidProgram, k_strata: tuple[tuple[int, int, CodecExpr], ...], *, bm: int, bn: int, bk: int,
     stages: int, split_k: int, out_bf16: bool | None, epilogue_ops: Sequence[Any], skip_fwht: bool,
@@ -612,40 +476,43 @@ def _emit_k_axis_block_split_tc_gemm(
     """Heterogeneous fast-MMA K-axis ``BlockSplitSum`` / ``ResidualCode`` SM120 TC GEMM."""
     eff_plan = _resolve_plan(prog, plan)
     eff_bk = int(eff_plan.bk) if bk <= 0 else int(bk)
-    # Route K-axis BlockSplitSum containing 1+ MixedRadixPack strata (with optional leading BF16 outlier stratum)
-    # opaquely through the single 2D tile morphism lowerer (zero strata dropped)
-    mr_entries = [(si, k0, kl, _unwrap_for_fast_mma(sc, skip_fwht=skip_fwht).unwrap_transforms().core) for si, (k0, kl, sc) in enumerate(k_strata) if isinstance(_unwrap_for_fast_mma(sc, skip_fwht=skip_fwht).unwrap_transforms().core, MixedRadixPack)]
+    # Route K-axis BlockSplitSum / ResidualCode containing 1+ MixedRadixPack strata
+    # (with optional arbitrary BF16 or NVFP4 non-MR strata) opaquely through ONE C0_COMM kernel
+    mr_entries: list[tuple[int, int, int, MixedRadixPack]] = []
+    for si, (k0, kl, sc) in enumerate(k_strata):
+        mc = _unwrap_for_fast_mma(sc, skip_fwht=skip_fwht).unwrap_transforms().core
+        if isinstance(mc, MixedRadixPack):
+            mr_entries.append((si, k0, kl, mc))
     if mr_entries:
         mr_sis = {si for si, _, _, _ in mr_entries}
         ra0, rw0 = int(mr_entries[0][3].row_pack), int(mr_entries[0][3].col_pack)
         if any(int(mc.row_pack) != ra0 or int(mc.col_pack) != rw0 for _, _, _, mc in mr_entries):
             raise ValueError(f"Multi-stratum SM120 MR composition requires uniform (row_pack, col_pack), got {[(int(mc.row_pack), int(mc.col_pack)) for _, _, _, mc in mr_entries]}")
-        non_mr = [(si, k0, kl, _unwrap_for_fast_mma(sc, skip_fwht=skip_fwht).unwrap_transforms().core) for si, (k0, kl, sc) in enumerate(k_strata) if si not in mr_sis]
+        non_mr = [(si, k0, kl, sc, _unwrap_for_fast_mma(sc, skip_fwht=skip_fwht).unwrap_transforms().core) for si, (k0, kl, sc) in enumerate(k_strata) if si not in mr_sis]
         k_hi_tot, hi_stream = 0, ""
-        if non_mr:
-            if len(non_mr) != 1 or not (isinstance(non_mr[0][3], CodecAtom) and non_mr[0][3].kind is AtomKind.BF16 and non_mr[0][1] == 0):
-                raise ValueError(f"SM120 MR K-axis split non-MR strata {[(s[1], s[3]) for s in non_mr]} cannot be silently coerced")
-            hi_si = non_mr[0][0]
-            k_hi_tot = int(non_mr[0][2])
-            hi_pfx = stratum_prefixes[hi_si] if (stratum_prefixes is not None and hi_si < len(stratum_prefixes)) else f"s{hi_si}_"
-            hi_stream = f"{hi_pfx}data".removeprefix("w_")
-        if len(mr_entries) == 1:
-            mr_si, mr_k0, _mr_kl, mr_core = mr_entries[0]
-            lo_pfx = stratum_prefixes[mr_si] if (stratum_prefixes is not None and mr_si < len(stratum_prefixes)) else f"s{mr_si}_"
-            return lower_tc_mixed_radix_gemm_to_sm120_cuda(
-                prog, mr_core, bm=bm, bn=bn, bk=eff_bk, stages=stages, split_k=split_k, plan=eff_plan,
-                out_bf16=out_bf16, epilogue_ops=epilogue_ops, kernel_name=kernel_name,
-                k_hi=k_hi_tot, w_hi_stream=hi_stream if k_hi_tot > 0 else "",
-                w_lo_stream=f"{lo_pfx}data".removeprefix("w_"), w_lo_rscale_stream=f"{lo_pfx}rscale".removeprefix("w_"),
-            )
+        aux_strata: list[tuple[int, int, str, str]] = []
+        for si, k0, kl, sc, nc in non_mr:
+            pfx = (stratum_prefixes[si] if (stratum_prefixes is not None and si < len(stratum_prefixes)) else f"s{si}_").removeprefix("w_")
+            if isinstance(nc, CodecAtom) and nc.kind is AtomKind.BF16:
+                if len(non_mr) == 1 and k0 == 0:
+                    k_hi_tot, hi_stream = int(kl), f"{pfx}data"
+                else:
+                    aux_strata.append((int(k0), int(kl), "bf16", pfx))
+            elif isinstance(nc, CodecAtom) and nc.kind is AtomKind.FP4_E2M1 and (int(kl) % 64) == 0:
+                aux_strata.append((int(k0), int(kl), "nvfp4", pfx))
+            else:
+                raise ValueError(f"SM120 MR K-axis split non-MR stratum {(k0, kl, nc)} cannot be silently coerced")
         mr_strata_arg = tuple(
             (int(k0), int(kl), mc, (f"{stratum_prefixes[si] if (stratum_prefixes is not None and si < len(stratum_prefixes)) else f's{si}_'}data").removeprefix("w_"), (f"{stratum_prefixes[si] if (stratum_prefixes is not None and si < len(stratum_prefixes)) else f's{si}_'}rscale").removeprefix("w_"))
             for si, k0, kl, mc in mr_entries
         )
+        single_mr = len(mr_entries) == 1 and not aux_strata
         return lower_tc_mixed_radix_gemm_to_sm120_cuda(
             prog, mr_entries[0][3], bm=bm, bn=bn, bk=eff_bk, stages=stages, split_k=split_k, plan=eff_plan,
             out_bf16=out_bf16, epilogue_ops=epilogue_ops, kernel_name=kernel_name,
-            k_hi=k_hi_tot, w_hi_stream=hi_stream if k_hi_tot > 0 else "", mr_strata=mr_strata_arg,
+            k_hi=k_hi_tot, w_hi_stream=hi_stream if k_hi_tot > 0 else "",
+            w_lo_stream=mr_strata_arg[0][3], w_lo_rscale_stream=mr_strata_arg[0][4],
+            mr_strata=() if single_mr else mr_strata_arg, aux_strata=tuple(aux_strata),
         )
     eff_out_bf16, eff_act = (False if split_k > 1 else _resolve_out_bf16(prog, out_bf16)), _resolve_act_codomain(prog, act_codomain)
     eff_eps = () if split_k > 1 else _collect_epilogues(prog, epilogue_ops)
@@ -659,7 +526,7 @@ def _emit_k_axis_block_split_tc_gemm(
 
     meta_strata: list[dict[str, Any]] = []
     has_nvfp4 = has_bf16_mma = need_sb_scratch = False
-    helpers: list[str] = [TC_NVRTC_PRELUDE, swz_bf16_src, NVRTC_FP16_HELPERS, FP8_FP4_CONVERT_HELPERS, FWHT64_HELPER]
+    helpers: list[str] = [TC_NVRTC_PRELUDE, swz_bf16_src]
     params: list[tuple[str, str, str]] = (
         [("const uint16_t* __restrict__ A", "A", "ptr"), ("const uint8_t* __restrict__ A_nvfp4", "A_nvfp4", "ptr")] if eff_act == "mixed_bf16_nvfp4"
         else ([("const uint8_t* __restrict__ A", "A", "ptr")] if eff_act == "nvfp4" else [("const uint16_t* __restrict__ A", "A", "ptr")])
@@ -796,15 +663,19 @@ def _emit_parametric_tc_gemm(
         if not any(isinstance(n, ContractNode) for n in prog.fold.body):
             raise ValueError(f"TileMonoidProgram {prog.name!r} has no ContractNode")
         if weight_codec is None and len(prog.inputs) >= 2 and prog.inputs[1].domain is not None and len(prog.inputs[1].domain.strata) > 1:
-            return _emit_multi_stratum_tc_gemm(prog, b_strata=tuple(prog.inputs[1].domain.strata), bm=bm, bn=bn, bk=bk, stages=stages, split_k=split_k, out_bf16=out_bf16, epilogue_ops=epilogue_ops, skip_fwht=eff_skip_fwht, kernel_name=kernel_name, act_codomain=act_codomain, **swz_kw)
+            b_k_strata = tuple(
+                (int(s.col_start), int(s.col_extent), s.codec_expr if s.codec_expr is not None else MixedTensorDomain.uniform(int(s.col_extent), s.atom, basis=s.basis).to_codec_expr())
+                for s in prog.inputs[1].domain.strata if s.atom != TensorAtom.ZERO and int(s.col_extent) > 0
+            )
+            return _emit_k_axis_block_split_tc_gemm(prog, b_k_strata, bm=bm, bn=bn, bk=bk, stages=stages, split_k=split_k, out_bf16=out_bf16, epilogue_ops=epilogue_ops, skip_fwht=eff_skip_fwht, kernel_name=kernel_name, act_codomain=act_codomain, **swz_kw)
         if weight_codec is not None and (k_strata := resolve_k_axis_block_split_strata(weight_codec, int(prog.k))) is not None:
             return _emit_k_axis_block_split_tc_gemm(prog, k_strata, bm=bm, bn=bn, bk=bk, stages=stages, split_k=split_k, out_bf16=out_bf16, epilogue_ops=epilogue_ops, skip_fwht=eff_skip_fwht, kernel_name=kernel_name, act_codomain=act_codomain, **swz_kw)
-        if weight_codec is not None and (res_pair := _resolve_nvfp4_residual_strata(weight_codec, int(prog.k), skip_fwht=eff_skip_fwht)) is not None:
+        if weight_codec is not None and (res_pair := _resolve_residual_strata(weight_codec, int(prog.k), skip_fwht=eff_skip_fwht)) is not None:
             return _emit_k_axis_block_split_tc_gemm(prog, ((0, int(prog.k), res_pair[0]), (0, int(prog.k), res_pair[1])), bm=bm, bn=bn, bk=bk, stages=stages, split_k=split_k, out_bf16=out_bf16, epilogue_ops=epilogue_ops, skip_fwht=eff_skip_fwht, kernel_name=kernel_name, act_codomain=act_codomain, stratum_prefixes=("w_base_", "w_res_"), final_gain_param="w_mmse_gain", **swz_kw)
 
     weight_micro = lower_codec_expr(weight_codec, direction="decode", skip_fwht=eff_skip_fwht) if weight_codec is not None else None
     if weight_codec is not None:
-        _wc_core = (weight_codec.payload if isinstance(weight_codec, WireCodecExpr) else weight_codec).unwrap_transforms().core
+        _wc_core = weight_codec.unwrap_transforms().core
         if isinstance(_wc_core, MixedRadixPack):
             return lower_tc_mixed_radix_gemm_to_sm120_cuda(prog, _wc_core, bm=bm, bn=bn, bk=bk, stages=stages, split_k=split_k, plan=eff_plan, out_bf16=out_bf16, epilogue_ops=epilogue_ops, kernel_name=kernel_name)
     sp_nvfp4 = _resolve_nvfp4_sparse_outlier(weight_codec, skip_fwht=eff_skip_fwht) if weight_codec is not None else None
@@ -831,11 +702,11 @@ def _emit_parametric_tc_gemm(
     row_v4 = row_bytes // 16
     swz_fn_src, swz_tag = emit_smem_swizzle_fn("tc_swz", _build_smem_layout(max(bm, bn), row_bytes, 1, **swz_kw))
 
-    helpers: list[str] = [TC_NVRTC_PRELUDE, swz_fn_src, *([_NVFP4_MMA_HELPER] if use_nvfp4_mma else []), *([NVRTC_FP16_HELPERS, FP8_FP4_CONVERT_HELPERS] if (weight_micro is not None or eff_act in ("fp8", "i8")) else [])]
+    helpers: list[str] = [TC_NVRTC_PRELUDE, swz_fn_src, *([_NVFP4_MMA_HELPER] if use_nvfp4_mma else [])]
     w_dec_fn = ""
     if weight_micro is not None and not use_w4a4_nvfp4_tc:
         w_dec_fn = sanitize_ident(f"{kernel_name or 'tc'}_dec_w")
-        helpers.extend([FWHT64_HELPER, emit_codec_cuda(weight_micro, w_dec_fn)])
+        helpers.append(emit_codec_cuda(weight_micro, w_dec_fn))
 
     a_ty = "uint8_t" if (is_fp8 or eff_nvfp4 or (use_w4a4_nvfp4_tc and eff_act == "nvfp4") or eff_act == "fp8") else ("int8_t" if eff_act == "i8" else "uint16_t")
     o_ty = "uint16_t" if eff_out_bf16 else "float"
@@ -996,34 +867,36 @@ def _emit_splitk_reduce(kname: str, eff_eps: tuple[EpilogueOp, ...], out_bf16: b
 
 
 def _resolve_gemm_tile(eff_plan: ParetoTilePlan, bm: int | None, bn: int | None, bk: int | None, stages: int | None) -> tuple[int, int, int, int]:
-    return (int(eff_plan.bm if bm is None else bm), int(eff_plan.bn if bn is None else bn), int(eff_plan.bk if bk is None else bk), int(eff_plan.stages if stages is None else stages))
+    ebm = int(eff_plan.bm if bm is None else bm)
+    ebn = int(eff_plan.bn if bn is None else bn)
+    ebk = int(eff_plan.bk if bk is None else bk)
+    estg = int(eff_plan.stages if stages is None else stages)
+    if not (0 < ebm <= 512 and 0 < ebn <= 512 and 0 < ebk <= 1024 and 0 < estg <= 16):
+        raise ValueError(f"SM120 TC GEMM tile dimensions out of valid hardware bounds: bm={ebm}, bn={ebn}, bk={ebk}, stages={estg}")
+    return (ebm, ebn, ebk, estg)
 
 
-def lower_tc_gemm_to_sm120_cuda(prog: TileMonoidProgram | None = None, *, bm: int | None = None, bn: int | None = None, bk: int | None = None, stages: int | None = None, plan: ParetoTilePlan | None = None, swizzle_bits: int | None = None, swizzle_base: int | None = None, swizzle_shift: int | None = None, epilogue_ops: Sequence[Any] = (), out_bf16: bool | None = None, weight_codec: CodecExpr | None = None, act_codomain: str | None = None, skip_fwht: bool = False, kernel_name: str | None = None) -> Sm120JitKernelSource:
+def lower_tc_gemm_to_sm120_cuda(prog: TileMonoidProgram | None = None, *, bm: int | None = None, bn: int | None = None, bk: int | None = None, stages: int | None = None, plan: ParetoTilePlan | None = None, swizzle_bits: int | None = None, swizzle_base: int | None = None, swizzle_shift: int | None = None, epilogue_ops: Sequence[Any] = (), is_fp8: bool = False, is_nvfp4: bool = False, scale_mode: str | None = None, out_bf16: bool | None = None, weight_codec: CodecExpr | None = None, act_codomain: str | None = None, skip_fwht: bool = False, kernel_name: str | None = None) -> Sm120JitKernelSource:
+    if prog is not None:
+        from dataclasses import replace as _rpl
+        from .tile_monoid_ir import reject_dense_int8_materialization
+        reject_dense_int8_materialization(_rpl(prog, weight_codec=weight_codec) if weight_codec is not None else prog)
     eff_plan = _resolve_plan(prog, plan)
     eff_bm, eff_bn, eff_bk, eff_stages = _resolve_gemm_tile(eff_plan, bm, bn, bk, stages)
-    return _emit_parametric_tc_gemm(prog, bm=eff_bm, bn=eff_bn, bk=eff_bk, stages=eff_stages, weight_codec=weight_codec if weight_codec is not None else (getattr(prog, "weight_codec", None) if prog is not None else None), act_codomain=act_codomain, out_bf16=out_bf16, epilogue_ops=epilogue_ops, skip_fwht=skip_fwht, kernel_name=kernel_name, plan=eff_plan, swizzle_bits=swizzle_bits, swizzle_base=swizzle_base, swizzle_shift=swizzle_shift)
+    eff_sc = scale_mode if scale_mode is not None else ("per_tensor" if is_fp8 else "none")
+    eff_wc = None if (is_fp8 or is_nvfp4) else (weight_codec if weight_codec is not None else (getattr(prog, "weight_codec", None) if prog is not None else None))
+    return _emit_parametric_tc_gemm(prog, bm=eff_bm, bn=eff_bn, bk=eff_bk, stages=eff_stages, is_fp8=is_fp8, is_nvfp4=is_nvfp4, scale_mode=eff_sc, weight_codec=eff_wc, act_codomain=act_codomain, out_bf16=out_bf16, epilogue_ops=epilogue_ops, skip_fwht=skip_fwht, kernel_name=kernel_name, plan=eff_plan, swizzle_bits=swizzle_bits, swizzle_base=swizzle_base, swizzle_shift=swizzle_shift)
 
 
-def lower_tc_fp8_gemm_to_sm120_cuda(prog: TileMonoidProgram | None = None, *, bm: int | None = None, bn: int | None = None, bk: int | None = None, stages: int | None = None, plan: ParetoTilePlan | None = None, swizzle_bits: int | None = None, swizzle_base: int | None = None, swizzle_shift: int | None = None, epilogue_ops: Sequence[Any] = (), scale_mode: str = "per_tensor", out_bf16: bool | None = None, skip_fwht: bool = False, kernel_name: str | None = None) -> Sm120JitKernelSource:
-    eff_plan = _resolve_plan(prog, plan)
-    eff_bm, eff_bn, eff_bk, eff_stages = _resolve_gemm_tile(eff_plan, bm, bn, bk, stages)
-    return _emit_parametric_tc_gemm(prog, bm=eff_bm, bn=eff_bn, bk=eff_bk, stages=eff_stages, is_fp8=True, scale_mode=scale_mode, out_bf16=out_bf16, epilogue_ops=epilogue_ops, skip_fwht=skip_fwht, kernel_name=kernel_name, plan=eff_plan, swizzle_bits=swizzle_bits, swizzle_base=swizzle_base, swizzle_shift=swizzle_shift)
-
-
-def lower_tc_nvfp4_gemm_to_sm120_cuda(prog: TileMonoidProgram | None = None, *, bm: int | None = None, bn: int | None = None, bk: int | None = None, stages: int | None = None, plan: ParetoTilePlan | None = None, swizzle_bits: int | None = None, swizzle_base: int | None = None, swizzle_shift: int | None = None, epilogue_ops: Sequence[Any] = (), scale_mode: str = "none", out_bf16: bool | None = None, skip_fwht: bool = False, kernel_name: str | None = None) -> Sm120JitKernelSource:
-    eff_plan = _resolve_plan(prog, plan)
-    eff_bm, eff_bn, eff_bk, eff_stages = _resolve_gemm_tile(eff_plan, bm, bn, bk, stages)
-    return _emit_parametric_tc_gemm(prog, bm=eff_bm, bn=eff_bn, bk=eff_bk, stages=eff_stages, is_nvfp4=True, scale_mode=scale_mode, out_bf16=out_bf16, epilogue_ops=epilogue_ops, skip_fwht=skip_fwht, kernel_name=kernel_name, plan=eff_plan, swizzle_bits=swizzle_bits, swizzle_base=swizzle_base, swizzle_shift=swizzle_shift)
-
-
-def lower_tc_splitk_gemm_to_sm120_cuda(prog: TileMonoidProgram | None = None, *, split_k: int | None = None, bm: int | None = None, bn: int | None = None, bk: int | None = None, stages: int | None = None, plan: ParetoTilePlan | None = None, swizzle_bits: int | None = None, swizzle_base: int | None = None, swizzle_shift: int | None = None, epilogue_ops: Sequence[Any] = (), out_bf16: bool | None = None, weight_codec: CodecExpr | None = None, act_codomain: str | None = None, skip_fwht: bool = False, kernel_name: str | None = None) -> tuple[Sm120JitKernelSource, Sm120JitKernelSource]:
+def lower_tc_splitk_gemm_to_sm120_cuda(prog: TileMonoidProgram | None = None, *, split_k: int | None = None, bm: int | None = None, bn: int | None = None, bk: int | None = None, stages: int | None = None, plan: ParetoTilePlan | None = None, swizzle_bits: int | None = None, swizzle_base: int | None = None, swizzle_shift: int | None = None, epilogue_ops: Sequence[Any] = (), is_fp8: bool = False, is_nvfp4: bool = False, scale_mode: str | None = None, out_bf16: bool | None = None, weight_codec: CodecExpr | None = None, act_codomain: str | None = None, skip_fwht: bool = False, kernel_name: str | None = None) -> tuple[Sm120JitKernelSource, Sm120JitKernelSource]:
     eff_plan = _resolve_plan(prog, plan)
     eff_sk = int(eff_plan.split_factor if split_k is None else split_k)
     if eff_sk < 2:
         raise ValueError(f"split_k must be >= 2, got {eff_sk}")
     eff_bm, eff_bn, eff_bk, eff_stages = _resolve_gemm_tile(eff_plan, bm, bn, bk, stages)
-    s1 = _emit_parametric_tc_gemm(prog, bm=eff_bm, bn=eff_bn, bk=eff_bk, stages=eff_stages, split_k=eff_sk, weight_codec=weight_codec if weight_codec is not None else (getattr(prog, "weight_codec", None) if prog is not None else None), act_codomain=act_codomain, out_bf16=False, skip_fwht=skip_fwht, kernel_name=(f"{kernel_name}_s1" if kernel_name else None), plan=eff_plan, swizzle_bits=swizzle_bits, swizzle_base=swizzle_base, swizzle_shift=swizzle_shift)
+    eff_sc = scale_mode if scale_mode is not None else ("per_tensor" if is_fp8 else "none")
+    eff_wc = None if (is_fp8 or is_nvfp4) else (weight_codec if weight_codec is not None else (getattr(prog, "weight_codec", None) if prog is not None else None))
+    s1 = _emit_parametric_tc_gemm(prog, bm=eff_bm, bn=eff_bn, bk=eff_bk, stages=eff_stages, split_k=eff_sk, is_fp8=is_fp8, is_nvfp4=is_nvfp4, scale_mode=eff_sc, weight_codec=eff_wc, act_codomain=act_codomain, out_bf16=False, skip_fwht=skip_fwht, kernel_name=(f"{kernel_name}_s1" if kernel_name else None), plan=eff_plan, swizzle_bits=swizzle_bits, swizzle_base=swizzle_base, swizzle_shift=swizzle_shift)
     return s1, _emit_splitk_reduce(sanitize_ident(f"{kernel_name or s1.kernel_name}_reduce"), _collect_epilogues(prog, epilogue_ops), _resolve_out_bf16(prog, out_bf16), eff_sk)
 
 
@@ -1033,6 +906,7 @@ def lower_tc_mixed_radix_gemm_to_sm120_cuda(
     epilogue_ops: Sequence[Any] = (), kernel_name: str | None = None,
     k_hi: int = 0, w_hi_stream: str = "", w_lo_stream: str = "data", w_lo_rscale_stream: str = "rscale",
     mr_strata: Sequence[tuple[int, int, Any, str, str]] = (),
+    aux_strata: Sequence[tuple[int, int, str, str]] = (),
 ) -> Sm120JitKernelSource:
     """Pipelined SM120 2D tile morphism: ``BlockSplitSum`` (K coproduct) o ``LayoutMorphism`` (CTA/warp/swizzle) o ``MixedRadixPack``."""
     eff_plan = _resolve_plan(prog, plan)
@@ -1051,56 +925,98 @@ def lower_tc_mixed_radix_gemm_to_sm120_cuda(
         raise ValueError(f"MixedRadixPack.k_window must be > 0 for SM120 lowering, got {raw_kw}")
     kw = max(32, ((raw_kw + 31) // 32) * 32)
     wm, wn, total_warps, threads, tm, tn = _warp_layout(eff_bm, eff_bn, int(eff_plan.num_subgroups), eff_plan.warp_grid)
-    row_v4 = stg_bk // 16
-    k_per_stage = stg_bk // 32
-
+    row_v4, k_per_stage = stg_bk // 16, stg_bk // 32
     smem_a_v4, smem_b_v4 = eff_bm * row_v4, eff_bn * row_v4
     stg_v4 = smem_a_v4 + smem_b_v4
-    smem_bytes = eff_stages * stg_v4 * 16
+    has_aux_bf16 = eff_khi > 0 or any(kind == "bf16" for _, _, kind, _ in aux_strata)
+    has_aux_nv4 = any(kind == "nvfp4" for _, _, kind, _ in aux_strata)
+    nv4_stg_v4 = (eff_bm + eff_bn) * 2 + ((eff_bm + eff_bn) * 4 + 15) // 16
+    smem_bytes = max(eff_stages * stg_v4, (eff_bm + eff_bn) * 4 if has_aux_bf16 else 0, (2 * nv4_stg_v4) if has_aux_nv4 else 0) * 16
     swz_fn_src, swz_tag = emit_smem_swizzle_fn("tc_mr_swz", _build_smem_layout(max(eff_bm, eff_bn), stg_bk, 1, plan=eff_plan))
-    hi_swz_src = emit_smem_swizzle_fn("tc_mr_hi_swz", _build_smem_layout(max(eff_bm, eff_bn), 32, 2, plan=eff_plan))[0] if eff_khi > 0 else ""
-    multi_mr = len(mr_strata) > 1
-    st_tag = f"_ms{len(mr_strata)}" if multi_mr else ""
+    hi_swz_src = emit_smem_swizzle_fn("tc_mr_hi_swz", _build_smem_layout(max(eff_bm, eff_bn), 32, 2, plan=eff_plan))[0] if has_aux_bf16 else ""
+    nv4_swz_src = emit_smem_swizzle_fn("tc_mr_nv4_swz", _build_smem_layout(max(eff_bm, eff_bn), 32, 1, plan=eff_plan))[0] if has_aux_nv4 else ""
+
+    eff_mr_strata: tuple[tuple[int, int | None, Any, str, str, str, str], ...] = (
+        tuple((int(sk0), int(skl), smr, f"W_s{si}", f"SW_s{si}", ws, sws) for si, (sk0, skl, smr, ws, sws) in enumerate(mr_strata))
+        if len(mr_strata) > 1 else
+        ((int(mr_strata[0][0]) if mr_strata else eff_khi, int(mr_strata[0][1]) if mr_strata else None, mr_strata[0][2] if mr_strata else mr_expr, "W", "SW", mr_strata[0][3] if mr_strata else w_lo_stream, mr_strata[0][4] if mr_strata else w_lo_rscale_stream),)
+    )
+    multi_mr = len(eff_mr_strata) > 1
+    all_aux: tuple[tuple[int, int, str, str, str], ...] = (
+        *(((0, eff_khi, "bf16", "W_hi", w_hi_stream or "s0_data"),) if eff_khi > 0 else ()),
+        *((int(ak0), int(akl), akind, f"W_aux{ai}", apfx) for ai, (ak0, akl, akind, apfx) in enumerate(aux_strata)),
+    )
+    st_tag = (f"_ms{len(eff_mr_strata)}" if multi_mr else "") + (f"_aux{len(aux_strata)}" if aux_strata else "")
     kname = sanitize_ident(kernel_name or f"sm120_tc_mr{ra}x{rw}_ba{ba}_bw{bw}{st_tag}_hi{eff_khi}_{eff_bm}x{eff_bn}x{stg_bk}s{eff_stages}{'_sk' + str(eff_sk) if eff_sk > 1 else ''}")
     o_ty = "uint16_t" if eff_out_bf16 else "float"
-    hi_params = [("const uint16_t* __restrict__ A_hi", "A_hi", "ptr"), ("const uint16_t* __restrict__ W_hi", "W_hi", "ptr")] if eff_khi > 0 else []
-    w_params: list[tuple[str, str, str]] = (
-        [p for si in range(len(mr_strata)) for p in ((f"const int8_t* __restrict__ W_s{si}", f"W_s{si}", "ptr"), (f"const float* __restrict__ SW_s{si}", f"SW_s{si}", "ptr"))]
-        if multi_mr else
-        [("const int8_t* __restrict__ W", "W", "ptr"), ("const float* __restrict__ SW", "SW", "ptr")]
-    )
+    aux_params: list[tuple[str, str, str]] = []
+    aux_binds: list[tuple[str, str, str]] = []
+    if has_aux_bf16:
+        aux_params.append(("const uint16_t* __restrict__ A_hi", "A_hi", "ptr"))
+        aux_binds.append(("A_hi", "act_scale", "act_hi_edge"))
+    if has_aux_nv4:
+        aux_params.extend([
+            ("const uint8_t* __restrict__ A_nv4_data", "A_nv4_data", "ptr"),
+            ("const uint8_t* __restrict__ A_nv4_scale", "A_nv4_scale", "ptr"),
+        ])
+        aux_binds.extend([
+            ("A_nv4_data", "act_scale", "act_nv4_data"),
+            ("A_nv4_scale", "act_scale", "act_nv4_scale"),
+        ])
+    for _ak0, _akl, akind, asym, apfx in all_aux:
+        if akind == "bf16":
+            aux_params.append((f"const uint16_t* __restrict__ {asym}", asym, "ptr"))
+            aux_binds.append((asym, "weight_stream", apfx if asym == "W_hi" else f"{apfx}data"))
+        else:
+            aux_params.extend([(f"const uint8_t* __restrict__ {asym}_data", f"{asym}_data", "ptr"), (f"const uint8_t* __restrict__ {asym}_scale", f"{asym}_scale", "ptr"), (f"const float* __restrict__ {asym}_gscale", f"{asym}_gscale", "ptr")])
+            aux_binds.extend([(f"{asym}_data", "weight_stream", f"{apfx}data"), (f"{asym}_scale", "weight_stream", f"{apfx}scale"), (f"{asym}_gscale", "weight_stream", f"{apfx}gscale")])
+    w_params = [p for _sk0, _skl, _smr, wsym, swsym, _ws, _sws in eff_mr_strata for p in ((f"const int8_t* __restrict__ {wsym}", wsym, "ptr"), (f"const float* __restrict__ {swsym}", swsym, "ptr"))]
+    w_binds = tuple(b for _sk0, _skl, _smr, wsym, swsym, ws, sws in eff_mr_strata for b in ((wsym, "weight_stream", ws), (swsym, "weight_stream", sws)))
     params = [
         ("const int8_t* __restrict__ A", "A", "ptr"), ("const float* __restrict__ SA", "SA", "ptr"),
-        *hi_params, *w_params,
+        *aux_params, *w_params,
         (f"{o_ty}* __restrict__ O", "O", "ptr"), ("int32_t M", "M", "i32"), ("int32_t N", "N", "i32"), ("int32_t K", "K", "i32"),
         *([("int32_t split_k", "split_k", "i32")] if eff_sk > 1 else []), *ep_params,
     ]
 
-    # Fast zero-IDIV FP32 exact radix flush (parameterized per stratum (ba_s, bw_s) into target_acc)
-    def _emit_radix_flush(indent: str, *, ba_s: int = ba, bw_s: int = bw, dst_acc: str = "f_acc") -> list[str]:
+    # Single parametric zero-SFU integer radix flush (pow2 shift or Barrett mul.hi) + s8 MMA builder
+    def _int_round_div(val_expr: str, base_b: int) -> tuple[str, str]:
+        """Exact signed integer round-to-nearest quotient and remainder with zero SFU rintf ops."""
+        b = max(2, int(base_b))
+        if (b & (b - 1)) == 0:
+            sh = b.bit_length() - 1
+            q_expr = f"(({val_expr} + {1 << (sh - 1)}) >> {sh})"
+        else:
+            m_bar = ((1 << 32) + (b >> 1)) // b
+            q_expr = f"static_cast<int32_t>((static_cast<int64_t>({val_expr}) * {m_bar}LL + 2147483648LL) >> 32)"
+        return q_expr, f"* {b}"
+
+    def _emit_radix_flush(indent: str, *, ba_s: int, bw_s: int, dst_acc: str) -> list[str]:
+        qw_expr, bw_mul = _int_round_div("iv", bw_s)
         if ra == 1 and rw == 2:
             return [
                 f"{indent}#pragma unroll\n{indent}for (int mi = 0; mi < {tm}; ++mi) for (int ni = 0; ni < {tn}; ++ni) for (int e = 0; e < 4; ++e) {{",
-                f"{indent}    const float df = static_cast<float>(i_acc[mi][ni][e]), q1 = rintf(df * {fmt_f32(1.0 / bw_s)});",
-                f"{indent}    {dst_acc}[0][0][mi][ni][e] = fmaf(-q1, {fmt_f32(float(bw_s))}, {dst_acc}[0][0][mi][ni][e] + df); {dst_acc}[0][1][mi][ni][e] += q1; i_acc[mi][ni][e] = 0;",
+                f"{indent}    const int32_t iv = i_acc[mi][ni][e], q1 = {qw_expr}, r0 = iv - (q1 {bw_mul});",
+                f"{indent}    {dst_acc}[0][0][mi][ni][e] += static_cast<float>(r0); {dst_acc}[0][1][mi][ni][e] += static_cast<float>(q1); i_acc[mi][ni][e] = 0;",
                 f"{indent}}}",
             ]
+        qw_cur, bw_m2 = _int_round_div("cur_w", bw_s)
+        qa_cur, ba_m2 = _int_round_div("cur_a", ba_s)
         return [
             f"{indent}#pragma unroll\n{indent}for (int mi = 0; mi < {tm}; ++mi) for (int ni = 0; ni < {tn}; ++ni) for (int e = 0; e < 4; ++e) {{",
-            f"{indent}    float cur_w = static_cast<float>(i_acc[mi][ni][e]); i_acc[mi][ni][e] = 0;",
+            f"{indent}    int32_t cur_w = i_acc[mi][ni][e]; i_acc[mi][ni][e] = 0;",
             f"{indent}    #pragma unroll\n{indent}    for (int v = 0; v < {rw}; ++v) {{",
-            f"{indent}        float qw = (v + 1 < {rw}) ? rintf(cur_w * {fmt_f32(1.0 / bw_s)}) : 0.0f;",
-            f"{indent}        float cur_a = (v + 1 < {rw}) ? fmaf(-qw, {fmt_f32(float(bw_s))}, cur_w) : cur_w; cur_w = qw;",
+            f"{indent}        const int32_t qw = (v + 1 < {rw}) ? {qw_cur} : 0;",
+            f"{indent}        int32_t cur_a = (v + 1 < {rw}) ? (cur_w - (qw {bw_m2})) : cur_w; cur_w = qw;",
             f"{indent}        #pragma unroll\n{indent}        for (int u = 0; u < {ra}; ++u) {{",
-            f"{indent}            float qa = (u + 1 < {ra}) ? rintf(cur_a * {fmt_f32(1.0 / ba_s)}) : 0.0f;",
-            f"{indent}            float dig = (u + 1 < {ra}) ? fmaf(-qa, {fmt_f32(float(ba_s))}, cur_a) : cur_a; cur_a = qa;",
-            f"{indent}            {dst_acc}[u][v][mi][ni][e] += dig;",
+            f"{indent}            const int32_t qa = (u + 1 < {ra}) ? {qa_cur} : 0;",
+            f"{indent}            const int32_t dig = (u + 1 < {ra}) ? (cur_a - (qa {ba_m2})) : cur_a; cur_a = qa;",
+            f"{indent}            {dst_acc}[u][v][mi][ni][e] += static_cast<float>(dig);",
             f"{indent}        }}",
             f"{indent}    }}",
             f"{indent}}}",
         ]
 
-    # Build inner MMA step for one 32-elem K slice
     def _emit_s8_mma_step(kk_expr: str, indent: str) -> list[str]:
         lines = [
             f"{indent}uint32_t ra_m[{tm}][4];",
@@ -1132,209 +1048,163 @@ def lower_tc_mixed_radix_gemm_to_sm120_cuda(
             ])
         return lines
 
-    stages_per_kw = max(1, kw // stg_bk)
-    if kw < stg_bk:
-        flush_every_kk = max(1, kw // 32)
-        mma_stage_lines = []
-        for kk_i in range(k_per_stage):
-            mma_stage_lines.extend(["            {", *_emit_s8_mma_step(str(kk_i), "                "), "            }"])
-            if (kk_i + 1) % flush_every_kk == 0:
-                mma_stage_lines.extend(_emit_radix_flush("            "))
-    elif stages_per_kw == 1:
-        mma_stage_lines = [
-            f"            #pragma unroll\n            for (int kk = 0; kk < {k_per_stage}; ++kk) {{",
-            *_emit_s8_mma_step("kk", "                "),
-            "            }",
-            *_emit_radix_flush("            "),
-        ]
-    else:
-        mma_stage_lines = [
-            f"            #pragma unroll\n            for (int kk = 0; kk < {k_per_stage}; ++kk) {{",
-            *_emit_s8_mma_step("kk", "                "),
-            "            }",
-            f"            if (((step + 1) % {stages_per_kw}) == 0 || (step + 1) == n_kt) {{",
-            *_emit_radix_flush("                "),
-            "            }",
-        ]
-
-    ld_body = [
-        *_emit_tc_gemm_cp_async_stage(smem_ptr="sA", total_v4=smem_a_v4, row_v4=row_v4, threads=threads, row_base="bm0", row_lim="m_pk_tot", k_off_expr="k_off", k_lim_expr="k_lo", epv=16, elem_bytes=1, g_ptr_expr="A + (int64_t)gr * K + K_HI + gc", fast_flag="fast_a", swz_fn="tc_mr_swz", indent="            "),
-        *_emit_tc_gemm_cp_async_stage(smem_ptr="sB", total_v4=smem_b_v4, row_v4=row_v4, threads=threads, row_base="bn0", row_lim="n_pk_tot", k_off_expr="k_off", k_lim_expr="k_lo", epv=16, elem_bytes=1, g_ptr_expr="W + (int64_t)gr * k_lo + gc", fast_flag="fast_w", swz_fn="tc_mr_swz", indent="            "),
-        "            cp_async_commit();",
-    ]
-    wait_line = ["            cp_async_wait<0>();"] if eff_stages == 2 else [f"            if (step + {eff_stages - 1} < n_kt) {{ cp_async_wait<{eff_stages - 2}>(); }} else {{ cp_async_wait<0>(); }}"]
-    sk_kt = (
-        [f"    const int32_t sp = blockIdx.z, total_kt = (k_lo + {stg_bk} - 1) / {stg_bk}, kt_gran = {stages_per_kw};",
-         "    const int32_t n_grp = (total_kt + kt_gran - 1) / kt_gran, grp_per = (n_grp + split_k - 1) / split_k;",
-         "    const int32_t kt0 = min(total_kt, sp * grp_per * kt_gran), kt1 = min(total_kt, (sp + 1) * grp_per * kt_gran), n_kt = kt1 - kt0;",
-         "    const int64_t o_base = static_cast<int64_t>(sp) * static_cast<int64_t>(M) * static_cast<int64_t>(N);"]
-        if eff_sk > 1 else
-        [f"    const int32_t sp = 0, kt0 = 0, kt1 = (k_lo + {stg_bk} - 1) / {stg_bk}, n_kt = kt1; (void)sp;",
-         "    const int64_t o_base = 0LL;"]
-    )
-
-    # Tensor-Core BF16 outlier stratum (reuses smem with mma_bf16_m16n8k16 directly into scaled f_acc[u][v])
-    hi_tc_lines: list[str] = []
-    if eff_khi > 0:
-        hi_mma_body = [
-            "                    #pragma unroll\n                    for (int kk = 0; kk < 2; ++kk) {",
-            f"                        uint32_t ra_h[{tm}][4];",
-            f"                        #pragma unroll\n                        for (int mi = 0; mi < {tm}; ++mi) {{",
-            f"                            int ar = wm_id * {tm * 16} + mi * 16 + (lane & 15), ac16 = kk * 2 + ((lane >> 4) & 1);",
-            "                            ldmatrix_x4(ra_h[mi][0], ra_h[mi][1], ra_h[mi][2], ra_h[mi][3], sA_hi + ar * 4 + tc_mr_hi_swz(ar, ac16));",
-            "                        }",
-        ]
-        if tn % 2 == 0 and tn >= 2:
-            hi_mma_body.extend([
-                f"                        #pragma unroll\n                        for (int np = 0; np < {tn // 2}; ++np) {{",
-                f"                            int br = wn_id * {tn * 8} + np * 16 + ((lane & 7) | ((lane & 16) >> 1)), bc16 = kk * 2 + ((lane >> 3) & 1);",
-                "                            uint32_t b0, b1, b2, b3; ldmatrix_x4(b0, b1, b2, b3, sB_hi + br * 4 + tc_mr_hi_swz(br, bc16));",
-                f"                            #pragma unroll\n                            for (int mi = 0; mi < {tm}; ++mi) {{",
-                "                                mma_bf16_m16n8k16(f_acc[u][v][mi][np * 2][0], f_acc[u][v][mi][np * 2][1], f_acc[u][v][mi][np * 2][2], f_acc[u][v][mi][np * 2][3], ra_h[mi][0], ra_h[mi][1], ra_h[mi][2], ra_h[mi][3], b0, b1);",
-                "                                mma_bf16_m16n8k16(f_acc[u][v][mi][np * 2 + 1][0], f_acc[u][v][mi][np * 2 + 1][1], f_acc[u][v][mi][np * 2 + 1][2], f_acc[u][v][mi][np * 2 + 1][3], ra_h[mi][0], ra_h[mi][1], ra_h[mi][2], ra_h[mi][3], b2, b3);",
-                "                            }",
-                "                        }",
-            ])
+    # Single unified C0_COMM loop over 1..N MixedRadix strata
+    mr_loop_lines: list[str] = [f"    float s_acc[RA][RW][{tm}][{tn}][4];"] if multi_mr else []
+    acc_dst = "s_acc" if multi_mr else "f_acc"
+    for si, (sk0, skl, smr, wsym, swsym, _ws, _sws) in enumerate(eff_mr_strata):
+        s_ba, s_bw = max(1, int(smr.base_a)), max(2, int(smr.base_w))
+        s_kw = max(32, ((max(1, int(smr.k_window)) + 31) // 32) * 32)
+        s_spk, klen_e = max(1, s_kw // stg_bk), ("k_lo" if skl is None else str(skl))
+        if s_kw < stg_bk:
+            s_fek = max(1, s_kw // 32)
+            s_mma: list[str] = []
+            for kk_i in range(k_per_stage):
+                s_mma.extend(["                {", *_emit_s8_mma_step(str(kk_i), "                    "), "                }"])
+                if (kk_i + 1) % s_fek == 0:
+                    s_mma.extend(_emit_radix_flush("                ", ba_s=s_ba, bw_s=s_bw, dst_acc=acc_dst))
+        elif s_spk == 1:
+            s_mma = [f"                #pragma unroll\n                for (int kk = 0; kk < {k_per_stage}; ++kk) {{", *_emit_s8_mma_step("kk", "                    "), "                }", *_emit_radix_flush("                ", ba_s=s_ba, bw_s=s_bw, dst_acc=acc_dst)]
         else:
-            hi_mma_body.extend([
-                f"                        uint32_t rb_h[{tn}][2];",
-                f"                        #pragma unroll\n                        for (int ni = 0; ni < {tn}; ++ni) {{",
-                f"                            int br = wn_id * {tn * 8} + ni * 8 + (lane & 7), bc16 = kk * 2 + ((lane >> 3) & 1);",
-                "                            uint32_t t2, t3; ldmatrix_x4(rb_h[ni][0], rb_h[ni][1], t2, t3, sB_hi + br * 4 + tc_mr_hi_swz(br, bc16));",
-                "                        }",
-                f"                        #pragma unroll\n                        for (int mi = 0; mi < {tm}; ++mi) for (int ni = 0; ni < {tn}; ++ni)",
-                "                            mma_bf16_m16n8k16(f_acc[u][v][mi][ni][0], f_acc[u][v][mi][ni][1], f_acc[u][v][mi][ni][2], f_acc[u][v][mi][ni][3], ra_h[mi][0], ra_h[mi][1], ra_h[mi][2], ra_h[mi][3], rb_h[ni][0], rb_h[ni][1]);",
-            ])
-        hi_mma_body.append("                    }")
-        hi_tc_lines = [
-            "    if (sp == 0) {",
+            s_mma = [f"                #pragma unroll\n                for (int kk = 0; kk < {k_per_stage}; ++kk) {{", *_emit_s8_mma_step("kk", "                    "), "                }", f"                if (((step + 1) % {s_spk}) == 0 || (step + 1) == n_kt_s) {{", *_emit_radix_flush("                    ", ba_s=s_ba, bw_s=s_bw, dst_acc=acc_dst), "                }"]
+        s_ld = [
+            *_emit_tc_gemm_cp_async_stage(smem_ptr="sA", total_v4=smem_a_v4, row_v4=row_v4, threads=threads, row_base="bm0", row_lim="m_pk_tot", k_off_expr="k_off", k_lim_expr=klen_e, epv=16, elem_bytes=1, g_ptr_expr=f"A + (int64_t)gr * K + {sk0} + gc", fast_flag="fast_a_s", swz_fn="tc_mr_swz", indent="                "),
+            *_emit_tc_gemm_cp_async_stage(smem_ptr="sB", total_v4=smem_b_v4, row_v4=row_v4, threads=threads, row_base="bn0", row_lim="n_pk_tot", k_off_expr="k_off", k_lim_expr=klen_e, epv=16, elem_bytes=1, g_ptr_expr=f"{wsym} + (int64_t)gr * {klen_e} + gc", fast_flag="fast_w_s", swz_fn="tc_mr_swz", indent="                "),
+            "                cp_async_commit();",
+        ]
+        s_wait = ["                cp_async_wait<0>();"] if eff_stages == 2 else [f"                if (step + {eff_stages - 1} < n_kt_s) {{ cp_async_wait<{eff_stages - 2}>(); }} else {{ cp_async_wait<0>(); }}"]
+        s_sk = (
+            [f"        const int32_t total_kt_s = ({klen_e} + {stg_bk} - 1) / {stg_bk}, kt_gran_s = {s_spk};",
+             "        const int32_t n_grp_s = (total_kt_s + kt_gran_s - 1) / kt_gran_s, grp_per_s = (n_grp_s + split_k - 1) / split_k;",
+             "        const int32_t kt0_s = min(total_kt_s, sp * grp_per_s * kt_gran_s), kt1_s = min(total_kt_s, (sp + 1) * grp_per_s * kt_gran_s), n_kt_s = kt1_s - kt0_s;"]
+            if eff_sk > 1 else
+            [f"        const int32_t kt0_s = 0, n_kt_s = ({klen_e} + {stg_bk} - 1) / {stg_bk};"]
+        )
+        scale_op = f"f_acc[u][v][mi][ni][e] += s_acc[u][v][mi][ni][e] * sa_v * ((cn < N) ? {swsym}[cn] : 0.0f);" if multi_mr else f"f_acc[u][v][mi][ni][e] *= sa_v * ((cn < N) ? {swsym}[cn] : 0.0f);"
+        mr_loop_lines.extend([
+            f"    {{ // MR stratum {si}: k0={sk0}, k_len={klen_e}, ba={s_ba}, bw={s_bw}, kw={s_kw}",
+            *([f"        #pragma unroll\n        for (int mi = 0; mi < {tm}; ++mi) for (int ni = 0; ni < {tn}; ++ni) for (int e = 0; e < 4; ++e) {{ i_acc[mi][ni][e] = 0; for (int u = 0; u < RA; ++u) for (int v = 0; v < RW; ++v) s_acc[u][v][mi][ni][e] = 0.0f; }}"] if multi_mr else []),
+            f"        const bool fast_a_s = ((K & 15) == 0) && (({sk0} & 15) == 0) && ((reinterpret_cast<uintptr_t>(A) & 15ULL) == 0ULL);",
+            f"        const bool fast_w_s = (({klen_e} & 15) == 0) && ((reinterpret_cast<uintptr_t>({wsym}) & 15ULL) == 0ULL);",
+            *s_sk,
+            f"        auto ld_stg_s = [&](int stg, int k_tile) {{\n            const int32_t k_off = k_tile * {stg_bk}; u128_t* sA = smem + stg * {stg_v4}, *sB = sA + {smem_a_v4};",
+            *s_ld, "        };",
+            f"        for (int p_i = 0; p_i < {eff_stages - 1}; ++p_i) if (p_i < n_kt_s) ld_stg_s(p_i, kt0_s + p_i);",
+            "        for (int step = 0; step < n_kt_s; ++step) {",
+            *s_wait,
+            f"            __syncthreads(); const int pf = step + {eff_stages - 1}; if (pf < n_kt_s) ld_stg_s(pf % {eff_stages}, kt0_s + pf);",
+            f"            const u128_t* sA = smem + (step % {eff_stages}) * {stg_v4}, *sB = sA + {smem_a_v4};",
+            *s_mma, "        }",
             "        cp_async_wait<0>(); __syncthreads();",
-            f"        u128_t* sA_hi = smem, *sB_hi = smem + {eff_bm * 4};",
-            "        const bool fast_ahi = ((K & 7) == 0) && ((reinterpret_cast<uintptr_t>(A_hi) & 15ULL) == 0ULL);",
-            "        const bool fast_whi = ((K_HI & 7) == 0) && ((reinterpret_cast<uintptr_t>(W_hi) & 15ULL) == 0ULL);",
-            "        for (int32_t kh0 = 0; kh0 < K_HI; kh0 += 32) {",
-            "            #pragma unroll\n            for (int u = 0; u < RA; ++u) {",
-            f"                #pragma unroll\n                for (int idx = tid; idx < {eff_bm * 4}; idx += {threads}) {{",
-            "                    const int r = idx >> 2, c16 = idx & 3, gr = (bm0 + r) * RA + u, gc = kh0 + (c16 << 3);",
-            "                    u128_t* dst_p = sA_hi + r * 4 + tc_mr_hi_swz(r, c16);",
-            "                    if (fast_ahi && gr < M && gc + 7 < K_HI) cp_async_16B(dst_p, A_hi + static_cast<int64_t>(gr) * K + gc);",
-            "                    else cp_async_16B_zfill_u32(cvta_shared_u32(dst_p), A_hi + static_cast<int64_t>(gr) * K + gc, (gr < M && gc < K_HI) ? min(16, (K_HI - gc) * 2) : 0);",
-            "                }",
-            "                #pragma unroll\n                for (int v = 0; v < RW; ++v) {",
-            f"                    #pragma unroll\n                    for (int idx = tid; idx < {eff_bn * 4}; idx += {threads}) {{",
-            "                        const int r = idx >> 2, c16 = idx & 3, gr = (bn0 + r) * RW + v, gc = kh0 + (c16 << 3);",
-            "                        u128_t* dst_p = sB_hi + r * 4 + tc_mr_hi_swz(r, c16);",
-            "                        if (fast_whi && gr < N && gc + 7 < K_HI) cp_async_16B(dst_p, W_hi + static_cast<int64_t>(gr) * K_HI + gc);",
-            "                        else cp_async_16B_zfill_u32(cvta_shared_u32(dst_p), W_hi + static_cast<int64_t>(gr) * K_HI + gc, (gr < N && gc < K_HI) ? min(16, (K_HI - gc) * 2) : 0);",
-            "                    }",
-            "                    cp_async_commit(); cp_async_wait<0>(); __syncthreads();",
-            *hi_mma_body,
-            "                    __syncthreads();",
-            "                }",
-            "            }",
+            f"        #pragma unroll\n        for (int mi = 0; mi < {tm}; ++mi) for (int ni = 0; ni < {tn}; ++ni) {{",
+            f"            const int32_t mp0 = bm0 + wm_id * {tm * 16} + mi * 16 + g_r, np0 = bn0 + wn_id * {tn * 8} + ni * 8 + g_c;",
+            "            const int32_t mr_e[4] = { mp0, mp0, mp0 + 8, mp0 + 8 }, nc_e[4] = { np0, np0 + 1, np0, np0 + 1 };",
+            "            #pragma unroll\n            for (int e = 0; e < 4; ++e) for (int u = 0; u < RA; ++u) { int32_t rm = mr_e[e] * RA + u; float sa_v = (rm < M) ? SA[rm] : 0.0f;",
+            f"                for (int v = 0; v < RW; ++v) {{ int32_t cn = nc_e[e] * RW + v; {scale_op} }} }}",
             "        }",
             "    }",
-        ]
+        ])
 
-    if multi_mr:
-        mr_loop_lines: list[str] = [
-            f"    float s_acc[RA][RW][{tm}][{tn}][4];",
-        ]
-        for si, (sk0, skl, smr, _ws, _sws) in enumerate(mr_strata):
-            s_ba, s_bw = max(1, int(smr.base_a)), max(2, int(smr.base_w))
-            s_kw = max(32, ((max(1, int(smr.k_window)) + 31) // 32) * 32)
-            s_spk = max(1, s_kw // stg_bk)
-            if s_kw < stg_bk:
-                s_fek = max(1, s_kw // 32)
-                s_mma: list[str] = []
-                for kk_i in range(k_per_stage):
-                    s_mma.extend(["                {", *_emit_s8_mma_step(str(kk_i), "                    "), "                }"])
-                    if (kk_i + 1) % s_fek == 0:
-                        s_mma.extend(_emit_radix_flush("                ", ba_s=s_ba, bw_s=s_bw, dst_acc="s_acc"))
-            elif s_spk == 1:
-                s_mma = [f"                #pragma unroll\n                for (int kk = 0; kk < {k_per_stage}; ++kk) {{", *_emit_s8_mma_step("kk", "                    "), "                }", *_emit_radix_flush("                ", ba_s=s_ba, bw_s=s_bw, dst_acc="s_acc")]
+    # Heterogeneous non-MR C0_COMM strata (BF16 and/or NVFP4) reusing canonical _emit_mma_inner_loop
+    aux_tc_lines: list[str] = []
+    if all_aux:
+        aux_tc_lines.append("    if (sp == 0) {")
+        aux_tc_lines.append("        cp_async_wait<0>(); __syncthreads();")
+        if has_aux_bf16:
+            aux_tc_lines.append("        const bool fast_ahi = ((K & 7) == 0) && ((reinterpret_cast<uintptr_t>(A_hi) & 15ULL) == 0ULL);")
+        for ai, (ak0, akl, akind, asym, _apfx) in enumerate(all_aux):
+            if akind == "bf16":
+                bf16_mma = _emit_mma_inner_loop(tm=tm, tn=tn, k_per_stage=2, row_v4=4, swz_fn="tc_mr_hi_swz", mma_fn="mma_bf16_m16n8k16", is_nvfp4_sf=False, indent="                        ", sa_sym="sA_aux", sb_sym="sB_aux", acc_sym="f_acc[u][v]")
+                aux_tc_lines.extend([
+                    f"        {{ // Aux BF16 stratum {ai}: k0={ak0}, kl={akl}",
+                    f"            u128_t* sA_aux = smem, *sB_aux = smem + {eff_bm * 4};",
+                    f"            const bool fast_w_aux = (({akl} & 7) == 0) && ((reinterpret_cast<uintptr_t>({asym}) & 15ULL) == 0ULL);",
+                    f"            for (int32_t kh0 = 0; kh0 < {akl}; kh0 += 32) {{",
+                    "                #pragma unroll\n                for (int u = 0; u < RA; ++u) {",
+                    f"                    #pragma unroll\n                    for (int idx = tid; idx < {eff_bm * 4}; idx += {threads}) {{",
+                    f"                        const int r = idx >> 2, c16 = idx & 3, gr = (bm0 + r) * RA + u, gc = {ak0} + kh0 + (c16 << 3);",
+                    "                        u128_t* dst_p = sA_aux + r * 4 + tc_mr_hi_swz(r, c16);",
+                    f"                        if (fast_ahi && gr < M && gc + 7 < {ak0 + akl}) cp_async_16B(dst_p, A_hi + static_cast<int64_t>(gr) * K + gc);",
+                    f"                        else cp_async_16B_zfill_u32(cvta_shared_u32(dst_p), A_hi + static_cast<int64_t>(gr) * K + gc, (gr < M && gc < {ak0 + akl}) ? min(16, ({ak0 + akl} - gc) * 2) : 0);",
+                    "                    }",
+                    "                    #pragma unroll\n                    for (int v = 0; v < RW; ++v) {",
+                    f"                        #pragma unroll\n                        for (int idx = tid; idx < {eff_bn * 4}; idx += {threads}) {{",
+                    "                            const int r = idx >> 2, c16 = idx & 3, gr = (bn0 + r) * RW + v, gc = kh0 + (c16 << 3);",
+                    "                            u128_t* dst_p = sB_aux + r * 4 + tc_mr_hi_swz(r, c16);",
+                    f"                            if (fast_w_aux && gr < N && gc + 7 < {akl}) cp_async_16B(dst_p, {asym} + static_cast<int64_t>(gr) * {akl} + gc);",
+                    f"                            else cp_async_16B_zfill_u32(cvta_shared_u32(dst_p), {asym} + static_cast<int64_t>(gr) * {akl} + gc, (gr < N && gc < {akl}) ? min(16, ({akl} - gc) * 2) : 0);",
+                    "                        }",
+                    "                        cp_async_commit(); cp_async_wait<0>(); __syncthreads();",
+                    *bf16_mma,
+                    "                        __syncthreads();",
+                    "                    }",
+                    "                }",
+                    "            }",
+                    "        }",
+                ])
             else:
-                s_mma = [f"                #pragma unroll\n                for (int kk = 0; kk < {k_per_stage}; ++kk) {{", *_emit_s8_mma_step("kk", "                    "), "                }", f"                if (((step + 1) % {s_spk}) == 0 || (step + 1) == n_kt_s) {{", *_emit_radix_flush("                    ", ba_s=s_ba, bw_s=s_bw, dst_acc="s_acc"), "                }"]
-            s_ld = [
-                *_emit_tc_gemm_cp_async_stage(smem_ptr="sA", total_v4=smem_a_v4, row_v4=row_v4, threads=threads, row_base="bm0", row_lim="m_pk_tot", k_off_expr="k_off", k_lim_expr=str(skl), epv=16, elem_bytes=1, g_ptr_expr=f"A + (int64_t)gr * K + {sk0} + gc", fast_flag="fast_a_s", swz_fn="tc_mr_swz", indent="                "),
-                *_emit_tc_gemm_cp_async_stage(smem_ptr="sB", total_v4=smem_b_v4, row_v4=row_v4, threads=threads, row_base="bn0", row_lim="n_pk_tot", k_off_expr="k_off", k_lim_expr=str(skl), epv=16, elem_bytes=1, g_ptr_expr=f"W_s{si} + (int64_t)gr * {skl} + gc", fast_flag="fast_w_s", swz_fn="tc_mr_swz", indent="                "),
-                "                cp_async_commit();",
-            ]
-            s_wait = ["                cp_async_wait<0>();"] if eff_stages == 2 else [f"                if (step + {eff_stages - 1} < n_kt_s) {{ cp_async_wait<{eff_stages - 2}>(); }} else {{ cp_async_wait<0>(); }}"]
-            s_sk = (
-                [f"        const int32_t total_kt_s = ({skl} + {stg_bk} - 1) / {stg_bk}, kt_gran_s = {s_spk};",
-                 "        const int32_t n_grp_s = (total_kt_s + kt_gran_s - 1) / kt_gran_s, grp_per_s = (n_grp_s + split_k - 1) / split_k;",
-                 "        const int32_t kt0_s = min(total_kt_s, sp * grp_per_s * kt_gran_s), kt1_s = min(total_kt_s, (sp + 1) * grp_per_s * kt_gran_s), n_kt_s = kt1_s - kt0_s;"]
-                if eff_sk > 1 else
-                [f"        const int32_t kt0_s = 0, n_kt_s = ({skl} + {stg_bk} - 1) / {stg_bk};"]
-            )
-            mr_loop_lines.extend([
-                f"    {{ // BlockSplit MR stratum {si}: k0={sk0}, k_len={skl}, ba={s_ba}, bw={s_bw}, kw={s_kw}",
-                f"        #pragma unroll\n        for (int mi = 0; mi < {tm}; ++mi) for (int ni = 0; ni < {tn}; ++ni) for (int e = 0; e < 4; ++e) {{ i_acc[mi][ni][e] = 0; for (int u = 0; u < RA; ++u) for (int v = 0; v < RW; ++v) s_acc[u][v][mi][ni][e] = 0.0f; }}",
-                f"        const bool fast_a_s = ((K & 15) == 0) && (({sk0} & 15) == 0) && ((reinterpret_cast<uintptr_t>(A) & 15ULL) == 0ULL);",
-                f"        const bool fast_w_s = (({skl} & 15) == 0) && ((reinterpret_cast<uintptr_t>(W_s{si}) & 15ULL) == 0ULL);",
-                *s_sk,
-                f"        auto ld_stg_s = [&](int stg, int k_tile) {{\n            const int32_t k_off = k_tile * {stg_bk}; u128_t* sA = smem + stg * {stg_v4}, *sB = sA + {smem_a_v4};",
-                *s_ld,
-                "        };",
-                f"        for (int p_i = 0; p_i < {eff_stages - 1}; ++p_i) if (p_i < n_kt_s) ld_stg_s(p_i, kt0_s + p_i);",
-                "        for (int step = 0; step < n_kt_s; ++step) {",
-                *s_wait,
-                f"            __syncthreads(); const int pf = step + {eff_stages - 1}; if (pf < n_kt_s) ld_stg_s(pf % {eff_stages}, kt0_s + pf);",
-                f"            const u128_t* sA = smem + (step % {eff_stages}) * {stg_v4}, *sB = sA + {smem_a_v4};",
-                *s_mma,
-                "        }",
-                "        cp_async_wait<0>(); __syncthreads();",
-                f"        #pragma unroll\n        for (int mi = 0; mi < {tm}; ++mi) for (int ni = 0; ni < {tn}; ++ni) {{",
-                f"            const int32_t mp0 = bm0 + wm_id * {tm * 16} + mi * 16 + g_r, np0 = bn0 + wn_id * {tn * 8} + ni * 8 + g_c;",
-                "            const int32_t mr_e[4] = { mp0, mp0, mp0 + 8, mp0 + 8 }, nc_e[4] = { np0, np0 + 1, np0, np0 + 1 };",
-                "            #pragma unroll\n            for (int e = 0; e < 4; ++e) for (int u = 0; u < RA; ++u) { int32_t rm = mr_e[e] * RA + u; float sa_v = (rm < M) ? SA[rm] : 0.0f;",
-                f"                for (int v = 0; v < RW; ++v) {{ int32_t cn = nc_e[e] * RW + v; f_acc[u][v][mi][ni][e] += s_acc[u][v][mi][ni][e] * sa_v * ((cn < N) ? SW_s{si}[cn] : 0.0f); }} }}",
-                "        }",
-                "    }",
-            ])
-        single_mr_init: list[str] = [
-            f"    const int32_t sp = {'blockIdx.z' if eff_sk > 1 else '0'}; (void)sp;",
-            f"    const int64_t o_base = {'static_cast<int64_t>(sp) * static_cast<int64_t>(M) * static_cast<int64_t>(N)' if eff_sk > 1 else '0LL'};",
-        ]
-    else:
-        single_mr_init = [
-            "    const bool fast_a = ((K & 15) == 0) && ((K_HI & 15) == 0) && ((reinterpret_cast<uintptr_t>(A) & 15ULL) == 0ULL);",
-            "    const bool fast_w = ((k_lo & 15) == 0) && ((reinterpret_cast<uintptr_t>(W) & 15ULL) == 0ULL);",
-            *sk_kt,
-        ]
-        mr_loop_lines = [
-            f"    auto ld_stg = [&](int stg, int k_tile) {{\n        const int32_t k_off = k_tile * {stg_bk}; u128_t* sA = smem + stg * {stg_v4}, *sB = sA + {smem_a_v4};",
-            *ld_body,
-            "    };",
-            f"    for (int p_i = 0; p_i < {eff_stages - 1}; ++p_i) if (p_i < n_kt) ld_stg(p_i, kt0 + p_i);",
-            "    for (int step = 0; step < n_kt; ++step) {",
-            *wait_line,
-            f"        __syncthreads(); const int pf = step + {eff_stages - 1}; if (pf < n_kt) ld_stg(pf % {eff_stages}, kt0 + pf);",
-            f"        const u128_t* sA = smem + (step % {eff_stages}) * {stg_v4}, *sB = sA + {smem_a_v4};",
-            *mma_stage_lines,
-            "    }",
-            f"    #pragma unroll\n    for (int mi = 0; mi < {tm}; ++mi) for (int ni = 0; ni < {tn}; ++ni) {{",
-            f"        const int32_t mp0 = bm0 + wm_id * {tm * 16} + mi * 16 + g_r, np0 = bn0 + wn_id * {tn * 8} + ni * 8 + g_c;",
-            "        const int32_t mr_e[4] = { mp0, mp0, mp0 + 8, mp0 + 8 }, nc_e[4] = { np0, np0 + 1, np0, np0 + 1 };",
-            "        #pragma unroll\n        for (int e = 0; e < 4; ++e) for (int u = 0; u < RA; ++u) { int32_t rm = mr_e[e] * RA + u; float sa_v = (rm < M) ? SA[rm] : 0.0f;",
-            "            for (int v = 0; v < RW; ++v) { int32_t cn = nc_e[e] * RW + v; f_acc[u][v][mi][ni][e] *= sa_v * ((cn < N) ? SW[cn] : 0.0f); } }",
-            "    }",
-        ]
+                # 2-stage cp.async double-buffered pre-packed NVFP4 aux stratum (zero scalar quantization!)
+                nv4_mma = _emit_mma_inner_loop(tm=tm, tn=tn, k_per_stage=1, row_v4=2, swz_fn="tc_mr_nv4_swz", mma_fn="mma_nvfp4_e2m1_m16n8k64", is_nvfp4_sf=True, indent="                        ", sa_sym="sA_aux", sb_sym="sB_aux", ssfa_sym="sSFA_aux", ssfb_sym="sSFB_aux", acc_sym="nv_acc")
+                def _emit_nv4_stage(step_e: str, stg_e: str, ind: str) -> list[str]:
+                    return [
+                        f"{ind}{{ const int32_t kh0 = ({step_e}) << 6; u128_t* sA_st = smem + ({stg_e}) * {nv4_stg_v4}, *sB_st = sA_st + {eff_bm * 2};",
+                        f"{ind}    uint32_t* sSFA_st = reinterpret_cast<uint32_t*>(sB_st + {eff_bn * 2}), *sSFB_st = sSFA_st + {eff_bm};",
+                        f"{ind}    for (int idx = tid; idx < {eff_bm * 2}; idx += {threads}) {{",
+                        f"{ind}        const int r = idx >> 1, c16 = idx & 1, gr = (bm0 + r) * RA + u, gc = {ak0} + kh0 + (c16 << 5);",
+                        f"{ind}        u128_t* dst_p = sA_st + r * 2 + tc_mr_nv4_swz(r, c16);",
+                        f"{ind}        cp_async_16B_zfill_u32(cvta_shared_u32(dst_p), A_nv4_data + static_cast<int64_t>(gr) * k_nv4_bytes + (gc >> 1), (gr < M && gc < {ak0 + akl}) ? min(16, ({ak0 + akl} - gc) >> 1) : 0);",
+                        f"{ind}    }}",
+                        f"{ind}    for (int idx = tid; idx < {eff_bn * 2}; idx += {threads}) {{",
+                        f"{ind}        const int r = idx >> 1, c16 = idx & 1, gr = (bn0 + r) * RW + v, gc = kh0 + (c16 << 5);",
+                        f"{ind}        u128_t* dst_p = sB_st + r * 2 + tc_mr_nv4_swz(r, c16);",
+                        f"{ind}        cp_async_16B_zfill_u32(cvta_shared_u32(dst_p), {asym}_data + static_cast<int64_t>(gr) * {akl // 2} + (gc >> 1), (gr < N && gc < {akl}) ? min(16, ({akl} - gc) >> 1) : 0);",
+                        f"{ind}    }}",
+                        f"{ind}    for (int r = tid; r < {eff_bm}; r += {threads}) sSFA_st[r] = load_sf4_u32(A_nv4_scale, (bm0 + r) * RA + u, M, k_nv4_sf, ({ak0} + kh0) >> 4, {(ak0 + akl) >> 4});",
+                        f"{ind}    for (int r = tid; r < {eff_bn}; r += {threads}) sSFB_st[r] = load_sf4_u32({asym}_scale, (bn0 + r) * RW + v, N, {akl // 16}, kh0 >> 4, {akl // 16});",
+                        f"{ind}    cp_async_commit(); }}",
+                    ]
+                aux_tc_lines.extend([
+                    f"        {{ // Pipelined 2-stage pre-packed Aux NVFP4 stratum {ai}: k0={ak0}, kl={akl}",
+                    f"            const float gs_aux = {asym}_gscale[0];",
+                    f"            const int32_t k_nv4_bytes = K >> 1, k_nv4_sf = K >> 4, n_ksteps = ({akl} + 63) >> 6;",
+                    f"            if (gs_aux != 0.0f && n_ksteps > 0) {{",
+                    "                #pragma unroll\n                for (int u = 0; u < RA; ++u) for (int v = 0; v < RW; ++v) {",
+                    f"                    float nv_acc[{tm}][{tn}][4];",
+                    f"                    #pragma unroll\n                    for (int mi = 0; mi < {tm}; ++mi) for (int ni = 0; ni < {tn}; ++ni) for (int e = 0; e < 4; ++e) nv_acc[mi][ni][e] = 0.0f;",
+                    *_emit_nv4_stage("0", "0", "                    "),
+                    f"                    for (int32_t stp = 0; stp < n_ksteps; ++stp) {{",
+                    f"                        if (stp + 1 < n_ksteps) {{",
+                    *_emit_nv4_stage("stp + 1", "(stp + 1) & 1", "                            "),
+                    f"                        }}",
+                    f"                        if (stp + 1 < n_ksteps) cp_async_wait<1>(); else cp_async_wait<0>();",
+                    f"                        __syncthreads();",
+                    f"                        const int cur_s = stp & 1;",
+                    f"                        u128_t* sA_aux = smem + cur_s * {nv4_stg_v4};",
+                    f"                        u128_t* sB_aux = sA_aux + {eff_bm * 2};",
+                    f"                        uint32_t* sSFA_aux = reinterpret_cast<uint32_t*>(sB_aux + {eff_bn * 2}), *sSFB_aux = sSFA_aux + {eff_bm};",
+                    *nv4_mma,
+                    f"                        __syncthreads();",
+                    f"                    }}",
+                    f"                    #pragma unroll\n                    for (int mi = 0; mi < {tm}; ++mi) for (int ni = 0; ni < {tn}; ++ni) for (int e = 0; e < 4; ++e) f_acc[u][v][mi][ni][e] = fmaf(nv_acc[mi][ni][e], gs_aux, f_acc[u][v][mi][ni][e]);",
+                    "                }",
+                    "            }",
+                    "        }",
+                ])
+        aux_tc_lines.append("    }")
 
     body = [
         f"    constexpr int RA = {ra}, RW = {rw}, K_HI = {eff_khi};",
         "    extern __shared__ u128_t smem[];",
-        "    const int32_t tid = threadIdx.x, wid = tid >> 5, lane = tid & 31, g_r = lane >> 2, g_c = (lane & 3) << 1;",
+        "    const int32_t tid = threadIdx.x, wid = tid >> 5, lane = tid & 31, gid = lane >> 2, tid4 = lane & 3, g_r = gid, g_c = tid4 << 1;",
         f"    const int32_t m_pk_tot = (M + RA - 1) / RA, n_pk_tot = N / RW, k_lo = max(0, K - K_HI); (void)k_lo;",
         f"    const int32_t wm_id = wid / {wn}, wn_id = wid % {wn}, g_m = (m_pk_tot + {eff_bm} - 1) / {eff_bm}, g_n = (n_pk_tot + {eff_bn} - 1) / {eff_bn};",
         "    const int32_t lin_cta = blockIdx.y * g_n + blockIdx.x, swz_w = 8, grp_sz = g_m * swz_w, grp_id = lin_cta / grp_sz, rem_cta = lin_cta % grp_sz;",
         f"    const int32_t first_n = grp_id * swz_w, cur_w = min(swz_w, g_n - first_n), bm0 = (rem_cta / cur_w) * {eff_bm}, bn0 = (first_n + (rem_cta % cur_w)) * {eff_bn};",
-        *single_mr_init,
+        f"    const int32_t sp = {'blockIdx.z' if eff_sk > 1 else '0'}; (void)sp;",
+        f"    const int64_t o_base = {'static_cast<int64_t>(sp) * static_cast<int64_t>(M) * static_cast<int64_t>(N)' if eff_sk > 1 else '0LL'};",
         f"    int32_t i_acc[{tm}][{tn}][4]; float f_acc[RA][RW][{tm}][{tn}][4];",
         f"    #pragma unroll\n    for (int mi = 0; mi < {tm}; ++mi) for (int ni = 0; ni < {tn}; ++ni) for (int e = 0; e < 4; ++e) {{ i_acc[mi][ni][e] = 0; for (int u = 0; u < RA; ++u) for (int v = 0; v < RW; ++v) f_acc[u][v][mi][ni][e] = 0.0f; }}",
         *mr_loop_lines,
-        *hi_tc_lines,
+        *aux_tc_lines,
         f"    #pragma unroll\n    for (int mi = 0; mi < {tm}; ++mi) for (int ni = 0; ni < {tn}; ++ni) {{",
         f"        const int32_t mp0 = bm0 + wm_id * {tm * 16} + mi * 16 + g_r, np0 = bn0 + wn_id * {tn * 8} + ni * 8 + g_c;",
         "        const int32_t mr_e[4] = { mp0, mp0, mp0 + 8, mp0 + 8 }, nc_e[4] = { np0, np0 + 1, np0, np0 + 1 };",
@@ -1347,20 +1217,20 @@ def lower_tc_mixed_radix_gemm_to_sm120_cuda(
         if prog is not None else None
     )
     ep_ptr_binds = tuple((pn, "in_edge", str(2 + i)) for i, (_, pn, ct) in enumerate(ep_params) if ct == "ptr")
-    hi_binds = (("A_hi", "act_scale", "act_hi_edge"), ("W_hi", "weight_stream", w_hi_stream or "s0_data")) if eff_khi > 0 else ()
-    w_binds = (
-        tuple(b for si, (_sk0, _skl, _smr, ws, sws) in enumerate(mr_strata) for b in ((f"W_s{si}", "weight_stream", ws), (f"SW_s{si}", "weight_stream", sws)))
-        if multi_mr else
-        (("W", "weight_stream", w_lo_stream), ("SW", "weight_stream", w_lo_rscale_stream))
-    )
-    w_pnames_mr = tuple(p[1] for p in (*hi_params, *w_params) if p[1] != "A_hi")
-    pbinds = (("A", "in_edge", "0"), ("SA", "act_scale", "act_scale_edge"), *hi_binds, *w_binds, ("O", "out_edge", "0"), *ep_ptr_binds)
+    w_pnames_mr = tuple(p[1] for p in (*aux_params, *w_params) if p[1] not in ("A_hi", "A_nv4_data", "A_nv4_scale"))
+    pbinds = (("A", "in_edge", "0"), ("SA", "act_scale", "act_scale_edge"), *aux_binds, *w_binds, ("O", "out_edge", "0"), *ep_ptr_binds)
+    helpers_mr = [
+        TC_NVRTC_PRELUDE, swz_fn_src,
+        *([hi_swz_src] if hi_swz_src else []),
+        *([nv4_swz_src, _NVFP4_MMA_HELPER] if has_aux_nv4 else []),
+        _S8_MMA_HELPER, *ep_fn,
+    ]
     return _emit_tc_kernel(
-        kname=kname, helpers=[TC_NVRTC_PRELUDE, swz_fn_src, *([hi_swz_src] if hi_swz_src else []), _S8_MMA_HELPER, *ep_fn], params=params, body_stmts=body,
+        kname=kname, helpers=helpers_mr, params=params, body_stmts=body,
         program_kind="tc_gemm_splitk_s1" if eff_sk > 1 else "tc_mixed_radix_s8_gemm", monoid_kind="sum",
-        tile_config=(("bm", eff_bm), ("bn", eff_bn), ("bk", stg_bk), ("stages", eff_stages), ("split_k", eff_sk), ("row_pack", ra), ("col_pack", rw), ("base_a", ba), ("base_w", bw), ("k_window", kw), *([("mr_strata", len(mr_strata))] if multi_mr else []), *([("k_hi", eff_khi)] if eff_khi > 0 else [])),
+        tile_config=(("bm", eff_bm), ("bn", eff_bn), ("bk", stg_bk), ("stages", eff_stages), ("split_k", eff_sk), ("row_pack", ra), ("col_pack", rw), ("base_a", ba), ("base_w", bw), ("k_window", kw), *([("mr_strata", len(eff_mr_strata))] if multi_mr else []), *([("aux_strata", len(aux_strata))] if aux_strata else []), *([("k_hi", eff_khi)] if eff_khi > 0 else [])),
         epilogue_ops=eff_eps, threads=threads, smem_bytes=smem_bytes,
-        features=["cp.async.s8_pipelined", "ldmatrix.m8n8.x4", swz_tag, "mma.sync.m16n8k32.s8", "rintf_radix_extract", f"mixed_radix_{ra}x{rw}", f"base_a={ba}", f"base_w={bw}", f"k_window={kw}", *([f"mr_strata={len(mr_strata)}"] if multi_mr else []), *([f"k_hi={eff_khi}", "mma.sync.m16n8k16.bf16"] if eff_khi > 0 else []), *ep_feats],
+        features=["cp.async.s8_pipelined", "ldmatrix.m8n8.x4", swz_tag, "mma.sync.m16n8k32.s8", "int_barrett_radix_extract", f"mixed_radix_{ra}x{rw}", f"base_a={ba}", f"base_w={bw}", f"k_window={kw}", *([f"mr_strata={len(eff_mr_strata)}"] if multi_mr else []), *([f"aux_strata={len(aux_strata)}"] if aux_strata else []), *(["mma.sync.m16n8k16.bf16"] if has_aux_bf16 else []), *(["mma.sync.m16n8k64.nvfp4", "cp.async.nvfp4_2stage"] if has_aux_nv4 else []), *ep_feats],
         stage_role="tc_splitk_s1" if eff_sk > 1 else "tc_mixed_radix_s8_gemm", output_param_names=("O",), weight_param_names=w_pnames_mr,
         launch_bounds=threads, launch_grid=lgrid, ptr_bindings=pbinds,
     )
@@ -1642,6 +1512,14 @@ def _emit_standard_fa_stage1(ctx: _FaFwdCtx, *, kname: str, pfx: str, split_kv: 
     )
 
 
+def _resolve_fa_kv_codec_helpers(prog: TileMonoidProgram | None, kv_codec: CodecExpr | None) -> tuple[CodecExpr | None, list[str], list[str]]:
+    eff_kvc = kv_codec if kv_codec is not None else (getattr(prog, "kv_codec", None) if prog is not None else None)
+    if eff_kvc is None:
+        return None, [], []
+    dec_src = emit_codec_cuda(lower_codec_expr(eff_kvc, direction="decode", skip_fwht=bool(getattr(eff_kvc, "basis_hoisted_qk", True))), "tc_fa_kv_codec_decode")
+    return eff_kvc, [dec_src], [f"kv_codec:{eff_kvc.label()}"]
+
+
 def lower_tc_fa_to_sm120_cuda(
     prog: TileMonoidProgram | None = None, *, bq: int | None = None, bkv: int | None = None, head_dim: int | None = None,
     causal: bool | None = None, softcap: float | None = None, window_size: int | None = None, scale: float | None = None,
@@ -1652,8 +1530,7 @@ def lower_tc_fa_to_sm120_cuda(
     """Lower a ``TileMonoidProgram`` ``MonoidFoldNode(online_softmax)`` into SM120 TC FlashAttention."""
     ctx = _prepare_fa_fwd(prog, bq=bq, bkv=bkv, head_dim=head_dim, causal=causal, softcap=softcap, window_size=window_size, scale=scale, causal_diag=causal_diag, save_lse=save_lse, epilogue_ops=epilogue_ops, plan=plan, default_save_lse=True)
     cfg = ctx.cfg
-    eff_kvc = kv_codec if kv_codec is not None else (getattr(prog, "kv_codec", None) if prog is not None else None)
-    kv_helpers, kv_feats = ([NVRTC_FP16_HELPERS, FP8_FP4_CONVERT_HELPERS, emit_codec_cuda(lower_codec_expr(eff_kvc, direction="decode", skip_fwht=bool(getattr(eff_kvc, "basis_hoisted_qk", True))), "tc_fa_kv_codec_decode")], [f"kv_codec:{eff_kvc.label()}"]) if eff_kvc is not None else ([], [])
+    eff_kvc, kv_helpers, kv_feats = _resolve_fa_kv_codec_helpers(prog, kv_codec)
     kname = sanitize_ident(kernel_name or f"sm120_tc_fa_{prog.name if prog is not None else 'fa'}_{'_'.join([f'd{cfg.head_dim}', f'q{cfg.bq}kv{cfg.bkv}', *_fa_guard_tags(cfg, eff_eps=ctx.eff_eps)])}")
     return _emit_standard_fa_stage1(ctx, kname=kname, pfx="tc_fa", split_kv=None, extra_helpers=kv_helpers, extra_feats=[*(["save_lse"] if cfg.save_lse else []), *kv_feats, *ctx.ep_feats], extra_tcfg=(("kv_codec", eff_kvc.label()),) if eff_kvc is not None else (), swizzle_bits=swizzle_bits, swizzle_base=swizzle_base, swizzle_shift=swizzle_shift)
 
@@ -1687,7 +1564,7 @@ def lower_tc_fa_bwd_to_sm120_cuda(
 
     bwd_swz_decl, bwd_swz_tag = emit_smem_swizzle_fn("tc_fa_bwd_swz16", _build_smem_layout(eff_bkv, cfg.head_dim, 2, plan=eff_plan, swizzle_bits=swizzle_bits, swizzle_base=swizzle_base, swizzle_shift=swizzle_shift))
     helpers = [
-        TC_NVRTC_PRELUDE, bwd_swz_decl, emit_warp_reduce_helper("tc_bwd_warp_sum", "sum", _SM120_FULL_WARP_XOR_MASKS_DESC),
+        TC_NVRTC_PRELUDE, bwd_swz_decl,
         *_emit_fa_mma_fn("tc_fa_bwd_qk_mma", cfg.kv_n8, cfg.k_tiles, cfg.row16_bytes, trans_b=False, zero_init=True),
         *_emit_fa_mma_fn("tc_fa_bwd_dq_mma", cfg.d_n8, cfg.kv_k16, cfg.row16_bytes, trans_b=True, zero_init=True),
         f"__device__ __forceinline__ void tc_fa_bwd_dkv_mma(float (&rAcc)[{cfg.d_n8}][4], uint32_t sMatT_base, const uint32_t (&sB_trans_base)[4]) {{\n    constexpr int DP_CNT = {cfg.d_n8 // 2}; constexpr uint32_t ROW16_BYTES = {cfg.row16_bytes}U, P_ROW16_BYTES = {p_row16_bytes}U;\n    #pragma unroll\n    for (int qs = 0; qs < {q_k16}; ++qs) {{ uint32_t a0, a1, a2, a3; ldmatrix_x4_trans_u32(a0, a1, a2, a3, sMatT_base + static_cast<uint32_t>(qs) * P_ROW16_BYTES);\n        #pragma unroll\n        for (int dp = 0; dp < DP_CNT; ++dp) {{ uint32_t b0, b1, b2, b3; ldmatrix_x4_trans_u32(b0, b1, b2, b3, sB_trans_base[dp & 3] + static_cast<uint32_t>((dp >> 2) * 128U + qs * ROW16_BYTES)); mma_bf16_m16n8k16(rAcc[2*dp][0], rAcc[2*dp][1], rAcc[2*dp][2], rAcc[2*dp][3], a0, a1, a2, a3, b0, b1); mma_bf16_m16n8k16(rAcc[2*dp+1][0], rAcc[2*dp+1][1], rAcc[2*dp+1][2], rAcc[2*dp+1][3], a0, a1, a2, a3, b2, b3); }} }}\n}}",
@@ -1712,7 +1589,7 @@ def lower_tc_fa_bwd_to_sm120_cuda(
         "        const int32_t q0 = q_tile * BQ;",
         "        { const uint16_t* gQ_cur = Q_b + static_cast<int64_t>(q0 + ld_r0) * HEAD_DIM + ld_c16 * 8, *gdO_cur = dO_b + static_cast<int64_t>(q0 + ld_r0) * HEAD_DIM + ld_c16 * 8;\n            #pragma unroll\n            for (int it = 0; it < Q_LOAD_ITERS; ++it) { if (q0 + ld_r0 + it * ROWS_PER_IT < Q_len) { cp_async_16B_u32(sQ_base_u32 + static_cast<uint32_t>(it) * SMEM_IT_BYTES, gQ_cur + it * row_step); cp_async_16B_u32(sdO_base_u32 + static_cast<uint32_t>(it) * SMEM_IT_BYTES, gdO_cur + it * row_step); } else { cp_async_16B_zfill_u32(sQ_base_u32 + static_cast<uint32_t>(it) * SMEM_IT_BYTES, Q_b, 0); cp_async_16B_zfill_u32(sdO_base_u32 + static_cast<uint32_t>(it) * SMEM_IT_BYTES, dO_b, 0); } } }",
         "        cp_async_commit();",
-        f"        #pragma unroll\n        for (int r_it = 0; r_it < 16; ++r_it) {{ const int r_loc = warp * 16 + r_it; const int32_t qg = q0 + r_loc; float d_acc = 0.0f; if (qg < Q_len) {{ const uint16_t* o_row = O_b + static_cast<int64_t>(qg) * HEAD_DIM, *do_row = dO_b + static_cast<int64_t>(qg) * HEAD_DIM;\n#pragma unroll\n            for (int u = 0; u < {cfg.head_dim // 32}; ++u) {{ const int c = lane + u * 32; d_acc = fmaf(bf16_to_f32(do_row[c]), bf16_to_f32(o_row[c]), d_acc); }} }} d_acc = tc_bwd_warp_sum(d_acc); if (lane == 0) {{ sD[r_loc] = d_acc; sLSE[r_loc] = (qg < Q_len) ? LSE_b[qg] : -1.0e30f; }} }}",
+        f"        #pragma unroll\n        for (int r_it = 0; r_it < 16; ++r_it) {{ const int r_loc = warp * 16 + r_it; const int32_t qg = q0 + r_loc; float d_acc = 0.0f; if (qg < Q_len) {{ const uint16_t* o_row = O_b + static_cast<int64_t>(qg) * HEAD_DIM, *do_row = dO_b + static_cast<int64_t>(qg) * HEAD_DIM;\n#pragma unroll\n            for (int u = 0; u < {cfg.head_dim // 32}; ++u) {{ const int c = lane + u * 32; d_acc = fmaf(bf16_to_f32(do_row[c]), bf16_to_f32(o_row[c]), d_acc); }} }} d_acc = warp_reduce_sum(d_acc); if (lane == 0) {{ sD[r_loc] = d_acc; sLSE[r_loc] = (qg < Q_len) ? LSE_b[qg] : -1.0e30f; }} }}",
         "        cp_async_wait<0>(); __syncthreads(); {",
         "            uint32_t rQ[K_TILES][4];\n#pragma unroll\n            for (int kt = 0; kt < K_TILES; ++kt) ldmatrix_x4(rQ[kt][0], rQ[kt][1], rQ[kt][2], rQ[kt][3], &sQ[q_ld_row * D16 + tc_fa_bwd_swz16(q_ld_row, kt * 2 + q_ld_hi)]);",
         "            float rS[KV_N8][4]; tc_fa_bwd_qk_mma(rS, rQ, sK_ld_base); const int r0_loc = warp * 16 + gid, r1_loc = r0_loc + 8; const int32_t qg0 = q0 + r0_loc, qg1 = q0 + r1_loc; const float lse0 = sLSE[r0_loc], lse1 = sLSE[r1_loc], D0 = sD[r0_loc], D1 = sD[r1_loc];",
@@ -1801,8 +1678,7 @@ def lower_tc_splitkv_fa_to_sm120_cuda(
     ctx = _prepare_fa_fwd(prog, bq=bq, bkv=bkv, head_dim=head_dim, causal=causal, softcap=softcap, window_size=window_size, scale=scale, causal_diag=causal_diag, save_lse=save_lse, epilogue_ops=epilogue_ops, plan=plan, default_save_lse=True)
     cfg = ctx.cfg
     eff_skv = max(1, int(ctx.plan.split_factor if split_kv is None else split_kv))
-    eff_kvc = kv_codec if kv_codec is not None else (getattr(prog, "kv_codec", None) if prog is not None else None)
-    kv_helpers, kv_feats = ([NVRTC_FP16_HELPERS, FP8_FP4_CONVERT_HELPERS, emit_codec_cuda(lower_codec_expr(eff_kvc, direction="decode", skip_fwht=bool(getattr(eff_kvc, "basis_hoisted_qk", True))), "tc_fa_kv_codec_decode")], [f"kv_codec:{eff_kvc.label()}"]) if eff_kvc is not None else ([], [])
+    eff_kvc, kv_helpers, kv_feats = _resolve_fa_kv_codec_helpers(prog, kv_codec)
     kbase = sanitize_ident(kernel_name or f"sm120_tc_splitkv_{prog.name if prog is not None else 'fa'}_{'_'.join([f'skv{eff_skv}', f'd{cfg.head_dim}', f'q{cfg.bq}kv{cfg.bkv}', *_fa_guard_tags(cfg, include_lse=False)])}")
     stage1 = _emit_standard_fa_stage1(ctx, kname=sanitize_ident(f"{kbase}_s1_partial"), pfx="tc_skv", split_kv=eff_skv, extra_helpers=kv_helpers, extra_feats=kv_feats, extra_tcfg=(("kv_codec", eff_kvc.label()),) if eff_kvc is not None else (), swizzle_bits=swizzle_bits, swizzle_base=swizzle_base, swizzle_shift=swizzle_shift)
     s2_params = [("const float* __restrict__ O_partial", "O_partial", "ptr"), ("const float* __restrict__ LSE_partial", "LSE_partial", "ptr"), ("uint16_t* __restrict__ O", "O", "ptr"), *([("float* __restrict__ LSE", "LSE", "ptr")] if save_lse else []), ("int32_t batch", "batch", "i32"), ("int32_t Q_len", "Q_len", "i32"), *ctx.ep_params]
@@ -1907,7 +1783,7 @@ def compile_and_load_tc_kernel(source: Sm120JitKernelSource, *, device: int = 0,
 
 __all__ = [
     "compile_and_load_tc_kernel", "lower_tc_dual_view_fa_to_sm120_cuda", "lower_tc_fa_bwd_to_sm120_cuda",
-    "lower_tc_fa_to_sm120_cuda", "lower_tc_fp8_gemm_to_sm120_cuda", "lower_tc_gemm_to_sm120_cuda",
-    "lower_tc_mixed_radix_gemm_to_sm120_cuda", "lower_tc_nvfp4_gemm_to_sm120_cuda",
+    "lower_tc_fa_to_sm120_cuda", "lower_tc_gemm_to_sm120_cuda",
+    "lower_tc_mixed_radix_gemm_to_sm120_cuda",
     "lower_tc_paged_fa_to_sm120_cuda", "lower_tc_splitk_gemm_to_sm120_cuda", "lower_tc_splitkv_fa_to_sm120_cuda",
 ]

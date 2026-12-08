@@ -6,7 +6,7 @@ from __future__ import annotations
 import hashlib
 import math
 import threading
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, assert_never
 
@@ -25,25 +25,14 @@ from .codec_algebra import CodecExpr
 from .codec_micro_ir import CodecMicroProgram, emit_codec_cuda, lower_codec_expr
 from .contract_ir import TensorAtom
 from .sm120_nvrtc_runtime import (
-    BF16_ATOMIC_ADD_HELPER as _BF16_ATOMIC_ADD_HELPER,
-    BF16_CONVERT_HELPERS as _BF16_HELPERS,
-    FP8_FP4_CONVERT_HELPERS as _FP8_FP4_HELPERS,
-    FWHT64_HELPER as _FWHT64_HELPER,
-    NVRTC_FP16_HELPERS as _NVRTC_FP16_HELPERS,
-    NVRTC_TYPE_PRELUDE as _NVRTC_TYPE_PRELUDE,
-    ONLINE_LSE_PAIR_HELPER as _ONLINE_LSE_PAIR_HELPER,
-    SM120_FULL_WARP_XOR_MASKS_ASC as _SM120_FULL_WARP_XOR_MASKS_ASC,
+    SM120_COMMON_INCLUDE as _SM120_COMMON_INCLUDE,
     SM120_FULL_WARP_XOR_MASKS_DESC as _SM120_FULL_WARP_XOR_MASKS_DESC,
     SM120_WARP_SIZE as _SM120_WARP_SIZE,
-    TRANSFER_SYS_HELPERS as _TRANSFER_SYS_HELPERS,
-    WARP_MAX_HELPER as _WARP_MAX_HELPER,
-    WARP_MIN_HELPER as _WARP_MIN_HELPER,
-    WARP_SUM_HELPER as _WARP_SUM_HELPER,
     Sm120CompiledKernelBase,
     Sm120NvrtcCacheBase,
     cuda_codec_params_and_call_args as _cuda_codec_params_and_call_args,
-    emit_fwht64_helper as _emit_fwht64_helper,
-    emit_scalar_epilogue_ops as _emit_scalar_epilogue_stmts_base,
+    dedup_cuda_includes as _dedup_cuda_includes,
+    emit_scalar_epilogue_ops as _emit_scalar_epilogue_stmts,
     extract_guard_bounds as _extract_guard_bounds,
     fmt_f32 as _fmt_f32,
     plan_sm120_cta_lut_preload as _plan_sm120_cta_lut_preload,
@@ -80,42 +69,6 @@ _POINTWISE_OP_KINDS = _POINTWISE_BINARY_OPS | frozenset({
     "elementwise", "neg", "zero_f32",
 })
 _NOOP_KINDS = ("", "none", "id", "identity")
-
-_FP8_ENCODE_HELPER = """\
-__device__ __forceinline__ uint16_t pack_e4m3x2_rn(float a, float b) {
-    uint16_t out; asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\\n" : "=h"(out) : "f"(a), "f"(b)); return out;
-}
-"""
-_NVFP4_ENCODE_HELPER = """\
-__device__ __forceinline__ uint8_t f32_to_ue4m3_rn(float x) {
-    if (x <= 0.0f) return 0U;
-    uint16_t pk; asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\\n" : "=h"(pk) : "f"(x), "f"(0.0f));
-    return static_cast<uint8_t>(pk & 0x7FU);
-}
-__device__ __forceinline__ float ue4m3_to_f32_u(uint8_t u) {
-    uint32_t e = (static_cast<uint32_t>(u) >> 3) & 0xFU, m = static_cast<uint32_t>(u) & 7U;
-    return (e == 0U) ? (static_cast<float>(m) * 0.001953125f) : __uint_as_float(((e + 120U) << 23) | (m << 20));
-}
-__device__ __forceinline__ uint8_t pack_e2m1x2_rn(float a, float b) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
-    uint32_t out; asm("{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, %2, %1; cvt.u32.u8 %0, t; }\\n" : "=r"(out) : "f"(a), "f"(b));
-    return static_cast<uint8_t>(out & 0xFFU);
-#else
-    (void)a; (void)b; return 0U;
-#endif
-}
-"""
-_CHAN_WELFORD_HELPER = """\
-__device__ __forceinline__ void chan_welford_combine(float& c_a, float& m_a, float& m2_a, float c_b, float m_b, float m2_b) {
-    const float c = c_a + c_b;
-    if (c <= 0.0f) { c_a = m_a = m2_a = 0.0f; return; }
-    if (c_a <= 0.0f) { c_a = c_b; m_a = m_b; m2_a = m2_b; return; }
-    if (c_b <= 0.0f) return;
-    const float inv_c = 1.0f / c, delta = m_b - m_a;
-    m_a += delta * (c_b * inv_c); m2_a += m2_b + (delta * delta) * ((c_a * inv_c) * c_b); c_a = c;
-}
-"""
-_F16_ENCODE_HELPER = '__device__ __forceinline__ __half f32_to_f16_rn(float x) { uint16_t h; asm("cvt.rn.f16.f32 %0, %1;" : "=h"(h) : "f"(x)); return __ushort_as_half(h); }\n'
 
 
 @dataclass(frozen=True)
@@ -199,30 +152,6 @@ class Sm120JitKernelSource:
                 self, "launch_contract",
                 KernelLaunchContract(kernel_name=self.kernel_name, required_block_dim=self.default_block, min_smem_bytes=max(0, int(self.smem_bytes)), min_ptr_align_bytes=16),
             )
-
-
-def _emit_scalar_epilogue_stmts(
-    var: str, ep_ops: Sequence[Any], *, col_expr: str, out_idx_expr: str, res_is_bf16: bool, indent: str = "    ",
-) -> tuple[list[str], list[tuple[str, str, str]], list[str]]:
-    stmts: list[str] = []
-    extra_params: list[tuple[str, str, str]] = []
-    features: list[str] = []
-    seen_p: set[str] = set()
-    for op in ep_ops:
-        if op.kind == "tanh":
-            stmts.append(f"{indent}{var} = tanhf({var});")
-            features.append("ep:tanh")
-        else:
-            s_i, p_i, f_i = _emit_scalar_epilogue_stmts_base(
-                var, (op,), col_expr=col_expr, out_idx_expr=out_idx_expr, res_is_bf16=res_is_bf16, indent=indent,
-            )
-            stmts.extend(s_i)
-            for p in p_i:
-                if p[1] not in seen_p:
-                    extra_params.append(p)
-                    seen_p.add(p[1])
-            features.extend(f_i)
-    return stmts, extra_params, features
 
 
 def _plan_num_warps(plan: ParetoTilePlan | None, *, min_warps: int = 1, max_warps: int = 32) -> int:
@@ -334,7 +263,7 @@ def _build_jit_source(
     stage_role: str = "", output_param_names: tuple[str, ...] = (), weight_param_names: tuple[str, ...] = (),
     launch_grid: tuple[int, int, int] | None = None, ptr_bindings: tuple[tuple[str, str, str], ...] = (),
 ) -> Sm120JitKernelSource:
-    cuda_source = "\n".join(helpers + body_lines) + "\n"
+    cuda_source = _dedup_cuda_includes("\n".join(helpers + body_lines) + "\n")
     return Sm120JitKernelSource(
         kernel_name=kernel_name, cuda_source=cuda_source, source_sha256=hashlib.sha256(cuda_source.encode("utf-8")).hexdigest(),
         program_kind=program_kind, monoid_kind=monoid_kind, epilogue_ops=epilogue_ops,
@@ -355,13 +284,8 @@ def _emit_kernel(
 ) -> Sm120JitKernelSource:
     tx_p, tx_tail, tx_f = _transfer_tail_params_and_stmt(transfer_mode)
     full_params = [*params, *tx_p]
-    helpers = [_NVRTC_TYPE_PRELUDE, *extra_helpers]
-    if bf16:
-        helpers.append(_BF16_HELPERS)
-    if atomic_bf16:
-        helpers.append(_BF16_ATOMIC_ADD_HELPER)
-    if transfer_mode != "none":
-        helpers.append(_TRANSFER_SYS_HELPERS)
+    helpers = [_SM120_COMMON_INCLUDE, *extra_helpers]
+    _ = (bf16, atomic_bf16)
     lb = f"__launch_bounds__({launch_bounds})\n" if launch_bounds is not None else ""
     sig = ",\n    ".join(p[0] for p in full_params)
     body = [f'extern "C" __global__ void {lb}{kernel_name}(\n    {sig}) {{', *body_stmts, *tx_tail, "}"]
@@ -402,176 +326,39 @@ def _emit_blk64_quant_store(quant_mode: str, *, cols_var: str, need_sc_idx: bool
     ]
 
 
+def _emit_blk64_row_transform_loop(
+    *,
+    cols_var: str,
+    eval_pair_stmts: list[str],
+    scalar_eps: tuple[EpilogueOp, ...],
+    ep0_stmts: list[str],
+    ep1_stmts: list[str],
+    has_fwht64: bool,
+    rad_mask: int,
+    quant_mode: str,
+    o_bf16: bool,
+) -> list[str]:
+    """Emit shared block-64 row transform loop (eval -> epilogue -> optional Rademacher+FWHT64 -> quant/store)."""
+    lines: list[str] = []
+    if quant_mode in ("i8", "fp8"):
+        sc_off = emit_tail_scale_offset_c_expr("total_elems", elem_bytes=1, align=tail_scale_offset_bytes(1, elem_bytes=1, align=TAIL_SCALE_ALIGN_BYTES))
+        lines.append(f"    const int64_t scale_byte_off = {sc_off}, total_scale_blks = total_elems >> 6; float* o_scales = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(O) + scale_byte_off);")
+    lines.extend([
+        "    for (int32_t blk = warp; blk < n_blk64; blk += num_warps) {",
+        "        const int32_t c0 = (blk << 6) + (lane << 1), c1 = c0 + 1;",
+        *eval_pair_stmts,
+        *([f"        if (c0 < {cols_var}) {{ {' '.join(s.strip() for s in ep0_stmts)} }} if (c1 < {cols_var}) {{ {' '.join(s.strip() for s in ep1_stmts)} }}"] if scalar_eps else []),
+        *([f"        if (({rad_mask}ULL >> (static_cast<unsigned int>(lane) << 1)) & 1ULL) v0 = -v0; if (({rad_mask}ULL >> ((static_cast<unsigned int>(lane) << 1) + 1U)) & 1ULL) v1 = -v1;"] if (has_fwht64 and rad_mask) else []),
+        *(["        fwht64_warp_pair(v0, v1, static_cast<unsigned int>(lane));"] if has_fwht64 else []),
+        *(_emit_blk64_quant_store(quant_mode, cols_var=cols_var) if quant_mode in ("i8", "fp8") else [f"        if (c0 < {cols_var}) O[row_off + c0] = {_store_expr('v0', o_bf16)}; if (c1 < {cols_var}) O[row_off + c1] = {_store_expr('v1', o_bf16)};"]),
+        "    }",
+    ])
+    return lines
+
+
 # ---------------------------------------------------------------------------
 # Specialized AST Lowering Emitters
 # ---------------------------------------------------------------------------
-
-
-def _emit_contract_c0_kernel(
-    prog: TileMonoidProgram, c_node: ContractNode, ep_ops: tuple[EpilogueOp, ...], kernel_name: str,
-    transfer_mode: str, *, weight_micro: CodecMicroProgram | None = None, plan: ParetoTilePlan | None = None,
-) -> Sm120JitKernelSource:
-    """Unified parametric SIMT GEMM/GEMV emitter (plain, codec micro-IR, FWHT64, SMEM-tiled)."""
-    eff_plan = plan if plan is not None else prog.selected_plan
-    if eff_plan is None:
-        raise ValueError(f"TileMonoidProgram {prog.name!r} requires a solved ParetoTilePlan before SM120 SIMT contract lowering")
-    a_bf16, b_bf16 = _atom_is_bf16(c_node.lhs.primary_atom), _atom_is_bf16(c_node.rhs.primary_atom)
-    o_bf16 = _atom_is_bf16(prog.epilogue.out_type.primary_atom if prog.epilogue.out_type else c_node.lhs.primary_atom)
-    has_fwht64 = (weight_micro is None) and any(op.kind == "fwht64" for op in ep_ops)
-
-    def _s3(strides: Sequence[int], d0: int, d1: int) -> tuple[int, int, int]:
-        return (int(strides[0]), int(strides[1]), int(strides[2])) if len(strides) == 3 else (d0, d1, 1)
-
-    sa_b, sa_m, sa_k = _s3(c_node.lhs.layout.strides, prog.m * prog.k, prog.k)
-    sb_b, sb_n, sb_k = _s3(c_node.rhs.layout.strides, prog.n * prog.k, prog.k)
-    so_b, so_m, so_n = _s3(prog.epilogue.out_type.layout.strides if prog.epilogue.out_type else (), prog.m * prog.n, prog.n)
-    scalar_eps = tuple(op for op in ep_ops if op.kind != "fwht64")
-    a_ty, b_ty, o_ty = _c_elem_type(a_bf16), _c_elem_type(b_bf16), _c_elem_type(o_bf16)
-    dim_p = [("int32_t batch", "batch", "i32"), ("int32_t M", "M", "i32"), ("int32_t N", "N", "i32"), ("int32_t K", "K", "i32")]
-
-    if weight_micro is not None or ((not has_fwht64) and sa_k == 1 and sb_k == 1 and so_n == 1 and eff_plan.exec_mode == "gemv"):
-        m_tile, n_warps = max(1, min(int(eff_plan.bm), 16)), max(1, int(eff_plan.num_subgroups))
-        threads, n_per_cta = n_warps * 32, n_warps
-        ep_stmts, ep_params, ep_feats = _emit_scalar_epilogue_stmts("acc", scalar_eps, col_expr="col", out_idx_expr="out_idx", res_is_bf16=o_bf16, indent="                ")
-        lut_lines: list[str] = []
-        lut_smem = 0
-        if weight_micro is not None:
-            lut_lines, ptr_ov, lut_smem, lut_feats = _plan_sm120_cta_lut_preload(weight_micro, "w_", smem_base_expr="s_lut_raw", threads=threads, lut_budget_bytes=int(eff_plan.lut_sram_bytes))
-            w_params, codec_args = _cuda_codec_params_and_call_args(weight_micro, "w_", "((int64_t)b * N + col) * num_kb + kb", "kb", row_idx_expr="col", ptr_overrides=ptr_ov)
-            codec_fn = f"{kernel_name}_decode_w"
-            extra_h = [_NVRTC_FP16_HELPERS, _FP8_FP4_HELPERS, _FWHT64_HELPER, _WARP_SUM_HELPER, emit_codec_cuda(weight_micro, codec_fn)]
-            call_str = ", ".join([*codec_args, "static_cast<uint32_t>(lane)", "w0", "w1"])
-            k_loop = [
-                f"        const int32_t num_kb = K >> 6; const int64_t a_batch = static_cast<int64_t>(b) * {sa_b}LL;",
-                "        for (int32_t kb = 0; kb < num_kb; ++kb) {",
-                f"            float w0 = 0.0f, w1 = 0.0f; {codec_fn}({call_str}); const int32_t k0 = (kb << 6) + (lane << 1);",
-                f"            #pragma unroll\n            for (int32_t mi = 0; mi < {m_tile}; ++mi) {{",
-                "                const int32_t row = m0 + mi;",
-                "                if (row < M) {",
-                f"                    const int64_t a_row = a_batch + static_cast<int64_t>(row) * {sa_m}LL;",
-                f"                    const float aa = {_load_expr(f'A[a_row + static_cast<int64_t>(k0) * {sa_k}LL]', a_bf16)}, ab = {_load_expr(f'A[a_row + static_cast<int64_t>(k0 + 1) * {sa_k}LL]', a_bf16)};",
-                f"                    acc_r[mi] = {_fma_expr('aa', 'w0', 'acc_r[mi]', c_node.fp_contract)}; acc_r[mi] = {_fma_expr('ab', 'w1', 'acc_r[mi]', c_node.fp_contract)};",
-                "                }",
-                "            }",
-                "        }",
-            ]
-            feats = ["contract_codec_micro_ir", f"c0_codec_gemv:mt{m_tile}", f"codec_bpe:{weight_micro.effective_bpe:.3f}", f"fp:{c_node.fp_contract.value}", *lut_feats, *ep_feats]
-            stage_role, w_pnames = "simt_gemm", tuple(p[1] for p in w_params if p[2] == "ptr")
-        else:
-            w_params, extra_h = [(f"const {b_ty}* __restrict__ B", "B", "ptr")], [_WARP_SUM_HELPER]
-            scalar_loop = [
-                f"            const int64_t b_row = b_batch + static_cast<int64_t>(col) * {sb_n}LL;",
-                "            for (int32_t k = lane; k < K; k += 32) {",
-                f"                const float w = {_load_expr('B[b_row + k]', b_bf16)};",
-                f"                #pragma unroll\n                for (int32_t mi = 0; mi < {m_tile}; ++mi) {{ const int32_t row = m0 + mi; if (row < M) acc_r[mi] = {_fma_expr(_load_expr(f'A[a_batch + static_cast<int64_t>(row) * {sa_m}LL + k]', a_bf16), 'w', 'acc_r[mi]', c_node.fp_contract)}; }}",
-                "            }",
-            ]
-            hdr_ab = f"        const int64_t a_batch = static_cast<int64_t>(b) * {sa_b}LL, b_batch = static_cast<int64_t>(b) * {sb_b}LL;"
-            if a_bf16 and b_bf16:
-                k_loop = [
-                    hdr_ab,
-                    "        if (((K & 7) == 0) && ((reinterpret_cast<uintptr_t>(A + a_batch) & 15ULL) == 0ULL) && ((reinterpret_cast<uintptr_t>(B + b_batch) & 15ULL) == 0ULL)) {",
-                    f"            const uint4* __restrict__ b_row4 = reinterpret_cast<const uint4*>(B + b_batch + static_cast<int64_t>(col) * {sb_n}LL);",
-                    "            for (int32_t k8 = lane; k8 < (K >> 3); k8 += 32) {",
-                    "                const uint4 bv = b_row4[k8];",
-                    "                const float w0 = __uint_as_float(bv.x << 16U), w1 = __uint_as_float(bv.x & 0xFFFF0000U), w2 = __uint_as_float(bv.y << 16U), w3 = __uint_as_float(bv.y & 0xFFFF0000U);",
-                    "                const float w4 = __uint_as_float(bv.z << 16U), w5 = __uint_as_float(bv.z & 0xFFFF0000U), w6 = __uint_as_float(bv.w << 16U), w7 = __uint_as_float(bv.w & 0xFFFF0000U);",
-                    f"                #pragma unroll\n                for (int32_t mi = 0; mi < {m_tile}; ++mi) {{",
-                    "                    const int32_t row = m0 + mi;",
-                    "                    if (row < M) {",
-                    f"                        const uint4 av = reinterpret_cast<const uint4*>(A + a_batch + static_cast<int64_t>(row) * {sa_m}LL)[k8]; float s = acc_r[mi];",
-                    "                        s = fmaf(__uint_as_float(av.x << 16U), w0, s); s = fmaf(__uint_as_float(av.x & 0xFFFF0000U), w1, s); s = fmaf(__uint_as_float(av.y << 16U), w2, s); s = fmaf(__uint_as_float(av.y & 0xFFFF0000U), w3, s);",
-                    "                        s = fmaf(__uint_as_float(av.z << 16U), w4, s); s = fmaf(__uint_as_float(av.z & 0xFFFF0000U), w5, s); s = fmaf(__uint_as_float(av.w << 16U), w6, s); s = fmaf(__uint_as_float(av.w & 0xFFFF0000U), w7, s);",
-                    "                        acc_r[mi] = s;",
-                    "                    }",
-                    "                }",
-                    "            }",
-                    "        } else {", *scalar_loop, "        }",
-                ]
-            else:
-                k_loop = [hdr_ab, *scalar_loop]
-            feats, stage_role, w_pnames = [f"c0_gemv_v4:mt{m_tile}", f"fp:{c_node.fp_contract.value}", *ep_feats], "simt_gemv", ("B",)
-
-        body = [
-            *(["    extern __shared__ uint4 s_lut_raw[];"] if lut_smem else []),
-            "    const int32_t tid = static_cast<int32_t>(threadIdx.x), wid = tid >> 5, lane = tid & 31;",
-            *lut_lines,
-            f"    const int32_t col = static_cast<int32_t>(blockIdx.x) * {n_per_cta} + wid, m0 = static_cast<int32_t>(blockIdx.y) * {m_tile}, b = static_cast<int32_t>(blockIdx.z);",
-            "    if (m0 < M && col < N && b < batch) {",
-            f"        float acc_r[{m_tile}];\n        #pragma unroll\n        for (int32_t mi = 0; mi < {m_tile}; ++mi) acc_r[mi] = 0.0f;",
-            *k_loop,
-            f"        #pragma unroll\n        for (int32_t mi = 0; mi < {m_tile}; ++mi) {{",
-            "            float acc = warp_reduce_sum(acc_r[mi]); const int32_t row = m0 + mi;",
-            "            if (lane == 0 && row < M) {",
-            f"                const int64_t out_idx = static_cast<int64_t>(b) * {so_b}LL + static_cast<int64_t>(row) * {so_m}LL + static_cast<int64_t>(col) * {so_n}LL; (void)out_idx;",
-            *ep_stmts, f"                O[out_idx] = {_store_expr('acc', o_bf16)};",
-            "            }",
-            "        }",
-            "    }",
-        ]
-        return _emit_kernel(
-            kernel_name=kernel_name, params=[(f"const {a_ty}* __restrict__ A", "A", "ptr"), *w_params, (f"{o_ty}* __restrict__ O", "O", "ptr"), *dim_p, *ep_params],
-            body_stmts=body, program_kind=prog.kind, monoid_kind=prog.monoid.combine_kind, epilogue_ops=ep_ops,
-            default_block=(threads, 1, 1), smem_bytes=lut_smem, features=feats, stage_role=stage_role,
-            output_param_names=("O",), weight_param_names=w_pnames, extra_helpers=extra_h,
-            bf16=(a_bf16 or o_bf16 or (b_bf16 and weight_micro is None)), transfer_mode=transfer_mode,
-            tile_config=(("m_tile", m_tile), ("n_per_cta", n_per_cta)),
-        )
-
-    ep_stmts, ep_params, ep_feats = _emit_scalar_epilogue_stmts("acc", scalar_eps, col_expr="col", out_idx_expr="out_idx", res_is_bf16=o_bf16, indent="        ")
-    if has_fwht64:
-        ep0, _, _ = _emit_scalar_epilogue_stmts("acc0", scalar_eps, col_expr="col0", out_idx_expr="out_idx0", res_is_bf16=o_bf16, indent="        ")
-        ep1, _, _ = _emit_scalar_epilogue_stmts("acc1", scalar_eps, col_expr="(col0 + 1)", out_idx_expr="out_idx1", res_is_bf16=o_bf16, indent="        ")
-        body = [
-            "    const int32_t b = static_cast<int32_t>(blockIdx.z), row = static_cast<int32_t>(blockIdx.y) * static_cast<int32_t>(blockDim.y) + static_cast<int32_t>(threadIdx.y);",
-            "    const unsigned int lane = static_cast<unsigned int>(threadIdx.x); const int32_t col0 = static_cast<int32_t>(blockIdx.x) * 64 + static_cast<int32_t>(lane) * 2;",
-            "    if (b >= batch || row >= M) return;",
-            f"    const int64_t a_base = static_cast<int64_t>(b) * {sa_b}LL + static_cast<int64_t>(row) * {sa_m}LL, b_batch = static_cast<int64_t>(b) * {sb_b}LL;",
-            "    float acc0 = 0.0f, acc1 = 0.0f;",
-            "    for (int32_t k = 0; k < K; ++k) {",
-            f"        const float av = {_load_expr(f'A[a_base + static_cast<int64_t>(k) * {sa_k}LL]', a_bf16)};",
-            f"        if (col0 < N) acc0 = {_fma_expr('av', _load_expr(f'B[b_batch + static_cast<int64_t>(col0) * {sb_n}LL + static_cast<int64_t>(k) * {sb_k}LL]', b_bf16), 'acc0', c_node.fp_contract)};",
-            f"        if (col0 + 1 < N) acc1 = {_fma_expr('av', _load_expr(f'B[b_batch + static_cast<int64_t>(col0 + 1) * {sb_n}LL + static_cast<int64_t>(k) * {sb_k}LL]', b_bf16), 'acc1', c_node.fp_contract)};",
-            "    }",
-            f"    if (col0 < N) {{ const int64_t out_idx0 = static_cast<int64_t>(b) * {so_b}LL + static_cast<int64_t>(row) * {so_m}LL + static_cast<int64_t>(col0) * {so_n}LL; (void)out_idx0;",
-            *ep0, "    }",
-            f"    if (col0 + 1 < N) {{ const int64_t out_idx1 = static_cast<int64_t>(b) * {so_b}LL + static_cast<int64_t>(row) * {so_m}LL + static_cast<int64_t>(col0 + 1) * {so_n}LL; (void)out_idx1;",
-            *ep1, "    }",
-            "    fwht64_warp_pair(acc0, acc1, lane);",
-            f"    if (col0 < N) O[static_cast<int64_t>(b) * {so_b}LL + static_cast<int64_t>(row) * {so_m}LL + static_cast<int64_t>(col0) * {so_n}LL] = {_store_expr('acc0', o_bf16)};",
-            f"    if (col0 + 1 < N) O[static_cast<int64_t>(b) * {so_b}LL + static_cast<int64_t>(row) * {so_m}LL + static_cast<int64_t>(col0 + 1) * {so_n}LL] = {_store_expr('acc1', o_bf16)};",
-        ]
-        default_block, smem_bytes = (32, 4, 1), 0
-    else:
-        body = [
-            "    constexpr int TILE = 16; __shared__ float sm_a[TILE][TILE], sm_b[TILE][TILE];",
-            "    const int32_t b = static_cast<int32_t>(blockIdx.z), tx = static_cast<int32_t>(threadIdx.x), ty = static_cast<int32_t>(threadIdx.y);",
-            "    const int32_t row = static_cast<int32_t>(blockIdx.y) * TILE + ty, col = static_cast<int32_t>(blockIdx.x) * TILE + tx, b_row = static_cast<int32_t>(blockIdx.x) * TILE + ty;",
-            "    if (b >= batch) return;",
-            f"    const int64_t a_batch = static_cast<int64_t>(b) * {sa_b}LL, b_batch = static_cast<int64_t>(b) * {sb_b}LL; float acc = 0.0f;",
-            "    for (int32_t k0 = 0; k0 < K; k0 += TILE) {",
-            "        const int32_t ak = k0 + tx;",
-            f"        sm_a[ty][tx] = (row < M && ak < K) ? {_load_expr(f'A[a_batch + static_cast<int64_t>(row) * {sa_m}LL + static_cast<int64_t>(ak) * {sa_k}LL]', a_bf16)} : 0.0f;",
-            f"        sm_b[ty][tx] = (b_row < N && ak < K) ? {_load_expr(f'B[b_batch + static_cast<int64_t>(b_row) * {sb_n}LL + static_cast<int64_t>(ak) * {sb_k}LL]', b_bf16)} : 0.0f;",
-            "        __syncthreads();",
-            f"        #pragma unroll\n        for (int tk = 0; tk < TILE; ++tk) acc = {_fma_expr('sm_a[ty][tk]', 'sm_b[tx][tk]', 'acc', c_node.fp_contract)};",
-            "        __syncthreads();",
-            "    }",
-            "    if (row < M && col < N) {",
-            f"        const int64_t out_idx = static_cast<int64_t>(b) * {so_b}LL + static_cast<int64_t>(row) * {so_m}LL + static_cast<int64_t>(col) * {so_n}LL;",
-            *ep_stmts, f"        O[out_idx] = {_store_expr('acc', o_bf16)};",
-            "    }",
-        ]
-        default_block, smem_bytes = (16, 16, 1), 2 * 16 * 16 * 4
-
-    return _emit_kernel(
-        kernel_name=kernel_name, params=[(f"const {a_ty}* __restrict__ A", "A", "ptr"), (f"const {b_ty}* __restrict__ B", "B", "ptr"), (f"{o_ty}* __restrict__ O", "O", "ptr"), *dim_p, *ep_params],
-        body_stmts=body, program_kind=prog.kind, monoid_kind=prog.monoid.combine_kind, epilogue_ops=ep_ops,
-        default_block=default_block, smem_bytes=smem_bytes, features=["contract_smem_tiled", f"fp:{c_node.fp_contract.value}", *ep_feats],
-        stage_role="simt_gemm", output_param_names=("O",), weight_param_names=("B",),
-        extra_helpers=[_FWHT64_HELPER] if has_fwht64 else (), bf16=(a_bf16 or b_bf16 or o_bf16),
-        transfer_mode=transfer_mode, tile_config=(("has_fwht64", has_fwht64), ("m_tile", 4 if has_fwht64 else 16)),
-    )
 
 
 def _emit_c0_row_reduce_kernel(
@@ -580,10 +367,10 @@ def _emit_c0_row_reduce_kernel(
     n_warps = _plan_num_warps(plan)
     in_bf16 = _atom_is_bf16(prog.inputs[0].primary_atom if prog.inputs else TensorAtom.FP32)
     o_bf16 = _atom_is_bf16(prog.epilogue.out_type.primary_atom if prog.epilogue.out_type else TensorAtom.FP32)
-    id_val, acc_expr, warp_fn, warp_h = {
-        "max": ("-__uint_as_float(0x7F800000U)", "fmaxf(acc, v)", "warp_reduce_max", _WARP_MAX_HELPER),
-        "min": ("__uint_as_float(0x7F800000U)", "fminf(acc, v)", "warp_reduce_min", _WARP_MIN_HELPER),
-    }.get(combine_kind, ("0.0f", "acc + v", "warp_reduce_sum", _WARP_SUM_HELPER))
+    id_val, acc_expr, warp_fn = {
+        "max": ("-__uint_as_float(0x7F800000U)", "fmaxf(acc, v)", "warp_reduce_max"),
+        "min": ("__uint_as_float(0x7F800000U)", "fminf(acc, v)", "warp_reduce_min"),
+    }.get(combine_kind, ("0.0f", "acc + v", "warp_reduce_sum"))
     ep_stmts, ep_params, ep_feats = _emit_scalar_epilogue_stmts("res", ep_ops, col_expr="row", out_idx_expr="out_idx", res_is_bf16=o_bf16, indent="        ")
     body = [
         f"    __shared__ float sm[{n_warps}];",
@@ -603,7 +390,7 @@ def _emit_c0_row_reduce_kernel(
         kernel_name=kernel_name, params=[(f"const {_c_elem_type(in_bf16)}* __restrict__ X", "X", "ptr"), (f"{_c_elem_type(o_bf16)}* __restrict__ O", "O", "ptr"), ("int32_t batch", "batch", "i32"), ("int32_t M", "M", "i32"), ("int32_t K", "K", "i32"), *ep_params],
         body_stmts=body, program_kind=prog.kind, monoid_kind=combine_kind, epilogue_ops=ep_ops,
         default_block=(n_warps * _SM120_WARP_SIZE, 1, 1), smem_bytes=n_warps * 4, features=[f"c0_reduce:{combine_kind}", *ep_feats],
-        stage_role="row_reduce", output_param_names=("O",), extra_helpers=(warp_h,), bf16=(in_bf16 or o_bf16),
+        stage_role="row_reduce", output_param_names=("O",), bf16=(in_bf16 or o_bf16),
         transfer_mode=transfer_mode, tile_config=(("num_warps", n_warps),),
     )
 
@@ -655,7 +442,7 @@ def _emit_c1_welford_kernel(
         default_block=(n_warps * _SM120_WARP_SIZE, 1, 1), smem_bytes=n_warps * 12,
         features=["c1_welford_chan", *(["welford_norm"] if emit_norm else []), *ep_feats], stage_role="welford",
         output_param_names=("out_mean", "out_var", *(["out_norm"] if emit_norm else [])),
-        extra_helpers=(_CHAN_WELFORD_HELPER,), bf16=(in_bf16 or o_bf16), transfer_mode=transfer_mode, tile_config=(("num_warps", n_warps),),
+        bf16=(in_bf16 or o_bf16), transfer_mode=transfer_mode, tile_config=(("num_warps", n_warps),),
     )
 
 
@@ -714,181 +501,7 @@ def _emit_c1_online_lse_kernel(
         default_block=(n_warps * _SM120_WARP_SIZE, 1, 1), smem_bytes=n_warps * 8,
         features=["c1_online_lse", *mod_feats, *c_feats, *ep_feats], stage_role="online_lse",
         output_param_names=("out_lse",), weight_param_names=("W",) if c_node is not None else (),
-        extra_helpers=(_ONLINE_LSE_PAIR_HELPER,), bf16=need_bf16, transfer_mode=transfer_mode, tile_config=(("num_warps", n_warps),),
-    )
-
-
-def _emit_simt_online_softmax_kernel(
-    prog: TileMonoidProgram, ep_ops: tuple[EpilogueOp, ...], kernel_name: str, transfer_mode: str, *,
-    paged: bool, kv_micro: CodecMicroProgram | None = None, plan: ParetoTilePlan | None = None,
-) -> Sm120JitKernelSource:
-    """Unified SIMT warp-level online-softmax attention emitter (dense/paged/dual-view x raw/CodecMicroIR)."""
-    dv_spec = prog.dual_view_kv
-    if dv_spec is not None and not paged and kv_micro is None:
-        from .sm120_tc_jit import lower_tc_dual_view_fa_to_sm120_cuda
-        raw_ly = str(dv_spec.rope_layout).strip().lower()
-        return lower_tc_dual_view_fa_to_sm120_cuda(prog, bq=(int(plan.bm) if plan is not None and int(plan.bm) > 0 else 64), bkv=(int(plan.bk) if plan is not None and int(plan.bk) > 0 else 64), norm_eps=float(dv_spec.norm_eps), rope_style=("interleaved" if raw_ly == "interleaved" else "neox"), save_lse=bool(dict(prog.metadata).get("save_lse", False)), plan=plan, kernel_name=kernel_name)
-    meta: dict[str, Any] = dict(prog.metadata)
-    ep_pd: dict[str, Any] = dict(prog.epilogue.params)
-    dk, dv = int(meta.get("D_k", prog.inputs[0].shape[-1] if prog.inputs else 64)), int(meta.get("D_v", prog.n))
-
-    page_size = num_q_heads = num_kv_heads = gqa_ratio = 1
-    if paged:
-        ind = prog.indirect_domain
-        assert ind is not None and ind.mode == "paged_kv"
-        page_size, num_q_heads = max(1, int(ind.page_size)), max(1, int(meta.get("num_q_heads", 1)))
-        num_kv_heads = max(1, int(meta.get("num_kv_heads", num_q_heads)))
-        if num_q_heads % num_kv_heads != 0:
-            raise ValueError(f"num_q_heads ({num_q_heads}) must be divisible by num_kv_heads ({num_kv_heads})")
-        gqa_ratio = num_q_heads // num_kv_heads
-    if kv_micro is not None and (dk <= 0 or (dk % 64) != 0 or dv <= 0 or (dv % 64) != 0):
-        raise ValueError(f"Codec-fused {'paged_kv' if paged else 'online_softmax'} requires D_k and D_v multiples of 64, got D_k={dk}, D_v={dv}")
-
-    q_bf16 = _atom_is_bf16(prog.inputs[0].primary_atom if len(prog.inputs) > 0 else TensorAtom.FP32)
-    k_bf16 = _atom_is_bf16(prog.inputs[1].primary_atom if len(prog.inputs) > 1 else TensorAtom.FP32)
-    v_bf16 = _atom_is_bf16(prog.inputs[2].primary_atom if len(prog.inputs) > 2 else TensorAtom.FP32)
-    o_bf16 = _atom_is_bf16(prog.epilogue.out_type.primary_atom if prog.epilogue.out_type else TensorAtom.FP32)
-    score_node, sm_pd = _step_params(prog)
-    scale = float(sm_pd.get("scale", 1.0 / math.sqrt(max(1, dk))))
-    softcap = float(sm_pd.get("softcap", meta.get("softcap", 0.0)))
-    has_causal, causal_diag, window_size = _extract_guard_bounds(score_node.guard) if score_node is not None else (bool(meta.get("causal", paged)), 1, int(meta.get("window_size", 0)))
-    has_causal, causal_diag, window_size = bool(sm_pd.get("causal", has_causal)), int(sm_pd.get("causal_diag", causal_diag)), int(sm_pd.get("window_size", window_size))
-    save_lse = bool(ep_pd.get("save_lse", meta.get("save_lse", False)))
-    fp_contract = score_node.fp_contract if score_node is not None else FpContract.FMA_FUSED
-    q_ty, k_ty, v_ty, o_ty = _c_elem_type(q_bf16), _c_elem_type(k_bf16), _c_elem_type(v_bf16), _c_elem_type(o_bf16)
-
-    feats = (
-        ["indirect:paged_kv", f"page_size={page_size}", f"gqa={num_q_heads}:{num_kv_heads}", f"dk={dk}", f"dv={dv}"] if paged
-        else (["c1_online_softmax_codec", f"kv_codec_bpe:{kv_micro.effective_bpe:.3f}", f"dk={dk}", f"dv={dv}"] if kv_micro is not None else ["c1_online_softmax", f"dk={dk}", f"dv={dv}"])
-    )
-    kv_len_var, b_var = ("kv_len", "b_flat") if paged else ("KV_len", "b")
-    bound_stmts = [f"    int32_t k_start = 0, k_end = {kv_len_var};"]
-    if has_causal:
-        bound_stmts.append("    const int32_t c_end = q_idx + ((kv_len >= Q_len) ? (kv_len - Q_len + 1) : 1); if (c_end < k_end) k_end = c_end;" if paged else f"    const int32_t c_end = q_idx + {causal_diag}; if (c_end < k_end) k_end = c_end;")
-        feats.append("causal" if paged else f"causal(diag={causal_diag})")
-    if window_size > 0:
-        bound_stmts.append(f"    const int32_t w_lo = q_idx - {window_size - 1 if paged else window_size}; if (w_lo > k_start) k_start = w_lo;")
-        if not has_causal or not paged:
-            bound_stmts.append(f"    const int32_t w_hi = q_idx + {window_size if paged else (window_size + 1)}; if (w_hi < k_end) k_end = w_hi;")
-        feats.append(f"window({window_size})")
-
-    score_mods: list[str] = []
-    if scale != 1.0:
-        score_mods.append(f"        s *= {_fmt_f32(scale)};"); feats.append(f"scale({scale:g})")
-    if softcap > 0.0:
-        score_mods.append(f"        s = {_fmt_f32(softcap)} * tanhf(s * {_fmt_f32(1.0 / softcap)});"); feats.append(f"softcap({softcap:g})")
-    lse_store = [f"    if (lane == 0U && LSE != nullptr) LSE[static_cast<int64_t>({b_var}) * Q_len + q_idx] = (l_i > 0.0f) ? (m_i + logf(l_i)) : -__uint_as_float(0x7F800000U);"] if save_lse else []
-    if save_lse:
-        feats.append("save_lse")
-
-    extra_h: list[str] = [_WARP_SUM_HELPER]
-    if kv_micro is not None:
-        k_p, k_call = _cuda_codec_params_and_call_args(kv_micro, "K_", "k_blk_idx", "static_cast<int64_t>(kb)")
-        v_p, v_call = _cuda_codec_params_and_call_args(kv_micro, "V_", "v_blk_idx", "static_cast<int64_t>(vb)")
-        kv_params: list[tuple[str, str, str]] = [*k_p, *v_p]
-        codec_fn = f"{kernel_name}_decode_kv"
-        extra_h = [_NVRTC_FP16_HELPERS, _FP8_FP4_HELPERS, _FWHT64_HELPER, _WARP_SUM_HELPER, emit_codec_cuda(kv_micro, codec_fn)]
-        if paged:
-            feats.extend(["paged_kv_codec_micro_ir", f"kv_codec_bpe:{kv_micro.effective_bpe:.3f}"])
-        ep_a, ep_params, ep_feats = _emit_scalar_epilogue_stmts("out_a", ep_ops, col_expr="d0", out_idx_expr="out_idx0", res_is_bf16=o_bf16, indent="        ")
-        ep_b, _, _ = _emit_scalar_epilogue_stmts("out_b", ep_ops, col_expr="d1", out_idx_expr="out_idx1", res_is_bf16=o_bf16, indent="        ")
-        dim_const = f"    constexpr int32_t DK_BLKS = {dk // 64}, DV_BLKS = {dv // 64};"
-        k_cs, v_cs = ", ".join([*k_call, "lane", "ka", "kb_val"]), ", ".join([*v_call, "lane", "va", "vb_val"])
-        k_rb = "phys_row * DK_BLKS" if paged else "(static_cast<int64_t>(b) * KV_len + k_idx) * DK_BLKS"
-        v_rb = "phys_row * DV_BLKS" if paged else "(static_cast<int64_t>(b) * KV_len + k_idx) * DV_BLKS"
-        q_init = [
-            "    float q_a[DK_BLKS], q_b[DK_BLKS], acc_o_a[DV_BLKS], acc_o_b[DV_BLKS];",
-            f"    #pragma unroll\n    for (int32_t kb = 0; kb < DK_BLKS; ++kb) {{ const int32_t d0 = (kb << 6) + static_cast<int32_t>(lane << 1); q_a[kb] = {_load_expr('q_ptr[d0]', q_bf16)}; q_b[kb] = {_load_expr('q_ptr[d0 + 1]', q_bf16)}; }}",
-            "    #pragma unroll\n    for (int32_t vb = 0; vb < DV_BLKS; ++vb) { acc_o_a[vb] = 0.0f; acc_o_b[vb] = 0.0f; }",
-        ]
-        k_dot = [
-            f"        const int64_t k_row_blk = {k_rb}; float dot = 0.0f;",
-            "        #pragma unroll\n        for (int32_t kb = 0; kb < DK_BLKS; ++kb) {",
-            f"            const int64_t k_blk_idx = k_row_blk + kb; float ka = 0.0f, kb_val = 0.0f; {codec_fn}({k_cs});",
-            f"            dot = {_fma_expr('q_a[kb]', 'ka', 'dot', fp_contract)}; dot = {_fma_expr('q_b[kb]', 'kb_val', 'dot', fp_contract)};",
-            "        }",
-        ]
-        v_acc = [
-            f"        const int64_t v_row_blk = {v_rb};",
-            "        #pragma unroll\n        for (int32_t vb = 0; vb < DV_BLKS; ++vb) {",
-            f"            const int64_t v_blk_idx = v_row_blk + vb; float va = 0.0f, vb_val = 0.0f; {codec_fn}({v_cs});",
-            "            acc_o_a[vb] = fmaf(p, va, acc_o_a[vb] * alpha); acc_o_b[vb] = fmaf(p, vb_val, acc_o_b[vb] * alpha);",
-            "        }",
-        ]
-        o_store = [
-            "    #pragma unroll\n    for (int32_t vb = 0; vb < DV_BLKS; ++vb) {",
-            "        const int32_t d0 = (vb << 6) + static_cast<int32_t>(lane << 1), d1 = d0 + 1;",
-            "        float out_a = acc_o_a[vb] * inv_l, out_b = acc_o_b[vb] * inv_l; const int64_t out_idx0 = o_row_off + d0, out_idx1 = o_row_off + d1; (void)out_idx0; (void)out_idx1;",
-            *ep_a, *ep_b, f"        O[out_idx0] = {_store_expr('out_a', o_bf16)}; O[out_idx1] = {_store_expr('out_b', o_bf16)};",
-            "    }",
-        ]
-    else:
-        kn, vn = ("K_cache", "V_cache") if paged else ("K", "V")
-        kv_params = [(f"const {k_ty}* __restrict__ {kn}", kn, "ptr"), (f"const {v_ty}* __restrict__ {vn}", vn, "ptr")]
-        ep_s, ep_params, ep_feats = _emit_scalar_epilogue_stmts("out_val", ep_ops, col_expr="d", out_idx_expr="out_idx", res_is_bf16=o_bf16, indent="            ")
-        dim_const = f"    constexpr int32_t DK_PER_LANE = {max(1, (dk + 31) // 32)}, DV_PER_LANE = {max(1, (dv + 31) // 32)};"
-        k_pe = "K_cache + phys_row * DK" if paged else "k_base + static_cast<int64_t>(k_idx) * DK"
-        v_pe = "V_cache + phys_row * DV" if paged else "v_base + static_cast<int64_t>(k_idx) * DV"
-        q_init = [
-            "    float q_reg[DK_PER_LANE], acc_o[DV_PER_LANE];",
-            f"    #pragma unroll\n    for (int32_t i = 0; i < DK_PER_LANE; ++i) {{ const int32_t d = static_cast<int32_t>(lane) + i * 32; q_reg[i] = (d < DK) ? {_load_expr('q_ptr[d]', q_bf16)} : 0.0f; }}",
-            "    #pragma unroll\n    for (int32_t i = 0; i < DV_PER_LANE; ++i) acc_o[i] = 0.0f;",
-        ]
-        k_dot = [
-            f"        const {k_ty}* k_ptr = {k_pe}; float dot = 0.0f;",
-            f"        #pragma unroll\n        for (int32_t i = 0; i < DK_PER_LANE; ++i) {{ const int32_t d = static_cast<int32_t>(lane) + i * 32; if (d < DK) dot = {_fma_expr('q_reg[i]', _load_expr('k_ptr[d]', k_bf16), 'dot', fp_contract)}; }}",
-        ]
-        v_acc = [
-            f"        const {v_ty}* v_ptr = {v_pe};",
-            f"        #pragma unroll\n        for (int32_t i = 0; i < DV_PER_LANE; ++i) {{ const int32_t d = static_cast<int32_t>(lane) + i * 32; if (d < DV) acc_o[i] = fmaf(p, {_load_expr('v_ptr[d]', v_bf16)}, acc_o[i] * alpha); }}",
-        ]
-        o_store = [
-            "    #pragma unroll\n    for (int32_t i = 0; i < DV_PER_LANE; ++i) {",
-            "        const int32_t d = static_cast<int32_t>(lane) + i * 32;",
-            "        if (d < DV) { float out_val = acc_o[i] * inv_l; const int64_t out_idx = o_row_off + d; (void)out_idx;",
-            *ep_s, f"            O[out_idx] = {_store_expr('out_val', o_bf16)};",
-            "        }",
-            "    }",
-        ]
-
-    params = [
-        (f"const {q_ty}* __restrict__ Q", "Q", "ptr"), *kv_params,
-        *([("const int32_t* __restrict__ block_tables", "block_tables", "ptr"), ("const int32_t* __restrict__ seq_lens", "seq_lens", "ptr")] if paged else []),
-        (f"{o_ty}* __restrict__ O", "O", "ptr"), *([("float* __restrict__ LSE", "LSE", "ptr")] if save_lse else []),
-        *([("int32_t batch_seqs", "batch_seqs", "i32"), ("int32_t Q_len", "Q_len", "i32"), ("int32_t max_pages", "max_pages", "i32")] if paged else [("int32_t batch", "batch", "i32"), ("int32_t Q_len", "Q_len", "i32"), ("int32_t KV_len", "KV_len", "i32")]),
-        *ep_params,
-    ]
-    coord = (
-        [
-            f"    constexpr int32_t PAGE_SIZE = {page_size}, NUM_Q_HEADS = {num_q_heads}, NUM_KV_HEADS = {num_kv_heads}, GQA_RATIO = {gqa_ratio};",
-            "    const int32_t q_idx = static_cast<int32_t>(blockIdx.x), b_flat = static_cast<int32_t>(blockIdx.y); const uint32_t lane = static_cast<uint32_t>(threadIdx.x);",
-            "    const int32_t b_seq = b_flat / NUM_Q_HEADS, h_kv = (b_flat - b_seq * NUM_Q_HEADS) / GQA_RATIO; if (b_seq >= batch_seqs || q_idx >= Q_len) return;",
-            f"    const int32_t kv_len = seq_lens[b_seq]; const int32_t* bt = block_tables + static_cast<int64_t>(b_seq) * max_pages; const {q_ty}* q_ptr = Q + (static_cast<int64_t>(b_flat) * Q_len + q_idx) * DK;",
-        ]
-        if paged else [
-            "    const int32_t q_idx = static_cast<int32_t>(blockIdx.x), b = static_cast<int32_t>(blockIdx.y); const uint32_t lane = static_cast<uint32_t>(threadIdx.x);",
-            f"    if (b >= batch || q_idx >= Q_len) return; const {q_ty}* q_ptr = Q + (static_cast<int64_t>(b) * Q_len + q_idx) * DK;",
-            *([] if kv_micro is not None else [f"    const {k_ty}* k_base = K + static_cast<int64_t>(b) * KV_len * DK; const {v_ty}* v_base = V + static_cast<int64_t>(b) * KV_len * DV;"]),
-        ]
-    )
-    phys_row = ["        const int32_t page_idx = k_idx / PAGE_SIZE, page_off = k_idx - page_idx * PAGE_SIZE; const int64_t phys_row = (static_cast<int64_t>(bt[page_idx]) * NUM_KV_HEADS + h_kv) * PAGE_SIZE + page_off;"] if paged else []
-    body = [
-        f"    constexpr int32_t DK = {dk}, DV = {dv};", dim_const, *coord, *q_init,
-        "    float m_i = -__uint_as_float(0x7F800000U), l_i = 0.0f;", *bound_stmts,
-        "    for (int32_t k_idx = k_start; k_idx < k_end; ++k_idx) {",
-        *phys_row, *k_dot,
-        "        float s = warp_reduce_sum(dot);", *score_mods,
-        "        const float m_new = fmaxf(m_i, s), alpha = (l_i > 0.0f) ? expf(m_i - m_new) : 0.0f, p = expf(s - m_new); l_i = l_i * alpha + p; m_i = m_new;",
-        *v_acc, "    }",
-        f"    const float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f; const int64_t o_row_off = (static_cast<int64_t>({b_var}) * Q_len + q_idx) * DV;",
-        *o_store, *lse_store,
-    ]
-    return _emit_kernel(
-        kernel_name=kernel_name, params=params, body_stmts=body, program_kind=prog.kind, monoid_kind="online_softmax", epilogue_ops=ep_ops,
-        default_block=(32, 1, 1), smem_bytes=0, features=[*feats, *ep_feats], stage_role="simt_paged_softmax" if paged else "simt_softmax",
-        output_param_names=("O", *(["LSE"] if save_lse else [])), extra_helpers=extra_h,
-        bf16=(q_bf16 or o_bf16 or ((k_bf16 or v_bf16) and kv_micro is None)), transfer_mode=transfer_mode,
-        tile_config=(("bm", int(plan.bm)), ("bn", int(plan.bn)), ("bk", int(plan.bk))) if plan is not None else (),
+        bf16=need_bf16, transfer_mode=transfer_mode, tile_config=(("num_warps", n_warps),),
     )
 
 
@@ -940,7 +553,7 @@ def _emit_recurrent_carry(
         epilogue_ops=ep_ops, default_block=(32, 1, 1), smem_bytes=0,
         features=["recurrent_carry:blk64_bf16_i8", f"decay_aware={int(decay_aware)}", f"one_minus_decay={int(one_minus_decay)}", *ep_feats],
         stage_role="recurrent_carry", output_param_names=("out_base", "out_carry_q", "out_carry_sc"),
-        extra_helpers=(_NVRTC_FP16_HELPERS, _WARP_MAX_HELPER, _F16_ENCODE_HELPER), bf16=True, transfer_mode=tx_mode,
+        bf16=True, transfer_mode=tx_mode,
         tile_config=(("block_size", block_size), ("decay_aware", decay_aware), ("one_minus_decay", one_minus_decay)),
     )
 
@@ -1119,62 +732,81 @@ def _emit_indirect_grouped_moe_kernel(
     fp_contract = c_node.fp_contract if c_node is not None else FpContract.FMA_FUSED
     ep_stmts, ep_params, ep_feats = _emit_scalar_epilogue_stmts("val", ep_ops, col_expr="col", out_idx_expr="out_idx", res_is_bf16=o_bf16, indent="        ")
     x_ty, w_ty, o_ty = _c_elem_type(x_bf16), _c_elem_type(w_bf16), _c_elem_type(o_bf16)
-    extra_h: list[str] = [_WARP_SUM_HELPER]
+    extra_h: list[str] = []
     feats = ["indirect:grouped_moe", f"direction:{'backward' if is_bwd else 'forward'}", f"act:{activation}", f"fp:{fp_contract.value}"]
     w_rows_e = "(static_cast<int64_t>(N_out) * 2LL)" if is_gated else "static_cast<int64_t>(N_out)"
 
     if weight_micro is not None:
         codec_fn = f"{kernel_name}_decode_w"
-        extra_h.extend([_NVRTC_FP16_HELPERS, emit_codec_cuda(weight_micro, codec_fn)])
+        extra_h.append(emit_codec_cuda(weight_micro, codec_fn))
         w_params, g_args = _cuda_codec_params_and_call_args(weight_micro, "W_", "blk_idx_gate", "static_cast<int64_t>(kb)")
         _, u_args = _cuda_codec_params_and_call_args(weight_micro, "W_", "blk_idx_up", "static_cast<int64_t>(kb)")
-        feats.extend(["grouped_moe_codec_micro_ir", f"codec_bpe:{weight_micro.effective_bpe:.3f}"])
+        feats.extend(["grouped_moe_codec_micro_ir", f"codec_bpe:{weight_micro.effective_bpe:.3f}", "sparse_2d_tile_tasks"])
         g_cs, u_cs = ", ".join([*g_args, "lane", "wg_a", "wg_b"]), ", ".join([*u_args, "lane", "wu_a", "wu_b"])
         dot_lines = [
             f"    const int32_t n_blocks = K >> 6; const int64_t w_exp_rows = static_cast<int64_t>(e) * {w_rows_e}, w_gate_blk_base = (w_exp_rows + col) * n_blocks;",
             *(["    const int64_t w_up_blk_base = (w_exp_rows + col + N_out) * n_blocks;"] if is_gated else []),
-            "    float acc_gate = 0.0f;" + (" float acc_up = 0.0f;" if is_gated else ""),
+            "    float acc_gate[4] = {0.0f, 0.0f, 0.0f, 0.0f};" + (" float acc_up[4] = {0.0f, 0.0f, 0.0f, 0.0f};" if is_gated else ""),
             "    for (int32_t kb = 0; kb < n_blocks; ++kb) {",
-            f"        const int32_t k0 = (kb << 6) + static_cast<int32_t>(lane << 1); const float xa = {_load_expr('x_row[k0]', x_bf16)}, xb = {_load_expr('x_row[k0 + 1]', x_bf16)};",
+            f"        const int32_t k0 = (kb << 6) + static_cast<int32_t>(lane << 1);",
             f"        const int64_t blk_idx_gate = w_gate_blk_base + kb; float wg_a = 0.0f, wg_b = 0.0f; {codec_fn}({g_cs});",
-            f"        acc_gate = {_fma_expr('xa', 'wg_a', 'acc_gate', fp_contract)}; acc_gate = {_fma_expr('xb', 'wg_b', 'acc_gate', fp_contract)};",
-            *([f"        const int64_t blk_idx_up = w_up_blk_base + kb; float wu_a = 0.0f, wu_b = 0.0f; {codec_fn}({u_cs});", f"        acc_up = {_fma_expr('xa', 'wu_a', 'acc_up', fp_contract)}; acc_up = {_fma_expr('xb', 'wu_b', 'acc_up', fp_contract)};"] if is_gated else []),
+            *([f"        const int64_t blk_idx_up = w_up_blk_base + kb; float wu_a = 0.0f, wu_b = 0.0f; {codec_fn}({u_cs});"] if is_gated else []),
+            "        #pragma unroll",
+            "        for (int r = 0; r < 4; ++r) {",
+            f"            const float xa = {_load_expr('x_rows[r][k0]', x_bf16)}, xb = {_load_expr('x_rows[r][k0 + 1]', x_bf16)};",
+            f"            acc_gate[r] = {_fma_expr('xa', 'wg_a', 'acc_gate[r]', fp_contract)}; acc_gate[r] = {_fma_expr('xb', 'wg_b', 'acc_gate[r]', fp_contract)};",
+            *([f"            acc_up[r] = {_fma_expr('xa', 'wu_a', 'acc_up[r]', fp_contract)}; acc_up[r] = {_fma_expr('xb', 'wu_b', 'acc_up[r]', fp_contract)};"] if is_gated else []),
+            "        }",
             "    }",
         ]
     else:
         w_params = [(f"const {w_ty}* __restrict__ W", "W", "ptr")]
+        feats.append("sparse_2d_tile_tasks")
         dot_lines = [
             f"    const int64_t w_exp_rows = static_cast<int64_t>(e) * {w_rows_e}; const {w_ty}* w_gate = W + (w_exp_rows + col) * K;",
             *([f"    const {w_ty}* w_up = W + (w_exp_rows + col + N_out) * K;"] if is_gated else []),
-            "    float acc_gate = 0.0f;" + (" float acc_up = 0.0f;" if is_gated else ""),
+            "    float acc_gate[4] = {0.0f, 0.0f, 0.0f, 0.0f};" + (" float acc_up[4] = {0.0f, 0.0f, 0.0f, 0.0f};" if is_gated else ""),
             "    for (int32_t k = static_cast<int32_t>(lane); k < K; k += 32) {",
-            f"        const float xv = {_load_expr('x_row[k]', x_bf16)}; acc_gate = {_fma_expr('xv', _load_expr('w_gate[k]', w_bf16), 'acc_gate', fp_contract)};",
-            *([f"        acc_up = {_fma_expr('xv', _load_expr('w_up[k]', w_bf16), 'acc_up', fp_contract)};"] if is_gated else []),
+            f"        const float wg = {_load_expr('w_gate[k]', w_bf16)};" + (f" const float wu = {_load_expr('w_up[k]', w_bf16)};" if is_gated else ""),
+            "        #pragma unroll",
+            "        for (int r = 0; r < 4; ++r) {",
+            f"            const float xv = {_load_expr('x_rows[r][k]', x_bf16)}; acc_gate[r] = {_fma_expr('xv', 'wg', 'acc_gate[r]', fp_contract)};",
+            *([f"            acc_up[r] = {_fma_expr('xv', 'wu', 'acc_up[r]', fp_contract)};"] if is_gated else []),
+            "        }",
             "    }",
         ]
 
     act_e = {
-        "swiglu": "(acc_gate / (1.0f + expf(-acc_gate))) * acc_up",
-        "geglu": "(0.5f * acc_gate * (1.0f + tanhf(0.7978845608f * (acc_gate + 0.044715f * acc_gate * acc_gate * acc_gate)))) * acc_up",
-        "silu": "acc_gate / (1.0f + expf(-acc_gate))",
-        "gelu": "0.5f * acc_gate * (1.0f + tanhf(0.7978845608f * (acc_gate + 0.044715f * acc_gate * acc_gate * acc_gate)))",
-        "relu": "fmaxf(acc_gate, 0.0f)",
-    }.get(activation, "acc_gate")
-    store_st = ("        atomicAdd_bf16(&O[out_idx], val);" if o_bf16 else "        atomicAdd(&O[out_idx], val);") if is_bwd else f"        O[out_idx] = {_store_expr('val', o_bf16)};"
+        "swiglu": "(ag / (1.0f + expf(-ag))) * au",
+        "geglu": "(0.5f * ag * (1.0f + tanhf(0.7978845608f * (ag + 0.044715f * ag * ag * ag)))) * au",
+        "silu": "ag / (1.0f + expf(-ag))",
+        "gelu": "0.5f * ag * (1.0f + tanhf(0.7978845608f * (ag + 0.044715f * ag * ag * ag)))",
+        "relu": "fmaxf(ag, 0.0f)",
+    }.get(activation, "ag")
+    store_st = ("            atomicAdd_bf16(&O[out_idx], val);" if o_bf16 else "            atomicAdd(&O[out_idx], val);") if is_bwd else f"            O[out_idx] = {_store_expr('val', o_bf16)};"
     params = [
         (f"const {x_ty}* __restrict__ X", "X", "ptr"), *w_params,
-        ("const int32_t* __restrict__ expert_offsets", "expert_offsets", "ptr"), ("const int32_t* __restrict__ token_indices", "token_indices", "ptr"),
+        ("const int32_t* __restrict__ tile_tasks", "tile_tasks", "ptr"), ("const int32_t* __restrict__ token_indices", "token_indices", "ptr"),
         (f"{o_ty}* __restrict__ O", "O", "ptr"), ("int32_t num_experts", "num_experts", "i32"), ("int32_t K", "K", "i32"), ("int32_t N_out", "N_out", "i32"), *ep_params,
     ]
     body = [
-        "    const int32_t col = static_cast<int32_t>(blockIdx.x), local_t = static_cast<int32_t>(blockIdx.y) * static_cast<int32_t>(blockDim.y) + static_cast<int32_t>(threadIdx.y), e = static_cast<int32_t>(blockIdx.z);",
-        "    const uint32_t lane = static_cast<uint32_t>(threadIdx.x); if (e >= num_experts || col >= N_out) return;",
-        "    const int32_t start = expert_offsets[e], end = expert_offsets[e + 1], slot = start + local_t; if (slot >= end) return;",
-        f"    const int32_t tok_id = (token_indices != nullptr) ? token_indices[slot] : slot; const {x_ty}* x_row = X + static_cast<int64_t>({'slot' if is_bwd else 'tok_id'}) * K;",
+        "    const int32_t task_id = static_cast<int32_t>(blockIdx.x); const uint32_t lane = static_cast<uint32_t>(threadIdx.x);",
+        "    const int32_t e = tile_tasks[task_id * 4 + 0], m_start = tile_tasks[task_id * 4 + 1], m_len = tile_tasks[task_id * 4 + 2], col = tile_tasks[task_id * 4 + 3] + static_cast<int32_t>(threadIdx.y);",
+        "    if (e < 0 || e >= num_experts || col >= N_out || m_len <= 0) return;",
+        f"    const {x_ty}* x_rows[4]; int32_t tok_ids[4];",
+        "    #pragma unroll",
+        "    for (int r = 0; r < 4; ++r) {",
+        "        const int32_t slot = m_start + ((r < m_len) ? r : 0);",
+        "        tok_ids[r] = (token_indices != nullptr) ? token_indices[slot] : slot;",
+        f"        x_rows[r] = X + static_cast<int64_t>({'slot' if is_bwd else 'tok_ids[r]'}) * K;",
+        "    }",
         *dot_lines,
-        "    acc_gate = warp_reduce_sum(acc_gate);" + (" acc_up = warp_reduce_sum(acc_up);" if is_gated else ""),
-        f"    if (lane == 0U) {{ const int64_t out_idx = static_cast<int64_t>({'tok_id' if is_bwd else 'slot'}) * N_out + col; (void)out_idx; float val = {act_e};",
-        *ep_stmts, store_st, "    }",
+        "    #pragma unroll",
+        "    for (int r = 0; r < 4; ++r) {",
+        "        const float ag = warp_reduce_sum(acc_gate[r]);" + (" const float au = warp_reduce_sum(acc_up[r]);" if is_gated else ""),
+        f"        if (lane == 0U && r < m_len) {{ const int64_t out_idx = static_cast<int64_t>({'tok_ids[r]' if is_bwd else '(m_start + r)'}) * N_out + col; (void)out_idx; float val = {act_e};",
+        *ep_stmts, store_st, "        }",
+        "    }",
     ]
     w_pnames = tuple(p[1] for p in params if p[2] == "ptr" and (p[1].startswith("w_") or p[1] in ("W", "W_gate", "W_up")))
     return _emit_kernel(
@@ -1273,11 +905,7 @@ def _emit_per_row_i8_pack_kernel(
 ) -> Sm120JitKernelSource:
     """Emit shared SM120 per-row INT8 / ternary / mixed-radix / FWHT64 / outlier-split kernel with explicit SX (+ O_hi) outputs."""
     is_tern = q_a_max == 1
-    extra_h: list[str] = [*extra_helpers, _WARP_SUM_HELPER]
-    if not is_tern:
-        extra_h.append(_WARP_MAX_HELPER)
-    if has_fwht:
-        extra_h.append(_emit_fwht64_helper(_SM120_FULL_WARP_XOR_MASKS_ASC))
+    extra_h: list[str] = list(extra_helpers)
     ep_stmts, ep_params, ep_feats = _emit_scalar_epilogue_stmts("_ev", scalar_eps, col_expr="_c", out_idx_expr="_oidx", res_is_bf16=False, indent=" ")
     ep_body = " ".join(s.strip() for s in ep_stmts)
     ep_ptr_binds = tuple((p[1], "ep_in", str(i)) for i, p in enumerate(ep_params) if p[2] == "ptr")
@@ -1473,7 +1101,7 @@ def _emit_rms_norm_kernel(
             body_stmts=body, program_kind=prog.kind, monoid_kind=prog.monoid.combine_kind, epilogue_ops=ep_ops,
             default_block=(n_warps * _SM120_WARP_SIZE, 1, 1), smem_bytes=0, features=["rms_norm_bwd", f"gemma_offset={int(gemma_offset)}", *ep_feats],
             stage_role="rms_norm", output_param_names=("dX", "dW"), weight_param_names=("W",),
-            extra_helpers=(_WARP_SUM_HELPER,), bf16=(in_bf16 or w_bf16 or o_bf16), atomic_bf16=o_bf16,
+            bf16=(in_bf16 or w_bf16 or o_bf16), atomic_bf16=o_bf16,
             transfer_mode=transfer_mode, tile_config=(("num_warps", n_warps),),
         )
 
@@ -1496,13 +1124,6 @@ def _emit_rms_norm_kernel(
     ep0_stmts, _, _ = _emit_scalar_epilogue_stmts("v0", scalar_eps, col_expr="c0", out_idx_expr="(row_off + c0)", res_is_bf16=o_bf16, indent="        ")
     ep1_stmts, _, _ = _emit_scalar_epilogue_stmts("v1", scalar_eps, col_expr="c1", out_idx_expr="(row_off + c1)", res_is_bf16=o_bf16, indent="        ")
     o_ty = "int8_t" if quant_mode == "i8" else ("uint8_t" if quant_mode == "fp8" else _c_elem_type(o_bf16))
-    extra_h: list[str] = [_WARP_SUM_HELPER]
-    if has_fwht64:
-        extra_h.append(_emit_fwht64_helper(_SM120_FULL_WARP_XOR_MASKS_ASC))
-    if quant_mode in ("i8", "fp8"):
-        extra_h.append(_WARP_MAX_HELPER)
-    if quant_mode == "fp8":
-        extra_h.append(_FP8_ENCODE_HELPER)
     body = [
         f"    __shared__ float sm_ss[{n_warps}], sm_rstd;", *row_hdr, "    float ss = 0.0f;",
         f"    for (int32_t c = tid; c < dim; c += static_cast<int32_t>(blockDim.x)) {{ const float xv = {_load_expr('X[row_off + c]', in_bf16)}; ss = fmaf(xv, xv, ss); }}",
@@ -1518,26 +1139,20 @@ def _emit_rms_norm_kernel(
             "    }",
         ])
     else:
-        body.append("    const int32_t num_warps = static_cast<int32_t>(blockDim.x) >> 5, n_blk64 = (dim + 63) >> 6;")
-        if quant_mode in ("i8", "fp8"):
-            sc_off = emit_tail_scale_offset_c_expr("total_elems", elem_bytes=1, align=tail_scale_offset_bytes(1, elem_bytes=1, align=TAIL_SCALE_ALIGN_BYTES))
-            body.append(f"    const int64_t total_elems = static_cast<int64_t>(rows) * dim, scale_byte_off = {sc_off}, total_scale_blks = total_elems >> 6; float* o_scales = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(O) + scale_byte_off);")
-        body.extend([
-            "    for (int32_t blk = warp; blk < n_blk64; blk += num_warps) {",
-            "        const int32_t c0 = (blk << 6) + (lane << 1), c1 = c0 + 1;",
-            f"        float v0 = (c0 < dim) ? ({_load_expr('X[row_off + c0]', in_bf16)} * rstd * {_w_expr('c0')}) : 0.0f, v1 = (c1 < dim) ? ({_load_expr('X[row_off + c1]', in_bf16)} * rstd * {_w_expr('c1')}) : 0.0f;",
-            *([f"        if (c0 < dim) {{ {' '.join(s.strip() for s in ep0_stmts)} }} if (c1 < dim) {{ {' '.join(s.strip() for s in ep1_stmts)} }}"] if scalar_eps else []),
-            *(["        fwht64_warp_pair(v0, v1, static_cast<unsigned int>(lane));"] if has_fwht64 else []),
-            *(_emit_blk64_quant_store(quant_mode, cols_var="dim") if quant_mode in ("i8", "fp8") else [f"        if (c0 < dim) O[row_off + c0] = {_store_expr('v0', o_bf16)}; if (c1 < dim) O[row_off + c1] = {_store_expr('v1', o_bf16)};"]),
-            "    }",
-        ])
+        body.append("    const int32_t num_warps = static_cast<int32_t>(blockDim.x) >> 5, n_blk64 = (dim + 63) >> 6; const int64_t total_elems = static_cast<int64_t>(rows) * dim;")
+        body.extend(_emit_blk64_row_transform_loop(
+            cols_var="dim",
+            eval_pair_stmts=[f"        float v0 = (c0 < dim) ? ({_load_expr('X[row_off + c0]', in_bf16)} * rstd * {_w_expr('c0')}) : 0.0f, v1 = (c1 < dim) ? ({_load_expr('X[row_off + c1]', in_bf16)} * rstd * {_w_expr('c1')}) : 0.0f;"],
+            scalar_eps=scalar_eps, ep0_stmts=ep0_stmts, ep1_stmts=ep1_stmts,
+            has_fwht64=has_fwht64, rad_mask=rad_mask, quant_mode=quant_mode, o_bf16=o_bf16,
+        ))
     return _emit_kernel(
         kernel_name=kernel_name, params=[(f"const {_c_elem_type(in_bf16)}* __restrict__ X", "X", "ptr"), (f"const {_c_elem_type(w_bf16)}* __restrict__ W", "W", "ptr"), (f"{o_ty}* __restrict__ O", "O", "ptr"), ("int32_t rows", "rows", "i32"), ("int32_t dim", "dim", "i32"), *ep_params],
         body_stmts=body, program_kind=prog.kind, monoid_kind=prog.monoid.combine_kind, epilogue_ops=ep_ops,
         default_block=(n_warps * _SM120_WARP_SIZE, 1, 1), smem_bytes=0,
         features=["rms_norm", f"gemma_offset={int(gemma_offset)}", f"quant={quant_mode}", *(["ep:fwht64"] if has_fwht64 else []), *ep_feats],
         stage_role="rms_norm", output_param_names=("O",), weight_param_names=("W",),
-        extra_helpers=extra_h, bf16=(in_bf16 or w_bf16 or o_bf16), transfer_mode=transfer_mode, tile_config=(("num_warps", n_warps),),
+        bf16=(in_bf16 or w_bf16 or o_bf16), transfer_mode=transfer_mode, tile_config=(("num_warps", n_warps),),
     )
 
 
@@ -1611,36 +1226,24 @@ def _emit_pointwise_kernel(
     if has_fwht64 or quant_mode != "none":
         ep0_stmts, ep_params, ep_feats = _emit_scalar_epilogue_stmts("v0", scalar_eps, col_expr="c0", out_idx_expr="(row_off + c0)", res_is_bf16=o_bf16, indent="        ")
         ep1_stmts, _, _ = _emit_scalar_epilogue_stmts("v1", scalar_eps, col_expr="c1", out_idx_expr="(row_off + c1)", res_is_bf16=o_bf16, indent="        ")
-        extra_h: list[str] = [
-            *([_emit_fwht64_helper(_SM120_FULL_WARP_XOR_MASKS_ASC)] if has_fwht64 else []),
-            *([_WARP_MAX_HELPER] if quant_mode in ("i8", "fp8") else []),
-            *([_FP8_ENCODE_HELPER] if quant_mode == "fp8" else []),
-        ]
         body = [
             "    const int32_t row = static_cast<int32_t>(blockIdx.x); if (row >= rows || cols <= 0) return;",
             "    const int32_t tid = static_cast<int32_t>(threadIdx.x), warp = tid >> 5, lane = tid & 31, num_warps = static_cast<int32_t>(blockDim.x) >> 5;",
             "    const int64_t row_off = static_cast<int64_t>(row) * cols, total_elems = static_cast<int64_t>(rows) * cols;",
             "    const int32_t n_blk64 = (cols + 63) >> 6;",
+            *_emit_blk64_row_transform_loop(
+                cols_var="cols",
+                eval_pair_stmts=[f"        float v0 = (c0 < cols) ? ({_pw_eval('row_off', 'c0')}) : 0.0f, v1 = (c1 < cols) ? ({_pw_eval('row_off', 'c1')}) : 0.0f;"],
+                scalar_eps=scalar_eps, ep0_stmts=ep0_stmts, ep1_stmts=ep1_stmts,
+                has_fwht64=has_fwht64, rad_mask=rad_mask, quant_mode=quant_mode, o_bf16=o_bf16,
+            ),
         ]
-        if quant_mode in ("i8", "fp8"):
-            sc_off = emit_tail_scale_offset_c_expr("total_elems", elem_bytes=1, align=tail_scale_offset_bytes(1, elem_bytes=1, align=TAIL_SCALE_ALIGN_BYTES))
-            body.append(f"    const int64_t scale_byte_off = {sc_off}, total_scale_blks = total_elems >> 6; float* o_scales = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(O) + scale_byte_off);")
-        body.extend([
-            "    for (int32_t blk = warp; blk < n_blk64; blk += num_warps) {",
-            "        const int32_t c0 = (blk << 6) + (lane << 1), c1 = c0 + 1;",
-            f"        float v0 = (c0 < cols) ? ({_pw_eval('row_off', 'c0')}) : 0.0f, v1 = (c1 < cols) ? ({_pw_eval('row_off', 'c1')}) : 0.0f;",
-            *([f"        if (c0 < cols) {{ {' '.join(s.strip() for s in ep0_stmts)} }} if (c1 < cols) {{ {' '.join(s.strip() for s in ep1_stmts)} }}"] if scalar_eps else []),
-            *([f"        if (({rad_mask}ULL >> (static_cast<unsigned int>(lane) << 1)) & 1ULL) v0 = -v0; if (({rad_mask}ULL >> ((static_cast<unsigned int>(lane) << 1) + 1U)) & 1ULL) v1 = -v1;"] if (has_fwht64 and rad_mask) else []),
-            *(["        fwht64_warp_pair(v0, v1, static_cast<unsigned int>(lane));"] if has_fwht64 else []),
-            *(_emit_blk64_quant_store(quant_mode, cols_var="cols") if quant_mode in ("i8", "fp8") else [f"        if (c0 < cols) O[row_off + c0] = {_store_expr('v0', o_bf16)}; if (c1 < cols) O[row_off + c1] = {_store_expr('v1', o_bf16)};"]),
-            "    }",
-        ])
         ep_ptr_b = tuple((p[1], "ep_in", str(i)) for i, p in enumerate(ep_params) if p[2] == "ptr")
         return _emit_kernel(
             kernel_name=kernel_name, params=[(f"const {in_ty}* __restrict__ A", "A", "ptr"), *([(f"const {in_ty}* __restrict__ B", "B", "ptr")] if is_binary else []), (f"{o_ty}* __restrict__ O", "O", "ptr"), ("int32_t rows", "rows", "i32"), ("int32_t cols", "cols", "i32"), *ep_params],
             body_stmts=body, program_kind=prog.kind, monoid_kind=prog.monoid.combine_kind, epilogue_ops=ep_ops,
             default_block=(n_warps * _SM120_WARP_SIZE, 1, 1), smem_bytes=0, features=[f"pointwise:{raw_op}", f"quant={quant_mode}", *(["ep:fwht64"] if has_fwht64 else []), *ep_feats],
-            stage_role="pointwise", output_param_names=("O",), extra_helpers=extra_h, bf16=(in_bf16 or o_bf16),
+            stage_role="pointwise", output_param_names=("O",), bf16=(in_bf16 or o_bf16),
             transfer_mode=transfer_mode, tile_config=(("num_warps", n_warps),),
             launch_grid=(max(1, int(prog.batch * prog.m)), 1, 1),
             ptr_bindings=(("A", "in_edge", "0"), *((("B", "in_edge", "1"),) if is_binary else ()), ("O", "out_edge", "0"), *ep_ptr_b),
@@ -1723,7 +1326,6 @@ def _emit_repr_convert_kernel(
         al = tail_scale_offset_bytes(1, elem_bytes=1, align=TAIL_SCALE_ALIGN_BYTES)
         sc_off_e = emit_tail_scale_offset_c_expr("(static_cast<int64_t>(rows) * cols)", elem_bytes=1, align=al)
         nv4_off_e = emit_tail_scale_offset_c_expr("((static_cast<int64_t>(rows) * cols) >> 1)", elem_bytes=1, align=al)
-        rc_ex_h: list[str] = [*([_FP8_FP4_HELPERS] if src_cod in ("fp8", "nvfp4") else []), *([_NVFP4_ENCODE_HELPER] if src_nv4 else [])]
         if src_pr_i8:
             ev = lambda ro, c: f"(static_cast<float>(X[{ro} + {c}]) * SX_IN[row])"
         elif src_cod == "i8":
@@ -1740,15 +1342,8 @@ def _emit_repr_convert_kernel(
             in_params=in_p, in_ptr_bindings=in_b, dim_param="cols",
             eval_val_expr=ev, features=[f"repr_convert:{src_basis}_{src_cod}_to_{dst_basis}_{dst_cod}"],
             stage_role="repr_convert", bf16=(src_cod == "bf16"), transfer_mode=transfer_mode,
-            extra_helpers=rc_ex_h, rad_sign_mask=rad_mask,
+            rad_sign_mask=rad_mask,
         )
-    extra_h: list[str] = [
-        *([_FP8_FP4_HELPERS] if src_cod in ("fp8", "nvfp4") else []),
-        *([_FP8_ENCODE_HELPER] if dst_cod == "fp8" else []),
-        *([_NVFP4_ENCODE_HELPER] if (src_nv4 or dst_nv4) else []),
-        *([_emit_fwht64_helper(_SM120_FULL_WARP_XOR_MASKS_ASC)] if do_fwht else []),
-        *([_WARP_MAX_HELPER] if (dst_q and not is_id) else []),
-    ]
     body = [
         "    const int32_t row = static_cast<int32_t>(blockIdx.x); if (row >= rows || cols <= 0) return;",
         "    const int32_t tid = static_cast<int32_t>(threadIdx.x), warp = tid >> 5, lane = tid & 31, num_warps = static_cast<int32_t>(blockDim.x) >> 5;",
@@ -1828,7 +1423,7 @@ def _emit_repr_convert_kernel(
         body_stmts=body, program_kind=prog.kind, monoid_kind=prog.monoid.combine_kind, epilogue_ops=ep_ops,
         default_block=(n_warps * _SM120_WARP_SIZE, 1, 1), smem_bytes=0,
         features=[f"repr_convert:{src_basis}_{src_cod}_to_{dst_basis}_{dst_cod}", *(["fwht64"] if do_fwht else []), *ep_feats],
-        stage_role="repr_convert", output_param_names=("O",), extra_helpers=extra_h,
+        stage_role="repr_convert", output_param_names=("O",),
         bf16=("bf16" in (src_cod, dst_cod)), transfer_mode=transfer_mode, tile_config=(("num_warps", n_warps),),
         ptr_bindings=rc_pbinds,
     )
@@ -1843,6 +1438,9 @@ def lower_tile_monoid_to_sm120_cuda(
     eff_plan = plan if plan is not None else prog.selected_plan
     weight_codec = weight_codec if weight_codec is not None else getattr(prog, "weight_codec", None)
     kv_codec = kv_codec if kv_codec is not None else getattr(prog, "kv_codec", None)
+    from dataclasses import replace as _rpl
+    from .tile_monoid_ir import reject_dense_int8_materialization
+    reject_dense_int8_materialization(_rpl(prog, weight_codec=weight_codec, kv_codec=kv_codec))
     eff_skip_fwht = bool(skip_fwht or bool(dict(prog.metadata).get("skip_fwht", False)) or resolve_canonical_epilogue(prog).skip_fwht)
     type_check_program(prog, skip_fwht=eff_skip_fwht, weight_codec=weight_codec, kv_codec=kv_codec)
     eff_eps = _collect_effective_epilogues(prog, epilogue_ops)
@@ -1868,8 +1466,7 @@ def lower_tile_monoid_to_sm120_cuda(
         if ind_mode == IndirectMode.GROUPED_MOE:
             return _emit_indirect_grouped_moe_kernel(prog, eff_eps, kname, tx_mode, weight_micro=weight_micro, plan=eff_plan)
         if ind_mode == IndirectMode.PAGED_KV:
-            if mon_enum == MonoidKind.C1_ONLINE_SOFTMAX:
-                return _emit_simt_online_softmax_kernel(prog, eff_eps, kname, tx_mode, paged=True, kv_micro=kv_micro, plan=eff_plan)
+            raise ValueError(f"SM120 paged_kv attention ({prog.name!r}) lowers exclusively via canonical SM120_TC_FA in sm120_tc_jit.py")
         elif ind_mode == IndirectMode.RAGGED_EP:
             return _emit_indirect_ragged_ep_kernel(prog, eff_eps, kname, tx_mode, plan=eff_plan)
         else:
@@ -1891,7 +1488,7 @@ def lower_tile_monoid_to_sm120_cuda(
         return _emit_pointwise_kernel(prog, eff_eps, kname, tx_mode, plan=eff_plan)
 
     if mon_enum == MonoidKind.C1_ONLINE_SOFTMAX:
-        return _emit_simt_online_softmax_kernel(prog, eff_eps, kname, tx_mode, paged=False, kv_micro=kv_micro, plan=eff_plan)
+        raise ValueError(f"SM120 online_softmax ({prog.name!r}) lowers exclusively via canonical SM120_TC_FA in sm120_tc_jit.py")
     if mon_enum == MonoidKind.C1_WELFORD:
         return _emit_c1_welford_kernel(prog, eff_eps, kname, tx_mode, plan=eff_plan)
     if mon_enum == MonoidKind.C1_ONLINE_LSE:
@@ -1905,7 +1502,7 @@ def lower_tile_monoid_to_sm120_cuda(
     if mon_enum == MonoidKind.C0_ADD:
         contract = next((n for n in prog.fold.body if isinstance(n, ContractNode)), None)
         if contract is not None:
-            return _emit_contract_c0_kernel(prog, contract, eff_eps, kname, tx_mode, weight_micro=weight_micro, plan=eff_plan)
+            raise ValueError(f"SM120 C0 contractions ({prog.name!r}) lower exclusively via canonical SM120_TC_JIT_UNSPLIT/SPLITK in sm120_tc_jit.py")
         if not ((prog_kind != "vector") and (prog_kind.startswith("reduce") or prog_kind in _EXPLICIT_ROW_REDUCE_KINDS or map_expr_kind in _EXPLICIT_ROW_REDUCE_KINDS)):
             raise ValueError(f"Refusing to silently lower non-reduction program {prog.name!r} (kind={prog.kind!r}, map_expr={map_expr_kind!r}) as C0 row-sum reduction")
         return _emit_c0_row_reduce_kernel(prog, "sum", eff_eps, kname, tx_mode, plan=eff_plan)
@@ -1979,10 +1576,10 @@ def get_default_sm120_jit_cache() -> Sm120JitCache:
 
 def emit_sm120_wire_codec_kernels(wire_codec: str | CodecExpr, *, page_bytes: int = 4096, skip_fwht: bool = False) -> tuple[Sm120JitKernelSource, Sm120JitKernelSource]:
     """Emit SM120 CUDA wire-page pack & unpack kernels purely from ``CodecMicroIR`` + ``codec_page_layout``."""
-    from .codec_algebra import CodecExpr as _CE, codec_expr_to_wire_codec_name, infer_wire_codec_expr
+    from .codec_algebra import CodecExpr as _CE, codec_expr_tag, parse_codec_expr
     from .codec_micro_ir import codec_page_layout, emit_codec_page_pack_cuda, emit_codec_page_unpack_cuda
-    expr = wire_codec if isinstance(wire_codec, _CE) else infer_wire_codec_expr(str(wire_codec))
-    wname = _sanitize_ident(codec_expr_to_wire_codec_name(expr))
+    expr = wire_codec if isinstance(wire_codec, _CE) else parse_codec_expr(str(wire_codec))
+    wname = _sanitize_ident(codec_expr_tag(expr))
     bpp = int(codec_page_layout(expr, page_bytes=page_bytes).blocks_per_page)
 
     def _mk(role: str, params: list[tuple[str, str, str]], dev_fn: str, out_n: str, blk_lines: list[str]) -> Sm120JitKernelSource:

@@ -48,8 +48,8 @@ def is_compressed_wire_codec(wire_codec: str) -> bool:
         return False
     if wc in WIRE_CODEC_PAGE_SPEC:
         return True
-    from .codec_algebra import codec_expr_structure, effective_bpe, infer_wire_codec_expr
-    expr = infer_wire_codec_expr(wc)
+    from .codec_algebra import codec_expr_structure, effective_bpe, parse_codec_expr
+    expr = parse_codec_expr(wc)
     return float(effective_bpe(expr)) < 16.0 and not codec_expr_structure(expr).requires_aot
 
 
@@ -62,9 +62,9 @@ def resolve_wire_page_spec(wire_codec: str, page_bytes: int = MESH_PAGE_BYTES) -
         return (max(1, page_bytes // 128), 128, 0, 16.0)
     if wc in ("fp32", "f32", "float32"):
         return (max(1, page_bytes // 256), 256, 0, 32.0)
-    from .codec_algebra import infer_wire_codec_expr
+    from .codec_algebra import parse_codec_expr
     from .codec_micro_ir import codec_page_layout
-    lay = codec_page_layout(infer_wire_codec_expr(wc), page_bytes=page_bytes)
+    lay = codec_page_layout(parse_codec_expr(wc), page_bytes=page_bytes)
     sc_off = next((off for nm, _dt, _bb, off, _al in lay.stream_specs if "scale" in nm), 0)
     return (lay.blocks_per_page, lay.block_bytes, sc_off, lay.effective_bpe)
 
@@ -97,8 +97,22 @@ MG_OP_OPT_ADAMW = 119; MG_OP_INKLING2_SPLIT_ATTN_FWD = 120; MG_OP_INKLING2_SPLIT
 MG_OP_VOCAB_BOLTZMANN_SAMPLE = 123; MG_OP_LOGITS_STATS_SAMPLE = 124; MG_OP_OPT_MUON_NS = 125; MG_OP_PAGED_TOPP_AGCACHE = 126
 MG_OP_GRAPH_SINKHORN_COMPARE = 127; MG_OP_AIR_KERNEL = 128; MG_OP_UNIFORM_PORT_STATS = 129
 
-# 2. Factorized 32-bit CodecDescriptor
+# 2. Canonical Quantization Constants, Single AtomSpec Registry & Factorized 32-bit CodecDescriptor
 CODEC_DESC_MAGIC: int = 1 << 31
+RAD_SIGN_MASK64: int = 0x965A3C69A5C3695A
+
+LLOYD_MAX_G16_MAG: tuple[float, ...] = (0.1284, 0.3881, 0.6568, 0.9424, 1.2562, 1.6180, 2.0690, 2.7326)
+LLOYD_MAX_G16_MID: tuple[float, ...] = tuple(round(0.5 * (a + b), 4) for a, b in zip(LLOYD_MAX_G16_MAG[:-1], LLOYD_MAX_G16_MAG[1:]))
+LLOYD_MAX_G16: tuple[float, ...] = tuple(-x for x in reversed(LLOYD_MAX_G16_MAG)) + LLOYD_MAX_G16_MAG
+LLOYD_MAX_G4_MAG: tuple[float, ...] = (0.4528, 1.5104)
+LLOYD_MAX_G4_MID: float = 0.9816
+LLOYD_MAX_G4: tuple[float, ...] = (-1.5104, -0.4528, 0.4528, 1.5104)
+FP4_E2M1_MAG: tuple[float, ...] = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
+FP4_E2M1_MID: tuple[float, ...] = (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)
+FP4_E2M1_LUT: tuple[float, ...] = FP4_E2M1_MAG + tuple(-x for x in FP4_E2M1_MAG)
+FP4_E2M1_PACKED_2X_U32: int = 0xC8643210
+STREAM_LUT2_I8_DEFAULT: tuple[int, int, int, int] = (-127, -38, 38, 127)
+DYADIC_LUT2_I8: tuple[int, int, int, int] = (-64, 0, 32, 64)
 
 
 class AtomId(IntEnum):
@@ -122,11 +136,71 @@ class LutKind(IntEnum):
     NONE = 0; LUT16_F32 = 1; NVFP4_GSCALE = 2; LUT_I8_SRAM = 3
 
 
-_ATOM_BLOCK64_DATA_BYTES: dict[AtomId, int] = {
-    AtomId.BF16: 128, AtomId.FP16: 128, AtomId.FP32: 256, AtomId.INT4_SYM: 32, AtomId.INT4_ASYM_ZP: 32,
-    AtomId.LUT4_16: 32, AtomId.FP4_E2M1: 32, AtomId.INT6_SYM: 48, AtomId.INT8_SYM: 64, AtomId.FP8_E4M3: 64,
-    AtomId.RVQ_27B: 27, AtomId.QJL_1B: 8, AtomId.ZERO: 0, AtomId.STREAM_LUT_I8: 16,
+# Canonical SparseDtype physical layout: (micro_dtype, elem_bytes, tag)
+SPARSE_DTYPE_SPECS: dict[SparseDtype, tuple[str, int, str]] = {
+    SparseDtype.BF16: ("bf16", 2, ""),
+    SparseDtype.FP16: ("f16", 2, "f16"),
+    SparseDtype.FP32: ("f32", 4, "f32"),
+    SparseDtype.INT8: ("i8", 1, "i8"),
 }
+
+
+@dataclass(frozen=True)
+class AtomSpec:
+    """Single source of truth for every physical, ABI, micro-IR, wire, and analytical property of an atom."""
+
+    atom_id: AtomId
+    kind_name: str
+    micro_tag: str
+    bitwidth: int
+    packing: str
+    storage_dtype: str
+    block64_data_bytes: int
+    signed: bool = False
+    bias: int = 0
+    default_scale_fmt: ScaleFmt = ScaleFmt.NONE
+    scale_micro_tag: str = "none"
+    scale_dtype: str = ""
+    scale_block_elems: int = 64
+    scale_block64_bytes: int = 0
+    global_scale_mode: str = "none"
+    needs_lut: bool = False
+    default_lut_kind: LutKind = LutKind.NONE
+    wire_name_raw: str = ""
+    wire_name_had: str = ""
+    nominal_bpe: float = 16.0
+    nominal_snr_db: float = 48.0
+    nominal_kl_weight: float = 0.0
+    is_orthogonal_friendly: bool = True
+    is_bare_dense: bool = False
+    scale_group: int = 0  # 0=unscaled, -1=per-row f32, 16/32/64=block-scaled
+
+    def micro_tuple(self) -> tuple[Any, ...]:
+        return (
+            self.micro_tag, self.bitwidth, self.packing, self.storage_dtype, self.block64_data_bytes,
+            self.signed, self.bias, self.scale_micro_tag, self.scale_dtype, self.scale_block_elems,
+            self.scale_block64_bytes, self.global_scale_mode, self.needs_lut,
+        )
+
+
+ATOM_SPECS: dict[AtomId, AtomSpec] = {
+    AtomId.BF16: AtomSpec(AtomId.BF16, "bf16", "BF16", 16, "u16", "u16", 128, False, 0, ScaleFmt.NONE, "none", "", 64, 0, "none", False, LutKind.NONE, "bf16", "bf16", 16.00, 48.0, 0.0, False, True, 0),
+    AtomId.FP16: AtomSpec(AtomId.FP16, "fp16", "FP16", 16, "u16", "u16", 128, False, 0, ScaleFmt.NONE, "none", "", 64, 0, "none", False, LutKind.NONE, "fp16", "fp16", 16.00, 52.0, 0.0, False, True, 0),
+    AtomId.FP32: AtomSpec(AtomId.FP32, "fp32", "FP32", 32, "u32", "u32", 256, False, 0, ScaleFmt.NONE, "none", "", 64, 0, "none", False, LutKind.NONE, "fp32", "fp32", 32.00, 140.0, 0.0, False, True, 0),
+    AtomId.INT4_SYM: AtomSpec(AtomId.INT4_SYM, "int4", "INT4", 4, "nibble", "u8", 32, True, 0, ScaleFmt.BLK64_FP16, "fp16", "f16", 64, 2, "none", False, LutKind.NONE, "int4", "had4", 4.25, 19.35, 0.115249, True, True, 64),
+    AtomId.INT4_ASYM_ZP: AtomSpec(AtomId.INT4_ASYM_ZP, "int4_asym", "INT4_ASYM", 4, "nibble", "u8", 32, False, 0, ScaleFmt.BLK64_FP16_ZP, "fp16_zp", "f16", 64, 4, "none", False, LutKind.NONE, "asym4", "had_asym4", 4.50, 22.80, 0.052000, True, True, 64),
+    AtomId.INT6_SYM: AtomSpec(AtomId.INT6_SYM, "int6", "INT6", 6, "packed6_3w8l", "u32", 48, False, -31, ScaleFmt.BLK64_FP16, "fp16", "f16", 64, 2, "none", False, LutKind.NONE, "int6", "had6_pk", 6.25, 32.3, 0.007092, True, False, 64),
+    AtomId.INT8_SYM: AtomSpec(AtomId.INT8_SYM, "int8", "INT8", 8, "byte", "u8", 64, True, 0, ScaleFmt.BLK64_FP16, "fp16", "f16", 64, 2, "none", False, LutKind.NONE, "int8", "had8", 8.25, 44.5, 0.000562, True, True, 64),
+    AtomId.LUT4_16: AtomSpec(AtomId.LUT4_16, "lut4_16", "LUT16", 4, "nibble", "u8", 32, False, 0, ScaleFmt.BLK64_FP16, "fp16", "f16", 64, 2, "none", True, LutKind.LUT16_F32, "lut4", "had_lut4", 4.25, 20.35, 0.032000, True, False, 64),
+    AtomId.FP4_E2M1: AtomSpec(AtomId.FP4_E2M1, "fp4_e2m1", "NVFP4", 4, "nibble", "u8", 32, False, 0, ScaleFmt.BLK16_FP8_E4M3, "e4m3", "u8", 16, 4, "global_f32", False, LutKind.NVFP4_GSCALE, "nvfp4_pk", "nvfp4_pk", 4.50, 20.4, 0.106946, False, True, 16),
+    AtomId.FP8_E4M3: AtomSpec(AtomId.FP8_E4M3, "fp8_e4m3", "MXFP8", 8, "byte", "u8", 64, False, 0, ScaleFmt.BLK32_E8M0, "e8m0", "u8", 32, 2, "none", False, LutKind.NONE, "fp8", "fp8", 8.25, 33.2, 0.007179, False, True, 32),
+    AtomId.RVQ_27B: AtomSpec(AtomId.RVQ_27B, "rvq_27b", "LUT16", 4, "nibble", "u8", 27, False, 0, ScaleFmt.BLK64_FP16, "fp16", "f16", 64, 2, "none", True, LutKind.NONE, "rvq_27b", "rvq_27b", 3.75, 21.2, 0.055000, False, False, 64),
+    AtomId.QJL_1B: AtomSpec(AtomId.QJL_1B, "qjl_1b", "QJL1", 1, "packed_b1", "u8", 8, False, 0, ScaleFmt.BLK64_FP16, "fp16", "f16", 64, 2, "none", False, LutKind.NONE, "qjl1", "had_qjl1", 1.25, 6.0, 0.250000, True, False, 64),
+    AtomId.ZERO: AtomSpec(AtomId.ZERO, "zero", "ZERO", 0, "zero", "u8", 0, False, 0, ScaleFmt.NONE, "none", "", 64, 0, "none", False, LutKind.NONE, "zero", "zero", 0.0, 140.0, 0.0, True, False, 0),
+    AtomId.STREAM_LUT_I8: AtomSpec(AtomId.STREAM_LUT_I8, "stream_lut_i8", "LUT_I8", 2, "packed_b2", "u8", 16, False, 0, ScaleFmt.PER_ROW_FP32, "none", "", 64, 0, "row_f32", True, LutKind.LUT_I8_SRAM, "slut2b", "had_slut2b", 2.0, 9.3, 0.120000, True, False, -1),
+}
+ATOM_SPEC_BY_NAME: dict[str, AtomSpec] = {sp.kind_name: sp for sp in ATOM_SPECS.values()}
+_ATOM_BLOCK64_DATA_BYTES: dict[AtomId, int] = {aid: sp.block64_data_bytes for aid, sp in ATOM_SPECS.items()}
 _SCALE_BLOCK64_BYTES: dict[ScaleFmt, int] = {
     ScaleFmt.NONE: 0, ScaleFmt.BLK64_FP16: 2, ScaleFmt.BLK16_FP8_E4M3: 4, ScaleFmt.BLK32_E8M0: 2, ScaleFmt.BLK64_FP16_ZP: 4, ScaleFmt.PER_ROW_FP32: 0,
 }
@@ -146,10 +220,10 @@ class CodecDescriptor:
     lut_kind: LutKind = LutKind.NONE
 
     def pack_u32(self) -> int:
-        return (
-            CODEC_DESC_MAGIC | (int(self.atom) & 0xF) | ((int(self.scale_fmt) & 0x7) << 4)
-            | ((int(self.basis) & 0x7) << 7) | ((int(self.walsh_row) & 0x3F) << 10)
-            | ((int(self.sparse_k) & 0x7) << 16) | ((int(self.sparse_dt) & 0x3) << 19) | ((int(self.lut_kind) & 0x3) << 21)
+        return CODEC_DESC_LAYOUT.pack(
+            atom=int(self.atom), scale_fmt=int(self.scale_fmt), basis=int(self.basis),
+            walsh_row=int(self.walsh_row) & 0x3F, sparse_k=int(self.sparse_k),
+            sparse_dt=int(self.sparse_dt), lut_kind=int(self.lut_kind), magic=1,
         )
 
     @classmethod
@@ -159,7 +233,8 @@ class CodecDescriptor:
         w = int(val)
         if not (w & CODEC_DESC_MAGIC):
             raise ValueError(f"Expected packed CodecDescriptor u32 with CODEC_DESC_MAGIC set, got {w:#x}")
-        return cls(AtomId(w & 0xF), ScaleFmt((w >> 4) & 0x7), BasisKind((w >> 7) & 0x7), (w >> 10) & 0x3F, (w >> 16) & 0x7, SparseDtype((w >> 19) & 0x3), LutKind((w >> 21) & 0x3))
+        u = CODEC_DESC_LAYOUT.unpack(w)
+        return cls(AtomId(u["atom"]), ScaleFmt(u["scale_fmt"]), BasisKind(u["basis"]), u["walsh_row"], u["sparse_k"], SparseDtype(u["sparse_dt"]), LutKind(u["lut_kind"]))
 
     @classmethod
     def unpack_u32(cls, word: int) -> CodecDescriptor:
@@ -172,8 +247,8 @@ class CodecDescriptor:
     @property
     def is_rotated(self) -> bool: return self.basis != BasisKind.IDENTITY
     @property
-    def sparse_val_bytes(self) -> int: return 4 if self.sparse_dt == SparseDtype.FP32 else (1 if self.sparse_dt == SparseDtype.INT8 else 2)
-    def block64_data_bytes(self) -> int: return _ATOM_BLOCK64_DATA_BYTES[self.atom]
+    def sparse_val_bytes(self) -> int: return SPARSE_DTYPE_SPECS[self.sparse_dt][1]
+    def block64_data_bytes(self) -> int: return ATOM_SPECS[self.atom].block64_data_bytes
     def block64_scale_bytes(self) -> int: return _SCALE_BLOCK64_BYTES[self.scale_fmt]
     def meta_header_bytes(self) -> int: return _LUT_HEADER_BYTES[self.lut_kind]
     def block64_sparse_bytes(self) -> int: return int(self.sparse_k) * (1 + self.sparse_val_bytes) if self.sparse_k > 0 else 0
@@ -212,17 +287,8 @@ NON_FWHT_MONOID_OPS: frozenset[int] = frozenset({int(TileMonoidOp.C0_MAX), int(T
 
 
 class Sm120GraphOpKind(IntEnum):
-    LINEAR = 1; CONTRACT = 2; GATE_UP_ACT = 3; RMS_NORM = 4; CROSSING_SUM_NORM = 5; HEAD_NORM_ROPE = 6
-    ELEMENTWISE = 7; EMBEDDING = 8; GATHER_ROWS = 9; CONCAT = 10; TRANSPOSE = 11; ZERO_F32 = 12; FA4_BF16 = 13
-    DRAFT_GATHER_GQA_FWD = 14; LM_HEAD_TOPK_CE_BWD = 15; OPT_ADAMW = 16; OPT_MUON_NS = 17; CONTRACT_FP8 = 18
-    PACK_DOMAIN = 19; FA4_TYPED = 20; CONTRACT_MIXED_NVFP4 = 21; TILE_PUBLISH = 22; TILE_AWAIT_FOLD = 23
-    STREAM_JOIN = 24; NIC_PUBLISH = 25; NIC_AWAIT_FOLD = 26; CU_FUNCTION = 27
-
-
-class Sm120EwSubOp(IntEnum):
-    ADD = 0; MUL = 1; SCALE = 2; ADD_SCALE = 3; GELU = 4; SILU = 5; RELU = 6; COPY = 7; MUL_SLICE = 8
-    RES_SCALE = 9; TANH = 10; SOFTCAP = 11; SIGMOID = 12; SUB = 13; ADD_CONST = 14; RSUB_CONST = 15
-    DIV = 16; EXP = 17; RSQRT = 18; NEG = 19; CLAMP = 20; SILU_MUL = 21; GELU_MUL = 22; CAST_BF16_F32 = 23; CAST_F32_BF16 = 24
+    TILE_PUBLISH = 22; TILE_AWAIT_FOLD = 23; STREAM_JOIN = 24
+    NIC_PUBLISH = 25; NIC_AWAIT_FOLD = 26; CU_FUNCTION = 27
 
 
 SM120_GRAPH_NON_TILE_JOIN_BIT: int = 30
@@ -233,7 +299,7 @@ SM120_CU_FUNC_MAX_PARAMS: int = 64
 _EXPORTED_FLAT_NAMES: list[str] = []
 for _prefix, _enum in (
     ("SM120_TILE_CODEC_", TileWireCodec), ("SM120_TILE_IDX_", TileIndexMode), ("SM120_TILE_MONOID_", TileMonoidOp),
-    ("SM120_GRAPH_OP_", Sm120GraphOpKind), ("SM120_EW_", Sm120EwSubOp), ("MG_TILE_IDX_", TileIndexMode), ("MG_TILE_MONOID_", TileMonoidOp),
+    ("SM120_GRAPH_OP_", Sm120GraphOpKind), ("MG_TILE_IDX_", TileIndexMode), ("MG_TILE_MONOID_", TileMonoidOp),
 ):
     for _m in _enum:
         _name = f"{_prefix}{_m.name}"; globals()[_name] = int(_m); _EXPORTED_FLAT_NAMES.append(_name)
@@ -260,17 +326,15 @@ _MONOID_OP_STR_MAP: dict[str, TileMonoidOp] = {
 }
 
 
-def resolve_tile_wire_codec(codec: str | int, *, allow_raw_u8: bool = True, strict: bool = False) -> TileWireCodec:
+def resolve_tile_wire_codec(codec: str | int, *, allow_raw_u8: bool = True) -> TileWireCodec:
     if isinstance(codec, int) and not isinstance(codec, bool):
         val = TileWireCodec(int(codec))
     elif (k := str(codec).strip().lower()) in _WIRE_CODEC_STR_MAP:
         val = _WIRE_CODEC_STR_MAP[k]
     elif is_compressed_wire_codec(k):
         val = TileWireCodec.CODEC_EXPR
-    elif strict:
-        raise ValueError(f"Unsupported wire_codec={codec!r}")
     else:
-        return TileWireCodec.BF16
+        raise ValueError(f"Unsupported wire_codec={codec!r}")
     if not allow_raw_u8 and val == TileWireCodec.RAW_U8:
         raise ValueError("RAW_U8 wire codec is not valid for Metal 4 tile transfer")
     return val
@@ -278,7 +342,7 @@ def resolve_tile_wire_codec(codec: str | int, *, allow_raw_u8: bool = True, stri
 
 def resolve_wire_codec_abi(codec: str | int, *, page_bytes: int = MESH_PAGE_BYTES) -> tuple[TileWireCodec, int, int, int, int]:
     """Resolve wire codec string/int to ``(TileWireCodec, blocks_per_page, payload_bytes, scale_off, scale_stride)``."""
-    enum_v = resolve_tile_wire_codec(codec, allow_raw_u8=True, strict=False)
+    enum_v = resolve_tile_wire_codec(codec, allow_raw_u8=True)
     name = str(codec).strip().lower() if not isinstance(codec, int) else enum_v.name.lower()
     if is_compressed_wire_codec(name):
         bpp, pay_b, sc_off, sc_str = resolve_wire_page_spec(name, page_bytes=page_bytes)
@@ -287,18 +351,16 @@ def resolve_wire_codec_abi(codec: str | int, *, page_bytes: int = MESH_PAGE_BYTE
     return (enum_v, max(1, int(page_bytes) // (64 * eb)), 64 * eb, 0, 0)
 
 
-def resolve_tile_index_mode(mode: str | int, *, strict: bool = False) -> TileIndexMode:
+def resolve_tile_index_mode(mode: str | int) -> TileIndexMode:
     if isinstance(mode, int) and not isinstance(mode, bool): return TileIndexMode(int(mode))
     if (k := str(mode).strip().lower()) in _INDEX_MODE_STR_MAP: return _INDEX_MODE_STR_MAP[k]
-    if strict: raise ValueError(f"Unsupported index_mode={mode!r}")
-    return TileIndexMode.CONTIG
+    raise ValueError(f"Unsupported index_mode={mode!r}")
 
 
-def resolve_tile_monoid_op(monoid: str | int, *, default: TileMonoidOp = TileMonoidOp.C0_ADD, strict: bool = False) -> TileMonoidOp:
+def resolve_tile_monoid_op(monoid: str | int) -> TileMonoidOp:
     if isinstance(monoid, int) and not isinstance(monoid, bool): return TileMonoidOp(int(monoid))
     if (k := str(monoid).strip().lower()) in _MONOID_OP_STR_MAP: return _MONOID_OP_STR_MAP[k]
-    if strict: raise ValueError(f"Unsupported monoid_op={monoid!r}")
-    return default
+    raise ValueError(f"Unsupported monoid_op={monoid!r}")
 
 
 # 4. Non-Overlapping Bitfield Schema & Range-Checked Packers/Unpackers
@@ -375,6 +437,7 @@ def _bf(name: str, specs: Sequence[tuple[str, int, int]]) -> BitFieldLayout:
     return BitFieldLayout(name=name, fields=tuple(BitFieldSpec(*s) for s in specs))
 
 
+CODEC_DESC_LAYOUT = _bf("CodecDescriptorU32", (("atom", 0, 4), ("scale_fmt", 4, 3), ("basis", 7, 3), ("walsh_row", 10, 6), ("sparse_k", 16, 3), ("sparse_dt", 19, 2), ("lut_kind", 21, 2), ("magic", 31, 1)))
 SM120_TILE_PUBLISH_FLAGS_LAYOUT = _bf("Sm120TilePublishOpFlags", (("wire_codec", 0, 4), ("index_mode", 4, 4), ("vc_id", 8, 8), ("tile_flags", 16, 4), ("stream_lane", 24, 3), ("explicit_join", 27, 1)))
 SM120_TILE_FOLD_FLAGS_LAYOUT = _bf("Sm120TileFoldOpFlags", (("wire_codec", 0, 4), ("index_mode", 4, 4), ("monoid_op", 8, 4), ("vc_id", 12, 8), ("tile_flags", 20, 4), ("stream_lane", 24, 3), ("explicit_join", 27, 1)))
 
@@ -459,7 +522,7 @@ def wire_row_bytes(cols: int, wire_codec: str | int) -> int:
     _require_nonneg_int(cols, "cols")
     if isinstance(wire_codec, bool):
         raise ValueError(f"Unsupported wire_codec={wire_codec!r}")
-    blk_e, blk_b = (16, 9) if (isinstance(wire_codec, str) and wire_codec.strip().lower() in _NVFP4_WIRE_ALIASES) else _WIRE_ROW_BLOCK_SPECS[resolve_tile_wire_codec(wire_codec, allow_raw_u8=True, strict=True)]
+    blk_e, blk_b = (16, 9) if (isinstance(wire_codec, str) and wire_codec.strip().lower() in _NVFP4_WIRE_ALIASES) else _WIRE_ROW_BLOCK_SPECS[resolve_tile_wire_codec(wire_codec, allow_raw_u8=True)]
     return 0 if cols == 0 else (cols * blk_b if blk_e == 1 else ((cols + blk_e - 1) // blk_e) * blk_b)
 
 
@@ -675,7 +738,6 @@ def render_sm120_tile_abi_h() -> str:
         ("Sm120TileMonoidOp", "SM120_TILE_MONOID_", [(m.name, int(m)) for m in TileMonoidOp], False),
         ("Sm120TileFlags", "SM120_TILE_FLAG_", [(k, int(TileFlags[k])) for k in ("LSE_BASE_E", "SKIP_FWHT", "C2_LOCAL_LEFT", "C2_DIAG_GAIN")], True),
         ("Sm120GraphOpKind", "SM120_GRAPH_OP_", [(m.name, int(m)) for m in Sm120GraphOpKind], False),
-        ("Sm120EwSubOp", "SM120_EW_", [(m.name, int(m)) for m in Sm120EwSubOp], False),
     ):
         lines.extend((*_render_enum_cpp(ename, pfx, members, as_hex_shifts=shifts), ""))
     for pfx, lay in (("SM120_TILE_PUB_FLAG_", SM120_TILE_PUBLISH_FLAGS_LAYOUT), ("SM120_TILE_FOLD_FLAG_", SM120_TILE_FOLD_FLAGS_LAYOUT)):
@@ -809,6 +871,21 @@ def verify_cross_language_abi(*, repo_root: str | Path | None = None) -> AbiVeri
         checked.append(f"MG_OP parity ({len(rep.shared_ops)} shared)")
     except (FileNotFoundError, ValueError) as exc:
         errors.append(str(exc))
+    try:
+        cuh = (root / "compiler" / "mesh_compiler" / "csrc" / "sm120_monoid_common.cuh").read_text(encoding="utf-8")
+        m_rad = re.search(r"kSm120RadSignMask64\s*=\s*(0x[0-9a-fA-F]+)", cuh)
+        if not m_rad or int(m_rad.group(1), 16) != RAD_SIGN_MASK64:
+            errors.append(f"sm120_monoid_common.cuh kSm120RadSignMask64 drift: {m_rad.group(1) if m_rad else None} != {RAD_SIGN_MASK64:#X}")
+        m_fp4 = re.search(r"kSm120Fp4Packed2xU32\s*=\s*(0x[0-9a-fA-F]+)", cuh)
+        if not m_fp4 or int(m_fp4.group(1), 16) != FP4_E2M1_PACKED_2X_U32:
+            errors.append(f"sm120_monoid_common.cuh kSm120Fp4Packed2xU32 drift")
+        m_g16 = re.search(r"kSm120LloydMaxG16Mag\[8\]\s*=\s*\{([^}]+)\}", cuh)
+        cuh_g16 = tuple(round(float(x.strip().rstrip("fF")), 4) for x in m_g16.group(1).split(",")) if m_g16 else ()
+        if cuh_g16 != LLOYD_MAX_G16_MAG:
+            errors.append(f"sm120_monoid_common.cuh kSm120LloydMaxG16Mag drift: {cuh_g16} != {LLOYD_MAX_G16_MAG}")
+        checked.append("sm120_monoid_common.cuh codec/Rademacher header parity")
+    except (FileNotFoundError, ValueError) as exc:
+        errors.append(str(exc))
     return AbiVerificationReport(not errors, tuple(checked), tuple(errors), (time.perf_counter() - t0) * 1000.0)
 
 
@@ -828,9 +905,10 @@ def main(argv: Sequence[str] | None = None) -> int:
 __all__ = sorted({
     *_EXPORTED_FLAT_NAMES,
     *[k for k in globals() if k.startswith(("MG_OP_", "MG_BUF_", "MG_DTYPE_", "MG_WIRE_", "MG_EW_", "MG_DRAFT_MASK_"))],
-    "ALL_POD_STRUCT_SPECS", "AbiVerificationReport", "AtomId", "BasisKind", "BitFieldLayout", "BitFieldSpec",
-    "CANONICAL_CTYPES_MAP", "CODEC_DESC_MAGIC", "CodecDescriptor", "EDGE_BUFFER_ALIGN_BYTES", "FractionalRoPEGeometry",
-    "LutKind", "MESH_HAD_I6_BLK_BYTES", "MESH_HAD_I6_BLK_ELEMS", "MESH_HAD_I6_BLKS_PAGE", "MESH_HAD_I8_BLK_BYTES",
+    "ALL_POD_STRUCT_SPECS", "ATOM_SPECS", "ATOM_SPEC_BY_NAME", "AbiVerificationReport", "AtomId", "AtomSpec", "BasisKind", "BitFieldLayout", "BitFieldSpec",
+    "CANONICAL_CTYPES_MAP", "CODEC_DESC_LAYOUT", "CODEC_DESC_MAGIC", "CodecDescriptor", "DYADIC_LUT2_I8", "EDGE_BUFFER_ALIGN_BYTES", "FP4_E2M1_LUT", "FP4_E2M1_MAG", "FP4_E2M1_MID", "FP4_E2M1_PACKED_2X_U32", "FractionalRoPEGeometry",
+    "LLOYD_MAX_G16", "LLOYD_MAX_G16_MAG", "LLOYD_MAX_G16_MID", "LLOYD_MAX_G4", "LLOYD_MAX_G4_MAG", "LLOYD_MAX_G4_MID", "LutKind", "MESH_HAD_I6_BLK_BYTES", "MESH_HAD_I6_BLK_ELEMS", "MESH_HAD_I6_BLKS_PAGE", "MESH_HAD_I8_BLK_BYTES",
+    "RAD_SIGN_MASK64", "SPARSE_DTYPE_SPECS", "STREAM_LUT2_I8_DEFAULT",
     "MESH_HAD_I8_BLK_ELEMS", "MESH_HAD_I8_BLKS_PAGE", "MESH_PAGE_BYTES", "MESH_TILE_QUANTUM", "METAL_HEADER_STRUCT_SPECS",
     "WIRE_CODEC_PAGE_SPEC", "is_compressed_wire_codec", "resolve_wire_page_spec", "MG_OP_MACRO_DOMAINS", "MG_TILE_AWAIT_FOLD_DESC_SPEC", "MG_TILE_FLAG_AUX_WELFORD3",
     "MG_TILE_FLAG_SPIN_WAIT", "MG_TILE_PUBLISH_DESC_SPEC", "MatmulTileFactorization", "MgOpParityReport",
@@ -841,7 +919,7 @@ __all__ = sorted({
     "SM120_NIC_RAIL_GRAPH_OP_DESC_SPEC", "SM120_NIC_RAIL_VC_PTRS_SPEC", "SM120_OP_DESC_SPEC",
     "SM120_TILE_AWAIT_FOLD_DESC_SPEC", "SM120_TILE_FLAGS_MASK", "SM120_TILE_FOLD_FLAGS_LAYOUT",
     "SM120_TILE_PUBLISH_DESC_SPEC", "SM120_TILE_PUBLISH_FLAGS_LAYOUT", "ScaleFmt", "Sm120CuFuncLaunchDesc",
-    "Sm120EwSubOp", "Sm120Fa4FnTable", "Sm120GraphOpKind", "Sm120NicRailGraphOpDesc", "Sm120NicRailVcPtrs",
+    "Sm120Fa4FnTable", "Sm120GraphOpKind", "Sm120NicRailGraphOpDesc", "Sm120NicRailVcPtrs",
     "Sm120OpDesc", "Sm120TileAwaitFoldDesc", "Sm120TilePublishDesc", "SparseDtype", "TAIL_SCALE_ALIGN_BYTES",
     "TAIL_SCALE_BLOCK_ELEMS", "TileFlags", "TileIndexMode", "TileMonoidOp", "TileWireCodec", "align_up_bytes",
     "audit_mg_op_c_python_parity", "build_ctypes_structure", "emit_mg_op_enum_c_header", "emit_tail_scale_offset_c_expr",

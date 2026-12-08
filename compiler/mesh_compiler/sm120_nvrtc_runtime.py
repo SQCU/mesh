@@ -120,6 +120,7 @@ _UNARY_EP_EXPRS: dict[str, str] = {
     "silu": "{v} / (1.0f + expf(-{v}))",
     "gelu": "0.5f * {v} * (1.0f + tanhf(0.7978845608f * ({v} + 0.044715f * {v} * {v} * {v})))",
     "relu": "fmaxf({v}, 0.0f)",
+    "tanh": "tanhf({v})",
 }
 def emit_scalar_epilogue_ops(
     var: str, ep_ops: Sequence[Any], *, col_expr: str, out_idx_expr: str, res_is_bf16: bool, indent: str = "    ",
@@ -148,41 +149,35 @@ def emit_scalar_epilogue_ops(
         elif k == "fwht64": features.append("ep:fwht64")
     return stmts, extra_params, features
 
-# ---- Header-Free NVRTC CUDA Device Snippets ----
-NVRTC_TYPE_PRELUDE = (
-    "#if defined(__CUDACC_RTC__)\n"
-    "typedef signed char int8_t; typedef unsigned char uint8_t; typedef short int16_t; typedef unsigned short uint16_t;\n"
-    "typedef int int32_t; typedef unsigned int uint32_t; typedef long long int64_t; typedef unsigned long long uint64_t; typedef unsigned long long uintptr_t;\n"
-    "#else\n#include <stdint.h>\n#endif\n"
-)
-NVRTC_FP16_HELPERS = (
-    "#if defined(__CUDACC_RTC__)\n"
-    "struct __half { uint16_t __x; };\n"
-    "__device__ __forceinline__ __half __ushort_as_half(uint16_t b) { __half h; h.__x = b; return h; }\n"
-    "__device__ __forceinline__ uint16_t __half_as_ushort(__half h) { return h.__x; }\n"
-    "__device__ __forceinline__ float __half2float(__half h) { float f; asm(\"cvt.f32.f16 %0, %1;\" : \"=f\"(f) : \"h\"(h.__x)); return f; }\n"
-    "#else\n#include <cuda_fp16.h>\n#endif\n"
-)
-BF16_CONVERT_HELPERS = (
-    "__device__ __forceinline__ float bf16_to_f32(uint16_t b) { return __uint_as_float(static_cast<uint32_t>(b) << 16U); }\n"
-    "__device__ __forceinline__ uint16_t f32_to_bf16_rn(float x) { uint32_t u = __float_as_uint(x); "
-    "if ((u & 0x7F800000U) == 0x7F800000U) return static_cast<uint16_t>((u >> 16U) | ((u & 0x007FFFFFU) ? 0x0040U : 0U)); "
-    "return static_cast<uint16_t>((u + 0x00007FFFU + ((u >> 16U) & 1U)) >> 16U); }\n"
-)
-BF16_ATOMIC_ADD_HELPER = (
-    "__device__ __forceinline__ void atomicAdd_bf16(uint16_t* addr, float val) { "
-    "const uintptr_t ba = reinterpret_cast<uintptr_t>(addr); uint32_t* base = reinterpret_cast<uint32_t*>(ba & ~3ULL); "
-    "const bool hi = (ba & 2ULL) != 0ULL; uint32_t old_u = *base, assumed; do { assumed = old_u; "
-    "uint16_t nb = f32_to_bf16_rn(bf16_to_f32(static_cast<uint16_t>(hi ? (assumed >> 16U) : (assumed & 0xFFFFU))) + val); "
-    "uint32_t nu = hi ? ((assumed & 0x0000FFFFU) | (static_cast<uint32_t>(nb) << 16U)) : ((assumed & 0xFFFF0000U) | nb); "
-    "old_u = atomicCAS(base, assumed, nu); } while (assumed != old_u); }\n"
-)
-FP8_FP4_CONVERT_HELPERS = (
-    "__device__ __forceinline__ float fp8_e4m3_to_f32(uint8_t b) { uint32_t s = (static_cast<uint32_t>(b) & 0x80U) << 24U, e = (b >> 3U) & 0x0FU, m = b & 0x07U; "
-    "if (e == 0U) return m == 0U ? __uint_as_float(s) : (s ? -1.0f : 1.0f) * static_cast<float>(m) * (1.0f / 512.0f); "
-    "if (e == 15U && m == 7U) return __uint_as_float(0x7FC00000U); return __uint_as_float(s | ((e + 120U) << 23U) | (m << 20U)); }\n"
-    "__device__ __forceinline__ float fp4_e2m1_to_f32(uint8_t nib) { static constexpr float LUT[16] = {0.f,0.5f,1.f,1.5f,2.f,3.f,4.f,6.f,-0.f,-0.5f,-1.f,-1.5f,-2.f,-3.f,-4.f,-6.f}; return LUT[nib & 0x0FU]; }\n"
-)
+# ---- Canonical Shared CUDA Header (AOT .cu & NVRTC JIT consume identical csrc/sm120_monoid_common.cuh) ----
+_SM120_CSRC_DIR: Path = Path(__file__).resolve().parent / "csrc"
+_SM120_COMMON_HEADER_NAME: str = "sm120_monoid_common.cuh"
+_SM120_COMMON_HEADER_PATH: Path = _SM120_CSRC_DIR / _SM120_COMMON_HEADER_NAME
+SM120_COMMON_INCLUDE: str = f'#include "{_SM120_COMMON_HEADER_NAME}"\n'
+
+
+def read_sm120_common_header() -> str:
+    return _SM120_COMMON_HEADER_PATH.read_text(encoding="utf-8")
+
+
+def dedup_cuda_includes(src: str) -> str:
+    """Keep only the first occurrence of ``#include "sm120_monoid_common.cuh"`` while preserving layout."""
+    seen = False
+    out: list[str] = []
+    for ln in src.splitlines(keepends=True):
+        if ln.strip() == SM120_COMMON_INCLUDE.strip():
+            if seen:
+                continue
+            seen = True
+        out.append(ln)
+    return "".join(out)
+
+
+NVRTC_TYPE_PRELUDE = SM120_COMMON_INCLUDE
+NVRTC_FP16_HELPERS = SM120_COMMON_INCLUDE
+BF16_CONVERT_HELPERS = SM120_COMMON_INCLUDE
+BF16_ATOMIC_ADD_HELPER = SM120_COMMON_INCLUDE
+FP8_FP4_CONVERT_HELPERS = SM120_COMMON_INCLUDE
 _MMA_ARGS = "float& d0, float& d1, float& d2, float& d3, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1"
 def _mma_fn(name: str, inst: str, zero: bool = False) -> str:
     if zero: return f'__device__ __forceinline__ void {name}({_MMA_ARGS}) {{ float z = 0.0f; asm("{inst} {{%0,%1,%2,%3}},{{%4,%5,%6,%7}},{{%8,%9}},{{%10,%10,%10,%10}};\\n" : "=f"(d0),"=f"(d1),"=f"(d2),"=f"(d3) : "r"(a0),"r"(a1),"r"(a2),"r"(a3),"r"(b0),"r"(b1),"f"(z)); }}\n'
@@ -202,32 +197,14 @@ TC_PTX_HELPERS = (
     + _mma_fn("mma_bf16_m16n8k16_zero", "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32", True)
     + _mma_fn("mma_fp8_e4m3_m16n8k32", "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32", False)
     + _mma_fn("mma_fp8_e4m3_m16n8k32_zero", "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32", True)
-    + '__device__ __forceinline__ float bf16_to_f32(uint16_t b) { return __uint_as_float(static_cast<uint32_t>(b) << 16U); }\n'
-    '__device__ __forceinline__ uint32_t pack_bf16x2(float a, float b) { uint32_t o; asm("cvt.rn.bf16x2.f32 %0, %2, %1;\\n" : "=r"(o) : "f"(a), "f"(b)); return o; }\n'
-    '__device__ __forceinline__ uint16_t f32_to_bf16_rn(float x) { return static_cast<uint16_t>(pack_bf16x2(x, 0.0f) & 0xFFFFU); }\n'
 )
-TC_NVRTC_PRELUDE = NVRTC_TYPE_PRELUDE + "\n" + TC_PTX_HELPERS
-FWHT64_HELPER = emit_fwht64_helper(SM120_FULL_WARP_XOR_MASKS_ASC)
-WARP_SUM_HELPER = emit_warp_reduce_helper("warp_reduce_sum", "sum", SM120_FULL_WARP_XOR_MASKS_DESC)
-WARP_MAX_HELPER = emit_warp_reduce_helper("warp_reduce_max", "max", SM120_FULL_WARP_XOR_MASKS_DESC)
-WARP_MIN_HELPER = emit_warp_reduce_helper("warp_reduce_min", "min", SM120_FULL_WARP_XOR_MASKS_DESC)
-ONLINE_LSE_PAIR_HELPER = (
-    "__device__ __forceinline__ void online_lse_pair(float& m_a, float& s_a, float m_b, float s_b) { "
-    "if (s_b <= 0.0f) return; if (s_a <= 0.0f) { m_a = m_b; s_a = s_b; return; } "
-    "float m = fmaxf(m_a, m_b); s_a = s_a * expf(m_a - m) + s_b * expf(m_b - m); m_a = m; }\n"
-)
-TRANSFER_SYS_HELPERS = """\
-__device__ __forceinline__ unsigned long long to_global_addr(const void* p) {
-#if defined(__CUDA_ARCH__)
-    return static_cast<unsigned long long>(__cvta_generic_to_global(p));
-#else
-    return static_cast<unsigned long long>(reinterpret_cast<uint64_t>(p));
-#endif
-}
-__device__ __forceinline__ void st_release_sys_u32(uint32_t* p, uint32_t v) { asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(to_global_addr(p)), "r"(v) : "memory"); }
-__device__ __forceinline__ uint32_t ld_acquire_sys_u32(const uint32_t* p) { uint32_t v = 0U; asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(to_global_addr(p)) : "memory"); return v; }
-__device__ __forceinline__ void signal_vc_last_cta(const uint32_t* dev_seq, uint32_t* dev_done, uint32_t* peer_flag, int32_t vc_id) { __syncthreads(); if (threadIdx.x == 0 && threadIdx.y == 0) { __threadfence_system(); uint32_t total = gridDim.x * gridDim.y * gridDim.z, tgt = dev_seq[vc_id] + 1U; if (atomicAdd(&dev_done[vc_id], 1U) == total - 1U) { dev_done[vc_id] = 0U; __threadfence_system(); st_release_sys_u32(&peer_flag[vc_id], tgt); } } }
-"""
+TC_NVRTC_PRELUDE = SM120_COMMON_INCLUDE + TC_PTX_HELPERS
+FWHT64_HELPER = SM120_COMMON_INCLUDE
+WARP_SUM_HELPER = SM120_COMMON_INCLUDE
+WARP_MAX_HELPER = SM120_COMMON_INCLUDE
+WARP_MIN_HELPER = SM120_COMMON_INCLUDE
+ONLINE_LSE_PAIR_HELPER = SM120_COMMON_INCLUDE
+TRANSFER_SYS_HELPERS = SM120_COMMON_INCLUDE
 
 # ---- Sole CUDA Driver / libcudart / NVRTC FFI & L1/L2 ArtifactCache Facade ----
 _LIBCUDART_LOCK = threading.Lock()
@@ -355,7 +332,10 @@ class NvrtcBinding:
         self.has_cubin = hasattr(lib, "nvrtcGetCUBINSize") and hasattr(lib, "nvrtcGetCUBIN")
     def _compile(self, src: str, arch_flag: str, opts: Sequence[str], prog_name: str, want_cubin: bool) -> bytes:
         prog = ctypes.c_void_p(0)
-        if self.lib.nvrtcCreateProgram(ctypes.byref(prog), src.encode(), prog_name.encode(), 0, None, None) != NVRTC_SUCCESS:
+        hdr_b = read_sm120_common_header().encode("utf-8")
+        hdrs = (ctypes.c_char_p * 1)(hdr_b)
+        hnames = (ctypes.c_char_p * 1)(_SM120_COMMON_HEADER_NAME.encode("utf-8"))
+        if self.lib.nvrtcCreateProgram(ctypes.byref(prog), src.encode(), prog_name.encode(), 1, hdrs, hnames) != NVRTC_SUCCESS:
             raise RuntimeError("nvrtcCreateProgram failed")
         try:
             olist = [f"--gpu-architecture={arch_flag}", *opts]
@@ -383,7 +363,7 @@ def compile_ptx_with_nvcc(cuda_source: str, *, arch: str = "sm_120a", nvcc: str 
     with tempfile.TemporaryDirectory(prefix=prefix, dir=str(base) if base else None) as td:
         cu_f, ptx_f = Path(td) / "kernel.cu", Path(td) / "kernel.ptx"
         cu_f.write_text(cuda_source, encoding="utf-8")
-        res = subprocess.run([nvcc_bin, "-O3", "--ptx", f"-arch={arch}", str(cu_f), "-o", str(ptx_f)], capture_output=True, text=True, check=False, env={**os.environ, "TMPDIR": td})
+        res = subprocess.run([nvcc_bin, "-O3", "--ptx", f"-arch={arch}", f"-I{_SM120_CSRC_DIR}", str(cu_f), "-o", str(ptx_f)], capture_output=True, text=True, check=False, env={**os.environ, "TMPDIR": td})
         if res.returncode != 0: raise RuntimeError(f"nvcc --ptx failed ({res.returncode}):\n{res.stdout}\n{res.stderr}")
         return ptx_f.read_bytes() + b"\x00"
 _SCALAR_CTYPES: dict[str, Any] = {
@@ -423,12 +403,12 @@ TCompiled = TypeVar("TCompiled", bound="Sm120CompiledKernelBase[Any]")
 class Sm120CompiledKernelBase(Generic[TSource]):
     source: TSource; ptx: bytes; arch: str; compiler_backend: str; cache_hit: bool
     module_handle: int; function_handle: int; _driver: CudaDriverBinding
-    def launch(self, grid: tuple[int, int, int], args: Sequence[Any], *, block: tuple[int, int, int] | None = None, smem_bytes: int | None = None, stream: int = 0, validate_contract: bool = True) -> None:
+    def launch(self, grid: tuple[int, int, int], args: Sequence[Any], *, block: tuple[int, int, int] | None = None, smem_bytes: int | None = None, stream: int = 0) -> None:
         self._driver.launch_kernel(
             self.function_handle, grid, block if block is not None else self.source.default_block,
             pack_kernel_args(self.source.param_ctypes, args),
             smem_bytes=self.source.smem_bytes if smem_bytes is None else int(smem_bytes),
-            stream=stream, contract=self.source.launch_contract if validate_contract else None,
+            stream=stream, contract=self.source.launch_contract,
         )
 
 class Sm120NvrtcCacheBase(Generic[TSource, TCompiled]):
@@ -488,14 +468,14 @@ __all__ = [
     "CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK", "CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES",
     "CudaDriverBinding", "FP8_FP4_CONVERT_HELPERS", "FWHT64_HELPER", "KernelSourceProtocol",
     "NVRTC_FP16_HELPERS", "NVRTC_SUCCESS", "NVRTC_TYPE_PRELUDE", "NvrtcBinding",
-    "ONLINE_LSE_PAIR_HELPER", "SM120_BACKEND", "SM120_CTA_LUT_SMEM_BUDGET_BYTES", "SM120_CU",
+    "ONLINE_LSE_PAIR_HELPER", "SM120_BACKEND", "SM120_COMMON_INCLUDE", "SM120_CTA_LUT_SMEM_BUDGET_BYTES", "SM120_CU",
     "SM120_FULL_WARP_XOR_MASKS_ASC", "SM120_FULL_WARP_XOR_MASKS_DESC", "SM120_QUAD_XOR_MASKS",
     "SM120_STATIC_SMEM_LIMIT_BYTES", "SM120_WARP_SIZE", "Sm120CompiledKernelBase",
     "Sm120NvrtcCacheBase", "TC_NVRTC_PRELUDE", "TC_PTX_HELPERS", "TRANSFER_SYS_HELPERS",
     "WARP_MAX_HELPER", "WARP_MIN_HELPER", "WARP_SUM_HELPER", "check_cuda_rc",
-    "compile_ptx_with_nvcc", "cuda_codec_params_and_call_args", "cuda_codec_spec_type",
+    "compile_ptx_with_nvcc", "cuda_codec_params_and_call_args", "cuda_codec_spec_type", "dedup_cuda_includes",
     "emit_fwht64_helper", "emit_scalar_epilogue_ops", "emit_smem_swizzle_fn",
     "emit_warp_reduce_helper", "emit_xor_reduce_stmts", "extract_guard_bounds",
     "find_library", "fmt_f32", "get_libcudart",
-    "pack_kernel_args", "plan_sm120_cta_lut_preload", "sanitize_ident",
+    "pack_kernel_args", "plan_sm120_cta_lut_preload", "read_sm120_common_header", "sanitize_ident",
 ]

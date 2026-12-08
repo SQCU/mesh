@@ -10,17 +10,18 @@ from .codec_algebra import (
     ATOM_LUT4_16, ATOM_RVQ_27B, ATOM_WIRE_BF16, ATOM_ZERO, AtomKind, BlockSplitSum, BlockStratum, CodecAtom,
     CodecDescriptor, CodecExpr, CodecFrontierPoint, CodecSynthesisResult, DiagonalGauge,
     KVCacheCodec, OperatorMoments, OrthoWrap, RecurrentCarryCodec, ResidualCode, RoundingMode,
-    SparseOutlierSplit, StreamLutCode, SubspaceSplitSum, WireCodecExpr,
+    SparseOutlierSplit, StreamLutCode, SubspaceSplitSum, WaterfillingBreakpoint, WaterfillingBreakpointTable,
     antithetic_fwht64_basis, best_hw_operand_for_codec, bulk_bpe_of,
-    codec_expr_to_wire_codec_name, effective_bpe, evaluate_codec_expr,
-    evaluate_operator_moments, select_wire_codec_expr, synthesize_codec_expr,
-    synthesize_codec_frontier, walsh_row_mask64,
+    codec_expr_tag, effective_bpe, evaluate_codec_expr,
+    evaluate_operator_moments, pareto_nondominated, select_by_cost_vector, synthesize_codec_expr,
+    synthesize_codec_frontier, synthesize_waterfilling_breakpoint_table, walsh_row_mask64,
 )
 from .codec_micro_ir import ResidualSubOp, SliceStratumOp
 from .codec_optimizer import (
     LayerCodecAssignment, LayerCodecCandidate, LayerCodecSpec, NetworkCodecPlan,
-    PackedWeightBundle, PackedWeightEntry, extract_codec_pack_spec,
-    fwht64_antithetic_torch, optimize_network_codecs, pack_residual_svd_mmse, pack_wcodec_2d,
+    OnlineActivationStats, PackedWeightBundle, PackedWeightEntry,
+    fwht64_antithetic_torch, measure_2d_operand_moments, measure_operand_moments,
+    optimize_network_codecs, pack_residual_svd_mmse,
     pack_weights_for_solved_graph, quantize_block64_ldlq, solve_diagonal_gauge,
 )
 from .eager_guard import (
@@ -56,7 +57,7 @@ from .solver_ledger import (
     SolverPropertyError, SolverPropertyIgnoredError, SolverPropertyLostError, require_solver_ledger,
 )
 from .tile_graph_ad import DifferentiatedGraphResult, differentiate_mesh_ir_graph
-from .wave_arena_ir import (
+from .page_table_ir import (
     CooperativePageTablePlan, NodePageTablePlan, PersistentStatePort,
     pack_cooperative_page_table, pack_node_page_table,
 )
@@ -88,24 +89,23 @@ __all__ = [
     "SliceStratumOp", "SolvedTileEdge", "SolvedTileGraph", "SolvedTileOp",
     "SolverLedger", "SolverProperty", "SolverPropertyError", "SolverPropertyIgnoredError", "SolverPropertyLostError",
     "SparseOutlierSplit", "StreamLutCode", "SubspaceSplitSum", "TilingFeasibility",
-    "WireCodecExpr",
     "allow_compiler_frontend", "antithetic_fwht64_basis", "assert_no_numpy_in_tensor_namespace",
     "best_hw_operand_for_codec", "bulk_bpe_of", "calibrate_node_arch_from_points",
-    "codec_expr_to_wire_codec_name",
+    "codec_expr_tag",
     "compile_to_solved_tile_graph",
     "derive_active_die_bw", "derive_codec_bw", "derive_cut_comm_cost", "derive_gemv_mma_crossover_m",
     "derive_heterogeneous_shares", "derive_local_linear_cost", "derive_split_k",
     "derive_tiling_and_occupancy", "differentiate_mesh_ir_graph", "eager_guard_status",
     "effective_bpe", "ensure_thread_eager_guard", "evaluate_codec_expr", "evaluate_operator_moments",
-    "extract_codec_pack_spec", "fwht64_antithetic_torch", "get_node_arch",
+    "fwht64_antithetic_torch", "get_node_arch",
     "install_eager_pytorch_guard", "install_no_numpy_guard", "install_numpy_tensor_guard",
     "lint_no_numpy_paths", "lint_no_numpy_source",
     "lint_shell_command_no_numpy", "load_node_registry_json",
     "lower_solved_tile_graph", "optimize_network_codecs",
     "pack_cooperative_page_table", "pack_node_page_table", "pack_residual_svd_mmse",
-    "pack_wcodec_2d", "pack_weights_for_solved_graph", "probe_live_mesh0_stat",
+    "pack_weights_for_solved_graph", "probe_live_mesh0_stat",
     "quantize_block64_ldlq", "query_host_wired_headroom_bytes", "rebalance_cluster_from_observations",
     "register_node_arch", "request_letter_by_letter_assent", "require_solver_ledger",
-    "select_wire_codec_expr", "solve_diagonal_gauge",
+    "pareto_nondominated", "select_by_cost_vector", "solve_diagonal_gauge",
     "synthesize_codec_expr", "synthesize_codec_frontier", "walsh_row_mask64",
 ]

@@ -6,9 +6,27 @@
 
 #pragma once
 
+#if defined(__CUDACC_RTC__)
+typedef signed char int8_t;
+typedef unsigned char uint8_t;
+typedef short int16_t;
+typedef unsigned short uint16_t;
+typedef int int32_t;
+typedef unsigned int uint32_t;
+typedef long long int64_t;
+typedef unsigned long long uint64_t;
+typedef unsigned long long uintptr_t;
+struct __half { uint16_t __x; };
+__device__ __forceinline__ __half __ushort_as_half(uint16_t b) { __half h; h.__x = b; return h; }
+__device__ __forceinline__ uint16_t __half_as_ushort(__half h) { return h.__x; }
+__device__ __forceinline__ float __half2float(__half h) { float f; asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(h.__x)); return f; }
+__device__ __forceinline__ __half __float2half(float f) { __half h; asm("cvt.rn.f16.f32 %0, %1;" : "=h"(h.__x) : "f"(f)); return h; }
+#else
 #include <cuda_runtime.h>
+#include <cuda_fp16.h>
 #include <math.h>
 #include <stdint.h>
+#endif
 
 static constexpr float kSm120Ln2 = 0.69314718055994530942f;
 static constexpr float kSm120Log2E = 1.44269504088896340736f;
@@ -52,6 +70,18 @@ __device__ __forceinline__ float sm120_warp_reduce_max(float v) {
     }
     return v;
 }
+
+__device__ __forceinline__ float sm120_warp_reduce_min(float v) {
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        v = fminf(v, __shfl_xor_sync(0xffffffffu, v, offset));
+    }
+    return v;
+}
+
+__device__ __forceinline__ float warp_reduce_sum(float v) { return sm120_warp_reduce_sum(v); }
+__device__ __forceinline__ float warp_reduce_max(float v) { return sm120_warp_reduce_max(v); }
+__device__ __forceinline__ float warp_reduce_min(float v) { return sm120_warp_reduce_min(v); }
 
 __device__ __forceinline__ void sm120_warp_argmax_pair(float& mv, unsigned int& mi) {
     #pragma unroll
@@ -229,6 +259,14 @@ __device__ __forceinline__ float sm120_online_lse_base2_to_ln(float m_log2, floa
     return m_log2 * kSm120Ln2 + logf(fmaxf(l, 1.0e-12f));
 }
 
+__device__ __forceinline__ void online_lse_pair(float& m_a, float& s_a, float m_b, float s_b) {
+    if (s_b <= 0.0f) return;
+    if (s_a <= 0.0f) { m_a = m_b; s_a = s_b; return; }
+    const float m = fmaxf(m_a, m_b);
+    s_a = s_a * expf(m_a - m) + s_b * expf(m_b - m);
+    m_a = m;
+}
+
 // Online-LSE combine that also returns whether operand b strictly wins argmax.
 __device__ __forceinline__ void sm120_online_lse_combine_with_pick(
     float la, float lb, bool base_e, float& merged_lse, bool& pick_b) {
@@ -318,7 +356,17 @@ __device__ __forceinline__ void sm120_affine_scan_combine(
 // Orthonormal Block-64 Walsh-Hadamard Transform (FWHT-64) + Rademacher-Walsh
 // ============================================================================
 
-static constexpr uint64_t kSm120RadSignMask64 = 0xD2C7A5B961E348F1ULL;
+// Canonical Rademacher-64 base sign mask (must match abi_schema.RAD_SIGN_MASK64).
+static constexpr uint64_t kSm120RadSignMask64 = 0x965A3C69A5C3695AULL;
+static constexpr uint32_t kSm120Fp4Packed2xU32 = 0xC8643210U;
+static constexpr float kSm120LloydMaxG16Mag[8] = {
+    0.1284f, 0.3881f, 0.6568f, 0.9424f, 1.2562f, 1.6180f, 2.0690f, 2.7326f
+};
+static constexpr float kSm120LloydMaxG16Mid[7] = {
+    0.2582f, 0.5224f, 0.7996f, 1.0993f, 1.4371f, 1.8435f, 2.4008f
+};
+static constexpr float kSm120LloydMaxG4Mag[2] = { 0.4528f, 1.5104f };
+static constexpr float kSm120LloydMaxG4Mid = 0.9816f;
 
 __device__ __forceinline__ float sm120_rad_walsh_sign64(
     unsigned int j, uint32_t walsh_row) {
@@ -327,7 +375,13 @@ __device__ __forceinline__ float sm120_rad_walsh_sign64(
         static_cast<unsigned int>((kSm120RadSignMask64 >> idx) & 1ULL);
     const unsigned int walsh_bit =
         static_cast<unsigned int>(__popc(walsh_row & idx) & 1);
-    return ((base_bit ^ walsh_bit) != 0U) ? 1.0f : -1.0f;
+    return ((base_bit ^ walsh_bit) != 0U) ? -1.0f : 1.0f;
+}
+
+__device__ __forceinline__ void sm120_rad_sign_flip_pair(
+    float& a, float& b, uint64_t mask, unsigned int lane) {
+    if ((mask >> (lane * 2U)) & 1ULL) a = -a;
+    if ((mask >> (lane * 2U + 1U)) & 1ULL) b = -b;
 }
 
 __device__ __forceinline__ void sm120_fwht64_warp_pair(
@@ -348,9 +402,41 @@ __device__ __forceinline__ void sm120_fwht64_warp_pair(
     b *= 0.125f;
 }
 
+__device__ __forceinline__ void fwht64_warp_pair(float& a, float& b, unsigned int lane) {
+    sm120_fwht64_warp_pair(a, b, lane);
+}
+
 // ============================================================================
-// BF16 / FP8 E4M3 / NVFP4 E2M1 Pack & Conversion Primitives (Zero FP16 Compute)
+// BF16 / FP8 E4M3 / NVFP4 E2M1 / Lloyd-Max Pack & Conversion Primitives
 // ============================================================================
+
+__device__ __forceinline__ float bf16_to_f32(uint16_t b) {
+    return __uint_as_float(static_cast<uint32_t>(b) << 16U);
+}
+
+__device__ __forceinline__ uint16_t f32_to_bf16_rn(float x) {
+    const uint32_t u = __float_as_uint(x);
+    if ((u & 0x7F800000U) == 0x7F800000U) {
+        return static_cast<uint16_t>((u >> 16U) | ((u & 0x007FFFFFU) ? 0x0040U : 0U));
+    }
+    return static_cast<uint16_t>((u + 0x00007FFFU + ((u >> 16U) & 1U)) >> 16U);
+}
+
+__device__ __forceinline__ void atomicAdd_bf16(uint16_t* addr, float val) {
+    const uintptr_t ba = reinterpret_cast<uintptr_t>(addr);
+    uint32_t* base = reinterpret_cast<uint32_t*>(ba & ~3ULL);
+    const bool hi = (ba & 2ULL) != 0ULL;
+    uint32_t old_u = *base, assumed;
+    do {
+        assumed = old_u;
+        const uint16_t nb = f32_to_bf16_rn(
+            bf16_to_f32(static_cast<uint16_t>(hi ? (assumed >> 16U) : (assumed & 0xFFFFU))) + val);
+        const uint32_t nu = hi
+            ? ((assumed & 0x0000FFFFU) | (static_cast<uint32_t>(nb) << 16U))
+            : ((assumed & 0xFFFF0000U) | nb);
+        old_u = atomicCAS(base, assumed, nu);
+    } while (assumed != old_u);
+}
 
 __device__ __forceinline__ uint32_t sm120_pack_bf16x2(float a, float b) {
     uint32_t out;
@@ -358,10 +444,132 @@ __device__ __forceinline__ uint32_t sm120_pack_bf16x2(float a, float b) {
     return out;
 }
 
+__device__ __forceinline__ uint32_t pack_bf16x2(float a, float b) {
+    return sm120_pack_bf16x2(a, b);
+}
+
 __device__ __forceinline__ uint16_t sm120_pack_e4m3x2(float a, float b) {
     uint16_t out;
     asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(out) : "f"(a), "f"(b));
     return out;
+}
+
+__device__ __forceinline__ uint16_t pack_e4m3x2_rn(float a, float b) {
+    return sm120_pack_e4m3x2(a, b);
+}
+
+__device__ __forceinline__ __half f32_to_f16_rn(float x) {
+    uint16_t h;
+    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(h) : "f"(x));
+    return __ushort_as_half(h);
+}
+
+__device__ __forceinline__ uint8_t f32_to_ue4m3_rn(float x) {
+    if (x <= 0.0f) return 0U;
+    return static_cast<uint8_t>(sm120_pack_e4m3x2(x, 0.0f) & 0x7FU);
+}
+
+__device__ __forceinline__ float ue4m3_to_f32_u(uint8_t u) {
+    const uint32_t e = (static_cast<uint32_t>(u) >> 3U) & 0xFU, m = static_cast<uint32_t>(u) & 7U;
+    return (e == 0U) ? (static_cast<float>(m) * (1.0f / 512.0f)) : __uint_as_float(((e + 120U) << 23U) | (m << 20U));
+}
+
+__device__ __forceinline__ float fp4_e2m1_to_f32(uint8_t nib) {
+    const float v = 0.5f * static_cast<float>((kSm120Fp4Packed2xU32 >> ((static_cast<uint32_t>(nib) & 7U) * 4U)) & 0xFU);
+    return (nib & 8U) ? -v : v;
+}
+
+__device__ __forceinline__ uint32_t f32_to_fp4_e2m1(float z, float* recon = nullptr) {
+    const float az = fabsf(z);
+    const uint32_t mag = static_cast<uint32_t>((az > 0.25f) + (az >= 0.75f) + (az > 1.25f) + (az >= 1.75f) + (az > 2.5f) + (az >= 3.5f) + (az > 5.0f));
+    const uint32_t nib = ((z < 0.0f) ? 8U : 0U) | mag;
+    if (recon) *recon = fp4_e2m1_to_f32(static_cast<uint8_t>(nib));
+    return nib;
+}
+
+__device__ __forceinline__ uint8_t pack_e2m1x2_rn(float a, float b) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+    uint32_t out;
+    asm("{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, %2, %1; cvt.u32.u8 %0, t; }\n" : "=r"(out) : "f"(a), "f"(b));
+    return static_cast<uint8_t>(out & 0xFFU);
+#else
+    return static_cast<uint8_t>((f32_to_fp4_e2m1(a) & 0xFU) | ((f32_to_fp4_e2m1(b) & 0xFU) << 4U));
+#endif
+}
+
+__device__ __forceinline__ uint32_t pack_e2m1x8_f32(
+    float v0, float v1, float v2, float v3, float v4, float v5, float v6, float v7) {
+    return static_cast<uint32_t>(pack_e2m1x2_rn(v0, v1))
+         | (static_cast<uint32_t>(pack_e2m1x2_rn(v2, v3)) << 8U)
+         | (static_cast<uint32_t>(pack_e2m1x2_rn(v4, v5)) << 16U)
+         | (static_cast<uint32_t>(pack_e2m1x2_rn(v6, v7)) << 24U);
+}
+
+__device__ __forceinline__ void chan_welford_combine(
+    float& c_a, float& m_a, float& m2_a, float c_b, float m_b, float m2_b) {
+    float cn, mn, m2n;
+    sm120_welford_combine(c_a, m_a, m2_a, c_b, m_b, m2_b, cn, mn, m2n);
+    c_a = cn; m_a = mn; m2_a = m2n;
+}
+
+__device__ __forceinline__ float fp8_e4m3_to_f32(uint8_t b) {
+    const uint32_t s = (static_cast<uint32_t>(b) & 0x80U) << 24U;
+    const uint32_t e = (static_cast<uint32_t>(b) >> 3U) & 0x0FU;
+    const uint32_t m = static_cast<uint32_t>(b) & 0x07U;
+    if (e == 0U) return (m == 0U) ? __uint_as_float(s) : ((s ? -1.0f : 1.0f) * static_cast<float>(m) * (1.0f / 512.0f));
+    if (e == 15U && m == 7U) return __uint_as_float(0x7FC00000U);
+    return __uint_as_float(s | ((e + 120U) << 23U) | (m << 20U));
+}
+
+// Branchless IEEE FP8 E4M3fn encode with exact subnormal rounding (matches AIR & PyTorch).
+__device__ __forceinline__ uint8_t f32_to_fp8_e4m3_rn(float x, float* recon = nullptr) {
+    const float cl = fmaxf(-448.0f, fminf(448.0f, x));
+    const uint32_t sb = (cl < 0.0f) ? 0x80U : 0U;
+    const float ax = fabsf(cl);
+    const uint32_t bi = __float_as_uint(ax);
+    const uint32_t e32 = (bi >> 23U) & 0xFFU;
+    const uint32_t m32 = bi & 0x7FFFFFU;
+    uint32_t mag;
+    if (e32 < 121U) {
+        const int32_t si = static_cast<int32_t>(rintf(ax * 512.0f));
+        mag = static_cast<uint32_t>(si < 0 ? 0 : (si > 7 ? 7 : si));
+    } else {
+        uint32_t e8 = e32 - 120U;
+        uint32_t m8 = (m32 + 0x80000U) >> 20U;
+        if (m8 >= 8U) { e8 += 1U; m8 = 0U; }
+        mag = (e8 << 3U) | m8;
+        if (mag > 126U) mag = 126U;
+    }
+    const uint8_t u8 = static_cast<uint8_t>(sb | mag);
+    if (recon) *recon = fp8_e4m3_to_f32(u8);
+    return u8;
+}
+
+__device__ __forceinline__ float sm120_lloyd16_decode(uint32_t c) {
+    const uint32_t idx = (c < 8U) ? (7U - c) : (c - 8U);
+    const float v = kSm120LloydMaxG16Mag[idx & 7U];
+    return (c < 8U) ? -v : v;
+}
+
+__device__ __forceinline__ uint32_t sm120_lloyd16_encode(float z, float* recon = nullptr) {
+    const float az = fabsf(z);
+    uint32_t idx = 0U;
+    #pragma unroll
+    for (uint32_t i = 0U; i < 7U; ++i) idx += (az >= kSm120LloydMaxG16Mid[i]) ? 1U : 0U;
+    if (recon) *recon = (z < 0.0f) ? -kSm120LloydMaxG16Mag[idx] : kSm120LloydMaxG16Mag[idx];
+    return (z < 0.0f) ? (7U - idx) : (8U + idx);
+}
+
+__device__ __forceinline__ float sm120_lloyd4_decode(uint32_t c) {
+    const float v = ((c & 1U) == 0U || c == 3U) ? kSm120LloydMaxG4Mag[1] : kSm120LloydMaxG4Mag[0];
+    return (c < 2U) ? -v : v;
+}
+
+__device__ __forceinline__ uint32_t sm120_lloyd4_encode(float z, float* recon = nullptr) {
+    const bool hi = fabsf(z) >= kSm120LloydMaxG4Mid;
+    const float rv = hi ? kSm120LloydMaxG4Mag[1] : kSm120LloydMaxG4Mag[0];
+    if (recon) *recon = (z < 0.0f) ? -rv : rv;
+    return (z < 0.0f) ? (hi ? 0U : 1U) : (hi ? 3U : 2U);
 }
 
 __device__ __forceinline__ int32_t sm120_e2m1x4_to_i8x4(uint32_t u) {
@@ -373,4 +581,43 @@ __device__ __forceinline__ int32_t sm120_e2m1x4_to_i8x4(uint32_t u) {
         ((u & 0x0800u) << 5) | ((u & 0x8000u) << 9);
     const uint32_t mask = s * 0xFFu;
     return static_cast<int32_t>((pos & ~mask) | (neg & mask));
+}
+
+// ============================================================================
+// System-Scope Memory Ordering & Virtual-Channel Completion Signaling
+// ============================================================================
+
+__device__ __forceinline__ unsigned long long to_global_addr(const void* ptr) {
+#if defined(__CUDA_ARCH__)
+    return static_cast<unsigned long long>(__cvta_generic_to_global(ptr));
+#else
+    return static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(ptr));
+#endif
+}
+
+__device__ __forceinline__ void st_release_sys_u32(uint32_t* ptr, uint32_t val) {
+    asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(to_global_addr(ptr)), "r"(val) : "memory");
+}
+
+__device__ __forceinline__ uint32_t ld_acquire_sys_u32(const uint32_t* ptr) {
+    uint32_t val = 0U;
+    asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(val) : "l"(to_global_addr(ptr)) : "memory");
+    return val;
+}
+
+__device__ __forceinline__ void signal_vc_last_cta(
+    const uint32_t* __restrict__ dev_seq, uint32_t* __restrict__ dev_done, uint32_t* __restrict__ peer_flag,
+    int32_t vc_id, int64_t* __restrict__ peer_count_dst = nullptr, int64_t peer_count_val = 0) {
+    __syncthreads();
+    if (threadIdx.x != 0 || threadIdx.y != 0) return;
+    __threadfence_system();
+    if (!peer_flag || !dev_seq || !dev_done) return;
+    const uint32_t total = gridDim.x * gridDim.y * gridDim.z;
+    const uint32_t target = dev_seq[vc_id] + 1U;
+    if (atomicAdd(&dev_done[vc_id], 1U) == total - 1U) {
+        dev_done[vc_id] = 0U;
+        if (peer_count_dst) *peer_count_dst = peer_count_val;
+        __threadfence_system();
+        st_release_sys_u32(&peer_flag[vc_id], target);
+    }
 }

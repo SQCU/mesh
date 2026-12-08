@@ -35,26 +35,6 @@ constexpr int64_t kHad6PkBlockBytes = 52;
 constexpr int kNicMaxVcs = 8;
 constexpr int kNicMaxRails = 4;
 
-__device__ __forceinline__ unsigned long long to_global_addr(const void* ptr) {
-#if defined(__CUDA_ARCH__)
-    return static_cast<unsigned long long>(__cvta_generic_to_global(ptr));
-#else
-    return static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(ptr));
-#endif
-}
-
-__device__ __forceinline__ void st_release_sys_u32(uint32_t* ptr, uint32_t val) {
-    const unsigned long long g = to_global_addr(ptr);
-    asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(g), "r"(val) : "memory");
-}
-
-__device__ __forceinline__ uint32_t ld_acquire_sys_u32(const uint32_t* ptr) {
-    const unsigned long long g = to_global_addr(ptr);
-    uint32_t val = 0U;
-    asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(val) : "l"(g) : "memory");
-    return val;
-}
-
 __device__ __forceinline__ void polite_backoff() {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
     asm volatile("nanosleep.u32 64;");
@@ -343,22 +323,6 @@ __device__ __forceinline__ float combine_monoid_elem(
             return bo;
         }
         default: return pa;
-    }
-}
-
-__device__ __forceinline__ void signal_vc_last_cta(
-    const uint32_t* __restrict__ dev_seq, uint32_t* __restrict__ dev_done, uint32_t* __restrict__ peer_flag,
-    int32_t vc_id, int64_t* __restrict__ peer_count_dst, int64_t peer_count_val) {
-    __syncthreads();
-    if (threadIdx.x != 0) return;
-    __threadfence_system();
-    if (!peer_flag || !dev_seq || !dev_done) return;
-    const uint32_t target = dev_seq[vc_id] + 1U;
-    if (atomicAdd(&dev_done[vc_id], 1U) == static_cast<uint32_t>(gridDim.x - 1)) {
-        dev_done[vc_id] = 0U;
-        if (peer_count_dst) *peer_count_dst = peer_count_val;
-        __threadfence_system();
-        st_release_sys_u32(&peer_flag[vc_id], target);
     }
 }
 
@@ -668,7 +632,7 @@ struct Sm120NicRailCtx {
     uint32_t *tx_db_h = nullptr, *rx_db_h = nullptr;
     uint64_t* tx_frame_bytes_h = nullptr;
     void *tx_ring_d = nullptr, *rx_ring_d = nullptr, *tx_db_d = nullptr, *rx_db_d = nullptr, *tx_frame_bytes_d = nullptr;
-    uint32_t *tx_seq_dev = nullptr, *tx_done_dev = nullptr, *rx_seq_dev = nullptr;
+    uint32_t *tx_seq_dev = nullptr, *tx_done_dev = nullptr;  // Single per-VC seq counter: publish reads seq+1, await_fold advances seq.
     std::atomic<uint64_t> vc_tx_bytes[kNicMaxVcs];
     std::atomic<int> vc_rail_map[kNicMaxVcs];
     uint32_t tx_seen[kNicMaxVcs] = {};
@@ -688,7 +652,6 @@ static inline void free_nic_rail_buffers(Sm120NicRailCtx* c) {
     if (c->tx_frame_bytes_h) cudaFreeHost(c->tx_frame_bytes_h);
     if (c->tx_seq_dev) cudaFree(c->tx_seq_dev);
     if (c->tx_done_dev) cudaFree(c->tx_done_dev);
-    if (c->rx_seq_dev) cudaFree(c->rx_seq_dev);
 }
 
 static inline int32_t sanitize_tile_flags(int32_t flags, int32_t mop) {
@@ -845,8 +808,7 @@ int sm120_nic_rail_create(
     if (err == cudaSuccess) err = cudaHostGetDevicePointer(&ctx->tx_frame_bytes_d, ctx->tx_frame_bytes_h, 0);
     if (err == cudaSuccess) err = cudaMalloc(&ctx->tx_seq_dev, db_b);
     if (err == cudaSuccess) err = cudaMalloc(&ctx->tx_done_dev, db_b);
-    if (err == cudaSuccess) err = cudaMalloc(&ctx->rx_seq_dev, db_b);
-    if (err == cudaSuccess) { cudaMemset(ctx->tx_seq_dev, 0, db_b); cudaMemset(ctx->tx_done_dev, 0, db_b); cudaMemset(ctx->rx_seq_dev, 0, db_b); }
+    if (err == cudaSuccess) { cudaMemset(ctx->tx_seq_dev, 0, db_b); cudaMemset(ctx->tx_done_dev, 0, db_b); }
     if (err != cudaSuccess) { free_nic_rail_buffers(ctx); delete ctx; return static_cast<int>(err); }
 
     std::vector<std::thread> ct;
@@ -881,6 +843,7 @@ int sm120_nic_rail_get_vc_ptrs(void* handle, int vc_id, void* out_ptrs) {
     o->tx_buf = reinterpret_cast<uint8_t*>(c->tx_ring_d) + static_cast<size_t>(vc_id) * c->slot_bytes;
     o->rx_buf = reinterpret_cast<uint8_t*>(c->rx_ring_d) + static_cast<size_t>(vc_id) * c->slot_bytes;
     o->tx_doorbell_base = c->tx_db_d; o->rx_doorbell_base = c->rx_db_d;
+    // Publish reads dev_seq[vc]+1 (const); await_fold advances dev_seq[vc] in place -> both share tx_seq_dev.
     o->tx_seq_dev = c->tx_seq_dev; o->tx_done_dev = c->tx_done_dev; o->rx_seq_dev = c->tx_seq_dev;
     o->slot_bytes = c->slot_bytes;
     return static_cast<int>(cudaSuccess);

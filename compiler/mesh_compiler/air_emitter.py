@@ -13,11 +13,11 @@ import subprocess
 import tempfile
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+from .abi_schema import RAD_SIGN_MASK64 as _RAD_SIGN64_BASE
 from .hardware_model import AirCapability, AirToolchain, find_air_toolchain
 from .artifact_cache import ArtifactCache, ArtifactKey, sha256_hex
 
 _BK_FULL = 2147483647
-_RAD_SIGN64_BASE = 0x965A3C69A5C3695A
 _AIR_CACHE = ArtifactCache(namespace="air")
 _DESC_TY = '%"struct.mpp::tensor_ops::matmul2d_descriptor"'
 
@@ -26,8 +26,15 @@ _NAX_OP_RUN: Dict[Tuple[str, str], str] = {
     ("i8", "i8"): "@__tensorops_impl_matmul2d_op_run_cooperative_dv_i8_dv_i8_i32_v2",
     ("i8", "i4"): "@__tensorops_impl_matmul2d_op_run_cooperative_dv_i8_dv_i4_i32_v2",
 }
+_NAX_TG_DV_RUN: Dict[Tuple[str, str], str] = {
+    ("bf16", "bf16"): "@__tensorops_impl_matmul2d_op_run_cooperative_tg_b16_dv_b16_f32_v2",
+    ("i8", "i8"): "@__tensorops_impl_matmul2d_op_run_cooperative_tg_i8_dv_i8_i32_v2",
+    ("i8", "i4"): "@__tensorops_impl_matmul2d_op_run_cooperative_tg_i8_dv_i4_i32_v2",
+}
 _NAX_TG_RUN_BF16 = "@__tensorops_impl_matmul2d_op_run_cooperative_dv_b16_tg_b16_f32_v2"
 _NAX_TG_RUN_I8 = "@__tensorops_impl_matmul2d_op_run_cooperative_dv_i8_tg_i8_i32_v2"
+_NAX_TGTG_RUN_BF16 = "@__tensorops_impl_matmul2d_op_run_cooperative_tg_b16_tg_b16_f32_v2"
+_NAX_TGTG_RUN_I8 = "@__tensorops_impl_matmul2d_op_run_cooperative_tg_i8_tg_i8_i32_v2"
 
 
 def _f32_llvm_hex(val: float) -> str:
@@ -245,13 +252,20 @@ def _emit_nax_epilogue_f32(val_var: str, has_softcap: bool, epilogue_spec: Any, 
     return "\n".join(lines) + "\n"
 
 
-def _emit_air_pub_epilogue_ir(row_tg_var: str, pfx: str = "pub", *, sync_contract: Any = None) -> str:
-    """Strip-aware AIR64 one-sided /mesh0 DIRECT_RING publish epilogue driven purely by solver sync_contract."""
+def _emit_air_pub_epilogue_ir(row_tg_var: str, pfx: str = "pub", *, sync_contract: Any = None, indirect_exp_var: str | None = None) -> str:
+    """Strip-aware AIR64 one-sided /mesh0 DIRECT_RING publish epilogue with local-strip completion counter."""
     ao = int(getattr(sync_contract, "pub_atomic_order", 0))
     asc = int(getattr(sync_contract, "pub_atomic_scope", 2))
     all_w = bool(getattr(sync_contract, "pub_fence_all_warps", False))
     pre_fence = f"  call void @air.atomic.fence(i32 1, i32 5, i32 {asc}) #9\n" if all_w else ""
     acq_fence = f"  call void @air.atomic.fence(i32 1, i32 5, i32 {asc}) #9\n" if all_w else ""
+    exp_ir = (
+        f"  %{pfx}_exp_r = load i32, i32 addrspace(1)* %{pfx}_c1p, align 4\n"
+        f"  %{pfx}_use_ind = icmp eq i32 %{pfx}_exp_r, 0\n"
+        f"  %{pfx}_exp = select i1 %{pfx}_use_ind, i32 {indirect_exp_var}, i32 %{pfx}_exp_r\n"
+        if indirect_exp_var is not None else
+        f"  %{pfx}_exp = load i32, i32 addrspace(1)* %{pfx}_c1p, align 4\n"
+    )
     return (
         f"{pre_fence}  call void @air.wg.barrier(i32 1, i32 1) #15\n"
         f"  %{pfx}_is0 = icmp eq i32 %tid, 0\n  br i1 %{pfx}_is0, label %{pfx}_t0, label %{pfx}_done\n{pfx}_t0:\n"
@@ -260,7 +274,7 @@ def _emit_air_pub_epilogue_ir(row_tg_var: str, pfx: str = "pub", *, sync_contrac
         f"  %{pfx}_ns = load i32, i32 addrspace(1)* %{pfx}_c0p, align 4\n"
         f"  %{pfx}_on = icmp ne i32 %{pfx}_ns, 0\n  br i1 %{pfx}_on, label %{pfx}_act, label %{pfx}_done\n{pfx}_act:\n"
         f"  %{pfx}_c1p = getelementptr inbounds i32, i32 addrspace(1)* %pub_cfg, i64 1\n"
-        f"  %{pfx}_exp = load i32, i32 addrspace(1)* %{pfx}_c1p, align 4\n"
+        f"{exp_ir}"
         f"  %{pfx}_c2p = getelementptr inbounds i32, i32 addrspace(1)* %pub_cfg, i64 2\n"
         f"  %{pfx}_rps = load i32, i32 addrspace(1)* %{pfx}_c2p, align 4\n"
         f"  %{pfx}_ms = icmp ugt i32 %{pfx}_ns, 1\n  br i1 %{pfx}_ms, label %{pfx}_div, label %{pfx}_s0\n{pfx}_div:\n"
@@ -293,6 +307,9 @@ def _emit_air_pub_epilogue_ir(row_tg_var: str, pfx: str = "pub", *, sync_contrac
         f"  %{pfx}_rp = getelementptr inbounds i64, i64 addrspace(1)* %pub_ring, i64 %{pfx}_roff64\n"
         f"  call void @air.store.system_coherent.volatile.i64.p1i64(i64 %{pfx}_tok, i64 addrspace(1)* noundef align 8 %{pfx}_rp) #9\n"
         f"  %{pfx}_kn = add nuw i32 %{pfx}_k, 1\n  br label %{pfx}_lp\n{pfx}_lpe:\n"
+        f"  %{pfx}_lgoff = add nuw i64 %{pfx}_doff, 2\n"
+        f"  %{pfx}_lgp = getelementptr inbounds i32, i32 addrspace(1)* %pub_done, i64 %{pfx}_lgoff\n"
+        f"  %{pfx}_lgold = call i32 @air.atomic.global.add.u.i32(i32 addrspace(1)* nocapture %{pfx}_lgp, i32 1, i32 {ao}, i32 {asc}, i1 true) #9\n"
         f"  call void @air.atomic.fence(i32 1, i32 5, i32 3) #9\n  br label %{pfx}_done\n{pfx}_done:\n"
     )
 
@@ -540,10 +557,10 @@ def _emit_nax_ab_tensors(
     return "\n".join(lines) + "\n"
 
 
-def _emit_out_tensor_b16(tag: str, buf: str, N: int, ext_m: Any, ext_n: Any, tc_bf16: int) -> str:
+def _emit_out_tensor_b16(tag: str, buf: str, N: int, ext_m: Any, ext_n: Any, tc_bf16: int, *, col_off_64: str = "%col0_64") -> str:
     p = tag.lower()
     return (
-        f"  %{p}_row = mul nuw i64 %row0_64, {N}\n  %{p}_off = add nuw i64 %{p}_row, %col0_64\n"
+        f"  %{p}_row = mul nuw i64 %row0_64, {N}\n  %{p}_off = add nuw i64 %{p}_row, {col_off_64}\n"
         f"  %{p}_ptr = getelementptr inbounds bfloat, bfloat addrspace(1)* {buf}, i64 %{p}_off\n"
         f"  %{p}_i8 = bitcast bfloat addrspace(1)* %{p}_ptr to i8 addrspace(1)*\n"
         f"{_emit_strided_tensor_2d(tag, f'%{p}_i8', ext_n, ext_m, 1, N, tc_bf16)}\n"
@@ -554,16 +571,27 @@ def _emit_bf16_hi_stratum_to_smem(
     ct_hi: _CtCfg, desc_hi: str, sm_c: str, a_stride: int, k_hi: int, b_buf: str,
     tc_bf16: int, tc_f32: int, *,
     a_buf: str = "%A_hi", row_off_64: str = "%row0_64", col_off_64: str = "%col0_64",
-    ext_m: str = "%em", ext_n: str = "%en",
+    ext_m: str = "%em", ext_n: str = "%en", a_local_ptr: Optional[str] = None,
 ) -> str:
     """Shared BF16 outlier stratum NAX matmul -> TG FP32 ``sm_c`` store."""
+    if a_local_ptr is not None:
+        a_init_ir = (
+            f"  %ahi_i8 = bitcast bfloat addrspace(3)* {a_local_ptr} to i8 addrspace(3)*\n"
+            f"  store i32 {k_hi}, i32* %eA0, align 4\n  store i32 {ext_m}, i32* %eA1, align 4\n"
+            f"  store i32 1, i32* %sA0, align 4\n  store i32 {k_hi}, i32* %sA1, align 4\n"
+            f"{_ct_tensor_init('local', '%tA', '%ahi_i8', '%eA_p', '%sA_p', tc_bf16)}\n"
+        )
+    else:
+        a_init_ir = (
+            f"  %ahi_off = mul nuw i64 {row_off_64}, {a_stride}\n"
+            f"  %ahi_p = getelementptr inbounds bfloat, bfloat addrspace(1)* {a_buf}, i64 %ahi_off\n"
+            f"  %ahi_i8 = bitcast bfloat addrspace(1)* %ahi_p to i8 addrspace(1)*\n"
+            f"  store i32 {k_hi}, i32* %eA0, align 4\n  store i32 {ext_m}, i32* %eA1, align 4\n"
+            f"  store i32 1, i32* %sA0, align 4\n  store i32 {a_stride}, i32* %sA1, align 4\n"
+            f"{_ct_tensor_init('global', '%tA', '%ahi_i8', '%eA_p', '%sA_p', tc_bf16)}\n"
+        )
     return (
-        f"  %ahi_off = mul nuw i64 {row_off_64}, {a_stride}\n"
-        f"  %ahi_p = getelementptr inbounds bfloat, bfloat addrspace(1)* {a_buf}, i64 %ahi_off\n"
-        f"  %ahi_i8 = bitcast bfloat addrspace(1)* %ahi_p to i8 addrspace(1)*\n"
-        f"  store i32 {k_hi}, i32* %eA0, align 4\n  store i32 {ext_m}, i32* %eA1, align 4\n"
-        f"  store i32 1, i32* %sA0, align 4\n  store i32 {a_stride}, i32* %sA1, align 4\n"
-        f"{_ct_tensor_init('global', '%tA', '%ahi_i8', '%eA_p', '%sA_p', tc_bf16)}\n"
+        f"{a_init_ir}"
         f"  %bhi_off = mul nuw i64 {col_off_64}, {k_hi}\n"
         f"  %bhi_p = getelementptr inbounds bfloat, bfloat addrspace(1)* {b_buf}, i64 %bhi_off\n"
         f"  %bhi_i8 = bitcast bfloat addrspace(1)* %bhi_p to i8 addrspace(1)*\n"
@@ -572,7 +600,7 @@ def _emit_bf16_hi_stratum_to_smem(
         f"{_ct_tensor_init('global', '%tB', '%bhi_i8', '%eB_p', '%sB_p', tc_bf16)}\n"
         f"{ct_hi.init('%chi_raw', '%nt')}\n{_ct_desc_copy('%d_hi', desc_hi, 'dhi')}\n"
         f"{ct_hi.ptr('%chi_base', '%chi_raw', -1)}\n"
-        f"{_ct_run(_NAX_OP_RUN[('bf16', 'bf16')], '%d_hi', '%tA_raw', '%tB_raw', '%chi_base', '%nt')}\n"
+        f"{_ct_run(_NAX_TG_DV_RUN[('bf16', 'bf16')] if a_local_ptr is not None else _NAX_OP_RUN[('bf16', 'bf16')], '%d_hi', '%tA_raw', '%tB_raw', '%chi_base', '%nt')}\n"
         f"  %smc_base = getelementptr inbounds [{ct_hi.bm * ct_hi.bn} x float], [{ct_hi.bm * ct_hi.bn} x float] addrspace(3)* {sm_c}, i64 0, i64 0\n"
         f"  %smc_i8 = bitcast float addrspace(3)* %smc_base to i8 addrspace(3)*\n"
         f"{_emit_strided_tensor_2d('C', '%smc_i8', ct_hi.bn, ct_hi.bm, 1, ct_hi.bn, tc_f32, space='local')}\n"
@@ -695,14 +723,34 @@ def _emit_i8_unpack_stage(
 def _emit_i8_dbuf_kloop(
     k_lo: int, eff_bk: int, bk_sh: int, tc_i8: int, done_lbl: str,
     unpack_fn: Callable[[str, str, str], str],
+    a_gather_fn: Optional[Callable[[str, str, str], str]] = None,
 ) -> str:
     """Shared double-buffered TG-SRAM INT8@INT8 NAX K-loop (1-step or pipelined ping-pong)."""
     if (k_lo // eff_bk) == 1:
+        if a_gather_fn is not None:
+            return (
+                f"{unpack_fn('0', '%smb0_base', 'u0')}\n{a_gather_fn('0', '%sma0_base', 'ag0')}\n  call void @air.wg.barrier(i32 2, i32 1) #15\n"
+                f"{_ct_tensor_init('local', '%tA', '%sma0_base', '%eA_p', '%sA_p', tc_i8)}\n"
+                f"{_ct_run(_NAX_TGTG_RUN_I8, '%d_lo', '%tA_raw', '%tB_raw', '%clo_base', '%nt')}\n  br label %{done_lbl}"
+            )
         return (
             f"{unpack_fn('0', '%smb0_base', 'u0')}\n  call void @air.wg.barrier(i32 2, i32 1) #15\n"
             f"  %alo_p0 = getelementptr inbounds i8, i8 addrspace(1)* %A_lo, i64 %alo_row_off\n"
             f"{_ct_tensor_init('global', '%tA', '%alo_p0', '%eA_p', '%sA_p', tc_i8)}\n"
             f"{_ct_run(_NAX_TG_RUN_I8, '%d_lo', '%tA_raw', '%tB_raw', '%clo_base', '%nt')}\n  br label %{done_lbl}"
+        )
+    if a_gather_fn is not None:
+        return (
+            f"{unpack_fn('0', '%smb0_base', 'up')}\n{a_gather_fn('0', '%sma0_base', 'agp')}\n  call void @air.wg.barrier(i32 2, i32 1) #15\n  br label %lo_kloop\n"
+            f"lo_kloop:\n  %kb = phi i32 [ 0, %agp_done ], [ %kb_n, %lo_klatch ]\n"
+            f"  %kb_step = lshr i32 %kb, {bk_sh}\n  %par = and i32 %kb_step, 1\n  %is_p0 = icmp eq i32 %par, 0\n"
+            f"  %kb_n = add nuw i32 %kb, {eff_bk}\n  %kb_n64 = zext i32 %kb_n to i64\n  %has_nx = icmp ult i32 %kb_n, {k_lo}\n"
+            f"  br i1 %is_p0, label %mma_b0, label %mma_b1\n"
+            f"mma_b0:\n{_ct_tensor_init('local', '%tA', '%sma0_base', '%eA_p', '%sA_p', tc_i8)}\n{_ct_run(_NAX_TGTG_RUN_I8, '%d_lo', '%tA_raw', '%tB_raw', '%clo_base', '%nt')}\n  br i1 %has_nx, label %upk_b1, label %{done_lbl}\n"
+            f"upk_b1:\n{unpack_fn('%kb_n64', '%smb1_base', 'u1')}\n{a_gather_fn('%kb_n64', '%sma1_base', 'ag1')}\n  br label %lo_klatch\n"
+            f"mma_b1:\n{_ct_tensor_init('local', '%tA', '%sma1_base', '%eA_p', '%sA_p', tc_i8)}\n{_ct_run(_NAX_TGTG_RUN_I8, '%d_lo', '%tA_raw', '%tB1_raw', '%clo_base', '%nt')}\n  br i1 %has_nx, label %upk_b0, label %{done_lbl}\n"
+            f"upk_b0:\n{unpack_fn('%kb_n64', '%smb0_base', 'u0')}\n{a_gather_fn('%kb_n64', '%sma0_base', 'ag0')}\n  br label %lo_klatch\n"
+            f"lo_klatch:\n  call void @air.wg.barrier(i32 2, i32 1) #15\n  br label %lo_kloop"
         )
     return (
         f"{unpack_fn('0', '%smb0_base', 'up')}\n  call void @air.wg.barrier(i32 2, i32 1) #15\n  br label %lo_kloop\n"
@@ -720,94 +768,6 @@ def _emit_i8_dbuf_kloop(
     )
 
 
-def _emit_k_split4_ir(k_dim: int) -> Tuple[str, str]:
-    n64 = k_dim // 64
-    base_q, rem_q = (n64 // 4) * 64, n64 % 4
-    if rem_q == 0:
-        return str(base_q), f"  %k_off = mul nuw i64 %sg64, {base_q}\n"
-    return "%k_len", (
-        f"  %is_ex = icmp ult i32 %sg, {rem_q}\n  %k_len = select i1 %is_ex, i32 {base_q + 64}, i32 {base_q}\n"
-        f"  %ex_c = select i1 %is_ex, i32 %sg, i32 {rem_q}\n  %ex_c64 = zext i32 %ex_c to i64\n"
-        f"  %k_off_b = mul nuw i64 %sg64, {base_q}\n  %k_off_a = shl nuw i64 %ex_c64, 6\n  %k_off = add nuw i64 %k_off_b, %k_off_a\n"
-    )
-
-
-def _emit_ks4_pred_epi(
-    *, M: int, N: int, sm_red: str, acc_ty: str, is_bf16: bool, sm_sw: str, sx_val: str,
-    out_buf: str, y_rbase_var: str, accum_out: bool = False, has_softcap: bool = False,
-    epilogue_spec: Any = None, pub_mode: bool = False, sm_hi: str = "", scale_hex: Optional[str] = None,
-    use_cg_offset: bool = False,
-) -> str:
-    """Shared 8-column predicated KS4 reduction epilogue (used by ``emit_nax_ks4_32x32_gemm`` & ``add_mixed_stratum_ks4_air``)."""
-    ls = [f"  %row_ok = icmp ult i32 %rg, {M}", "  br i1 %row_ok, label %epi_row, label %epi_done", "epi_row:"]
-    for j in range(8):
-        p = f"e{j}"
-        ls += [
-            f"  %{p}_lc = add nuw i32 %col_base, {j}", f"  %{p}_cg = add nuw i32 %col0, %{p}_lc",
-            f"  %{p}_cok = icmp ult i32 %{p}_cg, {N}", f"  br i1 %{p}_cok, label %{p}_do, label %{p}_nx", f"{p}_do:",
-            f"  %{p}_idx = or i32 %r_sh5, %{p}_lc", f"  %{p}_i0 = zext i32 %{p}_idx to i64",
-            f"  %{p}_i1 = add nuw i64 %{p}_i0, 1024", f"  %{p}_i2 = add nuw i64 %{p}_i0, 2048", f"  %{p}_i3 = add nuw i64 %{p}_i0, 3072",
-        ] + [
-            f"  %{p}_p{q} = getelementptr inbounds [4096 x {acc_ty}], [4096 x {acc_ty}] addrspace(3)* {sm_red}, i64 0, i64 %{p}_i{q}\n  %{p}_v{q} = load {acc_ty}, {acc_ty} addrspace(3)* %{p}_p{q}, align 4"
-            for q in range(4)
-        ] + [f"  %{p}_lc64 = zext i32 %{p}_lc to i64"]
-        if is_bf16:
-            ls += [f"  %{p}_s01 = fadd fast float %{p}_v0, %{p}_v1", f"  %{p}_s23 = fadd fast float %{p}_v2, %{p}_v3", f"  %{p}_val = fadd fast float %{p}_s01, %{p}_s23"]
-        else:
-            ls += [
-                f"  %{p}_s01 = add i32 %{p}_v0, %{p}_v1", f"  %{p}_s23 = add i32 %{p}_v2, %{p}_v3", f"  %{p}_tot = add i32 %{p}_s01, %{p}_s23",
-                f"  %{p}_f = call fast float @air.convert.f.f32.s.i32(i32 %{p}_tot) #11",
-                f"  %{p}_swp = getelementptr inbounds [32 x float], [32 x float] addrspace(3)* {sm_sw}, i64 0, i64 %{p}_lc64",
-                f"  %{p}_sw = load float, float addrspace(3)* %{p}_swp, align 4",
-                f"  %{p}_m0 = fmul fast float %{p}_f, {sx_val}", f"  %{p}_qval = fmul fast float %{p}_m0, %{p}_sw",
-            ]
-            if sm_hi:
-                ls += [
-                    f"  %{p}_hp = getelementptr inbounds [1024 x float], [1024 x float] addrspace(3)* {sm_hi}, i64 0, i64 %{p}_i0",
-                    f"  %{p}_hv = load float, float addrspace(3)* %{p}_hp, align 4",
-                    f"  %{p}_val = fadd fast float %{p}_qval, %{p}_hv",
-                ]
-            else:
-                ls.append(f"  %{p}_val = fadd fast float %{p}_qval, 0.000000e+00")
-        if use_cg_offset:
-            ls += [f"  %{p}_cg64 = zext i32 %{p}_cg to i64", f"  %{p}_yoff = add nuw i64 {y_rbase_var}, %{p}_cg64"]
-        else:
-            ls.append(f"  %{p}_yoff = add nuw i64 {y_rbase_var}, %{p}_lc64")
-        ls.append(f"  %{p}_yp = getelementptr inbounds bfloat, bfloat addrspace(1)* {out_buf}, i64 %{p}_yoff")
-        if accum_out:
-            ls += [f"  %{p}_ob = load bfloat, bfloat addrspace(1)* %{p}_yp, align 2", f"  %{p}_of = fpext bfloat %{p}_ob to float", f"  %{p}_pre = fadd fast float %{p}_of, %{p}_val"]
-        else:
-            ls.append(f"  %{p}_pre = fadd fast float %{p}_val, 0.000000e+00")
-        if scale_hex is not None:
-            ls.append(f"  %{p}_fin = fmul fast float %{p}_pre, {scale_hex}")
-        else:
-            ls.append(_emit_nax_epilogue_f32(f"%{p}_pre", has_softcap, epilogue_spec, p, f"%{p}_fin").rstrip())
-        ls.append(f"  %{p}_outb = fptrunc float %{p}_fin to bfloat")
-        if pub_mode:
-            ls += [f"  %{p}_outi = bitcast bfloat %{p}_outb to i16", f"  %{p}_ypi = bitcast bfloat addrspace(1)* %{p}_yp to i16 addrspace(1)*", f"  call void @air.store.system_coherent.volatile.i16.p1i16(i16 %{p}_outi, i16 addrspace(1)* noundef align 2 %{p}_ypi) #9"]
-        else:
-            ls.append(f"  store bfloat %{p}_outb, bfloat addrspace(1)* %{p}_yp, align 2")
-        ls += [f"  br label %{p}_nx", f"{p}_nx:"]
-    return "\n".join(ls + ["  br label %epi_done", "epi_done:"])
-
-
-def _emit_pub_volatile_store(N: int, ext_m: Any, ext_n: Any, pred: bool, bf_var: str = "%bf", out_buf: str = "%Y") -> str:
-    pguard = (
-        f"  %lr_ok = icmp ult i32 %lr, {ext_m}\n  %lc_ok = icmp ult i32 %lc, {ext_n}\n"
-        "  %l_ok = and i1 %lr_ok, %lc_ok\n  br i1 %l_ok, label %epi_st, label %epi_latch\nepi_st:\n"
-        if pred else ""
-    )
-    return (
-        f"{pguard}  %gr = add nuw i32 %row0, %lr\n  %gc = add nuw i32 %col0, %lc\n"
-        f"  %gr64 = zext i32 %gr to i64\n  %gc64 = zext i32 %gc to i64\n"
-        f"  %y_rr = mul nuw i64 %gr64, {N}\n  %y_idx = add nuw i64 %y_rr, %gc64\n"
-        f"  %y_ep = getelementptr inbounds bfloat, bfloat addrspace(1)* {out_buf}, i64 %y_idx\n"
-        f"  %y_epi = bitcast bfloat addrspace(1)* %y_ep to i16 addrspace(1)*\n"
-        f"  %bf_i16 = bitcast bfloat {bf_var} to i16\n"
-        f"  call void @air.store.system_coherent.volatile.i16.p1i16(i16 %bf_i16, i16 addrspace(1)* noundef align 2 %y_epi) #9\n"
-    )
-
-
 def _emit_pub_tg_stage(bn_sh: int, bf_var: str, sm_base_ptr: str, *, strided_f32: bool = False) -> str:
     if strided_f32:
         return f"  %pub_sp = bitcast float addrspace(3)* %sm_p to bfloat addrspace(3)*\n  store bfloat {bf_var}, bfloat addrspace(3)* %pub_sp, align 2\n"
@@ -822,7 +782,7 @@ def _emit_pub_tg_stage(bn_sh: int, bf_var: str, sm_base_ptr: str, *, strided_f32
 def _emit_vec_pub_flush_ir(
     BM: int, BN: int, N: int, max_wg: int, ext_m: Any, ext_n: Any, pred: bool, out_buf: str,
     *, sm_base_ptr: str, strided_f32: bool = False, pfx: str = "vp",
-    row_base: str = "%row0", col_base: str = "%col0",
+    row_base: str = "%row0", col_base: str = "%col0", strip_axis: str = "row", M_rows: int = 1,
 ) -> str:
     n_v4 = (BM * BN) // 4
     bn_pow2 = BN > 0 and (BN & (BN - 1)) == 0
@@ -852,15 +812,36 @@ def _emit_vec_pub_flush_ir(
             f"  %{pfx}_p64 = bitcast bfloat addrspace(3)* %{pfx}_bp to i64 addrspace(3)*\n"
             f"  %{pfx}_v64 = load i64, i64 addrspace(3)* %{pfx}_p64, align 8\n"
         )
+    col_strip_pack = (strip_axis == "col") and (M_rows > 1)
+    if col_strip_pack:
+        pre_cs = (
+            f"  %{pfx}_csp0 = getelementptr inbounds i32, i32 addrspace(1)* %pub_cfg, i64 0\n"
+            f"  %{pfx}_cs_ns = load i32, i32 addrspace(1)* %{pfx}_csp0, align 4\n"
+            f"  %{pfx}_cs_ok = icmp ugt i32 %{pfx}_cs_ns, 1\n"
+            f"  %{pfx}_cs_d = select i1 %{pfx}_cs_ok, i32 %{pfx}_cs_ns, i32 1\n"
+            f"  %{pfx}_cs_w = udiv i32 {N}, %{pfx}_cs_d\n"
+            f"  %{pfx}_cs_w64 = zext i32 %{pfx}_cs_w to i64\n"
+        )
+        addr_ir = (
+            f"  %{pfx}_gr = add nuw i32 {row_base}, %{pfx}_lr\n  %{pfx}_gc = add nuw i32 {col_base}, %{pfx}_lc\n"
+            f"  %{pfx}_cs_s = udiv i32 %{pfx}_gc, %{pfx}_cs_w\n  %{pfx}_cs_ci = urem i32 %{pfx}_gc, %{pfx}_cs_w\n"
+            f"  %{pfx}_cs_s64 = zext i32 %{pfx}_cs_s to i64\n  %{pfx}_gr64 = zext i32 %{pfx}_gr to i64\n  %{pfx}_cs_ci64 = zext i32 %{pfx}_cs_ci to i64\n"
+            f"  %{pfx}_cs_sr = mul nuw i64 %{pfx}_cs_s64, {int(M_rows)}\n  %{pfx}_cs_rr = add nuw i64 %{pfx}_cs_sr, %{pfx}_gr64\n"
+            f"  %{pfx}_yrr = mul nuw i64 %{pfx}_cs_rr, %{pfx}_cs_w64\n  %{pfx}_yidx = add nuw i64 %{pfx}_yrr, %{pfx}_cs_ci64\n"
+        )
+    else:
+        pre_cs = ""
+        addr_ir = (
+            f"  %{pfx}_gr = add nuw i32 {row_base}, %{pfx}_lr\n  %{pfx}_gc = add nuw i32 {col_base}, %{pfx}_lc\n"
+            f"  %{pfx}_gr64 = zext i32 %{pfx}_gr to i64\n  %{pfx}_gc64 = zext i32 %{pfx}_gc to i64\n"
+            f"  %{pfx}_yrr = mul nuw i64 %{pfx}_gr64, {N}\n  %{pfx}_yidx = add nuw i64 %{pfx}_yrr, %{pfx}_gc64\n"
+        )
     return (
-        f"  call void @air.wg.barrier(i32 2, i32 1) #15\n  br label %{pfx}_hdr\n{pfx}_hdr:\n"
+        f"  call void @air.wg.barrier(i32 2, i32 1) #15\n{pre_cs}  br label %{pfx}_hdr\n{pfx}_hdr:\n"
         f"  %{pfx}_vi = phi i32 [ %tid, %do_store ], [ %{pfx}_vn, %{pfx}_latch ]\n"
         f"  %{pfx}_dn = icmp ult i32 %{pfx}_vi, {n_v4}\n  br i1 %{pfx}_dn, label %{pfx}_body, label %{pfx}_done\n{pfx}_body:\n"
         f"  %{pfx}_e0 = shl nuw i32 %{pfx}_vi, 2\n{lr_lc_ir}"
-        f"{pguard}{ld_ir}"
-        f"  %{pfx}_gr = add nuw i32 {row_base}, %{pfx}_lr\n  %{pfx}_gc = add nuw i32 {col_base}, %{pfx}_lc\n"
-        f"  %{pfx}_gr64 = zext i32 %{pfx}_gr to i64\n  %{pfx}_gc64 = zext i32 %{pfx}_gc to i64\n"
-        f"  %{pfx}_yrr = mul nuw i64 %{pfx}_gr64, {N}\n  %{pfx}_yidx = add nuw i64 %{pfx}_yrr, %{pfx}_gc64\n"
+        f"{pguard}{ld_ir}{addr_ir}"
         f"  %{pfx}_yep = getelementptr inbounds bfloat, bfloat addrspace(1)* {out_buf}, i64 %{pfx}_yidx\n"
         f"  %{pfx}_yp64 = bitcast bfloat addrspace(1)* %{pfx}_yep to i64 addrspace(1)*\n"
         f"  call void @air.store.system_coherent.volatile.i64.p1i64(i64 %{pfx}_v64, i64 addrspace(1)* noundef align 8 %{pfx}_yp64) #9\n"
@@ -875,16 +856,26 @@ _AIR_DT_MAP: Dict[str, Tuple[str, str, int]] = {
 }
 
 
-def _emit_tg_scale_load_loop(n_sc: int, buf: str, sm: str, base: str, ext: str, pred: bool, max_wg: int, tag: str) -> str:
+def _emit_tg_scale_load_loop(
+    n_sc: int, buf: str, sm: str, base: str, ext: str, pred: bool, max_wg: int, tag: str, *,
+    sm_tok: Optional[str] = None,
+) -> str:
     """Stage 1 helper: cooperative TG scale preload supporting arbitrary ``n_sc`` vs ``max_wg``."""
     ls: List[str] = []
     for it in range((n_sc + max_wg - 1) // max_wg):
         off = it * max_wg
         idx = f"%{tag}i{it}"
+        if sm_tok is not None:
+            g_ir = (
+                f"  %{tag}tkp{it} = getelementptr inbounds [{n_sc} x i32], [{n_sc} x i32] addrspace(3)* {sm_tok}, i64 0, i64 %{tag}l64_{it}\n"
+                f"  %{tag}g{it} = load i32, i32 addrspace(3)* %{tag}tkp{it}, align 4\n"
+            )
+        else:
+            g_ir = f"  %{tag}g{it} = add nuw i32 {base}, {idx}\n"
         body = (
-            f"  {idx} = add nuw i32 %tid, {off}\n  %{tag}g{it} = add nuw i32 {base}, {idx}\n"
+            f"  {idx} = add nuw i32 %tid, {off}\n  %{tag}l64_{it} = zext i32 {idx} to i64\n{g_ir}"
             f"  %{tag}g64_{it} = zext i32 %{tag}g{it} to i64\n  %{tag}p{it} = getelementptr inbounds float, float addrspace(1)* {buf}, i64 %{tag}g64_{it}\n"
-            f"  %{tag}v{it} = load float, float addrspace(1)* %{tag}p{it}, align 4\n  %{tag}l64_{it} = zext i32 {idx} to i64\n"
+            f"  %{tag}v{it} = load float, float addrspace(1)* %{tag}p{it}, align 4\n"
             f"  %{tag}sp{it} = getelementptr inbounds [{n_sc} x float], [{n_sc} x float] addrspace(3)* {sm}, i64 0, i64 %{tag}l64_{it}\n"
             f"  store float %{tag}v{it}, float addrspace(3)* %{tag}sp{it}, align 4\n"
         )
@@ -898,6 +889,59 @@ def _emit_tg_scale_load_loop(n_sc: int, buf: str, sm: str, base: str, ext: str, 
                 f"  br i1 %{tag}ok{it}, label %l{tag}_{it}, label %c{tag}_{it}\nl{tag}_{it}:\n{body}  br label %c{tag}_{it}\nc{tag}_{it}:\n"
             )
     return "".join(ls)
+
+
+def _emit_sparse_tok_preload(n_tok: int, tok_buf: str, sm_tok: str, row0: str, ext_m: str, max_wg: int) -> str:
+    ls: List[str] = []
+    for it in range((n_tok + max_wg - 1) // max_wg):
+        off = it * max_wg
+        ls.append(
+            f"  %tk_i{it} = add nuw i32 %tid, {off}\n  %tk_lim{it} = icmp ult i32 %tk_i{it}, {n_tok}\n"
+            f"  br i1 %tk_lim{it}, label %tk_w{it}, label %tk_dn{it}\ntk_w{it}:\n"
+            f"  %tk_ok{it} = icmp ult i32 %tk_i{it}, {ext_m}\n  %tk_slot{it} = add nuw i32 {row0}, %tk_i{it}\n"
+            f"  %tk_s64_{it} = zext i32 %tk_slot{it} to i64\n  %tk_l64_{it} = zext i32 %tk_i{it} to i64\n"
+            f"  %tk_dp{it} = getelementptr inbounds [{n_tok} x i32], [{n_tok} x i32] addrspace(3)* {sm_tok}, i64 0, i64 %tk_l64_{it}\n"
+            f"  br i1 %tk_ok{it}, label %tk_ld{it}, label %tk_zr{it}\ntk_ld{it}:\n"
+            f"  %tk_gp{it} = getelementptr inbounds i32, i32 addrspace(1)* {tok_buf}, i64 %tk_s64_{it}\n"
+            f"  %tk_v{it} = load i32, i32 addrspace(1)* %tk_gp{it}, align 4\n"
+            f"  store i32 %tk_v{it}, i32 addrspace(3)* %tk_dp{it}, align 4\n  br label %tk_dn{it}\ntk_zr{it}:\n"
+            f"  store i32 0, i32 addrspace(3)* %tk_dp{it}, align 4\n  br label %tk_dn{it}\ntk_dn{it}:\n"
+        )
+    return "".join(ls) + "  call void @air.wg.barrier(i32 2, i32 1) #15\n"
+
+
+def _emit_sparse_a_gather_ir(
+    BM: int, a_bk: int, max_wg: int, a_buf: str, a_stride: int, a_k_off: int,
+    k0_i64: str, sm_tok: str, n_tok: int, sm_a_ptr: str, ext_m: str, is_bf16: bool, pfx: str,
+) -> str:
+    """Branchless coalesced TG-SRAM gather of ``BM x a_bk`` tile from ``a_buf[sm_tok[r], k0 + c]``."""
+    el_ty, zero_v, al = ("bfloat", "0xR0000", 2) if is_bf16 else ("i8", "0", 1)
+    tot = BM * a_bk
+    bk_sh = _log2_exact(a_bk) if (a_bk > 0 and (a_bk & (a_bk - 1)) == 0) else -1
+    k_base = f"  %{pfx}_kb = add nuw i64 {k0_i64}, {a_k_off}\n" if a_k_off > 0 else f"  %{pfx}_kb = add nuw i64 {k0_i64}, 0\n"
+    lines: List[str] = [k_base, f"  br label %{pfx}_hdr\n{pfx}_hdr:\n"]
+    lines.append(f"  %{pfx}_idx = phi i32 [ %tid, %{{PREV}} ], [ %{pfx}_nx, %{pfx}_body ]\n")
+    lines.append(f"  %{pfx}_dn = icmp uge i32 %{pfx}_idx, {tot}\n  br i1 %{pfx}_dn, label %{pfx}_done, label %{pfx}_body\n{pfx}_body:\n")
+    if bk_sh >= 0:
+        lines.append(f"  %{pfx}_r = lshr i32 %{pfx}_idx, {bk_sh}\n  %{pfx}_c = and i32 %{pfx}_idx, {a_bk - 1}\n")
+    else:
+        lines.append(f"  %{pfx}_r = udiv i32 %{pfx}_idx, {a_bk}\n  %{pfx}_c = urem i32 %{pfx}_idx, {a_bk}\n")
+    lines.append(
+        f"  %{pfx}_r64 = zext i32 %{pfx}_r to i64\n  %{pfx}_c64 = zext i32 %{pfx}_c to i64\n"
+        f"  %{pfx}_tkp = getelementptr inbounds [{n_tok} x i32], [{n_tok} x i32] addrspace(3)* {sm_tok}, i64 0, i64 %{pfx}_r64\n"
+        f"  %{pfx}_tok = load i32, i32 addrspace(3)* %{pfx}_tkp, align 4\n"
+        f"  %{pfx}_t64 = zext i32 %{pfx}_tok to i64\n  %{pfx}_ro = mul nuw i64 %{pfx}_t64, {a_stride}\n"
+        f"  %{pfx}_ko = add nuw i64 %{pfx}_kb, %{pfx}_c64\n  %{pfx}_so = add nuw i64 %{pfx}_ro, %{pfx}_ko\n"
+        f"  %{pfx}_sp = getelementptr inbounds {el_ty}, {el_ty} addrspace(1)* {a_buf}, i64 %{pfx}_so\n"
+        f"  %{pfx}_raw = load {el_ty}, {el_ty} addrspace(1)* %{pfx}_sp, align {al}\n"
+        f"  %{pfx}_rok = icmp ult i32 %{pfx}_r, {ext_m}\n"
+        f"  %{pfx}_val = select i1 %{pfx}_rok, {el_ty} %{pfx}_raw, {el_ty} {zero_v}\n"
+        f"  %{pfx}_d64 = zext i32 %{pfx}_idx to i64\n"
+        f"  %{pfx}_dp = getelementptr inbounds {el_ty}, {el_ty} addrspace(3)* {sm_a_ptr}, i64 %{pfx}_d64\n"
+        f"  store {el_ty} %{pfx}_val, {el_ty} addrspace(3)* %{pfx}_dp, align {al}\n"
+        f"  %{pfx}_nx = add nuw i32 %{pfx}_idx, {max_wg}\n  br label %{pfx}_hdr\n{pfx}_done:\n"
+    )
+    return "".join(lines)
 
 
 def _emit_radix_extract_ir(ci_var: str, pack_mode: str, base_a: int, base_w: int, pfx: str) -> str:
@@ -948,13 +992,18 @@ def _emit_nax_micro_tg_strata(
     name: str, eff_strata: Sequence[Tuple[int, int, Any, str]], *,
     N: int, BN: int, nsg: int, eff_bk: int, target_atom: str,
     sb_base_ptr: str, a_buf: str, a_stride: int, ext_m: str, tc_a: int, tc_b: int,
-    lut_budget: int, done_lbl: str = "bulk_done",
+    lut_budget: int, done_lbl: str = "bulk_done", ext_n: Optional[str] = None,
+    a_gather_fn: Optional[Callable[[str, str, str], str]] = None,
 ) -> Tuple[List[str], List[str], List[str], int]:
     """Stage 2+3 helper: emit double-buffered TG-SRAM ``CodecMicroProgram`` decode + NAX MMA strata (``i8`` or ``bf16``)."""
     from .codec_micro_ir import emit_codec_air_ssa
 
     is_i8 = target_atom == "i8"
-    el_ty, vec_ty, el_align, mma_op = ("i8", "<2 x i8>", 2, _NAX_TG_RUN_I8) if is_i8 else ("bfloat", "<2 x bfloat>", 4, _NAX_TG_RUN_BF16)
+    el_ty, vec_ty, el_align, mma_op = (
+        ("i8", "<2 x i8>", 2, _NAX_TGTG_RUN_I8 if a_gather_fn is not None else _NAX_TG_RUN_I8)
+        if is_i8 else
+        ("bfloat", "<2 x bfloat>", 4, _NAX_TGTG_RUN_BF16 if a_gather_fn is not None else _NAX_TG_RUN_BF16)
+    )
     bk_sh, sub_blks, rows_per_sg, sb_slot_elems = _log2_exact(eff_bk), eff_bk // 64, BN // nsg, BN * eff_bk
     stratum_blocks: List[str] = []
     tg_lut_globals: List[str] = []
@@ -965,6 +1014,8 @@ def _emit_nax_micro_tg_strata(
         next_lbl = f"s{si + 1}_pre" if si + 1 < len(eff_strata) else done_lbl
         gep_lines: List[str] = []
         tg_lut_map: Dict[str, str] = {}
+        buf_map: Dict[str, str] = {}
+        buf_types: Dict[str, str] = {}
         for sp in micro.inputs:
             if sp.is_scalar or (is_i8 and sp.role in ("row_scale", "scale")):
                 continue
@@ -979,14 +1030,17 @@ def _emit_nax_micro_tg_strata(
                 lut_seq += 1
             elif sp.role == "row_scale":
                 gep_lines.append(f"  %{dpfx}_p_{sp.name} = getelementptr inbounds {ir_ty}, {ir_ty} addrspace(1)* %{anm}, i64 %s{si}_nr64")
+                buf_map[sp.name], buf_types[sp.name] = f"%{dpfx}_p_{sp.name}", ir_ty
             elif sp.role in ("lut", "global_scale", "diag"):
                 gep_lines.append(f"  %{dpfx}_p_{sp.name} = getelementptr inbounds {ir_ty}, {ir_ty} addrspace(1)* %{anm}, i64 0")
+                buf_map[sp.name], buf_types[sp.name] = f"%{dpfx}_p_{sp.name}", ir_ty
             else:
                 gep_lines.append(f"  %{dpfx}_{sp.name}_o = mul nuw i64 %s{si}_fb, {max(1, int(sp.block_bytes) // eb)}\n  %{dpfx}_p_{sp.name} = getelementptr inbounds {ir_ty}, {ir_ty} addrspace(1)* %{anm}, i64 %{dpfx}_{sp.name}_o")
-        ssa_txt = emit_codec_air_ssa(micro, prefix=dpfx, tg_lut_bufs=tg_lut_map, target_atom=("i8" if is_i8 else "bf16"), defer_row_scale=is_i8, defer_blk_scale=is_i8)
-        for sp in micro.inputs:
-            if not sp.is_scalar and sp.name not in tg_lut_map and not (is_i8 and sp.role in ("row_scale", "scale")):
-                ssa_txt = ssa_txt.replace(f"%{sp.name},", f"%{dpfx}_p_{sp.name},").replace(f"%{sp.name} ", f"%{dpfx}_p_{sp.name} ")
+                buf_map[sp.name], buf_types[sp.name] = f"%{dpfx}_p_{sp.name}", ir_ty
+        ssa_txt = emit_codec_air_ssa(
+            micro, prefix=dpfx, tg_lut_bufs=tg_lut_map, target_atom=("i8" if is_i8 else "bf16"),
+            defer_row_scale=is_i8, defer_blk_scale=is_i8, buf_map=buf_map, buf_types=buf_types,
+        )
         pack_store = (
             f"  %s{si}_v0 = insertelement <2 x i8> undef, i8 %{dpfx}_out_i8a, i64 0\n  %s{si}_v1 = insertelement <2 x i8> %s{si}_v0, i8 %{dpfx}_out_i8b, i64 1\n"
             f"  store <2 x i8> %s{si}_v1, <2 x i8> addrspace(3)* %s{si}_sbvp, align 2\n"
@@ -1017,7 +1071,7 @@ def _emit_nax_micro_tg_strata(
             f"  %s{si}_rdone = icmp eq i32 %s{si}_ri, {rows_per_sg}\n  br i1 %s{si}_rdone, label %s{si}_mma, label %s{si}_r_body\n"
             f"s{si}_r_body:\n  %s{si}_rloc = add nuw i32 %sg_rbase, %s{si}_ri\n  %s{si}_nrow = add nuw i32 %col0, %s{si}_rloc\n"
             f"  %s{si}_nr64 = zext i32 %s{si}_nrow to i64\n  %s{si}_rb = mul nuw i64 %s{si}_nr64, {nkb}\n"
-            f"  %s{si}_sbr = shl nuw i32 %s{si}_rloc, {bk_sh}\n  %s{si}_inb = icmp ult i32 %s{si}_nrow, {N}\n  br label %s{si}_sub_hdr\n"
+            f"  %s{si}_sbr = shl nuw i32 %s{si}_rloc, {bk_sh}\n  %s{si}_inb = icmp ult i32 %s{si}_rloc, {ext_n if ext_n is not None else str(BN)}\n  br label %s{si}_sub_hdr\n"
             f"s{si}_sub_hdr:\n  %s{si}_sub = phi i32 [ 0, %s{si}_r_body ], [ %s{si}_sub_n, %s{si}_sub_latch ]\n"
             f"  %s{si}_sdone = icmp eq i32 %s{si}_sub, {sub_blks}\n  br i1 %s{si}_sdone, label %s{si}_r_latch, label %s{si}_sub_body\n"
             f"s{si}_sub_body:\n  %s{si}_sub64 = shl nuw i32 %s{si}_sub, 6\n  %s{si}_scol = or i32 %s{si}_sub64, %lane2\n"
@@ -1029,12 +1083,18 @@ def _emit_nax_micro_tg_strata(
             f"s{si}_zero:\n  store {vec_ty} zeroinitializer, {vec_ty} addrspace(3)* %s{si}_sbvp, align {el_align}\n  br label %s{si}_sub_latch\n"
             f"s{si}_sub_latch:\n  %s{si}_sub_n = add nuw i32 %s{si}_sub, 1\n  br label %s{si}_sub_hdr\n"
             f"s{si}_r_latch:\n  %s{si}_ri_n = add nuw i32 %s{si}_ri, 1\n  br label %s{si}_r_hdr\n"
-            f"s{si}_mma:\n  call void @air.wg.barrier(i32 2, i32 1) #15\n  %s{si}_k64 = zext i32 %s{si}_ks to i64\n  %s{si}_kcol = shl nuw i64 %s{si}_k64, {bk_sh}\n"
-            f"{koff_ir}  %s{si}_xoff = add nuw i64 %alo_row_base, %s{si}_koff\n{a_gep}{sb_slot_ir}"
-            f"{_ct_tensor_init('global', '%tA', f'%s{si}_xi8', '%eA_p', '%sA_p', tc_a)}\n"
-            f"{_ct_tensor_init('local', '%tB', f'%s{si}_sbi8', '%eB_p', '%sB_p', tc_b)}\n"
+            f"s{si}_mma:\n  %s{si}_k64 = zext i32 %s{si}_ks to i64\n  %s{si}_kcol = shl nuw i64 %s{si}_k64, {bk_sh}\n{koff_ir}"
+            + (
+                f"{a_gather_fn(f'%s{si}_koff', f's{si}_ag', f's{si}_mma')}  call void @air.wg.barrier(i32 2, i32 1) #15\n{sb_slot_ir}"
+                f"{_ct_tensor_init('local', '%tA', '%sma0_i8', '%eA_p', '%sA_p', tc_a)}\n"
+                if a_gather_fn is not None else
+                f"  call void @air.wg.barrier(i32 2, i32 1) #15\n  %s{si}_xoff = add nuw i64 %alo_row_base, %s{si}_koff\n{a_gep}{sb_slot_ir}"
+                f"{_ct_tensor_init('global', '%tA', f'%s{si}_xi8', '%eA_p', '%sA_p', tc_a)}\n"
+            )
+            + f"{_ct_tensor_init('local', '%tB', f'%s{si}_sbi8', '%eB_p', '%sB_p', tc_b)}\n"
             f"{_ct_run(mma_op, '%desc', '%tA_raw', '%tB_raw', '%c_base', '%nt')}\n"
-            f"  br label %s{si}_k_latch\ns{si}_k_latch:\n  %s{si}_ks_n = add nuw i32 %s{si}_ks, 1\n  br label %s{si}_k_hdr"
+            + ("  call void @air.wg.barrier(i32 2, i32 1) #15\n" if a_gather_fn is not None else "")
+            + f"  br label %s{si}_k_latch\ns{si}_k_latch:\n  %s{si}_ks_n = add nuw i32 %s{si}_ks, 1\n  br label %s{si}_k_hdr"
         )
     return stratum_blocks, tg_lut_globals, tg_lut_preload, used_lut
 
@@ -1044,8 +1104,10 @@ def _emit_nax_publish_stage(
     LM: int, LN: int, N: int, nsg: int, ext_m: Any, ext_n: Any, pred: bool,
     out_buf: str, sm_pub_ptr: str, strided_f32: bool, row_base: str, col_base: str,
     use_coop_store: bool, ct_d: _CtCfg, tY_init: str, sync_contract: Any,
+    strip_axis: str = "row", M_rows: int = 1,
 ) -> str:
     """Stage 6 helper: ``store_dv_b16`` | TG-coalesced ``i64`` ``system_coherent`` | ``publish_wire_codec`` hook."""
+    strip_tg_var = "%gy" if strip_axis == "col" else "%gx"
     if pub_mode and not accum_out:
         if vec_pub and publish_wire_codec != "bf16":
             from .metal_direct_ring import _emit_pub_had_flush_ir
@@ -1053,11 +1115,11 @@ def _emit_nax_publish_stage(
                 LM, LN, N, nsg * 32, publish_wire_codec, sm_pub_ptr, out_buf,
                 pfx="nc_wc", row_base=row_base, col_base=col_base,
                 sync_contract=sync_contract, ext_m=ext_m, ext_n=ext_n, pred=pred,
-                strided_f32=strided_f32, row_tg_var="%gx", out_buf_ty="bfloat",
-                emit_pub_epilogue=True,
+                strided_f32=strided_f32, row_tg_var=strip_tg_var, out_buf_ty="bfloat",
+                emit_pub_epilogue=True, strip_axis=strip_axis, M_rows=M_rows,
             )
-        flush_ir = _emit_vec_pub_flush_ir(LM, LN, N, nsg * 32, ext_m, ext_n, pred, out_buf, sm_base_ptr=sm_pub_ptr, strided_f32=strided_f32, pfx="nc_vp", row_base=row_base, col_base=col_base) if vec_pub else ""
-        return flush_ir + _emit_air_pub_epilogue_ir("%gx", pfx="ncpub", sync_contract=sync_contract)
+        flush_ir = _emit_vec_pub_flush_ir(LM, LN, N, nsg * 32, ext_m, ext_n, pred, out_buf, sm_base_ptr=sm_pub_ptr, strided_f32=strided_f32, pfx="nc_vp", row_base=row_base, col_base=col_base, strip_axis=strip_axis, M_rows=M_rows) if vec_pub else ""
+        return flush_ir + _emit_air_pub_epilogue_ir(strip_tg_var, pfx="ncpub", sync_contract=sync_contract)
     return f"{tY_init}{ct_d.store_dv_b16('%d_raw', '%tY_raw', '%nt')}\n" if use_coop_store else ""
 
 
@@ -1106,12 +1168,14 @@ class AirModuleBuilder:
         accum_out: bool = False, M_exact: Optional[int] = None, has_softcap: bool = False,
         n_col_offset: int = 0, epilogue_spec: Any = None, scale_const: Optional[float] = None,
         pub_mode: bool = False, publish_wire_codec: str = "bf16", sync_contract: Any = None,
+        publish_strip_axis: str = "row",
         trans_a: bool = False, trans_b: bool = True,
         a_hi_stride: Optional[int] = None, a_lo_stride: Optional[int] = None, a_lo_k_offset: Optional[int] = None,
         sram_budget_bytes: Optional[int] = None, lut_budget_bytes: Optional[int] = None, alias_sm: Optional[bool] = None,
         plan: Any = None, spec_kind: Optional[str] = None, group_dim: int = 2,
         buf_names: Optional[Dict[str, str]] = None, use_coop_store: Optional[bool] = None,
         skip_mask_block: int = 0,
+        sparse_tiles: bool = False, sparse_gather_a: bool = False, sparse_n_stride: Optional[int] = None,
     ) -> AirKernelSpec:
         """Compositional 6-stage NAX GEMM builder: Act ⊗ Weight ⊗ InnerMMA ⊗ WindowExtract ⊗ Epilogue ⊗ Publish."""
         pwc = str(publish_wire_codec or "bf16").strip().lower()
@@ -1142,6 +1206,8 @@ class AirModuleBuilder:
         if smb < 0 or (smb > 0 and ((smb & (smb - 1)) != 0 or smb < 16 or (k_lo % smb) != 0)):
             raise ValueError(f"Invalid skip_mask_block={smb} for k_lo={k_lo} (must be 0 or power-of-two >= 16 dividing k_lo)")
         b_is_i4 = (weight_mode == "direct") and is_i8 and (atom_b == "i4")
+        if weight_mode == "direct" and is_i8 and atom_b == "i8" and (not is_mr) and k_hi_i == 0:
+            raise ValueError(f"emit_nax_composed_gemm({name!r}): forbidden dense uniform INT8@INT8 materialization across all tiles; use MixedRadixPack, k_hi>0 BlockSplitSum, fast_i8_tg, or micro_tg_i8")
         if b_is_i4 and self.cap.abi_version < 2:
             raise ValueError(f"NAX i8@i4 direct requires TensorOps ABI v2, got abi_version={self.cap.abi_version}")
         if trans_a and M_exact is None:
@@ -1177,14 +1243,31 @@ class AirModuleBuilder:
             if (BN * (eff_bk // 16)) % max_wg != 0 or (max_wg % BN) != 0:
                 raise ValueError(f"fast_i8_tg infeasible unpack geometry for BN={BN}, bk_step={eff_bk}, max_wg={max_wg}")
 
-        pred = M_exact is not None and ((M_exact % LM) != 0 or ((N - n_col_offset) % LN) != 0)
+        if sparse_gather_a and not sparse_tiles:
+            raise ValueError("sparse_gather_a=True requires sparse_tiles=True")
+        if sparse_tiles and trans_a:
+            raise ValueError("sparse_tiles=True does not support trans_a=True")
+        n_stride_w = int(N) if sparse_n_stride is None else int(sparse_n_stride)
+        if sparse_tiles and (n_stride_w < N or (n_stride_w % col_pack) != 0):
+            raise ValueError(f"Invalid sparse_n_stride={n_stride_w} for N={N}, col_pack={col_pack}")
+        pred = sparse_tiles or (M_exact is not None and ((M_exact % LM) != 0 or ((N - n_col_offset) % LN) != 0))
         if weight_mode == "direct" and is_i8 and not is_mr and (k_lo % 64 != 0 or (not pred and (N - n_col_offset) % BN != 0)):
             raise ValueError(f"Unsupported shape K={K}, N={N} off={n_col_offset} for BN={BN}")
 
-        need_tid = (spec_kind is None) or (spec_kind in ("air_dyn", "gemm_i8", "gemm_i8_sc", "air_7b_mixed_tid_u3")) or pub_mode or (weight_mode != "direct")
+        need_tid = sparse_tiles or (spec_kind is None) or (spec_kind in ("air_dyn", "gemm_i8", "gemm_i8_sc", "air_7b_mixed_tid_u3")) or pub_mode or (weight_mode != "direct")
         eff_coop_store = (not pub_mode) and (not is_mr) if use_coop_store is None else (bool(use_coop_store) and not pub_mode and not is_mr)
         sb_elem_b = 2 if weight_mode == "micro_tg_bf16" else 1
         sb_bytes = (2 * BN * eff_bk * sb_elem_b) if weight_mode != "direct" else 0
+        a_elem_b = 2 if is_bf16 else 1
+        eff_kwin_pre = k_lo if (K_win is None or int(K_win) <= 0) else int(K_win)
+        if is_mr and smb > 0:
+            eff_kwin_pre = min(eff_kwin_pre, smb)
+        if sparse_gather_a and is_mr:
+            eff_kwin_pre = min(eff_kwin_pre, 64)
+        a_bk = eff_bk if weight_mode != "direct" else (eff_kwin_pre if is_mr else (smb if smb > 0 else min(64, k_lo)))
+        a_dbuf = sparse_gather_a and (weight_mode == "fast_i8_tg") and ((k_lo // max(1, eff_bk)) > 1)
+        sm_a_elems = ((2 if a_dbuf else 1) * BM * a_bk) if sparse_gather_a else 0
+        sm_a_bytes = (sm_a_elems * a_elem_b + LM * 4 + (LM * k_hi_i * 2 if k_hi_i > 0 else 0)) if sparse_gather_a else 0
         if k_hi_i > 0 and weight_mode in ("fast_i8_tg", "micro_tg_i8"):
             eff_alias = bool(alias_sm) if alias_sm is not None else (LM * LN * 4 >= sb_bytes)
             if eff_alias and LM * LN * 4 < sb_bytes:
@@ -1192,7 +1275,7 @@ class AirModuleBuilder:
         else:
             eff_alias = False
         scales_in_tg = is_i8 and need_tid and not (spec_kind == "air_7b_mixed_tid_u3" and eff_alias) and not (k_hi_i > 0 and (LM * LN * 4) >= 16384)
-        aux_sram = ((LM + LN) * 4 if scales_in_tg else 0) + (BN * 4 + 64 if bulk_kind == "nvfp4" else (16 if bulk_kind == "lut4_i8" else (4 if bulk_kind == "lut2_i8" else 0)))
+        aux_sram = ((LM + LN) * 4 if scales_in_tg else 0) + sm_a_bytes + (BN * 4 + 64 if bulk_kind == "nvfp4" else (16 if bulk_kind == "lut4_i8" else (4 if bulk_kind == "lut2_i8" else 0)))
         work_sram = (LM * LN * 4 if k_hi_i > 0 else 0) + (0 if eff_alias else sb_bytes)
         vec_pub = pub_mode and (not accum_out) and ((N % 4) == 0) and ((LN % 4) == 0) and ((n_col_offset % 4) == 0)
         if pwc == "bf16" and plan is not None and hasattr(plan, "vec_pub") and not bool(plan.vec_pub) and k_hi_i == 0 and sb_bytes == 0:
@@ -1235,6 +1318,10 @@ class AirModuleBuilder:
         dyn_args_list.append(("buf_rw", "bfloat", bnm["O"]))
         if smb > 0:
             dyn_args_list.append(("buf_r", "i64", "K_MASK"))
+        if sparse_tiles:
+            dyn_args_list.append(("buf_r", "i32", "TILE_TASKS"))
+        if sparse_gather_a:
+            dyn_args_list.append(("buf_r", "i32", "TOKEN_INDICES"))
         if has_softcap:
             dyn_args_list.append(("const_f32", "float", "SC"))
         if pub_mode:
@@ -1257,7 +1344,8 @@ class AirModuleBuilder:
         tc_b_lo = tc_bf16 if is_bf16 else (tdc["i4"] if b_is_i4 else tc_i8)
         dt_acc = dt_f32 if is_bf16 else dt_i32
         use_direct_skip = (weight_mode == "direct") and (not is_mr) and (smb > 0)
-        lo_bk, lo_rel, lo_mode = ((smb, 1, 1) if use_direct_skip else ((_BK_FULL, 0, 0) if weight_mode == "direct" else (eff_bk, 1, 1)))
+        use_direct_tiled = (weight_mode == "direct") and (not is_mr) and (smb > 0 or sparse_gather_a)
+        lo_bk, lo_rel, lo_mode = ((a_bk, 1, 1) if use_direct_tiled else ((_BK_FULL, 0, 0) if weight_mode == "direct" else (eff_bk, 1, 1)))
         ct_lo = _CtCfg(BM, BN, lo_bk, dt_a_lo, dt_b_lo, dt_acc, ta=(1 if trans_a else 0), tb=(1 if trans_b else 0), rel=lo_rel, mode=lo_mode)
         ct_d = ct_lo.with_dtd(dt_bf16)
         ct_hi = _CtCfg(LM, LN, _BK_FULL, dt_bf16, dt_bf16, dt_f32) if k_hi_i > 0 else None
@@ -1266,10 +1354,17 @@ class AirModuleBuilder:
         bk_sh = _log2_exact(eff_bk) if weight_mode != "direct" else 6
 
         desc_lo, desc_hi, sz_lo, sz_d, sz_hi = f"@{name}_dlo", f"@{name}_dhi", f"@{name}_szlo", f"@{name}_szd", f"@{name}_szhi"
-        sm_c, sm_sb, sm_pub, sm_sx, sm_sw, sm_invsw, sm_lut = (f"@{name}_{s}" for s in ("smc", "sb", "pub", "sx", "sw", "invsw", "lut"))
+        sm_c, sm_sb, sm_pub, sm_sx, sm_sw, sm_invsw, sm_lut, sm_tok, sm_a, sm_ahi = (f"@{name}_{s}" for s in ("smc", "sb", "pub", "sx", "sw", "invsw", "lut", "tok", "sma", "smahi"))
         sm_decls: List[str] = []
         if scales_in_tg:
             sm_decls += [f"{sm_sx} = internal addrspace(3) global [{LM} x float] undef, align 16", f"{sm_sw} = internal addrspace(3) global [{LN} x float] undef, align 16"]
+        if sparse_gather_a:
+            sm_decls += [
+                f"{sm_tok} = internal addrspace(3) global [{LM} x i32] undef, align 16",
+                f"{sm_a} = internal addrspace(3) global [{sm_a_elems} x {'bfloat' if is_bf16 else 'i8'}] undef, align 16",
+            ]
+            if k_hi_i > 0:
+                sm_decls.append(f"{sm_ahi} = internal addrspace(3) global [{LM * k_hi_i} x bfloat] undef, align 16")
         if k_hi_i > 0:
             sm_decls.append(f"{sm_c} = internal addrspace(3) global [{LM * LN} x float] undef, align 16")
         sb_alloc_elems = 0
@@ -1282,21 +1377,48 @@ class AirModuleBuilder:
         # Stage 1: ActStage coords, clamping, TG scale preload, and fast LUT/NVFP4 init
         lrow_v, lcol_v = ("%lrow0" if row_pack > 1 else "%row0"), ("%lcol0" if col_pack > 1 else "%col0")
         lrow64, lcol64 = ("%lrow0_64" if row_pack > 1 else "%row0_64"), ("%lcol0_64" if col_pack > 1 else "%col0_64")
+        out_col_v, out_col64 = ("%out_col0" if sparse_tiles else lcol_v), ("%out_col0_64" if sparse_tiles else lcol64)
         col_off_phys = n_col_offset // col_pack
-        coord_setup = (
-            f"  %gx = extractelement {grp_ty} %group, i64 0\n  %gy = extractelement {grp_ty} %group, i64 1\n"
-            f"  %row0 = shl nuw i32 %gx, {bm_sh}\n"
-            + (f"  %lrow0 = mul nuw i32 %row0, {row_pack}\n  %lrow0_64 = zext i32 %lrow0 to i64\n" if row_pack > 1 else "")
-            + f"  %col0_base = shl nuw i32 %gy, {bn_sh}\n  %col0 = add nuw i32 %col0_base, {col_off_phys}\n"
-            + (f"  %lcol0 = mul nuw i32 %col0, {col_pack}\n  %lcol0_64 = zext i32 %lcol0 to i64\n" if col_pack > 1 else "")
-            + "  %row0_64 = zext i32 %row0 to i64\n  %col0_64 = zext i32 %col0 to i64\n"
-        )
-        clamp_ir = _emit_clamp_ext(int(M_exact), N, LM, LN, m_var="%em", n_var="%en", lt_m="%lt_m", lt_n="%lt_n", row0=lrow_v, col0=lcol_v) if (pred and M_exact is not None) else f"  %em = add nuw i32 0, {LM}\n  %en = add nuw i32 0, {LN}\n"
+        if sparse_tiles:
+            n_stride_phys = n_stride_w // col_pack
+            col_pack_ir = (
+                f"  %out_col_p = udiv i32 %out_col0, {col_pack}\n  %g_w_off = mul nuw i32 %g_id, {n_stride_phys}\n  %col0 = add nuw i32 %g_w_off, %out_col_p\n"
+                f"  %g_l_off = mul nuw i32 %g_id, {n_stride_w}\n  %lcol0 = add nuw i32 %g_l_off, %out_col0\n  %lcol0_64 = zext i32 %lcol0 to i64\n"
+                if col_pack > 1 else
+                f"  %g_w_off = mul nuw i32 %g_id, {n_stride_w}\n  %col0 = add nuw i32 %g_w_off, %out_col0\n"
+            )
+            row_pack_ir = (
+                f"  %lrow0 = add nuw i32 %row0, 0\n  %lrow0_64 = zext i32 %lrow0 to i64\n"
+                if row_pack > 1 else ""
+            )
+            coord_setup = (
+                f"  %gx = extractelement {grp_ty} %group, i64 0\n"
+                f"  %t_b0 = shl nuw i32 %gx, 2\n  %t_b64 = zext i32 %t_b0 to i64\n"
+                f"  %tp0 = getelementptr inbounds i32, i32 addrspace(1)* %TILE_TASKS, i64 %t_b64\n  %g_id = load i32, i32 addrspace(1)* %tp0, align 4\n"
+                f"  %t_b1 = add nuw i64 %t_b64, 1\n  %tp1 = getelementptr inbounds i32, i32 addrspace(1)* %TILE_TASKS, i64 %t_b1\n  %row0 = load i32, i32 addrspace(1)* %tp1, align 4\n"
+                f"  %t_b2 = add nuw i64 %t_b64, 2\n  %tp2 = getelementptr inbounds i32, i32 addrspace(1)* %TILE_TASKS, i64 %t_b2\n  %em = load i32, i32 addrspace(1)* %tp2, align 4\n"
+                f"  %t_b3 = add nuw i64 %t_b64, 3\n  %tp3 = getelementptr inbounds i32, i32 addrspace(1)* %TILE_TASKS, i64 %t_b3\n  %out_col0 = load i32, i32 addrspace(1)* %tp3, align 4\n"
+                + row_pack_ir + col_pack_ir
+                + f"  %rem_n = sub nuw i32 {N}, %out_col0\n  %lt_n = icmp ult i32 %rem_n, {LN}\n  %en = select i1 %lt_n, i32 %rem_n, i32 {LN}\n"
+                + "  %row0_64 = zext i32 %row0 to i64\n  %col0_64 = zext i32 %col0 to i64\n  %out_col0_64 = zext i32 %out_col0 to i64\n"
+            )
+            clamp_ir = ""
+        else:
+            coord_setup = (
+                f"  %gx = extractelement {grp_ty} %group, i64 0\n  %gy = extractelement {grp_ty} %group, i64 1\n"
+                f"  %row0 = shl nuw i32 %gx, {bm_sh}\n"
+                + (f"  %lrow0 = mul nuw i32 %row0, {row_pack}\n  %lrow0_64 = zext i32 %lrow0 to i64\n" if row_pack > 1 else "")
+                + f"  %col0_base = shl nuw i32 %gy, {bn_sh}\n  %col0 = add nuw i32 %col0_base, {col_off_phys}\n"
+                + (f"  %lcol0 = mul nuw i32 %col0, {col_pack}\n  %lcol0_64 = zext i32 %lcol0 to i64\n" if col_pack > 1 else "")
+                + "  %row0_64 = zext i32 %row0 to i64\n  %col0_64 = zext i32 %col0 to i64\n"
+            )
+            clamp_ir = _emit_clamp_ext(int(M_exact), N, LM, LN, m_var="%em", n_var="%en", lt_m="%lt_m", lt_n="%lt_n", row0=lrow_v, col0=lcol_v) if (pred and M_exact is not None) else f"  %em = add nuw i32 0, {LM}\n  %en = add nuw i32 0, {LN}\n"
         ext_m_lo = "%em" if (pred and row_pack == 1) else str(BM)
         ext_n_lo = "%en" if (pred and col_pack == 1) else str(BN)
         ext_m_hi, ext_n_hi = ("%em" if pred else str(LM)), ("%en" if pred else str(LN))
+        tok_init_ir = _emit_sparse_tok_preload(LM, "%TOKEN_INDICES", sm_tok, lrow_v, ext_m_hi, max_wg) if sparse_gather_a else ""
         scale_init_ir = (
-            _emit_tg_scale_load_loop(LM, f"%{bnm['sA']}", sm_sx, lrow_v, ext_m_hi, pred, max_wg, "sa")
+            _emit_tg_scale_load_loop(LM, f"%{bnm['sA']}", sm_sx, lrow_v, ext_m_hi, pred, max_wg, "sa", sm_tok=(sm_tok if sparse_gather_a else None))
             + _emit_tg_scale_load_loop(LN, f"%{bnm['sW']}", sm_sw, lcol_v, ext_n_hi, pred, max_wg, "sw")
             + "  call void @air.wg.barrier(i32 2, i32 1) #15\n"
         ) if scales_in_tg else ""
@@ -1320,15 +1442,19 @@ class AirModuleBuilder:
             extra_init_ir = _emit_tg_lut_preload(lut_n, "i8", 1, "%W_lut", sm_lut, max_wg, "flut") + "  call void @air.wg.barrier(i32 2, i32 1) #15\n"
 
         # Stage 2 + 3 + 4: WeightStage ⊗ InnerMMA ⊗ WindowExtract
-        eff_kwin = k_lo if (K_win is None or int(K_win) <= 0) else int(K_win)
-        if is_mr and smb > 0:
-            eff_kwin = min(eff_kwin, smb)
-        single_shot = (not is_mr) or (eff_kwin >= k_lo and smb == 0)
+        eff_kwin = eff_kwin_pre
+        single_shot = (not is_mr) or (eff_kwin >= k_lo and smb == 0 and not sparse_gather_a)
         mr_lanes = (tuple(f"{v}" for v in range(col_pack)) if row_pack == 1 else tuple(f"{u}{v}" for v in range(col_pack) for u in range(row_pack))) if is_mr else ()
         acc_allocas = "".join(f"  %acc{t}_raw = alloca i8, i64 %lsz, align 4\n" for t in mr_lanes) if (is_mr and not single_shot) else ""
         tb1_al = "  %tB1_raw = alloca i8, i64 %tsz, align 8\n" if weight_mode == "fast_i8_tg" else ""
         tg_lut_globals: List[str] = []
         tg_lut_preload: List[str] = []
+        a_el_ty = "bfloat" if is_bf16 else "i8"
+        sma_init_ir = (
+            f"  %sma0_el = getelementptr inbounds [{sm_a_elems} x {a_el_ty}], [{sm_a_elems} x {a_el_ty}] addrspace(3)* {sm_a}, i64 0, i64 0\n"
+            + (f"  %sma0_i8 = bitcast bfloat addrspace(3)* %sma0_el to i8 addrspace(3)*\n" if is_bf16 else "  %sma0_i8 = getelementptr inbounds i8, i8 addrspace(3)* %sma0_el, i64 0\n")
+            + (f"  %sma0_base = getelementptr inbounds i8, i8 addrspace(3)* %sma0_i8, i64 0\n  %sma1_el = getelementptr inbounds i8, i8 addrspace(3)* %sma0_el, i64 {BM * a_bk}\n  %sma1_base = getelementptr inbounds i8, i8 addrspace(3)* %sma1_el, i64 0\n" if a_dbuf else "")
+        ) if sparse_gather_a else ""
 
         def _km_guard_ir(k0_v: str, on_act: str, on_skip: str) -> str:
             km_sh = _log2_exact(smb)
@@ -1347,50 +1473,74 @@ class AirModuleBuilder:
 
         lo_ct_init = _ct_setup(ct_lo, "%c_raw", "%desc", desc_lo, "%nt", "%c_base", "%num_el")
         if weight_mode == "direct":
-            op_run = _NAX_OP_RUN[(atom_a, atom_b)]
+            op_run = _NAX_TG_DV_RUN[(atom_a, atom_b)] if sparse_gather_a else _NAX_OP_RUN[(atom_a, atom_b)]
             if is_mr and not single_shot:
                 zero_body = "".join(f"{ct_lo.ptr(f'%z{t}p', f'%acc{t}_raw', '%zi')}\n  %z{t}i = bitcast i8* %z{t}p to i32*\n  store i32 0, i32* %z{t}i, align 4\n" for t in mr_lanes)
                 acc_add = "".join(f"{ct_lo.ptr(f'%a{t}p', f'%acc{t}_raw', '%ei')}\n  %a{t}i = bitcast i8* %a{t}p to i32*\n  %a{t}o = load i32, i32* %a{t}i, align 4\n  %a{t}n = add nsw i32 %a{t}o, %e_s{t}\n  store i32 %a{t}n, i32* %a{t}i, align 4\n" for t in mr_lanes)
                 km_chk_mr = (f"k_chk:\n{_km_guard_ir('%k0', 'k_body', 'k_latch')}") if smb > 0 else ""
                 k_hdr_tgt = "k_chk" if smb > 0 else "k_body"
+                if sparse_gather_a:
+                    mr_a_ir = (
+                        _emit_sparse_a_gather_ir(BM, eff_kwin, max_wg, f"%{bnm['A_lo']}", eff_alo_s, eff_alo_off, "%k0_64", sm_tok, LM, "%sma0_el", ext_m_lo, False, "mrag").replace("{PREV}", "k_body")
+                        + "  call void @air.wg.barrier(i32 2, i32 1) #15\n"
+                        + f"{_emit_tensor_init_2d('A', '%sma0_i8', '%k_cur', ext_m_lo, 1, eff_kwin, tc_i8, space='local')}\n"
+                    )
+                    mr_k_end_bar = "  call void @air.wg.barrier(i32 2, i32 1) #15\n"
+                    mr_ext_prev = "mrag_done"
+                else:
+                    mr_a_ir = f"  %x_off = add nuw i64 %x_row, %k0_64\n  %x_p = getelementptr inbounds i8, i8 addrspace(1)* %{bnm['A_lo']}, i64 %x_off\n{_emit_tensor_init_2d('A', '%x_p', '%k_cur', ext_m_lo, 1, eff_alo_s, tc_i8)}\n"
+                    mr_k_end_bar = ""
+                    mr_ext_prev = "k_body"
                 bulk_ir = (
-                    f"  %x_row0 = mul nuw i64 %row0_64, {eff_alo_s}\n  %x_row = add nuw i64 %x_row0, {eff_alo_off}\n  %w_row = mul nuw i64 %col0_64, {k_lo}\n"
+                    f"{sma_init_ir}  %x_row0 = mul nuw i64 %row0_64, {eff_alo_s}\n  %x_row = add nuw i64 %x_row0, {eff_alo_off}\n  %w_row = mul nuw i64 %col0_64, {k_lo}\n"
                     f"{lo_ct_init}\n" + "".join(f"{ct_lo.init(f'%acc{t}_raw', '%nt')}\n" for t in mr_lanes)
                     + "  br label %z0_hdr\n"
                     f"z0_hdr:\n  %zi = phi i16 [ 0, %bulk_start ], [ %zi_n, %z0_body ]\n  %z0_dn = icmp eq i16 %zi, %num_el\n  br i1 %z0_dn, label %k_hdr, label %z0_body\nz0_body:\n{zero_body}  %zi_n = add nuw i16 %zi, 1\n  br label %z0_hdr, !llvm.loop !99\n"
                     f"k_hdr:\n  %k0 = phi i32 [ 0, %z0_hdr ], [ %k0_n, %k_latch ]\n  %k_dn = icmp uge i32 %k0, {k_lo}\n  br i1 %k_dn, label %bulk_done, label %{k_hdr_tgt}\n{km_chk_mr}k_body:\n"
                     f"  %k_rem = sub nuw i32 {k_lo}, %k0\n  %k_lt = icmp ult i32 %k_rem, {eff_kwin}\n  %k_cur = select i1 %k_lt, i32 %k_rem, i32 {eff_kwin}\n  %k0_64 = zext i32 %k0 to i64\n"
-                    f"  %x_off = add nuw i64 %x_row, %k0_64\n  %x_p = getelementptr inbounds i8, i8 addrspace(1)* %{bnm['A_lo']}, i64 %x_off\n{_emit_tensor_init_2d('A', '%x_p', '%k_cur', ext_m_lo, 1, eff_alo_s, tc_i8)}\n"
+                    f"{mr_a_ir}"
                     f"  %w_off = add nuw i64 %w_row, %k0_64\n  %w_p = getelementptr inbounds i8, i8 addrspace(1)* %{bnm['W_data']}, i64 %w_off\n{_emit_tensor_init_2d('B', '%w_p', '%k_cur', ext_n_lo, 1, k_lo, tc_i8)}\n"
-                    f"{_ct_run(op_run, '%desc', '%tA_raw', '%tB_raw', '%c_base', '%nt')}\n  br label %ext_hdr\next_hdr:\n"
-                    f"  %ei = phi i16 [ 0, %k_body ], [ %ei_n, %ext_body ]\n  %ext_dn = icmp eq i16 %ei, %num_el\n  br i1 %ext_dn, label %k_latch, label %ext_body\next_body:\n"
+                    f"{_ct_run(op_run, '%desc', '%tA_raw', '%tB_raw', '%c_base', '%nt')}\n{mr_k_end_bar}  br label %ext_hdr\next_hdr:\n"
+                    f"  %ei = phi i16 [ 0, %{mr_ext_prev} ], [ %ei_n, %ext_body ]\n  %ext_dn = icmp eq i16 %ei, %num_el\n  br i1 %ext_dn, label %k_latch, label %ext_body\next_body:\n"
                     f"{ct_lo.ptr('%cp', '%c_raw', '%ei')}\n  %cp_i = bitcast i8* %cp to i32*\n  %ci = load i32, i32* %cp_i, align 4\n{_emit_radix_extract_ir('%ci', pack_mode, base_a, base_w, 'e_')}{acc_add}  %ei_n = add nuw i16 %ei, 1\n  br label %ext_hdr, !llvm.loop !99\n"
                     f"k_latch:\n  %k0_n = add nuw i32 %k0, {eff_kwin}\n  br label %k_hdr\n"
                 )
-            elif use_direct_skip:
+            elif use_direct_tiled:
                 blo_rb = (k_lo // 2) if b_is_i4 else k_lo
-                a_gep_ir = (
-                    f"  %x_off = add nuw i64 %x_row, %k0_64\n  %x_bfp = getelementptr inbounds bfloat, bfloat addrspace(1)* %{bnm['A_lo']}, i64 %x_off\n  %x_p = bitcast bfloat addrspace(1)* %x_bfp to i8 addrspace(1)*\n"
-                    if is_bf16 else
-                    f"  %x_off = add nuw i64 %x_row, %k0_64\n  %x_p = getelementptr inbounds i8, i8 addrspace(1)* %{bnm['A_lo']}, i64 %x_off\n"
-                )
+                if sparse_gather_a:
+                    a_tile_ir = (
+                        _emit_sparse_a_gather_ir(BM, a_bk, max_wg, f"%{bnm['A_lo']}", eff_alo_s, eff_alo_off, "%k0_64", sm_tok, LM, "%sma0_el", ext_m_lo, is_bf16, "dag").replace("{PREV}", "k_body")
+                        + "  call void @air.wg.barrier(i32 2, i32 1) #15\n"
+                        + f"{_emit_tensor_init_2d('A', '%sma0_i8', a_bk, ext_m_lo, 1, a_bk, tc_a_lo, space='local')}\n"
+                    )
+                    end_bar = "  call void @air.wg.barrier(i32 2, i32 1) #15\n"
+                else:
+                    a_gep_ir = (
+                        f"  %x_off = add nuw i64 %x_row, %k0_64\n  %x_bfp = getelementptr inbounds bfloat, bfloat addrspace(1)* %{bnm['A_lo']}, i64 %x_off\n  %x_p = bitcast bfloat addrspace(1)* %x_bfp to i8 addrspace(1)*\n"
+                        if is_bf16 else
+                        f"  %x_off = add nuw i64 %x_row, %k0_64\n  %x_p = getelementptr inbounds i8, i8 addrspace(1)* %{bnm['A_lo']}, i64 %x_off\n"
+                    )
+                    a_tile_ir = f"{a_gep_ir}{_emit_tensor_init_2d('A', '%x_p', a_bk, ext_m_lo, 1, eff_alo_s, tc_a_lo)}\n"
+                    end_bar = ""
                 w_k_off = "  %wk0 = lshr i64 %k0_64, 1\n  %w_off = add nuw i64 %w_row, %wk0\n" if b_is_i4 else "  %w_off = add nuw i64 %w_row, %k0_64\n"
                 b_gep_ir = (
                     f"{w_k_off}  %w_bfp = getelementptr inbounds bfloat, bfloat addrspace(1)* %{bnm['W_data']}, i64 %w_off\n  %w_p = bitcast bfloat addrspace(1)* %w_bfp to i8 addrspace(1)*\n"
                     if is_bf16 else
                     f"{w_k_off}  %w_p = getelementptr inbounds i8, i8 addrspace(1)* %{bnm['W_data']}, i64 %w_off\n"
                 )
+                km_chk_dt = f"k_chk:\n{_km_guard_ir('%k0', 'k_body', 'k_latch')}" if smb > 0 else ""
+                dt_tgt = "k_chk" if smb > 0 else "k_body"
                 bulk_ir = (
-                    f"  %x_row0 = mul nuw i64 %row0_64, {eff_alo_s}\n  %x_row = add nuw i64 %x_row0, {eff_alo_off}\n  %w_row = mul nuw i64 %col0_64, {blo_rb}\n"
+                    f"{sma_init_ir}  %x_row0 = mul nuw i64 %row0_64, {eff_alo_s}\n  %x_row = add nuw i64 %x_row0, {eff_alo_off}\n  %w_row = mul nuw i64 %col0_64, {blo_rb}\n"
                     f"{lo_ct_init}\n  br label %z_sm_hdr\n"
                     f"{ct_lo.zero_loop('z_sm_hdr', 'z_sm_body', '%bulk_start', 'k_hdr', '%c_raw', is_f32=is_bf16)}\n"
-                    f"k_hdr:\n  %k0 = phi i32 [ 0, %z_sm_hdr ], [ %k0_n, %k_latch ]\n  %k_dn = icmp uge i32 %k0, {k_lo}\n  br i1 %k_dn, label %bulk_done, label %k_chk\n"
-                    f"k_chk:\n{_km_guard_ir('%k0', 'k_body', 'k_latch')}"
+                    f"k_hdr:\n  %k0 = phi i32 [ 0, %z_sm_hdr ], [ %k0_n, %k_latch ]\n  %k_dn = icmp uge i32 %k0, {k_lo}\n  br i1 %k_dn, label %bulk_done, label %{dt_tgt}\n"
+                    f"{km_chk_dt}"
                     f"k_body:\n  %k0_64 = zext i32 %k0 to i64\n"
-                    f"{a_gep_ir}{_emit_tensor_init_2d('A', '%x_p', smb, ext_m_lo, 1, eff_alo_s, tc_a_lo)}\n"
-                    f"{b_gep_ir}{_emit_tensor_init_2d('B', '%w_p', smb, ext_n_lo, 1, k_lo, tc_b_lo)}\n"
-                    f"{_ct_run(op_run, '%desc', '%tA_raw', '%tB_raw', '%c_base', '%nt')}\n  br label %k_latch\n"
-                    f"k_latch:\n  %k0_n = add nuw i32 %k0, {smb}\n  br label %k_hdr\n"
+                    f"{a_tile_ir}"
+                    f"{b_gep_ir}{_emit_tensor_init_2d('B', '%w_p', a_bk, ext_n_lo, 1, k_lo, tc_b_lo)}\n"
+                    f"{_ct_run(op_run, '%desc', '%tA_raw', '%tB_raw', '%c_base', '%nt')}\n{end_bar}  br label %k_latch\n"
+                    f"k_latch:\n  %k0_n = add nuw i32 %k0, {a_bk}\n  br label %k_hdr\n"
                 )
             else:
                 if k_hi_i == 0 and eff_alo_off == 0 and eff_alo_s == K and not is_mr:
@@ -1422,12 +1572,13 @@ class AirModuleBuilder:
                 if eff_alias else
                 f"  %smb0_base = getelementptr inbounds [{sb_alloc_elems} x i8], [{sb_alloc_elems} x i8] addrspace(3)* {sm_sb}, i64 0, i64 0\n  %smb1_base = getelementptr inbounds i8, i8 addrspace(3)* %smb0_base, i64 {BN * eff_bk}"
             )
-            kloop = _emit_i8_dbuf_kloop(k_lo, eff_bk, bk_sh, tc_i8, "bulk_done", lambda kv, bp, pf: _emit_i8_unpack_stage(bulk_kind, f"%{bnm['W_data']}", ep_t, kv, bp, pf, BN=BN, sm_lut=sm_lut, sm_invsw=sm_invsw))
+            _fi8_ag = (lambda kv, sp, pf: _emit_sparse_a_gather_ir(BM, eff_bk, max_wg, f"%{bnm['A_lo']}", eff_alo_s, eff_alo_off, kv, sm_tok, LM, sp, ext_m_lo, False, pf).replace("{PREV}", {"ag0": "u0_done", "agp": "up_done", "ag1": "u1_done"}.get(pf, "lo_k_entry"))) if sparse_gather_a else None
+            kloop = _emit_i8_dbuf_kloop(k_lo, eff_bk, bk_sh, tc_i8, "bulk_done", lambda kv, bp, pf: _emit_i8_unpack_stage(bulk_kind, f"%{bnm['W_data']}", ep_t, kv, bp, pf, BN=BN, sm_lut=sm_lut, sm_invsw=sm_invsw), a_gather_fn=_fi8_ag)
             kloop = kloop.replace("%d_lo", "%desc").replace("%clo_base", "%c_base").replace("%A_lo", f"%{bnm['A_lo']}")
             bulk_ir = (
                 f"{lo_ct_init}\n  br label %z_lo_hdr\n{ct_lo.zero_loop('z_lo_hdr', 'z_lo_body', '%bulk_start', 'lo_k_entry', '%c_raw')}\n"
-                f"lo_k_entry:\n  %alo_r0 = mul nuw i64 %row0_64, {eff_alo_s}\n  %alo_row_off = add nuw i64 %alo_r0, {eff_alo_off}\n"
-                f"  store i32 {eff_bk}, i32* %eA0, align 4\n  store i32 {ext_m_lo}, i32* %eA1, align 4\n  store i32 1, i32* %sA0, align 4\n  store i32 {eff_alo_s}, i32* %sA1, align 4\n"
+                f"lo_k_entry:\n{sma_init_ir}  %alo_r0 = mul nuw i64 %row0_64, {eff_alo_s}\n  %alo_row_off = add nuw i64 %alo_r0, {eff_alo_off}\n"
+                f"  store i32 {eff_bk}, i32* %eA0, align 4\n  store i32 {ext_m_lo}, i32* %eA1, align 4\n  store i32 1, i32* %sA0, align 4\n  store i32 {eff_bk if sparse_gather_a else eff_alo_s}, i32* %sA1, align 4\n"
                 f"{smb_init}\n  store i32 {eff_bk}, i32* %eB0, align 4\n  store i32 {ext_n_lo}, i32* %eB1, align 4\n  store i32 1, i32* %sB0, align 4\n  store i32 {eff_bk}, i32* %sB1, align 4\n"
                 f"{_ct_tensor_init('local', '%tB', '%smb0_base', '%eB_p', '%sB_p', tc_i8)}\n  %tB1 = bitcast i8* %tB1_raw to %struct._tensor_t*\n{_ct_tensor_init('local', '%tB1', '%smb1_base', '%eB_p', '%sB_p', tc_i8)}\n"
                 f"{chr(10).join(u_setup)}\n{kloop}\n"
@@ -1441,30 +1592,44 @@ class AirModuleBuilder:
                 if eff_alias else
                 f"  %sb_base = getelementptr inbounds [{sb_alloc_elems} x {'i8' if is_tg_i8 else 'bfloat'}], [{sb_alloc_elems} x {'i8' if is_tg_i8 else 'bfloat'}] addrspace(3)* {sm_sb}, i64 0, i64 0\n"
             )
+            _mtg_ag = (lambda kv, pf, prev_b: _emit_sparse_a_gather_ir(BM, eff_bk, max_wg, f"%{bnm['A_lo']}", eff_alo_s, 0, kv, sm_tok, LM, "%sma0_el", ext_m_lo, (not is_tg_i8), pf).replace("{PREV}", prev_b)) if sparse_gather_a else None
             st_blocks, tg_lut_globals, tg_lut_preload, used_lut = _emit_nax_micro_tg_strata(
                 name, eff_strata, N=N, BN=BN, nsg=nsg, eff_bk=eff_bk, target_atom=("i8" if is_tg_i8 else "bf16"),
                 sb_base_ptr="%sb_base", a_buf=f"%{bnm['A_lo']}", a_stride=eff_alo_s, ext_m=ext_m_lo,
-                tc_a=tc_a_lo, tc_b=tc_b_lo, lut_budget=lut_budget, done_lbl="bulk_done",
+                tc_a=tc_a_lo, tc_b=tc_b_lo, lut_budget=lut_budget, done_lbl="bulk_done", ext_n=ext_n_lo, a_gather_fn=_mtg_ag,
             )
             if sram_budget_bytes is not None and (aux_sram + work_sram + used_lut) > int(sram_budget_bytes):
                 raise ValueError(f"NAX micro TG GEMM SRAM ({aux_sram + work_sram + used_lut} B) exceeds sram_budget_bytes={sram_budget_bytes}")
             bulk_ir = (
-                f"  %sg = lshr i32 %tid, 5\n  %lane = and i32 %tid, 31\n  %lane2 = shl nuw i32 %lane, 1\n  %sg_rbase = mul nuw i32 %sg, {BN // nsg}\n"
+                f"{sma_init_ir}  %sg = lshr i32 %tid, 5\n  %lane = and i32 %tid, 31\n  %lane2 = shl nuw i32 %lane, 1\n  %sg_rbase = mul nuw i32 %sg, {BN // nsg}\n"
                 f"  %alo_row_base = mul nuw i64 %row0_64, {eff_alo_s}\n{sb_base_init}"
-                f"  store i32 {eff_bk}, i32* %eA0, align 4\n  store i32 {ext_m_lo}, i32* %eA1, align 4\n  store i32 1, i32* %sA0, align 4\n  store i32 {eff_alo_s}, i32* %sA1, align 4\n"
+                f"  store i32 {eff_bk}, i32* %eA0, align 4\n  store i32 {ext_m_lo}, i32* %eA1, align 4\n  store i32 1, i32* %sA0, align 4\n  store i32 {eff_bk if sparse_gather_a else eff_alo_s}, i32* %sA1, align 4\n"
                 f"  store i32 {eff_bk}, i32* %eB0, align 4\n  store i32 {BN}, i32* %eB1, align 4\n  store i32 1, i32* %sB0, align 4\n  store i32 {eff_bk}, i32* %sB1, align 4\n"
                 f"{lo_ct_init}\n  br label %z_lo_hdr\n{ct_lo.zero_loop('z_lo_hdr', 'z_lo_body', '%bulk_start', 's0_pre', '%c_raw', is_f32=(not is_tg_i8))}\n"
                 f"{chr(10).join(st_blocks)}\n"
             )
 
-        ab_meta_setup = "" if (weight_mode == "direct" and k_hi_i == 0 and eff_alo_off == 0 and eff_alo_s == K and not is_mr and smb == 0) else f"{_emit_tensor_meta_setup('A', None, None)}\n{_emit_tensor_meta_setup('B', None, None)}\n"
+        ab_meta_setup = "" if (weight_mode == "direct" and k_hi_i == 0 and eff_alo_off == 0 and eff_alo_s == K and not is_mr and not use_direct_tiled) else f"{_emit_tensor_meta_setup('A', None, None)}\n{_emit_tensor_meta_setup('B', None, None)}\n"
         hi_decls = f"{ct_hi.desc_const(desc_hi)}\n{ct_hi.sz_fn(sz_hi, sg_sh)}\n" if ct_hi is not None else ""
         hi_allocas = f"  %d_hi = alloca {_DESC_TY}, align 4\n  %tC_raw = alloca i8, i64 %tsz, align 8\n  %hsz = tail call i64 {sz_hi}() #9\n  %chi_raw = alloca i8, i64 %hsz, align 4\n{_emit_strided_allocas('C')}\n" if ct_hi is not None else ""
         w_hi_v, a_hi_v = f"%{bnm['W_hi']}", f"%{bnm['A_hi']}"
-        hi_run_ir = (
-            f"{_emit_bf16_hi_stratum_to_smem(ct_hi, desc_hi, sm_c, eff_ahi_s, k_hi_i, w_hi_v, tc_bf16, tc_f32, a_buf=a_hi_v, row_off_64=lrow64, col_off_64=lcol64, ext_m=ext_m_hi, ext_n=ext_n_hi)}\n"
-            f"  call void @air.wg.barrier(i32 2, i32 1) #15\n"
-        ) if ct_hi is not None else ""
+        if ct_hi is not None and sparse_gather_a:
+            hi_prev_blk = "bulk_done" if eff_alias else "hi_pre_entry"
+            hi_ag_ir = (
+                ("" if eff_alias else "  br label %hi_pre_entry\nhi_pre_entry:\n")
+                + f"  %smahi_base = getelementptr inbounds [{LM * k_hi_i} x bfloat], [{LM * k_hi_i} x bfloat] addrspace(3)* {sm_ahi}, i64 0, i64 0\n"
+                + _emit_sparse_a_gather_ir(LM, k_hi_i, max_wg, a_hi_v, eff_ahi_s, 0, "0", sm_tok, LM, "%smahi_base", ext_m_hi, True, "hiag").replace("{PREV}", hi_prev_blk)
+                + "  call void @air.wg.barrier(i32 2, i32 1) #15\n"
+            )
+            hi_run_ir = (
+                f"{hi_ag_ir}{_emit_bf16_hi_stratum_to_smem(ct_hi, desc_hi, sm_c, eff_ahi_s, k_hi_i, w_hi_v, tc_bf16, tc_f32, a_buf=a_hi_v, row_off_64=lrow64, col_off_64=lcol64, ext_m=ext_m_hi, ext_n=ext_n_hi, a_local_ptr='%smahi_base')}\n"
+                f"  call void @air.wg.barrier(i32 2, i32 1) #15\n"
+            )
+        else:
+            hi_run_ir = (
+                f"{_emit_bf16_hi_stratum_to_smem(ct_hi, desc_hi, sm_c, eff_ahi_s, k_hi_i, w_hi_v, tc_bf16, tc_f32, a_buf=a_hi_v, row_off_64=lrow64, col_off_64=lcol64, ext_m=ext_m_hi, ext_n=ext_n_hi)}\n"
+                f"  call void @air.wg.barrier(i32 2, i32 1) #15\n"
+            ) if ct_hi is not None else ""
         pre_bulk_hi = hi_run_ir if (ct_hi is not None and not eff_alias) else ""
         post_bulk_hi = (f"  call void @air.wg.barrier(i32 2, i32 1) #15\n{hi_run_ir}") if (ct_hi is not None and eff_alias) else ""
 
@@ -1475,7 +1640,7 @@ class AirModuleBuilder:
         d_sz_def = f"{ct_d.sz_fn(sz_d, sg_sh)}\n" if (eff_coop_store or accum_out) else ""
         tY_ext_al = f"{_emit_strided_allocas('Y')}\n" if (eff_coop_store or accum_out) else ""
         tY_raw_al = "  %tY_raw = alloca i8, i64 %tsz, align 8\n" if (eff_coop_store or accum_out) else ""
-        tY_init = _emit_out_tensor_b16("Y", f"%{bnm['O']}", N, ext_m_hi, ext_n_hi, tc_bf16) if (eff_coop_store or accum_out) else ""
+        tY_init = _emit_out_tensor_b16("Y", f"%{bnm['O']}", N, ext_m_hi, ext_n_hi, tc_bf16, col_off_64=out_col64) if (eff_coop_store or accum_out) else ""
 
         pub_base_ir, sm_pub_ptr, strided_f32 = "", "%sm_pub_base", (k_hi_i > 0)
         if vec_pub:
@@ -1529,7 +1694,7 @@ class AirModuleBuilder:
             else:
                 pguard_d = f"  %mok = icmp ult i32 %lr, {ext_m_hi}\n  %nok = icmp ult i32 %lc, {ext_n_hi}\n  %inb = and i1 %mok, %nok\n  br i1 %inb, label %epi_st, label %epi_latch\nepi_st:\n" if pred else ""
                 st_ir = (
-                    f"{pguard_d}  %gm_o = add nuw i64 %row0_64, %lr64\n  %gn_o = add nuw i64 %col0_64, %lc64\n"
+                    f"{pguard_d}  %gm_o = add nuw i64 %row0_64, %lr64\n  %gn_o = add nuw i64 {out_col64}, %lc64\n"
                     f"  %om = mul nuw i64 %gm_o, {N}\n  %oi = add nuw i64 %om, %gn_o\n"
                     f"  %op = getelementptr inbounds bfloat, bfloat addrspace(1)* %{bnm['O']}, i64 %oi\n  store bfloat %bf, bfloat addrspace(1)* %op, align 2\n"
                 )
@@ -1577,7 +1742,7 @@ class AirModuleBuilder:
                         mr_ir.append(_mr_stage_i32(f"%{pkv}", rloc_v, "%lc", f"st_{pkv}"))
                 else:
                     mr_ir.append(f"  %mr_ok = icmp ult i32 %lr, {ext_m_lo}\n  br i1 %mr_ok, label %epi_st, label %epi_latch\nepi_st:\n" if pred else "")
-                    mr_ir.append(f"  %gr0 = add nuw i32 {lrow_v}, %lr_b\n  %gc = add nuw i32 {lcol_v}, %lc_b\n  %gr0_64 = zext i32 %gr0 to i64\n  %gc_64 = zext i32 %gc to i64\n  %y0_rr = mul nuw i64 %gr0_64, {N}\n  %y0_idx = add nuw i64 %y0_rr, %gc_64\n")
+                    mr_ir.append(f"  %gr0 = add nuw i32 {lrow_v}, %lr_b\n  %gc = add nuw i32 {out_col_v}, %lc_b\n  %gr0_64 = zext i32 %gr0 to i64\n  %gc_64 = zext i32 %gc to i64\n  %y0_rr = mul nuw i64 %gr0_64, {N}\n  %y0_idx = add nuw i64 %y0_rr, %gc_64\n")
                     for ri, (_, _, pkv, _) in enumerate(pairs):
                         idx_v = "%y0_idx" if ri == 0 else f"%y{ri}_idx"
                         if ri > 0:
@@ -1590,7 +1755,7 @@ class AirModuleBuilder:
                 pguard_mr = f"  %mr_ok = icmp ult i32 %lr, {ext_m_lo}\n  br i1 %mr_ok, label %epi_st, label %epi_latch\nepi_st:\n" if pred else ""
                 mr_ir.append(pguard_mr)
                 for t, u, v, r64, c64, *_ in lane_specs:
-                    mr_ir.append(f"  %gr_{t} = add nuw i64 {lrow64}, {r64}\n  %gc_{t} = add nuw i64 {lcol64}, {c64}\n  %yr_{t} = mul nuw i64 %gr_{t}, {N}\n  %yi_{t} = add nuw i64 %yr_{t}, %gc_{t}\n  %yp_{t} = getelementptr inbounds bfloat, bfloat addrspace(1)* %{bnm['O']}, i64 %yi_{t}\n")
+                    mr_ir.append(f"  %gr_{t} = add nuw i64 {lrow64}, {r64}\n  %gc_{t} = add nuw i64 {out_col64}, {c64}\n  %yr_{t} = mul nuw i64 %gr_{t}, {N}\n  %yi_{t} = add nuw i64 %yr_{t}, %gc_{t}\n  %yp_{t} = getelementptr inbounds bfloat, bfloat addrspace(1)* %{bnm['O']}, i64 %yi_{t}\n")
                     if pub_mode:
                         mr_ir.append(f"  %bi_{t} = bitcast bfloat %bf{t} to i16\n  %ypi_{t} = bitcast bfloat addrspace(1)* %yp_{t} to i16 addrspace(1)*\n  call void @air.store.system_coherent.volatile.i16.p1i16(i16 %bi_{t}, i16 addrspace(1)* noundef align 2 %ypi_{t}) #9\n")
                     else:
@@ -1602,7 +1767,8 @@ class AirModuleBuilder:
             pub_mode=pub_mode, accum_out=accum_out, vec_pub=vec_pub, publish_wire_codec=pwc,
             LM=LM, LN=LN, N=N, nsg=nsg, ext_m=ext_m_hi, ext_n=ext_n_hi, pred=pred,
             out_buf=f"%{bnm['O']}", sm_pub_ptr=sm_pub_ptr, strided_f32=strided_f32,
-            row_base=lrow_v, col_base=lcol_v, use_coop_store=eff_coop_store, ct_d=ct_d, tY_init=tY_init, sync_contract=eff_sc,
+            row_base=lrow_v, col_base=out_col_v, use_coop_store=eff_coop_store, ct_d=ct_d, tY_init=tY_init, sync_contract=eff_sc,
+            strip_axis=str(publish_strip_axis or "row"), M_rows=max(1, int(M_exact or LM)),
         )
         lut_glob_ir = ("\n".join(tg_lut_globals) + "\n") if tg_lut_globals else ""
         lut_init_ir = ("".join(tg_lut_preload) + "  call void @air.wg.barrier(i32 2, i32 1) #15\n") if tg_lut_preload else ""
@@ -1618,12 +1784,129 @@ class AirModuleBuilder:
             f"  %tA_raw = alloca i8, i64 %tsz, align 8\n  %tB_raw = alloca i8, i64 %tsz, align 8\n{tb1_al}{tY_raw_al}"
             f"  %lsz = tail call i64 {sz_lo}() #9\n  %c_raw = alloca i8, i64 %lsz, align 4\n{d_al}{hi_allocas}{acc_allocas}"
             f"{sc_load}{coord_setup}{clamp_ir}  %sgsz = tail call i32 @air.get_simdgroup_size.i32() #11\n  %nt = shl i32 %sgsz, {sg_sh}\n"
-            f"{ab_meta_setup}{scale_init_ir}{extra_init_ir}{lut_init_ir}{pre_bulk_hi}  br label %bulk_start\nbulk_start:\n{bulk_ir}"
+            f"{ab_meta_setup}{tok_init_ir}{scale_init_ir}{extra_init_ir}{lut_init_ir}{pre_bulk_hi}  br label %bulk_start\nbulk_start:\n{bulk_ir}"
             f"bulk_done:\n{post_bulk_hi}  br label %epi_start\nepi_start:\n{pub_base_ir}{coord_init_ir}{d_init_ir}{accum_ld_ir}  br label %epi_hdr\n"
             f"{ct_lo.iter_loop('epi', '%epi_start', 'do_store', '%c_raw', '%num_el', '%nt', epi_body, ok_v='%ok')}\n"
             f"do_store:\n{do_store_ir}  ret void\n}}\n"
         )
         return self._register(AirKernelSpec(name, eff_kind, max_wg, dyn_args=dyn_args), ir)
+
+    def emit_sparse_tile_compact(
+        self, name: str, *, num_groups: int, N: int, LM: int, LN: int, max_tasks: int,
+    ) -> AirKernelSpec:
+        """1-TG GPU active 2D tile-worklist compactor: EXPERT_OFFSETS[0..E] -> TILE_TASKS[4*t] + INDIRECT_ARGS[3]."""
+        E = int(num_groups)
+        n_ntiles = (int(N) + int(LN) - 1) // int(LN)
+        n_rounds = (E + 31) // 32
+        dyn_args: Tuple[Tuple[str, str, str], ...] = (
+            ("buf_r", "i32", "EXPERT_OFFSETS"), ("buf_w", "i32", "TILE_TASKS"), ("buf_w", "i32", "INDIRECT_ARGS"), ("tid", "", "tid"),
+        )
+        if name in self._seen:
+            return AirKernelSpec(name, "air_dyn", 32, dyn_args=dyn_args)
+        scan_steps: List[str] = []
+        cur_v = "%t_cnt"
+        for st, delta in enumerate((1, 2, 4, 8, 16)):
+            scan_steps.append(
+                f"  %sc_src_{st} = sub i32 %tid, {delta}\n  %sc_s16_{st} = trunc i32 %sc_src_{st} to i16\n"
+                f"  %sc_sh_{st} = call i32 @air.simd_shuffle.i32(i32 {cur_v}, i16 %sc_s16_{st}) #15\n"
+                f"  %sc_ok_{st} = icmp uge i32 %tid, {delta}\n  %sc_add_{st} = add nuw i32 {cur_v}, %sc_sh_{st}\n"
+                f"  %sc_v_{st} = select i1 %sc_ok_{st}, i32 %sc_add_{st}, i32 {cur_v}\n"
+            )
+            cur_v = f"%sc_v_{st}"
+        ir = (
+            f"\ndefine void @{name}({_format_air_sig(dyn_args)}) local_unnamed_addr #0 {{\nentry:\n  br label %rd_hdr\n"
+            f"rd_hdr:\n  %rd = phi i32 [ 0, %entry ], [ %rd_n, %rd_latch ]\n  %tot = phi i32 [ 0, %entry ], [ %tot_n, %rd_latch ]\n"
+            f"  %rd_dn = icmp uge i32 %rd, {n_rounds}\n  br i1 %rd_dn, label %fin, label %rd_body\n"
+            f"rd_body:\n  %rd_base = shl nuw i32 %rd, 5\n  %g = add nuw i32 %rd_base, %tid\n  %g_inb = icmp ult i32 %g, {E}\n"
+            f"  br i1 %g_inb, label %ld_g, label %zero_g\n"
+            f"ld_g:\n  %g64 = zext i32 %g to i64\n  %gp0 = getelementptr inbounds i32, i32 addrspace(1)* %EXPERT_OFFSETS, i64 %g64\n"
+            f"  %r0 = load i32, i32 addrspace(1)* %gp0, align 4\n  %gp1_i = add nuw i64 %g64, 1\n"
+            f"  %gp1 = getelementptr inbounds i32, i32 addrspace(1)* %EXPERT_OFFSETS, i64 %gp1_i\n"
+            f"  %r1 = load i32, i32 addrspace(1)* %gp1, align 4\n  %mg = sub nuw i32 %r1, %r0\n"
+            f"  %mg_nz = icmp ugt i32 %mg, 0\n  %mg_p = add nuw i32 %mg, {int(LM) - 1}\n  %nmt_raw = udiv i32 %mg_p, {int(LM)}\n"
+            f"  %nmt_v = select i1 %mg_nz, i32 %nmt_raw, i32 0\n  %tc_v = mul nuw i32 %nmt_v, {n_ntiles}\n  br label %scan_in\n"
+            f"zero_g:\n  br label %scan_in\n"
+            f"scan_in:\n  %r_start = phi i32 [ %r0, %ld_g ], [ 0, %zero_g ]\n  %m_cnt = phi i32 [ %mg, %ld_g ], [ 0, %zero_g ]\n"
+            f"  %n_mt = phi i32 [ %nmt_v, %ld_g ], [ 0, %zero_g ]\n  %t_cnt = phi i32 [ %tc_v, %ld_g ], [ 0, %zero_g ]\n"
+            + "".join(scan_steps)
+            + f"  %exc = sub nuw i32 {cur_v}, %t_cnt\n  %my_base = add nuw i32 %tot, %exc\n"
+            f"  %rd_sum = call i32 @air.simd_shuffle.i32(i32 {cur_v}, i16 31) #15\n  %tot_n = add nuw i32 %tot, %rd_sum\n"
+            f"  br label %mt_hdr\n"
+            f"mt_hdr:\n  %mi = phi i32 [ 0, %scan_in ], [ %mi_n, %mt_latch ]\n  %mi_dn = icmp uge i32 %mi, %n_mt\n"
+            f"  br i1 %mi_dn, label %rd_latch, label %mt_body\n"
+            f"mt_body:\n  %m_off = mul nuw i32 %mi, {int(LM)}\n  %m_st = add nuw i32 %r_start, %m_off\n"
+            f"  %m_rem = sub nuw i32 %m_cnt, %m_off\n  %m_lt = icmp ult i32 %m_rem, {int(LM)}\n  %m_len = select i1 %m_lt, i32 %m_rem, i32 {int(LM)}\n"
+            f"  %mt_base_t = mul nuw i32 %mi, {n_ntiles}\n  %mt_t0 = add nuw i32 %my_base, %mt_base_t\n  br label %nt_hdr\n"
+            f"nt_hdr:\n  %ni = phi i32 [ 0, %mt_body ], [ %ni_n, %nt_latch ]\n  %ni_dn = icmp uge i32 %ni, {n_ntiles}\n"
+            f"  br i1 %ni_dn, label %mt_latch, label %nt_body\n"
+            f"nt_body:\n  %tid_out = add nuw i32 %mt_t0, %ni\n  %ok_cap = icmp ult i32 %tid_out, {int(max_tasks)}\n"
+            f"  br i1 %ok_cap, label %nt_st, label %nt_latch\n"
+            f"nt_st:\n  %n_col = mul nuw i32 %ni, {int(LN)}\n  %o0 = shl nuw i32 %tid_out, 2\n  %o0_64 = zext i32 %o0 to i64\n"
+            f"  %p0 = getelementptr inbounds i32, i32 addrspace(1)* %TILE_TASKS, i64 %o0_64\n  store i32 %g, i32 addrspace(1)* %p0, align 4\n"
+            f"  %o1_64 = add nuw i64 %o0_64, 1\n  %p1 = getelementptr inbounds i32, i32 addrspace(1)* %TILE_TASKS, i64 %o1_64\n  store i32 %m_st, i32 addrspace(1)* %p1, align 4\n"
+            f"  %o2_64 = add nuw i64 %o0_64, 2\n  %p2 = getelementptr inbounds i32, i32 addrspace(1)* %TILE_TASKS, i64 %o2_64\n  store i32 %m_len, i32 addrspace(1)* %p2, align 4\n"
+            f"  %o3_64 = add nuw i64 %o0_64, 3\n  %p3 = getelementptr inbounds i32, i32 addrspace(1)* %TILE_TASKS, i64 %o3_64\n  store i32 %n_col, i32 addrspace(1)* %p3, align 4\n"
+            f"  br label %nt_latch\n"
+            f"nt_latch:\n  %ni_n = add nuw i32 %ni, 1\n  br label %nt_hdr\n"
+            f"mt_latch:\n  %mi_n = add nuw i32 %mi, 1\n  br label %mt_hdr\n"
+            f"rd_latch:\n  %rd_n = add nuw i32 %rd, 1\n  br label %rd_hdr\n"
+            f"fin:\n  %is_t0 = icmp eq i32 %tid, 0\n  br i1 %is_t0, label %st_ind, label %done\n"
+            f"st_ind:\n  %cap_lt = icmp ult i32 %tot, {int(max_tasks)}\n  %tot_cl = select i1 %cap_lt, i32 %tot, i32 {int(max_tasks)}\n"
+            f"  %ip0 = getelementptr inbounds i32, i32 addrspace(1)* %INDIRECT_ARGS, i64 0\n  store i32 %tot_cl, i32 addrspace(1)* %ip0, align 4\n"
+            f"  %ip1 = getelementptr inbounds i32, i32 addrspace(1)* %INDIRECT_ARGS, i64 1\n  store i32 1, i32 addrspace(1)* %ip1, align 4\n"
+            f"  %ip2 = getelementptr inbounds i32, i32 addrspace(1)* %INDIRECT_ARGS, i64 2\n  store i32 1, i32 addrspace(1)* %ip2, align 4\n"
+            f"  br label %done\ndone:\n  ret void\n}}\n"
+        )
+        return self._register(AirKernelSpec(name, "air_dyn", 32, dyn_args=dyn_args), ir)
+
+    def emit_sparse_gather_rows(
+        self, name: str, *, tot_r: int, K: int, is_bf16: bool, has_scales: bool = False,
+    ) -> AirKernelSpec:
+        """Coalesced 16-byte vectorized GPU row gather: X[TOKEN_INDICES[slot]] -> X_PERM[slot] (+ optional sA)."""
+        elem_b = 2 if is_bf16 else 1
+        row_bytes = int(K) * elem_b
+        if (row_bytes % 16) != 0:
+            raise ValueError(f"emit_sparse_gather_rows requires 16-byte aligned row_bytes={row_bytes}")
+        n_v4 = row_bytes // 16
+        x_mty = "bfloat" if is_bf16 else "i8"
+        x_ir = "bfloat" if is_bf16 else "i8"
+        dyn_l: List[Tuple[str, str, str]] = [
+            ("buf_r", x_mty, "X"), ("buf_r", "i32", "TOKEN_INDICES"), ("buf_w", x_mty, "X_PERM"),
+        ]
+        if has_scales:
+            dyn_l += [("buf_r", "float", "SX"), ("buf_w", "float", "SX_PERM")]
+        dyn_args = tuple(dyn_l + [("tid", "", "tid"), ("group_u2", "", "group")])
+        if name in self._seen:
+            return AirKernelSpec(name, "air_dyn", 128, dyn_args=dyn_args)
+        sc_ir = (
+            "  %is_t0 = icmp eq i32 %tid, 0\n  br i1 %is_t0, label %cp_sc, label %sc_dn\ncp_sc:\n"
+            "  %sap = getelementptr inbounds float, float addrspace(1)* %SX, i64 %tok64\n"
+            "  %sav = load float, float addrspace(1)* %sap, align 4\n"
+            "  %sdp = getelementptr inbounds float, float addrspace(1)* %SX_PERM, i64 %gx64\n"
+            "  store float %sav, float addrspace(1)* %sdp, align 4\n  br label %sc_dn\nsc_dn:\n"
+        ) if has_scales else ""
+        ir = (
+            f"\ndefine void @{name}({_format_air_sig(dyn_args)}) local_unnamed_addr #0 {{\nentry:\n"
+            f"  %gx = extractelement <2 x i32> %group, i64 0\n  %ok_r = icmp ult i32 %gx, {int(tot_r)}\n"
+            f"  br i1 %ok_r, label %do_row, label %done\ndo_row:\n"
+            f"  %gx64 = zext i32 %gx to i64\n"
+            f"  %tkp = getelementptr inbounds i32, i32 addrspace(1)* %TOKEN_INDICES, i64 %gx64\n"
+            f"  %tok = load i32, i32 addrspace(1)* %tkp, align 4\n  %tok64 = zext i32 %tok to i64\n"
+            f"{sc_ir}"
+            f"  %x_v4 = bitcast {x_ir} addrspace(1)* %X to <4 x i32> addrspace(1)*\n"
+            f"  %o_v4 = bitcast {x_ir} addrspace(1)* %X_PERM to <4 x i32> addrspace(1)*\n"
+            f"  %s_base = mul nuw i64 %tok64, {n_v4}\n  %d_base = mul nuw i64 %gx64, {n_v4}\n"
+            f"  br label %lp_hdr\nlp_hdr:\n"
+            f"  %ci = phi i32 [ %tid, %{'sc_dn' if has_scales else 'do_row'} ], [ %ci_n, %lp_body ]\n"
+            f"  %dn = icmp uge i32 %ci, {n_v4}\n  br i1 %dn, label %done, label %lp_body\nlp_body:\n"
+            f"  %ci64 = zext i32 %ci to i64\n  %si = add nuw i64 %s_base, %ci64\n  %di = add nuw i64 %d_base, %ci64\n"
+            f"  %sp = getelementptr inbounds <4 x i32>, <4 x i32> addrspace(1)* %x_v4, i64 %si\n"
+            f"  %val = load <4 x i32>, <4 x i32> addrspace(1)* %sp, align 16\n"
+            f"  %dp = getelementptr inbounds <4 x i32>, <4 x i32> addrspace(1)* %o_v4, i64 %di\n"
+            f"  store <4 x i32> %val, <4 x i32> addrspace(1)* %dp, align 16\n"
+            f"  %ci_n = add nuw i32 %ci, 128\n  br label %lp_hdr\ndone:\n  ret void\n}}\n"
+        )
+        return self._register(AirKernelSpec(name, "air_dyn", 128, dyn_args=dyn_args), ir)
 
     def emit_nax_codebook_space_gemm(
         self, name: str, K: int, N: int, S: int, G: int, BM: int, BN: int, *,
@@ -1847,146 +2130,11 @@ class AirModuleBuilder:
         )
         return self._register(AirKernelSpec(name, "air_dyn", max_wg, dyn_args=dyn_args), ir)
 
-    def emit_nax_ks4_32x32_gemm(
-        self, name: str, K: int, N: int, atom_a: str, atom_b: str, *,
-        k_hi: int = 0, scale_const: Optional[float] = None,
-        accum_out: bool = False, M_exact: Optional[int] = None,
-        has_softcap: bool = False, pub_mode: bool = False, publish_wire_codec: str = "bf16",
-        epilogue_spec: Any = None, plan: Any = None, sram_budget_bytes: Optional[int] = None,
-        trans_a: bool = False, trans_b: bool = True, mixed_abi: bool = False,
-    ) -> AirKernelSpec:
-        if pub_mode and str(publish_wire_codec or "bf16").strip().lower() != "bf16":
-            raise ValueError(f"emit_nax_ks4_32x32_gemm (BN=32) does not support publish_wire_codec={publish_wire_codec!r}")
-        is_bf16, b_is_i4 = (atom_a == "bf16" and atom_b == "bf16"), (atom_a == "i8" and atom_b == "i4")
-        if (atom_a, atom_b) not in _NAX_OP_RUN:
-            raise ValueError(f"Unsupported NAX KS4 atom pair: ({atom_a!r}, {atom_b!r})")
-        if b_is_i4 and self.cap.abi_version < 2:
-            raise ValueError(f"NAX KS4 i8@i4 requires TensorOps ABI v2, got abi_version={self.cap.abi_version}")
-        if trans_a and M_exact is None:
-            raise ValueError("emit_nax_ks4_32x32_gemm with trans_a=True requires M_exact (row stride of A[K, M])")
-        if b_is_i4 and (not trans_b) and (N % 2) != 0:
-            raise ValueError(f"NAX KS4 i8@i4 with trans_b=False requires even N={N}")
-        _check_plan_tile("emit_nax_ks4_32x32_gemm", plan, 32, 32, 4, split=4)
-        if sram_budget_bytes is not None:
-            req_sram = 4096 * 4 + (0 if is_bf16 else 64 * 4) + (1024 * 4 if k_hi > 0 else 0)
-            if req_sram > int(sram_budget_bytes):
-                raise ValueError(f"emit_nax_ks4_32x32_gemm required TG SRAM ({req_sram} B) exceeds sram_budget_bytes={sram_budget_bytes}")
-
-        if mixed_abi:
-            ks4_args_l: List[Tuple[str, str, str]] = [("buf_r", "bfloat", "A_hi"), ("buf_r", "bfloat", "B_hi"), ("buf_r", "i8", "A_lo"), ("buf_r", "i8", "B_lo"), ("buf_r", "float", "sA"), ("buf_r", "float", "sB"), ("buf_w", "bfloat", "O")]
-        elif is_bf16:
-            ks4_args_l = [("buf_r", "bfloat", "X"), ("buf_r", "bfloat", "W"), ("buf_rw", "bfloat", "Y")]
-        else:
-            ks4_args_l = [("buf_r", "i8", "X"), ("buf_r", "u8", "W"), ("buf_r", "float", "SX"), ("buf_r", "float", "SW"), ("buf_rw", "bfloat", "Y")]
-        if has_softcap:
-            ks4_args_l.append(("const_f32", "float", "SC"))
-        if pub_mode:
-            ks4_args_l += [("buf_rw", "i64", "pub_ring"), ("buf_rw", "i32", "pub_done"), ("buf_r", "i32", "pub_cfg")]
-        ks4_args_l += [("tid", "", "tid"), ("group_u3" if mixed_abi else "group_u2", "", "group")]
-        ks4_args = tuple(ks4_args_l)
-        kind = "air_7b_mixed_tid_u3" if mixed_abi else ("air_dyn" if pub_mode else (("gemm_bf16_ks4_sc" if has_softcap else "gemm_bf16_ks4") if is_bf16 else ("gemm_i8_sc" if has_softcap else "gemm_i8")))
-        if name in self._seen:
-            return AirKernelSpec(name, kind, 128, dyn_args=ks4_args)
-        pred = mixed_abi or (M_exact is not None and ((M_exact % 32) != 0 or (N % 32) != 0))
-        if (not is_bf16) and (K < 256 or K % 64 != 0 or (not pred and N % 32 != 0)):
-            raise ValueError(f"i8_ks4_32x32 requires K>=256, K%64==0, N%32==0 (unless pred), got K={K}, N={N}")
-
-        k_len_val, k_split_ir = _emit_k_split4_ir(K)
-        dc, tdc = self.cap.dtype_codes, self.cap.tensor_dtype_codes
-        dt_a, dt_b, dt_i32, dt_acc = dc[atom_a], dc[atom_b], dc["i32"], dc["f32" if is_bf16 else "i32"]
-        acc_ty, tc_a, tc_b, tc_bf16, op_run = ("float" if is_bf16 else "i32"), tdc[atom_a], tdc[atom_b], tdc["bf16"], _NAX_OP_RUN[(atom_a, atom_b)]
-        ct_c = _CtCfg(32, 32, _BK_FULL, dt_a, dt_b, dt_acc, ta=(1 if trans_a else 0), tb=(1 if trans_b else 0))
-        desc_g, sz_c, sz_hi, sm_red, sm_hi, sm_sx, sm_sw = (f"@{name}_{x}" for x in ("desc", "szc", "szh", "red", "hi", "sx", "sw"))
-        sc_load = "  %sc_val = load float, float addrspace(2)* %SC, align 4\n" if has_softcap else ""
-        ext_m, ext_n = ("%s_rows", "%s_cols") if pred else ("32", "32")
-        clamp_ext = _emit_clamp_ext(int(M_exact), N, 32, 32) if (pred and M_exact is not None) else ""
-        scale_hex = _f32_llvm_hex(float(scale_const)) if (scale_const is not None and abs(float(scale_const) - 1.0) > 1e-12) else None
-        buf_a, buf_b, buf_sx, buf_sw, buf_o = ("%A_lo", "%B_lo", "%sA", "%sB", "%O") if mixed_abi else ("%X", "%W", "%SX", "%SW", "%Y")
-        grp_ty = "<3 x i32>" if mixed_abi else "<2 x i32>"
-
-        hi_sz_def, hi_run_ir = "", ""
-        if k_hi > 0:
-            ct_hi = _CtCfg(32, 32, _BK_FULL, dc["bf16"], dc["bf16"], dc["f32"])
-            hi_sz_def = f"{ct_hi.sz_fn(sz_hi)}\n{sm_hi} = internal addrspace(3) global [1024 x float] undef, align 16\n"
-            hi_run_ir = (
-                f"  %is_sg0 = icmp eq i32 %sg, 0\n  br i1 %is_sg0, label %hi_run, label %reduce\nhi_run:\n"
-                f"  %hsz = tail call i64 {sz_hi}() #9\n  %h_raw = alloca i8, i64 %hsz, align 4\n"
-                f"  %ahi_row = mul nuw i64 %row0_64, {k_hi}\n  %ahi_p = getelementptr inbounds bfloat, bfloat addrspace(1)* %A_hi, i64 %ahi_row\n  %ahi_i8 = bitcast bfloat addrspace(1)* %ahi_p to i8 addrspace(1)*\n"
-                f"{_emit_tensor_init_2d('A', '%ahi_i8', k_hi, '%s_rows', 1, k_hi, tc_bf16)}\n"
-                f"  %bhi_row = mul nuw i64 %col0_64, {k_hi}\n  %bhi_p = getelementptr inbounds bfloat, bfloat addrspace(1)* %B_hi, i64 %bhi_row\n  %bhi_i8 = bitcast bfloat addrspace(1)* %bhi_p to i8 addrspace(1)*\n"
-                f"{_emit_tensor_init_2d('B', '%bhi_i8', k_hi, '%s_cols', 1, k_hi, tc_bf16)}\n"
-                f"{ct_hi.init('%h_raw', '%sgsz')}\n{ct_hi.ptr('%h_base', '%h_raw', -1)}\n"
-                f"{_ct_run(_NAX_OP_RUN[('bf16', 'bf16')], '%desc', '%tA_raw', '%tB_raw', '%h_base', '%sgsz')}\n"
-                f"{ct_hi.num('%hi_nel', '%h_raw', '%sgsz')}\n"
-                f"{ct_hi.scatter_loop('%hi_run', 'reduce', sm_hi, 'float', dt_i32, raw='%h_raw', pfx='hi', sm_len=1024, use_sg_base=False)}\n"
-            )
-        elif mixed_abi:
-            hi_run_ir = "  br label %reduce\n"
-
-        if pred:
-            epi_ir = _emit_ks4_pred_epi(
-                M=int(M_exact or 0), N=N, sm_red=sm_red, acc_ty=acc_ty, is_bf16=is_bf16,
-                sm_sw=sm_sw, sx_val="%sx_s", out_buf=buf_o, y_rbase_var="%y_row" if mixed_abi else "%y_rbase",
-                accum_out=accum_out, has_softcap=has_softcap, epilogue_spec=epilogue_spec, pub_mode=pub_mode,
-                sm_hi=(sm_hi if k_hi > 0 else ""), scale_hex=scale_hex, use_cg_offset=mixed_abi,
-            )
-        else:
-            chunks = []
-            for ci, off in enumerate((0, 4)):
-                p = f"c{ci}"
-                ls = [f"  %{p}_col = add nuw i32 %col_base, {off}", f"  %{p}_e0 = or i32 %r_sh5, %{p}_col", f"  %{p}_e0_64 = zext i32 %{p}_e0 to i64", f"  %{p}_e1_64 = add nuw i64 %{p}_e0_64, 1024", f"  %{p}_e2_64 = add nuw i64 %{p}_e0_64, 2048", f"  %{p}_e3_64 = add nuw i64 %{p}_e0_64, 3072"]
-                for q in range(4):
-                    ls += [f"  %{p}_p{q} = getelementptr inbounds [4096 x {acc_ty}], [4096 x {acc_ty}] addrspace(3)* {sm_red}, i64 0, i64 %{p}_e{q}_64", f"  %{p}_vp{q} = bitcast {acc_ty} addrspace(3)* %{p}_p{q} to <4 x {acc_ty}> addrspace(3)*", f"  %{p}_v{q} = load <4 x {acc_ty}>, <4 x {acc_ty}> addrspace(3)* %{p}_vp{q}, align 16"]
-                ls.append(f"  %{p}_col64 = zext i32 %{p}_col to i64")
-                if is_bf16:
-                    ls += [f"  %{p}_s01 = fadd fast <4 x float> %{p}_v0, %{p}_v1", f"  %{p}_s23 = fadd fast <4 x float> %{p}_v2, %{p}_v3", f"  %{p}_val = fadd fast <4 x float> %{p}_s01, %{p}_s23"]
-                else:
-                    ls += [f"  %{p}_s01 = add <4 x i32> %{p}_v0, %{p}_v1", f"  %{p}_s23 = add <4 x i32> %{p}_v2, %{p}_v3", f"  %{p}_tot = add <4 x i32> %{p}_s01, %{p}_s23", f"  %{p}_fv = tail call fast <4 x float> @air.convert.f.v4f32.s.v4i32(<4 x i32> %{p}_tot) #11", f"  %{p}_swp = getelementptr inbounds [32 x float], [32 x float] addrspace(3)* {sm_sw}, i64 0, i64 %{p}_col64", f"  %{p}_swvp = bitcast float addrspace(3)* %{p}_swp to <4 x float> addrspace(3)*", f"  %{p}_swv = load <4 x float>, <4 x float> addrspace(3)* %{p}_swvp, align 16", f"  %{p}_sc0 = fmul fast <4 x float> %{p}_fv, %sx_vec", f"  %{p}_val = fmul fast <4 x float> %{p}_sc0, %{p}_swv"]
-                ls += [f"  %{p}_yoff = add nuw i64 %y_rbase, %{p}_col64", f"  %{p}_yp = getelementptr inbounds bfloat, bfloat addrspace(1)* {buf_o}, i64 %{p}_yoff", f"  %{p}_yvp = bitcast bfloat addrspace(1)* %{p}_yp to <4 x bfloat> addrspace(1)*"]
-                ls += ([f"  %{p}_oldb = load <4 x bfloat>, <4 x bfloat> addrspace(1)* %{p}_yvp, align 8", f"  %{p}_oldf = fpext <4 x bfloat> %{p}_oldb to <4 x float>", f"  %{p}_pref = fadd fast <4 x float> %{p}_oldf, %{p}_val"] if accum_out else [f"  %{p}_pref = fadd fast <4 x float> %{p}_val, zeroinitializer"])
-                if has_softcap or _epilogue_is_active(epilogue_spec):
-                    for k4 in range(4):
-                        ls += [f"  %{p}_se{k4} = extractelement <4 x float> %{p}_pref, i64 {k4}", _emit_nax_epilogue_f32(f"%{p}_se{k4}", has_softcap, epilogue_spec, f"{p}_k{k4}", f"%{p}_sf{k4}").rstrip()]
-                    ls += [f"  %{p}_sv0 = insertelement <4 x float> undef, float %{p}_sf0, i64 0", f"  %{p}_sv1 = insertelement <4 x float> %{p}_sv0, float %{p}_sf1, i64 1", f"  %{p}_sv2 = insertelement <4 x float> %{p}_sv1, float %{p}_sf2, i64 2", f"  %{p}_finf = insertelement <4 x float> %{p}_sv2, float %{p}_sf3, i64 3"]
-                else:
-                    ls.append(f"  %{p}_finf = fadd fast <4 x float> %{p}_pref, zeroinitializer")
-                ls.append(f"  %{p}_outb = fptrunc <4 x float> %{p}_finf to <4 x bfloat>")
-                ls += ([f"  %{p}_out64 = bitcast <4 x bfloat> %{p}_outb to i64", f"  %{p}_yp64 = bitcast bfloat addrspace(1)* %{p}_yp to i64 addrspace(1)*", f"  call void @air.store.system_coherent.volatile.i64.p1i64(i64 %{p}_out64, i64 addrspace(1)* noundef align 8 %{p}_yp64) #9"] if pub_mode else [f"  store <4 x bfloat> %{p}_outb, <4 x bfloat> addrspace(1)* %{p}_yvp, align 8"])
-                chunks.append("\n".join(ls))
-            epi_ir = "\n".join(chunks)
-
-        if is_bf16:
-            sm_sc, ld_sc, mm_lbl, red_sx = "", "", "%entry", ""
-        else:
-            sm_sc = f"{sm_sx} = internal addrspace(3) global [32 x float] undef, align 16\n{sm_sw} = internal addrspace(3) global [32 x float] undef, align 16\n"
-            ld_sc = _emit_tg_scale_load_loop(32, buf_sx, sm_sx, "%row0", ext_m, pred, 128, "sa") + _emit_tg_scale_load_loop(32, buf_sw, sm_sw, "%col0", ext_n, pred, 128, "sb") + "  br label %do_mm\ndo_mm:\n"
-            mm_lbl = "%do_mm"
-            sx_vec_ir = "" if pred else "  %sx_v0 = insertelement <4 x float> undef, float %sx_s, i64 0\n  %sx_vec = shufflevector <4 x float> %sx_v0, <4 x float> undef, <4 x i32> zeroinitializer\n"
-            red_sx = f"  %r_loc64 = zext i32 %r_loc to i64\n  %sxp_r = getelementptr inbounds [32 x float], [32 x float] addrspace(3)* {sm_sx}, i64 0, i64 %r_loc64\n  %sx_s = load float, float addrspace(3)* %sxp_r, align 4\n{sx_vec_ir}"
-
-        ab_ir = _emit_nax_ab_tensors(K=K, N=N, k_len=k_len_val, ext_m=ext_m, ext_n=ext_n, is_bf16=is_bf16, b_is_i4=b_is_i4, tc_a=tc_a, tc_b=tc_b, trans_a=trans_a, trans_b=trans_b, m_stride=M_exact, k_off="%k_off", buf_a=buf_a, buf_b=buf_b)
-        sc_done, after_lo = ("after_lo", f"after_lo:\n{hi_run_ir}") if mixed_abi else ("reduce", "")
-        ir = (
-            f"\n{ct_c.desc_const(desc_g)}\n{sm_red} = internal addrspace(3) global [4096 x {acc_ty}] undef, align 16\n{sm_sc}{hi_sz_def}{ct_c.sz_fn(sz_c)}\n"
-            f"define void @{name}({_format_air_sig(ks4_args)}) local_unnamed_addr #0 {{\nentry:\n  %coord = alloca [2 x i32], align 4\n{_emit_strided_allocas('A', 'B')}\n"
-            f"  %desc = alloca {_DESC_TY}, align 4\n  %tsz = tail call i64 @mesh_tensor_size() #9\n"
-            f"  %tA_raw = alloca i8, i64 %tsz, align 8\n  %tB_raw = alloca i8, i64 %tsz, align 8\n  %csz = tail call i64 {sz_c}() #9\n  %c_raw = alloca i8, i64 %csz, align 4\n"
-            f"{sc_load}  %gx = extractelement {grp_ty} %group, i64 0\n  %row0 = shl i32 %gx, 5\n  %gy = extractelement {grp_ty} %group, i64 1\n  %col0 = shl i32 %gy, 5\n  %sg = lshr i32 %tid, 5\n"
-            f"{clamp_ext}{ld_sc}  %sg64 = zext i32 %sg to i64\n{k_split_ir}  %row0_64 = zext i32 %row0 to i64\n  %col0_64 = zext i32 %col0 to i64\n{ab_ir}"
-            f"  %sgsz = tail call i32 @air.get_simdgroup_size.i32() #11\n{_ct_setup(ct_c, '%c_raw', '%desc', desc_g, '%sgsz', '%c_base', '%sc_nel', 'desc')}\n"
-            f"{_ct_run(op_run, '%desc', '%tA_raw', '%tB_raw', '%c_base', '%sgsz')}\n  %sg_base = shl nuw i32 %sg, 10\n{_emit_coord_ptrs()}\n"
-            f"{ct_c.scatter_loop(mm_lbl, sc_done, sm_red, acc_ty, dt_i32)}\n{after_lo}reduce:\n  call void @air.wg.barrier(i32 2, i32 1) #15\n"
-            f"  %r_loc = lshr i32 %tid, 2\n  %r_sh5 = shl nuw i32 %r_loc, 5\n  %c_grp = and i32 %tid, 3\n  %col_base = shl nuw i32 %c_grp, 3\n"
-            f"{red_sx}  %rg = add nuw i32 %row0, %r_loc\n  %rg64 = zext i32 %rg to i64\n  %y_row = mul nuw i64 %rg64, {N}\n  %y_rbase = add nuw i64 %y_row, %col0_64\n"
-            f"{epi_ir}\n{_emit_air_pub_epilogue_ir('%gx', pfx='ks4pub', sync_contract=getattr(plan, 'sync_contract', None)) if pub_mode else ''}  ret void\n}}\n"
-        )
-        return self._register(AirKernelSpec(name, kind, 128, dyn_args=ks4_args), ir)
-
     def emit_streaming_softmax(
         self, name: str, sc: Any, *, num_splits: int = 1, bv_tile: Optional[int] = None,
         sram_budget_bytes: Optional[int] = None, plan: Any = None,
     ) -> AirKernelSpec:
-        """FA4-scheduled pure-AIR streaming online-softmax (BF16 & INT8, causal/window/softcap/Split-KV)."""
+        """FA4-scheduled pure-AIR streaming online-softmax (BF16, causal/window/softcap/Split-KV)."""
         from .contract_ir import TensorAtom
 
         sched = sc.schedule
@@ -1998,12 +2146,11 @@ class AirModuleBuilder:
             raise ValueError(f"emit_streaming_softmax({name!r}) does not support adjoint_scatter; refusing to silently drop it")
 
         q_dom, k_dom, v_dom = sc.q_domain or sched.q_domain, sc.k_domain or sched.k_domain, sc.v_domain or sched.v_domain
-        if q_dom is not None and (len(q_dom.strata) != 1 or q_dom.primary_atom not in (TensorAtom.BF16, TensorAtom.INT8_SYM)):
-            raise ValueError(f"emit_streaming_softmax({name!r}) unsupported q_domain={q_dom!r}; expected single-stratum BF16 or INT8_SYM")
-        is_i8, is_skv = (q_dom is not None and q_dom.primary_atom == TensorAtom.INT8_SYM), (int(num_splits) > 1)
-        expected_k_atom = TensorAtom.INT8_SYM if is_i8 else TensorAtom.BF16
-        if k_dom is not None and (len(k_dom.strata) != 1 or k_dom.primary_atom != expected_k_atom):
-            raise ValueError(f"emit_streaming_softmax({name!r}) unsupported k_domain={k_dom!r}; expected single-stratum {expected_k_atom!r}")
+        if q_dom is not None and (len(q_dom.strata) != 1 or q_dom.primary_atom != TensorAtom.BF16):
+            raise ValueError(f"emit_streaming_softmax({name!r}) unsupported q_domain={q_dom!r}; dense INT8_SYM materialization is forbidden")
+        is_skv = int(num_splits) > 1
+        if k_dom is not None and (len(k_dom.strata) != 1 or k_dom.primary_atom != TensorAtom.BF16):
+            raise ValueError(f"emit_streaming_softmax({name!r}) unsupported k_domain={k_dom!r}; expected single-stratum {TensorAtom.BF16!r}")
         if v_dom is not None and (len(v_dom.strata) != 1 or v_dom.primary_atom != TensorAtom.BF16):
             raise ValueError(f"emit_streaming_softmax({name!r}) unsupported v_domain={v_dom!r}; PV cooperative matmul requires single-stratum BF16")
         if getattr(sched, "p_quant_atom", TensorAtom.BF16) != TensorAtom.BF16:
@@ -2019,12 +2166,10 @@ class AirModuleBuilder:
             raise ValueError(f"emit_streaming_softmax({name!r}) requires num_warps/num_subgroups==4 for 4-SG NAX kernel, got {num_warps}")
         eff_wg = num_warps * 32
 
-        kind = ("air_7b_qattn_skv_tid_u3" if is_skv else "air_6b_qattn_tid_u3") if is_i8 else ("air_5b_skv_tid_u3" if is_skv else ("air_5b_lse_tid_u3" if sc.save_lse else "air_4b_tid_u3"))
-        qk_ty = "i8" if is_i8 else "bfloat"
+        kind = "air_5b_skv_tid_u3" if is_skv else ("air_5b_lse_tid_u3" if sc.save_lse else "air_4b_tid_u3")
         has_lse = is_skv or bool(sc.save_lse)
         fa_args: Tuple[Tuple[str, str, str], ...] = (
-            (("buf_r", qk_ty, "Q"), ("buf_r", qk_ty, "K"), ("buf_r", "bfloat", "V"))
-            + ((("buf_r", "float", "sQ"), ("buf_r", "float", "sK")) if is_i8 else ())
+            (("buf_r", "bfloat", "Q"), ("buf_r", "bfloat", "K"), ("buf_r", "bfloat", "V"))
             + (("buf_w" if is_skv else "buf_rw", "float" if is_skv else "bfloat", "O"),)
             + ((("buf_w", "float", "LSE"),) if has_lse else ())
             + (("tid", "", "tid"), ("group_u3", "", "group"))
@@ -2045,29 +2190,30 @@ class AirModuleBuilder:
         bq_sh, bkv_sh, bv_sh = _log2_exact(BQ), _log2_exact(BKV), _log2_exact(BV)
         rows_per_sg, cols_per_lane, tile_elems, grid_q = BQ // num_warps, BKV // 32, BQ * BKV, (Q_len + BQ - 1) // BQ
         if sram_budget_bytes is not None:
-            req_sram = tile_elems * 6 + 3 * BQ * 4 + 8 + ((BQ + BKV) * 4 if is_i8 else 0)
+            req_sram = tile_elems * 6 + 3 * BQ * 4 + 8
             if req_sram > int(sram_budget_bytes):
                 raise ValueError(f"emit_streaming_softmax required TG SRAM ({req_sram} B) exceeds sram_budget_bytes={sram_budget_bytes}")
         rescale_thr = max(0.0, float(sched.rescale_threshold)) if bool(sched.conditional_rescale) else 0.0
 
         dc, tdc = self.cap.dtype_codes, self.cap.tensor_dtype_codes
-        dt_i32, dt_f32, dt_bf16, dt_i8 = dc["i32"], dc["f32"], dc["bf16"], dc["i8"]
-        tc_bf16, tc_i8, tc_f32 = tdc["bf16"], tdc["i8"], 0
+        dt_i32, dt_f32, dt_bf16 = dc["i32"], dc["f32"], dc["bf16"]
+        tc_bf16, tc_f32 = tdc["bf16"], 0
         LOG2E, LN2 = 1.4426950408889634, 0.6931471805599453
         scale_l2_hex = _f32_llvm_hex(float(sc.scale) * LOG2E)
-        dt_qk, dt_s_acc, tc_qk, qk_ty = (dt_i8, dt_i32, tc_i8, "i8") if is_i8 else (dt_bf16, dt_f32, tc_bf16, "bfloat")
-        qk_op = _NAX_OP_RUN[("i8", "i8") if is_i8 else ("bf16", "bf16")]
-        ct_qk = _CtCfg(BQ, BKV, _BK_FULL, dt_qk, dt_qk, dt_s_acc, 0, 1, 0, 0)
+        qk_op = _NAX_OP_RUN[("bf16", "bf16")]
+        ct_qk = _CtCfg(BQ, BKV, _BK_FULL, dt_bf16, dt_bf16, dt_f32, 0, 1, 0, 0)
         ct_pv = _CtCfg(BV, BQ, BKV, dt_bf16, dt_bf16, dt_f32, 1, 1, 1, 1)
 
         desc_qk, desc_pv, sz_s, sz_o = f"@_fa_dqk_{name}", f"@_fa_dpv_{name}", f"@_fa_szs_{name}", f"@_fa_szo_{name}"
-        sm_s, sm_p, sm_m, sm_l, sm_a, sm_rc, sm_sq, sm_sk = (f"@_fa_sm{x}_{name}" for x in ("s", "p", "m", "l", "a", "rc", "sq", "sk"))
+        sm_s, sm_p, sm_m, sm_l, sm_a, sm_rc = (f"@_fa_sm{x}_{name}" for x in ("s", "p", "m", "l", "a", "rc"))
         q_blk_ir = f"  %q_blk = sub nuw i32 {grid_q - 1}, %gx_raw" if (sc.causal and sched.reverse_causal_grid and grid_q > 1) else "  %q_blk = add nuw i32 %gx_raw, 0"
 
-        if is_skv or is_i8:
-            b_v = "%b_idx64" if is_skv else "%gz64"
-            pre = f"  %b_idx = lshr i32 %gz_raw, {_log2_exact(num_splits)}\n  %sp_idx = and i32 %gz_raw, {num_splits - 1}\n  %b_idx64 = zext i32 %b_idx to i64\n" if is_skv else ""
-            bdec_ir = f"{pre}  %gz64 = zext i32 %gz_raw to i64\n  %b_q = mul nuw i64 {b_v}, {Q_len * D_k}\n  %b_k = mul nuw i64 {b_v}, {KV_len * D_k}\n  %b_v = mul nuw i64 {b_v}, {KV_len * D_v}\n  %b_o = mul nuw i64 %gz64, {Q_len * D_v}\n  %b_sq = mul nuw i64 {b_v}, {Q_len}\n  %b_sk = mul nuw i64 {b_v}, {KV_len}"
+        if is_skv:
+            bdec_ir = (
+                f"  %b_idx = lshr i32 %gz_raw, {_log2_exact(num_splits)}\n  %sp_idx = and i32 %gz_raw, {num_splits - 1}\n  %b_idx64 = zext i32 %b_idx to i64\n"
+                f"  %gz64 = zext i32 %gz_raw to i64\n  %b_q = mul nuw i64 %b_idx64, {Q_len * D_k}\n  %b_k = mul nuw i64 %b_idx64, {KV_len * D_k}\n"
+                f"  %b_v = mul nuw i64 %b_idx64, {KV_len * D_v}\n  %b_o = mul nuw i64 %gz64, {Q_len * D_v}"
+            )
             boffs = {"q": "%b_q", "k": "%b_k", "v": "%b_v", "o": "%b_o"}
         else:
             bdec_ir, boffs = _emit_batch_decode("%gz_raw", tuple(sc.batch_dims), [("q", tuple(sc.batch_strides_q)), ("k", tuple(sc.batch_strides_k)), ("v", tuple(sc.batch_strides_v)), ("o", tuple(sc.batch_strides_o))], pfx="fa")
@@ -2086,13 +2232,12 @@ class AirModuleBuilder:
                 k_lim_ir = f"  %k_start = add nuw i32 0, 0\n  %k_end = add nuw i32 0, {KV_len}"
                 k_full_ir = f"  %k_full_end = add nuw i32 0, {kv_al}" if (sched.split_causal_loops and sc.window_size == 0) else "  %k_full_end = add nuw i32 0, 0"
 
-        sq_m, sq_d, sk_l, sk_d, sv_l, sv_d, so_m, so_d = (D_k, 1, D_k, 1, D_v, 1, D_v, 1) if is_i8 else (int(sc.stride_q_m), int(sc.stride_q_d), int(sc.stride_k_l), int(sc.stride_k_d), int(sc.stride_v_l), int(sc.stride_v_d), int(sc.stride_o_m), int(sc.stride_o_d))
+        sq_m, sq_d, sk_l, sk_d, sv_l, sv_d, so_m, so_d = (int(sc.stride_q_m), int(sc.stride_q_d), int(sc.stride_k_l), int(sc.stride_k_d), int(sc.stride_v_l), int(sc.stride_v_d), int(sc.stride_o_m), int(sc.stride_o_d))
 
-        def _logit_xform(src: str, dst: str, tag: str, slot: int) -> str:
-            pre = (f"  %{tag}_f = fmul fast float %sqv_{tag}, {'%skv0_t' if slot == 0 else '%skv1_t'}\n  %{tag}_sc = fmul fast float {src}, %{tag}_f\n", f"%{tag}_sc", 1.0 / (float(sc.softcap) * LOG2E) if sc.softcap != 0.0 else 0.0) if is_i8 else ("", src, float(sc.scale) / float(sc.softcap) if sc.softcap != 0.0 else 0.0)
+        def _logit_xform(src: str, dst: str, tag: str) -> str:
             if sc.softcap != 0.0:
-                return pre[0] + f"  %{tag}_cd = fmul fast float {pre[1]}, {_f32_llvm_hex(pre[2])}\n  %{tag}_ct = call fast float @air.fast_tanh.f32(float %{tag}_cd) #11\n  {dst} = fmul fast float %{tag}_ct, {_f32_llvm_hex(float(sc.softcap) * LOG2E)}"
-            return pre[0] + (f"  {dst} = fadd fast float {pre[1]}, 0.000000e+00" if is_i8 else f"  {dst} = fmul fast float {src}, {scale_l2_hex}")
+                return f"  %{tag}_cd = fmul fast float {src}, {_f32_llvm_hex(float(sc.scale) / float(sc.softcap))}\n  %{tag}_ct = call fast float @air.fast_tanh.f32(float %{tag}_cd) #11\n  {dst} = fmul fast float %{tag}_ct, {_f32_llvm_hex(float(sc.softcap) * LOG2E)}"
+            return f"  {dst} = fmul fast float {src}, {scale_l2_hex}"
 
         def _bound_mask(vin: str, vout: str, kg: str, qg: str, tag: str) -> str:
             ls, mv = [f"  %{tag}_oob = icmp uge i32 {kg}, {KV_len}"], f"%{tag}_oob"
@@ -2109,10 +2254,8 @@ class AirModuleBuilder:
             loads = [f"  %ri0_{t} = or i64 %rs_{t}, %lane64"] + ([f"  %ri1_{t} = or i64 %ri0_{t}, 32"] if cols_per_lane == 2 else [])
             for sl in range(cols_per_lane):
                 loads += [f"  %sp{sl}_{t} = getelementptr inbounds [{tile_elems} x float], [{tile_elems} x float] addrspace(3)* {sm_s}, i64 0, i64 %ri{sl}_{t}", f"  %raw{sl}_{t} = load float, float addrspace(3)* %sp{sl}_{t}, align 4"]
-            if is_i8:
-                loads += [f"  %sqp_x0_{t} = getelementptr inbounds [{BQ} x float], [{BQ} x float] addrspace(3)* {sm_sq}, i64 0, i64 %r64_{t}", f"  %sqv_x0_{t} = load float, float addrspace(3)* %sqp_x0_{t}, align 4"] + ([f"  %sqv_x1_{t} = fadd fast float %sqv_x0_{t}, 0.000000e+00"] if cols_per_lane == 2 else [])
             for sl in range(cols_per_lane):
-                loads.append(_logit_xform(f"%raw{sl}_{t}", f"%sc{sl}_{t}", f"x{sl}_{t}", sl))
+                loads.append(_logit_xform(f"%raw{sl}_{t}", f"%sc{sl}_{t}", f"x{sl}_{t}"))
             svs, exps, sts = [], [], []
             if not is_inner:
                 svs += [f"  %kg0_{t} = add nuw i32 %k0, %lane"] + ([f"  %kg1_{t} = add nuw i32 %kg0_{t}, 32"] if cols_per_lane == 2 else []) + [f"  %qg_{t} = add nuw i32 %q0, %r_{t}"]
@@ -2145,7 +2288,6 @@ class AirModuleBuilder:
                 f"  %rr_n_{t} = add nuw i32 %rr_{t}, 1\n  %rr_more_{t} = icmp ult i32 %rr_n_{t}, {rows_per_sg}\n  br i1 %rr_more_{t}, label %sm_hdr_{t}, label %after_sm"
             )
 
-        extra_smem = f"{sm_sq} = internal addrspace(3) global [{BQ} x float] undef, align 16\n{sm_sk} = internal addrspace(3) global [{BKV} x float] undef, align 16\n" if is_i8 else ""
         o_store_ir = "  %o_ptr = getelementptr inbounds float, float addrspace(1)* %O, i64 %o_off\n  store float %no_fin, float addrspace(1)* %o_ptr, align 4" if is_skv else "  %no_bf = fptrunc float %no_fin to bfloat\n  %o_ptr = getelementptr inbounds bfloat, bfloat addrspace(1)* %O, i64 %o_off\n  store bfloat %no_bf, bfloat addrspace(1)* %o_ptr, align 2"
         lse_done = "do_lse_chk" if has_lse else "exit"
         lse_val_ir = (f"  %llog2 = fmul fast float %llog, {_f32_llvm_hex(LOG2E)}\n  %lse_out = fadd fast float %lmv_l2, %llog2") if is_skv else (f"  %lmv = fmul fast float %lmv_l2, {_f32_llvm_hex(LN2)}\n  %lse_out = fadd fast float %lmv, %llog")
@@ -2159,35 +2301,10 @@ class AirModuleBuilder:
             f"  %lsep = getelementptr inbounds float, float addrspace(1)* %LSE, i64 %lse_i\n  store float %lse_out, float addrspace(1)* %lsep, align 4\n  br label %exit"
         ) if has_lse else ""
 
-        def _fa_scale_ld(pfx: str, g_buf: str, b_base: str, off64: str, lim_var: str, sm_sym: str, sm_n: int, idx64: str, *, mul_hex: str | None = None) -> str:
-            v_st = f"%{pfx}_gv"
-            mul_ir = f"  %{pfx}_mv = fmul fast float %{pfx}_gv, {mul_hex}\n" if mul_hex is not None else ""
-            if mul_hex is not None:
-                v_st = f"%{pfx}_mv"
-            return (
-                f"  %{pfx}_gi = add nuw i64 {b_base}, {off64}\n  %{pfx}_gi2 = add nuw i64 %{pfx}_gi, {idx64}\n"
-                f"  %{pfx}_inb = icmp ult i32 %tid, {lim_var}\n  %{pfx}_gc = select i1 %{pfx}_inb, i64 %{pfx}_gi2, i64 {b_base}\n"
-                f"  %{pfx}_gp = getelementptr inbounds float, float addrspace(1)* {g_buf}, i64 %{pfx}_gc\n  %{pfx}_gv = load float, float addrspace(1)* %{pfx}_gp, align 4\n"
-                f"{mul_ir}  %{pfx}_sp = getelementptr inbounds [{sm_n} x float], [{sm_n} x float] addrspace(3)* {sm_sym}, i64 0, i64 {idx64}\n  store float {v_st}, float addrspace(3)* %{pfx}_sp, align 4"
-            )
-
-        init_sq_ir = _fa_scale_ld("sq", "%sQ", "%b_sq", "%q0_64", "%s_rows", sm_sq, BQ, "%tbq_64", mul_hex=scale_l2_hex) if is_i8 else ""
-        ts_alloc = "" if is_i8 else (_emit_strided_allocas("S") + "\n  %tS_raw = alloca i8, i64 %tsz, align 8")
-        ts_init = "" if is_i8 else f"  %s_tg_base = getelementptr inbounds [{tile_elems} x float], [{tile_elems} x float] addrspace(3)* {sm_s}, i64 0, i64 0\n  %s_tg_i8 = bitcast float addrspace(3)* %s_tg_base to i8 addrspace(3)*\n{_emit_strided_tensor_2d('S', '%s_tg_i8', BKV, BQ, 1, BKV, tc_f32, space='local')}"
-        num_el_s_ir = ct_qk.num("%num_el_s", "%s_raw", "%nt") if is_i8 else ""
-        ld_sk_ir = f"ld_sk_chk:\n  %lt_bkv = icmp ult i32 %tid, {BKV}\n  br i1 %lt_bkv, label %ld_sk, label %do_qk\nld_sk:\n  %tbkv_64 = zext i32 %tid to i64\n{_fa_scale_ld('sk', '%sK', '%b_sk', '%k0_64', '%k_len', sm_sk, BKV, '%tbkv_64')}\n  br label %do_qk" if is_i8 else "ld_sk_chk:\n  br label %do_qk"
-        q_cast, k_cast = _emit_gptr_i8("%Q", "%q_off", "%q_i8", is_bf16=not is_i8, pfx="q"), _emit_gptr_i8("%K", "%k_off", "%k_i8", is_bf16=not is_i8, pfx="k")
-        if is_i8:
-            sk_ld = f"  %skp0_t = getelementptr inbounds [{BKV} x float], [{BKV} x float] addrspace(3)* {sm_sk}, i64 0, i64 %lane64\n  %skv0_t = load float, float addrspace(3)* %skp0_t, align 4\n" + (f"  %l32_t = or i64 %lane64, 32\n  %skp1_t = getelementptr inbounds [{BKV} x float], [{BKV} x float] addrspace(3)* {sm_sk}, i64 0, i64 %l32_t\n  %skv1_t = load float, float addrspace(3)* %skp1_t, align 4\n" if cols_per_lane == 2 else "")
-            sc_body = (
-                f"{ct_qk.coord('%s_raw', '%si', '%coord_i8', dt_i32, '%nt')}\n  %slk = load i32, i32* %coord_0, align 4\n  %slq = load i32, i32* %coord_1, align 4\n"
-                f"  %slk64 = zext i32 %slk to i64\n  %slq64 = zext i32 %slq to i64\n{ct_qk.ptr('%sep', '%s_raw', '%si')}\n  %sep_i = bitcast i8* %sep to i32*\n  %sv_i = load i32, i32* %sep_i, align 4\n"
-                f"  %sv_f = call fast float @air.convert.f.f32.s.i32(i32 %sv_i) #11\n  %s_tg_row = shl nuw i64 %slq64, {bkv_sh}\n  %s_tg_idx = or i64 %s_tg_row, %slk64\n"
-                f"  %s_tg_p = getelementptr inbounds [{tile_elems} x float], [{tile_elems} x float] addrspace(3)* {sm_s}, i64 0, i64 %s_tg_idx\n  store float %sv_f, float addrspace(3)* %s_tg_p, align 4\n"
-            )
-            store_s_ir = f"  br label %sc_hdr\n{ct_qk.iter_loop('sc', '%do_qk', 'sc_done', '%s_raw', '%num_el_s', '%nt', sc_body, iv='%si', ok_v='%sok')}\nsc_done:\n  call void @air.wg.barrier(i32 2, i32 1) #15\n{sk_ld}"
-        else:
-            store_s_ir = f"{ct_qk.store_tg_f32('%s_raw', '%tS_raw', '%nt')}\n  call void @air.wg.barrier(i32 2, i32 1) #15"
+        ts_alloc = _emit_strided_allocas("S") + "\n  %tS_raw = alloca i8, i64 %tsz, align 8"
+        ts_init = f"  %s_tg_base = getelementptr inbounds [{tile_elems} x float], [{tile_elems} x float] addrspace(3)* {sm_s}, i64 0, i64 0\n  %s_tg_i8 = bitcast float addrspace(3)* %s_tg_base to i8 addrspace(3)*\n{_emit_strided_tensor_2d('S', '%s_tg_i8', BKV, BQ, 1, BKV, tc_f32, space='local')}"
+        q_cast, k_cast = _emit_gptr_i8("%Q", "%q_off", "%q_i8", is_bf16=True, pfx="q"), _emit_gptr_i8("%K", "%k_off", "%k_i8", is_bf16=True, pfx="k")
+        store_s_ir = f"{ct_qk.store_tg_f32('%s_raw', '%tS_raw', '%nt')}\n  call void @air.wg.barrier(i32 2, i32 1) #15"
 
         resc_body = (
             f"{ct_pv.coord('%o_raw', '%ri', '%coord_i8', dt_i32, '%nt')}\n  %olc = load i32, i32* %coord_0, align 4\n  %olc64 = zext i32 %olc to i64\n"
@@ -2211,7 +2328,7 @@ class AirModuleBuilder:
             f"{sm_s} = internal addrspace(3) global [{tile_elems} x float] undef, align 16\n{sm_p} = internal addrspace(3) global [{tile_elems} x bfloat] undef, align 16\n"
             f"{sm_m} = internal addrspace(3) global [{BQ} x float] undef, align 16\n{sm_l} = internal addrspace(3) global [{BQ} x float] undef, align 16\n"
             f"{sm_a} = internal addrspace(3) global [{BQ} x float] undef, align 16\n{sm_rc} = internal addrspace(3) global [2 x i32] undef, align 4\n"
-            f"{extra_smem}{ct_qk.sz_fn(sz_s, 2)}\n{ct_pv.sz_fn(sz_o, 2)}\n"
+            f"{ct_qk.sz_fn(sz_s, 2)}\n{ct_pv.sz_fn(sz_o, 2)}\n"
             f"define void @{name}({_format_air_sig(fa_args)}) local_unnamed_addr #0 {{\nentry:\n"
             f"  %coord = alloca [2 x i32], align 4\n{_emit_strided_allocas('Q', 'K', 'V', 'P')}\n"
             f"  %dqk = alloca {_DESC_TY}, align 4\n  %dpv = alloca {_DESC_TY}, align 4\n  %tsz = tail call i64 @mesh_tensor_size() #9\n"
@@ -2224,16 +2341,16 @@ class AirModuleBuilder:
             f"  %lt_bq = icmp ult i32 %tid, {BQ}\n  br i1 %lt_bq, label %init_ml, label %init_tensors\ninit_ml:\n"
             f"  %tbq_64 = zext i32 %tid to i64\n  %im_p = getelementptr inbounds [{BQ} x float], [{BQ} x float] addrspace(3)* {sm_m}, i64 0, i64 %tbq_64\n"
             f"  %il_p = getelementptr inbounds [{BQ} x float], [{BQ} x float] addrspace(3)* {sm_l}, i64 0, i64 %tbq_64\n"
-            f"  store float {_f32_llvm_hex(-1.0e30)}, float addrspace(3)* %im_p, align 4\n  store float 0.000000e+00, float addrspace(3)* %il_p, align 4\n{init_sq_ir}\n"
+            f"  store float {_f32_llvm_hex(-1.0e30)}, float addrspace(3)* %im_p, align 4\n  store float 0.000000e+00, float addrspace(3)* %il_p, align 4\n"
             f"  br i1 %is_t0, label %init_rc, label %init_tensors\ninit_rc:\n"
             f"  %rc0_i = getelementptr inbounds [2 x i32], [2 x i32] addrspace(3)* {sm_rc}, i64 0, i64 0\n  %rc1_i = getelementptr inbounds [2 x i32], [2 x i32] addrspace(3)* {sm_rc}, i64 0, i64 1\n"
             f"  store i32 0, i32 addrspace(3)* %rc0_i, align 4\n  store i32 0, i32 addrspace(3)* %rc1_i, align 4\n  br label %init_tensors\ninit_tensors:\n"
-            f"  %q_m = mul nuw i64 %q0_64, {sq_m}\n  %q_off = add nuw i64 {boffs['q']}, %q_m\n{q_cast}\n{_emit_strided_tensor_2d('Q', '%q_i8', D_k, '%s_rows', sq_d, sq_m, tc_qk)}\n"
+            f"  %q_m = mul nuw i64 %q0_64, {sq_m}\n  %q_off = add nuw i64 {boffs['q']}, %q_m\n{q_cast}\n{_emit_strided_tensor_2d('Q', '%q_i8', D_k, '%s_rows', sq_d, sq_m, tc_bf16)}\n"
             f"{ts_init}\n{_emit_tensor_meta_setup('K', sk_d, sk_l, e0=D_k)}\n{_emit_tensor_meta_setup('V', sv_d, sv_l, e0='%s_cols')}\n"
             f"  %p_base = getelementptr inbounds [{tile_elems} x bfloat], [{tile_elems} x bfloat] addrspace(3)* {sm_p}, i64 0, i64 0\n  %p_i8 = bitcast bfloat addrspace(3)* %p_base to i8 addrspace(3)*\n"
-            f"{_emit_tensor_meta_setup('P', 1, BKV, e1='%s_rows' if is_i8 else BQ)}\n  %sgsz = tail call i32 @air.get_simdgroup_size.i32() #11\n  %nt = shl i32 %sgsz, 2\n"
+            f"{_emit_tensor_meta_setup('P', 1, BKV, e1=BQ)}\n  %sgsz = tail call i32 @air.get_simdgroup_size.i32() #11\n  %nt = shl i32 %sgsz, 2\n"
             f"{_ct_desc_copy('%dqk', desc_qk, 'dqk')}\n{_ct_desc_copy('%dpv', desc_pv, 'dpv')}\n"
-            f"{ct_qk.init('%s_raw', '%nt')}\n{ct_qk.ptr('%s_base', '%s_raw', -1)}\n{num_el_s_ir}\n"
+            f"{ct_qk.init('%s_raw', '%nt')}\n{ct_qk.ptr('%s_base', '%s_raw', -1)}\n"
             f"{ct_pv.init('%o_raw', '%nt')}\n{ct_pv.ptr('%o_base', '%o_raw', -1)}\n{ct_pv.num('%num_el_o', '%o_raw', '%nt')}\n{_emit_coord_ptrs()}\n  br label %zero_o_hdr\n"
             f"{ct_pv.zero_loop('zero_o_hdr', 'zero_o_body', '%init_tensors', 'kv_pre', '%o_raw', is_f32=True, num_var='%num_el_o')}\n"
             f"kv_pre:\n  call void @air.wg.barrier(i32 2, i32 1) #15\n  %v_col_off = mul nuw i64 %v0_64, {sv_d}\n  %v_base_b = add nuw i64 {boffs['v']}, %v_col_off\n"
@@ -2241,9 +2358,9 @@ class AirModuleBuilder:
             f"  %k0 = phi i32 [ %k_start, %kv_pre ], [ %k0_next, %kv_latch ]\n  %k0_64 = zext i32 %k0 to i64\n  %rem_k = sub i32 {KV_len}, %k0\n  %lt_k = icmp ult i32 %rem_k, {BKV}\n  %k_len = select i1 %lt_k, i32 %rem_k, i32 {BKV}\n"
             f"  %not_k0 = icmp ne i32 %k0, %k_start\n  %k_idx = lshr i32 %k0, {bkv_sh}\n  %par = and i32 %k_idx, 1\n  %par_nx = xor i32 %par, 1\n  %par64 = zext i32 %par to i64\n  %par_nx64 = zext i32 %par_nx to i64\n"
             f"  %rc_cur_p = getelementptr inbounds [2 x i32], [2 x i32] addrspace(3)* {sm_rc}, i64 0, i64 %par64\n  %rc_nx_p = getelementptr inbounds [2 x i32], [2 x i32] addrspace(3)* {sm_rc}, i64 0, i64 %par_nx64\n"
-            f"  br i1 %is_t0, label %clr_rc_nx, label %ld_sk_chk\nclr_rc_nx:\n  store i32 0, i32 addrspace(3)* %rc_nx_p, align 4\n  br label %ld_sk_chk\n{ld_sk_ir}\n"
+            f"  br i1 %is_t0, label %clr_rc_nx, label %do_qk\nclr_rc_nx:\n  store i32 0, i32 addrspace(3)* %rc_nx_p, align 4\n  br label %do_qk\n"
             f"do_qk:\n  %k_l_off = mul nuw i64 %k0_64, {sk_l}\n  %k_off = add nuw i64 {boffs['k']}, %k_l_off\n{k_cast}\n  store i32 %k_len, i32* %eK1, align 4\n"
-            f"{_ct_tensor_init('global', '%tK', '%k_i8', '%eK_p', '%sK_p', tc_qk)}\n{_ct_run(qk_op, '%dqk', '%tQ_raw', '%tK_raw', '%s_base', '%nt')}\n{store_s_ir}\n"
+            f"{_ct_tensor_init('global', '%tK', '%k_i8', '%eK_p', '%sK_p', tc_bf16)}\n{_ct_run(qk_op, '%dqk', '%tQ_raw', '%tK_raw', '%s_base', '%nt')}\n{store_s_ir}\n"
             f"  %is_inner = icmp ult i32 %k0, %k_full_end\n  br i1 %is_inner, label %sm_pre_in, label %sm_pre_bd\nsm_pre_in:\n  br label %sm_hdr_in\n{_sm_row_body(True)}\nsm_pre_bd:\n  br label %sm_hdr_bd\n{_sm_row_body(False)}\n"
             f"after_sm:\n  call void @air.wg.barrier(i32 2, i32 1) #15\n  %rc_flag = load i32, i32 addrspace(3)* %rc_cur_p, align 4\n  %do_rc = icmp ne i32 %rc_flag, 0\n  br i1 %do_rc, label %resc_pre, label %do_pv\n"
             f"resc_pre:\n  br label %resc_hdr\n{ct_pv.iter_loop('resc', '%resc_pre', 'do_pv', '%o_raw', '%num_el_o', '%nt', resc_body, iv='%ri', ok_v='%rok')}\n"
@@ -2330,7 +2447,7 @@ class AirModuleBuilder:
         run_sig = f"({_DESC_TY}* noundef nonnull align 4 dereferenceable(20), i8* noundef, i32 noundef, " + (
             "i8* noundef, i32 noundef, i8* noundef, i32 noundef)" if v1 else ", ".join(["i32 noundef"] * 5) + ", i8* noundef, " + ", ".join(["i32 noundef"] * 6) + ", i8* noundef, i32 noundef)"
         )
-        run_ops = ("dv_i8_dv_i8_i32", "dv_i8_tg_i8_i32", "dv_b16_dv_b16_f32", "dv_b16_tg_b16_f32") + (() if v1 else ("dv_i8_dv_i4_i32",))
+        run_ops = ("dv_i8_dv_i8_i32", "dv_i8_tg_i8_i32", "tg_i8_dv_i8_i32", "tg_i8_tg_i8_i32", "dv_b16_dv_b16_f32", "dv_b16_tg_b16_f32", "tg_b16_dv_b16_f32", "tg_b16_tg_b16_f32") + (() if v1 else ("dv_i8_dv_i4_i32", "tg_i8_dv_i4_i32"))
         tensorops_decls = "\n".join([
             f"declare i64 @__tensorops_impl_matmul2d_op_{'cooperative_destination_data_size' if v1 else 'cooperative_tensor_data_size'}({d7}, i32 noundef, i32 noundef, i32 noundef, i32 noundef){sfx}",
             f"declare void @__tensorops_impl_matmul2d_op_{pfx}init({d7}, i8* noundef, i32 noundef, i32 noundef, i32 noundef, i32 noundef){sfx}",
@@ -2371,14 +2488,6 @@ class AirModuleBuilder:
             "declare i32 @air.atomic.global.add.u.i32(i32 addrspace(1)* nocapture, i32, i32, i32, i1) local_unnamed_addr #9",
             "declare i32 @air.atomic.global.or.u.i32(i32 addrspace(1)* nocapture, i32, i32, i32, i1) local_unnamed_addr #9",
             "declare void @air.atomic.global.store.i32(i32 addrspace(1)* nocapture, i32, i32, i32, i1) local_unnamed_addr #9",
-            "declare <64 x float> @air.simdgroup_matrix_8x8_init_filled.v64f32.f32(float) local_unnamed_addr #15",
-            "declare <64 x bfloat> @air.simdgroup_matrix_8x8_load.v64bf16.p1bf16(bfloat addrspace(1)* nocapture readonly, <2 x i64>, <2 x i64>, <2 x i64>) local_unnamed_addr #17",
-            "declare <64 x bfloat> @air.simdgroup_matrix_8x8_load.v64bf16.p3bf16(bfloat addrspace(3)* nocapture readonly, <2 x i64>, <2 x i64>, <2 x i64>) local_unnamed_addr #17",
-            "declare <64 x half> @air.simdgroup_matrix_8x8_load.v64f16.p3f16(half addrspace(3)* nocapture readonly, <2 x i64>, <2 x i64>, <2 x i64>) local_unnamed_addr #17",
-            "declare <64 x float> @air.simdgroup_matrix_8x8_multiply_accumulate.v64f32.v64bf16.v64bf16.v64f32(<64 x bfloat>, <64 x bfloat>, <64 x float>) local_unnamed_addr #15",
-            "declare <64 x float> @air.simdgroup_matrix_8x8_multiply_accumulate.v64f32.v64f16.v64f16.v64f32(<64 x half>, <64 x half>, <64 x float>) local_unnamed_addr #15",
-            "declare void @air.simdgroup_matrix_8x8_store.v64bf16.p1bf16(<64 x bfloat>, bfloat addrspace(1)* nocapture writeonly, <2 x i64>, <2 x i64>, <2 x i64>) local_unnamed_addr #18",
-            "declare void @air.simdgroup_matrix_8x8_store.v64f32.p3f32(<64 x float>, float addrspace(3)* nocapture writeonly, <2 x i64>, <2 x i64>, <2 x i64>) local_unnamed_addr #18",
             "declare void @air.init_strided_private_tensor.i32.global(%struct._tensor_t* nocapture writeonly, i16, i8 addrspace(1)* readnone, i8* nocapture readonly, i8* nocapture readonly, i8) local_unnamed_addr #6",
             "declare void @air.init_strided_private_tensor.i32.local(%struct._tensor_t* nocapture writeonly, i16, i8 addrspace(3)* readnone, i8* nocapture readonly, i8* nocapture readonly, i8) local_unnamed_addr #6",
             "declare void @air.slice_private_tensor_private_tensor.s.i32(%struct._tensor_t* nocapture writeonly, %struct._tensor_t* nocapture readonly, i16, i8* nocapture readonly, i8* nocapture readonly) local_unnamed_addr #6",
@@ -2460,7 +2569,7 @@ class AirModuleBuilder:
 
 def compile_air_metallib(
     ll_source: str, cap: AirCapability, *, toolchain: Optional[AirToolchain] = None,
-    cache_dir: Optional[Path] = None, validate: bool = True,
+    cache_dir: Optional[Path] = None,
 ) -> bytes:
     """Assemble and optimize AIR LLVM IR into a validated Metal 4 .metallib via ``ArtifactCache``."""
     cache = _AIR_CACHE if cache_dir is None else ArtifactCache(namespace="air", cache_dir=cache_dir)
@@ -2468,7 +2577,7 @@ def compile_air_metallib(
     key = ArtifactKey(
         target_arch=cap.key,
         ir_hash=sha256_hex(ll_source),
-        toolchain_hash=sha256_hex(f"{tc.tool_dir if tc else 'none'}:{int(bool(cap.features.get('air_opt_o3', True)))}:{int(bool(validate))}"),
+        toolchain_hash=sha256_hex(f"{tc.tool_dir if tc else 'none'}:{int(bool(cap.features.get('air_opt_o3', True)))}:1"),
         artifact_kind="air_metallib",
         ext=".metallib",
     )
@@ -2487,7 +2596,7 @@ def compile_air_metallib(
             if cap.features.get("air_opt_o3", True):
                 subprocess.check_call([tc.air_opt, "-O3", bc_p, "-o", opt_p], env=env)
             subprocess.check_call([tc.metallib, in_bc, "-o", lib_p], env=env)
-            if validate and tc.air_validate:
+            if tc.air_validate:
                 subprocess.check_call([tc.air_validate, lib_p], env=env)
             return Path(lib_p).read_bytes()
 

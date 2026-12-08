@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Table-Driven Algebraic Reverse-Mode AD & WaveArenaIR Rematerialization for ``MeshIRGraph``."""
+"""Table-Driven Algebraic Reverse-Mode AD & Cooperative Page-Table Rematerialization for ``MeshIRGraph``."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from typing import Any
 
 from . import fabric_flow_ir as ff, numerics_ir as nir, tile_monoid_ir as tmi
 from .algebra import RED_SUM_F32, REGISTRY as ALGEBRA_REGISTRY
-from .codec_algebra import CodecExpr, DataDomain, infer_wire_codec_expr
+from .codec_algebra import CodecExpr, DataDomain, parse_codec_expr, unwrap_codec_transforms
 from .contract_ir import MixedTensorDomain, TensorAtom, TensorContract
 from .graph_lowering_dp import compile_to_solved_tile_graph
 from .hardware_model import NodeArch
@@ -35,22 +35,8 @@ class DifferentiatedGraphResult:
 
 
 _DTYPE_BYTES = {nir.MG_DTYPE_BF16: 2, nir.MG_DTYPE_F16: 2, nir.MG_DTYPE_F32: 4, nir.MG_DTYPE_I32: 4, nir.MG_DTYPE_U32: 4}
-_EW_NAMES = {
-    nir.MG_EW_ADD: "add", nir.MG_EW_MUL: "mul", nir.MG_EW_SCALE: "scale", nir.MG_EW_ADD_SCALE: "add_scale",
-    nir.MG_EW_GELU: "gelu", nir.MG_EW_SILU: "silu", nir.MG_EW_RELU: "relu", nir.MG_EW_COPY: "copy",
-    nir.MG_EW_RES_SCALE: "res_scale", nir.MG_EW_TANH: "tanh", nir.MG_EW_SOFTCAP: "softcap",
-    nir.MG_EW_SIGMOID: "sigmoid", nir.MG_EW_SUB: "sub",
-}
-_XFER_ALIASES = {
-    "all_reduce": "all_reduce", "allreduce": "all_reduce", "all_gather": "all_gather", "allgather": "all_gather",
-    "reduce_scatter": "reduce_scatter", "reducescatter": "reduce_scatter", "all_to_all": "all_to_all",
-    "alltoall": "all_to_all", "broadcast": "broadcast", "bcast": "broadcast", "p2p": "p2p", "send_recv": "p2p", "recv_send": "p2p",
-}
-_WIRE_SPECS = {
-    "bf16": ff.WIRE_CODEC_BF16, "fp16": ff.WIRE_CODEC_BF16, "f16": ff.WIRE_CODEC_BF16,
-    "had6_pk": ff.WIRE_CODEC_HAD6_PK, "had_int6_pk": ff.WIRE_CODEC_HAD6_PK, "had6": ff.WIRE_CODEC_HAD6_PK,
-    "had8": ff.WIRE_CODEC_HAD8, "had_int8": ff.WIRE_CODEC_HAD8, "had8_gather": ff.WIRE_CODEC_HAD8_GATHER, "raw_u8": ff.WIRE_CODEC_RAW_U8,
-}
+_EW_NAMES = nir.EW_SUB_TO_OP
+_XFER_ALIASES = {k: v[0] for k, v in nir.COLLECTIVE_ALIASES.items()}
 _XFER_IMAPS = {
     "all_reduce": (ff.TileIndexMapKind.CONTIGUOUS, ff.TileIndexMapKind.CONTIGUOUS, True),
     "all_gather": (ff.TileIndexMapKind.CONTIGUOUS, ff.TileIndexMapKind.GATHER, False),
@@ -68,7 +54,7 @@ _CT_DX_CODEC_ATTR_KEYS = ("weight_codec", "codec_expr", "in_hadamard_basis", "sk
 def _mg_atom(dt: int) -> TensorAtom: return TensorAtom.FP32 if int(dt) == nir.MG_DTYPE_F32 else TensorAtom.BF16
 def _u(n: IRNode, i: int, d: int = 0) -> int: return int(n.u[i]) if i < len(n.u) else d
 def _f(n: IRNode, i: int, d: float = 0.0) -> float: return float(n.f[i]) if i < len(n.f) else d
-def _is_weight(v: IRValue | None) -> bool: return v is not None and (int(v.buf_kind) == nir.MG_BUF_WEIGHT or v.domain == DataDomain.WEIGHT)
+def _is_weight(v: IRValue | None) -> bool: return v is not None and v.is_weight
 
 def _uniq(base: str, taken: Any) -> str:
     nm, i = base, 1
@@ -121,48 +107,31 @@ def _classify(node: IRNode) -> str:
     ) if hit), "other")
 
 def _clone_node(nd: IRNode, extra: Mapping[str, Any] | None = None) -> IRNode:
-    return IRNode(int(nd.kind), int(nd.mg_dtype), list(nd.inputs), list(nd.outputs), list(nd.u), list(nd.f), nd.crossing_spec, {**nd.attrs, **(extra or {})}, int(nd.region_id), int(nd.branch_id), dc_replace(nd.effects), nd.numerics, nd.cert)
+    return nd.clone(extra)
 
 def _topo_order(g: MeshIRGraph) -> list[int]:
-    n = len(g.nodes); last_w: dict[str, int] = {}; adj: dict[int, list[int]] = {i: [] for i in range(n)}; indeg = [0] * n; seen: set[tuple[int, int]] = set()
-    for i, nd in enumerate(g.nodes):
-        for inp in nd.inputs:
-            if inp is not None and (s := last_w.get(inp)) is not None and s != i and (s, i) not in seen:
-                seen.add((s, i)); adj[s].append(i); indeg[i] += 1
-        for o in nd.outputs:
-            if o is not None: last_w[o] = i
-    q, order = deque(i for i in range(n) if indeg[i] == 0), []
-    while q:
-        u = q.popleft(); order.append(u)
-        for v in adj[u]:
-            indeg[v] -= 1
-            if indeg[v] == 0: q.append(v)
-    return order + [i for i in range(n) if i not in set(order)]
+    return g.dataflow_index()[2]
 
 def _transfer_prog(ck: str, r: int, c: int, ws: int, wc: str, lin: bool, ia: TensorAtom, oa: TensorAtom) -> TileMonoidProgram:
-    r, c, ws, ck = max(1, r), max(1, c), max(1, ws), _XFER_ALIASES.get(ck.strip().lower(), "all_reduce")
-    red, bas = ck in ("all_reduce", "reduce_scatter"), ("fwht64" if "had" in wc else "id")
-    tin = tmi.TensorType("X", (1, r, c), MixedTensorDomain.uniform(c, ia, basis=bas), tmi.LayoutMorphism((1, r, c), (r * c, c, 1), elem_bytes=4 if ia is TensorAtom.FP32 else 2))
-    tout = tmi.TensorType("Y", (1, r, c), MixedTensorDomain.uniform(c, oa, basis=bas), tmi.LayoutMorphism((1, r, c), (r * c, c, 1), elem_bytes=4 if oa is TensorAtom.FP32 else 2))
-    meta = (("op_family", "transfer"), ("collective_kind", ck), ("wire_codec", wc), ("world_size", ws), ("is_linear_homomorphic", bool(lin)))
-    mon = tmi.sum_monoid(r, c) if red else tmi.MonoidSpec(ALGEBRA_REGISTRY[RED_SUM_F32], "overwrite", ("out",), ((r, c),), 0, True, False)
-    fold = tmi.MonoidFoldNode(f"transfer_{ck}_fold", "rank_blk", ws if red else 1, 1, mon, (tmi.MapCoordNode(f"transfer_{ck}", "X", ("row_idx", "col_idx"), "transfer", meta, tmi.AffineGuard.bounds(c)),))
-    return TileMonoidProgram(f"transfer_{ck}_w{ws}_r{r}_c{c}", "transfer", 1, r, c, ws if red else 1, (tin,), fold, tmi.EpilogueNode(f"transfer_{ck}_ep", ("acc",) if red else ("out",), "transfer_epilogue", meta, tout), metadata=meta)
+    ck = _XFER_ALIASES.get(ck.strip().lower(), "all_reduce")
+    bas = "fwht64" if "had" in wc else "id"
+    return tmi.lift_transfer_to_tile_ir(ck, r, c, ws, in_atom=ia, out_atom=oa, in_basis=bas, out_basis=bas, wire_codec=wc, is_linear_homomorphic=lin)
 
 def _adj_transfer(nd: IRNode, ck: str, ws: int, wc: str, lin: bool, r: int, c: int) -> tuple[str, ff.TileTransferEdge, CodecExpr, bool]:
     a, rex, eed = nd.attrs, nd.attrs.get("wire_codec_expr"), nd.attrs.get("transfer_edge")
     if isinstance(eed, ff.TileTransferEdge):
-        fe, bex = eed, (rex if isinstance(rex, CodecExpr) else eed.wire_codec.to_codec_expr())
+        fe, bex = eed, (rex if isinstance(rex, CodecExpr) else eed.codec)
     else:
-        wsp = ff.WireCodecSpec.from_codec_expr(rex, name=wc) if isinstance(rex, CodecExpr) else (_WIRE_SPECS.get(wc) or ff.WireCodecSpec.from_codec_expr(infer_wire_codec_expr(wc, -1.0, "fwht64" if "had" in wc else "identity"), name=wc))
-        bex = rex if isinstance(rex, CodecExpr) else wsp.to_codec_expr()
+        bex = rex if isinstance(rex, CodecExpr) else parse_codec_expr(wc, -1.0, "fwht64" if "had" in wc else "identity")
+        is_ortho = any(b.is_hadamard for b in unwrap_codec_transforms(bex).ortho_bases)
         sk, dk, red = _XFER_IMAPS.get(ck, (ff.TileIndexMapKind.CONTIGUOUS, ff.TileIndexMapKind.CONTIGUOUS, False))
-        ihad = ("had" in wc) or wsp.is_orthogonal or bool(a.get("egraph_wire_hadamard_legal", False))
+        ihad = ("had" in wc) or is_ortho or bool(a.get("egraph_wire_hadamard_legal", False))
         sb, db = str(a.get("src_basis", "had64" if (ihad and lin) else "id")), str(a.get("dst_basis", "had64" if (ihad and lin) else "id"))
-        fe = ff.TileTransferEdge(f"{a.get('node_id', f'xfer_{ck}')}_edge", ff.Placement(0, int(a.get("src_rank", 0))), ff.Placement(0, int(a.get("dst_rank", 1 if ws > 1 else 0))), r, c, src_index_map=ff.TileIndexMap(sk), dst_index_map=ff.TileIndexMap(dk), wire_codec=wsp, monoid_kind=str(a.get("monoid_kind", "c0_add")).strip().lower() if red else "overwrite", src_basis=sb, dst_basis=db, skip_encode_fwht=bool(a.get("skip_encode_fwht", sb == "had64" and wsp.is_orthogonal and lin)), skip_decode_fwht=bool(a.get("skip_decode_fwht", db == "had64" and wsp.is_orthogonal and lin)))
+        fe = ff.TileTransferEdge(f"{a.get('node_id', f'xfer_{ck}')}_edge", ff.Placement(0, int(a.get("src_rank", 0))), ff.Placement(0, int(a.get("dst_rank", 1 if ws > 1 else 0))), r, c, src_index_map=ff.TileIndexMap(sk), dst_index_map=ff.TileIndexMap(dk), codec=bex, monoid_kind=str(a.get("monoid_kind", "c0_add")).strip().lower() if red else "overwrite", src_basis=sb, dst_basis=db, skip_encode_fwht=bool(a.get("skip_encode_fwht", sb == "had64" and is_ortho and lin)), skip_decode_fwht=bool(a.get("skip_decode_fwht", db == "had64" and is_ortho and lin)))
     ar = ff.adjoint_tile_transfer_edge(fe); ae: ff.TileTransferEdge = ar[0] if isinstance(ar, tuple) else ar
     adj_c = ff.adjoint_collective_op(ck); ack = adj_c[0] if isinstance(adj_c, tuple) else adj_c
-    return ack, ae, (bex if isinstance(rex, CodecExpr) else ae.wire_codec.to_codec_expr()), bool(lin and (ae.wire_codec.is_orthogonal or ae.src_basis == "had64" or ae.dst_basis == "had64" or bool(a.get("egraph_wire_hadamard_legal", False))))
+    ae_ortho = any(b.is_hadamard for b in unwrap_codec_transforms(ae.codec).ortho_bases)
+    return ack, ae, (bex if isinstance(rex, CodecExpr) else ae.codec), bool(lin and (ae_ortho or ae.src_basis == "had64" or ae.dst_basis == "had64" or bool(a.get("egraph_wire_hadamard_legal", False))))
 
 
 class _ReverseModeEmitter:
@@ -228,7 +197,7 @@ class _ReverseModeEmitter:
             ep_up = dc_replace(base_ec.epilogue, scale_a=float(fwd_contract.scale_a), scale_b=float(fwd_contract.scale_b), debias_scheme=fwd_contract.debias_scheme, sym_upper_mirror=bool(fwd_contract.sym_upper_mirror))
             eff_m = fwd_contract.m_dims if (fwd_contract.m_dims and math.prod(fwd_contract.m_dims) == int(base_ec.M)) else base_ec.m_dims
             eff_b = fwd_contract.batch_dims if (fwd_contract.batch_dims and math.prod(fwd_contract.batch_dims) == int(base_ec.total_batch)) else base_ec.batch_dims
-            ec = dc_replace(base_ec, trans_a=ta, trans_b=tb, a_domain=ad_dom, b_domain=bd_dom, scale_a=float(fwd_contract.scale_a), scale_b=float(fwd_contract.scale_b), debias_scheme=fwd_contract.debias_scheme, compute_atom=fwd_contract.compute_atom, sym_upper_mirror=bool(fwd_contract.sym_upper_mirror), batch_dims=eff_b, m_dims=eff_m, epilogue=ep_up)
+            ec = dc_replace(base_ec, trans_a=ta, trans_b=tb, a_domain=ad_dom, b_domain=bd_dom, compute_atom=fwd_contract.compute_atom, batch_dims=eff_b, m_dims=eff_m, epilogue=ep_up)
         else: ec = dc_replace(base_ec, trans_a=ta, trans_b=tb)
         extra_attrs = {k: fwd_attrs[k] for k in (_CT_LAYER_ATTR_KEYS + (_CT_DX_CODEC_ATTR_KEYS if ok == "linear_dx" else ())) if fwd_attrs is not None and k in fwd_attrs and fwd_attrs[k] is not None}
         tp = tmi.lift_contract_to_tile_ir(ec, out_domain=MixedTensorDomain.uniform(max(1, ud[1]), _mg_atom(odt)), attrs=extra_attrs or None)
@@ -523,7 +492,7 @@ def _apply_remat(g: MeshIRGraph, arch: NodeArch, fwd_prod: Mapping[str, IRNode],
             if nd.attrs.get("ad_phase") == "bwd": nd.inputs = [rnm if i == ev else i for i in nd.inputs]
         rmap[ev], rval_nid[rnm] = rnm, rnid; rvals.append(ev)
     if not rvals: return g, (), 0
-    return g.derive(nodes=nodes, values=values, pass_log=list(g.pass_log) + [f"tile_graph_ad:wave_arena_remat({len(rvals)})"], pass_name="tile_graph_ad.wave_arena_remat"), tuple(rvals), len(rvals)
+    return g.derive(nodes=nodes, values=values, pass_log=list(g.pass_log) + [f"tile_graph_ad:page_table_remat({len(rvals)})"], pass_name="tile_graph_ad.page_table_remat"), tuple(rvals), len(rvals)
 
 def differentiate_mesh_ir_graph(
     ir_graph: MeshIRGraph, *, wrt_inputs: Sequence[str] | None = None, output_names: Sequence[str] | None = None,

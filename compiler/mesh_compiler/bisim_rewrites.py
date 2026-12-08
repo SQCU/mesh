@@ -16,12 +16,13 @@ from .basis_gauge_types import (
 )
 from .codec_algebra import (
     ATOM_WIRE_BF16, RAD_FWHT64_BASIS, CodecExpr, DiagonalGauge, EquivalenceWitness,
-    OrthoWrap, WireCodecExpr, can_absorb_ortho_into_weight, effective_bpe,
+    OrthoWrap, can_absorb_ortho_into_weight, effective_bpe,
     evaluate_operator_moments, is_homomorphic_for_monoid, is_ortho_invariant_op,
 )
-from .hardware_model import ClusterGraph, NodeArch, TransportProfile
+from .hardware_model import ClusterGraph, NodeArch, TransportProfile, extract_fabric_link_envelope
+from .numerics_ir import COLLECTIVE_ALIASES as _COLLECTIVE_ALIASES
 
-DEFAULT_EGRAPH_RULE_GROUPS: frozenset[str] = frozenset({"weak_bisim", "collective_monoid", "ortho_hadamard", "adjoint", "rope_so2", "diag_gauge", "quant_gather_layout"})
+DEFAULT_EGRAPH_RULE_GROUPS: frozenset[str] = frozenset({"weak_bisim", "collective_monoid", "ortho_hadamard", "adjoint", "rope_so2", "diag_gauge", "quant_gather_layout", "cut_vs_replicate", "factor_commute"})
 _ADJOINT_OP_MAP: dict[str, str] = {"fwht64": "fwht64", "fwht": "fwht", "ifwht64": "ifwht64", "inv_fwht": "inv_fwht", "rope": "rope_inv", "rope_inv": "rope", "diag_gauge": "diag_gauge", "diag_gauge_inv": "diag_gauge_inv", "allgather": "reducescatter_sum", "reducescatter_sum": "allgather", "broadcast": "allreduce_sum", "allreduce_sum": "allreduce_sum", "allreduce": "allreduce", "alltoall": "alltoall_t", "alltoall_t": "alltoall", "affine_scan_fwd": "affine_scan_rev", "affine_scan_rev": "affine_scan_fwd", "online_softmax_cp": "c0_sum_dq_rs_dkv"}
 _REV_ADJOINT_1ARY_MAP: dict[str, str] = {k: v for k, v in _ADJOINT_OP_MAP.items() if k in ("reducescatter_sum", "allgather", "allreduce_sum", "alltoall_t", "alltoall", "affine_scan_rev", "affine_scan_fwd", "fwht64", "rope_inv", "rope", "diag_gauge", "diag_gauge_inv")}
 _FWHT_OPS = frozenset({"fwht64", "ifwht64", "fwht", "inv_fwht"})
@@ -29,8 +30,10 @@ _COLLECTIVE_OPS = frozenset({"allreduce_sum", "allreduce", "reducescatter_sum", 
 _QUANT_CODEC_OPS = frozenset({"quant", "quant_nvfp4", "codec", "wire_encode", "wire_codec"})
 _NON_LEAF_OPS = _COLLECTIVE_OPS | _FWHT_OPS | _QUANT_CODEC_OPS | frozenset({"compose", "adjoint", "fold_monoid", "linear", "matmul", "rope", "rope_inv", "diag_gauge", "diag_gauge_inv"})
 _NORM_OPS = frozenset({"rms_norm", "rmsnorm", "l2_norm", "l2norm", "grad_norm_sq", "norm_sq"})
-_LOCAL_DRAM_OPS = _NORM_OPS | frozenset({"add", "dot", "dot_qk", "dot_rel_rope", "softmax_qk", "linear", "linear_layout", "matmul", "rope", "rope_inv", "diag_gauge", "diag_gauge_inv", "gather", "transpose", "t"})
-_DEFAULT_OP_COSTS: dict[str, float] = {"allreduce": 100.0, "allreduce_sum": 100.0, "allgather": 60.0, "reducescatter_sum": 60.0, "ep_dispatch": 80.0, "gather": 8.0, "fused_gather_res_norm": 5.0, "seq_barrier": 50.0, "par": 0.5, "fwht": 12.0, "inv_fwht": 12.0, "fwht64": 12.0, "ifwht64": 12.0, "absorb_fwht64": 0.1, "rope": 6.0, "rope_inv": 6.0, "dot": 2.0, "dot_qk": 2.0, "dot_rel_rope": 2.0, "diag_gauge": 6.0, "diag_gauge_inv": 6.0, "absorb_diag_gauge": 0.1, "absorb_diag_gauge_inv": 0.1, "transpose": 6.0, "t": 6.0, "linear": 1.0, "linear_layout": 1.0, "rms_norm": 4.0, "rmsnorm": 4.0, "l2_norm": 4.0, "l2norm": 4.0, "quant": 8.0, "quant_nvfp4": 8.0, "softcap": 4.0, "add": 2.0, "adjoint": 500.0, "compose": 0.1}
+_CONTRACTION_OPS = frozenset({"contract", "linear", "matmul", "gemm", "wcodec_linear"})
+_UNIFORM_NORM_OPS = frozenset({"rms_norm", "rmsnorm", "l2_norm", "l2norm", "lifted_norm"})
+_LOCAL_DRAM_OPS = _NORM_OPS | frozenset({"add", "dot", "dot_qk", "dot_rel_rope", "softmax_qk", "contract", "linear", "linear_layout", "matmul", "gemm", "wcodec_linear", "rope", "rope_inv", "diag_gauge", "diag_gauge_inv", "gather", "transpose", "t", "lifted_norm"})
+_DEFAULT_OP_COSTS: dict[str, float] = {"allreduce": 100.0, "allreduce_sum": 100.0, "allgather": 60.0, "reducescatter_sum": 60.0, "ep_dispatch": 80.0, "gather": 8.0, "fused_gather_res_norm": 5.0, "seq_barrier": 50.0, "par": 0.5, "fwht": 12.0, "inv_fwht": 12.0, "fwht64": 12.0, "ifwht64": 12.0, "absorb_fwht64": 0.1, "rope": 6.0, "rope_inv": 6.0, "dot": 2.0, "dot_qk": 2.0, "dot_rel_rope": 2.0, "diag_gauge": 6.0, "diag_gauge_inv": 6.0, "absorb_diag_gauge": 0.1, "absorb_diag_gauge_inv": 0.1, "transpose": 6.0, "t": 6.0, "contract": 1.0, "linear": 1.0, "linear_layout": 1.0, "matmul": 1.0, "gemm": 1.0, "rms_norm": 4.0, "rmsnorm": 4.0, "l2_norm": 4.0, "l2norm": 4.0, "lifted_norm": 4.0, "inv_norm": 2.0, "scale_factor": 2.0, "sharded_subgraph": 10.0, "replicated_subgraph": 25.0, "quant": 8.0, "quant_nvfp4": 8.0, "softcap": 4.0, "add": 2.0, "adjoint": 500.0, "compose": 0.1}
 _UNARY_CANCEL_RULES: dict[tuple[str, str], tuple[str, str, bool]] = {("inv_fwht", "fwht"): ("weak_bisim", "egraph:cancel_fwht", False), ("fwht", "inv_fwht"): ("weak_bisim", "egraph:cancel_fwht", False), ("absorb_fwht64", "absorb_fwht64"): ("ortho_hadamard", "egraph:absorb_fwht64_involution", True), ("rope_inv", "rope"): ("rope_so2", "egraph:cancel_rope", False), ("rope", "rope_inv"): ("rope_so2", "egraph:cancel_rope_inv", False), ("diag_gauge_inv", "diag_gauge"): ("diag_gauge", "egraph:cancel_diag_gauge", False), ("diag_gauge", "diag_gauge_inv"): ("diag_gauge", "egraph:cancel_diag_gauge", False), ("absorb_diag_gauge", "absorb_diag_gauge_inv"): ("diag_gauge", "egraph:cancel_absorb_diag_gauge", True), ("absorb_diag_gauge_inv", "absorb_diag_gauge"): ("diag_gauge", "egraph:cancel_absorb_diag_gauge", True)}
 _UNARY_COMMUTE_RULES: dict[tuple[str, str], tuple[tuple[str, str], ...]] = {
     ("softcap", "allgather"): (("weak_bisim", "egraph:commute_softcap"),), ("allgather", "softcap"): (("collective_monoid", "egraph:commute_ag_softcap"),),
@@ -41,7 +44,7 @@ _UNARY_COMMUTE_RULES: dict[tuple[str, str], tuple[tuple[str, str], ...]] = {
     **{(q, "gather"): (("quant_gather_layout", "egraph:commute_quant_gather"),) for q in ("quant", "quant_nvfp4")},
     **{(d, q): (("quant_gather_layout", "egraph:uncommute_quant_ep_dispatch" if d == "ep_dispatch" else "egraph:uncommute_quant_gather"),) for d in ("ep_dispatch", "gather") for q in ("quant", "quant_nvfp4")},
 }
-_COLL_KIND_ALIASES: dict[str, str] = {"allreduce": "all_reduce", "allreduce_sum": "all_reduce", "all_reduce": "all_reduce", "reducescatter": "reduce_scatter", "reducescatter_sum": "reduce_scatter", "reduce_scatter": "reduce_scatter", "ep_combine": "reduce_scatter", "allgather": "all_gather", "all_gather": "all_gather", "alltoall": "all_to_all", "all2all": "all_to_all", "all_to_all": "all_to_all", "ep_dispatch": "all_to_all", "p2p": "p2p"}
+_COLL_KIND_ALIASES: dict[str, str] = {k: v[0] for k, v in _COLLECTIVE_ALIASES.items()}
 _FUSIBLE_CONTRACT_OP_KINDS = frozenset({"linear", "gemm", "matmul", "wcodec_linear"})
 _FUSIBLE_ACT_OPS = frozenset({"silu", "gelu", "relu", "tanh"})
 _FUSIBLE_POINTWISE_OPS = _FUSIBLE_ACT_OPS | frozenset({"softcap", "scale"})
@@ -92,7 +95,7 @@ def _fold_monoid_is_fwht_homomorphic(fold_nd: ENode) -> tuple[bool, str]:
     try: check_monoid_fold(FWHT64_FRAME, typed.monoid_kind, gain_mode=typed.scan_gain_mode)
     except BasisGaugeTypeError: return False, mk
     re = typed.codec_expr
-    oe: CodecExpr = re if isinstance(re, (OrthoWrap, WireCodecExpr)) else OrthoWrap(RAD_FWHT64_BASIS, re if re is not None else ATOM_WIRE_BF16)
+    oe: CodecExpr = re if isinstance(re, OrthoWrap) else OrthoWrap(RAD_FWHT64_BASIS, re if re is not None else ATOM_WIRE_BF16)
     return is_homomorphic_for_monoid(oe, mk, block_scalar_gain=typed.block_scalar_gain), mk
 
 
@@ -142,7 +145,6 @@ class FabricCodecCostModel:
     logical_bytes: float = 1024.0 * 1024.0
     codec_exprs: Mapping[str, CodecExpr] = field(default_factory=dict)
     max_kl_budget: float | None = None
-    require_lyapunov_stable: bool = True
     max_lyapunov_shift: float = 0.015
     depth_L: int = 3
     temperature: float = 0.7
@@ -161,49 +163,40 @@ class FabricCodecCostModel:
         if self.default_dram_bw_gbs is not None and self.default_launch_us is not None: return (max(1.0, float(self.default_dram_bw_gbs)), float(self.default_launch_us))
         raise ValueError("FabricCodecCostModel requires explicit node_arch, fabric with node_arches, or (default_dram_bw_gbs, default_launch_us)")
 
-    def _resolve_fallback_bw_and_alpha(self, fab: Any = None) -> tuple[float, float]:
-        bw, alpha = self.default_bw_gbs, self.default_alpha_us
-        if (tp := self.transport_profile or (fab if isinstance(fab, TransportProfile) else None)) is not None:
-            bw, alpha = (bw if bw is not None else (float(tp.rate_gbs) if float(tp.rate_gbs) > 0.0 else None)), (alpha if alpha is not None else float(tp.eff_hop_alpha_us))
-        if alpha is None and fab is not None and getattr(fab, "dma_caps", None) is not None: alpha = float(fab.dma_caps.hop_alpha_us)
-        if bw is None or float(bw) <= 0.0 or alpha is None:
-            raise ValueError("FabricCodecCostModel requires explicit fabric links, transport_profile, or (default_bw_gbs, default_alpha_us)")
-        return (max(0.05, float(bw)), max(0.0, float(alpha)))
-
     def _fabric_link_stats(self, fab: Any) -> tuple[float, float, int]:
-        links = getattr(fab, "links", ()) or ()
-        if not links: return (*self._resolve_fallback_bw_and_alpha(fab), self.default_world_size)
-        inter = [lk for lk in links if not getattr(lk, "is_intra_node", False)]
-        pair_bw: dict[tuple[Any, ...], float] = {}
-        pair_lat: dict[tuple[Any, ...], float] = {}
-        nodes: set[Any] = set()
-        for lk in (inter or list(links)):
-            sn, dn = getattr(lk, "src_node", getattr(lk, "src", 0)), getattr(lk, "dst_node", getattr(lk, "dst", 0))
-            nodes.update((sn, dn))
-            key: tuple[Any, ...] = (sn, dn) if inter else (sn, int(getattr(lk, "src_device", 0)), dn, int(getattr(lk, "dst_device", 0)))
-            bw = float(lk.effective_bw_gbs()) if callable(getattr(lk, "effective_bw_gbs", None)) else float(getattr(lk, "bandwidth_gbs", getattr(lk, "rate_gbs", 0.0)) or 0.0)
-            if bw > 0.0:
-                pair_bw[key] = pair_bw.get(key, 0.0) + max(0.05, bw * (1.0 if getattr(lk, "full_duplex", True) else 0.5))
-                if (rl := getattr(lk, "latency_us", None)) is not None: pair_lat[key] = min(pair_lat.get(key, math.inf), max(0.0, float(rl)))
-        world = max(2, len(getattr(fab, "node_shares", ()) or getattr(fab, "nodes", ()) or nodes))
-        fb_bw, fb_a = self._resolve_fallback_bw_and_alpha(fab) if (not pair_bw or not pair_lat) else (0.0, 0.0)
-        return (max(0.05, min(pair_bw.values()) if pair_bw else fb_bw), max(0.0, max(pair_lat.values()) if pair_lat else fb_a), world)
+        env = extract_fabric_link_envelope(
+            fabric=fab,
+            transport_profile=self.transport_profile,
+            default_world_size=self.default_world_size,
+            fallback_bw_gbs=self.default_bw_gbs,
+            fallback_alpha_us=self.default_alpha_us,
+            context="FabricCodecCostModel",
+        )
+        return (env.bw_gbs, env.latency_us, env.world_size)
 
     def fabric_params(self, axis: str | None = None) -> tuple[float, float, int, float, float]:
+        _ = axis
+        env = extract_fabric_link_envelope(
+            cluster=self.fabric if isinstance(self.fabric, ClusterGraph) else None,
+            fabric=None if isinstance(self.fabric, ClusterGraph) else self.fabric,
+            transport_profile=self.transport_profile,
+            default_world_size=self.default_world_size,
+            fallback_bw_gbs=self.default_bw_gbs,
+            fallback_alpha_us=self.default_alpha_us,
+            context="FabricCodecCostModel",
+        )
         if isinstance(self.fabric, ClusterGraph):
-            dbw, lu = self._resolve_node_dram_and_launch(tuple(a for _, a in self.fabric.nodes))
-            bw, a = (max(0.05, float(self.fabric.topology.bottleneck_rate_gbs(self.fabric.node_ids))), max(0.0, float(self.fabric.subgroup_diameter_us(self.fabric.node_ids)))) if (self.fabric.topology.links and self.fabric.world_size > 1) else self._resolve_fallback_bw_and_alpha(self.fabric)
-            return (bw, a, max(1, int(self.fabric.world_size)), dbw, lu)
-        if self.fabric is not None and hasattr(self.fabric, "links"):
-            bw, a, w = self._fabric_link_stats(self.fabric)
-            fam = getattr(self.fabric, "node_arches", None)
-            return (bw, a, w, *self._resolve_node_dram_and_launch(tuple(fam.values()) if isinstance(fam, Mapping) else ()))
-        return (*self._resolve_fallback_bw_and_alpha(self.fabric), self.default_world_size, *self._resolve_node_dram_and_launch())
+            fab_arches: Sequence[NodeArch] = tuple(a for _, a in self.fabric.nodes)
+        elif self.fabric is not None and isinstance(fam := getattr(self.fabric, "node_arches", None), Mapping):
+            fab_arches = tuple(fam.values())
+        else:
+            fab_arches = ()
+        return (env.bw_gbs, env.latency_us, env.world_size, *self._resolve_node_dram_and_launch(fab_arches))
 
     def evaluate_codec(self, expr: CodecExpr) -> tuple[float, float, bool]:
         mom = evaluate_operator_moments(expr)
         kl = mom.analytical_kl(depth_L=self.depth_L, temperature=self.temperature)
-        return (effective_bpe(expr), kl, (not self.require_lyapunov_stable or mom.lyapunov_stable(self.max_lyapunov_shift)) and (self.max_kl_budget is None or kl <= float(self.max_kl_budget)))
+        return (effective_bpe(expr), kl, mom.lyapunov_stable(self.max_lyapunov_shift) and (self.max_kl_budget is None or kl <= float(self.max_kl_budget)))
 
     def resolve_codec_expr(self, nd: ENode, child_nodes: Sequence[ENode] = ()) -> tuple[CodecExpr | None, bool]:
         pd = _payload_to_dict(nd.payload)
@@ -228,7 +221,6 @@ class FabricCodecCostModel:
             bpe, kl_v, ok = self.evaluate_codec(ce)
             if not ok: return math.inf
             kl_pen = 0.0 if inh else self.kl_penalty_weight * kl_v
-            if self.fabric is None and isinstance(ce, WireCodecExpr): bw, alpha = max(0.05, float(ce.link_gbs)), max(0.0, float(ce.latency_us))
         elif op in _QUANT_CODEC_OPS: bpe = float(pd.get("bpe", 4.5 if op == "quant_nvfp4" else 8.0))
         elif op in _COLLECTIVE_OPS:
             qc = next((c for c in child_nodes if c.op in _QUANT_CODEC_OPS), None)
@@ -242,6 +234,15 @@ class FabricCodecCostModel:
         if op == "broadcast": return float(max(1, math.ceil(math.log2(max(2, p))))) * alpha + (wire_b / (bw * 1e9)) * 1e6 + (0.0 if no_enc else dram_2x) + kl_pen
         if op in ("affine_scan_fwd", "affine_scan_rev", "online_softmax_cp", "c0_sum_dq_rs_dkv"): return (float(2 * max(1, math.ceil(math.log2(max(2, p))))) * alpha if op.startswith("affine_") else hop_s) + wire_s + kl_pen
         if op in _QUANT_CODEC_OPS: return lu + ((eff_b + wire_b) / (dbw * 1e9)) * 1e6 + kl_pen
+        if op == "sharded_subgraph":
+            sb, cu = float(pd.get("state_bytes", n_b)), float(pd.get("compute_us", 0.0))
+            return lu + ((sb / float(p)) / (dbw * 1e9)) * 1e6 + (cu / float(p))
+        if op == "replicated_subgraph":
+            sb, cu = float(pd.get("state_bytes", n_b)), float(pd.get("compute_us", 0.0))
+            return lu + (sb / (dbw * 1e9)) * 1e6 + cu
+        if op == "inv_norm": return lu + (n_b / (dbw * 1e9)) * 1e6
+        if op == "scale_factor":
+            return 0.05 if (len(child_nodes) >= 2 and child_nodes[1].op in _CONTRACTION_OPS) else dram_2x
         if op in _FWHT_OPS or op in _LOCAL_DRAM_OPS: return dram_2x
         if op in ("absorb_diag_gauge", "absorb_diag_gauge_inv"):
             fdr = float(pd.get("fold_distortion_ratio", 1.0))
@@ -327,9 +328,8 @@ class EGraph:
                 res.extend(([(nd.op, nd.payload), *sp], b) for sp, b in sub) if sub else res.append(([(nd.op, nd.payload)], nd.children[0]))
         return res
 
-    def saturate_weak_bisim(self, *, max_iters: int = 8, rule_groups: set[str] | frozenset[str] | Sequence[str] | None = None, max_nodes: int = 10000) -> int:
-        groups = DEFAULT_EGRAPH_RULE_GROUPS if rule_groups is None else frozenset(str(g) for g in rule_groups)
-        en = {g: g in groups for g in DEFAULT_EGRAPH_RULE_GROUPS}
+    def saturate_weak_bisim(self, *, max_iters: int = 8, max_nodes: int = 10000) -> int:
+        en = {g: True for g in DEFAULT_EGRAPH_RULE_GROUPS}
         iters = 0
         for iters in range(1, max_iters + 1):
             pending: list[tuple[int, ENode, str]] = []
@@ -421,6 +421,27 @@ class EGraph:
                             pending.append((cid, ENode("rms_norm", (self.add(ENode("add", (self.add(ENode("allgather" if fp.get("collective") == "allgather" else "gather", (ch[0],), gpay)), ch[1]))),), gpay), "egraph:unfuse_gather_res_norm"))
                         elif op in ("linear", "matmul", "gemm") and len(ch) == 2: pending.extend((cid, ENode("linear_layout", (ch[0], tnd.children[0]), tuple(sorted({**_payload_to_dict(pay), **_payload_to_dict(tnd.payload), "layout_transposed": True}.items()))), "egraph:absorb_transpose_layout") for tnd in c1 if tnd.op in ("transpose", "t") and len(tnd.children) == 1)
                         elif op == "linear_layout" and len(ch) == 2: pending.append((cid, ENode("linear", (ch[0], self.add(ENode("transpose", (ch[1],)))), tuple((k, v) for k, v in _payload_to_dict(pay).items() if k != "layout_transposed")), "egraph:unabsorb_transpose_layout"))
+                    if en["cut_vs_replicate"]:
+                        if op in ("allreduce", "allreduce_sum") and len(ch) == 1:
+                            for c in c0:
+                                if c.op == "sharded_subgraph" and _payload_to_dict(c.payload).get("replicated_input", True) is not False:
+                                    pending.append((cid, ENode("replicated_subgraph", c.children, c.payload), "egraph:cut_to_replicated_subgraph"))
+                        elif op == "replicated_subgraph" and not any(n.op in ("allreduce", "allreduce_sum") for n in self._cls(cid)):
+                            ar_pay = tuple(sorted((k, v) for k, v in _payload_to_dict(pay).items() if k in ("axis", "group", "group_name", "logical_bytes", "wire_codec", "bpe", "codec_expr")))
+                            pending.append((cid, ENode("allreduce_sum", (self.add(ENode("sharded_subgraph", ch, pay)),), ar_pay), "egraph:replicate_to_cut_subgraph"))
+                    if en["factor_commute"]:
+                        if op in _CONTRACTION_OPS and len(ch) == 2 and not any(n.op == "scale_factor" for n in self._cls(cid)):
+                            for xn in c1:
+                                xpd = _payload_to_dict(xn.payload)
+                                if xn.op == "scale_factor" and len(xn.children) == 2 and xpd.get("k_invariant", True) is not False:
+                                    pending.append((cid, ENode("scale_factor", (xn.children[0], self.add(ENode(op, (ch[0], xn.children[1]), pay))), xn.payload), f"egraph:commute_uniform_factor:{op}"))
+                                elif xn.op in _UNIFORM_NORM_OPS and len(xn.children) == 1 and xpd.get("has_nonuniform_gamma", False) is not True:
+                                    s_eid = self.add(ENode("inv_norm", (xn.children[0],), xn.payload))
+                                    pending.append((cid, ENode("scale_factor", (s_eid, self.add(ENode(op, (ch[0], xn.children[0]), pay))), (("k_invariant", True),)), f"egraph:commute_lifted_norm:{op}"))
+                        elif op == "scale_factor" and len(ch) == 2 and _payload_to_dict(pay).get("k_invariant", True) is not False:
+                            for cn in c1:
+                                if cn.op in _CONTRACTION_OPS and len(cn.children) == 2 and not any(n.op == cn.op for n in self._cls(cid)):
+                                    pending.append((cid, ENode(cn.op, (cn.children[0], self.add(ENode("scale_factor", (ch[0], cn.children[1]), pay))), cn.payload), f"egraph:uncommute_uniform_factor:{cn.op}"))
             before = len(self._hashcons) + len(self._witnesses)
             for cid, rhs, rule in pending:
                 if len(self._hashcons) >= max_nodes: break
@@ -517,8 +538,15 @@ def _egraph_proves_fwht_involution(sb_a: str, db_a: str, sb_b: str, db_b: str) -
     if sb_a == db_a or db_a != sb_b or db_b != sb_a or {sb_a, db_a} != {"identity", "fwht64"}: return False
     eg = EGraph(); x = eg.add(ENode("x"))
     b = eg.add(ENode("ifwht64" if db_b == "identity" else "fwht64", (eg.add(ENode("fwht64" if db_a == "fwht64" else "ifwht64", (x,))),)))
-    eg.saturate_weak_bisim(max_iters=2, rule_groups={"ortho_hadamard"})
+    eg.saturate_weak_bisim(max_iters=2)
     return eg.find(b) == eg.find(x)
+
+
+def _egraph_proves_uniform_factor_commute() -> bool:
+    eg = EGraph(); w, x = eg.add(ENode("w")), eg.add(ENode("x"))
+    r = eg.add(ENode("contract", (w, eg.add(ENode("lifted_norm", (x,))))))
+    eg.saturate_weak_bisim(max_iters=3)
+    return any(nd.op == "scale_factor" for nd in eg._cls(r))
 
 
 def _ir_op_sets() -> tuple[frozenset[int], frozenset[int], frozenset[int], Any]:
@@ -630,6 +658,8 @@ def canonicalize_graph_via_egraph(ir_graph: Any) -> EGraphCanonicalizationReport
             if len(cons) >= 2:
                 shared_g.append((nids[i], tuple(cons))); n_rew += 1
                 if isinstance(getattr(nd, "attrs", None), dict): nd.attrs["egraph_shared_gauge_group"] = tuple(cons)
+            if cons and _egraph_proves_uniform_factor_commute() and isinstance(getattr(nd, "attrs", None), dict):
+                nd.attrs["egraph_uniform_factor_commutable"] = tuple(cons)
         if kind in coll_k or ad.get("collective") or ad.get("transfer_edge") or opk in _COLL_KIND_ALIASES or opk == "transfer":
             raw_ck = ad.get("collective_kind") or (ad.get("collective") if isinstance(ad.get("collective"), str) else None) or (ad.get("transfer_edge") if isinstance(ad.get("transfer_edge"), str) else None) or opk
             ck = _COLL_KIND_ALIASES.get(str(raw_ck or "").strip().lower(), "") or ("all_reduce" if kind in (nir.MG_OP_ALLREDUCE, nir.MG_OP_CROSSING_SUM_NORM, nir.MG_OP_ROUTER_SUBSPACE_ALLREDUCE) else ("all_to_all" if kind == nir.MG_OP_EP_RDMA_DISPATCH else ("reduce_scatter" if kind == nir.MG_OP_EP_RDMA_COMBINE else "p2p")))
@@ -699,12 +729,6 @@ def fuse_epilogue_and_transfer_ops(ir_graph: Any, *, node: NodeArch | None = Non
             prev_act = str(p_nd.attrs.get("act", p_nd.attrs.get("act_kind", ""))).strip().lower()
             if pw_op in _FUSIBLE_ACT_OPS and prev_act in _FUSIBLE_ACT_OPS and prev_act != pw_op: continue
             c_out = next(o for o in c_nd.outputs if o is not None)
-            if any(
-                (nx := nodes[ni]).kind in contract_kinds
-                and (nx.attrs.get("weight_codec") is not None)
-                for ni in uses.get(c_out, ())
-            ):
-                continue
             ep_list = [str(e).strip().lower() for e in (p_nd.attrs.get("epilogue_ops", ()) if isinstance(p_nd.attrs.get("epilogue_ops"), (list, tuple)) else ()) if str(e).strip()]
             if pw_op not in ep_list: ep_list.append(pw_op)
             p_nd.attrs["epilogue_ops"] = tuple(ep_list)

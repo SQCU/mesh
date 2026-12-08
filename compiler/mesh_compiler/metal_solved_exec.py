@@ -23,26 +23,27 @@ import torch
 
 from .artifact_cache import ArtifactCache, ArtifactKey, sha256_hex
 from .basis_gauge_types import SyncDomainKind, SyncEdge, SyncTypestateError
-from .fabric_flow_ir import TileTransferEdge
+from .fabric_flow_ir import CrossingEpilogueFusion, DagExecutionSchedule, TileTransferEdge
 from .graph_lowering_dp import SolvedTileGraph, SolvedTileOp, compile_to_solved_tile_graph
 from .hardware_model import NodeArch, air_capability_for_node, get_node_arch
 from .solved_graph_executor import (
     ARENA_ALIGN_BYTES, TRANSFER_OP_KINDS, BaseSolvedGraphExecutor, allow_frontend,
-    build_transfer_plan_lookup, ceil_div, discharge_transfer_receipt, edge_torch_dtype,
-    extract_transfer_spec, merge_param_tensors, open_execution_receipt,
-    prepare_graph_memory_layout, resolve_edge_bytes, resolve_indirect_grid_binding,
-    resolve_op_prog, resolve_weight_stream_map, torch_dtype_nbytes, validate_solved_graph,
-    verify_solved_sync_edges,
+    auto_pack_weights, build_transfer_plan_lookup, ceil_div, discharge_transfer_receipt,
+    edge_torch_dtype, extract_transfer_spec, merge_param_tensors, open_execution_receipt,
+    prepare_graph_memory_layout, resolve_compiled_schedule, resolve_edge_bytes,
+    resolve_indirect_grid_binding, resolve_op_prog, resolve_weight_stream_map,
+    torch_dtype_nbytes, validate_solved_graph, verify_solved_sync_edges,
 )
 from .solver_dispatch import LoweredDispatchArtifact, LoweredSolvedGraph, lower_solved_tile_graph
 from .tile_monoid_ir import LoweringISA, ParetoTilePlan, TileMonoidProgram
-from .wave_arena_ir import CooperativePageTablePlan, PersistentStatePort
+from .page_table_ir import CooperativePageTablePlan, PersistentStatePort
 
 _FFI_LOCK = threading.Lock()
 _DYLIB_CACHE: dict[Path, ctypes.CDLL] = {}
 _FRAMEWORK_CACHE: dict[str, ctypes.CDLL] = {}
 _APPLE_FW = {"libobjc.A.dylib": "/usr/lib/libobjc.A.dylib", "objc": "/usr/lib/libobjc.A.dylib", "libSystem.B.dylib": "/usr/lib/libSystem.B.dylib", "System": "/usr/lib/libSystem.B.dylib"}
 _MTL_STORAGE_SHARED, _MTL_CMD_COMPLETED, _MTL_CMD_ERROR = 0, 4, 5
+_MTL_DISPATCH_SERIAL, _MTL_DISPATCH_CONCURRENT, _MTL_BARRIER_SCOPE_BUFFERS = 0, 1, 1
 _MESH_PAGE_BYTES, _MTL_PAGE_ALIGN_BYTES, _MESH0_EXTENT_SHIFT, _DEFAULT_GEN_SLOTS = 4096, 16384, 18, 4
 _MESH0_EXTENT_PAGES = 1 << _MESH0_EXTENT_SHIFT
 _MESH0_EXTENT_MASK = _MESH0_EXTENT_PAGES - 1
@@ -121,6 +122,7 @@ class _ObjCRuntime:
         addr = _req(int(ctypes.cast(objc.objc_msgSend, vp).value or 0), "Failed to resolve objc_msgSend")
         self.msg_void, self.msg_ptr, self.msg_u64, self.msg_cstr = ctypes.CFUNCTYPE(None, vp, vp)(addr), ctypes.CFUNCTYPE(vp, vp, vp)(addr), ctypes.CFUNCTYPE(u64, vp, vp)(addr), ctypes.CFUNCTYPE(cstr, vp, vp)(addr)
         self.msg_ptr_cstr, self.msg_ptr_u64_u64 = ctypes.CFUNCTYPE(vp, vp, vp, cstr)(addr), ctypes.CFUNCTYPE(vp, vp, vp, u64, u64)(addr)
+        self.msg_ptr_u64, self.msg_void_u64 = ctypes.CFUNCTYPE(vp, vp, vp, u64)(addr), ctypes.CFUNCTYPE(None, vp, vp, u64)(addr)
         self.msg_ptr_ptr_u64_u64_ptr, self.msg_ptr_ptr = ctypes.CFUNCTYPE(vp, vp, vp, vp, u64, u64, vp)(addr), ctypes.CFUNCTYPE(vp, vp, vp, vp)(addr)
         self.msg_ptr_ptr_outptr, self.msg_void_ptr = ctypes.CFUNCTYPE(vp, vp, vp, vp, ctypes.POINTER(vp))(addr), ctypes.CFUNCTYPE(None, vp, vp, vp)(addr)
         self.msg_void_ptr_u64, self.msg_void_ptr_u64_u64 = ctypes.CFUNCTYPE(None, vp, vp, vp, u64)(addr), ctypes.CFUNCTYPE(None, vp, vp, vp, u64, u64)(addr)
@@ -254,6 +256,10 @@ class MetalBuffer(_MetalHandle):
         self._mesh0_base_page: int | None = mesh0_owner[1] if mesh0_owner is not None else mesh0_base_page
 
     @property
+    def contents_ptr(self) -> int:
+        return self.ptr
+
+    @property
     def gpu_address(self) -> int:
         return self._rt.u(self.handle, b"gpuAddress") + self.base_offset
 
@@ -355,18 +361,28 @@ class MetalPendingCommandBuffer:
 
 
 class MetalCommandEncoder:
-    """Single-``MTLCommandBuffer`` compute + blit + ``MTLSharedEvent`` encoder."""
+    """Single-``MTLCommandBuffer`` concurrent compute + blit + ``MTLSharedEvent`` encoder."""
 
     def __init__(self, device: MetalDevice, *, resident_resources: tuple[Any, int] | None = None, queue_handle: int | None = None, use_autorelease_pool: bool = True) -> None:
         self._rt = _ObjCRuntime.get()
         self._pool = int(self._rt._pool_push() or 0) if use_autorelease_pool else 0
+        self._sel_pso = self._rt.sel(b"setComputePipelineState:")
+        self._sel_buf = self._rt.sel(b"setBuffer:offset:atIndex:")
+        self._sel_bytes = self._rt.sel(b"setBytes:length:atIndex:")
+        self._sel_disp = self._rt.sel(b"dispatchThreadgroups:threadsPerThreadgroup:")
+        self._sel_disp_ind = self._rt.sel(b"dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:")
+        self._sel_bar = self._rt.sel(b"memoryBarrierWithScope:")
+        self._sel_cenc_dt = self._rt.sel(b"computeCommandEncoderWithDispatchType:")
         qh = int(queue_handle) if queue_handle is not None else device.queue_handle
         self._cmd_buf = self._rt.p(qh, b"commandBuffer")
-        self._compute_enc = self._rt.p(self._cmd_buf, b"computeCommandEncoder") if self._cmd_buf else 0
+        self._compute_enc = self._open_compute_encoder() if self._cmd_buf else 0
         if not self._cmd_buf or not self._compute_enc:
             self._pop_pool()
-            raise RuntimeError("Failed to allocate MTLCommandBuffer or MTLComputeCommandEncoder")
+            raise RuntimeError("Failed to allocate MTLCommandBuffer or concurrent MTLComputeCommandEncoder")
         self._blit_enc, self._committed, self._resident_resources, self._compute_res_bound = 0, False, resident_resources, False
+
+    def _open_compute_encoder(self) -> int:
+        return _req(int(self._rt.msg_ptr_u64(self._cmd_buf, self._sel_cenc_dt, _MTL_DISPATCH_CONCURRENT) or 0), "Failed to allocate concurrent MTLComputeCommandEncoder (serial fallback forbidden)")
 
     def _pop_pool(self) -> None:
         if self._pool:
@@ -383,14 +399,14 @@ class MetalCommandEncoder:
     def _ensure_encoder(self, want_compute: bool) -> int:
         if self._committed:
             raise RuntimeError("MetalCommandEncoder already committed")
-        cur, other, sel = (("_compute_enc", "_blit_enc", b"computeCommandEncoder") if want_compute else ("_blit_enc", "_compute_enc", b"blitCommandEncoder"))
+        cur, other = (("_compute_enc", "_blit_enc") if want_compute else ("_blit_enc", "_compute_enc"))
         if oh := getattr(self, other):
             self._rt.v(oh, b"endEncoding")
             setattr(self, other, 0)
             if not want_compute:
                 self._compute_res_bound = False
         if not (enc := int(getattr(self, cur))):
-            enc = _req(self._rt.p(self._cmd_buf, sel), f"Failed to open {sel.decode()}")
+            enc = _req(self._open_compute_encoder() if want_compute else self._rt.p(self._cmd_buf, b"blitCommandEncoder"), f"Failed to open {'compute' if want_compute else 'blit'}CommandEncoder")
             setattr(self, cur, enc)
             if want_compute:
                 self._compute_res_bound = False
@@ -401,10 +417,13 @@ class MetalCommandEncoder:
             self._compute_res_bound = True
         return enc
 
-    def set_pipeline(self, pipeline: MetalPipeline) -> None: self._rt.msg_void_ptr(self._ensure_encoder(True), self._rt.sel(b"setComputePipelineState:"), pipeline.handle)
-    def set_buffer(self, buf: MetalBuffer, offset: int, index: int) -> None: self._rt.msg_void_ptr_u64_u64(self._ensure_encoder(True), self._rt.sel(b"setBuffer:offset:atIndex:"), buf.handle, buf.base_offset + int(offset), int(index))
-    def set_bytes(self, data: bytes, index: int) -> None: self._rt.msg_void_ptr_u64_u64(self._ensure_encoder(True), self._rt.sel(b"setBytes:length:atIndex:"), ctypes.cast(ctypes.create_string_buffer(data, len(data)), ctypes.c_void_p), len(data), int(index))
-    def dispatch(self, grid: tuple[int, int, int], threadgroup: tuple[int, int, int]) -> None: self._rt.msg_void_size_size(self._ensure_encoder(True), self._rt.sel(b"dispatchThreadgroups:threadsPerThreadgroup:"), MTLSize(*(max(1, int(x)) for x in grid)), MTLSize(*(max(1, int(x)) for x in threadgroup)))
+    def memory_barrier_buffers(self) -> None:
+        self._rt.msg_void_u64(self._ensure_encoder(True), self._sel_bar, _MTL_BARRIER_SCOPE_BUFFERS)
+
+    def set_pipeline(self, pipeline: MetalPipeline) -> None: self._rt.msg_void_ptr(self._ensure_encoder(True), self._sel_pso, pipeline.handle)
+    def set_buffer(self, buf: MetalBuffer, offset: int, index: int) -> None: self._rt.msg_void_ptr_u64_u64(self._ensure_encoder(True), self._sel_buf, buf.handle, buf.base_offset + int(offset), int(index))
+    def set_bytes(self, data: bytes, index: int) -> None: self._rt.msg_void_ptr_u64_u64(self._ensure_encoder(True), self._sel_bytes, ctypes.cast(ctypes.create_string_buffer(data, len(data)), ctypes.c_void_p), len(data), int(index))
+    def dispatch(self, grid: tuple[int, int, int], threadgroup: tuple[int, int, int]) -> None: self._rt.msg_void_size_size(self._ensure_encoder(True), self._sel_disp, MTLSize(*(max(1, int(x)) for x in grid)), MTLSize(*(max(1, int(x)) for x in threadgroup)))
     def dispatch_indirect(self, pipeline: MetalPipeline, buffers: Sequence[tuple[int, MetalBuffer, int] | tuple[MetalBuffer, int] | MetalBuffer], indirect_buf: MetalBuffer, indirect_offset_bytes: int, threads_per_tg: tuple[int, int, int], *, const_bindings: Sequence[tuple[int, bytes]] = ()) -> None:
         off = int(indirect_offset_bytes)
         if off < 0 or (off % 4) != 0 or off + _MTL_INDIRECT_ARGS_BYTES > indirect_buf.nbytes:
@@ -414,7 +433,7 @@ class MetalCommandEncoder:
             self.set_buffer(e, 0, pos) if isinstance(e, MetalBuffer) else (self.set_buffer(e[0], e[1], pos) if len(e) == 2 else self.set_buffer(e[1], e[2], e[0]))
         for idx, raw in const_bindings:
             self.set_bytes(raw, idx)
-        self._rt.msg_void_ptr_u64_size(self._ensure_encoder(True), self._rt.sel(b"dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:"), indirect_buf.handle, indirect_buf.base_offset + off, MTLSize(*(max(1, int(x)) for x in threads_per_tg)))
+        self._rt.msg_void_ptr_u64_size(self._ensure_encoder(True), self._sel_disp_ind, indirect_buf.handle, indirect_buf.base_offset + off, MTLSize(*(max(1, int(x)) for x in threads_per_tg)))
     def blit_copy(self, src: MetalBuffer, src_offset: int, dst: MetalBuffer, dst_offset: int, size: int) -> None:
         if size > 0: self._rt.msg_void_blit(self._ensure_encoder(False), self._rt.sel(b"copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:"), src.handle, src.base_offset + int(src_offset), dst.handle, dst.base_offset + int(dst_offset), int(size))
     def _encode_event(self, sel: bytes, event: MetalSharedEvent, value: int) -> None:
@@ -623,6 +642,7 @@ class _MetalKernelDispatch:
     indirect_buffer: MetalBuffer | None = None; indirect_offset_bytes: int = 0; host_fn: Callable[[], None] | None = None
     blit_step: _MetalBlitStep | None = None; label: str = ""; gen_buffer_bindings: tuple[tuple[tuple[int, MetalBuffer, int], ...], ...] = ()
     arg_schema: tuple[tuple[str, str, str], ...] = (); stream_id: int = 0
+    needs_barrier_before: bool = False; self_sync_prev: bool = False
 
 @dataclass
 class MetalPendingStep:
@@ -730,8 +750,50 @@ def _with_pub_ov(schema: Sequence[tuple[str, str, str]], op: SolvedTileOp, ctx: 
     return {**(base or {}), "pub_ring": out_b, "pub_done": out_b, "pub_cfg": out_b}
 
 
+def _resolve_sparse_meta_bindings(
+    op: SolvedTileOp, prog: TileMonoidProgram, ctx: _DispatchContext, max_tasks: int,
+) -> tuple[_BufBinding, _BufBinding, dict[str, _BufBinding]]:
+    ind = prog.indirect_domain
+    assert ind is not None
+    tasks_b = ctx.scratch_binding(op, "sparse_tile_tasks", max(1, int(max_tasks)) * 16)
+    ind_b = ctx.scratch_binding(op, "sparse_indirect_args", 16)
+    ov: dict[str, _BufBinding] = {"TILE_TASKS": tasks_b, "INDIRECT_ARGS": ind_b}
+    if ind.ragged_extent.offsets_buf and ind.ragged_extent.offsets_buf in ctx.edge_bindings:
+        ov["EXPERT_OFFSETS"] = ctx.edge_binding(ind.ragged_extent.offsets_buf)
+    elif len(op.in_edges) >= 3:
+        ov["EXPERT_OFFSETS"] = ctx.edge_binding(op.in_edges[2])
+    if ind.gather_indices_buf and ind.gather_indices_buf in ctx.edge_bindings:
+        ov["TOKEN_INDICES"] = ctx.edge_binding(ind.gather_indices_buf)
+    elif len(op.in_edges) >= 4:
+        ov["TOKEN_INDICES"] = ctx.edge_binding(op.in_edges[3])
+    return tasks_b, ind_b, ov
+
+
 def _build_nax_gemm(op: SolvedTileOp, art: LoweredDispatchArtifact, prog: TileMonoidProgram, pipes: dict[str, MetalPipeline], ctx: _DispatchContext) -> list[_MetalKernelDispatch]:
     amd = dict(art.metadata)
+    if bool(amd.get("sparse_tile_worklist", False)) and len(art.kernel_names) >= 2 and (dyn := amd.get("dyn_args")):
+        max_tasks = int(amd.get("sparse_max_tasks", 1))
+        _, ind_b, sp_ov = _resolve_sparse_meta_bindings(op, prog, ctx, max_tasks)
+        c_dyn = amd.get("compact_dyn_args") or (("buf_r", "i32", "EXPERT_OFFSETS"), ("buf_w", "i32", "TILE_TASKS"), ("buf_w", "i32", "INDIRECT_ARGS"), ("tid", "", "tid"))
+        d_compact = _MetalKernelDispatch(f"{op.op_id}__compact", art.isa, pipes[art.kernel_names[0]], (1, 1, 1), (32, 1, 1), ctx.bind_from_arg_schema(op, c_dyn, named_overrides=sp_ov), arg_schema=tuple(c_dyn))
+        if bool(amd.get("sparse_gather_rows", False)) and len(art.kernel_names) >= 3:
+            tot_r = max(1, int(amd.get("sparse_tot_r", int(prog.m))))
+            a_bf16 = bool(amd.get("sparse_a_is_bf16", True))
+            xp_b = ctx.scratch_binding(op, "sparse_x_perm", tot_r * max(1, int(prog.k)) * (2 if a_bf16 else 1))
+            g_ov = {**sp_ov, "X_PERM": xp_b}
+            gemm_ov = {**sp_ov, "X": xp_b, "A_lo": xp_b}
+            if not a_bf16:
+                sap_b = ctx.scratch_binding(op, "sparse_sa_perm", tot_r * 4)
+                g_ov["SX_PERM"] = sap_b
+                gemm_ov["SX"] = sap_b; gemm_ov["sA"] = sap_b
+            g_dyn = amd.get("gather_dyn_args") or ()
+            d_gather = _MetalKernelDispatch(f"{op.op_id}__gather", art.isa, pipes[art.kernel_names[1]], (tot_r, 1, 1), (128, 1, 1), ctx.bind_from_arg_schema(op, g_dyn, named_overrides=g_ov), arg_schema=tuple(g_dyn))
+            d_gemm = _MetalKernelDispatch(op.op_id, art.isa, pipes[art.kernel_names[2]], (max(1, max_tasks), 1, 1), _contract_tg(art, 2), ctx.bind_from_arg_schema(op, dyn, named_overrides=_with_pub_ov(dyn, op, ctx, gemm_ov)), arg_schema=tuple(dyn), indirect_buffer=ind_b.buf, indirect_offset_bytes=ind_b.offset)
+            return [d_compact, d_gather, d_gemm]
+        return [
+            d_compact,
+            _MetalKernelDispatch(op.op_id, art.isa, pipes[art.kernel_names[1]], (max(1, max_tasks), 1, 1), _contract_tg(art, 1), ctx.bind_from_arg_schema(op, dyn, named_overrides=_with_pub_ov(dyn, op, ctx, sp_ov)), arg_schema=tuple(dyn), indirect_buffer=ind_b.buf, indirect_offset_bytes=ind_b.offset),
+        ]
     if not art.air_reports and (dyn := amd.get("dyn_args")):
         eff_bm, eff_bn = int(amd.get("logical_bm", int(art.plan.bm))), int(amd.get("logical_bn", int(art.plan.bn)))
         return [_MetalKernelDispatch(op.op_id, art.isa, pipes[art.kernel_names[0]], (ceil_div(int(prog.m), eff_bm), ceil_div(int(prog.n), eff_bn), max(1, int(prog.batch))), _contract_tg(art, 0), ctx.bind_from_arg_schema(op, dyn, named_overrides=_with_pub_ov(dyn, op, ctx)), arg_schema=tuple(dyn))]
@@ -772,9 +834,7 @@ def _build_tile_air(op: SolvedTileOp, art: LoweredDispatchArtifact, prog: TileMo
         elif r1.monoid_kind == "online_lse":
             ov, g1, g2 = {"PARTIAL_LSE": ctx.scratch_binding(op, "splitkv_lse", b * splits * m * 4)}, (m, splits, b), (m, b, 1)
         else:
-            ov = {"PARTIAL": ctx.scratch_binding(op, "splitk_partial", b * splits * m * n * 4)}
-            g1 = (m, n, b * splits) if r1.weight_codec_bpe is not None else (m, ceil_div(n, 32), b * splits)
-            g2 = (m, ceil_div(n, 64 if (r2.has_fwht64 and not r2.skip_fwht) else 32), b)
+            raise ValueError(f"Unsupported multi-stage {art.isa.value} monoid={r1.monoid_kind!r}")
         return [
             _MetalKernelDispatch(f"{op.op_id}__stage1", art.isa, pipes[r1.kernel_name], g1, (max(32, int(r1.max_wg_size)), 1, 1), ctx.bind_from_arg_schema(op, r1.arg_schema, named_overrides=ov)),
             _MetalKernelDispatch(f"{op.op_id}__stage2", art.isa, pipes[r2.kernel_name], g2, (max(32, int(r2.max_wg_size)), 1, 1), ctx.bind_from_arg_schema(op, r2.arg_schema, named_overrides=_with_pub_ov(r2.arg_schema, op, ctx, ov)), arg_schema=tuple(r2.arg_schema)),
@@ -784,10 +844,7 @@ def _build_tile_air(op: SolvedTileOp, art: LoweredDispatchArtifact, prog: TileMo
     p_meta = dict(prog.metadata)
     raw_rp = p_meta.get("radix_pack", (1, 1))
     rp_rows = max(1, int(raw_rp[0])) if isinstance(raw_rp, (tuple, list)) and len(raw_rp) == 2 else 1
-    if rep.uses_simdgroup_matrix:
-        tm, tn = max(8, int(rep.tile_m)), max(8, int(rep.tile_n))
-        grid = (ceil_div(m, tm), ceil_div(n, tn), b) if rep.monoid_kind == "sum" else (ceil_div(m, tm), b, 1)
-    elif prog.kind == "rms_norm":
+    if prog.kind == "rms_norm":
         grid = (ceil_div(m, rp_rows), b, 1)
     elif rep.monoid_kind in ("online_lse", "welford", "online_softmax"):
         grid = (m, b, 1)
@@ -803,14 +860,10 @@ def _build_tile_air(op: SolvedTileOp, art: LoweredDispatchArtifact, prog: TileMo
         grid = (ceil_div(b * m, rp_rows), 1, 1)
     elif prog.kind in ("pointwise", "vector", "recurrent_carry"):
         grid = (ceil_div(n, 64), b * m, 1)
-    elif rep.indirect_mode == "grouped_moe":
-        grid = (n, max(1, int(prog.indirect_domain.group_count)) if prog.indirect_domain is not None else 1, 1)
     elif rep.monoid_kind == "affine_scan":
         grid = (ceil_div(n, 32), b, 1)
     elif rep.monoid_kind == "matrix_scan":
         grid = (n, b, 1)
-    elif rep.monoid_kind == "sum":
-        grid = (m, n, b) if rep.weight_codec_bpe is not None else (m, ceil_div(n, 64 if (rep.has_fwht64 and not rep.skip_fwht) else 32), b)
     else:
         raise ValueError(f"Unsupported {art.isa.value} kind={prog.kind!r}, monoid={rep.monoid_kind!r}")
     return [_MetalKernelDispatch(op.op_id, art.isa, pipes[rep.kernel_name], grid, (wg, 1, 1), ctx.bind_from_arg_schema(op, rep.arg_schema, named_overrides=_with_pub_ov(rep.arg_schema, op, ctx)), arg_schema=tuple(rep.arg_schema))]
@@ -872,7 +925,6 @@ def _build_coprocessor(op: SolvedTileOp, art: LoweredDispatchArtifact, prog: Til
 _APPLE_DISPATCH_BUILDERS: dict[LoweringISA, DispatchBuilderFn] = {
     LoweringISA.APPLE_AIR_NAX_GEMM: _build_nax_gemm,
     LoweringISA.APPLE_AIR_NAX_ATTN: _build_nax_attn,
-    LoweringISA.APPLE_AIR_SG8X8: _build_tile_air, LoweringISA.APPLE_AIR_SPLIT_REDUCE: _build_tile_air,
     LoweringISA.APPLE_AIR_C2_CHUNKED: _build_tile_air, LoweringISA.APPLE_AIR_SIMT: _build_tile_air,
     LoweringISA.APPLE_ANE: _build_coprocessor, LoweringISA.APPLE_SME2: _build_coprocessor,
 }
@@ -891,29 +943,20 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
         page_table_plan: CooperativePageTablePlan | None = None, program_id: str | None = None,
         shared_page_table_buf: MetalBuffer | None = None, device: MetalDevice | None = None,
         world_size: int = 1, rank: int = 0, comm_id: str | None = None,
-        forced_strip_count: int | None = None, gen_slots: int = _DEFAULT_GEN_SLOTS,
+        gen_slots: int = _DEFAULT_GEN_SLOTS,
         weight_codecs: Mapping[str, Any] | None = None,
     ) -> None:
         eff_ws, eff_rank = self._validate_rank_world(rank, world_size)
-        if node_arch is not None:
-            eff_node = node_arch
-        elif isinstance(graph_or_solved, SolvedTileGraph) and graph_or_solved.node_sku:
-            eff_node = get_node_arch(graph_or_solved.node_sku)
-        else:
-            raise ValueError("CompiledMetalSolvedGraph requires an explicit node_arch operand (or SolvedTileGraph.node_sku)")
+        eff_node = self._resolve_node_arch(graph_or_solved, node_arch, label="CompiledMetalSolvedGraph")
         self.node_arch, self.world_size, self.rank, self._comm_id = eff_node, eff_ws, eff_rank, comm_id
         self._gen_slots, self.device = max(2, int(gen_slots)), (device if device is not None else MetalDevice.system_default())
         self._direct_ring: Any = None
         solved = (
-            validate_solved_graph(graph_or_solved, input_names=input_names, output_names=output_names, forced_strip_count=forced_strip_count)
+            validate_solved_graph(graph_or_solved, input_names=input_names, output_names=output_names)
             if isinstance(graph_or_solved, SolvedTileGraph)
-            else self._compile_mesh_ir_to_solved(graph_or_solved, eff_node, input_names=input_names, output_names=output_names, state_pairs=state_pairs, persistent_ports=persistent_ports, forced_strip_count=forced_strip_count, weight_codecs=weight_codecs)
+            else self._compile_mesh_ir_to_solved(graph_or_solved, eff_node, input_names=input_names, output_names=output_names, state_pairs=state_pairs, persistent_ports=persistent_ports, weight_codecs=weight_codecs)
         )
-        if packed_weights is None and param_tensors:
-            from .codec_algebra import CodecExpr
-            from .codec_optimizer import pack_weights_for_solved_graph
-            if any(isinstance(getattr(op.tile_program, "weight_codec", None), CodecExpr) or isinstance(dict(op.attrs).get("weight_codec"), CodecExpr) for op in solved.ops):
-                packed_weights = pack_weights_for_solved_graph(solved, param_tensors)
+        packed_weights = auto_pack_weights(solved, param_tensors, packed_weights)
 
         self.solved_tile_graph, self.packed_weights = solved, packed_weights
         self.param_tensors = merge_param_tensors(param_tensors, packed_weights, packed_overrides_param=True)
@@ -936,6 +979,8 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
         self._persistent_port_bindings: dict[str, _BufBinding] = {}
         self._writebacks: tuple[_MetalBlitStep, ...] = ()
         self._dispatches: tuple[_MetalKernelDispatch, ...] = ()
+        self._fast_replay: tuple[tuple[Any, ...], ...] = ()
+        self._concurrent_overlaps: int = 0
         self.transfer_edges: tuple[TileTransferEdge, ...] = ()
         self._verified_sync_edges: tuple[SyncEdge, ...] = ()
         xp = build_transfer_plan_lookup(solved, world_size=eff_ws, rank=eff_rank)
@@ -945,7 +990,7 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
         self.num_ops = len(self.solved_tile_graph.ops)
         self._compile_runtime()
 
-    def _compile_mesh_ir_to_solved(self, graph: Any, eff_node: NodeArch, *, input_names: Sequence[str] | None, output_names: Sequence[str] | None, state_pairs: Sequence[tuple[str, str]], persistent_ports: Sequence[PersistentStatePort], forced_strip_count: int | None, weight_codecs: Mapping[str, Any] | None) -> SolvedTileGraph:
+    def _compile_mesh_ir_to_solved(self, graph: Any, eff_node: NodeArch, *, input_names: Sequence[str] | None, output_names: Sequence[str] | None, state_pairs: Sequence[tuple[str, str]], persistent_ports: Sequence[PersistentStatePort], weight_codecs: Mapping[str, Any] | None) -> SolvedTileGraph:
         from .fx_lower import annotate_mesh_ir_with_tile_programs
         from .numerics_ir import MG_OP_ALLREDUCE, MG_OP_CROSSING_SUM_NORM, MG_OP_CROSSING_SUM_SCONV, MG_OP_EP_RDMA_COMBINE, MG_OP_EP_RDMA_DISPATCH, MG_OP_HIER_SOFTMAX_REDUCE, MG_OP_ROUTER_SUBSPACE_ALLREDUCE, MG_OP_WEIGHT_RING_FETCH, MeshIRGraph
         if not isinstance(graph, MeshIRGraph):
@@ -961,7 +1006,7 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
         if self.world_size > 1 and any(getattr(nd, "attrs", {}).get("collective") or getattr(nd, "attrs", {}).get("transfer_edge") or getattr(nd, "attrs", {}).get("op_kind") == "transfer" or getattr(nd, "kind", -1) in tx_k for nd in work_graph.nodes):
             raw_sig = "|".join(f"{i}:{nd.kind}:{nd.inputs}:{nd.outputs}" for i, nd in enumerate(work_graph.nodes))
             live_fab, live_caps, live_parts = self._init_direct_ring(eff_node, raw_sig, max(1, len(work_graph.nodes))).build_live_fabric(eff_node)
-        return compile_to_solved_tile_graph(work_graph, eff_node, input_names=input_names, output_names=output_names, state_pairs=state_pairs, persistent_ports=persistent_ports, fabric=live_fab, dma_caps=live_caps, participants=live_parts, world_size=self.world_size, rank=self.rank, forced_strip_count=forced_strip_count, weight_codecs=weight_codecs)
+        return compile_to_solved_tile_graph(work_graph, eff_node, input_names=input_names, output_names=output_names, state_pairs=state_pairs, persistent_ports=persistent_ports, fabric=live_fab, dma_caps=live_caps, participants=live_parts, world_size=self.world_size, rank=self.rank, weight_codecs=weight_codecs)
 
     def _lower_graph_with_transfers(self, solved: SolvedTileGraph, node: NodeArch) -> LoweredSolvedGraph:
         if self.world_size == 1:
@@ -979,7 +1024,8 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
             if op.op_id in fused_ids and op.tile_program is not None:
                 xid = prod_to_xfer.get(op.op_id, "")
                 pub_wc = str(solved.solver_ledger.get("publish_wire_codec", op.op_id) or (solved.solver_ledger.get("wire_codec", xid) if xid else "") or "bf16").strip().lower()
-                op = replace(op, tile_program=replace(op.tile_program, metadata=tuple((k, v) for k, v in op.tile_program.metadata if k not in ("direct_ring_publish", "publish_wire_codec")) + (("direct_ring_publish", True), ("publish_wire_codec", pub_wc))))
+                pub_sax = str(solved.solver_ledger.get("publish_strip_axis", op.op_id) or "row").strip().lower()
+                op = replace(op, tile_program=replace(op.tile_program, metadata=tuple((k, v) for k, v in op.tile_program.metadata if k not in ("direct_ring_publish", "publish_wire_codec", "publish_strip_axis")) + (("direct_ring_publish", True), ("publish_wire_codec", pub_wc), ("publish_strip_axis", pub_sax))))
             comp_ops.append(op)
             updated_by_id[op.op_id] = op
         comp = lower_solved_tile_graph(replace(solved, ops=tuple(comp_ops)), node)
@@ -987,12 +1033,13 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
         merged, final_ops = list[tuple[str, LoweredDispatchArtifact]](), list[SolvedTileOp]()
         for op in solved.ops:
             if op.op_kind in TRANSFER_OP_KINDS:
-                ck, mk, ws, edge = extract_transfer_spec(op, solved, rank=self.rank, world_size=self.world_size)
+                from .codec_algebra import codec_expr_tag
+                ck, mk, cexpr, edge = extract_transfer_spec(op, solved, rank=self.rank, world_size=self.world_size)
                 plan = op.plan or (op.tile_program.selected_plan if op.tile_program is not None else None)
                 if plan is None:
                     raise ValueError(f"Transfer op {op.op_id!r} missing solved ParetoTilePlan; refusing synthetic fallback")
                 frontier = op.tile_program.pareto_frontier if (op.tile_program is not None and op.tile_program.pareto_frontier) else (plan,)
-                merged.append((op.op_id, LoweredDispatchArtifact(op.lowering_isa, plan, node.sku_id, float(op.est_us), 1, (f"metal_transfer_{ck}",), (), frontier=frontier, metadata=(("op_kind", op.op_kind), ("collective_kind", ck), ("monoid_kind", mk), ("wire_codec", str(solved.solver_ledger.get("wire_codec", op.op_id) or ws.name)), ("world_size", self.world_size), ("edge_id", edge.edge_id)))))
+                merged.append((op.op_id, LoweredDispatchArtifact(op.lowering_isa, plan, node.sku_id, float(op.est_us), 1, (f"metal_transfer_{ck}",), (), frontier=frontier, metadata=(("op_kind", op.op_kind), ("collective_kind", ck), ("monoid_kind", mk), ("wire_codec", str(solved.solver_ledger.get("wire_codec", op.op_id) or codec_expr_tag(cexpr))), ("world_size", self.world_size), ("edge_id", edge.edge_id)))))
                 final_ops.append(op if op.plan is not None else replace(op, plan=plan))
             else:
                 merged.append((op.op_id, by_id[op.op_id]))
@@ -1020,9 +1067,9 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
         for p in layout.ports:
             psz = layout.port_sizes[p.port_id]
             if p.port_id not in self._persistent_port_bindings:
-                if backing is None or p.port_id not in layout.persistent_offsets:
+                if backing is None:
                     raise KeyError(f"Persistent state port {p.port_id!r} missing from global page table")
-                self._persistent_port_bindings[p.port_id] = _BufBinding(backing, layout.persistent_offsets[p.port_id], psz)
+                self._persistent_port_bindings[p.port_id] = _BufBinding(backing, layout.resolve_persistent_port_offset(p), psz)
             if p.in_edge in edges or p.out_edge in edges:
                 edge_b[p.in_edge if p.in_edge in edges else p.out_edge] = self._persistent_port_bindings[p.port_id]
         for nm in (*solved.weight_edges, *self.param_tensors.keys()):
@@ -1061,12 +1108,21 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
         dispatches, xfers = list[_MetalKernelDispatch](), list[TileTransferEdge]()
         op_pos, op_span, op_xfer = dict[str, tuple[int, SolvedTileOp]](), dict[str, tuple[int, int]](), dict[str, bool]()
         with open_execution_receipt(solved, "CompiledMetalSolvedGraph", world_size=self.world_size, acknowledge_single_rank=True) as receipt:
+            sched = resolve_compiled_schedule(solved, receipt, node_arch=self.node_arch, world_size=self.world_size)
+            self._execution_schedule: DagExecutionSchedule = sched
+            self._concurrent_overlaps = int(sched.concurrent_overlaps)
+            ep_fusions, absorbed_ops = sched.crossing_fusions, sched.absorbed_ops
             for op, (art_id, art) in zip(solved.ops, self.solver_artifacts):
                 if art_id != op.op_id:
                     raise RuntimeError(f"Artifact order mismatch: {op.op_id!r} != {art_id!r}")
+                if op.op_id in absorbed_ops:
+                    if (host_xfer_id := absorbed_ops[op.op_id]) in op_span:
+                        op_span[op.op_id] = op_span[host_xfer_id]
+                        op_pos[op.op_id] = op_pos[host_xfer_id]
+                    continue
                 if op.op_kind in TRANSFER_OP_KINDS:
                     op_xfer[op.op_id] = True
-                    op_d, xe = self._compile_transfer_op(op, ctx, dispatches, op_pos, receipt)
+                    op_d, xe = self._compile_transfer_op(op, ctx, dispatches, op_pos, receipt, epilogue_fusion=ep_fusions.get(op.op_id))
                     xfers.append(xe)
                 else:
                     if (builder := _APPLE_DISPATCH_BUILDERS.get(art.isa)) is None:
@@ -1078,19 +1134,24 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                         pmap = self._load_pipelines(art.metallib_bytes, art.kernel_names, art.isa.value)
                     prog = resolve_op_prog(op)
                     op_d = builder(op, art, prog, pmap, ctx)
-                    ind, is_explicit = resolve_indirect_grid_binding(op, prog)
+                    ind, _ = resolve_indirect_grid_binding(op, prog)
                     if ind is not None and op_d:
                         if (ib := ctx.edge_bindings.get(ind.indirect_edge) or ctx.scratch_bindings.get(ind.indirect_edge)) is not None:
                             ioff = int(ib.offset) + int(ind.offset_bytes)
                             if ioff < 0 or (ioff % 4) != 0 or ioff + _MTL_INDIRECT_ARGS_BYTES > ib.buf.nbytes:
                                 raise ValueError(f"Invalid indirect dispatch range for {op.op_id!r}")
                             op_d[0] = replace(op_d[0], indirect_buffer=ib.buf, indirect_offset_bytes=ioff)
-                        elif is_explicit:
+                        else:
                             raise KeyError(f"Unbound indirect grid edge {ind.indirect_edge!r} for {op.op_id!r}")
                 if op_d:
-                    op_sid = max(0, int(dict(op.attrs).get("stream_id", dict(op.tile_program.metadata).get("stream_id", 0) if op.tile_program is not None else 0) or 0))
-                    if op_sid > 0:
-                        op_d = [replace(d, stream_id=op_sid) for d in op_d]
+                    op_plan = sched.op_plans.get(op.op_id)
+                    op_sid = int(op_plan.stream_id) if op_plan is not None else 0
+                    bar0 = bool(op_plan.barrier_before and not op_plan.self_sync_prev) if op_plan is not None else False
+                    patched_d: list[_MetalKernelDispatch] = []
+                    for di, d in enumerate(op_d):
+                        nb = (bar0 if di == 0 else (not d.self_sync_prev)) if (d.blit_step is None and d.host_fn is None) else False
+                        patched_d.append(replace(d, stream_id=op_sid, needs_barrier_before=nb))
+                    op_d = patched_d
                     s_i, e_i = len(dispatches), len(dispatches) + len(op_d) - 1
                     op_pos[op.op_id], op_span[op.op_id] = (e_i, op), (s_i, e_i)
                     dispatches.extend(op_d)
@@ -1099,9 +1160,35 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
         self._verified_sync_edges, self._dispatches, self.transfer_edges = tuple(solved.sync_edges), tuple(dispatches), tuple(xfers)
         if self._direct_ring is not None:
             self._direct_ring.finalize()
+        self._build_fast_replay()
+
+    def _build_fast_replay(self) -> None:
+        """Pre-flatten ObjC handles & `MTLSize` structs per generation for zero-overhead `submit_step` (single & multi-stream)."""
+        replay_by_g: list[tuple[Any, ...]] = []
+        for g in range(self._gen_slots):
+            steps: list[Any] = []
+            for d_idx, d in enumerate(self._dispatches):
+                if d.blit_step is not None:
+                    bs = d.blit_step
+                    if bs.size > 0 and (bs.src_buf is not bs.dst_buf or bs.src_offset != bs.dst_offset):
+                        steps.append(("blit", d_idx, d.stream_id, bs.src_buf, bs.src_offset, bs.dst_buf, bs.dst_offset, bs.size))
+                elif d.host_fn is not None:
+                    steps.append(("host", d_idx, d.stream_id, d.host_fn))
+                else:
+                    if d.pipeline is None:
+                        raise RuntimeError(f"Dispatch {d.op_id!r} missing pipeline and host_fn")
+                    binds = d.gen_buffer_bindings[g] if d.gen_buffer_bindings else d.buffer_bindings
+                    flat_b = tuple((b.handle, b.base_offset + int(off), int(idx)) for idx, b, off in binds)
+                    flat_c = tuple((ctypes.cast(ctypes.create_string_buffer(raw, len(raw)), ctypes.c_void_p), len(raw), int(idx), raw) for idx, raw in d.const_bindings)
+                    tg_sz = MTLSize(*(max(1, int(x)) for x in d.threadgroup))
+                    if d.indirect_buffer is not None:
+                        steps.append(("ind", d_idx, d.stream_id, d.needs_barrier_before, d.pipeline.handle, flat_b, flat_c, d.indirect_buffer.handle, d.indirect_buffer.base_offset + int(d.indirect_offset_bytes), tg_sz))
+                    else:
+                        steps.append(("disp", d_idx, d.stream_id, d.needs_barrier_before, d.pipeline.handle, flat_b, flat_c, MTLSize(*(max(1, int(x)) for x in d.grid)), tg_sz))
+            replay_by_g.append(tuple(steps))
+        self._fast_replay = tuple(replay_by_g)
 
     def _apply_sync_edges(self, sync_edges: Sequence[SyncEdge], dispatches: list[_MetalKernelDispatch], op_span: Mapping[str, tuple[int, int]], op_is_xfer: Mapping[str, bool]) -> None:
-        fences: list[tuple[int, _MetalKernelDispatch]] = []
         for se in sync_edges:
             if se.sync_domain is SyncDomainKind.CUDA_IPC_EVENT:
                 raise SyncTypestateError(f"CUDA-only SyncEdge domain {se.sync_domain.value!r} cannot execute on Metal runtime ({se.src_op_id!r} -> {se.dst_op_id!r})")
@@ -1110,10 +1197,8 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
             if (ss := op_span.get(se.src_op_id)) is not None and (ds := op_span.get(se.dst_op_id)) is not None:
                 if ss[1] >= ds[0]:
                     raise SyncTypestateError(f"SyncEdge ({se.src_op_id!r} -> {se.dst_op_id!r}) violates Metal serial dispatch order ({ss[1]} >= {ds[0]})")
-                if (se.is_cross_engine or se.sync_domain is SyncDomainKind.HOST_ENGINE_FENCE) and not any(dispatches[i].host_fn is not None for i in range(ss[0], ds[1] + 1)):
-                    fences.append((ds[0], _MetalKernelDispatch(f"__sync_fence_{se.src_op_id}_to_{se.dst_op_id}", LoweringISA.APPLE_AIR_SIMT, None, (1, 1, 1), (1, 1, 1), (), host_fn=lambda: None, label=f"host_engine_fence:{se.edge_name}")))
-        for ins_idx, fd in sorted(fences, key=lambda x: x[0], reverse=True):
-            dispatches.insert(ins_idx, fd)
+                if (se.is_cross_engine or se.sync_domain is SyncDomainKind.HOST_ENGINE_FENCE) and dispatches[ds[0]].host_fn is None and dispatches[ds[0]].blit_step is None:
+                    dispatches[ds[0]] = replace(dispatches[ds[0]], needs_barrier_before=True)
 
     def _plan_multi_stream_schedule(self, solved: SolvedTileGraph, dispatches: Sequence[_MetalKernelDispatch], op_span: Mapping[str, tuple[int, int]]) -> None:
         sec = sorted({d.stream_id for d in dispatches if d.stream_id > 0})
@@ -1182,16 +1267,45 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
             return self._init_direct_ring(self.node_arch, sig, max(1, sum(1 for op in self.solved_tile_graph.ops if op.op_kind in TRANSFER_OP_KINDS)))
         return self._direct_ring
 
-    def _emit_aot_crossing(self, session: Any, crossing: Any, *, op_id: str, isa: LoweringISA, role_tag: str, dtype_str: str, monoid_kind: str, wire_codec: str, tx_buf: MetalBuffer, tx_off: int, dst_buf: MetalBuffer, dst_off: int, local_cached: bool, sharded_tx: bool, chain_pub: bool, emit_kick: bool, emit_await: bool, await_grid_x: int, local_in_buf: MetalBuffer | None = None, local_in_off: int = 0, out_basis: str = "id", out_scale_buf: MetalBuffer | None = None, out_scale_off: int = 0) -> list[_MetalKernelDispatch]:
+    def _emit_aot_crossing(
+        self, session: Any, crossing: Any, *, op_id: str, isa: LoweringISA, role_tag: str, dtype_str: str,
+        monoid_kind: str, wire_codec: str, tx_buf: MetalBuffer, tx_off: int, dst_buf: MetalBuffer, dst_off: int,
+        local_cached: bool, sharded_tx: bool, chain_pub: bool, emit_kick: bool, emit_await: bool, await_grid_x: int,
+        local_in_buf: MetalBuffer | None = None, local_in_off: int = 0, out_basis: str = "id",
+        out_scale_buf: MetalBuffer | None = None, out_scale_off: int = 0,
+        wait_local_done: bool = False, fuse_residual: bool = False, fuse_rmsnorm: bool = False,
+        rmsnorm_cols: int = 0, rmsnorm_eps: float = 1e-6, has_res_out: bool = False,
+        res_in_buf: MetalBuffer | None = None, res_in_off: int = 0,
+        norm_gamma_buf: MetalBuffer | None = None, norm_gamma_off: int = 0,
+        res_out_buf: MetalBuffer | None = None, res_out_off: int = 0,
+    ) -> list[_MetalKernelDispatch]:
         from .abi_schema import is_compressed_wire_codec
         from .metal_direct_ring import build_transfer_bindings, compile_mesh0_aot_collective_metallib
-        blob, (kick_nm, fold_nm) = compile_mesh0_aot_collective_metallib(air_capability_for_node(self.node_arch), dtype=dtype_str, monoid_kind=monoid_kind, await_mode=crossing.await_mode, n_peers=crossing.n_peers, local_cached=local_cached, sharded_tx=sharded_tx, chain_pub=chain_pub, wire_codec=wire_codec, out_basis=out_basis, sync_contract=getattr(crossing, "sync_contract", None), validate=True)
-        pmap = self._load_pipelines(blob, (kick_nm, fold_nm), "mesh0_aot_v2")
-        kick_gen, fold_gen = build_transfer_bindings(session, crossing, in_buf=tx_buf, in_off=tx_off, out_buf=dst_buf, out_off=dst_off, local_cached=local_cached, chain_pub=chain_pub, local_in_buf=local_in_buf, local_in_off=local_in_off, out_scale_buf=out_scale_buf, out_scale_off=out_scale_off)
-        tg_x = 256 if is_compressed_wire_codec(wire_codec) else 32
+        cs_rows = int(crossing.rows) if (getattr(crossing, "strip_axis", "row") == "col" and int(getattr(crossing, "rows", 1)) > 1 and int(getattr(crossing, "strip_count", 1)) > 1) else 1
+        cs_n = int(crossing.cols) if cs_rows > 1 else 0
+        blob, (kick_nm, fold_nm) = compile_mesh0_aot_collective_metallib(
+            air_capability_for_node(self.node_arch), dtype=dtype_str, monoid_kind=monoid_kind,
+            await_mode=crossing.await_mode, n_peers=crossing.n_peers, local_cached=local_cached,
+            sharded_tx=sharded_tx, chain_pub=chain_pub, wire_codec=wire_codec, out_basis=out_basis,
+            sync_contract=getattr(crossing, "sync_contract", None),
+            wait_local_done=wait_local_done, fuse_residual=fuse_residual, fuse_rmsnorm=fuse_rmsnorm,
+            rmsnorm_cols=rmsnorm_cols, rmsnorm_eps=rmsnorm_eps, has_res_out=has_res_out,
+            col_strip_rows=cs_rows, col_strip_n=cs_n,
+        )
+        pmap = self._load_pipelines(blob, (kick_nm, fold_nm), "mesh0_aot_v3")
+        kick_gen, fold_gen = build_transfer_bindings(
+            session, crossing, in_buf=tx_buf, in_off=tx_off, out_buf=dst_buf, out_off=dst_off,
+            local_cached=local_cached, chain_pub=chain_pub, local_in_buf=local_in_buf, local_in_off=local_in_off,
+            out_scale_buf=out_scale_buf, out_scale_off=out_scale_off, wait_local_done=wait_local_done,
+            res_in_buf=res_in_buf, res_in_off=res_in_off, norm_gamma_buf=norm_gamma_buf,
+            norm_gamma_off=norm_gamma_off, res_out_buf=res_out_buf, res_out_off=res_out_off,
+        )
+        kick_tg_x = 256 if is_compressed_wire_codec(wire_codec) else 32
+        fold_tg_x = 256 if (is_compressed_wire_codec(wire_codec) or fuse_rmsnorm) else 32
+        eff_aw_gx = max(1, int(crossing.rows)) if fuse_rmsnorm else await_grid_x
         return [
-            *([_MetalKernelDispatch(f"{op_id}__stage_kick", isa, pmap[kick_nm], (crossing.tx_pages, 1, 1), (tg_x, 1, 1), kick_gen[0], label=f"aot_stage_kick_{role_tag}", gen_buffer_bindings=kick_gen)] if emit_kick else ()),
-            *([_MetalKernelDispatch(f"{op_id}__await_fold", isa, pmap[fold_nm], (await_grid_x, 1, 1), (tg_x, 1, 1), fold_gen[0], label=f"aot_await_{role_tag}", gen_buffer_bindings=fold_gen)] if emit_await else ()),
+            *([_MetalKernelDispatch(f"{op_id}__stage_kick", isa, pmap[kick_nm], (crossing.tx_pages, 1, 1), (kick_tg_x, 1, 1), kick_gen[0], label=f"aot_stage_kick_{role_tag}", gen_buffer_bindings=kick_gen)] if emit_kick else ()),
+            *([_MetalKernelDispatch(f"{op_id}__await_fold", isa, pmap[fold_nm], (eff_aw_gx, 1, 1), (fold_tg_x, 1, 1), fold_gen[0], label=f"aot_await_{role_tag}{'_norm' if fuse_rmsnorm else ('_res' if fuse_residual else '')}", gen_buffer_bindings=fold_gen, self_sync_prev=bool(wait_local_done and not emit_kick))] if emit_await else ()),
         ]
 
     def _patch_producer_publish(self, dispatches: list[_MetalKernelDispatch], p_idx: int, p_op: SolvedTileOp, ctx: _DispatchContext, session: Any, crossing: Any, *, is_chained: bool) -> None:
@@ -1217,19 +1331,19 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
             gen_binds.append(gb)
         dispatches[p_idx] = replace(p_disp, buffer_bindings=gen_binds[0], gen_buffer_bindings=tuple(gen_binds))
 
-    def _compile_transfer_op(self, op: SolvedTileOp, ctx: _DispatchContext, dispatches: list[_MetalKernelDispatch], op_pos: dict[str, tuple[int, SolvedTileOp]], receipt: Any) -> tuple[list[_MetalKernelDispatch], TileTransferEdge]:
+    def _compile_transfer_op(self, op: SolvedTileOp, ctx: _DispatchContext, dispatches: list[_MetalKernelDispatch], op_pos: dict[str, tuple[int, SolvedTileOp]], receipt: Any, *, epilogue_fusion: CrossingEpilogueFusion | None = None) -> tuple[list[_MetalKernelDispatch], TileTransferEdge]:
         if not op.in_edges or not op.out_edges:
             raise ValueError(f"Transfer op {op.op_id!r} requires input and output edges")
         in_b, out_b = ctx.edge_binding(op.in_edges[0]), ctx.edge_binding(op.out_edges[0])
         ck, mk, _wspec, edge = extract_transfer_spec(op, ctx.solved, rank=self.rank, world_size=self.world_size)
         if self.world_size == 1:
-            discharge_transfer_receipt(receipt, op.op_id, world_size=1, strict=True)
+            discharge_transfer_receipt(receipt, op.op_id, world_size=1)
             if in_b.buf is out_b.buf and in_b.offset == out_b.offset:
                 return ([], edge)
             return ([_MetalKernelDispatch(op.op_id, op.lowering_isa, None, (1, 1, 1), (1, 1, 1), ((0, in_b.buf, in_b.offset), (1, out_b.buf, out_b.offset)), blit_step=_MetalBlitStep(in_b.buf, in_b.offset, out_b.buf, out_b.offset, min(in_b.nbytes, out_b.nbytes)), label=f"transfer_{ck}_blit")], edge)
         if mk not in ("c0_sum", "c0_max", "c0_min", "overwrite"):
             raise RuntimeError(f"Unsupported multi-rank AOT collective monoid={mk!r} for {op.op_id!r}")
-        cexec, raw_wc = discharge_transfer_receipt(receipt, op.op_id, world_size=self.world_size, strict=True)
+        cexec, raw_wc = discharge_transfer_receipt(receipt, op.op_id, world_size=self.world_size)
         wire_codec = str(raw_wc or "bf16").strip().lower()
         if not getattr(cexec, "stages", ()):
             raise RuntimeError(f"CollectiveExecutionPlan for {op.op_id!r} has 0 stages")
@@ -1251,12 +1365,39 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
             fbf = bool(allow and out_is_fwht64_bf16 and is_c)
             return is_c, ("fwht64_i8" if fi8 else ("fwht64_bf16" if fbf else "id")), fi8
 
+        ef = epilogue_fusion
+        ef_res_in = ctx.edge_binding(ef.res_in_edge) if (ef is not None and ef.res_in_edge) else None
+        ef_norm_g = ctx.edge_binding(ef.norm_gamma_edge) if (ef is not None and ef.norm_gamma_edge) else None
+        ef_res_out = ctx.edge_binding(ef.res_out_edge) if (ef is not None and ef.emit_res_out and ef.res_out_edge) else None
+        ef_dst_b = ctx.edge_binding(ef.out_edge) if ef is not None else out_b
+
         if len(cexec.stages) > 1:
             row_bytes, out_d = max(elem_b, int(cexec.row_bytes)), list[_MetalKernelDispatch]()
+            n_st = len(cexec.stages)
+            fused0_id = self._fused_producer_map.get(op.op_id) if ck in ("allreduce", "broadcast", "p2p") else None
+            st_crossings: list[Any] = []
+            st_meta: list[tuple[Any, str, int, int, int, str, bool]] = []
             for st_i, st in enumerate(cexec.stages):
                 st_id, sh_bytes = f"{op.op_id}__s{st.stage_idx}_{st.role}", max(elem_b, int(st.shard_bytes))
                 rx_off_b, tx_off_b = int(st.row_offset) * row_bytes, int(st.tx_row_offset) * row_bytes
-                crossing = session.register_crossing(op_id=st_id, stage_plan=st, fused_producer_op_id=None, total_elems=max(1, sh_bytes // elem_b), dtype_str=dtype_str, monoid_kind=mk, grid_x=int(st.shard_pages), grid_y=1, in_bytes=sh_bytes, out_bytes=sh_bytes, participants=cexec.participants)
+                st_wc = str(getattr(st, "wire_codec", wire_codec) or "bf16").strip().lower()
+                use_f0 = bool(st_i == 0 and getattr(st, "producer_fused", False) and fused0_id is not None and fused0_id in op_pos and tx_off_b == 0 and sh_bytes == in_b.nbytes)
+                if use_f0 and fused0_id is not None:
+                    p_idx0, p_op0 = op_pos[fused0_id]
+                    p_d0 = dispatches[p_idx0]
+                    rm0 = p_d0.isa in (LoweringISA.APPLE_AIR_NAX_GEMM, LoweringISA.APPLE_AIR_SIMT)
+                    gx0, gy0 = (int(p_d0.grid[0]), int(p_d0.grid[1])) if rm0 else (int(p_d0.grid[1]), int(p_d0.grid[0]))
+                    cr = session.register_crossing(op_id=st_id, stage_plan=st, fused_producer_op_id=fused0_id, total_elems=max(1, sh_bytes // elem_b), dtype_str=dtype_str, monoid_kind=mk, grid_x=gx0, grid_y=gy0, in_bytes=sh_bytes, out_bytes=sh_bytes, participants=cexec.participants)
+                    self._patch_producer_publish(dispatches, p_idx0, p_op0, ctx, session, cr, is_chained=False)
+                else:
+                    cr = session.register_crossing(op_id=st_id, stage_plan=st, fused_producer_op_id=None, total_elems=max(1, sh_bytes // elem_b), dtype_str=dtype_str, monoid_kind=mk, grid_x=int(st.shard_pages), grid_y=1, in_bytes=sh_bytes, out_bytes=sh_bytes, participants=cexec.participants)
+                st_crossings.append(cr)
+                st_meta.append((st, st_id, sh_bytes, rx_off_b, tx_off_b, st_wc, use_f0))
+            chain_next = {st_i: int(st.chain_to_stage) for st_i, st in enumerate(cexec.stages) if 0 <= int(getattr(st, "chain_to_stage", -1)) < n_st}
+            chained_from = set(chain_next.values())
+            for st_i in range(n_st):
+                st, st_id, sh_bytes, rx_off_b, tx_off_b, st_wc, use_f0 = st_meta[st_i]
+                crossing = st_crossings[st_i]
                 if crossing.await_mode == "noop" and not crossing.has_tx:
                     continue
                 is_ag = st.role == "all_gather" or int(st.skip_own_add) == 2
@@ -1266,9 +1407,46 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                     if loc_buf_s is not dst_buf_s or loc_off_s != dst_off_s:
                         out_d.append(_MetalKernelDispatch(f"{st_id}__bye_copy", op.lowering_isa, None, (1, 1, 1), (1, 1, 1), ((0, loc_buf_s, loc_off_s), (1, dst_buf_s, dst_off_s)), blit_step=_MetalBlitStep(loc_buf_s, loc_off_s, dst_buf_s, dst_off_s, sh_bytes), label=f"aot_bye_copy_{st.role}"))
                     continue
-                st_wc = str(getattr(st, "wire_codec", wire_codec) or "bf16").strip().lower()
-                st_comp, st_ob, st_fwht_i8 = _fwht_exit(st_wc, st_i == len(cexec.stages) - 1)
-                out_d.extend(self._emit_aot_crossing(session, crossing, op_id=st_id, isa=op.lowering_isa, role_tag=str(st.role), dtype_str=dtype_str, monoid_kind=mk, wire_codec=st_wc, tx_buf=tx_buf_s, tx_off=tx_off_s, dst_buf=dst_buf_s, dst_off=dst_off_s if not st_fwht_i8 else (out_b.offset + rx_off_b // elem_b), local_cached=(loc_off_s % (2 if st_comp else 8)) == 0, sharded_tx=False, chain_pub=False, emit_kick=bool(crossing.has_tx), emit_await=crossing.await_mode != "noop", await_grid_x=crossing.pages_per_frame, local_in_buf=loc_buf_s, local_in_off=loc_off_s, out_basis=st_ob, out_scale_buf=(out_sc_b.buf if st_fwht_i8 and out_sc_b is not None else None), out_scale_off=(out_sc_b.offset + (rx_off_b // (elem_b * 64)) * 4 if st_fwht_i8 and out_sc_b is not None else 0)))
+                is_last_st = (st_i == n_st - 1)
+                do_chain = st_i in chain_next
+                st_comp, st_ob, st_fwht_i8 = _fwht_exit(st_wc, is_last_st and not do_chain)
+                use_ef = bool(is_last_st and ef is not None and (not do_chain) and (not st_comp) and rx_off_b == 0 and sh_bytes == out_b.nbytes)
+                emit_k = bool(crossing.has_tx and (not use_f0) and (st_i not in chained_from))
+                use_loc_cached = (not use_f0) and (st_i not in chained_from) and ((loc_off_s % (2 if st_comp else 8)) == 0)
+                st_disps = self._emit_aot_crossing(
+                    session, crossing, op_id=st_id, isa=op.lowering_isa, role_tag=str(st.role), dtype_str=dtype_str,
+                    monoid_kind=mk, wire_codec=st_wc, tx_buf=tx_buf_s, tx_off=tx_off_s,
+                    dst_buf=(ef_dst_b.buf if use_ef else dst_buf_s),
+                    dst_off=(ef_dst_b.offset if use_ef else (dst_off_s if not st_fwht_i8 else (out_b.offset + rx_off_b // elem_b))),
+                    local_cached=use_loc_cached, sharded_tx=False, chain_pub=do_chain, emit_kick=emit_k,
+                    emit_await=crossing.await_mode != "noop", await_grid_x=crossing.pages_per_frame,
+                    local_in_buf=loc_buf_s, local_in_off=loc_off_s, out_basis=st_ob,
+                    out_scale_buf=(out_sc_b.buf if st_fwht_i8 and out_sc_b is not None else None),
+                    out_scale_off=(out_sc_b.offset + (rx_off_b // (elem_b * 64)) * 4 if st_fwht_i8 and out_sc_b is not None else 0),
+                    wait_local_done=bool(use_f0 and crossing.strip_count > 1 and crossing.await_mode == "reduce"),
+                    fuse_residual=bool(use_ef and ef_res_in is not None),
+                    fuse_rmsnorm=bool(use_ef and ef_norm_g is not None),
+                    rmsnorm_cols=(int(ef.norm_cols) if (use_ef and ef is not None) else 0),
+                    rmsnorm_eps=(float(ef.norm_eps) if (use_ef and ef is not None) else 1e-6),
+                    has_res_out=bool(use_ef and ef_res_out is not None),
+                    res_in_buf=(ef_res_in.buf if use_ef and ef_res_in is not None else None),
+                    res_in_off=(ef_res_in.offset if use_ef and ef_res_in is not None else 0),
+                    norm_gamma_buf=(ef_norm_g.buf if use_ef and ef_norm_g is not None else None),
+                    norm_gamma_off=(ef_norm_g.offset if use_ef and ef_norm_g is not None else 0),
+                    res_out_buf=(ef_res_out.buf if use_ef and ef_res_out is not None else None),
+                    res_out_off=(ef_res_out.offset if use_ef and ef_res_out is not None else 0),
+                )
+                if do_chain and st_disps:
+                    nxt_cr = st_crossings[chain_next[st_i]]
+                    aw_d = st_disps[-1]
+                    patched_gens = []
+                    for g in range(self._gen_slots):
+                        nb = [(i, b, o) for i, b, o in aw_d.gen_buffer_bindings[g] if i not in (2, 6, 7, 8)]
+                        nb.extend(((2, nxt_cr.tx_bufs[g], 0), (6, session.gpu_ring_buf, session.gpu_ring_bias), (7, nxt_cr.pub_done_bufs[g], 0), (8, nxt_cr.pub_cfg_bufs[g], 0)))
+                        nb.sort(key=lambda t: t[0])
+                        patched_gens.append(tuple(nb))
+                    st_disps[-1] = replace(aw_d, buffer_bindings=patched_gens[0], gen_buffer_bindings=tuple(patched_gens))
+                out_d.extend(st_disps)
             return out_d, edge
 
         st0, total_elems = cexec.stages[0], logical_elems
@@ -1279,7 +1457,7 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
         if fused_id is not None and fused_id in op_pos:
             p_idx, p_op = op_pos[fused_id]
             p_disp = dispatches[p_idx]
-            rm = p_disp.isa in (LoweringISA.APPLE_AIR_NAX_GEMM, LoweringISA.APPLE_AIR_SPLIT_REDUCE, LoweringISA.APPLE_AIR_SG8X8, LoweringISA.APPLE_AIR_SIMT)
+            rm = p_disp.isa in (LoweringISA.APPLE_AIR_NAX_GEMM, LoweringISA.APPLE_AIR_SIMT)
             gx, gy = (int(p_disp.grid[0]), int(p_disp.grid[1])) if rm else (int(p_disp.grid[1]), int(p_disp.grid[0]))
             patch_info = (p_idx, p_op, False)
         elif chain_id is not None and chain_id in op_pos:
@@ -1295,14 +1473,38 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
         st0_comp, out_b_mode, use_fwht_i8 = _fwht_exit(st0_wc, not chain_pub)
         local_cached = False if st0_comp else ((fused_id is None) and (((in_b.offset + local_in_off) % 8) == 0))
         skip_copy = crossing.await_mode == "copy_local" and not chain_pub and fused_id is None and in_b.buf is out_b.buf and in_b.offset == out_b.offset
-        return self._emit_aot_crossing(session, crossing, op_id=op.op_id, isa=op.lowering_isa, role_tag=ck, dtype_str=dtype_str, monoid_kind=mk, wire_codec=st0_wc, tx_buf=in_b.buf, tx_off=in_b.offset, dst_buf=out_b.buf, dst_off=out_b.offset, local_cached=local_cached, sharded_tx=bool(crossing.sharded_tx), chain_pub=chain_pub, emit_kick=bool(crossing.has_tx and fused_id is None), emit_await=not skip_copy, await_grid_x=(self.world_size * crossing.pages_per_frame) if crossing.await_mode == "gather" else crossing.pages_per_frame, out_basis=out_b_mode, out_scale_buf=(out_sc_b.buf if use_fwht_i8 and out_sc_b is not None else None), out_scale_off=(out_sc_b.offset if use_fwht_i8 and out_sc_b is not None else 0)), edge
+        use_ef0 = bool(ef is not None and (not chain_pub) and (not st0_comp) and crossing.await_mode == "reduce")
+        wld0 = bool(fused_id is not None and crossing.strip_count > 1 and crossing.await_mode == "reduce" and (not patch_info[2] if patch_info else False))
+        return self._emit_aot_crossing(
+            session, crossing, op_id=op.op_id, isa=op.lowering_isa, role_tag=ck, dtype_str=dtype_str, monoid_kind=mk,
+            wire_codec=st0_wc, tx_buf=in_b.buf, tx_off=in_b.offset,
+            dst_buf=(ef_dst_b.buf if use_ef0 else out_b.buf), dst_off=(ef_dst_b.offset if use_ef0 else out_b.offset),
+            local_cached=local_cached, sharded_tx=bool(crossing.sharded_tx), chain_pub=chain_pub,
+            emit_kick=bool(crossing.has_tx and fused_id is None), emit_await=not skip_copy,
+            await_grid_x=(self.world_size * crossing.pages_per_frame) if crossing.await_mode == "gather" else crossing.pages_per_frame,
+            out_basis=out_b_mode,
+            out_scale_buf=(out_sc_b.buf if use_fwht_i8 and out_sc_b is not None else None),
+            out_scale_off=(out_sc_b.offset if use_fwht_i8 and out_sc_b is not None else 0),
+            wait_local_done=wld0,
+            fuse_residual=bool(use_ef0 and ef_res_in is not None),
+            fuse_rmsnorm=bool(use_ef0 and ef_norm_g is not None),
+            rmsnorm_cols=(int(ef.norm_cols) if (use_ef0 and ef is not None) else 0),
+            rmsnorm_eps=(float(ef.norm_eps) if (use_ef0 and ef is not None) else 1e-6),
+            has_res_out=bool(use_ef0 and ef_res_out is not None),
+            res_in_buf=(ef_res_in.buf if use_ef0 and ef_res_in is not None else None),
+            res_in_off=(ef_res_in.offset if use_ef0 and ef_res_in is not None else 0),
+            norm_gamma_buf=(ef_norm_g.buf if use_ef0 and ef_norm_g is not None else None),
+            norm_gamma_off=(ef_norm_g.offset if use_ef0 and ef_norm_g is not None else 0),
+            res_out_buf=(ef_res_out.buf if use_ef0 and ef_res_out is not None else None),
+            res_out_off=(ef_res_out.offset if use_ef0 and ef_res_out is not None else 0),
+        ), edge
 
     @property
     def direct_ring_summary(self) -> dict[str, Any]:
         dr, waits = self._direct_ring, sum(1 for d in self._dispatches if d.host_fn is not None)
         if dr is None:
             return {"active": False, "gen_slots": self._gen_slots, "mid_graph_waits": waits, "crossings": []}
-        return {"active": True, "is_direct_nhi": dr.caps.is_direct_nhi, "is_aot_nhi": dr.caps.is_aot_nhi, "hop_alpha_us": dr.caps.hop_alpha_us, "doorbell_alpha_us": dr.caps.doorbell_alpha_us, "lane_wr_depth": dr.caps.lane_wr_depth, "gen_slots": dr.gen_slots, "mid_graph_waits": waits, "crossings": [{"op_id": c.op_id, "fused_producer": c.fused_producer_op_id, "strip_count": c.strip_count, "pages_per_frame": c.pages_per_frame, "xfer_bytes": c.xfer_bytes, "wire_codec": c.wire_codec} for c in dr.crossings]}
+        return {"active": True, "is_direct_nhi": dr.caps.is_direct_nhi, "is_aot_nhi": dr.caps.is_aot_nhi, "hop_alpha_us": dr.caps.hop_alpha_us, "doorbell_alpha_us": dr.caps.doorbell_alpha_us, "lane_wr_depth": dr.caps.lane_wr_depth, "gen_slots": dr.gen_slots, "mid_graph_waits": waits, "concurrent_overlaps": self._concurrent_overlaps, "crossings": [{"op_id": c.op_id, "fused_producer": c.fused_producer_op_id, "strip_count": c.strip_count, "strip_axis": c.strip_axis, "pages_per_frame": c.pages_per_frame, "xfer_bytes": c.xfer_bytes, "wire_codec": c.wire_codec} for c in dr.crossings]}
 
     @property
     def dispatch_count(self) -> int: return len(self._dispatches)
@@ -1320,6 +1522,20 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
             eff_sh = eff_sh or (tuple(int(d) for d in se.shape) if (se and se.shape) else (b.nbytes,))
             eff_dt = eff_dt or (edge_torch_dtype(se.state) if se else torch.bfloat16)
         return b.buf.as_tensor(eff_sh, eff_dt, b.offset)
+
+    def _blit_step_inputs(self, enc: MetalCommandEncoder, in_ring: tuple[MetalBuffer, ...]) -> bool:
+        for (_nm, dst_b), src_ib in zip(self._input_bindings, in_ring):
+            enc.blit_copy(src_ib, 0, dst_b.buf, dst_b.offset, dst_b.nbytes)
+        return bool(self._input_bindings)
+
+    def _finish_step_encoder(self, enc: MetalCommandEncoder, step_gen: int, g_slot: int, extra_cmds: tuple[MetalPendingCommandBuffer, ...] = ()) -> MetalPendingStep:
+        for wb in self._writebacks:
+            enc.blit_copy(wb.src_buf, wb.src_offset, wb.dst_buf, wb.dst_offset, wb.size)
+        for sp, out_ob in zip(self._output_specs, self._gen_output_bufs[g_slot]):
+            enc.blit_copy(sp.binding.buf, sp.binding.offset, out_ob, 0, sp.binding.nbytes)
+        pending = MetalPendingStep(step_gen, g_slot, enc.commit_async(self._step_event, step_gen + 1), extra_cmds)
+        self._inflight.append(pending)
+        return pending
 
     def submit_step(self, *inputs: torch.Tensor) -> MetalPendingStep:
         if len(inputs) != len(self._input_bindings):
@@ -1339,86 +1555,78 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
         enc = self.device.new_command_encoder(resident_resources=res_ext)
         if step_gen > 0:
             enc.encode_wait_event(self._step_event, step_gen)
-        has_gpu = False
-        for (_nm, dst_b), src_ib in zip(self._input_bindings, in_ring):
-            enc.blit_copy(src_ib, 0, dst_b.buf, dst_b.offset, dst_b.nbytes)
-            has_gpu = True
-        for d in self._dispatches:
-            if d.blit_step is not None:
-                bs = d.blit_step
-                if bs.size > 0 and (bs.src_buf is not bs.dst_buf or bs.src_offset != bs.dst_offset):
-                    enc.blit_copy(bs.src_buf, bs.src_offset, bs.dst_buf, bs.dst_offset, bs.size)
-                    has_gpu = True
-            elif d.host_fn is not None:
+        has_gpu = self._blit_step_inputs(enc, in_ring)
+        rt = enc._rt
+        m_pso, m_buf, m_disp, m_ind, m_bar = rt.msg_void_ptr, rt.msg_void_ptr_u64_u64, rt.msg_void_size_size, rt.msg_void_ptr_u64_size, rt.msg_void_u64
+        s_pso, s_buf, s_bytes, s_disp, s_ind, s_bar = enc._sel_pso, enc._sel_buf, enc._sel_bytes, enc._sel_disp, enc._sel_disp_ind, enc._sel_bar
+        c_enc = 0
+        for step in self._fast_replay[g_slot]:
+            kind = step[0]
+            if kind in ("disp", "ind"):
+                if not c_enc:
+                    c_enc = enc._ensure_encoder(True)
+                self._encode_metal_dispatch(c_enc, step, kind == "ind", m_pso, m_buf, m_disp, m_ind, m_bar, s_pso, s_buf, s_bytes, s_disp, s_ind, s_bar)
+                has_gpu = True
+            elif kind == "blit":
+                c_enc = 0
+                enc.blit_copy(step[3], step[4], step[5], step[6], step[7])
+                has_gpu = True
+            else:
+                c_enc = 0
                 if has_gpu:
                     enc.commit_async().wait()
                     enc, has_gpu = self.device.new_command_encoder(resident_resources=res_ext), False
-                d.host_fn()
-            else:
-                if d.pipeline is None:
-                    raise RuntimeError(f"Dispatch {d.op_id!r} missing pipeline and host_fn")
-                binds = d.gen_buffer_bindings[g_slot] if d.gen_buffer_bindings else d.buffer_bindings
-                if d.indirect_buffer is not None:
-                    enc.dispatch_indirect(d.pipeline, binds, d.indirect_buffer, d.indirect_offset_bytes, d.threadgroup, const_bindings=d.const_bindings)
-                else:
-                    enc.set_pipeline(d.pipeline)
-                    for idx, buf, off in binds:
-                        enc.set_buffer(buf, off, idx)
-                    for idx, raw in d.const_bindings:
-                        enc.set_bytes(raw, idx)
-                    enc.dispatch(d.grid, d.threadgroup)
-                has_gpu = True
-        for wb in self._writebacks:
-            enc.blit_copy(wb.src_buf, wb.src_offset, wb.dst_buf, wb.dst_offset, wb.size)
-        for sp, out_ob in zip(self._output_specs, self._gen_output_bufs[g_slot]):
-            enc.blit_copy(sp.binding.buf, sp.binding.offset, out_ob, 0, sp.binding.nbytes)
-        pending = MetalPendingStep(step_gen, g_slot, enc.commit_async(self._step_event, step_gen + 1))
-        self._inflight.append(pending)
-        return pending
+                step[3]()
+        return self._finish_step_encoder(enc, step_gen, g_slot)
+
+    @staticmethod
+    def _encode_metal_dispatch(
+        c_enc: Any, step: tuple[Any, ...], is_ind: bool,
+        m_pso: Any, m_buf: Any, m_disp: Any, m_ind: Any, m_bar: Any,
+        s_pso: Any, s_buf: Any, s_bytes: Any, s_disp: Any, s_ind: Any, s_bar: Any,
+    ) -> None:
+        if step[3]:
+            m_bar(c_enc, s_bar, _MTL_BARRIER_SCOPE_BUFFERS)
+        m_pso(c_enc, s_pso, step[4])
+        for bh, boff, idx in step[5]:
+            m_buf(c_enc, s_buf, bh, boff, idx)
+        for cp, clen, idx, _raw in step[6]:
+            m_buf(c_enc, s_bytes, cp, clen, idx)
+        if is_ind:
+            m_ind(c_enc, s_ind, step[7], step[8], step[9])
+        else:
+            m_disp(c_enc, s_disp, step[7], step[8])
 
     def _submit_step_multi_stream(self, step_gen: int, g_slot: int, in_ring: tuple[MetalBuffer, ...], res_ext: tuple[Any, int] | None) -> MetalPendingStep:
         ev_base = {sid: step_gen * stride for sid, stride in self._stream_ev_stride.items()}
-        ev0 = self._stream_events[0]
-        extra_cmds: list[MetalPendingCommandBuffer] = []
-        with self.device._rt.autorelease_pool():
+        ev0, extra_cmds, rt = self._stream_events[0], list[MetalPendingCommandBuffer](), self.device._rt
+        m_pso, m_buf, m_disp, m_ind, m_bar = rt.msg_void_ptr, rt.msg_void_ptr_u64_u64, rt.msg_void_size_size, rt.msg_void_ptr_u64_size, rt.msg_void_u64
+        with rt.autorelease_pool():
             enc0 = self.device.new_command_encoder(resident_resources=res_ext, stream_id=0, use_autorelease_pool=False)
             if step_gen > 0:
                 enc0.encode_wait_event(self._step_event, step_gen)
-            for (_nm, dst_b), src_ib in zip(self._input_bindings, in_ring):
-                enc0.blit_copy(src_ib, 0, dst_b.buf, dst_b.offset, dst_b.nbytes)
+            self._blit_step_inputs(enc0, in_ring)
             extra_cmds.append(enc0.commit_async(ev0, ev_base[0] + 1))
             encs: dict[int, MetalCommandEncoder] = {0: self.device.new_command_encoder(resident_resources=res_ext, stream_id=0, use_autorelease_pool=False)}
             for sid in self._secondary_streams:
                 es = self.device.new_command_encoder(resident_resources=res_ext, stream_id=sid, use_autorelease_pool=False)
                 es.encode_wait_event(ev0, ev_base[0] + 1)
                 encs[sid] = es
-            for d_idx, d in enumerate(self._dispatches):
-                sid = d.stream_id
+            s_pso, s_buf, s_bytes, s_disp, s_ind, s_bar = enc0._sel_pso, enc0._sel_buf, enc0._sel_bytes, enc0._sel_disp, enc0._sel_disp_ind, enc0._sel_bar
+            for step in self._fast_replay[g_slot]:
+                kind, d_idx, sid = step[0], step[1], step[2]
                 enc = encs[sid]
                 for src_sid, wev in self._stream_wait_before.get(d_idx, ()):
                     enc.encode_wait_event(self._stream_events[src_sid], ev_base[src_sid] + wev)
-                if d.blit_step is not None:
-                    bs = d.blit_step
-                    if bs.size > 0 and (bs.src_buf is not bs.dst_buf or bs.src_offset != bs.dst_offset):
-                        enc.blit_copy(bs.src_buf, bs.src_offset, bs.dst_buf, bs.dst_offset, bs.size)
-                elif d.host_fn is not None:
+                if kind in ("disp", "ind"):
+                    self._encode_metal_dispatch(enc._ensure_encoder(True), step, kind == "ind", m_pso, m_buf, m_disp, m_ind, m_bar, s_pso, s_buf, s_bytes, s_disp, s_ind, s_bar)
+                elif kind == "blit":
+                    enc.blit_copy(step[3], step[4], step[5], step[6], step[7])
+                else:
                     enc.commit_async().wait()
                     encs[sid] = self.device.new_command_encoder(resident_resources=res_ext, stream_id=sid, use_autorelease_pool=False)
-                    d.host_fn()
+                    step[3]()
                     enc = encs[sid]
-                else:
-                    if d.pipeline is None:
-                        raise RuntimeError(f"Dispatch {d.op_id!r} missing pipeline and host_fn")
-                    binds = d.gen_buffer_bindings[g_slot] if d.gen_buffer_bindings else d.buffer_bindings
-                    if d.indirect_buffer is not None:
-                        enc.dispatch_indirect(d.pipeline, binds, d.indirect_buffer, d.indirect_offset_bytes, d.threadgroup, const_bindings=d.const_bindings)
-                    else:
-                        enc.set_pipeline(d.pipeline)
-                        for idx, buf, off in binds:
-                            enc.set_buffer(buf, off, idx)
-                        for idx, raw in d.const_bindings:
-                            enc.set_bytes(raw, idx)
-                        enc.dispatch(d.grid, d.threadgroup)
                 if (sev := self._stream_signal_after.get(d_idx)) is not None:
                     extra_cmds.append(enc.commit_async(self._stream_events[sid], ev_base[sid] + sev))
                     encs[sid] = self.device.new_command_encoder(resident_resources=res_ext, stream_id=sid, use_autorelease_pool=False)
@@ -1427,13 +1635,7 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
             enc_fin = encs[0]
             for sid in self._secondary_streams:
                 enc_fin.encode_wait_event(self._stream_events[sid], ev_base[sid] + self._stream_done_ev[sid])
-            for wb in self._writebacks:
-                enc_fin.blit_copy(wb.src_buf, wb.src_offset, wb.dst_buf, wb.dst_offset, wb.size)
-            for sp, out_ob in zip(self._output_specs, self._gen_output_bufs[g_slot]):
-                enc_fin.blit_copy(sp.binding.buf, sp.binding.offset, out_ob, 0, sp.binding.nbytes)
-            pending = MetalPendingStep(step_gen, g_slot, enc_fin.commit_async(self._step_event, step_gen + 1), tuple(extra_cmds))
-        self._inflight.append(pending)
-        return pending
+            return self._finish_step_encoder(enc_fin, step_gen, g_slot, tuple(extra_cmds))
 
     def wait_step(self, pending: MetalPendingStep) -> Any:
         pending.cmd.wait()

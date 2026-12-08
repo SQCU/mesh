@@ -12,8 +12,7 @@ from .abi_schema import is_compressed_wire_codec, resolve_wire_page_spec
 from .algebra import ALG_C0_COMM, ALG_C2_INTERVAL, RED_SUM_F32, RED_SUM_HAD_I6, RED_SUM_HAD_I8, AlgebraicOp
 from .basis_gauge_types import SyncEdge, SyncTypestateError, verify_solved_sync_edges as _verify_sync_edges_bg
 from .codec_algebra import (
-    ATOM_INT8, ATOM_INT6, ATOM_WIRE_BF16, RAD_FWHT64_BASIS, CodecDescriptor, CodecExpr, OrthoWrap,
-    infer_wire_codec_expr, lower_expr_to_descriptor, project_wire_codec_expr, resolve_wire_codec_fields,
+    ATOM_INT6, RAD_FWHT64_BASIS, CodecExpr, OrthoWrap, effective_bpe,
 )
 from .hardware_model import (
     TRANSPORT_DIRECT_RING, ClusterGraph, CodecStructure, CrossingLinkSummary, DieFabricCaps,
@@ -30,35 +29,8 @@ class TileStageToken: token_id: str; stage_id: int; phase_bit: int; buf_name: st
 class AsyncOp: kind: str; token: TileStageToken; uses_hw_oob_zero: bool = False
 @dataclass(frozen=True)
 class AliasSlice: space: str; name: str; byte_offset: int; byte_len: int; live_start: int; live_end: int
-def _wire_red_op(name: str, basis: str) -> int:
-    return RED_SUM_F32 if basis != "fwht64" else (RED_SUM_HAD_I8 if name in ("had8", "had8_gather", "had_int8") else (RED_SUM_HAD_I6 if name in ("had6_pk", "had_int6_pk") else RED_SUM_F32))
 
-@dataclass(frozen=True)
-class WireCodecSpec:
-    """Typed network wire codec thin view projected over ``codec_algebra.CodecExpr``."""
-    name: str; red_op: int = -1; bits_per_elem: float = -1.0; basis: str = ""; codec_expr: CodecExpr | None = None
-    def __post_init__(self) -> None:
-        d_name, eff_basis, eff_bpe, expr = resolve_wire_codec_fields(self.name, self.bits_per_elem, self.basis, self.codec_expr)
-        eff_red = self.red_op if self.red_op >= 0 else (_wire_red_op(d_name, eff_basis) if self.codec_expr is not None else RED_SUM_F32)
-        for k, v in (("red_op", eff_red), ("bits_per_elem", eff_bpe), ("basis", eff_basis), ("codec_expr", expr)): object.__setattr__(self, k, v)
-    @classmethod
-    def from_codec_expr(cls, expr: CodecExpr, *, name: str | None = None, red_op: int | None = None, bits_per_elem: float | None = None) -> WireCodecSpec:
-        dn, db, dbpe, _ = project_wire_codec_expr(expr)
-        return cls(dn if name is None else name, _wire_red_op(dn, db) if red_op is None else int(red_op), dbpe if bits_per_elem is None else float(bits_per_elem), db, expr)
-    def to_codec_expr(self) -> CodecExpr: return self.codec_expr if self.codec_expr is not None else infer_wire_codec_expr(self.name, self.bits_per_elem, self.basis)
-    bytes_per_elem = property(lambda self: self.bits_per_elem / 8.0)
-    is_orthogonal = property(lambda self: self.basis not in ("", "id", "identity"))
-    is_zero_elided = property(lambda self: self.bits_per_elem <= 0.0)
-    block_elems = property(lambda self: 1 if self.name.strip().lower() == "raw_u8" else project_wire_codec_expr(self.to_codec_expr())[3])
-    block_bytes = property(lambda self: 0 if self.is_zero_elided else int(math.ceil(self.block_elems * self.bytes_per_elem)))
-    codec_descriptor = property(lambda self: lower_expr_to_descriptor(self.to_codec_expr()))
-    def wire_row_bytes(self, row_elems: int) -> int: return 0 if (self.is_zero_elided or row_elems <= 0) else int(math.ceil(int(row_elems) * self.bytes_per_elem))
-
-WIRE_CODEC_RAW_U8 = WireCodecSpec.from_codec_expr(ATOM_INT8, name="raw_u8", red_op=RED_SUM_F32, bits_per_elem=8.0)
-WIRE_CODEC_BF16 = WireCodecSpec.from_codec_expr(ATOM_WIRE_BF16, name="bf16")
-WIRE_CODEC_HAD8 = WireCodecSpec.from_codec_expr(OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT8), name="had8", bits_per_elem=8.5)
-WIRE_CODEC_HAD6_PK = WireCodecSpec.from_codec_expr(OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT6), name="had6_pk", bits_per_elem=6.5)
-WIRE_CODEC_HAD8_GATHER = WireCodecSpec.from_codec_expr(OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT8), name="had8_gather", bits_per_elem=8.5)
+DEFAULT_TRANSFER_CODEC: CodecExpr = OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT6)
 
 class MemorySpace(str, Enum): REG = "reg"; SMEM = "sram"; HBM = "hbm"; UNIFIED = "unified"
 @dataclass(frozen=True)
@@ -126,7 +98,7 @@ ORTHO_INVARIANT_ENDPOINTS = frozenset({"rms_norm", "l2_norm", "dot_qk", "weight_
 class TileTransferEdge:
     edge_id: str; src: Placement; dst: Placement; num_rows: int; row_elems: int
     src_index_map: TileIndexMap = field(default_factory=TileIndexMap); dst_index_map: TileIndexMap = field(default_factory=TileIndexMap)
-    wire_codec: WireCodecSpec = WIRE_CODEC_HAD6_PK; monoid_kind: str = "overwrite"; alg_class: int = ALG_C0_COMM
+    codec: CodecExpr = DEFAULT_TRANSFER_CODEC; monoid_kind: str = "overwrite"; alg_class: int = ALG_C0_COMM
     aux_bytes_per_row: int = 0; compute_overlap_us: float = 0.0; preferred_chunks: int = 0
     transfer_mechanism: Optional[TransferMechanism] = None; sync_domain: Optional[SyncDomain] = None
     link_id: str = ""; tier: int = 0; depends_on: tuple[str, ...] = (); stream_depends_on: tuple[str, ...] = ()
@@ -136,7 +108,7 @@ class TileTransferEdge:
     interval: tuple[int, int] | None = None; scan_gain_mode: str = "scalar"; transition_transpose: bool = False
     effective_scalar_gain = property(lambda self: bool(self.is_block_scalar_gain and self.scan_gain_mode not in ("diag", "matrix_wy") and self.monoid_kind.lower() not in _C2_MATRIX_SCAN_MONOIDS))
     is_local_fusable = property(lambda self: self.src.node_id == self.dst.node_id and self.src.device_id == self.dst.device_id)
-    wire_bytes = property(lambda self: int(math.ceil(self.num_rows * self.row_elems * self.wire_codec.bytes_per_elem)) + self.num_rows * self.aux_bytes_per_row)
+    wire_bytes = property(lambda self: int(math.ceil(self.num_rows * self.row_elems * (effective_bpe(self.codec) / 8.0))) + self.num_rows * self.aux_bytes_per_row)
 
 def _adjoint_index_map(imap: TileIndexMap) -> TileIndexMap:
     swap = {TileIndexMapKind.GATHER: TileIndexMapKind.SCATTER, TileIndexMapKind.SCATTER: TileIndexMapKind.GATHER}
@@ -180,10 +152,7 @@ def adjoint_collective_op(op_kind: str, *, root_rank: int | None = None, scan_di
 # 3. InterconnectFabric, Max-Flow Routing, & Hierarchical Decomposition
 
 def _resolve_fabric_dma_caps(fabric: "InterconnectFabric", dma_caps: Optional[DmaDriverCaps] = None) -> DmaDriverCaps:
-    if isinstance(dma_caps, DmaDriverCaps): return dma_caps
-    if getattr(fabric, "dma_caps", None) is not None: return fabric.dma_caps  # type: ignore[return-value]
-    profs = [resolve_transport_profile(int(round(max(0.05, float(lk.effective_bw_gbs())) * 8e9)), lk.transport) for lk in fabric.links]
-    return DmaDriverCaps.from_transport_profiles(profs) if profs else DmaDriverCaps()
+    return DmaDriverCaps.resolve(dma_caps, fabric=fabric)
 
 def _ep(lk: InterconnectLink, use_dev: bool, is_dst: bool = False) -> Any:
     n, d = (lk.dst_node, lk.dst_device) if is_dst else (lk.src_node, lk.src_device)
@@ -303,10 +272,10 @@ class InterconnectFabric:
 @dataclass(frozen=True)
 class ClusterCollectiveSpec:
     world_size: int; rank: int; group_name: str; transport: str; alg_op: AlgebraicOp
-    wire_codec: WireCodecSpec = WIRE_CODEC_HAD6_PK; link_bw_gbs: float = 56.0; link_latency_us: float = 2.5; pipeline_tiles: int = 0
+    codec: CodecExpr = DEFAULT_TRANSFER_CODEC; link_bw_gbs: float = 56.0; link_latency_us: float = 2.5; pipeline_tiles: int = 0
 @dataclass(frozen=True)
 class CollectiveStageToken:
-    token_id: str; group_name: str; tile_id: int; slot_id: int; wire_codec: WireCodecSpec
+    token_id: str; group_name: str; tile_id: int; slot_id: int; codec: CodecExpr
     alg_class: int; red_op: int; wire_bytes: int; interval_lo: int = 0; interval_hi: int = 0
 @dataclass(frozen=True)
 class CollectiveOp: kind: str; token: CollectiveStageToken; overlapped_with_compute: bool = True
@@ -352,6 +321,9 @@ class CollectiveStagePlan:
     all_peer_masks: tuple[int, ...] = (); all_rx_row_offsets: tuple[int, ...] = (); all_tx_row_offsets: tuple[int, ...] = ()
     flow_slices: tuple[StageFlowSlice, ...] = (); root_rank: int = 0; src_rank: int = 0; dst_rank: int = 1; wire_codec: str = "bf16"
     sync_contract: InterDieSyncContract = InterDieSyncContract()
+    strip_axis: str = "row"
+    producer_fused: bool = False
+    chain_to_stage: int = -1
 @dataclass(frozen=True)
 class CollectiveExecutionPlan:
     stages: tuple[CollectiveStagePlan, ...]; est_us: float; bottleneck_node_id: int; strip_count: int
@@ -359,6 +331,35 @@ class CollectiveExecutionPlan:
     in_bytes: int = 0; out_bytes: int = 0; elem_bytes: int = 2; row_bytes: int = 0; wire_codec: str = "bf16"
     sync_contract: InterDieSyncContract = InterDieSyncContract()
     rank_row_counts: tuple[int, ...] = ()
+
+@dataclass(frozen=True)
+class CrossingEpilogueFusion:
+    transfer_op_id: str; out_edge: str
+    res_in_edge: str | None = None; res_out_edge: str | None = None; res_op_id: str | None = None
+    emit_res_out: bool = False; norm_gamma_edge: str | None = None; norm_op_id: str | None = None
+    norm_cols: int = 0; norm_eps: float = 1e-6; est_saved_us: float = 0.0
+
+@dataclass(frozen=True)
+class OpConcurrencyPlan:
+    op_id: str; stream_id: int = 0; barrier_before: bool = False; self_sync_prev: bool = False
+    wait_streams: tuple[int, ...] = (); edge_reads: tuple[str, ...] = (); edge_writes: tuple[str, ...] = ()
+    absorbed_into: str | None = None
+
+@dataclass(frozen=True)
+class OuterAxisFissionPlan:
+    enabled: bool; fission_factor: int; outer_extent: int; slice_extents: tuple[int, ...]
+    working_set_bytes: int; cache_cap_bytes: int; cache_bw_gbs: float
+    baseline_us: float; pipelined_us: float; speedup: float
+    stage_transfer_ids: tuple[str, ...] = (); reason: str = ""
+
+@dataclass(frozen=True)
+class DagExecutionSchedule:
+    op_plans: Mapping[str, OpConcurrencyPlan]
+    crossing_fusions: Mapping[str, CrossingEpilogueFusion]
+    absorbed_ops: Mapping[str, str]
+    concurrent_overlaps: int
+    fission_plan: OuterAxisFissionPlan | None = None
+    total_est_saved_us: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -595,11 +596,11 @@ def solve_collective_execution_plan(
     *, rows: int, cols: int, elem_bytes: int, wire_ratio: float, is_packed_wire: bool, grid_row: int,
     producer_compute_us: float, fabric: InterconnectFabric, participants: Sequence[Placement], rank: int = 0,
     node_arches: Optional[Mapping[int, NodeArch]] = None, dma_caps: Optional[DmaDriverCaps] = None,
-    remaining_ring_slots: int = 1024, allow_factorize: bool = True, allow_strips: bool = True,
+    remaining_ring_slots: int = 1024,
     pages_per_frame_override: Optional[int] = None, producer_k: int = 0, producer_bpe: float = 8.5,
     collective_kind: str = "allreduce", root_rank: int = 0, src_rank: int = 0, dst_rank: int = 1,
-    in_bytes: Optional[int] = None, out_bytes: Optional[int] = None, forced_strip_count: Optional[int] = None,
-    wire_codec: str = "bf16",
+    in_bytes: Optional[int] = None, out_bytes: Optional[int] = None,
+    wire_codec: str = "bf16", grid_col: int = 1, producer_fused_stage0: bool = False,
 ) -> CollectiveExecutionPlan:
     """Backend-agnostic AOT collective & streaming-tile polytope solver for any world size W >= 2."""
     ck, wc_norm = str(collective_kind or "allreduce").strip().lower(), str(wire_codec or "bf16").strip().lower()
@@ -613,7 +614,25 @@ def solve_collective_execution_plan(
     raw_shares = [max(1e-6, float(fabric.node_share(nid))) for nid in pn]
     has_hetero_shares = bool(getattr(fabric, "node_shares", ())) and (max(raw_shares) - min(raw_shares) > 1e-6)
     rank_row_counts = tuple(allocate_heterogeneous_blocks_minmax(raw_shares, [max(1, int(rows))] * ws, max(1, int(rows)))) if (ws > 1 and rows > 0 and has_hetero_shares) else tuple([max(1, int(rows) // max(1, ws))] * ws if ws > 0 else ())
-    _plan = lambda sts, eu, bn, sc, kind: CollectiveExecutionPlan(sts, eu, bn, sc, tuple(pn), kind, ws, tot_in_b, tot_out_b, eb, row_bytes_v, wire_codec=wc_norm, sync_contract=stage_sync, rank_row_counts=rank_row_counts)
+    def _annotate_stages(sts: tuple[CollectiveStagePlan, ...], base_us: float) -> tuple[tuple[CollectiveStagePlan, ...], float]:
+        if not sts: return sts, base_us
+        out_l = list(sts)
+        kick_save = float(my_arch.launch_alpha_us) if my_arch is not None else 2.0
+        saved = 0.0
+        if producer_fused_stage0 and out_l[0].tx_row_offset == 0 and any(fs.src_rank == my_r for fs in out_l[0].flow_slices):
+            out_l[0] = replace(out_l[0], producer_fused=True)
+        for i in range(len(out_l) - 1):
+            sa, sb = out_l[i], out_l[i + 1]
+            sa_rx = any(fs.dst_rank == my_r for fs in sa.flow_slices)
+            sb_tx = any(fs.src_rank == my_r for fs in sb.flow_slices)
+            if sa_rx and sb_tx and sa.row_offset == sb.tx_row_offset and sa.shard_bytes == sb.shard_bytes and sa.wire_codec == sb.wire_codec and sa.shard_pages == sb.tx_pages:
+                out_l[i] = replace(sa, chain_to_stage=i + 1)
+                saved += kick_save
+        return tuple(out_l), round(max(0.0, base_us - saved), 4)
+    my_arch = None
+    def _plan(sts: tuple[CollectiveStagePlan, ...], eu: float, bn: int, sc: int, kind: str) -> CollectiveExecutionPlan:
+        ann_sts, ann_us = _annotate_stages(sts, eu)
+        return CollectiveExecutionPlan(ann_sts, ann_us, bn, sc, tuple(pn), kind, ws, tot_in_b, tot_out_b, eb, row_bytes_v, wire_codec=wc_norm, sync_contract=stage_sync, rank_row_counts=rank_row_counts)
     if ws <= 1 or rows <= 0 or cols <= 0: return _plan((), 0.0, pn[0] if pn else 0, 1, ck)
     caps = _resolve_fabric_dma_caps(fabric, dma_caps)
     pbytes, bstride, gslots, mstrips, rem_sl0 = max(1, int(caps.page_bytes)), max(1, int(caps.bulk_stride_pages)), max(1, int(caps.gen_slots)), max(1, int(caps.max_row_strips)), max(0, int(remaining_ring_slots))
@@ -662,24 +681,29 @@ def solve_collective_execution_plan(
             if not (peps := tuple(p_eps[pr] for pr in prs if p_eps[pr] != p_eps[sr])): return None
             lscache[(sr, prs)] = extract_link_summary_from_cluster(cluster, p_eps[sr], peps)
         return lscache[(sr, prs)]
-    def _route(sr: int, prs: tuple[int, ...], ppf: int, mp: int) -> tuple[dict[str, int], ...]:
-        if mp == 0 or not prs or ppf <= 0: return ()
-        sep, pset, oe, rel = p_eps[sr], set(pn), [], False
-        for pr in prs:
-            paths = fabric.max_flow_paths([sep], [p_eps[pr]], max_hops=3, forbidden_nodes=forbidden_relays, include_intra_node=use_dev)
-            if not paths or (tbw := sum(bw for _, bw in paths)) <= 0.0: return ()
-            rel = rel or any(len(pth) > 1 or any(lk.dst_node not in pset for lk in pth[:-1]) for pth, _ in paths)
-            ap = 0
-            for pi, (pth, bw) in enumerate(paths):
-                if (cnt := (ppf - ap) if pi + 1 == len(paths) else max(0, min(ppf - ap, int(round(ppf * (bw / tbw)))))) > 0:
-                    oe.append({"dst_rank": int(pr), "relay_node": int(pth[0].dst_node) if len(pth) > 1 else 0, "page_start": ap, "page_count": cnt}); ap += cnt
-        return tuple(oe) if rel else ()
+    def _project_route_edges(fslices: Sequence[StageFlowSlice], sr: int, mp: int) -> tuple[dict[str, int], ...]:
+        """Project 4-page-aligned ``route_edges`` directly from ``StageFlowSlice``s (single source of truth)."""
+        if mp == 0 or not fslices:
+            return ()
+        mine = [fs for fs in fslices if fs.src_rank == sr]
+        if not mine or not any(len(fs.path_ranks) > 2 for fs in mine):
+            return ()
+        return tuple(
+            {
+                "dst_rank": int(fs.dst_rank),
+                "relay_node": int(pn[fs.path_ranks[1]]) if len(fs.path_ranks) > 2 else 0,
+                "page_start": int(fs.page_start),
+                "page_count": int(fs.page_count),
+            }
+            for fs in mine
+            if fs.page_count > 0
+        )
     bpp_wc = resolve_wire_page_spec(wc_norm, page_bytes=pbytes)[0] if is_comp_wc else 0
     def _strip_aligned_comp_pages(sr_v: int, s_v: int) -> int:
         tot_b_v = max(1, (max(1, int(sr_v)) * max(1, int(cols))) // 64)
         bps_v = max(1, tot_b_v // max(1, int(s_v)))
         return max(1, int(s_v)) * max(1, (bps_v + bpp_wc - 1) // bpp_wc)
-    def _solve_st(pms: Sequence[int], sr: int, sg: int, sc: float, allow_s: bool, asl: int, eppf: Optional[int] = None, efb: Optional[float] = None, forced_s: Optional[int] = None) -> tuple[int, int, int, float, int]:
+    def _solve_st(pms: Sequence[int], sr: int, sg: int, sc: float, enable_s: bool, asl: int, eppf: Optional[int] = None, efb: Optional[float] = None, sg_col: int = 1) -> tuple[int, int, int, float, int, str]:
         fb = max(1.0, float(efb)) if efb is not None else max(1.0, float(sr) * float(cols) * float(wire_ratio))
         ppf = max(1, int(eppf)) if eppf is not None else max(1, int(math.ceil(fb / float(pbytes))))
         bye, max_h, min_h, max_p, max_emp, min_mh, min_mp, cohs = False, 0, 0, 0, 0, float("inf"), float("inf"), set()
@@ -690,7 +714,7 @@ def solve_collective_execution_plan(
             if (ls := _get_ls(u, pu)) is not None:
                 max_h, min_h, max_p, max_emp = max(max_h, int(ls.max_hop)), max(min_h, int(ls.min_hop)), max(max_p, int(ls.n_peers)), max(max_emp, int(ls.extra_mp_hops))
                 min_mh, min_mp = min(min_mh, max(1e-6, float(ls.min_hop_bw_gbs))), min(min_mp, max(1e-6, float(ls.mp_bw_gbs)))
-        if max_p == 0: return (TRANSPORT_DIRECT_RING, 1, 0, round(sc, 4), 0)
+        if max_p == 0: return (TRANSPORT_DIRECT_RING, 1, 0, round(sc, 4), 0, "row")
         min_mh = min_mh if math.isfinite(min_mh) else min((float(lk.effective_bw_gbs()) for lk in fabric.links), default=1.0)
         min_mp, cw = (min_mp if math.isfinite(min_mp) else min_mh), 0.0
         for u in range(ws):
@@ -712,35 +736,46 @@ def solve_collective_execution_plan(
             if lab or lba:
                 ea, eb_ = [p_eps[r] for r in ca], [p_eps[r] for r in cb]
                 cw = max(cw, (lab * fb) / (max(1e-6, _cflow(ea, eb_)) * 1e3), (lba * fb) / (max(1e-6, _cflow(eb_, ea)) * 1e3))
-        def _eval_s(s: int) -> tuple[float, int]:
-            ep_s = _strip_aligned_comp_pages(sr, s) if (is_comp_wc and s > 1 and sr % s == 0 and (cols % 64) == 0) else ppf
-            fb_s = float(ep_s * pbytes) if (is_comp_wc and s > 1 and sr % s == 0 and (cols % 64) == 0) else fb
+        def _eval_s(s: int, axis: str = "row") -> tuple[float, int]:
+            comp_div = (sr % s == 0) if axis == "row" else (cols % (s * 64) == 0)
+            ep_s = _strip_aligned_comp_pages(sr, s) if (is_comp_wc and s > 1 and comp_div and (cols % 64) == 0) else ppf
+            fb_s = float(ep_s * pbytes) if (is_comp_wc and s > 1 and comp_div and (cols % 64) == 0) else fb
             mp_s, _ = solve_multipath_flow(caps, max(1, ep_s // s), min_h, min_mh, min_mp, max_emp)
             cw_s = cw * (fb_s / max(1.0, fb))
             wus = max(fb_s / (max(1e-6, min_mp if mp_s else min_mh) * 1e3), cw_s if mp_s else cw_s * (min_mp / max(1e-6, min_mh)))
             doms, die_fence_us = max(1, int(my_df.coherence_domains)), float(my_df.cross_die_fence_us)
             die_pen = (s * die_fence_us + (die_fence_us if (s > 1 and (s % doms) != 0) else 0.0)) if doms > 1 else 0.0
             return (max(sc + wus / s, sc / s + wus) if (sc > 0.0 and s > 1) else (sc + wus)) + (max_h + (max_emp if mp_s else 0)) * float(caps.hop_alpha_us) + s * float(caps.doorbell_alpha_us) + 0.05 * (s - 1) + die_pen, int(mp_s)
-        bu, bmp = _eval_s(1); bm, bs, bsl = TRANSPORT_DIRECT_RING, 1, gslots if asl >= gslots else 0
-        if bye or asl < gslots or (is_packed_wire and not is_comp_wc): return (bm, bs, bmp, round(bu, 4), bsl)
-        if is_comp_wc:
-            cand_s = [1] + ([s for s in range(2, min(mstrips, int(sg), int(sr)) + 1) if sg % s == 0 and sr % s == 0 and (cols % 64) == 0 and (_strip_aligned_comp_pages(sr, s) // s) >= 4 and gslots * s * max(1, ws - 1) * 6 <= asl * max(1, ws - 1) and gslots * s <= asl] if allow_s and sg >= 2 else [])
-        else:
-            strip_align = min(4, bstride)
-            cand_s = [1] + ([s for s in range(2, min(mstrips, int(sg), ppf) + 1) if sg % s == 0 and ppf % s == 0 and (ppf // s) >= 8 and (ppf // s) % strip_align == 0 and gslots * s <= asl] if allow_s and sg >= 2 else [])
-        if forced_s is not None:
-            fs = int(forced_s); cand_s = [fs] if fs in cand_s else [max((s for s in cand_s if s <= fs), default=1)]; bu = float("inf")
-        for s in cand_s:
-            if (ev := _eval_s(s))[0] < bu - 1e-9: bu, bm, bs, bmp, bsl = ev[0], TRANSPORT_DIRECT_RING, int(s), ev[1], gslots * int(s)
-        return (bm, bs, bmp, round(bu, 4), bsl)
-    def _mk(idx: int, role: str, all_pms: Sequence[int], all_rx: Sequence[int], all_tx: Sequence[int], rcnt: int, skip: int, res: tuple[int, int, int, float, int], src_s: int, own_s: int, dfin: bool, *, eppf: Optional[int] = None, st_ck: str = "allreduce", shard_b_ov: Optional[int] = None, tx_pages_ov: Optional[int] = None, flow_pairs_ov: Optional[Sequence[tuple[int, int, int]]] = None) -> CollectiveStagePlan:
-        tm, sc, mp, est, sl = res; pm, roff, tx = int(all_pms[my_r]), int(all_rx[my_r]), int(all_tx[my_r])
+        bu, bmp = _eval_s(1, "row"); bm, bs, bsl, baxis = TRANSPORT_DIRECT_RING, 1, gslots if asl >= gslots else 0, "row"
+        if bye or asl < gslots or (is_packed_wire and not is_comp_wc): return (bm, bs, bmp, round(bu, 4), bsl, baxis)
+        is_low_db = float(caps.doorbell_alpha_us) <= 0.05
+        min_comp_pps = 1 if is_low_db else 4
+        min_raw_pps = 1 if is_low_db else 8
+        strip_align = 1 if is_low_db else min(4, bstride)
+        cand_pairs: list[tuple[int, str]] = [(1, "row")]
+        if enable_s:
+            if sg >= 2:
+                if is_comp_wc:
+                    cand_pairs.extend((s, "row") for s in range(2, min(mstrips, int(sg), int(sr)) + 1) if sg % s == 0 and sr % s == 0 and (cols % 64) == 0 and (_strip_aligned_comp_pages(sr, s) // s) >= min_comp_pps and gslots * s * 6 <= asl and gslots * s <= asl)
+                else:
+                    cand_pairs.extend((s, "row") for s in range(2, min(mstrips, int(sg), ppf) + 1) if sg % s == 0 and ppf % s == 0 and (ppf // s) >= min_raw_pps and (ppf // s) % strip_align == 0 and gslots * s <= asl)
+            if sg_col >= 2 and (sr == 1 or sg == 1):
+                if is_comp_wc:
+                    cand_pairs.extend((s, "col") for s in range(2, min(mstrips, int(sg_col)) + 1) if sg_col % s == 0 and cols % (s * 64) == 0 and (_strip_aligned_comp_pages(sr, s) // s) >= min_comp_pps and gslots * s * 6 <= asl and gslots * s <= asl)
+                else:
+                    cand_pairs.extend((s, "col") for s in range(2, min(mstrips, int(sg_col), ppf) + 1) if sg_col % s == 0 and cols % (s * 4) == 0 and ppf % s == 0 and (ppf // s) >= min_raw_pps and (ppf // s) % strip_align == 0 and gslots * s <= asl)
+        for s, ax in cand_pairs:
+            if (ev := _eval_s(s, ax))[0] < bu - 1e-9: bu, bm, bs, bmp, bsl, baxis = ev[0], TRANSPORT_DIRECT_RING, int(s), ev[1], gslots * int(s), ax
+        return (bm, bs, bmp, round(bu, 4), bsl, baxis)
+    def _mk(idx: int, role: str, all_pms: Sequence[int], all_rx: Sequence[int], all_tx: Sequence[int], rcnt: int, skip: int, res: tuple[int, int, int, float, int, str], src_s: int, own_s: int, dfin: bool, *, eppf: Optional[int] = None, st_ck: str = "allreduce", shard_b_ov: Optional[int] = None, tx_pages_ov: Optional[int] = None, flow_pairs_ov: Optional[Sequence[tuple[int, int, int]]] = None) -> CollectiveStagePlan:
+        tm, sc, mp, est, sl, s_ax = res; pm, roff, tx = int(all_pms[my_r]), int(all_rx[my_r]), int(all_tx[my_r])
         prs = tuple(r for r in range(ws) if r != my_r and (pm == 0 or ((pm >> r) & 1) != 0))
         sh_b = int(shard_b_ov) if shard_b_ov is not None else max(1, int(round(rcnt * cols * float(wire_ratio))))
-        ppf = _strip_aligned_comp_pages(rcnt, sc) if (is_comp_wc and sc > 1 and rcnt % sc == 0 and (cols % 64) == 0) else (max(1, int(eppf)) if eppf is not None else max(1, (sh_b + pbytes - 1) // pbytes))
+        comp_div = (rcnt % sc == 0) if s_ax == "row" else (cols % (sc * 64) == 0)
+        ppf = _strip_aligned_comp_pages(rcnt, sc) if (is_comp_wc and sc > 1 and comp_div and (cols % 64) == 0) else (max(1, int(eppf)) if eppf is not None else max(1, (sh_b + pbytes - 1) // pbytes))
         fpairs = tuple(flow_pairs_ov) if flow_pairs_ov is not None else tuple((u, v, 0) for u in range(ws) for v in range(ws) if u != v and (int(all_pms[u]) == 0 or ((int(all_pms[u]) >> v) & 1) != 0))
         fslices = _build_stage_flow_slices(fabric, p_eps, fpairs, shard_pages=ppf, strip_count=sc, multipath=mp, stage_idx=idx, use_dev=use_dev)
-        return CollectiveStagePlan(idx, role, pm, roff, rcnt, skip, sc, tm, mp, _route(my_r, prs, ppf, mp), est, tx, src_s, own_s, dfin, sl, st_ck, sh_b, ppf, int(tx_pages_ov) if tx_pages_ov is not None else ppf, tuple(int(x) for x in all_pms), tuple(int(x) for x in all_rx), tuple(int(x) for x in all_tx), fslices, int(root_rank) % ws, int(src_rank) % ws, int(dst_rank) % ws, wc_norm, stage_sync)
+        return CollectiveStagePlan(idx, role, pm, roff, rcnt, skip, sc, tm, mp, _project_route_edges(fslices, my_r, mp), est, tx, src_s, own_s, dfin, sl, st_ck, sh_b, ppf, int(tx_pages_ov) if tx_pages_ov is not None else ppf, tuple(int(x) for x in all_pms), tuple(int(x) for x in all_rx), tuple(int(x) for x in all_tx), fslices, int(root_rank) % ws, int(src_rank) % ws, int(dst_rank) % ws, wc_norm, stage_sync, strip_axis=s_ax)
     fmask, ppf_ov = (1 << ws) - 1, (max(1, int(pages_per_frame_override)) if pages_per_frame_override is not None else None)
     def _sh_spec(sh_b: int, div_rows: int = 0) -> tuple[int, float]:
         ep = (max(1, ppf_ov // max(1, div_rows)) if div_rows > 0 else ppf_ov) if ppf_ov is not None else _wire_codec_shard_pages(sh_b, eb, wc_norm, pbytes)
@@ -769,20 +804,20 @@ def solve_collective_execution_plan(
             "reducescatter": (tot_out_b if tot_in_b >= ws * tot_out_b else max(1, tot_in_b // ws), ws, [fmask] * ws, False, "scatter"),
             "allgather": (tot_in_b if tot_out_b >= ws * tot_in_b else max(1, tot_out_b // ws), 1, [fmask] * ws, False, "all"),
             "all_to_all": (max(1, min(tot_in_b, tot_out_b) // ws), ws, [fmask] * ws, False, "scatter"),
-            "broadcast": (max(1, min(tot_in_b, tot_out_b)), 1, [fmask if u == rr else ((1 << u) | (1 << rr)) for u in range(ws)], bool(allow_strips), "bcast"),
-            "p2p": (max(1, min(tot_in_b, tot_out_b)), 1, [((1 << sr_p) | (1 << dr_p)) if u in (sr_p, dr_p) else (1 << u) for u in range(ws)], bool(allow_strips), "p2p"),
+            "broadcast": (max(1, min(tot_in_b, tot_out_b)), 1, [fmask if u == rr else ((1 << u) | (1 << rr)) for u in range(ws)], True, "bcast"),
+            "p2p": (max(1, min(tot_in_b, tot_out_b)), 1, [((1 << sr_p) | (1 << dr_p)) if u in (sr_p, dr_p) else (1 << u) for u in range(ws)], True, "p2p"),
         }
         if ck not in _non_ar: raise ValueError(f"Unsupported collective_kind={collective_kind!r}")
-        sh_b, tx_mul, pms_c, st_allow_s, mode = _non_ar[ck]; sh_p, wire_fb = _sh_spec(sh_b)
+        sh_b, tx_mul, pms_c, st_enable_s, mode = _non_ar[ck]; sh_p, wire_fb = _sh_spec(sh_b)
         fpairs_c = [(u, v, v * sh_p if mode == "scatter" else 0) for u in range(ws) for v in range(ws) if u != v] if mode in ("scatter", "all") else ([(rr, v, 0) for v in range(ws) if v != rr] if mode == "bcast" else ([] if sr_p == dr_p else [(sr_p, dr_p, 0)]))
-        res = _solve_st(pms_c, rows, max(1, int(grid_row)), comp_us, st_allow_s, rem_sl0, sh_p, wire_fb, forced_strip_count)
+        res = _solve_st(pms_c, rows, max(1, int(grid_row)), comp_us, st_enable_s, rem_sl0, sh_p, wire_fb, sg_col=max(1, int(grid_col)))
         return _plan((_mk(0, "flat", pms_c, [0] * ws, [0] * ws, int(rows), 0, res, -1, -1, True, eppf=sh_p, st_ck=ck, shard_b_ov=sh_b, tx_pages_ov=tx_mul * sh_p, flow_pairs_ov=fpairs_c),), round(res[3], 4), int(bn_nid), res[1], ck)
-    best, can_fact = None, allow_factorize and (is_comp_wc or not is_packed_wire) and forced_strip_count is None
+    best, can_fact = None, (is_comp_wc or not is_packed_wire)
     for chain in (_enumerate_divisor_chains(ws, max_depth=3) if can_fact else [()]):
         if not chain:
             sh_b_f = max(1, min(tot_in_b, tot_out_b)) if in_bytes is not None else max(1, int(rows * cols * eb))
             ep_f, wire_fb_f = _sh_spec(sh_b_f)
-            res = _solve_st([fmask] * ws, rows, max(1, int(grid_row)), comp_us, bool(allow_strips), rem_sl0, ep_f, wire_fb_f, forced_strip_count)
+            res = _solve_st([fmask] * ws, rows, max(1, int(grid_row)), comp_us, True, rem_sl0, ep_f, wire_fb_f, sg_col=max(1, int(grid_col)))
             cand = _plan((_mk(0, "flat", [fmask] * ws, [0] * ws, [0] * ws, int(rows), 0, res, -1, -1, True, eppf=ep_f, st_ck="allreduce", shard_b_ov=sh_b_f),), round(res[3], 4), int(bn_nid), res[1], "allreduce")
             if best is None or cand.est_us < best.est_us - 1e-9: best = cand
             continue
@@ -805,7 +840,9 @@ def solve_collective_execution_plan(
         def _run_stage(role: str, pm: Sequence[int], rx: Sequence[int], tx: Sequence[int], sh_r: int, skip: int, ss: int, os_i: int, dfin: bool) -> None:
             nonlocal rsl, cus
             sh_b = max(1, int(sh_r) * int(cols) * eb); ep, wfb = _sh_spec(sh_b, int(rows) // max(1, sh_r))
-            res = _solve_st(pm, sh_r, 1, 0.0, False, rsl, ep, wfb); rsl, cus = max(0, rsl - res[4]), cus + res[3]
+            is_s0 = len(stages) == 0
+            res = _solve_st(pm, sh_r, max(1, int(grid_row)) if is_s0 else 1, comp_us if is_s0 else 0.0, is_s0, rsl, ep, wfb, sg_col=max(1, int(grid_col)) if is_s0 else 1)
+            rsl, cus = max(0, rsl - res[4]), cus + res[3]
             stages.append(_mk(len(stages), role, pm, rx, tx, sh_r, skip, res, ss, os_i, dfin, eppf=ep, st_ck="allreduce", shard_b_ov=sh_b))
         for li, gl in enumerate(chain):
             sh, nr, ss, os_i = srl[li + 1], (gl - 1 if gl % 2 == 0 else gl), pout, pout
@@ -827,7 +864,7 @@ def solve_collective_execution_plan(
                 rx = [tx[u] if (p := _round_robin_partner(gl, ri, rg[li][u][1])) is None else (rb[li][u] + p * sh) for u in range(ws)]
                 bye = _round_robin_partner(gl, ri, rg[li][my_r][1]) is None
                 _run_stage("all_gather", _rms(li, gl, ri), rx, tx, sh, 0 if bye else 2, -1, -1, not bye)
-        if best is None or (cand := _plan(tuple(stages), round(comp_us + cus, 4), int(bn_nid), 1, "allreduce")).est_us < best.est_us - 1e-9: best = cand
+        if best is None or (cand := _plan(tuple(stages), round(cus, 4), int(bn_nid), stages[0].strip_count if stages else 1, "allreduce")).est_us < best.est_us - 1e-9: best = cand
     if can_fact and ws >= 3 and any(dir_bw.get((p_eps[u], p_eps[v]), 0.0) <= 0.0 for u in range(ws) for v in range(ws) if u != v):
         r_dir_bw = {(u, v): dir_bw[(p_eps[u], p_eps[v])] for u in range(ws) for v in range(ws) if u != v and dir_bw.get((p_eps[u], p_eps[v]), 0.0) > 0.0}
         if (l_phases := _laminar_1hop_phases(ws, r_dir_bw)):
@@ -843,14 +880,15 @@ def solve_collective_execution_plan(
                         if my_r in (u, v): my_skip = 0
                     else:
                         fp_p.append((u, v, 0) if md == "u2v" else (v, u, 0))
-                res_p = _solve_st(pm_p, rows, 1, 0.0, False, l_rsl, ep_l, wfb_l)
+                is_s0 = pi == 0
+                res_p = _solve_st(pm_p, rows, max(1, int(grid_row)) if is_s0 else 1, comp_us if is_s0 else 0.0, is_s0, l_rsl, ep_l, wfb_l, sg_col=max(1, int(grid_col)) if is_s0 else 1)
                 l_rsl, l_cus = max(0, l_rsl - res_p[4]), l_cus + res_p[3]
                 l_stages.append(_mk(pi, "cut_exchange", pm_p, [0] * ws, [0] * ws, int(rows), my_skip, res_p, last_w[my_r], last_w[my_r], pi + 1 == len(l_phases), eppf=ep_l, st_ck="allreduce", shard_b_ov=sh_b_l, flow_pairs_ov=fp_p))
                 for u, v, md in matching:
                     if md == "sym": last_w[u] = last_w[v] = pi
                     elif md == "v2u": last_w[u] = pi
                     else: last_w[v] = pi
-            if best is None or (cand_l := _plan(tuple(l_stages), round(comp_us + l_cus, 4), int(bn_nid), 1, "allreduce")).est_us < best.est_us - 1e-9: best = cand_l
+            if best is None or (cand_l := _plan(tuple(l_stages), round(l_cus, 4), int(bn_nid), l_stages[0].strip_count if l_stages else 1, "allreduce")).est_us < best.est_us - 1e-9: best = cand_l
     assert best is not None
     return best
 
@@ -877,9 +915,9 @@ def solve_mixed_stratum_tp_plan(
     streaming reduction), comparing against uniform TP across all ``W`` ranks.
     """
     from .codec_algebra import (
-        HomomorphismClass, codec_expr_structure, codec_expr_to_wire_codec_name,
-        effective_bpe, price_chain_homomorphic_flow, solve_compositional_codec_dp,
-        term_homomorphic_classes,
+        HomomorphismClass, codec_expr_structure, codec_expr_tag,
+        effective_bpe, price_chain_homomorphic_flow, select_by_cost_vector,
+        solve_compositional_codec_dp, term_homomorphic_classes,
     )
     ws, pn = len(participants), tuple(int(p.node_id) for p in participants)
     arches = {**dict(getattr(fabric, "node_arches", None) or {}), **({int(kk): vv for kk, vv in node_arches.items()} if node_arches else {})}
@@ -899,23 +937,19 @@ def solve_mixed_stratum_tp_plan(
     S = len(interval_terms)
     out_elems = max(64, int(m) * int(n))
 
-    def _pick_stratum_wire_codec(term_codec: Any, is_hom: bool) -> tuple[str, float]:
-        if not is_hom or max_wire_kl <= 0.0:
-            return ("bf16", float(elem_bytes))
-        wlink = DirectedLink(0, 1, 1, link_bw, link_lat)
-        fr = solve_compositional_codec_dp(wlink, depth_L=1, m=1, n=out_elems, k=64, op_chain=op_chain or None)
-        best_wc, best_r, best_t = "bf16", float(elem_bytes), math.inf
-        for pt in fr:
-            if float(pt.kl) <= max_wire_kl + 1e-12 and not codec_expr_structure(pt.expr).requires_aot:
-                nm = codec_expr_to_wire_codec_name(pt.expr)
-                if pt.time_us < best_t:
-                    best_t, best_wc, best_r = pt.time_us, nm, max(0.25, float(pt.bpe) / 8.0)
-        return (best_wc, best_r)
+    wlink = DirectedLink(0, 1, 1, link_bw, link_lat)
+    _link_fr = solve_compositional_codec_dp(wlink, depth_L=1, m=1, n=out_elems, k=64, op_chain=op_chain or None)
 
     stratum_meta: list[tuple[str, int, Any, bool, str, float, CodecStructure]] = []
     for t, hcls in interval_terms:
         is_hom = bool(t.is_hadamard or hcls == HomomorphismClass.FRAME_EQUIVARIANT)
-        wc_s, wr_s = _pick_stratum_wire_codec(t.codec, is_hom)
+        kl_cap = float(max_wire_kl) if (is_hom and max_wire_kl > 0.0) else 1e-4
+        feas = [pt for pt in _link_fr if float(pt.kl) <= kl_cap + 1e-12 and not codec_expr_structure(pt.expr).requires_aot]
+        chosen = select_by_cost_vector(
+            feas or _link_fr,
+            lambda pt: (float(pt.time_us), float(pt.kl), float(pt.bpe)),
+        )
+        wc_s, wr_s = codec_expr_tag(chosen.expr), max(0.25, float(chosen.bpe) / 8.0)
         stratum_meta.append((t.name, int(t.width), t.codec, is_hom, wc_s, wr_s, codec_expr_structure(t.codec)))
 
     # Evaluate uniform baseline: all W ranks run every stratum sequentially and reduce over W ranks
@@ -923,8 +957,11 @@ def solve_mixed_stratum_tp_plan(
         derive_local_linear_cost(ref_arch, st_s, int(m), int(n), max(1, int(math.ceil(kw / max(1, ws)))), basis_hoisted=is_h).time_us
         for _, kw, _, is_h, _, _, st_s in stratum_meta
     )
-    uni_wc = "bf16" if any(not is_h for _, _, _, is_h, _, _, _ in stratum_meta) else stratum_meta[0][4]
-    uni_wr = float(elem_bytes) if uni_wc == "bf16" else stratum_meta[0][5]
+    if any(not is_h for _, _, _, is_h, _, _, _ in stratum_meta):
+        _uni_pt = select_by_cost_vector(_link_fr, lambda pt: (float(pt.kl), float(pt.time_us), float(pt.bpe)))
+        uni_wc, uni_wr = codec_expr_tag(_uni_pt.expr), max(0.25, float(_uni_pt.bpe) / 8.0)
+    else:
+        uni_wc, uni_wr = stratum_meta[0][4], stratum_meta[0][5]
     uni_cplan = solve_collective_execution_plan(
         rows=int(m), cols=int(n), elem_bytes=elem_bytes, wire_ratio=uni_wr, is_packed_wire=is_compressed_wire_codec(uni_wc),
         grid_row=max(1, (int(m) + 31) // 32), producer_compute_us=uni_comp, fabric=fabric, participants=participants,
@@ -988,281 +1025,16 @@ def solve_mixed_stratum_tp_plan(
     return StratumPlacementPlan(best_asgn, round(merge_us, 4), round(part_us, 4), round(uni_us, 4), use_part, speedup, ws)
 
 
-@dataclass(frozen=True)
-class StreamingSwitchRole:
-    node_id: int
-    role: str  # "compute" | "stream_reduce_switch"
-    compute_share: float
-    ff_cols: int
-    skip_own_add: int
-    bridged_groups: tuple[tuple[int, ...], ...] = ()
-
-
-@dataclass(frozen=True)
-class StreamingSwitchPlacement:
-    roles: tuple[StreamingSwitchRole, ...]
-    compute_nodes: tuple[int, ...]
-    switch_nodes: tuple[int, ...]
-    triad_groups: tuple[tuple[int, ...], ...]
-    wire_codec: str
-    hops: int
-    compute_us: float
-    comm_us: float
-    total_us: float
-    all_compute_us: float
-    speedup_vs_all_compute: float
-
-
-def solve_streaming_switch_placement(
-    *,
-    fabric: InterconnectFabric,
-    participants: Sequence[Placement],
-    node_arches: Mapping[int, NodeArch],
-    batch_m: int,
-    hidden_d: int,
-    ff_total: int,
-    weight_bpe: float = 2.25,
-    num_crossings: int = 35,
-    n_weight_mats: int = 3,
-    align_cols: int = 64,
-    dma_caps: Optional[DmaDriverCaps] = None,
-) -> StreamingSwitchPlacement:
-    """Automatically decide which nodes carry compute shards vs act as pure in-network
-    streaming-reduction switches (`role="stream_reduce_switch"`, `skip_own_add=1`).
-
-    Evaluates every non-empty compute subset `C <= V` over the live fabric graph `G = (V, E)`:
-    - Computes exact lockstep bandwidth/compute time for `C` (allocated proportionally to each
-      node's effective throughput, rounded to `align_cols`).
-    - Computes exact collective latency over `G`, recognizing when `S = V \\ C` bridges
-      disjoint compute triads/components via zero-compute in-network streaming reduction
-      (`skip_own_add=1`, pipelined across links, 2 hops across the switch) vs direct 1-hop
-      full-mesh exchange inside `C`.
-    - Selects `argmin_{C} (T_comp(C) + T_coll(G, C, V \\ C))` with zero hardcoded node types.
-    """
-    from .hardware_model import HwOperand, DmaDriverCaps as _Caps
-    pn = tuple(int(p.node_id) for p in participants)
-    ws = len(pn)
-    if ws < 1:
-        raise ValueError("solve_streaming_switch_placement requires at least 1 participant")
-    caps = dma_caps or _Caps()
-    is_bw_bound = int(batch_m) <= 8
-    node_cap: dict[int, float] = {}
-    for nid in pn:
-        na = node_arches[nid]
-        if is_bw_bound:
-            node_cap[nid] = max(1.0, float(na.total_dram_bw_gbs))
-        else:
-            i8_tf = float(na.mma_tflops(HwOperand.I8))
-            bf_tf = float(na.mma_tflops(HwOperand.BF16))
-            node_cap[nid] = max(1.0, i8_tf if i8_tf > 0.0 else bf_tf)
-
-    # Directed link bandwidth & latency map across participants
-    adj: dict[int, dict[int, tuple[float, float]]] = {u: {} for u in pn}
-    p_set = set(pn)
-    for lk in fabric.links:
-        u, v = int(lk.src_node), int(lk.dst_node)
-        if u not in p_set or v not in p_set or u == v:
-            continue
-        bw, lat = float(lk.effective_bw_gbs()), float(lk.latency_us)
-        for a, b in ((u, v), (v, u)):
-            prev_bw, prev_lat = adj[a].get(b, (0.0, 1e9))
-            adj[a][b] = (prev_bw + bw, min(prev_lat, lat))
-
-    def _components(nodes: Sequence[int]) -> list[tuple[int, ...]]:
-        ns = set(nodes)
-        seen: set[int] = set()
-        comps: list[tuple[int, ...]] = []
-        for u in nodes:
-            if u in seen:
-                continue
-            q, comp = [u], []
-            seen.add(u)
-            while q:
-                cur = q.pop(0)
-                comp.append(cur)
-                for nb in adj.get(cur, ()):
-                    if nb in ns and nb not in seen:
-                        seen.add(nb)
-                        q.append(nb)
-            comps.append(tuple(sorted(comp)))
-        return comps
-
-    def _shortest_hops(src: int, dst: int, allowed: set[int]) -> tuple[int, float, float]:
-        if src == dst:
-            return (0, float("inf"), 0.0)
-        q: list[tuple[int, int, float, float]] = [(src, 0, float("inf"), 0.0)]
-        best_h: dict[int, int] = {src: 0}
-        while q:
-            u, h, mbw, lat = q.pop(0)
-            for v, (ebw, elat) in adj.get(u, {}).items():
-                if v not in allowed:
-                    continue
-                nh = h + 1
-                if v == dst:
-                    return (nh, min(mbw, ebw), lat + elat)
-                if nh < best_h.get(v, 999):
-                    best_h[v] = nh
-                    q.append((v, nh, min(mbw, ebw), lat + elat))
-        return (999, 0.0, float("inf"))
-
-    # Payload per crossing: raw BF16 direct push when <= 64 KiB, had_slut2b compressed otherwise
-    raw_bytes = float(batch_m * hidden_d * 2)
-    wire_codec = "bf16" if raw_bytes <= 65536.0 else "had_slut2b"
-    wire_bytes = raw_bytes if wire_codec == "bf16" else float(batch_m * hidden_d) * (2.25 / 8.0)
-    work_per_crossing = (
-        float(n_weight_mats * hidden_d * ff_total) * (float(weight_bpe) / 8.0)
-        if is_bw_bound
-        else float(2 * n_weight_mats * batch_m * hidden_d * ff_total)
-    )
-    hop_base = max(float(caps.hop_alpha_us), 2.35)
-
-    def _eval_subset(c_nodes: tuple[int, ...]) -> Optional[StreamingSwitchPlacement]:
-        s_nodes = tuple(n for n in pn if n not in c_nodes)
-        c_set, v_set = set(c_nodes), set(pn)
-        tot_cap = sum(node_cap[n] for n in c_nodes)
-        if tot_cap <= 0.0:
-            return None
-        # Compute time per crossing (us): bytes / (GB/s * 1e3) or FLOPs / (TFLOP/s * 1e6)
-        comp_us_1 = (work_per_crossing / (tot_cap * 1e3)) if is_bw_bound else (work_per_crossing / (tot_cap * 1e6))
-        # Add small heterogeneous load-rounding overhead for align_cols quantization
-        shares: dict[int, float] = {n: (node_cap[n] / tot_cap if n in c_set else 0.0) for n in pn}
-        ff_alloc: dict[int, int] = {n: 0 for n in pn}
-        if len(c_nodes) == 1:
-            ff_alloc[c_nodes[0]] = int(ff_total)
-            comm_us_1, max_hops = 0.0, 0
-            triads = (c_nodes,)
-            bridged_map: dict[int, tuple[tuple[int, ...], ...]] = {u: () for u in s_nodes}
-        else:
-            rem = int(ff_total)
-            for idx, n in enumerate(c_nodes):
-                if idx + 1 == len(c_nodes):
-                    ff_alloc[n] = max(align_cols, rem)
-                else:
-                    cols_n = max(align_cols, int(round((ff_total * shares[n]) / align_cols)) * align_cols)
-                    cols_n = min(cols_n, max(align_cols, rem - align_cols * (len(c_nodes) - 1 - idx)))
-                    ff_alloc[n] = cols_n
-                    rem -= cols_n
-            # Actual bottleneck compute time after discrete col rounding
-            comp_us_1 = max(
-                ((float(n_weight_mats * hidden_d * ff_alloc[n]) * (float(weight_bpe) / 8.0)) / (node_cap[n] * 1e3))
-                if is_bw_bound
-                else ((float(2 * n_weight_mats * batch_m * hidden_d * ff_alloc[n])) / (node_cap[n] * 1e6))
-                for n in c_nodes
-            )
-            comps_c = _components(c_nodes)
-            triads = tuple(comps_c)
-            bridged_map = {}
-            if len(comps_c) > 1:
-                # Disjoint compute triads! Verify whether switch nodes in s_nodes bridge them
-                active_sw: list[int] = []
-                for sw in s_nodes:
-                    touched = tuple(comp for comp in comps_c if any(nb in comp for nb in adj.get(sw, ())))
-                    bridged_map[sw] = touched
-                    if len(touched) >= 2:
-                        active_sw.append(sw)
-                # Ensure all components become connected via active_sw
-                if len(_components(c_nodes + tuple(active_sw))) > 1:
-                    return None
-                # In-network streaming reduction across switch:
-                # Stage 1: within each triad (1 hop if complete, else 2), Stage 2: triad -> switch (1 hop) + switch -> triad (1 hop)
-                intra_h = max(
-                    (max((_shortest_hops(u, v, set(comp))[0] for u in comp for v in comp if u != v), default=0) for comp in comps_c),
-                    default=0,
-                )
-                cut_bw = sum(
-                    min(
-                        sum(adj[sw][nb][0] for nb in comp if nb in adj[sw])
-                        for comp in bridged_map[sw]
-                    )
-                    for sw in active_sw
-                )
-                if cut_bw <= 0.0:
-                    return None
-                max_hops = intra_h + 2
-                hop_us = hop_base + 8.5
-                comm_us_1 = (max_hops * hop_us) + 1.0 + (wire_bytes / (cut_bw * 1e3))
-            else:
-                for sw in s_nodes:
-                    bridged_map[sw] = ()
-                max_hops = 0
-                min_pair_bw = float("inf")
-                for i, u in enumerate(c_nodes):
-                    for v in c_nodes[i + 1 :]:
-                        h_c, bw_c, _ = _shortest_hops(u, v, c_set)
-                        h_v, bw_v, _ = _shortest_hops(u, v, v_set)
-                        if h_v < h_c:
-                            h_use, bw_use = h_v, bw_v
-                        else:
-                            h_use, bw_use = h_c, bw_c
-                        if h_use >= 999 or bw_use <= 0.0:
-                            return None
-                        max_hops = max(max_hops, h_use)
-                        min_pair_bw = min(min_pair_bw, bw_use)
-                hop_us = hop_base + 8.5
-                comm_us_1 = (max_hops * hop_us) + (wire_bytes / (max(0.1, min_pair_bw) * 1e3))
-
-        tot_comp = comp_us_1 * float(num_crossings)
-        tot_comm = comm_us_1 * float(num_crossings)
-        roles = tuple(
-            StreamingSwitchRole(
-                node_id=n,
-                role="compute" if n in c_set else "stream_reduce_switch",
-                compute_share=round(shares[n], 4),
-                ff_cols=int(ff_alloc[n]),
-                skip_own_add=0 if n in c_set else 1,
-                bridged_groups=bridged_map.get(n, ()),
-            )
-            for n in pn
-        )
-        return StreamingSwitchPlacement(
-            roles=roles,
-            compute_nodes=c_nodes,
-            switch_nodes=s_nodes,
-            triad_groups=triads,
-            wire_codec=wire_codec,
-            hops=max_hops,
-            compute_us=round(tot_comp, 2),
-            comm_us=round(tot_comm, 2),
-            total_us=round(tot_comp + tot_comm, 2),
-            all_compute_us=0.0,
-            speedup_vs_all_compute=1.0,
-        )
-
-    all_c = _eval_subset(pn)
-    # Enumerate candidate compute subsets (exact for ws <= 12; rank-ordered drop of lowest-capacity/bridge nodes for ws > 12)
-    cands: list[StreamingSwitchPlacement] = []
-    if all_c is not None:
-        cands.append(all_c)
-    if ws <= 12:
-        for mask in range(1, (1 << ws) - 1):
-            sub = tuple(pn[i] for i in range(ws) if (mask >> i) & 1)
-            ev = _eval_subset(sub)
-            if ev is not None:
-                cands.append(ev)
-    else:
-        ordered = sorted(pn, key=lambda n: node_cap[n])
-        for k in range(1, ws):
-            sub = tuple(sorted(ordered[k:]))
-            ev = _eval_subset(sub)
-            if ev is not None:
-                cands.append(ev)
-    if not cands:
-        raise ValueError(f"No connected compute/switch placement exists on fabric {fabric.fabric_id!r}")
-    best = min(cands, key=lambda c: (c.total_us, len(c.switch_nodes)))
-    ref_us = all_c.total_us if all_c is not None else best.total_us
-    return replace(best, all_compute_us=round(ref_us, 2), speedup_vs_all_compute=round(ref_us / max(best.total_us, 1e-6), 4))
-
-
 __all__ = [
     "ORTHO_INVARIANT_ENDPOINTS", "AliasSlice", "AsyncOp", "ClusterCollectiveSpec", "CollectiveExecutionPlan",
-    "CollectiveOp", "CollectiveStagePlan", "CollectiveStageToken", "InterconnectFabric", "InterconnectLink",
-    "LinearTypestateError", "MemorySpace", "OrthoTransformKind", "PCIE5_X16_P2P_LINK", "Placement", "RowOpKind",
-    "StageFlowSlice", "StratumPackKind", "StratumPlacementPlan", "StratumRankAssignment", "StreamingSwitchPlacement", "StreamingSwitchRole",
+    "CollectiveOp", "CollectiveStagePlan", "CollectiveStageToken", "CrossingEpilogueFusion", "DagExecutionSchedule",
+    "InterconnectFabric", "InterconnectLink", "LinearTypestateError", "MemorySpace", "OpConcurrencyPlan",
+    "OrthoTransformKind", "OuterAxisFissionPlan", "PCIE5_X16_P2P_LINK", "Placement", "RowOpKind",
+    "StageFlowSlice", "StratumPackKind", "StratumPlacementPlan", "StratumRankAssignment",
     "SyncDomain", "TB5_MESH0_RDMA_LINK", "TileIndexMap", "TileIndexMapKind",
     "TileOpExpr", "TileStageToken", "TileTransferEdge", "TransferMechanism",
-    "WIRE_CODEC_BF16", "WIRE_CODEC_HAD6_PK", "WIRE_CODEC_HAD8", "WIRE_CODEC_HAD8_GATHER", "WIRE_CODEC_RAW_U8",
-    "WireCodecSpec", "adjoint_collective_op", "adjoint_tile_transfer_edge",
+    "DEFAULT_TRANSFER_CODEC", "adjoint_collective_op", "adjoint_tile_transfer_edge",
     "ir_ortho", "ir_pack", "ir_row_op", "ir_source", "solve_collective_execution_plan", "solve_fabric_rank_permutation",
-    "solve_mixed_stratum_tp_plan", "solve_streaming_switch_placement", "verify_disjoint_aliases",
+    "solve_mixed_stratum_tp_plan", "verify_disjoint_aliases",
     "verify_linear_collective_tokens", "verify_linear_tokens", "verify_solved_sync_edges",
 ]

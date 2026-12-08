@@ -32,18 +32,20 @@ from .abi_schema import (
     resolve_tile_monoid_op, resolve_tile_wire_codec,
 )
 from .basis_gauge_types import ErrorBudget, SyncEdge
+from .fabric_flow_ir import CrossingEpilogueFusion, DagExecutionSchedule
 from .hardware_model import NodeArch, get_node_arch
 from .sm120_nvrtc_runtime import CUDA_SUCCESS, CudaDriverBinding, check_cuda_rc, get_libcudart, pack_kernel_args
 from .solved_graph_executor import (
     ARENA_ALIGN_BYTES, BaseSolvedGraphExecutor, align_up, allow_frontend,
+    auto_pack_weights, bind_cdll_symbols as _bind_cdll_symbols,
     discharge_transfer_receipt, extract_transfer_edge, merge_param_tensors,
-    open_execution_receipt, prepare_graph_memory_layout, resolve_edge_bytes,
-    resolve_indirect_grid_binding, resolve_transfer_rows_cols, resolve_weight_stream_map,
-    torch_dtype_nbytes, validate_error_certificate, validate_sample_inputs,
-    verify_solved_sync_edges,
+    open_execution_receipt, prepare_graph_memory_layout, resolve_compiled_schedule,
+    resolve_edge_bytes, resolve_indirect_grid_binding, resolve_transfer_rows_cols,
+    resolve_weight_stream_map, torch_dtype_nbytes, validate_error_certificate,
+    validate_sample_inputs, verify_solved_sync_edges,
 )
 from .solver_dispatch import IndirectGridSpec, LoweredSolvedGraph, extract_indirect_grid_spec, lower_solved_tile_graph
-from .tile_monoid_ir import resolve_canonical_epilogue
+from .tile_monoid_ir import resolve_canonical_epilogue, sparse_tile_max_tasks
 
 SM120_GRAPH_OP_CU_FUNCTION = int(Sm120GraphOpKind.CU_FUNCTION)
 SM120_GRAPH_OP_STREAM_JOIN = int(Sm120GraphOpKind.STREAM_JOIN)
@@ -68,11 +70,6 @@ _CUBIN_PARAM_CTYPE = {"u64": "ptr", "u32": "u32", "f32": "f32"}
 class UnsupportedMeshIROpError(RuntimeError):
     """Fail-closed compile-time error when an op cannot be lowered to SM120."""
 
-
-def _bind_cdll_symbols(lib: ctypes.CDLL, specs: Mapping[str, tuple[list[Any], Any]]) -> ctypes.CDLL:
-    for sym, (at, rt) in specs.items():
-        if hasattr(lib, sym): fn = getattr(lib, sym); fn.argtypes, fn.restype = at, rt
-    return lib
 
 def load_sm120_ep_ipc_lib(lib_path: str | Path | None = None) -> ctypes.CDLL:
     here = Path(__file__).resolve().parent
@@ -132,6 +129,8 @@ class SM120CollectiveBinding:
     op_index: int; kind: str; alg_class: int; red_op: int; wire_codec: str; native_push_symbol: str; native_wait_symbol: str
     slot_in: int; slot_out: int; rows: int; cols: int; pipeline_tiles: int; est_exposed_comm_us: float
     collective_schedule: tuple[Any, ...] = (); fabric_schedule: Any = None; wire_codec_id: int = 3; monoid_op_id: int = 1; transfer_edge: Any = None
+    strip_axis: str = "row"; chain_stages: tuple[tuple[int, int], ...] = (); self_sync_prev: bool = False
+    epilogue_fusion: CrossingEpilogueFusion | None = None
 
 @dataclass(frozen=True)
 class SM120SyncEventBinding:
@@ -220,7 +219,7 @@ def _infer_grid_for_kernel(src: Any, sop: Any, solved: Any, *, launch_contract: 
         "online_lse_split_s1": (m, max(1, int(tcfg.get("splits", plan_sf))), b), "online_lse_split_s2": ((m + bx - 1) // bx, b, 1),
         **dict.fromkeys(("c2_chunked_s1", "c2_chunked_s2", "c2_affine_scan_split_s1", "c2_affine_scan_split_s2"), ((n + bx - 1) // bx, max(2, int(tcfg.get("splits", max(2, int(plan_sf))))), b)),
         "c2_affine_scan": ((n + bx - 1) // bx, b, 1), "c2_matrix_scan": (b, 1, 1),
-        "grouped_moe": (n, max(1, (m + by - 1) // by), max(1, int(getattr(getattr(tp, "indirect_domain", None), "group_count", 1)))),
+        "grouped_moe": (max(1, sparse_tile_max_tasks(tp, 4, max(1, by))) if tp is not None else max(1, n), 1, 1),
         "ragged_ep": ((n + bx - 1) // bx, m, 1),
     }
     if role not in grid_tbl:
@@ -287,26 +286,23 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
     _bundle_node_kw = "node"
 
     def __init__(
-        self, graph_or_program: Any, *, min_snr_db: float = 28.0, use_cuda_graph: bool = True,
+        self, graph_or_program: Any, *, min_snr_db: float = 28.0,
         sample_inputs: Sequence[torch.Tensor] | None = None, input_names: Sequence[str] | None = None,
         output_names: Sequence[str] | None = None, param_tensors: Mapping[str, torch.Tensor] | None = None,
-        packed_weights: Any = None, world_size: int = 1, rank: int = 0, wire_codec: str = "auto",
+        packed_weights: Any = None, world_size: int = 1, rank: int = 0,
         page_table_plan: Any = None, program_id: str | None = None, shared_page_table_buf: torch.Tensor | None = None,
         peer_ipc_handles: Sequence[Any] | Mapping[int, Any] | None = None, peer_device_ids: Sequence[int] | None = None,
         peer_ptrs: Sequence[int] | Mapping[str, int] | None = None, node: NodeArch | None = None,
     ) -> None:
         self.min_snr_db = float(min_snr_db)
         if not math.isfinite(self.min_snr_db): raise ValueError(f"min_snr_db must be finite, got {min_snr_db!r}")
-        self.use_cuda_graph, self.world_size, self.rank, self.wire_codec_name = bool(use_cuda_graph), int(world_size), int(rank), str(wire_codec)
+        self.world_size, self.rank = self._validate_rank_world(rank, world_size)
         self.program_id: str | None = str(program_id) if program_id is not None else None
         self.packed_weights, self.shared_page_table_buf = packed_weights, shared_page_table_buf
         self.param_tensors = merge_param_tensors(param_tensors, packed_weights, packed_overrides_param=False)
         self.peer_ipc_handles, self.peer_ptrs = peer_ipc_handles, peer_ptrs
         self.peer_device_ids: tuple[int, ...] = tuple(int(d) for d in peer_device_ids) if peer_device_ids is not None else ()
-        sku = getattr(graph_or_program, "node_sku", None)
-        if node is not None: self.node_arch: NodeArch = node
-        elif isinstance(sku, str) and sku.strip(): self.node_arch = get_node_arch(sku.strip())
-        else: raise ValueError("CompiledSM120MeshGraph requires an explicit node operand (or SolvedTileGraph.node_sku)")
+        self.node_arch: NodeArch = self._resolve_node_arch(graph_or_program, node, label="CompiledSM120MeshGraph")
         self._explicit_node, self._handle, self._shared_pt_slot = (node is not None), 0, -1
         self._lib: ctypes.CDLL | None = None; self._device: torch.device | None = None; self._io_ptrs_buf: Any = None; self._cu_memcpy_dtod_async: Any = None
         self._device_params: list[tuple[int, torch.Tensor, int]] = []; self._out_bufs: list[torch.Tensor] = []; self._out_views: list[torch.Tensor | None] = []; self._step_stage_bufs: list[torch.Tensor] = []
@@ -320,12 +316,9 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
         self.user_ph_names: list[str] = []; self.out_names: list[str] = []; self._io_param_slots: list[tuple[int, str]] = []; self._io_output_specs: list[tuple[int, str, tuple[int, ...], torch.dtype]] = []
         self.num_io = self.num_slots = self.num_ops = self.fused_ops = self.arena_bytes = self.scratch_bytes = 0
         solved = self._resolve_to_solved_tile_graph(graph_or_program, sample_inputs=sample_inputs, input_names=input_names, output_names=output_names)
-        if self.packed_weights is None and param_tensors:
-            from .codec_algebra import CodecExpr
-            from .codec_optimizer import pack_weights_for_solved_graph
-            if any(isinstance(getattr(op.tile_program, "weight_codec", None), CodecExpr) or isinstance(dict(getattr(op, "attrs", ()) or ()).get("weight_codec"), CodecExpr) for op in solved.ops):
-                self.packed_weights = pack_weights_for_solved_graph(solved, param_tensors)
-                self.param_tensors = merge_param_tensors(param_tensors, self.packed_weights, packed_overrides_param=True)
+        if (pw := auto_pack_weights(solved, param_tensors, self.packed_weights)) is not self.packed_weights:
+            self.packed_weights = pw
+            self.param_tensors = merge_param_tensors(param_tensors, self.packed_weights, packed_overrides_param=True)
         validate_error_certificate(solved, self.min_snr_db)
         self._compile_solved_tile_graph(solved, page_table_plan=page_table_plan)
         if sample_inputs is not None: validate_sample_inputs(sample_inputs, self.user_ph_names, getattr(solved, "edges", None) or {})
@@ -362,15 +355,13 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
         tp, tcfg, plan_sf = getattr(sop, "tile_program", None), dict(getattr(srcs[0], "tile_config", ()) or ()), getattr(getattr(sop, "plan", None), "split_factor", 1)
         b_d, m_d, n_d = max(1, int(getattr(tp, "batch", 1))), max(1, int(getattr(tp, "m", 1))), max(1, int(getattr(tp, "n", 1)))
         if s1_role in ("c2_chunked_s2", "c2_affine_scan_split_s2") or isa_val == "sm120_c2_chunked" or (not s1_role and "chunked_s2" in s1_kind):
-            sk = max(2, int(tcfg.get("splits", max(2, int(plan_sf)))))
-            ca, cb = resolve_scratch(sop, op_idx, "c2_chunk_a", f"__c2_chunk_a_{sop.op_id}", b_d * sk * n_d * 4), resolve_scratch(sop, op_idx, "c2_chunk_b", f"__c2_chunk_b_{sop.op_id}", b_d * sk * n_d * 4)
+            ca, cb = resolve_scratch(sop, op_idx, "c2_chunk_a"), resolve_scratch(sop, op_idx, "c2_chunk_b")
             return ((srcs[0], in_slots[:2], [ca, cb, *out_slots], in_slots[2:]), (srcs[1], [*in_slots[:2], ca, cb], out_slots, in_slots[2:]))
         if s1_role == "tc_splitkv_fa_s2" or isa_val == "sm120_tc_splitkv_fa" or (not s1_role and "splitkv_fa_s2" in s1_kind):
-            skv, hd = max(1, int(tcfg.get("split_kv", plan_sf))), max(1, int(tcfg.get("head_dim", getattr(tp, "n", 128))))
-            op_s, lp_s = resolve_scratch(sop, op_idx, "splitkv_partial", f"__splitkv_o_{sop.op_id}", skv * b_d * m_d * hd * 4), resolve_scratch(sop, op_idx, "splitkv_lse", f"__splitkv_lse_{sop.op_id}", skv * b_d * m_d * 4)
+            op_s, lp_s = resolve_scratch(sop, op_idx, "splitkv_partial"), resolve_scratch(sop, op_idx, "splitkv_lse")
             return ((srcs[0], in_slots, [op_s, lp_s], []), (srcs[1], [op_s, lp_s], out_slots, []))
         if s1_role == "tc_splitk_s2" or isa_val == "sm120_tc_jit_splitk" or (not s1_role and ("splitk_s2" in s1_kind or "reduce" in s1_kind)):
-            ps = resolve_scratch(sop, op_idx, "splitk_partial", f"__splitk_partial_{sop.op_id}", max(16, b_d * max(1, int(tcfg.get("split_k", plan_sf))) * m_d * n_d * 4))
+            ps = resolve_scratch(sop, op_idx, "splitk_partial")
             return ((srcs[0], in_slots, [ps], []), (srcs[1], [ps], out_slots, []))
         return tuple((k_src, in_slots, out_slots, []) for k_src in srcs)
 
@@ -447,26 +438,32 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
         in_sp.extend((s, pi) for s, pi in zip(s_ep_in, rem[len(out_sp):]) if len(in_sp) < 8)
         return in_sp[:8], out_sp
 
-    def _emit_transfer_op(self, sop: Any, op_idx: int, tx: Any, solved: Any, receipt: Any, ensure_slot: Callable[..., int], active_lanes: dict[int, int], op_lane: dict[str, int], join_mask: int, emit_join: Callable[[int], None], descs: list[Any], colls: list[SM120CollectiveBinding]) -> None:
+    def _emit_transfer_op(self, sop: Any, op_idx: int, tx: Any, solved: Any, receipt: Any, ensure_slot: Callable[..., int], active_lanes: dict[int, int], op_lane: dict[str, int], join_mask: int, emit_join: Callable[[int], None], descs: list[Any], colls: list[SM120CollectiveBinding], *, op_plan: Any = None, epilogue_fusion: CrossingEpilogueFusion | None = None) -> None:
         attrs = dict(getattr(sop, "attrs", ()) or ())
-        cex, solved_wc = discharge_transfer_receipt(receipt, sop.op_id, world_size=self.world_size, strict=False)
+        cex, solved_wc = discharge_transfer_receipt(receipt, sop.op_id, world_size=self.world_size)
         in_s = ensure_slot(sop.in_edges[0]) if sop.in_edges else 0
         out_s = ensure_slot(sop.out_edges[0]) if sop.out_edges else in_s
-        emit_join(join_mask | ((1 << (active_lanes[in_s] - 1)) if in_s in active_lanes else 0))
-        raw_wc = solved_wc if solved_wc is not None else (getattr(tx, "wire_codec", None) or attrs.get("wire_codec", self.wire_codec_name))
-        wc = str(getattr(raw_wc, "name", raw_wc))
-        if wc.strip().lower() in ("auto", "default", "none", ""):
-            wc = "bf16"
+        self_sync = bool(getattr(op_plan, "self_sync_prev", False)) if op_plan is not None else False
+        if not self_sync:
+            emit_join(join_mask | ((1 << (active_lanes[in_s] - 1)) if in_s in active_lanes else 0))
+        raw_wc = solved_wc if solved_wc is not None else (getattr(tx, "wire_codec", None) or attrs.get("wire_codec"))
+        wc = str(getattr(raw_wc, "name", raw_wc) or "").strip()
+        if not wc or wc.lower() in ("auto", "default", "none"):
+            raise UnsupportedMeshIROpError(f"Transfer op {sop.op_id!r} missing solved wire_codec (got {raw_wc!r}; silent bf16 fallback forbidden)")
         raw_mon = getattr(tx, "monoid_kind", None) or getattr(tx, "monoid_op", None) or (getattr(tx.alg_op, "name", None) if hasattr(tx, "alg_op") else None) or attrs.get("monoid_kind", "c0_add")
-        cid, mid = int(resolve_tile_wire_codec(wc, strict=True)), int(resolve_tile_monoid_op(str(getattr(raw_mon, "value", raw_mon)), strict=True))
+        cid, mid = int(resolve_tile_wire_codec(wc)), int(resolve_tile_monoid_op(str(getattr(raw_mon, "value", raw_mon))))
         vc = int(getattr(tx, "vc_id", attrs.get("vc_id", op_idx)) or 0)
-        lane = (vc % SM120_GRAPH_MAX_AUX_STREAMS) + 1
+        plan_sid = int(getattr(op_plan, "stream_id", 0) or 0) if op_plan is not None else 0
+        lane = ((plan_sid - 1) % SM120_GRAPH_MAX_AUX_STREAMS) + 1 if plan_sid > 0 else ((vc % SM120_GRAPH_MAX_AUX_STREAMS) + 1)
         rows, cols = resolve_transfer_rows_cols(sop, solved, tx)
         tx_kind = tx if isinstance(tx, str) else str(getattr(tx, "kind", None) or attrs.get("collective_kind") or getattr(getattr(tx, "alg_op", None), "name", None) or "allreduce")
+        stages = tuple(getattr(cex, "stages", ()) or ()) if cex is not None else ()
+        st_axis = str(getattr(stages[0], "strip_axis", "row") or "row") if stages else "row"
+        ch_pairs = tuple((int(st.stage_idx), int(st.chain_to_stage)) for st in stages if int(getattr(st, "chain_to_stage", -1)) >= 0)
         descs.append(_make_op_desc(SM120_GRAPH_OP_TILE_PUBLISH, flags=pack_sm120_tile_publish_op_flags(wire_codec=cid, index_mode=SM120_TILE_IDX_CONTIG, vc_id=vc & 0xFF, stream_lane=lane, explicit_join=False), in_slots=[in_s], out_slots=[out_s], u=[rows, cols, rows, 0, vc, cid, lane]))
         descs.append(_make_op_desc(SM120_GRAPH_OP_TILE_AWAIT_FOLD, flags=pack_sm120_tile_fold_op_flags(wire_codec=cid, index_mode=SM120_TILE_IDX_CONTIG, monoid_op=mid, vc_id=vc & 0xFF, stream_lane=lane, explicit_join=False), in_slots=[in_s], out_slots=[out_s], u=[rows, cols, vc, mid, lane]))
         active_lanes[out_s] = op_lane[str(sop.op_id)] = lane
-        colls.append(SM120CollectiveBinding(len(descs) - 2, tx_kind, int(getattr(tx, "alg_class", getattr(getattr(tx, "alg_op", None), "alg_class", 0)) or 0), int(getattr(tx, "red_op", getattr(getattr(tx, "alg_op", None), "red_op", 0)) or 0), wc, "sm120_tile_publish", "sm120_tile_await_fold", in_s, out_s, rows, cols, max(1, int(getattr(cex, "strip_count", getattr(tx, "pipeline_tiles", 1)) or 1)), float(getattr(cex, "est_us", getattr(tx, "est_comm_us", 0.0)) or 0.0), wire_codec_id=cid, monoid_op_id=mid, transfer_edge=tx))
+        colls.append(SM120CollectiveBinding(len(descs) - 2, tx_kind, int(getattr(tx, "alg_class", getattr(getattr(tx, "alg_op", None), "alg_class", 0)) or 0), int(getattr(tx, "red_op", getattr(getattr(tx, "alg_op", None), "red_op", 0)) or 0), wc, "sm120_tile_publish", "sm120_tile_await_fold", in_s, out_s, rows, cols, max(1, int(getattr(cex, "strip_count", getattr(tx, "pipeline_tiles", 1)) or 1)), float(getattr(cex, "est_us", getattr(tx, "est_comm_us", 0.0)) or 0.0), collective_schedule=stages, wire_codec_id=cid, monoid_op_id=mid, transfer_edge=tx, strip_axis=st_axis, chain_stages=ch_pairs, self_sync_prev=self_sync, epilogue_fusion=epilogue_fusion))
 
     def _compile_solved_tile_graph(self, solved: Any, *, page_table_plan: Any = None) -> None:
         self.solved_tile_graph = solved
@@ -503,9 +500,7 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
         if layout.total_bytes > 0:
             self._shared_pt_slot = _ensure_slot("__sm120_page_table__", nbytes=align_up(layout.total_bytes))
             for port in layout.ports:
-                pid = str(port.port_id)
-                if (off := layout.persistent_offsets.get(pid, pt_off.get(port.in_edge, pt_off.get(port.out_edge, -1)))) < 0:
-                    raise KeyError(f"Persistent state port {pid!r} (in={port.in_edge!r}, out={port.out_edge!r}) missing from page_table_plan.persistent_offsets; refusing to collapse to offset 0")
+                pid, off = str(port.port_id), layout.resolve_persistent_port_offset(port)
                 sz = max(int(getattr(port, "size_bytes", 0)), resolve_edge_bytes(port.in_edge, edges, self.param_tensors, min_bytes=4, prefer_param_bytes=True), resolve_edge_bytes(port.out_edge, edges, self.param_tensors, min_bytes=4, prefer_param_bytes=True))
                 self._persistent_port_slots[pid] = (self._shared_pt_slot, off, sz)
                 pt_off.setdefault(str(port.in_edge), off)
@@ -536,11 +531,10 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                 raise KeyError(f"Workspace demand {sc_id!r} missing from global page table")
             sc_slots[sc_id] = _ensure_slot(sc_id, alias_base=ab, alias_off=ao, nbytes=max(16, int(getattr(sp, "aligned_size_bytes", getattr(sp, "size_bytes", 16)))))
 
-        def _resolve_scratch(sop_obj: Any, step_idx: int, purpose: str, fb_name: str, fb_bytes: int) -> int:
-            del fb_name
+        def _resolve_scratch(sop_obj: Any, step_idx: int, purpose: str) -> int:
             if (sid := layout.resolve_scratch_id(sop_obj, purpose, step_idx=step_idx)) is not None and sid in sc_slots:
                 return sc_slots[sid]
-            raise KeyError(f"Op {getattr(sop_obj, 'op_id', '?')!r} workspace demand {purpose!r} ({fb_bytes} B) missing from global page table (private bump-allocated scratch forbidden)")
+            raise KeyError(f"Op {getattr(sop_obj, 'op_id', '?')!r} workspace demand {purpose!r} missing from global page table (private bump-allocated scratch forbidden)")
 
         raw_syncs = tuple(getattr(solved, "sync_edges", ()) or ())
         if raw_syncs and all(isinstance(se, SyncEdge) for se in raw_syncs):
@@ -560,10 +554,19 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                     del active_lanes[sk]
 
         with open_execution_receipt(solved, "CompiledSM120MeshGraph", world_size=self.world_size, acknowledge_single_rank=False) as receipt:
+            sched = resolve_compiled_schedule(solved, receipt, node_arch=self.node_arch, world_size=self.world_size)
+            self._execution_schedule: DagExecutionSchedule = sched
+            self._concurrent_overlaps: int = int(sched.concurrent_overlaps)
             for op_idx, sop in enumerate(solved.ops):
                 tx, op_attrs = extract_transfer_edge(sop), dict(getattr(sop, "attrs", ()) or ())
-                dst_lane = ((int(getattr(tx, "vc_id", op_attrs.get("vc_id", op_idx)) or 0) % SM120_GRAPH_MAX_AUX_STREAMS) + 1) if tx is not None else 0
+                op_plan = sched.op_plans.get(str(sop.op_id))
+                plan_sid = int(getattr(op_plan, "stream_id", 0) or 0) if op_plan is not None else 0
+                dst_lane = (((plan_sid - 1) % SM120_GRAPH_MAX_AUX_STREAMS) + 1 if plan_sid > 0 else ((int(getattr(tx, "vc_id", op_attrs.get("vc_id", op_idx)) or 0) % SM120_GRAPH_MAX_AUX_STREAMS) + 1)) if tx is not None else ((((plan_sid - 1) % SM120_GRAPH_MAX_AUX_STREAMS) + 1) if plan_sid > 0 else 0)
                 join_mask = 0
+                if op_plan is not None:
+                    for ws_id in op_plan.wait_streams:
+                        if 1 <= ws_id <= SM120_GRAPH_MAX_AUX_STREAMS and any(ln == ws_id for ln in active_lanes.values()):
+                            join_mask |= 1 << (ws_id - 1)
                 for se in sync_before.get(str(sop.op_id), ()):
                     src_id = str(getattr(se, "src_op_id", "") or getattr(se, "producer_op", ""))
                     e_nm = str(getattr(se, "edge_name", "") or getattr(se, "edge_id", f"sync_{op_idx}"))
@@ -581,10 +584,10 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                     ind_slot, pred_slot, rag_slot = _ensure_slot(ind.indirect_edge), (_ensure_slot(ind.predicate_edge) if ind.predicate_edge else -1), (_ensure_slot(ind.ragged_offsets_edge) if ind.ragged_offsets_edge else -1)
 
                 if tx is not None:
-                    self._emit_transfer_op(sop, op_idx, tx, solved, receipt, _ensure_slot, active_lanes, op_lane, join_mask, _emit_join, descs, colls)
+                    self._emit_transfer_op(sop, op_idx, tx, solved, receipt, _ensure_slot, active_lanes, op_lane, join_mask, _emit_join, descs, colls, op_plan=op_plan, epilogue_fusion=sched.crossing_fusions.get(str(sop.op_id)))
                     continue
 
-                op_lane[str(sop.op_id)] = 0
+                op_lane[str(sop.op_id)] = dst_lane
                 in_slots, out_slots = [_ensure_slot(e) for e in sop.in_edges], [_ensure_slot(e) for e in sop.out_edges]
                 for s in in_slots:
                     if s in active_lanes:
@@ -734,7 +737,7 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
         with torch.cuda.device(device):
             eff_i64, eff_f32 = self._prepare_peer_ipc_table(device)
             i64_a, f32_a = ((ctypes.c_int64 * len(eff_i64))(*eff_i64) if eff_i64 else None), ((ctypes.c_float * len(eff_f32))(*eff_f32) if eff_f32 else None)
-            h = lib.sm120_graph_create(ctypes.byref(ops_a) if ops_a else None, n_ops, ctypes.byref(sb_a) if sb_a else None, self.num_slots, self.num_io, ctypes.byref(ab_a) if ab_a else None, ctypes.byref(ao_a) if ao_a else None, int(self.scratch_bytes), int(self.use_cuda_graph), ctypes.byref(fa4_tbl) if fa4_tbl else None, ctypes.byref(i64_a) if i64_a else None, len(eff_i64), ctypes.byref(f32_a) if f32_a else None, len(eff_f32))
+            h = lib.sm120_graph_create(ctypes.byref(ops_a) if ops_a else None, n_ops, ctypes.byref(sb_a) if sb_a else None, self.num_slots, self.num_io, ctypes.byref(ab_a) if ab_a else None, ctypes.byref(ao_a) if ao_a else None, int(self.scratch_bytes), 1, ctypes.byref(fa4_tbl) if fa4_tbl else None, ctypes.byref(i64_a) if i64_a else None, len(eff_i64), ctypes.byref(f32_a) if f32_a else None, len(eff_f32))
         if not h: raise RuntimeError(f"sm120_graph_create failed (ops={n_ops}, slots={self.num_slots})")
         self._lib, self._handle, self._device = lib, int(h), device
         self._io_ptrs_buf = (ctypes.c_void_p * max(1, self.num_io))()
@@ -767,7 +770,6 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
         sh, dt = (tuple(int(x) for x in shape) if shape is not None else (sz,)), (dtype or torch.bfloat16)
         return self.shared_page_table_buf.view(torch.uint8).reshape(-1)[off : off + (math.prod(sh) if sh else 1) * torch_dtype_nbytes(dt)].view(dt).view(sh)
     def capture(self, *sample_inputs: torch.Tensor) -> None:
-        if not self.use_cuda_graph: self.use_cuda_graph = True; self.close()
         _ = self(*sample_inputs)
 
     def __call__(self, *inputs: torch.Tensor) -> Any:
@@ -788,7 +790,7 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
     def run_steps(self, step_inputs: Sequence[torch.Tensor | Sequence[torch.Tensor]]) -> Any:
         if not step_inputs: return None
         steps = [((s,) if isinstance(s, torch.Tensor) else tuple(s)) for s in step_inputs]
-        if not self.use_cuda_graph or len(steps) <= 1 or not self.user_ph_names:
+        if len(steps) <= 1 or not self.user_ph_names:
             out: Any = None
             for args in steps: out = self(*args)
             return out

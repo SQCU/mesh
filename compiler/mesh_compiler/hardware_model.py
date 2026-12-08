@@ -470,6 +470,7 @@ def derive_active_die_bw(node: NodeArch, grid_tgs: int | None, *, shared_cross_d
 def derive_local_linear_cost(
     node: NodeArch, codec: CodecStructure, m: int, n: int, k: int, *, act_bpe: float = 16.0,
     operand: HwOperand | None = None, force_simd_gemv: bool = False, basis_hoisted: bool = True, grid_tgs: int | None = None,
+    write_output: bool = True,
 ) -> LocalKernelCost:
     if m <= 0 or n <= 0 or k <= 0:
         return LocalKernelCost(0.0, 0.0, 0.0, 0.0, operand, False, "mem", node.num_dies, 0.0, 0.0, 0.0, 0.0, 0.0)
@@ -481,7 +482,7 @@ def derive_local_linear_cost(
     simd_u = codec.unpack_ops(HwOperand.BF16)
     if force_simd_gemv or operand is None or not cands:
         cands.append((None, False, codec.min_unpack_ops() if simd_u is None else simd_u, 1))
-    w_b, a_b, o_b = float(n) * float(k) * (codec.bpe_payload / 8.0), float(m) * float(k) * (act_bpe / 8.0), float(m) * float(n) * 2.0
+    w_b, a_b, o_b = float(n) * float(k) * (codec.bpe_payload / 8.0), float(m) * float(k) * (act_bpe / 8.0), (float(m) * float(n) * 2.0 if write_output else 0.0)
     phys_b, bf16_b, flops = w_b + a_b + o_b, float(n) * float(k) * 2.0 + float(m) * float(k) * 2.0 + o_b, 2.0 * float(m) * float(n) * float(k)
     est_tgs = grid_tgs if grid_tgs is not None else max(1, (n + 63) // 64) * max(1, (m + 15) // 16)
     eff_bw_raw, _t_inter_raw, active_dies = derive_active_die_bw(node, est_tgs, shared_cross_die_bytes=a_b if node.die_fabric.coherence_domains > 1 else 0.0)
@@ -688,7 +689,114 @@ class DmaDriverCaps:
     @classmethod
     def from_transport_profile(cls, prof: TransportProfile) -> DmaDriverCaps: return cls.from_transport_profiles((prof,))
     @classmethod
+    def resolve(
+        cls, dma_caps: DmaDriverCaps | None = None, *,
+        transport_profile: TransportProfile | None = None, fabric: Any = None,
+    ) -> DmaDriverCaps:
+        if isinstance(dma_caps, cls): return dma_caps
+        if transport_profile is not None: return cls.from_transport_profile(transport_profile)
+        if fabric is not None and isinstance(fc := getattr(fabric, "dma_caps", None), cls): return fc
+        if fabric is not None and (flinks := getattr(fabric, "links", None)):
+            profs = [
+                resolve_transport_profile(
+                    int(round(max(0.05, float(lk.effective_bw_gbs()) if callable(getattr(lk, "effective_bw_gbs", None)) else float(getattr(lk, "rate_gbs", 1.0) or 1.0)) * 8e9)),
+                    getattr(lk, "transport", "rdma"),
+                )
+                for lk in flinks
+            ]
+            if profs: return cls.from_transport_profiles(profs)
+        return cls()
+    @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> DmaDriverCaps: return _dc_from_dict(cls, data)
+
+
+@dataclass(frozen=True)
+class FabricLinkEnvelope:
+    """Canonical bottleneck link envelope ``(bw_gbs, latency_us, world_size)``."""
+
+    bw_gbs: float
+    latency_us: float
+    world_size: int
+
+
+def extract_fabric_link_envelope(
+    *,
+    cluster: ClusterGraph | None = None,
+    fabric: Any = None,
+    transport_profile: TransportProfile | None = None,
+    dma_caps: DmaDriverCaps | None = None,
+    node: NodeArch | None = None,
+    link_bw_hint_gbs: float | None = None,
+    default_world_size: int = 2,
+    fallback_bw_gbs: float | None = None,
+    fallback_alpha_us: float | None = None,
+    context: str = "fabric",
+) -> FabricLinkEnvelope:
+    """Single canonical bottleneck BW/latency extractor across ClusterGraph, InterconnectFabric, and TransportProfile.
+
+    Aggregates parallel links per directed endpoint pair (summing effective BW, taking min pair latency),
+    then returns the worst-case bottleneck ``min(pair_bw)`` and worst-case shortest-hop ``max(pair_lat)``.
+    """
+    caps = DmaDriverCaps.resolve(dma_caps, transport_profile=transport_profile, fabric=fabric)
+    hop_floor = float(caps.hop_alpha_us) if dma_caps is not None or transport_profile is not None or getattr(fabric, "dma_caps", None) is not None else 0.0
+    if cluster is not None and cluster.world_size > 1 and cluster.topology.links:
+        bw = max(0.05, float(cluster.topology.bottleneck_rate_gbs(cluster.node_ids)))
+        lat = max(max(0.0, float(cluster.subgroup_diameter_us(cluster.node_ids))), hop_floor)
+        return FabricLinkEnvelope(bw, lat, max(1, int(cluster.world_size)))
+    if isinstance(fabric, ClusterGraph) and fabric.world_size > 1 and fabric.topology.links:
+        bw = max(0.05, float(fabric.topology.bottleneck_rate_gbs(fabric.node_ids)))
+        lat = max(max(0.0, float(fabric.subgroup_diameter_us(fabric.node_ids))), hop_floor)
+        return FabricLinkEnvelope(bw, lat, max(1, int(fabric.world_size)))
+    if fabric is not None and (links := getattr(fabric, "links", ()) or ()):
+        inter = [lk for lk in links if not getattr(lk, "is_intra_node", False)]
+        active = inter or list(links)
+        pair_bw: dict[tuple[Any, ...], float] = {}
+        pair_lat: dict[tuple[Any, ...], float] = {}
+        nodes: set[Any] = set()
+        for lk in active:
+            sn, dn = getattr(lk, "src_node", getattr(lk, "src", 0)), getattr(lk, "dst_node", getattr(lk, "dst", 0))
+            nodes.update((sn, dn))
+            key: tuple[Any, ...] = (sn, dn) if inter else (sn, int(getattr(lk, "src_device", 0)), dn, int(getattr(lk, "dst_device", 0)))
+            raw_bw = float(lk.effective_bw_gbs()) if callable(getattr(lk, "effective_bw_gbs", None)) else float(getattr(lk, "bandwidth_gbs", getattr(lk, "rate_gbs", 0.0)) or 0.0)
+            if raw_bw > 0.0:
+                eff_bw = max(0.05, raw_bw * (1.0 if getattr(lk, "full_duplex", True) else 0.5))
+                pair_bw[key] = pair_bw.get(key, 0.0) + eff_bw
+                if (rl := getattr(lk, "latency_us", None)) is not None:
+                    pair_lat[key] = min(pair_lat.get(key, math.inf), max(0.0, float(rl)))
+        world = max(2, len(getattr(fabric, "node_shares", ()) or getattr(fabric, "nodes", ()) or nodes))
+        if pair_bw:
+            lat_v = max(pair_lat.values()) if pair_lat else (float(fallback_alpha_us) if fallback_alpha_us is not None else float(caps.hop_alpha_us))
+            return FabricLinkEnvelope(max(0.05, min(pair_bw.values())), max(lat_v, hop_floor), world)
+        raise ValueError(f"Fabric has no positive-bandwidth links for {context}")
+    tp = transport_profile or (fabric if isinstance(fabric, TransportProfile) else None)
+    if tp is not None and float(tp.rate_gbs) > 0.0:
+        return FabricLinkEnvelope(max(0.05, float(tp.rate_gbs)), max(float(tp.eff_hop_alpha_us), hop_floor), max(1, int(default_world_size)))
+    if link_bw_hint_gbs is not None and float(link_bw_hint_gbs) > 0.0:
+        return FabricLinkEnvelope(max(0.05, float(link_bw_hint_gbs)), float(caps.hop_alpha_us), max(1, int(default_world_size)))
+    if fallback_bw_gbs is not None and float(fallback_bw_gbs) > 0.0 and fallback_alpha_us is not None:
+        return FabricLinkEnvelope(max(0.05, float(fallback_bw_gbs)), max(0.0, float(fallback_alpha_us)), max(1, int(default_world_size)))
+    if node is not None and node.inter_die_links:
+        return FabricLinkEnvelope(max(0.05, float(node.inter_die_bw_gbs)), max(float(lk.latency_us) for lk in node.inter_die_links), max(1, int(default_world_size)))
+    if node is not None and float(node.primary_die.host_dma_bw_gbs) > 0.0:
+        return FabricLinkEnvelope(max(0.05, float(node.primary_die.host_dma_bw_gbs)), float(caps.hop_alpha_us), max(1, int(default_world_size)))
+    raise ValueError(f"{context} requires explicit cluster/fabric/transport_profile/link_bw_hint_gbs or positive node host_dma_bw_gbs")
+
+
+def estimate_wire_transfer_us(
+    wire_bytes: float,
+    n_pages: int,
+    *,
+    bw_gbs: float,
+    latency_us: float,
+    caps: DmaDriverCaps,
+    codec_us: float = 0.0,
+    launch_alpha_us: float = 0.0,
+) -> float:
+    """Canonical alpha-beta wire transfer latency (us) with doorbell batching & codec overlap."""
+    bp = max(1, int(caps.bulk_stride_pages))
+    db_count = 1 + max(1, (max(1, int(n_pages)) + bp - 1) // bp)
+    t = float(latency_us) + float(db_count) * float(caps.doorbell_alpha_us) + float(wire_bytes) / (max(0.05, float(bw_gbs)) * 1e3) + float(codec_us)
+    return round(max(float(launch_alpha_us), t), 4)
 
 @dataclass(frozen=True)
 class CrossingLinkSummary:
@@ -754,12 +862,13 @@ def solve_multipath_flow(caps: DmaDriverCaps, strip_pages: int, min_hop: int, mi
 __all__ = [
     "AirCapability", "AirToolchain", "B300_NODE", "ClusterGraph", "CodecStructure", "ComputeUnitArch", "CrossingLinkSummary",
     "CutCommCost", "DEFAULT_CAPABILITIES_PATH", "DEFAULT_NODE_CAPABILITIES_PATH", "DieArch", "DieFabricCaps", "DmaDriverCaps",
-    "EngineHandoffSpec", "EngineSpec", "FLEET_TRANSPORT_PROFILES", "HwOperand", "InterDieSyncContract",
+    "EngineHandoffSpec", "EngineSpec", "FLEET_TRANSPORT_PROFILES", "FabricLinkEnvelope", "HwOperand", "InterDieSyncContract",
     "LocalKernelCost", "M4_PRO_NODE", "M5_MAX_NODE", "M5_ULTRA_NODE", "M6_NODE", "MmaUnitSpec", "NODE_REGISTRY",
     "NodeArch", "RTX_5090_NODE", "TRANSPORT_DIRECT_RING", "TilingFeasibility", "TransportProfile",
     "air_capability_for_node", "air_toolchain_hash", "allocate_heterogeneous_blocks_minmax", "calibrate_node_arch_from_points",
     "derive_active_die_bw", "derive_codec_bw", "derive_cut_comm_cost", "derive_gemv_mma_crossover_m", "derive_heterogeneous_shares",
-    "derive_local_linear_cost", "derive_split_k", "derive_tiling_and_occupancy", "extract_link_summary_from_cluster",
+    "derive_local_linear_cost", "derive_split_k", "derive_tiling_and_occupancy", "estimate_wire_transfer_us",
+    "extract_fabric_link_envelope", "extract_link_summary_from_cluster",
     "find_air_toolchain", "get_node_arch", "isa_engine_id", "load_capabilities_db", "load_node_capabilities",
     "load_node_registry_json", "query_host_wired_headroom_bytes", "rebalance_cluster_from_observations", "register_node_arch",
     "resolve_node_arch_from_model", "resolve_transport_profile", "solve_inter_die_overlap", "solve_multipath_flow",

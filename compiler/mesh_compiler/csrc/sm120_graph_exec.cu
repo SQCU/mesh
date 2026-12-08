@@ -40,10 +40,6 @@ struct Sm120GraphPlan {
     int64_t* slot_alias_off;
     void** slot_ptrs;
     void** last_io_ptrs;
-    int64_t* aux_i64;
-    int32_t num_aux_i64;
-    float* aux_f32;
-    int32_t num_aux_f32;
     Sm120Fa4FnTable fa4_tbl;
     Sm120NicRailGraphOpFn nic_publish;
     Sm120NicRailGraphOpFn nic_await_fold;
@@ -145,6 +141,13 @@ int sm120_graph_dispatch_ops(Sm120GraphPlan* p, cudaStream_t st) {
         out_st_vp = reinterpret_cast<void*>(p->aux_streams[idx]);
         return 0;
     };
+    auto record_or_join_lane = [&](int32_t lane, bool explicit_join, int32_t s0, int32_t s1) -> int {
+        if (lane <= 0) return 0;
+        if (explicit_join) return join_aux_streams(1u << (lane - 1));
+        lane_out_slot[lane - 1] = s0;
+        lane_aux_out_slot[lane - 1] = s1;
+        return 0;
+    };
 
     for (int32_t i = 0; i < p->num_ops; ++i) {
         const Sm120OpDesc& op = p->ops[i];
@@ -185,10 +188,7 @@ int sm120_graph_dispatch_ops(Sm120GraphPlan* p, cudaStream_t st) {
                 const Sm120UnpackedTilePubFlags uf = sm120_unpack_tile_pub_flags(op.flags);
                 d.wire_codec = uf.wire_codec; d.index_mode = uf.index_mode; d.vc_id = uf.vc_id; d.flags = uf.tile_flags;
                 rc = p->fa4_tbl.tile_publish(&d, op_st_vp);
-                if (rc == 0 && tile_lane > 0) {
-                    if (uf.explicit_join) rc = join_aux_streams(1u << (tile_lane - 1));
-                    else { lane_out_slot[tile_lane - 1] = op.out_slots[0]; lane_aux_out_slot[tile_lane - 1] = op.out_slots[1]; }
-                }
+                if (rc == 0) rc = record_or_join_lane(tile_lane, uf.explicit_join, op.out_slots[0], op.out_slots[1]);
                 break;
             }
             case SM120_GRAPH_OP_TILE_AWAIT_FOLD: {
@@ -204,10 +204,7 @@ int sm120_graph_dispatch_ops(Sm120GraphPlan* p, cudaStream_t st) {
                 const Sm120UnpackedTileFoldFlags uf = sm120_unpack_tile_fold_flags(op.flags);
                 d.wire_codec = uf.wire_codec; d.index_mode = uf.index_mode; d.monoid_op = uf.monoid_op; d.vc_id = uf.vc_id; d.flags = uf.tile_flags;
                 rc = p->fa4_tbl.tile_await_fold(&d, op_st_vp);
-                if (rc == 0 && tile_lane > 0) {
-                    if (uf.explicit_join) rc = join_aux_streams(1u << (tile_lane - 1));
-                    else { lane_out_slot[tile_lane - 1] = op.out_slots[0]; lane_aux_out_slot[tile_lane - 1] = op.out_slots[1]; }
-                }
+                if (rc == 0) rc = record_or_join_lane(tile_lane, uf.explicit_join, op.out_slots[0], op.out_slots[1]);
                 break;
             }
             case SM120_GRAPH_OP_NIC_PUBLISH:
@@ -224,10 +221,7 @@ int sm120_graph_dispatch_ops(Sm120GraphPlan* p, cudaStream_t st) {
                 const Sm120UnpackedTileFoldFlags uf = sm120_unpack_tile_fold_flags(op.flags);
                 d.wire_codec = uf.wire_codec; d.index_mode = uf.index_mode; d.monoid_op = uf.monoid_op; d.vc_id = uf.vc_id; d.flags = uf.tile_flags;
                 rc = fn(&d, op_st_vp);
-                if (rc == 0 && tile_lane > 0) {
-                    if (uf.explicit_join) rc = join_aux_streams(1u << (tile_lane - 1));
-                    else { lane_out_slot[tile_lane - 1] = op.out_slots[0]; lane_aux_out_slot[tile_lane - 1] = op.out_slots[1]; }
-                }
+                if (rc == 0) rc = record_or_join_lane(tile_lane, uf.explicit_join, op.out_slots[0], op.out_slots[1]);
                 break;
             }
             case SM120_GRAPH_OP_CU_FUNCTION: {
@@ -279,7 +273,7 @@ void sm120_graph_destroy(void* handle) {
         if (p->join_evs[k]) cudaEventDestroy(p->join_evs[k]);
     }
     free(p->ops); free(p->slot_alias_base); free(p->slot_alias_off);
-    free(p->slot_ptrs); free(p->last_io_ptrs); free(p->aux_i64); free(p->aux_f32); free(p);
+    free(p->slot_ptrs); free(p->last_io_ptrs); free(p);
 }
 
 void* sm120_graph_create(
@@ -314,7 +308,8 @@ void* sm120_graph_create(
 
     Sm120GraphPlan* p = reinterpret_cast<Sm120GraphPlan*>(calloc(1, sizeof(Sm120GraphPlan)));
     if (!p) return nullptr;
-    p->num_ops = num_ops; p->num_slots = num_slots; p->num_io = num_io; p->enable_cuda_graph = enable_cuda_graph ? 1 : 0;
+    if (!enable_cuda_graph) return nullptr;
+    p->num_ops = num_ops; p->num_slots = num_slots; p->num_io = num_io; p->enable_cuda_graph = 1;
     if (fa4_bf16_fn) p->fa4_tbl = *reinterpret_cast<const Sm120Fa4FnTable*>(fa4_bf16_fn);
     auto fail = [&]() -> void* { sm120_graph_destroy(p); return nullptr; };
     if (needs_nic_pub || needs_nic_await) {
@@ -337,17 +332,8 @@ void* sm120_graph_create(
         }
     }
     if (num_io > 0) { p->last_io_ptrs = reinterpret_cast<void**>(calloc(static_cast<size_t>(num_io), sizeof(void*))); if (!p->last_io_ptrs) return fail(); }
-    if (num_aux_i64 > 0 && aux_i64) {
-        p->aux_i64 = reinterpret_cast<int64_t*>(malloc(static_cast<size_t>(num_aux_i64) * sizeof(int64_t)));
-        if (!p->aux_i64) return fail();
-        memcpy(p->aux_i64, aux_i64, static_cast<size_t>(num_aux_i64) * sizeof(int64_t)); p->num_aux_i64 = num_aux_i64;
-    }
-    if (num_aux_f32 > 0 && aux_f32) {
-        p->aux_f32 = reinterpret_cast<float*>(malloc(static_cast<size_t>(num_aux_f32) * sizeof(float)));
-        if (!p->aux_f32) return fail();
-        memcpy(p->aux_f32, aux_f32, static_cast<size_t>(num_aux_f32) * sizeof(float)); p->num_aux_f32 = num_aux_f32;
-    }
-    if (p->enable_cuda_graph && cudaStreamCreateWithFlags(&p->cap_stream, cudaStreamNonBlocking) != cudaSuccess) return fail();
+    (void)aux_i64; (void)num_aux_i64; (void)aux_f32; (void)num_aux_f32;
+    if (cudaStreamCreateWithFlags(&p->cap_stream, cudaStreamNonBlocking) != cudaSuccess) return fail();
     uint32_t needed_lanes = 0u;
     for (int32_t i = 0; i < num_ops; ++i) {
         if (ops[i].op_kind == SM120_GRAPH_OP_TILE_PUBLISH || ops[i].op_kind == SM120_GRAPH_OP_TILE_AWAIT_FOLD ||
@@ -371,7 +357,7 @@ int sm120_graph_run(void* handle, void* const* io_ptrs, int32_t num_io, void* st
     Sm120GraphPlan* p = reinterpret_cast<Sm120GraphPlan*>(handle);
     if (!p || num_io != p->num_io || (num_io > 0 && !io_ptrs)) return static_cast<int>(cudaErrorInvalidValue);
     const cudaStream_t st = reinterpret_cast<cudaStream_t>(stream_ptr);
-    if (p->enable_cuda_graph && p->has_captured && p->graph_exec) {
+    if (p->has_captured && p->graph_exec) {
         if (num_io == 0 || memcmp(p->last_io_ptrs, io_ptrs, static_cast<size_t>(num_io) * sizeof(void*)) == 0)
             return static_cast<int>(cudaGraphLaunch(p->graph_exec, st));
     }
@@ -385,9 +371,8 @@ int sm120_graph_run(void* handle, void* const* io_ptrs, int32_t num_io, void* st
         uint8_t* rp = reinterpret_cast<uint8_t*>(p->slot_ptrs[root]);
         p->slot_ptrs[s] = rp ? (rp + off) : nullptr;
     }
-    if (!p->enable_cuda_graph) return sm120_graph_dispatch_ops(p, st);
     if (p->graph_exec) { cudaGraphExecDestroy(p->graph_exec); p->graph_exec = nullptr; p->has_captured = 0; }
-    cudaStream_t cap_st = p->cap_stream ? p->cap_stream : st;
+    cudaStream_t cap_st = p->cap_stream;
     cudaGraph_t graph = nullptr;
     cudaError_t err = cudaStreamBeginCapture(cap_st, cudaStreamCaptureModeThreadLocal);
     if (err != cudaSuccess) return static_cast<int>(err);

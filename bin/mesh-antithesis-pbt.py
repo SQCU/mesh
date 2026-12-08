@@ -154,8 +154,7 @@ def classify_dense_codec_violation(expr: ca.CodecExpr, *, role: str) -> str | No
       - ``ResidualCode`` / ``RecurrentCarryCodec`` / ``SubspaceSplitSum``
       - ``StreamLutCode`` / ``LogRangeCode`` / non-dense atoms (LUT4_16, RVQ_27B, INT6, ZERO)
     """
-    cur: ca.CodecExpr = expr.payload if isinstance(expr, ca.WireCodecExpr) else expr
-    unw = ca.unwrap_codec_transforms(cur)
+    unw = ca.unwrap_codec_transforms(expr)
     core = unw.core
 
     if isinstance(core, ca.CodecAtom):
@@ -311,7 +310,7 @@ def _branch_codec_dp_and_network_opt(
             if (v := classify_dense_codec_violation(a.expr, role="bpw")) is not None:
                 wits.append(AntithesisWitness(
                     epoch, branch_id, seed, "optimize_network_codecs", node.sku_id,
-                    mut_desc, v, f"layer={a.name},bpe={a.bpe},kl={a.kl_contrib:.6f}",
+                    mut_desc, v, f"layer={a.name},bpe={a.bpe},kl={a.weighted_kl:.6f}",
                 ))
     except (ValueError, TypeError, ca.NoFeasiblePlanError, RuntimeError):
         pass
@@ -319,7 +318,7 @@ def _branch_codec_dp_and_network_opt(
     return wits, f"dp_pts={len(pts)}:{mut_desc}"
 
 
-def _branch_wire_codec_and_descriptor_fuzz(
+def _branch_link_codec_and_descriptor_fuzz(
     rng: SplitMix64, node: NodeArch, *, epoch: int, branch_id: int, seed: int, mutate: bool
 ) -> tuple[list[AntithesisWitness], str]:
     wits: list[AntithesisWitness] = []
@@ -329,16 +328,20 @@ def _branch_wire_codec_and_descriptor_fuzz(
     mut_desc = "none"
 
     try:
-        wexpr = ca.select_wire_codec_expr(nbytes_bf16=nbytes_bf16, link_gbs=link_gbs, node=node, tensor_moments=tm)
-        if (v := classify_dense_codec_violation(wexpr, role="wire_bpa")) is not None:
+        link = ca.DirectedLink(0, 1, 1, link_gbs, 1.5)
+        fr = ca.solve_compositional_codec_dp(
+            link, tensor_moments=tm, depth_L=1, m=1, n=max(64, nbytes_bf16 // 2), k=64, node=node,
+        )
+        chosen = ca.select_by_cost_vector(fr, lambda pt: (float(pt.time_us), float(pt.kl), float(pt.bpe)))
+        if (v := classify_dense_codec_violation(chosen.expr, role="link_bpa")) is not None:
             wits.append(AntithesisWitness(
-                epoch, branch_id, seed, "select_wire_codec_expr", node.sku_id,
+                epoch, branch_id, seed, "solve_compositional_codec_dp(DirectedLink)", node.sku_id,
                 mut_desc, v, f"nbytes={nbytes_bf16},link_gbs={link_gbs}",
             ))
     except (ValueError, TypeError, ca.NoFeasiblePlanError, RuntimeError):
         pass
 
-    # Fuzz wire codec name string + mid-flight byte mutation on serialized CodecDescriptor u32
+    # Fuzz codec tag string + mid-flight byte mutation on serialized CodecDescriptor u32
     raw_name_bytes = rng.next_bytes(rng.randint(3, 18))
     if mutate:
         raw_name_bytes_b, mut_desc = mutate_bytes(raw_name_bytes, rng, flips=rng.randint(1, 2))
@@ -346,10 +349,10 @@ def _branch_wire_codec_and_descriptor_fuzz(
         raw_name_bytes_b = bytes(raw_name_bytes)
     fuzz_str = raw_name_bytes_b.decode("latin1")
     try:
-        inferred = ca.infer_wire_codec_expr(fuzz_str)
-        if (v := classify_dense_codec_violation(inferred, role="wire_infer")) is not None:
+        inferred = ca.parse_codec_expr(fuzz_str)
+        if (v := classify_dense_codec_violation(inferred, role="codec_parse")) is not None:
             wits.append(AntithesisWitness(
-                epoch, branch_id, seed, "infer_wire_codec_expr", node.sku_id,
+                epoch, branch_id, seed, "parse_codec_expr", node.sku_id,
                 mut_desc, v, f"input={fuzz_str!r} -> {inferred.label()}",
             ))
     except (ValueError, TypeError):
@@ -366,7 +369,7 @@ def _branch_wire_codec_and_descriptor_fuzz(
     except (ValueError, TypeError, KeyError):
         pass
 
-    return wits, f"wire_fuzz:{mut_desc}"
+    return wits, f"link_fuzz:{mut_desc}"
 
 
 def _branch_roofline_and_2d_tile_morphism(
@@ -500,6 +503,66 @@ def _branch_graph_dp_and_lowerer_mutation(
     return wits, f"graph_lower:{mut_desc}"
 
 
+def _branch_dense_int8_lowerer_prohibition(
+    rng: SplitMix64, node: NodeArch, *, epoch: int, branch_id: int, seed: int, mutate: bool
+) -> tuple[list[AntithesisWitness], str]:
+    """Actively attempt to materialize a uniform dense INT8 tensor across all tiles; ANY non-rejection marks commit unusable."""
+    from compiler.mesh_compiler.air_emitter import AirModuleBuilder
+    from compiler.mesh_compiler.hardware_model import air_capability_for_node
+    from compiler.mesh_compiler.solver_dispatch import EMITTERS
+    from compiler.mesh_compiler.tile_air_lowering import lower_tile_monoid_to_air
+    from compiler.mesh_compiler.tile_monoid_ir import LoweringISA
+
+    wits: list[AntithesisWitness] = []
+    m = rng.choice((1, 16, 64))
+    k = rng.choice((256, 512, 1024))
+    n = rng.choice((256, 512, 1024))
+    mut_desc = "none"
+    ec = TensorContract.from_matmul(
+        (m, k), (n, k), trans_b=True,
+        a_domain=MixedTensorDomain.uniform(k, TensorAtom.INT8_SYM),
+        b_domain=MixedTensorDomain.uniform(k, TensorAtom.INT8_SYM),
+    )
+    bare_i8_wc = ca.OrthoWrap(ca.RAD_FWHT64_BASIS, ca.ATOM_INT8) if (rng.next_u64() & 1) else ca.ATOM_INT8
+    prog_bare = lift_contract_to_tile_ir(ec)
+    prog_wc = lift_contract_to_tile_ir(ec, attrs={"weight_codec": bare_i8_wc})
+
+    for lbl, pr in (("bare_i8_domain", prog_bare), ("bare_atom_int8_wc", prog_wc)):
+        try:
+            _ = pass_select_pareto_tile_plans(pr, node)
+            wits.append(AntithesisWitness(epoch, branch_id, seed, f"dense_int8_solver:{lbl}", node.sku_id, mut_desc, "FORBIDDEN_DENSE_INT8_MATERIALIZED", f"m={m},n={n},k={k}"))
+        except ValueError:
+            pass
+        if node.sku_id == M5_MAX_NODE.sku_id:
+            try:
+                _ = lower_tile_monoid_to_air(pr, node=node)
+                wits.append(AntithesisWitness(epoch, branch_id, seed, f"dense_int8_air:{lbl}", node.sku_id, mut_desc, "FORBIDDEN_DENSE_INT8_MATERIALIZED", f"m={m},n={n},k={k}"))
+            except ValueError:
+                pass
+            fake_plan = ParetoTilePlan("probe_i8", 32, 32, 64, 2, 2, 1, False, 0, 0, 0, 1024, 32, 4, 16, 1.0, 1.0, True, 0, "mma", LoweringISA.APPLE_AIR_NAX_GEMM, "i8")
+            try:
+                _ = EMITTERS[LoweringISA.APPLE_AIR_NAX_GEMM](pr, fake_plan, node)
+                wits.append(AntithesisWitness(epoch, branch_id, seed, f"dense_int8_nax_dispatch:{lbl}", node.sku_id, mut_desc, "FORBIDDEN_DENSE_INT8_MATERIALIZED", f"m={m},n={n},k={k}"))
+            except ValueError:
+                pass
+        else:
+            fake_plan = ParetoTilePlan("probe_sm_i8", 64, 64, 64, 2, 4, 1, False, 0, 0, 0, 4096, 64, 2, 16, 1.0, 1.0, True, 0, "mma", LoweringISA.SM120_TC_JIT_UNSPLIT, "i8")
+            try:
+                _ = lower_tc_gemm_to_sm120_cuda(pr, plan=fake_plan)
+                wits.append(AntithesisWitness(epoch, branch_id, seed, f"dense_int8_sm120:{lbl}", node.sku_id, mut_desc, "FORBIDDEN_DENSE_INT8_MATERIALIZED", f"m={m},n={n},k={k}"))
+            except ValueError:
+                pass
+    if node.sku_id == M5_MAX_NODE.sku_id:
+        cap = air_capability_for_node(node)
+        mb = AirModuleBuilder(cap, module_name="pbt_dense_i8_probe")
+        try:
+            _ = mb.emit_nax_composed_gemm("bad_i8", K=k, N=n, BM=32, BN=32, atom_a="i8", atom_b="i8", weight_mode="direct", k_hi=0, nsg=2, M_exact=m, sram_budget_bytes=32768)
+            wits.append(AntithesisWitness(epoch, branch_id, seed, "dense_int8_air_emitter", node.sku_id, mut_desc, "FORBIDDEN_DENSE_INT8_MATERIALIZED", f"m={m},n={n},k={k}"))
+        except ValueError:
+            pass
+    return wits, f"dense_i8_prohibit:{mut_desc}"
+
+
 # ---------------------------------------------------------------------------
 # 5. Multiverse Runner + Dirty-Commit Marker
 # ---------------------------------------------------------------------------
@@ -512,9 +575,10 @@ def run_antithesis_multiverse(
     nodes = (RTX_5090_NODE, M5_MAX_NODE)
     branch_fns = (
         ("codec_dp", _branch_codec_dp_and_network_opt),
-        ("wire_desc", _branch_wire_codec_and_descriptor_fuzz),
+        ("link_desc", _branch_link_codec_and_descriptor_fuzz),
         ("graph_lower", _branch_graph_dp_and_lowerer_mutation),
         ("roofline_2d", _branch_roofline_and_2d_tile_morphism),
+        ("dense_int8_prohibit", _branch_dense_int8_lowerer_prohibition),
     )
     cov_buckets: set[int] = set()
     frontier: list[FrontierEntry] = []

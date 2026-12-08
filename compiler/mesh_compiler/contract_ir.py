@@ -140,16 +140,18 @@ class MixedTensorDomain:
     @classmethod
     def from_codec_expr(cls, expr: Any, k_total: int) -> MixedTensorDomain:
         """Project any ``CodecExpr`` losslessly into ``MixedTensorDomain``."""
+        from .abi_schema import ATOM_SPEC_BY_NAME
         from .codec_algebra import (
             AtomKind, BlockSplitSum, CodecAtom, SparseOutlierSplit,
-            StreamLutCode, WireCodecExpr, unwrap_codec_transforms,
+            StreamLutCode, unwrap_codec_transforms,
         )
 
-        kind_map = {
-            AtomKind.BF16: (TensorAtom.BF16, 0), AtomKind.FP8_E4M3: (TensorAtom.FP8_E4M3, -1),
-            AtomKind.INT8: (TensorAtom.INT8_SYM, -1), AtomKind.INT4: (TensorAtom.INT4_SYM, -1),
-            AtomKind.FP4_E2M1: (TensorAtom.NVFP4_E2M1, 16), AtomKind.FP32: (TensorAtom.FP32, 0),
-            AtomKind.ZERO: (TensorAtom.ZERO, 0), AtomKind.STREAM_LUT_I8: (TensorAtom.STREAM_LUT_I8, -1),
+        kind_to_ta = {
+            AtomKind.BF16: TensorAtom.BF16, AtomKind.FP8_E4M3: TensorAtom.FP8_E4M3,
+            AtomKind.INT8: TensorAtom.INT8_SYM, AtomKind.INT4: TensorAtom.INT4_SYM,
+            AtomKind.INT4_ASYM: TensorAtom.INT4_SYM, AtomKind.FP4_E2M1: TensorAtom.NVFP4_E2M1,
+            AtomKind.FP32: TensorAtom.FP32, AtomKind.ZERO: TensorAtom.ZERO,
+            AtomKind.STREAM_LUT_I8: TensorAtom.STREAM_LUT_I8,
         }
 
         def _unwrap(e: Any) -> tuple[TensorAtom, int, str]:
@@ -159,16 +161,15 @@ class MixedTensorDomain:
                 if any(b.is_hadamard for b in unwrapped.ortho_bases):
                     basis = "fwht64"
                 cur = unwrapped.core
-                if isinstance(cur, WireCodecExpr):
-                    cur = cur.payload
-                elif isinstance(cur, SparseOutlierSplit):
+                if isinstance(cur, SparseOutlierSplit):
                     cur = cur.bulk
                 else:
                     break
             if isinstance(cur, StreamLutCode):
-                return TensorAtom.STREAM_LUT_I8, -1, basis
-            if isinstance(cur, CodecAtom) and cur.kind in kind_map:
-                return (*kind_map[cur.kind], basis)
+                return TensorAtom.STREAM_LUT_I8, ATOM_SPEC_BY_NAME["stream_lut_i8"].scale_group, basis
+            if isinstance(cur, CodecAtom) and cur.kind in kind_to_ta:
+                sg = ATOM_SPEC_BY_NAME[cur.kind.value].scale_group if cur.kind.value in ATOM_SPEC_BY_NAME else 64
+                return kind_to_ta[cur.kind], sg, basis
             return TensorAtom.STREAM_LUT_I8, -1, basis
 
         if isinstance(expr, BlockSplitSum):
@@ -247,12 +248,18 @@ class TensorContract:
     epilogue: EpilogueSpec = field(default_factory=EpilogueSpec)
     a_domain: Optional[MixedTensorDomain] = None
     b_domain: Optional[MixedTensorDomain] = None
-    sym_upper_mirror: bool = False
-    accum_src: Optional[str] = None
-    scale_a: float = 1.0
-    scale_b: float = 0.0
-    debias_scheme: str = "none"
     compute_atom: TensorAtom = TensorAtom.BF16
+
+    @property
+    def sym_upper_mirror(self) -> bool: return self.epilogue.sym_upper_mirror
+    @property
+    def accum_src(self) -> Optional[str]: return self.epilogue.accum_src
+    @property
+    def scale_a(self) -> float: return self.epilogue.scale_a
+    @property
+    def scale_b(self) -> float: return self.epilogue.scale_b
+    @property
+    def debias_scheme(self) -> str: return self.epilogue.debias_scheme
 
     @property
     def total_batch(self) -> int: return math.prod(self.batch_dims) if self.batch_dims else 1
@@ -300,7 +307,7 @@ class TensorContract:
             sh_a, sh_b, out_shape, tuple(b_dims), tuple(b_st_a), tuple(b_st_b), out_st[:-2],
             m_dim, n_dim, k_a, sam, s_ak if k_a > 1 else 1, s_bk if k_b > 1 else 1, s_bn if n_dim > 1 else k_b,
             som, out_st[-1] if n_dim > 1 else 1, eff_ta, eff_tb, (m_dim,), (sam,), (som,),
-            ep, a_domain, b_domain, ep.sym_upper_mirror, ep.accum_src, ep.scale_a, ep.scale_b, ep.debias_scheme,
+            ep, a_domain, b_domain,
         )
 
 

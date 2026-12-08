@@ -1526,23 +1526,28 @@ static void *aot_nhi_loop(struct link *l){
   uint32_t held_cnt=0u;
   memset(tx_ready,0,sizeof tx_ready);
   uint64_t ack_seq=atomic_load_explicit(&ap->ack_seq,memory_order_relaxed);
-  while(!atomic_load_explicit(&l->aot_stop,memory_order_acquire)){
+  while(!atomic_load_explicit(&l->aot_stop,memory_order_relaxed)){
     if(__builtin_expect(active,1)){
       const uint64_t h=atomic_load_explicit(&ap->kick_cons,memory_order_relaxed);
-      const uint32_t sl=(uint32_t)(h&(MESH_AOT_KICK_SLOTS-1u));
-      if(atomic_load_explicit(&ap->kick_slots[sl],memory_order_acquire)){
-        uint64_t nh=h;
-        do{
-          const uint32_t cur_sl=(uint32_t)(nh&(MESH_AOT_KICK_SLOTS-1u));
-          const uint64_t cur_tok=atomic_load_explicit(&ap->kick_slots[cur_sl],memory_order_acquire);
-          if(!cur_tok)break;
+      uint64_t nh=h;
+      for(uint32_t k=0u;k<16u;k++){
+        const uint32_t cur_sl=(uint32_t)((h+k)&(MESH_AOT_KICK_SLOTS-1u));
+        const uint64_t cur_tok=atomic_load_explicit(&ap->kick_slots[cur_sl],memory_order_acquire);
+        if(cur_tok && cur_tok!=UINT64_MAX){
           const uint32_t op_idx=(uint32_t)(cur_tok-1u);
           if(__builtin_expect(op_idx<tx_count,1))tx_ready[op_idx]++;
+          if(h+k==nh){
+            atomic_store_explicit(&ap->kick_slots[cur_sl],0u,memory_order_release);
+            nh++;
+          }else{
+            atomic_store_explicit(&ap->kick_slots[cur_sl],UINT64_MAX,memory_order_release);
+          }
+        }else if(cur_tok==UINT64_MAX && h+k==nh){
           atomic_store_explicit(&ap->kick_slots[cur_sl],0u,memory_order_release);
           nh++;
-        }while(nh-h<32u);
-        if(nh!=h)atomic_store_explicit(&ap->kick_cons,nh,memory_order_release);
+        }
       }
+      if(nh!=h)atomic_store_explicit(&ap->kick_cons,nh,memory_order_release);
       const uint64_t rh=atomic_load_explicit(&ap->relay_cons,memory_order_relaxed);
       const uint32_t rsl=(uint32_t)(rh&(MESH_AOT_RELAY_SLOTS-1u));
       if(__builtin_expect(atomic_load_explicit(&ap->relay_slots[rsl],memory_order_acquire)!=0u,0)){
@@ -1573,10 +1578,7 @@ static void *aot_nhi_loop(struct link *l){
           tx_cursor=(tx_cursor+1u==tx_count)?0u:(tx_cursor+1u);
           rung=1u;burst++;
         }
-        if(rung){
-          mesh_nhi_ring_tx(ch);
-          continue;
-        }
+        if(rung)mesh_nhi_ring_tx(ch);
       }
       if(rx_count>0u && rx_armed_ops>0u){
         uint32_t reclaimed=0u;
@@ -1618,8 +1620,9 @@ static void *aot_nhi_loop(struct link *l){
       if(mesh_nhi_tx_inflight(ch)>=1024u || (tx_qt-tx_qh)>=512u)
         aot_drain_tx_ring(ch,tx_nf,&tx_qh,tx_qt);
     }
-    const uint64_t cseq=atomic_load_explicit(&ap->cmd_seq,memory_order_acquire);
+    const uint64_t cseq=atomic_load_explicit(&ap->cmd_seq,memory_order_relaxed);
     if(__builtin_expect(cseq!=ack_seq,0)){
+      atomic_thread_fence(memory_order_acquire);
       const uint32_t cmd=atomic_load_explicit(&ap->cmd_op,memory_order_acquire);
       const uint32_t carg=atomic_load_explicit(&ap->cmd_arg,memory_order_acquire);
       int32_t st=0;
@@ -1790,23 +1793,28 @@ static void *aot_ibv_loop(struct link *l){
   memset(tx_ready,0,sizeof tx_ready);
   uint64_t ack_seq=atomic_load_explicit(&ap->ack_seq,memory_order_relaxed);
   struct ibv_wc rwc[64];
-  while(!atomic_load_explicit(&l->aot_stop,memory_order_acquire)){
+  while(!atomic_load_explicit(&l->aot_stop,memory_order_relaxed)){
     if(__builtin_expect(active,1)){
       const uint64_t h=atomic_load_explicit(&ap->kick_cons,memory_order_relaxed);
-      const uint32_t sl=(uint32_t)(h&(MESH_AOT_KICK_SLOTS-1u));
-      if(atomic_load_explicit(&ap->kick_slots[sl],memory_order_acquire)){
-        uint64_t nh=h;
-        do{
-          const uint32_t cur_sl=(uint32_t)(nh&(MESH_AOT_KICK_SLOTS-1u));
-          const uint64_t cur_tok=atomic_load_explicit(&ap->kick_slots[cur_sl],memory_order_acquire);
-          if(!cur_tok)break;
+      uint64_t nh=h;
+      for(uint32_t k=0u;k<16u;k++){
+        const uint32_t cur_sl=(uint32_t)((h+k)&(MESH_AOT_KICK_SLOTS-1u));
+        const uint64_t cur_tok=atomic_load_explicit(&ap->kick_slots[cur_sl],memory_order_acquire);
+        if(cur_tok && cur_tok!=UINT64_MAX){
           const uint32_t op_idx=(uint32_t)(cur_tok-1u);
           if(__builtin_expect(op_idx<tx_count,1))tx_ready[op_idx]++;
+          if(h+k==nh){
+            atomic_store_explicit(&ap->kick_slots[cur_sl],0u,memory_order_release);
+            nh++;
+          }else{
+            atomic_store_explicit(&ap->kick_slots[cur_sl],UINT64_MAX,memory_order_release);
+          }
+        }else if(cur_tok==UINT64_MAX && h+k==nh){
           atomic_store_explicit(&ap->kick_slots[cur_sl],0u,memory_order_release);
           nh++;
-        }while(nh-h<16u);
-        if(nh!=h)atomic_store_explicit(&ap->kick_cons,nh,memory_order_release);
+        }
       }
+      if(nh!=h)atomic_store_explicit(&ap->kick_cons,nh,memory_order_release);
       const uint64_t rh=atomic_load_explicit(&ap->relay_cons,memory_order_relaxed);
       const uint32_t rsl=(uint32_t)(rh&(MESH_AOT_RELAY_SLOTS-1u));
       if(__builtin_expect(atomic_load_explicit(&ap->relay_slots[rsl],memory_order_acquire)!=0u,0)){
@@ -1823,7 +1831,7 @@ static void *aot_ibv_loop(struct link *l){
         if(nrh!=rh)atomic_store_explicit(&ap->relay_cons,nrh,memory_order_release);
       }
       if(tx_count>0u && tx_ready[tx_cursor]>0u){
-        uint32_t sent_any=0u,burst=0u;
+        uint32_t burst=0u;
         while(tx_ready[tx_cursor]>0u && burst<16u){
           const struct mesh_aot_tx_op op=ap->tx_ops[tx_cursor];
           const uint32_t nw=aot_ibv_op_wrs(op.n_pages);
@@ -1833,10 +1841,9 @@ static void *aot_ibv_loop(struct link *l){
             tx_inflight+=nw;
             tx_ready[tx_cursor]--;
             tx_cursor=(tx_cursor+1u==tx_count)?0u:(tx_cursor+1u);
-            sent_any=1u;burst++;
+            burst++;
           }else break;
         }
-        if(sent_any)continue;
       }
       if(rx_count>0u && rx_armed_wrs>0u){
         const int rn=l->aot_ibv_rx_cq->context->ops.poll_cq(l->aot_ibv_rx_cq,64,rwc);
@@ -1869,8 +1876,9 @@ static void *aot_ibv_loop(struct link *l){
       }
       if(tx_inflight>=tx_cap/2u)tx_inflight=aot_ibv_drain_tx(l,tx_inflight);
     }
-    const uint64_t cseq=atomic_load_explicit(&ap->cmd_seq,memory_order_acquire);
+    const uint64_t cseq=atomic_load_explicit(&ap->cmd_seq,memory_order_relaxed);
     if(__builtin_expect(cseq!=ack_seq,0)){
+      atomic_thread_fence(memory_order_acquire);
       const uint32_t cmd=atomic_load_explicit(&ap->cmd_op,memory_order_acquire);
       const uint32_t carg=atomic_load_explicit(&ap->cmd_arg,memory_order_acquire);
       int32_t st=0;

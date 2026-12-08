@@ -6,13 +6,19 @@ ts(){ date '+%F %T'; }
 drift=0
 rdma=$("$(dirname "$0")/mesh-rdma.sh")
 ports=$(printf '%s\n' "$rdma" | awk 'NF{print $1}')
-[ -n "$ports" ] && networksetup -listallnetworkservices 2>/dev/null | grep -q '^Thunderbolt Bridge$' && {
+# The bridge's teardown keys on the Thunderbolt hardware ports, not the RDMA ones: a bridge over cabled Thunderbolt
+# ports storms in any ring whether or not RDMA is up. Twelve M6 minis (Mac18,5, macOS 27.0) before their RDMA kexts
+# loaded listed no RDMA port, kept bridge0 over a 3-regular ring, and carried ~870k pps / 235 MB/s of circulating
+# frames on every node, 4 ms ping and ssh timeouts across a cable (2026-12-03).
+tbports=$(networksetup -listallhardwareports 2>/dev/null | awk '/^Hardware Port: Thunderbolt [0-9]/{getline; print $2}')
+tbports=$(printf '%s\n%s\n' "$ports" "$tbports" | awk 'NF && !s[$0]++')
+[ -n "$tbports" ] && networksetup -listallnetworkservices 2>/dev/null | grep -q '^Thunderbolt Bridge$' && {
   echo "[$(ts)] DRIFT tb bridge service enabled"
   networksetup -setnetworkserviceenabled "Thunderbolt Bridge" off >/dev/null 2>&1; drift=1; }
 for br in $(ifconfig -l | tr ' ' '\n' | grep '^bridge'); do
   mem=$(ifconfig "$br" 2>/dev/null | awk '/member:/{print $2}')
   [ -n "$mem" ] || continue
-  for m in $mem; do echo "$ports" | grep -qx "$m" || continue 2; done
+  for m in $mem; do echo "$tbports" | grep -qx "$m" || continue 2; done
   echo "[$(ts)] DRIFT $br bridges fabric ports $(echo $mem)"
   for m in $mem; do ifconfig "$br" deletem "$m" >/dev/null 2>&1; done
   ifconfig "$br" destroy >/dev/null 2>&1; drift=1
