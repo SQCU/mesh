@@ -8,6 +8,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, is_dataclass, replace
 from typing import Any
 
+from .algebra import POINTWISE_ACTIVATION_OPS, AlgebraicRole
 from .basis_gauge_types import (
     FWHT64_FRAME, IDENTITY_BASIS_TYPE, AlgebraicFrame, BasisGaugeTypeError,
     CollectiveAxisPayload, DiagGauge, DiagonalGaugePayload, ENodePayload,
@@ -20,7 +21,7 @@ from .codec_algebra import (
     evaluate_operator_moments, is_homomorphic_for_monoid, is_ortho_invariant_op,
 )
 from .hardware_model import ClusterGraph, NodeArch, TransportProfile, extract_fabric_link_envelope
-from .numerics_ir import COLLECTIVE_ALIASES as _COLLECTIVE_ALIASES
+from .numerics_ir import COLLECTIVE_ALIASES as _COLLECTIVE_ALIASES, infer_ir_node_traits
 
 DEFAULT_EGRAPH_RULE_GROUPS: frozenset[str] = frozenset({"weak_bisim", "collective_monoid", "ortho_hadamard", "adjoint", "rope_so2", "diag_gauge", "quant_gather_layout", "cut_vs_replicate", "factor_commute"})
 _ADJOINT_OP_MAP: dict[str, str] = {"fwht64": "fwht64", "fwht": "fwht", "ifwht64": "ifwht64", "inv_fwht": "inv_fwht", "rope": "rope_inv", "rope_inv": "rope", "diag_gauge": "diag_gauge", "diag_gauge_inv": "diag_gauge_inv", "allgather": "reducescatter_sum", "reducescatter_sum": "allgather", "broadcast": "allreduce_sum", "allreduce_sum": "allreduce_sum", "allreduce": "allreduce", "alltoall": "alltoall_t", "alltoall_t": "alltoall", "affine_scan_fwd": "affine_scan_rev", "affine_scan_rev": "affine_scan_fwd", "online_softmax_cp": "c0_sum_dq_rs_dkv"}
@@ -45,9 +46,6 @@ _UNARY_COMMUTE_RULES: dict[tuple[str, str], tuple[tuple[str, str], ...]] = {
     **{(d, q): (("quant_gather_layout", "egraph:uncommute_quant_ep_dispatch" if d == "ep_dispatch" else "egraph:uncommute_quant_gather"),) for d in ("ep_dispatch", "gather") for q in ("quant", "quant_nvfp4")},
 }
 _COLL_KIND_ALIASES: dict[str, str] = {k: v[0] for k, v in _COLLECTIVE_ALIASES.items()}
-_FUSIBLE_CONTRACT_OP_KINDS = frozenset({"linear", "gemm", "matmul", "wcodec_linear"})
-_FUSIBLE_ACT_OPS = frozenset({"silu", "gelu", "relu", "tanh"})
-_FUSIBLE_POINTWISE_OPS = _FUSIBLE_ACT_OPS | frozenset({"softcap", "scale"})
 
 
 def certificate_for_witnesses(witnesses: Sequence[EquivalenceWitness]) -> ErrorCertificate:
@@ -524,10 +522,11 @@ def _norm_basis_tag(raw: Any) -> str:
     return "identity" if s in ("", "id", "identity", "canonical") else ("fwht64" if ("fwht" in s or "hadamard" in s) else s)
 
 
-def _extract_repr_convert_spec(node: Any, repr_kinds: frozenset[int]) -> tuple[str, str, str, str, str, str] | None:
+def _extract_repr_convert_spec(node: Any) -> tuple[str, str, str, str, str, str] | None:
+    tr = infer_ir_node_traits(node)
+    if not tr.is_repr_convert: return None
     ad = getattr(node, "attrs", None) or {}
-    tp, opk = ad.get("tile_program"), str(ad.get("op_kind", "")).strip().lower()
-    if not (int(getattr(node, "kind", -1)) in repr_kinds or opk in ("repr_convert", "fwht64", "ifwht64", "fwht", "inv_fwht") or (tp is not None and str(getattr(tp, "kind", "")).strip().lower() == "repr_convert")): return None
+    tp, opk = ad.get("tile_program"), tr.sub_op
     tm = dict(getattr(tp, "metadata", ())) if tp is not None else {}
     g = lambda k, d: str(ad.get(k, tm.get(k, d))).strip().lower()
     sb, db = (_norm_basis_tag(g("src_basis", "identity")), _norm_basis_tag(g("dst_basis", "identity"))) if any(k in ad or k in tm for k in ("src_basis", "dst_basis")) else (("identity", "fwht64") if opk in ("fwht64", "fwht") else (("fwht64", "identity") if opk in ("ifwht64", "inv_fwht") else ("", "")))
@@ -547,16 +546,6 @@ def _egraph_proves_uniform_factor_commute() -> bool:
     r = eg.add(ENode("contract", (w, eg.add(ENode("lifted_norm", (x,))))))
     eg.saturate_weak_bisim(max_iters=3)
     return any(nd.op == "scale_factor" for nd in eg._cls(r))
-
-
-def _ir_op_sets() -> tuple[frozenset[int], frozenset[int], frozenset[int], Any]:
-    from . import numerics_ir as nir
-    return (
-        frozenset({nir.MG_OP_ACT_WIRE_CODEC, nir.MG_OP_WIRE_TO_WCODEC_ACT, nir.MG_OP_QUANT_MATERIALIZE}),
-        frozenset({nir.MG_OP_LINEAR, nir.MG_OP_LINEAR_PUBLISH, nir.MG_OP_WCODEC_LINEAR, nir.MG_OP_WCODEC_LINEAR_PUBLISH, nir.MG_OP_GATE_UP_ACT, nir.MG_OP_MOE_GROUPED_WCODEC}),
-        frozenset({nir.MG_OP_ALLREDUCE, nir.MG_OP_CROSSING_SUM_NORM, nir.MG_OP_ROUTER_SUBSPACE_ALLREDUCE, nir.MG_OP_EP_RDMA_DISPATCH, nir.MG_OP_EP_RDMA_COMBINE}),
-        nir,
-    )
 
 
 def _has_non_cancellable_effects(nd: Any) -> bool:
@@ -597,7 +586,7 @@ def _remap_dead_ledger_keys(ledger: Any, dead_to_live: Mapping[str, str], *, rea
 
 
 def canonicalize_graph_via_egraph(ir_graph: Any) -> EGraphCanonicalizationReport:
-    repr_k, lin_k, coll_k, nir = _ir_op_sets()
+    from . import numerics_ir as nir
     nodes = [_clone_ir_node(nd, nir) for nd in (getattr(ir_graph, "nodes", ()) or ())]
     raw_values = getattr(ir_graph, "values", None)
     values_d: dict[str, Any] = {k: (replace(v) if (is_dataclass(v) and not isinstance(v, type)) else v) for k, v in raw_values.items()} if isinstance(raw_values, Mapping) else {}
@@ -615,11 +604,11 @@ def canonicalize_graph_via_egraph(ir_graph: Any) -> EGraphCanonicalizationReport
             for nm in getattr(nd, "inputs", ()) or ():
                 if nm is not None: uses[nm] = uses.get(nm, 0) + 1
         for ib, nd_b in enumerate(nodes):
-            sb, inb, outb = _extract_repr_convert_spec(nd_b, repr_k), getattr(nd_b, "inputs", ()) or (), getattr(nd_b, "outputs", ()) or ()
+            sb, inb, outb = _extract_repr_convert_spec(nd_b), getattr(nd_b, "inputs", ()) or (), getattr(nd_b, "outputs", ()) or ()
             if sb is None or not inb or not outb or inb[0] is None or outb[0] is None: continue
             ia = prod.get(inb[0])
             if ia is None or ia == ib or uses.get(inb[0], 0) != 1 or any(v in values_d and bool(getattr(values_d[v], "is_persistent", False)) for v in (inb[0], outb[0])) or _has_non_cancellable_effects(nodes[ia]) or _has_non_cancellable_effects(nd_b): continue
-            sa, ina = _extract_repr_convert_spec(nodes[ia], repr_k), getattr(nodes[ia], "inputs", ()) or ()
+            sa, ina = _extract_repr_convert_spec(nodes[ia]), getattr(nodes[ia], "inputs", ()) or ()
             if sa is None or not ina or ina[0] is None or not (sa[2] == sa[3] == sb[2] == sb[3] and sa[4] == sa[5] == sb[4] == sb[5] and _egraph_proves_fwht_involution(sa[0], sa[1], sb[0], sb[1])): continue
             src_nm, mid_nm, dst_nm = ina[0], inb[0], outb[0]
             for ic, nd_c in enumerate(nodes):
@@ -650,19 +639,18 @@ def canonicalize_graph_via_egraph(ir_graph: Any) -> EGraphCanonicalizationReport
             meta_d["coded_edge_reps"] = cer
         ledger = _remap_dead_ledger_keys(ledger, dead_to_live, reason="egraph_cancel_ortho_pair")
     nids, shared_g, comm_dec = [_ir_node_id(nd, i) for i, nd in enumerate(nodes)], [], []
+    node_traits = [infer_ir_node_traits(nd) for nd in nodes]
     for i, nd in enumerate(nodes):
-        ad, outs, kind = getattr(nd, "attrs", None) or {}, getattr(nd, "outputs", ()) or (), int(getattr(nd, "kind", -1))
-        opk = str(ad.get("op_kind", "")).strip().lower()
-        if (kind == nir.MG_OP_RMS_NORM or opk == "rms_norm") and outs and outs[0] is not None:
-            cons = [nids[ci] for ci, cn in enumerate(nodes) if ci != i and outs[0] in (getattr(cn, "inputs", ()) or ()) and (int(getattr(cn, "kind", -1)) in lin_k or "contract" in (getattr(cn, "attrs", None) or {}) or str((getattr(cn, "attrs", None) or {}).get("op_kind", "")).strip().lower() in ("linear", "wcodec_linear", "gemm", "contract"))]
+        ad, outs, tr = getattr(nd, "attrs", None) or {}, getattr(nd, "outputs", ()) or (), node_traits[i]
+        if tr.is_norm and tr.role is AlgebraicRole.ROW_FOLD and outs and outs[0] is not None:
+            cons = [nids[ci] for ci, cn in enumerate(nodes) if ci != i and outs[0] in (getattr(cn, "inputs", ()) or ()) and node_traits[ci].role is AlgebraicRole.CONTRACTION]
             if len(cons) >= 2:
                 shared_g.append((nids[i], tuple(cons))); n_rew += 1
                 if isinstance(getattr(nd, "attrs", None), dict): nd.attrs["egraph_shared_gauge_group"] = tuple(cons)
             if cons and _egraph_proves_uniform_factor_commute() and isinstance(getattr(nd, "attrs", None), dict):
                 nd.attrs["egraph_uniform_factor_commutable"] = tuple(cons)
-        if kind in coll_k or ad.get("collective") or ad.get("transfer_edge") or opk in _COLL_KIND_ALIASES or opk == "transfer":
-            raw_ck = ad.get("collective_kind") or (ad.get("collective") if isinstance(ad.get("collective"), str) else None) or (ad.get("transfer_edge") if isinstance(ad.get("transfer_edge"), str) else None) or opk
-            ck = _COLL_KIND_ALIASES.get(str(raw_ck or "").strip().lower(), "") or ("all_reduce" if kind in (nir.MG_OP_ALLREDUCE, nir.MG_OP_CROSSING_SUM_NORM, nir.MG_OP_ROUTER_SUBSPACE_ALLREDUCE) else ("all_to_all" if kind == nir.MG_OP_EP_RDMA_DISPATCH else ("reduce_scatter" if kind == nir.MG_OP_EP_RDMA_COMBINE else "p2p")))
+        if tr.role is AlgebraicRole.TRANSFER:
+            ck = _COLL_KIND_ALIASES.get(str(tr.collective_kind or "").strip().lower(), "p2p")
             mk = str(ad.get("monoid_kind", ad.get("monoid", "c0_add"))).strip().lower()
             stays = ck in ("all_gather", "all_to_all", "p2p") or _fold_monoid_is_fwht_homomorphic(ENode("fold_monoid", (), (("monoid_kind", mk),)))[0]
             if isinstance(getattr(nd, "attrs", None), dict): nd.attrs["egraph_wire_hadamard_legal"] = stays
@@ -674,24 +662,18 @@ def canonicalize_graph_via_egraph(ir_graph: Any) -> EGraphCanonicalizationReport
     return EGraphCanonicalizationReport(tuple(cancelled), tuple(shared_g), tuple(comm_dec), n_rem, n_rew, graph=derived)
 
 
-def _is_fusible_contract_node(nd: Any, contract_kinds: frozenset[int]) -> bool:
-    ad = getattr(nd, "attrs", None) or {}
-    opk = str(ad.get("op_kind", "")).strip().lower()
-    if opk in ("linear_dx", "linear_dw", "gate_up_act", "moe"): return False
-    tp = ad.get("tile_program")
-    return int(getattr(nd, "kind", -1)) in contract_kinds or opk in _FUSIBLE_CONTRACT_OP_KINDS or "contract" in ad or (tp is not None and str(getattr(tp, "kind", "")).strip().lower() in ("gemm", "contract"))
+def _is_fusible_contract_node(nd: Any) -> bool:
+    tr = infer_ir_node_traits(nd)
+    return tr.role is AlgebraicRole.CONTRACTION and tr.sub_op not in ("linear_dx", "linear_dw", "gate_up_act", "moe")
 
 
-def _extract_fusible_unary_pointwise(nd: Any, nir: Any) -> tuple[str, float] | None:
+def _extract_fusible_unary_pointwise(nd: Any) -> tuple[str, float] | None:
     ad, eff = getattr(nd, "attrs", None) or {}, getattr(nd, "effects", None)
     if eff is not None and (eff.mutates or eff.collective is not None or str(getattr(eff, "fence_scope", "NONE") or "NONE").strip().upper() not in ("", "NONE")): return None
     if len([x for x in (getattr(nd, "inputs", ()) or ()) if x is not None]) != 1 or len([x for x in (getattr(nd, "outputs", ()) or ()) if x is not None]) != 1: return None
-    opk, tp = str(ad.get("op_kind", "")).strip().lower(), ad.get("tile_program")
-    if (not opk or opk in ("elementwise", "pointwise")) and tp is not None and str(getattr(tp, "kind", "")).strip().lower() == "pointwise": opk = str(dict(getattr(tp, "metadata", ())).get("op_kind", "")).strip().lower()
-    if (not opk or opk in ("elementwise", "pointwise")) and int(getattr(nd, "kind", -1)) == nir.MG_OP_ELEMENTWISE:
-        u: Sequence[Any] = getattr(nd, "u", None) or ()
-        opk = {nir.MG_EW_SILU: "silu", nir.MG_EW_GELU: "gelu", nir.MG_EW_RELU: "relu", nir.MG_EW_TANH: "tanh", nir.MG_EW_SOFTCAP: "softcap", nir.MG_EW_SCALE: "scale"}.get(int(u[1]) if len(u) > 1 else -1, "")
-    if opk not in _FUSIBLE_POINTWISE_OPS: return None
+    tr = infer_ir_node_traits(nd)
+    if tr.role is not AlgebraicRole.ELEMENTWISE or not tr.is_fusible_unary_epilogue: return None
+    opk = tr.sub_op
     f_vals: Sequence[Any] = getattr(nd, "f", None) or ()
     return (opk, float(ad.get("alpha", ad.get("scale", f_vals[0] if f_vals else 1.0)))) if opk == "scale" else ((opk, float(ad.get("softcap", ad.get("cap", f_vals[0] if f_vals else 0.0)))) if opk == "softcap" else (opk, 0.0))
 
@@ -704,7 +686,6 @@ def fuse_epilogue_and_transfer_ops(ir_graph: Any, *, node: NodeArch | None = Non
 
     raw_nodes = list(getattr(ir_graph, "nodes", ()) or ())
     if not raw_nodes: return ir_graph
-    contract_kinds = frozenset({nir.MG_OP_LINEAR, nir.MG_OP_LINEAR_PUBLISH, nir.MG_OP_WCODEC_LINEAR, nir.MG_OP_WCODEC_LINEAR_PUBLISH})
     num_rank = {nir.NumericsContract.BIT_EXACT: 0, nir.NumericsContract.BOUNDED_ROUNDING: 1, nir.NumericsContract.TRUTH_RELATIVE_REFINEMENT: 2, nir.NumericsContract.APPROX_VARIANT: 3}
     nodes = [_clone_ir_node(nd, nir) for nd in raw_nodes]
     values = {k: replace(v) for k, v in (getattr(ir_graph, "values", {}) or {}).items()}
@@ -720,19 +701,19 @@ def fuse_epilogue_and_transfer_ops(ir_graph: Any, *, node: NodeArch | None = Non
             for inp in nd.inputs:
                 if inp is not None: uses.setdefault(inp, []).append(idx)
         for pi, p_nd in enumerate(nodes):
-            if not _is_fusible_contract_node(p_nd, contract_kinds): continue
+            if not _is_fusible_contract_node(p_nd): continue
             p_outs = [o for o in p_nd.outputs if o is not None]
             if len(p_outs) != 1 or (p_out := p_outs[0]) in explicit_outs or (p_out in values and bool(getattr(values[p_out], "is_persistent", False))): continue
             cons = uses.get(p_out, [])
-            if len(cons) != 1 or cons[0] == pi or (pw_info := _extract_fusible_unary_pointwise(c_nd := nodes[ci := cons[0]], nir)) is None: continue
+            if len(cons) != 1 or cons[0] == pi or (pw_info := _extract_fusible_unary_pointwise(c_nd := nodes[ci := cons[0]])) is None: continue
             pw_op, param = pw_info
             prev_act = str(p_nd.attrs.get("act", p_nd.attrs.get("act_kind", ""))).strip().lower()
-            if pw_op in _FUSIBLE_ACT_OPS and prev_act in _FUSIBLE_ACT_OPS and prev_act != pw_op: continue
+            if pw_op in POINTWISE_ACTIVATION_OPS and prev_act in POINTWISE_ACTIVATION_OPS and prev_act != pw_op: continue
             c_out = next(o for o in c_nd.outputs if o is not None)
             ep_list = [str(e).strip().lower() for e in (p_nd.attrs.get("epilogue_ops", ()) if isinstance(p_nd.attrs.get("epilogue_ops"), (list, tuple)) else ()) if str(e).strip()]
             if pw_op not in ep_list: ep_list.append(pw_op)
             p_nd.attrs["epilogue_ops"] = tuple(ep_list)
-            if pw_op in _FUSIBLE_ACT_OPS: p_nd.attrs["act"] = p_nd.attrs["act_kind"] = pw_op
+            if pw_op in POINTWISE_ACTIVATION_OPS: p_nd.attrs["act"] = p_nd.attrs["act_kind"] = pw_op
             elif pw_op == "softcap": p_nd.attrs["softcap"] = float(param)
             elif pw_op == "scale": p_nd.attrs["alpha"] = p_nd.attrs["scale"] = float(p_nd.attrs.get("alpha", p_nd.attrs.get("scale", 1.0))) * float(param)
             if (c_rep := c_nd.attrs.get("coded_out_rep")) is not None: p_nd.attrs["coded_out_rep"] = c_rep

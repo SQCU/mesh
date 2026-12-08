@@ -12,10 +12,12 @@ from .abi_schema import align_up_bytes
 from .algebra import (
     AFFINE_SCAN_COMBINE_IR, ALG_C0_COMM, ALG_C1_LIFTED, ALG_C2_INTERVAL,
     GUMBEL_MAX_COMBINE_IR, MATRIX_SCAN_COMBINE_IR, ONLINE_LSE_COMBINE_IR,
-    ONLINE_SOFTMAX_COMBINE_IR, RED_AFFINE_SCAN_F32, RED_GUMBEL_MAX_F32, RED_MATRIX_SCAN_F32,
+    ONLINE_SOFTMAX_COMBINE_IR, POINTWISE_ACTIVATION_OPS, POINTWISE_ADDITIVE_OPS,
+    POINTWISE_BINARY_OPS, POINTWISE_EPILOGUE_FUSIBLE_OPS, POINTWISE_NONLINEAR_OPS,
+    RED_AFFINE_SCAN_F32, RED_GUMBEL_MAX_F32, RED_MATRIX_SCAN_F32,
     RED_ONLINE_LSE_F32, RED_ONLINE_SOFTMAX_F32, RED_SUM_F32, RED_WELFORD_F32,
     REGISTRY as ALGEBRA_REGISTRY, SUM_COMBINE_IR, WELFORD_COMBINE_IR, AlgebraicOp,
-    MonoidCombineIR, builtin_combine_ir,
+    AlgebraicRole, MonoidCombineIR, OpAlgebraicTraits, builtin_combine_ir,
 )
 from .basis_gauge_types import (
     IndirectMode, MonoidKind, ScanDirection, parse_indirect_mode,
@@ -368,13 +370,101 @@ class TileMonoidProgram:
     is_elementwise_map = property(lambda self: (not self.has_contraction) and self.fold.monoid.combine_kind == "overwrite")
     is_c1_row_fold = property(lambda self: (not self.has_contraction) and self.fold.monoid.alg_class == ALG_C1_LIFTED)
 
+
+def classify_tile_program(prog: TileMonoidProgram) -> OpAlgebraicTraits:
+    """Derive ``OpAlgebraicTraits`` purely structurally from a ``TileMonoidProgram``."""
+    tk = str(prog.kind).strip().lower()
+    meta = dict(prog.metadata)
+    tf = str(meta.get("op_family", "")).strip().lower()
+    if tk == "transfer" or tf == "transfer":
+        ck = str(meta.get("collective_kind", "")).strip().lower()
+        return OpAlgebraicTraits(
+            AlgebraicRole.TRANSFER, sub_op="transfer", is_linear_in_basis=True,
+            collective_kind=ck,
+        )
+    if prog.is_two_contract_stream:
+        is_std = prog.monoid.resolved_combine_ir.is_standard_online_softmax()
+        sub = "streaming_fold" if (not is_std and tk == "streaming_fold") else ("attention" if is_std else "streaming_fold")
+        return OpAlgebraicTraits(
+            AlgebraicRole.STREAM_2C, sub_op=sub, is_linear_in_basis=False,
+            is_epilogue_fusible=is_std, is_custom_monoid_fold=not is_std,
+        )
+    if prog.has_contraction:
+        if tf == "gate_up_act":
+            sub = "gate_up_act"
+        elif tk == "grouped_moe" or tf == "moe":
+            sub = "moe"
+        elif str(meta.get("ad_phase", "")).strip().lower() == "bwd":
+            ta, tb = bool(meta.get("trans_a", False)), bool(meta.get("trans_b", True))
+            sub = "linear_dw" if (ta and not tb) else ("linear_dx" if (not ta and not tb) else ("wcodec_linear" if prog.weight_codec is not None else "linear"))
+        else:
+            sub = "wcodec_linear" if prog.weight_codec is not None else "linear"
+        return OpAlgebraicTraits(
+            AlgebraicRole.CONTRACTION, sub_op=sub, is_linear_in_basis=True,
+            is_publish=bool(meta.get("direct_ring_publish", False)),
+        )
+    if prog.is_interval_scan:
+        is_mat = prog.monoid.combine_kind == "matrix_scan" or tk == "matrix_scan"
+        is_rc = tk == "recurrent_carry"
+        sub = "recurrent_carry" if is_rc else ("c2_matrix_scan" if is_mat else "c2_affine_scan")
+        return OpAlgebraicTraits(
+            AlgebraicRole.INTERVAL_SCAN, sub_op=sub,
+            is_linear_in_basis=is_rc or bool(prog.monoid.is_block_scalar_gain),
+            is_matrix_scan=is_mat, is_recurrent_carry=is_rc,
+            is_additive=is_rc,
+        )
+    if tk == "rope":
+        return OpAlgebraicTraits(
+            AlgebraicRole.ELEMENTWISE, sub_op="rope", is_linear_in_basis=False,
+            is_rope=True, is_rematerializable=True,
+        )
+    if tk == "repr_convert":
+        return OpAlgebraicTraits(
+            AlgebraicRole.ELEMENTWISE, sub_op="repr_convert", is_linear_in_basis=True,
+            is_repr_convert=True, is_rematerializable=True,
+        )
+    if tk == "rms_norm_bwd":
+        return OpAlgebraicTraits(AlgebraicRole.ROW_FOLD, sub_op="rms_norm_bwd", is_linear_in_basis=False)
+    if tk in ("rms_norm", "welford") or prog.monoid.combine_kind == "welford":
+        is_welf = tk == "welford" or prog.monoid.combine_kind == "welford"
+        return OpAlgebraicTraits(
+            AlgebraicRole.ROW_FOLD, sub_op="welford" if is_welf else "rms_norm",
+            is_linear_in_basis=False, is_epilogue_fusible=True,
+            supports_stream_ext=not is_welf, is_norm=True,
+            is_rematerializable=not is_welf,
+        )
+    if tf == "c0_index_map":
+        sub = str(meta.get("index_map_kind", tk)).strip().lower() or tk
+        return OpAlgebraicTraits(
+            AlgebraicRole.INDEX_MAP, sub_op=sub, is_linear_in_basis=False,
+            is_rematerializable=sub in ("transpose", "concat"),
+        )
+    if prog.is_elementwise_map:
+        op = str(meta.get("op_kind", "")).strip().lower() or "elementwise"
+        is_nonlin = op in POINTWISE_NONLINEAR_OPS
+        is_act = op in POINTWISE_ACTIVATION_OPS
+        is_fus = op in POINTWISE_EPILOGUE_FUSIBLE_OPS
+        is_bwd_or_zero = op == "zero_f32" or op.endswith("_bwd")
+        return OpAlgebraicTraits(
+            AlgebraicRole.ELEMENTWISE, sub_op=op, is_linear_in_basis=not is_nonlin,
+            is_epilogue_fusible=not is_bwd_or_zero, supports_stream_ext=True,
+            is_fusible_unary_epilogue=is_fus, is_activation=is_act,
+            is_rematerializable=True, is_binary=op in POINTWISE_BINARY_OPS,
+            is_additive=op in POINTWISE_ADDITIVE_OPS,
+        )
+    is_ord = prog.monoid.combine_kind in ("max", "min")
+    return OpAlgebraicTraits(
+        AlgebraicRole.ROW_FOLD,
+        sub_op=("c0_min" if prog.monoid.combine_kind == "min" else "c0_max") if is_ord else "streaming_row_fold",
+        is_linear_in_basis=not is_ord and prog.monoid.alg_class == ALG_C0_COMM,
+        is_order_monoid=is_ord, is_custom_monoid_fold=True,
+    )
+
 # 3. Direct Lifters into TileMonoidProgram
 
 _ATOM_BYTES = {TensorAtom.BF16: 2, TensorAtom.FP8_E4M3: 1, TensorAtom.INT8_SYM: 1, TensorAtom.INT4_SYM: 1, TensorAtom.NVFP4_E2M1: 1, TensorAtom.FP32: 4}
 _ATOM_BPE = {TensorAtom.BF16: 2.0, TensorAtom.FP8_E4M3: 1.0, TensorAtom.INT8_SYM: 1.0, TensorAtom.INT4_SYM: 0.5, TensorAtom.NVFP4_E2M1: 0.5, TensorAtom.FP32: 4.0}
 _CODOMAIN_TO_ATOM = {"bf16": TensorAtom.BF16, "f32": TensorAtom.FP32, "fp32": TensorAtom.FP32, "fp8": TensorAtom.FP8_E4M3, "fp8_e4m3": TensorAtom.FP8_E4M3, "i8": TensorAtom.INT8_SYM, "int8": TensorAtom.INT8_SYM, "i6": TensorAtom.INT8_SYM, "int6": TensorAtom.INT8_SYM, "i4": TensorAtom.INT4_SYM, "int4": TensorAtom.INT4_SYM, "fp4": TensorAtom.NVFP4_E2M1, "nvfp4": TensorAtom.NVFP4_E2M1}
-_BINARY_POINTWISE_OPS = frozenset({"add", "sub", "mul", "div", "max", "min", "swiglu", "geglu", "add_scale", "res_scale", "mul_slice"})
-_NONLIN_POINTWISE_OPS = frozenset({"silu", "gelu", "swiglu", "geglu", "sigmoid", "tanh", "softcap", "exp", "log", "sqrt", "rsqrt"})
 _INTERNAL_LIFT_ATTR_KEYS = frozenset({"contract", "tile_program", "streaming_softmax", "streaming_softmax_splitkv", "indirect_domain", "dual_view_kv", "dual_view_morphism", "collective_spec", "weight_codec", "kv_codec", "codec_expr", "selected_plan", "solver_plan", "pareto_frontier", "ops", "epilogue_ops", "epilogue_op_kinds"})
 
 def _row_major_layout(shape: tuple[int, ...], atom: TensorAtom) -> LayoutMorphism:
@@ -564,7 +654,7 @@ def lift_pointwise_to_tile_ir(numel: int, op_kind: str = "add", *, rows: int = 1
     op, R, C = (str(op_kind).strip().lower() or "add"), max(1, int(rows)), max(1, int(cols) if cols is not None else int(numel))
     ia, oa, eops = validate_library_compute_atom(in_atom), validate_library_compute_atom(out_atom), tuple(epilogue_ops)
     tX, tOut = _uniform_tensor("X", (1, R, C), ia), _uniform_tensor("Z", (1, R, C), oa)
-    inputs: tuple[TensorType, ...] = (tX, _uniform_tensor("Y", (1, R, C), ia)) if op in _BINARY_POINTWISE_OPS else (tX,)
+    inputs: tuple[TensorType, ...] = (tX, _uniform_tensor("Y", (1, R, C), ia)) if op in POINTWISE_BINARY_OPS else (tX,)
     fold = MonoidFoldNode("pointwise_map", "elem_blk", 1, 1, _overwrite_monoid(R, C), (MapCoordNode(f"pointwise_{op}", "X", ("row_idx", "col_idx"), op, (("op_kind", op), ("alpha", float(alpha)), ("beta", float(beta))), AffineGuard.bounds(C)),))
     ep = EpilogueNode("pointwise_ep", ("out",), "pointwise_epilogue", (("op_kind", op), ("alpha", float(alpha)), ("beta", float(beta)), ("epilogue_ops", eops), ("epilogue_op_kinds", tuple(e.expr_kind for e in eops))), tOut)
     return TileMonoidProgram(name or f"pointwise_{op}_r{R}_c{C}", "pointwise", 1, R, C, 1, inputs, fold, ep, metadata=(("op_kind", op), ("numel", max(1, int(numel))), ("alpha", float(alpha)), ("beta", float(beta)), ("epilogue_ops", eops)))
@@ -1084,7 +1174,7 @@ def _evaluate_candidate_plan(
         occ_eff, ai = min(1.0, actual_warps / max(8.0, cu.max_warps_per_cu * 0.50)), fl / max(1.0, tot_b)
     elif not has_c:
         m = dict(prog.metadata)
-        ope = 6.0 if (not is_elem_map or m.get("needs_fwht", False)) else (4.0 if str(m.get("op_kind", "")) in _NONLIN_POINTWISE_OPS else 2.0)
+        ope = 6.0 if (not is_elem_map or m.get("needs_fwht", False)) else (4.0 if str(m.get("op_kind", "")) in POINTWISE_NONLINEAR_OPS else 2.0)
         n_work = max(1, prog.batch * prog.m * max(prog.n, prog.k))
         fl = ope * n_work; t_comp = fl / (max(0.1, alu_tf) * pipe_eff * occ_eff * wave_eff * 1e6); ot = prog.epilogue.out_type
         in_read_b = float(sum(math.prod(max(1, int(d)) for d in i.shape) * _domain_avg_bpe(i.domain) for i in prog.inputs))
@@ -1443,7 +1533,7 @@ __all__ = [
     "TileMonoidProgram", "TileOpExpr", "TileRegion", "TileStageToken", "TileTransferEdge",
     "TransferMechanism", "Uniformity",
     "adjoint_tile_monoid_program", "adjoint_tile_transfer_edge",
-    "affine_scan_monoid", "compile_tile_monoid_program", "custom_monoid", "derive_row_reduce_xor_masks_from_morphism",
+    "affine_scan_monoid", "classify_tile_program", "compile_tile_monoid_program", "custom_monoid", "derive_row_reduce_xor_masks_from_morphism",
     "gumbel_max_monoid", "ir_ortho", "ir_pack", "ir_row_op", "ir_source", "is_apple_gpu_node", "lift_affine_scan_to_tile_ir",
     "lift_contract_to_tile_ir", "lift_matrix_scan_to_tile_ir", "lift_paged_attention_to_tile_ir", "lift_pointwise_to_tile_ir",
     "lift_recurrent_carry_to_tile_ir", "lift_repr_convert_to_tile_ir", "lift_rms_norm_to_tile_ir", "lift_rope_to_tile_ir",

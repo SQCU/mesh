@@ -621,12 +621,6 @@ class MetalDevice:
             pass
 
 
-def _contract_tg(art: LoweredDispatchArtifact, idx: int = 0) -> tuple[int, int, int]:
-    if idx < len(art.launch_contracts) and (bd := art.launch_contracts[idx].required_block_dim) is not None:
-        return (int(bd[0]), int(bd[1]), int(bd[2]))
-    raise RuntimeError(f"Artifact {art.kernel_names!r} (isa={art.isa.value}) missing required_block_dim at launch_contracts[{idx}]")
-
-
 @dataclass(frozen=True)
 class _BufBinding:
     buf: MetalBuffer; offset: int; nbytes: int
@@ -908,8 +902,9 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
         self._compile_runtime()
 
     def _compile_mesh_ir_to_solved(self, graph: Any, eff_node: NodeArch, *, input_names: Sequence[str] | None, output_names: Sequence[str] | None, state_pairs: Sequence[tuple[str, str]], persistent_ports: Sequence[PersistentStatePort], weight_codecs: Mapping[str, Any] | None) -> SolvedTileGraph:
+        from .algebra import AlgebraicRole
         from .fx_lower import annotate_mesh_ir_with_tile_programs
-        from .numerics_ir import MG_OP_ALLREDUCE, MG_OP_CROSSING_SUM_NORM, MG_OP_CROSSING_SUM_SCONV, MG_OP_EP_RDMA_COMBINE, MG_OP_EP_RDMA_DISPATCH, MG_OP_HIER_SOFTMAX_REDUCE, MG_OP_ROUTER_SUBSPACE_ALLREDUCE, MG_OP_WEIGHT_RING_FETCH, MeshIRGraph
+        from .numerics_ir import MeshIRGraph, infer_ir_node_traits
         if not isinstance(graph, MeshIRGraph):
             raise TypeError(f"Expected SolvedTileGraph or MeshIRGraph, got {type(graph).__name__}")
         work_graph = graph.derive(
@@ -918,9 +913,8 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
             pass_name="CompiledMetalSolvedGraph.copy",
         )
         annotate_mesh_ir_with_tile_programs(work_graph)
-        tx_k = (MG_OP_ALLREDUCE, MG_OP_ROUTER_SUBSPACE_ALLREDUCE, MG_OP_EP_RDMA_DISPATCH, MG_OP_EP_RDMA_COMBINE, MG_OP_HIER_SOFTMAX_REDUCE, MG_OP_WEIGHT_RING_FETCH, MG_OP_CROSSING_SUM_NORM, MG_OP_CROSSING_SUM_SCONV)
         live_fab = live_caps = live_parts = None
-        if self.world_size > 1 and any(getattr(nd, "attrs", {}).get("collective") or getattr(nd, "attrs", {}).get("transfer_edge") or getattr(nd, "attrs", {}).get("op_kind") == "transfer" or getattr(nd, "kind", -1) in tx_k for nd in work_graph.nodes):
+        if self.world_size > 1 and any(infer_ir_node_traits(nd).role is AlgebraicRole.TRANSFER for nd in work_graph.nodes):
             raw_sig = "|".join(f"{i}:{nd.kind}:{nd.inputs}:{nd.outputs}" for i, nd in enumerate(work_graph.nodes))
             live_fab, live_caps, live_parts = self._init_direct_ring(eff_node, raw_sig, max(1, len(work_graph.nodes))).build_live_fabric(eff_node)
         return compile_to_solved_tile_graph(work_graph, eff_node, input_names=input_names, output_names=output_names, state_pairs=state_pairs, persistent_ports=persistent_ports, fabric=live_fab, dma_caps=live_caps, participants=live_parts, world_size=self.world_size, rank=self.rank, weight_codecs=weight_codecs)

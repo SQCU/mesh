@@ -12,7 +12,7 @@ from typing import Any, assert_never
 
 from .abi_schema import TAIL_SCALE_ALIGN_BYTES, emit_tail_scale_offset_c_expr, tail_scale_offset_bytes
 from .algebra import (
-    ALG_C0_COMM, ALG_C1_LIFTED, ALG_C2_INTERVAL, MonoidCombineIR,
+    ALG_C0_COMM, ALG_C1_LIFTED, ALG_C2_INTERVAL, POINTWISE_BINARY_OPS, MonoidCombineIR,
     ScalarBinary, ScalarConst, ScalarExpr, ScalarSelect, ScalarUnary, ScalarVar,
 )
 from .basis_gauge_types import (
@@ -56,22 +56,6 @@ from .vreg_verifier import KernelLaunchContract
 
 _SCALAR_EPILOGUE_KINDS = frozenset({"scale", "bias", "softcap", "silu", "gelu", "relu", "tanh", "residual_add"})
 _SUPPORTED_EPILOGUE_KINDS = _SCALAR_EPILOGUE_KINDS | frozenset({"fwht64", "ifwht64", "quant_i8", "quant_fp8"})
-_STRUCTURAL_EPILOGUE_EXPR_KINDS = frozenset({
-    "", "none", "id", "identity", "linear_epilogue", "normalize_lse", "recurrent_carry_epilogue",
-    "scan_readout", "welford_norm", "rms_norm_scale", "pointwise_epilogue", "rope_epilogue",
-    "repr_convert_epilogue", "store_partial_carrier", "transfer_epilogue",
-})
-_EXPLICIT_ROW_REDUCE_KINDS = frozenset({
-    "reduce", "reduce_sum", "row_reduce", "c0_reduce", "c0_sum", "c0_add", "sum", "reduction",
-})
-_POINTWISE_BINARY_OPS = frozenset({
-    "add", "sub", "mul", "swiglu", "geglu", "add_scale", "res_scale", "residual_add",
-    "silu_bwd", "gelu_bwd", "relu_bwd", "tanh_bwd", "sigmoid_bwd", "softcap_bwd",
-})
-_POINTWISE_OP_KINDS = _POINTWISE_BINARY_OPS | frozenset({
-    "silu", "gelu", "relu", "scale", "cast", "copy", "sigmoid", "tanh", "softcap",
-    "elementwise", "neg", "zero_f32",
-})
 _NOOP_KINDS = ("", "none", "id", "identity")
 
 
@@ -1176,7 +1160,7 @@ def _emit_pointwise_kernel(
     raw_op = str(meta.get("op_kind", st_pd.get("op_kind", step_nd.expr_kind if step_nd is not None else ""))).strip().lower()
     raw_op = "add" if raw_op in ("residual_add", "c0_add") else (("add" if len(prog.inputs) >= 2 else "copy") if raw_op == "elementwise" else raw_op)
     alpha, beta = float(meta.get("alpha", st_pd.get("alpha", 1.0))), float(meta.get("beta", st_pd.get("beta", 0.0)))
-    is_binary = raw_op in _POINTWISE_BINARY_OPS or len(prog.inputs) >= 2
+    is_binary = raw_op in POINTWISE_BINARY_OPS or len(prog.inputs) >= 2
     in_atom = prog.inputs[0].primary_atom if prog.inputs else TensorAtom.BF16
     out_atom = prog.epilogue.out_type.primary_atom if prog.epilogue.out_type else in_atom
     scale_mode, (ra, ba), q_a_max, k_hi, has_fwht64, quant_mode = _resolve_row_output_repr(prog, ep_ops, out_atom=out_atom, emitter="_emit_pointwise_kernel")

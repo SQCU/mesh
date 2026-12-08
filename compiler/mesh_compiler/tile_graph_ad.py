@@ -10,12 +10,12 @@ import math
 from typing import Any
 
 from . import fabric_flow_ir as ff, numerics_ir as nir, tile_monoid_ir as tmi
-from .algebra import RED_SUM_F32, REGISTRY as ALGEBRA_REGISTRY
+from .algebra import RED_SUM_F32, REGISTRY as ALGEBRA_REGISTRY, AlgebraicRole
 from .codec_algebra import CodecExpr, DataDomain, parse_codec_expr, unwrap_codec_transforms
 from .contract_ir import MixedTensorDomain, TensorAtom, TensorContract
 from .graph_lowering_dp import compile_to_solved_tile_graph
 from .hardware_model import NodeArch
-from .numerics_ir import IRNode, IRValue, MeshIRGraph
+from .numerics_ir import IRNode, IRValue, MeshIRGraph, infer_ir_node_traits
 from .tile_monoid_ir import TileMonoidProgram
 
 
@@ -43,11 +43,6 @@ _XFER_IMAPS = {
     "reduce_scatter": (ff.TileIndexMapKind.SCATTER, ff.TileIndexMapKind.CONTIGUOUS, True),
     "all_to_all": (ff.TileIndexMapKind.GATHER, ff.TileIndexMapKind.SCATTER, False),
 }
-_PUB_KINDS = frozenset({nir.MG_OP_LINEAR_PUBLISH, nir.MG_OP_WCODEC_LINEAR_PUBLISH})
-_LIN_KINDS = frozenset({nir.MG_OP_LINEAR, nir.MG_OP_LINEAR_PUBLISH, nir.MG_OP_WCODEC_LINEAR, nir.MG_OP_WCODEC_LINEAR_PUBLISH})
-_REPR_KINDS = frozenset({nir.MG_OP_ACT_WIRE_CODEC, nir.MG_OP_WIRE_TO_WCODEC_ACT, nir.MG_OP_QUANT_MATERIALIZE})
-_XFER_KINDS = frozenset({nir.MG_OP_ALLREDUCE, nir.MG_OP_ROUTER_SUBSPACE_ALLREDUCE, nir.MG_OP_EP_RDMA_DISPATCH, nir.MG_OP_EP_RDMA_COMBINE})
-_REMAT_FAMS = frozenset({"elementwise", "bias_add", "transpose", "concat", "gated_act", "rope", "rms_norm", "repr_convert"})
 _CT_LAYER_ATTR_KEYS = ("layer_idx", "antithetic_depth_idx", "walsh_row", "rad_sign_mask", "debias_scheme")
 _CT_DX_CODEC_ATTR_KEYS = ("weight_codec", "codec_expr", "in_hadamard_basis", "skip_fwht", "act_codomain", "b_domain")
 
@@ -84,27 +79,24 @@ def _make_grad_val(name: str, tmpl: IRValue | None, *, shape: tuple[int, ...] = 
     return IRValue(name=name, shape=sh, mg_dtype=dt, nbytes=nel * eb if nel > 0 else eb, buf_kind=nir.MG_BUF_ARENA, is_persistent=False, domain=DataDomain.RESIDUAL_ACT)
 
 def _classify(node: IRNode) -> str:
-    a, k = node.attrs, int(node.kind); ok = str(a.get("op_kind", "")).strip().lower()
-    tp = a.get("tile_program"); tpk = str(tp.kind).strip().lower() if isinstance(tp, TileMonoidProgram) else ""
-    tpm = dict(tp.metadata) if isinstance(tp, TileMonoidProgram) else {}; bid = int(getattr(nir, "MG_OP_BIAS_ADD", -1))
-    return next((f for f, hit in (
-        ("linear_dx", k == nir.MG_OP_LINEAR_DX or ok == "linear_dx"),
-        ("linear_dw", k == nir.MG_OP_LINEAR_DW or ok == "linear_dw"),
-        ("gate_up_act", k == nir.MG_OP_GATE_UP_ACT or "dual_contract_act" in a or ok == "gate_up_act"),
-        ("linear", isinstance(a.get("contract"), TensorContract) or k in _LIN_KINDS or ok in ("linear", "gemm", "wcodec_linear", "linear_publish")),
-        ("rms_norm", k == nir.MG_OP_CROSSING_SUM_NORM),
-        ("transfer", k in _XFER_KINDS or bool(a.get("transfer_edge") or a.get("collective") or a.get("collective_kind")) or ok in _XFER_ALIASES or ok == "transfer" or tpk == "transfer"),
-        ("bias_add", (bid >= 0 and k == bid) or "bias_add" in a or ok == "bias_add" or (tpk == "pointwise" and str(tpm.get("op_kind", "")).strip().lower() == "bias_add")),
-        ("transpose", k == nir.MG_OP_TRANSPOSE or ok == "transpose"),
-        ("concat", k == nir.MG_OP_CONCAT or ok == "concat"),
-        ("gated_act", ok in ("swiglu", "geglu")),
-        ("affine_scan", bool(a.get("affine_scan")) or "scan_gain_mode" in a or ok in ("affine_scan", "c2_affine_scan", "c2_scalar", "c2_diag") or tpk == "affine_scan"),
-        ("recurrent_carry", k == nir.MG_OP_RECURRENT_CARRY_STEP or ok == "recurrent_carry" or tpk == "recurrent_carry"),
-        ("rope", k == nir.MG_OP_HEAD_NORM_ROPE or ok == "rope" or tpk == "rope" or bool(a.get("standalone_rope"))),
-        ("repr_convert", k in _REPR_KINDS or ok in ("repr_convert", "fwht64", "ifwht64", "fwht", "inv_fwht") or tpk == "repr_convert"),
-        ("rms_norm", k == nir.MG_OP_RMS_NORM or ok == "rms_norm" or tpk == "rms_norm"),
-        ("elementwise", k == nir.MG_OP_ELEMENTWISE or tpk == "pointwise" or ok in _EW_NAMES.values()),
-    ) if hit), "other")
+    tr = infer_ir_node_traits(node)
+    if tr.role is AlgebraicRole.CONTRACTION:
+        return tr.sub_op if tr.sub_op in ("linear_dx", "linear_dw", "gate_up_act") else "linear"
+    if tr.is_norm:
+        return "rms_norm"
+    if tr.role is AlgebraicRole.TRANSFER:
+        return "transfer"
+    if tr.role is AlgebraicRole.INTERVAL_SCAN:
+        return "recurrent_carry" if tr.is_recurrent_carry else "affine_scan"
+    if tr.role is AlgebraicRole.INDEX_MAP:
+        return tr.sub_op if tr.sub_op in ("transpose", "concat") else "other"
+    if tr.role is AlgebraicRole.ELEMENTWISE:
+        if tr.is_rope: return "rope"
+        if tr.is_repr_convert: return "repr_convert"
+        if tr.sub_op == "bias_add": return "bias_add"
+        if tr.sub_op in ("swiglu", "geglu"): return "gated_act"
+        return "elementwise"
+    return "other"
 
 def _clone_node(nd: IRNode, extra: Mapping[str, Any] | None = None) -> IRNode:
     return nd.clone(extra)
@@ -211,10 +203,9 @@ class _ReverseModeEmitter:
         return db
 
     def _xfer(self, fwd: IRNode, ig: str, tmpl: str, base: str, suf: str, *, dck: str = "", sov: tuple[int, int] | None = None) -> str:
-        a, tp, k = fwd.attrs, fwd.attrs.get("tile_program"), int(fwd.kind)
+        a, tp, tr = fwd.attrs, fwd.attrs.get("tile_program"), infer_ir_node_traits(fwd)
         tpm = dict(tp.metadata) if isinstance(tp, TileMonoidProgram) and tp.kind == "transfer" else {}
-        rck = a.get("collective_kind") or (a.get("collective") if isinstance(a.get("collective"), str) else None) or (a.get("transfer_edge") if isinstance(a.get("transfer_edge"), str) else None) or tpm.get("collective_kind") or str(a.get("op_kind", ""))
-        ck = _XFER_ALIASES.get(str(rck or "").strip().lower(), "") or _XFER_ALIASES.get(dck, "") or ("all_reduce" if k in (nir.MG_OP_ALLREDUCE, nir.MG_OP_CROSSING_SUM_NORM, nir.MG_OP_ROUTER_SUBSPACE_ALLREDUCE, nir.MG_OP_LINEAR_PUBLISH, nir.MG_OP_WCODEC_LINEAR_PUBLISH) else ("all_to_all" if k == nir.MG_OP_EP_RDMA_DISPATCH else ("reduce_scatter" if k == nir.MG_OP_EP_RDMA_COMBINE else "p2p")))
+        ck = _XFER_ALIASES.get(str(tr.collective_kind or tpm.get("collective_kind") or dck or "").strip().lower(), "") or _XFER_ALIASES.get(dck, "") or "p2p"
         ws, wc = max(1, int(a.get("world_size", a.get("tp_size", tpm.get("world_size", 2))) or 2)), str(a.get("wire_codec", tpm.get("wire_codec", "bf16"))).strip().lower() or "bf16"
         ml = (str(a.get("monoid_kind", a.get("monoid", "c0_add"))).strip().lower() in ("c0_add", "c0_sum", "sum", "add", "overwrite")) if ck in ("all_reduce", "reduce_scatter") else True
         lin = bool(tpm.get("is_linear_homomorphic", a.get("egraph_wire_hadamard_legal", ml))) and ml
@@ -224,7 +215,7 @@ class _ReverseModeEmitter:
         ack, ae, aex, ahad = _adj_transfer(fwd, ck, ws, wc, lin, r, c)
         dx = self.reg(base, tmpl, shape=(r, c), dtype=int(fwd.mg_dtype)); dt = self.values[dx].mg_dtype; at = _mg_atom(dt)
         ba: dict[str, Any] = {"ad_phase": "bwd", "op_kind": "transfer", "node_id": self._nid(f"transfer_{ack}_{suf}"), "adjoint_of_transfer": True, "collective": True, "collective_kind": ack, "fwd_collective_kind": ck, "world_size": ws, "wire_codec": wc, "wire_codec_expr": aex, "transfer_edge": ae, "src_rank": int(ae.src.device_id), "dst_rank": int(ae.dst.device_id), "src_basis": ae.src_basis, "dst_basis": ae.dst_basis, "skip_encode_fwht": ae.skip_encode_fwht, "skip_decode_fwht": ae.skip_decode_fwht, "egraph_wire_hadamard_legal": ahad, "tile_program": _transfer_prog(ack, r, c, ws, wc, lin, at, at)}
-        self._emit_bwd(IRNode(nir.MG_OP_ALLREDUCE if (ack == "all_reduce" or k not in _XFER_KINDS) else k, dt, [ig], [dx], [r * c, r, c, 0, 0, 0, 0, 0], attrs=ba), fwd=fwd)
+        self._emit_bwd(IRNode(nir.MG_OP_ALLREDUCE if (ack == "all_reduce" or tr.role is not AlgebraicRole.TRANSFER) else int(fwd.kind), dt, [ig], [dx], [r * c, r, c, 0, 0, 0, 0, 0], attrs=ba), fwd=fwd)
         return dx
 
     def _vjp_linear(self, nd: IRNode) -> None:
@@ -232,10 +223,10 @@ class _ReverseModeEmitter:
         out, dy = od; x, w, b = (nd.inputs[i] if i < len(nd.inputs) else None for i in range(3))
         ec, tp = nd.attrs.get("contract"), nd.attrs.get("tile_program"); fwd_ec = ec if isinstance(ec, TensorContract) else None
         if fwd_ec is not None: m, n, k = max(1, int(fwd_ec.total_batch) * int(fwd_ec.M)), max(1, int(fwd_ec.N)), max(1, int(fwd_ec.K))
-        elif isinstance(tp, TileMonoidProgram) and tp.kind in ("gemm", "contract"): m, n, k = max(1, int(tp.batch) * int(tp.m)), max(1, int(tp.n)), max(1, int(tp.k))
+        elif isinstance(tp, TileMonoidProgram) and tp.has_contraction: m, n, k = max(1, int(tp.batch) * int(tp.m)), max(1, int(tp.n)), max(1, int(tp.k))
         else: m, n, k = self._infer_mnk(nd, x, w, out)
         dt = self.values[dy].mg_dtype if dy in self.values else int(nd.mg_dtype)
-        edy = self._xfer(nd, dy, out, f"d_{out}_pub", f"publish_{out}", dck="all_reduce", sov=(m, n)) if _has_xfer(nd, int(nd.kind) in _PUB_KINDS or bool(nd.attrs.get("publish"))) else dy
+        edy = self._xfer(nd, dy, out, f"d_{out}_pub", f"publish_{out}", dck="all_reduce", sov=(m, n)) if _has_xfer(nd, infer_ir_node_traits(nd).is_publish) else dy
         batched = fwd_ec is not None and bool(fwd_ec.batch_dims) and int(fwd_ec.total_batch) > 1
         if x and w and x in self.needs_grad:
             dx_sh = ((*fwd_ec.batch_dims, int(fwd_ec.M), n), (*fwd_ec.batch_dims, n, k) if len(fwd_ec.b_shape) >= 3 else (n, k), (*fwd_ec.batch_dims, int(fwd_ec.M), k)) if (batched and fwd_ec is not None) else ((m, n), (n, k), (m, k))
@@ -374,7 +365,7 @@ class _ReverseModeEmitter:
         sco, dco = str(a.get("src_codomain", tpm.get("src_codomain", "bf16"))).strip().lower(), str(a.get("dst_codomain", tpm.get("dst_codomain", "bf16"))).strip().lower()
         sg, dg = str(a.get("src_gauge", tpm.get("src_gauge", "unit"))).strip().lower(), str(a.get("dst_gauge", tpm.get("dst_gauge", "unit"))).strip().lower()
         dx = self.reg(f"d_{x}", x)
-        self._emit_bwd(IRNode(int(nd.kind) if int(nd.kind) in _REPR_KINDS else nir.MG_OP_QUANT_MATERIALIZE, self.values[dx].mg_dtype, [dy], [dx], [r, c, 0, 0, 0, 0, 0, 0], attrs={"ad_phase": "bwd", "op_kind": "repr_convert", "node_id": self._nid(f"repr_convert_adj_{x}"), "rows": r, "cols": c, "src_basis": db, "dst_basis": sb, "src_codomain": dco, "dst_codomain": sco, "src_gauge": dg, "dst_gauge": sg, "tile_program": tmi.lift_repr_convert_to_tile_ir(r, c, src_basis=db, dst_basis=sb, src_codomain=dco, dst_codomain=sco, src_gauge=dg, dst_gauge=sg)}), fwd=nd)
+        self._emit_bwd(IRNode(nir.MG_OP_QUANT_MATERIALIZE, self.values[dx].mg_dtype, [dy], [dx], [r, c, 0, 0, 0, 0, 0, 0], attrs={"ad_phase": "bwd", "op_kind": "repr_convert", "node_id": self._nid(f"repr_convert_adj_{x}"), "rows": r, "cols": c, "src_basis": db, "dst_basis": sb, "src_codomain": dco, "dst_codomain": sco, "src_gauge": dg, "dst_gauge": sg, "tile_program": tmi.lift_repr_convert_to_tile_ir(r, c, src_basis=db, dst_basis=sb, src_codomain=dco, dst_codomain=sco, src_gauge=dg, dst_gauge=sg)}), fwd=nd)
         self.accum(x, dx)
 
     def _vjp_affine_scan(self, nd: IRNode) -> None:
@@ -416,9 +407,11 @@ class _ReverseModeEmitter:
         a, tp = nd.attrs, nd.attrs.get("tile_program")
         tpm = dict(tp.metadata) if isinstance(tp, TileMonoidProgram) and tp.kind == "rms_norm" else {}
         _, sr, sc = _shape_rc(self.values[x].shape if x in self.values else (), 1)
-        ic = _has_xfer(nd, int(nd.kind) == nir.MG_OP_CROSSING_SUM_NORM)
-        r = max(1, (_u(nd, 1) if int(nd.kind) == nir.MG_OP_CROSSING_SUM_NORM else _u(nd, 0)) or sr)
-        d = max(1, (_u(nd, 2) if int(nd.kind) == nir.MG_OP_CROSSING_SUM_NORM else _u(nd, 1)) or sc)
+        tr = infer_ir_node_traits(nd)
+        is_cross_norm = tr.is_norm and tr.is_publish
+        ic = _has_xfer(nd, is_cross_norm)
+        r = max(1, (_u(nd, 1) if is_cross_norm else _u(nd, 0)) or sr)
+        d = max(1, (_u(nd, 2) if is_cross_norm else _u(nd, 1)) or sc)
         eps, goff = _f(nd, 0, 0.0) or float(a.get("eps", tpm.get("eps", 1e-6))), bool(a.get("gemma_offset", tpm.get("gemma_offset", False)))
         dx = self.reg(f"d_{x}_norm" if ic else f"d_{x}", x, shape=(r, d), dtype=int(nd.mg_dtype)); dxdt = self.values[dx].mg_dtype
         dw = self.reg(f"d_{w}", w, shape=(d,), dtype=dxdt) if w else None
@@ -469,7 +462,9 @@ def _apply_remat(g: MeshIRGraph, arch: NodeArch, fwd_prod: Mapping[str, IRNode],
         out.append(nid)
     for ev in (nm for nm in fwd_order if nm in evicted):
         pnd = fwd_prod.get(ev)
-        if ev not in saved or ev in rmap or pnd is None or pnd.effects.mutates or pnd.effects.collective is not None or pnd.effects.fence_scope != "NONE" or _has_xfer(pnd, int(pnd.kind) == nir.MG_OP_CROSSING_SUM_NORM) or _classify(pnd) not in _REMAT_FAMS: continue
+        if ev not in saved or ev in rmap or pnd is None or pnd.effects.mutates or pnd.effects.collective is not None or pnd.effects.fence_scope != "NONE": continue
+        p_tr = infer_ir_node_traits(pnd)
+        if _has_xfer(pnd, p_tr.is_norm and p_tr.is_publish) or not p_tr.is_rematerializable: continue
         if any(i in evicted and i not in rmap for i in pnd.inputs if i is not None) or (fb := next((i for i, nd in enumerate(nodes) if nd.attrs.get("ad_phase") == "bwd" and ev in nd.inputs), None)) is None: continue
         rinps, hoist, hseen = [rmap.get(i, i) if i is not None else None for i in pnd.inputs], [], set()
         for inp in rinps:
@@ -509,9 +504,10 @@ def differentiate_mesh_ir_graph(
     annotate_mesh_ir_with_tile_programs(cloned); fwd_cnt, topo = len(cloned.nodes), _topo_order(cloned)
     if output_names is not None: outs = tuple(dict.fromkeys(str(nm) for nm in output_names))
     else:
+        sent_outs = tuple(dict.fromkeys(i for nd in cloned.nodes if nd.attrs.get("is_graph_output") and not nd.outputs for i in nd.inputs if i is not None))
         cons = {i for nd in cloned.nodes for i in nd.inputs if i is not None}
         prod = list(dict.fromkeys(o for nd in cloned.nodes for o in nd.outputs if o is not None))
-        outs = tuple([nm for nm in prod if nm not in cons and not _is_weight(cloned.values.get(nm))] or ([o for o in cloned.nodes[-1].outputs if o is not None] if cloned.nodes else ()))
+        outs = sent_outs or tuple([nm for nm in prod if nm not in cons and not _is_weight(cloned.values.get(nm))] or ([o for o in cloned.nodes[-1].outputs if o is not None] if cloned.nodes else ()))
     rope_aux = {x for nd in cloned.nodes if _classify(nd) == "rope" for x in nd.inputs[1:] if x is not None}
     prod_set = {o for nd in cloned.nodes for o in nd.outputs if o is not None}
     wrts = tuple(dict.fromkeys(str(nm) for nm in wrt_inputs)) if wrt_inputs is not None else tuple(dict.fromkeys(i for nd in cloned.nodes for i in nd.inputs if i is not None and i not in prod_set and i not in rope_aux and not (i in cloned.values and int(cloned.values[i].mg_dtype) in (nir.MG_DTYPE_I32, nir.MG_DTYPE_U32))))

@@ -209,6 +209,60 @@ ScalarUnaryOp = Literal[
 ScalarBinaryOp = Literal["add", "sub", "mul", "div", "max", "min", "pow"]
 ScalarCmpOp = Literal["gt", "ge", "lt", "le", "eq", "ne"]
 
+SCALAR_BINARY_OPS: frozenset[str] = frozenset({"add", "sub", "mul", "div", "max", "min", "pow"})
+POINTWISE_ACTIVATION_OPS: frozenset[str] = frozenset({"silu", "gelu", "relu", "tanh"})
+POINTWISE_EPILOGUE_FUSIBLE_OPS: frozenset[str] = POINTWISE_ACTIVATION_OPS | frozenset({"softcap", "scale"})
+POINTWISE_BINARY_OPS: frozenset[str] = SCALAR_BINARY_OPS | frozenset({
+    "swiglu", "geglu", "add_scale", "res_scale", "residual_add", "mul_slice", "bias_add",
+    "silu_bwd", "gelu_bwd", "relu_bwd", "tanh_bwd", "sigmoid_bwd", "softcap_bwd", "swiglu_bwd", "geglu_bwd",
+})
+POINTWISE_NONLINEAR_OPS: frozenset[str] = frozenset({
+    "silu", "gelu", "relu", "tanh", "sigmoid", "softcap", "swiglu", "geglu",
+    "exp", "exp2", "log", "log2", "sqrt", "rsqrt", "abs", "recip", "pow",
+    "mul", "div", "max", "min", "elementwise_nonlin", "bias_add", "add_const", "rsub_const",
+})
+POINTWISE_ADDITIVE_OPS: frozenset[str] = frozenset({
+    "add", "c0_add", "residual_add", "elemwise_add", "elementwise", "copy",
+})
+
+
+class AlgebraicRole(str, Enum):
+    """Closed 7-role structural classification of any linear-algebraic operator."""
+
+    CONTRACTION = "contraction"
+    STREAM_2C = "stream_2c"
+    ROW_FOLD = "row_fold"
+    INTERVAL_SCAN = "interval_scan"
+    ELEMENTWISE = "elementwise"
+    INDEX_MAP = "index_map"
+    TRANSFER = "transfer"
+
+
+@dataclass(frozen=True)
+class OpAlgebraicTraits:
+    """Single structural algebraic-trait descriptor consumed by DP, E-graph, AD, and backends."""
+
+    role: AlgebraicRole
+    sub_op: str = ""
+    is_linear_in_basis: bool = True
+    is_epilogue_fusible: bool = False
+    supports_stream_ext: bool = False
+    is_fusible_unary_epilogue: bool = False
+    is_activation: bool = False
+    is_norm: bool = False
+    is_order_monoid: bool = False
+    is_matrix_scan: bool = False
+    is_recurrent_carry: bool = False
+    is_publish: bool = False
+    is_repr_convert: bool = False
+    is_rope: bool = False
+    is_custom_monoid_fold: bool = False
+    is_rematerializable: bool = False
+    is_binary: bool = False
+    is_additive: bool = False
+    collective_kind: str = ""
+
+
 
 @dataclass(frozen=True)
 class ScalarConst:
@@ -490,14 +544,16 @@ def builtin_combine_ir(kind: str) -> MonoidCombineIR:
 
 __all__ = [
     "AFFINE_SCAN_COMBINE_IR", "ALG_C0_COMM", "ALG_C1_LIFTED", "ALG_C2_INTERVAL", "ALG_NONE",
-    "AlgebraicOp", "BUILTIN_COMBINE_IRS", "GUMBEL_MAX_COMBINE_IR", "LINEAR_SUM_OPS",
+    "AlgebraicOp", "AlgebraicRole", "BUILTIN_COMBINE_IRS", "GUMBEL_MAX_COMBINE_IR", "LINEAR_SUM_OPS",
     "MATRIX_SCAN_COMBINE_IR", "MAX_COMBINE_IR", "MIN_COMBINE_IR", "MonoidCombineIR",
-    "MonoidKind", "ONLINE_LSE_COMBINE_IR", "ONLINE_SOFTMAX_COMBINE_IR", "PURE_MONOIDS",
+    "MonoidKind", "ONLINE_LSE_COMBINE_IR", "ONLINE_SOFTMAX_COMBINE_IR", "OpAlgebraicTraits",
+    "POINTWISE_ACTIVATION_OPS", "POINTWISE_ADDITIVE_OPS", "POINTWISE_BINARY_OPS",
+    "POINTWISE_EPILOGUE_FUSIBLE_OPS", "POINTWISE_NONLINEAR_OPS", "PURE_MONOIDS",
     "PureMonoid", "REGISTRY", "RED_AFFINE_SCAN_F32", "RED_GUMBEL_MAX_F32", "RED_MATRIX_SCAN_F32",
     "RED_MAX_BF16", "RED_MAX_F16", "RED_MAX_F32", "RED_MIN_BF16", "RED_MIN_F16", "RED_MIN_F32",
     "RED_NONE", "RED_ONLINE_LSE_F32", "RED_ONLINE_SOFTMAX_F32", "RED_SUM_BF16", "RED_SUM_F16",
     "RED_SUM_F32", "RED_SUM_HAD_I6", "RED_SUM_HAD_I8", "RED_SUM_I32", "RED_SUM_I64",
-    "RED_WELFORD_F32", "SUM_COMBINE_IR", "ScalarBinary", "ScalarBinaryOp", "ScalarCmpOp",
+    "RED_WELFORD_F32", "SCALAR_BINARY_OPS", "SUM_COMBINE_IR", "ScalarBinary", "ScalarBinaryOp", "ScalarCmpOp",
     "ScalarConst", "ScalarExpr", "ScalarSelect", "ScalarUnary", "ScalarUnaryOp", "ScalarVar",
     "WELFORD_COMBINE_IR", "builtin_combine_ir", "complete_tag", "eval_scalar_expr",
     "is_linear_coalescable_sum", "leaf_tag", "monoid_of_op", "red_alg", "red_op",
