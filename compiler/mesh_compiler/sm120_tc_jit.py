@@ -12,16 +12,18 @@ from typing import Any
 from .abi_schema import emit_tail_scale_offset_c_expr
 from .basis_gauge_types import type_check_program
 from .codec_algebra import (
-    AtomKind,
-    CodecAtom,
     CodecExpr,
     MixedRadixPack,
-    OrthoWrap,
-    ResidualCode,
-    SparseOutlierSplit,
-    resolve_k_axis_block_split_strata,
 )
-from .codec_micro_ir import CodecMicroProgram, emit_codec_cuda, lower_codec_expr
+from .codec_micro_ir import (
+    CodecMicroProgram,
+    CodecTransducerSpec,
+    TransducerStratum,
+    emit_codec_cuda,
+    lift_domain_to_codec_expr,
+    lower_codec_expr,
+    lower_codec_to_transducer,
+)
 from .contract_ir import MixedTensorDomain, StratumSpec, TensorAtom
 from .sm120_jit_codegen import (
     _SCALAR_EPILOGUE_KINDS,
@@ -144,54 +146,6 @@ def _resolve_act_codomain(prog: TileMonoidProgram | None, act_codomain: str | No
     if c not in ("bf16", "i8", "fp8", "nvfp4", "mixed_bf16_nvfp4"):
         raise ValueError(f"Unsupported act_codomain={c!r}")
     return c
-
-
-def _is_pure_nvfp4_micro(m: CodecMicroProgram | None) -> bool:
-    return (
-        m is not None and tuple(sp.name for sp in m.inputs) == ("data", "scale", "gscale")
-        and any(getattr(op, "atom_kind", "") == "NVFP4" for op in m.ops)
-        and not any(type(op).__name__ == "OrthoTransformOp" for op in m.ops)
-    )
-
-
-def _is_pure_bf16_micro(m: CodecMicroProgram | None) -> bool:
-    return (
-        m is not None and len(m.inputs) == 1 and m.inputs[0].name == "data" and m.inputs[0].dtype in ("u16", "bf16")
-        and any(getattr(op, "atom_kind", "") == "BF16" for op in m.ops)
-        and not any(type(op).__name__ in ("OrthoTransformOp", "ScaleApplyOp", "CombineStrataOp") for op in m.ops)
-    )
-
-
-def _unwrap_for_fast_mma(expr: CodecExpr, *, skip_fwht: bool) -> CodecExpr:
-    cur = expr
-    while isinstance(cur, OrthoWrap) and skip_fwht:
-        cur = cur.inner
-    return cur
-
-
-def _resolve_residual_strata(expr: CodecExpr, k_dim: int, *, skip_fwht: bool) -> tuple[CodecExpr, CodecExpr] | None:
-    core = _unwrap_for_fast_mma(expr, skip_fwht=skip_fwht).unwrap_transforms().core
-    if not isinstance(core, ResidualCode) or int(core.rank_r) > 0 or (k_dim % 64) != 0:
-        return None
-    b_core = _unwrap_for_fast_mma(core.base, skip_fwht=skip_fwht).unwrap_transforms().core
-    r_core = _unwrap_for_fast_mma(core.residual, skip_fwht=skip_fwht).unwrap_transforms().core
-    if isinstance(b_core, MixedRadixPack) and isinstance(r_core, MixedRadixPack):
-        return (core.base, core.residual)
-    if _is_pure_nvfp4_micro(lower_codec_expr(core.base, direction="decode", skip_fwht=skip_fwht)) and _is_pure_nvfp4_micro(lower_codec_expr(core.residual, direction="decode", skip_fwht=skip_fwht)):
-        return (core.base, core.residual)
-    return None
-
-
-def _resolve_nvfp4_sparse_outlier(expr: CodecExpr, *, skip_fwht: bool) -> tuple[int, str] | None:
-    core = _unwrap_for_fast_mma(expr, skip_fwht=skip_fwht)
-    if not isinstance(core, SparseOutlierSplit) or int(core.block_size) != 64 or int(core.k_outliers) <= 0:
-        return None
-    if not _is_pure_nvfp4_micro(lower_codec_expr(core.bulk, direction="decode", skip_fwht=skip_fwht)):
-        return None
-    sp_val = next((sp for sp in lower_codec_expr(expr, direction="decode", skip_fwht=skip_fwht).inputs if sp.role == "sparse_val"), None)
-    if sp_val is None or sp_val.dtype not in ("bf16", "f32", "fp8", "u8", "u16"):
-        return None
-    return (int(core.k_outliers), "bf16" if sp_val.dtype in ("bf16", "u16") else ("fp8" if sp_val.dtype in ("fp8", "u8") else "f32"))
 
 
 def _resolve_trans(prog: TileMonoidProgram | None) -> tuple[bool, bool]:
@@ -466,49 +420,47 @@ def _emit_stratum_pipeline(
 
 
 def _emit_k_axis_block_split_tc_gemm(
-    prog: TileMonoidProgram, k_strata: tuple[tuple[int, int, CodecExpr], ...], *, bm: int, bn: int, bk: int,
+    prog: TileMonoidProgram, tspec: CodecTransducerSpec, *, bm: int, bn: int, bk: int,
     stages: int, split_k: int, out_bf16: bool | None, epilogue_ops: Sequence[Any], skip_fwht: bool,
     kernel_name: str | None, act_codomain: str | None = None,
-    stratum_prefixes: tuple[str, ...] | None = None, final_gain_param: str | None = None,
     plan: ParetoTilePlan | None = None, swizzle_bits: int | None = None, swizzle_base: int | None = None,
     swizzle_shift: int | None = None,
 ) -> Sm120JitKernelSource:
-    """Heterogeneous fast-MMA K-axis ``BlockSplitSum`` / ``ResidualCode`` SM120 TC GEMM."""
+    """Heterogeneous fast-MMA multi-stratum SM120 TC GEMM driven strictly by ``CodecTransducerSpec``."""
     eff_plan = _resolve_plan(prog, plan)
     eff_bk = int(eff_plan.bk) if bk <= 0 else int(bk)
-    # Route K-axis BlockSplitSum / ResidualCode containing 1+ MixedRadixPack strata
-    # (with optional arbitrary BF16 or NVFP4 non-MR strata) opaquely through ONE C0_COMM kernel
-    mr_entries: list[tuple[int, int, int, MixedRadixPack]] = []
-    for si, (k0, kl, sc) in enumerate(k_strata):
-        mc = _unwrap_for_fast_mma(sc, skip_fwht=skip_fwht).unwrap_transforms().core
-        if isinstance(mc, MixedRadixPack):
-            mr_entries.append((si, k0, kl, mc))
+    final_gain_param = tspec.final_gain_param or None
+    mr_entries: list[tuple[int, TransducerStratum, MixedRadixPack]] = [
+        (si, st, st.codec.unwrap_transforms().core)
+        for si, st in enumerate(tspec.strata)
+        if st.radix_spec is not None and isinstance(st.codec.unwrap_transforms().core, MixedRadixPack)
+    ]
     if mr_entries:
-        mr_sis = {si for si, _, _, _ in mr_entries}
-        ra0, rw0 = int(mr_entries[0][3].row_pack), int(mr_entries[0][3].col_pack)
-        if any(int(mc.row_pack) != ra0 or int(mc.col_pack) != rw0 for _, _, _, mc in mr_entries):
-            raise ValueError(f"Multi-stratum SM120 MR composition requires uniform (row_pack, col_pack), got {[(int(mc.row_pack), int(mc.col_pack)) for _, _, _, mc in mr_entries]}")
-        non_mr = [(si, k0, kl, sc, _unwrap_for_fast_mma(sc, skip_fwht=skip_fwht).unwrap_transforms().core) for si, (k0, kl, sc) in enumerate(k_strata) if si not in mr_sis]
+        mr_sis = {si for si, _, _ in mr_entries}
+        ra0, rw0 = int(mr_entries[0][2].row_pack), int(mr_entries[0][2].col_pack)
+        if any(int(mc.row_pack) != ra0 or int(mc.col_pack) != rw0 for _, _, mc in mr_entries):
+            raise ValueError(f"Multi-stratum SM120 MR composition requires uniform (row_pack, col_pack), got {[(int(mc.row_pack), int(mc.col_pack)) for _, _, mc in mr_entries]}")
+        non_mr = [(si, st) for si, st in enumerate(tspec.strata) if si not in mr_sis]
         k_hi_tot, hi_stream = 0, ""
         aux_strata: list[tuple[int, int, str, str]] = []
-        for si, k0, kl, sc, nc in non_mr:
-            pfx = (stratum_prefixes[si] if (stratum_prefixes is not None and si < len(stratum_prefixes)) else f"s{si}_").removeprefix("w_")
-            if isinstance(nc, CodecAtom) and nc.kind is AtomKind.BF16:
-                if len(non_mr) == 1 and k0 == 0:
-                    k_hi_tot, hi_stream = int(kl), f"{pfx}data"
+        for si, st in non_mr:
+            pfx = (st.stream_prefix or f"w_s{si}_").removeprefix("w_")
+            if st.is_pure_bf16:
+                if len(non_mr) == 1 and st.k_start == 0:
+                    k_hi_tot, hi_stream = int(st.k_len), f"{pfx}data"
                 else:
-                    aux_strata.append((int(k0), int(kl), "bf16", pfx))
-            elif isinstance(nc, CodecAtom) and nc.kind is AtomKind.FP4_E2M1 and (int(kl) % 64) == 0:
-                aux_strata.append((int(k0), int(kl), "nvfp4", pfx))
+                    aux_strata.append((int(st.k_start), int(st.k_len), "bf16", pfx))
+            elif st.is_pure_nvfp4 and (int(st.k_len) % 64) == 0:
+                aux_strata.append((int(st.k_start), int(st.k_len), "nvfp4", pfx))
             else:
-                raise ValueError(f"SM120 MR K-axis split non-MR stratum {(k0, kl, nc)} cannot be silently coerced")
+                raise ValueError(f"SM120 MR K-axis split non-MR stratum {(st.k_start, st.k_len, st.codec)} cannot be silently coerced")
         mr_strata_arg = tuple(
-            (int(k0), int(kl), mc, (f"{stratum_prefixes[si] if (stratum_prefixes is not None and si < len(stratum_prefixes)) else f's{si}_'}data").removeprefix("w_"), (f"{stratum_prefixes[si] if (stratum_prefixes is not None and si < len(stratum_prefixes)) else f's{si}_'}rscale").removeprefix("w_"))
-            for si, k0, kl, mc in mr_entries
+            (int(st.k_start), int(st.k_len), mc, f"{(st.stream_prefix or f'w_s{si}_').removeprefix('w_')}data", f"{(st.stream_prefix or f'w_s{si}_').removeprefix('w_')}rscale")
+            for si, st, mc in mr_entries
         )
         single_mr = len(mr_entries) == 1 and not aux_strata
         return _emit_mixed_radix_tc_gemm(
-            prog, mr_entries[0][3], bm=bm, bn=bn, bk=eff_bk, stages=stages, split_k=split_k, plan=eff_plan,
+            prog, mr_entries[0][2], bm=bm, bn=bn, bk=eff_bk, stages=stages, split_k=split_k, plan=eff_plan,
             out_bf16=out_bf16, epilogue_ops=epilogue_ops, kernel_name=kernel_name,
             k_hi=k_hi_tot, w_hi_stream=hi_stream if k_hi_tot > 0 else "",
             w_lo_stream=mr_strata_arg[0][3], w_lo_rscale_stream=mr_strata_arg[0][4],
@@ -540,10 +492,10 @@ def _emit_k_axis_block_split_tc_gemm(
         64: _emit_mma_inner_loop(tm=tm, tn=tn, k_per_stage=1, row_v4=2, swz_fn="tc_swz_f4_64", mma_fn="mma_nvfp4_e2m1_m16n8k64", is_nvfp4_sf=True, indent="            "),
     }
 
-    for si, (k0, kl, sc) in enumerate(k_strata):
-        pfx = stratum_prefixes[si] if (stratum_prefixes is not None and si < len(stratum_prefixes)) else f"w_s{si}_"
-        s_micro = lower_codec_expr(sc, direction="decode", skip_fwht=skip_fwht)
-        if _is_pure_nvfp4_micro(s_micro) and (kl % 64) == 0:
+    for si, st in enumerate(tspec.strata):
+        k0, kl, s_micro = int(st.k_start), int(st.k_len), st.micro
+        pfx = st.stream_prefix or f"w_s{si}_"
+        if st.is_pure_nvfp4 and (kl % 64) == 0:
             s_bk = eff_bk if eff_bk in (64, 128) else 64
             has_nvfp4 = True
             s_rv4, s_kps = s_bk // 32, s_bk // 64
@@ -552,7 +504,7 @@ def _emit_k_axis_block_split_tc_gemm(
             max_stage_v4 = max(max_stage_v4, s_stage_v4)
             params.extend([(f"const uint8_t* __restrict__ {pfx}data", f"{pfx}data", "ptr"), (f"const uint8_t* __restrict__ {pfx}scale", f"{pfx}scale", "ptr"), (f"const float* __restrict__ {pfx}gscale", f"{pfx}gscale", "ptr")])
             meta_strata.append({"si": si, "kind": "nvfp4", "k0": k0, "kl": kl, "pfx": pfx, "bk": s_bk, "rv4": s_rv4, "kps": s_kps, "sm_a": s_sm_a, "sm_b": s_sm_b, "stage_v4": s_stage_v4})
-        elif _is_pure_bf16_micro(s_micro):
+        elif st.is_pure_bf16:
             has_bf16_mma = True
             s_stage_v4 = smem_a_bf16_v4 + smem_b_bf16_v4
             max_stage_v4 = max(max_stage_v4, s_stage_v4)
@@ -639,7 +591,7 @@ def _emit_k_axis_block_split_tc_gemm(
         program_kind="tc_gemm_splitk_s1" if split_k > 1 else "tc_gemm", monoid_kind="c0_add",
         tile_config=(("bm", bm), ("bn", bn), ("bk", eff_bk), ("stages", stages), ("split_k", split_k), ("trans_a", False), ("trans_b", True)),
         epilogue_ops=eff_eps, threads=threads, smem_bytes=(stages * max_stage_v4 + sb_scratch_v4) * 16 + lut_total,
-        features=(*(["mma:mma_nvfp4_e2m1_m16n8k64"] if has_nvfp4 else []), *(["mma:mma_bf16_m16n8k16"] if has_bf16_mma else []), f"block_split_strata={len(k_strata)}", f"act:{eff_act}", f"tile={bm}x{bn}", f"stages={stages}", swz_tag, *ep_feats),
+        features=(*(["mma:mma_nvfp4_e2m1_m16n8k64"] if has_nvfp4 else []), *(["mma:mma_bf16_m16n8k16"] if has_bf16_mma else []), f"block_split_strata={len(tspec.strata)}", f"act:{eff_act}", f"tile={bm}x{bn}", f"stages={stages}", swz_tag, *ep_feats),
         stage_role="tc_splitk_s1" if split_k > 1 else "tc_gemm", output_param_names=("O",), weight_param_names=w_pnames, launch_bounds=threads,
     )
 
@@ -658,29 +610,23 @@ def _emit_parametric_tc_gemm(
         weight_codec = getattr(prog, "weight_codec", None)
     eff_skip_fwht = bool(skip_fwht or (prog is not None and (bool(dict(prog.metadata).get("skip_fwht", False)) or resolve_canonical_epilogue(prog).skip_fwht)))
     swz_kw: dict[str, Any] = {"plan": eff_plan, "swizzle_bits": swizzle_bits, "swizzle_base": swizzle_base, "swizzle_shift": swizzle_shift}
+    eff_wc: CodecExpr | None = weight_codec
     if prog is not None:
-        type_check_program(prog, skip_fwht=eff_skip_fwht, weight_codec=weight_codec)
+        type_check_program(prog, skip_fwht=eff_skip_fwht, weight_codec=eff_wc)
         if not any(isinstance(n, ContractNode) for n in prog.fold.body):
             raise ValueError(f"TileMonoidProgram {prog.name!r} has no ContractNode")
-        if weight_codec is None and len(prog.inputs) >= 2 and prog.inputs[1].domain is not None and len(prog.inputs[1].domain.strata) > 1:
-            b_k_strata = tuple(
-                (int(s.col_start), int(s.col_extent), s.codec_expr if s.codec_expr is not None else MixedTensorDomain.uniform(int(s.col_extent), s.atom, basis=s.basis).to_codec_expr())
-                for s in prog.inputs[1].domain.strata if s.atom != TensorAtom.ZERO and int(s.col_extent) > 0
-            )
-            return _emit_k_axis_block_split_tc_gemm(prog, b_k_strata, bm=bm, bn=bn, bk=bk, stages=stages, split_k=split_k, out_bf16=out_bf16, epilogue_ops=epilogue_ops, skip_fwht=eff_skip_fwht, kernel_name=kernel_name, act_codomain=act_codomain, **swz_kw)
-        if weight_codec is not None and (k_strata := resolve_k_axis_block_split_strata(weight_codec, int(prog.k))) is not None:
-            return _emit_k_axis_block_split_tc_gemm(prog, k_strata, bm=bm, bn=bn, bk=bk, stages=stages, split_k=split_k, out_bf16=out_bf16, epilogue_ops=epilogue_ops, skip_fwht=eff_skip_fwht, kernel_name=kernel_name, act_codomain=act_codomain, **swz_kw)
-        if weight_codec is not None and (res_pair := _resolve_residual_strata(weight_codec, int(prog.k), skip_fwht=eff_skip_fwht)) is not None:
-            return _emit_k_axis_block_split_tc_gemm(prog, ((0, int(prog.k), res_pair[0]), (0, int(prog.k), res_pair[1])), bm=bm, bn=bn, bk=bk, stages=stages, split_k=split_k, out_bf16=out_bf16, epilogue_ops=epilogue_ops, skip_fwht=eff_skip_fwht, kernel_name=kernel_name, act_codomain=act_codomain, stratum_prefixes=("w_base_", "w_res_"), final_gain_param="w_mmse_gain", **swz_kw)
+        if eff_wc is None and len(prog.inputs) >= 2:
+            eff_wc = lift_domain_to_codec_expr(prog.inputs[1].domain)
+    tspec: CodecTransducerSpec | None = lower_codec_to_transducer(eff_wc, int(prog.k) if prog is not None else 0, skip_fwht=eff_skip_fwht) if eff_wc is not None else None
+    if prog is not None and tspec is not None and len(tspec.strata) > 1:
+        return _emit_k_axis_block_split_tc_gemm(prog, tspec, bm=bm, bn=bn, bk=bk, stages=stages, split_k=split_k, out_bf16=out_bf16, epilogue_ops=epilogue_ops, skip_fwht=eff_skip_fwht, kernel_name=kernel_name, act_codomain=act_codomain, **swz_kw)
+    if tspec is not None and tspec.radix_spec is not None and isinstance((_mr_core := tspec.strata[0].codec.unwrap_transforms().core), MixedRadixPack):
+        return _emit_mixed_radix_tc_gemm(prog, _mr_core, bm=bm, bn=bn, bk=bk, stages=stages, split_k=split_k, plan=eff_plan, out_bf16=out_bf16, epilogue_ops=epilogue_ops, kernel_name=kernel_name)
+    st0 = tspec.strata[0] if (tspec is not None and tspec.strata) else None
+    weight_micro = st0.micro if st0 is not None else None
+    sp_nvfp4 = st0.sparse_nvfp4 if st0 is not None else None
 
-    weight_micro = lower_codec_expr(weight_codec, direction="decode", skip_fwht=eff_skip_fwht) if weight_codec is not None else None
-    if weight_codec is not None:
-        _wc_core = weight_codec.unwrap_transforms().core
-        if isinstance(_wc_core, MixedRadixPack) and _wc_core.carry_free_mma:
-            return _emit_mixed_radix_tc_gemm(prog, _wc_core, bm=bm, bn=bn, bk=bk, stages=stages, split_k=split_k, plan=eff_plan, out_bf16=out_bf16, epilogue_ops=epilogue_ops, kernel_name=kernel_name)
-    sp_nvfp4 = _resolve_nvfp4_sparse_outlier(weight_codec, skip_fwht=eff_skip_fwht) if weight_codec is not None else None
-
-    eff_nvfp4 = bool(is_nvfp4) or (weight_codec is None and not is_fp8 and prog is not None and len(prog.inputs) >= 2 and prog.inputs[0].domain.is_uniform and prog.inputs[1].domain.is_uniform and prog.inputs[0].primary_atom == TensorAtom.NVFP4_E2M1 and prog.inputs[1].primary_atom == TensorAtom.NVFP4_E2M1)
+    eff_nvfp4 = bool(is_nvfp4) or (eff_wc is None and not is_fp8 and prog is not None and len(prog.inputs) >= 2 and prog.inputs[0].domain.is_uniform and prog.inputs[1].domain.is_uniform and prog.inputs[0].primary_atom == TensorAtom.NVFP4_E2M1 and prog.inputs[1].primary_atom == TensorAtom.NVFP4_E2M1)
     trans_a, trans_b = _resolve_trans(prog)
 
     eff_out_bf16 = False if split_k > 1 else _resolve_out_bf16(prog, out_bf16)
@@ -688,7 +634,7 @@ def _emit_parametric_tc_gemm(
     eff_eps = () if split_k > 1 else _collect_epilogues(prog, epilogue_ops)
     ep_fn, ep_params, ep_feats, ep_call = _emit_epilogue_fn(eff_eps, res_is_bf16=eff_out_bf16)
     wm, wn, total_warps, threads, tm, tn = _warp_layout(bm, bn, int(eff_plan.num_subgroups), eff_plan.warp_grid)
-    is_w_nvfp4 = _is_pure_nvfp4_micro(weight_micro) or (sp_nvfp4 is not None)
+    is_w_nvfp4 = bool(st0 is not None and (st0.is_pure_nvfp4 or sp_nvfp4 is not None))
     use_w4a4_nvfp4_tc = weight_micro is not None and eff_act in ("bf16", "nvfp4", "mixed_bf16_nvfp4") and not trans_a and bk in (64, 128) and is_w_nvfp4
 
     use_w4a4_prequant_a = use_w4a4_nvfp4_tc and eff_act in ("nvfp4", "mixed_bf16_nvfp4")

@@ -836,7 +836,7 @@ def _emit_nax_pipelined_tg_strata(
     sm_invsw: str = "", a_gather_fn: Optional[Callable[[str, str, str, str], str]] = None,
 ) -> Tuple[List[str], List[str], List[str], int]:
     """Unified software-pipelined ping-pong TG-SRAM ``CodecMicroProgram`` loader + NAX MMA for all codecs (``i8`` and ``bf16``)."""
-    from .codec_micro_ir import ScaleApplyOp, emit_codec_air_ssa
+    from .codec_micro_ir import CombineStrataOp, ScaleApplyOp, _micro_has_cross_lane_ops, emit_codec_air_ssa
 
     is_i8 = target_atom == "i8"
     el_ty, vec_ty, el_align, mma_op = (
@@ -942,8 +942,7 @@ def _emit_nax_pipelined_tg_strata(
 
         is_exact_n = (ext_n_v == str(BN)) and ((n_units % nsg) == 0)
         n_unroll = (n_units + nsg - 1) // nsg
-        _probe_ssa = emit_codec_air_ssa(micro, prefix="_p", tg_lut_bufs=tg_lut_map, target_atom=("i8" if is_i8 else "bf16"), defer_row_scale=is_i8, defer_blk_scale=is_i8, buf_map={sp.name: f"%{sp.name}" for sp, _, _, _ in stream_specs if sp.name not in tg_lut_map}, buf_types={sp.name: ir_ty for sp, _, ir_ty, _ in stream_specs}, inv_row_scale_var=("%inv" if uses_e4m3 else None))
-        do_unroll = is_exact_n and (n_unroll * (_probe_ssa.count("\n") + 1) <= 1200)
+        do_unroll = is_exact_n and (n_unroll <= 32) and (not uses_e4m3) and (not _micro_has_cross_lane_ops(micro)) and (not any(isinstance(op, CombineStrataOp) for op in micro.ops))
 
         def _emit_tile_decode(ks_v: str, sb_dst: str, tag: str, prev_lbl: str, out_lbl: str) -> str:
             kb0_ir = (f"  %{tag}_kb0 = shl nuw i32 {ks_v}, {sub_sh}\n" if sub_blks > 1 else f"  %{tag}_kb0 = add nuw i32 {ks_v}, 0\n") if ks_v != "0" else f"  %{tag}_kb0 = add nuw i32 0, 0\n"
@@ -1105,7 +1104,7 @@ class AirModuleBuilder:
         sparse_tiles: bool = False, sparse_gather_a: bool = False, sparse_n_stride: Optional[int] = None,
     ) -> AirKernelSpec:
         """Single parametric NAX GEMM transducer: direct HW MMA or software-pipelined ``CodecMicroIR`` TG loader."""
-        from .codec_micro_ir import ScaleApplyOp
+        from .codec_micro_ir import ScaleApplyOp, compute_apple_nax_sram_layout
 
         pwc = str(publish_wire_codec or "bf16").strip().lower()
         if pwc != "bf16" and not _is_compressed_wire_codec(pwc):
@@ -1179,7 +1178,6 @@ class AirModuleBuilder:
         need_tid = sparse_tiles or (spec_kind is None) or (spec_kind in ("air_dyn", "gemm_i8", "gemm_i8_sc", "air_7b_mixed_tid_u3")) or pub_mode or has_tg_micro
         eff_coop_store = (not pub_mode) and (not is_mr) if use_coop_store is None else (bool(use_coop_store) and not pub_mode and not is_mr)
         sb_elem_b = 1 if is_i8 else 2
-        sb_bytes = (2 * BN * eff_bk * sb_elem_b) if has_tg_micro else 0
         a_elem_b = 2 if is_bf16 else 1
         eff_kwin_pre = k_lo if (K_win is None or int(K_win) <= 0) else int(K_win)
         if is_mr and smb > 0:
@@ -1190,15 +1188,13 @@ class AirModuleBuilder:
         a_dbuf = sparse_gather_a and has_tg_micro and any((kl // max(1, eff_bk)) > 1 for _, kl, _, _ in eff_strata)
         sm_a_elems = ((2 if a_dbuf else 1) * BM * a_bk) if sparse_gather_a else 0
         sm_a_bytes = (sm_a_elems * a_elem_b + LM * 4 + (LM * k_hi_i * 2 if k_hi_i > 0 else 0)) if sparse_gather_a else 0
-        if k_hi_i > 0 and has_tg_micro and is_i8:
-            eff_alias = bool(alias_sm) if alias_sm is not None else (LM * LN * 4 >= sb_bytes)
-            if eff_alias and LM * LN * 4 < sb_bytes:
-                raise ValueError(f"Aliased TG scratch ({LM * LN * 4} B) too small for 2*BN*bk={sb_bytes} B")
-        else:
-            eff_alias = False
-        scales_in_tg = is_i8 and need_tid and not (spec_kind == "air_7b_mixed_tid_u3" and eff_alias) and not (k_hi_i > 0 and (LM * LN * 4) >= 16384)
-        aux_sram = ((LM + LN) * 4 if scales_in_tg else 0) + sm_a_bytes + (BN * 4 if uses_e4m3 else 0)
-        work_sram = (LM * LN * 4 if k_hi_i > 0 else 0) + (0 if eff_alias else sb_bytes)
+        sram_lay = compute_apple_nax_sram_layout(
+            is_i8=is_i8, has_tg_micro=has_tg_micro, lm=LM, ln=LN, bn=BN, eff_bk=eff_bk,
+            k_hi=k_hi_i, uses_e4m3=uses_e4m3, need_tid=need_tid, sm_a_bytes=sm_a_bytes, alias_sm=alias_sm,
+        )
+        sb_bytes, eff_alias, scales_in_tg, aux_sram, work_sram = (
+            sram_lay.sb_bytes, sram_lay.eff_alias, sram_lay.scales_in_tg, sram_lay.aux_sram, sram_lay.work_sram,
+        )
         vec_pub = pub_mode and (not accum_out) and ((N % 4) == 0) and ((LN % 4) == 0) and ((n_col_offset % 4) == 0)
         if pwc == "bf16" and plan is not None and hasattr(plan, "vec_pub") and not bool(plan.vec_pub) and k_hi_i == 0 and sb_bytes == 0:
             vec_pub = False
@@ -1555,7 +1551,7 @@ class AirModuleBuilder:
                     pub_base_ir = f"  %sm_pub_i8 = getelementptr inbounds [{sb_alloc_elems} x i8], [{sb_alloc_elems} x i8] addrspace(3)* {sm_sb}, i64 0, i64 0\n  %sm_pub_base = bitcast i8 addrspace(3)* %sm_pub_i8 to bfloat addrspace(3)*\n"
             else:
                 pub_base_ir = f"  %sm_pub_base = getelementptr inbounds [{LM * LN} x bfloat], [{LM * LN} x bfloat] addrspace(3)* {sm_pub}, i64 0, i64 0\n"
-            if is_mr and col_pack == 2 and (LN & (LN - 1)) == 0 and not strided_f32:
+            if is_mr and (col_pack % 2) == 0 and (LN & (LN - 1)) == 0 and not strided_f32:
                 pub_base_ir += "  %sm_pub_i32 = bitcast bfloat addrspace(3)* %sm_pub_base to i32 addrspace(3)*\n"
 
         scale_const_hex = _f32_llvm_hex(float(scale_const)) if (scale_const is not None and abs(float(scale_const) - 1.0) > 1e-12) else None
@@ -1607,7 +1603,7 @@ class AirModuleBuilder:
                 if single_shot else
                 "".join(f"{ct_lo.ptr(f'%ep_a{t}p', f'%acc{t}_raw', '%i')}\n  %ep_a{t}i = bitcast i8* %ep_a{t}p to i32*\n  %s{t} = load i32, i32* %ep_a{t}i, align 4\n" for t in mr_lanes)
             )
-            use_pair_i32 = (col_pack == 2) and (row_pack in (1, 2)) and (LN & (LN - 1)) == 0
+            use_pair_i32 = ((col_pack % 2) == 0) and (LN & (LN - 1)) == 0
             mr_ir: List[str] = [coord_ld, load_lanes]
             mr_ir += [f"  %f{t} = call fast float @air.convert.f.f32.s.i32(i32 %s{t}) #11\n" for t in mr_lanes]
             mr_ir.append("  %lc_b = add nuw i32 %lc, 0\n" if col_pack == 1 else f"  %lc_b = mul nuw i32 %lc, {col_pack}\n")
@@ -1635,20 +1631,33 @@ class AirModuleBuilder:
                     return f"  %{tag}_sr = zext i32 {lr_v} to i64\n  %{tag}_sc = zext i32 {lc_v} to i64\n  %{tag}_sro = shl nuw i64 %{tag}_sr, {ln_i32_sh}\n  %{tag}_si = or i64 %{tag}_sro, %{tag}_sc\n  %{tag}_sp = getelementptr inbounds i32, i32 addrspace(3)* %sm_pub_i32, i64 %{tag}_si\n  store i32 {pk}, i32 addrspace(3)* %{tag}_sp, align 4\n"
                 def _mr_st32(pk: str, ep: str, tag: str) -> str:
                     return f"  %{tag}_p32 = bitcast bfloat addrspace(1)* {ep} to i32 addrspace(1)*\n" + (f"  call void @air.store.system_coherent.volatile.i32.p1i32(i32 {pk}, i32 addrspace(1)* noundef align 4 %{tag}_p32) #9\n" if pub_mode else f"  store i32 {pk}, i32 addrspace(1)* %{tag}_p32, align 4\n")
-                pairs = [("0", "1", "pk0", "%lr_u0")] if row_pack == 1 else [("00", "01", "pk0", "%lr_u0"), ("10", "11", "pk1", "%lr_u1")]
-                for a_t, b_t, pkv, rloc_v in pairs:
+                pairs = [
+                    (
+                        (f"{2 * vp}" if row_pack == 1 else f"{u}{2 * vp}"),
+                        (f"{2 * vp + 1}" if row_pack == 1 else f"{u}{2 * vp + 1}"),
+                        f"pk{u}_{vp}", f"%lr_u{u}", u, vp,
+                    )
+                    for u in range(row_pack) for vp in range(col_pack // 2)
+                ]
+                for a_t, b_t, pkv, _rloc_v, _u, _vp in pairs:
                     mr_ir.append(f"  %u{a_t} = bitcast bfloat %bf{a_t} to i16\n  %u{b_t} = bitcast bfloat %bf{b_t} to i16\n  %u{a_t}_32 = zext i16 %u{a_t} to i32\n  %u{b_t}_32 = zext i16 %u{b_t} to i32\n  %u{b_t}_hi = shl nuw i32 %u{b_t}_32, 16\n  %{pkv} = or i32 %u{a_t}_32, %u{b_t}_hi\n")
                 if vec_pub:
-                    for _, _, pkv, rloc_v in pairs:
-                        mr_ir.append(_mr_stage_i32(f"%{pkv}", rloc_v, "%lc", f"st_{pkv}"))
+                    for _, _, pkv, rloc_v, _u, vp in pairs:
+                        if col_pack == 2:
+                            lc_p_v = "%lc"
+                        else:
+                            lc_p_v = f"%lc_p_{pkv}"
+                            mr_ir.append(f"  %lc_m_{pkv} = mul nuw i32 %lc, {col_pack // 2}\n  {lc_p_v} = add nuw i32 %lc_m_{pkv}, {vp}\n")
+                        mr_ir.append(_mr_stage_i32(f"%{pkv}", rloc_v, lc_p_v, f"st_{pkv}"))
                 else:
                     mr_ir.append(f"  %mr_ok = icmp ult i32 %lr, {ext_m_lo}\n  br i1 %mr_ok, label %epi_st, label %epi_latch\nepi_st:\n" if pred else "")
                     mr_ir.append(f"  %gr0 = add nuw i32 {lrow_v}, %lr_b\n  %gc = add nuw i32 {out_col_v}, %lc_b\n  %gr0_64 = zext i32 %gr0 to i64\n  %gc_64 = zext i32 %gc to i64\n  %y0_rr = mul nuw i64 %gr0_64, {N}\n  %y0_idx = add nuw i64 %y0_rr, %gc_64\n")
-                    for ri, (_, _, pkv, _) in enumerate(pairs):
-                        idx_v = "%y0_idx" if ri == 0 else f"%y{ri}_idx"
-                        if ri > 0:
-                            mr_ir.append(f"  {idx_v} = add nuw i64 %y0_idx, {ri * N}\n")
-                        mr_ir.append(f"  %y{ri}_ep = getelementptr inbounds bfloat, bfloat addrspace(1)* %{bnm['O']}, i64 {idx_v}\n{_mr_st32(f'%{pkv}', f'%y{ri}_ep', f'y{ri}')}")
+                    for pi, (_, _, pkv, _, u, vp) in enumerate(pairs):
+                        off_el = u * N + 2 * vp
+                        idx_v = "%y0_idx" if off_el == 0 else f"%y{pi}_idx"
+                        if off_el > 0:
+                            mr_ir.append(f"  {idx_v} = add nuw i64 %y0_idx, {off_el}\n")
+                        mr_ir.append(f"  %y{pi}_ep = getelementptr inbounds bfloat, bfloat addrspace(1)* %{bnm['O']}, i64 {idx_v}\n{_mr_st32(f'%{pkv}', f'%y{pi}_ep', f'y{pi}')}")
             elif vec_pub:
                 for t, u, v, r64, c64, *_ in lane_specs:
                     mr_ir.append(f"  %ps_ro_{t} = mul nuw i64 {r64}, {LN}\n  %ps_si_{t} = add nuw i64 %ps_ro_{t}, {c64}\n  %ps_sp_{t} = getelementptr inbounds bfloat, bfloat addrspace(3)* %sm_pub_base, i64 %ps_si_{t}\n  store bfloat %bf{t}, bfloat addrspace(3)* %ps_sp_{t}, align 2\n")

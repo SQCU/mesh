@@ -330,14 +330,14 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
         if hasattr(graph_or_program, "ops") and hasattr(graph_or_program, "edges") and hasattr(graph_or_program, "dp_plan"):
             return graph_or_program
         from .fx_lower import lift_fx_to_mesh_ir
-        from .graph_lowering_dp import solve_tile_graph
+        from .graph_lowering_dp import compile_to_solved_tile_graph
         from .numerics_ir import MeshIRGraph
         ir_graph = graph_or_program if isinstance(graph_or_program, MeshIRGraph) else lift_fx_to_mesh_ir(graph_or_program)[0]
         if sample_inputs is not None:
             for idx, t in enumerate(sample_inputs):
                 if not isinstance(t, torch.Tensor):
                     raise TypeError(f"sample_inputs[{idx}] must be a torch.Tensor, got {type(t).__name__}")
-        return solve_tile_graph(ir_graph, self.node_arch, input_names=input_names, output_names=output_names, world_size=self.world_size, rank=self.rank, error_budget=ErrorBudget(max_rel_rmse=10.0 ** (-self.min_snr_db / 20.0)))
+        return compile_to_solved_tile_graph(ir_graph, self.node_arch, input_names=input_names, output_names=output_names, world_size=self.world_size, rank=self.rank, error_budget=ErrorBudget(max_rel_rmse=10.0 ** (-self.min_snr_db / 20.0)))
 
     def _lower_graph_with_transfers(self, solved: Any) -> LoweredSolvedGraph:
         non_tx = tuple(sop for sop in solved.ops if extract_transfer_edge(sop) is None)

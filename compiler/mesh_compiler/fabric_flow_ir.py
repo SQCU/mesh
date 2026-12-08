@@ -381,18 +381,59 @@ def _round_robin_partner(group_size: int, round_idx: int, pos: int) -> Optional[
     g, t, p = int(group_size), int(round_idx), int(pos)
     if g <= 1: return None
     return (None if p == t else (2 * t - p) % g) if (g & 1) else (t if p == g - 1 else (g - 1 if p == t else (2 * t - p) % (g - 1)))
-def _enumerate_divisor_chains(world_size: int, max_depth: int = 3) -> list[tuple[int, ...]]:
+def _enumerate_divisor_chains(world_size: int, max_depth: int = 0) -> list[tuple[int, ...]]:
     chains: list[tuple[int, ...]] = [()]
+    eff_depth = int(max_depth) if int(max_depth) > 0 else max(1, int(world_size).bit_length())
     def _rec(rem: int, pref: tuple[int, ...], dl: int) -> None:
         for g in range(2, rem // 2 + 1) if (rem >= 4 and dl > 0) else ():
             if rem % g == 0 and (k := rem // g) >= 2:
                 chains.append(nxt := pref + (g,))
                 if dl > 1 and k >= 4: _rec(k, nxt, dl - 1)
-    if world_size >= 4 and max_depth > 1: _rec(int(world_size), (), max(1, int(max_depth) - 1))
+    if world_size >= 4 and eff_depth > 1: _rec(int(world_size), (), max(1, eff_depth - 1))
     return chains
 
 
 _BNB_NODE_BUDGET = 16384
+
+
+def _broadcast_1hop_phases(ws: int, root: int, direct_bw: Mapping[tuple[int, int], float], *, max_nodes: int = _BNB_NODE_BUDGET) -> list[list[tuple[int, int]]]:
+    """Minimum-phase 1-hop broadcast tree covering all ``ws`` ranks from ``root`` via budgeted B&B."""
+    have, full, phases = 1 << int(root), (1 << ws) - 1, []
+    while have != full:
+        srcs = [u for u in range(ws) if (have >> u) & 1]
+        dsts = [v for v in range(ws) if not ((have >> v) & 1)]
+        edges = [(u, v, bw) for u in srcs for v in dsts if (bw := direct_bw.get((u, v), 0.0)) > 0.0]
+        if not edges: return []
+        adj: dict[int, list[tuple[int, float]]] = {}
+        for u, v, bw in edges: adj.setdefault(u, []).append((v, bw))
+        for u in adj: adj[u].sort(key=lambda x: (-x[1], x[0]))
+        act_srcs = sorted(adj, key=lambda u: (-adj[u][0][1], u))
+        best_sc: tuple[int, float, float] | None = None
+        best_m: list[tuple[int, int]] = []
+        chosen: list[tuple[int, int]] = []
+        expansions = 0
+        def _dfs(si: int, used_v: int, mb: float, sb: float) -> None:
+            nonlocal best_sc, best_m, expansions
+            if expansions >= max_nodes and best_sc is not None: return
+            if si >= len(act_srcs):
+                if chosen:
+                    sc = (len(chosen), mb, sb)
+                    if best_sc is None or sc > best_sc: best_sc, best_m = sc, list(chosen)
+                return
+            if best_sc is not None and len(chosen) + (len(act_srcs) - si) < best_sc[0]: return
+            expansions += 1
+            u = act_srcs[si]
+            for v, bw in adj[u]:
+                if (used_v >> v) & 1: continue
+                chosen.append((u, v))
+                _dfs(si + 1, used_v | (1 << v), min(mb, bw), sb + bw)
+                chosen.pop()
+            _dfs(si + 1, used_v, mb, sb)
+        _dfs(0, 0, math.inf, 0.0)
+        if not best_m: return []
+        phases.append(best_m)
+        for _u, v in best_m: have |= 1 << v
+    return phases
 
 def _laminar_1hop_phases(ws: int, direct_bw: Mapping[tuple[int, int], float], *, max_nodes: int = _BNB_NODE_BUDGET) -> list[list[tuple[int, int, str]]]:
     """Minimum-phase 1-hop laminar matching decomposition covering all ``ws`` ranks via budgeted branch-and-bound."""
@@ -578,16 +619,15 @@ def _partition_ranks_balanced(rank_subset: tuple[int, ...], group_size: int, p_e
     return tuple(ordered)
 
 def _slice_pages_proportional(pg0: int, pg1: int, weights: Sequence[float], tie_seed: int = 0) -> list[tuple[int, int, int]]:
-    """Slice ``[pg0, pg1)`` across paths proportionally to ``weights`` preserving 4-page (16 KiB) alignment."""
+    """Slice ``[pg0, pg1)`` across paths proportionally to ``weights`` (4-page blocks when sufficient pages exist, 1-page blocks otherwise)."""
     n, k = pg1 - pg0, len(weights)
     if n <= 0 or k <= 0: return []
     if k == 1 or n <= 4:
         max_w = max(weights); best = [i for i, w in enumerate(weights) if w >= max_w - 1e-9]
         return [(best[tie_seed % len(best)], pg0, n)]
     ws_pos = [max(1e-9, float(w)) for w in weights]
-    if n < 4 * k and (pg0 & 3) == 0 and (n % k) == 0 and (4 % (n // k)) == 0 and all(abs(w - ws_pos[0]) <= 1e-6 * ws_pos[0] for w in ws_pos):
-        step = n // k; return [(i, pg0 + i * step, step) for i in range(k)]
-    n_blocks = (n + 3) // 4
+    blk = 4 if n >= 4 * k else 1
+    n_blocks = (n + blk - 1) // blk
     if n_blocks <= k:
         alloc = [0] * k
         for idx in sorted(range(k), key=lambda i: (-weights[i], (i - tie_seed) % k))[:n_blocks]: alloc[idx] = 1
@@ -596,7 +636,7 @@ def _slice_pages_proportional(pg0: int, pg1: int, weights: Sequence[float], tie_
         for i in sorted(range(k), key=lambda j: (-(exact[j] - alloc[j]), -weights[j], j))[: n_blocks - sum(alloc)]: alloc[i] += 1
     out, cur = [], pg0
     for i, nb in enumerate(alloc):
-        if nb > 0 and cur < pg1 and (cnt := min(pg1 - cur, nb * 4)) > 0: out.append((i, cur, cnt)); cur += cnt
+        if nb > 0 and cur < pg1 and (cnt := min(pg1 - cur, nb * blk)) > 0: out.append((i, cur, cnt)); cur += cnt
     return out
 
 def _build_stage_flow_slices(
@@ -790,22 +830,18 @@ def solve_collective_execution_plan(
             return (max(sc + wus / s, sc / s + wus) if (sc > 0.0 and s > 1) else (sc + wus)) + (max_h + (max_emp if mp_s else 0)) * float(caps.hop_alpha_us) + s * float(caps.doorbell_alpha_us) + 0.05 * (s - 1) + die_pen, int(mp_s)
         bu, bmp = _eval_s(1, "row"); bm, bs, bsl, baxis = TRANSPORT_DIRECT_RING, 1, gslots if asl >= gslots else 0, "row"
         if bye or asl < gslots or (is_packed_wire and not is_comp_wc): return (bm, bs, bmp, round(bu, 4), bsl, baxis)
-        is_low_db = float(caps.doorbell_alpha_us) <= 0.05
-        min_comp_pps = 1 if is_low_db else 4
-        min_raw_pps = 1 if is_low_db else 8
-        strip_align = 1 if is_low_db else min(4, bstride)
         cand_pairs: list[tuple[int, str]] = [(1, "row")]
         if enable_s:
             if sg >= 2:
                 if is_comp_wc:
-                    cand_pairs.extend((s, "row") for s in range(2, min(mstrips, int(sg), int(sr)) + 1) if sg % s == 0 and sr % s == 0 and (cols % 64) == 0 and (_strip_aligned_comp_pages(sr, s) // s) >= min_comp_pps and gslots * s * 6 <= asl and gslots * s <= asl)
+                    cand_pairs.extend((s, "row") for s in range(2, min(mstrips, int(sg), int(sr)) + 1) if sg % s == 0 and sr % s == 0 and (cols % 64) == 0 and (_strip_aligned_comp_pages(sr, s) // s) >= 1 and gslots * s * 6 <= asl)
                 else:
-                    cand_pairs.extend((s, "row") for s in range(2, min(mstrips, int(sg), ppf) + 1) if sg % s == 0 and ppf % s == 0 and (ppf // s) >= min_raw_pps and (ppf // s) % strip_align == 0 and gslots * s <= asl)
+                    cand_pairs.extend((s, "row") for s in range(2, min(mstrips, int(sg), ppf) + 1) if sg % s == 0 and ppf % s == 0 and (ppf // s) >= 1 and gslots * s <= asl)
             if sg_col >= 2:
                 if is_comp_wc:
-                    cand_pairs.extend((s, "col") for s in range(2, min(mstrips, int(sg_col)) + 1) if sg_col % s == 0 and cols % (s * 64) == 0 and (_strip_aligned_comp_pages(sr, s) // s) >= min_comp_pps and gslots * s * 6 <= asl and gslots * s <= asl)
+                    cand_pairs.extend((s, "col") for s in range(2, min(mstrips, int(sg_col)) + 1) if sg_col % s == 0 and cols % (s * 64) == 0 and (_strip_aligned_comp_pages(sr, s) // s) >= 1 and gslots * s * 6 <= asl)
                 else:
-                    cand_pairs.extend((s, "col") for s in range(2, min(mstrips, int(sg_col), ppf) + 1) if sg_col % s == 0 and cols % (s * 4) == 0 and ppf % s == 0 and (ppf // s) >= min_raw_pps and (ppf // s) % strip_align == 0 and gslots * s <= asl)
+                    cand_pairs.extend((s, "col") for s in range(2, min(mstrips, int(sg_col), ppf) + 1) if sg_col % s == 0 and cols % (s * 4) == 0 and ppf % s == 0 and (ppf // s) >= 1 and gslots * s <= asl)
         for s, ax in cand_pairs:
             if (ev := _eval_s(s, ax))[0] < bu - 1e-9: bu, bm, bs, bmp, bsl, baxis = ev[0], TRANSPORT_DIRECT_RING, int(s), ev[1], gslots * int(s), ax
         return (bm, bs, bmp, round(bu, 4), bsl, baxis)
@@ -853,9 +889,25 @@ def solve_collective_execution_plan(
         sh_b, tx_mul, pms_c, st_enable_s, mode = _non_ar[ck]; sh_p, wire_fb = _sh_spec(sh_b)
         fpairs_c = [(u, v, v * sh_p if mode == "scatter" else 0) for u in range(ws) for v in range(ws) if u != v] if mode in ("scatter", "all") else ([(rr, v, 0) for v in range(ws) if v != rr] if mode == "bcast" else ([] if sr_p == dr_p else [(sr_p, dr_p, 0)]))
         res = _solve_st(pms_c, rows, max(1, int(grid_row)), comp_us, st_enable_s, rem_sl0, sh_p, wire_fb, sg_col=max(1, int(grid_col)))
-        return _plan((_mk(0, "flat", pms_c, [0] * ws, [0] * ws, int(rows), 0, res, -1, -1, True, eppf=sh_p, st_ck=ck, shard_b_ov=sh_b, tx_pages_ov=tx_mul * sh_p, flow_pairs_ov=fpairs_c),), round(res[3], 4), int(bn_nid), res[1], ck)
+        best_non_ar = _plan((_mk(0, "flat", pms_c, [0] * ws, [0] * ws, int(rows), 0, res, -1, -1, True, eppf=sh_p, st_ck=ck, shard_b_ov=sh_b, tx_pages_ov=tx_mul * sh_p, flow_pairs_ov=fpairs_c),), round(res[3], 4), int(bn_nid), res[1], ck)
+        if ck == "broadcast" and ws >= 3:
+            r_dir_bw_b = {(u, v): dir_bw[(p_eps[u], p_eps[v])] for u in range(ws) for v in range(ws) if u != v and dir_bw.get((p_eps[u], p_eps[v]), 0.0) > 0.0}
+            if (b_phases := _broadcast_1hop_phases(ws, rr, r_dir_bw_b)) and len(b_phases) >= 1:
+                b_stages, b_rsl, b_cus, last_w = [], rem_sl0, 0.0, [-1] * ws
+                for pi, pairs_p in enumerate(b_phases):
+                    pm_p, fp_p = [1 << u for u in range(ws)], []
+                    for u, v in pairs_p:
+                        pm_p[u] |= 1 << v; pm_p[v] |= 1 << u; fp_p.append((u, v, 0))
+                    is_s0 = pi == 0
+                    res_p = _solve_st(pm_p, rows, max(1, int(grid_row)) if is_s0 else 1, comp_us if is_s0 else 0.0, is_s0, b_rsl, sh_p, wire_fb, sg_col=max(1, int(grid_col)) if is_s0 else 1)
+                    b_rsl, b_cus = max(0, b_rsl - res_p[4]), b_cus + res_p[3]
+                    b_stages.append(_mk(pi, "cut_exchange", pm_p, [0] * ws, [0] * ws, int(rows), 2, res_p, last_w[my_r], last_w[my_r], pi + 1 == len(b_phases), eppf=sh_p, st_ck="broadcast", shard_b_ov=sh_b, flow_pairs_ov=fp_p))
+                    for _u, v in pairs_p: last_w[v] = pi
+                if (cand_b := _plan(tuple(b_stages), round(b_cus, 4), int(bn_nid), b_stages[0].strip_count if b_stages else 1, "broadcast")).est_us < best_non_ar.est_us - 1e-9:
+                    best_non_ar = cand_b
+        return best_non_ar
     best, can_fact = None, (is_comp_wc or not is_packed_wire)
-    for chain in (_enumerate_divisor_chains(ws, max_depth=3) if can_fact else [()]):
+    for chain in (_enumerate_divisor_chains(ws) if can_fact else [()]):
         if not chain:
             sh_b_f = max(1, min(tot_in_b, tot_out_b)) if in_bytes is not None else max(1, int(rows * cols * eb))
             ep_f, wire_fb_f = _sh_spec(sh_b_f)
