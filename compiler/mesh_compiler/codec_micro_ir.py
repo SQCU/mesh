@@ -671,12 +671,14 @@ class AirSsaBackend:
         defer_row_scale: bool = False, defer_blk_scale: bool = False, coherent: bool = False,
         lane_var: str = "%lane", in_pair: tuple[str, str] = ("%in_pair_a", "%in_pair_b"),
         buf_map: Mapping[str, str] | None = None, buf_types: Mapping[str, str] | None = None,
+        inv_row_scale_var: str | None = None,
     ) -> None:
         self.codomain, self.tg_lut_bufs = codomain, (dict(tg_lut_bufs) if tg_lut_bufs else {})
         self.defer_row_scale, self.defer_blk_scale = bool(defer_row_scale), bool(defer_blk_scale)
         self.coherent, self.lane_var, self.in_pair = bool(coherent), lane_var, in_pair
         self.buf_map: dict[str, str] = dict(buf_map) if buf_map else {}
         self.buf_types: dict[str, str] = dict(buf_types) if buf_types else {}
+        self.inv_row_scale_var: str | None = inv_row_scale_var
         self._spec_ty: dict[str, str] = {}
 
     def _ptr_as(self, buf_name: str, target_ty: str, tag: str, out: list[str]) -> str:
@@ -905,7 +907,7 @@ class AirSsaBackend:
         if self.codomain == "i8":
             if ak == "ZERO": out.append(f"  {va} = add i8 0, 0\n  {vb} = add i8 0, 0")
             elif ak in ("LUT_I8", "LUT16") and op.lut_buf:
-                is_i8 = ak == "LUT_I8"
+                is_i8 = (ak == "LUT_I8") or (self.defer_row_scale and self.buf_types.get(op.lut_buf) == "i8")
                 as_s, ps, i0, i1 = self._lut_ptr_and_idx(op.lut_buf, "i8" if is_i8 else "float", sa, sb, gd, q, "l8" if is_i8 else "lf", out)
                 for i, ix, v in ((0, i0, va), (1, i1, vb)):
                     if is_i8:
@@ -969,6 +971,24 @@ class AirSsaBackend:
                 out.append(f"  ; deferred epilogue row_f32 scale %{op.row_scale_buf}"); return src
             if self.defer_blk_scale and op.scale_fmt in ("fp16", "none"):
                 out.append(f"  ; deferred row-folded scale ({op.scale_fmt})"); return src
+            if op.scale_fmt == "e4m3" and op.scale_buf and self.inv_row_scale_var is not None:
+                idx = "0"
+                if op.block_size in (16, 32):
+                    out.append(f"  %{q}_si = lshr i32 {self.lane_var}, {3 if op.block_size == 16 else 4}\n  %{q}_si64 = zext i32 %{q}_si to i64"); idx = f"%{q}_si64"
+                out.append(
+                    _air_gep_load("i8", self._ptr_as(op.scale_buf, "i8", f"{q}_sb", out), idx, f"%{q}_sp", f"%{q}_sbv", 1)
+                    + f"\n  %{q}_su = zext i8 %{q}_sbv to i32\n"
+                    + _air_scale_u8_decode("e4m3", f"%{q}_su", f"%{q}_sf", f"{q}_sc")
+                    + f"\n  %{q}_rb = fmul fast float %{q}_sf, {self.inv_row_scale_var}\n"
+                    + f"  %{q}_rbr = call fast float @air.fast_rint.f32(float %{q}_rb) #11\n"
+                    + f"  %{q}_qb = fptosi float %{q}_rbr to i32"
+                )
+                for i, s, dst in ((0, src[0], f"%{q}_a"), (1, src[1], f"%{q}_b")):
+                    out.append(
+                        f"  %{q}_sx{i} = sext i8 {s} to i32\n  %{q}_pr{i} = mul nsw i32 %{q}_sx{i}, %{q}_qb\n"
+                        f"  %{q}_pa{i} = add nsw i32 %{q}_pr{i}, 128\n  %{q}_sh{i} = ashr i32 %{q}_pa{i}, 8\n  {dst} = trunc i32 %{q}_sh{i} to i8"
+                    )
+                return (f"%{q}_a", f"%{q}_b")
             raise NotImplementedError(f"ScaleApplyOp(scale_fmt={op.scale_fmt!r}, global_scale_mode={op.global_scale_mode!r}) cannot be lowered in CodecAirVisitor(codomain='i8')")
         sc, zp, lv = "1.000000e+00", None, self.lane_var
         if op.scale_buf and op.scale_fmt != "none":
@@ -1786,12 +1806,354 @@ def emit_codec_air_ssa(
     in_pair: tuple[str, str] = ("%in_pair_a", "%in_pair_b"),
     buf_map: Mapping[str, str] | None = None,
     buf_types: Mapping[str, str] | None = None,
+    inv_row_scale_var: str | None = None,
 ) -> str:
     if target_atom == "i8":
-        return CodecAirVisitor("i8", tg_lut_bufs=tg_lut_bufs, defer_row_scale=defer_row_scale, defer_blk_scale=defer_blk_scale, coherent=coherent, lane_var=lane_var, in_pair=in_pair, buf_map=buf_map, buf_types=buf_types).emit(prog, prefix)
+        return CodecAirVisitor("i8", tg_lut_bufs=tg_lut_bufs, defer_row_scale=defer_row_scale, defer_blk_scale=defer_blk_scale, coherent=coherent, lane_var=lane_var, in_pair=in_pair, buf_map=buf_map, buf_types=buf_types, inv_row_scale_var=inv_row_scale_var).emit(prog, prefix)
     if target_atom in ("bf16", "f32"):
         return CodecAirVisitor("f32", tg_lut_bufs=tg_lut_bufs, coherent=coherent, lane_var=lane_var, in_pair=in_pair, buf_map=buf_map, buf_types=buf_types).emit(prog, prefix)
     raise ValueError(f"Unsupported target_atom={target_atom!r}; expected 'bf16', 'f32', or 'i8'")
+
+
+# ---------------------------------------------------------------------------
+# 6. Single Authoritative Codec Transducer Spec & Structural Footprint
+# ---------------------------------------------------------------------------
+
+_I8_DECODABLE_ATOMS = frozenset({
+    "INT8", "INT6", "INT4", "LUT_I8", "LUT16", "NVFP4",
+    "LATTICE_E8_I8", "LATTICE_D4_I8", "MEALY_RANS_I8", "RANS_I8", "MIXED_RADIX_I8", "ZERO",
+})
+
+
+@dataclass(frozen=True)
+class TransducerStratum:
+    k_start: int
+    k_len: int
+    codec: CodecExpr
+    micro: CodecMicroProgram
+    legal_codomains: tuple[str, ...]
+    direct_hw_atoms: tuple[str, ...] = ()
+    radix_spec: Any = None
+    is_hadamard: bool = False
+    stratum_name: str = ""
+    uses_e4m3_scale: bool = False
+    has_cross_lane_ops: bool = False
+
+
+@dataclass(frozen=True)
+class CodecTransducerSpec:
+    codec: CodecExpr
+    k_dim: int
+    strata: tuple[TransducerStratum, ...]
+    legal_codomains: tuple[str, ...]
+    k_hi: int
+    hi_strata: tuple[TransducerStratum, ...]
+    lo_strata: tuple[TransducerStratum, ...]
+    bpe_bytes: float
+    lut_sram_bytes: int
+    decode_alu_ops: float
+    macs_per_hw_op: float = 1.0
+    active_fraction: float = 1.0
+    acc_guard_k: int = 0
+    bulk_macs_per_hw_op: float = 1.0
+    bulk_active_fraction: float = 1.0
+    radix_spec: Any = None
+    codebook_space_s: int = 0
+    codebook_group_dim: int = 1
+    is_hadamard: bool = False
+    unfolded_diag: bool = False
+    direct_hw_i4: bool = False
+    direct_hw_i8: bool = False
+    uses_e4m3_scale: bool = False
+
+
+@dataclass(frozen=True)
+class TransducerFootprint:
+    sram_bytes: int
+    est_regs: int
+    decode_alu_ops: float
+    weight_bpe_bytes: float
+    lut_sram_bytes: int
+    vec_pub: bool
+    uses_tg_decode: bool
+    k_hi: int
+    radix_spec: Any = None
+    codebook_space_s: int = 0
+    codebook_group_dim: int = 1
+
+
+def _micro_decode_alu_ops(micro: CodecMicroProgram) -> float:
+    ops_c = 0.0
+    for op in micro.ops:
+        if isinstance(op, OrthoTransformOp): ops_c += 6.0
+        elif isinstance(op, DequantAtomOp) and op.atom_kind.upper() != "ZERO": ops_c += 2.0
+        elif isinstance(op, ScaleApplyOp) and (op.scale_fmt != "none" or (op.row_scale_buf is not None and op.global_scale_mode != "none")): ops_c += 1.0
+        elif isinstance(op, CombineStrataOp) or (isinstance(op, DiagonalGaugeOp) and not op.folded_into_norm): ops_c += 1.0
+        elif isinstance(op, LoadBitsOp) and op.bitwidth not in (0, 8, 16, 32): ops_c += 0.5
+    return ops_c
+
+
+def _micro_is_i8_targetable(micro: CodecMicroProgram) -> bool:
+    deqs = [op for op in micro.ops if isinstance(op, DequantAtomOp)]
+    if not deqs: return False
+    if any(isinstance(op, OrthoTransformOp) for op in micro.ops): return False
+    if any(isinstance(op, DiagonalGaugeOp) and not op.folded_into_norm for op in micro.ops): return False
+    if any(isinstance(op, CombineStrataOp) and (op.op == "fma" or (op.kind == "sparse_outlier" and op.sparse_val_dtype != "i8")) for op in micro.ops): return False
+    return all((op.output_codomain == "i8") or (op.atom_kind.upper() in _I8_DECODABLE_ATOMS) for op in deqs)
+
+
+def _micro_has_cross_lane_ops(micro: CodecMicroProgram) -> bool:
+    return any(isinstance(op, (OrthoTransformOp, SparseSelectOp)) or (isinstance(op, LoadBitsOp) and op.packing == "packed6_3w8l") for op in micro.ops)
+
+
+def lower_codec_to_transducer(
+    codec: CodecExpr,
+    k_dim: int = 0,
+    node: Any = None,
+    *,
+    skip_fwht: bool = False,
+) -> CodecTransducerSpec:
+    """Single canonical structural lowering of ``CodecExpr`` -> ``CodecTransducerSpec`` (sole AST consumer)."""
+    from .codec_algebra import (
+        IDENTITY_BASIS, AtomKind, BlockSplitSum, CodecAtom, DiagonalGauge,
+        MixedRadixPack, OrthoKind, OrthoWrap, ResidualCode, StreamLutCode,
+        SubspaceSplitSum, codec_roofline_factors, effective_bpe, resolve_k_axis_block_split_strata,
+    )
+
+    def _unwrap(ex: CodecExpr) -> CodecExpr:
+        cur = ex
+        while (isinstance(cur, DiagonalGauge) and cur.folded_into_norm) or (isinstance(cur, OrthoWrap) and (skip_fwht or cur.basis == IDENTITY_BASIS or cur.basis.kind == OrthoKind.NONE)):
+            cur = cur.inner
+        return cur
+
+    def _has_hw_i4(nd: Any) -> bool:
+        if nd is None or "metal" not in str(getattr(nd, "backend", "")).lower():
+            return False
+        from .hardware_model import air_capability_for_node
+        try:
+            cap = air_capability_for_node(nd)
+            return cap.abi_version >= 2 and bool(cap.features.get("nax_i8_i4_hw_fullk", False))
+        except ValueError:
+            return False
+
+    hw_i4_ok = _has_hw_i4(node)
+    unw_top = codec.unwrap_transforms()
+    is_had_top = any(b.is_hadamard for b in unw_top.ortho_bases)
+    unfolded_diag = any(not g.folded_into_norm for g in unw_top.gauges)
+    micro_top = lower_codec_expr(codec, direction="decode", skip_fwht=bool(skip_fwht))
+    bpw = float(effective_bpe(codec))
+    lut_b = sum(int(sp.block_bytes) for sp in micro_top.inputs if sp.role in ("lut", "codebook", "rans_lut"))
+    macs_op, act_frac, guard_k = codec_roofline_factors(codec)
+    dec_ops = _micro_decode_alu_ops(micro_top)
+    core = _unwrap(codec)
+
+    def _build_stratum(k0: int, kl: int, sc: CodecExpr, s_nm: str) -> TransducerStratum:
+        sc_u = _unwrap(sc)
+        sc_had = any(b.is_hadamard for b in sc.unwrap_transforms().ortho_bases)
+        sm = lower_codec_expr(sc, direction="decode", skip_fwht=bool(skip_fwht))
+        mr_s = sc_u.radix_spec if (isinstance(sc_u, MixedRadixPack) and sc_u.carry_free_mma) else None
+        uses_e4m3 = any(isinstance(op, ScaleApplyOp) and op.scale_fmt == "e4m3" for op in sm.ops)
+        direct_atoms: list[str] = []
+        cds: list[str] = []
+        if isinstance(sc_u, CodecAtom) and sc_u.kind is AtomKind.FP32:
+            cds.extend(("f32", "bf16")); direct_atoms.append("f32")
+        elif isinstance(sc_u, CodecAtom) and sc_u.kind is AtomKind.BF16:
+            cds.append("bf16"); direct_atoms.append("bf16")
+        elif isinstance(sc_u, CodecAtom) and sc_u.kind is AtomKind.FP4_E2M1:
+            cds.extend(("fp4", "i8", "bf16"))
+        elif isinstance(sc_u, CodecAtom) and sc_u.kind is AtomKind.FP8_E4M3:
+            cds.extend(("fp8", "bf16"))
+        else:
+            if mr_s is not None:
+                cds.append("i8"); direct_atoms.append("i8")
+            else:
+                if _micro_is_i8_targetable(sm):
+                    cds.append("i8")
+                    if isinstance(sc_u, CodecAtom) and sc_u.kind is AtomKind.INT4 and hw_i4_ok:
+                        direct_atoms.append("i4")
+                    elif isinstance(sc_u, CodecAtom) and sc_u.kind is AtomKind.INT8:
+                        direct_atoms.append("i8")
+                cds.append("bf16")
+        return TransducerStratum(
+            k0, kl, sc, sm, tuple(dict.fromkeys(cds)), tuple(dict.fromkeys(direct_atoms)),
+            mr_s, sc_had, s_nm, uses_e4m3, _micro_has_cross_lane_ops(sm),
+        )
+
+    strata_list: list[TransducerStratum] = []
+    if isinstance(core, BlockSplitSum):
+        ks_res = resolve_k_axis_block_split_strata(codec, int(k_dim))
+        raw_st: list[tuple[int, int, CodecExpr]] = list(ks_res) if ks_res is not None else []
+        if not raw_st:
+            pos = 0
+            for s in core.strata:
+                if int(s.width) > 0: raw_st.append((pos, int(s.width), s.codec)); pos += int(s.width)
+        for si, (k0, kl, sc) in enumerate(raw_st):
+            s_nm = core.strata[si].name if si < len(core.strata) else f"s{si}"
+            st_obj = _build_stratum(k0, kl, sc, s_nm)
+            is_had_top = is_had_top or st_obj.is_hadamard
+            strata_list.append(st_obj)
+    else:
+        strata_list.append(_build_stratum(0, max(0, int(k_dim)), codec, "main"))
+
+    hi_idx = 0
+    while hi_idx < len(strata_list) and strata_list[hi_idx].legal_codomains == ("bf16",):
+        hi_idx += 1
+    hi_strata = tuple(strata_list[:hi_idx])
+    lo_strata = tuple(strata_list[hi_idx:])
+    k_hi_cand = sum(s.k_len for s in hi_strata)
+    k_lo_cand = sum(s.k_len for s in lo_strata)
+    i8_ok = bool(lo_strata) and all("i8" in s.legal_codomains for s in lo_strata) and (k_hi_cand == 0 or (k_hi_cand % 16) == 0) and (int(k_dim) <= 0 or (k_lo_cand % 64) == 0)
+    fp4_ok = all("fp4" in s.legal_codomains for s in strata_list)
+    fp8_ok = all("fp8" in s.legal_codomains for s in strata_list)
+    mr_spec = lo_strata[0].radix_spec if (len(lo_strata) == 1 and lo_strata[0].radix_spec is not None) else None
+    dir_i8 = len(lo_strata) == 1 and ("i8" in lo_strata[0].direct_hw_atoms)
+    dir_i4 = len(lo_strata) == 1 and ("i4" in lo_strata[0].direct_hw_atoms)
+    uses_e4m3_any = any(s.uses_e4m3_scale for s in lo_strata)
+    legal_cds: list[str] = []
+    if fp4_ok: legal_cds.append("fp4")
+    if fp8_ok: legal_cds.append("fp8")
+    if i8_ok: legal_cds.append("i8")
+    if all("bf16" in s.legal_codomains for s in strata_list):
+        legal_cds.append("bf16")
+    if not legal_cds: legal_cds.append("bf16")
+
+    if len(lo_strata) == 1:
+        bulk_m, bulk_af, _ = codec_roofline_factors(lo_strata[0].codec)
+    elif lo_strata:
+        from .codec_algebra import BlockStratum
+        bulk_c = BlockSplitSum(tuple(BlockStratum(f"lo{i}", s.k_len, s.codec) for i, s in enumerate(lo_strata)), k_total=k_lo_cand)
+        bulk_m, bulk_af, _ = codec_roofline_factors(bulk_c)
+    else:
+        bulk_m, bulk_af = macs_op, act_frac
+
+    cb_s, cb_g = 0, 1
+    if isinstance(core, StreamLutCode) and int(core.group_dim) > 1:
+        cb_s, cb_g = int(core.lut_entries), int(core.group_dim)
+    elif isinstance(core, (SubspaceSplitSum, ResidualCode)) and int(core.rank_r) > 0:
+        cb_s, cb_g = int(core.rank_r), 1
+
+    return CodecTransducerSpec(
+        codec=codec, k_dim=int(k_dim), strata=tuple(strata_list),
+        legal_codomains=tuple(dict.fromkeys(legal_cds)),
+        k_hi=k_hi_cand, hi_strata=hi_strata, lo_strata=lo_strata,
+        bpe_bytes=max(0.0, bpw / 8.0), lut_sram_bytes=lut_b, decode_alu_ops=dec_ops,
+        macs_per_hw_op=macs_op, active_fraction=act_frac, acc_guard_k=guard_k,
+        bulk_macs_per_hw_op=bulk_m, bulk_active_fraction=bulk_af,
+        radix_spec=mr_spec, codebook_space_s=cb_s, codebook_group_dim=cb_g,
+        is_hadamard=is_had_top, unfolded_diag=unfolded_diag,
+        direct_hw_i4=dir_i4, direct_hw_i8=dir_i8, uses_e4m3_scale=uses_e4m3_any,
+    )
+
+
+def describe_transducer_footprint(
+    spec: CodecTransducerSpec | None,
+    *,
+    exec_codomain: str,
+    exec_mode: str,
+    bm: int,
+    bn: int,
+    bk: int,
+    stages: int,
+    nsg: int,
+    m: int,
+    n: int,
+    k: int,
+    node: Any,
+    direct_ring_publish: bool = False,
+    is_apple_nax: bool = False,
+    ab_bpe: float = 2.0,
+    bb_bpe: float = 2.0,
+) -> TransducerFootprint | None:
+    """Single structural SRAM / register / ALU / bandwidth footprint derived from ``CodecTransducerSpec`` + ``NodeArch``."""
+    cu = node.primary_cu
+    threads = nsg * cu.warp_size
+    if threads <= 0 or threads > cu.max_threads_per_tg:
+        return None
+    is_apple = "metal" in str(getattr(node, "backend", "")).lower()
+    ec = str(exec_codomain).strip().lower()
+    if exec_mode == "codebook_space":
+        if spec is None or spec.codebook_space_s <= 0 or spec.codebook_space_s >= n or (n % bn) != 0:
+            return None
+        cells_per_t = (bm * bn + threads - 1) // threads
+        if cells_per_t > 64:
+            return None
+        sram_b = bm * spec.codebook_space_s * 4
+        est_regs = min(cu.max_regs_per_thread + 64, cells_per_t * 2 + 28)
+        if sram_b > cu.usable_sram_bytes or est_regs > cu.max_regs_per_thread:
+            return None
+        return TransducerFootprint(sram_b, est_regs, 2.5, spec.bpe_bytes, 0, False, True, 0, None, spec.codebook_space_s, spec.codebook_group_dim)
+
+    lut_b = spec.lut_sram_bytes if spec is not None else 0
+    wb_bpe = spec.bpe_bytes if spec is not None else bb_bpe
+    k_hi = spec.k_hi if (spec is not None and ec == "i8" and 0 < spec.k_hi < k) else 0
+    k_lo = max(1, k - k_hi)
+    mr = spec.radix_spec if (spec is not None and ec in ("i8", "fp4") and exec_mode != "gemv") else None
+    is_direct_bf16 = (spec is not None) and (ec == "bf16") and (len(spec.strata) == 1) and ("bf16" in spec.strata[0].direct_hw_atoms) and (not spec.unfolded_diag) and (not spec.is_hadamard or not spec.strata[0].has_cross_lane_ops)
+    is_direct = (spec is None) or is_direct_bf16 or (ec == "i8" and (spec.direct_hw_i8 or spec.direct_hw_i4)) or (mr is not None)
+    dec_ops = 0.0 if is_direct else (spec.decode_alu_ops if spec is not None else 0.0)
+    uses_tg = (not is_direct) and (spec is not None)
+    if mr is not None:
+        if (n % (mr.col_pack * bn)) != 0 if is_apple else (n % max(1, mr.col_pack)) != 0:
+            return None
+    if uses_tg and is_apple_nax:
+        if bk < 64 or (bk & (bk - 1)) != 0 or (k_lo % bk) != 0:
+            return None
+        if any((st.k_len % bk) != 0 for st in (spec.lo_strata if (spec is not None and ec == "i8") else (spec.strata if spec is not None else ()))):
+            return None
+
+    lm, ln = (bm * mr.row_pack, bn * mr.col_pack) if mr is not None else (bm, bn)
+    vec_pub = False
+    if exec_mode == "gemv":
+        sram_b = max(256, nsg * 64) + lut_b
+        est_regs = min(cu.max_regs_per_thread + 64, max(24, (bm * 12 + 32) if is_apple else (bm * 2 + 28)))
+    elif is_apple:
+        if is_apple_nax and spec is not None and ec == "i8":
+            sb_b = 0 if is_direct else (2 * bn * bk)
+            e4m3_aux = (bn * 4) if spec.uses_e4m3_scale else 0
+            eff_alias = (k_hi > 0) and (not is_direct) and (lm * ln * 4 >= sb_b)
+            scales_b = 0 if (k_hi > 0 and lm * ln * 4 >= 16384) else ((lm + ln) * 4)
+            sram_b = scales_b + (lm * ln * 4 if k_hi > 0 else 0) + (0 if eff_alias else sb_b) + e4m3_aux + lut_b
+        elif is_apple_nax and spec is not None:
+            sb_b = 2 * bn * bk * 2
+            sram_b = sb_b + lut_b
+        elif is_apple_nax:
+            sram_b = (bm + bn) * 4 + lut_b
+        else:
+            sram_b = int(stages * bn * min(bk, 64) * max(1.0, min(2.0, wb_bpe)) + (bm + bn) * 4) + lut_b
+        if is_apple_nax:
+            if direct_ring_publish and (n % 4) == 0 and (ln % 4) == 0:
+                sb_cur = 0 if is_direct else (2 * bn * bk * (1 if ec == "i8" else 2))
+                extra_vp = 0 if (k_hi > 0 or sb_cur >= lm * ln * 2) else (lm * ln * 2 - sb_cur)
+                if (sram_b + extra_vp) <= cu.usable_sram_bytes:
+                    vec_pub = True
+                    sram_b += extra_vp
+            c_regs = (bm * bn + threads - 1) // threads
+            d_regs = (bm * bn + 2 * threads - 1) // (2 * threads)
+            mr_mult = (1 + mr.row_pack * mr.col_pack) if (mr is not None and spec is not None and 0 < spec.acc_guard_k < k_lo) else 1
+            mr_epi_extra = (4 * mr.row_pack * mr.col_pack) if mr is not None else 0
+            est_regs = min(cu.max_regs_per_thread + 64, max(c_regs * mr_mult + mr_epi_extra + (36 if is_direct else 44), c_regs + d_regs + 28))
+        else:
+            est_regs = min(cu.max_regs_per_thread + 64, (bm * bn + threads - 1) // threads + 40)
+    else:
+        if ec == "fp4":
+            sram_b = stages * (bm + bn) * (bk // 2 + bk // 16) + stages * 8 + lut_b
+        elif mr is not None and ec == "i8":
+            sram_b = stages * (bm + bn) * bk + lut_b
+        else:
+            sram_b = int(stages * (bm * bk * ab_bpe + bn * bk * min(2.0, max(0.5, wb_bpe)))) + stages * 8 + lut_b
+        if mr is not None and ec == "i8":
+            est_regs = min(cu.max_regs_per_thread + 64, ((bm * bn + threads - 1) // threads) * (mr.row_pack * mr.col_pack + 1) + 40)
+        else:
+            est_regs = min(cu.max_regs_per_thread + 64, (bm * bn + threads - 1) // threads + int(((bm + bn) * min(bk, 32) * max(ab_bpe, max(0.5, wb_bpe)) / 4.0 + threads - 1) // threads) + 36)
+
+    if sram_b > cu.usable_sram_bytes or est_regs > cu.max_regs_per_thread:
+        return None
+    return TransducerFootprint(
+        sram_bytes=sram_b, est_regs=est_regs, decode_alu_ops=dec_ops,
+        weight_bpe_bytes=wb_bpe, lut_sram_bytes=lut_b, vec_pub=vec_pub,
+        uses_tg_decode=uses_tg, k_hi=k_hi, radix_spec=mr,
+        codebook_space_s=0, codebook_group_dim=1,
+    )
 
 def emit_codec_cuda(prog: CodecMicroProgram, fn_name: str) -> str:
     return CodecCStyleVisitor("cuda", "f32").emit(prog, fn_name)
@@ -1828,8 +2190,9 @@ def emit_codec_page_unpack_cuda(expr: CodecExpr, fn_name: str, *, page_bytes: in
 
 __all__ = [
     "AirSsaBackend", "BufferSpec", "CodecAirVisitor", "CodecCStyleVisitor", "CodecMicroEmitter", "CodecMicroOp", "CodecMicroProgram",
-    "CodecPageLayout", "CombineStrataOp", "CudaBackend", "DequantAtomOp", "DiagonalGaugeOp", "LoadBitsOp", "OrthoTransformOp",
+    "CodecPageLayout", "CodecTransducerSpec", "CombineStrataOp", "CudaBackend", "DequantAtomOp", "DiagonalGaugeOp", "LoadBitsOp", "OrthoTransformOp",
     "QuantEncodeOp", "RadixPackOp", "RadixUnpackOp", "ResidualSubOp", "ScaleApplyOp", "SliceStratumOp",
-    "SparseSelectOp", "codec_page_layout", "emit_codec_air_ssa", "emit_codec_cuda",
-    "emit_codec_page_pack_cuda", "emit_codec_page_unpack_cuda", "lower_codec_expr",
+    "SparseSelectOp", "TransducerFootprint", "TransducerStratum", "codec_page_layout", "describe_transducer_footprint",
+    "emit_codec_air_ssa", "emit_codec_cuda", "emit_codec_page_pack_cuda", "emit_codec_page_unpack_cuda",
+    "lower_codec_expr", "lower_codec_to_transducer",
 ]

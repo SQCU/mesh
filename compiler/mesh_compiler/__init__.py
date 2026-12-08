@@ -31,7 +31,7 @@ from .eager_guard import (
     install_eager_pytorch_guard, install_numpy_tensor_guard, request_letter_by_letter_assent,
 )
 from .graph_lowering_dp import (
-    EdgeReprState, GraphLoweringPlan, SolvedTileEdge, SolvedTileGraph, SolvedTileOp,
+    GraphLoweringPlan, PhysicalEdgeRepr, PhysicalStreamSpec, SolvedTileEdge, SolvedTileGraph, SolvedTileOp,
     compile_to_solved_tile_graph,
 )
 from .hardware_model import (
@@ -77,13 +77,13 @@ __all__ = [
     "CompiledMetalSolvedGraph", "CompiledSM120MeshGraph", "ComputeUnitArch",
     "CooperativePageTablePlan", "CutCommCost", "DiagonalGauge", "DieArch", "DifferentiatedGraphResult",
     "EagerPyTorchForbiddenError",
-    "EagerPyTorchGuardMode", "EdgeReprState",
-    "GraphLoweringPlan", "HwOperand", "IRNode", "IRValue", "IndirectGridSpec", "KVCacheCodec",
+    "EagerPyTorchGuardMode", "GraphLoweringPlan", "HwOperand", "IRNode", "IRValue", "IndirectGridSpec", "KVCacheCodec",
     "LayerCodecAssignment", "LayerCodecCandidate", "LayerCodecSpec", "LedgerReceipt", "LocalKernelCost",
     "LoweredSolvedGraph", "MeshIRGraph",
     "MeshTransportClient", "MissingSolverPropertyError", "MmaUnitSpec", "NetworkCodecPlan",
     "NodeArch", "NodePageTablePlan", "NumpyForbiddenError", "NumpyTensorNamespaceForbiddenError",
     "OperatorMoments", "OrthoWrap", "PackedWeightBundle", "PackedWeightEntry", "PersistentStatePort",
+    "PhysicalEdgeRepr", "PhysicalStreamSpec",
     "RecurrentCarryCodec", "ResidualCode", "ResidualSubOp", "RoundingMode",
     "SCOPE_ADVISORY", "SCOPE_EXECUTION_BACKEND", "SCOPE_LOWERING", "SCOPE_VERIFICATION",
     "SliceStratumOp", "SolvedTileEdge", "SolvedTileGraph", "SolvedTileOp",

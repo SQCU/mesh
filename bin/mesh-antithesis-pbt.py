@@ -35,7 +35,7 @@ from compiler.mesh_compiler.abi_schema import CodecDescriptor
 from compiler.mesh_compiler.codec_optimizer import LayerCodecSpec, optimize_network_codecs
 from compiler.mesh_compiler.contract_ir import MixedTensorDomain, TensorAtom, TensorContract
 from compiler.mesh_compiler.graph_lowering_dp import (
-    EdgeReprState,
+    PhysicalEdgeRepr,
     SolvedTileGraph,
     compile_to_solved_tile_graph,
 )
@@ -43,7 +43,6 @@ from compiler.mesh_compiler.hardware_model import M5_MAX_NODE, RTX_5090_NODE, No
 from compiler.mesh_compiler.numerics_ir import IRNode, IRValue, MeshIRGraph
 from compiler.mesh_compiler.sm120_tc_jit import (
     lower_tc_gemm_to_sm120_cuda,
-    lower_tc_mixed_radix_gemm_to_sm120_cuda,
 )
 from compiler.mesh_compiler.tile_monoid_ir import (
     ParetoTilePlan,
@@ -192,7 +191,7 @@ def classify_dense_codec_violation(expr: ca.CodecExpr, *, role: str) -> str | No
     return None
 
 
-def classify_edge_state_violation(state: EdgeReprState, *, edge_name: str, is_weight: bool) -> str | None:
+def classify_edge_state_violation(state: PhysicalEdgeRepr, *, edge_name: str, is_weight: bool) -> str | None:
     """Check whether a materialized ``SolvedTileEdge`` is a forbidden dense 16/8/4-bit tensor."""
     if state.is_zero or state.index_dtype in ("i32", "u32", "i64") or edge_name.endswith("__row_scale"):
         return None
@@ -489,11 +488,11 @@ def _branch_graph_dp_and_lowerer_mutation(
                 mbm, mbn, mbk, mstg = struct.unpack("<4i", pb_m)
                 pl = replace(pl, bm=mbm, bn=mbn, bk=mbk, stages=mstg)
                 mut_desc = f"plan:{pmut}"
-            src = lower_tc_mixed_radix_gemm_to_sm120_cuda(solved_p, mr, plan=pl)
+            src = lower_tc_gemm_to_sm120_cuda(solved_p, plan=pl, weight_codec=mr)
             tc = dict(src.tile_config)
             if (tc.get("bm"), tc.get("bn"), tc.get("bk"), tc.get("stages")) != (pl.bm, pl.bn, pl.bk, pl.stages):
                 wits.append(AntithesisWitness(
-                    epoch, branch_id, seed, "lower_tc_mixed_radix_gemm_to_sm120_cuda", node.sku_id,
+                    epoch, branch_id, seed, "lower_tc_gemm_to_sm120_cuda", node.sku_id,
                     mut_desc, f"PLAN_DISOBEDIENCE: plan={(pl.bm, pl.bn, pl.bk, pl.stages)} != emitted={(tc.get('bm'), tc.get('bn'), tc.get('bk'), tc.get('stages'))}",
                     src.kernel_name,
                 ))
@@ -556,7 +555,7 @@ def _branch_dense_int8_lowerer_prohibition(
         cap = air_capability_for_node(node)
         mb = AirModuleBuilder(cap, module_name="pbt_dense_i8_probe")
         try:
-            _ = mb.emit_nax_composed_gemm("bad_i8", K=k, N=n, BM=32, BN=32, atom_a="i8", atom_b="i8", weight_mode="direct", k_hi=0, nsg=2, M_exact=m, sram_budget_bytes=32768)
+            _ = mb.emit_nax_composed_gemm("bad_i8", K=k, N=n, BM=32, BN=32, atom_a="i8", atom_b="i8", k_hi=0, nsg=2, M_exact=m, sram_budget_bytes=32768)
             wits.append(AntithesisWitness(epoch, branch_id, seed, "dense_int8_air_emitter", node.sku_id, mut_desc, "FORBIDDEN_DENSE_INT8_MATERIALIZED", f"m={m},n={n},k={k}"))
         except ValueError:
             pass

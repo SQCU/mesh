@@ -353,7 +353,7 @@ def prepare_graph_memory_layout(solved: Any, *, param_tensors: Mapping[str, torc
     for nm in (getattr(solved, "output_edges", ()) or ()):
         e = edges.get(nm)
         if (st := getattr(e, "state", None) if e is not None else None) is None or not getattr(st, "exec_codomain", None):
-            raise missing_codomain_exc(f"Output edge {nm!r} missing solved EdgeReprState.exec_codomain")
+            raise missing_codomain_exc(f"Output edge {nm!r} missing solved PhysicalEdgeRepr.exec_codomain")
         out_layouts.append(OutputEdgeLayout(str(nm), tuple(int(d) for d in getattr(e, "shape", ()) or ()) if e is not None else (), edge_torch_dtype(st), eb(str(nm))))
     sc_by_id, sc_by_step = dict[str, Any](), dict[int, dict[str, str]]()
     for sp in getattr(solved, "scratch_specs", ()) or ():

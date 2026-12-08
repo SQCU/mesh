@@ -507,7 +507,7 @@ def _emit_k_axis_block_split_tc_gemm(
             for si, k0, kl, mc in mr_entries
         )
         single_mr = len(mr_entries) == 1 and not aux_strata
-        return lower_tc_mixed_radix_gemm_to_sm120_cuda(
+        return _emit_mixed_radix_tc_gemm(
             prog, mr_entries[0][3], bm=bm, bn=bn, bk=eff_bk, stages=stages, split_k=split_k, plan=eff_plan,
             out_bf16=out_bf16, epilogue_ops=epilogue_ops, kernel_name=kernel_name,
             k_hi=k_hi_tot, w_hi_stream=hi_stream if k_hi_tot > 0 else "",
@@ -676,8 +676,8 @@ def _emit_parametric_tc_gemm(
     weight_micro = lower_codec_expr(weight_codec, direction="decode", skip_fwht=eff_skip_fwht) if weight_codec is not None else None
     if weight_codec is not None:
         _wc_core = weight_codec.unwrap_transforms().core
-        if isinstance(_wc_core, MixedRadixPack):
-            return lower_tc_mixed_radix_gemm_to_sm120_cuda(prog, _wc_core, bm=bm, bn=bn, bk=bk, stages=stages, split_k=split_k, plan=eff_plan, out_bf16=out_bf16, epilogue_ops=epilogue_ops, kernel_name=kernel_name)
+        if isinstance(_wc_core, MixedRadixPack) and _wc_core.carry_free_mma:
+            return _emit_mixed_radix_tc_gemm(prog, _wc_core, bm=bm, bn=bn, bk=bk, stages=stages, split_k=split_k, plan=eff_plan, out_bf16=out_bf16, epilogue_ops=epilogue_ops, kernel_name=kernel_name)
     sp_nvfp4 = _resolve_nvfp4_sparse_outlier(weight_codec, skip_fwht=eff_skip_fwht) if weight_codec is not None else None
 
     eff_nvfp4 = bool(is_nvfp4) or (weight_codec is None and not is_fp8 and prog is not None and len(prog.inputs) >= 2 and prog.inputs[0].domain.is_uniform and prog.inputs[1].domain.is_uniform and prog.inputs[0].primary_atom == TensorAtom.NVFP4_E2M1 and prog.inputs[1].primary_atom == TensorAtom.NVFP4_E2M1)
@@ -900,7 +900,7 @@ def lower_tc_splitk_gemm_to_sm120_cuda(prog: TileMonoidProgram | None = None, *,
     return s1, _emit_splitk_reduce(sanitize_ident(f"{kernel_name or s1.kernel_name}_reduce"), _collect_epilogues(prog, epilogue_ops), _resolve_out_bf16(prog, out_bf16), eff_sk)
 
 
-def lower_tc_mixed_radix_gemm_to_sm120_cuda(
+def _emit_mixed_radix_tc_gemm(
     prog: TileMonoidProgram | None, mr_expr: Any, *, bm: int | None = None, bn: int | None = None, bk: int | None = None,
     stages: int | None = None, split_k: int = 1, plan: ParetoTilePlan | None = None, out_bf16: bool | None = None,
     epilogue_ops: Sequence[Any] = (), kernel_name: str | None = None,
@@ -1784,6 +1784,5 @@ def compile_and_load_tc_kernel(source: Sm120JitKernelSource, *, device: int = 0,
 __all__ = [
     "compile_and_load_tc_kernel", "lower_tc_dual_view_fa_to_sm120_cuda", "lower_tc_fa_bwd_to_sm120_cuda",
     "lower_tc_fa_to_sm120_cuda", "lower_tc_gemm_to_sm120_cuda",
-    "lower_tc_mixed_radix_gemm_to_sm120_cuda",
     "lower_tc_paged_fa_to_sm120_cuda", "lower_tc_splitk_gemm_to_sm120_cuda", "lower_tc_splitkv_fa_to_sm120_cuda",
 ]

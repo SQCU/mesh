@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from enum import Enum
-from itertools import combinations, permutations
+from itertools import combinations
 import math
 from typing import Any, Mapping, Optional, Sequence
 from .abi_schema import is_compressed_wire_codec, resolve_wire_page_spec
@@ -392,8 +392,10 @@ def _enumerate_divisor_chains(world_size: int, max_depth: int = 3) -> list[tuple
     return chains
 
 
-def _laminar_1hop_phases(ws: int, direct_bw: Mapping[tuple[int, int], float]) -> list[list[tuple[int, int, str]]]:
-    """Minimum-phase 1-hop laminar matching decomposition covering all ``ws`` ranks (zero double-counting)."""
+_BNB_NODE_BUDGET = 16384
+
+def _laminar_1hop_phases(ws: int, direct_bw: Mapping[tuple[int, int], float], *, max_nodes: int = _BNB_NODE_BUDGET) -> list[list[tuple[int, int, str]]]:
+    """Minimum-phase 1-hop laminar matching decomposition covering all ``ws`` ranks via budgeted branch-and-bound."""
     def _is_lam(ms: Sequence[int]) -> bool:
         d = tuple(set(ms))
         return all((a & b) in (0, a, b) for i, a in enumerate(d) for b in d[i + 1 :])
@@ -414,43 +416,43 @@ def _laminar_1hop_phases(ws: int, direct_bw: Mapping[tuple[int, int], float]) ->
                 elif inter == kv and (b_uv := direct_bw.get((u, v), 0.0)) > 0.0:
                     cands.append((u, v, "u2v", ku.bit_count() - kv.bit_count(), b_uv))
         if not cands: return []
-        pick: list[tuple[int, int, str]] = []
-        if ws <= 8:
-            adj: list[list[int]] = [[] for _ in range(ws)]
-            for idx, c in enumerate(cands): adj[c[0]].append(idx)
-            best_k: tuple[int, int, float, float] | None = None
-            best_p: list[int] = []; chosen: list[int] = []
-            def _dfs(ui: int, used: int, ck: list[int], tg: int, ns: int, mb: float, sb: float) -> None:
-                nonlocal best_k, best_p
-                while ui < ws and (used & (1 << ui)): ui += 1
-                if ui >= ws:
-                    if chosen and _is_lam(ck):
-                        k = (tg, ns, mb, sb)
-                        if best_k is None or k > best_k: best_k, best_p = k, list(chosen)
-                    return
-                for ci in adj[ui]:
-                    u, v, md, g, bw = cands[ci]
-                    if used & (1 << v): continue
-                    ou, ov = ck[u], ck[v]
-                    if md == "sym": ck[u] = ck[v] = ou | ov
-                    elif md == "v2u": ck[u] = ov
-                    else: ck[v] = ou
-                    chosen.append(ci)
-                    _dfs(ui + 1, used | (1 << u) | (1 << v), ck, tg + g, ns + (md == "sym"), min(mb, bw), sb + bw)
-                    chosen.pop(); ck[u], ck[v] = ou, ov
-                _dfs(ui + 1, used, ck, tg, ns, mb, sb)
-            _dfs(0, 0, list(known), 0, 0, math.inf, 0.0)
-            pick = [(cands[i][0], cands[i][1], cands[i][2]) for i in best_p]
-        else:
-            used, ck = 0, list(known)
-            for u, v, md, _g, _bw in sorted(cands, key=lambda c: (-c[3], 0 if c[2] == "sym" else 1, -c[4], c[0], c[1])):
-                if used & ((1 << u) | (1 << v)): continue
+        cands.sort(key=lambda c: (-c[3], 0 if c[2] == "sym" else 1, -c[4], c[0], c[1]))
+        adj: list[list[int]] = [[] for _ in range(ws)]
+        max_u_gain = [0] * ws
+        for idx, c in enumerate(cands):
+            adj[c[0]].append(idx)
+            if c[3] > max_u_gain[c[0]]: max_u_gain[c[0]] = c[3]
+        best_k: tuple[int, int, float, float] | None = None
+        best_p: list[int] = []
+        chosen: list[int] = []
+        expansions = 0
+        def _dfs(ui: int, used: int, ck: list[int], tg: int, ns: int, mb: float, sb: float) -> None:
+            nonlocal best_k, best_p, expansions
+            if expansions >= max_nodes and best_k is not None: return
+            while ui < ws and (used & (1 << ui)): ui += 1
+            if ui >= ws:
+                if chosen and _is_lam(ck):
+                    k = (tg, ns, mb, sb)
+                    if best_k is None or k > best_k: best_k, best_p = k, list(chosen)
+                return
+            rem_ub = sum(max_u_gain[r] for r in range(ui, ws) if not (used & (1 << r)))
+            if best_k is not None and tg + rem_ub < best_k[0]: return
+            expansions += 1
+            for ci in adj[ui]:
+                u, v, md, g, bw = cands[ci]
+                if used & (1 << v): continue
                 ou, ov = ck[u], ck[v]
                 if md == "sym": ck[u] = ck[v] = ou | ov
                 elif md == "v2u": ck[u] = ov
                 else: ck[v] = ou
-                if _is_lam(ck): used |= (1 << u) | (1 << v); pick.append((u, v, md))
-                else: ck[u], ck[v] = ou, ov
+                if _is_lam(ck):
+                    chosen.append(ci)
+                    _dfs(ui + 1, used | (1 << u) | (1 << v), ck, tg + g, ns + (md == "sym"), min(mb, bw), sb + bw)
+                    chosen.pop()
+                ck[u], ck[v] = ou, ov
+            _dfs(ui + 1, used, ck, tg, ns, mb, sb)
+        _dfs(0, 0, list(known), 0, 0, math.inf, 0.0)
+        pick = [(cands[i][0], cands[i][1], cands[i][2]) for i in best_p]
         if not pick: return []
         phases.append(pick)
         for u, v, md in pick:
@@ -460,8 +462,8 @@ def _laminar_1hop_phases(ws: int, direct_bw: Mapping[tuple[int, int], float]) ->
     return phases
 
 
-def solve_fabric_rank_permutation(fabric: InterconnectFabric, participants: Sequence[Placement] | Sequence[int]) -> tuple[tuple[int, ...], float]:
-    """Find physical node permutation minimizing weighted cut hop-latency across ``participants``."""
+def solve_fabric_rank_permutation(fabric: InterconnectFabric, participants: Sequence[Placement] | Sequence[int], *, max_nodes: int = _BNB_NODE_BUDGET) -> tuple[tuple[int, ...], float]:
+    """Find physical node permutation minimizing weighted cut hop-latency via budgeted branch-and-bound."""
     nodes = [int(p.node_id) if isinstance(p, Placement) else int(p) for p in participants]
     ws = len(nodes)
     if ws <= 2: return tuple(nodes), 1.0
@@ -470,69 +472,109 @@ def solve_fabric_rank_permutation(fabric: InterconnectFabric, participants: Sequ
         if not lk.is_intra_node:
             k = (int(lk.src_node), int(lk.dst_node)); dir_bw[k] = dir_bw.get(k, 0.0) + float(lk.effective_bw_gbs())
     sym = lambda u, v: 0.5 * (dir_bw.get((u, v), 0.0) + dir_bw.get((v, u), 0.0))
-    def _ring_score(perm: Sequence[int]) -> tuple[float, float]:
-        adj = [sym(perm[i], perm[(i + 1) % ws]) for i in range(ws)]
-        return (round(min(adj), 6), round(sum(adj), 6))
-    if ws <= 6:
-        fixed, rest = nodes[0], nodes[1:]
-        best_p = max(((fixed, *p) for p in permutations(rest)), key=_ring_score)
-        return tuple(best_p), float(_ring_score(best_p)[0])
-    rem, order = list(nodes[1:]), [nodes[0]]
-    while rem:
-        nxt = max(rem, key=lambda v: (sym(order[-1], v), -v))
-        order.append(nxt); rem.remove(nxt)
-    return tuple(order), float(_ring_score(order)[0])
+    nbrs = [sorted((j for j in range(ws) if j != i), key=lambda j: (-sym(nodes[i], nodes[j]), j)) for i in range(ws)]
+    max_inc = [max((sym(nodes[i], nodes[j]) for j in range(ws) if j != i), default=0.0) for i in range(ws)]
+    best_sc: tuple[float, float] | None = None
+    best_ord: list[int] = []
+    path = [0]
+    expansions = 0
+    def _bnb(cur: int, visited: int, cur_min: float, cur_sum: float) -> None:
+        nonlocal best_sc, best_ord, expansions
+        if expansions >= max_nodes and best_sc is not None: return
+        if len(path) == ws:
+            close_w = sym(nodes[cur], nodes[0])
+            sc = (round(min(cur_min, close_w), 6), round(cur_sum + close_w, 6))
+            if best_sc is None or sc > best_sc: best_sc, best_ord = sc, list(path)
+            return
+        if best_sc is not None:
+            ub_min = cur_min
+            ub_sum = cur_sum + max_inc[cur]
+            for j in range(ws):
+                if not (visited & (1 << j)):
+                    if max_inc[j] < ub_min: ub_min = max_inc[j]
+                    ub_sum += max_inc[j]
+            if (round(ub_min, 6), round(ub_sum, 6)) <= best_sc: return
+        expansions += 1
+        for nxt in nbrs[cur]:
+            if visited & (1 << nxt): continue
+            w = sym(nodes[cur], nodes[nxt])
+            nmin = w if w < cur_min else cur_min
+            if best_sc is not None and round(nmin, 6) < best_sc[0]: continue
+            path.append(nxt)
+            _bnb(nxt, visited | (1 << nxt), nmin, cur_sum + w)
+            path.pop()
+    _bnb(0, 1, math.inf, 0.0)
+    best_p = tuple(nodes[i] for i in best_ord)
+    return best_p, float(best_sc[0] if best_sc is not None else 0.0)
 
-def _partition_ranks_balanced(rank_subset: tuple[int, ...], group_size: int, p_eps: Sequence[Any], dir_bw: Mapping[tuple[Any, Any], float], flow_fn: Any) -> tuple[tuple[int, ...], ...]:
+def _partition_ranks_balanced(rank_subset: tuple[int, ...], group_size: int, p_eps: Sequence[Any], dir_bw: Mapping[tuple[Any, Any], float], flow_fn: Any, *, max_nodes: int = _BNB_NODE_BUDGET) -> tuple[tuple[int, ...], ...]:
     m, g, items = len(rank_subset), int(group_size), tuple(sorted(int(r) for r in rank_subset)); k = m // g
     _pd = lambda a, b: 0.5 * (dir_bw.get((p_eps[a], p_eps[b]), 0.0) + dir_bw.get((p_eps[b], p_eps[a]), 0.0))
     _pf = lambda a, b: 0.0 if a == b else float(flow_fn(p_eps[a], p_eps[b]))
+    pd_mat = {(a, b): _pd(a, b) for a in items for b in items if a != b}
+    pf_mat = {(a, b): _pf(a, b) for a in items for b in items if a != b}
+    edges_per_g = (g * (g - 1)) // 2
     def _sc(grps: Sequence[Sequence[int]]) -> tuple[float, float, float]:
-        gds = [sum(_pd(gr[i], gr[j]) for i in range(len(gr)) for j in range(i + 1, len(gr))) for gr in grps]
-        return (round(sum(gds), 6), round(min(gds), 6), round(sum(_pf(gr[i], gr[j]) for gr in grps for i in range(len(gr)) for j in range(i + 1, len(gr))), 6))
-    best_g, best_s = None, (-1.0, -1.0, -1.0)
-    if math.factorial(m) // max(1, (math.factorial(g) ** k) * math.factorial(k)) <= 400:
-        def _enum(rem: tuple[int, ...], acc: list[list[int]]) -> None:
-            nonlocal best_g, best_s
-            if not rem:
-                if (s := _sc(acc)) > best_s: best_s, best_g = s, [list(gr) for gr in acc]
-                return
-            for ch in combinations(rem[1:], g - 1):
-                cs = set(ch); acc.append([rem[0], *ch]); _enum(tuple(x for x in rem[1:] if x not in cs), acc); acc.pop()
-        _enum(items, [])
-    else:
-        deg = {r: sum(_pd(r, q) for q in items if q != r) for r in items}
-        for md in (0, 1):
-            rl, cg = list(items), []
-            for _ in range(k):
-                sd = min(rl, key=lambda r: (deg[r], r)) if md == 0 else max(rl, key=lambda r: (deg[r], -r))
-                gr = [sd]; rl.remove(sd)
-                while len(gr) < g:
-                    nx = max(rl, key=lambda r: (sum(_pd(r, u) for u in gr), sum(_pf(r, u) for u in gr), -deg[r] if md == 0 else deg[r], -r))
-                    gr.append(nx); rl.remove(nx)
-                cg.append(sorted(gr))
-            for _ in range(64):
-                bsw, bsc = None, _sc(cg)
-                for ga in range(k):
-                    for gb in range(ga + 1, k):
-                        for ia in range(g):
-                            for ib in range(g):
-                                cg[ga][ia], cg[gb][ib] = cg[gb][ib], cg[ga][ia]
-                                if (s := _sc(cg)) > bsc: bsc, bsw = s, (ga, ia, gb, ib)
-                                cg[ga][ia], cg[gb][ib] = cg[gb][ib], cg[ga][ia]
-                if bsw is None: break
-                ga, ia, gb, ib = bsw; cg[ga][ia], cg[gb][ib] = cg[gb][ib], cg[ga][ia]
-            if (s := _sc(cg := sorted((sorted(gr) for gr in cg), key=lambda gr: gr[0]))) > best_s: best_s, best_g = s, cg
+        gds = [sum(pd_mat[(gr[i], gr[j])] for i in range(len(gr)) for j in range(i + 1, len(gr))) for gr in grps]
+        return (round(sum(gds), 6), round(min(gds), 6), round(sum(pf_mat[(gr[i], gr[j])] for gr in grps for i in range(len(gr)) for j in range(i + 1, len(gr))), 6))
+    best_g: list[list[int]] | None = None
+    best_s = (-1.0, -1.0, -1.0)
+    expansions = 0
+    acc: list[list[int]] = []
+    def _part_bnb(rem: tuple[int, ...], cur_sum: float, cur_min: float) -> None:
+        nonlocal best_g, best_s, expansions
+        if expansions >= max_nodes and best_g is not None: return
+        if not rem:
+            if (s := _sc(acc)) > best_s: best_s, best_g = s, [list(gr) for gr in acc]
+            return
+        if best_g is not None and edges_per_g > 0:
+            rem_edges = sorted((pd_mat[(rem[i], rem[j])] for i in range(len(rem)) for j in range(i + 1, len(rem))), reverse=True)
+            ub_sum = cur_sum + sum(rem_edges[: (len(rem) // g) * edges_per_g])
+            if round(ub_sum, 6) < best_s[0]: return
+        expansions += 1
+        head, tail = rem[0], rem[1:]
+        cand_pool = sorted(tail, key=lambda r: (-pd_mat[(head, r)], -pf_mat[(head, r)], r))
+        for ch in combinations(cand_pool, g - 1):
+            gr = [head, *ch]
+            gd = sum(pd_mat[(gr[i], gr[j])] for i in range(g) for j in range(i + 1, g))
+            cs = set(ch)
+            acc.append(gr)
+            _part_bnb(tuple(x for x in tail if x not in cs), cur_sum + gd, min(cur_min, gd))
+            acc.pop()
+            if expansions >= max_nodes and best_g is not None: return
+    _part_bnb(items, 0.0, math.inf)
     if not best_g: raise AssertionError("No balanced partition found")
     ordered, cohorts = [tuple(sorted(best_g[0]))], [[r] for r in sorted(best_g[0])]
     for cg_t in (tuple(sorted(g_)) for g_ in best_g[1:]):
-        if g <= 6: cp = max(permutations(cg_t), key=lambda pm: (round(min(min(_pf(pm[p], u) for u in cohorts[p]) for p in range(g)), 6), round(sum(min(_pf(pm[p], u) for u in cohorts[p]) for p in range(g)), 6)))
-        else:
-            rn, asg = list(cg_t), []
-            for p in range(g): br = max(rn, key=lambda r: (min(_pf(r, u) for u in cohorts[p]), sum(_pf(r, u) for u in cohorts[p]), -r)); asg.append(br); rn.remove(br)
-            cp = tuple(asg)
-        ordered.append(cp)
-        for p in range(g): cohorts[p].append(cp[p])
+        pos_cands = [sorted(((min(pf_mat[(r, u)] for u in cohorts[p]), sum(pf_mat[(r, u)] for u in cohorts[p]), r) for r in cg_t), key=lambda x: (-x[0], -x[1], x[2])) for p in range(g)]
+        max_pos_min = [pos_cands[p][0][0] for p in range(g)]
+        best_cp_s: tuple[float, float] | None = None
+        best_cp: tuple[int, ...] = cg_t
+        asg_cur: list[int] = []
+        used_r: set[int] = set()
+        a_exp = 0
+        def _align_bnb(p: int, c_min: float, c_sum: float) -> None:
+            nonlocal best_cp_s, best_cp, a_exp
+            if a_exp >= max_nodes and best_cp_s is not None: return
+            if p == g:
+                sc = (round(c_min, 6), round(c_sum, 6))
+                if best_cp_s is None or sc > best_cp_s: best_cp_s, best_cp = sc, tuple(asg_cur)
+                return
+            if best_cp_s is not None:
+                ub_min = min(c_min, min(max_pos_min[q] for q in range(p, g)))
+                ub_sum = c_sum + sum(max_pos_min[q] for q in range(p, g))
+                if (round(ub_min, 6), round(ub_sum, 6)) <= best_cp_s: return
+            a_exp += 1
+            for mn, _sm, r in pos_cands[p]:
+                if r in used_r: continue
+                nmin = mn if mn < c_min else c_min
+                if best_cp_s is not None and round(nmin, 6) < best_cp_s[0]: continue
+                used_r.add(r); asg_cur.append(r)
+                _align_bnb(p + 1, nmin, c_sum + mn)
+                asg_cur.pop(); used_r.remove(r)
+        _align_bnb(0, math.inf, 0.0)
+        ordered.append(best_cp)
+        for p in range(g): cohorts[p].append(best_cp[p])
     return tuple(ordered)
 
 def _slice_pages_proportional(pg0: int, pg1: int, weights: Sequence[float], tie_seed: int = 0) -> list[tuple[int, int, int]]:
@@ -759,7 +801,7 @@ def solve_collective_execution_plan(
                     cand_pairs.extend((s, "row") for s in range(2, min(mstrips, int(sg), int(sr)) + 1) if sg % s == 0 and sr % s == 0 and (cols % 64) == 0 and (_strip_aligned_comp_pages(sr, s) // s) >= min_comp_pps and gslots * s * 6 <= asl and gslots * s <= asl)
                 else:
                     cand_pairs.extend((s, "row") for s in range(2, min(mstrips, int(sg), ppf) + 1) if sg % s == 0 and ppf % s == 0 and (ppf // s) >= min_raw_pps and (ppf // s) % strip_align == 0 and gslots * s <= asl)
-            if sg_col >= 2 and (sr == 1 or sg == 1):
+            if sg_col >= 2:
                 if is_comp_wc:
                     cand_pairs.extend((s, "col") for s in range(2, min(mstrips, int(sg_col)) + 1) if sg_col % s == 0 and cols % (s * 64) == 0 and (_strip_aligned_comp_pages(sr, s) // s) >= min_comp_pps and gslots * s * 6 <= asl and gslots * s <= asl)
                 else:
@@ -865,7 +907,7 @@ def solve_collective_execution_plan(
                 bye = _round_robin_partner(gl, ri, rg[li][my_r][1]) is None
                 _run_stage("all_gather", _rms(li, gl, ri), rx, tx, sh, 0 if bye else 2, -1, -1, not bye)
         if best is None or (cand := _plan(tuple(stages), round(cus, 4), int(bn_nid), stages[0].strip_count if stages else 1, "allreduce")).est_us < best.est_us - 1e-9: best = cand
-    if can_fact and ws >= 3 and any(dir_bw.get((p_eps[u], p_eps[v]), 0.0) <= 0.0 for u in range(ws) for v in range(ws) if u != v):
+    if can_fact and ws >= 2:
         r_dir_bw = {(u, v): dir_bw[(p_eps[u], p_eps[v])] for u in range(ws) for v in range(ws) if u != v and dir_bw.get((p_eps[u], p_eps[v]), 0.0) > 0.0}
         if (l_phases := _laminar_1hop_phases(ws, r_dir_bw)):
             sh_b_l = max(1, min(tot_in_b, tot_out_b)) if in_bytes is not None else max(1, int(rows * cols * eb))
