@@ -184,13 +184,10 @@ def _default_streams_for_codec(
     leaf = _codec_leaf(codec)
     eff_q = 127 if q_max is None else int(q_max)
     if isinstance(leaf, CodecAtom):
-        if leaf.kind is AtomKind.INT6 and row_scaled is False:
-            ta, eff_rs = TensorAtom.BF16, False
-        else:
-            _, _, ta = _ATOM_CODOMAIN_INFO.get(leaf.kind, (0, "i4", TensorAtom.INT4_SYM))
-            if leaf.kind is AtomKind.INT6 and q_max is None:
-                eff_q = 31
-            eff_rs = (ta in (TensorAtom.INT8_SYM, TensorAtom.STREAM_LUT_I8)) if row_scaled is None else bool(row_scaled)
+        _, _, ta = _ATOM_CODOMAIN_INFO.get(leaf.kind, (0, "i4", TensorAtom.INT4_SYM))
+        if leaf.kind is AtomKind.INT6 and q_max is None:
+            eff_q = 31
+        eff_rs = (ta in (TensorAtom.INT8_SYM, TensorAtom.STREAM_LUT_I8)) if row_scaled is None else bool(row_scaled)
     elif isinstance(leaf, StreamLutCode):
         ta = TensorAtom.STREAM_LUT_I8 if leaf.codebook_codomain == "int8" else TensorAtom.BF16
         eff_rs = (ta is TensorAtom.STREAM_LUT_I8) if row_scaled is None else bool(row_scaled)
@@ -357,8 +354,6 @@ STD_F32_STATE = PhysicalEdgeRepr.from_codec(ATOM_FP32)
 STD_I32_STATE = PhysicalEdgeRepr.from_codec(ATOM_FP32, index_dtype="i32")
 STD_BF16_STATE = PhysicalEdgeRepr.from_codec(ATOM_WIRE_BF16)
 HAD64_BF16_STATE = PhysicalEdgeRepr.from_codec(OrthoWrap(RAD_FWHT64_BASIS, ATOM_WIRE_BF16))
-STD_I6_UNSCALED_STATE = PhysicalEdgeRepr.from_codec(ATOM_INT6, row_scaled=False)
-HAD64_I6_UNSCALED_STATE = PhysicalEdgeRepr.from_codec(OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT6), row_scaled=False)
 STD_I6_STATE = PhysicalEdgeRepr.from_codec(ATOM_INT6, row_scaled=True, q_max=31)
 HAD64_I6_STATE = PhysicalEdgeRepr.from_codec(OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT6), row_scaled=True, q_max=31)
 STD_I8_STATE = PhysicalEdgeRepr.from_codec(ATOM_INT8)
@@ -379,8 +374,9 @@ STD_ZERO_STATE = PhysicalEdgeRepr.from_codec(ATOM_ZERO)
 
 
 def default_candidate_states_for_node(node: NodeArch) -> tuple[PhysicalEdgeRepr, ...]:
+    """Derive honest physical edge candidate states directly from ``node.primary_cu.mma_units``."""
     states: list[PhysicalEdgeRepr] = [
-        STD_I6_UNSCALED_STATE, HAD64_I6_UNSCALED_STATE,
+        STD_BF16_STATE, HAD64_BF16_STATE,
         STD_I6_STATE, HAD64_I6_STATE,
         SEL2_I4_STATE, HAD64_SEL2_I4_STATE,
     ]
@@ -638,6 +634,8 @@ def _infer_op_kind(ir_node: IRNode) -> str:
     if isinstance(tp := ad.get("tile_program"), TileMonoidProgram):
         tk, tm = str(tp.kind).strip().lower(), dict(tp.metadata)
         if tk == "transfer" or str(tm.get("op_family", "")).strip().lower() == "transfer": return "transfer"
+        if tp.is_two_contract_stream and not tp.monoid.resolved_combine_ir.is_standard_online_softmax(): return "streaming_fold"
+        if tp.is_c1_row_fold and tp.monoid.combine_kind not in ("welford", "online_lse"): return "streaming_row_fold"
         if tk in _TP_KIND_ALIAS: return _TP_KIND_ALIAS[tk]
         if tk in ("gemm", "grouped_moe", "contract"): return "wcodec_linear" if (k in (MG_OP_WCODEC_LINEAR, MG_OP_WCODEC_LINEAR_PUBLISH) or ad.get("weight_codec") is not None) else "linear"
         if tk in ("welford", "rms_norm"): return "rms_norm"
@@ -992,7 +990,10 @@ def _build_transfer_tile_program(spec: _NodeSpec, in_state: PhysicalEdgeRepr, ou
 
 
 def _build_tile_program_for_node(spec: _NodeSpec, in_state: PhysicalEdgeRepr, out_state: PhysicalEdgeRepr, epilogue_ops: tuple[str, ...] = ()) -> TileMonoidProgram:
-    if spec.attached_program is not None and _can_reuse_attached_program(spec, in_state, out_state, epilogue_ops=epilogue_ops):
+    if spec.attached_program is not None and (
+        _can_reuse_attached_program(spec, in_state, out_state, epilogue_ops=epilogue_ops)
+        or spec.op_kind in ("streaming_fold", "streaming_row_fold")
+    ):
         return _apply_preserved_program_fields(spec.attached_program, spec, in_state)
     ia, oa, kind, ad = in_state.tensor_atom, out_state.tensor_atom, spec.op_kind, (spec.ir_node.attrs if spec.ir_node is not None else {})
     if kind in _LINEAR_C0_OPS:
@@ -1080,7 +1081,7 @@ def _build_tile_program_for_node(spec: _NodeSpec, in_state: PhysicalEdgeRepr, ou
 # ---------------------------------------------------------------------------
 
 def _seam_convert_isa(node: NodeArch) -> LoweringISA:
-    return LoweringISA.APPLE_AIR_SIMT if is_apple_gpu_node(node) else LoweringISA.SM120_SIMT_JIT
+    return LoweringISA.APPLE_SIMT if is_apple_gpu_node(node) else LoweringISA.SM120_SIMT
 
 
 def _effective_dp_epilogue(spec: _NodeSpec, in_state: PhysicalEdgeRepr, out_state: PhysicalEdgeRepr) -> tuple[str, ...]:
@@ -1234,8 +1235,7 @@ def _node_legal_input_states(spec: _NodeSpec, cand_tuple: tuple[PhysicalEdgeRepr
     kind = spec.op_kind
     if kind in _INDEX_MAP_OPS:
         if pinned_in is not None and pinned_in in legal and pinned_in.is_identity_basis: return [pinned_in]
-        non_dense_id = [s for s in legal if s.is_identity_basis and not s.is_quantized and not is_bare_dense_codec(s.codec)]
-        return non_dense_id or [s for s in legal if s.is_identity_basis and not s.is_quantized] or [STD_I6_UNSCALED_STATE]
+        return [s for s in legal if s.is_identity_basis and not s.is_quantized] or [STD_BF16_STATE]
     if kind in _LINEAR_C0_OPS:
         eff_wc_l = spec.eff_weight_codec
         if isinstance(eff_wc_l, CodecExpr):
@@ -1261,7 +1261,7 @@ def _node_legal_input_states(spec: _NodeSpec, cand_tuple: tuple[PhysicalEdgeRepr
             s for s in basis_pool
             if s.exec_codomain in legal_cds
             and (s.has_row_scale if s.exec_codomain == "i8" else True)
-            and (not is_bare_dense_codec(s.codec) or s.is_f32 or s.is_radix_packed or s.has_outlier_split)
+            and (not s.is_quantized or not is_bare_dense_codec(s.codec) or s.is_radix_packed or s.has_outlier_split)
         ]
         if spec.w_is_had and not filt:
             raise BasisGaugeTypeError(f"{spec.node_id} ({kind}) Hadamard weight requires FWHT64 input", op=kind, expected="(FWHT64, Unit)", actual=", ".join(s.pretty() for s in legal))
@@ -1270,15 +1270,14 @@ def _node_legal_input_states(spec: _NodeSpec, cand_tuple: tuple[PhysicalEdgeRepr
         return filt or basis_pool or legal
     if pinned_in is not None and pinned_in in legal: return [pinned_in]
     unscaled_legal = [s for s in legal if not s.is_quantized and not s.has_row_scale and not s.has_blk64_scale and not s.is_radix_packed and not s.has_outlier_split]
-    non_dense_legal = [s for s in (unscaled_legal or legal) if not is_bare_dense_codec(s.codec)]
-    if kind in _C2_SCAN_OPS or kind in ("recurrent_carry", "transfer"):
-        return [s for s in non_dense_legal if s.is_identity_basis] or non_dense_legal or unscaled_legal or legal
-    return non_dense_legal or unscaled_legal or legal
+    if kind in _C2_SCAN_OPS or kind in ("recurrent_carry", "transfer", "streaming_fold", "streaming_row_fold"):
+        return [s for s in (unscaled_legal or legal) if s.is_identity_basis] or unscaled_legal or legal
+    return unscaled_legal or legal
 
 
 def _feasible_output_states(spec: _NodeSpec, in_state: PhysicalEdgeRepr, candidates: tuple[PhysicalEdgeRepr, ...], *, pinned_out: PhysicalEdgeRepr | None = None) -> tuple[PhysicalEdgeRepr, ...]:
     if pinned_out is not None and pinned_out != STD_ZERO_STATE: return (pinned_out,)
-    default_id_out = in_state if (in_state.is_identity_basis and not in_state.is_quantized and not is_bare_dense_codec(in_state.codec)) else (STD_F32_STATE if spec.out_is_f32 else STD_I6_UNSCALED_STATE)
+    default_id_out = STD_F32_STATE if spec.out_is_f32 else (in_state if (in_state.is_identity_basis and not in_state.is_quantized) else STD_BF16_STATE)
     if spec.op_kind == "transfer":
         outs = [in_state]
         ck, mk_str, max_wire_kl, raw_wc, raw_wce = _transfer_node_meta(spec)
@@ -1286,22 +1285,22 @@ def _feasible_output_states(spec: _NodeSpec, in_state: PhysicalEdgeRepr, candida
         can_had_exit = _can_compress_transfer(ck, mk_str, spec.out_elems, spec.wire_hadamard_legal) and ((pinned_expr is not None and any(b.is_hadamard for b in unwrap_codec_transforms(pinned_expr).ortho_bases)) or (pinned_expr is None and max_wire_kl > 0.0))
         if can_had_exit:
             for hs in candidates:
-                if hs.is_fwht64 and not is_bare_dense_codec(hs.codec) and not hs.is_radix_packed and not hs.has_outlier_split:
+                if hs.is_fwht64 and (not hs.is_quantized or not is_bare_dense_codec(hs.codec)) and not hs.is_radix_packed and not hs.has_outlier_split:
                     outs.append(hs)
         return tuple(dict.fromkeys(outs))
-    if spec.op_kind in _INDEX_MAP_OPS or spec.op_kind == "recurrent_carry": return (default_id_out,)
-    if spec.op_kind in _C2_SCAN_OPS: return (in_state,) if (in_state.is_fwht64 and not in_state.is_quantized and not is_bare_dense_codec(in_state.codec)) else (default_id_out,)
+    if spec.op_kind in _INDEX_MAP_OPS or spec.op_kind in ("recurrent_carry", "streaming_fold", "streaming_row_fold"): return (default_id_out,)
+    if spec.op_kind in _C2_SCAN_OPS: return (in_state,) if (in_state.is_fwht64 and not in_state.is_quantized) else (default_id_out,)
     if spec.op_kind in _LINEAR_C0_OPS:
-        base_out = STD_F32_STATE if spec.out_is_f32 else STD_I6_UNSCALED_STATE
-        had_outs = [s for s in candidates if s.is_fwht64 and s.is_bf16 and not s.has_row_scale and isinstance(s.gauge, UnitGauge) and not s.is_radix_packed and not s.has_outlier_split and not is_bare_dense_codec(s.codec)]
+        base_out = STD_F32_STATE if spec.out_is_f32 else STD_BF16_STATE
+        had_outs = [s for s in candidates if s.is_fwht64 and s.is_bf16 and not s.has_row_scale and isinstance(s.gauge, UnitGauge) and not s.is_radix_packed and not s.has_outlier_split]
         return tuple(dict.fromkeys([base_out, *had_outs])) if spec.w_is_had else (base_out,)
     if spec.producer_supports_fused_epilogue:
         can_stream_ext = spec.op_kind == "rms_norm" or spec.op_kind in _POINTWISE_LIFT_OPS
         allow_diag = bool(spec.shared_gauge_group)
-        out = [s for s in candidates if not s.is_rope and (not is_bare_dense_codec(s.codec) or s.is_radix_packed or s.has_outlier_split) and (isinstance(s.gauge, UnitGauge) or allow_diag) and (can_stream_ext or (not s.is_radix_packed and not s.has_outlier_split and s.q_max in (31, 127)))]
-        if in_state not in out and not in_state.is_rope and not is_bare_dense_codec(in_state.codec) and (can_stream_ext or (not in_state.is_radix_packed and not in_state.has_outlier_split and in_state.q_max in (31, 127))): out.append(in_state)
+        out = [s for s in candidates if not s.is_rope and (not s.is_quantized or not is_bare_dense_codec(s.codec) or s.is_radix_packed or s.has_outlier_split) and (isinstance(s.gauge, UnitGauge) or allow_diag) and (can_stream_ext or (not s.is_radix_packed and not s.has_outlier_split and s.q_max in (31, 127)))]
+        if in_state not in out and not in_state.is_rope and (not in_state.is_quantized or not is_bare_dense_codec(in_state.codec)) and (can_stream_ext or (not in_state.is_radix_packed and not in_state.has_outlier_split and in_state.q_max in (31, 127))): out.append(in_state)
         return tuple(out) if out else (default_id_out,)
-    return tuple(dict.fromkeys([in_state, *([default_id_out] if in_state.is_identity_basis else [])])) if not is_bare_dense_codec(in_state.codec) else (default_id_out,)
+    return tuple(dict.fromkeys([in_state, *([default_id_out] if in_state.is_identity_basis else [])]))
 
 
 def _extract_dataflow_dag(ir_graph: MeshIRGraph, specs: Sequence[_NodeSpec]) -> tuple[list[int], list[_DataEdge]]:
@@ -1340,7 +1339,7 @@ def _infer_external_value_state(val: IRValue) -> PhysicalEdgeRepr:
         desc_expr = cd.to_codec_expr()
         if not is_bare_dense_codec(desc_expr):
             return PhysicalEdgeRepr.from_codec(OrthoWrap(RAD_FWHT64_BASIS, desc_expr) if (in_had and not _weight_codec_is_hadamard(desc_expr)) else desc_expr)
-    return HAD64_I6_UNSCALED_STATE if in_had else STD_I6_UNSCALED_STATE
+    return HAD64_BF16_STATE if in_had else STD_BF16_STATE
 
 
 _MAX_FRONTIER_STATES, _BEAM_WIDTH = 4096, 512
@@ -1369,7 +1368,7 @@ def solve_graph_lowering_plan(
             if (qa_st := PhysicalEdgeRepr.from_codec(qa_base, row_scaled=True, q_max=sp.w_q_a_max, hi_k=sp.w_outlier_split_k)) not in cands:
                 cands.append(qa_st)
     if pinned_edge_states: cands.extend(s for s in pinned_edge_states.values() if s != STD_ZERO_STATE and s not in cands)
-    cand_tuple = tuple(cands) or (STD_I6_UNSCALED_STATE,)
+    cand_tuple = tuple(cands) or (STD_BF16_STATE,)
     topo, edges = _extract_dataflow_dag(ir_graph, specs)
     pos_topo = {u: p for p, u in enumerate(topo)}
     in_by_dst: dict[int, list[_DataEdge]] = {i: [] for i in range(len(specs))}
@@ -1483,10 +1482,10 @@ def solve_graph_lowering_plan(
         ts, isf, rsn = estimate_seam_transition_us(sch.output_state, dch.input_state, e.num_elems, node, producer_supports_fused_epilogue=cf, consumer_op_kind=dsp.op_kind, consumer_gain_mode=dsp.gain_mode, consumer_monoid_kind=dsp.monoid_kind, consumer_scalar_norm_weight=dsp.scalar_norm_weight, consumer_wire_hadamard_legal=dsp.wire_hadamard_legal)
         seams.append(SeamTransition(sch.node_id, dch.node_id, sch.output_state, dch.input_state, ts, isf, rsn)); tot_seam += ts
         nb, nu = 0, 0.0
-        if dch.input_state != STD_I6_UNSCALED_STATE and (e.src_idx, dch.input_state) not in c_ent:
-            c_ent.add((e.src_idx, dch.input_state)); nu += estimate_seam_transition_us(STD_I6_UNSCALED_STATE, dch.input_state, e.num_elems, node)[0]; nb += _seam_materialized_bytes(STD_I6_UNSCALED_STATE, dch.input_state, e.num_elems)
-        if sch.output_state != STD_I6_UNSCALED_STATE and sch.input_state == sch.output_state and e.src_idx not in c_ext:
-            c_ext.add(e.src_idx); nu += estimate_seam_transition_us(sch.output_state, STD_I6_UNSCALED_STATE, e.num_elems, node)[0]; nb += _seam_materialized_bytes(sch.output_state, STD_I6_UNSCALED_STATE, e.num_elems)
+        if dch.input_state != STD_BF16_STATE and (e.src_idx, dch.input_state) not in c_ent:
+            c_ent.add((e.src_idx, dch.input_state)); nu += estimate_seam_transition_us(STD_BF16_STATE, dch.input_state, e.num_elems, node)[0]; nb += _seam_materialized_bytes(STD_BF16_STATE, dch.input_state, e.num_elems)
+        if sch.output_state != STD_BF16_STATE and sch.input_state == sch.output_state and e.src_idx not in c_ext:
+            c_ext.add(e.src_idx); nu += estimate_seam_transition_us(sch.output_state, STD_BF16_STATE, e.num_elems, node)[0]; nb += _seam_materialized_bytes(sch.output_state, STD_BF16_STATE, e.num_elems)
         if sch.fused_boundary_pack and e.src_idx not in c_ep:
             c_ep.add(e.src_idx); au = ts + ep_idx[e.src_idx]
         else:
@@ -1534,9 +1533,9 @@ def _epilogue_ops_for_transition(src: PhysicalEdgeRepr, dst: PhysicalEdgeRepr) -
 
 
 def _producer_native_output_state(spec: _NodeSpec, in_state: PhysicalEdgeRepr) -> PhysicalEdgeRepr:
-    if spec.op_kind in ("rms_norm", "welford", "layer_norm"): return (HAD64_I6_UNSCALED_STATE if in_state.is_fwht64 else STD_I6_UNSCALED_STATE) if spec.scalar_norm_weight else STD_I6_UNSCALED_STATE
-    if spec.op_kind in _ATTN_OPS: return HAD64_I6_UNSCALED_STATE if in_state.is_fwht64 else STD_I6_UNSCALED_STATE
-    return (STD_F32_STATE if spec.out_is_f32 else STD_I6_UNSCALED_STATE) if (spec.op_kind in ("swiglu", "geglu") or spec.op_kind in _LINEAR_C0_OPS) else in_state
+    if spec.op_kind in ("rms_norm", "welford", "layer_norm"): return (HAD64_BF16_STATE if in_state.is_fwht64 else STD_BF16_STATE) if spec.scalar_norm_weight else STD_BF16_STATE
+    if spec.op_kind in _ATTN_OPS: return HAD64_BF16_STATE if in_state.is_fwht64 else STD_BF16_STATE
+    return (STD_F32_STATE if spec.out_is_f32 else STD_BF16_STATE) if (spec.op_kind in ("swiglu", "geglu") or spec.op_kind in _LINEAR_C0_OPS) else in_state
 
 
 @dataclass(frozen=True)
@@ -1653,9 +1652,10 @@ def _infer_solved_op_scratch_specs(op_step: int, sop: SolvedTileOp, edge_shape: 
     return sop.plan.workspace_demands(
         op_step, sop.op_id, batch=batch, m=m_dim, n=n_dim,
         d_state=d_state or n_dim, head_dim=head_dim or n_dim, q_len=q_len or m_dim,
+        prog=tp,
         needs_gate_up_scratch=(sop.op_kind == "gate_up_act" and len(sop.out_edges) < 2),
         needs_fa4_lse_scratch=(sop.op_kind == "draft_gather_gqa_fwd" and len(sop.out_edges) < 2),
-        is_attention=(tp is not None and tp.kind == "streaming_softmax") or sop.op_kind in _ATTN_OPS,
+        is_attention=(tp is not None and tp.is_two_contract_stream) or sop.op_kind in _ATTN_OPS,
         sparse_max_tasks=sp_max, sparse_x_perm_bytes=sp_xp_b, sparse_sa_perm_bytes=sp_sap_b,
     )
 
@@ -2323,7 +2323,7 @@ def compile_to_solved_tile_graph(
             elif pstream.role == "hi_data" and include_hi:
                 he = f"{base_edge}__outlier_hi"
                 hi_edge_of[base_edge] = he
-                _reg_edge(he, sh, el, STD_I6_UNSCALED_STATE, prod_id, pus)
+                _reg_edge(he, sh, el, STD_BF16_STATE, prod_id, pus)
                 extra_outs.append(he)
         return extra_outs
 
@@ -2360,7 +2360,7 @@ def compile_to_solved_tile_graph(
             if orig_act_in is None: orig_act_in = inp
             if inp not in estate:
                 ish, iel = _infer_edge_shape_and_elems(inp, mg.values, sp)
-                _reg_edge(inp, ish, iel, _infer_external_value_state(val) if val is not None else STD_I6_UNSCALED_STATE, None, 0.0)
+                _reg_edge(inp, ish, iel, _infer_external_value_state(val) if val is not None else STD_BF16_STATE, None, 0.0)
             cur_st, tgt_st = estate[inp], ch.input_state
             if cur_st == tgt_st or _skip_edge_state_check(sp.op_kind, ii, len(nd.inputs), cur_st):
                 rewired_in.append(inp); continue
@@ -2417,7 +2417,7 @@ def compile_to_solved_tile_graph(
             if op_in_state.has_row_scale and rewired_in:
                 a_edge = rewired_in[0]
                 if (se_nm := scale_edge_of.get(a_edge)) is not None: op_attrs_d["act_scale_edge"] = se_nm
-                if (hi_nm := hi_edge_of.get(a_edge) or (orig_act_in if (orig_act_in is not None and orig_act_in != a_edge and estate.get(orig_act_in, STD_I6_UNSCALED_STATE).is_bf16) else None)) is not None: op_attrs_d["act_hi_edge"] = hi_nm
+                if (hi_nm := hi_edge_of.get(a_edge) or (orig_act_in if (orig_act_in is not None and orig_act_in != a_edge and estate.get(orig_act_in, STD_BF16_STATE).is_bf16) else None)) is not None: op_attrs_d["act_hi_edge"] = hi_nm
         final_ops.append(SolvedTileOp(sp.node_id, sp.op_kind, tp_obj, tuple(rewired_in), out_names, op_in_state, eo, op_isa, op_plan, ep_ops, False, None, None, op_est_us, nd, tuple(sorted((str(k), v) for k, v in op_attrs_d.items()))))
 
     consumed: set[str] = set(); produced: set[str] = set(); fw_step: dict[str, int] = {}; lr_step: dict[str, int] = {}; ref_order: list[str] = []; seen_ref: set[str] = set()
@@ -2538,11 +2538,11 @@ def compile_to_solved_tile_graph(
 
 __all__ = [
     "ErrorBudget", "ErrorCertificate", "GraphLoweringPlan",
-    "HAD64_BF16_STATE", "HAD64_FP8_STATE", "HAD64_I4_STATE", "HAD64_I6_STATE", "HAD64_I6_UNSCALED_STATE",
+    "HAD64_BF16_STATE", "HAD64_FP8_STATE", "HAD64_I4_STATE", "HAD64_I6_STATE",
     "HAD64_I8_STATE", "HAD64_SEL2_I4_STATE", "LoweringResidual", "OpNodeLoweringChoice",
     "PhysicalEdgeRepr", "PhysicalStreamSpec", "RADIX2X8_I8_STATE",
     "STD_BF16_STATE", "STD_F32_STATE", "STD_FP4_STATE", "STD_FP8_STATE", "STD_I32_STATE",
-    "STD_I6_STATE", "STD_I6_UNSCALED_STATE", "STD_I8_STATE", "STD_ZERO_STATE", "SeamTransition",
+    "STD_I6_STATE", "STD_I8_STATE", "STD_ZERO_STATE", "SeamTransition",
     "SolvedTileEdge", "SolvedTileGraph", "SolvedTileOp", "_AOT_PASSTHROUGH_OPS",
     "check_op_state_legality", "compile_to_solved_tile_graph", "default_candidate_states_for_node",
     "estimate_seam_transition_us", "solve_cache_bounded_outer_fission",

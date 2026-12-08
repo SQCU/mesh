@@ -383,7 +383,19 @@ def type_check_program(
 ) -> BasisGaugeCheckReport:
     _ = (weight_codec, kv_codec)
     meta, fold = parse_tile_monoid_metadata(getattr(prog, "metadata", ())), getattr(prog, "fold", None)
-    monoid = parse_monoid_kind(str(getattr(getattr(fold, "monoid", None), "combine_kind", "c0_add")))
+    fold_mon = getattr(fold, "monoid", None)
+    raw_mk = str(getattr(fold_mon, "combine_kind", "c0_add"))
+    try:
+        monoid = parse_monoid_kind(raw_mk)
+    except BasisGaugeTypeError:
+        ac = int(getattr(fold_mon, "alg_class", 1))
+        cir = getattr(fold_mon, "combine_ir", None)
+        if ac == 3:
+            monoid = MonoidAlgebraClass.C2_AFFINE_SCAN
+        elif ac == 2:
+            monoid = MonoidAlgebraClass.C1_ONLINE_SOFTMAX if (cir is not None and bool(getattr(cir, "has_vector_carrier", False))) else MonoidAlgebraClass.C1_ONLINE_LSE
+        else:
+            monoid = MonoidAlgebraClass.C0_ADD
     raw_gm, is_block_scalar = meta.get("scan_gain_mode", meta.get("gain_mode", "")), meta.get("is_block_scalar_gain", True)
     for node in (getattr(fold, "body", ()) if fold is not None else ()):
         pdict = _raw_payload_to_dict(getattr(node, "params", None))

@@ -6,11 +6,15 @@ from __future__ import annotations
 import hashlib
 import math
 import threading
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from typing import Any, assert_never
 
 from .abi_schema import TAIL_SCALE_ALIGN_BYTES, emit_tail_scale_offset_c_expr, tail_scale_offset_bytes
+from .algebra import (
+    ALG_C0_COMM, ALG_C1_LIFTED, ALG_C2_INTERVAL, MonoidCombineIR,
+    ScalarBinary, ScalarConst, ScalarExpr, ScalarSelect, ScalarUnary, ScalarVar,
+)
 from .basis_gauge_types import (
     IndirectMode,
     MonoidKind,
@@ -150,8 +154,14 @@ class Sm120JitKernelSource:
         if self.launch_contract is None:
             object.__setattr__(
                 self, "launch_contract",
-                KernelLaunchContract(kernel_name=self.kernel_name, required_block_dim=self.default_block, min_smem_bytes=max(0, int(self.smem_bytes)), min_ptr_align_bytes=16),
+                KernelLaunchContract(
+                    kernel_name=self.kernel_name, required_block_dim=self.default_block,
+                    min_smem_bytes=max(0, int(self.smem_bytes)), min_ptr_align_bytes=16,
+                    launch_grid=self.launch_grid,
+                ),
             )
+        elif self.launch_grid is not None and self.launch_contract.launch_grid is None:
+            object.__setattr__(self, "launch_contract", replace(self.launch_contract, launch_grid=self.launch_grid))
 
 
 def _plan_num_warps(plan: ParetoTilePlan | None, *, min_warps: int = 1, max_warps: int = 32) -> int:
@@ -212,7 +222,7 @@ def _collect_effective_epilogues(
             _add_act(cep.act)
             if cep.has_residual:
                 _add(EpilogueOp("residual_add", (("beta", float(cep.beta) if float(cep.beta) != 0.0 else 1.0),)))
-        elif cep.expr_kind not in _STRUCTURAL_EPILOGUE_EXPR_KINDS:
+        elif cep.expr_kind in _SUPPORTED_EPILOGUE_KINDS:
             _add(EpilogueOp(cep.expr_kind, tuple(prog.epilogue.params)))
         else:
             _add_act(cep.act)
@@ -1429,6 +1439,220 @@ def _emit_repr_convert_kernel(
     )
 
 
+def _emit_scalar_expr_cuda(expr: ScalarExpr, env: Mapping[str, str]) -> str:
+    if isinstance(expr, ScalarConst):
+        return _fmt_f32(float(expr.value))
+    if isinstance(expr, ScalarVar):
+        return env[expr.name]
+    if isinstance(expr, ScalarUnary):
+        v = _emit_scalar_expr_cuda(expr.x, env)
+        op = expr.op
+        if op == "exp": return f"__expf({v})"
+        if op == "exp2": return f"exp2f({v})"
+        if op == "log": return f"__logf(fmaxf({v}, 1e-38f))"
+        if op == "log2": return f"log2f(fmaxf({v}, 1e-38f))"
+        if op == "sqrt": return f"sqrtf(fmaxf({v}, 0.0f))"
+        if op == "rsqrt": return f"rsqrtf(fmaxf({v}, 1e-38f))"
+        if op == "abs": return f"fabsf({v})"
+        if op == "neg": return f"(-({v}))"
+        if op == "tanh": return f"tanhf({v})"
+        if op == "relu": return f"fmaxf({v}, 0.0f)"
+        if op == "sigmoid": return f"(1.0f / (1.0f + __expf(-({v}))))"
+        if op == "silu": return f"(({v}) / (1.0f + __expf(-({v}))))"
+        if op == "gelu": return f"(0.5f * ({v}) * (1.0f + tanhf(0.7978845608f * (({v}) + 0.044715f * ({v}) * ({v}) * ({v})))))"
+        if op == "recip": return f"(1.0f / ({v}))"
+        raise ValueError(f"Unsupported CUDA ScalarUnary op={op!r}")
+    if isinstance(expr, ScalarBinary):
+        a, b = _emit_scalar_expr_cuda(expr.a, env), _emit_scalar_expr_cuda(expr.b, env)
+        op = expr.op
+        if op == "add": return f"(({a}) + ({b}))"
+        if op == "sub": return f"(({a}) - ({b}))"
+        if op == "mul": return f"(({a}) * ({b}))"
+        if op == "div": return f"(({a}) / ({b}))"
+        if op == "max": return f"fmaxf({a}, {b})"
+        if op == "min": return f"fminf({a}, {b})"
+        if op == "pow": return f"powf(fmaxf({a}, 0.0f), {b})"
+        raise ValueError(f"Unsupported CUDA ScalarBinary op={op!r}")
+    if isinstance(expr, ScalarSelect):
+        l, r = _emit_scalar_expr_cuda(expr.lhs, env), _emit_scalar_expr_cuda(expr.rhs, env)
+        tv, fv = _emit_scalar_expr_cuda(expr.t_val, env), _emit_scalar_expr_cuda(expr.f_val, env)
+        cmp_s = {"gt": ">", "ge": ">=", "lt": "<", "le": "<=", "eq": "==", "ne": "!="}[expr.cmp_op]
+        return f"((({l}) {cmp_s} ({r})) ? ({tv}) : ({fv}))"
+    raise TypeError(f"Unsupported CUDA ScalarExpr: {type(expr)!r}")
+
+
+def _emit_generic_row_fold_cuda(
+    prog: TileMonoidProgram, ep_ops: tuple[EpilogueOp, ...], kernel_name: str, transfer_mode: str, *, plan: ParetoTilePlan | None = None,
+) -> Sm120JitKernelSource:
+    """Generic SM120 CUDA compiler for ANY 0-contract ``MonoidCombineIR`` row reduction."""
+    cir: MonoidCombineIR = prog.monoid.resolved_combine_ir
+    B, M, K = max(1, int(prog.batch)), max(1, int(prog.m)), max(1, int(prog.k))
+    n_out = max(1, len(cir.finalize_exprs))
+    x_bf = _atom_is_bf16(prog.inputs[0].primary_atom if prog.inputs else TensorAtom.BF16)
+    o_bf = _atom_is_bf16(prog.epilogue.out_type.primary_atom if prog.epilogue.out_type is not None else TensorAtom.FP32)
+    scale_v = float(dict(prog.metadata).get("scale", 1.0))
+    init_decls = [f"    float c_{i} = {_fmt_f32(float(idv))};" for i, idv in enumerate(cir.identities)]
+    lifted_lines = [f"        const float lf_{i} = {_emit_scalar_expr_cuda(le, {'x': 'xv'})};" for i, le in enumerate(cir.lift_exprs)]
+    step_env: dict[str, str] = {"x": "xv"}
+    for ci, cn in enumerate(cir.scalar_carriers):
+        step_env[f"a_{cn}"] = f"c_{ci}"
+        step_env[f"b_{cn}"] = f"lf_{ci}"
+    comb_lines = [f"        const float nc_{i} = {_emit_scalar_expr_cuda(ce, step_env)};" for i, ce in enumerate(cir.combine_exprs)]
+    comb_assign = [f"        c_{i} = nc_{i};" for i in range(len(cir.scalar_carriers))]
+    shfl_env: dict[str, str] = {}
+    for ci, cn in enumerate(cir.scalar_carriers):
+        shfl_env[f"a_{cn}"] = f"c_{ci}"
+        shfl_env[f"b_{cn}"] = f"pc_{ci}"
+    shfl_block = [
+        "    #pragma unroll",
+        "    for (int mask = 16; mask > 0; mask >>= 1) {",
+        *[f"        const float pc_{i} = __shfl_xor_sync(0xFFFFFFFFU, c_{i}, mask);" for i in range(len(cir.scalar_carriers))],
+        *[f"        const float sc_{i} = {_emit_scalar_expr_cuda(ce, shfl_env)};" for i, ce in enumerate(cir.combine_exprs)],
+        *[f"        c_{i} = sc_{i};" for i in range(len(cir.scalar_carriers))],
+        "    }",
+    ]
+    fenv = {cn: f"c_{ci}" for ci, cn in enumerate(cir.scalar_carriers)}
+    fenv["count_n"] = "static_cast<float>(K)"
+    store_lines = [
+        f"        O[o_base + {oi}] = {_store_expr(_emit_scalar_expr_cuda(fe, fenv), o_bf)};"
+        for oi, fe in enumerate(cir.finalize_exprs)
+    ]
+    body = [
+        "    const int32_t row = static_cast<int32_t>(blockIdx.x), b = static_cast<int32_t>(blockIdx.y), lane = static_cast<int32_t>(threadIdx.x);",
+        "    if (row >= M || b >= B) return;",
+        "    const int64_t x_base = (static_cast<int64_t>(b) * M + row) * K;",
+        f"    const int64_t o_base = (static_cast<int64_t>(b) * M + row) * {n_out};",
+        *init_decls,
+        "    for (int32_t k = lane; k < K; k += 32) {",
+        f"        float xv = {_load_expr('X[x_base + k]', x_bf)};",
+        *([f"        xv *= {_fmt_f32(scale_v)};"] if scale_v != 1.0 else []),
+        *lifted_lines,
+        *comb_lines,
+        *comb_assign,
+        "    }",
+        *shfl_block,
+        "    if (lane == 0) {",
+        *store_lines,
+        "    }",
+    ]
+    params = [
+        (f"const {_c_elem_type(x_bf)}* __restrict__ X", "X", "ptr"),
+        (f"{_c_elem_type(o_bf)}* __restrict__ O", "O", "ptr"),
+        ("int32_t B", "B", "i32"), ("int32_t M", "M", "i32"), ("int32_t K", "K", "i32"),
+    ]
+    return _emit_kernel(
+        kernel_name=kernel_name, params=params, body_stmts=body, program_kind="streaming_row_fold", monoid_kind=prog.monoid.combine_kind,
+        epilogue_ops=ep_ops, default_block=(32, 1, 1), smem_bytes=0, features=("generic_monoid_combine_ir",),
+        stage_role="row_reduce", output_param_names=("O",), bf16=(x_bf or o_bf), transfer_mode=transfer_mode,
+        launch_grid=(M, B, 1),
+    )
+
+
+def _emit_generic_streaming_2c_cuda(
+    prog: TileMonoidProgram, ep_ops: tuple[EpilogueOp, ...], kernel_name: str, transfer_mode: str, *, plan: ParetoTilePlan | None = None,
+) -> Sm120JitKernelSource:
+    """Generic SM120 CUDA compiler for ANY 2-contract streaming ``MonoidCombineIR`` fold."""
+    cir: MonoidCombineIR = prog.monoid.resolved_combine_ir
+    assert cir.vector_update is not None and cir.vector_finalize is not None
+    c_nodes = prog.contracts
+    B, Q_len, KV_len = max(1, int(prog.batch)), max(1, int(c_nodes[0].m)), max(1, int(c_nodes[0].n))
+    D_k, D_v = max(1, int(c_nodes[0].k)), max(1, int(c_nodes[1].n))
+    q_bf = _atom_is_bf16(c_nodes[0].lhs.primary_atom)
+    k_bf = _atom_is_bf16(c_nodes[0].rhs.primary_atom)
+    v_bf = _atom_is_bf16(c_nodes[1].rhs.primary_atom)
+    o_bf = _atom_is_bf16(prog.epilogue.out_type.primary_atom if prog.epilogue.out_type is not None else TensorAtom.BF16)
+    meta = dict(prog.metadata)
+    scale_v, softcap_v = float(meta.get("scale", 1.0)), float(meta.get("softcap", 0.0))
+    causal, cdiag = bool(meta.get("causal", False)), int(meta.get("causal_diag", 1))
+    slots = (D_v + 31) // 32
+    init_decls = [f"    float c_{i} = {_fmt_f32(float(idv))};" for i, idv in enumerate(cir.identities)]
+    lifted_lines = [f"        const float lf_{i} = {_emit_scalar_expr_cuda(le, {'x': 'score'})};" for i, le in enumerate(cir.lift_exprs)]
+    step_env: dict[str, str] = {"x": "score"}
+    for ci, cn in enumerate(cir.scalar_carriers):
+        step_env[f"a_{cn}"] = f"c_{ci}"
+        step_env[f"b_{cn}"] = f"lf_{ci}"
+    comb_lines = [f"        const float nc_{i} = {_emit_scalar_expr_cuda(ce, step_env)};" for i, ce in enumerate(cir.combine_exprs)]
+    vu_env = {**step_env, **{f"new_{cn}": f"nc_{ci}" for ci, cn in enumerate(cir.scalar_carriers)}}
+    alpha_expr = _emit_scalar_expr_cuda(cir.vector_update[0], vu_env)
+    beta_expr = _emit_scalar_expr_cuda(cir.vector_update[1], vu_env)
+    fenv = {cn: f"c_{ci}" for ci, cn in enumerate(cir.scalar_carriers)}
+    fenv["count_n"] = "static_cast<float>(KV_len)"
+    fin_expr = _emit_scalar_expr_cuda(cir.vector_finalize, {**fenv, cir.vector_carrier_name: "o_reg[s]"})
+    guard_line = [f"        if (kv > q + {cdiag - 1}) continue;"] if causal else []
+    body = [
+        "    const int32_t q = static_cast<int32_t>(blockIdx.x), b = static_cast<int32_t>(blockIdx.y), lane = static_cast<int32_t>(threadIdx.x);",
+        "    if (q >= Q_len || b >= B) return;",
+        f"    const int64_t q_base = (static_cast<int64_t>(b) * Q_len + q) * {D_k};",
+        f"    const int64_t k_b_base = static_cast<int64_t>(b) * KV_len * {D_k};",
+        f"    const int64_t v_b_base = static_cast<int64_t>(b) * KV_len * {D_v};",
+        f"    const int64_t o_base = (static_cast<int64_t>(b) * Q_len + q) * {D_v};",
+        *init_decls,
+        f"    float o_reg[{slots}];",
+        f"    #pragma unroll\n    for (int s = 0; s < {slots}; ++s) o_reg[s] = 0.0f;",
+        "    for (int32_t kv = 0; kv < KV_len; ++kv) {",
+        *guard_line,
+        "        float dot = 0.0f;",
+        f"        for (int32_t d = lane; d < {D_k}; d += 32) dot = fmaf({_load_expr('Q[q_base + d]', q_bf)}, {_load_expr(f'K[k_b_base + static_cast<int64_t>(kv) * {D_k} + d]', k_bf)}, dot);",
+        "        float score = warp_reduce_sum(dot);",
+        *([f"        score *= {_fmt_f32(scale_v)};"] if scale_v != 1.0 else []),
+        *([f"        score = {_fmt_f32(softcap_v)} * tanhf(score / {_fmt_f32(softcap_v)});"] if softcap_v > 0.0 else []),
+        *lifted_lines,
+        *comb_lines,
+        f"        const float alpha = {alpha_expr};",
+        f"        const float beta = {beta_expr};",
+        *[f"        c_{i} = nc_{i};" for i in range(len(cir.scalar_carriers))],
+        f"        const int64_t v_row = v_b_base + static_cast<int64_t>(kv) * {D_v};",
+        f"        #pragma unroll\n        for (int s = 0; s < {slots}; ++s) {{ const int32_t d = lane + s * 32; if (d < {D_v}) o_reg[s] = fmaf(beta, {_load_expr('V[v_row + d]', v_bf)}, alpha * o_reg[s]); }}",
+        "    }",
+        f"    #pragma unroll\n    for (int s = 0; s < {slots}; ++s) {{ const int32_t d = lane + s * 32; if (d < {D_v}) O[o_base + d] = {_store_expr(fin_expr, o_bf)}; }}",
+    ]
+    params = [
+        (f"const {_c_elem_type(q_bf)}* __restrict__ Q", "Q", "ptr"),
+        (f"const {_c_elem_type(k_bf)}* __restrict__ K", "K", "ptr"),
+        (f"const {_c_elem_type(v_bf)}* __restrict__ V", "V", "ptr"),
+        (f"{_c_elem_type(o_bf)}* __restrict__ O", "O", "ptr"),
+        ("int32_t B", "B", "i32"), ("int32_t Q_len", "Q_len", "i32"), ("int32_t KV_len", "KV_len", "i32"),
+    ]
+    return _emit_kernel(
+        kernel_name=kernel_name, params=params, body_stmts=body, program_kind="streaming_fold", monoid_kind=prog.monoid.combine_kind,
+        epilogue_ops=ep_ops, default_block=(32, 1, 1), smem_bytes=0, features=("generic_monoid_combine_ir", "streaming_2c"),
+        stage_role="simt_softmax", output_param_names=("O",), bf16=(q_bf or k_bf or v_bf or o_bf), transfer_mode=transfer_mode,
+        launch_grid=(Q_len, B, 1),
+    )
+
+
+def _with_explicit_sm120_grid(src: Sm120JitKernelSource, prog: TileMonoidProgram, plan: ParetoTilePlan | None) -> Sm120JitKernelSource:
+    if src.launch_grid is not None:
+        return src
+    b, m, n = max(1, int(prog.batch)), max(1, int(prog.m)), max(1, int(prog.n))
+    bx, by, _ = src.default_block
+    tcfg = dict(src.tile_config)
+    role = str(src.stage_role or "").strip().lower()
+    sf = max(1, int(tcfg.get("splits", tcfg.get("split_k", plan.split_factor if plan is not None else 1))))
+    if role == "pointwise":
+        grid = ((b * m * n + bx - 1) // bx, 1, 1)
+    elif role == "repr_convert":
+        nw = max(1, int(tcfg.get("num_warps", max(1, bx // 32))))
+        grid = (b * m, max(1, ((n + 63) // 64 + nw - 1) // nw), 1)
+    elif role == "recurrent_carry":
+        grid = ((n + 63) // 64, b * m, 1)
+    elif role in ("c2_chunked_s1", "c2_chunked_s2", "c2_affine_scan_split_s1", "c2_affine_scan_split_s2"):
+        grid = ((n + bx - 1) // bx, max(2, sf), b)
+    elif role == "c2_affine_scan":
+        grid = ((n + bx - 1) // bx, b, 1)
+    elif role == "c2_matrix_scan":
+        grid = (b, 1, 1)
+    elif role == "grouped_moe":
+        from .tile_monoid_ir import sparse_tile_max_tasks
+        grid = (max(1, sparse_tile_max_tasks(prog, 4, max(1, by))), 1, 1)
+    elif role == "ragged_ep":
+        grid = ((n + bx - 1) // bx, m, 1)
+    else:
+        grid = (m, b, 1)
+    lc = replace(src.launch_contract, launch_grid=grid) if src.launch_contract is not None else KernelLaunchContract(src.kernel_name, src.default_block, max(0, int(src.smem_bytes)), min_ptr_align_bytes=16, launch_grid=grid)
+    return replace(src, launch_grid=grid, launch_contract=lc)
+
+
 def lower_tile_monoid_to_sm120_cuda(
     prog: TileMonoidProgram, *, plan: ParetoTilePlan | None = None, epilogue_ops: Sequence[Any] = (),
     kernel_name: str | None = None, transfer_node: TileTransferEdge | None = None,
@@ -1445,7 +1669,11 @@ def lower_tile_monoid_to_sm120_cuda(
     type_check_program(prog, skip_fwht=eff_skip_fwht, weight_codec=weight_codec, kv_codec=kv_codec)
     eff_eps = _collect_effective_epilogues(prog, epilogue_ops)
     mon_kind = str(prog.fold.monoid.combine_kind).lower()
-    mon_enum, tx_mode = parse_monoid_kind(mon_kind), _resolve_transfer_mode(prog, transfer_node)
+    tx_mode = _resolve_transfer_mode(prog, transfer_node)
+    try:
+        mon_enum = parse_monoid_kind(mon_kind)
+    except Exception:
+        mon_enum = MonoidKind.C1_ONLINE_LSE if prog.monoid.alg_class == ALG_C1_LIFTED else (MonoidKind.C2_AFFINE_SCAN if prog.monoid.alg_class == ALG_C2_INTERVAL else MonoidKind.C0_ADD)
     weight_micro = lower_codec_expr(weight_codec, direction="decode", skip_fwht=eff_skip_fwht) if weight_codec is not None else None
     kv_micro = lower_codec_expr(kv_codec, direction="decode", skip_fwht=eff_skip_fwht) if kv_codec is not None else None
 
@@ -1464,51 +1692,52 @@ def lower_tile_monoid_to_sm120_cuda(
     if ind is not None:
         ind_mode = parse_indirect_mode(ind.mode)
         if ind_mode == IndirectMode.GROUPED_MOE:
-            return _emit_indirect_grouped_moe_kernel(prog, eff_eps, kname, tx_mode, weight_micro=weight_micro, plan=eff_plan)
+            return _with_explicit_sm120_grid(_emit_indirect_grouped_moe_kernel(prog, eff_eps, kname, tx_mode, weight_micro=weight_micro, plan=eff_plan), prog, eff_plan)
         if ind_mode == IndirectMode.PAGED_KV:
-            raise ValueError(f"SM120 paged_kv attention ({prog.name!r}) lowers exclusively via canonical SM120_TC_FA in sm120_tc_jit.py")
+            raise ValueError(f"SM120 paged_kv attention ({prog.name!r}) lowers exclusively via canonical SM120_TC in sm120_tc_jit.py")
         elif ind_mode == IndirectMode.RAGGED_EP:
-            return _emit_indirect_ragged_ep_kernel(prog, eff_eps, kname, tx_mode, plan=eff_plan)
+            return _with_explicit_sm120_grid(_emit_indirect_ragged_ep_kernel(prog, eff_eps, kname, tx_mode, plan=eff_plan), prog, eff_plan)
         else:
             assert_never(ind_mode)
 
+    cir = prog.monoid.resolved_combine_ir
+    c_nodes = prog.contracts
     prog_kind = str(prog.kind).strip().lower()
     map_expr_kind = str(_step_nd.expr_kind).strip().lower() if _step_nd is not None else ""
-    if prog_kind == "recurrent_carry" or mon_kind == "recurrent_carry":
-        return _emit_recurrent_carry(prog, eff_eps, kname, tx_mode, plan=eff_plan)
-    if prog_kind == "rms_norm_bwd" or map_expr_kind == "rms_norm_bwd":
-        return _emit_rms_norm_kernel(prog, eff_eps, kname, tx_mode, backward=True, plan=eff_plan)
-    if prog_kind == "rms_norm" or map_expr_kind == "rms_norm":
-        return _emit_rms_norm_kernel(prog, eff_eps, kname, tx_mode, backward=False, plan=eff_plan)
-    if prog_kind == "rope" or map_expr_kind == "rope":
-        return _emit_rope_kernel(prog, eff_eps, kname, tx_mode, plan=eff_plan)
-    if prog_kind == "repr_convert" or map_expr_kind == "repr_convert":
-        return _emit_repr_convert_kernel(prog, eff_eps, kname, tx_mode, plan=eff_plan)
-    if prog_kind == "pointwise" or (mon_enum == MonoidKind.OVERWRITE and map_expr_kind in _POINTWISE_OP_KINDS) or (prog_kind == "vector" and map_expr_kind in _POINTWISE_OP_KINDS):
-        return _emit_pointwise_kernel(prog, eff_eps, kname, tx_mode, plan=eff_plan)
+    if map_expr_kind == "recurrent_carry":
+        return _with_explicit_sm120_grid(_emit_recurrent_carry(prog, eff_eps, kname, tx_mode, plan=eff_plan), prog, eff_plan)
+    if not c_nodes and map_expr_kind == "rms_norm":
+        return _with_explicit_sm120_grid(_emit_rms_norm_kernel(prog, eff_eps, kname, tx_mode, backward=(prog_kind == "rms_norm_bwd"), plan=eff_plan), prog, eff_plan)
+    if not c_nodes and map_expr_kind == "rope":
+        return _with_explicit_sm120_grid(_emit_rope_kernel(prog, eff_eps, kname, tx_mode, plan=eff_plan), prog, eff_plan)
+    if not c_nodes and map_expr_kind == "repr_convert":
+        return _with_explicit_sm120_grid(_emit_repr_convert_kernel(prog, eff_eps, kname, tx_mode, plan=eff_plan), prog, eff_plan)
+    if not c_nodes and prog.is_elementwise_map:
+        return _with_explicit_sm120_grid(_emit_pointwise_kernel(prog, eff_eps, kname, tx_mode, plan=eff_plan), prog, eff_plan)
+    if len(c_nodes) >= 2 and cir.has_vector_carrier:
+        if cir.is_standard_online_softmax():
+            raise ValueError(f"SM120 online_softmax ({prog.name!r}) lowers exclusively via canonical SM120_TC in sm120_tc_jit.py")
+        return _emit_generic_streaming_2c_cuda(prog, eff_eps, kname, tx_mode, plan=eff_plan)
+    if c_nodes and prog.monoid.alg_class == ALG_C0_COMM:
+        raise ValueError(f"SM120 C0 contractions ({prog.name!r}) lower exclusively via canonical SM120_TC in sm120_tc_jit.py")
 
-    if mon_enum == MonoidKind.C1_ONLINE_SOFTMAX:
-        raise ValueError(f"SM120 online_softmax ({prog.name!r}) lowers exclusively via canonical SM120_TC_FA in sm120_tc_jit.py")
-    if mon_enum == MonoidKind.C1_WELFORD:
-        return _emit_c1_welford_kernel(prog, eff_eps, kname, tx_mode, plan=eff_plan)
-    if mon_enum == MonoidKind.C1_ONLINE_LSE:
-        return _emit_c1_online_lse_kernel(prog, eff_eps, kname, tx_mode, plan=eff_plan)
-    if mon_enum == MonoidKind.C2_AFFINE_SCAN:
-        return _emit_c2_affine_scan_family(prog, eff_eps, kname, mode="single", transfer_mode=tx_mode, plan=eff_plan)[0]
-    if mon_enum == MonoidKind.C2_MATRIX_SCAN:
-        return _emit_c2_matrix_scan_kernel(prog, eff_eps, kname, tx_mode, plan=eff_plan)
-    if mon_enum in (MonoidKind.C0_MAX, MonoidKind.C0_MIN):
-        return _emit_c0_row_reduce_kernel(prog, "max" if mon_enum == MonoidKind.C0_MAX else "min", eff_eps, kname, tx_mode, plan=eff_plan)
-    if mon_enum == MonoidKind.C0_ADD:
-        contract = next((n for n in prog.fold.body if isinstance(n, ContractNode)), None)
-        if contract is not None:
-            raise ValueError(f"SM120 C0 contractions ({prog.name!r}) lower exclusively via canonical SM120_TC_JIT_UNSPLIT/SPLITK in sm120_tc_jit.py")
-        if not ((prog_kind != "vector") and (prog_kind.startswith("reduce") or prog_kind in _EXPLICIT_ROW_REDUCE_KINDS or map_expr_kind in _EXPLICIT_ROW_REDUCE_KINDS)):
-            raise ValueError(f"Refusing to silently lower non-reduction program {prog.name!r} (kind={prog.kind!r}, map_expr={map_expr_kind!r}) as C0 row-sum reduction")
-        return _emit_c0_row_reduce_kernel(prog, "sum", eff_eps, kname, tx_mode, plan=eff_plan)
-    if mon_enum == MonoidKind.OVERWRITE:
-        raise ValueError(f"Unsupported TileMonoidProgram monoid combine_kind={mon_kind!r} in program {prog.name!r}")
-    assert_never(mon_enum)
+    if prog.monoid.alg_class == ALG_C1_LIFTED:
+        if mon_kind == "welford":
+            return _with_explicit_sm120_grid(_emit_c1_welford_kernel(prog, eff_eps, kname, tx_mode, plan=eff_plan), prog, eff_plan)
+        if mon_kind == "online_lse":
+            return _with_explicit_sm120_grid(_emit_c1_online_lse_kernel(prog, eff_eps, kname, tx_mode, plan=eff_plan), prog, eff_plan)
+        return _emit_generic_row_fold_cuda(prog, eff_eps, kname, tx_mode, plan=eff_plan)
+    if prog.monoid.alg_class == ALG_C2_INTERVAL:
+        if mon_kind == "affine_scan":
+            return _with_explicit_sm120_grid(_emit_c2_affine_scan_family(prog, eff_eps, kname, mode="single", transfer_mode=tx_mode, plan=eff_plan)[0], prog, eff_plan)
+        if mon_kind == "matrix_scan":
+            return _with_explicit_sm120_grid(_emit_c2_matrix_scan_kernel(prog, eff_eps, kname, tx_mode, plan=eff_plan), prog, eff_plan)
+        raise ValueError(f"Unsupported C2 interval monoid {mon_kind!r} in program {prog.name!r}")
+    if prog.monoid.alg_class == ALG_C0_COMM and not c_nodes:
+        if mon_enum in (MonoidKind.C0_MAX, MonoidKind.C0_MIN):
+            return _with_explicit_sm120_grid(_emit_c0_row_reduce_kernel(prog, "max" if mon_enum == MonoidKind.C0_MAX else "min", eff_eps, kname, tx_mode, plan=eff_plan), prog, eff_plan)
+        return _emit_generic_row_fold_cuda(prog, eff_eps, kname, tx_mode, plan=eff_plan)
+    raise ValueError(f"Unsupported TileMonoidProgram monoid combine_kind={mon_kind!r} in program {prog.name!r}")
 
 
 def lower_chunked_c2_affine_scan_to_sm120_cuda(
@@ -1531,7 +1760,7 @@ def lower_chunked_c2_affine_scan_to_sm120_cuda(
     eff_eps = _collect_effective_epilogues(prog, epilogue_ops)
     base_kname = _sanitize_ident(kernel_name or f"sm120_jit_c2_chunked_{prog.name}_sp{eff_splits}_{'_'.join(op.kind for op in eff_eps) if eff_eps else 'id'}")
     s1, s2 = _emit_c2_affine_scan_family(prog, eff_eps, base_kname, mode="zero_scratch", splits=eff_splits, plan=eff_plan)
-    return s1, s2
+    return _with_explicit_sm120_grid(s1, prog, eff_plan), _with_explicit_sm120_grid(s2, prog, eff_plan)
 
 
 @dataclass

@@ -750,123 +750,40 @@ def _with_pub_ov(schema: Sequence[tuple[str, str, str]], op: SolvedTileOp, ctx: 
     return {**(base or {}), "pub_ring": out_b, "pub_done": out_b, "pub_cfg": out_b}
 
 
-def _resolve_sparse_meta_bindings(
-    op: SolvedTileOp, prog: TileMonoidProgram, ctx: _DispatchContext, max_tasks: int,
-) -> tuple[_BufBinding, _BufBinding, dict[str, _BufBinding]]:
-    ind = prog.indirect_domain
-    assert ind is not None
-    tasks_b = ctx.scratch_binding(op, "sparse_tile_tasks", max(1, int(max_tasks)) * 16)
-    ind_b = ctx.scratch_binding(op, "sparse_indirect_args", 16)
-    ov: dict[str, _BufBinding] = {"TILE_TASKS": tasks_b, "INDIRECT_ARGS": ind_b}
-    if ind.ragged_extent.offsets_buf and ind.ragged_extent.offsets_buf in ctx.edge_bindings:
-        ov["EXPERT_OFFSETS"] = ctx.edge_binding(ind.ragged_extent.offsets_buf)
-    elif len(op.in_edges) >= 3:
-        ov["EXPERT_OFFSETS"] = ctx.edge_binding(op.in_edges[2])
-    if ind.gather_indices_buf and ind.gather_indices_buf in ctx.edge_bindings:
-        ov["TOKEN_INDICES"] = ctx.edge_binding(ind.gather_indices_buf)
-    elif len(op.in_edges) >= 4:
-        ov["TOKEN_INDICES"] = ctx.edge_binding(op.in_edges[3])
-    return tasks_b, ind_b, ov
-
-
-def _build_nax_gemm(op: SolvedTileOp, art: LoweredDispatchArtifact, prog: TileMonoidProgram, pipes: dict[str, MetalPipeline], ctx: _DispatchContext) -> list[_MetalKernelDispatch]:
-    amd = dict(art.metadata)
-    if bool(amd.get("sparse_tile_worklist", False)) and len(art.kernel_names) >= 2 and (dyn := amd.get("dyn_args")):
-        max_tasks = int(amd.get("sparse_max_tasks", 1))
-        _, ind_b, sp_ov = _resolve_sparse_meta_bindings(op, prog, ctx, max_tasks)
-        c_dyn = amd.get("compact_dyn_args") or (("buf_r", "i32", "EXPERT_OFFSETS"), ("buf_w", "i32", "TILE_TASKS"), ("buf_w", "i32", "INDIRECT_ARGS"), ("tid", "", "tid"))
-        d_compact = _MetalKernelDispatch(f"{op.op_id}__compact", art.isa, pipes[art.kernel_names[0]], (1, 1, 1), (32, 1, 1), ctx.bind_from_arg_schema(op, c_dyn, named_overrides=sp_ov), arg_schema=tuple(c_dyn))
-        if bool(amd.get("sparse_gather_rows", False)) and len(art.kernel_names) >= 3:
-            tot_r = max(1, int(amd.get("sparse_tot_r", int(prog.m))))
-            a_bf16 = bool(amd.get("sparse_a_is_bf16", True))
-            xp_b = ctx.scratch_binding(op, "sparse_x_perm", tot_r * max(1, int(prog.k)) * (2 if a_bf16 else 1))
-            g_ov = {**sp_ov, "X_PERM": xp_b}
-            gemm_ov = {**sp_ov, "X": xp_b, "A_lo": xp_b}
-            if not a_bf16:
-                sap_b = ctx.scratch_binding(op, "sparse_sa_perm", tot_r * 4)
-                g_ov["SX_PERM"] = sap_b
-                gemm_ov["SX"] = sap_b; gemm_ov["sA"] = sap_b
-            g_dyn = amd.get("gather_dyn_args") or ()
-            d_gather = _MetalKernelDispatch(f"{op.op_id}__gather", art.isa, pipes[art.kernel_names[1]], (tot_r, 1, 1), (128, 1, 1), ctx.bind_from_arg_schema(op, g_dyn, named_overrides=g_ov), arg_schema=tuple(g_dyn))
-            d_gemm = _MetalKernelDispatch(op.op_id, art.isa, pipes[art.kernel_names[2]], (max(1, max_tasks), 1, 1), _contract_tg(art, 2), ctx.bind_from_arg_schema(op, dyn, named_overrides=_with_pub_ov(dyn, op, ctx, gemm_ov)), arg_schema=tuple(dyn), indirect_buffer=ind_b.buf, indirect_offset_bytes=ind_b.offset)
-            return [d_compact, d_gather, d_gemm]
-        return [
-            d_compact,
-            _MetalKernelDispatch(op.op_id, art.isa, pipes[art.kernel_names[1]], (max(1, max_tasks), 1, 1), _contract_tg(art, 1), ctx.bind_from_arg_schema(op, dyn, named_overrides=_with_pub_ov(dyn, op, ctx, sp_ov)), arg_schema=tuple(dyn), indirect_buffer=ind_b.buf, indirect_offset_bytes=ind_b.offset),
-        ]
-    if not art.air_reports and (dyn := amd.get("dyn_args")):
-        eff_bm, eff_bn = int(amd.get("logical_bm", int(art.plan.bm))), int(amd.get("logical_bn", int(art.plan.bn)))
-        return [_MetalKernelDispatch(op.op_id, art.isa, pipes[art.kernel_names[0]], (ceil_div(int(prog.m), eff_bm), ceil_div(int(prog.n), eff_bn), max(1, int(prog.batch))), _contract_tg(art, 0), ctx.bind_from_arg_schema(op, dyn, named_overrides=_with_pub_ov(dyn, op, ctx)), arg_schema=tuple(dyn))]
-    bm, bn = int(art.plan.bm), int(art.plan.bn)
-    if bm not in (16, 32, 64, 128) or bn not in (16, 32, 64, 128):
-        raise ValueError(f"{art.isa.value} requires bm, bn in (16, 32, 64, 128), got ({bm}, {bn})")
-    return [_MetalKernelDispatch(op.op_id, art.isa, pipes[art.kernel_names[0]], (ceil_div(int(prog.m), bm), ceil_div(int(prog.n), bn), max(1, int(prog.batch))), _contract_tg(art, 0), _flat_io_bindings(op, ctx))]
-
-
-def _build_nax_attn(op: SolvedTileOp, art: LoweredDispatchArtifact, prog: TileMonoidProgram, pipes: dict[str, MetalPipeline], ctx: _DispatchContext) -> list[_MetalKernelDispatch]:
-    b, q, d_v, bq, bv = max(1, int(prog.batch)), max(1, int(prog.m)), max(1, int(dict(prog.metadata).get("D_v", int(prog.n)))), int(art.plan.bm), int(art.plan.bn)
-    if bq not in (32, 64) or bv not in (32, 64, 128):
-        raise ValueError(f"{art.isa.value} requires bm in {{32, 64}} and bn/bv in {{32, 64, 128}}, got ({bq}, {bv})")
-    gq, gv = ceil_div(q, bq), ceil_div(d_v, bv)
-    if art.stage_count == 1:
-        return [_MetalKernelDispatch(op.op_id, art.isa, pipes[art.kernel_names[0]], (gq, gv, b), _contract_tg(art, 0), _flat_io_bindings(op, ctx, all_outputs=True))]
-    splits = int(art.plan.split_factor)
-    po, plse = ctx.scratch_binding(op, "splitkv_partial", b * splits * q * d_v * 4), ctx.scratch_binding(op, "splitkv_lse", b * splits * q * 4)
-    in_b, out_b = [(i, ctx.edge_binding(e).buf, ctx.edge_binding(e).offset) for i, e in enumerate(op.in_edges)], ctx.edge_binding(op.out_edges[0])
-    return [
-        _MetalKernelDispatch(f"{op.op_id}__stage1", art.isa, pipes[art.kernel_names[0]], (gq, gv, b * splits), _contract_tg(art, 0), tuple(in_b + [(len(in_b), po.buf, po.offset), (len(in_b) + 1, plse.buf, plse.offset)])),
-        _MetalKernelDispatch(f"{op.op_id}__stage2", art.isa, pipes[art.kernel_names[1]], (q, b, 1), _contract_tg(art, 1), ((0, po.buf, po.offset), (1, plse.buf, plse.offset), (2, out_b.buf, out_b.offset))),
-    ]
-
-
-def _build_tile_air(op: SolvedTileOp, art: LoweredDispatchArtifact, prog: TileMonoidProgram, pipes: dict[str, MetalPipeline], ctx: _DispatchContext) -> list[_MetalKernelDispatch]:
-    b, m, n = max(1, int(prog.batch)), max(1, int(prog.m)), max(1, int(prog.n))
-    if art.isa is LoweringISA.APPLE_AIR_C2_CHUNKED:
-        splits = int(art.plan.split_factor)
-        ca, cb = ctx.scratch_binding(op, "c2_chunk_a", b * splits * n * 4), ctx.scratch_binding(op, "c2_chunk_b", b * splits * n * 4)
-        a_b, b_b, y_b = ctx.edge_binding_for_air_ty(op.in_edges[0], "float"), ctx.edge_binding(op.in_edges[1]), ctx.edge_binding(op.out_edges[0])
-        bufs = ((0, a_b.buf, a_b.offset), (1, b_b.buf, b_b.offset), (2, ca.buf, ca.offset), (3, cb.buf, cb.offset), (4, y_b.buf, y_b.offset))
-        return [_MetalKernelDispatch(f"{op.op_id}__stage{i}", art.isa, pipes[kn], (ceil_div(n, 32), splits, b), (32, 1, 1), bufs) for i, kn in enumerate(art.kernel_names, start=1)]
-    if len(art.air_reports) >= 2:
-        r1, r2, splits = art.air_reports[0], art.air_reports[1], int(art.plan.split_factor)
-        if r1.monoid_kind == "online_softmax":
-            ov, g1, g2 = {"PARTIAL_O": ctx.scratch_binding(op, "splitkv_partial", b * splits * m * max(1, int(dict(prog.metadata).get("D_v", n))) * 4), "PARTIAL_LSE": ctx.scratch_binding(op, "splitkv_lse", b * splits * m * 4)}, (m, splits, b), (m, b, 1)
-        elif r1.monoid_kind == "online_lse":
-            ov, g1, g2 = {"PARTIAL_LSE": ctx.scratch_binding(op, "splitkv_lse", b * splits * m * 4)}, (m, splits, b), (m, b, 1)
+def _build_contract_dispatches(op: SolvedTileOp, art: LoweredDispatchArtifact, prog: TileMonoidProgram, pipes: dict[str, MetalPipeline], ctx: _DispatchContext) -> list[_MetalKernelDispatch]:
+    """Pure contract-driven Metal dispatch builder (zero op-kind/monoid/schema type inference)."""
+    if len(art.launch_contracts) != len(art.kernel_names):
+        raise RuntimeError(f"Op {op.op_id!r} artifact contract count ({len(art.launch_contracts)}) != kernel count ({len(art.kernel_names)})")
+    ind_ov: dict[str, _BufBinding] = {}
+    if (ind := prog.indirect_domain) is not None and str(ind.mode) == "grouped_moe":
+        if ind.ragged_extent.offsets_buf and ind.ragged_extent.offsets_buf in ctx.edge_bindings:
+            ind_ov["EXPERT_OFFSETS"] = ctx.edge_binding(ind.ragged_extent.offsets_buf)
+        elif len(op.in_edges) >= 3:
+            ind_ov["EXPERT_OFFSETS"] = ctx.edge_binding(op.in_edges[2])
+        if ind.gather_indices_buf and ind.gather_indices_buf in ctx.edge_bindings:
+            ind_ov["TOKEN_INDICES"] = ctx.edge_binding(ind.gather_indices_buf)
+        elif len(op.in_edges) >= 4:
+            ind_ov["TOKEN_INDICES"] = ctx.edge_binding(op.in_edges[3])
+    out: list[_MetalKernelDispatch] = []
+    n_k = len(art.kernel_names)
+    for ki, (kname, lc) in enumerate(zip(art.kernel_names, art.launch_contracts)):
+        if lc.launch_grid is None:
+            raise RuntimeError(f"Op {op.op_id!r} kernel {kname!r} missing emitter-owned launch_grid in KernelLaunchContract")
+        tg = lc.required_block_dim or (32, 1, 1)
+        ov: dict[str, _BufBinding] = dict(ind_ov)
+        for arg_nm, sc_purpose, sc_bytes in lc.scratch_overrides:
+            ov[arg_nm] = ctx.scratch_binding(op, sc_purpose, sc_bytes)
+        if lc.arg_schema:
+            bindings = ctx.bind_from_arg_schema(op, lc.arg_schema, named_overrides=_with_pub_ov(lc.arg_schema, op, ctx, ov or None))
         else:
-            raise ValueError(f"Unsupported multi-stage {art.isa.value} monoid={r1.monoid_kind!r}")
-        return [
-            _MetalKernelDispatch(f"{op.op_id}__stage1", art.isa, pipes[r1.kernel_name], g1, (max(32, int(r1.max_wg_size)), 1, 1), ctx.bind_from_arg_schema(op, r1.arg_schema, named_overrides=ov)),
-            _MetalKernelDispatch(f"{op.op_id}__stage2", art.isa, pipes[r2.kernel_name], g2, (max(32, int(r2.max_wg_size)), 1, 1), ctx.bind_from_arg_schema(op, r2.arg_schema, named_overrides=_with_pub_ov(r2.arg_schema, op, ctx, ov)), arg_schema=tuple(r2.arg_schema)),
-        ]
-    rep = art.air_reports[0]
-    wg = max(1, int(rep.max_wg_size))
-    p_meta = dict(prog.metadata)
-    raw_rp = p_meta.get("radix_pack", (1, 1))
-    rp_rows = max(1, int(raw_rp[0])) if isinstance(raw_rp, (tuple, list)) and len(raw_rp) == 2 else 1
-    if prog.kind == "rms_norm":
-        grid = (ceil_div(m, rp_rows), b, 1)
-    elif rep.monoid_kind in ("online_lse", "welford", "online_softmax"):
-        grid = (m, b, 1)
-    elif prog.kind == "rope":
-        grid = (ceil_div(max(1, n // 2), wg), b * m, 1)
-    elif prog.kind == "repr_convert":
-        is_v4 = bool(op.plan.use_vec_4sg) if op.plan is not None else bool(rep.launch_contract and rep.launch_contract.required_block_dim and int(rep.launch_contract.required_block_dim[0]) == 128)
-        has_km = any(anm == "K_MASK" for _, _, anm in rep.arg_schema)
-        grid = (ceil_div(b * m, rp_rows), 1, 1) if (rp_rows > 1 or has_km or str(p_meta.get("scale_mode", "")).strip().lower() == "per_row") else (ceil_div(ceil_div(n, 64), 4) if is_v4 else ceil_div(n, 64), b * m, 1)
-    elif prog.kind == "pointwise" and any(ak == "gid_u1" for ak, _, _ in rep.arg_schema):
-        grid = (ceil_div(b * m * n, wg), 1, 1)
-    elif prog.kind == "pointwise" and any(ak == "group_u2" for ak, _, _ in rep.arg_schema):
-        grid = (ceil_div(b * m, rp_rows), 1, 1)
-    elif prog.kind in ("pointwise", "vector", "recurrent_carry"):
-        grid = (ceil_div(n, 64), b * m, 1)
-    elif rep.monoid_kind == "affine_scan":
-        grid = (ceil_div(n, 32), b, 1)
-    elif rep.monoid_kind == "matrix_scan":
-        grid = (n, b, 1)
-    else:
-        raise ValueError(f"Unsupported {art.isa.value} kind={prog.kind!r}, monoid={rep.monoid_kind!r}")
-    return [_MetalKernelDispatch(op.op_id, art.isa, pipes[rep.kernel_name], grid, (wg, 1, 1), ctx.bind_from_arg_schema(op, rep.arg_schema, named_overrides=_with_pub_ov(rep.arg_schema, op, ctx)), arg_schema=tuple(rep.arg_schema))]
+            bindings = _flat_io_bindings(op, ctx, all_outputs=lc.flat_io_all_outputs)
+        ind_buf, ind_off = (None, 0)
+        if lc.indirect_args_purpose:
+            ib = ctx.scratch_binding(op, lc.indirect_args_purpose, 16)
+            ind_buf, ind_off = ib.buf, ib.offset
+        d_id = op.op_id if (n_k == 1 or ki == n_k - 1 and lc.indirect_args_purpose) else f"{op.op_id}__stage{ki + 1}"
+        out.append(_MetalKernelDispatch(d_id, art.isa, pipes[kname], lc.launch_grid, tg, bindings, arg_schema=tuple(lc.arg_schema), indirect_buffer=ind_buf, indirect_offset_bytes=ind_off))
+    return out
 
 
 def _load_native_lib(lib_name: str, avail_sym: str, req_syms: Sequence[str], isa: LoweringISA) -> ctypes.CDLL:
@@ -923,10 +840,10 @@ def _build_coprocessor(op: SolvedTileOp, art: LoweredDispatchArtifact, prog: Til
 
 
 _APPLE_DISPATCH_BUILDERS: dict[LoweringISA, DispatchBuilderFn] = {
-    LoweringISA.APPLE_AIR_NAX_GEMM: _build_nax_gemm,
-    LoweringISA.APPLE_AIR_NAX_ATTN: _build_nax_attn,
-    LoweringISA.APPLE_AIR_C2_CHUNKED: _build_tile_air, LoweringISA.APPLE_AIR_SIMT: _build_tile_air,
-    LoweringISA.APPLE_ANE: _build_coprocessor, LoweringISA.APPLE_SME2: _build_coprocessor,
+    LoweringISA.APPLE_NAX: _build_contract_dispatches,
+    LoweringISA.APPLE_SIMT: _build_contract_dispatches,
+    LoweringISA.APPLE_ANE: _build_coprocessor,
+    LoweringISA.APPLE_SME2: _build_coprocessor,
 }
 
 
@@ -1385,7 +1302,7 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                 if use_f0 and fused0_id is not None:
                     p_idx0, p_op0 = op_pos[fused0_id]
                     p_d0 = dispatches[p_idx0]
-                    rm0 = p_d0.isa in (LoweringISA.APPLE_AIR_NAX_GEMM, LoweringISA.APPLE_AIR_SIMT)
+                    rm0 = p_d0.isa in (LoweringISA.APPLE_NAX, LoweringISA.APPLE_SIMT)
                     gx0, gy0 = (int(p_d0.grid[0]), int(p_d0.grid[1])) if rm0 else (int(p_d0.grid[1]), int(p_d0.grid[0]))
                     cr = session.register_crossing(op_id=st_id, stage_plan=st, fused_producer_op_id=fused0_id, total_elems=max(1, sh_bytes // elem_b), dtype_str=dtype_str, monoid_kind=mk, grid_x=gx0, grid_y=gy0, in_bytes=sh_bytes, out_bytes=sh_bytes, participants=cexec.participants)
                     self._patch_producer_publish(dispatches, p_idx0, p_op0, ctx, session, cr, is_chained=False)
@@ -1457,7 +1374,7 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
         if fused_id is not None and fused_id in op_pos:
             p_idx, p_op = op_pos[fused_id]
             p_disp = dispatches[p_idx]
-            rm = p_disp.isa in (LoweringISA.APPLE_AIR_NAX_GEMM, LoweringISA.APPLE_AIR_SIMT)
+            rm = p_disp.isa in (LoweringISA.APPLE_NAX, LoweringISA.APPLE_SIMT)
             gx, gy = (int(p_disp.grid[0]), int(p_disp.grid[1])) if rm else (int(p_disp.grid[1]), int(p_disp.grid[0]))
             patch_info = (p_idx, p_op, False)
         elif chain_id is not None and chain_id in op_pos:

@@ -6,9 +6,11 @@ Pure Python stdlib only.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
 import math
+from typing import Literal
 
 from .abi_schema import AtomId
 
@@ -196,13 +198,308 @@ def complete_tag(op: int, count: int) -> int:
     return tag_interval(0, count) if red_alg(op) == ALG_C2_INTERVAL else tag_weight(count)
 
 
+# ---------------------------------------------------------------------------
+# Executable Scalar Expression & Composable Monoid Combine IR
+# ---------------------------------------------------------------------------
+
+ScalarUnaryOp = Literal[
+    "exp", "exp2", "log", "log2", "sqrt", "rsqrt", "abs", "neg",
+    "tanh", "silu", "gelu", "relu", "sigmoid", "recip",
+]
+ScalarBinaryOp = Literal["add", "sub", "mul", "div", "max", "min", "pow"]
+ScalarCmpOp = Literal["gt", "ge", "lt", "le", "eq", "ne"]
+
+
+@dataclass(frozen=True)
+class ScalarConst:
+    value: float
+
+
+@dataclass(frozen=True)
+class ScalarVar:
+    name: str
+
+
+@dataclass(frozen=True)
+class ScalarUnary:
+    op: ScalarUnaryOp
+    x: ScalarExpr
+
+
+@dataclass(frozen=True)
+class ScalarBinary:
+    op: ScalarBinaryOp
+    a: ScalarExpr
+    b: ScalarExpr
+
+
+@dataclass(frozen=True)
+class ScalarSelect:
+    cmp_op: ScalarCmpOp
+    lhs: ScalarExpr
+    rhs: ScalarExpr
+    t_val: ScalarExpr
+    f_val: ScalarExpr
+
+
+ScalarExpr = ScalarConst | ScalarVar | ScalarUnary | ScalarBinary | ScalarSelect
+
+
+def eval_scalar_expr(expr: ScalarExpr, env: Mapping[str, float]) -> float:
+    if isinstance(expr, ScalarConst):
+        return float(expr.value)
+    if isinstance(expr, ScalarVar):
+        return float(env[expr.name])
+    if isinstance(expr, ScalarUnary):
+        v = eval_scalar_expr(expr.x, env)
+        uop = expr.op
+        if uop == "exp": return math.exp(min(88.0, max(-88.0, v)))
+        if uop == "exp2": return math.pow(2.0, min(126.0, max(-126.0, v)))
+        if uop == "log": return math.log(max(1e-38, v))
+        if uop == "log2": return math.log2(max(1e-38, v))
+        if uop == "sqrt": return math.sqrt(max(0.0, v))
+        if uop == "rsqrt": return 1.0 / math.sqrt(max(1e-38, v))
+        if uop == "abs": return abs(v)
+        if uop == "neg": return -v
+        if uop == "tanh": return math.tanh(v)
+        if uop == "relu": return v if v > 0.0 else 0.0
+        if uop == "sigmoid": return 1.0 / (1.0 + math.exp(-min(88.0, max(-88.0, v))))
+        if uop == "silu": return v / (1.0 + math.exp(-min(88.0, max(-88.0, v))))
+        if uop == "gelu": return 0.5 * v * (1.0 + math.tanh(0.7978845608028654 * (v + 0.044715 * v * v * v)))
+        if uop == "recip": return 1.0 / v if v != 0.0 else 0.0
+        raise ValueError(f"Unsupported ScalarUnary op={uop!r}")
+    if isinstance(expr, ScalarBinary):
+        a, b = eval_scalar_expr(expr.a, env), eval_scalar_expr(expr.b, env)
+        bop = expr.op
+        if bop == "add": return a + b
+        if bop == "sub": return a - b
+        if bop == "mul": return a * b
+        if bop == "div": return a / b if b != 0.0 else 0.0
+        if bop == "max": return a if a >= b else b
+        if bop == "min": return a if a <= b else b
+        if bop == "pow": return math.pow(max(0.0, a), b)
+        raise ValueError(f"Unsupported ScalarBinary op={bop!r}")
+    if isinstance(expr, ScalarSelect):
+        l, r = eval_scalar_expr(expr.lhs, env), eval_scalar_expr(expr.rhs, env)
+        cmp_ok = {
+            "gt": l > r, "ge": l >= r, "lt": l < r, "le": l <= r, "eq": l == r, "ne": l != r,
+        }[expr.cmp_op]
+        return eval_scalar_expr(expr.t_val if cmp_ok else expr.f_val, env)
+    raise TypeError(f"Unsupported ScalarExpr: {type(expr)!r}")
+
+
+@dataclass(frozen=True)
+class MonoidCombineIR:
+    """Executable algebraic combine semantics for any C0 / C1 / C2 streaming reduction or scan.
+
+    Scalar carriers live in ``scalar_carriers`` (``len == K_s``).
+    An optional rank-1 vector accumulator (for 2-contract streaming folds such as online softmax,
+    Boltzmann/polynomial kernel attention, or custom streaming weighted averages) is governed by
+    ``vector_update = (alpha_prev_scale, beta_new_weight)`` evaluated over
+    ``{a_<c>, b_<c>, new_<c>, x}`` and finalized by ``vector_finalize`` over
+    ``{<c>, acc_o}``.
+    """
+
+    alg_class: int
+    scalar_carriers: tuple[str, ...]
+    identities: tuple[float, ...]
+    lift_exprs: tuple[ScalarExpr, ...]
+    combine_exprs: tuple[ScalarExpr, ...]
+    finalize_exprs: tuple[ScalarExpr, ...]
+    vector_carrier_name: str = ""
+    vector_update: tuple[ScalarExpr, ScalarExpr] | None = None
+    vector_finalize: ScalarExpr | None = None
+    is_associative: bool = True
+    is_commutative: bool = True
+
+    def __post_init__(self) -> None:
+        k = len(self.scalar_carriers)
+        if len(self.identities) != k or len(self.lift_exprs) != k or len(self.combine_exprs) != k:
+            raise ValueError(
+                f"MonoidCombineIR arity mismatch: carriers={k}, id={len(self.identities)}, "
+                f"lift={len(self.lift_exprs)}, combine={len(self.combine_exprs)}"
+            )
+        if (self.vector_update is None) != (not self.vector_carrier_name):
+            raise ValueError("MonoidCombineIR vector_carrier_name and vector_update must be set together")
+
+    @property
+    def has_vector_carrier(self) -> bool:
+        return self.vector_update is not None
+
+    @property
+    def requires_rescaling(self) -> bool:
+        if self.vector_update is None:
+            return self.alg_class == ALG_C1_LIFTED and len(self.scalar_carriers) >= 2 and self.scalar_carriers[0] == "m"
+        alpha = self.vector_update[0]
+        return not (isinstance(alpha, ScalarConst) and alpha.value == 1.0)
+
+    @property
+    def scalar_carrier_bytes(self) -> int:
+        return len(self.scalar_carriers) * 4
+
+    def is_standard_online_softmax(self) -> bool:
+        return self == ONLINE_SOFTMAX_COMBINE_IR
+
+    def eval_stream(self, xs: tuple[float, ...], vs: tuple[tuple[float, ...], ...] | None = None) -> tuple[tuple[float, ...], tuple[float, ...] | None]:
+        state = list(self.identities)
+        vec_acc: list[float] | None = [0.0] * len(vs[0]) if (self.has_vector_carrier and vs) else None
+        for idx, xv in enumerate(xs):
+            lifted = [eval_scalar_expr(e, {"x": float(xv)}) for e in self.lift_exprs]
+            env: dict[str, float] = {"x": float(xv)}
+            for ci, cn in enumerate(self.scalar_carriers):
+                env[f"a_{cn}"] = state[ci]
+                env[f"b_{cn}"] = lifted[ci]
+            new_state = [eval_scalar_expr(e, env) for e in self.combine_exprs]
+            for ci, cn in enumerate(self.scalar_carriers):
+                env[f"new_{cn}"] = new_state[ci]
+            if self.vector_update is not None and vec_acc is not None and vs is not None:
+                alpha = eval_scalar_expr(self.vector_update[0], env)
+                beta = eval_scalar_expr(self.vector_update[1], env)
+                vrow = vs[idx]
+                vec_acc = [alpha * vec_acc[d] + beta * float(vrow[d]) for d in range(len(vec_acc))]
+            state = new_state
+        fenv = {cn: state[ci] for ci, cn in enumerate(self.scalar_carriers)}
+        fenv["count_n"] = float(len(xs))
+        scal_out = tuple(eval_scalar_expr(e, fenv) for e in self.finalize_exprs)
+        vec_out: tuple[float, ...] | None = None
+        if vec_acc is not None and self.vector_finalize is not None:
+            vec_out = tuple(eval_scalar_expr(self.vector_finalize, {**fenv, self.vector_carrier_name: val}) for val in vec_acc)
+        return scal_out, vec_out
+
+
+_C = ScalarConst
+_V = ScalarVar
+_U = ScalarUnary
+_B = ScalarBinary
+_S = ScalarSelect
+
+SUM_COMBINE_IR = MonoidCombineIR(
+    ALG_C0_COMM, ("acc",), (0.0,), (_V("x"),), (_B("add", _V("a_acc"), _V("b_acc")),), (_V("acc"),),
+)
+MAX_COMBINE_IR = MonoidCombineIR(
+    ALG_C0_COMM, ("acc",), (-1e30,), (_V("x"),), (_B("max", _V("a_acc"), _V("b_acc")),), (_V("acc"),),
+)
+MIN_COMBINE_IR = MonoidCombineIR(
+    ALG_C0_COMM, ("acc",), (1e30,), (_V("x"),), (_B("min", _V("a_acc"), _V("b_acc")),), (_V("acc"),),
+)
+_M_NEW = _B("max", _V("a_m"), _V("b_m"))
+_L_COMB = _B(
+    "add",
+    _B("mul", _V("a_l"), _U("exp", _B("sub", _V("a_m"), _M_NEW))),
+    _B("mul", _V("b_l"), _U("exp", _B("sub", _V("b_m"), _M_NEW))),
+)
+ONLINE_LSE_COMBINE_IR = MonoidCombineIR(
+    ALG_C1_LIFTED,
+    ("m", "l"),
+    (-1e30, 0.0),
+    (_V("x"), _C(1.0)),
+    (_M_NEW, _L_COMB),
+    (_B("add", _V("m"), _U("log", _B("max", _V("l"), _C(1e-38)))),),
+)
+ONLINE_SOFTMAX_COMBINE_IR = MonoidCombineIR(
+    ALG_C1_LIFTED,
+    ("m", "l"),
+    (-1e30, 0.0),
+    (_V("x"), _C(1.0)),
+    (_M_NEW, _L_COMB),
+    (_B("add", _V("m"), _U("log", _B("max", _V("l"), _C(1e-38)))),),
+    vector_carrier_name="acc_o",
+    vector_update=(
+        _U("exp", _B("sub", _V("a_m"), _V("new_m"))),
+        _B("mul", _V("b_l"), _U("exp", _B("sub", _V("b_m"), _V("new_m")))),
+    ),
+    vector_finalize=_B("div", _V("acc_o"), _B("max", _V("l"), _C(1e-38))),
+)
+_WN_NEW = _B("add", _V("a_n"), _V("b_n"))
+_WN_SAFE = _B("max", _WN_NEW, _C(1.0))
+_WDELTA = _B("sub", _V("b_mean"), _V("a_mean"))
+WELFORD_COMBINE_IR = MonoidCombineIR(
+    ALG_C1_LIFTED,
+    ("n", "mean", "m2"),
+    (0.0, 0.0, 0.0),
+    (_C(1.0), _V("x"), _C(0.0)),
+    (
+        _WN_NEW,
+        _B("div", _B("add", _B("mul", _V("a_n"), _V("a_mean")), _B("mul", _V("b_n"), _V("b_mean"))), _WN_SAFE),
+        _B(
+            "add",
+            _B("add", _V("a_m2"), _V("b_m2")),
+            _B("div", _B("mul", _B("mul", _WDELTA, _WDELTA), _B("mul", _V("a_n"), _V("b_n"))), _WN_SAFE),
+        ),
+    ),
+    (_V("mean"), _B("div", _V("m2"), _B("max", _V("n"), _C(1.0)))),
+)
+GUMBEL_MAX_COMBINE_IR = MonoidCombineIR(
+    ALG_C1_LIFTED,
+    ("key_max", "win_id", "lse"),
+    (-1e30, -1.0, -1e30),
+    (_V("x"), _C(0.0), _V("x")),
+    (
+        _B("max", _V("a_key_max"), _V("b_key_max")),
+        _S("ge", _V("a_key_max"), _V("b_key_max"), _V("a_win_id"), _V("b_win_id")),
+        _B(
+            "add",
+            _B("max", _V("a_lse"), _V("b_lse")),
+            _U("log", _B("add", _C(1.0), _U("exp", _U("neg", _U("abs", _B("sub", _V("a_lse"), _V("b_lse"))))))),
+        ),
+    ),
+    (_V("key_max"), _V("win_id"), _V("lse")),
+)
+AFFINE_SCAN_COMBINE_IR = MonoidCombineIR(
+    ALG_C2_INTERVAL,
+    ("decay", "state"),
+    (1.0, 0.0),
+    (_V("a"), _V("x")),
+    (_B("mul", _V("a_decay"), _V("b_decay")), _B("add", _B("mul", _V("b_decay"), _V("a_state")), _V("b_state"))),
+    (_V("state"),),
+    is_associative=True,
+    is_commutative=False,
+)
+MATRIX_SCAN_COMBINE_IR = MonoidCombineIR(
+    ALG_C2_INTERVAL,
+    ("transition", "state"),
+    (1.0, 0.0),
+    (_V("a"), _V("x")),
+    (_B("mul", _V("a_transition"), _V("b_transition")), _B("add", _B("mul", _V("b_transition"), _V("a_state")), _V("b_state"))),
+    (_V("state"),),
+    is_associative=True,
+    is_commutative=False,
+)
+
+BUILTIN_COMBINE_IRS: dict[str, MonoidCombineIR] = {
+    "sum": SUM_COMBINE_IR,
+    "add": SUM_COMBINE_IR,
+    "c0_add": SUM_COMBINE_IR,
+    "max": MAX_COMBINE_IR,
+    "min": MIN_COMBINE_IR,
+    "online_softmax": ONLINE_SOFTMAX_COMBINE_IR,
+    "online_lse": ONLINE_LSE_COMBINE_IR,
+    "welford": WELFORD_COMBINE_IR,
+    "gumbel_max": GUMBEL_MAX_COMBINE_IR,
+    "affine_scan": AFFINE_SCAN_COMBINE_IR,
+    "matrix_scan": MATRIX_SCAN_COMBINE_IR,
+}
+
+
+def builtin_combine_ir(kind: str) -> MonoidCombineIR:
+    key = str(kind).strip().lower()
+    if key in BUILTIN_COMBINE_IRS:
+        return BUILTIN_COMBINE_IRS[key]
+    return SUM_COMBINE_IR
+
+
 __all__ = [
-    "ALG_C0_COMM", "ALG_C1_LIFTED", "ALG_C2_INTERVAL", "ALG_NONE", "AlgebraicOp",
-    "LINEAR_SUM_OPS", "MonoidKind", "PURE_MONOIDS", "PureMonoid", "REGISTRY",
-    "RED_AFFINE_SCAN_F32", "RED_GUMBEL_MAX_F32", "RED_MATRIX_SCAN_F32",
+    "AFFINE_SCAN_COMBINE_IR", "ALG_C0_COMM", "ALG_C1_LIFTED", "ALG_C2_INTERVAL", "ALG_NONE",
+    "AlgebraicOp", "BUILTIN_COMBINE_IRS", "GUMBEL_MAX_COMBINE_IR", "LINEAR_SUM_OPS",
+    "MATRIX_SCAN_COMBINE_IR", "MAX_COMBINE_IR", "MIN_COMBINE_IR", "MonoidCombineIR",
+    "MonoidKind", "ONLINE_LSE_COMBINE_IR", "ONLINE_SOFTMAX_COMBINE_IR", "PURE_MONOIDS",
+    "PureMonoid", "REGISTRY", "RED_AFFINE_SCAN_F32", "RED_GUMBEL_MAX_F32", "RED_MATRIX_SCAN_F32",
     "RED_MAX_BF16", "RED_MAX_F16", "RED_MAX_F32", "RED_MIN_BF16", "RED_MIN_F16", "RED_MIN_F32",
     "RED_NONE", "RED_ONLINE_LSE_F32", "RED_ONLINE_SOFTMAX_F32", "RED_SUM_BF16", "RED_SUM_F16",
     "RED_SUM_F32", "RED_SUM_HAD_I6", "RED_SUM_HAD_I8", "RED_SUM_I32", "RED_SUM_I64",
-    "RED_WELFORD_F32", "complete_tag", "is_linear_coalescable_sum", "leaf_tag", "monoid_of_op",
-    "red_alg", "red_op", "resolve_wire_op", "tag_interval", "tag_weight",
+    "RED_WELFORD_F32", "SUM_COMBINE_IR", "ScalarBinary", "ScalarBinaryOp", "ScalarCmpOp",
+    "ScalarConst", "ScalarExpr", "ScalarSelect", "ScalarUnary", "ScalarUnaryOp", "ScalarVar",
+    "WELFORD_COMBINE_IR", "builtin_combine_ir", "complete_tag", "eval_scalar_expr",
+    "is_linear_coalescable_sum", "leaf_tag", "monoid_of_op", "red_alg", "red_op",
+    "resolve_wire_op", "tag_interval", "tag_weight",
 ]

@@ -191,11 +191,20 @@ def classify_dense_codec_violation(expr: ca.CodecExpr, *, role: str) -> str | No
     return None
 
 
-def classify_edge_state_violation(state: PhysicalEdgeRepr, *, edge_name: str, is_weight: bool) -> str | None:
-    """Check whether a materialized ``SolvedTileEdge`` is a forbidden dense 16/8/4-bit tensor."""
+def classify_edge_state_violation(
+    state: PhysicalEdgeRepr, *, edge_name: str, is_weight: bool, allow_native_bf16_f32: bool = False,
+) -> str | None:
+    """Check whether a materialized ``SolvedTileEdge`` is a forbidden dense tensor.
+
+    Bare quantized dense codecs (``INT8``, ``FP8``, ``INT4``, ``FP4``) are forbidden on every edge.
+    Native compute dtypes (``BF16`` / ``FP32``) are honest on unquantized activations and unquantized
+    weights (when ``allow_native_bf16_f32=True``), and forbidden on codec-quantized weights.
+    """
     if state.is_zero or state.index_dtype in ("i32", "u32", "i64") or edge_name.endswith("__row_scale"):
         return None
     if state.is_radix_packed or state.has_outlier_split:
+        return None
+    if (not state.is_quantized) and (state.is_bf16 or state.is_f32) and ((not is_weight) or allow_native_bf16_f32):
         return None
     role = "bpw" if is_weight else "bpa"
     v = classify_dense_codec_violation(state.codec, role=role)
@@ -438,14 +447,22 @@ def _branch_graph_dp_and_lowerer_mutation(
     mut_desc = "none"
 
     # Build a synthetic linear MeshIRGraph (as produced from an FX linear op)
+    w_codec = rng.choice((
+        None,
+        ca.MixedRadixPack(ca.ATOM_INT8, 1, 2, 1, 64, 64, 1.0, q_a_max=15, q_w_max=1),
+        ca.SparseOutlierSplit(2, 64, ca.ATOM_WIRE_BF16, ca.ATOM_INT4),
+    ))
+    w_attrs: dict[str, Any] = {"node_id": "fuzz_lin0"}
+    if w_codec is not None:
+        w_attrs["weight_codec"] = w_codec
     g = MeshIRGraph(
         values={
             "x": IRValue("x", (m, k), 0, m * k * 2, buf_kind=1, is_persistent=False, domain=ca.DataDomain.RESIDUAL_ACT),
-            "w": IRValue("w", (n, k), 0, n * k * 2, buf_kind=2, is_persistent=True, domain=ca.DataDomain.WEIGHT),
+            "w": IRValue("w", (n, k), 0, n * k * 2, buf_kind=2, is_persistent=True, domain=ca.DataDomain.WEIGHT, codec_expr=w_codec),
             "y": IRValue("y", (m, n), 0, m * n * 2, buf_kind=1, is_persistent=False, domain=ca.DataDomain.RESIDUAL_ACT),
         },
         nodes=[
-            IRNode(kind=1, mg_dtype=0, inputs=["x", "w"], outputs=["y"], u=[m, n, k, 0, 0, 0, 0, 0], attrs={"node_id": "fuzz_lin0"}),
+            IRNode(kind=1, mg_dtype=0, inputs=["x", "w"], outputs=["y"], u=[m, n, k, 0, 0, 0, 0, 0], attrs=w_attrs),
         ],
     )
 
@@ -460,7 +477,7 @@ def _branch_graph_dp_and_lowerer_mutation(
     try:
         solved: SolvedTileGraph = compile_to_solved_tile_graph(g, node)
         for ename, edge in solved.edges.items():
-            if (v := classify_edge_state_violation(edge.state, edge_name=ename, is_weight=edge.is_weight)) is not None:
+            if (v := classify_edge_state_violation(edge.state, edge_name=ename, is_weight=edge.is_weight, allow_native_bf16_f32=(w_codec is None))) is not None:
                 wits.append(AntithesisWitness(
                     epoch, branch_id, seed, "compile_to_solved_tile_graph", node.sku_id,
                     mut_desc, v, f"edge={ename},nbytes={edge.nbytes},ops={[o.op_kind for o in solved.ops]}",
@@ -538,14 +555,14 @@ def _branch_dense_int8_lowerer_prohibition(
                 wits.append(AntithesisWitness(epoch, branch_id, seed, f"dense_int8_air:{lbl}", node.sku_id, mut_desc, "FORBIDDEN_DENSE_INT8_MATERIALIZED", f"m={m},n={n},k={k}"))
             except ValueError:
                 pass
-            fake_plan = ParetoTilePlan("probe_i8", 32, 32, 64, 2, 2, 1, False, 0, 0, 0, 1024, 32, 4, 16, 1.0, 1.0, True, 0, "mma", LoweringISA.APPLE_AIR_NAX_GEMM, "i8")
+            fake_plan = ParetoTilePlan("probe_i8", 32, 32, 64, 2, 2, 1, False, 0, 0, 0, 1024, 32, 4, 16, 1.0, 1.0, True, 0, "mma", LoweringISA.APPLE_NAX, "i8")
             try:
-                _ = EMITTERS[LoweringISA.APPLE_AIR_NAX_GEMM](pr, fake_plan, node)
+                _ = EMITTERS[LoweringISA.APPLE_NAX](pr, fake_plan, node)
                 wits.append(AntithesisWitness(epoch, branch_id, seed, f"dense_int8_nax_dispatch:{lbl}", node.sku_id, mut_desc, "FORBIDDEN_DENSE_INT8_MATERIALIZED", f"m={m},n={n},k={k}"))
             except ValueError:
                 pass
         else:
-            fake_plan = ParetoTilePlan("probe_sm_i8", 64, 64, 64, 2, 4, 1, False, 0, 0, 0, 4096, 64, 2, 16, 1.0, 1.0, True, 0, "mma", LoweringISA.SM120_TC_JIT_UNSPLIT, "i8")
+            fake_plan = ParetoTilePlan("probe_sm_i8", 64, 64, 64, 2, 4, 1, False, 0, 0, 0, 4096, 64, 2, 16, 1.0, 1.0, True, 0, "mma", LoweringISA.SM120_TC, "i8")
             try:
                 _ = lower_tc_gemm_to_sm120_cuda(pr, plan=fake_plan)
                 wits.append(AntithesisWitness(epoch, branch_id, seed, f"dense_int8_sm120:{lbl}", node.sku_id, mut_desc, "FORBIDDEN_DENSE_INT8_MATERIALIZED", f"m={m},n={n},k={k}"))

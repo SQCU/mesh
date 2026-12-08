@@ -20,7 +20,10 @@ from .abi_schema import (
     MG_OP_DRAFT_GATHER_GQA_BWD_CTX, MG_OP_DRAFT_GATHER_GQA_FWD,
     MG_OP_LM_HEAD_TOPK_CE_BWD, MG_OP_OPT_ADAMW, MG_OP_OPT_MUON_NS, ScaleFmt,
 )
-from .algebra import RED_SUM_F32, REGISTRY as ALGEBRA_REGISTRY
+from .algebra import (
+    MAX_COMBINE_IR, MIN_COMBINE_IR, ONLINE_LSE_COMBINE_IR, RED_SUM_F32, REGISTRY as ALGEBRA_REGISTRY,
+    SUM_COMBINE_IR, MonoidCombineIR, ScalarBinary, ScalarConst, ScalarVar,
+)
 from .basis_gauge_types import IDENTITY_BASIS, RAD_FWHT64_BASIS, OrthoBasis
 from .codec_algebra import (
     ATOM_FP32, ATOM_FP8_E4M3, ATOM_INT8, ATOM_WIRE_BF16, AtomKind,
@@ -45,7 +48,7 @@ from .tile_monoid_ir import (
     lift_matrix_scan_to_tile_ir, lift_paged_attention_to_tile_ir,
     lift_pointwise_to_tile_ir, lift_recurrent_carry_to_tile_ir,
     lift_repr_convert_to_tile_ir, lift_rms_norm_to_tile_ir, lift_rope_to_tile_ir,
-    lift_streaming_softmax_to_tile_ir, lift_transfer_to_tile_ir, sum_monoid,
+    lift_streaming_fold_to_tile_ir, lift_streaming_softmax_to_tile_ir, lift_transfer_to_tile_ir, sum_monoid,
 )
 
 FX_OP_OPAQUE_USE: int = 1004
@@ -90,6 +93,9 @@ _CANON_TARGETS: dict[Any, str] = {
     torch.nn.functional.scaled_dot_product_attention: "aten::scaled_dot_product_attention.default",
     torch.cat: "aten::cat.default", torch.transpose: "aten::transpose.int", torch.permute: "aten::permute.default",
     torch.zeros: "aten::zeros.default", torch.zeros_like: "aten::zeros_like.default",
+    torch.sum: "aten::sum.dim_IntList", torch.mean: "aten::mean.dim",
+    torch.amax: "aten::amax.default", torch.amin: "aten::amin.default",
+    torch.logsumexp: "aten::logsumexp.default",
 }
 if hasattr(torch.nn.functional, "rms_norm"):
     _CANON_TARGETS[torch.nn.functional.rms_norm] = "aten::rms_norm.default"
@@ -540,6 +546,35 @@ def _lift_sdpa(n: fx.Node, c: _LiftCtx) -> bool:
     c.nodes.append(IRNode(MG_OP_AIR_KERNEL, torch_to_mg_dtype(q_dt) if q_dt is not None else c.mg_dt, [m["q"].name, m["k"].name, m["v"].name], [n.name], [hq, hkv, sq, sk, dh, int(bool(m["is_causal"])), 0, 0], [sc, 0.0, 0.0, 0.0], region_id=c.region, branch_id=c.branch, attrs={"fx_node": n.name, "device": q_dev or c.dev, "attention_kind": "sdpa", "is_causal": bool(m["is_causal"]), "scale": sc}))
     return True
 
+_MEAN_COMBINE_IR = MonoidCombineIR(
+    SUM_COMBINE_IR.alg_class, ("acc",), (0.0,), (ScalarVar("x"),),
+    (ScalarBinary("add", ScalarVar("a_acc"), ScalarVar("b_acc")),),
+    (ScalarBinary("div", ScalarVar("acc"), ScalarBinary("max", ScalarVar("count_n"), ScalarConst(1.0))),),
+)
+
+
+def _lift_row_reduction(cir: MonoidCombineIR, tag: str) -> Callable[[fx.Node, _LiftCtx], bool]:
+    def _fn(n: fx.Node, c: _LiftCtx) -> bool:
+        if not n.args or not isinstance(x_a := n.args[0], fx.Node): return False
+        x_sh, x_dt, x_dev = node_meta_info(x_a)
+        if not x_sh or len(x_sh) < 2: return False
+        dim_raw = n.args[1] if len(n.args) > 1 else n.kwargs.get("dim", -1)
+        if isinstance(dim_raw, (list, tuple)):
+            if len(dim_raw) != 1: return False
+            dim_raw = dim_raw[0]
+        if not isinstance(dim_raw, int): return False
+        dim = dim_raw if dim_raw >= 0 else dim_raw + len(x_sh)
+        if dim != len(x_sh) - 1: return False
+        B = math.prod(x_sh[:-2]) if len(x_sh) >= 3 else 1
+        M, K = int(x_sh[-2]), int(x_sh[-1])
+        ia = TensorAtom.FP32 if x_dt == torch.float32 else TensorAtom.BF16
+        oa = TensorAtom.FP32 if c.dt == torch.float32 else TensorAtom.BF16
+        prog = lift_streaming_fold_to_tile_ir(cir, batch=B, m=M, k=K, atom=ia, out_atom=oa, name=f"{tag}_{n.name}")
+        c.nodes.append(IRNode(MG_OP_AIR_KERNEL, c.mg_dt, [x_a.name], [n.name], [B, M, K, 0, 0, 0, 0, 0], region_id=c.region, branch_id=c.branch, attrs={"fx_node": n.name, "torch_dtype": c.dt, "device": x_dev or c.dev, "tile_program": prog, "op_kind": "streaming_row_fold"}))
+        return True
+    return _fn
+
+
 def _lift_structural(kind: int, extra: Callable[[fx.Node], dict[str, Any]] | None = None) -> Callable[[fx.Node, _LiftCtx], bool]:
     def _fn(n: fx.Node, c: _LiftCtx) -> bool:
         inps: list[str | None] = []
@@ -677,9 +712,19 @@ _METHOD_LIFTERS: dict[str, Callable[[fx.Node, _LiftCtx], bool]] = {
     "tanh": _lift_unary_ew(_a.MG_EW_TANH), "sigmoid": _lift_unary_ew(_a.MG_EW_SIGMOID),
     "transpose": _lift_structural(_a.MG_OP_TRANSPOSE),
     "permute": _lift_structural(_a.MG_OP_TRANSPOSE, lambda n: {"permute": tuple(n.args[1:]) if len(n.args) > 1 else ()}),
+    "sum": _lift_row_reduction(SUM_COMBINE_IR, "sum"),
+    "mean": _lift_row_reduction(_MEAN_COMBINE_IR, "mean"),
+    "amax": _lift_row_reduction(MAX_COMBINE_IR, "amax"),
+    "amin": _lift_row_reduction(MIN_COMBINE_IR, "amin"),
+    "logsumexp": _lift_row_reduction(ONLINE_LSE_COMBINE_IR, "lse"),
 }
 _PREFIX_LIFTERS: tuple[tuple[str, Callable[[fx.Node, _LiftCtx], bool]], ...] = (
     ("aten::rms_norm", _lift_rms_norm), ("aten::sub", _lift_sub_or_rsub), ("aten::rsub", _lift_sub_or_rsub),
+    ("aten::sum", _lift_row_reduction(SUM_COMBINE_IR, "sum")),
+    ("aten::mean", _lift_row_reduction(_MEAN_COMBINE_IR, "mean")),
+    ("aten::amax", _lift_row_reduction(MAX_COMBINE_IR, "amax")),
+    ("aten::amin", _lift_row_reduction(MIN_COMBINE_IR, "amin")),
+    ("aten::logsumexp", _lift_row_reduction(ONLINE_LSE_COMBINE_IR, "lse")),
     ("aten::silu", _lift_unary_ew(_a.MG_EW_SILU)), ("aten::gelu", _lift_unary_ew(_a.MG_EW_GELU)),
     ("aten::relu", _lift_unary_ew(_a.MG_EW_RELU)), ("aten::tanh", _lift_unary_ew(_a.MG_EW_TANH)),
     ("aten::sigmoid", _lift_unary_ew(_a.MG_EW_SIGMOID)), ("aten::scaled_dot_product_attention", _lift_sdpa),
@@ -704,13 +749,8 @@ def lift_fx_to_mesh_ir(
     else: raise TypeError(f"Expected fx.Graph, fx.GraphModule, or ExportedProgram; got {type(graph).__name__}")
     values: dict[str, IRValue] = {}; nodes: list[IRNode] = []; fx_map: dict[str, fx.Node] = {}
     strided_views: dict[str, tuple[str, tuple[int, ...], tuple[int, ...] | None]] = {}
-    consumed: set[fx.Node] = set(); gated_by_mul: dict[fx.Node, tuple[fx.Node, fx.Node, fx.Node, int]] = {}
-    for fn in fx_graph.nodes:
-        if (m := match_gated_ffn_pattern(fn)) is not None and all(len(x.users) == 1 for x in m[4:]):
-            gated_by_mul[fn] = m[:4]; consumed.update(m[4:])
     for fn in fx_graph.nodes:
         fx_map[fn.name] = fn
-        if fn in consumed: continue
         shape, dt, dev = node_meta_info(fn)
         mg_dt, nbytes, reg, br = torch_to_mg_dtype(dt), shape_nbytes(shape, dt), int(fn.meta.get("region_id", 0)), int(fn.meta.get("branch_id", 0))
         def_expr, def_desc = _default_codec_for_torch_dtype(dt)
@@ -725,12 +765,6 @@ def lift_fx_to_mesh_ir(
             nodes.append(IRNode(opaque_op_kind, _a.MG_DTYPE_U32, esc, [], region_id=reg, branch_id=br, attrs={"fx_node": fn.name, "is_graph_output": True}))
             continue
         values[fn.name] = IRValue(fn.name, shape or (), mg_dt, nbytes, buf_kind=_a.MG_BUF_TRANSIENT, domain=DataDomain.RESIDUAL_ACT, codec_expr=def_expr, codec_descriptor=def_desc)
-        if fn in gated_by_mul:
-            gx, gw, uw, ak = gated_by_mul[fn]
-            x_sh, x_dt, x_dev, _ = node_meta_info_sym(gx); w_sh = node_meta_info(gw)[0]; scr = f"{fn.name}__up_scr"
-            values[scr] = IRValue(scr, shape or (), mg_dt, nbytes, buf_kind=_a.MG_BUF_TRANSIENT, domain=DataDomain.RESIDUAL_ACT, codec_expr=def_expr, codec_descriptor=def_desc)
-            nodes.append(IRNode(_a.MG_OP_GATE_UP_ACT, torch_to_mg_dtype(x_dt) if x_dt is not None else mg_dt, [gx.name, gw.name, uw.name], [fn.name, scr], [leading_m_from_dims(x_sh) if x_sh else 1, int(w_sh[0]) if (w_sh and len(w_sh) == 2) else (int(shape[-1]) if shape else 0), int(w_sh[1]) if (w_sh and len(w_sh) == 2) else (int(x_sh[-1]) if (x_sh and x_sh[-1] is not None) else 0), ak, 0, 0, 0, 0], region_id=reg, branch_id=br, attrs={"fx_node": fn.name, "torch_dtype": dt or x_dt, "device": x_dev or dev, "act_kind": "silu" if ak == 1 else "gelu"}))
-            continue
         ctx = _LiftCtx(mg_dt, dt, dev, shape, math.prod(shape) if shape else 0, reg, br, strided_views, values, nodes, root_gm)
         tname, matched = (target_name(fn.target) if fn.op == "call_function" else str(fn.target)), False
         if fn.op == "call_function":

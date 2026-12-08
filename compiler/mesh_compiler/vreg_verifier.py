@@ -21,6 +21,11 @@ class KernelLaunchContract:
     smem_bytes_fn: Callable[[Mapping[str, int]], int] | None = None
     min_ptr_align_bytes: int = 16
     divisibility_constraints: tuple[tuple[str, int], ...] = ()
+    launch_grid: tuple[int, int, int] | None = None
+    arg_schema: tuple[tuple[str, str, str], ...] = ()
+    scratch_overrides: tuple[tuple[str, str, int], ...] = ()
+    indirect_args_purpose: str = ""
+    flat_io_all_outputs: bool = False
 
     def __post_init__(self) -> None:
         if not self.kernel_name:
@@ -29,6 +34,10 @@ class KernelLaunchContract:
             len(self.required_block_dim) != 3 or any(int(d) <= 0 for d in self.required_block_dim)
         ):
             raise ValueError(f"required_block_dim must be 3 positive ints, got {self.required_block_dim!r}")
+        if self.launch_grid is not None and (
+            len(self.launch_grid) != 3 or any(int(d) <= 0 for d in self.launch_grid)
+        ):
+            raise ValueError(f"launch_grid must be 3 positive ints, got {self.launch_grid!r}")
         if int(self.min_smem_bytes) < 0:
             raise ValueError(f"min_smem_bytes must be >= 0, got {self.min_smem_bytes}")
         a = int(self.min_ptr_align_bytes)

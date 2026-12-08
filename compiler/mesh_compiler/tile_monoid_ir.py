@@ -10,10 +10,12 @@ from typing import Any, Callable, Mapping, Protocol, Sequence
 
 from .abi_schema import align_up_bytes
 from .algebra import (
-    ALG_C0_COMM, ALG_C1_LIFTED, ALG_C2_INTERVAL,
-    RED_AFFINE_SCAN_F32, RED_GUMBEL_MAX_F32, RED_MATRIX_SCAN_F32,
+    AFFINE_SCAN_COMBINE_IR, ALG_C0_COMM, ALG_C1_LIFTED, ALG_C2_INTERVAL,
+    GUMBEL_MAX_COMBINE_IR, MATRIX_SCAN_COMBINE_IR, ONLINE_LSE_COMBINE_IR,
+    ONLINE_SOFTMAX_COMBINE_IR, RED_AFFINE_SCAN_F32, RED_GUMBEL_MAX_F32, RED_MATRIX_SCAN_F32,
     RED_ONLINE_LSE_F32, RED_ONLINE_SOFTMAX_F32, RED_SUM_F32, RED_WELFORD_F32,
-    REGISTRY as ALGEBRA_REGISTRY, AlgebraicOp,
+    REGISTRY as ALGEBRA_REGISTRY, SUM_COMBINE_IR, WELFORD_COMBINE_IR, AlgebraicOp,
+    MonoidCombineIR, builtin_combine_ir,
 )
 from .basis_gauge_types import (
     IndirectMode, MonoidKind, ScanDirection, parse_indirect_mode,
@@ -171,25 +173,32 @@ class TensorType:
 class MonoidSpec:
     alg_op: AlgebraicOp; combine_kind: str; carrier_names: tuple[str, ...]; carrier_shapes: tuple[tuple[int, ...], ...]
     aux_bytes_per_row: int = 0; is_block_scalar_gain: bool = True; requires_rescaling: bool = False
-    alg_class = property(lambda self: int(self.alg_op.alg_class))
-    identity = property(lambda self: tuple(self.alg_op.identity))
-    is_associative = property(lambda self: self.alg_class in (ALG_C0_COMM, ALG_C1_LIFTED, ALG_C2_INTERVAL))
-    is_commutative = property(lambda self: self.alg_class in (ALG_C0_COMM, ALG_C1_LIFTED))
+    combine_ir: MonoidCombineIR | None = None
+    alg_class = property(lambda self: int(self.combine_ir.alg_class) if self.combine_ir is not None else int(self.alg_op.alg_class))
+    identity = property(lambda self: tuple(self.combine_ir.identities) if self.combine_ir is not None else tuple(self.alg_op.identity))
+    is_associative = property(lambda self: bool(self.combine_ir.is_associative) if self.combine_ir is not None else (self.alg_class in (ALG_C0_COMM, ALG_C1_LIFTED, ALG_C2_INTERVAL)))
+    is_commutative = property(lambda self: bool(self.combine_ir.is_commutative) if self.combine_ir is not None else (self.alg_class in (ALG_C0_COMM, ALG_C1_LIFTED)))
     requires_contiguous_intervals = property(lambda self: self.alg_class == ALG_C2_INTERVAL)
+    resolved_combine_ir = property(lambda self: self.combine_ir if self.combine_ir is not None else builtin_combine_ir(self.combine_kind))
 
-sum_monoid = lambda m, n: MonoidSpec(ALGEBRA_REGISTRY[RED_SUM_F32], "sum", ("acc",), ((m, n),), 0, True, False)
-online_softmax_monoid = lambda m, dv: MonoidSpec(ALGEBRA_REGISTRY[RED_ONLINE_SOFTMAX_F32], "online_softmax", ("row_max", "row_sum", "acc_o"), ((m,), (m,), (m, dv)), 8, True, True)
-online_lse_monoid = lambda m: MonoidSpec(ALGEBRA_REGISTRY[RED_ONLINE_LSE_F32], "online_lse", ("row_max", "row_sum"), ((m,), (m,)), 8, True, True)
-welford_monoid = lambda m: MonoidSpec(ALGEBRA_REGISTRY[RED_WELFORD_F32], "welford", ("count", "mean", "m2"), ((m,), (m,), (m,)), 12, True, False)
-gumbel_max_monoid = lambda m: MonoidSpec(ALGEBRA_REGISTRY[RED_GUMBEL_MAX_F32], "gumbel_max", ("key_max", "win_id", "lse"), ((m,), (m,), (m,)), 12, True, False)
+sum_monoid = lambda m, n: MonoidSpec(ALGEBRA_REGISTRY[RED_SUM_F32], "sum", ("acc",), ((m, n),), 0, True, False, SUM_COMBINE_IR)
+online_softmax_monoid = lambda m, dv: MonoidSpec(ALGEBRA_REGISTRY[RED_ONLINE_SOFTMAX_F32], "online_softmax", ("row_max", "row_sum", "acc_o"), ((m,), (m,), (m, dv)), 8, True, True, ONLINE_SOFTMAX_COMBINE_IR)
+online_lse_monoid = lambda m: MonoidSpec(ALGEBRA_REGISTRY[RED_ONLINE_LSE_F32], "online_lse", ("row_max", "row_sum"), ((m,), (m,)), 8, True, True, ONLINE_LSE_COMBINE_IR)
+welford_monoid = lambda m: MonoidSpec(ALGEBRA_REGISTRY[RED_WELFORD_F32], "welford", ("count", "mean", "m2"), ((m,), (m,), (m,)), 12, True, False, WELFORD_COMBINE_IR)
+gumbel_max_monoid = lambda m: MonoidSpec(ALGEBRA_REGISTRY[RED_GUMBEL_MAX_F32], "gumbel_max", ("key_max", "win_id", "lse"), ((m,), (m,), (m,)), 12, True, False, GUMBEL_MAX_COMBINE_IR)
 def affine_scan_monoid(d: int, *, is_block_scalar_gain: bool = True) -> MonoidSpec:
     sc = bool(is_block_scalar_gain)
-    return MonoidSpec(ALGEBRA_REGISTRY[RED_AFFINE_SCAN_F32], "affine_scan", ("decay", "state"), ((1,) if sc else (d,), (d,)), 4 if sc else int(d) * 4, sc, False)
+    return MonoidSpec(ALGEBRA_REGISTRY[RED_AFFINE_SCAN_F32], "affine_scan", ("decay", "state"), ((1,) if sc else (d,), (d,)), 4 if sc else int(d) * 4, sc, False, AFFINE_SCAN_COMBINE_IR)
 def matrix_scan_monoid(d_k: int, d_v: int, wy_rank: int | None = None) -> MonoidSpec:
     dk, dv = int(d_k), int(d_v)
     if wy_rank is not None and int(wy_rank) > 0:
-        rk = int(wy_rank); return MonoidSpec(ALGEBRA_REGISTRY[RED_MATRIX_SCAN_F32], "matrix_scan", ("wy_w", "wy_y", "state"), ((dk, rk), (dk, rk), (dk, dv)), 2 * rk * dk * 4, False, False)
-    return MonoidSpec(ALGEBRA_REGISTRY[RED_MATRIX_SCAN_F32], "matrix_scan", ("transition", "state"), ((dk, dk), (dk, dv)), dk * dk * 4, False, False)
+        rk = int(wy_rank); return MonoidSpec(ALGEBRA_REGISTRY[RED_MATRIX_SCAN_F32], "matrix_scan", ("wy_w", "wy_y", "state"), ((dk, rk), (dk, rk), (dk, dv)), 2 * rk * dk * 4, False, False, MATRIX_SCAN_COMBINE_IR)
+    return MonoidSpec(ALGEBRA_REGISTRY[RED_MATRIX_SCAN_F32], "matrix_scan", ("transition", "state"), ((dk, dk), (dk, dv)), dk * dk * 4, False, False, MATRIX_SCAN_COMBINE_IR)
+def custom_monoid(combine_ir: MonoidCombineIR, m: int, *, dv: int = 0, name: str = "custom_stream") -> MonoidSpec:
+    base_op = ALGEBRA_REGISTRY[RED_AFFINE_SCAN_F32 if combine_ir.alg_class == ALG_C2_INTERVAL else (RED_ONLINE_SOFTMAX_F32 if combine_ir.has_vector_carrier else (RED_ONLINE_LSE_F32 if combine_ir.alg_class == ALG_C1_LIFTED else RED_SUM_F32))]
+    cnames = (*combine_ir.scalar_carriers, *((combine_ir.vector_carrier_name,) if combine_ir.has_vector_carrier else ()))
+    cshapes = (*(((m,),) * len(combine_ir.scalar_carriers)), *((((m, max(1, int(dv))),) if combine_ir.has_vector_carrier else ())))
+    return MonoidSpec(base_op, name, cnames, cshapes, combine_ir.scalar_carrier_bytes, True, combine_ir.requires_rescaling, combine_ir)
 
 # 2. Affine Guard, IR Nodes, LoweringISA (19 Backends), & Program Container
 
@@ -243,13 +252,13 @@ class EpilogueNode:
     ortho_transform = property(lambda self: dict(self.params).get("ortho_transform", None))
 
 class LoweringISA(str, Enum):
-    """Closed backend ISA sum type indexed by ``EMITTERS[plan.lowering_isa]``."""
-    APPLE_AIR_NAX_GEMM = "apple_air_nax_gemm"; APPLE_AIR_NAX_ATTN = "apple_air_nax_attn"
-    APPLE_AIR_C2_CHUNKED = "apple_air_c2_chunked"; APPLE_AIR_SIMT = "apple_air_simt"
-    APPLE_ANE = "apple_ane"; APPLE_SME2 = "apple_sme2"
-    SM120_TC_JIT_UNSPLIT = "sm120_tc_jit_unsplit"; SM120_TC_JIT_SPLITK = "sm120_tc_jit_splitk"
-    SM120_TC_FA = "sm120_tc_fa"; SM120_TC_SPLITKV_FA = "sm120_tc_splitkv_fa"
-    SM120_C2_CHUNKED = "sm120_c2_chunked"; SM120_SIMT_JIT = "sm120_simt_jit"
+    """Pure hardware execution target sum type (zero algorithm/template cross-products)."""
+    APPLE_NAX = "apple_nax"
+    APPLE_SIMT = "apple_simt"
+    APPLE_ANE = "apple_ane"
+    APPLE_SME2 = "apple_sme2"
+    SM120_TC = "sm120_tc"
+    SM120_SIMT = "sm120_simt"
 
 @dataclass(frozen=True)
 class ParetoTilePlan:
@@ -257,7 +266,7 @@ class ParetoTilePlan:
     q_in_regs: bool; swizzle_bits: int; swizzle_base: int; swizzle_shift: int; sram_bytes: int
     est_regs_per_thread: int; active_tgs_per_cu: int; total_tgs: int; arithmetic_intensity: float
     est_us: float; uses_hw_oob_zero: bool; bank_conflict_degree: int = 1; exec_mode: str = "mma"
-    lowering_isa: LoweringISA = LoweringISA.SM120_TC_JIT_UNSPLIT; exec_codomain: str = "bf16"; lut_sram_bytes: int = 0
+    lowering_isa: LoweringISA = LoweringISA.SM120_TC; exec_codomain: str = "bf16"; lut_sram_bytes: int = 0
     warp_grid: tuple[int, int] = (0, 0); vector_lanes: int = 0; use_vec_4sg: bool = False
     sync_contract: InterDieSyncContract = InterDieSyncContract()
     use_tg_cache: bool = False; vec_pub: bool = False; full_dv_resident: bool = True
@@ -266,23 +275,25 @@ class ParetoTilePlan:
     def workspace_demands(
         self, op_step: int, op_id: str, *, batch: int = 1, m: int = 0, n: int = 0,
         d_state: int = 0, head_dim: int = 0, q_len: int = 0,
+        prog: TileMonoidProgram | None = None,
         needs_gate_up_scratch: bool = False, needs_fa4_lse_scratch: bool = False,
         is_attention: bool = False, sparse_max_tasks: int = 0,
         sparse_x_perm_bytes: int = 0, sparse_sa_perm_bytes: int = 0, align_bytes: int = 256,
     ) -> tuple[Any, ...]:
-        """Declare exact symbolic page-table workspace demands for this plan (no private allocators)."""
+        """Declare exact symbolic page-table workspace demands from structural fold/carrier algebra."""
         from .page_table_ir import OpScratchSpec
         isa, b, sf = self.lowering_isa, max(1, int(batch)), max(1, int(self.split_factor))
         eff_q, eff_hd = (q_len if q_len > 0 else m), (head_dim if head_dim > 0 else n)
-        split_kv = isa in (LoweringISA.SM120_TC_SPLITKV_FA, LoweringISA.APPLE_AIR_NAX_ATTN) or (isa is LoweringISA.APPLE_AIR_SIMT and (is_attention or (m <= 0 and n <= 0 and q_len > 0 and head_dim > 0)))
-        split_k = isa in (LoweringISA.SM120_TC_JIT_SPLITK, LoweringISA.APPLE_AIR_NAX_GEMM)
-        c2_chunk = isa in (LoweringISA.SM120_C2_CHUNKED, LoweringISA.APPLE_AIR_C2_CHUNKED) and sf > 1 and d_state > 0
+        has_two_c = prog.is_two_contract_stream if prog is not None else is_attention
+        is_c2 = prog.is_interval_scan if prog is not None else (d_state > 0 and isa in (LoweringISA.APPLE_SIMT, LoweringISA.SM120_SIMT))
+        is_single_c = (prog.has_contraction and not has_two_c) if prog is not None else (not is_attention and not is_c2 and isa in (LoweringISA.APPLE_NAX, LoweringISA.SM120_TC))
+        is_c1_row = (prog is not None and not prog.has_contraction and prog.monoid.alg_class == ALG_C1_LIFTED)
         rules = (
-            (split_k and sf > 1 and m > 0 and n > 0, "splitk_partial", b * sf * m * n * 4),
-            (c2_chunk, "c2_chunk_a", b * sf * d_state * 4),
-            (c2_chunk, "c2_chunk_b", b * sf * d_state * 4),
-            (split_kv and sf > 1 and eff_q > 0 and eff_hd > 0, "splitkv_partial", b * sf * eff_q * eff_hd * 4),
-            (split_kv and sf > 1 and eff_q > 0 and eff_hd > 0, "splitkv_lse", b * sf * eff_q * 4),
+            (is_single_c and sf > 1 and m > 0 and n > 0, "splitk_partial", b * sf * m * n * 4),
+            (is_c2 and sf > 1 and d_state > 0, "c2_chunk_a", b * sf * d_state * 4),
+            (is_c2 and sf > 1 and d_state > 0, "c2_chunk_b", b * sf * d_state * 4),
+            (has_two_c and sf > 1 and eff_q > 0 and eff_hd > 0, "splitkv_partial", b * sf * eff_q * eff_hd * 4),
+            ((has_two_c or is_c1_row) and sf > 1 and eff_q > 0, "splitkv_lse", b * sf * eff_q * max(4, prog.monoid.resolved_combine_ir.scalar_carrier_bytes if prog is not None else 4)),
             (needs_gate_up_scratch and m > 0 and n > 0, "gate_up_scratch", b * m * n * 2),
             (needs_fa4_lse_scratch and eff_q > 0, "fa4_lse", b * eff_q * 4),
             (sparse_max_tasks > 0, "sparse_tile_tasks", max(1, int(sparse_max_tasks)) * 16),
@@ -343,15 +354,27 @@ class TileMonoidProgram:
     source_contract: Any = None
     monoid = property(lambda self: self.fold.monoid)
     outputs = property(lambda self: (self.epilogue.out_type,) if self.epilogue.out_type is not None else ())
+    contracts = property(lambda self: tuple(n for n in self.fold.body if isinstance(n, ContractNode)))
+    maps = property(lambda self: tuple(n for n in self.fold.body if isinstance(n, MapCoordNode)))
+    has_contraction = property(lambda self: any(isinstance(n, ContractNode) for n in self.fold.body))
+    is_two_contract_stream = property(
+        lambda self: (
+            (sum(isinstance(n, ContractNode) for n in self.fold.body) >= 2 and self.fold.monoid.resolved_combine_ir.has_vector_carrier)
+            or (self.fold.monoid.resolved_combine_ir.has_vector_carrier and len(self.inputs) >= 3)
+            or (str(dict(self.metadata).get("ad_phase", "")).strip().lower() == "bwd" and len(self.inputs) >= 3 and self.fold.monoid.resolved_combine_ir.has_vector_carrier)
+        )
+    )
+    is_interval_scan = property(lambda self: (not self.has_contraction) and self.fold.monoid.alg_class == ALG_C2_INTERVAL)
+    is_elementwise_map = property(lambda self: (not self.has_contraction) and self.fold.monoid.combine_kind == "overwrite")
+    is_c1_row_fold = property(lambda self: (not self.has_contraction) and self.fold.monoid.alg_class == ALG_C1_LIFTED)
 
 # 3. Direct Lifters into TileMonoidProgram
 
 _ATOM_BYTES = {TensorAtom.BF16: 2, TensorAtom.FP8_E4M3: 1, TensorAtom.INT8_SYM: 1, TensorAtom.INT4_SYM: 1, TensorAtom.NVFP4_E2M1: 1, TensorAtom.FP32: 4}
 _ATOM_BPE = {TensorAtom.BF16: 2.0, TensorAtom.FP8_E4M3: 1.0, TensorAtom.INT8_SYM: 1.0, TensorAtom.INT4_SYM: 0.5, TensorAtom.NVFP4_E2M1: 0.5, TensorAtom.FP32: 4.0}
 _CODOMAIN_TO_ATOM = {"bf16": TensorAtom.BF16, "f32": TensorAtom.FP32, "fp32": TensorAtom.FP32, "fp8": TensorAtom.FP8_E4M3, "fp8_e4m3": TensorAtom.FP8_E4M3, "i8": TensorAtom.INT8_SYM, "int8": TensorAtom.INT8_SYM, "i6": TensorAtom.INT8_SYM, "int6": TensorAtom.INT8_SYM, "i4": TensorAtom.INT4_SYM, "int4": TensorAtom.INT4_SYM, "fp4": TensorAtom.NVFP4_E2M1, "nvfp4": TensorAtom.NVFP4_E2M1}
-_BINARY_POINTWISE_OPS = frozenset({"add", "sub", "mul", "swiglu", "geglu", "add_scale", "res_scale", "mul_slice"})
-_NONLIN_POINTWISE_OPS = frozenset({"silu", "gelu", "swiglu", "geglu", "sigmoid", "tanh", "softcap"})
-_SIMT_TILE_KINDS = frozenset({"rms_norm", "pointwise", "rope", "repr_convert", "recurrent_carry"})
+_BINARY_POINTWISE_OPS = frozenset({"add", "sub", "mul", "div", "max", "min", "swiglu", "geglu", "add_scale", "res_scale", "mul_slice"})
+_NONLIN_POINTWISE_OPS = frozenset({"silu", "gelu", "swiglu", "geglu", "sigmoid", "tanh", "softcap", "exp", "log", "sqrt", "rsqrt"})
 _INTERNAL_LIFT_ATTR_KEYS = frozenset({"contract", "tile_program", "streaming_softmax", "streaming_softmax_splitkv", "indirect_domain", "dual_view_kv", "dual_view_morphism", "collective_spec", "weight_codec", "kv_codec", "codec_expr", "selected_plan", "solver_plan", "pareto_frontier", "ops", "epilogue_ops", "epilogue_op_kinds"})
 
 def _row_major_layout(shape: tuple[int, ...], atom: TensorAtom) -> LayoutMorphism:
@@ -370,6 +393,36 @@ def _stratum_pair_hw_operand(a: TensorAtom, b: TensorAtom) -> HwOperand:
 
 _overwrite_monoid = lambda m, n: MonoidSpec(ALGEBRA_REGISTRY[RED_SUM_F32], "overwrite", ("out",), ((m, n),), 0, True, False)
 _uniform_tensor = lambda name, shape, atom, basis="id": TensorType(name, shape, MixedTensorDomain.uniform(shape[-1], atom, basis=basis), _row_major_layout(shape, atom))
+
+def lift_streaming_fold_to_tile_ir(
+    combine_ir: MonoidCombineIR, *, batch: int, m: int, k: int,
+    d_k: int = 0, d_v: int = 0, atom: TensorAtom = TensorAtom.BF16,
+    out_atom: TensorAtom | None = None, scale: float = 1.0, softcap: float = 0.0,
+    causal: bool = False, causal_diag: int = 1, window_size: int = 0,
+    fp_contract: FpContract = FpContract.FMA_FUSED, name: str | None = None,
+) -> TileMonoidProgram:
+    """General lifter for ANY streaming C0/C1/C2 fold (0-contract row fold or 2-contract streaming fold)."""
+    B, M, K = max(1, int(batch)), max(1, int(m)), max(1, int(k))
+    ia, oa = validate_library_compute_atom(atom), validate_library_compute_atom(out_atom or atom)
+    if combine_ir.has_vector_carrier:
+        Dk, Dv = max(1, int(d_k)), max(1, int(d_v))
+        tQ, tK, tV = _uniform_tensor("Q", (B, M, Dk), ia), _uniform_tensor("K", (B, K, Dk), ia), _uniform_tensor("V", (B, K, Dv), ia)
+        tP, tO = _uniform_tensor("P", (B, M, K), ia), _uniform_tensor("O", (B, M, Dv), oa)
+        g = AffineGuard.combine(AffineGuard.bounds(K), *([AffineGuard.causal(int(causal_diag))] if causal else ()), *([AffineGuard.window(int(window_size))] if int(window_size) > 0 else ()))
+        smod = MapCoordNode("S_mod", "S_qk", ("q_idx", "k_idx"), "score_mod", (("scale", float(scale)), ("softcap", float(softcap)), ("causal", bool(causal)), ("causal_diag", int(causal_diag)), ("window_size", int(window_size))), g, fp_contract)
+        mon = custom_monoid(combine_ir, M, dv=Dv, name="custom_stream_2c")
+        fold = MonoidFoldNode("stream_fold", "k_blk", K, 64, mon, (ContractNode("S_qk", tQ, tK, M, K, Dk, fp_contract=fp_contract), smod, ContractNode("O_pv", tP, tV, M, Dv, K, fp_contract=fp_contract)))
+        ep = EpilogueNode("stream_finalize", mon.carrier_names, "stream_finalize", (), tO)
+        meta = (("D_k", Dk), ("D_v", Dv), ("causal", bool(causal)), ("causal_diag", int(causal_diag)), ("window_size", int(window_size)), ("softcap", float(softcap)), ("scale", float(scale)))
+        return TileMonoidProgram(name or f"stream2c_b{B}_m{M}_k{K}_d{Dk}x{Dv}", "streaming_fold", B, M, Dv, K, (tQ, tK, tV), fold, ep, metadata=meta)
+    tX = _uniform_tensor("X", (B, M, K), ia)
+    n_out = max(1, len(combine_ir.finalize_exprs))
+    tO = _uniform_tensor("O", (B, M) if n_out == 1 else (B, M, n_out), oa)
+    mon = custom_monoid(combine_ir, M, name="custom_row_fold")
+    fold = MonoidFoldNode("row_fold", "k_blk", K, min(64, K), mon, (MapCoordNode("row_step", "X", ("row_idx", "k_idx"), "row_fold_step", (("scale", float(scale)),), AffineGuard.bounds(K), fp_contract),))
+    ep = EpilogueNode("row_finalize", mon.carrier_names, "row_finalize", (), tO)
+    return TileMonoidProgram(name or f"rowfold_b{B}_m{M}_k{K}", "streaming_row_fold", B, M, n_out, K, (tX,), fold, ep, metadata=(("K", K), ("num_outputs", n_out), ("scale", float(scale))))
+
 
 def lift_streaming_softmax_to_tile_ir(sc: StreamingSoftmaxContract, *, fp_contract: FpContract = FpContract.FMA_FUSED) -> TileMonoidProgram:
     B, Q, KV, Dk, Dv = max(1, int(sc.total_batch)), int(sc.Q_len), int(sc.KV_len), int(sc.D_k), int(sc.D_v)
@@ -624,10 +677,10 @@ def _solve_monoid_split_factor(prog: TileMonoidProgram, node: NodeArch, bm: int,
     if not mon.is_associative or meta.get("sym_upper_mirror", False) or meta.get("save_lse", False): return 1
     ncus, tgt = max(1, int(node.total_cus)), max(1, int(node.total_cus)) * max(1, min(2, int(node.primary_cu.max_resident_tgs_per_cu)))
     dlen, mchk = prog.fold.domain_extent, max(256, bk * 4)
-    if mon.combine_kind == "online_softmax" and mon.requires_rescaling:
+    if prog.is_two_contract_stream:
         btgs = prog.batch * math.ceil(prog.m / max(1, bm))
         if int(meta.get("window_size", 0)) > 0: dlen = min(dlen, int(meta["window_size"]))
-    elif mon.alg_class == ALG_C0_COMM and mon.combine_kind == "sum": btgs = prog.batch * math.ceil(prog.m / max(1, bm)) * math.ceil(prog.n / max(1, bn))
+    elif mon.alg_class == ALG_C0_COMM and prog.has_contraction: btgs = prog.batch * math.ceil(prog.m / max(1, bm)) * math.ceil(prog.n / max(1, bn))
     elif mon.alg_class in (ALG_C1_LIFTED, ALG_C2_INTERVAL): btgs = prog.batch * math.ceil(prog.m / max(1, bm))
     else: return 1
     max_s = min(16, max(1, dlen // mchk))
@@ -694,11 +747,11 @@ def pass_solve_sram_swizzle(prog: TileMonoidProgram, node: NodeArch) -> TileMono
     cu, p, meta = node.primary_cu, prog.selected_plan, dict(prog.metadata)
     bm, bn, bk = (p.bm, p.bn, p.bk) if p else (64, 64, 64)
     dk_m, dv_m = int(meta.get("D_k", bk)), int(meta.get("D_v", bn))
-    is_attn = prog.monoid.requires_rescaling and prog.monoid.combine_kind == "online_softmax"
+    is_2c = prog.is_two_contract_stream
     cnodes, existing, out = [n for n in prog.fold.body if isinstance(n, ContractNode)], dict(prog.sram_layouts), []
     for idx, inp in enumerate(prog.inputs):
         bpe = max(1, int(math.ceil(_domain_avg_bpe(inp.domain))))
-        if is_attn: rows, cols = (bm, int(inp.shape[-1]) if inp.shape else dk_m) if idx == 0 else (bk, int(inp.shape[-1]) if inp.shape else (dk_m if idx == 1 else dv_m))
+        if is_2c: rows, cols = (bm, int(inp.shape[-1]) if inp.shape else dk_m) if idx == 0 else (bk, int(inp.shape[-1]) if inp.shape else (dk_m if idx == 1 else dv_m))
         elif cnodes:
             c0 = cnodes[0]
             if inp == c0.lhs or (idx == 0 and inp != c0.rhs): rows, cols = bm, bk
@@ -724,7 +777,7 @@ def pass_elaborate_uniformity_and_lifetimes(prog: TileMonoidProgram, node: NodeA
     a_ops = [AsyncOp("async_load", t, uses_hw_oob_zero=hw_oob) for t in toks] + [AsyncOp("await_token", t, uses_hw_oob_zero=hw_oob) for t in toks]
     verify_linear_tokens(a_ops)
     mon = prog.monoid
-    if mon.requires_rescaling and mon.combine_kind == "online_softmax":
+    if prog.is_two_contract_stream:
         sb = max(256, (bm * bk * 4) // max(1, cu.warp_size))
         al = [AliasSlice("reg", "acc_s_f32", 0, sb, 0, 2), AliasSlice("reg", "rP_packed", 0, sb // 2, 2, 4), AliasSlice("reg", "acc_o_f32", sb, sb * 2, 0, 5)]
         if p and p.q_in_regs:
@@ -751,8 +804,8 @@ from .codec_micro_ir import (
     CodecTransducerSpec, describe_transducer_footprint, lift_domain_to_codec_expr, lower_codec_to_transducer,
 )
 
-def _effective_contraction_codec(prog: TileMonoidProgram, is_attn: bool) -> Any:
-    if is_attn:
+def _effective_contraction_codec(prog: TileMonoidProgram, is_2c: bool) -> Any:
+    if is_2c:
         return prog.kv_codec
     if prog.weight_codec is not None:
         return prog.weight_codec
@@ -793,9 +846,9 @@ def resolve_canonical_epilogue(prog: TileMonoidProgram, epilogue_expr: Any = Non
     raw_ops = [x for src in (ep.get("ops"), ep.get("epilogue_ops"), ep.get("epilogue_op_kinds"), meta.get("epilogue_ops"), meta.get("epilogue_op_kinds")) if src for x in (src if isinstance(src, (tuple, list)) else (src,))]
     op_kinds = tuple(dict.fromkeys(k for item in raw_ops if (k := str(getattr(item, "expr_kind", item) or "").strip().lower())))
     _al = lambda d: float(d["alpha"]) if d.get("alpha") is not None else (float(d["scale"]) if d.get("scale") is not None else 1.0)
-    if prog.monoid.combine_kind == "online_softmax":
+    if prog.is_two_contract_stream or prog.is_c1_row_fold or (not prog.has_contraction and not prog.is_elementwise_map and not prog.is_interval_scan):
         alpha, softcap = _al(ep), float(ep.get("softcap", 0.0) or 0.0)
-    elif prog.kind == "pointwise":
+    elif prog.is_elementwise_map:
         alpha, softcap = 1.0, 0.0
     else:
         alpha = ep_a if (ep_a := _al(ep)) != 1.0 else _al(meta)
@@ -914,11 +967,11 @@ def _evaluate_candidate_plan(
     is_ane, is_sme2 = lowering_isa is LoweringISA.APPLE_ANE, lowering_isa is LoweringISA.APPLE_SME2
     is_offload, threads = (is_ane or is_sme2), num_subgroups * cu.warp_size
     if threads > cu.max_threads_per_tg or threads <= 0: return None
-    mon, cnodes = prog.monoid, [n for n in prog.fold.body if isinstance(n, ContractNode)]
-    has_c, is_attn = bool(cnodes), ((mon.requires_rescaling and mon.combine_kind == "online_softmax" and len(prog.inputs) >= 3) or (prog.kind in ("online_softmax_bwd", "flash_attn_bwd") and len(prog.inputs) >= 3))
-    is_c2, is_simt = (not has_c) and mon.alg_class == ALG_C2_INTERVAL and mon.combine_kind == "affine_scan", (not has_c) and (prog.kind in _SIMT_TILE_KINDS)
+    mon, cnodes = prog.monoid, prog.contracts
+    has_c, is_2c = bool(cnodes), prog.is_two_contract_stream
+    is_c2, is_elem_map = prog.is_interval_scan, prog.is_elementwise_map
     sops = cnodes[0].stratum_ops if (cnodes and cnodes[0].stratum_ops) else ()
-    ac, skip_fwht = _effective_contraction_codec(prog, is_attn), bool(dict(prog.metadata).get("skip_fwht", False))
+    ac, skip_fwht = _effective_contraction_codec(prog, is_2c), bool(dict(prog.metadata).get("skip_fwht", False))
     if transducer is None and ac is not None:
         transducer = lower_codec_to_transducer(ac, int(prog.k), node, skip_fwht=skip_fwht)
     exec_cd = str(exec_codomain_override).strip().lower() if exec_codomain_override else (
@@ -928,15 +981,15 @@ def _evaluate_candidate_plan(
         chw_ref = _CODOMAIN_TO_HW_OPERAND.get(exec_cd, HwOperand.BF16)
         ref = cu.mma_for(chw_ref) or next((s.mma_spec for s in sops if s.mma_spec is not None), None) or cu.mma_for(HwOperand.BF16)
         if ref is None or bm < ref.tile_m or bn < ref.tile_n: return None
-        if (not is_apple) and (not is_attn) and (bk < ref.tile_k or (bk % ref.tile_k) != 0): return None
+        if (not is_apple) and (not is_2c) and (bk < ref.tile_k or (bk % ref.tile_k) != 0): return None
     warp_grid: tuple[int, int] = (0, 0)
     if (not is_apple) and exec_mode == "mma" and not is_offload:
         if (wg_sm := _solve_sm120_warp_grid(bm, bn, num_subgroups)) is None:
-            if lowering_isa in (LoweringISA.SM120_TC_JIT_UNSPLIT, LoweringISA.SM120_TC_JIT_SPLITK): return None
+            if lowering_isa is LoweringISA.SM120_TC and not is_2c: return None
             warp_grid = (num_subgroups, 1)
         else: warp_grid = wg_sm
     use_vec_4sg, vector_lanes = False, 0
-    if prog.kind == "repr_convert":
+    if is_elem_map and any(m.expr_kind == "repr_convert" for m in prog.maps):
         src_a = prog.inputs[0].primary_atom if prog.inputs else TensorAtom.BF16
         dst_a = prog.epilogue.out_type.primary_atom if prog.epilogue.out_type is not None else src_a
         use_vec_4sg = src_a == TensorAtom.BF16 and dst_a == TensorAtom.BF16 and not bool(dict(prog.metadata).get("needs_gauge", False)) and (int(prog.n) % 64) == 0 and int(num_subgroups) >= 4
@@ -946,22 +999,20 @@ def _evaluate_candidate_plan(
     c_dec_ops = transducer.decode_alu_ops if transducer is not None else 0.0
     fp_contract = None
     vec_pub, full_dv_resident = False, True
-    if is_attn:
-        m = dict(prog.metadata); dk, dv = int(m.get("D_k", 128)), int(m.get("D_v", 128))
+    if is_2c:
+        m = dict(prog.metadata); dk, dv = int(m.get("D_k", cnodes[0].k if cnodes else 128)), int(m.get("D_v", prog.n))
         qb, kb, vb = _domain_avg_bpe(prog.inputs[0].domain), (c_bpe if transducer else _domain_avg_bpe(prog.inputs[1].domain)), (c_bpe if transducer else _domain_avg_bpe(prog.inputs[2].domain))
-        ar = max(16, mon.aux_bytes_per_row * 2)
+        ar = max(16, mon.resolved_combine_ir.scalar_carrier_bytes * 2)
         sram_b = (bm * bk * 6 + bm * ar + 256 + lut_b) if is_apple else ((0 if q_in_regs else int(math.ceil(bm * dk * qb))) + int(math.ceil(stages * bk * (dk * kb + dv * vb))) + bm * ar + stages * 8 + lut_b)
         est_regs, swz_row = min(cu.max_regs_per_thread + 64, math.ceil((bm * dv) / threads) + math.ceil((bm * bk) / threads) + (math.ceil((bm * dk * qb / 4.0) / threads) if q_in_regs else 0) + 40), max(32, int(math.ceil(dk * max(0.25, kb))))
         full_dv_resident = (bn >= dv) and (dv <= 128) and (sram_b <= cu.usable_sram_bytes)
     elif is_c2: sram_b, est_regs, swz_row = lut_b, 24, 64
-    elif is_simt:
-        nf = bool(dict(prog.metadata).get("needs_fwht", False))
-        tg_cache_b = (int(prog.k if prog.kind == "rms_norm" else prog.n) * 4) if use_tg_cache else 0
-        sram_b, est_regs, swz_row = ((num_subgroups * 16 if prog.kind == "rms_norm" else (threads * 4 if nf else 0)) + tg_cache_b + lut_b), (32 if (prog.kind == "rms_norm" or nf) else 24), 64
     elif not has_c:
-        ib = sum(_domain_avg_bpe(i.domain) for i in prog.inputs) or 2.0
-        sram_b = int(math.ceil(stages * bm * min(bk, 64) * ib) + bm * max(16, mon.aux_bytes_per_row) + stages * 8) + lut_b
-        est_regs, swz_row = min(cu.max_regs_per_thread + 32, max(24, math.ceil((bm * max(4, mon.aux_bytes_per_row) / 4.0) / threads) + 32)), max(32, int(math.ceil(min(bk, 64) * ib)))
+        nf = bool(dict(prog.metadata).get("needs_fwht", False))
+        has_row_red = (not is_elem_map)
+        tg_cache_b = (int(prog.k if has_row_red else prog.n) * 4) if use_tg_cache else 0
+        aux_b = (bm * max(16, mon.resolved_combine_ir.scalar_carrier_bytes)) if prog.is_c1_row_fold else (num_subgroups * 16 if has_row_red else (threads * 4 if nf else 0))
+        sram_b, est_regs, swz_row = (aux_b + tg_cache_b + lut_b), (32 if (has_row_red or nf) else 24), 64
     elif is_offload: sram_b, est_regs, swz_row = 0, 0, 64
     else:
         ab = _domain_avg_bpe(prog.inputs[0].domain)
@@ -970,7 +1021,7 @@ def _evaluate_candidate_plan(
             transducer, exec_codomain=exec_cd, exec_mode=exec_mode, bm=bm, bn=bn, bk=bk, stages=stages, nsg=num_subgroups,
             m=int(prog.m), n=int(prog.n), k=int(prog.k), node=node,
             direct_ring_publish=bool(dict(prog.metadata).get("direct_ring_publish", False)),
-            is_apple_nax=(lowering_isa is LoweringISA.APPLE_AIR_NAX_GEMM), ab_bpe=ab, bb_bpe=bb,
+            is_apple_nax=(lowering_isa is LoweringISA.APPLE_NAX), ab_bpe=ab, bb_bpe=bb,
         )
         if fp_contract is None: return None
         sram_b, est_regs, c_dec_ops, lut_b, vec_pub = fp_contract.sram_bytes, fp_contract.est_regs, fp_contract.decode_alu_ops, fp_contract.lut_sram_bytes, fp_contract.vec_pub
@@ -980,16 +1031,16 @@ def _evaluate_candidate_plan(
     active_tgs = max(1, min(cu.max_resident_tgs_per_cu, cu.usable_sram_bytes // max(1, sram_b), cu.reg_file_words // max(1, threads * math.ceil(est_regs / rg) * rg), cu.max_warps_per_cu // max(1, num_subgroups)))
     sp = int(split_override) if split_override is not None else _solve_monoid_split_factor(prog, node, bm, bn, bk)
     alu_tf = max(0.1, node.alu_f32_tflops)
-    apple_nax = lowering_isa in (LoweringISA.APPLE_AIR_NAX_GEMM, LoweringISA.APPLE_AIR_NAX_ATTN)
+    apple_nax = lowering_isa is LoweringISA.APPLE_NAX
     nax_subtiles = float(bm * bn) / max(1.0, float(num_subgroups * 1024)) if apple_nax else 1.0
     nax_ilp = min(2.0, max(1.0, nax_subtiles)) if apple_nax else 1.0
     reg_press = 1.0 if (not apple_nax or est_regs <= 0.75 * cu.max_regs_per_thread) else max(0.55, 1.0 - 2.0 * (est_regs / float(cu.max_regs_per_thread) - 0.75))
-    pipe_eff = ((0.84 + 0.11 * min(1.0, max(0.0, nax_subtiles - 1.0))) * reg_press) if (apple_nax and not is_attn) else (0.92 if apple_nax else (min(1.0, 0.72 + 0.08 * min(stages, 4)) if exec_mode == "mma" else 0.92))
+    pipe_eff = ((0.84 + 0.11 * min(1.0, max(0.0, nax_subtiles - 1.0))) * reg_press) if (apple_nax and not is_2c) else (0.92 if apple_nax else (min(1.0, 0.72 + 0.08 * min(stages, 4)) if exec_mode == "mma" else 0.92))
     if is_c2: total_tgs = prog.batch * math.ceil(max(1, prog.n) / threads) * sp
-    elif is_simt:
+    elif is_2c or (not has_c and not is_elem_map): total_tgs = prog.batch * math.ceil(prog.m / max(1, bm)) * sp
+    elif is_elem_map:
         te = prog.batch * prog.m * prog.n
-        total_tgs = prog.batch * math.ceil(prog.m / max(1, bm)) if prog.kind == "rms_norm" else (max(prog.batch * math.ceil(prog.m / max(1, bm)), math.ceil(te / max(1, threads * 2))) if prog.kind == "rope" else math.ceil(te / max(64, threads * 4)))
-    elif is_attn or not has_c: total_tgs = prog.batch * math.ceil(prog.m / bm) * sp
+        total_tgs = math.ceil(te / max(64, threads * 4))
     else:
         mr_t = fp_contract.radix_spec if fp_contract is not None else None
         lm_t, ln_t = (bm * mr_t.row_pack, bn * mr_t.col_pack) if mr_t is not None else (bm, bn)
@@ -1008,14 +1059,14 @@ def _evaluate_candidate_plan(
     comp_req_warps = max(float(cu.warp_schedulers), float(cu.mma_latency_cycles) / 2.0)
     occ_eff, mem_occ_eff = (1.0, 1.0) if is_offload else (min(1.0, (actual_warps * nax_ilp) / max(1.0, comp_req_warps)), min(1.0, actual_warps / max(1.0, mem_req_warps)))
     t_dep_us = 0.0
-    if is_attn:
-        m = dict(prog.metadata); dk, dv = int(m.get("D_k", 128)), int(m.get("D_v", 128))
+    if is_2c:
+        m = dict(prog.metadata); dk, dv = int(m.get("D_k", cnodes[0].k if cnodes else 128)), int(m.get("D_v", prog.n))
         cm = 0.5 * (1.0 + float(bk) / max(1.0, float(prog.k)) + (0.35 * (float(bk) / max(1.0, float(bm))) if bk > bm else 0.0)) if bool(m.get("causal", False) and prog.m == prog.k) else 1.0
-        ame = 0.72 if lowering_isa is LoweringISA.APPLE_AIR_NAX_ATTN else (0.78 if not is_apple else 0.30)
-        if lowering_isa is LoweringISA.APPLE_AIR_NAX_ATTN: occ_eff = min(1.0, max(occ_eff, 0.80 + 0.20 * min(1.0, actual_warps / 6.0)))
-        t_qk = sum((2.0 * prog.batch * prog.m * prog.k * s.col_extent * cm) / (max(0.1, node.mma_tflops(s.hw_operand) if s.mma_spec else alu_tf) * pipe_eff * occ_eff * wave_eff * ame * 1e6) for s in (sops or (StratumMmaOp(0, 0, dk, TensorAtom.BF16, TensorAtom.BF16, HwOperand.BF16, cu.mma_for(HwOperand.BF16)),)))
+        ame = 0.72 if apple_nax else (0.78 if (not is_apple and lowering_isa is LoweringISA.SM120_TC) else 0.30)
+        if apple_nax: occ_eff = min(1.0, max(occ_eff, 0.80 + 0.20 * min(1.0, actual_warps / 6.0)))
+        t_qk = sum((2.0 * prog.batch * prog.m * prog.k * s.col_extent * cm) / (max(0.1, node.mma_tflops(s.hw_operand) if (s.mma_spec and lowering_isa in (LoweringISA.APPLE_NAX, LoweringISA.SM120_TC)) else alu_tf) * pipe_eff * occ_eff * wave_eff * ame * 1e6) for s in (sops or (StratumMmaOp(0, 0, dk, TensorAtom.BF16, TensorAtom.BF16, HwOperand.BF16, cu.mma_for(HwOperand.BF16)),)))
         pvs = cnodes[1].stratum_ops if (len(cnodes) > 1 and cnodes[1].stratum_ops) else ()
-        pv_op, pv_mma = (pvs[0].hw_operand, pvs[0].mma_spec is not None) if pvs else (HwOperand.BF16, cu.mma_for(HwOperand.BF16) is not None)
+        pv_op, pv_mma = (pvs[0].hw_operand, pvs[0].mma_spec is not None and lowering_isa in (LoweringISA.APPLE_NAX, LoweringISA.SM120_TC)) if pvs else (HwOperand.BF16, lowering_isa in (LoweringISA.APPLE_NAX, LoweringISA.SM120_TC) and cu.mma_for(HwOperand.BF16) is not None)
         t_comp = t_qk + (2.0 * prog.batch * prog.m * prog.k * dv * cm) / (max(0.1, node.mma_tflops(pv_op) if pv_mma else alu_tf) * pipe_eff * occ_eff * wave_eff * ame * 1e6)
         if transducer and c_dec_ops > 0.0: t_comp = max(t_comp, prog.batch * prog.k * (dk + dv) * c_dec_ops / (alu_tf * 1e6))
         qb, kb, vb = _domain_avg_bpe(prog.inputs[0].domain), (c_bpe if transducer else _domain_avg_bpe(prog.inputs[1].domain)), (c_bpe if transducer else _domain_avg_bpe(prog.inputs[2].domain))
@@ -1031,18 +1082,15 @@ def _evaluate_candidate_plan(
         tot_b, fl = float(prog.batch * L_ext * D_ext) * (in_p * in_eff + ob) + sum_b, 4.0 * float(prog.batch * L_ext * D_ext) * (2.0 if sp > 1 else 1.0)
         t_comp, t_dep_us = fl / (max(0.1, alu_tf) * pipe_eff * occ_eff * wave_eff * 1e6), (float(math.ceil(L_ext / max(1, sp))) * 6.0) / (max(0.5, float(cu.clock_ghz)) * 1e3)
         occ_eff, ai = min(1.0, actual_warps / max(8.0, cu.max_warps_per_cu * 0.50)), fl / max(1.0, tot_b)
-    elif is_simt:
+    elif not has_c:
         m = dict(prog.metadata)
-        ope = 8.0 if prog.kind == "recurrent_carry" else (6.0 if prog.kind in ("rms_norm", "rope") else ((8.0 if m.get("needs_fwht", False) else 3.0) if prog.kind == "repr_convert" else (4.0 if str(m.get("op_kind", "")) in _NONLIN_POINTWISE_OPS else 2.0)))
-        fl = ope * prog.batch * prog.m * prog.n; t_comp = fl / (max(0.1, alu_tf) * pipe_eff * occ_eff * wave_eff * 1e6); ot = prog.epilogue.out_type
+        ope = 6.0 if (not is_elem_map or m.get("needs_fwht", False)) else (4.0 if str(m.get("op_kind", "")) in _NONLIN_POINTWISE_OPS else 2.0)
+        n_work = max(1, prog.batch * prog.m * max(prog.n, prog.k))
+        fl = ope * n_work; t_comp = fl / (max(0.1, alu_tf) * pipe_eff * occ_eff * wave_eff * 1e6); ot = prog.epilogue.out_type
         in_read_b = float(sum(math.prod(max(1, int(d)) for d in i.shape) * _domain_avg_bpe(i.domain) for i in prog.inputs))
-        is_2pass_pr = str(m.get("scale_mode", "")).strip().lower() == "per_row" and prog.kind in ("rms_norm", "pointwise", "repr_convert")
+        is_2pass_pr = str(m.get("scale_mode", "")).strip().lower() == "per_row"
         tot_b = (in_read_b * (1.0 if (not is_2pass_pr or use_tg_cache) else 2.0)) + (math.prod(max(1, int(d)) for d in ot.shape) * _domain_avg_bpe(ot.domain) if ot else float(prog.batch * prog.m * prog.n) * 2.0)
         ai = fl / max(1.0, tot_b)
-    elif not has_c:
-        fl = 5.0 * prog.batch * prog.m * prog.n; t_comp = fl / (max(0.1, alu_tf) * pipe_eff * occ_eff * wave_eff * 1e6)
-        bpr = prog.n * ((sum(_domain_avg_bpe(i.domain) for i in prog.inputs) or 2.0) + (_domain_avg_bpe(prog.epilogue.out_type.domain) if prog.epilogue.out_type else 2.0)) + mon.aux_bytes_per_row
-        tot_b, ai = float(prog.batch * prog.m) * bpr, (5.0 * prog.n) / max(1.0, bpr)
     else:
         m_eff, n_eff = (prog.m, prog.n) if exec_mode == "gemv" else (math.ceil(prog.m / bm) * bm, math.ceil(prog.n / bn) * bn)
         tm_c, tn_c, l2_b, ab_eff = math.ceil(prog.m / bm), math.ceil(prog.n / bn), float(max(1, node.total_l2_bytes)), (1.0 if exec_cd == "i8" else (0.5 if exec_cd == "fp4" else (1.0 if exec_cd == "fp8" else _domain_avg_bpe(prog.inputs[0].domain))))
@@ -1137,13 +1185,13 @@ def _evaluate_candidate_plan(
         eff_bw, l_us = max(1.0, node.total_dram_bw_gbs * node.mem_bw_efficiency * float(es_off.dram_bw_eff)), float(es_off.launch_alpha_us)
     else: eff_bw, l_us = max(1.0, node.total_dram_bw_gbs * node.mem_bw_efficiency * wave_eff * mem_occ_eff), node.launch_alpha_us
     t_mem = (tot_b / (eff_bw * 1e9)) * 1e6
-    t_l2_ov = (0.15 * min(t_comp, t_dep_us)) if (apple_nax and has_c and not is_attn and not is_offload) else 0.0
+    t_l2_ov = (0.15 * min(t_comp, t_dep_us)) if (apple_nax and has_c and not is_2c and not is_offload) else 0.0
     t_comb = (node.launch_alpha_us if sp > 1 else 0.0) if is_c2 else ((node.launch_alpha_us + (prog.batch * prog.m * prog.n * 8.0 * sp) / (eff_bw * 1e9) * 1e6) if sp > 1 else 0.0)
     x_die_b = (float(prog.batch) * float(prog.m) * float(prog.k) * ab_eff) if (has_c and not is_offload and node.die_fabric.coherence_domains > 1) else 0.0
     sync_c = solve_inter_die_overlap(node, t_comp_us=max(t_comp, t_mem), cross_die_bytes=x_die_b, grid_tgs=total_tgs, sram_bytes=sram_b, reg_pressure=float(est_regs) / max(1.0, float(cu.max_regs_per_thread)), spans_domains=(not is_offload))
     bits, base, shift, deg = solve_zero_conflict_swizzle(swz_row, cu.sram_banks, cu.sram_bank_width_bytes)
     pm_md_out = dict(prog.metadata)
-    skip_blk_out = int(pm_md_out.get("skip_mask_block", 0)) if (has_c and not is_attn and not is_offload and int(pm_md_out.get("skip_mask_block", 0)) > 0 and (prog.k % max(1, int(pm_md_out.get("skip_mask_block", 0)))) == 0) else 0
+    skip_blk_out = int(pm_md_out.get("skip_mask_block", 0)) if (has_c and not is_2c and not is_offload and int(pm_md_out.get("skip_mask_block", 0)) > 0 and (prog.k % max(1, int(pm_md_out.get("skip_mask_block", 0)))) == 0) else 0
     cb_s_out = fp_contract.codebook_space_s if (fp_contract is not None and exec_mode == "codebook_space") else 0
     cb_g_out = fp_contract.codebook_group_dim if (fp_contract is not None and exec_mode == "codebook_space") else 1
     tag = f"{lowering_isa.value}_{exec_cd}_{bm}x{bn}x{bk}_s{stages}_sg{num_subgroups}_sk{sp}{'_qreg' if q_in_regs else ''}{'_tgc' if use_tg_cache else ''}{f'_cb{cb_s_out}g{cb_g_out}' if cb_s_out > 0 else ''}{f'_sm{skip_blk_out}' if skip_blk_out > 0 else ''}"
@@ -1154,64 +1202,64 @@ def pass_select_pareto_tile_plans(
     measure_fn: Callable[[ParetoTilePlan], float] | None = None,
     engine_id: str | None = None, exec_codomain: str | None = None,
 ) -> TileMonoidProgram:
-    """Single hardware-polytope tile & codomain solver priced directly from ``CodecTransducerSpec`` + ``NodeArch``."""
+    """Single hardware-polytope tile & target solver driven structurally by ``prog.fold`` + ``NodeArch``."""
     reject_dense_int8_materialization(prog)
     is_apple, mon, meta = is_apple_gpu_node(node), prog.monoid, dict(prog.metadata)
-    has_c = any(isinstance(n, ContractNode) for n in prog.fold.body)
-    is_fa_bwd = prog.kind in ("online_softmax_bwd", "flash_attn_bwd", "streaming_softmax_bwd") or ((prog.kind in ("online_softmax", "streaming_softmax") or mon.combine_kind == "online_softmax") and str(meta.get("ad_phase", "")).strip().lower() == "bwd")
-    is_attn = (mon.requires_rescaling and mon.combine_kind == "online_softmax" and len(prog.inputs) >= 3) or (is_fa_bwd and len(prog.inputs) >= 3)
-    is_c2 = (not has_c) and mon.alg_class == ALG_C2_INTERVAL and mon.combine_kind == "affine_scan"
-    ac, skip_fwht = _effective_contraction_codec(prog, is_attn), bool(meta.get("skip_fwht", False))
+    has_c, is_2c, is_c2 = prog.has_contraction, prog.is_two_contract_stream, prog.is_interval_scan
+    is_bwd = str(meta.get("ad_phase", "")).strip().lower() == "bwd"
+    ac, skip_fwht = _effective_contraction_codec(prog, is_2c), bool(meta.get("skip_fwht", False))
     tspec = lower_codec_to_transducer(ac, int(prog.k), node, skip_fwht=skip_fwht) if ac is not None else None
     cu, req_eng, cands = node.primary_cu, (str(engine_id).strip().lower() if engine_id is not None else None), []
     def add(bm: int, bn: int, bk: int, st: int, nsg: int, qr: bool, sp: int | None, mode: str, isa: LoweringISA, tgc: bool = False, cd: str | None = None) -> None:
         if req_eng is not None and isa_engine_id(isa) != req_eng: return
         p = _evaluate_candidate_plan(prog, node, bm, bn, bk, st, nsg, qr, split_override=sp, exec_mode=mode, lowering_isa=isa, transducer=tspec, exec_codomain_override=cd, use_tg_cache=tgc)
         if p is not None: cands.append(p)
-    if is_attn:
-        dv = int(meta.get("D_v", 128))
-        dk = int(meta.get("D_k", dv))
-        bqs, bkvs = ((32, 64, 128), (32, 64, 128)) if is_apple else ((64,), (64,) if is_fa_bwd else (32, 64))
+    if is_2c:
+        dv = int(meta.get("D_v", prog.n))
+        dk = int(meta.get("D_k", prog.contracts[0].k if prog.contracts else dv))
+        bqs, bkvs = ((32, 64, 128), (32, 64, 128)) if is_apple else ((64,), (64,) if is_bwd else (32, 64))
         if prog.indirect_domain is not None and prog.indirect_domain.mode == "paged_kv":
             ps = max(1, int(prog.indirect_domain.page_size))
             bkvs = tuple(b for b in bkvs if (b % ps) == 0 or (ps % b) == 0) or ((ps, ps * 2) if ps >= 16 else bkvs)
-        nax_attn = (
-            is_apple and prog.indirect_domain is None and prog.dual_view_kv is None and prog.kv_codec is None and len(prog.inputs) >= 3
+        std_sm = mon.resolved_combine_ir.is_standard_online_softmax()
+        mma_2c_ok = (
+            std_sm and prog.indirect_domain is None and prog.dual_view_kv is None and prog.kv_codec is None and len(prog.inputs) >= 3
             and dk in (64, 128) and dv in (64, 128) and not _program_has_non_trivial_epilogue(prog, allowed_expr_kinds=("normalize_lse", "identity"))
             and node.supports_mma(_stratum_pair_hw_operand(prog.inputs[0].primary_atom, prog.inputs[1].primary_atom)) and node.supports_mma(HwOperand.BF16)
         )
-        if nax_attn:
+        if is_apple and mma_2c_ok:
             for bq in (32, 64):
                 for bkv in (32, 64):
                     for sp in ((1, 2, 4, 8, 16) if bkv <= max(64, prog.k) else ()):
-                        if sp == 1 or (prog.k >= sp * bkv and (prog.k % sp) == 0): add(bq, dv, bkv, 2, 4, False, sp, "mma", LoweringISA.APPLE_AIR_NAX_ATTN)
-        if not nax_attn:
-            sp_cands = (1,) if ((not is_apple) and is_fa_bwd) else (1, 2, 4, 8)
+                        if sp == 1 or (prog.k >= sp * bkv and (prog.k % sp) == 0): add(bq, dv, bkv, 2, 4, False, sp, "mma", LoweringISA.APPLE_NAX)
+        if not (is_apple and mma_2c_ok):
+            sp_cands = (1,) if ((not is_apple) and is_bwd) else ((1,) if not std_sm else (1, 2, 4, 8))
+            tgt_isa = LoweringISA.APPLE_SIMT if is_apple else (LoweringISA.SM120_TC if std_sm else LoweringISA.SM120_SIMT)
             for bq in bqs:
                 for bkv in (b for b in bkvs if b <= max(64, prog.k)):
                     for st in ((2, 3) if is_apple else (1, 2, 3)):
                         for nsg in (4, 8):
                             for qr in (False, True):
                                 for sp in sp_cands:
-                                    if sp == 1 or prog.k >= sp * bkv: add(bq, dv, bkv, st, nsg, qr, sp, "mma", LoweringISA.APPLE_AIR_SIMT if is_apple else (LoweringISA.SM120_TC_SPLITKV_FA if sp > 1 else LoweringISA.SM120_TC_FA))
+                                    if sp == 1 or prog.k >= sp * bkv: add(bq, dv, bkv, st, nsg, qr, sp, "mma" if tgt_isa is LoweringISA.SM120_TC else "vector", tgt_isa)
     elif is_c2:
         L_ext, nsg = max(1, int(prog.fold.domain_extent)), (1 if is_apple else 4)
         for sp in (1, 2, 4, 8, 16, 32):
-            if sp == 1 or (L_ext // sp) >= 32: add(32, min(64, max(1, prog.n)), 64, 1, nsg, False, sp, "vector", (LoweringISA.APPLE_AIR_C2_CHUNKED if sp > 1 else LoweringISA.APPLE_AIR_SIMT) if is_apple else (LoweringISA.SM120_C2_CHUNKED if sp > 1 else LoweringISA.SM120_SIMT_JIT))
+            if sp == 1 or (L_ext // sp) >= 32: add(32, min(64, max(1, prog.n)), 64, 1, nsg, False, sp, "vector", LoweringISA.APPLE_SIMT if is_apple else LoweringISA.SM120_SIMT)
     elif not has_c:
-        is_simt = prog.kind in _SIMT_TILE_KINDS
-        tgc_opts = (False, True) if (is_simt and is_apple and str(meta.get("scale_mode", "")).strip().lower() == "per_row" and prog.kind in ("rms_norm", "pointwise", "repr_convert")) else (False,)
-        for bm in ((1, 4, 16) if prog.kind in ("rms_norm", "rope") else (16, 32, 64)):
-            for bk in ((min(64, max(1, prog.k)),) if is_simt else (32, 64, 128)):
-                if is_simt or bk <= max(64, prog.k):
-                    for st in ((1,) if is_simt else (1, 2)):
+        is_elem = prog.is_elementwise_map
+        tgc_opts = (False, True) if (is_apple and str(meta.get("scale_mode", "")).strip().lower() == "per_row") else (False,)
+        for bm in ((1, 4, 16) if not is_elem else (16, 32, 64)):
+            for bk in ((min(64, max(1, prog.k)),) if is_elem else (32, 64, 128)):
+                if is_elem or bk <= max(64, prog.k):
+                    for st in ((1,) if is_elem else (1, 2)):
                         for nsg in (2, 4, 8):
-                            for tgc in tgc_opts: add(bm, min(64, max(1, prog.n)), bk, st, nsg, False, 1 if is_simt else None, "vector", LoweringISA.APPLE_AIR_SIMT if is_apple else LoweringISA.SM120_SIMT_JIT, tgc)
+                            for tgc in tgc_opts: add(bm, min(64, max(1, prog.n)), bk, st, nsg, False, 1 if is_elem else None, "vector", LoweringISA.APPLE_SIMT if is_apple else LoweringISA.SM120_SIMT, tgc)
     else:
         if tspec is not None:
             hw_legal_cds = tuple(cd for cd in tspec.legal_codomains if node.supports_mma(_CODOMAIN_TO_HW_OPERAND.get(cd, HwOperand.BF16))) or ("bf16",)
         else:
-            cnodes_s = [n for n in prog.fold.body if isinstance(n, ContractNode)]
+            cnodes_s = prog.contracts
             sops_s = cnodes_s[0].stratum_ops if (cnodes_s and cnodes_s[0].stratum_ops) else ()
             hw_legal_cds = (_resolve_default_exec_codomain(prog, node, sops_s, "mma", True),)
         if exec_codomain is not None:
@@ -1236,21 +1284,24 @@ def pass_select_pareto_tile_plans(
             if ep_ok and raw_mma_ok:
                 ref_mma = cu.mma_for(HwOperand.BF16) or cu.mma_units[0]
                 min_tile = max(16, ref_mma.tile_m * 2, ref_mma.tile_n * 2)
-                tile_grid = _pow2_range(min_tile, 128)
+                max_bm = min(128, max(min_tile, 1 << (max(1, int(prog.m)) - 1).bit_length()))
+                max_bn = min(128, max(min_tile, 1 << (max(1, int(prog.n)) - 1).bit_length()))
+                bm_grid = _pow2_range(min_tile, max_bm)
+                bn_grid = _pow2_range(min_tile, max_bn)
                 sg_grid = _pow2_range(1, min(4, max_sg_hw))
                 if (not is_sp_moe) and tspec is not None and tspec.codebook_space_s > 0 and tspec.codebook_space_s < prog.n and (exec_codomain is None or exec_codomain in ("bf16", "codebook_space")):
-                    for bm in _pow2_range(min_tile, 32):
+                    for bm in _pow2_range(min_tile, min(32, max_bm)):
                         for bn in _pow2_range(64, min(512, max(64, prog.n))):
                             if bn <= prog.n and (prog.n % bn) == 0:
-                                add(bm, bn, 64, 2, min(4, max_sg_hw), False, 1, "codebook_space", LoweringISA.APPLE_AIR_NAX_GEMM, cd="bf16")
+                                add(bm, bn, 64, 2, min(4, max_sg_hw), False, 1, "codebook_space", LoweringISA.APPLE_NAX, cd="bf16")
                 for cd in cand_cds:
                     is_direct_cd = (tspec is None) or (cd == "bf16" and tspec.is_direct_bf16) or (cd == "i8" and (tspec.direct_hw_i8 or tspec.direct_hw_i4 or tspec.radix_spec is not None))
                     bks = (64,) if is_direct_cd else _pow2_range(node.fwht_quantum, 128)
-                    for bm in tile_grid:
-                        for bn in tile_grid:
+                    for bm in bm_grid:
+                        for bn in bn_grid:
                             for bk in bks:
                                 for nsg in sg_grid:
-                                    add(bm, bn, bk, 2, nsg, False, 1, "mma", LoweringISA.APPLE_AIR_NAX_GEMM, cd=cd)
+                                    add(bm, bn, bk, 2, nsg, False, 1, "mma", LoweringISA.APPLE_NAX, cd=cd)
             offload_ok = (
                 prog.indirect_domain is None and _is_simple_c0_contract(prog, allow_scalar_epilogue=False)
                 and (
@@ -1279,7 +1330,7 @@ def pass_select_pareto_tile_plans(
                                     min_sk_k = max(bk, int(mr_p_sm.k_window)) if mr_p_sm is not None else bk
                                     for sp in _pow2_range(1, 8):
                                         if sp == 1 or (prog.k >= sp * min_sk_k and (prog.k % (sp * bk)) == 0):
-                                            add(bm, bn, bk, st, nsg, False, sp, "mma", LoweringISA.SM120_TC_JIT_SPLITK if sp > 1 else LoweringISA.SM120_TC_JIT_UNSPLIT, cd=cd)
+                                            add(bm, bn, bk, st, nsg, False, sp, "mma", LoweringISA.SM120_TC, cd=cd)
     if not cands: raise ValueError(f"No feasible ParetoTilePlan for {prog.name!r} ({prog.kind}, {prog.m}x{prog.n}x{prog.k}, engine={req_eng!r}, codomain={exec_codomain!r}) on {node.sku_id!r}")
     cands.sort(key=lambda c: (c.est_us, -c.active_tgs_per_cu, -c.arithmetic_intensity))
     frontier: list[ParetoTilePlan] = []
@@ -1392,11 +1443,11 @@ __all__ = [
     "TileMonoidProgram", "TileOpExpr", "TileRegion", "TileStageToken", "TileTransferEdge",
     "TransferMechanism", "Uniformity",
     "adjoint_tile_monoid_program", "adjoint_tile_transfer_edge",
-    "affine_scan_monoid", "compile_tile_monoid_program", "derive_row_reduce_xor_masks_from_morphism",
+    "affine_scan_monoid", "compile_tile_monoid_program", "custom_monoid", "derive_row_reduce_xor_masks_from_morphism",
     "gumbel_max_monoid", "ir_ortho", "ir_pack", "ir_row_op", "ir_source", "is_apple_gpu_node", "lift_affine_scan_to_tile_ir",
     "lift_contract_to_tile_ir", "lift_matrix_scan_to_tile_ir", "lift_paged_attention_to_tile_ir", "lift_pointwise_to_tile_ir",
     "lift_recurrent_carry_to_tile_ir", "lift_repr_convert_to_tile_ir", "lift_rms_norm_to_tile_ir", "lift_rope_to_tile_ir",
-    "lift_streaming_softmax_to_tile_ir", "lift_welford_to_tile_ir", "matrix_scan_monoid", "online_lse_monoid",
+    "lift_streaming_fold_to_tile_ir", "lift_streaming_softmax_to_tile_ir", "lift_welford_to_tile_ir", "matrix_scan_monoid", "online_lse_monoid",
     "online_softmax_monoid", "pass_elaborate_multi_stratum_domains", "pass_elaborate_uniformity_and_lifetimes",
     "pass_select_pareto_tile_plans", "pass_solve_sram_swizzle", "pass_split_affine_domains",
     "pass_split_reduction_axis", "reject_dense_int8_materialization", "resolve_canonical_epilogue", "solve_zero_conflict_swizzle", "sparse_tile_max_tasks", "sum_monoid",

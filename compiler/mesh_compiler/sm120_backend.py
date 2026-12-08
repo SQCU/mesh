@@ -168,63 +168,16 @@ def _resolve_block_dim(src: Any, launch_contract: Any = None) -> tuple[int, int,
         bd = raw_bd if (raw_bd is not None and len(raw_bd) == 3) else (128, 1, 1)
     return (max(1, int(bd[0])), max(1, int(bd[1])), max(1, int(bd[2])))
 
-def _normalize_kernel_role(role: str, kind: str, mon: str) -> str:
-    if role: return role
-    if "splitk_s2" in kind or ("reduce" in kind and "splitk" in kind): return "tc_splitk_s2"
-    if kind.startswith("tc_") and "gemm" in kind: return "tc_gemm"
-    if kind in ("contract", "gemm", "linear"): return "simt_gemm"
-    if kind in ("repr_convert", "tc_splitkv_fa_s1", "tc_splitkv_fa_s2", "tc_fa_bwd"): return kind
-    if kind in ("recurrent_carry", "repr_convert_fwht64"): return "recurrent_carry"
-    if kind.startswith("tc_fa") or kind in ("tc_paged_fa", "tc_dual_view_fa"): return "tc_fa"
-    if kind == "online_softmax": return "simt_softmax"
-    if mon == "online_lse" and ("split_s1" in kind or "split_s2" in kind): return "online_lse_split_s1" if "split_s1" in kind else "online_lse_split_s2"
-    if kind in ("rms_norm", "rope", "welford", "online_lse") or kind.startswith("reduce_") or mon in ("welford", "online_lse"): return "row_reduce"
-    if kind.startswith(("c2_affine_scan", "affine_scan")) or mon == "affine_scan": return "c2_chunked_s1" if ("chunked" in kind or "split" in kind) else "c2_affine_scan"
-    return "c2_matrix_scan" if (kind.startswith(("c2_matrix_scan", "matrix_scan")) or mon == "matrix_scan") else "pointwise"
-
-def _req_tile(val: int, label: str, kname: Any) -> int:
-    if val <= 0: raise UnsupportedMeshIROpError(f"{label} kernel {kname!r} missing solved tile dim")
-    return val
-
 def _infer_grid_for_kernel(src: Any, sop: Any, solved: Any, *, launch_contract: Any = None) -> tuple[int, int, int]:
-    if (ind := extract_indirect_grid_spec(getattr(sop, "attrs", None), getattr(sop, "tile_program", None))) is not None: return ind.max_grid
-    if (lg := getattr(src, "launch_grid", None)) is not None:
+    """Read emitter-owned launch grid directly from IndirectGridSpec / KernelLaunchContract / src (zero runtime type inference)."""
+    del solved
+    if (ind := extract_indirect_grid_spec(getattr(sop, "attrs", None), getattr(sop, "tile_program", None))) is not None:
+        return ind.max_grid
+    lc_grid = getattr(launch_contract, "launch_grid", None) if launch_contract is not None else None
+    lg = lc_grid if lc_grid is not None else getattr(src, "launch_grid", None)
+    if lg is not None:
         return (max(1, int(lg[0])), max(1, int(lg[1])), max(1, int(lg[2])))
-    tp, plan, tcfg = getattr(sop, "tile_program", None), getattr(sop, "plan", None), dict(getattr(src, "tile_config", ()) or ())
-    role = _normalize_kernel_role(str(getattr(src, "stage_role", "") or "").strip().lower(), str(getattr(src, "kernel_kind", getattr(src, "program_kind", ""))).lower(), str(getattr(src, "monoid_kind", "")).lower())
-    bx, by, _ = _resolve_block_dim(src, launch_contract)
-    b, m, n, k = max(1, int(getattr(tp, "batch", 1))), max(1, int(getattr(tp, "m", 1))), max(1, int(getattr(tp, "n", 1))), max(1, int(getattr(tp, "k", 1)))
-    nel = max(1, int(getattr(solved.edges.get(sop.out_edges[0]) if getattr(sop, "out_edges", ()) else None, "num_elems", b * m * n)))
-    kname, plan_sf = getattr(src, "kernel_name", "?"), getattr(plan, "split_factor", 1)
-    if role in ("tc_gemm", "tc_splitk_s1"):
-        bm, bn = _req_tile(int(tcfg.get("bm", getattr(plan, "bm", 0))), "TC GEMM", kname), _req_tile(int(tcfg.get("bn", getattr(plan, "bn", 0))), "TC GEMM", kname)
-        return ((n + bn - 1) // bn, (m + bm - 1) // bm, b * max(1, int(tcfg.get("split_k", plan_sf))))
-    if role in ("simt_gemv", "simt_gemm"):
-        if (n_cta := int(tcfg.get("n_per_cta", 0))) > 0: mt = max(1, int(tcfg.get("m_tile", min(m, 16)))); return ((n + n_cta - 1) // n_cta, (m + mt - 1) // mt, b)
-        if bool(tcfg.get("has_fwht64", False)): return ((n + 63) // 64, (m + 3) // 4, b)
-        mt = max(1, int(tcfg.get("m_tile", 16))); return ((n + mt - 1) // mt, (m + mt - 1) // mt, b)
-    if role == "tc_splitkv_fa_s1":
-        bq = _req_tile(int(tcfg.get("bq", tcfg.get("bm", getattr(plan, "bm", 0)))), "TC split-KV FA stage 1", kname)
-        return ((m + bq - 1) // bq, max(1, int(tcfg.get("split_kv", plan_sf))), b)
-    if role == "tc_fa_bwd":
-        bkv = _req_tile(int(tcfg.get("bkv", tcfg.get("bk", getattr(plan, "bk", 0)))), "TC FA backward", kname); return ((k + bkv - 1) // bkv, b, 1)
-    if role == "tc_fa":
-        bq = _req_tile(int(tcfg.get("bq", tcfg.get("bm", getattr(plan, "bm", 0)))), "TC FA", kname); return ((m + bq - 1) // bq, b, 1)
-    nw = max(1, int(tcfg.get("num_warps", max(1, bx // 32))))
-    grid_tbl = {
-        "pointwise": ((nel + bx - 1) // bx, 1, 1),
-        "tc_splitk_s2": ((b * m * n + bx - 1) // bx, 1, 1),
-        "repr_convert": (b * m, max(1, ((n + 63) // 64 + nw - 1) // nw), 1), "recurrent_carry": ((n + 63) // 64, b * m, 1),
-        **dict.fromkeys(("tc_splitkv_fa_s2", "simt_softmax", "simt_paged_softmax", "rms_norm", "rope", "welford", "online_lse", "row_reduce"), (m, b, 1)),
-        "online_lse_split_s1": (m, max(1, int(tcfg.get("splits", plan_sf))), b), "online_lse_split_s2": ((m + bx - 1) // bx, b, 1),
-        **dict.fromkeys(("c2_chunked_s1", "c2_chunked_s2", "c2_affine_scan_split_s1", "c2_affine_scan_split_s2"), ((n + bx - 1) // bx, max(2, int(tcfg.get("splits", max(2, int(plan_sf))))), b)),
-        "c2_affine_scan": ((n + bx - 1) // bx, b, 1), "c2_matrix_scan": (b, 1, 1),
-        "grouped_moe": (max(1, sparse_tile_max_tasks(tp, 4, max(1, by))) if tp is not None else max(1, n), 1, 1),
-        "ragged_ep": ((n + bx - 1) // bx, m, 1),
-    }
-    if role not in grid_tbl:
-        raise UnsupportedMeshIROpError(f"Unrecognized SM120 kernel stage_role={role!r} for {kname!r}; emitter must specify explicit launch_grid")
-    return grid_tbl[role]
+    raise UnsupportedMeshIROpError(f"SM120 kernel {getattr(src, 'kernel_name', '?')!r} missing emitter-owned launch_grid in KernelLaunchContract")
 
 def _infer_kernel_args(src: Any, sop: Any, solved: Any) -> list[Any]:
     pnames, pctypes = tuple(getattr(src, "param_names", ()) or ()), tuple(getattr(src, "param_ctypes", ()) or ())
