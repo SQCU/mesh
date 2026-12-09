@@ -1194,13 +1194,12 @@ def _evaluate_candidate_plan(
                 tg_dec_waves = math.ceil(float(n_dec_units) / max(1.0, float(num_subgroups)))
                 tg_elem_b = 1.0 if exec_cd == "i8" else 2.0
                 t_smem_us = max(t_smem_us, (2.0 * float(prog.batch * tm_c * n_eff * k_lo_c) * tg_elem_b / (smem_bw_gbs * chip_bw_frac * occ_eff * 1e9)) * 1e6)
-                t_dec = t_dec * (tg_dec_waves * float(cu.warp_schedulers) / float(n_dec_units)) + cu_waves * float(n_ksteps_tg) * (float(cu.barrier_latency_cycles) / (max(0.5, float(cu.clock_ghz)) * 1e3))
+                t_dec = t_dec * max(1.0, tg_dec_waves * float(cu.warp_schedulers) / float(n_dec_units)) + cu_waves * float(n_ksteps_tg) * (float(cu.barrier_latency_cycles) / (max(0.5, float(cu.clock_ghz)) * 1e3))
             gk, eff_macs = int(transducer.acc_guard_k), float(transducer.bulk_macs_per_hw_op if k_hi_c > 0 else transducer.macs_per_hw_op)
             if gk > 0 and gk < k_lo_c and eff_macs > 1.0:
                 t_radix = (prog.batch * (float(k_lo_c) / float(gk)) * (float(m_eff * n_eff) / eff_macs) * (4.0 * max(1.0, eff_macs - 1.0) + eff_macs)) / (alu_tf * occ_eff * wave_eff * 1e6)
             else: t_radix = 0.0
-            has_ded_mma = (ms_q is not None) and (float(ms_q.ops_per_cycle) > float(cu.alu_f32_ops_per_cycle))
-            t_comp = (max(t_mma, t_dec + t_radix) + (1.0 / max(1.0, active_tgs_eff)) * min(t_mma, t_dec + t_radix) if has_ded_mma else (t_mma + t_dec + t_radix)) + t_sync_us
+            t_comp = max(t_mma, t_dec + t_radix) + (1.0 / max(1.0, active_tgs_eff)) * min(t_mma, t_dec + t_radix) + t_sync_us
             ab_eff = eff_ab
         else:
             its = sops or (StratumMmaOp(0, 0, prog.k, TensorAtom.BF16, TensorAtom.BF16, HwOperand.BF16, cu.mma_for(HwOperand.BF16)),)
@@ -1234,7 +1233,7 @@ def _evaluate_candidate_plan(
         ai, tot_b = (2.0 * min(prog.m, bm) * bn * bk) / max(1.0, min(prog.m, bm) * bk * ab_eff + bn * bk * bb_eff), ab_tot + prog.batch * prog.m * prog.n * 2.0
         if l2_tot > 0.0 and not is_offload:
             t_l2_us = (l2_tot / (max(1.0, sum(float(d.l2_bw_gbs) for d in node.dies) * chip_bw_frac * occ_eff) * 1e9)) * 1e6
-            t_dep_us = max(t_dep_us, t_l2_us + t_smem_us)
+            t_dep_us = max(t_dep_us, t_l2_us, t_smem_us)
     if is_offload:
         es_off = node.engine_spec("ane" if is_ane else "sme2")
         if es_off is None: return None
