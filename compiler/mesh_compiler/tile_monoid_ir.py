@@ -18,6 +18,7 @@ from .algebra import (
     RED_ONLINE_LSE_F32, RED_ONLINE_SOFTMAX_F32, RED_SUM_F32, RED_WELFORD_F32,
     REGISTRY as ALGEBRA_REGISTRY, SUM_COMBINE_IR, WELFORD_COMBINE_IR, AlgebraicOp,
     AlgebraicRole, MonoidCombineIR, OpAlgebraicTraits, builtin_combine_ir,
+    classify_monoid_algebra,
 )
 from .basis_gauge_types import (
     IndirectMode, MonoidKind, ScanDirection, parse_indirect_mode,
@@ -384,33 +385,40 @@ def classify_tile_program(prog: TileMonoidProgram) -> OpAlgebraicTraits:
         )
     if prog.is_two_contract_stream:
         is_std = prog.monoid.resolved_combine_ir.is_standard_online_softmax()
+        is_gath = bool(meta.get("index_gather") is not None) or (prog.indirect_domain is not None and str(prog.indirect_domain.mode) == "paged_kv")
         sub = "streaming_fold" if (not is_std and tk == "streaming_fold") else ("attention" if is_std else "streaming_fold")
         return OpAlgebraicTraits(
             AlgebraicRole.STREAM_2C, sub_op=sub, is_linear_in_basis=False,
             is_epilogue_fusible=is_std, is_custom_monoid_fold=not is_std,
+            is_gathered_stream=is_gath, is_ortho_invariant=True,
         )
     if prog.has_contraction:
-        if tf == "gate_up_act":
+        ta, tb = bool(meta.get("trans_a", False)), bool(meta.get("trans_b", True))
+        is_dual = tf == "gate_up_act"
+        is_wc = prog.weight_codec is not None
+        if is_dual:
             sub = "gate_up_act"
         elif tk == "grouped_moe" or tf == "moe":
             sub = "moe"
         elif str(meta.get("ad_phase", "")).strip().lower() == "bwd":
-            ta, tb = bool(meta.get("trans_a", False)), bool(meta.get("trans_b", True))
-            sub = "linear_dw" if (ta and not tb) else ("linear_dx" if (not ta and not tb) else ("wcodec_linear" if prog.weight_codec is not None else "linear"))
+            sub = "linear_dw" if (ta and not tb) else ("linear_dx" if (not ta and not tb) else ("wcodec_linear" if is_wc else "linear"))
         else:
-            sub = "wcodec_linear" if prog.weight_codec is not None else "linear"
+            sub = "wcodec_linear" if is_wc else "linear"
         return OpAlgebraicTraits(
             AlgebraicRole.CONTRACTION, sub_op=sub, is_linear_in_basis=True,
             is_publish=bool(meta.get("direct_ring_publish", False)),
+            is_trans_a=ta, is_trans_b=tb, is_batched_contraction=(prog.batch > 1),
+            is_dual_contract=is_dual, is_wcodec=is_wc,
         )
     if prog.is_interval_scan:
         is_mat = prog.monoid.combine_kind == "matrix_scan" or tk == "matrix_scan"
         is_rc = tk == "recurrent_carry"
         sub = "recurrent_carry" if is_rc else ("c2_matrix_scan" if is_mat else "c2_affine_scan")
+        gh = "matrix_wy" if is_mat else ("" if is_rc else ("scalar" if prog.monoid.is_block_scalar_gain else "diag"))
         return OpAlgebraicTraits(
             AlgebraicRole.INTERVAL_SCAN, sub_op=sub,
             is_linear_in_basis=is_rc or bool(prog.monoid.is_block_scalar_gain),
-            is_matrix_scan=is_mat, is_recurrent_carry=is_rc,
+            is_matrix_scan=is_mat, is_recurrent_carry=is_rc, scan_gain_hint=gh,
             is_additive=is_rc,
         )
     if tk == "rope":
@@ -423,15 +431,15 @@ def classify_tile_program(prog: TileMonoidProgram) -> OpAlgebraicTraits:
             AlgebraicRole.ELEMENTWISE, sub_op="repr_convert", is_linear_in_basis=True,
             is_repr_convert=True, is_rematerializable=True,
         )
-    if tk == "rms_norm_bwd":
-        return OpAlgebraicTraits(AlgebraicRole.ROW_FOLD, sub_op="rms_norm_bwd", is_linear_in_basis=False)
+    if tk == "rms_norm_bwd" or (str(meta.get("ad_phase", "")).strip().lower() == "bwd" and str(meta.get("map_kind", "")).strip().lower() == "rms_norm"):
+        return OpAlgebraicTraits(AlgebraicRole.ROW_FOLD, sub_op="rms_norm_bwd", is_linear_in_basis=False, is_norm_bwd=True)
     if tk in ("rms_norm", "welford") or prog.monoid.combine_kind == "welford":
         is_welf = tk == "welford" or prog.monoid.combine_kind == "welford"
         return OpAlgebraicTraits(
             AlgebraicRole.ROW_FOLD, sub_op="welford" if is_welf else "rms_norm",
             is_linear_in_basis=False, is_epilogue_fusible=True,
-            supports_stream_ext=not is_welf, is_norm=True,
-            is_rematerializable=not is_welf,
+            supports_stream_ext=not is_welf, is_norm=True, is_welford=is_welf,
+            is_rematerializable=not is_welf, is_ortho_invariant=not is_welf,
         )
     if tf == "c0_index_map":
         sub = str(meta.get("index_map_kind", tk)).strip().lower() or tk
@@ -451,13 +459,15 @@ def classify_tile_program(prog: TileMonoidProgram) -> OpAlgebraicTraits:
             is_fusible_unary_epilogue=is_fus, is_activation=is_act,
             is_rematerializable=True, is_binary=op in POINTWISE_BINARY_OPS,
             is_additive=op in POINTWISE_ADDITIVE_OPS,
+            is_gated_act=op in ("swiglu", "geglu"), is_bias_add=(op == "bias_add"),
         )
     is_ord = prog.monoid.combine_kind in ("max", "min")
     return OpAlgebraicTraits(
         AlgebraicRole.ROW_FOLD,
         sub_op=("c0_min" if prog.monoid.combine_kind == "min" else "c0_max") if is_ord else "streaming_row_fold",
         is_linear_in_basis=not is_ord and prog.monoid.alg_class == ALG_C0_COMM,
-        is_order_monoid=is_ord, is_custom_monoid_fold=True,
+        is_order_monoid=is_ord, is_order_min=(prog.monoid.combine_kind == "min"),
+        is_custom_monoid_fold=True,
     )
 
 # 3. Direct Lifters into TileMonoidProgram
@@ -913,7 +923,6 @@ def is_apple_gpu_node(node: NodeArch) -> bool:
 
 _apple_ane_tflops = lambda n: max(0.0, float(es.peak_fp16_tflops)) if (es := n.engine_spec("ane")) is not None else (max(0.0, float(ex)) if (ex := getattr(n, "ane_tflops", None)) is not None else 0.0)
 _apple_sme2_tflops = lambda n: max(0.0, float(es.peak_fp16_tflops)) if (es := n.engine_spec("sme2")) is not None else (max(0.0, float(ex)) if (ex := getattr(n, "cpu_sme2_tflops", None)) is not None else 0.0)
-_NAX_SCALAR_ACTS = frozenset({"silu", "gelu", "relu", "tanh"})
 _TRIVIAL_EPILOGUE_EXPR_KINDS = frozenset({"", "identity", "linear_epilogue", "normalize_lse"})
 
 @dataclass(frozen=True)
@@ -928,7 +937,8 @@ class CanonicalEpiloguePlan:
     def scale(self) -> float: return self.alpha
 
 def _monoid_is_had64_homomorphic(monoid: MonoidSpec) -> bool:
-    return monoid.combine_kind in ("sum", "online_softmax", "online_lse") or (monoid.combine_kind == "affine_scan" and bool(monoid.is_block_scalar_gain))
+    mp = classify_monoid_algebra(monoid.resolved_combine_ir)
+    return (mp.is_linear_scalar and not mp.is_welford) or (mp.is_affine_scan and bool(monoid.is_block_scalar_gain))
 
 def resolve_canonical_epilogue(prog: TileMonoidProgram, epilogue_expr: Any = None) -> CanonicalEpiloguePlan:
     """Resolve all epilogue parameters, activations, FWHT64 flags, and eligibility predicates once."""
@@ -949,10 +959,10 @@ def resolve_canonical_epilogue(prog: TileMonoidProgram, epilogue_expr: Any = Non
     ortho_transform = ep.get("ortho_transform", meta.get("ortho_transform", None))
     eff_act = str(ep.get("act", ep.get("activation", ep.get("act_kind", meta.get("act", meta.get("activation", meta.get("act_kind", "")))))) or "").strip().lower()
     act_conflict = False
-    if expr_k in _NAX_SCALAR_ACTS:
+    if expr_k in POINTWISE_ACTIVATION_OPS:
         if not eff_act: eff_act = expr_k
         elif eff_act != expr_k: act_conflict = True
-    if not eff_act and len(op_kinds) == 1 and op_kinds[0] in _NAX_SCALAR_ACTS: eff_act = op_kinds[0]
+    if not eff_act and len(op_kinds) == 1 and op_kinds[0] in POINTWISE_ACTIVATION_OPS: eff_act = op_kinds[0]
     walsh_row, rad_sign_mask = int(ep.get("walsh_row", meta.get("walsh_row", 0)) or 0) & 63, int(ep.get("rad_sign_mask", meta.get("rad_sign_mask", 0)) or 0) & ((1 << 64) - 1)
     has_fwht64 = (
         bool(ep.get("emit_fwht64", meta.get("emit_fwht64", False))) or bool(meta.get("needs_fwht", False))
@@ -981,7 +991,7 @@ def resolve_canonical_epilogue(prog: TileMonoidProgram, epilogue_expr: Any = Non
             elif op == "scale": alpha *= float(pd.get("scale", pd.get("alpha", pd.get("value", 1.0))))
             elif op == "softcap": softcap = float(pd.get("softcap", pd.get("cap", pd.get("value", softcap))))
             elif op in ("act", "activation"): eff_act = str(pd.get("act", pd.get("kind", eff_act)) or "").strip().lower()
-            elif op in _NAX_SCALAR_ACTS: eff_act = op
+            elif op in POINTWISE_ACTIVATION_OPS: eff_act = op
             elif op in ("bias", "add_bias"): has_bias = True
             elif op in ("residual", "add_residual", "residual_add"):
                 has_residual = True
@@ -995,13 +1005,13 @@ def resolve_canonical_epilogue(prog: TileMonoidProgram, epilogue_expr: Any = Non
     if has_residual and beta == 0.0: beta = 1.0
     if skip_fwht and not _monoid_is_had64_homomorphic(prog.monoid): skip_fwht = False
     direct_ring_publish = bool(ep.get("direct_ring_publish", meta.get("direct_ring_publish", False))) or (str(ep.get("publish_mode", meta.get("publish_mode", ""))).strip().upper() == "DIRECT_RING")
-    is_scalar_only = (not has_bias and not has_residual and ortho_transform is None and not act_conflict and (expr_k in _TRIVIAL_EPILOGUE_EXPR_KINDS or expr_k in _NAX_SCALAR_ACTS) and (act is None or act in _NAX_SCALAR_ACTS) and all(op in _NAX_SCALAR_ACTS for op in op_kinds) and len(op_kinds) <= 1 and (act is None or all(op == act for op in op_kinds)))
+    is_scalar_only = (not has_bias and not has_residual and ortho_transform is None and not act_conflict and (expr_k in _TRIVIAL_EPILOGUE_EXPR_KINDS or expr_k in POINTWISE_ACTIVATION_OPS) and (act is None or act in POINTWISE_ACTIVATION_OPS) and all(op in POINTWISE_ACTIVATION_OPS for op in op_kinds) and len(op_kinds) <= 1 and (act is None or all(op == act for op in op_kinds)))
     is_identity = is_scalar_only and expr_k in _TRIVIAL_EPILOGUE_EXPR_KINDS and act is None and not op_kinds and alpha == 1.0 and beta == 0.0 and softcap == 0.0
     return CanonicalEpiloguePlan(expr_k, act, alpha, beta, softcap, has_bias, has_residual, op_kinds, ortho_transform, bool(has_fwht64 and not skip_fwht), walsh_row, skip_fwht, direct_ring_publish, is_identity, is_scalar_only, not is_identity, rad_sign_mask, has_fwht64)
 
 def _program_has_non_trivial_epilogue(prog: TileMonoidProgram, *, allow_scalar_only: bool = False, allowed_expr_kinds: tuple[str, ...] = ("identity", "linear_epilogue", "normalize_lse")) -> bool:
     plan = resolve_canonical_epilogue(prog)
-    if plan.expr_kind not in frozenset(k.strip().lower() for k in allowed_expr_kinds) and not (allow_scalar_only and plan.expr_kind in _NAX_SCALAR_ACTS and plan.is_scalar_only): return True
+    if plan.expr_kind not in frozenset(k.strip().lower() for k in allowed_expr_kinds) and not (allow_scalar_only and plan.expr_kind in POINTWISE_ACTIVATION_OPS and plan.is_scalar_only): return True
     return (not plan.is_scalar_only) if allow_scalar_only else plan.has_non_trivial_ops
 
 def _is_simple_c0_contract(prog: TileMonoidProgram, *, allow_scalar_epilogue: bool = False) -> bool:

@@ -13,7 +13,7 @@ from typing import Any, TypeVar
 import torch
 
 from .abi_schema import align_up_bytes
-from .algebra import ALG_C0_COMM, ALG_C1_LIFTED, ALG_C2_INTERVAL
+from .algebra import ALG_C0_COMM, ALG_C1_LIFTED, ALG_C2_INTERVAL, AlgebraicRole
 from .basis_gauge_types import check_tile_transfer_edge, verify_solved_sync_edges
 from .codec_algebra import CodecExpr, parse_codec_expr, unwrap_codec_transforms
 from .fabric_flow_ir import (
@@ -21,15 +21,20 @@ from .fabric_flow_ir import (
     OpConcurrencyPlan, Placement, TileTransferEdge,
 )
 from .graph_lowering_dp import SolvedTileGraph, SolvedTileOp, solve_dag_execution_schedule
-from .numerics_ir import COLLECTIVE_ALIASES as _IR_COLLECTIVE_ALIASES
+from .numerics_ir import COLLECTIVE_ALIASES as _IR_COLLECTIVE_ALIASES, traits_for_op_kind
 from .solver_dispatch import IndirectGridSpec, extract_indirect_grid_spec
 from .solver_ledger import SCOPE_EXECUTION_BACKEND
-from .tile_monoid_ir import TileMonoidProgram
+from .tile_monoid_ir import TileMonoidProgram, classify_tile_program
 
 ARENA_ALIGN_BYTES = 256
-TRANSFER_OP_KINDS = frozenset({"transfer", "allreduce"})
 _EXPLICIT_INDIRECT_KEYS = frozenset({"indirect_grid_spec", "indirect_grid_edge", "indirect_edge"})
 _ExecT = TypeVar("_ExecT", bound="BaseSolvedGraphExecutor")
+
+
+def is_transfer_solved_op(op: SolvedTileOp) -> bool:
+    if op.tile_program is not None:
+        return classify_tile_program(op.tile_program).role is AlgebraicRole.TRANSFER
+    return traits_for_op_kind(op.op_kind).role is AlgebraicRole.TRANSFER
 
 CODOMAIN_TO_TORCH: dict[str, torch.dtype] = {
     **dict.fromkeys(("f32", "fp32"), torch.float32), **dict.fromkeys(("i32", "int32", "u32"), torch.int32),
@@ -258,7 +263,7 @@ def build_transfer_plan_lookup(solved: SolvedTileGraph, *, world_size: int = 1, 
         return TransferPlanLookup(fused_prod, chained, frozenset())
     out_set, ops_by_id = set(solved.output_edges), {op.op_id: op for op in solved.ops}
     for op in solved.ops:
-        if op.op_kind not in TRANSFER_OP_KINDS: continue
+        if not is_transfer_solved_op(op): continue
         if isinstance(pid := solved.solver_ledger.get("direct_ring_publish", op.op_id), str) and pid in ops_by_id:
             pop = ops_by_id[pid]
             if pop.out_edges and pop.out_edges[0] not in out_set and pop.tile_program is not None:
@@ -384,9 +389,9 @@ class BaseSolvedGraphExecutor:
 
 __all__ = [
     "ARENA_ALIGN_BYTES", "BaseSolvedGraphExecutor", "CODOMAIN_TO_TORCH", "COLLECTIVE_ALIASES", "GraphMemoryLayout", "MONOID_TO_SPEC",
-    "OutputEdgeLayout", "SCOPE_EXECUTION_BACKEND", "TORCH_DTYPE_BYTES", "TRANSFER_OP_KINDS", "TransferPlanLookup",
+    "OutputEdgeLayout", "SCOPE_EXECUTION_BACKEND", "TORCH_DTYPE_BYTES", "TransferPlanLookup",
     "align_up", "allow_frontend", "auto_pack_weights", "bind_cdll_symbols", "build_transfer_plan_lookup", "ceil_div", "check_tile_transfer_edge", "codomain_to_torch_dtype",
-    "discharge_transfer_receipt", "edge_torch_dtype", "extract_transfer_edge", "extract_transfer_spec", "merge_param_tensors",
+    "discharge_transfer_receipt", "edge_torch_dtype", "extract_transfer_edge", "extract_transfer_spec", "is_transfer_solved_op", "merge_param_tensors",
     "open_execution_receipt", "prepare_graph_memory_layout", "resolve_bundle_kwargs", "resolve_compiled_schedule",
     "resolve_edge_bytes", "resolve_indirect_grid_binding",
     "resolve_op_io_edges", "resolve_op_prog", "resolve_transfer_rows_cols", "resolve_weight_stream_map", "torch_dtype_nbytes",

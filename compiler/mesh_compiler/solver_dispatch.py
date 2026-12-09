@@ -9,6 +9,7 @@ import inspect
 import math
 from typing import Any, Callable
 
+from .algebra import POINTWISE_ACTIVATION_OPS
 from .basis_gauge_types import type_check_program
 from .codec_micro_ir import lift_domain_to_codec_expr, lower_codec_to_transducer
 from .contract_ir import EpilogueSpec, TensorAtom
@@ -76,7 +77,6 @@ class LoweredDispatchArtifact:
 
 EmitterFn = Callable[[TileMonoidProgram, ParetoTilePlan, NodeArch], LoweredDispatchArtifact]
 _NAX_ATOM_STR = {TensorAtom.BF16: "bf16", TensorAtom.INT8_SYM: "i8", TensorAtom.INT4_SYM: "i4"}
-_NAX_SCALAR_ACTS = frozenset({"silu", "gelu", "relu", "tanh"})
 _ACT_CODOMAIN_STR = {TensorAtom.FP8_E4M3: "fp8", TensorAtom.INT8_SYM: "i8", TensorAtom.NVFP4_E2M1: "nvfp4"}
 _COPROCESSOR_TABLE: dict[LoweringISA, tuple[str, str, str, dict[str, tuple[str, str, str]]]] = {
     LoweringISA.APPLE_ANE: ("apple_ane", "libmesh-as4-ane.dylib", "create_symbol", {"i4": ("mesh_as4_ane_create_w4a8", "mesh_as4_ane_exec_w8a8", "w4a8"), "i8": ("mesh_as4_ane_create_w8a8", "mesh_as4_ane_exec_w8a8", "w8a8"), "bf16": ("mesh_as4_ane_create_fp16", "mesh_as4_ane_exec_fp16", "fp16")}),
@@ -91,7 +91,7 @@ def _extract_epilogue_spec(prog: TileMonoidProgram) -> EpilogueSpec | None:
     """Project canonical epilogue into scalar ``EpilogueSpec`` without rejecting."""
     ep_plan: CanonicalEpiloguePlan = resolve_canonical_epilogue(prog)
     act = ep_plan.act or (ep_plan.op_kinds[0] if ep_plan.op_kinds else "")
-    if act not in _NAX_SCALAR_ACTS:
+    if act not in POINTWISE_ACTIVATION_OPS:
         act = ""
     return None if (ep_plan.alpha == 1.0 and ep_plan.softcap == 0.0 and not act) else EpilogueSpec(scale=ep_plan.alpha, act=act, softcap=ep_plan.softcap)
 

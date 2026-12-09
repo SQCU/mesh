@@ -110,8 +110,13 @@ def normalize_collective_kind(
 
 
 _LEGACY_CONTRACTION_KINDS = frozenset({
-    "linear", "gemm", "matmul", "bmm", "wcodec_linear", "moe", "gate_up_act",
-    "dual_contract_act", "linear_dx", "linear_dw", "linear_publish",
+    "contract", "linear", "gemm", "gemv", "matmul", "bmm", "mm", "wcodec_linear", "moe", "moe_linear",
+    "grouped_gemm", "gate_up_act", "dual_contract_act", "linear_dx", "linear_dw",
+    "linear_publish", "wcodec_linear_publish", "moe_grouped_wcodec_publish",
+})
+_LEGACY_ORTHO_INVARIANT_KINDS = frozenset({
+    "rms_norm", "rmsnorm", "l2_norm", "l2norm", "dot", "dot_qk", "qk_dot",
+    "softmax_qk", "qk_softmax", "grad_norm_sq", "norm_sq", "cosine_sim",
 })
 _LEGACY_STREAM_2C_KINDS = frozenset({"attention", "streaming_softmax", "online_softmax", "draft_gather_gqa_fwd"})
 _LEGACY_ORDER_MONOID_KINDS = frozenset({"c0_max", "c0_min", "argmax", "topk", "sample"})
@@ -148,48 +153,71 @@ def traits_for_op_kind(op_kind: str) -> OpAlgebraicTraits:
     """Single canonical ``op_kind -> OpAlgebraicTraits`` decoder (used only at legacy/string boundaries)."""
     k = str(op_kind).strip().lower()
     if k in _LEGACY_CONTRACTION_KINDS:
+        is_dx, is_dw = (k == "linear_dx"), (k == "linear_dw")
+        is_pub = k in ("linear_publish", "wcodec_linear_publish", "moe_grouped_wcodec_publish")
         return OpAlgebraicTraits(
             AlgebraicRole.CONTRACTION, sub_op=k, is_linear_in_basis=True,
-            is_publish=(k == "linear_publish"),
-            collective_kind="all_reduce" if k == "linear_publish" else "",
+            is_publish=is_pub, is_trans_a=is_dw, is_trans_b=not (is_dx or is_dw),
+            is_batched_contraction=(k == "bmm"), is_dual_contract=(k in ("gate_up_act", "dual_contract_act")),
+            is_wcodec=(k in ("wcodec_linear", "wcodec_linear_publish")),
+            collective_kind="all_reduce" if is_pub else "",
         )
     if k in _LEGACY_STREAM_2C_KINDS:
         return OpAlgebraicTraits(
             AlgebraicRole.STREAM_2C, sub_op=k, is_linear_in_basis=False, is_epilogue_fusible=True,
+            is_gathered_stream=(k == "draft_gather_gqa_fwd"), is_ortho_invariant=True,
         )
     if k == "streaming_fold":
         return OpAlgebraicTraits(
             AlgebraicRole.STREAM_2C, sub_op=k, is_linear_in_basis=False, is_custom_monoid_fold=True,
+            is_ortho_invariant=True,
         )
     if k == "streaming_row_fold":
         return OpAlgebraicTraits(
             AlgebraicRole.ROW_FOLD, sub_op=k, is_linear_in_basis=False, is_custom_monoid_fold=True,
         )
-    if k == "rms_norm":
+    if k in ("rms_norm", "rmsnorm"):
         return OpAlgebraicTraits(
-            AlgebraicRole.ROW_FOLD, sub_op=k, is_linear_in_basis=False, is_epilogue_fusible=True,
-            supports_stream_ext=True, is_norm=True, is_rematerializable=True,
+            AlgebraicRole.ROW_FOLD, sub_op="rms_norm", is_linear_in_basis=False, is_epilogue_fusible=True,
+            supports_stream_ext=True, is_norm=True, is_rematerializable=True, is_ortho_invariant=True,
         )
     if k in ("welford", "layer_norm"):
         return OpAlgebraicTraits(
-            AlgebraicRole.ROW_FOLD, sub_op=k, is_linear_in_basis=False, is_epilogue_fusible=True, is_norm=True,
+            AlgebraicRole.ROW_FOLD, sub_op=k, is_linear_in_basis=False, is_epilogue_fusible=True,
+            is_norm=True, is_welford=True,
         )
     if k == "rms_norm_bwd":
-        return OpAlgebraicTraits(AlgebraicRole.ROW_FOLD, sub_op=k, is_linear_in_basis=False)
+        return OpAlgebraicTraits(AlgebraicRole.ROW_FOLD, sub_op=k, is_linear_in_basis=False, is_norm_bwd=True)
+    if k in _LEGACY_ORTHO_INVARIANT_KINDS:
+        return OpAlgebraicTraits(AlgebraicRole.ROW_FOLD, sub_op=k, is_linear_in_basis=False, is_ortho_invariant=True)
     if k in _LEGACY_ORDER_MONOID_KINDS:
-        return OpAlgebraicTraits(AlgebraicRole.ROW_FOLD, sub_op=k, is_linear_in_basis=False, is_order_monoid=True)
+        return OpAlgebraicTraits(
+            AlgebraicRole.ROW_FOLD, sub_op=k, is_linear_in_basis=False,
+            is_order_monoid=True, is_order_min=(k == "c0_min"),
+        )
     if k in _LEGACY_C2_SCAN_KINDS:
-        return OpAlgebraicTraits(AlgebraicRole.INTERVAL_SCAN, sub_op=k, is_linear_in_basis=(k == "c2_scalar"))
+        gh = "diag" if k == "c2_diag" else ("scalar" if k == "c2_scalar" else "")
+        return OpAlgebraicTraits(
+            AlgebraicRole.INTERVAL_SCAN, sub_op=k, is_linear_in_basis=(k == "c2_scalar"),
+            scan_gain_hint=gh,
+        )
     if k in ("c2_matrix_scan", "matrix_scan"):
-        return OpAlgebraicTraits(AlgebraicRole.INTERVAL_SCAN, sub_op=k, is_linear_in_basis=False, is_matrix_scan=True)
+        return OpAlgebraicTraits(
+            AlgebraicRole.INTERVAL_SCAN, sub_op=k, is_linear_in_basis=False,
+            is_matrix_scan=True, scan_gain_hint="matrix_wy",
+        )
     if k == "recurrent_carry":
         return OpAlgebraicTraits(
             AlgebraicRole.INTERVAL_SCAN, sub_op=k, is_linear_in_basis=True,
             is_recurrent_carry=True, is_additive=True,
         )
-    if k == "transfer" or k in COLLECTIVE_ALIASES:
+    if k in ("transfer", "transfer_node", "router_subspace_allreduce", "ep_rdma_dispatch", "ep_rdma_combine", "hier_softmax_reduce", "weight_ring_fetch", "crossing_sum_norm", "crossing_sum_sconv") or k in COLLECTIVE_ALIASES:
         ck = COLLECTIVE_ALIASES[k][0] if k in COLLECTIVE_ALIASES else ""
-        return OpAlgebraicTraits(AlgebraicRole.TRANSFER, sub_op="transfer", is_linear_in_basis=True, collective_kind=ck)
+        return OpAlgebraicTraits(
+            AlgebraicRole.TRANSFER, sub_op="transfer", is_linear_in_basis=True,
+            is_norm=(k == "crossing_sum_norm"), is_publish=(k == "crossing_sum_norm"),
+            collective_kind=ck,
+        )
     if k in _LEGACY_INDEX_MAP_KINDS:
         return OpAlgebraicTraits(
             AlgebraicRole.INDEX_MAP, sub_op=k, is_linear_in_basis=False,
@@ -218,6 +246,8 @@ def traits_for_op_kind(op_kind: str) -> OpAlgebraicTraits:
         is_rematerializable=True,
         is_binary=k in POINTWISE_BINARY_OPS,
         is_additive=k in POINTWISE_ADDITIVE_OPS,
+        is_gated_act=k in ("swiglu", "geglu"),
+        is_bias_add=k == "bias_add",
     )
 
 

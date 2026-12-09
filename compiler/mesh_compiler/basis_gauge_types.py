@@ -501,15 +501,6 @@ class SyncEdge:
 class SyncTypestateError(ValueError):
     """Raised when ``SolvedTileGraph.sync_edges`` violates causal or linear typestate."""
 
-_CROSS_RANK_OP_KINDS = frozenset({
-    "transfer", "transfer_node", "allreduce", "router_subspace_allreduce", "ep_rdma_dispatch",
-    "ep_rdma_combine", "hier_softmax_reduce", "weight_ring_fetch", "crossing_sum_norm",
-    "crossing_sum_sconv", "linear_publish", "wcodec_linear_publish", "moe_grouped_wcodec_publish",
-})
-_MULTI_STAGE_ISAS = frozenset({
-    "sm120_tc_jit_splitk", "sm120_tc_splitkv_fa", "sm120_c2_chunked", "apple_air_c2_chunked",
-})
-_C2_MULTI_STAGE_KINDS = frozenset({"c2_affine_scan", "c2_matrix_scan", "affine_scan", "matrix_scan", "c2_diag", "c2_scalar"})
 
 def _sync_isa_value(op: Any) -> str:
     raw = getattr(op, "lowering_isa", "")
@@ -517,12 +508,15 @@ def _sync_isa_value(op: Any) -> str:
 
 def _sync_engine_class(isa_val: str) -> str:
     if isa_val in ("apple_ane", "apple_sme2"): return isa_val.split("_", 1)[1]
-    return "apple_gpu" if isa_val.startswith("apple_air") else ("cuda_gpu" if isa_val.startswith("sm120_") else "")
+    return "apple_gpu" if isa_val.startswith("apple_") else ("cuda_gpu" if isa_val.startswith("sm120_") else "")
 
 def _is_cross_rank_op(op: Any) -> bool:
-    if str(getattr(op, "op_kind", "") or "").strip().lower() in _CROSS_RANK_OP_KINDS: return True
+    from .algebra import AlgebraicRole
+    from .numerics_ir import traits_for_op_kind
     tp = getattr(op, "tile_program", None)
     if tp is not None and str(getattr(tp, "kind", "") or "").strip().lower() == "transfer": return True
+    tr = traits_for_op_kind(str(getattr(op, "op_kind", "") or ""))
+    if tr.role is AlgebraicRole.TRANSFER or tr.is_publish: return True
     attrs = _raw_payload_to_dict(getattr(op, "attrs", ()))
     orig_attrs = getattr(getattr(op, "orig_ir_node", None), "attrs", None)
     if isinstance(orig_attrs, Mapping):
@@ -530,12 +524,14 @@ def _is_cross_rank_op(op: Any) -> bool:
     return bool(attrs.get("collective") or attrs.get("transfer_edge"))
 
 def _is_multi_stage_op(op: Any, isa_val: str) -> bool:
+    from .algebra import AlgebraicRole
+    from .numerics_ir import traits_for_op_kind
+    del isa_val
     tp = getattr(op, "tile_program", None)
-    return (
-        isa_val in _MULTI_STAGE_ISAS or int(getattr(getattr(op, "plan", None), "split_factor", 1) or 1) > 1
-        or str(getattr(op, "op_kind", "") or "").strip().lower() in _C2_MULTI_STAGE_KINDS
-        or (tp is not None and str(getattr(tp, "kind", "") or "").strip().lower() in ("affine_scan", "matrix_scan"))
-    )
+    if int(getattr(getattr(op, "plan", None), "split_factor", 1) or 1) > 1: return True
+    if tp is not None and bool(getattr(tp, "is_interval_scan", False)): return True
+    tr = traits_for_op_kind(str(getattr(op, "op_kind", "") or ""))
+    return tr.role is AlgebraicRole.INTERVAL_SCAN and not tr.is_recurrent_carry
 
 def derive_sync_edges_from_ops(ops: Sequence[Any], *, is_apple: bool = False) -> tuple[SyncEdge, ...]:
     producer_by_edge: dict[str, tuple[int, Any]] = {}

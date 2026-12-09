@@ -81,7 +81,9 @@ def _make_grad_val(name: str, tmpl: IRValue | None, *, shape: tuple[int, ...] = 
 def _classify(node: IRNode) -> str:
     tr = infer_ir_node_traits(node)
     if tr.role is AlgebraicRole.CONTRACTION:
-        return tr.sub_op if tr.sub_op in ("linear_dx", "linear_dw", "gate_up_act") else "linear"
+        if tr.is_dual_contract: return "gate_up_act"
+        if not tr.is_trans_b: return "linear_dw" if tr.is_trans_a else "linear_dx"
+        return "linear"
     if tr.is_norm:
         return "rms_norm"
     if tr.role is AlgebraicRole.TRANSFER:
@@ -89,12 +91,12 @@ def _classify(node: IRNode) -> str:
     if tr.role is AlgebraicRole.INTERVAL_SCAN:
         return "recurrent_carry" if tr.is_recurrent_carry else "affine_scan"
     if tr.role is AlgebraicRole.INDEX_MAP:
-        return tr.sub_op if tr.sub_op in ("transpose", "concat") else "other"
+        return tr.sub_op if tr.is_rematerializable else "other"
     if tr.role is AlgebraicRole.ELEMENTWISE:
         if tr.is_rope: return "rope"
         if tr.is_repr_convert: return "repr_convert"
-        if tr.sub_op == "bias_add": return "bias_add"
-        if tr.sub_op in ("swiglu", "geglu"): return "gated_act"
+        if tr.is_bias_add: return "bias_add"
+        if tr.is_gated_act: return "gated_act"
         return "elementwise"
     return "other"
 
@@ -204,7 +206,7 @@ class _ReverseModeEmitter:
 
     def _xfer(self, fwd: IRNode, ig: str, tmpl: str, base: str, suf: str, *, dck: str = "", sov: tuple[int, int] | None = None) -> str:
         a, tp, tr = fwd.attrs, fwd.attrs.get("tile_program"), infer_ir_node_traits(fwd)
-        tpm = dict(tp.metadata) if isinstance(tp, TileMonoidProgram) and tp.kind == "transfer" else {}
+        tpm = dict(tp.metadata) if isinstance(tp, TileMonoidProgram) else {}
         ck = _XFER_ALIASES.get(str(tr.collective_kind or tpm.get("collective_kind") or dck or "").strip().lower(), "") or _XFER_ALIASES.get(dck, "") or "p2p"
         ws, wc = max(1, int(a.get("world_size", a.get("tp_size", tpm.get("world_size", 2))) or 2)), str(a.get("wire_codec", tpm.get("wire_codec", "bf16"))).strip().lower() or "bf16"
         ml = (str(a.get("monoid_kind", a.get("monoid", "c0_add"))).strip().lower() in ("c0_add", "c0_sum", "sum", "add", "overwrite")) if ck in ("all_reduce", "reduce_scatter") else True
@@ -323,7 +325,7 @@ class _ReverseModeEmitter:
         if (od := self._od(nd)) is None or not (inps := [x for x in nd.inputs if x]): return
         dy, exp, tp, sub = od[1], str(nd.attrs.get("op_kind", "")).strip().lower(), nd.attrs.get("tile_program"), _u(nd, 1, nir.MG_EW_ADD)
         if exp and exp != "elementwise": op = exp
-        elif isinstance(tp, TileMonoidProgram) and tp.kind == "pointwise" and (top := str(dict(tp.metadata).get("op_kind", "")).strip().lower()):
+        elif isinstance(tp, TileMonoidProgram) and tp.is_elementwise_map and (top := str(dict(tp.metadata).get("op_kind", "")).strip().lower()):
             op = "sub" if (top == "scale" and len(inps) >= 2 and _f(nd, 0) == 0.0) else top
         else: op = "sub" if (sub == nir.MG_EW_SCALE and len(inps) >= 2 and _f(nd, 0) == 0.0) else ("scale" if (sub == nir.MG_EW_ADD_SCALE and len(inps) == 1) else _EW_NAMES.get(sub, "add"))
         al = _f(nd, 0, float(nd.attrs.get("alpha", 1.0)))
@@ -345,7 +347,7 @@ class _ReverseModeEmitter:
     def _vjp_rope(self, nd: IRNode) -> None:
         if (od := self._od(nd)) is None or not nd.inputs or not nd.inputs[0] or nd.inputs[0] not in self.needs_grad: return
         dy, x, a, tp = od[1], nd.inputs[0], nd.attrs, nd.attrs.get("tile_program")
-        tpm = dict(tp.metadata) if isinstance(tp, TileMonoidProgram) and tp.kind == "rope" else {}
+        tpm = dict(tp.metadata) if isinstance(tp, TileMonoidProgram) else {}
         xsh = self.values[x].shape if x in self.values else ()
         r, nh, hd = int(a.get("rows", tpm.get("rows", 0)) or 0), int(a.get("num_heads", a.get("num_q_heads", tpm.get("num_heads", 0))) or 0), int(a.get("head_dim", tpm.get("head_dim", 0)) or 0)
         if len(xsh) >= 3: r, nh, hd = r or int(math.prod(max(1, int(d)) for d in xsh[:-2])), nh or int(xsh[-2]), hd or int(xsh[-1])
@@ -358,7 +360,7 @@ class _ReverseModeEmitter:
     def _vjp_repr_convert(self, nd: IRNode) -> None:
         if (od := self._od(nd)) is None or not (x := next((i for i in nd.inputs if i), None)) or x not in self.needs_grad: return
         dy, a, tp = od[1], nd.attrs, nd.attrs.get("tile_program")
-        tpm = dict(tp.metadata) if isinstance(tp, TileMonoidProgram) and tp.kind == "repr_convert" else {}
+        tpm = dict(tp.metadata) if isinstance(tp, TileMonoidProgram) else {}
         _, sr, sc = _shape_rc(self.values[x].shape if x in self.values else (), 1)
         r, c, ok = max(1, int(a.get("rows", _u(nd, 0) or sr) or sr)), max(1, int(a.get("cols", _u(nd, 1) or sc) or sc)), str(a.get("op_kind", "")).strip().lower()
         sb, db = str(a.get("src_basis", tpm.get("src_basis", "fwht64" if ok in ("ifwht64", "inv_fwht") else "identity"))).strip().lower(), str(a.get("dst_basis", tpm.get("dst_basis", "fwht64" if ok in ("fwht64", "fwht") else "identity"))).strip().lower()
@@ -374,7 +376,7 @@ class _ReverseModeEmitter:
         nb, na = bnm in self.needs_grad, bool(anm and anm in self.needs_grad)
         if not (nb or na): return
         at, tp = nd.attrs, nd.attrs.get("tile_program")
-        tpm = dict(tp.metadata) if isinstance(tp, TileMonoidProgram) and tp.kind == "affine_scan" else {}
+        tpm = dict(tp.metadata) if isinstance(tp, TileMonoidProgram) else {}
         rval = self.values.get(out) or self.values.get(bnm); rsh = rval.shape if rval is not None else ()
         sb, sl, sd = (int(math.prod(max(1, int(d)) for d in rsh[:-2])) if len(rsh) >= 3 else 1), (int(rsh[-2]) if len(rsh) >= 2 else (int(rsh[0]) if rsh else 1)), (int(rsh[-1]) if rsh else 64)
         bsz, lsz, dsz = max(1, int(at.get("batch", at.get("B", tp.batch if isinstance(tp, TileMonoidProgram) else sb)) or sb)), max(1, int(at.get("seq_len", at.get("L", _u(nd, 0) or (tp.m if isinstance(tp, TileMonoidProgram) else sl))) or sl)), max(1, int(at.get("d_state", at.get("D", _u(nd, 1) or tpm.get("D_state", sd))) or sd))
@@ -405,7 +407,7 @@ class _ReverseModeEmitter:
         nx, nw = (x in self.needs_grad or bool(res and res in self.needs_grad)), bool(w and w in self.needs_grad)
         if not (nx or nw): return
         a, tp = nd.attrs, nd.attrs.get("tile_program")
-        tpm = dict(tp.metadata) if isinstance(tp, TileMonoidProgram) and tp.kind == "rms_norm" else {}
+        tpm = dict(tp.metadata) if isinstance(tp, TileMonoidProgram) else {}
         _, sr, sc = _shape_rc(self.values[x].shape if x in self.values else (), 1)
         tr = infer_ir_node_traits(nd)
         is_cross_norm = tr.is_norm and tr.is_publish

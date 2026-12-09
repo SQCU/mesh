@@ -27,9 +27,9 @@ from .fabric_flow_ir import CrossingEpilogueFusion, DagExecutionSchedule, TileTr
 from .graph_lowering_dp import SolvedTileGraph, SolvedTileOp, compile_to_solved_tile_graph
 from .hardware_model import NodeArch, air_capability_for_node, get_node_arch
 from .solved_graph_executor import (
-    ARENA_ALIGN_BYTES, TRANSFER_OP_KINDS, BaseSolvedGraphExecutor, allow_frontend,
+    ARENA_ALIGN_BYTES, BaseSolvedGraphExecutor, allow_frontend,
     auto_pack_weights, build_transfer_plan_lookup, ceil_div, discharge_transfer_receipt,
-    edge_torch_dtype, extract_transfer_spec, merge_param_tensors, open_execution_receipt,
+    edge_torch_dtype, extract_transfer_spec, is_transfer_solved_op, merge_param_tensors, open_execution_receipt,
     prepare_graph_memory_layout, resolve_compiled_schedule, resolve_edge_bytes,
     resolve_indirect_grid_binding, resolve_op_prog, resolve_weight_stream_map,
     torch_dtype_nbytes, validate_solved_graph, verify_solved_sync_edges,
@@ -925,12 +925,12 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                 replace(op, tile_program=replace(op.tile_program, metadata=tuple((k, v) for k, v in op.tile_program.metadata if k not in ("direct_ring_publish", "publish_wire_codec"))))
                 if (op.tile_program is not None and (dict(op.tile_program.metadata).get("direct_ring_publish") or dict(op.tile_program.metadata).get("publish_wire_codec"))) else op for op in solved.ops
             ))
-        if not any(op.op_kind in TRANSFER_OP_KINDS for op in solved.ops):
+        if not any(is_transfer_solved_op(op) for op in solved.ops):
             return lower_solved_tile_graph(solved, node)
         fused_ids, comp_ops, updated_by_id = set(self._fused_producer_map.values()), list[SolvedTileOp](), dict[str, SolvedTileOp]()
         prod_to_xfer = {pid: xid for xid, pid in self._fused_producer_map.items()}
         for op in solved.ops:
-            if op.op_kind in TRANSFER_OP_KINDS:
+            if is_transfer_solved_op(op):
                 continue
             if op.op_id in fused_ids and op.tile_program is not None:
                 xid = prod_to_xfer.get(op.op_id, "")
@@ -943,7 +943,7 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
         by_id, comp_final = dict(comp.artifacts), {op.op_id: op for op in comp.solved_graph.ops}
         merged, final_ops = list[tuple[str, LoweredDispatchArtifact]](), list[SolvedTileOp]()
         for op in solved.ops:
-            if op.op_kind in TRANSFER_OP_KINDS:
+            if is_transfer_solved_op(op):
                 from .codec_algebra import codec_expr_tag
                 ck, mk, cexpr, edge = extract_transfer_spec(op, solved, rank=self.rank, world_size=self.world_size)
                 plan = op.plan or (op.tile_program.selected_plan if op.tile_program is not None else None)
@@ -1031,7 +1031,7 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                         op_span[op.op_id] = op_span[host_xfer_id]
                         op_pos[op.op_id] = op_pos[host_xfer_id]
                     continue
-                if op.op_kind in TRANSFER_OP_KINDS:
+                if is_transfer_solved_op(op):
                     op_xfer[op.op_id] = True
                     op_d, xe = self._compile_transfer_op(op, ctx, dispatches, op_pos, receipt, epilogue_fusion=ep_fusions.get(op.op_id))
                     xfers.append(xe)
@@ -1175,7 +1175,7 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
     def _ensure_direct_ring_session(self) -> Any:
         if self._direct_ring is None:
             sig = "|".join(f"{op.op_id}:{op.op_kind}:{op.in_edges}:{op.out_edges}" for op in self.solved_tile_graph.ops)
-            return self._init_direct_ring(self.node_arch, sig, max(1, sum(1 for op in self.solved_tile_graph.ops if op.op_kind in TRANSFER_OP_KINDS)))
+            return self._init_direct_ring(self.node_arch, sig, max(1, sum(1 for op in self.solved_tile_graph.ops if is_transfer_solved_op(op))))
         return self._direct_ring
 
     def _emit_aot_crossing(

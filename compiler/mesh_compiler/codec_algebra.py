@@ -20,7 +20,7 @@ from .abi_schema import (
     ATOM_SPECS, ATOM_SPEC_BY_NAME, CODEC_DESC_MAGIC, DYADIC_LUT2_I8, SPARSE_DTYPE_SPECS,
     AtomId, BasisKind, CodecDescriptor, LutKind, ScaleFmt, SparseDtype,
 )
-from .algebra import ALG_C0_COMM
+from .algebra import ALG_C0_COMM, AlgebraicRole, classify_monoid_algebra
 from .basis_gauge_types import IDENTITY_BASIS, RAD_FWHT64_BASIS, OrthoBasis, OrthoKind
 from .hardware_model import CodecStructure, HwOperand, M5_ULTRA_NODE, NodeArch, derive_codec_bw, derive_local_linear_cost, get_node_arch
 from .topology import DirectedLink
@@ -1361,16 +1361,16 @@ def to_bilinear_terms(expr: CodecExpr, *, total_width: int = 4096, channel_energ
 
 
 def term_homomorphic_classes(expr: CodecExpr, monoid_kind: str, *, block_scalar_gain: bool = True, total_width: int = 4096) -> tuple[tuple[BilinearTerm, HomomorphismClass], ...]:
-    mk = str(monoid_kind).strip().lower()
+    mp = classify_monoid_algebra(monoid_kind)
     res: list[tuple[BilinearTerm, HomomorphismClass]] = []
     for t in to_bilinear_terms(expr, total_width=total_width).terms:
         has_rot = any(b.is_hadamard or b.kind == OrthoKind.ROTATION for b in t.ortho_bases)
-        if mk not in _ALL_MONOIDS: cls = HomomorphismClass.DECODE_ONLY
-        elif mk in _OVERWRITE_MONOIDS: cls = HomomorphismClass.EXACT
-        elif mk in _NONLINEAR_MONOIDS:
+        if not mp.is_known or mp.is_matrix_scan: cls = HomomorphismClass.DECODE_ONLY
+        elif mp.is_overwrite: cls = HomomorphismClass.EXACT
+        elif mp.is_nonlinear_coord:
             bad = has_rot or t.radix_spec is not None or t.support_kind in ("topk_mask", "low_rank") or (isinstance(t.codec, CodecAtom) and t.codec.kind == AtomKind.RVQ_27B) or (isinstance(t.codec, StreamLutCode) and (t.codec.group_dim > 1 or t.codec.lattice_coset or t.codec.entropy_wrap))
             cls = HomomorphismClass.DECODE_ONLY if bad else HomomorphismClass.EXACT
-        elif (mk in _AFFINE_SCAN_MONOIDS and (has_rot or t.rank_r > 0) and not block_scalar_gain) or (mk in {"c1_welford", "welford"} and t.gauge_alpha != 0.0 and not t.gauge_folded):
+        elif (mp.is_affine_scan and (has_rot or t.rank_r > 0) and not block_scalar_gain) or (mp.is_welford and t.gauge_alpha != 0.0 and not t.gauge_folded):
             cls = HomomorphismClass.DECODE_ONLY
         else: cls = HomomorphismClass.FRAME_EQUIVARIANT if has_rot else HomomorphismClass.EXACT
         res.append((t, cls))
@@ -1381,6 +1381,8 @@ def price_chain_homomorphic_flow(
     expr: CodecExpr, op_chain: Sequence[tuple[str, str]], *, node_arch: str | NodeArch = M5_ULTRA_NODE,
     num_elems: int = 256 * 4096, link_gbs: float = 0.0, channel_energies: Sequence[float] | None = None, total_width: int = 4096,
 ) -> ChainHomomorphicCost:
+    from .numerics_ir import traits_for_op_kind
+
     node, n_el = resolve_target_node(node_arch), max(1, int(num_elems))
     dram_b_us = max(1e-6, float(node.total_dram_bw_gbs) * float(node.mem_bw_efficiency) * 1e3)
     link_b_us = max(1e-6, float(link_gbs) * 1e3) if link_gbs > 0.0 else 0.0
@@ -1396,11 +1398,13 @@ def price_chain_homomorphic_flow(
         encoded, dec_steps, hom_ok = True, [], 0
         for step_i, (op_k, mk) in enumerate(op_chain):
             op_l, mk_l = op_k.strip().lower(), mk.strip().lower()
-            is_comm = op_l in ("transfer", "allreduce", "reducescatter", "allgather", "broadcast", "p2p")
+            tr_op = traits_for_op_kind(op_l)
+            mp = classify_monoid_algebra(mk_l)
+            is_comm = tr_op.role is AlgebraicRole.TRANSFER
             bw_use = link_b_us if (is_comm and link_b_us > 0.0) else dram_b_us
-            if op_l in ("silu", "gelu", "relu", "tanh", "sigmoid", "softcap", "swiglu", "geglu") or mk_l in _NONLINEAR_MONOIDS:
+            if (tr_op.role is AlgebraicRole.ELEMENTWISE and not tr_op.is_linear_in_basis and not tr_op.is_rope) or mp.is_nonlinear_coord:
                 cls = HomomorphismClass.DECODE_ONLY if (t.is_hadamard or bpe_t < 16.0 or t.radix_spec is not None) else HomomorphismClass.EXACT
-            elif op_l in _WEIGHT_ABSORBABLE_OPS or op_l in _ORTHO_INVARIANT_OPS:
+            elif tr_op.role is AlgebraicRole.CONTRACTION or tr_op.is_ortho_invariant:
                 cls = HomomorphismClass.FRAME_EQUIVARIANT if t.is_hadamard else HomomorphismClass.EXACT
             else:
                 cls = term_homomorphic_classes(OrthoWrap(t.ortho_bases[0], t.codec) if t.is_hadamard else t.codec, mk_l or "c0_sum")[0][1]
@@ -2259,14 +2263,6 @@ def resolve_target_node(target: str | NodeArch) -> NodeArch:
     key = target.strip().lower().replace("-", "_")
     return get_node_arch(_TARGET_ALIASES.get(key, key))
 
-_OVERWRITE_MONOIDS = frozenset({"overwrite"})
-_LINEAR_SCALAR_MONOIDS = frozenset({"overwrite", "c0_add", "c0_sum", "sum", "add", "c1_online_softmax", "online_softmax", "c1_online_lse", "online_lse", "c1_welford", "welford"})
-_AFFINE_SCAN_MONOIDS = frozenset({"c2_affine_scan", "affine_scan"})
-_NONLINEAR_MONOIDS = frozenset({"c0_max", "max", "c0_min", "min", "c0_prod", "prod", "mul"})
-_ALL_MONOIDS = _LINEAR_SCALAR_MONOIDS | _AFFINE_SCAN_MONOIDS | _NONLINEAR_MONOIDS
-_ORTHO_INVARIANT_OPS = frozenset({"rms_norm", "rmsnorm", "l2_norm", "l2norm", "dot", "dot_qk", "qk_dot", "softmax_qk", "qk_softmax", "grad_norm_sq", "norm_sq", "cosine_sim"})
-_WEIGHT_ABSORBABLE_OPS = frozenset({"linear", "matmul", "gemm", "gemv", "bmm", "mm", "wcodec_linear", "moe_linear", "grouped_gemm"})
-
 def adjoint_codec_expr(expr: CodecExpr) -> CodecExpr:
     if isinstance(expr, (CodecAtom, StreamLutCode, LogRangeCode)): return replace(expr, is_adjoint=not expr.is_adjoint)
     if isinstance(expr, MixedRadixPack): return replace(expr, inner=adjoint_codec_expr(expr.inner), is_adjoint=not expr.is_adjoint)
@@ -2283,30 +2279,35 @@ def adjoint_codec_expr(expr: CodecExpr) -> CodecExpr:
     raise TypeError(f"Unsupported CodecExpr: {type(expr)}")
 
 def is_homomorphic_for_monoid(expr: CodecExpr, monoid_kind: str, *, block_scalar_gain: bool = True) -> bool:
-    mk = str(monoid_kind).strip().lower()
-    if mk not in _ALL_MONOIDS: return False
-    rec = lambda sub: is_homomorphic_for_monoid(sub, mk, block_scalar_gain=block_scalar_gain)
-    if isinstance(expr, CodecAtom): return True if mk in _OVERWRITE_MONOIDS else (expr.kind != AtomKind.RVQ_27B if mk in _NONLINEAR_MONOIDS else True)
-    if isinstance(expr, StreamLutCode): return True if mk in _OVERWRITE_MONOIDS else ((expr.group_dim == 1 and expr.lattice_coset is None and expr.entropy_wrap is None) if mk in _NONLINEAR_MONOIDS else True)
-    if isinstance(expr, LogRangeCode): return True if mk in _OVERWRITE_MONOIDS else (mk not in _NONLINEAR_MONOIDS)
-    if isinstance(expr, MixedRadixPack): return True if mk in _OVERWRITE_MONOIDS else (False if mk in _NONLINEAR_MONOIDS else rec(expr.inner))
+    mp = classify_monoid_algebra(monoid_kind)
+    if not mp.is_known or mp.is_matrix_scan: return False
+    rec = lambda sub: is_homomorphic_for_monoid(sub, monoid_kind, block_scalar_gain=block_scalar_gain)
+    if isinstance(expr, CodecAtom): return True if mp.is_overwrite else (expr.kind != AtomKind.RVQ_27B if mp.is_nonlinear_coord else True)
+    if isinstance(expr, StreamLutCode): return True if mp.is_overwrite else ((expr.group_dim == 1 and expr.lattice_coset is None and expr.entropy_wrap is None) if mp.is_nonlinear_coord else True)
+    if isinstance(expr, LogRangeCode): return True if mp.is_overwrite else (not mp.is_nonlinear_coord)
+    if isinstance(expr, MixedRadixPack): return True if mp.is_overwrite else (False if mp.is_nonlinear_coord else rec(expr.inner))
     if isinstance(expr, OrthoWrap):
         if expr.basis == IDENTITY_BASIS or expr.basis.kind in (OrthoKind.NONE, OrthoKind.PERM): return rec(expr.inner)
         if expr.basis.kind in (OrthoKind.RADEMACHER_FWHT, OrthoKind.PLAIN_FWHT, OrthoKind.ROTATION):
-            return False if (mk in _NONLINEAR_MONOIDS or (mk in _AFFINE_SCAN_MONOIDS and not block_scalar_gain)) else rec(expr.inner)
-        return rec(expr.inner) if mk in (_OVERWRITE_MONOIDS | {"c0_add", "c0_sum", "sum", "add"}) else False
+            return False if (mp.is_nonlinear_coord or (mp.is_affine_scan and not block_scalar_gain)) else rec(expr.inner)
+        return rec(expr.inner) if (mp.is_overwrite or mp.is_sum_like) else False
     if isinstance(expr, DiagonalGauge):
-        return False if ((mk in {"c1_welford", "welford"} and expr.alpha != 0.0) or mk in {"c0_prod", "prod", "mul"}) else rec(expr.inner)
-    if isinstance(expr, SparseOutlierSplit): return False if mk in _NONLINEAR_MONOIDS else (rec(expr.outlier) and rec(expr.bulk))
+        return False if ((mp.is_welford and expr.alpha != 0.0) or mp.is_product) else rec(expr.inner)
+    if isinstance(expr, SparseOutlierSplit): return False if mp.is_nonlinear_coord else (rec(expr.outlier) and rec(expr.bulk))
     if isinstance(expr, BlockSplitSum): return all(rec(s.codec) for s in expr.strata if s.width > 0)
-    if isinstance(expr, SubspaceSplitSum): return False if (mk in _NONLINEAR_MONOIDS or (mk in _AFFINE_SCAN_MONOIDS and not block_scalar_gain)) else (rec(expr.subspace) and rec(expr.complement))
-    if isinstance(expr, ResidualCode): return False if (mk in _NONLINEAR_MONOIDS or (mk in _AFFINE_SCAN_MONOIDS and expr.rank_r > 0 and not block_scalar_gain)) else (rec(expr.base) and rec(expr.residual))
-    if isinstance(expr, RecurrentCarryCodec): return False if mk in _NONLINEAR_MONOIDS else (rec(expr.base) and rec(expr.carry))
+    if isinstance(expr, SubspaceSplitSum): return False if (mp.is_nonlinear_coord or (mp.is_affine_scan and not block_scalar_gain)) else (rec(expr.subspace) and rec(expr.complement))
+    if isinstance(expr, ResidualCode): return False if (mp.is_nonlinear_coord or (mp.is_affine_scan and expr.rank_r > 0 and not block_scalar_gain)) else (rec(expr.base) and rec(expr.residual))
+    if isinstance(expr, RecurrentCarryCodec): return False if mp.is_nonlinear_coord else (rec(expr.base) and rec(expr.carry))
     if isinstance(expr, KVCacheCodec): return rec(expr.hot) and rec(expr.cold)
     raise TypeError(f"Unsupported CodecExpr: {type(expr)}")
 
-def is_ortho_invariant_op(op_name: str) -> bool: return str(op_name).strip().lower() in _ORTHO_INVARIANT_OPS
-def can_absorb_ortho_into_weight(op_name: str) -> bool: return str(op_name).strip().lower() in _WEIGHT_ABSORBABLE_OPS
+def is_ortho_invariant_op(op_name: str) -> bool:
+    from .numerics_ir import traits_for_op_kind
+    return traits_for_op_kind(op_name).is_ortho_invariant
+
+def can_absorb_ortho_into_weight(op_name: str) -> bool:
+    from .numerics_ir import traits_for_op_kind
+    return traits_for_op_kind(op_name).role is AlgebraicRole.CONTRACTION
 
 def lower_to_micro_ir(expr: CodecExpr, *, direction: str = "decode", skip_fwht: bool = False) -> Any:
     from .codec_micro_ir import lower_codec_expr

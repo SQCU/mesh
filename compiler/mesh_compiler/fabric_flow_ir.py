@@ -9,7 +9,7 @@ from itertools import combinations
 import math
 from typing import Any, Mapping, Optional, Sequence
 from .abi_schema import is_compressed_wire_codec, resolve_wire_page_spec
-from .algebra import ALG_C0_COMM, ALG_C2_INTERVAL, RED_SUM_F32, RED_SUM_HAD_I6, RED_SUM_HAD_I8, AlgebraicOp
+from .algebra import ALG_C0_COMM, ALG_C2_INTERVAL, RED_SUM_F32, RED_SUM_HAD_I6, RED_SUM_HAD_I8, AlgebraicOp, classify_monoid_algebra
 from .basis_gauge_types import SyncEdge, SyncTypestateError, verify_solved_sync_edges as _verify_sync_edges_bg
 from .codec_algebra import (
     ATOM_INT6, RAD_FWHT64_BASIS, CodecExpr, OrthoWrap, effective_bpe,
@@ -87,13 +87,6 @@ TB5_MESH0_RDMA_LINK = InterconnectLink("mesh0_one_sided_0", getattr(_TB5_PROF, "
 
 # 2. TileTransferEdge, Ortho Cancellation, C2 Prefix Scan, & Adjoint Functor
 
-_ALWAYS_HAD64_HOMOMORPHIC_MONOIDS = frozenset({"overwrite", "c0_add", "c0_sum", "sum", "add", "c1_online_softmax", "online_softmax"})
-_C2_AFFINE_SCAN_MONOIDS = frozenset({"c2_affine_scan", "affine_scan"})
-_C2_MATRIX_SCAN_MONOIDS = frozenset({"c2_matrix_scan", "matrix_scan"})
-_C2_SCAN_MONOIDS = _C2_AFFINE_SCAN_MONOIDS | _C2_MATRIX_SCAN_MONOIDS
-_HAD64_HOMOMORPHIC_MONOIDS = _ALWAYS_HAD64_HOMOMORPHIC_MONOIDS | _C2_AFFINE_SCAN_MONOIDS
-ORTHO_INVARIANT_ENDPOINTS = frozenset({"rms_norm", "l2_norm", "dot_qk", "weight_absorbed_linear"})
-
 @dataclass(frozen=True)
 class TileTransferEdge:
     edge_id: str; src: Placement; dst: Placement; num_rows: int; row_elems: int
@@ -106,7 +99,7 @@ class TileTransferEdge:
     skip_encode_fwht: bool = False; skip_decode_fwht: bool = False; is_block_scalar_gain: bool = True
     scan_direction: str = "forward"; operand_order: str = "peer_left"
     interval: tuple[int, int] | None = None; scan_gain_mode: str = "scalar"; transition_transpose: bool = False
-    effective_scalar_gain = property(lambda self: bool(self.is_block_scalar_gain and self.scan_gain_mode not in ("diag", "matrix_wy") and self.monoid_kind.lower() not in _C2_MATRIX_SCAN_MONOIDS))
+    effective_scalar_gain = property(lambda self: bool(self.is_block_scalar_gain and self.scan_gain_mode not in ("diag", "matrix_wy") and not classify_monoid_algebra(self.monoid_kind).is_matrix_scan))
     is_local_fusable = property(lambda self: self.src.node_id == self.dst.node_id and self.src.device_id == self.dst.device_id)
     wire_bytes = property(lambda self: int(math.ceil(self.num_rows * self.row_elems * (effective_bpe(self.codec) / 8.0))) + self.num_rows * self.aux_bytes_per_row)
 
@@ -121,13 +114,13 @@ def _reverse_link_id(link_id: str, src: Placement, dst: Placement) -> str:
     return next((link_id.replace(p, r, 1) for p, r in pats if p in link_id), "")
 
 def adjoint_tile_transfer_edge(edge: TileTransferEdge) -> TileTransferEdge | tuple[TileTransferEdge, TileTransferEdge]:
-    mk = edge.monoid_kind.lower()
+    mp = classify_monoid_algebra(edge.monoid_kind)
     base = replace(edge, src=edge.dst, dst=edge.src, link_id=_reverse_link_id(edge.link_id, edge.src, edge.dst), src_index_map=_adjoint_index_map(edge.dst_index_map), dst_index_map=_adjoint_index_map(edge.src_index_map), src_basis=edge.dst_basis, dst_basis=edge.src_basis, skip_encode_fwht=edge.skip_decode_fwht, skip_decode_fwht=edge.skip_encode_fwht)
-    if mk in ("c1_online_softmax", "online_softmax"):
+    if mp.is_online_softmax:
         c0 = replace(base, monoid_kind="c0_add", alg_class=ALG_C0_COMM, aux_bytes_per_row=0, hop_parent_id=edge.hop_parent_id or edge.edge_id)
         return (replace(c0, edge_id=f"{edge.edge_id}_bwd_dq"), replace(c0, edge_id=f"{edge.edge_id}_bwd_dkv"))
-    if mk in _C2_SCAN_MONOIDS or edge.alg_class == ALG_C2_INTERVAL:
-        is_m = mk in _C2_MATRIX_SCAN_MONOIDS or edge.scan_gain_mode == "matrix_wy"
+    if mp.alg_class == ALG_C2_INTERVAL or edge.alg_class == ALG_C2_INTERVAL:
+        is_m = mp.is_matrix_scan or edge.scan_gain_mode == "matrix_wy"
         return replace(base, scan_direction="reverse" if edge.scan_direction == "forward" else "forward", operand_order="local_left" if edge.operand_order == "peer_left" else "peer_left", transition_transpose=(not edge.transition_transpose) if is_m else edge.transition_transpose)
     return base
 
@@ -1120,7 +1113,7 @@ def solve_mixed_stratum_tp_plan(
 
 
 __all__ = [
-    "ORTHO_INVARIANT_ENDPOINTS", "AliasSlice", "AsyncOp", "ClusterCollectiveSpec", "CollectiveExecutionPlan",
+    "AliasSlice", "AsyncOp", "ClusterCollectiveSpec", "CollectiveExecutionPlan",
     "CollectiveOp", "CollectiveStagePlan", "CollectiveStageToken", "CrossingEpilogueFusion", "DagExecutionSchedule",
     "InterconnectFabric", "InterconnectLink", "LinearTypestateError", "MemorySpace", "OpConcurrencyPlan",
     "OrthoTransformKind", "OuterAxisFissionPlan", "PCIE5_X16_P2P_LINK", "Placement", "RowOpKind",

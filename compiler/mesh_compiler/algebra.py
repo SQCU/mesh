@@ -250,9 +250,13 @@ class OpAlgebraicTraits:
     is_fusible_unary_epilogue: bool = False
     is_activation: bool = False
     is_norm: bool = False
+    is_welford: bool = False
+    is_norm_bwd: bool = False
     is_order_monoid: bool = False
+    is_order_min: bool = False
     is_matrix_scan: bool = False
     is_recurrent_carry: bool = False
+    scan_gain_hint: str = ""
     is_publish: bool = False
     is_repr_convert: bool = False
     is_rope: bool = False
@@ -260,7 +264,86 @@ class OpAlgebraicTraits:
     is_rematerializable: bool = False
     is_binary: bool = False
     is_additive: bool = False
+    is_gated_act: bool = False
+    is_bias_add: bool = False
+    is_trans_a: bool = False
+    is_trans_b: bool = True
+    is_batched_contraction: bool = False
+    is_dual_contract: bool = False
+    is_wcodec: bool = False
+    is_gathered_stream: bool = False
+    is_ortho_invariant: bool = False
     collective_kind: str = ""
+
+    @property
+    def is_rms_norm(self) -> bool:
+        return self.is_norm and not self.is_welford
+
+
+@dataclass(frozen=True)
+class MonoidAlgebraProps:
+    """Structural algebraic properties of any monoid derived from ``MonoidCombineIR``."""
+
+    canonical_name: str
+    alg_class: int
+    is_known: bool = True
+    is_overwrite: bool = False
+    is_sum_like: bool = False
+    is_linear_scalar: bool = False
+    is_nonlinear_coord: bool = False
+    is_affine_scan: bool = False
+    is_matrix_scan: bool = False
+    is_welford: bool = False
+    is_product: bool = False
+    is_online_softmax: bool = False
+
+
+def _expr_uses_binop(expr: ScalarExpr, ops: frozenset[str]) -> bool:
+    if isinstance(expr, ScalarBinary):
+        return expr.op in ops or _expr_uses_binop(expr.a, ops) or _expr_uses_binop(expr.b, ops)
+    if isinstance(expr, ScalarUnary):
+        return _expr_uses_binop(expr.x, ops)
+    if isinstance(expr, ScalarSelect):
+        return (
+            _expr_uses_binop(expr.lhs, ops) or _expr_uses_binop(expr.rhs, ops)
+            or _expr_uses_binop(expr.t_val, ops) or _expr_uses_binop(expr.f_val, ops)
+        )
+    return False
+
+
+def classify_monoid_algebra(monoid: str | MonoidCombineIR) -> MonoidAlgebraProps:
+    """Derive homomorphism/scan properties structurally from ``MonoidCombineIR`` or canonical name."""
+    if isinstance(monoid, MonoidCombineIR):
+        if monoid.alg_class == ALG_C2_INTERVAL:
+            is_mat = monoid == MATRIX_SCAN_COMBINE_IR or (bool(monoid.scalar_carriers) and monoid.scalar_carriers[0] == "transition")
+            return MonoidAlgebraProps(
+                "c2_matrix_scan" if is_mat else "c2_affine_scan", ALG_C2_INTERVAL,
+                is_affine_scan=not is_mat, is_matrix_scan=is_mat,
+            )
+        if monoid.alg_class == ALG_C0_COMM:
+            is_ord = any(_expr_uses_binop(e, frozenset({"max", "min"})) for e in monoid.combine_exprs)
+            is_prod = (not is_ord) and any(_expr_uses_binop(e, frozenset({"mul"})) for e in monoid.combine_exprs)
+            if is_ord or is_prod:
+                return MonoidAlgebraProps(
+                    "c0_prod" if is_prod else "c0_order", ALG_C0_COMM,
+                    is_nonlinear_coord=True, is_product=is_prod,
+                )
+            return MonoidAlgebraProps("c0_sum", ALG_C0_COMM, is_sum_like=True, is_linear_scalar=True)
+        is_sm = monoid.is_standard_online_softmax()
+        is_welf = monoid == WELFORD_COMBINE_IR
+        return MonoidAlgebraProps(
+            "c1_online_softmax" if is_sm else ("c1_welford" if is_welf else "c1_lifted"),
+            ALG_C1_LIFTED, is_linear_scalar=True, is_welford=is_welf, is_online_softmax=is_sm,
+        )
+    key = str(monoid).strip().lower()
+    if key == "overwrite":
+        return MonoidAlgebraProps("overwrite", ALG_C0_COMM, is_overwrite=True, is_linear_scalar=True)
+    if key in ("c0_prod", "prod", "mul"):
+        return MonoidAlgebraProps("c0_prod", ALG_C0_COMM, is_nonlinear_coord=True, is_product=True)
+    norm_key = key[3:] if key.startswith(("c0_", "c1_", "c2_")) else key
+    if (cir := BUILTIN_COMBINE_IRS.get(norm_key)) is not None:
+        return classify_monoid_algebra(cir)
+    return MonoidAlgebraProps(key, ALG_NONE, is_known=False)
 
 
 
@@ -545,7 +628,7 @@ def builtin_combine_ir(kind: str) -> MonoidCombineIR:
 __all__ = [
     "AFFINE_SCAN_COMBINE_IR", "ALG_C0_COMM", "ALG_C1_LIFTED", "ALG_C2_INTERVAL", "ALG_NONE",
     "AlgebraicOp", "AlgebraicRole", "BUILTIN_COMBINE_IRS", "GUMBEL_MAX_COMBINE_IR", "LINEAR_SUM_OPS",
-    "MATRIX_SCAN_COMBINE_IR", "MAX_COMBINE_IR", "MIN_COMBINE_IR", "MonoidCombineIR",
+    "MATRIX_SCAN_COMBINE_IR", "MAX_COMBINE_IR", "MIN_COMBINE_IR", "MonoidAlgebraProps", "MonoidCombineIR",
     "MonoidKind", "ONLINE_LSE_COMBINE_IR", "ONLINE_SOFTMAX_COMBINE_IR", "OpAlgebraicTraits",
     "POINTWISE_ACTIVATION_OPS", "POINTWISE_ADDITIVE_OPS", "POINTWISE_BINARY_OPS",
     "POINTWISE_EPILOGUE_FUSIBLE_OPS", "POINTWISE_NONLINEAR_OPS", "PURE_MONOIDS",
@@ -555,7 +638,7 @@ __all__ = [
     "RED_SUM_F32", "RED_SUM_HAD_I6", "RED_SUM_HAD_I8", "RED_SUM_I32", "RED_SUM_I64",
     "RED_WELFORD_F32", "SCALAR_BINARY_OPS", "SUM_COMBINE_IR", "ScalarBinary", "ScalarBinaryOp", "ScalarCmpOp",
     "ScalarConst", "ScalarExpr", "ScalarSelect", "ScalarUnary", "ScalarUnaryOp", "ScalarVar",
-    "WELFORD_COMBINE_IR", "builtin_combine_ir", "complete_tag", "eval_scalar_expr",
+    "WELFORD_COMBINE_IR", "builtin_combine_ir", "classify_monoid_algebra", "complete_tag", "eval_scalar_expr",
     "is_linear_coalescable_sum", "leaf_tag", "monoid_of_op", "red_alg", "red_op",
     "resolve_wire_op", "tag_interval", "tag_weight",
 ]

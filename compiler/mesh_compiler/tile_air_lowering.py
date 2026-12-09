@@ -2535,10 +2535,11 @@ def _lower_program_into_builder(
     contracts, maps = _find_nodes(prog.fold)
     cir = prog.monoid.resolved_combine_ir
     alg_cls, mk = int(prog.monoid.alg_class), prog.monoid.combine_kind
-    split_stage = int(dict(prog.metadata).get("split_stage", 0))
+    meta = dict(prog.metadata)
+    split_stage = int(meta.get("split_stage", 0))
     map_ek = maps[0].expr_kind if maps else ""
 
-    eff_skip_fwht = bool(skip_fwht or ep_plan.skip_fwht or dict(prog.metadata).get("skip_fwht", False))
+    eff_skip_fwht = bool(skip_fwht or ep_plan.skip_fwht or meta.get("skip_fwht", False))
     eff_wc, eff_kc = (weight_codec if weight_codec is not None else prog.weight_codec), (kv_codec if kv_codec is not None else prog.kv_codec)
     weight_micro = lower_codec_expr(eff_wc, direction="decode", skip_fwht=eff_skip_fwht) if eff_wc is not None else None
     kv_micro = lower_codec_expr(eff_kc, direction="decode", skip_fwht=eff_skip_fwht) if eff_kc is not None else None
@@ -2569,8 +2570,9 @@ def _lower_program_into_builder(
             raise ValueError(f"Unsupported SIMT IndirectTileDomain mode {ind.mode!r}; grouped_moe lowers exclusively via APPLE_NAX")
     elif map_ek == "recurrent_carry":
         spec, fn_ir = _lower_recurrent_carry(prog, kname, ep_plan, tile_plan=eff_plan)
-    elif not contracts and map_ek == "rms_norm":
-        spec, fn_ir = (_lower_rms_norm_bwd_kernel if prog.kind == "rms_norm_bwd" else _lower_rms_norm_kernel)(prog, kname, ep_plan, tile_plan=eff_plan)
+    elif not contracts and map_ek in ("rms_norm", "rms_norm_bwd"):
+        is_bwd = str(meta.get("ad_phase", "")).strip().lower() == "bwd" or map_ek == "rms_norm_bwd"
+        spec, fn_ir = (_lower_rms_norm_bwd_kernel if is_bwd else _lower_rms_norm_kernel)(prog, kname, ep_plan, tile_plan=eff_plan)
     elif not contracts and map_ek == "rope":
         spec, fn_ir = _lower_rope_kernel(prog, kname, ep_plan, tile_plan=eff_plan)
     elif not contracts and map_ek == "repr_convert":
