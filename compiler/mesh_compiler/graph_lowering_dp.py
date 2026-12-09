@@ -44,7 +44,8 @@ from .codec_algebra import (
     unwrap_codec_transforms,
 )
 from .fabric_flow_ir import (
-    CrossingEpilogueFusion, DagExecutionSchedule, OpConcurrencyPlan, OuterAxisFissionPlan,
+    CrossingEpilogueFusion, DagExecutionSchedule, ExecutionLoweringPlan, ExecutionTransport,
+    OpConcurrencyPlan, OuterAxisFissionPlan, TriggerSource,
 )
 from .hardware_model import (
     ClusterGraph, DmaDriverCaps, HwOperand, NodeArch, TransportProfile,
@@ -2106,7 +2107,55 @@ def solve_dag_execution_schedule(
         op_plans[op.op_id] = OpConcurrencyPlan(op.op_id, sid, bar, self_sync, tuple(waits), op_r, op_w)
 
     fission = solve_cache_bounded_outer_fission(final_ops, final_edges, ledger, node, world_size=world_size)
-    return DagExecutionSchedule(op_plans, fusions, absorbed, overlaps, fission, round(total_saved, 4))
+    lower_plan = solve_execution_lowering_plan(final_ops, op_plans, absorbed, node, world_size=world_size)
+    return DagExecutionSchedule(op_plans, fusions, absorbed, overlaps, fission, round(total_saved, 4), lower_plan)
+
+
+_EXEC_TRANSPORT_TABLE: Mapping[tuple[bool, bool, bool], ExecutionTransport] = {
+    (True, True, True): ExecutionTransport.HOST_SEGMENTED,
+    (True, True, False): ExecutionTransport.HOST_SEGMENTED,
+    (True, False, True): ExecutionTransport.HOST_SEGMENTED,
+    (True, False, False): ExecutionTransport.HOST_SEGMENTED,
+    (False, True, True): ExecutionTransport.PERSISTENT_ICB,
+    (False, True, False): ExecutionTransport.DIRECT_CB,
+    (False, False, True): ExecutionTransport.DIRECT_CB,
+    (False, False, False): ExecutionTransport.DIRECT_CB,
+}
+
+
+def solve_execution_lowering_plan(
+    final_ops: Sequence[SolvedTileOp],
+    op_plans: Mapping[str, OpConcurrencyPlan],
+    absorbed_ops: Mapping[str, str],
+    node: NodeArch,
+    *,
+    world_size: int = 1,
+) -> ExecutionLoweringPlan:
+    live_ops = tuple(op for op in final_ops if op.op_id not in absorbed_ops)
+    has_host_copro = any(op.lowering_isa in (LoweringISA.APPLE_ANE, LoweringISA.APPLE_SME2) for op in live_ops)
+    uses_indirect = any(
+        (op.tile_program is not None and op.tile_program.indirect_domain is not None)
+        or (dict(op.attrs).get("indirect_grid_edge") is not None)
+        for op in live_ops
+    )
+    num_streams = len({p.stream_id for p in op_plans.values()} | {0})
+    is_apple = is_apple_gpu_node(node)
+    transport = _EXEC_TRANSPORT_TABLE[(has_host_copro, is_apple, num_streams == 1 and not uses_indirect and bool(live_ops))]
+    first_is_xfer = bool(live_ops) and world_size > 1 and isinstance(_solved_op_tile_op(live_ops[0]), TransferOp)
+    trigger = TriggerSource.RDMA_EPOCH if first_is_xfer else TriggerSource.CPU_SLC_DOORBELL
+    est_comp = sum(float(op.est_us) for op in live_ops)
+    watchdog_budget_us = 2_000_000.0
+    disp_ov = 1.25 * float(len(live_ops))
+    trig_ov = 0.0 if trigger is TriggerSource.RDMA_EPOCH else (0.65 if transport is ExecutionTransport.PERSISTENT_ICB else 32.0)
+    win = max(64, min(2048, int(watchdog_budget_us / max(est_comp + disp_ov + trig_ov, 10.0))))
+    bar_mask = tuple(bool(op_plans[op.op_id].barrier_before) for op in live_ops if op.op_id in op_plans)
+    return ExecutionLoweringPlan(
+        transport=transport, trigger=trigger, watchdog_budget_us=watchdog_budget_us,
+        batch_window_steps=win, icb_barrier_mask=bar_mask,
+        est_step_compute_us=round(est_comp, 4), est_dispatch_overhead_us=round(disp_ov, 4),
+        est_trigger_overhead_us=round(trig_ov, 4), uses_indirect_dispatch=uses_indirect,
+        has_host_coprocessor=has_host_copro, num_streams=num_streams,
+    )
 
 
 def _lookup_weight_codec(edge_name: str, weight_codecs: Mapping[str, CodecExpr], *, val: IRValue | None = None, node_attrs: Mapping[str, Any] | None = None) -> CodecExpr | None:
@@ -2512,6 +2561,8 @@ def compile_to_solved_tile_graph(
     ledger = _solve_collective_plans_into_ledger(ledger, final_ops, final_edges, node, world_size=world_size, rank=rank, participants=participants, fabric=eff_fabric, cluster=eff_cluster, dma_caps=eff_dma_caps, output_edges=out_list, edge_shape=eshape)
     exec_sched = solve_dag_execution_schedule(final_ops, final_edges, sync_edges, ledger, node, output_edges=out_list, world_size=world_size)
     ledger = ledger.with_property("dag_execution_schedule", "graph", exec_sched, producer="graph_lowering_dp.solve_dag_execution_schedule", consumer_scope=SCOPE_EXECUTION_BACKEND, allow_refine=True)
+    if exec_sched.lowering_plan is not None:
+        ledger = ledger.with_property("execution_lowering_plan", "graph", exec_sched.lowering_plan, producer="graph_lowering_dp.solve_execution_lowering_plan", consumer_scope=SCOPE_EXECUTION_BACKEND, allow_refine=True)
     if exec_sched.fission_plan is not None:
         ledger = ledger.with_property("outer_fission_plan", "graph", exec_sched.fission_plan, producer="graph_lowering_dp.solve_cache_bounded_outer_fission", consumer_scope=SCOPE_EXECUTION_BACKEND, allow_refine=True)
     ledger.assert_preserves(parent_ledger, pass_name="compile_to_solved_tile_graph")
@@ -2535,5 +2586,5 @@ __all__ = [
     "SolvedTileEdge", "SolvedTileGraph", "SolvedTileOp",
     "check_op_state_legality", "compile_to_solved_tile_graph", "default_candidate_states_for_node",
     "estimate_seam_transition_us", "solve_cache_bounded_outer_fission",
-    "solve_dag_execution_schedule", "solve_graph_lowering_plan",
+    "solve_dag_execution_schedule", "solve_execution_lowering_plan", "solve_graph_lowering_plan",
 ]

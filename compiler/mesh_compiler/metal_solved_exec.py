@@ -27,7 +27,7 @@ import torch
 
 from .artifact_cache import ArtifactCache, ArtifactKey, sha256_hex
 from .basis_gauge_types import SyncDomainKind, SyncEdge, SyncTypestateError
-from .fabric_flow_ir import CrossingEpilogueFusion, DagExecutionSchedule, TileTransferEdge
+from .fabric_flow_ir import CrossingEpilogueFusion, DagExecutionSchedule, ExecutionLoweringPlan, ExecutionTransport, TileTransferEdge
 from .graph_lowering_dp import SolvedTileGraph, SolvedTileOp, compile_to_solved_tile_graph
 from .hardware_model import NodeArch, air_capability_for_node, get_node_arch
 from .solved_graph_executor import (
@@ -370,9 +370,11 @@ def _load_metal_graph_exec_lib() -> ctypes.CDLL:
             os.replace(tmp, out_dylib)
         lib = ctypes.CDLL(str(out_dylib))
         vp, ci, u32, u64, f64 = ctypes.c_void_p, ctypes.c_int, ctypes.c_uint32, ctypes.c_uint64, ctypes.c_double
+        _bind_c(lib, "mesh_metal_compile_pso_icb", [vp, vp, ctypes.POINTER(vp)], vp)
         _bind_c(lib, "mesh_metal_graph_available", [vp], ci)
         _bind_c(lib, "mesh_metal_graph_create", [vp, vp, ci, ci, vp, vp, vp], vp)
         _bind_c(lib, "mesh_metal_graph_destroy", [vp], None)
+        _bind_c(lib, "mesh_metal_graph_set_icb_control_psos", [vp, vp, vp, vp, vp, vp, vp], ci)
         _bind_c(lib, "mesh_metal_graph_add_resident", [vp, vp], ci)
         _bind_c(lib, "mesh_metal_graph_add_input_binding", [vp, vp, u64, vp, u64, vp, vp], ci)
         _bind_c(lib, "mesh_metal_graph_add_output_binding", [vp, vp, u64, u64, vp], ci)
@@ -382,7 +384,8 @@ def _load_metal_graph_exec_lib() -> ctypes.CDLL:
         _bind_c(lib, "mesh_metal_graph_set_stream_sync", [vp, ci, ci, vp, vp, ci, u64], ci)
         _bind_c(lib, "mesh_metal_graph_set_stream_strides", [vp, vp, vp], ci)
         _bind_c(lib, "mesh_metal_graph_finalize", [vp], ci)
-        _bind_c(lib, "mesh_metal_graph_submit", [vp, ci, u64, ci, ci, ci, ci, ctypes.POINTER(u32), ctypes.POINTER(vp)], ci)
+        _bind_c(lib, "mesh_metal_graph_finalize_with_plan", [vp, ci, ci], ci)
+        _bind_c(lib, "mesh_metal_graph_active_transport", [vp], ci)
         _bind_c(lib, "mesh_metal_graph_submit_with_inputs", [vp, ci, u64, ci, vp, vp, ci, ci, ci, ci, ctypes.POINTER(u32), ctypes.POINTER(vp)], ci)
         _bind_c(lib, "mesh_metal_graph_wait", [vp, u32, ci], ci)
         _bind_c(lib, "mesh_metal_graph_slot_gpu_us", [vp, ci], f64)
@@ -556,6 +559,7 @@ class MetalDevice:
         self._mesh0_extent_res: tuple[Any, int] | None = None
         self._mesh0_extent_va_buf: MetalBuffer | None = None
         self._extra_queues: dict[int, int] = {}
+        self._icb_ctrl_pipes: dict[str, dict[str, MetalPipeline]] = {}
 
     @property
     def is_mesh0_backed(self) -> bool: return self._mesh0 is not None
@@ -653,6 +657,7 @@ class MetalDevice:
                 self._rt._dd_release(ddata)
             _req(lib, f"newLibraryWithData:error: failed: {self._rt.nserror_to_str(int(err.value or 0))}")
             pipes: dict[str, MetalPipeline] = {}
+            native_lib = _load_metal_graph_exec_lib()
             try:
                 for kname in kernel_names:
                     ns = self._rt.make_nsstring(kname)
@@ -662,7 +667,12 @@ class MetalDevice:
                         self._rt.release(ns)
                     perr = ctypes.c_void_p(0)
                     try:
-                        pso = _req(int(self._rt.msg_ptr_ptr_outptr(self.device_handle, self._rt.sel(b"newComputePipelineStateWithFunction:error:"), fn, ctypes.byref(perr)) or 0), f"PSO creation failed for {kname!r}: {self._rt.nserror_to_str(int(perr.value or 0))}")
+                        pso = int(native_lib.mesh_metal_compile_pso_icb(self.device_handle, fn, ctypes.byref(perr)) or 0)
+                        if not pso:
+                            emsg = self._rt.nserror_to_str(int(perr.value or 0))
+                            if perr.value:
+                                self._rt.release(int(perr.value))
+                            raise RuntimeError(f"PSO creation failed for {kname!r}: {emsg}")
                     finally:
                         self._rt.release(fn)
                     pipes[kname] = MetalPipeline(pso, kname, self._rt.u(pso, b"maxTotalThreadsPerThreadgroup"), self._rt.u(pso, b"threadExecutionWidth"))
@@ -674,6 +684,17 @@ class MetalDevice:
                 self._rt.release(lib)
             return pipes
 
+    def icb_control_pipelines(self, cap: Any) -> dict[str, MetalPipeline]:
+        key = str(getattr(cap, "key", "default"))
+        if key not in self._icb_ctrl_pipes:
+            from .air_emitter import compile_air_icb_control_metallib
+            blob = compile_air_icb_control_metallib(cap)
+            self._icb_ctrl_pipes[key] = self.compile_metallib_pipelines(
+                blob, ("air_icb_wait_step", "air_icb_sig_step", "air_icb_cb_finished", "air_icb_copy_u32", "air_icb_ingest_u32", "air_icb_publish_u32"),
+                target_arch=key, toolchain_hash="air_icb_ctrl_v4",
+            )
+        return self._icb_ctrl_pipes[key]
+
     def new_command_encoder(self, *, resident_resources: tuple[Any, int] | None = None, stream_id: int = 0, use_autorelease_pool: bool = True) -> MetalCommandEncoder:
         return MetalCommandEncoder(self, resident_resources=resident_resources, queue_handle=self.queue_handle_for_stream(stream_id), use_autorelease_pool=use_autorelease_pool)
 
@@ -684,6 +705,10 @@ class MetalDevice:
         if self._mesh0 is not None:
             self._mesh0.close()
             self._mesh0 = None
+        for pm in self._icb_ctrl_pipes.values():
+            for p in pm.values():
+                p.close()
+        self._icb_ctrl_pipes.clear()
         for qh in self._extra_queues.values():
             if qh:
                 self._rt.release(qh)
@@ -966,6 +991,8 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
         self.output_names: tuple[str, ...] = ()
         self._gen_input_bufs: tuple[tuple[MetalBuffer, ...], ...] = ()
         self._gen_output_bufs: tuple[tuple[MetalBuffer, ...], ...] = ()
+        self._gen_input_views: tuple[tuple[torch.Tensor, ...], ...] = ()
+        self._direct_input_views: tuple[torch.Tensor, ...] = ()
         self._direct_output_views: tuple[torch.Tensor, ...] = ()
         self._direct_output_ret: Any = None
         self._gen_output_views: tuple[tuple[torch.Tensor, ...], ...] = ()
@@ -973,6 +1000,9 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
         self._native_lib: ctypes.CDLL | None = None
         self._native_graph: int = 0
         self._native_mtl_ver: int = 0
+        self._active_transport: ExecutionTransport = ExecutionTransport.HOST_SEGMENTED
+        self._submit_impl: Callable[[tuple[torch.Tensor, ...]], MetalPendingStep] = self._submit_host_segmented
+        self._run_impl: Callable[[tuple[torch.Tensor, ...]], Any] = self._run_via_submit
         self._in_ptrs_arr: Any = None
         self._in_sz_arr: Any = None
         self._out_seq_c = ctypes.c_uint32(0)
@@ -1102,6 +1132,14 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
         self._output_specs = [_OutputSpec(o.name, edge_b[o.name], o.shape, o.dtype) for o in layout.output_layouts]
         self._gen_input_bufs = tuple(tuple(self._alloc_owned(max(16, b.nbytes)) for _nm, b in self._input_bindings) for _ in range(self._gen_slots))
         self._gen_output_bufs = tuple(tuple(self._alloc_owned(max(16, sp.binding.nbytes)) for sp in self._output_specs) for _ in range(self._gen_slots))
+        self._gen_input_views = tuple(
+            tuple(ib.as_tensor(tuple(int(d) for d in edges[nm].shape) if edges[nm].shape else (b.nbytes,), edge_torch_dtype(edges[nm].state), 0) for (nm, b), ib in zip(self._input_bindings, self._gen_input_bufs[g]))
+            for g in range(self._gen_slots)
+        )
+        self._direct_input_views = tuple(
+            b.buf.as_tensor(tuple(int(d) for d in edges[nm].shape) if edges[nm].shape else (b.nbytes,), edge_torch_dtype(edges[nm].state), b.offset)
+            for nm, b in self._input_bindings
+        )
         self._direct_output_views = tuple(sp.binding.buf.as_tensor(sp.shape, sp.dtype, sp.binding.offset) for sp in self._output_specs)
         self._direct_output_ret = None if not self._direct_output_views else (self._direct_output_views[0] if len(self._direct_output_views) == 1 else self._direct_output_views)
         self._gen_output_views = tuple(tuple(ob.as_tensor(sp.shape, sp.dtype, 0) for sp, ob in zip(self._output_specs, self._gen_output_bufs[g])) for g in range(self._gen_slots))
@@ -1170,13 +1208,27 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
             self._direct_ring.finalize()
         self._build_fast_replay()
         self._compile_native_graph()
+        self._bind_execution_ops()
+
+    def _bind_execution_ops(self) -> None:
+        dispatch_table: dict[ExecutionTransport, tuple[Callable[[tuple[torch.Tensor, ...]], MetalPendingStep], Callable[[tuple[torch.Tensor, ...]], Any]]] = {
+            ExecutionTransport.PERSISTENT_ICB: (self._submit_native, self._run_native_icb),
+            ExecutionTransport.DIRECT_CB: (self._submit_native, self._run_native),
+            ExecutionTransport.HOST_SEGMENTED: (self._submit_host_segmented, self._run_via_submit),
+        }
+        self._submit_impl, self._run_impl = dispatch_table[self._active_transport]
 
     def _compile_native_graph(self) -> None:
-        if any(d.host_fn is not None for d in self._dispatches):
+        plan = self._execution_schedule.lowering_plan
+        requested = plan.transport if plan is not None else ExecutionTransport.PERSISTENT_ICB
+        win_steps = int(plan.batch_window_steps) if plan is not None else 256
+        if requested is ExecutionTransport.HOST_SEGMENTED or any(d.host_fn is not None for d in self._dispatches):
+            self._active_transport = ExecutionTransport.HOST_SEGMENTED
             return
         lib = _load_metal_graph_exec_lib()
         mtl_ver = int(lib.mesh_metal_graph_available(self.device.device_handle))
         if mtl_ver <= 0 or (self._has_multi_stream and mtl_ver < 4):
+            self._active_transport = ExecutionTransport.HOST_SEGMENTED
             return
         all_sids = (0, *self._secondary_streams) if self._has_multi_stream else (0,)
         sid_to_idx = {sid: i for i, sid in enumerate(all_sids)}
@@ -1189,8 +1241,21 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
             q_arr, ev_arr, self._step_event.handle if self._step_event is not None else None,
         ) or 0)
         if not g_ptr:
+            self._active_transport = ExecutionTransport.HOST_SEGMENTED
             return
         try:
+            if requested is ExecutionTransport.PERSISTENT_ICB and mtl_ver >= 4 and not self._has_multi_stream:
+                icb_psos = self.device.icb_control_pipelines(air_capability_for_node(self.node_arch))
+                if lib.mesh_metal_graph_set_icb_control_psos(
+                    g_ptr,
+                    icb_psos["air_icb_wait_step"].handle,
+                    icb_psos["air_icb_sig_step"].handle,
+                    icb_psos["air_icb_cb_finished"].handle,
+                    icb_psos["air_icb_copy_u32"].handle,
+                    icb_psos["air_icb_ingest_u32"].handle,
+                    icb_psos["air_icb_publish_u32"].handle,
+                ) != 0:
+                    raise RuntimeError("mesh_metal_graph_set_icb_control_psos failed")
             for res_src in (self.device.mesh0_extent_resources, self._direct_ring.rx_resident_resources if self._direct_ring is not None else None):
                 if res_src is not None:
                     res_arr, count = res_src
@@ -1258,9 +1323,13 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                 dones = (u64 * n_streams)(*(int(self._stream_done_ev.get(sid, 0)) for sid in all_sids))
                 if lib.mesh_metal_graph_set_stream_strides(g_ptr, strides, dones) != 0:
                     raise RuntimeError("mesh_metal_graph_set_stream_strides failed")
-            if lib.mesh_metal_graph_finalize(g_ptr) != 0:
+            req_code = 0 if requested is ExecutionTransport.PERSISTENT_ICB else 1
+            if lib.mesh_metal_graph_finalize_with_plan(g_ptr, req_code, win_steps) != 0:
                 lib.mesh_metal_graph_destroy(g_ptr)
+                self._active_transport = ExecutionTransport.HOST_SEGMENTED
                 return
+            act = int(lib.mesh_metal_graph_active_transport(g_ptr))
+            self._active_transport = ExecutionTransport.PERSISTENT_ICB if act == 0 else ExecutionTransport.DIRECT_CB
             self._native_lib, self._native_graph, self._native_mtl_ver = lib, g_ptr, mtl_ver
         except Exception:
             lib.mesh_metal_graph_destroy(g_ptr)
@@ -1658,35 +1727,54 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                 szs[i] = c.nbytes
         return keep
 
-    def submit_step(self, *inputs: torch.Tensor) -> MetalPendingStep:
+    @property
+    def active_transport(self) -> ExecutionTransport: return self._active_transport
+    @property
+    def lowering_plan(self) -> ExecutionLoweringPlan | None: return self._execution_schedule.lowering_plan
+    @property
+    def input_views(self) -> tuple[torch.Tensor, ...]:
+        return self._gen_input_views[self._step_gen % self._gen_slots] if self._active_transport is ExecutionTransport.PERSISTENT_ICB else self._direct_input_views
+    def input_view(self, key: int | str = 0) -> torch.Tensor:
+        idx = int(key) if isinstance(key, int) else self.user_input_names.index(key)
+        return self.input_views[idx]
+
+    def _submit_native(self, inputs: tuple[torch.Tensor, ...]) -> MetalPendingStep:
         if len(inputs) != len(self._input_bindings):
             raise ValueError(f"Expected {len(self._input_bindings)} inputs ({self.user_input_names}), got {len(inputs)}")
         while len(self._inflight) >= self._gen_slots - 1:
             self.wait_step(self._inflight[0])
         step_gen, self._step_gen = self._step_gen, self._step_gen + 1
         g_slot = step_gen % self._gen_slots
-        if self._native_graph and self._native_lib is not None:
-            if self._direct_ring is not None:
-                self._direct_ring.prepare_step(step_gen)
-            keep = self._fill_input_ptrs(inputs)
-            has_prev = 1 if self._inflight else 0
-            rc = int(self._native_lib.mesh_metal_graph_submit_with_inputs(
-                self._native_graph, g_slot, step_gen, len(inputs),
-                self._in_ptrs_arr, self._in_sz_arr,
-                has_prev, 1, has_prev, 1,
-                ctypes.byref(self._out_seq_c), ctypes.byref(self._out_th_c),
-            ))
-            del keep
-            if rc != 0:
-                raise RuntimeError(f"Native Metal graph submit failed (rc={rc})")
-            cmd = MetalPendingCommandBuffer(
-                int(self._out_th_c.value or 0), step_gen + 1,
-                native_lib=self._native_lib, native_graph=self._native_graph,
-                native_seq=int(self._out_seq_c.value), native_slot=g_slot,
-            )
-            pending = MetalPendingStep(step_gen, g_slot, cmd)
-            self._inflight.append(pending)
-            return pending
+        if self._direct_ring is not None:
+            self._direct_ring.prepare_step(step_gen)
+        keep = self._fill_input_ptrs(inputs)
+        has_prev = 1 if self._inflight else 0
+        assert self._native_lib is not None
+        rc = int(self._native_lib.mesh_metal_graph_submit_with_inputs(
+            self._native_graph, g_slot, step_gen, len(inputs),
+            self._in_ptrs_arr, self._in_sz_arr,
+            has_prev, 1, has_prev, 1,
+            ctypes.byref(self._out_seq_c), ctypes.byref(self._out_th_c),
+        ))
+        del keep
+        if rc != 0:
+            raise RuntimeError(f"Native Metal graph submit failed (rc={rc})")
+        cmd = MetalPendingCommandBuffer(
+            int(self._out_th_c.value or 0), step_gen + 1,
+            native_lib=self._native_lib, native_graph=self._native_graph,
+            native_seq=int(self._out_seq_c.value), native_slot=g_slot,
+        )
+        pending = MetalPendingStep(step_gen, g_slot, cmd)
+        self._inflight.append(pending)
+        return pending
+
+    def _submit_host_segmented(self, inputs: tuple[torch.Tensor, ...]) -> MetalPendingStep:
+        if len(inputs) != len(self._input_bindings):
+            raise ValueError(f"Expected {len(self._input_bindings)} inputs ({self.user_input_names}), got {len(inputs)}")
+        while len(self._inflight) >= self._gen_slots - 1:
+            self.wait_step(self._inflight[0])
+        step_gen, self._step_gen = self._step_gen, self._step_gen + 1
+        g_slot = step_gen % self._gen_slots
         in_ring = self._gen_input_bufs[g_slot]
         for t, ib in zip(inputs, in_ring):
             ib.copy_from_tensor(t, 0)
@@ -1721,6 +1809,9 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                     enc, has_gpu = self.device.new_command_encoder(resident_resources=res_ext), False
                 step[3]()
         return self._finish_step_encoder(enc, step_gen, g_slot)
+
+    def submit_step(self, *inputs: torch.Tensor) -> MetalPendingStep:
+        return self._submit_impl(inputs)
 
     @staticmethod
     def _encode_metal_dispatch(
@@ -1792,24 +1883,51 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
             p.cmd.wait()
             for ec in p.extra_cmds:
                 ec.wait()
+    def _run_native_icb(self, inputs: tuple[torch.Tensor, ...]) -> Any:
+        if self._inflight:
+            return self.wait_step(self._submit_native(inputs))
+        if len(inputs) != len(self._input_bindings):
+            raise ValueError(f"Expected {len(self._input_bindings)} inputs ({self.user_input_names}), got {len(inputs)}")
+        step_gen, self._step_gen = self._step_gen, self._step_gen + 1
+        g_slot = step_gen % self._gen_slots
+        if self._direct_ring is not None:
+            self._direct_ring.prepare_step(step_gen)
+        keep = self._fill_input_ptrs(inputs)
+        assert self._native_lib is not None
+        rc = int(self._native_lib.mesh_metal_graph_run_sync(
+            self._native_graph, g_slot, step_gen, len(inputs),
+            self._in_ptrs_arr, self._in_sz_arr, 1,
+        ))
+        del keep
+        if rc != 0:
+            raise RuntimeError(f"Native Metal graph run_sync failed (rc={rc})")
+        return self._gen_output_rets[g_slot]
+
+    def _run_native(self, inputs: tuple[torch.Tensor, ...]) -> Any:
+        if self._inflight:
+            return self.wait_step(self._submit_native(inputs))
+        if len(inputs) != len(self._input_bindings):
+            raise ValueError(f"Expected {len(self._input_bindings)} inputs ({self.user_input_names}), got {len(inputs)}")
+        step_gen, self._step_gen = self._step_gen, self._step_gen + 1
+        g_slot = step_gen % self._gen_slots
+        if self._direct_ring is not None:
+            self._direct_ring.prepare_step(step_gen)
+        keep = self._fill_input_ptrs(inputs)
+        assert self._native_lib is not None
+        rc = int(self._native_lib.mesh_metal_graph_run_sync(
+            self._native_graph, g_slot, step_gen, len(inputs),
+            self._in_ptrs_arr, self._in_sz_arr, 0,
+        ))
+        del keep
+        if rc != 0:
+            raise RuntimeError(f"Native Metal graph run_sync failed (rc={rc})")
+        return self._direct_output_ret
+
+    def _run_via_submit(self, inputs: tuple[torch.Tensor, ...]) -> Any:
+        return self.wait_step(self._submit_impl(inputs))
+
     def run(self, *inputs: torch.Tensor) -> Any:
-        if self._native_graph and self._native_lib is not None and not self._inflight:
-            if len(inputs) != len(self._input_bindings):
-                raise ValueError(f"Expected {len(self._input_bindings)} inputs ({self.user_input_names}), got {len(inputs)}")
-            step_gen, self._step_gen = self._step_gen, self._step_gen + 1
-            g_slot = step_gen % self._gen_slots
-            if self._direct_ring is not None:
-                self._direct_ring.prepare_step(step_gen)
-            keep = self._fill_input_ptrs(inputs)
-            rc = int(self._native_lib.mesh_metal_graph_run_sync(
-                self._native_graph, g_slot, step_gen, len(inputs),
-                self._in_ptrs_arr, self._in_sz_arr, 0,
-            ))
-            del keep
-            if rc != 0:
-                raise RuntimeError(f"Native Metal graph run_sync failed (rc={rc})")
-            return self._direct_output_ret
-        return self.wait_step(self.submit_step(*inputs))
+        return self._run_impl(inputs)
     def __call__(self, *inputs: torch.Tensor) -> Any: return self.run(*inputs)
     def run_steps(self, step_inputs: Sequence[torch.Tensor | Sequence[torch.Tensor]], *, max_in_flight: int | None = None) -> Any:
         depth, queue, out = max(1, min(int(max_in_flight) if max_in_flight is not None else (self._gen_slots - 1), self._gen_slots - 1)), list[MetalPendingStep](), None
@@ -1837,7 +1955,7 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
             self._step_event.close()
             self._step_event = None  # type: ignore[assignment]
         self._dispatches, self._writebacks, self._gen_input_bufs, self._gen_output_bufs = (), (), (), ()
-        self._direct_output_views, self._direct_output_ret, self._gen_output_views, self._gen_output_rets = (), None, (), ()
+        self._gen_input_views, self._direct_input_views, self._direct_output_views, self._direct_output_ret, self._gen_output_views, self._gen_output_rets = (), (), (), None, (), ()
     def __del__(self) -> None:
         try: self.close()
         except (OSError, RuntimeError, AttributeError): pass

@@ -277,6 +277,8 @@ def resolve_compiled_schedule(solved: SolvedTileGraph, receipt: Any = None, *, n
     if receipt is not None:
         if receipt.has("outer_fission_plan", "graph"):
             receipt.consume("outer_fission_plan", "graph")
+        if receipt.has("execution_lowering_plan", "graph"):
+            receipt.consume("execution_lowering_plan", "graph")
         if receipt.has("dag_execution_schedule", "graph"):
             sched = receipt.consume("dag_execution_schedule", "graph")
             if isinstance(sched, DagExecutionSchedule):

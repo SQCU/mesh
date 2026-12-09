@@ -345,6 +345,30 @@ class OuterAxisFissionPlan:
     baseline_us: float; pipelined_us: float; speedup: float
     stage_transfer_ids: tuple[str, ...] = (); reason: str = ""
 
+class ExecutionTransport(str, Enum):
+    PERSISTENT_ICB = "persistent_icb"
+    DIRECT_CB = "direct_cb"
+    HOST_SEGMENTED = "host_segmented"
+
+class TriggerSource(str, Enum):
+    CPU_SLC_DOORBELL = "cpu_slc_doorbell"
+    RDMA_EPOCH = "rdma_epoch"
+    AUTONOMOUS_LOOP = "autonomous_loop"
+
+@dataclass(frozen=True)
+class ExecutionLoweringPlan:
+    transport: ExecutionTransport
+    trigger: TriggerSource
+    watchdog_budget_us: float
+    batch_window_steps: int
+    icb_barrier_mask: tuple[bool, ...]
+    est_step_compute_us: float
+    est_dispatch_overhead_us: float
+    est_trigger_overhead_us: float
+    uses_indirect_dispatch: bool
+    has_host_coprocessor: bool
+    num_streams: int
+
 @dataclass(frozen=True)
 class DagExecutionSchedule:
     op_plans: Mapping[str, OpConcurrencyPlan]
@@ -353,6 +377,7 @@ class DagExecutionSchedule:
     concurrent_overlaps: int
     fission_plan: OuterAxisFissionPlan | None = None
     total_est_saved_us: float = 0.0
+    lowering_plan: ExecutionLoweringPlan | None = None
 
 
 @dataclass(frozen=True)
@@ -1115,6 +1140,7 @@ def solve_mixed_stratum_tp_plan(
 __all__ = [
     "AliasSlice", "AsyncOp", "ClusterCollectiveSpec", "CollectiveExecutionPlan",
     "CollectiveOp", "CollectiveStagePlan", "CollectiveStageToken", "CrossingEpilogueFusion", "DagExecutionSchedule",
+    "ExecutionLoweringPlan", "ExecutionTransport", "TriggerSource",
     "InterconnectFabric", "InterconnectLink", "LinearTypestateError", "MemorySpace", "OpConcurrencyPlan",
     "OrthoTransformKind", "OuterAxisFissionPlan", "PCIE5_X16_P2P_LINK", "Placement", "RowOpKind",
     "StageFlowSlice", "StratumPackKind", "StratumPlacementPlan", "StratumRankAssignment",

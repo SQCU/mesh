@@ -2511,3 +2511,152 @@ def compile_air_metallib(
             return Path(lib_p).read_bytes()
 
     return cache.get_or_build(key, _build)
+
+
+def compile_air_icb_control_metallib(cap: AirCapability) -> bytes:
+    mod = AirModuleBuilder(cap, module_name="mesh_icb_control")
+    mod._specs.extend((
+        AirKernelSpec(name="air_icb_wait_step", kind="icb_sync", max_wg_size=1, dyn_args=(("buf_rw", "i32", "go"), ("buf_rw", "i32", "ctr"), ("buf_rw", "i32", "ctrl"), ("buf_r", "i32", "rng_in"), ("buf_w", "i32", "rng_gpu"))),
+        AirKernelSpec(name="air_icb_sig_step", kind="icb_sync", max_wg_size=1, dyn_args=(("buf_rw", "i32", "ctr"), ("buf_rw", "i32", "done"), ("buf_rw", "i32", "ctrl"))),
+        AirKernelSpec(name="air_icb_cb_finished", kind="icb_sync", max_wg_size=1, dyn_args=(("buf_rw", "i32", "cb_done"), ("buf_r", "i32", "cb_id"))),
+        AirKernelSpec(name="air_icb_copy_u32", kind="icb_copy", max_wg_size=256, dyn_args=(("buf_r", "i32", "src"), ("buf_w", "i32", "dst"), ("buf_r", "i32", "cfg"), ("gid_u1", "", "gid"))),
+        AirKernelSpec(name="air_icb_ingest_u32", kind="icb_copy", max_wg_size=256, dyn_args=(("buf_r", "i32", "src"), ("buf_w", "i32", "dst"), ("buf_r", "i32", "cfg"), ("gid_u1", "", "gid"))),
+        AirKernelSpec(name="air_icb_publish_u32", kind="icb_copy", max_wg_size=256, dyn_args=(("buf_r", "i32", "src"), ("buf_w", "i32", "dst"), ("buf_r", "i32", "cfg"), ("gid_u1", "", "gid"))),
+    ))
+    mod._bodies.append(r'''
+define void @air_icb_wait_step(i32 addrspace(1)* noundef %go, i32 addrspace(1)* noundef %ctr, i32 addrspace(1)* noundef %ctrl, i32 addrspace(1)* noundef readonly %rng_in, i32 addrspace(1)* noundef writeonly %rng_gpu) local_unnamed_addr #0 {
+entry:
+  %gloc_p = getelementptr inbounds i32, i32 addrspace(1)* %rng_gpu, i64 0
+  %glen_p = getelementptr inbounds i32, i32 addrspace(1)* %rng_gpu, i64 1
+  call void @air.atomic.fence(i32 1, i32 5, i32 3) #9
+  %pk0 = call i32 @air.load.system_coherent.volatile.i32.p1i32(i32 addrspace(1)* noundef align 4 %ctrl) #9
+  %already_pk = icmp ne i32 %pk0, 0
+  br i1 %already_pk, label %zero_len, label %arm
+
+arm:
+  %cur = call i32 @air.load.system_coherent.volatile.i32.p1i32(i32 addrspace(1)* noundef align 4 %ctr) #9
+  %want = add i32 %cur, 1
+  br label %poll
+
+poll:
+  %sp = phi i32 [ 0, %arm ], [ %sp_n, %poll_next ]
+  call void @air.atomic.fence(i32 1, i32 5, i32 3) #9
+  %v = call i32 @air.load.system_coherent.volatile.i32.p1i32(i32 addrspace(1)* noundef align 4 %go) #9
+  %is_quit = icmp eq i32 %v, -1
+  br i1 %is_quit, label %park, label %chk_go
+
+chk_go:
+  %ok = icmp uge i32 %v, %want
+  br i1 %ok, label %ready, label %poll_next
+
+poll_next:
+  %sp_n = add nuw i32 %sp, 1
+  %timed_out = icmp uge i32 %sp_n, 4000000
+  br i1 %timed_out, label %park, label %poll
+
+park:
+  call void @air.store.system_coherent.volatile.i32.p1i32(i32 1, i32 addrspace(1)* noundef align 4 %ctrl) #9
+  br label %zero_len
+
+zero_len:
+  store i32 0, i32 addrspace(1)* %gloc_p, align 4
+  store i32 0, i32 addrspace(1)* %glen_p, align 4
+  br label %exit
+
+ready:
+  call void @air.atomic.fence(i32 1, i32 5, i32 3) #9
+  %iloc_p = getelementptr inbounds i32, i32 addrspace(1)* %rng_in, i64 0
+  %ilen_p = getelementptr inbounds i32, i32 addrspace(1)* %rng_in, i64 1
+  %loc = call i32 @air.load.system_coherent.volatile.i32.p1i32(i32 addrspace(1)* noundef align 4 %iloc_p) #9
+  %len = call i32 @air.load.system_coherent.volatile.i32.p1i32(i32 addrspace(1)* noundef align 4 %ilen_p) #9
+  store i32 %loc, i32 addrspace(1)* %gloc_p, align 4
+  store i32 %len, i32 addrspace(1)* %glen_p, align 4
+  br label %exit
+
+exit:
+  ret void
+}
+
+define void @air_icb_sig_step(i32 addrspace(1)* noundef %ctr, i32 addrspace(1)* noundef %done, i32 addrspace(1)* noundef %ctrl) local_unnamed_addr #0 {
+entry:
+  call void @air.atomic.fence(i32 1, i32 5, i32 3) #9
+  %pk = call i32 @air.load.system_coherent.volatile.i32.p1i32(i32 addrspace(1)* noundef align 4 %ctrl) #9
+  %skip = icmp ne i32 %pk, 0
+  br i1 %skip, label %exit, label %commit
+
+commit:
+  %cur = call i32 @air.load.system_coherent.volatile.i32.p1i32(i32 addrspace(1)* noundef align 4 %ctr) #9
+  %nxt = add i32 %cur, 1
+  call void @air.store.system_coherent.volatile.i32.p1i32(i32 %nxt, i32 addrspace(1)* noundef align 4 %ctr) #9
+  call void @air.store.system_coherent.volatile.i32.p1i32(i32 %nxt, i32 addrspace(1)* noundef align 4 %done) #9
+  call void @air.atomic.fence(i32 1, i32 5, i32 3) #9
+  br label %exit
+
+exit:
+  ret void
+}
+
+define void @air_icb_cb_finished(i32 addrspace(1)* noundef %cb_done, i32 addrspace(1)* noundef %cb_id) local_unnamed_addr #0 {
+entry:
+  call void @air.atomic.fence(i32 1, i32 5, i32 3) #9
+  %id = load i32, i32 addrspace(1)* %cb_id, align 4
+  call void @air.store.system_coherent.volatile.i32.p1i32(i32 %id, i32 addrspace(1)* noundef align 4 %cb_done) #9
+  call void @air.atomic.fence(i32 1, i32 5, i32 3) #9
+  ret void
+}
+
+define void @air_icb_copy_u32(i32 addrspace(1)* noundef readonly %src, i32 addrspace(1)* noundef writeonly %dst, i32 addrspace(1)* noundef readonly %cfg, i32 noundef %gid) local_unnamed_addr #0 {
+entry:
+  %n = load i32, i32 addrspace(1)* %cfg, align 4
+  %inb = icmp ult i32 %gid, %n
+  br i1 %inb, label %do_copy, label %exit
+
+do_copy:
+  %g64 = zext i32 %gid to i64
+  %sp = getelementptr inbounds i32, i32 addrspace(1)* %src, i64 %g64
+  %dp = getelementptr inbounds i32, i32 addrspace(1)* %dst, i64 %g64
+  %v = load i32, i32 addrspace(1)* %sp, align 4
+  store i32 %v, i32 addrspace(1)* %dp, align 4
+  br label %exit
+
+exit:
+  ret void
+}
+
+define void @air_icb_ingest_u32(i32 addrspace(1)* noundef readonly %src, i32 addrspace(1)* noundef writeonly %dst, i32 addrspace(1)* noundef readonly %cfg, i32 noundef %gid) local_unnamed_addr #0 {
+entry:
+  %n = load i32, i32 addrspace(1)* %cfg, align 4
+  %inb = icmp ult i32 %gid, %n
+  br i1 %inb, label %do_copy, label %exit
+
+do_copy:
+  %g64 = zext i32 %gid to i64
+  %sp = getelementptr inbounds i32, i32 addrspace(1)* %src, i64 %g64
+  %dp = getelementptr inbounds i32, i32 addrspace(1)* %dst, i64 %g64
+  %v = call i32 @air.load.system_coherent.volatile.i32.p1i32(i32 addrspace(1)* noundef align 4 %sp) #9
+  store i32 %v, i32 addrspace(1)* %dp, align 4
+  br label %exit
+
+exit:
+  ret void
+}
+
+define void @air_icb_publish_u32(i32 addrspace(1)* noundef readonly %src, i32 addrspace(1)* noundef writeonly %dst, i32 addrspace(1)* noundef readonly %cfg, i32 noundef %gid) local_unnamed_addr #0 {
+entry:
+  %n = load i32, i32 addrspace(1)* %cfg, align 4
+  %inb = icmp ult i32 %gid, %n
+  br i1 %inb, label %do_copy, label %exit
+
+do_copy:
+  %g64 = zext i32 %gid to i64
+  %sp = getelementptr inbounds i32, i32 addrspace(1)* %src, i64 %g64
+  %dp = getelementptr inbounds i32, i32 addrspace(1)* %dst, i64 %g64
+  %v = load i32, i32 addrspace(1)* %sp, align 4
+  call void @air.store.system_coherent.volatile.i32.p1i32(i32 %v, i32 addrspace(1)* noundef align 4 %dp) #9
+  br label %exit
+
+exit:
+  ret void
+}
+''')
+    return compile_air_metallib(mod.build_ir(), cap)
