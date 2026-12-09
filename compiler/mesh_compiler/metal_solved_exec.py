@@ -67,7 +67,7 @@ def load_apple_framework(name: str) -> ctypes.CDLL:
 
 def load_metal_dylib(env_var: str, filenames: Sequence[str], *, extra_dirs: Sequence[Path] = ()) -> ctypes.CDLL:
     root = Path(__file__).resolve().parents[2]
-    dirs = [*map(Path, extra_dirs), root / "rdma" / ".build", root / "rdma", root / "compiler" / "mesh_compiler" / "csrc", Path("/usr/local/mesh/lib")]
+    dirs = [*map(Path, extra_dirs), root / "rdma" / ".build", root / "rdma", root / "compiler" / "mesh_compiler" / "csrc", Path.home() / "mesh" / "rdma" / ".build", Path("/usr/local/mesh/lib")]
     cands: list[Path] = []
     if env_var and (raw := os.environ.get(env_var, "").strip()):
         ep = Path(raw).expanduser()

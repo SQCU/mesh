@@ -986,11 +986,8 @@ def _program_elem_op_counts(prog: TileMonoidProgram, node: NodeArch) -> tuple[fl
         alu_c += 4.0 if prog.op.is_rope else 1.0
     elif isinstance(prog.op, RowFoldOp):
         cir = prog.monoid.resolved_combine_ir
-        for ex in (*cir.lift_exprs, *cir.combine_exprs):
+        for ex in (*cir.lift_exprs, *cir.combine_exprs, *cir.finalize_exprs):
             a, s = scalar_expr_op_counts(ex)
-            alu_c += a; sfu_c += s
-        if cir.post_normalize_expr is not None:
-            a, s = scalar_expr_op_counts(cir.post_normalize_expr)
             alu_c += a; sfu_c += s
     elif isinstance(prog.op, IndexMapOp):
         alu_c += 2.0
