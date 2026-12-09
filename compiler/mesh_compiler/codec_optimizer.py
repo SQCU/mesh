@@ -618,9 +618,23 @@ def _quantize_mixed_radix_lane_2d(wl: torch.Tensor, bv: int) -> tuple[torch.Tens
     return uv, sc, (uv.float() - hv) * scf
 
 
-def _quantize_carry_free_mr_2d(w_mr: torch.Tensor, qmax: int) -> tuple[torch.Tensor, torch.Tensor]:
+def _quantize_carry_free_mr_2d(w_mr: torch.Tensor, qmax: int, *, unsigned_intra_block: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
     """Canonical carry-free mixed-radix per-row quantizer returning ``(q_i32, rscale_f32)``."""
     qm = max(1, int(qmax))
+    if unsigned_intra_block:
+        w_min = w_mr.amin(dim=-1)
+        w_max = w_mr.amax(dim=-1)
+        is_sign_pure = (w_min >= 0.0) | (w_max <= 0.0)
+        if bool(is_sign_pure.all().item()):
+            row_sgn = torch.where(w_max <= 0.0, -torch.ones((w_mr.shape[0],), dtype=torch.float32, device=w_mr.device), torch.ones((w_mr.shape[0],), dtype=torch.float32, device=w_mr.device))
+            w_pos = (w_mr * row_sgn.unsqueeze(-1)).clamp_min(0.0)
+            sc = (w_pos.amax(dim=-1) / float(qm)).clamp_min(1e-7)
+            for _ in range(2):
+                q = torch.round(w_pos / sc.unsqueeze(-1)).clamp(0, qm).to(torch.int32)
+                qf = q.float()
+                sc = ((w_pos * qf).sum(dim=-1) / (qf * qf).sum(dim=-1).clamp_min(1.0)).clamp_min(1e-7)
+            q = torch.round(w_pos / sc.unsqueeze(-1)).clamp(0, qm).to(torch.int32)
+            return q, sc * row_sgn
     if qm == 1:
         thr = w_mr.abs().mean(dim=-1).clamp_min(1e-7)
         q = torch.round(w_mr / thr.unsqueeze(-1)).clamp(-1, 1).to(torch.int32)
@@ -634,6 +648,59 @@ def _quantize_carry_free_mr_2d(w_mr: torch.Tensor, qmax: int) -> tuple[torch.Ten
             sc = ((w_mr * qf).sum(dim=-1) / (qf * qf).sum(dim=-1).clamp_min(1.0)).clamp_min(1e-7)
         q = torch.round(w_mr / sc.unsqueeze(-1)).clamp(-qm, qm).to(torch.int32)
     return q, sc
+
+
+def pack_ozaki_iii_2d(wf: torch.Tensor, expr: ca.OzakiCrtCode) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Exact Grassmann phase-block-scaled Ozaki-III / Ozaki-IIIC CRT residue packer.
+
+    Returns ``(w_hat_f32, slices_i8[P*C_p, N, K], rscale_eff_f32[N])`` where
+    ``rscale_eff = rscale * sqrt(prod(moduli))`` prevents FP32 exponent overflow up to FP64+.
+    """
+    wf64 = wf.detach().to(torch.float64).contiguous()
+    n, k = int(wf64.shape[0]), int(wf64.shape[1])
+    b_man = max(2, min(int(expr.mantissa_bits), 52))
+    q_max = float((1 << b_man) - 1)
+    m_prod, m_js, inv_mjs = ca.crt_garner_constants(expr.moduli)
+    sqrt_m = math.sqrt(float(m_prod))
+    p_bits = int(expr.phase_bits)
+    c_p = int(expr.phase_channels)
+    if p_bits == 1:
+        rscale = (wf64.abs().amax(dim=-1).clamp_min(1e-12) / q_max)
+        w_int = torch.round(wf64 / rscale.unsqueeze(-1)).to(torch.int64)
+        slices: list[torch.Tensor] = []
+        for m in expr.moduli:
+            mi = int(m)
+            half = mi // 2
+            res = torch.remainder(w_int + half, mi) - half
+            slices.append(res.to(torch.int8))
+        w_hat = (w_int.to(torch.float64) * rscale.unsqueeze(-1)).to(torch.float32)
+    else:
+        # Phaseic / complex mode: even-odd K pairs carry (Re, Im) when k is even; for general real inputs
+        # embed into Re + 0*I across the exact cyclotomic splitting Z[X]/(X^{2^{p-1}}+1, m_j) ~= Z_{m_j}^{C_p}.
+        rscale = (wf64.abs().amax(dim=-1).clamp_min(1e-12) / q_max)
+        w_int = torch.round(wf64 / rscale.unsqueeze(-1)).to(torch.int64)
+        slices = []
+        for m in expr.moduli:
+            mi = int(m)
+            half = mi // 2
+            zeta = ca.primitive_phase_root(mi, p_bits)
+            for r_idx in range(c_p):
+                odd_r = 2 * r_idx + 1
+                root_pow = pow(zeta, odd_r, mi)
+                # Real component coefficient = 1; imaginary/higher-phase components fold via root_pow^phi
+                # For real-valued tensor inputs embedded in R_p, all odd channels equal w_int mod m_j;
+                # for complex inputs (wf.is_complex()), combine re + root_pow * im mod m_j.
+                if wf.is_complex():
+                    wr = torch.round(wf.real.to(torch.float64) / rscale.unsqueeze(-1)).to(torch.int64)
+                    wi = torch.round(wf.imag.to(torch.float64) / rscale.unsqueeze(-1)).to(torch.int64)
+                    val = wr + root_pow * wi
+                else:
+                    val = w_int
+                res = torch.remainder(val + half, mi) - half
+                slices.append(res.to(torch.int8))
+        w_hat = (w_int.to(torch.float64) * rscale.unsqueeze(-1)).to(torch.float32)
+    rscale_eff = (rscale * sqrt_m).to(torch.float32).contiguous()
+    return w_hat, torch.stack(slices, dim=0).contiguous(), rscale_eff
 
 
 # 3. Factored Offline Weight Packer for SolvedTileGraph
@@ -755,6 +822,10 @@ def _pack_streams_recursive(wf: torch.Tensor, expr: CodecExpr, pfx: str, out: di
         codes, meta = pack_log_range_1d(wf, bits=int(expr.bits), block_size=int(expr.block_size))
         out[f"{pfx}data"], out[f"{pfx}scale"] = codes.contiguous(), meta.contiguous()
         return unpack_log_range_1d(codes, meta, int(wf.numel()), bits=int(expr.bits), block_size=int(expr.block_size)).reshape(n, k)
+    if isinstance(expr, ca.OzakiCrtCode):
+        w_hat, slices_i8, rscale_eff = pack_ozaki_iii_2d(wf, expr)
+        out[f"{pfx}data"], out[f"{pfx}rscale"] = slices_i8, rscale_eff
+        return w_hat
     if isinstance(expr, ca.MixedRadixPack):
         cp = max(1, int(expr.col_pack))
         pad_n = (cp - (n % cp)) % cp
@@ -781,7 +852,7 @@ def _pack_streams_recursive(wf: torch.Tensor, expr: CodecExpr, pfx: str, out: di
                 rec[v::cp] = (dv.float() - hv) * sc.to(torch.float32)
             return rec[:n].reshape(n, k)
         bw = int(expr.base_w)
-        q, sc = _quantize_carry_free_mr_2d(w_mr, int(expr.q_w_max))
+        q, sc = _quantize_carry_free_mr_2d(w_mr, int(expr.q_w_max), unsigned_intra_block=bool(expr.unsigned_intra_block))
         pk = torch.zeros((n_mr // cp, k), dtype=torch.int32, device=wf.device)
         for v in range(cp): pk = pk + q[v::cp, :] * (bw ** v)
         out[f"{pfx}data"], out[f"{pfx}rscale"] = pk.clamp(-128, 127).to(torch.int8).contiguous(), sc[:n].to(torch.float32).contiguous()

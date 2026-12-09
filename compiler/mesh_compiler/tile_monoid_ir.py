@@ -1328,13 +1328,15 @@ def pass_select_pareto_tile_plans(
                             if bn <= prog.n and (prog.n % bn) == 0:
                                 add(bm, bn, 64, 2, min(4, max_sg_hw), False, 1, "codebook_space", LoweringISA.APPLE_NAX, cd="bf16")
                 for cd in cand_cds:
-                    is_direct_cd = (tspec is None) or (cd == "bf16" and tspec.is_direct_bf16) or (cd == "i8" and (tspec.direct_hw_i8 or tspec.direct_hw_i4 or tspec.radix_spec is not None))
+                    is_oz_cd = (tspec is not None and cd == "i8" and tspec.ozaki_spec is not None)
+                    is_direct_cd = (tspec is None) or (cd == "bf16" and tspec.is_direct_bf16) or (cd == "i8" and (tspec.direct_hw_i8 or tspec.direct_hw_i4 or tspec.radix_spec is not None or is_oz_cd))
                     bks = (64,) if is_direct_cd else _pow2_range(node.fwht_quantum, 128)
+                    em_cd = "ozaki_crt" if is_oz_cd else "mma"
                     for bm in bm_grid:
                         for bn in bn_grid:
                             for bk in bks:
                                 for nsg in sg_grid:
-                                    add(bm, bn, bk, 2, nsg, False, 1, "mma", LoweringISA.APPLE_NAX, cd=cd)
+                                    add(bm, bn, bk, 2, nsg, False, 1, em_cd, LoweringISA.APPLE_NAX, cd=cd)
             offload_ok = (
                 prog.indirect_domain is None and _is_simple_c0_contract(prog, allow_scalar_epilogue=False)
                 and (
@@ -1352,9 +1354,11 @@ def pass_select_pareto_tile_plans(
             sm_tiles = _pow2_range(64, 128)
             sm_sgs = _pow2_range(4, min(8, max_sg_hw))
             for cd in cand_cds:
+                is_oz_sm = (tspec is not None and cd == "i8" and tspec.ozaki_spec is not None)
                 mr_p_sm = tspec.radix_spec if (tspec is not None and cd in ("i8", "fp4")) else None
-                min_bk = 32 if (ac is None or mr_p_sm is not None) else node.fwht_quantum
+                min_bk = 32 if (ac is None or mr_p_sm is not None or is_oz_sm) else node.fwht_quantum
                 bks_sm = _pow2_range(min_bk, 128)
+                em_sm = "ozaki_crt" if is_oz_sm else "mma"
                 for bm in sm_tiles:
                     for bn in sm_tiles:
                         for bk in bks_sm:
@@ -1362,8 +1366,8 @@ def pass_select_pareto_tile_plans(
                                 for nsg in sm_sgs:
                                     min_sk_k = max(bk, int(mr_p_sm.k_window)) if mr_p_sm is not None else bk
                                     for sp in _pow2_range(1, 8):
-                                        if sp == 1 or (prog.k >= sp * min_sk_k and (prog.k % (sp * bk)) == 0):
-                                            add(bm, bn, bk, st, nsg, False, sp, "mma", LoweringISA.SM120_TC, cd=cd)
+                                        if sp == 1 or ((not is_oz_sm) and prog.k >= sp * min_sk_k and (prog.k % (sp * bk)) == 0):
+                                            add(bm, bn, bk, st, nsg, False, sp, em_sm, LoweringISA.SM120_TC, cd=cd)
     if not cands: raise ValueError(f"No feasible ParetoTilePlan for {prog.name!r} ({prog.kind}, {prog.m}x{prog.n}x{prog.k}, engine={req_eng!r}, codomain={exec_codomain!r}) on {node.sku_id!r}")
     cands.sort(key=lambda c: (c.est_us, -c.active_tgs_per_cu, -c.arithmetic_intensity))
     frontier: list[ParetoTilePlan] = []

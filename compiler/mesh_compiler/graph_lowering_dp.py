@@ -35,7 +35,7 @@ from .bisim_rewrites import canonicalize_graph_via_egraph, fuse_epilogue_and_tra
 from .codec_algebra import (
     ATOM_FP4_E2M1, ATOM_FP8_E4M3, ATOM_FP32, ATOM_INT4, ATOM_INT6, ATOM_INT8, ATOM_WIRE_BF16, ATOM_ZERO,
     IDENTITY_BASIS, AtomKind, BilinearPairSpec, BilinearTermExpr, BlockSplitSum, CodecAtom, CodecExpr, DataDomain,
-    DiagonalGauge, KVCacheCodec, MixedRadixPack, OrthoBasis, OrthoKind, OrthoWrap,
+    DiagonalGauge, KVCacheCodec, MixedRadixPack, OrthoBasis, OrthoKind, OrthoWrap, OzakiCrtCode,
     RAD_FWHT64_BASIS, RadixSpec, RecurrentCarryCodec, ResidualCode, ScaleFmt, SparseOutlierSplit,
     StreamLutCode, SubspaceSplitSum, WaterfillingBreakpointTable, antithetic_fwht64_basis, codec_expr_structure,
     codec_expr_tag, effective_bpe, evaluate_bilinear_pair, evaluate_codec_expr, evaluate_operator_moments,
@@ -190,6 +190,9 @@ def _default_streams_for_codec(
         ta = TensorAtom.INT8_SYM
         if q_max is None:
             eff_q = max(1, min(127, int(leaf.q_a_max)))
+        eff_rs = True if row_scaled is None else bool(row_scaled)
+    elif isinstance(leaf, OzakiCrtCode):
+        ta = TensorAtom.INT8_SYM
         eff_rs = True if row_scaled is None else bool(row_scaled)
     else:
         ta, eff_rs = TensorAtom.BF16, False if row_scaled is None else bool(row_scaled)
@@ -378,9 +381,9 @@ def default_candidate_states_for_node(node: NodeArch) -> tuple[PhysicalEdgeRepr,
     if node.supports_mma(HwOperand.I8):
         states.extend((MR1X2_I8_STATE, HAD64_MR1X2_I8_STATE, HAD64_SLUT4_STATE))
     if node.supports_mma(HwOperand.FP8):
-        states.append(SEL2_FP8_STATE)
+        states.extend((STD_FP8_STATE, SEL2_FP8_STATE))
     if node.supports_mma(HwOperand.FP4):
-        states.append(SEL2_FP4_STATE)
+        states.extend((STD_FP4_STATE, SEL2_FP4_STATE))
     return tuple(states)
 
 
@@ -1210,19 +1213,28 @@ def _node_legal_input_states(spec: _NodeSpec, cand_tuple: tuple[PhysicalEdgeRepr
         return [s for s in legal if s.is_identity_basis and not s.is_quantized] or [STD_BF16_STATE]
     if isinstance(op, ContractOp):
         eff_wc_l = spec.eff_weight_codec
+        oz_w_spec: OzakiCrtCode | None = None
         if isinstance(eff_wc_l, CodecExpr):
             tspec = lower_codec_to_transducer(eff_wc_l, spec.k, node, skip_fwht=spec.w_is_had)
+            oz_w_spec = tspec.ozaki_spec if isinstance(tspec.ozaki_spec, OzakiCrtCode) else None
             legal_cds = {cd for cd in tspec.legal_codomains if cd in _CODOMAIN_TO_HW_OPERAND and node.supports_mma(_CODOMAIN_TO_HW_OPERAND[cd])} or {"bf16"}
             if spec.in_is_f32 or spec.w_is_f32:
                 legal_cds.add("f32")
         else:
             legal_cds = {"f32", "bf16"} if spec.in_is_f32 else {"bf16"}
+        if oz_w_spec is not None and "i8" in legal_cds:
+            oz_in = [s for s in legal if s.codec == oz_w_spec]
+            if pinned_in is not None and pinned_in in oz_in:
+                return [pinned_in]
+            if oz_in:
+                return oz_in
         use_mr_i8 = "i8" in legal_cds
         eff_rp = spec.w_radix_pack if use_mr_i8 else (1, 1)
         eff_qa = spec.w_q_a_max if use_mr_i8 else 127
         basis_pool = [
             s for s in legal
-            if (s.is_fwht64 if spec.w_is_had else s.is_identity_basis)
+            if not isinstance(s.codec.unwrap_transforms().core, OzakiCrtCode)
+            and (s.is_fwht64 if spec.w_is_had else s.is_identity_basis)
             and (s.radix_pack == eff_rp if eff_rp != (1, 1) else not s.is_radix_packed)
             and (s.q_max == eff_qa if (eff_qa < 127 and s.is_i8) else (s.q_max in (31, 127) or not s.is_i8))
             and (
@@ -1372,19 +1384,17 @@ def _weight_codec_candidates_for_node(
             return cset
     if isinstance(sp.weight_codec, CodecExpr):
         return (sp.eff_weight_codec,)
-    if error_budget is None or error_budget.min_witness_tier is WitnessTier.EXACT or error_budget.max_total_kl <= 0.0 or error_budget.max_rel_rmse <= 0.0 or sp.k < 64 or (sp.k % 64) != 0:
+    if error_budget is None or error_budget.min_witness_tier is WitnessTier.EXACT or error_budget.max_rel_rmse <= 0.0 or sp.k < 64 or (sp.k % 64) != 0:
         return (sp.eff_weight_codec,)
-    max_kl_op = float(error_budget.max_total_kl) / float(max(1, n_contracts))
-    max_rmse_op = float(error_budget.max_rel_rmse) / float(max(1, n_contracts))
+    max_rmse_op = float(error_budget.max_rel_rmse) / math.sqrt(float(max(1, n_contracts)))
     min_snr_op = -20.0 * math.log10(max(1e-12, max_rmse_op))
     pts = solve_compositional_codec_dp(node, m=sp.m, n=sp.n, k=sp.k, depth_L=max(1, n_contracts), depth_idx=sp.layer_idx)
     feas = [
         pt for pt in pts
-        if float(pt.kl) <= max_kl_op + 1e-12
-        and float(pt.snr_db) >= min_snr_op - 1e-9
+        if float(pt.snr_db) >= min_snr_op - 1e-9
         and _codec_is_native_lowerable(pt.expr, sp.k, sp.n, node)
     ]
-    feas.sort(key=lambda pt: (float(pt.time_us), float(pt.bpe), float(pt.kl)))
+    feas.sort(key=lambda pt: (float(pt.time_us), float(pt.bpe), -float(pt.snr_db)))
     base_lossless: CodecExpr = ATOM_FP32 if sp.w_is_f32 else ATOM_WIRE_BF16
     out_c: list[CodecExpr] = []
     seen_lbl: set[str] = set()
@@ -1393,8 +1403,6 @@ def _weight_codec_candidates_for_node(
         if lbl not in seen_lbl:
             seen_lbl.add(lbl)
             out_c.append(pt.expr)
-            if len(out_c) >= 6:
-                break
     if base_lossless.label() not in seen_lbl:
         out_c.append(base_lossless)
     return tuple(out_c) if out_c else (sp.eff_weight_codec,)
@@ -1421,6 +1429,12 @@ def solve_graph_lowering_plan(
     for sp in specs:
         for wc_cand in w_cands_by_node[sp.idx]:
             sp_w = _spec_with_weight_codec(sp, wc_cand, node)
+            if isinstance(wc_cand, CodecExpr):
+                ts_oz = lower_codec_to_transducer(wc_cand, sp.k, node, skip_fwht=sp_w.w_is_had)
+                if isinstance(ts_oz.ozaki_spec, OzakiCrtCode):
+                    oz_st = PhysicalEdgeRepr.from_codec(ts_oz.ozaki_spec, row_scaled=True, hi_k=sp_w.w_outlier_split_k)
+                    if oz_st not in cands:
+                        cands.append(oz_st)
             if sp_w.w_outlier_split_k > 0:
                 os_base = OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT6) if sp_w.w_is_had else ATOM_INT6
                 if (os_st := PhysicalEdgeRepr.from_codec(os_base, row_scaled=True, q_max=31, hi_k=sp_w.w_outlier_split_k)) not in cands:
@@ -1466,8 +1480,7 @@ def solve_graph_lowering_plan(
                 raise ValueError(f"Conflicting pinned_edge_states on transfer node {sp.node_id!r}: input={p_in.pretty()} != output={p_out.pretty()}")
         opts_u: list[tuple[OpNodeLoweringChoice, float]] = []
         budget_active_u = (error_budget is not None and len(w_cands_by_node[u]) > 1 and isinstance(sp.op, ContractOp))
-        max_kl_u = float(error_budget.max_total_kl) / float(max(1, n_contracts)) if (budget_active_u and error_budget is not None) else float("inf")
-        max_rmse_u = float(error_budget.max_rel_rmse) / float(max(1, n_contracts)) if (budget_active_u and error_budget is not None) else float("inf")
+        max_rmse_u = float(error_budget.max_rel_rmse) / math.sqrt(float(max(1, n_contracts))) if (budget_active_u and error_budget is not None) else float("inf")
         for wc_cand in w_cands_by_node[u]:
             sp_w = _spec_with_weight_codec(sp, wc_cand, node)
             try:
@@ -1476,18 +1489,15 @@ def solve_graph_lowering_plan(
                 if len(w_cands_by_node[u]) > 1:
                     continue
                 raise
-            w_kl = 0.0
             w_rmse = 0.0
             if budget_active_u and isinstance(wc_cand, CodecExpr) and _is_lossy_codec_expr(wc_cand):
                 wm_u = evaluate_operator_moments(wc_cand)
-                w_kl = max(0.0, float(wm_u.analytical_kl(depth_L=1)))
                 w_rmse = 0.0 if float(wm_u.snr_db) >= 140.0 else max(0.0, 10.0 ** (-float(wm_u.snr_db) / 20.0))
             for s_in in in_sts:
                 if budget_active_u and _is_lossy_codec_expr(s_in.codec):
                     am_u = evaluate_operator_moments(s_in.codec)
-                    a_kl = max(0.0, float(am_u.analytical_kl(depth_L=1)))
                     a_rmse = 0.0 if float(am_u.snr_db) >= 140.0 else max(0.0, 10.0 ** (-float(am_u.snr_db) / 20.0))
-                    if (a_kl + w_kl) > max_kl_u + 1e-12 or (a_rmse + w_rmse) > max_rmse_u + 1e-12:
+                    if math.hypot(a_rmse, w_rmse) > max_rmse_u + 1e-12:
                         continue
                 for s_out in _feasible_output_states(sp_w, s_in, cand_tuple, pinned_out=p_out):
                     opts_u.extend(_evaluate_node_choices(sp_w, s_in, s_out, node, pcache, cluster=ec_g, fabric=ef_g, dma_caps=edma, transport_profile=etp_g, link_bw_hint_gbs=elink, op_chain=u_chain))
@@ -2698,6 +2708,14 @@ def compile_to_solved_tile_graph(
         s_cols = max(1, int(csh[-1])) if csh else max(1, int(cel))
         sprog = lift_repr_convert_to_tile_ir(s_rows, s_cols, src_basis=_basis_str(cur_st), dst_basis=_basis_str(tgt_st), src_codomain=cur_st.exec_codomain, dst_codomain=tgt_st.exec_codomain, src_gauge="unit" if isinstance(cur_st.gauge, UnitGauge) else "diag", dst_gauge="unit" if isinstance(tgt_st.gauge, UnitGauge) else "diag", name=cid)
         seam_md = list(extra_md)
+        oz_st = tgt_st.codec.unwrap_transforms().core
+        if isinstance(oz_st, OzakiCrtCode):
+            seam_md += [
+                ("ozaki_moduli", tuple(int(m) for m in oz_st.moduli)),
+                ("ozaki_phase_bits", int(oz_st.phase_bits)),
+                ("ozaki_mantissa_bits", int(oz_st.mantissa_bits)),
+                ("ozaki_total_slices", int(oz_st.total_slices)),
+            ]
         if tgt_st.has_skip_mask:
             seam_md += [("skip_mask_block", tgt_st.skip_mask_block), ("active_block_frac", tgt_st.active_block_frac)]
         if seam_md: sprog = dc_replace(sprog, metadata=tuple(sprog.metadata) + tuple(seam_md))
@@ -2706,7 +2724,10 @@ def compile_to_solved_tile_graph(
         extra_seam_outs = _register_sideband_streams(ce, tgt_st, csh, cel, cid, sus, include_hi=False) if add_row_scale else []
         seam_outs: tuple[str, ...] = (ce, *extra_seam_outs)
         final_ops.append(SolvedTileOp(cid, "repr_convert", ssolved, (inp,), seam_outs, cur_st, tgt_st, splan.lowering_isa, splan, (), True, cur_st, tgt_st, sus, None, tuple(extra_attrs)))
-        pk_sh, pk_el = _packed_shape(csh, cel, int(tgt_st.radix_pack[0]))
+        if isinstance(oz_st, OzakiCrtCode):
+            pk_sh, pk_el = (int(oz_st.total_slices), *csh), int(cel) * int(oz_st.total_slices)
+        else:
+            pk_sh, pk_el = _packed_shape(csh, cel, int(tgt_st.radix_pack[0]))
         _reg_edge(ce, pk_sh, pk_el, tgt_st, cid, sus)
         return ce
 

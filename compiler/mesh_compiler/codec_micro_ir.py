@@ -22,7 +22,7 @@ from .abi_schema import (
 )
 from .codec_algebra import (
     IDENTITY_BASIS, RAD_FWHT64_BASIS, AtomKind, BlockSplitSum, CodecAtom, CodecExpr,
-    DiagonalGauge, KVCacheCodec, LogRangeCode, MixedRadixPack, OrthoKind, OrthoWrap, RecurrentCarryCodec, ResidualCode,
+    DiagonalGauge, KVCacheCodec, LogRangeCode, MixedRadixPack, OrthoKind, OrthoWrap, OzakiCrtCode, RecurrentCarryCodec, ResidualCode,
     ScaleFmt, SparseOutlierSplit, StreamLutCode, SubspaceSplitSum, effective_bpe,
 )
 
@@ -264,6 +264,16 @@ class _LowerBuilder:
                 ScaleApplyOp(sv_lr, dv_lr, sb_lr, "fp16_zp", max(1, int(expr.block_size) or 64)),
             ])
             return sv_lr
+        if isinstance(expr, OzakiCrtCode):
+            dn, rb, rv, dv, sv = f"{pfx}data", f"{pfx}rscale", self.next_ssa("oz_bits"), self.next_ssa("oz_deq"), self.next_ssa("oz_sc")
+            self.add_input(BufferSpec(dn, "i8", "payload", 64 * expr.total_slices))
+            self.add_input(BufferSpec(rb, "f32", "row_scale", 4))
+            self.ops.extend([
+                LoadBitsOp(rv, dn, 8, "byte", 64, signed=True, stratum=pfx.rstrip("_")),
+                DequantAtomOp(dv, rv, "OZAKI_CRT_I8", None, 0, 0, "i8"),
+                ScaleApplyOp(sv, dv, None, "none", 64, rb, "row_f32"),
+            ])
+            return sv
         if isinstance(expr, MixedRadixPack):
             dn, rb, rv, dv, sv = f"{pfx}data", f"{pfx}rscale", self.next_ssa("mr_bits"), self.next_ssa("mr_deq"), self.next_ssa("mr_sc")
             cp, bw = max(1, int(expr.col_pack)), max(1, int(expr.base_w))
@@ -368,6 +378,16 @@ class _LowerBuilder:
             self.add_output(BufferSpec(sb_lr, "f16", "scale", 4, read_only=False))
             self.ops.append(QuantEncodeOp(qo_lr, src, ob_lr, sb_lr, "LOG_RANGE", "fp16_zp", bw, pk_lr, max(1, int(expr.block_size) or 64)))
             return qo_lr
+        if isinstance(expr, OzakiCrtCode):
+            dn, rb, rv, dv, sv = f"{pfx}data", f"{pfx}rscale", self.next_ssa("oz_bits"), self.next_ssa("oz_deq"), self.next_ssa("oz_sc")
+            self.add_input(BufferSpec(dn, "i8", "payload", 64 * expr.total_slices))
+            self.add_input(BufferSpec(rb, "f32", "row_scale", 4))
+            self.ops.extend([
+                LoadBitsOp(rv, dn, 8, "byte", 64, signed=True, stratum=pfx.rstrip("_")),
+                DequantAtomOp(dv, rv, "OZAKI_CRT_I8", None, 0, 0, "i8"),
+                ScaleApplyOp(sv, dv, None, "none", 64, rb, "row_f32"),
+            ])
+            return sv
         if isinstance(expr, MixedRadixPack):
             ob, rsb, ro = f"{pfx}data", f"{pfx}rscale", self.next_ssa("rpack")
             self.add_output(BufferSpec(ob, "i8", "output", 64, read_only=False))
@@ -1834,7 +1854,7 @@ def emit_codec_air_ssa(
 
 _I8_DECODABLE_ATOMS = frozenset({
     "INT8", "INT6", "INT4", "LUT_I8", "LUT16", "NVFP4",
-    "LATTICE_E8_I8", "LATTICE_D4_I8", "MEALY_RANS_I8", "RANS_I8", "MIXED_RADIX_I8", "ZERO",
+    "LATTICE_E8_I8", "LATTICE_D4_I8", "MEALY_RANS_I8", "RANS_I8", "MIXED_RADIX_I8", "OZAKI_CRT_I8", "ZERO",
 })
 
 
@@ -1857,6 +1877,7 @@ class TransducerStratum:
     sparse_nvfp4: tuple[int, str] | None = None
     stage_idx: int = 0
     gain_stream: str = ""
+    ozaki_spec: Any = None
 
 
 @dataclass(frozen=True)
@@ -1878,6 +1899,8 @@ class CodecTransducerSpec:
     bulk_active_fraction: float = 1.0
     radix_spec: Any = None
     mr_strata: tuple[TransducerStratum, ...] = ()
+    ozaki_spec: Any = None
+    ozaki_strata: tuple[TransducerStratum, ...] = ()
     bilinear_terms: Any = None
     codebook_space_s: int = 0
     codebook_group_dim: int = 1
@@ -1973,7 +1996,7 @@ def _micro_is_pure_bf16(micro: CodecMicroProgram) -> bool:
     )
 
 
-def _micro_structural_codomains(micro: CodecMicroProgram, *, hw_i4_ok: bool, mr_spec: Any) -> tuple[tuple[str, ...], tuple[str, ...]]:
+def _micro_structural_codomains(micro: CodecMicroProgram, *, hw_i4_ok: bool, mr_spec: Any, ozaki_spec: Any = None) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """Derive ``(legal_codomains, direct_hw_atoms)`` strictly from ``CodecMicroProgram`` ops."""
     deqs = [op for op in micro.ops if isinstance(op, DequantAtomOp)]
     has_non_trivial = any(
@@ -1985,7 +2008,7 @@ def _micro_structural_codomains(micro: CodecMicroProgram, *, hw_i4_ok: bool, mr_
     single_ak = deqs[0].atom_kind.upper() if len(deqs) == 1 else ""
     cds: list[str] = []
     direct: list[str] = []
-    if mr_spec is not None:
+    if mr_spec is not None or ozaki_spec is not None:
         return ("i8",), ("i8",)
     if single_ak == "FP32" and not has_non_trivial and not has_scale:
         return ("f32", "bf16"), ("f32",)
@@ -2072,8 +2095,9 @@ def lower_codec_to_transducer(
         sc_had = any(b.is_hadamard for b in sc.unwrap_transforms().ortho_bases)
         sm = lower_codec_expr(sc, direction="decode", skip_fwht=bool(skip_fwht))
         mr_s = sc_u.radix_spec if (isinstance(sc_u, MixedRadixPack) and sc_u.carry_free_mma) else None
+        oz_s = sc_u if isinstance(sc_u, OzakiCrtCode) else None
         uses_e4m3 = any(isinstance(op, ScaleApplyOp) and op.scale_fmt == "e4m3" for op in sm.ops)
-        cds, direct_atoms = _micro_structural_codomains(sm, hw_i4_ok=hw_i4_ok, mr_spec=mr_s)
+        cds, direct_atoms = _micro_structural_codomains(sm, hw_i4_ok=hw_i4_ok, mr_spec=mr_s, ozaki_spec=oz_s)
         sp_nv4: tuple[int, str] | None = None
         if isinstance(sc_u, SparseOutlierSplit) and int(sc_u.block_size) == 64 and int(sc_u.k_outliers) > 0:
             if _micro_is_pure_nvfp4(lower_codec_expr(sc_u.bulk, direction="decode", skip_fwht=bool(skip_fwht))):
@@ -2082,7 +2106,7 @@ def lower_codec_to_transducer(
                     sp_nv4 = (int(sc_u.k_outliers), "bf16" if sp_v.dtype in ("bf16", "u16") else ("fp8" if sp_v.dtype in ("fp8", "u8") else "f32"))
         return TransducerStratum(
             k0, kl, sc, sm, cds, direct_atoms, mr_s, sc_had, s_nm, uses_e4m3,
-            _micro_has_cross_lane_ops(sm), pfx, _micro_is_pure_nvfp4(sm), _micro_is_pure_bf16(sm), sp_nv4, stage, gain_s,
+            _micro_has_cross_lane_ops(sm), pfx, _micro_is_pure_nvfp4(sm), _micro_is_pure_bf16(sm), sp_nv4, stage, gain_s, oz_s,
         )
 
     strata_list: list[TransducerStratum] = []
@@ -2144,7 +2168,9 @@ def lower_codec_to_transducer(
         for s in mr_strata
     )
     mr_spec = mr_strata[0].radix_spec if all_lo_mr else None
-    dir_i8 = len(lo_strata) == 1 and ("i8" in lo_strata[0].direct_hw_atoms)
+    oz_strata = tuple(s for s in lo_strata if s.ozaki_spec is not None)
+    oz_spec = oz_strata[0].ozaki_spec if (bool(oz_strata) and len(oz_strata) == len(lo_strata)) else None
+    dir_i8 = len(lo_strata) == 1 and ("i8" in lo_strata[0].direct_hw_atoms) and (oz_spec is None)
     dir_i4 = len(lo_strata) == 1 and ("i4" in lo_strata[0].direct_hw_atoms)
     uses_e4m3_any = any(s.uses_e4m3_scale for s in lo_strata)
     is_direct_bf16 = (len(strata_list) == 1) and ("bf16" in strata_list[0].direct_hw_atoms) and (not unfolded_diag) and (not strata_list[0].has_cross_lane_ops)
@@ -2178,6 +2204,7 @@ def lower_codec_to_transducer(
         macs_per_hw_op=macs_op, active_fraction=act_frac, acc_guard_k=guard_k,
         bulk_macs_per_hw_op=bulk_m, bulk_active_fraction=bulk_af,
         radix_spec=mr_spec, mr_strata=mr_strata,
+        ozaki_spec=oz_spec, ozaki_strata=oz_strata,
         bilinear_terms=to_bilinear_terms(codec, total_width=max(64, int(k_dim) or 4096)),
         codebook_space_s=cb_s, codebook_group_dim=cb_g,
         is_hadamard=is_had_top, unfolded_diag=unfolded_diag,
@@ -2229,7 +2256,8 @@ def describe_transducer_footprint(
     k_hi = spec.k_hi if (spec is not None and ec == "i8" and 0 < spec.k_hi < k) else 0
     k_lo = max(1, k - k_hi)
     mr = spec.radix_spec if (spec is not None and ec in ("i8", "fp4") and exec_mode != "gemv") else None
-    is_direct = (spec is None) or (ec == "bf16" and spec.is_direct_bf16) or (ec == "i8" and (spec.direct_hw_i8 or spec.direct_hw_i4)) or (mr is not None)
+    oz = spec.ozaki_spec if (spec is not None and ec == "i8" and exec_mode != "gemv") else None
+    is_direct = (spec is None) or (ec == "bf16" and spec.is_direct_bf16) or (ec == "i8" and (spec.direct_hw_i8 or spec.direct_hw_i4)) or (mr is not None) or (oz is not None)
     dec_ops = 0.0 if is_direct else (spec.decode_alu_ops if spec is not None else 0.0)
     uses_tg = (not is_direct) and (spec is not None)
     if mr is not None:

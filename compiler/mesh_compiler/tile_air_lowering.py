@@ -2085,6 +2085,74 @@ def _lower_rope_kernel(prog: TileMonoidProgram, kernel_name: str, plan: Canonica
     return em.finish_kernel(dyn_args, ret_blk, max_wg=(int(tile_plan.num_subgroups) * 32) if (tile_plan is not None and int(tile_plan.num_subgroups) > 0) else 64)
 
 
+def _emit_row_quant_ozaki_crt_kernel(
+    kernel_name: str, *, rows: int, cols: int, src_atom: TensorAtom,
+    moduli: tuple[int, ...], phase_bits: int, mantissa_bits: int,
+) -> tuple[AirKernelSpec, str]:
+    """Emit fused 2-pass per-row Grassmann Ozaki-III / Ozaki-IIIC CRT i8 quantizer (BF16/FP32 -> i8[P*C_p, R, C] + sA_eff[R])."""
+    from .codec_algebra import crt_garner_constants
+    nsg = 4
+    max_wg = nsg * 32
+    c_p = 1 << max(0, int(phase_bits) - 1)
+    q_max_f = float((1 << max(2, min(int(mantissa_bits), 23))) - 1)
+    m_prod, _, _ = crt_garner_constants(moduli)
+    sqrt_m = math.sqrt(float(m_prod))
+    slice_elems = int(rows) * int(cols)
+    args = (
+        ("buf_r", _atom_llvm_ty(src_atom)[1], "X"),
+        ("buf_w", "i8", "Y"),
+        ("buf_w", "float", "SY_OUT"),
+        ("tid", "", "tid"),
+        ("group_u2", "", "group"),
+    )
+    em = _AirFuncEmitter(kernel_name)
+    ret_blk = em.extract_group_and_guard(2, (("row_idx", rows),), do_pfx="do_ozq")
+    em.emit("  %sg = lshr i32 %tid, 5\n  %lane = and i32 %tid, 31")
+    rbase = em.linear_offset_i64([("%row_idx", cols)], "oz_rb")
+    sm_mx = em.add_tg_array("oz_mx", nsg, "float")
+
+    def _p1(col: str, c: tuple[str, ...]) -> tuple[str]:
+        xv = em.load_elem_f32("%X", em.i64_offset(rbase, col, 1, "p1_i"), src_atom, "p1_x")
+        return (em.air_fmax(c[0], em.air_f32("fast_fabs", xv, pfx="p1_a"), "p1_m"),)
+
+    (t_mx,) = em.emit_for_loop("%tid", cols, max_wg, _p1, carried=(("mx", "float", _F32_ZERO),), pfx="ozp1")
+    sg_mx = em.air_f32("simd_max", t_mx, pfx="oz_smx")
+    em.emit_if(em.i32_cmp("eq", "%lane", 0, "oz_l0"), lambda: em.tg_store_f32(sm_mx, nsg, em.zext32("%sg", "oz_sg64"), sg_mx, "oz_sm"), pfx="oz_ws")
+    em.barrier()
+    r_mx = em.tg_load_f32(sm_mx, nsg, "0", "oz_rm0")
+    for si in range(1, nsg):
+        r_mx = em.air_fmax(r_mx, em.tg_load_f32(sm_mx, nsg, str(si), f"oz_rm{si}"), f"oz_rmm{si}")
+    safe_mx = em.air_fmax(r_mx, _f32_llvm_hex(1e-12), "oz_smx2")
+    rscale = em.f32_mul(safe_mx, _f32_llvm_hex(1.0 / q_max_f), "oz_rsc")
+    inv_sc = em.op("oz_inv", f"fdiv fast float {_f32_llvm_hex(q_max_f)}, {safe_mx}")
+    rsc_eff = em.f32_mul(rscale, _f32_llvm_hex(sqrt_m), "oz_rsce")
+    em.emit_if(em.i32_cmp("eq", "%tid", 0, "oz_t0"), lambda: em.store_elem_f32("%SY_OUT", em.zext32("%row_idx", "oz_r64"), rsc_eff, TensorAtom.FP32, "oz_stsc"), pfx="oz_ssc")
+
+    def _p2(col: str, _: tuple[str, ...]) -> None:
+        off64 = em.i64_offset(rbase, col, 1, "p2_i")
+        xv = em.load_elem_f32("%X", off64, src_atom, "p2_x")
+        qf = em.air_f32("fast_rint", em.f32_mul(xv, inv_sc, "p2_s"), pfx="p2_r")
+        qi = em.op("p2_qi", f"fptosi float {qf} to i32")
+        s_idx = 0
+        for mj in moduli:
+            mi = int(mj)
+            half = mi // 2
+            rem = em.op(f"p2_rm_{mi}", f"srem i32 {qi}, {mi}")
+            gt = em.op(f"p2_gt_{mi}", f"icmp sgt i32 {rem}, {half}")
+            r1 = em.op(f"p2_r1_{mi}", f"select i1 {gt}, i32 {em.op(f'p2_sub_{mi}', f'sub nsw i32 {rem}, {mi}')}, i32 {rem}")
+            lt = em.op(f"p2_lt_{mi}", f"icmp slt i32 {r1}, {-half}")
+            r2 = em.op(f"p2_r2_{mi}", f"select i1 {lt}, i32 {em.op(f'p2_add_{mi}', f'add nsw i32 {r1}, {mi}')}, i32 {r1}")
+            b8 = em.op(f"p2_b8_{mi}", f"trunc i32 {r2} to i8")
+            for _r in range(c_p):
+                dst_off = em.i64_add_const(off64, s_idx * slice_elems, f"p2_do_{s_idx}") if s_idx > 0 else off64
+                yp = em.op(f"p2_yp_{s_idx}", f"getelementptr inbounds i8, i8 addrspace(1)* %Y, i64 {dst_off}")
+                em.emit(f"  store i8 {b8}, i8 addrspace(1)* {yp}, align 1")
+                s_idx += 1
+
+    em.emit_for_loop("%tid", cols, max_wg, _p2, pfx="ozp2", done_lbl=ret_blk)
+    return em.finish_kernel(args, ret_blk, max_wg=max_wg)
+
+
 def _lower_repr_convert_kernel(prog: TileMonoidProgram, kernel_name: str, plan: CanonicalEpiloguePlan, *, tile_plan: ParetoTilePlan | None = None) -> tuple[AirKernelSpec, str]:
     R, C = max(1, int(prog.batch) * max(1, int(prog.m))), max(1, int(prog.n))
     n_blks, meta = (C + 63) // 64, dict(prog.metadata)
@@ -2125,6 +2193,14 @@ def _lower_repr_convert_kernel(prog: TileMonoidProgram, kernel_name: str, plan: 
         return em.finish_kernel(args_v, ret_blk, max_wg=128)
 
     scale_mode = str(meta.get("scale_mode", "block64")).strip().lower()
+    raw_oz_mods = meta.get("ozaki_moduli")
+    if dst_a == TensorAtom.INT8_SYM and isinstance(raw_oz_mods, (tuple, list)) and raw_oz_mods:
+        return _emit_row_quant_ozaki_crt_kernel(
+            kernel_name, rows=R, cols=C, src_atom=src_a,
+            moduli=tuple(int(m) for m in raw_oz_mods),
+            phase_bits=int(meta.get("ozaki_phase_bits", 1) or 1),
+            mantissa_bits=int(meta.get("ozaki_mantissa_bits", 12) or 12),
+        )
     radix_pack, _ = _parse_streaming_ext_meta(meta, C, f"repr_convert ({prog.name!r})")
     q_a_max = max(1, min(127, int(meta.get("q_a_max", 127) or 127)))
     if dst_a == TensorAtom.INT8_SYM and not src_q and not needs_gauge and radix_pack[0] == 2:

@@ -349,10 +349,11 @@ class HomomorphismClass(str, Enum):
 
 @dataclass(frozen=True)
 class RadixSpec:
-    """Carry-free Kronecker polynomial / mixed-radix packing law."""
+    """Carry-free Kronecker polynomial / mixed-radix packing law (signed or Grassmann unsigned intra-block)."""
     row_pack: int = 1; col_pack: int = 1; base_a: int = 1; base_w: int = 2
     q_a_max: int = 1; q_w_max: int = 1; k_window: int = 64
     hw_a_bits: int = 8; hw_w_bits: int = 8; acc_bits: int = 32; active_fraction: float = 1.0
+    unsigned_intra_block: bool = False; phase_bits: int = 1
 
     @property
     def pack_mode(self) -> str: return f"{int(self.row_pack)}x{int(self.col_pack)}"
@@ -368,18 +369,19 @@ class RadixSpec:
 
     def overflow_prob(self, *, peak_to_rms2: float = 1.0) -> float:
         qa, qw, kw = int(self.q_a_max), int(self.q_w_max), max(1, int(self.k_window))
-        half_gap, dense_peak = 0.5 * self.min_radix_ratio(), float(kw * qa * qw)
-        if dense_peak < half_gap: return 0.0
+        gap = self.min_radix_ratio() * (1.0 if self.unsigned_intra_block else 0.5)
+        dense_peak = float(kw * qa * qw)
+        if dense_peak < gap: return 0.0
         pr2 = max(1.0, float(peak_to_rms2))
         va = float(qa * qa) / pr2
         vw = float(qw * qw) / pr2
         var_win = max(1e-6, float(kw) * max(1e-3, float(self.active_fraction)) * va * vw)
-        return min(1.0, var_win / max(1e-12, half_gap * half_gap))
+        return min(1.0, var_win / max(1e-12, gap * gap))
 
 
-def _legal_radix_bases(q_max: int, pack: int, q_hw_max: int, min_base: int) -> tuple[int, ...]:
+def _legal_radix_bases(q_max: int, pack: int, q_hw_max: int, min_base: int, *, unsigned_intra_block: bool = False) -> tuple[int, ...]:
     if pack <= 1: return (max(1, min_base),)
-    lo = max(2, int(min_base), 2 * int(q_max) + 1)
+    lo = max(2, int(min_base), (int(q_max) + 1) if unsigned_intra_block else (2 * int(q_max) + 1))
     max_b = 0
     for b in range(lo, int(q_hw_max) + 1):
         if int(q_max) * sum(b ** i for i in range(pack)) <= int(q_hw_max):
@@ -406,8 +408,8 @@ def _legal_radix_bases(q_max: int, pack: int, q_hw_max: int, min_base: int) -> t
     return tuple(sorted(set(cands)))
 
 
-def _max_signed_pack(q_max: int, q_hw_max: int) -> int:
-    b_min, p = max(2, 2 * int(q_max) + 1), 1
+def _max_signed_pack(q_max: int, q_hw_max: int, *, unsigned_intra_block: bool = False) -> int:
+    b_min, p = max(2, (int(q_max) + 1) if unsigned_intra_block else (2 * int(q_max) + 1)), 1
     while int(q_max) * sum(b_min ** i for i in range(p + 1)) <= int(q_hw_max):
         p += 1
     return p
@@ -416,21 +418,23 @@ def _max_signed_pack(q_max: int, q_hw_max: int) -> int:
 def synthesize_radix_configs(
     *, q_a_max: int = 1, q_w_max: int = 1, hw_a_bits: int = 8, hw_w_bits: int = 8,
     acc_bits: int = 32, k_windows: Sequence[int] = (16, 32, 64), active_fraction: float = 1.0,
+    unsigned_intra_block: bool = False, phase_bits: int = 1,
 ) -> tuple[RadixSpec, ...]:
-    out: list[RadixSpec] = []; seen: set[tuple[int, int, int, int, int, int, int]] = set()
+    out: list[RadixSpec] = []; seen: set[tuple[int, int, int, int, int, int, int, bool, int]] = set()
     q_hw_a, q_hw_w = (1 << (int(hw_a_bits) - 1)) - 1, (1 << (int(hw_w_bits) - 1)) - 1
-    max_ra, max_rw = min(5, _max_signed_pack(q_a_max, q_hw_a)), min(5, _max_signed_pack(q_w_max, q_hw_w))
+    max_ra = min(5, _max_signed_pack(q_a_max, q_hw_a, unsigned_intra_block=unsigned_intra_block))
+    max_rw = min(5, _max_signed_pack(q_w_max, q_hw_w, unsigned_intra_block=unsigned_intra_block))
     for ra in range(1, max_ra + 1):
         for rw in range(1, max_rw + 1):
             if ra == 1 and rw == 1: continue
-            ba_list = (1,) if ra == 1 else _legal_radix_bases(q_a_max, ra, q_hw_a, 2)
+            ba_list = (1,) if ra == 1 else _legal_radix_bases(q_a_max, ra, q_hw_a, 2, unsigned_intra_block=unsigned_intra_block)
             for ba in ba_list:
                 min_bw = (ba ** ra) if ra > 1 else 2
-                bw_list = (max(2, min_bw),) if rw == 1 else _legal_radix_bases(q_w_max, rw, q_hw_w, min_bw)
+                bw_list = (max(2, min_bw),) if rw == 1 else _legal_radix_bases(q_w_max, rw, q_hw_w, min_bw, unsigned_intra_block=unsigned_intra_block)
                 for bw in bw_list:
                     for kw in k_windows:
-                        sp = RadixSpec(ra, rw, ba, bw, q_a_max, q_w_max, int(kw), hw_a_bits, hw_w_bits, acc_bits, active_fraction)
-                        key = (ra, rw, ba, bw, int(q_a_max), int(q_w_max), int(kw))
+                        sp = RadixSpec(ra, rw, ba, bw, q_a_max, q_w_max, int(kw), hw_a_bits, hw_w_bits, acc_bits, active_fraction, unsigned_intra_block, int(phase_bits))
+                        key = (ra, rw, ba, bw, int(q_a_max), int(q_w_max), int(kw), bool(unsigned_intra_block), int(phase_bits))
                         if len(set(sp.sorted_product_weights())) == ra * rw and key not in seen:
                             seen.add(key); out.append(sp)
     return tuple(out)
@@ -509,6 +513,7 @@ class MixedRadixPack(_MicroIRMixin):
     k_window: int = 64; active_fraction: float = 1.0; is_adjoint: bool = False
     q_a_max: int = 1; q_w_max: int = 1; hw_a_bits: int = 8; hw_w_bits: int = 8; acc_bits: int = 32
     carry_free_mma: bool = True; lane_radices: tuple[int, ...] = (); scale_fmt: ScaleFmt = ScaleFmt.PER_ROW_FP32
+    unsigned_intra_block: bool = False; phase_bits: int = 1
     def children(self) -> tuple[CodecExpr, ...]: return (self.inner,)
     def __post_init__(self) -> None:
         if int(self.row_pack) < 1 or int(self.col_pack) < 1 or int(self.base_a) < 1 or int(self.base_w) < 2:
@@ -517,15 +522,20 @@ class MixedRadixPack(_MicroIRMixin):
             raise ValueError(f"Invalid MixedRadixPack parameters: {self}")
         if self.lane_radices and len(self.lane_radices) != int(self.col_pack):
             raise ValueError(f"lane_radices length {len(self.lane_radices)} != col_pack {self.col_pack}")
+        if int(self.phase_bits) not in (1, 2, 3, 4):
+            raise ValueError(f"MixedRadixPack phase_bits must be in {{1,2,3,4}}, got {self.phase_bits}")
     @property
     def effective_radices(self) -> tuple[int, ...]:
         if self.lane_radices:
             return tuple(int(r) for r in self.lane_radices)
-        b_eff = int(self.base_w) if not self.carry_free_mma else max(3, 2 * int(self.q_w_max) + 1)
+        if not self.carry_free_mma:
+            b_eff = int(self.base_w)
+        else:
+            b_eff = max(2, int(self.q_w_max) + 1) if self.unsigned_intra_block else max(3, 2 * int(self.q_w_max) + 1)
         return (b_eff,) * int(self.col_pack)
     @property
     def radix_spec(self) -> RadixSpec:
-        return RadixSpec(self.row_pack, self.col_pack, self.base_a, self.base_w, self.q_a_max, self.q_w_max, max(1, self.k_window), self.hw_a_bits, self.hw_w_bits, self.acc_bits, self.active_fraction)
+        return RadixSpec(self.row_pack, self.col_pack, self.base_a, self.base_w, self.q_a_max, self.q_w_max, max(1, self.k_window), self.hw_a_bits, self.hw_w_bits, self.acc_bits, self.active_fraction, self.unsigned_intra_block, self.phase_bits)
     @property
     def digit_bits(self) -> float:
         rads = self.effective_radices
@@ -541,10 +551,145 @@ class MixedRadixPack(_MicroIRMixin):
             rtag = "x".join(str(r) for r in self.lane_radices) if self.lane_radices else f"B{self.base_w}^{self.col_pack}"
             return f"RadixPack[{rtag}/u{self.hw_w_bits}]{'^T' if self.is_adjoint else ''}({self.inner.label()})"
         af_s = f",af={self.active_fraction:.2f}" if self.active_fraction < 0.999 else ""
-        return f"MixedRadix[{self.row_pack}x{self.col_pack},b=({self.base_a},{self.base_w}),kw={self.k_window}{af_s}]{'^T' if self.is_adjoint else ''}({self.inner.label()})"
+        ph_s = f",p{self.phase_bits}" if int(self.phase_bits) > 1 else ""
+        pfx = "UMixedRadix" if self.unsigned_intra_block else "MixedRadix"
+        return f"{pfx}[{self.row_pack}x{self.col_pack},b=({self.base_a},{self.base_w}),kw={self.k_window}{af_s}{ph_s}]{'^T' if self.is_adjoint else ''}({self.inner.label()})"
+
+
+def _is_prime_small(n: int) -> bool:
+    if n < 2: return False
+    if n % 2 == 0: return n == 2
+    d = 3
+    while d * d <= n:
+        if n % d == 0: return False
+        d += 2
+    return True
+
+
+def select_ozaki_moduli(
+    *, mantissa_bits: int, k_dim: int = 4096, phase_bits: int = 1, hw_max_mod: int = 255, num_moduli: int = 0
+) -> tuple[int, ...]:
+    """Select maximal pairwise-coprime prime-power CRT moduli <= hw_max_mod with m_j == 1 (mod 2^p) for p >= 2."""
+    p = int(phase_bits)
+    if p not in (1, 2, 3, 4):
+        raise ValueError(f"Grassmann phase_bits must be in {{1,2,3,4}}, got {p}")
+    hi = max(5, int(hw_max_mod))
+    step = 1 << p
+    pp_cands: list[int] = []
+    for q in range(2, hi + 1):
+        if not _is_prime_small(q):
+            continue
+        if p >= 2 and (q % step) != 1:
+            continue
+        if p == 1 and q == 2 and hi < 256:
+            # Keep odd moduli <= 255 centered symmetrically in [-127, 127] when hw_max_mod <= 255
+            continue
+        v = q
+        while v * q <= hi:
+            v *= q
+        pp_cands.append(v)
+    pp_cands.sort(reverse=True)
+    req_bits = 2.0 * float(max(1, int(mantissa_bits))) + math.log2(float(max(1, int(k_dim)))) + 1.0
+    chosen: list[int] = []
+    acc_bits = 0.0
+    for m in pp_cands:
+        chosen.append(m)
+        acc_bits += math.log2(float(m))
+        if num_moduli > 0 and len(chosen) >= int(num_moduli):
+            break
+        if num_moduli <= 0 and acc_bits >= req_bits:
+            break
+    if not chosen:
+        raise ValueError(f"No legal CRT moduli <= {hi} for phase_bits={p}")
+    return tuple(chosen)
+
+
+def primitive_phase_root(m: int, phase_bits: int) -> int:
+    """Primitive 2^p-th root of unity zeta in (Z/mZ)* satisfying zeta^(2^(p-1)) == -1 (mod m)."""
+    p, mi = int(phase_bits), int(m)
+    if p <= 1:
+        return 1
+    half, order = 1 << (p - 1), 1 << p
+    for g in range(2, mi):
+        if math.gcd(g, mi) == 1 and pow(g, half, mi) == mi - 1 and pow(g, order, mi) == 1:
+            return g
+    raise ValueError(f"No primitive {order}-th root of unity mod {mi}")
+
+
+def crt_garner_constants(moduli: Sequence[int]) -> tuple[int, tuple[int, ...], tuple[int, ...]]:
+    """Return ``(M_prod, M_j = M/m_j, inv_Mj = (M_j)^(-1) mod m_j)`` for exact CRT reconstruction."""
+    ms = tuple(int(m) for m in moduli)
+    m_prod = 1
+    for m in ms:
+        m_prod *= m
+    m_js = tuple(m_prod // m for m in ms)
+    inv_mjs = tuple(pow(mj % m, -1, m) for mj, m in zip(m_js, ms))
+    return m_prod, m_js, inv_mjs
+
+
+@dataclass(frozen=True)
+class OzakiCrtCode(_MicroIRMixin):
+    """Grassmann phase-block-scaled Ozaki-III / Ozaki-IIIC CRT codec over R_p = Z[X]/(X^{2^{p-1}} + 1)."""
+    moduli: tuple[int, ...] = (251, 243, 241, 239)
+    phase_bits: int = 1
+    mantissa_bits: int = 12
+    unsigned_intra_block: bool = True
+    block_size: int = 64
+    elem_bits: int = 8
+    scale_fmt: ScaleFmt = ScaleFmt.PER_ROW_FP32
+    is_adjoint: bool = False
+
+    def __post_init__(self) -> None:
+        if not self.moduli or any(int(m) < 3 or int(m) > 256 for m in self.moduli):
+            raise ValueError(f"OzakiCrtCode moduli must be non-empty in [3, 256], got {self.moduli}")
+        if int(self.phase_bits) not in (1, 2, 3, 4):
+            raise ValueError(f"OzakiCrtCode phase_bits must be in {{1,2,3,4}}, got {self.phase_bits}")
+        for i in range(len(self.moduli)):
+            for j in range(i + 1, len(self.moduli)):
+                if math.gcd(int(self.moduli[i]), int(self.moduli[j])) != 1:
+                    raise ValueError(f"OzakiCrtCode moduli must be pairwise coprime: {self.moduli}")
+        if int(self.phase_bits) >= 2:
+            for m in self.moduli:
+                primitive_phase_root(int(m), int(self.phase_bits))
+
+    @property
+    def num_moduli(self) -> int: return len(self.moduli)
+    @property
+    def phase_channels(self) -> int: return 1 << max(0, int(self.phase_bits) - 1)
+    @property
+    def total_slices(self) -> int: return self.num_moduli * self.phase_channels
+    @property
+    def crt_product_bits(self) -> float: return sum(math.log2(float(m)) for m in self.moduli)
+    @property
+    def effective_mantissa_bits(self) -> float:
+        return min(float(self.mantissa_bits), max(1.0, 0.5 * (self.crt_product_bits - 13.0)))
+    @property
+    def estimated_snr_db(self) -> float:
+        return min(150.0, 6.02 * self.effective_mantissa_bits + (6.02 if self.unsigned_intra_block else 0.0))
+    @property
+    def effective_rate_bpe(self) -> float:
+        return float(self.elem_bits * self.total_slices) + float(self.phase_bits) / float(max(1, int(self.block_size)))
+    @property
+    def phase_roots(self) -> tuple[int, ...]:
+        return tuple(primitive_phase_root(int(m), int(self.phase_bits)) for m in self.moduli)
+
+    def codec_structure(self) -> CodecStructure:
+        sl = float(max(1, self.total_slices))
+        return CodecStructure(
+            self.effective_rate_bpe, max(1, int(self.block_size)), max(1, int(self.block_size)),
+            unpack_ops_by_operand=((HwOperand.I8, 0.0), (HwOperand.BF16, 1.5)),
+            pack_ops_per_elem=1.5 * sl, supports_had_passthrough=False, requires_aot=False,
+            macs_per_hw_op=1.0 / sl,
+        )
+
+    def label(self) -> str:
+        c_tag = "c" if int(self.phase_bits) >= 2 else ""
+        u_tag = "u" if self.unsigned_intra_block else "s"
+        return f"ozaki3{c_tag}_{u_tag}p{self.phase_bits}_m{len(self.moduli)}_b{self.mantissa_bits}{'^T' if self.is_adjoint else ''}"
+
 
 CodecExpr = (
-    CodecAtom | StreamLutCode | LogRangeCode | MixedRadixPack | DiagonalGauge | OrthoWrap | SparseOutlierSplit
+    CodecAtom | StreamLutCode | LogRangeCode | MixedRadixPack | OzakiCrtCode | DiagonalGauge | OrthoWrap | SparseOutlierSplit
     | BlockSplitSum | SubspaceSplitSum | ResidualCode | RecurrentCarryCodec | KVCacheCodec
 )
 
@@ -712,7 +857,7 @@ class TensorMoments:
 
 def _bpe_of(expr: CodecExpr, bulk: bool) -> float:
     if isinstance(expr, CodecAtom): return expr.bpe
-    if isinstance(expr, (StreamLutCode, LogRangeCode)): return expr.effective_rate_bpe
+    if isinstance(expr, (StreamLutCode, LogRangeCode, OzakiCrtCode)): return expr.effective_rate_bpe
     if isinstance(expr, MixedRadixPack):
         scale_bpe = 0.0 if (bulk or expr.scale_fmt in (ScaleFmt.NONE, ScaleFmt.PER_ROW_FP32)) else (16.0 / 64.0)
         return ((float(expr.hw_w_bits) / float(expr.col_pack)) + scale_bpe) if expr.col_pack > 1 else (_bpe_of(expr.inner, bulk) + scale_bpe)
@@ -751,7 +896,9 @@ def _measured_sub_key(expr: CodecExpr) -> str | None:
     if isinstance(core, StreamLutCode):
         return core.label()
     if isinstance(core, MixedRadixPack):
-        return f"mr_q{int(core.q_w_max)}"
+        return f"{'umr' if core.unsigned_intra_block else 'mr'}_q{int(core.q_w_max)}"
+    if isinstance(core, OzakiCrtCode):
+        return core.label()
     return None
 
 
@@ -793,6 +940,9 @@ def _leaf_moments(expr: CodecExpr, *, tensor_moments: TensorMoments | None = Non
             return (math.sqrt(eps) * 0.08, eps, 0.05, 0.02 * math.sqrt(eps))
         eps = expr.analytical_rel_mse(8.0)
         return (math.sqrt(eps) * 0.08, eps, 0.05, 0.02 * math.sqrt(eps))
+    if isinstance(expr, OzakiCrtCode):
+        eps = 10.0 ** (-expr.estimated_snr_db / 10.0)
+        return (math.sqrt(eps) * 0.04, eps, 0.02, 0.01 * math.sqrt(eps))
     if isinstance(expr, MixedRadixPack):
         if tensor_moments is not None and tensor_moments.is_measured:
             bas = "rot" if inside_basis else "raw"
@@ -977,6 +1127,7 @@ def _combine_weighted_roofline(parts: Sequence[tuple[float, tuple[float, float, 
 def codec_roofline_factors(expr: CodecExpr) -> tuple[float, float, int]:
     """Structural roofline throughput factors ``(macs_per_hw_op, active_fraction, acc_guard_k)``."""
     if isinstance(expr, (CodecAtom, StreamLutCode, LogRangeCode)): return (1.0, 1.0, 0)
+    if isinstance(expr, OzakiCrtCode): return (1.0 / float(max(1, expr.total_slices)), 1.0, 0)
     if isinstance(expr, MixedRadixPack):
         im, iaf, igk = codec_roofline_factors(expr.inner)
         gk = int(expr.k_window) if igk <= 0 else (igk if int(expr.k_window) <= 0 else min(int(expr.k_window), igk))
@@ -996,7 +1147,7 @@ def codec_roofline_factors(expr: CodecExpr) -> tuple[float, float, int]:
 
 def codec_expr_structure(expr: CodecExpr) -> CodecStructure:
     if isinstance(expr, DiagonalGauge): return codec_expr_structure(expr.inner)
-    if isinstance(expr, (CodecAtom, StreamLutCode, LogRangeCode)): return expr.codec_structure()
+    if isinstance(expr, (CodecAtom, StreamLutCode, LogRangeCode, OzakiCrtCode)): return expr.codec_structure()
     if isinstance(expr, MixedRadixPack):
         b = codec_expr_structure(expr.inner)
         m, af, gk = codec_roofline_factors(expr)
@@ -1209,7 +1360,8 @@ def codec_expr_tag(expr: CodecExpr) -> str:
         st_s = f"x{core.stages}" if int(core.stages) > 1 else ""
         base = f"{'had_' if has_had else ''}slut{core.bits_per_index}b{st_s}"
     elif isinstance(core, LogRangeCode): base = core.label()
-    elif isinstance(core, MixedRadixPack): base = f"{'had_' if has_had else ''}mr{core.row_pack}x{core.col_pack}_{codec_expr_tag(core.inner)}"
+    elif isinstance(core, OzakiCrtCode): base = core.label()
+    elif isinstance(core, MixedRadixPack): base = f"{'had_' if has_had else ''}{'umr' if core.unsigned_intra_block else 'mr'}{core.row_pack}x{core.col_pack}_{codec_expr_tag(core.inner)}"
     else: base = expr.label()
     return f"sp{sparse_k}{sparse_tag}_{base}" if sparse_k > 0 else base
 
@@ -1272,19 +1424,43 @@ def parse_codec_expr(name: str, bits_per_elem: float = -1.0, basis: str = "") ->
         core = StreamLutCode(bits_per_index=bits, stages=st_n, codebook_codomain="int8", dyadic_default=True, scale_fmt=ScaleFmt.BLK64_FP16)
     elif "lut4" in key: core = ATOM_LUT4_16
     elif "rvq" in key: core = ATOM_RVQ_27B
+    elif key.startswith("ozaki3"):
+        is_c = key.startswith("ozaki3c")
+        p_bits = 2 if is_c else 1
+        m_cnt = 0
+        b_man = 12
+        for tok in key.split("_")[1:]:
+            if tok.startswith(("p", "up", "sp")) and tok[-1].isdigit():
+                p_bits = int(tok[-1])
+            elif tok.startswith("m") and tok[1:].isdigit():
+                m_cnt = int(tok[1:])
+            elif tok.startswith("b") and tok[1:].isdigit():
+                b_man = int(tok[1:])
+            elif tok == "fp64":
+                b_man = 53
+            elif tok == "fp32":
+                b_man = 24
+            elif tok == "bf16":
+                b_man = 8
+        if m_cnt <= 0 and b_man <= 12:
+            m_cnt = 4
+        mods = select_ozaki_moduli(mantissa_bits=b_man, k_dim=4096, phase_bits=p_bits, hw_max_mod=255, num_moduli=m_cnt)
+        core = OzakiCrtCode(moduli=mods, phase_bits=p_bits, mantissa_bits=b_man, unsigned_intra_block=("sp" not in key))
+        use_had = False
     elif (
-        (mr_key := (key.split("_", 1)[1] if key.startswith(("had64_", "fwht64_", "had_")) else key)).startswith("mr")
+        (mr_key := (key.split("_", 1)[1] if key.startswith(("had64_", "fwht64_", "had_")) else key)).startswith(("mr", "umr"))
         and "_" in mr_key and "x" in mr_key.split("_", 1)[0]
     ):
+        is_umr = mr_key.startswith("umr")
         mr_head, mr_tail = mr_key.split("_", 1)
-        rp_s, cp_s = mr_head[2:].split("x", 1)
+        rp_s, cp_s = mr_head[(3 if is_umr else 2):].split("x", 1)
         if not (rp_s.isdigit() and cp_s.isdigit()):
             raise ValueError(f"Invalid mixed-radix codec specification: {name!r}")
         ra_i, rw_i = int(rp_s), int(cp_s)
         best_rsp: RadixSpec | None = None
         for qa_cand in (3, 1):
             cands_r = [
-                sp for sp in synthesize_radix_configs(q_a_max=qa_cand, q_w_max=1, hw_a_bits=8, hw_w_bits=8, k_windows=(512, 256, 128, 64, 32, 16))
+                sp for sp in synthesize_radix_configs(q_a_max=qa_cand, q_w_max=1, hw_a_bits=8, hw_w_bits=8, k_windows=(512, 256, 128, 64, 32, 16), unsigned_intra_block=is_umr)
                 if sp.row_pack == ra_i and sp.col_pack == rw_i
             ]
             if cands_r:
@@ -1301,10 +1477,10 @@ def parse_codec_expr(name: str, bits_per_elem: float = -1.0, basis: str = "") ->
             core = MixedRadixPack(
                 inner_c, row_pack=best_rsp.row_pack, col_pack=best_rsp.col_pack,
                 base_a=best_rsp.base_a, base_w=best_rsp.base_w, k_window=best_rsp.k_window,
-                q_a_max=best_rsp.q_a_max, q_w_max=best_rsp.q_w_max,
+                q_a_max=best_rsp.q_a_max, q_w_max=best_rsp.q_w_max, unsigned_intra_block=is_umr,
             )
         else:
-            core = MixedRadixPack(inner_c, row_pack=ra_i, col_pack=rw_i)
+            core = MixedRadixPack(inner_c, row_pack=ra_i, col_pack=rw_i, unsigned_intra_block=is_umr)
     elif "int4" in key or "had4" in key or key == "i4": core = ATOM_INT4
     elif "int6" in key or "had6" in key or key == "i6": core = ATOM_INT6
     elif "int8" in key or "had8" in key or "raw_u8" in key or key == "i8": core = ATOM_INT8
@@ -1390,6 +1566,8 @@ def to_bilinear_terms(expr: CodecExpr, *, total_width: int = 4096, channel_energ
             out.extend(BilinearTerm(_tag(name, f"rvq{i}"), "full_plane", w, tw, st_leaf, nb, nga, ngf, None, stage + i, 0, 0, e_frac * (0.05 ** i)) for i in range(int(core.stages)))
         elif isinstance(core, MixedRadixPack):
             out.append(BilinearTerm(name or "mr", sup, w, tw, core, nb, nga, ngf, core.radix_spec, stage, 0, 0, e_frac))
+        elif isinstance(core, OzakiCrtCode):
+            out.append(BilinearTerm(name or "ozaki3", sup, w, tw, core, nb, nga, ngf, None, stage, 0, 0, e_frac))
         elif isinstance(core, RecurrentCarryCodec):
             _emit(core.base, _tag(name, "base"), sup, w, e_off, e_frac, nb, nga, ngf, stage)
             _emit(core.carry, _tag(name, "carry"), "full_plane", w, e_off, e_frac * 0.01, nb, nga, ngf, stage + 1)
@@ -1953,6 +2131,11 @@ def _enumerate_single_stratum_polycodecs(
     rvq3_2b = StreamLutCode(2, 1, 3, "int8", True, scale_fmt=ScaleFmt.BLK64_FP16)
 
     l0_atoms: list[CodecExpr] = [a.with_rounding(rm) if isinstance(a, CodecAtom) else a for a in (ATOM_INT4, ATOM_INT4_ASYM, ATOM_FP4_E2M1, lut4_i8, lut2_i8, ATOM_LUT4_16, rvq2_2b, rvq3_2b, rvq2_4b, ATOM_INT6, ATOM_INT8, ATOM_FP8_E4M3, ATOM_WIRE_BF16)]
+    if not is_link and nt >= 256 and kt >= 64:
+        l0_atoms.append(StreamLutCode(4, 64, 1, "int8", False, scale_fmt=ScaleFmt.PER_ROW_FP32))
+    if not is_link and arch.supports_mma(HwOperand.I8):
+        for n_mod, b_man in ((3, 9), (4, 12), (8, 24)):
+            l0_atoms.append(OzakiCrtCode(moduli=select_ozaki_moduli(mantissa_bits=b_man, k_dim=max(64, kt), phase_bits=1, hw_max_mod=255, num_moduli=n_mod), phase_bits=1, mantissa_bits=b_man, unsigned_intra_block=True))
     if not is_link and (nt == 1 or kt == 1) and tensor_moments is not None and tensor_moments.is_measured and (tensor_moments.norm_log2_span_global > 0.0 or tensor_moments.norm_log2_span_blk64 > 0.0):
         l0_atoms.extend(log_cands)
     if not is_link and nt > 1 and kt >= 64:
@@ -1965,22 +2148,23 @@ def _enumerate_single_stratum_polycodecs(
         af_set = (1.0, af_meas) if af_meas < 0.95 else (1.0,)
         pr2_rot = tensor_moments.lookup(rotated=True, k_outliers=0)[0] if tensor_moments is not None else 1.0
         pr2_post_sp = tensor_moments.lookup(rotated=True, k_outliers=2)[0] if tensor_moments is not None else 1.0
-        best_mr_cfg: dict[tuple[int, int, int, float], MixedRadixPack] = {}
+        best_mr_cfg: dict[tuple[int, int, int, float, bool], MixedRadixPack] = {}
         for af_v in af_set:
-            for qa, qw in ((1, 1), (3, 1), (3, 2), (7, 1), (7, 2), (7, 3), (15, 1), (15, 4)):
-                for rsp in synthesize_radix_configs(q_a_max=qa, q_w_max=qw, hw_a_bits=8, hw_w_bits=8, k_windows=kw_set, active_fraction=af_v):
-                    if nt > 0 and (nt % max(1, int(rsp.col_pack))) != 0:
-                        continue
-                    mr_ex = MixedRadixPack(ATOM_INT8, rsp.row_pack, rsp.col_pack, rsp.base_a, rsp.base_w, rsp.k_window, rsp.active_fraction, q_a_max=rsp.q_a_max, q_w_max=rsp.q_w_max, carry_free_mma=True)
-                    ck = (mr_ex.row_pack, mr_ex.col_pack, int(mr_ex.q_w_max), round(af_v, 2))
-                    sc_new = (-mr_ex.radix_spec.overflow_prob(peak_to_rms2=pr2_rot), -mr_ex.radix_spec.overflow_prob(peak_to_rms2=pr2_post_sp), mr_ex.k_window)
-                    if ck not in best_mr_cfg:
-                        best_mr_cfg[ck] = mr_ex
-                    else:
-                        cur = best_mr_cfg[ck]
-                        sc_cur = (-cur.radix_spec.overflow_prob(peak_to_rms2=pr2_rot), -cur.radix_spec.overflow_prob(peak_to_rms2=pr2_post_sp), cur.k_window)
-                        if sc_new > sc_cur:
+            for u_blk in (False, True):
+                for qa, qw in ((1, 1), (3, 1), (3, 2), (7, 1), (7, 2), (7, 3), (15, 1), (15, 4)):
+                    for rsp in synthesize_radix_configs(q_a_max=qa, q_w_max=qw, hw_a_bits=8, hw_w_bits=8, k_windows=kw_set, active_fraction=af_v, unsigned_intra_block=u_blk):
+                        if nt > 0 and (nt % max(1, int(rsp.col_pack))) != 0:
+                            continue
+                        mr_ex = MixedRadixPack(ATOM_INT8, rsp.row_pack, rsp.col_pack, rsp.base_a, rsp.base_w, rsp.k_window, rsp.active_fraction, q_a_max=rsp.q_a_max, q_w_max=rsp.q_w_max, carry_free_mma=True, unsigned_intra_block=u_blk)
+                        ck = (mr_ex.row_pack, mr_ex.col_pack, int(mr_ex.q_w_max), round(af_v, 2), u_blk)
+                        sc_new = (-mr_ex.radix_spec.overflow_prob(peak_to_rms2=pr2_rot), -mr_ex.radix_spec.overflow_prob(peak_to_rms2=pr2_post_sp), mr_ex.k_window)
+                        if ck not in best_mr_cfg:
                             best_mr_cfg[ck] = mr_ex
+                        else:
+                            cur = best_mr_cfg[ck]
+                            sc_cur = (-cur.radix_spec.overflow_prob(peak_to_rms2=pr2_rot), -cur.radix_spec.overflow_prob(peak_to_rms2=pr2_post_sp), cur.k_window)
+                            if sc_new > sc_cur:
+                                best_mr_cfg[ck] = mr_ex
         l0_atoms.extend(best_mr_cfg.values())
 
     outliers = (ATOM_FP8_E4M3, ATOM_WIRE_BF16) if arch.supports_mma(HwOperand.FP8) else (ATOM_WIRE_BF16, ATOM_FP8_E4M3)
@@ -2306,7 +2490,7 @@ def resolve_target_node(target: str | NodeArch) -> NodeArch:
     return get_node_arch(_TARGET_ALIASES.get(key, key))
 
 def adjoint_codec_expr(expr: CodecExpr) -> CodecExpr:
-    if isinstance(expr, (CodecAtom, StreamLutCode, LogRangeCode)): return replace(expr, is_adjoint=not expr.is_adjoint)
+    if isinstance(expr, (CodecAtom, StreamLutCode, LogRangeCode, OzakiCrtCode)): return replace(expr, is_adjoint=not expr.is_adjoint)
     if isinstance(expr, MixedRadixPack): return replace(expr, inner=adjoint_codec_expr(expr.inner), is_adjoint=not expr.is_adjoint)
     if isinstance(expr, DiagonalGauge): return replace(expr, inner=adjoint_codec_expr(expr.inner))
     if isinstance(expr, OrthoWrap):
@@ -2326,7 +2510,7 @@ def is_homomorphic_for_monoid(expr: CodecExpr, monoid_kind: str, *, block_scalar
     rec = lambda sub: is_homomorphic_for_monoid(sub, monoid_kind, block_scalar_gain=block_scalar_gain)
     if isinstance(expr, CodecAtom): return True if mp.is_overwrite else (expr.kind != AtomKind.RVQ_27B if mp.is_nonlinear_coord else True)
     if isinstance(expr, StreamLutCode): return True if mp.is_overwrite else ((expr.group_dim == 1 and expr.lattice_coset is None and expr.entropy_wrap is None) if mp.is_nonlinear_coord else True)
-    if isinstance(expr, LogRangeCode): return True if mp.is_overwrite else (not mp.is_nonlinear_coord)
+    if isinstance(expr, (LogRangeCode, OzakiCrtCode)): return True if mp.is_overwrite else (not mp.is_nonlinear_coord)
     if isinstance(expr, MixedRadixPack): return True if mp.is_overwrite else (False if mp.is_nonlinear_coord else rec(expr.inner))
     if isinstance(expr, OrthoWrap):
         if expr.basis == IDENTITY_BASIS or expr.basis.kind in (OrthoKind.NONE, OrthoKind.PERM): return rec(expr.inner)
@@ -2363,17 +2547,17 @@ __all__ = [
     "EffectSpec", "EquivalenceWitness", "FP16_EQUIV_KL", "HomomorphismClass", "IDENTITY_BASIS", "KVCacheCodec", "KVViewMode", "KVViewSpec",
     "KernelScope", "LogRangeCode", "LoweringCertificate", "LutKind", "MemScope", "MixedRadixPack", "NoFeasiblePlanError",
     "NumericalProvenance", "NumericsContract", "OperandTupleChoice", "OperatorMoments", "OrthoBasis", "OrthoKind",
-    "OrthoWrap", "RAD_FWHT64_BASIS", "RadixSpec", "RecurrentCarryCodec", "ResidualCode",
+    "OrthoWrap", "OzakiCrtCode", "RAD_FWHT64_BASIS", "RadixSpec", "RecurrentCarryCodec", "ResidualCode",
     "RoundingMode", "ScaleFmt", "ShardSpec", "SparseDtype", "SparseOutlierSplit", "StreamLutCode",
     "SubspaceSplitSum", "TensorMoments", "UnwrappedCodecExpr",
     "WaterfillingBreakpoint", "WaterfillingBreakpointTable", "WorkloadContract", "adjoint_codec_expr", "antithetic_fwht64_basis",
     "best_hw_operand_for_codec", "bulk_bpe_of", "can_absorb_ortho_into_weight",
-    "codec_expr_structure", "codec_expr_tag", "codec_roofline_factors", "collectives_share_communicator", "descriptor_to_codec_expr",
+    "codec_expr_structure", "codec_expr_tag", "codec_roofline_factors", "collectives_share_communicator", "crt_garner_constants", "descriptor_to_codec_expr",
     "effective_bpe", "effects_conflict", "evaluate_bilinear_pair", "evaluate_codec_expr", "evaluate_operator_moments",
     "is_bare_dense_codec", "is_homomorphic_for_monoid", "is_ortho_invariant_op",
     "lower_expr_to_descriptor", "lower_to_micro_ir", "pareto_nondominated", "parse_codec_expr", "price_chain_homomorphic_flow",
-    "project_codec_expr", "recover_walsh_row64", "resolve_k_axis_block_split_strata", "resolve_target_node",
-    "select_by_cost_vector", "select_roofline_pareto_optimal", "solve_blocksplit_waterfilling",
+    "primitive_phase_root", "project_codec_expr", "recover_walsh_row64", "resolve_k_axis_block_split_strata", "resolve_target_node",
+    "select_by_cost_vector", "select_ozaki_moduli", "select_roofline_pareto_optimal", "solve_blocksplit_waterfilling",
     "solve_compositional_codec_dp", "solve_operand_tuple_dp", "synthesize_dense_radix_configs", "synthesize_radix_configs",
     "synthesize_codec_expr", "synthesize_codec_frontier", "synthesize_waterfilling_breakpoint_table", "term_homomorphic_classes", "to_bilinear_terms",
     "unwrap_codec_transforms", "verify_antithetic_pair_correlation", "walsh_row_mask64",

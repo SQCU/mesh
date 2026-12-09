@@ -164,6 +164,15 @@ def _emit_apple_nax_contract(prog: TileMonoidProgram, plan: ParetoTilePlan, node
         if (not is_sparse_moe) and str(plan.exec_mode) == "codebook_space" and cb_s > 0:
             spec = mb.emit_nax_codebook_space_gemm(f"air_nax_cb{cb_s}g{cb_g}_{prog.name}_{bm}x{bn}_sg{nsg}{f'_sm{smb}' if smb > 0 else ''}{sfx}", K=int(prog.k), N=int(prog.n), S=cb_s, G=cb_g, BM=bm, BN=bn, nsg=nsg, M_exact=int(prog.m), skip_mask_block=smb, epilogue_spec=ep_spec, plan=plan, sram_budget_bytes=sram_b)
             extra_md = (("dyn_args", tuple(spec.dyn_args)), ("fast_mma_image", f"codebook_space:S={cb_s}:G={cb_g}")) + extra_md
+        elif (not is_sparse_moe) and tspec.ozaki_spec is not None and exec_cd in ("i8", "int8", "mpp_i8"):
+            oz = tspec.ozaki_spec
+            spec = mb.emit_nax_ozaki_crt_gemm(
+                f"air_nax_oz3_p{oz.phase_bits}_m{len(oz.moduli)}_{prog.name}_{bm}x{bn}_sg{nsg}{sfx}",
+                K=int(prog.k), N=int(prog.n), BM=bm, BN=bn,
+                moduli=tuple(int(m) for m in oz.moduli), phase_bits=int(oz.phase_bits),
+                nsg=nsg, M_exact=int(prog.m), epilogue_spec=ep_spec, plan=plan,
+            )
+            extra_md = (("dyn_args", tuple(spec.dyn_args)), ("fast_mma_image", f"ozaki3:p{oz.phase_bits}:m{len(oz.moduli)}")) + extra_md
         elif exec_cd in ("i8", "int8", "mpp_i8") and "i8" in tspec.legal_codomains:
             k_hi, mr = int(tspec.k_hi), tspec.radix_spec
             is_direct_hw = (mr is not None) or tspec.direct_hw_i8 or tspec.direct_hw_i4

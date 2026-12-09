@@ -1299,6 +1299,52 @@ def _emit_repr_convert_kernel(
     src_scale_mode = str(meta.get("src_scale_mode", st_pd.get("src_scale_mode", "")) or "").strip().lower()
     is_id = (not do_fwht) and (src_cod == dst_cod) and ra == 1 and q_a_max == 127 and k_hi == 0 and scale_mode == src_scale_mode and not scalar_eps
     ty_map = {"f32": "float", "bf16": "uint16_t", "i8": "int8_t", "fp8": "uint8_t", "nvfp4": "uint8_t"}
+    raw_oz_mods = meta.get("ozaki_moduli")
+    if dst_cod == "i8" and isinstance(raw_oz_mods, (tuple, list)) and raw_oz_mods:
+        from .codec_algebra import crt_garner_constants
+        oz_mods = tuple(int(m) for m in raw_oz_mods)
+        oz_p = int(meta.get("ozaki_phase_bits", 1) or 1)
+        oz_b = max(2, min(int(meta.get("ozaki_mantissa_bits", 12) or 12), 23))
+        c_p = 1 << max(0, oz_p - 1)
+        m_prod, _, _ = crt_garner_constants(oz_mods)
+        q_max_f = float((1 << oz_b) - 1)
+        sqrt_m = math.sqrt(float(m_prod))
+        in_bf = src_cod == "bf16"
+        ld_e = "bf16_to_f32(X[rb + c])" if in_bf else "X[rb + c]"
+        mod_stmts: list[str] = []
+        s_idx = 0
+        for mi in oz_mods:
+            half = mi // 2
+            mod_stmts.append(f"        {{ int64_t r = qi % {mi}LL; if (r > {half}LL) r -= {mi}LL; else if (r < {-half}LL) r += {mi}LL; int8_t b8 = static_cast<int8_t>(r);")
+            for _r in range(c_p):
+                mod_stmts.append(f"          O[static_cast<int64_t>({s_idx}) * slice_el + rb + c] = b8;")
+                s_idx += 1
+            mod_stmts.append("        }")
+        body_oz = [
+            f"    const int32_t row = static_cast<int32_t>(blockIdx.x); if (row >= rows) return;",
+            f"    const int64_t rb = static_cast<int64_t>(row) * cols, slice_el = static_cast<int64_t>(rows) * cols;",
+            f"    extern __shared__ float sm[]; float am = 0.0f;",
+            f"    for (int32_t c = static_cast<int32_t>(threadIdx.x); c < cols; c += static_cast<int32_t>(blockDim.x)) am = fmaxf(am, fabsf({ld_e}));",
+            f"    am = warp_reduce_max(am); const int32_t wid = threadIdx.x >> 5, lane = threadIdx.x & 31, nw = blockDim.x >> 5;",
+            f"    if (lane == 0) sm[wid] = am; __syncthreads();",
+            f"    float ram = 0.0f; for (int32_t w = 0; w < nw; ++w) ram = fmaxf(ram, sm[w]);",
+            f"    const float safe_am = fmaxf(ram, 1e-12f), rsc = safe_am / {_fmt_f32(q_max_f)}, inv_sc = {_fmt_f32(q_max_f)} / safe_am;",
+            f"    if (threadIdx.x == 0) SY_OUT[row] = rsc * {_fmt_f32(sqrt_m)};",
+            f"    for (int32_t c = static_cast<int32_t>(threadIdx.x); c < cols; c += static_cast<int32_t>(blockDim.x)) {{",
+            f"        const int64_t qi = static_cast<int64_t>(llroundf({ld_e} * inv_sc));",
+            *mod_stmts,
+            "    }",
+        ]
+        return _emit_kernel(
+            kernel_name=kernel_name,
+            params=[(f"const {ty_map[src_cod]}* __restrict__ X", "X", "ptr"), ("int8_t* __restrict__ O", "O", "ptr"), ("float* __restrict__ SY_OUT", "SY_OUT", "ptr"), ("int32_t rows", "rows", "i32"), ("int32_t cols", "cols", "i32")],
+            body_stmts=body_oz, program_kind=prog.kind, monoid_kind=prog.monoid.combine_kind, epilogue_ops=ep_ops,
+            default_block=(n_warps * _SM120_WARP_SIZE, 1, 1), smem_bytes=n_warps * 4,
+            features=[f"ozaki3_quant:p{oz_p}:m{len(oz_mods)}"], stage_role="repr_convert",
+            output_param_names=("O", "SY_OUT"), bf16=in_bf, transfer_mode=transfer_mode,
+            tile_config=(("num_warps", n_warps),),
+            ptr_bindings=(("X", "in_edge", "0"), ("O", "out_edge", "0"), ("SY_OUT", "out_edge", "1")),
+        )
     if dst_cod == "i8" and scale_mode == "per_row":
         src_pr_i8 = src_cod == "i8" and src_scale_mode == "per_row"
         in_p = [(f"const {ty_map[src_cod]}* __restrict__ X", "X", "ptr"), *([("const float* __restrict__ SX_IN", "SX_IN", "ptr")] if src_pr_i8 else [])]

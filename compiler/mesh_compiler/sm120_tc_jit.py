@@ -14,6 +14,8 @@ from .basis_gauge_types import type_check_program
 from .codec_algebra import (
     CodecExpr,
     MixedRadixPack,
+    OzakiCrtCode,
+    crt_garner_constants,
 )
 from .codec_micro_ir import (
     CodecMicroProgram,
@@ -620,6 +622,8 @@ def _emit_parametric_tc_gemm(
     tspec: CodecTransducerSpec | None = lower_codec_to_transducer(eff_wc, int(prog.k) if prog is not None else 0, skip_fwht=eff_skip_fwht) if eff_wc is not None else None
     if prog is not None and tspec is not None and len(tspec.strata) > 1:
         return _emit_k_axis_block_split_tc_gemm(prog, tspec, bm=bm, bn=bn, bk=bk, stages=stages, split_k=split_k, out_bf16=out_bf16, epilogue_ops=epilogue_ops, skip_fwht=eff_skip_fwht, kernel_name=kernel_name, act_codomain=act_codomain, **swz_kw)
+    if tspec is not None and isinstance(tspec.ozaki_spec, OzakiCrtCode):
+        return _emit_ozaki_crt_tc_gemm(prog, tspec.ozaki_spec, bm=bm, bn=bn, bk=bk, stages=stages, plan=eff_plan, out_bf16=out_bf16, epilogue_ops=epilogue_ops, kernel_name=kernel_name)
     if tspec is not None and tspec.radix_spec is not None and isinstance((_mr_core := tspec.strata[0].codec.unwrap_transforms().core), MixedRadixPack):
         return _emit_mixed_radix_tc_gemm(prog, _mr_core, bm=bm, bn=bn, bk=bk, stages=stages, split_k=split_k, plan=eff_plan, out_bf16=out_bf16, epilogue_ops=epilogue_ops, kernel_name=kernel_name)
     st0 = tspec.strata[0] if (tspec is not None and tspec.strata) else None
@@ -1191,6 +1195,122 @@ def _emit_mixed_radix_tc_gemm(
         epilogue_ops=eff_eps, threads=threads, smem_bytes=smem_bytes,
         features=["cp.async.s8_pipelined", "ldmatrix.m8n8.x4", swz_tag, "mma.sync.m16n8k32.s8", "int_barrett_radix_extract", f"mixed_radix_{ra}x{rw}", f"base_a={ba}", f"base_w={bw}", f"k_window={kw}", *([f"mr_strata={len(eff_mr_strata)}"] if multi_mr else []), *([f"aux_strata={len(aux_strata)}"] if aux_strata else []), *(["mma.sync.m16n8k16.bf16"] if has_aux_bf16 else []), *(["mma.sync.m16n8k64.nvfp4", "cp.async.nvfp4_2stage"] if has_aux_nv4 else []), *ep_feats],
         stage_role="tc_splitk_s1" if eff_sk > 1 else "tc_mixed_radix_s8_gemm", output_param_names=("O",), weight_param_names=w_pnames_mr,
+        launch_bounds=threads, launch_grid=lgrid, ptr_bindings=pbinds,
+    )
+
+
+def _emit_ozaki_crt_tc_gemm(
+    prog: TileMonoidProgram | None, oz: OzakiCrtCode, *, bm: int, bn: int, bk: int, stages: int,
+    plan: ParetoTilePlan | None = None, out_bf16: bool | None = None,
+    epilogue_ops: Sequence[Any] = (), kernel_name: str | None = None,
+) -> Sm120JitKernelSource:
+    """Native SM120 Tensor Core Grassmann Ozaki-III / Ozaki-IIIC CRT GEMM (3-stage cp.async + mma.s8 + register Dekker TwoSum)."""
+    eff_plan = _resolve_plan(prog, plan)
+    eff_bm, eff_bn, stg_bk = max(64, int(bm)), max(64, int(bn)), max(64, min(128, int(bk)))
+    eff_stages = max(2, min(3, int(stages)))
+    eff_out_bf16 = _resolve_out_bf16(prog, out_bf16)
+    eff_eps = _collect_epilogues(prog, epilogue_ops)
+    ep_fn, ep_params, ep_feats, ep_call = _emit_epilogue_fn(eff_eps, res_is_bf16=eff_out_bf16)
+    wm, wn, total_warps, threads, tm, tn = _warp_layout(eff_bm, eff_bn, int(eff_plan.num_subgroups), eff_plan.warp_grid)
+    row_v4 = stg_bk // 16
+    k_per_stage = stg_bk // 32
+    smem_a_v4, smem_b_v4 = eff_bm * row_v4, eff_bn * row_v4
+    stg_v4 = smem_a_v4 + smem_b_v4
+    smem_bytes = eff_stages * stg_v4 * 16
+    swz_fn_src, swz_tag = emit_smem_swizzle_fn("tc_oz_swz", _build_smem_layout(max(eff_bm, eff_bn), stg_bk, 1, plan=eff_plan))
+    o_ty = "uint16_t" if eff_out_bf16 else "float"
+    mods = tuple(int(m) for m in oz.moduli)
+    c_p = int(oz.phase_channels)
+    _, _, inv_mjs = crt_garner_constants(mods)
+    base_nm = prog.name if prog is not None else "ozaki3"
+    kname = sanitize_ident(kernel_name or f"sm120_tc_oz3_p{oz.phase_bits}_m{len(mods)}_{base_nm}_{eff_bm}x{eff_bn}x{stg_bk}_s{eff_stages}")
+
+    def _s8_mma_step(kk_e: str) -> list[str]:
+        ls = [
+            f"                uint32_t ra_m[{tm}][4];",
+            f"                #pragma unroll\n                for (int mi = 0; mi < {tm}; ++mi) {{",
+            f"                    int ar = wm_id * {tm * 16} + mi * 16 + (lane & 15), ac16 = ({kk_e}) * 2 + ((lane >> 4) & 1);",
+            f"                    ldmatrix_x4(ra_m[mi][0], ra_m[mi][1], ra_m[mi][2], ra_m[mi][3], sA + ar * {row_v4} + tc_oz_swz(ar, ac16));",
+            f"                }}",
+            f"                #pragma unroll\n                for (int ni = 0; ni < {tn}; ++ni) {{",
+            f"                    uint32_t rb0, rb1; int br = wn_id * {tn * 8} + ni * 8 + (lane & 7), bc16 = ({kk_e}) * 2 + ((lane >> 3) & 1);",
+            f"                    ldmatrix_x2(rb0, rb1, sB + br * {row_v4} + tc_oz_swz(br, bc16));",
+            f"                    #pragma unroll\n                    for (int mi = 0; mi < {tm}; ++mi) mma_s8_m16n8k32(i_acc[mi][ni][0], i_acc[mi][ni][1], i_acc[mi][ni][2], i_acc[mi][ni][3], ra_m[mi][0], ra_m[mi][1], ra_m[mi][2], ra_m[mi][3], rb0, rb1, i_acc[mi][ni][0], i_acc[mi][ni][1], i_acc[mi][ni][2], i_acc[mi][ni][3]);",
+            f"                }}",
+        ]
+        return ls
+
+    slice_loops: list[str] = []
+    s_idx = 0
+    for mj, imj in zip(mods, inv_mjs):
+        inv_mf = fmt_f32(1.0 / (float(mj) * float(c_p)))
+        for _r in range(c_p):
+            s_wait = ["            cp_async_wait<0>();"] if eff_stages == 2 else [f"            if (step + {eff_stages - 1} < n_kt) {{ cp_async_wait<{eff_stages - 2}>(); }} else {{ cp_async_wait<0>(); }}"]
+            slice_loops.extend([
+                f"    {{ // Ozaki-III slice {s_idx} (mod={mj}, inv={imj})",
+                f"        #pragma unroll\n        for (int mi = 0; mi < {tm}; ++mi) for (int ni = 0; ni < {tn}; ++ni) for (int e = 0; e < 4; ++e) i_acc[mi][ni][e] = 0;",
+                f"        const int8_t* A_s = A + static_cast<int64_t>({s_idx}) * slice_a;",
+                f"        const int8_t* W_s = W_data + static_cast<int64_t>({s_idx}) * slice_w;",
+                f"        auto ld_s = [&](int stg, int kt) {{ const int32_t k_off = kt * {stg_bk}; u128_t* sA = smem + stg * {stg_v4}, *sB = sA + {smem_a_v4};",
+                *_emit_tc_gemm_cp_async_stage(smem_ptr="sA", total_v4=smem_a_v4, row_v4=row_v4, threads=threads, row_base="bm0", row_lim="M", k_off_expr="k_off", k_lim_expr="K", epv=16, elem_bytes=1, g_ptr_expr="A_s + (int64_t)gr * K + gc", fast_flag="fast_a", swz_fn="tc_oz_swz", indent="            "),
+                *_emit_tc_gemm_cp_async_stage(smem_ptr="sB", total_v4=smem_b_v4, row_v4=row_v4, threads=threads, row_base="bn0", row_lim="N", k_off_expr="k_off", k_lim_expr="K", epv=16, elem_bytes=1, g_ptr_expr="W_s + (int64_t)gr * K + gc", fast_flag="fast_w", swz_fn="tc_oz_swz", indent="            "),
+                "            cp_async_commit(); };",
+                f"        for (int pi = 0; pi < {eff_stages - 1}; ++pi) if (pi < n_kt) ld_s(pi, pi);",
+                "        for (int step = 0; step < n_kt; ++step) {",
+                *s_wait,
+                f"            __syncthreads(); const int pf = step + {eff_stages - 1}; if (pf < n_kt) ld_s(pf % {eff_stages}, pf);",
+                f"            const u128_t* sA = smem + (step % {eff_stages}) * {stg_v4}, *sB = sA + {smem_a_v4};",
+                f"            #pragma unroll\n            for (int kk = 0; kk < {k_per_stage}; ++kk) {{",
+                *_s8_mma_step("kk"),
+                "            }",
+                "        }",
+                "        cp_async_wait<0>(); __syncthreads();",
+                f"        #pragma unroll\n        for (int mi = 0; mi < {tm}; ++mi) for (int ni = 0; ni < {tn}; ++ni) for (int e = 0; e < 4; ++e) {{",
+                f"            int32_t rm = i_acc[mi][ni][e] % {mj}; if (rm < 0) rm += {mj};",
+                f"            uint32_t uj = (static_cast<uint32_t>(rm) * {imj}U) % {mj}U;",
+                f"            float trm = static_cast<float>(uj) * {inv_mf};",
+                f"            float hi = f_hi[mi][ni][e], s = __fadd_rn(hi, trm), v = __fsub_rn(s, hi);",
+                f"            float err = __fadd_rn(__fsub_rn(hi, __fsub_rn(s, v)), __fsub_rn(trm, v));",
+                f"            f_hi[mi][ni][e] = s; f_lo[mi][ni][e] = __fadd_rn(f_lo[mi][ni][e], err);",
+                "        }",
+                "    }",
+            ])
+            s_idx += 1
+
+    body = [
+        "    extern __shared__ u128_t smem[];",
+        "    const int32_t tid = threadIdx.x, wid = tid >> 5, lane = tid & 31, g_r = lane >> 2, g_c = (lane & 3) << 1;",
+        f"    const int32_t wm_id = wid / {wn}, wn_id = wid % {wn}, bm0 = static_cast<int32_t>(blockIdx.y) * {eff_bm}, bn0 = static_cast<int32_t>(blockIdx.x) * {eff_bn};",
+        f"    const int64_t slice_a = static_cast<int64_t>(M) * K, slice_w = static_cast<int64_t>(N) * K;",
+        f"    const int32_t n_kt = (K + {stg_bk} - 1) / {stg_bk};",
+        f"    const bool fast_a = ((K & 15) == 0) && ((reinterpret_cast<uintptr_t>(A) & 15ULL) == 0ULL);",
+        f"    const bool fast_w = ((K & 15) == 0) && ((reinterpret_cast<uintptr_t>(W_data) & 15ULL) == 0ULL);",
+        f"    int32_t i_acc[{tm}][{tn}][4]; float f_hi[{tm}][{tn}][4], f_lo[{tm}][{tn}][4];",
+        f"    #pragma unroll\n    for (int mi = 0; mi < {tm}; ++mi) for (int ni = 0; ni < {tn}; ++ni) for (int e = 0; e < 4; ++e) {{ f_hi[mi][ni][e] = 0.0f; f_lo[mi][ni][e] = 0.0f; }}",
+        *slice_loops,
+        f"    #pragma unroll\n    for (int mi = 0; mi < {tm}; ++mi) for (int ni = 0; ni < {tn}; ++ni) {{",
+        f"        const int32_t mp0 = bm0 + wm_id * {tm * 16} + mi * 16 + g_r, np0 = bn0 + wn_id * {tn * 8} + ni * 8 + g_c;",
+        "        const int32_t mr_e[4] = { mp0, mp0, mp0 + 8, mp0 + 8 }, nc_e[4] = { np0, np0 + 1, np0, np0 + 1 };",
+        "        #pragma unroll\n        for (int e = 0; e < 4; ++e) { int32_t rm = mr_e[e], cn = nc_e[e]; if (rm >= M || cn >= N) continue;",
+        f"            float hi = f_hi[mi][ni][e], q = rintf(hi), frac = __fadd_rn(__fsub_rn(hi, q), f_lo[mi][ni][e]);",
+        f"            const int64_t o_idx = static_cast<int64_t>(rm) * N + cn; float val = frac * (SA[rm] * SW[cn]); {'val = tc_apply_ep(val, cn, o_idx' + ep_call + ');' if ep_fn else ''} O[o_idx] = {'f32_to_bf16_rn(val)' if eff_out_bf16 else 'val'}; }}",
+        "    }",
+    ]
+    params = [
+        ("const int8_t* __restrict__ A", "A", "ptr"), ("const float* __restrict__ SA", "SA", "ptr"),
+        ("const int8_t* __restrict__ W_data", "W_data", "ptr"), ("const float* __restrict__ SW", "SW", "ptr"),
+        (f"{o_ty}* __restrict__ O", "O", "ptr"), ("int32_t M", "M", "i32"), ("int32_t N", "N", "i32"), ("int32_t K", "K", "i32"), *ep_params,
+    ]
+    lgrid = ((int(prog.n) + eff_bn - 1) // eff_bn, (int(prog.m) + eff_bm - 1) // eff_bm, 1) if prog is not None else None
+    ep_ptr_binds = tuple((pn, "in_edge", str(2 + i)) for i, (_, pn, ct) in enumerate(ep_params) if ct == "ptr")
+    pbinds = (("A", "in_edge", "0"), ("SA", "act_scale", "act_scale_edge"), ("W_data", "weight_stream", "data"), ("SW", "weight_stream", "rscale"), ("O", "out_edge", "0"), *ep_ptr_binds)
+    return _emit_tc_kernel(
+        kname=kname, helpers=[TC_NVRTC_PRELUDE, swz_fn_src, _S8_MMA_HELPER, *ep_fn], params=params, body_stmts=body,
+        program_kind="tc_ozaki3_s8_gemm", monoid_kind="sum",
+        tile_config=(("bm", eff_bm), ("bn", eff_bn), ("bk", stg_bk), ("stages", eff_stages), ("ozaki_moduli", mods), ("ozaki_phase_bits", int(oz.phase_bits))),
+        epilogue_ops=eff_eps, threads=threads, smem_bytes=smem_bytes,
+        features=["cp.async.s8_pipelined", "ldmatrix.m8n8.x4", swz_tag, "mma.sync.m16n8k32.s8", f"ozaki3:p{oz.phase_bits}:m{len(mods)}", *ep_feats],
+        stage_role="tc_ozaki3_s8_gemm", output_param_names=("O",), weight_param_names=("W_data", "SW"),
         launch_bounds=threads, launch_grid=lgrid, ptr_bindings=pbinds,
     )
 
