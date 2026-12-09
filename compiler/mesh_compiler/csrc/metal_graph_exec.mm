@@ -93,6 +93,7 @@ struct InputBind {
     uint8_t *dst_cpu_ptr;
     uint64_t nbytes;
     std::vector<__strong id<MTLBuffer>> ring_bufs;
+    std::vector<uint64_t> ring_offs;
     std::vector<uint8_t *> ring_cpu_ptrs;
 };
 
@@ -101,6 +102,7 @@ struct OutputBind {
     uint64_t src_off;
     uint64_t nbytes;
     std::vector<__strong id<MTLBuffer>> ring_bufs;
+    std::vector<uint64_t> ring_offs;
 };
 
 struct BlitPair {
@@ -778,7 +780,7 @@ static int mtl4_single_submit_impl(
         if (use_input_blits && !g->inputs.empty()) {
             for (const auto &ib : g->inputs) {
                 if (ib.nbytes > 0) {
-                    [ce copyFromBuffer:ib.ring_bufs[g_slot] sourceOffset:0 toBuffer:ib.dst_buf destinationOffset:ib.dst_off size:ib.nbytes];
+                    [ce copyFromBuffer:ib.ring_bufs[g_slot] sourceOffset:ib.ring_offs[g_slot] toBuffer:ib.dst_buf destinationOffset:ib.dst_off size:ib.nbytes];
                     last_was_blit = true;
                 }
             }
@@ -818,7 +820,7 @@ static int mtl4_single_submit_impl(
             if (use_output_blits) {
                 for (const auto &ob : g->outputs) {
                     if (ob.nbytes > 0) {
-                        [ce copyFromBuffer:ob.src_buf sourceOffset:ob.src_off toBuffer:ob.ring_bufs[g_slot] destinationOffset:0 size:ob.nbytes];
+                        [ce copyFromBuffer:ob.src_buf sourceOffset:ob.src_off toBuffer:ob.ring_bufs[g_slot] destinationOffset:ob.ring_offs[g_slot] size:ob.nbytes];
                         last_was_blit = true;
                     }
                 }
@@ -901,7 +903,7 @@ static int mtl4_multi_submit_impl(
             if (use_input_blits) {
                 for (const auto &ib : g->inputs) {
                     if (ib.nbytes > 0) {
-                        [ce copyFromBuffer:ib.ring_bufs[g_slot] sourceOffset:0 toBuffer:ib.dst_buf destinationOffset:ib.dst_off size:ib.nbytes];
+                        [ce copyFromBuffer:ib.ring_bufs[g_slot] sourceOffset:ib.ring_offs[g_slot] toBuffer:ib.dst_buf destinationOffset:ib.dst_off size:ib.nbytes];
                     }
                 }
             }
@@ -1001,7 +1003,7 @@ static int mtl4_multi_submit_impl(
             if (use_output_blits) {
                 for (const auto &ob : g->outputs) {
                     if (ob.nbytes > 0) {
-                        [ce copyFromBuffer:ob.src_buf sourceOffset:ob.src_off toBuffer:ob.ring_bufs[g_slot] destinationOffset:0 size:ob.nbytes];
+                        [ce copyFromBuffer:ob.src_buf sourceOffset:ob.src_off toBuffer:ob.ring_bufs[g_slot] destinationOffset:ob.ring_offs[g_slot] size:ob.nbytes];
                         did_blit = true;
                     }
                 }
@@ -1067,7 +1069,7 @@ static int mtl3_single_submit_impl(
         if (use_input_blits && !g->inputs.empty()) {
             id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
             for (const auto &ib : g->inputs) {
-                if (ib.nbytes > 0) [be copyFromBuffer:ib.ring_bufs[g_slot] sourceOffset:0 toBuffer:ib.dst_buf destinationOffset:ib.dst_off size:ib.nbytes];
+                if (ib.nbytes > 0) [be copyFromBuffer:ib.ring_bufs[g_slot] sourceOffset:ib.ring_offs[g_slot] toBuffer:ib.dst_buf destinationOffset:ib.dst_off size:ib.nbytes];
             }
             [be endEncoding];
         }
@@ -1108,7 +1110,7 @@ static int mtl3_single_submit_impl(
             for (const auto &wb : g->writebacks) [be copyFromBuffer:wb.src_buf sourceOffset:wb.src_off toBuffer:wb.dst_buf destinationOffset:wb.dst_off size:wb.nbytes];
             if (use_output_blits) {
                 for (const auto &ob : g->outputs) {
-                    if (ob.nbytes > 0) [be copyFromBuffer:ob.src_buf sourceOffset:ob.src_off toBuffer:ob.ring_bufs[g_slot] destinationOffset:0 size:ob.nbytes];
+                    if (ob.nbytes > 0) [be copyFromBuffer:ob.src_buf sourceOffset:ob.src_off toBuffer:ob.ring_bufs[g_slot] destinationOffset:ob.ring_offs[g_slot] size:ob.nbytes];
                 }
             }
             [be endEncoding];
@@ -1305,7 +1307,7 @@ int mesh_metal_graph_add_resident(MeshMetalGraph *g, void *mtl_resource_ptr) {
 
 int mesh_metal_graph_add_input_binding(
     MeshMetalGraph *g, void *dst_mtl_buf, uint64_t dst_off, void *dst_cpu_ptr, uint64_t nbytes,
-    void **ring_mtl_bufs, void **ring_cpu_ptrs
+    void **ring_mtl_bufs, const uint64_t *ring_offs, void **ring_cpu_ptrs
 ) {
     if (!g || !dst_mtl_buf || !dst_cpu_ptr) return -1;
     InputBind ib;
@@ -1314,9 +1316,11 @@ int mesh_metal_graph_add_input_binding(
     ib.dst_cpu_ptr = reinterpret_cast<uint8_t *>(dst_cpu_ptr);
     ib.nbytes = nbytes;
     ib.ring_bufs.resize(g->gen_slots);
+    ib.ring_offs.resize(g->gen_slots);
     ib.ring_cpu_ptrs.resize(g->gen_slots);
     for (int s = 0; s < g->gen_slots; s++) {
         ib.ring_bufs[s] = (__bridge id<MTLBuffer>)ring_mtl_bufs[s];
+        ib.ring_offs[s] = ring_offs ? ring_offs[s] : 0ull;
         ib.ring_cpu_ptrs[s] = reinterpret_cast<uint8_t *>(ring_cpu_ptrs[s]);
     }
     g->inputs.push_back(std::move(ib));
@@ -1324,7 +1328,7 @@ int mesh_metal_graph_add_input_binding(
 }
 
 int mesh_metal_graph_add_output_binding(
-    MeshMetalGraph *g, void *src_mtl_buf, uint64_t src_off, uint64_t nbytes, void **ring_mtl_bufs
+    MeshMetalGraph *g, void *src_mtl_buf, uint64_t src_off, uint64_t nbytes, void **ring_mtl_bufs, const uint64_t *ring_offs
 ) {
     if (!g || !src_mtl_buf) return -1;
     OutputBind ob;
@@ -1332,7 +1336,11 @@ int mesh_metal_graph_add_output_binding(
     ob.src_off = src_off;
     ob.nbytes = nbytes;
     ob.ring_bufs.resize(g->gen_slots);
-    for (int s = 0; s < g->gen_slots; s++) ob.ring_bufs[s] = (__bridge id<MTLBuffer>)ring_mtl_bufs[s];
+    ob.ring_offs.resize(g->gen_slots);
+    for (int s = 0; s < g->gen_slots; s++) {
+        ob.ring_bufs[s] = (__bridge id<MTLBuffer>)ring_mtl_bufs[s];
+        ob.ring_offs[s] = ring_offs ? ring_offs[s] : 0ull;
+    }
     g->outputs.push_back(std::move(ob));
     return 0;
 }
@@ -1437,9 +1445,11 @@ static bool can_build_persistent_icb(MeshMetalGraph *g) {
     }
     for (const auto &ib : g->inputs) {
         if ((ib.nbytes & 3ull) != 0 || (ib.dst_off & 3ull) != 0) return false;
+        for (uint64_t ro : ib.ring_offs) if ((ro & 3ull) != 0) return false;
     }
     for (const auto &ob : g->outputs) {
         if ((ob.nbytes & 3ull) != 0 || (ob.src_off & 3ull) != 0) return false;
+        for (uint64_t ro : ob.ring_offs) if ((ro & 3ull) != 0) return false;
     }
     return true;
 }
@@ -1478,10 +1488,10 @@ int mesh_metal_graph_finalize_with_plan(MeshMetalGraph *g, int requested_transpo
             out_meta.resize(g->gen_slots);
             for (int s = 0; s < g->gen_slots; s++) {
                 for (const auto &ib : g->inputs) {
-                    if (ib.nbytes > 0) in_meta[s].push_back(add_copy_meta(ib.ring_bufs[s], 0, ib.dst_buf, ib.dst_off, ib.nbytes));
+                    if (ib.nbytes > 0) in_meta[s].push_back(add_copy_meta(ib.ring_bufs[s], ib.ring_offs[s], ib.dst_buf, ib.dst_off, ib.nbytes));
                 }
                 for (const auto &ob : g->outputs) {
-                    if (ob.nbytes > 0) out_meta[s].push_back(add_copy_meta(ob.src_buf, ob.src_off, ob.ring_bufs[s], 0, ob.nbytes));
+                    if (ob.nbytes > 0) out_meta[s].push_back(add_copy_meta(ob.src_buf, ob.src_off, ob.ring_bufs[s], ob.ring_offs[s], ob.nbytes));
                 }
             }
         }

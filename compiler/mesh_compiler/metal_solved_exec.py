@@ -377,8 +377,8 @@ def _load_metal_graph_exec_lib() -> ctypes.CDLL:
         _bind_c(lib, "mesh_metal_graph_set_megakernel", [vp, vp, u32, u32, ci, vp, vp, vp], ci)
         _bind_c(lib, "mesh_metal_graph_set_icb_control_psos", [vp, vp, vp, vp, vp, vp, vp], ci)
         _bind_c(lib, "mesh_metal_graph_add_resident", [vp, vp], ci)
-        _bind_c(lib, "mesh_metal_graph_add_input_binding", [vp, vp, u64, vp, u64, vp, vp], ci)
-        _bind_c(lib, "mesh_metal_graph_add_output_binding", [vp, vp, u64, u64, vp], ci)
+        _bind_c(lib, "mesh_metal_graph_add_input_binding", [vp, vp, u64, vp, u64, vp, vp, vp], ci)
+        _bind_c(lib, "mesh_metal_graph_add_output_binding", [vp, vp, u64, u64, vp, vp], ci)
         _bind_c(lib, "mesh_metal_graph_add_writeback", [vp, vp, u64, vp, u64, u64], ci)
         _bind_c(lib, "mesh_metal_graph_add_dispatch_step", [vp, ci, ci, vp, u32, u32, u32, u32, u32, u32, ci, vp, u64, ci, vp, vp, vp, ci, vp, vp, vp], ci)
         _bind_c(lib, "mesh_metal_graph_add_blit_step", [vp, ci, vp, u64, vp, u64, u64], ci)
@@ -1339,12 +1339,14 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
             eff_out_bufs = mega_out_bufs if mega_out_bufs is not None else self._gen_output_bufs
             for i, (_nm, dst_b) in enumerate(self._input_bindings):
                 rb = (vp * self._gen_slots)(*(eff_in_bufs[s][i].handle for s in range(self._gen_slots)))
+                ro = (u64 * self._gen_slots)(*(eff_in_bufs[s][i].base_offset for s in range(self._gen_slots)))
                 rp = (vp * self._gen_slots)(*(eff_in_bufs[s][i].ptr for s in range(self._gen_slots)))
-                if lib.mesh_metal_graph_add_input_binding(g_ptr, dst_b.buf.handle, dst_b.buf.base_offset + dst_b.offset, dst_b.buf.ptr + dst_b.offset, dst_b.nbytes, rb, rp) != 0:
+                if lib.mesh_metal_graph_add_input_binding(g_ptr, dst_b.buf.handle, dst_b.buf.base_offset + dst_b.offset, dst_b.buf.ptr + dst_b.offset, dst_b.nbytes, rb, ro, rp) != 0:
                     raise RuntimeError("mesh_metal_graph_add_input_binding failed")
             for i, sp in enumerate(self._output_specs):
                 rb = (vp * self._gen_slots)(*(eff_out_bufs[s][i].handle for s in range(self._gen_slots)))
-                if lib.mesh_metal_graph_add_output_binding(g_ptr, sp.binding.buf.handle, sp.binding.buf.base_offset + sp.binding.offset, sp.binding.nbytes, rb) != 0:
+                ro = (u64 * self._gen_slots)(*(eff_out_bufs[s][i].base_offset for s in range(self._gen_slots)))
+                if lib.mesh_metal_graph_add_output_binding(g_ptr, sp.binding.buf.handle, sp.binding.buf.base_offset + sp.binding.offset, sp.binding.nbytes, rb, ro) != 0:
                     raise RuntimeError("mesh_metal_graph_add_output_binding failed")
             for wb in self._writebacks:
                 if lib.mesh_metal_graph_add_writeback(g_ptr, wb.src_buf.handle, wb.src_buf.base_offset + wb.src_offset, wb.dst_buf.handle, wb.dst_buf.base_offset + wb.dst_offset, wb.size) != 0:
