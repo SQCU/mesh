@@ -295,3 +295,38 @@ Operator instruction, September 9, 2026: use commits and checkouts, and use
 no resets, cleans, stashes, backup copies, or uncommitted source transfers.
 This governs development synchronization; the bootstrap continues to follow the latest named
 branch.
+
+## Post-commit Pareto certification (measuring generality)
+
+After landing a compiler or solver change that generalizes an algorithm from a narrow
+benchmark or existence proof into the unified compiler pipeline
+(`compile_to_solved_tile_graph -> CompiledMetalSolvedGraph / CompiledSM120MeshGraph`),
+run fleet-wide statistical Pareto certification as a **deliberate post-commit action**
+to verify end-to-end generality and identify remaining implementation gaps:
+
+```bash
+# Mint an immutable (mean, covariance) certificate across all 4 live clusters
+/Users/mdot/vllm/.venv/bin/python bin/mesh-pareto-certify.py fleet --git-rev HEAD
+
+# Compare against prior certified revisions in the append-only ledger
+/Users/mdot/vllm/.venv/bin/python bin/mesh-pareto-certify.py compare
+/Users/mdot/vllm/.venv/bin/python bin/mesh-pareto-certify.py history
+```
+
+- **Not a git hook and not run automatically on every commit.** A commit is a version-tracking
+  object that may be created at any time for any reason (checkpoints, mid-refactor saves,
+  history preservation). Run certification when evaluating whether a generalized implementation
+  actually moves the unified Pareto hull forward—or retroactively on any prior revision via
+  `--git-rev <sha>` without dual-compiler A/B harnesses.
+- **Purpose: measure generality and expose unfinished plumbing, not enforce static oracles.**
+  `bin/mesh-pareto-certify.py` + `bin/mesh_pareto_stats.py` evaluate fixed reference anchors
+  (including 4096×4096 ridgelines, unpinned-interior homomorphic chains, multi-op DAGs, and
+  full-cluster TP ladders `1/1`, `5/5` TB5, `12/12` M6, `4/4` SM120) plus unseen random
+  linear-algebraic DAGs (`D_rolling` + per-commit `D_fresh`) on real silicon, recording full
+  12-axis $(\mu, \Sigma)$ moments into `etc/pareto-certificates/ledger.jsonl`.
+- **What it surfaces for follow-up work:** broken end-to-end lowerings (`ok/total`), underused
+  hardware or shrunk TP widths (`realized_world_size < requested_world_size`), disguised
+  interior `repr_convert` seams (`dispatch_count`), host/submit overhead vs. GPU silicon time,
+  rate-distortion drift (`effective_bpe`, `distortion_mse`), tail-risk variance inflation
+  (`hv_risk_lost`), and domain-spec tampering (`domain_spec_hash`).
+

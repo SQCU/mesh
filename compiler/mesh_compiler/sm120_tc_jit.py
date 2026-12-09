@@ -274,7 +274,7 @@ def _emit_tc_gemm_bf16_to_nvfp4_a_stage(*, total_v4: int, row_v4: int, threads: 
         f"{indent}            float vals[16]; float amax = 0.0f;",
         f"{indent}            if (fast_a && gc + sb * 16 + 15 < K) {{ const uint4 v0 = reinterpret_cast<const uint4*>(a_row_p + sb * 16)[0], v1 = reinterpret_cast<const uint4*>(a_row_p + sb * 16)[1];",
         *unpack_v,
-        f"{indent}            }} else {{ #pragma unroll\n{indent}                for (int j = 0; j < 16; ++j) vals[j] = (gc + sb * 16 + j < K) ? bf16_to_f32(a_row_p[sb * 16 + j]) : 0.0f; }}",
+        f"{indent}            }} else {{\n{indent}                #pragma unroll\n{indent}                for (int j = 0; j < 16; ++j) vals[j] = (gc + sb * 16 + j < K) ? bf16_to_f32(a_row_p[sb * 16 + j]) : 0.0f;\n{indent}            }}",
         f"{indent}            #pragma unroll\n{indent}            for (int j = 0; j < 16; ++j) amax = fmaxf(amax, fabsf(vals[j]));",
         f"{indent}            uint8_t sfu = f32_to_ue4m3_rn(amax * (1.0f / 6.0f)); sf_pair[sb] = sfu; float inv_s = (sfu != 0U) ? (1.0f / ue4m3_to_f32_u(sfu)) : 0.0f;",
         f"{indent}            pk_w[sb * 2] = pack_e2m1x8_f32(vals[0]*inv_s, vals[1]*inv_s, vals[2]*inv_s, vals[3]*inv_s, vals[4]*inv_s, vals[5]*inv_s, vals[6]*inv_s, vals[7]*inv_s);",
@@ -656,8 +656,13 @@ def _emit_parametric_tc_gemm(
 
     a_ty = "uint8_t" if (is_fp8 or eff_nvfp4 or (use_w4a4_nvfp4_tc and eff_act == "nvfp4") or eff_act == "fp8") else ("int8_t" if eff_act == "i8" else "uint16_t")
     o_ty = "uint16_t" if eff_out_bf16 else "float"
-    params: list[tuple[str, str, str]] = [("const uint16_t* __restrict__ A", "A", "ptr"), ("const uint8_t* __restrict__ A_nvfp4", "A_nvfp4", "ptr")] if (use_w4a4_nvfp4_tc and eff_act == "mixed_bf16_nvfp4") else [(f"const {a_ty}* __restrict__ A", "A", "ptr")]
-    setup: list[str] = [f"    const float* A_sc = reinterpret_cast<const float*>(A + {emit_tail_scale_offset_c_expr('((int64_t)B * M * K)', elem_bytes=1)});"] if (not is_fp8 and not eff_nvfp4 and eff_act in ("i8", "fp8")) else []
+    need_act_scale = (not is_fp8) and (not eff_nvfp4) and (eff_act in ("i8", "fp8"))
+    params: list[tuple[str, str, str]] = (
+        [("const uint16_t* __restrict__ A", "A", "ptr"), ("const uint8_t* __restrict__ A_nvfp4", "A_nvfp4", "ptr")]
+        if (use_w4a4_nvfp4_tc and eff_act == "mixed_bf16_nvfp4")
+        else [(f"const {a_ty}* __restrict__ A", "A", "ptr"), *( [("const float* __restrict__ A_sc", "A_sc", "ptr")] if need_act_scale else [] )]
+    )
+    setup: list[str] = []
     lut_lines: list[str] = []
     lut_smem = 0
     lut_feats: list[str] = []
@@ -784,13 +789,18 @@ def _emit_parametric_tc_gemm(
         *_emit_tc_gemm_epilogue_store(tm=tm, tn=tn, eff_out_bf16=eff_out_bf16, eff_eps=eff_eps, ep_call=ep_call, split_k=split_k, scale_mul=fp8_sc),
     ]
     w_pnames = tuple(p[1] for p in params if p[2] == "ptr" and (p[1].startswith("w_") or p[1] in ("B_mat", "sfB")))
+    pbinds: tuple[tuple[str, str, str], ...] = ()
+    if need_act_scale:
+        w_binds = tuple((pn, "weight_stream", pn[2:]) for _, pn, ct in params if ct == "ptr" and pn.startswith("w_")) if weight_micro is not None else (("B_mat", "in_edge", "1"),)
+        ep_binds = tuple((pn, "in_edge", str(2 + i)) for i, (_, pn, ct) in enumerate(ep_params) if ct == "ptr")
+        pbinds = (("A", "in_edge", "0"), ("A_sc", "act_scale", "act_scale_edge"), *w_binds, ("O", "out_edge", "0"), *ep_binds)
     return _emit_tc_kernel(
         kname=kname, helpers=[*helpers, *ep_fn], params=params, body_stmts=body,
         program_kind="tc_gemm_splitk_s1" if split_k > 1 else ("tc_nvfp4_gemm" if eff_nvfp4 else ("tc_fp8_gemm" if is_fp8 else "tc_gemm")),
         monoid_kind="c0_add", tile_config=(("bm", bm), ("bn", bn), ("bk", bk), ("stages", stages), ("split_k", split_k), ("trans_a", trans_a), ("trans_b", trans_b)),
         epilogue_ops=eff_eps, threads=threads, smem_bytes=total_smem,
         features=[f"mma:{mma_fn}", f"tile={bm}x{bn}x{bk}", f"stages={stages}", swz_tag, f"act:{eff_act}", *lut_feats, *ep_feats],
-        stage_role="tc_splitk_s1" if split_k > 1 else "tc_gemm", output_param_names=("O",), weight_param_names=w_pnames, launch_bounds=threads,
+        stage_role="tc_splitk_s1" if split_k > 1 else "tc_gemm", output_param_names=("O",), weight_param_names=w_pnames, launch_bounds=threads, ptr_bindings=pbinds,
     )
 
 

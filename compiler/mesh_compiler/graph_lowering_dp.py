@@ -362,8 +362,8 @@ SEL2_I4_STATE = PhysicalEdgeRepr.from_codec(SparseOutlierSplit(2, 64, ATOM_WIRE_
 HAD64_SEL2_I4_STATE = PhysicalEdgeRepr.from_codec(OrthoWrap(RAD_FWHT64_BASIS, SparseOutlierSplit(2, 64, ATOM_WIRE_BF16, ATOM_INT4)))
 SEL2_FP8_STATE = PhysicalEdgeRepr.from_codec(SparseOutlierSplit(2, 64, ATOM_WIRE_BF16, ATOM_FP8_E4M3))
 SEL2_FP4_STATE = PhysicalEdgeRepr.from_codec(SparseOutlierSplit(2, 64, ATOM_FP8_E4M3, ATOM_FP4_E2M1))
-MR1X2_I8_STATE = PhysicalEdgeRepr.from_codec(MixedRadixPack(ATOM_INT8, 1, 2, 1, 64, 64, 1.0, q_a_max=15, q_w_max=1))
-HAD64_MR1X2_I8_STATE = PhysicalEdgeRepr.from_codec(OrthoWrap(RAD_FWHT64_BASIS, MixedRadixPack(ATOM_INT8, 1, 2, 1, 64, 64, 1.0, q_a_max=15, q_w_max=1)))
+MR1X2_I8_STATE = PhysicalEdgeRepr.from_codec(MixedRadixPack(ATOM_INT8, 1, 2, 1, 64, 64, 1.0, q_a_max=3, q_w_max=1))
+HAD64_MR1X2_I8_STATE = PhysicalEdgeRepr.from_codec(OrthoWrap(RAD_FWHT64_BASIS, MixedRadixPack(ATOM_INT8, 1, 2, 1, 64, 64, 1.0, q_a_max=3, q_w_max=1)))
 HAD64_SLUT4_STATE = PhysicalEdgeRepr.from_codec(OrthoWrap(RAD_FWHT64_BASIS, StreamLutCode(4, 1, 1, "int8", True, scale_fmt=ScaleFmt.BLK64_FP16)))
 STD_ZERO_STATE = PhysicalEdgeRepr.from_codec(ATOM_ZERO)
 

@@ -1,0 +1,1874 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Fleet-wide Statistical Pareto-Frontier Certifier & Regression Ledger CLI.
+
+Certifies the Mesh compiler across real silicon on all live hardware pools:
+  - ctrl  : controller-mbp (Apple M5 Max, 1 rank)
+  - tb5   : 5x TB5 Apple Silicon cluster (4x M5 Ultra + 1x M4 Pro, W in {1,2,4,5})
+  - m6    : 12x M6 Mac Mini TB4 cluster (12x Apple M6, W in {1,2,4,6,12})
+  - sm120 : 4x NVIDIA GeForce RTX 5090 across ws-1 (2 GPUs) & ws-2 (2 GPUs), W in {1,2,4}
+
+Design principles (non-negotiable):
+  - NO A/B dual-compiler harness: VCS holds every prior commit; each commit emits ONE
+    immutable ParetoCertificate appended to etc/pareto-certificates/ledger.jsonl.
+  - NO external performance oracles or brittle scalar asserts: measures real compiled
+    execution over a mixture of reference programs + unseen random linear-algebraic DAGs
+    (rolling bank + per-commit fresh bank), recording full (mean mu, k x k covariance Sigma).
+  - Underusing hardware or shrinking TP domains below available cluster ranks is explicitly
+    detected and flagged as a regression.
+  - Zero numpy imports, zero /tmp paths, zero eager GPU PyTorch execution.
+"""
+
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import ctypes
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import hashlib
+import json
+import math
+import multiprocessing as mp
+import os
+from pathlib import Path
+import platform
+import shutil
+import subprocess
+import sys
+import time
+from typing import Any, Mapping, Sequence
+
+_BIN_DIR = Path(__file__).resolve().parent
+if str(_BIN_DIR) not in sys.path:
+    sys.path.insert(0, str(_BIN_DIR))
+
+from mesh_pareto_stats import (  # noqa: E402
+    CERT_SCHEMA_VERSION,
+    DEFAULT_AXES,
+    KVectorMoments,
+    ParetoCertificate,
+    ProgramCertEntry,
+    SplitMix64,
+    TRADEOFF_PROJECTIONS,
+    append_certificate,
+    compare_certificates,
+    load_ledger,
+    normalized_hypervolume_diff,
+    pareto_frontier_indices,
+)
+
+DOMAIN_SPEC_VERSION = 2
+DEFAULT_ROLLING_SEED = 0x20261208
+DEFAULT_LEDGER_REL = Path("etc/pareto-certificates/ledger.jsonl")
+REMOTE_STAGE_REL = "mesh-pareto-stage"
+
+# Fleet pool specifications: full hardware inventory (never shrink available_cluster_ranks)
+@dataclass(frozen=True)
+class PoolTarget:
+    pool: str
+    host_id: str
+    ssh_host: str  # "local" for controller-mbp
+    python_bin: str
+    node_sku: str
+    hw_model: str
+    available_cluster_ranks: int
+    tp_ladder: tuple[int, ...]
+    link_transport: str
+    link_bw_gbs: float
+    link_lat_us: float
+    inter_node_bw_gbs: float
+    inter_node_lat_us: float
+    gpus_per_host: int = 1
+
+
+FLEET_TARGETS: tuple[PoolTarget, ...] = (
+    PoolTarget(
+        pool="ctrl",
+        host_id="controller-mbp",
+        ssh_host="local",
+        python_bin="/Users/mdot/vllm/.venv/bin/python",
+        node_sku="m5_max",
+        hw_model="Mac17,6",
+        available_cluster_ranks=1,
+        tp_ladder=(1,),
+        link_transport="local",
+        link_bw_gbs=546.0,
+        link_lat_us=0.5,
+        inter_node_bw_gbs=546.0,
+        inter_node_lat_us=0.5,
+        gpus_per_host=1,
+    ),
+    PoolTarget(
+        pool="tb5",
+        host_id="studio-1",
+        ssh_host="mdots-Mac-Studio-ts",
+        python_bin="~/.venv-mesh-uv/bin/python",
+        node_sku="m5_ultra",
+        hw_model="Mac17,15",
+        available_cluster_ranks=5,
+        tp_ladder=(1, 2, 4, 5),
+        link_transport="tb5_rdma",
+        link_bw_gbs=8.7,
+        link_lat_us=3.0,
+        inter_node_bw_gbs=8.7,
+        inter_node_lat_us=3.0,
+        gpus_per_host=1,
+    ),
+    PoolTarget(
+        pool="tb5",
+        host_id="m4-mini",
+        ssh_host="Ms-Mac-mini-ts",
+        python_bin="~/.venv-mesh-uv/bin/python",
+        node_sku="m4_pro",
+        hw_model="Mac16,11",
+        available_cluster_ranks=5,
+        tp_ladder=(1, 2, 4, 5),
+        link_transport="tb5_rdma",
+        link_bw_gbs=8.7,
+        link_lat_us=3.0,
+        inter_node_bw_gbs=8.7,
+        inter_node_lat_us=3.0,
+        gpus_per_host=1,
+    ),
+    PoolTarget(
+        pool="m6",
+        host_id="m6v1",
+        ssh_host="m6v1",
+        python_bin="~/.venv-mesh-uv/bin/python",
+        node_sku="apple_m6",
+        hw_model="Mac18,5",
+        available_cluster_ranks=12,
+        tp_ladder=(1, 2, 4, 6, 12),
+        link_transport="tb4_rdma",
+        link_bw_gbs=4.74,
+        link_lat_us=2.90,
+        inter_node_bw_gbs=4.74,
+        inter_node_lat_us=2.90,
+        gpus_per_host=1,
+    ),
+    PoolTarget(
+        pool="sm120",
+        host_id="ws-1",
+        ssh_host="ws-1",
+        python_bin="/home/user/vllm/.venv/bin/python",
+        node_sku="sm120_rtx5090",
+        hw_model="RTX_5090_x2",
+        available_cluster_ranks=4,
+        tp_ladder=(1, 2, 4),
+        link_transport="pcie_gen5_p2p",
+        link_bw_gbs=50.0,
+        link_lat_us=1.8,
+        inter_node_bw_gbs=25.0,
+        inter_node_lat_us=4.5,
+        gpus_per_host=2,
+    ),
+    PoolTarget(
+        pool="sm120",
+        host_id="ws-2",
+        ssh_host="ws-2",
+        python_bin="/home/user/vllm/.venv/bin/python",
+        node_sku="sm120_rtx5090",
+        hw_model="RTX_5090_x2",
+        available_cluster_ranks=4,
+        tp_ladder=(1, 2, 4),
+        link_transport="pcie_gen5_p2p",
+        link_bw_gbs=50.0,
+        link_lat_us=1.8,
+        inter_node_bw_gbs=25.0,
+        inter_node_lat_us=4.5,
+        gpus_per_host=2,
+    ),
+)
+
+POOL_BY_KEY: dict[tuple[str, str], PoolTarget] = {(t.pool, t.host_id): t for t in FLEET_TARGETS}
+
+
+@dataclass(frozen=True)
+class ProgramSpec:
+    """Versioned, serializable specification of a linear-algebraic program to certify."""
+
+    program_id: str
+    is_reference: bool
+    topology: str  # linear | chain | rms_linear | swiglu_mlp | res_diamond | gated_branch | norm_lin_chain | tp_linear
+    m: int
+    d_in: int
+    d_out: int
+    d_hidden: int
+    depth: int
+    codecs: tuple[str, ...]
+    activation: str = "silu"
+    world_size: int = 1
+    pin_interior_bf16: bool = True
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        return {
+            "program_id": self.program_id,
+            "is_reference": self.is_reference,
+            "topology": self.topology,
+            "m": self.m,
+            "d_in": self.d_in,
+            "d_out": self.d_out,
+            "d_hidden": self.d_hidden,
+            "depth": self.depth,
+            "codecs": list(self.codecs),
+            "activation": self.activation,
+            "world_size": self.world_size,
+            "pin_interior_bf16": self.pin_interior_bf16,
+        }
+
+
+def default_tp_ladder_for_ranks(available_ranks: int) -> tuple[int, ...]:
+    if available_ranks <= 1:
+        return (1,)
+    if available_ranks == 4:
+        return (1, 2, 4)
+    if available_ranks == 5:
+        return (1, 2, 4, 5)
+    if available_ranks == 12:
+        return (1, 2, 4, 6, 12)
+    ladder = [1]
+    w = 2
+    while w < available_ranks:
+        ladder.append(w)
+        w *= 2
+    if ladder[-1] != available_ranks:
+        ladder.append(available_ranks)
+    return tuple(ladder)
+
+
+def generate_certified_domain(
+    *,
+    available_cluster_ranks: int,
+    tp_ladder: Sequence[int] | None = None,
+    rolling_seed: int = DEFAULT_ROLLING_SEED,
+    fresh_seed: int = 0,
+    n_rolling: int = 8,
+    n_fresh: int = 4,
+) -> tuple[list[ProgramSpec], str]:
+    """Generate (D_ref U D_rolling U D_fresh, domain_spec_hash).
+
+    domain_spec_hash commits strictly to (DOMAIN_SPEC_VERSION, available_cluster_ranks,
+    tp_ladder, D_ref, D_rolling) so commit-to-commit comparisons verify domain integrity
+    while D_fresh adds unseen per-commit DAGs that cannot be overfit.
+    """
+    eff_ladder = tuple(int(w) for w in (tp_ladder if tp_ladder else default_tp_ladder_for_ranks(available_cluster_ranks)))
+    ref_specs: list[ProgramSpec] = [
+        # 1. Batch-size & codec roofline anchors
+        ProgramSpec("ref_lin_bf16_m16", True, "linear", 16, 2048, 2048, 2048, 1, ("bf16",)),
+        ProgramSpec("ref_lin_bf16_m64", True, "linear", 64, 2048, 2048, 2048, 1, ("bf16",)),
+        ProgramSpec("ref_lin_bf16_m512", True, "linear", 512, 2048, 2048, 2048, 1, ("bf16",)),
+        ProgramSpec("ref_lin_bf16_m2048", True, "linear", 2048, 2048, 2048, 2048, 1, ("bf16",)),
+        ProgramSpec("ref_lin_fp8_m64", True, "linear", 64, 2048, 2048, 2048, 1, ("fp8_e4m3",)),
+        ProgramSpec("ref_lin_fp8_m512", True, "linear", 512, 2048, 2048, 2048, 1, ("fp8_e4m3",)),
+        ProgramSpec("ref_lin_nvfp4_m64", True, "linear", 64, 2048, 2048, 2048, 1, ("nvfp4",)),
+        ProgramSpec("ref_lin_nvfp4_m512", True, "linear", 512, 2048, 2048, 2048, 1, ("nvfp4",)),
+        ProgramSpec("ref_lin_int4_m64", True, "linear", 64, 2048, 2048, 2048, 1, ("int4_asym",)),
+        ProgramSpec("ref_lin_lut4had_m64", True, "linear", 64, 2048, 2048, 2048, 1, ("lut4_16_had",)),
+        ProgramSpec("ref_lin_mr1x2_m64", True, "linear", 64, 2048, 2048, 2048, 1, ("mr1x2_i8",)),
+        ProgramSpec("ref_lin_mr2x2_m64", True, "linear", 64, 2048, 2048, 2048, 1, ("mr2x2_i8",)),
+        # 1b. High-compute 4096x4096 ridgeline anchors (saturate NAX / SM120 TC roof)
+        ProgramSpec("ref_ridge_bf16_4096", True, "linear", 2048, 4096, 4096, 4096, 1, ("bf16",)),
+        ProgramSpec("ref_ridge_fp8_4096", True, "linear", 2048, 4096, 4096, 4096, 1, ("fp8_e4m3",)),
+        ProgramSpec("ref_ridge_lut4had_4096", True, "linear", 2048, 4096, 4096, 4096, 1, ("lut4_16_had",)),
+        ProgramSpec("ref_ridge_mr1x2_4096", True, "linear", 2048, 4096, 4096, 4096, 1, ("mr1x2_i8",)),
+        # 2. Homomorphic chains (interior edges UNPINNED to catch disguised repr_convert seams)
+        ProgramSpec("ref_chain2_had", True, "chain", 64, 1024, 1024, 1024, 2, ("lut4_16_had", "lut4_16_had"), pin_interior_bf16=False),
+        ProgramSpec("ref_chain4_had", True, "chain", 64, 1024, 1024, 1024, 4, ("lut4_16_had", "lut4_16_had", "lut4_16_had", "lut4_16_had"), pin_interior_bf16=False),
+        ProgramSpec("ref_chain2_bf16", True, "chain", 64, 1024, 1024, 1024, 2, ("bf16", "bf16"), pin_interior_bf16=True),
+        # 3. Multi-op linear-algebraic DAGs
+        ProgramSpec("ref_rms_linear", True, "rms_linear", 64, 1024, 1024, 1024, 2, ("fp8_e4m3",)),
+        ProgramSpec("ref_swiglu_mlp", True, "swiglu_mlp", 64, 1024, 1024, 2048, 3, ("fp8_e4m3", "fp8_e4m3", "bf16"), activation="silu"),
+        ProgramSpec("ref_res_diamond", True, "res_diamond", 64, 1024, 1024, 1024, 2, ("fp8_e4m3", "fp8_e4m3")),
+    ]
+
+    # 4. Full-cluster TP scaling ladder (K=3840 is divisible by 1,2,3,4,5,6,8,10,12,64!)
+    for w in eff_ladder:
+        ref_specs.append(
+            ProgramSpec(
+                program_id=f"ref_tp_w{w}",
+                is_reference=True,
+                topology="tp_linear",
+                m=128,
+                d_in=3840,
+                d_out=2048,
+                d_hidden=2048,
+                depth=1,
+                codecs=("fp8_e4m3",),
+                world_size=w,
+            )
+        )
+
+    codec_pool = ("bf16", "fp8_e4m3", "nvfp4", "int4_asym", "lut4_16_had", "mr1x2_i8")
+    topo_pool = ("chain", "rms_linear", "res_diamond", "gated_branch", "norm_lin_chain")
+    m_pool = (1, 17, 32, 64, 65, 128, 256, 512)
+    d_pool = (256, 512, 1024, 1536)
+    h_pool = (512, 1024, 2048)
+    act_pool = ("silu", "gelu", "relu")
+
+    def _sample_random_specs(prefix: str, seed: int, count: int) -> list[ProgramSpec]:
+        rng = SplitMix64(seed)
+        out: list[ProgramSpec] = []
+        for idx in range(count):
+            topo = str(rng.choice(topo_pool))
+            m = int(rng.choice(m_pool))
+            d_in = int(rng.choice(d_pool))
+            d_out = d_in if topo in ("res_diamond",) else int(rng.choice(d_pool))
+            d_hid = int(rng.choice(h_pool))
+            act = str(rng.choice(act_pool))
+            if topo == "chain":
+                depth = rng.randint(2, 3)
+                codecs = tuple(str(rng.choice(codec_pool)) for _ in range(depth))
+            elif topo == "rms_linear":
+                depth = 1
+                codecs = (str(rng.choice(codec_pool)),)
+            elif topo == "res_diamond":
+                depth = 2
+                codecs = (str(rng.choice(codec_pool)), str(rng.choice(codec_pool)))
+            elif topo == "gated_branch":
+                depth = 3
+                codecs = (str(rng.choice(codec_pool)), str(rng.choice(codec_pool)), str(rng.choice(codec_pool)))
+            else:  # norm_lin_chain
+                depth = 2
+                codecs = (str(rng.choice(codec_pool)), str(rng.choice(codec_pool)))
+            out.append(
+                ProgramSpec(
+                    program_id=f"{prefix}_{idx:02d}",
+                    is_reference=False,
+                    topology=topo,
+                    m=m,
+                    d_in=d_in,
+                    d_out=d_out,
+                    d_hidden=d_hid,
+                    depth=depth,
+                    codecs=codecs,
+                    activation=act,
+                    world_size=1,
+                    pin_interior_bf16=True,
+                )
+            )
+        return out
+
+    rolling_specs = _sample_random_specs("rand", rolling_seed, n_rolling)
+    fresh_specs = _sample_random_specs("fresh", fresh_seed, n_fresh) if (fresh_seed and n_fresh > 0) else []
+
+    hash_payload = {
+        "domain_spec_version": DOMAIN_SPEC_VERSION,
+        "available_cluster_ranks": int(available_cluster_ranks),
+        "tp_ladder": list(eff_ladder),
+        "rolling_seed": int(rolling_seed),
+        "programs": [p.to_canonical_dict() for p in (*ref_specs, *rolling_specs)],
+    }
+    domain_hash = hashlib.sha256(json.dumps(hash_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()[:24]
+    return [*ref_specs, *rolling_specs, *fresh_specs], domain_hash
+
+
+def _resolve_codec_expr(name: str) -> Any:
+    import mesh_compiler.codec_algebra as ca
+
+    k = name.strip().lower()
+    if k == "bf16":
+        return ca.ATOM_WIRE_BF16
+    if k == "fp8_e4m3":
+        return ca.ATOM_FP8_E4M3
+    if k in ("nvfp4", "fp4_e2m1"):
+        return ca.ATOM_FP4_E2M1
+    if k == "int4_asym":
+        return ca.ATOM_INT4_ASYM
+    if k in ("lut4_16_had", "fwht64_lut4_16"):
+        return ca.OrthoWrap(ca.RAD_FWHT64_BASIS, ca.ATOM_LUT4_16)
+    if k == "mr1x2_i8":
+        return ca.parse_codec_expr("mr1x2_i8")
+    if k == "mr2x2_i8":
+        return ca.parse_codec_expr("mr2x2_i8")
+    return ca.parse_codec_expr(name)
+
+
+def _codec_bpe(cexpr: Any) -> float:
+    from mesh_compiler.codec_algebra import effective_bpe
+
+    return float(effective_bpe(cexpr))
+
+
+def _ew_code_for_act(act: str) -> int:
+    import mesh_compiler.numerics_ir as nir
+
+    return {
+        "silu": nir.MG_EW_SILU,
+        "gelu": nir.MG_EW_GELU,
+        "relu": nir.MG_EW_RELU,
+    }[act.lower()]
+
+
+def _apply_act_f32(t: Any, act: str) -> Any:
+    import torch.nn.functional as F
+
+    k = act.lower()
+    if k == "silu":
+        return F.silu(t)
+    if k == "gelu":
+        return F.gelu(t, approximate="tanh")
+    if k == "relu":
+        return F.relu(t)
+    raise ValueError(f"Unknown activation {act!r}")
+
+
+def _build_ir_and_reference(
+    spec: ProgramSpec,
+    *,
+    seed_offset: int,
+) -> tuple[Any, dict[str, Any], dict[str, Any], Any, Any, list[str], float, float]:
+    """Construct (MeshIRGraph, weight_codecs, param_tensors_cpu, x_cpu, ref_f32, pin_bf16_edges, total_flops, weight_bytes)."""
+    import torch
+    import mesh_compiler.abi_schema as abi
+    import mesh_compiler.algebra as alg
+    import mesh_compiler.numerics_ir as nir
+    from mesh_compiler.eager_guard import allow_compiler_frontend
+
+    dt = abi.MG_DTYPE_BF16
+    nodes: list[Any] = []
+    values: dict[str, Any] = {}
+    wcodecs: dict[str, Any] = {}
+    params: dict[str, Any] = {}
+    pin_edges: list[str] = ["x", "y"]
+    total_flops = 0.0
+    weight_bytes = 0.0
+
+    def _add_val(nm: str, sh: tuple[int, ...]) -> None:
+        nb = math.prod(sh) * 2
+        values[nm] = nir.IRValue(nm, sh, dt, nb)
+
+    def _add_lin(nid: str, x_nm: str, w_nm: str, y_nm: str, m: int, n: int, k: int, cname: str, w_t: Any) -> None:
+        nonlocal total_flops, weight_bytes
+        cexpr = _resolve_codec_expr(cname)
+        _add_val(w_nm, (n, k))
+        _add_val(y_nm, (m, n))
+        wcodecs[w_nm] = cexpr
+        params[w_nm] = w_t
+        nodes.append(
+            nir.IRNode(
+                kind=nir.MG_OP_WCODEC_LINEAR,
+                mg_dtype=dt,
+                inputs=[x_nm, w_nm],
+                outputs=[y_nm],
+                u=[m, n, k, 0, 0, 0, 0, 0],
+                attrs={"node_id": nid, "weight_codec": cexpr},
+                op=alg.ContractOp(),
+            )
+        )
+        total_flops += 2.0 * float(m) * float(n) * float(k)
+        weight_bytes += float(n) * float(k) * (_codec_bpe(cexpr) / 8.0)
+
+    def _add_rms(nid: str, x_nm: str, g_nm: str, y_nm: str, m: int, k: int, g_t: Any) -> None:
+        nonlocal total_flops, weight_bytes
+        _add_val(g_nm, (k,))
+        _add_val(y_nm, (m, k))
+        params[g_nm] = g_t
+        pin_edges.append(g_nm)
+        nodes.append(
+            nir.IRNode(
+                kind=nir.MG_OP_RMS_NORM,
+                mg_dtype=dt,
+                inputs=[x_nm, None, g_nm],
+                outputs=[y_nm],
+                u=[m, k, 0, 0, 0, 0, 0, 0],
+                f=[1e-6, 0.0, 0.0, 0.0],
+                attrs={"node_id": nid},
+                op=alg.RowFoldOp(combine=alg.RMS_SQ_SUM_COMBINE_IR, has_affine_weight=True),
+            )
+        )
+        total_flops += 4.0 * float(m) * float(k)
+        weight_bytes += float(k) * 2.0
+
+    def _add_ew(nid: str, sub_op: int, ins: list[str], out_nm: str, sh: tuple[int, ...]) -> None:
+        nonlocal total_flops
+        _add_val(out_nm, sh)
+        numel = math.prod(sh)
+        ew_op = {
+            nir.MG_EW_ADD: alg.PointwiseOp(alg.ScalarBinary("add", alg.ScalarVar("a"), alg.ScalarVar("b")), ("a", "b")),
+            nir.MG_EW_MUL: alg.PointwiseOp(alg.ScalarBinary("mul", alg.ScalarVar("a"), alg.ScalarVar("b")), ("a", "b")),
+            nir.MG_EW_SILU: alg.PointwiseOp(alg.ScalarUnary("silu", alg.ScalarVar("x")), ("x",)),
+            nir.MG_EW_GELU: alg.PointwiseOp(alg.ScalarUnary("gelu", alg.ScalarVar("x")), ("x",)),
+            nir.MG_EW_RELU: alg.PointwiseOp(alg.ScalarUnary("relu", alg.ScalarVar("x")), ("x",)),
+        }[sub_op]
+        nodes.append(
+            nir.IRNode(
+                kind=nir.MG_OP_ELEMENTWISE,
+                mg_dtype=dt,
+                inputs=list(ins),
+                outputs=[out_nm],
+                u=[numel, sub_op, 0, 0, 0, 0, 0, 0],
+                attrs={"node_id": nid},
+                op=ew_op,
+            )
+        )
+        total_flops += float(numel)
+
+    with allow_compiler_frontend("mesh_pareto_build_program"):
+        gen = torch.Generator(device="cpu")
+        gen.manual_seed(0xC0FFEE + seed_offset)
+
+        def _mk_x(m: int, k: int) -> Any:
+            return (torch.randn((m, k), generator=gen, dtype=torch.float32) * 0.5).to(torch.bfloat16)
+
+        def _mk_w(n: int, k: int) -> Any:
+            scale = 1.0 / math.sqrt(float(max(1, k)))
+            return (torch.randn((n, k), generator=gen, dtype=torch.float32) * scale).to(torch.bfloat16)
+
+        def _mk_gamma(k: int) -> Any:
+            return (torch.ones((k,), dtype=torch.float32) + 0.05 * torch.randn((k,), generator=gen, dtype=torch.float32)).to(torch.bfloat16)
+
+        M, D_in, D_out, D_hid = spec.m, spec.d_in, spec.d_out, spec.d_hidden
+
+        if spec.topology == "linear":
+            x = _mk_x(M, D_in)
+            w0 = _mk_w(D_out, D_in)
+            _add_val("x", (M, D_in))
+            _add_lin("lin0", "x", "w0", "y", M, D_out, D_in, spec.codecs[0], w0)
+            ref = x.float() @ w0.float().T
+
+        elif spec.topology == "tp_linear":
+            # Full-problem FLOPs & weight_bytes are tracked for full K=D_in; local rank executes K_shard = D_in // W
+            W = max(1, spec.world_size)
+            k_shard = max(64, D_in // W)
+            x = _mk_x(M, k_shard)
+            w0 = _mk_w(D_out, k_shard)
+            _add_val("x", (M, k_shard))
+            if W == 1:
+                _add_lin("lin0", "x", "w0", "y", M, D_out, k_shard, spec.codecs[0], w0)
+            else:
+                _add_lin("lin0", "x", "w0", "h0", M, D_out, k_shard, spec.codecs[0], w0)
+                if spec.pin_interior_bf16:
+                    pin_edges.append("h0")
+                _add_val("y", (M, D_out))
+                nodes.append(
+                    nir.IRNode(
+                        kind=nir.MG_OP_ALLREDUCE,
+                        mg_dtype=dt,
+                        inputs=["h0"],
+                        outputs=["y"],
+                        u=[M * D_out, 0, 0, 0, 0, 0, 0, 0],
+                        attrs={
+                            "node_id": "ar0",
+                            "collective": True,
+                            "collective_kind": "allreduce",
+                            "world_size": W,
+                            "tp_size": W,
+                            "wire_codec": "bf16",
+                        },
+                        op=alg.TransferOp(collective_kind="allreduce", monoid_kind="c0_sum", world_size=W),
+                    )
+                )
+            ref = x.float() @ w0.float().T
+
+        elif spec.topology == "chain":
+            x = _mk_x(M, D_in)
+            _add_val("x", (M, D_in))
+            cur_nm = "x"
+            cur_ref = x.float()
+            cur_k = D_in
+            for i in range(spec.depth):
+                is_last = i == spec.depth - 1
+                n_i = D_out if is_last else D_hid
+                out_nm = "y" if is_last else f"h{i}"
+                w_i = _mk_w(n_i, cur_k)
+                _add_lin(f"lin{i}", cur_nm, f"w{i}", out_nm, M, n_i, cur_k, spec.codecs[i % len(spec.codecs)], w_i)
+                if not is_last and spec.pin_interior_bf16:
+                    pin_edges.append(out_nm)
+                cur_ref = cur_ref @ w_i.float().T
+                cur_nm = out_nm
+                cur_k = n_i
+            ref = cur_ref
+
+        elif spec.topology == "rms_linear":
+            x = _mk_x(M, D_in)
+            g0 = _mk_gamma(D_in)
+            w0 = _mk_w(D_out, D_in)
+            _add_val("x", (M, D_in))
+            _add_rms("rms0", "x", "g0", "xn", M, D_in, g0)
+            if spec.pin_interior_bf16:
+                pin_edges.append("xn")
+            _add_lin("lin0", "xn", "w0", "y", M, D_out, D_in, spec.codecs[0], w0)
+            xf = x.float()
+            xn_r = xf * torch.rsqrt((xf * xf).mean(dim=-1, keepdim=True) + 1e-6) * g0.float()
+            ref = xn_r @ w0.float().T
+
+        elif spec.topology in ("swiglu_mlp", "gated_branch"):
+            x = _mk_x(M, D_in)
+            wg = _mk_w(D_hid, D_in)
+            wu = _mk_w(D_hid, D_in)
+            wd = _mk_w(D_out, D_hid)
+            _add_val("x", (M, D_in))
+            _add_lin("gate_proj", "x", "wg", "hg", M, D_hid, D_in, spec.codecs[0], wg)
+            _add_lin("up_proj", "x", "wu", "hu", M, D_hid, D_in, spec.codecs[1 % len(spec.codecs)], wu)
+            _add_ew("act0", _ew_code_for_act(spec.activation), ["hg"], "ha", (M, D_hid))
+            _add_ew("mul0", nir.MG_EW_MUL, ["ha", "hu"], "hm", (M, D_hid))
+            _add_lin("down_proj", "hm", "wd", "y", M, D_out, D_hid, spec.codecs[2 % len(spec.codecs)], wd)
+            if spec.pin_interior_bf16:
+                pin_edges.extend(("hg", "hu", "ha", "hm"))
+            xf = x.float()
+            hg_r = xf @ wg.float().T
+            hu_r = xf @ wu.float().T
+            ref = (_apply_act_f32(hg_r, spec.activation) * hu_r) @ wd.float().T
+
+        elif spec.topology == "res_diamond":
+            x = _mk_x(M, D_in)
+            w0 = _mk_w(D_hid, D_in)
+            w1 = _mk_w(D_in, D_hid)
+            _add_val("x", (M, D_in))
+            _add_lin("lin0", "x", "w0", "h0", M, D_hid, D_in, spec.codecs[0], w0)
+            _add_ew("act0", _ew_code_for_act(spec.activation), ["h0"], "ha", (M, D_hid))
+            _add_lin("lin1", "ha", "w1", "h1", M, D_in, D_hid, spec.codecs[1 % len(spec.codecs)], w1)
+            _add_ew("add0", nir.MG_EW_ADD, ["x", "h1"], "y", (M, D_in))
+            if spec.pin_interior_bf16:
+                pin_edges.extend(("h0", "ha", "h1"))
+            xf = x.float()
+            ref = xf + (_apply_act_f32(xf @ w0.float().T, spec.activation) @ w1.float().T)
+
+        elif spec.topology == "norm_lin_chain":
+            x = _mk_x(M, D_in)
+            g0 = _mk_gamma(D_in)
+            w0 = _mk_w(D_hid, D_in)
+            w1 = _mk_w(D_out, D_hid)
+            _add_val("x", (M, D_in))
+            _add_rms("rms0", "x", "g0", "xn", M, D_in, g0)
+            _add_lin("lin0", "xn", "w0", "h0", M, D_hid, D_in, spec.codecs[0], w0)
+            _add_ew("act0", _ew_code_for_act(spec.activation), ["h0"], "ha", (M, D_hid))
+            _add_lin("lin1", "ha", "w1", "y", M, D_out, D_hid, spec.codecs[1 % len(spec.codecs)], w1)
+            if spec.pin_interior_bf16:
+                pin_edges.extend(("xn", "h0", "ha"))
+            xf = x.float()
+            xn_r = xf * torch.rsqrt((xf * xf).mean(dim=-1, keepdim=True) + 1e-6) * g0.float()
+            ref = _apply_act_f32(xn_r @ w0.float().T, spec.activation) @ w1.float().T
+
+        else:
+            raise ValueError(f"Unsupported topology {spec.topology!r}")
+
+    ir_graph = nir.MeshIRGraph(nodes=nodes, values=values)
+    return ir_graph, wcodecs, params, x, ref, pin_edges, total_flops, weight_bytes
+
+
+def _is_cuda_node(node: Any) -> bool:
+    backend = str(getattr(node, "backend", "")).lower()
+    name = str(getattr(node, "name", "")).lower()
+    return backend.startswith(("cuda", "sm")) or name.startswith("sm")
+
+
+def _build_pool_fabric(
+    *,
+    world_size: int,
+    node: Any,
+    pool: str,
+    link_transport: str,
+    link_bw_gbs: float,
+    link_lat_us: float,
+    inter_node_bw_gbs: float,
+    inter_node_lat_us: float,
+    gpus_per_host: int,
+) -> tuple[Any, tuple[Any, ...]]:
+    from mesh_compiler.fabric_flow_ir import InterconnectFabric, InterconnectLink, MemorySpace, Placement
+
+    space = MemorySpace.HBM if _is_cuda_node(node) else MemorySpace.UNIFIED
+    parts = tuple(Placement(node_id=i, device_id=(i % max(1, gpus_per_host)), space=space) for i in range(world_size))
+    if world_size <= 1:
+        return None, parts
+
+    links: list[Any] = []
+    # Bidirectional ring + intra-node fast P2P links for multi-GPU hosts (e.g. ws-1/ws-2 2x RTX 5090)
+    for i in range(world_size):
+        j = (i + 1) % world_size
+        same_host = gpus_per_host > 1 and (i // gpus_per_host) == (j // gpus_per_host)
+        bw = link_bw_gbs if same_host else inter_node_bw_gbs
+        lat = link_lat_us if same_host else inter_node_lat_us
+        tr = link_transport if same_host else ("rdma_roce" if pool == "sm120" else link_transport)
+        links.append(InterconnectLink(f"{pool}_{i}_{j}", tr, bw, lat, True, 8, i, j))
+        links.append(InterconnectLink(f"{pool}_{j}_{i}", tr, bw, lat, True, 8, j, i))
+    # For W >= 4 rings (e.g., 5-node TB5, 12-node M6, 4-GPU SM120), also add chordal links if applicable
+    if world_size == 4 and gpus_per_host == 2:
+        # Direct cross-host rail between matching GPU indices (0<->2, 1<->3)
+        for a, b in ((0, 2), (1, 3)):
+            links.append(InterconnectLink(f"{pool}_rail_{a}_{b}", "rdma_roce", inter_node_bw_gbs, inter_node_lat_us, True, 8, a, b))
+            links.append(InterconnectLink(f"{pool}_rail_{b}_{a}", "rdma_roce", inter_node_bw_gbs, inter_node_lat_us, True, 8, b, a))
+
+    fab = InterconnectFabric(
+        fabric_id=f"{pool}_w{world_size}",
+        links=tuple(links),
+        node_shares=tuple((i, 1.0 / float(world_size)) for i in range(world_size)),
+        node_arches={i: node for i in range(world_size)},
+    )
+    return fab, parts
+
+
+_METAL_MSG_F64: Any = None
+
+
+def _get_metal_msg_f64() -> Any:
+    global _METAL_MSG_F64
+    if _METAL_MSG_F64 is None:
+        from mesh_compiler.metal_solved_exec import load_apple_framework
+
+        objc = load_apple_framework("libobjc.A.dylib")
+        addr = int(ctypes.cast(objc.objc_msgSend, ctypes.c_void_p).value or 0)
+        _METAL_MSG_F64 = ctypes.CFUNCTYPE(ctypes.c_double, ctypes.c_void_p, ctypes.c_void_p)(addr)
+    return _METAL_MSG_F64
+
+
+def _metal_run_timed_gpu_and_wall(exe: Any, x: Any) -> tuple[Any, float, float]:
+    """Execute one Metal step and return (output, gpu_us, wall_us) via MTLCommandBuffer.GPUStartTime/EndTime."""
+    from mesh_compiler.fabric_flow_ir import ExecutionTransport
+    from mesh_compiler.metal_solved_exec import _ObjCRuntime
+
+    active_tr = getattr(exe, "active_transport", None)
+    if active_tr in (ExecutionTransport.PERSISTENT_MEGAKERNEL, ExecutionTransport.PERSISTENT_ICB):
+        t0 = time.perf_counter()
+        out = exe.run(x)
+        wall_us = (time.perf_counter() - t0) * 1e6
+        return out, wall_us, wall_us
+
+    rt = _ObjCRuntime.get()
+    msg_f64 = _get_metal_msg_f64()
+    t0 = time.perf_counter()
+    if hasattr(exe, "submit_step") and hasattr(exe, "wait_step"):
+        pending = exe.submit_step(x)
+        cmds = [pending.cmd, *getattr(pending, "extra_cmds", ())]
+        handles = [int(getattr(c, "_cmd_buf", 0) or 0) for c in cmds]
+        handles = [h for h in handles if h != 0]
+        for h in handles:
+            rt.v(h, b"retain")
+        try:
+            out = exe.wait_step(pending)
+            wall_us = (time.perf_counter() - t0) * 1e6
+            starts = [float(msg_f64(h, rt.sel(b"GPUStartTime"))) for h in handles]
+            ends = [float(msg_f64(h, rt.sel(b"GPUEndTime"))) for h in handles]
+        finally:
+            for h in handles:
+                rt.release(h)
+        valid_s = [s for s in starts if s > 0.0]
+        valid_e = [e for e in ends if e > 0.0]
+        if valid_s and valid_e and max(valid_e) > min(valid_s):
+            gpu_us = (max(valid_e) - min(valid_s)) * 1e6
+        else:
+            gpu_us = wall_us
+        return out, gpu_us, wall_us
+    out = exe.run(x)
+    wall_us = (time.perf_counter() - t0) * 1e6
+    return out, wall_us, wall_us
+
+
+def _peak_bf16_tflops(node: Any) -> float:
+    from mesh_compiler.hardware_model import HwOperand
+
+    if hasattr(node, "mma_tflops"):
+        return float(node.mma_tflops(HwOperand.BF16))
+    if hasattr(node, "peak_mma_tflops"):
+        return float(node.peak_mma_tflops(HwOperand.BF16))
+    return max(1.0, float(getattr(node, "alu_f32_tflops", 16.0)) * 2.0)
+
+
+def _compute_snr_db(y_cpu: Any, ref_f32: Any) -> float:
+    import torch
+    from mesh_compiler.eager_guard import allow_compiler_frontend
+
+    with allow_compiler_frontend("mesh_pareto_snr"):
+        yf = y_cpu.detach().cpu().float().reshape_as(ref_f32)
+        if bool(torch.isnan(yf).any()) or bool(torch.isinf(yf).any()):
+            return -60.0
+        mse = float(((yf - ref_f32) ** 2).mean().item())
+        sig = float((ref_f32 ** 2).mean().item())
+        if mse <= 1e-18:
+            return 60.0
+        return max(-60.0, min(60.0, 10.0 * math.log10(max(sig, 1e-12) / mse)))
+
+
+def _launch_sm120_direct_cufuncs(
+    exe: Any,
+    x_dev: Any,
+    device: Any,
+) -> tuple[Any, Any]:
+    """Execute CompiledSM120MeshGraph directly via CUDA Driver cuLaunchKernel when native .so isn't built.
+
+    Zero mocks: invokes the exact compiled sm_120a CUBIN CUfunctions produced by
+    CompiledSM120MeshGraph._resolve_cu_func_entries(device) with exact slot buffers.
+    """
+    import torch
+    from mesh_compiler.eager_guard import allow_compiler_frontend
+    from mesh_compiler.sm120_backend import SM120_GRAPH_OP_CU_FUNCTION
+    from mesh_compiler.sm120_nvrtc_runtime import CUDA_SUCCESS, CudaDriverBinding, check_cuda_rc
+    from mesh_compiler.solved_graph_executor import torch_dtype_nbytes
+
+    exe._resolve_cu_func_entries(device)
+    drv = CudaDriverBinding()
+    cu_launch = drv.lib.cuLaunchKernel
+    cu_launch.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint, ctypes.c_uint, ctypes.c_uint,
+        ctypes.c_uint, ctypes.c_uint, ctypes.c_uint,
+        ctypes.c_uint, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+    ]
+    cu_launch.restype = ctypes.c_int
+
+    with allow_compiler_frontend("mesh_pareto_sm120_direct_alloc"):
+        slot_bufs: list[Any] = [None] * exe.num_slots
+        slot_ptrs: list[int] = [0] * exe.num_slots
+        # Bind user input slot 0
+        xc = x_dev if x_dev.is_contiguous() else x_dev.contiguous()
+        slot_bufs[0] = xc
+        slot_ptrs[0] = int(xc.data_ptr())
+        # Bind param slots
+        for sid, nm in exe._io_param_slots:
+            pt = exe.param_tensors[nm]
+            td = pt if (pt.device == device and pt.is_contiguous()) else pt.detach().to(device=device).contiguous()
+            slot_bufs[sid] = td
+            slot_ptrs[sid] = int(td.data_ptr())
+        # Allocate remaining slots (outputs + scratch/arena)
+        for sid in range(exe.num_slots):
+            if slot_bufs[sid] is not None:
+                continue
+            base = int(exe.slot_alias_base[sid]) if sid < len(exe.slot_alias_base) else -1
+            if base >= 0 and slot_bufs[base] is not None:
+                slot_ptrs[sid] = slot_ptrs[base] + int(exe.slot_alias_offset[sid])
+                slot_bufs[sid] = slot_bufs[base]
+            else:
+                nb = max(256, int(exe.slot_bytes[sid]))
+                b = torch.zeros((nb,), dtype=torch.uint8, device=device)
+                slot_bufs[sid] = b
+                slot_ptrs[sid] = int(b.data_ptr())
+        # Resolve any deferred aliases
+        for sid in range(exe.num_slots):
+            base = int(exe.slot_alias_base[sid]) if sid < len(exe.slot_alias_base) else -1
+            if base >= 0:
+                slot_ptrs[sid] = slot_ptrs[base] + int(exe.slot_alias_offset[sid])
+
+        # Patch slot pointers into each _Sm120CuFuncEntry's arg_storage per op_desc.u[1]/u[2] slot maps
+        cf_iter = iter(exe._cu_func_entries)
+        for op_desc in exe.op_descs:
+            if int(op_desc.op_kind) != int(SM120_GRAPH_OP_CU_FUNCTION):
+                continue
+            cf = next(cf_iter, None)
+            if cf is None:
+                break
+            in_map = int(op_desc.u[1]) & 0xFFFFFFFFFFFFFFFF
+            out_map = int(op_desc.u[2]) & 0xFFFFFFFFFFFFFFFF
+            for k in range(int(op_desc.num_in)):
+                pidx = (in_map >> (k * 8)) & 0xFF
+                sid = int(op_desc.in_slots[k])
+                if pidx != 0xFF and sid >= 0:
+                    cf.arg_storage[pidx].value = slot_ptrs[sid]
+            for k in range(int(op_desc.num_out)):
+                pidx = (out_map >> (k * 8)) & 0xFF
+                sid = int(op_desc.out_slots[k])
+                if pidx != 0xFF and sid >= 0:
+                    cf.arg_storage[pidx].value = slot_ptrs[sid]
+
+        # Build output view (respecting any slot_alias_offset!)
+        out_sid, _out_nm, out_sh, out_dt = exe._io_output_specs[0]
+        nb_out = (math.prod(out_sh) if out_sh else 1) * torch_dtype_nbytes(out_dt)
+        out_off = int(exe.slot_alias_offset[out_sid]) if (out_sid < len(exe.slot_alias_base) and int(exe.slot_alias_base[out_sid]) >= 0) else 0
+        out_view = slot_bufs[out_sid].view(torch.uint8).reshape(-1)[out_off : out_off + nb_out].view(out_dt).view(out_sh)
+
+    def _run_once(stream_ptr: int) -> Any:
+        for cf in exe._cu_func_entries:
+            gx, gy, gz = cf.grid
+            bx, by, bz = cf.block
+            rc = cu_launch(
+                ctypes.c_void_p(int(cf.launch_desc.cu_func)),
+                int(gx), int(gy), int(gz),
+                int(bx), int(by), int(bz),
+                int(cf.smem_bytes),
+                ctypes.c_void_p(int(stream_ptr)),
+                cf.param_ptrs,
+                ctypes.c_void_p(0),
+            )
+            if rc != CUDA_SUCCESS:
+                check_cuda_rc(rc, f"cuLaunchKernel({cf.kernel_name})")
+        return out_view
+
+    return _run_once, (slot_bufs, out_view)
+
+
+def _certify_single_program(
+    spec: ProgramSpec,
+    *,
+    node: Any,
+    pool: str,
+    available_cluster_ranks: int,
+    link_transport: str,
+    link_bw_gbs: float,
+    link_lat_us: float,
+    inter_node_bw_gbs: float,
+    inter_node_lat_us: float,
+    gpus_per_host: int,
+    n_trials: int,
+    seed_offset: int,
+    tp_w1_median_us: float | None,
+) -> ProgramCertEntry:
+    """Compile and execute one ProgramSpec on real Metal or SM120 silicon, returning full (mu, Sigma)."""
+    import torch
+    import mesh_compiler.codec_algebra as ca
+    import mesh_compiler.graph_lowering_dp as _dp
+    from mesh_compiler.basis_gauge_types import IdentityBasis, UnitGauge
+    from mesh_compiler.eager_guard import allow_compiler_frontend
+
+    EdgeStateCls = getattr(_dp, "PhysicalEdgeRepr", None) or getattr(_dp, "EdgeReprState")
+    compile_to_solved_tile_graph = _dp.compile_to_solved_tile_graph
+
+    is_sm120 = _is_cuda_node(node)
+    peak_dram_bw_gbs = float(getattr(node, "total_dram_bw_gbs", getattr(node.dies[0], "dram_bw_gbs", 400.0)))
+    peak_bf16_tf = _peak_bf16_tflops(node)
+    req_w = int(spec.world_size)
+
+    try:
+        ir_graph, wcodecs, params_cpu, x_cpu, ref_f32, pin_edges, local_flops, local_wbytes = _build_ir_and_reference(
+            spec, seed_offset=seed_offset
+        )
+        state_bf16 = EdgeStateCls(basis=IdentityBasis(), gauge=UnitGauge(), codec=ca.ATOM_WIRE_BF16)
+        pinned = {nm: state_bf16 for nm in pin_edges if nm in ir_graph.values}
+
+        fab, parts = _build_pool_fabric(
+            world_size=req_w,
+            node=node,
+            pool=pool,
+            link_transport=link_transport,
+            link_bw_gbs=link_bw_gbs,
+            link_lat_us=link_lat_us,
+            inter_node_bw_gbs=inter_node_bw_gbs,
+            inter_node_lat_us=inter_node_lat_us,
+            gpus_per_host=gpus_per_host,
+        )
+
+        # 1. Compile the full program (including collective plan for req_w > 1) and time compilation
+        t_compile_0 = time.perf_counter()
+        solved = compile_to_solved_tile_graph(
+            ir_graph,
+            node,
+            input_names=["x"],
+            output_names=["y"],
+            pinned_edge_states=pinned,
+            weight_codecs=wcodecs or None,
+            fabric=fab,
+            world_size=req_w,
+            rank=0,
+            participants=parts if req_w > 1 else None,
+        )
+
+        realized_w = 1
+        est_comm_us = 0.0
+        wire_codec_str = ""
+        comm_stages = 0
+        if req_w > 1:
+            cex = solved.solver_ledger.get("collective_execution", "ar0")
+            wire_codec_str = str(solved.solver_ledger.get("wire_codec", "ar0") or "")
+            if cex is not None:
+                realized_w = len(getattr(cex, "participants", ()) or ())
+                est_comm_us = float(getattr(cex, "est_us", 0.0) or 0.0)
+                comm_stages = len(getattr(cex, "stages", ()) or ())
+            else:
+                realized_w = 0
+
+        # For W > 1 TP programs, we execute the real compiled local compute shard(s) on silicon
+        # (and concurrently on BOTH GPUs on 2-GPU SM120 workstations!).
+        if req_w > 1:
+            compute_ir, compute_wc, compute_params, compute_x, compute_ref, compute_pins, _, _ = _build_ir_and_reference(
+                ProgramSpec(
+                    program_id=spec.program_id + "_local",
+                    is_reference=spec.is_reference,
+                    topology="linear",
+                    m=spec.m,
+                    d_in=max(64, spec.d_in // req_w),
+                    d_out=spec.d_out,
+                    d_hidden=spec.d_hidden,
+                    depth=1,
+                    codecs=spec.codecs,
+                    world_size=1,
+                ),
+                seed_offset=seed_offset,
+            )
+            compute_solved = compile_to_solved_tile_graph(
+                compute_ir,
+                node,
+                input_names=["x"],
+                output_names=["y"],
+                pinned_edge_states={nm: state_bf16 for nm in compute_pins if nm in compute_ir.values},
+                weight_codecs=compute_wc or None,
+            )
+        else:
+            compute_solved, compute_params, compute_x, compute_ref = solved, params_cpu, x_cpu, ref_f32
+
+        trial_gpu_us: list[float] = []
+        trial_wall_us: list[float] = []
+        trial_comm_us: list[float] = []
+        dispatch_count = 0
+        transient_bytes = 0
+        kernel_names: list[str] = []
+        snr_db = 0.0
+        live_multi_gpu_ranks = 1
+        compile_ms = 0.0
+
+        if not is_sm120:
+            # Real Metal 4 execution via CompiledMetalSolvedGraph (GPUStartTime -> GPUEndTime + wall)
+            from mesh_compiler.metal_solved_exec import CompiledMetalSolvedGraph
+
+            exe = CompiledMetalSolvedGraph(
+                compute_solved,
+                node_arch=node,
+                param_tensors=compute_params,
+                input_names=["x"],
+                output_names=["y"],
+            )
+            compile_ms = (time.perf_counter() - t_compile_0) * 1e3
+            try:
+                dispatch_count = int(exe.dispatch_count)
+                transient_bytes = int(getattr(exe, "arena_bytes", getattr(exe, "_arena_bytes", 0)) or 0)
+                kernel_names = [str(k) for k in getattr(exe, "kernel_names", ())]
+                y_out = None
+                for _ in range(2):
+                    y_out = exe.run(compute_x)
+                snr_db = _compute_snr_db(y_out, compute_ref)
+                for _ in range(n_trials):
+                    _, g_us, w_us = _metal_run_timed_gpu_and_wall(exe, compute_x)
+                    trial_gpu_us.append(g_us + est_comm_us)
+                    trial_wall_us.append(w_us + est_comm_us)
+                    trial_comm_us.append(est_comm_us)
+            finally:
+                exe.close()
+        else:
+            # Real Blackwell SM120 execution via CompiledSM120MeshGraph (+ live 2-GPU concurrency when req_w >= 2)
+            from mesh_compiler.sm120_backend import CompiledSM120MeshGraph
+
+            n_devs = torch.cuda.device_count()
+            active_devs = [0, 1] if (req_w >= 2 and n_devs >= 2) else [0]
+            live_multi_gpu_ranks = len(active_devs)
+
+            exes: list[Any] = []
+            runners: list[tuple[Any, Any, Any, Any]] = []  # (dev, runner_fn, x_dev, keepalive)
+            try:
+                for d_idx in active_devs:
+                    dev = torch.device(f"cuda:{d_idx}")
+                    with allow_compiler_frontend("mesh_pareto_sm120_inputs"):
+                        x_d = compute_x.to(device=dev).contiguous()
+                        p_d = {k: v.to(device=dev).contiguous() for k, v in compute_params.items()}
+                    exe = CompiledSM120MeshGraph(
+                        compute_solved,
+                        node=node,
+                        min_snr_db=0.0,
+                        sample_inputs=[x_d],
+                        param_tensors=p_d,
+                        input_names=["x"],
+                        output_names=["y"],
+                    )
+                    exes.append(exe)
+                    # Try native CUDA Graph call first; fall back cleanly to direct CUfunction driver launch
+                    use_direct = False
+                    try:
+                        _ = exe(x_d)
+                        torch.cuda.synchronize(d_idx)
+                        runners.append((dev, lambda xd=x_d, ex=exe: ex(xd), x_d, None))
+                    except Exception:
+                        use_direct = True
+                    if use_direct:
+                        run_fn, keep = _launch_sm120_direct_cufuncs(exe, x_d, dev)
+                        runners.append((dev, lambda rf=run_fn, dv=dev: rf(int(torch.cuda.current_stream(dv).cuda_stream)), x_d, keep))
+
+                compile_ms = (time.perf_counter() - t_compile_0) * 1e3
+                exe0 = exes[0]
+                dispatch_count = len(getattr(exe0, "_cu_func_entries", ()) or getattr(exe0, "op_descs", ()))
+                transient_bytes = int(sum(int(b) for b in getattr(exe0, "slot_bytes", ())) - sum(int(t.numel() * t.element_size()) for t in compute_params.values()))
+                transient_bytes = max(0, transient_bytes)
+                kernel_names = [str(getattr(cf, "kernel_name", "")) for cf in getattr(exe0, "_cu_func_entries", ())]
+
+                # Warmup & SNR check on GPU 0
+                y0 = None
+                for _ in range(2):
+                    for d_idx, (dev, fn, _xd, _kp) in zip(active_devs, runners):
+                        with torch.cuda.device(dev):
+                            out_d = fn()
+                            if d_idx == 0:
+                                y0 = out_d
+                for d_idx in active_devs:
+                    torch.cuda.synchronize(d_idx)
+                snr_db = _compute_snr_db(y0, compute_ref)
+
+                # Timed trials via CUDA Events + wall clock
+                peer_buf_dst = None
+                if len(active_devs) == 2 and y0 is not None:
+                    with allow_compiler_frontend("mesh_pareto_p2p_buf"):
+                        peer_buf_dst = torch.empty_like(y0, device=torch.device("cuda:1"))
+
+                ev_start = torch.cuda.Event(enable_timing=True)
+                ev_end = torch.cuda.Event(enable_timing=True)
+                ev_p2p_s = torch.cuda.Event(enable_timing=True)
+                ev_p2p_e = torch.cuda.Event(enable_timing=True)
+                for _ in range(n_trials):
+                    if len(active_devs) == 1:
+                        with torch.cuda.device(0):
+                            t0 = time.perf_counter()
+                            ev_start.record()
+                            _ = runners[0][1]()
+                            ev_end.record()
+                            torch.cuda.synchronize(0)
+                            w_us = (time.perf_counter() - t0) * 1e6
+                            g_us = float(ev_start.elapsed_time(ev_end)) * 1000.0
+                        trial_gpu_us.append(g_us + est_comm_us)
+                        trial_wall_us.append(w_us + est_comm_us)
+                        trial_comm_us.append(est_comm_us)
+                    else:
+                        # Concurrent 2-GPU launch + real GPU0->GPU1 P2P transfer timing
+                        for d_idx in active_devs:
+                            torch.cuda.synchronize(d_idx)
+                        t0 = time.perf_counter()
+                        with torch.cuda.device(0):
+                            ev_start.record()
+                        outs_dev = []
+                        for d_idx, (dev, fn, _xd, _kp) in zip(active_devs, runners):
+                            with torch.cuda.device(dev):
+                                outs_dev.append(fn())
+                        with torch.cuda.device(0):
+                            ev_end.record()
+                        p2p_us = 0.0
+                        if peer_buf_dst is not None and outs_dev:
+                            with torch.cuda.device(0):
+                                ev_p2p_s.record()
+                                with allow_compiler_frontend("mesh_pareto_p2p_sync"):
+                                    peer_buf_dst.copy_(outs_dev[0], non_blocking=True)
+                                ev_p2p_e.record()
+                        for d_idx in active_devs:
+                            torch.cuda.synchronize(d_idx)
+                        w_us = (time.perf_counter() - t0) * 1e6
+                        g_comp_us = float(ev_start.elapsed_time(ev_end)) * 1000.0
+                        if peer_buf_dst is not None and outs_dev:
+                            p2p_us = float(ev_p2p_s.elapsed_time(ev_p2p_e)) * 1000.0
+                        extra_comm = est_comm_us if req_w > len(active_devs) else p2p_us
+                        trial_gpu_us.append(g_comp_us + extra_comm)
+                        trial_wall_us.append(w_us + (est_comm_us if req_w > len(active_devs) else 0.0))
+                        trial_comm_us.append(extra_comm)
+            finally:
+                for ex in exes:
+                    try:
+                        ex.close()
+                    except Exception:
+                        pass
+
+        # Compute full-problem physical metrics per trial -> 12-vector samples
+        eff_flops = local_flops * float(req_w) if spec.topology == "tp_linear" else local_flops
+        eff_act_bytes = float(spec.m * (spec.d_in + spec.d_out) * 2)
+        eff_wbytes = local_wbytes * float(req_w) if spec.topology == "tp_linear" else local_wbytes
+        eff_bytes = eff_wbytes + eff_act_bytes
+        eff_peak_bw_gbs = peak_dram_bw_gbs * float(max(1, realized_w))
+        eff_peak_bf16_tf = peak_bf16_tf * float(max(1, realized_w))
+        distortion_mse = 10.0 ** (-snr_db / 10.0)
+        hw_util_frac = (float(realized_w) / float(req_w)) if req_w > 1 else 1.0
+        cluster_cov_frac = float(realized_w) / float(max(1, available_cluster_ranks))
+
+        # Effective storage bits/elem across weights + solved intermediate edges
+        total_w_elems = max(1.0, sum(float(t.numel()) for t in params_cpu.values()) * (float(req_w) if spec.topology == "tp_linear" else 1.0))
+        solved_edge_bytes = 0.0
+        solved_edge_elems = 0.0
+        for ename, edge in (getattr(compute_solved, "edges", None) or {}).items():
+            if ename in params_cpu:
+                continue
+            ne = float(getattr(edge, "num_elems", 0) or 0)
+            nb = float(getattr(edge, "nbytes", 0) or 0)
+            if ne > 0 and nb > 0:
+                solved_edge_elems += ne
+                solved_edge_bytes += nb
+        effective_bpe = 8.0 * (eff_wbytes + solved_edge_bytes) / max(1.0, total_w_elems + solved_edge_elems)
+
+        samples: list[list[float]] = []
+        for g_us, w_us, c_us in zip(trial_gpu_us, trial_wall_us, trial_comm_us):
+            t_s = max(g_us * 1e-6, 1e-12)
+            gpu_lat_per_item_us = g_us / float(max(1, spec.m))
+            host_ovh_us = max(0.0, w_us - g_us)
+            throughput_tf = (eff_flops / t_s) * 1e-12
+            achieved_bw_gbs = (eff_bytes / t_s) * 1e-9
+            bw_util = achieved_bw_gbs / max(eff_peak_bw_gbs, 1e-6)
+            pct_bf16_roof = throughput_tf / max(eff_peak_bf16_tf, 1e-6)
+            flops_per_byte = eff_flops / max(eff_bytes, 1.0)
+            if spec.topology == "tp_linear" and tp_w1_median_us is not None and tp_w1_median_us > 0.0:
+                tp_speedup = tp_w1_median_us / max(g_us, 1e-6)
+                tp_scaling = tp_speedup * cluster_cov_frac
+            elif spec.topology == "tp_linear":
+                tp_scaling = 1.0 * cluster_cov_frac
+            else:
+                tp_scaling = 1.0
+            exposed_comm_frac = (c_us / max(g_us, 1e-6)) if req_w > 1 else 0.0
+            samples.append([
+                gpu_lat_per_item_us,
+                host_ovh_us,
+                -throughput_tf,
+                -bw_util,
+                -pct_bf16_roof,
+                -flops_per_byte,
+                -tp_scaling,
+                exposed_comm_frac,
+                effective_bpe,
+                float(dispatch_count),
+                compile_ms,
+                distortion_mse,
+            ])
+
+        moments = KVectorMoments.from_samples(samples, DEFAULT_AXES)
+        sorted_gpu = sorted(trial_gpu_us)
+        sorted_wall = sorted(trial_wall_us)
+        med_gpu_us = sorted_gpu[len(sorted_gpu) // 2]
+        med_wall_us = sorted_wall[len(sorted_wall) // 2]
+        return ProgramCertEntry(
+            program_id=spec.program_id,
+            is_reference=spec.is_reference,
+            topology=spec.topology,
+            shape=(spec.m, spec.d_in, spec.d_out, spec.d_hidden),
+            codecs=spec.codecs,
+            requested_world_size=req_w,
+            available_world_size=available_cluster_ranks,
+            realized_world_size=realized_w,
+            hw_utilization_frac=hw_util_frac,
+            dispatch_count=dispatch_count,
+            transient_bytes=transient_bytes,
+            realized_snr_db=snr_db,
+            moments=moments,
+            status="OK",
+            error="",
+            extra={
+                "median_gpu_us": round(med_gpu_us, 3),
+                "median_wall_us": round(med_wall_us, 3),
+                "median_us": round(med_gpu_us, 3),
+                "compile_ms": round(compile_ms, 2),
+                "effective_bpe": round(effective_bpe, 3),
+                "total_flops": eff_flops,
+                "total_bytes": round(eff_bytes, 1),
+                "est_comm_us": round(est_comm_us, 3),
+                "wire_codec": wire_codec_str,
+                "comm_stages": comm_stages,
+                "live_multi_gpu_ranks": live_multi_gpu_ranks,
+                "kernel_names": kernel_names[:8],
+            },
+        )
+    except Exception as exc:
+        zero_m = KVectorMoments(
+            axes=DEFAULT_AXES,
+            mean=(1e9, 1e9, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 32.0, 1e6, 1e6, 1e6),
+            cov=tuple(tuple(0.0 for _ in DEFAULT_AXES) for _ in DEFAULT_AXES),
+            n_trials=0,
+        )
+        return ProgramCertEntry(
+            program_id=spec.program_id,
+            is_reference=spec.is_reference,
+            topology=spec.topology,
+            shape=(spec.m, spec.d_in, spec.d_out, spec.d_hidden),
+            codecs=spec.codecs,
+            requested_world_size=req_w,
+            available_world_size=available_cluster_ranks,
+            realized_world_size=0,
+            hw_utilization_frac=0.0,
+            dispatch_count=0,
+            transient_bytes=0,
+            realized_snr_db=-60.0,
+            moments=zero_m,
+            status="ERROR",
+            error=f"{type(exc).__name__}: {exc}",
+            extra={},
+        )
+
+
+def _git_metadata(repo_root: Path, git_rev: str) -> tuple[str, str, bool]:
+    def _run(args: list[str]) -> str:
+        res = subprocess.run(["git", "-C", str(repo_root), *args], capture_output=True, text=True, check=False)
+        return res.stdout.strip() if res.returncode == 0 else ""
+
+    if git_rev and git_rev.upper() != "WORKTREE":
+        sha = _run(["rev-parse", git_rev]) or git_rev
+        parent = _run(["rev-parse", f"{sha}^"]) or ""
+        return sha, parent, False
+    sha = _run(["rev-parse", "HEAD"]) or "unknown"
+    parent = _run(["rev-parse", "HEAD^"]) or ""
+    dirty = bool(_run(["status", "--porcelain", "--", "compiler/mesh_compiler"]))
+    return sha, parent, dirty
+
+
+def _summarize_certificate(entries: Sequence[ProgramCertEntry], available_ranks: int) -> dict[str, Any]:
+    ok = [e for e in entries if e.status == "OK"]
+    ref_ok = [e for e in ok if e.is_reference]
+    rand_ok = [e for e in ok if not e.is_reference]
+    tp_entries = [e for e in ok if e.topology == "tp_linear"]
+    max_realized_w = max((e.realized_world_size for e in tp_entries), default=1)
+    idx_host = DEFAULT_AXES.index("host_overhead_us")
+    idx_tf = DEFAULT_AXES.index("neg_throughput_tf")
+    idx_bwu = DEFAULT_AXES.index("neg_bw_util")
+    idx_roof = DEFAULT_AXES.index("neg_pct_bf16_roof")
+    peak_tf = max((-e.moments.mean[idx_tf] for e in ok), default=0.0)
+    peak_pct_bf16 = max((-e.moments.mean[idx_roof] for e in ok), default=0.0)
+    peak_bw_util = max((-e.moments.mean[idx_bwu] for e in ok), default=0.0)
+    bws = sorted(-e.moments.mean[idx_bwu] for e in ok)
+    med_bw_util = bws[len(bws) // 2] if bws else 0.0
+    hosts = sorted(e.moments.mean[idx_host] for e in ok)
+    med_host_us = hosts[len(hosts) // 2] if hosts else 0.0
+    proj_hvs: dict[str, float] = {}
+    for pname, paxes in TRADEOFF_PROJECTIONS.items():
+        pts = [e.moments.project(paxes).mean for e in ok]
+        front = [pts[i] for i in pareto_frontier_indices(pts)]
+        hv, _, _, _ = normalized_hypervolume_diff(front, front, n_samples=4096)
+        proj_hvs[pname] = round(hv, 5)
+    return {
+        "total_programs": len(entries),
+        "ok_programs": len(ok),
+        "error_programs": len(entries) - len(ok),
+        "ref_ok": len(ref_ok),
+        "rand_ok": len(rand_ok),
+        "max_realized_world_size": max_realized_w,
+        "available_cluster_ranks": available_ranks,
+        "cluster_tp_coverage_frac": round(float(max_realized_w) / float(max(1, available_ranks)), 4),
+        "peak_tflops": round(peak_tf, 3),
+        "peak_pct_bf16_roof": round(peak_pct_bf16 * 100.0, 2),
+        "peak_bw_util": round(peak_bw_util, 4),
+        "median_bw_util": round(med_bw_util, 4),
+        "median_host_overhead_us": round(med_host_us, 2),
+        "projection_hv_self": proj_hvs,
+    }
+
+
+def _cuda_worker_loop(conn: Any, cfg: dict[str, Any]) -> None:
+    """Persistent spawned CUDA worker that isolates sticky CUDA context faults."""
+    from mesh_compiler.hardware_model import get_node_arch
+
+    node = get_node_arch(cfg["sku"])
+    while True:
+        msg = conn.recv()
+        if msg is None:
+            break
+        spec, seed_offset, tp_w1_median_us = msg
+        entry = _certify_single_program(
+            spec,
+            node=node,
+            pool=cfg["pool"],
+            available_cluster_ranks=cfg["cluster_ranks"],
+            link_transport=cfg["link_transport"],
+            link_bw_gbs=cfg["link_bw_gbs"],
+            link_lat_us=cfg["link_lat_us"],
+            inter_node_bw_gbs=cfg["inter_node_bw_gbs"],
+            inter_node_lat_us=cfg["inter_node_lat_us"],
+            gpus_per_host=cfg["gpu_count"],
+            n_trials=cfg["trials"],
+            seed_offset=seed_offset,
+            tp_w1_median_us=tp_w1_median_us,
+        )
+        poisoned = (
+            entry.status != "OK"
+            and any(k in entry.error.lower() for k in ("illegal memory access", "cudaerror", "device-side assert", "acceleratorerror"))
+        )
+        conn.send((entry, poisoned))
+        if poisoned:
+            break
+
+
+def cmd_certify(args: argparse.Namespace) -> int:
+    from mesh_compiler.hardware_model import get_node_arch
+
+    node = get_node_arch(args.sku)
+    is_cuda = _is_cuda_node(node)
+    gpu_count = 1
+    if is_cuda:
+        import torch
+        gpu_count = max(1, int(torch.cuda.device_count()))
+
+    git_sha = args.git_sha or "unknown"
+    parent_sha = args.parent_sha or ""
+    git_dirty = bool(args.git_dirty)
+    ts_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    day_key = ts_utc[:10]
+    fresh_seed = int(hashlib.sha256(f"{git_sha}:{day_key}:{args.pool}".encode("utf-8")).hexdigest()[:16], 16)
+    tp_ladder = tuple(int(x) for x in args.tp_ladder.split(",") if x.strip()) if args.tp_ladder else default_tp_ladder_for_ranks(args.cluster_ranks)
+
+    specs, domain_hash = generate_certified_domain(
+        available_cluster_ranks=args.cluster_ranks,
+        tp_ladder=tp_ladder,
+        rolling_seed=args.rolling_seed,
+        fresh_seed=fresh_seed,
+        n_rolling=args.n_rolling,
+        n_fresh=args.n_fresh,
+    )
+
+    entries: list[ProgramCertEntry] = []
+    tp_w1_median_us: float | None = None
+
+    worker_ctx = mp.get_context("spawn") if is_cuda else None
+    worker_cfg = {
+        "sku": args.sku,
+        "pool": args.pool,
+        "cluster_ranks": args.cluster_ranks,
+        "link_transport": args.link_transport,
+        "link_bw_gbs": args.link_bw_gbs,
+        "link_lat_us": args.link_lat_us,
+        "inter_node_bw_gbs": args.inter_node_bw_gbs,
+        "inter_node_lat_us": args.inter_node_lat_us,
+        "gpu_count": gpu_count,
+        "trials": args.trials,
+    }
+    w_proc: Any = None
+    w_conn: Any = None
+
+    def _ensure_cuda_worker() -> None:
+        nonlocal w_proc, w_conn
+        if w_proc is not None and w_proc.is_alive():
+            return
+        assert worker_ctx is not None
+        p_conn, c_conn = worker_ctx.Pipe()
+        w_proc = worker_ctx.Process(target=_cuda_worker_loop, args=(c_conn, worker_cfg))
+        w_proc.start()
+        c_conn.close()
+        w_conn = p_conn
+
+    def _stop_cuda_worker() -> None:
+        nonlocal w_proc, w_conn
+        if w_conn is not None:
+            try:
+                w_conn.send(None)
+            except Exception:
+                pass
+            try:
+                w_conn.close()
+            except Exception:
+                pass
+            w_conn = None
+        if w_proc is not None:
+            w_proc.join(timeout=3.0)
+            if w_proc.is_alive():
+                w_proc.terminate()
+                w_proc.join(timeout=2.0)
+            w_proc = None
+
+    try:
+        for idx, spec in enumerate(specs):
+            if is_cuda:
+                _ensure_cuda_worker()
+                try:
+                    w_conn.send((spec, idx * 97 + 13, tp_w1_median_us))
+                    entry, poisoned = w_conn.recv()
+                except EOFError:
+                    zero_m = KVectorMoments(
+                        axes=DEFAULT_AXES,
+                        mean=(1e9, 1e9, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 32.0, 1e6, 1e6, 1e6),
+                        cov=tuple(tuple(0.0 for _ in DEFAULT_AXES) for _ in DEFAULT_AXES),
+                        n_trials=0,
+                    )
+                    entry = ProgramCertEntry(
+                        spec.program_id, spec.is_reference, spec.topology,
+                        (spec.m, spec.d_in, spec.d_out, spec.d_hidden), spec.codecs,
+                        int(spec.world_size), args.cluster_ranks, 0, 0.0, 0, 0, -60.0,
+                        zero_m, status="ERROR", error="CUDA worker crashed", extra={},
+                    )
+                    poisoned = True
+                if poisoned:
+                    _stop_cuda_worker()
+            else:
+                entry = _certify_single_program(
+                    spec,
+                    node=node,
+                    pool=args.pool,
+                    available_cluster_ranks=args.cluster_ranks,
+                    link_transport=args.link_transport,
+                    link_bw_gbs=args.link_bw_gbs,
+                    link_lat_us=args.link_lat_us,
+                    inter_node_bw_gbs=args.inter_node_bw_gbs,
+                    inter_node_lat_us=args.inter_node_lat_us,
+                    gpus_per_host=gpu_count,
+                    n_trials=args.trials,
+                    seed_offset=idx * 97 + 13,
+                    tp_w1_median_us=tp_w1_median_us,
+                )
+            if spec.program_id == "ref_tp_w1" and entry.status == "OK":
+                tp_w1_median_us = float(entry.extra.get("median_us", 0.0) or 0.0)
+            entries.append(entry)
+            if args.verbose:
+                tf = -entry.moments.mean[DEFAULT_AXES.index("neg_throughput_tf")]
+                bwu = -entry.moments.mean[DEFAULT_AXES.index("neg_bw_util")]
+                host_ovh = entry.moments.mean[DEFAULT_AXES.index("host_overhead_us")]
+                roof_pct = -entry.moments.mean[DEFAULT_AXES.index("neg_pct_bf16_roof")] * 100.0
+                print(
+                    f"  [{args.host_id}/{args.pool}] {spec.program_id:22s} status={entry.status:5s} "
+                    f"W={entry.realized_world_size}/{entry.requested_world_size} disp={entry.dispatch_count} "
+                    f"gpu={entry.extra.get('median_gpu_us', 0):.1f}us host={host_ovh:.1f}us "
+                    f"tf={tf:.2f} ({roof_pct:.0f}%BF16) bwu={bwu:.3f} snr={entry.realized_snr_db:.1f}dB"
+                    + (f" err={entry.error}" if entry.error else ""),
+                    file=sys.stderr,
+                )
+    finally:
+        _stop_cuda_worker()
+
+    ok_entries = [e for e in entries if e.status == "OK"]
+    hull_idx = pareto_frontier_indices([e.moments.mean for e in ok_entries])
+    hull_ids = tuple(ok_entries[i].program_id for i in hull_idx)
+    summary = _summarize_certificate(entries, args.cluster_ranks)
+
+    cert = ParetoCertificate(
+        schema_version=CERT_SCHEMA_VERSION,
+        git_sha=git_sha,
+        parent_sha=parent_sha,
+        git_dirty=git_dirty,
+        timestamp_utc=ts_utc,
+        host_id=args.host_id,
+        pool=args.pool,
+        hw_model=args.hw_model or platform.machine(),
+        node_sku=args.sku,
+        gpu_count=gpu_count,
+        available_cluster_ranks=args.cluster_ranks,
+        domain_spec_hash=domain_hash,
+        rolling_seed=args.rolling_seed,
+        fresh_seed=fresh_seed,
+        entries=tuple(entries),
+        hull_program_ids=hull_ids,
+        summary=summary,
+    )
+
+    line = cert.to_json_line()
+    if args.out:
+        out_p = Path(args.out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(line + "\n", encoding="utf-8")
+    elif args.ledger:
+        append_certificate(Path(args.ledger), cert)
+    else:
+        sys.stdout.write(line + "\n")
+    return 0
+
+
+def _prepare_stage_dir(repo_root: Path, stage_dir: Path, git_rev: str) -> None:
+    if stage_dir.exists():
+        shutil.rmtree(stage_dir)
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    if git_rev and git_rev.upper() != "WORKTREE":
+        cmd = [
+            "git", "-C", str(repo_root), "archive", git_rev,
+            "compiler/mesh_compiler",
+            "etc/node-capabilities.json",
+            "etc/air-capabilities.json",
+        ]
+        arc = subprocess.run(cmd, capture_output=True, check=False)
+        if arc.returncode != 0:
+            raise RuntimeError(f"git archive {git_rev} failed: {arc.stderr.decode('utf-8', errors='replace')}")
+        tar = subprocess.run(["tar", "-x", "-C", str(stage_dir)], input=arc.stdout, capture_output=True, check=False)
+        if tar.returncode != 0:
+            raise RuntimeError(f"tar extract failed: {tar.stderr.decode('utf-8', errors='replace')}")
+    else:
+        shutil.copytree(repo_root / "compiler" / "mesh_compiler", stage_dir / "compiler" / "mesh_compiler")
+        (stage_dir / "etc").mkdir(parents=True, exist_ok=True)
+        for fn in ("node-capabilities.json", "air-capabilities.json"):
+            shutil.copy2(repo_root / "etc" / fn, stage_dir / "etc" / fn)
+    (stage_dir / "bin").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(repo_root / "bin" / "mesh_pareto_stats.py", stage_dir / "bin" / "mesh_pareto_stats.py")
+    shutil.copy2(repo_root / "bin" / "mesh-pareto-certify.py", stage_dir / "bin" / "mesh-pareto-certify.py")
+
+
+def _run_target_cert(
+    target: PoolTarget,
+    *,
+    local_stage: Path,
+    git_sha: str,
+    parent_sha: str,
+    git_dirty: bool,
+    trials: int,
+    n_rolling: int,
+    n_fresh: int,
+    rolling_seed: int,
+    verbose: bool,
+) -> tuple[PoolTarget, ParetoCertificate | None, str]:
+    tp_str = ",".join(str(w) for w in target.tp_ladder)
+    common_flags = [
+        "certify",
+        "--pool", target.pool,
+        "--sku", target.node_sku,
+        "--host-id", target.host_id,
+        "--hw-model", target.hw_model,
+        "--cluster-ranks", str(target.available_cluster_ranks),
+        "--tp-ladder", tp_str,
+        "--link-transport", target.link_transport,
+        "--link-bw-gbs", str(target.link_bw_gbs),
+        "--link-lat-us", str(target.link_lat_us),
+        "--inter-node-bw-gbs", str(target.inter_node_bw_gbs),
+        "--inter-node-lat-us", str(target.inter_node_lat_us),
+        "--trials", str(trials),
+        "--n-rolling", str(n_rolling),
+        "--n-fresh", str(n_fresh),
+        "--rolling-seed", str(rolling_seed),
+        "--git-sha", git_sha,
+        "--parent-sha", parent_sha,
+    ]
+    if git_dirty:
+        common_flags.append("--git-dirty")
+    if verbose:
+        common_flags.append("--verbose")
+
+    if target.ssh_host == "local":
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(local_stage / "compiler")
+        cmd = [target.python_bin, str(local_stage / "bin" / "mesh-pareto-certify.py"), *common_flags]
+        res = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
+        if res.returncode != 0:
+            return target, None, f"local certify failed ({res.returncode}): {res.stderr[-800:]}"
+        lines = [ln for ln in res.stdout.splitlines() if ln.strip().startswith("{")]
+        if not lines:
+            return target, None, f"local certify emitted no JSON: {res.stderr[-600:]}"
+        return target, ParetoCertificate.from_json_line(lines[-1]), res.stderr
+
+    # Remote host: stage under ~/mesh-pareto-stage, execute, and always clean up
+    remote_dir = f"~/{REMOTE_STAGE_REL}"
+    try:
+        mk = subprocess.run(
+            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", target.ssh_host, f"rm -rf {remote_dir} && mkdir -p {remote_dir}"],
+            capture_output=True, text=True, check=False,
+        )
+        if mk.returncode != 0:
+            return target, None, f"ssh mkdir failed on {target.ssh_host}: {mk.stderr.strip()}"
+        rs = subprocess.run(
+            ["rsync", "-az", "--delete", f"{local_stage}/", f"{target.ssh_host}:{REMOTE_STAGE_REL}/"],
+            capture_output=True, text=True, check=False,
+        )
+        if rs.returncode != 0:
+            return target, None, f"rsync failed to {target.ssh_host}: {rs.stderr.strip()}"
+        flag_str = " ".join(f"'{a}'" for a in common_flags)
+        remote_cmd = f"PYTHONPATH={remote_dir}/compiler {target.python_bin} {remote_dir}/bin/mesh-pareto-certify.py {flag_str}"
+        res = subprocess.run(
+            ["ssh", "-o", "BatchMode=yes", target.ssh_host, remote_cmd],
+            capture_output=True, text=True, check=False,
+        )
+        if res.returncode != 0:
+            return target, None, f"remote certify failed on {target.ssh_host} ({res.returncode}): {res.stderr[-800:]}"
+        lines = [ln for ln in res.stdout.splitlines() if ln.strip().startswith("{")]
+        if not lines:
+            return target, None, f"remote certify on {target.ssh_host} emitted no JSON: {res.stderr[-600:]}"
+        return target, ParetoCertificate.from_json_line(lines[-1]), res.stderr
+    finally:
+        subprocess.run(
+            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", target.ssh_host, f"rm -rf {remote_dir}"],
+            capture_output=True, text=True, check=False,
+        )
+
+
+def cmd_fleet(args: argparse.Namespace) -> int:
+    repo_root = Path(args.repo).resolve()
+    ledger_path = Path(args.ledger) if args.ledger else (repo_root / DEFAULT_LEDGER_REL)
+    want_pools = {p.strip().lower() for p in args.pools.split(",") if p.strip()}
+    targets = [t for t in FLEET_TARGETS if t.pool in want_pools]
+    if not targets:
+        print(f"No fleet targets matched --pools={args.pools!r}", file=sys.stderr)
+        return 2
+
+    git_sha, parent_sha, git_dirty = _git_metadata(repo_root, args.git_rev)
+    local_stage = Path.home() / f".cache/mesh/pareto-stage-{os.getpid()}"
+    print(f"Minting Pareto certificates for rev={args.git_rev} (sha={git_sha[:10]}, dirty={git_dirty}) across {len(targets)} hosts ({sorted(want_pools)})...")
+
+    certs: list[ParetoCertificate] = []
+    failures: list[str] = []
+    try:
+        _prepare_stage_dir(repo_root, local_stage, args.git_rev)
+        with ThreadPoolExecutor(max_workers=len(targets)) as pool_exec:
+            futs = {
+                pool_exec.submit(
+                    _run_target_cert,
+                    t,
+                    local_stage=local_stage,
+                    git_sha=git_sha,
+                    parent_sha=parent_sha,
+                    git_dirty=git_dirty,
+                    trials=args.trials,
+                    n_rolling=args.n_rolling,
+                    n_fresh=args.n_fresh,
+                    rolling_seed=args.rolling_seed,
+                    verbose=args.verbose,
+                ): t
+                for t in targets
+            }
+            for fut in as_completed(futs):
+                t, cert, logs = fut.result()
+                if args.verbose and logs:
+                    sys.stderr.write(logs)
+                if cert is None:
+                    failures.append(f"{t.pool}/{t.host_id}: {logs}")
+                    print(f"  [FAIL] {t.pool:5s} {t.host_id:15s} -> {logs}", file=sys.stderr)
+                else:
+                    certs.append(cert)
+                    s = cert.summary
+                    print(
+                        f"  [OK]   {cert.pool:5s} {cert.host_id:15s} sku={cert.node_sku:13s} "
+                        f"ok={s['ok_programs']}/{s['total_programs']} TP={s['max_realized_world_size']}/{s['available_cluster_ranks']} "
+                        f"peak={s['peak_tflops']:.2f}TF ({s['peak_pct_bf16_roof']:.0f}%BF16) medBWu={s['median_bw_util']:.3f} "
+                        f"host={s['median_host_overhead_us']:.0f}us hull={len(cert.hull_program_ids)} dom={cert.domain_spec_hash[:12]}"
+                    )
+    finally:
+        if local_stage.exists():
+            shutil.rmtree(local_stage, ignore_errors=True)
+
+    # Sort deterministically by (pool, host_id) before appending to the append-only ledger
+    certs.sort(key=lambda c: (c.pool, c.host_id))
+    for cert in certs:
+        append_certificate(ledger_path, cert)
+    print(f"Appended {len(certs)} certificates to {ledger_path}")
+    if failures:
+        print(f"FAILED targets ({len(failures)}):", file=sys.stderr)
+        for msg in failures:
+            print(f"  - {msg}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def cmd_compare(args: argparse.Namespace) -> int:
+    if args.new_file and args.old_file:
+        c_new = ParetoCertificate.from_json_line(Path(args.new_file).read_text(encoding="utf-8").strip().splitlines()[-1])
+        c_old = ParetoCertificate.from_json_line(Path(args.old_file).read_text(encoding="utf-8").strip().splitlines()[-1])
+        pairs = [(c_new, c_old)]
+    else:
+        repo_root = Path(args.repo).resolve()
+        ledger_path = Path(args.ledger) if args.ledger else (repo_root / DEFAULT_LEDGER_REL)
+        all_certs = load_ledger(ledger_path)
+        if not all_certs:
+            print(f"Ledger is empty or missing: {ledger_path}", file=sys.stderr)
+            return 2
+
+        by_key: dict[tuple[str, str], list[ParetoCertificate]] = {}
+        for c in all_certs:
+            if args.pool and c.pool != args.pool:
+                continue
+            by_key.setdefault((c.pool, c.host_id), []).append(c)
+
+        pairs = []
+        for key, seq in sorted(by_key.items()):
+            if args.new_sha and args.old_sha:
+                cn = next((c for c in reversed(seq) if c.git_sha.startswith(args.new_sha)), None)
+                co = next((c for c in reversed(seq) if c.git_sha.startswith(args.old_sha)), None)
+                if cn is None or co is None:
+                    print(f"  [MISSING] {key[0]}/{key[1]}: missing cert for new={args.new_sha} or old={args.old_sha}")
+                    return 1
+                pairs.append((cn, co))
+            elif len(seq) >= 2:
+                pairs.append((seq[-1], seq[-2]))
+            else:
+                pairs.append((seq[-1], seq[-1]))
+
+    any_bad = False
+    for cn, co in pairs:
+        rep = compare_certificates(cn, co, alpha=args.alpha, min_rel_effect=args.min_rel_effect)
+        tag = rep.overall_status
+        if tag in ("REGRESSION", "DOMAIN_MISMATCH", "INCOMPLETE"):
+            any_bad = True
+        fh = rep.projection_metrics["full_hull"]
+        rd = rep.projection_metrics["rate_distortion"]
+        tp = rep.projection_metrics["tp_scaling"]
+        sm = rep.projection_metrics["seam_and_overhead"]
+        print(
+            f"[{tag:15s}] {rep.pool:5s}/{rep.host_id:15s} "
+            f"{rep.old_sha[:8]} -> {rep.new_sha[:8]} | dom={rep.domain_hash_match} | "
+            f"fib(D/E/I/R)={rep.fiber_verdicts['DOMINATES']}/{rep.fiber_verdicts['EQUIVALENT_NOISE']}/"
+            f"{rep.fiber_verdicts['INCOMPARABLE_REGRESSED']}/{rep.fiber_verdicts['REGRESSED']} | "
+            f"HV_full(g={fh['hv_gained']:.4f},l={fh['hv_lost']:.4f},rl={fh['hv_risk_lost']:.4f},eps={fh['eps_add']:+.3f}) "
+            f"rd_l={rd['hv_lost']:.4f} tp_l={tp['hv_lost']:.4f} seam_l={sm['hv_lost']:.4f}"
+        )
+        if rep.missing_program_ids:
+            print(f"    missing_programs:      {list(rep.missing_program_ids)}")
+        if rep.newly_failed_program_ids:
+            print(f"    newly_failed_programs: {list(rep.newly_failed_program_ids)}")
+        if rep.fixed_program_ids:
+            print(f"    fixed_programs:        {list(rep.fixed_program_ids)}")
+        if rep.failed_program_ids and not rep.newly_failed_program_ids:
+            print(f"    preexisting_failed:    {len(rep.failed_program_ids)} programs")
+        if rep.underutilized_tp_ids:
+            print(f"    underutilized_tp:      {list(rep.underutilized_tp_ids)}")
+        for w in rep.regressed_witnesses[:8]:
+            print(f"    REGRESSED witness: {w}")
+    return 1 if any_bad else 0
+
+
+def cmd_history(args: argparse.Namespace) -> int:
+    repo_root = Path(args.repo).resolve()
+    ledger_path = Path(args.ledger) if args.ledger else (repo_root / DEFAULT_LEDGER_REL)
+    certs = load_ledger(ledger_path)
+    if args.pool:
+        certs = [c for c in certs if c.pool == args.pool]
+    if not certs:
+        print(f"No certificates in {ledger_path}")
+        return 0
+    hdr = f"{'TIMESTAMP':20s} {'SHA':9s} {'POOL':5s} {'HOST':15s} {'SKU':13s} {'OK':6s} {'TP':5s} {'PEAK_TF':8s} {'%BF16':6s} {'MED_BWU':7s} {'HOST_US':7s} {'HV_FULL':7s} {'DOM_HASH':12s}"
+    print(hdr)
+    print("-" * len(hdr))
+    for c in certs:
+        s = c.summary
+        hv = (s.get("projection_hv_self") or {}).get("full_hull", 0.0)
+        ok_s = f"{s.get('ok_programs', 0)}/{s.get('total_programs', 0)}"
+        tp_s = f"{s.get('max_realized_world_size', 1)}/{c.available_cluster_ranks}"
+        print(
+            f"{c.timestamp_utc:20s} {c.git_sha[:8] + ('*' if c.git_dirty else ' '):9s} "
+            f"{c.pool:5s} {c.host_id:15s} {c.node_sku:13s} {ok_s:6s} {tp_s:5s} "
+            f"{float(s.get('peak_tflops', 0.0)):8.2f} {float(s.get('peak_pct_bf16_roof', 0.0)):5.1f}% "
+            f"{float(s.get('median_bw_util', 0.0)):7.3f} {float(s.get('median_host_overhead_us', 0.0)):7.1f} "
+            f"{float(hv):7.4f} {c.domain_spec_hash[:12]:12s}"
+        )
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="Statistical Pareto-frontier certification & ledger tool for Mesh compiler")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    pc = sub.add_parser("certify", help="Certify one host and emit a ParetoCertificate JSON line")
+    pc.add_argument("--pool", required=True)
+    pc.add_argument("--sku", required=True)
+    pc.add_argument("--host-id", required=True)
+    pc.add_argument("--hw-model", default="")
+    pc.add_argument("--cluster-ranks", type=int, default=1)
+    pc.add_argument("--tp-ladder", default="")
+    pc.add_argument("--link-transport", default="tb5_rdma")
+    pc.add_argument("--link-bw-gbs", type=float, default=8.7)
+    pc.add_argument("--link-lat-us", type=float, default=3.0)
+    pc.add_argument("--inter-node-bw-gbs", type=float, default=8.7)
+    pc.add_argument("--inter-node-lat-us", type=float, default=3.0)
+    pc.add_argument("--trials", type=int, default=8)
+    pc.add_argument("--n-rolling", type=int, default=8)
+    pc.add_argument("--n-fresh", type=int, default=4)
+    pc.add_argument("--rolling-seed", type=int, default=DEFAULT_ROLLING_SEED)
+    pc.add_argument("--git-sha", default="unknown")
+    pc.add_argument("--parent-sha", default="")
+    pc.add_argument("--git-dirty", action="store_true")
+    pc.add_argument("--out", default="")
+    pc.add_argument("--ledger", default="")
+    pc.add_argument("--verbose", action="store_true")
+    pc.set_defaults(func=cmd_certify)
+
+    pf = sub.add_parser("fleet", help="Mint ParetoCertificates across all live hardware pools in parallel")
+    pf.add_argument("--repo", default=str(_BIN_DIR.parent))
+    pf.add_argument("--pools", default="ctrl,tb5,m6,sm120")
+    pf.add_argument("--git-rev", default="WORKTREE", help="Git revision to certify (e.g. HEAD or WORKTREE)")
+    pf.add_argument("--ledger", default="")
+    pf.add_argument("--trials", type=int, default=8)
+    pf.add_argument("--n-rolling", type=int, default=8)
+    pf.add_argument("--n-fresh", type=int, default=4)
+    pf.add_argument("--rolling-seed", type=int, default=DEFAULT_ROLLING_SEED)
+    pf.add_argument("--verbose", action="store_true")
+    pf.set_defaults(func=cmd_fleet)
+
+    pd = sub.add_parser("compare", help="Compare two commit certificates via (mu, Sigma) Pareto set dominance")
+    pd.add_argument("--repo", default=str(_BIN_DIR.parent))
+    pd.add_argument("--ledger", default="")
+    pd.add_argument("--pool", default="")
+    pd.add_argument("--new-sha", default="")
+    pd.add_argument("--old-sha", default="")
+    pd.add_argument("--new-file", default="")
+    pd.add_argument("--old-file", default="")
+    pd.add_argument("--alpha", type=float, default=0.05)
+    pd.add_argument("--min-rel-effect", type=float, default=0.03)
+    pd.set_defaults(func=cmd_compare)
+
+    ph = sub.add_parser("history", help="Display chronological Pareto certificate ledger history")
+    ph.add_argument("--repo", default=str(_BIN_DIR.parent))
+    ph.add_argument("--ledger", default="")
+    ph.add_argument("--pool", default="")
+    ph.set_defaults(func=cmd_history)
+
+    return p
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

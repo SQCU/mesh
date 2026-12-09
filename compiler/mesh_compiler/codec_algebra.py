@@ -1266,7 +1266,31 @@ def parse_codec_expr(name: str, bits_per_elem: float = -1.0, basis: str = "") ->
         rp_s, cp_s = mr_head[2:].split("x", 1)
         if not (rp_s.isdigit() and cp_s.isdigit()):
             raise ValueError(f"Invalid mixed-radix codec specification: {name!r}")
-        core = MixedRadixPack(parse_codec_expr(mr_tail, -1.0, "id"), row_pack=int(rp_s), col_pack=int(cp_s))
+        ra_i, rw_i = int(rp_s), int(cp_s)
+        best_rsp: RadixSpec | None = None
+        for qa_cand in (3, 1):
+            cands_r = [
+                sp for sp in synthesize_radix_configs(q_a_max=qa_cand, q_w_max=1, hw_a_bits=8, hw_w_bits=8, k_windows=(64, 32, 16))
+                if sp.row_pack == ra_i and sp.col_pack == rw_i
+            ]
+            if cands_r:
+                ok_r = [sp for sp in cands_r if sp.overflow_prob(peak_to_rms2=9.0) <= 0.01]
+                if ok_r:
+                    ok_r.sort(key=lambda sp: (-sp.k_window, sp.overflow_prob(peak_to_rms2=9.0), -sp.base_w, -sp.base_a))
+                    best_rsp = ok_r[0]
+                    break
+                cands_r.sort(key=lambda sp: (sp.overflow_prob(peak_to_rms2=9.0), -sp.k_window, -sp.base_w, -sp.base_a))
+                if best_rsp is None or cands_r[0].overflow_prob(peak_to_rms2=9.0) < best_rsp.overflow_prob(peak_to_rms2=9.0):
+                    best_rsp = cands_r[0]
+        inner_c = parse_codec_expr(mr_tail, -1.0, "id")
+        if best_rsp is not None:
+            core = MixedRadixPack(
+                inner_c, row_pack=best_rsp.row_pack, col_pack=best_rsp.col_pack,
+                base_a=best_rsp.base_a, base_w=best_rsp.base_w, k_window=best_rsp.k_window,
+                q_a_max=best_rsp.q_a_max, q_w_max=best_rsp.q_w_max,
+            )
+        else:
+            core = MixedRadixPack(inner_c, row_pack=ra_i, col_pack=rw_i)
     elif "int4" in key or "had4" in key or key == "i4": core = ATOM_INT4
     elif "int6" in key or "had6" in key or key == "i6": core = ATOM_INT6
     elif "int8" in key or "had8" in key or "raw_u8" in key or key == "i8": core = ATOM_INT8

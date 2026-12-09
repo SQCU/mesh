@@ -123,3 +123,7 @@ other projects, such as a game bot, and old dated records; they are not listed h
 - [design/claims/ACCESSIBILITY.md](design/claims/ACCESSIBILITY.md): the implementation surfaces behind the
   operator's statements on access (THREAT-MODEL.md): the installers, the network inventory, the bridge's registration
   across pairings, the bridge threads' wait while a link serves nothing, and installation that keeps loaded jobs.
+- [bin/mesh-pareto-certify.py](bin/mesh-pareto-certify.py), [bin/mesh_pareto_stats.py](bin/mesh_pareto_stats.py), and
+  [etc/pareto-certificates/ledger.jsonl](etc/pareto-certificates/ledger.jsonl): deliberate post-commit statistical
+  Pareto-frontier certification across all 4 live clusters (`ctrl`, `tb5`, `m6`, `sm120`) and 12 physical $(\mu, \Sigma)$
+  axes to measure end-to-end generality of unified compiler implementations and surface outstanding plumbing work (not a git hook; see `AGENTS.md`).
