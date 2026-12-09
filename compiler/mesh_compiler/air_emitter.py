@@ -260,16 +260,16 @@ def emit_scalar_expr_air_ssa(expr: Any, val_var: Any, pfx: str = "se") -> Tuple[
                 o = _tmp("rcp"); lines.append(f"  {o} = fdiv fast float 1.000000e+00, {v}"); return o
             raise ValueError(f"Unsupported AIR ScalarUnary op={op!r}")
         if isinstance(e, ScalarBinary):
-            a, b, op = _emit(e.a), _emit(e.b), e.op
-            if op in ("add", "sub", "mul", "div"):
-                o = _tmp(op); lines.append(f"  {o} = f{op} fast float {a}, {b}"); return o
-            if op == "max":
+            a, b, bop = _emit(e.a), _emit(e.b), e.op
+            if bop in ("add", "sub", "mul", "div"):
+                o = _tmp(bop); lines.append(f"  {o} = f{bop} fast float {a}, {b}"); return o
+            if bop == "max":
                 o = _tmp("max"); lines.append(f"  {o} = call fast float @air.fast_fmax.f32(float {a}, float {b}) #11"); return o
-            if op == "min":
+            if bop == "min":
                 c, o = _tmp("mnc"), _tmp("min")
                 lines.extend([f"  {c} = fcmp olt float {a}, {b}", f"  {o} = select i1 {c}, float {a}, float {b}"])
                 return o
-            if op == "pow":
+            if bop == "pow":
                 m, lg, ex, o = _tmp("pwm"), _tmp("pwl"), _tmp("pwe"), _tmp("pow")
                 lines.extend([
                     f"  {m} = call fast float @air.fast_fmax.f32(float {a}, float {_f32_llvm_hex(1.0e-30)}) #11",
@@ -278,7 +278,7 @@ def emit_scalar_expr_air_ssa(expr: Any, val_var: Any, pfx: str = "se") -> Tuple[
                     f"  {o} = call fast float @air.fast_exp.f32(float {ex}) #11",
                 ])
                 return o
-            raise ValueError(f"Unsupported AIR ScalarBinary op={op!r}")
+            raise ValueError(f"Unsupported AIR ScalarBinary op={bop!r}")
         if isinstance(e, ScalarSelect):
             l, r, tv, fv = _emit(e.lhs), _emit(e.rhs), _emit(e.t_val), _emit(e.f_val)
             pred = {"gt": "ogt", "ge": "oge", "lt": "olt", "le": "ole", "eq": "oeq", "ne": "one"}[e.cmp_op]
@@ -732,6 +732,25 @@ def _emit_pub_tg_stage(bn_sh: int, bf_var: str, sm_base_ptr: str, *, strided_f32
         f"  %pub_ro = shl nuw i64 %pub_lr64, {bn_sh}\n  %pub_si = or i64 %pub_ro, %pub_lc64\n"
         f"  %pub_sp = getelementptr inbounds bfloat, bfloat addrspace(3)* {sm_base_ptr}, i64 %pub_si\n"
         f"  store bfloat {bf_var}, bfloat addrspace(3)* %pub_sp, align 2\n"
+    )
+
+
+def _emit_pub_volatile_store(
+    N: int, ext_m: Any, ext_n: Any, pred: bool, *, bf_var: str, out_buf: str,
+    row_base: str = "%row0_64", col_base: str = "%col0_64",
+) -> str:
+    pguard = (
+        f"  %pmok = icmp ult i32 %lr, {ext_m}\n  %pnok = icmp ult i32 %lc, {ext_n}\n"
+        f"  %pinb = and i1 %pmok, %pnok\n  br i1 %pinb, label %pub_st, label %epi_latch\npub_st:\n"
+        if pred else ""
+    )
+    return (
+        f"{pguard}  %pgm_o = add nuw i64 {row_base}, %lr64\n  %pgn_o = add nuw i64 {col_base}, %lc64\n"
+        f"  %pom = mul nuw i64 %pgm_o, {N}\n  %poi = add nuw i64 %pom, %pgn_o\n"
+        f"  %pop = getelementptr inbounds bfloat, bfloat addrspace(1)* {out_buf}, i64 %poi\n"
+        f"  %pop16 = bitcast bfloat addrspace(1)* %pop to i16 addrspace(1)*\n"
+        f"  %pbf16 = bitcast bfloat {bf_var} to i16\n"
+        f"  call void @air.store.system_coherent.volatile.i16.p1i16(i16 %pbf16, i16 addrspace(1)* noundef align 2 %pop16) #9\n"
     )
 
 
@@ -1817,7 +1836,7 @@ class AirModuleBuilder:
                 acc_pre = f"{ct_d.ptr('%dp', '%d_raw', '%i')}\n  %dp_b = bitcast i8* %dp to bfloat*\n  %old_bf = load bfloat, bfloat* %dp_b, align 2\n  %old_f = fpext bfloat %old_bf to float\n  %pre_f = fadd fast float %old_f, %val_f\n"
                 st_ir = "  store bfloat %bf, bfloat* %dp_b, align 2\n"
             elif pub_mode and not accum_out:
-                st_ir = _emit_pub_tg_stage(ln_sh, "%bf", "%sm_pub_base", strided_f32=strided_f32) if vec_pub else _emit_pub_volatile_store(N, ext_m_hi, ext_n_hi, pred, bf_var="%bf", out_buf=f"%{bnm['O']}")
+                st_ir = _emit_pub_tg_stage(ln_sh, "%bf", "%sm_pub_base", strided_f32=strided_f32) if vec_pub else _emit_pub_volatile_store(N, ext_m_hi, ext_n_hi, pred, bf_var="%bf", out_buf=f"%{bnm['O']}", col_base=out_col64)
             elif eff_coop_store:
                 st_ir = f"{ct_d.ptr('%dp', '%d_raw', '%i')}\n  %dp_b = bitcast i8* %dp to bfloat*\n  store bfloat %bf, bfloat* %dp_b, align 2\n"
             else:

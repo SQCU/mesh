@@ -156,12 +156,10 @@ def tile_algebra_for_target(target_hint: Any) -> HardwareTileAlgebra:
     if isinstance(target_hint, NodeArch): return HardwareTileAlgebra.from_node_arch(target_hint)
     if isinstance(target_hint, str):
         key = target_hint.strip().lower().replace("-", "_")
-        if key == "as5_metal4": return AS5_METAL4_TILE_ALGEBRA
         if key in NODE_REGISTRY: return HardwareTileAlgebra.from_node_arch(NODE_REGISTRY[key])
-    hint = str(getattr(target_hint[0], "name", target_hint[0]) if isinstance(target_hint, (tuple, list)) and target_hint else (target_hint or "")).lower()
-    if any(t in hint for t in ("as5", "m5", "m4", "metal", "mps", "tb5", "rdma")): return AS5_METAL4_TILE_ALGEBRA
-    if any(t in hint for t in ("sm120", "sm100", "rtx", "cuda", "hopper", "blackwell", "5090", "b200", "h100")): return SM120_TILE_ALGEBRA
-    raise ValueError(f"Unknown tile algebra target {target_hint!r}; pass an explicit NodeArch, HardwareTileAlgebra, or known SKU key")
+        if key in ("as5_metal4", "metal"): return AS5_METAL4_TILE_ALGEBRA
+        if key in ("cuda_sm120", "cuda_sm103", "sm120", "cuda"): return SM120_TILE_ALGEBRA
+    raise ValueError(f"Unknown tile algebra target {target_hint!r}; pass an explicit NodeArch, HardwareTileAlgebra, or capabilities-file SKU/backend key")
 
 @dataclass(frozen=True)
 class TensorType:
@@ -829,14 +827,11 @@ def _effective_contraction_codec(prog: TileMonoidProgram, is_2c: bool) -> Any:
     return lift_domain_to_codec_expr(prog.inputs[1].domain) if len(prog.inputs) >= 2 else None
 
 def is_apple_gpu_node(node: NodeArch) -> bool:
-    """Canonical backend predicate distinguishing Apple Silicon GPU nodes from CUDA/SM120."""
-    backend = str(getattr(node, "backend", "") or "").strip().lower()
-    if any(t in backend for t in ("metal", "as5", "apple")): return True
-    if any(t in backend for t in ("cuda", "sm120", "nvidia", "ptx", "rocm")): return False
-    sku = str(getattr(node, "sku_id", "") or "").strip().lower()
-    if any(t in sku for t in ("apple", "m4", "m5", "m6", "as5", "metal")): return True
-    if any(t in sku for t in ("sm120", "rtx", "cuda", "nvidia", "gb202")): return False
-    return str(getattr(node, "memory_model", "") or "").strip().lower() == "unified_zero_copy"
+    """Canonical backend predicate read literally from ``NodeArch.backend``."""
+    backend = str(node.backend or "").strip().lower()
+    if backend.startswith("as5_metal") or backend.startswith("metal"): return True
+    if backend.startswith("cuda"): return False
+    raise ValueError(f"NodeArch {node.sku_id!r} has unrecognized capabilities-file backend={node.backend!r}")
 
 _apple_ane_tflops = lambda n: max(0.0, float(es.peak_fp16_tflops)) if (es := n.engine_spec("ane")) is not None else (max(0.0, float(ex)) if (ex := getattr(n, "ane_tflops", None)) is not None else 0.0)
 _apple_sme2_tflops = lambda n: max(0.0, float(es.peak_fp16_tflops)) if (es := n.engine_spec("sme2")) is not None else (max(0.0, float(ex)) if (ex := getattr(n, "cpu_sme2_tflops", None)) is not None else 0.0)
@@ -1065,10 +1060,10 @@ def _evaluate_candidate_plan(
     sp = int(split_override) if split_override is not None else _solve_monoid_split_factor(prog, node, bm, bn, bk)
     alu_tf = max(0.1, node.alu_f32_tflops)
     apple_nax = lowering_isa is LoweringISA.APPLE_NAX
-    nax_subtiles = float(bm * bn) / max(1.0, float(num_subgroups * 1024)) if apple_nax else 1.0
-    nax_ilp = min(2.0, max(1.0, nax_subtiles)) if apple_nax else 1.0
+    mma_subtiles = float(bm * bn) / max(1.0, float(num_subgroups * 1024)) if (apple_nax or (not is_apple and exec_mode == "mma")) else 1.0
+    mma_ilp = min(4.0 if not is_apple else 2.0, max(1.0, mma_subtiles)) if (apple_nax or (not is_apple and exec_mode == "mma")) else 1.0
     reg_press = 1.0 if (not apple_nax or est_regs <= 0.75 * cu.max_regs_per_thread) else max(0.55, 1.0 - 2.0 * (est_regs / float(cu.max_regs_per_thread) - 0.75))
-    pipe_eff = ((0.84 + 0.11 * min(1.0, max(0.0, nax_subtiles - 1.0))) * reg_press) if (apple_nax and not is_2c) else (0.92 if apple_nax else (min(1.0, 0.72 + 0.08 * min(stages, 4)) if exec_mode == "mma" else 0.92))
+    pipe_eff = ((0.84 + 0.11 * min(1.0, max(0.0, mma_subtiles - 1.0))) * reg_press) if (apple_nax and not is_2c) else (0.92 if apple_nax else (min(1.0, 0.72 + 0.08 * min(stages, 4)) if exec_mode == "mma" else 0.92))
     if is_c2: total_tgs = prog.batch * math.ceil(max(1, prog.n) / threads) * sp
     elif is_2c or (not has_c and not is_elem_map): total_tgs = prog.batch * math.ceil(prog.m / max(1, bm)) * sp
     elif is_elem_map:
@@ -1090,7 +1085,7 @@ def _evaluate_candidate_plan(
     actual_warps, pdie = min(float(active_tgs), max(1.0, float(total_tgs) / max(1.0, float(node.total_cus)))) * num_subgroups, node.primary_die
     mem_req_warps = (float(pdie.dram_bw_gbs) / max(1.0, float(pdie.cus_per_die))) * float(pdie.dram_latency_ns) / max(1.0, float(cu.cacheline_bytes) * (2.0 if exec_mode != "gemv" else 1.0))
     comp_req_warps = max(float(cu.warp_schedulers), float(cu.mma_latency_cycles) / 2.0)
-    occ_eff, mem_occ_eff = (1.0, 1.0) if is_offload else (min(1.0, (actual_warps * nax_ilp) / max(1.0, comp_req_warps)), min(1.0, actual_warps / max(1.0, mem_req_warps)))
+    occ_eff, mem_occ_eff = (1.0, 1.0) if is_offload else (min(1.0, (actual_warps * mma_ilp) / max(1.0, comp_req_warps)), min(1.0, actual_warps / max(1.0, mem_req_warps)))
     t_dep_us = 0.0
     if is_2c:
         m = dict(prog.metadata); dk, dv = int(m.get("D_k", cnodes[0].k if cnodes else 128)), int(m.get("D_v", prog.n))
@@ -1129,7 +1124,20 @@ def _evaluate_candidate_plan(
         tm_c, tn_c, l2_b, ab_eff = math.ceil(prog.m / bm), math.ceil(prog.n / bn), float(max(1, node.total_l2_bytes)), (1.0 if exec_cd == "i8" else (0.5 if exec_cd == "fp4" else (1.0 if exec_cd == "fp8" else _domain_avg_bpe(prog.inputs[0].domain))))
         t_comp, ab_tot, l2_tot, l2_cap = 0.0, 0.0, 0.0, (0.72 if exec_mode == "gemv" else 1.0)
         l2p = lambda wb, ab_: (1.0 + max(0, tm_c - 1) * (1.0 - min(l2_cap, l2_b / max(1.0, wb))), 1.0 + max(0, tn_c - 1) * (1.0 - min(l2_cap, l2_b / max(1.0, ab_))))
-        rfe = lambda fp4: (min(1.0, float(bm * bn) / max(1.0, float(bm + bn) * 48.0)) * (0.72 if bk < 128 else 1.0) if (exec_mode == "mma" and (not is_apple) and fp4) else 1.0)
+        wm_c, wn_c = warp_grid
+        smem_bw_gbs = max(1.0, float(node.total_cus) * float(cu.clock_ghz) * float(cu.cacheline_bytes))
+        _cuda_smem_us = lambda ab_s, bb_s, ks: (float(prog.batch * tm_c * tn_c * ks) * (float(1 + wn_c) * bm * ab_s + float(1 + wm_c) * bn * bb_s) / (smem_bw_gbs * wave_eff * occ_eff * 1e9)) * 1e6 if (exec_mode == "mma" and not is_apple) else 0.0
+        def _cuda_rf_eff(hw_op: HwOperand, elem_b: float) -> float:
+            if is_apple or exec_mode != "mma":
+                return 1.0
+            ms = cu.mma_for(hw_op)
+            if ms is None or ms.ops_per_cycle <= 0.0:
+                return 1.0
+            tm_w = float(bm) / max(1.0, float(wm_c))
+            tn_w = float(bn) / max(1.0, float(wn_c))
+            warp_ai = (2.0 * tm_w * tn_w) / max(1.0, (tm_w + tn_w) * max(0.5, elem_b))
+            hw_ridge = float(ms.ops_per_cycle) / max(1.0, (0.5 * float(cu.sram_banks * cu.sram_bank_width_bytes)) / max(1.0, float(cu.warp_schedulers)))
+            return 0.5 + 0.5 * min(1.0, warp_ai / max(1.0, hw_ridge))
         if is_offload:
             aa, ba = prog.inputs[0].primary_atom, (prog.inputs[1].primary_atom if len(prog.inputs) > 1 else prog.inputs[0].primary_atom)
             is_iq = (exec_cd == "i8") if transducer is not None else (aa is TensorAtom.INT8_SYM or ba in (TensorAtom.INT8_SYM, TensorAtom.INT4_SYM))
@@ -1167,14 +1175,19 @@ def _evaluate_candidate_plan(
             raw_tf = (alu_tf * 0.48) / 2.2 if exec_mode == "gemv" else node.mma_tflops(chw)
             k_hi_c = fp_contract.k_hi
             k_lo_c = max(0, prog.k - k_hi_c)
+            rf_e = _cuda_rf_eff(chw, min(2.0, max(0.5, eff_ab)))
             if k_hi_c > 0:
                 bulk_scale = max(1e-6, float(transducer.bulk_macs_per_hw_op)) / max(1e-6, float(transducer.bulk_active_fraction))
                 hi_tf = node.mma_tflops(HwOperand.BF16) or alu_tf
-                t_mma = ((2.0 * prog.batch * m_eff * n_eff * k_hi_c) / (max(0.1, hi_tf) * pipe_eff * occ_eff * wave_eff * 1e6)) + ((2.0 * prog.batch * m_eff * n_eff * k_lo_c) / (max(0.1, raw_tf * bulk_scale) * pipe_eff * occ_eff * wave_eff * rfe(exec_cd == "fp4") * 1e6))
+                t_mma = ((2.0 * prog.batch * m_eff * n_eff * k_hi_c) / (max(0.1, hi_tf) * pipe_eff * occ_eff * wave_eff * _cuda_rf_eff(HwOperand.BF16, 2.0) * 1e6)) + ((2.0 * prog.batch * m_eff * n_eff * k_lo_c) / (max(0.1, raw_tf * bulk_scale) * pipe_eff * occ_eff * wave_eff * rf_e * 1e6))
             else:
                 compute_scale = max(1e-6, float(transducer.macs_per_hw_op)) / max(1e-6, float(transducer.active_fraction))
-                t_mma = (2.0 * prog.batch * m_eff * n_eff * prog.k) / (max(0.1, raw_tf * compute_scale) * pipe_eff * occ_eff * wave_eff * rfe(exec_cd == "fp4") * 1e6)
+                t_mma = (2.0 * prog.batch * m_eff * n_eff * prog.k) / (max(0.1, raw_tf * compute_scale) * pipe_eff * occ_eff * wave_eff * rf_e * 1e6)
             t_dec = (prog.batch * tm_c * n_eff * k_lo_c * c_dec_ops) / (max(1e-3, alu_tf) * occ_eff * wave_eff * 1e6)
+            if (not is_apple) and exec_mode == "mma" and exec_cd in ("fp8", "fp4") and prog.inputs and prog.inputs[0].primary_atom is TensorAtom.BF16:
+                t_dec += (prog.batch * tn_c * m_eff * k_lo_c * 6.0) / (max(1e-3, alu_tf) * occ_eff * wave_eff * 1e6)
+            if not is_apple and exec_mode == "mma":
+                t_dep_us = max(t_dep_us, _cuda_smem_us(eff_ab, min(2.0, max(0.5, bb_eff)), prog.k))
             if fp_contract.uses_tg_decode and apple_nax:
                 tg_waves = max(1.0, float(total_tgs) / max(1.0, float(node.total_cus * active_tgs)))
                 n_ksteps_tg = max(1, k_lo_c // max(64, bk))
@@ -1193,8 +1206,10 @@ def _evaluate_candidate_plan(
             for s in its:
                 ks = int(s.col_extent); ab_tot += prog.batch * (prog.m * ks * _ATOM_BPE.get(s.lhs_atom, 2.0) * ea + prog.n * ks * _ATOM_BPE.get(s.rhs_atom, 2.0) * ew)
                 raw_tf = ((alu_tf * 0.48) / (2.2 if s.rhs_atom != TensorAtom.BF16 else 1.0)) if (exec_mode == "gemv" or s.mma_spec is None) else node.mma_tflops(s.hw_operand)
-                ts = (2.0 * prog.batch * m_eff * n_eff * ks) / (max(0.1, raw_tf) * pipe_eff * occ_eff * wave_eff * rfe(s.rhs_atom == TensorAtom.NVFP4_E2M1) * 1e6)
+                ts = (2.0 * prog.batch * m_eff * n_eff * ks) / (max(0.1, raw_tf) * pipe_eff * occ_eff * wave_eff * _cuda_rf_eff(s.hw_operand, _ATOM_BPE.get(s.rhs_atom, 2.0)) * 1e6)
                 t_comp += max(ts, prog.batch * n_eff * ks * 1.5 / (alu_tf * 1e6)) if (s.rhs_atom == TensorAtom.INT4_SYM and exec_mode == "mma") else ts
+                if not is_apple and exec_mode == "mma":
+                    t_dep_us = max(t_dep_us, _cuda_smem_us(_ATOM_BPE.get(s.lhs_atom, 2.0), _ATOM_BPE.get(s.rhs_atom, 2.0), ks))
             bb_eff = _domain_avg_bpe(prog.inputs[1].domain) if len(prog.inputs) > 1 else ab_eff
         pm_md = dict(prog.metadata)
         if prog.indirect_domain is not None and str(prog.indirect_domain.mode) == "grouped_moe":

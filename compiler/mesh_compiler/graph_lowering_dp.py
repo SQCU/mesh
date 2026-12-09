@@ -1214,7 +1214,10 @@ def _node_legal_input_states(spec: _NodeSpec, cand_tuple: tuple[PhysicalEdgeRepr
     op, kind = spec.op, spec.op_kind
     if isinstance(op, IndexMapOp):
         if pinned_in is not None and pinned_in in legal and pinned_in.is_identity_basis: return [pinned_in]
-        return [s for s in legal if s.is_identity_basis and not s.is_quantized] or [STD_BF16_STATE]
+        id_unq = [s for s in legal if s.is_identity_basis and not s.is_quantized]
+        if not id_unq:
+            raise BasisGaugeTypeError(f"{spec.node_id} ({kind}) has no legal identity non-quantized input representation", op=kind, expected="(Identity, non-quantized)", actual=", ".join(s.pretty() for s in legal))
+        return id_unq
     if isinstance(op, ContractOp):
         eff_wc_l = spec.eff_weight_codec
         oz_w_spec: OzakiCrtCode | None = None
@@ -1266,8 +1269,14 @@ def _node_legal_input_states(spec: _NodeSpec, cand_tuple: tuple[PhysicalEdgeRepr
     if pinned_in is not None and pinned_in in legal: return [pinned_in]
     unscaled_legal = [s for s in legal if not s.is_quantized and not s.has_row_scale and not s.has_blk64_scale and not s.is_radix_packed and not s.has_outlier_split]
     if (isinstance(op, ScanOp) and not op.is_matrix_scan) or isinstance(op, TransferOp) or _is_custom_monoid_fold(op):
-        return [s for s in (unscaled_legal or legal) if s.is_identity_basis] or unscaled_legal or legal
-    return unscaled_legal or legal
+        id_cand = [s for s in unscaled_legal if s.is_identity_basis]
+        if id_cand: return id_cand
+        id_all = [s for s in legal if s.is_identity_basis]
+        if id_all: return id_all
+        raise BasisGaugeTypeError(f"{spec.node_id} ({kind}) requires identity-basis input representation", op=kind, expected="IdentityBasis", actual=", ".join(s.pretty() for s in legal))
+    if not unscaled_legal:
+        raise BasisGaugeTypeError(f"{spec.node_id} ({kind}) has no unscaled legal input representation", op=kind, expected="unscaled", actual=", ".join(s.pretty() for s in legal))
+    return unscaled_legal
 
 
 def _feasible_output_states(spec: _NodeSpec, in_state: PhysicalEdgeRepr, candidates: tuple[PhysicalEdgeRepr, ...], *, pinned_out: PhysicalEdgeRepr | None = None) -> tuple[PhysicalEdgeRepr, ...]:

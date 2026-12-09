@@ -1480,15 +1480,15 @@ def _emit_scalar_expr_cuda(expr: ScalarExpr, env: Mapping[str, str]) -> str:
         raise ValueError(f"Unsupported CUDA ScalarUnary op={op!r}")
     if isinstance(expr, ScalarBinary):
         a, b = _emit_scalar_expr_cuda(expr.a, env), _emit_scalar_expr_cuda(expr.b, env)
-        op = expr.op
-        if op == "add": return f"(({a}) + ({b}))"
-        if op == "sub": return f"(({a}) - ({b}))"
-        if op == "mul": return f"(({a}) * ({b}))"
-        if op == "div": return f"(({a}) / ({b}))"
-        if op == "max": return f"fmaxf({a}, {b})"
-        if op == "min": return f"fminf({a}, {b})"
-        if op == "pow": return f"powf(fmaxf({a}, 0.0f), {b})"
-        raise ValueError(f"Unsupported CUDA ScalarBinary op={op!r}")
+        bop = expr.op
+        if bop == "add": return f"(({a}) + ({b}))"
+        if bop == "sub": return f"(({a}) - ({b}))"
+        if bop == "mul": return f"(({a}) * ({b}))"
+        if bop == "div": return f"(({a}) / ({b}))"
+        if bop == "max": return f"fmaxf({a}, {b})"
+        if bop == "min": return f"fminf({a}, {b})"
+        if bop == "pow": return f"powf(fmaxf({a}, 0.0f), {b})"
+        raise ValueError(f"Unsupported CUDA ScalarBinary op={bop!r}")
     if isinstance(expr, ScalarSelect):
         l, r = _emit_scalar_expr_cuda(expr.lhs, env), _emit_scalar_expr_cuda(expr.rhs, env)
         tv, fv = _emit_scalar_expr_cuda(expr.t_val, env), _emit_scalar_expr_cuda(expr.f_val, env)

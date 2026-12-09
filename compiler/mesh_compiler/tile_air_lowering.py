@@ -28,6 +28,7 @@ from .air_emitter import (
     _f32_llvm_hex,
     _format_air_sig,
     compile_air_metallib,
+    emit_scalar_expr_air_ssa,
 )
 from .hardware_model import AirCapability, air_capability_for_node
 from .algebra import (
@@ -1772,7 +1773,12 @@ def _emit_radix_pack2_kernel(
     R_pk, max_wg = (rows + 1) // 2, nsg * 32
     t_init, t_step = ("%tid", max_wg) if nsg > 1 else ("%lane", 32)
     em = _AirFuncEmitter(kernel_name)
-    sm_r = tuple(em.add_tg_array(f"{tg_pfx}_rp{i}", nsg, "float") for i in range(4)) if nsg > 1 else ("", "", "", "")
+    sm_r: tuple[str, str, str, str] = (
+        em.add_tg_array(f"{tg_pfx}_rp0", nsg, "float"),
+        em.add_tg_array(f"{tg_pfx}_rp1", nsg, "float"),
+        em.add_tg_array(f"{tg_pfx}_rp2", nsg, "float"),
+        em.add_tg_array(f"{tg_pfx}_rp3", nsg, "float"),
+    ) if nsg > 1 else ("", "", "", "")
     ret_blk = em.extract_group_and_guard(2, (("pair_idx", R_pk), ("b_idx", batch) if rms_cfg is not None else ("dummy_y", 1)), do_pfx=f"do_{tg_pfx}rp")
     if nsg > 1:
         em.emit("  %sg = lshr i32 %tid, 5\n  %lane = and i32 %tid, 31")
@@ -2318,61 +2324,10 @@ def _lower_recurrent_carry(prog: TileMonoidProgram, kname: str, plan: CanonicalE
 # ---------------------------------------------------------------------------
 
 def _emit_scalar_expr_air(em: _AirFuncEmitter, expr: ScalarExpr, env: Mapping[str, str], pfx: str = "se") -> str:
-    if isinstance(expr, ScalarConst):
-        return _f32_llvm_hex(float(expr.value))
-    if isinstance(expr, ScalarVar):
-        return env[expr.name]
-    if isinstance(expr, ScalarUnary):
-        v = _emit_scalar_expr_air(em, expr.x, env, f"{pfx}_u")
-        op = expr.op
-        if op == "exp": return em.air_f32("fast_exp", v, pfx=f"{pfx}_exp")
-        if op == "exp2": return em.air_f32("fast_exp2", v, pfx=f"{pfx}_e2")
-        if op == "log": return em.air_f32("fast_log", em.air_fmax(v, _EPS_SAFE_F32, f"{pfx}_lgm"), pfx=f"{pfx}_log")
-        if op == "log2":
-            lg = em.air_f32("fast_log", em.air_fmax(v, _EPS_SAFE_F32, f"{pfx}_l2m"), pfx=f"{pfx}_l2l")
-            return em.f32_mul(lg, _f32_llvm_hex(1.4426950408889634), f"{pfx}_l2")
-        if op == "rsqrt": return em.air_f32("fast_rsqrt", em.air_fmax(v, _EPS_SAFE_F32, f"{pfx}_rsm"), pfx=f"{pfx}_rsq")
-        if op == "sqrt":
-            cl = em.air_fmax(v, _F32_ZERO, f"{pfx}_sqm")
-            return em.f32_sel(em.f32_cmp("ogt", cl, _F32_ZERO, f"{pfx}_sqz"), em.f32_mul(cl, em.air_f32("fast_rsqrt", em.air_fmax(cl, _EPS_SAFE_F32, f"{pfx}_sqc"), pfx=f"{pfx}_sqr"), f"{pfx}_sqv"), _F32_ZERO, f"{pfx}_sq")
-        if op == "abs": return em.air_f32("fast_fabs", v, pfx=f"{pfx}_abs")
-        if op == "neg": return em.f32_neg(v, f"{pfx}_neg")
-        if op == "tanh": return em.air_f32("fast_tanh", v, pfx=f"{pfx}_th")
-        if op == "relu": return em.air_fmax(v, _F32_ZERO, f"{pfx}_rl")
-        if op == "sigmoid":
-            e = em.air_f32("fast_exp", em.f32_neg(v, f"{pfx}_sn"), pfx=f"{pfx}_se")
-            return em.f32_div(_F32_ONE, em.f32_add(_F32_ONE, e, f"{pfx}_sd"), f"{pfx}_sg")
-        if op == "silu":
-            e = em.air_f32("fast_exp", em.f32_neg(v, f"{pfx}_sln"), pfx=f"{pfx}_sle")
-            return em.f32_div(v, em.f32_add(_F32_ONE, e, f"{pfx}_sld"), f"{pfx}_sl")
-        if op == "gelu":
-            v3 = em.f32_mul(em.f32_mul(v, v, f"{pfx}_g2"), v, f"{pfx}_g3")
-            inner = em.f32_mul(_f32_llvm_hex(0.7978845608028654), em.f32_add(v, em.f32_mul(_f32_llvm_hex(0.044715), v3, f"{pfx}_gc"), f"{pfx}_ga"), f"{pfx}_gi")
-            return em.f32_mul(em.f32_mul(_f32_llvm_hex(0.5), v, f"{pfx}_gh"), em.f32_add(_F32_ONE, em.air_f32("fast_tanh", inner, pfx=f"{pfx}_gt"), f"{pfx}_gp"), f"{pfx}_gl")
-        if op == "recip": return em.f32_div(_F32_ONE, v, f"{pfx}_rcp")
-        raise ValueError(f"Unsupported AIR ScalarUnary op={op!r}")
-    if isinstance(expr, ScalarBinary):
-        a = _emit_scalar_expr_air(em, expr.a, env, f"{pfx}_a")
-        b = _emit_scalar_expr_air(em, expr.b, env, f"{pfx}_b")
-        op = expr.op
-        if op == "add": return em.f32_add(a, b, f"{pfx}_add")
-        if op == "sub": return em.f32_sub(a, b, f"{pfx}_sub")
-        if op == "mul": return em.f32_mul(a, b, f"{pfx}_mul")
-        if op == "div": return em.f32_div(a, b, f"{pfx}_div")
-        if op == "max": return em.air_fmax(a, b, f"{pfx}_max")
-        if op == "min": return em.f32_sel(em.f32_cmp("olt", a, b, f"{pfx}_mnc"), a, b, f"{pfx}_min")
-        if op == "pow":
-            lg = em.air_f32("fast_log", em.air_fmax(a, _EPS_SAFE_F32, f"{pfx}_pwm"), pfx=f"{pfx}_pwl")
-            return em.air_f32("fast_exp", em.f32_mul(b, lg, f"{pfx}_pwe"), pfx=f"{pfx}_pow")
-        raise ValueError(f"Unsupported AIR ScalarBinary op={op!r}")
-    if isinstance(expr, ScalarSelect):
-        l = _emit_scalar_expr_air(em, expr.lhs, env, f"{pfx}_l")
-        r = _emit_scalar_expr_air(em, expr.rhs, env, f"{pfx}_r")
-        tv = _emit_scalar_expr_air(em, expr.t_val, env, f"{pfx}_t")
-        fv = _emit_scalar_expr_air(em, expr.f_val, env, f"{pfx}_f")
-        pred = {"gt": "ogt", "ge": "oge", "lt": "olt", "le": "ole", "eq": "oeq", "ne": "one"}[expr.cmp_op]
-        return em.f32_sel(em.f32_cmp(pred, l, r, f"{pfx}_sc"), tv, fv, f"{pfx}_sel")
-    raise TypeError(f"Unsupported AIR ScalarExpr: {type(expr)!r}")
+    ir_s, out_v = emit_scalar_expr_air_ssa(expr, env, pfx=em.ssa(pfx)[1:])
+    if ir_s:
+        em.emit_block(ir_s)
+    return out_v
 
 
 def _lower_generic_row_fold_air(
@@ -2480,7 +2435,8 @@ def _lower_generic_streaming_2c_air(
             raw_o = em.load_slot(sl_v, f"s2ov{idx_i}")
             assert cir.vector_finalize is not None
             fin_o = _emit_scalar_expr_air(em, cir.vector_finalize, {**fenv, cir.vector_carrier_name: raw_o}, f"s2f{idx_i}")
-            em.store_elem_f32("%O", em.i64_offset(o_base, di, 1, f"s2oi{idx_i}"), _emit_fused_epilogue_f32(em, fin_o, plan, pfx=f"s2ep{idx_i}"), o_atom, f"s2st{idx_i}")
+            out_v = _emit_fused_epilogue_f32(em, fin_o, plan, pfx=f"s2ep{idx_i}") if plan is not None else fin_o
+            em.store_elem_f32("%O", em.i64_offset(o_base, di, 1, f"s2oi{idx_i}"), out_v, o_atom, f"s2st{idx_i}")
 
         em.emit_if(em.i32_cmp("ult", d_idx, D_v, f"s2dok{sl_i}"), _store_d, pfx=f"s2dw{sl_i}")
     em.br(ret_blk)

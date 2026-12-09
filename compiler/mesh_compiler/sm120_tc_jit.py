@@ -678,7 +678,8 @@ def _emit_parametric_tc_gemm(
     if tspec is not None and tspec.radix_spec is not None and isinstance((_mr_core := tspec.strata[0].codec.unwrap_transforms().core), MixedRadixPack):
         return _emit_mixed_radix_tc_gemm(prog, _mr_core, bm=bm, bn=bn, bk=bk, stages=stages, split_k=split_k, plan=eff_plan, out_bf16=out_bf16, epilogue_ops=epilogue_ops, kernel_name=kernel_name)
     st0 = tspec.strata[0] if (tspec is not None and tspec.strata) else None
-    weight_micro = st0.micro if st0 is not None else None
+    is_direct_w_bf16 = bool(tspec is not None and tspec.is_direct_bf16)
+    weight_micro = None if is_direct_w_bf16 else (st0.micro if st0 is not None else None)
     sp_nvfp4 = st0.sparse_nvfp4 if st0 is not None else None
 
     eff_nvfp4 = bool(is_nvfp4) or (eff_wc is None and not is_fp8 and prog is not None and len(prog.inputs) >= 2 and prog.inputs[0].domain.is_uniform and prog.inputs[1].domain.is_uniform and prog.inputs[0].primary_atom == TensorAtom.NVFP4_E2M1 and prog.inputs[1].primary_atom == TensorAtom.NVFP4_E2M1)
@@ -693,6 +694,8 @@ def _emit_parametric_tc_gemm(
     is_w_mxfp8 = bool(st0 is not None and "fp8" in st0.legal_codomains and not is_w_nvfp4)
     use_w4a4_nvfp4_tc = weight_micro is not None and eff_act in ("bf16", "nvfp4", "mixed_bf16_nvfp4") and not trans_a and bk in (64, 128) and is_w_nvfp4
     use_w8a8_mxfp8_tc = weight_micro is not None and eff_act == "bf16" and not trans_a and bk in (64, 128) and is_w_mxfp8 and not use_w4a4_nvfp4_tc
+    if is_w_mxfp8 and not use_w8a8_mxfp8_tc:
+        raise ValueError(f"SM120 OCP MXFP8 weight requires native mma_mxf8_e4m3_m16n8k32 (eff_act={eff_act!r}, trans_a={trans_a}, bk={bk}); BF16 software-unpack fallback is forbidden")
 
     use_w4a4_prequant_a = use_w4a4_nvfp4_tc and eff_act in ("nvfp4", "mixed_bf16_nvfp4")
     use_nvfp4_mma = eff_nvfp4 or use_w4a4_nvfp4_tc
@@ -740,7 +743,8 @@ def _emit_parametric_tc_gemm(
         w_p, w_call = cuda_codec_params_and_call_args(weight_micro, "w_", "(int64_t)n_row * num_k_tiles + k_tile", "k_tile", row_idx_expr="n_row", ptr_overrides=ptr_ov)
         params.extend(w_p); b_dec_args = ", ".join(w_call)
     else:
-        params.append((f"const {'uint8_t' if (is_fp8 or eff_nvfp4) else 'uint16_t'}* __restrict__ B_mat", "B_mat", "ptr"))
+        b_param_nm = "w_data" if is_direct_w_bf16 else "B_mat"
+        params.append((f"const {'uint8_t' if (is_fp8 or eff_nvfp4) else 'uint16_t'}* __restrict__ {b_param_nm}", b_param_nm, "ptr"))
         if eff_nvfp4:
             params.extend([("const uint8_t* __restrict__ sfA", "sfA", "ptr"), ("const uint8_t* __restrict__ sfB", "sfB", "ptr")])
 
@@ -797,8 +801,9 @@ def _emit_parametric_tc_gemm(
             if stage_raw_b and raw_b_spec is not None:
                 load_b_raw = _emit_tc_raw_b_cp_async(smem_braw_v4=smem_braw_v4, raw_v4=raw_b_v4, threads=threads, raw_ptr=f"w_{raw_b_spec.name}", nkb_expr="num_k_tiles", block_bytes=int(raw_b_spec.block_bytes), zfill_ptr="A")
             load_b = _emit_tc_codec_b_unpack(bn=bn, total_warps=total_warps, dec_fn=w_dec_fn, call_args=b_dec_args, row_v4=row_v4, swz_fn="tc_swz")
-        elif trans_b:
-            load_b = _emit_tc_gemm_cp_async_stage(smem_ptr="sB", total_v4=smem_b_v4, row_v4=row_v4, threads=threads, row_base="bn0", row_lim="N", k_off_expr="k_off", k_lim_expr="K", epv=epv, elem_bytes=elem_bytes, g_ptr_expr="B_mat + b_batch + (int64_t)gr * K + gc", fast_flag="fast_b", swz_fn="tc_swz", indent="            ")
+        elif trans_b or is_direct_w_bf16:
+            b_sym = "w_data" if is_direct_w_bf16 else "B_mat"
+            load_b = _emit_tc_gemm_cp_async_stage(smem_ptr="sB", total_v4=smem_b_v4, row_v4=row_v4, threads=threads, row_base="bn0", row_lim="N", k_off_expr="k_off", k_lim_expr="K", epv=epv, elem_bytes=elem_bytes, g_ptr_expr=f"{b_sym} + b_batch + (int64_t)gr * K + gc", fast_flag="fast_b", swz_fn="tc_swz", indent="            ")
         else:
             load_b = [f"            for (int idx = tid; idx < {bn * bk}; idx += {threads}) {{ int r = idx / {bk}, c = idx % {bk}, gr = bn0 + r, gc = k_off + c; reinterpret_cast<{c_ty}*>(sB + r * {row_v4} + tc_swz(r, c >> {sh}))[c & {msk}] = (gr < N && gc < K) ? B_mat[b_batch + (int64_t)gc * N + gr] : 0; }}"]
 
@@ -848,7 +853,7 @@ def _emit_parametric_tc_gemm(
         batch_setup = [
             "    const int64_t a_batch = (int64_t)b * M * K, b_batch = (int64_t)b * N * K;",
             f"    const bool fast_a = ((K & {epv - 1}) == 0) && ((reinterpret_cast<uintptr_t>(A + a_batch) & 15ULL) == 0ULL);",
-            *([f"    const bool fast_b = ((K & {epv - 1}) == 0) && ((reinterpret_cast<uintptr_t>(B_mat + b_batch) & 15ULL) == 0ULL);"] if (weight_micro is None and trans_b) else []),
+            *([f"    const bool fast_b = ((K & {epv - 1}) == 0) && ((reinterpret_cast<uintptr_t>({'w_data' if is_direct_w_bf16 else 'B_mat'} + b_batch) & 15ULL) == 0ULL);"] if (weight_micro is None and (trans_b or is_direct_w_bf16)) else []),
         ]
 
     smem_decls = ([f"    u128_t* sB_scratch = smem + {stages * stage_v4};"] if stage_raw_b else []) + ([f"    u128_t* s_lut_base = smem + {stages * stage_v4 + sb_scratch_v4};"] if lut_smem else [])

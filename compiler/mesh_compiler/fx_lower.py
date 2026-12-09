@@ -876,10 +876,7 @@ def lift_fx_to_mesh_ir(
         elif fn.op == "call_method" and (mh := _METHOD_LIFTERS.get(tname)) is not None: matched = mh(fn, ctx)
         elif fn.op == "call_module": matched = _lift_call_module(fn, ctx)
         if not matched:
-            inps: list[str | None] = []; collect_fx_node_inputs(fn.args, inps); collect_fx_node_inputs(fn.kwargs, inps)
-            n_inps = sum(1 for i in inps if i is not None)
-            fallback_op: TileOp = PointwiseOp(expr=ScalarBinary("add", ScalarVar("x"), ScalarVar("y"))) if n_inps >= 2 else PointwiseOp(expr=ScalarVar("x"))
-            nodes.append(IRNode(opaque_op_kind, mg_dt, inps, [fn.name], region_id=reg, branch_id=br, attrs={"fx_node": fn.name, **({"op_name": tname} if tname else {})}, op=fallback_op))
+            raise NotImplementedError(f"Unsupported FX node {fn.op}:{tname!r} (name={fn.name!r}); silent fallback_op synthesis is forbidden")
     return MeshIRGraph(nodes=nodes, values=values), fx_map
 
 def lower_fx_to_mesh_ir(

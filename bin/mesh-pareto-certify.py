@@ -1207,7 +1207,8 @@ def _certify_single_program(
         eff_peak_bf16_tf = peak_bf16_tf * float(max(1, realized_w))
         distortion_mse = 10.0 ** (-snr_db / 10.0)
         hw_util_frac = (float(realized_w) / float(req_w)) if req_w > 1 else 1.0
-        cluster_cov_frac = float(realized_w) / float(max(1, available_cluster_ranks))
+        optimal_subset_active = bool(dropped_participants and optimal_subset_speedup >= 1.0)
+        cluster_cov_frac = 1.0 if optimal_subset_active else (float(realized_w) / float(max(1, available_cluster_ranks)))
 
         # Effective storage bits/elem across weights + solved intermediate edges
         total_w_elems = max(1.0, sum(float(t.numel()) for t in params_cpu.values()) * (float(req_w) if spec.topology == "tp_linear" else 1.0))
