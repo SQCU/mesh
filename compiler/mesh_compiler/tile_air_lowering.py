@@ -32,8 +32,10 @@ from .air_emitter import (
 )
 from .hardware_model import AirCapability, air_capability_for_node
 from .algebra import (
-    ALG_C0_COMM, ALG_C1_LIFTED, ALG_C2_INTERVAL, MonoidCombineIR, PointwiseOp,
-    ScalarBinary, ScalarConst, ScalarExpr, ScalarSelect, ScalarUnary, ScalarVar,
+    ALG_C0_COMM, ALG_C1_LIFTED, ALG_C2_INTERVAL, ONLINE_LSE_COMBINE_IR, WELFORD_COMBINE_IR,
+    FrameCastOp, MonoidCombineIR, PointwiseOp, RowFoldOp,
+    ScalarBinary, ScalarConst, ScalarExpr, ScalarSelect, ScalarUnary, ScalarVar, ScanOp,
+    classify_monoid_algebra,
 )
 from .basis_gauge_types import type_check_program
 from .codec_algebra import CodecExpr
@@ -231,6 +233,12 @@ class _AirFuncEmitter:
     def air_f32(self, fn: str, arg: str, *, attr: str = "#11", pfx: str = "af") -> str: return self.op(pfx, f"call fast float @air.{fn}.f32(float {arg}) {attr}")
     def air_fmax(self, a: str, b: str, pfx: str = "fmx") -> str: return self.op(pfx, f"call fast float @air.fast_fmax.f32(float {a}, float {b}) #11")
     def air_shfl_xor(self, val: str, mask: int, pfx: str = "sx") -> str: return self.op(pfx, f"call fast float @air.simd_shuffle_xor.f32(float {val}, i16 {mask}) #15")
+
+    def scalar_expr(self, expr: ScalarExpr, env: Mapping[str, str], pfx: str = "se") -> str:
+        ir_s, out_v = emit_scalar_expr_air_ssa(expr, env, pfx=self.ssa(pfx)[1:])
+        if ir_s:
+            self.emit_block(ir_s)
+        return out_v
 
     def i1_and(self, a: str, b: str, pfx: str = "ba") -> str:
         return b if a == "true" else (a if b == "true" else self.op(pfx, f"and i1 {a}, {b}"))
@@ -740,17 +748,16 @@ def _emit_e4m3_decode_f32(em: _AirFuncEmitter, u32_val: str, pfx: str = "e4m3") 
     return em.f32_sel(isnan, _F32_ZERO, em.f32_sel(issub, subv, nv, f"{pfx}_v0"), f"{pfx}_v")
 
 
-def _emit_c1_simd_butterfly_reduce(em: _AirFuncEmitter, combine_kind: str, carriers: tuple[str, ...], pfx: str = "bfly", *, xor_masks: Sequence[int] | None = None) -> tuple[str, ...]:
+def _emit_c1_simd_butterfly_reduce(em: _AirFuncEmitter, cir: MonoidCombineIR, carriers: tuple[str, ...], pfx: str = "bfly", *, xor_masks: Sequence[int] | None = None) -> tuple[str, ...]:
     masks = tuple(int(m) for m in xor_masks) if xor_masks is not None else _resolve_row_reduce_xor_masks(32)
     cur = carriers
     for st, mask in enumerate(masks):
         peers = [em.air_shfl_xor(cvar, mask, f"{pfx}_s{st}_c{ci}") for ci, cvar in enumerate(cur)]
-        if combine_kind == "online_lse":
-            cur = _emit_c1_lse_combine(em, cur[0], cur[1], peers[0], peers[1], f"{pfx}_s{st}")
-        elif combine_kind == "welford":
-            cur = _emit_c1_welford_combine(em, cur[0], cur[1], cur[2], peers[0], peers[1], peers[2], f"{pfx}_s{st}")
-        else:
-            raise ValueError(f"Unsupported C1 butterfly combine_kind: {combine_kind!r}")
+        env: dict[str, str] = {}
+        for ci, cn in enumerate(cir.scalar_carriers):
+            env[f"a_{cn}"] = cur[ci]
+            env[f"b_{cn}"] = peers[ci]
+        cur = tuple(em.scalar_expr(ce, env, f"{pfx}_s{st}_r{i}") for i, ce in enumerate(cir.combine_exprs))
     return cur
 
 
@@ -806,7 +813,7 @@ def _emit_c1_lse_fold_and_store(
         valid = _emit_lse_valid_i1(em, elem, guard_ok, f"{pfx}_ev")
         return _emit_c1_lse_combine(em, c[0], c[1], em.f32_sel(valid, elem, _NEG_SENTINEL_F32, f"{pfx}_lm"), em.f32_sel(valid, _F32_ONE, _F32_ZERO, f"{pfx}_ll"), f"{pfx}_st")
     m_acc, l_acc = em.emit_for_loop(j_start, j_end, 32, _step, carried=(("m", "float", _NEG_SENTINEL_F32), ("l", "float", _F32_ZERO)), pfx=pfx)
-    fin_m, fin_l = _emit_c1_simd_butterfly_reduce(em, "online_lse", (m_acc, l_acc), f"{pfx}_bf")
+    fin_m, fin_l = _emit_c1_simd_butterfly_reduce(em, ONLINE_LSE_COMBINE_IR, (m_acc, l_acc), f"{pfx}_bf")
     _emit_lse_lane0_store(em, out_buf, lambda: out_idx64, fin_m, fin_l, ret_blk, pfx=f"{pfx}_out")
 
 
@@ -819,7 +826,8 @@ def _emit_lse_leaf_from_fold(em: _AirFuncEmitter, j_phi: str, contracts: Sequenc
     guard_ok = "true"
     for mi, mnode in enumerate(maps):
         guard_ok = em.i1_and(guard_ok, _emit_affine_guard_i1(em, mnode.guard, "%m_idx", j_phi, f"{pfx}_mg{mi}"), f"{pfx}_ga{mi}")
-        if mnode.expr_kind in ("softcap", "score_mod", "act"):
+        pd = dict(mnode.params)
+        if float(pd.get("scale", 1.0)) != 1.0 or float(pd.get("softcap", 0.0)) != 0.0 or str(pd.get("act", "") or ""):
             elem = _emit_map_coord_value_f32(em, mnode, elem, f"{pfx}_mc{mi}")
     return elem, guard_ok
 
@@ -837,20 +845,20 @@ def _lse_args_and_base(
 
 
 def _lower_c1_row_reduce_kernel(prog: TileMonoidProgram, kernel_name: str, plan: CanonicalEpiloguePlan) -> tuple[AirKernelSpec, str]:
-    combine_kind = prog.monoid.combine_kind
+    cir = prog.monoid.resolved_combine_ir
     contracts, maps = _find_nodes(prog.fold)
     B, M, dom_n = int(prog.batch), int(prog.m), int(prog.fold.domain_extent)
     em = _AirFuncEmitter(kernel_name)
 
-    if combine_kind == "online_lse":
+    if cir == ONLINE_LSE_COMBINE_IR:
         ret_blk = em.extract_group_and_guard(2, (("m_idx", M), ("b_idx", B)), do_pfx="do_row")
         dyn_args, x_atom, base = _lse_args_and_base(em, prog, contracts, M, dom_n, "LSE", 2)
         row_flat = em.linear_offset_i64([("%b_idx", M), ("%m_idx", 1)], "rflat")
         _emit_c1_lse_fold_and_store(em, "%lane", dom_n, lambda j: _emit_lse_leaf_from_fold(em, j, contracts, maps, base, x_atom, "lse"), "%LSE", row_flat, ret_blk, "lse")
         return em.finish_kernel(dyn_args, ret_blk)
 
-    if combine_kind != "welford":
-        raise ValueError(f"Unsupported C1 row-reduce combine_kind: {combine_kind!r}")
+    if cir != WELFORD_COMBINE_IR:
+        raise ValueError(f"Unsupported C1 row-reduce combine_ir: {cir!r}")
     x_atom = prog.inputs[0].primary_atom if prog.inputs else TensorAtom.BF16
     o_atom = _out_atom(prog, x_atom)
     dyn_args = (("buf_r", _atom_llvm_ty(x_atom)[1], "X"), ("buf_w", _atom_llvm_ty(o_atom)[1], "Y"), ("buf_w", "float", "MEAN"), ("buf_w", "float", "VAR"), ("lane", "", "lane"), ("group_u2", "", "group"))
@@ -865,7 +873,7 @@ def _lower_c1_row_reduce_kernel(prog: TileMonoidProgram, kernel_name: str, plan:
         return _emit_c1_welford_combine(em, c[0], c[1], c[2], lc, lmu, _F32_ZERO, "wlf_s")
 
     c_acc, mu_acc, m2_acc = em.emit_for_loop("%lane", dom_n, 32, _wlf_step, carried=(("c", "float", _F32_ZERO), ("mu", "float", _F32_ZERO), ("m2", "float", _F32_ZERO)), pfx="wlf")
-    fin_c, fin_mu, fin_m2 = _emit_c1_simd_butterfly_reduce(em, "welford", (c_acc, mu_acc, m2_acc), "wlf_bf")
+    fin_c, fin_mu, fin_m2 = _emit_c1_simd_butterfly_reduce(em, cir, (c_acc, mu_acc, m2_acc), "wlf_bf")
     var_f = em.f32_div(fin_m2, em.air_fmax(fin_c, _F32_ONE, "csafe"), "var")
     raw_eps = dict(prog.metadata).get("eps", dict(prog.epilogue.params).get("eps", 1e-5))
     eps = float(1e-5 if raw_eps is None else raw_eps)
@@ -2022,7 +2030,7 @@ def _lower_pointwise_kernel(prog: TileMonoidProgram, kernel_name: str, plan: Can
     all_bf16 = all(a == TensorAtom.BF16 for a in in_atoms)
 
     def _eval_pw(em: _AirFuncEmitter, vals: Sequence[str], pfx: str = "pw") -> str:
-        return _emit_scalar_expr_air(em, pw_op.expr, {in_vars[i]: vals[i] for i in range(n_in)}, pfx)
+        return em.scalar_expr(pw_op.expr, {in_vars[i]: vals[i] for i in range(n_in)}, pfx)
 
     def _pw_one(em: _AirFuncEmitter, rb: str, col: str, pfx: str) -> str:
         ci = em.i64_offset(rb, col, 1, f"{pfx}_i")
@@ -2323,13 +2331,6 @@ def _lower_recurrent_carry(prog: TileMonoidProgram, kname: str, plan: CanonicalE
 # 7. Executable ScalarExpr / MonoidCombineIR Lowerers & Structural Dispatcher
 # ---------------------------------------------------------------------------
 
-def _emit_scalar_expr_air(em: _AirFuncEmitter, expr: ScalarExpr, env: Mapping[str, str], pfx: str = "se") -> str:
-    ir_s, out_v = emit_scalar_expr_air_ssa(expr, env, pfx=em.ssa(pfx)[1:])
-    if ir_s:
-        em.emit_block(ir_s)
-    return out_v
-
-
 def _lower_generic_row_fold_air(
     prog: TileMonoidProgram, kernel_name: str, plan: CanonicalEpiloguePlan,
 ) -> tuple[AirKernelSpec, str]:
@@ -2351,28 +2352,21 @@ def _lower_generic_row_fold_air(
         xv = em.load_elem_f32("%X", em.i64_offset(x_base, k_phi, 1, "rfxi"), x_atom, "rfx")
         if scale_v != 1.0:
             xv = em.f32_mul(xv, _f32_llvm_hex(scale_v), "rfxs")
-        lifted = [_emit_scalar_expr_air(em, le, {"x": xv}, f"rfl{i}") for i, le in enumerate(cir.lift_exprs)]
+        lifted = [em.scalar_expr(le, {"x": xv}, f"rfl{i}") for i, le in enumerate(cir.lift_exprs)]
         env: dict[str, str] = {"x": xv}
         for ci, cn in enumerate(cir.scalar_carriers):
             env[f"a_{cn}"] = carried[ci]
             env[f"b_{cn}"] = lifted[ci]
-        return tuple(_emit_scalar_expr_air(em, ce, env, f"rfc{i}") for i, ce in enumerate(cir.combine_exprs))
+        return tuple(em.scalar_expr(ce, env, f"rfc{i}") for i, ce in enumerate(cir.combine_exprs))
 
-    state = list(em.emit_for_loop("%lane", K, 32, _step, carried=init_carried, pfx="rflp"))
-    for mask in (16, 8, 4, 2, 1):
-        peers = [em.air_shfl_xor(sv, mask, f"rfsh{mask}_{ci}") for ci, sv in enumerate(state)]
-        env_s: dict[str, str] = {}
-        for ci, cn in enumerate(cir.scalar_carriers):
-            env_s[f"a_{cn}"] = state[ci]
-            env_s[f"b_{cn}"] = peers[ci]
-        state = [_emit_scalar_expr_air(em, ce, env_s, f"rfsc{mask}_{i}") for i, ce in enumerate(cir.combine_exprs)]
+    state = _emit_c1_simd_butterfly_reduce(em, cir, em.emit_for_loop("%lane", K, 32, _step, carried=init_carried, pfx="rflp"), "rfbf", xor_masks=(16, 8, 4, 2, 1))
 
     fenv = {cn: state[ci] for ci, cn in enumerate(cir.scalar_carriers)}
     fenv["count_n"] = _f32_llvm_hex(float(K))
 
     def _store_out() -> None:
         for oi, fe in enumerate(cir.finalize_exprs):
-            ov = _emit_fused_epilogue_f32(em, _emit_scalar_expr_air(em, fe, fenv, f"rff{oi}"), plan, pfx=f"rfep{oi}")
+            ov = _emit_fused_epilogue_f32(em, em.scalar_expr(fe, fenv, f"rff{oi}"), plan, pfx=f"rfep{oi}")
             em.store_elem_f32("%O", em.i64_add_const(o_base, oi, f"rfoi{oi}"), ov, o_atom, f"rfst{oi}")
 
     em.emit_if(em.i32_cmp("eq", "%lane", 0, "rfl0"), _store_out, pfx="rfw", done_lbl=ret)
@@ -2409,17 +2403,17 @@ def _lower_generic_streaming_2c_air(
             score = _emit_contract_dot_f32(em, "%Q", q_base, 1, q_atom, "%K", em.i64_offset(k_b_base, k_phi, D_k, "s2kr"), 1, k_atom, D_k, cooperative_simd=True, pfx="s2qk")
             if score_map is not None:
                 score = _emit_map_coord_value_f32(em, score_map, score, "s2sm")
-            lifted = [_emit_scalar_expr_air(em, le, {"x": score}, f"s2l{i}") for i, le in enumerate(cir.lift_exprs)]
+            lifted = [em.scalar_expr(le, {"x": score}, f"s2l{i}") for i, le in enumerate(cir.lift_exprs)]
             env: dict[str, str] = {"x": score}
             for ci, cn in enumerate(cir.scalar_carriers):
                 env[f"a_{cn}"] = carried[ci]
                 env[f"b_{cn}"] = lifted[ci]
-            new_state = tuple(_emit_scalar_expr_air(em, ce, env, f"s2c{i}") for i, ce in enumerate(cir.combine_exprs))
+            new_state = tuple(em.scalar_expr(ce, env, f"s2c{i}") for i, ce in enumerate(cir.combine_exprs))
             for ci, cn in enumerate(cir.scalar_carriers):
                 env[f"new_{cn}"] = new_state[ci]
             assert cir.vector_update is not None
-            alpha = _emit_scalar_expr_air(em, cir.vector_update[0], env, "s2al")
-            beta = _emit_scalar_expr_air(em, cir.vector_update[1], env, "s2bt")
+            alpha = em.scalar_expr(cir.vector_update[0], env, "s2al")
+            beta = em.scalar_expr(cir.vector_update[1], env, "s2bt")
             _emit_pv_strided_accum(em, "%V", em.i64_offset(v_b_base, k_phi, D_v, "s2vr"), v_atom, D_v, o_slots, alpha, beta, "s2pv")
             return new_state
 
@@ -2434,7 +2428,7 @@ def _lower_generic_streaming_2c_air(
         def _store_d(sl_v: str = sl, di: str = d_idx, idx_i: int = sl_i) -> None:
             raw_o = em.load_slot(sl_v, f"s2ov{idx_i}")
             assert cir.vector_finalize is not None
-            fin_o = _emit_scalar_expr_air(em, cir.vector_finalize, {**fenv, cir.vector_carrier_name: raw_o}, f"s2f{idx_i}")
+            fin_o = em.scalar_expr(cir.vector_finalize, {**fenv, cir.vector_carrier_name: raw_o}, f"s2f{idx_i}")
             out_v = _emit_fused_epilogue_f32(em, fin_o, plan, pfx=f"s2ep{idx_i}") if plan is not None else fin_o
             em.store_elem_f32("%O", em.i64_offset(o_base, di, 1, f"s2oi{idx_i}"), out_v, o_atom, f"s2st{idx_i}")
 
@@ -2472,15 +2466,15 @@ def _compute_tile_air_launch_contract(
         grid = (m, b, 1)
     elif prog.indirect_domain is not None and prog.indirect_domain.mode == "ragged_ep":
         grid = (cdiv(n, 32), max(1, int(p_meta.get("num_ranks", prog.indirect_domain.group_count)) if prog.indirect_domain.direction == "dispatch" else m), 1)
-    elif prog.maps and prog.maps[0].expr_kind == "rms_norm":
+    elif isinstance(prog.op, RowFoldOp) and prog.op.is_euclidean_norm:
         grid = (cdiv(m, rp_rows), b, 1)
     elif prog.is_two_contract_stream or prog.is_c1_row_fold or (not prog.has_contraction and not prog.is_elementwise_map and not prog.is_interval_scan):
         grid = (m, b, 1)
-    elif prog.is_interval_scan:
-        grid = (cdiv(n, 32), b, 1) if prog.monoid.combine_kind == "affine_scan" else (n, b, 1)
-    elif prog.maps and prog.maps[0].expr_kind == "rope":
+    elif isinstance(prog.op, ScanOp) and not prog.op.is_single_step:
+        grid = (cdiv(n, 32), b, 1) if not prog.op.is_matrix_scan else (n, b, 1)
+    elif isinstance(prog.op, FrameCastOp) and prog.op.is_rope:
         grid = (cdiv(max(1, n // 2), wg), b * m, 1)
-    elif prog.maps and prog.maps[0].expr_kind == "repr_convert":
+    elif isinstance(prog.op, FrameCastOp) and not prog.op.is_rope:
         is_v4 = bool(eff_plan.use_vec_4sg) if eff_plan is not None else (wg == 128)
         has_km = any(anm == "K_MASK" for _, _, anm in arg_schema)
         grid = (cdiv(b * m, rp_rows), 1, 1) if (rp_rows > 1 or has_km or str(p_meta.get("scale_mode", "")).strip().lower() == "per_row") else (cdiv(cdiv(n, 64), 4) if is_v4 else cdiv(n, 64), b * m, 1)
@@ -2530,12 +2524,13 @@ def _lower_program_into_builder(
     del node
     eff_plan = plan if plan is not None else prog.selected_plan
     kname, ep_plan = _sanitize_ident(kernel_name or f"air_tm_{prog.name}"), resolve_canonical_epilogue(prog, epilogue_expr)
-    contracts, maps = _find_nodes(prog.fold)
+    contracts, _ = _find_nodes(prog.fold)
     cir = prog.monoid.resolved_combine_ir
+    mp = classify_monoid_algebra(cir)
     alg_cls, mk = int(prog.monoid.alg_class), prog.monoid.combine_kind
     meta = dict(prog.metadata)
     split_stage = int(meta.get("split_stage", 0))
-    map_ek = maps[0].expr_kind if maps else ""
+    op = prog.op
 
     eff_skip_fwht = bool(skip_fwht or ep_plan.skip_fwht or meta.get("skip_fwht", False))
     eff_wc, eff_kc = (weight_codec if weight_codec is not None else prog.weight_codec), (kv_codec if kv_codec is not None else prog.kv_codec)
@@ -2548,17 +2543,17 @@ def _lower_program_into_builder(
     if split_stage == 1:
         if cir.is_standard_online_softmax():
             spec, fn_ir = _emit_c1_online_softmax_streaming(prog, kname, None, kv_micro=kv_micro, is_split_stage1=True, tile_plan=eff_plan)
-        elif alg_cls == ALG_C1_LIFTED and mk == "online_lse":
+        elif cir == ONLINE_LSE_COMBINE_IR:
             spec, fn_ir = _lower_split_c1_lse_stage1_kernel(prog, kname)
         else:
-            raise ValueError(f"Unsupported SplitReduction Stage 1 monoid: alg_class={alg_cls}, combine_kind={mk!r}")
+            raise ValueError(f"Unsupported SplitReduction Stage 1 monoid: alg_class={alg_cls}, combine_ir={cir!r}")
     elif split_stage == 2:
         if cir.is_standard_online_softmax():
             spec, fn_ir = _lower_split_c1_softmax_stage2_kernel(prog, kname, ep_plan)
-        elif alg_cls == ALG_C1_LIFTED and mk == "online_lse":
+        elif cir == ONLINE_LSE_COMBINE_IR:
             spec, fn_ir = _lower_split_c1_lse_stage2_kernel(prog, kname)
         else:
-            raise ValueError(f"Unsupported SplitReduction Stage 2 monoid: alg_class={alg_cls}, combine_kind={mk!r}")
+            raise ValueError(f"Unsupported SplitReduction Stage 2 monoid: alg_class={alg_cls}, combine_ir={cir!r}")
     elif ind is not None:
         if ind.mode == "paged_kv":
             spec, fn_ir = _lower_indirect_paged_kv_kernel(prog, kname, ep_plan, kv_micro=kv_micro, tile_plan=eff_plan)
@@ -2566,14 +2561,14 @@ def _lower_program_into_builder(
             spec, fn_ir = _lower_indirect_ragged_ep_kernel(prog, kname, ep_plan)
         else:
             raise ValueError(f"Unsupported SIMT IndirectTileDomain mode {ind.mode!r}; grouped_moe lowers exclusively via APPLE_NAX")
-    elif map_ek == "recurrent_carry":
+    elif isinstance(op, ScanOp) and op.is_single_step:
         spec, fn_ir = _lower_recurrent_carry(prog, kname, ep_plan, tile_plan=eff_plan)
-    elif not contracts and map_ek in ("rms_norm", "rms_norm_bwd"):
-        is_bwd = str(meta.get("ad_phase", "")).strip().lower() == "bwd" or map_ek == "rms_norm_bwd"
+    elif not contracts and isinstance(op, RowFoldOp) and (op.is_euclidean_norm or op.is_bwd):
+        is_bwd = op.is_bwd or str(meta.get("ad_phase", "")).strip().lower() == "bwd"
         spec, fn_ir = (_lower_rms_norm_bwd_kernel if is_bwd else _lower_rms_norm_kernel)(prog, kname, ep_plan, tile_plan=eff_plan)
-    elif not contracts and map_ek == "rope":
+    elif not contracts and isinstance(op, FrameCastOp) and op.is_rope:
         spec, fn_ir = _lower_rope_kernel(prog, kname, ep_plan, tile_plan=eff_plan)
-    elif not contracts and map_ek == "repr_convert":
+    elif not contracts and isinstance(op, FrameCastOp) and not op.is_rope:
         spec, fn_ir = _lower_repr_convert_kernel(prog, kname, ep_plan, tile_plan=eff_plan)
     elif not contracts and prog.is_elementwise_map:
         spec, fn_ir = _lower_pointwise_kernel(prog, kname, ep_plan, tile_plan=eff_plan)
@@ -2584,16 +2579,16 @@ def _lower_program_into_builder(
             spec, fn_ir = _lower_generic_streaming_2c_air(prog, kname, ep_plan)
     elif contracts and alg_cls == ALG_C0_COMM:
         raise ValueError(f"Apple C0 contractions ({prog.name!r}) lower exclusively via canonical APPLE_NAX in air_emitter.py")
-    elif alg_cls == ALG_C1_LIFTED and mk in ("online_lse", "welford"):
+    elif cir in (ONLINE_LSE_COMBINE_IR, WELFORD_COMBINE_IR):
         spec, fn_ir = _lower_c1_row_reduce_kernel(prog, kname, ep_plan)
     elif alg_cls in (ALG_C0_COMM, ALG_C1_LIFTED) and not contracts:
         spec, fn_ir = _lower_generic_row_fold_air(prog, kname, ep_plan)
-    elif alg_cls == ALG_C2_INTERVAL and mk == "affine_scan":
+    elif mp.is_affine_scan:
         spec, fn_ir = _lower_c2_affine_scan_kernel(prog, kname, ep_plan)
-    elif alg_cls == ALG_C2_INTERVAL and mk == "matrix_scan":
+    elif mp.is_matrix_scan:
         spec, fn_ir = _lower_c2_matrix_scan_kernel(prog, kname, ep_plan)
     else:
-        raise ValueError(f"Unsupported TileMonoidProgram monoid: alg_class={alg_cls}, combine_kind={mk!r}")
+        raise ValueError(f"Unsupported TileMonoidProgram monoid: alg_class={alg_cls}, combine_ir={cir!r}")
 
     xor_masks = _resolve_row_reduce_xor_masks(32)
     mb._register(spec, fn_ir)
@@ -2745,8 +2740,8 @@ def compile_chunked_c2_affine_scan_air_metallib(
         eff_splits = max(2, int(eff_plan.split_factor))
     else:
         eff_splits = max(2, int(splits))
-    if prog.monoid.combine_kind != "affine_scan":
-        raise ValueError(f"Expected affine_scan monoid, got {prog.monoid.combine_kind!r}")
+    if not classify_monoid_algebra(prog.monoid.resolved_combine_ir).is_affine_scan:
+        raise ValueError(f"Expected affine_scan monoid, got {prog.monoid.resolved_combine_ir!r}")
     c = _resolve_air_cap_for_lowering(cap, node)
     pfx, ep_plan = _sanitize_ident(kernel_prefix or f"air_tm_c2_chunked_{prog.name}_sp{eff_splits}"), resolve_canonical_epilogue(prog, epilogue_expr)
     (sp1, ir1), (sp2, ir2) = _lower_chunked_c2_affine_scan_air_pair(prog, eff_splits, pfx, ep_plan)

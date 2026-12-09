@@ -9,7 +9,7 @@ import inspect
 import math
 from typing import Any, Callable
 
-from .algebra import ContractOp, scalar_expr_from_op, scalar_expr_unary_activation
+from .algebra import ContractOp, ScanOp, scalar_expr_from_op, scalar_expr_unary_activation
 from .basis_gauge_types import type_check_program
 from .codec_micro_ir import lift_domain_to_codec_expr, lower_codec_to_transducer
 from .contract_ir import EpilogueSpec, TensorAtom
@@ -306,8 +306,10 @@ def _emit_apple_nax_2c_stream(prog: TileMonoidProgram, plan: ParetoTilePlan, nod
     num_warps, splits, stages = max(1, int(plan.num_subgroups)), max(1, int(plan.split_factor)), max(1, int(plan.stages))
     scale, causal_diag = 1.0 / math.sqrt(max(1, d_k)), 1
     for bn in prog.fold.body:
-        if isinstance(bn, MapCoordNode) and bn.expr_kind == "score_mod":
-            pd = dict(bn.params); scale, causal_diag = float(pd.get("scale", scale)), int(pd.get("causal_diag", causal_diag))
+        if isinstance(bn, MapCoordNode):
+            pd = dict(bn.params)
+            if "scale" in pd or "causal_diag" in pd:
+                scale, causal_diag = float(pd.get("scale", scale)), int(pd.get("causal_diag", causal_diag))
     qd, kd, vd = prog.inputs[0].domain, prog.inputs[1].domain, prog.inputs[2].domain
     p_quant_atom = _parse_p_quant_atom(meta.get("p_quant_atom", meta.get("p_atom")), vd)
     bs_q, sq_m, sq_d = _transduce_attn_layout(prog.inputs[0], q_len * d_k, d_k, 1)
@@ -351,7 +353,7 @@ def _emit_apple_simt(prog: TileMonoidProgram, plan: ParetoTilePlan, node: NodeAr
     from .tile_monoid_ir import reject_dense_int8_materialization
     reject_dense_int8_materialization(prog)
     cap, skip_fwht = _require_air_cap(node), bool(dict(prog.metadata).get("skip_fwht", False))
-    if prog.is_interval_scan and prog.monoid.combine_kind == "affine_scan" and int(plan.split_factor) > 1:
+    if isinstance(prog.op, ScanOp) and not prog.op.is_single_step and not prog.op.is_matrix_scan and int(plan.split_factor) > 1:
         mlib, reps = compile_chunked_c2_affine_scan_air_metallib(prog, splits=max(2, int(plan.split_factor)), cap=cap, plan=plan, node=node)
     elif int(plan.split_factor) > 1 and not prog.is_elementwise_map:
         sp = pass_split_reduction_axis(prog, splits=max(2, int(plan.split_factor)))
@@ -431,7 +433,7 @@ def _emit_sm120_simt(prog: TileMonoidProgram, plan: ParetoTilePlan, node: NodeAr
     from .tile_monoid_ir import reject_dense_int8_materialization
     reject_dense_int8_materialization(prog)
     skip_fwht = bool(dict(prog.metadata).get("skip_fwht", False))
-    if prog.is_interval_scan and prog.monoid.combine_kind == "affine_scan" and int(plan.split_factor) > 1:
+    if isinstance(prog.op, ScanOp) and not prog.op.is_single_step and not prog.op.is_matrix_scan and int(plan.split_factor) > 1:
         from .sm120_jit_codegen import lower_chunked_c2_affine_scan_to_sm120_cuda
         srcs: Sequence[Any] = lower_chunked_c2_affine_scan_to_sm120_cuda(prog, splits=max(2, int(plan.split_factor)), plan=plan)
     else:

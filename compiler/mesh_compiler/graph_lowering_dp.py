@@ -514,7 +514,7 @@ def estimate_seam_transition_us(
     prem_pen = 0.0
     if downstream_op_chain and (src_state.is_fwht64 or src_state.is_quantized or src_state.is_multi_stratum) and dst_state.is_identity_basis and dst_state.is_bf16:
         prem_pen = price_chain_homomorphic_flow(src_state.codec, downstream_op_chain, node_arch=node, num_elems=n_el).premature_decode_penalty_us
-    b_in, b_out, alu_us, fused_alu_w = float(n_el) * src_state.bytes_per_elem, float(n_el) * dst_state.bytes_per_elem, 0.0, 0.0
+    b_in, b_out, alu_us = float(n_el) * src_state.bytes_per_elem, float(n_el) * dst_state.bytes_per_elem, 0.0
     def _alu(n_b: float, bw_gbs: float) -> float:
         return 0.0 if bw_gbs <= 0.0 else (n_b / (bw_gbs * 1e3))
     if src_state.is_multi_stratum or dst_state.is_multi_stratum:
@@ -529,14 +529,14 @@ def estimate_seam_transition_us(
             if tk not in s_map:
                 alu_us += _alu(float(n_el) * dt_t.width_frac * 2.0, derive_codec_bw(node, codec_expr_structure(dt_t.codec), basis_hoisted=False)[0])
         frac = min(1.0, max(0.0, changed_frac if changed_frac > 0.0 else 1.0))
-        b_in, b_out, fused_alu_w = b_in * frac, b_out * frac, 0.25
+        b_in, b_out = b_in * frac, b_out * frac
     else:
         if src_state.is_quantized or src_state.is_fwht64:
             alu_us += _alu(float(n_el) * 2.0, derive_codec_bw(node, codec_expr_structure(src_state.codec), basis_hoisted=not (src_state.is_fwht64 and not dst_state.is_fwht64))[1])
         if dst_state.is_quantized or dst_state.is_fwht64:
             alu_us += _alu(float(n_el) * 2.0, derive_codec_bw(node, codec_expr_structure(dst_state.codec), basis_hoisted=not (dst_state.is_fwht64 and not src_state.is_fwht64))[0])
     if producer_supports_fused_epilogue and not src_state.is_quantized and not (src_state.basis != dst_state.basis and (src_state.is_rope or dst_state.is_rope)):
-        return (round(0.08 * (b_in / bw) + fused_alu_w * alu_us + prem_pen, 4), True, _describe_seam_change(src_state, dst_state, fused=True))
+        return (round(alu_us + prem_pen, 4), True, _describe_seam_change(src_state, dst_state, fused=True))
     return (round(float(node.launch_alpha_us) + max((b_in + b_out) / bw, alu_us) + prem_pen, 4), False, _describe_seam_change(src_state, dst_state, fused=False))
 
 
@@ -1065,9 +1065,13 @@ def _linear_port_codomain(spec: _NodeSpec, in_state: PhysicalEdgeRepr, node: Nod
     if not isinstance(spec.op, ContractOp) or spec.w_is_zero:
         return None
     cd = in_state.exec_codomain
-    if cd == "bf16" and not is_apple_gpu_node(node) and isinstance(spec.eff_weight_codec, CodecExpr):
+    if cd == "bf16" and isinstance(spec.eff_weight_codec, CodecExpr):
         tspec = lower_codec_to_transducer(spec.eff_weight_codec, spec.k, node, skip_fwht=spec.w_is_had)
-        if ("fp4" in tspec.legal_codomains and node.supports_mma(HwOperand.FP4)) or ("fp8" in tspec.legal_codomains and node.supports_mma(HwOperand.FP8)):
+        if any(
+            (ms := node.primary_cu.mma_for(hw_op)) is not None and ms.supports_online_input_quant
+            for c in tspec.legal_codomains
+            if (hw_op := _CODOMAIN_TO_HW_OPERAND.get(c)) is not None
+        ):
             return None
     return cd if cd in ("i8", "bf16", "fp8", "fp4", "i4") else None
 
@@ -1174,16 +1178,18 @@ def _evaluate_node_choices(
     except ValueError:
         return []
     bw = _eff_dram_bytes_per_us(node)
-    out_bf16_us = (float(spec.out_elems) * 2.0) / bw
     op = spec.op
     is_c_or_s2c = isinstance(op, (ContractOp, Stream2COp))
     delta_us = (float(spec.out_elems) * (out_state.bytes_per_elem - 2.0)) / bw if is_c_or_s2c else ((float(spec.out_elems) * (out_state.bytes_per_elem - in_state.bytes_per_elem)) / bw if (isinstance(op, RowFoldOp) and op.is_welford) else 0.0)
     fused_pack, ep_us = False, 0.0
+    def _fused_enc_us(hoisted: bool) -> float:
+        ebw = derive_codec_bw(node, codec_expr_structure(out_state.codec), basis_hoisted=hoisted)[0]
+        return 0.0 if ebw <= 0.0 else (float(spec.out_elems) * 2.0) / (ebw * 1e3)
     if (isinstance(op, RowFoldOp) and op.is_norm) or isinstance(op, PointwiseOp):
         nb = in_state.basis if (((isinstance(op, RowFoldOp) and op.is_norm) and spec.scalar_norm_weight) or (isinstance(op, PointwiseOp) and op.is_linear_in_basis)) else IDENTITY_BASIS_TYPE
-        if out_state.basis != nb or out_state.bytes_per_elem < 2.0: fused_pack, ep_us = True, 0.08 * out_bf16_us
+        if out_state.basis != nb or out_state.bytes_per_elem < 2.0: fused_pack, ep_us = True, _fused_enc_us(out_state.basis == nb)
     elif isinstance(op, Stream2COp) and op.is_standard_softmax and (out_state.basis != in_state.basis or out_state.bytes_per_elem < 2.0):
-        fused_pack, ep_us = True, 0.08 * out_bf16_us
+        fused_pack, ep_us = True, _fused_enc_us(out_state.basis == in_state.basis)
     ep_r = round(ep_us, 4)
     w_ce = spec.eff_weight_codec if isinstance(spec.eff_weight_codec, CodecExpr) else None
     bpair: BilinearPairSpec | None = None

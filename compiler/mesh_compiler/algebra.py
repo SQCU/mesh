@@ -254,6 +254,8 @@ def classify_monoid_algebra(monoid: str | MonoidCombineIR) -> MonoidAlgebraProps
                 is_affine_scan=not is_mat, is_matrix_scan=is_mat,
             )
         if monoid.alg_class == ALG_C0_COMM:
+            if len(monoid.combine_exprs) == 1 and isinstance(monoid.combine_exprs[0], ScalarVar) and monoid.scalar_carriers and monoid.combine_exprs[0].name == f"b_{monoid.scalar_carriers[0]}":
+                return MonoidAlgebraProps("overwrite", ALG_C0_COMM, is_overwrite=True, is_linear_scalar=True)
             is_ord = any(_expr_uses_binop(e, frozenset({"max", "min"})) for e in monoid.combine_exprs)
             is_prod = (not is_ord) and any(_expr_uses_binop(e, frozenset({"mul"})) for e in monoid.combine_exprs)
             if is_ord or is_prod:
@@ -446,6 +448,10 @@ _S = ScalarSelect
 SUM_COMBINE_IR = MonoidCombineIR(
     ALG_C0_COMM, ("acc",), (0.0,), (_V("x"),), (_B("add", _V("a_acc"), _V("b_acc")),), (_V("acc"),),
 )
+OVERWRITE_COMBINE_IR = MonoidCombineIR(
+    ALG_C0_COMM, ("out",), (0.0,), (_V("x"),), (_V("b_out"),), (_V("out"),),
+    is_associative=True, is_commutative=False,
+)
 MAX_COMBINE_IR = MonoidCombineIR(
     ALG_C0_COMM, ("acc",), (-1e30,), (_V("x"),), (_B("max", _V("a_acc"), _V("b_acc")),), (_V("acc"),),
 )
@@ -537,6 +543,7 @@ MATRIX_SCAN_COMBINE_IR = MonoidCombineIR(
 )
 
 BUILTIN_COMBINE_IRS: dict[str, MonoidCombineIR] = {
+    "overwrite": OVERWRITE_COMBINE_IR,
     "sum": SUM_COMBINE_IR,
     "add": SUM_COMBINE_IR,
     "c0_add": SUM_COMBINE_IR,
@@ -975,7 +982,7 @@ __all__ = [
     "AlgebraicOp", "BUILTIN_COMBINE_IRS", "ContractOp", "FrameCastOp", "GUMBEL_MAX_COMBINE_IR",
     "IndexMapOp", "LINEAR_SUM_OPS", "MATRIX_SCAN_COMBINE_IR", "MAX_COMBINE_IR", "MIN_COMBINE_IR",
     "MonoidAlgebraProps", "MonoidCombineIR", "MonoidKind", "ONLINE_LSE_COMBINE_IR",
-    "ONLINE_SOFTMAX_COMBINE_IR", "PURE_MONOIDS", "PointwiseOp", "PureMonoid", "REGISTRY",
+    "ONLINE_SOFTMAX_COMBINE_IR", "OVERWRITE_COMBINE_IR", "PURE_MONOIDS", "PointwiseOp", "PureMonoid", "REGISTRY",
     "RED_AFFINE_SCAN_F32", "RED_GUMBEL_MAX_F32", "RED_MATRIX_SCAN_F32", "RED_MAX_BF16",
     "RED_MAX_F16", "RED_MAX_F32", "RED_MIN_BF16", "RED_MIN_F16", "RED_MIN_F32", "RED_NONE",
     "RED_ONLINE_LSE_F32", "RED_ONLINE_SOFTMAX_F32", "RED_SUM_BF16", "RED_SUM_F16", "RED_SUM_F32",

@@ -12,7 +12,7 @@ from .abi_schema import align_up_bytes
 from .algebra import (
     AFFINE_SCAN_COMBINE_IR, ALG_C0_COMM, ALG_C1_LIFTED, ALG_C2_INTERVAL,
     GUMBEL_MAX_COMBINE_IR, MATRIX_SCAN_COMBINE_IR, ONLINE_LSE_COMBINE_IR,
-    ONLINE_SOFTMAX_COMBINE_IR, RED_AFFINE_SCAN_F32, RED_GUMBEL_MAX_F32, RED_MATRIX_SCAN_F32,
+    ONLINE_SOFTMAX_COMBINE_IR, OVERWRITE_COMBINE_IR, RED_AFFINE_SCAN_F32, RED_GUMBEL_MAX_F32, RED_MATRIX_SCAN_F32,
     RED_ONLINE_LSE_F32, RED_ONLINE_SOFTMAX_F32, RED_SUM_F32, RED_WELFORD_F32,
     REGISTRY as ALGEBRA_REGISTRY, RMS_SQ_SUM_COMBINE_IR, SUM_COMBINE_IR, WELFORD_COMBINE_IR,
     AlgebraicOp, ContractOp, FrameCastOp, IndexMapOp, MonoidCombineIR, PointwiseOp,
@@ -361,7 +361,7 @@ class TileMonoidProgram:
     has_contraction = property(lambda self: any(isinstance(n, ContractNode) for n in self.fold.body))
     is_two_contract_stream = property(lambda self: isinstance(self.op, Stream2COp))
     is_interval_scan = property(lambda self: isinstance(self.op, ScanOp) and not self.op.is_single_step)
-    is_elementwise_map = property(lambda self: (not self.has_contraction) and self.fold.monoid.combine_kind == "overwrite")
+    is_elementwise_map = property(lambda self: (not self.has_contraction) and classify_monoid_algebra(self.fold.monoid.resolved_combine_ir).is_overwrite)
     is_c1_row_fold = property(lambda self: (not self.has_contraction) and self.fold.monoid.alg_class == ALG_C1_LIFTED)
 
 
@@ -386,7 +386,7 @@ def _stratum_pair_hw_operand(a: TensorAtom, b: TensorAtom) -> HwOperand:
     if a in (TensorAtom.INT8_SYM, TensorAtom.INT4_SYM) and b in (TensorAtom.INT8_SYM, TensorAtom.INT4_SYM): return HwOperand.I8
     return HwOperand.F32 if (a == TensorAtom.FP32 or b == TensorAtom.FP32) else HwOperand.BF16
 
-_overwrite_monoid = lambda m, n: MonoidSpec(ALGEBRA_REGISTRY[RED_SUM_F32], "overwrite", ("out",), ((m, n),), 0, True, False)
+_overwrite_monoid = lambda m, n: MonoidSpec(ALGEBRA_REGISTRY[RED_SUM_F32], "overwrite", ("out",), ((m, n),), 0, True, False, OVERWRITE_COMBINE_IR)
 _uniform_tensor = lambda name, shape, atom, basis="id": TensorType(name, shape, MixedTensorDomain.uniform(shape[-1], atom, basis=basis), _row_major_layout(shape, atom))
 
 def lift_streaming_fold_to_tile_ir(
@@ -944,7 +944,13 @@ def _program_has_non_trivial_epilogue(prog: TileMonoidProgram, *, allow_scalar_o
 
 def _is_simple_c0_contract(prog: TileMonoidProgram, *, allow_scalar_epilogue: bool = False) -> bool:
     ind_ok = prog.indirect_domain is None or (str(prog.indirect_domain.mode) == "grouped_moe" and str(prog.indirect_domain.direction).lower() != "backward")
-    return prog.batch == 1 and ind_ok and prog.monoid.alg_class == ALG_C0_COMM and prog.monoid.combine_kind == "sum" and sum(isinstance(n, ContractNode) for n in prog.fold.body) == 1 and len(prog.inputs) >= 2 and prog.epilogue.expr_kind in ("identity", "linear_epilogue", "grouped_moe_epilogue") and not _program_has_non_trivial_epilogue(prog, allow_scalar_only=allow_scalar_epilogue, allowed_expr_kinds=("identity", "linear_epilogue", "grouped_moe_epilogue"))
+    return (
+        prog.batch == 1 and ind_ok and isinstance(prog.op, ContractOp)
+        and classify_monoid_algebra(prog.monoid.resolved_combine_ir).is_sum_like
+        and sum(isinstance(n, ContractNode) for n in prog.fold.body) == 1
+        and len(prog.inputs) >= 2
+        and not _program_has_non_trivial_epilogue(prog, allow_scalar_only=allow_scalar_epilogue, allowed_expr_kinds=("identity", "linear_epilogue", "grouped_moe_epilogue"))
+    )
 
 def reject_dense_int8_materialization(prog: TileMonoidProgram) -> None:
     """Fail-closed invariant: no contraction or attention may materialize a uniform dense INT8 tensor across all tiles."""
@@ -1005,6 +1011,7 @@ def _evaluate_candidate_plan(
     exec_cd = str(exec_codomain_override).strip().lower() if exec_codomain_override else (
         (transducer.legal_codomains[0] if transducer.legal_codomains else "bf16") if transducer is not None else _resolve_default_exec_codomain(prog, node, sops, exec_mode, has_c)
     )
+    ref: MmaUnitSpec | None = None
     if exec_mode == "mma" and has_c and not is_offload:
         chw_ref = _CODOMAIN_TO_HW_OPERAND.get(exec_cd, HwOperand.BF16)
         ref = cu.mma_for(chw_ref) or next((s.mma_spec for s in sops if s.mma_spec is not None), None) or cu.mma_for(HwOperand.BF16)
@@ -1017,7 +1024,7 @@ def _evaluate_candidate_plan(
             warp_grid = (num_subgroups, 1)
         else: warp_grid = wg_sm
     use_vec_4sg, vector_lanes = False, 0
-    if is_elem_map and any(m.expr_kind == "repr_convert" for m in prog.maps):
+    if isinstance(prog.op, FrameCastOp) and not prog.op.is_rope:
         src_a = prog.inputs[0].primary_atom if prog.inputs else TensorAtom.BF16
         dst_a = prog.epilogue.out_type.primary_atom if prog.epilogue.out_type is not None else src_a
         use_vec_4sg = src_a == TensorAtom.BF16 and dst_a == TensorAtom.BF16 and not bool(dict(prog.metadata).get("needs_gauge", False)) and (int(prog.n) % 64) == 0 and int(num_subgroups) >= 4
@@ -1059,11 +1066,8 @@ def _evaluate_candidate_plan(
     active_tgs = max(1, min(cu.max_resident_tgs_per_cu, cu.usable_sram_bytes // max(1, sram_b), cu.reg_file_words // max(1, threads * math.ceil(est_regs / rg) * rg), cu.max_warps_per_cu // max(1, num_subgroups)))
     sp = int(split_override) if split_override is not None else _solve_monoid_split_factor(prog, node, bm, bn, bk)
     alu_tf = max(0.1, node.alu_f32_tflops)
+    sfu_tf = max(0.1, sum(d.cus_per_die * d.cu.sfu_ops_per_cycle * d.clock_ghz * 1e-3 for d in node.dies))
     apple_nax = lowering_isa is LoweringISA.APPLE_NAX
-    mma_subtiles = float(bm * bn) / max(1.0, float(num_subgroups * 1024)) if (apple_nax or (not is_apple and exec_mode == "mma")) else 1.0
-    mma_ilp = min(4.0 if not is_apple else 2.0, max(1.0, mma_subtiles)) if (apple_nax or (not is_apple and exec_mode == "mma")) else 1.0
-    reg_press = 1.0 if (not apple_nax or est_regs <= 0.75 * cu.max_regs_per_thread) else max(0.55, 1.0 - 2.0 * (est_regs / float(cu.max_regs_per_thread) - 0.75))
-    pipe_eff = ((0.84 + 0.11 * min(1.0, max(0.0, mma_subtiles - 1.0))) * reg_press) if (apple_nax and not is_2c) else (0.92 if apple_nax else (min(1.0, 0.72 + 0.08 * min(stages, 4)) if exec_mode == "mma" else 0.92))
     if is_c2: total_tgs = prog.batch * math.ceil(max(1, prog.n) / threads) * sp
     elif is_2c or (not has_c and not is_elem_map): total_tgs = prog.batch * math.ceil(prog.m / max(1, bm)) * sp
     elif is_elem_map:
@@ -1081,26 +1085,33 @@ def _evaluate_candidate_plan(
         else:
             total_tgs = prog.batch * math.ceil(prog.m / lm_t) * math.ceil(prog.n / ln_t) * sp
     cu_slots = max(1, math.ceil(total_tgs / max(1, node.total_cus)) * node.total_cus)
-    wave_eff = min(1.0, total_tgs / max(1.0, node.total_cus)) if total_tgs < node.total_cus else (0.25 + 0.75 * (total_tgs / float(cu_slots)))
-    actual_warps, pdie = min(float(active_tgs), max(1.0, float(total_tgs) / max(1.0, float(node.total_cus)))) * num_subgroups, node.primary_die
-    mem_req_warps = (float(pdie.dram_bw_gbs) / max(1.0, float(pdie.cus_per_die))) * float(pdie.dram_latency_ns) / max(1.0, float(cu.cacheline_bytes) * (2.0 if exec_mode != "gemv" else 1.0))
-    comp_req_warps = max(float(cu.warp_schedulers), float(cu.mma_latency_cycles) / 2.0)
-    occ_eff, mem_occ_eff = (1.0, 1.0) if is_offload else (min(1.0, (actual_warps * mma_ilp) / max(1.0, comp_req_warps)), min(1.0, actual_warps / max(1.0, mem_req_warps)))
+    wave_eff = float(total_tgs) / float(cu_slots)
+    chip_bw_frac = min(1.0, float(total_tgs) / max(1.0, float(node.total_cus)))
+    active_tgs_eff = min(float(active_tgs), max(1.0, float(total_tgs) / max(1.0, float(node.total_cus))))
+    actual_warps, pdie = active_tgs_eff * float(num_subgroups), node.primary_die
+    cu_waves = max(1.0, float(total_tgs) / max(1.0, float(node.total_cus) * active_tgs_eff))
+    mem_req_warps = (float(pdie.dram_bw_gbs) / max(1.0, float(pdie.cus_per_die))) * float(pdie.dram_latency_ns) / max(1.0, float(cu.cacheline_bytes) * float(max(1, stages)))
+    if exec_mode == "mma" and has_c and not is_offload and ref is not None:
+        cu_issue_cyc = (2.0 * float(ref.tile_m * ref.tile_n * ref.tile_k)) / max(1.0, float(ref.ops_per_cycle))
+        comp_req_warps = max(float(cu.warp_schedulers), float(cu.mma_latency_cycles + cu.sram_latency_cycles) / max(1.0, cu_issue_cyc))
+    else:
+        comp_req_warps = float(max(1, cu.warp_schedulers))
+    occ_eff, mem_occ_eff = (1.0, 1.0) if is_offload else (min(1.0, actual_warps / max(1.0, comp_req_warps)), min(1.0, actual_warps / max(1.0, mem_req_warps)))
     t_dep_us = 0.0
     if is_2c:
         m = dict(prog.metadata); dk, dv = int(m.get("D_k", cnodes[0].k if cnodes else 128)), int(m.get("D_v", prog.n))
-        cm = 0.5 * (1.0 + float(bk) / max(1.0, float(prog.k)) + (0.35 * (float(bk) / max(1.0, float(bm))) if bk > bm else 0.0)) if bool(m.get("causal", False) and prog.m == prog.k) else 1.0
-        ame = 0.72 if apple_nax else (0.78 if (not is_apple and lowering_isa is LoweringISA.SM120_TC) else 0.30)
-        if apple_nax: occ_eff = min(1.0, max(occ_eff, 0.80 + 0.20 * min(1.0, actual_warps / 6.0)))
-        t_qk = sum((2.0 * prog.batch * prog.m * prog.k * s.col_extent * cm) / (max(0.1, node.mma_tflops(s.hw_operand) if (s.mma_spec and lowering_isa in (LoweringISA.APPLE_NAX, LoweringISA.SM120_TC)) else alu_tf) * pipe_eff * occ_eff * wave_eff * ame * 1e6) for s in (sops or (StratumMmaOp(0, 0, dk, TensorAtom.BF16, TensorAtom.BF16, HwOperand.BF16, cu.mma_for(HwOperand.BF16)),)))
+        cm = 0.5 * (1.0 + float(bk) / max(1.0, float(prog.k))) if bool(m.get("causal", False) and prog.m == prog.k) else 1.0
+        t_qk = sum((2.0 * prog.batch * prog.m * prog.k * s.col_extent * cm) / (max(0.1, node.mma_tflops(s.hw_operand) if (s.mma_spec and lowering_isa in (LoweringISA.APPLE_NAX, LoweringISA.SM120_TC)) else alu_tf) * occ_eff * wave_eff * 1e6) for s in (sops or (StratumMmaOp(0, 0, dk, TensorAtom.BF16, TensorAtom.BF16, HwOperand.BF16, cu.mma_for(HwOperand.BF16)),)))
         pvs = cnodes[1].stratum_ops if (len(cnodes) > 1 and cnodes[1].stratum_ops) else ()
         pv_op, pv_mma = (pvs[0].hw_operand, pvs[0].mma_spec is not None and lowering_isa in (LoweringISA.APPLE_NAX, LoweringISA.SM120_TC)) if pvs else (HwOperand.BF16, lowering_isa in (LoweringISA.APPLE_NAX, LoweringISA.SM120_TC) and cu.mma_for(HwOperand.BF16) is not None)
-        t_comp = t_qk + (2.0 * prog.batch * prog.m * prog.k * dv * cm) / (max(0.1, node.mma_tflops(pv_op) if pv_mma else alu_tf) * pipe_eff * occ_eff * wave_eff * ame * 1e6)
+        t_pv = (2.0 * prog.batch * prog.m * prog.k * dv * cm) / (max(0.1, node.mma_tflops(pv_op) if pv_mma else alu_tf) * occ_eff * wave_eff * 1e6)
+        t_smax = (prog.batch * prog.m * prog.k * cm) / (sfu_tf * occ_eff * wave_eff * 1e6)
+        t_comp = t_qk + t_pv + t_smax
         if transducer and c_dec_ops > 0.0: t_comp = max(t_comp, prog.batch * prog.k * (dk + dv) * c_dec_ops / (alu_tf * 1e6))
         qb, kb, vb = _domain_avg_bpe(prog.inputs[0].domain), (c_bpe if transducer else _domain_avg_bpe(prog.inputs[1].domain)), (c_bpe if transducer else _domain_avg_bpe(prog.inputs[2].domain))
         kv_bytes = float(prog.k) * (dk * kb + dv * vb)
-        kv_reuse = 1.0 + max(0, max(1, math.ceil(prog.m / bm)) - 1) * (1.0 - min(0.92, float(max(1, node.total_l2_bytes)) / max(1.0, float(prog.batch) * kv_bytes)))
-        t_dep_us = float(max(1, math.ceil(prog.k / max(1, sp * bk)))) * (1.0 / max(0.5, float(cu.clock_ghz))) * 0.08 * (1.0 + (64.0 / max(16.0, float(bm * bk / 32.0))))
+        kv_reuse = 1.0 + max(0, max(1, math.ceil(prog.m / bm)) - 1) * (1.0 - min(1.0, float(max(1, node.total_l2_bytes)) / max(1.0, float(prog.batch) * kv_bytes)))
+        t_dep_us = cu_waves * float(max(1, math.ceil(prog.k / max(1, sp * bk)))) * float(cu.barrier_latency_cycles) / (max(0.5, float(cu.clock_ghz)) * 1e3)
         ai, tot_b = (2.0 * bm * bk * (dk + dv)) / max(1.0, bm * dk * qb + bk * dk * kb + bk * dv * vb), prog.batch * (prog.m * dk * qb + kv_bytes * kv_reuse + prog.m * dv * 2.0)
     elif is_c2:
         L_ext, D_ext = max(1, int(prog.fold.domain_extent)), max(1, int(prog.n))
@@ -1108,36 +1119,34 @@ def _evaluate_candidate_plan(
         ob, in_eff = (_domain_avg_bpe(prog.epilogue.out_type.domain) if prog.epilogue.out_type else bb), ((ab / max(1, D_ext) if mon.is_block_scalar_gain else ab) + bb)
         in_p, sum_b = (2.0 - 1.0 / sp, float(prog.batch * sp * D_ext) * 16.0) if sp > 1 else (1.0, 0.0)
         tot_b, fl = float(prog.batch * L_ext * D_ext) * (in_p * in_eff + ob) + sum_b, 4.0 * float(prog.batch * L_ext * D_ext) * (2.0 if sp > 1 else 1.0)
-        t_comp, t_dep_us = fl / (max(0.1, alu_tf) * pipe_eff * occ_eff * wave_eff * 1e6), (float(math.ceil(L_ext / max(1, sp))) * 6.0) / (max(0.5, float(cu.clock_ghz)) * 1e3)
-        occ_eff, ai = min(1.0, actual_warps / max(8.0, cu.max_warps_per_cu * 0.50)), fl / max(1.0, tot_b)
+        t_comp, t_dep_us = fl / (alu_tf * occ_eff * wave_eff * 1e6), (float(math.ceil(L_ext / max(1, sp))) * float(max(1, cu.warp_schedulers))) / (max(0.5, float(cu.clock_ghz)) * 1e3)
+        ai = fl / max(1.0, tot_b)
     elif not has_c:
         m = dict(prog.metadata)
         ope = 6.0 if (not is_elem_map or m.get("needs_fwht", False)) else (4.0 if (isinstance(prog.op, PointwiseOp) and not prog.op.is_linear_in_basis) else 2.0)
         n_work = max(1, prog.batch * prog.m * max(prog.n, prog.k))
-        fl = ope * n_work; t_comp = fl / (max(0.1, alu_tf) * pipe_eff * occ_eff * wave_eff * 1e6); ot = prog.epilogue.out_type
+        fl = ope * n_work; t_comp = fl / (alu_tf * occ_eff * wave_eff * 1e6); ot = prog.epilogue.out_type
         in_read_b = float(sum(math.prod(max(1, int(d)) for d in i.shape) * _domain_avg_bpe(i.domain) for i in prog.inputs))
         is_2pass_pr = str(m.get("scale_mode", "")).strip().lower() == "per_row"
         tot_b = (in_read_b * (1.0 if (not is_2pass_pr or use_tg_cache) else 2.0)) + (math.prod(max(1, int(d)) for d in ot.shape) * _domain_avg_bpe(ot.domain) if ot else float(prog.batch * prog.m * prog.n) * 2.0)
         ai = fl / max(1.0, tot_b)
     else:
         m_eff, n_eff = (prog.m, prog.n) if exec_mode == "gemv" else (math.ceil(prog.m / bm) * bm, math.ceil(prog.n / bn) * bn)
-        tm_c, tn_c, l2_b, ab_eff = math.ceil(prog.m / bm), math.ceil(prog.n / bn), float(max(1, node.total_l2_bytes)), (1.0 if exec_cd == "i8" else (0.5 if exec_cd == "fp4" else (1.0 if exec_cd == "fp8" else _domain_avg_bpe(prog.inputs[0].domain))))
-        t_comp, ab_tot, l2_tot, l2_cap = 0.0, 0.0, 0.0, (0.72 if exec_mode == "gemv" else 1.0)
-        l2p = lambda wb, ab_: (1.0 + max(0, tm_c - 1) * (1.0 - min(l2_cap, l2_b / max(1.0, wb))), 1.0 + max(0, tn_c - 1) * (1.0 - min(l2_cap, l2_b / max(1.0, ab_))))
+        in0_bpe = _domain_avg_bpe(prog.inputs[0].domain) if prog.inputs else 2.0
+        tm_c, tn_c, l2_b = math.ceil(prog.m / bm), math.ceil(prog.n / bn), float(max(1, node.total_l2_bytes))
+        ab_eff = (1.0 if exec_cd == "i8" else (0.5 if exec_cd == "fp4" else (1.0 if exec_cd == "fp8" else in0_bpe)))
+        t_comp, ab_tot, l2_tot, t_smem_us = 0.0, 0.0, 0.0, 0.0
+        l2p = lambda wb, ab_: (1.0 + max(0, tm_c - 1) * (1.0 - min(1.0, l2_b / max(1.0, wb))), 1.0 + max(0, tn_c - 1) * (1.0 - min(1.0, l2_b / max(1.0, ab_))))
         wm_c, wn_c = warp_grid
-        smem_bw_gbs = max(1.0, float(node.total_cus) * float(cu.clock_ghz) * float(cu.cacheline_bytes))
-        _cuda_smem_us = lambda ab_s, bb_s, ks: (float(prog.batch * tm_c * tn_c * ks) * (float(1 + wn_c) * bm * ab_s + float(1 + wm_c) * bn * bb_s) / (smem_bw_gbs * wave_eff * occ_eff * 1e9)) * 1e6 if (exec_mode == "mma" and not is_apple) else 0.0
-        def _cuda_rf_eff(hw_op: HwOperand, elem_b: float) -> float:
-            if is_apple or exec_mode != "mma":
-                return 1.0
-            ms = cu.mma_for(hw_op)
-            if ms is None or ms.ops_per_cycle <= 0.0:
-                return 1.0
-            tm_w = float(bm) / max(1.0, float(wm_c))
-            tn_w = float(bn) / max(1.0, float(wn_c))
-            warp_ai = (2.0 * tm_w * tn_w) / max(1.0, (tm_w + tn_w) * max(0.5, elem_b))
-            hw_ridge = float(ms.ops_per_cycle) / max(1.0, (0.5 * float(cu.sram_banks * cu.sram_bank_width_bytes)) / max(1.0, float(cu.warp_schedulers)))
-            return 0.5 + 0.5 * min(1.0, warp_ai / max(1.0, hw_ridge))
+        smem_bw_gbs = max(1.0, float(node.total_cus) * float(cu.clock_ghz) * float(cu.sram_bw_bytes_per_cycle))
+        _cuda_smem_us = lambda ab_s, bb_s, ks: (float(prog.batch * tm_c * tn_c * ks) * (float(1 + wn_c) * bm * ab_s + float(1 + wm_c) * bn * bb_s) / (smem_bw_gbs * chip_bw_frac * occ_eff * 1e9)) * 1e6 if (exec_mode == "mma" and not is_apple) else 0.0
+        t_sync_us = 0.0
+        if (not is_apple) and exec_mode == "mma" and not is_offload and ref is not None:
+            n_kt = max(1, math.ceil(prog.k / max(1, sp * bk)))
+            kt_mma_cyc = (2.0 * float(bm * bn * bk)) / max(1.0, float(ref.ops_per_cycle))
+            dram_lat_cyc = float(pdie.dram_latency_ns) * float(cu.clock_ghz)
+            sync_cyc_kt = (2.0 * float(cu.barrier_latency_cycles) + max(0.0, dram_lat_cyc - float(max(1, stages - 1)) * kt_mma_cyc)) / max(1.0, active_tgs_eff)
+            t_sync_us = (cu_waves * float(n_kt) * sync_cyc_kt) / (max(0.5, float(cu.clock_ghz)) * 1e3)
         if is_offload:
             aa, ba = prog.inputs[0].primary_atom, (prog.inputs[1].primary_atom if len(prog.inputs) > 1 else prog.inputs[0].primary_atom)
             is_iq = (exec_cd == "i8") if transducer is not None else (aa is TensorAtom.INT8_SYM or ba in (TensorAtom.INT8_SYM, TensorAtom.INT4_SYM))
@@ -1151,8 +1160,8 @@ def _evaluate_candidate_plan(
             cb_s, cb_g = fp_contract.codebook_space_s, max(1, fp_contract.codebook_group_dim)
             n_subg = max(1, prog.k // cb_g)
             cb_tf = node.mma_tflops(HwOperand.BF16) or alu_tf
-            t_cb_mma = (2.0 * prog.batch * m_eff * float(tn_c) * float(cb_s) * float(prog.k)) / (max(0.1, cb_tf) * pipe_eff * occ_eff * wave_eff * 1e6)
-            t_cb_gather = (prog.batch * m_eff * n_eff * float(n_subg) * 2.5) / (max(0.1, alu_tf) * occ_eff * wave_eff * 1e6)
+            t_cb_mma = (2.0 * prog.batch * m_eff * float(tn_c) * float(cb_s) * float(prog.k)) / (max(0.1, cb_tf) * occ_eff * wave_eff * 1e6)
+            t_cb_gather = (prog.batch * m_eff * n_eff * float(n_subg) * 2.5) / (alu_tf * occ_eff * wave_eff * 1e6)
             t_comp = t_cb_mma + t_cb_gather
             idx_bpe = 1.0 if cb_s <= 256 else 2.0
             wb_c = float(cb_s * prog.k) * 2.0 + float(prog.n * n_subg) * idx_bpe
@@ -1166,38 +1175,39 @@ def _evaluate_candidate_plan(
             if mr is not None:
                 tm_c, tn_c = math.ceil(prog.m / (bm * rp)), math.ceil(prog.n / (bn * cp_col))
                 m_eff, n_eff = tm_c * bm * rp, tn_c * bn * cp_col
-            bb_eff, eff_ab = fp_contract.weight_bpe_bytes, ab_eff / float(rp)
-            wb_c, ab_c = float(prog.n * prog.k) * bb_eff, float(prog.m * prog.k) * eff_ab; ew, ea = l2p(wb_c, ab_c)
-            ab_tot, l2_tot = prog.batch * (ab_c * ea + wb_c * ew), prog.batch * (ab_c * tn_c + wb_c * tm_c)
+            bb_eff = fp_contract.weight_bpe_bytes
             chw = _CODOMAIN_TO_HW_OPERAND.get(exec_cd, HwOperand.BF16)
             if exec_mode != "gemv" and not node.supports_mma(chw):
                 return None
-            raw_tf = (alu_tf * 0.48) / 2.2 if exec_mode == "gemv" else node.mma_tflops(chw)
+            ms_q = cu.mma_for(chw)
+            online_q_a = bool(exec_mode == "mma" and ms_q is not None and ms_q.supports_online_input_quant and prog.inputs and prog.inputs[0].primary_atom is TensorAtom.BF16)
+            oz_slices = int(round(1.0 / max(1e-6, float(transducer.macs_per_hw_op)))) if (transducer.ozaki_spec is not None and exec_cd == "i8") else 0
+            eff_ab = float(oz_slices) if oz_slices > 0 else (in0_bpe if online_q_a else (ab_eff / float(rp)))
+            wb_c, ab_c = float(prog.n * prog.k) * bb_eff, float(prog.m * prog.k) * eff_ab; ew, ea = l2p(wb_c, ab_c)
+            ab_tot, l2_tot = prog.batch * (ab_c * ea + wb_c * ew), prog.batch * (ab_c * tn_c + wb_c * tm_c)
+            raw_tf = alu_tf if exec_mode == "gemv" else node.mma_tflops(chw)
             k_hi_c = fp_contract.k_hi
             k_lo_c = max(0, prog.k - k_hi_c)
-            rf_e = _cuda_rf_eff(chw, min(2.0, max(0.5, eff_ab)))
             if k_hi_c > 0:
                 bulk_scale = max(1e-6, float(transducer.bulk_macs_per_hw_op)) / max(1e-6, float(transducer.bulk_active_fraction))
                 hi_tf = node.mma_tflops(HwOperand.BF16) or alu_tf
-                t_mma = ((2.0 * prog.batch * m_eff * n_eff * k_hi_c) / (max(0.1, hi_tf) * pipe_eff * occ_eff * wave_eff * _cuda_rf_eff(HwOperand.BF16, 2.0) * 1e6)) + ((2.0 * prog.batch * m_eff * n_eff * k_lo_c) / (max(0.1, raw_tf * bulk_scale) * pipe_eff * occ_eff * wave_eff * rf_e * 1e6))
+                t_mma = ((2.0 * prog.batch * m_eff * n_eff * k_hi_c) / (max(0.1, hi_tf) * occ_eff * wave_eff * 1e6)) + ((2.0 * prog.batch * m_eff * n_eff * k_lo_c) / (max(0.1, raw_tf * bulk_scale) * occ_eff * wave_eff * 1e6))
             else:
                 compute_scale = max(1e-6, float(transducer.macs_per_hw_op)) / max(1e-6, float(transducer.active_fraction))
-                t_mma = (2.0 * prog.batch * m_eff * n_eff * prog.k) / (max(0.1, raw_tf * compute_scale) * pipe_eff * occ_eff * wave_eff * rf_e * 1e6)
+                t_mma = (2.0 * prog.batch * m_eff * n_eff * prog.k) / (max(0.1, raw_tf * compute_scale) * occ_eff * wave_eff * 1e6)
             t_dec = (prog.batch * tm_c * n_eff * k_lo_c * c_dec_ops) / (max(1e-3, alu_tf) * occ_eff * wave_eff * 1e6)
-            if (not is_apple) and exec_mode == "mma" and exec_cd in ("fp8", "fp4") and prog.inputs and prog.inputs[0].primary_atom is TensorAtom.BF16:
-                t_dec += (prog.batch * tn_c * m_eff * k_lo_c * 6.0) / (max(1e-3, alu_tf) * occ_eff * wave_eff * 1e6)
+            if online_q_a and ms_q is not None and ms_q.online_input_quant_ops > 0.0:
+                t_dec += (prog.batch * tn_c * m_eff * k_lo_c * ms_q.online_input_quant_ops) / (max(1e-3, alu_tf) * occ_eff * wave_eff * 1e6)
             if not is_apple and exec_mode == "mma":
-                t_dep_us = max(t_dep_us, _cuda_smem_us(eff_ab, min(2.0, max(0.5, bb_eff)), prog.k))
+                t_smem_us = max(t_smem_us, _cuda_smem_us(ab_eff / float(rp), min(2.0, max(0.5, bb_eff)), prog.k))
             if fp_contract.uses_tg_decode and apple_nax:
-                tg_waves = max(1.0, float(total_tgs) / max(1.0, float(node.total_cus * active_tgs)))
                 n_ksteps_tg = max(1, k_lo_c // max(64, bk))
-                # Per-TG cooperative decode work scales inversely with subgroups per TG plus 1 barrier/K-step.
-                t_dec = t_dec * (4.0 / max(1.0, float(num_subgroups))) + tg_waves * float(n_ksteps_tg) * (0.045 / max(0.5, float(cu.clock_ghz)))
+                t_dec = t_dec * (float(cu.warp_schedulers) / max(1.0, float(num_subgroups))) + cu_waves * float(n_ksteps_tg) * (float(2 * cu.barrier_latency_cycles) / (max(0.5, float(cu.clock_ghz)) * 1e3))
             gk, eff_macs = int(transducer.acc_guard_k), float(transducer.bulk_macs_per_hw_op if k_hi_c > 0 else transducer.macs_per_hw_op)
             if gk > 0 and gk < k_lo_c and eff_macs > 1.0:
-                t_radix = (prog.batch * (float(k_lo_c) / float(gk)) * (float(m_eff * n_eff) / eff_macs) * (4.0 * max(1.0, eff_macs - 1.0) + eff_macs)) / (max(0.1, alu_tf) * occ_eff * wave_eff * 1e6)
+                t_radix = (prog.batch * (float(k_lo_c) / float(gk)) * (float(m_eff * n_eff) / eff_macs) * (4.0 * max(1.0, eff_macs - 1.0) + eff_macs)) / (alu_tf * occ_eff * wave_eff * 1e6)
             else: t_radix = 0.0
-            t_comp = max(t_mma, t_dec + t_radix) + 0.15 * min(t_mma, t_dec + t_radix)
+            t_comp = max(t_mma, t_dec + t_radix) + (1.0 / max(1.0, active_tgs_eff)) * min(t_mma, t_dec + t_radix) + t_sync_us
             ab_eff = eff_ab
         else:
             its = sops or (StratumMmaOp(0, 0, prog.k, TensorAtom.BF16, TensorAtom.BF16, HwOperand.BF16, cu.mma_for(HwOperand.BF16)),)
@@ -1205,11 +1215,12 @@ def _evaluate_candidate_plan(
             ew, ea = l2p(wb_s, ab_s); l2_tot = float(prog.batch) * (ab_s * tn_c + wb_s * tm_c)
             for s in its:
                 ks = int(s.col_extent); ab_tot += prog.batch * (prog.m * ks * _ATOM_BPE.get(s.lhs_atom, 2.0) * ea + prog.n * ks * _ATOM_BPE.get(s.rhs_atom, 2.0) * ew)
-                raw_tf = ((alu_tf * 0.48) / (2.2 if s.rhs_atom != TensorAtom.BF16 else 1.0)) if (exec_mode == "gemv" or s.mma_spec is None) else node.mma_tflops(s.hw_operand)
-                ts = (2.0 * prog.batch * m_eff * n_eff * ks) / (max(0.1, raw_tf) * pipe_eff * occ_eff * wave_eff * _cuda_rf_eff(s.hw_operand, _ATOM_BPE.get(s.rhs_atom, 2.0)) * 1e6)
+                raw_tf = alu_tf if (exec_mode == "gemv" or s.mma_spec is None) else node.mma_tflops(s.hw_operand)
+                ts = (2.0 * prog.batch * m_eff * n_eff * ks) / (max(0.1, raw_tf) * occ_eff * wave_eff * 1e6)
                 t_comp += max(ts, prog.batch * n_eff * ks * 1.5 / (alu_tf * 1e6)) if (s.rhs_atom == TensorAtom.INT4_SYM and exec_mode == "mma") else ts
                 if not is_apple and exec_mode == "mma":
-                    t_dep_us = max(t_dep_us, _cuda_smem_us(_ATOM_BPE.get(s.lhs_atom, 2.0), _ATOM_BPE.get(s.rhs_atom, 2.0), ks))
+                    t_smem_us = max(t_smem_us, _cuda_smem_us(_ATOM_BPE.get(s.lhs_atom, 2.0), _ATOM_BPE.get(s.rhs_atom, 2.0), ks))
+            t_comp += t_sync_us
             bb_eff = _domain_avg_bpe(prog.inputs[1].domain) if len(prog.inputs) > 1 else ab_eff
         pm_md = dict(prog.metadata)
         if prog.indirect_domain is not None and str(prog.indirect_domain.mode) == "grouped_moe":
@@ -1228,14 +1239,17 @@ def _evaluate_candidate_plan(
             ab_tot = ab_tot * act_blk_f + mask_b
             l2_tot = l2_tot * act_blk_f
         ai, tot_b = (2.0 * min(prog.m, bm) * bn * bk) / max(1.0, min(prog.m, bm) * bk * ab_eff + bn * bk * bb_eff), ab_tot + prog.batch * prog.m * prog.n * 2.0
-        if l2_tot > 0.0 and not is_offload: t_dep_us = max(t_dep_us, (l2_tot / (max(1.0, sum(float(d.l2_bw_gbs) for d in node.dies) * wave_eff * occ_eff) * 1e9)) * 1e6)
+        if l2_tot > 0.0 and not is_offload:
+            t_l2_us = (l2_tot / (max(1.0, sum(float(d.l2_bw_gbs) for d in node.dies) * chip_bw_frac * occ_eff) * 1e9)) * 1e6
+            t_dep_us = max(t_dep_us, t_l2_us + t_smem_us)
     if is_offload:
         es_off = node.engine_spec("ane" if is_ane else "sme2")
         if es_off is None: return None
         eff_bw, l_us = max(1.0, node.total_dram_bw_gbs * node.mem_bw_efficiency * float(es_off.dram_bw_eff)), float(es_off.launch_alpha_us)
-    else: eff_bw, l_us = max(1.0, node.total_dram_bw_gbs * node.mem_bw_efficiency * wave_eff * mem_occ_eff), node.launch_alpha_us
+    else: eff_bw, l_us = max(1.0, node.total_dram_bw_gbs * node.mem_bw_efficiency * chip_bw_frac * mem_occ_eff), node.launch_alpha_us
     t_mem = (tot_b / (eff_bw * 1e9)) * 1e6
-    t_l2_ov = (0.15 * min(t_comp, t_dep_us)) if (apple_nax and has_c and not is_2c and not is_offload) else 0.0
+    t_tg_setup_us = 0.0 if is_offload else ((float(total_tgs) / max(1.0, float(node.total_cus))) * float(cu.barrier_latency_cycles) / (max(0.5, float(cu.clock_ghz)) * 1e3))
+    t_l2_ov = (min(t_comp, t_dep_us) / max(1.0, active_tgs_eff)) if ((not is_apple) and exec_mode == "mma" and has_c and not is_2c and not is_offload) else 0.0
     t_comb = (node.launch_alpha_us if sp > 1 else 0.0) if is_c2 else ((node.launch_alpha_us + (prog.batch * prog.m * prog.n * 8.0 * sp) / (eff_bw * 1e9) * 1e6) if sp > 1 else 0.0)
     x_die_b = (float(prog.batch) * float(prog.m) * float(prog.k) * ab_eff) if (has_c and not is_offload and node.die_fabric.coherence_domains > 1) else 0.0
     sync_c = solve_inter_die_overlap(node, t_comp_us=max(t_comp, t_mem), cross_die_bytes=x_die_b, grid_tgs=total_tgs, sram_bytes=sram_b, reg_pressure=float(est_regs) / max(1.0, float(cu.max_regs_per_thread)), spans_domains=(not is_offload))
@@ -1245,7 +1259,7 @@ def _evaluate_candidate_plan(
     cb_s_out = fp_contract.codebook_space_s if (fp_contract is not None and exec_mode == "codebook_space") else 0
     cb_g_out = fp_contract.codebook_group_dim if (fp_contract is not None and exec_mode == "codebook_space") else 1
     tag = f"{lowering_isa.value}_{exec_cd}_{bm}x{bn}x{bk}_s{stages}_sg{num_subgroups}_sk{sp}{'_qreg' if q_in_regs else ''}{'_tgc' if use_tg_cache else ''}{f'_cb{cb_s_out}g{cb_g_out}' if cb_s_out > 0 else ''}{f'_sm{skip_blk_out}' if skip_blk_out > 0 else ''}"
-    return ParetoTilePlan(tag, bm, bn, bk, stages, num_subgroups, sp, q_in_regs, bits, base, shift, sram_b, est_regs, active_tgs, total_tgs, round(ai, 2), round(l_us + max(t_comp, t_mem, t_dep_us) + t_l2_ov + t_comb + sync_c.t_inter_die_us, 3), _cu_supports_hw_oob_zero(cu), deg, exec_mode, lowering_isa, exec_cd, lut_b, warp_grid, vector_lanes, use_vec_4sg, sync_c, use_tg_cache, vec_pub, full_dv_resident, skip_blk_out, cb_s_out, cb_g_out)
+    return ParetoTilePlan(tag, bm, bn, bk, stages, num_subgroups, sp, q_in_regs, bits, base, shift, sram_b, est_regs, active_tgs, total_tgs, round(ai, 2), round(l_us + max(t_comp, t_mem, t_dep_us) + t_l2_ov + t_tg_setup_us + t_comb + sync_c.t_inter_die_us, 3), _cu_supports_hw_oob_zero(cu), deg, exec_mode, lowering_isa, exec_cd, lut_b, warp_grid, vector_lanes, use_vec_4sg, sync_c, use_tg_cache, vec_pub, full_dv_resident, skip_blk_out, cb_s_out, cb_g_out)
 
 def pass_select_pareto_tile_plans(
     prog: TileMonoidProgram, node: NodeArch, *, max_frontier: int = 8,
@@ -1427,13 +1441,14 @@ def adjoint_tile_monoid_program(prog: TileMonoidProgram) -> TileMonoidProgram:
         md = dict(_flip_params(prog.metadata, fl))
         md.update({"adjoint_of": "grouped_moe", "grad_roles": ("dX_scatter_add", "dW_grouped")}) if is_f else (md.pop("adjoint_of", None), md.pop("grad_roles", None))
         return replace(prog, kind="grouped_moe_bwd" if is_f else "grouped_moe", n=nn, k=nk, inputs=(t_in, t_w), fold=replace(prog.fold, domain_extent=nk, monoid=sum_monoid(prog.m, nn), body=nb), epilogue=replace(prog.epilogue, expr_kind="grouped_moe_bwd_scatter_add" if is_f else "grouped_moe_epilogue", params=_flip_params(prog.epilogue.params, fl), out_type=t_out), metadata=tuple(md.items()), indirect_domain=replace(ind, gather_indices_buf=ind.scatter_indices_buf, scatter_indices_buf=ind.gather_indices_buf, direction="backward" if is_f else "forward"), **clear_sched)
-    if mon.alg_class == ALG_C2_INTERVAL or mon.combine_kind in ("affine_scan", "matrix_scan"):
+    mp_adj = classify_monoid_algebra(mon.resolved_combine_ir)
+    if isinstance(prog.op, ScanOp) or mp_adj.is_affine_scan or mp_adj.is_matrix_scan:
         df = {"direction": {"forward": "reverse", "reverse": "forward"}, "scan_direction": {"forward": "reverse", "reverse": "forward"}, "transition_transpose": {}}
         nb = tuple(replace(n, params=_flip_params(n.params, df)) if isinstance(n, MapCoordNode) else n for n in prog.fold.body)
         ml = list(_flip_params(prog.metadata, df)) + ([] if any(k == "scan_direction" for k, _ in prog.metadata) else [("scan_direction", "reverse")])
         new_op = replace(prog.op, direction=("forward" if prog.op.direction == "reverse" else "reverse")) if isinstance(prog.op, ScanOp) else prog.op
         return replace(prog, op=new_op, fold=replace(prog.fold, body=nb), epilogue=replace(prog.epilogue, params=_flip_params(prog.epilogue.params, df)), metadata=tuple(ml), **clear_sched)
-    if mon.combine_kind == "online_softmax":
+    if mp_adj.is_online_softmax:
         nf, nc, md = replace(prog.fold, monoid=sum_monoid(prog.m, prog.n)), (replace(prog.collective_spec, alg_op=ALGEBRA_REGISTRY[RED_SUM_F32]) if prog.collective_spec else None), dict(prog.metadata)
         if ind is not None and ind.mode == "paged_kv":
             md.update({"adjoint_of": "paged_kv_online_softmax", "grad_roles": ("dQ_c0_add", "dK_dV_indirect_scatter_add"), "indirect_scatter_buf": ind.page_table_buf})

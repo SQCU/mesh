@@ -44,6 +44,7 @@ class HwOperand(str, Enum):
 class MmaUnitSpec:
     operand: HwOperand; tile_m: int; tile_n: int; tile_k: int; ops_per_cycle: float
     accum_operand: HwOperand = HwOperand.F32; acc_bits: int = 32; supports_tg_operand: bool = True
+    supports_online_input_quant: bool = False; online_input_quant_ops: float = 0.0
     to_dict = _dc_to_dict
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> MmaUnitSpec: return _dc_from_dict(cls, data)
