@@ -1445,6 +1445,9 @@ def parse_codec_expr(name: str, bits_per_elem: float = -1.0, basis: str = "") ->
         if m_cnt <= 0 and b_man <= 12:
             m_cnt = 4
         mods = select_ozaki_moduli(mantissa_bits=b_man, k_dim=4096, phase_bits=p_bits, hw_max_mod=255, num_moduli=m_cnt)
+        if m_cnt > 0:
+            m_prod_log2 = sum(math.log2(float(mj)) for mj in mods)
+            b_man = min(b_man, max(2, int(math.floor(0.5 * (m_prod_log2 - math.log2(8.0 * math.sqrt(4096.0)))))))
         core = OzakiCrtCode(moduli=mods, phase_bits=p_bits, mantissa_bits=b_man, unsigned_intra_block=("sp" not in key))
         use_had = False
     elif (

@@ -2940,9 +2940,8 @@ park:
   br label %zero_len
 
 zero_len:
-  call void @air.store.system_coherent.volatile.i32.p1i32(i32 0, i32 addrspace(1)* noundef align 4 %gloc_p) #9
-  call void @air.store.system_coherent.volatile.i32.p1i32(i32 0, i32 addrspace(1)* noundef align 4 %glen_p) #9
-  call void @air.atomic.fence(i32 1, i32 5, i32 3) #9
+  store i32 0, i32 addrspace(1)* %gloc_p, align 4
+  store i32 0, i32 addrspace(1)* %glen_p, align 4
   br label %exit
 
 ready:
@@ -2951,9 +2950,8 @@ ready:
   %ilen_p = getelementptr inbounds i32, i32 addrspace(1)* %rng_in, i64 1
   %loc = call i32 @air.load.system_coherent.volatile.i32.p1i32(i32 addrspace(1)* noundef align 4 %iloc_p) #9
   %len = call i32 @air.load.system_coherent.volatile.i32.p1i32(i32 addrspace(1)* noundef align 4 %ilen_p) #9
-  call void @air.store.system_coherent.volatile.i32.p1i32(i32 %loc, i32 addrspace(1)* noundef align 4 %gloc_p) #9
-  call void @air.store.system_coherent.volatile.i32.p1i32(i32 %len, i32 addrspace(1)* noundef align 4 %glen_p) #9
-  call void @air.atomic.fence(i32 1, i32 5, i32 3) #9
+  store i32 %loc, i32 addrspace(1)* %gloc_p, align 4
+  store i32 %len, i32 addrspace(1)* %glen_p, align 4
   br label %exit
 
 exit:
