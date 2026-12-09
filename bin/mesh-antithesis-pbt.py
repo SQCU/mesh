@@ -258,7 +258,7 @@ def _fuzz_tensor_moments(rng: SplitMix64) -> ca.TensorMoments:
         raw_bulk_peak_to_rms2=(pr_raw0, pr_raw1, pr_raw2, pr_raw4),
         raw_topk_energy_frac=(0.0, e1, e2, e4),
         rot_bulk_peak_to_rms2=(pr_rot0, pr_rot1, pr_rot2, pr_rot4),
-        rot_topk_energy_frac=(0.0, 0.11, 0.19, 0.30),
+        rot_topk_energy_frac=(0.0, 1.0 / 64.0, 2.0 / 64.0, 3.0 / 64.0),
         is_measured=True,
     )
 

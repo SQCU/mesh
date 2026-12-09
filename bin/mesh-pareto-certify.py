@@ -527,14 +527,14 @@ def _build_ir_and_reference(
         gen.manual_seed(0xC0FFEE + seed_offset)
 
         def _mk_x(m: int, k: int) -> Any:
-            return (torch.randn((m, k), generator=gen, dtype=torch.float32) * 0.5).to(torch.bfloat16)
+            return ((torch.rand((m, k), generator=gen, dtype=torch.float32) * 2.0 - 1.0) * 0.8660254).to(torch.bfloat16)
 
         def _mk_w(n: int, k: int) -> Any:
-            scale = 1.0 / math.sqrt(float(max(1, k)))
-            return (torch.randn((n, k), generator=gen, dtype=torch.float32) * scale).to(torch.bfloat16)
+            scale = math.sqrt(3.0 / float(max(1, k)))
+            return ((torch.rand((n, k), generator=gen, dtype=torch.float32) * 2.0 - 1.0) * scale).to(torch.bfloat16)
 
         def _mk_gamma(k: int) -> Any:
-            return (torch.ones((k,), dtype=torch.float32) + 0.05 * torch.randn((k,), generator=gen, dtype=torch.float32)).to(torch.bfloat16)
+            return (torch.ones((k,), dtype=torch.float32) + 0.08660254 * (torch.rand((k,), generator=gen, dtype=torch.float32) * 2.0 - 1.0)).to(torch.bfloat16)
 
         M, D_in, D_out, D_hid = spec.m, spec.d_in, spec.d_out, spec.d_hidden
 

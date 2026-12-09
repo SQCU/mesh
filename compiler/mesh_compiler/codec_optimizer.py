@@ -12,7 +12,7 @@ import torch
 
 from . import codec_algebra as ca
 from .abi_schema import (
-    EDGE_BUFFER_ALIGN_BYTES, FP4_E2M1_LUT as _FP4_LUT, LLOYD_MAX_G16, LLOYD_MAX_G4,
+    EDGE_BUFFER_ALIGN_BYTES, FP4_E2M1_LUT as _FP4_LUT, SYM_UNIFORM_16, SYM_UNIFORM_4,
     STREAM_LUT2_I8_DEFAULT, align_up_bytes,
 )
 from .codec_algebra import (
@@ -366,7 +366,7 @@ def quantize_block64_ldlq(weight_rot: torch.Tensor, hessian_64: torch.Tensor | N
     nb, wb = k // 64, w.reshape(n, k // 64, 64)
     fb = _ldlq_fb(hessian_64, nb, damp_frac, w.device) if hessian_64 is not None else None
     cb, qmax = (torch.tensor(list(codebook), dtype=torch.float32, device=w.device) if codebook is not None else None), float((1 << (bits - 1)) - 1)
-    scales = wb.pow(2).mean(dim=-1).sqrt().clamp_min(1e-8).to(torch.float16).float().clamp_min(1e-8) if cb is not None else ((w.abs().amax(dim=-1, keepdim=True) / qmax).clamp_min(1e-8).expand(n, nb).contiguous() if per_row_scale else (wb.abs().amax(dim=-1) / qmax).clamp_min(1e-8).to(torch.float16).float().clamp_min(1e-8))
+    scales = (wb.abs().amax(dim=-1) / float(cb.abs().amax().clamp_min(1e-8).item())).clamp_min(1e-8).to(torch.float16).float().clamp_min(1e-8) if cb is not None else ((w.abs().amax(dim=-1, keepdim=True) / qmax).clamp_min(1e-8).expand(n, nb).contiguous() if per_row_scale else (wb.abs().amax(dim=-1) / qmax).clamp_min(1e-8).to(torch.float16).float().clamp_min(1e-8))
     inv_s = 1.0 / scales
     if fb is None:
         z = wb * inv_s.unsqueeze(-1)
@@ -398,7 +398,7 @@ def _truncated_svd(mat: torch.Tensor, rank_r: int, *, n_iter: int = 2, oversampl
         q_dim = min(k_max, r + max(4, int(oversample)))
         gen = torch.Generator(device="cpu")
         gen.manual_seed(0x5F3759DF ^ (m * 131 + n))
-        omega = torch.randn((n, q_dim), generator=gen, dtype=torch.float32).to(device=wf.device)
+        omega = (torch.randint(0, 2, (n, q_dim), generator=gen, dtype=torch.int8).to(torch.float32) * 2.0 - 1.0).to(device=wf.device)
         y = wf @ omega
         q, _ = torch.linalg.qr(y, mode="reduced")
         for _ in range(max(0, int(n_iter))):
@@ -473,7 +473,7 @@ def quantize_nvfp4_ldlq_2d(weight: torch.Tensor, hessian_64: torch.Tensor, *, da
 
 def _quantize_atom_2d(
     wf: torch.Tensor, atom_id: AtomId, *, scale_fmt: ScaleFmt | None = None,
-    hessian_64: torch.Tensor | None = None, codebook: Sequence[float] = LLOYD_MAX_G16,
+    hessian_64: torch.Tensor | None = None, codebook: Sequence[float] = SYM_UNIFORM_16,
     per_row_i8: bool = False, emit_streams: bool = True,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """Single canonical 2D atom quantizer + dequantizer shared by descriptors, micro-IR streams, and moment calibration."""
@@ -510,7 +510,7 @@ def _quantize_atom_2d(
         if per_row_i8:
             lut_max = float(max(abs(v) for v in lut_cb))
             lut_i8 = torch.round(torch.tensor(list(lut_cb), dtype=torch.float32, device=wf.device) / lut_max * 127.0).clamp(-127, 127).to(torch.int8)
-            rsc = (wf.pow(2).mean(dim=-1).sqrt().clamp_min(1e-8) * (lut_max / 127.0)).clamp_min(1e-8).to(torch.float32)
+            rsc = (wf.abs().amax(dim=-1).clamp_min(1e-8) / 127.0).clamp_min(1e-8).to(torch.float32)
             idxs = ((wf / rsc.unsqueeze(-1)).unsqueeze(-1) - lut_i8.float()).abs().argmin(dim=-1)
             if emit_streams:
                 streams["data"], streams["lut"], streams["rscale"] = _pack_nib4(idxs, n, nb * 32), lut_i8.contiguous(), rsc.contiguous()
@@ -566,28 +566,28 @@ def _quantize_stream_lut_2d(
     """Single canonical 1-stage / multi-stage RVQ StreamLut quantizer shared by packers and moment calibration."""
     n, k = int(wf.shape[0]), int(wf.shape[1])
     nb, b, st_n = k // 64, int(bits_per_index), max(1, int(stages))
-    lut_max = float(LLOYD_MAX_G4[-1])
+    lut_max = float(SYM_UNIFORM_4[-1])
     if b == 4 and is_i8:
-        lut_max = float(max(abs(v) for v in LLOYD_MAX_G16))
-        lut: torch.Tensor = torch.round(torch.tensor(list(LLOYD_MAX_G16)[:16], dtype=torch.float32, device=wf.device) / lut_max * 127.0).clamp(-127, 127).to(torch.int8)
+        lut_max = float(max(abs(v) for v in SYM_UNIFORM_16))
+        lut: torch.Tensor = torch.round(torch.tensor(list(SYM_UNIFORM_16)[:16], dtype=torch.float32, device=wf.device) / lut_max * 127.0).clamp(-127, 127).to(torch.int8)
     elif b in (1, 2) and is_i8:
         lut = torch.tensor([-127, 127] if b == 1 else list(STREAM_LUT2_I8_DEFAULT), dtype=torch.int8, device=wf.device)
     else:
-        base_cb = LLOYD_MAX_G4 if b == 2 else LLOYD_MAX_G16
+        base_cb = SYM_UNIFORM_4 if b == 2 else SYM_UNIFORM_16
         lut, is_i8 = torch.tensor(list(base_cb)[: max(2, min(16, 1 << b))], dtype=torch.float32, device=wf.device), False
-    mult = lut_max / 127.0 if is_i8 else 1.0
+    mult = (1.0 / 127.0) if is_i8 else (1.0 / max(lut_max, 1e-8))
     streams: dict[str, torch.Tensor] = {}
     wf_rem, wf_acc = wf.reshape(n, nb, 64).clone(), torch.zeros((n, nb, 64), dtype=torch.float32, device=wf.device)
     for st in range(st_n):
         spfx = f"{pfx}s{st}_" if st_n > 1 else pfx
         if scale_fmt == ScaleFmt.PER_ROW_FP32:
-            rsc_st = (fixed_rscale if (st == 0 and fixed_rscale is not None) else (wf_rem.reshape(n, k).pow(2).mean(dim=-1).sqrt().clamp_min(1e-8) * mult)).clamp_min(1e-8).to(torch.float32)
+            rsc_st = (fixed_rscale if (st == 0 and fixed_rscale is not None) else (wf_rem.reshape(n, k).abs().amax(dim=-1).clamp_min(1e-8) * mult)).clamp_min(1e-8).to(torch.float32)
             sc_st = rsc_st.reshape(n, 1, 1)
             if emit_streams:
                 streams[f"{spfx}rscale"] = rsc_st.contiguous()
                 if st_n > 1 and st == 0: streams[f"{pfx}rscale"] = rsc_st.contiguous()
         elif scale_fmt == ScaleFmt.BLK64_FP16:
-            bsc_st = (wf_rem.pow(2).mean(dim=-1).sqrt().clamp_min(1e-8) * mult).clamp_min(1e-8).to(torch.float16)
+            bsc_st = (wf_rem.abs().amax(dim=-1).clamp_min(1e-8) * mult).clamp_min(1e-8).to(torch.float16)
             sc_st = bsc_st.to(torch.float32).reshape(n, nb, 1)
             if emit_streams:
                 streams[f"{spfx}scale"] = bsc_st.contiguous()
@@ -694,7 +694,7 @@ def _pack_streams_recursive(wf: torch.Tensor, expr: CodecExpr, pfx: str, out: di
             out_atom = expr.outlier.kind if isinstance(expr.outlier, ca.CodecAtom) else AtomKind.BF16
             rsc_fix: torch.Tensor | None = None
             if out_atom == AtomKind.INT8 and isinstance(expr.bulk, ca.StreamLutCode):
-                rsc_fix = (wf.pow(2).mean(dim=-1).sqrt().clamp_min(1e-8) * (1.5104 / 127.0)).clamp_min(1e-8).to(torch.float32)
+                rsc_fix = (wf.abs().amax(dim=-1).clamp_min(1e-8) / 127.0).clamp_min(1e-8).to(torch.float32)
                 vq = torch.round(val / rsc_fix.reshape(n, 1, 1)).clamp(-127, 127).to(torch.int8).contiguous()
                 sp_hat = vq.float() * rsc_fix.reshape(n, 1, 1)
             elif out_atom == AtomKind.FP32: vq = sp_hat = val.to(torch.float32).contiguous()
@@ -1106,7 +1106,7 @@ def measure_2d_operand_moments(
     w_eff = ws * nw.unsqueeze(0) if nw is not None else ws
     w_online = w_eff * act_t.unsqueeze(0) if act_t is not None else w_eff
     ch_norms = tuple(float(v) for v in w_online.pow(2).mean(dim=0).sqrt().tolist())
-    raw_pk, raw_ef = _block64_order_moments(ws) if (k >= 64 and k % 64 == 0) else ((7.3, 5.1, 4.0, 3.0), (0.0, 0.11, 0.19, 0.30))
+    raw_pk, raw_ef = _block64_order_moments(ws) if (k >= 64 and k % 64 == 0) else ((1.0, 1.0, 1.0, 1.0), (0.0, 1.0 / 64.0, 2.0 / 64.0, 3.0 / 64.0))
     if k >= 64 and k % 64 == 0:
         ws_rot = fwht64_antithetic_torch(ws, depth_idx=0, inverse=False)
         rot_pk, rot_ef = _block64_order_moments(ws_rot)
@@ -1341,7 +1341,7 @@ def pack_weights_for_solved_graph(solved: SolvedTileGraph, state_dict: Mapping[s
     return PackedWeightBundle(str(solved.node_sku), packed, entries, tot_p, tot_r, cursor, tuple(fwht_edges), EDGE_BUFFER_ALIGN_BYTES)
 
 __all__ = [
-    "LLOYD_MAX_G16", "LayerCodecAssignment", "LayerCodecCandidate", "LayerCodecSpec",
+    "SYM_UNIFORM_16", "LayerCodecAssignment", "LayerCodecCandidate", "LayerCodecSpec",
     "NetworkCodecPlan", "NoFeasiblePlanError", "OnlineActivationStats", "PackedWeightBundle", "PackedWeightEntry",
     "absorb_fwht64_into_linear_weight", "compute_depthwise_sensitivity",
     "dequant_packed_codec_expr", "fwht64_antithetic_torch", "fwht64_blocks",

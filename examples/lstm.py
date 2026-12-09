@@ -75,9 +75,9 @@ class Tick:
 def inputs(config, steps, rows):
     g, H, KIN = torch.Generator().manual_seed(0), config['width'], config['input_width']
     k, part, scratch = 1 / math.sqrt(H), config['weights'] + '.part', chain.host(chain.CHUNK, torch.float64)
-    normal = lambda b: torch.randn(b.shape, dtype=b.dtype, generator=g, out=b)
+    unit_u = lambda b: torch.rand(b.shape, dtype=b.dtype, generator=g, out=b).mul_(2.0 * math.sqrt(3.0)).add_(-math.sqrt(3.0))
     uniform = lambda b: torch.rand(b.shape, dtype=b.dtype, generator=g, out=b).mul_(2 * k).add_(-k)
-    chain.save_npy(config['input'], chain._drawn(chain.host((steps, rows, KIN), torch.half), normal, scratch))
+    chain.save_npy(config['input'], chain._drawn(chain.host((steps, rows, KIN), torch.half), unit_u, scratch))
     os.makedirs(part, exist_ok=True)
     for l in range(config['layers']):
         for name, columns in ((f'w_ih_{l}', KIN if l == 0 else H), (f'w_hh_{l}', H)):

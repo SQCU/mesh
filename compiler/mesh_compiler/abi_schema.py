@@ -101,17 +101,17 @@ MG_OP_GRAPH_SINKHORN_COMPARE = 127; MG_OP_AIR_KERNEL = 128; MG_OP_UNIFORM_PORT_S
 CODEC_DESC_MAGIC: int = 1 << 31
 RAD_SIGN_MASK64: int = 0x965A3C69A5C3695A
 
-LLOYD_MAX_G16_MAG: tuple[float, ...] = (0.1284, 0.3881, 0.6568, 0.9424, 1.2562, 1.6180, 2.0690, 2.7326)
-LLOYD_MAX_G16_MID: tuple[float, ...] = tuple(round(0.5 * (a + b), 4) for a, b in zip(LLOYD_MAX_G16_MAG[:-1], LLOYD_MAX_G16_MAG[1:]))
-LLOYD_MAX_G16: tuple[float, ...] = tuple(-x for x in reversed(LLOYD_MAX_G16_MAG)) + LLOYD_MAX_G16_MAG
-LLOYD_MAX_G4_MAG: tuple[float, ...] = (0.4528, 1.5104)
-LLOYD_MAX_G4_MID: float = 0.9816
-LLOYD_MAX_G4: tuple[float, ...] = (-1.5104, -0.4528, 0.4528, 1.5104)
+SYM_UNIFORM_16_MAG: tuple[float, ...] = tuple(round((2 * i + 1) / 15.0, 4) for i in range(8))
+SYM_UNIFORM_16_MID: tuple[float, ...] = tuple(round(0.5 * (a + b), 4) for a, b in zip(SYM_UNIFORM_16_MAG[:-1], SYM_UNIFORM_16_MAG[1:]))
+SYM_UNIFORM_16: tuple[float, ...] = tuple(-x for x in reversed(SYM_UNIFORM_16_MAG)) + SYM_UNIFORM_16_MAG
+SYM_UNIFORM_4_MAG: tuple[float, ...] = (0.3333, 1.0)
+SYM_UNIFORM_4_MID: float = 0.6667
+SYM_UNIFORM_4: tuple[float, ...] = (-1.0, -0.3333, 0.3333, 1.0)
 FP4_E2M1_MAG: tuple[float, ...] = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 FP4_E2M1_MID: tuple[float, ...] = (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)
 FP4_E2M1_LUT: tuple[float, ...] = FP4_E2M1_MAG + tuple(-x for x in FP4_E2M1_MAG)
 FP4_E2M1_PACKED_2X_U32: int = 0xC8643210
-STREAM_LUT2_I8_DEFAULT: tuple[int, int, int, int] = (-127, -38, 38, 127)
+STREAM_LUT2_I8_DEFAULT: tuple[int, int, int, int] = (-127, -42, 42, 127)
 DYADIC_LUT2_I8: tuple[int, int, int, int] = (-64, 0, 32, 64)
 
 
@@ -879,10 +879,10 @@ def verify_cross_language_abi(*, repo_root: str | Path | None = None) -> AbiVeri
         m_fp4 = re.search(r"kSm120Fp4Packed2xU32\s*=\s*(0x[0-9a-fA-F]+)", cuh)
         if not m_fp4 or int(m_fp4.group(1), 16) != FP4_E2M1_PACKED_2X_U32:
             errors.append(f"sm120_monoid_common.cuh kSm120Fp4Packed2xU32 drift")
-        m_g16 = re.search(r"kSm120LloydMaxG16Mag\[8\]\s*=\s*\{([^}]+)\}", cuh)
-        cuh_g16 = tuple(round(float(x.strip().rstrip("fF")), 4) for x in m_g16.group(1).split(",")) if m_g16 else ()
-        if cuh_g16 != LLOYD_MAX_G16_MAG:
-            errors.append(f"sm120_monoid_common.cuh kSm120LloydMaxG16Mag drift: {cuh_g16} != {LLOYD_MAX_G16_MAG}")
+        m_u16 = re.search(r"kSm120UniformLut16Mag\[8\]\s*=\s*\{([^}]+)\}", cuh)
+        cuh_u16 = tuple(round(float(x.strip().rstrip("fF")), 4) for x in m_u16.group(1).split(",")) if m_u16 else ()
+        if cuh_u16 != SYM_UNIFORM_16_MAG:
+            errors.append(f"sm120_monoid_common.cuh kSm120UniformLut16Mag drift: {cuh_u16} != {SYM_UNIFORM_16_MAG}")
         checked.append("sm120_monoid_common.cuh codec/Rademacher header parity")
     except (FileNotFoundError, ValueError) as exc:
         errors.append(str(exc))
@@ -907,7 +907,7 @@ __all__ = sorted({
     *[k for k in globals() if k.startswith(("MG_OP_", "MG_BUF_", "MG_DTYPE_", "MG_WIRE_", "MG_EW_", "MG_DRAFT_MASK_"))],
     "ALL_POD_STRUCT_SPECS", "ATOM_SPECS", "ATOM_SPEC_BY_NAME", "AbiVerificationReport", "AtomId", "AtomSpec", "BasisKind", "BitFieldLayout", "BitFieldSpec",
     "CANONICAL_CTYPES_MAP", "CODEC_DESC_LAYOUT", "CODEC_DESC_MAGIC", "CodecDescriptor", "DYADIC_LUT2_I8", "EDGE_BUFFER_ALIGN_BYTES", "FP4_E2M1_LUT", "FP4_E2M1_MAG", "FP4_E2M1_MID", "FP4_E2M1_PACKED_2X_U32", "FractionalRoPEGeometry",
-    "LLOYD_MAX_G16", "LLOYD_MAX_G16_MAG", "LLOYD_MAX_G16_MID", "LLOYD_MAX_G4", "LLOYD_MAX_G4_MAG", "LLOYD_MAX_G4_MID", "LutKind", "MESH_HAD_I6_BLK_BYTES", "MESH_HAD_I6_BLK_ELEMS", "MESH_HAD_I6_BLKS_PAGE", "MESH_HAD_I8_BLK_BYTES",
+    "SYM_UNIFORM_16", "SYM_UNIFORM_16_MAG", "SYM_UNIFORM_16_MID", "SYM_UNIFORM_4", "SYM_UNIFORM_4_MAG", "SYM_UNIFORM_4_MID", "LutKind", "MESH_HAD_I6_BLK_BYTES", "MESH_HAD_I6_BLK_ELEMS", "MESH_HAD_I6_BLKS_PAGE", "MESH_HAD_I8_BLK_BYTES",
     "RAD_SIGN_MASK64", "SPARSE_DTYPE_SPECS", "STREAM_LUT2_I8_DEFAULT",
     "MESH_HAD_I8_BLK_ELEMS", "MESH_HAD_I8_BLKS_PAGE", "MESH_PAGE_BYTES", "MESH_TILE_QUANTUM", "METAL_HEADER_STRUCT_SPECS",
     "WIRE_CODEC_PAGE_SPEC", "is_compressed_wire_codec", "resolve_wire_page_spec", "MG_OP_MACRO_DOMAINS", "MG_TILE_AWAIT_FOLD_DESC_SPEC", "MG_TILE_FLAG_AUX_WELFORD3",

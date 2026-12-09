@@ -147,9 +147,9 @@ def _drawn(out, draw, scratch):
 # docs/writing-a-service.md#the-configuration
 def inputs(config, steps, rows):
     g, w, scratch = torch.Generator().manual_seed(0), config['width'], host(CHUNK, torch.float64)
-    normal = lambda b: torch.randn(b.shape, dtype=b.dtype, generator=g, out=b)
-    save_npy(config['input'], _drawn(host((steps, rows, w), torch.half), normal, scratch))
-    part, scaled = config['weights'] + '.part', lambda b: normal(b).div_(math.sqrt(w))
+    unit_u = lambda b: torch.rand(b.shape, dtype=b.dtype, generator=g, out=b).mul_(2.0 * math.sqrt(3.0)).add_(-math.sqrt(3.0))
+    save_npy(config['input'], _drawn(host((steps, rows, w), torch.half), unit_u, scratch))
+    part, scaled = config['weights'] + '.part', lambda b: unit_u(b).div_(math.sqrt(w))
     os.makedirs(part, exist_ok=True)
     for k in 'ab':
         save_npy(f'{part}/{k}.npy', _drawn(host((w, w), torch.half), scaled, scratch))

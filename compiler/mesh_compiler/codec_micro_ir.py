@@ -17,8 +17,8 @@ from typing import Any, Literal
 from .abi_schema import (
     ATOM_SPEC_BY_NAME, FP4_E2M1_MAG as _E2M1_MAG, FP4_E2M1_MID as _E2M1_MID,
     FP4_E2M1_PACKED_2X_U32 as _FP4_PACKED_2X_U32,
-    LLOYD_MAX_G16_MAG as _LLOYD_MAX_G16_MAG, LLOYD_MAX_G16_MID as _LLOYD_MAX_G16_MID,
-    LLOYD_MAX_G4_MAG as _LLOYD_MAX_G4_MAG, LLOYD_MAX_G4_MID as _LLOYD_MAX_G4_MID,
+    SYM_UNIFORM_16_MAG as _SYM_UNIFORM_16_MAG, SYM_UNIFORM_16_MID as _SYM_UNIFORM_16_MID,
+    SYM_UNIFORM_4_MAG as _SYM_UNIFORM_4_MAG, SYM_UNIFORM_4_MID as _SYM_UNIFORM_4_MID,
 )
 from .codec_algebra import (
     IDENTITY_BASIS, RAD_FWHT64_BASIS, AtomKind, BlockSplitSum, CodecAtom, CodecExpr,
@@ -981,7 +981,7 @@ class AirSsaBackend:
                 else: out.append(_air_gep_load("float", ps, ix, f"%{q}_lp{i}", v, 4, as_s))
         elif ak in ("LUT16", "LUT_I8") and not op.lut_buf:
             if int(op.lut_entries) == 4:
-                h0, h1 = _air_f32_hex(_LLOYD_MAX_G4_MAG[0]), _air_f32_hex(_LLOYD_MAX_G4_MAG[1])
+                h0, h1 = _air_f32_hex(_SYM_UNIFORM_4_MAG[0]), _air_f32_hex(_SYM_UNIFORM_4_MAG[1])
                 for i, s, v in ((0, sa, va), (1, sb, vb)):
                     out.append(
                         f"  %{q}_g4n{i} = icmp ult i32 {s}, 2\n  %{q}_g4m0{i} = sub i32 1, {s}\n  %{q}_g4m1{i} = sub i32 {s}, 2\n"
@@ -990,8 +990,8 @@ class AirSsaBackend:
                         f"  {v} = select i1 %{q}_g4n{i}, float %{q}_g4nv{i}, float %{q}_g4v{i}"
                     )
             else:
-                da = _air_sym_lut16_decode(sa, _LLOYD_MAX_G16_MAG, f"{q}_da", out, sign_mag=False)
-                db = _air_sym_lut16_decode(sb, _LLOYD_MAX_G16_MAG, f"{q}_db", out, sign_mag=False)
+                da = _air_sym_lut16_decode(sa, _SYM_UNIFORM_16_MAG, f"{q}_da", out, sign_mag=False)
+                db = _air_sym_lut16_decode(sb, _SYM_UNIFORM_16_MAG, f"{q}_db", out, sign_mag=False)
                 return (da, db)
         elif ak in ("INT4_ASYM", "LOG_RANGE"):
             out.append(f"  {va} = uitofp i32 {sa} to float\n  {vb} = uitofp i32 {sb} to float")
@@ -1366,17 +1366,16 @@ class AirSsaBackend:
             self._emit_pack_store(us[0], us[1], op.out_buf, pk, p, q, out)
             return (recs[0], recs[1])
         if ak in ("LUT16", "LUT_I8"):
+            bm, _ = self._emit_pair_absmax(sa, sb, q, out, simd_max=True)
             out.append(
-                f"  %{q}_sq0 = fmul fast float {sa}, {sa}\n  %{q}_sq1 = fmul fast float {sb}, {sb}\n  %{q}_sq = fadd fast float %{q}_sq0, %{q}_sq1\n"
-                f"  %{q}_ssq = call fast float @air.simd_sum.f32(float %{q}_sq)\n  %{q}_msq = fmul fast float %{q}_ssq, {_air_f32_hex(1.0 / 64.0)}\n"
-                f"  %{q}_nz = fcmp fast ogt float %{q}_msq, {_air_f32_hex(1e-12)}\n  %{q}_msqs = select i1 %{q}_nz, float %{q}_msq, float 1.000000e+00\n"
-                f"  %{q}_ir0 = call fast float @air.fast_rsqrt.f32(float %{q}_msqs)\n  %{q}_ir = select i1 %{q}_nz, float %{q}_ir0, float 0.000000e+00\n"
-                f"  %{q}_sg0 = fmul fast float %{q}_msqs, %{q}_ir0\n  %{q}_sg = select i1 %{q}_nz, float %{q}_sg0, float 0.000000e+00\n"
+                f"  %{q}_nz = fcmp fast ogt float {bm}, {_air_f32_hex(1e-12)}\n  %{q}_bms = select i1 %{q}_nz, float {bm}, float 1.000000e+00\n"
+                f"  %{q}_ir0 = fdiv fast float 1.000000e+00, %{q}_bms\n  %{q}_ir = select i1 %{q}_nz, float %{q}_ir0, float 0.000000e+00\n"
+                f"  %{q}_sg = select i1 %{q}_nz, float {bm}, float 0.000000e+00\n"
                 f"  %{q}_na = fmul fast float {sa}, %{q}_ir\n  %{q}_nb = fmul fast float {sb}, %{q}_ir"
             )
             sc_rec = self._emit_store_scale_blk64(f"%{q}_sg", op.scale_buf, op.scale_fmt, q, out)
             if int(op.lut_entries) == 4:
-                hmid, h0, h1 = _air_f32_hex(_LLOYD_MAX_G4_MID), _air_f32_hex(_LLOYD_MAX_G4_MAG[0]), _air_f32_hex(_LLOYD_MAX_G4_MAG[1])
+                hmid, h0, h1 = _air_f32_hex(_SYM_UNIFORM_4_MID), _air_f32_hex(_SYM_UNIFORM_4_MAG[0]), _air_f32_hex(_SYM_UNIFORM_4_MAG[1])
                 us, lrs = [], []
                 for i, nv in ((0, f"%{q}_na"), (1, f"%{q}_nb")):
                     out.append(
@@ -1388,8 +1387,8 @@ class AirSsaBackend:
                     )
                     us.append(f"%{q}_u{i}"); lrs.append(f"%{q}_lr{i}")
             else:
-                ua, lra = _air_sym_lut16_encode(f"%{q}_na", _LLOYD_MAX_G16_MAG, _LLOYD_MAX_G16_MID, f"{q}_l0", out, sign_mag=False)
-                ub, lrb = _air_sym_lut16_encode(f"%{q}_nb", _LLOYD_MAX_G16_MAG, _LLOYD_MAX_G16_MID, f"{q}_l1", out, sign_mag=False)
+                ua, lra = _air_sym_lut16_encode(f"%{q}_na", _SYM_UNIFORM_16_MAG, _SYM_UNIFORM_16_MID, f"{q}_l0", out, sign_mag=False)
+                ub, lrb = _air_sym_lut16_encode(f"%{q}_nb", _SYM_UNIFORM_16_MAG, _SYM_UNIFORM_16_MID, f"{q}_l1", out, sign_mag=False)
                 us, lrs = [ua, ub], [lra, lrb]
             self._emit_pack_store(us[0], us[1], op.out_buf, pk, p, q, out)
             out.append(f"  %{q}_rec0 = fmul fast float {lrs[0]}, {sc_rec}\n  %{q}_rec1 = fmul fast float {lrs[1]}, {sc_rec}")
@@ -1563,7 +1562,7 @@ class CudaBackend:
         elif ak == "FP32": out.append(f"    float {va} = __uint_as_float({sa}), {vb} = __uint_as_float({sb});")
         elif ak in ("LUT16", "LUT_I8") and op.lut_buf: out.append(f"    float {va} = float({op.lut_buf}[{i0_c}]), {vb} = float({op.lut_buf}[{i1_c}]);")
         elif ak in ("LUT16", "LUT_I8") and not op.lut_buf:
-            fn = "sm120_lloyd4_decode" if int(op.lut_entries) <= 4 else "sm120_lloyd16_decode"
+            fn = "sm120_lut4_decode" if int(op.lut_entries) <= 4 else "sm120_lut16_decode"
             out.append(f"    float {va} = {fn}({sa}), {vb} = {fn}({sb});")
         else: out.append(f"    float {va} = float((int32_t){sa}), {vb} = float((int32_t){sb});")
         return (va, vb)
@@ -1676,24 +1675,24 @@ class CudaBackend:
             )
         elif ak in ("LUT16", "LUT_I8"):
             out.append(
-                f"    float {q}_ss = warp_reduce_sum(({sa}) * ({sa}) + ({sb}) * ({sb}));\n"
-                f"    float {q}_rms = fmaxf(sqrtf({q}_ss * 0.015625f), 1e-7f), {q}_inv = 1.0f / {q}_rms;"
+                f"    float {q}_am = warp_reduce_max(fmaxf(fabsf({sa}), fabsf({sb})));\n"
+                f"    float {q}_sc = fmaxf({q}_am, 1e-7f), {q}_inv = 1.0f / {q}_sc;"
             )
             if op.scale_buf and op.scale_fmt != "none":
-                out.append(f"    if (lane == 0u) {{ {self._sc_st(op.scale_buf, op.scale_fmt, f'{q}_rms')} }}")
+                out.append(f"    if (lane == 0u) {{ {self._sc_st(op.scale_buf, op.scale_fmt, f'{q}_sc')} }}")
             if int(op.lut_entries) <= 4:
                 out.append(
                     f"    float {q}_r0 = 0.0f, {q}_r1 = 0.0f;\n"
-                    f"    uint32_t {q}_c0 = sm120_lloyd4_encode({sa} * {q}_inv, &{q}_r0), {q}_c1 = sm120_lloyd4_encode({sb} * {q}_inv, &{q}_r1);\n"
-                    f"    float {va} = {q}_r0 * {q}_rms, {vb} = {q}_r1 * {q}_rms;\n"
+                    f"    uint32_t {q}_c0 = sm120_lut4_encode({sa} * {q}_inv, &{q}_r0), {q}_c1 = sm120_lut4_encode({sb} * {q}_inv, &{q}_r1);\n"
+                    f"    float {va} = {q}_r0 * {q}_sc, {vb} = {q}_r1 * {q}_sc;\n"
                     f"    uint32_t {q}_p4 = ({q}_c0 & 3u) | (({q}_c1 & 3u) << 2u), {q}_pn = {self._shfl(f'{q}_p4', 1)};\n"
                     f"    if ((lane & 1u) == 0u) {op.out_buf}[lane >> 1u] = (uint8_t)({q}_p4 | ({q}_pn << 4u));"
                 )
             else:
                 out.append(
                     f"    float {q}_r0 = 0.0f, {q}_r1 = 0.0f;\n"
-                    f"    uint32_t {q}_c0 = sm120_lloyd16_encode({sa} * {q}_inv, &{q}_r0), {q}_c1 = sm120_lloyd16_encode({sb} * {q}_inv, &{q}_r1);\n"
-                    f"    float {va} = {q}_r0 * {q}_rms, {vb} = {q}_r1 * {q}_rms;\n"
+                    f"    uint32_t {q}_c0 = sm120_lut16_encode({sa} * {q}_inv, &{q}_r0), {q}_c1 = sm120_lut16_encode({sb} * {q}_inv, &{q}_r1);\n"
+                    f"    float {va} = {q}_r0 * {q}_sc, {vb} = {q}_r1 * {q}_sc;\n"
                     f"    {op.out_buf}[lane] = (uint8_t)(({q}_c0 & 0xFu) | (({q}_c1 & 0xFu) << 4u));"
                 )
         elif ak in ("INT8", "INT6", "INT4", "MIXED_RADIX_I8"):

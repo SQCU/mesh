@@ -366,15 +366,15 @@ class RadixSpec:
         ws = self.sorted_product_weights()
         return math.inf if len(ws) <= 1 else min(float(ws[i + 1]) / max(1.0, float(ws[i])) for i in range(len(ws) - 1))
 
-    def overflow_prob(self, *, peak_to_rms2: float = 7.3) -> float:
+    def overflow_prob(self, *, peak_to_rms2: float = 1.0) -> float:
         qa, qw, kw = int(self.q_a_max), int(self.q_w_max), max(1, int(self.k_window))
         half_gap, dense_peak = 0.5 * self.min_radix_ratio(), float(kw * qa * qw)
         if dense_peak < half_gap: return 0.0
-        pr2 = max(4.0, float(peak_to_rms2))
-        va = 0.54 if qa <= 1 else float(qa * qa) / pr2
-        vw = 0.54 if qw <= 1 else float(qw * qw) / pr2
+        pr2 = max(1.0, float(peak_to_rms2))
+        va = float(qa * qa) / pr2
+        vw = float(qw * qw) / pr2
         var_win = max(1e-6, float(kw) * max(1e-3, float(self.active_fraction)) * va * vw)
-        return min(1.0, 2.0 * math.exp(-(half_gap * half_gap) / (2.0 * var_win)))
+        return min(1.0, var_win / max(1e-12, half_gap * half_gap))
 
 
 def _legal_radix_bases(q_max: int, pack: int, q_hw_max: int, min_base: int) -> tuple[int, ...]:
@@ -606,10 +606,10 @@ class OperatorMoments:
 
 @dataclass(frozen=True)
 class TensorMoments:
-    raw_bulk_peak_to_rms2: tuple[float, float, float, float] = (7.3, 5.1, 4.0, 3.0)
-    raw_topk_energy_frac: tuple[float, float, float, float] = (0.0, 0.11, 0.19, 0.30)
-    rot_bulk_peak_to_rms2: tuple[float, float, float, float] = (7.3, 5.1, 4.0, 3.0)
-    rot_topk_energy_frac: tuple[float, float, float, float] = (0.0, 0.11, 0.19, 0.30)
+    raw_bulk_peak_to_rms2: tuple[float, float, float, float] = (1.0, 1.0, 1.0, 1.0)
+    raw_topk_energy_frac: tuple[float, float, float, float] = (0.0, 1.0 / 64.0, 2.0 / 64.0, 3.0 / 64.0)
+    rot_bulk_peak_to_rms2: tuple[float, float, float, float] = (1.0, 1.0, 1.0, 1.0)
+    rot_topk_energy_frac: tuple[float, float, float, float] = (0.0, 1.0 / 64.0, 2.0 / 64.0, 3.0 / 64.0)
     is_measured: bool = False
     fold_distortion_ratio_raw: float = 1.0
     fold_distortion_ratio_rot: float = 1.0
@@ -759,7 +759,8 @@ def _leaf_moments(expr: CodecExpr, *, tensor_moments: TensorMoments | None = Non
     def _tm(rot: bool, sk: int) -> float:
         if tensor_moments is None: return 1.0
         pr2, et = tensor_moments.lookup(rotated=rot, k_outliers=sk)
-        return max(0.15, (pr2 / 7.3) * (1.0 - et))
+        pr2_ref = max(1.0, tensor_moments.lookup(rotated=rot, k_outliers=0)[0])
+        return max(0.15, (pr2 / pr2_ref) * (1.0 - et))
     if isinstance(expr, CodecAtom):
         if expr.kind in (AtomKind.ZERO, AtomKind.FP32, AtomKind.BF16):
             return (0.0, 0.0 if expr.kind == AtomKind.ZERO else (1e-14 if expr.kind == AtomKind.FP32 else 1e-5), 0.0, 0.0)
@@ -878,10 +879,7 @@ def _leaf_moments(expr: CodecExpr, *, tensor_moments: TensorMoments | None = Non
             _, et = tensor_moments.lookup(rotated=inside_basis, k_outliers=k_o)
             cut = max(0.10, 1.0 - et)
             return (bb * cut + et * bo, eb * (1.0 - et) + et * eo, min(rb, 0.06) + et * ro, lb * cut + et * lo)
-        # Calibrated to exact order-statistic variance share: post-FWHT Gaussian top-k captures only
-        # (0, 11%, 19%, 25%, 30%) of block variance (+0.5..+1.55 dB); pre-FWHT heavy-tailed captures (0, 42%, 68%, 80%, 88%).
-        et_tbl = (0.0, 0.11, 0.19, 0.25, 0.30) if inside_basis else (0.0, 0.42, 0.68, 0.80, 0.88)
-        et = et_tbl[min(k_o, 4)]
+        et = min(1.0, float(k_o) / float(max(1, int(expr.block_size))))
         cut = max(0.12, 1.0 - et)
         return (bb * cut + et * bo, (1.0 - et) * eb + et * eo, min(rb, 0.08) + et * ro, lb * cut + et * lo)
     if isinstance(expr, BlockSplitSum):
@@ -1128,7 +1126,7 @@ def evaluate_codec_expr(
                 mr_core = bu.core
         if mr_core is not None and mr_core.carry_free_mma:
             in_rot = any(b != IDENTITY_BASIS for b in unw_c.ortho_bases)
-            pr2 = tensor_moments.lookup(rotated=in_rot, k_outliers=sp_ko)[0] if tensor_moments is not None else 7.3
+            pr2 = tensor_moments.lookup(rotated=in_rot, k_outliers=sp_ko)[0] if tensor_moments is not None else 1.0
             p_ov = mr_core.radix_spec.overflow_prob(peak_to_rms2=pr2)
             t_us = node.launch_alpha_us + max(0.0, t_us - node.launch_alpha_us) * (1.0 + 1.5 * p_ov)
     return (round(mom.bpe, 3), round(mom.snr_db, 2), kl_val, round(t_us, 3))
@@ -1372,8 +1370,7 @@ def to_bilinear_terms(expr: CodecExpr, *, total_width: int = 4096, channel_energ
                 _emit(s.codec, _tag(name, s.name), "interval", sw, cur_e, ef, nb, nga, ngf, stage); cur_e += sw
         elif isinstance(core, SparseOutlierSplit):
             k_o = max(0, int(core.k_outliers))
-            in_rot = any(b.is_hadamard or b.kind == OrthoKind.ROTATION for b in nb)
-            et = ((0.0, 0.11, 0.19, 0.25, 0.30) if in_rot else (0.0, 0.42, 0.68, 0.80, 0.88))[min(k_o, 4)]
+            et = min(1.0, float(k_o) / float(max(1, int(core.block_size))))
             out.append(BilinearTerm(_tag(name, f"sp{k_o}"), "topk_mask", w, tw, core.outlier, nb, nga, ngf, None, stage, k_o, 0, e_frac * et))
             _emit(core.bulk, _tag(name, "bulk"), sup, w, e_off, e_frac * (1.0 - et), nb, nga, ngf, stage)
         elif isinstance(core, ResidualCode):
@@ -1966,8 +1963,8 @@ def _enumerate_single_stratum_polycodecs(
         kw_set = tuple(kw for kw in (16, 32, 64, 128, 256, 512) if kw >= min_kw) or (min_kw,)
         af_meas = float(tensor_moments.act_active_fraction) if tensor_moments is not None else 1.0
         af_set = (1.0, af_meas) if af_meas < 0.95 else (1.0,)
-        pr2_rot = tensor_moments.lookup(rotated=True, k_outliers=0)[0] if tensor_moments is not None else 7.3
-        pr2_post_sp = tensor_moments.lookup(rotated=True, k_outliers=2)[0] if tensor_moments is not None else 4.0
+        pr2_rot = tensor_moments.lookup(rotated=True, k_outliers=0)[0] if tensor_moments is not None else 1.0
+        pr2_post_sp = tensor_moments.lookup(rotated=True, k_outliers=2)[0] if tensor_moments is not None else 1.0
         best_mr_cfg: dict[tuple[int, int, int, float], MixedRadixPack] = {}
         for af_v in af_set:
             for qa, qw in ((1, 1), (3, 1), (3, 2), (7, 1), (7, 2), (7, 3), (15, 1), (15, 4)):
@@ -1988,7 +1985,7 @@ def _enumerate_single_stratum_polycodecs(
 
     outliers = (ATOM_FP8_E4M3, ATOM_WIRE_BF16) if arch.supports_mma(HwOperand.FP8) else (ATOM_WIRE_BF16, ATOM_FP8_E4M3)
     hp_stratum: CodecExpr = _g_unfold(outliers[0].with_rounding(rm), norm_cands[0]) if has_norm_gauge else _g(outliers[0].with_rounding(rm))
-    pr2_post_sp = tensor_moments.lookup(rotated=True, k_outliers=2)[0] if tensor_moments is not None else 4.0
+    pr2_post_sp = tensor_moments.lookup(rotated=True, k_outliers=2)[0] if tensor_moments is not None else 1.0
 
     # Combinator 1: Basis/Gauge lifting + Combinator 2: SparseOutlierSplit + Combinator 3: Full-rank ResidualCode
     cands: list[CodecExpr] = []

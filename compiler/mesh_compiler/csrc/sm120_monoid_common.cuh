@@ -359,14 +359,14 @@ __device__ __forceinline__ void sm120_affine_scan_combine(
 // Canonical Rademacher-64 base sign mask (must match abi_schema.RAD_SIGN_MASK64).
 static constexpr uint64_t kSm120RadSignMask64 = 0x965A3C69A5C3695AULL;
 static constexpr uint32_t kSm120Fp4Packed2xU32 = 0xC8643210U;
-static constexpr float kSm120LloydMaxG16Mag[8] = {
-    0.1284f, 0.3881f, 0.6568f, 0.9424f, 1.2562f, 1.6180f, 2.0690f, 2.7326f
+static constexpr float kSm120UniformLut16Mag[8] = {
+    0.0667f, 0.2000f, 0.3333f, 0.4667f, 0.6000f, 0.7333f, 0.8667f, 1.0000f
 };
-static constexpr float kSm120LloydMaxG16Mid[7] = {
-    0.2582f, 0.5224f, 0.7996f, 1.0993f, 1.4371f, 1.8435f, 2.4008f
+static constexpr float kSm120UniformLut16Mid[7] = {
+    0.1333f, 0.2667f, 0.4000f, 0.5333f, 0.6667f, 0.8000f, 0.9333f
 };
-static constexpr float kSm120LloydMaxG4Mag[2] = { 0.4528f, 1.5104f };
-static constexpr float kSm120LloydMaxG4Mid = 0.9816f;
+static constexpr float kSm120UniformLut4Mag[2] = { 0.3333f, 1.0000f };
+static constexpr float kSm120UniformLut4Mid = 0.6667f;
 
 __device__ __forceinline__ float sm120_rad_walsh_sign64(
     unsigned int j, uint32_t walsh_row) {
@@ -407,7 +407,7 @@ __device__ __forceinline__ void fwht64_warp_pair(float& a, float& b, unsigned in
 }
 
 // ============================================================================
-// BF16 / FP8 E4M3 / NVFP4 E2M1 / Lloyd-Max Pack & Conversion Primitives
+// BF16 / FP8 E4M3 / NVFP4 E2M1 / Uniform LUT Pack & Conversion Primitives
 // ============================================================================
 
 __device__ __forceinline__ float bf16_to_f32(uint16_t b) {
@@ -545,29 +545,29 @@ __device__ __forceinline__ uint8_t f32_to_fp8_e4m3_rn(float x, float* recon = nu
     return u8;
 }
 
-__device__ __forceinline__ float sm120_lloyd16_decode(uint32_t c) {
+__device__ __forceinline__ float sm120_lut16_decode(uint32_t c) {
     const uint32_t idx = (c < 8U) ? (7U - c) : (c - 8U);
-    const float v = kSm120LloydMaxG16Mag[idx & 7U];
+    const float v = kSm120UniformLut16Mag[idx & 7U];
     return (c < 8U) ? -v : v;
 }
 
-__device__ __forceinline__ uint32_t sm120_lloyd16_encode(float z, float* recon = nullptr) {
+__device__ __forceinline__ uint32_t sm120_lut16_encode(float z, float* recon = nullptr) {
     const float az = fabsf(z);
     uint32_t idx = 0U;
     #pragma unroll
-    for (uint32_t i = 0U; i < 7U; ++i) idx += (az >= kSm120LloydMaxG16Mid[i]) ? 1U : 0U;
-    if (recon) *recon = (z < 0.0f) ? -kSm120LloydMaxG16Mag[idx] : kSm120LloydMaxG16Mag[idx];
+    for (uint32_t i = 0U; i < 7U; ++i) idx += (az >= kSm120UniformLut16Mid[i]) ? 1U : 0U;
+    if (recon) *recon = (z < 0.0f) ? -kSm120UniformLut16Mag[idx] : kSm120UniformLut16Mag[idx];
     return (z < 0.0f) ? (7U - idx) : (8U + idx);
 }
 
-__device__ __forceinline__ float sm120_lloyd4_decode(uint32_t c) {
-    const float v = ((c & 1U) == 0U || c == 3U) ? kSm120LloydMaxG4Mag[1] : kSm120LloydMaxG4Mag[0];
+__device__ __forceinline__ float sm120_lut4_decode(uint32_t c) {
+    const float v = ((c & 1U) == 0U || c == 3U) ? kSm120UniformLut4Mag[1] : kSm120UniformLut4Mag[0];
     return (c < 2U) ? -v : v;
 }
 
-__device__ __forceinline__ uint32_t sm120_lloyd4_encode(float z, float* recon = nullptr) {
-    const bool hi = fabsf(z) >= kSm120LloydMaxG4Mid;
-    const float rv = hi ? kSm120LloydMaxG4Mag[1] : kSm120LloydMaxG4Mag[0];
+__device__ __forceinline__ uint32_t sm120_lut4_encode(float z, float* recon = nullptr) {
+    const bool hi = fabsf(z) >= kSm120UniformLut4Mid;
+    const float rv = hi ? kSm120UniformLut4Mag[1] : kSm120UniformLut4Mag[0];
     if (recon) *recon = (z < 0.0f) ? -rv : rv;
     return (z < 0.0f) ? (hi ? 0U : 1U) : (hi ? 3U : 2U);
 }
