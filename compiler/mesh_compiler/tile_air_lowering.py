@@ -589,7 +589,10 @@ def _emit_fused_epilogue_f32(
         if plan.beta != 1.0:
             rv = em.f32_mul(rv, _f32_llvm_hex(plan.beta), f"{pfx}_rb")
         cur = em.f32_add(cur, rv, f"{pfx}_ra")
-    if plan.softcap != 0.0 or plan.act:
+    if plan.scalar_expr is not None:
+        ir_txt, cur = _emit_scalar_epilogue_f32(cur, EpilogueSpec(expr=plan.scalar_expr), pfx=em.ssa(pfx)[1:])
+        em.emit_block(ir_txt)
+    elif plan.softcap != 0.0 or plan.act:
         ir_txt, cur = _emit_scalar_epilogue_f32(cur, EpilogueSpec(scale=1.0, softcap=plan.softcap, act=plan.act or ""), pfx=em.ssa(pfx)[1:])
         em.emit_block(ir_txt)
     return cur

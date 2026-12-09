@@ -374,6 +374,7 @@ def _load_metal_graph_exec_lib() -> ctypes.CDLL:
         _bind_c(lib, "mesh_metal_graph_available", [vp], ci)
         _bind_c(lib, "mesh_metal_graph_create", [vp, vp, ci, ci, vp, vp, vp], vp)
         _bind_c(lib, "mesh_metal_graph_destroy", [vp], None)
+        _bind_c(lib, "mesh_metal_graph_set_megakernel", [vp, vp, u32, u32, ci, vp, vp, vp], ci)
         _bind_c(lib, "mesh_metal_graph_set_icb_control_psos", [vp, vp, vp, vp, vp, vp, vp], ci)
         _bind_c(lib, "mesh_metal_graph_add_resident", [vp, vp], ci)
         _bind_c(lib, "mesh_metal_graph_add_input_binding", [vp, vp, u64, vp, u64, vp, vp], ci)
@@ -1001,6 +1002,9 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
         self._native_graph: int = 0
         self._native_mtl_ver: int = 0
         self._active_transport: ExecutionTransport = ExecutionTransport.HOST_SEGMENTED
+        self._mega_artifact: Any = None
+        self._edge_bindings: dict[str, _BufBinding] = {}
+        self._layout_writeback_pairs: tuple[tuple[str, str, int], ...] = ()
         self._submit_impl: Callable[[tuple[torch.Tensor, ...]], MetalPendingStep] = self._submit_host_segmented
         self._run_impl: Callable[[tuple[torch.Tensor, ...]], Any] = self._run_via_submit
         self._in_ptrs_arr: Any = None
@@ -1147,6 +1151,8 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
         n_in = len(self._input_bindings)
         self._in_ptrs_arr = (ctypes.c_void_p * max(1, n_in))()
         self._in_sz_arr = (ctypes.c_uint64 * max(1, n_in))()
+        self._edge_bindings = edge_b
+        self._layout_writeback_pairs = layout.writeback_pairs
         self._writebacks = tuple(_MetalBlitStep(edge_b[s].buf, edge_b[s].offset, edge_b[d].buf, edge_b[d].offset, sz) for s, d, sz in layout.writeback_pairs if sz > 0 and (edge_b[s].buf is not edge_b[d].buf or edge_b[s].offset != edge_b[d].offset))
 
         verify_solved_sync_edges(solved.sync_edges, [op.op_id for op in solved.ops])
@@ -1212,6 +1218,7 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
 
     def _bind_execution_ops(self) -> None:
         dispatch_table: dict[ExecutionTransport, tuple[Callable[[tuple[torch.Tensor, ...]], MetalPendingStep], Callable[[tuple[torch.Tensor, ...]], Any]]] = {
+            ExecutionTransport.PERSISTENT_MEGAKERNEL: (self._submit_native, self._run_native),
             ExecutionTransport.PERSISTENT_ICB: (self._submit_native, self._run_native_icb),
             ExecutionTransport.DIRECT_CB: (self._submit_native, self._run_native),
             ExecutionTransport.HOST_SEGMENTED: (self._submit_host_segmented, self._run_via_submit),
@@ -1219,6 +1226,8 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
         self._submit_impl, self._run_impl = dispatch_table[self._active_transport]
 
     def _compile_native_graph(self) -> None:
+        from .air_megakernel import compile_persistent_megakernel
+
         plan = self._execution_schedule.lowering_plan
         requested = plan.transport if plan is not None else ExecutionTransport.PERSISTENT_ICB
         win_steps = int(plan.batch_window_steps) if plan is not None else 256
@@ -1244,6 +1253,70 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
             self._active_transport = ExecutionTransport.HOST_SEGMENTED
             return
         try:
+            mega_art: Any = None
+            mega_in_bufs: tuple[tuple[MetalBuffer, ...], ...] | None = None
+            mega_out_bufs: tuple[tuple[MetalBuffer, ...], ...] | None = None
+            if requested is ExecutionTransport.PERSISTENT_MEGAKERNEL and mtl_ver >= 4 and not self._has_multi_stream:
+                from .graph_lowering_dp import solve_persistent_kernel_plan
+
+                live_ops = tuple(op for op in self.solved_tile_graph.ops if op.op_id not in self._execution_schedule.absorbed_ops)
+                kplan = plan.persistent_kernel_plan if (plan is not None and not self._layout_writeback_pairs) else None
+                if kplan is None:
+                    kplan = solve_persistent_kernel_plan(
+                        live_ops, self.solved_tile_graph.edges, self.node_arch,
+                        input_names=self.user_input_names, output_names=self.output_names,
+                        writeback_pairs=self._layout_writeback_pairs,
+                    )
+                if kplan is not None:
+                    edge_nbytes = {nm: b.nbytes for nm, b in self._edge_bindings.items()}
+                    mega_art = compile_persistent_megakernel(
+                        live_ops, self.solved_tile_graph.edges, self.node_arch,
+                        kernel_plan=kplan,
+                        input_names=self.user_input_names, output_names=self.output_names,
+                        writeback_pairs=self._layout_writeback_pairs, edge_nbytes=edge_nbytes,
+                    )
+                    mega_pso = self._load_pipelines(mega_art.metallib_bytes, (mega_art.kernel_name,), "apple_mega")[mega_art.kernel_name]
+                    ring_in_buf = self._alloc_owned(max(16, self._gen_slots * mega_art.in_slot_stride)) if self.user_input_names else None
+                    ring_out_buf = self._alloc_owned(max(16, self._gen_slots * mega_art.out_slot_stride)) if self.output_names else None
+                    if ring_in_buf is not None:
+                        in_off_by_nm = {nm: (roff, nb) for nm, roff, nb in mega_art.in_slot_offsets}
+                        mega_in_bufs = tuple(
+                            tuple(ring_in_buf.slice(s * mega_art.in_slot_stride + in_off_by_nm[nm][0], max(16, in_off_by_nm[nm][1])) for nm, _b in self._input_bindings)
+                            for s in range(self._gen_slots)
+                        )
+                    if ring_out_buf is not None:
+                        out_off_by_nm = {nm: (roff, nb) for nm, roff, nb in mega_art.out_slot_offsets}
+                        mega_out_bufs = tuple(
+                            tuple(ring_out_buf.slice(s * mega_art.out_slot_stride + out_off_by_nm[sp.name][0], max(16, out_off_by_nm[sp.name][1])) for sp in self._output_specs)
+                            for s in range(self._gen_slots)
+                        )
+                    l2_mirrors = {nm: self._alloc_owned(max(16, nb)) for nm, nb in mega_art.l2_mirror_edges}
+                    mb_binds: list[tuple[int, MetalBuffer, int]] = []
+                    for slot_i, (ak, anm) in enumerate(mega_art.arg_kind_names):
+                        if slot_i == 0:
+                            continue
+                        if ak == "ring_in":
+                            assert ring_in_buf is not None
+                            mb_binds.append((slot_i, ring_in_buf, 0))
+                        elif ak == "ring_out":
+                            assert ring_out_buf is not None
+                            mb_binds.append((slot_i, ring_out_buf, 0))
+                        elif ak == "edge":
+                            eb = self._edge_bindings[anm]
+                            mb_binds.append((slot_i, eb.buf, eb.offset))
+                        elif ak == "l2_mirror":
+                            mb_binds.append((slot_i, l2_mirrors[anm], 0))
+                    n_mb = len(mb_binds)
+                    mb_ptrs = (vp * max(1, n_mb))(*(b.handle for _sl, b, _off in mb_binds)) if n_mb else None
+                    mb_offs = (u64 * max(1, n_mb))(*(b.base_offset + int(off) for _sl, b, off in mb_binds)) if n_mb else None
+                    mb_slots = (u32 * max(1, n_mb))(*(int(sl) for sl, _b, _off in mb_binds)) if n_mb else None
+                    if lib.mesh_metal_graph_set_megakernel(
+                        g_ptr, mega_pso.handle, int(mega_art.grid_tgs), int(mega_art.threads_per_tg),
+                        n_mb, mb_ptrs, mb_offs, mb_slots,
+                    ) != 0:
+                        raise RuntimeError("mesh_metal_graph_set_megakernel failed")
+                else:
+                    requested = ExecutionTransport.PERSISTENT_ICB
             if requested is ExecutionTransport.PERSISTENT_ICB and mtl_ver >= 4 and not self._has_multi_stream:
                 icb_psos = self.device.icb_control_pipelines(air_capability_for_node(self.node_arch))
                 if lib.mesh_metal_graph_set_icb_control_psos(
@@ -1262,13 +1335,15 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                     for ri in range(int(count)):
                         if h := int(res_arr[ri] or 0):
                             lib.mesh_metal_graph_add_resident(g_ptr, h)
+            eff_in_bufs = mega_in_bufs if mega_in_bufs is not None else self._gen_input_bufs
+            eff_out_bufs = mega_out_bufs if mega_out_bufs is not None else self._gen_output_bufs
             for i, (_nm, dst_b) in enumerate(self._input_bindings):
-                rb = (vp * self._gen_slots)(*(self._gen_input_bufs[s][i].handle for s in range(self._gen_slots)))
-                rp = (vp * self._gen_slots)(*(self._gen_input_bufs[s][i].ptr for s in range(self._gen_slots)))
+                rb = (vp * self._gen_slots)(*(eff_in_bufs[s][i].handle for s in range(self._gen_slots)))
+                rp = (vp * self._gen_slots)(*(eff_in_bufs[s][i].ptr for s in range(self._gen_slots)))
                 if lib.mesh_metal_graph_add_input_binding(g_ptr, dst_b.buf.handle, dst_b.buf.base_offset + dst_b.offset, dst_b.buf.ptr + dst_b.offset, dst_b.nbytes, rb, rp) != 0:
                     raise RuntimeError("mesh_metal_graph_add_input_binding failed")
             for i, sp in enumerate(self._output_specs):
-                rb = (vp * self._gen_slots)(*(self._gen_output_bufs[s][i].handle for s in range(self._gen_slots)))
+                rb = (vp * self._gen_slots)(*(eff_out_bufs[s][i].handle for s in range(self._gen_slots)))
                 if lib.mesh_metal_graph_add_output_binding(g_ptr, sp.binding.buf.handle, sp.binding.buf.base_offset + sp.binding.offset, sp.binding.nbytes, rb) != 0:
                     raise RuntimeError("mesh_metal_graph_add_output_binding failed")
             for wb in self._writebacks:
@@ -1323,13 +1398,34 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                 dones = (u64 * n_streams)(*(int(self._stream_done_ev.get(sid, 0)) for sid in all_sids))
                 if lib.mesh_metal_graph_set_stream_strides(g_ptr, strides, dones) != 0:
                     raise RuntimeError("mesh_metal_graph_set_stream_strides failed")
-            req_code = 0 if requested is ExecutionTransport.PERSISTENT_ICB else 1
+            req_code = {
+                ExecutionTransport.PERSISTENT_ICB: 0,
+                ExecutionTransport.DIRECT_CB: 1,
+                ExecutionTransport.PERSISTENT_MEGAKERNEL: 2,
+            }[requested]
             if lib.mesh_metal_graph_finalize_with_plan(g_ptr, req_code, win_steps) != 0:
                 lib.mesh_metal_graph_destroy(g_ptr)
                 self._active_transport = ExecutionTransport.HOST_SEGMENTED
                 return
             act = int(lib.mesh_metal_graph_active_transport(g_ptr))
-            self._active_transport = ExecutionTransport.PERSISTENT_ICB if act == 0 else ExecutionTransport.DIRECT_CB
+            self._active_transport = {
+                0: ExecutionTransport.PERSISTENT_ICB,
+                1: ExecutionTransport.DIRECT_CB,
+                2: ExecutionTransport.PERSISTENT_MEGAKERNEL,
+            }[act]
+            if self._active_transport is ExecutionTransport.PERSISTENT_MEGAKERNEL and mega_art is not None:
+                self._mega_artifact = mega_art
+                edges = self.solved_tile_graph.edges
+                if mega_in_bufs is not None:
+                    self._gen_input_bufs = mega_in_bufs
+                    self._gen_input_views = tuple(
+                        tuple(ib.as_tensor(tuple(int(d) for d in edges[nm].shape) if edges[nm].shape else (b.nbytes,), edge_torch_dtype(edges[nm].state), 0) for (nm, b), ib in zip(self._input_bindings, mega_in_bufs[g]))
+                        for g in range(self._gen_slots)
+                    )
+                if mega_out_bufs is not None:
+                    self._gen_output_bufs = mega_out_bufs
+                    self._gen_output_views = tuple(tuple(ob.as_tensor(sp.shape, sp.dtype, 0) for sp, ob in zip(self._output_specs, mega_out_bufs[g])) for g in range(self._gen_slots))
+                    self._gen_output_rets = tuple(None if not vs else (vs[0] if len(vs) == 1 else vs) for vs in self._gen_output_views)
             self._native_lib, self._native_graph, self._native_mtl_ver = lib, g_ptr, mtl_ver
         except Exception:
             lib.mesh_metal_graph_destroy(g_ptr)
@@ -1680,9 +1776,15 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
         return {"active": True, "is_direct_nhi": dr.caps.is_direct_nhi, "is_aot_nhi": dr.caps.is_aot_nhi, "hop_alpha_us": dr.caps.hop_alpha_us, "doorbell_alpha_us": dr.caps.doorbell_alpha_us, "lane_wr_depth": dr.caps.lane_wr_depth, "gen_slots": dr.gen_slots, "mid_graph_waits": waits, "concurrent_overlaps": self._concurrent_overlaps, "crossings": [{"op_id": c.op_id, "fused_producer": c.fused_producer_op_id, "strip_count": c.strip_count, "strip_axis": c.strip_axis, "pages_per_frame": c.pages_per_frame, "xfer_bytes": c.xfer_bytes, "wire_codec": c.wire_codec} for c in dr.crossings]}
 
     @property
-    def dispatch_count(self) -> int: return len(self._dispatches)
+    def dispatch_count(self) -> int:
+        if self._active_transport is ExecutionTransport.PERSISTENT_MEGAKERNEL and self._mega_artifact is not None:
+            return 1
+        return len(self._dispatches)
     @property
-    def kernel_names(self) -> tuple[str, ...]: return tuple(d.pipeline.kernel_name if d.pipeline is not None else (d.label or d.op_id) for d in self._dispatches)
+    def kernel_names(self) -> tuple[str, ...]:
+        if self._active_transport is ExecutionTransport.PERSISTENT_MEGAKERNEL and self._mega_artifact is not None:
+            return (str(self._mega_artifact.kernel_name),)
+        return tuple(d.pipeline.kernel_name if d.pipeline is not None else (d.label or d.op_id) for d in self._dispatches)
 
     def persistent_state_view(self, port_id: str, shape: Sequence[int] | None = None, dtype: torch.dtype | None = None) -> torch.Tensor:
         if port_id not in self._persistent_port_bindings:

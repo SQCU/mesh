@@ -198,6 +198,7 @@ class EpilogueSpec:
     scale_a: float = 1.0
     scale_b: float = 0.0
     debias_scheme: str = "none"
+    expr: Any = None
 
     @property
     def is_identity(self) -> bool:
@@ -205,6 +206,7 @@ class EpilogueSpec:
             self.scale == 1.0 and not self.accum_out and self.softcap == 0.0 and self.act == ""
             and not self.sym_upper_mirror and self.accum_src is None
             and self.scale_a == 1.0 and self.scale_b == 0.0 and self.debias_scheme == "none"
+            and self.expr is None
         )
 
     def tag(self) -> str:
@@ -215,6 +217,7 @@ class EpilogueSpec:
             (self.scale_a != 1.0 or self.scale_b != 0.0, f"ab{abs(hash((round(self.scale_a, 6), round(self.scale_b, 6)))) % 100000}"),
             (self.softcap != 0.0, f"cap{abs(hash(round(self.softcap, 6))) % 100000}"),
             (bool(self.act), self.act),
+            (self.expr is not None, f"se{abs(hash(repr(self.expr))) % 100000}"),
             (self.debias_scheme != "none", self.debias_scheme),
         ) if cond]
         return "_".join(parts) if parts else "id"

@@ -146,6 +146,11 @@ def emit_scalar_epilogue_ops(
             rex = f"bf16_to_f32(residual[{out_idx_expr}])" if res_is_bf16 else f"residual[{out_idx_expr}]"
             stmts.append(f"{indent}{var} += {rex};" if beta == 1.0 else f"{indent}{var} = fmaf({fmt_f32(beta)}, {rex}, {var});")
             features.append(f"ep:residual_add({beta:g})")
+        elif k == "scalar_expr":
+            ex = pd.get("expr")
+            if ex is not None:
+                from .sm120_jit_codegen import _emit_scalar_expr_cuda
+                stmts.append(f"{indent}{var} = {_emit_scalar_expr_cuda(ex, {'x': var})};"); features.append("ep:scalar_expr")
         elif k == "fwht64": features.append("ep:fwht64")
     return stmts, extra_params, features
 

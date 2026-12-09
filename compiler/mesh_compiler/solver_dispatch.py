@@ -84,12 +84,20 @@ _COPROCESSOR_TABLE: dict[LoweringISA, tuple[str, str, str, dict[str, tuple[str, 
 }
 
 def _ep_suffix(ep_spec: EpilogueSpec | None, pub_mode: bool) -> str:
-    return (f"_{ep_spec.act}" if (ep_spec and ep_spec.act) else "") + ("_cap" if (ep_spec and ep_spec.softcap != 0.0) else "") + ("_sc" if (ep_spec and ep_spec.scale != 1.0) else "") + ("_pub" if pub_mode else "")
+    return (
+        (f"_{ep_spec.act}" if (ep_spec and ep_spec.act) else "")
+        + ("_cap" if (ep_spec and ep_spec.softcap != 0.0) else "")
+        + ("_sc" if (ep_spec and ep_spec.scale != 1.0) else "")
+        + (f"_se{abs(hash(repr(ep_spec.expr))) % 100000}" if (ep_spec and ep_spec.expr is not None) else "")
+        + ("_pub" if pub_mode else "")
+    )
 
 
 def _extract_epilogue_spec(prog: TileMonoidProgram) -> EpilogueSpec | None:
     """Project canonical epilogue into scalar ``EpilogueSpec`` without rejecting."""
     ep_plan: CanonicalEpiloguePlan = resolve_canonical_epilogue(prog)
+    if ep_plan.scalar_expr is not None:
+        return EpilogueSpec(expr=ep_plan.scalar_expr)
     act = ep_plan.act or (ep_plan.op_kinds[0] if ep_plan.op_kinds else "")
     if not act or scalar_expr_unary_activation(scalar_expr_from_op(act)) is None:
         act = ""

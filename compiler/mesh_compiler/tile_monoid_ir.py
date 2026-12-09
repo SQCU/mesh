@@ -472,7 +472,9 @@ def lift_contract_to_tile_ir(
     eff_softcap = float(ec.epilogue.softcap) if float(ec.epilogue.softcap) != 0.0 else float(ad_m.get("softcap", 0.0))
     base_alpha = float(ec.scale_a) * float(ec.epilogue.scale)
     eff_alpha = base_alpha if base_alpha != 1.0 else float(ad_m.get("alpha", ad_m.get("scale", 1.0)))
+    eff_expr = ec.epilogue.expr if ec.epilogue.expr is not None else ad_m.get("epilogue_expr")
     ep_params: list[tuple[str, Any]] = [("alpha", eff_alpha), ("beta", float(ec.scale_b)), ("softcap", eff_softcap), ("act", eff_act), ("sym_upper_mirror", bool(ec.sym_upper_mirror)), ("debias_scheme", str(ec.debias_scheme))]
+    if eff_expr is not None: ep_params.append(("epilogue_expr", eff_expr))
     if bool(ad_m.get("has_bias", False)): ep_params.append(("has_bias", True))
     if ep_names: ep_params.append(("epilogue_ops", ep_names))
     if "walsh_row" in ad_m: ep_params.append(("walsh_row", int(ad_m["walsh_row"]) & 63))
@@ -846,7 +848,7 @@ class CanonicalEpiloguePlan:
     expr_kind: str; act: str | None; alpha: float; beta: float; softcap: float; has_bias: bool; has_residual: bool
     op_kinds: tuple[str, ...]; ortho_transform: Any; emit_fwht64: bool; walsh_row: int; skip_fwht: bool
     direct_ring_publish: bool; is_identity: bool; is_scalar_only: bool; has_non_trivial_ops: bool
-    rad_sign_mask: int = 0; has_fwht64: bool = False
+    rad_sign_mask: int = 0; has_fwht64: bool = False; scalar_expr: Any = None
 
     @property
     def scale(self) -> float: return self.alpha
@@ -923,9 +925,14 @@ def resolve_canonical_epilogue(prog: TileMonoidProgram, epilogue_expr: Any = Non
     if has_residual and beta == 0.0: beta = 1.0
     if skip_fwht and not _monoid_is_had64_homomorphic(prog.monoid): skip_fwht = False
     direct_ring_publish = bool(ep.get("direct_ring_publish", meta.get("direct_ring_publish", False))) or (str(ep.get("publish_mode", meta.get("publish_mode", ""))).strip().upper() == "DIRECT_RING")
-    is_scalar_only = (not has_bias and not has_residual and ortho_transform is None and not act_conflict and (expr_k in _TRIVIAL_EPILOGUE_EXPR_KINDS or _is_hw_unary_act(expr_k)) and (act is None or _is_hw_unary_act(act)) and all(_is_hw_unary_act(op) for op in op_kinds) and len(op_kinds) <= 1 and (act is None or all(op == act for op in op_kinds)))
-    is_identity = is_scalar_only and expr_k in _TRIVIAL_EPILOGUE_EXPR_KINDS and act is None and not op_kinds and alpha == 1.0 and beta == 0.0 and softcap == 0.0
-    return CanonicalEpiloguePlan(expr_k, act, alpha, beta, softcap, has_bias, has_residual, op_kinds, ortho_transform, bool(has_fwht64 and not skip_fwht), walsh_row, skip_fwht, direct_ring_publish, is_identity, is_scalar_only, not is_identity, rad_sign_mask, has_fwht64)
+    scalar_expr = ep.get("epilogue_expr", meta.get("epilogue_expr", None))
+    if scalar_expr is not None:
+        is_scalar_only = (not has_bias and not has_residual and ortho_transform is None and expr_k in _TRIVIAL_EPILOGUE_EXPR_KINDS)
+        is_identity = False
+    else:
+        is_scalar_only = (not has_bias and not has_residual and ortho_transform is None and not act_conflict and (expr_k in _TRIVIAL_EPILOGUE_EXPR_KINDS or _is_hw_unary_act(expr_k)) and (act is None or _is_hw_unary_act(act)) and all(_is_hw_unary_act(op) for op in op_kinds) and len(op_kinds) <= 1 and (act is None or all(op == act for op in op_kinds)))
+        is_identity = is_scalar_only and expr_k in _TRIVIAL_EPILOGUE_EXPR_KINDS and act is None and not op_kinds and alpha == 1.0 and beta == 0.0 and softcap == 0.0
+    return CanonicalEpiloguePlan(expr_k, act, alpha, beta, softcap, has_bias, has_residual, op_kinds, ortho_transform, bool(has_fwht64 and not skip_fwht), walsh_row, skip_fwht, direct_ring_publish, is_identity, is_scalar_only, not is_identity, rad_sign_mask, has_fwht64, scalar_expr)
 
 def _program_has_non_trivial_epilogue(prog: TileMonoidProgram, *, allow_scalar_only: bool = False, allowed_expr_kinds: tuple[str, ...] = ("identity", "linear_epilogue", "normalize_lse")) -> bool:
     plan = resolve_canonical_epilogue(prog)
@@ -1301,7 +1308,7 @@ def pass_select_pareto_tile_plans(
             )
             if ep_ok and raw_mma_ok:
                 ref_mma = cu.mma_for(HwOperand.BF16) or cu.mma_units[0]
-                min_tile = max(16, ref_mma.tile_m * 2, ref_mma.tile_n * 2)
+                min_tile = max(16, ref_mma.tile_m, ref_mma.tile_n)
                 max_bm = min(128, max(min_tile, 1 << (max(1, int(prog.m)) - 1).bit_length()))
                 max_bn = min(128, max(min_tile, 1 << (max(1, int(prog.n)) - 1).bit_length()))
                 bm_grid = _pow2_range(min_tile, max_bm)

@@ -346,6 +346,7 @@ class OuterAxisFissionPlan:
     stage_transfer_ids: tuple[str, ...] = (); reason: str = ""
 
 class ExecutionTransport(str, Enum):
+    PERSISTENT_MEGAKERNEL = "persistent_megakernel"
     PERSISTENT_ICB = "persistent_icb"
     DIRECT_CB = "direct_cb"
     HOST_SEGMENTED = "host_segmented"
@@ -354,6 +355,15 @@ class TriggerSource(str, Enum):
     CPU_SLC_DOORBELL = "cpu_slc_doorbell"
     RDMA_EPOCH = "rdma_epoch"
     AUTONOMOUS_LOOP = "autonomous_loop"
+
+@dataclass(frozen=True)
+class PersistentKernelPlan:
+    grid_tgs: int
+    num_subgroups: int
+    threads_per_tg: int
+    op_tile_shapes: tuple[tuple[str, int, int, int], ...]
+    est_total_us: float
+    max_coresident_tgs: int
 
 @dataclass(frozen=True)
 class ExecutionLoweringPlan:
@@ -368,6 +378,7 @@ class ExecutionLoweringPlan:
     uses_indirect_dispatch: bool
     has_host_coprocessor: bool
     num_streams: int
+    persistent_kernel_plan: PersistentKernelPlan | None = None
 
 @dataclass(frozen=True)
 class DagExecutionSchedule:
@@ -1140,7 +1151,7 @@ def solve_mixed_stratum_tp_plan(
 __all__ = [
     "AliasSlice", "AsyncOp", "ClusterCollectiveSpec", "CollectiveExecutionPlan",
     "CollectiveOp", "CollectiveStagePlan", "CollectiveStageToken", "CrossingEpilogueFusion", "DagExecutionSchedule",
-    "ExecutionLoweringPlan", "ExecutionTransport", "TriggerSource",
+    "ExecutionLoweringPlan", "ExecutionTransport", "PersistentKernelPlan", "TriggerSource",
     "InterconnectFabric", "InterconnectLink", "LinearTypestateError", "MemorySpace", "OpConcurrencyPlan",
     "OrthoTransformKind", "OuterAxisFissionPlan", "PCIE5_X16_P2P_LINK", "Placement", "RowOpKind",
     "StageFlowSlice", "StratumPackKind", "StratumPlacementPlan", "StratumRankAssignment",

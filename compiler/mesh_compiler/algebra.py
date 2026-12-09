@@ -608,16 +608,24 @@ def scalar_expr_unary_activation(expr: ScalarExpr) -> str | None:
     return None
 
 
+def scalar_expr_subst(expr: ScalarExpr, var: str, repl: ScalarExpr) -> ScalarExpr:
+    if isinstance(expr, ScalarConst): return expr
+    if isinstance(expr, ScalarVar): return repl if expr.name == var else expr
+    if isinstance(expr, ScalarUnary): return ScalarUnary(expr.op, scalar_expr_subst(expr.x, var, repl))
+    if isinstance(expr, ScalarBinary): return ScalarBinary(expr.op, scalar_expr_subst(expr.a, var, repl), scalar_expr_subst(expr.b, var, repl))
+    if isinstance(expr, ScalarSelect):
+        return ScalarSelect(
+            expr.cmp_op,
+            scalar_expr_subst(expr.lhs, var, repl),
+            scalar_expr_subst(expr.rhs, var, repl),
+            scalar_expr_subst(expr.t_val, var, repl),
+            scalar_expr_subst(expr.f_val, var, repl),
+        )
+    raise TypeError(f"Unsupported ScalarExpr: {type(expr)!r}")
+
+
 def scalar_expr_is_fusible_unary(expr: ScalarExpr) -> bool:
-    if scalar_expr_unary_activation(expr) is not None: return True
-    if scalar_expr_vars(expr) != frozenset({"x"}): return False
-    if isinstance(expr, ScalarBinary) and expr.op == "mul":
-        # scale (c * x) or softcap (c * tanh(x / c))
-        if isinstance(expr.a, ScalarConst) and (expr.b == ScalarVar("x") or (isinstance(expr.b, ScalarUnary) and expr.b.op == "tanh")):
-            return True
-        if isinstance(expr.b, ScalarConst) and expr.a == ScalarVar("x"):
-            return True
-    return False
+    return len(scalar_expr_vars(expr)) <= 1
 
 
 def _s_add(a: ScalarExpr, b: ScalarExpr) -> ScalarExpr:
@@ -979,6 +987,6 @@ __all__ = [
     "eval_scalar_expr", "is_linear_coalescable_sum", "leaf_tag", "monoid_is_euclidean_norm",
     "monoid_of_op", "monoid_order_kind", "red_alg", "red_op", "resolve_wire_op",
     "scalar_expr_diff", "scalar_expr_from_op", "scalar_expr_is_additive",
-    "scalar_expr_is_fusible_unary", "scalar_expr_is_linear", "scalar_expr_unary_activation",
+    "scalar_expr_is_fusible_unary", "scalar_expr_is_linear", "scalar_expr_subst", "scalar_expr_unary_activation",
     "scalar_expr_vars", "tag_interval", "tag_weight", "tile_op_is_rematerializable", "tile_op_label",
 ]

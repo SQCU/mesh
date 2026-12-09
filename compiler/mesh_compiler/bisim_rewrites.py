@@ -10,8 +10,8 @@ from typing import Any
 
 from .algebra import (
     RMS_SQ_SUM_COMBINE_IR, ContractOp, FrameCastOp, IndexMapOp, PointwiseOp, RowFoldOp,
-    ScalarBinary, ScalarConst, ScalarUnary, TileOp, TransferOp,
-    scalar_expr_from_op, scalar_expr_unary_activation,
+    ScalarBinary, ScalarConst, ScalarExpr, ScalarUnary, ScalarVar, TileOp, TransferOp,
+    scalar_expr_from_op, scalar_expr_subst, scalar_expr_unary_activation, scalar_expr_vars, tile_op_label,
 )
 from .basis_gauge_types import (
     FWHT64_FRAME, IDENTITY_BASIS_TYPE, AlgebraicFrame, BasisGaugeTypeError,
@@ -662,20 +662,46 @@ def canonicalize_graph_via_egraph(ir_graph: Any) -> EGraphCanonicalizationReport
 
 def _is_fusible_contract_node(nd: Any) -> bool:
     op = nd.op
-    return isinstance(op, ContractOp) and op.trans_b and not op.is_dual and not op.is_grouped
+    return isinstance(op, ContractOp) and not op.is_dual and not op.is_grouped
 
 
-def _extract_fusible_unary_pointwise(nd: Any) -> tuple[str, float] | None:
+def _extract_fusible_unary_pointwise(nd: Any) -> tuple[str, ScalarExpr] | None:
     eff = getattr(nd, "effects", None)
     if eff is not None and (eff.mutates or eff.collective is not None or str(getattr(eff, "fence_scope", "NONE") or "NONE").strip().upper() not in ("", "NONE")): return None
     if len([x for x in (getattr(nd, "inputs", ()) or ()) if x is not None]) != 1 or len([x for x in (getattr(nd, "outputs", ()) or ()) if x is not None]) != 1: return None
     op = nd.op
     if not isinstance(op, PointwiseOp) or not op.is_fusible_unary_epilogue: return None
-    if (act := op.unary_activation) is not None: return (act, 0.0)
-    e = op.expr
-    if isinstance(e, ScalarBinary) and e.op == "mul":
-        c = float(e.a.value) if isinstance(e.a, ScalarConst) else (float(e.b.value) if isinstance(e.b, ScalarConst) else 1.0)
-        return ("softcap", c) if (isinstance(e.b, ScalarUnary) and e.b.op == "tanh") else ("scale", c)
+    return (tile_op_label(op), op.expr)
+
+
+def _contract_base_epilogue_expr(attrs: Mapping[str, Any]) -> ScalarExpr:
+    if isinstance(ex := attrs.get("epilogue_expr"), (ScalarConst, ScalarVar, ScalarUnary, ScalarBinary)):
+        return ex
+    cur: ScalarExpr = ScalarVar("x")
+    sc = float(attrs.get("alpha", attrs.get("scale", 1.0)) or 1.0)
+    if sc != 1.0:
+        cur = ScalarBinary("mul", ScalarConst(sc), cur)
+    cap = float(attrs.get("softcap", 0.0) or 0.0)
+    if cap != 0.0:
+        cur = ScalarBinary("mul", ScalarConst(cap), ScalarUnary("tanh", ScalarBinary("div", cur, ScalarConst(cap))))
+    act = str(attrs.get("act", attrs.get("act_kind", "")) or "").strip().lower()
+    if act and scalar_expr_unary_activation(scalar_expr_from_op(act)) is not None:
+        cur = ScalarUnary(act, cur)  # type: ignore[arg-type]
+    return cur
+
+
+def _classify_simple_epilogue(expr: ScalarExpr) -> tuple[str, float, float] | None:
+    if (act := scalar_expr_unary_activation(expr)) is not None:
+        return (act, 0.0, 1.0)
+    if isinstance(expr, ScalarBinary) and expr.op == "mul":
+        if isinstance(expr.a, ScalarConst) and expr.b == ScalarVar("x"):
+            return ("", 0.0, float(expr.a.value))
+        if isinstance(expr.b, ScalarConst) and expr.a == ScalarVar("x"):
+            return ("", 0.0, float(expr.b.value))
+        if isinstance(expr.a, ScalarConst) and isinstance(expr.b, ScalarUnary) and expr.b.op == "tanh":
+            inner = expr.b.x
+            if isinstance(inner, ScalarBinary) and inner.op == "div" and inner.a == ScalarVar("x") and isinstance(inner.b, ScalarConst) and abs(float(inner.b.value) - float(expr.a.value)) < 1e-6:
+                return ("", float(expr.a.value), 1.0)
     return None
 
 
@@ -707,17 +733,26 @@ def fuse_epilogue_and_transfer_ops(ir_graph: Any, *, node: NodeArch | None = Non
             if len(p_outs) != 1 or (p_out := p_outs[0]) in explicit_outs or (p_out in values and bool(getattr(values[p_out], "is_persistent", False))): continue
             cons = uses.get(p_out, [])
             if len(cons) != 1 or cons[0] == pi or (pw_info := _extract_fusible_unary_pointwise(c_nd := nodes[ci := cons[0]])) is None: continue
-            pw_op, param = pw_info
-            prev_act = str(p_nd.attrs.get("act", p_nd.attrs.get("act_kind", ""))).strip().lower()
-            pw_is_act = scalar_expr_unary_activation(scalar_expr_from_op(pw_op)) is not None
-            if pw_is_act and (scalar_expr_unary_activation(scalar_expr_from_op(prev_act)) is not None) and prev_act != pw_op: continue
+            pw_op, pw_expr = pw_info
+            base_expr = _contract_base_epilogue_expr(p_nd.attrs)
+            fvars = scalar_expr_vars(pw_expr)
+            composed = scalar_expr_subst(pw_expr, next(iter(fvars)), base_expr) if fvars else pw_expr
             c_out = next(o for o in c_nd.outputs if o is not None)
             ep_list = [str(e).strip().lower() for e in (p_nd.attrs.get("epilogue_ops", ()) if isinstance(p_nd.attrs.get("epilogue_ops"), (list, tuple)) else ()) if str(e).strip()]
             if pw_op not in ep_list: ep_list.append(pw_op)
             p_nd.attrs["epilogue_ops"] = tuple(ep_list)
-            if pw_is_act: p_nd.attrs["act"] = p_nd.attrs["act_kind"] = pw_op
-            elif pw_op == "softcap": p_nd.attrs["softcap"] = float(param)
-            elif pw_op == "scale": p_nd.attrs["alpha"] = p_nd.attrs["scale"] = float(p_nd.attrs.get("alpha", p_nd.attrs.get("scale", 1.0))) * float(param)
+            simple = _classify_simple_epilogue(composed)
+            if simple is not None:
+                s_act, s_cap, s_sc = simple
+                p_nd.attrs.pop("epilogue_expr", None)
+                p_nd.attrs["act"] = p_nd.attrs["act_kind"] = s_act
+                p_nd.attrs["softcap"] = float(s_cap)
+                p_nd.attrs["alpha"] = p_nd.attrs["scale"] = float(s_sc)
+            else:
+                p_nd.attrs["epilogue_expr"] = composed
+                p_nd.attrs["act"] = p_nd.attrs["act_kind"] = ""
+                p_nd.attrs["softcap"] = 0.0
+                p_nd.attrs["alpha"] = p_nd.attrs["scale"] = 1.0
             if (c_rep := c_nd.attrs.get("coded_out_rep")) is not None: p_nd.attrs["coded_out_rep"] = c_rep
             if c_nd.attrs.get("unfolded_diag"): p_nd.attrs["unfolded_diag"] = True
             p_eff, c_eff = p_nd.effects, c_nd.effects
@@ -725,13 +760,17 @@ def fuse_epilogue_and_transfer_ops(ir_graph: Any, *, node: NodeArch | None = Non
             if num_rank.get(c_nd.numerics, 0) > num_rank.get(p_nd.numerics, 0): p_nd.numerics = c_nd.numerics
             if c_nd.cert is not None:
                 p_nd.cert = c_nd.cert if p_nd.cert is None else replace(p_nd.cert, witnesses=tuple(dict.fromkeys((*p_nd.cert.witnesses, *c_nd.cert.witnesses))), uniform_barrier_ok=bool(p_nd.cert.uniform_barrier_ok and c_nd.cert.uniform_barrier_ok), p2p_sync_cert=p_nd.cert.p2p_sync_cert or c_nd.cert.p2p_sync_cert, alignment_ok=bool(p_nd.cert.alignment_ok and c_nd.cert.alignment_ok), workspace_scope_id=p_nd.cert.workspace_scope_id or c_nd.cert.workspace_scope_id)
+            eff_ep_expr = p_nd.attrs.get("epilogue_expr")
             if isinstance(ec := p_nd.attrs.get("contract"), TensorContract):
-                p_nd.attrs["contract"] = replace(ec, epilogue=replace(ec.epilogue, act=str(p_nd.attrs.get("act", ec.epilogue.act)), softcap=float(p_nd.attrs.get("softcap", ec.epilogue.softcap)), scale=float(p_nd.attrs.get("scale", ec.epilogue.scale))))
+                p_nd.attrs["contract"] = replace(ec, epilogue=replace(ec.epilogue, act=str(p_nd.attrs.get("act", ec.epilogue.act)), softcap=float(p_nd.attrs.get("softcap", ec.epilogue.softcap)), scale=float(p_nd.attrs.get("scale", ec.epilogue.scale)), expr=eff_ep_expr))
             p_nd.attrs.pop("tile_plan", None)
             if isinstance(tp := p_nd.attrs.get("tile_program"), TileMonoidProgram):
                 prev_ep = dict(tp.epilogue.params)
-                ep_d = {**prev_ep, "act": str(p_nd.attrs.get("act", prev_ep.get("act", ""))), "softcap": float(p_nd.attrs.get("softcap", prev_ep.get("softcap", 0.0))), "alpha": float(p_nd.attrs.get("alpha", prev_ep.get("alpha", 1.0))), "epilogue_ops": tuple(ep_list)}
-                md_d = {**{k: v for k, v in tp.metadata if k != "tile_plan"}, "epilogue_op_kinds": tuple(ep_list)}
+                ep_d = {**prev_ep, "act": str(p_nd.attrs.get("act", "")), "softcap": float(p_nd.attrs.get("softcap", 0.0)), "alpha": float(p_nd.attrs.get("alpha", 1.0)), "epilogue_ops": tuple(ep_list)}
+                if eff_ep_expr is not None: ep_d["epilogue_expr"] = eff_ep_expr
+                else: ep_d.pop("epilogue_expr", None)
+                md_d = {**{k: v for k, v in tp.metadata if k not in ("tile_plan", "epilogue_expr")}, "epilogue_op_kinds": tuple(ep_list)}
+                if eff_ep_expr is not None: md_d["epilogue_expr"] = eff_ep_expr
                 new_out_type, c_tp = tp.epilogue.out_type, c_nd.attrs.get("tile_program")
                 if isinstance(c_tp, TileMonoidProgram) and c_tp.epilogue.out_type is not None: new_out_type = c_tp.epilogue.out_type
                 elif new_out_type is not None and c_out in values:

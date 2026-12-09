@@ -55,7 +55,7 @@ from .tile_monoid_ir import (
 )
 from .vreg_verifier import KernelLaunchContract
 
-_SCALAR_EPILOGUE_KINDS = frozenset({"scale", "bias", "softcap", "silu", "gelu", "relu", "tanh", "residual_add"})
+_SCALAR_EPILOGUE_KINDS = frozenset({"scale", "bias", "softcap", "silu", "gelu", "relu", "tanh", "residual_add", "scalar_expr"})
 _SUPPORTED_EPILOGUE_KINDS = _SCALAR_EPILOGUE_KINDS | frozenset({"fwht64", "ifwht64", "quant_i8", "quant_fp8"})
 _NOOP_KINDS = ("", "none", "id", "identity")
 
@@ -198,27 +198,33 @@ def _collect_effective_epilogues(
             _add(EpilogueOp(act))
 
         if cep.expr_kind == "linear_epilogue":
-            if cep.alpha != 1.0:
-                _add(EpilogueOp("scale", (("alpha", float(cep.alpha)),)))
-            if cep.has_bias:
-                _add(EpilogueOp("bias"))
-            if cep.softcap > 0.0:
-                _add(EpilogueOp("softcap", (("cap", float(cep.softcap)),)))
-            _add_act(cep.act)
+            if cep.scalar_expr is not None:
+                _add(EpilogueOp("scalar_expr", (("expr", cep.scalar_expr),)))
+            else:
+                if cep.alpha != 1.0:
+                    _add(EpilogueOp("scale", (("alpha", float(cep.alpha)),)))
+                if cep.has_bias:
+                    _add(EpilogueOp("bias"))
+                if cep.softcap > 0.0:
+                    _add(EpilogueOp("softcap", (("cap", float(cep.softcap)),)))
+                _add_act(cep.act)
             if cep.has_residual:
                 _add(EpilogueOp("residual_add", (("beta", float(cep.beta) if float(cep.beta) != 0.0 else 1.0),)))
         elif cep.expr_kind in _SUPPORTED_EPILOGUE_KINDS:
             _add(EpilogueOp(cep.expr_kind, tuple(prog.epilogue.params)))
+        elif cep.scalar_expr is not None:
+            _add(EpilogueOp("scalar_expr", (("expr", cep.scalar_expr),)))
         else:
             _add_act(cep.act)
 
         raw_decl = dict(prog.epilogue.params).get("epilogue_ops") or dict(prog.metadata).get("epilogue_ops") or ()
         out_atom = prog.epilogue.out_type.primary_atom if prog.epilogue.out_type is not None else (prog.outputs[0].primary_atom if prog.outputs else None)
-        for dop in normalize_epilogue_ops(raw_decl) if raw_decl else ():
-            _add(dop)
-        for k in cep.op_kinds:
-            if k not in _NOOP_KINDS and not ((k == "cast_bf16" and out_atom == TensorAtom.BF16) or (k == "cast_f32" and out_atom == TensorAtom.FP32)):
-                _add(EpilogueOp(k))
+        if cep.scalar_expr is None:
+            for dop in normalize_epilogue_ops(raw_decl) if raw_decl else ():
+                _add(dop)
+            for k in cep.op_kinds:
+                if k not in _NOOP_KINDS and not ((k == "cast_bf16" and out_atom == TensorAtom.BF16) or (k == "cast_f32" and out_atom == TensorAtom.FP32)):
+                    _add(EpilogueOp(k))
 
     merged.extend(explicit)
     res = tuple(merged)

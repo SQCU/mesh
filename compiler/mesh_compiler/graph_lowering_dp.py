@@ -45,7 +45,7 @@ from .codec_algebra import (
 )
 from .fabric_flow_ir import (
     CrossingEpilogueFusion, DagExecutionSchedule, ExecutionLoweringPlan, ExecutionTransport,
-    OpConcurrencyPlan, OuterAxisFissionPlan, TriggerSource,
+    OpConcurrencyPlan, OuterAxisFissionPlan, PersistentKernelPlan, TriggerSource,
 )
 from .hardware_model import (
     ClusterGraph, DmaDriverCaps, HwOperand, NodeArch, TransportProfile,
@@ -2107,20 +2107,188 @@ def solve_dag_execution_schedule(
         op_plans[op.op_id] = OpConcurrencyPlan(op.op_id, sid, bar, self_sync, tuple(waits), op_r, op_w)
 
     fission = solve_cache_bounded_outer_fission(final_ops, final_edges, ledger, node, world_size=world_size)
-    lower_plan = solve_execution_lowering_plan(final_ops, op_plans, absorbed, node, world_size=world_size)
+    lower_plan = solve_execution_lowering_plan(final_ops, op_plans, absorbed, node, final_edges=final_edges, world_size=world_size)
     return DagExecutionSchedule(op_plans, fusions, absorbed, overlaps, fission, round(total_saved, 4), lower_plan)
 
 
-_EXEC_TRANSPORT_TABLE: Mapping[tuple[bool, bool, bool], ExecutionTransport] = {
-    (True, True, True): ExecutionTransport.HOST_SEGMENTED,
-    (True, True, False): ExecutionTransport.HOST_SEGMENTED,
-    (True, False, True): ExecutionTransport.HOST_SEGMENTED,
-    (True, False, False): ExecutionTransport.HOST_SEGMENTED,
-    (False, True, True): ExecutionTransport.PERSISTENT_ICB,
-    (False, True, False): ExecutionTransport.DIRECT_CB,
-    (False, False, True): ExecutionTransport.DIRECT_CB,
-    (False, False, False): ExecutionTransport.DIRECT_CB,
+_EXEC_TRANSPORT_TABLE: Mapping[tuple[bool, bool, bool, bool], ExecutionTransport] = {
+    (True, True, True, True): ExecutionTransport.HOST_SEGMENTED,
+    (True, True, True, False): ExecutionTransport.HOST_SEGMENTED,
+    (True, True, False, True): ExecutionTransport.HOST_SEGMENTED,
+    (True, True, False, False): ExecutionTransport.HOST_SEGMENTED,
+    (True, False, True, True): ExecutionTransport.HOST_SEGMENTED,
+    (True, False, True, False): ExecutionTransport.HOST_SEGMENTED,
+    (True, False, False, True): ExecutionTransport.HOST_SEGMENTED,
+    (True, False, False, False): ExecutionTransport.HOST_SEGMENTED,
+    (False, True, True, True): ExecutionTransport.PERSISTENT_MEGAKERNEL,
+    (False, True, True, False): ExecutionTransport.PERSISTENT_ICB,
+    (False, True, False, True): ExecutionTransport.DIRECT_CB,
+    (False, True, False, False): ExecutionTransport.DIRECT_CB,
+    (False, False, True, True): ExecutionTransport.DIRECT_CB,
+    (False, False, True, False): ExecutionTransport.DIRECT_CB,
+    (False, False, False, True): ExecutionTransport.DIRECT_CB,
+    (False, False, False, False): ExecutionTransport.DIRECT_CB,
 }
+
+
+def _pow2_up_to(lo: int, hi: int) -> tuple[int, ...]:
+    vals: list[int] = []
+    v = max(1, int(lo))
+    lim = max(v, int(hi))
+    while v <= lim:
+        vals.append(v)
+        v <<= 1
+    return tuple(vals)
+
+
+def _persistent_barrier_us(node: NodeArch, grid_tgs: int) -> float:
+    cu = node.primary_cu
+    wg_us = float(cu.barrier_latency_cycles) / (max(0.5, float(node.primary_die.clock_ghz)) * 1e3)
+    if grid_tgs <= 1:
+        return wg_us
+    l2_rt_us = 2.0 * (float(node.primary_die.dram_latency_ns) * 1e-3)
+    return 2.0 * wg_us + l2_rt_us + 0.01 * float(grid_tgs)
+
+
+def solve_persistent_kernel_plan(
+    live_ops: Sequence[SolvedTileOp],
+    edges: Mapping[str, SolvedTileEdge],
+    node: NodeArch,
+    *,
+    input_names: Sequence[str] = (),
+    output_names: Sequence[str] = (),
+    writeback_pairs: Sequence[tuple[str, str, int]] = (),
+) -> PersistentKernelPlan | None:
+    """Jointly solve ``(grid_tgs, num_subgroups, per_op_tiles)`` from ``NodeArch`` occupancy, wave, and barrier physics."""
+    from .air_megakernel import is_megakernel_eligible
+    from .tile_monoid_ir import _evaluate_candidate_plan
+
+    if not is_megakernel_eligible(
+        live_ops, edges, node,
+        input_names=input_names, output_names=output_names, writeback_pairs=writeback_pairs,
+    ):
+        return None
+    cu = node.primary_cu
+    total_cus = max(1, int(node.total_cus))
+    warp_sz = max(1, int(cu.warp_size))
+    ws = max(1, int(cu.warp_schedulers))
+    max_nsg = min(ws, max(1, int(cu.max_threads_per_tg) // warp_sz))
+    ref_mma = cu.mma_for(HwOperand.BF16) or cu.mma_units[0]
+    min_tile = max(16, int(ref_mma.tile_m), int(ref_mma.tile_n))
+    dram_bw = max(1.0, float(node.total_dram_bw_gbs) * float(node.mem_bw_efficiency))
+    l2_bw = max(1.0, sum(float(d.l2_bw_gbs) for d in node.dies))
+    per_cu_bw = dram_bw / float(total_cus)
+    per_cu_mma = max(0.1, float(node.mma_tflops(HwOperand.BF16) or node.alu_f32_tflops)) / float(total_cus)
+    dram_lat_us = float(node.primary_die.dram_latency_ns) * 1e-3
+    in_bytes = sum(int(edges[nm].nbytes) for nm in input_names if nm in edges)
+    out_bytes = sum(int(edges[nm].nbytes) for nm in output_names if nm in edges)
+    wb_bytes = sum(int(sz) for s, d, sz in writeback_pairs if sz > 0 and s != d)
+    t_io_base = ((float(in_bytes + out_bytes) / (dram_bw * 1e9)) + (float(in_bytes + wb_bytes * 2) / (l2_bw * 1e9))) * 1e6
+    alpha_db = 0.65
+
+    best_plan: PersistentKernelPlan | None = None
+    best_cost = math.inf
+
+    for nsg in _pow2_up_to(1, max_nsg):
+        threads = nsg * warp_sz
+        sched_cap_per_cu = max(1, (2 * ws) // nsg)
+        op_cands: list[list[tuple[int, int, int, int, int, float, float]]] = []
+        valid_nsg = True
+        for op in live_ops:
+            prog = op.tile_program
+            assert prog is not None
+            top = prog.op
+            cands_i: list[tuple[int, int, int, int, int, float, float]] = []
+            if isinstance(top, ContractOp):
+                M, N, K = int(prog.m), int(prog.n), int(prog.k)
+                max_bm = min(128, max(min_tile, 1 << (max(1, M) - 1).bit_length()))
+                max_bn = min(128, max(min_tile, 1 << (max(1, N) - 1).bit_length()))
+                for bm in _pow2_up_to(min_tile, max_bm):
+                    for bn in _pow2_up_to(min_tile, max_bn):
+                        p = _evaluate_candidate_plan(
+                            prog, node, bm, bn, 64, 2, nsg, False,
+                            split_override=1, exec_mode="mma",
+                            lowering_isa=LoweringISA.APPLE_NAX, exec_codomain_override="bf16",
+                        )
+                        if p is None:
+                            continue
+                        n_tiles = math.ceil(M / bm) * math.ceil(N / bn)
+                        body_us = max(0.05, float(p.est_us) - float(node.launch_alpha_us))
+                        safe_occ = max(1, min(max(1, int(p.active_tgs_per_cu) // 2), sched_cap_per_cu))
+                        t_tile_comp = (2.0 * float(bm) * float(bn) * float(K)) / (per_cu_mma * 1e6)
+                        t_tile_mem = (float(min(M, bm) + min(N, bn)) * float(K) * 2.0) / (per_cu_bw * 1e9) * 1e6
+                        t_tile_lat = float(max(1, math.ceil(K / 64))) * dram_lat_us
+                        tile_floor_us = max(t_tile_comp, t_tile_mem) + t_tile_lat
+                        cands_i.append((bm, bn, K, n_tiles, safe_occ, body_us, tile_floor_us))
+            else:
+                numel = int(dict(prog.metadata).get("numel", max(1, int(prog.batch) * int(prog.m) * int(prog.n))))
+                p = _evaluate_candidate_plan(
+                    prog, node, 16, min(64, max(1, int(prog.n))), min(64, max(1, int(prog.k))),
+                    1, nsg, False, split_override=1, exec_mode="vector", lowering_isa=LoweringISA.APPLE_SIMT,
+                )
+                body_us = max(0.05, (float(p.est_us) - float(node.launch_alpha_us)) if p is not None else ((float(numel) * 4.0 / (l2_bw * 1e9)) * 1e6))
+                raw_occ = int(p.active_tgs_per_cu) if p is not None else max(1, int(cu.max_warps_per_cu) // nsg)
+                safe_occ = max(1, min(max(1, raw_occ // 2), sched_cap_per_cu))
+                n_tiles = max(1, math.ceil(numel / max(1, threads)))
+                cands_i.append((0, 0, 0, n_tiles, safe_occ, body_us, 0.0))
+            if not cands_i:
+                valid_nsg = False
+                break
+            op_cands.append(cands_i)
+        if not valid_nsg:
+            continue
+
+        max_g_nsg = min(total_cus * max(c[4] for c in cands_i) for cands_i in op_cands)
+        g_crit: set[int] = {max(1, min(total_cus, max_g_nsg)), max_g_nsg}
+        for cands_i in op_cands:
+            for c in cands_i:
+                g_crit.add(max(1, min(c[3], max_g_nsg)))
+
+        for G in sorted(g_crit):
+            if G < 1 or G > max_g_nsg:
+                continue
+            bar_us = _persistent_barrier_us(node, G)
+            n_bars = len(live_ops) + (1 if in_bytes > 0 else 0) + (1 if wb_bytes > 0 else 0)
+            total_us = alpha_db + t_io_base + float(n_bars) * bar_us
+            chosen_tiles: list[tuple[str, int, int, int]] = []
+            feasible_g = True
+            for op, cands_i in zip(live_ops, op_cands):
+                best_op_us = math.inf
+                best_c: tuple[int, int, int, int, int, float, float] | None = None
+                for c in cands_i:
+                    bm, bn, bk, n_tiles, safe_occ, body_us, tile_floor_us = c
+                    if G > total_cus * safe_occ:
+                        continue
+                    cu_slots0 = max(1, math.ceil(n_tiles / total_cus) * total_cus)
+                    we0 = min(1.0, n_tiles / float(total_cus)) if n_tiles < total_cus else (0.25 + 0.75 * (n_tiles / float(cu_slots0)))
+                    waves = max(1, math.ceil(n_tiles / float(G)))
+                    if n_tiles <= G:
+                        we_g = we0
+                    else:
+                        we_g = (n_tiles / float(G * waves)) * min(1.0, float(G) / float(total_cus))
+                    t_thru = body_us * (we0 / max(1e-3, we_g))
+                    tgs_per_cu_g = max(1.0, float(min(G, n_tiles)) / float(total_cus))
+                    t_crit = float(waves) * (tile_floor_us / tgs_per_cu_g)
+                    adj_us = max(t_thru, t_crit)
+                    if adj_us < best_op_us:
+                        best_op_us = adj_us
+                        best_c = c
+                if best_c is None:
+                    feasible_g = False
+                    break
+                total_us += best_op_us
+                chosen_tiles.append((op.op_id, best_c[0], best_c[1], best_c[2]))
+            if feasible_g and total_us < best_cost:
+                best_cost = total_us
+                best_plan = PersistentKernelPlan(
+                    grid_tgs=G,
+                    num_subgroups=nsg,
+                    threads_per_tg=threads,
+                    op_tile_shapes=tuple(chosen_tiles),
+                    est_total_us=round(total_us, 4),
+                    max_coresident_tgs=max_g_nsg,
+                )
+    return best_plan
 
 
 def solve_execution_lowering_plan(
@@ -2129,6 +2297,7 @@ def solve_execution_lowering_plan(
     absorbed_ops: Mapping[str, str],
     node: NodeArch,
     *,
+    final_edges: Mapping[str, SolvedTileEdge] | None = None,
     world_size: int = 1,
 ) -> ExecutionLoweringPlan:
     live_ops = tuple(op for op in final_ops if op.op_id not in absorbed_ops)
@@ -2140,21 +2309,62 @@ def solve_execution_lowering_plan(
     )
     num_streams = len({p.stream_id for p in op_plans.values()} | {0})
     is_apple = is_apple_gpu_node(node)
-    transport = _EXEC_TRANSPORT_TABLE[(has_host_copro, is_apple, num_streams == 1 and not uses_indirect and bool(live_ops))]
+    single_direct = num_streams == 1 and not uses_indirect and bool(live_ops)
+    edges_m = final_edges or {}
+    in_names = tuple(k for k, e in edges_m.items() if e.is_input and not e.is_weight)
+    out_names = tuple(k for k, e in edges_m.items() if e.is_output)
+    mega_plan = (
+        solve_persistent_kernel_plan(live_ops, edges_m, node, input_names=in_names, output_names=out_names)
+        if (single_direct and is_apple and not has_host_copro and world_size <= 1 and bool(edges_m))
+        else None
+    )
+    est_comp = sum(max(0.05, float(op.est_us) - float(node.launch_alpha_us)) for op in live_ops)
+    dram_bw = max(1.0, float(node.total_dram_bw_gbs) * float(node.mem_bw_efficiency))
+    l2_bw = max(1.0, sum(float(d.l2_bw_gbs) for d in node.dies))
+    per_cu_bw = dram_bw / float(max(1, int(node.total_cus)))
+    per_cu_mma = max(0.1, float(node.mma_tflops(HwOperand.BF16) or node.alu_f32_tflops)) / float(max(1, int(node.total_cus)))
+    dram_lat_us = float(node.primary_die.dram_latency_ns) * 1e-3
+    in_b = sum(int(edges_m[nm].nbytes) for nm in in_names if nm in edges_m)
+    out_b = sum(int(edges_m[nm].nbytes) for nm in out_names if nm in edges_m)
+    t_io_icb = ((float(in_b + out_b) / (dram_bw * 1e9)) + (float(in_b) / (l2_bw * 1e9))) * 1e6
+    est_comp_icb = 0.0
+    for op in live_ops:
+        b_us = max(0.05, float(op.est_us) - float(node.launch_alpha_us))
+        prog = op.tile_program
+        if prog is not None and isinstance(prog.op, ContractOp) and op.plan is not None:
+            M, N, K = int(prog.m), int(prog.n), int(prog.k)
+            bm, bn = int(op.plan.bm), int(op.plan.bn)
+            n_t = math.ceil(M / max(1, bm)) * math.ceil(N / max(1, bn))
+            t_tc = (2.0 * float(bm) * float(bn) * float(K)) / (per_cu_mma * 1e6)
+            t_tm = (float(min(M, bm) + min(N, bn)) * float(K) * 2.0) / (per_cu_bw * 1e9) * 1e6
+            t_tl = float(max(1, math.ceil(K / 64))) * dram_lat_us
+            tgs_cu = max(1.0, float(min(n_t, max(1, int(node.total_cus)) * max(1, int(op.plan.active_tgs_per_cu)))) / float(max(1, int(node.total_cus))))
+            b_us = max(b_us, (max(t_tc, t_tm) + t_tl) / tgs_cu)
+        est_comp_icb += b_us
+    n_icb_stages = len(live_ops) + (1 if in_b > 0 else 0) + (1 if out_b > 0 else 0) + 1
+    icb_disp_us = float(node.launch_alpha_us) * float(n_icb_stages)
+    t_icb_est = 0.65 + t_io_icb + est_comp_icb + icb_disp_us
+    use_mega = mega_plan is not None and float(mega_plan.est_total_us) <= t_icb_est
+    transport = _EXEC_TRANSPORT_TABLE[(has_host_copro, is_apple, single_direct, use_mega)]
     first_is_xfer = bool(live_ops) and world_size > 1 and isinstance(_solved_op_tile_op(live_ops[0]), TransferOp)
     trigger = TriggerSource.RDMA_EPOCH if first_is_xfer else TriggerSource.CPU_SLC_DOORBELL
-    est_comp = sum(float(op.est_us) for op in live_ops)
     watchdog_budget_us = 2_000_000.0
-    disp_ov = 1.25 * float(len(live_ops))
-    trig_ov = 0.0 if trigger is TriggerSource.RDMA_EPOCH else (0.65 if transport is ExecutionTransport.PERSISTENT_ICB else 32.0)
-    win = max(64, min(2048, int(watchdog_budget_us / max(est_comp + disp_ov + trig_ov, 10.0))))
+    if transport is ExecutionTransport.PERSISTENT_MEGAKERNEL and mega_plan is not None:
+        disp_ov = _persistent_barrier_us(node, mega_plan.grid_tgs) * float(len(live_ops))
+        eff_comp = max(0.0, float(mega_plan.est_total_us) - disp_ov - 0.65)
+    else:
+        disp_ov = icb_disp_us
+        eff_comp = est_comp
+    trig_ov = 0.0 if trigger is TriggerSource.RDMA_EPOCH else (0.65 if transport in (ExecutionTransport.PERSISTENT_MEGAKERNEL, ExecutionTransport.PERSISTENT_ICB) else 32.0)
+    win = max(64, min(2048, int(watchdog_budget_us / max(eff_comp + disp_ov + trig_ov, 10.0))))
     bar_mask = tuple(bool(op_plans[op.op_id].barrier_before) for op in live_ops if op.op_id in op_plans)
     return ExecutionLoweringPlan(
         transport=transport, trigger=trigger, watchdog_budget_us=watchdog_budget_us,
         batch_window_steps=win, icb_barrier_mask=bar_mask,
-        est_step_compute_us=round(est_comp, 4), est_dispatch_overhead_us=round(disp_ov, 4),
+        est_step_compute_us=round(eff_comp, 4), est_dispatch_overhead_us=round(disp_ov, 4),
         est_trigger_overhead_us=round(trig_ov, 4), uses_indirect_dispatch=uses_indirect,
         has_host_coprocessor=has_host_copro, num_streams=num_streams,
+        persistent_kernel_plan=(mega_plan if transport is ExecutionTransport.PERSISTENT_MEGAKERNEL else None),
     )
 
 
@@ -2586,5 +2796,6 @@ __all__ = [
     "SolvedTileEdge", "SolvedTileGraph", "SolvedTileOp",
     "check_op_state_legality", "compile_to_solved_tile_graph", "default_candidate_states_for_node",
     "estimate_seam_transition_us", "solve_cache_bounded_outer_fission",
-    "solve_dag_execution_schedule", "solve_execution_lowering_plan", "solve_graph_lowering_plan",
+    "solve_dag_execution_schedule", "solve_execution_lowering_plan",
+    "solve_graph_lowering_plan", "solve_persistent_kernel_plan",
 ]
