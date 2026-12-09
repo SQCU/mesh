@@ -2291,8 +2291,9 @@ def describe_transducer_footprint(
             c_regs = (bm * bn + threads - 1) // threads
             d_regs = (bm * bn + 2 * threads - 1) // (2 * threads)
             mr_mult = (1 + mr.row_pack * mr.col_pack) if (mr is not None and spec is not None and 0 < spec.acc_guard_k < k_lo) else 1
+            oz_mult = 3 if oz is not None else 1
             mr_epi_extra = (4 * mr.row_pack * mr.col_pack) if mr is not None else 0
-            est_regs = min(cu.max_regs_per_thread + 64, max(c_regs * mr_mult + mr_epi_extra + (36 if is_direct else 44), c_regs + d_regs + 28))
+            est_regs = min(cu.max_regs_per_thread + 64, max(c_regs * max(mr_mult, oz_mult) + mr_epi_extra + (36 if is_direct else 44), c_regs + d_regs + 28))
         else:
             sram_b = int(stages * bn * min(bk, 64) * max(1.0, min(2.0, wb_bpe)) + (bm + bn) * 4) + lut_b
             est_regs = min(cu.max_regs_per_thread + 64, (bm * bn + threads - 1) // threads + 40)

@@ -2016,7 +2016,7 @@ def _solve_collective_plans_into_ledger(
             from .fabric_flow_ir import solve_mixed_stratum_tp_plan
             sp_plan = solve_mixed_stratum_tp_plan(pwc_ex, m=rows, n=cols, k=max(64, int(prod_op.tile_program.k)), fabric=eff_fab, participants=eff_parts, node_arches=peer_arches, dma_caps=eff_caps, max_wire_kl=max_wire_kl, elem_bytes=elem_b)
             ledger = ledger.with_property("mixed_stratum_tp_plan", op.op_id, sp_plan, producer="fabric_flow_ir.solve_mixed_stratum_tp_plan", consumer_scope=SCOPE_EXECUTION_BACKEND, derived_from=(("collective_execution", op.op_id),), allow_refine=True)
-        if best_fused and prod_op is not None and (len(cexec.stages) == 1 or (int(cexec.stages[0].tx_row_offset) == 0 and int(cexec.stages[0].shard_bytes) == in_b)):
+        if best_fused and prod_op is not None and cexec.stages and (len(cexec.stages) == 1 or (int(cexec.stages[0].tx_row_offset) == 0 and int(cexec.stages[0].shard_bytes) == in_b)):
             st0_ax = str(getattr(cexec.stages[0], "strip_axis", "row") or "row")
             ledger = ledger.with_property("direct_ring_publish", op.op_id, prod_op.op_id, producer="graph_lowering_dp._solve_collective_plans_into_ledger", consumer_scope=SCOPE_EXECUTION_BACKEND, derived_from=(("collective_execution", op.op_id), ("wire_codec", op.op_id)), allow_refine=True)
             ledger = ledger.with_property("publish_wire_codec", prod_op.op_id, best_wc, producer="graph_lowering_dp._solve_collective_plans_into_ledger", consumer_scope=SCOPE_LOWERING, derived_from=(("collective_execution", op.op_id), ("wire_codec", op.op_id)), allow_refine=True)

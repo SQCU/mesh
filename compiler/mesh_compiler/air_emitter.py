@@ -2403,7 +2403,7 @@ class AirModuleBuilder:
             f"\n{ct_lo.desc_const(desc_lo)}\n{ct_lo.sz_fn(sz_lo, sg_sh)}\n"
             f"define void @{name}({_format_air_sig(dyn_args)}) local_unnamed_addr #0 {{\nentry:\n"
             f"  %desc = alloca {_DESC_TY}, align 4\n  %coord = alloca [2 x i32], align 4\n"
-            f"  %tsz16 = tail call i16 @air.get_descriptor_size_tensor(i16 2, i16 1) #9\n  %tsz = zext i16 %tsz16 to i64\n"
+            f"  %tsz = tail call i64 @mesh_tensor_size() #9\n"
             f"  %tA_raw = alloca i8, i64 %tsz, align 8\n  %tB_raw = alloca i8, i64 %tsz, align 8\n"
             f"{_emit_strided_allocas('A', 'B')}\n"
             f"  %sgsz = tail call i32 @air.get_simdgroup_size.i32() #11\n  %nt = shl nuw i32 %sgsz, {sg_sh}\n"
