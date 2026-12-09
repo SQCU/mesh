@@ -2254,8 +2254,8 @@ def describe_transducer_footprint(
     wb_bpe = spec.bpe_bytes if spec is not None else bb_bpe
     k_hi = spec.k_hi if (spec is not None and ec == "i8" and 0 < spec.k_hi < k) else 0
     k_lo = max(1, k - k_hi)
-    mr = spec.radix_spec if (spec is not None and ec in ("i8", "fp4") and exec_mode != "gemv") else None
-    oz = spec.ozaki_spec if (spec is not None and ec == "i8" and exec_mode != "gemv") else None
+    mr = spec.radix_spec if (spec is not None and ec in ("i8", "fp4")) else None
+    oz = spec.ozaki_spec if (spec is not None and ec == "i8") else None
     is_hw_fp8 = (not is_apple) and (ec == "fp8") and (spec is not None) and ("fp8" in spec.legal_codomains)
     is_hw_fp4 = (not is_apple) and (ec == "fp4") and (spec is not None) and ("fp4" in spec.legal_codomains)
     is_direct = (spec is None) or (ec == "bf16" and spec.is_direct_bf16) or (ec == "i8" and (spec.direct_hw_i8 or spec.direct_hw_i4)) or (mr is not None) or (oz is not None) or is_hw_fp8 or is_hw_fp4
@@ -2272,10 +2272,7 @@ def describe_transducer_footprint(
 
     lm, ln = (bm * mr.row_pack, bn * mr.col_pack) if mr is not None else (bm, bn)
     vec_pub = False
-    if exec_mode == "gemv":
-        sram_b = max(256, nsg * 64) + lut_b
-        est_regs = min(cu.max_regs_per_thread + 64, max(24, (bm * 12 + 32) if is_apple else (bm * 2 + 28)))
-    elif is_apple:
+    if is_apple:
         if is_apple_nax:
             lay = compute_apple_nax_sram_layout(
                 is_i8=(ec == "i8"), has_tg_micro=uses_tg, lm=lm, ln=ln, bn=bn, eff_bk=bk,
