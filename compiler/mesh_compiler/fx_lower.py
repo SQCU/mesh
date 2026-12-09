@@ -22,7 +22,8 @@ from .abi_schema import (
 )
 from .algebra import (
     MAX_COMBINE_IR, MIN_COMBINE_IR, ONLINE_LSE_COMBINE_IR, RED_SUM_F32, REGISTRY as ALGEBRA_REGISTRY,
-    SUM_COMBINE_IR, AlgebraicRole, MonoidCombineIR, OpAlgebraicTraits, ScalarBinary, ScalarConst, ScalarVar,
+    SUM_COMBINE_IR, ContractOp, FrameCastOp, MonoidCombineIR, PointwiseOp, RowFoldOp,
+    ScalarBinary, ScalarConst, ScalarVar, ScanOp, Stream2COp, TransferOp, tile_op_label,
 )
 from .basis_gauge_types import IDENTITY_BASIS, RAD_FWHT64_BASIS, OrthoBasis
 from .codec_algebra import (
@@ -40,7 +41,7 @@ from .hardware_model import NodeArch, get_node_arch
 from .numerics_ir import (
     COLLECTIVE_ALIASES as _COLLECTIVE_ALIASES,
     EW_SUB_TO_OP as _EW_SUB_TO_OP,
-    IRNode, IRValue, MeshIRGraph, infer_ir_node_traits, run_numerics_ir_pipeline,
+    IRNode, IRValue, MeshIRGraph, ir_node_op, run_numerics_ir_pipeline,
 )
 from .tile_monoid_ir import (
     AffineGuard, DualViewPayloadMorphism, EpilogueNode, IndirectTileDomain,
@@ -363,8 +364,8 @@ def _attach_pw_tp(
     conc_sh = tuple(int(d) for d in raw_sh if d is not None and int(d) > 0) if raw_sh else ()
     numel = c.numel or (math.prod(conc_sh) if conc_sh else 1)
     rows, cols = (max(1, math.prod(conc_sh[:-1])), max(1, conc_sh[-1])) if len(conc_sh) >= 2 else (1, max(1, numel))
-    prog = lift_pointwise_to_tile_ir(numel, op_name, rows=rows, cols=cols, in_atom=_vatom(in0_nm, c.values, mg_dt), out_atom=out_a, alpha=alpha, beta=beta, name=out_nm)
-    return replace(prog, metadata=prog.metadata + (("y_mod", int(y_mod)),)) if (y_mod is not None and y_mod > 0) else prog
+    prog = lift_pointwise_to_tile_ir(numel, op_name, rows=rows, cols=cols, in_atom=_vatom(in0_nm, c.values, mg_dt), out_atom=out_a, alpha=alpha, beta=beta, broadcast_mod=int(y_mod) if (y_mod is not None and y_mod > 0) else 0, name=out_nm)
+    return prog
 
 def _emit_const_ew(c: _LiftCtx, x_nm: str, out_nm: str, sub_op: int, const_val: float, dt: torch.dtype | None, dev: torch.device | None, sh: tuple[int | None, ...] | None = None) -> None:
     op_k = "rsub_const" if sub_op == _a.MG_EW_RSUB_CONST else "add_const"
@@ -516,7 +517,7 @@ def _lift_linear_or_matmul(n: fx.Node, c: _LiftCtx) -> bool:
     if raw_bias is not None and not isinstance(raw_bias, fx.Node): return False
     bias_nm = raw_bias.name if isinstance(raw_bias, fx.Node) else None
     w_a: fx.Node | None = a1 if is_lin else (None if is_bmm else extract_2d_transpose_source(a1))
-    if w_a is not None:
+    if w_a is not None and a0.name not in c.strided_views:
         x_sh, x_dt, x_dev, _ = node_meta_info_sym(a0); w_sh, w_dt, w_dev = node_meta_info(w_a)
         if x_sh is not None and w_sh is not None and x_dt == w_dt and x_dev == w_dev and _emit_linear_with_optional_bias(c, n.name, a0.name, w_a.name, bias_nm, n.name, x_sh, w_sh, x_dt, w_dt, x_dev, via_mm=not is_lin):
             return True
@@ -726,6 +727,32 @@ def _lift_opt_or_ce(kind: int) -> Callable[[fx.Node, _LiftCtx], bool]:
         return True
     return _fn
 
+def _is_strided_view_consumer(u: fx.Node) -> bool:
+    if is_einsum_op(u): return True
+    if u.op == "call_function":
+        return target_name(u.target) in (FUNCTIONAL_MM_TARGETS | FUNCTIONAL_BMM_TARGETS | FUNCTIONAL_ADDMM_TARGETS)
+    return u.op == "call_method" and str(u.target) in ("matmul", "mm", "bmm", "addmm")
+
+def _lift_transpose_view(n: fx.Node, c: _LiftCtx) -> bool:
+    if not n.args or not isinstance(x_n := n.args[0], fx.Node): return False
+    b0, sh0, st0 = c.strided_views[x_n.name] if x_n.name in c.strided_views else (x_n.name, node_meta_info(x_n)[0], None)
+    if sh0 is None: return False
+    nd = len(sh0)
+    if len(n.args) >= 3 and isinstance(n.args[1], int) and isinstance(n.args[2], int):
+        d0, d1 = int(n.args[1]) % nd, int(n.args[2]) % nd
+        p = list(range(nd)); p[d0], p[d1] = p[d1], p[d0]; perm = tuple(p)
+    elif nd == 2:
+        perm = (1, 0)
+    elif nd < 2:
+        perm = tuple(range(nd))
+    else:
+        return False
+    bst = st0 or row_major_strides(sh0)
+    c.strided_views[n.name] = (b0, tuple(sh0[i] for i in perm), pst := tuple(bst[i] for i in perm))
+    if n.users and all(_is_strided_view_consumer(u) for u in n.users): return True
+    c.nodes.append(IRNode(_a.MG_OP_TRANSPOSE, c.mg_dt, [b0], [n.name], region_id=c.region, branch_id=c.branch, attrs={"fx_node": n.name, "torch_dtype": c.dt, "device": c.dev, "perm": perm, "permute": perm, "strided_view_strides": pst}))
+    return True
+
 def _lift_call_module(n: fx.Node, c: _LiftCtx) -> bool:
     if c.root_gm is None or not n.args or not isinstance(x_a := n.args[0], fx.Node): return False
     try: mod = c.root_gm.get_submodule(str(n.target))
@@ -777,7 +804,8 @@ _METHOD_LIFTERS: dict[str, Callable[[fx.Node, _LiftCtx], bool]] = {
     "matmul": _lift_linear_or_matmul, "mm": _lift_linear_or_matmul, "bmm": _lift_linear_or_matmul, "addmm": _lift_addmm,
     "silu": _lift_unary_ew(_a.MG_EW_SILU), "gelu": _lift_unary_ew(_a.MG_EW_GELU), "relu": _lift_unary_ew(_a.MG_EW_RELU),
     "tanh": _lift_unary_ew(_a.MG_EW_TANH), "sigmoid": _lift_unary_ew(_a.MG_EW_SIGMOID),
-    "transpose": _lift_structural(_a.MG_OP_TRANSPOSE),
+    "t": _lift_transpose_view,
+    "transpose": _lift_transpose_view,
     "permute": _lift_structural(_a.MG_OP_TRANSPOSE, lambda n: {"permute": tuple(n.args[1:]) if len(n.args) > 1 else ()}),
     "sum": _lift_row_reduction(SUM_COMBINE_IR, "sum"),
     "mean": _lift_row_reduction(_MEAN_COMBINE_IR, "mean"),
@@ -799,7 +827,8 @@ _PREFIX_LIFTERS: tuple[tuple[str, Callable[[fx.Node, _LiftCtx], bool]], ...] = (
     ("mesh::allreduce", _lift_structural(_a.MG_OP_ALLREDUCE, lambda _: {"collective": True})),
     ("aten::embedding", _lift_structural(_a.MG_OP_EMBEDDING)), ("aten::index_select", _lift_structural(_a.MG_OP_GATHER_ROWS)),
     ("aten::cat", _lift_structural(_a.MG_OP_CONCAT, lambda n: {"dim": int(n.args[1]) if len(n.args) > 1 and isinstance(n.args[1], int) else 0})),
-    ("aten::transpose", _lift_structural(_a.MG_OP_TRANSPOSE)),
+    ("aten::t", _lift_transpose_view),
+    ("aten::transpose", _lift_transpose_view),
     ("aten::permute", _lift_structural(_a.MG_OP_TRANSPOSE, lambda n: {"permute": tuple(n.args[1]) if len(n.args) > 1 and isinstance(n.args[1], (list, tuple)) else ()})),
     ("aten::zeros", _lift_structural(_a.MG_OP_ZERO_F32)), ("aten::zeros_like", _lift_structural(_a.MG_OP_ZERO_F32)),
 )
@@ -940,8 +969,8 @@ def _preserve_node_annotations(prog: TileMonoidProgram, attrs: Mapping[str, Any]
     if extra := tuple((k, attrs[k]) for k in _PRESERVED_TILE_META_KEYS if k not in ex_keys and attrs.get(k) is not None): upd["metadata"] = prog.metadata + extra
     return replace(prog, **upd) if upd else prog
 
-def _lift_transfer_tile(node: Any, attrs: Mapping[str, Any], vals: Mapping[str, Any], tr: OpAlgebraicTraits, dt: int, in0: str | None, out0: str | None) -> TileMonoidProgram:
-    ck = _TRANSFER_ALIASES.get(str(tr.collective_kind or "").strip().lower(), "p2p")
+def _lift_transfer_tile(node: Any, attrs: Mapping[str, Any], vals: Mapping[str, Any], op: TransferOp, dt: int, in0: str | None, out0: str | None) -> TileMonoidProgram:
+    ck = _TRANSFER_ALIASES.get(str(op.collective_kind or "").strip().lower(), "p2p")
     rwc, raw_wce = attrs.get("wire_codec", attrs.get("wire_mode")), attrs.get("wire_codec_expr")
     if not isinstance(raw_wce, CodecExpr) and isinstance(rwc, CodecExpr): raw_wce = rwc
     explicit_wc = isinstance(raw_wce, CodecExpr) or (isinstance(rwc, int) and not isinstance(rwc, bool)) or (isinstance(rwc, str) and bool(rwc.strip()))
@@ -991,9 +1020,9 @@ def lift_ir_node_to_tile_program(node: Any, values: Mapping[str, Any]) -> tuple[
         return str(attrs.get("tile_op_family") or dict(ex_eff.metadata).get("op_family") or ex_eff.kind or "tile_program"), ex_eff
     kind, dt = int(getattr(node, "kind", -1)), int(getattr(node, "mg_dtype", _a.MG_DTYPE_BF16))
     out_a = TensorAtom.FP32 if int(dt) == _a.MG_DTYPE_F32 else TensorAtom.BF16
-    tr = infer_ir_node_traits(node)
+    op = ir_node_op(node)
 
-    if tr.role is AlgebraicRole.CONTRACTION:
+    if isinstance(op, ContractOp):
         if isinstance(ec := attrs.get("contract"), TensorContract):
             wc = _resolve_weight_codec(attrs, in1, values); ec_upd: dict[str, Any] = {}
             if ec.a_domain is None: ec_upd["a_domain"] = attrs["a_domain"] if isinstance(attrs.get("a_domain"), MixedTensorDomain) else _vdomain(in0, values, int(ec.K), _vatom(in0, values, dt))
@@ -1001,13 +1030,13 @@ def lift_ir_node_to_tile_program(node: Any, values: Mapping[str, Any]) -> tuple[
             if ec_upd: ec = replace(ec, **ec_upd)
             prog = _preserve_node_annotations(lift_contract_to_tile_ir(ec, out_domain=_resolve_out_domain(attrs, out0, values, int(ec.N), out_a), attrs=attrs), attrs)
             return ("gemm", replace(prog, weight_codec=wc) if (wc is not None and prog.weight_codec is None) else prog)
-        if "dual_contract_act" in attrs or kind == _a.MG_OP_GATE_UP_ACT or tr.sub_op in ("gate_up_act", "dual_contract_act"):
+        if op.is_dual or "dual_contract_act" in attrs or kind == _a.MG_OP_GATE_UP_ACT:
             du, xs, ws = attrs.get("dual_contract_act"), _vsh(in0, values), _vsh(in1, values)
             M, N, K, ac = (int(du.M), int(du.N), int(du.K), int(du.act_kind)) if du is not None else (_nu(node, 0) or (math.prod(xs[:-1]) if len(xs) >= 2 else 1), _nu(node, 1) or (ws[0] if len(ws) >= 2 else 1), _nu(node, 2) or (xs[-1] if xs else (ws[1] if len(ws) >= 2 else 1)), _nu(node, 3, 1))
             an = {"silu": "swiglu", "swiglu": "swiglu", "gelu": "geglu", "geglu": "geglu"}.get(str(attrs.get("act_kind", "swiglu" if ac == 1 else "geglu")).strip().lower(), "swiglu")
             wc = _resolve_weight_codec(attrs, in1, values)
             a_dom = attrs["a_domain"] if isinstance(attrs.get("a_domain"), MixedTensorDomain) else _vdomain(in0, values, K, _vatom(in0, values, dt))
-            prog = _preserve_node_annotations(lift_contract_to_tile_ir(_mk_contract(M, max(1, 2 * N), K, in_a=_vatom(in0, values, dt), act=an, a_domain=a_dom, b_domain=_resolve_b_domain(attrs, in1, values, K, wc)), out_domain=_resolve_out_domain(attrs, out0, values, N, out_a), attrs=attrs), attrs)
+            prog = _preserve_node_annotations(lift_contract_to_tile_ir(_mk_contract(M, max(1, 2 * N), K, in_a=_vatom(in0, values, dt), act=an, a_domain=a_dom, b_domain=_resolve_b_domain(attrs, in1, values, K, wc)), out_domain=_resolve_out_domain(attrs, out0, values, N, out_a), attrs={**attrs, "dual_contract_act": True}), attrs)
             extra_meta: tuple[tuple[str, Any], ...] = (("dual_contract_act", True), ("gate_up_n", N), ("act_kind", an))
             prog_inputs = prog.inputs
             if in2 is not None:
@@ -1016,29 +1045,29 @@ def lift_ir_node_to_tile_program(node: Any, values: Mapping[str, Any]) -> tuple[
                 extra_meta += (("up_weight_edge", in2),)
             if wc is not None and prog.weight_codec is None: prog = replace(prog, weight_codec=wc)
             return ("gate_up_act", replace(prog, name=f"gate_up_{an}_m{M}_n{N}_k{K}", inputs=prog_inputs, metadata=prog.metadata + extra_meta))
-        if tr.trans_b and tr.sub_op != "moe":
+        if op.trans_b and not op.is_grouped:
             xs, ws, os_ = _vsh(in0, values), _vsh(in1, values), _vsh(out0, values)
             M, N, K = _nu(node, 0) or (math.prod(xs[:-1]) if len(xs) >= 2 else 1), _nu(node, 1) or (ws[0] if len(ws) >= 2 else (os_[-1] if os_ else 1)), _nu(node, 2) or (xs[-1] if xs else (ws[1] if len(ws) >= 2 else 1))
             wc = _resolve_weight_codec(attrs, in1, values)
             a_dom = attrs["a_domain"] if isinstance(attrs.get("a_domain"), MixedTensorDomain) else _vdomain(in0, values, K, _vatom(in0, values, dt))
             prog = _preserve_node_annotations(lift_contract_to_tile_ir(_mk_contract(M, N, K, batch=max(1, int(attrs.get("batch", attrs.get("B", 1)))), in_a=_vatom(in0, values, dt), act=str(attrs.get("act", attrs.get("act_kind", ""))).strip().lower(), softcap=float(attrs.get("softcap", _nf(node, 0))), a_domain=a_dom, b_domain=_resolve_b_domain(attrs, in1, values, K, wc)), out_domain=_resolve_out_domain(attrs, out0, values, N, out_a), attrs=attrs), attrs)
             if wc is not None and prog.weight_codec is None: prog = replace(prog, weight_codec=wc)
-            return ("gemm", replace(prog, metadata=prog.metadata + (("publish", True),)) if tr.is_publish else prog)
-    if tr.role is AlgebraicRole.TRANSFER:
-        if tr.is_norm and tr.is_publish and not (int(attrs.get("world_size", attrs.get("tp_size", 1)) or 1) > 1 or getattr(node, "crossing_spec", None) is not None):
+            return ("gemm", replace(prog, metadata=prog.metadata + (("publish", True),)) if op.is_publish else prog)
+    if isinstance(op, TransferOp):
+        if op.is_fused_norm and not (int(attrs.get("world_size", attrs.get("tp_size", 1)) or 1) > 1 or getattr(node, "crossing_spec", None) is not None):
             xs = _vsh(in0, values)
             ep_ops = tuple(e for e in attrs.get("epilogue_ops", ()) if isinstance(e, EpilogueNode)) if isinstance(attrs.get("epilogue_ops"), (tuple, list)) else ()
             return ("rms_norm", _preserve_node_annotations(lift_rms_norm_to_tile_ir(_nu(node, 1) or (math.prod(xs[:-1]) if len(xs) >= 2 else 1), _nu(node, 2) or (xs[-1] if xs else 1), eps=_nf(node, 0) or float(attrs.get("eps", 1e-6)), gemma_offset=bool(attrs.get("gemma_offset", False)), in_atom=_vatom(in0, values, dt), out_atom=out_a, epilogue_ops=ep_ops), attrs))
-        return ("transfer", _lift_transfer_tile(node, attrs, values, tr, dt, in0, out0))
-    if tr.role is AlgebraicRole.ROW_FOLD and tr.is_norm:
+        return ("transfer", _lift_transfer_tile(node, attrs, values, op, dt, in0, out0))
+    if isinstance(op, RowFoldOp) and op.is_norm:
         xs = _vsh(in0, values)
         rows = _nu(node, 0) or (math.prod(xs[:-1]) if len(xs) >= 2 else 1)
         dim = _nu(node, 1) or (xs[-1] if xs else 1)
-        if tr.coord_map == "welford":
+        if op.is_welford:
             return ("welford", _preserve_node_annotations(lift_welford_to_tile_ir(1, rows, dim, eps=_nf(node, 0) or float(attrs.get("eps", 1e-5)), atom=_vatom(in0, values, dt)), attrs))
         ep_ops = tuple(e for e in attrs.get("epilogue_ops", ()) if isinstance(e, EpilogueNode)) if isinstance(attrs.get("epilogue_ops"), (tuple, list)) else ()
         return ("rms_norm", _preserve_node_annotations(lift_rms_norm_to_tile_ir(rows, dim, eps=_nf(node, 0) or float(attrs.get("eps", 1e-6)), gemma_offset=bool(attrs.get("gemma_offset", False)), in_atom=_vatom(in0, values, dt), out_atom=out_a, epilogue_ops=ep_ops), attrs))
-    if tr.role is AlgebraicRole.STREAM_2C or (kind == MG_OP_AIR_KERNEL and str(attrs.get("attention_kind", "")).lower() == "sdpa"):
+    if isinstance(op, Stream2COp) or (kind == MG_OP_AIR_KERNEL and str(attrs.get("attention_kind", "")).lower() == "sdpa"):
         if isinstance(sc := attrs.get("streaming_softmax"), StreamingSoftmaxContract):
             qd, kd, vd = _resolve_qkv_domains(attrs, in0, in1, in2, values, int(sc.D_k), int(sc.D_v), dt)
             return ("attention", _attach_attention_codecs(lift_streaming_softmax_to_tile_ir(replace(sc, q_domain=sc.q_domain or qd, k_domain=sc.k_domain or kd, v_domain=sc.v_domain or vd)), attrs, in1, in2, values))
@@ -1051,7 +1080,7 @@ def lift_ir_node_to_tile_program(node: Any, values: Mapping[str, Any]) -> tuple[
                 new_in = tuple(replace(prog.inputs[i], domain=dm_i) if (dm_i := doms[i]) is not None else prog.inputs[i] for i in range(3)) + prog.inputs[3:]
                 prog = replace(prog, inputs=new_in)
             return ("attention", _attach_attention_codecs(prog, attrs, in1, in2, values))
-        if kind != MG_OP_DRAFT_GATHER_GQA_FWD and not attrs.get("index_gather"):
+        if not (isinstance(op, Stream2COp) and op.has_index_gather) and kind != MG_OP_DRAFT_GATHER_GQA_FWD and not attrs.get("index_gather"):
             qs, ks, vs = _vsh(in0, values), _vsh(in1, values), _vsh(in2, values)
             aw, slse = max(0, int(attrs.get("window_size", attrs.get("sliding_window", 0)) or 0)), bool(attrs.get("save_lse", False))
             if kind == _a.MG_OP_INKLING2_DENSE_ATTN_FWD:
@@ -1068,32 +1097,35 @@ def lift_ir_node_to_tile_program(node: Any, values: Mapping[str, Any]) -> tuple[
                 tb, ql, kvl, dk, dv, sc_v, cau, cap, win = B * Hq, int(attrs.get("q_len", qs[-2] if len(qs) >= 2 else 1)), _nu(node, 4) or (ks[-2] if len(ks) >= 2 else 128), D, D, float(attrs.get("scale", _nf(node, 0))), bool(attrs.get("causal", True)), float(attrs.get("softcap", _nf(node, 1))), aw
             qd, kd, vd = _resolve_qkv_domains(attrs, in0, in1, in2, values, dk, dv, dt)
             return ("attention", _attach_attention_codecs(lift_streaming_softmax_to_tile_ir(_mk_softmax(tb, ql, kvl, dk, dv, scale=sc_v, causal=cau, softcap=cap, win=win, save_lse=slse, q_domain=qd, k_domain=kd, v_domain=vd)), attrs, in1, in2, values))
-    if tr.role is AlgebraicRole.INTERVAL_SCAN:
+    if isinstance(op, ScanOp):
         xs = _vsh(in0, values)
-        if tr.is_matrix_scan:
+        if op.is_matrix_scan:
             Dk = max(1, int(attrs.get("d_k", attrs.get("D_k", _nu(node, 1) or 64))))
-            return ("matrix_scan", _preserve_node_annotations(lift_matrix_scan_to_tile_ir(max(1, int(attrs.get("batch", attrs.get("B", xs[0] if len(xs) >= 3 else 1)))), max(1, int(attrs.get("seq_len", attrs.get("L", _nu(node, 0) or 64)))), Dk, max(1, int(attrs.get("d_v", attrs.get("D_v", Dk)))), wy_rank=int(attrs["wy_rank"]) if attrs.get("wy_rank") is not None else None, direction=str(attrs.get("scan_direction", attrs.get("direction", "forward"))), atom=_vatom(in0, values, dt)), attrs))
-        if tr.coord_map == "recurrent_carry":
+            return ("matrix_scan", _preserve_node_annotations(lift_matrix_scan_to_tile_ir(max(1, int(attrs.get("batch", attrs.get("B", xs[0] if len(xs) >= 3 else 1)))), max(1, int(attrs.get("seq_len", attrs.get("L", _nu(node, 0) or 64)))), Dk, max(1, int(attrs.get("d_v", attrs.get("D_v", Dk)))), wy_rank=int(attrs["wy_rank"]) if attrs.get("wy_rank") is not None else None, direction=str(attrs.get("scan_direction", attrs.get("direction", op.direction))), atom=_vatom(in0, values, dt)), attrs))
+        if op.is_single_step:
             return ("recurrent_carry", _preserve_node_annotations(lift_recurrent_carry_to_tile_ir(max(1, int(attrs.get("batch", attrs.get("B", xs[0] if len(xs) >= 3 else 1)))), max(1, int(attrs.get("m", attrs.get("M", _nu(node, 0) or (xs[-2] if len(xs) >= 2 else 1))))), max(1, int(attrs.get("d", attrs.get("D", attrs.get("d_state", _nu(node, 1) or (xs[-1] if xs else 64)))))), decay_aware=bool(attrs.get("decay_aware", len(inps) >= 5 and inps[4] is not None)), one_minus_decay=bool(attrs.get("one_minus_decay", bool(_nu(node, 2) & 4))), atom=_vatom(in0, values, dt), block_size=max(1, int(attrs.get("block_size", 64)))), attrs))
-        gm_def = "scalar" if (tr.sub_op == "c2_scalar" or tr.is_linear_in_basis) else ("diag" if tr.sub_op == "c2_diag" else "")
+        gm_def = "scalar" if op.gain_rank == 0 else "diag"
         gm = str(attrs.get("scan_gain_mode", attrs.get("gain_mode", gm_def))).strip().lower()
-        return ("affine_scan", _preserve_node_annotations(lift_affine_scan_to_tile_ir(max(1, int(attrs.get("batch", attrs.get("B", xs[0] if len(xs) >= 3 else 1)))), max(1, int(attrs.get("seq_len", attrs.get("L", _nu(node, 0) or (xs[-2] if len(xs) >= 2 else 1))))), max(1, int(attrs.get("d_state", attrs.get("D", _nu(node, 1) or (xs[-1] if xs else 64))))), is_block_scalar_gain=bool(attrs.get("is_block_scalar_gain", gm not in ("diag", "diagonal", "vector", "per_channel"))), direction=str(attrs.get("scan_direction", attrs.get("direction", "forward"))), atom=_vatom(in0, values, dt)), attrs))
-    if tr.role is AlgebraicRole.ELEMENTWISE:
+        return ("affine_scan", _preserve_node_annotations(lift_affine_scan_to_tile_ir(max(1, int(attrs.get("batch", attrs.get("B", xs[0] if len(xs) >= 3 else 1)))), max(1, int(attrs.get("seq_len", attrs.get("L", _nu(node, 0) or (xs[-2] if len(xs) >= 2 else 1))))), max(1, int(attrs.get("d_state", attrs.get("D", _nu(node, 1) or (xs[-1] if xs else 64))))), is_block_scalar_gain=bool(attrs.get("is_block_scalar_gain", gm not in ("diag", "diagonal", "vector", "per_channel"))), direction=str(attrs.get("scan_direction", attrs.get("direction", op.direction))), atom=_vatom(in0, values, dt)), attrs))
+    if isinstance(op, FrameCastOp):
         xs = _vsh(in0, values)
-        if tr.coord_map == "rope":
+        if op.is_rope:
             rows = int(attrs.get("rows", 0)) or (math.prod(xs[:-2]) if len(xs) >= 3 else (xs[0] if len(xs) == 2 else (_nu(node, 0) or 1)))
             hd = int(attrs.get("head_dim", 0)) or (xs[-1] if len(xs) >= 3 else (_nu(node, 2) or 64))
             nh = int(attrs.get("num_heads", attrs.get("num_q_heads", 0))) or (xs[-2] if len(xs) >= 3 else (max(1, xs[1] // max(1, hd)) if len(xs) == 2 else (_nu(node, 1) or 1)))
-            return ("rope", _preserve_node_annotations(lift_rope_to_tile_ir(rows, nh, hd, inverse=bool(attrs.get("inverse", attrs.get("rope_inverse", False))), atom=_vatom(in0, values, dt)), attrs))
-        if tr.coord_map == "repr_convert":
-            return ("repr_convert", _preserve_node_annotations(lift_repr_convert_to_tile_ir(int(attrs.get("rows", _nu(node, 0) or (math.prod(xs[:-1]) if len(xs) >= 2 else 1))), int(attrs.get("cols", _nu(node, 1) or (xs[-1] if xs else 1))), src_basis=str(attrs.get("src_basis", "identity")), dst_basis=str(attrs.get("dst_basis", "identity")), src_codomain=str(attrs.get("src_codomain", "bf16")), dst_codomain=str(attrs.get("dst_codomain", "bf16")), src_gauge=str(attrs.get("src_gauge", "unit")), dst_gauge=str(attrs.get("dst_gauge", "unit"))), attrs))
-        if tr.sub_op not in ("elementwise", "elementwise_nonlin") or kind == _a.MG_OP_ELEMENTWISE:
+            return ("rope", _preserve_node_annotations(lift_rope_to_tile_ir(rows, nh, hd, inverse=bool(attrs.get("inverse", attrs.get("rope_inverse", op.rope_inverse))), atom=_vatom(in0, values, dt)), attrs))
+        return ("repr_convert", _preserve_node_annotations(lift_repr_convert_to_tile_ir(int(attrs.get("rows", _nu(node, 0) or (math.prod(xs[:-1]) if len(xs) >= 2 else 1))), int(attrs.get("cols", _nu(node, 1) or (xs[-1] if xs else 1))), src_basis=str(attrs.get("src_basis", op.src_basis)), dst_basis=str(attrs.get("dst_basis", op.dst_basis)), src_codomain=str(attrs.get("src_codomain", op.src_codomain)), dst_codomain=str(attrs.get("dst_codomain", op.dst_codomain)), src_gauge=str(attrs.get("src_gauge", op.src_gauge)), dst_gauge=str(attrs.get("dst_gauge", op.dst_gauge))), attrs))
+    if isinstance(op, PointwiseOp):
+        xs = _vsh(in0, values)
+        raw_ok = str(attrs.get("op_kind", "")).strip().lower()
+        if raw_ok not in ("elementwise", "elementwise_nonlin") or kind == _a.MG_OP_ELEMENTWISE:
             sh = _vsh(out0, values) or xs; numel = _nu(node, 0) or (math.prod(sh) if sh else 1)
-            pw_op = "add" if (bool(attrs.get("is_bias_add")) or tr.sub_op in ("bias_add", "elementwise", "elementwise_nonlin")) else tr.sub_op
+            pw_lbl = tile_op_label(op)
+            pw_op = "add" if (op.broadcast_mod > 0 or bool(attrs.get("is_bias_add")) or pw_lbl in ("bias_add", "elementwise", "elementwise_nonlin")) else pw_lbl
             rows, cols = (max(1, math.prod(sh[:-1])), max(1, sh[-1])) if len(sh) >= 2 else (1, max(1, numel))
             alpha = float(attrs.get("alpha", attrs.get("const_val", _nf(node, 0, 1.0))))
             eff_alpha = alpha if (alpha != 0.0 or pw_op in ("scale", "add_scale", "res_scale", "add_const", "rsub_const")) else 1.0
-            return ("pointwise", _preserve_node_annotations(lift_pointwise_to_tile_ir(numel, pw_op, rows=rows, cols=cols, in_atom=_vatom(in0, values, dt), out_atom=out_a, alpha=eff_alpha, beta=_nf(node, 1, 0.0)), attrs))
+            return ("pointwise", _preserve_node_annotations(lift_pointwise_to_tile_ir(numel, pw_op, rows=rows, cols=cols, in_atom=_vatom(in0, values, dt), out_atom=out_a, alpha=eff_alpha, beta=_nf(node, 1, 0.0), expr=op.expr, broadcast_mod=cols if (op.broadcast_mod > 0 or bool(attrs.get("is_bias_add"))) else 0, is_bwd=op.is_bwd, bwd_of=op.bwd_of), attrs))
     return (f"op_{kind}", None)
 
 def _propagate_indirect_grid_attrs(na: dict[str, Any], raw_a: Any, prog: TileMonoidProgram | None) -> None:

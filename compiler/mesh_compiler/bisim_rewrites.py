@@ -8,7 +8,10 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, is_dataclass, replace
 from typing import Any
 
-from .algebra import POINTWISE_ACTIVATION_OPS, AlgebraicRole
+from .algebra import (
+    ContractOp, FrameCastOp, IndexMapOp, PointwiseOp, RowFoldOp, ScalarBinary, ScalarConst,
+    ScalarUnary, TransferOp, scalar_expr_from_op, scalar_expr_unary_activation,
+)
 from .basis_gauge_types import (
     FWHT64_FRAME, IDENTITY_BASIS_TYPE, AlgebraicFrame, BasisGaugeTypeError,
     CollectiveAxisPayload, DiagGauge, DiagonalGaugePayload, ENodePayload,
@@ -21,7 +24,7 @@ from .codec_algebra import (
     evaluate_operator_moments, is_homomorphic_for_monoid, is_ortho_invariant_op,
 )
 from .hardware_model import ClusterGraph, NodeArch, TransportProfile, extract_fabric_link_envelope
-from .numerics_ir import COLLECTIVE_ALIASES as _COLLECTIVE_ALIASES, infer_ir_node_traits, traits_for_op_kind
+from .numerics_ir import COLLECTIVE_ALIASES as _COLLECTIVE_ALIASES, ir_node_op, parse_legacy_op_kind
 
 DEFAULT_EGRAPH_RULE_GROUPS: frozenset[str] = frozenset({"weak_bisim", "collective_monoid", "ortho_hadamard", "adjoint", "rope_so2", "diag_gauge", "quant_gather_layout", "cut_vs_replicate", "factor_commute"})
 _ADJOINT_OP_MAP: dict[str, str] = {"fwht64": "fwht64", "fwht": "fwht", "ifwht64": "ifwht64", "inv_fwht": "inv_fwht", "rope": "rope_inv", "rope_inv": "rope", "diag_gauge": "diag_gauge", "diag_gauge_inv": "diag_gauge_inv", "allgather": "reducescatter_sum", "reducescatter_sum": "allgather", "broadcast": "allreduce_sum", "allreduce_sum": "allreduce_sum", "allreduce": "allreduce", "alltoall": "alltoall_t", "alltoall_t": "alltoall", "affine_scan_fwd": "affine_scan_rev", "affine_scan_rev": "affine_scan_fwd", "online_softmax_cp": "c0_sum_dq_rs_dkv"}
@@ -237,9 +240,9 @@ class FabricCodecCostModel:
             return lu + (sb / (dbw * 1e9)) * 1e6 + cu
         if op == "inv_norm": return lu + (n_b / (dbw * 1e9)) * 1e6
         if op == "scale_factor":
-            return 0.05 if (len(child_nodes) >= 2 and traits_for_op_kind(child_nodes[1].op).role is AlgebraicRole.CONTRACTION) else dram_2x
-        tr_op = traits_for_op_kind(op)
-        if op in _FWHT_OPS or op in _EXTRA_LOCAL_DRAM_OPS or tr_op.role in (AlgebraicRole.CONTRACTION, AlgebraicRole.ROW_FOLD, AlgebraicRole.INDEX_MAP) or tr_op.coord_map in ("rope", "repr_convert"): return dram_2x
+            return 0.05 if (len(child_nodes) >= 2 and isinstance(parse_legacy_op_kind(child_nodes[1].op), ContractOp)) else dram_2x
+        top = parse_legacy_op_kind(op)
+        if op in _FWHT_OPS or op in _EXTRA_LOCAL_DRAM_OPS or isinstance(top, (ContractOp, RowFoldOp, IndexMapOp, FrameCastOp)): return dram_2x
         if op in ("absorb_diag_gauge", "absorb_diag_gauge_inv"):
             fdr = float(pd.get("fold_distortion_ratio", 1.0))
             if fdr > 1.001:
@@ -391,7 +394,7 @@ class EGraph:
                             orig = _REV_ADJOINT_1ARY_MAP[op]
                             pending.extend((cid, ENode("adjoint", (self.add(ENode(orig, (c.children[0],), pay)),)), f"egraph:adjoint_pull_{op}_to_{orig}") for c in c0 if c.op == "adjoint" and len(c.children) == 1 and not any(len(x.children) == 1 and adjoint_op(x.op) is not None for x in self._cls(c.children[0])))
                     if en["rope_so2"]:
-                        if traits_for_op_kind(op).is_ortho_invariant and traits_for_op_kind(op).role is AlgebraicRole.ROW_FOLD and len(ch) == 1: pending.extend((cid, ENode(op, (c.children[0],), pay), f"egraph:rope_invariant:{op}") for c in c0 if c.op in ("rope", "rope_inv") and len(c.children) == 1)
+                        if isinstance(op_t := parse_legacy_op_kind(op), RowFoldOp) and op_t.is_euclidean_norm and len(ch) == 1: pending.extend((cid, ENode(op, (c.children[0],), pay), f"egraph:rope_invariant:{op}") for c in c0 if c.op in ("rope", "rope_inv") and len(c.children) == 1)
                         elif op in ("dot", "dot_qk", "qk_dot") and len(ch) == 2: pending.extend((cid, ENode("dot_rel_rope", (cq.children[0], ck.children[0]), pay), "egraph:rope_rel_dot") for cq in c0 if cq.op == "rope" and len(cq.children) == 1 for ck in c1 if ck.op == "rope" and len(ck.children) == 1)
                         elif op == "adjoint" and len(ch) == 1: pending.extend((cid, ENode("rope_inv" if c.op == "rope" else "rope", (self.add(ENode("adjoint", (c.children[0],))),), c.payload), f"egraph:adjoint_{c.op}_to_{'rope_inv' if c.op == 'rope' else 'rope'}") for c in c0 if c.op in ("rope", "rope_inv") and len(c.children) == 1)
                     if en["diag_gauge"]:
@@ -426,17 +429,17 @@ class EGraph:
                             ar_pay = tuple(sorted((k, v) for k, v in _payload_to_dict(pay).items() if k in ("axis", "group", "group_name", "logical_bytes", "wire_codec", "bpe", "codec_expr")))
                             pending.append((cid, ENode("allreduce_sum", (self.add(ENode("sharded_subgraph", ch, pay)),), ar_pay), "egraph:replicate_to_cut_subgraph"))
                     if en["factor_commute"]:
-                        if traits_for_op_kind(op).role is AlgebraicRole.CONTRACTION and len(ch) == 2 and not any(n.op == "scale_factor" for n in self._cls(cid)):
+                        if isinstance(parse_legacy_op_kind(op), ContractOp) and len(ch) == 2 and not any(n.op == "scale_factor" for n in self._cls(cid)):
                             for xn in c1:
                                 xpd = _payload_to_dict(xn.payload)
                                 if xn.op == "scale_factor" and len(xn.children) == 2 and xpd.get("k_invariant", True) is not False:
                                     pending.append((cid, ENode("scale_factor", (xn.children[0], self.add(ENode(op, (ch[0], xn.children[1]), pay))), xn.payload), f"egraph:commute_uniform_factor:{op}"))
-                                elif traits_for_op_kind(xn.op).is_norm and len(xn.children) == 1 and xpd.get("has_nonuniform_gamma", False) is not True:
+                                elif isinstance(xt := parse_legacy_op_kind(xn.op), RowFoldOp) and xt.is_norm and len(xn.children) == 1 and xpd.get("has_nonuniform_gamma", False) is not True:
                                     s_eid = self.add(ENode("inv_norm", (xn.children[0],), xn.payload))
                                     pending.append((cid, ENode("scale_factor", (s_eid, self.add(ENode(op, (ch[0], xn.children[0]), pay))), (("k_invariant", True),)), f"egraph:commute_lifted_norm:{op}"))
                         elif op == "scale_factor" and len(ch) == 2 and _payload_to_dict(pay).get("k_invariant", True) is not False:
                             for cn in c1:
-                                if traits_for_op_kind(cn.op).role is AlgebraicRole.CONTRACTION and len(cn.children) == 2 and not any(n.op == cn.op for n in self._cls(cid)):
+                                if isinstance(parse_legacy_op_kind(cn.op), ContractOp) and len(cn.children) == 2 and not any(n.op == cn.op for n in self._cls(cid)):
                                     pending.append((cid, ENode(cn.op, (cn.children[0], self.add(ENode("scale_factor", (ch[0], cn.children[1]), pay))), cn.payload), f"egraph:uncommute_uniform_factor:{cn.op}"))
             before = len(self._hashcons) + len(self._witnesses)
             for cid, rhs, rule in pending:
@@ -521,14 +524,10 @@ def _norm_basis_tag(raw: Any) -> str:
 
 
 def _extract_repr_convert_spec(node: Any) -> tuple[str, str, str, str, str, str] | None:
-    tr = infer_ir_node_traits(node)
-    if tr.coord_map != "repr_convert": return None
-    ad = getattr(node, "attrs", None) or {}
-    tp, opk = ad.get("tile_program"), tr.sub_op
-    tm = dict(getattr(tp, "metadata", ())) if tp is not None else {}
-    g = lambda k, d: str(ad.get(k, tm.get(k, d))).strip().lower()
-    sb, db = (_norm_basis_tag(g("src_basis", "identity")), _norm_basis_tag(g("dst_basis", "identity"))) if any(k in ad or k in tm for k in ("src_basis", "dst_basis")) else (("identity", "fwht64") if opk in ("fwht64", "fwht") else (("fwht64", "identity") if opk in ("ifwht64", "inv_fwht") else ("", "")))
-    return (sb, db, g("src_codomain", "bf16"), g("dst_codomain", "bf16"), g("src_gauge", "unit"), g("dst_gauge", "unit")) if sb else None
+    op = ir_node_op(node)
+    if not isinstance(op, FrameCastOp) or op.is_rope: return None
+    sb, db = _norm_basis_tag(op.src_basis), _norm_basis_tag(op.dst_basis)
+    return (sb, db, op.src_codomain, op.dst_codomain, op.src_gauge, op.dst_gauge) if sb else None
 
 
 def _egraph_proves_fwht_involution(sb_a: str, db_a: str, sb_b: str, db_b: str) -> bool:
@@ -637,18 +636,18 @@ def canonicalize_graph_via_egraph(ir_graph: Any) -> EGraphCanonicalizationReport
             meta_d["coded_edge_reps"] = cer
         ledger = _remap_dead_ledger_keys(ledger, dead_to_live, reason="egraph_cancel_ortho_pair")
     nids, shared_g, comm_dec = [_ir_node_id(nd, i) for i, nd in enumerate(nodes)], [], []
-    node_traits = [infer_ir_node_traits(nd) for nd in nodes]
+    node_ops = [ir_node_op(nd) for nd in nodes]
     for i, nd in enumerate(nodes):
-        ad, outs, tr = getattr(nd, "attrs", None) or {}, getattr(nd, "outputs", ()) or (), node_traits[i]
-        if tr.is_norm and tr.role is AlgebraicRole.ROW_FOLD and outs and outs[0] is not None:
-            cons = [nids[ci] for ci, cn in enumerate(nodes) if ci != i and outs[0] in (getattr(cn, "inputs", ()) or ()) and node_traits[ci].role is AlgebraicRole.CONTRACTION]
+        ad, outs, op = getattr(nd, "attrs", None) or {}, getattr(nd, "outputs", ()) or (), node_ops[i]
+        if isinstance(op, RowFoldOp) and op.is_norm and outs and outs[0] is not None:
+            cons = [nids[ci] for ci, cn in enumerate(nodes) if ci != i and outs[0] in (getattr(cn, "inputs", ()) or ()) and isinstance(node_ops[ci], ContractOp)]
             if len(cons) >= 2:
                 shared_g.append((nids[i], tuple(cons))); n_rew += 1
                 if isinstance(getattr(nd, "attrs", None), dict): nd.attrs["egraph_shared_gauge_group"] = tuple(cons)
             if cons and _egraph_proves_uniform_factor_commute() and isinstance(getattr(nd, "attrs", None), dict):
                 nd.attrs["egraph_uniform_factor_commutable"] = tuple(cons)
-        if tr.role is AlgebraicRole.TRANSFER:
-            ck = _COLL_KIND_ALIASES.get(str(tr.collective_kind or "").strip().lower(), "p2p")
+        if isinstance(op, TransferOp):
+            ck = _COLL_KIND_ALIASES.get(str(op.collective_kind or "").strip().lower(), "p2p")
             mk = str(ad.get("monoid_kind", ad.get("monoid", "c0_add"))).strip().lower()
             stays = ck in ("all_gather", "all_to_all", "p2p") or _fold_monoid_is_fwht_homomorphic(ENode("fold_monoid", (), (("monoid_kind", mk),)))[0]
             if isinstance(getattr(nd, "attrs", None), dict): nd.attrs["egraph_wire_hadamard_legal"] = stays
@@ -661,19 +660,22 @@ def canonicalize_graph_via_egraph(ir_graph: Any) -> EGraphCanonicalizationReport
 
 
 def _is_fusible_contract_node(nd: Any) -> bool:
-    tr = infer_ir_node_traits(nd)
-    return tr.role is AlgebraicRole.CONTRACTION and tr.sub_op not in ("linear_dx", "linear_dw", "gate_up_act", "moe")
+    op = ir_node_op(nd)
+    return isinstance(op, ContractOp) and op.trans_b and not op.is_dual and not op.is_grouped
 
 
 def _extract_fusible_unary_pointwise(nd: Any) -> tuple[str, float] | None:
-    ad, eff = getattr(nd, "attrs", None) or {}, getattr(nd, "effects", None)
+    eff = getattr(nd, "effects", None)
     if eff is not None and (eff.mutates or eff.collective is not None or str(getattr(eff, "fence_scope", "NONE") or "NONE").strip().upper() not in ("", "NONE")): return None
     if len([x for x in (getattr(nd, "inputs", ()) or ()) if x is not None]) != 1 or len([x for x in (getattr(nd, "outputs", ()) or ()) if x is not None]) != 1: return None
-    tr = infer_ir_node_traits(nd)
-    if tr.role is not AlgebraicRole.ELEMENTWISE or not tr.is_fusible_unary_epilogue: return None
-    opk = tr.sub_op
-    f_vals: Sequence[Any] = getattr(nd, "f", None) or ()
-    return (opk, float(ad.get("alpha", ad.get("scale", f_vals[0] if f_vals else 1.0)))) if opk == "scale" else ((opk, float(ad.get("softcap", ad.get("cap", f_vals[0] if f_vals else 0.0)))) if opk == "softcap" else (opk, 0.0))
+    op = ir_node_op(nd)
+    if not isinstance(op, PointwiseOp) or not op.is_fusible_unary_epilogue: return None
+    if (act := op.unary_activation) is not None: return (act, 0.0)
+    e = op.expr
+    if isinstance(e, ScalarBinary) and e.op == "mul":
+        c = float(e.a.value) if isinstance(e.a, ScalarConst) else (float(e.b.value) if isinstance(e.b, ScalarConst) else 1.0)
+        return ("softcap", c) if (isinstance(e.b, ScalarUnary) and e.b.op == "tanh") else ("scale", c)
+    return None
 
 
 def fuse_epilogue_and_transfer_ops(ir_graph: Any, *, node: NodeArch | None = None, output_names: Sequence[str] | None = None) -> Any:
@@ -706,12 +708,13 @@ def fuse_epilogue_and_transfer_ops(ir_graph: Any, *, node: NodeArch | None = Non
             if len(cons) != 1 or cons[0] == pi or (pw_info := _extract_fusible_unary_pointwise(c_nd := nodes[ci := cons[0]])) is None: continue
             pw_op, param = pw_info
             prev_act = str(p_nd.attrs.get("act", p_nd.attrs.get("act_kind", ""))).strip().lower()
-            if pw_op in POINTWISE_ACTIVATION_OPS and prev_act in POINTWISE_ACTIVATION_OPS and prev_act != pw_op: continue
+            pw_is_act = scalar_expr_unary_activation(scalar_expr_from_op(pw_op)) is not None
+            if pw_is_act and (scalar_expr_unary_activation(scalar_expr_from_op(prev_act)) is not None) and prev_act != pw_op: continue
             c_out = next(o for o in c_nd.outputs if o is not None)
             ep_list = [str(e).strip().lower() for e in (p_nd.attrs.get("epilogue_ops", ()) if isinstance(p_nd.attrs.get("epilogue_ops"), (list, tuple)) else ()) if str(e).strip()]
             if pw_op not in ep_list: ep_list.append(pw_op)
             p_nd.attrs["epilogue_ops"] = tuple(ep_list)
-            if pw_op in POINTWISE_ACTIVATION_OPS: p_nd.attrs["act"] = p_nd.attrs["act_kind"] = pw_op
+            if pw_is_act: p_nd.attrs["act"] = p_nd.attrs["act_kind"] = pw_op
             elif pw_op == "softcap": p_nd.attrs["softcap"] = float(param)
             elif pw_op == "scale": p_nd.attrs["alpha"] = p_nd.attrs["scale"] = float(p_nd.attrs.get("alpha", p_nd.attrs.get("scale", 1.0))) * float(param)
             if (c_rep := c_nd.attrs.get("coded_out_rep")) is not None: p_nd.attrs["coded_out_rep"] = c_rep

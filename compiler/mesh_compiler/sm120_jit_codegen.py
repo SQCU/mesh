@@ -12,7 +12,7 @@ from typing import Any, assert_never
 
 from .abi_schema import TAIL_SCALE_ALIGN_BYTES, emit_tail_scale_offset_c_expr, tail_scale_offset_bytes
 from .algebra import (
-    ALG_C0_COMM, ALG_C1_LIFTED, ALG_C2_INTERVAL, POINTWISE_BINARY_OPS, MonoidCombineIR,
+    ALG_C0_COMM, ALG_C1_LIFTED, ALG_C2_INTERVAL, MonoidCombineIR, PointwiseOp,
     ScalarBinary, ScalarConst, ScalarExpr, ScalarSelect, ScalarUnary, ScalarVar,
 )
 from .basis_gauge_types import (
@@ -1160,7 +1160,7 @@ def _emit_pointwise_kernel(
     raw_op = str(meta.get("op_kind", st_pd.get("op_kind", step_nd.expr_kind if step_nd is not None else ""))).strip().lower()
     raw_op = "add" if raw_op in ("residual_add", "c0_add") else (("add" if len(prog.inputs) >= 2 else "copy") if raw_op == "elementwise" else raw_op)
     alpha, beta = float(meta.get("alpha", st_pd.get("alpha", 1.0))), float(meta.get("beta", st_pd.get("beta", 0.0)))
-    is_binary = raw_op in POINTWISE_BINARY_OPS or len(prog.inputs) >= 2
+    is_binary = (isinstance(prog.op, PointwiseOp) and prog.op.is_binary) or len(prog.inputs) >= 2
     in_atom = prog.inputs[0].primary_atom if prog.inputs else TensorAtom.BF16
     out_atom = prog.epilogue.out_type.primary_atom if prog.epilogue.out_type else in_atom
     scale_mode, (ra, ba), q_a_max, k_hi, has_fwht64, quant_mode = _resolve_row_output_repr(prog, ep_ops, out_atom=out_atom, emitter="_emit_pointwise_kernel")

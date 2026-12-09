@@ -13,7 +13,7 @@ from typing import Any, TypeVar
 import torch
 
 from .abi_schema import align_up_bytes
-from .algebra import ALG_C0_COMM, ALG_C1_LIFTED, ALG_C2_INTERVAL, AlgebraicRole
+from .algebra import ALG_C0_COMM, ALG_C1_LIFTED, ALG_C2_INTERVAL, TransferOp
 from .basis_gauge_types import check_tile_transfer_edge, verify_solved_sync_edges
 from .codec_algebra import CodecExpr, parse_codec_expr, unwrap_codec_transforms
 from .fabric_flow_ir import (
@@ -21,10 +21,10 @@ from .fabric_flow_ir import (
     OpConcurrencyPlan, Placement, TileTransferEdge,
 )
 from .graph_lowering_dp import SolvedTileGraph, SolvedTileOp, solve_dag_execution_schedule
-from .numerics_ir import COLLECTIVE_ALIASES as _IR_COLLECTIVE_ALIASES, traits_for_op_kind
+from .numerics_ir import COLLECTIVE_ALIASES as _IR_COLLECTIVE_ALIASES, parse_legacy_op_kind
 from .solver_dispatch import IndirectGridSpec, extract_indirect_grid_spec
 from .solver_ledger import SCOPE_EXECUTION_BACKEND
-from .tile_monoid_ir import TileMonoidProgram, classify_tile_program
+from .tile_monoid_ir import TileMonoidProgram
 
 ARENA_ALIGN_BYTES = 256
 _EXPLICIT_INDIRECT_KEYS = frozenset({"indirect_grid_spec", "indirect_grid_edge", "indirect_edge"})
@@ -33,8 +33,8 @@ _ExecT = TypeVar("_ExecT", bound="BaseSolvedGraphExecutor")
 
 def is_transfer_solved_op(op: SolvedTileOp) -> bool:
     if op.tile_program is not None:
-        return classify_tile_program(op.tile_program).role is AlgebraicRole.TRANSFER
-    return traits_for_op_kind(op.op_kind).role is AlgebraicRole.TRANSFER
+        return isinstance(op.tile_program.op, TransferOp)
+    return isinstance(parse_legacy_op_kind(op.op_kind), TransferOp)
 
 CODOMAIN_TO_TORCH: dict[str, torch.dtype] = {
     **dict.fromkeys(("f32", "fp32"), torch.float32), **dict.fromkeys(("i32", "int32", "u32"), torch.int32),

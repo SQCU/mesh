@@ -511,12 +511,11 @@ def _sync_engine_class(isa_val: str) -> str:
     return "apple_gpu" if isa_val.startswith("apple_") else ("cuda_gpu" if isa_val.startswith("sm120_") else "")
 
 def _is_cross_rank_op(op: Any) -> bool:
-    from .algebra import AlgebraicRole
-    from .numerics_ir import traits_for_op_kind
+    from .algebra import ContractOp, TransferOp
+    from .numerics_ir import parse_legacy_op_kind
     tp = getattr(op, "tile_program", None)
-    if tp is not None and str(getattr(tp, "kind", "") or "").strip().lower() == "transfer": return True
-    tr = traits_for_op_kind(str(getattr(op, "op_kind", "") or ""))
-    if tr.role is AlgebraicRole.TRANSFER or tr.is_publish: return True
+    top = tp.op if tp is not None else parse_legacy_op_kind(str(getattr(op, "op_kind", "") or ""))
+    if isinstance(top, TransferOp) or (isinstance(top, ContractOp) and top.is_publish): return True
     attrs = _raw_payload_to_dict(getattr(op, "attrs", ()))
     orig_attrs = getattr(getattr(op, "orig_ir_node", None), "attrs", None)
     if isinstance(orig_attrs, Mapping):
@@ -524,14 +523,13 @@ def _is_cross_rank_op(op: Any) -> bool:
     return bool(attrs.get("collective") or attrs.get("transfer_edge"))
 
 def _is_multi_stage_op(op: Any, isa_val: str) -> bool:
-    from .algebra import AlgebraicRole
-    from .numerics_ir import traits_for_op_kind
+    from .algebra import ScanOp
+    from .numerics_ir import parse_legacy_op_kind
     del isa_val
     tp = getattr(op, "tile_program", None)
     if int(getattr(getattr(op, "plan", None), "split_factor", 1) or 1) > 1: return True
-    if tp is not None and bool(getattr(tp, "is_interval_scan", False)): return True
-    tr = traits_for_op_kind(str(getattr(op, "op_kind", "") or ""))
-    return tr.role is AlgebraicRole.INTERVAL_SCAN and tr.coord_map != "recurrent_carry"
+    top = tp.op if tp is not None else parse_legacy_op_kind(str(getattr(op, "op_kind", "") or ""))
+    return isinstance(top, ScanOp) and not top.is_single_step
 
 def derive_sync_edges_from_ops(ops: Sequence[Any], *, is_apple: bool = False) -> tuple[SyncEdge, ...]:
     producer_by_edge: dict[str, tuple[int, Any]] = {}

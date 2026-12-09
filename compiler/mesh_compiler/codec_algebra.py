@@ -20,7 +20,10 @@ from .abi_schema import (
     ATOM_SPECS, ATOM_SPEC_BY_NAME, CODEC_DESC_MAGIC, DYADIC_LUT2_I8, SPARSE_DTYPE_SPECS,
     AtomId, BasisKind, CodecDescriptor, LutKind, ScaleFmt, SparseDtype,
 )
-from .algebra import ALG_C0_COMM, AlgebraicRole, classify_monoid_algebra
+from .algebra import (
+    ALG_C0_COMM, ContractOp, PointwiseOp, RowFoldOp, Stream2COp, TransferOp,
+    classify_monoid_algebra,
+)
 from .basis_gauge_types import IDENTITY_BASIS, RAD_FWHT64_BASIS, OrthoBasis, OrthoKind
 from .hardware_model import CodecStructure, HwOperand, M5_ULTRA_NODE, NodeArch, derive_codec_bw, derive_local_linear_cost, get_node_arch
 from .topology import DirectedLink
@@ -1381,7 +1384,7 @@ def price_chain_homomorphic_flow(
     expr: CodecExpr, op_chain: Sequence[tuple[str, str]], *, node_arch: str | NodeArch = M5_ULTRA_NODE,
     num_elems: int = 256 * 4096, link_gbs: float = 0.0, channel_energies: Sequence[float] | None = None, total_width: int = 4096,
 ) -> ChainHomomorphicCost:
-    from .numerics_ir import traits_for_op_kind
+    from .numerics_ir import parse_legacy_op_kind
 
     node, n_el = resolve_target_node(node_arch), max(1, int(num_elems))
     dram_b_us = max(1e-6, float(node.total_dram_bw_gbs) * float(node.mem_bw_efficiency) * 1e3)
@@ -1398,13 +1401,13 @@ def price_chain_homomorphic_flow(
         encoded, dec_steps, hom_ok = True, [], 0
         for step_i, (op_k, mk) in enumerate(op_chain):
             op_l, mk_l = op_k.strip().lower(), mk.strip().lower()
-            tr_op = traits_for_op_kind(op_l)
+            top = parse_legacy_op_kind(op_l)
             mp = classify_monoid_algebra(mk_l)
-            is_comm = tr_op.role is AlgebraicRole.TRANSFER
+            is_comm = isinstance(top, TransferOp)
             bw_use = link_b_us if (is_comm and link_b_us > 0.0) else dram_b_us
-            if (tr_op.role is AlgebraicRole.ELEMENTWISE and not tr_op.is_linear_in_basis and tr_op.coord_map != "rope") or mp.is_nonlinear_coord:
+            if (isinstance(top, PointwiseOp) and not top.is_linear_in_basis) or mp.is_nonlinear_coord:
                 cls = HomomorphismClass.DECODE_ONLY if (t.is_hadamard or bpe_t < 16.0 or t.radix_spec is not None) else HomomorphismClass.EXACT
-            elif tr_op.role is AlgebraicRole.CONTRACTION or tr_op.is_ortho_invariant:
+            elif isinstance(top, (ContractOp, Stream2COp)) or (isinstance(top, RowFoldOp) and top.is_euclidean_norm):
                 cls = HomomorphismClass.FRAME_EQUIVARIANT if t.is_hadamard else HomomorphismClass.EXACT
             else:
                 cls = term_homomorphic_classes(OrthoWrap(t.ortho_bases[0], t.codec) if t.is_hadamard else t.codec, mk_l or "c0_sum")[0][1]
@@ -2302,12 +2305,13 @@ def is_homomorphic_for_monoid(expr: CodecExpr, monoid_kind: str, *, block_scalar
     raise TypeError(f"Unsupported CodecExpr: {type(expr)}")
 
 def is_ortho_invariant_op(op_name: str) -> bool:
-    from .numerics_ir import traits_for_op_kind
-    return traits_for_op_kind(op_name).is_ortho_invariant
+    from .numerics_ir import parse_legacy_op_kind
+    top = parse_legacy_op_kind(op_name)
+    return isinstance(top, Stream2COp) or (isinstance(top, RowFoldOp) and top.is_euclidean_norm)
 
 def can_absorb_ortho_into_weight(op_name: str) -> bool:
-    from .numerics_ir import traits_for_op_kind
-    return traits_for_op_kind(op_name).role is AlgebraicRole.CONTRACTION
+    from .numerics_ir import parse_legacy_op_kind
+    return isinstance(parse_legacy_op_kind(op_name), ContractOp)
 
 def lower_to_micro_ir(expr: CodecExpr, *, direction: str = "decode", skip_fwht: bool = False) -> Any:
     from .codec_micro_ir import lower_codec_expr

@@ -902,9 +902,9 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
         self._compile_runtime()
 
     def _compile_mesh_ir_to_solved(self, graph: Any, eff_node: NodeArch, *, input_names: Sequence[str] | None, output_names: Sequence[str] | None, state_pairs: Sequence[tuple[str, str]], persistent_ports: Sequence[PersistentStatePort], weight_codecs: Mapping[str, Any] | None) -> SolvedTileGraph:
-        from .algebra import AlgebraicRole
+        from .algebra import TransferOp
         from .fx_lower import annotate_mesh_ir_with_tile_programs
-        from .numerics_ir import MeshIRGraph, infer_ir_node_traits
+        from .numerics_ir import MeshIRGraph, ir_node_op
         if not isinstance(graph, MeshIRGraph):
             raise TypeError(f"Expected SolvedTileGraph or MeshIRGraph, got {type(graph).__name__}")
         work_graph = graph.derive(
@@ -914,7 +914,7 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
         )
         annotate_mesh_ir_with_tile_programs(work_graph)
         live_fab = live_caps = live_parts = None
-        if self.world_size > 1 and any(infer_ir_node_traits(nd).role is AlgebraicRole.TRANSFER for nd in work_graph.nodes):
+        if self.world_size > 1 and any(isinstance(ir_node_op(nd), TransferOp) for nd in work_graph.nodes):
             raw_sig = "|".join(f"{i}:{nd.kind}:{nd.inputs}:{nd.outputs}" for i, nd in enumerate(work_graph.nodes))
             live_fab, live_caps, live_parts = self._init_direct_ring(eff_node, raw_sig, max(1, len(work_graph.nodes))).build_live_fabric(eff_node)
         return compile_to_solved_tile_graph(work_graph, eff_node, input_names=input_names, output_names=output_names, state_pairs=state_pairs, persistent_ports=persistent_ports, fabric=live_fab, dma_caps=live_caps, participants=live_parts, world_size=self.world_size, rank=self.rank, weight_codecs=weight_codecs)

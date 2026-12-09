@@ -9,7 +9,7 @@ import inspect
 import math
 from typing import Any, Callable
 
-from .algebra import POINTWISE_ACTIVATION_OPS
+from .algebra import ContractOp, scalar_expr_from_op, scalar_expr_unary_activation
 from .basis_gauge_types import type_check_program
 from .codec_micro_ir import lift_domain_to_codec_expr, lower_codec_to_transducer
 from .contract_ir import EpilogueSpec, TensorAtom
@@ -91,7 +91,7 @@ def _extract_epilogue_spec(prog: TileMonoidProgram) -> EpilogueSpec | None:
     """Project canonical epilogue into scalar ``EpilogueSpec`` without rejecting."""
     ep_plan: CanonicalEpiloguePlan = resolve_canonical_epilogue(prog)
     act = ep_plan.act or (ep_plan.op_kinds[0] if ep_plan.op_kinds else "")
-    if act not in POINTWISE_ACTIVATION_OPS:
+    if not act or scalar_expr_unary_activation(scalar_expr_from_op(act)) is None:
         act = ""
     return None if (ep_plan.alpha == 1.0 and ep_plan.softcap == 0.0 and not act) else EpilogueSpec(scale=ep_plan.alpha, act=act, softcap=ep_plan.softcap)
 
@@ -144,6 +144,9 @@ def _emit_apple_nax_contract(prog: TileMonoidProgram, plan: ParetoTilePlan, node
     extra_md: tuple[tuple[str, Any], ...] = (("direct_ring_publish", True),) if pub_mode else ()
 
     eff_wc = prog.weight_codec if prog.weight_codec is not None else (lift_domain_to_codec_expr(prog.inputs[1].domain) if len(prog.inputs) >= 2 else None)
+    ta = prog.op.trans_a if isinstance(prog.op, ContractOp) else bool(meta.get("trans_a", False))
+    tb = prog.op.trans_b if isinstance(prog.op, ContractOp) else bool(meta.get("trans_b", True))
+    tsfx = f"_t{int(ta)}{int(tb)}" if (ta or not tb) else ""
     if eff_wc is not None:
         if splits > 1:
             raise ValueError(f"APPLE_NAX with weight_codec does not accept split_factor={splits}")
@@ -162,7 +165,7 @@ def _emit_apple_nax_contract(prog: TileMonoidProgram, plan: ParetoTilePlan, node
                 if len(tspec.strata) >= 2 else ((k_hi, int(prog.k) - k_hi, tspec.lo_strata[0].micro, "w_"),)
             )
             spec = mb.emit_nax_composed_gemm(
-                f"air_nax_i8_{'mr_' + mr.pack_mode if mr is not None else ('hw' if is_direct_hw else 'pipe')}_hi{k_hi}_{prog.name}_{bm}x{bn}_sg{nsg}{f'_sm{smb}' if smb > 0 else ''}{sfx}",
+                f"air_nax_i8_{'mr_' + mr.pack_mode if mr is not None else ('hw' if is_direct_hw else 'pipe')}_hi{k_hi}_{prog.name}_{bm}x{bn}_sg{nsg}{f'_sm{smb}' if smb > 0 else ''}{tsfx}{sfx}",
                 K=int(prog.k), N=int(prog.n), BM=bm, BN=bn,
                 atom_a="i8", atom_b=("i4" if tspec.direct_hw_i4 else "i8"),
                 strata=nax_st, k_hi=k_hi, nsg=nsg,
@@ -171,7 +174,7 @@ def _emit_apple_nax_contract(prog: TileMonoidProgram, plan: ParetoTilePlan, node
                 base_a=(mr.base_a if mr is not None else 1),
                 base_w=(mr.base_w if mr is not None else 64),
                 K_win=(mr.k_window if mr is not None else None),
-                M_exact=int(prog.m), epilogue_spec=ep_spec, pub_mode=pub_mode, publish_wire_codec=pwc,
+                M_exact=int(prog.m), trans_a=ta, trans_b=tb, epilogue_spec=ep_spec, pub_mode=pub_mode, publish_wire_codec=pwc,
                 plan=plan, sram_budget_bytes=sram_b, spec_kind="air_dyn",
                 buf_names=({"A_hi": "A_hi", "W_hi": "W_hi", "A_lo": "X", "W_data": "W_pk", "sA": "SX", "sW": "SW", "O": "Y"} if mr is not None else None),
                 use_coop_store=(False if mr is not None else None),
@@ -182,7 +185,7 @@ def _emit_apple_nax_contract(prog: TileMonoidProgram, plan: ParetoTilePlan, node
             extra_md = (("dyn_args", tuple(spec.dyn_args)), ("fast_mma_image", f"int8@int8:{'mr_' + mr.pack_mode if mr is not None else 'pipe'}:hi{k_hi}")) + extra_md
         elif tspec.is_direct_bf16:
             k_kind = "air_dyn" if (pub_mode or smb > 0 or is_sparse_moe) else "gemm_bf16"
-            spec = mb.emit_nax_composed_gemm(f"air_nax_gemm_{prog.name}_{bm}x{bn}_sg{nsg}{f'_sm{smb}' if smb > 0 else ''}{sfx}", K=int(prog.k), N=int(prog.n), BM=bm, BN=bn, atom_a="bf16", atom_b="bf16", nsg=nsg, M_exact=int(prog.m), pub_mode=pub_mode, publish_wire_codec=pwc, epilogue_spec=ep_spec, plan=plan, sram_budget_bytes=sram_b, spec_kind=k_kind, buf_names={"A_lo": "X", "W_data": "W", "O": "Y"}, skip_mask_block=smb, **sp_kw)
+            spec = mb.emit_nax_composed_gemm(f"air_nax_gemm_{prog.name}_{bm}x{bn}_sg{nsg}{f'_sm{smb}' if smb > 0 else ''}{tsfx}{sfx}", K=int(prog.k), N=int(prog.n), BM=bm, BN=bn, atom_a="bf16", atom_b="bf16", nsg=nsg, M_exact=int(prog.m), trans_a=ta, trans_b=tb, pub_mode=pub_mode, publish_wire_codec=pwc, epilogue_spec=ep_spec, plan=plan, sram_budget_bytes=sram_b, spec_kind=k_kind, buf_names={"A_lo": "X", "W_data": "W", "O": "Y"}, skip_mask_block=smb, **sp_kw)
             if is_sparse_moe:
                 extra_md = (("dyn_args", tuple(spec.dyn_args)),) + extra_md
         else:
@@ -190,14 +193,14 @@ def _emit_apple_nax_contract(prog: TileMonoidProgram, plan: ParetoTilePlan, node
                 tuple((s.k_start, s.k_len, s.micro, s.stream_prefix or f"w_s{si}_") for si, s in enumerate(tspec.strata))
                 if len(tspec.strata) >= 2 else ((0, int(prog.k), tspec.strata[0].micro, "w_"),)
             )
-            spec = mb.emit_nax_composed_gemm(f"air_nax_bf16_pipe_{prog.name}_{bm}x{bn}_sg{nsg}{sfx}", K=int(prog.k), N=int(prog.n), BM=bm, BN=bn, atom_a="bf16", atom_b="bf16", strata=nax_st, nsg=nsg, bk_step=int(plan.bk), sram_budget_bytes=sram_b, plan=plan, M_exact=int(prog.m), pub_mode=pub_mode, publish_wire_codec=pwc, epilogue_spec=ep_spec, spec_kind="air_dyn", buf_names={"A_lo": "X", "O": "Y"}, **sp_kw)
+            spec = mb.emit_nax_composed_gemm(f"air_nax_bf16_pipe_{prog.name}_{bm}x{bn}_sg{nsg}{tsfx}{sfx}", K=int(prog.k), N=int(prog.n), BM=bm, BN=bn, atom_a="bf16", atom_b="bf16", strata=nax_st, nsg=nsg, bk_step=int(plan.bk), sram_budget_bytes=sram_b, plan=plan, M_exact=int(prog.m), trans_a=ta, trans_b=tb, pub_mode=pub_mode, publish_wire_codec=pwc, epilogue_spec=ep_spec, spec_kind="air_dyn", buf_names={"A_lo": "X", "O": "Y"}, **sp_kw)
             extra_md = (("dyn_args", tuple(spec.dyn_args)),) + extra_md
     else:
         a_atom, b_atom = _nax_atom(prog.inputs[0].primary_atom), _nax_atom(prog.inputs[1].primary_atom)
         if a_atom == "i8" or b_atom == "i8":
             raise ValueError(f"APPLE_NAX({prog.name!r}): forbidden bare dense INT8 materialization across all tiles")
         k_kind = "air_dyn" if (pub_mode or smb > 0 or is_sparse_moe) else "gemm_bf16"
-        spec = mb.emit_nax_composed_gemm(f"air_nax_gemm_{prog.name}_{bm}x{bn}_sg{nsg}{f'_sm{smb}' if smb > 0 else ''}{sfx}", K=int(prog.k), N=int(prog.n), BM=bm, BN=bn, atom_a=a_atom, atom_b=b_atom, nsg=nsg, M_exact=int(prog.m), pub_mode=pub_mode, publish_wire_codec=pwc, epilogue_spec=ep_spec, plan=plan, sram_budget_bytes=sram_b, spec_kind=k_kind, buf_names={"A_lo": "X", "W_data": "W", "sA": "SX", "sW": "SW", "O": "Y"}, skip_mask_block=smb, **sp_kw)
+        spec = mb.emit_nax_composed_gemm(f"air_nax_gemm_{prog.name}_{bm}x{bn}_sg{nsg}{f'_sm{smb}' if smb > 0 else ''}{tsfx}{sfx}", K=int(prog.k), N=int(prog.n), BM=bm, BN=bn, atom_a=a_atom, atom_b=b_atom, nsg=nsg, M_exact=int(prog.m), trans_a=ta, trans_b=tb, pub_mode=pub_mode, publish_wire_codec=pwc, epilogue_spec=ep_spec, plan=plan, sram_budget_bytes=sram_b, spec_kind=k_kind, buf_names={"A_lo": "X", "W_data": "W", "sA": "SX", "sW": "SW", "O": "Y"}, skip_mask_block=smb, **sp_kw)
         if is_sparse_moe:
             extra_md = (("dyn_args", tuple(spec.dyn_args)),) + extra_md
     cdiv = lambda a, d: (int(a) + int(d) - 1) // max(1, int(d))

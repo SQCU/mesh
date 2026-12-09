@@ -52,10 +52,11 @@ from .abi_schema import (
     MG_WIRE_TRAILER_SCALE, MG_WIRE_USE_PAGE_TABLE, MG_WIRE_WRITE_F16,
 )
 from .algebra import (
-    ALG_C0_COMM, ALG_C1_LIFTED, ALG_C2_INTERVAL, ALG_NONE,
-    POINTWISE_ACTIVATION_OPS, POINTWISE_ADDITIVE_OPS, POINTWISE_BINARY_OPS,
-    POINTWISE_EPILOGUE_FUSIBLE_OPS, POINTWISE_NONLINEAR_OPS,
-    AlgebraicRole, OpAlgebraicTraits,
+    AFFINE_SCAN_COMBINE_IR, ALG_C0_COMM, ALG_C1_LIFTED, ALG_C2_INTERVAL, ALG_NONE,
+    MATRIX_SCAN_COMBINE_IR, MAX_COMBINE_IR, MIN_COMBINE_IR, ONLINE_SOFTMAX_COMBINE_IR,
+    RMS_SQ_SUM_COMBINE_IR, SUM_COMBINE_IR, WELFORD_COMBINE_IR,
+    ContractOp, FrameCastOp, IndexMapOp, PointwiseOp, RowFoldOp, ScanOp, Stream2COp,
+    TileOp, TransferOp, scalar_expr_from_op,
 )
 from .basis_gauge_types import IDENTITY_BASIS, RAD_FWHT64_BASIS, OrthoBasis, OrthoKind
 from .solver_ledger import EMPTY_SOLVER_LEDGER, SolverLedger, require_solver_ledger
@@ -149,96 +150,56 @@ _LEGACY_POST_TP_OP_MAP: dict[int, str] = {
 }
 
 
-def traits_for_op_kind(op_kind: str) -> OpAlgebraicTraits:
-    """Single canonical ``op_kind -> OpAlgebraicTraits`` decoder (used only at legacy/string boundaries)."""
+def parse_legacy_op_kind(op_kind: str) -> TileOp:
+    """Decode a legacy string op name or E-graph head into a typed ``TileOp``."""
     k = str(op_kind).strip().lower()
     if k in _LEGACY_CONTRACTION_KINDS:
         is_dx, is_dw = (k == "linear_dx"), (k == "linear_dw")
         is_pub = k in ("linear_publish", "wcodec_linear_publish", "moe_grouped_wcodec_publish")
-        return OpAlgebraicTraits(
-            AlgebraicRole.CONTRACTION, sub_op=k, is_linear_in_basis=True,
-            is_publish=is_pub, trans_a=is_dw, trans_b=not (is_dx or is_dw),
-            collective_kind="all_reduce" if is_pub else "",
+        return ContractOp(
+            trans_a=is_dw, trans_b=not (is_dx or is_dw),
+            is_dual=k in ("gate_up_act", "dual_contract_act"),
+            is_grouped=k in ("moe", "moe_linear", "grouped_gemm", "moe_grouped_wcodec_publish"),
+            is_publish=is_pub, collective_kind="all_reduce" if is_pub else "",
         )
     if k in _LEGACY_STREAM_2C_KINDS:
-        return OpAlgebraicTraits(
-            AlgebraicRole.STREAM_2C, sub_op=k, is_linear_in_basis=False,
-            is_ortho_invariant=True, is_epilogue_fusible=True,
-        )
+        return Stream2COp(combine=ONLINE_SOFTMAX_COMBINE_IR, has_index_gather=(k == "draft_gather_gqa_fwd"))
     if k == "streaming_fold":
-        return OpAlgebraicTraits(
-            AlgebraicRole.STREAM_2C, sub_op=k, is_linear_in_basis=False,
-            is_ortho_invariant=True, is_custom_monoid_fold=True,
-        )
+        return Stream2COp(combine=SUM_COMBINE_IR)
     if k == "streaming_row_fold":
-        return OpAlgebraicTraits(
-            AlgebraicRole.ROW_FOLD, sub_op=k, is_linear_in_basis=False, is_custom_monoid_fold=True,
-        )
+        return RowFoldOp(combine=SUM_COMBINE_IR)
     if k in ("rms_norm", "rmsnorm"):
-        return OpAlgebraicTraits(
-            AlgebraicRole.ROW_FOLD, sub_op="rms_norm", coord_map="rms_norm",
-            is_linear_in_basis=False, is_ortho_invariant=True,
-            is_epilogue_fusible=True, supports_stream_ext=True, is_norm=True, is_rematerializable=True,
-        )
+        return RowFoldOp(combine=RMS_SQ_SUM_COMBINE_IR, has_affine_weight=True)
     if k in ("welford", "layer_norm"):
-        return OpAlgebraicTraits(
-            AlgebraicRole.ROW_FOLD, sub_op=k, coord_map="welford",
-            is_linear_in_basis=False, is_epilogue_fusible=True, is_norm=True,
-        )
+        return RowFoldOp(combine=WELFORD_COMBINE_IR, has_affine_weight=True)
     if k == "rms_norm_bwd":
-        return OpAlgebraicTraits(AlgebraicRole.ROW_FOLD, sub_op=k, coord_map="rms_norm_bwd", is_linear_in_basis=False)
+        return RowFoldOp(combine=RMS_SQ_SUM_COMBINE_IR, has_affine_weight=True, is_bwd=True)
     if k in _LEGACY_ORTHO_INVARIANT_KINDS:
-        return OpAlgebraicTraits(
-            AlgebraicRole.ROW_FOLD, sub_op=k, is_linear_in_basis=False,
-            is_ortho_invariant=True, is_norm=(k in ("l2_norm", "l2norm", "lifted_norm")),
-        )
+        return RowFoldOp(combine=RMS_SQ_SUM_COMBINE_IR, has_affine_weight=False)
     if k in _LEGACY_ORDER_MONOID_KINDS:
-        return OpAlgebraicTraits(AlgebraicRole.ROW_FOLD, sub_op=k, is_linear_in_basis=False, is_order_monoid=True)
+        return RowFoldOp(combine=MIN_COMBINE_IR if k == "c0_min" else MAX_COMBINE_IR)
     if k in _LEGACY_C2_SCAN_KINDS:
-        return OpAlgebraicTraits(AlgebraicRole.INTERVAL_SCAN, sub_op=k, coord_map="affine_step", is_linear_in_basis=(k == "c2_scalar"))
+        return ScanOp(combine=AFFINE_SCAN_COMBINE_IR, gain_rank=0 if k == "c2_scalar" else 1)
     if k in ("c2_matrix_scan", "matrix_scan"):
-        return OpAlgebraicTraits(AlgebraicRole.INTERVAL_SCAN, sub_op=k, coord_map="matrix_step", is_linear_in_basis=False, is_matrix_scan=True)
+        return ScanOp(combine=MATRIX_SCAN_COMBINE_IR, gain_rank=2)
     if k == "recurrent_carry":
-        return OpAlgebraicTraits(
-            AlgebraicRole.INTERVAL_SCAN, sub_op=k, coord_map="recurrent_carry",
-            is_linear_in_basis=True, is_additive=True,
-        )
+        return ScanOp(combine=AFFINE_SCAN_COMBINE_IR, gain_rank=1, is_single_step=True)
     if k in ("transfer", "transfer_node", "router_subspace_allreduce", "ep_rdma_dispatch", "ep_rdma_combine", "hier_softmax_reduce", "weight_ring_fetch", "crossing_sum_norm", "crossing_sum_sconv") or k in COLLECTIVE_ALIASES:
-        ck = COLLECTIVE_ALIASES[k][0] if k in COLLECTIVE_ALIASES else ""
-        return OpAlgebraicTraits(
-            AlgebraicRole.TRANSFER, sub_op="transfer", is_linear_in_basis=True,
-            is_norm=(k == "crossing_sum_norm"), is_publish=(k == "crossing_sum_norm"),
-            collective_kind=ck,
-        )
+        ck = COLLECTIVE_ALIASES[k][0] if k in COLLECTIVE_ALIASES else ("all_reduce" if k == "crossing_sum_norm" else "")
+        return TransferOp(collective_kind=ck, is_fused_norm=(k == "crossing_sum_norm"))
     if k in _LEGACY_INDEX_MAP_KINDS:
-        return OpAlgebraicTraits(
-            AlgebraicRole.INDEX_MAP, sub_op=k, coord_map=k, is_linear_in_basis=False,
-            is_rematerializable=(k in ("transpose", "concat")),
-        )
+        return IndexMapOp(kind=k)
     if k == "rope":
-        return OpAlgebraicTraits(
-            AlgebraicRole.ELEMENTWISE, sub_op="rope", coord_map="rope", is_linear_in_basis=False,
-            is_rematerializable=True,
-        )
+        return FrameCastOp(is_rope=True)
     if k in _LEGACY_REPR_KINDS:
-        return OpAlgebraicTraits(
-            AlgebraicRole.ELEMENTWISE, sub_op=k, coord_map="repr_convert", is_linear_in_basis=True,
-            is_rematerializable=True,
-        )
-    is_nonlin = k in POINTWISE_NONLINEAR_OPS
-    is_bwd_or_zero = k == "zero_f32" or k.endswith("_bwd")
-    return OpAlgebraicTraits(
-        AlgebraicRole.ELEMENTWISE,
-        sub_op=k or "elementwise",
-        coord_map=k or "elementwise",
-        is_linear_in_basis=not is_nonlin,
-        is_epilogue_fusible=not is_bwd_or_zero,
-        supports_stream_ext=True,
-        is_fusible_unary_epilogue=k in POINTWISE_EPILOGUE_FUSIBLE_OPS,
-        is_activation=k in POINTWISE_ACTIVATION_OPS,
-        is_rematerializable=True,
-        is_binary=k in POINTWISE_BINARY_OPS,
-        is_additive=k in POINTWISE_ADDITIVE_OPS,
+        if k in ("fwht64", "fwht"): return FrameCastOp(src_basis="identity", dst_basis="fwht64")
+        if k in ("ifwht64", "inv_fwht"): return FrameCastOp(src_basis="fwht64", dst_basis="identity")
+        return FrameCastOp()
+    is_bwd = k.endswith("_bwd")
+    return PointwiseOp(
+        expr=scalar_expr_from_op(k or "add"),
+        broadcast_mod=1 if k == "bias_add" else 0,
+        is_bwd=is_bwd, bwd_of=k[:-4] if is_bwd else "",
     )
 
 
@@ -264,9 +225,9 @@ def _decode_node_collective_kind(node: IRNode) -> str:
     return "p2p"
 
 
-def infer_ir_node_traits(node: IRNode) -> OpAlgebraicTraits:
-    """Single ingestion boundary: derive ``OpAlgebraicTraits`` from ``TileMonoidProgram`` or legacy ``IRNode``."""
-    from .tile_monoid_ir import TileMonoidProgram, classify_tile_program
+def ir_node_op(node: IRNode) -> TileOp:
+    """Return the typed ``TileOp`` directly from ``TileMonoidProgram.op`` (or decode legacy ``IRNode``)."""
+    from .tile_monoid_ir import TileMonoidProgram
 
     ad, k = node.attrs, int(node.kind)
     tp = ad.get("tile_program") if isinstance(ad.get("tile_program"), TileMonoidProgram) else None
@@ -278,76 +239,83 @@ def infer_ir_node_traits(node: IRNode) -> OpAlgebraicTraits:
     )
     ck = _decode_node_collective_kind(node)
 
-    def _finish(tr: OpAlgebraicTraits) -> OpAlgebraicTraits:
-        upd: dict[str, Any] = {}
-        if is_pub and not tr.is_publish:
-            upd["is_publish"] = True
-        if tr.role is AlgebraicRole.TRANSFER or is_pub:
-            if not tr.collective_kind or any(ad.get(f) for f in ("collective_kind", "collective", "transfer_edge")):
+    def _finish(op: TileOp) -> TileOp:
+        if isinstance(op, ContractOp):
+            if is_pub and not op.is_publish:
+                return dc_replace(op, is_publish=True, collective_kind=ck or op.collective_kind or "all_reduce")
+            if is_pub and (not op.collective_kind or any(ad.get(f) for f in ("collective_kind", "collective", "transfer_edge"))):
+                return dc_replace(op, collective_kind=ck)
+        elif isinstance(op, TransferOp):
+            upd: dict[str, Any] = {}
+            if not op.collective_kind or any(ad.get(f) for f in ("collective_kind", "collective", "transfer_edge")):
                 upd["collective_kind"] = ck
-        if k == MG_OP_CROSSING_SUM_NORM and not tr.is_norm:
-            upd["is_norm"] = True
-        return dc_replace(tr, **upd) if upd else tr
+            if k == MG_OP_CROSSING_SUM_NORM and not op.is_fused_norm:
+                upd["is_fused_norm"] = True
+            return dc_replace(op, **upd) if upd else op
+        return op
 
+    if tp is not None:
+        return _finish(tp.op)
     raw_ok = ad.get("op_kind")
     if isinstance(raw_ok, str) and raw_ok.strip():
         ok = raw_ok.strip().lower()
-        if ok in ("streaming_fold", "streaming_row_fold") and tp is not None:
-            return _finish(classify_tile_program(tp))
-        if ok in ("elementwise", "pointwise"):
-            if tp is not None and str(tp.kind).strip().lower() == "pointwise":
-                tp_op = str(dict(tp.metadata).get("op_kind", "")).strip().lower()
-                if tp_op and tp_op not in ("elementwise", "pointwise"):
-                    return _finish(traits_for_op_kind(tp_op))
-            if k == MG_OP_ELEMENTWISE and len(node.u) > 1 and int(node.u[1]) != 0:
-                if (ew_op := EW_SUB_TO_OP.get(int(node.u[1]))) is not None:
-                    return _finish(traits_for_op_kind(ew_op))
-        return _finish(traits_for_op_kind(ok))
+        if ok in ("elementwise", "pointwise") and k == MG_OP_ELEMENTWISE and len(node.u) > 1 and int(node.u[1]) != 0:
+            if (ew_op := EW_SUB_TO_OP.get(int(node.u[1]))) is not None:
+                return _finish(parse_legacy_op_kind(ew_op))
+        return _finish(parse_legacy_op_kind(ok))
     if k == MG_OP_CROSSING_SUM_NORM:
-        return OpAlgebraicTraits(
-            AlgebraicRole.TRANSFER, sub_op="transfer", is_linear_in_basis=True,
-            is_norm=True, is_publish=True, collective_kind="all_reduce",
-        )
+        return TransferOp(collective_kind="all_reduce", is_fused_norm=True)
     if ad.get("collective") or ad.get("transfer_edge"):
-        return _finish(OpAlgebraicTraits(AlgebraicRole.TRANSFER, sub_op="transfer", is_linear_in_basis=True, collective_kind=ck))
+        return TransferOp(collective_kind=ck)
     if any(x in ad for x in ("pack_domain", "rmsnorm_pack_domain", "act_mul_pack_domain")):
-        return _finish(traits_for_op_kind("pack_domain"))
+        return IndexMapOp(kind="pack_domain")
     if "bias_add" in ad or (getattr(_abi, "MG_OP_BIAS_ADD", -1) >= 0 and k == int(getattr(_abi, "MG_OP_BIAS_ADD", -1))):
-        return _finish(traits_for_op_kind("bias_add"))
+        return PointwiseOp(expr=scalar_expr_from_op("add"), broadcast_mod=1)
     if "chunked_online_lse" in ad:
-        return _finish(traits_for_op_kind("lm_head_topk_ce_bwd"))
+        return IndexMapOp(kind="lm_head_topk_ce_bwd")
     if "state_update" in ad and (sk := str(getattr(ad["state_update"], "op_kind", "")).strip().lower()) in ("adamw", "muon_ns", "muon_mom_prep"):
-        return _finish(traits_for_op_kind("opt_adamw" if sk == "adamw" else "opt_muon_ns"))
+        return IndexMapOp(kind="opt_adamw" if sk == "adamw" else "opt_muon_ns")
     if "streaming_softmax" in ad or "streaming_softmax_splitkv" in ad:
-        return _finish(traits_for_op_kind("attention"))
+        sc = ad.get("streaming_softmax")
+        return Stream2COp(combine=ONLINE_SOFTMAX_COMBINE_IR, has_index_gather=bool(getattr(sc, "index_gather", None) is not None or ad.get("index_gather")))
     if "dual_contract_act" in ad:
-        return _finish(traits_for_op_kind("gate_up_act"))
+        return _finish(ContractOp(trans_a=False, trans_b=True, is_dual=True))
     if ad.get("affine_scan") or "scan_gain_mode" in ad:
-        return _finish(traits_for_op_kind("c2_affine_scan"))
+        gm = str(ad.get("scan_gain_mode", ad.get("gain_mode", ""))).strip().lower()
+        af = ad.get("affine_scan")
+        is_sc = bool(af.get("is_block_scalar_gain", False)) if isinstance(af, Mapping) and "is_block_scalar_gain" in af else (gm == "scalar" or bool(ad.get("is_block_scalar_gain", False)))
+        return ScanOp(combine=AFFINE_SCAN_COMBINE_IR, gain_rank=0 if is_sc else 1)
     if "matrix_scan" in ad:
-        return _finish(traits_for_op_kind("c2_matrix_scan"))
+        return ScanOp(combine=MATRIX_SCAN_COMBINE_IR, gain_rank=2)
     if k in (MG_OP_LINEAR_DX, MG_OP_LINEAR_DW):
-        return _finish(traits_for_op_kind(_LEGACY_PRE_TP_OP_MAP[k]))
+        return _finish(ContractOp(trans_a=(k == MG_OP_LINEAR_DW), trans_b=False))
     if "contract" in ad:
-        return _finish(traits_for_op_kind("wcodec_linear" if ad.get("weight_codec") is not None else "linear"))
+        ec = ad["contract"]
+        return _finish(ContractOp(trans_a=bool(getattr(ec, "trans_a", False)), trans_b=bool(getattr(ec, "trans_b", True))))
     if ad.get("standalone_rope"):
-        return _finish(traits_for_op_kind("rope"))
+        return FrameCastOp(is_rope=True, rope_inverse=bool(ad.get("inverse", ad.get("rope_inverse", False))))
     if k in _LEGACY_REPR_MG_OPS:
-        return _finish(traits_for_op_kind("repr_convert"))
+        return FrameCastOp(
+            src_basis=str(ad.get("src_basis", "identity")).strip().lower(),
+            dst_basis=str(ad.get("dst_basis", "identity")).strip().lower(),
+            src_codomain=str(ad.get("src_codomain", "bf16")).strip().lower(),
+            dst_codomain=str(ad.get("dst_codomain", "bf16")).strip().lower(),
+            src_gauge=str(ad.get("src_gauge", "unit")).strip().lower(),
+            dst_gauge=str(ad.get("dst_gauge", "unit")).strip().lower(),
+        )
     if k in _LEGACY_PRE_TP_OP_MAP:
-        return _finish(traits_for_op_kind(_LEGACY_PRE_TP_OP_MAP[k]))
-    if tp is not None:
-        tr = classify_tile_program(tp)
-        if tr.role is AlgebraicRole.CONTRACTION and k in (MG_OP_WCODEC_LINEAR, MG_OP_WCODEC_LINEAR_PUBLISH) and tr.sub_op == "linear":
-            tr = dc_replace(tr, sub_op="wcodec_linear")
-        return _finish(tr)
+        return _finish(parse_legacy_op_kind(_LEGACY_PRE_TP_OP_MAP[k]))
     if k in _LEGACY_POST_TP_OP_MAP:
-        return _finish(traits_for_op_kind(_LEGACY_POST_TP_OP_MAP[k]))
+        return _finish(parse_legacy_op_kind(_LEGACY_POST_TP_OP_MAP[k]))
     if k in (MG_OP_LINEAR, MG_OP_LINEAR_PUBLISH):
-        return _finish(traits_for_op_kind("wcodec_linear" if ad.get("weight_codec") is not None else "linear"))
+        return _finish(ContractOp(trans_a=False, trans_b=True))
     if k == MG_OP_ELEMENTWISE:
-        return _finish(traits_for_op_kind(EW_SUB_TO_OP.get(int(node.u[1]) if len(node.u) > 1 else 0, "elementwise_nonlin")))
-    return _finish(traits_for_op_kind("elementwise"))
+        sub = int(node.u[1]) if len(node.u) > 1 else 0
+        op_nm = EW_SUB_TO_OP.get(sub, "elementwise_nonlin")
+        a0 = float(node.f[0]) if node.f else float(ad.get("alpha", 1.0))
+        b0 = float(node.f[1]) if len(node.f) > 1 else float(ad.get("beta", 0.0))
+        return PointwiseOp(expr=scalar_expr_from_op(op_nm, alpha=a0, beta=b0), broadcast_mod=1 if ad.get("is_bias_add") else 0)
+    return PointwiseOp(expr=scalar_expr_from_op("add" if sum(1 for i in node.inputs if i is not None) >= 2 else "copy"))
 
 
 def _effective_collective_for_node(node: IRNode) -> CollectiveEffect | None:
@@ -846,5 +814,5 @@ __all__ = sorted({
     "NoFeasiblePlanError", "NumericalProvenance", "NumericsContract", "OrthoBasis", "OrthoKind",
     "PassBuildPartialOrderAndEffects", "PassHoistTransientBuffers", "PassVerifyTypedDomains",
     "RAD_FWHT64_BASIS", "ShardSpec", "WorkloadContract", "effects_conflict",
-    "infer_ir_node_traits", "normalize_collective_kind", "run_numerics_ir_pipeline", "traits_for_op_kind",
+    "ir_node_op", "normalize_collective_kind", "parse_legacy_op_kind", "run_numerics_ir_pipeline",
 })
