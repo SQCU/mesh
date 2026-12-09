@@ -367,12 +367,12 @@ static void icb_submit_window_cb(MeshMetalGraph *g, int cb_idx) {
             [ce setComputePipelineState:g->pso_icb_wait];
             [ce setArgumentTable:(id<MTL4ArgumentTable>)g->icb_wait_atabs[slot_idx]];
             [ce dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
-            [ce barrierAfterEncoderStages:MTLStageDispatch
-                      beforeEncoderStages:MTLStageDispatch
+            [ce barrierAfterEncoderStages:MTLStageAll
+                      beforeEncoderStages:MTLStageAll
                         visibilityOptions:MTL4VisibilityOptionDevice];
             [ce executeCommandsInBuffer:g->icb indirectBuffer:gpu_rng_va];
-            [ce barrierAfterEncoderStages:MTLStageDispatch
-                      beforeEncoderStages:MTLStageDispatch
+            [ce barrierAfterEncoderStages:MTLStageAll
+                      beforeEncoderStages:MTLStageAll
                         visibilityOptions:MTL4VisibilityOptionDevice];
             [ce setComputePipelineState:g->pso_icb_sig];
             [ce setArgumentTable:(id<MTL4ArgumentTable>)g->icb_sig_atab];

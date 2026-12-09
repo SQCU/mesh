@@ -692,7 +692,7 @@ class MetalDevice:
             blob = compile_air_icb_control_metallib(cap)
             self._icb_ctrl_pipes[key] = self.compile_metallib_pipelines(
                 blob, ("air_icb_wait_step", "air_icb_sig_step", "air_icb_cb_finished", "air_icb_copy_u32", "air_icb_ingest_u32", "air_icb_publish_u32"),
-                target_arch=key, toolchain_hash="air_icb_ctrl_v4",
+                target_arch=key, toolchain_hash="air_icb_ctrl_v5",
             )
         return self._icb_ctrl_pipes[key]
 

@@ -1386,7 +1386,7 @@ def _weight_codec_candidates_for_node(
         return (sp.eff_weight_codec,)
     if error_budget is None or error_budget.min_witness_tier is WitnessTier.EXACT or error_budget.max_rel_rmse <= 0.0 or sp.k < 64 or (sp.k % 64) != 0:
         return (sp.eff_weight_codec,)
-    max_rmse_op = float(error_budget.max_rel_rmse) / math.sqrt(float(max(1, n_contracts)))
+    max_rmse_op = float(error_budget.max_rel_rmse) / float(max(1, n_contracts))
     min_snr_op = -20.0 * math.log10(max(1e-12, max_rmse_op))
     pts = solve_compositional_codec_dp(node, m=sp.m, n=sp.n, k=sp.k, depth_L=max(1, n_contracts), depth_idx=sp.layer_idx)
     feas = [
@@ -1480,7 +1480,7 @@ def solve_graph_lowering_plan(
                 raise ValueError(f"Conflicting pinned_edge_states on transfer node {sp.node_id!r}: input={p_in.pretty()} != output={p_out.pretty()}")
         opts_u: list[tuple[OpNodeLoweringChoice, float]] = []
         budget_active_u = (error_budget is not None and len(w_cands_by_node[u]) > 1 and isinstance(sp.op, ContractOp))
-        max_rmse_u = float(error_budget.max_rel_rmse) / math.sqrt(float(max(1, n_contracts))) if (budget_active_u and error_budget is not None) else float("inf")
+        max_rmse_u = float(error_budget.max_rel_rmse) / float(max(1, n_contracts)) if (budget_active_u and error_budget is not None) else float("inf")
         for wc_cand in w_cands_by_node[u]:
             sp_w = _spec_with_weight_codec(sp, wc_cand, node)
             try:
@@ -1494,10 +1494,12 @@ def solve_graph_lowering_plan(
                 wm_u = evaluate_operator_moments(wc_cand)
                 w_rmse = 0.0 if float(wm_u.snr_db) >= 140.0 else max(0.0, 10.0 ** (-float(wm_u.snr_db) / 20.0))
             for s_in in in_sts:
-                if budget_active_u and _is_lossy_codec_expr(s_in.codec):
-                    am_u = evaluate_operator_moments(s_in.codec)
-                    a_rmse = 0.0 if float(am_u.snr_db) >= 140.0 else max(0.0, 10.0 ** (-float(am_u.snr_db) / 20.0))
-                    if math.hypot(a_rmse, w_rmse) > max_rmse_u + 1e-12:
+                if budget_active_u:
+                    a_rmse = 0.0
+                    if _is_lossy_codec_expr(s_in.codec):
+                        am_u = evaluate_operator_moments(s_in.codec)
+                        a_rmse = 0.0 if float(am_u.snr_db) >= 140.0 else max(0.0, 10.0 ** (-float(am_u.snr_db) / 20.0))
+                    if (a_rmse + w_rmse) > max_rmse_u + 1e-12:
                         continue
                 for s_out in _feasible_output_states(sp_w, s_in, cand_tuple, pinned_out=p_out):
                     opts_u.extend(_evaluate_node_choices(sp_w, s_in, s_out, node, pcache, cluster=ec_g, fabric=ef_g, dma_caps=edma, transport_profile=etp_g, link_bw_hint_gbs=elink, op_chain=u_chain))

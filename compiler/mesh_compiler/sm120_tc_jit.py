@@ -1232,12 +1232,26 @@ def _emit_ozaki_crt_tc_gemm(
             f"                    int ar = wm_id * {tm * 16} + mi * 16 + (lane & 15), ac16 = ({kk_e}) * 2 + ((lane >> 4) & 1);",
             f"                    ldmatrix_x4(ra_m[mi][0], ra_m[mi][1], ra_m[mi][2], ra_m[mi][3], sA + ar * {row_v4} + tc_oz_swz(ar, ac16));",
             f"                }}",
-            f"                #pragma unroll\n                for (int ni = 0; ni < {tn}; ++ni) {{",
-            f"                    uint32_t rb0, rb1; int br = wn_id * {tn * 8} + ni * 8 + (lane & 7), bc16 = ({kk_e}) * 2 + ((lane >> 3) & 1);",
-            f"                    ldmatrix_x2(rb0, rb1, sB + br * {row_v4} + tc_oz_swz(br, bc16));",
-            f"                    #pragma unroll\n                    for (int mi = 0; mi < {tm}; ++mi) mma_s8_m16n8k32(i_acc[mi][ni][0], i_acc[mi][ni][1], i_acc[mi][ni][2], i_acc[mi][ni][3], ra_m[mi][0], ra_m[mi][1], ra_m[mi][2], ra_m[mi][3], rb0, rb1, i_acc[mi][ni][0], i_acc[mi][ni][1], i_acc[mi][ni][2], i_acc[mi][ni][3]);",
-            f"                }}",
         ]
+        if tn % 2 == 0 and tn >= 2:
+            ls.extend([
+                f"                #pragma unroll\n                for (int np = 0; np < {tn // 2}; ++np) {{",
+                f"                    uint32_t b0, b1, b2, b3; int br = wn_id * {tn * 8} + np * 16 + ((lane & 7) | ((lane & 16) >> 1)), bc16 = ({kk_e}) * 2 + ((lane >> 3) & 1);",
+                f"                    ldmatrix_x4(b0, b1, b2, b3, sB + br * {row_v4} + tc_oz_swz(br, bc16));",
+                f"                    #pragma unroll\n                    for (int mi = 0; mi < {tm}; ++mi) {{",
+                f"                        mma_s8_m16n8k32(i_acc[mi][np * 2][0], i_acc[mi][np * 2][1], i_acc[mi][np * 2][2], i_acc[mi][np * 2][3], ra_m[mi][0], ra_m[mi][1], ra_m[mi][2], ra_m[mi][3], b0, b1, i_acc[mi][np * 2][0], i_acc[mi][np * 2][1], i_acc[mi][np * 2][2], i_acc[mi][np * 2][3]);",
+                f"                        mma_s8_m16n8k32(i_acc[mi][np * 2 + 1][0], i_acc[mi][np * 2 + 1][1], i_acc[mi][np * 2 + 1][2], i_acc[mi][np * 2 + 1][3], ra_m[mi][0], ra_m[mi][1], ra_m[mi][2], ra_m[mi][3], b2, b3, i_acc[mi][np * 2 + 1][0], i_acc[mi][np * 2 + 1][1], i_acc[mi][np * 2 + 1][2], i_acc[mi][np * 2 + 1][3]);",
+                f"                    }}",
+                f"                }}",
+            ])
+        else:
+            ls.extend([
+                f"                #pragma unroll\n                for (int ni = 0; ni < {tn}; ++ni) {{",
+                f"                    uint32_t rb0, rb1, t2, t3; int br = wn_id * {tn * 8} + ni * 8 + (lane & 7), bc16 = ({kk_e}) * 2 + ((lane >> 3) & 1);",
+                f"                    ldmatrix_x4(rb0, rb1, t2, t3, sB + br * {row_v4} + tc_oz_swz(br, bc16));",
+                f"                    #pragma unroll\n                    for (int mi = 0; mi < {tm}; ++mi) mma_s8_m16n8k32(i_acc[mi][ni][0], i_acc[mi][ni][1], i_acc[mi][ni][2], i_acc[mi][ni][3], ra_m[mi][0], ra_m[mi][1], ra_m[mi][2], ra_m[mi][3], rb0, rb1, i_acc[mi][ni][0], i_acc[mi][ni][1], i_acc[mi][ni][2], i_acc[mi][ni][3]);",
+                f"                }}",
+            ])
         return ls
 
     slice_loops: list[str] = []

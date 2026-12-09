@@ -635,6 +635,7 @@ def _quantize_carry_free_mr_2d(w_mr: torch.Tensor, qmax: int, *, unsigned_intra_
                 sc = ((w_pos * qf).sum(dim=-1) / (qf * qf).sum(dim=-1).clamp_min(1.0)).clamp_min(1e-7)
             q = torch.round(w_pos / sc.unsqueeze(-1)).clamp(0, qm).to(torch.int32)
             return q, sc * row_sgn
+        qm = max(1, qm // 2)
     if qm == 1:
         thr = w_mr.abs().mean(dim=-1).clamp_min(1e-7)
         q = torch.round(w_mr / thr.unsqueeze(-1)).clamp(-1, 1).to(torch.int32)
