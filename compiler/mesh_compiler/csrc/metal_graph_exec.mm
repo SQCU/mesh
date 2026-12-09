@@ -1256,6 +1256,9 @@ void mesh_metal_graph_destroy(MeshMetalGraph *g) {
     @autoreleasepool {
         release_active_resident_if_self(g);
         if (g->finalized && g->ops && g->ops->shutdown) g->ops->shutdown(g);
+        if (@available(macOS 26.0, *)) {
+            if (g->rset4) [(id<MTLResidencySet>)g->rset4 endResidency];
+        }
         for (auto &h : g->slot_handles) {
             if (h) h->_graph = nullptr;
         }
@@ -1546,6 +1549,7 @@ int mesh_metal_graph_finalize_with_plan(MeshMetalGraph *g, int requested_transpo
                     if (rset && q) {
                         for (id<MTLAllocation> a in allocs) [rset addAllocation:a];
                         [rset commit];
+                        [rset requestResidency];
                         g->rset4 = rset;
                         g->q4.resize(1);
                         [q addResidencySet:rset];
@@ -1690,6 +1694,7 @@ int mesh_metal_graph_finalize_with_plan(MeshMetalGraph *g, int requested_transpo
                     else {
                         for (id<MTLAllocation> a in allocs) [rset addAllocation:a];
                         [rset commit];
+                        [rset requestResidency];
                         g->rset4 = rset;
                         g->q4.resize(1);
                         id<MTL4CommandQueue> q = [g->dev newMTL4CommandQueue];
@@ -1760,6 +1765,7 @@ int mesh_metal_graph_finalize_with_plan(MeshMetalGraph *g, int requested_transpo
             }
             for (id<MTLAllocation> a in allocs) [rset addAllocation:a];
             [rset commit];
+            [rset requestResidency];
             g->rset4 = rset;
 
             g->q4.resize(g->num_streams);

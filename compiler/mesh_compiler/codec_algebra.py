@@ -369,7 +369,7 @@ class RadixSpec:
 
     def overflow_prob(self, *, peak_to_rms2: float = 1.0) -> float:
         qa, qw, kw = int(self.q_a_max), int(self.q_w_max), max(1, int(self.k_window))
-        gap = self.min_radix_ratio() * (1.0 if self.unsigned_intra_block else 0.5)
+        gap = 0.5 * self.min_radix_ratio()
         dense_peak = float(kw * qa * qw)
         if dense_peak < gap: return 0.0
         pr2 = max(1.0, float(peak_to_rms2))
