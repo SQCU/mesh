@@ -1211,28 +1211,31 @@ def _node_legal_input_states(spec: _NodeSpec, cand_tuple: tuple[PhysicalEdgeRepr
                 legal_cds.add("f32")
         else:
             legal_cds = {"f32", "bf16"} if spec.in_is_f32 else {"bf16"}
+        use_mr_i8 = "i8" in legal_cds
+        eff_rp = spec.w_radix_pack if use_mr_i8 else (1, 1)
+        eff_qa = spec.w_q_a_max if use_mr_i8 else 127
         basis_pool = [
             s for s in legal
             if (s.is_fwht64 if spec.w_is_had else s.is_identity_basis)
-            and (s.radix_pack == spec.w_radix_pack if spec.w_radix_pack != (1, 1) else not s.is_radix_packed)
-            and (s.q_max == spec.w_q_a_max if (spec.w_q_a_max < 127 and s.is_i8) else (s.q_max in (31, 127) or not s.is_i8))
+            and (s.radix_pack == eff_rp if eff_rp != (1, 1) else not s.is_radix_packed)
+            and (s.q_max == eff_qa if (eff_qa < 127 and s.is_i8) else (s.q_max in (31, 127) or not s.is_i8))
             and (
                 ((s.outlier_split_k == spec.w_outlier_split_k) if s.is_i8 else (not s.has_outlier_split))
                 if spec.w_outlier_split_k > 0 else (not s.has_outlier_split)
             )
         ]
-        if pinned_in is not None and pinned_in in basis_pool:
-            return [pinned_in]
         filt = [
             s for s in basis_pool
             if s.exec_codomain in legal_cds
             and (s.has_row_scale if s.exec_codomain == "i8" else True)
             and (not s.is_quantized or not is_bare_dense_codec(s.codec) or s.is_radix_packed or s.has_outlier_split)
         ]
+        if pinned_in is not None and pinned_in in filt:
+            return [pinned_in]
         if spec.w_is_had and not filt:
             raise BasisGaugeTypeError(f"{spec.node_id} ({kind}) Hadamard weight requires FWHT64 input", op=kind, expected="(FWHT64, Unit)", actual=", ".join(s.pretty() for s in legal))
-        if (spec.w_radix_pack != (1, 1) or spec.w_q_a_max < 127) and not filt:
-            raise BasisGaugeTypeError(f"{spec.node_id} ({kind}) mixed-radix/quant weight requires matching radix_pack={spec.w_radix_pack}, q_a_max={spec.w_q_a_max} input", op=kind, expected=f"(i8, radix_pack={spec.w_radix_pack}, q_a_max={spec.w_q_a_max})", actual=", ".join(s.pretty() for s in legal))
+        if (eff_rp != (1, 1) or eff_qa < 127) and not filt:
+            raise BasisGaugeTypeError(f"{spec.node_id} ({kind}) mixed-radix/quant weight requires matching radix_pack={eff_rp}, q_a_max={eff_qa} input", op=kind, expected=f"(i8, radix_pack={eff_rp}, q_a_max={eff_qa})", actual=", ".join(s.pretty() for s in legal))
         return filt or basis_pool or legal
     if pinned_in is not None and pinned_in in legal: return [pinned_in]
     unscaled_legal = [s for s in legal if not s.is_quantized and not s.has_row_scale and not s.has_blk64_scale and not s.is_radix_packed and not s.has_outlier_split]

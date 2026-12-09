@@ -1261,8 +1261,11 @@ def parse_codec_expr(name: str, bits_per_elem: float = -1.0, basis: str = "") ->
         core = StreamLutCode(bits_per_index=bits, stages=st_n, codebook_codomain="int8", dyadic_default=True, scale_fmt=ScaleFmt.BLK64_FP16)
     elif "lut4" in key: core = ATOM_LUT4_16
     elif "rvq" in key: core = ATOM_RVQ_27B
-    elif key.startswith("mr") and "_" in key and "x" in key.split("_", 1)[0]:
-        mr_head, mr_tail = key.split("_", 1)
+    elif (
+        (mr_key := (key.split("_", 1)[1] if key.startswith(("had64_", "fwht64_", "had_")) else key)).startswith("mr")
+        and "_" in mr_key and "x" in mr_key.split("_", 1)[0]
+    ):
+        mr_head, mr_tail = mr_key.split("_", 1)
         rp_s, cp_s = mr_head[2:].split("x", 1)
         if not (rp_s.isdigit() and cp_s.isdigit()):
             raise ValueError(f"Invalid mixed-radix codec specification: {name!r}")

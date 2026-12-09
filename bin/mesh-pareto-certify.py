@@ -485,11 +485,11 @@ def _build_ir_and_reference(
         _add_val(out_nm, sh)
         numel = math.prod(sh)
         ew_op = {
-            nir.MG_EW_ADD: alg.PointwiseOp(alg.ScalarBinary("add", alg.ScalarVar("a"), alg.ScalarVar("b")), ("a", "b")),
-            nir.MG_EW_MUL: alg.PointwiseOp(alg.ScalarBinary("mul", alg.ScalarVar("a"), alg.ScalarVar("b")), ("a", "b")),
-            nir.MG_EW_SILU: alg.PointwiseOp(alg.ScalarUnary("silu", alg.ScalarVar("x")), ("x",)),
-            nir.MG_EW_GELU: alg.PointwiseOp(alg.ScalarUnary("gelu", alg.ScalarVar("x")), ("x",)),
-            nir.MG_EW_RELU: alg.PointwiseOp(alg.ScalarUnary("relu", alg.ScalarVar("x")), ("x",)),
+            nir.MG_EW_ADD: alg.PointwiseOp(expr=alg.scalar_expr_from_op("add")),
+            nir.MG_EW_MUL: alg.PointwiseOp(expr=alg.scalar_expr_from_op("mul")),
+            nir.MG_EW_SILU: alg.PointwiseOp(expr=alg.scalar_expr_from_op("silu")),
+            nir.MG_EW_GELU: alg.PointwiseOp(expr=alg.scalar_expr_from_op("gelu")),
+            nir.MG_EW_RELU: alg.PointwiseOp(expr=alg.scalar_expr_from_op("relu")),
         }[sub_op]
         nodes.append(
             nir.IRNode(
@@ -556,7 +556,7 @@ def _build_ir_and_reference(
                             "tp_size": W,
                             "wire_codec": "bf16",
                         },
-                        op=alg.TransferOp(collective_kind="allreduce", monoid_kind="c0_sum", world_size=W),
+                        op=alg.TransferOp(collective_kind="allreduce"),
                     )
                 )
             ref = x.float() @ w0.float().T

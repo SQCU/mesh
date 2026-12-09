@@ -1309,7 +1309,12 @@ def pack_weights_for_solved_graph(solved: SolvedTileGraph, state_dict: Mapping[s
             tsoff, sc_cnt, eff_label = None, 0, st.codec_label
             s_offsets: tuple[tuple[str, int, int], ...] = ()
             if cexpr is not None and not is_plain_atom and w_raw.ndim == 2 and sh[1] >= 64 and (sh[1] % 64) == 0:
-                use_per_row_i8 = any(ename in op.in_edges and op.plan is not None and str(op.plan.exec_codomain).strip().lower() in ("i8", "int8", "mpp_i8") for op in solved.ops)
+                use_per_row_i8 = any(
+                    ename in op.in_edges and op.plan is not None
+                    and str(op.plan.exec_codomain).strip().lower() in ("i8", "int8", "mpp_i8")
+                    and getattr(op.lowering_isa, "value", str(op.lowering_isa)) == "apple_nax"
+                    for op in solved.ops
+                )
                 pt, s_offsets = pack_codec_streams_for_micro_ir(w_raw, cexpr, align_bytes=EDGE_BUFFER_ALIGN_BYTES, absorb_fwht64=True, per_row_i8=use_per_row_i8)
                 pb, sdt, did_fwht, eff_label = int(pt.numel()), cexpr.label(), bool(is_had), cexpr.label()
                 if did_fwht: fwht_edges.append(ename)

@@ -1007,6 +1007,15 @@ def _emit_nax_pipelined_tg_strata(
                     gep_lines.append(f"  %{utag}_p_{sp.name} = getelementptr inbounds {ir_ty}, {ir_ty} addrspace(1)* %{anm}, i64 %{utag}_nr64")
                 elif sp.role in ("lut", "global_scale", "diag"):
                     gep_lines.append(f"  %{utag}_p_{sp.name} = getelementptr inbounds {ir_ty}, {ir_ty} addrspace(1)* %{anm}, i64 0")
+                elif int(getattr(sp, "row_pack_stride", 1)) > 1:
+                    rps = int(sp.row_pack_stride)
+                    gep_lines.append(
+                        f"  %{utag}_{sp.name}_nrp = udiv i64 %{utag}_nr64, {rps}\n"
+                        f"  %{utag}_{sp.name}_rbp = mul nuw i64 %{utag}_{sp.name}_nrp, {nkb}\n"
+                        f"  %{utag}_{sp.name}_fbp = add nuw i64 %{utag}_{sp.name}_rbp, %{utag}_kb64\n"
+                        f"  %{utag}_{sp.name}_o = mul nuw i64 %{utag}_{sp.name}_fbp, {max(1, int(sp.block_bytes) // eb)}\n"
+                        f"  %{utag}_p_{sp.name} = getelementptr inbounds {ir_ty}, {ir_ty} addrspace(1)* %{anm}, i64 %{utag}_{sp.name}_o"
+                    )
                 else:
                     gep_lines.append(f"  %{utag}_{sp.name}_o = mul nuw i64 %{utag}_fb, {max(1, int(sp.block_bytes) // eb)}\n  %{utag}_p_{sp.name} = getelementptr inbounds {ir_ty}, {ir_ty} addrspace(1)* %{anm}, i64 %{utag}_{sp.name}_o")
                 buf_map[sp.name], buf_types[sp.name] = f"%{utag}_p_{sp.name}", ir_ty
@@ -1019,7 +1028,7 @@ def _emit_nax_pipelined_tg_strata(
             ssa_txt = emit_codec_air_ssa(
                 micro, prefix=f"{utag}_d", tg_lut_bufs=tg_lut_map, target_atom=("i8" if is_i8 else "bf16"),
                 defer_row_scale=is_i8, defer_blk_scale=is_i8, buf_map=buf_map, buf_types=buf_types,
-                inv_row_scale_var=inv_var,
+                inv_row_scale_var=inv_var, row_var=f"%{utag}_nrow",
             )
             pack_store = (
                 f"  %{utag}_v0 = insertelement <2 x i8> undef, i8 %{utag}_d_out_i8a, i64 0\n  %{utag}_v1 = insertelement <2 x i8> %{utag}_v0, i8 %{utag}_d_out_i8b, i64 1\n"

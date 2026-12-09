@@ -34,7 +34,7 @@ _C_DTYPE: dict[str, str] = {"u8": "uint8_t", "i8": "int8_t", "u16": "uint16_t", 
 # 1. Immutable Typed Micro-IR AST
 @dataclass(frozen=True)
 class BufferSpec:
-    name: str; dtype: str; role: str; block_bytes: int; is_scalar: bool = False; read_only: bool = True
+    name: str; dtype: str; role: str; block_bytes: int; is_scalar: bool = False; read_only: bool = True; row_pack_stride: int = 1
 
 @dataclass(frozen=True)
 class LoadBitsOp:
@@ -46,7 +46,7 @@ class DequantAtomOp:
     output_codomain: Literal["f32", "i8"] = "f32"; rvq_stages: int = 1; lattice_coset: str | None = None
     coset_buf: str | None = None; entropy_wrap: str | None = None; rans_words_buf: str | None = None
     rans_lut_buf: str | None = None; rans_state_buf: str | None = None; rans_count_buf: str | None = None; mealy_alpha_idx: int = 4
-    group_dim: int = 1
+    group_dim: int = 1; mr_col_pack: int = 1; mr_base_w: int = 1
 
 @dataclass(frozen=True)
 class ScaleApplyOp:
@@ -266,11 +266,12 @@ class _LowerBuilder:
             return sv_lr
         if isinstance(expr, MixedRadixPack):
             dn, rb, rv, dv, sv = f"{pfx}data", f"{pfx}rscale", self.next_ssa("mr_bits"), self.next_ssa("mr_deq"), self.next_ssa("mr_sc")
-            self.add_input(BufferSpec(dn, "i8", "payload", 64))
+            cp, bw = max(1, int(expr.col_pack)), max(1, int(expr.base_w))
+            self.add_input(BufferSpec(dn, "i8", "payload", 64, row_pack_stride=cp))
             self.add_input(BufferSpec(rb, "f32", "row_scale", 4))
             self.ops.extend([
                 LoadBitsOp(rv, dn, 8, "byte", 64, signed=True, stratum=pfx.rstrip("_")),
-                DequantAtomOp(dv, rv, "MIXED_RADIX_I8", None, 0, 0, "i8"),
+                DequantAtomOp(dv, rv, "MIXED_RADIX_I8", None, 0, 0, "i8", mr_col_pack=cp, mr_base_w=bw),
                 ScaleApplyOp(sv, dv, None, "none", 64, rb, "row_f32"),
             ])
             return sv
@@ -671,7 +672,7 @@ class AirSsaBackend:
         defer_row_scale: bool = False, defer_blk_scale: bool = False, coherent: bool = False,
         lane_var: str = "%lane", in_pair: tuple[str, str] = ("%in_pair_a", "%in_pair_b"),
         buf_map: Mapping[str, str] | None = None, buf_types: Mapping[str, str] | None = None,
-        inv_row_scale_var: str | None = None,
+        inv_row_scale_var: str | None = None, row_var: str | None = None,
     ) -> None:
         self.codomain, self.tg_lut_bufs = codomain, (dict(tg_lut_bufs) if tg_lut_bufs else {})
         self.defer_row_scale, self.defer_blk_scale = bool(defer_row_scale), bool(defer_blk_scale)
@@ -679,6 +680,7 @@ class AirSsaBackend:
         self.buf_map: dict[str, str] = dict(buf_map) if buf_map else {}
         self.buf_types: dict[str, str] = dict(buf_types) if buf_types else {}
         self.inv_row_scale_var: str | None = inv_row_scale_var
+        self.row_var: str | None = row_var
         self._spec_ty: dict[str, str] = {}
 
     def _ptr_as(self, buf_name: str, target_ty: str, tag: str, out: list[str]) -> str:
@@ -933,6 +935,37 @@ class AirSsaBackend:
         if ak == "ZERO": out.append(f"  {va} = fadd fast float 0.000000e+00, 0.000000e+00\n  {vb} = fadd fast float 0.000000e+00, 0.000000e+00")
         elif ak == "NVFP4": out.append(_air_e2m1(sa, va, f"{q}_a") + "\n" + _air_e2m1(sb, vb, f"{q}_b"))
         elif ak == "MXFP8": out.append(_air_e4m3(sa, va, f"{q}_a") + "\n" + _air_e4m3(sb, vb, f"{q}_b"))
+        elif ak == "MIXED_RADIX_I8" and int(op.mr_col_pack) > 1 and int(op.mr_base_w) > 1 and self.row_var is not None:
+            mr_cp, mr_bw = int(op.mr_col_pack), int(op.mr_base_w)
+            h_bw, h_inv = _air_f32_hex(float(mr_bw)), _air_f32_hex(1.0 / float(mr_bw))
+            out.append(f"  %{q}_mrl = urem i32 {self.row_var}, {mr_cp}")
+            for i, s, v in ((0, sa, va), (1, sb, vb)):
+                out.append(
+                    f"  %{q}_s{i} = shl i32 {s}, 24\n  %{q}_x{i} = ashr i32 %{q}_s{i}, 24\n"
+                    f"  %{q}_r{i}_0 = sitofp i32 %{q}_x{i} to float"
+                )
+                acc_v = "0.000000e+00"
+                for lane in range(mr_cp):
+                    rem_v = f"%{q}_r{i}_{lane}"
+                    if lane < mr_cp - 1:
+                        out.append(
+                            f"  %{q}_sc{i}_{lane} = fmul fast float {rem_v}, {h_inv}\n"
+                            f"  %{q}_r{i}_{lane + 1} = call fast float @air.fast_rint.f32(float %{q}_sc{i}_{lane})\n"
+                            f"  %{q}_p{i}_{lane} = fmul fast float %{q}_r{i}_{lane + 1}, {h_bw}\n"
+                            f"  %{q}_d{i}_{lane} = fsub fast float {rem_v}, %{q}_p{i}_{lane}"
+                        )
+                        dv_l = f"%{q}_d{i}_{lane}"
+                    else:
+                        dv_l = rem_v
+                    if lane == 0:
+                        acc_v = dv_l
+                    else:
+                        dst_l = v if lane == mr_cp - 1 else f"%{q}_sel{i}_{lane}"
+                        out.append(
+                            f"  %{q}_eq{i}_{lane} = icmp eq i32 %{q}_mrl, {lane}\n"
+                            f"  {dst_l} = select i1 %{q}_eq{i}_{lane}, float {dv_l}, float {acc_v}"
+                        )
+                        acc_v = dst_l
         elif ak in ("INT8", "MIXED_RADIX_I8", "INT4"):
             sh = 28 if ak == "INT4" else 24
             for i, s, v in ((0, sa, va), (1, sb, vb)): out.append(f"  %{q}_s{i} = shl i32 {s}, {sh}\n  %{q}_x{i} = ashr i32 %{q}_s{i}, {sh}\n  {v} = sitofp i32 %{q}_x{i} to float")
@@ -1785,11 +1818,12 @@ def emit_codec_air_ssa(
     buf_map: Mapping[str, str] | None = None,
     buf_types: Mapping[str, str] | None = None,
     inv_row_scale_var: str | None = None,
+    row_var: str | None = None,
 ) -> str:
     if target_atom == "i8":
-        return CodecMicroEmitter(AirSsaBackend("i8", tg_lut_bufs=tg_lut_bufs, defer_row_scale=defer_row_scale, defer_blk_scale=defer_blk_scale, coherent=coherent, lane_var=lane_var, in_pair=in_pair, buf_map=buf_map, buf_types=buf_types, inv_row_scale_var=inv_row_scale_var)).emit(prog, prefix)
+        return CodecMicroEmitter(AirSsaBackend("i8", tg_lut_bufs=tg_lut_bufs, defer_row_scale=defer_row_scale, defer_blk_scale=defer_blk_scale, coherent=coherent, lane_var=lane_var, in_pair=in_pair, buf_map=buf_map, buf_types=buf_types, inv_row_scale_var=inv_row_scale_var, row_var=row_var)).emit(prog, prefix)
     if target_atom in ("bf16", "f32"):
-        return CodecMicroEmitter(AirSsaBackend("f32", tg_lut_bufs=tg_lut_bufs, coherent=coherent, lane_var=lane_var, in_pair=in_pair, buf_map=buf_map, buf_types=buf_types)).emit(prog, prefix)
+        return CodecMicroEmitter(AirSsaBackend("f32", tg_lut_bufs=tg_lut_bufs, coherent=coherent, lane_var=lane_var, in_pair=in_pair, buf_map=buf_map, buf_types=buf_types, row_var=row_var)).emit(prog, prefix)
     raise ValueError(f"Unsupported target_atom={target_atom!r}; expected 'bf16', 'f32', or 'i8'")
 
 
