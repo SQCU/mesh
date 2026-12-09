@@ -152,83 +152,70 @@ def _emit_apple_nax_contract(prog: TileMonoidProgram, plan: ParetoTilePlan, node
     extra_md: tuple[tuple[str, Any], ...] = (("direct_ring_publish", True),) if pub_mode else ()
 
     eff_wc = prog.weight_codec if prog.weight_codec is not None else (lift_domain_to_codec_expr(prog.inputs[1].domain) if len(prog.inputs) >= 2 else None)
+    if eff_wc is None:
+        raise ValueError(f"APPLE_NAX({prog.name!r}): contraction has no weight codec or RHS domain")
     ta = prog.op.trans_a if isinstance(prog.op, ContractOp) else bool(meta.get("trans_a", False))
     tb = prog.op.trans_b if isinstance(prog.op, ContractOp) else bool(meta.get("trans_b", True))
     tsfx = f"_t{int(ta)}{int(tb)}" if (ta or not tb) else ""
-    if eff_wc is not None:
-        if splits > 1:
-            raise ValueError(f"APPLE_NAX with weight_codec does not accept split_factor={splits}")
-        skip_fwht, exec_cd = bool(meta.get("skip_fwht", False)), str(plan.exec_codomain).strip().lower()
-        cb_s, cb_g = int(getattr(plan, "codebook_space_s", 0)), int(getattr(plan, "codebook_group_dim", 1))
-        tspec = lower_codec_to_transducer(eff_wc, int(prog.k), node, skip_fwht=skip_fwht)
-        if (not is_sparse_moe) and str(plan.exec_mode) == "codebook_space" and cb_s > 0:
-            spec = mb.emit_nax_codebook_space_gemm(f"air_nax_cb{cb_s}g{cb_g}_{prog.name}_{bm}x{bn}_sg{nsg}{f'_sm{smb}' if smb > 0 else ''}{sfx}", K=int(prog.k), N=int(prog.n), S=cb_s, G=cb_g, BM=bm, BN=bn, nsg=nsg, M_exact=int(prog.m), skip_mask_block=smb, epilogue_spec=ep_spec, plan=plan, sram_budget_bytes=sram_b)
-            extra_md = (("dyn_args", tuple(spec.dyn_args)), ("fast_mma_image", f"codebook_space:S={cb_s}:G={cb_g}")) + extra_md
-        elif (not is_sparse_moe) and tspec.ozaki_spec is not None and exec_cd in ("i8", "int8", "mpp_i8"):
-            oz = tspec.ozaki_spec
-            spec = mb.emit_nax_ozaki_crt_gemm(
-                f"air_nax_oz3_p{oz.phase_bits}_m{len(oz.moduli)}_{prog.name}_{bm}x{bn}_sg{nsg}{sfx}",
-                K=int(prog.k), N=int(prog.n), BM=bm, BN=bn,
-                moduli=tuple(int(m) for m in oz.moduli), phase_bits=int(oz.phase_bits),
-                nsg=nsg, M_exact=int(prog.m), epilogue_spec=ep_spec, plan=plan,
-            )
-            extra_md = (("dyn_args", tuple(spec.dyn_args)), ("fast_mma_image", f"ozaki3:p{oz.phase_bits}:m{len(oz.moduli)}")) + extra_md
-        elif exec_cd in ("i8", "int8", "mpp_i8") and "i8" in tspec.legal_codomains:
-            k_hi, mr = int(tspec.k_hi), tspec.radix_spec
-            is_direct_hw = (mr is not None) or tspec.direct_hw_i8 or tspec.direct_hw_i4
-            lo_base_idx = len(tspec.hi_strata)
-            nax_st = None if is_direct_hw else (
-                tuple((s.k_start, s.k_len, s.micro, s.stream_prefix or f"w_s{lo_base_idx + si}_") for si, s in enumerate(tspec.lo_strata))
-                if len(tspec.strata) >= 2 else ((k_hi, int(prog.k) - k_hi, tspec.lo_strata[0].micro, "w_"),)
-            )
-            mr_strata_arg = (
-                tuple(
-                    (
-                        int(st.k_start), int(st.k_len),
-                        f"{st.stream_prefix}data", f"{st.stream_prefix}rscale",
-                        int(st.radix_spec.base_a), int(st.radix_spec.base_w),
-                        int(st.radix_spec.k_window), str(st.gain_stream),
-                    )
-                    for st in tspec.mr_strata
+    if splits > 1:
+        raise ValueError(f"APPLE_NAX with weight_codec does not accept split_factor={splits}")
+    skip_fwht, exec_cd = bool(meta.get("skip_fwht", False)), str(plan.exec_codomain).strip().lower()
+    cb_s, cb_g = int(getattr(plan, "codebook_space_s", 0)), int(getattr(plan, "codebook_group_dim", 1))
+    tspec = lower_codec_to_transducer(eff_wc, int(prog.k), node, skip_fwht=skip_fwht)
+    if (not is_sparse_moe) and str(plan.exec_mode) == "codebook_space" and cb_s > 0:
+        spec = mb.emit_nax_codebook_space_gemm(f"air_nax_cb{cb_s}g{cb_g}_{prog.name}_{bm}x{bn}_sg{nsg}{f'_sm{smb}' if smb > 0 else ''}{sfx}", K=int(prog.k), N=int(prog.n), S=cb_s, G=cb_g, BM=bm, BN=bn, nsg=nsg, M_exact=int(prog.m), skip_mask_block=smb, epilogue_spec=ep_spec, plan=plan, sram_budget_bytes=sram_b)
+        extra_md = (("dyn_args", tuple(spec.dyn_args)), ("fast_mma_image", f"codebook_space:S={cb_s}:G={cb_g}")) + extra_md
+    elif (not is_sparse_moe) and tspec.ozaki_spec is not None and exec_cd in ("i8", "int8", "mpp_i8"):
+        oz = tspec.ozaki_spec
+        spec = mb.emit_nax_ozaki_crt_gemm(
+            f"air_nax_oz3_p{oz.phase_bits}_m{len(oz.moduli)}_{prog.name}_{bm}x{bn}_sg{nsg}{sfx}",
+            K=int(prog.k), N=int(prog.n), BM=bm, BN=bn,
+            moduli=tuple(int(m) for m in oz.moduli), phase_bits=int(oz.phase_bits),
+            nsg=nsg, M_exact=int(prog.m), epilogue_spec=ep_spec, plan=plan,
+        )
+        extra_md = (("dyn_args", tuple(spec.dyn_args)), ("fast_mma_image", f"ozaki3:p{oz.phase_bits}:m{len(oz.moduli)}")) + extra_md
+    elif exec_cd in ("i8", "int8", "mpp_i8") and "i8" in tspec.legal_codomains:
+        k_hi, mr = int(tspec.k_hi), tspec.radix_spec
+        is_direct_hw = (mr is not None) or tspec.direct_hw_i8 or tspec.direct_hw_i4
+        lo_base_idx = len(tspec.hi_strata)
+        nax_st = None if is_direct_hw else (
+            tuple((s.k_start, s.k_len, s.micro, s.stream_prefix or f"w_s{lo_base_idx + si}_") for si, s in enumerate(tspec.lo_strata))
+            if len(tspec.strata) >= 2 else ((k_hi, int(prog.k) - k_hi, tspec.lo_strata[0].micro, "w_"),)
+        )
+        mr_strata_arg = (
+            tuple(
+                (
+                    int(st.k_start), int(st.k_len),
+                    f"{st.stream_prefix}data", f"{st.stream_prefix}rscale",
+                    int(st.radix_spec.base_a), int(st.radix_spec.base_w),
+                    int(st.radix_spec.k_window), str(st.gain_stream),
                 )
-                if (mr is not None and len(tspec.mr_strata) > 1) else None
+                for st in tspec.mr_strata
             )
-            ms_tag = f"_ms{len(mr_strata_arg)}" if mr_strata_arg is not None else ""
-            spec = mb.emit_nax_composed_gemm(
-                f"air_nax_i8_{'mr_' + mr.pack_mode + ms_tag if mr is not None else ('hw' if is_direct_hw else 'pipe')}_hi{k_hi}_{prog.name}_{bm}x{bn}_sg{nsg}{f'_sm{smb}' if smb > 0 else ''}{tsfx}{sfx}",
-                K=int(prog.k), N=int(prog.n), BM=bm, BN=bn,
-                atom_a="i8", atom_b=("i4" if tspec.direct_hw_i4 else "i8"),
-                strata=nax_st, k_hi=k_hi, nsg=nsg,
-                bk_step=(None if is_direct_hw else int(plan.bk)),
-                pack_mode=(mr.pack_mode if mr is not None else "1x1"),
-                base_a=(mr.base_a if mr is not None else 1),
-                base_w=(mr.base_w if mr is not None else 64),
-                K_win=(mr.k_window if mr is not None else None),
-                M_exact=int(prog.m), trans_a=ta, trans_b=tb, epilogue_spec=ep_spec, pub_mode=pub_mode, publish_wire_codec=pwc,
-                plan=plan, sram_budget_bytes=sram_b, spec_kind="air_dyn",
-                buf_names=({"A_hi": "A_hi", "W_hi": "W_hi", "A_lo": "X", "W_data": "W_pk", "sA": "SX", "sW": "SW", "O": "Y"} if mr is not None else None),
-                use_coop_store=(False if mr is not None else None),
-                skip_mask_block=(smb if is_direct_hw else 0),
-                mr_strata=mr_strata_arg, **sp_kw,
-            )
-            if mr is not None:
-                extra_md = (("logical_bm", bm * int(mr.row_pack)), ("logical_bn", bn * int(mr.col_pack))) + extra_md
-            extra_md = (("dyn_args", tuple(spec.dyn_args)), ("fast_mma_image", f"int8@int8:{'mr_' + mr.pack_mode if mr is not None else 'pipe'}:hi{k_hi}")) + extra_md
-        elif tspec.is_direct_bf16:
-            k_kind = "air_dyn" if (pub_mode or smb > 0 or is_sparse_moe) else "gemm_bf16"
-            spec = mb.emit_nax_composed_gemm(f"air_nax_gemm_{prog.name}_{bm}x{bn}_sg{nsg}{f'_sm{smb}' if smb > 0 else ''}{tsfx}{sfx}", K=int(prog.k), N=int(prog.n), BM=bm, BN=bn, atom_a="bf16", atom_b="bf16", nsg=nsg, M_exact=int(prog.m), trans_a=ta, trans_b=tb, pub_mode=pub_mode, publish_wire_codec=pwc, epilogue_spec=ep_spec, plan=plan, sram_budget_bytes=sram_b, spec_kind=k_kind, buf_names={"A_lo": "X", "W_data": "W", "O": "Y"}, skip_mask_block=smb, **sp_kw)
-            if is_sparse_moe:
-                extra_md = (("dyn_args", tuple(spec.dyn_args)),) + extra_md
-        else:
-            if tspec.ozaki_spec is not None or tspec.radix_spec is not None or "bf16" not in tspec.legal_codomains:
-                raise ValueError(f"APPLE_NAX({prog.name!r}): illegal exec_codomain={exec_cd!r} for codec {eff_wc.label()!r} (legal={tspec.legal_codomains!r}); BF16 fallback forbidden")
-            nax_st = (
-                tuple((s.k_start, s.k_len, s.micro, s.stream_prefix or f"w_s{si}_") for si, s in enumerate(tspec.strata))
-                if len(tspec.strata) >= 2 else ((0, int(prog.k), tspec.strata[0].micro, "w_"),)
-            )
-            spec = mb.emit_nax_composed_gemm(f"air_nax_bf16_pipe_{prog.name}_{bm}x{bn}_sg{nsg}{tsfx}{sfx}", K=int(prog.k), N=int(prog.n), BM=bm, BN=bn, atom_a="bf16", atom_b="bf16", strata=nax_st, nsg=nsg, bk_step=int(plan.bk), sram_budget_bytes=sram_b, plan=plan, M_exact=int(prog.m), trans_a=ta, trans_b=tb, pub_mode=pub_mode, publish_wire_codec=pwc, epilogue_spec=ep_spec, spec_kind="air_dyn", buf_names={"A_lo": "X", "O": "Y"}, **sp_kw)
-            extra_md = (("dyn_args", tuple(spec.dyn_args)),) + extra_md
-    else:
+            if (mr is not None and len(tspec.mr_strata) > 1) else None
+        )
+        ms_tag = f"_ms{len(mr_strata_arg)}" if mr_strata_arg is not None else ""
+        spec = mb.emit_nax_composed_gemm(
+            f"air_nax_i8_{'mr_' + mr.pack_mode + ms_tag if mr is not None else ('hw' if is_direct_hw else 'pipe')}_hi{k_hi}_{prog.name}_{bm}x{bn}_sg{nsg}{f'_sm{smb}' if smb > 0 else ''}{tsfx}{sfx}",
+            K=int(prog.k), N=int(prog.n), BM=bm, BN=bn,
+            atom_a="i8", atom_b=("i4" if tspec.direct_hw_i4 else "i8"),
+            strata=nax_st, k_hi=k_hi, nsg=nsg,
+            bk_step=(None if is_direct_hw else int(plan.bk)),
+            pack_mode=(mr.pack_mode if mr is not None else "1x1"),
+            base_a=(mr.base_a if mr is not None else 1),
+            base_w=(mr.base_w if mr is not None else 64),
+            K_win=(mr.k_window if mr is not None else None),
+            M_exact=int(prog.m), trans_a=ta, trans_b=tb, epilogue_spec=ep_spec, pub_mode=pub_mode, publish_wire_codec=pwc,
+            plan=plan, sram_budget_bytes=sram_b, spec_kind="air_dyn",
+            buf_names=({"A_hi": "A_hi", "W_hi": "W_hi", "A_lo": "X", "W_data": "W_pk", "sA": "SX", "sW": "SW", "O": "Y"} if mr is not None else None),
+            use_coop_store=(False if mr is not None else None),
+            skip_mask_block=(smb if is_direct_hw else 0),
+            mr_strata=mr_strata_arg, **sp_kw,
+        )
+        if mr is not None:
+            extra_md = (("logical_bm", bm * int(mr.row_pack)), ("logical_bn", bn * int(mr.col_pack))) + extra_md
+        extra_md = (("dyn_args", tuple(spec.dyn_args)), ("fast_mma_image", f"int8@int8:{'mr_' + mr.pack_mode if mr is not None else 'pipe'}:hi{k_hi}")) + extra_md
+    elif tspec.is_direct_bf16 or tspec.is_direct_f32:
         a_atom, b_atom = _nax_atom(prog.inputs[0].primary_atom), _nax_atom(prog.inputs[1].primary_atom)
         if a_atom == "i8" or b_atom == "i8":
             raise ValueError(f"APPLE_NAX({prog.name!r}): forbidden bare dense INT8 materialization across all tiles")
@@ -236,6 +223,15 @@ def _emit_apple_nax_contract(prog: TileMonoidProgram, plan: ParetoTilePlan, node
         spec = mb.emit_nax_composed_gemm(f"air_nax_gemm_{prog.name}_{bm}x{bn}_sg{nsg}{f'_sm{smb}' if smb > 0 else ''}{tsfx}{sfx}", K=int(prog.k), N=int(prog.n), BM=bm, BN=bn, atom_a=a_atom, atom_b=b_atom, nsg=nsg, M_exact=int(prog.m), trans_a=ta, trans_b=tb, pub_mode=pub_mode, publish_wire_codec=pwc, epilogue_spec=ep_spec, plan=plan, sram_budget_bytes=sram_b, spec_kind=k_kind, buf_names={"A_lo": "X", "W_data": "W", "sA": "SX", "sW": "SW", "O": "Y"}, skip_mask_block=smb, **sp_kw)
         if is_sparse_moe:
             extra_md = (("dyn_args", tuple(spec.dyn_args)),) + extra_md
+    else:
+        if tspec.ozaki_spec is not None or tspec.radix_spec is not None or "bf16" not in tspec.legal_codomains:
+            raise ValueError(f"APPLE_NAX({prog.name!r}): illegal exec_codomain={exec_cd!r} for codec {eff_wc.label()!r} (legal={tspec.legal_codomains!r}); BF16 fallback forbidden")
+        nax_st = (
+            tuple((s.k_start, s.k_len, s.micro, s.stream_prefix or f"w_s{si}_") for si, s in enumerate(tspec.strata))
+            if len(tspec.strata) >= 2 else ((0, int(prog.k), tspec.strata[0].micro, "w_"),)
+        )
+        spec = mb.emit_nax_composed_gemm(f"air_nax_bf16_pipe_{prog.name}_{bm}x{bn}_sg{nsg}{tsfx}{sfx}", K=int(prog.k), N=int(prog.n), BM=bm, BN=bn, atom_a="bf16", atom_b="bf16", strata=nax_st, nsg=nsg, bk_step=int(plan.bk), sram_budget_bytes=sram_b, plan=plan, M_exact=int(prog.m), trans_a=ta, trans_b=tb, pub_mode=pub_mode, publish_wire_codec=pwc, epilogue_spec=ep_spec, spec_kind="air_dyn", buf_names={"A_lo": "X", "O": "Y"}, **sp_kw)
+        extra_md = (("dyn_args", tuple(spec.dyn_args)),) + extra_md
     cdiv = lambda a, d: (int(a) + int(d) - 1) // max(1, int(d))
     emd0 = dict(extra_md)
     eff_bm, eff_bn = int(emd0.get("logical_bm", bm)), int(emd0.get("logical_bn", bn))

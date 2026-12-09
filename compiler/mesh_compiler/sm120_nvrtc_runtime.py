@@ -116,42 +116,40 @@ def plan_sm120_cta_lut_preload(
         overrides[spec.name] = svar; used += aligned
     if used > 0: lines.append(f"{indent}__syncthreads();"); features.append(f"sram_lut_preload:{used}B")
     return lines, overrides, used, features
-_UNARY_EP_EXPRS: dict[str, str] = {
-    "silu": "{v} / (1.0f + expf(-{v}))",
-    "gelu": "0.5f * {v} * (1.0f + tanhf(0.7978845608f * ({v} + 0.044715f * {v} * {v} * {v})))",
-    "relu": "fmaxf({v}, 0.0f)",
-    "tanh": "tanhf({v})",
-}
+def _scalar_expr_free_vars(ex: Any) -> set[str]:
+    from .algebra import ScalarBinary, ScalarSelect, ScalarUnary, ScalarVar
+    if isinstance(ex, ScalarVar): return {ex.name}
+    if isinstance(ex, ScalarUnary): return _scalar_expr_free_vars(ex.x)
+    if isinstance(ex, ScalarBinary): return _scalar_expr_free_vars(ex.a) | _scalar_expr_free_vars(ex.b)
+    if isinstance(ex, ScalarSelect): return _scalar_expr_free_vars(ex.lhs) | _scalar_expr_free_vars(ex.rhs) | _scalar_expr_free_vars(ex.t_val) | _scalar_expr_free_vars(ex.f_val)
+    return set()
+
+
 def emit_scalar_epilogue_ops(
     var: str, ep_ops: Sequence[Any], *, col_expr: str, out_idx_expr: str, res_is_bf16: bool, indent: str = "    ",
 ) -> tuple[list[str], list[tuple[str, str, str]], list[str]]:
+    from .algebra import ScalarVar
+    from .sm120_jit_codegen import _emit_scalar_expr_cuda
     stmts, extra_params, features, seen = [], [], [], set()
     for op in ep_ops:
-        pd, k = op.param_dict(), op.kind
-        if k == "scale":
-            alpha = float(pd.get("alpha", pd.get("value", 1.0)))
-            if alpha != 1.0: stmts.append(f"{indent}{var} *= {fmt_f32(alpha)};"); features.append(f"ep:scale({alpha:g})")
-        elif k == "bias":
-            if "bias" not in seen: extra_params.append(("const float* __restrict__ bias", "bias", "ptr")); seen.add("bias")
-            stmts.append(f"{indent}{var} += bias[{col_expr}];"); features.append("ep:bias")
-        elif k == "softcap":
-            cap = float(pd.get("cap", pd.get("softcap", pd.get("value", 0.0))))
-            if cap > 0.0: stmts.append(f"{indent}{var} = {fmt_f32(cap)} * tanhf({var} * {fmt_f32(1.0 / cap)});"); features.append(f"ep:softcap({cap:g})")
-        elif k in _UNARY_EP_EXPRS:
-            stmts.append(f"{indent}{var} = {_UNARY_EP_EXPRS[k].format(v=var)};"); features.append(f"ep:{k}")
-        elif k == "residual_add":
-            beta = float(pd.get("beta", pd.get("value", 1.0)))
+        if op.is_block_transform:
+            features.append(f"ep:{op.kind}")
+            continue
+        ex = op.resolved_scalar_expr()
+        if ex is None or ex == ScalarVar("x"):
+            continue
+        fvs = _scalar_expr_free_vars(ex)
+        env: dict[str, str] = {"x": var}
+        if "bias" in fvs:
+            if "bias" not in seen:
+                extra_params.append(("const float* __restrict__ bias", "bias", "ptr")); seen.add("bias")
+            env["bias"] = f"bias[{col_expr}]"
+        if "residual" in fvs:
             if "residual" not in seen:
                 extra_params.append((f"const {'uint16_t' if res_is_bf16 else 'float'}* __restrict__ residual", "residual", "ptr")); seen.add("residual")
-            rex = f"bf16_to_f32(residual[{out_idx_expr}])" if res_is_bf16 else f"residual[{out_idx_expr}]"
-            stmts.append(f"{indent}{var} += {rex};" if beta == 1.0 else f"{indent}{var} = fmaf({fmt_f32(beta)}, {rex}, {var});")
-            features.append(f"ep:residual_add({beta:g})")
-        elif k == "scalar_expr":
-            ex = pd.get("expr")
-            if ex is not None:
-                from .sm120_jit_codegen import _emit_scalar_expr_cuda
-                stmts.append(f"{indent}{var} = {_emit_scalar_expr_cuda(ex, {'x': var})};"); features.append("ep:scalar_expr")
-        elif k == "fwht64": features.append("ep:fwht64")
+            env["residual"] = f"bf16_to_f32(residual[{out_idx_expr}])" if res_is_bf16 else f"residual[{out_idx_expr}]"
+        stmts.append(f"{indent}{var} = {_emit_scalar_expr_cuda(ex, env)};")
+        features.append(f"ep:{op.kind}")
     return stmts, extra_params, features
 
 # ---- Canonical Shared CUDA Header (AOT .cu & NVRTC JIT consume identical csrc/sm120_monoid_common.cuh) ----

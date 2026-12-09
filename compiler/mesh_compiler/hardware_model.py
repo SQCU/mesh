@@ -44,7 +44,7 @@ class HwOperand(str, Enum):
 class MmaUnitSpec:
     operand: HwOperand; tile_m: int; tile_n: int; tile_k: int; ops_per_cycle: float
     accum_operand: HwOperand = HwOperand.F32; acc_bits: int = 32; supports_tg_operand: bool = True
-    supports_online_input_quant: bool = False; online_input_quant_ops: float = 0.0
+    supports_online_input_quant: bool = False; online_input_quant_ops: float = 0.0; concurrent_with_alu: bool = True
     to_dict = _dc_to_dict
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> MmaUnitSpec: return _dc_from_dict(cls, data)
@@ -59,7 +59,7 @@ class ComputeUnitArch:
     mma_units: tuple[MmaUnitSpec, ...]
     reg_word_bytes: int = 4; uniform_reg_count: int = 64; clock_ghz: float = 1.60
     sram_latency_cycles: int = 4; l1_latency_ns: float = 12.0; mma_latency_cycles: int = 16; barrier_latency_cycles: int = 32
-    supports_hw_oob_zero: bool = False
+    supports_hw_oob_zero: bool = False; explicit_smem_staging: bool = False
     to_dict = _dc_to_dict
     usable_sram_bytes = property(lambda self: max(0, self.sram_bytes - self.reserved_sram_bytes))
     reg_file_words = property(lambda self: self.reg_file_bytes // max(1, self.reg_word_bytes))
@@ -75,7 +75,7 @@ class ComputeUnitArch:
 class DieArch:
     cu: ComputeUnitArch; cus_per_die: int; subdivisions: int; l2_partitions: int; l2_bytes: int; l2_bw_gbs: float
     coherence_line_bytes: int; dram_bytes: int; dram_bw_gbs: float; clock_ghz: float
-    memory_model: str = "unified_zero_copy"; host_dma_bw_gbs: float = 0.0; l2_latency_ns: float = 28.0
+    memory_model: str = "unified_zero_copy"; host_dma_bw_gbs: float = 0.0; l2_latency_ns: float = 28.0; l2_compute_overlap: bool = True
     slc_bytes: int = 0; slc_bw_gbs: float = 0.0; slc_latency_ns: float = 42.0; dram_latency_ns: float = 95.0
     p_cores: int = 0; e_cores: int = 0; cpu_clock_ghz: float = 4.0
     cpu_l1d_bytes: int = 131072; cpu_l1d_latency_ns: float = 1.0; cpu_l2_bytes: int = 16777216; cpu_l2_latency_ns: float = 5.0

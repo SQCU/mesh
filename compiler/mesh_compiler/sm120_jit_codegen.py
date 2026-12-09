@@ -15,7 +15,7 @@ from .algebra import (
     ALG_C0_COMM, ALG_C1_LIFTED, ALG_C2_INTERVAL, ONLINE_LSE_COMBINE_IR, WELFORD_COMBINE_IR,
     FrameCastOp, MonoidCombineIR, PointwiseOp, RowFoldOp,
     ScalarBinary, ScalarConst, ScalarExpr, ScalarSelect, ScalarUnary, ScalarVar, ScanOp,
-    classify_monoid_algebra, tile_op_label,
+    classify_monoid_algebra, scalar_expr_from_op, scalar_expr_unary_activation, tile_op_label,
 )
 from .basis_gauge_types import (
     IndirectMode,
@@ -56,24 +56,53 @@ from .tile_monoid_ir import (
 )
 from .vreg_verifier import KernelLaunchContract
 
-_SCALAR_EPILOGUE_KINDS = frozenset({"scale", "bias", "softcap", "silu", "gelu", "relu", "tanh", "residual_add", "scalar_expr"})
-_SUPPORTED_EPILOGUE_KINDS = _SCALAR_EPILOGUE_KINDS | frozenset({"fwht64", "ifwht64", "quant_i8", "quant_fp8"})
 _NOOP_KINDS = ("", "none", "id", "identity")
 
 
 @dataclass(frozen=True)
 class EpilogueOp:
-    """Composable post-fold epilogue operation fused directly into registers."""
+    """Composable post-fold epilogue operation compiled structurally via ``ScalarExpr`` or block transform."""
 
     kind: str
     params: tuple[tuple[str, Any], ...] = ()
 
-    def __post_init__(self) -> None:
-        if self.kind not in _SUPPORTED_EPILOGUE_KINDS:
-            raise ValueError(f"Unsupported epilogue op kind={self.kind!r}; expected one of {sorted(_SUPPORTED_EPILOGUE_KINDS)}")
-
     def param_dict(self) -> dict[str, Any]:
         return dict(self.params)
+
+    @property
+    def is_block_transform(self) -> bool:
+        return self.kind in ("fwht64", "ifwht64")
+
+    @property
+    def is_quantize(self) -> bool:
+        return self.kind.startswith("quant_")
+
+    @property
+    def is_scalar_register_op(self) -> bool:
+        return (not self.is_block_transform) and (not self.is_quantize)
+
+    def resolved_scalar_expr(self) -> ScalarExpr | None:
+        if not self.is_scalar_register_op:
+            return None
+        pd = self.param_dict()
+        if isinstance(pd.get("expr"), ScalarExpr):
+            return pd["expr"]
+        if self.kind == "bias":
+            return ScalarBinary("add", ScalarVar("x"), ScalarVar("bias"))
+        if self.kind == "residual_add":
+            beta = float(pd.get("beta", pd.get("value", 1.0)))
+            rhs: ScalarExpr = ScalarVar("residual") if beta == 1.0 else ScalarBinary("mul", ScalarConst(beta), ScalarVar("residual"))
+            return ScalarBinary("add", ScalarVar("x"), rhs)
+        if self.kind == "scale":
+            alpha = float(pd.get("alpha", pd.get("value", 1.0)))
+            return ScalarVar("x") if alpha == 1.0 else ScalarBinary("mul", ScalarConst(alpha), ScalarVar("x"))
+        if self.kind == "softcap":
+            cap = float(pd.get("cap", pd.get("softcap", pd.get("value", 0.0))))
+            return ScalarVar("x") if cap <= 0.0 else scalar_expr_from_op("softcap", alpha=cap)
+        ex = scalar_expr_from_op(self.kind, alpha=float(pd.get("alpha", pd.get("value", 1.0))), beta=float(pd.get("beta", 0.0)))
+        if ex == ScalarVar("x") and self.kind not in ("copy", "cast", "elementwise", "pointwise", "bias_bwd"):
+            raise ValueError(f"EpilogueOp kind={self.kind!r} does not lower to a ScalarExpr, block transform, or quantizer")
+        return ex
 
 
 def normalize_epilogue_ops(epilogue_ops: Sequence[Any]) -> tuple[EpilogueOp, ...]:
@@ -177,10 +206,9 @@ def _fma_expr(a: str, b: str, c: str, fp_contract: FpContract) -> str:
 
 
 def _collect_effective_epilogues(
-    prog: TileMonoidProgram | None, epilogue_ops: Sequence[Any], *, supported_kinds: frozenset[str] | None = None, emitter_label: str = "SIMT",
+    prog: TileMonoidProgram | None, epilogue_ops: Sequence[Any], *, scalar_only: bool = False, emitter_label: str = "SIMT",
 ) -> tuple[EpilogueOp, ...]:
     """Merge canonical ``resolve_canonical_epilogue(prog)`` with explicit composed ``epilogue_ops``."""
-    allowed = supported_kinds if supported_kinds is not None else _SUPPORTED_EPILOGUE_KINDS
     explicit = normalize_epilogue_ops(epilogue_ops)
     merged: list[EpilogueOp] = []
     seen = {op.kind for op in explicit}
@@ -194,7 +222,7 @@ def _collect_effective_epilogues(
                 seen.add(op.kind)
 
         def _add_act(act: str | None) -> None:
-            if not act or act in _NOOP_KINDS or (is_moe and act in ("swiglu", "geglu", "silu", "gelu", "relu")):
+            if not act or act in _NOOP_KINDS or (is_moe and (scalar_expr_unary_activation(scalar_expr_from_op(act)) is not None or act in ("swiglu", "geglu"))):
                 return
             _add(EpilogueOp(act))
 
@@ -221,8 +249,8 @@ def _collect_effective_epilogues(
                     _add(EpilogueOp(k))
 
     merged.extend(explicit)
-    res = tuple(merged)
-    _ = allowed
+    res = tuple(op for op in merged if op.is_scalar_register_op) if scalar_only else tuple(merged)
+    _ = emitter_label
     return res
 
 
@@ -400,7 +428,7 @@ def _emit_c1_welford_kernel(
     ep_d: dict[str, Any] = dict(prog.epilogue.params)
     eps = float(ep_d.get("eps", meta_d.get("eps", 1e-5)))
     emit_norm = bool(prog.epilogue.out_type is not None and len(prog.epilogue.out_type.shape) >= 3 and int(prog.epilogue.out_type.shape[-1]) == int(prog.k))
-    scalar_eps = tuple(op for op in ep_ops if op.kind in _SCALAR_EPILOGUE_KINDS)
+    scalar_eps = tuple(op for op in ep_ops if op.is_scalar_register_op)
     ep_stmts, ep_params, ep_feats = _emit_scalar_epilogue_stmts("nw_v", scalar_eps, col_expr="k", out_idx_expr="out_idx", res_is_bf16=o_bf16, indent="            ")
     welford_v = f"({_load_expr('X[row_off + k]', in_bf16)} - row_mean) * inv_std"
     norm_block = [
@@ -509,7 +537,7 @@ def _emit_recurrent_carry(
     block_size = int(meta.get("block_size", ep_pd.get("block_size", 64)))
     decay_aware = bool(meta.get("decay_aware", ep_pd.get("decay_aware", True)))
     one_minus_decay = bool(meta.get("one_minus_decay", ep_pd.get("one_minus_decay", False)))
-    scalar_eps = tuple(op for op in ep_ops if op.kind in _SCALAR_EPILOGUE_KINDS)
+    scalar_eps = tuple(op for op in ep_ops if op.is_scalar_register_op)
     ep0_stmts, ep_params, ep_feats = _emit_scalar_epilogue_stmts("s", scalar_eps, col_expr="c0", out_idx_expr="ii", res_is_bf16=True, indent="            ")
     ep1_stmts, _, _ = _emit_scalar_epilogue_stmts("s", scalar_eps, col_expr="c1", out_idx_expr="ii", res_is_bf16=True, indent="            ")
     _ = plan
@@ -647,7 +675,7 @@ def _emit_c2_matrix_scan_kernel(
     in_bf16 = _atom_is_bf16(prog.inputs[0].primary_atom if prog.inputs else TensorAtom.FP32)
     o_bf16 = _atom_is_bf16(prog.epilogue.out_type.primary_atom if prog.epilogue.out_type else TensorAtom.FP32)
     in_ty, o_ty = _c_elem_type(in_bf16), _c_elem_type(o_bf16)
-    scalar_eps = tuple(op for op in ep_ops if op.kind in _SCALAR_EPILOGUE_KINDS)
+    scalar_eps = tuple(op for op in ep_ops if op.is_scalar_register_op)
     ep_stmts, ep_params, ep_feats = _emit_scalar_epilogue_stmts("out_val", scalar_eps, col_expr="v", out_idx_expr="out_idx", res_is_bf16=o_bf16, indent="            ")
     t_loop = "for (int32_t t = L - 1; t >= 0; --t)" if is_rev else "for (int32_t t = 0; t < L; ++t)"
     t_a, is_first = ("(t + 1)", "(t == L - 1)") if is_rev else ("t", "(t == 0)")
@@ -1076,7 +1104,7 @@ def _emit_rms_norm_kernel(
     if backward:
         o_bf16 = _atom_is_bf16(out_atom)
         in_ty, w_ty, o_ty = _c_elem_type(in_bf16), _c_elem_type(w_bf16), _c_elem_type(o_bf16)
-        scalar_eps = tuple(op for op in ep_ops if op.kind in _SCALAR_EPILOGUE_KINDS)
+        scalar_eps = tuple(op for op in ep_ops if op.is_scalar_register_op)
         ep_stmts, ep_params, ep_feats = _emit_scalar_epilogue_stmts("dx_v", scalar_eps, col_expr="c", out_idx_expr="out_idx", res_is_bf16=o_bf16, indent="        ")
         dw_add = "atomicAdd_bf16(&dW[c], dyv * xv * rstd);" if o_bf16 else "atomicAdd(&dW[c], dyv * xv * rstd);"
         body = [
@@ -1251,7 +1279,7 @@ def _emit_rope_kernel(
     rope_sign = float(meta.get("rope_sign", st_pd.get("sign", -1.0 if bool(meta.get("inverse", st_pd.get("inverse", False))) else 1.0)))
     in_atom = prog.inputs[0].primary_atom if prog.inputs else TensorAtom.BF16
     in_bf16, o_bf16 = _atom_is_bf16(in_atom), _atom_is_bf16(prog.epilogue.out_type.primary_atom if prog.epilogue.out_type else in_atom)
-    scalar_eps = tuple(op for op in ep_ops if op.kind in _SCALAR_EPILOGUE_KINDS)
+    scalar_eps = tuple(op for op in ep_ops if op.is_scalar_register_op)
     ep0_stmts, ep_params, ep_feats = _emit_scalar_epilogue_stmts("o0", scalar_eps, col_expr="j", out_idx_expr="(row_off + j)", res_is_bf16=o_bf16, indent="        ")
     ep1_stmts, _, _ = _emit_scalar_epilogue_stmts("o1", scalar_eps, col_expr="(j + half)", out_idx_expr="(row_off + j + half)", res_is_bf16=o_bf16, indent="        ")
     body = [

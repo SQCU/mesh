@@ -59,6 +59,7 @@
             "barrier_latency_cycles": 32,
             "cacheline_bytes": 128,
             "clock_ghz": 1.6,
+            "explicit_smem_staging": false,
             "l1_bytes": 32768,
             "l1_latency_ns": 12.0,
             "max_regs_per_thread": 128,
@@ -70,6 +71,7 @@
               {
                 "acc_bits": 32,
                 "accum_operand": "f32",
+                "concurrent_with_alu": true,
                 "operand": "f16",
                 "ops_per_cycle": 256.0,
                 "supports_tg_operand": true,
@@ -80,6 +82,7 @@
               {
                 "acc_bits": 32,
                 "accum_operand": "f32",
+                "concurrent_with_alu": true,
                 "operand": "bf16",
                 "ops_per_cycle": 256.0,
                 "supports_tg_operand": true,
@@ -90,6 +93,7 @@
               {
                 "acc_bits": 32,
                 "accum_operand": "f32",
+                "concurrent_with_alu": true,
                 "operand": "i8",
                 "ops_per_cycle": 256.0,
                 "supports_tg_operand": true,
@@ -122,6 +126,7 @@
           "host_dma_bw_gbs": 273.0,
           "l2_bw_gbs": 1024.0,
           "l2_bytes": 25165824,
+          "l2_compute_overlap": true,
           "l2_latency_ns": 24.0,
           "l2_partitions": 2,
           "memory_model": "unified_zero_copy",
@@ -200,6 +205,7 @@
             "barrier_latency_cycles": 32,
             "cacheline_bytes": 128,
             "clock_ghz": 1.6,
+            "explicit_smem_staging": false,
             "l1_bytes": 32768,
             "l1_latency_ns": 12.0,
             "max_regs_per_thread": 256,
@@ -211,6 +217,7 @@
               {
                 "acc_bits": 32,
                 "accum_operand": "f32",
+                "concurrent_with_alu": true,
                 "operand": "f16",
                 "ops_per_cycle": 1024.0,
                 "supports_tg_operand": true,
@@ -221,6 +228,7 @@
               {
                 "acc_bits": 32,
                 "accum_operand": "f32",
+                "concurrent_with_alu": true,
                 "operand": "bf16",
                 "ops_per_cycle": 1024.0,
                 "supports_tg_operand": true,
@@ -231,6 +239,7 @@
               {
                 "acc_bits": 32,
                 "accum_operand": "f32",
+                "concurrent_with_alu": true,
                 "operand": "i8",
                 "ops_per_cycle": 2048.0,
                 "supports_tg_operand": true,
@@ -263,6 +272,7 @@
           "host_dma_bw_gbs": 546.0,
           "l2_bw_gbs": 2048.0,
           "l2_bytes": 50331648,
+          "l2_compute_overlap": true,
           "l2_latency_ns": 26.0,
           "l2_partitions": 4,
           "memory_model": "unified_zero_copy",
@@ -342,6 +352,7 @@
             "barrier_latency_cycles": 32,
             "cacheline_bytes": 128,
             "clock_ghz": 1.6,
+            "explicit_smem_staging": false,
             "l1_bytes": 32768,
             "l1_latency_ns": 12.0,
             "max_regs_per_thread": 256,
@@ -353,6 +364,7 @@
               {
                 "acc_bits": 32,
                 "accum_operand": "f32",
+                "concurrent_with_alu": true,
                 "operand": "f16",
                 "ops_per_cycle": 1024.0,
                 "supports_tg_operand": true,
@@ -363,6 +375,7 @@
               {
                 "acc_bits": 32,
                 "accum_operand": "f32",
+                "concurrent_with_alu": true,
                 "operand": "bf16",
                 "ops_per_cycle": 1024.0,
                 "supports_tg_operand": true,
@@ -373,6 +386,7 @@
               {
                 "acc_bits": 32,
                 "accum_operand": "f32",
+                "concurrent_with_alu": true,
                 "operand": "i8",
                 "ops_per_cycle": 2048.0,
                 "supports_tg_operand": true,
@@ -405,6 +419,7 @@
           "host_dma_bw_gbs": 400.0,
           "l2_bw_gbs": 2048.0,
           "l2_bytes": 50331648,
+          "l2_compute_overlap": true,
           "l2_latency_ns": 26.0,
           "l2_partitions": 4,
           "memory_model": "unified_zero_copy",
@@ -437,6 +452,7 @@
             "barrier_latency_cycles": 32,
             "cacheline_bytes": 128,
             "clock_ghz": 1.6,
+            "explicit_smem_staging": false,
             "l1_bytes": 32768,
             "l1_latency_ns": 12.0,
             "max_regs_per_thread": 256,
@@ -448,6 +464,7 @@
               {
                 "acc_bits": 32,
                 "accum_operand": "f32",
+                "concurrent_with_alu": true,
                 "operand": "f16",
                 "ops_per_cycle": 1024.0,
                 "supports_tg_operand": true,
@@ -458,6 +475,7 @@
               {
                 "acc_bits": 32,
                 "accum_operand": "f32",
+                "concurrent_with_alu": true,
                 "operand": "bf16",
                 "ops_per_cycle": 1024.0,
                 "supports_tg_operand": true,
@@ -468,6 +486,7 @@
               {
                 "acc_bits": 32,
                 "accum_operand": "f32",
+                "concurrent_with_alu": true,
                 "operand": "i8",
                 "ops_per_cycle": 2048.0,
                 "supports_tg_operand": true,
@@ -500,6 +519,7 @@
           "host_dma_bw_gbs": 400.0,
           "l2_bw_gbs": 2048.0,
           "l2_bytes": 50331648,
+          "l2_compute_overlap": true,
           "l2_latency_ns": 26.0,
           "l2_partitions": 4,
           "memory_model": "unified_zero_copy",
@@ -593,6 +613,7 @@
             "barrier_latency_cycles": 32,
             "cacheline_bytes": 128,
             "clock_ghz": 1.62,
+            "explicit_smem_staging": false,
             "l1_bytes": 32768,
             "l1_latency_ns": 12.0,
             "max_regs_per_thread": 256,
@@ -604,6 +625,7 @@
               {
                 "acc_bits": 32,
                 "accum_operand": "f32",
+                "concurrent_with_alu": true,
                 "operand": "f16",
                 "ops_per_cycle": 1024.0,
                 "supports_tg_operand": true,
@@ -614,6 +636,7 @@
               {
                 "acc_bits": 32,
                 "accum_operand": "f32",
+                "concurrent_with_alu": true,
                 "operand": "bf16",
                 "ops_per_cycle": 1024.0,
                 "supports_tg_operand": true,
@@ -624,6 +647,7 @@
               {
                 "acc_bits": 32,
                 "accum_operand": "f32",
+                "concurrent_with_alu": true,
                 "operand": "i8",
                 "ops_per_cycle": 2048.0,
                 "supports_tg_operand": true,
@@ -656,6 +680,7 @@
           "host_dma_bw_gbs": 142.0,
           "l2_bw_gbs": 622.0,
           "l2_bytes": 16777216,
+          "l2_compute_overlap": true,
           "l2_latency_ns": 22.0,
           "l2_partitions": 2,
           "memory_model": "unified_zero_copy",
@@ -734,6 +759,7 @@
             "barrier_latency_cycles": 20,
             "cacheline_bytes": 128,
             "clock_ghz": 2.41,
+            "explicit_smem_staging": true,
             "l1_bytes": 28672,
             "l1_latency_ns": 15.0,
             "max_regs_per_thread": 255,
@@ -745,6 +771,7 @@
               {
                 "acc_bits": 32,
                 "accum_operand": "f32",
+                "concurrent_with_alu": true,
                 "operand": "f16",
                 "ops_per_cycle": 512.0,
                 "supports_tg_operand": true,
@@ -755,6 +782,7 @@
               {
                 "acc_bits": 32,
                 "accum_operand": "f32",
+                "concurrent_with_alu": true,
                 "operand": "bf16",
                 "ops_per_cycle": 512.0,
                 "supports_tg_operand": true,
@@ -765,6 +793,7 @@
               {
                 "acc_bits": 32,
                 "accum_operand": "f32",
+                "concurrent_with_alu": true,
                 "operand": "i8",
                 "ops_per_cycle": 1024.0,
                 "supports_tg_operand": true,
@@ -775,6 +804,7 @@
               {
                 "acc_bits": 32,
                 "accum_operand": "f32",
+                "concurrent_with_alu": true,
                 "online_input_quant_ops": 4.0,
                 "operand": "fp8",
                 "ops_per_cycle": 1024.0,
@@ -787,6 +817,7 @@
               {
                 "acc_bits": 32,
                 "accum_operand": "f32",
+                "concurrent_with_alu": true,
                 "online_input_quant_ops": 6.0,
                 "operand": "fp4",
                 "ops_per_cycle": 2048.0,
@@ -821,6 +852,7 @@
           "host_dma_bw_gbs": 50.0,
           "l2_bw_gbs": 6500.0,
           "l2_bytes": 100663296,
+          "l2_compute_overlap": false,
           "l2_latency_ns": 32.0,
           "l2_partitions": 2,
           "memory_model": "discrete_dma",
@@ -900,6 +932,7 @@
             "barrier_latency_cycles": 20,
             "cacheline_bytes": 128,
             "clock_ghz": 2.1,
+            "explicit_smem_staging": true,
             "l1_bytes": 28672,
             "l1_latency_ns": 14.0,
             "max_regs_per_thread": 255,
@@ -911,6 +944,7 @@
               {
                 "acc_bits": 32,
                 "accum_operand": "f32",
+                "concurrent_with_alu": true,
                 "operand": "f16",
                 "ops_per_cycle": 2048.0,
                 "supports_tg_operand": true,
@@ -921,6 +955,7 @@
               {
                 "acc_bits": 32,
                 "accum_operand": "f32",
+                "concurrent_with_alu": true,
                 "operand": "bf16",
                 "ops_per_cycle": 2048.0,
                 "supports_tg_operand": true,
@@ -931,6 +966,7 @@
               {
                 "acc_bits": 32,
                 "accum_operand": "f32",
+                "concurrent_with_alu": true,
                 "operand": "i8",
                 "ops_per_cycle": 4096.0,
                 "supports_tg_operand": true,
@@ -941,6 +977,7 @@
               {
                 "acc_bits": 32,
                 "accum_operand": "f32",
+                "concurrent_with_alu": true,
                 "online_input_quant_ops": 4.0,
                 "operand": "fp8",
                 "ops_per_cycle": 4096.0,
@@ -953,6 +990,7 @@
               {
                 "acc_bits": 32,
                 "accum_operand": "f32",
+                "concurrent_with_alu": true,
                 "online_input_quant_ops": 6.0,
                 "operand": "fp4",
                 "ops_per_cycle": 8192.0,
@@ -987,6 +1025,7 @@
           "host_dma_bw_gbs": 900.0,
           "l2_bw_gbs": 12000.0,
           "l2_bytes": 67108864,
+          "l2_compute_overlap": false,
           "l2_latency_ns": 28.0,
           "l2_partitions": 2,
           "memory_model": "discrete_dma",
@@ -1019,6 +1058,7 @@
             "barrier_latency_cycles": 20,
             "cacheline_bytes": 128,
             "clock_ghz": 2.1,
+            "explicit_smem_staging": true,
             "l1_bytes": 28672,
             "l1_latency_ns": 14.0,
             "max_regs_per_thread": 255,
@@ -1030,6 +1070,7 @@
               {
                 "acc_bits": 32,
                 "accum_operand": "f32",
+                "concurrent_with_alu": true,
                 "operand": "f16",
                 "ops_per_cycle": 2048.0,
                 "supports_tg_operand": true,
@@ -1040,6 +1081,7 @@
               {
                 "acc_bits": 32,
                 "accum_operand": "f32",
+                "concurrent_with_alu": true,
                 "operand": "bf16",
                 "ops_per_cycle": 2048.0,
                 "supports_tg_operand": true,
@@ -1050,6 +1092,7 @@
               {
                 "acc_bits": 32,
                 "accum_operand": "f32",
+                "concurrent_with_alu": true,
                 "operand": "i8",
                 "ops_per_cycle": 4096.0,
                 "supports_tg_operand": true,
@@ -1060,6 +1103,7 @@
               {
                 "acc_bits": 32,
                 "accum_operand": "f32",
+                "concurrent_with_alu": true,
                 "online_input_quant_ops": 4.0,
                 "operand": "fp8",
                 "ops_per_cycle": 4096.0,
@@ -1072,6 +1116,7 @@
               {
                 "acc_bits": 32,
                 "accum_operand": "f32",
+                "concurrent_with_alu": true,
                 "online_input_quant_ops": 6.0,
                 "operand": "fp4",
                 "ops_per_cycle": 8192.0,
@@ -1106,6 +1151,7 @@
           "host_dma_bw_gbs": 900.0,
           "l2_bw_gbs": 12000.0,
           "l2_bytes": 67108864,
+          "l2_compute_overlap": false,
           "l2_latency_ns": 28.0,
           "l2_partitions": 2,
           "memory_model": "discrete_dma",

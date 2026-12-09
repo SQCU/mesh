@@ -28,7 +28,6 @@ from .codec_micro_ir import (
 )
 from .contract_ir import MixedTensorDomain, StratumSpec, TensorAtom
 from .sm120_jit_codegen import (
-    _SCALAR_EPILOGUE_KINDS,
     EpilogueOp,
     Sm120CompiledKernel,
     Sm120JitCache,
@@ -112,7 +111,7 @@ __device__ __forceinline__ void mma_s8_m16n8k32(
 
 
 def _collect_epilogues(prog: TileMonoidProgram | None, epilogue_ops: Sequence[Any]) -> tuple[EpilogueOp, ...]:
-    return _collect_effective_epilogues(prog, epilogue_ops, supported_kinds=_SCALAR_EPILOGUE_KINDS, emitter_label="TC")
+    return _collect_effective_epilogues(prog, epilogue_ops, scalar_only=True, emitter_label="TC")
 
 
 def _emit_epilogue_fn(ep_ops: tuple[EpilogueOp, ...], *, res_is_bf16: bool) -> tuple[list[str], list[tuple[str, str, str]], list[str], str]:

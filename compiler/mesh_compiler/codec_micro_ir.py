@@ -1910,6 +1910,9 @@ class CodecTransducerSpec:
     direct_hw_i8: bool = False
     uses_e4m3_scale: bool = False
     is_direct_bf16: bool = False
+    is_direct_f32: bool = False
+    peak_live_vregs: int = 0
+    num_input_streams: int = 1
     final_gain_param: str = ""
 
 
@@ -1954,6 +1957,31 @@ def compute_apple_nax_sram_layout(
     aux_sram = ((lm + ln) * 4 if scales_in_tg else 0) + sm_a_bytes + (bn * 4 if uses_e4m3 else 0)
     work_sram = (lm * ln * 4 if k_hi > 0 else 0) + (0 if eff_alias else sb_bytes)
     return AppleNaxSramLayout(sb_bytes, eff_alias, scales_in_tg, aux_sram, work_sram)
+
+
+def _micro_peak_live_vregs(micro: CodecMicroProgram) -> int:
+    """Count exact peak simultaneously live 32-bit virtual registers via backward SSA liveness."""
+    def _op_uses(op: CodecMicroOp) -> tuple[str, ...]:
+        if isinstance(op, CombineStrataOp): return op.sources
+        if isinstance(op, ResidualSubOp): return (op.lhs, op.rhs)
+        s = getattr(op, "src", None)
+        return (s,) if isinstance(s, str) and s else ()
+    live: set[str] = set()
+    peak_vals = 0
+    for op in reversed(micro.ops):
+        out = getattr(op, "out", None)
+        if isinstance(out, str) and out:
+            live.add(out)
+        if len(live) > peak_vals:
+            peak_vals = len(live)
+        if isinstance(out, str) and out:
+            live.discard(out)
+        for u in _op_uses(op):
+            live.add(u)
+        if len(live) > peak_vals:
+            peak_vals = len(live)
+    ptr_regs = 2 * len(micro.inputs)
+    return ptr_regs + 2 * max(1, peak_vals)
 
 
 def _micro_decode_alu_ops(micro: CodecMicroProgram) -> float:
@@ -2010,7 +2038,7 @@ def _micro_structural_codomains(micro: CodecMicroProgram, *, hw_i4_ok: bool, mr_
     direct: list[str] = []
     if mr_spec is not None or ozaki_spec is not None:
         return ("i8",), ("i8",)
-    if single_ak == "FP32" and not has_non_trivial and not has_scale:
+    if single_ak in ("FP32", "F32") and not has_non_trivial and not has_scale:
         return ("f32", "bf16"), ("f32",)
     if _micro_is_pure_bf16(micro):
         return ("bf16",), ("bf16",)
@@ -2029,10 +2057,10 @@ def _micro_structural_codomains(micro: CodecMicroProgram, *, hw_i4_ok: bool, mr_
 
 
 def lift_domain_to_codec_expr(domain: Any) -> CodecExpr | None:
-    """Lift a multi-stratum ``MixedTensorDomain`` into a canonical ``BlockSplitSum`` ``CodecExpr``."""
+    """Lift any single- or multi-stratum ``MixedTensorDomain`` into a canonical ``CodecExpr``."""
     from .codec_algebra import BlockSplitSum, BlockStratum
     from .contract_ir import MixedTensorDomain, TensorAtom
-    if not isinstance(domain, MixedTensorDomain) or len(domain.strata) < 2:
+    if not isinstance(domain, MixedTensorDomain) or not domain.strata:
         return None
     strata: list[BlockStratum] = []
     tot_k = 0
@@ -2043,8 +2071,10 @@ def lift_domain_to_codec_expr(domain: Any) -> CodecExpr | None:
         ce = s.codec_expr if s.codec_expr is not None else MixedTensorDomain.uniform(ext, s.atom, basis=s.basis).to_codec_expr()
         strata.append(BlockStratum(f"s{i}", ext, ce))
         tot_k += ext
-    if len(strata) < 2 or tot_k <= 0:
+    if not strata or tot_k <= 0:
         return None
+    if len(strata) == 1:
+        return strata[0].codec
     return BlockSplitSum(tuple(strata), k_total=tot_k)
 
 
@@ -2174,10 +2204,14 @@ def lower_codec_to_transducer(
     dir_i4 = len(lo_strata) == 1 and ("i4" in lo_strata[0].direct_hw_atoms)
     uses_e4m3_any = any(s.uses_e4m3_scale for s in lo_strata)
     is_direct_bf16 = (len(strata_list) == 1) and ("bf16" in strata_list[0].direct_hw_atoms) and (not unfolded_diag) and (not strata_list[0].has_cross_lane_ops)
+    is_direct_f32 = (len(strata_list) == 1) and ("f32" in strata_list[0].direct_hw_atoms) and (not unfolded_diag) and (not strata_list[0].has_cross_lane_ops)
+    peak_vregs = max([_micro_peak_live_vregs(micro_top), *(_micro_peak_live_vregs(s.micro) for s in strata_list)])
     legal_cds: list[str] = []
     if fp4_ok: legal_cds.append("fp4")
     if fp8_ok: legal_cds.append("fp8")
     if i8_ok: legal_cds.append("i8")
+    if all("f32" in s.legal_codomains for s in strata_list):
+        legal_cds.append("f32")
     if all("bf16" in s.legal_codomains for s in strata_list):
         legal_cds.append("bf16")
 
@@ -2208,12 +2242,14 @@ def lower_codec_to_transducer(
         codebook_space_s=cb_s, codebook_group_dim=cb_g,
         is_hadamard=is_had_top, unfolded_diag=unfolded_diag,
         direct_hw_i4=dir_i4, direct_hw_i8=dir_i8, uses_e4m3_scale=uses_e4m3_any,
-        is_direct_bf16=is_direct_bf16, final_gain_param=final_gain_param,
+        is_direct_bf16=is_direct_bf16, is_direct_f32=is_direct_f32,
+        peak_live_vregs=peak_vregs, num_input_streams=len(micro_top.inputs),
+        final_gain_param=final_gain_param,
     )
 
 
 def describe_transducer_footprint(
-    spec: CodecTransducerSpec | None,
+    spec: CodecTransducerSpec,
     *,
     exec_codomain: str,
     exec_mode: str,
@@ -2232,51 +2268,54 @@ def describe_transducer_footprint(
     bb_bpe: float = 2.0,
 ) -> TransducerFootprint | None:
     """Single structural SRAM / register / ALU / bandwidth footprint derived from ``CodecTransducerSpec`` + ``NodeArch``."""
+    from .hardware_model import HwOperand
     cu = node.primary_cu
     threads = nsg * cu.warp_size
     if threads <= 0 or threads > cu.max_threads_per_tg:
         return None
     is_apple = "metal" in str(getattr(node, "backend", "")).lower()
     ec = str(exec_codomain).strip().lower()
+    frame_regs = 2 * (2 + max(1, int(spec.num_input_streams))) + 8
     if exec_mode == "codebook_space":
-        if spec is None or spec.codebook_space_s <= 0 or spec.codebook_space_s >= n or (n % bn) != 0:
+        if spec.codebook_space_s <= 0 or spec.codebook_space_s >= n or (n % bn) != 0:
             return None
         cells_per_t = (bm * bn + threads - 1) // threads
         if cells_per_t > 64:
             return None
         sram_b = bm * spec.codebook_space_s * 4
-        est_regs = min(cu.max_regs_per_thread + 64, cells_per_t * 2 + 28)
+        est_regs = min(cu.max_regs_per_thread + 64, cells_per_t * 2 + frame_regs)
         if sram_b > cu.usable_sram_bytes or est_regs > cu.max_regs_per_thread:
             return None
-        return TransducerFootprint(sram_b, est_regs, 2.5, spec.bpe_bytes, 0, False, True, 0, None, spec.codebook_space_s, spec.codebook_group_dim)
+        return TransducerFootprint(sram_b, est_regs, 3.0, spec.bpe_bytes, 0, False, True, 0, None, spec.codebook_space_s, spec.codebook_group_dim)
 
-    lut_b = spec.lut_sram_bytes if spec is not None else 0
-    wb_bpe = spec.bpe_bytes if spec is not None else bb_bpe
-    k_hi = spec.k_hi if (spec is not None and ec == "i8" and 0 < spec.k_hi < k) else 0
+    lut_b = spec.lut_sram_bytes
+    wb_bpe = spec.bpe_bytes
+    k_hi = spec.k_hi if (ec == "i8" and 0 < spec.k_hi < k) else 0
     k_lo = max(1, k - k_hi)
-    mr = spec.radix_spec if (spec is not None and ec in ("i8", "fp4")) else None
-    oz = spec.ozaki_spec if (spec is not None and ec == "i8") else None
-    is_hw_fp8 = (not is_apple) and (ec == "fp8") and (spec is not None) and ("fp8" in spec.legal_codomains)
-    is_hw_fp4 = (not is_apple) and (ec == "fp4") and (spec is not None) and ("fp4" in spec.legal_codomains)
-    is_direct = (spec is None) or (ec == "bf16" and spec.is_direct_bf16) or (ec == "i8" and (spec.direct_hw_i8 or spec.direct_hw_i4)) or (mr is not None) or (oz is not None) or is_hw_fp8 or is_hw_fp4
-    dec_ops = 0.0 if is_direct else (spec.decode_alu_ops if spec is not None else 0.0)
-    uses_tg = (not is_direct) and (spec is not None)
+    mr = spec.radix_spec if ec in ("i8", "fp4") else None
+    oz = spec.ozaki_spec if ec == "i8" else None
+    is_hw_fp8 = (ec == "fp8") and node.supports_mma(HwOperand.FP8) and ("fp8" in spec.legal_codomains)
+    is_hw_fp4 = (ec == "fp4") and node.supports_mma(HwOperand.FP4) and ("fp4" in spec.legal_codomains)
+    is_direct = (ec == "bf16" and spec.is_direct_bf16) or (ec == "f32" and spec.is_direct_f32) or (ec == "i8" and (spec.direct_hw_i8 or spec.direct_hw_i4)) or (mr is not None) or (oz is not None) or is_hw_fp8 or is_hw_fp4
+    dec_ops = 0.0 if is_direct else spec.decode_alu_ops
+    uses_tg = not is_direct
     if mr is not None:
         if (n % (mr.col_pack * bn)) != 0 if is_apple else (n % max(1, mr.col_pack)) != 0:
             return None
     if uses_tg and is_apple_nax:
         if bk < 64 or (bk & (bk - 1)) != 0 or (k_lo % bk) != 0:
             return None
-        if any((st.k_len % bk) != 0 for st in (spec.lo_strata if (spec is not None and ec == "i8") else (spec.strata if spec is not None else ()))):
+        if any((st.k_len % bk) != 0 for st in (spec.lo_strata if ec == "i8" else spec.strata)):
             return None
 
     lm, ln = (bm * mr.row_pack, bn * mr.col_pack) if mr is not None else (bm, bn)
     vec_pub = False
-    if is_apple:
+    decode_vregs = (spec.peak_live_vregs if uses_tg else 4)
+    if not cu.explicit_smem_staging:
         if is_apple_nax:
             lay = compute_apple_nax_sram_layout(
                 is_i8=(ec == "i8"), has_tg_micro=uses_tg, lm=lm, ln=ln, bn=bn, eff_bk=bk,
-                k_hi=k_hi, uses_e4m3=bool(uses_tg and ec == "i8" and spec is not None and spec.uses_e4m3_scale),
+                k_hi=k_hi, uses_e4m3=bool(uses_tg and ec == "i8" and spec.uses_e4m3_scale),
                 need_tid=True,
             )
             sram_b = lay.aux_sram + lay.work_sram + lut_b
@@ -2287,12 +2326,12 @@ def describe_transducer_footprint(
                     sram_b += extra_vp
             c_regs = (bm * bn + threads - 1) // threads
             d_regs = (bm * bn + 2 * threads - 1) // (2 * threads)
-            acc_mult = 3 if oz is not None else ((1 + mr.row_pack * mr.col_pack) if (mr is not None and spec is not None and 0 < spec.acc_guard_k < k_lo) else 1)
+            acc_mult = 3 if oz is not None else ((1 + mr.row_pack * mr.col_pack) if (mr is not None and 0 < spec.acc_guard_k < k_lo) else 1)
             mr_epi_extra = (4 * mr.row_pack * mr.col_pack) if mr is not None else 0
-            est_regs = min(cu.max_regs_per_thread + 64, max(c_regs * acc_mult + mr_epi_extra + (24 if is_direct else 36), c_regs + d_regs + 24))
+            est_regs = min(cu.max_regs_per_thread + 64, max(c_regs * acc_mult + mr_epi_extra + frame_regs + decode_vregs, c_regs + d_regs + frame_regs))
         else:
             sram_b = int(stages * bn * min(bk, 64) * max(1.0, min(2.0, wb_bpe)) + (bm + bn) * 4) + lut_b
-            est_regs = min(cu.max_regs_per_thread + 64, (bm * bn + threads - 1) // threads + 40)
+            est_regs = min(cu.max_regs_per_thread + 64, (bm * bn + threads - 1) // threads + frame_regs + decode_vregs)
     else:
         if ec == "fp4":
             sram_b = stages * (bm + bn) * (bk // 2 + bk // 16) + stages * 8 + lut_b
@@ -2301,12 +2340,12 @@ def describe_transducer_footprint(
         elif mr is not None and ec == "i8":
             sram_b = stages * (bm + bn) * bk + lut_b
         else:
-            sb_scratch = (bn * bk * 2) if (not is_direct and spec is not None) else 0
+            sb_scratch = (bn * bk * 2) if uses_tg else 0
             sram_b = int(stages * (bm * bk * ab_bpe + bn * bk * min(2.0, max(0.5, wb_bpe)))) + sb_scratch + stages * 8 + lut_b
         if mr is not None and ec == "i8":
-            est_regs = min(cu.max_regs_per_thread + 64, ((bm * bn + threads - 1) // threads) * (mr.row_pack * mr.col_pack + 1) + 40)
+            est_regs = min(cu.max_regs_per_thread + 64, ((bm * bn + threads - 1) // threads) * (mr.row_pack * mr.col_pack + 1) + frame_regs + decode_vregs)
         else:
-            est_regs = min(cu.max_regs_per_thread + 64, (bm * bn + threads - 1) // threads + int(((bm + bn) * min(bk, 32) * max(ab_bpe, max(0.5, wb_bpe)) / 4.0 + threads - 1) // threads) + 36)
+            est_regs = min(cu.max_regs_per_thread + 64, (bm * bn + threads - 1) // threads + int(((bm + bn) * min(bk, 32) * max(ab_bpe, max(0.5, wb_bpe)) / 4.0 + threads - 1) // threads) + frame_regs + decode_vregs)
 
     if sram_b > cu.usable_sram_bytes or est_regs > cu.max_regs_per_thread:
         return None

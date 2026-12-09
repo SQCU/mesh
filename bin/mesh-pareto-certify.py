@@ -1072,8 +1072,11 @@ def _certify_single_program(
                 transient_bytes = int(getattr(exe, "arena_bytes", getattr(exe, "_arena_bytes", 0)) or 0)
                 kernel_names = [str(k) for k in getattr(exe, "kernel_names", ())]
                 y_out = None
-                for _ in range(2):
+                t_warm0 = time.perf_counter()
+                w_iters = 0
+                while w_iters < 2 or ((time.perf_counter() - t_warm0) < 0.06 and w_iters < 256):
                     y_out = exe.run(compute_x)
+                    w_iters += 1
                 snr_db = _compute_snr_db(y_out, compute_ref)
                 for _ in range(n_trials):
                     _, g_us, w_us = _metal_run_timed_gpu_and_wall(exe, compute_x)

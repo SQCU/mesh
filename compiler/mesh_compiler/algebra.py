@@ -760,6 +760,36 @@ def scalar_expr_from_op(op_name: str, *, alpha: float = 1.0, beta: float = 0.0) 
     return x
 
 
+def scalar_expr_op_counts(expr: ScalarExpr) -> tuple[float, float]:
+    """Return exact ``(alu_ops, sfu_ops)`` counted structurally from a ``ScalarExpr`` AST."""
+    if isinstance(expr, (ScalarConst, ScalarVar)):
+        return (0.0, 0.0)
+    if isinstance(expr, ScalarUnary):
+        a, s = scalar_expr_op_counts(expr.x)
+        if expr.op in ("abs", "neg", "relu"):
+            return (a + 1.0, s)
+        if expr.op == "silu":
+            return (a + 3.0, s + 1.0)
+        if expr.op == "gelu":
+            return (a + 6.0, s + 1.0)
+        return (a, s + 1.0)
+    if isinstance(expr, ScalarBinary):
+        a1, s1 = scalar_expr_op_counts(expr.a)
+        a2, s2 = scalar_expr_op_counts(expr.b)
+        if expr.op == "div":
+            return (a1 + a2 + 1.0, s1 + s2 + 1.0)
+        if expr.op == "pow":
+            return (a1 + a2 + 1.0, s1 + s2 + 2.0)
+        return (a1 + a2 + 1.0, s1 + s2)
+    if isinstance(expr, ScalarSelect):
+        al, sl = scalar_expr_op_counts(expr.lhs)
+        ar, sr = scalar_expr_op_counts(expr.rhs)
+        at, st = scalar_expr_op_counts(expr.t_val)
+        af, sf = scalar_expr_op_counts(expr.f_val)
+        return (al + ar + max(at, af) + 2.0, sl + sr + max(st, sf))
+    return (0.0, 0.0)  # type: ignore[unreachable]
+
+
 def monoid_is_euclidean_norm(combine: MonoidCombineIR) -> bool:
     if combine.alg_class != ALG_C0_COMM or len(combine.scalar_carriers) != 1: return False
     l0, c0 = combine.lift_exprs[0], combine.combine_exprs[0]
