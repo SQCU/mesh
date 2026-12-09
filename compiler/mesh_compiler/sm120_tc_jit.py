@@ -220,21 +220,33 @@ def _warp_layout(bm: int, bn: int, num_subgroups: int, warp_grid: tuple[int, int
 # ---- 1. Shared TC GEMM Building Blocks ----
 
 
-def _emit_tc_raw_b_cp_async(*, smem_braw_v4: int, raw_v4: int, threads: int, raw_ptr: str, nkb_expr: str, block_bytes: int, zfill_ptr: str, indent: str = "            ") -> list[str]:
+def _emit_tc_raw_b_cp_async(*, smem_braw_v4: int, raw_v4: int, threads: int, raw_ptr: str, nkb_expr: str, block_bytes: int, zfill_ptr: str, bk_sub: int = 1, indent: str = "            ") -> list[str]:
+    rv_tile = raw_v4 * bk_sub
     return [
         f"{indent}#pragma unroll\n{indent}for (int idx = tid; idx < {smem_braw_v4}; idx += {threads}) {{",
-        f"{indent}    const int r = idx / {raw_v4}, c16 = idx - r * {raw_v4}, gr = bn0 + r; u128_t* dst_p = sB_raw + r * {raw_v4} + c16;",
-        f"{indent}    if (gr < N) cp_async_16B(dst_p, reinterpret_cast<const uint8_t*>({raw_ptr}) + ((int64_t)gr * {nkb_expr} + k_tile) * {block_bytes}LL + c16 * 16);",
+        f"{indent}    const int r = idx / {rv_tile}, c16 = idx - r * {rv_tile}, kb_s = c16 / {raw_v4}, cb = c16 - kb_s * {raw_v4}, gr = bn0 + r, gkb = k_tile * {bk_sub} + kb_s; u128_t* dst_p = sB_raw + r * {rv_tile} + c16;",
+        f"{indent}    if (gr < N && gkb < {nkb_expr}) cp_async_16B(dst_p, reinterpret_cast<const uint8_t*>({raw_ptr}) + ((int64_t)gr * {nkb_expr} + gkb) * {block_bytes}LL + cb * 16);",
         f"{indent}    else cp_async_16B_zfill_u32(cvta_shared_u32(dst_p), reinterpret_cast<const uint8_t*>({zfill_ptr}), 0);",
         f"{indent}}}",
     ]
 
 
-def _emit_tc_codec_b_unpack(*, bn: int, total_warps: int, dec_fn: str, call_args: str, row_v4: int, swz_fn: str, indent: str = "            ") -> list[str]:
+def _emit_tc_codec_b_unpack(*, bn: int, total_warps: int, dec_fn: str, call_args: str, row_v4: int, swz_fn: str, bk_sub: int = 1, nkb_expr: str = "", indent: str = "            ") -> list[str]:
+    if bk_sub <= 1:
+        return [
+            f"{indent}#pragma unroll\n{indent}for (int r = wid; r < {bn}; r += {total_warps}) {{",
+            f"{indent}    int n_row = bn0 + r; float w0 = 0.0f, w1 = 0.0f; if (n_row < N) {dec_fn}({call_args}, lane, w0, w1);",
+            f"{indent}    reinterpret_cast<uint32_t*>(sB + r * {row_v4} + {swz_fn}(r, (lane << 1) >> 3))[lane & 3] = pack_bf16x2(w0, w1);",
+            f"{indent}}}",
+        ]
+    k_guard = f" && k_blk < {nkb_expr}" if nkb_expr else ""
     return [
         f"{indent}#pragma unroll\n{indent}for (int r = wid; r < {bn}; r += {total_warps}) {{",
-        f"{indent}    int n_row = bn0 + r; float w0 = 0.0f, w1 = 0.0f; if (n_row < N) {dec_fn}({call_args}, lane, w0, w1);",
-        f"{indent}    reinterpret_cast<uint32_t*>(sB + r * {row_v4} + {swz_fn}(r, (lane << 1) >> 3))[lane & 3] = pack_bf16x2(w0, w1);",
+        f"{indent}    const int n_row = bn0 + r;",
+        f"{indent}    #pragma unroll\n{indent}    for (int kb_s = 0; kb_s < {bk_sub}; ++kb_s) {{",
+        f"{indent}        const int k_blk = k_tile * {bk_sub} + kb_s; float w0 = 0.0f, w1 = 0.0f; if (n_row < N{k_guard}) {dec_fn}({call_args}, lane, w0, w1);",
+        f"{indent}        reinterpret_cast<uint32_t*>(sB + r * {row_v4} + {swz_fn}(r, ((kb_s * 64 + (lane << 1)) >> 3)))[lane & 3] = pack_bf16x2(w0, w1);",
+        f"{indent}    }}",
         f"{indent}}}",
     ]
 
@@ -740,10 +752,15 @@ def _emit_parametric_tc_gemm(
     elif use_w8a8_mxfp8_tc:
         params.extend([("const uint8_t* __restrict__ w_data", "w_data", "ptr"), ("const uint8_t* __restrict__ w_scale", "w_scale", "ptr")])
     elif weight_micro is not None:
+        if bk < 64 or (bk % 64) != 0:
+            raise ValueError(f"SM120 codec weight_micro requires bk to be a positive multiple of 64, got bk={bk}")
+        bk_sub = bk // 64
         lut_lines, ptr_ov, lut_smem, lut_feats = plan_sm120_cta_lut_preload(weight_micro, "w_", smem_base_expr="s_lut_base", threads=threads, lut_budget_bytes=int(eff_plan.lut_sram_bytes))
         if stage_raw_b and raw_b_spec is not None:
-            ptr_ov = {**ptr_ov, raw_b_spec.name: f"reinterpret_cast<const {_RAW_CTY_MAP.get(raw_b_spec.dtype, 'uint8_t')}*>(sB_raw + r * {raw_b_v4})"}
-        w_p, w_call = cuda_codec_params_and_call_args(weight_micro, "w_", "(int64_t)n_row * num_k_tiles + k_tile", "k_tile", row_idx_expr="n_row", ptr_overrides=ptr_ov)
+            raw_off = f"(r * {bk_sub} + kb_s) * {raw_b_v4}" if bk_sub > 1 else f"r * {raw_b_v4}"
+            ptr_ov = {**ptr_ov, raw_b_spec.name: f"reinterpret_cast<const {_RAW_CTY_MAP.get(raw_b_spec.dtype, 'uint8_t')}*>(sB_raw + {raw_off})"}
+        k_blk_expr = "k_blk" if bk_sub > 1 else "k_tile"
+        w_p, w_call = cuda_codec_params_and_call_args(weight_micro, "w_", f"(int64_t)n_row * num_k_blks + {k_blk_expr}", k_blk_expr, row_idx_expr="n_row", ptr_overrides=ptr_ov)
         params.extend(w_p); b_dec_args = ", ".join(w_call)
     else:
         b_param_nm = "w_data" if is_direct_w_bf16 else "B_mat"
@@ -758,7 +775,8 @@ def _emit_parametric_tc_gemm(
         *([("int32_t split_k", "split_k", "i32")] if split_k > 1 else []), *ep_params,
     ])
     k_per_stage, smem_a_v4, smem_b_v4 = bk // mma_k, bm * row_v4, bn * row_v4
-    smem_braw_v4 = (bn * raw_b_v4) if stage_raw_b else 0
+    bk_sub_eff = max(1, bk // 64) if (weight_micro is not None and not use_w4a4_nvfp4_tc and not use_w8a8_mxfp8_tc) else 1
+    smem_braw_v4 = (bn * raw_b_v4 * bk_sub_eff) if stage_raw_b else 0
     stage_v4 = smem_a_v4 + (smem_braw_v4 if stage_raw_b else smem_b_v4) + (((bm + bn) * k_per_stage * 4 + 15) // 16 if use_block_sf_mma else 0)
     sb_scratch_v4 = smem_b_v4 if stage_raw_b else 0
     total_smem = (stages * stage_v4 + sb_scratch_v4) * 16 + lut_smem
@@ -809,8 +827,8 @@ def _emit_parametric_tc_gemm(
     if not eff_nvfp4 and not use_w4a4_nvfp4_tc and not use_w8a8_mxfp8_tc:
         if weight_micro is not None:
             if stage_raw_b and raw_b_spec is not None:
-                load_b_raw = _emit_tc_raw_b_cp_async(smem_braw_v4=smem_braw_v4, raw_v4=raw_b_v4, threads=threads, raw_ptr=f"w_{raw_b_spec.name}", nkb_expr="num_k_tiles", block_bytes=int(raw_b_spec.block_bytes), zfill_ptr="A")
-            load_b = _emit_tc_codec_b_unpack(bn=bn, total_warps=total_warps, dec_fn=w_dec_fn, call_args=b_dec_args, row_v4=row_v4, swz_fn="tc_swz")
+                load_b_raw = _emit_tc_raw_b_cp_async(smem_braw_v4=smem_braw_v4, raw_v4=raw_b_v4, threads=threads, raw_ptr=f"w_{raw_b_spec.name}", nkb_expr="num_k_blks", block_bytes=int(raw_b_spec.block_bytes), zfill_ptr="A", bk_sub=bk_sub_eff)
+            load_b = _emit_tc_codec_b_unpack(bn=bn, total_warps=total_warps, dec_fn=w_dec_fn, call_args=b_dec_args, row_v4=row_v4, swz_fn="tc_swz", bk_sub=bk_sub_eff, nkb_expr="num_k_blks")
         elif trans_b or is_direct_w_bf16:
             b_sym = "w_data" if is_direct_w_bf16 else "B_mat"
             load_b = _emit_tc_gemm_cp_async_stage(smem_ptr="sB", total_v4=smem_b_v4, row_v4=row_v4, threads=threads, row_base="bn0", row_lim="N", k_off_expr="k_off", k_lim_expr="K", epv=epv, elem_bytes=elem_bytes, g_ptr_expr=f"{b_sym} + b_batch + (int64_t)gr * K + gc", fast_flag="fast_b", swz_fn="tc_swz", indent="            ")
@@ -871,7 +889,7 @@ def _emit_parametric_tc_gemm(
     pipe_lines = _emit_stratum_pipeline(stages=stages, split_k=split_k, sk_tot_expr="", stg_v4=stage_v4, sa_v4=smem_a_v4, sb_v4=smem_braw_v4 if stage_raw_b else smem_b_v4, bm=bm, kps=k_per_stage, k_off_expr=f"k_tile * {bk}", ld_body=[*load_a, *(load_b_raw if stage_raw_b else ([] if is_codec_bf16 else load_b)), "            cp_async_commit();"], mma_lines=mma_lines, is_nvfp4_sf=use_block_sf_mma, use_raw_b=stage_raw_b, post_wait_unpack=load_b if stage_raw_b else None, post_mma_decode=load_b if (is_codec_bf16 and not stage_raw_b) else None, pre_computed_kt=True, post_sync=False)
     body = [
         *_emit_tc_gemm_cta_prologue(bm=bm, bn=bn, wn=wn, split_k=split_k, bk=bk, smem_decls=smem_decls), *batch_setup,
-        *([f"    const int32_t num_k_tiles = (K + {bk} - 1) / {bk};"] if is_codec_bf16 else []), *setup, *lut_lines,
+        *([f"    const int32_t num_k_blks = (K + 63) / 64;"] if is_codec_bf16 else []), *setup, *lut_lines,
         *_emit_tc_gemm_acc_zero(tm, tn), "    {", *pipe_lines, "    }", *sparse_tail_lines,
         *_emit_tc_gemm_epilogue_store(tm=tm, tn=tn, eff_out_bf16=eff_out_bf16, eff_eps=eff_eps, ep_call=ep_call, split_k=split_k, scale_mul=fp8_sc, row_scale_sym=("A_sc" if use_w8a8_prequant_a else "")),
     ]
