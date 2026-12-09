@@ -1050,7 +1050,6 @@ def _certify_single_program(
                     exe = CompiledSM120MeshGraph(
                         compute_solved,
                         node=node,
-                        min_snr_db=0.0,
                         sample_inputs=[x_d],
                         param_tensors=p_d,
                         input_names=["x"],

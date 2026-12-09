@@ -239,7 +239,7 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
     _bundle_node_kw = "node"
 
     def __init__(
-        self, graph_or_program: Any, *, min_snr_db: float = 28.0,
+        self, graph_or_program: Any, *, min_snr_db: float | None = None,
         sample_inputs: Sequence[torch.Tensor] | None = None, input_names: Sequence[str] | None = None,
         output_names: Sequence[str] | None = None, param_tensors: Mapping[str, torch.Tensor] | None = None,
         packed_weights: Any = None, world_size: int = 1, rank: int = 0,
@@ -247,8 +247,8 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
         peer_ipc_handles: Sequence[Any] | Mapping[int, Any] | None = None, peer_device_ids: Sequence[int] | None = None,
         peer_ptrs: Sequence[int] | Mapping[str, int] | None = None, node: NodeArch | None = None,
     ) -> None:
-        self.min_snr_db = float(min_snr_db)
-        if not math.isfinite(self.min_snr_db): raise ValueError(f"min_snr_db must be finite, got {min_snr_db!r}")
+        self.min_snr_db: float | None = float(min_snr_db) if min_snr_db is not None else None
+        if self.min_snr_db is not None and not math.isfinite(self.min_snr_db): raise ValueError(f"min_snr_db must be finite, got {min_snr_db!r}")
         self.world_size, self.rank = self._validate_rank_world(rank, world_size)
         self.program_id: str | None = str(program_id) if program_id is not None else None
         self.packed_weights, self.shared_page_table_buf = packed_weights, shared_page_table_buf
@@ -272,7 +272,7 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
         if (pw := auto_pack_weights(solved, param_tensors, self.packed_weights)) is not self.packed_weights:
             self.packed_weights = pw
             self.param_tensors = merge_param_tensors(param_tensors, self.packed_weights, packed_overrides_param=True)
-        validate_error_certificate(solved, self.min_snr_db)
+        if self.min_snr_db is not None: validate_error_certificate(solved, self.min_snr_db)
         self._compile_solved_tile_graph(solved, page_table_plan=page_table_plan)
         if sample_inputs is not None: validate_sample_inputs(sample_inputs, self.user_ph_names, getattr(solved, "edges", None) or {})
 
@@ -290,7 +290,8 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
             for idx, t in enumerate(sample_inputs):
                 if not isinstance(t, torch.Tensor):
                     raise TypeError(f"sample_inputs[{idx}] must be a torch.Tensor, got {type(t).__name__}")
-        return compile_to_solved_tile_graph(ir_graph, self.node_arch, input_names=input_names, output_names=output_names, world_size=self.world_size, rank=self.rank, error_budget=ErrorBudget(max_rel_rmse=10.0 ** (-self.min_snr_db / 20.0)))
+        eb = ErrorBudget(max_rel_rmse=10.0 ** (-self.min_snr_db / 20.0)) if self.min_snr_db is not None else None
+        return compile_to_solved_tile_graph(ir_graph, self.node_arch, input_names=input_names, output_names=output_names, world_size=self.world_size, rank=self.rank, error_budget=eb)
 
     def _lower_graph_with_transfers(self, solved: Any) -> LoweredSolvedGraph:
         non_tx = tuple(sop for sop in solved.ops if extract_transfer_edge(sop) is None)

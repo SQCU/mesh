@@ -1298,6 +1298,15 @@ def pack_weights_for_solved_graph(solved: SolvedTileGraph, state_dict: Mapping[s
             if not isinstance(raw := state_dict[sd_key], torch.Tensor): raise TypeError(f"Weight edge {ename!r} must be a torch.Tensor")
             w_raw = raw.detach()
             sh, nel, rbytes = tuple(int(d) for d in w_raw.shape), int(w_raw.numel()), int(w_raw.numel() * w_raw.element_size())
+            if w_raw.ndim == 2 and sh[0] >= 64 and (sh[0] % 64) == 0:
+                out_had_basis: Any = None
+                for op in solved.ops:
+                    if ename in op.in_edges and op.out_edges and (oe := solved.edges.get(op.out_edges[0])) is not None and oe.state.is_fwht64:
+                        ob_l = oe.state.codec.unwrap_transforms().ortho_bases if isinstance(oe.state.codec, CodecExpr) else ()
+                        out_had_basis = ob_l[0] if ob_l else ca.RAD_FWHT64_BASIS
+                        break
+                if out_had_basis is not None:
+                    w_raw = _apply_ortho_torch(w_raw.float().transpose(0, 1).contiguous(), out_had_basis, inverse=False).transpose(0, 1).contiguous().to(w_raw.dtype)
             cexpr = (
                 ((codec_exprs.get(ename) or codec_exprs.get(sd_key)) if codec_exprs else None)
                 or next((ce for op in solved.ops if ename in op.in_edges for ce in (getattr(op.tile_program, "weight_codec", None), dict(op.attrs).get("weight_codec"), dict(op.attrs).get("codec_expr"), getattr(op.orig_ir_node, "attrs", {}).get("weight_codec") if op.orig_ir_node else None, getattr(op.orig_ir_node, "attrs", {}).get("codec_expr") if op.orig_ir_node else None) if isinstance(ce, CodecExpr)), None)
