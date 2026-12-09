@@ -455,7 +455,7 @@ def _emit_k_axis_block_split_tc_gemm(
             else:
                 raise ValueError(f"SM120 MR K-axis split non-MR stratum {(st.k_start, st.k_len, st.codec)} cannot be silently coerced")
         mr_strata_arg = tuple(
-            (int(st.k_start), int(st.k_len), mc, f"{(st.stream_prefix or f'w_s{si}_').removeprefix('w_')}data", f"{(st.stream_prefix or f'w_s{si}_').removeprefix('w_')}rscale")
+            (int(st.k_start), int(st.k_len), mc, f"{(st.stream_prefix or f'w_s{si}_').removeprefix('w_')}data", f"{(st.stream_prefix or f'w_s{si}_').removeprefix('w_')}rscale", str(st.gain_stream).removeprefix("w_"))
             for si, st, mc in mr_entries
         )
         single_mr = len(mr_entries) == 1 and not aux_strata
@@ -861,7 +861,7 @@ def _emit_mixed_radix_tc_gemm(
     stages: int | None = None, split_k: int = 1, plan: ParetoTilePlan | None = None, out_bf16: bool | None = None,
     epilogue_ops: Sequence[Any] = (), kernel_name: str | None = None,
     k_hi: int = 0, w_hi_stream: str = "", w_lo_stream: str = "data", w_lo_rscale_stream: str = "rscale",
-    mr_strata: Sequence[tuple[int, int, Any, str, str]] = (),
+    mr_strata: Sequence[tuple[Any, ...]] = (),
     aux_strata: Sequence[tuple[int, int, str, str]] = (),
 ) -> Sm120JitKernelSource:
     """Pipelined SM120 2D tile morphism: ``BlockSplitSum`` (K coproduct) o ``LayoutMorphism`` (CTA/warp/swizzle) o ``MixedRadixPack``."""
@@ -892,10 +892,10 @@ def _emit_mixed_radix_tc_gemm(
     hi_swz_src = emit_smem_swizzle_fn("tc_mr_hi_swz", _build_smem_layout(max(eff_bm, eff_bn), 32, 2, plan=eff_plan))[0] if has_aux_bf16 else ""
     nv4_swz_src = emit_smem_swizzle_fn("tc_mr_nv4_swz", _build_smem_layout(max(eff_bm, eff_bn), 32, 1, plan=eff_plan))[0] if has_aux_nv4 else ""
 
-    eff_mr_strata: tuple[tuple[int, int | None, Any, str, str, str, str], ...] = (
-        tuple((int(sk0), int(skl), smr, f"W_s{si}", f"SW_s{si}", ws, sws) for si, (sk0, skl, smr, ws, sws) in enumerate(mr_strata))
+    eff_mr_strata: tuple[tuple[int, int | None, Any, str, str, str, str, str], ...] = (
+        tuple((int(e[0]), int(e[1]), e[2], f"W_s{si}", f"SW_s{si}", str(e[3]), str(e[4]), (str(e[5]) if len(e) > 5 else "")) for si, e in enumerate(mr_strata))
         if len(mr_strata) > 1 else
-        ((int(mr_strata[0][0]) if mr_strata else eff_khi, int(mr_strata[0][1]) if mr_strata else None, mr_strata[0][2] if mr_strata else mr_expr, "W", "SW", mr_strata[0][3] if mr_strata else w_lo_stream, mr_strata[0][4] if mr_strata else w_lo_rscale_stream),)
+        ((int(mr_strata[0][0]) if mr_strata else eff_khi, int(mr_strata[0][1]) if mr_strata else None, mr_strata[0][2] if mr_strata else mr_expr, "W", "SW", str(mr_strata[0][3]) if mr_strata else w_lo_stream, str(mr_strata[0][4]) if mr_strata else w_lo_rscale_stream, (str(mr_strata[0][5]) if (mr_strata and len(mr_strata[0]) > 5) else "")),)
     )
     multi_mr = len(eff_mr_strata) > 1
     all_aux: tuple[tuple[int, int, str, str, str], ...] = (
@@ -926,8 +926,10 @@ def _emit_mixed_radix_tc_gemm(
         else:
             aux_params.extend([(f"const uint8_t* __restrict__ {asym}_data", f"{asym}_data", "ptr"), (f"const uint8_t* __restrict__ {asym}_scale", f"{asym}_scale", "ptr"), (f"const float* __restrict__ {asym}_gscale", f"{asym}_gscale", "ptr")])
             aux_binds.extend([(f"{asym}_data", "weight_stream", f"{apfx}data"), (f"{asym}_scale", "weight_stream", f"{apfx}scale"), (f"{asym}_gscale", "weight_stream", f"{apfx}gscale")])
-    w_params = [p for _sk0, _skl, _smr, wsym, swsym, _ws, _sws in eff_mr_strata for p in ((f"const int8_t* __restrict__ {wsym}", wsym, "ptr"), (f"const float* __restrict__ {swsym}", swsym, "ptr"))]
-    w_binds = tuple(b for _sk0, _skl, _smr, wsym, swsym, ws, sws in eff_mr_strata for b in ((wsym, "weight_stream", ws), (swsym, "weight_stream", sws)))
+    uniq_gains = list(dict.fromkeys(gs for *_, gs in eff_mr_strata if gs))
+    gain_sym_map = {gs: f"GAIN_s{gi}" for gi, gs in enumerate(uniq_gains)}
+    w_params = [p for _sk0, _skl, _smr, wsym, swsym, _ws, _sws, _gs in eff_mr_strata for p in ((f"const int8_t* __restrict__ {wsym}", wsym, "ptr"), (f"const float* __restrict__ {swsym}", swsym, "ptr"))] + [(f"const float* __restrict__ {gsym}", gsym, "ptr") for gsym in gain_sym_map.values()]
+    w_binds = tuple(b for _sk0, _skl, _smr, wsym, swsym, ws, sws, _gs in eff_mr_strata for b in ((wsym, "weight_stream", ws), (swsym, "weight_stream", sws))) + tuple((gsym, "weight_stream", gs) for gs, gsym in gain_sym_map.items())
     params = [
         ("const int8_t* __restrict__ A", "A", "ptr"), ("const float* __restrict__ SA", "SA", "ptr"),
         *aux_params, *w_params,
@@ -1007,7 +1009,7 @@ def _emit_mixed_radix_tc_gemm(
     # Single unified C0_COMM loop over 1..N MixedRadix strata
     mr_loop_lines: list[str] = [f"    float s_acc[RA][RW][{tm}][{tn}][4];"] if multi_mr else []
     acc_dst = "s_acc" if multi_mr else "f_acc"
-    for si, (sk0, skl, smr, wsym, swsym, _ws, _sws) in enumerate(eff_mr_strata):
+    for si, (sk0, skl, smr, wsym, swsym, _ws, _sws, s_gs) in enumerate(eff_mr_strata):
         s_ba, s_bw = max(1, int(smr.base_a)), max(2, int(smr.base_w))
         s_kw = max(32, ((max(1, int(smr.k_window)) + 31) // 32) * 32)
         s_spk, klen_e = max(1, s_kw // stg_bk), ("k_lo" if skl is None else str(skl))
@@ -1035,7 +1037,8 @@ def _emit_mixed_radix_tc_gemm(
             if eff_sk > 1 else
             [f"        const int32_t kt0_s = 0, n_kt_s = ({klen_e} + {stg_bk} - 1) / {stg_bk};"]
         )
-        scale_op = f"f_acc[u][v][mi][ni][e] += s_acc[u][v][mi][ni][e] * sa_v * ((cn < N) ? {swsym}[cn] : 0.0f);" if multi_mr else f"f_acc[u][v][mi][ni][e] *= sa_v * ((cn < N) ? {swsym}[cn] : 0.0f);"
+        g_mul = f" * {gain_sym_map[s_gs]}[0]" if s_gs else ""
+        scale_op = f"f_acc[u][v][mi][ni][e] += s_acc[u][v][mi][ni][e] * sa_v * ((cn < N) ? {swsym}[cn] : 0.0f){g_mul};" if multi_mr else f"f_acc[u][v][mi][ni][e] *= sa_v * ((cn < N) ? {swsym}[cn] : 0.0f){g_mul};"
         mr_loop_lines.extend([
             f"    {{ // MR stratum {si}: k0={sk0}, k_len={klen_e}, ba={s_ba}, bw={s_bw}, kw={s_kw}",
             *([f"        #pragma unroll\n        for (int mi = 0; mi < {tm}; ++mi) for (int ni = 0; ni < {tn}; ++ni) for (int e = 0; e < 4; ++e) {{ i_acc[mi][ni][e] = 0; for (int u = 0; u < RA; ++u) for (int v = 0; v < RW; ++v) s_acc[u][v][mi][ni][e] = 0.0f; }}"] if multi_mr else []),

@@ -272,6 +272,9 @@ def generate_certified_domain(
         ProgramSpec("ref_ridge_fp8_4096", True, "linear", 2048, 4096, 4096, 4096, 1, ("fp8_e4m3",)),
         ProgramSpec("ref_ridge_lut4had_4096", True, "linear", 2048, 4096, 4096, 4096, 1, ("lut4_16_had",)),
         ProgramSpec("ref_ridge_mr1x2_4096", True, "linear", 2048, 4096, 4096, 4096, 1, ("mr1x2_i8",)),
+        ProgramSpec("ref_ridge_bs64_res_mr1x2_4096", True, "linear", 2048, 4096, 4096, 4096, 1, ("bs64_bf16__res_mr1x2_i8__mr1x2_i8",)),
+        ProgramSpec("ref_ridge_carry_mr1x2_4096", True, "linear", 2048, 4096, 4096, 4096, 1, ("carry_mr1x2_i8__mr1x2_i8",)),
+        ProgramSpec("ref_ridge_autosynth_4096", True, "linear", 2048, 4096, 4096, 4096, 1, ("auto",)),
         # 2. Homomorphic chains (interior edges UNPINNED to catch disguised repr_convert seams)
         ProgramSpec("ref_chain2_had", True, "chain", 64, 1024, 1024, 1024, 2, ("lut4_16_had", "lut4_16_had"), pin_interior_bf16=False),
         ProgramSpec("ref_chain4_had", True, "chain", 64, 1024, 1024, 1024, 4, ("lut4_16_had", "lut4_16_had", "lut4_16_had", "lut4_16_had"), pin_interior_bf16=False),
@@ -440,11 +443,26 @@ def _build_ir_and_reference(
 
     def _add_lin(nid: str, x_nm: str, w_nm: str, y_nm: str, m: int, n: int, k: int, cname: str, w_t: Any) -> None:
         nonlocal total_flops, weight_bytes
-        cexpr = _resolve_codec_expr(cname)
         _add_val(w_nm, (n, k))
         _add_val(y_nm, (m, n))
-        wcodecs[w_nm] = cexpr
         params[w_nm] = w_t
+        if cname.strip().lower() == "auto":
+            nodes.append(
+                nir.IRNode(
+                    kind=nir.MG_OP_LINEAR,
+                    mg_dtype=dt,
+                    inputs=[x_nm, w_nm],
+                    outputs=[y_nm],
+                    u=[m, n, k, 0, 0, 0, 0, 0],
+                    attrs={"node_id": nid},
+                    op=alg.ContractOp(),
+                )
+            )
+            total_flops += 2.0 * float(m) * float(n) * float(k)
+            weight_bytes += float(n) * float(k) * 2.0
+            return
+        cexpr = _resolve_codec_expr(cname)
+        wcodecs[w_nm] = cexpr
         nodes.append(
             nir.IRNode(
                 kind=nir.MG_OP_WCODEC_LINEAR,
@@ -937,6 +955,9 @@ def _certify_single_program(
         )
 
         # 1. Compile the full program (including collective plan for req_w > 1) and time compilation
+        from mesh_compiler.basis_gauge_types import ErrorBudget
+
+        has_auto_codec = any(str(c).strip().lower() == "auto" for c in spec.codecs)
         t_compile_0 = time.perf_counter()
         solved = compile_to_solved_tile_graph(
             ir_graph,
@@ -945,11 +966,20 @@ def _certify_single_program(
             output_names=["y"],
             pinned_edge_states=pinned,
             weight_codecs=wcodecs or None,
+            error_budget=(ErrorBudget(max_total_kl=0.05, max_rel_rmse=0.05) if has_auto_codec else None),
             fabric=fab,
             world_size=req_w,
             rank=0,
             participants=parts if req_w > 1 else None,
         )
+        if has_auto_codec:
+            synth_wb = 0.0
+            for sop in solved.ops:
+                s_wc = dict(sop.attrs).get("weight_codec")
+                if s_wc is not None and sop.tile_program is not None:
+                    synth_wb += float(sop.tile_program.n) * float(sop.tile_program.k) * (_codec_bpe(s_wc) / 8.0)
+            if synth_wb > 0.0:
+                local_wbytes = synth_wb
 
         realized_w = 1
         est_comm_us = 0.0

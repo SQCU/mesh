@@ -1231,6 +1231,19 @@ def project_codec_expr(expr: CodecExpr) -> tuple[str, str, float, int]:
 def parse_codec_expr(name: str, bits_per_elem: float = -1.0, basis: str = "") -> CodecExpr:
     key, bkey = name.strip().lower(), basis.strip().lower()
     if key in ("zero", "null", "atom_zero") or bits_per_elem == 0.0: return ATOM_ZERO
+    if key.startswith("bs") and "__" in key and "_" in key.split("__", 1)[0]:
+        bs_left, lo_s = key.split("__", 1)
+        bs_head, hi_s = bs_left.split("_", 1)
+        if bs_head[2:].isdigit():
+            k_hi_v = int(bs_head[2:])
+            e_hi, e_lo = parse_codec_expr(hi_s, -1.0, bkey), parse_codec_expr(lo_s, -1.0, bkey)
+            return BlockSplitSum((BlockStratum("hi", k_hi_v, e_hi), BlockStratum("lo", max(64, 4096 - k_hi_v), e_lo)), k_total=max(k_hi_v + 64, 4096))
+    if key.startswith("carry_") and "__" in key:
+        p0, p1 = key[6:].split("__", 1)
+        e0, e1 = parse_codec_expr(p0, -1.0, bkey), parse_codec_expr(p1, -1.0, bkey)
+        if isinstance(e0, OrthoWrap) and isinstance(e1, OrthoWrap) and e0.basis == e1.basis:
+            return OrthoWrap(e0.basis, RecurrentCarryCodec(e0.inner, e1.inner, True, 64))
+        return RecurrentCarryCodec(e0, e1, True, 64)
     if key.startswith("res_") and "__" in key:
         p0, p1 = key[4:].split("__", 1)
         e0, e1 = parse_codec_expr(p0, -1.0, bkey), parse_codec_expr(p1, -1.0, bkey)
@@ -1273,7 +1286,7 @@ def parse_codec_expr(name: str, bits_per_elem: float = -1.0, basis: str = "") ->
         best_rsp: RadixSpec | None = None
         for qa_cand in (3, 1):
             cands_r = [
-                sp for sp in synthesize_radix_configs(q_a_max=qa_cand, q_w_max=1, hw_a_bits=8, hw_w_bits=8, k_windows=(64, 32, 16))
+                sp for sp in synthesize_radix_configs(q_a_max=qa_cand, q_w_max=1, hw_a_bits=8, hw_w_bits=8, k_windows=(512, 256, 128, 64, 32, 16))
                 if sp.row_pack == ra_i and sp.col_pack == rw_i
             ]
             if cands_r:
@@ -1366,7 +1379,11 @@ def to_bilinear_terms(expr: CodecExpr, *, total_width: int = 4096, channel_energ
         elif isinstance(core, ResidualCode):
             _emit(core.base, _tag(name, f"s{stage}"), sup, w, e_off, e_frac, nb, nga, ngf, stage)
             bb_m, eb_m, _, _ = _leaf_moments(core.base, inside_basis=any(b.is_hadamard for b in nb))
-            out.append(BilinearTerm(_tag(name, f"res{stage+1}"), "low_rank" if int(core.rank_r) > 0 else "full_plane", w, tw, core.residual, nb, nga, ngf, None, stage + 1, 0, int(core.rank_r), e_frac * min(0.25, max(1e-7, eb_m + bb_m * bb_m))))
+            res_ef = e_frac * min(0.25, max(1e-7, eb_m + bb_m * bb_m))
+            if int(core.rank_r) > 0:
+                out.append(BilinearTerm(_tag(name, f"res{stage+1}"), "low_rank", w, tw, core.residual, nb, nga, ngf, None, stage + 1, 0, int(core.rank_r), res_ef))
+            else:
+                _emit(core.residual, _tag(name, f"res{stage+1}"), "full_plane", w, e_off, res_ef, nb, nga, ngf, stage + 1)
         elif isinstance(core, SubspaceSplitSum):
             f = min(1.0, float(core.rank_r) / max(1.0, float(core.k_total or w)))
             out.append(BilinearTerm(_tag(name, "sub"), "low_rank", w, tw, core.subspace, nb, nga, ngf, None, stage, 0, int(core.rank_r), e_frac * f))
@@ -1378,7 +1395,7 @@ def to_bilinear_terms(expr: CodecExpr, *, total_width: int = 4096, channel_energ
             out.append(BilinearTerm(name or "mr", sup, w, tw, core, nb, nga, ngf, core.radix_spec, stage, 0, 0, e_frac))
         elif isinstance(core, RecurrentCarryCodec):
             _emit(core.base, _tag(name, "base"), sup, w, e_off, e_frac, nb, nga, ngf, stage)
-            out.append(BilinearTerm(_tag(name, "carry"), "full_plane", w, tw, core.carry, nb, nga, ngf, None, stage + 1, 0, 0, e_frac * 0.01))
+            _emit(core.carry, _tag(name, "carry"), "full_plane", w, e_off, e_frac * 0.01, nb, nga, ngf, stage + 1)
         elif isinstance(core, KVCacheCodec):
             hf = core.hot_fraction; hw = max(1, int(round(w * hf)))
             _emit(core.hot, _tag(name, "hot"), "seq_window", hw, e_off, e_frac * hf, nb, nga, ngf, stage)
@@ -1946,7 +1963,7 @@ def _enumerate_single_stratum_polycodecs(
     if not is_link and arch.supports_mma(HwOperand.I8):
         i8_mma = arch.primary_cu.mma_for(HwOperand.I8)
         min_kw = max(16, int(i8_mma.tile_k)) if i8_mma is not None else 16
-        kw_set = tuple(kw for kw in (16, 32, 64, 128) if kw >= min_kw) or (min_kw,)
+        kw_set = tuple(kw for kw in (16, 32, 64, 128, 256, 512) if kw >= min_kw) or (min_kw,)
         af_meas = float(tensor_moments.act_active_fraction) if tensor_moments is not None else 1.0
         af_set = (1.0, af_meas) if af_meas < 0.95 else (1.0,)
         pr2_rot = tensor_moments.lookup(rotated=True, k_outliers=0)[0] if tensor_moments is not None else 7.3
@@ -2025,8 +2042,9 @@ def _enumerate_single_stratum_polycodecs(
             cands.append(_g(OrthoWrap(basis, ResidualCode(lv, lut2_g64, 0, nt, kt, True))))
         elif isinstance(lv, MixedRadixPack) and lv.carry_free_mma and lv.radix_spec.overflow_prob(peak_to_rms2=pr2_post_sp) < 0.85:
             mr_res = _g(OrthoWrap(basis, ResidualCode(lv, lv, 0, nt, kt, True)))
-            cands.append(mr_res)
-            wrapped_bases.append(mr_res)
+            mr_carry = _g(OrthoWrap(basis, RecurrentCarryCodec(lv, lv, True, 64)))
+            cands.extend((mr_res, mr_carry))
+            wrapped_bases.extend((mr_res, mr_carry))
             if effective_bpe(mr_res) < 6.0:
                 cands.append(_g(OrthoWrap(basis, ResidualCode(ResidualCode(lv, lv, 0, nt, kt, True), lv, 0, nt, kt, True))))
 

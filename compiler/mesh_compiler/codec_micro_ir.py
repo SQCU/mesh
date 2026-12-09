@@ -277,9 +277,11 @@ class _LowerBuilder:
             return sv
         if isinstance(expr, OrthoWrap): return self._emit_ortho(expr, self.lower_decode(expr.inner, pfx), is_encode=False)
         if isinstance(expr, DiagonalGauge):
+            if expr.folded_into_norm:
+                return self.lower_decode(expr.inner, pfx)
             inner, db, ov = self.lower_decode(expr.inner, pfx), f"{pfx}diag", self.next_ssa("diag")
             self.add_input(BufferSpec(db, "f32", "diag", 256))
-            self.ops.append(DiagonalGaugeOp(ov, inner, db, True, float(expr.alpha), bool(expr.folded_into_norm)))
+            self.ops.append(DiagonalGaugeOp(ov, inner, db, True, float(expr.alpha), False))
             return ov
         if isinstance(expr, CodecAtom):
             if expr.kind == AtomKind.ZERO:
@@ -1854,6 +1856,8 @@ class TransducerStratum:
     is_pure_nvfp4: bool = False
     is_pure_bf16: bool = False
     sparse_nvfp4: tuple[int, str] | None = None
+    stage_idx: int = 0
+    gain_stream: str = ""
 
 
 @dataclass(frozen=True)
@@ -1874,6 +1878,8 @@ class CodecTransducerSpec:
     bulk_macs_per_hw_op: float = 1.0
     bulk_active_fraction: float = 1.0
     radix_spec: Any = None
+    mr_strata: tuple[TransducerStratum, ...] = ()
+    bilinear_terms: Any = None
     codebook_space_s: int = 0
     codebook_group_dim: int = 1
     is_hadamard: bool = False
@@ -2030,9 +2036,9 @@ def lower_codec_to_transducer(
     """Single canonical structural lowering of ``CodecExpr`` -> ``CodecTransducerSpec`` (sole AST consumer)."""
     from .codec_algebra import (
         IDENTITY_BASIS, BlockSplitSum, BlockStratum, DiagonalGauge,
-        MixedRadixPack, OrthoKind, OrthoWrap, ResidualCode, SparseOutlierSplit,
+        MixedRadixPack, OrthoKind, OrthoWrap, RecurrentCarryCodec, ResidualCode, SparseOutlierSplit,
         StreamLutCode, SubspaceSplitSum, codec_roofline_factors, effective_bpe,
-        resolve_k_axis_block_split_strata,
+        resolve_k_axis_block_split_strata, to_bilinear_terms,
     )
 
     def _unwrap(ex: CodecExpr) -> CodecExpr:
@@ -2062,7 +2068,7 @@ def lower_codec_to_transducer(
     dec_ops = _micro_decode_alu_ops(micro_top)
     core = _unwrap(codec)
 
-    def _build_stratum(k0: int, kl: int, sc: CodecExpr, s_nm: str, pfx: str = "") -> TransducerStratum:
+    def _build_stratum(k0: int, kl: int, sc: CodecExpr, s_nm: str, pfx: str = "", stage: int = 0, gain_s: str = "") -> TransducerStratum:
         sc_u = _unwrap(sc)
         sc_had = any(b.is_hadamard for b in sc.unwrap_transforms().ortho_bases)
         sm = lower_codec_expr(sc, direction="decode", skip_fwht=bool(skip_fwht))
@@ -2077,45 +2083,68 @@ def lower_codec_to_transducer(
                     sp_nv4 = (int(sc_u.k_outliers), "bf16" if sp_v.dtype in ("bf16", "u16") else ("fp8" if sp_v.dtype in ("fp8", "u8") else "f32"))
         return TransducerStratum(
             k0, kl, sc, sm, cds, direct_atoms, mr_s, sc_had, s_nm, uses_e4m3,
-            _micro_has_cross_lane_ops(sm), pfx, _micro_is_pure_nvfp4(sm), _micro_is_pure_bf16(sm), sp_nv4,
+            _micro_has_cross_lane_ops(sm), pfx, _micro_is_pure_nvfp4(sm), _micro_is_pure_bf16(sm), sp_nv4, stage, gain_s,
         )
 
     strata_list: list[TransducerStratum] = []
     final_gain_param = ""
-    if isinstance(core, BlockSplitSum):
-        ks_res = resolve_k_axis_block_split_strata(codec, int(k_dim))
-        raw_st: list[tuple[int, int, CodecExpr]] = list(ks_res) if ks_res is not None else []
-        if not raw_st:
-            pos = 0
-            for s in core.strata:
-                if int(s.width) > 0: raw_st.append((pos, int(s.width), s.codec)); pos += int(s.width)
-        for si, (k0, kl, sc) in enumerate(raw_st):
-            s_nm = core.strata[si].name if si < len(core.strata) else f"s{si}"
-            st_obj = _build_stratum(k0, kl, sc, s_nm, f"w_s{si}_")
-            is_had_top = is_had_top or st_obj.is_hadamard
-            strata_list.append(st_obj)
-    elif isinstance(core, ResidualCode) and int(core.rank_r) <= 0 and int(k_dim) > 0 and (int(k_dim) % 64) == 0:
-        st_b = _build_stratum(0, int(k_dim), core.base, "base", "w_base_")
-        st_r = _build_stratum(0, int(k_dim), core.residual, "res", "w_res_")
-        if (st_b.radix_spec is not None and st_r.radix_spec is not None) or (st_b.is_pure_nvfp4 and st_r.is_pure_nvfp4):
-            strata_list.extend((st_b, st_r))
-            is_had_top = is_had_top or st_b.is_hadamard or st_r.is_hadamard
-            if core.mmse_gauge:
-                final_gain_param = "w_mmse_gain"
-        else:
-            strata_list.append(_build_stratum(0, max(0, int(k_dim)), codec, "main", "w_"))
-    else:
-        strata_list.append(_build_stratum(0, max(0, int(k_dim)), codec, "main", "w_"))
+
+    def _flatten(k0: int, kl: int, ex: CodecExpr, s_nm: str, pfx: str, stage: int, gain_s: str) -> None:
+        nonlocal is_had_top, final_gain_param
+        unw_e = ex.unwrap_transforms()
+        if any(b.is_hadamard for b in unw_e.ortho_bases):
+            is_had_top = True
+        ex_u = _unwrap(ex)
+        if isinstance(ex_u, BlockSplitSum):
+            ks_res = resolve_k_axis_block_split_strata(ex, int(kl))
+            raw_st: list[tuple[int, int, CodecExpr]] = list(ks_res) if ks_res is not None else []
+            if not raw_st:
+                pos = 0
+                for s in ex_u.strata:
+                    if int(s.width) > 0: raw_st.append((pos, int(s.width), s.codec)); pos += int(s.width)
+            for si, (sk0, skl, sc) in enumerate(raw_st):
+                sn = ex_u.strata[si].name if si < len(ex_u.strata) else f"s{si}"
+                _flatten(k0 + sk0, skl, sc, f"{s_nm}:{sn}" if s_nm else sn, f"{pfx}s{si}_", stage, gain_s)
+            return
+        if isinstance(ex_u, ResidualCode) and int(ex_u.rank_r) <= 0 and int(kl) > 0 and (int(kl) % 64) == 0:
+            sub_gain = (f"{pfx}mmse_gain" if ex_u.mmse_gauge else gain_s)
+            before_n = len(strata_list)
+            _flatten(k0, kl, ex_u.base, f"{s_nm}:base" if s_nm else "base", f"{pfx}base_", stage, sub_gain)
+            _flatten(k0, kl, ex_u.residual, f"{s_nm}:res" if s_nm else "res", f"{pfx}res_", stage + 1, sub_gain)
+            added = strata_list[before_n:]
+            if added and (all(st.radix_spec is not None for st in added) or all(st.is_pure_nvfp4 for st in added)):
+                if ex_u.mmse_gauge and not final_gain_param:
+                    final_gain_param = f"{pfx}mmse_gain"
+                return
+            del strata_list[before_n:]
+        if isinstance(ex_u, RecurrentCarryCodec) and int(kl) > 0 and (int(kl) % 64) == 0:
+            before_n = len(strata_list)
+            _flatten(k0, kl, ex_u.base, f"{s_nm}:base" if s_nm else "base", f"{pfx}base_", stage, gain_s)
+            _flatten(k0, kl, ex_u.carry, f"{s_nm}:carry" if s_nm else "carry", f"{pfx}carry_", stage + 1, gain_s)
+            added = strata_list[before_n:]
+            if added and (all(st.radix_spec is not None for st in added) or all(st.is_pure_nvfp4 for st in added)):
+                return
+            del strata_list[before_n:]
+        st_obj = _build_stratum(k0, kl, ex, s_nm or "main", pfx, stage, gain_s)
+        is_had_top = is_had_top or st_obj.is_hadamard
+        strata_list.append(st_obj)
+
+    _flatten(0, max(0, int(k_dim)), codec, "", "w_", 0, "")
 
     hi_strata = tuple(s for s in strata_list if s.legal_codomains == ("bf16",))
     lo_strata = tuple(s for s in strata_list if s.legal_codomains != ("bf16",))
     hi_contiguous_prefix = all(s in hi_strata for s in strata_list[: len(hi_strata)])
     k_hi_cand = sum(s.k_len for s in hi_strata) if hi_contiguous_prefix else 0
-    k_lo_cand = sum(s.k_len for s in lo_strata)
+    k_lo_cand = max(0, int(k_dim) - k_hi_cand) if int(k_dim) > 0 else sum(s.k_len for s in lo_strata)
     i8_ok = bool(lo_strata) and all("i8" in s.legal_codomains for s in lo_strata) and hi_contiguous_prefix and (k_hi_cand == 0 or (k_hi_cand % 16) == 0) and (int(k_dim) <= 0 or (k_lo_cand % 64) == 0)
     fp4_ok = all("fp4" in s.legal_codomains or s.sparse_nvfp4 is not None for s in strata_list)
     fp8_ok = all("fp8" in s.legal_codomains for s in strata_list)
-    mr_spec = lo_strata[0].radix_spec if (len(lo_strata) == 1 and lo_strata[0].radix_spec is not None) else None
+    mr_strata = tuple(s for s in lo_strata if s.radix_spec is not None)
+    all_lo_mr = bool(mr_strata) and len(mr_strata) == len(lo_strata) and all(
+        (int(s.radix_spec.row_pack), int(s.radix_spec.col_pack)) == (int(mr_strata[0].radix_spec.row_pack), int(mr_strata[0].radix_spec.col_pack))
+        for s in mr_strata
+    )
+    mr_spec = mr_strata[0].radix_spec if all_lo_mr else None
     dir_i8 = len(lo_strata) == 1 and ("i8" in lo_strata[0].direct_hw_atoms)
     dir_i4 = len(lo_strata) == 1 and ("i4" in lo_strata[0].direct_hw_atoms)
     uses_e4m3_any = any(s.uses_e4m3_scale for s in lo_strata)
@@ -2131,8 +2160,8 @@ def lower_codec_to_transducer(
     if len(lo_strata) == 1:
         bulk_m, bulk_af, _ = codec_roofline_factors(lo_strata[0].codec)
     elif lo_strata:
-        bulk_c = BlockSplitSum(tuple(BlockStratum(f"lo{i}", s.k_len, s.codec) for i, s in enumerate(lo_strata)), k_total=k_lo_cand)
-        bulk_m, bulk_af, _ = codec_roofline_factors(bulk_c)
+        bulk_m = min(codec_roofline_factors(s.codec)[0] for s in lo_strata) / float(max(1, len({s.stage_idx for s in lo_strata})))
+        bulk_af = max(codec_roofline_factors(s.codec)[1] for s in lo_strata)
     else:
         bulk_m, bulk_af = macs_op, act_frac
 
@@ -2149,7 +2178,9 @@ def lower_codec_to_transducer(
         bpe_bytes=max(0.0, bpw / 8.0), lut_sram_bytes=lut_b, decode_alu_ops=dec_ops,
         macs_per_hw_op=macs_op, active_fraction=act_frac, acc_guard_k=guard_k,
         bulk_macs_per_hw_op=bulk_m, bulk_active_fraction=bulk_af,
-        radix_spec=mr_spec, codebook_space_s=cb_s, codebook_group_dim=cb_g,
+        radix_spec=mr_spec, mr_strata=mr_strata,
+        bilinear_terms=to_bilinear_terms(codec, total_width=max(64, int(k_dim) or 4096)),
+        codebook_space_s=cb_s, codebook_group_dim=cb_g,
         is_hadamard=is_had_top, unfolded_diag=unfolded_diag,
         direct_hw_i4=dir_i4, direct_hw_i8=dir_i8, uses_e4m3_scale=uses_e4m3_any,
         is_direct_bf16=is_direct_bf16, final_gain_param=final_gain_param,

@@ -1109,7 +1109,7 @@ def _emit_rms_norm_kernel(
     scale_mode, (ra, ba), q_a_max, k_hi, has_fwht64, quant_mode = _resolve_row_output_repr(prog, ep_ops, out_atom=out_atom, emitter="_emit_rms_norm_kernel")
     o_bf16 = (quant_mode == "none") and _atom_is_bf16(out_atom)
     scalar_eps = tuple(op for op in ep_ops if op.kind not in ("fwht64", "ifwht64", "quant_i8", "quant_fp8"))
-    rad_mask = int(meta.get("rad_sign_mask", st_pd.get("rad_sign_mask", 0)) or 0) & ((1 << 64) - 1)
+    rad_mask = int(meta.get("rad_sign_mask", st_pd.get("rad_sign_mask", resolve_canonical_epilogue(prog).rad_sign_mask)) or resolve_canonical_epilogue(prog).rad_sign_mask) & ((1 << 64) - 1)
     if scale_mode == "per_row" and quant_mode == "i8":
         return _emit_per_row_i8_pack_kernel(
             kernel_name=kernel_name, prog=prog, ep_ops=ep_ops, rows_total=max(1, int(prog.batch * prog.m)), n_warps=n_warps,
@@ -1174,7 +1174,7 @@ def _emit_pointwise_kernel(
     out_atom = prog.epilogue.out_type.primary_atom if prog.epilogue.out_type else in_atom
     scale_mode, (ra, ba), q_a_max, k_hi, has_fwht64, quant_mode = _resolve_row_output_repr(prog, ep_ops, out_atom=out_atom, emitter="_emit_pointwise_kernel")
     scalar_eps = tuple(op for op in ep_ops if op.kind not in ("fwht64", "ifwht64", "quant_i8", "quant_fp8"))
-    rad_mask = int(meta.get("rad_sign_mask", st_pd.get("rad_sign_mask", 0)) or 0) & ((1 << 64) - 1)
+    rad_mask = int(meta.get("rad_sign_mask", st_pd.get("rad_sign_mask", resolve_canonical_epilogue(prog).rad_sign_mask)) or resolve_canonical_epilogue(prog).rad_sign_mask) & ((1 << 64) - 1)
     in_bf16, o_bf16 = _atom_is_bf16(in_atom), (quant_mode == "none") and _atom_is_bf16(out_atom)
     in_ty, o_ty = _c_elem_type(in_bf16), ("int8_t" if quant_mode == "i8" else ("uint8_t" if quant_mode == "fp8" else _c_elem_type(o_bf16)))
     y_mod = max(0, int(pw_op.broadcast_mod or meta.get("y_mod", 0)))
@@ -1295,7 +1295,7 @@ def _emit_repr_convert_kernel(
     src_q, dst_q, src_nv4, dst_nv4 = src_cod in ("i8", "fp8"), dst_cod in ("i8", "fp8"), src_cod == "nvfp4", dst_cod == "nvfp4"
     scale_mode, (ra, ba), q_a_max, k_hi, _, _ = _resolve_row_output_repr(prog, ep_ops, out_atom=(TensorAtom.INT8_SYM if dst_cod == "i8" else TensorAtom.BF16), emitter="_emit_repr_convert_kernel")
     scalar_eps = tuple(op for op in ep_ops if op.kind not in ("fwht64", "ifwht64", "quant_i8", "quant_fp8"))
-    rad_mask = int(meta.get("rad_sign_mask", st_pd.get("rad_sign_mask", 0)) or 0) & ((1 << 64) - 1)
+    rad_mask = int(meta.get("rad_sign_mask", st_pd.get("rad_sign_mask", resolve_canonical_epilogue(prog).rad_sign_mask)) or resolve_canonical_epilogue(prog).rad_sign_mask) & ((1 << 64) - 1)
     src_scale_mode = str(meta.get("src_scale_mode", st_pd.get("src_scale_mode", "")) or "").strip().lower()
     is_id = (not do_fwht) and (src_cod == dst_cod) and ra == 1 and q_a_max == 127 and k_hi == 0 and scale_mode == src_scale_mode and not scalar_eps
     ty_map = {"f32": "float", "bf16": "uint16_t", "i8": "int8_t", "fp8": "uint8_t", "nvfp4": "uint8_t"}

@@ -172,8 +172,21 @@ def _emit_apple_nax_contract(prog: TileMonoidProgram, plan: ParetoTilePlan, node
                 tuple((s.k_start, s.k_len, s.micro, s.stream_prefix or f"w_s{lo_base_idx + si}_") for si, s in enumerate(tspec.lo_strata))
                 if len(tspec.strata) >= 2 else ((k_hi, int(prog.k) - k_hi, tspec.lo_strata[0].micro, "w_"),)
             )
+            mr_strata_arg = (
+                tuple(
+                    (
+                        int(st.k_start), int(st.k_len),
+                        f"{st.stream_prefix}data", f"{st.stream_prefix}rscale",
+                        int(st.radix_spec.base_a), int(st.radix_spec.base_w),
+                        int(st.radix_spec.k_window), str(st.gain_stream),
+                    )
+                    for st in tspec.mr_strata
+                )
+                if (mr is not None and len(tspec.mr_strata) > 1) else None
+            )
+            ms_tag = f"_ms{len(mr_strata_arg)}" if mr_strata_arg is not None else ""
             spec = mb.emit_nax_composed_gemm(
-                f"air_nax_i8_{'mr_' + mr.pack_mode if mr is not None else ('hw' if is_direct_hw else 'pipe')}_hi{k_hi}_{prog.name}_{bm}x{bn}_sg{nsg}{f'_sm{smb}' if smb > 0 else ''}{tsfx}{sfx}",
+                f"air_nax_i8_{'mr_' + mr.pack_mode + ms_tag if mr is not None else ('hw' if is_direct_hw else 'pipe')}_hi{k_hi}_{prog.name}_{bm}x{bn}_sg{nsg}{f'_sm{smb}' if smb > 0 else ''}{tsfx}{sfx}",
                 K=int(prog.k), N=int(prog.n), BM=bm, BN=bn,
                 atom_a="i8", atom_b=("i4" if tspec.direct_hw_i4 else "i8"),
                 strata=nax_st, k_hi=k_hi, nsg=nsg,
@@ -186,7 +199,8 @@ def _emit_apple_nax_contract(prog: TileMonoidProgram, plan: ParetoTilePlan, node
                 plan=plan, sram_budget_bytes=sram_b, spec_kind="air_dyn",
                 buf_names=({"A_hi": "A_hi", "W_hi": "W_hi", "A_lo": "X", "W_data": "W_pk", "sA": "SX", "sW": "SW", "O": "Y"} if mr is not None else None),
                 use_coop_store=(False if mr is not None else None),
-                skip_mask_block=(smb if is_direct_hw else 0), **sp_kw,
+                skip_mask_block=(smb if is_direct_hw else 0),
+                mr_strata=mr_strata_arg, **sp_kw,
             )
             if mr is not None:
                 extra_md = (("logical_bm", bm * int(mr.row_pack)), ("logical_bn", bn * int(mr.col_pack))) + extra_md

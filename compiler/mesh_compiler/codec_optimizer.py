@@ -707,7 +707,7 @@ def _pack_streams_recursive(wf: torch.Tensor, expr: CodecExpr, pfx: str, out: di
         b_hat = _pack_streams_recursive(wf, expr.bulk, f"{pfx}bulk_", out, absorb_fwht64=absorb_fwht64)
         return b_hat + _pack_streams_recursive(wf - b_hat, expr.outlier, f"{pfx}out_", out, absorb_fwht64=absorb_fwht64)
     if isinstance(expr, ca.ResidualCode):
-        b_hat = _pack_streams_recursive(wf, expr.base, f"{pfx}base_", out, absorb_fwht64=absorb_fwht64)
+        b_hat = _pack_streams_recursive(wf, expr.base, f"{pfx}base_", out, absorb_fwht64=absorb_fwht64, per_row_i8=per_row_i8)
         if expr.rank_r > 0 and min(n, k) > 1:
             res_bits = 16 if (isinstance(expr.residual, ca.CodecAtom) and expr.residual.kind in (AtomKind.BF16, AtomKind.FP32)) else (4 if ca.effective_bpe(expr.residual) <= 4.75 else 8)
             svd_pk = pack_residual_svd_mmse(wf, b_hat, int(expr.rank_r), residual_bits=res_bits, mmse_gauge=bool(expr.mmse_gauge))
@@ -719,7 +719,7 @@ def _pack_streams_recursive(wf: torch.Tensor, expr: CodecExpr, pfx: str, out: di
             if expr.mmse_gauge:
                 out[f"{pfx}mmse_gain"] = out[f"{pfx}res_scale"]
             return svd_pk["w_hat"]  # type: ignore[return-value]
-        tot = b_hat + _pack_streams_recursive(wf - b_hat, expr.residual, f"{pfx}res_", out, absorb_fwht64=absorb_fwht64)
+        tot = b_hat + _pack_streams_recursive(wf - b_hat, expr.residual, f"{pfx}res_", out, absorb_fwht64=absorb_fwht64, per_row_i8=per_row_i8)
         if expr.mmse_gauge:
             g = ((wf * tot).sum() / tot.pow(2).sum().clamp_min(1e-12)).clamp(0.5, 2.0).to(torch.float32).reshape(1)
             out[f"{pfx}mmse_gain"], tot = g.contiguous(), tot * g
@@ -749,8 +749,8 @@ def _pack_streams_recursive(wf: torch.Tensor, expr: CodecExpr, pfx: str, out: di
         s_hat: torch.Tensor = svd_pk["w_hat"]  # type: ignore[assignment]
         return s_hat + _pack_streams_recursive(wf - s_hat, expr.complement, f"{pfx}comp_", out, absorb_fwht64=absorb_fwht64)
     if isinstance(expr, ca.RecurrentCarryCodec):
-        b_hat = _pack_streams_recursive(wf, expr.base, f"{pfx}base_", out, absorb_fwht64=absorb_fwht64)
-        return b_hat + _pack_streams_recursive(wf - b_hat, expr.carry, f"{pfx}carry_", out, absorb_fwht64=absorb_fwht64)
+        b_hat = _pack_streams_recursive(wf, expr.base, f"{pfx}base_", out, absorb_fwht64=absorb_fwht64, per_row_i8=per_row_i8)
+        return b_hat + _pack_streams_recursive(wf - b_hat, expr.carry, f"{pfx}carry_", out, absorb_fwht64=absorb_fwht64, per_row_i8=per_row_i8)
     if isinstance(expr, ca.LogRangeCode):
         codes, meta = pack_log_range_1d(wf, bits=int(expr.bits), block_size=int(expr.block_size))
         out[f"{pfx}data"], out[f"{pfx}scale"] = codes.contiguous(), meta.contiguous()
