@@ -58,7 +58,7 @@ from mesh_pareto_stats import (  # noqa: E402
     pareto_frontier_indices,
 )
 
-DOMAIN_SPEC_VERSION = 2
+DOMAIN_SPEC_VERSION = 3
 DEFAULT_ROLLING_SEED = 0x20261208
 DEFAULT_LEDGER_REL = Path("etc/pareto-certificates/ledger.jsonl")
 REMOTE_STAGE_REL = "mesh-pareto-stage"
@@ -266,12 +266,15 @@ def generate_certified_domain(
         ProgramSpec("ref_lin_int4_m64", True, "linear", 64, 2048, 2048, 2048, 1, ("int4_asym",)),
         ProgramSpec("ref_lin_lut4had_m64", True, "linear", 64, 2048, 2048, 2048, 1, ("lut4_16_had",)),
         ProgramSpec("ref_lin_mr1x2_m64", True, "linear", 64, 2048, 2048, 2048, 1, ("mr1x2_i8",)),
+        ProgramSpec("ref_lin_umr1x2_m64", True, "linear", 64, 2048, 2048, 2048, 1, ("umr1x2_i8",)),
         ProgramSpec("ref_lin_mr2x2_m64", True, "linear", 64, 2048, 2048, 2048, 1, ("mr2x2_i8",)),
+        ProgramSpec("ref_lin_ozaki3c_p2_m64", True, "linear", 64, 2048, 2048, 2048, 1, ("ozaki3c_p2_m4",)),
         # 1b. High-compute 4096x4096 ridgeline anchors (saturate NAX / SM120 TC roof)
         ProgramSpec("ref_ridge_bf16_4096", True, "linear", 2048, 4096, 4096, 4096, 1, ("bf16",)),
         ProgramSpec("ref_ridge_fp8_4096", True, "linear", 2048, 4096, 4096, 4096, 1, ("fp8_e4m3",)),
         ProgramSpec("ref_ridge_lut4had_4096", True, "linear", 2048, 4096, 4096, 4096, 1, ("lut4_16_had",)),
         ProgramSpec("ref_ridge_mr1x2_4096", True, "linear", 2048, 4096, 4096, 4096, 1, ("mr1x2_i8",)),
+        ProgramSpec("ref_ridge_ozaki3_4096", True, "linear", 512, 4096, 4096, 4096, 1, ("ozaki3_p1_m4",)),
         ProgramSpec("ref_ridge_bs64_res_mr1x2_4096", True, "linear", 2048, 4096, 4096, 4096, 1, ("bs64_bf16__res_mr1x2_i8__mr1x2_i8",)),
         ProgramSpec("ref_ridge_carry_mr1x2_4096", True, "linear", 2048, 4096, 4096, 4096, 1, ("carry_mr1x2_i8__mr1x2_i8",)),
         ProgramSpec("ref_ridge_autosynth_4096", True, "linear", 2048, 4096, 4096, 4096, 1, ("auto",)),
