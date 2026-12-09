@@ -1322,7 +1322,7 @@ _MAX_FRONTIER_STATES, _BEAM_WIDTH = 4096, 512
 
 
 def _spec_with_weight_codec(sp: _NodeSpec, wc: CodecExpr | None, node: NodeArch) -> _NodeSpec:
-    if wc is None or wc == sp.eff_weight_codec:
+    if wc is None or (wc == sp.eff_weight_codec and sp.weight_codec == wc):
         return sp
     w_zero = _is_zero_codec_expr(wc)
     w_had = _weight_codec_is_hadamard(wc)
@@ -1465,6 +1465,9 @@ def solve_graph_lowering_plan(
             if isinstance(sp.op, TransferOp) and p_in is not None and p_out is not None and p_in != STD_ZERO_STATE and p_in != p_out and not (p_in.is_bf16 and p_out.is_fwht64 and (p_out.is_i8 or p_out.is_bf16)):
                 raise ValueError(f"Conflicting pinned_edge_states on transfer node {sp.node_id!r}: input={p_in.pretty()} != output={p_out.pretty()}")
         opts_u: list[tuple[OpNodeLoweringChoice, float]] = []
+        budget_active_u = (error_budget is not None and len(w_cands_by_node[u]) > 1 and isinstance(sp.op, ContractOp))
+        max_kl_u = float(error_budget.max_total_kl) / float(max(1, n_contracts)) if (budget_active_u and error_budget is not None) else float("inf")
+        max_rmse_u = float(error_budget.max_rel_rmse) / float(max(1, n_contracts)) if (budget_active_u and error_budget is not None) else float("inf")
         for wc_cand in w_cands_by_node[u]:
             sp_w = _spec_with_weight_codec(sp, wc_cand, node)
             try:
@@ -1473,7 +1476,19 @@ def solve_graph_lowering_plan(
                 if len(w_cands_by_node[u]) > 1:
                     continue
                 raise
+            w_kl = 0.0
+            w_rmse = 0.0
+            if budget_active_u and isinstance(wc_cand, CodecExpr) and _is_lossy_codec_expr(wc_cand):
+                wm_u = evaluate_operator_moments(wc_cand)
+                w_kl = max(0.0, float(wm_u.analytical_kl(depth_L=1)))
+                w_rmse = 0.0 if float(wm_u.snr_db) >= 140.0 else max(0.0, 10.0 ** (-float(wm_u.snr_db) / 20.0))
             for s_in in in_sts:
+                if budget_active_u and _is_lossy_codec_expr(s_in.codec):
+                    am_u = evaluate_operator_moments(s_in.codec)
+                    a_kl = max(0.0, float(am_u.analytical_kl(depth_L=1)))
+                    a_rmse = 0.0 if float(am_u.snr_db) >= 140.0 else max(0.0, 10.0 ** (-float(am_u.snr_db) / 20.0))
+                    if (a_kl + w_kl) > max_kl_u + 1e-12 or (a_rmse + w_rmse) > max_rmse_u + 1e-12:
+                        continue
                 for s_out in _feasible_output_states(sp_w, s_in, cand_tuple, pinned_out=p_out):
                     opts_u.extend(_evaluate_node_choices(sp_w, s_in, s_out, node, pcache, cluster=ec_g, fabric=ef_g, dma_caps=edma, transport_profile=etp_g, link_bw_hint_gbs=elink, op_chain=u_chain))
         node_opts[u] = opts_u

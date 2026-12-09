@@ -883,13 +883,21 @@ def resolve_canonical_epilogue(prog: TileMonoidProgram, epilogue_expr: Any = Non
         if not eff_act: eff_act = expr_k
         elif eff_act != expr_k: act_conflict = True
     if not eff_act and len(op_kinds) == 1 and _is_hw_unary_act(op_kinds[0]): eff_act = op_kinds[0]
-    walsh_row, rad_sign_mask = int(ep.get("walsh_row", meta.get("walsh_row", 0)) or 0) & 63, int(ep.get("rad_sign_mask", meta.get("rad_sign_mask", 0)) or 0) & ((1 << 64) - 1)
+    walsh_row = int(ep.get("walsh_row", meta.get("walsh_row", 0)) or 0) & 63
+    raw_rm = ep.get("rad_sign_mask", meta.get("rad_sign_mask", None))
     has_fwht64 = (
         bool(ep.get("emit_fwht64", meta.get("emit_fwht64", False))) or bool(meta.get("needs_fwht", False))
         or any(op in ("fwht64", "ifwht64") for op in op_kinds)
         or (ortho_transform is not None and "fwht" in str(getattr(ortho_transform, "value", ortho_transform)).lower())
         or any(st.basis == "fwht64" for t in (*prog.inputs, *((prog.epilogue.out_type,) if prog.epilogue.out_type is not None else ())) for st in t.domain.strata)
     )
+    if raw_rm is not None:
+        rad_sign_mask = int(raw_rm) & ((1 << 64) - 1)
+    elif has_fwht64:
+        from .codec_algebra import RAD_FWHT64_BASIS
+        rad_sign_mask = int(RAD_FWHT64_BASIS.rad_sign_mask) & ((1 << 64) - 1)
+    else:
+        rad_sign_mask = 0
     skip_fwht = bool(ep.get("skip_fwht", meta.get("skip_fwht", False)))
     if prog.fabric_schedule is not None:
         from .codec_algebra import unwrap_codec_transforms
