@@ -1190,9 +1190,11 @@ def _evaluate_candidate_plan(
                 t_smem_us = max(t_smem_us, _cuda_smem_us(ab_eff / float(rp), min(2.0, max(0.5, bb_eff)), prog.k))
             if fp_contract.uses_tg_decode and apple_nax:
                 n_ksteps_tg = max(1, k_lo_c // max(64, bk))
+                n_dec_units = max(1, bn * max(1, bk // 64))
+                tg_dec_waves = math.ceil(float(n_dec_units) / max(1.0, float(num_subgroups)))
                 tg_elem_b = 1.0 if exec_cd == "i8" else 2.0
                 t_smem_us = max(t_smem_us, (2.0 * float(prog.batch * tm_c * n_eff * k_lo_c) * tg_elem_b / (smem_bw_gbs * chip_bw_frac * occ_eff * 1e9)) * 1e6)
-                t_dec += cu_waves * float(n_ksteps_tg) * (float(cu.barrier_latency_cycles) / (max(0.5, float(cu.clock_ghz)) * 1e3))
+                t_dec = t_dec * (tg_dec_waves * float(cu.warp_schedulers) / float(n_dec_units)) + cu_waves * float(n_ksteps_tg) * (float(cu.barrier_latency_cycles) / (max(0.5, float(cu.clock_ghz)) * 1e3))
             gk, eff_macs = int(transducer.acc_guard_k), float(transducer.bulk_macs_per_hw_op if k_hi_c > 0 else transducer.macs_per_hw_op)
             if gk > 0 and gk < k_lo_c and eff_macs > 1.0:
                 t_radix = (prog.batch * (float(k_lo_c) / float(gk)) * (float(m_eff * n_eff) / eff_macs) * (4.0 * max(1.0, eff_macs - 1.0) + eff_macs)) / (alu_tf * occ_eff * wave_eff * 1e6)
