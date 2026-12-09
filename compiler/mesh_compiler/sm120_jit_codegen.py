@@ -12,9 +12,10 @@ from typing import Any, assert_never
 
 from .abi_schema import TAIL_SCALE_ALIGN_BYTES, emit_tail_scale_offset_c_expr, tail_scale_offset_bytes
 from .algebra import (
-    ALG_C0_COMM, ALG_C1_LIFTED, ALG_C2_INTERVAL, MonoidCombineIR, PointwiseOp,
-    ScalarBinary, ScalarConst, ScalarExpr, ScalarSelect, ScalarUnary, ScalarVar,
-    tile_op_label,
+    ALG_C0_COMM, ALG_C1_LIFTED, ALG_C2_INTERVAL, ONLINE_LSE_COMBINE_IR, WELFORD_COMBINE_IR,
+    FrameCastOp, MonoidCombineIR, PointwiseOp, RowFoldOp,
+    ScalarBinary, ScalarConst, ScalarExpr, ScalarSelect, ScalarUnary, ScalarVar, ScanOp,
+    classify_monoid_algebra, tile_op_label,
 )
 from .basis_gauge_types import (
     IndirectMode,
@@ -197,25 +198,18 @@ def _collect_effective_epilogues(
                 return
             _add(EpilogueOp(act))
 
-        if cep.expr_kind == "linear_epilogue":
-            if cep.scalar_expr is not None:
-                _add(EpilogueOp("scalar_expr", (("expr", cep.scalar_expr),)))
-            else:
-                if cep.alpha != 1.0:
-                    _add(EpilogueOp("scale", (("alpha", float(cep.alpha)),)))
-                if cep.has_bias:
-                    _add(EpilogueOp("bias"))
-                if cep.softcap > 0.0:
-                    _add(EpilogueOp("softcap", (("cap", float(cep.softcap)),)))
-                _add_act(cep.act)
-            if cep.has_residual:
-                _add(EpilogueOp("residual_add", (("beta", float(cep.beta) if float(cep.beta) != 0.0 else 1.0),)))
-        elif cep.expr_kind in _SUPPORTED_EPILOGUE_KINDS:
-            _add(EpilogueOp(cep.expr_kind, tuple(prog.epilogue.params)))
-        elif cep.scalar_expr is not None:
+        if cep.scalar_expr is not None:
             _add(EpilogueOp("scalar_expr", (("expr", cep.scalar_expr),)))
         else:
+            if cep.alpha != 1.0:
+                _add(EpilogueOp("scale", (("alpha", float(cep.alpha)),)))
+            if cep.has_bias:
+                _add(EpilogueOp("bias"))
+            if cep.softcap > 0.0:
+                _add(EpilogueOp("softcap", (("cap", float(cep.softcap)),)))
             _add_act(cep.act)
+        if cep.has_residual:
+            _add(EpilogueOp("residual_add", (("beta", float(cep.beta) if float(cep.beta) != 0.0 else 1.0),)))
 
         raw_decl = dict(prog.epilogue.params).get("epilogue_ops") or dict(prog.metadata).get("epilogue_ops") or ()
         out_atom = prog.epilogue.out_type.primary_atom if prog.epilogue.out_type is not None else (prog.outputs[0].primary_atom if prog.outputs else None)
@@ -405,7 +399,7 @@ def _emit_c1_welford_kernel(
     meta_d: dict[str, Any] = dict(prog.metadata)
     ep_d: dict[str, Any] = dict(prog.epilogue.params)
     eps = float(ep_d.get("eps", meta_d.get("eps", 1e-5)))
-    emit_norm = prog.epilogue.expr_kind == "welford_norm"
+    emit_norm = bool(prog.epilogue.out_type is not None and len(prog.epilogue.out_type.shape) >= 3 and int(prog.epilogue.out_type.shape[-1]) == int(prog.k))
     scalar_eps = tuple(op for op in ep_ops if op.kind in _SCALAR_EPILOGUE_KINDS)
     ep_stmts, ep_params, ep_feats = _emit_scalar_epilogue_stmts("nw_v", scalar_eps, col_expr="k", out_idx_expr="out_idx", res_is_bf16=o_bf16, indent="            ")
     welford_v = f"({_load_expr('X[row_off + k]', in_bf16)} - row_mean) * inv_std"
@@ -1717,16 +1711,17 @@ def lower_tile_monoid_to_sm120_cuda(
             assert_never(ind_mode)
 
     cir = prog.monoid.resolved_combine_ir
+    mp = classify_monoid_algebra(cir)
     c_nodes = prog.contracts
-    prog_kind = str(prog.kind).strip().lower()
-    map_expr_kind = str(_step_nd.expr_kind).strip().lower() if _step_nd is not None else ""
-    if map_expr_kind == "recurrent_carry":
+    op = prog.op
+    if isinstance(op, ScanOp) and op.is_single_step:
         return _with_explicit_sm120_grid(_emit_recurrent_carry(prog, eff_eps, kname, tx_mode, plan=eff_plan), prog, eff_plan)
-    if not c_nodes and map_expr_kind == "rms_norm":
-        return _with_explicit_sm120_grid(_emit_rms_norm_kernel(prog, eff_eps, kname, tx_mode, backward=(prog_kind == "rms_norm_bwd"), plan=eff_plan), prog, eff_plan)
-    if not c_nodes and map_expr_kind == "rope":
+    if not c_nodes and isinstance(op, RowFoldOp) and (op.is_euclidean_norm or op.is_bwd):
+        is_bwd = op.is_bwd or str(dict(prog.metadata).get("ad_phase", "")).strip().lower() == "bwd"
+        return _with_explicit_sm120_grid(_emit_rms_norm_kernel(prog, eff_eps, kname, tx_mode, backward=is_bwd, plan=eff_plan), prog, eff_plan)
+    if not c_nodes and isinstance(op, FrameCastOp) and op.is_rope:
         return _with_explicit_sm120_grid(_emit_rope_kernel(prog, eff_eps, kname, tx_mode, plan=eff_plan), prog, eff_plan)
-    if not c_nodes and map_expr_kind == "repr_convert":
+    if not c_nodes and isinstance(op, FrameCastOp) and not op.is_rope:
         return _with_explicit_sm120_grid(_emit_repr_convert_kernel(prog, eff_eps, kname, tx_mode, plan=eff_plan), prog, eff_plan)
     if not c_nodes and prog.is_elementwise_map:
         return _with_explicit_sm120_grid(_emit_pointwise_kernel(prog, eff_eps, kname, tx_mode, plan=eff_plan), prog, eff_plan)
@@ -1738,22 +1733,22 @@ def lower_tile_monoid_to_sm120_cuda(
         raise ValueError(f"SM120 C0 contractions ({prog.name!r}) lower exclusively via canonical SM120_TC in sm120_tc_jit.py")
 
     if prog.monoid.alg_class == ALG_C1_LIFTED:
-        if mon_kind == "welford":
+        if cir == WELFORD_COMBINE_IR:
             return _with_explicit_sm120_grid(_emit_c1_welford_kernel(prog, eff_eps, kname, tx_mode, plan=eff_plan), prog, eff_plan)
-        if mon_kind == "online_lse":
+        if cir == ONLINE_LSE_COMBINE_IR:
             return _with_explicit_sm120_grid(_emit_c1_online_lse_kernel(prog, eff_eps, kname, tx_mode, plan=eff_plan), prog, eff_plan)
         return _emit_generic_row_fold_cuda(prog, eff_eps, kname, tx_mode, plan=eff_plan)
     if prog.monoid.alg_class == ALG_C2_INTERVAL:
-        if mon_kind == "affine_scan":
+        if mp.is_affine_scan:
             return _with_explicit_sm120_grid(_emit_c2_affine_scan_family(prog, eff_eps, kname, mode="single", transfer_mode=tx_mode, plan=eff_plan)[0], prog, eff_plan)
-        if mon_kind == "matrix_scan":
+        if mp.is_matrix_scan:
             return _with_explicit_sm120_grid(_emit_c2_matrix_scan_kernel(prog, eff_eps, kname, tx_mode, plan=eff_plan), prog, eff_plan)
-        raise ValueError(f"Unsupported C2 interval monoid {mon_kind!r} in program {prog.name!r}")
+        raise ValueError(f"Unsupported C2 interval monoid {cir!r} in program {prog.name!r}")
     if prog.monoid.alg_class == ALG_C0_COMM and not c_nodes:
         if mon_enum in (MonoidKind.C0_MAX, MonoidKind.C0_MIN):
             return _with_explicit_sm120_grid(_emit_c0_row_reduce_kernel(prog, "max" if mon_enum == MonoidKind.C0_MAX else "min", eff_eps, kname, tx_mode, plan=eff_plan), prog, eff_plan)
         return _emit_generic_row_fold_cuda(prog, eff_eps, kname, tx_mode, plan=eff_plan)
-    raise ValueError(f"Unsupported TileMonoidProgram monoid combine_kind={mon_kind!r} in program {prog.name!r}")
+    raise ValueError(f"Unsupported TileMonoidProgram monoid combine_ir={cir!r} in program {prog.name!r}")
 
 
 def lower_chunked_c2_affine_scan_to_sm120_cuda(
@@ -1771,8 +1766,8 @@ def lower_chunked_c2_affine_scan_to_sm120_cuda(
     if eff_splits < 2:
         raise ValueError(f"splits must be >= 2 for chunked C2 affine scan, got {eff_splits}")
     type_check_program(prog)
-    if str(prog.fold.monoid.combine_kind) != "affine_scan":
-        raise ValueError(f"Expected affine_scan monoid, got {prog.fold.monoid.combine_kind!r}")
+    if not classify_monoid_algebra(prog.fold.monoid.resolved_combine_ir).is_affine_scan:
+        raise ValueError(f"Expected affine_scan monoid, got {prog.fold.monoid.resolved_combine_ir!r}")
     eff_eps = _collect_effective_epilogues(prog, epilogue_ops)
     base_kname = _sanitize_ident(kernel_name or f"sm120_jit_c2_chunked_{prog.name}_sp{eff_splits}_{'_'.join(op.kind for op in eff_eps) if eff_eps else 'id'}")
     s1, s2 = _emit_c2_affine_scan_family(prog, eff_eps, base_kname, mode="zero_scratch", splits=eff_splits, plan=eff_plan)

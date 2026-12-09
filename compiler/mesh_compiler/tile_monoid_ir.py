@@ -835,7 +835,6 @@ def is_apple_gpu_node(node: NodeArch) -> bool:
 
 _apple_ane_tflops = lambda n: max(0.0, float(es.peak_fp16_tflops)) if (es := n.engine_spec("ane")) is not None else (max(0.0, float(ex)) if (ex := getattr(n, "ane_tflops", None)) is not None else 0.0)
 _apple_sme2_tflops = lambda n: max(0.0, float(es.peak_fp16_tflops)) if (es := n.engine_spec("sme2")) is not None else (max(0.0, float(ex)) if (ex := getattr(n, "cpu_sme2_tflops", None)) is not None else 0.0)
-_TRIVIAL_EPILOGUE_EXPR_KINDS = frozenset({"", "identity", "linear_epilogue", "normalize_lse"})
 
 @dataclass(frozen=True)
 class CanonicalEpiloguePlan:
@@ -929,28 +928,14 @@ def resolve_canonical_epilogue(prog: TileMonoidProgram, epilogue_expr: Any = Non
     if skip_fwht and not _monoid_is_had64_homomorphic(prog.monoid): skip_fwht = False
     direct_ring_publish = bool(ep.get("direct_ring_publish", meta.get("direct_ring_publish", False))) or (str(ep.get("publish_mode", meta.get("publish_mode", ""))).strip().upper() == "DIRECT_RING")
     scalar_expr = ep.get("epilogue_expr", meta.get("epilogue_expr", None))
+    has_non_scalar_stage = has_bias or has_residual or (ortho_transform is not None) or bool(has_fwht64 and not skip_fwht)
     if scalar_expr is not None:
-        is_scalar_only = (not has_bias and not has_residual and ortho_transform is None and expr_k in _TRIVIAL_EPILOGUE_EXPR_KINDS)
+        is_scalar_only = not has_non_scalar_stage
         is_identity = False
     else:
-        is_scalar_only = (not has_bias and not has_residual and ortho_transform is None and not act_conflict and (expr_k in _TRIVIAL_EPILOGUE_EXPR_KINDS or _is_hw_unary_act(expr_k)) and (act is None or _is_hw_unary_act(act)) and all(_is_hw_unary_act(op) for op in op_kinds) and len(op_kinds) <= 1 and (act is None or all(op == act for op in op_kinds)))
-        is_identity = is_scalar_only and expr_k in _TRIVIAL_EPILOGUE_EXPR_KINDS and act is None and not op_kinds and alpha == 1.0 and beta == 0.0 and softcap == 0.0
+        is_scalar_only = (not has_non_scalar_stage and not act_conflict and (act is None or _is_hw_unary_act(act)) and all(_is_hw_unary_act(op) for op in op_kinds) and len(op_kinds) <= 1 and (act is None or all(op == act for op in op_kinds)))
+        is_identity = is_scalar_only and act is None and not op_kinds and alpha == 1.0 and beta == 0.0 and softcap == 0.0
     return CanonicalEpiloguePlan(expr_k, act, alpha, beta, softcap, has_bias, has_residual, op_kinds, ortho_transform, bool(has_fwht64 and not skip_fwht), walsh_row, skip_fwht, direct_ring_publish, is_identity, is_scalar_only, not is_identity, rad_sign_mask, has_fwht64, scalar_expr)
-
-def _program_has_non_trivial_epilogue(prog: TileMonoidProgram, *, allow_scalar_only: bool = False, allowed_expr_kinds: tuple[str, ...] = ("identity", "linear_epilogue", "normalize_lse")) -> bool:
-    plan = resolve_canonical_epilogue(prog)
-    if plan.expr_kind not in frozenset(k.strip().lower() for k in allowed_expr_kinds) and not (allow_scalar_only and _is_hw_unary_act(plan.expr_kind) and plan.is_scalar_only): return True
-    return (not plan.is_scalar_only) if allow_scalar_only else plan.has_non_trivial_ops
-
-def _is_simple_c0_contract(prog: TileMonoidProgram, *, allow_scalar_epilogue: bool = False) -> bool:
-    ind_ok = prog.indirect_domain is None or (str(prog.indirect_domain.mode) == "grouped_moe" and str(prog.indirect_domain.direction).lower() != "backward")
-    return (
-        prog.batch == 1 and ind_ok and isinstance(prog.op, ContractOp)
-        and classify_monoid_algebra(prog.monoid.resolved_combine_ir).is_sum_like
-        and sum(isinstance(n, ContractNode) for n in prog.fold.body) == 1
-        and len(prog.inputs) >= 2
-        and not _program_has_non_trivial_epilogue(prog, allow_scalar_only=allow_scalar_epilogue, allowed_expr_kinds=("identity", "linear_epilogue", "grouped_moe_epilogue"))
-    )
 
 def reject_dense_int8_materialization(prog: TileMonoidProgram) -> None:
     """Fail-closed invariant: no contraction or attention may materialize a uniform dense INT8 tensor across all tiles."""
@@ -1094,10 +1079,17 @@ def _evaluate_candidate_plan(
     if exec_mode == "mma" and has_c and not is_offload and ref is not None:
         cu_issue_cyc = (2.0 * float(ref.tile_m * ref.tile_n * ref.tile_k)) / max(1.0, float(ref.ops_per_cycle))
         comp_req_warps = max(float(cu.warp_schedulers), float(cu.mma_latency_cycles + cu.sram_latency_cycles) / max(1.0, cu_issue_cyc))
+        mma_atoms_tg = float(bm * bn) / max(1.0, float(ref.tile_m * ref.tile_n))
+        eff_mma_warps = active_tgs_eff * min(float(num_subgroups), mma_atoms_tg)
+        warp_accum_tiles = mma_atoms_tg / max(1.0, float(num_subgroups))
+        accum_hiding = min(1.0, (eff_mma_warps * max(1.0, warp_accum_tiles)) / max(1.0, comp_req_warps))
     else:
         comp_req_warps = float(max(1, cu.warp_schedulers))
-    occ_eff, mem_occ_eff = (1.0, 1.0) if is_offload else (min(1.0, actual_warps / max(1.0, comp_req_warps)), min(1.0, actual_warps / max(1.0, mem_req_warps)))
+        eff_mma_warps = actual_warps
+        accum_hiding = 1.0
+    occ_eff, mem_occ_eff = (1.0, 1.0) if is_offload else (min(1.0, eff_mma_warps / max(1.0, comp_req_warps)) * accum_hiding, min(1.0, actual_warps / max(1.0, mem_req_warps)))
     t_dep_us = 0.0
+    online_q_a = False
     if is_2c:
         m = dict(prog.metadata); dk, dv = int(m.get("D_k", cnodes[0].k if cnodes else 128)), int(m.get("D_v", prog.n))
         cm = 0.5 * (1.0 + float(bk) / max(1.0, float(prog.k))) if bool(m.get("causal", False) and prog.m == prog.k) else 1.0
@@ -1249,7 +1241,7 @@ def _evaluate_candidate_plan(
     else: eff_bw, l_us = max(1.0, node.total_dram_bw_gbs * node.mem_bw_efficiency * chip_bw_frac * mem_occ_eff), node.launch_alpha_us
     t_mem = (tot_b / (eff_bw * 1e9)) * 1e6
     t_tg_setup_us = 0.0 if is_offload else ((float(total_tgs) / max(1.0, float(node.total_cus))) * float(cu.barrier_latency_cycles) / (max(0.5, float(cu.clock_ghz)) * 1e3))
-    t_l2_ov = (min(t_comp, t_dep_us) / max(1.0, active_tgs_eff)) if ((not is_apple) and exec_mode == "mma" and has_c and not is_2c and not is_offload) else 0.0
+    t_l2_ov = (min(t_comp, t_dep_us) if online_q_a else (min(t_comp, t_dep_us) / max(1.0, active_tgs_eff))) if ((not is_apple) and exec_mode == "mma" and has_c and not is_2c and not is_offload) else 0.0
     t_comb = (node.launch_alpha_us if sp > 1 else 0.0) if is_c2 else ((node.launch_alpha_us + (prog.batch * prog.m * prog.n * 8.0 * sp) / (eff_bw * 1e9) * 1e6) if sp > 1 else 0.0)
     x_die_b = (float(prog.batch) * float(prog.m) * float(prog.k) * ab_eff) if (has_c and not is_offload and node.die_fabric.coherence_domains > 1) else 0.0
     sync_c = solve_inter_die_overlap(node, t_comp_us=max(t_comp, t_mem), cross_die_bytes=x_die_b, grid_tgs=total_tgs, sram_bytes=sram_b, reg_pressure=float(est_regs) / max(1.0, float(cu.max_regs_per_thread)), spans_domains=(not is_offload))
@@ -1286,9 +1278,10 @@ def pass_select_pareto_tile_plans(
             ps = max(1, int(prog.indirect_domain.page_size))
             bkvs = tuple(b for b in bkvs if (b % ps) == 0 or (ps % b) == 0) or ((ps, ps * 2) if ps >= 16 else bkvs)
         std_sm = mon.resolved_combine_ir.is_standard_online_softmax()
+        ep_2c = resolve_canonical_epilogue(prog)
         mma_2c_ok = (
             std_sm and prog.indirect_domain is None and prog.dual_view_kv is None and prog.kv_codec is None and len(prog.inputs) >= 3
-            and dk in (64, 128) and dv in (64, 128) and not _program_has_non_trivial_epilogue(prog, allowed_expr_kinds=("normalize_lse", "identity"))
+            and dk in (64, 128) and dv in (64, 128) and ep_2c.is_identity
             and node.supports_mma(_stratum_pair_hw_operand(prog.inputs[0].primary_atom, prog.inputs[1].primary_atom)) and node.supports_mma(HwOperand.BF16)
         )
         if is_apple and mma_2c_ok:
@@ -1336,12 +1329,19 @@ def pass_select_pareto_tile_plans(
         max_sg_hw = max(1, cu.max_threads_per_tg // max(1, cu.warp_size))
         if is_apple:
             is_sp_moe = prog.indirect_domain is not None and str(prog.indirect_domain.mode) == "grouped_moe"
-            ep_ok = not _program_has_non_trivial_epilogue(prog, allow_scalar_only=True, allowed_expr_kinds=("identity", "linear_epilogue", "grouped_moe_epilogue"))
+            ep_c = resolve_canonical_epilogue(prog)
+            ind_ok = prog.indirect_domain is None or (is_sp_moe and str(prog.indirect_domain.direction).lower() != "backward")
+            c0_contract_ok = (
+                prog.batch == 1 and ind_ok and isinstance(prog.op, ContractOp)
+                and classify_monoid_algebra(prog.monoid.resolved_combine_ir).is_sum_like
+                and len(prog.contracts) == 1 and len(prog.inputs) >= 2
+            )
+            ep_ok = ep_c.is_scalar_only
             raw_mma_ok = (
                 tspec is not None
                 or (
-                    _is_simple_c0_contract(prog, allow_scalar_epilogue=True)
-                    and len(prog.inputs) >= 2 and len(prog.inputs[0].domain.strata) == 1 and len(prog.inputs[1].domain.strata) == 1
+                    c0_contract_ok and ep_ok
+                    and len(prog.inputs[0].domain.strata) == 1 and len(prog.inputs[1].domain.strata) == 1
                     and prog.inputs[0].primary_atom is not TensorAtom.INT8_SYM and prog.inputs[1].primary_atom is not TensorAtom.INT8_SYM
                     and node.supports_mma(_stratum_pair_hw_operand(prog.inputs[0].primary_atom, prog.inputs[1].primary_atom))
                 )
@@ -1370,7 +1370,7 @@ def pass_select_pareto_tile_plans(
                                 for nsg in sg_grid:
                                     add(bm, bn, bk, 2, nsg, False, 1, em_cd, LoweringISA.APPLE_NAX, cd=cd)
             offload_ok = (
-                prog.indirect_domain is None and _is_simple_c0_contract(prog, allow_scalar_epilogue=False)
+                prog.indirect_domain is None and c0_contract_ok and ep_c.is_identity
                 and (
                     (tspec is not None and int(tspec.k_hi) == 0 and tspec.radix_spec is None and tspec.direct_hw_i4 and skip_fwht)
                     if ac is not None else

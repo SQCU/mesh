@@ -607,32 +607,16 @@ def _emit_fused_epilogue_f32(
     return cur
 
 
-# 4. Parameterized ALG_C1_LIFTED Monoid Combiners & Numeric Primitives
+# 4. Parameterized MonoidCombineIR Combiners & Numeric Primitives
 # ---------------------------------------------------------------------------
 
 
-def _emit_c1_lse_combine(em: _AirFuncEmitter, m1: str, l1: str, m2: str, l2: str, pfx: str = "lse_c") -> tuple[str, str]:
-    a_ok, b_ok = em.f32_cmp("ogt", l1, _F32_ZERO, f"{pfx}_aok"), em.f32_cmp("ogt", l2, _F32_ZERO, f"{pfx}_bok")
-    both, m_max = em.i1_and(a_ok, b_ok, f"{pfx}_both"), em.air_fmax(m1, m2, f"{pfx}_mm")
-    e1 = em.air_f32("fast_exp", em.f32_sub(m1, m_max, f"{pfx}_dm1"), pfx=f"{pfx}_e1")
-    e2 = em.air_f32("fast_exp", em.f32_sub(m2, m_max, f"{pfx}_dm2"), pfx=f"{pfx}_e2")
-    l_both = em.f32_add(em.f32_mul(l1, e1, f"{pfx}_s1"), em.f32_mul(l2, e2, f"{pfx}_s2"), f"{pfx}_lb")
-    return em.f32_sel(both, m_max, em.f32_sel(a_ok, m1, m2, f"{pfx}_mab"), f"{pfx}_mo"), em.f32_sel(both, l_both, em.f32_sel(a_ok, l1, l2, f"{pfx}_lab"), f"{pfx}_lo")
-
-
-def _emit_c1_welford_combine(em: _AirFuncEmitter, c1: str, mu1: str, m2_1: str, c2: str, mu2: str, m2_2: str, pfx: str = "wlf_c") -> tuple[str, str, str]:
-    a_ok, b_ok = em.f32_cmp("ogt", c1, _F32_ZERO, f"{pfx}_aok"), em.f32_cmp("ogt", c2, _F32_ZERO, f"{pfx}_bok")
-    both = em.i1_and(a_ok, b_ok, f"{pfx}_both")
-    c_sum = em.f32_add(c1, c2, f"{pfx}_cs")
-    c_safe = em.air_fmax(c_sum, _F32_ONE, f"{pfx}_csf")
-    delta = em.f32_sub(mu2, mu1, f"{pfx}_dl")
-    mu_both = em.f32_fma(mu1, delta, em.f32_div(c2, c_safe, f"{pfx}_w2"), f"{pfx}_mub")
-    m2_both = em.f32_fma(em.f32_add(m2_1, m2_2, f"{pfx}_ms"), em.f32_mul(delta, delta, f"{pfx}_d2"), em.f32_div(em.f32_mul(c1, c2, f"{pfx}_c12"), c_safe, f"{pfx}_cf"), f"{pfx}_m2b")
-    return (
-        em.f32_sel(both, c_sum, em.f32_sel(a_ok, c1, c2, f"{pfx}_cab"), f"{pfx}_co"),
-        em.f32_sel(both, mu_both, em.f32_sel(a_ok, mu1, mu2, f"{pfx}_muab"), f"{pfx}_muo"),
-        em.f32_sel(both, m2_both, em.f32_sel(a_ok, m2_1, m2_2, f"{pfx}_m2ab"), f"{pfx}_m2o"),
-    )
+def _emit_monoid_combine_step(em: _AirFuncEmitter, cir: MonoidCombineIR, a_vals: Sequence[str], b_vals: Sequence[str], pfx: str = "mc") -> tuple[str, ...]:
+    env: dict[str, str] = {}
+    for ci, cn in enumerate(cir.scalar_carriers):
+        env[f"a_{cn}"] = a_vals[ci]
+        env[f"b_{cn}"] = b_vals[ci]
+    return tuple(em.scalar_expr(ce, env, f"{pfx}_r{i}") for i, ce in enumerate(cir.combine_exprs))
 
 
 def _emit_lse_valid_i1(em: _AirFuncEmitter, elem: str, guard_ok: str = "true", pfx: str = "ev") -> str:
@@ -753,11 +737,7 @@ def _emit_c1_simd_butterfly_reduce(em: _AirFuncEmitter, cir: MonoidCombineIR, ca
     cur = carriers
     for st, mask in enumerate(masks):
         peers = [em.air_shfl_xor(cvar, mask, f"{pfx}_s{st}_c{ci}") for ci, cvar in enumerate(cur)]
-        env: dict[str, str] = {}
-        for ci, cn in enumerate(cir.scalar_carriers):
-            env[f"a_{cn}"] = cur[ci]
-            env[f"b_{cn}"] = peers[ci]
-        cur = tuple(em.scalar_expr(ce, env, f"{pfx}_s{st}_r{i}") for i, ce in enumerate(cir.combine_exprs))
+        cur = _emit_monoid_combine_step(em, cir, cur, peers, f"{pfx}_s{st}")
     return cur
 
 
@@ -808,10 +788,12 @@ def _extract_attn_contracts(prog: TileMonoidProgram, label: str) -> tuple[Contra
 def _emit_c1_lse_fold_and_store(
     em: _AirFuncEmitter, j_start: str, j_end: str | int, elem_fn: Callable[[str], tuple[str, str]], out_buf: str, out_idx64: str, ret_blk: str, pfx: str = "lse",
 ) -> None:
-    def _step(j_phi: str, c: tuple[str, ...]) -> tuple[str, str]:
+    def _step(j_phi: str, c: tuple[str, ...]) -> tuple[str, ...]:
         elem, guard_ok = elem_fn(j_phi)
         valid = _emit_lse_valid_i1(em, elem, guard_ok, f"{pfx}_ev")
-        return _emit_c1_lse_combine(em, c[0], c[1], em.f32_sel(valid, elem, _NEG_SENTINEL_F32, f"{pfx}_lm"), em.f32_sel(valid, _F32_ONE, _F32_ZERO, f"{pfx}_ll"), f"{pfx}_st")
+        lm = em.f32_sel(valid, elem, _NEG_SENTINEL_F32, f"{pfx}_lm")
+        ll = em.f32_sel(valid, _F32_ONE, _F32_ZERO, f"{pfx}_ll")
+        return _emit_monoid_combine_step(em, ONLINE_LSE_COMBINE_IR, c, (lm, ll), f"{pfx}_st")
     m_acc, l_acc = em.emit_for_loop(j_start, j_end, 32, _step, carried=(("m", "float", _NEG_SENTINEL_F32), ("l", "float", _F32_ZERO)), pfx=pfx)
     fin_m, fin_l = _emit_c1_simd_butterfly_reduce(em, ONLINE_LSE_COMBINE_IR, (m_acc, l_acc), f"{pfx}_bf")
     _emit_lse_lane0_store(em, out_buf, lambda: out_idx64, fin_m, fin_l, ret_blk, pfx=f"{pfx}_out")
@@ -866,11 +848,11 @@ def _lower_c1_row_reduce_kernel(prog: TileMonoidProgram, kernel_name: str, plan:
     row_flat = em.linear_offset_i64([("%b_idx", M), ("%m_idx", 1)], "rflat")
     x_base = em.linear_offset_i64([("%b_idx", M * dom_n), ("%m_idx", dom_n)], "xb")
 
-    def _wlf_step(j: str, c: tuple[str, ...]) -> tuple[str, str, str]:
+    def _wlf_step(j: str, c: tuple[str, ...]) -> tuple[str, ...]:
         elem, guard_ok = _emit_lse_leaf_from_fold(em, j, (), maps, x_base, x_atom, "wlf")
         lc = _F32_ONE if guard_ok == "true" else em.f32_sel(guard_ok, _F32_ONE, _F32_ZERO, "lc")
         lmu = elem if guard_ok == "true" else em.f32_sel(guard_ok, elem, _F32_ZERO, "lmu")
-        return _emit_c1_welford_combine(em, c[0], c[1], c[2], lc, lmu, _F32_ZERO, "wlf_s")
+        return _emit_monoid_combine_step(em, WELFORD_COMBINE_IR, c, (lc, lmu, _F32_ZERO), "wlf_s")
 
     c_acc, mu_acc, m2_acc = em.emit_for_loop("%lane", dom_n, 32, _wlf_step, carried=(("c", "float", _F32_ZERO), ("mu", "float", _F32_ZERO), ("m2", "float", _F32_ZERO)), pfx="wlf")
     fin_c, fin_mu, fin_m2 = _emit_c1_simd_butterfly_reduce(em, cir, (c_acc, mu_acc, m2_acc), "wlf_bf")

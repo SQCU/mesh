@@ -1100,7 +1100,7 @@ def _can_compress_transfer(ck: str, mk_str: str, n_elems: int, wire_ok: bool) ->
 
 
 def _transfer_codec_time_us(c_enc_us: float, n_elems: int, dram_bw: float, is_fwht64_exit: bool, is_fwht64_i8: bool) -> float:
-    return (0.5 * float(c_enc_us) + (float(n_elems) * (1.0625 - 2.0) / dram_bw if is_fwht64_i8 else 0.0)) if is_fwht64_exit else float(c_enc_us)
+    return (float(c_enc_us) + (float(n_elems) * (1.0625 - 2.0) / dram_bw if is_fwht64_i8 else 0.0)) if is_fwht64_exit else float(c_enc_us)
 
 
 def _transfer_node_meta(spec: _NodeSpec) -> tuple[str, str, float, Any, Any]:
