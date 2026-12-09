@@ -31,7 +31,7 @@ from .air_emitter import (
 )
 from .hardware_model import AirCapability, air_capability_for_node
 from .algebra import (
-    ALG_C0_COMM, ALG_C1_LIFTED, ALG_C2_INTERVAL, MonoidCombineIR,
+    ALG_C0_COMM, ALG_C1_LIFTED, ALG_C2_INTERVAL, MonoidCombineIR, PointwiseOp,
     ScalarBinary, ScalarConst, ScalarExpr, ScalarSelect, ScalarUnary, ScalarVar,
 )
 from .basis_gauge_types import type_check_program
@@ -748,12 +748,6 @@ def _emit_c1_simd_butterfly_reduce(em: _AirFuncEmitter, combine_kind: str, carri
         else:
             raise ValueError(f"Unsupported C1 butterfly combine_kind: {combine_kind!r}")
     return cur
-
-
-def _emit_gated_act_f32(em: _AirFuncEmitter, gate_val: str, up_val: str, act_kind: str, pfx: str) -> str:
-    ir_txt, g_act = _emit_scalar_epilogue_f32(gate_val, EpilogueSpec(act="silu" if act_kind == "swiglu" else "gelu"), pfx=em.ssa(f"{pfx}_g")[1:])
-    em.emit_block(ir_txt)
-    return em.f32_mul(g_act, up_val, f"{pfx}_glu")
 
 
 def _emit_wg_reduce_f32(em: _AirFuncEmitter, acc: str, nsg: int, sm_sym: str, op: str, pfx: str) -> str:
@@ -1997,18 +1991,16 @@ def _lower_rms_norm_bwd_kernel(prog: TileMonoidProgram, kernel_name: str, plan: 
 
 
 def _lower_pointwise_kernel(prog: TileMonoidProgram, kernel_name: str, plan: CanonicalEpiloguePlan, *, tile_plan: ParetoTilePlan | None = None) -> tuple[AirKernelSpec, str]:
-    _, maps = _find_nodes(prog.fold)
+    if not isinstance(pw_op := prog.op, PointwiseOp):
+        raise TypeError(f"Expected PointwiseOp for AIR pointwise kernel, got {type(prog.op).__name__}")
     meta = dict(prog.metadata)
-    op = str(meta.get("op_kind", maps[0].expr_kind if maps else "add")).strip().lower()
     numel = max(1, int(meta.get("numel", int(prog.batch) * int(prog.m) * int(prog.n))))
-    alpha, beta = float(meta.get("alpha", 1.0)), float(meta.get("beta", 0.0))
-    raw_cap = meta.get("softcap", meta.get("cap", alpha))
-    cap = float(alpha if raw_cap is None else raw_cap)
-    if op in ("softcap", "softcap_bwd") and cap <= 0.0:
-        raise ValueError(f"AIR pointwise {op!r} requires a positive softcap/cap/alpha operand, got {cap!r}")
+    in_vars = pw_op.input_vars
+    n_in = len(in_vars)
+    _buf_pool = ("X", "Y", "U", "V")
+    in_bufs = tuple(_buf_pool[i] if i < len(_buf_pool) else f"IN{i}" for i in range(n_in))
     x_atom = prog.inputs[0].primary_atom if prog.inputs else TensorAtom.BF16
-    is_bin = len(prog.inputs) >= 2 or op in ("relu_bwd", "sigmoid_bwd", "silu_bwd", "tanh_bwd", "softcap_bwd", "gelu_bwd")
-    y_atom = prog.inputs[1].primary_atom if len(prog.inputs) >= 2 else x_atom
+    in_atoms = tuple(prog.inputs[i].primary_atom if i < len(prog.inputs) else x_atom for i in range(n_in))
     R_pw, C_pw = max(1, int(prog.batch) * max(1, int(prog.m))), max(1, int(prog.n))
     radix_pack, outlier_split_k = _parse_streaming_ext_meta(meta, C_pw, f"pointwise ({prog.name!r})")
     dz_thr, dz_sc, smb, sm_bm = _parse_skip_deadzone_meta(meta, C_pw)
@@ -2016,65 +2008,35 @@ def _lower_pointwise_kernel(prog: TileMonoidProgram, kernel_name: str, plan: Can
     do_fwht = bool(plan.emit_fwht64)
     do_qi8 = bool(_out_atom(prog, x_atom) == TensorAtom.INT8_SYM or ("quant_i8" in plan.op_kinds) or radix_pack[0] > 1 or outlier_split_k > 0)
     o_atom = TensorAtom.INT8_SYM if do_qi8 else _out_atom(prog, x_atom)
+    y_mod = max(0, int(pw_op.broadcast_mod or meta.get("y_mod", 0)))
+    in_args = [("buf_r", _atom_llvm_ty(in_atoms[i])[1], in_bufs[i]) for i in range(n_in)]
+    all_bf16 = all(a == TensorAtom.BF16 for a in in_atoms)
 
-    def _eval_pw(em: _AirFuncEmitter, vx: str, vy: str) -> str:
-        def _sig(v: str) -> str:
-            return em.f32_div(_F32_ONE, em.f32_add(em.air_f32("fast_exp", em.f32_neg(v, "nx"), pfx="ex"), _F32_ONE, "dn"), "sg")
-        if op in ("add", "sub", "mul") and is_bin:
-            return {"add": em.f32_add, "sub": em.f32_sub, "mul": em.f32_mul}[op](vx, vy, "r")
-        if op in ("add_scale", "res_scale") and is_bin:
-            return em.f32_add(em.f32_mul(vx, _f32_llvm_hex(alpha), "xa"), em.f32_mul(vy, _f32_llvm_hex(beta or 1.0), "yb"), "r")
-        if op in ("swiglu", "geglu"):
-            return _emit_gated_act_f32(em, vx, vy if is_bin else vx, op, "glu")
-        if op in ("silu", "gelu", "relu", "tanh", "softcap"):
-            ir_txt, res = _emit_scalar_epilogue_f32(vx, EpilogueSpec(softcap=cap) if op == "softcap" else EpilogueSpec(act=op), pfx=em.ssa("pw")[1:])
-            em.emit_block(ir_txt); return res
-        if op == "sigmoid": return _sig(vx)
-        if op == "scale": return em.f32_mul(vx, _f32_llvm_hex(alpha), "r")
-        if op == "add_const": return em.f32_add(vx, _f32_llvm_hex(alpha), "r")
-        if op == "rsub_const": return em.f32_sub(_f32_llvm_hex(alpha), vx, "r")
-        if op == "neg": return em.f32_neg(vx, "r")
-        if op in ("copy", "cast"): return vx
-        if op == "zero_f32": return _F32_ZERO
-        if op == "relu_bwd" and is_bin:
-            return em.f32_sel(em.op("rgt", f"fcmp fast ogt float {vy}, {_F32_ZERO}"), vx, _F32_ZERO, "rb")
-        if op in ("sigmoid_bwd", "silu_bwd") and is_bin:
-            s = _sig(vy); oms = em.f32_sub(_F32_ONE, s, "oms")
-            return em.f32_mul(vx, em.f32_mul(s, oms if op == "sigmoid_bwd" else em.f32_add(_F32_ONE, em.f32_mul(vy, oms, "ym"), "op"), "ds"), "sb")
-        if op in ("tanh_bwd", "softcap_bwd") and is_bin:
-            t = em.air_f32("fast_tanh", vy if op == "tanh_bwd" else em.f32_div(vy, _f32_llvm_hex(cap), "vc"), pfx="th")
-            return em.f32_mul(vx, em.f32_sub(_F32_ONE, em.f32_mul(t, t, "t2"), "dt"), "tb")
-        if op == "gelu_bwd" and is_bin:
-            k0, k1, k2 = _f32_llvm_hex(0.7978845608), _f32_llvm_hex(0.044715), _f32_llvm_hex(0.134145)
-            y2 = em.f32_mul(vy, vy, "y2")
-            t = em.air_f32("fast_tanh", em.f32_mul(k0, em.f32_add(vy, em.f32_mul(k1, em.f32_mul(y2, vy, "y3"), "cy"), "inner"), "u"), pfx="th")
-            du = em.f32_mul(k0, em.f32_add(_F32_ONE, em.f32_mul(k2, y2, "c2"), "d1"), "du")
-            return em.f32_mul(vx, em.f32_mul(_f32_llvm_hex(0.5), em.f32_add(em.f32_add(_F32_ONE, t, "ot"), em.f32_mul(vy, em.f32_mul(em.f32_sub(_F32_ONE, em.f32_mul(t, t, "t2"), "s2"), du, "sd"), "ys"), "gn"), "dg"), "gb")
-        raise ValueError(f"Unsupported AIR pointwise op {op!r} (is_bin={is_bin})")
+    def _eval_pw(em: _AirFuncEmitter, vals: Sequence[str], pfx: str = "pw") -> str:
+        return _emit_scalar_expr_air(em, pw_op.expr, {in_vars[i]: vals[i] for i in range(n_in)}, pfx)
 
-    y_mod = max(0, int(meta.get("y_mod", 0)))
     def _pw_one(em: _AirFuncEmitter, rb: str, col: str, pfx: str) -> str:
         ci = em.i64_offset(rb, col, 1, f"{pfx}_i")
-        yi = em.zext32(col, f"{pfx}_yi") if (y_mod == C_pw and y_mod > 0) else ci
-        return _eval_pw(em, em.load_elem_f32("%X", ci, x_atom, f"{pfx}_x"), em.load_elem_f32("%Y", yi, y_atom, f"{pfx}_y") if is_bin else _F32_ZERO)
+        yi = em.zext32(col, f"{pfx}_yi") if (n_in >= 2 and y_mod == C_pw and y_mod > 0) else ci
+        vals = [em.load_elem_f32(f"%{in_bufs[i]}", yi if i == 1 else ci, in_atoms[i], f"{pfx}_v{i}") for i in range(n_in)]
+        return _eval_pw(em, vals, pfx)
 
     def _pw_pair_bf16(em: _AirFuncEmitter, rb: str, col: str, pfx: str) -> tuple[str, str]:
         ci = em.i64_offset(rb, col, 1, f"{pfx}_i")
-        yi = em.zext32(col, f"{pfx}_yi") if (y_mod == C_pw and y_mod > 0) else ci
-        vxa, vxb = _load_bf16_pair_f32(em, "%X", ci, f"{pfx}_x")
-        vya, vyb = _load_bf16_pair_f32(em, "%Y", yi, f"{pfx}_y") if is_bin else (_F32_ZERO, _F32_ZERO)
-        return _eval_pw(em, vxa, vya), _eval_pw(em, vxb, vyb)
+        yi = em.zext32(col, f"{pfx}_yi") if (n_in >= 2 and y_mod == C_pw and y_mod > 0) else ci
+        pairs = [_load_bf16_pair_f32(em, f"%{in_bufs[i]}", yi if i == 1 else ci, f"{pfx}_v{i}") for i in range(n_in)]
+        return _eval_pw(em, [p[0] for p in pairs], f"{pfx}a"), _eval_pw(em, [p[1] for p in pairs], f"{pfx}b")
 
     if radix_pack[0] == 2:
-        vec2_pw = (x_atom == TensorAtom.BF16) and ((not is_bin) or y_atom == TensorAtom.BF16) and ((C_pw % (64 if smb > 0 else 2)) == 0) and ((R_pw % 2) == 0)
-        args_rp = tuple([("buf_r", _atom_llvm_ty(x_atom)[1], "X")] + ([("buf_r", _atom_llvm_ty(y_atom)[1], "Y")] if is_bin else []) + [("buf_w", "i8", "Z"), ("buf_w", "float", "SX")] + ([("buf_rw", "i32", "K_MASK")] if smb > 0 else []) + [("tid", "", "tid"), ("group_u2", "", "group")])
+        vec2_pw = all_bf16 and ((C_pw % (64 if smb > 0 else 2)) == 0) and ((R_pw % 2) == 0)
+        args_rp = tuple(in_args + [("buf_w", "i8", "Z"), ("buf_w", "float", "SX")] + ([("buf_rw", "i32", "K_MASK")] if smb > 0 else []) + [("tid", "", "tid"), ("group_u2", "", "group")])
         return _emit_radix_pack2_kernel(kernel_name, rows=R_pw, cols=C_pw, args=args_rp, out_buf="%Z", scale_buf="%SX", base_a=radix_pack[1], vec2=vec2_pw, eval_pair_fn=_pw_pair_bf16 if vec2_pw else None, eval_one_fn=_pw_one, tg_pfx="pw", deadzone_thresh=dz_thr, deadzone_scale=dz_sc, skip_mask_block=smb, skip_mask_bm=sm_bm)
 
     if do_fwht or do_qi8 or outlier_split_k > 0 or smb > 0:
         scale_mode = str(meta.get("scale_mode", "per_row" if do_qi8 else "block64")).strip().lower()
-        args_rw = tuple([("buf_r", _atom_llvm_ty(x_atom)[1], "X")] + ([("buf_r", _atom_llvm_ty(y_atom)[1], "Y")] if is_bin else []) + [("buf_w", _atom_llvm_ty(o_atom)[1], "Z")] + ([("buf_w", "float", "SX")] if do_qi8 else []) + ([("buf_w", "bfloat", "O_hi")] if outlier_split_k > 0 else []) + ([("buf_rw", "i32", "K_MASK")] if smb > 0 else []) + [("tid", "", "tid"), ("group_u2", "", "group")])
+        args_rw = tuple(in_args + [("buf_w", _atom_llvm_ty(o_atom)[1], "Z")] + ([("buf_w", "float", "SX")] if do_qi8 else []) + ([("buf_w", "bfloat", "O_hi")] if outlier_split_k > 0 else []) + ([("buf_rw", "i32", "K_MASK")] if smb > 0 else []) + [("tid", "", "tid"), ("group_u2", "", "group")])
         rad_m = int(plan.rad_sign_mask) & ((1 << 64) - 1)
-        vec_in = (x_atom == TensorAtom.BF16) and ((not is_bin) or y_atom == TensorAtom.BF16) and ((C_pw % 64) == 0) and ((outlier_split_k % 2) == 0)
+        vec_in = all_bf16 and ((C_pw % 64) == 0) and ((outlier_split_k % 2) == 0)
         return _emit_row_tail_kernel(
             kernel_name, rows=R_pw, cols=C_pw, args=args_rw, out_buf="%Z", scale_buf="%SX", out_atom=o_atom,
             do_fwht=do_fwht, do_qi8=do_qi8, scale_mode=scale_mode, q_a_max=q_a_max, outlier_split_k=outlier_split_k,
@@ -2084,14 +2046,15 @@ def _lower_pointwise_kernel(prog: TileMonoidProgram, kernel_name: str, plan: Can
             deadzone_thresh=dz_thr, deadzone_scale=dz_sc, skip_mask_block=smb, skip_mask_bm=sm_bm,
         )
 
-    args = [("buf_r", _atom_llvm_ty(x_atom)[1], "X")] + ([("buf_r", _atom_llvm_ty(y_atom)[1], "Y")] if is_bin else []) + [("buf_w", _atom_llvm_ty(o_atom)[1], "Z"), ("gid_u1", "", "gid")]
+    args = in_args + [("buf_w", _atom_llvm_ty(o_atom)[1], "Z"), ("gid_u1", "", "gid")]
     em = _AirFuncEmitter(kernel_name)
     do_lbl, ret_blk = em.lbl("do_pw"), em.lbl("ret")
     em.cbr(em.i32_cmp("ult", "%gid", numel, "ok"), do_lbl, ret_blk)
     em.label(do_lbl)
     idx = em.zext32("%gid", "idx")
-    y_idx = em.zext32(em.op("ygid", f"urem i32 %gid, {y_mod}"), "yidx") if (is_bin and y_mod > 0) else idx
-    res = _eval_pw(em, em.load_elem_f32("%X", idx, x_atom, "vx"), em.load_elem_f32("%Y", y_idx, y_atom, "vy") if is_bin else _F32_ZERO)
+    y_idx = em.zext32(em.op("ygid", f"urem i32 %gid, {y_mod}"), "yidx") if (n_in >= 2 and y_mod > 0) else idx
+    vals = [em.load_elem_f32(f"%{in_bufs[i]}", y_idx if i == 1 else idx, in_atoms[i], f"v{i}") for i in range(n_in)]
+    res = _eval_pw(em, vals, "pw")
     em.store_elem_f32("%Z", idx, _emit_deadzone_f32(em, _emit_fused_epilogue_f32(em, res, plan, pfx="pwep"), dz_thr, "pwdz"), o_atom, "stz")
     em.br(ret_blk)
     return em.finish_kernel(tuple(args), ret_blk, max_wg=(int(tile_plan.num_subgroups) * 32) if (tile_plan is not None and int(tile_plan.num_subgroups) > 0) else 256)

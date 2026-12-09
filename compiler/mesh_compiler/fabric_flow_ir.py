@@ -990,7 +990,7 @@ def solve_mixed_stratum_tp_plan(
     participants: Sequence[Placement],
     node_arches: Optional[Mapping[int, NodeArch]] = None,
     dma_caps: Optional[DmaDriverCaps] = None,
-    op_chain: Sequence[tuple[str, str]] = (),
+    op_chain: Sequence[tuple[Any, str]] = (),
     max_wire_kl: float = 0.01,
     elem_bytes: int = 2,
 ) -> StratumPlacementPlan:

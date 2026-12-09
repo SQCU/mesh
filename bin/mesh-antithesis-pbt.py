@@ -455,6 +455,7 @@ def _branch_graph_dp_and_lowerer_mutation(
     w_attrs: dict[str, Any] = {"node_id": "fuzz_lin0"}
     if w_codec is not None:
         w_attrs["weight_codec"] = w_codec
+    from compiler.mesh_compiler.algebra import ContractOp
     g = MeshIRGraph(
         values={
             "x": IRValue("x", (m, k), 0, m * k * 2, buf_kind=1, is_persistent=False, domain=ca.DataDomain.RESIDUAL_ACT),
@@ -462,7 +463,7 @@ def _branch_graph_dp_and_lowerer_mutation(
             "y": IRValue("y", (m, n), 0, m * n * 2, buf_kind=1, is_persistent=False, domain=ca.DataDomain.RESIDUAL_ACT),
         },
         nodes=[
-            IRNode(kind=1, mg_dtype=0, inputs=["x", "w"], outputs=["y"], u=[m, n, k, 0, 0, 0, 0, 0], attrs=w_attrs),
+            IRNode(kind=1, mg_dtype=0, inputs=["x", "w"], outputs=["y"], u=[m, n, k, 0, 0, 0, 0, 0], attrs=w_attrs, op=ContractOp()),
         ],
     )
 

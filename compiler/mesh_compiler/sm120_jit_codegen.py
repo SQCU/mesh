@@ -14,6 +14,7 @@ from .abi_schema import TAIL_SCALE_ALIGN_BYTES, emit_tail_scale_offset_c_expr, t
 from .algebra import (
     ALG_C0_COMM, ALG_C1_LIFTED, ALG_C2_INTERVAL, MonoidCombineIR, PointwiseOp,
     ScalarBinary, ScalarConst, ScalarExpr, ScalarSelect, ScalarUnary, ScalarVar,
+    tile_op_label,
 )
 from .basis_gauge_types import (
     IndirectMode,
@@ -1153,14 +1154,16 @@ def _emit_rms_norm_kernel(
 def _emit_pointwise_kernel(
     prog: TileMonoidProgram, ep_ops: tuple[EpilogueOp, ...], kernel_name: str, transfer_mode: str, *, plan: ParetoTilePlan | None = None,
 ) -> Sm120JitKernelSource:
-    """Emit SM120 pointwise kernel (flat 1D, blk64 FWHT64/quant, or per-row/mixed-radix/outlier-split)."""
+    """Emit SM120 pointwise kernel directly from ``PointwiseOp.expr: ScalarExpr``."""
+    if not isinstance(pw_op := prog.op, PointwiseOp):
+        raise TypeError(f"Expected PointwiseOp for SM120 pointwise kernel, got {type(prog.op).__name__}")
     n_warps = _plan_num_warps(plan)
     meta = dict(prog.metadata)
-    step_nd, st_pd = _step_params(prog)
-    raw_op = str(meta.get("op_kind", st_pd.get("op_kind", step_nd.expr_kind if step_nd is not None else ""))).strip().lower()
-    raw_op = "add" if raw_op in ("residual_add", "c0_add") else (("add" if len(prog.inputs) >= 2 else "copy") if raw_op == "elementwise" else raw_op)
-    alpha, beta = float(meta.get("alpha", st_pd.get("alpha", 1.0))), float(meta.get("beta", st_pd.get("beta", 0.0)))
-    is_binary = (isinstance(prog.op, PointwiseOp) and prog.op.is_binary) or len(prog.inputs) >= 2
+    _, st_pd = _step_params(prog)
+    in_vars = pw_op.input_vars
+    n_in = len(in_vars)
+    in_ptrs = tuple(chr(ord("A") + i) if i < 6 else f"IN{i}" for i in range(n_in))
+    in_locals = tuple(f"v{i}" for i in range(n_in))
     in_atom = prog.inputs[0].primary_atom if prog.inputs else TensorAtom.BF16
     out_atom = prog.epilogue.out_type.primary_atom if prog.epilogue.out_type else in_atom
     scale_mode, (ra, ba), q_a_max, k_hi, has_fwht64, quant_mode = _resolve_row_output_repr(prog, ep_ops, out_atom=out_atom, emitter="_emit_pointwise_kernel")
@@ -1168,53 +1171,25 @@ def _emit_pointwise_kernel(
     rad_mask = int(meta.get("rad_sign_mask", st_pd.get("rad_sign_mask", 0)) or 0) & ((1 << 64) - 1)
     in_bf16, o_bf16 = _atom_is_bf16(in_atom), (quant_mode == "none") and _atom_is_bf16(out_atom)
     in_ty, o_ty = _c_elem_type(in_bf16), ("int8_t" if quant_mode == "i8" else ("uint8_t" if quant_mode == "fp8" else _c_elem_type(o_bf16)))
-
-    cap = float(meta.get("softcap", st_pd.get("softcap", meta.get("cap", st_pd.get("cap", alpha)))))
-    if raw_op in ("softcap", "softcap_bwd") and cap <= 0.0:
-        raise ValueError(f"SM120 pointwise {raw_op!r} requires a positive softcap/cap/alpha operand, got {cap!r}")
-    add_sc = f"fmaf({_fmt_f32(alpha)}, a, {_fmt_f32(beta)} * b)" if beta != 0.0 else f"({_fmt_f32(alpha)} * (a + b))"
-    simple_exprs = {
-        "add": "a + b", "sub": "a - b", "mul": "a * b", "add_scale": add_sc, "res_scale": add_sc,
-        "silu": "a / (1.0f + expf(-a))", "gelu": "0.5f * a * (1.0f + tanhf(0.7978845608f * (a + 0.044715f * a * a * a)))",
-        "swiglu": "(a / (1.0f + expf(-a))) * b", "geglu": "(0.5f * a * (1.0f + tanhf(0.7978845608f * (a + 0.044715f * a * a * a)))) * b",
-        "relu": "fmaxf(a, 0.0f)", "sigmoid": "1.0f / (1.0f + expf(-a))", "tanh": "tanhf(a)",
-        "softcap": f"{_fmt_f32(cap)} * tanhf(a * {_fmt_f32(1.0 / cap)})" if cap > 0.0 else "a",
-        "scale": f"fmaf(a, {_fmt_f32(alpha)}, {_fmt_f32(beta)})" if beta != 0.0 else f"(a * {_fmt_f32(alpha)})",
-        "add_const": f"(a + {_fmt_f32(alpha)})", "rsub_const": f"({_fmt_f32(alpha)} - a)",
-        "cast": "a", "copy": "a", "neg": "-a", "zero_f32": "0.0f", "relu_bwd": "(b > 0.0f) ? a : 0.0f",
-    }
-    bwd_stmts = {
-        "sigmoid_bwd": ["        const float _s = 1.0f / (1.0f + expf(-b)), out_v = a * _s * (1.0f - _s);"],
-        "silu_bwd": ["        const float _s = 1.0f / (1.0f + expf(-b)), out_v = a * _s * (1.0f + b * (1.0f - _s));"],
-        "tanh_bwd": ["        const float _t = tanhf(b), out_v = a * (1.0f - _t * _t);"],
-        "softcap_bwd": [f"        const float _t = tanhf(b * {_fmt_f32(1.0 / cap)}), out_v = a * (1.0f - _t * _t);"] if cap > 0.0 else [],
-        "gelu_bwd": [
-            "        const float _b2 = b * b, _u = 0.7978845608f * (b + 0.044715f * _b2 * b), _t = tanhf(_u);",
-            "        const float _du = 0.7978845608f * (1.0f + 0.134145f * _b2), out_v = a * 0.5f * ((1.0f + _t) + b * (1.0f - _t * _t) * _du);",
-        ],
-    }
-    if raw_op in simple_exprs:
-        compute = [f"        float out_v = {simple_exprs[raw_op]};"]
-    elif raw_op in bwd_stmts:
-        compute = [s.replace("out_v =", "out_v =") for s in bwd_stmts[raw_op]]
-    else:
-        raise ValueError(f"Unsupported SM120 pointwise op_kind={raw_op!r} in program {prog.name!r}")
-
-    y_mod = max(0, int(meta.get("y_mod", 0)))
-    compute_inline = " ".join(s.strip() for s in compute)
+    y_mod = max(0, int(pw_op.broadcast_mod or meta.get("y_mod", 0)))
+    cuda_expr = _emit_scalar_expr_cuda(pw_op.expr, {in_vars[i]: in_locals[i] for i in range(n_in)})
+    pw_lbl = tile_op_label(pw_op)
+    in_params = [(f"const {in_ty}* __restrict__ {p}", p, "ptr") for p in in_ptrs]
+    in_ptr_bindings = tuple((p, "in_edge", str(i)) for i, p in enumerate(in_ptrs))
 
     def _pw_eval(ro: str, c: str) -> str:
-        a_e = _load_expr(f"A[{ro} + {c}]", in_bf16)
-        b_e = _load_expr(f"B[({ro} + {c}) % {y_mod}]" if y_mod > 0 else f"B[{ro} + {c}]", in_bf16) if is_binary else "0.0f"
-        return f"([&](){{ const float a = {a_e}, b = {b_e}; (void)b; {compute_inline} return out_v; }}())"
+        loads = " ".join(
+            f"const float {in_locals[i]} = {_load_expr(f'{in_ptrs[i]}[({ro} + {c}) % {y_mod}]' if (i == 1 and y_mod > 0) else f'{in_ptrs[i]}[{ro} + {c}]', in_bf16)};"
+            for i in range(n_in)
+        )
+        return f"([&](){{ {loads} return {cuda_expr}; }}())"
 
     if scale_mode == "per_row" and quant_mode == "i8":
         return _emit_per_row_i8_pack_kernel(
             kernel_name=kernel_name, prog=prog, ep_ops=ep_ops, rows_total=max(1, int(prog.batch * prog.m)), n_warps=n_warps,
             ra=ra, ba=ba, q_a_max=q_a_max, has_fwht=has_fwht64, k_hi=k_hi, emit_o_hi=(k_hi > 0), scalar_eps=scalar_eps,
-            in_params=[(f"const {in_ty}* __restrict__ A", "A", "ptr"), *([(f"const {in_ty}* __restrict__ B", "B", "ptr")] if is_binary else [])],
-            in_ptr_bindings=(("A", "in_edge", "0"), *((("B", "in_edge", "1"),) if is_binary else ())), dim_param="cols",
-            eval_val_expr=_pw_eval, features=[f"pointwise:{raw_op}"], stage_role="pointwise",
+            in_params=in_params, in_ptr_bindings=in_ptr_bindings, dim_param="cols",
+            eval_val_expr=_pw_eval, features=[f"pointwise:{pw_lbl}"], stage_role="pointwise",
             bf16=in_bf16, transfer_mode=transfer_mode, rad_sign_mask=rad_mask,
         )
     if has_fwht64 or quant_mode != "none":
@@ -1234,30 +1209,35 @@ def _emit_pointwise_kernel(
         ]
         ep_ptr_b = tuple((p[1], "ep_in", str(i)) for i, p in enumerate(ep_params) if p[2] == "ptr")
         return _emit_kernel(
-            kernel_name=kernel_name, params=[(f"const {in_ty}* __restrict__ A", "A", "ptr"), *([(f"const {in_ty}* __restrict__ B", "B", "ptr")] if is_binary else []), (f"{o_ty}* __restrict__ O", "O", "ptr"), ("int32_t rows", "rows", "i32"), ("int32_t cols", "cols", "i32"), *ep_params],
+            kernel_name=kernel_name, params=[*in_params, (f"{o_ty}* __restrict__ O", "O", "ptr"), ("int32_t rows", "rows", "i32"), ("int32_t cols", "cols", "i32"), *ep_params],
             body_stmts=body, program_kind=prog.kind, monoid_kind=prog.monoid.combine_kind, epilogue_ops=ep_ops,
-            default_block=(n_warps * _SM120_WARP_SIZE, 1, 1), smem_bytes=0, features=[f"pointwise:{raw_op}", f"quant={quant_mode}", *(["ep:fwht64"] if has_fwht64 else []), *ep_feats],
+            default_block=(n_warps * _SM120_WARP_SIZE, 1, 1), smem_bytes=0, features=[f"pointwise:{pw_lbl}", f"quant={quant_mode}", *(["ep:fwht64"] if has_fwht64 else []), *ep_feats],
             stage_role="pointwise", output_param_names=("O",), bf16=(in_bf16 or o_bf16),
             transfer_mode=transfer_mode, tile_config=(("num_warps", n_warps),),
             launch_grid=(max(1, int(prog.batch * prog.m)), 1, 1),
-            ptr_bindings=(("A", "in_edge", "0"), *((("B", "in_edge", "1"),) if is_binary else ()), ("O", "out_edge", "0"), *ep_ptr_b),
+            ptr_bindings=(*in_ptr_bindings, ("O", "out_edge", "0"), *ep_ptr_b),
         )
     ep_stmts, ep_params, ep_feats = _emit_scalar_epilogue_stmts("out_v", scalar_eps, col_expr="static_cast<int32_t>(idx)", out_idx_expr="idx", res_is_bf16=o_bf16, indent="        ")
+    load_stmts = [
+        f"        const float {in_locals[i]} = {_load_expr(f'{in_ptrs[i]}[idx % {y_mod}]' if (i == 1 and y_mod > 0) else f'{in_ptrs[i]}[idx]', in_bf16)};"
+        for i in range(n_in)
+    ]
     body = [
         "    const int64_t tid = static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(blockDim.x) + static_cast<int64_t>(threadIdx.x);",
         "    const int64_t stride = static_cast<int64_t>(gridDim.x) * static_cast<int64_t>(blockDim.x), n_tot = static_cast<int64_t>(numel);",
         "    for (int64_t idx = tid; idx < n_tot; idx += stride) {",
-        f"        const float a = {_load_expr('A[idx]', in_bf16)};",
-        *([f"        const float b = {_load_expr(f'B[idx % {y_mod}]' if y_mod > 0 else 'B[idx]', in_bf16)};"] if is_binary else []),
-        *compute, *ep_stmts, f"        O[idx] = {_store_expr('out_v', o_bf16)};",
+        *load_stmts,
+        f"        float out_v = {cuda_expr};",
+        *ep_stmts, f"        O[idx] = {_store_expr('out_v', o_bf16)};",
         "    }",
     ]
     return _emit_kernel(
-        kernel_name=kernel_name, params=[(f"const {in_ty}* __restrict__ A", "A", "ptr"), *([(f"const {in_ty}* __restrict__ B", "B", "ptr")] if is_binary else []), (f"{o_ty}* __restrict__ O", "O", "ptr"), ("int32_t numel", "numel", "i32"), *ep_params],
+        kernel_name=kernel_name, params=[*in_params, (f"{o_ty}* __restrict__ O", "O", "ptr"), ("int32_t numel", "numel", "i32"), *ep_params],
         body_stmts=body, program_kind=prog.kind, monoid_kind=prog.monoid.combine_kind, epilogue_ops=ep_ops,
-        default_block=(n_warps * _SM120_WARP_SIZE, 1, 1), smem_bytes=0, features=[f"pointwise:{raw_op}", *ep_feats],
+        default_block=(n_warps * _SM120_WARP_SIZE, 1, 1), smem_bytes=0, features=[f"pointwise:{pw_lbl}", *ep_feats],
         stage_role="pointwise", output_param_names=("O",), bf16=(in_bf16 or o_bf16),
         transfer_mode=transfer_mode, tile_config=(("num_warps", n_warps),),
+        ptr_bindings=(*in_ptr_bindings, ("O", "out_edge", "0")),
     )
 
 

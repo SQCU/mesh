@@ -21,7 +21,7 @@ from .abi_schema import (
     AtomId, BasisKind, CodecDescriptor, LutKind, ScaleFmt, SparseDtype,
 )
 from .algebra import (
-    ALG_C0_COMM, ContractOp, PointwiseOp, RowFoldOp, Stream2COp, TransferOp,
+    ALG_C0_COMM, ContractOp, PointwiseOp, RowFoldOp, Stream2COp, TileOp, TransferOp,
     classify_monoid_algebra,
 )
 from .basis_gauge_types import IDENTITY_BASIS, RAD_FWHT64_BASIS, OrthoBasis, OrthoKind
@@ -1381,11 +1381,9 @@ def term_homomorphic_classes(expr: CodecExpr, monoid_kind: str, *, block_scalar_
 
 
 def price_chain_homomorphic_flow(
-    expr: CodecExpr, op_chain: Sequence[tuple[str, str]], *, node_arch: str | NodeArch = M5_ULTRA_NODE,
+    expr: CodecExpr, op_chain: Sequence[tuple[TileOp, str]], *, node_arch: str | NodeArch = M5_ULTRA_NODE,
     num_elems: int = 256 * 4096, link_gbs: float = 0.0, channel_energies: Sequence[float] | None = None, total_width: int = 4096,
 ) -> ChainHomomorphicCost:
-    from .numerics_ir import parse_legacy_op_kind
-
     node, n_el = resolve_target_node(node_arch), max(1, int(num_elems))
     dram_b_us = max(1e-6, float(node.total_dram_bw_gbs) * float(node.mem_bw_efficiency) * 1e3)
     link_b_us = max(1e-6, float(link_gbs) * 1e3) if link_gbs > 0.0 else 0.0
@@ -1399,9 +1397,8 @@ def price_chain_homomorphic_flow(
         t_dec_one = 0.0 if (bpe_t >= 16.0 and not t.is_hadamard) else (raw_b / max(1e-6, dec_g * 1e3))
         t_enc_one = 0.0 if (bpe_t >= 16.0 and not t.is_hadamard) else (raw_b / max(1e-6, enc_g * 1e3))
         encoded, dec_steps, hom_ok = True, [], 0
-        for step_i, (op_k, mk) in enumerate(op_chain):
-            op_l, mk_l = op_k.strip().lower(), mk.strip().lower()
-            top = parse_legacy_op_kind(op_l)
+        for step_i, (top, mk) in enumerate(op_chain):
+            mk_l = mk.strip().lower()
             mp = classify_monoid_algebra(mk_l)
             is_comm = isinstance(top, TransferOp)
             bw_use = link_b_us if (is_comm and link_b_us > 0.0) else dram_b_us
@@ -2040,7 +2037,7 @@ def solve_compositional_codec_dp(
     tensor_moments: TensorMoments | None = None, partner_bases: Sequence[OrthoBasis] | None = None,
     depth_L: int = 3, depth_idx: int = 0, temperature: float = 0.7, m: int = 8, n: int = 4096, k: int = 4096,
     bw_gbs: float | None = None, basis_hoisted: bool | None = None, max_lyapunov_shift: float = 0.015,
-    op_chain: Sequence[tuple[str, str]] | None = None, require_measured: bool = False,
+    op_chain: Sequence[tuple[TileOp, str]] | None = None, require_measured: bool = False,
     node: str | NodeArch | None = None,
     cost_fn: Callable[[CodecFrontierPoint], Sequence[float]] | None = None,
 ) -> tuple[CodecFrontierPoint, ...]:
@@ -2304,14 +2301,11 @@ def is_homomorphic_for_monoid(expr: CodecExpr, monoid_kind: str, *, block_scalar
     if isinstance(expr, KVCacheCodec): return rec(expr.hot) and rec(expr.cold)
     raise TypeError(f"Unsupported CodecExpr: {type(expr)}")
 
-def is_ortho_invariant_op(op_name: str) -> bool:
-    from .numerics_ir import parse_legacy_op_kind
-    top = parse_legacy_op_kind(op_name)
-    return isinstance(top, Stream2COp) or (isinstance(top, RowFoldOp) and top.is_euclidean_norm)
+def is_ortho_invariant_op(op: TileOp | None) -> bool:
+    return isinstance(op, Stream2COp) or (isinstance(op, RowFoldOp) and op.is_euclidean_norm)
 
-def can_absorb_ortho_into_weight(op_name: str) -> bool:
-    from .numerics_ir import parse_legacy_op_kind
-    return isinstance(parse_legacy_op_kind(op_name), ContractOp)
+def can_absorb_ortho_into_weight(op: TileOp | None) -> bool:
+    return isinstance(op, ContractOp)
 
 def lower_to_micro_ir(expr: CodecExpr, *, direction: str = "decode", skip_fwht: bool = False) -> Any:
     from .codec_micro_ir import lower_codec_expr

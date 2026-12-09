@@ -56,7 +56,7 @@ from .contract_ir import EpilogueSpec, MixedTensorDomain, StreamingSoftmaxContra
 from .numerics_ir import (
     COLLECTIVE_ALIASES as _COLL_KIND_MAP,
     IRNode, IRValue, MG_BUF_WEIGHT, MG_DTYPE_BF16, MG_DTYPE_F16, MG_DTYPE_F32, MG_DTYPE_I32,
-    MG_DTYPE_U32, MeshIRGraph, ir_node_op, parse_legacy_op_kind,
+    MG_DTYPE_U32, MeshIRGraph,
 )
 from .solver_ledger import EMPTY_SOLVER_LEDGER, SCOPE_EXECUTION_BACKEND, SCOPE_LOWERING, SCOPE_VERIFICATION, SolverLedger, require_solver_ledger
 from .tile_monoid_ir import (
@@ -436,12 +436,11 @@ def _op_epilogue_fusible(op: TileOp) -> bool:
 
 
 def check_op_state_legality(
-    op_kind: str | TileOp, state: PhysicalEdgeRepr, *, gain_mode: ScanGainMode = ScanGainMode.SCALAR,
+    op: TileOp, state: PhysicalEdgeRepr, *, gain_mode: ScanGainMode = ScanGainMode.SCALAR,
     monoid_kind: MonoidKind | None = None, scalar_norm_weight: bool = False, wire_hadamard_legal: bool = True,
-    op: TileOp | None = None,
 ) -> AlgebraicFrame:
     """Fail-closed Phase-1 ``Basis x Gauge`` legality check driven structurally by ``TileOp``."""
-    top: TileOp = op if op is not None else (parse_legacy_op_kind(op_kind) if isinstance(op_kind, str) else op_kind)
+    top = op
     kind, frame = tile_op_label(top), state.frame
     if monoid_kind is not None:
         if monoid_kind in (MonoidKind.C0_MAX, MonoidKind.C0_MIN): return check_c0_order_monoid(frame, monoid_kind)
@@ -451,7 +450,7 @@ def check_op_state_legality(
     if isinstance(top, ScanOp):
         if top.is_single_step: return check_add(frame, frame, op_name=kind)
         if top.is_matrix_scan: return check_c2_matrix_scan(frame)
-        eff_gm = ScanGainMode.SCALAR if (isinstance(op_kind, str) and op_kind.strip().lower() == "c2_scalar") else (ScanGainMode.DIAG if (isinstance(op_kind, str) and op_kind.strip().lower() == "c2_diag") else (ScanGainMode.SCALAR if (not isinstance(op_kind, str) and top.gain_rank == 0) else gain_mode))
+        eff_gm = ScanGainMode.SCALAR if top.gain_rank == 0 else gain_mode
         return check_c2_affine_scan(frame, gain_mode=eff_gm)
     if isinstance(top, RowFoldOp):
         if ok := top.order_kind:
@@ -497,13 +496,13 @@ def _describe_seam_change(src: PhysicalEdgeRepr, dst: PhysicalEdgeRepr, *, fused
 
 def estimate_seam_transition_us(
     src_state: PhysicalEdgeRepr, dst_state: PhysicalEdgeRepr, num_elems: int, node: NodeArch, *,
-    producer_supports_fused_epilogue: bool = False, consumer_op_kind: str | TileOp = "",
+    producer_supports_fused_epilogue: bool = False, consumer_op: TileOp | None = None,
     consumer_gain_mode: ScanGainMode = ScanGainMode.SCALAR, consumer_monoid_kind: MonoidKind | None = None,
     consumer_scalar_norm_weight: bool = False, consumer_wire_hadamard_legal: bool = True,
-    downstream_op_chain: Sequence[tuple[str, str]] = (),
+    downstream_op_chain: Sequence[tuple[TileOp, str]] = (),
 ) -> tuple[float, bool, str]:
-    if consumer_op_kind:
-        check_op_state_legality(consumer_op_kind, dst_state, gain_mode=consumer_gain_mode, monoid_kind=consumer_monoid_kind, scalar_norm_weight=consumer_scalar_norm_weight, wire_hadamard_legal=consumer_wire_hadamard_legal)
+    if consumer_op is not None:
+        check_op_state_legality(consumer_op, dst_state, gain_mode=consumer_gain_mode, monoid_kind=consumer_monoid_kind, scalar_norm_weight=consumer_scalar_norm_weight, wire_hadamard_legal=consumer_wire_hadamard_legal)
     if src_state == dst_state: return (0.0, True, "zero_copy_identity_seam")
     n_el, bw = max(1, int(num_elems)), _eff_dram_bytes_per_us(node)
     prem_pen = 0.0
@@ -593,7 +592,7 @@ def _value_elems(val: IRValue | None) -> int:
 
 
 def _infer_node_op(ir_node: IRNode) -> TileOp:
-    return ir_node_op(ir_node)
+    return ir_node.op
 
 
 def _weight_codec_is_hadamard(wc: Any) -> bool:
@@ -1100,7 +1099,7 @@ def _evaluate_node_choices(
     plan_cache: dict[tuple[Any, ...], tuple[TileMonoidProgram, ParetoTilePlan]], *,
     cluster: ClusterGraph | None = None, fabric: Any = None, dma_caps: DmaDriverCaps | None = None,
     transport_profile: TransportProfile | None = None, link_bw_hint_gbs: float | None = None,
-    op_chain: tuple[tuple[str, str], ...] = (),
+    op_chain: tuple[tuple[TileOp, str], ...] = (),
 ) -> list[tuple[OpNodeLoweringChoice, float]]:
     if isinstance(spec.op, TransferOp):
         caps = DmaDriverCaps.resolve(dma_caps, transport_profile=transport_profile, fabric=fabric)
@@ -1346,13 +1345,13 @@ def solve_graph_lowering_plan(
     edma = dma_caps or (DmaDriverCaps.from_transport_profile(etp_g) if etp_g is not None else getattr(ef_g, "dma_caps", None))
     pcache: dict[tuple[Any, ...], tuple[TileMonoidProgram, ParetoTilePlan]] = {}
     node_opts: dict[int, list[tuple[OpNodeLoweringChoice, float]]] = {}
-    def _downstream_chain(u_idx: int, max_hops: int = 4) -> tuple[tuple[str, str], ...]:
-        ch_list: list[tuple[str, str]] = []; cur_i = u_idx
+    def _downstream_chain(u_idx: int, max_hops: int = 4) -> tuple[tuple[TileOp, str], ...]:
+        ch_list: list[tuple[TileOp, str]] = []; cur_i = u_idx
         for _ in range(max_hops):
             outs_i = out_by_src.get(cur_i)
             if not outs_i or len(outs_i) != 1: break
             nxt = outs_i[0].dst_idx; nsp = specs[nxt]
-            ch_list.append((nsp.op_kind, str(nsp.monoid_kind.value) if nsp.monoid_kind is not None else "c0_sum")); cur_i = nxt
+            ch_list.append((nsp.op, str(nsp.monoid_kind.value) if nsp.monoid_kind is not None else "c0_sum")); cur_i = nxt
         return tuple(ch_list)
     for u in topo:
         sp, nd, p_in, p_out = specs[u], ir_graph.nodes[u], None, None
@@ -1400,13 +1399,13 @@ def solve_graph_lowering_plan(
                 u_eng, t_dur = ("dma_nhi" if isinstance(sp_u.op, TransferOp) else isa_engine_id(chu.isa)), float(chu.node_est_us)
                 t_start, ssum, pipelined_end = float(eng_avail.get(u_eng, 0.0)), 0.0, None
                 if ein:
-                    e_tot = estimate_seam_transition_us(ein[0], chu.input_state, ein[1], node, producer_supports_fused_epilogue=False, consumer_op_kind=sp_u.op, consumer_gain_mode=sp_u.gain_mode, consumer_monoid_kind=sp_u.monoid_kind, consumer_scalar_norm_weight=sp_u.scalar_norm_weight, consumer_wire_hadamard_legal=sp_u.wire_hadamard_legal)[0] + node.engine_handoff_us("gpu", u_eng, int(round(ein[1] * ein[0].bytes_per_elem)))
+                    e_tot = estimate_seam_transition_us(ein[0], chu.input_state, ein[1], node, producer_supports_fused_epilogue=False, consumer_op=sp_u.op, consumer_gain_mode=sp_u.gain_mode, consumer_monoid_kind=sp_u.monoid_kind, consumer_scalar_norm_weight=sp_u.scalar_norm_weight, consumer_wire_hadamard_legal=sp_u.wire_hadamard_legal)[0] + node.engine_handoff_us("gpu", u_eng, int(round(ein[1] * ein[0].bytes_per_elem)))
                     ssum += e_tot; t_start = max(t_start, e_tot)
                 for e in inc:
                     ssp, (src_st, src_eng) = specs[e.src_idx], fmap[e.src_idx]
                     p_start, p_end, p_bm, p_bn = pred_times.get(e.src_idx, (0.0, cur_ms, 32, 64))
                     cf = ssp.producer_supports_fused_epilogue and len(out_by_src[e.src_idx]) == 1 and src_st.is_bf16 and src_st.is_identity_basis and not src_st.has_row_scale and src_eng == u_eng
-                    s_seam = estimate_seam_transition_us(src_st, chu.input_state, e.num_elems, node, producer_supports_fused_epilogue=cf, consumer_op_kind=sp_u.op, consumer_gain_mode=sp_u.gain_mode, consumer_monoid_kind=sp_u.monoid_kind, consumer_scalar_norm_weight=sp_u.scalar_norm_weight, consumer_wire_hadamard_legal=sp_u.wire_hadamard_legal)[0]
+                    s_seam = estimate_seam_transition_us(src_st, chu.input_state, e.num_elems, node, producer_supports_fused_epilogue=cf, consumer_op=sp_u.op, consumer_gain_mode=sp_u.gain_mode, consumer_monoid_kind=sp_u.monoid_kind, consumer_scalar_norm_weight=sp_u.scalar_norm_weight, consumer_wire_hadamard_legal=sp_u.wire_hadamard_legal)[0]
                     s_ho = node.engine_handoff_us(src_eng, u_eng, int(round(e.num_elems * src_st.bytes_per_elem)))
                     ssum += s_seam + s_ho
                     if isinstance(sp_u.op, TransferOp) and isinstance(ssp.op, ContractOp) and len(out_by_src[e.src_idx]) == 1 and len(inc) == 1 and s_seam <= 1e-9 and node.engine_supports_doorbell(src_eng, "dma_nhi"):
@@ -1448,7 +1447,7 @@ def solve_graph_lowering_plan(
         s_eng = "dma_nhi" if isinstance(ssp.op, TransferOp) else isa_engine_id(sch.isa)
         d_eng = "dma_nhi" if isinstance(dsp.op, TransferOp) else isa_engine_id(dch.isa)
         cf = ssp.producer_supports_fused_epilogue and len(out_by_src[e.src_idx]) == 1 and sch.output_state.is_bf16 and sch.output_state.is_identity_basis and not sch.output_state.has_row_scale and s_eng == d_eng
-        ts, isf, rsn = estimate_seam_transition_us(sch.output_state, dch.input_state, e.num_elems, node, producer_supports_fused_epilogue=cf, consumer_op_kind=dsp.op, consumer_gain_mode=dsp.gain_mode, consumer_monoid_kind=dsp.monoid_kind, consumer_scalar_norm_weight=dsp.scalar_norm_weight, consumer_wire_hadamard_legal=dsp.wire_hadamard_legal)
+        ts, isf, rsn = estimate_seam_transition_us(sch.output_state, dch.input_state, e.num_elems, node, producer_supports_fused_epilogue=cf, consumer_op=dsp.op, consumer_gain_mode=dsp.gain_mode, consumer_monoid_kind=dsp.monoid_kind, consumer_scalar_norm_weight=dsp.scalar_norm_weight, consumer_wire_hadamard_legal=dsp.wire_hadamard_legal)
         seams.append(SeamTransition(sch.node_id, dch.node_id, sch.output_state, dch.input_state, ts, isf, rsn)); tot_seam += ts
         nb, nu = 0, 0.0
         if dch.input_state != STD_BF16_STATE and (e.src_idx, dch.input_state) not in c_ent:
@@ -1460,7 +1459,7 @@ def solve_graph_lowering_plan(
         else:
             au = ts
         elim_b += max(0, nb - (0 if isf else _seam_materialized_bytes(sch.output_state, dch.input_state, e.num_elems))); elim_us += max(0.0, nu - au)
-    tot_ext = sum(estimate_seam_transition_us(es, ch_idx[i].input_state, nel, node, consumer_op_kind=specs[i].op, consumer_gain_mode=specs[i].gain_mode, consumer_monoid_kind=specs[i].monoid_kind, consumer_scalar_norm_weight=specs[i].scalar_norm_weight, consumer_wire_hadamard_legal=specs[i].wire_hadamard_legal)[0] for i, (es, nel) in ext_in_map.items())
+    tot_ext = sum(estimate_seam_transition_us(es, ch_idx[i].input_state, nel, node, consumer_op=specs[i].op, consumer_gain_mode=specs[i].gain_mode, consumer_monoid_kind=specs[i].monoid_kind, consumer_scalar_norm_weight=specs[i].scalar_norm_weight, consumer_wire_hadamard_legal=specs[i].wire_hadamard_legal)[0] for i, (es, nel) in ext_in_map.items())
     return GraphLoweringPlan(node.sku_id, {ch.node_id: ch for ch in ch_idx.values()}, tuple(seams), round(sum(ch.node_est_us for ch in ch_idx.values()) + tot_seam + tot_ext, 4), int(elim_b), round(elim_us, 4), _plan_cache=pcache)
 
 
@@ -1597,7 +1596,9 @@ def _infer_edge_shape_and_elems(name: str, values: Mapping[str, IRValue], fallba
 
 
 def _solved_op_tile_op(sop: SolvedTileOp) -> TileOp:
-    return sop.tile_program.op if sop.tile_program is not None else parse_legacy_op_kind(sop.op_kind)
+    if sop.tile_program is None:
+        raise TypeError(f"SolvedTileOp {sop.op_id!r} missing required tile_program")
+    return sop.tile_program.op
 
 
 def _infer_solved_op_scratch_specs(op_step: int, sop: SolvedTileOp, edge_shape: Mapping[str, tuple[int, ...]]) -> tuple[OpScratchSpec, ...]:
@@ -2355,7 +2356,7 @@ def compile_to_solved_tile_graph(
                 cid = f"seam_{seam_ctr}_{inp}"
                 tag = f"{'fwht64' if tgt_st.is_fwht64 else ('rope' if tgt_st.is_rope else 'id')}_{'u' if isinstance(tgt_st.gauge, UnitGauge) else 'd'}_{tgt_st.exec_codomain}"
                 ce_nm, seam_ctr, cel, csh = f"{inp}__seam_{seam_ctr}_{tag}", seam_ctr + 1, eelems.get(inp, sp.out_elems), eshape.get(inp, ())
-                sus, _, srsn = estimate_seam_transition_us(cur_st, tgt_st, cel, node, consumer_op_kind=sp.op, consumer_gain_mode=sp.gain_mode, consumer_monoid_kind=sp.monoid_kind, consumer_scalar_norm_weight=sp.scalar_norm_weight, consumer_wire_hadamard_legal=sp.wire_hadamard_legal)
+                sus, _, srsn = estimate_seam_transition_us(cur_st, tgt_st, cel, node, consumer_op=sp.op, consumer_gain_mode=sp.gain_mode, consumer_monoid_kind=sp.monoid_kind, consumer_scalar_norm_weight=sp.scalar_norm_weight, consumer_wire_hadamard_legal=sp.wire_hadamard_legal)
                 s_md: list[tuple[str, Any]] = ([("rad_sign_mask", int(RAD_FWHT64_BASIS.rad_sign_mask))] if tgt_st.is_fwht64 else []) + ([("scale_mode", "per_row")] if tgt_st.has_row_scale else [])
                 if tgt_st.is_radix_packed: s_md.append(("radix_pack", tgt_st.radix_pack))
                 if tgt_st.q_max < 127: s_md.append(("q_a_max", tgt_st.q_max))

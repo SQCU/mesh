@@ -512,9 +512,10 @@ def _sync_engine_class(isa_val: str) -> str:
 
 def _is_cross_rank_op(op: Any) -> bool:
     from .algebra import ContractOp, TransferOp
-    from .numerics_ir import parse_legacy_op_kind
     tp = getattr(op, "tile_program", None)
-    top = tp.op if tp is not None else parse_legacy_op_kind(str(getattr(op, "op_kind", "") or ""))
+    if tp is None:
+        raise TypeError(f"SolvedTileOp {getattr(op, 'op_id', '?')!r} missing required tile_program")
+    top = tp.op
     if isinstance(top, TransferOp) or (isinstance(top, ContractOp) and top.is_publish): return True
     attrs = _raw_payload_to_dict(getattr(op, "attrs", ()))
     orig_attrs = getattr(getattr(op, "orig_ir_node", None), "attrs", None)
@@ -524,12 +525,12 @@ def _is_cross_rank_op(op: Any) -> bool:
 
 def _is_multi_stage_op(op: Any, isa_val: str) -> bool:
     from .algebra import ScanOp
-    from .numerics_ir import parse_legacy_op_kind
     del isa_val
     tp = getattr(op, "tile_program", None)
+    if tp is None:
+        raise TypeError(f"SolvedTileOp {getattr(op, 'op_id', '?')!r} missing required tile_program")
     if int(getattr(getattr(op, "plan", None), "split_factor", 1) or 1) > 1: return True
-    top = tp.op if tp is not None else parse_legacy_op_kind(str(getattr(op, "op_kind", "") or ""))
-    return isinstance(top, ScanOp) and not top.is_single_step
+    return isinstance(tp.op, ScanOp) and not tp.op.is_single_step
 
 def derive_sync_edges_from_ops(ops: Sequence[Any], *, is_apple: bool = False) -> tuple[SyncEdge, ...]:
     producer_by_edge: dict[str, tuple[int, Any]] = {}

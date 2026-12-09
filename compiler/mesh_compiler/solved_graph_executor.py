@@ -21,7 +21,7 @@ from .fabric_flow_ir import (
     OpConcurrencyPlan, Placement, TileTransferEdge,
 )
 from .graph_lowering_dp import SolvedTileGraph, SolvedTileOp, solve_dag_execution_schedule
-from .numerics_ir import COLLECTIVE_ALIASES as _IR_COLLECTIVE_ALIASES, parse_legacy_op_kind
+from .numerics_ir import COLLECTIVE_ALIASES as _IR_COLLECTIVE_ALIASES
 from .solver_dispatch import IndirectGridSpec, extract_indirect_grid_spec
 from .solver_ledger import SCOPE_EXECUTION_BACKEND
 from .tile_monoid_ir import TileMonoidProgram
@@ -32,9 +32,9 @@ _ExecT = TypeVar("_ExecT", bound="BaseSolvedGraphExecutor")
 
 
 def is_transfer_solved_op(op: SolvedTileOp) -> bool:
-    if op.tile_program is not None:
-        return isinstance(op.tile_program.op, TransferOp)
-    return isinstance(parse_legacy_op_kind(op.op_kind), TransferOp)
+    if op.tile_program is None:
+        raise TypeError(f"SolvedTileOp {op.op_id!r} missing required tile_program")
+    return isinstance(op.tile_program.op, TransferOp)
 
 CODOMAIN_TO_TORCH: dict[str, torch.dtype] = {
     **dict.fromkeys(("f32", "fp32"), torch.float32), **dict.fromkeys(("i32", "int32", "u32"), torch.int32),

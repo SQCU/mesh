@@ -19,7 +19,7 @@ from .codec_algebra import CodecExpr, DataDomain, parse_codec_expr, unwrap_codec
 from .contract_ir import MixedTensorDomain, TensorAtom, TensorContract
 from .graph_lowering_dp import compile_to_solved_tile_graph
 from .hardware_model import NodeArch
-from .numerics_ir import IRNode, IRValue, MeshIRGraph, ir_node_op
+from .numerics_ir import IRNode, IRValue, MeshIRGraph
 from .tile_monoid_ir import TileMonoidProgram
 
 
@@ -186,7 +186,7 @@ class _ReverseModeEmitter:
         return db
 
     def _xfer(self, fwd: IRNode, ig: str, tmpl: str, base: str, suf: str, *, dck: str = "", sov: tuple[int, int] | None = None) -> str:
-        a, tp, op = fwd.attrs, fwd.attrs.get("tile_program"), ir_node_op(fwd)
+        a, tp, op = fwd.attrs, fwd.attrs.get("tile_program"), fwd.op
         tpm = dict(tp.metadata) if isinstance(tp, TileMonoidProgram) else {}
         op_ck = op.collective_kind if isinstance(op, (ContractOp, TransferOp)) else ""
         ck = _XFER_ALIASES.get(str(op_ck or tpm.get("collective_kind") or dck or "").strip().lower(), "") or _XFER_ALIASES.get(dck, "") or "p2p"
@@ -252,11 +252,32 @@ class _ReverseModeEmitter:
         if b and not ta and tb and b in self.needs_grad:
             self.accum(b, self._bias(edy, b, m, n, dt))
 
-    def _glu_bwd(self, dy: str, g: str, u: str, act: str, ng: bool, nu: bool) -> tuple[str | None, str | None]:
-        un, ue = ("gelu", nir.MG_EW_GELU) if act in ("gelu", "geglu") else ("silu", nir.MG_EW_SILU)
-        du = self._pw([dy, self._pw([g], f"{g}_{un}", g, ue, un)], f"d_{u}_glu", u, nir.MG_EW_MUL, "mul") if nu else None
-        dg = self._pw([self._pw([dy, u], f"d_{g}_act", g, nir.MG_EW_MUL, "mul"), g], f"d_{g}_{un}", g, nir.MG_EW_MUL, f"{un}_bwd", is_bwd=True, bwd_of=un, extra={"bwd_of": un}) if ng else None
-        return dg, du
+    def _vjp_scalar_expr(
+        self, e: ScalarExpr, dy: str, var_to_edge: Mapping[str, str], *,
+        label: str, alpha_v: float = 1.0, active_vars: Mapping[str, bool] | None = None,
+    ) -> dict[str, str]:
+        grads: dict[str, str] = {}
+        full_env = {"dy": dy, **var_to_edge}
+        for vname, inm in var_to_edge.items():
+            if not (active_vars[vname] if active_vars is not None else (inm in self.needs_grad)):
+                continue
+            d_expr = scalar_expr_diff(e, vname)
+            if isinstance(d_expr, ScalarConst):
+                if d_expr.value == 0.0: continue
+                grads[vname] = dy if d_expr.value == 1.0 else self._pw([dy], f"d_{inm}_scale", inm, nir.MG_EW_SCALE, "scale", alpha=float(d_expr.value))
+                continue
+            if isinstance(d_expr, ScalarVar) and d_expr.name in var_to_edge:
+                grads[vname] = self._pw([dy, var_to_edge[d_expr.name]], f"d_{inm}_mul", inm, nir.MG_EW_MUL, "mul")
+                continue
+            bwd_expr = ScalarBinary("mul", ScalarVar("dy"), d_expr)
+            bwd_op = PointwiseOp(expr=bwd_expr, is_bwd=True, bwd_of=label)
+            bwd_inps: list[str | None] = [full_env[v] for v in bwd_op.input_vars]
+            grads[vname] = self._pw(
+                bwd_inps, f"d_{inm}_{label}", inm, nir.MG_EW_MUL, f"{label}_bwd",
+                alpha=alpha_v, expr=bwd_expr, is_bwd=True, bwd_of=label,
+                extra={"bwd_of": label, "bwd_scalar_expr": bwd_expr},
+            )
+        return grads
 
     def _vjp_gate_up_act(self, nd: IRNode) -> None:
         if (od := self._od(nd)) is None or len(nd.inputs) < 3 or not all(nd.inputs[:3]): return
@@ -266,8 +287,11 @@ class _ReverseModeEmitter:
         m, n, k = self._infer_mnk(nd, x, wg, out); dt = self.values[dy].mg_dtype if dy in self.values else int(nd.mg_dtype)
         gate = self._ct(nir.MG_OP_LINEAR, "linear", x, wg, f"{out}_gate_recomp", out, (m, k), (n, k), (m, n), (m, n, k), False, True, dt, f"gate_recomp_{out}")
         up = self._ct(nir.MG_OP_LINEAR, "linear", x, wu, f"{out}_up_recomp", out, (m, k), (n, k), (m, n), (m, n, k), False, True, dt, f"up_recomp_{out}")
-        dg, du = self._glu_bwd(dy, gate, up, str(nd.attrs.get("act_kind", "silu" if _u(nd, 3, 1) == 1 else "gelu")).strip().lower(), nx or nwg, nx or nwu)
-        for tag, gr, wn, nw in (("gate", dg, wg, nwg), ("up", du, wu, nwu)):
+        act_k = str(nd.attrs.get("act_kind", "silu" if _u(nd, 3, 1) == 1 else "gelu")).strip().lower()
+        glu_expr = ScalarBinary("mul", ScalarUnary("gelu" if act_k in ("gelu", "geglu") else "silu", ScalarVar("x")), ScalarVar("y"))
+        act_u = "gelu" if act_k in ("gelu", "geglu") else "silu"
+        grads = self._vjp_scalar_expr(glu_expr, dy, {"x": gate, "y": up}, label=f"{act_u}_glu", active_vars={"x": nx or nwg, "y": nx or nwu})
+        for tag, gr, wn, nw in (("gate", grads.get("x"), wg, nwg), ("up", grads.get("y"), wu, nwu)):
             if gr and nx: self.accum(x, self._ct(nir.MG_OP_LINEAR_DX, "linear_dx", gr, wn, f"d_{x}_{tag}", x, (m, n), (n, k), (m, k), (m, k, n), False, False, dt, f"{tag}_dx_{x}"))
             if gr and nw: self.accum(wn, self._ct(nir.MG_OP_LINEAR_DW, "linear_dw", gr, x, f"d_{wn}", wn, (m, n), (m, k), (n, k), (n, k, m), True, False, dt, f"{tag}_dw_{wn}"))
 
@@ -325,45 +349,16 @@ class _ReverseModeEmitter:
         if op.broadcast_mod > 0 or bool(nd.attrs.get("is_bias_add")):
             self._vjp_bias_add(nd); return
         if (od := self._od(nd)) is None or not (inps := [x for x in nd.inputs if x]): return
-        dy, e = od[1], op.expr
-        if (
-            len(inps) >= 2 and isinstance(e, ScalarBinary) and e.op == "mul"
-            and isinstance(e.a, ScalarUnary) and e.a.x == ScalarVar("x") and e.b == ScalarVar("y")
-            and e.a.op in ("silu", "gelu")
-        ):
-            dg, du = self._glu_bwd(dy, inps[0], inps[1], e.a.op, inps[0] in self.needs_grad, inps[1] in self.needs_grad)
-            if dg: self.accum(inps[0], dg)
-            if du: self.accum(inps[1], du)
-            return
-        var_bindings = (("x", inps[0]), ("y", inps[1])) if len(inps) >= 2 else (("x", inps[0]),)
-        for vname, inm in var_bindings:
-            if inm not in self.needs_grad:
-                continue
-            d_expr = scalar_expr_diff(e, vname)
-            if isinstance(d_expr, ScalarConst):
-                if d_expr.value == 0.0:
-                    continue
-                if d_expr.value == 1.0:
-                    self.accum(inm, dy)
-                else:
-                    self.accum(inm, self._pw([dy], f"d_{inm}_scale", inm, nir.MG_EW_SCALE, "scale", alpha=float(d_expr.value)))
-                continue
-            if isinstance(d_expr, ScalarVar) and d_expr.name in ("x", "y"):
-                other = inps[0] if d_expr.name == "x" else (inps[1] if len(inps) >= 2 else inps[0])
-                self.accum(inm, self._pw([dy, other], f"d_{inm}_mul", inm, nir.MG_EW_MUL, "mul"))
-                continue
-            bwd_name = op.unary_activation or tile_op_label(op)
-            alpha_v = _f(nd, 0, float(nd.attrs.get("alpha", 1.0)))
-            if bwd_name == "softcap":
-                cap = float(nd.attrs.get("softcap", nd.attrs.get("cap", alpha_v)))
-                alpha_v = cap if cap > 0.0 else alpha_v
-            bwd_expr = ScalarBinary("mul", ScalarVar("dy"), d_expr)
-            bwd_inps: list[str | None] = [dy, inps[0]] if len(inps) == 1 else [dy, inps[0], inps[1]]
-            self.accum(inm, self._pw(
-                bwd_inps, f"d_{inm}_{bwd_name}", inm, nir.MG_EW_MUL, f"{bwd_name}_bwd",
-                alpha=alpha_v, expr=bwd_expr, is_bwd=True, bwd_of=bwd_name,
-                extra={"bwd_of": bwd_name, "bwd_scalar_expr": bwd_expr},
-            ))
+        dy = od[1]
+        in_vars = op.input_vars
+        var_to_edge = {in_vars[i]: inps[i] for i in range(min(len(in_vars), len(inps)))}
+        bwd_name = op.unary_activation or tile_op_label(op)
+        alpha_v = _f(nd, 0, float(nd.attrs.get("alpha", 1.0)))
+        if bwd_name == "softcap":
+            cap = float(nd.attrs.get("softcap", nd.attrs.get("cap", alpha_v)))
+            alpha_v = cap if cap > 0.0 else alpha_v
+        for vname, gr in self._vjp_scalar_expr(op.expr, dy, var_to_edge, label=bwd_name, alpha_v=alpha_v).items():
+            self.accum(var_to_edge[vname], gr)
 
     def _vjp_frame_cast(self, nd: IRNode, op: FrameCastOp) -> None:
         if (od := self._od(nd)) is None or not (x := next((i for i in nd.inputs if i), None)) or x not in self.needs_grad: return
@@ -439,7 +434,7 @@ class _ReverseModeEmitter:
         prev, self._cur_fwd = self._cur_fwd, nd
         try:
             if not any(o in self.cot for o in nd.outputs if o is not None): return
-            op = ir_node_op(nd)
+            op = nd.op
             if isinstance(op, ContractOp): self._vjp_contraction(nd, op); return
             if (isinstance(op, RowFoldOp) and op.is_norm) or (isinstance(op, TransferOp) and op.is_fused_norm):
                 self._vjp_rms_norm(nd, op); return
@@ -477,7 +472,7 @@ def _apply_remat(g: MeshIRGraph, arch: NodeArch, fwd_prod: Mapping[str, IRNode],
     for ev in (nm for nm in fwd_order if nm in evicted):
         pnd = fwd_prod.get(ev)
         if ev not in saved or ev in rmap or pnd is None or pnd.effects.mutates or pnd.effects.collective is not None or pnd.effects.fence_scope != "NONE": continue
-        p_op = ir_node_op(pnd)
+        p_op = pnd.op
         if _has_xfer(pnd, isinstance(p_op, TransferOp) and p_op.is_fused_norm) or not tile_op_is_rematerializable(p_op): continue
         if any(i in evicted and i not in rmap for i in pnd.inputs if i is not None) or (fb := next((i for i, nd in enumerate(nodes) if nd.attrs.get("ad_phase") == "bwd" and ev in nd.inputs), None)) is None: continue
         rinps, hoist, hseen = [rmap.get(i, i) if i is not None else None for i in pnd.inputs], [], set()
@@ -512,7 +507,7 @@ def differentiate_mesh_ir_graph(
         raise ValueError("differentiate_mesh_ir_graph requires node_arch when memory_budget_bytes is specified")
     used: set[str] = set(); cnodes = []
     for i, nd in enumerate(ir_graph.nodes):
-        nid = _uniq(str(nd.attrs.get("node_id") or nd.attrs.get("name") or f"fwd_{i}_{tile_op_label(ir_node_op(nd))}"), used)
+        nid = _uniq(str(nd.attrs.get("node_id") or nd.attrs.get("name") or f"fwd_{i}_{tile_op_label(nd.op)}"), used)
         used.add(nid); cnodes.append(_clone_node(nd, {"ad_phase": "fwd", "node_id": nid}))
     cloned = ir_graph.derive(nodes=cnodes, values={k: dc_replace(v) for k, v in ir_graph.values.items()}, pass_log=list(ir_graph.pass_log), metadata=dict(ir_graph.metadata), pass_name="tile_graph_ad.clone")
     if any(not isinstance(nd.attrs.get("tile_program"), TileMonoidProgram) for nd in cloned.nodes if not (nd.attrs.get("is_graph_output") and not nd.outputs)):
@@ -524,7 +519,7 @@ def differentiate_mesh_ir_graph(
         cons = {i for nd in cloned.nodes for i in nd.inputs if i is not None}
         prod = list(dict.fromkeys(o for nd in cloned.nodes for o in nd.outputs if o is not None))
         outs = sent_outs or tuple([nm for nm in prod if nm not in cons and not _is_weight(cloned.values.get(nm))] or ([o for o in cloned.nodes[-1].outputs if o is not None] if cloned.nodes else ()))
-    rope_aux = {x for nd in cloned.nodes if isinstance(op_i := ir_node_op(nd), FrameCastOp) and op_i.is_rope for x in nd.inputs[1:] if x is not None}
+    rope_aux = {x for nd in cloned.nodes if isinstance(op_i := nd.op, FrameCastOp) and op_i.is_rope for x in nd.inputs[1:] if x is not None}
     prod_set = {o for nd in cloned.nodes for o in nd.outputs if o is not None}
     wrts = tuple(dict.fromkeys(str(nm) for nm in wrt_inputs)) if wrt_inputs is not None else tuple(dict.fromkeys(i for nd in cloned.nodes for i in nd.inputs if i is not None and i not in prod_set and i not in rope_aux and not (i in cloned.values and int(cloned.values[i].mg_dtype) in (nir.MG_DTYPE_I32, nir.MG_DTYPE_U32))))
     fwd_prod, fwd_order, needs_grad = {}, [], set(wrts)

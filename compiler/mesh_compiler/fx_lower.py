@@ -22,8 +22,8 @@ from .abi_schema import (
 )
 from .algebra import (
     MAX_COMBINE_IR, MIN_COMBINE_IR, ONLINE_LSE_COMBINE_IR, RED_SUM_F32, REGISTRY as ALGEBRA_REGISTRY,
-    SUM_COMBINE_IR, ContractOp, FrameCastOp, MonoidCombineIR, PointwiseOp, RowFoldOp,
-    ScalarBinary, ScalarConst, ScalarVar, ScanOp, Stream2COp, TransferOp, tile_op_label,
+    SUM_COMBINE_IR, ContractOp, FrameCastOp, IndexMapOp, MonoidCombineIR, PointwiseOp, RowFoldOp,
+    ScalarBinary, ScalarConst, ScalarVar, ScanOp, Stream2COp, TileOp, TransferOp, tile_op_label,
 )
 from .basis_gauge_types import IDENTITY_BASIS, RAD_FWHT64_BASIS, OrthoBasis
 from .codec_algebra import (
@@ -41,7 +41,7 @@ from .hardware_model import NodeArch, get_node_arch
 from .numerics_ir import (
     COLLECTIVE_ALIASES as _COLLECTIVE_ALIASES,
     EW_SUB_TO_OP as _EW_SUB_TO_OP,
-    IRNode, IRValue, MeshIRGraph, ir_node_op, run_numerics_ir_pipeline,
+    IRNode, IRValue, MeshIRGraph, run_numerics_ir_pipeline,
 )
 from .tile_monoid_ir import (
     AffineGuard, DualViewPayloadMorphism, EpilogueNode, IndirectTileDomain,
@@ -555,7 +555,7 @@ def _lift_einsum(n: fx.Node, c: _LiftCtx) -> bool:
             bst = st0 or row_major_strides(sh0)
             c.strided_views[n.name] = (b0, tuple(sh0[p] for p in perm), pst := tuple(bst[p] for p in perm))
             if n.users and all(is_einsum_op(u) for u in n.users): return True
-            c.nodes.append(IRNode(_a.MG_OP_TRANSPOSE, c.mg_dt, [b0], [n.name], region_id=c.region, branch_id=c.branch, attrs={"fx_node": n.name, "torch_dtype": c.dt, "device": c.dev, "permute": perm, "strided_view_strides": pst}))
+            c.nodes.append(IRNode(_a.MG_OP_TRANSPOSE, c.mg_dt, [b0], [n.name], region_id=c.region, branch_id=c.branch, attrs={"fx_node": n.name, "torch_dtype": c.dt, "device": c.dev, "permute": perm, "strided_view_strides": pst}, op=IndexMapOp(kind="transpose", perm=perm)))
             return True
         steps = [(eq, 0, 1)] if len(res) == 2 else decompose_multi_einsum(eq, [x[1] for x in res])
     except ValueError: return False
@@ -624,15 +624,18 @@ def _lift_row_reduction(cir: MonoidCombineIR, tag: str) -> Callable[[fx.Node, _L
     return _fn
 
 
-def _lift_structural(kind: int, extra: Callable[[fx.Node], dict[str, Any]] | None = None) -> Callable[[fx.Node, _LiftCtx], bool]:
+def _lift_structural(kind: int, op_spec: TileOp | Callable[[fx.Node], TileOp], extra: Callable[[fx.Node], dict[str, Any]] | None = None) -> Callable[[fx.Node, _LiftCtx], bool]:
     def _fn(n: fx.Node, c: _LiftCtx) -> bool:
         inps: list[str | None] = []
         collect_fx_node_inputs(n.args, inps); collect_fx_node_inputs(n.kwargs, inps)
         attrs: dict[str, Any] = {"fx_node": n.name, "torch_dtype": c.dt, "device": c.dev, **(extra(n) if extra else {})}
-        nd = IRNode(kind, c.mg_dt, inps, [n.name], [c.numel, 0, 0, 0, 0, 0, 0, 0], region_id=c.region, branch_id=c.branch, attrs=attrs)
+        op_val = op_spec(n) if callable(op_spec) else op_spec
+        nd = IRNode(kind, c.mg_dt, inps, [n.name], [c.numel, 0, 0, 0, 0, 0, 0, 0], region_id=c.region, branch_id=c.branch, attrs=attrs, op=op_val)
         if kind in (_a.MG_OP_ALLREDUCE, _a.MG_OP_HEAD_NORM_ROPE, _a.MG_OP_KV_SDPA_DECODE, _a.MG_OP_ZERO_F32):
             _, prog = lift_ir_node_to_tile_program(nd, c.values)
-            if prog is not None: attrs["tile_program"] = prog
+            if prog is not None:
+                attrs["tile_program"] = prog
+                nd.op = prog.op
         c.nodes.append(nd)
         return True
     return _fn
@@ -698,7 +701,7 @@ def _lift_draft_gqa(kind: int) -> Callable[[fx.Node, _LiftCtx], bool]:
         sb = int(sb_r) if isinstance(sb_r := (n.args[sbi] if len(n.args) > sbi else n.kwargs.get("sub_block_size", 1)), int) else 1
         qr = nb * hkv * ((hq // hkv) if (hq > 0 and hkv > 0) else 1) * blk
         scr = ((_align_up(qr * min(max(1, kctx + blk), 128) * 4) + _align_up(qr * 8) + _align_up(qr * d * 2) + 256) if kind == MG_OP_DRAFT_GATHER_GQA_FWD else (2 * _align_up(nb * hkv * blk * d * 4) + _align_up(qr * 4) + (_align_up(nb * hkv * kctx * 4) if kctx > 0 else 0) + 256)) if (d > 0 and hkv > 0) else 256
-        c.nodes.append(IRNode(kind, torch_to_mg_dtype(q_dt) if q_dt is not None else c.mg_dt, inps, [n.name], [nb, blk, hq, hkv, d, kctx, mm, sb], [sc, 0.0, float(kind == MG_OP_DRAFT_GATHER_GQA_BWD_CTX), 0.0], region_id=c.region, branch_id=c.branch, attrs={"fx_node": n.name, "device": q_dev or c.dev, "scratch_bytes": scr, "mask_mode": mm, "sub_block_size": sb, **({"index_gather": True} if kind == MG_OP_DRAFT_GATHER_GQA_FWD else {"need_ctx_grad": kind == MG_OP_DRAFT_GATHER_GQA_BWD_CTX})}))
+        c.nodes.append(IRNode(kind, torch_to_mg_dtype(q_dt) if q_dt is not None else c.mg_dt, inps, [n.name], [nb, blk, hq, hkv, d, kctx, mm, sb], [sc, 0.0, float(kind == MG_OP_DRAFT_GATHER_GQA_BWD_CTX), 0.0], region_id=c.region, branch_id=c.branch, attrs={"fx_node": n.name, "device": q_dev or c.dev, "scratch_bytes": scr, "mask_mode": mm, "sub_block_size": sb, **({"index_gather": True} if kind == MG_OP_DRAFT_GATHER_GQA_FWD else {"need_ctx_grad": kind == MG_OP_DRAFT_GATHER_GQA_BWD_CTX})}, op=Stream2COp(has_index_gather=(kind == MG_OP_DRAFT_GATHER_GQA_FWD))))
         return True
     return _fn
 
@@ -723,7 +726,8 @@ def _lift_opt_or_ce(kind: int) -> Callable[[fx.Node, _LiftCtx], bool]:
             lr, st = (extract_const_float(n.args[4] if len(n.args) > 4 else n.kwargs.get("lr", 0.02)) or 0.02), (int(n.args[7]) if len(n.args) > 7 and isinstance(n.args[7], int) else _arg_int(n.kwargs.get("steps", 3)))
             mp, np_ = ((min(r, cl) + 63) // 64) * 64, ((max(r, cl) + 63) // 64) * 64
             u, fv, ex = [r, cl, st, 0, 0, 0, 0, 0], [lr, 0.0, 0.0, 0.0], {"scratch_bytes": (2 * _align_up(mp * np_ * 2) + 2 * _align_up(mp * mp * 2) + _align_up(mp * np_) + _align_up(mp * mp) + 256) if min(r, cl) > 0 else 0, "lr": lr, "steps": st}
-        c.nodes.append(IRNode(kind, dtm, inps, [n.name], u, fv, region_id=c.region, branch_id=c.branch, attrs={"fx_node": n.name, "device": p_dev or c.dev, **ex}))
+        opt_kind = "lm_head_topk_ce_bwd" if kind == MG_OP_LM_HEAD_TOPK_CE_BWD else ("opt_adamw" if kind == MG_OP_OPT_ADAMW else "opt_muon_ns")
+        c.nodes.append(IRNode(kind, dtm, inps, [n.name], u, fv, region_id=c.region, branch_id=c.branch, attrs={"fx_node": n.name, "device": p_dev or c.dev, **ex}, op=IndexMapOp(kind=opt_kind)))
         return True
     return _fn
 
@@ -750,7 +754,7 @@ def _lift_transpose_view(n: fx.Node, c: _LiftCtx) -> bool:
     bst = st0 or row_major_strides(sh0)
     c.strided_views[n.name] = (b0, tuple(sh0[i] for i in perm), pst := tuple(bst[i] for i in perm))
     if n.users and all(_is_strided_view_consumer(u) for u in n.users): return True
-    c.nodes.append(IRNode(_a.MG_OP_TRANSPOSE, c.mg_dt, [b0], [n.name], region_id=c.region, branch_id=c.branch, attrs={"fx_node": n.name, "torch_dtype": c.dt, "device": c.dev, "perm": perm, "permute": perm, "strided_view_strides": pst}))
+    c.nodes.append(IRNode(_a.MG_OP_TRANSPOSE, c.mg_dt, [b0], [n.name], region_id=c.region, branch_id=c.branch, attrs={"fx_node": n.name, "torch_dtype": c.dt, "device": c.dev, "perm": perm, "permute": perm, "strided_view_strides": pst}, op=IndexMapOp(kind="transpose", perm=perm)))
     return True
 
 def _lift_call_module(n: fx.Node, c: _LiftCtx) -> bool:
@@ -766,7 +770,7 @@ def _lift_call_module(n: fx.Node, c: _LiftCtx) -> bool:
         return _emit_linear_with_optional_bias(c, n.name, x_a.name, w_nm, b_nm, n.name, x_sh, tuple(int(d) for d in mod.weight.shape), x_dt or mod.weight.dtype, mod.weight.dtype, x_dev or mod.weight.device)
     if isinstance(mod, nn.Embedding):
         w_nm = f"{n.target}.weight"; _register_param_value(c, w_nm, mod.weight)
-        c.nodes.append(IRNode(_a.MG_OP_EMBEDDING, c.mg_dt, [w_nm, x_a.name], [n.name], [c.numel, 0, 0, 0, 0, 0, 0, 0], region_id=c.region, branch_id=c.branch, attrs={"fx_node": n.name, "torch_dtype": c.dt, "device": c.dev}))
+        c.nodes.append(IRNode(_a.MG_OP_EMBEDDING, c.mg_dt, [w_nm, x_a.name], [n.name], [c.numel, 0, 0, 0, 0, 0, 0, 0], region_id=c.region, branch_id=c.branch, attrs={"fx_node": n.name, "torch_dtype": c.dt, "device": c.dev}, op=IndexMapOp(kind="embedding")))
         return True
     if hasattr(nn, "RMSNorm") and isinstance(mod, nn.RMSNorm) and mod.weight is not None:
         w_nm = f"{n.target}.weight"; _register_param_value(c, w_nm, mod.weight)
@@ -806,7 +810,7 @@ _METHOD_LIFTERS: dict[str, Callable[[fx.Node, _LiftCtx], bool]] = {
     "tanh": _lift_unary_ew(_a.MG_EW_TANH), "sigmoid": _lift_unary_ew(_a.MG_EW_SIGMOID),
     "t": _lift_transpose_view,
     "transpose": _lift_transpose_view,
-    "permute": _lift_structural(_a.MG_OP_TRANSPOSE, lambda n: {"permute": tuple(n.args[1:]) if len(n.args) > 1 else ()}),
+    "permute": _lift_structural(_a.MG_OP_TRANSPOSE, lambda n: IndexMapOp(kind="transpose", perm=tuple(int(d) for d in n.args[1:] if isinstance(d, int))), lambda n: {"permute": tuple(n.args[1:]) if len(n.args) > 1 else ()}),
     "sum": _lift_row_reduction(SUM_COMBINE_IR, "sum"),
     "mean": _lift_row_reduction(_MEAN_COMBINE_IR, "mean"),
     "amax": _lift_row_reduction(MAX_COMBINE_IR, "amax"),
@@ -823,14 +827,14 @@ _PREFIX_LIFTERS: tuple[tuple[str, Callable[[fx.Node, _LiftCtx], bool]], ...] = (
     ("aten::silu", _lift_unary_ew(_a.MG_EW_SILU)), ("aten::gelu", _lift_unary_ew(_a.MG_EW_GELU)),
     ("aten::relu", _lift_unary_ew(_a.MG_EW_RELU)), ("aten::tanh", _lift_unary_ew(_a.MG_EW_TANH)),
     ("aten::sigmoid", _lift_unary_ew(_a.MG_EW_SIGMOID)), ("aten::scaled_dot_product_attention", _lift_sdpa),
-    ("mesh::head_norm_rope_kv", _lift_structural(_a.MG_OP_HEAD_NORM_ROPE)), ("mesh::kv_sdpa_decode", _lift_structural(_a.MG_OP_KV_SDPA_DECODE)),
-    ("mesh::allreduce", _lift_structural(_a.MG_OP_ALLREDUCE, lambda _: {"collective": True})),
-    ("aten::embedding", _lift_structural(_a.MG_OP_EMBEDDING)), ("aten::index_select", _lift_structural(_a.MG_OP_GATHER_ROWS)),
-    ("aten::cat", _lift_structural(_a.MG_OP_CONCAT, lambda n: {"dim": int(n.args[1]) if len(n.args) > 1 and isinstance(n.args[1], int) else 0})),
+    ("mesh::head_norm_rope_kv", _lift_structural(_a.MG_OP_HEAD_NORM_ROPE, FrameCastOp(is_rope=True))), ("mesh::kv_sdpa_decode", _lift_structural(_a.MG_OP_KV_SDPA_DECODE, Stream2COp())),
+    ("mesh::allreduce", _lift_structural(_a.MG_OP_ALLREDUCE, TransferOp(collective_kind="all_reduce"), lambda _: {"collective": True})),
+    ("aten::embedding", _lift_structural(_a.MG_OP_EMBEDDING, IndexMapOp(kind="embedding"))), ("aten::index_select", _lift_structural(_a.MG_OP_GATHER_ROWS, IndexMapOp(kind="gather_rows"))),
+    ("aten::cat", _lift_structural(_a.MG_OP_CONCAT, lambda n: IndexMapOp(kind="concat", concat_dim=int(n.args[1]) if len(n.args) > 1 and isinstance(n.args[1], int) else 0), lambda n: {"dim": int(n.args[1]) if len(n.args) > 1 and isinstance(n.args[1], int) else 0})),
     ("aten::t", _lift_transpose_view),
     ("aten::transpose", _lift_transpose_view),
-    ("aten::permute", _lift_structural(_a.MG_OP_TRANSPOSE, lambda n: {"permute": tuple(n.args[1]) if len(n.args) > 1 and isinstance(n.args[1], (list, tuple)) else ()})),
-    ("aten::zeros", _lift_structural(_a.MG_OP_ZERO_F32)), ("aten::zeros_like", _lift_structural(_a.MG_OP_ZERO_F32)),
+    ("aten::permute", _lift_structural(_a.MG_OP_TRANSPOSE, lambda n: IndexMapOp(kind="transpose", perm=tuple(int(d) for d in n.args[1] if isinstance(d, int)) if len(n.args) > 1 and isinstance(n.args[1], (list, tuple)) else ()), lambda n: {"permute": tuple(n.args[1]) if len(n.args) > 1 and isinstance(n.args[1], (list, tuple)) else ()})),
+    ("aten::zeros", _lift_structural(_a.MG_OP_ZERO_F32, PointwiseOp(expr=ScalarConst(0.0)))), ("aten::zeros_like", _lift_structural(_a.MG_OP_ZERO_F32, PointwiseOp(expr=ScalarConst(0.0)))),
 )
 
 def lift_fx_to_mesh_ir(
@@ -858,7 +862,7 @@ def lift_fx_to_mesh_ir(
             esc: list[str | None] = []; collect_fx_node_inputs(fn.args, esc)
             for nm in esc:
                 if nm is not None and nm in values: values[nm].is_persistent = True
-            nodes.append(IRNode(opaque_op_kind, _a.MG_DTYPE_U32, esc, [], region_id=reg, branch_id=br, attrs={"fx_node": fn.name, "is_graph_output": True}))
+            nodes.append(IRNode(opaque_op_kind, _a.MG_DTYPE_U32, esc, [], region_id=reg, branch_id=br, attrs={"fx_node": fn.name, "is_graph_output": True}, op=IndexMapOp(kind="graph_output")))
             continue
         values[fn.name] = IRValue(fn.name, shape or (), mg_dt, nbytes, buf_kind=_a.MG_BUF_TRANSIENT, domain=DataDomain.RESIDUAL_ACT, codec_expr=def_expr, codec_descriptor=def_desc)
         ctx = _LiftCtx(mg_dt, dt, dev, shape, math.prod(shape) if shape else 0, reg, br, strided_views, values, nodes, root_gm)
@@ -873,7 +877,9 @@ def lift_fx_to_mesh_ir(
         elif fn.op == "call_module": matched = _lift_call_module(fn, ctx)
         if not matched:
             inps: list[str | None] = []; collect_fx_node_inputs(fn.args, inps); collect_fx_node_inputs(fn.kwargs, inps)
-            nodes.append(IRNode(opaque_op_kind, mg_dt, inps, [fn.name], region_id=reg, branch_id=br, attrs={"fx_node": fn.name, **({"op_name": tname} if tname else {})}))
+            n_inps = sum(1 for i in inps if i is not None)
+            fallback_op: TileOp = PointwiseOp(expr=ScalarBinary("add", ScalarVar("x"), ScalarVar("y"))) if n_inps >= 2 else PointwiseOp(expr=ScalarVar("x"))
+            nodes.append(IRNode(opaque_op_kind, mg_dt, inps, [fn.name], region_id=reg, branch_id=br, attrs={"fx_node": fn.name, **({"op_name": tname} if tname else {})}, op=fallback_op))
     return MeshIRGraph(nodes=nodes, values=values), fx_map
 
 def lower_fx_to_mesh_ir(
@@ -1020,7 +1026,7 @@ def lift_ir_node_to_tile_program(node: Any, values: Mapping[str, Any]) -> tuple[
         return str(attrs.get("tile_op_family") or dict(ex_eff.metadata).get("op_family") or ex_eff.kind or "tile_program"), ex_eff
     kind, dt = int(getattr(node, "kind", -1)), int(getattr(node, "mg_dtype", _a.MG_DTYPE_BF16))
     out_a = TensorAtom.FP32 if int(dt) == _a.MG_DTYPE_F32 else TensorAtom.BF16
-    op = ir_node_op(node)
+    op: TileOp = node.op
 
     if isinstance(op, ContractOp):
         if isinstance(ec := attrs.get("contract"), TensorContract):
@@ -1175,6 +1181,8 @@ def annotate_mesh_ir_with_tile_programs(ir_graph: Any) -> Any:
                 raw_a["tile_program"] = prog; raw_a.setdefault("tile_op_family", fam)
                 for ck in ("weight_codec", "kv_codec", "b_domain"):
                     if ck in na: raw_a.setdefault(ck, na[ck])
+            if hasattr(nd, "op"):
+                nd.op = prog.op
         else:
             tagged = tuple(k for k in _CODEC_SOLVER_TAG_KEYS if (v := attrs.get(k)) is not None and (not isinstance(v, bool) or v) and (not isinstance(v, str) or bool(v.strip())))
             if tagged:

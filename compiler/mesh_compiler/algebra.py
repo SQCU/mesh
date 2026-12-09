@@ -720,9 +720,11 @@ def scalar_expr_from_op(op_name: str, *, alpha: float = 1.0, beta: float = 0.0) 
         return ScalarBinary(k, x, y)  # type: ignore[arg-type]
     if k == "mul_slice":
         return ScalarBinary("mul", x, y)
-    if k in ("copy", "elementwise", "pointwise"): return x
+    if k in ("copy", "cast", "elementwise", "pointwise", "bias_bwd"): return x
     if k in ("zero", "zero_f32"): return ScalarConst(0.0)
-    if k == "scale": return ScalarBinary("mul", ScalarConst(float(alpha)), x)
+    if k == "scale":
+        sc = ScalarBinary("mul", ScalarConst(float(alpha)), x)
+        return ScalarBinary("add", sc, ScalarConst(float(beta))) if float(beta) != 0.0 else sc
     if k == "add_scale":
         b = float(beta) if float(beta) != 0.0 else 1.0
         return ScalarBinary("add", ScalarBinary("mul", ScalarConst(float(alpha)), x), ScalarBinary("mul", ScalarConst(b), y))
@@ -738,7 +740,9 @@ def scalar_expr_from_op(op_name: str, *, alpha: float = 1.0, beta: float = 0.0) 
         return ScalarUnary(k, x)  # type: ignore[arg-type]
     if k == "elementwise_nonlin":
         return ScalarUnary("relu", x)
-    return ScalarUnary("silu", x) if k == "silu_bwd" else x
+    if k.endswith("_bwd") and len(k) > 4:
+        return ScalarBinary("mul", ScalarVar("dy"), scalar_expr_diff(scalar_expr_from_op(k[:-4], alpha=alpha, beta=beta), "x"))
+    return x
 
 
 def monoid_is_euclidean_norm(combine: MonoidCombineIR) -> bool:
@@ -833,8 +837,17 @@ class PointwiseOp:
         return scalar_expr_vars(self.expr)
 
     @property
+    def input_vars(self) -> tuple[str, ...]:
+        vs = self.free_vars
+        order = ("dy", "x", "y", "z")
+        res = tuple(v for v in order if v in vs) + tuple(sorted(vs - set(order)))
+        if res:
+            return res
+        return ("x", "y") if self.broadcast_mod > 0 else ()
+
+    @property
     def is_binary(self) -> bool:
-        return self.is_bwd or len(self.free_vars) >= 2
+        return len(self.input_vars) >= 2
 
     @property
     def is_linear_in_basis(self) -> bool:
