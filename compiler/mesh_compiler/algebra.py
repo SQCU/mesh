@@ -240,44 +240,28 @@ class AlgebraicRole(str, Enum):
 
 @dataclass(frozen=True)
 class OpAlgebraicTraits:
-    """Single structural algebraic-trait descriptor consumed by DP, E-graph, AD, and backends."""
+    """Compact structural algebraic-trait descriptor (pure algebraic properties only)."""
 
     role: AlgebraicRole
     sub_op: str = ""
+    coord_map: str = ""
     is_linear_in_basis: bool = True
+    is_ortho_invariant: bool = False
     is_epilogue_fusible: bool = False
     supports_stream_ext: bool = False
     is_fusible_unary_epilogue: bool = False
     is_activation: bool = False
     is_norm: bool = False
-    is_welford: bool = False
-    is_norm_bwd: bool = False
     is_order_monoid: bool = False
-    is_order_min: bool = False
     is_matrix_scan: bool = False
-    is_recurrent_carry: bool = False
-    scan_gain_hint: str = ""
     is_publish: bool = False
-    is_repr_convert: bool = False
-    is_rope: bool = False
     is_custom_monoid_fold: bool = False
     is_rematerializable: bool = False
     is_binary: bool = False
     is_additive: bool = False
-    is_gated_act: bool = False
-    is_bias_add: bool = False
-    is_trans_a: bool = False
-    is_trans_b: bool = True
-    is_batched_contraction: bool = False
-    is_dual_contract: bool = False
-    is_wcodec: bool = False
-    is_gathered_stream: bool = False
-    is_ortho_invariant: bool = False
+    trans_a: bool = False
+    trans_b: bool = True
     collective_kind: str = ""
-
-    @property
-    def is_rms_norm(self) -> bool:
-        return self.is_norm and not self.is_welford
 
 
 @dataclass(frozen=True)

@@ -1402,7 +1402,7 @@ def price_chain_homomorphic_flow(
             mp = classify_monoid_algebra(mk_l)
             is_comm = tr_op.role is AlgebraicRole.TRANSFER
             bw_use = link_b_us if (is_comm and link_b_us > 0.0) else dram_b_us
-            if (tr_op.role is AlgebraicRole.ELEMENTWISE and not tr_op.is_linear_in_basis and not tr_op.is_rope) or mp.is_nonlinear_coord:
+            if (tr_op.role is AlgebraicRole.ELEMENTWISE and not tr_op.is_linear_in_basis and tr_op.coord_map != "rope") or mp.is_nonlinear_coord:
                 cls = HomomorphismClass.DECODE_ONLY if (t.is_hadamard or bpe_t < 16.0 or t.radix_spec is not None) else HomomorphismClass.EXACT
             elif tr_op.role is AlgebraicRole.CONTRACTION or tr_op.is_ortho_invariant:
                 cls = HomomorphismClass.FRAME_EQUIVARIANT if t.is_hadamard else HomomorphismClass.EXACT

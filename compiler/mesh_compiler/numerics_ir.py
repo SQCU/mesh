@@ -115,7 +115,7 @@ _LEGACY_CONTRACTION_KINDS = frozenset({
     "linear_publish", "wcodec_linear_publish", "moe_grouped_wcodec_publish",
 })
 _LEGACY_ORTHO_INVARIANT_KINDS = frozenset({
-    "rms_norm", "rmsnorm", "l2_norm", "l2norm", "dot", "dot_qk", "qk_dot",
+    "rms_norm", "rmsnorm", "l2_norm", "l2norm", "lifted_norm", "dot", "dot_qk", "qk_dot",
     "softmax_qk", "qk_softmax", "grad_norm_sq", "norm_sq", "cosine_sim",
 })
 _LEGACY_STREAM_2C_KINDS = frozenset({"attention", "streaming_softmax", "online_softmax", "draft_gather_gqa_fwd"})
@@ -157,20 +157,18 @@ def traits_for_op_kind(op_kind: str) -> OpAlgebraicTraits:
         is_pub = k in ("linear_publish", "wcodec_linear_publish", "moe_grouped_wcodec_publish")
         return OpAlgebraicTraits(
             AlgebraicRole.CONTRACTION, sub_op=k, is_linear_in_basis=True,
-            is_publish=is_pub, is_trans_a=is_dw, is_trans_b=not (is_dx or is_dw),
-            is_batched_contraction=(k == "bmm"), is_dual_contract=(k in ("gate_up_act", "dual_contract_act")),
-            is_wcodec=(k in ("wcodec_linear", "wcodec_linear_publish")),
+            is_publish=is_pub, trans_a=is_dw, trans_b=not (is_dx or is_dw),
             collective_kind="all_reduce" if is_pub else "",
         )
     if k in _LEGACY_STREAM_2C_KINDS:
         return OpAlgebraicTraits(
-            AlgebraicRole.STREAM_2C, sub_op=k, is_linear_in_basis=False, is_epilogue_fusible=True,
-            is_gathered_stream=(k == "draft_gather_gqa_fwd"), is_ortho_invariant=True,
+            AlgebraicRole.STREAM_2C, sub_op=k, is_linear_in_basis=False,
+            is_ortho_invariant=True, is_epilogue_fusible=True,
         )
     if k == "streaming_fold":
         return OpAlgebraicTraits(
-            AlgebraicRole.STREAM_2C, sub_op=k, is_linear_in_basis=False, is_custom_monoid_fold=True,
-            is_ortho_invariant=True,
+            AlgebraicRole.STREAM_2C, sub_op=k, is_linear_in_basis=False,
+            is_ortho_invariant=True, is_custom_monoid_fold=True,
         )
     if k == "streaming_row_fold":
         return OpAlgebraicTraits(
@@ -178,38 +176,32 @@ def traits_for_op_kind(op_kind: str) -> OpAlgebraicTraits:
         )
     if k in ("rms_norm", "rmsnorm"):
         return OpAlgebraicTraits(
-            AlgebraicRole.ROW_FOLD, sub_op="rms_norm", is_linear_in_basis=False, is_epilogue_fusible=True,
-            supports_stream_ext=True, is_norm=True, is_rematerializable=True, is_ortho_invariant=True,
+            AlgebraicRole.ROW_FOLD, sub_op="rms_norm", coord_map="rms_norm",
+            is_linear_in_basis=False, is_ortho_invariant=True,
+            is_epilogue_fusible=True, supports_stream_ext=True, is_norm=True, is_rematerializable=True,
         )
     if k in ("welford", "layer_norm"):
         return OpAlgebraicTraits(
-            AlgebraicRole.ROW_FOLD, sub_op=k, is_linear_in_basis=False, is_epilogue_fusible=True,
-            is_norm=True, is_welford=True,
+            AlgebraicRole.ROW_FOLD, sub_op=k, coord_map="welford",
+            is_linear_in_basis=False, is_epilogue_fusible=True, is_norm=True,
         )
     if k == "rms_norm_bwd":
-        return OpAlgebraicTraits(AlgebraicRole.ROW_FOLD, sub_op=k, is_linear_in_basis=False, is_norm_bwd=True)
+        return OpAlgebraicTraits(AlgebraicRole.ROW_FOLD, sub_op=k, coord_map="rms_norm_bwd", is_linear_in_basis=False)
     if k in _LEGACY_ORTHO_INVARIANT_KINDS:
-        return OpAlgebraicTraits(AlgebraicRole.ROW_FOLD, sub_op=k, is_linear_in_basis=False, is_ortho_invariant=True)
-    if k in _LEGACY_ORDER_MONOID_KINDS:
         return OpAlgebraicTraits(
             AlgebraicRole.ROW_FOLD, sub_op=k, is_linear_in_basis=False,
-            is_order_monoid=True, is_order_min=(k == "c0_min"),
+            is_ortho_invariant=True, is_norm=(k in ("l2_norm", "l2norm", "lifted_norm")),
         )
+    if k in _LEGACY_ORDER_MONOID_KINDS:
+        return OpAlgebraicTraits(AlgebraicRole.ROW_FOLD, sub_op=k, is_linear_in_basis=False, is_order_monoid=True)
     if k in _LEGACY_C2_SCAN_KINDS:
-        gh = "diag" if k == "c2_diag" else ("scalar" if k == "c2_scalar" else "")
-        return OpAlgebraicTraits(
-            AlgebraicRole.INTERVAL_SCAN, sub_op=k, is_linear_in_basis=(k == "c2_scalar"),
-            scan_gain_hint=gh,
-        )
+        return OpAlgebraicTraits(AlgebraicRole.INTERVAL_SCAN, sub_op=k, coord_map="affine_step", is_linear_in_basis=(k == "c2_scalar"))
     if k in ("c2_matrix_scan", "matrix_scan"):
-        return OpAlgebraicTraits(
-            AlgebraicRole.INTERVAL_SCAN, sub_op=k, is_linear_in_basis=False,
-            is_matrix_scan=True, scan_gain_hint="matrix_wy",
-        )
+        return OpAlgebraicTraits(AlgebraicRole.INTERVAL_SCAN, sub_op=k, coord_map="matrix_step", is_linear_in_basis=False, is_matrix_scan=True)
     if k == "recurrent_carry":
         return OpAlgebraicTraits(
-            AlgebraicRole.INTERVAL_SCAN, sub_op=k, is_linear_in_basis=True,
-            is_recurrent_carry=True, is_additive=True,
+            AlgebraicRole.INTERVAL_SCAN, sub_op=k, coord_map="recurrent_carry",
+            is_linear_in_basis=True, is_additive=True,
         )
     if k in ("transfer", "transfer_node", "router_subspace_allreduce", "ep_rdma_dispatch", "ep_rdma_combine", "hier_softmax_reduce", "weight_ring_fetch", "crossing_sum_norm", "crossing_sum_sconv") or k in COLLECTIVE_ALIASES:
         ck = COLLECTIVE_ALIASES[k][0] if k in COLLECTIVE_ALIASES else ""
@@ -220,24 +212,25 @@ def traits_for_op_kind(op_kind: str) -> OpAlgebraicTraits:
         )
     if k in _LEGACY_INDEX_MAP_KINDS:
         return OpAlgebraicTraits(
-            AlgebraicRole.INDEX_MAP, sub_op=k, is_linear_in_basis=False,
+            AlgebraicRole.INDEX_MAP, sub_op=k, coord_map=k, is_linear_in_basis=False,
             is_rematerializable=(k in ("transpose", "concat")),
         )
     if k == "rope":
         return OpAlgebraicTraits(
-            AlgebraicRole.ELEMENTWISE, sub_op="rope", is_linear_in_basis=False,
-            is_rope=True, is_rematerializable=True,
+            AlgebraicRole.ELEMENTWISE, sub_op="rope", coord_map="rope", is_linear_in_basis=False,
+            is_rematerializable=True,
         )
     if k in _LEGACY_REPR_KINDS:
         return OpAlgebraicTraits(
-            AlgebraicRole.ELEMENTWISE, sub_op=k, is_linear_in_basis=True,
-            is_repr_convert=True, is_rematerializable=True,
+            AlgebraicRole.ELEMENTWISE, sub_op=k, coord_map="repr_convert", is_linear_in_basis=True,
+            is_rematerializable=True,
         )
     is_nonlin = k in POINTWISE_NONLINEAR_OPS
     is_bwd_or_zero = k == "zero_f32" or k.endswith("_bwd")
     return OpAlgebraicTraits(
         AlgebraicRole.ELEMENTWISE,
         sub_op=k or "elementwise",
+        coord_map=k or "elementwise",
         is_linear_in_basis=not is_nonlin,
         is_epilogue_fusible=not is_bwd_or_zero,
         supports_stream_ext=True,
@@ -246,8 +239,6 @@ def traits_for_op_kind(op_kind: str) -> OpAlgebraicTraits:
         is_rematerializable=True,
         is_binary=k in POINTWISE_BINARY_OPS,
         is_additive=k in POINTWISE_ADDITIVE_OPS,
-        is_gated_act=k in ("swiglu", "geglu"),
-        is_bias_add=k == "bias_add",
     )
 
 

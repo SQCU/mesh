@@ -359,6 +359,7 @@ class TileMonoidProgram:
     outputs = property(lambda self: (self.epilogue.out_type,) if self.epilogue.out_type is not None else ())
     contracts = property(lambda self: tuple(n for n in self.fold.body if isinstance(n, ContractNode)))
     maps = property(lambda self: tuple(n for n in self.fold.body if isinstance(n, MapCoordNode)))
+    map_kind = property(lambda self: self.maps[0].expr_kind if self.maps else "")
     has_contraction = property(lambda self: any(isinstance(n, ContractNode) for n in self.fold.body))
     is_two_contract_stream = property(
         lambda self: (
@@ -377,6 +378,7 @@ def classify_tile_program(prog: TileMonoidProgram) -> OpAlgebraicTraits:
     tk = str(prog.kind).strip().lower()
     meta = dict(prog.metadata)
     tf = str(meta.get("op_family", "")).strip().lower()
+    mk = prog.map_kind
     if tk == "transfer" or tf == "transfer":
         ck = str(meta.get("collective_kind", "")).strip().lower()
         return OpAlgebraicTraits(
@@ -385,66 +387,60 @@ def classify_tile_program(prog: TileMonoidProgram) -> OpAlgebraicTraits:
         )
     if prog.is_two_contract_stream:
         is_std = prog.monoid.resolved_combine_ir.is_standard_online_softmax()
-        is_gath = bool(meta.get("index_gather") is not None) or (prog.indirect_domain is not None and str(prog.indirect_domain.mode) == "paged_kv")
         sub = "streaming_fold" if (not is_std and tk == "streaming_fold") else ("attention" if is_std else "streaming_fold")
         return OpAlgebraicTraits(
-            AlgebraicRole.STREAM_2C, sub_op=sub, is_linear_in_basis=False,
-            is_epilogue_fusible=is_std, is_custom_monoid_fold=not is_std,
-            is_gathered_stream=is_gath, is_ortho_invariant=True,
+            AlgebraicRole.STREAM_2C, sub_op=sub, coord_map=mk, is_linear_in_basis=False,
+            is_ortho_invariant=True, is_epilogue_fusible=is_std, is_custom_monoid_fold=not is_std,
         )
     if prog.has_contraction:
         ta, tb = bool(meta.get("trans_a", False)), bool(meta.get("trans_b", True))
-        is_dual = tf == "gate_up_act"
-        is_wc = prog.weight_codec is not None
-        if is_dual:
+        if tf == "gate_up_act":
             sub = "gate_up_act"
         elif tk == "grouped_moe" or tf == "moe":
             sub = "moe"
         elif str(meta.get("ad_phase", "")).strip().lower() == "bwd":
-            sub = "linear_dw" if (ta and not tb) else ("linear_dx" if (not ta and not tb) else ("wcodec_linear" if is_wc else "linear"))
+            sub = "linear_dw" if (ta and not tb) else ("linear_dx" if (not ta and not tb) else ("wcodec_linear" if prog.weight_codec is not None else "linear"))
         else:
-            sub = "wcodec_linear" if is_wc else "linear"
+            sub = "wcodec_linear" if prog.weight_codec is not None else "linear"
         return OpAlgebraicTraits(
             AlgebraicRole.CONTRACTION, sub_op=sub, is_linear_in_basis=True,
             is_publish=bool(meta.get("direct_ring_publish", False)),
-            is_trans_a=ta, is_trans_b=tb, is_batched_contraction=(prog.batch > 1),
-            is_dual_contract=is_dual, is_wcodec=is_wc,
+            trans_a=ta, trans_b=tb,
         )
-    if prog.is_interval_scan:
-        is_mat = prog.monoid.combine_kind == "matrix_scan" or tk == "matrix_scan"
-        is_rc = tk == "recurrent_carry"
+    if mk == "recurrent_carry" or prog.is_interval_scan:
+        is_rc = mk == "recurrent_carry"
+        is_mat = (not is_rc) and (prog.monoid.combine_kind == "matrix_scan" or tk == "matrix_scan")
         sub = "recurrent_carry" if is_rc else ("c2_matrix_scan" if is_mat else "c2_affine_scan")
-        gh = "matrix_wy" if is_mat else ("" if is_rc else ("scalar" if prog.monoid.is_block_scalar_gain else "diag"))
         return OpAlgebraicTraits(
-            AlgebraicRole.INTERVAL_SCAN, sub_op=sub,
+            AlgebraicRole.INTERVAL_SCAN, sub_op=sub, coord_map=mk or ("recurrent_carry" if is_rc else "affine_step"),
             is_linear_in_basis=is_rc or bool(prog.monoid.is_block_scalar_gain),
-            is_matrix_scan=is_mat, is_recurrent_carry=is_rc, scan_gain_hint=gh,
-            is_additive=is_rc,
+            is_matrix_scan=is_mat, is_additive=is_rc,
         )
-    if tk == "rope":
+    if mk == "rope" or tk == "rope":
         return OpAlgebraicTraits(
-            AlgebraicRole.ELEMENTWISE, sub_op="rope", is_linear_in_basis=False,
-            is_rope=True, is_rematerializable=True,
+            AlgebraicRole.ELEMENTWISE, sub_op="rope", coord_map="rope", is_linear_in_basis=False,
+            is_rematerializable=True,
         )
-    if tk == "repr_convert":
+    if mk == "repr_convert" or tk == "repr_convert":
         return OpAlgebraicTraits(
-            AlgebraicRole.ELEMENTWISE, sub_op="repr_convert", is_linear_in_basis=True,
-            is_repr_convert=True, is_rematerializable=True,
+            AlgebraicRole.ELEMENTWISE, sub_op="repr_convert", coord_map="repr_convert", is_linear_in_basis=True,
+            is_rematerializable=True,
         )
     if tk == "rms_norm_bwd" or (str(meta.get("ad_phase", "")).strip().lower() == "bwd" and str(meta.get("map_kind", "")).strip().lower() == "rms_norm"):
-        return OpAlgebraicTraits(AlgebraicRole.ROW_FOLD, sub_op="rms_norm_bwd", is_linear_in_basis=False, is_norm_bwd=True)
-    if tk in ("rms_norm", "welford") or prog.monoid.combine_kind == "welford":
-        is_welf = tk == "welford" or prog.monoid.combine_kind == "welford"
+        return OpAlgebraicTraits(AlgebraicRole.ROW_FOLD, sub_op="rms_norm_bwd", coord_map="rms_norm_bwd", is_linear_in_basis=False)
+    mp = classify_monoid_algebra(prog.monoid.resolved_combine_ir)
+    if tk in ("rms_norm", "welford") or mp.is_welford:
+        is_welf = tk == "welford" or mp.is_welford
         return OpAlgebraicTraits(
-            AlgebraicRole.ROW_FOLD, sub_op="welford" if is_welf else "rms_norm",
-            is_linear_in_basis=False, is_epilogue_fusible=True,
-            supports_stream_ext=not is_welf, is_norm=True, is_welford=is_welf,
-            is_rematerializable=not is_welf, is_ortho_invariant=not is_welf,
+            AlgebraicRole.ROW_FOLD, sub_op="welford" if is_welf else "rms_norm", coord_map=mk or ("welford" if is_welf else "rms_norm"),
+            is_linear_in_basis=False, is_ortho_invariant=not is_welf,
+            is_epilogue_fusible=True, supports_stream_ext=not is_welf,
+            is_norm=True, is_rematerializable=not is_welf,
         )
     if tf == "c0_index_map":
         sub = str(meta.get("index_map_kind", tk)).strip().lower() or tk
         return OpAlgebraicTraits(
-            AlgebraicRole.INDEX_MAP, sub_op=sub, is_linear_in_basis=False,
+            AlgebraicRole.INDEX_MAP, sub_op=sub, coord_map=mk or sub, is_linear_in_basis=False,
             is_rematerializable=sub in ("transpose", "concat"),
         )
     if prog.is_elementwise_map:
@@ -454,20 +450,18 @@ def classify_tile_program(prog: TileMonoidProgram) -> OpAlgebraicTraits:
         is_fus = op in POINTWISE_EPILOGUE_FUSIBLE_OPS
         is_bwd_or_zero = op == "zero_f32" or op.endswith("_bwd")
         return OpAlgebraicTraits(
-            AlgebraicRole.ELEMENTWISE, sub_op=op, is_linear_in_basis=not is_nonlin,
+            AlgebraicRole.ELEMENTWISE, sub_op=op, coord_map=mk or op, is_linear_in_basis=not is_nonlin,
             is_epilogue_fusible=not is_bwd_or_zero, supports_stream_ext=True,
             is_fusible_unary_epilogue=is_fus, is_activation=is_act,
             is_rematerializable=True, is_binary=op in POINTWISE_BINARY_OPS,
             is_additive=op in POINTWISE_ADDITIVE_OPS,
-            is_gated_act=op in ("swiglu", "geglu"), is_bias_add=(op == "bias_add"),
         )
     is_ord = prog.monoid.combine_kind in ("max", "min")
     return OpAlgebraicTraits(
         AlgebraicRole.ROW_FOLD,
         sub_op=("c0_min" if prog.monoid.combine_kind == "min" else "c0_max") if is_ord else "streaming_row_fold",
         is_linear_in_basis=not is_ord and prog.monoid.alg_class == ALG_C0_COMM,
-        is_order_monoid=is_ord, is_order_min=(prog.monoid.combine_kind == "min"),
-        is_custom_monoid_fold=True,
+        is_order_monoid=is_ord, is_custom_monoid_fold=True,
     )
 
 # 3. Direct Lifters into TileMonoidProgram

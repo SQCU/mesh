@@ -30,9 +30,7 @@ _FWHT_OPS = frozenset({"fwht64", "ifwht64", "fwht", "inv_fwht"})
 _COLLECTIVE_OPS = frozenset({"allreduce_sum", "allreduce", "reducescatter_sum", "reducescatter", "allgather", "broadcast", "alltoall", "alltoall_t", "ep_dispatch", "affine_scan_fwd", "affine_scan_rev", "online_softmax_cp", "c0_sum_dq_rs_dkv"})
 _QUANT_CODEC_OPS = frozenset({"quant", "quant_nvfp4", "codec", "wire_encode", "wire_codec"})
 _NON_LEAF_OPS = _COLLECTIVE_OPS | _FWHT_OPS | _QUANT_CODEC_OPS | frozenset({"compose", "adjoint", "fold_monoid", "linear", "matmul", "rope", "rope_inv", "diag_gauge", "diag_gauge_inv"})
-_NORM_OPS = frozenset({"rms_norm", "rmsnorm", "l2_norm", "l2norm", "grad_norm_sq", "norm_sq"})
-_UNIFORM_NORM_OPS = frozenset({"rms_norm", "rmsnorm", "l2_norm", "l2norm", "lifted_norm"})
-_LOCAL_DRAM_OPS = _NORM_OPS | frozenset({"add", "dot", "dot_qk", "dot_rel_rope", "softmax_qk", "contract", "linear", "linear_layout", "matmul", "gemm", "wcodec_linear", "rope", "rope_inv", "diag_gauge", "diag_gauge_inv", "gather", "transpose", "t", "lifted_norm"})
+_EXTRA_LOCAL_DRAM_OPS = frozenset({"add", "dot_rel_rope", "linear_layout", "rope_inv", "diag_gauge", "diag_gauge_inv", "gather", "t"})
 _DEFAULT_OP_COSTS: dict[str, float] = {"allreduce": 100.0, "allreduce_sum": 100.0, "allgather": 60.0, "reducescatter_sum": 60.0, "ep_dispatch": 80.0, "gather": 8.0, "fused_gather_res_norm": 5.0, "seq_barrier": 50.0, "par": 0.5, "fwht": 12.0, "inv_fwht": 12.0, "fwht64": 12.0, "ifwht64": 12.0, "absorb_fwht64": 0.1, "rope": 6.0, "rope_inv": 6.0, "dot": 2.0, "dot_qk": 2.0, "dot_rel_rope": 2.0, "diag_gauge": 6.0, "diag_gauge_inv": 6.0, "absorb_diag_gauge": 0.1, "absorb_diag_gauge_inv": 0.1, "transpose": 6.0, "t": 6.0, "contract": 1.0, "linear": 1.0, "linear_layout": 1.0, "matmul": 1.0, "gemm": 1.0, "rms_norm": 4.0, "rmsnorm": 4.0, "l2_norm": 4.0, "l2norm": 4.0, "lifted_norm": 4.0, "inv_norm": 2.0, "scale_factor": 2.0, "sharded_subgraph": 10.0, "replicated_subgraph": 25.0, "quant": 8.0, "quant_nvfp4": 8.0, "softcap": 4.0, "add": 2.0, "adjoint": 500.0, "compose": 0.1}
 _UNARY_CANCEL_RULES: dict[tuple[str, str], tuple[str, str, bool]] = {("inv_fwht", "fwht"): ("weak_bisim", "egraph:cancel_fwht", False), ("fwht", "inv_fwht"): ("weak_bisim", "egraph:cancel_fwht", False), ("absorb_fwht64", "absorb_fwht64"): ("ortho_hadamard", "egraph:absorb_fwht64_involution", True), ("rope_inv", "rope"): ("rope_so2", "egraph:cancel_rope", False), ("rope", "rope_inv"): ("rope_so2", "egraph:cancel_rope_inv", False), ("diag_gauge_inv", "diag_gauge"): ("diag_gauge", "egraph:cancel_diag_gauge", False), ("diag_gauge", "diag_gauge_inv"): ("diag_gauge", "egraph:cancel_diag_gauge", False), ("absorb_diag_gauge", "absorb_diag_gauge_inv"): ("diag_gauge", "egraph:cancel_absorb_diag_gauge", True), ("absorb_diag_gauge_inv", "absorb_diag_gauge"): ("diag_gauge", "egraph:cancel_absorb_diag_gauge", True)}
 _UNARY_COMMUTE_RULES: dict[tuple[str, str], tuple[tuple[str, str], ...]] = {
@@ -240,7 +238,8 @@ class FabricCodecCostModel:
         if op == "inv_norm": return lu + (n_b / (dbw * 1e9)) * 1e6
         if op == "scale_factor":
             return 0.05 if (len(child_nodes) >= 2 and traits_for_op_kind(child_nodes[1].op).role is AlgebraicRole.CONTRACTION) else dram_2x
-        if op in _FWHT_OPS or op in _LOCAL_DRAM_OPS: return dram_2x
+        tr_op = traits_for_op_kind(op)
+        if op in _FWHT_OPS or op in _EXTRA_LOCAL_DRAM_OPS or tr_op.role in (AlgebraicRole.CONTRACTION, AlgebraicRole.ROW_FOLD, AlgebraicRole.INDEX_MAP) or tr_op.coord_map in ("rope", "repr_convert"): return dram_2x
         if op in ("absorb_diag_gauge", "absorb_diag_gauge_inv"):
             fdr = float(pd.get("fold_distortion_ratio", 1.0))
             if fdr > 1.001:
@@ -392,7 +391,7 @@ class EGraph:
                             orig = _REV_ADJOINT_1ARY_MAP[op]
                             pending.extend((cid, ENode("adjoint", (self.add(ENode(orig, (c.children[0],), pay)),)), f"egraph:adjoint_pull_{op}_to_{orig}") for c in c0 if c.op == "adjoint" and len(c.children) == 1 and not any(len(x.children) == 1 and adjoint_op(x.op) is not None for x in self._cls(c.children[0])))
                     if en["rope_so2"]:
-                        if op in _NORM_OPS and len(ch) == 1: pending.extend((cid, ENode(op, (c.children[0],), pay), f"egraph:rope_invariant:{op}") for c in c0 if c.op in ("rope", "rope_inv") and len(c.children) == 1)
+                        if traits_for_op_kind(op).is_ortho_invariant and traits_for_op_kind(op).role is AlgebraicRole.ROW_FOLD and len(ch) == 1: pending.extend((cid, ENode(op, (c.children[0],), pay), f"egraph:rope_invariant:{op}") for c in c0 if c.op in ("rope", "rope_inv") and len(c.children) == 1)
                         elif op in ("dot", "dot_qk", "qk_dot") and len(ch) == 2: pending.extend((cid, ENode("dot_rel_rope", (cq.children[0], ck.children[0]), pay), "egraph:rope_rel_dot") for cq in c0 if cq.op == "rope" and len(cq.children) == 1 for ck in c1 if ck.op == "rope" and len(ck.children) == 1)
                         elif op == "adjoint" and len(ch) == 1: pending.extend((cid, ENode("rope_inv" if c.op == "rope" else "rope", (self.add(ENode("adjoint", (c.children[0],))),), c.payload), f"egraph:adjoint_{c.op}_to_{'rope_inv' if c.op == 'rope' else 'rope'}") for c in c0 if c.op in ("rope", "rope_inv") and len(c.children) == 1)
                     if en["diag_gauge"]:
@@ -432,7 +431,7 @@ class EGraph:
                                 xpd = _payload_to_dict(xn.payload)
                                 if xn.op == "scale_factor" and len(xn.children) == 2 and xpd.get("k_invariant", True) is not False:
                                     pending.append((cid, ENode("scale_factor", (xn.children[0], self.add(ENode(op, (ch[0], xn.children[1]), pay))), xn.payload), f"egraph:commute_uniform_factor:{op}"))
-                                elif xn.op in _UNIFORM_NORM_OPS and len(xn.children) == 1 and xpd.get("has_nonuniform_gamma", False) is not True:
+                                elif traits_for_op_kind(xn.op).is_norm and len(xn.children) == 1 and xpd.get("has_nonuniform_gamma", False) is not True:
                                     s_eid = self.add(ENode("inv_norm", (xn.children[0],), xn.payload))
                                     pending.append((cid, ENode("scale_factor", (s_eid, self.add(ENode(op, (ch[0], xn.children[0]), pay))), (("k_invariant", True),)), f"egraph:commute_lifted_norm:{op}"))
                         elif op == "scale_factor" and len(ch) == 2 and _payload_to_dict(pay).get("k_invariant", True) is not False:
@@ -523,7 +522,7 @@ def _norm_basis_tag(raw: Any) -> str:
 
 def _extract_repr_convert_spec(node: Any) -> tuple[str, str, str, str, str, str] | None:
     tr = infer_ir_node_traits(node)
-    if not tr.is_repr_convert: return None
+    if tr.coord_map != "repr_convert": return None
     ad = getattr(node, "attrs", None) or {}
     tp, opk = ad.get("tile_program"), tr.sub_op
     tm = dict(getattr(tp, "metadata", ())) if tp is not None else {}

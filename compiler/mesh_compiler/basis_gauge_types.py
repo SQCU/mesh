@@ -531,7 +531,7 @@ def _is_multi_stage_op(op: Any, isa_val: str) -> bool:
     if int(getattr(getattr(op, "plan", None), "split_factor", 1) or 1) > 1: return True
     if tp is not None and bool(getattr(tp, "is_interval_scan", False)): return True
     tr = traits_for_op_kind(str(getattr(op, "op_kind", "") or ""))
-    return tr.role is AlgebraicRole.INTERVAL_SCAN and not tr.is_recurrent_carry
+    return tr.role is AlgebraicRole.INTERVAL_SCAN and tr.coord_map != "recurrent_carry"
 
 def derive_sync_edges_from_ops(ops: Sequence[Any], *, is_apple: bool = False) -> tuple[SyncEdge, ...]:
     producer_by_edge: dict[str, tuple[int, Any]] = {}
