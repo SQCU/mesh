@@ -532,7 +532,12 @@ def compare_certificates(
         sorted(
             e.program_id
             for e in cert_new.entries
-            if e.status == "OK" and e.requested_world_size > 1 and e.realized_world_size < e.requested_world_size
+            if (
+                e.status == "OK"
+                and e.requested_world_size > 1
+                and e.realized_world_size < e.requested_world_size
+                and not (e.extra.get("dropped_participants") and float(e.extra.get("optimal_subset_speedup", 0.0) or 0.0) >= 1.0)
+            )
         )
     )
 

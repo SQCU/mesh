@@ -220,6 +220,8 @@ def _emit_apple_nax_contract(prog: TileMonoidProgram, plan: ParetoTilePlan, node
             if is_sparse_moe:
                 extra_md = (("dyn_args", tuple(spec.dyn_args)),) + extra_md
         else:
+            if tspec.ozaki_spec is not None or tspec.radix_spec is not None or "bf16" not in tspec.legal_codomains:
+                raise ValueError(f"APPLE_NAX({prog.name!r}): illegal exec_codomain={exec_cd!r} for codec {eff_wc.label()!r} (legal={tspec.legal_codomains!r}); BF16 fallback forbidden")
             nax_st = (
                 tuple((s.k_start, s.k_len, s.micro, s.stream_prefix or f"w_s{si}_") for si, s in enumerate(tspec.strata))
                 if len(tspec.strata) >= 2 else ((0, int(prog.k), tspec.strata[0].micro, "w_"),)

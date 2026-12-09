@@ -2016,7 +2016,7 @@ def _micro_structural_codomains(micro: CodecMicroProgram, *, hw_i4_ok: bool, mr_
         return ("bf16",), ("bf16",)
     if _micro_is_pure_nvfp4(micro):
         return ("fp4", "i8", "bf16"), ()
-    if single_ak == "FP8_E4M3" and not has_non_trivial:
+    if single_ak in ("FP8_E4M3", "MXFP8", "FP8") and not has_non_trivial:
         return ("fp8", "bf16"), ()
     if _micro_is_i8_targetable(micro):
         cds.append("i8")
@@ -2180,7 +2180,6 @@ def lower_codec_to_transducer(
     if i8_ok: legal_cds.append("i8")
     if all("bf16" in s.legal_codomains for s in strata_list):
         legal_cds.append("bf16")
-    if not legal_cds: legal_cds.append("bf16")
 
     if len(lo_strata) == 1:
         bulk_m, bulk_af, _ = codec_roofline_factors(lo_strata[0].codec)
@@ -2257,7 +2256,9 @@ def describe_transducer_footprint(
     k_lo = max(1, k - k_hi)
     mr = spec.radix_spec if (spec is not None and ec in ("i8", "fp4") and exec_mode != "gemv") else None
     oz = spec.ozaki_spec if (spec is not None and ec == "i8" and exec_mode != "gemv") else None
-    is_direct = (spec is None) or (ec == "bf16" and spec.is_direct_bf16) or (ec == "i8" and (spec.direct_hw_i8 or spec.direct_hw_i4)) or (mr is not None) or (oz is not None)
+    is_hw_fp8 = (not is_apple) and (ec == "fp8") and (spec is not None) and ("fp8" in spec.legal_codomains)
+    is_hw_fp4 = (not is_apple) and (ec == "fp4") and (spec is not None) and ("fp4" in spec.legal_codomains)
+    is_direct = (spec is None) or (ec == "bf16" and spec.is_direct_bf16) or (ec == "i8" and (spec.direct_hw_i8 or spec.direct_hw_i4)) or (mr is not None) or (oz is not None) or is_hw_fp8 or is_hw_fp4
     dec_ops = 0.0 if is_direct else (spec.decode_alu_ops if spec is not None else 0.0)
     uses_tg = (not is_direct) and (spec is not None)
     if mr is not None:
@@ -2298,6 +2299,8 @@ def describe_transducer_footprint(
     else:
         if ec == "fp4":
             sram_b = stages * (bm + bn) * (bk // 2 + bk // 16) + stages * 8 + lut_b
+        elif ec == "fp8":
+            sram_b = stages * (bm + bn) * (bk + max(4, bk // 32)) + stages * 8 + lut_b
         elif mr is not None and ec == "i8":
             sram_b = stages * (bm + bn) * bk + lut_b
         else:

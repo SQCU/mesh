@@ -324,6 +324,21 @@ class CollectiveExecutionPlan:
     in_bytes: int = 0; out_bytes: int = 0; elem_bytes: int = 2; row_bytes: int = 0; wire_codec: str = "bf16"
     sync_contract: InterDieSyncContract = InterDieSyncContract()
     rank_row_counts: tuple[int, ...] = ()
+    active_participants: tuple[int, ...] = ()
+    contributors_mask: int = 0
+    rank_shard_counts: tuple[int, ...] = ()
+
+@dataclass(frozen=True)
+class StageParticipantSubsetPlan:
+    active_participants: tuple[int, ...]
+    dropped_participants: tuple[int, ...]
+    contributors_mask: int
+    rank_shard_counts: tuple[int, ...]
+    active_compute_us: float
+    active_comm_us: float
+    active_makespan_us: float
+    full_cluster_makespan_us: float
+    speedup_vs_full: float
 
 @dataclass(frozen=True)
 class CrossingEpilogueFusion:
@@ -1148,17 +1163,122 @@ def solve_mixed_stratum_tp_plan(
     return StratumPlacementPlan(best_asgn, round(merge_us, 4), round(part_us, 4), round(uni_us, 4), use_part, speedup, ws)
 
 
+def solve_stage_participant_subset(
+    *,
+    codec_expr: Any = None,
+    m: int,
+    n: int,
+    k: int,
+    fabric: InterconnectFabric,
+    participants: Sequence[Placement],
+    node_arches: Optional[Mapping[int, NodeArch]] = None,
+    dma_caps: Optional[DmaDriverCaps] = None,
+    elem_bytes: int = 2,
+    collective_kind: str = "allreduce",
+    wire_codec: str = "bf16",
+    wire_ratio: float = 2.0,
+    is_packed_wire: bool = False,
+    grain: int = 64,
+) -> StageParticipantSubsetPlan:
+    """Exact makespan minimization over legal participant subsets S <= V_legal(op) with s_r in Z_>=0."""
+    from .codec_algebra import codec_expr_structure
+    from .hardware_model import allocate_heterogeneous_blocks_minmax, node_supports_codec_expr
+
+    ws = len(participants)
+    pn = tuple(int(p.node_id) for p in participants)
+    if ws <= 1:
+        return StageParticipantSubsetPlan(pn, (), (1 if ws == 1 else 0), (max(1, int(k)),) if ws == 1 else (), 0.0, 0.0, 0.0, 0.0, 1.0)
+    arches = {**dict(getattr(fabric, "node_arches", None) or {}), **({int(kk): v for kk, v in node_arches.items()} if node_arches else {})}
+    if not any(nid in arches for nid in pn):
+        return StageParticipantSubsetPlan(pn, (), (1 << ws) - 1, tuple([max(1, int(k) // ws)] * ws), 0.0, 0.0, 0.0, 0.0, 1.0)
+    ref_arch = next(arches[nid] for nid in pn if nid in arches)
+    c_struct = codec_expr_structure(codec_expr) if codec_expr is not None else CodecStructure(bpe_payload=16.0)
+    g = max(1, int(grain))
+    split_extent = max(g, int(k))
+    tot_grains = max(1, split_extent // g)
+    probe_ext = max(g, split_extent // max(1, ws))
+
+    link_bw_by_nid: dict[int, float] = {}
+    for lk in fabric.links:
+        if not lk.is_intra_node:
+            link_bw_by_nid[int(lk.src_node)] = link_bw_by_nid.get(int(lk.src_node), 0.0) + float(lk.effective_bw_gbs())
+
+    legal_idx: list[int] = []
+    speed_by_idx: dict[int, float] = {}
+    for r, nid in enumerate(pn):
+        a = arches.get(nid, ref_arch)
+        if not node_supports_codec_expr(a, codec_expr, int(k)):
+            continue
+        t_p = float(derive_local_linear_cost(a, c_struct, max(1, int(m)), max(1, int(n)), probe_ext).time_us)
+        if math.isfinite(t_p) and t_p > 0.0:
+            legal_idx.append(r)
+            speed_by_idx[r] = 1.0 / t_p
+    if not legal_idx:
+        raise ValueError(f"No participant in {pn!r} natively supports codec {codec_expr!r}")
+
+    ordered_legal = sorted(legal_idx, key=lambda r: (-speed_by_idx[r], -link_bw_by_nid.get(pn[r], 0.0), r))
+    g_row = max(1, (int(m) + 31) // 32)
+
+    def _eval_subset(sub_indices: Sequence[int]) -> tuple[float, float, float, tuple[int, ...]]:
+        sub_s = [speed_by_idx[r] for r in sub_indices]
+        sub_alloc = allocate_heterogeneous_blocks_minmax(sub_s, [tot_grains] * len(sub_indices), tot_grains)
+        full_shards = [0] * ws
+        comp_us = 0.0
+        for r, gr_cnt in zip(sub_indices, sub_alloc):
+            ext_r = int(gr_cnt) * g
+            full_shards[r] = ext_r
+            if ext_r > 0:
+                a = arches.get(pn[r], ref_arch)
+                comp_us = max(comp_us, float(derive_local_linear_cost(a, c_struct, max(1, int(m)), max(1, int(n)), ext_r).time_us))
+        if len(sub_indices) <= 1:
+            return comp_us, 0.0, comp_us, tuple(full_shards)
+        sub_parts = tuple(participants[r] for r in sub_indices)
+        cplan = solve_collective_execution_plan(
+            rows=max(1, int(m)), cols=max(1, int(n)), elem_bytes=max(1, int(elem_bytes)),
+            wire_ratio=float(wire_ratio), is_packed_wire=bool(is_packed_wire), grid_row=g_row,
+            producer_compute_us=comp_us, fabric=fabric, participants=sub_parts,
+            node_arches=arches, dma_caps=dma_caps, collective_kind=collective_kind, wire_codec=wire_codec,
+        )
+        total_us = max(comp_us, float(cplan.est_us))
+        return comp_us, max(0.0, total_us - comp_us), total_us, tuple(full_shards)
+
+    full_c, full_cm, full_ms, full_sh = _eval_subset(ordered_legal)
+    best_sub, best_c, best_cm, best_ms, best_sh = ordered_legal, full_c, full_cm, full_ms, full_sh
+    for p_cnt in range(1, len(ordered_legal)):
+        cand = ordered_legal[:p_cnt]
+        c_u, cm_u, ms_u, sh_u = _eval_subset(cand)
+        if ms_u < best_ms - 1e-6 or (abs(ms_u - best_ms) <= 1e-6 and len(cand) < len(best_sub)):
+            best_sub, best_c, best_cm, best_ms, best_sh = cand, c_u, cm_u, ms_u, sh_u
+
+    active_set = set(best_sub)
+    active_nids = tuple(pn[r] for r in range(ws) if r in active_set)
+    dropped_nids = tuple(pn[r] for r in range(ws) if r not in active_set)
+    contrib_mask = sum(1 << r for r in active_set)
+    spd = round(full_ms / max(best_ms, 1e-6), 4) if best_ms > 0.0 else 1.0
+    return StageParticipantSubsetPlan(
+        active_participants=active_nids,
+        dropped_participants=dropped_nids,
+        contributors_mask=contrib_mask,
+        rank_shard_counts=best_sh,
+        active_compute_us=round(best_c, 4),
+        active_comm_us=round(best_cm, 4),
+        active_makespan_us=round(best_ms, 4),
+        full_cluster_makespan_us=round(full_ms, 4),
+        speedup_vs_full=spd,
+    )
+
+
 __all__ = [
     "AliasSlice", "AsyncOp", "ClusterCollectiveSpec", "CollectiveExecutionPlan",
     "CollectiveOp", "CollectiveStagePlan", "CollectiveStageToken", "CrossingEpilogueFusion", "DagExecutionSchedule",
     "ExecutionLoweringPlan", "ExecutionTransport", "PersistentKernelPlan", "TriggerSource",
     "InterconnectFabric", "InterconnectLink", "LinearTypestateError", "MemorySpace", "OpConcurrencyPlan",
     "OrthoTransformKind", "OuterAxisFissionPlan", "PCIE5_X16_P2P_LINK", "Placement", "RowOpKind",
-    "StageFlowSlice", "StratumPackKind", "StratumPlacementPlan", "StratumRankAssignment",
+    "StageFlowSlice", "StageParticipantSubsetPlan", "StratumPackKind", "StratumPlacementPlan", "StratumRankAssignment",
     "SyncDomain", "TB5_MESH0_RDMA_LINK", "TileIndexMap", "TileIndexMapKind",
     "TileOpExpr", "TileStageToken", "TileTransferEdge", "TransferMechanism",
     "DEFAULT_TRANSFER_CODEC", "adjoint_collective_op", "adjoint_tile_transfer_edge",
     "ir_ortho", "ir_pack", "ir_row_op", "ir_source", "solve_collective_execution_plan", "solve_fabric_rank_permutation",
-    "solve_mixed_stratum_tp_plan", "verify_disjoint_aliases",
+    "solve_mixed_stratum_tp_plan", "solve_stage_participant_subset", "verify_disjoint_aliases",
     "verify_linear_collective_tokens", "verify_linear_tokens", "verify_solved_sync_edges",
 ]

@@ -711,11 +711,20 @@ def _build_pool_fabric(
             links.append(InterconnectLink(f"{pool}_rail_{a}_{b}", "rdma_roce", inter_node_bw_gbs, inter_node_lat_us, True, 8, a, b))
             links.append(InterconnectLink(f"{pool}_rail_{b}_{a}", "rdma_roce", inter_node_bw_gbs, inter_node_lat_us, True, 8, b, a))
 
+    if pool == "tb5" and world_size == 5:
+        from mesh_compiler.hardware_model import get_node_arch
+        m5u, m4p = get_node_arch("m5_ultra"), get_node_arch("m4_pro")
+        links.append(InterconnectLink(f"{pool}_chord_3_0", link_transport, link_bw_gbs, link_lat_us, True, 8, 3, 0))
+        links.append(InterconnectLink(f"{pool}_chord_0_3", link_transport, link_bw_gbs, link_lat_us, True, 8, 0, 3))
+        node_arches_map = {0: m5u, 1: m5u, 2: m5u, 3: m5u, 4: m4p}
+    else:
+        node_arches_map = {i: node for i in range(world_size)}
+
     fab = InterconnectFabric(
         fabric_id=f"{pool}_w{world_size}",
         links=tuple(links),
         node_shares=tuple((i, 1.0 / float(world_size)) for i in range(world_size)),
-        node_arches={i: node for i in range(world_size)},
+        node_arches=node_arches_map,
     )
     return fab, parts
 
@@ -988,11 +997,20 @@ def _certify_single_program(
         est_comm_us = 0.0
         wire_codec_str = ""
         comm_stages = 0
+        dropped_parts: list[int] = []
+        contributors_mask = 1
+        optimal_subset_speedup = 1.0
         if req_w > 1:
             cex = solved.solver_ledger.get("collective_execution", "ar0")
+            sub_p = solved.solver_ledger.get("stage_participant_subset", "ar0")
             wire_codec_str = str(solved.solver_ledger.get("wire_codec", "ar0") or "")
+            if sub_p is not None:
+                dropped_parts = [int(x) for x in getattr(sub_p, "dropped_participants", ()) or ()]
+                contributors_mask = int(getattr(sub_p, "contributors_mask", 0) or 0)
+                optimal_subset_speedup = float(getattr(sub_p, "speedup_vs_full", 1.0) or 1.0)
             if cex is not None:
-                realized_w = len(getattr(cex, "participants", ()) or ())
+                act_p = getattr(cex, "active_participants", ()) or getattr(cex, "participants", ()) or ()
+                realized_w = len(act_p)
                 est_comm_us = float(getattr(cex, "est_us", 0.0) or 0.0)
                 comm_stages = len(getattr(cex, "stages", ()) or ())
             else:
@@ -1270,6 +1288,9 @@ def _certify_single_program(
                 "est_comm_us": round(est_comm_us, 3),
                 "wire_codec": wire_codec_str,
                 "comm_stages": comm_stages,
+                "dropped_participants": dropped_parts,
+                "contributors_mask": contributors_mask,
+                "optimal_subset_speedup": round(optimal_subset_speedup, 4),
                 "live_multi_gpu_ranks": live_multi_gpu_ranks,
                 "kernel_names": kernel_names[:8],
             },

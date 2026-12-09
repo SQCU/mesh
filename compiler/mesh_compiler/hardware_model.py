@@ -583,14 +583,26 @@ def calibrate_node_arch_from_points(arch: NodeArch, points: Any, *, bytes_per_un
     obs = (((pairs[-1][0] - pairs[0][0]) * float(bytes_per_unit)) / ((pairs[-1][1] - pairs[0][1]) * 1e9)) if (len(pairs) >= 2 and pairs[-1][0] > pairs[0][0] and pairs[-1][1] > pairs[0][1]) else ((pairs[-1][0] * float(bytes_per_unit)) / (pairs[-1][1] * 1e9))
     return replace(arch, mem_bw_efficiency=round(max(float(min_eff), min(float(max_eff), obs / max(arch.total_dram_bw_gbs, 1e-6))), 4))
 
+def node_supports_codec_expr(node: NodeArch, codec: Any, k_dim: int = 0) -> bool:
+    if codec is None:
+        return True
+    from .codec_micro_ir import lower_codec_to_transducer
+    tspec = lower_codec_to_transducer(codec, int(k_dim), node)
+    cmap = {"bf16": HwOperand.BF16, "f16": HwOperand.F16, "f32": HwOperand.F32, "i8": HwOperand.I8, "fp8": HwOperand.FP8, "fp4": HwOperand.FP4}
+    return any(cd in cmap and node.supports_mma(cmap[cd]) for cd in tspec.legal_codomains)
+
+
 def allocate_heterogeneous_blocks_minmax(speeds: Sequence[float], caps: Sequence[int], total_blocks: int) -> list[int]:
     n = len(speeds)
     if n == 0 or total_blocks <= 0: return [0] * n
-    eff_s, eff_c = [max(1e-9, float(s)) for s in speeds], [max(0, int(c)) for c in caps]
-    rem, tot_s = min(int(total_blocks), sum(eff_c)), sum(eff_s)
-    alloc = [min(eff_c[i], max(0, int(math.floor(rem * (eff_s[i] / tot_s))) - 1)) for i in range(n)]
+    eff_s = [max(0.0, float(s)) for s in speeds]
+    eff_c = [max(0, int(c)) if eff_s[i] > 0.0 else 0 for i, c in enumerate(caps)]
+    tot_s = sum(eff_s[i] for i in range(n) if eff_c[i] > 0)
+    if tot_s <= 0.0: return [0] * n
+    rem = min(int(total_blocks), sum(eff_c))
+    alloc = [min(eff_c[i], max(0, int(math.floor(rem * (eff_s[i] / tot_s))) - 1)) if eff_c[i] > 0 else 0 for i in range(n)]
     for _ in range(rem - sum(alloc)):
-        avail = [i for i in range(n) if alloc[i] < eff_c[i]]
+        avail = [i for i in range(n) if alloc[i] < eff_c[i] and eff_s[i] > 0.0]
         if not avail: break
         best_i = min(avail, key=lambda i: (round(float(alloc[i] + 1) / eff_s[i], 11), -eff_s[i]))
         alloc[best_i] += 1

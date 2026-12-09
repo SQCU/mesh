@@ -1162,7 +1162,9 @@ def _evaluate_candidate_plan(
             wb_c, ab_c = float(prog.n * prog.k) * bb_eff, float(prog.m * prog.k) * eff_ab; ew, ea = l2p(wb_c, ab_c)
             ab_tot, l2_tot = prog.batch * (ab_c * ea + wb_c * ew), prog.batch * (ab_c * tn_c + wb_c * tm_c)
             chw = _CODOMAIN_TO_HW_OPERAND.get(exec_cd, HwOperand.BF16)
-            raw_tf = (alu_tf * 0.48) / 2.2 if exec_mode == "gemv" else (node.mma_tflops(chw) if node.supports_mma(chw) else (node.mma_tflops(HwOperand.BF16) or alu_tf))
+            if exec_mode != "gemv" and not node.supports_mma(chw):
+                return None
+            raw_tf = (alu_tf * 0.48) / 2.2 if exec_mode == "gemv" else node.mma_tflops(chw)
             k_hi_c = fp_contract.k_hi
             k_lo_c = max(0, prog.k - k_hi_c)
             if k_hi_c > 0:
@@ -1290,11 +1292,12 @@ def pass_select_pareto_tile_plans(
                             for tgc in tgc_opts: add(bm, min(64, max(1, prog.n)), bk, st, nsg, False, 1 if is_elem else None, "vector", LoweringISA.APPLE_SIMT if is_apple else LoweringISA.SM120_SIMT, tgc)
     else:
         if tspec is not None:
-            hw_legal_cds = tuple(cd for cd in tspec.legal_codomains if node.supports_mma(_CODOMAIN_TO_HW_OPERAND.get(cd, HwOperand.BF16))) or ("bf16",)
+            hw_legal_cds = tuple(cd for cd in tspec.legal_codomains if node.supports_mma(_CODOMAIN_TO_HW_OPERAND.get(cd, HwOperand.BF16)))
         else:
             cnodes_s = prog.contracts
             sops_s = cnodes_s[0].stratum_ops if (cnodes_s and cnodes_s[0].stratum_ops) else ()
             hw_legal_cds = (_resolve_default_exec_codomain(prog, node, sops_s, "mma", True),)
+        cand_cds: tuple[str, ...]
         if exec_codomain is not None:
             req_cd = str(exec_codomain).strip().lower()
             cand_cds = (req_cd,) if req_cd in hw_legal_cds else (() if tspec is not None else (req_cd,))

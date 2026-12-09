@@ -86,6 +86,16 @@
                 "tile_k": 8,
                 "tile_m": 8,
                 "tile_n": 8
+              },
+              {
+                "acc_bits": 32,
+                "accum_operand": "f32",
+                "operand": "i8",
+                "ops_per_cycle": 256.0,
+                "supports_tg_operand": true,
+                "tile_k": 8,
+                "tile_m": 8,
+                "tile_n": 8
               }
             ],
             "reg_alloc_granularity": 8,

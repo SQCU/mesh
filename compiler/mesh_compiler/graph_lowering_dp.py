@@ -1061,10 +1061,14 @@ def _effective_dp_epilogue(spec: _NodeSpec, in_state: PhysicalEdgeRepr, out_stat
     return tuple(dict.fromkeys((*alg_eps, *dp_ep)))
 
 
-def _linear_port_codomain(spec: _NodeSpec, in_state: PhysicalEdgeRepr) -> str | None:
+def _linear_port_codomain(spec: _NodeSpec, in_state: PhysicalEdgeRepr, node: NodeArch) -> str | None:
     if not isinstance(spec.op, ContractOp) or spec.w_is_zero:
         return None
     cd = in_state.exec_codomain
+    if cd == "bf16" and not is_apple_gpu_node(node) and isinstance(spec.eff_weight_codec, CodecExpr):
+        tspec = lower_codec_to_transducer(spec.eff_weight_codec, spec.k, node, skip_fwht=spec.w_is_had)
+        if ("fp4" in tspec.legal_codomains and node.supports_mma(HwOperand.FP4)) or ("fp8" in tspec.legal_codomains and node.supports_mma(HwOperand.FP8)):
+            return None
     return cd if cd in ("i8", "bf16", "fp8", "fp4", "i4") else None
 
 
@@ -1072,7 +1076,7 @@ def _get_or_solve_cached_plan(
     spec: _NodeSpec, in_state: PhysicalEdgeRepr, out_state: PhysicalEdgeRepr, eff_dp_ep: tuple[str, ...],
     eid: str, node: NodeArch, plan_cache: dict[tuple[Any, ...], tuple[TileMonoidProgram, ParetoTilePlan]],
 ) -> tuple[TileMonoidProgram, ParetoTilePlan]:
-    req_cd = _linear_port_codomain(spec, in_state)
+    req_cd = _linear_port_codomain(spec, in_state, node)
     ckey = (spec.idx, spec.eff_weight_codec, in_state, out_state, eff_dp_ep, eid, req_cd)
     if (cached := plan_cache.get(ckey)) is None:
         built = _build_tile_program_for_node(spec, in_state, out_state, epilogue_ops=eff_dp_ep)
@@ -1217,9 +1221,11 @@ def _node_legal_input_states(spec: _NodeSpec, cand_tuple: tuple[PhysicalEdgeRepr
         if isinstance(eff_wc_l, CodecExpr):
             tspec = lower_codec_to_transducer(eff_wc_l, spec.k, node, skip_fwht=spec.w_is_had)
             oz_w_spec = tspec.ozaki_spec if isinstance(tspec.ozaki_spec, OzakiCrtCode) else None
-            legal_cds = {cd for cd in tspec.legal_codomains if cd in _CODOMAIN_TO_HW_OPERAND and node.supports_mma(_CODOMAIN_TO_HW_OPERAND[cd])} or {"bf16"}
+            legal_cds = {cd for cd in tspec.legal_codomains if cd in _CODOMAIN_TO_HW_OPERAND and node.supports_mma(_CODOMAIN_TO_HW_OPERAND[cd])}
             if spec.in_is_f32 or spec.w_is_f32:
                 legal_cds.add("f32")
+            if not legal_cds:
+                raise BasisGaugeTypeError(f"{spec.node_id} ({kind}) weight codec {eff_wc_l.label()!r} has no hardware-supported MMA codomain on {node.sku_id!r} (legal={tspec.legal_codomains!r})", op=kind, expected=str(tspec.legal_codomains), actual="()")
         else:
             legal_cds = {"f32", "bf16"} if spec.in_is_f32 else {"bf16"}
         if oz_w_spec is not None and "i8" in legal_cds:
@@ -1254,7 +1260,9 @@ def _node_legal_input_states(spec: _NodeSpec, cand_tuple: tuple[PhysicalEdgeRepr
             raise BasisGaugeTypeError(f"{spec.node_id} ({kind}) Hadamard weight requires FWHT64 input", op=kind, expected="(FWHT64, Unit)", actual=", ".join(s.pretty() for s in legal))
         if (eff_rp != (1, 1) or eff_qa < 127) and not filt:
             raise BasisGaugeTypeError(f"{spec.node_id} ({kind}) mixed-radix/quant weight requires matching radix_pack={eff_rp}, q_a_max={eff_qa} input", op=kind, expected=f"(i8, radix_pack={eff_rp}, q_a_max={eff_qa})", actual=", ".join(s.pretty() for s in legal))
-        return filt or basis_pool or legal
+        if not filt:
+            raise BasisGaugeTypeError(f"{spec.node_id} ({kind}) has no legal input representation for hardware-supported codomains {sorted(legal_cds)!r} on {node.sku_id!r}", op=kind, expected=str(sorted(legal_cds)), actual=", ".join(s.pretty() for s in legal))
+        return filt
     if pinned_in is not None and pinned_in in legal: return [pinned_in]
     unscaled_legal = [s for s in legal if not s.is_quantized and not s.has_row_scale and not s.has_blk64_scale and not s.is_radix_packed and not s.has_outlier_split]
     if (isinstance(op, ScanOp) and not op.is_matrix_scan) or isinstance(op, TransferOp) or _is_custom_monoid_fold(op):
@@ -1950,6 +1958,21 @@ def _solve_collective_plans_into_ledger(
                 _seen_ct.add(ct)
                 dedup_cands.append((ct, cx))
         dram_bw_c = _eff_dram_bytes_per_us(node)
+        stage_sub_plan = None
+        active_parts = eff_parts
+        if len(eff_parts) >= 2 and peer_arches:
+            from .fabric_flow_ir import solve_stage_participant_subset
+            p_wc = getattr(prod_op.tile_program, "weight_codec", None) if (prod_op is not None and prod_op.tile_program is not None) else None
+            p_k = max(64, int(prod_op.tile_program.k)) if (prod_op is not None and prod_op.tile_program is not None and int(prod_op.tile_program.k) > 0) else max(64, int(cols))
+            stage_sub_plan = solve_stage_participant_subset(
+                codec_expr=p_wc, m=max(1, int(rows)), n=max(1, int(cols)), k=p_k,
+                fabric=eff_fab, participants=eff_parts, node_arches=peer_arches, dma_caps=eff_caps,
+                elem_bytes=elem_b, collective_kind=ck, wire_codec=dedup_cands[0][0],
+            )
+            act_set = set(stage_sub_plan.active_participants)
+            if act_set and len(act_set) < len(eff_parts):
+                active_parts = tuple(p for p in eff_parts if int(p.node_id) in act_set)
+            ledger = ledger.with_property("stage_participant_subset", op.op_id, stage_sub_plan, producer="fabric_flow_ir.solve_stage_participant_subset", consumer_scope=SCOPE_EXECUTION_BACKEND, allow_refine=True)
         best_cexec, best_wc, best_fused, best_prod_plan, best_key = None, dedup_cands[0][0], False, (prod_op.plan if prod_op is not None else None), (float("inf"), float("inf"))
         sram_cap_c = int(node.primary_cu.usable_sram_bytes)
         inf_link_c = DirectedLink(0, 1, 1, 1e9, 0.0)
@@ -1963,7 +1986,9 @@ def _solve_collective_plans_into_ledger(
                 c_packed, c_fused = (True if c_is_comp else (not c_is_float_unpacked if pinned_expr is not None else False)), (p_can_fused_had if c_is_comp else has_fused_prod)
                 c_use_strips = c_fused and ((not c_is_comp) or ((cols % 64) == 0 and (p_grow >= 2 or p_gcol >= 2)))
                 eff_in_b = in_b if (c_is_comp or not c_packed) else max(1, int(round(rows * cols * c_ratio)))
-                cand_plan = solve_collective_execution_plan(rows=rows, cols=cols, elem_bytes=elem_b, wire_ratio=c_ratio, is_packed_wire=c_packed, grid_row=(p_grow if c_use_strips else 1), grid_col=(p_gcol if c_use_strips else 1), producer_compute_us=p_us, fabric=eff_fab, participants=eff_parts, rank=int(rank), node_arches=peer_arches, dma_caps=eff_caps, remaining_ring_slots=rem_slots, collective_kind=ck, root_rank=root_r, src_rank=src_r, dst_rank=dst_r, in_bytes=eff_in_b, out_bytes=eff_out_b, wire_codec=cand_wc, producer_fused_stage0=c_fused)
+                cand_plan = solve_collective_execution_plan(rows=rows, cols=cols, elem_bytes=elem_b, wire_ratio=c_ratio, is_packed_wire=c_packed, grid_row=(p_grow if c_use_strips else 1), grid_col=(p_gcol if c_use_strips else 1), producer_compute_us=p_us, fabric=eff_fab, participants=active_parts, rank=min(int(rank), max(0, len(active_parts) - 1)), node_arches=peer_arches, dma_caps=eff_caps, remaining_ring_slots=rem_slots, collective_kind=ck, root_rank=root_r, src_rank=src_r, dst_rank=dst_r, in_bytes=eff_in_b, out_bytes=eff_out_b, wire_codec=cand_wc, producer_fused_stage0=c_fused)
+                if stage_sub_plan is not None:
+                    cand_plan = dc_replace(cand_plan, active_participants=stage_sub_plan.active_participants, contributors_mask=stage_sub_plan.contributors_mask, rank_shard_counts=stage_sub_plan.rank_shard_counts)
                 t_codec_us, c_kl = 0.0, 0.0
                 if c_is_comp:
                     for st in cand_plan.stages:
@@ -2785,7 +2810,7 @@ def compile_to_solved_tile_graph(
         out_names = tuple(out_names_list)
 
         op_in_state, op_plan, op_isa, tp_obj = ch.input_state, ch.plan, ch.isa, None
-        req_cd_u = _linear_port_codomain(sp, ch.input_state)
+        req_cd_u = _linear_port_codomain(sp, ch.input_state, node)
         if ch.tile_program is not None and op_plan is not None and ch.tile_program.selected_plan is not None and op_plan.lowering_isa is op_isa and eo == ch.output_state:
             ch_eps = tuple(str(e).strip().lower() for e in dict(ch.tile_program.metadata).get("epilogue_op_kinds", ()) if str(e).strip())
             if (not ep_ops) or (tuple(dict.fromkeys((*ch_eps, *ep_ops))) == ch_eps): tp_obj = ch.tile_program
