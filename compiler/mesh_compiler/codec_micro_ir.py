@@ -1995,10 +1995,12 @@ def _micro_peak_live_vregs(micro: CodecMicroProgram) -> int:
 
 def _micro_decode_alu_ops(micro: CodecMicroProgram) -> float:
     ops_c = 0.0
+    i8_blk_sc = _micro_needs_i8_blk_scale(micro)
     for op in micro.ops:
         if isinstance(op, OrthoTransformOp): ops_c += 6.0
         elif isinstance(op, DequantAtomOp) and op.atom_kind.upper() != "ZERO": ops_c += 2.0
-        elif isinstance(op, ScaleApplyOp) and (op.scale_fmt != "none" or (op.row_scale_buf is not None and op.global_scale_mode != "none")): ops_c += 1.0
+        elif isinstance(op, ScaleApplyOp) and (op.scale_fmt != "none" or (op.row_scale_buf is not None and op.global_scale_mode != "none")):
+            ops_c += 10.0 if (i8_blk_sc and op.scale_fmt in ("fp16", "e4m3")) else 1.0
         elif isinstance(op, CombineStrataOp) or (isinstance(op, DiagonalGaugeOp) and not op.folded_into_norm): ops_c += 1.0
         elif isinstance(op, LoadBitsOp):
             if op.packing == "packed6_3w8l": ops_c += 14.0

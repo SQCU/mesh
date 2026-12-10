@@ -500,7 +500,8 @@ def derive_local_linear_cost(
     compute_scale = max(1e-6, float(codec.macs_per_hw_op)) / max(1e-6, float(codec.active_fraction))
     best: LocalKernelCost | None = None
     for cand_op, use_mma, uops, tile_m in cands:
-        t_unpack = (float(n) * float(k) * uops / (node.alu_f32_tflops * 1e12)) * 1e6 if uops > 0.0 else 0.0
+        m_dec_tiles = float(max(1, (m + max(tile_m, 64) - 1) // max(tile_m, 64))) if use_mma else 1.0
+        t_unpack = (m_dec_tiles * float(n) * float(k) * uops / (node.alu_f32_tflops * 1e12)) * 1e6 if uops > 0.0 else 0.0
         if use_mma and cand_op is not None:
             t_mma = (2.0 * float(((m + tile_m - 1) // tile_m) * tile_m) * float(n) * float(k) / (node.mma_tflops(cand_op) * compute_scale * 1e12)) * 1e6
             occ = min(1.0, float(max(1, (n + 31) // 32) * max(1, (m + tile_m - 1) // tile_m)) / max(1.0, float(node.total_cus) * 2.0))

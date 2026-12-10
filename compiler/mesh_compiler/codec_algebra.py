@@ -2044,6 +2044,21 @@ def solve_blocksplit_waterfilling(
             seen_sig.add(sig)
             names = _stratum_names(len(runs))
             out_splits.append(BlockSplitSum(tuple(BlockStratum(names[ri], w_r, pareto_pool[ci_r].expr) for ri, (ci_r, w_r) in enumerate(runs)), perm_hi, kt))
+        hull = _lower_envelope_hull_indexed([(i, r_vals[i], d_vals[i]) for i in range(len(pareto_pool))])
+        step_b = max(1, nb // 16)
+        n_hi_grid = sorted({h for h in (*range(step_b, nb, step_b), 1, 2, nb // 2) if 0 < h < nb})
+        for h_i in range(len(hull) - 1):
+            lo_ci, hi_ci = hull[h_i][0], hull[h_i + 1][0]
+            if lo_ci == hi_ci:
+                continue
+            hi_ex, lo_ex = pareto_pool[hi_ci].expr, pareto_pool[lo_ci].expr
+            for n_hi_b in n_hi_grid:
+                w_hi, w_lo = n_hi_b * ak, (nb - n_hi_b) * ak
+                sig = ((w_hi, hi_ex.label()), (w_lo, lo_ex.label()))
+                if sig in seen_sig:
+                    continue
+                seen_sig.add(sig)
+                out_splits.append(BlockSplitSum((BlockStratum("hi", w_hi, hi_ex), BlockStratum("bulk", w_lo, lo_ex)), perm_hi, kt))
     return tuple(out_splits)
 
 
