@@ -1257,7 +1257,7 @@ def _evaluate_candidate_plan(
             if gk > 0 and gk < k_lo_c and eff_macs > 1.0:
                 t_radix = (prog.batch * (float(k_lo_c) / float(gk)) * (float(m_eff * n_eff) / eff_macs) * (4.0 * max(1.0, eff_macs - 1.0) + eff_macs)) / (alu_tf * occ_eff * wave_eff * 1e6)
             else: t_radix = 0.0
-            conc_alu = bool(ms_q is not None and ms_q.concurrent_with_alu and not fp_contract.uses_tg_decode)
+            conc_alu = bool(ms_q is not None and ms_q.concurrent_with_alu)
             t_comp = (max(t_mma, t_dec + t_radix) + (1.0 / max(1.0, active_tgs_eff)) * min(t_mma, t_dec + t_radix) if conc_alu else (t_mma + t_dec + t_radix)) + t_sync_us
             ab_eff = eff_ab
         pm_md = dict(prog.metadata)
