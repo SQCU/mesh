@@ -2020,6 +2020,8 @@ class AirModuleBuilder:
         k_lo_slice = (k_lo // sk) if is_sk else k_lo
         if is_sk and (not has_tg_micro) and (not multi_mr) and ((k_lo % sk) != 0 or k_lo_slice < 16):
             raise ValueError(f"emit_nax_composed_gemm({name!r}): k_lo={k_lo} not evenly divisible by split_k={sk}")
+        if is_sk and smb > 0 and (not has_tg_micro) and (not multi_mr) and ((k_lo_slice % smb) != 0):
+            raise ValueError(f"emit_nax_composed_gemm({name!r}): split_k={sk} with skip_mask_block={smb} requires k_lo_slice={k_lo_slice} divisible by skip_mask_block")
         if is_sk and use_direct_tiled and ((k_lo_slice % a_bk) != 0):
             raise ValueError(f"emit_nax_composed_gemm({name!r}): direct tiled split_k={sk} requires k_lo_slice={k_lo_slice} divisible by a_bk={a_bk}")
         use_static_k = is_bf16 and (not has_tg_micro) and (not is_mr) and (not use_direct_tiled) and k_hi_i == 0 and k_lo_slice >= 16 and (k_lo_slice % 8) == 0
@@ -2222,6 +2224,13 @@ class AirModuleBuilder:
                     if is_sk and ((skl % sk) != 0 or skl_s < 16):
                         raise ValueError(f"multi_mr split_k={sk} requires stratum skl={skl} divisible by split_k")
                     s_eff_kw = skl_s if (s_kw is None or int(s_kw) <= 0) else min(skl_s, int(s_kw))
+                    if smb > 0:
+                        if (sk0 % smb) != 0 or (skl_s % smb) != 0:
+                            raise ValueError(f"multi_mr skip_mask_block={smb} requires sk0={sk0} and skl_s={skl_s} divisible by skip_mask_block")
+                        if s_eff_kw > smb or (smb % s_eff_kw) != 0:
+                            s_eff_kw = math.gcd(s_eff_kw, smb)
+                            if s_eff_kw < 16:
+                                raise ValueError(f"multi_mr skip_mask_block={smb} incompatible with k_window={s_kw}")
                     s_single = (s_eff_kw >= skl_s and smb == 0 and not sparse_gather_a)
                     s_pfx = f"ms{si}"
                     g_ld = f"  %{s_pfx}_g = load float, float addrspace(1)* %{s_ga}, align 4\n" if s_ga else ""

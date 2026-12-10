@@ -1581,12 +1581,12 @@ uint64_t mesh_metal_graph_register_nocopy(MeshMetalGraph *g, void *user_ptr, uin
                     return nc.gpu_va;
                 }
             }
+            id<MTLBuffer> b = [g->dev newBufferWithBytesNoCopy:user_ptr length:(NSUInteger)aln options:MTLResourceStorageModeShared deallocator:nil];
+            if (!b) return 0ull;
             if (g->nocopy_entries.size() >= 64) {
                 [rset removeAllocation:g->nocopy_entries.front().buf];
                 g->nocopy_entries.erase(g->nocopy_entries.begin());
             }
-            id<MTLBuffer> b = [g->dev newBufferWithBytesNoCopy:user_ptr length:(NSUInteger)aln options:MTLResourceStorageModeShared deallocator:nil];
-            if (!b) return 0ull;
             [rset addAllocation:b];
             [rset commit];
             uint64_t va = b.gpuAddress;

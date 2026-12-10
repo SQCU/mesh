@@ -823,19 +823,15 @@ class _ReverseModeEmitter:
             op_any: Any = nd.op
             if isinstance(op_any, ContractOp): self._vjp_contraction(nd, op_any); return
             if isinstance(op_any, Stream2COp): self._vjp_stream2c(nd); return
-            in0_nm = nd.inputs[0] if (nd.inputs and isinstance(nd.inputs[0], str)) else None
-            out0_nm = nd.outputs[0] if (nd.outputs and isinstance(nd.outputs[0], str)) else None
-            in0_sh = self.values[in0_nm].shape if (in0_nm and in0_nm in self.values) else ()
-            out0_sh = self.values[out0_nm].shape if (out0_nm and out0_nm in self.values) else ()
-            has_rms_shapes = bool(in0_sh and out0_sh)
-            rms_shape_ok = (in0_sh == out0_sh and len(in0_sh) >= 2 and int(in0_sh[-1]) > 1) if has_rms_shapes else (op_any.has_affine_weight or nd.kind == nir.MG_OP_RMS_NORM)
-            is_rms_row_fold = (
-                isinstance(op_any, RowFoldOp)
-                and op_any.is_euclidean_norm
-                and not op_any.is_bwd
-                and rms_shape_ok
-                and (op_any.has_affine_weight or nd.kind == nir.MG_OP_RMS_NORM or has_rms_shapes)
-            )
+            is_rms_row_fold = False
+            if isinstance(op_any, RowFoldOp) and op_any.is_euclidean_norm and not op_any.is_bwd:
+                in0_nm = nd.inputs[0] if (nd.inputs and isinstance(nd.inputs[0], str)) else None
+                out0_nm = nd.outputs[0] if (nd.outputs and isinstance(nd.outputs[0], str)) else None
+                in0_sh = self.values[in0_nm].shape if (in0_nm and in0_nm in self.values) else ()
+                out0_sh = self.values[out0_nm].shape if (out0_nm and out0_nm in self.values) else ()
+                has_rms_shapes = bool(in0_sh and out0_sh)
+                rms_shape_ok = (in0_sh == out0_sh and len(in0_sh) >= 2 and int(in0_sh[-1]) > 1) if has_rms_shapes else (op_any.has_affine_weight or nd.kind == nir.MG_OP_RMS_NORM)
+                is_rms_row_fold = bool(rms_shape_ok and (op_any.has_affine_weight or nd.kind == nir.MG_OP_RMS_NORM or has_rms_shapes))
             if is_rms_row_fold or (isinstance(op_any, TransferOp) and op_any.is_fused_norm):
                 self._vjp_rms_norm(nd, op_any); return
             if isinstance(op_any, RowFoldOp): self._vjp_row_fold(nd, op_any); return
