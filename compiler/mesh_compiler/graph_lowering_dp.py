@@ -2889,14 +2889,17 @@ def solve_persistent_kernel_plan(
                         sync_mode = "device_invalidating" if df.intra_dispatch_invalidates_remote_l2() else ("domain" if row_local else "device_coherent")
                         bar_dom_us = _persistent_barrier_us(node, max(dom_counts), cross_domain=False)
                         bar_xd_us = _persistent_barrier_us(node, G, cross_domain=True)
-                        n_interior_bars = max(0, n_op_bars - 1)
                         has_phase3 = (wb_bytes > 0) or (out_bytes > 0)
+                        out_edge_set = set(edges.keys()) - set(input_names)
+                        wb_aliases_out = any(d_nm in out_edge_set and sz > 0 for _s_nm, d_nm, sz in writeback_pairs)
                         ing_bar_us = (bar_xd_us if df.intra_dispatch_invalidates_remote_l2() else bar_dom_us) if in_bytes > 0 else 0.0
+                        wb_pub_bar_us = (bar_dom_us if row_local else bar_xd_us) if wb_aliases_out else 0.0
                         t_bar_common = (
                             bar_xd_us
                             + ing_bar_us
+                            + float(n_op_bars) * (bar_dom_us if row_local else bar_xd_us)
+                            + wb_pub_bar_us
                             + (bar_xd_us if has_phase3 else 0.0)
-                            + float(n_interior_bars) * (bar_dom_us if row_local else bar_xd_us)
                         )
                         t_xd_us = _estimate_cross_domain_exchange_us(
                             xd_edges, live_ops, edges, chosen_tiles, node, active_doms,
@@ -2908,7 +2911,8 @@ def solve_persistent_kernel_plan(
                             probe_tax = (0.05 * bar_xd_us) if needs_prb else 0.0
                             cand_modes.append(("die_partitioned", True, dom_split, xd_edges, sync_mode, t_bar_common + probe_tax, t_xd_us, alpha_db, needs_prb))
                         elif geom_kind == "multi_dispatch" and ec.supports_independent_domain_megakernels:
-                            cand_modes.append(("multi_dispatch_domain", True, dom_split, xd_edges, sync_mode, t_bar_common, t_xd_us, alpha_db, False))
+                            alpha_md = alpha_db + float(active_doms) * (float(node.launch_alpha_us) / 256.0)
+                            cand_modes.append(("multi_dispatch_domain", True, dom_split, xd_edges, sync_mode, t_bar_common, t_xd_us, alpha_md, False))
 
                     for exec_mode, dom_part, dom_split, xd_edges, sync_mode, t_bar_us, t_xd_us, eff_alpha, req_probe in cand_modes:
                         total_us = eff_alpha + eff_t_io + t_bar_us + t_xd_us + comp_us

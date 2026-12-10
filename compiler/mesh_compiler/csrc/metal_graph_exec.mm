@@ -149,6 +149,9 @@ struct InputBind {
     std::vector<uint8_t *> ring_cpu_ptrs;
     std::vector<__strong id<MTLBuffer>> in_va_bufs;
     std::vector<uint64_t *> in_va_ptrs;
+    bool direct_ingest = false;
+    int direct_step = -1;
+    int direct_slot = -1;
 };
 
 struct NoCopyEntry {
@@ -1653,6 +1656,14 @@ int mesh_metal_graph_add_input_binding(
     return 0;
 }
 
+int mesh_metal_graph_set_input_direct_va_step(MeshMetalGraph *g, int in_idx, int step_idx, int arg_slot) {
+    if (!g || in_idx < 0 || in_idx >= (int)g->inputs.size() || step_idx < 0 || arg_slot < 0) return -1;
+    g->inputs[in_idx].direct_ingest = true;
+    g->inputs[in_idx].direct_step = step_idx;
+    g->inputs[in_idx].direct_slot = arg_slot;
+    return 0;
+}
+
 int mesh_metal_graph_add_output_binding(
     MeshMetalGraph *g, void *src_mtl_buf, uint64_t src_off, uint64_t nbytes, void **ring_mtl_bufs, const uint64_t *ring_offs
 ) {
@@ -1830,7 +1841,7 @@ int mesh_metal_graph_finalize_with_plan(MeshMetalGraph *g, int requested_transpo
             }
             for (int s = 0; s < g->gen_slots; s++) {
                 for (const auto &ib : g->inputs) {
-                    if (ib.nbytes > 0) in_meta[s].push_back(add_copy_meta(ib.in_va_bufs[s], 0ull, ib.dst_buf, ib.dst_off, ib.nbytes));
+                    if (ib.nbytes > 0 && !ib.direct_ingest) in_meta[s].push_back(add_copy_meta(ib.in_va_bufs[s], 0ull, ib.dst_buf, ib.dst_off, ib.nbytes));
                 }
                 for (const auto &ob : g->outputs) {
                     if (ob.nbytes > 0) out_meta[s].push_back(add_copy_meta(ob.src_buf, ob.src_off, ob.ring_bufs[s], ob.ring_offs[s], ob.nbytes));
@@ -1944,7 +1955,7 @@ int mesh_metal_graph_finalize_with_plan(MeshMetalGraph *g, int requested_transpo
             }
             for (const auto &bb : g->mega_bufs) [allocs addObject:bb.buf];
 
-            if (want_mega) {
+            if (want_mega && !any_cluster_bind) {
                 g->mega_ctrl_buf = [g->dev newBufferWithLength:16384 options:MTLResourceStorageModeShared];
                 if (g->mega_ctrl_buf) {
                     memset(g->mega_ctrl_buf.contents, 0, 16384);
@@ -2073,7 +2084,18 @@ int mesh_metal_graph_finalize_with_plan(MeshMetalGraph *g, int requested_transpo
                             } else {
                                 id<MTLIndirectComputeCommand> c = [g->icb indirectComputeCommandAtIndex:cur++];
                                 [c setComputePipelineState:st.pso];
-                                for (const auto &bb : st.slot_bufs[s]) [c setKernelBuffer:bb.buf offset:bb.off atIndex:bb.slot];
+                                for (const auto &bb : st.slot_bufs[s]) {
+                                    id<MTLBuffer> b_use = bb.buf;
+                                    uint64_t o_use = bb.off;
+                                    for (const auto &ib : g->inputs) {
+                                        if (ib.direct_ingest && ib.direct_step == (int)i && ib.direct_slot == (int)bb.slot) {
+                                            b_use = ib.in_va_bufs[s];
+                                            o_use = 0ull;
+                                            break;
+                                        }
+                                    }
+                                    [c setKernelBuffer:b_use offset:o_use atIndex:bb.slot];
+                                }
                                 for (const auto &cb : st.consts) [c setKernelBuffer:g->const_slab offset:cb.slab_off atIndex:cb.slot];
                                 bool need_b = prev_was_copy || (st.needs_barrier_before && had_prev);
                                 if (need_b) [c setBarrier]; else [c clearBarrier];

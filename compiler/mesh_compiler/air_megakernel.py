@@ -1887,7 +1887,7 @@ def compile_persistent_megakernel(
     use_bind = bind_recipe != "none" and bool(bind_ids)
     domain_dispatches: list[tuple[str, int, int, bool]] = []
     if is_multi_disp:
-        if use_bind and len(bind_ids) < len(act_dom_pairs):
+        if (not use_bind) or len(bind_ids) < len(act_dom_pairs):
             return None
         tg_off = 0
         for d_idx, (_phys_d, c_d) in enumerate(act_dom_pairs):
