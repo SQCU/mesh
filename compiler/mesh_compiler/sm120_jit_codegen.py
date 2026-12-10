@@ -1543,10 +1543,10 @@ def _emit_scalar_expr_cuda(expr: ScalarExpr, env: Mapping[str, str]) -> str:
         op = expr.op
         if op == "exp": return f"__expf({v})"
         if op == "exp2": return f"exp2f({v})"
-        if op == "log": return f"__logf(fmaxf({v}, 1e-38f))"
-        if op == "log2": return f"log2f(fmaxf({v}, 1e-38f))"
+        if op == "log": return f"__logf(fmaxf({v}, 1e-30f))"
+        if op == "log2": return f"log2f(fmaxf({v}, 1e-30f))"
         if op == "sqrt": return f"sqrtf(fmaxf({v}, 0.0f))"
-        if op == "rsqrt": return f"rsqrtf(fmaxf({v}, 1e-38f))"
+        if op == "rsqrt": return f"rsqrtf(fmaxf({v}, 1e-30f))"
         if op == "abs": return f"fabsf({v})"
         if op == "neg": return f"(-({v}))"
         if op == "tanh": return f"tanhf({v})"

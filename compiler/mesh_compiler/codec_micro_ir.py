@@ -1176,7 +1176,7 @@ class AirSsaBackend:
                     f"  %{q}_sf{i} = sitofp i8 {s} to float\n"
                     + _air_gep_load("float", dp, ls, f"%{q}_dp{i}", f"%{q}_dv{i}", 4)
                     + f"\n  %{q}_df{i} = {op_s} float %{q}_sf{i}, %{q}_dv{i}\n"
-                    + f"  %{q}_r{i} = call float @air.rint.f32(float %{q}_df{i})\n"
+                    + f"  %{q}_r{i} = call fast float @air.fast_rint.f32(float %{q}_df{i}) #11\n"
                     + f"  %{q}_lo{i} = fcmp ogt float %{q}_r{i}, -1.270000e+02\n  %{q}_c0{i} = select i1 %{q}_lo{i}, float %{q}_r{i}, float -1.270000e+02\n"
                     + f"  %{q}_hi{i} = fcmp olt float %{q}_c0{i}, 1.270000e+02\n  %{q}_c1{i} = select i1 %{q}_hi{i}, float %{q}_c0{i}, float 1.270000e+02\n"
                     + f"  {v} = fptosi float %{q}_c1{i} to i8"
