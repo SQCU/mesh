@@ -705,11 +705,13 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
         resolved: list[int] = []
         raw_h: Sequence[Any] = tuple(self.peer_ipc_handles.values()) if isinstance(self.peer_ipc_handles, Mapping) else tuple(self.peer_ipc_handles or ())
         if raw_h and hasattr(cudart, "cudaIpcOpenMemHandle"):
-            open_fn = cudart.cudaIpcOpenMemHandle; open_fn.argtypes, open_fn.restype = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_char * _CUDA_IPC_HANDLE_BYTES, ctypes.c_uint], ctypes.c_int
+            class _CudaIpcMemHandle(ctypes.Structure):
+                _fields_ = [("reserved", ctypes.c_char * _CUDA_IPC_HANDLE_BYTES)]
+            open_fn = cudart.cudaIpcOpenMemHandle; open_fn.argtypes, open_fn.restype = [ctypes.POINTER(ctypes.c_void_p), _CudaIpcMemHandle, ctypes.c_uint], ctypes.c_int
             for h in raw_h:
                 if isinstance(h, (bytes, bytearray, memoryview)) and len(h) == _CUDA_IPC_HANDLE_BYTES:
                     dp = ctypes.c_void_p(0)
-                    check_cuda_rc(open_fn(ctypes.byref(dp), (ctypes.c_char * _CUDA_IPC_HANDLE_BYTES).from_buffer_copy(bytes(h)), _CUDA_IPC_MEM_LAZY_ENABLE_PEER_ACCESS), "cudaIpcOpenMemHandle", lib=cudart)
+                    check_cuda_rc(open_fn(ctypes.byref(dp), _CudaIpcMemHandle.from_buffer_copy(bytes(h)), _CUDA_IPC_MEM_LAZY_ENABLE_PEER_ACCESS), "cudaIpcOpenMemHandle", lib=cudart)
                     self._opened_ipc_ptrs.append(int(dp.value or 0)); resolved.append(int(dp.value or 0))
                 elif hasattr(h, "data_ptr") or isinstance(h, int): resolved.append(int(h.data_ptr()) if hasattr(h, "data_ptr") else int(h))
         elif raw_h:

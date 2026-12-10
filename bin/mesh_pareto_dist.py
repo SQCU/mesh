@@ -419,12 +419,14 @@ def _sm120_ipc_rank_proc(rank: int, mode: str, rows: int, cols: int, shard_rows:
             if rc != 0:
                 cudart.cudaGetLastError()
 
-        ipc_h_ty = ctypes.c_char * 64
+        class _CudaIpcMemHandle(ctypes.Structure):
+            _fields_ = [("reserved", ctypes.c_char * 64)]
+
         get_h = cudart.cudaIpcGetMemHandle
-        get_h.argtypes = [ctypes.POINTER(ipc_h_ty), ctypes.c_void_p]
+        get_h.argtypes = [ctypes.POINTER(_CudaIpcMemHandle), ctypes.c_void_p]
         get_h.restype = ctypes.c_int
         open_h = cudart.cudaIpcOpenMemHandle
-        open_h.argtypes = [ctypes.POINTER(ctypes.c_void_p), ipc_h_ty, ctypes.c_uint]
+        open_h.argtypes = [ctypes.POINTER(ctypes.c_void_p), _CudaIpcMemHandle, ctypes.c_uint]
         open_h.restype = ctypes.c_int
         close_h = cudart.cudaIpcCloseMemHandle
         close_h.argtypes = [ctypes.c_void_p]
@@ -456,7 +458,7 @@ def _sm120_ipc_rank_proc(rank: int, mode: str, rows: int, cols: int, shard_rows:
             done_buf = torch.zeros((8,), dtype=torch.int32, device=dev)
         torch.cuda.synchronize(dev)
 
-        h_slab = ipc_h_ty()
+        h_slab = _CudaIpcMemHandle()
         rc_g = int(get_h(ctypes.byref(h_slab), local_slab_p))
         if rc_g != 0:
             raise RuntimeError(f"cudaIpcGetMemHandle failed rc={rc_g}")
@@ -464,7 +466,7 @@ def _sm120_ipc_rank_proc(rank: int, mode: str, rows: int, cols: int, shard_rows:
         peer_slab_b = q_in.get(timeout=20.0)
 
         peer_slab_p = ctypes.c_void_p(0)
-        rc_o = int(open_h(ctypes.byref(peer_slab_p), ipc_h_ty.from_buffer_copy(peer_slab_b), 1))
+        rc_o = int(open_h(ctypes.byref(peer_slab_p), _CudaIpcMemHandle.from_buffer_copy(peer_slab_b), 1))
         if rc_o != 0:
             raise RuntimeError(f"cudaIpcOpenMemHandle failed rc={rc_o}")
         peer_rx_ptr = int(peer_slab_p.value or 0)
