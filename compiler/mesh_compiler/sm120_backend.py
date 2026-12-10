@@ -694,7 +694,9 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
             h = lib.sm120_graph_create(ctypes.byref(ops_a) if ops_a else None, n_ops, ctypes.byref(sb_a) if sb_a else None, self.num_slots, self.num_io, ctypes.byref(ab_a) if ab_a else None, ctypes.byref(ao_a) if ao_a else None, int(self.scratch_bytes), 1, ctypes.byref(fa4_tbl) if fa4_tbl else None, ctypes.byref(i64_a) if i64_a else None, len(eff_i64), ctypes.byref(f32_a) if f32_a else None, len(eff_f32))
         if not h: raise RuntimeError(f"sm120_graph_create failed (ops={n_ops}, slots={self.num_slots})")
         self._lib, self._handle, self._device = lib, int(h), device
+        self._handle_vp = ctypes.c_void_p(self._handle)
         self._io_ptrs_buf = (ctypes.c_void_p * max(1, self.num_io))()
+        self._io_ptrs_ref = ctypes.byref(self._io_ptrs_buf)
         self._device_params, self._out_bufs, self._out_views = [], [], []
         with allow_frontend("sm120_backend_buffer_alloc"):
             for sid, nm in self._io_param_slots:
@@ -725,6 +727,14 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
         return self.shared_page_table_buf.view(torch.uint8).reshape(-1)[off : off + (math.prod(sh) if sh else 1) * torch_dtype_nbytes(dt)].view(dt).view(sh)
     def capture(self, *sample_inputs: torch.Tensor) -> None:
         _ = self(*sample_inputs)
+
+    def replay_captured(self, stream_ptr: int | None = None, *, n_reps: int = 1) -> Any:
+        assert self._lib is not None and self._handle != 0
+        st_vp = ctypes.c_void_p(_current_cuda_stream_ptr(self._device) if stream_ptr is None else int(stream_ptr))
+        run_fn, h_vp, io_ref, n_io = self._lib.sm120_graph_run, self._handle_vp, self._io_ptrs_ref, self.num_io
+        for _ in range(max(1, int(n_reps))):
+            check_cuda_rc(run_fn(h_vp, io_ref, n_io, st_vp), "sm120_graph_run")
+        return self._out_views[0] if len(self._out_views) == 1 else tuple(self._out_views)
 
     def __call__(self, *inputs: torch.Tensor) -> Any:
         if len(inputs) != len(self.user_ph_names): raise ValueError(f"Expected {len(self.user_ph_names)} inputs ({self.user_ph_names}), got {len(inputs)}")

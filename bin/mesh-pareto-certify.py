@@ -1206,7 +1206,8 @@ def _certify_single_program(
                     try:
                         _ = exe(x_d)
                         torch.cuda.synchronize(d_idx)
-                        runners.append((dev, lambda xd=x_d, ex=exe: ex(xd), x_d, None))
+                        st_ptr_d = int(torch.cuda.current_stream(dev).cuda_stream)
+                        runners.append((dev, lambda ex=exe, sp=st_ptr_d: ex.replay_captured(sp), x_d, None))
                     except Exception:
                         use_direct = True
                     if use_direct:
