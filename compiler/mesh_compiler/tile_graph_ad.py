@@ -191,9 +191,16 @@ class _ReverseModeEmitter:
         keep_keys = _CT_LAYER_ATTR_KEYS + (_CT_DX_CODEC_ATTR_KEYS if ok in ("linear", "linear_dx", "linear_dw", "contract") else ())
         extra_attrs: dict[str, Any] = {}
         if fwd_attrs is not None:
+            tp_fwd = fwd_attrs.get("tile_program")
+            tp_meta = dict(tp_fwd.metadata) if isinstance(tp_fwd, TileMonoidProgram) else {}
             for k in keep_keys:
-                if k in fwd_attrs and fwd_attrs[k] is not None:
-                    v = fwd_attrs[k]
+                v = fwd_attrs.get(k)
+                if v is None and isinstance(tp_fwd, TileMonoidProgram):
+                    if k == "weight_codec":
+                        v = getattr(tp_fwd, "weight_codec", None)
+                    elif k in tp_meta:
+                        v = tp_meta[k]
+                if v is not None:
                     if k in ("weight_codec", "codec_expr") and isinstance(v, CodecExpr) and adjoint_codec:
                         v = adjoint_codec_expr(v)
                     extra_attrs[k] = v
@@ -463,20 +470,25 @@ class _ReverseModeEmitter:
 
     def _vjp_transfer(self, nd: IRNode) -> None:
         if (od := self._od(nd)) is None: return
-        active_inps = [i for i in nd.inputs if i and i in self.needs_grad]
+        orig_inps = [i for i in nd.inputs if i]
+        active_inps = [i for i in orig_inps if i in self.needs_grad]
         if not active_inps: return
         x0 = active_inps[0]
         d_outs = self._xfer_all(nd, od[1], x0, f"d_{x0}", x0)
         if len(d_outs) == 1:
             for inp in active_inps:
                 self.accum(inp, d_outs[0])
-        elif len(active_inps) >= len(d_outs):
-            for inp, g_out in zip(active_inps, d_outs):
-                self.accum(inp, g_out)
+        elif len(orig_inps) >= len(d_outs):
+            # Preserve positional pairing between product adjoint branches (e.g. bwd_dq, bwd_dkv)
+            # and original forward input slots, accumulating only into inputs in needs_grad.
+            for inp, g_out in zip(orig_inps, d_outs):
+                if inp in self.needs_grad:
+                    self.accum(inp, g_out)
         else:
             for idx, g_out in enumerate(d_outs):
-                tgt = active_inps[min(idx, len(active_inps) - 1)]
-                self.accum(tgt, g_out)
+                tgt = orig_inps[min(idx, len(orig_inps) - 1)]
+                if tgt in self.needs_grad:
+                    self.accum(tgt, g_out)
 
     def _vjp_rms_norm(self, nd: IRNode, op: RowFoldOp | TransferOp) -> None:
         if (od := self._od(nd)) is None or not nd.inputs or not (x := nd.inputs[0]): return

@@ -168,6 +168,75 @@ def _build_layer_frontier(
     eff_r_fn = resource_fn or (lambda x: float(getattr(x, cost_objective)))
     return _layer_pareto_hull(stable or pts, resource_fn=eff_r_fn, cost_fn=cost_fn)
 
+def _solve_mckp_exact_dp(
+    frontiers: Sequence[Sequence[LayerCodecCandidate]],
+    byte_cap: float,
+    *,
+    max_total_kl: float | None = None,
+    max_states: int = 4096,
+) -> tuple[list[int], float, float] | None:
+    """Exact Pareto-pruned Multiple-Choice Knapsack DP over (total_bytes, weighted_kl).
+
+    Maintains the exact nondominated (bytes, kl) frontier across layers 0..L-1 subject to
+    bytes <= byte_cap + 1e-6. When state count exceeds ``max_states``, falls back to
+    monotonic bucket thinning while preserving endpoints and exact feasibility checks.
+    """
+    n_l = len(frontiers)
+    if n_l == 0:
+        return [], 0.0, 0.0
+    suffix_min = [0.0] * (n_l + 1)
+    for i in range(n_l - 1, -1, -1):
+        suffix_min[i] = suffix_min[i + 1] + min(float(c.total_bytes) for c in frontiers[i])
+    if suffix_min[0] > byte_cap + 1e-6:
+        return None
+    # State tuple: (cum_bytes, cum_kl, choice_indices_tuple)
+    dp: list[tuple[float, float, tuple[int, ...]]] = [(0.0, 0.0, ())]
+    for i, front in enumerate(frontiers):
+        rem_min = suffix_min[i + 1]
+        cand_list = [(k, float(c.total_bytes), float(c.weighted_kl)) for k, c in enumerate(front)]
+        nxt: list[tuple[float, float, tuple[int, ...]]] = []
+        for cb, ckl, path in dp:
+            for k, bk, klk in cand_list:
+                nb = cb + bk
+                if nb + rem_min <= byte_cap + 1e-6:
+                    nxt.append((nb, ckl + klk, path + (k,)))
+        if not nxt:
+            return None
+        nxt.sort(key=lambda t: (t[0], t[1]))
+        pruned: list[tuple[float, float, tuple[int, ...]]] = []
+        best_kl = math.inf
+        for st in nxt:
+            if st[1] < best_kl - 1e-15:
+                pruned.append(st)
+                best_kl = st[1]
+        if len(pruned) > max_states:
+            b_lo, b_hi = pruned[0][0], pruned[-1][0]
+            span = max(b_hi - b_lo, 1e-9)
+            buckets: dict[int, tuple[float, float, tuple[int, ...]]] = {}
+            for st in pruned:
+                bidx = int((st[0] - b_lo) / span * (max_states - 1))
+                prev = buckets.get(bidx)
+                if prev is None or st[1] < prev[1] - 1e-15 or (abs(st[1] - prev[1]) <= 1e-15 and st[0] < prev[0]):
+                    buckets[bidx] = st
+            thinned = sorted(buckets.values(), key=lambda t: (t[0], t[1]))
+            pruned = []
+            best_kl = math.inf
+            for st in thinned:
+                if st[1] < best_kl - 1e-15:
+                    pruned.append(st)
+                    best_kl = st[1]
+        dp = pruned
+    if not dp:
+        return None
+    if max_total_kl is not None:
+        kl_lim = float(max_total_kl) + 1e-12
+        for cb, ckl, path in dp:
+            if ckl <= kl_lim:
+                return list(path), cb, ckl
+    cb, ckl, path = dp[-1]
+    return list(path), cb, ckl
+
+
 def optimize_network_codecs(
     layers: Sequence[LayerCodecSpec], target: str | NodeArch = M5_ULTRA_NODE, *, cluster: ClusterGraph | None = None,
     max_avg_bpe: float | None = 5.5, max_total_bytes: float | None = None, max_total_kl: float | None = None,
@@ -282,6 +351,31 @@ def optimize_network_codecs(
                     cur_kl += (float(frontiers[bi][bki].weighted_kl) - float(frontiers[bi][pos[bi]].weighted_kl)) + (float(frontiers[bj][bkj].weighted_kl) - float(frontiers[bj][pos[bj]].weighted_kl))
                     pos[bi], pos[bj] = bki, bkj
                     improved = True
+        # Exact Pareto-pruned discrete MCKP DP: solves multi-way non-convex trade-offs
+        # (e.g. 2-for-1 downgrades) where greedy + pairwise 1-swaps get trapped.
+        need_exact_dp = (
+            (resource_fn is None and cost_objective == "total_bytes")
+            or (max_total_kl is not None and cur_kl > float(max_total_kl) + 1e-12)
+        )
+        if need_exact_dp:
+            dp_sol = _solve_mckp_exact_dp(frontiers, byte_cap, max_total_kl=max_total_kl)
+            if dp_sol is not None:
+                dp_pos, dp_b, dp_kl = dp_sol
+                use_dp = False
+                if max_total_kl is not None:
+                    kl_lim = float(max_total_kl) + 1e-12
+                    greedy_ok = cur_kl <= kl_lim
+                    dp_ok = dp_kl <= kl_lim
+                    if dp_ok and not greedy_ok:
+                        use_dp = True
+                    elif dp_ok and greedy_ok and resource_fn is None and cost_objective == "total_bytes" and dp_b < cur_b - 1e-6:
+                        use_dp = True
+                    elif (not dp_ok) and (not greedy_ok) and dp_kl < cur_kl - 1e-12:
+                        use_dp = True
+                elif dp_kl < cur_kl - 1e-12 or (abs(dp_kl - cur_kl) <= 1e-12 and dp_b < cur_b - 1e-6):
+                    use_dp = True
+                if use_dp:
+                    pos, cur_b, cur_kl = dp_pos, dp_b, dp_kl
     assigns: list[LayerCodecAssignment] = []; tot_t, all_st, max_sh = 0.0, True, 0.0; db: dict[str, float] = {}; dt: dict[str, float] = {}
     for i, s in enumerate(layers):
         ch = frontiers[i][pos[i]]

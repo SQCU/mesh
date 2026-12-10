@@ -2524,16 +2524,35 @@ def _emit_codec_page_cuda(expr: CodecExpr, fn_name: str, *, direction: Literal["
     smap, inner_fn = codec_page_layout(enc_prog, page_bytes=page_bytes).stream_map(), f"{fn_name}_core"
     core_src = CodecMicroEmitter(CudaBackend("f32")).emit(prog, inner_fn)
     ptr_lines: list[str] = []
-    call_args = (["in_a", "in_b"] + ["0u" if sp.is_scalar else "nullptr" for sp in prog.inputs]) if is_enc else []
-    qual = "" if is_enc else "const "
-    for sp in (prog.outputs if is_enc else prog.inputs):
-        if not is_enc and sp.is_scalar:
-            call_args.append("0u")
-        else:
+    extra_params: list[str] = []
+    call_args: list[str] = []
+    if is_enc:
+        call_args.extend(["in_a", "in_b"])
+        for sp in prog.inputs:
+            if sp.is_scalar:
+                call_args.append("0u")
+            else:
+                cty = _C_DTYPE[sp.dtype]
+                extra_params.append(f"const {cty}* __restrict__ p_{sp.name}")
+                call_args.append(f"p_{sp.name}")
+        for sp in prog.outputs:
             dt, bb, off, _ = smap[sp.name]; cty = _C_DTYPE[dt]
-            ptr_lines.append(f"    {qual}{cty}* p_{sp.name} = reinterpret_cast<{qual}{cty}*>(page_base + {off}u + blk_idx * {bb}u);")
+            ptr_lines.append(f"    {cty}* p_{sp.name} = reinterpret_cast<{cty}*>(page_base + {off}u + blk_idx * {bb}u);")
             call_args.append(f"p_{sp.name}")
-    sig = "float in_a, float in_b, uint8_t* __restrict__ page_base, uint32_t blk_idx, uint32_t lane" if is_enc else "const uint8_t* __restrict__ page_base, uint32_t blk_idx, uint32_t lane, float& out_a, float& out_b"
+    else:
+        for sp in prog.inputs:
+            if sp.is_scalar:
+                call_args.append("0u")
+            elif sp.name in smap:
+                dt, bb, off, _ = smap[sp.name]; cty = _C_DTYPE[dt]
+                ptr_lines.append(f"    const {cty}* p_{sp.name} = reinterpret_cast<const {cty}*>(page_base + {off}u + blk_idx * {bb}u);")
+                call_args.append(f"p_{sp.name}")
+            else:
+                cty = _C_DTYPE[sp.dtype]
+                extra_params.append(f"const {cty}* __restrict__ p_{sp.name}")
+                call_args.append(f"p_{sp.name}")
+    base_sig = "float in_a, float in_b, uint8_t* __restrict__ page_base, uint32_t blk_idx, uint32_t lane" if is_enc else "const uint8_t* __restrict__ page_base, uint32_t blk_idx, uint32_t lane, float& out_a, float& out_b"
+    sig = base_sig + ((", " + ", ".join(extra_params)) if extra_params else "")
     tail = ["lane"] if is_enc else ["lane", "out_a", "out_b"]
     return core_src + f"\n__device__ __forceinline__ void {fn_name}({sig}) {{\n" + "\n".join(ptr_lines) + f"\n    {inner_fn}(" + ", ".join(call_args + tail) + ");\n}\n"
 

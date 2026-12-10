@@ -155,9 +155,7 @@ class LayoutMorphism:
             if ext <= 1 or st == 0: nst.append(0); continue
             delta = self.linear_byte_offset(_unravel(off0 + st)) - base_b
             if delta % eb != 0 or (ext > 2 and any(self.linear_byte_offset(_unravel(off0 + p * st)) != base_b + p * delta for p in (ext - 1, ext // 2))):
-                if self.effective_swizzle_stages or outer.effective_swizzle_stages:
-                    return LayoutMorphism(tuple(int(d) for d in outer.shape), tuple(int(s) for s in outer.strides), eb, 0, 4, 7, 0, (), (self, outer))
-                raise ValueError(f"Non-affine layout composition: inner={self}, outer={outer}")
+                return LayoutMorphism(tuple(int(d) for d in outer.shape), tuple(int(s) for s in outer.strides), eb, 0, 4, 7, 0, (), (self, outer))
             nst.append(delta // eb)
         # For non-contiguous inner strides, verify exactness across all coordinates (<= 4096)
         # or fall back to composed_pair so interior unravel carries are never mispredicted.
@@ -341,7 +339,9 @@ class MonoidFoldNode:
 @dataclass(frozen=True)
 class EpilogueNode:
     name: str; inputs: tuple[str, ...]; expr_kind: str; params: tuple[tuple[str, Any], ...] = (); out_type: TensorType | None = None
+    out_types: tuple[TensorType, ...] = ()
     ortho_transform = property(lambda self: dict(self.params).get("ortho_transform", None))
+    all_out_types = property(lambda self: self.out_types if self.out_types else ((self.out_type,) if self.out_type is not None else ()))
 
 class LoweringISA(str, Enum):
     """Pure hardware/reference execution target sum type (zero algorithm/template cross-products)."""
@@ -813,11 +813,13 @@ def pass_split_reduction_axis(prog: TileMonoidProgram, splits: int, *, axis: str
     B, M, N, mk, is_ord, om = int(prog.batch), int(prog.m), int(prog.n), mon.combine_kind, bool(mon.requires_contiguous_intervals), dict(prog.metadata)
     fp32 = lambda nm, sh: _uniform_tensor(nm, sh, TensorAtom.FP32)
     cir = mon.resolved_combine_ir
-    if mk == "sum":
+    from .algebra import ONLINE_LSE_COMBINE_IR, classify_monoid_algebra
+    mp = classify_monoid_algebra(cir if cir is not None else mk)
+    if mp.is_sum_like and len(mon.carrier_names) <= 1:
         s2_in, s1_out = (t := fp32("PARTIAL", (B, ns, M, N)),), t
-    elif mk == "online_softmax":
+    elif mp.is_online_softmax:
         s1_out = fp32("PARTIAL_O", (B, ns, M, int(om.get("D_v", N)))); s2_in = (s1_out, fp32("PARTIAL_LSE", (B, ns, M)))
-    elif mk == "online_lse":
+    elif cir is not None and cir == ONLINE_LSE_COMBINE_IR:
         s1_out = fp32("PARTIAL_LSE", (B, ns, M)); s2_in = (s1_out,)
     elif mon.carrier_names and mon.carrier_shapes and len(mon.carrier_names) == len(mon.carrier_shapes):
         # Structural carrier synthesis directly from MonoidSpec / MonoidCombineIR carriers
@@ -836,10 +838,10 @@ def pass_split_reduction_axis(prog: TileMonoidProgram, splits: int, *, axis: str
         s1_out = s2_in[-1]
     sh_m = {"split_factor": ns, "split_axis": ax, "split_chunk": chk, "split_domain_extent": dext, "split_partition_ranges": rngs, "is_ordered_interval": is_ord}
     s1_m = {**om, **sh_m, "split_stage": 1, "deferred_epilogue": True}
-    for kd in ("has_bias", "has_accum", "act", "activation", "act_kind", "epilogue", "epilogue_ops", "epilogue_op_kinds", "direct_ring_publish", "publish_mode", "publish") + (("softcap", "alpha", "scale") if mk == "sum" else ()):
+    for kd in ("has_bias", "has_accum", "act", "activation", "act_kind", "epilogue", "epilogue_ops", "epilogue_op_kinds", "direct_ring_publish", "publish_mode", "publish") + (("softcap", "alpha", "scale") if mp.is_sum_like else ()):
         s1_m.pop(kd, None)
     clr = dict(uniform_values=(), lane_values=(), async_schedule=(), alias_slices=(), sram_layouts=(), pareto_frontier=(), selected_plan=None)
-    s1 = replace(prog, name=f"{prog.name}_split{ns}_stage1", fold=replace(prog.fold, name=f"{prog.fold.name}_split{ns}_s1", axis=ax, split_factor=ns, requires_combine=True), epilogue=EpilogueNode(f"{prog.epilogue.name}_partial_carrier", mon.carrier_names, "store_partial_carrier", (("splits", ns), ("deferred_epilogue", True), ("original_epilogue_kind", prog.epilogue.expr_kind)), s1_out), metadata=tuple(s1_m.items()), **clr)
+    s1 = replace(prog, name=f"{prog.name}_split{ns}_stage1", fold=replace(prog.fold, name=f"{prog.fold.name}_split{ns}_s1", axis=ax, split_factor=ns, requires_combine=True), epilogue=EpilogueNode(f"{prog.epilogue.name}_partial_carrier", mon.carrier_names, "store_partial_carrier", (("splits", ns), ("deferred_epilogue", True), ("original_epilogue_kind", prog.epilogue.expr_kind)), s1_out, out_types=s2_in), metadata=tuple(s1_m.items()), **clr)
     s2 = replace(prog, name=f"{prog.name}_split{ns}_stage2", k=ns, inputs=s2_in, fold=MonoidFoldNode(f"{prog.fold.name}_split{ns}_combine", "split_idx", ns, ns, mon, (), 1, (), False), epilogue=prog.epilogue, metadata=tuple({**om, **sh_m, "split_stage": 2}.items()), indirect_domain=None, dual_view_kv=None, weight_codec=None, kv_codec=None, **clr)
     return SplitReductionPlan(prog, ns, ax, rngs, s1, s2, mon, is_ord)
 

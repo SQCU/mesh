@@ -479,6 +479,31 @@ def type_check_program(
                 "OrthoWrap(FWHT64, ...)",
                 getattr(c_obj, "label", lambda: repr(c_obj))(),
             )
+        gauges = tuple(getattr(unw, "gauges", ()))
+        if gauges:
+            # Verify codec DiagonalGauge polarity against active/operand frame:
+            # weight/KV codec scales parameter by D; compensating activation/Q must carry D^{-1}
+            # (unless folded_into_norm=False with fused_inline=True handles both inline).
+            operand_frame = meta.get("k_frame", active) if codec_label == "kv_codec" else active
+            has_explicit_frame = ("k_frame" in meta) if codec_label == "kv_codec" else ("input_frame" in meta)
+            for dg in gauges:
+                folded = bool(getattr(dg, "folded_into_norm", True))
+                fused = bool(getattr(dg, "fused_inline", True))
+                if (not folded) and (not fused):
+                    if not isinstance(operand_frame.gauge, DiagInvGauge):
+                        raise _fail(
+                            f"{codec_label} carries unfolded non-inline DiagonalGauge requiring DiagInvGauge on operand, got {operand_frame.gauge.pretty()}",
+                            f"type_check_program:{codec_label}",
+                            "DiagInvGauge",
+                            operand_frame.gauge.pretty(),
+                        )
+                elif has_explicit_frame and isinstance(operand_frame.gauge, DiagGauge):
+                    raise _fail(
+                        f"{codec_label} DiagonalGauge polarity conflict: both codec and operand carry DiagGauge ({operand_frame.gauge.pretty()}) instead of compensating DiagInvGauge",
+                        f"type_check_program:{codec_label}",
+                        "DiagInvGauge or UnitGauge",
+                        operand_frame.gauge.pretty(),
+                    )
         checked_contracts += 1
     checked_edges, fsched = 0, getattr(prog, "fabric_schedule", None)
     if fsched is not None:
@@ -492,8 +517,9 @@ def type_check_program(
     dual_kv = getattr(prog, "dual_view_kv", None)
     if dual_kv is not None and bool(getattr(dual_kv, "apply_k_rope", False)):
         k_rope = RopeBasis("dual_view_kv", -1 if bool(getattr(dual_kv, "rope_inverse", False)) else 1)
-        if "q_frame" in meta and isinstance(meta["q_frame"].basis, RopeBasis):
-            check_dot(meta["q_frame"], AlgebraicFrame(k_rope, meta["q_frame"].invert_gauge()))
+        if "q_frame" in meta:
+            k_gauge = meta["k_frame"].gauge if "k_frame" in meta else UNIT_GAUGE_TYPE
+            check_dot(meta["q_frame"], AlgebraicFrame(k_rope, k_gauge))
         checked_contracts += 1
     return BasisGaugeCheckReport(str(getattr(prog, "name", "<anon>")), monoid, gm, checked_frame, checked_edges, checked_contracts)
 

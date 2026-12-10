@@ -1159,7 +1159,10 @@ def _evaluate_node_choices(
         can_comp = _can_compress_transfer(ck, mk_str, spec.out_elems, in_state.is_bf16)
         cand_exprs: list[CodecExpr] = []
         if pinned_expr is not None:
-            if not is_fwht64_exit or any(b.is_hadamard for b in unwrap_codec_transforms(pinned_expr).ortho_bases):
+            pin_has_had = any(b.is_hadamard for b in unwrap_codec_transforms(pinned_expr).ortho_bases)
+            pin_hom = (ck not in ("allreduce", "reducescatter")) or is_homomorphic_for_monoid(pinned_expr, mk_str)
+            pin_had_ok = (not pin_has_had) or spec.wire_hadamard_legal
+            if pin_hom and pin_had_ok and ((not is_fwht64_exit) or pin_has_had):
                 cand_exprs.append(pinned_expr)
         elif can_comp and max_wire_kl > 0.0:
             for pt in solve_compositional_codec_dp(

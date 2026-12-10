@@ -347,7 +347,13 @@ def compose_tile_morphisms(f1: TileMorphism, f2: TileMorphism, *, name: str | No
     seam_keys = set(f1.cod.all_keys())
     f1_eff_keys = f1.effects.reads | f1.effects.writes | f1.effects.mutates
     f2_eff_keys = f2.effects.reads | f2.effects.writes | f2.effects.mutates
-    f1_occupied = set(merged_fibers) | set(f1.dom.all_keys()) | {r for fib in f1.fibers.values() for r in fib.read_keys()} | f1_eff_keys
+    f1_occupied = (
+        set(merged_fibers)
+        | set(f1.dom.all_keys())
+        | set(f1.internal_keys)
+        | {r for fib in f1.fibers.values() for r in fib.read_keys()}
+        | f1_eff_keys
+    )
     f2_cod_keys = set(f2.cod.all_keys())
     rename_f2: dict[Key, Key] = {}
     used_versions = {k[0] for k in (f1_occupied | f2_eff_keys)} | {k[0] for k in f2.fibers} | {k[0] for k in f2.internal_keys}
@@ -485,6 +491,11 @@ def verify_scheduled_tile_morphism(sched: ScheduledTileMorphism) -> None:
             if fv.monoid.requires_contiguous_intervals:
                 if not fv.input_intervals:
                     raise TileMorphismError(f"C2 interval fold at {fv.locus} for {key!r} missing required input_intervals")
+                for iv in fv.input_intervals:
+                    if int(iv[0]) >= int(iv[1]):
+                        raise TileMorphismError(
+                            f"C2 interval fold at {fv.locus} for {key!r} has empty or reversed interval {iv}"
+                        )
                 for iv_a, iv_b in zip(fv.input_intervals, fv.input_intervals[1:]):
                     if iv_a[1] != iv_b[0]:
                         raise TileMorphismError(

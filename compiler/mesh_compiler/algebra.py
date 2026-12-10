@@ -271,16 +271,17 @@ def classify_monoid_algebra(monoid: str | MonoidCombineIR) -> MonoidAlgebraProps
         if monoid.alg_class == ALG_C0_COMM:
             if len(monoid.combine_exprs) == 1 and isinstance(monoid.combine_exprs[0], ScalarVar) and monoid.scalar_carriers and monoid.combine_exprs[0].name == f"b_{monoid.scalar_carriers[0]}":
                 return MonoidAlgebraProps("overwrite", ALG_C0_COMM, is_overwrite=True, is_linear_scalar=True)
+            has_nz_const = any(_expr_has_nonzero_const(e) for e in monoid.combine_exprs)
+            has_arith = any(_expr_uses_binop(e, frozenset({"add", "sub", "mul", "div"})) for e in monoid.combine_exprs)
             is_ord = any(_expr_uses_binop(e, frozenset({"max", "min"})) for e in monoid.combine_exprs)
-            is_prod = (not is_ord) and any(_expr_uses_binop(e, frozenset({"mul"})) for e in monoid.combine_exprs)
-            if is_ord or is_prod:
+            if is_ord and (not has_nz_const) and (not has_arith):
+                return MonoidAlgebraProps("c0_order", ALG_C0_COMM, is_nonlinear_coord=True, is_product=False)
+            is_prod = any(_expr_uses_binop(e, frozenset({"mul"})) for e in monoid.combine_exprs)
+            if is_prod or has_nz_const or (is_ord and has_arith) or any(float(v) != 0.0 for v in monoid.identities):
                 return MonoidAlgebraProps(
-                    "c0_prod" if is_prod else "c0_order", ALG_C0_COMM,
-                    is_nonlinear_coord=True, is_product=is_prod,
+                    "c0_prod" if is_prod else "c0_affine_shift", ALG_C0_COMM,
+                    is_nonlinear_coord=True, is_product=True,
                 )
-            has_shift = any(float(v) != 0.0 for v in monoid.identities) or any(_expr_has_nonzero_const(e) for e in monoid.combine_exprs)
-            if has_shift:
-                return MonoidAlgebraProps("c0_affine_shift", ALG_C0_COMM, is_nonlinear_coord=True, is_product=True)
             return MonoidAlgebraProps("c0_sum", ALG_C0_COMM, is_sum_like=True, is_linear_scalar=True)
         is_sm = monoid.is_standard_online_softmax()
         is_welf = monoid == WELFORD_COMBINE_IR
@@ -335,7 +336,11 @@ class ScalarSelect:
 ScalarExpr = ScalarConst | ScalarVar | ScalarUnary | ScalarBinary | ScalarSelect
 
 
-SCALAR_POS_EPS: float = 1.0e-30
+import struct as _struct
+
+# Exact IEEE-754 float32 value of 1e-30f (1.0000000031710769e-30) so Python float64 eval/AD,
+# Apple AIR float32, and SM120 CUDA float32 share the bit-identical clamping boundary.
+SCALAR_POS_EPS: float = float(_struct.unpack("<f", _struct.pack("<f", 1.0e-30))[0])
 
 
 def eval_scalar_expr(expr: ScalarExpr, env: Mapping[str, float]) -> float:
