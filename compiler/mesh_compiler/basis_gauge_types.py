@@ -532,7 +532,7 @@ def _is_multi_stage_op(op: Any, isa_val: str) -> bool:
     if int(getattr(getattr(op, "plan", None), "split_factor", 1) or 1) > 1: return True
     return isinstance(tp.op, ScanOp) and not tp.op.is_single_step
 
-def derive_sync_edges_from_ops(ops: Sequence[Any], *, is_apple: bool = False) -> tuple[SyncEdge, ...]:
+def derive_sync_edges_from_ops(ops: Sequence[Any], *, unified_memory_fabric: bool = False) -> tuple[SyncEdge, ...]:
     producer_by_edge: dict[str, tuple[int, Any]] = {}
     for idx, op in enumerate(ops):
         for e in (getattr(op, "out_edges", ()) or ()):
@@ -550,12 +550,12 @@ def derive_sync_edges_from_ops(ops: Sequence[Any], *, is_apple: bool = False) ->
             if src_idx >= dst_idx or not src_id or not dst_id or src_id == dst_id: continue
             src_isa = _sync_isa_value(src_op)
             src_eng, src_xr, src_ms = _sync_engine_class(src_isa), _is_cross_rank_op(src_op), _is_multi_stage_op(src_op, src_isa)
-            eff_apple = bool(is_apple) or src_isa.startswith("apple_") or dst_isa.startswith("apple_")
+            use_unified_sync = bool(unified_memory_fabric) or src_isa.startswith("apple_") or dst_isa.startswith("apple_")
             xeng, xrank = bool(src_eng and dst_eng and src_eng != dst_eng), src_xr or dst_xr
             dom: SyncDomainKind | None = (
                 SyncDomainKind.HOST_ENGINE_FENCE if xeng
-                else (SyncDomainKind.RDMA_DMA_COMPLETION if eff_apple else SyncDomainKind.CUDA_IPC_EVENT) if src_xr
-                else (SyncDomainKind.METAL_SHARED_EVENT if eff_apple else SyncDomainKind.COMPUTE_BARRIER) if (dst_xr or src_ms or dst_ms)
+                else (SyncDomainKind.RDMA_DMA_COMPLETION if use_unified_sync else SyncDomainKind.CUDA_IPC_EVENT) if src_xr
+                else (SyncDomainKind.METAL_SHARED_EVENT if use_unified_sync else SyncDomainKind.COMPUTE_BARRIER) if (dst_xr or src_ms or dst_ms)
                 else None
             )
             if dom is None: continue

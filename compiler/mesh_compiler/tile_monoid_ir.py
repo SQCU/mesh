@@ -827,13 +827,6 @@ def _effective_contraction_codec(prog: TileMonoidProgram, is_2c: bool) -> Any:
         return prog.weight_codec
     return lift_domain_to_codec_expr(prog.inputs[1].domain) if len(prog.inputs) >= 2 else None
 
-def is_apple_gpu_node(node: NodeArch) -> bool:
-    """Canonical backend predicate read literally from ``NodeArch.backend``."""
-    backend = str(node.backend or "").strip().lower()
-    if backend.startswith("as5_metal") or backend.startswith("metal"): return True
-    if backend.startswith("cuda"): return False
-    raise ValueError(f"NodeArch {node.sku_id!r} has unrecognized capabilities-file backend={node.backend!r}")
-
 _apple_ane_tflops = lambda n: max(0.0, float(es.peak_fp16_tflops)) if (es := n.engine_spec("ane")) is not None else (max(0.0, float(ex)) if (ex := getattr(n, "ane_tflops", None)) is not None else 0.0)
 _apple_sme2_tflops = lambda n: max(0.0, float(es.peak_fp16_tflops)) if (es := n.engine_spec("sme2")) is not None else (max(0.0, float(ex)) if (ex := getattr(n, "cpu_sme2_tflops", None)) is not None else 0.0)
 
@@ -1683,7 +1676,7 @@ __all__ = [
     "TransferMechanism", "Uniformity",
     "adjoint_tile_monoid_program", "adjoint_tile_transfer_edge",
     "affine_scan_monoid", "compile_tile_monoid_program", "custom_monoid", "derive_row_reduce_xor_masks_from_morphism",
-    "gumbel_max_monoid", "ir_ortho", "ir_pack", "ir_row_op", "ir_source", "is_apple_gpu_node", "lift_affine_scan_to_tile_ir",
+    "gumbel_max_monoid", "ir_ortho", "ir_pack", "ir_row_op", "ir_source", "lift_affine_scan_to_tile_ir",
     "lift_contract_to_tile_ir", "lift_matrix_scan_to_tile_ir", "lift_paged_attention_to_tile_ir", "lift_pointwise_to_tile_ir",
     "lift_recurrent_carry_to_tile_ir", "lift_repr_convert_to_tile_ir", "lift_rms_norm_to_tile_ir", "lift_rope_to_tile_ir",
     "lift_streaming_fold_to_tile_ir", "lift_streaming_softmax_to_tile_ir", "lift_welford_to_tile_ir", "matrix_scan_monoid", "online_lse_monoid",

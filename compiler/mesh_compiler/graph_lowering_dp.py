@@ -63,7 +63,7 @@ from .solver_ledger import EMPTY_SOLVER_LEDGER, SCOPE_EXECUTION_BACKEND, SCOPE_L
 from .tile_monoid_ir import (
     AffineGuard, ClusterCollectiveSpec, DualViewPayloadMorphism, EpilogueNode, IndirectTileDomain,
     LayoutMorphism, LoweringISA, MapCoordNode, MonoidFoldNode, MonoidSpec, ParetoTilePlan,
-    TensorType, TileMonoidProgram, is_apple_gpu_node, lift_affine_scan_to_tile_ir,
+    TensorType, TileMonoidProgram, lift_affine_scan_to_tile_ir,
     lift_contract_to_tile_ir, lift_matrix_scan_to_tile_ir, lift_pointwise_to_tile_ir,
     lift_recurrent_carry_to_tile_ir, lift_repr_convert_to_tile_ir, lift_rms_norm_to_tile_ir,
     lift_rope_to_tile_ir, lift_streaming_softmax_to_tile_ir, lift_transfer_to_tile_ir,
@@ -1050,7 +1050,10 @@ def _build_tile_program_for_node(spec: _NodeSpec, in_state: PhysicalEdgeRepr, ou
 # ---------------------------------------------------------------------------
 
 def _seam_convert_isa(node: NodeArch) -> LoweringISA:
-    return LoweringISA.APPLE_SIMT if is_apple_gpu_node(node) else LoweringISA.SM120_SIMT
+    for isa in (LoweringISA.APPLE_SIMT, LoweringISA.SM120_SIMT, LoweringISA.PYTHON_REF):
+        if node.supports_isa(isa):
+            return isa
+    return LoweringISA.PYTHON_REF
 
 
 def _effective_dp_epilogue(spec: _NodeSpec, in_state: PhysicalEdgeRepr, out_state: PhysicalEdgeRepr) -> tuple[str, ...]:
@@ -2951,7 +2954,7 @@ def compile_to_solved_tile_graph(
         align_k=64, depth_L=max(1, len(final_ops)), target_kl=eff_budget.max_total_kl,
     )
     ledger = ledger.with_property("activation_breakpoint_table", "graph", act_bp_table, producer="graph_lowering_dp.compile_to_solved_tile_graph", consumer_scope=SCOPE_VERIFICATION, allow_refine=True)
-    sync_edges = derive_sync_edges_from_ops(final_ops, is_apple=is_apple_gpu_node(node))
+    sync_edges = derive_sync_edges_from_ops(final_ops, unified_memory_fabric=(node.memory_model == "unified_zero_copy"))
     for op in final_ops:
         if op.orig_ir_node is not None and isinstance(getattr(op.orig_ir_node, "attrs", None), Mapping) and isinstance((orig_nid := op.orig_ir_node.attrs.get("node_id")), str) and orig_nid and orig_nid != op.op_id:
             ledger = ledger.remap_target(orig_nid, op.op_id, reason="compile_to_solved_tile_graph.op_id")

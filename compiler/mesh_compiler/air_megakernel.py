@@ -29,7 +29,6 @@ from .hardware_model import AirCapability, NodeArch, air_capability_for_node
 from .tile_monoid_ir import (
     CanonicalEpiloguePlan,
     TileMonoidProgram,
-    is_apple_gpu_node,
     resolve_canonical_epilogue,
 )
 
