@@ -132,6 +132,11 @@ class MonoidSpecLaw(Generic[S]):
     requires_contiguous_intervals: bool = False
     error_witness: ErrorCertificate = field(default_factory=ErrorCertificate.identity)
 
+    def __post_init__(self) -> None:
+        if int(self.combine_ir.alg_class) == ALG_C2_INTERVAL:
+            object.__setattr__(self, "requires_contiguous_intervals", True)
+            object.__setattr__(self, "is_commutative", False)
+
     @classmethod
     def from_combine_ir(
         cls, combine_ir: MonoidCombineIR, *, error_witness: ErrorCertificate | None = None
@@ -362,14 +367,16 @@ def compose_tile_morphisms(f1: TileMorphism, f2: TileMorphism, *, name: str | No
         | {k[0] for k in f2.internal_keys}
     )
     next_ver = (max(used_versions) + 1) if used_versions else 1
+    f1_private_keys = (set(f1.fibers) | set(f1.internal_keys)) - f1_dom_keys - seam_keys
     rename_f1: dict[Key, Key] = {}
-    for k in f2_cod_keys:
+    for k in dict.fromkeys((*f2_cod_keys, *f2_eff_keys)):
         if k in f1_raw_occupied:
-            if k in f1_dom_keys or k in seam_keys:
+            if k in f2_cod_keys and (k in f1_dom_keys or k in seam_keys):
                 raise TileMorphismError(f"Output key collision {k!r} in composition {f1.name!r} -> {f2.name!r}")
-            new_k1: Key = (next_ver, k[1], k[2])
-            next_ver += 1
-            rename_f1[k] = new_k1
+            if k in f1_private_keys:
+                new_k1: Key = (next_ver, k[1], k[2])
+                next_ver += 1
+                rename_f1[k] = new_k1
 
     def _remap_f1(k: Key) -> Key:
         return rename_f1.get(k, k)
@@ -531,7 +538,7 @@ def verify_scheduled_tile_morphism(sched: ScheduledTileMorphism) -> None:
                     f"Interior fold vertex at {fv.locus} for {key!r} violates codec-monoid homomorphism "
                     f"({fv.state.codec.label()} vs {classify_monoid_algebra(fv.monoid.combine_ir).canonical_name})"
                 )
-            if fv.monoid.requires_contiguous_intervals:
+            if fv.monoid.requires_contiguous_intervals or int(fv.monoid.combine_ir.alg_class) == ALG_C2_INTERVAL:
                 if not fv.input_intervals:
                     raise TileMorphismError(f"C2 interval fold at {fv.locus} for {key!r} missing required input_intervals")
                 for iv in fv.input_intervals:

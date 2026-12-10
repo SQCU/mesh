@@ -580,8 +580,9 @@ def mesh_ir_to_egraph(
             has_nonunif = bool(ad.get("has_nonuniform_gamma", False))
             eid = eg.add(ENode("lifted_norm", (ch[0],), (("has_nonuniform_gamma", has_nonunif),), op))
         elif isinstance(op, ContractOp) and len(ch) >= 2:
-            # EGraph contract convention is (weight, activation) so factor_commute matches ch[1]=lifted_norm(x)
-            eid = eg.add(ENode("contract", (ch[1], ch[0]), (("node_idx", idx),), op))
+            # EGraph contract convention puts (w_gate/weight, activation, *extra_inputs) so
+            # 2-input factor_commute matches ch[1]=lifted_norm(x) while dual gate/up preserves w_up.
+            eid = eg.add(ENode("contract", (ch[1], ch[0], *ch[2:]), (("node_idx", idx),), op))
         elif isinstance(op, TransferOp) and len(ch) >= 1:
             ck = _COLL_KIND_ALIASES.get(str(op.collective_kind or "").strip().lower(), "p2p")
             mk = str(ad.get("monoid_kind", ad.get("monoid", "c0_add"))).strip().lower()

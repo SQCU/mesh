@@ -39,7 +39,17 @@ class DifferentiatedGraphResult:
 
 
 _DTYPE_BYTES = {nir.MG_DTYPE_BF16: 2, nir.MG_DTYPE_F16: 2, nir.MG_DTYPE_F32: 4, nir.MG_DTYPE_I32: 4, nir.MG_DTYPE_U32: 4}
-_XFER_ALIASES = {k: v[0] for k, v in nir.COLLECTIVE_ALIASES.items()}
+_XFER_ALIASES = {
+    **{k: v[0] for k, v in nir.COLLECTIVE_ALIASES.items()},
+    "online_softmax": "online_softmax",
+    "c1_online_softmax": "online_softmax",
+    "online_softmax_cp": "online_softmax",
+    "hier_softmax_reduce": "online_softmax",
+    "affine_scan": "affine_scan",
+    "c2_affine_scan": "affine_scan",
+    "affine_scan_fwd": "affine_scan_fwd",
+    "affine_scan_rev": "affine_scan_rev",
+}
 _XFER_IMAPS = {
     "all_reduce": (ff.TileIndexMapKind.CONTIGUOUS, ff.TileIndexMapKind.CONTIGUOUS, True),
     "all_gather": (ff.TileIndexMapKind.CONTIGUOUS, ff.TileIndexMapKind.GATHER, False),
@@ -102,7 +112,8 @@ def _adj_transfer_stages(nd: IRNode, ck: str, ws: int, wc: str, lin: bool, r: in
         sk, dk, red = _XFER_IMAPS.get(ck, (ff.TileIndexMapKind.CONTIGUOUS, ff.TileIndexMapKind.CONTIGUOUS, False))
         ihad = ("had" in wc) or is_ortho or bool(a.get("egraph_wire_hadamard_legal", False))
         sb, db = str(a.get("src_basis", "had64" if (ihad and lin) else "id")), str(a.get("dst_basis", "had64" if (ihad and lin) else "id"))
-        fe = ff.TileTransferEdge(f"{a.get('node_id', f'xfer_{ck}')}_edge", ff.Placement(0, int(a.get("src_rank", 0))), ff.Placement(0, int(a.get("dst_rank", 1 if ws > 1 else 0))), r, c, src_index_map=ff.TileIndexMap(sk), dst_index_map=ff.TileIndexMap(dk), codec=bex, monoid_kind=str(a.get("monoid_kind", "c0_add")).strip().lower() if red else "overwrite", src_basis=sb, dst_basis=db, skip_encode_fwht=bool(a.get("skip_encode_fwht", sb == "had64" and is_ortho and lin)), skip_decode_fwht=bool(a.get("skip_decode_fwht", db == "had64" and is_ortho and lin)))
+        default_mk = "c1_online_softmax" if ck == "online_softmax" else ("c2_affine_scan" if ck.startswith("affine_scan") else ("c0_add" if red else "overwrite"))
+        fe = ff.TileTransferEdge(f"{a.get('node_id', f'xfer_{ck}')}_edge", ff.Placement(0, int(a.get("src_rank", 0))), ff.Placement(0, int(a.get("dst_rank", 1 if ws > 1 else 0))), r, c, src_index_map=ff.TileIndexMap(sk), dst_index_map=ff.TileIndexMap(dk), codec=bex, monoid_kind=str(a.get("monoid_kind", default_mk)).strip().lower() if (red or ck in ("online_softmax", "affine_scan", "affine_scan_fwd", "affine_scan_rev")) else "overwrite", src_basis=sb, dst_basis=db, skip_encode_fwht=bool(a.get("skip_encode_fwht", sb == "had64" and is_ortho and lin)), skip_decode_fwht=bool(a.get("skip_decode_fwht", db == "had64" and is_ortho and lin)))
     ar = ff.adjoint_tile_transfer_edge(fe)
     ae_tuple: tuple[ff.TileTransferEdge, ...] = ar if isinstance(ar, tuple) else (ar,)
     adj_c = ff.adjoint_collective_op(ck)
@@ -165,22 +176,31 @@ class _ReverseModeEmitter:
         out = self.reg(base, tmpl, shape=osh, dtype=dt)
         ia, odt = _mg_atom(self.values[lhs].mg_dtype if lhs in self.values else dt), self.values[out].mg_dtype
         ad_dom = bd_dom = MixedTensorDomain.uniform(max(1, ud[2]), ia)
-        if fwd_contract is not None:
+        tp_fwd_in = fwd_attrs.get("tile_program") if fwd_attrs is not None else None
+        src_a_dom = (
+            fwd_contract.a_domain if (fwd_contract is not None and fwd_contract.a_domain is not None)
+            else (tp_fwd_in.inputs[0].domain if (isinstance(tp_fwd_in, TileMonoidProgram) and len(tp_fwd_in.inputs) >= 1) else None)
+        )
+        src_b_dom = (
+            fwd_contract.b_domain if (fwd_contract is not None and fwd_contract.b_domain is not None)
+            else (tp_fwd_in.inputs[1].domain if (isinstance(tp_fwd_in, TileMonoidProgram) and len(tp_fwd_in.inputs) >= 2) else None)
+        )
+        if src_a_dom is not None or src_b_dom is not None:
             if ok == "linear_dx":
-                if fwd_contract.a_domain is not None:
-                    a_bas = fwd_contract.a_domain.strata[0].basis if fwd_contract.a_domain.strata else "id"
-                    ad_dom = fwd_contract.a_domain if int(fwd_contract.a_domain.effective_k_raw) == max(1, ud[2]) else MixedTensorDomain.uniform(max(1, ud[2]), fwd_contract.a_domain.primary_atom, basis=a_bas)
-                if fwd_contract.b_domain is not None: bd_dom = fwd_contract.b_domain
+                if src_a_dom is not None:
+                    a_bas = src_a_dom.strata[0].basis if src_a_dom.strata else "id"
+                    ad_dom = src_a_dom if int(src_a_dom.effective_k_raw) == max(1, ud[2]) else MixedTensorDomain.uniform(max(1, ud[2]), src_a_dom.primary_atom, basis=a_bas)
+                if src_b_dom is not None: bd_dom = src_b_dom
             elif ok == "linear_dw":
-                if fwd_contract.a_domain is not None:
-                    a_bas = fwd_contract.a_domain.strata[0].basis if fwd_contract.a_domain.strata else "id"
-                    bd_dom = fwd_contract.a_domain if int(fwd_contract.a_domain.effective_k_raw) == max(1, ud[2]) else MixedTensorDomain.uniform(max(1, ud[2]), fwd_contract.a_domain.primary_atom, basis=a_bas)
-                if fwd_contract.b_domain is not None:
-                    b_bas = fwd_contract.b_domain.strata[0].basis if fwd_contract.b_domain.strata else "id"
-                    ad_dom = fwd_contract.b_domain if int(fwd_contract.b_domain.effective_k_raw) == max(1, ud[2]) else MixedTensorDomain.uniform(max(1, ud[2]), fwd_contract.b_domain.primary_atom, basis=b_bas)
+                if src_a_dom is not None:
+                    a_bas = src_a_dom.strata[0].basis if src_a_dom.strata else "id"
+                    bd_dom = src_a_dom if int(src_a_dom.effective_k_raw) == max(1, ud[2]) else MixedTensorDomain.uniform(max(1, ud[2]), src_a_dom.primary_atom, basis=a_bas)
+                if src_b_dom is not None:
+                    b_bas = src_b_dom.strata[0].basis if src_b_dom.strata else "id"
+                    ad_dom = src_b_dom if int(src_b_dom.effective_k_raw) == max(1, ud[2]) else MixedTensorDomain.uniform(max(1, ud[2]), src_b_dom.primary_atom, basis=b_bas)
             else:
-                if fwd_contract.a_domain is not None: ad_dom = fwd_contract.a_domain
-                if fwd_contract.b_domain is not None: bd_dom = fwd_contract.b_domain
+                if src_a_dom is not None: ad_dom = src_a_dom
+                if src_b_dom is not None: bd_dom = src_b_dom
         base_ec = TensorContract.from_matmul(ash, bsh, trans_a=ta, trans_b=tb, a_domain=ad_dom, b_domain=bd_dom)
         if fwd_contract is not None:
             ep_up = dc_replace(base_ec.epilogue, scale_a=float(fwd_contract.scale_a), scale_b=float(fwd_contract.scale_b), debias_scheme=fwd_contract.debias_scheme, sym_upper_mirror=bool(fwd_contract.sym_upper_mirror))

@@ -14,7 +14,7 @@
 
 ## 1. Product Transfer Adjoints & Multi-Rank Distributed VJP
 
-- [ ] Fix `_adj_transfer` and `_xfer` (`tile_graph_ad.py:95-109,188-203`) so multi-output / multi-stage transfer adjoints returned by `fabric_flow_ir.py:119,140` (e.g., online-softmax `(bwd_dq, bwd_dkv)` or multi-stage collective adjoints) emit **all** adjoint edges/stages instead of projecting onto `ar[0]` and `adj_c[0]`. *(kept open per Codex 9907f9581: `_xfer_all` maps `TransferOp("online_softmax")` to `p2p` via `_XFER_ALIASES` before collective adjoint lookup, dropping reduce-scatter branch)*
+- [\] Fix `_adj_transfer` and `_xfer` (`tile_graph_ad.py:95-109,188-203`) so multi-output / multi-stage transfer adjoints returned by `fabric_flow_ir.py:119,140` (e.g., online-softmax `(bwd_dq, bwd_dkv)` or multi-stage collective adjoints) emit **all** adjoint edges/stages instead of projecting onto `ar[0]` and `adj_c[0]`. *(pending Codex review — Batch 3A: `numerics_ir.COLLECTIVE_ALIASES` + `tile_graph_ad._XFER_ALIASES` preserve `online_softmax` & `affine_scan`, verified `TransferOp("online_softmax")` emits `['all_reduce', 'reduce_scatter']`)*
 - [ ] Replace synthetic 1-edge `src_rank=0 -> dst_rank=1` `TileTransferEdge` synthesis (`tile_graph_ad.py:105`) with true contravariant adjoint of the distributed `RoutingHypergraph` / multi-rank `TileMorphism`, preserving `monoid_kind`, `scan_gain_mode`, and codec homomorphisms. *(review: —)*
 - [ ] Verify inner-product duality $\langle \mathcal{T}(X), \bar{Y} \rangle = \langle X, \mathcal{T}^{\dagger}(\bar{Y}) \rangle$ across `all_reduce`, `reduce_scatter <-> all_gather`, `all_to_all`, `broadcast <-> all_reduce`, `c2_affine_scan_fwd <-> rev`, and context-parallel `online_softmax` (`dQ` + `dKV`). *(review: —)*
 
@@ -28,7 +28,7 @@
 
 ## 3. Preserving Codec, Hadamard Frame & Remat Budget in Backward Graphs
 
-- [ ] Fix `_ct` and `_vjp_contraction` (`tile_graph_ad.py:165-177,241-242`) so `linear_dw` and transposed forward contractions (`ta or not tb`) preserve `a_domain`, `b_domain`, `weight_codec`, `in_hadamard_basis`, `walsh_row`, `rad_sign_mask`, and `antithetic_depth_idx` via `adjoint_codec_expr` instead of resetting to uncompressed identity BF16. *(kept open per Codex 9907f9581: forward node carrying only `tile_program` without `attrs["contract"]` loses `a_domain`/`b_domain` from `tile_program.inputs`)*
+- [\] Fix `_ct` and `_vjp_contraction` (`tile_graph_ad.py:165-177,241-242`) so `linear_dw` and transposed forward contractions (`ta or not tb`) preserve `a_domain`, `b_domain`, `weight_codec`, `in_hadamard_basis`, `walsh_row`, `rad_sign_mask`, and `antithetic_depth_idx` via `adjoint_codec_expr` instead of resetting to uncompressed identity BF16. *(pending Codex review — Batch 3A: `_ct` recovers `a_domain`/`b_domain` from `tile_program.inputs` when `attrs["contract"]` is absent, verified FP8/NVFP4 FWHT64 domains preserved on `linear_dx` & `linear_dw`)*
 - [ ] Fix `_vjp_gate_up_act` (`tile_graph_ad.py:282-296`): stop unconditionally emitting two uncompressed BF16 forward recomputations (`gate_recomp`, `up_recomp`). Preserve `weight_codec`/frames on recomputed projections and delegate save-vs-remat choice to `CooperativePageTablePlan` under `memory_budget_bytes` (zero extra recompute FLOPs when budget permits saving). *(review: —)*
 - [ ] Verify end-to-end backward compilation through `compile_to_solved_tile_graph` on coded `MixedRadixPack` / `OzakiCrtCode` / `FWHT64` blocks confirming backward `dX` and `dW` utilize accelerated coded/Hadamard tensor paths without superfluous `repr_convert` seams. *(review: —)*
 

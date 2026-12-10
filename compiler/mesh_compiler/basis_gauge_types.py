@@ -487,7 +487,11 @@ def type_check_program(
             # weight/KV codec scales parameter by D; compensating activation/Q must carry D^{-1}
             # (unless folded_into_norm=False with fused_inline=True handles both inline).
             operand_frame = meta.get("k_frame", active) if codec_label == "kv_codec" else active
-            has_explicit_frame = ("k_frame" in meta) if codec_label == "kv_codec" else ("input_frame" in meta)
+            has_explicit_frame = (
+                ("k_frame" in meta)
+                if codec_label == "kv_codec"
+                else (("input_frame" in meta) or bool(meta.get("gauge")) or (not operand_frame.is_unit_gauge))
+            )
             for dg in gauges:
                 folded = bool(getattr(dg, "folded_into_norm", True))
                 fused = bool(getattr(dg, "fused_inline", True))

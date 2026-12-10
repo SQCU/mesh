@@ -40,7 +40,7 @@
 ## 5. Exact Discrete Pareto Frontiers (No Convex-Hull Deletion)
 
 - [X] Replace `_layer_pareto_hull` lower-convex-envelope pruning (`codec_optimizer.py:62-72,200,211`, `codec_algebra.py:1853`) with exact discrete Pareto nondominance `pareto_nondominated` for indivisible layer codec assignments (retaining convexification only when an explicit, executable mixed-stratum partition realizes the fractional combination). *(codex-gpt-6.2-astra, dc128c40a, 2026-12-10: AFFIRM_X — exact componentwise dominance with eps=0.0 retaining non-convex nondominated points)*
-- [ ] Update the network knapsack / Lagrangian-with-discrete-refinement allocator (`optimize_network_codecs`) so non-convex Pareto points such as `(bytes=2, KL=6)` between `(1, 10)` and `(3, 0)` remain feasible and selectable under tight memory/KL caps. *(kept open per Codex 9907f9581: `max_states=65536` bucket thinning can still drop an interior feasible point on a >65536-state probe; use exact DP without lossy bucketing or exact branch-and-bound)*
+- [\] Update the network knapsack / Lagrangian-with-discrete-refinement allocator (`optimize_network_codecs`) so non-convex Pareto points such as `(bytes=2, KL=6)` between `(1, 10)` and `(3, 0)` remain feasible and selectable under tight memory/KL caps. *(pending Codex review — Batch 3A: `_solve_mckp_exact_dp` uses exact un-bucketed Pareto DP with dual `(byte_cap, max_total_kl)` suffix lower-bound pruning, verified Codex 65,537-state interior probe -> exact `([21845, 1], 65537.0, 43691.0)`)*
 - [ ] Add a regression test on the counterexample `{(1,10), (2,6), (3,0)}` with cap `(bytes <= 2, KL <= 6)` confirming feasible selection of `(2,6)` instead of `NoFeasiblePlanError`. *(review: —)*
 
 ## 6. Verification & Fleet Pareto Certification

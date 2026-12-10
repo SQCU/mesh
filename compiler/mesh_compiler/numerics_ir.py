@@ -94,6 +94,10 @@ COLLECTIVE_ALIASES: dict[str, tuple[str, str]] = {
     "broadcast": ("broadcast", "broadcast"), "bcast": ("broadcast", "broadcast"),
     "p2p": ("p2p", "p2p"), "send": ("p2p", "p2p"), "recv": ("p2p", "p2p"),
     "send_recv": ("p2p", "p2p"), "recv_send": ("p2p", "p2p"), "sendrecv": ("p2p", "p2p"),
+    "online_softmax": ("online_softmax", "online_softmax"), "c1_online_softmax": ("online_softmax", "online_softmax"),
+    "online_softmax_cp": ("online_softmax", "online_softmax"), "hier_softmax_reduce": ("online_softmax", "online_softmax"),
+    "affine_scan": ("affine_scan", "affine_scan"), "c2_affine_scan": ("affine_scan", "affine_scan"),
+    "affine_scan_fwd": ("affine_scan_fwd", "affine_scan_fwd"), "affine_scan_rev": ("affine_scan_rev", "affine_scan_rev"),
 }
 
 

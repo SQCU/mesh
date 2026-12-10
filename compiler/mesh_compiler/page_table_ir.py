@@ -401,7 +401,7 @@ def pack_cooperative_page_table(
     max_total_bytes: int | None = None,
     retire_guard_waves: int = 1,
     happens_before: Mapping[int, frozenset[int]] | None = None,
-    strict_budget: bool = False,
+    strict_budget: bool = True,
 ) -> CooperativePageTablePlan:
     page_sz = int(page_bytes)
     if page_sz < 256 or len({p.program_id for p in programs}) != len(programs):

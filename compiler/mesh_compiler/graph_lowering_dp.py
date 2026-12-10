@@ -1179,7 +1179,11 @@ def _evaluate_node_choices(
                     continue
                 cand_exprs.append(pt.expr)
         elif not is_fwht64_exit:
-            cand_exprs.append(in_state.codec)
+            fb_in_ok = (
+                (ck not in ("allreduce", "reducescatter") or is_homomorphic_for_monoid(in_state.codec, mk_str))
+                and (spec.wire_hadamard_legal or not any(b.is_hadamard for b in unwrap_codec_transforms(in_state.codec).ortho_bases))
+            )
+            cand_exprs.append(in_state.codec if fb_in_ok else ATOM_WIRE_BF16)
         dram_bw, pg_b = _eff_dram_bytes_per_us(node), max(1, int(caps.page_bytes))
         def _xfer_us(wb: float, n_pg: int, t_codec: float) -> float:
             return estimate_wire_transfer_us(wb, n_pg, bw_gbs=lbw, latency_us=llat, caps=caps, codec_us=t_codec, launch_alpha_us=float(node.launch_alpha_us))
@@ -1203,8 +1207,13 @@ def _evaluate_node_choices(
                 n_pg, t_codec_us = max(1, int(math.ceil(wb / float(pg_b)))), 0.0
             x_opts.append((OpNodeLoweringChoice(spec.node_id, spec.op_kind, in_state, out_state, None, _seam_convert_isa(node), _xfer_us(wb, n_pg, t_codec_us), is_fwht64_exit, None, wire_codec=cand_wc), 0.0))
         if not x_opts and not is_fwht64_exit:
-            fb_tag = codec_expr_tag(in_state.codec)
-            wb = float(max(1, spec.out_elems)) * in_state.bytes_per_elem
+            fb_ok = (
+                (ck not in ("allreduce", "reducescatter") or is_homomorphic_for_monoid(in_state.codec, mk_str))
+                and (spec.wire_hadamard_legal or not any(b.is_hadamard for b in unwrap_codec_transforms(in_state.codec).ortho_bases))
+            )
+            fb_expr = in_state.codec if fb_ok else ATOM_WIRE_BF16
+            fb_tag = codec_expr_tag(fb_expr)
+            wb = float(max(1, spec.out_elems)) * (in_state.bytes_per_elem if fb_ok else 2.0)
             x_opts.append((OpNodeLoweringChoice(spec.node_id, spec.op_kind, in_state, out_state, None, _seam_convert_isa(node), _xfer_us(wb, max(1, int(math.ceil(wb / float(pg_b)))), 0.0), False, None, wire_codec=fb_tag), 0.0))
         return x_opts
     eff_dp_ep = _effective_dp_epilogue(spec, in_state, out_state)
@@ -2009,7 +2018,7 @@ def _solve_collective_plans_into_ledger(
             if _coll_codec_legal(dp_ex):
                 cand_exprs_c.append(dp_ex)
         if not cand_exprs_c:
-            cand_exprs_c.append(st_in.codec)
+            cand_exprs_c.append(st_in.codec if _coll_codec_legal(st_in.codec) else ATOM_WIRE_BF16)
         dedup_cands: list[tuple[str, CodecExpr]] = []
         _seen_ct: set[str] = set()
         for cx in cand_exprs_c:
@@ -3233,7 +3242,13 @@ def compile_to_solved_tile_graph(
     last_step_by_stream: dict[int, int] = {}
     for si, op in enumerate(final_ops):
         op_ad = dict(op.attrs)
-        sid = int(op_ad.get("stream_id", 0))
+        if "stream_id" in op_ad:
+            sid = int(op_ad["stream_id"])
+        elif world_size > 1 and isinstance((t_op := _solved_op_tile_op(op)), TransferOp):
+            t_ck = str(getattr(t_op, "collective_kind", "") or "").strip().lower()
+            sid = 2 if t_ck in ("p2p", "send", "recv") else 1
+        else:
+            sid = 0
         if sid in last_step_by_stream:
             hb_edges.append((last_step_by_stream[sid], si))
         last_step_by_stream[sid] = si
@@ -3277,7 +3292,7 @@ def compile_to_solved_tile_graph(
         if (ie, oe) not in seen_sp:
             sz = lambda en: enbytes[en] if en in enbytes else (int(mg.values[en].nbytes) if (en in mg.values and mg.values[en].nbytes > 0) else _compute_edge_nbytes(_infer_edge_shape_and_elems(en, mg.values)[1], _infer_external_value_state(mg.values[en]) if en in mg.values else STD_BF16_STATE))
             rports.append(PersistentStatePort(f"state_{ie}", ie, oe, max(sz(ie), sz(oe)))); seen_sp.add((ie, oe))
-    def _pack_page_table_with_workspaces() -> tuple[list[OpScratchSpec], tuple[BufferLifetime, ...], tuple[WaveSlabLifetime, ...], CooperativePageTablePlan]:
+    def _pack_page_table_with_workspaces(*, strict_budget: bool = False) -> tuple[list[OpScratchSpec], tuple[BufferLifetime, ...], tuple[WaveSlabLifetime, ...], CooperativePageTablePlan]:
         sc_l: list[OpScratchSpec] = []
         slabs_l: list[WaveSlabLifetime] = []
         for si, sop in enumerate(final_ops):
@@ -3291,9 +3306,9 @@ def compile_to_solved_tile_graph(
                     slabs_l.append(WaveSlabLifetime(f"__slab_{sop.op_id}", tx_bytes, si, si + 1, vc_id=len(slabs_l) & 0xFF))
         lt_t = tuple(lifetimes) + scratch_specs_to_lifetimes(sc_l)
         sl_t = tuple(slabs_l)
-        return sc_l, lt_t, sl_t, pack_cooperative_page_table((ProgramPageTableEntry("main", 0, lt_t, sl_t, tuple(rports)),), max_total_bytes=memory_budget_bytes, happens_before=dag_hb)
+        return sc_l, lt_t, sl_t, pack_cooperative_page_table((ProgramPageTableEntry("main", 0, lt_t, sl_t, tuple(rports)),), max_total_bytes=memory_budget_bytes, happens_before=dag_hb, strict_budget=strict_budget)
 
-    all_sc, all_lt, all_slabs, pt_plan = _pack_page_table_with_workspaces()
+    all_sc, all_lt, all_slabs, pt_plan = _pack_page_table_with_workspaces(strict_budget=False)
     if memory_budget_bytes is not None:
         while pt_plan.remat_checkpoints or int(pt_plan.total_page_table_bytes) > int(memory_budget_bytes):
             best_swap: tuple[float, int, ParetoTilePlan] | None = None
@@ -3314,7 +3329,12 @@ def compile_to_solved_tile_graph(
             old_op = final_ops[swap_i]
             new_tp = dc_replace(old_op.tile_program, selected_plan=swap_pl) if old_op.tile_program is not None else None
             final_ops[swap_i] = dc_replace(old_op, tile_program=new_tp, plan=swap_pl, lowering_isa=swap_pl.lowering_isa, est_us=float(swap_pl.est_us))
-            all_sc, all_lt, all_slabs, pt_plan = _pack_page_table_with_workspaces()
+            all_sc, all_lt, all_slabs, pt_plan = _pack_page_table_with_workspaces(strict_budget=False)
+        if int(pt_plan.total_page_table_bytes) > int(memory_budget_bytes):
+            raise ValueError(
+                f"SolvedTileGraph page table exceeded memory_budget_bytes "
+                f"({pt_plan.total_page_table_bytes} > {int(memory_budget_bytes)}) after rematerialization & split-K downgrade"
+            )
     main_offs, ckpt_set, final_edges = pt_plan.program_buffer_offsets.get("main", {}), set(pt_plan.remat_checkpoints), {}
     sc_off = {sp.scratch_id: int(main_offs[sp.scratch_id]) for sp in all_sc if sp.scratch_id in main_offs}
     for nm in ref_order:

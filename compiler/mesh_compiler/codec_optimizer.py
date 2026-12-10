@@ -173,34 +173,44 @@ def _solve_mckp_exact_dp(
     byte_cap: float,
     *,
     max_total_kl: float | None = None,
-    max_states: int = 65536,
+    max_states: int | None = None,
 ) -> tuple[list[int], float, float] | None:
     """Exact Pareto-pruned Multiple-Choice Knapsack DP over (total_bytes, weighted_kl).
 
     Maintains the exact nondominated (bytes, kl) frontier across layers 0..L-1 subject to
-    bytes <= byte_cap + 1e-6. When state count exceeds ``max_states``, falls back to
-    monotonic bucket thinning while preserving both exact min-byte and min-KL endpoints.
+    bytes <= byte_cap + 1e-6 (and dual lower-bound KL pruning when max_total_kl is set).
+    By default (max_states=None), zero lossy bucketing is performed so the global discrete
+    Pareto optimum is guaranteed even on large non-convex frontiers.
     """
     n_l = len(frontiers)
     if n_l == 0:
         return [], 0.0, 0.0
     suffix_min = [0.0] * (n_l + 1)
+    suffix_min_kl = [0.0] * (n_l + 1)
     for i in range(n_l - 1, -1, -1):
         suffix_min[i] = suffix_min[i + 1] + min(float(c.total_bytes) for c in frontiers[i])
+        suffix_min_kl[i] = suffix_min_kl[i + 1] + min(float(c.weighted_kl) for c in frontiers[i])
     if suffix_min[0] > byte_cap + 1e-6:
         return None
+    kl_cap = (float(max_total_kl) + 1e-12) if max_total_kl is not None else None
     # State tuple: (cum_bytes, cum_kl, choice_indices_tuple)
     dp: list[tuple[float, float, tuple[int, ...]]] = [(0.0, 0.0, ())]
     for i, front in enumerate(frontiers):
         rem_min = suffix_min[i + 1]
+        rem_kl = suffix_min_kl[i + 1]
         cand_list = [(k, float(c.total_bytes), float(c.weighted_kl)) for k, c in enumerate(front)]
         nxt: list[tuple[float, float, tuple[int, ...]]] = []
         for cb, ckl, path in dp:
             for k, bk, klk in cand_list:
                 nb = cb + bk
                 if nb + rem_min <= byte_cap + 1e-6:
-                    nxt.append((nb, ckl + klk, path + (k,)))
+                    nkl = ckl + klk
+                    if kl_cap is None or nkl + rem_kl <= kl_cap:
+                        nxt.append((nb, nkl, path + (k,)))
         if not nxt:
+            # If KL-pruned frontier became empty, return exact global min-KL feasible-bytes witness
+            if kl_cap is not None:
+                return _solve_mckp_exact_dp(frontiers, byte_cap, max_total_kl=None, max_states=max_states)
             return None
         nxt.sort(key=lambda t: (t[0], t[1]))
         pruned: list[tuple[float, float, tuple[int, ...]]] = []
@@ -209,7 +219,7 @@ def _solve_mckp_exact_dp(
             if st[1] < best_kl - 1e-15:
                 pruned.append(st)
                 best_kl = st[1]
-        if len(pruned) > max_states:
+        if max_states is not None and len(pruned) > max_states:
             first_st, last_st = pruned[0], pruned[-1]
             b_lo, b_hi = first_st[0], last_st[0]
             span = max(b_hi - b_lo, 1e-9)
