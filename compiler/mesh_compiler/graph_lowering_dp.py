@@ -1156,7 +1156,7 @@ def _evaluate_node_choices(
         is_fwht64_exit = is_fwht64_i8_exit or (out_state.is_fwht64 and out_state.is_bf16)
         if out_state.is_fwht64 and not is_fwht64_exit:
             return []
-        can_comp = _can_compress_transfer(ck, mk_str, spec.out_elems, in_state.is_bf16 and spec.wire_hadamard_legal)
+        can_comp = _can_compress_transfer(ck, mk_str, spec.out_elems, in_state.is_bf16)
         cand_exprs: list[CodecExpr] = []
         if pinned_expr is not None:
             if not is_fwht64_exit or any(b.is_hadamard for b in unwrap_codec_transforms(pinned_expr).ortho_bases):
@@ -1168,7 +1168,11 @@ def _evaluate_node_choices(
             ):
                 if float(pt.kl) > max_wire_kl + 1e-12 or codec_expr_structure(pt.expr).requires_aot:
                     continue
+                if ck in ("allreduce", "reducescatter") and not is_homomorphic_for_monoid(pt.expr, mk_str):
+                    continue
                 if is_fwht64_exit and not any(b.is_hadamard for b in unwrap_codec_transforms(pt.expr).ortho_bases):
+                    continue
+                if not spec.wire_hadamard_legal and any(b.is_hadamard for b in unwrap_codec_transforms(pt.expr).ortho_bases):
                     continue
                 cand_exprs.append(pt.expr)
         elif not is_fwht64_exit:

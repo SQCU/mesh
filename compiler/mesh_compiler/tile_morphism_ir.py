@@ -342,15 +342,17 @@ def compose_tile_morphisms(f1: TileMorphism, f2: TileMorphism, *, name: str | No
         if s1.frame != s2.frame or s1.codec != s2.codec or s1.layout != s2.layout or s1.numerics_tag != s2.numerics_tag:
             raise TileMorphismError(f"TileFiberState mismatch at seam key {key!r}: {s1} vs {s2}")
 
-    # Preserve internal producer keys; alpha-rename any private f2 key colliding with f1 fibers OR f1 inputs/reads
+    # Preserve internal producer keys; alpha-rename any private f2 key colliding with f1 fibers, inputs, reads, OR effect keys
     merged_fibers: dict[Key, Fiber[Any]] = dict(f1.fibers)
     seam_keys = set(f1.cod.all_keys())
-    f1_occupied = set(merged_fibers) | set(f1.dom.all_keys()) | {r for fib in f1.fibers.values() for r in fib.read_keys()}
+    f1_eff_keys = f1.effects.reads | f1.effects.writes | f1.effects.mutates
+    f2_eff_keys = f2.effects.reads | f2.effects.writes | f2.effects.mutates
+    f1_occupied = set(merged_fibers) | set(f1.dom.all_keys()) | {r for fib in f1.fibers.values() for r in fib.read_keys()} | f1_eff_keys
     f2_cod_keys = set(f2.cod.all_keys())
     rename_f2: dict[Key, Key] = {}
-    used_versions = {k[0] for k in f1_occupied} | {k[0] for k in f2.fibers}
+    used_versions = {k[0] for k in (f1_occupied | f2_eff_keys)} | {k[0] for k in f2.fibers} | {k[0] for k in f2.internal_keys}
     next_ver = (max(used_versions) + 1) if used_versions else 1
-    for k in f2.fibers:
+    for k in dict.fromkeys((*f2.fibers.keys(), *f2.internal_keys)):
         if k in f1_occupied:
             if k in f2_cod_keys:
                 raise TileMorphismError(f"Output key collision {k!r} in composition {f1.name!r} -> {f2.name!r}")
@@ -465,21 +467,20 @@ def verify_scheduled_tile_morphism(sched: ScheduledTileMorphism) -> None:
     # 3. Monoid-class fiber well-formedness & interior-hop codec homomorphism
     for key, rhg in loc.routes.items():
         fib = m.fibers.get(key)
-        fib_mon_name = classify_monoid_algebra(fib.monoid.combine_ir).canonical_name if (fib is not None and fib.monoid is not None) else None
+        fib_mon_ir = fib.monoid.combine_ir if (fib is not None and fib.monoid is not None) else None
         for hop in rhg.hops:
-            if fib_mon_name is not None and not is_homomorphic_for_monoid(hop.wire_codec, fib_mon_name):
+            if fib_mon_ir is not None and not is_homomorphic_for_monoid(hop.wire_codec, fib_mon_ir):
                 raise TileMorphismError(
                     f"Hop {hop.link_id!r} for {key!r} violates codec-monoid homomorphism "
-                    f"({hop.wire_codec.label()} vs {fib_mon_name})"
+                    f"({hop.wire_codec.label()} vs {classify_monoid_algebra(fib_mon_ir).canonical_name})"
                 )
         for fv in rhg.fold_vertices:
             if not fv.monoid.is_associative:
                 raise TileMorphismError(f"Non-associative fold vertex at {fv.locus} for {key!r} is illegal")
-            mp = classify_monoid_algebra(fv.monoid.combine_ir)
-            if not is_homomorphic_for_monoid(fv.state.codec, mp.canonical_name):
+            if not is_homomorphic_for_monoid(fv.state.codec, fv.monoid.combine_ir):
                 raise TileMorphismError(
                     f"Interior fold vertex at {fv.locus} for {key!r} violates codec-monoid homomorphism "
-                    f"({fv.state.codec.label()} vs {mp.canonical_name})"
+                    f"({fv.state.codec.label()} vs {classify_monoid_algebra(fv.monoid.combine_ir).canonical_name})"
                 )
             if fv.monoid.requires_contiguous_intervals:
                 if not fv.input_intervals:

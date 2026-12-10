@@ -160,7 +160,7 @@ class _ReverseModeEmitter:
 
     def _ct(
         self, kind: int, ok: str, lhs: str, rhs: str, base: str, tmpl: str | None, ash: tuple[int, ...], bsh: tuple[int, ...], osh: tuple[int, ...], ud: tuple[int, int, int],
-        ta: bool, tb: bool, dt: int, stem: str, *, fwd_contract: TensorContract | None = None, fwd_attrs: Mapping[str, Any] | None = None,
+        ta: bool, tb: bool, dt: int, stem: str, *, fwd_contract: TensorContract | None = None, fwd_attrs: Mapping[str, Any] | None = None, adjoint_codec: bool = False,
     ) -> str:
         out = self.reg(base, tmpl, shape=osh, dtype=dt)
         ia, odt = _mg_atom(self.values[lhs].mg_dtype if lhs in self.values else dt), self.values[out].mg_dtype
@@ -188,13 +188,13 @@ class _ReverseModeEmitter:
             eff_b = fwd_contract.batch_dims if (fwd_contract.batch_dims and math.prod(fwd_contract.batch_dims) == int(base_ec.total_batch)) else base_ec.batch_dims
             ec = dc_replace(base_ec, trans_a=ta, trans_b=tb, a_domain=ad_dom, b_domain=bd_dom, compute_atom=fwd_contract.compute_atom, batch_dims=eff_b, m_dims=eff_m, epilogue=ep_up)
         else: ec = dc_replace(base_ec, trans_a=ta, trans_b=tb)
-        keep_keys = _CT_LAYER_ATTR_KEYS + (_CT_DX_CODEC_ATTR_KEYS if ok in ("linear_dx", "linear_dw", "contract") else ())
+        keep_keys = _CT_LAYER_ATTR_KEYS + (_CT_DX_CODEC_ATTR_KEYS if ok in ("linear", "linear_dx", "linear_dw", "contract") else ())
         extra_attrs: dict[str, Any] = {}
         if fwd_attrs is not None:
             for k in keep_keys:
                 if k in fwd_attrs and fwd_attrs[k] is not None:
                     v = fwd_attrs[k]
-                    if k in ("weight_codec", "codec_expr") and isinstance(v, CodecExpr) and ok == "linear_dx":
+                    if k in ("weight_codec", "codec_expr") and isinstance(v, CodecExpr) and adjoint_codec:
                         v = adjoint_codec_expr(v)
                     extra_attrs[k] = v
             if fwd_attrs.get("indirect_domain") is not None:
@@ -209,7 +209,7 @@ class _ReverseModeEmitter:
         self._emit_bwd(IRNode(nir.MG_OP_ELEMENTWISE, self.values[db].mg_dtype, [dy], [db], [c, nir.MG_EW_ADD, r, 0, 0, 0, 0, 0], attrs={"ad_phase": "bwd", "op_kind": "bias_bwd", "reduce_rows": r, "cols": c, "node_id": self._nid(f"bias_bwd_{b}"), "tile_program": tp}))
         return db
 
-    def _xfer(self, fwd: IRNode, ig: str, tmpl: str, base: str, suf: str, *, dck: str = "", sov: tuple[int, int] | None = None) -> str:
+    def _xfer_all(self, fwd: IRNode, ig: str, tmpl: str, base: str, suf: str, *, dck: str = "", sov: tuple[int, int] | None = None) -> tuple[str, ...]:
         a, tp, op = fwd.attrs, fwd.attrs.get("tile_program"), fwd.op
         tpm = dict(tp.metadata) if isinstance(tp, TileMonoidProgram) else {}
         op_ck = op.collective_kind if isinstance(op, (ContractOp, TransferOp)) else ""
@@ -221,14 +221,18 @@ class _ReverseModeEmitter:
         _, r, c = _shape_rc(self.values[ref].shape if (ref and ref in self.values) else (), _u(fwd, 0, 1))
         if sov: r, c = max(1, int(sov[0])), max(1, int(sov[1]))
         stages = _adj_transfer_stages(fwd, ck, ws, wc, lin, r, c)
-        cur_in = ig
+        outs: list[str] = []
         for st_i, (ack, ae, aex, ahad) in enumerate(stages):
-            st_base = base if st_i == len(stages) - 1 else f"{base}_st{st_i}"
+            st_base = base if len(stages) == 1 else f"{base}_p{st_i}"
             dx = self.reg(st_base, tmpl, shape=(r, c), dtype=int(fwd.mg_dtype)); dt = self.values[dx].mg_dtype; at = _mg_atom(dt)
-            ba: dict[str, Any] = {"ad_phase": "bwd", "op_kind": "transfer", "node_id": self._nid(f"transfer_{ack}_{suf}_s{st_i}" if len(stages) > 1 else f"transfer_{ack}_{suf}"), "adjoint_of_transfer": True, "adjoint_stage_idx": st_i, "adjoint_num_stages": len(stages), "collective": True, "collective_kind": ack, "fwd_collective_kind": ck, "world_size": ws, "wire_codec": wc, "wire_codec_expr": aex, "transfer_edge": ae, "src_rank": int(ae.src.device_id), "dst_rank": int(ae.dst.device_id), "src_basis": ae.src_basis, "dst_basis": ae.dst_basis, "skip_encode_fwht": ae.skip_encode_fwht, "skip_decode_fwht": ae.skip_decode_fwht, "egraph_wire_hadamard_legal": ahad, "tile_program": _transfer_prog(ack, r, c, ws, wc, lin, at, at)}
-            self._emit_bwd(IRNode(nir.MG_OP_ALLREDUCE if (ack == "all_reduce" or not isinstance(op, TransferOp)) else int(fwd.kind), dt, [cur_in], [dx], [r * c, r, c, 0, 0, 0, 0, 0], attrs=ba), fwd=fwd)
-            cur_in = dx
-        return cur_in
+            ba: dict[str, Any] = {"ad_phase": "bwd", "op_kind": "transfer", "node_id": self._nid(f"transfer_{ack}_{suf}_p{st_i}" if len(stages) > 1 else f"transfer_{ack}_{suf}"), "adjoint_of_transfer": True, "adjoint_product_idx": st_i, "adjoint_product_arity": len(stages), "collective": True, "collective_kind": ack, "fwd_collective_kind": ck, "world_size": ws, "wire_codec": wc, "wire_codec_expr": aex, "transfer_edge": ae, "src_rank": int(ae.src.device_id), "dst_rank": int(ae.dst.device_id), "src_basis": ae.src_basis, "dst_basis": ae.dst_basis, "skip_encode_fwht": ae.skip_encode_fwht, "skip_decode_fwht": ae.skip_decode_fwht, "egraph_wire_hadamard_legal": ahad, "tile_program": _transfer_prog(ack, r, c, ws, wc, lin, at, at)}
+            # Each product adjoint branch (e.g. bwd_dq, bwd_dkv) consumes the same upstream cotangent ig independently.
+            self._emit_bwd(IRNode(nir.MG_OP_ALLREDUCE if (ack == "all_reduce" or not isinstance(op, TransferOp)) else int(fwd.kind), dt, [ig], [dx], [r * c, r, c, 0, 0, 0, 0, 0], attrs=ba), fwd=fwd)
+            outs.append(dx)
+        return tuple(outs)
+
+    def _xfer(self, fwd: IRNode, ig: str, tmpl: str, base: str, suf: str, *, dck: str = "", sov: tuple[int, int] | None = None) -> str:
+        return self._xfer_all(fwd, ig, tmpl, base, suf, dck=dck, sov=sov)[0]
 
     def _vjp_contraction(self, nd: IRNode, op: ContractOp) -> None:
         if (od := self._od(nd)) is None: return
@@ -271,12 +275,12 @@ class _ReverseModeEmitter:
         if x and w and x in self.needs_grad:
             lhs, rhs, t1, t2, lsh, rsh, ud = (edy, w, False, not tb, dy_sh, b_sh, (m, k, n)) if not ta else (w, edy, tb, True, b_sh, dy_sh, (k, m, n))
             ck, ok = ct_map[(t1, t2)]
-            self.accum(x, self._ct(ck, ok, lhs, rhs, f"d_{x}", x, lsh, rsh, a_sh, ud, t1, t2, dt, f"{ok}_{x}", fwd_contract=prop_fwd, fwd_attrs=prop_attrs))
+            self.accum(x, self._ct(ck, ok, lhs, rhs, f"d_{x}", x, lsh, rsh, a_sh, ud, t1, t2, dt, f"{ok}_{x}", fwd_contract=prop_fwd, fwd_attrs=prop_attrs, adjoint_codec=True))
         if x and w and w in self.needs_grad:
             dy_b, a_b = (dy_sh, a_sh) if b_batched else ((m, n), (k, m) if ta else (m, k))
             lhs, rhs, t1, t2, lsh, rsh, ud = (x, edy, not ta, False, a_b, dy_b, (k, n, m)) if not tb else (edy, x, True, ta, dy_b, a_b, (n, k, m))
             ck, ok = ct_map[(t1, t2)]
-            self.accum(w, self._ct(ck, ok, lhs, rhs, f"d_{w}", w, lsh, rsh, b_sh, ud, t1, t2, dt, f"{ok}_{w}", fwd_contract=prop_fwd, fwd_attrs=prop_attrs))
+            self.accum(w, self._ct(ck, ok, lhs, rhs, f"d_{w}", w, lsh, rsh, b_sh, ud, t1, t2, dt, f"{ok}_{w}", fwd_contract=prop_fwd, fwd_attrs=prop_attrs, adjoint_codec=True))
         if b and not ta and tb and b in self.needs_grad:
             self.accum(b, self._bias(edy, b, m, n, dt))
 
@@ -458,8 +462,21 @@ class _ReverseModeEmitter:
         if a_nm and a_nm in self.needs_grad and hb: self.accum(a_nm, self._pw([dy, hb], f"d_{a_nm}_carry", a_nm, nir.MG_EW_MUL, "mul"))
 
     def _vjp_transfer(self, nd: IRNode) -> None:
-        if (od := self._od(nd)) is not None and (x := next((i for i in nd.inputs if i), None)) and x in self.needs_grad:
-            self.accum(x, self._xfer(nd, od[1], x, f"d_{x}", x))
+        if (od := self._od(nd)) is None: return
+        active_inps = [i for i in nd.inputs if i and i in self.needs_grad]
+        if not active_inps: return
+        x0 = active_inps[0]
+        d_outs = self._xfer_all(nd, od[1], x0, f"d_{x0}", x0)
+        if len(d_outs) == 1:
+            for inp in active_inps:
+                self.accum(inp, d_outs[0])
+        elif len(active_inps) >= len(d_outs):
+            for inp, g_out in zip(active_inps, d_outs):
+                self.accum(inp, g_out)
+        else:
+            for idx, g_out in enumerate(d_outs):
+                tgt = active_inps[min(idx, len(active_inps) - 1)]
+                self.accum(tgt, g_out)
 
     def _vjp_rms_norm(self, nd: IRNode, op: RowFoldOp | TransferOp) -> None:
         if (od := self._od(nd)) is None or not nd.inputs or not (x := nd.inputs[0]): return

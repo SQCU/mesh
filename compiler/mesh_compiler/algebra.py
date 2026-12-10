@@ -244,6 +244,21 @@ def _expr_uses_binop(expr: ScalarExpr, ops: frozenset[str]) -> bool:
     return False
 
 
+def _expr_has_nonzero_const(expr: ScalarExpr) -> bool:
+    if isinstance(expr, ScalarConst):
+        return float(expr.value) != 0.0
+    if isinstance(expr, ScalarBinary):
+        return _expr_has_nonzero_const(expr.a) or _expr_has_nonzero_const(expr.b)
+    if isinstance(expr, ScalarUnary):
+        return _expr_has_nonzero_const(expr.x)
+    if isinstance(expr, ScalarSelect):
+        return (
+            _expr_has_nonzero_const(expr.lhs) or _expr_has_nonzero_const(expr.rhs)
+            or _expr_has_nonzero_const(expr.t_val) or _expr_has_nonzero_const(expr.f_val)
+        )
+    return False
+
+
 def classify_monoid_algebra(monoid: str | MonoidCombineIR) -> MonoidAlgebraProps:
     """Derive homomorphism/scan properties structurally from ``MonoidCombineIR`` or canonical name."""
     if isinstance(monoid, MonoidCombineIR):
@@ -263,6 +278,9 @@ def classify_monoid_algebra(monoid: str | MonoidCombineIR) -> MonoidAlgebraProps
                     "c0_prod" if is_prod else "c0_order", ALG_C0_COMM,
                     is_nonlinear_coord=True, is_product=is_prod,
                 )
+            has_shift = any(float(v) != 0.0 for v in monoid.identities) or any(_expr_has_nonzero_const(e) for e in monoid.combine_exprs)
+            if has_shift:
+                return MonoidAlgebraProps("c0_affine_shift", ALG_C0_COMM, is_nonlinear_coord=True, is_product=True)
             return MonoidAlgebraProps("c0_sum", ALG_C0_COMM, is_sum_like=True, is_linear_scalar=True)
         is_sm = monoid.is_standard_online_softmax()
         is_welf = monoid == WELFORD_COMBINE_IR

@@ -159,11 +159,20 @@ class LayoutMorphism:
                     return LayoutMorphism(tuple(int(d) for d in outer.shape), tuple(int(s) for s in outer.strides), eb, 0, 4, 7, 0, (), (self, outer))
                 raise ValueError(f"Non-affine layout composition: inner={self}, outer={outer}")
             nst.append(delta // eb)
-        # Verify multi-axis corner (catches cross-axis unravel carries when inner strides are non-contiguous)
-        max_outer_flat = off0 + sum(max(0, int(e) - 1) * int(s) for e, s in zip(outer.shape, outer.strides))
-        expected_max_b = base_b + sum(max(0, int(e) - 1) * int(ns) * eb for e, ns in zip(outer.shape, nst))
-        if self.linear_byte_offset(_unravel(max_outer_flat)) != expected_max_b:
-            return LayoutMorphism(tuple(int(d) for d in outer.shape), tuple(int(s) for s in outer.strides), eb, 0, 4, 7, 0, (), (self, outer))
+        # For non-contiguous inner strides, verify exactness across all coordinates (<= 4096)
+        # or fall back to composed_pair so interior unravel carries are never mispredicted.
+        if not self.is_linearly_contiguous():
+            n_pts = int(math.prod(max(1, int(d)) for d in outer.shape)) if outer.shape else 1
+            if n_pts > 4096:
+                return LayoutMorphism(tuple(int(d) for d in outer.shape), tuple(int(s) for s in outer.strides), eb, 0, 4, 7, 0, (), (self, outer))
+            pts: list[tuple[int, ...]] = [()]
+            for d in outer.shape:
+                pts = [(*p, i) for p in pts for i in range(max(1, int(d)))]
+            for c in pts:
+                o_flat = off0 + sum(ci * int(si) for ci, si in zip(c, outer.strides))
+                aff_b = base_b + sum(ci * int(ns) * eb for ci, ns in zip(c, nst))
+                if self.linear_byte_offset(_unravel(o_flat)) != aff_b:
+                    return LayoutMorphism(tuple(int(d) for d in outer.shape), tuple(int(s) for s in outer.strides), eb, 0, 4, 7, 0, (), (self, outer))
         comb_stages = _cancel_adjacent_swizzles((*outer.effective_swizzle_stages, *self.effective_swizzle_stages))
         if not comb_stages:
             return LayoutMorphism(tuple(int(d) for d in outer.shape), tuple(nst), eb, 0, 4, 7, base_b, ())

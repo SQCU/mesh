@@ -2514,7 +2514,7 @@ def adjoint_codec_expr(expr: CodecExpr) -> CodecExpr:
     if isinstance(expr, KVCacheCodec): return replace(expr, hot=adjoint_codec_expr(expr.hot), cold=adjoint_codec_expr(expr.cold), is_adjoint=not expr.is_adjoint)
     raise TypeError(f"Unsupported CodecExpr: {type(expr)}")
 
-def is_homomorphic_for_monoid(expr: CodecExpr, monoid_kind: str, *, block_scalar_gain: bool = True) -> bool:
+def is_homomorphic_for_monoid(expr: CodecExpr, monoid_kind: str | Any, *, block_scalar_gain: bool = True) -> bool:
     mp = classify_monoid_algebra(monoid_kind)
     if not mp.is_known or mp.is_matrix_scan: return False
     rec = lambda sub: is_homomorphic_for_monoid(sub, monoid_kind, block_scalar_gain=block_scalar_gain)
