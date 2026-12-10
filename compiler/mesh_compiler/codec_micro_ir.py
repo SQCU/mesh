@@ -2362,7 +2362,7 @@ def describe_transducer_footprint(
                 k_hi=k_hi, uses_e4m3=bool(uses_tg and ec == "i8" and spec.uses_e4m3_scale),
                 need_tid=True,
             )
-            sram_b = lay.aux_sram + lay.work_sram + lut_b
+            sram_b = lay.aux_sram + lay.work_sram + lut_b + (256 if uses_tg else 0)
             if direct_ring_publish and (n % 4) == 0 and (ln % 4) == 0:
                 extra_vp = 0 if (k_hi > 0 or lay.sb_bytes >= lm * ln * 2) else (lm * ln * 2 - lay.sb_bytes)
                 if (sram_b + extra_vp) <= cu.usable_sram_bytes:
