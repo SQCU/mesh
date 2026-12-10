@@ -205,8 +205,11 @@ def _emit_apple_nax_contract(prog: TileMonoidProgram, plan: ParetoTilePlan, node
             if (mr is not None and len(tspec.mr_strata) > 1) else None
         )
         ms_tag = f"_ms{len(mr_strata_arg)}" if mr_strata_arg is not None else ""
+        raw_orp = dict(prog.metadata).get("out_radix_pack", (1, 1))
+        out_rp = (int(raw_orp[0]), int(raw_orp[1])) if (isinstance(raw_orp, (tuple, list)) and len(raw_orp) == 2 and int(raw_orp[0]) > 1) else (1, 1)
+        orp_tag = f"_orp{out_rp[0]}x{out_rp[1]}" if out_rp[0] > 1 else ""
         spec = mb.emit_nax_composed_gemm(
-            f"air_nax_i8_{'mr_' + mr.pack_mode + ms_tag if mr is not None else ('hw' if is_direct_hw else 'pipe')}_hi{k_hi}_{prog.name}_{bm}x{bn}_sg{nsg}{f'_sm{smb}' if smb > 0 else ''}{tsfx}{sfx}",
+            f"air_nax_i8_{'mr_' + mr.pack_mode + ms_tag if mr is not None else ('hw' if is_direct_hw else 'pipe')}_hi{k_hi}_{prog.name}_{bm}x{bn}_sg{nsg}{f'_sm{smb}' if smb > 0 else ''}{orp_tag}{tsfx}{sfx}",
             K=int(prog.k), N=int(prog.n), BM=bm, BN=bn,
             atom_a="i8", atom_b=("i4" if tspec.direct_hw_i4 else "i8"),
             strata=nax_st, k_hi=k_hi, nsg=nsg,
@@ -221,7 +224,8 @@ def _emit_apple_nax_contract(prog: TileMonoidProgram, plan: ParetoTilePlan, node
             use_coop_store=(False if mr is not None else None),
             skip_mask_block=(smb if is_direct_hw else 0),
             mr_strata=mr_strata_arg,
-            mr_unsigned=bool(mr is not None and mr.unsigned_intra_block), **sp_kw,
+            mr_unsigned=bool(mr is not None and mr.unsigned_intra_block),
+            out_radix_pack=out_rp, **sp_kw,
         )
         if mr is not None:
             extra_md = (("logical_bm", bm * int(mr.row_pack)), ("logical_bn", bn * int(mr.col_pack))) + extra_md

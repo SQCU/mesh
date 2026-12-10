@@ -47,7 +47,7 @@ class DequantAtomOp:
     output_codomain: Literal["f32", "i8"] = "f32"; rvq_stages: int = 1; lattice_coset: str | None = None
     coset_buf: str | None = None; entropy_wrap: str | None = None; rans_words_buf: str | None = None
     rans_lut_buf: str | None = None; rans_state_buf: str | None = None; rans_count_buf: str | None = None; mealy_alpha_idx: int = 4
-    group_dim: int = 1; mr_col_pack: int = 1; mr_base_w: int = 1
+    group_dim: int = 1; mr_col_pack: int = 1; mr_base_w: int = 1; mr_radices: tuple[int, ...] = (); mr_unsigned_dense: bool = False
 
 @dataclass(frozen=True)
 class ScaleApplyOp:
@@ -276,8 +276,21 @@ class _LowerBuilder:
             ])
             return sv
         if isinstance(expr, MixedRadixPack):
-            dn, rb, rv, dv, sv = f"{pfx}data", f"{pfx}rscale", self.next_ssa("mr_bits"), self.next_ssa("mr_deq"), self.next_ssa("mr_sc")
             cp, bw = max(1, int(expr.col_pack)), max(1, int(expr.base_w))
+            if not expr.carry_free_mma:
+                rads = tuple(int(r) for r in expr.effective_radices)
+                cb = int(expr.hw_w_bits)
+                dt, pk, bb = ("u8", "byte", 64) if cb <= 8 else (("u16", "u16", 128) if cb <= 16 else ("u32", "u32", 256))
+                dn, sb, rv, dv, sv = f"{pfx}data", f"{pfx}scale", self.next_ssa("mr_bits"), self.next_ssa("mr_deq"), self.next_ssa("mr_sc")
+                self.add_input(BufferSpec(dn, dt, "payload", bb, row_pack_stride=cp))
+                self.add_input(BufferSpec(sb, "f16", "scale", 2))
+                self.ops.extend([
+                    LoadBitsOp(rv, dn, cb, pk, 64, signed=False, stratum=pfx.rstrip("_")),
+                    DequantAtomOp(dv, rv, "MIXED_RADIX_I8", None, 0, 0, "f32", mr_col_pack=cp, mr_base_w=bw, mr_radices=rads, mr_unsigned_dense=True),
+                    ScaleApplyOp(sv, dv, sb, "fp16", 64),
+                ])
+                return sv
+            dn, rb, rv, dv, sv = f"{pfx}data", f"{pfx}rscale", self.next_ssa("mr_bits"), self.next_ssa("mr_deq"), self.next_ssa("mr_sc")
             self.add_input(BufferSpec(dn, "i8", "payload", 64, row_pack_stride=cp))
             self.add_input(BufferSpec(rb, "f32", "row_scale", 4))
             self.ops.extend([
@@ -958,6 +971,51 @@ class AirSsaBackend:
         if ak == "ZERO": out.append(f"  {va} = fadd fast float 0.000000e+00, 0.000000e+00\n  {vb} = fadd fast float 0.000000e+00, 0.000000e+00")
         elif ak == "NVFP4": out.append(_air_e2m1(sa, va, f"{q}_a") + "\n" + _air_e2m1(sb, vb, f"{q}_b"))
         elif ak == "MXFP8": out.append(_air_e4m3(sa, va, f"{q}_a") + "\n" + _air_e4m3(sb, vb, f"{q}_b"))
+        elif ak == "MIXED_RADIX_I8" and op.mr_unsigned_dense and op.mr_radices and self.row_var is not None:
+            rads = tuple(max(2, int(r)) for r in op.mr_radices)
+            mr_cp = len(rads)
+            # Branchless exact unsigned mixed-radix lane extraction: d_v = (u // stride_v) % rad_v - 0.5*(rad_v - 1)
+            def _udiv_const(src_v: str, d_val: int, dst_v: str, ttag: str) -> None:
+                if d_val <= 1:
+                    out.append(f"  {dst_v} = add i32 {src_v}, 0")
+                elif (d_val & (d_val - 1)) == 0:
+                    out.append(f"  {dst_v} = lshr i32 {src_v}, {d_val.bit_length() - 1}")
+                else:
+                    m_bar = ((1 << 32) + d_val - 1) // d_val
+                    out.append(f"  {dst_v} = tail call i32 @air.mul_hi.u.i32(i32 {src_v}, i32 {m_bar}) #11")
+            if (mr_cp & (mr_cp - 1)) == 0:
+                out.append(f"  %{q}_mrl = and i32 {self.row_var}, {mr_cp - 1}")
+            else:
+                _udiv_const(self.row_var, mr_cp, f"%{q}_mrq", f"{q}_mrq")
+                out.append(f"  %{q}_mrm = mul nuw i32 %{q}_mrq, {mr_cp}\n  %{q}_mrl = sub nuw i32 {self.row_var}, %{q}_mrm")
+            strides: list[int] = []
+            st_cur = 1
+            for rv_i in rads:
+                strides.append(st_cur)
+                st_cur *= rv_i
+            for i, s, v in ((0, sa, va), (1, sb, vb)):
+                acc_v = "0.000000e+00"
+                for lane, (rv_i, sv_i) in enumerate(zip(rads, strides)):
+                    _udiv_const(s, sv_i, f"%{q}_sh{i}_{lane}", f"{q}_sh{i}_{lane}")
+                    if lane == mr_cp - 1:
+                        dig_v = f"%{q}_sh{i}_{lane}"
+                    elif (rv_i & (rv_i - 1)) == 0:
+                        out.append(f"  %{q}_dg{i}_{lane} = and i32 %{q}_sh{i}_{lane}, {rv_i - 1}")
+                        dig_v = f"%{q}_dg{i}_{lane}"
+                    else:
+                        _udiv_const(f"%{q}_sh{i}_{lane}", rv_i, f"%{q}_dq{i}_{lane}", f"{q}_dq{i}_{lane}")
+                        out.append(f"  %{q}_dm{i}_{lane} = mul nuw i32 %{q}_dq{i}_{lane}, {rv_i}\n  %{q}_dg{i}_{lane} = sub nuw i32 %{q}_sh{i}_{lane}, %{q}_dm{i}_{lane}")
+                        dig_v = f"%{q}_dg{i}_{lane}"
+                    half_h = _air_f32_hex(0.5 * float(rv_i - 1))
+                    out.append(f"  %{q}_df{i}_{lane} = uitofp i32 {dig_v} to float\n  %{q}_dc{i}_{lane} = fsub fast float %{q}_df{i}_{lane}, {half_h}")
+                    if lane == 0:
+                        acc_v = f"%{q}_dc{i}_{lane}"
+                    else:
+                        dst_l = v if lane == mr_cp - 1 else f"%{q}_sel{i}_{lane}"
+                        out.append(f"  %{q}_eq{i}_{lane} = icmp eq i32 %{q}_mrl, {lane}\n  {dst_l} = select i1 %{q}_eq{i}_{lane}, float %{q}_dc{i}_{lane}, float {acc_v}")
+                        acc_v = dst_l
+                if mr_cp == 1:
+                    out.append(f"  {v} = fadd fast float {acc_v}, 0.000000e+00")
         elif ak == "MIXED_RADIX_I8" and int(op.mr_col_pack) > 1 and int(op.mr_base_w) > 1 and self.row_var is not None:
             mr_cp, mr_bw = int(op.mr_col_pack), int(op.mr_base_w)
             h_bw, h_inv = _air_f32_hex(float(mr_bw)), _air_f32_hex(1.0 / float(mr_bw))
@@ -1583,6 +1641,23 @@ class CudaBackend:
         if ak == "ZERO": out.append(f"    float {va} = 0.0f, {vb} = 0.0f;")
         elif ak == "NVFP4": out.append(f"    float {va} = fp4_e2m1_to_f32((uint8_t){sa}), {vb} = fp4_e2m1_to_f32((uint8_t){sb});")
         elif ak == "MXFP8": out.append(f"    float {va} = fp8_e4m3_to_f32((uint8_t){sa}), {vb} = fp8_e4m3_to_f32((uint8_t){sb});")
+        elif ak == "MIXED_RADIX_I8" and op.mr_unsigned_dense and op.mr_radices:
+            rads = tuple(max(2, int(r)) for r in op.mr_radices)
+            strides = []
+            st_c = 1
+            for rv_i in rads:
+                strides.append(st_c); st_c *= rv_i
+            rv_expr = getattr(self, "row_var", None) or "0u"
+            out.append(f"    uint32_t {q}_mrl = ((uint32_t)({rv_expr})) % {len(rads)}u;")
+            st_arr = ", ".join(f"{sv}u" for sv in strides)
+            rd_arr = ", ".join(f"{rv}u" for rv in rads)
+            hf_arr = ", ".join(f"{0.5 * float(rv - 1):.1f}f" for rv in rads)
+            out.append(
+                f"    constexpr uint32_t {q}_st[{len(rads)}] = {{{st_arr}}}, {q}_rd[{len(rads)}] = {{{rd_arr}}};\n"
+                f"    constexpr float {q}_hf[{len(rads)}] = {{{hf_arr}}};\n"
+                f"    float {va} = float(((uint32_t){sa} / {q}_st[{q}_mrl]) % {q}_rd[{q}_mrl]) - {q}_hf[{q}_mrl],\n"
+                f"          {vb} = float(((uint32_t){sb} / {q}_st[{q}_mrl]) % {q}_rd[{q}_mrl]) - {q}_hf[{q}_mrl];"
+            )
         elif ak in ("INT8", "MIXED_RADIX_I8"): out.append(f"    float {va} = float((int8_t){sa}), {vb} = float((int8_t){sb});")
         elif ak == "INT4": out.append(f"    float {va} = float(((int32_t)({sa} << 28u)) >> 28), {vb} = float(((int32_t)({sb} << 28u)) >> 28);")
         elif ak in ("INT4_ASYM", "LOG_RANGE"): out.append(f"    float {va} = float({sa}), {vb} = float({sb});")
@@ -2343,9 +2418,8 @@ def describe_transducer_footprint(
     fp8_requant_ops = (16.0 if (is_codec_fp8 and spec.lut_sram_bytes <= 0) else (8.0 if is_codec_fp8 else 0.0))
     dec_ops = 0.0 if is_direct else (spec.decode_alu_ops + fp8_requant_ops)
     uses_tg = not is_direct
-    if mr is not None:
-        if (n % (mr.col_pack * bn)) != 0 if is_apple else (n % max(1, mr.col_pack)) != 0:
-            return None
+    if mr is not None and not is_apple:
+        pass
     if uses_tg and is_apple_nax:
         if bk < 64 or (bk & (bk - 1)) != 0 or (k_lo % bk) != 0:
             return None
@@ -2381,6 +2455,10 @@ def describe_transducer_footprint(
             else:
                 acc_mult = (1 + mr.row_pack * mr.col_pack) if (mr is not None and (len(spec.mr_strata) > 1 or 0 < spec.acc_guard_k < k_lo)) else 1
             mr_epi_extra = (4 * mr.row_pack * mr.col_pack) if mr is not None else 0
+            if mr is not None and (bm * bn) > 8192:
+                return None
+            if acc_mult >= 5 and (c_regs * acc_mult) > 64:
+                return None
             if acc_mult >= 3 and (c_regs * acc_mult) > 128 and (bm > 64 or bn > 64):
                 return None
             est_regs = min(cu.max_regs_per_thread + 64, max(c_regs * acc_mult + mr_epi_extra + frame_regs + decode_vregs, c_regs + d_regs + frame_regs))

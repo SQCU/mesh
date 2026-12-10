@@ -987,6 +987,10 @@ def _build_tile_program_for_node(spec: _NodeSpec, in_state: PhysicalEdgeRepr, ou
         prog = lift_contract_to_tile_ir(ec_built, out_domain=o_dom, epilogue_ops=epilogue_ops, attrs=c_attrs)
         extra_meta: dict[str, Any] = {"antithetic_basis": ant_basis}
         if in_state.is_fwht64 or out_state.is_fwht64 or spec.w_is_had: extra_meta["ortho_wrap"] = OrthoWrap(ant_basis, _codec_leaf(out_state.codec))
+        if out_state.is_radix_packed:
+            extra_meta["out_radix_pack"] = out_state.radix_pack
+            extra_meta["out_q_a_max"] = int(out_state.q_max)
+            extra_meta["scale_mode"] = "per_row"
         return _apply_preserved_program_fields(dc_replace(prog, weight_codec=eff_wc if eff_wc is not None else prog.weight_codec), spec, in_state, extra_meta=extra_meta)
     if isinstance(op, TransferOp):
         return _build_transfer_tile_program(spec, in_state, out_state)
@@ -1317,8 +1321,14 @@ def _feasible_output_states(spec: _NodeSpec, in_state: PhysicalEdgeRepr, candida
     if isinstance(op, ScanOp) and not op.is_matrix_scan: return (in_state,) if (in_state.is_fwht64 and not in_state.is_quantized) else (default_id_out,)
     if isinstance(op, ContractOp):
         base_out = STD_F32_STATE if spec.out_is_f32 else STD_BF16_STATE
-        had_outs = [s for s in candidates if s.is_fwht64 and s.is_bf16 and not s.has_row_scale and isinstance(s.gauge, UnitGauge) and not s.is_radix_packed and not s.has_outlier_split]
-        return tuple(dict.fromkeys([base_out, *had_outs])) if spec.w_is_had else (base_out,)
+        had_outs = [s for s in candidates if s.is_fwht64 and s.is_bf16 and not s.has_row_scale and isinstance(s.gauge, UnitGauge) and not s.is_radix_packed and not s.has_outlier_split] if spec.w_is_had else []
+        mr_outs = [
+            s for s in candidates
+            if s.is_radix_packed and s.is_i8 and s.has_row_scale and not s.has_outlier_split
+            and s.radix_pack[0] == spec.w_radix_pack[0]
+            and (s.is_fwht64 if spec.w_is_had else s.is_identity_basis)
+        ] if (spec.w_radix_pack[0] > 1 and not spec.out_is_f32) else []
+        return tuple(dict.fromkeys([base_out, *had_outs, *mr_outs]))
     if spec.producer_supports_fused_epilogue:
         can_stream_ext = _supports_stream_ext(op)
         allow_diag = bool(spec.shared_gauge_group)
@@ -1387,26 +1397,6 @@ def _spec_with_weight_codec(sp: _NodeSpec, wc: CodecExpr | None, node: NodeArch)
     return dc_replace(sp, w_is_had=w_had, w_is_f32=w_f32, w_is_zero=w_zero, weight_codec=wc, eff_weight_codec=wc, weight_b_domain=w_bdom, w_outlier_split_k=w_osplit, w_radix_pack=w_rp, w_q_a_max=w_qa)
 
 
-def _codec_is_native_lowerable(wc: CodecExpr, k_dim: int, n_dim: int, node: NodeArch) -> bool:
-    if any(isinstance(sub, SubspaceSplitSum) or (isinstance(sub, ResidualCode) and int(sub.rank_r) > 0) for sub in wc.walk()):
-        return False
-    if any(isinstance(sub, DiagonalGauge) and not sub.folded_into_norm for sub in wc.walk()):
-        return False
-    if any(isinstance(sub, SparseOutlierSplit) and int(sub.k_outliers) > 0 for sub in wc.walk()):
-        return False
-    if any(isinstance(sub, StreamLutCode) and (int(sub.group_dim) > 1 or int(sub.stages) > 1 or sub.lattice_coset or sub.entropy_wrap) for sub in wc.walk()):
-        return False
-    if any(isinstance(sub, MixedRadixPack) and not sub.carry_free_mma for sub in wc.walk()):
-        return False
-    w_had = _weight_codec_is_hadamard(wc)
-    ts = lower_codec_to_transducer(wc, k_dim, node, skip_fwht=w_had)
-    if not any(cd in _CODOMAIN_TO_HW_OPERAND and node.supports_mma(_CODOMAIN_TO_HW_OPERAND[cd]) for cd in ts.legal_codomains):
-        return False
-    if ts.radix_spec is not None and (n_dim % max(1, int(ts.radix_spec.col_pack))) != 0:
-        return False
-    return True
-
-
 def _weight_codec_candidates_for_node(
     sp: _NodeSpec, ir_graph: MeshIRGraph, node: NodeArch, *,
     error_budget: ErrorBudget | None,
@@ -1428,7 +1418,6 @@ def _weight_codec_candidates_for_node(
     min_snr_op = -20.0 * math.log10(max(1e-12, max_rmse_op))
     pts = solve_compositional_codec_dp(
         node, m=sp.m, n=sp.n, k=sp.k, depth_L=max(1, n_contracts), depth_idx=sp.layer_idx,
-        candidate_filter=lambda ex: _codec_is_native_lowerable(ex, sp.k, sp.n, node),
     )
     feas = [
         pt for pt in pts
@@ -1480,8 +1469,10 @@ def solve_graph_lowering_plan(
                     os_base = OrthoWrap(RAD_FWHT64_BASIS, os_atom) if sp_w.w_is_had else os_atom
                     if (os_st := PhysicalEdgeRepr.from_codec(os_base, row_scaled=True, q_max=os_qm, hi_k=sp_w.w_outlier_split_k)) not in cands:
                         cands.append(os_st)
-            if sp_w.w_radix_pack != (1, 1) and (rp_st := PhysicalEdgeRepr.from_codec(ATOM_INT8, radix_pack=sp_w.w_radix_pack, q_max=sp_w.w_q_a_max, hi_k=sp_w.w_outlier_split_k)) not in cands:
-                cands.append(rp_st)
+            if sp_w.w_radix_pack != (1, 1):
+                rp_base = OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT8) if sp_w.w_is_had else ATOM_INT8
+                if (rp_st := PhysicalEdgeRepr.from_codec(rp_base, radix_pack=sp_w.w_radix_pack, q_max=sp_w.w_q_a_max, hi_k=sp_w.w_outlier_split_k)) not in cands:
+                    cands.append(rp_st)
             if sp_w.w_radix_pack == (1, 1) and sp_w.w_q_a_max < 127:
                 qa_base = OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT6) if sp_w.w_is_had else ATOM_INT6
                 if (qa_st := PhysicalEdgeRepr.from_codec(qa_base, row_scaled=True, q_max=sp_w.w_q_a_max, hi_k=sp_w.w_outlier_split_k)) not in cands:
@@ -2242,6 +2233,7 @@ def solve_dag_execution_schedule(
     stream_has_prev: set[int] = set()
     prev_live_op: dict[int, str] = {}
     overlaps = 0
+    tx_lane_rr = 0
     for op in final_ops:
         if op.op_id in absorbed:
             host_id = absorbed[op.op_id]
@@ -2253,7 +2245,16 @@ def solve_dag_execution_schedule(
             continue
         op_ad = dict(op.attrs)
         tp_md = dict(op.tile_program.metadata) if op.tile_program is not None else {}
-        sid = max(0, int(op_ad.get("stream_id", tp_md.get("stream_id", 0)) or 0))
+        explicit_sid = op_ad.get("stream_id", tp_md.get("stream_id", None))
+        is_tx_op = isinstance(_solved_op_tile_op(op), TransferOp)
+        if explicit_sid is not None:
+            sid = max(0, int(explicit_sid))
+        elif is_tx_op and world_size > 1:
+            # Place multi-rank fabric transfers on dedicated async transport lanes so compute overlaps tile transfers
+            sid = 1 + (tx_lane_rr % 2)
+            tx_lane_rr += 1
+        else:
+            sid = 0
         if (ef := fusions.get(op.op_id)) is not None:
             op_r = tuple(e for e in (*op.in_edges, ef.res_in_edge, ef.norm_gamma_edge, *op.scratch_ids) if e)
             op_w = tuple(e for e in (ef.out_edge, ef.res_out_edge if ef.emit_res_out else None, *op.scratch_ids) if e)
@@ -2271,12 +2272,22 @@ def solve_dag_execution_schedule(
             if sy.is_cross_engine:
                 cross_eng = True
         self_sync = False
-        if world_size > 1 and isinstance(_solved_op_tile_op(op), TransferOp):
+        if world_size > 1 and is_tx_op:
             fused_pid = ledger.get("direct_ring_publish", op.op_id)
             cex = ledger.get("collective_execution", op.op_id)
             is_chained = ledger.get("chained_transfer", op.op_id) is not None
-            if isinstance(fused_pid, str) and prev_live_op.get(sid) == fused_pid and (not is_chained) and cex is not None and int(getattr(cex, "strip_count", 1) or 1) > 1 and str(getattr(cex, "collective_kind", "")).lower() == "allreduce":
+            if (
+                isinstance(fused_pid, str)
+                and (prev_live_op.get(0) == fused_pid or prev_live_op.get(sid) == fused_pid)
+                and (not is_chained)
+                and cex is not None
+                and int(getattr(cex, "strip_count", 1) or 1) > 1
+                and str(getattr(cex, "collective_kind", "")).lower() in ("allreduce", "reducescatter", "allgather", "p2p", "all_to_all")
+            ):
                 self_sync = True
+                # Producer fused strip-publish signals RX directly; avoid redundant full-stream join wait
+                if (ps_f := op_stream.get(fused_pid)) is not None and ps_f in waits:
+                    waits.remove(ps_f)
         ar = active_r.setdefault(sid, set())
         aw = active_w.setdefault(sid, set())
         er_s, ew_s = set(op_r), set(op_w)
@@ -2879,11 +2890,12 @@ def compile_to_solved_tile_graph(
         out_names_list = list(raw_out_names)
         for onm in raw_out_names:
             osh, oel = _infer_edge_shape_and_elems(onm, mg.values, sp)
-            pk_sh, pk_el = _packed_shape(osh, oel, int(eo.radix_pack[0]) if _supports_stream_ext(sp.op) else 1)
+            can_pack_out = _supports_stream_ext(sp.op) or (isinstance(sp.op, ContractOp) and eo.is_radix_packed)
+            pk_sh, pk_el = _packed_shape(osh, oel, int(eo.radix_pack[0]) if can_pack_out else 1)
             ov = mg.values.get(onm)
             eff_edge_st = _infer_external_value_state(ov) if (isinstance(sp.op, IndexMapOp) and ov is not None) else eo
             _reg_edge(onm, pk_sh, pk_el, eff_edge_st, sp.node_id, est_idx[u])
-            if len(eff_edge_st.streams) > 1 and (_supports_stream_ext(sp.op) or isinstance(sp.op, TransferOp)):
+            if len(eff_edge_st.streams) > 1 and (can_pack_out or isinstance(sp.op, TransferOp)):
                 out_names_list.extend(_register_sideband_streams(onm, eff_edge_st, osh, oel, sp.node_id, est_idx[u]))
         out_names = tuple(out_names_list)
 

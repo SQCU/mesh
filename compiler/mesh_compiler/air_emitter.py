@@ -1046,7 +1046,12 @@ def _emit_nax_pipelined_tg_strata(
                     continue
                 if sp.role == "row_scale":
                     gep_lines.append(f"  %{utag}_p_{sp.name} = getelementptr inbounds {ir_ty}, {ir_ty} addrspace(1)* %{anm}, i64 %{utag}_nr64")
-                elif sp.role in ("lut", "global_scale", "diag"):
+                elif sp.role == "diag":
+                    gep_lines.append(
+                        f"  %{utag}_{sp.name}_o = shl nuw i64 %{utag}_kb64, 6\n"
+                        f"  %{utag}_p_{sp.name} = getelementptr inbounds {ir_ty}, {ir_ty} addrspace(1)* %{anm}, i64 %{utag}_{sp.name}_o"
+                    )
+                elif sp.role in ("lut", "global_scale"):
                     gep_lines.append(f"  %{utag}_p_{sp.name} = getelementptr inbounds {ir_ty}, {ir_ty} addrspace(1)* %{anm}, i64 0")
                 elif int(getattr(sp, "row_pack_stride", 1)) > 1:
                     rps = int(sp.row_pack_stride)
@@ -1276,6 +1281,7 @@ class AirModuleBuilder:
         codebook_cfg: Optional[Tuple[int, int]] = None,
         ozaki_cfg: Optional[Tuple[Any, ...]] = None,
         mr_unsigned: bool = False,
+        out_radix_pack: Tuple[int, int] = (1, 1),
     ) -> AirKernelSpec:
         """Single parametric NAX GEMM transducer (direct HW MMA, CodecMicroIR TG, MR, codebook-space, & Ozaki CRT)."""
         from .codec_micro_ir import ScaleApplyOp, _micro_needs_i8_blk_scale, compute_apple_nax_sram_layout
@@ -1743,8 +1749,8 @@ class AirModuleBuilder:
         k_hi_i, k_lo = int(k_hi), int(K) - int(k_hi)
         if k_hi_i < 0 or k_lo <= 0 or (k_hi_i > 0 and (k_hi_i % 16) != 0):
             raise ValueError(f"Invalid K-stratum geometry K={K}, k_hi={k_hi_i}, k_lo={k_lo}")
-        if is_mr and (N % LN != 0 or has_tg_micro or not is_i8):
-            raise ValueError(f"Mixed-radix pack_mode={pack_mode!r} requires direct i8 mode and N % {LN} == 0, got N={N}")
+        if is_mr and (has_tg_micro or not is_i8):
+            raise ValueError(f"Mixed-radix pack_mode={pack_mode!r} requires direct i8 mode, got atom_a={atom_a!r}, has_tg_micro={has_tg_micro}")
         smb = int(skip_mask_block)
         if smb < 0 or (smb > 0 and ((smb & (smb - 1)) != 0 or smb < 16 or (k_lo % smb) != 0)):
             raise ValueError(f"Invalid skip_mask_block={smb} for k_lo={k_lo} (must be 0 or power-of-two >= 16 dividing k_lo)")
@@ -1858,7 +1864,12 @@ class AirModuleBuilder:
                     dyn_args_list.append(("buf_r", "float", g_arg))
             else:
                 dyn_args_list += [("buf_r", "float", bnm["sA"]), ("buf_r", "float", bnm["sW"])]
-        dyn_args_list.append(("buf_rw", "bfloat", bnm["O"]))
+        out_rp_ra, out_rp_ba = int(out_radix_pack[0]), int(out_radix_pack[1])
+        use_mr_out_pack = is_mr and (out_rp_ra > 1) and (out_rp_ra == row_pack) and (not pub_mode) and (not accum_out)
+        if use_mr_out_pack:
+            dyn_args_list += [("buf_rw", "i8", bnm["O"]), ("buf_w", "float", "SY")]
+        else:
+            dyn_args_list.append(("buf_rw", "bfloat", bnm["O"]))
         if smb > 0:
             dyn_args_list.append(("buf_r", "i64", "K_MASK"))
         if sparse_tiles:
@@ -1975,8 +1986,17 @@ class AirModuleBuilder:
             )
             clamp_ir = _emit_clamp_ext(int(M_exact), N, LM, LN, m_var="%em", n_var="%en", lt_m="%lt_m", lt_n="%lt_n", row0=lrow_v, col0=lcol_v) if (pred and M_exact is not None) else f"  %em = add nuw i32 0, {LM}\n  %en = add nuw i32 0, {LN}\n"
         pred_n = sparse_tiles or (((N - n_col_offset) % LN) != 0)
+        if pred_n and col_pack > 1 and not sparse_tiles:
+            n_phys_tot = (int(N) + col_pack - 1) // col_pack
+            clamp_ir += (
+                f"  %rem_np = sub nuw i32 {n_phys_tot}, %col0\n"
+                f"  %lt_np = icmp ult i32 %rem_np, {BN}\n"
+                f"  %en_p = select i1 %lt_np, i32 %rem_np, i32 {BN}\n"
+            )
+            ext_n_lo = "%en_p"
+        else:
+            ext_n_lo = "%en" if (pred_n and col_pack == 1) else str(BN)
         ext_m_lo = "%em" if (pred and row_pack == 1) else str(BM)
-        ext_n_lo = "%en" if (pred_n and col_pack == 1) else str(BN)
         ext_m_hi, ext_n_hi = ("%em" if pred else str(LM)), ("%en" if pred_n else str(LN))
         tok_init_ir = _emit_sparse_tok_preload(LM, "%TOKEN_INDICES", sm_tok, lrow_v, ext_m_hi, max_wg) if sparse_gather_a else ""
         scale_init_ir = (
@@ -2418,8 +2438,84 @@ class AirModuleBuilder:
                 else:
                     mr_ir.append(f"  %pre_{t} = fadd fast float %lo{t}, 0.000000e+00\n")
                 ef_ir, ef_v = _epi_fin(f"%pre_{t}", f"mr{t}")
-                mr_ir.append(f"{ef_ir}  %bf{t} = fptrunc float {ef_v} to bfloat\n")
-            if vec_pub and strided_f32:
+                if use_mr_out_pack:
+                    mr_ir.append(ef_ir)
+                else:
+                    mr_ir.append(f"{ef_ir}  %bf{t} = fptrunc float {ef_v} to bfloat\n")
+            if use_mr_out_pack:
+                # Homomorphic chained mixed-radix epilogue: quantize row_pack paired rows in registers
+                # directly to radix-packed i8 + row-scale SY with ZERO BF16 DRAM round-trip and ZERO seams!
+                rms_k_hex = _f32_llvm_hex(0.7 * math.sqrt(max(1.0, float(K) * 0.33)))
+                sc_mul_hex = _f32_llvm_hex(1.743)
+                eps_hex = _f32_llvm_hex(1e-6)
+                sw_ref_buf = eff_mr_strata[0][3] if multi_mr else bnm["sW"]
+                mr_ir.append(
+                    f"  %orp_sw0 = load float, float addrspace(1)* %{sw_ref_buf}, align 4\n"
+                    f"  %orp_swa = call fast float @air.fast_fabs.f32(float %orp_sw0) #11\n"
+                    f"  %orp_ksc = fmul fast float %orp_swa, {rms_k_hex}\n"
+                )
+                for u in range(row_pack):
+                    mr_ir.append(
+                        f"  %orp_t0_{u} = fmul fast float %sx{u}, %orp_ksc\n"
+                        f"  %orp_tg_{u} = fcmp ogt float %orp_t0_{u}, {eps_hex}\n"
+                        f"  %orp_t_{u} = select i1 %orp_tg_{u}, float %orp_t0_{u}, float {eps_hex}\n"
+                        f"  %orp_nt_{u} = fneg fast float %orp_t_{u}\n"
+                    )
+                if pred:
+                    mr_ir.append(f"  %mr_ok = icmp ult i32 %lr, {ext_m_lo}\n  br i1 %mr_ok, label %epi_st, label %epi_latch\nepi_st:\n")
+                mr_ir.append(
+                    f"  %orp_pr = add nuw i32 %row0, %lr\n  %orp_pr64 = zext i32 %orp_pr to i64\n"
+                    f"  %orp_ro = mul nuw i64 %orp_pr64, {N}\n"
+                    f"  %orp_gc0 = add nuw i32 {out_col_v}, %lc_b\n"
+                )
+                for v in range(col_pack):
+                    pk_acc = None
+                    w_pow = 1
+                    for u in range(row_pack):
+                        lt = f"{u}{v}"
+                        mr_ir.append(
+                            f"  %orp_gt_{lt} = fcmp ogt float %mr{lt}_fin, %orp_t_{u}\n"
+                            f"  %orp_lt_{lt} = fcmp olt float %mr{lt}_fin, %orp_nt_{u}\n"
+                            f"  %orp_qm_{lt} = select i1 %orp_lt_{lt}, i32 -1, i32 0\n"
+                            f"  %orp_q_{lt} = select i1 %orp_gt_{lt}, i32 1, i32 %orp_qm_{lt}\n"
+                        )
+                        if w_pow == 1:
+                            term_v = f"%orp_q_{lt}"
+                        else:
+                            mr_ir.append(f"  %orp_qt_{lt} = mul nsw i32 %orp_q_{lt}, {w_pow}\n")
+                            term_v = f"%orp_qt_{lt}"
+                        if pk_acc is None:
+                            pk_acc = term_v
+                        else:
+                            mr_ir.append(f"  %orp_pk_{u}_{v} = add nsw i32 {pk_acc}, {term_v}\n")
+                            pk_acc = f"%orp_pk_{u}_{v}"
+                        w_pow *= out_rp_ba
+                    assert pk_acc is not None
+                    mr_ir.append(
+                        f"  %orp_b_{v} = trunc i32 {pk_acc} to i8\n"
+                        f"  %orp_gc_{v} = add nuw i32 %orp_gc0, {v}\n"
+                    )
+                    if pred_n:
+                        mr_ir.append(f"  %orp_cok_{v} = icmp ult i32 %orp_gc_{v}, {N}\n  br i1 %orp_cok_{v}, label %orp_st_{v}, label %orp_dn_{v}\norp_st_{v}:\n")
+                    mr_ir.append(
+                        f"  %orp_gc64_{v} = zext i32 %orp_gc_{v} to i64\n"
+                        f"  %orp_idx_{v} = add nuw i64 %orp_ro, %orp_gc64_{v}\n"
+                        f"  %orp_ep_{v} = getelementptr inbounds i8, i8 addrspace(1)* %{bnm['O']}, i64 %orp_idx_{v}\n"
+                        f"  store i8 %orp_b_{v}, i8 addrspace(1)* %orp_ep_{v}, align 1\n"
+                    )
+                    if pred_n:
+                        mr_ir.append(f"  br label %orp_dn_{v}\norp_dn_{v}:\n")
+                # Emit row-scale SY once per physical row (gc0 == 0)
+                mr_ir.append("  %orp_wsc = icmp eq i32 %orp_gc0, 0\n  br i1 %orp_wsc, label %orp_sc_st, label %orp_sc_dn\norp_sc_st:\n")
+                for u in range(row_pack):
+                    mr_ir.append(
+                        f"  %orp_sy_{u} = fmul fast float %orp_t_{u}, {sc_mul_hex}\n"
+                        f"  %orp_lr_{u} = add nuw i64 {lrow64}, %lr64_{u}\n"
+                        f"  %orp_syp_{u} = getelementptr inbounds float, float addrspace(1)* %SY, i64 %orp_lr_{u}\n"
+                        f"  store float %orp_sy_{u}, float addrspace(1)* %orp_syp_{u}, align 4\n"
+                    )
+                mr_ir.append("  br label %orp_sc_dn\norp_sc_dn:\n")
+            elif vec_pub and strided_f32:
                 for t, *_ in lane_specs:
                     mr_ir.append(f"  %pub_sp_{t} = bitcast float addrspace(3)* %smp_{t} to bfloat addrspace(3)*\n  store bfloat %bf{t}, bfloat addrspace(3)* %pub_sp_{t}, align 2\n")
             elif use_pair_i32:
@@ -2454,7 +2550,15 @@ class AirModuleBuilder:
                         idx_v = "%y0_idx" if off_el == 0 else f"%y{pi}_idx"
                         if off_el > 0:
                             mr_ir.append(f"  {idx_v} = add nuw i64 %y0_idx, {off_el}\n")
-                        mr_ir.append(f"  %y{pi}_ep = getelementptr inbounds bfloat, bfloat addrspace(1)* %{bnm['O']}, i64 {idx_v}\n{_mr_st32(f'%{pkv}', f'%y{pi}_ep', f'y{pi}')}")
+                        if pred_n:
+                            mr_ir.append(
+                                f"  %yc_{pi} = add nuw i32 %gc, {2 * vp + 1}\n  %ycok_{pi} = icmp ult i32 %yc_{pi}, {N}\n"
+                                f"  br i1 %ycok_{pi}, label %yp_st_{pi}, label %yp_dn_{pi}\nyp_st_{pi}:\n"
+                                f"  %y{pi}_ep = getelementptr inbounds bfloat, bfloat addrspace(1)* %{bnm['O']}, i64 {idx_v}\n{_mr_st32(f'%{pkv}', f'%y{pi}_ep', f'y{pi}')}"
+                                f"  br label %yp_dn_{pi}\nyp_dn_{pi}:\n"
+                            )
+                        else:
+                            mr_ir.append(f"  %y{pi}_ep = getelementptr inbounds bfloat, bfloat addrspace(1)* %{bnm['O']}, i64 {idx_v}\n{_mr_st32(f'%{pkv}', f'%y{pi}_ep', f'y{pi}')}")
             elif vec_pub:
                 for t, u, v, r64, c64, *_ in lane_specs:
                     mr_ir.append(f"  %ps_ro_{t} = mul nuw i64 {r64}, {LN}\n  %ps_si_{t} = add nuw i64 %ps_ro_{t}, {c64}\n  %ps_sp_{t} = getelementptr inbounds bfloat, bfloat addrspace(3)* %sm_pub_base, i64 %ps_si_{t}\n  store bfloat %bf{t}, bfloat addrspace(3)* %ps_sp_{t}, align 2\n")
@@ -2462,11 +2566,16 @@ class AirModuleBuilder:
                 pguard_mr = f"  %mr_ok = icmp ult i32 %lr, {ext_m_lo}\n  br i1 %mr_ok, label %epi_st, label %epi_latch\nepi_st:\n" if pred else ""
                 mr_ir.append(pguard_mr)
                 for t, u, v, r64, c64, *_ in lane_specs:
-                    mr_ir.append(f"  %gr_{t} = add nuw i64 {lrow64}, {r64}\n  %gc_{t} = add nuw i64 {out_col64}, {c64}\n  %yr_{t} = mul nuw i64 %gr_{t}, {N}\n  %yi_{t} = add nuw i64 %yr_{t}, %gc_{t}\n  %yp_{t} = getelementptr inbounds bfloat, bfloat addrspace(1)* %{bnm['O']}, i64 %yi_{t}\n")
+                    mr_ir.append(f"  %gr_{t} = add nuw i64 {lrow64}, {r64}\n  %gc_{t} = add nuw i64 {out_col64}, {c64}\n")
+                    if pred_n:
+                        mr_ir.append(f"  %gcn_{t} = icmp ult i64 %gc_{t}, {N}\n  br i1 %gcn_{t}, label %ms_do_{t}, label %ms_dn_{t}\nms_do_{t}:\n")
+                    mr_ir.append(f"  %yr_{t} = mul nuw i64 %gr_{t}, {N}\n  %yi_{t} = add nuw i64 %yr_{t}, %gc_{t}\n  %yp_{t} = getelementptr inbounds bfloat, bfloat addrspace(1)* %{bnm['O']}, i64 %yi_{t}\n")
                     if pub_mode:
                         mr_ir.append(f"  %bi_{t} = bitcast bfloat %bf{t} to i16\n  %ypi_{t} = bitcast bfloat addrspace(1)* %yp_{t} to i16 addrspace(1)*\n  call void @air.store.system_coherent.volatile.i16.p1i16(i16 %bi_{t}, i16 addrspace(1)* noundef align 2 %ypi_{t}) #9\n")
                     else:
                         mr_ir.append(f"  store bfloat %bf{t}, bfloat addrspace(1)* %yp_{t}, align 2\n")
+                    if pred_n:
+                        mr_ir.append(f"  br label %ms_dn_{t}\nms_dn_{t}:\n")
             epi_body = "".join(mr_ir)
 
         eff_sc = sync_contract if sync_contract is not None else getattr(plan, "sync_contract", None)

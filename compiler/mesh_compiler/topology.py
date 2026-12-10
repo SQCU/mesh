@@ -21,7 +21,13 @@ class TopologyGraph:
         self.links = tuple(links)
         self.adj: dict[object, dict[object, DirectedLink]] = {u: {} for u in self.nodes}
         for lk in self.links:
-            self.adj.setdefault(lk.src, {})[lk.dst] = lk
+            prev = self.adj.setdefault(lk.src, {}).get(lk.dst)
+            if prev is None:
+                self.adj[lk.src][lk.dst] = lk
+            else:
+                self.adj[lk.src][lk.dst] = DirectedLink(
+                    lk.src, lk.dst, prev.cables + lk.cables, prev.rate_gbs + lk.rate_gbs, min(prev.latency_us, lk.latency_us),
+                )
             self.adj.setdefault(lk.dst, {})
 
     @classmethod
@@ -92,7 +98,7 @@ class TopologyGraph:
         return sum(vals) / len(vals) if vals else 0.0
 
     def egress_capacity(self, u) -> float:
-        return sum(lk.rate_gbs for lk in self.adj.get(u, {}).values())
+        return sum(lk.rate_gbs for lk in self.links if lk.src == u)
 
     def ingress_capacity(self, u) -> float:
         return sum(lk.rate_gbs for lk in self.links if lk.dst == u)

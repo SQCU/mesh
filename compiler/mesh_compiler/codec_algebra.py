@@ -483,6 +483,8 @@ def synthesize_dense_radix_configs(
     # 2. Heterogeneous mixed-radix lane tuples (B_0, ..., B_{P-1}) with prod(B_i) <= 2^C for skewed-variance lanes
     if include_heterogeneous:
         for cb, radices in (
+            (8, (3, 3, 7)),
+            (8, (4, 4, 8)),
             (8, (3, 5, 17)),
             (8, (5, 7, 7)),
             (8, (3, 3, 5, 5)),
@@ -894,6 +896,11 @@ def _leaf_moments(expr: CodecExpr, *, tensor_moments: TensorMoments | None = Non
         else:
             q_lvl = max(1.0, float(expr.q_w_max))
             eps = min(1.0, _tm(inside_basis, inside_sparse_k) / (4.0 * q_lvl * q_lvl))
+        if expr.carry_free_mma:
+            pr2_ov = tensor_moments.lookup(rotated=inside_basis, k_outliers=inside_sparse_k)[0] if tensor_moments is not None else 1.0
+            p_ov = expr.radix_spec.overflow_prob(peak_to_rms2=pr2_ov)
+            if p_ov > 0.0:
+                eps = min(1.0, eps + 4.0 * p_ov)
         return (0.0, eps, 0.0, 0.0)
     if isinstance(expr, DiagonalGauge):
         unw_in = unwrap_codec_transforms(expr.inner)
@@ -1431,12 +1438,19 @@ def parse_codec_expr(name: str, bits_per_elem: float = -1.0, basis: str = "") ->
         if not (rp_s.isdigit() and cp_s.isdigit()):
             raise ValueError(f"Invalid mixed-radix codec specification: {name!r}")
         ra_i, rw_i = int(rp_s), int(cp_s)
+        kw_override: int | None = None
+        if mr_tail.startswith("kw") and "_" in mr_tail:
+            kw_tok, mr_tail_rest = mr_tail.split("_", 1)
+            if kw_tok[2:].isdigit() and int(kw_tok[2:]) > 0:
+                kw_override = int(kw_tok[2:])
+                mr_tail = mr_tail_rest
         best_rsp: RadixSpec | None = None
         qw_qa_sched = ((1, 5), (1, 7), (2, 3), (1, 3), (1, 1)) if (ra_i == 1 and rw_i == 2) else ((1, 3), (1, 1))
+        kw_pool = (kw_override,) if kw_override is not None else (32, 64, 128, 256, 512, 16)
         for qw_cand, qa_cand in qw_qa_sched:
             cands_r = [
-                sp for sp in synthesize_radix_configs(q_a_max=qa_cand, q_w_max=qw_cand, hw_a_bits=8, hw_w_bits=8, k_windows=(32, 64, 128, 256, 512, 16), unsigned_intra_block=is_umr)
-                if sp.row_pack == ra_i and sp.col_pack == rw_i and (sp.k_window >= 32 or ra_i > 1)
+                sp for sp in synthesize_radix_configs(q_a_max=qa_cand, q_w_max=qw_cand, hw_a_bits=8, hw_w_bits=8, k_windows=kw_pool, unsigned_intra_block=is_umr)
+                if sp.row_pack == ra_i and sp.col_pack == rw_i and (kw_override is not None or sp.k_window >= 32 or ra_i > 1)
             ]
             if cands_r:
                 ok_r = [sp for sp in cands_r if sp.overflow_prob(peak_to_rms2=9.0) <= 0.005]
@@ -1451,11 +1465,11 @@ def parse_codec_expr(name: str, bits_per_elem: float = -1.0, basis: str = "") ->
         if best_rsp is not None:
             core = MixedRadixPack(
                 inner_c, row_pack=best_rsp.row_pack, col_pack=best_rsp.col_pack,
-                base_a=best_rsp.base_a, base_w=best_rsp.base_w, k_window=best_rsp.k_window,
+                base_a=best_rsp.base_a, base_w=best_rsp.base_w, k_window=(kw_override if kw_override is not None else best_rsp.k_window),
                 q_a_max=best_rsp.q_a_max, q_w_max=best_rsp.q_w_max, unsigned_intra_block=is_umr,
             )
         else:
-            core = MixedRadixPack(inner_c, row_pack=ra_i, col_pack=rw_i, unsigned_intra_block=is_umr)
+            core = MixedRadixPack(inner_c, row_pack=ra_i, col_pack=rw_i, k_window=(kw_override or 64), unsigned_intra_block=is_umr)
     elif "int4" in key or "had4" in key or key == "i4": core = ATOM_INT4
     elif "int6" in key or "had6" in key or key == "i6": core = ATOM_INT6
     elif "int8" in key or "had8" in key or "raw_u8" in key or key == "i8": core = ATOM_INT8
@@ -2208,7 +2222,7 @@ def _enumerate_single_stratum_polycodecs(
             cands.append(OrthoWrap(basis, ResidualCode(lv, lv, 0, nt, kt, True)))
         elif isinstance(lv, CodecAtom) and lv.kind == AtomKind.BF16:
             cands.append(_g(ResidualCode(lv, ATOM_INT8, 0, nt, kt, not is_link)))
-        elif isinstance(lv, MixedRadixPack) and not lv.carry_free_mma and not lv.lane_radices and lv_bpe <= 5.75:
+        elif isinstance(lv, MixedRadixPack) and not lv.carry_free_mma and lv_bpe <= 5.75:
             cands.append(_g(OrthoWrap(basis, ResidualCode(lv, lut2_g64, 0, nt, kt, True))))
         elif isinstance(lv, MixedRadixPack) and lv.carry_free_mma and lv.radix_spec.overflow_prob(peak_to_rms2=pr2_post_sp) < 0.85:
             mr_res = _g(OrthoWrap(basis, ResidualCode(lv, lv, 0, nt, kt, True)))
@@ -2225,7 +2239,7 @@ def _enumerate_single_stratum_polycodecs(
             elif (
                 (isinstance(lv, CodecAtom) and lv.kind in (AtomKind.INT4, AtomKind.INT4_ASYM, AtomKind.LUT4_16, AtomKind.INT6))
                 or (lv == rvq2_2b)
-                or (isinstance(lv, MixedRadixPack) and not lv.carry_free_mma and not lv.lane_radices and 2.5 <= lv_bpe <= 6.8)
+                or (isinstance(lv, MixedRadixPack) and not lv.carry_free_mma and 2.5 <= lv_bpe <= 6.8)
                 or (isinstance(lv, MixedRadixPack) and lv.carry_free_mma and lv.radix_spec.overflow_prob(peak_to_rms2=pr2_post_sp) < 0.85)
             ):
                 wrapped_bases.append(_g(OrthoWrap(basis, lv)))

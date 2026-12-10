@@ -414,10 +414,34 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
         stages = tuple(getattr(cex, "stages", ()) or ()) if cex is not None else ()
         st_axis = str(getattr(stages[0], "strip_axis", "row") or "row") if stages else "row"
         ch_pairs = tuple((int(st.stage_idx), int(st.chain_to_stage)) for st in stages if int(getattr(st, "chain_to_stage", -1)) >= 0)
-        descs.append(_make_op_desc(SM120_GRAPH_OP_TILE_PUBLISH, flags=pack_sm120_tile_publish_op_flags(wire_codec=cid, index_mode=SM120_TILE_IDX_CONTIG, vc_id=vc & 0xFF, stream_lane=lane, explicit_join=False), in_slots=[in_s], out_slots=[out_s], u=[rows, cols, rows, 0, vc, cid, lane]))
-        descs.append(_make_op_desc(SM120_GRAPH_OP_TILE_AWAIT_FOLD, flags=pack_sm120_tile_fold_op_flags(wire_codec=cid, index_mode=SM120_TILE_IDX_CONTIG, monoid_op=mid, vc_id=vc & 0xFF, stream_lane=lane, explicit_join=False), in_slots=[in_s], out_slots=[out_s], u=[rows, cols, vc, mid, lane]))
-        active_lanes[out_s] = op_lane[str(sop.op_id)] = lane
-        colls.append(SM120CollectiveBinding(len(descs) - 2, tx_kind, int(getattr(tx, "alg_class", getattr(getattr(tx, "alg_op", None), "alg_class", 0)) or 0), int(getattr(tx, "red_op", getattr(getattr(tx, "alg_op", None), "red_op", 0)) or 0), wc, "sm120_tile_publish", "sm120_tile_await_fold", in_s, out_s, rows, cols, max(1, int(getattr(cex, "strip_count", getattr(tx, "pipeline_tiles", 1)) or 1)), float(getattr(cex, "est_us", getattr(tx, "est_comm_us", 0.0)) or 0.0), collective_schedule=stages, wire_codec_id=cid, monoid_op_id=mid, transfer_edge=tx, strip_axis=st_axis, chain_stages=ch_pairs, self_sync_prev=self_sync, epilogue_fusion=epilogue_fusion))
+        strip_cnt = max(1, int(getattr(cex, "strip_count", getattr(tx, "pipeline_tiles", 1)) or 1))
+        first_desc_idx = len(descs)
+        use_nic = bool(
+            getattr(self, "_nic_rail_handle", None) is not None
+            and (
+                (getattr(tx, "transport_kind", "") or "").lower() in ("rdma_roce", "roce", "nic_rail")
+                or any(str(getattr(st, "transport_kind", "")).lower() in ("rdma_roce", "roce", "nic_rail") for st in stages)
+            )
+        )
+        # Pipeline strips across alternating async transport lanes so strip i+1 compute overlaps strip i transfer
+        n_emit_strips = min(strip_cnt, max(1, rows)) if (strip_cnt > 1 and rows >= strip_cnt) else 1
+        rows_per_strip = max(1, (rows + n_emit_strips - 1) // n_emit_strips)
+        last_lane = lane
+        for s_i in range(n_emit_strips):
+            s_r0 = s_i * rows_per_strip
+            s_rows = min(rows_per_strip, max(0, rows - s_r0))
+            if s_rows <= 0:
+                continue
+            s_lane = ((lane - 1 + s_i) % SM120_GRAPH_MAX_AUX_STREAMS) + 1
+            last_lane = s_lane
+            if use_nic:
+                descs.append(_make_op_desc(int(Sm120GraphOpKind.NIC_PUBLISH), flags=pack_sm120_tile_fold_op_flags(wire_codec=cid, index_mode=SM120_TILE_IDX_CONTIG, monoid_op=mid, vc_id=(vc + s_i) & 0xFF, stream_lane=s_lane, explicit_join=False), in_slots=[in_s], out_slots=[out_s], u=[s_rows, cols, 0, s_i & 1, 0, cid, s_lane]))
+                descs.append(_make_op_desc(int(Sm120GraphOpKind.NIC_AWAIT_FOLD), flags=pack_sm120_tile_fold_op_flags(wire_codec=cid, index_mode=SM120_TILE_IDX_CONTIG, monoid_op=mid, vc_id=(vc + s_i) & 0xFF, stream_lane=s_lane, explicit_join=False), in_slots=[in_s], out_slots=[out_s], u=[s_rows, cols, 0, s_i & 1, 0, mid, s_lane]))
+            else:
+                descs.append(_make_op_desc(SM120_GRAPH_OP_TILE_PUBLISH, flags=pack_sm120_tile_publish_op_flags(wire_codec=cid, index_mode=SM120_TILE_IDX_CONTIG, vc_id=(vc + s_i) & 0xFF, stream_lane=s_lane, explicit_join=False), in_slots=[in_s], out_slots=[out_s], u=[s_rows, cols, rows, 0, (vc + s_i), cid, s_lane]))
+                descs.append(_make_op_desc(SM120_GRAPH_OP_TILE_AWAIT_FOLD, flags=pack_sm120_tile_fold_op_flags(wire_codec=cid, index_mode=SM120_TILE_IDX_CONTIG, monoid_op=mid, vc_id=(vc + s_i) & 0xFF, stream_lane=s_lane, explicit_join=False), in_slots=[in_s], out_slots=[out_s], u=[s_rows, cols, (vc + s_i), mid, s_lane]))
+        active_lanes[out_s] = op_lane[str(sop.op_id)] = last_lane
+        colls.append(SM120CollectiveBinding(first_desc_idx, tx_kind, int(getattr(tx, "alg_class", getattr(getattr(tx, "alg_op", None), "alg_class", 0)) or 0), int(getattr(tx, "red_op", getattr(getattr(tx, "alg_op", None), "red_op", 0)) or 0), wc, "sm120_nic_rail_publish" if use_nic else "sm120_tile_publish", "sm120_nic_rail_await_fold" if use_nic else "sm120_tile_await_fold", in_s, out_s, rows, cols, strip_cnt, float(getattr(cex, "est_us", getattr(tx, "est_comm_us", 0.0)) or 0.0), collective_schedule=stages, wire_codec_id=cid, monoid_op_id=mid, transfer_edge=tx, strip_axis=st_axis, chain_stages=ch_pairs, self_sync_prev=self_sync, epilogue_fusion=epilogue_fusion))
 
     def _compile_solved_tile_graph(self, solved: Any, *, page_table_plan: Any = None) -> None:
         self.solved_tile_graph = solved
@@ -570,7 +594,10 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                     for tk, tv in (getattr(k_src, "tile_config", ()) or ()):
                         if tk in ("head_dim", "bm", "bn", "bk", "bq", "bkv", "split_k", "split_kv", "splits") and isinstance(tv, (int, float)) and not isinstance(tv, bool):
                             stg_dims.setdefault(tk, int(tv))
-                    descs.append(self._build_cu_func_op_desc(k_src, grid=_infer_grid_for_kernel(k_src, sop, solved, launch_contract=stg_contract), args=_infer_kernel_args(k_src, sop, solved), in_slot_params=in_sp, out_slot_params=out_sp, shape_dims=stg_dims, launch_contract=stg_contract, indirect_grid=ind, indirect_slot=ind_slot, predicate_slot=pred_slot, ragged_offsets_slot=rag_slot))
+                    descs.append(self._build_cu_func_op_desc(k_src, grid=_infer_grid_for_kernel(k_src, sop, solved, launch_contract=stg_contract), args=_infer_kernel_args(k_src, sop, solved), in_slot_params=in_sp, out_slot_params=out_sp, shape_dims=stg_dims, launch_contract=stg_contract, indirect_grid=ind, indirect_slot=ind_slot, predicate_slot=pred_slot, ragged_offsets_slot=rag_slot, stream_lane=dst_lane))
+                if dst_lane > 0:
+                    for os_i in out_slots:
+                        active_lanes[os_i] = dst_lane
 
         self.op_descs, self.collective_bindings = tuple(descs), tuple(colls)
         self.slot_names, self.slot_bytes, self.slot_alias_base, self.slot_alias_offset = tuple(slot_names), tuple(slot_bytes), tuple(slot_ab), tuple(slot_ao)
@@ -586,6 +613,7 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
         smem_bytes: int | None = None, param_ctypes: Sequence[str] | None = None, in_slot_params: Sequence[tuple[int, int]] = (),
         out_slot_params: Sequence[tuple[int, int]] = (), shape_dims: Mapping[str, int] | None = None, launch_contract: Any = None,
         indirect_grid: IndirectGridSpec | None = None, indirect_slot: int = -1, predicate_slot: int = -1, ragged_offsets_slot: int = -1,
+        stream_lane: int = 0,
     ) -> Any:
         cu_func, ksrc, ckern = 0, None, None
         eff_block, eff_smem, eff_ctypes, eff_contract = block, smem_bytes, (tuple(param_ctypes) if param_ctypes else None), launch_contract
@@ -623,6 +651,8 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                 predicate_slot if predicate_slot >= 0 else (self.slot_index(indirect_grid.predicate_edge) if indirect_grid.predicate_edge else -1),
                 ragged_offsets_slot if ragged_offsets_slot >= 0 else (self.slot_index(indirect_grid.ragged_offsets_edge) if indirect_grid.ragged_offsets_edge else -1),
             ])
+        elif int(stream_lane) > 0:
+            u_fields.append(int(stream_lane))
         return _make_op_desc(SM120_GRAPH_OP_CU_FUNCTION, flags=flags, in_slots=[int(s) for s, _ in in_slot_params], out_slots=[int(s) for s, _ in out_slot_params], u=u_fields)
 
     def append_cu_function_op(self, kernel: Any, **kwargs: Any) -> int:
