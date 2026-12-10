@@ -312,7 +312,9 @@ class DieFabricCaps:
         return next((s for s in self.sync_primitives if s.scope == scope), None)
 
     def invalidating_sync_primitive(self) -> SyncPrimitiveSpec | None:
-        cands = [s for s in self.sync_primitives if s.invalidates_remote_clean_l2]
+        cands = [s for s in self.sync_primitives if s.invalidates_remote_clean_l2 and s.scope not in ("domain", "device")]
+        if not cands:
+            cands = [s for s in self.sync_primitives if s.invalidates_remote_clean_l2]
         return min(cands, key=lambda s: float(s.latency_us) + float(s.host_alpha_us)) if cands else None
 
     def intra_dispatch_invalidates_remote_l2(self) -> bool:
