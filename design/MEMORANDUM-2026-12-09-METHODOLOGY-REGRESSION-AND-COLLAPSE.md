@@ -144,3 +144,38 @@ An audit of the conversation transcript, git history, `design/SPEC-01..12`, and 
 
 - [ ] **T4 — Static Gates, Whole-Program Audit, & Full 4-Host Live Silicon Pareto Certification**
   - **Exact Gate:** `mypy`, `abi_schema --verify`, and `mesh-no-numpy-guard.py` pass cleanly; live 4-host Pareto certification (`m6v1`, `m4-mini`, `studio-1`, `ws-1`; `ws-2` and `controller-mbp` untouched) passes `176/176` OK on queried live topologies with zero SNR regressions and honest 3-question post-checklist review before checking off `T1`–`T4` `[x]`.
+
+---
+
+## 5. A Priori Execution-Retreat Demolition Checklist (R1–R5) — Committed Uncompleted
+
+- **Trigger:** Operator instruction (2026-12-09): *"then remedy the retreats and banish the cowardice from the heart of this repository."*
+- **Binding Specs:** `AGENTS.md` (no rejection filters, no capability demotion, no fallbacks), `design/SPEC-01-codec-algebra-and-tile-ir.md`, `design/SPEC-02-lp-dp-solvers-and-unified-ad.md`, `design/heterogeneity.md` (R1–R14, multi-port packed trees, streaming-reduction relays, irregular v-collectives).
+
+- [ ] **R1 — Enable Multi-Die Apple Silicon (`coherence_domains > 1`, All M5 Ultras) in Persistent Megakernels**
+  - **Exact Deletions & Replacements:**
+    1. Delete the `int(node.die_fabric.coherence_domains) > 1: return False` rejection filter in `compiler/mesh_compiler/air_megakernel.py`.
+    2. Parameterize `_emit_grid_barrier`, work-steal atomics, and command broadcast in `compiler/mesh_compiler/air_megakernel.py` on `cross_die = int(node.die_fabric.coherence_domains) > 1`, emitting system-coherent (`scope=3`) fences & coherent atomics across UltraFusion dies when `cross_die=True` and device-scoped (`scope=2`) L2 atomics when `cross_die=False`.
+    3. Add exact `node.die_fabric.cross_die_fence_us` to `_persistent_barrier_us(node, G)` in `compiler/mesh_compiler/graph_lowering_dp.py` so the solver chooses persistent megakernel vs direct CB on M5 Ultra strictly from measured hardware physics.
+  - **Verification Gate:** `studio-1` (M5 Ultra, `coherence_domains=2`, 64 CUs) compiles and executes `PERSISTENT_MEGAKERNEL` on live silicon with exact SNR and zero hangs.
+
+- [ ] **R2 — Replace the 31-Buffer Limit with a GPU Device-Pointer Table & Lift All Op Classes in `air_megakernel.py`**
+  - **Exact Deletions & Replacements:**
+    1. Replace per-buffer raw Metal slots (`total_bufs <= 31`) in `compiler/mesh_compiler/air_megakernel.py`, `compiler/mesh_compiler/metal_solved_exec.py`, and `compiler/mesh_compiler/csrc/metal_graph_exec.mm` with a single GPU Device-Pointer Table (`%PTR_TAB: i64 addrspace(1)*`, populated with `buf.gpuAddress + off` under `MTLResidencySet`), loading all edge/stream/constant pointers via `inttoptr i64` in `entry:`. Delete the `total_bufs <= 31` rejection filter.
+    2. Delete the `is_dual`, `is_grouped`, `batch != 1`, `indirect_domain`, `dual_view_kv`, and `const_f32 addrspace(2)*` rejection gates in `compiler/mesh_compiler/air_megakernel.py`: rewrite `addrspace(2)*` constant params to device-pointer-table `addrspace(1)*` slabs and lift multi-batch/3D-grid/dual/grouped/indirect/KV dispatches directly inside the persistent grid loop.
+  - **Verification Gate:** Graphs with `> 31` tensor/codec/scale buffers, `batch > 1`, `is_dual` SwiGLU, `is_grouped`, and `const_f32` inline constants lower to `PERSISTENT_MEGAKERNEL` with zero buffer-count retreats.
+
+- [ ] **R3 — Fuse Collectives & `direct_ring_publish` Inside Persistent Megakernels (GPU↔RDMA↔GPU Zero Host Round-Trips)**
+  - **Exact Deletions & Replacements:**
+    1. Delete the `prog.collective_spec is not None or prog.fabric_schedule is not None: return False` and `direct_ring_publish: return False` rejection gates in `compiler/mesh_compiler/air_megakernel.py`.
+    2. Lift `metal_direct_ring` publish/await/reduce dispatches into the persistent megakernel loop with per-step `pub_cfg`/`await_cfg` epoch patching via the shared `MTLResidencySet` + device-pointer table, keeping bounded system-coherent RX trailer polling (`_emit_coherent_poll_ir`) and SLC fences intact.
+  - **Verification Gate:** Multi-op TP graphs with `direct_ring_publish` / `metal_direct_ring` collectives compile and execute inside `PERSISTENT_MEGAKERNEL` without retreating to multi-dispatch CB.
+
+- [ ] **R4 — Wire Runtime Execution for Streaming-Reduction Switch Relays (`s_r = 0`), `packed_tree_allreduce`, & Irregular `v-collectives` (`RaggedShard`)**
+  - **Exact Fixes (`compiler/mesh_compiler/metal_direct_ring.py`, `compiler/mesh_compiler/metal_solved_exec.py`, `compiler/mesh_compiler/sm120_graph_exec.py`):**
+    1. Implement multi-hop streaming-reduction relay execution (`relay_node` / `s_r = 0` switch role) and multi-port `packed_tree_allreduce` lowering from `CollectiveStagePlan.flow_pairs` so non-computing switch nodes (e.g. `m4-mini` bridging `studio-A ↔ studio-B`) actively await child RX trailers, stream-reduce, and forward via `chain_pub` onto parent TX rings.
+    2. Propagate heterogeneous per-rank `shard_rows` / `v-collective` byte extents (`counts` per rank from `CollectiveStagePlan` rather than uniform `rows // world_size`) through `metal_direct_ring.py`, `metal_solved_exec.py`, and `sm120_graph_exec.py`.
+  - **Verification Gate:** Multi-stage `packed_tree_allreduce` plans with `s_r = 0` relay nodes and uneven `shard_rows` lower cleanly with exact per-rank byte extents, RX/TX ring allocations, and zero uniform-count assumptions.
+
+- [ ] **R5 — Whole-Program Audit, Static Gates, & Full 4-Host Live Silicon Pareto Certification**
+  - **Exact Gate:** Zero remaining retreat gates in `air_megakernel.py` (`grep` audit), `mypy`, `abi_schema --verify`, `mesh-no-numpy-guard.py`, and `clang++` pass cleanly; live 4-host Pareto certification (`m6v1`, `m4-mini`, `studio-1`, `ws-1`; `ws-2` and `controller-mbp` untouched) passes `176/176` OK showing `studio-1` running persistent megakernels, zero 31-buffer retreats, live queried topologies, and zero SNR regressions before literally checking off `R1`–`R5` `[x]`.
