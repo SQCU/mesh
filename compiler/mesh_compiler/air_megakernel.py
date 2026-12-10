@@ -139,10 +139,16 @@ def is_megakernel_eligible(
     return total_bufs <= int(max_device_bufs)
 
 
-def _emit_grid_barrier(tag: str, sense_in: str, sense_out: str, n_tgs: int, *, sys_flush: bool = False) -> str:
+def _emit_grid_barrier(
+    tag: str, sense_in: str, sense_out: str, n_tgs: int, *, sys_flush: bool = False, reset_ptrs: Sequence[str] = ()
+) -> str:
     sys_f = "  call void @air.atomic.fence(i32 1, i32 5, i32 3) #9\n" if sys_flush else ""
+    rst_ir = "".join(
+        f"  call void @air.atomic.global.store.i32(i32 addrspace(1)* nocapture {rp}, i32 0, i32 0, i32 2, i1 true) #9\n"
+        for rp in reset_ptrs
+    )
     if n_tgs == 1:
-        return f"{sys_f}  call void @air.wg.barrier(i32 3, i32 1) #15\n  {sense_out} = add i32 {sense_in}, 0\n"
+        return f"{sys_f}  call void @air.wg.barrier(i32 3, i32 1) #15\n{rst_ir}  {sense_out} = add i32 {sense_in}, 0\n"
     return (
         f"{sys_f}"
         f"  call void @air.wg.barrier(i32 1, i32 1) #15\n"
@@ -156,6 +162,7 @@ def _emit_grid_barrier(tag: str, sense_in: str, sense_out: str, n_tgs: int, *, s
         f"  br i1 %{tag}_last, label %{tag}_rel, label %{tag}_wait\n"
         f"{tag}_rel:\n"
         f"  call void @air.atomic.global.store.i32(i32 addrspace(1)* nocapture %p_bcnt, i32 0, i32 0, i32 2, i1 true) #9\n"
+        f"{rst_ir}"
         f"  call void @air.atomic.fence(i32 1, i32 5, i32 2) #9\n"
         f"  call void @air.atomic.global.store.i32(i32 addrspace(1)* nocapture %p_bsense, i32 %{tag}_ns, i32 0, i32 2, i1 true) #9\n"
         f"  br label %{tag}_join\n"
@@ -455,7 +462,15 @@ def compile_persistent_megakernel(
             return None
         disp_lifted.append(lk)
 
-    if max_sram + (8 if n_tgs == 1 else 0) > int(cu.usable_sram_bytes):
+    any_worksteal = any(
+        n_tgs > 1
+        and ("gid_u1" not in [sk for sk, _ in lk.sys_kinds])
+        and ("gid_u2" not in [sk for sk, _ in lk.sys_kinds])
+        and (max(1, int(d.grid[0])) * max(1, int(d.grid[1])) * max(1, int(d.grid[2])) > n_tgs)
+        and (256 + 32 * di < 4096)
+        for di, (d, lk) in enumerate(zip(dispatches, disp_lifted))
+    )
+    if max_sram + (8 if n_tgs == 1 else 0) + (16 if any_worksteal else 0) > int(cu.usable_sram_bytes):
         return None
 
     # 2. Deduplicate all bound MetalBuffers into top-level i8* buffer slots (<= 31)
@@ -491,6 +506,8 @@ def compile_persistent_megakernel(
             _reg_buf(db, do, True)
 
     disp_buf_keys: list[list[tuple[int, int]]] = []
+    disp_read_keys: list[set[tuple[int, int]]] = []
+    disp_write_keys: list[set[tuple[int, int]]] = []
     read_keys: set[tuple[int, int]] = {
         (int(edge_bindings[s][0].handle), int(edge_bindings[s][0].base_offset) + int(edge_bindings[s][1]))
         for s, _d, sz in writeback_pairs if sz > 0
@@ -498,13 +515,22 @@ def compile_persistent_megakernel(
     for d, lk in zip(dispatches, disp_lifted):
         schema_bufs = [ak for ak, _, _ in getattr(d, "arg_schema", ()) if ak in ("buf_r", "buf_w", "buf_rw")]
         d_keys: list[tuple[int, int]] = []
+        dr_keys: set[tuple[int, int]] = set()
+        dw_keys: set[tuple[int, int]] = set()
         for bi, (_slot, mbuf, moff) in enumerate(d.buffer_bindings):
-            is_w = (schema_bufs[bi] != "buf_r") if bi < len(schema_bufs) else (bi == len(d.buffer_bindings) - 1)
+            ak_b = schema_bufs[bi] if bi < len(schema_bufs) else ("buf_w" if bi == len(d.buffer_bindings) - 1 else "buf_r")
+            is_w = ak_b != "buf_r"
             k = _reg_buf(mbuf, moff, is_w)
             d_keys.append(k)
-            if not is_w:
+            if ak_b != "buf_w":
+                dr_keys.add(k)
+            if is_w:
+                dw_keys.add(k)
+            else:
                 read_keys.add(k)
         disp_buf_keys.append(d_keys)
+        disp_read_keys.append(dr_keys)
+        disp_write_keys.append(dw_keys)
 
     in_mirrors: list[tuple[str, int]] = []
     key_to_mirror: dict[tuple[int, int], str] = {}
@@ -564,6 +590,8 @@ def compile_persistent_megakernel(
     top_decls: list[str] = []
     if n_tgs == 1:
         top_decls.append(f"@{kernel_name}_sm_cmd = internal addrspace(3) global [2 x i32] undef, align 4")
+    if any_worksteal:
+        top_decls.append(f"@{kernel_name}_wtile = internal addrspace(3) global [1 x i32] undef, align 4")
     if max_sram > 0:
         top_decls.append(f"{tg_sym} = internal addrspace(3) global [{max_sram} x i8] undef, align 16")
     for lidx, lk in enumerate(lifted_by_key.values()):
@@ -594,6 +622,10 @@ def compile_persistent_megakernel(
         entry_ir.append(
             f"  %p_smcmd = getelementptr inbounds [2 x i32], [2 x i32] addrspace(3)* @{kernel_name}_sm_cmd, i64 0, i64 0\n"
             f"  %p_smslot = getelementptr inbounds [2 x i32], [2 x i32] addrspace(3)* @{kernel_name}_sm_cmd, i64 0, i64 1\n"
+        )
+    if any_worksteal:
+        entry_ir.append(
+            f"  %p_wtile = getelementptr inbounds [1 x i32], [1 x i32] addrspace(3)* @{kernel_name}_wtile, i64 0, i64 0\n"
         )
     sz_fn_var: dict[str, str] = {}
     ha_pool: dict[tuple[str, int], list[str]] = {}
@@ -651,8 +683,16 @@ def compile_persistent_megakernel(
 
     # 7. Phase 2: Call each lifted dispatch helper inside a persistent grid/thread loop
     op_irs: list[str] = []
-    for di, (d, lk, d_keys) in enumerate(zip(dispatches, disp_lifted, disp_buf_keys)):
-        nxt_sense = f"%sense_op_{di}"
+    written_since_bar: set[tuple[int, int]] = set()
+    pending_wctrs: list[str] = []
+    for di, (d, lk, d_keys, dr_keys, dw_keys) in enumerate(zip(dispatches, disp_lifted, disp_buf_keys, disp_read_keys, disp_write_keys)):
+        pre_bar_ir = ""
+        if written_since_bar and (written_since_bar & (dr_keys | dw_keys)):
+            pre_sense = f"%sense_pre_{di}"
+            pre_bar_ir = _emit_grid_barrier(f"bar_pre_{di}", cur_sense, pre_sense, n_tgs, reset_ptrs=pending_wctrs)
+            cur_sense = pre_sense
+            written_since_bar.clear()
+            pending_wctrs.clear()
         cast_lines: list[str] = []
         buf_call_args: list[str] = []
         for bi, (key, lty) in enumerate(zip(d_keys, lk.buf_llvm_tys)):
@@ -683,7 +723,7 @@ def compile_persistent_megakernel(
             call_args.extend(ha_call_args)
             loop_ir = (
                 f"  br label %d{di}_hdr\nd{di}_hdr:\n"
-                f"  %d{di}_i = phi i32 [ %gid, %op_{di} ], [ %d{di}_in, %d{di}_body ]\n"
+                f"  %d{di}_i = phi i32 [ %gid, %op_{di}_go ], [ %d{di}_in, %d{di}_body ]\n"
                 f"  %d{di}_ok = icmp ult i32 %d{di}_i, {tot_g}\n"
                 f"  br i1 %d{di}_ok, label %d{di}_body, label %d{di}_done\nd{di}_body:\n"
                 f"  call void @{lk.helper_name}({', '.join(call_args)})\n"
@@ -699,7 +739,7 @@ def compile_persistent_megakernel(
             call_args.extend(ha_call_args)
             loop_ir = (
                 f"  br label %d{di}_hdr\nd{di}_hdr:\n"
-                f"  %d{di}_i = phi i32 [ %gid, %op_{di} ], [ %d{di}_in, %d{di}_body ]\n"
+                f"  %d{di}_i = phi i32 [ %gid, %op_{di}_go ], [ %d{di}_in, %d{di}_body ]\n"
                 f"  %d{di}_ok = icmp ult i32 %d{di}_i, {tot_g}\n"
                 f"  br i1 %d{di}_ok, label %d{di}_body, label %d{di}_done\nd{di}_body:\n"
                 f"  %d{di}_gx = urem i32 %d{di}_i, {tot_x}\n  %d{di}_gy = udiv i32 %d{di}_i, {tot_x}\n"
@@ -748,17 +788,42 @@ def compile_persistent_megakernel(
             call_args.extend(ha_call_args)
             call_stmt = f"  call void @{lk.helper_name}({', '.join(call_args)})\n"
             call_block = f"{''.join(decomp_lines)}{call_stmt}  br label %d{di}_latch\nd{di}_latch:\n"
-            loop_ir = (
-                f"  br label %d{di}_hdr\nd{di}_hdr:\n"
-                f"  %d{di}_t = phi i32 [ %tg_id, %op_{di} ], [ %d{di}_tn, %d{di}_latch ]\n"
-                f"  %d{di}_ok = icmp ult i32 %d{di}_t, {n_tiles}\n"
-                f"  br i1 %d{di}_ok, label %d{di}_body, label %d{di}_done\nd{di}_body:\n"
-                f"{call_block}"
-                f"  %d{di}_tn = add nuw i32 %d{di}_t, {n_tgs}\n  br label %d{di}_hdr\n"
-            )
-        bar_ir = _emit_grid_barrier(f"bar_op_{di}", cur_sense, nxt_sense, n_tgs)
-        cur_sense = nxt_sense
-        op_irs.append(f"op_{di}:\n{''.join(cast_lines)}{loop_ir}d{di}_done:\n{bar_ir}  br label %op_{di + 1}\n")
+            use_ws = (n_tgs > 1) and (n_tiles > n_tgs) and (256 + 32 * di < 4096)
+            if use_ws:
+                wptr = f"%p_wctr_{di}"
+                entry_ir.insert(-1, f"  {wptr} = getelementptr inbounds i32, i32 addrspace(1)* %CTRL, i64 {256 + 32 * di}\n")
+                pending_wctrs.append(wptr)
+                loop_ir = (
+                    f"  br label %d{di}_hdr\nd{di}_hdr:\n"
+                    f"  br i1 %is_t0, label %d{di}_steal, label %d{di}_bcast\nd{di}_steal:\n"
+                    f"  %d{di}_st = call i32 @air.atomic.global.add.u.i32(i32 addrspace(1)* nocapture {wptr}, i32 1, i32 0, i32 2, i1 true) #9\n"
+                    f"  store i32 %d{di}_st, i32 addrspace(3)* %p_wtile, align 4\n"
+                    f"  br label %d{di}_bcast\nd{di}_bcast:\n"
+                    f"  call void @air.wg.barrier(i32 2, i32 1) #15\n"
+                    f"  %d{di}_t = load i32, i32 addrspace(3)* %p_wtile, align 4\n"
+                    f"  %d{di}_ok = icmp ult i32 %d{di}_t, {n_tiles}\n"
+                    f"  br i1 %d{di}_ok, label %d{di}_body, label %d{di}_done\nd{di}_body:\n"
+                    f"{call_block}"
+                    f"  call void @air.wg.barrier(i32 2, i32 1) #15\n  br label %d{di}_hdr\n"
+                )
+            else:
+                loop_ir = (
+                    f"  br label %d{di}_hdr\nd{di}_hdr:\n"
+                    f"  %d{di}_t = phi i32 [ %tg_id, %op_{di}_go ], [ %d{di}_tn, %d{di}_latch ]\n"
+                    f"  %d{di}_ok = icmp ult i32 %d{di}_t, {n_tiles}\n"
+                    f"  br i1 %d{di}_ok, label %d{di}_body, label %d{di}_done\nd{di}_body:\n"
+                    f"{call_block}"
+                    f"  %d{di}_tn = add nuw i32 %d{di}_t, {n_tgs}\n  br label %d{di}_hdr\n"
+                )
+        written_since_bar.update(dw_keys)
+        post_bar_ir = ""
+        if di == len(dispatches) - 1 and (written_since_bar or pending_wctrs):
+            nxt_sense = f"%sense_op_{di}"
+            post_bar_ir = _emit_grid_barrier(f"bar_op_{di}", cur_sense, nxt_sense, n_tgs, reset_ptrs=pending_wctrs)
+            cur_sense = nxt_sense
+            written_since_bar.clear()
+            pending_wctrs.clear()
+        op_irs.append(f"op_{di}:\n{pre_bar_ir}  br label %op_{di}_go\nop_{di}_go:\n{''.join(cast_lines)}{loop_ir}d{di}_done:\n{post_bar_ir}  br label %op_{di + 1}\n")
 
     # 8. Phase 3: State writebacks & SLC output publish
     phase3_parts: list[str] = []

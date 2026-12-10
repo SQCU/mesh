@@ -2338,7 +2338,7 @@ def _persistent_barrier_us(node: NodeArch, grid_tgs: int) -> float:
     if grid_tgs <= 1:
         return wg_us
     l2_rt_us = 2.0 * (float(node.primary_die.dram_latency_ns) * 1e-3)
-    return 2.0 * wg_us + l2_rt_us + 0.01 * float(grid_tgs)
+    return 2.0 * wg_us + l2_rt_us + (4.0 / (max(0.5, float(node.primary_cu.clock_ghz)) * 1e3)) * float(grid_tgs)
 
 
 def solve_persistent_kernel_plan(
@@ -2364,15 +2364,14 @@ def solve_persistent_kernel_plan(
     warp_sz = max(1, int(cu.warp_size))
     ws = max(1, int(cu.warp_schedulers))
     max_nsg = min(ws, max(1, int(cu.max_threads_per_tg) // warp_sz))
-    ref_mma = cu.mma_for(HwOperand.BF16) or cu.mma_units[0]
-    min_tile = max(16, int(ref_mma.tile_m), int(ref_mma.tile_n))
+    min_tile = 16
     dram_bw = max(1.0, float(node.total_dram_bw_gbs) * float(node.mem_bw_efficiency))
     l2_bw = max(1.0, sum(float(d.l2_bw_gbs) for d in node.dies))
     in_bytes = sum(int(edges[nm].nbytes) for nm in input_names if nm in edges)
     out_bytes = sum(int(edges[nm].nbytes) for nm in output_names if nm in edges)
     wb_bytes = sum(int(sz) for s, d, sz in writeback_pairs if sz > 0 and s != d)
     t_io_base = ((2.0 * float(in_bytes + out_bytes) / (dram_bw * 1e9)) + (float(in_bytes + wb_bytes * 2) / (l2_bw * 1e9))) * 1e6
-    mega_extra_regs = 16 + 2 * min(8, len(live_ops))
+    mega_extra_regs = 24 + 2 * min(4, len(live_ops))
     alpha_db = 0.65
 
     best_plan: PersistentKernelPlan | None = None
@@ -2380,14 +2379,13 @@ def solve_persistent_kernel_plan(
 
     for nsg in _pow2_up_to(1, max_nsg):
         threads = nsg * warp_sz
-        sched_cap_per_cu = max(1, (2 * ws) // nsg)
-        op_cands: list[list[tuple[int, int, int, int, int, float, int, Any]]] = []
+        op_cands: list[list[tuple[int, int, int, int, int, float, int, int, Any]]] = []
         valid_nsg = True
         for op in live_ops:
             prog = op.tile_program
             assert prog is not None
             top = prog.op
-            cands_i: list[tuple[int, int, int, int, int, float, int, Any]] = []
+            cands_i: list[tuple[int, int, int, int, int, float, int, int, Any]] = []
             if isinstance(top, ContractOp):
                 M, N, K = int(prog.m), int(prog.n), int(prog.k)
                 op_cd = str(op.plan.exec_codomain) if op.plan is not None else "bf16"
@@ -2405,19 +2403,10 @@ def solve_persistent_kernel_plan(
                         )
                         if p0 is None:
                             continue
-                        raw_occ = max(1, int(p0.active_tgs_per_cu))
-                        safe_occ = max(1, min(raw_occ if raw_occ <= 2 else max(2, raw_occ // 2), sched_cap_per_cu))
-                        p_safe = _evaluate_candidate_plan(
-                            prog, node, bm, bn, op_bk, 2, nsg, False,
-                            split_override=1, exec_mode=op_mode,
-                            lowering_isa=LoweringISA.APPLE_NAX, exec_codomain_override=op_cd,
-                            extra_regs=mega_extra_regs, max_occ_per_cu=safe_occ,
-                        )
-                        if p_safe is None:
-                            continue
+                        safe_occ = max(1, int(p0.active_tgs_per_cu))
                         n_tiles = math.ceil(M / bm) * math.ceil(N / bn)
-                        body_us = max(0.05, float(p_safe.est_us) - float(node.launch_alpha_us))
-                        cands_i.append((bm, bn, op_bk, n_tiles, safe_occ, body_us, raw_occ, (prog, op_mode, op_cd)))
+                        body_us = max(0.05, float(p0.est_us) - float(node.launch_alpha_us))
+                        cands_i.append((bm, bn, op_bk, n_tiles, safe_occ, body_us, safe_occ, int(p0.sram_bytes), (prog, op_mode, op_cd)))
             else:
                 numel = int(dict(prog.metadata).get("numel", max(1, int(prog.batch) * int(prog.m) * int(prog.n))))
                 p = _evaluate_candidate_plan(
@@ -2426,10 +2415,9 @@ def solve_persistent_kernel_plan(
                     extra_regs=mega_extra_regs,
                 )
                 body_us = max(0.05, (float(p.est_us) - float(node.launch_alpha_us)) if p is not None else ((float(numel) * 4.0 / (l2_bw * 1e9)) * 1e6))
-                raw_occ = int(p.active_tgs_per_cu) if p is not None else max(1, int(cu.max_warps_per_cu) // nsg)
-                safe_occ = max(1, min(raw_occ if raw_occ <= 2 else max(2, raw_occ // 2), sched_cap_per_cu))
+                safe_occ = max(1, int(p.active_tgs_per_cu) if p is not None else max(1, int(cu.max_warps_per_cu) // nsg))
                 n_tiles = max(1, math.ceil(numel / max(1, threads))) if isinstance(top, PointwiseOp) else max(1, int(prog.batch) * int(prog.m))
-                cands_i.append((0, 0, 0, n_tiles, safe_occ, body_us, raw_occ, None))
+                cands_i.append((0, 0, 0, n_tiles, safe_occ, body_us, safe_occ, int(p.sram_bytes) if p is not None else 0, None))
             if not cands_i:
                 valid_nsg = False
                 break
@@ -2439,6 +2427,8 @@ def solve_persistent_kernel_plan(
 
         max_g_nsg = min(total_cus * max(c[4] for c in cands_i) for cands_i in op_cands)
         g_crit: set[int] = {max(1, min(total_cus, max_g_nsg)), max_g_nsg}
+        for k_cu in range(1, (max_g_nsg // total_cus) + 1):
+            g_crit.add(k_cu * total_cus)
         for cands_i in op_cands:
             for c in cands_i:
                 g_crit.add(max(1, min(c[3], max_g_nsg)))
@@ -2447,16 +2437,27 @@ def solve_persistent_kernel_plan(
             if G < 1 or G > max_g_nsg:
                 continue
             bar_us = _persistent_barrier_us(node, G)
-            n_bars = len(live_ops) + (1 if in_bytes > 0 else 0) + (1 if wb_bytes > 0 else 0)
+            written_edges: set[str] = set()
+            n_op_bars = 0
+            for op_b in live_ops:
+                rw_e = set(op_b.in_edges) | set(op_b.out_edges)
+                if written_edges and (written_edges & rw_e):
+                    n_op_bars += 1
+                    written_edges.clear()
+                written_edges.update(op_b.out_edges)
+            if written_edges:
+                n_op_bars += 1
+            n_bars = n_op_bars + (1 if in_bytes > 0 else 0) + (1 if wb_bytes > 0 else 0)
             total_us = alpha_db + t_io_base + float(n_bars) * bar_us
             chosen_tiles: list[tuple[str, int, int, int]] = []
             feasible_g = True
             occ_g_cap = max(1, G // total_cus)
             for op, cands_i in zip(live_ops, op_cands):
                 best_op_us = math.inf
-                best_c: tuple[int, int, int, int, int, float, int, Any] | None = None
+                best_tie: tuple[int, int, int] = (-1, -10**9, -1)
+                best_c: tuple[int, int, int, int, int, float, int, int, Any] | None = None
                 for c in cands_i:
-                    bm, bn, bk, n_tiles, safe_occ, body_us, raw_occ, eval_ctx = c
+                    bm, bn, bk, n_tiles, safe_occ, body_us, raw_occ, sram_b, eval_ctx = c
                     if G > total_cus * safe_occ:
                         continue
                     eff_body = body_us
@@ -2472,14 +2473,14 @@ def solve_persistent_kernel_plan(
                             eff_body = max(0.05, float(p_g.est_us) - float(node.launch_alpha_us))
                     cu_slots0 = max(1, math.ceil(n_tiles / total_cus) * total_cus)
                     we0 = min(1.0, n_tiles / float(total_cus)) if n_tiles < total_cus else (n_tiles / float(cu_slots0))
-                    waves = max(1, math.ceil(n_tiles / float(G)))
-                    if n_tiles <= G:
-                        we_g = we0
-                    else:
-                        we_g = (n_tiles / float(G * waves)) * min(1.0, float(G) / float(total_cus))
+                    we_g = we0 if n_tiles <= G else (we0 * min(1.0, float(G) / float(total_cus)))
                     adj_us = eff_body * (we0 / max(1e-3, we_g))
-                    if adj_us < best_op_us:
+                    tie_k = (safe_occ, -sram_b, bm)
+                    if adj_us < best_op_us - 1e-3 * max(1.0, best_op_us) or (
+                        abs(adj_us - best_op_us) <= 1e-3 * max(1.0, best_op_us) and tie_k > best_tie
+                    ):
                         best_op_us = adj_us
+                        best_tie = tie_k
                         best_c = c
                 if best_c is None:
                     feasible_g = False
@@ -2753,8 +2754,14 @@ def compile_to_solved_tile_graph(
                 se = f"{base_edge}__row_scale"
                 scale_edge_of[base_edge] = se
                 st_core = st.codec.unwrap_transforms().core
-                rs_mult = 3 if (isinstance(st_core, OzakiCrtCode) and bool(st_core.unsigned_intra_block)) else 2
-                _reg_edge(se, (rs_mult * s_rows,), rs_mult * s_rows, STD_F32_STATE, prod_id, pus)
+                if isinstance(st_core, OzakiCrtCode):
+                    from .ozaki_cyclotomic import ozaki_scale_elements
+                    is_cplx_oz = bool(st_core.is_complex and int(st_core.active_phase_channels) > 1)
+                    eff_k_sc = max(1, s_cols // int(st_core.active_phase_channels)) if is_cplx_oz else s_cols
+                    n_sc_el = ozaki_scale_elements(s_rows, eff_k_sc, int(st_core.block_size), bool(st_core.unsigned_intra_block and not is_cplx_oz))
+                    _reg_edge(se, (n_sc_el,), n_sc_el, STD_F32_STATE, prod_id, pus)
+                else:
+                    _reg_edge(se, (2 * s_rows,), 2 * s_rows, STD_F32_STATE, prod_id, pus)
                 extra_outs.append(se)
             elif pstream.role == "blk64_scale":
                 se = f"{base_edge}__row_scale"
@@ -2784,6 +2791,7 @@ def compile_to_solved_tile_graph(
                 ("ozaki_total_slices", int(oz_st.total_slices)),
                 ("ozaki_unsigned_intra_block", bool(oz_st.unsigned_intra_block)),
                 ("ozaki_is_complex", bool(oz_st.is_complex)),
+                ("ozaki_block_size", int(oz_st.block_size)),
             ]
         if tgt_st.has_skip_mask:
             seam_md += [("skip_mask_block", tgt_st.skip_mask_block), ("active_block_frac", tgt_st.active_block_frac)]

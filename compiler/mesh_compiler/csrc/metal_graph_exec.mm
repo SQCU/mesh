@@ -579,7 +579,7 @@ static void mega_arm_fresh(MeshMetalGraph *g) {
         }
         g->mega_live = false;
     }
-    memset(g->mega_ctrl_buf.contents, 0, 2048);
+    memset(g->mega_ctrl_buf.contents, 0, 16384);
     uint32_t ep = ++g->mega_cb_epoch;
     g->mega_ctrl_ptr[224].store(ep, std::memory_order_release);
     std::atomic_thread_fence(std::memory_order_release);

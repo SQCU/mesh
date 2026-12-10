@@ -1114,7 +1114,7 @@ def _evaluate_candidate_plan(
     elif is_2c or (not has_c and not is_elem_map): total_tgs = prog.batch * math.ceil(prog.m / max(1, bm)) * sp
     elif is_elem_map:
         te = prog.batch * prog.m * prog.n
-        total_tgs = math.ceil(te / max(64, threads * 4))
+        total_tgs = math.ceil(te / max(1, threads))
     else:
         mr_t = fp_contract.radix_spec if fp_contract is not None else None
         lm_t, ln_t = (bm * mr_t.row_pack, bn * mr_t.col_pack) if mr_t is not None else (bm, bn)
