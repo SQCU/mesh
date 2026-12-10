@@ -287,6 +287,8 @@ def _emit_apple_nax_contract(prog: TileMonoidProgram, plan: ParetoTilePlan, node
             extra_md = extra_md + (("sparse_tile_worklist", True), ("sparse_max_tasks", max_tasks), ("sparse_gather_rows", False), ("compact_dyn_args", c_schema), ("dyn_args", tuple(spec.dyn_args)))
             specs_out = (compact_spec, spec)
     elif splits > 1:
+        if b_dim != 1:
+            raise ValueError(f"APPLE_NAX split_k={splits} requires batch=1, got batch={b_dim}")
         red_spec = mb.emit_splitk_reduce_f32_to_bf16(
             f"{spec.name}_sk_reduce", M=int(prog.m), N=int(prog.n), split_k=splits,
             epilogue_spec=ep_spec, coherent_out=coh_out,

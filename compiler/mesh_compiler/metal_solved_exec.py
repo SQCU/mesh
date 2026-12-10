@@ -1487,20 +1487,56 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                     d_orig = icb_dispatches[di]
                     if d_orig.pipeline is None or d_orig.blit_step is not None or d_orig.gen_buffer_bindings:
                         continue
-                    # Ensure NO other dispatch (e.g. a k_hi>0 A_hi stratum on a downstream GEMM) also reads from in_b.buf!
-                    in_start, in_end = in_b.offset, in_b.offset + in_b.nbytes
-                    other_readers = any(
-                        other_di != di
-                        and any(
-                            b is in_b.buf and (off < in_end and (off + max(1, b.nbytes - off)) > in_start)
-                            for _idx, b, off in other_d.buffer_bindings
-                        )
-                        for other_di, other_d in enumerate(icb_dispatches)
+                    # Ensure NO physical-handle alias (including MetalBuffer.slice, blit_step, gen_buffer_bindings,
+                    # indirect_buffer, writebacks, outputs, other inputs, or extra slots in d_orig) overlaps in_b!
+                    in_h = in_b.buf.handle
+                    in_abs_start = in_b.buf.base_offset + int(in_b.offset)
+                    in_abs_end = in_abs_start + int(in_b.nbytes)
+
+                    def _overlaps_in(b: MetalBuffer, off: int, sz: int | None = None) -> bool:
+                        if b.handle != in_h:
+                            return False
+                        abs_s = b.base_offset + int(off)
+                        abs_e = (abs_s + int(sz)) if sz is not None else (b.base_offset + int(b.nbytes))
+                        return abs_s < in_abs_end and abs_e > in_abs_start
+
+                    other_in_alias = any(
+                        oi_in != in_i and _overlaps_in(ob_in.buf, ob_in.offset, ob_in.nbytes)
+                        for oi_in, (_onm_in, ob_in) in enumerate(self._input_bindings)
                     )
-                    if other_readers:
+                    out_or_wb_alias = (
+                        any(_overlaps_in(sp_o.binding.buf, sp_o.binding.offset, sp_o.binding.nbytes) for sp_o in self._output_specs)
+                        or any(
+                            _overlaps_in(wb.src_buf, wb.src_offset, wb.size) or _overlaps_in(wb.dst_buf, wb.dst_offset, wb.size)
+                            for wb in self._writebacks
+                        )
+                    )
+                    other_readers = False
+                    if not (other_in_alias or out_or_wb_alias):
+                        for other_di, other_d in enumerate(icb_dispatches):
+                            if other_di == di:
+                                continue
+                            if other_d.blit_step is not None:
+                                bs_o = other_d.blit_step
+                                if _overlaps_in(bs_o.src_buf, bs_o.src_offset, bs_o.size) or _overlaps_in(bs_o.dst_buf, bs_o.dst_offset, bs_o.size):
+                                    other_readers = True
+                                    break
+                            if other_d.indirect_buffer is not None and _overlaps_in(other_d.indirect_buffer, other_d.indirect_offset_bytes):
+                                other_readers = True
+                                break
+                            if any(_overlaps_in(b, off) for _idx, b, off in other_d.buffer_bindings):
+                                other_readers = True
+                                break
+                            if any(_overlaps_in(b, off) for sb in other_d.gen_buffer_bindings for _idx, b, off in sb):
+                                other_readers = True
+                                break
+                    if other_in_alias or out_or_wb_alias or other_readers:
                         continue
-                    in_slots = [idx for idx, b, off in d_orig.buffer_bindings if b is in_b.buf and off == in_b.offset]
-                    if len(in_slots) != 1:
+                    if d_orig.indirect_buffer is not None and _overlaps_in(d_orig.indirect_buffer, d_orig.indirect_offset_bytes):
+                        continue
+                    in_overlap_slots = [idx for idx, b, off in d_orig.buffer_bindings if _overlaps_in(b, off)]
+                    in_slots = [idx for idx, b, off in d_orig.buffer_bindings if b.handle == in_h and (b.base_offset + int(off)) == in_abs_start]
+                    if len(in_slots) != 1 or in_overlap_slots != in_slots:
                         continue
                     md_in = dict(op_c.tile_program.metadata)
                     md_in["coherent_in_va"] = True
@@ -1517,8 +1553,9 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                         if len(coh_in_ds) != 1 or coh_in_ds[0].pipeline is None:
                             continue
                         d_ci = coh_in_ds[0]
-                        ci_slots = [idx for idx, b, off in d_ci.buffer_bindings if b is in_b.buf and off == in_b.offset]
-                        if len(ci_slots) != 1:
+                        ci_overlap_slots = [idx for idx, b, off in d_ci.buffer_bindings if _overlaps_in(b, off)]
+                        ci_slots = [idx for idx, b, off in d_ci.buffer_bindings if b.handle == in_h and (b.base_offset + int(off)) == in_abs_start]
+                        if len(ci_slots) != 1 or ci_overlap_slots != ci_slots:
                             continue
                         icb_dispatches[di] = replace(
                             d_ci,
@@ -1590,83 +1627,111 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                         direct_out_indices.add(oi)
                     except Exception:
                         continue
-            for i, (_nm, dst_b) in enumerate(self._input_bindings):
-                rb = (vp * self._gen_slots)(*(eff_in_bufs[s][i].handle for s in range(self._gen_slots)))
-                ro = (u64 * self._gen_slots)(*(eff_in_bufs[s][i].base_offset for s in range(self._gen_slots)))
-                rp = (vp * self._gen_slots)(*(eff_in_bufs[s][i].ptr for s in range(self._gen_slots)))
-                if lib.mesh_metal_graph_add_input_binding(g_ptr, dst_b.buf.handle, dst_b.buf.base_offset + dst_b.offset, dst_b.buf.ptr + dst_b.offset, dst_b.nbytes, rb, ro, rp) != 0:
-                    raise RuntimeError("mesh_metal_graph_add_input_binding failed")
-            for i, sp in enumerate(self._output_specs):
-                rb = (vp * self._gen_slots)(*(eff_out_bufs[s][i].handle for s in range(self._gen_slots)))
-                ro = (u64 * self._gen_slots)(*(eff_out_bufs[s][i].base_offset for s in range(self._gen_slots)))
-                out_nb = 0 if i in direct_out_indices else sp.binding.nbytes
-                if lib.mesh_metal_graph_add_output_binding(g_ptr, sp.binding.buf.handle, sp.binding.buf.base_offset + sp.binding.offset, out_nb, rb, ro) != 0:
-                    raise RuntimeError("mesh_metal_graph_add_output_binding failed")
-            for wb in self._writebacks:
-                if lib.mesh_metal_graph_add_writeback(g_ptr, wb.src_buf.handle, wb.src_buf.base_offset + wb.src_offset, wb.dst_buf.handle, wb.dst_buf.base_offset + wb.dst_offset, wb.size) != 0:
-                    raise RuntimeError("mesh_metal_graph_add_writeback failed")
-            for d_idx, d in enumerate(icb_dispatches):
-                s_idx = sid_to_idx[d.stream_id]
-                if d.blit_step is not None:
-                    bs = d.blit_step
-                    if bs.size <= 0 or (bs.src_buf is bs.dst_buf and bs.src_offset == bs.dst_offset):
-                        continue
-                    step_i = int(lib.mesh_metal_graph_add_blit_step(g_ptr, s_idx, bs.src_buf.handle, bs.src_buf.base_offset + bs.src_offset, bs.dst_buf.handle, bs.dst_buf.base_offset + bs.dst_offset, bs.size))
-                else:
-                    if d.pipeline is None:
-                        raise RuntimeError(f"Dispatch {d.op_id!r} missing pipeline")
-                    slot_binds = [d.gen_buffer_bindings[s] if d.gen_buffer_bindings else d.buffer_bindings for s in range(self._gen_slots)]
-                    nb = len(slot_binds[0])
-                    if any(len(sb) != nb for sb in slot_binds):
-                        raise RuntimeError(f"Dispatch {d.op_id!r} has mismatched per-slot binding counts")
-                    total_b = self._gen_slots * nb
-                    bptrs = (vp * max(1, total_b))(*(b.handle for sb in slot_binds for _idx, b, _off in sb)) if total_b else None
-                    boffs = (u64 * max(1, total_b))(*(b.base_offset + int(off) for sb in slot_binds for _idx, b, off in sb)) if total_b else None
-                    bslots = (u32 * max(1, total_b))(*(int(idx) for sb in slot_binds for idx, _b, _off in sb)) if total_b else None
-                    nc = len(d.const_bindings)
-                    c_keep = [ctypes.create_string_buffer(raw, len(raw)) for _idx, raw in d.const_bindings]
-                    cptrs = (vp * max(1, nc))(*(ctypes.cast(cb, vp) for cb in c_keep)) if nc else None
-                    clens = (u64 * max(1, nc))(*(len(raw) for _idx, raw in d.const_bindings)) if nc else None
-                    cslots = (u32 * max(1, nc))(*(int(idx) for idx, _raw in d.const_bindings)) if nc else None
-                    is_ind = 1 if d.indirect_buffer is not None else 0
-                    ind_h = d.indirect_buffer.handle if d.indirect_buffer is not None else None
-                    ind_off = (d.indirect_buffer.base_offset + int(d.indirect_offset_bytes)) if d.indirect_buffer is not None else 0
-                    gx, gy, gz = (max(1, int(v)) for v in d.grid)
-                    tx, ty, tz = (max(1, int(v)) for v in d.threadgroup)
-                    step_i = int(lib.mesh_metal_graph_add_dispatch_step(
-                        g_ptr, s_idx, int(d.needs_barrier_before), d.pipeline.handle,
-                        gx, gy, gz, tx, ty, tz, is_ind, ind_h, ind_off,
-                        nb, bptrs, boffs, bslots, nc, cptrs, clens, cslots,
-                    ))
-                if step_i < 0:
-                    raise RuntimeError(f"Failed adding native Metal graph step {d.op_id!r}")
-                for in_i, di_tgt, ci_sl in direct_in_va_specs:
-                    if di_tgt == d_idx:
-                        lib.mesh_metal_graph_set_input_direct_va_step(g_ptr, in_i, step_i, ci_sl)
+            def _populate_native_graph(
+                target_g: int,
+                dispatches_in: Sequence[_MetalKernelDispatch],
+                dir_in_specs: Sequence[tuple[int, int, int]],
+                dir_out_idx: set[int],
+            ) -> None:
+                for i, (_nm, dst_b) in enumerate(self._input_bindings):
+                    rb = (vp * self._gen_slots)(*(eff_in_bufs[s][i].handle for s in range(self._gen_slots)))
+                    ro = (u64 * self._gen_slots)(*(eff_in_bufs[s][i].base_offset for s in range(self._gen_slots)))
+                    rp = (vp * self._gen_slots)(*(eff_in_bufs[s][i].ptr for s in range(self._gen_slots)))
+                    if lib.mesh_metal_graph_add_input_binding(target_g, dst_b.buf.handle, dst_b.buf.base_offset + dst_b.offset, dst_b.buf.ptr + dst_b.offset, dst_b.nbytes, rb, ro, rp) != 0:
+                        raise RuntimeError("mesh_metal_graph_add_input_binding failed")
+                for i, sp in enumerate(self._output_specs):
+                    rb = (vp * self._gen_slots)(*(eff_out_bufs[s][i].handle for s in range(self._gen_slots)))
+                    ro = (u64 * self._gen_slots)(*(eff_out_bufs[s][i].base_offset for s in range(self._gen_slots)))
+                    out_nb = 0 if i in dir_out_idx else sp.binding.nbytes
+                    if lib.mesh_metal_graph_add_output_binding(target_g, sp.binding.buf.handle, sp.binding.buf.base_offset + sp.binding.offset, out_nb, rb, ro) != 0:
+                        raise RuntimeError("mesh_metal_graph_add_output_binding failed")
+                for wb in self._writebacks:
+                    if lib.mesh_metal_graph_add_writeback(target_g, wb.src_buf.handle, wb.src_buf.base_offset + wb.src_offset, wb.dst_buf.handle, wb.dst_buf.base_offset + wb.dst_offset, wb.size) != 0:
+                        raise RuntimeError("mesh_metal_graph_add_writeback failed")
+                for d_idx, d in enumerate(dispatches_in):
+                    s_idx = sid_to_idx[d.stream_id]
+                    if d.blit_step is not None:
+                        bs = d.blit_step
+                        if bs.size <= 0 or (bs.src_buf is bs.dst_buf and bs.src_offset == bs.dst_offset):
+                            continue
+                        step_i = int(lib.mesh_metal_graph_add_blit_step(target_g, s_idx, bs.src_buf.handle, bs.src_buf.base_offset + bs.src_offset, bs.dst_buf.handle, bs.dst_buf.base_offset + bs.dst_offset, bs.size))
+                    else:
+                        if d.pipeline is None:
+                            raise RuntimeError(f"Dispatch {d.op_id!r} missing pipeline")
+                        slot_binds = [d.gen_buffer_bindings[s] if d.gen_buffer_bindings else d.buffer_bindings for s in range(self._gen_slots)]
+                        nb = len(slot_binds[0])
+                        if any(len(sb) != nb for sb in slot_binds):
+                            raise RuntimeError(f"Dispatch {d.op_id!r} has mismatched per-slot binding counts")
+                        total_b = self._gen_slots * nb
+                        bptrs = (vp * max(1, total_b))(*(b.handle for sb in slot_binds for _idx, b, _off in sb)) if total_b else None
+                        boffs = (u64 * max(1, total_b))(*(b.base_offset + int(off) for sb in slot_binds for _idx, b, off in sb)) if total_b else None
+                        bslots = (u32 * max(1, total_b))(*(int(idx) for sb in slot_binds for idx, _b, _off in sb)) if total_b else None
+                        nc = len(d.const_bindings)
+                        c_keep = [ctypes.create_string_buffer(raw, len(raw)) for _idx, raw in d.const_bindings]
+                        cptrs = (vp * max(1, nc))(*(ctypes.cast(cb, vp) for cb in c_keep)) if nc else None
+                        clens = (u64 * max(1, nc))(*(len(raw) for _idx, raw in d.const_bindings)) if nc else None
+                        cslots = (u32 * max(1, nc))(*(int(idx) for idx, _raw in d.const_bindings)) if nc else None
+                        is_ind = 1 if d.indirect_buffer is not None else 0
+                        ind_h = d.indirect_buffer.handle if d.indirect_buffer is not None else None
+                        ind_off = (d.indirect_buffer.base_offset + int(d.indirect_offset_bytes)) if d.indirect_buffer is not None else 0
+                        gx, gy, gz = (max(1, int(v)) for v in d.grid)
+                        tx, ty, tz = (max(1, int(v)) for v in d.threadgroup)
+                        step_i = int(lib.mesh_metal_graph_add_dispatch_step(
+                            target_g, s_idx, int(d.needs_barrier_before), d.pipeline.handle,
+                            gx, gy, gz, tx, ty, tz, is_ind, ind_h, ind_off,
+                            nb, bptrs, boffs, bslots, nc, cptrs, clens, cslots,
+                        ))
+                    if step_i < 0:
+                        raise RuntimeError(f"Failed adding native Metal graph step {d.op_id!r}")
+                    for in_i, di_tgt, ci_sl in dir_in_specs:
+                        if di_tgt == d_idx:
+                            lib.mesh_metal_graph_set_input_direct_va_step(target_g, in_i, step_i, ci_sl)
+                    if self._has_multi_stream:
+                        waits = self._stream_wait_before.get(d_idx, ())
+                        sig = self._stream_signal_after.get(d_idx)
+                        if waits or sig is not None:
+                            nw = len(waits)
+                            ws = (ci * max(1, nw))(*(sid_to_idx[src_sid] for src_sid, _ev in waits)) if nw else None
+                            we = (u64 * max(1, nw))(*(int(ev) for _src_sid, ev in waits)) if nw else None
+                            if lib.mesh_metal_graph_set_stream_sync(target_g, step_i, nw, ws, we, 1 if sig is not None else 0, int(sig or 0)) != 0:
+                                raise RuntimeError(f"mesh_metal_graph_set_stream_sync failed for {d.op_id!r}")
                 if self._has_multi_stream:
-                    waits = self._stream_wait_before.get(d_idx, ())
-                    sig = self._stream_signal_after.get(d_idx)
-                    if waits or sig is not None:
-                        nw = len(waits)
-                        ws = (ci * max(1, nw))(*(sid_to_idx[src_sid] for src_sid, _ev in waits)) if nw else None
-                        we = (u64 * max(1, nw))(*(int(ev) for _src_sid, ev in waits)) if nw else None
-                        if lib.mesh_metal_graph_set_stream_sync(g_ptr, step_i, nw, ws, we, 1 if sig is not None else 0, int(sig or 0)) != 0:
-                            raise RuntimeError(f"mesh_metal_graph_set_stream_sync failed for {d.op_id!r}")
-            if self._has_multi_stream:
-                strides = (u64 * n_streams)(*(int(self._stream_ev_stride.get(sid, 0)) for sid in all_sids))
-                dones = (u64 * n_streams)(*(int(self._stream_done_ev.get(sid, 0)) for sid in all_sids))
-                if lib.mesh_metal_graph_set_stream_strides(g_ptr, strides, dones) != 0:
-                    raise RuntimeError("mesh_metal_graph_set_stream_strides failed")
+                    strides = (u64 * n_streams)(*(int(self._stream_ev_stride.get(sid, 0)) for sid in all_sids))
+                    dones = (u64 * n_streams)(*(int(self._stream_done_ev.get(sid, 0)) for sid in all_sids))
+                    if lib.mesh_metal_graph_set_stream_strides(target_g, strides, dones) != 0:
+                        raise RuntimeError("mesh_metal_graph_set_stream_strides failed")
+
+            _populate_native_graph(g_ptr, icb_dispatches, direct_in_va_specs, direct_out_indices)
             req_code = {
                 ExecutionTransport.PERSISTENT_ICB: 0,
                 ExecutionTransport.DIRECT_CB: 1,
                 ExecutionTransport.PERSISTENT_MEGAKERNEL: 2,
             }[requested]
-            if lib.mesh_metal_graph_finalize_with_plan(g_ptr, req_code, win_steps) != 0:
+            fin_rc = int(lib.mesh_metal_graph_finalize_with_plan(g_ptr, req_code, win_steps))
+            act = int(lib.mesh_metal_graph_active_transport(g_ptr)) if fin_rc == 0 else -1
+            if (direct_in_va_specs or direct_out_indices) and (fin_rc != 0 or act != 0):
+                # ICB was declined/failed after specializing VA-deref/direct-out steps: rebuild clean DIRECT_CB graph.
+                lib.mesh_metal_graph_destroy(g_ptr)
+                g_ptr = int(lib.mesh_metal_graph_create(
+                    self.device.device_handle, self.device.queue_handle, self._gen_slots, n_streams,
+                    q_arr, ev_arr, self._step_event.handle if self._step_event is not None else None,
+                ) or 0)
+                if not g_ptr:
+                    self._active_transport = ExecutionTransport.HOST_SEGMENTED
+                    return
+                for res_src in (self.device.mesh0_extent_resources, self._direct_ring.rx_resident_resources if self._direct_ring is not None else None):
+                    if res_src is not None:
+                        res_arr, count = res_src
+                        for ri in range(int(count)):
+                            if h := int(res_arr[ri] or 0):
+                                lib.mesh_metal_graph_add_resident(g_ptr, h)
+                _populate_native_graph(g_ptr, self._dispatches, (), set())
+                fin_rc = int(lib.mesh_metal_graph_finalize_with_plan(g_ptr, 1, win_steps))
+                act = int(lib.mesh_metal_graph_active_transport(g_ptr)) if fin_rc == 0 else -1
+            if fin_rc != 0:
                 lib.mesh_metal_graph_destroy(g_ptr)
                 self._active_transport = ExecutionTransport.HOST_SEGMENTED
                 return
-            act = int(lib.mesh_metal_graph_active_transport(g_ptr))
             self._active_transport = {
                 0: ExecutionTransport.PERSISTENT_ICB,
                 1: ExecutionTransport.DIRECT_CB,
@@ -2089,7 +2154,9 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
             self._active_transport is not ExecutionTransport.PERSISTENT_ICB
             or not self._native_graph
             or self._native_lib is None
+            or self._inflight
             or t.nbytes < 65536
+            or (t.data_ptr() & 3) != 0
         ):
             return
         st = t.untyped_storage()
@@ -2097,23 +2164,23 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
         snb = int(st.nbytes())
         if (bp & 16383) != 0 or snb < 16384:
             return
-        aln = (snb + 16383) & ~16383
         prev = self._nocopy_registered.get(bp)
-        if prev is not None and prev[0] >= aln:
+        if prev is not None and prev[0] >= snb:
             return
-        va = int(self._native_lib.mesh_metal_graph_register_nocopy(self._native_graph, bp, aln) or 0)
+        va = int(self._native_lib.mesh_metal_graph_register_nocopy(self._native_graph, bp, snb) or 0)
         if va:
             if prev is not None:
                 prev[1].detach()
             fin = weakref.finalize(st, self._evict_nocopy_storage, weakref.ref(self), bp)
-            self._nocopy_registered[bp] = (aln, fin)
+            self._nocopy_registered[bp] = (snb, fin)
 
-    def _fill_input_ptrs(self, inputs: tuple[torch.Tensor, ...]) -> list[torch.Tensor] | None:
+    def _fill_input_ptrs(self, inputs: tuple[torch.Tensor, ...], *, allow_nocopy: bool = False) -> list[torch.Tensor] | None:
         keep: list[torch.Tensor] | None = None
         ptrs, szs = self._in_ptrs_arr, self._in_sz_arr
         for i, t in enumerate(inputs):
             if t.is_cpu and t.is_contiguous():
-                self._maybe_register_nocopy_input(t)
+                if allow_nocopy:
+                    self._maybe_register_nocopy_input(t)
                 ptrs[i] = t.data_ptr()
                 szs[i] = t.nbytes
             else:
@@ -2291,7 +2358,7 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
         g_slot = step_gen % self._gen_slots
         if self._direct_ring is not None:
             self._direct_ring.prepare_step(step_gen)
-        keep = self._fill_input_ptrs(inputs)
+        keep = self._fill_input_ptrs(inputs, allow_nocopy=True)
         assert self._native_lib is not None
         rc = int(self._native_lib.mesh_metal_graph_run_sync(
             self._native_graph, g_slot, step_gen, len(inputs),

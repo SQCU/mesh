@@ -188,7 +188,12 @@ class _ReverseModeEmitter:
         )
         def _resize_dom(dom: MixedTensorDomain, nk: int) -> MixedTensorDomain:
             ext = max(1, int(nk))
-            if int(dom.effective_k_raw) == ext:
+            if (
+                int(dom.effective_k_raw) == ext
+                and bool(dom.strata)
+                and all(int(s.col_extent) >= 1 for s in dom.strata)
+                and sum(int(s.col_extent) for s in dom.strata) == ext
+            ):
                 return dom
             if not dom.strata:
                 return MixedTensorDomain.uniform(ext, dom.primary_atom)
@@ -685,16 +690,30 @@ class _ReverseModeEmitter:
         rdir = "forward" if op.direction == "reverse" else "reverse"
         dt = int(nd.mg_dtype)
         ds_sh = (bsz, lsz, dk, dv) if (len(ush) >= 4 or len(rsh) >= 4 or has_3d_batch) else ((lsz, dk, dv) if len(rsh) == 3 else (dk, dv))
-        ds = self.reg(f"d_{unm}_mscan", unm, shape=ds_sh, dtype=dt)
+        is_terminal = len(rsh) < len(ds_sh)
+        rev_dy = dy
+        if is_terminal:
+            rev_dy = self.reg(f"{dy}_seq_seed", None, shape=ds_sh, dtype=dt)
+            nel_d, rd, cd = _shape_rc(ds_sh, max(1, bsz * lsz * dk * dv))
+            sl_start = 0 if op.direction == "reverse" else max(0, lsz - 1)
+            sl_end = 1 if op.direction == "reverse" else max(1, lsz)
+            self._emit_bwd(IRNode(nir.MG_OP_AIR_KERNEL, dt, [dy], [rev_dy], [nel_d, rd, cd, bsz, lsz, dk, dv, 0], op=IndexMapOp(kind="pad_slice", concat_dim=-3), attrs={"ad_phase": "bwd", "op_kind": "pad_slice", "target_shape": ds_sh, "slice_start": sl_start, "slice_end": sl_end, "node_id": self._nid(f"mscan_term_seed_{out}")}), fwd=nd)
+        ds = self.reg(f"d_{unm}_mscan", unm if ush == ds_sh else None, shape=ds_sh, dtype=dt)
         bwd_tp = tmi.lift_matrix_scan_to_tile_ir(bsz, lsz, dk, dv, wy_rank=wy_rk, direction=rdir, atom=_mg_atom(self.values[ds].mg_dtype))
-        rev_inps: list[str | None] = [anm, dy, ynm] if (anm and ynm) else ([anm, dy] if anm else [dy])
+        rev_inps: list[str | None] = [anm, rev_dy, ynm] if (anm and ynm) else ([anm, rev_dy] if anm else [rev_dy])
         self._emit_bwd(IRNode(nir.MG_OP_AIR_KERNEL, self.values[ds].mg_dtype, rev_inps, [ds], [lsz, dk, dv, bsz, wy_rk or 0, 0, 0, 0], op=ScanOp(combine=MATRIX_SCAN_COMBINE_IR, gain_rank=max(2, int(op.gain_rank)), direction=rdir), attrs={"ad_phase": "bwd", "op_kind": "c2_matrix_scan_bwd", "matrix_scan": True, "transition_transpose": True, "batch": bsz, "seq_len": lsz, "d_k": dk, "d_v": dv, "wy_rank": wy_rk or 0, "scan_direction": rdir, "direction": rdir, "node_id": self._nid(f"matrix_scan_rev_{unm}"), "tile_program": bwd_tp}), fwd=nd)
         if nu: self.accum(unm, ds)
         if (na or ny) and anm:
-            s_prev = self.reg(f"{out}_shift_prev", out, shape=ds_sh, dtype=dt)
+            s_traj = out
+            if is_terminal:
+                s_traj = self.reg(f"{out}_traj_remat", None, shape=ds_sh, dtype=dt)
+                fwd_tp_full = tmi.lift_matrix_scan_to_tile_ir(bsz, lsz, dk, dv, wy_rank=wy_rk, direction=op.direction, atom=_mg_atom(dt))
+                fwd_inps_full: list[str | None] = [anm, unm, ynm] if ynm else [anm, unm]
+                self._emit_bwd(IRNode(nir.MG_OP_AIR_KERNEL, dt, fwd_inps_full, [s_traj], [lsz, dk, dv, bsz, wy_rk or 0, 0, 0, 0], op=ScanOp(combine=MATRIX_SCAN_COMBINE_IR, gain_rank=max(2, int(op.gain_rank)), direction=op.direction), attrs={"ad_phase": "remat", "op_kind": "c2_matrix_scan_traj_remat", "matrix_scan": True, "batch": bsz, "seq_len": lsz, "d_k": dk, "d_v": dv, "wy_rank": wy_rk or 0, "scan_direction": op.direction, "direction": op.direction, "node_id": self._nid(f"matrix_scan_traj_{out}"), "tile_program": fwd_tp_full}), fwd=nd)
+            s_prev = self.reg(f"{out}_shift_prev", None, shape=ds_sh, dtype=dt)
             sp_v = self.values[s_prev]; nel_p, rp, cp = _shape_rc(sp_v.shape, max(1, lsz * dk * dv)); at_p = _mg_atom(sp_v.mg_dtype)
             tp_sh = dc_replace(tmi.lift_pointwise_to_tile_ir(nel_p, "shift_prev", rows=rp, cols=cp, in_atom=at_p, out_atom=at_p), op=IndexMapOp(kind="shift_prev", concat_dim=-3 if len(ds_sh) >= 3 else -2))
-            self._emit_bwd(IRNode(nir.MG_OP_ELEMENTWISE, sp_v.mg_dtype, [out], [s_prev], [nel_p, nir.MG_EW_COPY, lsz, dk * dv, bsz, 1, 0, 0], op=IndexMapOp(kind="shift_prev", concat_dim=-3 if len(ds_sh) >= 3 else -2), attrs={"ad_phase": "bwd", "op_kind": "shift_prev", "scan_shift": -1, "seq_len": lsz, "node_id": self._nid(f"mscan_shift_prev_{out}"), "tile_program": tp_sh}), fwd=nd)
+            self._emit_bwd(IRNode(nir.MG_OP_ELEMENTWISE, sp_v.mg_dtype, [s_traj], [s_prev], [nel_p, nir.MG_EW_COPY, lsz, dk * dv, bsz, 1, 0, 0], op=IndexMapOp(kind="shift_prev", concat_dim=-3 if len(ds_sh) >= 3 else -2), attrs={"ad_phase": "bwd", "op_kind": "shift_prev", "scan_shift": -1, "seq_len": lsz, "node_id": self._nid(f"mscan_shift_prev_{out}"), "tile_program": tp_sh}), fwd=nd)
             da_mat_sh = (*ds_sh[:-2], dk, dk) if len(ds_sh) >= 2 else (dk, dk)
             if ynm is None:
                 da_sh = self.values[anm].shape if anm in self.values else da_mat_sh
@@ -804,7 +823,27 @@ class _ReverseModeEmitter:
             op_any: Any = nd.op
             if isinstance(op_any, ContractOp): self._vjp_contraction(nd, op_any); return
             if isinstance(op_any, Stream2COp): self._vjp_stream2c(nd); return
-            if (isinstance(op_any, RowFoldOp) and op_any.is_euclidean_norm and not op_any.is_bwd) or (isinstance(op_any, TransferOp) and op_any.is_fused_norm):
+            is_rms_row_fold = (
+                isinstance(op_any, RowFoldOp)
+                and op_any.is_euclidean_norm
+                and not op_any.is_bwd
+                and (
+                    op_any.has_affine_weight
+                    or nd.kind == nir.MG_OP_RMS_NORM
+                    or (
+                        bool(nd.inputs)
+                        and bool(nd.outputs)
+                        and isinstance(nd.inputs[0], str)
+                        and isinstance(nd.outputs[0], str)
+                        and nd.inputs[0] in self.values
+                        and nd.outputs[0] in self.values
+                        and self.values[nd.inputs[0]].shape == self.values[nd.outputs[0]].shape
+                        and len(self.values[nd.inputs[0]].shape) >= 2
+                        and int(self.values[nd.inputs[0]].shape[-1]) > 1
+                    )
+                )
+            )
+            if is_rms_row_fold or (isinstance(op_any, TransferOp) and op_any.is_fused_norm):
                 self._vjp_rms_norm(nd, op_any); return
             if isinstance(op_any, RowFoldOp): self._vjp_row_fold(nd, op_any); return
             if isinstance(op_any, TransferOp): self._vjp_transfer(nd); return

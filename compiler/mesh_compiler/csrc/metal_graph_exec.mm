@@ -157,7 +157,8 @@ struct InputBind {
 struct NoCopyEntry {
     __strong id<MTLBuffer> buf;
     uint64_t base_ptr;
-    uint64_t len;
+    uint64_t valid_len;
+    uint64_t mapped_len;
     uint64_t gpu_va;
 };
 
@@ -577,7 +578,7 @@ static inline void parallel_memcpy(uint8_t *dst, const void *src, uint64_t nb) {
     });
 }
 
-static int icb_submit_with_inputs_impl(
+static int icb_submit_with_inputs_core(
     MeshMetalGraph *g,
     int g_slot,
     uint64_t step_gen,
@@ -588,30 +589,40 @@ static int icb_submit_with_inputs_impl(
     int use_output_blits,
     int serialize_with_prev,
     int want_feedback,
+    int allow_nocopy,
     uint32_t *out_seq,
     void **out_timing_handle
 ) {
     (void)step_gen; (void)use_input_blits; (void)use_output_blits; (void)serialize_with_prev;
     if (n_inputs != (int)g->inputs.size()) return -2;
+    const bool nocopy_safe = (allow_nocopy != 0) && g->icb_inflight.empty();
     for (int i = 0; i < n_inputs; i++) {
         auto &ib = g->inputs[i];
         uint64_t nb = in_nbytes[i];
         if (nb > ib.nbytes) return -3;
         uint8_t *dst = ib.ring_cpu_ptrs[g_slot];
         uint64_t src_va = ib.ring_bufs[g_slot].gpuAddress + ib.ring_offs[g_slot];
+        bool matched_nocopy = false;
         if (nb > 0 && in_cpu_ptrs[i] != dst) {
             uint64_t uptr = reinterpret_cast<uintptr_t>(in_cpu_ptrs[i]);
-            bool matched_nocopy = false;
-            for (const auto &nc : g->nocopy_entries) {
-                if (uptr >= nc.base_ptr && (uptr + nb) <= (nc.base_ptr + nc.len)) {
-                    src_va = nc.gpu_va + (uptr - nc.base_ptr);
-                    matched_nocopy = true;
-                    break;
+            if (nocopy_safe && nb == ib.nbytes && (uptr & 3ull) == 0ull) {
+                for (const auto &nc : g->nocopy_entries) {
+                    if (uptr >= nc.base_ptr) {
+                        uint64_t rel = uptr - nc.base_ptr;
+                        if (rel <= nc.valid_len && ib.nbytes <= (nc.valid_len - rel)) {
+                            src_va = nc.gpu_va + rel;
+                            matched_nocopy = true;
+                            break;
+                        }
+                    }
                 }
             }
             if (!matched_nocopy) {
                 parallel_memcpy(dst, in_cpu_ptrs[i], nb);
             }
+        }
+        if (!matched_nocopy && ib.direct_ingest && nb < ib.nbytes) {
+            memset(dst + nb, 0, (size_t)(ib.nbytes - nb));
         }
         if ((size_t)g_slot < ib.in_va_ptrs.size() && ib.in_va_ptrs[g_slot]) {
             *ib.in_va_ptrs[g_slot] = src_va;
@@ -634,6 +645,28 @@ static int icb_submit_with_inputs_impl(
     return 0;
 }
 
+static int icb_submit_with_inputs_impl(
+    MeshMetalGraph *g,
+    int g_slot,
+    uint64_t step_gen,
+    int n_inputs,
+    const void *const *in_cpu_ptrs,
+    const uint64_t *in_nbytes,
+    int use_input_blits,
+    int use_output_blits,
+    int serialize_with_prev,
+    int want_feedback,
+    uint32_t *out_seq,
+    void **out_timing_handle
+) {
+    // Async submit always isolates caller buffers via ring_bufs (never retains external VA across async flight).
+    return icb_submit_with_inputs_core(
+        g, g_slot, step_gen, n_inputs, in_cpu_ptrs, in_nbytes,
+        use_input_blits, use_output_blits, serialize_with_prev, want_feedback,
+        /*allow_nocopy=*/0, out_seq, out_timing_handle
+    );
+}
+
 static int icb_run_sync_impl(
     MeshMetalGraph *g,
     int g_slot,
@@ -644,7 +677,10 @@ static int icb_run_sync_impl(
     int use_output_blits
 ) {
     uint32_t seq = 0;
-    int rc = icb_submit_with_inputs_impl(g, g_slot, step_gen, n_inputs, in_cpu_ptrs, in_nbytes, 0, use_output_blits, 0, 0, &seq, nullptr);
+    int rc = icb_submit_with_inputs_core(
+        g, g_slot, step_gen, n_inputs, in_cpu_ptrs, in_nbytes,
+        0, use_output_blits, 0, 0, /*allow_nocopy=*/1, &seq, nullptr
+    );
     if (rc != 0) return rc;
     return icb_wait_impl(g, seq, g_slot);
 }
@@ -1518,24 +1554,29 @@ void mesh_metal_graph_destroy(MeshMetalGraph *g) {
     }
 }
 
-uint64_t mesh_metal_graph_register_nocopy(MeshMetalGraph *g, void *user_ptr, uint64_t aligned_nbytes) {
-    if (!g || !g->use_mtl4 || !g->rset4 || !user_ptr || aligned_nbytes < 16384ull) return 0ull;
+uint64_t mesh_metal_graph_register_nocopy(MeshMetalGraph *g, void *user_ptr, uint64_t valid_nbytes) {
+    if (!g || !g->use_mtl4 || !g->rset4 || !user_ptr || valid_nbytes < 16384ull) return 0ull;
+    if (!g->icb_inflight.empty()) return 0ull;
     uintptr_t uptr = reinterpret_cast<uintptr_t>(user_ptr);
     if ((uptr & 16383u) != 0u) return 0ull;
-    uint64_t aln = (aligned_nbytes + 16383ull) & ~16383ull;
+    uint64_t aln = (valid_nbytes + 16383ull) & ~16383ull;
     @autoreleasepool {
         if (@available(macOS 26.0, *)) {
             id<MTLResidencySet> rset = (id<MTLResidencySet>)g->rset4;
             for (auto &nc : g->nocopy_entries) {
                 if (nc.base_ptr == (uint64_t)uptr) {
-                    if (nc.len >= aln) return nc.gpu_va;
+                    if (nc.mapped_len >= aln) {
+                        if (valid_nbytes > nc.valid_len) nc.valid_len = valid_nbytes;
+                        return nc.gpu_va;
+                    }
                     [rset removeAllocation:nc.buf];
                     id<MTLBuffer> nb = [g->dev newBufferWithBytesNoCopy:user_ptr length:(NSUInteger)aln options:MTLResourceStorageModeShared deallocator:nil];
                     if (!nb) { [rset commit]; return 0ull; }
                     [rset addAllocation:nb];
                     [rset commit];
                     nc.buf = nb;
-                    nc.len = aln;
+                    nc.valid_len = valid_nbytes;
+                    nc.mapped_len = aln;
                     nc.gpu_va = nb.gpuAddress;
                     return nc.gpu_va;
                 }
@@ -1549,7 +1590,7 @@ uint64_t mesh_metal_graph_register_nocopy(MeshMetalGraph *g, void *user_ptr, uin
             [rset addAllocation:b];
             [rset commit];
             uint64_t va = b.gpuAddress;
-            g->nocopy_entries.push_back({b, (uint64_t)uptr, aln, va});
+            g->nocopy_entries.push_back({b, (uint64_t)uptr, valid_nbytes, aln, va});
             return va;
         }
     }
@@ -2214,6 +2255,9 @@ int mesh_metal_graph_finalize_with_plan(MeshMetalGraph *g, int requested_transpo
             }
 
             // Direct CB MTL4 setup (multi-stream or indirect dispatch)
+            for (const auto &ib : g->inputs) {
+                if (ib.direct_ingest) return -4;
+            }
             MTLResidencySetDescriptor *rsd = [MTLResidencySetDescriptor new];
             rsd.initialCapacity = allocs.count + 4;
             id<MTLResidencySet> rset = [g->dev newResidencySetWithDescriptor:rsd error:&err];
@@ -2281,6 +2325,11 @@ int mesh_metal_graph_finalize_with_plan(MeshMetalGraph *g, int requested_transpo
 
             g->active_transport = MESH_MTL_TRANSPORT_DIRECT_CB;
             g->ops = (g->num_streams == 1) ? &kExecOpsDirectMtl4Single : &kExecOpsDirectMtl4Multi;
+        }
+        if (g->active_transport != MESH_MTL_TRANSPORT_PERSISTENT_ICB) {
+            for (const auto &ib : g->inputs) {
+                if (ib.direct_ingest) return -4;
+            }
         }
         g->finalized = true;
         return 0;

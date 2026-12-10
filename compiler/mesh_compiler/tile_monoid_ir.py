@@ -1559,7 +1559,8 @@ def _gen_apple_nax_cands(prog: TileMonoidProgram, node: NodeArch, tspec: CodecTr
             for bn in bn_grid:
                 for bk in bks:
                     sk_cands: tuple[int, ...] = (1,)
-                    if sk_base_ok:
+                    n_base_tiles = ((int(prog.m) + bm - 1) // bm) * ((int(prog.n) + bn - 1) // bn)
+                    if sk_base_ok and n_base_tiles < max(1, int(node.total_cus)) * 4:
                         legal_sp = [1]
                         for sp in (2, 4, 8):
                             if is_oz_cd:
