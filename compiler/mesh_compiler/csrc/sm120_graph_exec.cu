@@ -60,6 +60,10 @@ inline void* get_slot_ptr(const Sm120GraphPlan* p, int32_t s) {
     return (s >= 0 && s < p->num_slots) ? p->slot_ptrs[s] : nullptr;
 }
 
+inline void* offset_slot_ptr(void* base, int64_t byte_off) {
+    return (base && byte_off > 0) ? reinterpret_cast<void*>(reinterpret_cast<uint8_t*>(base) + byte_off) : base;
+}
+
 inline const Sm120CuFuncLaunchDesc* validate_cu_func_op(const Sm120OpDesc& op, int32_t num_slots) {
     if (op.u[0] == 0) return nullptr;
     const Sm120CuFuncLaunchDesc* ld = reinterpret_cast<const Sm120CuFuncLaunchDesc*>(static_cast<uintptr_t>(op.u[0]));
@@ -184,7 +188,9 @@ int sm120_graph_dispatch_ops(Sm120GraphPlan* p, cudaStream_t st) {
                 void* op_st_vp = st_vp;
                 if ((rc = select_tile_stream(tile_lane, op_st_vp)) != 0) return rc;
                 Sm120TilePublishDesc d{};
-                d.src = sp(op.in_slots[0]); d.local_dst = sp(op.out_slots[0]); d.peer_dst = sp(op.out_slots[1]);
+                d.src = offset_slot_ptr(sp(op.in_slots[0]), op.u[4]);
+                d.local_dst = offset_slot_ptr(sp(op.out_slots[0]), op.u[5]);
+                d.peer_dst = offset_slot_ptr(sp(op.out_slots[1]), op.u[5]);
                 d.row_indices = sp(op.in_slots[1]); d.dev_row_count = sp(op.in_slots[2]); d.dev_seq = sp(op.in_slots[3]);
                 d.dev_done = sp(op.in_slots[4]); d.peer_flag = sp(op.out_slots[2]);
                 d.aux_src[0] = sp(op.in_slots[5]); d.aux_peer_dst[0] = sp(op.out_slots[3]);
@@ -201,8 +207,9 @@ int sm120_graph_dispatch_ops(Sm120GraphPlan* p, cudaStream_t st) {
                 void* op_st_vp = st_vp;
                 if ((rc = select_tile_stream(tile_lane, op_st_vp)) != 0) return rc;
                 Sm120TileAwaitFoldDesc d{};
-                d.out = sp(op.out_slots[0]); d.out_aux = sp(op.out_slots[1]);
-                d.local_src = sp(op.in_slots[0]); d.peer_src = sp(op.in_slots[1]);
+                d.out = offset_slot_ptr(sp(op.out_slots[0]), op.u[3]); d.out_aux = sp(op.out_slots[1]);
+                d.local_src = offset_slot_ptr(sp(op.in_slots[0]), op.u[2]);
+                d.peer_src = offset_slot_ptr(sp(op.in_slots[1]), op.u[4]);
                 d.local_aux = sp(op.in_slots[2]); d.peer_aux = sp(op.in_slots[3]);
                 d.row_indices = sp(op.in_slots[4]); d.local_flag = sp(op.in_slots[5]); d.dev_seq = sp(op.in_slots[6]);
                 d.num_rows = op.u[0]; d.row_elems = op.u[1];

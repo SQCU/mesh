@@ -114,6 +114,9 @@ class DirectRingCrossing:
     rank_shard_bytes: tuple[int, ...] = ()
     rank_byte_offsets: tuple[int, ...] = ()
     skip_own_add: int = 0
+    rank_shard_pages: tuple[int, ...] = ()
+    rank_page_offsets: tuple[int, ...] = ()
+    total_gather_pages: int = 0
 
 
 def _bind_mesh0_aot_symbols(lib: ctypes.CDLL, ctx_ptr_ty: Any) -> None:
@@ -388,20 +391,19 @@ class Mesh0AotSession:
         shard_bytes, shard_pages, tx_pages = max(1, int(stage_plan.shard_bytes)), max(1, int(stage_plan.shard_pages)), max(1, int(stage_plan.tx_pages))
         in_b = shard_bytes if in_bytes is None else int(in_bytes)
         out_b = shard_bytes if out_bytes is None else int(out_bytes)
-        sharded_tx = (ck in ("reducescatter", "all_to_all")) and (is_compressed_wire_codec(wc) or (shard_bytes % _MESH_PAGE_BYTES) != 0)
         strip_count, flow_slices = max(1, int(stage_plan.strip_count)), tuple(stage_plan.flow_slices)
 
         rx_src_ranks = sorted({int(sl.src_rank) for sl in flow_slices if int(sl.dst_rank) == self.rank})
         has_tx = any(int(sl.src_rank) == self.rank for sl in flow_slices)
         skip_own = int(getattr(stage_plan, "skip_own_add", 0) or 0)
-        if role == "all_gather" or skip_own == 2:
+        if role in ("all_gather", "packed_tree_bcast") or skip_own == 2:
             await_mode = "copy_rx" if rx_src_ranks else "noop"
-        elif role in ("packed_tree_allreduce", "streaming_reduce_relay") and skip_own == 1:
-            await_mode = "reduce" if len(rx_src_ranks) >= 2 else ("copy_rx" if rx_src_ranks else "noop")
+        elif skip_own == 1:
+            await_mode = "reduce_rx_only" if len(rx_src_ranks) >= 2 else ("copy_rx" if rx_src_ranks else "noop")
         elif role in ("reduce_scatter", "cut_exchange"):
             await_mode = "reduce" if rx_src_ranks else ("copy_local" if int(stage_plan.own_stage_idx) < 0 else "noop")
         elif ck in _REDUCE_COLLECTIVES:
-            await_mode = "reduce" if rx_src_ranks else "copy_local"
+            await_mode = "reduce" if rx_src_ranks else ("noop" if role in ("packed_tree_allreduce", "streaming_reduce_relay") else "copy_local")
         elif ck in _GATHER_COLLECTIVES:
             await_mode = "gather"
         else:
@@ -418,6 +420,23 @@ class Mesh0AotSession:
         else:
             rank_sh_bytes = tuple(shard_bytes for _ in range(self.world_size))
             rank_byte_offs = tuple(r * shard_bytes for r in range(self.world_size))
+        raw_rsp = tuple(int(x) for x in (getattr(stage_plan, "rank_shard_pages", ()) or ()))
+        if len(raw_rsp) == self.world_size and sum(raw_rsp) > 0:
+            rank_sh_pages = raw_rsp
+        else:
+            rank_sh_pages = tuple(shard_pages for _ in range(self.world_size))
+        acc_p = 0
+        r_poffs: list[int] = []
+        for rp in rank_sh_pages:
+            r_poffs.append(acc_p)
+            acc_p += rp
+        rank_page_offs = tuple(r_poffs)
+        total_gather_pages = max(1, sum(rank_sh_pages))
+        sharded_tx = (ck in ("reducescatter", "all_to_all")) and (
+            is_compressed_wire_codec(wc)
+            or any((rb % _MESH_PAGE_BYTES) != 0 for rb in rank_sh_bytes)
+            or (len(set(rank_sh_bytes)) > 1)
+        )
 
         strip_axis = str(getattr(stage_plan, "strip_axis", "row") or "row").strip().lower()
         cr_rows = max(1, int(getattr(stage_plan, "row_count", 1) or 1))
@@ -470,10 +489,15 @@ class Mesh0AotSession:
         n_non_relay_tx = sum(1 for e in tx_events if not e[10])
         pub_cfg_sz = max(256, (6 + 2 * strip_count + 3 * n_non_relay_tx) * 4)
         pub_done_sz = max(256, strip_count * 64)
+        await_cfg_sz = max(256, (16 + 4 * total_gather_pages) * 4)
         va_sz = max(256, n_rx_peers * 8)
         def _port(pid: str, sz: int, al: int) -> PersistentStatePort:
             return PersistentStatePort(pid, pid, pid, sz, align_bytes=al)
 
+        rx_peer_pages = tuple(
+            max(1, rank_sh_pages[rx_src_ranks[p_idx]]) if await_mode == "gather" else shard_pages
+            for p_idx in range(n_rx_peers)
+        )
         ports: list[PersistentStatePort] = [_port("page_slot", page_slot_sz, 256)]
         for g in range(self.gen_slots):
             ports.extend((
@@ -482,7 +506,7 @@ class Mesh0AotSession:
                 _port(f"rx_tr_{g}", total_rx_trailer_bytes, _MESH_PAGE_BYTES),
             ))
             for p_idx in range(n_rx_peers):
-                ports.append(_port(f"rx_{g}_{p_idx}", shard_pages * _MESH_PAGE_BYTES, _MESH_PAGE_BYTES))
+                ports.append(_port(f"rx_{g}_{p_idx}", rx_peer_pages[p_idx] * _MESH_PAGE_BYTES, _MESH_PAGE_BYTES))
             if n_rx_peers >= 2:
                 ports.append(_port(f"rx_va_{g}", va_sz, 256))
             for r_idx, ev in enumerate(tx_events):
@@ -491,7 +515,7 @@ class Mesh0AotSession:
             ports.extend((
                 _port(f"pub_cfg_{g}", pub_cfg_sz, 256),
                 _port(f"pub_done_{g}", pub_done_sz, 256),
-                _port(f"await_cfg_{g}", 256, 256),
+                _port(f"await_cfg_{g}", await_cfg_sz, 256),
             ))
         pt_plan = pack_cooperative_page_table(
             (ProgramPageTableEntry(f"crossing_{len(self.crossings)}_{op_id}", 0, (), (), tuple(ports)),),
@@ -519,7 +543,7 @@ class Mesh0AotSession:
             rx_tr = _slice(f"rx_tr_{g}", total_rx_trailer_bytes)
             tx_tr_p0, rx_tr_p0 = _require_page(tx_tr, "trailer"), _require_page(rx_tr, "trailer")
 
-            g_rx_peers = tuple(_slice(f"rx_{g}_{p_idx}", shard_pages * _MESH_PAGE_BYTES) for p_idx in range(n_rx_peers))
+            g_rx_peers = tuple(_slice(f"rx_{g}_{p_idx}", rx_peer_pages[p_idx] * _MESH_PAGE_BYTES) for p_idx in range(n_rx_peers))
             if n_rx_peers >= 2:
                 va_buf = _slice(f"rx_va_{g}", va_sz)
                 va_buf.copy_from_bytes(struct.pack(f"<{n_rx_peers}Q", *(int(b.gpu_address) for b in g_rx_peers)))
@@ -561,7 +585,7 @@ class Mesh0AotSession:
             strip_plans_all.append(g_plans)
             pub_cfg_bufs.append(_slice(f"pub_cfg_{g}", pub_cfg_sz))
             pub_done_bufs.append(_slice(f"pub_done_{g}", pub_done_sz))
-            await_cfg_bufs.append(_slice(f"await_cfg_{g}", 256))
+            await_cfg_bufs.append(_slice(f"await_cfg_{g}", await_cfg_sz))
 
         crossing = DirectRingCrossing(
             len(self.crossings), op_id, ck, fused_producer_op_id, in_b, out_b, shard_bytes, shard_bytes, int(total_elems),
@@ -571,6 +595,7 @@ class Mesh0AotSession:
             tuple(pub_done_bufs), tuple(await_cfg_bufs), page_slot_buf, tuple(strip_plans_all), tuple(relay_bufs_all),
             True, wc, getattr(stage_plan, "sync_contract", None), slab_buf, pt_plan, strip_axis, cr_rows, cr_cols,
             rank_shard_bytes=rank_sh_bytes, rank_byte_offsets=rank_byte_offs, skip_own_add=skip_own,
+            rank_shard_pages=rank_sh_pages, rank_page_offsets=rank_page_offs, total_gather_pages=total_gather_pages,
         )
         self.crossings.append(crossing)
         return crossing
@@ -581,7 +606,8 @@ class Mesh0AotSession:
             tx_gen_base: dict[int, list[int]] = {}
             flat_tx: dict[int, list[_MeshAotTxOp]] = {}
             for port in self._all_aot_ports:
-                bases, f_tx = [], []
+                bases: list[int] = []
+                f_tx: list[_MeshAotTxOp] = []
                 for g in range(self.gen_slots):
                     bases.append(len(f_tx))
                     f_tx.extend(self._port_tx_ops_by_gen[port][g])
@@ -613,7 +639,9 @@ class Mesh0AotSession:
         for g in range(self.gen_slots):
             entries: list[Any] = []
             for cr in self.crossings:
-                total_qwords = cr.total_elems if is_compressed_wire_codec(cr.wire_codec) else (cr.in_bytes + 7) // 8
+                elem_b_cr = 4 if str(cr.dtype_str).strip().lower() in ("f32", "fp32", "float32") else 2
+                kick_bytes = int(cr.rank_shard_bytes[self.rank]) if (cr.collective_kind == "allgather" and self.rank < len(cr.rank_shard_bytes) and cr.rank_shard_bytes[self.rank] > 0) else cr.in_bytes
+                total_qwords = (kick_bytes // elem_b_cr) if is_compressed_wire_codec(cr.wire_codec) else (kick_bytes + 7) // 8
                 words = [cr.strip_count, cr.expected_tgs_per_strip, cr.row_tiles_per_strip, total_qwords] + [0] * (2 * cr.strip_count)
                 w_off = len(words)
                 kick_meta: list[tuple[int, int, int]] = []
@@ -627,10 +655,19 @@ class Mesh0AotSession:
                     words.extend((cr.pages_per_frame, cr.shard_bytes))
                 cr.pub_cfg_bufs[g].copy_from_bytes(struct.pack(f"<{len(words)}I", *words))
                 pps_aw = max(1, cr.pages_per_frame // max(1, cr.strip_count))
-                bps_aw = max(1, ((cr.total_elems + 63) // 64) // max(1, cr.strip_count))
-                cr.await_cfg_bufs[g].copy_from_bytes(
-                    struct.pack("<12I", 0, 0, cr.total_elems, cr.n_peers, cr.slots_per_peer, cr.pages_per_frame, cr.shard_bytes, self.rank, pps_aw, bps_aw, 0, cr.strip_count)
-                )
+                aw_elems = (int(cr.rank_shard_bytes[self.rank]) // elem_b_cr) if (cr.collective_kind == "reducescatter" and self.rank < len(cr.rank_shard_bytes) and cr.rank_shard_bytes[self.rank] > 0) else cr.total_elems
+                bps_aw = max(1, ((aw_elems + 63) // 64) // max(1, cr.strip_count))
+                aw_words = [0, 0, aw_elems, cr.n_peers, cr.slots_per_peer, cr.pages_per_frame, cr.shard_bytes, self.rank, pps_aw, bps_aw, 0, cr.strip_count, 0, 0, 0, 0]
+                rx_r_to_slot = {sr: idx for idx, sr in enumerate(sorted({r for r in range(self.world_size) if r != self.rank and (r >= len(cr.rank_shard_pages) or cr.rank_shard_pages[r] > 0)}))}
+                if len(cr.rank_shard_pages) == self.world_size and len(cr.rank_shard_bytes) == self.world_size:
+                    for r_id in range(self.world_size):
+                        r_pgs = int(cr.rank_shard_pages[r_id])
+                        r_bo = int(cr.rank_byte_offsets[r_id])
+                        r_bl = int(cr.rank_shard_bytes[r_id])
+                        p_slot_u32 = 0xFFFFFFFF if r_id == self.rank else rx_r_to_slot.get(r_id, 0)
+                        for pg_in in range(r_pgs):
+                            aw_words.extend((p_slot_u32, pg_in, r_bo, r_bl))
+                cr.await_cfg_bufs[g].copy_from_bytes(struct.pack(f"<{len(aw_words)}I", *aw_words))
                 tx_ptr = ctypes.cast(int(cr.tx_trailer_bufs[g].ptr), ctypes.POINTER(_u64))
                 aw_ep_ptr = ctypes.cast(int(cr.await_cfg_bufs[g].ptr), ctypes.POINTER(_u64))
                 aw_lg_ptr = ctypes.cast(int(cr.await_cfg_bufs[g].ptr) + 40, ctypes.POINTER(_u32))
@@ -796,7 +833,7 @@ def _emit_codec_page_op_ir(wire_codec: str, direction: str, page_i8: str, b_var:
     lay = codec_page_layout(expr, page_bytes=_MESH_PAGE_BYTES)
     prog = lower_codec_expr(expr, direction=direction, skip_fwht=True, wire_page_mode=True)
     ptr_ir, bmap, bty = _emit_codec_page_stream_ptrs(lay.stream_specs, page_i8, b_var, pfx)
-    return ptr_ir + emit_codec_air_ssa(prog, pfx, coherent=coherent, lane_var=lane_var, in_pair=in_pair, buf_map=bmap, buf_types=bty)
+    return ptr_ir + emit_codec_air_ssa(prog, pfx, coherent=coherent, lane_var=lane_var, in_pair=in_pair or ("", ""), buf_map=bmap, buf_types=bty)
 
 
 def _emit_peer_va_ptr(peer_i32: str | None, byte_off: str, dst_ty: str, pfx: str) -> tuple[str, str]:
@@ -950,10 +987,13 @@ def _emit_compressed_stage_kick_ir(kick_name: str, *, wire_codec: str, sharded_t
     pk_ir = _emit_codec_page_op_ir(wire_codec, "encode", tx_p8, "%b", "kpk", in_pair=(za, zb), coherent=True)
     k_args, sig = _stage_kick_abi("bfloat", "i64", sharded_tx)
     base_calc = (
-        "  %spp_p = getelementptr inbounds i32, i32 addrspace(1)* %await_cfg, i64 5\n  %sh_pg = load i32, i32 addrspace(1)* %spp_p, align 4\n"
-        "  %shb_p = getelementptr inbounds i32, i32 addrspace(1)* %await_cfg, i64 6\n  %sh_b = load i32, i32 addrspace(1)* %shb_p, align 4\n"
-        "  %tot_el = lshr i32 %sh_b, 1\n  %tot_el64 = zext i32 %tot_el to i64\n  %sh_id = udiv i32 %group, %sh_pg\n  %pg_in = urem i32 %group, %sh_pg\n"
-        f"  %sh_id64 = zext i32 %sh_id to i64\n  %pg_in64 = zext i32 %pg_in to i64\n  %pg64 = zext i32 %group to i64\n  %src_sh_base = mul nuw i64 %sh_id64, %tot_el64\n  %blk_pg_base = mul nuw i64 %pg_in64, {bpp}\n"
+        "  %g4 = shl nuw i32 %group, 2\n  %ge0 = add nuw i32 %g4, 16\n  %ge1 = add nuw i32 %ge0, 1\n  %ge2 = add nuw i32 %ge0, 2\n  %ge3 = add nuw i32 %ge0, 3\n"
+        "  %ge1_64 = zext i32 %ge1 to i64\n  %ge2_64 = zext i32 %ge2 to i64\n  %ge3_64 = zext i32 %ge3 to i64\n"
+        "  %pgip = getelementptr inbounds i32, i32 addrspace(1)* %await_cfg, i64 %ge1_64\n  %pg_in = load i32, i32 addrspace(1)* %pgip, align 4\n"
+        "  %rbo_p = getelementptr inbounds i32, i32 addrspace(1)* %await_cfg, i64 %ge2_64\n  %r_boff = load i32, i32 addrspace(1)* %rbo_p, align 4\n"
+        "  %rbl_p = getelementptr inbounds i32, i32 addrspace(1)* %await_cfg, i64 %ge3_64\n  %r_blen = load i32, i32 addrspace(1)* %rbl_p, align 4\n"
+        "  %tot_el = lshr i32 %r_blen, 1\n  %tot_el64 = zext i32 %tot_el to i64\n  %src_bo_el = lshr i32 %r_boff, 1\n  %src_sh_base = zext i32 %src_bo_el to i64\n"
+        f"  %pg_in64 = zext i32 %pg_in to i64\n  %pg64 = zext i32 %group to i64\n  %blk_pg_base = mul nuw i64 %pg_in64, {bpp}\n"
         if sharded_tx else
         f"  %telp = getelementptr inbounds i32, i32 addrspace(1)* %pub_cfg, i64 3\n  %tot_el = load i32, i32 addrspace(1)* %telp, align 4\n  %tot_el64 = zext i32 %tot_el to i64\n  %pg64 = zext i32 %group to i64\n  %src_sh_base = add nuw i64 0, 0\n  %blk_pg_base = mul nuw i64 %pg64, {bpp}\n"
     )
@@ -968,11 +1008,14 @@ def _emit_stage_kick_ir(kick_name: str, *, sharded_tx: bool, sync_contract: Any 
     k_args, sig = _stage_kick_abi(ty, ty, sharded_tx)
     if sharded_tx:
         setup = (
-            "  %spp_p = getelementptr inbounds i32, i32 addrspace(1)* %await_cfg, i64 5\n  %sh_pg = load i32, i32 addrspace(1)* %spp_p, align 4\n"
-            "  %shb_p = getelementptr inbounds i32, i32 addrspace(1)* %await_cfg, i64 6\n  %sh_b = load i32, i32 addrspace(1)* %shb_p, align 4\n"
-            "  %lim = lshr i32 %sh_b, 1\n  %sh_id = udiv i32 %group, %sh_pg\n  %pg_in = urem i32 %group, %sh_pg\n"
-            "  %sh_id64 = zext i32 %sh_id to i64\n  %lim64 = zext i32 %lim to i64\n  %pg_in64 = zext i32 %pg_in to i64\n  %g64 = zext i32 %group to i64\n"
-            "  %src_base = mul nuw i64 %sh_id64, %lim64\n  %pg_off = shl nuw i64 %pg_in64, 11\n  %dst_base = shl nuw i64 %g64, 11\n"
+            "  %g4 = shl nuw i32 %group, 2\n  %ge0 = add nuw i32 %g4, 16\n  %ge1 = add nuw i32 %ge0, 1\n  %ge2 = add nuw i32 %ge0, 2\n  %ge3 = add nuw i32 %ge0, 3\n"
+            "  %ge1_64 = zext i32 %ge1 to i64\n  %ge2_64 = zext i32 %ge2 to i64\n  %ge3_64 = zext i32 %ge3 to i64\n"
+            "  %pgip = getelementptr inbounds i32, i32 addrspace(1)* %await_cfg, i64 %ge1_64\n  %pg_in = load i32, i32 addrspace(1)* %pgip, align 4\n"
+            "  %rbo_p = getelementptr inbounds i32, i32 addrspace(1)* %await_cfg, i64 %ge2_64\n  %r_boff = load i32, i32 addrspace(1)* %rbo_p, align 4\n"
+            "  %rbl_p = getelementptr inbounds i32, i32 addrspace(1)* %await_cfg, i64 %ge3_64\n  %r_blen = load i32, i32 addrspace(1)* %rbl_p, align 4\n"
+            "  %lim = lshr i32 %r_blen, 1\n  %lim64 = zext i32 %lim to i64\n  %src_bo_el = lshr i32 %r_boff, 1\n  %src_base = zext i32 %src_bo_el to i64\n"
+            "  %pg_in64 = zext i32 %pg_in to i64\n  %g64 = zext i32 %group to i64\n"
+            "  %pg_off = shl nuw i64 %pg_in64, 11\n  %dst_base = shl nuw i64 %g64, 11\n"
         )
         idx_calc = "  %sidx = add nuw i64 %src_base, %chk_idx\n  %didx = add nuw i64 %dst_base, %u64\n"
     else:
@@ -1233,18 +1276,20 @@ def _emit_dual_width_copy_ir(*, out_ty: str, is_gather: bool, is_rx: bool, local
         idx_v, lim_v, dst_i, out_p = f"%src_{sfx}", f"%lim_{sfx}", f"%dst_{sfx}", f"%out_{sfx}"
         bc_loc, loc_base = ("", "%LOCAL_IN") if w == 64 else (f"  %loc16_{sfx} = bitcast i64 addrspace(1)* %LOCAL_IN to i16 addrspace(1)*\n", f"%loc16_{sfx}")
         if is_gather:
-            init_off, pg_src = f"  %dsh_{sfx} = mul nuw i64 %sr64, {lim_v}\n", "%pgi64_c"
+            init_off, pg_src = f"  %dsh32_{sfx} = lshr i32 %rank_boff, {sh_b_shift}\n  %dsh_{sfx} = zext i32 %dsh32_{sfx} to i64\n", "%pgi64_c"
             load_body = (
                 f"  br i1 %is_self, label %cp{w}_loc, label %cp{w}_rx\ncp{w}_loc:\n  %lp_{sfx} = getelementptr inbounds i{w}, i{w} addrspace(1)* {loc_base}, i64 {idx_v}\n"
                 f"  %lv_{sfx} = {_air_ld(w, f'%lp_{sfx}', not local_cached)}\n  br label %cp{w}_st\ncp{w}_rx:\n{_rx_ld(w, idx_v, f'%rv_{sfx}', sfx)}\n  br label %cp{w}_st\n"
                 f"cp{w}_st:\n  %val_{sfx} = phi i{w} [ %lv_{sfx}, %cp{w}_loc ], [ %rv_{sfx}, %cp{w}_rx ]\n  {dst_i} = add nuw i64 %dsh_{sfx}, {idx_v}\n"
             )
+            len_var = "%rank_blen"
         else:
             init_off, pg_src = "", "%fpg64"
             ld_ir = _rx_ld(w, idx_v, f"%val_{sfx}", sfx) if is_rx else f"  %lp_{sfx} = getelementptr inbounds i{w}, i{w} addrspace(1)* {loc_base}, i64 {idx_v}\n  %val_{sfx} = {_air_ld(w, f'%lp_{sfx}', not local_cached)}"
             load_body = f"{ld_ir}\n  {dst_i} = add nuw i64 {idx_v}, 0\n"
+            len_var = "%tot_b"
         blocks.append(
-            f"cp{w}_init:\n  %shn_{sfx} = lshr i32 %tot_b, {sh_b_shift}\n  {lim_v} = zext i32 %shn_{sfx} to i64\n{init_off}  %pg_{sfx} = shl nuw i64 {pg_src}, {pg_shift}\n"
+            f"cp{w}_init:\n  %shn_{sfx} = lshr i32 {len_var}, {sh_b_shift}\n  {lim_v} = zext i32 %shn_{sfx} to i64\n{init_off}  %pg_{sfx} = shl nuw i64 {pg_src}, {pg_shift}\n"
             f"  {out_p} = bitcast {out_ty} addrspace(1)* %OUT to i{w} addrspace(1)*\n{bc_loc}  br label %cp{w}_h\n"
             f"cp{w}_h:\n  %it_{sfx} = phi i32 [ 0, %cp{w}_init ], [ %itn_{sfx}, %cp{w}_l ]\n  %ok_{sfx} = icmp ult i32 %it_{sfx}, {n_it}\n  br i1 %ok_{sfx}, label %cp{w}_b, label %done_all\n"
             f"cp{w}_b:\n  %its_{sfx} = shl nuw i32 %it_{sfx}, 5\n  %q_{sfx} = or i32 %its_{sfx}, %tid\n  %q64_{sfx} = zext i32 %q_{sfx} to i64\n  {idx_v} = add nuw i64 %pg_{sfx}, %q64_{sfx}\n  %in_{sfx} = icmp ult i64 {idx_v}, {lim_v}\n  br i1 %in_{sfx}, label %cp{w}_go, label %cp{w}_l\n"
@@ -1267,10 +1312,10 @@ def compile_mesh0_aot_collective_metallib(
         raise TypeError(f"compile_mesh0_aot_collective_metallib requires an explicit AirCapability operand; got {type(cap).__name__}")
     is_f32, mk, wc, ob = str(dtype).strip().lower() in ("f32", "fp32", "float32"), str(monoid_kind).strip().lower(), str(wire_codec or "bf16").strip().lower(), str(out_basis or "id").strip().lower()
     if mk not in ("c0_sum", "c0_max", "c0_min", "overwrite"): raise ValueError(f"Unsupported AOT monoid_kind={monoid_kind!r}")
-    if await_mode not in ("reduce", "gather", "copy_rx", "copy_local"): raise ValueError(f"Unsupported AOT await_mode={await_mode!r}")
+    if await_mode not in ("reduce", "reduce_rx_only", "gather", "copy_rx", "copy_local"): raise ValueError(f"Unsupported AOT await_mode={await_mode!r}")
     if wc not in ("bf16", "fp32") and not is_compressed_wire_codec(wc): raise ValueError(f"Unsupported AOT wire_codec={wire_codec!r}")
     if ob not in ("id", "fwht64_i8", "fwht64_bf16"): raise ValueError(f"Unsupported AOT out_basis={out_basis!r}; expected 'id', 'fwht64_i8', or 'fwht64_bf16'")
-    if is_compressed_wire_codec(wc) and (is_f32 or (await_mode == "reduce" and mk != "c0_sum") or await_mode in ("gather", "copy_local")):
+    if is_compressed_wire_codec(wc) and (is_f32 or (await_mode in ("reduce", "reduce_rx_only") and mk != "c0_sum") or await_mode in ("gather", "copy_local")):
         raise ValueError(f"Illegal compressed wire_codec={wc!r} for dtype={dtype!r}, await_mode={await_mode!r}, monoid_kind={mk!r} (silent bf16 downgrade forbidden)")
     is_comp = is_compressed_wire_codec(wc)
     has_fwht = _wire_codec_has_fwht(wc) if is_comp else False
@@ -1299,22 +1344,35 @@ def compile_mesh0_aot_collective_metallib(
         bpp = resolve_wire_page_spec(wc)[0]
         sp_kick, ir_kick = _emit_compressed_stage_kick_ir(kick_name, wire_codec=wc, sharded_tx=sharded_tx, sync_contract=sync_contract, rad_sign_mask=eff_rad_mask)
         f_args, f_params = _emit_fold_abi_signature("i64" if chain_pub else ("i8" if is_fwht64_i8 else "bfloat"), local_cached=local_cached, multi_peer=multi_peer, chain_pub=chain_pub, has_out_scale=is_fwht64_i8, wait_local_done=wait_local_done)
-        if await_mode == "reduce":
-            loc_ir, loc_p8 = _emit_page_i8_ptr("%LOCAL_IN", "%pg_qoff", "loc")
-            if local_cached:
+        if await_mode in ("reduce", "reduce_rx_only"):
+            is_rx_only = await_mode == "reduce_rx_only"
+            loc_ir, loc_p8 = ("", "") if is_rx_only else _emit_page_i8_ptr("%LOCAL_IN", "%pg_qoff", "loc")
+            if is_rx_only:
+                if multi_peer:
+                    va0_ir, r0_p8 = _emit_peer_va_ptr(None, "%pg_boff", "i8", "mp0")
+                    loc_init_ir, l0_v, l1_v = va0_ir + _emit_codec_page_op_ir(wc, "decode", r0_p8, "%b", "lu", coherent=True), "%lu_out_a", "%lu_out_b"
+                else:
+                    r0_ir, r0_p8 = _emit_page_i8_ptr("%RX_DATA_0", "%pg_qoff", "rx0")
+                    loc_init_ir, l0_v, l1_v = r0_ir + _emit_codec_page_op_ir(wc, "decode", r0_p8, "%b", "lu", coherent=True), "%lu_out_a", "%lu_out_b"
+            elif local_cached:
                 lfw_ir, l0_v, l1_v = _emit_fwht64_ssa("%la0", "%la1", "%lane", "lfw", apply_sign=True) if has_fwht else ("", "%la0", "%la1")
                 loc_init_ir = f"  %loc_bf = bitcast i64 addrspace(1)* %LOCAL_IN to bfloat addrspace(1)*\n{_emit_bfloat_guarded_load_pair('%loc_bf', 'la', 'lld')}{lfw_ir}\n"
             else:
                 loc_init_ir, l0_v, l1_v = _emit_codec_page_op_ir(wc, "decode", loc_p8, "%b", "lu", coherent=False), "%lu_out_a", "%lu_out_b"
             if not multi_peer:
-                rx_ptr_setup, rx0_p8 = _emit_page_i8_ptr("%RX_DATA_0", "%pg_qoff", "rx0")
-                ru_ir = _emit_codec_page_op_ir(wc, "decode", rx0_p8, "%b", "ru0", coherent=True)
-                peer_fold_ir = f"{ru_ir}  %sum0 = fadd fast float {l0_v}, %ru0_out_a\n  %sum1 = fadd fast float {l1_v}, %ru0_out_b\n"
+                if is_rx_only:
+                    rx_ptr_setup = ""
+                    peer_fold_ir = f"  %sum0 = fadd fast float {l0_v}, 0.000000e+00\n  %sum1 = fadd fast float {l1_v}, 0.000000e+00\n"
+                else:
+                    rx_ptr_setup, rx0_p8 = _emit_page_i8_ptr("%RX_DATA_0", "%pg_qoff", "rx0")
+                    ru_ir = _emit_codec_page_op_ir(wc, "decode", rx0_p8, "%b", "ru0", coherent=True)
+                    peer_fold_ir = f"{ru_ir}  %sum0 = fadd fast float {l0_v}, %ru0_out_a\n  %sum1 = fadd fast float {l1_v}, %ru0_out_b\n"
             else:
                 va_ir, rxp_p8 = _emit_peer_va_ptr("%fp", "%pg_boff", "i8", "mp")
                 ru_ir = _emit_codec_page_op_ir(wc, "decode", rxp_p8, "%b", "rup", coherent=True)
+                fp_start = 1 if is_rx_only else 0
                 peer_fold_ir = (
-                    f"  br label %pf_h\npf_h:\n  %fp = phi i32 [ 0, %loc_dn ], [ %fp_n, %pf_l ]\n  %sum0 = phi float [ {l0_v}, %loc_dn ], [ %n0, %pf_l ]\n  %sum1 = phi float [ {l1_v}, %loc_dn ], [ %n1, %pf_l ]\n"
+                    f"  br label %pf_h\npf_h:\n  %fp = phi i32 [ {fp_start}, %loc_dn ], [ %fp_n, %pf_l ]\n  %sum0 = phi float [ {l0_v}, %loc_dn ], [ %n0, %pf_l ]\n  %sum1 = phi float [ {l1_v}, %loc_dn ], [ %n1, %pf_l ]\n"
                     f"  %fp_ok = icmp ult i32 %fp, %n_peers\n  br i1 %fp_ok, label %pf_b, label %pf_x\npf_b:\n{va_ir}{ru_ir}  %n0 = fadd fast float %sum0, %rup_out_a\n  %n1 = fadd fast float %sum1, %rup_out_b\n  br label %pf_l\npf_l:\n  %fp_n = add nuw i32 %fp, 1\n  br label %pf_h\npf_x:\n"
                 )
                 rx_ptr_setup = ""
@@ -1356,20 +1414,34 @@ def compile_mesh0_aot_collective_metallib(
                 col_strip_rows=eff_cs_rows,
             )
             fold_threads = 256
-        elif await_mode == "reduce":
+        elif await_mode in ("reduce", "reduce_rx_only"):
+            is_rx_only = await_mode == "reduce_rx_only"
             n_el = 2 if is_f32 else 4
             lu_ir, lv = _emit_unpack_ir("%lw", "lv", is_f32)
             stores_ir = _emit_pack_store_ir(is_f32, out_ty, coherent_out=chain_pub, fuse_residual=eff_fuse_res, col_strip_rows=eff_cs_rows, col_strip_n=int(col_strip_n))
+            if is_rx_only:
+                if multi_peer:
+                    va0_ir, rap0 = _emit_peer_va_ptr(None, "%lqwb", "i64", "rva0")
+                    init_ld_ir = f"  %lqwb = shl nuw i64 %lqw, 3\n{va0_ir}  %lw = {_air_ld(64, rap0, True)}\n{lu_ir}\n"
+                else:
+                    init_ld_ir = f"  %lp = getelementptr inbounds i64, i64 addrspace(1)* %RX_DATA_0, i64 %lqw\n  %lw = {_air_ld(64, '%lp', True)}\n{lu_ir}\n"
+            else:
+                init_ld_ir = f"  %lp = getelementptr inbounds i64, i64 addrspace(1)* %LOCAL_IN, i64 %lqw\n  %lw = {_air_ld(64, '%lp', not local_cached)}\n{lu_ir}\n"
             if not multi_peer:
-                ru_ir, rv = _emit_unpack_ir("%rw_0", "rv0", is_f32)
-                comb = "\n".join(_emit_comb_ir(lv[k], rv[k], f"%pa{k}", mk) for k in range(n_el))
-                fold_body = f"  %rp_0 = getelementptr inbounds i64, i64 addrspace(1)* %RX_DATA_0, i64 %lqw\n  %rw_0 = {_air_ld(64, '%rp_0', True)}\n{ru_ir}\n{comb}\n"
+                if is_rx_only:
+                    fold_body = "\n".join(f"  %pa{k} = fadd fast float {lv[k]}, 0.000000e+00" for k in range(n_el)) + "\n"
+                else:
+                    ru_ir, rv = _emit_unpack_ir("%rw_0", "rv0", is_f32)
+                    comb = "\n".join(_emit_comb_ir(lv[k], rv[k], f"%pa{k}", mk) for k in range(n_el))
+                    fold_body = f"  %rp_0 = getelementptr inbounds i64, i64 addrspace(1)* %RX_DATA_0, i64 %lqw\n  %rw_0 = {_air_ld(64, '%rp_0', True)}\n{ru_ir}\n{comb}\n"
             else:
                 ru_ir, rv = _emit_unpack_ir("%rw", "rv", is_f32)
                 va_ir, rap = _emit_peer_va_ptr("%fp", "%lqwb", "i64", "rva")
+                fp_start = 1 if is_rx_only else 0
+                lqwb_def = "" if is_rx_only else "  %lqwb = shl nuw i64 %lqw, 3\n"
                 phis = "\n".join(f"  %pa{k} = phi float [ {lv[k]}, %fl_b ], [ %cb{k}, %pf_l ]" for k in range(n_el))
                 comb = "\n".join(_emit_comb_ir(f"%pa{k}", rv[k], f"%cb{k}", mk) for k in range(n_el))
-                fold_body = f"  %lqwb = shl nuw i64 %lqw, 3\n  br label %pf_h\npf_h:\n  %fp = phi i32 [ 0, %fl_b ], [ %fp_n, %pf_l ]\n{phis}\n  %fp_ok = icmp ult i32 %fp, %n_peers\n  br i1 %fp_ok, label %pf_b, label %pf_x\npf_b:\n{va_ir}  %rw = {_air_ld(64, rap, True)}\n{ru_ir}\n{comb}\n  br label %pf_l\npf_l:\n  %fp_n = add nuw i32 %fp, 1\n  br label %pf_h\npf_x:\n"
+                fold_body = f"{lqwb_def}  br label %pf_h\npf_h:\n  %fp = phi i32 [ {fp_start}, %fl_b ], [ %fp_n, %pf_l ]\n{phis}\n  %fp_ok = icmp ult i32 %fp, %n_peers\n  br i1 %fp_ok, label %pf_b, label %pf_x\npf_b:\n{va_ir}  %rw = {_air_ld(64, rap, True)}\n{ru_ir}\n{comb}\n  br label %pf_l\npf_l:\n  %fp_n = add nuw i32 %fp, 1\n  br label %pf_h\npf_x:\n"
             cfg_fields_u = ((2, "tot_el"), (3, "n_peers"), (4, "spp"), (5, "sh_pg"), (8, "pps"), (11, "n_st")) + (((10, "loc_gen"),) if wait_local_done else ())
             cs_pre = (
                 f"  %cs_gt1 = icmp ugt i32 %n_st, 1\n  %cs_d = select i1 %cs_gt1, i32 %n_st, i32 1\n"
@@ -1382,14 +1454,20 @@ def compile_mesh0_aot_collective_metallib(
                 f"{_emit_cfg_epoch_ir(cfg_fields_u)}{_emit_trailer_spin_ir(mode='all_peers', bounded=True, wait_local_done=wait_local_done)}"
                 f"{cs_pre}  %fpg64 = zext i32 %group to i64\n  %fpg_qw = shl nuw i64 %fpg64, 9\n  %tel64 = zext i32 %tot_el to i64\n  br label %fl_h\n"
                 "fl_h:\n  %it = phi i32 [ 0, %aw_sync ], [ %it_n, %fl_l ]\n  %it_ok = icmp ult i32 %it, 16\n  br i1 %it_ok, label %fl_b, label %fl_x\n"
-                f"fl_b:\n  %fi5 = shl nuw i32 %it, 5\n  %fqin = or i32 %fi5, %tid\n  %fq64 = zext i32 %fqin to i64\n  %lqw = add nuw i64 %fpg_qw, %fq64\n  %lp = getelementptr inbounds i64, i64 addrspace(1)* %LOCAL_IN, i64 %lqw\n  %lw = {_air_ld(64, '%lp', not local_cached)}\n{lu_ir}\n{fold_body}  %eb = shl nuw i64 %lqw, {1 if is_f32 else 2}\n{stores_ir}\n  br label %fl_l\nfl_l:\n  %it_n = add nuw i32 %it, 1\n  br label %fl_h\nfl_x:\n{chain_ir}  ret void\n}}\n"
+                f"fl_b:\n  %fi5 = shl nuw i32 %it, 5\n  %fqin = or i32 %fi5, %tid\n  %fq64 = zext i32 %fqin to i64\n  %lqw = add nuw i64 %fpg_qw, %fq64\n{init_ld_ir}{fold_body}  %eb = shl nuw i64 %lqw, {1 if is_f32 else 2}\n{stores_ir}\n  br label %fl_l\nfl_l:\n  %it_n = add nuw i32 %it, 1\n  br label %fl_h\nfl_x:\n{chain_ir}  ret void\n}}\n"
             )
             fold_threads = 32
         elif await_mode == "gather":
             ir_fold = (
                 f"\ndefine void @{fold_name}({', '.join(f_params)}) local_unnamed_addr #0 {{\nentry:\n{_emit_cfg_epoch_ir(((4, 'spp'), (5, 'sh_pg'), (6, 'tot_b'), (7, 'self_r')))}"
-                "  %src_r = udiv i32 %group, %sh_pg\n  %pg_in = urem i32 %group, %sh_pg\n  %is_self = icmp eq i32 %src_r, %self_r\n  %gt_self = icmp ugt i32 %src_r, %self_r\n  %sub1 = zext i1 %gt_self to i32\n  %p_idx = sub i32 %src_r, %sub1\n"
-                f"{_emit_trailer_spin_ir(mode='gather_peer', bounded=True)}  %sh_m8 = and i32 %tot_b, 7\n  %use_64 = icmp eq i32 %sh_m8, 0\n  %sr64 = zext i32 %src_r to i64\n  %pgi64_c = zext i32 %pg_in to i64\n  br i1 %use_64, label %cp64_init, label %cp16_init\n"
+                "  %g4 = shl nuw i32 %group, 2\n  %ge0 = add nuw i32 %g4, 16\n  %ge1 = add nuw i32 %ge0, 1\n  %ge2 = add nuw i32 %ge0, 2\n  %ge3 = add nuw i32 %ge0, 3\n"
+                "  %ge0_64 = zext i32 %ge0 to i64\n  %ge1_64 = zext i32 %ge1 to i64\n  %ge2_64 = zext i32 %ge2 to i64\n  %ge3_64 = zext i32 %ge3 to i64\n"
+                "  %srp = getelementptr inbounds i32, i32 addrspace(1)* %CFG, i64 %ge0_64\n  %p_idx = load i32, i32 addrspace(1)* %srp, align 4\n"
+                "  %pip = getelementptr inbounds i32, i32 addrspace(1)* %CFG, i64 %ge1_64\n  %pg_in = load i32, i32 addrspace(1)* %pip, align 4\n"
+                "  %bop = getelementptr inbounds i32, i32 addrspace(1)* %CFG, i64 %ge2_64\n  %rank_boff = load i32, i32 addrspace(1)* %bop, align 4\n"
+                "  %blp = getelementptr inbounds i32, i32 addrspace(1)* %CFG, i64 %ge3_64\n  %rank_blen = load i32, i32 addrspace(1)* %blp, align 4\n"
+                "  %is_self = icmp eq i32 %p_idx, -1\n"
+                f"{_emit_trailer_spin_ir(mode='gather_peer', bounded=True)}  %bo_bl = or i32 %rank_boff, %rank_blen\n  %sh_m8 = and i32 %bo_bl, 7\n  %use_64 = icmp eq i32 %sh_m8, 0\n  %pgi64_c = zext i32 %pg_in to i64\n  br i1 %use_64, label %cp64_init, label %cp16_init\n"
                 f"{_emit_dual_width_copy_ir(out_ty=out_ty, is_gather=True, is_rx=False, local_cached=local_cached, multi_peer=multi_peer, chain_pub=chain_pub)}done_all:\n{chain_ir}  ret void\n}}\n"
             )
             fold_threads = 32
@@ -1425,7 +1503,11 @@ def build_transfer_bindings(
         else (session.rank * crossing.shard_bytes if is_sharded else 0)
     )
     loc_o = (in_off + rank_off) if local_in_off is None else int(local_in_off)
-    loc_tx_off = (session.rank * crossing.pages_per_frame * _MESH_PAGE_BYTES) if is_sharded else 0
+    loc_tx_off = (
+        int(crossing.rank_page_offsets[session.rank]) * _MESH_PAGE_BYTES
+        if (is_sharded and session.rank < len(crossing.rank_page_offsets))
+        else ((session.rank * crossing.pages_per_frame * _MESH_PAGE_BYTES) if is_sharded else 0)
+    )
     use_in_direct = local_cached and (loc_o % (2 if is_compressed_wire_codec(crossing.wire_codec) else 8) == 0)
 
     kick_list, fold_list = [], []

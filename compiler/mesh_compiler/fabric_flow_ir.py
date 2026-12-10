@@ -427,6 +427,10 @@ class CollectiveStagePlan:
     chain_to_stage: int = -1
     rank_shard_bytes: tuple[int, ...] = ()
     rank_row_offsets: tuple[int, ...] = ()
+    rank_shard_pages: tuple[int, ...] = ()
+    rank_page_offsets: tuple[int, ...] = ()
+    rank_row_counts: tuple[int, ...] = ()
+    relay_ranks: tuple[int, ...] = ()
 @dataclass(frozen=True)
 class CollectiveExecutionPlan:
     stages: tuple[CollectiveStagePlan, ...]; est_us: float; bottleneck_node_id: int; strip_count: int
@@ -803,22 +807,28 @@ def _slice_pages_proportional(pg0: int, pg1: int, weights: Sequence[float], tie_
     return out
 
 def _build_stage_flow_slices(
-    fabric: InterconnectFabric, p_eps: Sequence[Any], flow_pairs: Sequence[tuple[int, int, int]], *,
+    fabric: InterconnectFabric, p_eps: Sequence[Any], flow_pairs: Sequence[tuple[int, ...]], *,
     shard_pages: int, strip_count: int, multipath: int, stage_idx: int, use_dev: bool,
 ) -> tuple[StageFlowSlice, ...]:
     """Lower exact Edmonds-Karp ``fabric.max_flow_paths`` decomposition into deterministic ``StageFlowSlice``s."""
     if not flow_pairs or shard_pages <= 0: return ()
-    ep_to_rank, dir_links = {ep: r for r, ep in enumerate(p_eps)}, {}
+    ep_to_rank, dir_links, all_eps = {ep: r for r, ep in enumerate(p_eps)}, {}, set()
     for lk in fabric.links:
         if use_dev or not lk.is_intra_node:
             u, v = _ep(lk, use_dev, False), _ep(lk, use_dev, True)
+            all_eps |= {u, v}
             dir_links.setdefault((u, v), []).append(lk)
+    non_part_eps = frozenset(all_eps - frozenset(p_eps))
     link_cable_idx = {(u, v, lk.link_id): ci for (u, v), lks in dir_links.items() for ci, lk in enumerate(sorted(lks, key=lambda x: x.link_id))}
     path_cache: dict[tuple[int, int, int], list[tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...], float]]] = {}
     def _paths_for(sr: int, dr: int) -> list[tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...], float]]:
         ck = (sr, dr, int(multipath != 0))
         if ck not in path_cache:
-            raw = next((p for mh in (4, 8) if (p := fabric.max_flow_paths([p_eps[sr]], [p_eps[dr]], max_hops=mh, forbidden_nodes=frozenset(), include_intra_node=use_dev))), ())
+            raw = next(
+                (p for mh, fb in ((4, non_part_eps), (8, non_part_eps), (8, frozenset()))
+                 if (p := fabric.max_flow_paths([p_eps[sr]], [p_eps[dr]], max_hops=mh, forbidden_nodes=fb, include_intra_node=use_dev))),
+                (),
+            )
             if not raw: raise LinearTypestateError(f"No directed fabric path from rank {sr} ({p_eps[sr]}) to rank {dr} ({p_eps[dr]}) in {fabric.fabric_id!r}")
             sel = [x for x in raw if len(x[0]) == min(len(p) for p, _ in raw)] if multipath == 0 else list(raw)
             parsed_paths: list[tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...], float]] = []
@@ -829,11 +839,17 @@ def _build_stage_flow_slices(
                 parsed_paths.append((p_r, c_i, r_nids, float(bw)))
             path_cache[ck] = parsed_paths
         return path_cache[ck]
-    sc = max(1, int(strip_count)); pps, out = max(1, shard_pages // sc), []
-    for s_r, d_r, src_pg_base in flow_pairs:
+    sc = max(1, int(strip_count)); out = []
+    for fp in flow_pairs:
+        s_r, d_r, src_pg_base = int(fp[0]), int(fp[1]), int(fp[2])
+        pair_pgs = int(fp[3]) if len(fp) >= 4 else int(shard_pages)
+        if pair_pgs <= 0:
+            continue
         paths, slot_cur = _paths_for(s_r, d_r), 0; weights = [bw for _, _, _, bw in paths]
-        for st in range(sc):
-            for pi, spg, npg in _slice_pages_proportional(st * pps, shard_pages if st == sc - 1 else (st + 1) * pps, weights, tie_seed=stage_idx):
+        eff_sc = min(sc, pair_pgs)
+        pps = max(1, pair_pgs // eff_sc)
+        for st in range(eff_sc):
+            for pi, spg, npg in _slice_pages_proportional(st * pps, pair_pgs if st == eff_sc - 1 else (st + 1) * pps, weights, tie_seed=stage_idx):
                 p_ranks, c_idxs, r_nids, bw = paths[pi]
                 out.append(StageFlowSlice(s_r, d_r, src_pg_base, st, p_ranks, c_idxs, spg, npg, slot_cur, bw, relay_node_ids=r_nids))
                 slot_cur += 1
@@ -855,6 +871,8 @@ def solve_collective_execution_plan(
     collective_kind: str = "allreduce", root_rank: int = 0, src_rank: int = 0, dst_rank: int = 1,
     in_bytes: Optional[int] = None, out_bytes: Optional[int] = None,
     wire_codec: str = "bf16", grid_col: int = 1, producer_fused_stage0: bool = False,
+    rank_shard_rows: Optional[Sequence[int]] = None,
+    relay_ranks: Sequence[int] = (),
 ) -> CollectiveExecutionPlan:
     """Backend-agnostic AOT collective & streaming-tile polytope solver for any world size W >= 2."""
     ck, wc_norm = str(collective_kind or "allreduce").strip().lower(), str(wire_codec or "bf16").strip().lower()
@@ -867,7 +885,17 @@ def solve_collective_execution_plan(
     from .hardware_model import allocate_heterogeneous_blocks_minmax
     raw_shares = [max(1e-6, float(fabric.node_share(nid))) for nid in pn]
     has_hetero_shares = bool(getattr(fabric, "node_shares", ())) and (max(raw_shares) - min(raw_shares) > 1e-6)
-    rank_row_counts = tuple(allocate_heterogeneous_blocks_minmax(raw_shares, [max(1, int(rows))] * ws, max(1, int(rows)))) if (ws > 1 and rows > 0 and has_hetero_shares) else tuple([max(1, int(rows) // max(1, ws))] * ws if ws > 0 else ())
+    explicit_ragged = rank_shard_rows is not None and len(rank_shard_rows) == ws and sum(max(0, int(x)) for x in rank_shard_rows) > 0
+    if explicit_ragged and rank_shard_rows is not None:
+        rank_row_counts = tuple(max(0, int(x)) for x in rank_shard_rows)
+    elif ws > 1 and rows > 0 and has_hetero_shares:
+        rank_row_counts = tuple(allocate_heterogeneous_blocks_minmax(raw_shares, [max(1, int(rows))] * ws, max(1, int(rows))))
+    else:
+        rank_row_counts = tuple([max(1, int(rows) // max(1, ws))] * ws if ws > 0 else ())
+    switch_ranks: frozenset[int] = frozenset(int(r) for r in relay_ranks if 0 <= int(r) < ws) | (
+        frozenset(r for r, rc in enumerate(rank_row_counts) if int(rc) == 0) if explicit_ragged else frozenset()
+    )
+    switch_ranks_tup = tuple(sorted(switch_ranks))
     def _annotate_stages(sts: tuple[CollectiveStagePlan, ...], base_us: float) -> tuple[tuple[CollectiveStagePlan, ...], float]:
         if not sts: return sts, base_us
         out_l = list(sts)
@@ -879,7 +907,7 @@ def solve_collective_execution_plan(
             sa, sb = out_l[i], out_l[i + 1]
             sa_rx = any(fs.dst_rank == my_r for fs in sa.flow_slices)
             sb_tx = any(fs.src_rank == my_r for fs in sb.flow_slices)
-            if sa_rx and sb_tx and sa.row_offset == sb.tx_row_offset and sa.shard_bytes == sb.shard_bytes and sa.wire_codec == sb.wire_codec and sa.shard_pages == sb.tx_pages:
+            if sa_rx and sb_tx and (not sa.dst_is_final) and sa.row_offset == sb.tx_row_offset and sa.shard_bytes == sb.shard_bytes and sa.wire_codec == sb.wire_codec and sa.shard_pages == sb.tx_pages:
                 out_l[i] = replace(sa, chain_to_stage=i + 1)
                 saved += kick_save
         return tuple(out_l), round(max(0.0, base_us - saved), 4)
@@ -1018,26 +1046,43 @@ def solve_collective_execution_plan(
         for s, ax in cand_pairs:
             if (ev := _eval_s(s, ax))[0] < bu - 1e-9: bu, bm, bs, bmp, bsl, baxis = ev[0], TRANSPORT_DIRECT_RING, int(s), ev[1], gslots * int(s), ax
         return (bm, bs, bmp, round(bu, 4), bsl, baxis)
-    def _mk(idx: int, role: str, all_pms: Sequence[int], all_rx: Sequence[int], all_tx: Sequence[int], rcnt: int, skip: int, res: tuple[int, int, int, float, int, str], src_s: int, own_s: int, dfin: bool, *, eppf: Optional[int] = None, st_ck: str = "allreduce", shard_b_ov: Optional[int] = None, tx_pages_ov: Optional[int] = None, flow_pairs_ov: Optional[Sequence[tuple[int, int, int]]] = None) -> CollectiveStagePlan:
+    def _mk(idx: int, role: str, all_pms: Sequence[int], all_rx: Sequence[int], all_tx: Sequence[int], rcnt: int, skip: int, res: tuple[int, int, int, float, int, str], src_s: int, own_s: int, dfin: bool, *, eppf: Optional[int] = None, st_ck: str = "allreduce", shard_b_ov: Optional[int] = None, tx_pages_ov: Optional[int] = None, flow_pairs_ov: Optional[Sequence[tuple[int, ...]]] = None, rank_bytes_ov: Optional[Sequence[int]] = None, rank_pages_ov: Optional[Sequence[int]] = None) -> CollectiveStagePlan:
         tm, sc, mp, est, sl, s_ax = res; pm, roff, tx = int(all_pms[my_r]), int(all_rx[my_r]), int(all_tx[my_r])
-        prs = tuple(r for r in range(ws) if r != my_r and (pm == 0 or ((pm >> r) & 1) != 0))
         sh_b = int(shard_b_ov) if shard_b_ov is not None else max(1, int(round(rcnt * cols * float(wire_ratio))))
         comp_div = (rcnt % sc == 0) if s_ax == "row" else (cols % (sc * 64) == 0)
         ppf = _strip_aligned_comp_pages(rcnt, sc) if (is_comp_wc and sc > 1 and comp_div and (cols % 64) == 0) else (max(1, int(eppf)) if eppf is not None else max(1, (sh_b + pbytes - 1) // pbytes))
-        fpairs = tuple(flow_pairs_ov) if flow_pairs_ov is not None else tuple((u, v, 0) for u in range(ws) for v in range(ws) if u != v and (int(all_pms[u]) == 0 or ((int(all_pms[u]) >> v) & 1) != 0))
+        fpairs: tuple[tuple[int, ...], ...] = tuple(flow_pairs_ov) if flow_pairs_ov is not None else tuple((u, v, 0) for u in range(ws) for v in range(ws) if u != v and (int(all_pms[u]) == 0 or ((int(all_pms[u]) >> v) & 1) != 0))
         fslices = _build_stage_flow_slices(fabric, p_eps, fpairs, shard_pages=ppf, strip_count=sc, multipath=mp, stage_idx=idx, use_dev=use_dev)
-        if len(rank_row_counts) == ws and sum(rank_row_counts) > 0:
-            r_offs_list: list[int] = []
+        if rank_bytes_ov is not None and len(rank_bytes_ov) == ws:
+            r_sh_bytes = tuple(max(0, int(b)) for b in rank_bytes_ov)
+            r_row_offs_l: list[int] = []
             acc_r = 0
             for rc_r in rank_row_counts:
-                r_offs_list.append(acc_r)
+                r_row_offs_l.append(acc_r)
+                acc_r += int(rc_r)
+            r_row_offs = tuple(r_row_offs_l) if len(r_row_offs_l) == ws else tuple(int(x) for x in all_rx)
+        elif len(rank_row_counts) == ws and sum(rank_row_counts) > 0:
+            r_row_offs_l = []
+            acc_r = 0
+            for rc_r in rank_row_counts:
+                r_row_offs_l.append(acc_r)
                 acc_r += int(rc_r)
             r_sh_bytes = tuple(max(0, int(rc_r) * row_bytes_v) for rc_r in rank_row_counts)
-            r_row_offs = tuple(r_offs_list)
+            r_row_offs = tuple(r_row_offs_l)
         else:
             r_sh_bytes = tuple(sh_b for _ in range(ws))
             r_row_offs = tuple(int(x) for x in all_rx)
-        return CollectiveStagePlan(idx, role, pm, roff, rcnt, skip, sc, tm, mp, _project_route_edges(fslices, my_r, mp), est, tx, src_s, own_s, dfin, sl, st_ck, sh_b, ppf, int(tx_pages_ov) if tx_pages_ov is not None else ppf, tuple(int(x) for x in all_pms), tuple(int(x) for x in all_rx), tuple(int(x) for x in all_tx), fslices, int(root_rank) % ws, int(src_rank) % ws, int(dst_rank) % ws, wc_norm, stage_sync, strip_axis=s_ax, rank_shard_bytes=r_sh_bytes, rank_row_offsets=r_row_offs)
+        if rank_pages_ov is not None and len(rank_pages_ov) == ws:
+            r_sh_pages = tuple(max(0, int(p)) for p in rank_pages_ov)
+        else:
+            r_sh_pages = tuple(_wire_codec_shard_pages(rb, eb, wc_norm, pbytes) if rb > 0 else 0 for rb in r_sh_bytes)
+        r_pg_offs_l: list[int] = []
+        acc_p = 0
+        for rp in r_sh_pages:
+            r_pg_offs_l.append(acc_p)
+            acc_p += int(rp)
+        r_pg_offs = tuple(r_pg_offs_l)
+        return CollectiveStagePlan(idx, role, pm, roff, rcnt, skip, sc, tm, mp, _project_route_edges(fslices, my_r, mp), est, tx, src_s, own_s, dfin, sl, st_ck, sh_b, ppf, int(tx_pages_ov) if tx_pages_ov is not None else ppf, tuple(int(x) for x in all_pms), tuple(int(x) for x in all_rx), tuple(int(x) for x in all_tx), fslices, int(root_rank) % ws, int(src_rank) % ws, int(dst_rank) % ws, wc_norm, stage_sync, strip_axis=s_ax, rank_shard_bytes=r_sh_bytes, rank_row_offsets=r_row_offs, rank_shard_pages=r_sh_pages, rank_page_offsets=r_pg_offs, rank_row_counts=rank_row_counts, relay_ranks=switch_ranks_tup)
     fmask, ppf_ov = (1 << ws) - 1, (max(1, int(pages_per_frame_override)) if pages_per_frame_override is not None else None)
     def _sh_spec(sh_b: int, div_rows: int = 0) -> tuple[int, float]:
         ep = (max(1, ppf_ov // max(1, div_rows)) if div_rows > 0 else ppf_ov) if ppf_ov is not None else _wire_codec_shard_pages(sh_b, eb, wc_norm, pbytes)
@@ -1062,6 +1107,35 @@ def solve_collective_execution_plan(
         return _plan(tuple(c2_st), round(comp_us + c2_cus, 4), int(bn_nid), 1, ck)
     if ck != "allreduce":
         rr, sr_p, dr_p = int(root_rank) % ws, int(src_rank) % ws, int(dst_rank) % ws
+        is_ragged_vcoll = ck in ("reducescatter", "allgather", "all_to_all") and len(rank_row_counts) == ws and (
+            explicit_ragged or (len(set(rank_row_counts)) > 1 and sum(rank_row_counts) == int(rows))
+        )
+        if is_ragged_vcoll:
+            r_bytes_v = tuple(max(0, int(rc) * row_bytes_v) for rc in rank_row_counts)
+            r_pages_v = tuple(_wire_codec_shard_pages(rb, eb, wc_norm, pbytes) if rb > 0 else 0 for rb in r_bytes_v)
+            r_poffs_v: list[int] = []
+            acc_pv = 0
+            for rp in r_pages_v:
+                r_poffs_v.append(acc_pv)
+                acc_pv += rp
+            pms_c = [fmask] * ws
+            if ck == "allgather":
+                fpairs_v: list[tuple[int, ...]] = [(u, v, 0, r_pages_v[u]) for u in range(ws) for v in range(ws) if u != v and r_pages_v[u] > 0]
+                my_sh_b = max(1, r_bytes_v[my_r]) if r_bytes_v[my_r] > 0 else max(1, max(r_bytes_v))
+                sh_p = max(1, max(r_pages_v))
+                tx_p_v = max(1, r_pages_v[my_r])
+                wire_fb = float(sum(r_pages_v) * pbytes) if is_comp_wc else float(sum(r_bytes_v))
+            else:
+                fpairs_v = [(u, v, r_poffs_v[v], r_pages_v[v]) for u in range(ws) for v in range(ws) if u != v and r_pages_v[v] > 0]
+                my_sh_b = max(1, r_bytes_v[my_r]) if r_bytes_v[my_r] > 0 else max(1, max(r_bytes_v))
+                sh_p = max(1, r_pages_v[my_r]) if r_pages_v[my_r] > 0 else max(1, max(r_pages_v))
+                tx_p_v = max(1, sum(r_pages_v))
+                wire_fb = float(sum(r_pages_v) * pbytes) if is_comp_wc else float(sum(r_bytes_v))
+            res = _solve_st(pms_c, max(1, int(rank_row_counts[my_r]) or int(rows)), max(1, int(grid_row)), comp_us, False, rem_sl0, sh_p, wire_fb, sg_col=max(1, int(grid_col)))
+            return _plan(
+                (_mk(0, "v_ragged", pms_c, [0] * ws, [0] * ws, int(rank_row_counts[my_r]) if ck == "reducescatter" else int(rows), 1 if (ck == "reducescatter" and my_r in switch_ranks) else 0, res, -1, -1, True, eppf=sh_p, st_ck=ck, shard_b_ov=my_sh_b, tx_pages_ov=tx_p_v, flow_pairs_ov=fpairs_v, rank_bytes_ov=r_bytes_v, rank_pages_ov=r_pages_v),),
+                round(res[3], 4), int(bn_nid), res[1], ck,
+            )
         _non_ar = {
             "reducescatter": (tot_out_b if tot_in_b >= ws * tot_out_b else max(1, tot_in_b // ws), ws, [fmask] * ws, False, "scatter"),
             "allgather": (tot_in_b if tot_out_b >= ws * tot_in_b else max(1, tot_out_b // ws), 1, [fmask] * ws, False, "all"),
@@ -1091,7 +1165,7 @@ def solve_collective_execution_plan(
                     best_non_ar = cand_b
         return best_non_ar
     best, can_fact = None, (is_comp_wc or not is_packed_wire)
-    for chain in (_enumerate_divisor_chains(ws) if can_fact else [()]):
+    for chain in ((_enumerate_divisor_chains(ws) if can_fact else [()]) if not switch_ranks else ()):
         if not chain:
             sh_b_f = max(1, min(tot_in_b, tot_out_b)) if in_bytes is not None else max(1, int(rows * cols * eb))
             ep_f, wire_fb_f = _sh_spec(sh_b_f)
@@ -1143,7 +1217,7 @@ def solve_collective_execution_plan(
                 bye = _round_robin_partner(gl, ri, rg[li][my_r][1]) is None
                 _run_stage("all_gather", _rms(li, gl, ri), rx, tx, sh, 0 if bye else 2, -1, -1, not bye)
         if best is None or (cand := _plan(tuple(stages), round(cus, 4), int(bn_nid), stages[0].strip_count if stages else 1, "allreduce")).est_us < best.est_us - 1e-9: best = cand
-    if can_fact and ws >= 2:
+    if can_fact and ws >= 2 and not switch_ranks:
         r_dir_bw = {(u, v): dir_bw[(p_eps[u], p_eps[v])] for u in range(ws) for v in range(ws) if u != v and dir_bw.get((p_eps[u], p_eps[v]), 0.0) > 0.0}
         if (l_phases := _laminar_1hop_phases(ws, r_dir_bw)):
             sh_b_l = max(1, min(tot_in_b, tot_out_b)) if in_bytes is not None else max(1, int(rows * cols * eb))
@@ -1167,7 +1241,7 @@ def solve_collective_execution_plan(
                     elif md == "v2u": last_w[u] = pi
                     else: last_w[v] = pi
             if best is None or (cand_l := _plan(tuple(l_stages), round(l_cus, 4), int(bn_nid), l_stages[0].strip_count if l_stages else 1, "allreduce")).est_us < best.est_us - 1e-9: best = cand_l
-    if can_fact and ws >= 2:
+    if (can_fact or bool(switch_ranks)) and ws >= 2:
         sh_b_r = max(1, min(tot_in_b, tot_out_b)) if in_bytes is not None else max(1, int(rows * cols * eb))
         ep_r, wfb_r = _sh_spec(sh_b_r)
         dir_lat: dict[tuple[Any, Any], float] = {}
@@ -1187,7 +1261,7 @@ def solve_collective_execution_plan(
             and dir_bw.get((p_eps[ring_order[(u + 1) % ws]], p_eps[ring_order[u]]), 0.0) > 0.0
             for u in range(ws)
         )
-        if ring_edges_ok:
+        if ring_edges_ok and not switch_ranks:
             ring_pairs = [(ring_order[u], ring_order[(u + 1) % ws]) for u in range(ws)]
             ring_bw = min(min(dir_bw[(p_eps[u], p_eps[v])], dir_bw[(p_eps[v], p_eps[u])]) for u, v in ring_pairs)
             edge_lats = [
@@ -1221,11 +1295,19 @@ def solve_collective_execution_plan(
         # Multi-port packed streaming-reduction trees over the full physical fabric (including non-computing switch/relay nodes)
         if ws >= 2 and all_fab_eps:
             import heapq
+            ep_to_r = {p_eps[u]: u for u in range(ws)}
             fab_adj_lat: dict[Any, list[tuple[Any, float, float]]] = {}
             for lk in fabric.links:
                 if use_dev or not lk.is_intra_node:
                     lu, lv = _ep(lk, use_dev, False), _ep(lk, use_dev, True)
-                    fab_adj_lat.setdefault(lu, []).append((lv, float(lk.latency_us), float(lk.effective_bw_gbs())))
+                    if lu in ep_to_r and lv in ep_to_r:
+                        fab_adj_lat.setdefault(lu, []).append((lv, float(lk.latency_us), float(lk.effective_bw_gbs())))
+            if any(p_eps[u] not in fab_adj_lat for u in range(ws)):
+                fab_adj_lat.clear()
+                for lk in fabric.links:
+                    if use_dev or not lk.is_intra_node:
+                        lu, lv = _ep(lk, use_dev, False), _ep(lk, use_dev, True)
+                        fab_adj_lat.setdefault(lu, []).append((lv, float(lk.latency_us), float(lk.effective_bw_gbs())))
             def _dijkstra_lat(src_ep: Any) -> tuple[dict[Any, float], dict[Any, int], dict[Any, Any]]:
                 dist_m: dict[Any, float] = {src_ep: 0.0}
                 hops_m: dict[Any, int] = {src_ep: 0}
@@ -1247,16 +1329,42 @@ def solve_collective_execution_plan(
             best_root_hops = 0
             best_root_idx = 0
             best_par_m: dict[Any, Any] = {}
-            for r_cand in range(ws):
+            root_cands = list(switch_ranks_tup) + [r for r in range(ws) if r not in switch_ranks]
+            for r_cand in root_cands:
                 dm_c, hm_c, pm_c = _dijkstra_lat(p_eps[r_cand])
                 if not all(p_eps[u] in dm_c for u in range(ws)):
                     continue
                 ecc_c = max(dm_c[p_eps[u]] for u in range(ws))
                 mh_c = max(hm_c[p_eps[u]] for u in range(ws))
-                if ecc_c < best_root_ecc - 1e-9 or (abs(ecc_c - best_root_ecc) <= 1e-9 and mh_c < best_root_hops):
+                is_sw_tie = (r_cand in switch_ranks) and (best_root_idx not in switch_ranks) and (abs(ecc_c - best_root_ecc) <= 1e-6) and (mh_c <= best_root_hops)
+                if ecc_c < best_root_ecc - 1e-9 or (abs(ecc_c - best_root_ecc) <= 1e-9 and mh_c < best_root_hops) or is_sw_tie:
                     best_root_ecc, best_root_hops, best_root_idx, best_par_m = ecc_c, mh_c, r_cand, pm_c
             if math.isfinite(best_root_ecc):
-                # Aggregate multi-port node egress/ingress capacity AND full-fabric max-flow bisection (uses all switch/relay nodes!)
+                t_parent: dict[int, int] = {best_root_idx: -1}
+                for u in range(ws):
+                    if u == best_root_idx:
+                        continue
+                    cur = best_par_m.get(p_eps[u])
+                    while cur is not None and cur not in ep_to_r:
+                        cur = best_par_m.get(cur)
+                    t_parent[u] = ep_to_r[cur] if (cur is not None and cur in ep_to_r) else best_root_idx
+                t_children: dict[int, list[int]] = {u: [] for u in range(ws)}
+                for u, p in t_parent.items():
+                    if p >= 0:
+                        t_children[p].append(u)
+                t_depth: dict[int, int] = {best_root_idx: 0}
+                dq = [best_root_idx]
+                while dq:
+                    cur_r = dq.pop(0)
+                    for ch_r in t_children[cur_r]:
+                        t_depth[ch_r] = t_depth[cur_r] + 1
+                        dq.append(ch_r)
+                max_d = max(t_depth.values()) if t_depth else 0
+                has_contrib = [u not in switch_ranks for u in range(ws)]
+                for d_lv in range(max_d, 0, -1):
+                    for u in range(ws):
+                        if t_depth.get(u, 0) == d_lv and has_contrib[u] and t_parent[u] >= 0:
+                            has_contrib[t_parent[u]] = True
                 port_bw_min = min(
                     min(
                         sum(bw for (s_e, _), bw in dir_bw.items() if s_e == p_eps[u]),
@@ -1274,7 +1382,6 @@ def solve_collective_execution_plan(
                                 min_side = min(len(ca), len(cb))
                                 bisect_eff_bw = min(bisect_eff_bw, cut_bw / float(max(1, min_side)))
                 eff_tree_bw = max(1e-6, min(port_bw_min, bisect_eff_bw))
-                # Packed streaming-reduction trees: all ports run in parallel (2*(W-1)/W / eff_tree_bw for RS+AG)
                 t_tree_bw = 2.0 * (float(ws - 1) / float(ws)) * (wfb_r / (eff_tree_bw * 1e3))
                 t_tree_lat = 2.0 * best_root_ecc
                 cand_s_t = [1]
@@ -1282,23 +1389,57 @@ def solve_collective_execution_plan(
                     cand_s_t.extend(s for s in range(2, min(mstrips, int(grid_row), int(rows)) + 1) if int(grid_row) % s == 0 and int(rows) % s == 0 and gslots * s <= rem_sl0)
                 best_t_us, best_t_s = float("inf"), 1
                 for s in cand_s_t:
-                    # Streaming-reduction pipelining across s strips overlaps compute, transfer, and tree hops
                     t_pipe_lat = t_tree_lat + (t_tree_bw / float(s)) * float(max(0, best_root_hops - 1)) * 0.25 if s > 1 else t_tree_lat
                     ev_t = (max(comp_us + t_tree_bw / s, comp_us / s + t_tree_bw) if (comp_us > 0.0 and s > 1) else (comp_us + t_tree_bw)) + t_pipe_lat + s * float(caps.doorbell_alpha_us) + 0.05 * (s - 1)
                     if ev_t < best_t_us - 1e-9:
                         best_t_us, best_t_s = ev_t, int(s)
-                pm_tree = [1 << u for u in range(ws)]
-                fp_tree: list[tuple[int, int, int]] = []
-                for u in range(ws):
-                    if u != best_root_idx:
-                        pm_tree[u] |= 1 << best_root_idx
-                        pm_tree[best_root_idx] |= 1 << u
-                        fp_tree.extend(((u, best_root_idx, 0), (best_root_idx, u, 0)))
-                res_tr = (TRANSPORT_DIRECT_RING, best_t_s, 1, round(best_t_us, 4), gslots * best_t_s if rem_sl0 >= gslots * best_t_s else 0, "row")
-                cand_tree = _plan((_mk(0, "packed_tree_allreduce", pm_tree, [0] * ws, [0] * ws, int(rows), 0, res_tr, -1, -1, True, eppf=ep_r, st_ck="allreduce", shard_b_ov=sh_b_r, flow_pairs_ov=fp_tree),), round(best_t_us, 4), int(bn_nid), best_t_s, "allreduce")
-                if best is None or cand_tree.est_us < best.est_us - 1e-9:
-                    best = cand_tree
-        for g0 in range(2, ws):
+                t_stages: list[CollectiveStagePlan] = []
+                t_last_w = [-1] * ws
+                t_has_state = [False] * ws
+                n_tree_stages = max(1, 2 * max_d)
+                st_est = round(best_t_us / float(n_tree_stages), 4)
+                st_sl = gslots * best_t_s if rem_sl0 >= gslots * best_t_s * n_tree_stages else (gslots if rem_sl0 >= gslots * n_tree_stages else 0)
+                for d_lv in range(max_d, 0, -1):
+                    up_pairs = [(u, t_parent[u], 0) for u in range(ws) if t_depth.get(u, 0) == d_lv and t_parent[u] >= 0 and has_contrib[u]]
+                    if not up_pairs:
+                        continue
+                    pm_u = [1 << u for u in range(ws)]
+                    for u, v, _ in up_pairs:
+                        pm_u[u] |= 1 << v; pm_u[v] |= 1 << u
+                    my_rx = any(v == my_r for _, v, _ in up_pairs)
+                    my_tx = any(u == my_r for u, _, _ in up_pairs)
+                    my_skip = 1 if (my_rx and (my_r in switch_ranks) and (not t_has_state[my_r])) else 0
+                    my_src_s = t_last_w[my_r] if my_tx else -1
+                    my_own_s = t_last_w[my_r] if (my_rx and t_has_state[my_r]) else -1
+                    my_dfin = bool(d_lv == 1 and my_r == best_root_idx and (my_r not in switch_ranks))
+                    st_role = "streaming_reduce_relay" if (my_r in switch_ranks and my_rx) else "packed_tree_allreduce"
+                    st_idx = len(t_stages)
+                    res_u = (TRANSPORT_DIRECT_RING, best_t_s if st_idx == 0 else 1, 1, st_est, st_sl, "row")
+                    t_stages.append(_mk(st_idx, st_role, pm_u, [0] * ws, [0] * ws, int(rows), my_skip, res_u, my_src_s, my_own_s, my_dfin, eppf=ep_r, st_ck="allreduce", shard_b_ov=sh_b_r, flow_pairs_ov=up_pairs))
+                    for _, v, _ in up_pairs:
+                        t_last_w[v] = st_idx
+                        t_has_state[v] = True
+                for d_lv in range(0, max_d):
+                    dn_pairs = [(u, c, 0) for u in range(ws) if t_depth.get(u, 0) == d_lv for c in t_children[u]]
+                    if not dn_pairs:
+                        continue
+                    pm_d = [1 << u for u in range(ws)]
+                    for u, c, _ in dn_pairs:
+                        pm_d[u] |= 1 << c; pm_d[c] |= 1 << u
+                    my_rx = any(c == my_r for _, c, _ in dn_pairs)
+                    my_tx = any(u == my_r for u, _, _ in dn_pairs)
+                    my_src_s = t_last_w[my_r] if my_tx else -1
+                    my_dfin = bool(my_rx and ((my_r not in switch_ranks) or (not t_children[my_r])))
+                    st_idx = len(t_stages)
+                    res_d = (TRANSPORT_DIRECT_RING, 1, 1, st_est, st_sl, "row")
+                    t_stages.append(_mk(st_idx, "packed_tree_bcast", pm_d, [0] * ws, [0] * ws, int(rows), 2, res_d, my_src_s, -1, my_dfin, eppf=ep_r, st_ck="allreduce", shard_b_ov=sh_b_r, flow_pairs_ov=dn_pairs))
+                    for _, c, _ in dn_pairs:
+                        t_last_w[c] = st_idx
+                if t_stages:
+                    cand_tree = _plan(tuple(t_stages), round(best_t_us, 4), int(bn_nid), t_stages[0].strip_count, "allreduce")
+                    if best is None or cand_tree.est_us < best.est_us - 1e-9:
+                        best = cand_tree
+        for g0 in (range(2, ws) if not switch_ranks else ()):
             if ws % g0 != 0:
                 continue
             g1 = ws // g0

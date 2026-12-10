@@ -1732,7 +1732,7 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                 crossing = st_crossings[st_i]
                 if crossing.await_mode == "noop" and not crossing.has_tx:
                     continue
-                is_ag = st.role == "all_gather" or int(st.skip_own_add) == 2
+                is_ag = st.role in ("all_gather", "packed_tree_bcast") or int(st.skip_own_add) == 2
                 tx_src, loc_src = (out_b if (is_ag or int(st.src_stage_idx) >= 0) else in_b), (out_b if (is_ag or int(st.own_stage_idx) >= 0) else in_b)
                 tx_buf_s, tx_off_s, loc_buf_s, loc_off_s, dst_buf_s, dst_off_s = tx_src.buf, tx_src.offset + tx_off_b, loc_src.buf, loc_src.offset + rx_off_b, out_b.buf, out_b.offset + rx_off_b
                 if crossing.await_mode == "copy_local" and not crossing.has_tx:
@@ -1755,7 +1755,7 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                     local_in_buf=loc_buf_s, local_in_off=loc_off_s, out_basis=st_ob,
                     out_scale_buf=(out_sc_b.buf if st_fwht_i8 and out_sc_b is not None else None),
                     out_scale_off=(out_sc_b.offset + (rx_off_b // (elem_b * 64)) * 4 if st_fwht_i8 and out_sc_b is not None else 0),
-                    wait_local_done=bool(use_f0 and crossing.strip_count > 1 and crossing.await_mode == "reduce"),
+                    wait_local_done=bool(use_f0 and crossing.strip_count > 1 and crossing.await_mode in ("reduce", "reduce_rx_only")),
                     fuse_residual=bool(use_ef and ef_res_in is not None),
                     fuse_rmsnorm=bool(use_ef and ef_norm_g is not None),
                     rmsnorm_cols=(int(ef.norm_cols) if (use_ef and ef is not None) else 0),
@@ -1817,7 +1817,7 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
             dst_buf=(ef_dst_b.buf if use_ef0 else out_b.buf), dst_off=(ef_dst_b.offset if use_ef0 else out_b.offset),
             local_cached=local_cached, sharded_tx=bool(crossing.sharded_tx), chain_pub=chain_pub,
             emit_kick=bool(crossing.has_tx and fused_id is None), emit_await=not skip_copy,
-            await_grid_x=(self.world_size * crossing.pages_per_frame) if crossing.await_mode == "gather" else crossing.pages_per_frame,
+            await_grid_x=(crossing.total_gather_pages if crossing.total_gather_pages > 0 else self.world_size * crossing.pages_per_frame) if crossing.await_mode == "gather" else crossing.pages_per_frame,
             out_basis=out_b_mode,
             out_scale_buf=(out_sc_b.buf if use_fwht_i8 and out_sc_b is not None else None),
             out_scale_off=(out_sc_b.offset if use_fwht_i8 and out_sc_b is not None else 0),
