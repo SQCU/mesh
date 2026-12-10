@@ -1022,7 +1022,7 @@ def solve_collective_execution_plan(
     comp_us, min_fq = max(0.0, float(producer_compute_us)) or (bn_c if producer_k > 0 and bn_c > 0.0 else 0.0), max((max(1, int(a.fwht_quantum)) for a in p_arches), default=64)
     my_arch = arches.get(pn[my_r]); my_df = my_arch.die_fabric if my_arch is not None else DieFabricCaps()
     stage_sync = solve_inter_die_overlap(my_arch, t_comp_us=comp_us, cross_die_bytes=float(tot_in_b), grid_tgs=max(1, int(grid_row)), spans_domains=True) if my_arch is not None else InterDieSyncContract()
-    use_dom = len({(int(p.node_id), int(p.device_id)) for p in participants}) < ws
+    use_dom = (len({(int(p.node_id), int(p.device_id)) for p in participants}) < ws) or any(int(p.domain_id) != 0 for p in participants)
     use_dev = use_dom or (len(set(pn)) < ws)
     p_eps: list[Any] = (
         [(int(p.node_id), int(p.device_id), int(p.domain_id)) for p in participants] if use_dom

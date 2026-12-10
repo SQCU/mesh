@@ -2506,7 +2506,6 @@ def _estimate_cross_domain_exchange_us(
     l2_dom_cap = max(1, int(node.primary_die.l2_bytes))
     dram_dom_bw = max(1.0, float(node.primary_die.dram_bw_gbs) * float(node.mem_bw_efficiency))
     intra_inv = df.intra_dispatch_invalidates_remote_l2()
-    tile_by_op = {oid: (bm, bn, bk) for oid, bm, bn, bk in chosen_tiles}
     total_xd_us = 0.0
     line_b = max(1, int(df.coherence_line_bytes))
     rep_in_bytes = 0
@@ -2542,21 +2541,11 @@ def _estimate_cross_domain_exchange_us(
             (float(rep_in_bytes) * float(active_doms - 1) / (coh_r_bw * 1e9))
             + (float(rep_in_bytes) / (eff_in_l2 * 1e9))
         ) * 1e6
-    consumers_by_edge: dict[str, list[SolvedTileOp]] = {}
-    for op in live_ops:
-        for en in op.in_edges:
-            consumers_by_edge.setdefault(en, []).append(op)
     for en in cross_edges:
         e = edges.get(en)
         if e is None or int(e.nbytes) <= 0:
             continue
         b_edge = float(e.nbytes)
-        r_read = 1
-        for cop in consumers_by_edge.get(en, ()):
-            cprog = cop.tile_program
-            if cprog is not None and isinstance(cprog.op, ContractOp):
-                _, bn_c, _ = tile_by_op.get(cop.op_id, (16, 64, 64))
-                r_read = max(r_read, max(1, math.ceil(int(cprog.n) / max(1, bn_c)) // max(1, active_doms)))
         if intra_inv:
             total_xd_us += alpha_fab_us + (b_edge * float(active_doms - 1) / (float(active_doms) * coh_r_bw * 1e9)) * 1e6
         else:
