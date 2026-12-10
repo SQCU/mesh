@@ -9,7 +9,11 @@ import inspect
 import math
 from typing import Any, Callable
 
-from .algebra import ContractOp, ScanOp, scalar_expr_from_op, scalar_expr_unary_activation
+from .algebra import (
+    ContractOp, PointwiseOp, RowFoldOp,
+    ScalarBinary, ScalarConst, ScalarExpr, ScalarSelect, ScalarUnary, ScalarVar, ScanOp,
+    scalar_expr_from_op, scalar_expr_unary_activation,
+)
 from .basis_gauge_types import type_check_program
 from .codec_micro_ir import lift_domain_to_codec_expr, lower_codec_to_transducer
 from .contract_ir import EpilogueSpec, TensorAtom
@@ -18,7 +22,7 @@ from .hardware_model import NodeArch
 from .solver_ledger import EMPTY_SOLVER_LEDGER, SolverLedger, require_solver_ledger
 from .tile_monoid_ir import (
     CanonicalEpiloguePlan, ContractNode, LoweringISA, MapCoordNode, ParetoTilePlan, TileMonoidProgram,
-    is_apple_gpu_node, pass_elaborate_multi_stratum_domains,
+    pass_elaborate_multi_stratum_domains,
     pass_select_pareto_tile_plans, pass_split_reduction_axis,
     resolve_canonical_epilogue,
 )
@@ -73,6 +77,7 @@ class LoweredDispatchArtifact:
     metallib_bytes: bytes | None = None; cuda_sources: tuple[Any, ...] = ()
     aot_library: str | None = None; aot_symbol: str | None = None
     air_reports: tuple[Any, ...] = (); frontier: tuple[ParetoTilePlan, ...] = (); metadata: tuple[tuple[str, Any], ...] = ()
+    python_ref_fn: Callable[..., Any] | None = None
 
 
 EmitterFn = Callable[[TileMonoidProgram, ParetoTilePlan, NodeArch], LoweredDispatchArtifact]
@@ -98,7 +103,7 @@ def _extract_epilogue_spec(prog: TileMonoidProgram) -> EpilogueSpec | None:
     ep_plan: CanonicalEpiloguePlan = resolve_canonical_epilogue(prog)
     if ep_plan.scalar_expr is not None:
         return EpilogueSpec(expr=ep_plan.scalar_expr)
-    act = ep_plan.act or (ep_plan.op_kinds[0] if ep_plan.op_kinds else "")
+    act = ep_plan.act or ""
     if not act or scalar_expr_unary_activation(scalar_expr_from_op(act)) is None:
         act = ""
     return None if (ep_plan.alpha == 1.0 and ep_plan.softcap == 0.0 and not act) else EpilogueSpec(scale=ep_plan.alpha, act=act, softcap=ep_plan.softcap)
@@ -438,6 +443,120 @@ def _emit_sm120_simt(prog: TileMonoidProgram, plan: ParetoTilePlan, node: NodeAr
     return _cuda_artifact(LoweringISA.SM120_SIMT, prog, plan, node, srcs)
 
 
+def _eval_scalar_expr_py(ex: ScalarExpr, env: Mapping[str, float]) -> float:
+    if isinstance(ex, ScalarConst): return float(ex.value)
+    if isinstance(ex, ScalarVar): return float(env.get(ex.name, 0.0))
+    if isinstance(ex, ScalarUnary):
+        v = _eval_scalar_expr_py(ex.x, env)
+        if ex.op == "abs": return abs(v)
+        if ex.op == "neg": return -v
+        if ex.op == "relu": return v if v > 0.0 else 0.0
+        if ex.op == "exp": return math.exp(max(-80.0, min(80.0, v)))
+        if ex.op == "exp2": return math.pow(2.0, max(-80.0, min(80.0, v)))
+        if ex.op == "log": return math.log(max(1e-38, v))
+        if ex.op == "log2": return math.log2(max(1e-38, v))
+        if ex.op == "sqrt": return math.sqrt(max(0.0, v))
+        if ex.op == "rsqrt": return 1.0 / math.sqrt(max(1e-38, v))
+        if ex.op == "tanh": return math.tanh(v)
+        if ex.op == "sigmoid": return 1.0 / (1.0 + math.exp(max(-80.0, min(80.0, -v))))
+        if ex.op == "silu": return v / (1.0 + math.exp(max(-80.0, min(80.0, -v))))
+        if ex.op == "gelu": return 0.5 * v * (1.0 + math.tanh(0.7978845608 * (v + 0.044715 * v * v * v)))
+        return 1.0 / v if v != 0.0 else 0.0
+    if isinstance(ex, ScalarBinary):
+        a, b = _eval_scalar_expr_py(ex.a, env), _eval_scalar_expr_py(ex.b, env)
+        if ex.op == "add": return a + b
+        if ex.op == "sub": return a - b
+        if ex.op == "mul": return a * b
+        if ex.op == "div": return a / b if b != 0.0 else 0.0
+        if ex.op == "max": return a if a >= b else b
+        if ex.op == "min": return a if a <= b else b
+        return math.pow(a, b)
+    lhs, rhs = _eval_scalar_expr_py(ex.lhs, env), _eval_scalar_expr_py(ex.rhs, env)
+    cmp_ok = (lhs < rhs) if ex.cmp_op == "lt" else ((lhs <= rhs) if ex.cmp_op == "le" else ((lhs > rhs) if ex.cmp_op == "gt" else ((lhs >= rhs) if ex.cmp_op == "ge" else (lhs == rhs))))
+    return _eval_scalar_expr_py(ex.t_val if cmp_ok else ex.f_val, env)
+
+
+def _emit_python_ref(prog: TileMonoidProgram, plan: ParetoTilePlan, node: NodeArch) -> LoweredDispatchArtifact:
+    """Universal bottom lowerer: literal nested Python for-loops with ``.tolist()`` and sync at every loop depth."""
+    ep_plan = resolve_canonical_epilogue(prog)
+    ta = prog.op.trans_a if isinstance(prog.op, ContractOp) else bool(dict(prog.metadata).get("trans_a", False))
+    tb = prog.op.trans_b if isinstance(prog.op, ContractOp) else bool(dict(prog.metadata).get("trans_b", True))
+    ep_expr: ScalarExpr | None = ep_plan.scalar_expr if isinstance(ep_plan.scalar_expr, ScalarExpr) else (scalar_expr_from_op(ep_plan.act) if ep_plan.act else None)
+    alpha, softcap = float(ep_plan.alpha), float(ep_plan.softcap)
+    kname = f"python_ref_{prog.name}"
+
+    def _apply_ep(v: float) -> float:
+        if ep_plan.scalar_expr is not None and ep_expr is not None:
+            return _eval_scalar_expr_py(ep_expr, {"x": v})
+        if alpha != 1.0: v *= alpha
+        if softcap > 0.0: v = _eval_scalar_expr_py(scalar_expr_from_op("softcap", alpha=softcap), {"x": v})
+        if ep_expr is not None: v = _eval_scalar_expr_py(ep_expr, {"x": v})
+        return v
+
+    def _run_python_ref(*inputs: Any, sync: Callable[[], None] | None = None) -> list[Any]:
+        _sync = sync if sync is not None else (lambda: None)
+        _sync()
+        raw = [x.tolist() if hasattr(x, "tolist") else x for x in inputs]
+        if prog.has_contraction and not prog.is_two_contract_stream:
+            A, B = raw[0], raw[1]
+            m_dim, n_dim, k_dim = int(prog.m), int(prog.n), int(prog.k)
+            out: list[list[float]] = []
+            for i in range(m_dim):
+                _sync()
+                row: list[float] = []
+                for j in range(n_dim):
+                    _sync()
+                    acc = 0.0
+                    for k_i in range(k_dim):
+                        _sync()
+                        av = float(A[k_i][i] if ta else A[i][k_i])
+                        bv = float(B[j][k_i] if tb else B[k_i][j])
+                        acc += av * bv
+                    row.append(_apply_ep(acc))
+                out.append(row)
+            return out
+        if isinstance(prog.op, PointwiseOp):
+            ex = prog.op.expr
+            A0 = raw[0]
+            B0 = raw[1] if len(raw) > 1 else None
+            out_pw: list[list[float]] = []
+            for i, row_a in enumerate(A0):
+                _sync()
+                row_b = B0[i] if (B0 is not None and i < len(B0)) else None
+                out_r: list[float] = []
+                for j, xv in enumerate(row_a):
+                    _sync()
+                    env = {"x": float(xv), "y": float(row_b[j]) if (row_b is not None and j < len(row_b)) else 0.0}
+                    out_r.append(_apply_ep(_eval_scalar_expr_py(ex, env)))
+                out_pw.append(out_r)
+            return out_pw
+        if isinstance(prog.op, RowFoldOp):
+            cir = prog.monoid.resolved_combine_ir
+            A0 = raw[0]
+            out_rf: list[list[float]] = []
+            for row_a in A0:
+                _sync()
+                state = [float(v) for v in cir.identities]
+                for xv in row_a:
+                    _sync()
+                    lifted = [_eval_scalar_expr_py(le, {"x": float(xv)}) for le in cir.lift_exprs]
+                    c_env: dict[str, float] = {}
+                    for ci, cn in enumerate(cir.scalar_carriers):
+                        c_env[f"a_{cn}"] = state[ci]
+                        c_env[f"b_{cn}"] = lifted[ci]
+                    state = [_eval_scalar_expr_py(ce, c_env) for ce in cir.combine_exprs]
+                f_env = {cn: state[ci] for ci, cn in enumerate(cir.scalar_carriers)}
+                out_rf.append([_apply_ep(_eval_scalar_expr_py(fe, f_env)) for fe in cir.finalize_exprs])
+            return out_rf
+        return raw[0] if raw else []
+
+    lc = KernelLaunchContract(kname, (1, 1, 1), 0, min_ptr_align_bytes=1, launch_grid=(1, 1, 1))
+    return LoweredDispatchArtifact(
+        LoweringISA.PYTHON_REF, plan, node.sku_id, plan.est_us, 1, (kname,), (lc,),
+        frontier=prog.pareto_frontier, metadata=(("universal_bottom", True),), python_ref_fn=_run_python_ref,
+    )
+
+
 def _bind_isa(fn: Callable[[LoweringISA, TileMonoidProgram, ParetoTilePlan, NodeArch], LoweredDispatchArtifact], isa: LoweringISA) -> EmitterFn:
     return lambda p, pl, n: fn(isa, p, pl, n)
 
@@ -448,12 +567,13 @@ EMITTERS: dict[LoweringISA, EmitterFn] = {
     LoweringISA.APPLE_SME2: _bind_isa(_emit_apple_coprocessor, LoweringISA.APPLE_SME2),
     LoweringISA.SM120_TC: _emit_sm120_tc,
     LoweringISA.SM120_SIMT: _emit_sm120_simt,
+    LoweringISA.PYTHON_REF: _emit_python_ref,
 }
 assert set(EMITTERS.keys()) == set(LoweringISA), "Incomplete LoweringISA emitter table"
 
 
 def _plan_compatible_with_node(prog: TileMonoidProgram, plan: ParetoTilePlan, node: NodeArch) -> bool:
-    if plan.lowering_isa.value.startswith("apple_") != is_apple_gpu_node(node): return False
+    if not node.supports_isa(plan.lowering_isa): return False
     return not (prog.arch_name and str(prog.arch_name).strip().lower() != str(node.sku_id).strip().lower())
 
 def _replace_plan_in_frontier(frontier: tuple[ParetoTilePlan, ...], old_plan: ParetoTilePlan, new_plan: ParetoTilePlan) -> tuple[ParetoTilePlan, ...]:

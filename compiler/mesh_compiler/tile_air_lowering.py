@@ -1899,7 +1899,7 @@ def _lower_rms_norm_kernel(prog: TileMonoidProgram, kernel_name: str, plan: Cano
     q_a_max = max(1, min(127, int(meta.get("q_a_max", 127) or 127)))
     x_atom = prog.inputs[0].primary_atom if prog.inputs else TensorAtom.BF16
     w_atom = prog.inputs[1].primary_atom if len(prog.inputs) > 1 else x_atom
-    do_fwht, do_qi8 = bool(plan.emit_fwht64), bool(_out_atom(prog, x_atom) == TensorAtom.INT8_SYM or ("quant_i8" in cep.op_kinds) or radix_pack[0] > 1 or outlier_split_k > 0)
+    do_fwht, do_qi8 = bool(plan.emit_fwht64), bool(_out_atom(prog, x_atom) == TensorAtom.INT8_SYM or plan.quantizes_i8 or radix_pack[0] > 1 or outlier_split_k > 0)
     o_atom = TensorAtom.INT8_SYM if do_qi8 else _out_atom(prog, x_atom)
     t_init, t_step = ("%tid", max_wg) if nsg > 1 else ("%lane", 32)
     inv_d_hex = _f32_llvm_hex(1.0 / float(D))
@@ -2005,7 +2005,7 @@ def _lower_pointwise_kernel(prog: TileMonoidProgram, kernel_name: str, plan: Can
     dz_thr, dz_sc, smb, sm_bm = _parse_skip_deadzone_meta(meta, C_pw)
     q_a_max = max(1, min(127, int(meta.get("q_a_max", 127) or 127)))
     do_fwht = bool(plan.emit_fwht64)
-    do_qi8 = bool(_out_atom(prog, x_atom) == TensorAtom.INT8_SYM or ("quant_i8" in plan.op_kinds) or radix_pack[0] > 1 or outlier_split_k > 0)
+    do_qi8 = bool(_out_atom(prog, x_atom) == TensorAtom.INT8_SYM or plan.quantizes_i8 or radix_pack[0] > 1 or outlier_split_k > 0)
     o_atom = TensorAtom.INT8_SYM if do_qi8 else _out_atom(prog, x_atom)
     y_mod = max(0, int(pw_op.broadcast_mod or meta.get("y_mod", 0)))
     in_args = [("buf_r", _atom_llvm_ty(in_atoms[i])[1], in_bufs[i]) for i in range(n_in)]

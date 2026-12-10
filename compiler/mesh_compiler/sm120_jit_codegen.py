@@ -244,9 +244,12 @@ def _collect_effective_epilogues(
         if cep.scalar_expr is None:
             for dop in normalize_epilogue_ops(raw_decl) if raw_decl else ():
                 _add(dop)
-            for k in cep.op_kinds:
-                if k not in _NOOP_KINDS and not ((k == "cast_bf16" and out_atom == TensorAtom.BF16) or (k == "cast_f32" and out_atom == TensorAtom.FP32)):
-                    _add(EpilogueOp(k))
+            if cep.emit_fwht64:
+                _add(EpilogueOp("fwht64"))
+            if cep.quantizes_i8:
+                _add(EpilogueOp("quant_i8"))
+            if cep.quantizes_fp8:
+                _add(EpilogueOp("quant_fp8"))
 
     merged.extend(explicit)
     res = tuple(op for op in merged if op.is_scalar_register_op) if scalar_only else tuple(merged)

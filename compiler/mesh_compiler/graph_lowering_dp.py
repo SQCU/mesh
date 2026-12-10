@@ -2432,7 +2432,7 @@ def solve_persistent_kernel_plan(
                     if G > total_cus * safe_occ:
                         continue
                     cu_slots0 = max(1, math.ceil(n_tiles / total_cus) * total_cus)
-                    we0 = min(1.0, n_tiles / float(total_cus)) if n_tiles < total_cus else (0.25 + 0.75 * (n_tiles / float(cu_slots0)))
+                    we0 = min(1.0, n_tiles / float(total_cus)) if n_tiles < total_cus else (n_tiles / float(cu_slots0))
                     waves = max(1, math.ceil(n_tiles / float(G)))
                     if n_tiles <= G:
                         we_g = we0
@@ -2480,14 +2480,14 @@ def solve_execution_lowering_plan(
         for op in live_ops
     )
     num_streams = len({p.stream_id for p in op_plans.values()} | {0})
-    is_apple = is_apple_gpu_node(node)
+    supports_apple_mega = node.supports_isa(LoweringISA.APPLE_NAX) and node.supports_isa(LoweringISA.APPLE_SIMT)
     single_direct = num_streams == 1 and not uses_indirect and bool(live_ops)
     edges_m = final_edges or {}
     in_names = tuple(k for k, e in edges_m.items() if e.is_input and not e.is_weight)
     out_names = tuple(k for k, e in edges_m.items() if e.is_output)
     mega_plan = (
         solve_persistent_kernel_plan(live_ops, edges_m, node, input_names=in_names, output_names=out_names)
-        if (single_direct and is_apple and not has_host_copro and world_size <= 1 and bool(edges_m))
+        if (single_direct and supports_apple_mega and not has_host_copro and world_size <= 1 and bool(edges_m))
         else None
     )
     est_comp = sum(max(0.05, float(op.est_us) - float(node.launch_alpha_us)) for op in live_ops)
@@ -2517,7 +2517,7 @@ def solve_execution_lowering_plan(
     icb_disp_us = float(node.launch_alpha_us) * float(n_icb_stages)
     t_icb_est = 0.65 + t_io_icb + est_comp_icb + icb_disp_us
     use_mega = mega_plan is not None and float(mega_plan.est_total_us) <= t_icb_est
-    transport = _EXEC_TRANSPORT_TABLE[(has_host_copro, is_apple, single_direct, use_mega)]
+    transport = _EXEC_TRANSPORT_TABLE[(has_host_copro, supports_apple_mega, single_direct, use_mega)]
     first_is_xfer = bool(live_ops) and world_size > 1 and isinstance(_solved_op_tile_op(live_ops[0]), TransferOp)
     trigger = TriggerSource.RDMA_EPOCH if first_is_xfer else TriggerSource.CPU_SLC_DOORBELL
     watchdog_budget_us = 2_000_000.0

@@ -170,7 +170,14 @@
       ],
       "mem_bw_efficiency": 0.84,
       "os_dispatch_trap_us": 140.0,
-      "sku_id": "m4_pro"
+      "sku_id": "m4_pro",
+      "supported_isas": [
+        "apple_nax",
+        "apple_simt",
+        "apple_ane",
+        "apple_sme2",
+        "python_ref"
+      ]
     },
     {
       "backend": "as5_metal4",
@@ -316,7 +323,14 @@
       ],
       "mem_bw_efficiency": 0.86,
       "os_dispatch_trap_us": 140.0,
-      "sku_id": "m5_max"
+      "sku_id": "m5_max",
+      "supported_isas": [
+        "apple_nax",
+        "apple_simt",
+        "apple_ane",
+        "apple_sme2",
+        "python_ref"
+      ]
     },
     {
       "backend": "as5_metal4",
@@ -578,7 +592,14 @@
       ],
       "mem_bw_efficiency": 0.88,
       "os_dispatch_trap_us": 140.0,
-      "sku_id": "m5_ultra"
+      "sku_id": "m5_ultra",
+      "supported_isas": [
+        "apple_nax",
+        "apple_simt",
+        "apple_ane",
+        "apple_sme2",
+        "python_ref"
+      ]
     },
     {
       "backend": "as5_metal4",
@@ -724,7 +745,14 @@
       ],
       "mem_bw_efficiency": 0.85,
       "os_dispatch_trap_us": 140.0,
-      "sku_id": "apple_m6"
+      "sku_id": "apple_m6",
+      "supported_isas": [
+        "apple_nax",
+        "apple_simt",
+        "apple_ane",
+        "apple_sme2",
+        "python_ref"
+      ]
     },
     {
       "backend": "cuda_sm120",
@@ -896,7 +924,12 @@
       ],
       "mem_bw_efficiency": 0.9,
       "os_dispatch_trap_us": 140.0,
-      "sku_id": "sm120_rtx5090"
+      "sku_id": "sm120_rtx5090",
+      "supported_isas": [
+        "sm120_tc",
+        "sm120_simt",
+        "python_ref"
+      ]
     },
     {
       "backend": "cuda_sm103",
@@ -1210,7 +1243,12 @@
       ],
       "mem_bw_efficiency": 0.9,
       "os_dispatch_trap_us": 140.0,
-      "sku_id": "sm103_b300"
+      "sku_id": "sm103_b300",
+      "supported_isas": [
+        "sm120_tc",
+        "sm120_simt",
+        "python_ref"
+      ]
     }
   ],
   "schema_version": 1,

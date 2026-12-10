@@ -131,7 +131,7 @@ def is_megakernel_eligible(
     writeback_pairs: Sequence[tuple[str, str, int]] = (),
     max_device_bufs: int = _MAX_METAL_DEVICE_BUFS,
 ) -> bool:
-    if not live_ops or not is_apple_gpu_node(node):
+    if not live_ops or not (node.supports_isa("apple_nax") and node.supports_isa("apple_simt")):
         return False
     for op in live_ops:
         if not _op_is_megakernel_lowerable(op, edges):

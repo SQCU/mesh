@@ -34,6 +34,7 @@ def _dc_from_dict(cls: type, data: Mapping[str, Any], extra: Mapping[str, Any] |
         "handoff_matrix": lambda v: tuple(EngineHandoffSpec.from_dict(h) for h in v), "direct_doorbell_targets": lambda v: tuple(str(x) for x in v),
         "direct_doorbell_edges": lambda v: tuple((str(a), str(b)) for a, b in v),
         "die_fabric": DieFabricCaps.from_dict, "die_dma_affinity": lambda v: tuple(int(x) for x in v),
+        "supported_isas": lambda v: tuple(str(x).strip().lower() for x in v),
     }
     return cls(**{f.name: (extra[f.name] if extra and f.name in extra else (casts[f.name](data[f.name]) if f.name in casts else data[f.name])) for f in fields(cls) if (extra and f.name in extra) or f.name in data})
 
@@ -110,6 +111,7 @@ class EngineHandoffSpec:
 
 def isa_engine_id(isa: Any) -> str:
     v = str(getattr(isa, "value", isa) or "").strip().lower()
+    if v == "python_ref": return "python"
     return "ane" if "ane" in v else ("sme2" if ("sme2" in v or "sme" in v) else "gpu")
 
 @dataclass(frozen=True)
@@ -144,9 +146,14 @@ class NodeArch:
     direct_doorbell_edges: tuple[tuple[str, str], ...] = (("gpu", "gpu"), ("gpu", "dma_nhi"), ("dma_nhi", "gpu"))
     os_dispatch_trap_us: float = 140.0; engines: tuple[EngineSpec, ...] = (); handoff_matrix: tuple[EngineHandoffSpec, ...] = ()
     die_fabric: DieFabricCaps = DieFabricCaps()
+    supported_isas: tuple[str, ...] = ("python_ref",)
     to_dict = _dc_to_dict
     def __post_init__(self) -> None:
         if not self.dies: raise ValueError(f"NodeArch {self.sku_id!r} must contain at least one die")
+        if "python_ref" not in self.supported_isas:
+            object.__setattr__(self, "supported_isas", (*self.supported_isas, "python_ref"))
+    def supports_isa(self, isa: Any) -> bool:
+        return str(getattr(isa, "value", isa) or "").strip().lower() in self.supported_isas
     num_dies = property(lambda self: len(self.dies))
     primary_die = property(lambda self: self.dies[0])
     primary_cu = property(lambda self: self.dies[0].cu)
