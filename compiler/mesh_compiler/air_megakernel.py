@@ -217,11 +217,11 @@ def _emit_domain_index_ir(
             f"  %dom_tid = add nuw i32 %__dp_dg, %tid\n"
         )
     lines: list[str] = []
-    if pl.mapping_kind == "block_cycle":
-        b = max(1, int(pl.block_tgs))
+    if pl.mapping_kind in ("block_cycle", "explicit_affinity"):
+        b = 1 if pl.mapping_kind == "explicit_affinity" else max(1, int(pl.block_tgs))
         cyc = pl.cycle if pl.cycle else tuple(range(total_doms))
         clen = len(cyc)
-        ph = int(pl.phase_blocks) % clen
+        ph = 0 if pl.mapping_kind == "explicit_affinity" else (int(pl.phase_blocks) % clen)
         rot_dense = [phys_to_dense.get(int(cyc[(idx_r + ph) % clen]) % total_doms, 0) for idx_r in range(clen)]
         lines.append(f"  %__dp_blk = udiv i32 %tg_id, {b}\n")
         lines.append(f"  %__dp_inb = urem i32 %tg_id, {b}\n")

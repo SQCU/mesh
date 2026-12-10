@@ -1240,6 +1240,7 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                 self._execution_schedule.absorbed_ops, self.node_arch,
                 final_edges=self.solved_tile_graph.edges, world_size=self.world_size,
                 writeback_pairs=self._layout_writeback_pairs,
+                persistent_in_edges=tuple(str(p.in_edge) for p in self.solved_tile_graph.persistent_state_ports),
             )
         requested = plan.transport
         win_steps = int(plan.batch_window_steps)

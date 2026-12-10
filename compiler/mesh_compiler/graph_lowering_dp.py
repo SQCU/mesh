@@ -2185,6 +2185,7 @@ def solve_dag_execution_schedule(
     final_ops: Sequence[SolvedTileOp], final_edges: Mapping[str, SolvedTileEdge], sync_edges: Sequence[SyncEdge],
     ledger: SolverLedger, node: NodeArch, *, output_edges: Sequence[str] = (), world_size: int = 1,
     writeback_pairs: Sequence[tuple[str, str, int]] = (),
+    persistent_in_edges: Sequence[str] = (),
 ) -> DagExecutionSchedule:
     """Universal backend-agnostic DAG concurrency, crossing epilogue absorption, and outer-axis fission schedule."""
     out_set = set(output_edges)
@@ -2351,7 +2352,8 @@ def solve_dag_execution_schedule(
     fission = solve_cache_bounded_outer_fission(final_ops, final_edges, ledger, node, world_size=world_size)
     lower_plan = solve_execution_lowering_plan(
         final_ops, op_plans, absorbed, node,
-        final_edges=final_edges, world_size=world_size, writeback_pairs=writeback_pairs,
+        final_edges=final_edges, world_size=world_size,
+        writeback_pairs=writeback_pairs, persistent_in_edges=persistent_in_edges,
     )
     return DagExecutionSchedule(op_plans, fusions, absorbed, overlaps, fission, round(total_saved, 4), lower_plan)
 
@@ -2828,6 +2830,7 @@ def solve_execution_lowering_plan(
     final_edges: Mapping[str, SolvedTileEdge] | None = None,
     world_size: int = 1,
     writeback_pairs: Sequence[tuple[str, str, int]] = (),
+    persistent_in_edges: Sequence[str] = (),
 ) -> ExecutionLoweringPlan:
     live_ops = tuple(op for op in final_ops if op.op_id not in absorbed_ops)
     has_host_copro = any(op.lowering_isa in (LoweringISA.APPLE_ANE, LoweringISA.APPLE_SME2) for op in live_ops)
@@ -2840,7 +2843,7 @@ def solve_execution_lowering_plan(
     supports_apple_mega = node.supports_isa(LoweringISA.APPLE_NAX) and node.supports_isa(LoweringISA.APPLE_SIMT)
     single_direct = num_streams == 1 and not uses_indirect and bool(live_ops)
     edges_m = final_edges or {}
-    wb_in_names = {d for _s, d, sz in writeback_pairs if sz > 0}
+    wb_in_names = {d for _s, d, sz in writeback_pairs if sz > 0} | {str(e) for e in persistent_in_edges}
     in_names = tuple(k for k, e in edges_m.items() if e.is_input and not e.is_weight and k not in wb_in_names)
     out_names = tuple(k for k, e in edges_m.items() if e.is_output)
     has_standalone_xfer = any(isinstance(_solved_op_tile_op(op), TransferOp) for op in live_ops)
@@ -3382,9 +3385,11 @@ def compile_to_solved_tile_graph(
         for p in rports
         if p.in_edge in final_edges and p.out_edge in final_edges and p.in_edge != p.out_edge
     )
+    pers_in_edges = tuple(dict.fromkeys(str(p.in_edge) for p in rports if p.in_edge in final_edges))
     exec_sched = solve_dag_execution_schedule(
         final_ops, final_edges, sync_edges, ledger, node,
-        output_edges=out_list, world_size=world_size, writeback_pairs=wb_pairs,
+        output_edges=out_list, world_size=world_size,
+        writeback_pairs=wb_pairs, persistent_in_edges=pers_in_edges,
     )
     ledger = ledger.with_property("dag_execution_schedule", "graph", exec_sched, producer="graph_lowering_dp.solve_dag_execution_schedule", consumer_scope=SCOPE_EXECUTION_BACKEND, allow_refine=True)
     if exec_sched.lowering_plan is not None:
