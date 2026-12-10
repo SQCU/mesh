@@ -65,11 +65,23 @@ def _layer_pareto_hull(
     resource_fn: Callable[[LayerCodecCandidate], float],
     cost_fn: Callable[[LayerCodecCandidate], Sequence[float]] | None = None,
 ) -> list[LayerCodecCandidate]:
-    """Exact N-dim Pareto filter + lower convex envelope along ``(resource_fn, weighted_kl)``."""
-    eff_cf = cost_fn or (lambda x: (float(resource_fn(x)), float(x.time_us), float(x.total_bytes), float(x.weighted_kl)))
+    """Exact discrete Pareto nondominated frontier sorted by ``(resource_fn, weighted_kl)``.
+
+    Preserves non-convex discrete Pareto points so indivisible layer assignments
+    under tight resource/KL caps are never falsely pruned as infeasible.
+    """
+    eff_cf = cost_fn or (lambda x: (float(resource_fn(x)), float(x.weighted_kl), float(x.total_bytes), float(x.time_us)))
     nd = ca.pareto_nondominated(pts, eff_cf)
-    hull_idx = ca._lower_envelope_hull_indexed([(i, float(resource_fn(p)), float(p.weighted_kl)) for i, p in enumerate(nd)])
-    return [nd[i] for i, _, _ in hull_idx]
+    # Keep strictly improving KL along non-decreasing resource order
+    ordered = sorted(nd, key=lambda p: (float(resource_fn(p)), float(p.weighted_kl), float(p.total_bytes), float(p.time_us)))
+    out: list[LayerCodecCandidate] = []
+    best_kl = float("inf")
+    for p in ordered:
+        kl = float(p.weighted_kl)
+        if not out or kl < best_kl - 1e-15 or float(resource_fn(p)) == float(resource_fn(out[-1])):
+            out.append(p)
+            best_kl = min(best_kl, kl)
+    return out
 
 def _spec_elems(s: LayerCodecSpec) -> float:
     if s.domain in (DataDomain.KV_HOT, DataDomain.KV_COLD):
@@ -192,15 +204,59 @@ def optimize_network_codecs(
     cur_kl = sum(frontiers[i][pos[i]].weighted_kl for i in range(len(layers)))
     if cur_b > byte_cap + 1e-6: viols.append(f"byte_budget_exceeded: min_bytes={cur_b:.1f} > byte_cap={byte_cap:.1f}")
     else:
-        heap: list[tuple[float, int, int]] = []
-        push = lambda i: heapq.heappush(heap, (-((frontiers[i][pos[i]].weighted_kl - frontiers[i][pos[i] + 1].weighted_kl) / max(eff_r_fn(frontiers[i][pos[i] + 1]) - eff_r_fn(frontiers[i][pos[i]]), 1e-9)), i, pos[i])) if pos[i] + 1 < len(frontiers[i]) and frontiers[i][pos[i]].weighted_kl > frontiers[i][pos[i] + 1].weighted_kl else None
-        for i in range(len(layers)): push(i)
+        heap: list[tuple[float, int, int, int]] = []
+        def _push_best_jump(i: int) -> None:
+            j0 = pos[i]
+            cur_p = frontiers[i][j0]
+            best_slope = -1.0
+            best_k = -1
+            for k in range(j0 + 1, len(frontiers[i])):
+                nxt_p = frontiers[i][k]
+                dkl = float(cur_p.weighted_kl) - float(nxt_p.weighted_kl)
+                if dkl <= 0.0:
+                    continue
+                if cur_b + (float(nxt_p.total_bytes) - float(cur_p.total_bytes)) > byte_cap + 1e-6:
+                    continue
+                slope = dkl / max(eff_r_fn(nxt_p) - eff_r_fn(cur_p), 1e-9)
+                if slope > best_slope:
+                    best_slope, best_k = slope, k
+            if best_k >= 0:
+                heapq.heappush(heap, (-best_slope, i, j0, best_k))
+        for i in range(len(layers)):
+            _push_best_jump(i)
         while heap and (max_total_kl is None or cur_kl > float(max_total_kl)):
-            _, i, j = heapq.heappop(heap)
-            if pos[i] == j and cur_b + (frontiers[i][j + 1].total_bytes - frontiers[i][j].total_bytes) <= byte_cap + 1e-6:
-                cur_b += frontiers[i][j + 1].total_bytes - frontiers[i][j].total_bytes
-                cur_kl += frontiers[i][j + 1].weighted_kl - frontiers[i][j].weighted_kl
-                pos[i] = j + 1; push(i)
+            _, i, j, k = heapq.heappop(heap)
+            if pos[i] != j:
+                continue
+            db_i = float(frontiers[i][k].total_bytes) - float(frontiers[i][j].total_bytes)
+            if cur_b + db_i <= byte_cap + 1e-6:
+                cur_b += db_i
+                cur_kl += float(frontiers[i][k].weighted_kl) - float(frontiers[i][j].weighted_kl)
+                pos[i] = k
+                _push_best_jump(i)
+            else:
+                _push_best_jump(i)
+        # Discrete refinement for non-convex Pareto points when remaining budget can still lower KL
+        if max_total_kl is None or cur_kl > float(max_total_kl) + 1e-12:
+            improved = True
+            while improved and (max_total_kl is None or cur_kl > float(max_total_kl) + 1e-12):
+                improved = False
+                best_move: tuple[float, int, int] | None = None
+                for i in range(len(layers)):
+                    j0 = pos[i]
+                    for k in range(j0 + 1, len(frontiers[i])):
+                        db_i = float(frontiers[i][k].total_bytes) - float(frontiers[i][j0].total_bytes)
+                        dkl = float(frontiers[i][j0].weighted_kl) - float(frontiers[i][k].weighted_kl)
+                        if dkl > 0.0 and cur_b + db_i <= byte_cap + 1e-6:
+                            if best_move is None or dkl > best_move[0]:
+                                best_move = (dkl, i, k)
+                if best_move is not None:
+                    _, bi, bk = best_move
+                    j0 = pos[bi]
+                    cur_b += float(frontiers[bi][bk].total_bytes) - float(frontiers[bi][j0].total_bytes)
+                    cur_kl += float(frontiers[bi][bk].weighted_kl) - float(frontiers[bi][j0].weighted_kl)
+                    pos[bi] = bk
+                    improved = True
     assigns: list[LayerCodecAssignment] = []; tot_t, all_st, max_sh = 0.0, True, 0.0; db: dict[str, float] = {}; dt: dict[str, float] = {}
     for i, s in enumerate(layers):
         ch = frontiers[i][pos[i]]

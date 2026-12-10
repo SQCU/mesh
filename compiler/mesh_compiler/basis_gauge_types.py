@@ -491,9 +491,14 @@ class ErrorCertificate:
     @classmethod
     def identity(cls) -> ErrorCertificate: return cls(0.0, 0.0, WitnessTier.EXACT, sys.maxsize, ())
 
-    def compose(self, other: ErrorCertificate) -> ErrorCertificate:
+    def compose(self, other: ErrorCertificate, *, independent: bool = False) -> ErrorCertificate:
+        rmse = (
+            math.hypot(self.rel_rmse_bound, other.rel_rmse_bound)
+            if independent
+            else (self.rel_rmse_bound + other.rel_rmse_bound)
+        )
         return ErrorCertificate(
-            self.kl_divergence + other.kl_divergence, self.rel_rmse_bound + other.rel_rmse_bound,
+            self.kl_divergence + other.kl_divergence, rmse,
             worst_tier(self.witness_tier, other.witness_tier), min(self.min_acc_bits, other.min_acc_bits),
             self.sources + other.sources,
         )

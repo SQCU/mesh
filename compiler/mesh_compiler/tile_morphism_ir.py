@@ -338,7 +338,7 @@ def compose_tile_morphisms(f1: TileMorphism, f2: TileMorphism, *, name: str | No
                     raise TileMorphismError(f"valid_lanes mismatch at seam port {port!r} coord {c!r}")
     for key in f2.dom.all_keys():
         s1, s2 = f1.cod.state_of(key), f2.dom.state_of(key)
-        if s1.frame != s2.frame or s1.codec != s2.codec or s1.layout != s2.layout:
+        if s1.frame != s2.frame or s1.codec != s2.codec or s1.layout != s2.layout or s1.numerics_tag != s2.numerics_tag:
             raise TileMorphismError(f"TileFiberState mismatch at seam key {key!r}: {s1} vs {s2}")
 
     # Preserve internal producer keys so shared consumers and double-read multiplicities remain exact.
@@ -466,10 +466,13 @@ def verify_scheduled_tile_morphism(sched: ScheduledTileMorphism) -> None:
         ra, rb = loc.allocation.get(a), loc.allocation.get(b)
         la_m, lb_m = loc.layout.get(a), loc.layout.get(b)
         if ra is not None and rb is not None and ra == rb and la_m is not None and lb_m is not None:
-            zero_c = tuple(0 for _ in lb_m.shape)
-            max_c = tuple(max(0, int(d) - 1) for d in lb_m.shape)
-            mid_c = tuple(max(0, int(d) // 2) for d in lb_m.shape)
-            if not verify_zero_copy_swizzle_compatibility(la_m, lb_m, (zero_c, mid_c, max_c)):
+            if lb_m.shape != la_m.shape:
+                raise TileMorphismError(f"Zero-copy shape mismatch between {a!r} ({la_m.shape}) and {b!r} ({lb_m.shape})")
+            # Enumerate all coordinates of the tile layout (exact over every valid lane)
+            coords: list[Coord] = [()]
+            for dim in lb_m.shape:
+                coords = [(*p, i) for p in coords for i in range(max(1, int(dim)))]
+            if not verify_zero_copy_swizzle_compatibility(la_m, lb_m, coords):
                 raise TileMorphismError(f"Zero-copy swizzle mismatch between {a!r} and {b!r} on shared region {ra!r}")
 
     # 5. Acyclicity of combined wait + quotient + allocation-reuse graph

@@ -396,15 +396,11 @@ class _LowerBuilder:
             self.ops.append(QuantEncodeOp(qo_lr, src, ob_lr, sb_lr, "LOG_RANGE", "fp16_zp", bw, pk_lr, max(1, int(expr.block_size) or 64)))
             return qo_lr
         if isinstance(expr, OzakiCrtCode):
-            dn, rb, rv, dv, sv = f"{pfx}data", f"{pfx}rscale", self.next_ssa("oz_bits"), self.next_ssa("oz_deq"), self.next_ssa("oz_sc")
-            self.add_input(BufferSpec(dn, "i8", "payload", 64 * expr.total_slices))
-            self.add_input(BufferSpec(rb, "f32", "row_scale", 4))
-            self.ops.extend([
-                LoadBitsOp(rv, dn, 8, "byte", 64, signed=True, stratum=pfx.rstrip("_")),
-                DequantAtomOp(dv, rv, "OZAKI_CRT_I8", None, 0, 0, "i8"),
-                ScaleApplyOp(sv, dv, None, "none", 64, rb, "row_f32"),
-            ])
-            return sv
+            ob, rsb, qo = f"{pfx}data", f"{pfx}rscale", self.next_ssa("oz_enc")
+            self.add_output(BufferSpec(ob, "i8", "output", 64 * expr.total_slices, read_only=False))
+            self.add_output(BufferSpec(rsb, "f32", "row_scale", 4, read_only=False))
+            self.ops.append(QuantEncodeOp(qo, src, ob, rsb, "OZAKI_CRT_I8", "row_f32", 8, "byte", max(1, int(expr.block_size) or 64)))
+            return qo
         if isinstance(expr, MixedRadixPack):
             ob, rsb, ro = f"{pfx}data", f"{pfx}rscale", self.next_ssa("rpack")
             self.add_output(BufferSpec(ob, "i8", "output", 64, read_only=False))
@@ -2110,7 +2106,6 @@ def _micro_is_i8_targetable(micro: CodecMicroProgram) -> bool:
     deqs = [op for op in micro.ops if isinstance(op, DequantAtomOp)]
     if not deqs: return False
     if any(isinstance(op, OrthoTransformOp) for op in micro.ops): return False
-    if any(isinstance(op, DiagonalGaugeOp) and not op.folded_into_norm for op in micro.ops): return False
     if any(isinstance(op, CombineStrataOp) and (op.op == "fma" or (op.kind == "sparse_outlier" and op.sparse_val_dtype != "i8")) for op in micro.ops): return False
     return all((op.output_codomain == "i8") or (op.atom_kind.upper() in _I8_DECODABLE_ATOMS) for op in deqs)
 

@@ -3028,9 +3028,9 @@ def compile_to_solved_tile_graph(
                     _reg_edge(se, (2 * s_rows,), 2 * s_rows, STD_F32_STATE, prod_id, pus)
                 extra_outs.append(se)
             elif pstream.role == "blk64_scale":
-                se = f"{base_edge}__row_scale"
+                se = f"{base_edge}__blk64_scale"
                 n_sblks = max(1, (s_cols + 63) // 64)
-                scale_edge_of[base_edge] = se
+                scale_edge_of.setdefault(base_edge, se)
                 _reg_edge(se, (s_rows, n_sblks) if len(sh) >= 2 else (max(1, (el + 63) // 64),), s_rows * n_sblks if len(sh) >= 2 else max(1, (el + 63) // 64), STD_F32_STATE, prod_id, pus)
                 extra_outs.append(se)
             elif pstream.role == "hi_data" and include_hi:

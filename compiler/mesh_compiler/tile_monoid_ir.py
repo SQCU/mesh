@@ -67,6 +67,7 @@ class LayoutMorphism:
     shape: tuple[int, ...]; strides: tuple[int, ...]; elem_bytes: int = 2
     swizzle_bits: int = 0; swizzle_base: int = 4; swizzle_shift: int = 7; offset_bytes: int = 0
     swizzle_stages: tuple[tuple[int, int, int], ...] = ()
+    composed_pair: tuple[LayoutMorphism, LayoutMorphism] | None = None
 
     @property
     def effective_swizzle_stages(self) -> tuple[tuple[int, int, int], ...]:
@@ -85,6 +86,20 @@ class LayoutMorphism:
         return val
 
     def physical_byte_offset(self, coord: Sequence[int]) -> int:
+        if self.composed_pair is not None:
+            inner, outer = self.composed_pair
+            o_bytes = outer.physical_byte_offset(coord)
+            oeb = max(1, int(outer.elem_bytes))
+            if o_bytes % oeb != 0:
+                raise ValueError(f"Non-aligned composed byte offset {o_bytes} for elem_bytes={oeb}")
+            flat = o_bytes // oeb
+            inner_sh = tuple(max(1, int(d)) for d in inner.shape)
+            rem, ic = int(flat), [0] * len(inner_sh)
+            for i in range(len(inner_sh) - 1, 0, -1):
+                ic[i], rem = rem % inner_sh[i], rem // inner_sh[i]
+            if inner_sh:
+                ic[0] = rem
+            return inner.physical_byte_offset(tuple(ic))
         return self.swizzle_byte_offset(self.linear_byte_offset(coord))
 
     def transpose(self, perm: Sequence[int] | None = None) -> LayoutMorphism:
@@ -133,6 +148,17 @@ class LayoutMorphism:
                 raise ValueError(f"Non-affine layout composition: inner={self}, outer={outer}")
             nst.append(delta // eb)
         comb_stages = _cancel_adjacent_swizzles((*outer.effective_swizzle_stages, *self.effective_swizzle_stages))
+        # Outer swizzle commutes past inner's affine map iff inner is a unit-byte-stride zero-offset identity map.
+        inner_commutes = (
+            self.composed_pair is None
+            and outer.composed_pair is None
+            and (
+                not outer.effective_swizzle_stages
+                or (int(self.offset_bytes) == 0 and eb == oeb and self.is_linearly_contiguous())
+            )
+        )
+        if not inner_commutes:
+            return LayoutMorphism(tuple(int(d) for d in outer.shape), tuple(nst), eb, 0, 4, 7, base_b, (), (self, outer))
         if not comb_stages:
             return LayoutMorphism(tuple(int(d) for d in outer.shape), tuple(nst), eb, 0, 4, 7, base_b, ())
         if len(comb_stages) == 1:
@@ -141,14 +167,17 @@ class LayoutMorphism:
         sb0, sbase0, sshift0 = comb_stages[0]
         return LayoutMorphism(tuple(int(d) for d in outer.shape), tuple(nst), eb, sb0, sbase0, sshift0, base_b, comb_stages)
 
-    def is_zero_copy_contiguous(self) -> bool:
-        if self.effective_swizzle_stages: return False
+    def is_linearly_contiguous(self) -> bool:
         exp = 1
         for dim, st in zip(reversed(self.shape), reversed(self.strides)):
             if int(dim) > 1:
                 if int(st) != exp: return False
                 exp *= int(dim)
         return True
+
+    def is_zero_copy_contiguous(self) -> bool:
+        if self.composed_pair is not None or self.effective_swizzle_stages: return False
+        return self.is_linearly_contiguous()
 
     def emit_swizzle_expr(self, byte_off_var: str, lang: str = "cuda", *, int_ty: str = "i32", out_var: str | None = None) -> str:
         t = lang.strip().lower()
