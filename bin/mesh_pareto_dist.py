@@ -312,7 +312,6 @@ def run_metal_dist_worker(
             ge = float(msg_f64(cb, sel_ge))
             gpu_us = max(0.0, (ge - gs) * 1e6) if (ge > gs > 0.0) else wall_us
             st_code = rt.u(cb, b"status")
-            rt.release(cb)
             enc._cmd_buf = 0
             enc._committed = True
             enc._pop_pool()
@@ -405,6 +404,7 @@ def _sm120_ipc_rank_proc(rank: int, mode: str, rows: int, cols: int, shard_rows:
             Sm120TileAwaitFoldDesc,
             Sm120TilePublishDesc,
         )
+        from mesh_compiler.eager_guard import allow_compiler_frontend
         from mesh_compiler.sm120_backend import get_libcudart, load_sm120_ep_ipc_lib
 
         torch.cuda.set_device(rank)
@@ -433,10 +433,11 @@ def _sm120_ipc_rank_proc(rank: int, mode: str, rows: int, cols: int, shard_rows:
         r0, r1 = int(shard_rows[0]), int(shard_rows[1])
         tot_r = r0 + r1 if mode != "packed_tree_relay" else int(rows)
         row_b = int(cols) * 2
-        rx_buf = torch.empty((tot_r, int(cols)), dtype=torch.bfloat16, device=dev)
-        flag_buf = torch.zeros((8,), dtype=torch.int32, device=dev)
-        seq_buf = torch.zeros((8,), dtype=torch.int32, device=dev)
-        done_buf = torch.zeros((8,), dtype=torch.int32, device=dev)
+        with allow_compiler_frontend():
+            rx_buf = torch.empty((tot_r, int(cols)), dtype=torch.bfloat16, device=dev)
+            flag_buf = torch.zeros((8,), dtype=torch.int32, device=dev)
+            seq_buf = torch.zeros((8,), dtype=torch.int32, device=dev)
+            done_buf = torch.zeros((8,), dtype=torch.int32, device=dev)
         torch.cuda.synchronize(dev)
 
         h_rx, h_fl = ipc_h_ty(), ipc_h_ty()
@@ -449,27 +450,28 @@ def _sm120_ipc_rank_proc(rank: int, mode: str, rows: int, cols: int, shard_rows:
         assert open_h(ctypes.byref(peer_rx_p), ipc_h_ty.from_buffer_copy(peer_rx_b), 1) == 0
         assert open_h(ctypes.byref(peer_fl_p), ipc_h_ty.from_buffer_copy(peer_fl_b), 1) == 0
 
-        if mode == "vcoll_allgatherv":
-            my_r_cnt = r0 if rank == 0 else r1
-            peer_r_cnt = r1 if rank == 0 else r0
-            my_off_b = 0 if rank == 0 else r0 * row_b
-            peer_off_b = r0 * row_b if rank == 0 else 0
-            x_in = _det_bf16(2000 + rank, my_r_cnt, int(cols)).to(dev)
-            out_buf = torch.zeros((tot_r, int(cols)), dtype=torch.bfloat16, device=dev)
-            ref_f32 = torch.cat([_det_bf16(2000, r0, int(cols)).float(), _det_bf16(2001, r1, int(cols)).float()], dim=0)
-        elif mode == "vcoll_reducescatterv":
-            my_r_cnt = r0 if rank == 0 else r1
-            peer_r_cnt = r1 if rank == 0 else r0
-            my_off_b = 0 if rank == 0 else r0 * row_b
-            peer_off_b = r0 * row_b if rank == 0 else 0
-            x_in = _det_bf16(3000 + rank, tot_r, int(cols)).to(dev)
-            out_buf = torch.zeros((my_r_cnt, int(cols)), dtype=torch.bfloat16, device=dev)
-            r_start = 0 if rank == 0 else r0
-            ref_f32 = _det_bf16(3000, tot_r, int(cols))[r_start : r_start + my_r_cnt].float() + _det_bf16(3001, tot_r, int(cols))[r_start : r_start + my_r_cnt].float()
-        else:
-            x_in = (torch.full((tot_r, int(cols)), _POISON_VAL, dtype=torch.bfloat16, device=dev) if rank == 1 else _det_bf16(4000, tot_r, int(cols)).to(dev))
-            out_buf = torch.zeros((tot_r, int(cols)), dtype=torch.bfloat16, device=dev)
-            ref_f32 = _det_bf16(4000, tot_r, int(cols)).float()
+        with allow_compiler_frontend():
+            if mode == "vcoll_allgatherv":
+                my_r_cnt = r0 if rank == 0 else r1
+                peer_r_cnt = r1 if rank == 0 else r0
+                my_off_b = 0 if rank == 0 else r0 * row_b
+                peer_off_b = r0 * row_b if rank == 0 else 0
+                x_in = _det_bf16(2000 + rank, my_r_cnt, int(cols)).to(dev)
+                out_buf = torch.zeros((tot_r, int(cols)), dtype=torch.bfloat16, device=dev)
+                ref_f32 = torch.cat([_det_bf16(2000, r0, int(cols)).float(), _det_bf16(2001, r1, int(cols)).float()], dim=0)
+            elif mode == "vcoll_reducescatterv":
+                my_r_cnt = r0 if rank == 0 else r1
+                peer_r_cnt = r1 if rank == 0 else r0
+                my_off_b = 0 if rank == 0 else r0 * row_b
+                peer_off_b = r0 * row_b if rank == 0 else 0
+                x_in = _det_bf16(3000 + rank, tot_r, int(cols)).to(dev)
+                out_buf = torch.zeros((my_r_cnt, int(cols)), dtype=torch.bfloat16, device=dev)
+                r_start = 0 if rank == 0 else r0
+                ref_f32 = _det_bf16(3000, tot_r, int(cols))[r_start : r_start + my_r_cnt].float() + _det_bf16(3001, tot_r, int(cols))[r_start : r_start + my_r_cnt].float()
+            else:
+                x_in = (torch.full((tot_r, int(cols)), _POISON_VAL, dtype=torch.bfloat16, device=dev) if rank == 1 else _det_bf16(4000, tot_r, int(cols)).to(dev))
+                out_buf = torch.zeros((tot_r, int(cols)), dtype=torch.bfloat16, device=dev)
+                ref_f32 = _det_bf16(4000, tot_r, int(cols)).float()
 
         st_ptr = ctypes.c_void_p(int(torch.cuda.current_stream(dev).cuda_stream))
         ev_s = torch.cuda.Event(enable_timing=True)
@@ -612,7 +614,8 @@ def _sm120_ipc_rank_proc(rank: int, mode: str, rows: int, cols: int, shard_rows:
             gu, wu = _run_step()
             g_us.append(gu)
             w_us.append(wu)
-        snr = _snr_db_f32(out_buf.cpu(), ref_f32)
+        with allow_compiler_frontend():
+            snr = _snr_db_f32(out_buf.cpu(), ref_f32)
         close_h(peer_rx_p)
         close_h(peer_fl_p)
         ok = snr >= _MIN_BF16_SNR_DB
@@ -875,7 +878,7 @@ def _run_ssh_metal_collective(
             f"--relay-ranks {shlex.quote(rel_csv)} --wire-codec {shlex.quote(wire_codec)} --trials {int(trials)}"
         )
         res = subprocess.run(
-            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", ssh_host, cmd],
+            ["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", ssh_host, cmd],
             capture_output=True, text=True, check=False, timeout=90,
         )
         for line in reversed(res.stdout.splitlines()):
@@ -925,6 +928,7 @@ def run_live_distributed_suite(
     """Run mandatory live multi-node / multi-GPU Point-3 ridgeline anchors on real hardware."""
     entries: list[ProgramCertEntry] = []
     if pool == "sm120":
+        _sync_stage_to_host(local_stage, sm120_ssh_host)
         for pid, mode, rows, cols, sh_rows, rels in (
             ("ref_dist_vcoll_allgatherv", "vcoll_allgatherv", 128, 2048, (47, 81), ()),
             ("ref_dist_vcoll_reducescatterv", "vcoll_reducescatterv", 128, 2048, (47, 81), ()),
@@ -932,7 +936,8 @@ def run_live_distributed_suite(
         ):
             sh_csv = ",".join(str(x) for x in sh_rows)
             cmd = (
-                f"cd ~/mesh-pareto-stage && PYTHONPATH=compiler:bin {shlex.quote(sm120_python)} "
+                f"cd ~/mesh-pareto-stage && MESH_SM120_EP_IPC_LIB=$HOME/mesh/compiler/mesh_compiler/csrc/libsm120_ep_ipc.so "
+                f"PYTHONPATH=compiler:bin {shlex.quote(sm120_python)} "
                 f"bin/mesh-pareto-certify.py dist-worker --backend sm120 --mode {shlex.quote(mode)} "
                 f"--rows {rows} --cols {cols} --shard-rows {shlex.quote(sh_csv)} --trials {int(trials)}"
             )
