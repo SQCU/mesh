@@ -2340,7 +2340,8 @@ def describe_transducer_footprint(
     is_codec_fp8 = (ec == "fp8") and node.supports_mma(HwOperand.FP8) and ("fp8" in spec.legal_codomains) and not is_direct_fp8
     is_hw_fp4 = (ec == "fp4") and node.supports_mma(HwOperand.FP4) and ("fp4" in spec.legal_codomains)
     is_direct = (ec == "bf16" and spec.is_direct_bf16) or (ec == "f32" and spec.is_direct_f32) or (ec == "i8" and (spec.direct_hw_i8 or spec.direct_hw_i4)) or (mr is not None) or (oz is not None) or is_direct_fp8 or is_hw_fp4
-    dec_ops = 0.0 if is_direct else (spec.decode_alu_ops + (4.0 if is_codec_fp8 else 0.0))
+    fp8_requant_ops = (16.0 if (is_codec_fp8 and spec.lut_sram_bytes <= 0) else (8.0 if is_codec_fp8 else 0.0))
+    dec_ops = 0.0 if is_direct else (spec.decode_alu_ops + fp8_requant_ops)
     uses_tg = not is_direct
     if mr is not None:
         if (n % (mr.col_pack * bn)) != 0 if is_apple else (n % max(1, mr.col_pack)) != 0:

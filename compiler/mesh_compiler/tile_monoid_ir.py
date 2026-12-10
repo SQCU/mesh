@@ -1193,6 +1193,8 @@ def _evaluate_candidate_plan(
         t_sync_us = 0.0
         if cu.explicit_smem_staging and exec_mode == "mma" and not is_offload and ref is not None:
             n_kt = max(1, math.ceil(prog.k / max(1, sp * bk)))
+            if stages > 2 and n_kt < stages:
+                return None
             kt_mma_cyc = (2.0 * float(bm * bn * bk)) / max(1.0, float(ref.ops_per_cycle))
             dram_lat_cyc = float(pdie.dram_latency_ns) * float(cu.clock_ghz)
             ctas_per_cu = float(total_tgs) / max(1.0, float(node.total_cus))
