@@ -39,7 +39,7 @@ from .codec_algebra import (
     RAD_FWHT64_BASIS, RadixSpec, RecurrentCarryCodec, ResidualCode, ScaleFmt, SparseOutlierSplit,
     StreamLutCode, SubspaceSplitSum, WaterfillingBreakpointTable, antithetic_fwht64_basis, codec_expr_structure,
     codec_expr_tag, effective_bpe, evaluate_bilinear_pair, evaluate_codec_expr, evaluate_operator_moments,
-    is_forbidden_dense_int8_codec, lower_expr_to_descriptor, parse_codec_expr, price_chain_homomorphic_flow,
+    is_forbidden_dense_int8_codec, is_homomorphic_for_monoid, lower_expr_to_descriptor, parse_codec_expr, price_chain_homomorphic_flow,
     solve_compositional_codec_dp, synthesize_waterfilling_breakpoint_table, to_bilinear_terms,
     unwrap_codec_transforms,
 )
@@ -1114,8 +1114,15 @@ def _norm_monoid_kind(raw_m: Any) -> str:
     return "c0_sum" if mk_str in ("add", "sum", "c0_add", "c0_sum") else mk_str
 
 
-def _can_compress_transfer(ck: str, mk_str: str, n_elems: int, wire_ok: bool) -> bool:
-    return wire_ok and n_elems >= 64 and (n_elems % 64) == 0 and ((ck in ("allreduce", "reducescatter") and mk_str == "c0_sum") or ck in ("broadcast", "p2p"))
+def _can_compress_transfer(ck: str, mk_str: str, n_elems: int, wire_ok: bool, *, wire_codec: CodecExpr | None = None) -> bool:
+    if not (wire_ok and n_elems >= 64 and (n_elems % 64) == 0):
+        return False
+    if ck in ("broadcast", "p2p", "allgather", "all_to_all"):
+        return True
+    if ck in ("allreduce", "reducescatter"):
+        eff_wc = wire_codec if wire_codec is not None else HAD64_I8_STATE.codec
+        return is_homomorphic_for_monoid(eff_wc, mk_str)
+    return False
 
 
 def _transfer_codec_time_us(c_enc_us: float, n_elems: int, dram_bw: float, is_fwht64_exit: bool, is_fwht64_i8: bool) -> float:

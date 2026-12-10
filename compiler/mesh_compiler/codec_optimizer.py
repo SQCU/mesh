@@ -65,23 +65,14 @@ def _layer_pareto_hull(
     resource_fn: Callable[[LayerCodecCandidate], float],
     cost_fn: Callable[[LayerCodecCandidate], Sequence[float]] | None = None,
 ) -> list[LayerCodecCandidate]:
-    """Exact discrete Pareto nondominated frontier sorted by ``(resource_fn, weighted_kl)``.
+    """Exact discrete N-dim Pareto nondominated frontier sorted by ``(resource_fn, weighted_kl)``.
 
-    Preserves non-convex discrete Pareto points so indivisible layer assignments
-    under tight resource/KL caps are never falsely pruned as infeasible.
+    Retains every nondominated discrete point (including non-convex and faster-time points)
+    so indivisible layer assignments under tight resource/KL caps are never falsely pruned.
     """
     eff_cf = cost_fn or (lambda x: (float(resource_fn(x)), float(x.weighted_kl), float(x.total_bytes), float(x.time_us)))
     nd = ca.pareto_nondominated(pts, eff_cf)
-    # Keep strictly improving KL along non-decreasing resource order
-    ordered = sorted(nd, key=lambda p: (float(resource_fn(p)), float(p.weighted_kl), float(p.total_bytes), float(p.time_us)))
-    out: list[LayerCodecCandidate] = []
-    best_kl = float("inf")
-    for p in ordered:
-        kl = float(p.weighted_kl)
-        if not out or kl < best_kl - 1e-15 or float(resource_fn(p)) == float(resource_fn(out[-1])):
-            out.append(p)
-            best_kl = min(best_kl, kl)
-    return out
+    return sorted(nd, key=lambda p: (float(resource_fn(p)), float(p.weighted_kl), float(p.total_bytes), float(p.time_us)))
 
 def _spec_elems(s: LayerCodecSpec) -> float:
     if s.domain in (DataDomain.KV_HOT, DataDomain.KV_COLD):
@@ -236,26 +227,60 @@ def optimize_network_codecs(
                 _push_best_jump(i)
             else:
                 _push_best_jump(i)
-        # Discrete refinement for non-convex Pareto points when remaining budget can still lower KL
+        # Discrete refinement (1-step upgrades + pairwise downgrade/upgrade swaps) for non-convex Pareto optima
         if max_total_kl is None or cur_kl > float(max_total_kl) + 1e-12:
             improved = True
             while improved and (max_total_kl is None or cur_kl > float(max_total_kl) + 1e-12):
                 improved = False
-                best_move: tuple[float, int, int] | None = None
+                best_up: tuple[float, int, int] | None = None
                 for i in range(len(layers)):
                     j0 = pos[i]
-                    for k in range(j0 + 1, len(frontiers[i])):
+                    for k in range(len(frontiers[i])):
+                        if k == j0:
+                            continue
                         db_i = float(frontiers[i][k].total_bytes) - float(frontiers[i][j0].total_bytes)
                         dkl = float(frontiers[i][j0].weighted_kl) - float(frontiers[i][k].weighted_kl)
-                        if dkl > 0.0 and cur_b + db_i <= byte_cap + 1e-6:
-                            if best_move is None or dkl > best_move[0]:
-                                best_move = (dkl, i, k)
-                if best_move is not None:
-                    _, bi, bk = best_move
+                        if dkl > 1e-15 and cur_b + db_i <= byte_cap + 1e-6:
+                            if best_up is None or dkl > best_up[0]:
+                                best_up = (dkl, i, k)
+                if best_up is not None:
+                    _, bi, bk = best_up
                     j0 = pos[bi]
                     cur_b += float(frontiers[bi][bk].total_bytes) - float(frontiers[bi][j0].total_bytes)
                     cur_kl += float(frontiers[bi][bk].weighted_kl) - float(frontiers[bi][j0].weighted_kl)
                     pos[bi] = bk
+                    improved = True
+                    continue
+                # Pairwise swap: trade bytes from layer i to layer j if net KL strictly drops within byte_cap
+                best_swap: tuple[float, int, int, int, int] | None = None
+                n_l = len(layers)
+                for i in range(n_l):
+                    ji = pos[i]
+                    for ki in range(len(frontiers[i])):
+                        if ki == ji:
+                            continue
+                        db_i = float(frontiers[i][ki].total_bytes) - float(frontiers[i][ji].total_bytes)
+                        if db_i >= 0.0:
+                            continue
+                        dkl_i = float(frontiers[i][ki].weighted_kl) - float(frontiers[i][ji].weighted_kl)
+                        for j in range(n_l):
+                            if j == i:
+                                continue
+                            jj = pos[j]
+                            for kj in range(len(frontiers[j])):
+                                if kj == jj:
+                                    continue
+                                db_j = float(frontiers[j][kj].total_bytes) - float(frontiers[j][jj].total_bytes)
+                                if cur_b + db_i + db_j > byte_cap + 1e-6:
+                                    continue
+                                net_drop = -(dkl_i + (float(frontiers[j][kj].weighted_kl) - float(frontiers[j][jj].weighted_kl)))
+                                if net_drop > 1e-12 and (best_swap is None or net_drop > best_swap[0]):
+                                    best_swap = (net_drop, i, ki, j, kj)
+                if best_swap is not None:
+                    _, bi, bki, bj, bkj = best_swap
+                    cur_b += (float(frontiers[bi][bki].total_bytes) - float(frontiers[bi][pos[bi]].total_bytes)) + (float(frontiers[bj][bkj].total_bytes) - float(frontiers[bj][pos[bj]].total_bytes))
+                    cur_kl += (float(frontiers[bi][bki].weighted_kl) - float(frontiers[bi][pos[bi]].weighted_kl)) + (float(frontiers[bj][bkj].weighted_kl) - float(frontiers[bj][pos[bj]].weighted_kl))
+                    pos[bi], pos[bj] = bki, bkj
                     improved = True
     assigns: list[LayerCodecAssignment] = []; tot_t, all_st, max_sh = 0.0, True, 0.0; db: dict[str, float] = {}; dt: dict[str, float] = {}
     for i, s in enumerate(layers):
@@ -831,15 +856,15 @@ def _pack_streams_recursive(wf: torch.Tensor, expr: CodecExpr, pfx: str, out: di
     if isinstance(expr, ca.DiagonalGauge):
         if expr.folded_into_norm:
             return _pack_streams_recursive(wf, expr.inner, pfx, out, fixed_rscale=fixed_rscale, absorb_fwht64=absorb_fwht64, per_row_i8=per_row_i8)
-        w_blk = wf.reshape(n, nb, 64)
-        lane_rms = w_blk.pow(2).mean(dim=(0, 1)).sqrt().clamp_min(1e-6)
-        geo = torch.exp(lane_rms.log().mean())
+        # Per-K-channel gauge vector of length K (nb * 64 floats) matching air_emitter kb*64 indexing
+        chan_rms = wf.pow(2).mean(dim=0).sqrt().clamp_min(1e-6)
+        geo = torch.exp(chan_rms.log().mean())
         alpha = max(0.0, min(1.0, float(expr.alpha)))
-        d = (geo / lane_rms).pow(alpha).clamp(0.125, 8.0).to(torch.float32).contiguous()
+        d = (geo / chan_rms).pow(alpha).clamp(0.125, 8.0).to(torch.float32).contiguous()
         out[f"{pfx}diag"] = d
-        w_scaled = (w_blk * d.reshape(1, 1, 64)).reshape(n, k)
+        w_scaled = (wf * d.unsqueeze(0)).contiguous()
         w_hat_scaled = _pack_streams_recursive(w_scaled, expr.inner, pfx, out, fixed_rscale=fixed_rscale, absorb_fwht64=absorb_fwht64, per_row_i8=per_row_i8)
-        return (w_hat_scaled.reshape(n, nb, 64) / d.reshape(1, 1, 64)).reshape(n, k)
+        return (w_hat_scaled / d.unsqueeze(0)).contiguous()
     if isinstance(expr, ca.OrthoWrap):
         if not absorb_fwht64: return _pack_streams_recursive(wf, expr.inner, pfx, out, fixed_rscale=fixed_rscale, absorb_fwht64=False, per_row_i8=per_row_i8)
         wt_hat = _pack_streams_recursive(_apply_ortho_torch(wf, expr.basis), expr.inner, pfx, out, fixed_rscale=fixed_rscale, absorb_fwht64=True, per_row_i8=per_row_i8)

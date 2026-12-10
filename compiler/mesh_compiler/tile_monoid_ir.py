@@ -133,6 +133,16 @@ class LayoutMorphism:
     def compose(self, outer: LayoutMorphism) -> LayoutMorphism:
         eb, oeb = max(1, int(self.elem_bytes)), max(1, int(outer.elem_bytes))
         if int(outer.offset_bytes) % oeb != 0: raise ValueError(f"outer.offset_bytes ({outer.offset_bytes}) not divisible by {oeb}")
+        inner_commutes = (
+            self.composed_pair is None
+            and outer.composed_pair is None
+            and (
+                not outer.effective_swizzle_stages
+                or (int(self.offset_bytes) == 0 and eb == oeb and self.is_linearly_contiguous())
+            )
+        )
+        if not inner_commutes:
+            return LayoutMorphism(tuple(int(d) for d in outer.shape), tuple(int(s) for s in outer.strides), eb, 0, 4, 7, 0, (), (self, outer))
         off0, inner_sh = int(outer.offset_bytes) // oeb, tuple(max(1, int(d)) for d in self.shape)
         def _unravel(flat: int) -> tuple[int, ...]:
             rem, c = int(flat), [0] * len(inner_sh)
@@ -145,20 +155,11 @@ class LayoutMorphism:
             if ext <= 1 or st == 0: nst.append(0); continue
             delta = self.linear_byte_offset(_unravel(off0 + st)) - base_b
             if delta % eb != 0 or (ext > 2 and any(self.linear_byte_offset(_unravel(off0 + p * st)) != base_b + p * delta for p in (ext - 1, ext // 2))):
+                if self.effective_swizzle_stages or outer.effective_swizzle_stages:
+                    return LayoutMorphism(tuple(int(d) for d in outer.shape), tuple(int(s) for s in outer.strides), eb, 0, 4, 7, 0, (), (self, outer))
                 raise ValueError(f"Non-affine layout composition: inner={self}, outer={outer}")
             nst.append(delta // eb)
         comb_stages = _cancel_adjacent_swizzles((*outer.effective_swizzle_stages, *self.effective_swizzle_stages))
-        # Outer swizzle commutes past inner's affine map iff inner is a unit-byte-stride zero-offset identity map.
-        inner_commutes = (
-            self.composed_pair is None
-            and outer.composed_pair is None
-            and (
-                not outer.effective_swizzle_stages
-                or (int(self.offset_bytes) == 0 and eb == oeb and self.is_linearly_contiguous())
-            )
-        )
-        if not inner_commutes:
-            return LayoutMorphism(tuple(int(d) for d in outer.shape), tuple(nst), eb, 0, 4, 7, base_b, (), (self, outer))
         if not comb_stages:
             return LayoutMorphism(tuple(int(d) for d in outer.shape), tuple(nst), eb, 0, 4, 7, base_b, ())
         if len(comb_stages) == 1:
@@ -797,12 +798,28 @@ def pass_split_reduction_axis(prog: TileMonoidProgram, splits: int, *, axis: str
     rngs = tuple((min(s * chk, dext), min((s + 1) * chk, dext)) for s in range(ns))
     B, M, N, mk, is_ord, om = int(prog.batch), int(prog.m), int(prog.n), mon.combine_kind, bool(mon.requires_contiguous_intervals), dict(prog.metadata)
     fp32 = lambda nm, sh: _uniform_tensor(nm, sh, TensorAtom.FP32)
-    if mk == "sum": s2_in, s1_out = (t := fp32("PARTIAL", (B, ns, M, N)),), t
-    elif mk == "online_softmax": s1_out = fp32("PARTIAL_O", (B, ns, M, int(om.get("D_v", N)))); s2_in = (s1_out, fp32("PARTIAL_LSE", (B, ns, M)))
-    elif mk == "online_lse": s1_out = fp32("PARTIAL_LSE", (B, ns, M)); s2_in = (s1_out,)
-    elif mk == "welford": sh = (B, ns, M); s1_out = fp32("PARTIAL_MEAN", sh); s2_in = (fp32("PARTIAL_COUNT", sh), s1_out, fp32("PARTIAL_M2", sh))
-    elif mk == "affine_scan": ds = int(om.get("D_state", N)); s1_out = fp32("PARTIAL_B", (B, ns, ds)); s2_in = (fp32("PARTIAL_A", (B, ns, 1 if mon.is_block_scalar_gain else ds)), s1_out)
-    else: s1_out = fp32("PARTIAL_CARRIER", (B, ns, M, max(1, N))); s2_in = (s1_out,)
+    cir = mon.resolved_combine_ir
+    if mk == "sum":
+        s2_in, s1_out = (t := fp32("PARTIAL", (B, ns, M, N)),), t
+    elif mk == "online_softmax":
+        s1_out = fp32("PARTIAL_O", (B, ns, M, int(om.get("D_v", N)))); s2_in = (s1_out, fp32("PARTIAL_LSE", (B, ns, M)))
+    elif mk == "online_lse":
+        s1_out = fp32("PARTIAL_LSE", (B, ns, M)); s2_in = (s1_out,)
+    elif mon.carrier_names and mon.carrier_shapes and len(mon.carrier_names) == len(mon.carrier_shapes):
+        # Structural carrier synthesis directly from MonoidSpec / MonoidCombineIR carriers
+        c_tensors = tuple(
+            fp32(f"PARTIAL_{str(cname).upper()}", (B, ns, *(int(d) for d in csh)))
+            for cname, csh in zip(mon.carrier_names, mon.carrier_shapes)
+        )
+        s2_in = c_tensors
+        s1_out = c_tensors[-1] if (cir is not None and cir.has_vector_carrier) else c_tensors[0]
+    else:
+        sc_names = tuple(cir.scalar_carriers) if cir is not None else ()
+        c_list = [fp32(f"PARTIAL_{sn.upper()}", (B, ns, M)) for sn in sc_names]
+        if cir is not None and cir.has_vector_carrier:
+            c_list.append(fp32(f"PARTIAL_{str(cir.vector_carrier_name).upper()}", (B, ns, M, max(1, N))))
+        s2_in = tuple(c_list) if c_list else (fp32("PARTIAL_CARRIER", (B, ns, M, max(1, N))),)
+        s1_out = s2_in[-1]
     sh_m = {"split_factor": ns, "split_axis": ax, "split_chunk": chk, "split_domain_extent": dext, "split_partition_ranges": rngs, "is_ordered_interval": is_ord}
     s1_m = {**om, **sh_m, "split_stage": 1, "deferred_epilogue": True}
     for kd in ("has_bias", "has_accum", "act", "activation", "act_kind", "epilogue", "epilogue_ops", "epilogue_op_kinds", "direct_ring_publish", "publish_mode", "publish") + (("softcap", "alpha", "scale") if mk == "sum" else ()):

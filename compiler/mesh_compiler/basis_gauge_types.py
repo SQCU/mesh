@@ -395,17 +395,29 @@ def type_check_program(
     meta, fold = parse_tile_monoid_metadata(getattr(prog, "metadata", ())), getattr(prog, "fold", None)
     fold_mon = getattr(fold, "monoid", None)
     raw_mk = str(getattr(fold_mon, "combine_kind", "c0_add"))
+    is_custom_prod = False
     try:
         monoid = parse_monoid_kind(raw_mk)
     except BasisGaugeTypeError:
+        from .algebra import classify_monoid_algebra
         ac = int(getattr(fold_mon, "alg_class", 1))
         cir = getattr(fold_mon, "combine_ir", None)
-        if ac == 3:
-            monoid = MonoidAlgebraClass.C2_AFFINE_SCAN
+        mp = classify_monoid_algebra(cir) if cir is not None else classify_monoid_algebra(raw_mk)
+        if mp.is_product:
+            is_custom_prod = True
+            monoid = MonoidAlgebraClass.C0_MAX
+        elif mp.is_overwrite:
+            monoid = MonoidAlgebraClass.OVERWRITE
+        elif mp.is_nonlinear_coord:
+            monoid = MonoidAlgebraClass.C0_MAX
+        elif ac == 3 or mp.is_affine_scan or mp.is_matrix_scan:
+            monoid = MonoidAlgebraClass.C2_MATRIX_SCAN if mp.is_matrix_scan else MonoidAlgebraClass.C2_AFFINE_SCAN
         elif ac == 2:
             monoid = MonoidAlgebraClass.C1_ONLINE_SOFTMAX if (cir is not None and bool(getattr(cir, "has_vector_carrier", False))) else MonoidAlgebraClass.C1_ONLINE_LSE
-        else:
+        elif mp.is_sum_like:
             monoid = MonoidAlgebraClass.C0_ADD
+        else:
+            raise _fail(f"Unrecognized non-sum monoid {raw_mk!r}", "type_check_program", "known or structurally classified MonoidCombineIR", raw_mk)
     raw_gm, is_block_scalar = meta.get("scan_gain_mode", meta.get("gain_mode", "")), meta.get("is_block_scalar_gain", True)
     for node in (getattr(fold, "body", ()) if fold is not None else ()):
         pdict = _raw_payload_to_dict(getattr(node, "params", None))
@@ -421,6 +433,11 @@ def type_check_program(
         active = parse_frame(b_s, positive=g_pos) if (b_s and b_s.lower() != "identity") else IDENTITY_FRAME
         if g_s and g_s.lower() not in ("", "unit"): active = AlgebraicFrame(active.basis, parse_frame(g_s, positive=g_pos).gauge)
     if skip_fwht and not active.is_fwht64: active = AlgebraicFrame(FWHT64_BASIS_TYPE, active.gauge)
+    if is_custom_prod and (not active.is_identity_basis or not active.is_unit_gauge):
+        raise _fail(
+            f"Product monoid {raw_mk!r} requires (Identity, Unit), got {active.pretty()}",
+            "c0_prod", "(Identity, Unit)", active.pretty(),
+        )
     checked_frame, checked_contracts = check_monoid_fold(active, monoid, gain_mode=gm), 1
     if "weight_frame" in meta: check_linear(meta["weight_frame"], active); checked_contracts += 1
     if "q_frame" in meta and "k_frame" in meta: check_dot(meta["q_frame"], meta["k_frame"]); checked_contracts += 1

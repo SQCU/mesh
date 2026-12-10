@@ -342,7 +342,7 @@ class EGraph:
                     if len(ch) == 1:
                         for c in c0:
                             if len(c.children) != 1: continue
-                            if (sp := _UNARY_CANCEL_RULES.get((op, c.op))) is not None and en[sp[0]] and ((pay == c.payload) if sp[2] else (pay == c.payload or not pay or not c.payload)):
+                            if (sp := _UNARY_CANCEL_RULES.get((op, c.op))) is not None and en[sp[0]] and (pay == c.payload):
                                 pending.append((cid, ENode("id", (c.children[0],)), sp[1]))
                             pending.extend((cid, ENode(c.op, (self.add(ENode(op, (c.children[0],), pay)),), c.payload), rn) for grp, rn in _UNARY_COMMUTE_RULES.get((op, c.op), ()) if en[grp])
                     if op == "add" and len(ch) == 2:
@@ -360,7 +360,7 @@ class EGraph:
                         if op in ("fwht64", "ifwht64") and len(ch) == 1:
                             ax = _payload_to_dict(pay).get("axis")
                             for c in c0:
-                                if c.op in ("fwht64", "ifwht64") and len(c.children) == 1 and (pay == c.payload or not pay or not c.payload or ax == _payload_to_dict(c.payload).get("axis")): pending.append((cid, ENode("id", (c.children[0],)), "egraph:fwht64_involution"))
+                                if c.op in ("fwht64", "ifwht64") and len(c.children) == 1 and (pay == c.payload or (ax is not None and ax == _payload_to_dict(c.payload).get("axis") and _payload_to_dict(pay).get("walsh_row") == _payload_to_dict(c.payload).get("walsh_row") and _payload_to_dict(pay).get("rad_sign_mask") == _payload_to_dict(c.payload).get("rad_sign_mask"))): pending.append((cid, ENode("id", (c.children[0],)), "egraph:fwht64_involution"))
                                 elif can_absorb_ortho_into_weight(c.tile_op) and len(c.children) == 2 and not any(wn.op == "absorb_fwht64" and _payload_to_dict(wn.payload).get("side") == "out" for wn in self._cls(c.children[0])): pending.append((cid, ENode(c.op, (self.add(ENode("absorb_fwht64", (self.find(c.children[0]),), (("side", "out"),))), c.children[1]), c.payload, c.tile_op), f"egraph:absorb_fwht64_out:{c.op}"))
                         if is_ortho_invariant_op(nd.tile_op):
                             if len(ch) == 1: pending.extend((cid, ENode(op, (c.children[0],), pay, nd.tile_op), f"egraph:ortho_invariant:{op}") for c in c0 if c.op in _FWHT_OPS and len(c.children) == 1)
@@ -403,12 +403,12 @@ class EGraph:
                             wc, xc = self.find(ch[0]), self.find(ch[1])
                             if not any(w.op in ("absorb_diag_gauge", "absorb_diag_gauge_inv") for w in c0): pending.extend((cid, ENode(op, (self.add(ENode("absorb_diag_gauge" if x.op == "diag_gauge_inv" else "absorb_diag_gauge_inv", (wc,), x.payload)), x.children[0]), pay, nd.tile_op), f"egraph:{'absorb_diag_gauge' if x.op == 'diag_gauge_inv' else 'absorb_diag_gauge_inv'}:{op}") for x in c1 if x.op in ("diag_gauge", "diag_gauge_inv") and len(x.children) == 1)
                             if not any(x.op in ("diag_gauge", "diag_gauge_inv") for x in c1): pending.extend((cid, ENode(op, (w.children[0], self.add(ENode("diag_gauge_inv" if w.op == "absorb_diag_gauge" else "diag_gauge", (xc,), w.payload))), pay, nd.tile_op), f"egraph:un{w.op}:{op}") for w in c0 if w.op in ("absorb_diag_gauge", "absorb_diag_gauge_inv") and len(w.children) == 1)
-                        if op in ("dot", "dot_qk", "qk_dot", "softmax_qk") and len(ch) == 2: pending.extend((cid, ENode(op, (ca.children[0], cb.children[0]), pay), f"egraph:diag_gauge_qk_cancel:{op}") for ca in c0 if ca.op in ("diag_gauge", "diag_gauge_inv") and len(ca.children) == 1 for cb in c1 if cb.op == ("diag_gauge_inv" if ca.op == "diag_gauge" else "diag_gauge") and len(cb.children) == 1 and (ca.payload == cb.payload or not ca.payload or not cb.payload))
+                        if op in ("dot", "dot_qk", "qk_dot", "softmax_qk") and len(ch) == 2: pending.extend((cid, ENode(op, (ca.children[0], cb.children[0]), pay), f"egraph:diag_gauge_qk_cancel:{op}") for ca in c0 if ca.op in ("diag_gauge", "diag_gauge_inv") and len(ca.children) == 1 for cb in c1 if cb.op == ("diag_gauge_inv" if ca.op == "diag_gauge" else "diag_gauge") and len(cb.children) == 1 and (ca.payload == cb.payload))
                         if op in ("diag_gauge_inv", "diag_gauge") and len(ch) == 1:
                             idg = "diag_gauge" if op == "diag_gauge_inv" else "diag_gauge_inv"
                             for fnd in c0:
                                 if fnd.op == "fold_monoid" and fnd.children and (hm := _fold_monoid_is_diag_gauge_homomorphic(fnd, pay))[0]:
-                                    unw = [next((cn.children[0] for cn in self._cls(fc) if cn.op == idg and len(cn.children) == 1 and (cn.payload == pay or not cn.payload or not pay) and not (hm[1] in ("c0_max", "max", "c0_min", "min") and _payload_to_dict(cn.payload).get("positive") is False)), None) for fc in fnd.children]
+                                    unw = [next((cn.children[0] for cn in self._cls(fc) if cn.op == idg and len(cn.children) == 1 and (cn.payload == pay) and not (hm[1] in ("c0_max", "max", "c0_min", "min") and _payload_to_dict(cn.payload).get("positive") is False)), None) for fc in fnd.children]
                                     if all(u is not None for u in unw): pending.append((cid, ENode("fold_monoid", tuple(u for u in unw if u is not None), fnd.payload), f"egraph:homomorphic_diag_gauge_cancel:{hm[1]}"))
                         if op == "adjoint" and len(ch) == 1: pending.extend((cid, ENode(c.op, (self.add(ENode("adjoint", (c.children[0],))),), c.payload), f"egraph:adjoint_{c.op}_to_{c.op}") for c in c0 if c.op in ("diag_gauge", "diag_gauge_inv") and len(c.children) == 1)
                     if en["quant_gather_layout"]:
@@ -605,12 +605,14 @@ def canonicalize_graph_via_egraph(ir_graph: Any) -> EGraphCanonicalizationReport
             sb, inb, outb = _extract_repr_convert_spec(nd_b), getattr(nd_b, "inputs", ()) or (), getattr(nd_b, "outputs", ()) or ()
             if sb is None or not inb or not outb or inb[0] is None or outb[0] is None: continue
             ia = prod.get(inb[0])
-            if ia is None or ia == ib or uses.get(inb[0], 0) != 1 or any(v in values_d and bool(getattr(values_d[v], "is_persistent", False)) for v in (inb[0], outb[0])) or _has_non_cancellable_effects(nodes[ia]) or _has_non_cancellable_effects(nd_b): continue
+            if ia is None or ia == ib or any(v in values_d and bool(getattr(values_d[v], "is_persistent", False)) for v in (outb[0],)) or _has_non_cancellable_effects(nd_b): continue
+            mid_single_use = (uses.get(inb[0], 0) == 1) and not (inb[0] in values_d and bool(getattr(values_d[inb[0]], "is_persistent", False))) and not _has_non_cancellable_effects(nodes[ia])
             sa, ina = _extract_repr_convert_spec(nodes[ia]), getattr(nodes[ia], "inputs", ()) or ()
             if sa is None or not ina or ina[0] is None or not (sa[2] == sa[3] == sb[2] == sb[3] and sa[4] == sa[5] == sb[4] == sb[5] and _egraph_proves_fwht_involution(sa[0], sa[1], sb[0], sb[1])): continue
             src_nm, mid_nm, dst_nm = ina[0], inb[0], outb[0]
+            drop_idxs = {ia, ib} if mid_single_use else {ib}
             for ic, nd_c in enumerate(nodes):
-                if ic not in (ia, ib):
+                if ic not in drop_idxs:
                     ci = getattr(nd_c, "inputs", None)
                     if isinstance(ci, list): ci[:] = [src_nm if nm == dst_nm else nm for nm in ci]
                     elif isinstance(ci, tuple) and dst_nm in ci: nd_c.inputs = tuple(src_nm if nm == dst_nm else nm for nm in ci)
@@ -622,10 +624,14 @@ def canonicalize_graph_via_egraph(ir_graph: Any) -> EGraphCanonicalizationReport
                 if getattr(vv, "alias_of", None) == dst_nm:
                     if is_dataclass(vv) and not isinstance(vv, type): values_d[vk] = replace(vv, alias_of=src_nm)
                     else: vv.alias_of = src_nm
-            edge_repl[mid_nm] = edge_repl[dst_nm] = src_nm
-            cancelled.append((_ir_node_id(nodes[ia], ia), _ir_node_id(nd_b, ib))); dead.update((mid_nm, dst_nm))
-            nodes = [nd for i, nd in enumerate(nodes) if i not in (ia, ib)]
-            n_rem, n_rew, changed = n_rem + 2, n_rew + 1, True; break
+            edge_repl[dst_nm] = src_nm
+            if mid_single_use:
+                edge_repl[mid_nm] = src_nm
+                dead.add(mid_nm)
+            dead.add(dst_nm)
+            cancelled.append((_ir_node_id(nodes[ia], ia), _ir_node_id(nd_b, ib)))
+            nodes = [nd for i, nd in enumerate(nodes) if i not in drop_idxs]
+            n_rem, n_rew, changed = n_rem + len(drop_idxs), n_rew + 1, True; break
     if n_rem > 0 and dead:
         live = {nm for nd in nodes for nm in (*(getattr(nd, "inputs", ()) or ()), *(getattr(nd, "outputs", ()) or ())) if nm is not None}
         dead_to_live = {dv: _resolve_chain(edge_repl, dv) for dv in (dead - live)}

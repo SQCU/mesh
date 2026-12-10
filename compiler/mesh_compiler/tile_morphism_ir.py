@@ -307,6 +307,7 @@ class ScheduledTileMorphism:
     traversal: Traversal
     sync: Synchronization
     occ_deps: tuple[tuple[Occ, Occ], ...] = ()
+    reindex: Mapping[tuple[Occ, Occ], Callable[[Coord], Coord]] = field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------
@@ -341,20 +342,45 @@ def compose_tile_morphisms(f1: TileMorphism, f2: TileMorphism, *, name: str | No
         if s1.frame != s2.frame or s1.codec != s2.codec or s1.layout != s2.layout or s1.numerics_tag != s2.numerics_tag:
             raise TileMorphismError(f"TileFiberState mismatch at seam key {key!r}: {s1} vs {s2}")
 
-    # Preserve internal producer keys so shared consumers and double-read multiplicities remain exact.
+    # Preserve internal producer keys; alpha-rename any colliding private internal keys from f2
     merged_fibers: dict[Key, Fiber[Any]] = dict(f1.fibers)
-    for k, fib in f2.fibers.items():
+    seam_keys = set(f1.cod.all_keys())
+    f2_cod_keys = set(f2.cod.all_keys())
+    rename_f2: dict[Key, Key] = {}
+    used_versions = {k[0] for k in merged_fibers} | {k[0] for k in f2.fibers}
+    next_ver = (max(used_versions) + 1) if used_versions else 1
+    for k in f2.fibers:
         if k in merged_fibers:
-            raise TileMorphismError(f"Duplicate output/internal key {k!r} in composition {f1.name!r} -> {f2.name!r}")
-        merged_fibers[k] = fib
-    internal = tuple(dict.fromkeys((*f1.internal_keys, *f1.cod.all_keys(), *f2.internal_keys)))
+            if k in f2_cod_keys:
+                raise TileMorphismError(f"Output key collision {k!r} in composition {f1.name!r} -> {f2.name!r}")
+            new_k: Key = (next_ver, k[1], k[2])
+            next_ver += 1
+            rename_f2[k] = new_k
+
+    def _remap_key(k: Key) -> Key:
+        return rename_f2.get(k, k)
+
+    for k, fib in f2.fibers.items():
+        rk = _remap_key(k)
+        new_terms = tuple(
+            replace(t, reads=tuple(_remap_key(r) for r in t.reads))
+            for t in fib.terms
+        )
+        merged_fibers[rk] = replace(fib, terms=new_terms)
+    f2_eff = RegionEffects(
+        reads=frozenset(_remap_key(k) for k in f2.effects.reads),
+        writes=frozenset(_remap_key(k) for k in f2.effects.writes),
+        mutates=frozenset(_remap_key(k) for k in f2.effects.mutates),
+        external_tokens=f2.effects.external_tokens,
+    )
+    internal = tuple(dict.fromkeys((*f1.internal_keys, *seam_keys, *(_remap_key(k) for k in f2.internal_keys))))
     return TileMorphism(
         name=name or f"({f2.name} o {f1.name})",
         dom=f1.dom,
         cod=f2.cod,
         fibers=merged_fibers,
         internal_keys=internal,
-        effects=f1.effects.compose(f2.effects),
+        effects=f1.effects.compose(f2_eff),
     )
 
 
@@ -466,13 +492,13 @@ def verify_scheduled_tile_morphism(sched: ScheduledTileMorphism) -> None:
         ra, rb = loc.allocation.get(a), loc.allocation.get(b)
         la_m, lb_m = loc.layout.get(a), loc.layout.get(b)
         if ra is not None and rb is not None and ra == rb and la_m is not None and lb_m is not None:
-            if lb_m.shape != la_m.shape:
+            rfn = sched.reindex.get((a, b))
+            if rfn is None and lb_m.shape != la_m.shape:
                 raise TileMorphismError(f"Zero-copy shape mismatch between {a!r} ({la_m.shape}) and {b!r} ({lb_m.shape})")
-            # Enumerate all coordinates of the tile layout (exact over every valid lane)
             coords: list[Coord] = [()]
             for dim in lb_m.shape:
                 coords = [(*p, i) for p in coords for i in range(max(1, int(dim)))]
-            if not verify_zero_copy_swizzle_compatibility(la_m, lb_m, coords):
+            if not verify_zero_copy_swizzle_compatibility(la_m, lb_m, coords, reindex=rfn):
                 raise TileMorphismError(f"Zero-copy swizzle mismatch between {a!r} and {b!r} on shared region {ra!r}")
 
     # 5. Acyclicity of combined wait + quotient + allocation-reuse graph
