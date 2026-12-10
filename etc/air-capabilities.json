@@ -38,16 +38,7 @@
           "i4": 20
         },
         "features": {
-          "nax_i8_i8_fullk": true,
           "nax_i8_i4_hw_fullk": true,
-          "nax_i8_tg_i8": true,
-          "nax_i8_2x": true,
-          "nax_b16_b16_fullk": true,
-          "nax_b16_tg_b16": true,
-          "coop_load_dv_b16": true,
-          "coop_store_dv_b16": true,
-          "cpu_sme2": true,
-          "ane_w8a8_2x": true,
           "air_opt_o3": true
         }
       }
@@ -83,16 +74,7 @@
           "i4": 20
         },
         "features": {
-          "nax_i8_i8_fullk": true,
           "nax_i8_i4_hw_fullk": false,
-          "nax_i8_tg_i8": true,
-          "nax_i8_2x": true,
-          "nax_b16_b16_fullk": true,
-          "nax_b16_tg_b16": true,
-          "coop_load_dv_b16": true,
-          "coop_store_dv_b16": true,
-          "cpu_sme2": true,
-          "ane_w8a8_2x": true,
           "air_opt_o3": true
         }
       }
@@ -128,17 +110,7 @@
           "i4": 20
         },
         "features": {
-          "nax_i8_i8_fullk": true,
           "nax_i8_i4_hw_fullk": false,
-          "nax_i8_tg_i8": true,
-          "nax_i8_2x": false,
-          "nax_b16_b16_fullk": true,
-          "nax_b16_tg_b16": true,
-          "coop_load_dv_b16": true,
-          "coop_store_dv_b16": true,
-          "cpu_sme2": true,
-          "ane_w8a8_2x": true,
-          "ane_w4a8": true,
           "air_opt_o3": true
         }
       }
@@ -161,16 +133,7 @@
         "dtype_codes": { "i4": 536870916, "i8": 536870920, "i32": 536870944, "f32": 268435488, "bf16": -1879048176 },
         "tensor_dtype_codes": { "f32": 0, "f16": 1, "bf16": 2, "i8": 3, "i32": 7, "i4": 20 },
         "features": {
-          "nax_i8_i8_fullk": true,
           "nax_i8_i4_hw_fullk": true,
-          "nax_i8_tg_i8": true,
-          "nax_i8_2x": true,
-          "nax_b16_b16_fullk": true,
-          "nax_b16_tg_b16": true,
-          "coop_load_dv_b16": true,
-          "coop_store_dv_b16": true,
-          "cpu_sme2": true,
-          "ane_w8a8_2x": true,
           "air_opt_o3": true
         }
       }
