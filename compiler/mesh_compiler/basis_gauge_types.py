@@ -488,9 +488,10 @@ def type_check_program(
             # (unless folded_into_norm=False with fused_inline=True handles both inline).
             operand_frame = meta.get("k_frame", active) if codec_label == "kv_codec" else active
             has_explicit_frame = (
-                ("k_frame" in meta)
-                if codec_label == "kv_codec"
-                else (("input_frame" in meta) or bool(meta.get("gauge")) or (not operand_frame.is_unit_gauge))
+                (("k_frame" in meta) if codec_label == "kv_codec" else False)
+                or ("input_frame" in meta)
+                or bool(meta.get("gauge"))
+                or (not operand_frame.is_unit_gauge)
             )
             for dg in gauges:
                 folded = bool(getattr(dg, "folded_into_norm", True))

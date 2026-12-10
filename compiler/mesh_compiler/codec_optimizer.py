@@ -216,7 +216,7 @@ def _solve_mckp_exact_dp(
         pruned: list[tuple[float, float, tuple[int, ...]]] = []
         best_kl = math.inf
         for st in nxt:
-            if st[1] < best_kl - 1e-15:
+            if st[1] < best_kl:
                 pruned.append(st)
                 best_kl = st[1]
         if max_states is not None and len(pruned) > max_states:
@@ -227,13 +227,13 @@ def _solve_mckp_exact_dp(
             for st in pruned[1:-1]:
                 bidx = int((st[0] - b_lo) / span * max(1, max_states - 3))
                 prev = buckets.get(bidx)
-                if prev is None or st[1] < prev[1] - 1e-15 or (abs(st[1] - prev[1]) <= 1e-15 and st[0] < prev[0]):
+                if prev is None or st[1] < prev[1] or (st[1] == prev[1] and st[0] < prev[0]):
                     buckets[bidx] = st
             thinned = sorted([first_st, *buckets.values(), last_st], key=lambda t: (t[0], t[1]))
             pruned = []
             best_kl = math.inf
             for st in thinned:
-                if st[1] < best_kl - 1e-15:
+                if st[1] < best_kl:
                     pruned.append(st)
                     best_kl = st[1]
         dp = pruned

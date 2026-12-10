@@ -34,10 +34,11 @@ from .basis_gauge_types import (
 from .bisim_rewrites import canonicalize_graph_via_egraph, fuse_epilogue_and_transfer_ops
 from .codec_algebra import (
     ATOM_FP4_E2M1, ATOM_FP8_E4M3, ATOM_FP32, ATOM_INT4, ATOM_INT6, ATOM_INT8, ATOM_WIRE_BF16, ATOM_ZERO,
-    IDENTITY_BASIS, AtomKind, BilinearPairSpec, BilinearTermExpr, BlockSplitSum, CodecAtom, CodecExpr, DataDomain,
+    IDENTITY_BASIS, AtomKind, BilinearPairSpec, BilinearTermExpr, BlockSplitSum, CodecAtom, CodecExpr, DataDomain, ResidualCode, SubspaceSplitSum,
     DiagonalGauge, KVCacheCodec, MixedRadixPack, OrthoBasis, OrthoKind, OrthoWrap, OzakiCrtCode,
     RAD_FWHT64_BASIS, RadixSpec, RecurrentCarryCodec, ResidualCode, ScaleFmt, SparseOutlierSplit,
     StreamLutCode, SubspaceSplitSum, WaterfillingBreakpointTable, antithetic_fwht64_basis, codec_expr_structure,
+    walsh_row_mask64,
     codec_expr_tag, effective_bpe, evaluate_bilinear_pair, evaluate_codec_expr, evaluate_operator_moments,
     is_forbidden_dense_int8_codec, is_homomorphic_for_monoid, lower_expr_to_descriptor, parse_codec_expr, price_chain_homomorphic_flow,
     solve_compositional_codec_dp, synthesize_waterfilling_breakpoint_table, to_bilinear_terms,
@@ -267,17 +268,65 @@ class PhysicalEdgeRepr:
             return cls(IDENTITY_BASIS_TYPE, UNIT_GAUGE_TYPE, ATOM_ZERO, st, "", radix_pack, skip_mask_block, active_block_frac)
         _, in_had, unfolded_diag = _codec_basis_and_gauge(codec)
         st = streams if streams is not None else _default_streams_for_codec(codec, row_scaled=row_scaled, blk64_scaled=blk64_scaled, q_max=q_max, hi_k=hi_k)
+        def _collect_bases_and_gauges(expr: Any) -> tuple[list[Any], list[Any]]:
+            bases_out: list[Any] = []
+            gauges_out: list[Any] = []
+            if not isinstance(expr, CodecExpr):
+                return bases_out, gauges_out
+            unw = expr.unwrap_transforms()
+            bases_out.extend(unw.ortho_bases)
+            gauges_out.extend(unw.gauges)
+            core = unw.core
+            if isinstance(core, BlockSplitSum):
+                for bs in core.strata:
+                    b_sub, g_sub = _collect_bases_and_gauges(bs.codec)
+                    bases_out.extend(b_sub); gauges_out.extend(g_sub)
+            elif isinstance(core, SparseOutlierSplit):
+                b_sub, g_sub = _collect_bases_and_gauges(core.bulk)
+                bases_out.extend(b_sub); gauges_out.extend(g_sub)
+            elif isinstance(core, SubspaceSplitSum):
+                for sub_c in (core.hi, core.lo):
+                    b_sub, g_sub = _collect_bases_and_gauges(sub_c)
+                    bases_out.extend(b_sub); gauges_out.extend(g_sub)
+            elif isinstance(core, ResidualCode):
+                b_sub, g_sub = _collect_bases_and_gauges(core.base)
+                bases_out.extend(b_sub); gauges_out.extend(g_sub)
+            return bases_out, gauges_out
+
+        all_bases, all_gauges = _collect_bases_and_gauges(codec)
         eff_basis = basis
         if eff_basis is None:
             if in_had:
-                unw_o = codec.unwrap_transforms().ortho_bases if isinstance(codec, CodecExpr) else ()
-                rad_m = next((int(b.rad_sign_mask) for b in unw_o if getattr(b, "is_hadamard", False) and int(getattr(b, "rad_sign_mask", 0)) != 0), None)
-                eff_basis = Fwht64Basis(0, rad_m) if (rad_m is not None and rad_m != int(RAD_FWHT64_BASIS.rad_sign_mask)) else FWHT64_BASIS_TYPE
+                had_b = next((b for b in all_bases if getattr(b, "is_hadamard", False)), None)
+                if had_b is not None:
+                    rm = int(getattr(had_b, "rad_sign_mask", 0))
+                    base_rm = int(RAD_FWHT64_BASIS.rad_sign_mask)
+                    if had_b.kind == OrthoKind.PLAIN_FWHT and rm == 0:
+                        eff_basis = Fwht64Basis(0, 0)
+                    elif rm == base_rm:
+                        eff_basis = FWHT64_BASIS_TYPE
+                    else:
+                        w_row = next((r for r in range(64) if walsh_row_mask64(r) == (rm ^ base_rm)), 0)
+                        eff_basis = Fwht64Basis(w_row, rm)
+                else:
+                    eff_basis = FWHT64_BASIS_TYPE
             else:
                 eff_basis = IDENTITY_BASIS_TYPE
+        eff_gauge = gauge
+        if eff_gauge is None:
+            uf_gauges = [g for g in all_gauges if not g.folded_into_norm]
+            if unfolded_diag and uf_gauges:
+                gid = (
+                    f"diag_a{float(uf_gauges[0].alpha):g}"
+                    if len(uf_gauges) == 1
+                    else "diag_" + "+".join(f"a{float(g.alpha):g}" for g in uf_gauges)
+                )
+                eff_gauge = DiagGauge(gid, positive=True)
+            else:
+                eff_gauge = DiagGauge("coded", positive=True) if unfolded_diag else UNIT_GAUGE_TYPE
         return cls(
             eff_basis,
-            gauge if gauge is not None else (DiagGauge("coded", positive=True) if unfolded_diag else UNIT_GAUGE_TYPE),
+            eff_gauge,
             codec, st, "", radix_pack, skip_mask_block, active_block_frac,
         )
 
@@ -2190,6 +2239,18 @@ def solve_cache_bounded_outer_fission(
     return OuterAxisFissionPlan(enabled, best_m, outer_ext, best_slices, max_ws, cache_cap, cache_bw, round(base_us, 4), round(best_pipe, 4), sp, stage_ids, "cache_resident_pipeline_overlap" if enabled else "no_net_latency_gain")
 
 
+def _assign_op_stream_id(op: SolvedTileOp, world_size: int, tx_lane_rr: int) -> tuple[int, int]:
+    """Canonical stream-lane assignment shared by page-table packing and execution scheduling."""
+    op_ad = dict(op.attrs)
+    tp_md = dict(op.tile_program.metadata) if op.tile_program is not None else {}
+    explicit_sid = op_ad.get("stream_id", tp_md.get("stream_id", None))
+    if explicit_sid is not None:
+        return max(0, int(explicit_sid)), tx_lane_rr
+    if world_size > 1 and isinstance(_solved_op_tile_op(op), TransferOp):
+        return 1 + (tx_lane_rr % 2), tx_lane_rr + 1
+    return 0, tx_lane_rr
+
+
 def solve_dag_execution_schedule(
     final_ops: Sequence[SolvedTileOp], final_edges: Mapping[str, SolvedTileEdge], sync_edges: Sequence[SyncEdge],
     ledger: SolverLedger, node: NodeArch, *, output_edges: Sequence[str] = (), world_size: int = 1,
@@ -2289,18 +2350,8 @@ def solve_dag_execution_schedule(
                 edge_prod_stream[oe] = h_sid
             op_plans[op.op_id] = OpConcurrencyPlan(op.op_id, stream_id=h_sid, absorbed_into=host_id)
             continue
-        op_ad = dict(op.attrs)
-        tp_md = dict(op.tile_program.metadata) if op.tile_program is not None else {}
-        explicit_sid = op_ad.get("stream_id", tp_md.get("stream_id", None))
         is_tx_op = isinstance(_solved_op_tile_op(op), TransferOp)
-        if explicit_sid is not None:
-            sid = max(0, int(explicit_sid))
-        elif is_tx_op and world_size > 1:
-            # Place multi-rank fabric transfers on dedicated async transport lanes so compute overlaps tile transfers
-            sid = 1 + (tx_lane_rr % 2)
-            tx_lane_rr += 1
-        else:
-            sid = 0
+        sid, tx_lane_rr = _assign_op_stream_id(op, world_size, tx_lane_rr)
         if (ef := fusions.get(op.op_id)) is not None:
             op_r = tuple(e for e in (*op.in_edges, ef.res_in_edge, ef.norm_gamma_edge, *op.scratch_ids) if e)
             op_w = tuple(e for e in (ef.out_edge, ef.res_out_edge if ef.emit_res_out else None, *op.scratch_ids) if e)
@@ -3240,15 +3291,10 @@ def compile_to_solved_tile_graph(
     seen_ref: set[str] = set()
     hb_edges: list[tuple[int, int]] = []
     last_step_by_stream: dict[int, int] = {}
+    pt_tx_lane_rr = 0
     for si, op in enumerate(final_ops):
         op_ad = dict(op.attrs)
-        if "stream_id" in op_ad:
-            sid = int(op_ad["stream_id"])
-        elif world_size > 1 and isinstance((t_op := _solved_op_tile_op(op)), TransferOp):
-            t_ck = str(getattr(t_op, "collective_kind", "") or "").strip().lower()
-            sid = 2 if t_ck in ("p2p", "send", "recv") else 1
-        else:
-            sid = 0
+        sid, pt_tx_lane_rr = _assign_op_stream_id(op, world_size, pt_tx_lane_rr)
         if sid in last_step_by_stream:
             hb_edges.append((last_step_by_stream[sid], si))
         last_step_by_stream[sid] = si
