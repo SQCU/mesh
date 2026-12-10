@@ -403,25 +403,21 @@ def _emit_sm120_tc(prog: TileMonoidProgram, plan: ParetoTilePlan, node: NodeArch
     cdiv = lambda a, d: (int(a) + int(d) - 1) // max(1, int(d))
     srcs: Sequence[Any]
     if prog.is_two_contract_stream:
+        from .sm120_tc_jit import lower_tc_streaming_softmax_to_sm120_cuda
         bq, bkv, save_lse = int(plan.bm), int(plan.bk), bool(meta.get("save_lse", False))
         is_bwd = str(meta.get("ad_phase", "")).strip().lower() == "bwd"
-        if splits > 1 and prog.indirect_domain is None and prog.dual_view_kv is None and not is_bwd:
-            from .sm120_tc_jit import lower_tc_splitkv_fa_to_sm120_cuda
-            s1, s2 = lower_tc_splitkv_fa_to_sm120_cuda(prog, split_kv=splits, bq=bq, bkv=bkv, save_lse=save_lse, plan=plan, kv_codec=prog.kv_codec)
-            srcs = (_attach_sm120_tc_grid(s1, (cdiv(m, bq), splits, b)), _attach_sm120_tc_grid(s2, (m, b, 1)))
+        use_skv = splits > 1 and prog.indirect_domain is None and prog.dual_view_kv is None and not is_bwd
+        fa_srcs = lower_tc_streaming_softmax_to_sm120_cuda(
+            prog, is_bwd=is_bwd, paged=(prog.indirect_domain is not None and prog.dual_view_kv is None and not is_bwd),
+            split_kv=(splits if use_skv else 1), dual_view_kv=prog.dual_view_kv,
+            bq=bq, bkv=bkv, save_lse=save_lse, plan=plan, kv_codec=prog.kv_codec,
+        )
+        if use_skv and len(fa_srcs) == 2:
+            srcs = (_attach_sm120_tc_grid(fa_srcs[0], (cdiv(m, bq), splits, b)), _attach_sm120_tc_grid(fa_srcs[1], (m, b, 1)))
+        elif is_bwd:
+            srcs = (_attach_sm120_tc_grid(fa_srcs[0], (cdiv(k, bkv), b, 1)),)
         else:
-            from .sm120_tc_jit import lower_tc_dual_view_fa_to_sm120_cuda, lower_tc_fa_bwd_to_sm120_cuda, lower_tc_fa_to_sm120_cuda, lower_tc_paged_fa_to_sm120_cuda
-            if is_bwd:
-                srcs = (_attach_sm120_tc_grid(lower_tc_fa_bwd_to_sm120_cuda(prog, bq=bq, bkv=bkv, plan=plan), (cdiv(k, bkv), b, 1)),)
-            elif prog.dual_view_kv is not None:
-                raw_layout = str(prog.dual_view_kv.rope_layout).strip().lower()
-                dv_kw: dict[str, Any] = {"bq": bq, "bkv": bkv, "norm_eps": float(prog.dual_view_kv.norm_eps), "rope_style": ("interleaved" if raw_layout == "interleaved" else "neox"), "save_lse": save_lse, "plan": plan}
-                if "dual_view_kv" in inspect.signature(lower_tc_dual_view_fa_to_sm120_cuda).parameters: dv_kw["dual_view_kv"] = prog.dual_view_kv
-                srcs = (_attach_sm120_tc_grid(lower_tc_dual_view_fa_to_sm120_cuda(prog, **dv_kw), (cdiv(m, bq), b, 1)),)
-            elif prog.indirect_domain is not None:
-                srcs = (_attach_sm120_tc_grid(lower_tc_paged_fa_to_sm120_cuda(prog, bq=bq, bkv=bkv, save_lse=save_lse, plan=plan), (cdiv(m, bq), b, 1)),)
-            else:
-                srcs = (_attach_sm120_tc_grid(lower_tc_fa_to_sm120_cuda(prog, bq=bq, bkv=bkv, save_lse=save_lse, plan=plan, kv_codec=prog.kv_codec), (cdiv(m, bq), b, 1)),)
+            srcs = (_attach_sm120_tc_grid(fa_srcs[0], (cdiv(m, bq), b, 1)),)
     else:
         bm, bn, bk, stages = int(plan.bm), int(plan.bn), int(plan.bk), int(plan.stages)
         from .sm120_tc_jit import lower_tc_gemm_to_sm120_cuda, lower_tc_splitk_gemm_to_sm120_cuda
