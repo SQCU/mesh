@@ -742,6 +742,7 @@ class _MetalKernelDispatch:
     blit_step: _MetalBlitStep | None = None; label: str = ""; gen_buffer_bindings: tuple[tuple[tuple[int, MetalBuffer, int], ...], ...] = ()
     arg_schema: tuple[tuple[str, str, str], ...] = (); stream_id: int = 0
     needs_barrier_before: bool = False; self_sync_prev: bool = False
+    air_ir: str = ""; kernel_name: str = ""
 
 @dataclass
 class MetalPendingStep:
@@ -881,7 +882,8 @@ def _build_contract_dispatches(op: SolvedTileOp, art: LoweredDispatchArtifact, p
             ib = ctx.scratch_binding(op, lc.indirect_args_purpose, 16)
             ind_buf, ind_off = ib.buf, ib.offset
         d_id = op.op_id if (n_k == 1 or ki == n_k - 1 and lc.indirect_args_purpose) else f"{op.op_id}__stage{ki + 1}"
-        out.append(_MetalKernelDispatch(d_id, art.isa, pipes[kname], lc.launch_grid, tg, bindings, arg_schema=tuple(lc.arg_schema), indirect_buffer=ind_buf, indirect_offset_bytes=ind_off))
+        d_ir = str(art.air_ir_bodies[ki]) if ki < len(art.air_ir_bodies) else ""
+        out.append(_MetalKernelDispatch(d_id, art.isa, pipes[kname], lc.launch_grid, tg, bindings, arg_schema=tuple(lc.arg_schema), indirect_buffer=ind_buf, indirect_offset_bytes=ind_off, air_ir=d_ir, kernel_name=kname))
     return out
 
 
@@ -1210,6 +1212,7 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
         self._apply_sync_edges(solved.sync_edges, dispatches, op_span, op_xfer)
         self._plan_multi_stream_schedule(solved, dispatches, op_span)
         self._verified_sync_edges, self._dispatches, self.transfer_edges = tuple(solved.sync_edges), tuple(dispatches), tuple(xfers)
+        self._mega_dispatch_ctx = ctx
         if self._direct_ring is not None:
             self._direct_ring.finalize()
         self._build_fast_replay()
@@ -1268,13 +1271,45 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                         writeback_pairs=self._layout_writeback_pairs,
                     )
                 if kplan is not None:
-                    edge_nbytes = {nm: b.nbytes for nm, b in self._edge_bindings.items()}
-                    mega_art = compile_persistent_megakernel(
-                        live_ops, self.solved_tile_graph.edges, self.node_arch,
-                        kernel_plan=kplan,
-                        input_names=self.user_input_names, output_names=self.output_names,
-                        writeback_pairs=self._layout_writeback_pairs, edge_nbytes=edge_nbytes,
-                    )
+                    from .solver_dispatch import EMITTERS
+                    tile_by_op = {oid: (bm, bn, bk) for oid, bm, bn, bk in kplan.op_tile_shapes}
+                    mega_dispatches: list[_MetalKernelDispatch] = []
+                    disp_by_op: dict[str, list[_MetalKernelDispatch]] = {}
+                    for d_i in self._dispatches:
+                        disp_by_op.setdefault(d_i.op_id.split("__stage")[0], []).append(d_i)
+                    mega_ok = True
+                    for op_m in live_ops:
+                        cur_ds = disp_by_op.get(op_m.op_id, [])
+                        need_relower = any(
+                            ("@air.wg.barrier" in str(d_i.air_ir)) and (int(d_i.threadgroup[0]) != int(kplan.threads_per_tg))
+                            for d_i in cur_ds
+                        )
+                        if need_relower and op_m.plan is not None and op_m.tile_program is not None:
+                            t_bm, t_bn, t_bk = tile_by_op.get(op_m.op_id, (0, 0, 0))
+                            new_pl = replace(
+                                op_m.plan,
+                                num_subgroups=int(kplan.num_subgroups),
+                                bm=(int(t_bm) if t_bm > 0 else int(op_m.plan.bm)),
+                                bn=(int(t_bn) if t_bn > 0 else int(op_m.plan.bn)),
+                                bk=(int(t_bk) if t_bk > 0 else int(op_m.plan.bk)),
+                            )
+                            try:
+                                r_art = EMITTERS[op_m.lowering_isa](op_m.tile_program, new_pl, self.node_arch)
+                                r_pmap: dict[str, Any] = {kn: None for kn in r_art.kernel_names}
+                                cur_ds = _build_contract_dispatches(op_m, r_art, op_m.tile_program, r_pmap, self._mega_dispatch_ctx)
+                            except Exception:
+                                mega_ok = False
+                                break
+                        mega_dispatches.extend(cur_ds)
+                    if mega_ok:
+                        eb_map = {nm: (b.buf, b.offset, b.nbytes) for nm, b in self._edge_bindings.items()}
+                        mega_art = compile_persistent_megakernel(
+                            mega_dispatches, self.node_arch,
+                            kernel_plan=kplan,
+                            input_names=self.user_input_names, output_names=self.output_names,
+                            writeback_pairs=self._layout_writeback_pairs, edge_bindings=eb_map,
+                        )
+                if mega_art is not None:
                     mega_pso = self._load_pipelines(mega_art.metallib_bytes, (mega_art.kernel_name,), "apple_mega")[mega_art.kernel_name]
                     ring_in_buf = self._alloc_owned(max(16, self._gen_slots * mega_art.in_slot_stride)) if self.user_input_names else None
                     ring_out_buf = self._alloc_owned(max(16, self._gen_slots * mega_art.out_slot_stride)) if self.output_names else None
@@ -1291,6 +1326,7 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                             for s in range(self._gen_slots)
                         )
                     l2_mirrors = {nm: self._alloc_owned(max(16, nb)) for nm, nb in mega_art.l2_mirror_edges}
+                    bound_by_slot = {int(sl): (mb, int(mo)) for sl, mb, mo in mega_art.bound_bufs}
                     mb_binds: list[tuple[int, MetalBuffer, int]] = []
                     for slot_i, (ak, anm) in enumerate(mega_art.arg_kind_names):
                         if slot_i == 0:
@@ -1301,9 +1337,9 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                         elif ak == "ring_out":
                             assert ring_out_buf is not None
                             mb_binds.append((slot_i, ring_out_buf, 0))
-                        elif ak == "edge":
-                            eb = self._edge_bindings[anm]
-                            mb_binds.append((slot_i, eb.buf, eb.offset))
+                        elif ak == "bound_buf":
+                            mb, mo = bound_by_slot[slot_i]
+                            mb_binds.append((slot_i, mb, mo))
                         elif ak == "l2_mirror":
                             mb_binds.append((slot_i, l2_mirrors[anm], 0))
                     n_mb = len(mb_binds)

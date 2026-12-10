@@ -2380,25 +2380,29 @@ def solve_persistent_kernel_plan(
             cands_i: list[tuple[int, int, int, int, int, float, float]] = []
             if isinstance(top, ContractOp):
                 M, N, K = int(prog.m), int(prog.n), int(prog.k)
+                op_cd = str(op.plan.exec_codomain) if op.plan is not None else "bf16"
+                op_bk = int(op.plan.bk) if (op.plan is not None and int(op.plan.bk) > 0) else 64
+                op_mode = str(op.plan.exec_mode) if op.plan is not None else "mma"
                 max_bm = min(128, max(min_tile, 1 << (max(1, M) - 1).bit_length()))
                 max_bn = min(128, max(min_tile, 1 << (max(1, N) - 1).bit_length()))
                 for bm in _pow2_up_to(min_tile, max_bm):
                     for bn in _pow2_up_to(min_tile, max_bn):
                         p = _evaluate_candidate_plan(
-                            prog, node, bm, bn, 64, 2, nsg, False,
-                            split_override=1, exec_mode="mma",
-                            lowering_isa=LoweringISA.APPLE_NAX, exec_codomain_override="bf16",
+                            prog, node, bm, bn, op_bk, 2, nsg, False,
+                            split_override=1, exec_mode=op_mode,
+                            lowering_isa=LoweringISA.APPLE_NAX, exec_codomain_override=op_cd,
                         )
                         if p is None:
                             continue
                         n_tiles = math.ceil(M / bm) * math.ceil(N / bn)
                         body_us = max(0.05, float(p.est_us) - float(node.launch_alpha_us))
-                        safe_occ = max(1, min(max(1, int(p.active_tgs_per_cu) // 2), sched_cap_per_cu))
+                        wb_b = (effective_bpe(prog.weight_codec) / 8.0) if prog.weight_codec is not None else 2.0
+                        safe_occ = max(1, min(int(p.active_tgs_per_cu) if int(p.active_tgs_per_cu) <= 2 else max(2, int(p.active_tgs_per_cu) // 2), sched_cap_per_cu))
                         t_tile_comp = (2.0 * float(bm) * float(bn) * float(K)) / (per_cu_mma * 1e6)
-                        t_tile_mem = (float(min(M, bm) + min(N, bn)) * float(K) * 2.0) / (per_cu_bw * 1e9) * 1e6
+                        t_tile_mem = (float(min(M, bm)) * float(K) * 2.0 + float(min(N, bn)) * float(K) * wb_b) / (per_cu_bw * 1e9) * 1e6
                         t_tile_lat = float(max(1, math.ceil(K / 64))) * dram_lat_us
                         tile_floor_us = max(t_tile_comp, t_tile_mem) + t_tile_lat
-                        cands_i.append((bm, bn, K, n_tiles, safe_occ, body_us, tile_floor_us))
+                        cands_i.append((bm, bn, op_bk, n_tiles, safe_occ, body_us, tile_floor_us))
             else:
                 numel = int(dict(prog.metadata).get("numel", max(1, int(prog.batch) * int(prog.m) * int(prog.n))))
                 p = _evaluate_candidate_plan(
@@ -2407,8 +2411,8 @@ def solve_persistent_kernel_plan(
                 )
                 body_us = max(0.05, (float(p.est_us) - float(node.launch_alpha_us)) if p is not None else ((float(numel) * 4.0 / (l2_bw * 1e9)) * 1e6))
                 raw_occ = int(p.active_tgs_per_cu) if p is not None else max(1, int(cu.max_warps_per_cu) // nsg)
-                safe_occ = max(1, min(max(1, raw_occ // 2), sched_cap_per_cu))
-                n_tiles = max(1, math.ceil(numel / max(1, threads)))
+                safe_occ = max(1, min(raw_occ if raw_occ <= 2 else max(2, raw_occ // 2), sched_cap_per_cu))
+                n_tiles = max(1, math.ceil(numel / max(1, threads))) if isinstance(top, PointwiseOp) else max(1, int(prog.batch) * int(prog.m))
                 cands_i.append((0, 0, 0, n_tiles, safe_occ, body_us, 0.0))
             if not cands_i:
                 valid_nsg = False
@@ -2514,8 +2518,9 @@ def solve_execution_lowering_plan(
             M, N, K = int(prog.m), int(prog.n), int(prog.k)
             bm, bn = int(op.plan.bm), int(op.plan.bn)
             n_t = math.ceil(M / max(1, bm)) * math.ceil(N / max(1, bn))
+            wb_b = (effective_bpe(prog.weight_codec) / 8.0) if prog.weight_codec is not None else 2.0
             t_tc = (2.0 * float(bm) * float(bn) * float(K)) / (per_cu_mma * 1e6)
-            t_tm = (float(min(M, bm) + min(N, bn)) * float(K) * 2.0) / (per_cu_bw * 1e9) * 1e6
+            t_tm = (float(min(M, bm)) * float(K) * 2.0 + float(min(N, bn)) * float(K) * wb_b) / (per_cu_bw * 1e9) * 1e6
             t_tl = float(max(1, math.ceil(K / 64))) * dram_lat_us
             tgs_cu = max(1.0, float(min(n_t, max(1, int(node.total_cus)) * max(1, int(op.plan.active_tgs_per_cu)))) / float(max(1, int(node.total_cus))))
             b_us = max(b_us, (max(t_tc, t_tm) + t_tl) / tgs_cu)

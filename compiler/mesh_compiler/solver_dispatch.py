@@ -78,6 +78,7 @@ class LoweredDispatchArtifact:
     aot_library: str | None = None; aot_symbol: str | None = None
     air_reports: tuple[Any, ...] = (); frontier: tuple[ParetoTilePlan, ...] = (); metadata: tuple[tuple[str, Any], ...] = ()
     python_ref_fn: Callable[..., Any] | None = None
+    air_ir_bodies: tuple[str, ...] = ()
 
 
 EmitterFn = Callable[[TileMonoidProgram, ParetoTilePlan, NodeArch], LoweredDispatchArtifact]
@@ -121,7 +122,11 @@ def _air_artifact(
             if reports else tuple(KernelLaunchContract(sp.name, (sp.max_wg_size, 1, 1), sram_b, min_ptr_align_bytes=16, arg_schema=tuple(sp.dyn_args)) for sp in specs)
         )
     )
-    return LoweredDispatchArtifact(isa, plan, node.sku_id, plan.est_us, len(names), names, eff_contracts, metallib_bytes=mlib, air_reports=tuple(reports), frontier=prog.pareto_frontier)
+    ir_bodies = (
+        tuple(str(getattr(r, "air_ir", "")) for r in reports) if reports
+        else tuple(str(getattr(sp, "air_ir", "")) for sp in specs)
+    )
+    return LoweredDispatchArtifact(isa, plan, node.sku_id, plan.est_us, len(names), names, eff_contracts, metallib_bytes=mlib, air_reports=tuple(reports), frontier=prog.pareto_frontier, air_ir_bodies=ir_bodies)
 
 def _cuda_artifact(isa: LoweringISA, prog: TileMonoidProgram, plan: ParetoTilePlan, node: NodeArch, sources: Sequence[Any]) -> LoweredDispatchArtifact:
     contracts = tuple(s.launch_contract for s in sources)
@@ -168,15 +173,15 @@ def _emit_apple_nax_contract(prog: TileMonoidProgram, plan: ParetoTilePlan, node
     cb_s, cb_g = int(getattr(plan, "codebook_space_s", 0)), int(getattr(plan, "codebook_group_dim", 1))
     tspec = lower_codec_to_transducer(eff_wc, int(prog.k), node, skip_fwht=skip_fwht)
     if (not is_sparse_moe) and str(plan.exec_mode) == "codebook_space" and cb_s > 0:
-        spec = mb.emit_nax_codebook_space_gemm(f"air_nax_cb{cb_s}g{cb_g}_{prog.name}_{bm}x{bn}_sg{nsg}{f'_sm{smb}' if smb > 0 else ''}{sfx}", K=int(prog.k), N=int(prog.n), S=cb_s, G=cb_g, BM=bm, BN=bn, nsg=nsg, M_exact=int(prog.m), skip_mask_block=smb, epilogue_spec=ep_spec, plan=plan, sram_budget_bytes=sram_b)
+        spec = mb.emit_nax_composed_gemm(f"air_nax_cb{cb_s}g{cb_g}_{prog.name}_{bm}x{bn}_sg{nsg}{f'_sm{smb}' if smb > 0 else ''}{sfx}", K=int(prog.k), N=int(prog.n), BM=bm, BN=bn, nsg=nsg, M_exact=int(prog.m), skip_mask_block=smb, epilogue_spec=ep_spec, plan=plan, sram_budget_bytes=sram_b, codebook_cfg=(cb_s, cb_g))
         extra_md = (("dyn_args", tuple(spec.dyn_args)), ("fast_mma_image", f"codebook_space:S={cb_s}:G={cb_g}")) + extra_md
     elif (not is_sparse_moe) and tspec.ozaki_spec is not None and exec_cd in ("i8", "int8", "mpp_i8"):
         oz = tspec.ozaki_spec
-        spec = mb.emit_nax_ozaki_crt_gemm(
+        spec = mb.emit_nax_composed_gemm(
             f"air_nax_oz3_p{oz.phase_bits}_m{len(oz.moduli)}_{prog.name}_{bm}x{bn}_sg{nsg}{sfx}",
             K=int(prog.k), N=int(prog.n), BM=bm, BN=bn,
-            moduli=tuple(int(m) for m in oz.moduli), phase_bits=int(oz.phase_bits),
             nsg=nsg, M_exact=int(prog.m), epilogue_spec=ep_spec, plan=plan,
+            ozaki_cfg=(tuple(int(m) for m in oz.moduli), int(oz.phase_bits)),
         )
         extra_md = (("dyn_args", tuple(spec.dyn_args)), ("fast_mma_image", f"ozaki3:p{oz.phase_bits}:m{len(oz.moduli)}")) + extra_md
     elif exec_cd in ("i8", "int8", "mpp_i8") and "i8" in tspec.legal_codomains:
