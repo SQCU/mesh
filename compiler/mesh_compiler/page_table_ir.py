@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -15,6 +15,19 @@ def _align_up(value: int, align: int) -> int:
 
 def _steps_overlap(a0: int, a1: int, b0: int, b1: int) -> bool:
     return int(a0) <= int(b1) and int(b0) <= int(a1)
+
+
+def _lifetimes_interfere(
+    a: BufferLifetime,
+    b: BufferLifetime,
+    happens_before: Mapping[int, frozenset[int]] | None = None,
+) -> bool:
+    """Exact lifetime interference: total-order interval overlap OR partial-order non-ordering."""
+    if happens_before is None:
+        return _steps_overlap(a.def_step, a.last_use_step, b.def_step, b.last_use_step)
+    a_before_b = int(b.def_step) in happens_before.get(int(a.last_use_step), frozenset())
+    b_before_a = int(a.def_step) in happens_before.get(int(b.last_use_step), frozenset())
+    return not (a_before_b or b_before_a)
 
 
 def _ranges_overlap(a0: int, asz: int, b0: int, bsz: int) -> bool:
@@ -204,7 +217,12 @@ class NodePageTablePlan:
         }
 
 
-def _pack_order(ordered: Sequence[BufferLifetime], *, best_fit: bool) -> tuple[dict[str, tuple[int, int]], int]:
+def _pack_order(
+    ordered: Sequence[BufferLifetime],
+    *,
+    best_fit: bool,
+    happens_before: Mapping[int, frozenset[int]] | None = None,
+) -> tuple[dict[str, tuple[int, int]], int]:
     placed: list[tuple[BufferLifetime, int, int]] = []
     assigns: dict[str, tuple[int, int]] = {}
     peak = 0
@@ -215,7 +233,7 @@ def _pack_order(ordered: Sequence[BufferLifetime], *, best_fit: bool) -> tuple[d
             placed.append((buf, 0, 0))
             continue
         merged: list[tuple[int, int]] = []
-        for lo, hi in sorted((o, o + osz) for oth, o, osz in placed if osz > 0 and _steps_overlap(buf.def_step, buf.last_use_step, oth.def_step, oth.last_use_step)):
+        for lo, hi in sorted((o, o + osz) for oth, o, osz in placed if osz > 0 and _lifetimes_interfere(buf, oth, happens_before)):
             if merged and lo <= merged[-1][1]:
                 merged[-1] = (merged[-1][0], max(merged[-1][1], hi))
             else:
@@ -237,7 +255,11 @@ def _pack_order(ordered: Sequence[BufferLifetime], *, best_fit: bool) -> tuple[d
     return assigns, peak
 
 
-def _allocate_compute_buffers(buffers: Sequence[BufferLifetime]) -> tuple[dict[str, tuple[int, int]], int]:
+def _allocate_compute_buffers(
+    buffers: Sequence[BufferLifetime],
+    *,
+    happens_before: Mapping[int, frozenset[int]] | None = None,
+) -> tuple[dict[str, tuple[int, int]], int]:
     if not buffers:
         return {}, 0
     keys = (
@@ -246,7 +268,7 @@ def _allocate_compute_buffers(buffers: Sequence[BufferLifetime]) -> tuple[dict[s
         (lambda b: (b.def_step, -b.aligned_size_bytes, b.last_use_step, b.buf_id), True),
         (lambda b: (-(b.aligned_size_bytes * max(1, b.step_span)), b.def_step, b.buf_id), True),
     )
-    return min((_pack_order(sorted(buffers, key=k), best_fit=bf) for k, bf in keys), key=lambda x: x[1])
+    return min((_pack_order(sorted(buffers, key=k), best_fit=bf, happens_before=happens_before) for k, bf in keys), key=lambda x: x[1])
 
 
 def _select_remat_victim(active: Sequence[BufferLifetime], assigns: dict[str, tuple[int, int]], peak: int) -> BufferLifetime | None:
@@ -299,6 +321,7 @@ def _verify_page_table_packing(
     slabs: Sequence[WaveSlabLifetime],
     *,
     retire_guard_waves: int,
+    happens_before: Mapping[int, frozenset[int]] | None = None,
 ) -> tuple[bool, list[str]]:
     viols, guard = [], max(0, int(retire_guard_waves))
     bmap = {b.buf_id: b for b in buffers}
@@ -311,7 +334,7 @@ def _verify_page_table_packing(
     placed = [(bmap[bid], off, sz) for bid, (off, sz) in buf_assigns.items() if bid in bmap]
     for i, (la, oa, sza) in enumerate(placed):
         for lb, ob, szb in placed[i + 1 :]:
-            if _steps_overlap(la.def_step, la.last_use_step, lb.def_step, lb.last_use_step) and _ranges_overlap(oa, sza, ob, szb):
+            if _lifetimes_interfere(la, lb, happens_before) and _ranges_overlap(oa, sza, ob, szb):
                 viols.append(f"Buffer overlap {la.buf_id!r} vs {lb.buf_id!r}")
     smap = {s.slab_id: s for s in slabs}
     for sid, (pidx, _off, hor) in slab_assigns.items():
@@ -339,7 +362,12 @@ def scratch_specs_to_lifetimes(specs: Sequence[OpScratchSpec]) -> tuple[BufferLi
 
 
 def pack_cooperative_page_table(
-    programs: Sequence[ProgramPageTableEntry], *, page_bytes: int = 4096, max_total_bytes: int | None = None, retire_guard_waves: int = 1
+    programs: Sequence[ProgramPageTableEntry],
+    *,
+    page_bytes: int = 4096,
+    max_total_bytes: int | None = None,
+    retire_guard_waves: int = 1,
+    happens_before: Mapping[int, frozenset[int]] | None = None,
 ) -> CooperativePageTablePlan:
     page_sz = int(page_bytes)
     if page_sz < 256 or len({p.program_id for p in programs}) != len(programs):
@@ -380,16 +408,21 @@ def pack_cooperative_page_table(
             g_slabs.append(sh)
             s_by_id[sh.slab_id] = sh
     unaliased = sum(b.aligned_size_bytes for b in g_bufs)
+    slab_assigns, n_phys, hor = _allocate_wave_slabs(g_slabs, retire_guard_waves=retire_guard_waves)
+    s_end = max((int(off) + max(256, _align_up(s_by_id[sid].size_bytes, 256)) for sid, (_pidx, off, _hor) in slab_assigns.items()), default=0)
+    s_aligned = _align_up(s_end, page_sz) if s_end > 0 else 0
     active, remat = list(g_bufs), list[str]()
-    buf_assigns, peak = _allocate_compute_buffers(active)
-    max_act_b = max(0, int(max_total_bytes) - p_bytes) if max_total_bytes is not None else None
+    buf_assigns, peak = _allocate_compute_buffers(active, happens_before=happens_before)
+    max_act_b = max(0, int(max_total_bytes) - p_bytes - s_aligned) if max_total_bytes is not None else None
     if max_act_b is not None:
-        while peak > max_act_b and (victim := _select_remat_victim(active, buf_assigns, peak)) is not None:
+        while (_align_up(peak, page_sz) if peak > 0 else 0) > max_act_b and (victim := _select_remat_victim(active, buf_assigns, peak)) is not None:
             remat.append(victim.buf_id)
             active = [b for b in active if b.buf_id != victim.buf_id]
-            buf_assigns, peak = _allocate_compute_buffers(active)
-    slab_assigns, n_phys, hor = _allocate_wave_slabs(g_slabs, retire_guard_waves=retire_guard_waves)
-    ok, viols = _verify_page_table_packing(buf_assigns, peak, g_bufs, set(remat), slab_assigns, n_phys, g_slabs, retire_guard_waves=retire_guard_waves)
+            buf_assigns, peak = _allocate_compute_buffers(active, happens_before=happens_before)
+    ok, viols = _verify_page_table_packing(
+        buf_assigns, peak, g_bufs, set(remat), slab_assigns, n_phys, g_slabs,
+        retire_guard_waves=retire_guard_waves, happens_before=happens_before,
+    )
     if not ok:
         raise RuntimeError("CooperativePageTablePlan verification failed: " + "; ".join(viols))
     pb_offs: dict[str, dict[str, int]] = {p.program_id: {} for p in programs}
@@ -399,10 +432,9 @@ def pack_cooperative_page_table(
     t_peak = _align_up(peak, page_sz) if peak > 0 else 0
     s_base = p_bytes + t_peak
     s_offs = {sid: s_base + int(off) for sid, (_pidx, off, _hor) in slab_assigns.items()}
-    s_end = max((int(off) + max(256, _align_up(s_by_id[sid].size_bytes, 256)) for sid, (_pidx, off, _hor) in slab_assigns.items()), default=0)
     ratio = 1.0 if (unaliased == 0 and t_peak == 0) else float(unaliased) / float(max(1, t_peak))
     remat_out = tuple(b_orig[gid][1] for gid in remat) if len(programs) == 1 else tuple(remat)
-    return CooperativePageTablePlan(tuple(p.program_id for p in programs), page_sz, p_bytes, t_peak, s_base + _align_up(s_end, page_sz), unaliased, ratio, p_offs, pb_offs, s_offs, remat_out, n_phys, hor)
+    return CooperativePageTablePlan(tuple(p.program_id for p in programs), page_sz, p_bytes, t_peak, s_base + s_aligned, unaliased, ratio, p_offs, pb_offs, s_offs, remat_out, n_phys, hor)
 
 
 def pack_node_page_table(

@@ -45,7 +45,7 @@ from .codec_algebra import (
 )
 from .fabric_flow_ir import (
     CrossingEpilogueFusion, DagExecutionSchedule, ExecutionLoweringPlan, ExecutionTransport,
-    OpConcurrencyPlan, OuterAxisFissionPlan, PersistentKernelPlan, TriggerSource,
+    InterconnectFabric, OpConcurrencyPlan, OuterAxisFissionPlan, PersistentKernelPlan, TriggerSource,
 )
 from .hardware_model import (
     ClusterGraph, DmaDriverCaps, HwOperand, NodeArch, TransportProfile,
@@ -72,7 +72,7 @@ from .tile_monoid_ir import (
 )
 from .page_table_ir import (
     BufferLifetime, CooperativePageTablePlan, OpScratchSpec, PersistentStatePort, ProgramPageTableEntry,
-    pack_cooperative_page_table, scratch_specs_to_lifetimes,
+    WaveSlabLifetime, pack_cooperative_page_table, scratch_specs_to_lifetimes,
 )
 
 # ---------------------------------------------------------------------------
@@ -1710,6 +1710,7 @@ class SolvedTileGraph:
     fused_seam_count: int; materialized_seam_count: int; eliminated_seam_bytes: int; eliminated_seam_us: float
     scratch_specs: tuple[OpScratchSpec, ...] = (); scratch_offsets: dict[str, int] = field(default_factory=dict)
     buffer_lifetimes: tuple[BufferLifetime, ...] = (); persistent_state_ports: tuple[PersistentStatePort, ...] = ()
+    slab_lifetimes: tuple[WaveSlabLifetime, ...] = ()
     egraph_report: Any = None; extensive_digest: str | None = None; timing_duals_summary: dict[str, dict[str, Any]] | None = None
     sync_edges: tuple[SyncEdge, ...] = (); error_budget: ErrorBudget = field(default_factory=ErrorBudget)
     error_certificate: ErrorCertificate = field(default_factory=ErrorCertificate.identity)
@@ -1735,7 +1736,7 @@ class SolvedTileGraph:
         return self.source_graph, self.lowering_residual
 
     def to_page_table_entry(self, program_id: str, *, phase_start: int = 0) -> ProgramPageTableEntry:
-        return ProgramPageTableEntry(program_id, phase_start, self.buffer_lifetimes, (), self.persistent_state_ports)
+        return ProgramPageTableEntry(program_id, phase_start, self.buffer_lifetimes, self.slab_lifetimes, self.persistent_state_ports)
 
     def to_summary_dict(self) -> dict[str, Any]:
         return {
@@ -2367,6 +2368,147 @@ def _persistent_barrier_us(node: NodeArch, grid_tgs: int, *, cross_domain: bool 
     return 2.0 * wg_us + l2_rt_us + xdie_us + (4.0 / (max(0.5, float(node.primary_cu.clock_ghz)) * 1e3)) * float(part_tgs)
 
 
+def _can_row_partition_across_domains(
+    live_ops: Sequence[SolvedTileOp],
+    edges: Mapping[str, SolvedTileEdge],
+    chosen_tiles: Sequence[tuple[str, int, int, int]],
+    active_doms: int,
+    line_bytes: int,
+) -> bool:
+    if active_doms <= 1:
+        return True
+    if not live_ops:
+        return False
+    tile_by_op = {oid: (bm, bn, bk) for oid, bm, bn, bk in chosen_tiles}
+    outer_m: int | None = None
+    has_quant_scales = False
+    for op in live_ops:
+        prog = op.tile_program
+        if prog is None:
+            return False
+        if int(prog.batch) != 1 or prog.indirect_domain is not None:
+            return False
+        top = prog.op
+        op_m = int(prog.m)
+        if op_m <= 0 or (op_m % active_doms) != 0:
+            return False
+        rows_per_dom = op_m // active_doms
+        if isinstance(top, ContractOp):
+            if op.plan is not None and int(op.plan.split_factor) > 1:
+                return False
+            bm = int(tile_by_op.get(op.op_id, (16, 0, 0))[0])
+            if bm <= 0 or (rows_per_dom % bm) != 0:
+                return False
+            if prog.weight_codec is not None and str(prog.weight_codec.label()) != "bf16":
+                has_quant_scales = True
+        elif isinstance(top, PointwiseOp):
+            ok = str(op.op_kind).strip().lower()
+            if "rope" in ok or "scatter" in ok or "gather" in ok:
+                return False
+            numel = int(dict(prog.metadata).get("numel", op_m * max(1, int(prog.n))))
+            if numel <= 0 or (numel % active_doms) != 0:
+                return False
+        elif isinstance(top, RowFoldOp):
+            ok = str(op.op_kind).strip().lower()
+            if any(tok in ok for tok in ("attention", "flash", "online_softmax", "scan", "ssd", "mamba")):
+                return False
+            has_quant_scales = True
+        else:
+            return False
+        if outer_m is None:
+            outer_m = op_m
+        elif outer_m != op_m:
+            return False
+    if outer_m is None:
+        return False
+    rows_per_dom = outer_m // active_doms
+    lb = max(1, int(line_bytes))
+    if has_quant_scales and ((rows_per_dom * 4) % lb) != 0:
+        return False
+    for op in live_ops:
+        for ename in op.out_edges:
+            e = edges.get(ename)
+            if e is not None and int(e.nbytes) > 0:
+                if (int(e.nbytes) % (active_doms * lb)) != 0:
+                    return False
+    return True
+
+
+def _estimate_cross_domain_exchange_us(
+    cross_edges: Sequence[str],
+    live_ops: Sequence[SolvedTileOp],
+    edges: Mapping[str, SolvedTileEdge],
+    chosen_tiles: Sequence[tuple[str, int, int, int]],
+    node: NodeArch,
+    active_doms: int,
+    *,
+    in_bytes: int,
+    domain_split_mode: str,
+) -> float:
+    if active_doms <= 1:
+        return 0.0
+    df = node.die_fabric
+    fab = InterconnectFabric.for_single_node(node)
+    id_links = fab.inter_die_links_for(0, 0)
+    coh_ap = df.coherent_access_path()
+    if id_links:
+        coh_w_bw = min(float(lk.effective_bw_gbs()) for lk in id_links)
+        coh_r_bw = min(float(lk.read_bw_gbs or lk.effective_bw_gbs()) for lk in id_links)
+        alpha_fab_us = max(float(lk.latency_us) for lk in id_links)
+    elif coh_ap is not None:
+        coh_w_bw = max(1.0, float(coh_ap.write_bw_gbs))
+        coh_r_bw = max(1.0, float(coh_ap.read_bw_gbs))
+        alpha_fab_us = float(coh_ap.latency_ns) * 1e-3
+    else:
+        coh_w_bw = max(1.0, float(node.total_dram_bw_gbs) * float(node.mem_bw_efficiency))
+        coh_r_bw = coh_w_bw
+        alpha_fab_us = float(df.cross_die_fence_us)
+    l2_dom_bw = max(1.0, float(node.primary_die.l2_bw_gbs))
+    l2_dom_cap = max(1, int(node.primary_die.l2_bytes))
+    dram_dom_bw = max(1.0, float(node.primary_die.dram_bw_gbs) * float(node.mem_bw_efficiency))
+    intra_inv = df.intra_dispatch_invalidates_remote_l2()
+    tile_by_op = {oid: (bm, bn, bk) for oid, bm, bn, bk in chosen_tiles}
+    total_xd_us = 0.0
+    if domain_split_mode == "tile_replicated" and in_bytes > 0 and not intra_inv:
+        eff_in_l2 = l2_dom_bw if in_bytes <= l2_dom_cap else dram_dom_bw
+        total_xd_us += (
+            (float(in_bytes) * float(active_doms - 1) / (coh_r_bw * 1e9))
+            + (float(in_bytes) / (eff_in_l2 * 1e9))
+        ) * 1e6
+    consumers_by_edge: dict[str, list[SolvedTileOp]] = {}
+    for op in live_ops:
+        for en in op.in_edges:
+            consumers_by_edge.setdefault(en, []).append(op)
+    for en in cross_edges:
+        e = edges.get(en)
+        if e is None or int(e.nbytes) <= 0:
+            continue
+        b_edge = float(e.nbytes)
+        r_read = 1
+        for cop in consumers_by_edge.get(en, ()):
+            cprog = cop.tile_program
+            if cprog is not None and isinstance(cprog.op, ContractOp):
+                _, bn_c, _ = tile_by_op.get(cop.op_id, (16, 64, 64))
+                r_read = max(r_read, max(1, math.ceil(int(cprog.n) / max(1, bn_c)) // max(1, active_doms)))
+        if intra_inv:
+            total_xd_us += alpha_fab_us + (b_edge * float(active_doms - 1) / (float(active_doms) * coh_r_bw * 1e9)) * 1e6
+        else:
+            eff_l2 = l2_dom_bw if b_edge <= float(l2_dom_cap) else dram_dom_bw
+            t_direct_bypass = (
+                alpha_fab_us
+                + (b_edge / (float(active_doms) * coh_w_bw * 1e9)) * 1e6
+                + (float(r_read) * b_edge * float(active_doms - 1) / (float(active_doms) * coh_r_bw * 1e9)) * 1e6
+            )
+            t_replica_pull = (
+                alpha_fab_us
+                + (b_edge / (float(active_doms) * coh_w_bw * 1e9)) * 1e6
+                + (b_edge * float(active_doms - 1) / (float(active_doms) * coh_r_bw * 1e9)) * 1e6
+                + (b_edge * float(active_doms - 1) / (float(active_doms) * eff_l2 * 1e9)) * 1e6
+            )
+            total_xd_us += min(t_direct_bypass, t_replica_pull)
+    return total_xd_us
+
+
 def solve_persistent_kernel_plan(
     live_ops: Sequence[SolvedTileOp],
     edges: Mapping[str, SolvedTileEdge],
@@ -2376,7 +2518,7 @@ def solve_persistent_kernel_plan(
     output_names: Sequence[str] = (),
     writeback_pairs: Sequence[tuple[str, str, int]] = (),
 ) -> PersistentKernelPlan | None:
-    """Jointly solve ``(grid_tgs, num_subgroups, per_op_tiles)`` from ``NodeArch`` occupancy, wave, and barrier physics."""
+    """Jointly solve ``(grid_tgs, num_subgroups, per_op_tiles, domain_execution)`` from ``NodeArch`` occupancy, wave, and multi-domain fabric physics."""
     from .air_megakernel import is_megakernel_eligible
     from .tile_monoid_ir import _evaluate_candidate_plan
 
@@ -2386,6 +2528,8 @@ def solve_persistent_kernel_plan(
     ):
         return None
     cu = node.primary_cu
+    df = node.die_fabric
+    pl = df.tg_placement
     total_cus = max(1, int(node.total_cus))
     warp_sz = max(1, int(cu.warp_size))
     ws = max(1, int(cu.warp_schedulers))
@@ -2459,10 +2603,14 @@ def solve_persistent_kernel_plan(
             continue
 
         max_g_nsg = min(total_cus * max(c[4] for c in cands_i) for cands_i in op_cands)
-        single_dom_cap = node.die_fabric.max_single_domain_tgs()
+        single_dom_cap = df.max_single_domain_tgs()
+        stripe_cycle_tgs = max(1, int(pl.block_tgs) * max(1, len(pl.cycle)))
         g_crit: set[int] = {max(1, min(total_cus, max_g_nsg)), max_g_nsg}
         if single_dom_cap > 0:
             g_crit.add(max(1, min(single_dom_cap, max_g_nsg)))
+        if int(df.coherence_domains) > 1 and stripe_cycle_tgs > 1:
+            for k_cy in range(1, min(max_g_nsg, 2 * total_cus) // stripe_cycle_tgs + 1):
+                g_crit.add(k_cy * stripe_cycle_tgs)
         for k_cu in range(1, (max_g_nsg // total_cus) + 1):
             g_crit.add(k_cu * total_cus)
         for cands_i in op_cands:
@@ -2472,23 +2620,13 @@ def solve_persistent_kernel_plan(
         for G in sorted(g_crit):
             if G < 1 or G > max_g_nsg:
                 continue
-            bar_us = _persistent_barrier_us(node, G)
-            written_edges: set[str] = set()
-            n_op_bars = 0
-            for op_b in live_ops:
-                rw_e = set(op_b.in_edges) | set(op_b.out_edges)
-                if written_edges and (written_edges & rw_e):
-                    n_op_bars += 1
-                    written_edges.clear()
-                written_edges.update(op_b.out_edges)
-            if written_edges:
-                n_op_bars += 1
-            n_bars = n_op_bars + (1 if in_bytes > 0 else 0) + (1 if wb_bytes > 0 else 0)
-            total_us = alpha_db + t_io_base + float(n_bars) * bar_us
+            dom_counts = df.domain_tg_counts(G)
+            active_doms = sum(1 for c in dom_counts if c > 0)
             chosen_tiles: list[tuple[str, int, int, int]] = []
             chosen_sram = 0
             feasible_g = True
             occ_g_cap = max(1, G // total_cus)
+            comp_us = 0.0
             for op, cands_i in zip(live_ops, op_cands):
                 best_op_us = math.inf
                 best_tie: tuple[int, int, int] = (-1, -10**9, -1)
@@ -2496,6 +2634,11 @@ def solve_persistent_kernel_plan(
                 for c in cands_i:
                     bm, bn, bk, n_tiles, safe_occ, body_us, raw_occ, sram_b, eval_ctx = c
                     if G > total_cus * safe_occ:
+                        continue
+                    if any(
+                        dom_counts[d_i] > (node.dies[d_i].cus_per_die if d_i < len(node.dies) else max(1, total_cus // max(1, len(dom_counts)))) * safe_occ
+                        for d_i in range(len(dom_counts))
+                    ):
                         continue
                     eff_body = body_us
                     if eval_ctx is not None and n_tiles > G and occ_g_cap < safe_occ:
@@ -2528,14 +2671,65 @@ def solve_persistent_kernel_plan(
                 if best_c is None:
                     feasible_g = False
                     break
-                total_us += best_op_us
+                comp_us += best_op_us
                 chosen_sram = max(chosen_sram, int(best_c[7]))
                 chosen_tiles.append((op.op_id, best_c[0], best_c[1], best_c[2]))
             if feasible_g and chosen_sram > 0:
                 sram_occ = max(1, int(cu.sram_bytes) // chosen_sram)
                 if G > total_cus * sram_occ:
                     feasible_g = False
-            if feasible_g and total_us < best_cost:
+            if not feasible_g:
+                continue
+
+            written_edges: set[str] = set()
+            interior_edges: list[str] = []
+            n_op_bars = 0
+            for op_b in live_ops:
+                rw_e = set(op_b.in_edges) | set(op_b.out_edges)
+                hit = written_edges & rw_e
+                if hit:
+                    n_op_bars += 1
+                    for en in sorted(hit):
+                        if en not in interior_edges:
+                            interior_edges.append(en)
+                    written_edges.clear()
+                written_edges.update(op_b.out_edges)
+            if written_edges:
+                n_op_bars += 1
+
+            if active_doms <= 1:
+                exec_mode = "single_domain"
+                dom_part = False
+                dom_split = "none"
+                xd_edges: tuple[str, ...] = ()
+                sync_mode = "domain"
+                bar_us = _persistent_barrier_us(node, G, cross_domain=False)
+                n_bars = n_op_bars + (1 if in_bytes > 0 else 0) + (1 if wb_bytes > 0 else 0)
+                t_bar_us = float(n_bars) * bar_us
+                t_xd_us = 0.0
+            else:
+                if len(set(c for c in dom_counts if c > 0)) > 1 and not df.intra_dispatch_invalidates_remote_l2():
+                    continue
+                exec_mode = "multi_dispatch_domain" if df.execution_contract.supports_independent_domain_megakernels else "die_partitioned"
+                dom_part = True
+                row_local = _can_row_partition_across_domains(
+                    live_ops, edges, chosen_tiles, active_doms, int(df.coherence_line_bytes),
+                )
+                dom_split = "row_local" if row_local else "tile_replicated"
+                xd_edges = () if row_local else tuple(interior_edges)
+                sync_mode = "device_invalidating" if df.intra_dispatch_invalidates_remote_l2() else ("domain" if row_local else "device_coherent")
+                bar_dom_us = _persistent_barrier_us(node, max(dom_counts), cross_domain=False)
+                bar_xd_us = _persistent_barrier_us(node, G, cross_domain=True)
+                n_step_xd_bars = (1 if in_bytes > 0 else 0) + (1 if wb_bytes > 0 else 0) + 1
+                n_interior_bars = max(0, n_op_bars - 1)
+                t_bar_us = float(n_step_xd_bars) * bar_xd_us + float(n_interior_bars) * (bar_dom_us if row_local else bar_xd_us)
+                t_xd_us = _estimate_cross_domain_exchange_us(
+                    xd_edges, live_ops, edges, chosen_tiles, node, active_doms,
+                    in_bytes=in_bytes, domain_split_mode=dom_split,
+                )
+
+            total_us = alpha_db + t_io_base + t_bar_us + t_xd_us + comp_us
+            if total_us < best_cost:
                 best_cost = total_us
                 best_plan = PersistentKernelPlan(
                     grid_tgs=G,
@@ -2544,6 +2738,13 @@ def solve_persistent_kernel_plan(
                     op_tile_shapes=tuple(chosen_tiles),
                     est_total_us=round(total_us, 4),
                     max_coresident_tgs=max_g_nsg,
+                    active_domains=active_doms,
+                    domain_tg_counts=dom_counts,
+                    domain_partitioned=dom_part,
+                    execution_mode=exec_mode,
+                    domain_split_mode=dom_split,
+                    cross_domain_edges=xd_edges,
+                    sync_mode=sync_mode,
                 )
     return best_plan
 
@@ -2570,16 +2771,19 @@ def solve_execution_lowering_plan(
     edges_m = final_edges or {}
     in_names = tuple(k for k, e in edges_m.items() if e.is_input and not e.is_weight)
     out_names = tuple(k for k, e in edges_m.items() if e.is_output)
+    has_standalone_xfer = any(isinstance(_solved_op_tile_op(op), TransferOp) for op in live_ops)
     mega_plan = (
         solve_persistent_kernel_plan(live_ops, edges_m, node, input_names=in_names, output_names=out_names)
-        if (single_direct and supports_apple_mega and not has_host_copro and world_size <= 1 and bool(edges_m))
+        if (single_direct and supports_apple_mega and not has_host_copro and not has_standalone_xfer and bool(edges_m))
         else None
     )
     est_comp = sum(max(0.05, float(op.est_us) - float(node.launch_alpha_us)) for op in live_ops)
     in_b = sum(int(edges_m[nm].nbytes) for nm in in_names if nm in edges_m)
     out_b = sum(int(edges_m[nm].nbytes) for nm in out_names if nm in edges_m)
+    inv_sync = node.die_fabric.invalidating_sync_primitive()
+    icb_stage_alpha = (float(inv_sync.latency_us) + float(inv_sync.host_alpha_us)) if inv_sync is not None else float(node.launch_alpha_us)
     n_icb_stages = len(live_ops) + (1 if in_b > 0 else 0) + (1 if out_b > 0 else 0) + 1
-    icb_disp_us = float(node.launch_alpha_us) * float(n_icb_stages)
+    icb_disp_us = icb_stage_alpha * float(n_icb_stages)
     t_icb_est = 0.65 + est_comp + icb_disp_us
     use_mega = mega_plan is not None and float(mega_plan.est_total_us) <= t_icb_est
     transport = _EXEC_TRANSPORT_TABLE[(has_host_copro, supports_apple_mega, single_direct, use_mega)]
@@ -2587,7 +2791,7 @@ def solve_execution_lowering_plan(
     trigger = TriggerSource.RDMA_EPOCH if first_is_xfer else TriggerSource.CPU_SLC_DOORBELL
     watchdog_budget_us = 2_000_000.0
     if transport is ExecutionTransport.PERSISTENT_MEGAKERNEL and mega_plan is not None:
-        disp_ov = _persistent_barrier_us(node, mega_plan.grid_tgs) * float(len(live_ops))
+        disp_ov = _persistent_barrier_us(node, mega_plan.grid_tgs, cross_domain=(mega_plan.active_domains > 1)) * float(len(live_ops))
         eff_comp = max(0.0, float(mega_plan.est_total_us) - disp_ov - 0.65)
     else:
         disp_ov = icb_disp_us
@@ -2979,17 +3183,23 @@ def compile_to_solved_tile_graph(
         if (ie, oe) not in seen_sp:
             sz = lambda en: enbytes[en] if en in enbytes else (int(mg.values[en].nbytes) if (en in mg.values and mg.values[en].nbytes > 0) else _compute_edge_nbytes(_infer_edge_shape_and_elems(en, mg.values)[1], _infer_external_value_state(mg.values[en]) if en in mg.values else STD_BF16_STATE))
             rports.append(PersistentStatePort(f"state_{ie}", ie, oe, max(sz(ie), sz(oe)))); seen_sp.add((ie, oe))
-    def _pack_page_table_with_workspaces() -> tuple[list[OpScratchSpec], tuple[BufferLifetime, ...], CooperativePageTablePlan]:
+    def _pack_page_table_with_workspaces() -> tuple[list[OpScratchSpec], tuple[BufferLifetime, ...], tuple[WaveSlabLifetime, ...], CooperativePageTablePlan]:
         sc_l: list[OpScratchSpec] = []
+        slabs_l: list[WaveSlabLifetime] = []
         for si, sop in enumerate(final_ops):
             osp = _infer_solved_op_scratch_specs(si, sop, eshape)
             if osp: sc_l.extend(osp)
             new_sids = tuple(s.scratch_id for s in osp)
             if new_sids != sop.scratch_ids: final_ops[si] = dc_replace(sop, scratch_ids=new_sids)
+            if world_size > 1 and isinstance(_solved_op_tile_op(sop), TransferOp):
+                tx_bytes = max((int(enbytes.get(e, 0)) for e in (*sop.in_edges, *sop.out_edges)), default=0)
+                if tx_bytes > 0:
+                    slabs_l.append(WaveSlabLifetime(f"__slab_{sop.op_id}", tx_bytes, si, si + 1, vc_id=len(slabs_l) & 0xFF))
         lt_t = tuple(lifetimes) + scratch_specs_to_lifetimes(sc_l)
-        return sc_l, lt_t, pack_cooperative_page_table((ProgramPageTableEntry("main", 0, lt_t, (), tuple(rports)),), max_total_bytes=memory_budget_bytes)
+        sl_t = tuple(slabs_l)
+        return sc_l, lt_t, sl_t, pack_cooperative_page_table((ProgramPageTableEntry("main", 0, lt_t, sl_t, tuple(rports)),), max_total_bytes=memory_budget_bytes)
 
-    all_sc, all_lt, pt_plan = _pack_page_table_with_workspaces()
+    all_sc, all_lt, all_slabs, pt_plan = _pack_page_table_with_workspaces()
     if memory_budget_bytes is not None:
         while pt_plan.remat_checkpoints or int(pt_plan.total_page_table_bytes) > int(memory_budget_bytes):
             best_swap: tuple[float, int, ParetoTilePlan] | None = None
@@ -3010,7 +3220,7 @@ def compile_to_solved_tile_graph(
             old_op = final_ops[swap_i]
             new_tp = dc_replace(old_op.tile_program, selected_plan=swap_pl) if old_op.tile_program is not None else None
             final_ops[swap_i] = dc_replace(old_op, tile_program=new_tp, plan=swap_pl, lowering_isa=swap_pl.lowering_isa, est_us=float(swap_pl.est_us))
-            all_sc, all_lt, pt_plan = _pack_page_table_with_workspaces()
+            all_sc, all_lt, all_slabs, pt_plan = _pack_page_table_with_workspaces()
     main_offs, ckpt_set, final_edges = pt_plan.program_buffer_offsets.get("main", {}), set(pt_plan.remat_checkpoints), {}
     sc_off = {sp.scratch_id: int(main_offs[sp.scratch_id]) for sp in all_sc if sp.scratch_id in main_offs}
     for nm in ref_order:
@@ -3090,7 +3300,7 @@ def compile_to_solved_tile_graph(
         stripped_output_sentinels=stripped_sentinels,
         egraph_report=egraph_rep,
     )
-    return SolvedTileGraph(node.sku_id, tuple(final_ops), final_edges, tuple(in_list), tuple(out_list), tuple(w_list), pt_plan, int(pt_plan.transient_peak_bytes), dp_plan, sum(1 for s in dp_plan.seams if s.fused), sum(1 for o in final_ops if o.is_inserted_seam), int(dp_plan.eliminated_seam_bytes), float(dp_plan.eliminated_seam_us), tuple(all_sc), sc_off, all_lt, tuple(rports), egraph_rep, eff_digest, eff_duals, sync_edges, eff_budget, err_cert, solver_ledger=ledger, execution_schedule=exec_sched, source_graph=orig_source_graph, lowering_residual=residual)
+    return SolvedTileGraph(node.sku_id, tuple(final_ops), final_edges, tuple(in_list), tuple(out_list), tuple(w_list), pt_plan, int(pt_plan.transient_peak_bytes), dp_plan, sum(1 for s in dp_plan.seams if s.fused), sum(1 for o in final_ops if o.is_inserted_seam), int(dp_plan.eliminated_seam_bytes), float(dp_plan.eliminated_seam_us), tuple(all_sc), sc_off, all_lt, tuple(rports), egraph_rep, eff_digest, eff_duals, sync_edges, eff_budget, err_cert, solver_ledger=ledger, execution_schedule=exec_sched, source_graph=orig_source_graph, lowering_residual=residual, slab_lifetimes=all_slabs)
 
 
 __all__ = [

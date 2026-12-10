@@ -1,0 +1,580 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Unified Scheduled Morphism on Distributed Tile Sets (TileSet -> TileSet).
+
+Replaces five disconnected special cases (1D strip_count/strip_axis, unlowered
+OuterAxisFissionPlan, hardcoded CTA swizzle width, whole-op OpConcurrencyPlan,
+and named collective templates) with one occurrence-indexed computation DAG,
+typed monoid reduction fibers, and a jointly solved physical realization
+(Placement, Traversal bijection sigma, Synchronization quotient q).
+
+Pure Python stdlib + local compiler algebra only (zero numpy).
+"""
+
+from __future__ import annotations
+
+from collections import deque
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
+from enum import Enum
+import math
+from typing import Any, Generic, Literal, TypeVar
+
+from .algebra import ALG_C2_INTERVAL, MonoidCombineIR, classify_monoid_algebra
+from .basis_gauge_types import AlgebraicFrame, ErrorCertificate, IDENTITY_FRAME, SyncDomainKind
+from .codec_algebra import ATOM_WIRE_BF16, CodecExpr, is_homomorphic_for_monoid
+from .tile_monoid_ir import AffineGuard, IndirectTileDomain, LayoutMorphism
+
+S = TypeVar("S")
+
+MemSpace = Literal["REG", "SRAM", "L2_SLC", "HBM_UNIFIED", "RDMA_RING", "IPC_PEER"]
+EngineKind = Literal["COMPUTE_CU", "COPY_DMA", "RDMA_NIC", "ANE_SME"]
+OccPhase = Literal["compute", "copy", "hop_tx", "hop_rx", "fold", "use", "retire"]
+
+Coord = tuple[int, ...]
+Key = tuple[int, str, Coord]              # (ValueVersion, PortId, Coord)
+Occ = tuple[Key, int, OccPhase]           # (Key, InstanceId, Phase)
+SyncGroup = tuple[SyncDomainKind, int, int, int]  # (domain, channel, epoch, group_id)
+
+
+class TileMorphismError(ValueError):
+    """Raised when a TileMorphism or ScheduledTileMorphism violates an algebraic law."""
+
+
+class VisibilityScope(str, Enum):
+    THREAD = "thread"
+    THREADGROUP = "threadgroup"
+    DEVICE = "device"
+    SYSTEM = "system"
+    FABRIC = "fabric"
+
+
+@dataclass(frozen=True)
+class Locus:
+    node_id: int
+    device_id: int
+    engine: EngineKind = "COMPUTE_CU"
+    space: MemSpace = "HBM_UNIFIED"
+
+
+@dataclass(frozen=True)
+class TileIndexSpace:
+    """Finite typed tile lattice I = disjoint_union_s prod_a [0, E_{s,a})."""
+
+    axes: tuple[str, ...]
+    strata_extents: tuple[tuple[int, ...], ...]
+    tile_shape: tuple[int, ...]
+    valid_lanes: Callable[[Coord], tuple[tuple[int, int], ...]] | None = None
+    indirect_pullback: IndirectTileDomain | None = None
+
+    def __post_init__(self) -> None:
+        if not self.strata_extents:
+            raise TileMorphismError("TileIndexSpace requires at least one stratum")
+        n_ax = len(self.axes)
+        for ex in self.strata_extents:
+            if len(ex) != n_ax or any(int(d) < 0 for d in ex):
+                raise TileMorphismError(f"Stratum extent {ex!r} incompatible with axes {self.axes!r}")
+
+    def total_tiles(self) -> int:
+        return sum(int(math.prod(max(0, int(d)) for d in ex)) for ex in self.strata_extents)
+
+    def iter_coords(self) -> tuple[Coord, ...]:
+        out: list[Coord] = []
+        for s_idx, ex in enumerate(self.strata_extents):
+            if any(int(d) <= 0 for d in ex):
+                continue
+            cur: list[Coord] = [(s_idx,)]
+            for dim in ex:
+                cur = [(*prefix, c) for prefix in cur for c in range(int(dim))]
+            out.extend(cur)
+        return tuple(out)
+
+
+@dataclass(frozen=True)
+class TileFiberState:
+    """Complete representation sheaf value at a tile key."""
+
+    frame: AlgebraicFrame = IDENTITY_FRAME
+    codec: CodecExpr = ATOM_WIRE_BF16
+    layout: LayoutMorphism = field(default_factory=lambda: LayoutMorphism((1,), (1,), 2))
+    numerics_tag: str = "bounded_rounding"
+
+
+@dataclass(frozen=True)
+class DistributedTileSet:
+    """Object in the category of distributed, framed, coded tile sets."""
+
+    spaces: Mapping[tuple[int, str], TileIndexSpace]
+    states: Mapping[Key, TileFiberState]
+    owners: Mapping[Key, frozenset[Locus]]
+    default_state: TileFiberState = field(default_factory=TileFiberState)
+
+    def state_of(self, key: Key) -> TileFiberState:
+        return self.states.get(key, self.default_state)
+
+    def owners_of(self, key: Key) -> frozenset[Locus]:
+        return self.owners.get(key, frozenset())
+
+    def all_keys(self) -> tuple[Key, ...]:
+        keys: list[Key] = []
+        for (ver, port), sp in self.spaces.items():
+            for coord in sp.iter_coords():
+                keys.append((ver, port, coord))
+        return tuple(keys)
+
+
+@dataclass(frozen=True)
+class MonoidSpecLaw(Generic[S]):
+    """Algebraic reduction monoid with explicit structural law witness."""
+
+    combine_ir: MonoidCombineIR
+    is_associative: bool = True
+    is_commutative: bool = True
+    requires_contiguous_intervals: bool = False
+    error_witness: ErrorCertificate = field(default_factory=ErrorCertificate.identity)
+
+    @classmethod
+    def from_combine_ir(
+        cls, combine_ir: MonoidCombineIR, *, error_witness: ErrorCertificate | None = None
+    ) -> MonoidSpecLaw[Any]:
+        is_c2 = int(combine_ir.alg_class) == ALG_C2_INTERVAL
+        return cls(
+            combine_ir=combine_ir,
+            is_associative=bool(combine_ir.is_associative),
+            is_commutative=bool(combine_ir.is_commutative) and not is_c2,
+            requires_contiguous_intervals=is_c2,
+            error_witness=error_witness or ErrorCertificate.identity(),
+        )
+
+
+@dataclass(frozen=True)
+class Term(Generic[S]):
+    """One leaf occurrence contributing to an output fiber (retains multiplicity)."""
+
+    occurrence: str
+    reads: tuple[Key, ...]
+    lift_op: str = "identity"
+    valid: AffineGuard = field(default_factory=AffineGuard.always_true)
+    interval: tuple[int, int] | None = None
+
+
+@dataclass(frozen=True)
+class Fiber(Generic[S]):
+    """Reduction fiber F_u = pi^{-1}(u): ordered or unordered terms folded by monoid."""
+
+    terms: tuple[Term[S], ...]
+    order: tuple[tuple[str, str], ...] = ()
+    monoid: MonoidSpecLaw[S] | None = None
+    finish_op: str = "identity"
+
+    def read_keys(self) -> tuple[Key, ...]:
+        return tuple(k for t in self.terms for k in t.reads)
+
+
+@dataclass(frozen=True)
+class RegionEffects:
+    reads: frozenset[Key] = frozenset()
+    writes: frozenset[Key] = frozenset()
+    mutates: frozenset[Key] = frozenset()
+    external_tokens: frozenset[str] = frozenset()
+
+    def compose(self, other: RegionEffects) -> RegionEffects:
+        return RegionEffects(
+            reads=self.reads | other.reads,
+            writes=self.writes | other.writes,
+            mutates=self.mutates | other.mutates,
+            external_tokens=self.external_tokens | other.external_tokens,
+        )
+
+
+@dataclass(frozen=True)
+class TileMorphism:
+    """Semantic morphism F: dom -> cod over distributed tile sets."""
+
+    name: str
+    dom: DistributedTileSet
+    cod: DistributedTileSet
+    fibers: Mapping[Key, Fiber[Any]]
+    internal_keys: tuple[Key, ...] = ()
+    effects: RegionEffects = field(default_factory=RegionEffects)
+
+    def direct_causality(self) -> dict[Key, frozenset[Key]]:
+        return {o: frozenset(fib.read_keys()) for o, fib in self.fibers.items()}
+
+    def boundary_causality(self) -> dict[Key, frozenset[Key]]:
+        """Exact reachability relation D subset cod x dom through internal keys."""
+        dom_keys = set(self.dom.all_keys()) | {
+            k for fib in self.fibers.values() for k in fib.read_keys() if k not in self.fibers
+        }
+        memo: dict[Key, frozenset[Key]] = {}
+
+        def _reach(k: Key, stack: frozenset[Key]) -> frozenset[Key]:
+            if k in memo:
+                return memo[k]
+            if k in stack:
+                raise TileMorphismError(f"Cycle detected in TileMorphism {self.name!r} at {k!r}")
+            fib = self.fibers.get(k)
+            if fib is None:
+                res = frozenset({k}) if k in dom_keys else frozenset()
+                memo[k] = res
+                return res
+            acc: set[Key] = set()
+            nxt = stack | {k}
+            for rk in fib.read_keys():
+                if rk in self.fibers:
+                    acc.update(_reach(rk, nxt))
+                else:
+                    acc.add(rk)
+            memo[k] = frozenset(acc)
+            return memo[k]
+
+        return {o: _reach(o, frozenset()) for o in self.cod.all_keys() if o in self.fibers}
+
+
+@dataclass(frozen=True)
+class Hop:
+    src: Locus
+    dst: Locus
+    link_id: str
+    wire_codec: CodecExpr = ATOM_WIRE_BF16
+    wire_layout: LayoutMorphism = field(default_factory=lambda: LayoutMorphism((1,), (1,), 2))
+    vc_id: int = 0
+    completion_scope: VisibilityScope = VisibilityScope.FABRIC
+
+
+@dataclass(frozen=True)
+class FoldVertex:
+    locus: Locus
+    monoid: MonoidSpecLaw[Any]
+    state: TileFiberState
+    input_intervals: tuple[tuple[int, int], ...] = ()
+
+
+@dataclass(frozen=True)
+class RoutingHypergraph:
+    """Directed Steiner reduction/multicast hypergraph R_u for fiber F_u."""
+
+    sources: tuple[tuple[Occ, Locus], ...]
+    sinks: tuple[tuple[Occ, Locus], ...]
+    hops: tuple[Hop, ...] = ()
+    fold_vertices: tuple[FoldVertex, ...] = ()
+
+
+@dataclass(frozen=True)
+class PhysicalRegion:
+    region_id: str
+    offset_bytes: int
+    size_bytes: int
+    version: int = 0
+
+
+@dataclass(frozen=True)
+class Placement:
+    at: Mapping[Occ, Locus]
+    routes: Mapping[Key, RoutingHypergraph]
+    layout: Mapping[Occ, LayoutMorphism]
+    allocation: Mapping[Occ, PhysicalRegion] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class Traversal:
+    """Bijection sigma: Occ -> range(|I|) + per-occurrence engine issue metadata."""
+
+    rank: Mapping[Occ, int]
+    issue: Mapping[Occ, tuple[EngineKind, int]] = field(default_factory=dict)
+
+    def inverse_order(self) -> tuple[Occ, ...]:
+        return tuple(occ for occ, _ in sorted(self.rank.items(), key=lambda kv: kv[1]))
+
+
+@dataclass(frozen=True)
+class Synchronization:
+    """Sync quotient q: Occ ->> G, poset edges, waits, visibility, and page retirements."""
+
+    group: Mapping[Occ, SyncGroup]
+    quotient_dag: tuple[tuple[SyncGroup, SyncGroup], ...] = ()
+    waits: tuple[tuple[Occ, SyncGroup], ...] = ()
+    scope: Mapping[SyncGroup, VisibilityScope] = field(default_factory=dict)
+    retire_after: tuple[tuple[tuple[str, int], SyncGroup], ...] = ()
+
+    def fiber_cardinality(self, g: SyncGroup) -> int:
+        return sum(1 for grp in self.group.values() if grp == g)
+
+
+@dataclass(frozen=True)
+class ScheduledTileMorphism:
+    morphism: TileMorphism
+    placement: Placement
+    traversal: Traversal
+    sync: Synchronization
+    occ_deps: tuple[tuple[Occ, Occ], ...] = ()
+
+
+# ---------------------------------------------------------------------------
+# Composition & Algebraic Law Verification
+# ---------------------------------------------------------------------------
+
+
+def compose_tile_morphisms(f1: TileMorphism, f2: TileMorphism, *, name: str | None = None) -> TileMorphism:
+    """Functorial composition F2 o F1 preserving causality, multiplicity, and effects."""
+    seam_ports = set(f1.cod.spaces.keys()) & set(f2.dom.spaces.keys())
+    if seam_ports != set(f2.dom.spaces.keys()):
+        missing = sorted(set(f2.dom.spaces.keys()) - seam_ports)
+        raise TileMorphismError(f"Port mismatch composing {f1.name!r} -> {f2.name!r}: missing {missing!r}")
+    for port in seam_ports:
+        sp1, sp2 = f1.cod.spaces[port], f2.dom.spaces[port]
+        if sp1.axes != sp2.axes or sp1.strata_extents != sp2.strata_extents or sp1.tile_shape != sp2.tile_shape:
+            raise TileMorphismError(f"TileIndexSpace mismatch at seam port {port!r}")
+    for key in f2.dom.all_keys():
+        s1, s2 = f1.cod.state_of(key), f2.dom.state_of(key)
+        if s1.frame != s2.frame or s1.codec != s2.codec:
+            raise TileMorphismError(f"TileFiberState mismatch at seam key {key!r}: {s1} vs {s2}")
+
+    # Preserve internal producer keys so shared consumers and double-read multiplicities remain exact.
+    merged_fibers: dict[Key, Fiber[Any]] = dict(f1.fibers)
+    for k, fib in f2.fibers.items():
+        if k in merged_fibers:
+            raise TileMorphismError(f"Duplicate output/internal key {k!r} in composition {f1.name!r} -> {f2.name!r}")
+        merged_fibers[k] = fib
+    internal = tuple(dict.fromkeys((*f1.internal_keys, *f1.cod.all_keys(), *f2.internal_keys)))
+    return TileMorphism(
+        name=name or f"({f2.name} o {f1.name})",
+        dom=f1.dom,
+        cod=f2.cod,
+        fibers=merged_fibers,
+        internal_keys=internal,
+        effects=f1.effects.compose(f2.effects),
+    )
+
+
+def verify_zero_copy_swizzle_compatibility(
+    prod_layout: LayoutMorphism,
+    cons_layout: LayoutMorphism,
+    sample_coords: Sequence[Coord],
+    reindex: Callable[[Coord], Coord] | None = None,
+) -> bool:
+    """Law: addr_cons(j) == addr_prod(r(j)) for every valid lane coordinate j."""
+    fn = reindex or (lambda c: c)
+    return all(cons_layout.physical_byte_offset(c) == prod_layout.physical_byte_offset(fn(c)) for c in sample_coords)
+
+
+def _is_acyclic(edges: Sequence[tuple[Any, Any]]) -> bool:
+    adj: dict[Any, list[Any]] = {}
+    indeg: dict[Any, int] = {}
+    for u, v in edges:
+        if u == v:
+            return False
+        adj.setdefault(u, []).append(v)
+        indeg.setdefault(u, 0)
+        indeg[v] = indeg.get(v, 0) + 1
+    q = deque(n for n, d in indeg.items() if d == 0)
+    visited = 0
+    while q:
+        cur = q.popleft()
+        visited += 1
+        for nxt in adj.get(cur, ()):
+            indeg[nxt] -= 1
+            if indeg[nxt] == 0:
+                q.append(nxt)
+    return visited == len(indeg)
+
+
+def verify_scheduled_tile_morphism(sched: ScheduledTileMorphism) -> None:
+    """Verify all six load-bearing algebraic laws on a ScheduledTileMorphism."""
+    m, loc, sigma, sync = sched.morphism, sched.placement, sched.traversal, sched.sync
+    occs = set(loc.at.keys())
+
+    # 1. Traversal bijection sigma: I -> range(|I|)
+    if set(sigma.rank.keys()) != occs:
+        raise TileMorphismError("Traversal sigma domain does not match realized occurrence set")
+    ranks = sorted(sigma.rank.values())
+    if ranks != list(range(len(occs))):
+        raise TileMorphismError("Traversal sigma is not a bijection onto range(|I|)")
+
+    # 2. Causal monotonicity per locus & 4. Cross-engine quotient separation
+    q_edges = set(sync.quotient_dag)
+    # Transitive reachability in quotient_dag
+    q_adj: dict[SyncGroup, set[SyncGroup]] = {}
+    for ga, gb in q_edges:
+        q_adj.setdefault(ga, set()).add(gb)
+
+    def _q_reaches(src_g: SyncGroup, dst_g: SyncGroup) -> bool:
+        if src_g == dst_g:
+            return False
+        seen = {src_g}
+        dq = deque([src_g])
+        while dq:
+            cur = dq.popleft()
+            for nxt in q_adj.get(cur, ()):
+                if nxt == dst_g:
+                    return True
+                if nxt not in seen:
+                    seen.add(nxt)
+                    dq.append(nxt)
+        return False
+
+    for a, b in sched.occ_deps:
+        if a not in occs or b not in occs:
+            raise TileMorphismError(f"Dependency references unknown occurrence: {(a, b)!r}")
+        la, lb = loc.at[a], loc.at[b]
+        if la == lb and sigma.rank[a] >= sigma.rank[b]:
+            raise TileMorphismError(f"Causal monotonicity violated on {la}: sigma({a})={sigma.rank[a]} >= sigma({b})={sigma.rank[b]}")
+        if la.engine != lb.engine or la.node_id != lb.node_id or la.device_id != lb.device_id:
+            ga_opt, gb_opt = sync.group.get(a), sync.group.get(b)
+            if ga_opt is None or gb_opt is None or not _q_reaches(ga_opt, gb_opt):
+                raise TileMorphismError(f"Cross-engine/rank dependency {a!r} -> {b!r} not separated in quotient DAG")
+
+    # 3. Monoid-class fiber well-formedness & interior-hop codec homomorphism
+    for key, rhg in loc.routes.items():
+        for fv in rhg.fold_vertices:
+            mp = classify_monoid_algebra(fv.monoid.combine_ir)
+            if not is_homomorphic_for_monoid(fv.state.codec, mp.canonical_name):
+                raise TileMorphismError(
+                    f"Interior fold vertex at {fv.locus} for {key!r} violates codec-monoid homomorphism "
+                    f"({fv.state.codec.label()} vs {mp.canonical_name})"
+                )
+            if fv.monoid.requires_contiguous_intervals and len(fv.input_intervals) >= 2:
+                for iv_a, iv_b in zip(fv.input_intervals, fv.input_intervals[1:]):
+                    if iv_a[1] != iv_b[0]:
+                        raise TileMorphismError(
+                            f"C2 interval fold at {fv.locus} for {key!r} combines non-adjacent intervals {iv_a} and {iv_b}"
+                        )
+
+    # 5. Acyclicity of combined wait + quotient + allocation-reuse graph
+    graph_edges: list[tuple[Any, Any]] = [(("G", ga), ("G", gb)) for ga, gb in sync.quotient_dag]
+    for occ, grp in sync.group.items():
+        graph_edges.append((("O", occ), ("G", grp)))
+    for occ, wait_grp in sync.waits:
+        graph_edges.append((("G", wait_grp), ("O", occ)))
+    for occ_a, occ_b in sched.occ_deps:
+        graph_edges.append((("O", occ_a), ("O", occ_b)))
+    # Resource reuse: any occurrence allocated to region (id, ver + 1) waits on retire_after((id, ver))
+    by_reg_ver: dict[tuple[str, int], list[Occ]] = {}
+    for occ, reg in loc.allocation.items():
+        by_reg_ver.setdefault((reg.region_id, reg.version), []).append(occ)
+    for (rid, ver), ret_grp in sync.retire_after:
+        for nxt_occ in by_reg_ver.get((rid, ver + 1), ()):
+            graph_edges.append((("G", ret_grp), ("O", nxt_occ)))
+    if not _is_acyclic(graph_edges):
+        raise TileMorphismError(f"Synchronization/retirement cycle detected in ScheduledTileMorphism {m.name!r}")
+
+
+# ---------------------------------------------------------------------------
+# Joint Lexicographic Swizzle-Quotient Traversal & Exact Projections
+# ---------------------------------------------------------------------------
+
+
+def _hilbert_2d_index(x: int, y: int, order: int) -> int:
+    """Exact 2D Hilbert curve index for coordinates in [0, 2^order)^2."""
+    d, s = 0, 1 << max(0, order - 1)
+    cx, cy = int(x), int(y)
+    while s > 0:
+        rx = 1 if (cx & s) else 0
+        ry = 1 if (cy & s) else 0
+        d += s * s * ((3 * rx) ^ ry)
+        if ry == 0:
+            if rx == 1:
+                cx = (s - 1) - cx
+                cy = (s - 1) - cy
+            cx, cy = cy, cx
+        s >>= 1
+    return d
+
+
+def build_lex_swizzled_traversal(
+    occs: Sequence[Occ],
+    *,
+    fission_epoch: Callable[[Occ], int],
+    quotient: Mapping[Occ, SyncGroup],
+    tile_xy: Callable[[Occ], tuple[int, int]],
+    k_order: Callable[[Occ], int] | None = None,
+    issue_of: Callable[[Occ], tuple[EngineKind, int]] | None = None,
+) -> Traversal:
+    """Build causal bijection sigma = rank(phi_cache, q, hilbert_2d_within_fiber, k_order).
+
+    - When |G| == 1 (local GEMM), reduces to full-grid 2D Hilbert L2/SLC swizzle.
+    - When |G| > 1 (distributed release), swizzles 2D tiles strictly INSIDE each release
+      fiber q^{-1}(g) so epoch g=0 completes in O(|I|/|G|) without release starvation.
+    - Leading fission_epoch phi_cache lowers cache-bounded outer fission directly into sigma.
+    """
+    k_fn = k_order or (lambda _o: 0)
+    # Normalize per-fiber local coordinates for tight Hilbert order inside each q-fiber
+    min_xy: dict[SyncGroup | None, tuple[int, int]] = {}
+    max_xy: dict[SyncGroup | None, tuple[int, int]] = {}
+    for o in occs:
+        g = quotient.get(o)
+        x, y = tile_xy(o)
+        if g not in min_xy:
+            min_xy[g] = (x, y)
+            max_xy[g] = (x, y)
+        else:
+            min_xy[g] = (min(min_xy[g][0], x), min(min_xy[g][1], y))
+            max_xy[g] = (max(max_xy[g][0], x), max(max_xy[g][1], y))
+    fiber_ord: dict[SyncGroup | None, int] = {}
+    for g, (x0, y0) in min_xy.items():
+        span = max(1, max_xy[g][0] - x0 + 1, max_xy[g][1] - y0 + 1)
+        fiber_ord[g] = max(1, int(math.ceil(math.log2(span))))
+
+    def _sort_key(o: Occ) -> tuple[Any, ...]:
+        g = quotient.get(o)
+        x, y = tile_xy(o)
+        x0, y0 = min_xy[g]
+        g_key = (g[0].value, g[1], g[2], g[3]) if g is not None else ("", 0, 0, 0)
+        return (int(fission_epoch(o)), g_key, _hilbert_2d_index(x - x0, y - y0, fiber_ord[g]), int(k_fn(o)), o)
+
+    ordered = sorted(occs, key=_sort_key)
+    rank = {o: idx for idx, o in enumerate(ordered)}
+    issue = {o: issue_of(o) for o in ordered} if issue_of is not None else {}
+    return Traversal(rank=rank, issue=issue)
+
+
+def solve_quotient_blocks_2d(
+    m_tiles: int,
+    n_tiles: int,
+    *,
+    target_groups: int,
+    prefer_axis: Literal["auto", "row", "col", "2d"] = "auto",
+) -> tuple[int, int, Callable[[int, int], int]]:
+    """General 2D tile-block quotient q: [0, m_tiles) x [0, n_tiles) ->> [0, G).
+
+    Exact projections:
+    - prefer_axis='row' -> 1D row strips (never collapses on n_tiles == 1).
+    - prefer_axis='col' -> 1D col strips (works even when m_tiles == 1!).
+    - prefer_axis='2d' / 'auto' -> balanced 2D blocks minimizing perimeter / L2 miss rate.
+    """
+    mt, nt = max(1, int(m_tiles)), max(1, int(n_tiles))
+    g_req = max(1, min(int(target_groups), mt * nt))
+    if prefer_axis == "row":
+        gm, gn = min(g_req, mt), 1
+    elif prefer_axis == "col":
+        gm, gn = 1, min(g_req, nt)
+    else:
+        best: tuple[float, int, int] | None = None
+        for cand_m in range(1, min(g_req, mt) + 1):
+            cand_n = max(1, min(nt, g_req // cand_m))
+            prod = cand_m * cand_n
+            if prod <= 0:
+                continue
+            # Prefer hitting target group count while keeping block aspect ratio close to square
+            bm, bn = mt / cand_m, nt / cand_n
+            score = abs(prod - g_req) * 100.0 + (bm + bn)
+            if best is None or score < best[0]:
+                best = (score, cand_m, cand_n)
+        _, gm, gn = best or (0.0, 1, 1)
+    sm = max(1, (mt + gm - 1) // gm)
+    sn = max(1, (nt + gn - 1) // gn)
+
+    def _q(tm: int, tn: int) -> int:
+        return min(gm - 1, max(0, tm) // sm) * gn + min(gn - 1, max(0, tn) // sn)
+
+    return gm, gn, _q
+
+
+__all__ = [
+    "Coord", "DistributedTileSet", "EngineKind", "Fiber", "FoldVertex", "Hop",
+    "Key", "Locus", "MemSpace", "MonoidSpecLaw", "Occ", "OccPhase", "PhysicalRegion",
+    "Placement", "RegionEffects", "RoutingHypergraph", "ScheduledTileMorphism",
+    "SyncGroup", "Synchronization", "Term", "TileFiberState", "TileIndexSpace",
+    "TileMorphism", "TileMorphismError", "Traversal", "VisibilityScope",
+    "build_lex_swizzled_traversal", "compose_tile_morphisms", "solve_quotient_blocks_2d",
+    "verify_scheduled_tile_morphism", "verify_zero_copy_swizzle_compatibility",
+]

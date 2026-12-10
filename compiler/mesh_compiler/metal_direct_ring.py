@@ -1038,10 +1038,26 @@ def _emit_cfg_epoch_ir(fields: Sequence[tuple[int, str]]) -> str:
     return "\n".join(lines + ["  %eplo64 = zext i32 %ep_lo to i64", "  %ephi64 = zext i32 %ep_hi to i64", "  %ephish = shl nuw i64 %ephi64, 32", "  %exp_ep = or i64 %eplo64, %ephish"]) + "\n"
 
 
-def _emit_coherent_poll_ir(ptr: str, bits: int, target: str, entry_lbl: str, done_lbl: str, pfx: str, *, bounded: bool = True) -> str:
-    del bounded
+def _emit_coherent_poll_ir(
+    ptr: str,
+    bits: int,
+    target: str,
+    entry_lbl: str,
+    done_lbl: str,
+    pfx: str,
+    *,
+    bounded: bool = True,
+    timeout_lbl: str | None = None,
+) -> str:
     ty = f"i{bits}"
-    st_br = f"  %{pfx}_m = icmp ult i32 %{pfx}_sn, 33554432\n  br i1 %{pfx}_m, label %{pfx}_h, label %{done_lbl}\n"
+    spin_cap = 33554432 if bounded else 268435456
+    on_timeout = timeout_lbl if timeout_lbl is not None else f"{pfx}_timeout"
+    timeout_blk = (
+        ""
+        if timeout_lbl is not None
+        else f"{pfx}_timeout:\n  call void @air.atomic.fence(i32 1, i32 5, i32 3) #9\n  br label %{done_lbl}\n"
+    )
+    st_br = f"  %{pfx}_m = icmp ult i32 %{pfx}_sn, {spin_cap}\n  br i1 %{pfx}_m, label %{pfx}_h, label %{on_timeout}\n"
     return (
         f"  br label %{pfx}_h\n{pfx}_h:\n"
         f"  %{pfx}_sp = phi i32 [ 0, %{entry_lbl} ], [ %{pfx}_sn, %{pfx}_st ]\n"
@@ -1051,19 +1067,36 @@ def _emit_coherent_poll_ir(ptr: str, bits: int, target: str, entry_lbl: str, don
         f"  %{pfx}_am = and i32 %{pfx}_sp, 15\n  %{pfx}_af = icmp eq i32 %{pfx}_am, 0\n"
         f"  br i1 %{pfx}_af, label %{pfx}_fn, label %{pfx}_st\n{pfx}_fn:\n"
         f"  call void @air.atomic.fence(i32 1, i32 5, i32 3) #9\n  br label %{pfx}_st\n{pfx}_st:\n"
-        f"  %{pfx}_sn = add nuw i32 %{pfx}_sp, 1\n{st_br}"
+        f"  %{pfx}_sn = add nuw i32 %{pfx}_sp, 1\n{st_br}{timeout_blk}"
     )
 
 
-def _emit_trailer_spin_ir(*, mode: str, bounded: bool, barrier_order: str = "wg_then_fence", wait_local_done: bool = False) -> str:
+def _emit_trailer_spin_ir(
+    *,
+    mode: str,
+    bounded: bool,
+    barrier_order: str = "wg_then_fence",
+    wait_local_done: bool = False,
+    timeout_flag_sym: str | None = None,
+) -> str:
+    to_init = ""
+    to_lbl: str | None = None
+    to_blk = ""
+    to_chk = ""
+    if timeout_flag_sym is not None:
+        to_lbl = "aw_timeout"
+        to_init = f"  %to_z = icmp eq i32 %tid, 0\n  br i1 %to_z, label %to_clr, label %to_go\nto_clr:\n  store i32 0, i32 addrspace(3)* {timeout_flag_sym}, align 4\n  br label %to_go\nto_go:\n"
+        to_blk = f"aw_timeout:\n  store i32 1, i32 addrspace(3)* {timeout_flag_sym}, align 4\n  br label %aw_sync\n"
+        to_chk = f"  %to_v = load i32, i32 addrspace(3)* {timeout_flag_sym}, align 4\n  %to_bad = icmp ne i32 %to_v, 0\n  br i1 %to_bad, label %aw_abort, label %aw_ok\naw_abort:\n  ret void\naw_ok:\n"
+    init_entry = "to_go" if timeout_flag_sym is not None else "entry"
     loc_spin = ""
     if wait_local_done:
         if mode == "row_range":
             loc_spin = (
                 "  %ld_is0 = icmp eq i32 %tid, 0\n  br i1 %ld_is0, label %ld_h0, label %ld_end\nld_h0:\n"
-                "  %ld_s = phi i32 [ 0, %entry ], [ %ld_s_nxt, %ld_nx ]\n  %ld_ok = icmp ult i32 %ld_s, %n_st\n  br i1 %ld_ok, label %ld_b, label %ld_end\nld_b:\n"
+                f"  %ld_s = phi i32 [ 0, %{init_entry} ], [ %ld_s_nxt, %ld_nx ]\n  %ld_ok = icmp ult i32 %ld_s, %n_st\n  br i1 %ld_ok, label %ld_b, label %ld_end\nld_b:\n"
                 "  %ld_s64 = zext i32 %ld_s to i64\n  %ld_off = shl nuw i64 %ld_s64, 4\n  %ld_go = add nuw i64 %ld_off, 2\n"
-                f"  %ld_p = getelementptr inbounds i32, i32 addrspace(1)* %LOCAL_DONE, i64 %ld_go\n{_emit_coherent_poll_ir('%ld_p', 32, '%loc_gen', 'ld_b', 'ld_nx', 'ld')}"
+                f"  %ld_p = getelementptr inbounds i32, i32 addrspace(1)* %LOCAL_DONE, i64 %ld_go\n{_emit_coherent_poll_ir('%ld_p', 32, '%loc_gen', 'ld_b', 'ld_nx', 'ld', bounded=bounded, timeout_lbl=to_lbl)}"
                 "ld_nx:\n  %ld_s_nxt = add nuw i32 %ld_s, 1\n  br label %ld_h0\nld_end:\n"
             )
         else:
@@ -1072,9 +1105,9 @@ def _emit_trailer_spin_ir(*, mode: str, bounded: bool, barrier_order: str = "wg_
                 "  %ld_pps_ok = icmp ugt i32 %pps, 0\n  %ld_pps = select i1 %ld_pps_ok, i32 %pps, i32 1\n"
                 "  %ld_sid = udiv i32 %group, %ld_pps\n  %ld_s64 = zext i32 %ld_sid to i64\n"
                 "  %ld_off = shl nuw i64 %ld_s64, 4\n  %ld_goff = add nuw i64 %ld_off, 2\n"
-                f"  %ld_p = getelementptr inbounds i32, i32 addrspace(1)* %LOCAL_DONE, i64 %ld_goff\n{_emit_coherent_poll_ir('%ld_p', 32, '%loc_gen', 'ld_go', 'ld_end', 'ld')}ld_end:\n"
+                f"  %ld_p = getelementptr inbounds i32, i32 addrspace(1)* %LOCAL_DONE, i64 %ld_goff\n{_emit_coherent_poll_ir('%ld_p', 32, '%loc_gen', 'ld_go', 'ld_end', 'ld', bounded=bounded, timeout_lbl=to_lbl)}ld_end:\n"
             )
-    pre_lbl = "ld_end" if wait_local_done else "entry"
+    pre_lbl = "ld_end" if wait_local_done else init_entry
     if mode in ("all_peers", "gather_peer", "row_range"):
         p_var, g_var = ("%ap", "%ag" if mode == "row_range" else "%group") if mode != "gather_peer" else ("%p_idx", "%pg_in")
         if mode == "row_range":
@@ -1086,14 +1119,14 @@ def _emit_trailer_spin_ir(*, mode: str, bounded: bool, barrier_order: str = "wg_
         else:
             pre = "  %is0 = icmp eq i32 %tid, 0\n  %need_aw = xor i1 %is_self, true\n  %do_aw = and i1 %is0, %need_aw\n  br i1 %do_aw, label %aw_b, label %aw_sync\n"
             done_blk = "aw_done:\n  br label %aw_sync\n"
-        hdr = f"{loc_spin}{pre}aw_b:\n  %ps_base = mul nuw i32 {p_var}, %sh_pg\n  %ps_idx = add nuw i32 %ps_base, {g_var}\n  %ps64 = zext i32 %ps_idx to i64\n  %psp = getelementptr inbounds i32, i32 addrspace(1)* %PAGE_SLOT, i64 %ps64\n  %sl_id = load i32, i32 addrspace(1)* %psp, align 4\n  %pm = mul nuw i32 {p_var}, %spp\n  %tslot = add nuw i32 %pm, %sl_id\n  %ts64 = zext i32 %tslot to i64\n"
+        hdr = f"{to_init}{loc_spin}{pre}aw_b:\n  %ps_base = mul nuw i32 {p_var}, %sh_pg\n  %ps_idx = add nuw i32 %ps_base, {g_var}\n  %ps64 = zext i32 %ps_idx to i64\n  %psp = getelementptr inbounds i32, i32 addrspace(1)* %PAGE_SLOT, i64 %ps64\n  %sl_id = load i32, i32 addrspace(1)* %psp, align 4\n  %pm = mul nuw i32 {p_var}, %spp\n  %tslot = add nuw i32 %pm, %sl_id\n  %ts64 = zext i32 %tslot to i64\n"
     else:
-        hdr = f"{loc_spin}  %is0 = icmp eq i32 %tid, 0\n  br i1 %is0, label %aw_b, label %aw_sync\naw_b:\n  %ps64 = zext i32 %group to i64\n  %psp = getelementptr inbounds i32, i32 addrspace(1)* %PAGE_SLOT, i64 %ps64\n  %sl_id = load i32, i32 addrspace(1)* %psp, align 4\n  %ts64 = zext i32 %sl_id to i64\n"
+        hdr = f"{to_init}{loc_spin}  %is0 = icmp eq i32 %tid, 0\n  br i1 %is0, label %aw_b, label %aw_sync\naw_b:\n  %ps64 = zext i32 %group to i64\n  %psp = getelementptr inbounds i32, i32 addrspace(1)* %PAGE_SLOT, i64 %ps64\n  %sl_id = load i32, i32 addrspace(1)* %psp, align 4\n  %ts64 = zext i32 %sl_id to i64\n"
         done_blk = "aw_done:\n  br label %aw_sync\n"
     bar = "  call void @air.atomic.fence(i32 1, i32 5, i32 3) #9\n  call void @air.wg.barrier(i32 1, i32 2) #15\n" if barrier_order == "fence_then_wg" else "  call void @air.wg.barrier(i32 2, i32 1) #15\n  call void @air.atomic.fence(i32 1, i32 5, i32 3) #9\n"
     return (
         f"{hdr}  %tq64 = shl nuw i64 %ts64, 3\n  %tp = getelementptr inbounds i64, i64 addrspace(1)* %RX_TRAILERS, i64 %tq64\n"
-        f"{_emit_coherent_poll_ir('%tp', 64, '%exp_ep', 'aw_b', 'aw_done', 'sp', bounded=bounded)}{done_blk}aw_sync:\n{bar}"
+        f"{_emit_coherent_poll_ir('%tp', 64, '%exp_ep', 'aw_b', 'aw_done', 'sp', bounded=bounded, timeout_lbl=to_lbl)}{done_blk}{to_blk}aw_sync:\n{bar}{to_chk}"
     )
 
 
@@ -1204,17 +1237,19 @@ def _emit_fused_crossing_sum_norm_ir(
         "  %pg_start = lshr i32 %rb0, 12\n  %pg_last = lshr i32 %rb1, 12\n  %pg_end_r = add nuw i32 %pg_last, 1\n"
         "  %pg_c = icmp ult i32 %pg_end_r, %sh_pg\n  %pg_end = select i1 %pg_c, i32 %pg_end_r, i32 %sh_pg\n"
     )
-    spin_ir = _emit_trailer_spin_ir(mode="row_range", bounded=True, barrier_order="fence_then_wg", wait_local_done=wait_local_done)
+    to_sym = f"@{fold_name}_aw_to"
+    spin_ir = _emit_trailer_spin_ir(mode="row_range", bounded=True, barrier_order="fence_then_wg", wait_local_done=wait_local_done, timeout_flag_sym=to_sym)
     return (
         f"\n{sm_row} = internal addrspace(3) global [{cols} x {out_ty}] undef, align 16\n"
         f"{sm_sq} = internal addrspace(3) global [8 x float] undef, align 16\n"
+        f"{to_sym} = internal addrspace(3) global i32 undef, align 4\n"
         f"define void @{fold_name}({', '.join(f_params)}) local_unnamed_addr #0 {{\nentry:\n"
         f"{_emit_cfg_epoch_ir(((2, 'tot_el'), (3, 'n_peers'), (4, 'spp'), (5, 'sh_pg'), (10, 'loc_gen'), (11, 'n_st')))}"
         f"  %n_st_gt1 = icmp ugt i32 %n_st, 1\n{cs_setup}{row_pg_ir}{spin_ir}"
         f"  %loc_el = bitcast i64 addrspace(1)* %LOCAL_IN to {out_ty} addrspace(1)*\n"
         + ("" if multi_peer else f"  %rx0_el = bitcast i64 addrspace(1)* %RX_DATA_0 to {out_ty} addrspace(1)*\n")
         + f"  %row64 = zext i32 %group to i64\n  %row_el_base = mul nuw i64 %row64, {cols}\n  br label %p1_h\np1_h:\n"
-        f"  %c = phi i32 [ %tid, %aw_sync ], [ %c_n, %p1_l ]\n  %sq = phi float [ 0.000000e+00, %aw_sync ], [ %sq_n, %p1_l ]\n"
+        f"  %c = phi i32 [ %tid, %aw_ok ], [ %c_n, %p1_l ]\n  %sq = phi float [ 0.000000e+00, %aw_ok ], [ %sq_n, %p1_l ]\n"
         f"  %c_ok = icmp ult i32 %c, {cols}\n  br i1 %c_ok, label %p1_b, label %p1_x\np1_b:\n"
         f"  %c64 = zext i32 %c to i64\n  %out_idx = add nuw i64 %row_el_base, %c64\n{loc_elem}{loc_ld}{rx_ld}{res_ir}{res_st}{sm_st}"
         "  %vsq = fmul fast float %val_f, %val_f\n  %sq_n = fadd fast float %sq, %vsq\n  br label %p1_l\np1_l:\n"
@@ -1378,11 +1413,13 @@ def compile_mesh0_aot_collective_metallib(
                 rx_ptr_setup = ""
             out_ptr_setup, out_write_ir = ((_emit_page_i8_ptr("%OUT", "%pg_qoff", "out")[0], _emit_codec_page_op_ir(wc, "encode", "%out_p8", "%b", "cpk", in_pair=("%sum0", "%sum1"), coherent=True)) if chain_pub else ("", _comp_exit("%sum0", "%sum1")))
             cfg_fields = ((2, "tot_el"), (3, "n_peers"), (4, "spp"), (5, "sh_pg"), (8, "pps"), (9, "bps")) + (((10, "loc_gen"),) if wait_local_done else ())
-            cfg_ir, spin_ir = _emit_cfg_epoch_ir(cfg_fields), _emit_trailer_spin_ir(mode="all_peers", bounded=False, barrier_order="fence_then_wg", wait_local_done=wait_local_done)
+            to_sym_c = f"@{fold_name}_aw_to"
+            cfg_ir, spin_ir = _emit_cfg_epoch_ir(cfg_fields), _emit_trailer_spin_ir(mode="all_peers", bounded=False, barrier_order="fence_then_wg", wait_local_done=wait_local_done, timeout_flag_sym=to_sym_c)
             ptr_setup = f"  %pg_qoff = shl nuw i64 %pg64, 9\n  %pg_boff = shl nuw i64 %pg64, 12\n{loc_ir}{rx_ptr_setup}{out_ptr_setup}"
             blk_body = f"{loc_init_ir}  br label %loc_dn\nloc_dn:\n{peer_fold_ir}{out_write_ir}"
         else:
-            cfg_ir, spin_ir = _emit_cfg_epoch_ir(((2, "tot_el"), (8, "pps"), (9, "bps"))), _emit_trailer_spin_ir(mode="single_rx", bounded=False, barrier_order="fence_then_wg")
+            to_sym_c = f"@{fold_name}_aw_to"
+            cfg_ir, spin_ir = _emit_cfg_epoch_ir(((2, "tot_el"), (8, "pps"), (9, "bps"))), _emit_trailer_spin_ir(mode="single_rx", bounded=False, barrier_order="fence_then_wg", timeout_flag_sym=to_sym_c)
             if multi_peer:
                 va_ir, rx0_p8 = _emit_peer_va_ptr(None, "%pg_boff", "i8", "srx")
                 ptr_setup = f"  %pg_boff = shl nuw i64 %pg64, 12\n{va_ir}"
@@ -1402,7 +1439,7 @@ def compile_mesh0_aot_collective_metallib(
             f"  %tot_el64 = select i1 %use_sl, i64 %s_elim, i64 %tot_el_r\n"
         )
         pre_ir = f"{rad_hoist_ir}{cfg_ir}{spin_ir}  %pg64 = zext i32 %group to i64\n{strip_map_ir}{ptr_setup}"
-        ir_fold, fold_threads = _emit_compressed_blk_kernel(fold_name, ", ".join(f_params), pre_ir, blk_body, bpp, "aw_sync", chain_ir), 256
+        ir_fold, fold_threads = f"\n{to_sym_c} = internal addrspace(3) global i32 undef, align 4\n" + _emit_compressed_blk_kernel(fold_name, ", ".join(f_params), pre_ir, blk_body, bpp, "aw_ok", chain_ir), 256
     else:
         sp_kick, ir_kick = _emit_stage_kick_ir(kick_name, sharded_tx=sharded_tx, sync_contract=sync_contract)
         f_args, f_params = _emit_fold_abi_signature(out_ty, local_cached=local_cached, multi_peer=multi_peer, chain_pub=chain_pub, wait_local_done=wait_local_done, fuse_residual=eff_fuse_res, fuse_rmsnorm=eff_fuse_norm, has_res_out=eff_res_out)
@@ -1449,16 +1486,20 @@ def compile_mesh0_aot_collective_metallib(
                 f"  %cs_sp_el = mul nuw i64 %cs_w64, {int(eff_cs_rows)}\n"
                 if eff_cs_rows > 1 else ""
             )
+            to_sym_u = f"@{fold_name}_aw_to"
             ir_fold = (
+                f"\n{to_sym_u} = internal addrspace(3) global i32 undef, align 4\n"
                 f"\ndefine void @{fold_name}({', '.join(f_params)}) local_unnamed_addr #0 {{\nentry:\n"
-                f"{_emit_cfg_epoch_ir(cfg_fields_u)}{_emit_trailer_spin_ir(mode='all_peers', bounded=True, wait_local_done=wait_local_done)}"
+                f"{_emit_cfg_epoch_ir(cfg_fields_u)}{_emit_trailer_spin_ir(mode='all_peers', bounded=True, wait_local_done=wait_local_done, timeout_flag_sym=to_sym_u)}"
                 f"{cs_pre}  %fpg64 = zext i32 %group to i64\n  %fpg_qw = shl nuw i64 %fpg64, 9\n  %tel64 = zext i32 %tot_el to i64\n  br label %fl_h\n"
-                "fl_h:\n  %it = phi i32 [ 0, %aw_sync ], [ %it_n, %fl_l ]\n  %it_ok = icmp ult i32 %it, 16\n  br i1 %it_ok, label %fl_b, label %fl_x\n"
+                "fl_h:\n  %it = phi i32 [ 0, %aw_ok ], [ %it_n, %fl_l ]\n  %it_ok = icmp ult i32 %it, 16\n  br i1 %it_ok, label %fl_b, label %fl_x\n"
                 f"fl_b:\n  %fi5 = shl nuw i32 %it, 5\n  %fqin = or i32 %fi5, %tid\n  %fq64 = zext i32 %fqin to i64\n  %lqw = add nuw i64 %fpg_qw, %fq64\n{init_ld_ir}{fold_body}  %eb = shl nuw i64 %lqw, {1 if is_f32 else 2}\n{stores_ir}\n  br label %fl_l\nfl_l:\n  %it_n = add nuw i32 %it, 1\n  br label %fl_h\nfl_x:\n{chain_ir}  ret void\n}}\n"
             )
             fold_threads = 32
         elif await_mode == "gather":
+            to_sym_g = f"@{fold_name}_aw_to"
             ir_fold = (
+                f"\n{to_sym_g} = internal addrspace(3) global i32 undef, align 4\n"
                 f"\ndefine void @{fold_name}({', '.join(f_params)}) local_unnamed_addr #0 {{\nentry:\n{_emit_cfg_epoch_ir(((4, 'spp'), (5, 'sh_pg'), (6, 'tot_b'), (7, 'self_r')))}"
                 "  %g4 = shl nuw i32 %group, 2\n  %ge0 = add nuw i32 %g4, 16\n  %ge1 = add nuw i32 %ge0, 1\n  %ge2 = add nuw i32 %ge0, 2\n  %ge3 = add nuw i32 %ge0, 3\n"
                 "  %ge0_64 = zext i32 %ge0 to i64\n  %ge1_64 = zext i32 %ge1 to i64\n  %ge2_64 = zext i32 %ge2 to i64\n  %ge3_64 = zext i32 %ge3 to i64\n"
@@ -1467,15 +1508,17 @@ def compile_mesh0_aot_collective_metallib(
                 "  %bop = getelementptr inbounds i32, i32 addrspace(1)* %CFG, i64 %ge2_64\n  %rank_boff = load i32, i32 addrspace(1)* %bop, align 4\n"
                 "  %blp = getelementptr inbounds i32, i32 addrspace(1)* %CFG, i64 %ge3_64\n  %rank_blen = load i32, i32 addrspace(1)* %blp, align 4\n"
                 "  %is_self = icmp eq i32 %p_idx, -1\n"
-                f"{_emit_trailer_spin_ir(mode='gather_peer', bounded=True)}  %bo_bl = or i32 %rank_boff, %rank_blen\n  %sh_m8 = and i32 %bo_bl, 7\n  %use_64 = icmp eq i32 %sh_m8, 0\n  %pgi64_c = zext i32 %pg_in to i64\n  br i1 %use_64, label %cp64_init, label %cp16_init\n"
+                f"{_emit_trailer_spin_ir(mode='gather_peer', bounded=True, timeout_flag_sym=to_sym_g)}  %bo_bl = or i32 %rank_boff, %rank_blen\n  %sh_m8 = and i32 %bo_bl, 7\n  %use_64 = icmp eq i32 %sh_m8, 0\n  %pgi64_c = zext i32 %pg_in to i64\n  br i1 %use_64, label %cp64_init, label %cp16_init\n"
                 f"{_emit_dual_width_copy_ir(out_ty=out_ty, is_gather=True, is_rx=False, local_cached=local_cached, multi_peer=multi_peer, chain_pub=chain_pub)}done_all:\n{chain_ir}  ret void\n}}\n"
             )
             fold_threads = 32
         else:
             is_rx = await_mode == "copy_rx"
-            aw_sec = _emit_trailer_spin_ir(mode="single_rx", bounded=True) if is_rx else "  br label %aw_sync\naw_sync:\n"
+            to_sym_r = f"@{fold_name}_aw_to"
+            to_decl_r = f"\n{to_sym_r} = internal addrspace(3) global i32 undef, align 4\n" if is_rx else ""
+            aw_sec = _emit_trailer_spin_ir(mode="single_rx", bounded=True, timeout_flag_sym=to_sym_r) if is_rx else "  br label %aw_sync\naw_sync:\n"
             ir_fold = (
-                f"\ndefine void @{fold_name}({', '.join(f_params)}) local_unnamed_addr #0 {{\nentry:\n{_emit_cfg_epoch_ir(((6, 'tot_b'),))}{aw_sec}"
+                f"{to_decl_r}\ndefine void @{fold_name}({', '.join(f_params)}) local_unnamed_addr #0 {{\nentry:\n{_emit_cfg_epoch_ir(((6, 'tot_b'),))}{aw_sec}"
                 "  %bm8 = and i32 %tot_b, 7\n  %use_64 = icmp eq i32 %bm8, 0\n  %fpg64 = zext i32 %group to i64\n  br i1 %use_64, label %cp64_init, label %cp16_init\n"
                 f"{_emit_dual_width_copy_ir(out_ty=out_ty, is_gather=False, is_rx=is_rx, local_cached=local_cached, multi_peer=False, chain_pub=chain_pub)}done_all:\n{chain_ir}  ret void\n}}\n"
             )

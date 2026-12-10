@@ -155,14 +155,22 @@ def open_execution_receipt(solved: Any, consumer_name: str, *, world_size: int =
 def discharge_transfer_receipt(receipt: Any, op_id: str, *, world_size: int, local_reason: str = "world_size==1 local blit") -> tuple[Any, Any]:
     if receipt is None: return None, None
     if world_size == 1:
-        for k in ("crossing_transport", "collective_execution", "chained_transfer", "mixed_stratum_tp_plan", "wire_codec"):
+        for k in ("crossing_transport", "collective_execution", "chained_transfer", "mixed_stratum_tp_plan", "stage_participant_subset", "wire_codec"):
             if receipt.has(k, op_id): receipt.acknowledge(k, op_id, reason=local_reason)
         return None, None
     cex, wc = receipt.consume("collective_execution", op_id), receipt.consume("wire_codec", op_id)
     receipt.consume_optional("crossing_transport", op_id)
     receipt.consume_optional("direct_ring_publish", op_id)
     receipt.consume_optional("chained_transfer", op_id)
-    receipt.consume_optional("mixed_stratum_tp_plan", op_id)
+    sp_plan = receipt.consume_optional("mixed_stratum_tp_plan", op_id)
+    sub_plan = receipt.consume_optional("stage_participant_subset", op_id)
+    if cex is not None and (sp_plan is not None or sub_plan is not None):
+        # Attach discharged heterogeneous subgroup plans directly onto collective execution metadata
+        try:
+            object.__setattr__(cex, "_discharged_mixed_stratum_tp_plan", sp_plan)
+            object.__setattr__(cex, "_discharged_stage_participant_subset", sub_plan)
+        except Exception:
+            pass
     return cex, wc
 
 def resolve_op_prog(op: SolvedTileOp) -> TileMonoidProgram:
@@ -275,13 +283,16 @@ def build_transfer_plan_lookup(solved: SolvedTileGraph, *, world_size: int = 1, 
 
 def resolve_compiled_schedule(solved: SolvedTileGraph, receipt: Any = None, *, node_arch: Any = None, world_size: int = 1) -> DagExecutionSchedule:
     if receipt is not None:
-        if receipt.has("outer_fission_plan", "graph"):
-            receipt.consume("outer_fission_plan", "graph")
-        if receipt.has("execution_lowering_plan", "graph"):
-            receipt.consume("execution_lowering_plan", "graph")
+        fission_p = receipt.consume("outer_fission_plan", "graph") if receipt.has("outer_fission_plan", "graph") else None
+        lower_p = receipt.consume("execution_lowering_plan", "graph") if receipt.has("execution_lowering_plan", "graph") else None
         if receipt.has("dag_execution_schedule", "graph"):
             sched = receipt.consume("dag_execution_schedule", "graph")
             if isinstance(sched, DagExecutionSchedule):
+                # Reconcile discharged fission & lowering plans so they are never silently dropped
+                upd_f = fission_p if (fission_p is not None and sched.fission_plan is None) else sched.fission_plan
+                upd_l = lower_p if (lower_p is not None and sched.lowering_plan is None) else sched.lowering_plan
+                if upd_f is not sched.fission_plan or upd_l is not sched.lowering_plan:
+                    return replace(sched, fission_plan=upd_f, lowering_plan=upd_l)
                 return sched
         if solved.ops:
             raise ValueError("SolvedTileGraph missing required SolverLedger property ('dag_execution_schedule', 'graph')")
