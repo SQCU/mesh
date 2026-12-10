@@ -1344,7 +1344,7 @@ def solve_collective_execution_plan(
         dir_lat: dict[tuple[Any, Any], float] = {}
         for lk in fabric.links:
             if use_dev or not lk.is_intra_node:
-                lu, lv = _ep(lk, use_dev, False), _ep(lk, use_dev, True)
+                lu, lv = _ep(lk, use_dev, False, use_dom), _ep(lk, use_dev, True, use_dom)
                 dir_lat[(lu, lv)] = min(dir_lat.get((lu, lv), float("inf")), float(lk.latency_us))
         ring_order = list(range(ws))
         if not use_dev and ws >= 3:
@@ -1396,14 +1396,14 @@ def solve_collective_execution_plan(
             fab_adj_lat: dict[Any, list[tuple[Any, float, float]]] = {}
             for lk in fabric.links:
                 if use_dev or not lk.is_intra_node:
-                    lu, lv = _ep(lk, use_dev, False), _ep(lk, use_dev, True)
+                    lu, lv = _ep(lk, use_dev, False, use_dom), _ep(lk, use_dev, True, use_dom)
                     if lu in ep_to_r and lv in ep_to_r:
                         fab_adj_lat.setdefault(lu, []).append((lv, float(lk.latency_us), float(lk.effective_bw_gbs())))
             if any(p_eps[u] not in fab_adj_lat for u in range(ws)):
                 fab_adj_lat.clear()
                 for lk in fabric.links:
                     if use_dev or not lk.is_intra_node:
-                        lu, lv = _ep(lk, use_dev, False), _ep(lk, use_dev, True)
+                        lu, lv = _ep(lk, use_dev, False, use_dom), _ep(lk, use_dev, True, use_dom)
                         fab_adj_lat.setdefault(lu, []).append((lv, float(lk.latency_us), float(lk.effective_bw_gbs())))
             def _dijkstra_lat(src_ep: Any) -> tuple[dict[Any, float], dict[Any, int], dict[Any, Any]]:
                 dist_m: dict[Any, float] = {src_ep: 0.0}

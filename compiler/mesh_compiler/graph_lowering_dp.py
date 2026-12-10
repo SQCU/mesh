@@ -2553,8 +2553,8 @@ def _estimate_cross_domain_exchange_us(
             t_replica_pull = (
                 alpha_fab_us
                 + (b_edge / (float(active_doms) * coh_w_bw * 1e9)) * 1e6
-                + (b_edge * float(active_doms - 1) / (float(active_doms) * coh_r_bw * 1e9)) * 1e6
-                + (b_edge * float(active_doms - 1) / (float(active_doms) * eff_l2 * 1e9)) * 1e6
+                + (b_edge / (coh_r_bw * 1e9)) * 1e6
+                + (b_edge / (eff_l2 * 1e9)) * 1e6
             )
             total_xd_us += t_replica_pull
     return total_xd_us
