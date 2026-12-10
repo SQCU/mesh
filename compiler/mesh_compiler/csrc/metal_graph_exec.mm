@@ -261,6 +261,9 @@ struct MeshMetalGraph {
     // Persistent Cooperative Mega-Kernel state
     std::vector<MegaDomainDispatch> mega_domains;
     std::vector<BufBind> mega_bufs;
+    std::vector<__strong id<MTLResource>> mega_mtl3_resources;
+    __strong id<MTLCommandBuffer> mega_cb3;
+    bool mega_use_mtl3_concurrent = false;
     __strong id<MTLBuffer> mega_ctrl_buf;
     std::vector<__strong id<MTLBuffer>> mega_retired_ctrl_bufs;
     bool mega_ctrl_dirty = false;
@@ -668,6 +671,49 @@ static bool mega_arm_fresh(MeshMetalGraph *g) {
     std::atomic_thread_fence(std::memory_order_release);
     g->mega_seq = 0;
     g->mega_live = true;
+    if (g->mega_use_mtl3_concurrent) {
+        id<MTLCommandBuffer> cb3 = [g->q3[0] commandBuffer];
+        if (!cb3) {
+            g->mega_live = false;
+            return false;
+        }
+        id<MTLComputeCommandEncoder> ce = [cb3 computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        if (!ce) {
+            g->mega_live = false;
+            return false;
+        }
+        if (!g->mega_mtl3_resources.empty()) {
+            std::vector<__unsafe_unretained id<MTLResource>> res_raw;
+            res_raw.reserve(g->mega_mtl3_resources.size() + 1);
+            for (const auto &r : g->mega_mtl3_resources) res_raw.push_back(r);
+            res_raw.push_back(g->mega_ctrl_buf);
+            [ce useResources:res_raw.data() count:res_raw.size() usage:(MTLResourceUsageRead | MTLResourceUsageWrite)];
+        }
+        const bool can_bind_cg = [(id)ce respondsToSelector:@selector(setThreadgroupDistributionModeWithClusterGroupIndex:)];
+        for (const auto &d : g->mega_domains) {
+            if (d.use_cluster_binding) {
+                if (!can_bind_cg) {
+                    [ce endEncoding];
+                    g->mega_live = false;
+                    return false;
+                }
+                [(id)ce setThreadgroupDistributionModeWithClusterGroupIndex:d.cluster_group_index];
+            }
+            [ce setComputePipelineState:d.pso];
+            [ce setBuffer:g->mega_ctrl_buf offset:0 atIndex:0];
+            [ce setBuffer:g->mega_ptr_table_buf offset:0 atIndex:1];
+            for (const auto &bb : g->mega_bufs) {
+                if (bb.slot < 1000u) {
+                    [ce setBuffer:bb.buf offset:bb.off atIndex:bb.slot];
+                }
+            }
+            [ce dispatchThreadgroups:MTLSizeMake(d.grid_tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(d.tg_size, 1, 1)];
+        }
+        [ce endEncoding];
+        g->mega_cb3 = cb3;
+        [cb3 commit];
+        return true;
+    }
     if (@available(macOS 26.0, *)) {
         id<MTL4CommandQueue> q = (id<MTL4CommandQueue>)g->q4[0];
         id<MTL4CommandAllocator> alloc = (id<MTL4CommandAllocator>)g->mega_alloc;
@@ -677,17 +723,7 @@ static bool mega_arm_fresh(MeshMetalGraph *g) {
         [cb beginCommandBufferWithAllocator:alloc];
         [cb useResidencySet:rset];
         id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
-        const bool can_bind_cg = [(id)ce respondsToSelector:@selector(setThreadgroupDistributionModeWithClusterGroupIndex:)];
         for (const auto &d : g->mega_domains) {
-            if (d.use_cluster_binding) {
-                if (!can_bind_cg) {
-                    [ce endEncoding];
-                    [cb endCommandBuffer];
-                    g->mega_live = false;
-                    return false;
-                }
-                [(id)ce setThreadgroupDistributionModeWithClusterGroupIndex:d.cluster_group_index];
-            }
             [ce setComputePipelineState:d.pso];
             [ce setArgumentTable:(id<MTL4ArgumentTable>)g->mega_atab];
             [ce dispatchThreadgroups:MTLSizeMake(d.grid_tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(d.tg_size, 1, 1)];
@@ -1748,6 +1784,19 @@ int mesh_metal_graph_finalize_with_plan(MeshMetalGraph *g, int requested_transpo
                     id<MTLResidencySet> rset = [g->dev newResidencySetWithDescriptor:rsd error:&err];
                     id<MTL4CommandQueue> q = rset ? [g->dev newMTL4CommandQueue] : nil;
                     if (rset && q && g->mega_ptr_table_buf) {
+                        g->mega_use_mtl3_concurrent = false;
+                        for (const auto &d : g->mega_domains) {
+                            if (d.use_cluster_binding) g->mega_use_mtl3_concurrent = true;
+                        }
+                        g->mega_mtl3_resources.clear();
+                        if (g->mega_use_mtl3_concurrent) {
+                            g->mega_mtl3_resources.reserve(allocs.count);
+                            for (id<MTLAllocation> a in allocs) {
+                                if ([a conformsToProtocol:@protocol(MTLResource)]) {
+                                    g->mega_mtl3_resources.push_back((id<MTLResource>)a);
+                                }
+                            }
+                        }
                         for (id<MTLAllocation> a in allocs) [rset addAllocation:a];
                         [rset commit];
                         [rset requestResidency];
