@@ -1996,7 +1996,7 @@ def _solve_collective_plans_into_ledger(
             p_k = max(64, int(ma.get("global_k", 0) or (int(prod_op.tile_program.k) if (prod_op is not None and prod_op.tile_program is not None and int(prod_op.tile_program.k) > 0) else int(cols))))
             sub_wc_lbl, sub_wce = min(dedup_cands, key=lambda kv: float(effective_bpe(kv[1])))
             sub_is_comp = is_compressed_wire_codec(sub_wc_lbl)
-            sub_wr = max(0.25, float(effective_bpe(sub_wce)) / 8.0) if (sub_is_comp or pinned_expr is not None) else float(elem_b)
+            sub_wr = max(0.25, float(effective_bpe(sub_wce)) / 8.0)
             sub_pk = True if sub_is_comp else False
             stage_sub_plan = solve_stage_participant_subset(
                 codec_expr=p_wc, m=max(1, int(rows)), n=max(1, int(cols)), k=p_k,
@@ -2016,7 +2016,7 @@ def _solve_collective_plans_into_ledger(
                 c_is_comp = is_compressed_wire_codec(cand_wc)
                 c_leaf = _codec_leaf(c_wce)
                 c_is_float_unpacked = isinstance(c_leaf, CodecAtom) and c_leaf.kind in (AtomKind.BF16, AtomKind.FP32)
-                c_ratio = max(0.25, float(effective_bpe(c_wce)) / 8.0) if (c_is_comp or pinned_expr is not None) else float(elem_b)
+                c_ratio = max(0.25, float(effective_bpe(c_wce)) / 8.0)
                 c_packed, c_fused = (True if c_is_comp else (not c_is_float_unpacked if pinned_expr is not None else False)), (p_can_fused_had if c_is_comp else has_fused_prod)
                 c_use_strips = c_fused and ((not c_is_comp) or ((cols % 64) == 0 and (p_grow >= 2 or p_gcol >= 2)))
                 eff_in_b = in_b if (c_is_comp or not c_packed) else max(1, int(round(rows * cols * c_ratio)))

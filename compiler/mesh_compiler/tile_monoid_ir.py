@@ -1318,7 +1318,17 @@ def _evaluate_candidate_plan(
     t_mem = (tot_b / (eff_bw * 1e9)) * 1e6
     t_tg_setup_us = 0.0 if is_offload else ((float(total_tgs) / max(1.0, float(node.total_cus))) * float(cu.barrier_latency_cycles) / (max(0.5, float(cu.clock_ghz)) * 1e3))
     t_l2_ov = (min(t_comp, t_dep_us) / max(1.0, float(cu.warp_schedulers))) if ((not pdie.l2_compute_overlap) and is_mma_exec and has_c and not is_2c and not is_offload) else 0.0
-    t_comb = (node.launch_alpha_us if sp > 1 else 0.0) if is_c2 else ((node.launch_alpha_us + (prog.batch * prog.m * prog.n * 8.0 * sp) / (eff_bw * 1e9) * 1e6) if sp > 1 else 0.0)
+    if sp > 1:
+        if is_c2:
+            t_comb = node.launch_alpha_us
+        else:
+            part_b = float(prog.batch * prog.m * prog.n) * (4.0 * float(sp) + 2.0)
+            l2_frac_c = min(1.0, float(max(1, node.total_l2_bytes)) / max(1.0, float(prog.batch * prog.m * prog.n * 4 * sp)))
+            l2_bw_c = max(eff_bw, sum(float(d.l2_bw_gbs) for d in node.dies) * 0.5)
+            comb_bw = l2_frac_c * l2_bw_c + (1.0 - l2_frac_c) * eff_bw
+            t_comb = node.launch_alpha_us + (part_b / (max(1.0, comb_bw) * 1e9)) * 1e6
+    else:
+        t_comb = 0.0
     x_die_b = (float(prog.batch) * float(prog.m) * float(prog.k) * ab_eff) if (has_c and not is_offload and node.die_fabric.coherence_domains > 1) else 0.0
     sync_c = solve_inter_die_overlap(node, t_comp_us=max(t_comp, t_mem), cross_die_bytes=x_die_b, grid_tgs=total_tgs, sram_bytes=sram_b, reg_pressure=float(est_regs) / max(1.0, float(cu.max_regs_per_thread)), spans_domains=(not is_offload))
     bits, base, shift, deg = solve_zero_conflict_swizzle(swz_row, cu.sram_banks, cu.sram_bank_width_bytes)

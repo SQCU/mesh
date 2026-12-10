@@ -350,35 +350,40 @@ def _emit_tc_gemm_bf16_to_nvfp4_a_stage(*, total_v4: int, row_v4: int, threads: 
 
 
 def _emit_tc_gemm_bf16_to_mxfp8_a_stage(*, bm: int, row_v4: int, threads: int, k_per_stage: int, swz_fn: str, indent: str = "        ") -> list[str]:
-    """Emit cooperative online BF16 -> OCP MXFP8 E4M3 + UE8M0 scale quantization into ``sA`` / ``sSFA``."""
-    unpack_v = [
-        f"{indent}            vals[{i*2}]=__uint_as_float(v{i//4}.{c}<<16U); vals[{i*2+1}]=__uint_as_float(v{i//4}.{c}&0xFFFF0000U);"
-        for i, c in enumerate(("x", "y", "z", "w", "x", "y", "z", "w", "x", "y", "z", "w", "x", "y", "z", "w"))
-    ]
-    pack_p = [
-        f"{indent}        pk_w[{w}] = static_cast<uint32_t>(sm120_pack_e4m3x2(vals[{w*4}]*inv_s, vals[{w*4+1}]*inv_s)) | (static_cast<uint32_t>(sm120_pack_e4m3x2(vals[{w*4+2}]*inv_s, vals[{w*4+3}]*inv_s)) << 16U);"
-        for w in range(8)
-    ]
+    """Emit 8-thread warp-cooperative coalesced BF16 -> OCP MXFP8 E4M3 + UE8M0 scale quantization into ``sA`` / ``sSFA``."""
+    n_grps = max(1, threads >> 3)
     return [
-        f"{indent}for (int blk = tid; blk < {bm * k_per_stage}; blk += {threads}) {{",
-        f"{indent}    const int r = blk / {k_per_stage}, kk = blk - r * {k_per_stage}, gr = bm0 + r, gc = k_off + kk * 32;",
-        f"{indent}    uint32_t pk_w[8] = {{0U,0U,0U,0U,0U,0U,0U,0U}}; uint32_t exp_u = 127U;",
+        f"{indent}{{ const int grp_id = tid >> 3, sub_lane = tid & 7;",
+        f"{indent}for (int blk = grp_id; blk < {bm * k_per_stage}; blk += {n_grps}) {{",
+        f"{indent}    const int r = blk / {k_per_stage}, kk = blk - r * {k_per_stage}, gr = bm0 + r, gc_blk = k_off + kk * 32, gc = gc_blk + (sub_lane << 2);",
+        f"{indent}    float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;",
         f"{indent}    if (gr < M && gc < K) {{",
-        f"{indent}        const uint16_t* a_row_p = A + a_batch + (int64_t)gr * K + gc; float vals[32]; float amax = 0.0f;",
-        f"{indent}        if (fast_a && gc + 31 < K) {{ const uint4 v0 = reinterpret_cast<const uint4*>(a_row_p)[0], v1 = reinterpret_cast<const uint4*>(a_row_p)[1], v2 = reinterpret_cast<const uint4*>(a_row_p)[2], v3 = reinterpret_cast<const uint4*>(a_row_p)[3];",
-        *unpack_v,
-        f"{indent}        }} else {{\n{indent}            #pragma unroll\n{indent}            for (int j = 0; j < 32; ++j) vals[j] = (gc + j < K) ? bf16_to_f32(a_row_p[j]) : 0.0f;\n{indent}        }}",
-        f"{indent}        #pragma unroll\n{indent}        for (int j = 0; j < 32; ++j) amax = fmaxf(amax, fabsf(vals[j]));",
-        f"{indent}        const float sc_raw = fmaxf(amax * (1.0f / 448.0f), 1.17549435e-38f);",
-        f"{indent}        const uint32_t sc_u = __float_as_uint(sc_raw);",
-        f"{indent}        exp_u = min(254U, max(1U, ((sc_u + 0x007FFFFFU) >> 23U) & 0xFFU));",
-        f"{indent}        const float inv_s = __uint_as_float((254U - exp_u) << 23U);",
-        *pack_p,
+        f"{indent}        const uint16_t* ap = A + a_batch + (int64_t)gr * K + gc;",
+        f"{indent}        if (fast_a && gc + 3 < K) {{",
+        f"{indent}            const uint2 raw = *reinterpret_cast<const uint2*>(ap);",
+        f"{indent}            v0 = __uint_as_float(raw.x << 16U); v1 = __uint_as_float(raw.x & 0xFFFF0000U);",
+        f"{indent}            v2 = __uint_as_float(raw.y << 16U); v3 = __uint_as_float(raw.y & 0xFFFF0000U);",
+        f"{indent}        }} else {{",
+        f"{indent}            v0 = bf16_to_f32(ap[0]);",
+        f"{indent}            if (gc + 1 < K) v1 = bf16_to_f32(ap[1]);",
+        f"{indent}            if (gc + 2 < K) v2 = bf16_to_f32(ap[2]);",
+        f"{indent}            if (gc + 3 < K) v3 = bf16_to_f32(ap[3]);",
+        f"{indent}        }}",
         f"{indent}    }}",
-        f"{indent}    u128_t pk0 = {{pk_w[0], pk_w[1], pk_w[2], pk_w[3]}}, pk1 = {{pk_w[4], pk_w[5], pk_w[6], pk_w[7]}};",
-        f"{indent}    *(sA + r * {row_v4} + {swz_fn}(r, kk * 2)) = pk0; *(sA + r * {row_v4} + {swz_fn}(r, kk * 2 + 1)) = pk1;",
-        f"{indent}    sSFA[r * {k_per_stage} + kk] = exp_u;",
-        f"{indent}}}",
+        f"{indent}    float amax = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));",
+        f"{indent}    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFU, amax, 4));",
+        f"{indent}    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFU, amax, 2));",
+        f"{indent}    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFU, amax, 1));",
+        f"{indent}    uint32_t exp_u = 127U, pk = 0U;",
+        f"{indent}    if (gr < M && gc_blk < K) {{",
+        f"{indent}        const float sc_raw = fmaxf(amax * (1.0f / 448.0f), 1.17549435e-38f);",
+        f"{indent}        exp_u = min(254U, max(1U, ((__float_as_uint(sc_raw) + 0x007FFFFFU) >> 23U) & 0xFFU));",
+        f"{indent}        const float inv_s = __uint_as_float((254U - exp_u) << 23U);",
+        f"{indent}        pk = static_cast<uint32_t>(sm120_pack_e4m3x2(v0 * inv_s, v1 * inv_s)) | (static_cast<uint32_t>(sm120_pack_e4m3x2(v2 * inv_s, v3 * inv_s)) << 16U);",
+        f"{indent}    }}",
+        f"{indent}    reinterpret_cast<uint32_t*>(sA + r * {row_v4} + {swz_fn}(r, kk * 2 + (sub_lane >> 2)))[sub_lane & 3] = pk;",
+        f"{indent}    if (sub_lane == 0) sSFA[r * {k_per_stage} + kk] = exp_u;",
+        f"{indent}}} }}",
     ]
 
 
