@@ -1023,8 +1023,8 @@ class AirSsaBackend:
         if self.codomain == "i8":
             has_blk, has_glob = bool(op.scale_buf and op.scale_fmt != "none"), bool(op.row_scale_buf and op.global_scale_mode != "none")
             if not has_blk and not has_glob: return src
-            if self.defer_row_scale and not has_blk and op.global_scale_mode == "row_f32":
-                out.append(f"  ; deferred epilogue row_f32 scale %{op.row_scale_buf}"); return src
+            if self.defer_row_scale and not has_blk and op.global_scale_mode in ("row_f32", "global_f32"):
+                out.append(f"  ; deferred epilogue {op.global_scale_mode} scale %{op.row_scale_buf}"); return src
             if self.defer_blk_scale and op.scale_fmt in ("fp16", "none"):
                 out.append(f"  ; deferred row-folded scale ({op.scale_fmt})"); return src
             if op.scale_fmt in ("e4m3", "fp16") and op.scale_buf and self.inv_row_scale_var is not None:
