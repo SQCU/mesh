@@ -163,7 +163,7 @@ _ATOM_STRUCTURES: dict[AtomKind, CodecStructure] = {
     AtomKind.FP32: CodecStructure(32.0, 1, 1, unpack_ops_by_operand=((HwOperand.F32, 0.0), (HwOperand.BF16, 1.0))),
     AtomKind.INT4: CodecStructure(4.25, 64, 64, unpack_ops_by_operand=((HwOperand.I8, 2.0), (HwOperand.BF16, 4.0)), pack_ops_per_elem=4.0, supports_had_passthrough=True),
     AtomKind.INT4_ASYM: CodecStructure(4.50, 64, 64, unpack_ops_by_operand=((HwOperand.F16, 2.5), (HwOperand.BF16, 3.5)), pack_ops_per_elem=4.5, supports_had_passthrough=True),
-    AtomKind.INT6: CodecStructure(6.25, 64, 64, unpack_ops_by_operand=((HwOperand.I8, 3.5), (HwOperand.BF16, 5.0)), pack_ops_per_elem=6.0, supports_had_passthrough=True),
+    AtomKind.INT6: CodecStructure(6.25, 64, 64, unpack_ops_by_operand=((HwOperand.I8, 17.0), (HwOperand.BF16, 17.0)), pack_ops_per_elem=6.0, supports_had_passthrough=True),
     AtomKind.INT8: CodecStructure(8.25, 64, 64, unpack_ops_by_operand=((HwOperand.I8, 0.5), (HwOperand.BF16, 2.0)), pack_ops_per_elem=2.5, supports_had_passthrough=True),
     AtomKind.FP4_E2M1: CodecStructure(4.50, 16, 64, unpack_ops_by_operand=((HwOperand.FP4, 0.5), (HwOperand.I8, 2.5), (HwOperand.BF16, 3.0)), pack_ops_per_elem=4.0),
     AtomKind.FP8_E4M3: CodecStructure(8.25, 32, 64, unpack_ops_by_operand=((HwOperand.FP8, 0.5), (HwOperand.BF16, 2.0)), pack_ops_per_elem=2.0),
@@ -1167,7 +1167,19 @@ def codec_expr_structure(expr: CodecExpr) -> CodecStructure:
     if isinstance(expr, ResidualCode):
         b, r = codec_expr_structure(expr.base), codec_expr_structure(expr.residual)
         r_unp = dict(r.unpack_ops_by_operand)
-        res_unp = tuple((op_hw, ops + r_unp.get(op_hw, 2.0) + 0.5) for op_hw, ops in b.unpack_ops_by_operand)
+        b_core, r_core = unwrap_codec_transforms(expr.base).core, unwrap_codec_transforms(expr.residual).core
+        two_pass_hw = (isinstance(b_core, MixedRadixPack) and isinstance(r_core, MixedRadixPack)) or (
+            isinstance(b_core, CodecAtom) and b_core.kind is AtomKind.FP4_E2M1 and isinstance(r_core, CodecAtom) and r_core.kind is AtomKind.FP4_E2M1
+        )
+        shared = tuple(
+            (
+                op_hw,
+                (ops + r_unp[op_hw] + 0.5) if two_pass_hw else (max(4.0, ops) + max(4.0, r_unp[op_hw]) + (20.0 if op_hw is HwOperand.I8 else 12.0)),
+            )
+            for op_hw, ops in b.unpack_ops_by_operand
+            if op_hw in r_unp
+        )
+        res_unp = shared if shared else ((HwOperand.BF16, max(4.0, b.min_unpack_ops()) + max(4.0, r.min_unpack_ops()) + 12.0),)
         return replace(
             b, bpe_payload=effective_bpe(expr), unpack_ops_by_operand=res_unp,
             pack_ops_per_elem=b.pack_ops_per_elem + r.pack_ops_per_elem + 2.5,
@@ -1188,6 +1200,14 @@ def _structure_for_node(expr: CodecExpr, node: NodeArch) -> CodecStructure:
     unw = unwrap_codec_transforms(expr)
     if isinstance(unw.core, (MixedRadixPack, OzakiCrtCode)):
         return st
+    if isinstance(unw.core, CodecAtom) and unw.core.kind is AtomKind.INT4 and "metal" in str(getattr(node, "backend", "")).lower():
+        from .hardware_model import air_capability_for_node
+        try:
+            cap = air_capability_for_node(node)
+            if cap.abi_version >= 2 and bool(cap.features.get("nax_i8_i4_hw_fullk", False)):
+                return replace(st, unpack_ops_by_operand=tuple((op, 0.0 if op is HwOperand.I8 else ops) for op, ops in st.unpack_ops_by_operand))
+        except ValueError:
+            pass
     if hasattr(node, "supports_isa") and not node.supports_isa("apple_nax"):
         filt = tuple((op, ops) for op, ops in st.unpack_ops_by_operand if op is not HwOperand.I8)
         if filt:
@@ -1248,11 +1268,19 @@ def evaluate_codec_expr(
         st = codec_expr_structure(expr.subspace)
         t_us = _sub_t(expr.complement) + derive_local_linear_cost(node, st, m, expr.rank_r, k, basis_hoisted=True).time_us + derive_local_linear_cost(node, st, m, n, expr.rank_r, basis_hoisted=True).time_us
     elif isinstance(expr, ResidualCode):
-        t_b = _sub_t(expr.base)
         if expr.rank_r > 0:
+            t_b = _sub_t(expr.base)
             st = codec_expr_structure(expr.residual)
             t_us = t_b + derive_local_linear_cost(node, st, m, expr.rank_r, k, basis_hoisted=True).time_us + derive_local_linear_cost(node, st, m, n, expr.rank_r, basis_hoisted=True).time_us
-        else: t_us = t_b + max(0.0, _sub_t(expr.residual) - node.launch_alpha_us)
+        else:
+            b_core, r_core = unwrap_codec_transforms(expr.base).core, unwrap_codec_transforms(expr.residual).core
+            two_pass_hw = (isinstance(b_core, MixedRadixPack) and isinstance(r_core, MixedRadixPack)) or (
+                isinstance(b_core, CodecAtom) and b_core.kind is AtomKind.FP4_E2M1 and isinstance(r_core, CodecAtom) and r_core.kind is AtomKind.FP4_E2M1
+            )
+            if two_pass_hw:
+                t_us = _sub_t(expr.base) + max(0.0, _sub_t(expr.residual) - node.launch_alpha_us)
+            else:
+                t_us = derive_local_linear_cost(node, _structure_for_node(expr, node), m, n, k, basis_hoisted=basis_hoisted, write_output=write_output).time_us
     elif isinstance(expr, RecurrentCarryCodec):
         t_us = _sub_t(expr.base) + max(0.0, _sub_t(expr.carry) - node.launch_alpha_us)
     elif isinstance(expr, KVCacheCodec):

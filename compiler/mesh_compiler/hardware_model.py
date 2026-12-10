@@ -501,7 +501,7 @@ def derive_local_linear_cost(
     best: LocalKernelCost | None = None
     for cand_op, use_mma, uops, tile_m in cands:
         m_dec_tiles = float(max(1, (m + max(tile_m, 64) - 1) // max(tile_m, 64))) if use_mma else 1.0
-        t_unpack = (m_dec_tiles * float(n) * float(k) * uops / (node.alu_f32_tflops * 1e12)) * 1e6 if uops > 0.0 else 0.0
+        t_unpack = (m_dec_tiles * float(n) * float(k) * (2.0 * uops) / (node.alu_f32_tflops * 1e12)) * 1e6 if uops > 0.0 else 0.0
         if use_mma and cand_op is not None:
             t_mma = (2.0 * float(((m + tile_m - 1) // tile_m) * tile_m) * float(n) * float(k) / (node.mma_tflops(cand_op) * compute_scale * 1e12)) * 1e6
             occ = min(1.0, float(max(1, (n + 31) // 32) * max(1, (m + tile_m - 1) // tile_m)) / max(1.0, float(node.total_cus) * 2.0))
@@ -510,7 +510,7 @@ def derive_local_linear_cost(
             occ = min(1.0, float(max(1, (n + 3) // 4)) / max(1.0, float(node.total_cus) * 2.0))
             t_mem = ((w_b * float((m + gemv_cap - 1) // gemv_cap) + a_b + o_b) / (eff_bw_mem * max(0.35, occ) * 1e9)) * 1e6
             t_mma = (flops / (node.alu_f32_tflops * compute_scale * 1e12)) * 1e6
-        body = max(t_mem, t_unpack, t_mma)
+        body = max(t_mem, t_mma + t_unpack) if (use_mma and uops > 1.0) else max(t_mem, t_unpack, t_mma)
         t_inter = solve_inter_die_overlap(node, t_comp_us=body, cross_die_bytes=a_b if active_dies > 1 else 0.0, grid_tgs=est_tgs, spans_domains=active_dies > 1).t_inter_die_us
         total = node.launch_alpha_us + body + t_basis + t_inter
         bneck = "inter_die" if t_inter > body else ("mem" if t_mem >= t_unpack and t_mem >= t_mma else ("unpack" if t_unpack >= t_mma else "mma"))

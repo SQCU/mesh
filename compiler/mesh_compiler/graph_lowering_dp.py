@@ -603,7 +603,7 @@ def _infer_node_op(ir_node: IRNode) -> TileOp:
 
 def _weight_codec_is_hadamard(wc: Any) -> bool:
     if wc is None: return False
-    if isinstance(wc, CodecExpr): return wc.has_hadamard_basis
+    if isinstance(wc, CodecExpr): return wc.has_hadamard_basis or any(isinstance(sub, OrthoWrap) and sub.basis.is_hadamard for sub in wc.walk())
     ib = getattr(wc, "basis", None)
     return ib is not None and (ib == RAD_FWHT64_BASIS or bool(getattr(ib, "is_hadamard", False)))
 
@@ -1465,9 +1465,10 @@ def solve_graph_lowering_plan(
                     if oz_st not in cands:
                         cands.append(oz_st)
             if sp_w.w_outlier_split_k > 0:
-                os_base = OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT6) if sp_w.w_is_had else ATOM_INT6
-                if (os_st := PhysicalEdgeRepr.from_codec(os_base, row_scaled=True, q_max=31, hi_k=sp_w.w_outlier_split_k)) not in cands:
-                    cands.append(os_st)
+                for os_atom, os_qm in ((ATOM_INT8, 127), (ATOM_INT6, 31)):
+                    os_base = OrthoWrap(RAD_FWHT64_BASIS, os_atom) if sp_w.w_is_had else os_atom
+                    if (os_st := PhysicalEdgeRepr.from_codec(os_base, row_scaled=True, q_max=os_qm, hi_k=sp_w.w_outlier_split_k)) not in cands:
+                        cands.append(os_st)
             if sp_w.w_radix_pack != (1, 1) and (rp_st := PhysicalEdgeRepr.from_codec(ATOM_INT8, radix_pack=sp_w.w_radix_pack, q_max=sp_w.w_q_a_max, hi_k=sp_w.w_outlier_split_k)) not in cands:
                 cands.append(rp_st)
             if sp_w.w_radix_pack == (1, 1) and sp_w.w_q_a_max < 127:

@@ -1241,7 +1241,7 @@ def _evaluate_candidate_plan(
             else:
                 compute_scale = max(1e-6, float(transducer.macs_per_hw_op)) / max(1e-6, float(transducer.active_fraction))
                 t_mma = (2.0 * prog.batch * m_eff * n_eff * prog.k) / (max(0.1, raw_tf * compute_scale) * occ_eff * wave_eff * 1e6)
-            t_dec = (prog.batch * tm_c * n_eff * k_lo_c * c_dec_ops) / (max(1e-3, alu_tf) * occ_eff * wave_eff * 1e6)
+            t_dec = (prog.batch * tm_c * n_eff * k_lo_c * (2.0 * c_dec_ops)) / (max(1e-3, alu_tf) * occ_eff * wave_eff * 1e6)
             if online_q_a and ms_q is not None and ms_q.online_input_quant_ops > 0.0:
                 t_dec += (prog.batch * tn_c * m_eff * k_lo_c * k_passes * ms_q.online_input_quant_ops) / (max(1e-3, alu_tf) * occ_eff * wave_eff * 1e6)
             if cu.explicit_smem_staging and exec_mode == "mma":
@@ -1257,7 +1257,7 @@ def _evaluate_candidate_plan(
             if gk > 0 and gk < k_lo_c and eff_macs > 1.0:
                 t_radix = (prog.batch * (float(k_lo_c) / float(gk)) * (float(m_eff * n_eff) / eff_macs) * (4.0 * max(1.0, eff_macs - 1.0) + eff_macs)) / (alu_tf * occ_eff * wave_eff * 1e6)
             else: t_radix = 0.0
-            conc_alu = bool(ms_q is not None and ms_q.concurrent_with_alu)
+            conc_alu = bool(ms_q is not None and ms_q.concurrent_with_alu and not fp_contract.uses_tg_decode)
             t_comp = (max(t_mma, t_dec + t_radix) + (1.0 / max(1.0, active_tgs_eff)) * min(t_mma, t_dec + t_radix) if conc_alu else (t_mma + t_dec + t_radix)) + t_sync_us
             ab_eff = eff_ab
         pm_md = dict(prog.metadata)
