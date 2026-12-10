@@ -1591,46 +1591,63 @@ def _emit_row_quant_or_fwht_tail(
     if outlier_split_k > 0:
         em.emit_for_loop(t_init, outlier_split_k, t_step, lambda k, _: em.store_elem_f32("%O_hi", em.i64_offset(rbase, k, 1, "ohi"), eval_col(k, "oh"), TensorAtom.BF16, "stoh"), pfx="os_hi")
     if ozaki_cfg is not None:
-        from .codec_algebra import crt_garner_constants
+        from .ozaki_cyclotomic import build_ozaki_modulus_plans
         moduli, c_p, mantissa_bits, oz_rows_tot, oz_unsigned = ozaki_cfg
         c_p = max(1, int(c_p))
-        q_max_f = float((1 << max(2, min(int(mantissa_bits), 23))) - 1)
-        m_prod, _, _ = crt_garner_constants(moduli)
+        q_max_i = (1 << max(2, min(int(mantissa_bits), 23))) - 1
+        q_max_f = float(q_max_i)
+        m_prod, mod_plans = build_ozaki_modulus_plans(moduli, phase_bits=1, active_channels=c_p)
         slice_elems = int(oz_rows_tot) * int(cols)
         sm_mx = em.add_tg_array(f"{tg_pfx}_ozmx", nsg, "float") if nsg > 1 else ""
+        sm_mn = em.add_tg_array(f"{tg_pfx}_ozmn", nsg, "float") if (nsg > 1 and oz_unsigned) else ""
         sm_sm = em.add_tg_array(f"{tg_pfx}_ozsm", nsg, "float") if (nsg > 1 and oz_unsigned) else ""
-        def _oz_p1(col: str, c: tuple[str, ...]) -> tuple[str, ...]:
-            v = eval_col(col, "oz1")
-            mx_n = em.air_fmax(c[0], em.air_f32("fast_fabs", v, pfx="oza"), "ozm")
-            return (mx_n, em.f32_add(c[1], v, "ozs")) if oz_unsigned else (mx_n,)
-        p1_carried = (("mx", "float", _F32_ZERO), ("sm", "float", _F32_ZERO)) if oz_unsigned else (("mx", "float", _F32_ZERO),)
-        p1_res = em.emit_for_loop(t_init, cols, t_step, _oz_p1, carried=p1_carried, pfx="ozp1")
-        safe_mx = em.air_fmax(_emit_wg_max_f32(em, p1_res[0], nsg, sm_mx, "ozrmx"), _f32_llvm_hex(1e-12), "oz_smx2")
-        tot_sm = _emit_wg_sum_f32(em, p1_res[1], nsg, sm_sm, "ozrsm") if oz_unsigned else ""
+        neg_big = _f32_llvm_hex(-1.0e30)
+        if oz_unsigned:
+            def _oz_p1u(col: str, c: tuple[str, ...]) -> tuple[str, ...]:
+                v = eval_col(col, "oz1")
+                nv = em.op("oznv", f"fsub fast float {_F32_ZERO}, {v}")
+                return (em.air_fmax(c[0], v, "ozm"), em.air_fmax(c[1], nv, "ozn"), em.f32_add(c[2], v, "ozs"))
+            p1_res = em.emit_for_loop(t_init, cols, t_step, _oz_p1u, carried=(("mx", "float", neg_big), ("nmn", "float", neg_big), ("sm", "float", _F32_ZERO)), pfx="ozp1")
+            rmx = _emit_wg_max_f32(em, p1_res[0], nsg, sm_mx, "ozrmx")
+            rnmn = _emit_wg_max_f32(em, p1_res[1], nsg, sm_mn, "ozrmn")
+            tot_sm = _emit_wg_sum_f32(em, p1_res[2], nsg, sm_sm, "ozrsm")
+            rmn = em.op("oz_amn", f"fsub fast float {_F32_ZERO}, {rnmn}")
+            mid_a = em.f32_mul(tot_sm, _f32_llvm_hex(1.0 / float(max(1, int(cols)))), "oz_mida")
+            sp_hi = em.op("oz_sphi", f"fsub fast float {rmx}, {mid_a}")
+            sp_lo = em.op("oz_splo", f"fsub fast float {mid_a}, {rmn}")
+            hsp = em.air_fmax(em.air_fmax(sp_hi, sp_lo, "oz_hsp0"), _f32_llvm_hex(1e-12), "oz_hsp")
+            safe_mx = hsp
+        else:
+            def _oz_p1s(col: str, c: tuple[str, ...]) -> tuple[str, ...]:
+                v = eval_col(col, "oz1")
+                return (em.air_fmax(c[0], em.air_f32("fast_fabs", v, pfx="oza"), "ozm"),)
+            p1_res = em.emit_for_loop(t_init, cols, t_step, _oz_p1s, carried=(("mx", "float", _F32_ZERO),), pfx="ozp1")
+            safe_mx = em.air_fmax(_emit_wg_max_f32(em, p1_res[0], nsg, sm_mx, "ozrmx"), _f32_llvm_hex(1e-12), "oz_smx2")
+            tot_sm, mid_a = "", ""
         inv_sc = em.op("oz_inv", f"fdiv fast float {_f32_llvm_hex(q_max_f)}, {safe_mx}")
         rsc_eff = em.f32_mul(em.f32_mul(safe_mx, _f32_llvm_hex(1.0 / q_max_f), "oz_rsc"), _f32_llvm_hex(math.sqrt(float(m_prod))), "oz_rsce")
         def _oz_st_sc() -> None:
             em.store_elem_f32(scale_buf, scale_idx, rsc_eff, TensorAtom.FP32, "oz_stsc")
             if oz_unsigned:
                 em.store_elem_f32(scale_buf, em.i64_add_const(scale_idx, oz_rows_tot, "oz_sm_i"), tot_sm, TensorAtom.FP32, "oz_stsm")
+                em.store_elem_f32(scale_buf, em.i64_add_const(scale_idx, 2 * oz_rows_tot, "oz_md_i"), mid_a, TensorAtom.FP32, "oz_stmd")
         em.emit_if(em.i32_cmp("eq", "%tid" if nsg > 1 else "%lane", 0, "oz_t0"), _oz_st_sc, pfx="oz_ssc")
         def _oz_p2(col: str, _: tuple[str, ...]) -> None:
             off64 = em.i64_offset(rbase, col, 1, "p2_i")
-            qi = em.op("p2_qi", f"fptosi float {em.air_f32('fast_rint', em.f32_mul(eval_col(col, 'oz2'), inv_sc, 'p2_s'), pfx='p2_r')} to i32")
-            q_ng = em.op("p2_qng", f"icmp slt i32 {qi}, 0")
-            q_ax = em.op("p2_qax", f"select i1 {q_ng}, i32 {em.op('p2_qnv', f'sub i32 0, {qi}')}, i32 {qi}")
-            q_u64 = em.op("p2_qu64", f"zext i32 {q_ax} to i64")
+            v2 = eval_col(col, "oz2")
+            vc = em.op("p2_vc", f"fsub fast float {v2}, {mid_a}") if oz_unsigned else v2
+            qi = em.op("p2_qi", f"fptosi float {em.air_f32('fast_rint', em.f32_mul(vc, inv_sc, 'p2_s'), pfx='p2_r')} to i32")
             s_idx = 0
-            for mj in moduli:
-                mi, half = int(mj), int(mj) // 2
-                m_bar = (1 << 32) // mi
-                bp = em.op(f"p2_bp_{mi}", f"mul nuw i64 {q_u64}, {m_bar}")
+            for pl in mod_plans:
+                mi, half, m_bar = pl.modulus, pl.half, pl.barrett_mul
+                q_bias = ((q_max_i + 2 + mi - 1) // mi) * mi
+                up = em.op(f"p2_up_{mi}", f"add i32 {qi}, {q_bias}")
+                u64 = em.op(f"p2_u64_{mi}", f"zext i32 {up} to i64")
+                bp = em.op(f"p2_bp_{mi}", f"mul nuw i64 {u64}, {m_bar}")
                 bs = em.op(f"p2_bs_{mi}", f"lshr i64 {bp}, 32")
                 bq = em.op(f"p2_bq_{mi}", f"trunc i64 {bs} to i32")
-                r0 = em.op(f"p2_r0_{mi}", f"sub i32 {q_ax}, {em.op(f'p2_qm_{mi}', f'mul nuw i32 {bq}, {mi}')}")
-                ra = em.op(f"p2_ra_{mi}", f"select i1 {em.op(f'p2_ge_{mi}', f'icmp uge i32 {r0}, {mi}')}, i32 {em.op(f'p2_r1_{mi}', f'sub i32 {r0}, {mi}')}, i32 {r0}")
-                fl = em.op(f"p2_fl_{mi}", f"and i1 {q_ng}, {em.op(f'p2_nz_{mi}', f'icmp ne i32 {ra}, 0')}")
-                rm = em.op(f"p2_rm_{mi}", f"select i1 {fl}, i32 {em.op(f'p2_mr_{mi}', f'sub nuw i32 {mi}, {ra}')}, i32 {ra}")
+                r0 = em.op(f"p2_r0_{mi}", f"sub i32 {up}, {em.op(f'p2_qm_{mi}', f'mul nuw i32 {bq}, {mi}')}")
+                rm = em.op(f"p2_rm_{mi}", f"select i1 {em.op(f'p2_ge_{mi}', f'icmp uge i32 {r0}, {mi}')}, i32 {em.op(f'p2_r1_{mi}', f'sub i32 {r0}, {mi}')}, i32 {r0}")
                 rc = em.op(f"p2_rc_{mi}", f"select i1 {em.op(f'p2_gt_{mi}', f'icmp ugt i32 {rm}, {half}')}, i32 {em.op(f'p2_sub_{mi}', f'sub i32 {rm}, {mi}')}, i32 {rm}")
                 b8 = em.op(f"p2_b8_{mi}", f"trunc i32 {rc} to i8")
                 for _r in range(c_p):

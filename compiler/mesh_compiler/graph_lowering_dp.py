@@ -2752,7 +2752,9 @@ def compile_to_solved_tile_graph(
             if pstream.role == "row_scale":
                 se = f"{base_edge}__row_scale"
                 scale_edge_of[base_edge] = se
-                _reg_edge(se, (2 * s_rows,), 2 * s_rows, STD_F32_STATE, prod_id, pus)
+                st_core = st.codec.unwrap_transforms().core
+                rs_mult = 3 if (isinstance(st_core, OzakiCrtCode) and bool(st_core.unsigned_intra_block)) else 2
+                _reg_edge(se, (rs_mult * s_rows,), rs_mult * s_rows, STD_F32_STATE, prod_id, pus)
                 extra_outs.append(se)
             elif pstream.role == "blk64_scale":
                 se = f"{base_edge}__row_scale"
@@ -2781,6 +2783,7 @@ def compile_to_solved_tile_graph(
                 ("ozaki_mantissa_bits", int(oz_st.mantissa_bits)),
                 ("ozaki_total_slices", int(oz_st.total_slices)),
                 ("ozaki_unsigned_intra_block", bool(oz_st.unsigned_intra_block)),
+                ("ozaki_is_complex", bool(oz_st.is_complex)),
             ]
         if tgt_st.has_skip_mask:
             seam_md += [("skip_mask_block", tgt_st.skip_mask_block), ("active_block_frac", tgt_st.active_block_frac)]

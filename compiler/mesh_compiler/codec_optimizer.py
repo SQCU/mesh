@@ -646,53 +646,63 @@ def _quantize_carry_free_mr_2d(w_mr: torch.Tensor, qmax: int, *, unsigned_intra_
 
 
 def pack_ozaki_iii_2d(wf: torch.Tensor, expr: ca.OzakiCrtCode) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Exact Grassmann phase-block-scaled Ozaki-III / Ozaki-IIIC CRT residue packer.
+    """Exact Grassmann cyclotomic / bilateral sign-stripped Ozaki-III / Ozaki-IIIC CRT packer.
 
-    Returns ``(w_hat_f32, slices_i8[P*active_C_p, N, K], rscale_eff_f32[N or 2*N])`` where
-    ``rscale_eff = rscale * sqrt(prod(moduli))`` prevents FP32 exponent overflow up to FP64+,
-    and when ``expr.unsigned_intra_block`` is True appends per-row ``mid_f32[N]`` for exact
-    epilogue offset reconciliation.
+    Returns ``(w_hat_f32, slices_i8[P*active_C_p, N, K], rscale_eff_f32[N or 3*N])`` where:
+      - ``SW[0:N] = rscale * sqrt(prod(moduli))`` prevents FP32 exponent overflow up to FP64+.
+      - When ``expr.unsigned_intra_block`` is True (real tensors), appends ``mid_W[N]`` and
+        ``sum_Wc[N] = sum_k (w_int * rscale)`` for exact 2-FMA bilateral affine epilogue recovery:
+            ``A @ W^T = (A^c @ W^c^T) + mid_W * sum(A) + mid_A * sum(W^c)``.
+      - When ``is_cplx`` is True, evaluates exact forward cyclotomic NTT roots
+        ``omega_{r,t} = zeta_j^{t(2r+1)} mod m_j`` via ``ozaki_cyclotomic.build_ozaki_modulus_plans``.
     """
+    from .ozaki_cyclotomic import build_ozaki_modulus_plans
+
     is_cplx = bool(expr.is_complex or wf.is_complex())
     b_man = max(2, min(int(expr.mantissa_bits), 52))
     q_max = float((1 << b_man) - 1)
-    m_prod, _, _ = ca.crt_garner_constants(expr.moduli)
-    sqrt_m = math.sqrt(float(m_prod))
     p_bits = int(expr.phase_bits)
     active_cp = int(expr.phase_channels) if is_cplx else 1
+    k_dim = int(wf.shape[-1])
+    m_prod, mod_plans = build_ozaki_modulus_plans(expr.moduli, phase_bits=p_bits, active_channels=active_cp, k_dim=k_dim)
+    sqrt_m = math.sqrt(float(m_prod))
     if is_cplx and wf.is_complex():
         wr64, wi64 = wf.real.detach().to(torch.float64).contiguous(), wf.imag.detach().to(torch.float64).contiguous()
         rscale = torch.maximum(wr64.abs().amax(dim=-1), wi64.abs().amax(dim=-1)).clamp_min(1e-12) / q_max
         wr_i = torch.round(wr64 / rscale.unsqueeze(-1)).to(torch.int64)
         wi_i = torch.round(wi64 / rscale.unsqueeze(-1)).to(torch.int64)
         slices: list[torch.Tensor] = []
-        for m in expr.moduli:
-            mi, half = int(m), int(m) // 2
-            zeta = ca.primitive_phase_root(mi, p_bits)
+        for pl in mod_plans:
+            mi, half = pl.modulus, pl.half
             for r_idx in range(active_cp):
-                root_pow = pow(zeta, 2 * r_idx + 1, mi)
+                root_pow = pl.fwd_ntt_roots[r_idx][1] if len(pl.fwd_ntt_roots[r_idx]) > 1 else 0
                 val = wr_i + root_pow * wi_i
                 slices.append((torch.remainder(val + half, mi) - half).to(torch.int8))
         w_hat = (wr_i.to(torch.float64) * rscale.unsqueeze(-1)).to(torch.float32)
         mid = torch.zeros_like(rscale)
+        sum_wc = torch.zeros_like(rscale)
     else:
         wf64 = wf.detach().to(torch.float64).contiguous()
         if expr.unsigned_intra_block:
-            mid = 0.5 * (wf64.amin(dim=-1) + wf64.amax(dim=-1))
+            mid = wf64.mean(dim=-1)
             wc64 = wf64 - mid.unsqueeze(-1)
         else:
             mid = torch.zeros((int(wf64.shape[0]),), dtype=torch.float64, device=wf64.device)
             wc64 = wf64
         rscale = wc64.abs().amax(dim=-1).clamp_min(1e-12) / q_max
         w_int = torch.round(wc64 / rscale.unsqueeze(-1)).to(torch.int64)
+        sum_wc = (w_int.to(torch.float64) * rscale.unsqueeze(-1)).sum(dim=-1)
         slices = []
-        for m in expr.moduli:
-            mi, half = int(m), int(m) // 2
+        for pl in mod_plans:
+            mi, half = pl.modulus, pl.half
             res = torch.remainder(w_int + half, mi) - half
             slices.append(res.to(torch.int8))
         w_hat = (w_int.to(torch.float64) * rscale.unsqueeze(-1) + mid.unsqueeze(-1)).to(torch.float32)
     rscale_base = (rscale * sqrt_m).to(torch.float32)
-    rscale_eff = (torch.cat([rscale_base, mid.to(torch.float32)], dim=0) if expr.unsigned_intra_block else rscale_base).contiguous()
+    rscale_eff = (
+        torch.cat([rscale_base, mid.to(torch.float32), sum_wc.to(torch.float32)], dim=0)
+        if expr.unsigned_intra_block else rscale_base
+    ).contiguous()
     return w_hat, torch.stack(slices, dim=0).contiguous(), rscale_eff
 
 

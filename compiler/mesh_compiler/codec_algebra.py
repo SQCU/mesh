@@ -26,6 +26,14 @@ from .algebra import (
 )
 from .basis_gauge_types import IDENTITY_BASIS, RAD_FWHT64_BASIS, OrthoBasis, OrthoKind
 from .hardware_model import CodecStructure, HwOperand, M5_ULTRA_NODE, NodeArch, derive_codec_bw, derive_local_linear_cost, get_node_arch
+from .ozaki_cyclotomic import (
+    OzakiModulusPlan,
+    build_ozaki_modulus_plans,
+    crt_garner_constants,
+    ozaki_scale_stride,
+    primitive_phase_root,
+    select_ozaki_moduli,
+)
 from .topology import DirectedLink
 
 # 1. Canonical Domain, Memory, Sharding, and Contract Types
@@ -543,77 +551,6 @@ class MixedRadixPack(_MicroIRMixin):
         ph_s = f",p{self.phase_bits}" if int(self.phase_bits) > 1 else ""
         pfx = "UMixedRadix" if self.unsigned_intra_block else "MixedRadix"
         return f"{pfx}[{self.row_pack}x{self.col_pack},b=({self.base_a},{self.base_w}),kw={self.k_window}{af_s}{ph_s}]{'^T' if self.is_adjoint else ''}({self.inner.label()})"
-
-
-def _is_prime_small(n: int) -> bool:
-    if n < 2: return False
-    if n % 2 == 0: return n == 2
-    d = 3
-    while d * d <= n:
-        if n % d == 0: return False
-        d += 2
-    return True
-
-
-def select_ozaki_moduli(
-    *, mantissa_bits: int, k_dim: int = 4096, phase_bits: int = 1, hw_max_mod: int = 255, num_moduli: int = 0
-) -> tuple[int, ...]:
-    """Select maximal pairwise-coprime prime-power CRT moduli <= hw_max_mod with m_j == 1 (mod 2^p) for p >= 2."""
-    p = int(phase_bits)
-    if p not in (1, 2, 3, 4):
-        raise ValueError(f"Grassmann phase_bits must be in {{1,2,3,4}}, got {p}")
-    hi = max(5, int(hw_max_mod))
-    step = 1 << p
-    pp_cands: list[int] = []
-    for q in range(2, hi + 1):
-        if not _is_prime_small(q):
-            continue
-        if p >= 2 and (q % step) != 1:
-            continue
-        if p == 1 and q == 2 and hi < 256:
-            # Keep odd moduli <= 255 centered symmetrically in [-127, 127] when hw_max_mod <= 255
-            continue
-        v = q
-        while v * q <= hi:
-            v *= q
-        pp_cands.append(v)
-    pp_cands.sort(reverse=True)
-    req_bits = 2.0 * float(max(1, int(mantissa_bits))) + math.log2(float(max(1, int(k_dim)))) + 1.0
-    chosen: list[int] = []
-    acc_bits = 0.0
-    for m in pp_cands:
-        chosen.append(m)
-        acc_bits += math.log2(float(m))
-        if num_moduli > 0 and len(chosen) >= int(num_moduli):
-            break
-        if num_moduli <= 0 and acc_bits >= req_bits:
-            break
-    if not chosen:
-        raise ValueError(f"No legal CRT moduli <= {hi} for phase_bits={p}")
-    return tuple(chosen)
-
-
-def primitive_phase_root(m: int, phase_bits: int) -> int:
-    """Primitive 2^p-th root of unity zeta in (Z/mZ)* satisfying zeta^(2^(p-1)) == -1 (mod m)."""
-    p, mi = int(phase_bits), int(m)
-    if p <= 1:
-        return 1
-    half, order = 1 << (p - 1), 1 << p
-    for g in range(2, mi):
-        if math.gcd(g, mi) == 1 and pow(g, half, mi) == mi - 1 and pow(g, order, mi) == 1:
-            return g
-    raise ValueError(f"No primitive {order}-th root of unity mod {mi}")
-
-
-def crt_garner_constants(moduli: Sequence[int]) -> tuple[int, tuple[int, ...], tuple[int, ...]]:
-    """Return ``(M_prod, M_j = M/m_j, inv_Mj = (M_j)^(-1) mod m_j)`` for exact CRT reconstruction."""
-    ms = tuple(int(m) for m in moduli)
-    m_prod = 1
-    for m in ms:
-        m_prod *= m
-    m_js = tuple(m_prod // m for m in ms)
-    inv_mjs = tuple(pow(mj % m, -1, m) for mj, m in zip(m_js, ms))
-    return m_prod, m_js, inv_mjs
 
 
 @dataclass(frozen=True)
