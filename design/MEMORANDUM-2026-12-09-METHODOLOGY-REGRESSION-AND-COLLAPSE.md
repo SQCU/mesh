@@ -315,3 +315,83 @@ An audit of the conversation transcript, git history, `design/SPEC-01..12`, and 
     1. Static gates (`mypy --config-file compiler/mypy-typed-core.ini`, `python -m compiler.mesh_compiler.abi_schema --verify`, `bin/mesh-no-numpy-guard.py --check compiler/mesh_compiler`) pass cleanly.
     2. Live `studio-1` A/B comparing `multi_dispatch_domain` `(C)` vs `die_partitioned` `(B)` vs pinned `single_domain` vs `PERSISTENT_ICB` `(D)` across representative shapes & codecs, and full 4-host fleet Pareto certification (`studio-1`, `m6v1`, `m4-mini`, `ws-1`; `ws-2` & `controller-mbp` untouched) passes 100% OK with zero regressions under `compare_moment_vectors`.
     3. Independent reviewer (`Codex GPT-6.2-Astra`) audits the complete `D1`–`D5` diff and certified ledger entries before any checkbox is flipped from `[\]` to `[X]`.
+  - **Independent Review Record (`Codex GPT-6.2-Astra`, `ed47d5e3a`, 2026-12-10):** `BLOCK` on `D1`–`D5` pending fixes:
+    - `D1`: `supports_independent_domain_megakernels`, `max_pinned_single_domain_tgs`, and `domain_binding_ids_for` disagree when `domain_binding_recipe="none"` / empty `domain_cluster_group_ids` (`hardware_model.py:253, 321` fabricates `range(n)`).
+    - `D2`: `multi_dispatch_domain` `(C)` admitted with `domain_binding_recipe="none"` (`graph_lowering_dp.py:2778`); `(C)` barrier model omits emitted post-publish barrier & `D`-packet issue term (`graph_lowering_dp.py:2892`).
+    - `D3`: `_rewrite_cross_die_global_stores` checks whole-body `"air.atomic.fence"` text (`air_megakernel.py:687`); `use_hw_probe` ignores `kernel_plan.entry_probe_required` (`air_megakernel.py:816`); writeback and output publish lack an intervening barrier when aliased (`air_megakernel.py:1694-1740`); short `bind_ids` falls back to loop index (`air_megakernel.py:1882`).
+    - `D4`: `want_mega` gates MTL3 bound launch on `g->use_mtl4` (`metal_graph_exec.mm:1667`); abort ack can authorize control-buffer reuse before all old TGs finish / `mega_cb3` completes (`metal_graph_exec.mm:631`, `air_megakernel.py:1858`).
+    - `D5`: 185/185 execution OK, but full-vector `compare_moment_vectors` flagged cold-cache `compile_ms` plus M4 cold-DVFS `ref_lin_bf16_m16` and M6 `ref_tp_w12` MSE/width delta.
+
+---
+
+## 9. LLVM/AIR Lowering Chain Invariant Propagation & Re-Annotation (`L1`–`L8`, A Priori `[ ]` Checklist)
+
+- **Origin:** Operator directive (2026-12-10) + independent dual peer review by **Codex GPT-6.2-Astra** and **Gemini Carbon** against Apple LLVM `32023.883` (`air64_v28-apple-macosx26.0.0`, Metal 4.0: `air-as` → `air-opt -O3` → `metallib` → `air-validate`).
+- **Observed Ground Truth on Installed Toolchain:**
+  - Across `compiler/mesh_compiler/`, current AIR emission has **0** `llvm.assume`, **0** `!invariant.load`, **0** `!range`, **0** `noalias` pointer params (outside `@llvm.memcpy`), and `"air.buffer_size"` only on `const_f32`.
+  - **Proven `air-opt -O3` wins (zero extra pass flags):**
+    1. `!alias.scope` + `!noalias` on `inttoptr` pointers from `%PTR_TAB` collapses 2 loads across an intervening `inttoptr` store → **1 load**.
+    2. `addrspace(2)` + `!invariant.load !{}` on `%PTR_TAB` hoists pointer-table lookups + `inttoptr` **out of loops across 16 `@air.wg.barrier`s** (vs 16 reloads before).
+    3. `llvm.assume(i1 true) [ "align"(%p, i64 N) ]` / pointer-typed table loads with `!nonnull`, `!align`, `!dereferenceable` automatically promote downstream load/store alignment from `align 4` → `align 16/256`.
+    4. `llvm.assume(i1 %ok)` on `%tid < wg_size` folds guards/selects to constants and strength-reduces `k * wg_size + tid` to `(k << log2) | tid`.
+  - **Toolchain Constraints (Verified — Do Not Violate):**
+    - `air-as` rejects LLVM 16+ `memory(...)` attributes — must use legacy LLVM 15 effect vocabulary (`argmemonly`, `readonly`, `writeonly`, `readnone`, `nofree`, `nosync`, `willreturn`, `mustprogress`, `speculatable`).
+    - Canonical Metal 4.0 workgroup size is **both** `"max-work-group-size"="<wg>"` (fn attr) AND `!{!"air.max_work_group_size", i32 <wg>}` (`!air.kernel` operand); `!{!"air.max_total_threads_per_threadgroup", ...}` and `!{!"air.reqd_work_group_size", ...}` **fail `air-opt -O3`** (`metadata AIKernelFunction is corrupted`).
+    - `!range` is valid **only** on `load`, `call`, and `invoke` (fails verifier on `add`); use `llvm.assume` for parameter/arithmetic bounds.
+    - Keep `@__tensorops_impl_*` (`section "air.externally_defined"`) attrs matched to Apple's Metal 4.0 headers (`#7`/`#12`), and preserve `!air.version` on all AIR modules.
+    - `"air.uniform"` / `!air.uniform !{}` parse cleanly but have no proven AGX effect; uniformity must be carried via identifiable SSA, `addrspace(2)`, and `air.simd_shuffle` / hoisted scalar loads.
+- **Grounded Standards:** `AGENTS.md`, `THREAT-MODEL.md`, `design/SPEC-01..12`. Every item is committed a priori as `[ ]`, flipped to `[\]` after code + static gates + IR/metallib verification + live silicon Pareto certification, and flipped to `[X]` **only** after independent reviewer sign-off.
+
+- [ ] **L1 — (P0 Precondition) Make Megakernel Lifting & Cross-Die Coherent-Store Rewriting Annotation-Safe (`air_megakernel.py`, `air_emitter.py`)**
+  - **Exact Changes:**
+    1. Generalize `_STORE_GLOBAL_RE` (`air_megakernel.py:651`) to accept and preserve trailing LLVM instruction metadata (`, !alias.scope ...`, `, !noalias ...`, `, !llvm.access.group ...`, `, !tbaa ...`) and exact original alignment when lowering to `@air.store.system_coherent{,.volatile}.*` (currently trailing metadata silently bypasses the regex and drops cross-die visibility!).
+    2. Generalize `_lift_kernel_ir` (`air_megakernel.py:45, 614-637`) to parse arbitrary function attribute group IDs (not hardcoded `local_unnamed_addr #0`), preserve parameter attributes (`readonly`/`writeonly`/`nocapture`/`noundef`/`align`/`dereferenceable`/`noalias` where valid), stop unconditionally rewriting `addrspace(2)* -> addrspace(1)*`, and remap/freshen imported module metadata IDs (scopes, access groups, loop IDs) without collisions.
+    3. Fix latent bugs surfaced during audit: add missing `@air.fast_fmin.f32` and `@air.simd_min.f32` declarations to `air_emitter.py:3078-3085` (called by `codec_micro_ir.py:1436-1437`), emit missing `#11`/`#15`/`#9` call-site attrs in `codec_micro_ir.py:653, 659, 1400-1460`, and fix `_emit_udiv_urem_const` `d == 1` returning `(0, val)` instead of `(val, 0)` in `tile_air_lowering.py:480`.
+  - **Verification Gate:** Lower an annotated kernel (with `!alias.scope`, non-`#0` fn group, `addrspace(2)` arg, and `INT4_ASYM`/`LOG_RANGE` codec) both standalone and through `compile_persistent_megakernel`; verify preserved metadata, alignment, volatility, and clean `air-as` → `air-opt -O3` → `metallib` → `air-validate`.
+
+- [ ] **L2 — (P0 Correctness) Propagate `FpContract` (Strict `IEEE_RN` vs `FMA_FUSED`), Protect Ozaki `TwoSum` / Cody-Waite, and Fix `-inf` / Subnormal Hazards (`air_emitter.py`, `tile_air_lowering.py`, `codec_micro_ir.py`, `algebra.py`)**
+  - **Exact Changes:**
+    1. Emit a strict IEEE function attribute group (omitting `"unsafe-fp-math"`, `"approx-func-fp-math"`, `"no-infs-fp-math"`, `"no-nans-fp-math"`, `"no-signed-zeros-fp-math"`) and module-level `!{!"air.compile.fast_math_disable"}` whenever any kernel in the module requires `FpContract.IEEE_RN`, Ozaki Knuth `TwoSum` (`air_emitter.py:1557-1588`), or Cody-Waite range reduction (`tile_air_lowering.py:699-700`).
+    2. Lower `f32_fma` (`tile_air_lowering.py:226`) to `@air.fma.f32` when `FpContract.FMA_FUSED` is required, and emit `contract` (not unconditional `fast`) where only FMA fusion is authorized; never let algebraic associativity alone authorize `nnan`/`ninf`/`nsz` or permutation of noncommutative scans (`algebra.py:496`).
+    3. Eliminate `-inf` sentinel under `ninf`/`fast` (`tile_air_lowering.py:65`) and replace subnormal `1e-38` (`algebra.py:516, 524`, flushed to `0.0` under `denorms_disable`) with a normal FP32 floor (`>= 1e-30`) or explicit IEEE denorm-preserving mode.
+  - **Verification Gate:** Inspect post-`air-opt -O3` IR for Ozaki DD `TwoSum` and Cody-Waite verifying zero fused/reassociated cancellations; run cancellation-sensitive inputs & noncommutative scans on live silicon; `air-validate` clean.
+
+- [ ] **L3 — (P0 Performance) Megakernel `%PTR_TAB` Immutability, `addrspace(2)` Promotion, and Scoped Alias Separation (`air_megakernel.py`, `page_table_ir.py`, `metal_solved_exec.py`)**
+  - **Exact Changes:**
+    1. Emit `!invariant.load !{}` on all `%PTR_TAB` entry loads (`air_megakernel.py:1185, 1212, 1374`) and promote immutable `%PTR_TAB` and `%CONST_SLAB` to `addrspace(2)*` (with matching `!air.kernel` reflection and `noalias nocapture noundef readonly align 16 dereferenceable(...)`).
+    2. Synthesize `!alias.scope` / `!noalias` + `llvm.experimental.noalias.scope.decl` from `CooperativePageTablePlan` physical byte intervals (`page_table_ir.py:70-153, 361-480`) and `AliasSlice` lifetimes (`fabric_flow_ir.py:31, 487-492`) onto lifted helper accesses and `_emit_bulk_copy_ir` (strictly respecting in-place dispatches, reused arena slots, overlapping views, domain replicas, and gen-slot rings).
+    3. Emit `call void @llvm.assume(i1 true) [ "align"(i8 addrspace(1)* %psym, i64 <align>) ]` (plus `!nonnull`/`!dereferenceable` on proven populated non-zero-byte entries) after `%PTR_TAB` `inttoptr` (`air_megakernel.py:1186, 1213, 1375`).
+  - **Verification Gate:** Inspect post-`air-opt -O3` IR confirming (a) `%PTR_TAB` loads hoisted out of barrier loops, (b) redundant loads eliminated across disjoint `inttoptr` stores, (c) pointee alignment raised to proven `align`, and (d) true dependences preserved on in-place / aliased arena views; live silicon bit-exact pass.
+
+- [ ] **L4 — (P1) Carry Physical Buffer Contracts (`noalias`, `align`, `dereferenceable`, `nonnull`, `"air.buffer_size"`, Codec/Output Roles) Through Direct & Lifted Signatures (`air_emitter.py`, `tile_air_lowering.py`, `codec_micro_ir.py`, `page_table_ir.py`)**
+  - **Exact Changes:**
+    1. Propagate exact per-binding `(size_bytes, final_align_bytes, access_mode, is_immutable)` from `CooperativePageTablePlan` / `BufferSpec` (`codec_micro_ir.py:37, 227`) / dispatch bindings through `_format_air_sig` (`air_emitter.py:78-94`) and `!air.kernel` (`air_emitter.py:3126-3131`): emit LLVM `noalias`, `align A` (computed from base allocation + final byte offset), `dereferenceable(N)`, `nonnull` (for proven populated bindings), and `"air.buffer_size"` on `addrspace(1)` buffers.
+    2. Emit `!invariant.load !{}` on loads from proven-immutable weights, scales, codebooks/device LUTs, RoPE tables, and constant slabs (never on staged TG LUTs repopulated between stages or prior-op outputs).
+    3. Specialize NAX `%O` schema (`air_emitter.py:1879, 2388`) to `buf_w` / `writeonly` when `not accum_out` and epilogue does not read old `%O`, and annotate `compile_air_icb_control_metallib` signatures (`air_emitter.py:3310-3338`) with `noalias nocapture noundef`.
+  - **Verification Gate:** Inspect standalone, ICB, and megakernel `!air.kernel` metadata and post-`-O3` IR across overwrite vs accumulating GEMM, device vs staged LUT, nonzero-offset subviews, and zero-byte bindings; `air-validate` clean.
+
+- [ ] **L5 — (P1) Propagate Launch, Domain, & Tile Partition Value Bounds (`llvm.assume`, `!range`, `"max-work-group-size"`, `nuw`/`nsw`/`exact`) (`air_emitter.py`, `air_megakernel.py`, `tile_air_lowering.py`, `tile_monoid_ir.py`)**
+  - **Exact Changes:**
+    1. Emit canonical `"max-work-group-size"="<wg>"` on per-kernel attribute groups alongside `!{!"air.max_work_group_size", i32 <wg>}` (`air_emitter.py:3142, 3147`).
+    2. Emit entry `llvm.assume` bounds derived strictly from `PersistentKernelPlan` / `ParetoTilePlan` (`%tid < wg_size`, `%group.x < grid_x` / `c_d`, `%dom_id < n_doms`, `%local_tg < dom_tgs`) and `!range` on bounded runtime loads (2-way probe `%dom_id` `!range !{i32 0, i32 2}`, worksteal tickets, ring slot indices `air_megakernel.py:213-215, 1621, 1639, 1758-1759, 1809`).
+    3. Consume `DomainPartition` (`tile_monoid_ir.py:849`) interior proofs in affine/element guards (`tile_air_lowering.py:496, 1809`) to elide per-element tail compares on proven divisible interiors; emit `exact` on proven-divisible `lshr`/`udiv` (`air_emitter.py:2974, 1440`, `tile_air_lowering.py:691`) and `nuw`/`nsw` on proven non-wrapping monotonic indices (`tile_air_lowering.py:714`, `air_emitter.py:2973`, `codec_micro_ir.py:1426-1460`).
+  - **Verification Gate:** Inspect post-`-O3` IR confirming guard elimination, `shl`+`or` bit folding, and strength reduction on divisible interiors while preserving exact bounds checks on odd/ragged/causal/indirect tails.
+
+- [ ] **L6 — (P2) TG-SRAM Alignment Preservation, Scoped Live Slices, & `llvm.lifetime.start/end.p3i8` (`air_emitter.py`, `air_megakernel.py`)**
+  - **Exact Changes:**
+    1. Preserve maximum required alignment across all lifted TG arrays on shared `@..._tg` (`air_megakernel.py:1130`, not hardcoded `align 16`), add `unnamed_addr` on TG-SRAM and constant descriptor globals (`air_emitter.py:472, 2943-2945`; `air_megakernel.py:1120-1130`).
+    2. Emit `@llvm.lifetime.start.p3i8` / `@llvm.lifetime.end.p3i8` around reused TG-SRAM phases (`air_emitter.py:2292-2365` `sm_c`/`sm_sb`/`sm_pub`, and per-op `@..._tg` slices in `air_megakernel.py:692-708, 1130`) plus `!alias.scope` / `!noalias` for simultaneously live disjoint slices within one frame.
+  - **Verification Gate:** Inspect post-`-O3` IR for multi-array stages and cross-phase reuse confirming preserved handoff barriers, clean `air-validate`, and measured register/spill/occupancy on live Apple Silicon.
+
+- [ ] **L7 — (P2) Per-Loop `!llvm.loop` Metadata & Alignment-Proven Copy Widening (`air_emitter.py`, `tile_air_lowering.py`, `air_megakernel.py`)**
+  - **Exact Changes:**
+    1. Replace single shared `!99` (`llvm.loop.unroll.full` on dynamic `%num_el` TensorOps loops, `air_emitter.py:514, 523, 1452, 1483, 1513, 3166`) with fresh per-loop metadata nodes: `llvm.loop.unroll.disable` on spin/poll/barrier loops (`poll_hdr`, `bar_wait`, `dp_s2`), `llvm.loop.mustprogress` + bounded `unroll.count` / `vectorize.enable` on compute loops (`emit_for_loop` `tile_air_lowering.py:365-391`, `kv_loop`, `k_hdr`, `g_hdr`, `d{di}_hdr`), and `llvm.loop.parallel_accesses` + `!llvm.access.group` only on proven iteration-independent memory ops.
+    2. Compute proven alignment of both endpoints (including binding + domain + ring offsets) in `_emit_bulk_copy_ir` (`air_megakernel.py:403, 1099, 1281`): widen ordinary disjoint aligned copies to 16-byte `<2 x i64>` / `<4 x i32>` with exact tail handling, and never emit unconditional `align 8` on unaligned views.
+  - **Verification Gate:** Verify odd-size and nonzero-offset bulk copies bit-exact on live silicon; inspect vector widths, coherent calls, code size, and occupancy.
+
+- [ ] **L8 — (P3) Uniform SSA Propagation, Leaf Function/Intrinsic Effect Precision, & Reproducible Pass Fingerprinting (`air_emitter.py`, `tile_air_lowering.py`, `air_megakernel.py`, `hardware_model.py`)**
+  - **Exact Changes:**
+    1. Preserve `TileMonoidProgram.uniform_values` (`tile_monoid_ir.py:45, 440, 894`) as shared group-uniform SSA (hoisting stable scalar loads, lowering known constant-slab entries to scalars or `addrspace(2)`, and using `air.simd_shuffle` broadcasts for subgroup-uniform values rather than per-lane `addrspace(3)` reloads of `%dom_id`/`%local_tg`/`%dom_tgs`/`%d{di}_t`).
+    2. Refine legacy LLVM 15 function/intrinsic attribute groups (`air_emitter.py:3067-3156`): add `mustprogress willreturn` on finite `#0` kernels (never `willreturn` on persistent `step_hdr` polling kernels!), `mustprogress` on `#15` (`air.wg.barrier`/`air.simd_*`), `speculatable` on `#4` (`air.fast_*`/`air.fma.*`), `argmemonly nofree willreturn` (+ `readonly`/`writeonly`) on non-volatile `system_coherent` and `atomic.global.*`, match `#2` call-site attrs on `@mesh_tensor_size`/`@sz_*` (`air_emitter.py:2949-2951`; `air_megakernel.py:1174`), remove unused `#16/#17/#18`, and include `AirToolchain.toolchain_hash` + effective `air-opt` flags in `compile_air_metallib`'s cache key (`air_emitter.py:3203`).
+    3. Run full 4-host fleet Pareto certification (`studio-1`, `m6v1`, `m4-mini`, `ws-1`) and obtain independent reviewer sign-off (`Codex GPT-6.2-Astra`) before flipping any `L1`–`L8` checkbox from `[\]` to `[X]`.
+  - **Verification Gate:** Post-`-O3` IR & live 4-host fleet Pareto certification comparing GPU time, bandwidth utilization, dispatch count, occupancy/spills, and numerical accuracy vs certified baseline; independent reviewer sign-off.
