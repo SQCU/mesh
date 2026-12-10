@@ -180,35 +180,142 @@ class InterconnectFabric:
         return tuple(reversed(path))
 
     @classmethod
-    def from_mesh_stat(cls, stat: Mapping[str, Any], *, fabric_id: str = "live_mesh_stat", num_virtual_channels: int = 8, fallback_node_arch: Optional[NodeArch] = None) -> "InterconnectFabric":
-        dc = stat.get("dma_caps")
-        raw_s = DmaDriverCaps.from_dict(dc) if (isinstance(dc, Mapping) and dc) else DmaDriverCaps.from_mesh_stat(stat)
-        lnode, peer_tr = int(stat.get("node", 0)), {}
-        for pr in stat.get("peers") or ():
-            if isinstance(pr, Mapping) and (pn := int(pr.get("node", 0))) > 0 and (tr := str(pr.get("transport", "")).strip().lower()):
-                tn, pair = ("direct-nhi" if tr in ("direct-nhi", "direct_nhi", "nhi") else tr), (min(lnode, pn), max(lnode, pn))
-                if pair not in peer_tr or tn == "ibv": peer_tr[pair] = tn
-        parsed = []
-        for e in ((stat.get("map") or {}).get("links") or ()):
-            if not (isinstance(e, Sequence) and not isinstance(e, (str, bytes)) and len(e) >= 2): continue
-            u, v = min(int(e[0]), int(e[1])), max(int(e[0]), int(e[1]))
-            if len(e) <= 2 or e[2] is None or float(e[2]) <= 0.0:
-                raise ValueError(f"InterconnectFabric.from_mesh_stat link ({u}, {v}) missing positive rate_bps; refusing hardcoded default")
-            tr_e = str(e[3]).strip().lower() if (len(e) > 3 and e[3] is not None and str(e[3]).strip()) else peer_tr.get((u, v), "ibv")
-            parsed.append((u, v, int(e[2]), tr_e))
-        parsed.sort()
-        profs, links = [], []
-        for i, (u, v, bps, tr_e) in enumerate(parsed):
-            prof = resolve_transport_profile(bps, tr_e); profs.append(prof)
-            bw, lat, trn = float(prof.rate_gbs), float(prof.latency_us), getattr(prof, "transport", tr_e)
-            links.extend(InterconnectLink(f"mesh0_c{i}_n{s}_to_n{d}", trn, bw, lat, True, int(num_virtual_channels), s, d, 0, 0, bw, bw, TransferMechanism.TB5_MESH0_RDMA_WRITE, SyncDomain.MTL_SHARED_EVENT) for s, d in ((u, v), (v, u)))
+    def from_mesh_stat(
+        cls,
+        stat: Mapping[str, Any],
+        *,
+        fabric_id: str = "live_mesh_stat",
+        num_virtual_channels: int = 8,
+        fallback_node_arch: Optional[NodeArch] = None,
+        extra_links: Sequence[Mapping[str, Any]] = (),
+    ) -> "InterconnectFabric":
+        return cls.from_live_cluster_stats(
+            (stat,),
+            fabric_id=fabric_id,
+            num_virtual_channels=num_virtual_channels,
+            fallback_node_arch=fallback_node_arch,
+            extra_links=extra_links,
+        )
+
+    @classmethod
+    def from_live_cluster_stats(
+        cls,
+        stats: Sequence[Mapping[str, Any]],
+        *,
+        fabric_id: str = "live_mesh_cluster",
+        num_virtual_channels: int = 8,
+        fallback_node_arch: Optional[NodeArch] = None,
+        extra_links: Sequence[Mapping[str, Any]] = (),
+        node_models: Optional[Mapping[int, str]] = None,
+    ) -> "InterconnectFabric":
+        if not stats and not extra_links:
+            raise ValueError("InterconnectFabric.from_live_cluster_stats requires at least one live mesh-stat record or live link")
+        raw_s: Optional[DmaDriverCaps] = None
+        peer_meas: dict[tuple[int, int], list[tuple[str, float, float]]] = {}
+        peer_tr: dict[tuple[int, int], str] = {}
+        map_links_seen: dict[tuple[int, int], list[tuple[int, str]]] = {}
         arches: dict[int, NodeArch] = {}
-        for nd in stat.get("nodes") or ():
-            if not isinstance(nd, Mapping) or nd.get("node") is None: continue
-            nid, ms = int(nd["node"]), str(nd.get("model") or "").strip()
-            if ms: arches[nid] = resolve_node_arch_from_model(ms)
-            elif fallback_node_arch is not None: arches[nid] = fallback_node_arch
-        return cls(fabric_id, tuple(links), dma_caps=DmaDriverCaps.from_transport_profiles(profs, structural=raw_s), node_arches=arches)
+        for nid_k, ms_k in (node_models or {}).items():
+            if ms_k:
+                arches[int(nid_k)] = resolve_node_arch_from_model(str(ms_k))
+            elif fallback_node_arch is not None and int(nid_k) not in arches:
+                arches[int(nid_k)] = fallback_node_arch
+        for st in stats:
+            dc = st.get("dma_caps")
+            cur_s = DmaDriverCaps.from_dict(dc) if (isinstance(dc, Mapping) and dc) else DmaDriverCaps.from_mesh_stat(st)
+            if raw_s is None or int(cur_s.lane_wr_depth) > int(raw_s.lane_wr_depth):
+                raw_s = cur_s
+            lnode = int(st.get("node", 0))
+            for pr in st.get("peers") or ():
+                if not isinstance(pr, Mapping):
+                    continue
+                pn = int(pr.get("node", 0))
+                if pn <= 0 or lnode <= 0 or pn == lnode:
+                    continue
+                phase = str(pr.get("phase", "")).strip().upper()
+                if phase and phase != "PAIRED":
+                    continue
+                tr = str(pr.get("transport", "")).strip().lower()
+                tn = "direct-nhi" if tr in ("direct-nhi", "direct_nhi", "nhi") else (tr or "ibv")
+                pair = (min(lnode, pn), max(lnode, pn))
+                if pair not in peer_tr or tn == "direct-nhi":
+                    peer_tr[pair] = tn
+                r_gbs = float(pr.get("rate_gbs", 0.0) or 0.0)
+                h_us = float(pr.get("hop_alpha_us", 0.0) or 0.0)
+                if r_gbs > 0.0 and h_us > 0.0:
+                    peer_meas.setdefault(pair, []).append((tn, r_gbs, h_us))
+            local_pair_links: dict[tuple[int, int], list[tuple[int, str]]] = {}
+            for e in ((st.get("map") or {}).get("links") or ()):
+                if not (isinstance(e, Sequence) and not isinstance(e, (str, bytes)) and len(e) >= 2):
+                    continue
+                u, v = min(int(e[0]), int(e[1])), max(int(e[0]), int(e[1]))
+                if u == v:
+                    continue
+                if len(e) <= 2 or e[2] is None or float(e[2]) <= 0.0:
+                    raise ValueError(f"InterconnectFabric.from_mesh_stat link ({u}, {v}) missing positive rate_bps; refusing hardcoded default")
+                tr_e = str(e[3]).strip().lower() if (len(e) > 3 and e[3] is not None and str(e[3]).strip()) else peer_tr.get((u, v), "ibv")
+                local_pair_links.setdefault((u, v), []).append((int(e[2]), tr_e))
+            for pair, elist in local_pair_links.items():
+                if len(elist) > len(map_links_seen.get(pair, ())):
+                    map_links_seen[pair] = elist
+            for nd in st.get("nodes") or ():
+                if not isinstance(nd, Mapping) or nd.get("node") is None:
+                    continue
+                nid, ms = int(nd["node"]), str(nd.get("model") or "").strip()
+                if ms:
+                    arches[nid] = resolve_node_arch_from_model(ms)
+                elif fallback_node_arch is not None and nid not in arches:
+                    arches[nid] = fallback_node_arch
+        profs, links = [], []
+        link_idx = 0
+        for (u, v) in sorted(map_links_seen):
+            meas_list = list(peer_meas.get((u, v), ()))
+            for ci, (bps, tr_e) in enumerate(map_links_seen[(u, v)]):
+                prof = resolve_transport_profile(bps, tr_e)
+                profs.append(prof)
+                if ci < len(meas_list):
+                    trn, bw, lat = meas_list[ci]
+                else:
+                    bw, lat, trn = float(prof.rate_gbs), float(prof.latency_us), getattr(prof, "transport", tr_e)
+                links.extend(
+                    InterconnectLink(
+                        f"mesh0_c{link_idx}_n{s}_to_n{d}", trn, bw, lat, True,
+                        int(num_virtual_channels), s, d, 0, 0, bw, bw,
+                        TransferMechanism.TB5_MESH0_RDMA_WRITE, SyncDomain.MTL_SHARED_EVENT,
+                    )
+                    for s, d in ((u, v), (v, u))
+                )
+                link_idx += 1
+        for ex in extra_links:
+            if not isinstance(ex, Mapping):
+                continue
+            u, v = int(ex.get("u", 0)), int(ex.get("v", 0))
+            if u == v:
+                continue
+            pair = (min(u, v), max(u, v))
+            if pair in map_links_seen and not bool(ex.get("allow_parallel", False)):
+                continue
+            bw = max(0.05, float(ex.get("rate_gbs", 0.0) or 0.0))
+            lat = max(0.1, float(ex.get("latency_us", 0.0) or 0.0))
+            trn = str(ex.get("transport", "tb4_ip")).strip().lower()
+            mech = TransferMechanism.POSTED_P2P_WRITE if "pcie" in trn else TransferMechanism.TB5_MESH0_RDMA_WRITE
+            links.extend(
+                InterconnectLink(
+                    f"live_ex{link_idx}_n{s}_to_n{d}", trn, bw, lat, True,
+                    int(num_virtual_channels), s, d, 0, 0, bw, bw, mech, SyncDomain.SYS_RELEASE_ACQUIRE,
+                )
+                for s, d in ((u, v), (v, u))
+            )
+            link_idx += 1
+        if raw_s is None:
+            raw_s = DmaDriverCaps()
+        for ex in extra_links:
+            for end_k in ("u", "v"):
+                nid_e = int(ex.get(end_k, 0)) if isinstance(ex, Mapping) else 0
+                if nid_e > 0 and nid_e not in arches and fallback_node_arch is not None:
+                    arches[nid_e] = fallback_node_arch
+        eff_caps = DmaDriverCaps.from_transport_profiles(profs, structural=raw_s) if profs else raw_s
+        return cls(fabric_id, tuple(links), dma_caps=eff_caps, node_arches=arches)
 
     def max_flow_paths(self, src_nodes: Sequence[Any], dst_nodes: Sequence[Any], *, max_hops: int = 4, forbidden_nodes: frozenset[Any] = frozenset(), include_intra_node: bool = False) -> tuple[tuple[tuple[InterconnectLink, ...], float], ...]:
         """Exact Edmonds-Karp max-flow with residual back-edges and flow-path decomposition."""
@@ -548,49 +655,58 @@ def _laminar_1hop_phases(ws: int, direct_bw: Mapping[tuple[int, int], float], *,
 
 
 def solve_fabric_rank_permutation(fabric: InterconnectFabric, participants: Sequence[Placement] | Sequence[int], *, max_nodes: int = _BNB_NODE_BUDGET) -> tuple[tuple[int, ...], float]:
-    """Find physical node permutation minimizing weighted cut hop-latency via budgeted branch-and-bound."""
+    """Find physical node permutation maximizing bottleneck BW and minimizing hop latency via budgeted B&B."""
     nodes = [int(p.node_id) if isinstance(p, Placement) else int(p) for p in participants]
     ws = len(nodes)
     if ws <= 2: return tuple(nodes), 1.0
     dir_bw: dict[tuple[int, int], float] = {}
+    dir_lat: dict[tuple[int, int], float] = {}
     for lk in fabric.links:
         if not lk.is_intra_node:
-            k = (int(lk.src_node), int(lk.dst_node)); dir_bw[k] = dir_bw.get(k, 0.0) + float(lk.effective_bw_gbs())
-    sym = lambda u, v: 0.5 * (dir_bw.get((u, v), 0.0) + dir_bw.get((v, u), 0.0))
-    nbrs = [sorted((j for j in range(ws) if j != i), key=lambda j: (-sym(nodes[i], nodes[j]), j)) for i in range(ws)]
+            k = (int(lk.src_node), int(lk.dst_node))
+            dir_bw[k] = dir_bw.get(k, 0.0) + float(lk.effective_bw_gbs())
+            dir_lat[k] = min(dir_lat.get(k, float("inf")), float(lk.latency_us))
+    sym = lambda u, v: min(dir_bw.get((u, v), 0.0), dir_bw.get((v, u), 0.0))
+    slat = lambda u, v: max(dir_lat.get((u, v), 1e6), dir_lat.get((v, u), 1e6)) if sym(u, v) > 0.0 else 1e6
+    nbrs = [sorted((j for j in range(ws) if j != i), key=lambda j: (-1 if sym(nodes[i], nodes[j]) > 0.0 else 0, slat(nodes[i], nodes[j]), -sym(nodes[i], nodes[j]), j)) for i in range(ws)]
     max_inc = [max((sym(nodes[i], nodes[j]) for j in range(ws) if j != i), default=0.0) for i in range(ws)]
-    best_sc: tuple[float, float] | None = None
+    min_inc_lat = [min((slat(nodes[i], nodes[j]) for j in range(ws) if j != i), default=1e6) for i in range(ws)]
+    best_sc: tuple[int, float, float, float] | None = None
     best_ord: list[int] = []
     path = [0]
     expansions = 0
-    def _bnb(cur: int, visited: int, cur_min: float, cur_sum: float) -> None:
+    def _bnb(cur: int, visited: int, cur_min: float, cur_sum: float, cur_lat: float) -> None:
         nonlocal best_sc, best_ord, expansions
         if expansions >= max_nodes and best_sc is not None: return
         if len(path) == ws:
             close_w = sym(nodes[cur], nodes[0])
-            sc = (round(min(cur_min, close_w), 6), round(cur_sum + close_w, 6))
+            close_l = slat(nodes[cur], nodes[0])
+            mb = min(cur_min, close_w)
+            sc = (1 if mb > 0.0 else 0, round(mb, 6), round(-(cur_lat + close_l), 4), round(cur_sum + close_w, 6))
             if best_sc is None or sc > best_sc: best_sc, best_ord = sc, list(path)
             return
         if best_sc is not None:
             ub_min = cur_min
             ub_sum = cur_sum + max_inc[cur]
+            lb_lat = cur_lat + min_inc_lat[cur]
             for j in range(ws):
                 if not (visited & (1 << j)):
                     if max_inc[j] < ub_min: ub_min = max_inc[j]
                     ub_sum += max_inc[j]
-            if (round(ub_min, 6), round(ub_sum, 6)) <= best_sc: return
+                    lb_lat += min_inc_lat[j]
+            if (1 if ub_min > 0.0 else 0, round(ub_min, 6), round(-lb_lat, 4), round(ub_sum, 6)) <= best_sc: return
         expansions += 1
         for nxt in nbrs[cur]:
             if visited & (1 << nxt): continue
             w = sym(nodes[cur], nodes[nxt])
             nmin = w if w < cur_min else cur_min
-            if best_sc is not None and round(nmin, 6) < best_sc[0]: continue
+            if best_sc is not None and (1 if nmin > 0.0 else 0, round(nmin, 6)) < (best_sc[0], best_sc[1]): continue
             path.append(nxt)
-            _bnb(nxt, visited | (1 << nxt), nmin, cur_sum + w)
+            _bnb(nxt, visited | (1 << nxt), nmin, cur_sum + w, cur_lat + slat(nodes[cur], nodes[nxt]))
             path.pop()
-    _bnb(0, 1, math.inf, 0.0)
+    _bnb(0, 1, math.inf, 0.0, 0.0)
     best_p = tuple(nodes[i] for i in best_ord)
-    return best_p, float(best_sc[0] if best_sc is not None else 0.0)
+    return best_p, float(best_sc[1] if best_sc is not None else 0.0)
 
 def _partition_ranks_balanced(rank_subset: tuple[int, ...], group_size: int, p_eps: Sequence[Any], dir_bw: Mapping[tuple[Any, Any], float], flow_fn: Any, *, max_nodes: int = _BNB_NODE_BUDGET) -> tuple[tuple[int, ...], ...]:
     m, g, items = len(rank_subset), int(group_size), tuple(sorted(int(r) for r in rank_subset)); k = m // g
@@ -778,12 +894,13 @@ def solve_collective_execution_plan(
     dir_bw: dict[tuple[Any, Any], float] = {}; all_fab_eps: set[Any] = set()
     for lk in fabric.links:
         if use_dev or not lk.is_intra_node: u, v = _ep(lk, use_dev, False), _ep(lk, use_dev, True); all_fab_eps |= {u, v}; dir_bw[(u, v)] = dir_bw.get((u, v), 0.0) + float(lk.effective_bw_gbs())
-    forbidden_relays, fcache, lscache = frozenset(all_fab_eps) - frozenset(p_eps), {}, {}
+    fcache: dict[tuple[tuple[Any, ...], tuple[Any, ...]], float] = {}
+    lscache: dict[tuple[int, tuple[int, ...]], CrossingLinkSummary] = {}
     def _cflow(sa: Sequence[Any], sb: Sequence[Any]) -> float:
         ka, kb = tuple(sorted(set(sa))), tuple(sorted(set(sb)))
         if not ka or not kb or (set(ka) & set(kb)): return 0.0
         if (ka, kb) not in fcache:
-            ps = fabric.max_flow_paths(ka, kb, max_hops=4, forbidden_nodes=forbidden_relays, include_intra_node=use_dev) or fabric.max_flow_paths(ka, kb, max_hops=8, forbidden_nodes=frozenset(), include_intra_node=use_dev)
+            ps = fabric.max_flow_paths(ka, kb, max_hops=6, forbidden_nodes=frozenset(), include_intra_node=use_dev)
             fcache[(ka, kb)] = sum(bw for _, bw in ps)
         return fcache[(ka, kb)]
     _flow = lambda nu, nv: 0.0 if nu == nv else _cflow((nu,), (nv,))
@@ -1035,12 +1152,32 @@ def solve_collective_execution_plan(
             if use_dev or not lk.is_intra_node:
                 lu, lv = _ep(lk, use_dev, False), _ep(lk, use_dev, True)
                 dir_lat[(lu, lv)] = min(dir_lat.get((lu, lv), float("inf")), float(lk.latency_us))
-        ring_edges_ok = all(dir_bw.get((p_eps[u], p_eps[(u + 1) % ws]), 0.0) > 0.0 and dir_bw.get((p_eps[(u + 1) % ws], p_eps[u]), 0.0) > 0.0 for u in range(ws))
+        ring_order = list(range(ws))
+        if not use_dev and ws >= 3:
+            perm_nids, perm_bw = solve_fabric_rank_permutation(fabric, participants)
+            if perm_bw > 0.0 and len(perm_nids) == ws:
+                nid_to_r = {int(p.node_id): idx for idx, p in enumerate(participants)}
+                if all(nid in nid_to_r for nid in perm_nids):
+                    ring_order = [nid_to_r[nid] for nid in perm_nids]
+        ring_edges_ok = all(
+            dir_bw.get((p_eps[ring_order[u]], p_eps[ring_order[(u + 1) % ws]]), 0.0) > 0.0
+            and dir_bw.get((p_eps[ring_order[(u + 1) % ws]], p_eps[ring_order[u]]), 0.0) > 0.0
+            for u in range(ws)
+        )
         if ring_edges_ok:
-            ring_bw = min(min(dir_bw[(p_eps[u], p_eps[(u + 1) % ws])], dir_bw[(p_eps[(u + 1) % ws], p_eps[u])]) for u in range(ws))
-            ring_lat = max(max(dir_lat.get((p_eps[u], p_eps[(u + 1) % ws]), float(caps.hop_alpha_us)), dir_lat.get((p_eps[(u + 1) % ws], p_eps[u]), float(caps.hop_alpha_us))) for u in range(ws))
-            ring_hops = 1.0 if ws == 2 else 2.0 * float(ws // 2)
-            t_ring_comm = (float(ws - 1) / float(ws)) * (wfb_r / (max(1e-6, ring_bw) * 1e3)) + ring_hops * ring_lat
+            ring_pairs = [(ring_order[u], ring_order[(u + 1) % ws]) for u in range(ws)]
+            ring_bw = min(min(dir_bw[(p_eps[u], p_eps[v])], dir_bw[(p_eps[v], p_eps[u])]) for u, v in ring_pairs)
+            edge_lats = [
+                max(dir_lat.get((p_eps[u], p_eps[v]), float(caps.hop_alpha_us)), dir_lat.get((p_eps[v], p_eps[u]), float(caps.hop_alpha_us)))
+                for u, v in ring_pairs
+            ]
+            if ws == 2:
+                ring_lat_tot = edge_lats[0]
+            else:
+                half_h = ws // 2
+                max_half_lat = max(sum(edge_lats[(i + k) % ws] for k in range(half_h)) for i in range(ws))
+                ring_lat_tot = 2.0 * max_half_lat
+            t_ring_comm = (float(ws - 1) / float(ws)) * (wfb_r / (max(1e-6, ring_bw) * 1e3)) + ring_lat_tot
             cand_s_r = [1]
             if int(grid_row) >= 2:
                 cand_s_r.extend(s for s in range(2, min(mstrips, int(grid_row), int(rows)) + 1) if int(grid_row) % s == 0 and int(rows) % s == 0 and gslots * s <= rem_sl0)
@@ -1049,12 +1186,95 @@ def solve_collective_execution_plan(
                 ev_r = (max(comp_us + t_ring_comm / s, comp_us / s + t_ring_comm) if (comp_us > 0.0 and s > 1) else (comp_us + t_ring_comm)) + s * float(caps.doorbell_alpha_us) + 0.05 * (s - 1)
                 if ev_r < best_r_us - 1e-9:
                     best_r_us, best_r_s = ev_r, int(s)
-            pm_ring = [(1 << u) | (1 << ((u + 1) % ws)) | (1 << ((u - 1) % ws)) for u in range(ws)]
-            fp_rs = [(u, (u + 1) % ws, 0) for u in range(ws)] + [((u + 1) % ws, u, 0) for u in range(ws)]
+            pm_ring = [1 << u for u in range(ws)]
+            fp_rs: list[tuple[int, int, int]] = []
+            for u, v in ring_pairs:
+                pm_ring[u] |= 1 << v; pm_ring[v] |= 1 << u
+                fp_rs.extend(((u, v, 0), (v, u, 0)))
             res_rs = (TRANSPORT_DIRECT_RING, best_r_s, 0, round(best_r_us, 4), gslots * best_r_s if rem_sl0 >= gslots * best_r_s else 0, "row")
             cand_ring = _plan((_mk(0, "ring_allreduce", pm_ring, [0] * ws, [0] * ws, int(rows), 0, res_rs, -1, -1, True, eppf=ep_r, st_ck="allreduce", shard_b_ov=sh_b_r, flow_pairs_ov=fp_rs),), round(best_r_us, 4), int(bn_nid), best_r_s, "allreduce")
             if best is None or cand_ring.est_us < best.est_us - 1e-9:
                 best = cand_ring
+        # Multi-port packed streaming-reduction trees over the full physical fabric (including non-computing switch/relay nodes)
+        if ws >= 2 and all_fab_eps:
+            import heapq
+            fab_adj_lat: dict[Any, list[tuple[Any, float, float]]] = {}
+            for lk in fabric.links:
+                if use_dev or not lk.is_intra_node:
+                    lu, lv = _ep(lk, use_dev, False), _ep(lk, use_dev, True)
+                    fab_adj_lat.setdefault(lu, []).append((lv, float(lk.latency_us), float(lk.effective_bw_gbs())))
+            def _dijkstra_lat(src_ep: Any) -> tuple[dict[Any, float], dict[Any, int], dict[Any, Any]]:
+                dist_m: dict[Any, float] = {src_ep: 0.0}
+                hops_m: dict[Any, int] = {src_ep: 0}
+                par_m: dict[Any, Any] = {}
+                hq: list[tuple[float, int, Any]] = [(0.0, 0, src_ep)]
+                while hq:
+                    d_cur, h_cur, u_ep = heapq.heappop(hq)
+                    if d_cur > dist_m.get(u_ep, float("inf")) + 1e-9:
+                        continue
+                    for v_ep, l_uv, _bw_uv in fab_adj_lat.get(u_ep, ()):
+                        nd = d_cur + l_uv
+                        if nd < dist_m.get(v_ep, float("inf")) - 1e-9:
+                            dist_m[v_ep] = nd
+                            hops_m[v_ep] = h_cur + 1
+                            par_m[v_ep] = u_ep
+                            heapq.heappush(hq, (nd, h_cur + 1, v_ep))
+                return dist_m, hops_m, par_m
+            best_root_ecc = float("inf")
+            best_root_hops = 0
+            best_root_idx = 0
+            best_par_m: dict[Any, Any] = {}
+            for r_cand in range(ws):
+                dm_c, hm_c, pm_c = _dijkstra_lat(p_eps[r_cand])
+                if not all(p_eps[u] in dm_c for u in range(ws)):
+                    continue
+                ecc_c = max(dm_c[p_eps[u]] for u in range(ws))
+                mh_c = max(hm_c[p_eps[u]] for u in range(ws))
+                if ecc_c < best_root_ecc - 1e-9 or (abs(ecc_c - best_root_ecc) <= 1e-9 and mh_c < best_root_hops):
+                    best_root_ecc, best_root_hops, best_root_idx, best_par_m = ecc_c, mh_c, r_cand, pm_c
+            if math.isfinite(best_root_ecc):
+                # Aggregate multi-port node egress/ingress capacity AND full-fabric max-flow bisection (uses all switch/relay nodes!)
+                port_bw_min = min(
+                    min(
+                        sum(bw for (s_e, _), bw in dir_bw.items() if s_e == p_eps[u]),
+                        sum(bw for (_, d_e), bw in dir_bw.items() if d_e == p_eps[u]),
+                    )
+                    for u in range(ws)
+                )
+                bisect_eff_bw = port_bw_min
+                if ws >= 3:
+                    for ca, cb in fcuts:
+                        if ca and cb:
+                            ea, eb_ = [p_eps[r] for r in ca], [p_eps[r] for r in cb]
+                            cut_bw = min(_cflow(ea, eb_), _cflow(eb_, ea))
+                            if cut_bw > 0.0:
+                                min_side = min(len(ca), len(cb))
+                                bisect_eff_bw = min(bisect_eff_bw, cut_bw / float(max(1, min_side)))
+                eff_tree_bw = max(1e-6, min(port_bw_min, bisect_eff_bw))
+                # Packed streaming-reduction trees: all ports run in parallel (2*(W-1)/W / eff_tree_bw for RS+AG)
+                t_tree_bw = 2.0 * (float(ws - 1) / float(ws)) * (wfb_r / (eff_tree_bw * 1e3))
+                t_tree_lat = 2.0 * best_root_ecc
+                cand_s_t = [1]
+                if int(grid_row) >= 2:
+                    cand_s_t.extend(s for s in range(2, min(mstrips, int(grid_row), int(rows)) + 1) if int(grid_row) % s == 0 and int(rows) % s == 0 and gslots * s <= rem_sl0)
+                best_t_us, best_t_s = float("inf"), 1
+                for s in cand_s_t:
+                    # Streaming-reduction pipelining across s strips overlaps compute, transfer, and tree hops
+                    t_pipe_lat = t_tree_lat + (t_tree_bw / float(s)) * float(max(0, best_root_hops - 1)) * 0.25 if s > 1 else t_tree_lat
+                    ev_t = (max(comp_us + t_tree_bw / s, comp_us / s + t_tree_bw) if (comp_us > 0.0 and s > 1) else (comp_us + t_tree_bw)) + t_pipe_lat + s * float(caps.doorbell_alpha_us) + 0.05 * (s - 1)
+                    if ev_t < best_t_us - 1e-9:
+                        best_t_us, best_t_s = ev_t, int(s)
+                pm_tree = [1 << u for u in range(ws)]
+                fp_tree: list[tuple[int, int, int]] = []
+                for u in range(ws):
+                    if u != best_root_idx:
+                        pm_tree[u] |= 1 << best_root_idx
+                        pm_tree[best_root_idx] |= 1 << u
+                        fp_tree.extend(((u, best_root_idx, 0), (best_root_idx, u, 0)))
+                res_tr = (TRANSPORT_DIRECT_RING, best_t_s, 1, round(best_t_us, 4), gslots * best_t_s if rem_sl0 >= gslots * best_t_s else 0, "row")
+                cand_tree = _plan((_mk(0, "packed_tree_allreduce", pm_tree, [0] * ws, [0] * ws, int(rows), 0, res_tr, -1, -1, True, eppf=ep_r, st_ck="allreduce", shard_b_ov=sh_b_r, flow_pairs_ov=fp_tree),), round(best_t_us, 4), int(bn_nid), best_t_s, "allreduce")
+                if best is None or cand_tree.est_us < best.est_us - 1e-9:
+                    best = cand_tree
         for g0 in range(2, ws):
             if ws % g0 != 0:
                 continue
@@ -1062,13 +1282,13 @@ def solve_collective_execution_plan(
             if g1 < 2:
                 continue
             grp_nbr = lambda u, _g0=g0: (u // _g0) * _g0 + ((u + 1) % _g0)
-            ax0_grp = all(dir_bw.get((p_eps[u], p_eps[grp_nbr(u)]), 0.0) > 0.0 and dir_bw.get((p_eps[grp_nbr(u)], p_eps[u]), 0.0) > 0.0 for u in range(ws))
-            ax0_glb = all(dir_bw.get((p_eps[u], p_eps[(u + 1) % ws]), 0.0) > 0.0 and dir_bw.get((p_eps[(u + 1) % ws], p_eps[u]), 0.0) > 0.0 for u in range(ws))
-            ax1_ok = all(dir_bw.get((p_eps[u], p_eps[(u + g0) % ws]), 0.0) > 0.0 and dir_bw.get((p_eps[(u + g0) % ws], p_eps[u]), 0.0) > 0.0 for u in range(ws))
+            ax0_grp = all(dir_bw.get((p_eps[ring_order[u]], p_eps[ring_order[grp_nbr(u)]]), 0.0) > 0.0 and dir_bw.get((p_eps[ring_order[grp_nbr(u)]], p_eps[ring_order[u]]), 0.0) > 0.0 for u in range(ws))
+            ax0_glb = all(dir_bw.get((p_eps[ring_order[u]], p_eps[ring_order[(u + 1) % ws]]), 0.0) > 0.0 and dir_bw.get((p_eps[ring_order[(u + 1) % ws]], p_eps[ring_order[u]]), 0.0) > 0.0 for u in range(ws))
+            ax1_ok = all(dir_bw.get((p_eps[ring_order[u]], p_eps[ring_order[(u + g0) % ws]]), 0.0) > 0.0 and dir_bw.get((p_eps[ring_order[(u + g0) % ws]], p_eps[ring_order[u]]), 0.0) > 0.0 for u in range(ws))
             if not ((ax0_grp or ax0_glb) and ax1_ok):
                 continue
-            ax0_pairs = [(u, grp_nbr(u)) for u in range(ws)] if ax0_grp else [(u, (u + 1) % ws) for u in range(ws)]
-            ax1_pairs = [(u, (u + g0) % ws) for u in range(ws)]
+            ax0_pairs = [(ring_order[u], ring_order[grp_nbr(u)]) for u in range(ws)] if ax0_grp else [(ring_order[u], ring_order[(u + 1) % ws]) for u in range(ws)]
+            ax1_pairs = [(ring_order[u], ring_order[(u + g0) % ws]) for u in range(ws)]
             b0 = min(min(dir_bw[(p_eps[u], p_eps[v])], dir_bw[(p_eps[v], p_eps[u])]) for u, v in ax0_pairs)
             b1 = min(min(dir_bw[(p_eps[u], p_eps[v])], dir_bw[(p_eps[v], p_eps[u])]) for u, v in ax1_pairs)
             lat0 = max(max(dir_lat.get((p_eps[u], p_eps[v]), float(caps.hop_alpha_us)), dir_lat.get((p_eps[v], p_eps[u]), float(caps.hop_alpha_us))) for u, v in ax0_pairs)
@@ -1269,9 +1489,16 @@ def solve_stage_participant_subset(
     probe_ext = max(g, split_extent // max(1, ws))
 
     link_bw_by_nid: dict[int, float] = {}
+    min_lat_by_nid: dict[int, float] = {}
+    edge_lats_all: list[float] = []
     for lk in fabric.links:
         if not lk.is_intra_node:
-            link_bw_by_nid[int(lk.src_node)] = link_bw_by_nid.get(int(lk.src_node), 0.0) + float(lk.effective_bw_gbs())
+            sn = int(lk.src_node)
+            link_bw_by_nid[sn] = link_bw_by_nid.get(sn, 0.0) + float(lk.effective_bw_gbs())
+            min_lat_by_nid[sn] = min(min_lat_by_nid.get(sn, float("inf")), float(lk.latency_us))
+            edge_lats_all.append(float(lk.latency_us))
+    core_lat = min(edge_lats_all) if edge_lats_all else 0.0
+    excess_lat_by_nid = {nid: max(0.0, float(min_lat_by_nid.get(nid, core_lat)) - core_lat) for nid in pn}
 
     legal_idx: list[int] = []
     speed_by_idx: dict[int, float] = {}
@@ -1286,54 +1513,126 @@ def solve_stage_participant_subset(
     if not legal_idx:
         raise ValueError(f"No participant in {pn!r} natively supports codec {codec_expr!r}")
 
-    ordered_legal = sorted(legal_idx, key=lambda r: (-speed_by_idx[r], -link_bw_by_nid.get(pn[r], 0.0), r))
+    ordered_legal = sorted(
+        legal_idx,
+        key=lambda r: (-speed_by_idx[r], round(excess_lat_by_nid.get(pn[r], 0.0), 3), -link_bw_by_nid.get(pn[r], 0.0), r),
+    )
     g_row = max(1, (int(m) + 31) // 32)
 
-    def _eval_subset(sub_indices: Sequence[int]) -> tuple[float, float, float, tuple[int, ...]]:
-        # Exact Beaumont (2001) / Ibaraki-Katoh (1988) greedy min-max allocation on each rank's nondecreasing cost function
+    def _eval_subset(sub_indices: Sequence[int], *, couple_arrival_lat: bool = False) -> tuple[float, float, float, tuple[int, ...], tuple[int, ...]]:
+        # Exact Beaumont (2001) / Ibaraki-Katoh (1988) greedy min-max allocation on each rank's nondecreasing
+        # compute (+ optional link-arrival latency offset tau_r so slower-link leaves finish compute early
+        # and absorb their one-way injection latency into the fast backbone's compute).
         k_alloc = [0] * len(sub_indices)
         rank_arches = [arches.get(pn[r], ref_arch) for r in sub_indices]
+        rank_tau = [excess_lat_by_nid.get(pn[r], 0.0) if couple_arrival_lat else 0.0 for r in sub_indices]
         cost_cache: dict[tuple[int, int], float] = {}
-        def _rank_cost(li: int, grains_c: int) -> float:
+        def _rank_comp(li: int, grains_c: int) -> float:
             if grains_c <= 0:
                 return 0.0
             key_c = (li, grains_c)
             if key_c not in cost_cache:
                 cost_cache[key_c] = float(derive_local_linear_cost(rank_arches[li], c_struct, max(1, int(m)), max(1, int(n)), grains_c * g).time_us)
             return cost_cache[key_c]
+        def _rank_arr(li: int, grains_c: int) -> float:
+            return 0.0 if grains_c <= 0 else (_rank_comp(li, grains_c) + rank_tau[li])
         if len(sub_indices) == 1:
             k_alloc[0] = tot_grains
         else:
             for _ in range(tot_grains):
-                best_li = min(range(len(sub_indices)), key=lambda li: (_rank_cost(li, k_alloc[li] + 1), k_alloc[li], -speed_by_idx[sub_indices[li]]))
+                best_li = min(range(len(sub_indices)), key=lambda li: (_rank_arr(li, k_alloc[li] + 1), k_alloc[li], -speed_by_idx[sub_indices[li]]))
                 k_alloc[best_li] += 1
         full_shards = [0] * ws
         comp_us = 0.0
+        arr_us = 0.0
+        absorbed_us = 0.0
         for li, (r, gr_cnt) in enumerate(zip(sub_indices, k_alloc)):
             ext_r = int(gr_cnt) * g
             full_shards[r] = ext_r
             if gr_cnt > 0:
-                comp_us = max(comp_us, _rank_cost(li, gr_cnt))
-        active_sub = [r for r, gr_cnt in zip(sub_indices, k_alloc) if gr_cnt > 0]
+                c_r = _rank_comp(li, gr_cnt)
+                comp_us = max(comp_us, c_r)
+                arr_us = max(arr_us, c_r + rank_tau[li])
+        active_sub = tuple(r for r, gr_cnt in zip(sub_indices, k_alloc) if gr_cnt > 0)
         if len(active_sub) <= 1:
-            return comp_us, 0.0, comp_us, tuple(full_shards)
+            return comp_us, 0.0, comp_us, tuple(full_shards), active_sub
+        # When couple_arrival_lat gave high-latency leaf nodes smaller shards so their ingest finishes by arr_us,
+        # the leaf's one-way injection latency up to (comp_us - c_leaf) is overlapped with backbone compute!
+        if couple_arrival_lat and any(rank_tau[li] > 1e-6 and k_alloc[li] > 0 for li in range(len(sub_indices))):
+            max_tau_active = max((rank_tau[li] for li in range(len(sub_indices)) if k_alloc[li] > 0), default=0.0)
+            absorbed_us = min(max_tau_active, max(0.0, comp_us - min(_rank_comp(li, k_alloc[li]) for li in range(len(sub_indices)) if k_alloc[li] > 0)))
         sub_parts = tuple(participants[r] for r in sorted(active_sub))
         cplan = solve_collective_execution_plan(
             rows=max(1, int(m)), cols=max(1, int(n)), elem_bytes=max(1, int(elem_bytes)),
             wire_ratio=float(wire_ratio), is_packed_wire=bool(is_packed_wire), grid_row=g_row,
-            producer_compute_us=comp_us, fabric=fabric, participants=sub_parts,
+            producer_compute_us=max(comp_us, arr_us - absorbed_us), fabric=fabric, participants=sub_parts,
             node_arches=arches, dma_caps=dma_caps, collective_kind=collective_kind, wire_codec=wire_codec,
         )
-        total_us = max(comp_us, float(cplan.est_us))
-        return comp_us, max(0.0, total_us - comp_us), total_us, tuple(full_shards)
+        raw_comm = max(0.0, float(cplan.est_us) - max(comp_us, arr_us - absorbed_us))
+        eff_comm = max(0.0, raw_comm - absorbed_us)
+        total_us = max(comp_us, comp_us + eff_comm)
+        return comp_us, eff_comm, total_us, tuple(full_shards), active_sub
 
-    full_c, full_cm, full_ms, full_sh = _eval_subset(ordered_legal)
-    best_sub, best_c, best_cm, best_ms, best_sh = ordered_legal, full_c, full_cm, full_ms, full_sh
+    full_c, full_cm, full_ms, full_sh, full_act = _eval_subset(ordered_legal, couple_arrival_lat=False)
+    best_sub: tuple[int, ...] = full_act
+    best_c, best_cm, best_ms, best_sh = full_c, full_cm, full_ms, full_sh
+
+    # Candidate subsets:
+    # 1. Full legal set with coupled arrival-time sharding (s_r in Z_>=0 absorbing high-latency link hops)
+    # 2. Connected subgraphs induced by distinct link-latency tiers in the live fabric (zero hardcoded transport names)
+    # 3. Compute+latency-ordered prefixes
+    cand_sets: list[tuple[tuple[int, ...], bool]] = [(tuple(ordered_legal), True)]
+    seen_cands: set[tuple[tuple[int, ...], bool]] = {(tuple(sorted(ordered_legal)), False)}
+    if edge_lats_all:
+        distinct_tiers = sorted({round(l, 2) for l in edge_lats_all})
+        for l_cap in distinct_tiers[:-1]:
+            tier_adj: dict[int, set[int]] = {}
+            for lk in fabric.links:
+                if not lk.is_intra_node and float(lk.latency_us) <= l_cap + 1e-3:
+                    u, v = int(lk.src_node), int(lk.dst_node)
+                    tier_adj.setdefault(u, set()).add(v)
+                    tier_adj.setdefault(v, set()).add(u)
+            tier_legal = [r for r in ordered_legal if pn[r] in tier_adj]
+            if len(tier_legal) >= 2:
+                # Largest connected component within this latency tier
+                visited_t: set[int] = set()
+                legal_by_nid = {pn[r]: r for r in tier_legal}
+                best_comp: list[int] = []
+                for r0 in tier_legal:
+                    n0 = pn[r0]
+                    if n0 in visited_t:
+                        continue
+                    comp_r: list[int] = []
+                    q_t = [n0]
+                    visited_t.add(n0)
+                    while q_t:
+                        cur_n = q_t.pop()
+                        if cur_n in legal_by_nid:
+                            comp_r.append(legal_by_nid[cur_n])
+                        for nb in tier_adj.get(cur_n, ()):
+                            if nb not in visited_t and nb in legal_by_nid:
+                                visited_t.add(nb)
+                                q_t.append(nb)
+                    if len(comp_r) > len(best_comp):
+                        best_comp = comp_r
+                if len(best_comp) >= 2:
+                    t_sorted = tuple(sorted(best_comp))
+                    cand_sets.append((t_sorted, False))
+                    cand_sets.append((t_sorted, True))
     for p_cnt in range(1, len(ordered_legal)):
-        cand = ordered_legal[:p_cnt]
-        c_u, cm_u, ms_u, sh_u = _eval_subset(cand)
-        if ms_u < best_ms - 1e-6 or (abs(ms_u - best_ms) <= 1e-6 and len(cand) < len(best_sub)):
-            best_sub, best_c, best_cm, best_ms, best_sh = cand, c_u, cm_u, ms_u, sh_u
+        pref = tuple(ordered_legal[:p_cnt])
+        cand_sets.append((pref, False))
+        if any(excess_lat_by_nid.get(pn[r], 0.0) > 1e-6 for r in pref):
+            cand_sets.append((pref, True))
+
+    for cand, coup in cand_sets:
+        ckey = (tuple(sorted(cand)), coup)
+        if ckey in seen_cands:
+            continue
+        seen_cands.add(ckey)
+        c_u, cm_u, ms_u, sh_u, act_u = _eval_subset(cand, couple_arrival_lat=coup)
+        if ms_u < best_ms - 1e-6 or (abs(ms_u - best_ms) <= 1e-6 and len(act_u) < len(best_sub)):
+            best_sub, best_c, best_cm, best_ms, best_sh = act_u, c_u, cm_u, ms_u, sh_u
 
     active_set = set(best_sub)
     active_nids = tuple(pn[r] for r in range(ws) if r in active_set)

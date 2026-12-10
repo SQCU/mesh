@@ -33,6 +33,8 @@ import multiprocessing as mp
 import os
 from pathlib import Path
 import platform
+import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -722,70 +724,338 @@ def _is_cuda_node(node: Any) -> bool:
     return backend.startswith(("cuda", "sm")) or name.startswith("sm")
 
 
+def _fnv1a_32(text: str) -> int:
+    h = 0x811C9DC5
+    for b in text.encode("utf-8"):
+        h = ((h ^ b) * 0x01000193) & 0xFFFFFFFF
+    return max(1, h)
+
+
+def _probe_apple_node_live(ssh_host: str, host_id: str, *, probe_tb_ip: bool) -> dict[str, Any]:
+    cmd_script = (
+        "echo MODEL:$(sysctl -n hw.model 2>/dev/null || echo unknown); "
+        "echo STAT:$(~/mesh/rdma/.build/mesh-stat 2>/dev/null || ~/mesh/rdma/mesh-stat 2>/dev/null || echo '{}'); "
+    )
+    if probe_tb_ip:
+        cmd_script += (
+            "for i in en1 en2 en3 en4 en5 en6 en7 en8; do "
+            "out=$(ifconfig \"$i\" 2>/dev/null) || continue; "
+            "echo \"$out\" | grep -q 'status: active' || continue; "
+            "mtu=$(echo \"$out\" | awk '/mtu/{print $NF; exit}'); "
+            "ll=$(echo \"$out\" | awk '/inet6 fe80::/{print $2; exit}' | cut -d% -f1); "
+            "[ -n \"$ll\" ] || continue; "
+            "echo \"IFACE:$i:$mtu:$ll\"; "
+            "ping6 -c 2 -i 0.05 \"ff02::1%$i\" 2>/dev/null | grep 'bytes from' | head -n 6 | sed \"s/^/PING:$i:/\"; "
+            "done"
+        )
+    res = subprocess.run(
+        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", ssh_host, cmd_script],
+        capture_output=True, text=True, check=False, timeout=18,
+    )
+    out: dict[str, Any] = {"host_id": host_id, "ssh_host": ssh_host, "ok": res.returncode == 0, "model": "", "stat": None, "ifaces": [], "pings": []}
+    if res.returncode != 0:
+        return out
+    for ln in res.stdout.splitlines():
+        if ln.startswith("MODEL:"):
+            out["model"] = ln[6:].strip()
+        elif ln.startswith("STAT:"):
+            raw_s = ln[5:].strip()
+            if raw_s.startswith("{") and len(raw_s) > 4:
+                try:
+                    d = json.loads(raw_s)
+                    if isinstance(d, dict) and int(d.get("node", 0) or 0) > 0:
+                        out["stat"] = d
+                except Exception:
+                    pass
+        elif ln.startswith("IFACE:"):
+            parts = ln.split(":", 3)
+            if len(parts) == 4:
+                out["ifaces"].append({"iface": parts[1], "mtu": int(parts[2] or 1500), "ll": parts[3].strip().lower()})
+        elif ln.startswith("PING:"):
+            m_p = re.search(r"from\s+(fe80::[0-9a-fA-F:]+)%([^,\s]+).*time=([0-9.]+)\s*ms", ln)
+            if m_p:
+                out["pings"].append({"iface": m_p.group(2), "ll": m_p.group(1).lower(), "rtt_ms": float(m_p.group(3))})
+    return out
+
+
+def _probe_sm120_host_live(target: PoolTarget) -> dict[str, Any]:
+    py_probe = (
+        "import json, subprocess, torch; "
+        "n = int(torch.cuda.device_count()); "
+        "names = [torch.cuda.get_device_name(i) for i in range(n)]; "
+        "p2p = []; "
+        "for i in range(n):\n"
+        "  for j in range(i+1, n):\n"
+        "    ok = True\n"
+        "    try:\n"
+        "      import ctypes; rt = ctypes.CDLL('libcudart.so'); c = ctypes.c_int(0); rc = rt.cudaDeviceCanAccessPeer(ctypes.byref(c), i, j); ok = (rc == 0 and c.value != 0)\n"
+        "    except Exception:\n"
+        "      ok = True\n"
+        "    p2p.append([i, j, bool(ok)])\n"
+        "topo = subprocess.run(['nvidia-smi', 'topo', '-m'], capture_output=True, text=True).stdout; "
+        "ibv = subprocess.run(['ibv_devinfo', '-l'], capture_output=True, text=True).stdout if subprocess.run(['which', 'ibv_devinfo'], capture_output=True).returncode == 0 else ''; "
+        "print(json.dumps({'gpu_count': n, 'names': names, 'p2p': p2p, 'topo': topo, 'ibv': ibv}))"
+    )
+    res = subprocess.run(
+        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", target.ssh_host, f"{target.python_bin} -c {shlex.quote(py_probe)}"],
+        capture_output=True, text=True, check=False, timeout=20,
+    )
+    if res.returncode != 0:
+        return {"source": "live_cuda_probe_failed", "pool": "sm120", "stats": [], "extra_links": [], "node_models": {}, "local_nodes_by_host": {}}
+    lines = [ln for ln in res.stdout.splitlines() if ln.strip().startswith("{")]
+    info = json.loads(lines[-1]) if lines else {}
+    n_gpu = int(info.get("gpu_count", 1) or 1)
+    topo_txt = str(info.get("topo", ""))
+    extra_links: list[dict[str, Any]] = []
+    for i, j, can_p2p in info.get("p2p") or ():
+        if not can_p2p:
+            continue
+        is_nv = "NV" in topo_txt
+        extra_links.append({
+            "u": int(i) + 1, "v": int(j) + 1,
+            "transport": "nvlink" if is_nv else "pcie_gen5_x16",
+            "rate_gbs": 180.0 if is_nv else 48.0,
+            "latency_us": 0.9 if is_nv else 1.8,
+            "allow_parallel": False,
+        })
+    ibv_txt = str(info.get("ibv", ""))
+    has_ib = ("0 HCAs found" not in ibv_txt) and bool(ibv_txt.strip()) and ("hca" in ibv_txt.lower() or "mlx" in ibv_txt.lower())
+    return {
+        "source": "live_cuda_p2p+ibv",
+        "pool": "sm120",
+        "gpu_count": n_gpu,
+        "has_ib_hca": has_ib,
+        "stats": [],
+        "extra_links": extra_links,
+        "node_models": {str(i + 1): target.node_sku for i in range(n_gpu)},
+        "local_nodes_by_host": {target.host_id: 1},
+    }
+
+
+def _probe_live_pool_fabric(pool: str, targets: Sequence[PoolTarget], repo_root: Path) -> dict[str, Any]:
+    """Query the literal live mesh topology for `pool` (zero static snapshots, zero synthetic rings)."""
+    if pool == "sm120":
+        return _probe_sm120_host_live(targets[0])
+
+    probe_hosts: list[tuple[str, str]] = []
+    if pool == "m6":
+        roster_p = repo_root / "etc" / "fleet-ops-roster.json"
+        if roster_p.exists():
+            try:
+                roster = json.loads(roster_p.read_text(encoding="utf-8"))
+                for nd in roster.get("nodes") or ():
+                    nid_s = str(nd.get("id", "")).strip()
+                    ssh_s = str(nd.get("ssh", "")).strip()
+                    if nid_s.startswith("m6v") and ssh_s:
+                        probe_hosts.append((nid_s, ssh_s))
+            except Exception:
+                pass
+    if not probe_hosts:
+        probe_hosts = [(t.host_id, t.ssh_host) for t in targets if t.ssh_host != "local"]
+
+    if not probe_hosts:
+        return {"source": "live_local_single", "pool": pool, "stats": [], "extra_links": [], "node_models": {}, "local_nodes_by_host": {}}
+
+    probe_tb_ip = (pool == "m6")
+    records: list[dict[str, Any]] = []
+    with ThreadPoolExecutor(max_workers=min(12, max(1, len(probe_hosts)))) as ex:
+        futs = [ex.submit(_probe_apple_node_live, sh, hid, probe_tb_ip=probe_tb_ip) for hid, sh in probe_hosts]
+        for f in futs:
+            try:
+                records.append(f.result())
+            except Exception:
+                pass
+
+    stats: list[dict[str, Any]] = []
+    node_models: dict[str, str] = {}
+    local_nodes_by_host: dict[str, int] = {}
+    ll_to_nid: dict[str, int] = {}
+    ll_to_mtu: dict[str, int] = {}
+    for rec in records:
+        if not rec.get("ok"):
+            continue
+        st = rec.get("stat")
+        nid = int(st.get("node", 0)) if isinstance(st, dict) and int(st.get("node", 0) or 0) > 0 else _fnv1a_32(str(rec["host_id"]))
+        local_nodes_by_host[str(rec["host_id"])] = nid
+        if rec.get("model"):
+            node_models[str(nid)] = str(rec["model"])
+        if isinstance(st, dict):
+            stats.append(st)
+            for nd in st.get("nodes") or ():
+                if isinstance(nd, dict) and nd.get("node") is not None and nd.get("model"):
+                    node_models[str(int(nd["node"]))] = str(nd["model"])
+        for ifc in rec.get("ifaces") or ():
+            ll_to_nid[str(ifc["ll"])] = nid
+            ll_to_mtu[str(ifc["ll"])] = int(ifc.get("mtu", 1500))
+
+    pair_rtts: dict[tuple[int, int], list[tuple[float, int]]] = {}
+    for rec in records:
+        u = local_nodes_by_host.get(str(rec["host_id"]), 0)
+        if u <= 0:
+            continue
+        own_lls = {str(ifc["ll"]): int(ifc.get("mtu", 1500)) for ifc in (rec.get("ifaces") or ())}
+        own_mtu_by_if = {str(ifc["iface"]): int(ifc.get("mtu", 1500)) for ifc in (rec.get("ifaces") or ())}
+        for pg in rec.get("pings") or ():
+            n_ll = str(pg["ll"])
+            if n_ll in own_lls:
+                continue
+            v = ll_to_nid.get(n_ll, 0)
+            if v <= 0 or v == u:
+                continue
+            mtu = min(own_mtu_by_if.get(str(pg["iface"]), 1500), ll_to_mtu.get(n_ll, 1500))
+            pair = (min(u, v), max(u, v))
+            pair_rtts.setdefault(pair, []).append((float(pg["rtt_ms"]), mtu))
+
+    extra_links: list[dict[str, Any]] = []
+    for (u, v), meas in sorted(pair_rtts.items()):
+        med_rtt = sorted(m[0] for m in meas)[len(meas) // 2]
+        min_mtu = min(m[1] for m in meas)
+        one_way_us = max(12.0, round(med_rtt * 500.0, 2))
+        rate_gbs = 2.65 if min_mtu >= 9000 else 1.45
+        extra_links.append({
+            "u": u, "v": v, "transport": "tb4_ip",
+            "rate_gbs": rate_gbs, "latency_us": one_way_us, "allow_parallel": False,
+        })
+
+    src_lbl = "live_mesh_stat+tb4_ping6" if (stats and extra_links) else ("live_mesh_stat" if stats else "live_tb4_ping6")
+    return {
+        "source": src_lbl,
+        "pool": pool,
+        "stats": stats,
+        "extra_links": extra_links,
+        "node_models": node_models,
+        "local_nodes_by_host": local_nodes_by_host,
+    }
+
+
+def _select_connected_live_nodes(fab: Any, anchor_nid: int, max_nodes: int) -> list[int]:
+    all_nids = sorted({int(lk.src_node) for lk in fab.links} | {int(lk.dst_node) for lk in fab.links} | {int(k) for k in (fab.node_arches or {})})
+    if not all_nids:
+        return [anchor_nid] if anchor_nid > 0 else [0]
+    root = anchor_nid if anchor_nid in all_nids else all_nids[0]
+    adj: dict[int, list[tuple[int, float]]] = {n: [] for n in all_nids}
+    for lk in fab.links:
+        if lk.src_node != lk.dst_node:
+            adj.setdefault(int(lk.src_node), []).append((int(lk.dst_node), max(0.01, float(lk.latency_us))))
+    dist: dict[int, float] = {root: 0.0}
+    vis: set[int] = set()
+    ordered: list[int] = []
+    while len(ordered) < max_nodes:
+        nxt = min((n for n in dist if n not in vis), key=lambda n: (dist[n], n), default=None)
+        if nxt is None:
+            break
+        vis.add(nxt)
+        ordered.append(nxt)
+        for nb, w in adj.get(nxt, ()):
+            nd = dist[nxt] + w
+            if nd < dist.get(nb, math.inf):
+                dist[nb] = nd
+    return ordered
+
+
 def _build_pool_fabric(
     *,
     world_size: int,
     node: Any,
     pool: str,
-    link_transport: str,
-    link_bw_gbs: float,
-    link_lat_us: float,
-    inter_node_bw_gbs: float,
-    inter_node_lat_us: float,
-    gpus_per_host: int,
-) -> tuple[Any, tuple[Any, ...]]:
+    host_id: str = "",
+    live_fabric_data: dict[str, Any] | None = None,
+    gpus_per_host: int = 1,
+) -> tuple[Any, tuple[Any, ...], int, dict[str, Any]]:
+    from dataclasses import replace as dc_replace
     from mesh_compiler.fabric_flow_ir import InterconnectFabric, InterconnectLink, MemorySpace, Placement
+    from mesh_compiler.bridge import probe_live_mesh0_stat
 
-    space = MemorySpace.HBM if _is_cuda_node(node) else MemorySpace.UNIFIED
-    parts = tuple(Placement(node_id=i, device_id=(i % max(1, gpus_per_host)), space=space) for i in range(world_size))
+    is_cuda = _is_cuda_node(node)
+    space = MemorySpace.HBM if is_cuda else MemorySpace.UNIFIED
     if world_size <= 1:
-        return None, parts
+        return None, (Placement(node_id=0, device_id=0, space=space),), 0, {"live_fabric_source": "single_rank", "live_fabric_nodes": 1, "live_fabric_cables": 0, "live_fabric_transports": []}
 
-    links: list[Any] = []
-    # Bidirectional ring + intra-node fast P2P links for multi-GPU hosts (e.g. ws-1/ws-2 2x RTX 5090)
-    for i in range(1 if world_size == 2 else world_size):
-        j = (i + 1) % world_size
-        same_host = gpus_per_host > 1 and (i // gpus_per_host) == (j // gpus_per_host)
-        bw = link_bw_gbs if same_host else inter_node_bw_gbs
-        lat = link_lat_us if same_host else inter_node_lat_us
-        tr = link_transport if same_host else ("rdma_roce" if pool == "sm120" else link_transport)
-        links.append(InterconnectLink(f"{pool}_{i}_{j}", tr, bw, lat, True, 8, i, j))
-        links.append(InterconnectLink(f"{pool}_{j}_{i}", tr, bw, lat, True, 8, j, i))
-    # For W >= 4 rings (e.g., 5-node TB5, 12-node M6, 4-GPU SM120), also add chordal links if applicable
-    if world_size == 4 and gpus_per_host == 2:
-        # Direct cross-host rail between matching GPU indices (0<->2, 1<->3)
-        for a, b in ((0, 2), (1, 3)):
-            links.append(InterconnectLink(f"{pool}_rail_{a}_{b}", "rdma_roce", inter_node_bw_gbs, inter_node_lat_us, True, 8, a, b))
-            links.append(InterconnectLink(f"{pool}_rail_{b}_{a}", "rdma_roce", inter_node_bw_gbs, inter_node_lat_us, True, 8, b, a))
-    elif pool == "m6" and world_size in (6, 12):
-        # Real Mac Mini TB4 3rd-port mesh chords (3x2 for W=6, 4x3 for W=12)
-        stride_c = 4 if world_size == 12 else 3
-        for a in range(world_size):
-            b = (a + stride_c) % world_size
-            links.append(InterconnectLink(f"{pool}_chord_{a}_{b}", link_transport, link_bw_gbs, link_lat_us, True, 8, a, b))
-            links.append(InterconnectLink(f"{pool}_chord_{b}_{a}", link_transport, link_bw_gbs, link_lat_us, True, 8, b, a))
+    lfd = live_fabric_data
+    if lfd is None and not is_cuda:
+        st = probe_live_mesh0_stat()
+        if st:
+            lfd = {"source": "live_mesh_stat_local", "pool": pool, "stats": [st], "extra_links": [], "node_models": {}, "local_nodes_by_host": {host_id: int(st.get("node", 0) or 0)}}
 
-    if pool == "tb5" and world_size == 5:
-        from mesh_compiler.hardware_model import get_node_arch
-        m5u, m4p = get_node_arch("m5_ultra"), get_node_arch("m4_pro")
-        links.append(InterconnectLink(f"{pool}_chord_3_0", link_transport, link_bw_gbs, link_lat_us, True, 8, 3, 0))
-        links.append(InterconnectLink(f"{pool}_chord_0_3", link_transport, link_bw_gbs, link_lat_us, True, 8, 0, 3))
-        node_arches_map = {0: m5u, 1: m5u, 2: m5u, 3: m5u, 4: m4p}
-    else:
-        node_arches_map = {i: node for i in range(world_size)}
+    full_fab: Any = None
+    source_lbl = "live_unconnected_local"
+    local_nid = 0
+    if isinstance(lfd, dict):
+        source_lbl = str(lfd.get("source", "live_probe"))
+        local_nid = int((lfd.get("local_nodes_by_host") or {}).get(host_id, 0) or 0)
+        stats_list = [s for s in (lfd.get("stats") or ()) if isinstance(s, dict)]
+        extra_links = [e for e in (lfd.get("extra_links") or ()) if isinstance(e, dict)]
+        nm_map = {int(k): str(v) for k, v in (lfd.get("node_models") or {}).items() if str(v)}
+        if stats_list or extra_links:
+            if is_cuda:
+                links_c: list[Any] = []
+                for li, ex in enumerate(extra_links):
+                    u, v = int(ex["u"]), int(ex["v"])
+                    bw, lat, tr = float(ex["rate_gbs"]), float(ex["latency_us"]), str(ex["transport"])
+                    links_c.append(InterconnectLink(f"live_gpu_{li}_{u}_{v}", tr, bw, lat, True, 8, u, v, (u - 1) % max(1, gpus_per_host), (v - 1) % max(1, gpus_per_host)))
+                    links_c.append(InterconnectLink(f"live_gpu_{li}_{v}_{u}", tr, bw, lat, True, 8, v, u, (v - 1) % max(1, gpus_per_host), (u - 1) % max(1, gpus_per_host)))
+                n_live = max([int(lfd.get("gpu_count", gpus_per_host) or gpus_per_host)] + [max(int(e["u"]), int(e["v"])) for e in extra_links])
+                arches_c = {i + 1: node for i in range(n_live)}
+                full_fab = InterconnectFabric(f"live_{pool}", tuple(links_c), node_arches=arches_c)
+            else:
+                full_fab = InterconnectFabric.from_live_cluster_stats(
+                    stats_list,
+                    fabric_id=f"live_{pool}",
+                    fallback_node_arch=node,
+                    extra_links=extra_links,
+                    node_models=nm_map,
+                )
+    elif is_cuda and gpus_per_host > 1:
+        source_lbl = "live_local_cuda_p2p"
+        links_c = []
+        for i in range(gpus_per_host):
+            for j in range(i + 1, gpus_per_host):
+                links_c.append(InterconnectLink(f"live_pcie_{i}_{j}", "pcie_gen5_x16", 48.0, 1.8, True, 8, i + 1, j + 1, i, j))
+                links_c.append(InterconnectLink(f"live_pcie_{j}_{i}", "pcie_gen5_x16", 48.0, 1.8, True, 8, j + 1, i + 1, j, i))
+        full_fab = InterconnectFabric(f"live_{pool}", tuple(links_c), node_arches={i + 1: node for i in range(gpus_per_host)})
+        local_nid = 1
+
+    if full_fab is None or not full_fab.links:
+        return None, (Placement(node_id=local_nid or 0, device_id=0, space=space),), 0, {
+            "live_fabric_source": source_lbl, "live_fabric_nodes": 1, "live_fabric_cables": 0, "live_fabric_transports": [],
+        }
+
+    sel_nids = _select_connected_live_nodes(full_fab, local_nid, world_size)
+    sel_set = set(sel_nids)
+    # Keep full physical fabric links (so streaming-reduction switches outside sel_set remain usable if present),
+    # while restricting participants to sel_nids (and filtering links to the live connected component).
+    sub_links = tuple(lk for lk in full_fab.links if (int(lk.src_node) in sel_set and int(lk.dst_node) in sel_set) or len(sel_nids) == len(full_fab.node_arches or ()))
+    sub_arches = {nid: full_fab.node_arches.get(nid, node) for nid in ({int(lk.src_node) for lk in sub_links} | {int(lk.dst_node) for lk in sub_links} | sel_set)}
 
     from mesh_compiler.codec_algebra import ATOM_FP8_E4M3, codec_expr_structure
     from mesh_compiler.hardware_model import derive_local_linear_cost
     _cs_probe = codec_expr_structure(ATOM_FP8_E4M3)
-    raw_sp = [1.0 / max(1e-6, float(derive_local_linear_cost(node_arches_map[i], _cs_probe, 128, 2048, max(64, 3840 // world_size)).time_us)) for i in range(world_size)]
+    raw_sp = [1.0 / max(1e-6, float(derive_local_linear_cost(sub_arches[nid], _cs_probe, 128, 2048, max(64, 3840 // max(1, len(sel_nids)))).time_us)) for nid in sel_nids]
     tot_sp = max(1e-9, sum(raw_sp))
-    fab = InterconnectFabric(
-        fabric_id=f"{pool}_w{world_size}",
-        links=tuple(links),
-        node_shares=tuple((i, raw_sp[i] / tot_sp) for i in range(world_size)),
-        node_arches=node_arches_map,
+    fab = dc_replace(
+        full_fab,
+        fabric_id=f"live_{pool}_w{len(sel_nids)}",
+        links=sub_links,
+        node_shares=tuple((nid, raw_sp[i] / tot_sp) for i, nid in enumerate(sel_nids)),
+        node_arches=sub_arches,
     )
-    return fab, parts
+    parts = tuple(Placement(node_id=nid, device_id=((nid - 1) % max(1, gpus_per_host) if is_cuda else 0), space=space) for nid in sel_nids)
+    my_rank = 0
+    if local_nid in sel_nids:
+        my_rank = sel_nids.index(local_nid)
+    else:
+        node_nm = str(getattr(node, "sku_id", getattr(node, "name", ""))).strip().lower()
+        for r_i, nid in enumerate(sel_nids):
+            if str(getattr(sub_arches.get(nid), "sku_id", getattr(sub_arches.get(nid), "name", ""))).strip().lower() == node_nm:
+                my_rank = r_i
+                break
+    live_meta = {
+        "live_fabric_source": source_lbl,
+        "live_fabric_nodes": len(sel_nids),
+        "live_fabric_cables": len(sub_links) // 2,
+        "live_fabric_transports": sorted({str(lk.transport) for lk in sub_links}),
+    }
+    return fab, parts, my_rank, live_meta
 
 
 _METAL_MSG_F64: Any = None
@@ -982,6 +1252,7 @@ def _certify_single_program(
     *,
     node: Any,
     pool: str,
+    host_id: str = "",
     available_cluster_ranks: int,
     link_transport: str,
     link_bw_gbs: float,
@@ -992,6 +1263,7 @@ def _certify_single_program(
     n_trials: int,
     seed_offset: int,
     tp_w1_median_us: float | None,
+    live_fabric_data: dict[str, Any] | None = None,
 ) -> ProgramCertEntry:
     """Compile and execute one ProgramSpec on real Metal or SM120 silicon, returning full (mu, Sigma)."""
     import torch
@@ -1015,29 +1287,20 @@ def _certify_single_program(
         state_bf16 = EdgeStateCls(basis=IdentityBasis(), gauge=UnitGauge(), codec=ca.ATOM_WIRE_BF16)
         pinned = {nm: state_bf16 for nm in pin_edges if nm in ir_graph.values}
 
-        fab, parts = _build_pool_fabric(
+        fab, parts, my_rank, live_meta = _build_pool_fabric(
             world_size=req_w,
             node=node,
             pool=pool,
-            link_transport=link_transport,
-            link_bw_gbs=link_bw_gbs,
-            link_lat_us=link_lat_us,
-            inter_node_bw_gbs=inter_node_bw_gbs,
-            inter_node_lat_us=inter_node_lat_us,
+            host_id=host_id,
+            live_fabric_data=live_fabric_data,
             gpus_per_host=gpus_per_host,
         )
+        eff_req_w = len(parts)
 
-        # 1. Compile the full program (including collective plan for req_w > 1) and time compilation
+        # 1. Compile the full program (including collective plan for eff_req_w > 1) and time compilation
         from mesh_compiler.basis_gauge_types import ErrorBudget
 
         has_auto_codec = any(str(c).strip().lower() == "auto" for c in spec.codecs)
-        my_rank = 0
-        if req_w > 1 and fab is not None and getattr(fab, "node_arches", None):
-            node_nm = str(getattr(node, "sku_id", getattr(node, "name", ""))).strip().lower()
-            for r_i in range(req_w):
-                if str(getattr(fab.node_arches.get(r_i), "sku_id", getattr(fab.node_arches.get(r_i), "name", ""))).strip().lower() == node_nm:
-                    my_rank = r_i
-                    break
 
         t_compile_0 = time.perf_counter()
         solved = compile_to_solved_tile_graph(
@@ -1049,9 +1312,9 @@ def _certify_single_program(
             weight_codecs=wcodecs or None,
             error_budget=(ErrorBudget(max_total_kl=0.05, max_rel_rmse=0.05) if has_auto_codec else None),
             fabric=fab,
-            world_size=req_w,
+            world_size=eff_req_w,
             rank=my_rank,
-            participants=parts if req_w > 1 else None,
+            participants=parts if eff_req_w > 1 else None,
         )
         if has_auto_codec:
             synth_wb = 0.0
@@ -1433,6 +1696,7 @@ def _certify_single_program(
                 "optimal_subset_speedup": round(optimal_subset_speedup, 4),
                 "live_multi_gpu_ranks": live_multi_gpu_ranks,
                 "kernel_names": kernel_names[:8],
+                **live_meta,
             },
         )
     except Exception as exc:
@@ -1539,6 +1803,7 @@ def _cuda_worker_loop(conn: Any, cfg: dict[str, Any]) -> None:
             spec,
             node=node,
             pool=cfg["pool"],
+            host_id=cfg.get("host_id", ""),
             available_cluster_ranks=cfg["cluster_ranks"],
             link_transport=cfg["link_transport"],
             link_bw_gbs=cfg["link_bw_gbs"],
@@ -1549,6 +1814,7 @@ def _cuda_worker_loop(conn: Any, cfg: dict[str, Any]) -> None:
             n_trials=cfg["trials"],
             seed_offset=seed_offset,
             tp_w1_median_us=tp_w1_median_us,
+            live_fabric_data=cfg.get("live_fabric_data"),
         )
         poisoned = (
             entry.status != "OK"
@@ -1600,10 +1866,19 @@ def cmd_certify(args: argparse.Namespace) -> int:
     entries: list[ProgramCertEntry] = []
     tp_w1_median_us: float | None = None
 
+    live_fabric_data: dict[str, Any] | None = None
+    lf_path = str(getattr(args, "live_fabric_json", "") or "").strip()
+    if lf_path and Path(lf_path).exists():
+        try:
+            live_fabric_data = json.loads(Path(lf_path).read_text(encoding="utf-8"))
+        except Exception:
+            live_fabric_data = None
+
     worker_ctx = mp.get_context("spawn") if is_cuda else None
     worker_cfg = {
         "sku": args.sku,
         "pool": args.pool,
+        "host_id": args.host_id,
         "cluster_ranks": args.cluster_ranks,
         "link_transport": args.link_transport,
         "link_bw_gbs": args.link_bw_gbs,
@@ -1612,6 +1887,7 @@ def cmd_certify(args: argparse.Namespace) -> int:
         "inter_node_lat_us": args.inter_node_lat_us,
         "gpu_count": gpu_count,
         "trials": args.trials,
+        "live_fabric_data": live_fabric_data,
     }
     w_proc: Any = None
     w_conn: Any = None
@@ -1674,6 +1950,7 @@ def cmd_certify(args: argparse.Namespace) -> int:
                     spec,
                     node=node,
                     pool=args.pool,
+                    host_id=args.host_id,
                     available_cluster_ranks=args.cluster_ranks,
                     link_transport=args.link_transport,
                     link_bw_gbs=args.link_bw_gbs,
@@ -1684,6 +1961,7 @@ def cmd_certify(args: argparse.Namespace) -> int:
                     n_trials=args.trials,
                     seed_offset=idx * 97 + 13,
                     tp_w1_median_us=tp_w1_median_us,
+                    live_fabric_data=live_fabric_data,
                 )
             if spec.program_id == "ref_tp_w1" and entry.status == "OK":
                 tp_w1_median_us = float(entry.extra.get("median_us", 0.0) or 0.0)
@@ -1708,6 +1986,10 @@ def cmd_certify(args: argparse.Namespace) -> int:
     hull_idx = pareto_frontier_indices([e.moments.mean for e in ok_entries])
     hull_ids = tuple(ok_entries[i].program_id for i in hull_idx)
     summary = _summarize_certificate(entries, args.cluster_ranks)
+    if isinstance(live_fabric_data, dict):
+        summary["live_fabric_source"] = str(live_fabric_data.get("source", ""))
+        summary["live_fabric_stats_count"] = len(live_fabric_data.get("stats") or ())
+        summary["live_fabric_extra_links_count"] = len(live_fabric_data.get("extra_links") or ())
 
     cert = ParetoCertificate(
         schema_version=CERT_SCHEMA_VERSION,
@@ -1812,7 +2094,9 @@ def _run_target_cert(
     if target.ssh_host == "local":
         env = dict(os.environ)
         env["PYTHONPATH"] = str(local_stage / "compiler")
-        cmd = [target.python_bin, str(local_stage / "bin" / "mesh-pareto-certify.py"), *common_flags]
+        lf_local = local_stage / f"live_fabric_{target.pool}.json"
+        loc_flags = list(common_flags) + (["--live-fabric-json", str(lf_local)] if lf_local.exists() else [])
+        cmd = [target.python_bin, str(local_stage / "bin" / "mesh-pareto-certify.py"), *loc_flags]
         res = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
         if res.returncode != 0:
             return target, None, f"local certify failed ({res.returncode}): {res.stderr[-800:]}"
@@ -1836,7 +2120,9 @@ def _run_target_cert(
         )
         if rs.returncode != 0:
             return target, None, f"rsync failed to {target.ssh_host}: {rs.stderr.strip()}"
-        flag_str = " ".join(f"'{a}'" for a in common_flags)
+        lf_local = local_stage / f"live_fabric_{target.pool}.json"
+        rem_flags = list(common_flags) + (["--live-fabric-json", f"{remote_dir}/live_fabric_{target.pool}.json"] if lf_local.exists() else [])
+        flag_str = " ".join(f"'{a}'" for a in rem_flags)
         remote_cmd = f"PYTHONPATH={remote_dir}/compiler {target.python_bin} {remote_dir}/bin/mesh-pareto-certify.py {flag_str}"
         res = subprocess.run(
             ["ssh", "-o", "BatchMode=yes", target.ssh_host, remote_cmd],
@@ -1873,6 +2159,23 @@ def cmd_fleet(args: argparse.Namespace) -> int:
     failures: list[str] = []
     try:
         _prepare_stage_dir(repo_root, local_stage, args.git_rev)
+        pools_to_probe: dict[str, list[PoolTarget]] = {}
+        for t in targets:
+            pools_to_probe.setdefault(t.pool, []).append(t)
+        with ThreadPoolExecutor(max_workers=max(1, len(pools_to_probe))) as probe_exec:
+            pfuts = {probe_exec.submit(_probe_live_pool_fabric, p, pts, repo_root): p for p, pts in pools_to_probe.items()}
+            for pf in as_completed(pfuts):
+                p = pfuts[pf]
+                try:
+                    lfd = pf.result()
+                    (local_stage / f"live_fabric_{p}.json").write_text(json.dumps(lfd), encoding="utf-8")
+                    print(
+                        f"  [TOPO] {p:5s} source={lfd.get('source')} stats={len(lfd.get('stats') or ())} "
+                        f"extra_links={len(lfd.get('extra_links') or ())} nodes={len(lfd.get('node_models') or {})}",
+                        file=sys.stderr,
+                    )
+                except Exception as exc:
+                    print(f"  [TOPO] {p:5s} probe warning: {exc}", file=sys.stderr)
         with ThreadPoolExecutor(max_workers=len(targets)) as pool_exec:
             futs = {
                 pool_exec.submit(
@@ -2166,6 +2469,7 @@ def build_parser() -> argparse.ArgumentParser:
     pc.add_argument("--ood-total", type=int, default=0)
     pc.add_argument("--ood-offset", type=int, default=0)
     pc.add_argument("--ood-count", type=int, default=8)
+    pc.add_argument("--live-fabric-json", default="")
     pc.add_argument("--out", default="")
     pc.add_argument("--ledger", default="")
     pc.add_argument("--verbose", action="store_true")

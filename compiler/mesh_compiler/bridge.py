@@ -20,17 +20,22 @@ def probe_live_mesh0_stat() -> dict[str, Any] | None:
             shutil.which("mesh-stat"),
             str(repo_root / "rdma" / ".build" / "mesh-stat"),
             str(repo_root / "rdma" / "mesh-stat"),
+            str(Path.home() / "mesh" / "rdma" / ".build" / "mesh-stat"),
+            str(Path.home() / "mesh" / "rdma" / "mesh-stat"),
             str(Path.home() / "mesh" / "bin" / "mesh-stat"),
             "/usr/local/bin/mesh-stat",
         )
         stat_bin = next((c for c in candidates if c and Path(c).exists()), None)
         if stat_bin is None:
             return None
-        proc = subprocess.run([stat_bin], capture_output=True, text=True, timeout=0.5)
+        proc = subprocess.run([stat_bin], capture_output=True, text=True, timeout=2.0)
         if proc.returncode == 0 and proc.stdout.strip():
-            data = json.loads(proc.stdout)
-            if isinstance(data, dict):
-                return data
+            for ln in reversed(proc.stdout.strip().splitlines()):
+                s = ln.strip()
+                if s.startswith("{"):
+                    data = json.loads(s)
+                    if isinstance(data, dict):
+                        return data
     except (OSError, ValueError, TimeoutError, subprocess.SubprocessError):
         return None
     return None
