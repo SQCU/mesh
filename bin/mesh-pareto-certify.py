@@ -1701,7 +1701,8 @@ def cmd_fleet(args: argparse.Namespace) -> int:
     repo_root = Path(args.repo).resolve()
     ledger_path = Path(args.ledger) if args.ledger else (repo_root / DEFAULT_LEDGER_REL)
     want_pools = {p.strip().lower() for p in args.pools.split(",") if p.strip()}
-    targets = [t for t in FLEET_TARGETS if t.pool in want_pools]
+    want_hosts = {h.strip() for h in (args.hosts or "").split(",") if h.strip()}
+    targets = [t for t in FLEET_TARGETS if t.pool in want_pools and (not want_hosts or t.host_id in want_hosts)]
     if not targets:
         print(f"No fleet targets matched --pools={args.pools!r}", file=sys.stderr)
         return 2
@@ -1888,6 +1889,7 @@ def build_parser() -> argparse.ArgumentParser:
     pf = sub.add_parser("fleet", help="Mint ParetoCertificates across all live hardware pools in parallel")
     pf.add_argument("--repo", default=str(_BIN_DIR.parent))
     pf.add_argument("--pools", default="ctrl,tb5,m6,sm120")
+    pf.add_argument("--hosts", default="", help="Optional comma-separated host_id filter")
     pf.add_argument("--git-rev", default="WORKTREE", help="Git revision to certify (e.g. HEAD or WORKTREE)")
     pf.add_argument("--ledger", default="")
     pf.add_argument("--trials", type=int, default=8)

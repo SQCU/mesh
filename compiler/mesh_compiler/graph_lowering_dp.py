@@ -39,7 +39,7 @@ from .codec_algebra import (
     RAD_FWHT64_BASIS, RadixSpec, RecurrentCarryCodec, ResidualCode, ScaleFmt, SparseOutlierSplit,
     StreamLutCode, SubspaceSplitSum, WaterfillingBreakpointTable, antithetic_fwht64_basis, codec_expr_structure,
     codec_expr_tag, effective_bpe, evaluate_bilinear_pair, evaluate_codec_expr, evaluate_operator_moments,
-    is_bare_dense_codec, lower_expr_to_descriptor, parse_codec_expr, price_chain_homomorphic_flow,
+    is_forbidden_dense_int8_codec, lower_expr_to_descriptor, parse_codec_expr, price_chain_homomorphic_flow,
     solve_compositional_codec_dp, synthesize_waterfilling_breakpoint_table, to_bilinear_terms,
     unwrap_codec_transforms,
 )
@@ -1264,7 +1264,7 @@ def _node_legal_input_states(spec: _NodeSpec, cand_tuple: tuple[PhysicalEdgeRepr
             s for s in basis_pool
             if s.exec_codomain in legal_cds
             and (s.has_row_scale if s.exec_codomain == "i8" else True)
-            and (not s.is_quantized or not is_bare_dense_codec(s.codec) or s.is_radix_packed or s.has_outlier_split)
+            and (not s.is_quantized or not is_forbidden_dense_int8_codec(s.codec) or s.is_radix_packed or s.has_outlier_split)
         ]
         if pinned_in is not None and pinned_in in filt:
             return [pinned_in]
@@ -1299,7 +1299,7 @@ def _feasible_output_states(spec: _NodeSpec, in_state: PhysicalEdgeRepr, candida
         can_had_exit = _can_compress_transfer(ck, mk_str, spec.out_elems, spec.wire_hadamard_legal) and ((pinned_expr is not None and any(b.is_hadamard for b in unwrap_codec_transforms(pinned_expr).ortho_bases)) or (pinned_expr is None and max_wire_kl > 0.0))
         if can_had_exit:
             for hs in candidates:
-                if hs.is_fwht64 and (not hs.is_quantized or not is_bare_dense_codec(hs.codec)) and not hs.is_radix_packed and not hs.has_outlier_split:
+                if hs.is_fwht64 and (not hs.is_quantized or not is_forbidden_dense_int8_codec(hs.codec)) and not hs.is_radix_packed and not hs.has_outlier_split:
                     outs.append(hs)
         return tuple(dict.fromkeys(outs))
     if isinstance(op, IndexMapOp) or (isinstance(op, ScanOp) and op.is_single_step) or _is_custom_monoid_fold(op): return (default_id_out,)
@@ -1311,8 +1311,8 @@ def _feasible_output_states(spec: _NodeSpec, in_state: PhysicalEdgeRepr, candida
     if spec.producer_supports_fused_epilogue:
         can_stream_ext = _supports_stream_ext(op)
         allow_diag = bool(spec.shared_gauge_group)
-        out = [s for s in candidates if not s.is_rope and (not s.is_quantized or not is_bare_dense_codec(s.codec) or s.is_radix_packed or s.has_outlier_split) and (isinstance(s.gauge, UnitGauge) or allow_diag) and (can_stream_ext or (not s.is_radix_packed and not s.has_outlier_split and s.q_max in (31, 127)))]
-        if in_state not in out and not in_state.is_rope and (not in_state.is_quantized or not is_bare_dense_codec(in_state.codec)) and (can_stream_ext or (not in_state.is_radix_packed and not in_state.has_outlier_split and in_state.q_max in (31, 127))): out.append(in_state)
+        out = [s for s in candidates if not s.is_rope and (not s.is_quantized or not is_forbidden_dense_int8_codec(s.codec) or s.is_radix_packed or s.has_outlier_split) and (isinstance(s.gauge, UnitGauge) or allow_diag) and (can_stream_ext or (not s.is_radix_packed and not s.has_outlier_split and s.q_max in (31, 127)))]
+        if in_state not in out and not in_state.is_rope and (not in_state.is_quantized or not is_forbidden_dense_int8_codec(in_state.codec)) and (can_stream_ext or (not in_state.is_radix_packed and not in_state.has_outlier_split and in_state.q_max in (31, 127))): out.append(in_state)
         return tuple(out) if out else (default_id_out,)
     return tuple(dict.fromkeys([in_state, *([default_id_out] if in_state.is_identity_basis else [])]))
 
@@ -1344,14 +1344,15 @@ def _extract_dataflow_dag(ir_graph: MeshIRGraph, specs: Sequence[_NodeSpec]) -> 
 
 def _infer_external_value_state(val: IRValue) -> PhysicalEdgeRepr:
     if _val_is_zero(val): return STD_ZERO_STATE
-    if isinstance(ce := getattr(val, "codec_expr", None), CodecExpr) and not is_bare_dense_codec(ce):
-        return PhysicalEdgeRepr.from_codec(ce)
     in_had = bool(val.in_hadamard_basis or val.basis.is_hadamard)
+    if isinstance(ce := getattr(val, "codec_expr", None), CodecExpr) and not is_forbidden_dense_int8_codec(ce):
+        if ce != ATOM_WIRE_BF16 and ce != ATOM_FP32:
+            return PhysicalEdgeRepr.from_codec(ce)
     if int(val.mg_dtype) in (3, 4): return STD_I32_STATE
     if int(val.mg_dtype) == 2: return STD_F32_STATE
     if (cd := getattr(val, "codec_descriptor", None)) is not None:
         desc_expr = cd.to_codec_expr()
-        if not is_bare_dense_codec(desc_expr):
+        if not is_forbidden_dense_int8_codec(desc_expr) and desc_expr != ATOM_WIRE_BF16 and desc_expr != ATOM_FP32:
             return PhysicalEdgeRepr.from_codec(OrthoWrap(RAD_FWHT64_BASIS, desc_expr) if (in_had and not _weight_codec_is_hadamard(desc_expr)) else desc_expr)
     return HAD64_BF16_STATE if in_had else STD_BF16_STATE
 
@@ -1414,11 +1415,13 @@ def _weight_codec_candidates_for_node(
         return (sp.eff_weight_codec,)
     max_rmse_op = float(error_budget.max_rel_rmse) / float(max(1, n_contracts))
     min_snr_op = -20.0 * math.log10(max(1e-12, max_rmse_op))
-    pts = solve_compositional_codec_dp(node, m=sp.m, n=sp.n, k=sp.k, depth_L=max(1, n_contracts), depth_idx=sp.layer_idx)
+    pts = solve_compositional_codec_dp(
+        node, m=sp.m, n=sp.n, k=sp.k, depth_L=max(1, n_contracts), depth_idx=sp.layer_idx,
+        candidate_filter=lambda ex: _codec_is_native_lowerable(ex, sp.k, sp.n, node),
+    )
     feas = [
         pt for pt in pts
         if float(pt.snr_db) >= min_snr_op - 1e-9
-        and _codec_is_native_lowerable(pt.expr, sp.k, sp.n, node)
     ]
     feas.sort(key=lambda pt: (float(pt.time_us), float(pt.bpe), -float(pt.snr_db)))
     base_lossless: CodecExpr = ATOM_FP32 if sp.w_is_f32 else ATOM_WIRE_BF16
@@ -2615,9 +2618,9 @@ def _aggregate_error_certificate(final_ops: Sequence[SolvedTileOp], final_edges:
                 cert = cert.compose(ErrorCertificate(0.0, 0.0, WitnessTier.WEAK_BISIM, 32, (f"{name}:{lbl}",)))
             return
         rep = reps.get(name)
-        if rep is not None and getattr(rep, "codec", None) == expr: kl, snr_db = max(0.0, float(getattr(rep, "analytical_kl", 0.0))), float(getattr(rep, "snr_db", 140.0))
-        else: mom = evaluate_operator_moments(expr); kl, snr_db = max(0.0, float(mom.analytical_kl(depth_L=1))), float(mom.snr_db)
-        cert = cert.compose(ErrorCertificate(kl_divergence=kl, rel_rmse_bound=0.0 if snr_db >= 140.0 else max(0.0, 10.0 ** (-snr_db / 20.0)), witness_tier=WitnessTier.RATE_DISTORTION, min_acc_bits=32, sources=(f"{name}:{lbl}",)))
+        if rep is not None and getattr(rep, "codec", None) == expr: mse, snr_db = max(0.0, float(getattr(rep, "rel_mse", getattr(rep, "distortion_mse", 0.0)))), float(getattr(rep, "snr_db", 140.0))
+        else: mom = evaluate_operator_moments(expr); mse, snr_db = max(0.0, float(mom.rel_mse(depth_L=1))), float(mom.snr_db)
+        cert = cert.compose(ErrorCertificate(kl_divergence=mse, rel_rmse_bound=0.0 if snr_db >= 140.0 else max(0.0, 10.0 ** (-snr_db / 20.0)), witness_tier=WitnessTier.RATE_DISTORTION, min_acc_bits=32, sources=(f"{name}:{lbl}",)))
     for ename, edge in final_edges.items():
         if not edge.state.is_index and not edge.state.is_zero: _add_codec(ename, edge.state.codec)
     for op in final_ops:

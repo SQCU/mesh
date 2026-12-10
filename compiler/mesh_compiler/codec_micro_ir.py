@@ -1992,7 +1992,11 @@ def _micro_decode_alu_ops(micro: CodecMicroProgram) -> float:
         elif isinstance(op, DequantAtomOp) and op.atom_kind.upper() != "ZERO": ops_c += 2.0
         elif isinstance(op, ScaleApplyOp) and (op.scale_fmt != "none" or (op.row_scale_buf is not None and op.global_scale_mode != "none")): ops_c += 1.0
         elif isinstance(op, CombineStrataOp) or (isinstance(op, DiagonalGaugeOp) and not op.folded_into_norm): ops_c += 1.0
-        elif isinstance(op, LoadBitsOp) and op.bitwidth not in (0, 8, 16, 32): ops_c += 0.5
+        elif isinstance(op, LoadBitsOp):
+            if op.packing == "packed6_3w8l": ops_c += 14.0
+            elif op.packing == "packed_b3": ops_c += 5.0
+            elif op.packing in ("packed_b1", "packed_b2"): ops_c += 2.0
+            elif op.bitwidth not in (0, 8, 16, 32): ops_c += 1.0
     return ops_c
 
 
@@ -2025,7 +2029,7 @@ def _micro_is_pure_bf16(micro: CodecMicroProgram) -> bool:
     )
 
 
-def _micro_structural_codomains(micro: CodecMicroProgram, *, hw_i4_ok: bool, mr_spec: Any, ozaki_spec: Any = None) -> tuple[tuple[str, ...], tuple[str, ...]]:
+def _micro_structural_codomains(micro: CodecMicroProgram, *, hw_i4_ok: bool, mr_spec: Any, ozaki_spec: Any = None, supports_i8_micro: bool = True) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """Derive ``(legal_codomains, direct_hw_atoms)`` strictly from ``CodecMicroProgram`` ops."""
     deqs = [op for op in micro.ops if isinstance(op, DequantAtomOp)]
     has_non_trivial = any(
@@ -2044,10 +2048,10 @@ def _micro_structural_codomains(micro: CodecMicroProgram, *, hw_i4_ok: bool, mr_
     if _micro_is_pure_bf16(micro):
         return ("bf16",), ("bf16",)
     if _micro_is_pure_nvfp4(micro):
-        return ("fp4", "i8", "bf16"), ()
+        return ("fp4", "i8", "bf16") if supports_i8_micro else ("fp4", "bf16"), ()
     if single_ak in ("FP8_E4M3", "MXFP8", "FP8") and not has_non_trivial:
         return ("fp8", "bf16"), ()
-    if _micro_is_i8_targetable(micro):
+    if supports_i8_micro and _micro_is_i8_targetable(micro):
         cds.append("i8")
         if single_ak == "INT4" and not has_non_trivial and hw_i4_ok:
             direct.append("i4")
@@ -2111,6 +2115,7 @@ def lower_codec_to_transducer(
             return False
 
     hw_i4_ok = _has_hw_i4(node)
+    supports_i8_micro = True if node is None else (hasattr(node, "supports_isa") and bool(node.supports_isa("apple_nax")))
     unw_top = codec.unwrap_transforms()
     is_had_top = any(b.is_hadamard for b in unw_top.ortho_bases)
     unfolded_diag = any(not g.folded_into_norm for g in unw_top.gauges)
@@ -2128,7 +2133,7 @@ def lower_codec_to_transducer(
         mr_s = sc_u.radix_spec if (isinstance(sc_u, MixedRadixPack) and sc_u.carry_free_mma) else None
         oz_s = sc_u if isinstance(sc_u, OzakiCrtCode) else None
         uses_e4m3 = any(isinstance(op, ScaleApplyOp) and op.scale_fmt == "e4m3" for op in sm.ops)
-        cds, direct_atoms = _micro_structural_codomains(sm, hw_i4_ok=hw_i4_ok, mr_spec=mr_s, ozaki_spec=oz_s)
+        cds, direct_atoms = _micro_structural_codomains(sm, hw_i4_ok=hw_i4_ok, mr_spec=mr_s, ozaki_spec=oz_s, supports_i8_micro=supports_i8_micro)
         sp_nv4: tuple[int, str] | None = None
         if isinstance(sc_u, SparseOutlierSplit) and int(sc_u.block_size) == 64 and int(sc_u.k_outliers) > 0:
             if _micro_is_pure_nvfp4(lower_codec_expr(sc_u.bulk, direction="decode", skip_fwht=bool(skip_fwht))):
@@ -2184,6 +2189,9 @@ def lower_codec_to_transducer(
         strata_list.append(st_obj)
 
     _flatten(0, max(0, int(k_dim)), codec, "", "w_", 0, "")
+    sum_k_total = sum(int(st.k_len) for st in strata_list)
+    if int(k_dim) > 0 and sum_k_total > int(k_dim):
+        macs_op *= float(k_dim) / float(sum_k_total)
 
     hi_strata = tuple(s for s in strata_list if s.legal_codomains == ("bf16",))
     lo_strata = tuple(s for s in strata_list if s.legal_codomains != ("bf16",))
@@ -2274,7 +2282,7 @@ def describe_transducer_footprint(
     threads = nsg * cu.warp_size
     if threads <= 0 or threads > cu.max_threads_per_tg:
         return None
-    is_apple = "metal" in str(getattr(node, "backend", "")).lower()
+    is_apple = bool(is_apple_nax) or (hasattr(node, "supports_isa") and node.supports_isa("apple_nax"))
     ec = str(exec_codomain).strip().lower()
     frame_regs = 2 * (2 + max(1, int(spec.num_input_streams))) + 8
     if exec_mode == "codebook_space":

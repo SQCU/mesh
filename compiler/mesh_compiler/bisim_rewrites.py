@@ -195,8 +195,8 @@ class FabricCodecCostModel:
 
     def evaluate_codec(self, expr: CodecExpr) -> tuple[float, float, bool]:
         mom = evaluate_operator_moments(expr)
-        kl = mom.analytical_kl(depth_L=self.depth_L, temperature=self.temperature)
-        return (effective_bpe(expr), kl, mom.lyapunov_stable(self.max_lyapunov_shift) and (self.max_kl_budget is None or kl <= float(self.max_kl_budget)))
+        mse = mom.rel_mse(depth_L=self.depth_L)
+        return (effective_bpe(expr), mse, mom.lyapunov_stable(self.max_lyapunov_shift) and (self.max_kl_budget is None or mse <= float(self.max_kl_budget)))
 
     def resolve_codec_expr(self, nd: ENode, child_nodes: Sequence[ENode] = ()) -> tuple[CodecExpr | None, bool]:
         pd = _payload_to_dict(nd.payload)

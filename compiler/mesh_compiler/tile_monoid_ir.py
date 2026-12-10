@@ -936,18 +936,14 @@ def resolve_canonical_epilogue(prog: TileMonoidProgram, epilogue_expr: Any = Non
 
 def reject_dense_int8_materialization(prog: TileMonoidProgram) -> None:
     """Fail-closed invariant: no contraction or attention may materialize a uniform dense INT8 tensor across all tiles."""
-    from .codec_algebra import AtomKind, is_bare_dense_codec, unwrap_codec_transforms
+    from .codec_algebra import is_forbidden_dense_int8_codec
     has_c = any(isinstance(n, ContractNode) for n in prog.fold.body)
     wc = prog.weight_codec
-    if wc is not None and is_bare_dense_codec(wc):
-        core = unwrap_codec_transforms(wc).core
-        if getattr(core, "kind", None) is AtomKind.INT8:
-            raise ValueError(f"Forbidden dense INT8 weight_codec materialization on {prog.name!r}: {wc.label()} (compose via MixedRadixPack, BlockSplitSum, SparseOutlierSplit, StreamLutCode, or ResidualCode)")
+    if wc is not None and is_forbidden_dense_int8_codec(wc):
+        raise ValueError(f"Forbidden dense INT8 weight_codec materialization on {prog.name!r}: {wc.label()} (compose via MixedRadixPack, BlockSplitSum, SparseOutlierSplit, StreamLutCode, or ResidualCode)")
     kc = prog.kv_codec
-    if kc is not None and is_bare_dense_codec(kc):
-        core = unwrap_codec_transforms(kc).core
-        if getattr(core, "kind", None) is AtomKind.INT8:
-            raise ValueError(f"Forbidden dense INT8 kv_codec materialization on {prog.name!r}: {kc.label()}")
+    if kc is not None and is_forbidden_dense_int8_codec(kc):
+        raise ValueError(f"Forbidden dense INT8 kv_codec materialization on {prog.name!r}: {kc.label()}")
     if has_c and wc is None and kc is None:
         for inp in prog.inputs:
             if len(inp.domain.strata) == 1 and inp.domain.strata[0].atom is TensorAtom.INT8_SYM:
@@ -1231,8 +1227,9 @@ def _evaluate_candidate_plan(
             ms_q = cu.mma_for(chw)
             online_q_a = bool(exec_mode == "mma" and ms_q is not None and ms_q.supports_online_input_quant and prog.inputs and prog.inputs[0].primary_atom is TensorAtom.BF16)
             oz_slices = int(round(1.0 / max(1e-6, float(transducer.macs_per_hw_op)))) if (transducer.ozaki_spec is not None and exec_cd == "i8") else 0
+            k_passes = max(1.0, float(sum(int(s.k_len) for s in transducer.strata)) / float(max(1, prog.k)))
             eff_ab = float(oz_slices) if oz_slices > 0 else (in0_bpe if online_q_a else (ab_eff / float(rp)))
-            wb_c, ab_c = float(prog.n * prog.k) * bb_eff, float(prog.m * prog.k) * eff_ab; ew, ea = l2p(wb_c, ab_c)
+            wb_c, ab_c = float(prog.n * prog.k) * bb_eff, float(prog.m * prog.k) * eff_ab * k_passes; ew, ea = l2p(wb_c, ab_c)
             ab_tot, l2_tot = prog.batch * (ab_c * ea + wb_c * ew), prog.batch * (ab_c * tn_c + wb_c * tm_c)
             raw_tf = node.mma_tflops(chw)
             k_hi_c = fp_contract.k_hi
@@ -1246,9 +1243,9 @@ def _evaluate_candidate_plan(
                 t_mma = (2.0 * prog.batch * m_eff * n_eff * prog.k) / (max(0.1, raw_tf * compute_scale) * occ_eff * wave_eff * 1e6)
             t_dec = (prog.batch * tm_c * n_eff * k_lo_c * c_dec_ops) / (max(1e-3, alu_tf) * occ_eff * wave_eff * 1e6)
             if online_q_a and ms_q is not None and ms_q.online_input_quant_ops > 0.0:
-                t_dec += (prog.batch * tn_c * m_eff * k_lo_c * ms_q.online_input_quant_ops) / (max(1e-3, alu_tf) * occ_eff * wave_eff * 1e6)
+                t_dec += (prog.batch * tn_c * m_eff * k_lo_c * k_passes * ms_q.online_input_quant_ops) / (max(1e-3, alu_tf) * occ_eff * wave_eff * 1e6)
             if cu.explicit_smem_staging and exec_mode == "mma":
-                t_smem_us = max(t_smem_us, _staged_smem_us(ab_eff / float(rp), min(2.0, max(0.5, bb_eff)), prog.k))
+                t_smem_us = max(t_smem_us, _staged_smem_us(ab_eff / float(rp), min(2.0, max(0.5, bb_eff)), int(round(float(prog.k) * k_passes))))
             if fp_contract.uses_tg_decode and apple_nax:
                 n_ksteps_tg = max(1, k_lo_c // max(64, bk))
                 n_dec_units = max(1, bn * max(1, bk // 64))

@@ -169,11 +169,10 @@ class AtomSpec:
     wire_name_raw: str = ""
     wire_name_had: str = ""
     nominal_bpe: float = 16.0
-    nominal_snr_db: float = 48.0
-    nominal_kl_weight: float = 0.0
     is_orthogonal_friendly: bool = True
-    is_bare_dense: bool = False
     scale_group: int = 0  # 0=unscaled, -1=per-row f32, 16/32/64=block-scaled
+    mantissa_bits: int = 0
+    quant_max_level: float = 0.0
 
     def micro_tuple(self) -> tuple[Any, ...]:
         return (
@@ -184,20 +183,20 @@ class AtomSpec:
 
 
 ATOM_SPECS: dict[AtomId, AtomSpec] = {
-    AtomId.BF16: AtomSpec(AtomId.BF16, "bf16", "BF16", 16, "u16", "u16", 128, False, 0, ScaleFmt.NONE, "none", "", 64, 0, "none", False, LutKind.NONE, "bf16", "bf16", 16.00, 48.0, 0.0, False, True, 0),
-    AtomId.FP16: AtomSpec(AtomId.FP16, "fp16", "FP16", 16, "u16", "u16", 128, False, 0, ScaleFmt.NONE, "none", "", 64, 0, "none", False, LutKind.NONE, "fp16", "fp16", 16.00, 52.0, 0.0, False, True, 0),
-    AtomId.FP32: AtomSpec(AtomId.FP32, "fp32", "FP32", 32, "u32", "u32", 256, False, 0, ScaleFmt.NONE, "none", "", 64, 0, "none", False, LutKind.NONE, "fp32", "fp32", 32.00, 140.0, 0.0, False, True, 0),
-    AtomId.INT4_SYM: AtomSpec(AtomId.INT4_SYM, "int4", "INT4", 4, "nibble", "u8", 32, True, 0, ScaleFmt.BLK64_FP16, "fp16", "f16", 64, 2, "none", False, LutKind.NONE, "int4", "had4", 4.25, 19.35, 0.115249, True, True, 64),
-    AtomId.INT4_ASYM_ZP: AtomSpec(AtomId.INT4_ASYM_ZP, "int4_asym", "INT4_ASYM", 4, "nibble", "u8", 32, False, 0, ScaleFmt.BLK64_FP16_ZP, "fp16_zp", "f16", 64, 4, "none", False, LutKind.NONE, "asym4", "had_asym4", 4.50, 22.80, 0.052000, True, True, 64),
-    AtomId.INT6_SYM: AtomSpec(AtomId.INT6_SYM, "int6", "INT6", 6, "packed6_3w8l", "u32", 48, False, -31, ScaleFmt.BLK64_FP16, "fp16", "f16", 64, 2, "none", False, LutKind.NONE, "int6", "had6_pk", 6.25, 32.3, 0.007092, True, False, 64),
-    AtomId.INT8_SYM: AtomSpec(AtomId.INT8_SYM, "int8", "INT8", 8, "byte", "u8", 64, True, 0, ScaleFmt.BLK64_FP16, "fp16", "f16", 64, 2, "none", False, LutKind.NONE, "int8", "had8", 8.25, 44.5, 0.000562, True, True, 64),
-    AtomId.LUT4_16: AtomSpec(AtomId.LUT4_16, "lut4_16", "LUT16", 4, "nibble", "u8", 32, False, 0, ScaleFmt.BLK64_FP16, "fp16", "f16", 64, 2, "none", True, LutKind.LUT16_F32, "lut4", "had_lut4", 4.25, 20.35, 0.032000, True, False, 64),
-    AtomId.FP4_E2M1: AtomSpec(AtomId.FP4_E2M1, "fp4_e2m1", "NVFP4", 4, "nibble", "u8", 32, False, 0, ScaleFmt.BLK16_FP8_E4M3, "e4m3", "u8", 16, 4, "global_f32", False, LutKind.NVFP4_GSCALE, "nvfp4_pk", "nvfp4_pk", 4.50, 20.4, 0.106946, False, True, 16),
-    AtomId.FP8_E4M3: AtomSpec(AtomId.FP8_E4M3, "fp8_e4m3", "MXFP8", 8, "byte", "u8", 64, False, 0, ScaleFmt.BLK32_E8M0, "e8m0", "u8", 32, 2, "none", False, LutKind.NONE, "fp8", "fp8", 8.25, 33.2, 0.007179, False, True, 32),
-    AtomId.RVQ_27B: AtomSpec(AtomId.RVQ_27B, "rvq_27b", "LUT16", 4, "nibble", "u8", 27, False, 0, ScaleFmt.BLK64_FP16, "fp16", "f16", 64, 2, "none", True, LutKind.NONE, "rvq_27b", "rvq_27b", 3.75, 21.2, 0.055000, False, False, 64),
-    AtomId.QJL_1B: AtomSpec(AtomId.QJL_1B, "qjl_1b", "QJL1", 1, "packed_b1", "u8", 8, False, 0, ScaleFmt.BLK64_FP16, "fp16", "f16", 64, 2, "none", False, LutKind.NONE, "qjl1", "had_qjl1", 1.25, 6.0, 0.250000, True, False, 64),
-    AtomId.ZERO: AtomSpec(AtomId.ZERO, "zero", "ZERO", 0, "zero", "u8", 0, False, 0, ScaleFmt.NONE, "none", "", 64, 0, "none", False, LutKind.NONE, "zero", "zero", 0.0, 140.0, 0.0, True, False, 0),
-    AtomId.STREAM_LUT_I8: AtomSpec(AtomId.STREAM_LUT_I8, "stream_lut_i8", "LUT_I8", 2, "packed_b2", "u8", 16, False, 0, ScaleFmt.PER_ROW_FP32, "none", "", 64, 0, "row_f32", True, LutKind.LUT_I8_SRAM, "slut2b", "had_slut2b", 2.0, 9.3, 0.120000, True, False, -1),
+    AtomId.BF16: AtomSpec(AtomId.BF16, "bf16", "BF16", 16, "u16", "u16", 128, False, 0, ScaleFmt.NONE, "none", "", 64, 0, "none", False, LutKind.NONE, "bf16", "bf16", 16.00, False, 0, 7, 0.0),
+    AtomId.FP16: AtomSpec(AtomId.FP16, "fp16", "FP16", 16, "u16", "u16", 128, False, 0, ScaleFmt.NONE, "none", "", 64, 0, "none", False, LutKind.NONE, "fp16", "fp16", 16.00, False, 0, 10, 0.0),
+    AtomId.FP32: AtomSpec(AtomId.FP32, "fp32", "FP32", 32, "u32", "u32", 256, False, 0, ScaleFmt.NONE, "none", "", 64, 0, "none", False, LutKind.NONE, "fp32", "fp32", 32.00, False, 0, 23, 0.0),
+    AtomId.INT4_SYM: AtomSpec(AtomId.INT4_SYM, "int4", "INT4", 4, "nibble", "u8", 32, True, 0, ScaleFmt.BLK64_FP16, "fp16", "f16", 64, 2, "none", False, LutKind.NONE, "int4", "had4", 4.25, True, 64, 0, 7.0),
+    AtomId.INT4_ASYM_ZP: AtomSpec(AtomId.INT4_ASYM_ZP, "int4_asym", "INT4_ASYM", 4, "nibble", "u8", 32, False, 0, ScaleFmt.BLK64_FP16_ZP, "fp16_zp", "f16", 64, 4, "none", False, LutKind.NONE, "asym4", "had_asym4", 4.50, True, 64, 0, 7.5),
+    AtomId.INT6_SYM: AtomSpec(AtomId.INT6_SYM, "int6", "INT6", 6, "packed6_3w8l", "u32", 48, False, -31, ScaleFmt.BLK64_FP16, "fp16", "f16", 64, 2, "none", False, LutKind.NONE, "int6", "had6_pk", 6.25, True, 64, 0, 31.0),
+    AtomId.INT8_SYM: AtomSpec(AtomId.INT8_SYM, "int8", "INT8", 8, "byte", "u8", 64, True, 0, ScaleFmt.BLK64_FP16, "fp16", "f16", 64, 2, "none", False, LutKind.NONE, "int8", "had8", 8.25, True, 64, 0, 127.0),
+    AtomId.LUT4_16: AtomSpec(AtomId.LUT4_16, "lut4_16", "LUT16", 4, "nibble", "u8", 32, False, 0, ScaleFmt.BLK64_FP16, "fp16", "f16", 64, 2, "none", True, LutKind.LUT16_F32, "lut4", "had_lut4", 4.25, True, 64, 0, 7.5),
+    AtomId.FP4_E2M1: AtomSpec(AtomId.FP4_E2M1, "fp4_e2m1", "NVFP4", 4, "nibble", "u8", 32, False, 0, ScaleFmt.BLK16_FP8_E4M3, "e4m3", "u8", 16, 4, "global_f32", False, LutKind.NVFP4_GSCALE, "nvfp4_pk", "nvfp4_pk", 4.50, False, 16, 1, 0.0),
+    AtomId.FP8_E4M3: AtomSpec(AtomId.FP8_E4M3, "fp8_e4m3", "MXFP8", 8, "byte", "u8", 64, False, 0, ScaleFmt.BLK32_E8M0, "e8m0", "u8", 32, 2, "none", False, LutKind.NONE, "fp8", "fp8", 8.25, False, 32, 3, 0.0),
+    AtomId.RVQ_27B: AtomSpec(AtomId.RVQ_27B, "rvq_27b", "LUT16", 4, "nibble", "u8", 27, False, 0, ScaleFmt.BLK64_FP16, "fp16", "f16", 64, 2, "none", True, LutKind.NONE, "rvq_27b", "rvq_27b", 3.75, False, 64, 0, 7.5),
+    AtomId.QJL_1B: AtomSpec(AtomId.QJL_1B, "qjl_1b", "QJL1", 1, "packed_b1", "u8", 8, False, 0, ScaleFmt.BLK64_FP16, "fp16", "f16", 64, 2, "none", False, LutKind.NONE, "qjl1", "had_qjl1", 1.25, True, 64, 0, 1.0),
+    AtomId.ZERO: AtomSpec(AtomId.ZERO, "zero", "ZERO", 0, "zero", "u8", 0, False, 0, ScaleFmt.NONE, "none", "", 64, 0, "none", False, LutKind.NONE, "zero", "zero", 0.0, True, 0, 0, 0.0),
+    AtomId.STREAM_LUT_I8: AtomSpec(AtomId.STREAM_LUT_I8, "stream_lut_i8", "LUT_I8", 2, "packed_b2", "u8", 16, False, 0, ScaleFmt.PER_ROW_FP32, "none", "", 64, 0, "row_f32", True, LutKind.LUT_I8_SRAM, "slut2b", "had_slut2b", 2.0, True, -1, 0, 1.5),
 }
 ATOM_SPEC_BY_NAME: dict[str, AtomSpec] = {sp.kind_name: sp for sp in ATOM_SPECS.values()}
 _ATOM_BLOCK64_DATA_BYTES: dict[AtomId, int] = {aid: sp.block64_data_bytes for aid, sp in ATOM_SPECS.items()}

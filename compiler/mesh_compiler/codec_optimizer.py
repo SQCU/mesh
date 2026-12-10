@@ -102,7 +102,7 @@ def _build_layer_frontier(
         cands = [
             kv_c for hc in hots for cc in colds
             if ca.effective_bpe(cc) <= ca.effective_bpe(hc) + 1e-6
-            and not ca.is_bare_dense_codec(kv_c := KVCacheCodec(hc, cc, int(spec.hot_window), max(1, int(spec.seq_len)), bool(spec.key_value_tied), 4, str(spec.kv_mode), spec.kv_storage_factor, int(spec.window_len), bool(spec.basis_hoisted_qk)))
+            and not ca.is_forbidden_dense_int8_codec(kv_c := KVCacheCodec(hc, cc, int(spec.hot_window), max(1, int(spec.seq_len)), bool(spec.key_value_tied), 4, str(spec.kv_mode), spec.kv_storage_factor, int(spec.window_len), bool(spec.basis_hoisted_qk)))
         ]
     elif spec.domain == DataDomain.WIRE_COMM:
         use_cut = bool(cluster is not None and spec.comm_cut_left and spec.comm_cut_right)
