@@ -29,16 +29,73 @@
     {
       "backend": "as5_metal4",
       "die_fabric": {
+        "access_paths": [
+          {
+            "backend_recipe": "air_ordinary",
+            "bypasses_domain_l2": false,
+            "cross_domain_coherent": true,
+            "id": "ordinary_l2",
+            "latency_ns": 24.0,
+            "read_bw_gbs": 1024.0,
+            "write_bw_gbs": 1024.0
+          },
+          {
+            "backend_recipe": "air_system_coherent_volatile",
+            "bypasses_domain_l2": true,
+            "cross_domain_coherent": true,
+            "id": "system_coherent_slc",
+            "latency_ns": 38.0,
+            "read_bw_gbs": 900.0,
+            "write_bw_gbs": 900.0
+          }
+        ],
         "coherence_domains": 1,
+        "coherence_line_bytes": 128,
         "cross_die_fence_us": 0.0,
         "die_dma_affinity": [
           0
         ],
+        "execution_contract": {
+          "bindable_domains": "all_device",
+          "concurrent_overlap_permitted": true,
+          "cross_dispatch_coresidency_guaranteed": false,
+          "single_dispatch_spans_domains": true
+        },
         "max_dbo_microbatches": 1,
         "pub_atomic_order": 0,
         "pub_atomic_scope": 2,
         "pub_fence_all_warps": false,
-        "supports_tile_die_swizzle": false
+        "supports_tile_die_swizzle": false,
+        "sync_primitives": [
+          {
+            "backend_recipe": "air_atomic_fence_scope2",
+            "host_alpha_us": 0.0,
+            "id": "intra_domain_fence",
+            "invalidates_remote_clean_l2": true,
+            "latency_us": 0.08,
+            "restores_ordinary_l2_caching": true,
+            "scope": "domain"
+          },
+          {
+            "backend_recipe": "metal_icb_barrier",
+            "host_alpha_us": 0.0,
+            "id": "icb_encoder_barrier",
+            "invalidates_remote_clean_l2": true,
+            "latency_us": 2.4,
+            "restores_ordinary_l2_caching": true,
+            "scope": "device_encoder"
+          }
+        ],
+        "tg_placement": {
+          "block_tgs": 1,
+          "controllable_via_api": false,
+          "cycle": [
+            0
+          ],
+          "evidence": "single_domain",
+          "mapping_kind": "uniform",
+          "phase_blocks": 0
+        }
       },
       "dies": [
         {
@@ -182,16 +239,73 @@
     {
       "backend": "as5_metal4",
       "die_fabric": {
+        "access_paths": [
+          {
+            "backend_recipe": "air_ordinary",
+            "bypasses_domain_l2": false,
+            "cross_domain_coherent": true,
+            "id": "ordinary_l2",
+            "latency_ns": 26.0,
+            "read_bw_gbs": 2048.0,
+            "write_bw_gbs": 2048.0
+          },
+          {
+            "backend_recipe": "air_system_coherent_volatile",
+            "bypasses_domain_l2": true,
+            "cross_domain_coherent": true,
+            "id": "system_coherent_slc",
+            "latency_ns": 42.0,
+            "read_bw_gbs": 1800.0,
+            "write_bw_gbs": 1800.0
+          }
+        ],
         "coherence_domains": 1,
+        "coherence_line_bytes": 128,
         "cross_die_fence_us": 0.0,
         "die_dma_affinity": [
           0
         ],
+        "execution_contract": {
+          "bindable_domains": "all_device",
+          "concurrent_overlap_permitted": true,
+          "cross_dispatch_coresidency_guaranteed": false,
+          "single_dispatch_spans_domains": true
+        },
         "max_dbo_microbatches": 1,
         "pub_atomic_order": 0,
         "pub_atomic_scope": 2,
         "pub_fence_all_warps": false,
-        "supports_tile_die_swizzle": false
+        "supports_tile_die_swizzle": false,
+        "sync_primitives": [
+          {
+            "backend_recipe": "air_atomic_fence_scope2",
+            "host_alpha_us": 0.0,
+            "id": "intra_domain_fence",
+            "invalidates_remote_clean_l2": true,
+            "latency_us": 0.08,
+            "restores_ordinary_l2_caching": true,
+            "scope": "domain"
+          },
+          {
+            "backend_recipe": "metal_icb_barrier",
+            "host_alpha_us": 0.0,
+            "id": "icb_encoder_barrier",
+            "invalidates_remote_clean_l2": true,
+            "latency_us": 2.2,
+            "restores_ordinary_l2_caching": true,
+            "scope": "device_encoder"
+          }
+        ],
+        "tg_placement": {
+          "block_tgs": 1,
+          "controllable_via_api": false,
+          "cycle": [
+            0
+          ],
+          "evidence": "single_domain",
+          "mapping_kind": "uniform",
+          "phase_blocks": 0
+        }
       },
       "dies": [
         {
@@ -335,17 +449,84 @@
     {
       "backend": "as5_metal4",
       "die_fabric": {
+        "access_paths": [
+          {
+            "backend_recipe": "air_ordinary",
+            "bypasses_domain_l2": false,
+            "cross_domain_coherent": false,
+            "id": "ordinary_l2",
+            "latency_ns": 26.0,
+            "read_bw_gbs": 2048.0,
+            "write_bw_gbs": 2048.0
+          },
+          {
+            "backend_recipe": "air_system_coherent_volatile",
+            "bypasses_domain_l2": true,
+            "cross_domain_coherent": true,
+            "id": "system_coherent_slc",
+            "latency_ns": 150.0,
+            "read_bw_gbs": 1062.5,
+            "write_bw_gbs": 1062.5
+          }
+        ],
         "coherence_domains": 2,
+        "coherence_line_bytes": 128,
         "cross_die_fence_us": 0.25,
         "die_dma_affinity": [
           0,
           1
         ],
+        "execution_contract": {
+          "bindable_domains": "all_device",
+          "concurrent_overlap_permitted": true,
+          "cross_dispatch_coresidency_guaranteed": false,
+          "single_dispatch_spans_domains": true
+        },
         "max_dbo_microbatches": 2,
         "pub_atomic_order": 4,
         "pub_atomic_scope": 3,
         "pub_fence_all_warps": true,
-        "supports_tile_die_swizzle": false
+        "supports_tile_die_swizzle": false,
+        "sync_primitives": [
+          {
+            "backend_recipe": "air_atomic_fence_scope2",
+            "host_alpha_us": 0.0,
+            "id": "intra_domain_fence",
+            "invalidates_remote_clean_l2": false,
+            "latency_us": 0.08,
+            "restores_ordinary_l2_caching": false,
+            "scope": "domain"
+          },
+          {
+            "backend_recipe": "air_atomic_fence_scope3",
+            "host_alpha_us": 0.0,
+            "id": "cross_domain_fence",
+            "invalidates_remote_clean_l2": false,
+            "latency_us": 0.25,
+            "restores_ordinary_l2_caching": false,
+            "scope": "device"
+          },
+          {
+            "backend_recipe": "metal_icb_barrier",
+            "host_alpha_us": 0.0,
+            "id": "icb_encoder_barrier",
+            "invalidates_remote_clean_l2": true,
+            "latency_us": 2.0,
+            "restores_ordinary_l2_caching": true,
+            "scope": "device_encoder"
+          }
+        ],
+        "tg_placement": {
+          "block_tgs": 8,
+          "controllable_via_api": false,
+          "cycle": [
+            0,
+            1
+          ],
+          "evidence": "measured_m5_ultra",
+          "mapping_kind": "block_cycle",
+          "phase_blocks": 0
+        }
       },
       "dies": [
         {
@@ -604,16 +785,73 @@
     {
       "backend": "as5_metal4",
       "die_fabric": {
+        "access_paths": [
+          {
+            "backend_recipe": "air_ordinary",
+            "bypasses_domain_l2": false,
+            "cross_domain_coherent": true,
+            "id": "ordinary_l2",
+            "latency_ns": 22.0,
+            "read_bw_gbs": 622.0,
+            "write_bw_gbs": 622.0
+          },
+          {
+            "backend_recipe": "air_system_coherent_volatile",
+            "bypasses_domain_l2": true,
+            "cross_domain_coherent": true,
+            "id": "system_coherent_slc",
+            "latency_ns": 36.0,
+            "read_bw_gbs": 600.0,
+            "write_bw_gbs": 600.0
+          }
+        ],
         "coherence_domains": 1,
+        "coherence_line_bytes": 128,
         "cross_die_fence_us": 0.0,
         "die_dma_affinity": [
           0
         ],
+        "execution_contract": {
+          "bindable_domains": "all_device",
+          "concurrent_overlap_permitted": true,
+          "cross_dispatch_coresidency_guaranteed": false,
+          "single_dispatch_spans_domains": true
+        },
         "max_dbo_microbatches": 1,
         "pub_atomic_order": 0,
         "pub_atomic_scope": 2,
         "pub_fence_all_warps": false,
-        "supports_tile_die_swizzle": false
+        "supports_tile_die_swizzle": false,
+        "sync_primitives": [
+          {
+            "backend_recipe": "air_atomic_fence_scope2",
+            "host_alpha_us": 0.0,
+            "id": "intra_domain_fence",
+            "invalidates_remote_clean_l2": true,
+            "latency_us": 0.08,
+            "restores_ordinary_l2_caching": true,
+            "scope": "domain"
+          },
+          {
+            "backend_recipe": "metal_icb_barrier",
+            "host_alpha_us": 0.0,
+            "id": "icb_encoder_barrier",
+            "invalidates_remote_clean_l2": true,
+            "latency_us": 2.2,
+            "restores_ordinary_l2_caching": true,
+            "scope": "device_encoder"
+          }
+        ],
+        "tg_placement": {
+          "block_tgs": 1,
+          "controllable_via_api": false,
+          "cycle": [
+            0
+          ],
+          "evidence": "single_domain",
+          "mapping_kind": "uniform",
+          "phase_blocks": 0
+        }
       },
       "dies": [
         {
@@ -757,16 +995,73 @@
     {
       "backend": "cuda_sm120",
       "die_fabric": {
+        "access_paths": [
+          {
+            "backend_recipe": "ptx_ld_st_global",
+            "bypasses_domain_l2": false,
+            "cross_domain_coherent": true,
+            "id": "ordinary_l2",
+            "latency_ns": 32.0,
+            "read_bw_gbs": 6500.0,
+            "write_bw_gbs": 6500.0
+          },
+          {
+            "backend_recipe": "ptx_ld_acquire_sys",
+            "bypasses_domain_l2": false,
+            "cross_domain_coherent": true,
+            "id": "sys_coherent_global",
+            "latency_ns": 42.0,
+            "read_bw_gbs": 1792.0,
+            "write_bw_gbs": 1792.0
+          }
+        ],
         "coherence_domains": 1,
+        "coherence_line_bytes": 128,
         "cross_die_fence_us": 0.0,
         "die_dma_affinity": [
           0
         ],
+        "execution_contract": {
+          "bindable_domains": "all_device",
+          "concurrent_overlap_permitted": true,
+          "cross_dispatch_coresidency_guaranteed": false,
+          "single_dispatch_spans_domains": true
+        },
         "max_dbo_microbatches": 1,
         "pub_atomic_order": 0,
         "pub_atomic_scope": 2,
         "pub_fence_all_warps": false,
-        "supports_tile_die_swizzle": false
+        "supports_tile_die_swizzle": false,
+        "sync_primitives": [
+          {
+            "backend_recipe": "ptx_fence_acq_rel_gpu",
+            "host_alpha_us": 0.0,
+            "id": "intra_domain_fence",
+            "invalidates_remote_clean_l2": true,
+            "latency_us": 0.05,
+            "restores_ordinary_l2_caching": true,
+            "scope": "domain"
+          },
+          {
+            "backend_recipe": "cuda_graph_event_barrier",
+            "host_alpha_us": 0.0,
+            "id": "cuda_graph_barrier",
+            "invalidates_remote_clean_l2": true,
+            "latency_us": 2.0,
+            "restores_ordinary_l2_caching": true,
+            "scope": "device_encoder"
+          }
+        ],
+        "tg_placement": {
+          "block_tgs": 1,
+          "controllable_via_api": false,
+          "cycle": [
+            0
+          ],
+          "evidence": "single_domain",
+          "mapping_kind": "uniform",
+          "phase_blocks": 0
+        }
       },
       "dies": [
         {
@@ -934,17 +1229,84 @@
     {
       "backend": "cuda_sm103",
       "die_fabric": {
+        "access_paths": [
+          {
+            "backend_recipe": "ptx_ld_st_global",
+            "bypasses_domain_l2": false,
+            "cross_domain_coherent": true,
+            "id": "ordinary_l2",
+            "latency_ns": 28.0,
+            "read_bw_gbs": 12000.0,
+            "write_bw_gbs": 12000.0
+          },
+          {
+            "backend_recipe": "ptx_ld_acquire_gpu",
+            "bypasses_domain_l2": false,
+            "cross_domain_coherent": true,
+            "id": "nvhbi_coherent_global",
+            "latency_ns": 120.0,
+            "read_bw_gbs": 4400.0,
+            "write_bw_gbs": 4400.0
+          }
+        ],
         "coherence_domains": 2,
+        "coherence_line_bytes": 128,
         "cross_die_fence_us": 0.18,
         "die_dma_affinity": [
           0,
           1
         ],
+        "execution_contract": {
+          "bindable_domains": "all_device",
+          "concurrent_overlap_permitted": true,
+          "cross_dispatch_coresidency_guaranteed": false,
+          "single_dispatch_spans_domains": true
+        },
         "max_dbo_microbatches": 2,
         "pub_atomic_order": 4,
         "pub_atomic_scope": 3,
         "pub_fence_all_warps": true,
-        "supports_tile_die_swizzle": true
+        "supports_tile_die_swizzle": true,
+        "sync_primitives": [
+          {
+            "backend_recipe": "ptx_fence_acq_rel_cluster",
+            "host_alpha_us": 0.0,
+            "id": "intra_domain_fence",
+            "invalidates_remote_clean_l2": false,
+            "latency_us": 0.05,
+            "restores_ordinary_l2_caching": true,
+            "scope": "domain"
+          },
+          {
+            "backend_recipe": "ptx_fence_acq_rel_gpu",
+            "host_alpha_us": 0.0,
+            "id": "cross_domain_fence",
+            "invalidates_remote_clean_l2": true,
+            "latency_us": 0.18,
+            "restores_ordinary_l2_caching": true,
+            "scope": "device"
+          },
+          {
+            "backend_recipe": "cuda_graph_event_barrier",
+            "host_alpha_us": 0.0,
+            "id": "cuda_graph_barrier",
+            "invalidates_remote_clean_l2": true,
+            "latency_us": 2.0,
+            "restores_ordinary_l2_caching": true,
+            "scope": "device_encoder"
+          }
+        ],
+        "tg_placement": {
+          "block_tgs": 1,
+          "controllable_via_api": true,
+          "cycle": [
+            0,
+            1
+          ],
+          "evidence": "declared_nvhbi",
+          "mapping_kind": "contiguous",
+          "phase_blocks": 0
+        }
       },
       "dies": [
         {

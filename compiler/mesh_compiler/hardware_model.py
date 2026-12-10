@@ -34,6 +34,10 @@ def _dc_from_dict(cls: type, data: Mapping[str, Any], extra: Mapping[str, Any] |
         "handoff_matrix": lambda v: tuple(EngineHandoffSpec.from_dict(h) for h in v), "direct_doorbell_targets": lambda v: tuple(str(x) for x in v),
         "direct_doorbell_edges": lambda v: tuple((str(a), str(b)) for a, b in v),
         "die_fabric": DieFabricCaps.from_dict, "die_dma_affinity": lambda v: tuple(int(x) for x in v),
+        "tg_placement": TGPlacementLaw.from_dict, "cycle": lambda v: tuple(int(x) for x in v),
+        "execution_contract": ExecutionContract.from_dict,
+        "access_paths": lambda v: tuple(AccessPathSpec.from_dict(a) for a in v),
+        "sync_primitives": lambda v: tuple(SyncPrimitiveSpec.from_dict(s) for s in v),
         "supported_isas": lambda v: tuple(str(x).strip().lower() for x in v),
     }
     return cls(**{f.name: (extra[f.name] if extra and f.name in extra else (casts[f.name](data[f.name]) if f.name in casts else data[f.name])) for f in fields(cls) if (extra and f.name in extra) or f.name in data})
@@ -115,8 +119,146 @@ def isa_engine_id(isa: Any) -> str:
     return "ane" if "ane" in v else ("sme2" if ("sme2" in v or "sme" in v) else "gpu")
 
 @dataclass(frozen=True)
+class TGPlacementLaw:
+    mapping_kind: str = "uniform"
+    block_tgs: int = 1
+    cycle: tuple[int, ...] = (0,)
+    phase_blocks: int = 0
+    controllable_via_api: bool = False
+    evidence: str = "declared"
+    to_dict = _dc_to_dict
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> TGPlacementLaw: return _dc_from_dict(cls, data)
+
+    def domain_of_tg(self, tg_id: int, grid_tgs: int, coherence_domains: int) -> int:
+        doms = max(1, int(coherence_domains))
+        if doms <= 1 or self.mapping_kind == "uniform":
+            return 0
+        t = max(0, int(tg_id))
+        if self.mapping_kind == "block_cycle":
+            b = max(1, int(self.block_tgs))
+            cyc = self.cycle if self.cycle else tuple(range(doms))
+            return int(cyc[((t // b) + int(self.phase_blocks)) % len(cyc)]) % doms
+        if self.mapping_kind == "contiguous":
+            chunk = max(1, (max(1, int(grid_tgs)) + doms - 1) // doms)
+            return min(doms - 1, t // chunk)
+        if self.mapping_kind == "explicit_affinity":
+            cyc = self.cycle if self.cycle else tuple(range(doms))
+            return int(cyc[t % len(cyc)]) % doms
+        return -1
+
+    def domain_tg_counts(self, grid_tgs: int, coherence_domains: int) -> tuple[int, ...]:
+        doms = max(1, int(coherence_domains))
+        g = max(0, int(grid_tgs))
+        if doms <= 1 or self.mapping_kind == "uniform":
+            return (g,) + (0,) * (doms - 1)
+        counts = [0] * doms
+        if g <= 0:
+            return tuple(counts)
+        if self.mapping_kind == "block_cycle":
+            b = max(1, int(self.block_tgs))
+            cyc = self.cycle if self.cycle else tuple(range(doms))
+            clen = len(cyc)
+            ph = int(self.phase_blocks) % clen
+            full_blocks, rem = divmod(g, b)
+            full_cycles, rem_blocks = divmod(full_blocks, clen)
+            if full_cycles > 0:
+                for d_id in cyc:
+                    counts[int(d_id) % doms] += full_cycles * b
+            for j in range(rem_blocks):
+                counts[int(cyc[(ph + j) % clen]) % doms] += b
+            if rem > 0:
+                counts[int(cyc[(ph + rem_blocks) % clen]) % doms] += rem
+            return tuple(counts)
+        if self.mapping_kind == "contiguous":
+            chunk = max(1, (g + doms - 1) // doms)
+            left = g
+            for d_id in range(doms):
+                take = min(chunk, left)
+                counts[d_id] = take
+                left -= take
+            return tuple(counts)
+        if self.mapping_kind == "explicit_affinity":
+            cyc = self.cycle if self.cycle else tuple(range(doms))
+            clen = len(cyc)
+            q, r = divmod(g, clen)
+            if q > 0:
+                for d_id in cyc:
+                    counts[int(d_id) % doms] += q
+            for j in range(r):
+                counts[int(cyc[j]) % doms] += 1
+            return tuple(counts)
+        for d_id in range(doms):
+            counts[d_id] = (g + doms - 1 - d_id) // doms
+        return tuple(counts)
+
+    def max_single_domain_tgs(self, coherence_domains: int) -> int:
+        doms = max(1, int(coherence_domains))
+        if doms <= 1 or self.mapping_kind in ("uniform", "explicit_affinity"):
+            return 0
+        if self.mapping_kind == "block_cycle":
+            b = max(1, int(self.block_tgs))
+            cyc = self.cycle if self.cycle else tuple(range(doms))
+            clen = len(cyc)
+            ph = int(self.phase_blocks) % clen
+            first_d = int(cyc[ph]) % doms
+            run = 0
+            for j in range(clen):
+                if (int(cyc[(ph + j) % clen]) % doms) == first_d:
+                    run += 1
+                else:
+                    break
+            return 0 if run >= clen else (run * b)
+        if self.mapping_kind == "contiguous":
+            return 0 if self.controllable_via_api else 1
+        return 1
+
+@dataclass(frozen=True)
+class ExecutionContract:
+    bindable_domains: str = "all_device"
+    single_dispatch_spans_domains: bool = True
+    concurrent_overlap_permitted: bool = True
+    cross_dispatch_coresidency_guaranteed: bool = False
+    to_dict = _dc_to_dict
+
+    @property
+    def supports_independent_domain_megakernels(self) -> bool:
+        return self.bindable_domains == "single_domain" and bool(self.cross_dispatch_coresidency_guaranteed)
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ExecutionContract: return _dc_from_dict(cls, data)
+
+@dataclass(frozen=True)
+class AccessPathSpec:
+    id: str
+    bypasses_domain_l2: bool
+    cross_domain_coherent: bool
+    read_bw_gbs: float
+    write_bw_gbs: float
+    latency_ns: float
+    backend_recipe: str = ""
+    to_dict = _dc_to_dict
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> AccessPathSpec: return _dc_from_dict(cls, data)
+
+@dataclass(frozen=True)
+class SyncPrimitiveSpec:
+    id: str
+    scope: str
+    invalidates_remote_clean_l2: bool
+    restores_ordinary_l2_caching: bool
+    latency_us: float
+    host_alpha_us: float = 0.0
+    backend_recipe: str = ""
+    to_dict = _dc_to_dict
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> SyncPrimitiveSpec: return _dc_from_dict(cls, data)
+
+@dataclass(frozen=True)
 class DieFabricCaps:
     coherence_domains: int = 1
+    coherence_line_bytes: int = 128
     pub_atomic_order: int = 0
     pub_atomic_scope: int = 2
     pub_fence_all_warps: bool = False
@@ -124,9 +266,44 @@ class DieFabricCaps:
     die_dma_affinity: tuple[int, ...] = (0,)
     supports_tile_die_swizzle: bool = False
     max_dbo_microbatches: int = 1
+    tg_placement: TGPlacementLaw = TGPlacementLaw()
+    execution_contract: ExecutionContract = ExecutionContract()
+    access_paths: tuple[AccessPathSpec, ...] = ()
+    sync_primitives: tuple[SyncPrimitiveSpec, ...] = ()
     to_dict = _dc_to_dict
+
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> DieFabricCaps: return _dc_from_dict(cls, data)
+
+    def domain_tg_counts(self, grid_tgs: int) -> tuple[int, ...]:
+        return self.tg_placement.domain_tg_counts(grid_tgs, self.coherence_domains)
+
+    def active_domain_count(self, grid_tgs: int) -> int:
+        if int(self.coherence_domains) <= 1:
+            return 1 if int(grid_tgs) > 0 else 0
+        return sum(1 for c in self.domain_tg_counts(grid_tgs) if c > 0)
+
+    def max_single_domain_tgs(self) -> int:
+        return self.tg_placement.max_single_domain_tgs(self.coherence_domains)
+
+    def coherent_access_path(self) -> AccessPathSpec | None:
+        return next((a for a in self.access_paths if a.cross_domain_coherent), None)
+
+    def ordinary_access_path(self) -> AccessPathSpec | None:
+        return next((a for a in self.access_paths if not a.bypasses_domain_l2), None)
+
+    def sync_primitive(self, scope: str) -> SyncPrimitiveSpec | None:
+        return next((s for s in self.sync_primitives if s.scope == scope), None)
+
+    def invalidating_sync_primitive(self) -> SyncPrimitiveSpec | None:
+        cands = [s for s in self.sync_primitives if s.invalidates_remote_clean_l2]
+        return min(cands, key=lambda s: float(s.latency_us) + float(s.host_alpha_us)) if cands else None
+
+    def intra_dispatch_invalidates_remote_l2(self) -> bool:
+        if int(self.coherence_domains) <= 1:
+            return True
+        dev_sync = self.sync_primitive("device")
+        return bool(dev_sync is not None and dev_sync.invalidates_remote_clean_l2)
 
 @dataclass(frozen=True)
 class InterDieSyncContract:
@@ -470,8 +647,13 @@ def solve_inter_die_overlap(
 def derive_active_die_bw(node: NodeArch, grid_tgs: int | None, *, shared_cross_die_bytes: float = 0.0) -> tuple[float, float, int]:
     n_dies, agg_bw = node.num_dies, node.total_dram_bw_gbs * node.mem_bw_efficiency
     if n_dies <= 1 or grid_tgs is None: return (agg_bw, 0.0, n_dies)
-    eff_dies = min(float(n_dies), max(1.0, float(grid_tgs) / float(max(1, node.primary_die.cus_per_die // 2))))
-    active = min(n_dies, max(1, int(math.ceil(eff_dies))))
+    counts = node.die_fabric.domain_tg_counts(int(grid_tgs))
+    active = max(1, min(n_dies, sum(1 for c in counts if c > 0)))
+    eff_dies = 0.0
+    for d_idx in range(min(n_dies, len(counts))):
+        if counts[d_idx] > 0:
+            eff_dies += min(1.0, float(counts[d_idx]) / float(max(1, node.dies[d_idx].cus_per_die // 2)))
+    eff_dies = min(float(n_dies), max(float(active) * 0.5, eff_dies))
     inter = (node.inter_die_coherence_penalty_us + (shared_cross_die_bytes / (node.inter_die_bw_gbs * 1e9)) * 1e6) if (active > 1 and shared_cross_die_bytes > 0.0 and math.isfinite(node.inter_die_bw_gbs)) else 0.0
     return (agg_bw * (eff_dies / float(n_dies)), inter, active)
 
@@ -886,11 +1068,11 @@ def solve_multipath_flow(caps: DmaDriverCaps, strip_pages: int, min_hop: int, mi
     return (1, round(t_mp, 4)) if (bw_mp > bw_mh + 1e-9 and t_mp < t_mh - 1e-9) else (0, round(t_mh, 4))
 
 __all__ = [
-    "AirCapability", "AirToolchain", "B300_NODE", "ClusterGraph", "CodecStructure", "ComputeUnitArch", "CrossingLinkSummary",
+    "AccessPathSpec", "AirCapability", "AirToolchain", "B300_NODE", "ClusterGraph", "CodecStructure", "ComputeUnitArch", "CrossingLinkSummary",
     "CutCommCost", "DEFAULT_CAPABILITIES_PATH", "DEFAULT_NODE_CAPABILITIES_PATH", "DieArch", "DieFabricCaps", "DmaDriverCaps",
-    "EngineHandoffSpec", "EngineSpec", "FLEET_TRANSPORT_PROFILES", "FabricLinkEnvelope", "HwOperand", "InterDieSyncContract",
+    "EngineHandoffSpec", "EngineSpec", "ExecutionContract", "FLEET_TRANSPORT_PROFILES", "FabricLinkEnvelope", "HwOperand", "InterDieSyncContract",
     "LocalKernelCost", "M4_PRO_NODE", "M5_MAX_NODE", "M5_ULTRA_NODE", "M6_NODE", "MmaUnitSpec", "NODE_REGISTRY",
-    "NodeArch", "RTX_5090_NODE", "TRANSPORT_DIRECT_RING", "TilingFeasibility", "TransportProfile",
+    "NodeArch", "RTX_5090_NODE", "SyncPrimitiveSpec", "TGPlacementLaw", "TRANSPORT_DIRECT_RING", "TilingFeasibility", "TransportProfile",
     "air_capability_for_node", "air_toolchain_hash", "allocate_heterogeneous_blocks_minmax", "calibrate_node_arch_from_points",
     "derive_active_die_bw", "derive_codec_bw", "derive_cut_comm_cost", "derive_gemv_mma_crossover_m", "derive_heterogeneous_shares",
     "derive_local_linear_cost", "derive_split_k", "derive_tiling_and_occupancy", "estimate_wire_transfer_us",

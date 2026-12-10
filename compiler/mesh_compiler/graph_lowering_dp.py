@@ -2347,14 +2347,24 @@ def _pow2_up_to(lo: int, hi: int) -> tuple[int, ...]:
     return tuple(vals)
 
 
-def _persistent_barrier_us(node: NodeArch, grid_tgs: int) -> float:
+def _persistent_barrier_us(node: NodeArch, grid_tgs: int, *, cross_domain: bool | None = None) -> float:
     cu = node.primary_cu
     wg_us = float(cu.barrier_latency_cycles) / (max(0.5, float(node.primary_die.clock_ghz)) * 1e3)
     if grid_tgs <= 1:
         return wg_us
-    l2_rt_us = 2.0 * (float(node.primary_die.dram_latency_ns) * 1e-3)
-    xdie_us = float(node.die_fabric.cross_die_fence_us) if int(node.die_fabric.coherence_domains) > 1 else 0.0
-    return 2.0 * wg_us + l2_rt_us + xdie_us + (4.0 / (max(0.5, float(node.primary_cu.clock_ghz)) * 1e3)) * float(grid_tgs)
+    df = node.die_fabric
+    is_xd = (df.active_domain_count(grid_tgs) > 1) if cross_domain is None else bool(cross_domain)
+    if is_xd:
+        dev_sync = df.sync_primitive("device")
+        xdie_us = float(dev_sync.latency_us) if dev_sync is not None else float(df.cross_die_fence_us)
+        dom_counts = df.domain_tg_counts(grid_tgs)
+        part_tgs = sum(dom_counts)
+    else:
+        dom_sync = df.sync_primitive("domain")
+        xdie_us = float(dom_sync.latency_us) if dom_sync is not None else 0.0
+        part_tgs = int(grid_tgs)
+    l2_rt_us = 2.0 * (float(node.primary_die.l2_latency_ns) * 1e-3 if not is_xd else float(node.primary_die.dram_latency_ns) * 1e-3)
+    return 2.0 * wg_us + l2_rt_us + xdie_us + (4.0 / (max(0.5, float(node.primary_cu.clock_ghz)) * 1e3)) * float(part_tgs)
 
 
 def solve_persistent_kernel_plan(
@@ -2449,9 +2459,10 @@ def solve_persistent_kernel_plan(
             continue
 
         max_g_nsg = min(total_cus * max(c[4] for c in cands_i) for cands_i in op_cands)
-        if int(node.die_fabric.coherence_domains) > 1:
-            max_g_nsg = min(max_g_nsg, 8)
+        single_dom_cap = node.die_fabric.max_single_domain_tgs()
         g_crit: set[int] = {max(1, min(total_cus, max_g_nsg)), max_g_nsg}
+        if single_dom_cap > 0:
+            g_crit.add(max(1, min(single_dom_cap, max_g_nsg)))
         for k_cu in range(1, (max_g_nsg // total_cus) + 1):
             g_crit.add(k_cu * total_cus)
         for cands_i in op_cands:
