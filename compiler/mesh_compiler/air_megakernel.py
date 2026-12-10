@@ -566,10 +566,19 @@ def compile_persistent_megakernel(
         top_decls.append(f"@{kernel_name}_sm_cmd = internal addrspace(3) global [2 x i32] undef, align 4")
     if max_sram > 0:
         top_decls.append(f"{tg_sym} = internal addrspace(3) global [{max_sram} x i8] undef, align 16")
-    for lk in lifted_by_key.values():
-        if lk.module_prefix.strip():
-            top_decls.append(lk.module_prefix)
-        top_decls.append(_rewrite_tg_refs(lk.body_ir, lk.tg_arrays, tg_sym, max_sram))
+    for lidx, lk in enumerate(lifted_by_key.values()):
+        mpfx = lk.module_prefix
+        bir = _rewrite_tg_refs(lk.body_ir, lk.tg_arrays, tg_sym, max_sram)
+        if mpfx.strip():
+            for gm in re.finditer(r"(?m)^(@[A-Za-z0-9_.$]+)\s*=", mpfx):
+                gsym = gm.group(1)
+                if not gsym.startswith("@llvm."):
+                    new_g = f"{gsym}_lk{lidx}"
+                    pat = re.compile(re.escape(gsym) + r"(?![A-Za-z0-9_.$])")
+                    mpfx = pat.sub(new_g, mpfx)
+                    bir = pat.sub(new_g, bir)
+            top_decls.append(mpfx)
+        top_decls.append(bir)
 
     # 5. Hoist dynamic allocas ONCE into megakernel entry: (reused across all ops & steps)
     max_ha_counts: dict[tuple[str, int], int] = {}
