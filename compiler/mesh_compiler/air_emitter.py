@@ -536,7 +536,7 @@ class _CtCfg:
             f"{hdr}:\n  %zi = phi i16 [ 0, {pred_lbl} ], [ %zi_n, %{body} ]\n  %zdone = icmp eq i16 %zi, {num_var}\n"
             f"  br i1 %zdone, label %{done_lbl}, label %{body}\n{body}:\n{self.ptr('%zp', raw, '%zi')}\n"
             f"  {ptr_v} = bitcast i8* %zp to {ty}*\n  store {ty} {zval}, {ty}* {ptr_v}, align 4\n"
-            f"  %zi_n = add nuw i16 %zi, 1\n  br label %{hdr}, !llvm.loop !98"
+            f"  %zi_n = add nuw i16 %zi, 1\n  br label %{hdr}, !llvm.loop !99"
         )
 
     def iter_loop(self, pfx: str, pred_lbl: str, done_lbl: str, raw: str, num_var: str, nt: str, body_ir: str, *, iv: str = "%i", ok_v: str = "%val_ok") -> str:
@@ -545,7 +545,7 @@ class _CtCfg:
             f"  %{pfx}_dn = icmp eq i16 {iv}, {num_var}\n  br i1 %{pfx}_dn, label %{done_lbl}, label %{pfx}_body\n"
             f"{pfx}_body:\n{self.valid(ok_v, raw, iv, nt)}\n  br i1 {ok_v}, label %{pfx}_val, label %{pfx}_latch\n"
             f"{pfx}_val:\n{body_ir}  br label %{pfx}_latch\n"
-            f"{pfx}_latch:\n  {iv}_n = add nuw i16 {iv}, 1\n  br label %{pfx}_hdr, !llvm.loop !98"
+            f"{pfx}_latch:\n  {iv}_n = add nuw i16 {iv}, 1\n  br label %{pfx}_hdr, !llvm.loop !99"
         )
 
     def scatter_loop(self, mm_lbl: str, done_lbl: str, sm_red: str, acc_ty: str, dt_i32: int, *, raw: str = "%c_raw", pfx: str = "sc", sm_len: int = 4096, use_sg_base: bool = True, nt: str = "%sgsz") -> str:
@@ -1531,7 +1531,7 @@ class AirModuleBuilder:
                 return (
                     f"{pfx}_hdr:\n  {iv} = phi i16 [ 0, {pred_lbl} ], [ {iv}_n, %{pfx}_body ]\n"
                     f"  %{pfx}_dn = icmp eq i16 {iv}, %num_el\n  br i1 %{pfx}_dn, label %{done_lbl}, label %{pfx}_body\n"
-                    f"{pfx}_body:\n{body_ir}  {iv}_n = add nuw i16 {iv}, 1\n  br label %{pfx}_hdr, !llvm.loop !98"
+                    f"{pfx}_body:\n{body_ir}  {iv}_n = add nuw i16 {iv}, 1\n  br label %{pfx}_hdr, !llvm.loop !99"
                 )
 
             n_planes = 3 if eff_unsigned else 1
@@ -1562,7 +1562,7 @@ class AirModuleBuilder:
                     f"{ct_lo.ptr(f'%{lbl_pfx}_lp{t}', flo_names[t], f'%{lbl_pfx}_i')}\n  %{lbl_pfx}_lf{t} = bitcast i8* %{lbl_pfx}_lp{t} to float*\n  store float 0.000000e+00, float* %{lbl_pfx}_lf{t}, align 4\n"
                     for t in range(c_p)
                 )
-                return f"  br label %{lbl_pfx}_hdr\n{lbl_pfx}_hdr:\n  %{lbl_pfx}_i = phi i16 [ 0, {pred_lbl} ], [ %{lbl_pfx}_in, %{lbl_pfx}_body ]\n  %{lbl_pfx}_dn = icmp eq i16 %{lbl_pfx}_i, %num_el\n  br i1 %{lbl_pfx}_dn, label %{done_lbl}, label %{lbl_pfx}_body\n{lbl_pfx}_body:\n{body_z}  %{lbl_pfx}_in = add nuw i16 %{lbl_pfx}_i, 1\n  br label %{lbl_pfx}_hdr, !llvm.loop !98\n"
+                return f"  br label %{lbl_pfx}_hdr\n{lbl_pfx}_hdr:\n  %{lbl_pfx}_i = phi i16 [ 0, {pred_lbl} ], [ %{lbl_pfx}_in, %{lbl_pfx}_body ]\n  %{lbl_pfx}_dn = icmp eq i16 %{lbl_pfx}_i, %num_el\n  br i1 %{lbl_pfx}_dn, label %{done_lbl}, label %{lbl_pfx}_body\n{lbl_pfx}_body:\n{body_z}  %{lbl_pfx}_in = add nuw i16 %{lbl_pfx}_i, 1\n  br label %{lbl_pfx}_hdr, !llvm.loop !99\n"
 
             slice_blocks: list[str] = []
             s_counter = 0
@@ -1592,7 +1592,7 @@ class AirModuleBuilder:
                         z_c_ir = (
                             f"  br label %{zpfx}_hdr\n{zpfx}_hdr:\n  %{zpfx}_i = phi i16 [ 0, %{cur_lbl} ], [ %{zpfx}_in, %{zpfx}_body ]\n"
                             f"  %{zpfx}_dn = icmp eq i16 %{zpfx}_i, %num_el\n  br i1 %{zpfx}_dn, label %{zpfx}_run, label %{zpfx}_body\n{zpfx}_body:\n{z_ntt_b}"
-                            f"  %{zpfx}_in = add nuw i16 %{zpfx}_i, 1\n  br label %{zpfx}_hdr, !llvm.loop !98\n{zpfx}_run:\n"
+                            f"  %{zpfx}_in = add nuw i16 %{zpfx}_i, 1\n  br label %{zpfx}_hdr, !llvm.loop !99\n{zpfx}_run:\n"
                             f"{ab_ir}{_ct_run(op_run, '%desc', '%tA_raw', '%tB_raw', '%c_base', '%nt')}\n  br label %{fpfx}_hdr\n"
                         )
                         pred_fold_lbl = f"%{zpfx}_run"
@@ -2214,7 +2214,7 @@ class AirModuleBuilder:
                     f"{lo_ct_init}\n"
                     + "".join(f"{ct_lo.init(f'%facc{t}_raw', '%nt')}\n" for t in mr_lanes)
                     + "  br label %fz_hdr\n"
-                    f"fz_hdr:\n  %fzi = phi i16 [ 0, %bulk_start ], [ %fzi_n, %fz_body ]\n  %fz_dn = icmp eq i16 %fzi, %num_el\n  br i1 %fz_dn, label %mrs0_ent, label %fz_body\nfz_body:\n{fz_body}  %fzi_n = add nuw i16 %fzi, 1\n  br label %fz_hdr, !llvm.loop !98\n"
+                    f"fz_hdr:\n  %fzi = phi i16 [ 0, %bulk_start ], [ %fzi_n, %fz_body ]\n  %fz_dn = icmp eq i16 %fzi, %num_el\n  br i1 %fz_dn, label %mrs0_ent, label %fz_body\nfz_body:\n{fz_body}  %fzi_n = add nuw i16 %fzi, 1\n  br label %fz_hdr, !llvm.loop !99\n"
                 ]
                 for si, (sk0, skl, w_arg, sw_arg, s_ba, s_bw, s_kw, s_ga) in enumerate(eff_mr_strata):
                     nxt_lbl = f"mrs{si + 1}_ent" if si + 1 < len(eff_mr_strata) else "bulk_done"
@@ -2302,7 +2302,7 @@ class AirModuleBuilder:
                             f"{_ct_run(op_run, '%desc', '%tA_raw', '%tB_raw', '%c_base', '%nt')}\n"
                             f"  br label %{s_pfx}_fold_hdr\n"
                             f"{s_pfx}_fold_hdr:\n  %{s_pfx}_fi = phi i16 [ 0, %{ent_prev} ], [ %{s_pfx}_fi_n, %{s_pfx}_fold_body ]\n  %{s_pfx}_fdn = icmp eq i16 %{s_pfx}_fi, %num_el\n  br i1 %{s_pfx}_fdn, label %{nxt_lbl}, label %{s_pfx}_fold_body\n"
-                            f"{s_pfx}_fold_body:\n{fold_ir}  %{s_pfx}_fi_n = add nuw i16 %{s_pfx}_fi, 1\n  br label %{s_pfx}_fold_hdr, !llvm.loop !98\n"
+                            f"{s_pfx}_fold_body:\n{fold_ir}  %{s_pfx}_fi_n = add nuw i16 %{s_pfx}_fi, 1\n  br label %{s_pfx}_fold_hdr, !llvm.loop !99\n"
                         )
                     else:
                         k_cur_arg: Any = s_eff_kw if use_static_mmr_k else f"%{s_pfx}_k_cur"
@@ -2332,7 +2332,7 @@ class AirModuleBuilder:
                             f"  %{s_pfx}_wo = add nuw i64 %{s_pfx}_wr, %{s_pfx}_k0_64\n  %{s_pfx}_wp = getelementptr inbounds i8, i8 addrspace(1)* %{w_arg}, i64 %{s_pfx}_wo\n{_emit_tensor_init_2d('B', f'%{s_pfx}_wp', k_cur_arg, ext_n_lo, 1, skl, tc_i8)}\n"
                             f"{_ct_run(op_run, '%desc', '%tA_raw', '%tB_raw', '%c_base', '%nt')}\n  br label %{s_pfx}_ext_hdr\n"
                             f"{s_pfx}_ext_hdr:\n  %{s_pfx}_ei = phi i16 [ 0, %{s_pfx}_k_body ], [ %{s_pfx}_ei_n, %{s_pfx}_ext_body ]\n  %{s_pfx}_ext_dn = icmp eq i16 %{s_pfx}_ei, %num_el\n  br i1 %{s_pfx}_ext_dn, label %{s_pfx}_k_latch, label %{s_pfx}_ext_body\n"
-                            f"{s_pfx}_ext_body:\n{ext_fold_ir}  %{s_pfx}_ei_n = add nuw i16 %{s_pfx}_ei, 1\n  br label %{s_pfx}_ext_hdr, !llvm.loop !98\n"
+                            f"{s_pfx}_ext_body:\n{ext_fold_ir}  %{s_pfx}_ei_n = add nuw i16 %{s_pfx}_ei, 1\n  br label %{s_pfx}_ext_hdr, !llvm.loop !99\n"
                             f"{s_pfx}_k_latch:\n  %{s_pfx}_k0_n = add nuw i32 %{s_pfx}_k0, {s_eff_kw}\n  br label %{s_pfx}_k_hdr, !llvm.loop !98\n"
                         )
                 bulk_ir = "".join(parts_mmr)
@@ -2365,14 +2365,14 @@ class AirModuleBuilder:
                     f"{sma_init_ir}{mr_sk_init}  %x_row0 = mul nuw i64 %row0_64, {eff_alo_s}\n  %x_row = add nuw i64 %x_row0, {eff_alo_off}\n  %w_row = mul nuw i64 %col0_64, {k_lo}\n"
                     f"{lo_ct_init}\n" + "".join(f"{ct_lo.init(f'%acc{t}_raw', '%nt')}\n" for t in mr_lanes)
                     + "  br label %z0_hdr\n"
-                    f"z0_hdr:\n  %zi = phi i16 [ 0, %bulk_start ], [ %zi_n, %z0_body ]\n  %z0_dn = icmp eq i16 %zi, %num_el\n  br i1 %z0_dn, label %k_hdr, label %z0_body\nz0_body:\n{zero_body}  %zi_n = add nuw i16 %zi, 1\n  br label %z0_hdr, !llvm.loop !98\n"
+                    f"z0_hdr:\n  %zi = phi i16 [ 0, %bulk_start ], [ %zi_n, %z0_body ]\n  %z0_dn = icmp eq i16 %zi, %num_el\n  br i1 %z0_dn, label %k_hdr, label %z0_body\nz0_body:\n{zero_body}  %zi_n = add nuw i16 %zi, 1\n  br label %z0_hdr, !llvm.loop !99\n"
                     f"k_hdr:\n  %k0 = phi i32 [ {mr_k0_v}, %z0_hdr ], [ %k0_n, %k_latch ]\n  %k_dn = icmp uge i32 %k0, {mr_k1_v}\n  br i1 %k_dn, label %bulk_done, label %{k_hdr_tgt}\n{km_chk_mr}k_body:\n"
                     f"{mr_k_cur_ir}  %k0_64 = zext i32 %k0 to i64\n"
                     f"{mr_a_ir}"
                     f"  %w_off = add nuw i64 %w_row, %k0_64\n  %w_p = getelementptr inbounds i8, i8 addrspace(1)* %{bnm['W_data']}, i64 %w_off\n{_emit_tensor_init_2d('B', '%w_p', mr_k_cur_arg, ext_n_lo, 1, k_lo, tc_i8)}\n"
                     f"{_ct_run(op_run, '%desc', '%tA_raw', '%tB_raw', '%c_base', '%nt')}\n{mr_k_end_bar}  br label %ext_hdr\next_hdr:\n"
                     f"  %ei = phi i16 [ 0, %{mr_ext_prev} ], [ %ei_n, %ext_body ]\n  %ext_dn = icmp eq i16 %ei, %num_el\n  br i1 %ext_dn, label %k_latch, label %ext_body\next_body:\n"
-                    f"{ct_lo.ptr('%cp', '%c_raw', '%ei')}\n  %cp_i = bitcast i8* %cp to i32*\n  %ci = load i32, i32* %cp_i, align 4\n{_emit_radix_extract_ir('%ci', pack_mode, base_a, base_w, 'e_')}{acc_add}  %ei_n = add nuw i16 %ei, 1\n  br label %ext_hdr, !llvm.loop !98\n"
+                    f"{ct_lo.ptr('%cp', '%c_raw', '%ei')}\n  %cp_i = bitcast i8* %cp to i32*\n  %ci = load i32, i32* %cp_i, align 4\n{_emit_radix_extract_ir('%ci', pack_mode, base_a, base_w, 'e_')}{acc_add}  %ei_n = add nuw i16 %ei, 1\n  br label %ext_hdr, !llvm.loop !99\n"
                     f"k_latch:\n  %k0_n = add nuw i32 %k0, {eff_kwin}\n  br label %k_hdr, !llvm.loop !98\n"
                 )
             elif use_direct_tiled:
