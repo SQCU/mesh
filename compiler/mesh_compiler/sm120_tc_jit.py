@@ -803,7 +803,7 @@ def _emit_unified_tc_gemm(
             )
             pipe_s = _emit_stratum_pipeline(stages=eff_stages, split_k=eff_sk, sk_tot_expr="", stg_v4=stg_v4, sa_v4=smem_a_v4, sb_v4=smem_b_v4, bm=eff_bm, kps=k_per_stage, k_off_expr=f"k_tile * {eff_bk}", ld_body=s_ld, mma_lines=s_mma, kt_setup_lines=kt_s, post_sync=True)
             g_mul = f" * {gain_sym_map[s_gs]}[0]" if s_gs else ""
-            s_bias_term = (f" + ({'((sp == 0) ? ' if eff_sk > 1 else ''}((rm < M && cn < N) ? (SA[M + rm] * {swsym}[N + cn]{g_mul}) : 0.0f){' : 0.0f)' if eff_sk > 1 else ''})" if bool(mc.unsigned_intra_block) else "")
+            s_bias_term = (f" + ({'((sp == 0) ? ' if eff_sk > 1 else ''}((rm < M && cn < N) ? (SA[M + rm] * {swsym}[N + cn]{g_mul}) : 0.0f){' : 0.0f)' if eff_sk > 1 else ''})" if bool(smr.unsigned_intra_block) else "")
             scale_op = f"f_acc[u][v][mi][ni][e] += s_acc[u][v][mi][ni][e] * sa_v * ((cn < N) ? {swsym}[cn] : 0.0f){g_mul}{s_bias_term};" if multi_mr else f"f_acc[u][v][mi][ni][e] = f_acc[u][v][mi][ni][e] * sa_v * ((cn < N) ? {swsym}[cn] : 0.0f){g_mul}{s_bias_term};"
             mr_loop_lines.extend([
                 f"    {{ // MR stratum {si}: k0={sk0}, k_len={klen_e}, ba={s_ba}, bw={s_bw}, kw={s_kw}",

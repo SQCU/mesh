@@ -1723,7 +1723,8 @@ def _emit_row_quant_or_fwht_tail(
         pr1_res = em.emit_for_loop(blk_init, cols, nsg * 64, _pr1, carried=pr1_car, pfx="pr1")
         if use_rms_q:
             tot_sq = _emit_wg_sum_f32(em, pr1_res[0], nsg, sm_mx, "psq")
-            rms_v = em.air_f32("fast_sqrt", em.f32_mul(tot_sq, _f32_llvm_hex(1.0 / float(k_span)), "msq"), pfx="rmsv")
+            msq = em.air_fmax(em.f32_mul(tot_sq, _f32_llvm_hex(1.0 / float(k_span)), "msq"), _f32_llvm_hex(1e-30), "msqs")
+            rms_v = em.f32_mul(msq, em.air_f32("fast_rsqrt", msq, pfx="rmsir"), "rmsv")
             row_sc = em.air_fmax(em.f32_mul(rms_v, _f32_llvm_hex(rms_alpha / float(q_a_max)), "rsc"), _EPS_SAFE_F32, "rscs")
         else:
             tot_mx = _emit_wg_max_f32(em, pr1_res[0], nsg, sm_mx, "pmx")
