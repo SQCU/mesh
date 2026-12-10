@@ -179,3 +179,34 @@ An audit of the conversation transcript, git history, `design/SPEC-01..12`, and 
 
 - [ ] **R5 — Whole-Program Audit, Static Gates, & Full 4-Host Live Silicon Pareto Certification**
   - **Exact Gate:** Zero remaining retreat gates in `air_megakernel.py` (`grep` audit), `mypy`, `abi_schema --verify`, `mesh-no-numpy-guard.py`, and `clang++` pass cleanly; live 4-host Pareto certification (`m6v1`, `m4-mini`, `studio-1`, `ws-1`; `ws-2` and `controller-mbp` untouched) passes `176/176` OK showing `studio-1` running persistent megakernels, zero 31-buffer retreats, live queried topologies, and zero SNR regressions before literally checking off `R1`–`R5` `[x]`.
+
+---
+
+## 6. A Priori Point-3 Permanent Execution & Ridgeline Enforcement Checklist (P3.1–P3.6) — Committed Uncompleted
+
+- **Trigger:** Operator instruction (2026-12-10): *"point 3 is especially inexcusable and must be corrected permanently by solution and addition to the ridgeline suite so it is impossible to play pretend at satisfying this requirement or not needing it ever again"*
+- **Audit Finding (Why `137b5c505`/`14af04af0` were still playing pretend on Point 3):**
+  1. `packed_tree_allreduce` in `fabric_flow_ir.py` emitted a single bidirectional star stage `(u -> root, root -> u)` (mathematically wrong for AllReduce — `u` received unreduced `root` instead of global sum), and `s_r = 0` switch nodes were excluded from `ep_to_rank` / `path_ranks` so `metal_direct_ring.py` could neither route hops through `m4-mini` nor run RX-only reduction.
+  2. `metal_direct_ring.py` had NO `reduce_rx_only` (`skip_own_add == 1`) AIR kernel (so an `s_r = 0` switch node added uninitialized `%LOCAL_IN`), and `register_crossing` / `gather` / `sharded_tx` still allocated uniform `shard_pages` and indexed `r * shard_bytes` / `world_size * pages_per_frame` instead of true ragged `v-collective` layouts.
+  3. `sm120_ep_ipc.cu` / `sm120_graph_exec.cu` / `sm120_backend.py` only carried metadata fields on `SM120CollectiveBinding` without wiring ragged per-rank row extents or `skip_local` relay reduction into CUDA execution.
+  4. `bin/mesh-pareto-certify.py` substituted single-rank local compute + analytic `est_comm_us` for `req_w > 1` instead of running real live multi-node RDMA / multi-GPU IPC collectives, `s_r = 0` switch relays, and ragged `v-collectives` with end-to-end distributed numerical SNR verification.
+
+- [ ] **P3.1 — Exact Multi-Stage `packed_tree_allreduce`, Active `s_r = 0` Switch-Relay Ranks, & Ragged Per-Rank `StageFlowSlice` in `fabric_flow_ir.py`**
+  - Replace the broken 1-stage `packed_tree_allreduce` stub with exact multi-stage Reduce-Up + Broadcast-Down stages (with `chain_to_stage`, `skip_own_add = 1` on `s_r = 0` switch nodes, `skip_own_add = 2` on Broadcast-Down) and multi-port full-fabric routing through active `s_r = 0` switch participants (`len(path_ranks) == len(cable_indices) + 1`).
+  - Support explicit per-rank ragged `rank_shard_rows` / `rank_shard_bytes` in `solve_collective_execution_plan` and `_build_stage_flow_slices` (`AllGatherV`, `ReduceScatterV`, `AllToAllV`, and ragged-input `AllReduce`) with per-rank `(rank_shard_bytes, rank_byte_offsets, rank_shard_pages, rank_page_offsets)` and zero uniform `shard_pages` slicing.
+
+- [ ] **P3.2 — True `reduce_rx_only` Switch-Relay AIR Kernel & Ragged `v-collective` Wire Lowering in `metal_direct_ring.py` + `metal_solved_exec.py`**
+  - Emit true `await_mode = "reduce_rx_only"` (uncompressed BF16/FP32 + compressed FWHT64) in `compile_mesh0_aot_collective_metallib` so `s_r = 0` switch nodes reduce incoming RX peers WITHOUT loading `%LOCAL_IN` and `chain_pub` reduced strips to their parent TX ring.
+  - Wire per-rank variable `rx_{g}_{p_idx}` / `tx_{g}` page allocations and a GPU `RANK_LAYOUT` table into `register_crossing`, `build_transfer_bindings`, `gather` (`AllGatherV`), and `sharded_tx` (`ReduceScatterV` / `AllToAllV`) AIR kernels so ragged non-divisible `rank_shard_bytes` execute bit-exactly with zero uniform assumptions.
+
+- [ ] **P3.3 — Native Ragged `v-collective` & `SKIP_LOCAL` Relay Execution on SM120 (`sm120_ep_ipc.cu`, `sm120_graph_exec.cu`, `sm120_backend.py`)**
+  - Add `SM120_TILE_FLAG_SKIP_LOCAL` and per-rank ragged row offsets/counts (`src_row_offset`, `dst_row_offset`, `local_rows`, `peer_rows`) into `sm120_ep_ipc.cu` + `sm120_graph_exec.cu` + `sm120_backend.py` so dual RTX 5090 executes real ragged `AllGatherV` / `ReduceScatterV` / `SKIP_LOCAL` reductions over live CUDA P2P IPC.
+
+- [ ] **P3.4 — Live Multi-Node Distributed Silicon Verification (TB5 `s_r = 0` Switch Relay + Ragged `v-collectives` + M6 + Dual-GPU `ws-1`)**
+  - Execute and verify on live hardware: (a) live TB5 `m5ult2` ↔ `m4-mini` (`s_r = 0` switch relay) ↔ `studio-2` and 5-node TB5 `packed_tree_allreduce` over `/mesh0` direct-NHI RDMA with exact cross-rank numerical SNR and proven non-zero relay traffic on `m4-mini`; (b) live TB5 & M6 ragged `AllGatherV` / `ReduceScatterV` (`rank_shard_rows` strictly uneven and non-divisible by `W`); (c) live `ws-1` 2-GPU RTX 5090 ragged `AllGatherV` / `ReduceScatterV` over CUDA P2P IPC.
+
+- [ ] **P3.5 — Lock Permanent Live Distributed Relay & Ragged `v-collective` Anchors Into the Ridgeline Suite (`bin/mesh-pareto-certify.py`)**
+  - Bump `DOMAIN_SPEC_VERSION` and add mandatory live distributed anchors (`ref_dist_packed_tree_relay`, `ref_dist_vcoll_allgatherv`, `ref_dist_vcoll_reducescatterv`) to `bin/mesh-pareto-certify.py` that run REAL multi-node `/mesh0` RDMA (TB5 + M6) and REAL 2-GPU CUDA P2P IPC (`ws-1`), verify cross-rank numerical SNR against FP32 ground truth, assert `s_r = 0` switch relay participation (`relay_rx_bytes > 0`, `local_compute_rows == 0`), and fail loudly on any fallback or uniform-count cheat.
+
+- [ ] **P3.6 — Static Gates, Full Live Fleet Ridgeline Certification, & Literal `[x]` Commit**
+  - All static gates (`mypy`, `abi_schema --verify`, `mesh-no-numpy-guard.py`, `clang++`, `nvcc`) pass cleanly; full live fleet certification (including the new mandatory live distributed relay & ragged `v-collective` anchors on TB5, M6, and `ws-1`; `ws-2` and `controller-mbp` untouched) passes 100% OK before literally flipping `R1`–`R5` and `P3.1`–`P3.6` to `[x]`.
