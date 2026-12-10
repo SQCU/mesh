@@ -1569,7 +1569,8 @@ def solve_graph_lowering_plan(
                 t_start, ssum, pipelined_end = float(eng_avail.get(u_eng, 0.0)), 0.0, None
                 if ein:
                     e_tot = estimate_seam_transition_us(ein[0], chu.input_state, ein[1], node, producer_supports_fused_epilogue=False, consumer_op=sp_u.op, consumer_gain_mode=sp_u.gain_mode, consumer_monoid_kind=sp_u.monoid_kind, consumer_scalar_norm_weight=sp_u.scalar_norm_weight, consumer_wire_hadamard_legal=sp_u.wire_hadamard_legal)[0] + node.engine_handoff_us("gpu", u_eng, int(round(ein[1] * ein[0].bytes_per_elem)))
-                    ssum += e_tot; t_start = max(t_start, e_tot)
+                    ssum += e_tot
+                    t_start = (t_start + e_tot) if u_eng == "gpu" else max(t_start, float(eng_avail.get("gpu", 0.0)) + e_tot)
                 for e in inc:
                     ssp, (src_st, src_eng) = specs[e.src_idx], fmap[e.src_idx]
                     p_start, p_end, p_bm, p_bn = pred_times.get(e.src_idx, (0.0, cur_ms, 32, 64))

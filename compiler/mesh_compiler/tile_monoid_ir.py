@@ -1038,14 +1038,15 @@ def _evaluate_candidate_plan(
     exec_cd = str(exec_codomain_override).strip().lower() if exec_codomain_override else (
         (transducer.legal_codomains[0] if transducer.legal_codomains else "bf16") if transducer is not None else _resolve_default_exec_codomain(prog, node, sops, exec_mode, has_c)
     )
+    is_mma_exec = exec_mode in ("mma", "ozaki_crt")
     ref: MmaUnitSpec | None = None
-    if exec_mode == "mma" and has_c and not is_offload:
+    if is_mma_exec and has_c and not is_offload:
         chw_ref = _CODOMAIN_TO_HW_OPERAND.get(exec_cd, HwOperand.BF16)
         ref = cu.mma_for(chw_ref) or next((s.mma_spec for s in sops if s.mma_spec is not None), None) or cu.mma_for(HwOperand.BF16)
         if ref is None or bm < ref.tile_m or bn < ref.tile_n: return None
         if cu.explicit_smem_staging and (not is_2c) and (bk < ref.tile_k or (bk % ref.tile_k) != 0): return None
     warp_grid: tuple[int, int] = (0, 0)
-    if cu.explicit_smem_staging and exec_mode == "mma" and not is_offload:
+    if cu.explicit_smem_staging and is_mma_exec and not is_offload:
         if (wg_sm := _solve_sm120_warp_grid(bm, bn, num_subgroups)) is None:
             if lowering_isa is LoweringISA.SM120_TC and not is_2c: return None
             warp_grid = (num_subgroups, 1)
@@ -1130,7 +1131,7 @@ def _evaluate_candidate_plan(
     actual_warps, pdie = active_tgs_eff * float(num_subgroups), node.primary_die
     cu_waves = max(1.0, float(total_tgs) / max(1.0, float(node.total_cus) * active_tgs_eff))
     mem_req_warps = (float(pdie.dram_bw_gbs) / max(1.0, float(pdie.cus_per_die))) * float(pdie.dram_latency_ns) / max(1.0, float(cu.cacheline_bytes) * float(max(1, stages)))
-    if exec_mode == "mma" and has_c and not is_offload and ref is not None:
+    if is_mma_exec and has_c and not is_offload and ref is not None:
         cu_issue_cyc = (2.0 * float(ref.tile_m * ref.tile_n * ref.tile_k)) / max(1.0, float(ref.ops_per_cycle))
         comp_req_warps = max(float(cu.warp_schedulers), float(cu.mma_latency_cycles + cu.sram_latency_cycles) / max(1.0, cu_issue_cyc))
         mma_atoms_tg = float(bm * bn) / max(1.0, float(ref.tile_m * ref.tile_n))
@@ -1189,18 +1190,20 @@ def _evaluate_candidate_plan(
         l2p = lambda wb, ab_: (1.0 + max(0, tm_c - 1) * (1.0 - min(1.0, l2_b / max(1.0, wb))), 1.0 + max(0, tn_c - 1) * (1.0 - min(1.0, l2_b / max(1.0, ab_))))
         wm_c, wn_c = warp_grid
         smem_bw_gbs = max(1.0, float(node.total_cus) * float(cu.clock_ghz) * float(cu.sram_bw_bytes_per_cycle))
-        _staged_smem_us = lambda ab_s, bb_s, ks: (float(prog.batch * tm_c * tn_c * ks) * (float(1 + wn_c) * bm * ab_s + float(1 + wm_c) * bn * bb_s) / (smem_bw_gbs * chip_bw_frac * occ_eff * 1e9)) * 1e6 if (exec_mode == "mma" and cu.explicit_smem_staging) else 0.0
+        _staged_smem_us = lambda ab_s, bb_s, ks: (float(prog.batch * tm_c * tn_c * ks) * (float(1 + wn_c) * bm * ab_s + float(1 + wm_c) * bn * bb_s) / (smem_bw_gbs * chip_bw_frac * occ_eff * 1e9)) * 1e6 if (is_mma_exec and cu.explicit_smem_staging) else 0.0
         t_sync_us = 0.0
-        if cu.explicit_smem_staging and exec_mode == "mma" and not is_offload and ref is not None:
+        if cu.explicit_smem_staging and is_mma_exec and not is_offload and ref is not None:
             n_kt = max(1, math.ceil(prog.k / max(1, sp * bk)))
             if stages > 2 and n_kt < stages:
                 return None
+            oz_sync_passes = max(1, int(round(1.0 / max(1e-6, float(transducer.macs_per_hw_op))))) if (exec_mode == "ozaki_crt" and transducer is not None and transducer.ozaki_spec is not None) else 1
             kt_mma_cyc = (2.0 * float(bm * bn * bk)) / max(1.0, float(ref.ops_per_cycle))
             dram_lat_cyc = float(pdie.dram_latency_ns) * float(cu.clock_ghz)
             ctas_per_cu = float(total_tgs) / max(1.0, float(node.total_cus))
             bar_cyc_kt = float(2 * cu.barrier_latency_cycles) * (float(num_subgroups) / max(1.0, float(cu.warp_schedulers)))
-            stall_cyc_kt = max(0.0, dram_lat_cyc - float(max(1, stages - 1)) * kt_mma_cyc) / max(1.0, active_tgs_eff)
-            t_sync_us = (float(n_kt) * (ctas_per_cu * bar_cyc_kt / max(1.0, active_tgs_eff) + cu_waves * stall_cyc_kt)) / (max(0.5, float(cu.clock_ghz)) * 1e3)
+            eff_preload = max(0, min(stages, n_kt) - 1)
+            stall_cyc_kt = max(0.0, dram_lat_cyc - float(eff_preload) * kt_mma_cyc) / max(1.0, active_tgs_eff)
+            t_sync_us = (float(n_kt * oz_sync_passes) * (ctas_per_cu * bar_cyc_kt / max(1.0, active_tgs_eff) + cu_waves * stall_cyc_kt)) / (max(0.5, float(cu.clock_ghz)) * 1e3)
         if is_offload:
             if transducer is None:
                 return None
@@ -1246,8 +1249,10 @@ def _evaluate_candidate_plan(
             wb_c, ab_c = float(prog.n * prog.k) * bb_eff, float(prog.m * prog.k) * eff_ab * k_passes; ew, ea = l2p(wb_c, ab_c)
             ab_tot, l2_tot = prog.batch * (ab_c * ea + wb_c * ew), prog.batch * (ab_c * tn_c + wb_c * tm_c)
             if cu.explicit_smem_staging and exec_cd in ("fp4", "fp8"):
-                sf_sector_b = float(max(32, cu.cacheline_bytes // 4))
-                l2_tot += float(prog.batch * tm_c * tn_c * max(1, math.ceil(prog.k / max(1, sp * bk))) * (bm + bn)) * sf_sector_b
+                sf_rows = (0 if online_q_a else bm) + (0 if fp_contract.uses_tg_decode else bn)
+                if sf_rows > 0:
+                    sf_sector_b = float(max(32, cu.cacheline_bytes // 4))
+                    l2_tot += float(prog.batch * tm_c * tn_c * max(1, math.ceil(prog.k / max(1, sp * bk))) * sf_rows) * sf_sector_b
             raw_tf = node.mma_tflops(chw)
             k_hi_c = fp_contract.k_hi
             k_lo_c = max(0, prog.k - k_hi_c)
@@ -1266,8 +1271,8 @@ def _evaluate_candidate_plan(
                     n_kt_oq = max(1, math.ceil(prog.k / max(1, sp * bk)))
                     dram_lat_oq = float(pdie.dram_latency_ns) * float(cu.clock_ghz)
                     t_online_q += (cu_waves * float(n_kt_oq) * dram_lat_oq) / (max(1.0, active_tgs_eff) * max(0.5, float(cu.clock_ghz)) * 1e3)
-            if cu.explicit_smem_staging and exec_mode == "mma":
-                t_smem_us = max(t_smem_us, _staged_smem_us(ab_eff / float(rp), min(2.0, max(0.5, bb_eff)), int(round(float(prog.k) * k_passes))))
+            if cu.explicit_smem_staging and is_mma_exec:
+                t_smem_us = max(t_smem_us, _staged_smem_us(ab_eff / float(rp), min(2.0, max(0.5, bb_eff)), int(round(float(prog.k) * k_passes * (float(oz_slices) if oz_slices > 0 else 1.0)))))
             if fp_contract.uses_tg_decode and apple_nax:
                 n_ksteps_tg = max(1, k_lo_c // max(64, bk))
                 n_dec_units = max(1, bn * max(1, bk // 64))
@@ -1312,7 +1317,7 @@ def _evaluate_candidate_plan(
     else: eff_bw, l_us = max(1.0, node.total_dram_bw_gbs * node.mem_bw_efficiency * chip_bw_frac * mem_occ_eff), node.launch_alpha_us
     t_mem = (tot_b / (eff_bw * 1e9)) * 1e6
     t_tg_setup_us = 0.0 if is_offload else ((float(total_tgs) / max(1.0, float(node.total_cus))) * float(cu.barrier_latency_cycles) / (max(0.5, float(cu.clock_ghz)) * 1e3))
-    t_l2_ov = (min(t_comp, t_dep_us) / max(1.0, float(cu.warp_schedulers))) if ((not pdie.l2_compute_overlap) and exec_mode == "mma" and has_c and not is_2c and not is_offload) else 0.0
+    t_l2_ov = (min(t_comp, t_dep_us) / max(1.0, float(cu.warp_schedulers))) if ((not pdie.l2_compute_overlap) and is_mma_exec and has_c and not is_2c and not is_offload) else 0.0
     t_comb = (node.launch_alpha_us if sp > 1 else 0.0) if is_c2 else ((node.launch_alpha_us + (prog.batch * prog.m * prog.n * 8.0 * sp) / (eff_bw * 1e9) * 1e6) if sp > 1 else 0.0)
     x_die_b = (float(prog.batch) * float(prog.m) * float(prog.k) * ab_eff) if (has_c and not is_offload and node.die_fabric.coherence_domains > 1) else 0.0
     sync_c = solve_inter_die_overlap(node, t_comp_us=max(t_comp, t_mem), cross_die_bytes=x_die_b, grid_tgs=total_tgs, sram_bytes=sram_b, reg_pressure=float(est_regs) / max(1.0, float(cu.max_regs_per_thread)), spans_domains=(not is_offload))
