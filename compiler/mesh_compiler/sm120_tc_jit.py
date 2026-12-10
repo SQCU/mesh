@@ -230,12 +230,26 @@ def _emit_tc_raw_b_cp_async(*, smem_braw_v4: int, raw_v4: int, threads: int, raw
     ]
 
 
-def _emit_tc_codec_b_unpack(*, bn: int, total_warps: int, dec_fn: str, call_args: str, row_v4: int, swz_fn: str, bk_sub: int = 1, nkb_expr: str = "", indent: str = "            ") -> list[str]:
+def _emit_tc_codec_b_unpack(*, bn: int, total_warps: int, dec_fn: str, call_args: str, row_v4: int, swz_fn: str, bk_sub: int = 1, nkb_expr: str = "", target_mxfp8: bool = False, k_per_stage: int = 2, indent: str = "            ") -> list[str]:
+    def _store_lines(kb_e: str, sub_ind: str) -> list[str]:
+        if target_mxfp8:
+            c16_e = f"(({kb_e}) * 4 + (lane >> 3))" if kb_e else "(lane >> 3)"
+            ks_e = f"(({kb_e}) * 2 + (lane >> 4))" if kb_e else "(lane >> 4)"
+            return [
+                f"{sub_ind}float m32 = fmaxf(fabsf(w0), fabsf(w1)); m32 = fmaxf(m32, __shfl_xor_sync(0xFFFFFFFFU, m32, 8)); m32 = fmaxf(m32, __shfl_xor_sync(0xFFFFFFFFU, m32, 4)); m32 = fmaxf(m32, __shfl_xor_sync(0xFFFFFFFFU, m32, 2)); m32 = fmaxf(m32, __shfl_xor_sync(0xFFFFFFFFU, m32, 1));",
+                f"{sub_ind}const uint32_t sc_u = __float_as_uint(fmaxf(m32 * (1.0f / 448.0f), 1.17549435e-38f)), exp_u = min(254U, max(1U, ((sc_u + 0x007FFFFFU) >> 23U) & 0xFFU));",
+                f"{sub_ind}const float inv_s = __uint_as_float((254U - exp_u) << 23U);",
+                f"{sub_ind}reinterpret_cast<uint16_t*>(sB + r * {row_v4} + {swz_fn}(r, {c16_e}))[lane & 7] = sm120_pack_e4m3x2(w0 * inv_s, w1 * inv_s);",
+                f"{sub_ind}if ((lane & 15) == 0) sSFB[r * {k_per_stage} + {ks_e}] = exp_u;",
+            ]
+        c16_e = f"(({kb_e}) * 64 + (lane << 1)) >> 3" if kb_e else "(lane << 1) >> 3"
+        return [f"{sub_ind}reinterpret_cast<uint32_t*>(sB + r * {row_v4} + {swz_fn}(r, {c16_e}))[lane & 3] = pack_bf16x2(w0, w1);"]
+
     if bk_sub <= 1:
         return [
             f"{indent}#pragma unroll\n{indent}for (int r = wid; r < {bn}; r += {total_warps}) {{",
             f"{indent}    int n_row = bn0 + r; float w0 = 0.0f, w1 = 0.0f; if (n_row < N) {dec_fn}({call_args}, lane, w0, w1);",
-            f"{indent}    reinterpret_cast<uint32_t*>(sB + r * {row_v4} + {swz_fn}(r, (lane << 1) >> 3))[lane & 3] = pack_bf16x2(w0, w1);",
+            *_store_lines("", f"{indent}    "),
             f"{indent}}}",
         ]
     k_guard = f" && k_blk < {nkb_expr}" if nkb_expr else ""
@@ -244,7 +258,7 @@ def _emit_tc_codec_b_unpack(*, bn: int, total_warps: int, dec_fn: str, call_args
         f"{indent}    const int n_row = bn0 + r;",
         f"{indent}    #pragma unroll\n{indent}    for (int kb_s = 0; kb_s < {bk_sub}; ++kb_s) {{",
         f"{indent}        const int k_blk = k_tile * {bk_sub} + kb_s; float w0 = 0.0f, w1 = 0.0f; if (n_row < N{k_guard}) {dec_fn}({call_args}, lane, w0, w1);",
-        f"{indent}        reinterpret_cast<uint32_t*>(sB + r * {row_v4} + {swz_fn}(r, ((kb_s * 64 + (lane << 1)) >> 3)))[lane & 3] = pack_bf16x2(w0, w1);",
+        *_store_lines("kb_s", f"{indent}        "),
         f"{indent}    }}",
         f"{indent}}}",
     ]
@@ -283,6 +297,18 @@ def _emit_tc_gemm_cp_async_stage(
 
 
 def _emit_tc_gemm_nvfp4_sf_stage(*, dst_sf: str, src_sf_expr: str, rows: int, threads: int, row_base: str, row_lim: str, sf_cols_expr: str, sf_c0_expr: str, k_per_stage: int, indent: str = "        ") -> list[str]:
+    if k_per_stage == 2:
+        return [
+            f'{indent}for (int r = tid; r < {rows}; r += {threads}) {{ const int gr = {row_base} + r, sc = ({sf_c0_expr}); const uint8_t* sp = ({src_sf_expr}) + (int64_t)gr * ({sf_cols_expr}) + sc; '
+            f'if (gr < {row_lim} && sc + 7 < ({sf_cols_expr}) && ((reinterpret_cast<uintptr_t>(sp) & 7ULL) == 0ULL)) asm volatile("cp.async.ca.shared.global [%0], [%1], 8;" :: "r"(cvta_shared_u32({dst_sf} + r * 2)), "l"(sp)); '
+            f'else {{ {dst_sf}[r * 2] = load_sf4_u32({src_sf_expr}, gr, {row_lim}, {sf_cols_expr}, sc, {sf_cols_expr}); {dst_sf}[r * 2 + 1] = load_sf4_u32({src_sf_expr}, gr, {row_lim}, {sf_cols_expr}, sc + 4, {sf_cols_expr}); }} }}'
+        ]
+    if k_per_stage == 1:
+        return [
+            f'{indent}for (int r = tid; r < {rows}; r += {threads}) {{ const int gr = {row_base} + r, sc = ({sf_c0_expr}); const uint8_t* sp = ({src_sf_expr}) + (int64_t)gr * ({sf_cols_expr}) + sc; '
+            f'if (gr < {row_lim} && sc + 3 < ({sf_cols_expr}) && ((reinterpret_cast<uintptr_t>(sp) & 3ULL) == 0ULL)) asm volatile("cp.async.ca.shared.global [%0], [%1], 4;" :: "r"(cvta_shared_u32({dst_sf} + r)), "l"(sp)); '
+            f'else {dst_sf}[r] = load_sf4_u32({src_sf_expr}, gr, {row_lim}, {sf_cols_expr}, sc, {sf_cols_expr}); }}'
+        ]
     return [f"{indent}for (int r = tid; r < {rows}; r += {threads}) for (int ks = 0; ks < {k_per_stage}; ++ks) {dst_sf}[r * {k_per_stage} + ks] = load_sf4_u32({src_sf_expr}, {row_base} + r, {row_lim}, {sf_cols_expr}, ({sf_c0_expr}) + ks * 4, {sf_cols_expr});"]
 
 
@@ -466,8 +492,9 @@ def _emit_stratum_pipeline(
 ) -> list[str]:
     """Emit multi-stage ``cp.async`` prologue + main loop for a single stratum."""
     wait_line = ["            cp_async_wait<0>();"] if stages == 2 else [f"            if (step + {stages - 1} < n_kt) {{ cp_async_wait<{stages - 2}>(); }} else {{ cp_async_wait<0>(); }}"]
-    sf_ld = [f"            uint32_t* sSFA = reinterpret_cast<uint32_t*>(sB + {sb_v4}), *sSFB = sSFA + {bm * kps};"] if is_nvfp4_sf else []
-    sf_use = [f"            const uint32_t* sSFA = reinterpret_cast<const uint32_t*>(sB + {sb_v4}), *sSFB = sSFA + {bm * kps};"] if is_nvfp4_sf else []
+    b_sym_ld = "sB_raw" if use_raw_b else "sB"
+    sf_ld = [f"            uint32_t* sSFA = reinterpret_cast<uint32_t*>({b_sym_ld} + {sb_v4}), *sSFB = sSFA + {bm * kps};"] if is_nvfp4_sf else []
+    sf_use = [f"            const uint32_t* sSFA = reinterpret_cast<const uint32_t*>({b_sym_ld} + {sb_v4}); {'uint32_t*' if use_raw_b else 'const uint32_t*'} sSFB = {'const_cast<uint32_t*>(sSFA + ' + str(bm * kps) + ')' if use_raw_b else 'sSFA + ' + str(bm * kps)};"] if is_nvfp4_sf else []
     kt_hdr = (
         list(kt_setup_lines) if kt_setup_lines is not None else (
             ["        const int32_t kt0 = kt_start, kt1 = kt_end, n_kt = kt1 - kt0;"] if pre_computed_kt
@@ -475,10 +502,11 @@ def _emit_stratum_pipeline(
         )
     )
     use_stage = (
-        [f"            const u128_t* sA = smem + (step % {stages}) * {stg_v4}, *sB_raw = sA + {sa_v4}; u128_t* sB = sB_scratch; const int32_t k_tile = kt0 + step;", *(post_wait_unpack or []), "            __syncthreads();"]
+        [f"            const u128_t* sA = smem + (step % {stages}) * {stg_v4}, *sB_raw = sA + {sa_v4}; u128_t* sB = sB_scratch; const int32_t k_tile = kt0 + step;", *sf_use, *(post_wait_unpack or []), "            __syncthreads();"]
         if use_raw_b else [f"            const u128_t* sA = smem + (step % {stages}) * {stg_v4}, *sB = sA + {sa_v4};", *sf_use]
     )
-    pre_extra = [f"        auto dec_b = [&](int stg, int k_tile) {{ u128_t* sB = smem + stg * {stg_v4} + {sa_v4};", *post_mma_decode, "        };"] if post_mma_decode else []
+    dec_sf = [f"            uint32_t* sSFB = reinterpret_cast<uint32_t*>(sB + {sb_v4}) + {bm * kps};"] if is_nvfp4_sf else []
+    pre_extra = [f"        auto dec_b = [&](int stg, int k_tile) {{ u128_t* sB = smem + stg * {stg_v4} + {sa_v4};", *dec_sf, *post_mma_decode, "        };"] if post_mma_decode else []
     pre_call = f"        for (int p_i = 0; p_i < {stages - 1}; ++p_i) if (p_i < n_kt) {{ ld_stg(p_i, kt0 + p_i); dec_b(p_i, kt0 + p_i); }}" if post_mma_decode else f"        for (int p_i = 0; p_i < {stages - 1}; ++p_i) if (p_i < n_kt) ld_stg(p_i, kt0 + p_i);"
     return [
         *kt_hdr,
@@ -969,31 +997,33 @@ def _emit_unified_tc_gemm(
     trans_a, trans_b = _resolve_trans(prog)
     eff_act = "nvfp4" if eff_nvfp4 else ("fp8" if is_fp8 else _resolve_act_codomain(prog, act_codomain))
     is_w_nvfp4 = bool(st0 is not None and (st0.is_pure_nvfp4 or sp_nvfp4 is not None))
-    is_w_mxfp8 = bool(st0 is not None and "fp8" in st0.legal_codomains and not is_w_nvfp4)
+    is_w_mxfp8 = bool(st0 is not None and st0.is_pure_fp8 and not is_w_nvfp4)
     use_w4a4_nvfp4_tc = weight_micro is not None and eff_act in ("bf16", "nvfp4", "mixed_bf16_nvfp4") and not trans_a and eff_bk in (64, 128) and is_w_nvfp4
     use_w8a8_mxfp8_tc = weight_micro is not None and eff_act in ("bf16", "fp8") and not trans_a and eff_bk in (64, 128) and is_w_mxfp8 and not use_w4a4_nvfp4_tc
+    use_codec_mxfp8_tc = weight_micro is not None and not is_w_nvfp4 and not is_w_mxfp8 and eff_plan.exec_codomain == "fp8" and eff_act in ("bf16", "fp8") and not trans_a and eff_bk in (64, 128)
+    use_any_mxfp8_mma = use_w8a8_mxfp8_tc or use_codec_mxfp8_tc
     if is_w_mxfp8 and not use_w8a8_mxfp8_tc:
         raise ValueError(f"SM120 OCP MXFP8 weight requires native mma_mxf8_e4m3_m16n8k32 (eff_act={eff_act!r}, trans_a={trans_a}, bk={eff_bk}); BF16 software-unpack fallback is forbidden")
     use_w4a4_prequant_a = use_w4a4_nvfp4_tc and eff_act in ("nvfp4", "mixed_bf16_nvfp4")
-    use_w8a8_prequant_a = use_w8a8_mxfp8_tc and eff_act == "fp8"
+    use_w8a8_prequant_a = use_any_mxfp8_mma and eff_act == "fp8"
     use_nvfp4_mma = eff_nvfp4 or use_w4a4_nvfp4_tc
-    use_block_sf_mma = use_nvfp4_mma or use_w8a8_mxfp8_tc
+    use_block_sf_mma = use_nvfp4_mma or use_any_mxfp8_mma
     raw_b_spec = next((sp for sp in weight_micro.inputs if not sp.is_scalar and sp.role == "payload" and sp.block_bytes > 0 and (sp.block_bytes % 16) == 0), None) if (weight_micro is not None and not use_w4a4_nvfp4_tc and not use_w8a8_mxfp8_tc) else None
     stage_raw_b, raw_b_v4 = (raw_b_spec is not None), ((int(raw_b_spec.block_bytes) // 16) if raw_b_spec is not None else 0)
-    elem_bytes = 1 if (is_fp8 or use_w8a8_mxfp8_tc) else 2
-    mma_k = 64 if use_nvfp4_mma else (32 if (is_fp8 or use_w8a8_mxfp8_tc) else 16)
-    mma_fn = "mma_nvfp4_e2m1_m16n8k64" if use_nvfp4_mma else ("mma_mxf8_e4m3_m16n8k32" if use_w8a8_mxfp8_tc else ("mma_fp8_e4m3_m16n8k32" if is_fp8 else "mma_bf16_m16n8k16"))
+    elem_bytes = 1 if (is_fp8 or use_any_mxfp8_mma) else 2
+    mma_k = 64 if use_nvfp4_mma else (32 if (is_fp8 or use_any_mxfp8_mma) else 16)
+    mma_fn = "mma_nvfp4_e2m1_m16n8k64" if use_nvfp4_mma else ("mma_mxf8_e4m3_m16n8k32" if use_any_mxfp8_mma else ("mma_fp8_e4m3_m16n8k32" if is_fp8 else "mma_bf16_m16n8k16"))
     row_bytes = (eff_bk // 2) if use_nvfp4_mma else (eff_bk * elem_bytes)
     row_v4 = row_bytes // 16
     swz_fn_src, swz_tag = emit_smem_swizzle_fn("tc_swz", _build_smem_layout(max(eff_bm, eff_bn), row_bytes, 1, **swz_kw))
-    helpers = [TC_NVRTC_PRELUDE, swz_fn_src, *([_NVFP4_MMA_HELPER] if use_nvfp4_mma else []), *([_MXFP8_MMA_HELPER] if use_w8a8_mxfp8_tc else [])]
+    helpers = [TC_NVRTC_PRELUDE, swz_fn_src, *([_NVFP4_MMA_HELPER] if use_nvfp4_mma else []), *([_MXFP8_MMA_HELPER] if use_any_mxfp8_mma else [])]
     w_dec_fn = ""
     if weight_micro is not None and not use_w4a4_nvfp4_tc and not use_w8a8_mxfp8_tc:
         w_dec_fn = sanitize_ident(f"{kernel_name or 'tc'}_dec_w")
         helpers.append(emit_codec_cuda(weight_micro, w_dec_fn))
     a_ty = "uint8_t" if (is_fp8 or eff_nvfp4 or (use_w4a4_nvfp4_tc and eff_act == "nvfp4") or eff_act == "fp8") else ("int8_t" if eff_act == "i8" else "uint16_t")
     o_ty = "uint16_t" if eff_out_bf16 else "float"
-    need_act_scale = (not is_fp8) and (not eff_nvfp4) and ((not use_w8a8_mxfp8_tc and eff_act in ("i8", "fp8")) or use_w8a8_prequant_a)
+    need_act_scale = (not is_fp8) and (not eff_nvfp4) and (not use_any_mxfp8_mma) and (eff_act in ("i8", "fp8"))
     params = (
         [("const uint16_t* __restrict__ A", "A", "ptr"), ("const uint8_t* __restrict__ A_nvfp4", "A_nvfp4", "ptr")]
         if (use_w4a4_nvfp4_tc and eff_act == "mixed_bf16_nvfp4")
@@ -1036,8 +1066,8 @@ def _emit_unified_tc_gemm(
     stage_v4 = smem_a_v4 + (smem_braw_v4 if stage_raw_b else smem_b_v4) + (((eff_bm + eff_bn) * k_per_stage * 4 + 15) // 16 if use_block_sf_mma else 0)
     sb_scratch_v4 = smem_b_v4 if stage_raw_b else 0
     total_smem = (eff_stages * stage_v4 + sb_scratch_v4) * 16 + lut_smem
-    base = prog.name if prog is not None else ("nvfp4_gemm" if eff_nvfp4 else ("mxfp8_gemm" if use_w8a8_mxfp8_tc else ("fp8_gemm" if is_fp8 else "gemm")))
-    kname = sanitize_ident(kernel_name or f"sm120_tc_{base}_{eff_bm}x{eff_bn}x{eff_bk}_s{eff_stages}{'_sk' + str(eff_sk) if eff_sk > 1 else ''}{'_nvfp4' if eff_nvfp4 else ('_mxfp8' if use_w8a8_mxfp8_tc else ('_fp8' if is_fp8 else ''))}")
+    base = prog.name if prog is not None else ("nvfp4_gemm" if eff_nvfp4 else ("mxfp8_gemm" if use_any_mxfp8_mma else ("fp8_gemm" if is_fp8 else "gemm")))
+    kname = sanitize_ident(kernel_name or f"sm120_tc_{base}_{eff_bm}x{eff_bn}x{eff_bk}_s{eff_stages}{'_sk' + str(eff_sk) if eff_sk > 1 else ''}{'_nvfp4' if eff_nvfp4 else ('_mxfp8' if use_any_mxfp8_mma else ('_fp8' if is_fp8 else ''))}")
     epv, (sh, msk, c_ty) = (32 if use_nvfp4_mma else (16 // elem_bytes)), ((4, 15, "uint8_t") if elem_bytes == 1 else (3, 7, "uint16_t"))
     load_b_raw: list[str] = []
     if use_w4a4_nvfp4_tc:
@@ -1047,15 +1077,19 @@ def _emit_unified_tc_gemm(
             *_emit_tc_gemm_cp_async_stage(smem_ptr="sB", total_v4=smem_b_v4, row_v4=row_v4, threads=threads, row_base="bn0", row_lim="N", k_off_expr="k_off", k_lim_expr="K", epv=32, elem_bytes=1, g_ptr_expr=f"{w_pfx}data + (int64_t)gr * k_half + (gc >> 1)", fast_flag="fast_b", swz_fn="tc_swz", is_nvfp4=True),
             *_emit_tc_gemm_nvfp4_sf_stage(dst_sf="sSFB", src_sf_expr=f"{w_pfx}scale", rows=eff_bn, threads=threads, row_base="bn0", row_lim="N", sf_cols_expr="sf_cols", sf_c0_expr="k_off >> 4", k_per_stage=k_per_stage),
         ]
-    elif use_w8a8_mxfp8_tc:
+    elif use_any_mxfp8_mma:
         load_a = (
-            [*_emit_tc_gemm_cp_async_stage(smem_ptr="sA", total_v4=smem_a_v4, row_v4=row_v4, threads=threads, row_base="bm0", row_lim="M", k_off_expr="k_off", k_lim_expr="K", epv=16, elem_bytes=1, g_ptr_expr="A + a_batch + (int64_t)gr * K + gc", fast_flag="fast_a", swz_fn="tc_swz"), f"        for (int blk = tid; blk < {eff_bm * k_per_stage}; blk += {threads}) {{ sSFA[blk] = 127U; }}"]
+            [
+                *_emit_tc_gemm_cp_async_stage(smem_ptr="sA", total_v4=smem_a_v4, row_v4=row_v4, threads=threads, row_base="bm0", row_lim="M", k_off_expr="k_off", k_lim_expr="K", epv=16, elem_bytes=1, g_ptr_expr="A + a_batch + (int64_t)gr * K + gc", fast_flag="fast_a", swz_fn="tc_swz"),
+                *_emit_tc_gemm_mxfp8_sf_stage(dst_sf="sSFA", src_sf_expr="sfA_tail + a_sf_batch", rows=eff_bm, threads=threads, row_base="bm0", row_lim="M", sf_cols_expr="sf_cols", sf_c0_expr="k_off >> 5", k_per_stage=k_per_stage),
+            ]
             if use_w8a8_prequant_a else _emit_tc_gemm_bf16_to_mxfp8_a_stage(bm=eff_bm, row_v4=row_v4, threads=threads, k_per_stage=k_per_stage, swz_fn="tc_swz")
         )
-        load_b = [
-            *_emit_tc_gemm_cp_async_stage(smem_ptr="sB", total_v4=smem_b_v4, row_v4=row_v4, threads=threads, row_base="bn0", row_lim="N", k_off_expr="k_off", k_lim_expr="K", epv=16, elem_bytes=1, g_ptr_expr="w_data + (int64_t)gr * K + gc", fast_flag="fast_b", swz_fn="tc_swz"),
-            *_emit_tc_gemm_mxfp8_sf_stage(dst_sf="sSFB", src_sf_expr="w_scale", rows=eff_bn, threads=threads, row_base="bn0", row_lim="N", sf_cols_expr="sf_cols", sf_c0_expr="k_off >> 5", k_per_stage=k_per_stage),
-        ]
+        if use_w8a8_mxfp8_tc:
+            load_b = [
+                *_emit_tc_gemm_cp_async_stage(smem_ptr="sB", total_v4=smem_b_v4, row_v4=row_v4, threads=threads, row_base="bn0", row_lim="N", k_off_expr="k_off", k_lim_expr="K", epv=16, elem_bytes=1, g_ptr_expr="w_data + (int64_t)gr * K + gc", fast_flag="fast_b", swz_fn="tc_swz"),
+                *_emit_tc_gemm_mxfp8_sf_stage(dst_sf="sSFB", src_sf_expr="w_scale", rows=eff_bn, threads=threads, row_base="bn0", row_lim="N", sf_cols_expr="sf_cols", sf_c0_expr="k_off >> 5", k_per_stage=k_per_stage),
+            ]
     elif use_nvfp4_mma:
         load_a = [*_emit_tc_gemm_cp_async_stage(smem_ptr="sA", total_v4=smem_a_v4, row_v4=row_v4, threads=threads, row_base="bm0", row_lim="M", k_off_expr="k_off", k_lim_expr="K", epv=32, elem_bytes=1, g_ptr_expr="A + a_batch + (int64_t)gr * k_half + (gc >> 1)", fast_flag="fast_a", swz_fn="tc_swz", is_nvfp4=True), *_emit_tc_gemm_nvfp4_sf_stage(dst_sf="sSFA", src_sf_expr="sfA + a_sf_batch", rows=eff_bm, threads=threads, row_base="bm0", row_lim="M", sf_cols_expr="sf_cols", sf_c0_expr="k_off >> 4", k_per_stage=k_per_stage)]
         load_b = [*_emit_tc_gemm_cp_async_stage(smem_ptr="sB", total_v4=smem_b_v4, row_v4=row_v4, threads=threads, row_base="bn0", row_lim="N", k_off_expr="k_off", k_lim_expr="K", epv=32, elem_bytes=1, g_ptr_expr="B_mat + b_batch + (int64_t)gr * k_half + (gc >> 1)", fast_flag="fast_b", swz_fn="tc_swz", is_nvfp4=True), *_emit_tc_gemm_nvfp4_sf_stage(dst_sf="sSFB", src_sf_expr="sfB + b_sf_batch", rows=eff_bn, threads=threads, row_base="bn0", row_lim="N", sf_cols_expr="sf_cols", sf_c0_expr="k_off >> 4", k_per_stage=k_per_stage)]
@@ -1070,7 +1104,7 @@ def _emit_unified_tc_gemm(
         if weight_micro is not None:
             if stage_raw_b and raw_b_spec is not None:
                 load_b_raw = _emit_tc_raw_b_cp_async(smem_braw_v4=smem_braw_v4, raw_v4=raw_b_v4, threads=threads, raw_ptr=f"w_{raw_b_spec.name}", nkb_expr="num_k_blks", block_bytes=int(raw_b_spec.block_bytes), zfill_ptr="A", bk_sub=bk_sub_eff)
-            load_b = _emit_tc_codec_b_unpack(bn=eff_bn, total_warps=total_warps, dec_fn=w_dec_fn, call_args=b_dec_args, row_v4=row_v4, swz_fn="tc_swz", bk_sub=bk_sub_eff, nkb_expr="num_k_blks")
+            load_b = _emit_tc_codec_b_unpack(bn=eff_bn, total_warps=total_warps, dec_fn=w_dec_fn, call_args=b_dec_args, row_v4=row_v4, swz_fn="tc_swz", bk_sub=bk_sub_eff, nkb_expr="num_k_blks", target_mxfp8=use_codec_mxfp8_tc, k_per_stage=k_per_stage)
         elif trans_b or is_direct_w_bf16:
             b_sym = "w_data" if is_direct_w_bf16 else "B_mat"
             load_b = _emit_tc_gemm_cp_async_stage(smem_ptr="sB", total_v4=smem_b_v4, row_v4=row_v4, threads=threads, row_base="bn0", row_lim="N", k_off_expr="k_off", k_lim_expr="K", epv=epv, elem_bytes=elem_bytes, g_ptr_expr=f"{b_sym} + b_batch + (int64_t)gr * K + gc", fast_flag="fast_b", swz_fn="tc_swz", indent="            ")
@@ -1105,11 +1139,13 @@ def _emit_unified_tc_gemm(
             *(_emit_tc_nvfp4_a_tail_setup(a_nv_sym) + (["    const int64_t a_batch = (int64_t)b * M * K;"] if eff_act == "mixed_bf16_nvfp4" else []) if use_w4a4_prequant_a else ["    const int32_t k_half = K >> 1, sf_cols = K >> 4; const int64_t a_batch = (int64_t)b * M * K;", "    const bool fast_a = ((K & 7) == 0) && ((reinterpret_cast<uintptr_t>(A + a_batch) & 15ULL) == 0ULL);"]),
             f"    const bool fast_b = ((k_half & 15) == 0) && ((reinterpret_cast<uintptr_t>({'w_bulk_data' if sp_nvfp4 is not None else 'w_data'}) & 15ULL) == 0ULL);",
         ]
-    elif use_w8a8_mxfp8_tc:
+    elif use_any_mxfp8_mma:
+        mx_sf_off = emit_tail_scale_offset_c_expr("((int64_t)B * M * K)", elem_bytes=1)
         batch_setup = [
             "    const int32_t sf_cols = K >> 5; const int64_t a_batch = (int64_t)b * M * K;",
+            *([f"    const int64_t a_sf_batch = (int64_t)b * M * sf_cols; const uint8_t* sfA_tail = A + {mx_sf_off};"] if use_w8a8_prequant_a else []),
             f"    const bool fast_a = ((K & {15 if use_w8a8_prequant_a else 7}) == 0) && ((reinterpret_cast<uintptr_t>(A + a_batch) & 15ULL) == 0ULL);",
-            "    const bool fast_b = ((K & 15) == 0) && ((reinterpret_cast<uintptr_t>(w_data) & 15ULL) == 0ULL);",
+            *(["    const bool fast_b = ((K & 15) == 0) && ((reinterpret_cast<uintptr_t>(w_data) & 15ULL) == 0ULL);"] if use_w8a8_mxfp8_tc else []),
         ]
     elif eff_nvfp4:
         batch_setup = [
@@ -1129,7 +1165,7 @@ def _emit_unified_tc_gemm(
         *_emit_tc_gemm_cta_prologue(bm=eff_bm, bn=eff_bn, wn=wn, split_k=eff_sk, bk=eff_bk, smem_decls=smem_decls), *batch_setup,
         *([f"    const int32_t num_k_blks = (K + 63) / 64;"] if is_codec_bf16 else []), *lut_lines,
         *_emit_tc_gemm_acc_zero(tm, tn), "    {", *pipe_lines, "    }", *sparse_tail_lines,
-        *_emit_tc_gemm_epilogue_store(tm=tm, tn=tn, eff_out_bf16=eff_out_bf16, eff_eps=eff_eps, ep_call=ep_call, split_k=eff_sk, scale_mul=fp8_sc, row_scale_sym=("A_sc" if use_w8a8_prequant_a else "")),
+        *_emit_tc_gemm_epilogue_store(tm=tm, tn=tn, eff_out_bf16=eff_out_bf16, eff_eps=eff_eps, ep_call=ep_call, split_k=eff_sk, scale_mul=fp8_sc, row_scale_sym=""),
     ]
     w_pnames = tuple(p[1] for p in params if p[2] == "ptr" and (p[1].startswith("w_") or p[1] in ("B_mat", "sfB")))
     pbinds: tuple[tuple[str, str, str], ...] = ()

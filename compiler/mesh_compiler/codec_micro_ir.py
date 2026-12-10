@@ -1883,6 +1883,7 @@ class TransducerStratum:
     stream_prefix: str = ""
     is_pure_nvfp4: bool = False
     is_pure_bf16: bool = False
+    is_pure_fp8: bool = False
     sparse_nvfp4: tuple[int, str] | None = None
     stage_idx: int = 0
     gain_stream: str = ""
@@ -2047,7 +2048,17 @@ def _micro_is_pure_bf16(micro: CodecMicroProgram) -> bool:
     )
 
 
-def _micro_structural_codomains(micro: CodecMicroProgram, *, hw_i4_ok: bool, mr_spec: Any, ozaki_spec: Any = None, supports_i8_micro: bool = True) -> tuple[tuple[str, ...], tuple[str, ...]]:
+def _micro_is_pure_fp8(micro: CodecMicroProgram) -> bool:
+    deqs = [op for op in micro.ops if isinstance(op, DequantAtomOp)]
+    has_non_trivial = any(
+        isinstance(op, (OrthoTransformOp, CombineStrataOp))
+        or (isinstance(op, DiagonalGaugeOp) and not op.folded_into_norm)
+        for op in micro.ops
+    )
+    return len(deqs) == 1 and deqs[0].atom_kind.upper() in ("FP8_E4M3", "MXFP8", "FP8") and not has_non_trivial
+
+
+def _micro_structural_codomains(micro: CodecMicroProgram, *, hw_i4_ok: bool, mr_spec: Any, ozaki_spec: Any = None, supports_i8_micro: bool = True, supports_fp8_micro: bool = False) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """Derive ``(legal_codomains, direct_hw_atoms)`` strictly from ``CodecMicroProgram`` ops."""
     deqs = [op for op in micro.ops if isinstance(op, DequantAtomOp)]
     has_non_trivial = any(
@@ -2067,7 +2078,7 @@ def _micro_structural_codomains(micro: CodecMicroProgram, *, hw_i4_ok: bool, mr_
         return ("bf16",), ("bf16",)
     if _micro_is_pure_nvfp4(micro):
         return ("fp4", "i8", "bf16") if supports_i8_micro else ("fp4", "bf16"), ()
-    if single_ak in ("FP8_E4M3", "MXFP8", "FP8") and not has_non_trivial:
+    if _micro_is_pure_fp8(micro):
         return ("fp8", "bf16"), ()
     if supports_i8_micro and _micro_is_i8_targetable(micro):
         cds.append("i8")
@@ -2075,6 +2086,8 @@ def _micro_structural_codomains(micro: CodecMicroProgram, *, hw_i4_ok: bool, mr_
             direct.append("i4")
         elif single_ak == "INT8" and not has_non_trivial:
             direct.append("i8")
+    if supports_fp8_micro:
+        cds.append("fp8")
     cds.append("bf16")
     return tuple(dict.fromkeys(cds)), tuple(dict.fromkeys(direct))
 
@@ -2132,8 +2145,10 @@ def lower_codec_to_transducer(
         except ValueError:
             return False
 
+    from .hardware_model import HwOperand as _HwOp
     hw_i4_ok = _has_hw_i4(node)
     supports_i8_micro = True if node is None else (hasattr(node, "supports_isa") and bool(node.supports_isa("apple_nax")))
+    supports_fp8_micro = bool(node is not None and not supports_i8_micro and hasattr(node, "supports_mma") and node.supports_mma(_HwOp.FP8))
     unw_top = codec.unwrap_transforms()
     is_had_top = any(b.is_hadamard for b in unw_top.ortho_bases)
     unfolded_diag = any(not g.folded_into_norm for g in unw_top.gauges)
@@ -2151,7 +2166,7 @@ def lower_codec_to_transducer(
         mr_s = sc_u.radix_spec if (isinstance(sc_u, MixedRadixPack) and sc_u.carry_free_mma) else None
         oz_s = sc_u if isinstance(sc_u, OzakiCrtCode) else None
         uses_e4m3 = _micro_needs_i8_blk_scale(sm)
-        cds, direct_atoms = _micro_structural_codomains(sm, hw_i4_ok=hw_i4_ok, mr_spec=mr_s, ozaki_spec=oz_s, supports_i8_micro=supports_i8_micro)
+        cds, direct_atoms = _micro_structural_codomains(sm, hw_i4_ok=hw_i4_ok, mr_spec=mr_s, ozaki_spec=oz_s, supports_i8_micro=supports_i8_micro, supports_fp8_micro=supports_fp8_micro)
         sp_nv4: tuple[int, str] | None = None
         if isinstance(sc_u, SparseOutlierSplit) and int(sc_u.block_size) == 64 and int(sc_u.k_outliers) > 0:
             if _micro_is_pure_nvfp4(lower_codec_expr(sc_u.bulk, direction="decode", skip_fwht=bool(skip_fwht))):
@@ -2160,7 +2175,7 @@ def lower_codec_to_transducer(
                     sp_nv4 = (int(sc_u.k_outliers), "bf16" if sp_v.dtype in ("bf16", "u16") else ("fp8" if sp_v.dtype in ("fp8", "u8") else "f32"))
         return TransducerStratum(
             k0, kl, sc, sm, cds, direct_atoms, mr_s, sc_had, s_nm, uses_e4m3,
-            _micro_has_cross_lane_ops(sm), pfx, _micro_is_pure_nvfp4(sm), _micro_is_pure_bf16(sm), sp_nv4, stage, gain_s, oz_s,
+            _micro_has_cross_lane_ops(sm), pfx, _micro_is_pure_nvfp4(sm), _micro_is_pure_bf16(sm), _micro_is_pure_fp8(sm), sp_nv4, stage, gain_s, oz_s,
         )
 
     strata_list: list[TransducerStratum] = []
@@ -2321,10 +2336,11 @@ def describe_transducer_footprint(
     k_lo = max(1, k - k_hi)
     mr = spec.radix_spec if ec in ("i8", "fp4") else None
     oz = spec.ozaki_spec if ec == "i8" else None
-    is_hw_fp8 = (ec == "fp8") and node.supports_mma(HwOperand.FP8) and ("fp8" in spec.legal_codomains)
+    is_direct_fp8 = (ec == "fp8") and node.supports_mma(HwOperand.FP8) and bool(spec.strata) and all(st.is_pure_fp8 for st in spec.strata)
+    is_codec_fp8 = (ec == "fp8") and node.supports_mma(HwOperand.FP8) and ("fp8" in spec.legal_codomains) and not is_direct_fp8
     is_hw_fp4 = (ec == "fp4") and node.supports_mma(HwOperand.FP4) and ("fp4" in spec.legal_codomains)
-    is_direct = (ec == "bf16" and spec.is_direct_bf16) or (ec == "f32" and spec.is_direct_f32) or (ec == "i8" and (spec.direct_hw_i8 or spec.direct_hw_i4)) or (mr is not None) or (oz is not None) or is_hw_fp8 or is_hw_fp4
-    dec_ops = 0.0 if is_direct else spec.decode_alu_ops
+    is_direct = (ec == "bf16" and spec.is_direct_bf16) or (ec == "f32" and spec.is_direct_f32) or (ec == "i8" and (spec.direct_hw_i8 or spec.direct_hw_i4)) or (mr is not None) or (oz is not None) or is_direct_fp8 or is_hw_fp4
+    dec_ops = 0.0 if is_direct else (spec.decode_alu_ops + (4.0 if is_codec_fp8 else 0.0))
     uses_tg = not is_direct
     if mr is not None:
         if (n % (mr.col_pack * bn)) != 0 if is_apple else (n % max(1, mr.col_pack)) != 0:
@@ -2361,9 +2377,11 @@ def describe_transducer_footprint(
             est_regs = min(cu.max_regs_per_thread + 64, (bm * bn + threads - 1) // threads + frame_regs + decode_vregs)
     else:
         if ec == "fp4":
-            sram_b = stages * (bm + bn) * (bk // 2 + bk // 16) + stages * 8 + lut_b
+            sram_b = stages * (bm + bn) * (bk // 2 + (bk // 64) * 4) + stages * 8 + lut_b
+        elif ec == "fp8" and is_codec_fp8:
+            sram_b = stages * (bm * bk + int(bn * bk * min(1.0, max(0.5, wb_bpe))) + (bm + bn) * (bk // 32) * 4) + (bn * bk) + stages * 8 + lut_b
         elif ec == "fp8":
-            sram_b = stages * (bm + bn) * (bk + max(4, bk // 32)) + stages * 8 + lut_b
+            sram_b = stages * (bm + bn) * (bk + (bk // 32) * 4) + stages * 8 + lut_b
         elif mr is not None and ec == "i8":
             sram_b = stages * (bm + bn) * bk + lut_b
         else:

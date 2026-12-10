@@ -1095,7 +1095,8 @@ def _evaluate_candidate_plan(
         )
         if fp_contract is None: return None
         sram_b, est_regs, c_dec_ops, lut_b, vec_pub = fp_contract.sram_bytes, fp_contract.est_regs, fp_contract.decode_alu_ops, fp_contract.lut_sram_bytes, fp_contract.vec_pub
-        swz_row = max(32, fp_contract.codebook_space_s * 4) if exec_mode == "codebook_space" else max(32, int(math.ceil(bk * max(ab, max(0.5, bb)))))
+        smem_elem_b = 0.5 if exec_cd == "fp4" else (1.0 if exec_cd in ("fp8", "i8") else (4.0 if exec_cd == "f32" else 2.0))
+        swz_row = max(32, fp_contract.codebook_space_s * 4) if exec_mode == "codebook_space" else max(32, int(round(bk * smem_elem_b)))
     est_regs += int(extra_regs)
     if sram_b > cu.usable_sram_bytes or est_regs > cu.max_regs_per_thread: return None
     rg = max(1, cu.reg_alloc_granularity)
@@ -1245,8 +1246,13 @@ def _evaluate_candidate_plan(
                 compute_scale = max(1e-6, float(transducer.macs_per_hw_op)) / max(1e-6, float(transducer.active_fraction))
                 t_mma = (2.0 * prog.batch * m_eff * n_eff * prog.k) / (max(0.1, raw_tf * compute_scale) * occ_eff * wave_eff * 1e6)
             t_dec = (prog.batch * tm_c * n_eff * k_lo_c * (2.0 * c_dec_ops)) / (max(1e-3, alu_tf) * occ_eff * wave_eff * 1e6)
+            t_online_q = 0.0
             if online_q_a and ms_q is not None and ms_q.online_input_quant_ops > 0.0:
-                t_dec += (prog.batch * tn_c * m_eff * k_lo_c * k_passes * ms_q.online_input_quant_ops) / (max(1e-3, alu_tf) * occ_eff * wave_eff * 1e6)
+                t_online_q = (prog.batch * tn_c * m_eff * k_lo_c * k_passes * ms_q.online_input_quant_ops) / (max(1e-3, alu_tf) * occ_eff * wave_eff * 1e6)
+                if cu.explicit_smem_staging:
+                    n_kt_oq = max(1, math.ceil(prog.k / max(1, sp * bk)))
+                    dram_lat_oq = float(pdie.dram_latency_ns) * float(cu.clock_ghz)
+                    t_online_q += (cu_waves * float(n_kt_oq) * dram_lat_oq) / (max(1.0, active_tgs_eff) * max(0.5, float(cu.clock_ghz)) * 1e3)
             if cu.explicit_smem_staging and exec_mode == "mma":
                 t_smem_us = max(t_smem_us, _staged_smem_us(ab_eff / float(rp), min(2.0, max(0.5, bb_eff)), int(round(float(prog.k) * k_passes))))
             if fp_contract.uses_tg_decode and apple_nax:
@@ -1261,7 +1267,7 @@ def _evaluate_candidate_plan(
                 t_radix = (prog.batch * (float(k_lo_c) / float(gk)) * (float(m_eff * n_eff) / eff_macs) * (4.0 * max(1.0, eff_macs - 1.0) + eff_macs)) / (alu_tf * occ_eff * wave_eff * 1e6)
             else: t_radix = 0.0
             conc_alu = bool(ms_q is not None and ms_q.concurrent_with_alu)
-            t_comp = (max(t_mma, t_dec + t_radix) + (1.0 / max(1.0, active_tgs_eff)) * min(t_mma, t_dec + t_radix) if conc_alu else (t_mma + t_dec + t_radix)) + t_sync_us
+            t_comp = (max(t_mma, t_dec + t_radix) + (1.0 / max(1.0, active_tgs_eff)) * min(t_mma, t_dec + t_radix) if conc_alu else (t_mma + t_dec + t_radix)) + t_online_q + t_sync_us
             ab_eff = eff_ab
         pm_md = dict(prog.metadata)
         if prog.indirect_domain is not None and str(prog.indirect_domain.mode) == "grouped_moe":
@@ -1562,14 +1568,23 @@ def pass_select_pareto_tile_plans(
             continue
         _ISA_CANDIDATE_GENERATORS[isa](prog, node, tspec, exec_codomain, add)
     if not cands: raise ValueError(f"No feasible ParetoTilePlan for {prog.name!r} ({prog.kind}, {prog.m}x{prog.n}x{prog.k}, engine={req_eng!r}, codomain={exec_codomain!r}) on {node.sku_id!r}")
-    cands.sort(key=lambda c: (c.est_us, -c.active_tgs_per_cu, -c.arithmetic_intensity))
+    def _plan_key(c: ParetoTilePlan) -> tuple[float, int, int, int, float]:
+        return (
+            c.est_us,
+            -(c.active_tgs_per_cu * c.num_subgroups),
+            -c.active_tgs_per_cu,
+            c.est_regs_per_thread,
+            -c.arithmetic_intensity,
+        )
+    cands.sort(key=_plan_key)
     frontier: list[ParetoTilePlan] = []
     for c in cands:
         if len(frontier) >= max_frontier: break
-        if not any((f.exec_codomain == c.exec_codomain and f.exec_mode == c.exec_mode and f.est_us <= c.est_us and f.active_tgs_per_cu >= c.active_tgs_per_cu and f.arithmetic_intensity >= c.arithmetic_intensity and f.split_factor <= c.split_factor) and (f.est_us < c.est_us or f.active_tgs_per_cu > c.active_tgs_per_cu or f.arithmetic_intensity > c.arithmetic_intensity or f.split_factor < c.split_factor) for f in frontier):
+        c_warps = c.active_tgs_per_cu * c.num_subgroups
+        if not any((f.exec_codomain == c.exec_codomain and f.exec_mode == c.exec_mode and f.est_us <= c.est_us and f.active_tgs_per_cu >= c.active_tgs_per_cu and (f.active_tgs_per_cu * f.num_subgroups) >= c_warps and f.arithmetic_intensity >= c.arithmetic_intensity and f.split_factor <= c.split_factor) and (f.est_us < c.est_us or f.active_tgs_per_cu > c.active_tgs_per_cu or (f.active_tgs_per_cu * f.num_subgroups) > c_warps or f.arithmetic_intensity > c.arithmetic_intensity or f.split_factor < c.split_factor) for f in frontier):
             frontier.append(c)
     if measure_fn is not None and frontier:
-        frontier = sorted((replace(c, est_us=round(float(measure_fn(c)), 3)) for c in frontier), key=lambda c: (c.est_us, -c.active_tgs_per_cu, -c.arithmetic_intensity))
+        frontier = sorted((replace(c, est_us=round(float(measure_fn(c)), 3)) for c in frontier), key=_plan_key)
     selected = frontier[0] if frontier else None
     return replace(prog, pareto_frontier=tuple(frontier), selected_plan=selected)
 

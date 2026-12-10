@@ -330,24 +330,25 @@ def _step_params(prog: TileMonoidProgram) -> tuple[MapCoordNode | None, dict[str
 
 
 def _emit_blk64_quant_store(quant_mode: str, *, cols_var: str, need_sc_idx: bool = True) -> list[str]:
-    """Emit shared block-64 INT8 / FP8 quantization + tail scale write."""
-    sc_decl = ["        const int64_t sc_idx = (row_off + (static_cast<int64_t>(blk) << 6)) >> 6;"] if need_sc_idx else []
-    qmax = "127.0f" if quant_mode == "i8" else "448.0f"
-    stores = (
-        [
-            f"        if (c0 < {cols_var}) O[row_off + c0] = static_cast<int8_t>(__float2int_rn(fminf(127.0f, fmaxf(-127.0f, v0 * inv_sc))));",
-            f"        if (c1 < {cols_var}) O[row_off + c1] = static_cast<int8_t>(__float2int_rn(fminf(127.0f, fmaxf(-127.0f, v1 * inv_sc))));",
-        ]
-        if quant_mode == "i8" else [
-            "        const uint16_t pk = pack_e4m3x2_rn(v0 * inv_sc, v1 * inv_sc);",
+    """Emit shared block-64 INT8 or OCP MXFP8 (block-32 UE8M0) quantization + tail scale write."""
+    if quant_mode == "fp8":
+        return [
+            "        float m32 = fmaxf(fabsf(v0), fabsf(v1)); m32 = fmaxf(m32, __shfl_xor_sync(0xFFFFFFFFU, m32, 8)); m32 = fmaxf(m32, __shfl_xor_sync(0xFFFFFFFFU, m32, 4)); m32 = fmaxf(m32, __shfl_xor_sync(0xFFFFFFFFU, m32, 2)); m32 = fmaxf(m32, __shfl_xor_sync(0xFFFFFFFFU, m32, 1));",
+            "        const uint32_t sc_u = __float_as_uint(fmaxf(m32 * (1.0f / 448.0f), 1.17549435e-38f));",
+            "        const uint32_t exp_u = min(254U, max(1U, ((sc_u + 0x007FFFFFU) >> 23U) & 0xFFU));",
+            "        const float inv_s = __uint_as_float((254U - exp_u) << 23U);",
+            "        const uint16_t pk = pack_e4m3x2_rn(v0 * inv_s, v1 * inv_s);",
             f"        if (c0 < {cols_var}) O[row_off + c0] = static_cast<uint8_t>(pk & 0xFFU);",
             f"        if (c1 < {cols_var}) O[row_off + c1] = static_cast<uint8_t>(pk >> 8U);",
+            f"        if ((lane & 15) == 0 && (c0 + 31) < {cols_var}) o_mxfp8_sf[(row_off >> 5) + (blk << 1) + (lane >> 4)] = static_cast<uint8_t>(exp_u);",
         ]
-    )
+    sc_decl = ["        const int64_t sc_idx = (row_off + (static_cast<int64_t>(blk) << 6)) >> 6;"] if need_sc_idx else []
     return [
         "        const float amax = warp_reduce_max(fmaxf(fabsf(v0), fabsf(v1)));",
-        f"        const float sc = (amax > 1e-8f) ? (amax / {qmax}) : 1.0f, inv_sc = 1.0f / sc;",
-        *stores, *sc_decl,
+        "        const float sc = (amax > 1e-8f) ? (amax / 127.0f) : 1.0f, inv_sc = 1.0f / sc;",
+        f"        if (c0 < {cols_var}) O[row_off + c0] = static_cast<int8_t>(__float2int_rn(fminf(127.0f, fmaxf(-127.0f, v0 * inv_sc))));",
+        f"        if (c1 < {cols_var}) O[row_off + c1] = static_cast<int8_t>(__float2int_rn(fminf(127.0f, fmaxf(-127.0f, v1 * inv_sc))));",
+        *sc_decl,
         "        if (lane == 0 && sc_idx < total_scale_blks) o_scales[sc_idx] = sc;",
     ]
 
@@ -965,7 +966,7 @@ def _emit_row_transform_kernel(
         elif eff_src_cod == "i8":
             eff_eval = lambda ro, c: f"(static_cast<float>(X[{ro} + {c}]) * reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(X) + ({sc_off_e}))[({ro} + {c}) >> 6])"
         elif eff_src_cod == "fp8":
-            eff_eval = lambda ro, c: f"(fp8_e4m3_to_f32(X[{ro} + {c}]) * reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(X) + ({sc_off_e}))[({ro} + {c}) >> 6])"
+            eff_eval = lambda ro, c: f"(fp8_e4m3_to_f32(X[{ro} + {c}]) * __uint_as_float(static_cast<uint32_t>((reinterpret_cast<const uint8_t*>(X) + ({sc_off_e}))[({ro} + {c}) >> 5]) << 23U))"
         elif eff_src_cod == "nvfp4":
             eff_eval = lambda ro, c: f"(fp4_e2m1_to_f32((X[({ro} + {c}) >> 1] >> ((({ro} + {c}) & 1) << 2)) & 0x0FU) * ue4m3_to_f32_u((reinterpret_cast<const uint8_t*>(X) + ({nv4_off_e}))[({ro} + {c}) >> 4]))"
         else:
@@ -1213,14 +1214,20 @@ def _emit_row_transform_kernel(
         body.append(
             f"    const int32_t n_blk64 = ({dim_param} + 63) >> 6, blk_start = {'static_cast<int32_t>(blockIdx.y) * num_warps + warp' if grid_y_blk else 'warp'}, blk_stride = {'static_cast<int32_t>(gridDim.y) * num_warps' if grid_y_blk else 'num_warps'};"
         )
-        if (src_q and not src_pr_i8) or dst_q:
+        src_fp8_mx, dst_fp8_mx = (is_rc and eff_src_cod == "fp8"), (out_mode == "blk64" and eff_dst_cod == "fp8")
+        src_i8_b64, dst_i8_b64 = (is_rc and eff_src_cod == "i8" and not src_pr_i8), (out_mode == "blk64" and eff_dst_cod == "i8")
+        if src_i8_b64 or dst_i8_b64 or src_fp8_mx or dst_fp8_mx:
             body.append(f"    const int64_t scale_byte_off = {emit_tail_scale_offset_c_expr('total_elems', elem_bytes=1, align=al)}, total_scale_blks = total_elems >> 6;")
         if src_nv4 or dst_nv4:
             body.append(f"    const int64_t nvfp4_sf_byte_off = {emit_tail_scale_offset_c_expr('(total_elems >> 1)', elem_bytes=1, align=al)};")
-        if src_q and not src_pr_i8:
+        if src_i8_b64:
             body.append("    const float* x_scales = reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(X) + scale_byte_off);")
-        if dst_q:
+        if dst_i8_b64:
             body.append("    float* o_scales = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(O) + scale_byte_off);")
+        if src_fp8_mx:
+            body.append("    const uint8_t* x_mxfp8_sf = reinterpret_cast<const uint8_t*>(X) + scale_byte_off;")
+        if dst_fp8_mx:
+            body.append("    uint8_t* o_mxfp8_sf = reinterpret_cast<uint8_t*>(O) + scale_byte_off;")
         if src_nv4:
             body.append("    const uint8_t* x_nvfp4_sf = reinterpret_cast<const uint8_t*>(X) + nvfp4_sf_byte_off;")
         if dst_nv4:
@@ -1234,7 +1241,8 @@ def _emit_row_transform_kernel(
                 f"        if ((lane & 7) == 0 && (c0 + 15) < {dim_param}) o_nvfp4_sf[(row_off >> 4) + (blk << 2) + (lane >> 3)] = x_nvfp4_sf[(row_off >> 4) + (blk << 2) + (lane >> 3)];",
             ] if src_nv4 else [
                 f"        if (c0 < {dim_param}) O[row_off + c0] = X[row_off + c0]; if (c1 < {dim_param}) O[row_off + c1] = X[row_off + c1];",
-                *(["        const int64_t sc_idx = (row_off + (static_cast<int64_t>(blk) << 6)) >> 6; if (lane == 0 && sc_idx < total_scale_blks) o_scales[sc_idx] = x_scales[sc_idx];"] if src_q else []),
+                *(["        const int64_t sc_idx = (row_off + (static_cast<int64_t>(blk) << 6)) >> 6; if (lane == 0 && sc_idx < total_scale_blks) o_scales[sc_idx] = x_scales[sc_idx];"] if src_i8_b64 else []),
+                *([f"        if ((lane & 15) == 0 && (c0 + 31) < {dim_param}) o_mxfp8_sf[(row_off >> 5) + (blk << 1) + (lane >> 4)] = x_mxfp8_sf[(row_off >> 5) + (blk << 1) + (lane >> 4)];"] if src_fp8_mx else []),
             ])
         else:
             if is_rms:
@@ -1244,12 +1252,16 @@ def _emit_row_transform_kernel(
                 body.append(f"        float v0 = (c0 < {dim_param}) ? ({eff_eval('row_off', 'c0')}) : 0.0f, v1 = (c1 < {dim_param}) ? ({eff_eval('row_off', 'c1')}) : 0.0f;")
             elif src_nv4:
                 body.append(f"        float v0 = 0.0f, v1 = 0.0f; if (c1 < {dim_param}) {{ const uint8_t pk = X[(row_off >> 1) + (blk << 5) + lane]; const float sf = ue4m3_to_f32_u(x_nvfp4_sf[(row_off >> 4) + (blk << 2) + (lane >> 3)]); v0 = fp4_e2m1_to_f32(pk & 0x0FU) * sf; v1 = fp4_e2m1_to_f32(pk >> 4U) * sf; }}")
+            elif src_fp8_mx:
+                body.extend([
+                    "        const float in_sc = __uint_as_float(static_cast<uint32_t>(x_mxfp8_sf[(row_off >> 5) + (blk << 1) + (lane >> 4)]) << 23U);",
+                    f"        float v0 = (c0 < {dim_param}) ? (fp8_e4m3_to_f32(X[row_off + c0]) * in_sc) : 0.0f, v1 = (c1 < {dim_param}) ? (fp8_e4m3_to_f32(X[row_off + c1]) * in_sc) : 0.0f;",
+                ])
             elif src_q:
-                cvt = "static_cast<float>({e}) * in_sc" if eff_src_cod == "i8" else "fp8_e4m3_to_f32({e}) * in_sc"
                 sc_stmt = "        const float in_sc = SX_IN[row];" if src_pr_i8 else "        const int64_t sc_idx = (row_off + (static_cast<int64_t>(blk) << 6)) >> 6; const float in_sc = (sc_idx < total_scale_blks) ? x_scales[sc_idx] : 1.0f;"
                 body.extend([
                     sc_stmt,
-                    f"        float v0 = (c0 < {dim_param}) ? ({cvt.format(e='X[row_off + c0]')}) : 0.0f, v1 = (c1 < {dim_param}) ? ({cvt.format(e='X[row_off + c1]')}) : 0.0f;",
+                    f"        float v0 = (c0 < {dim_param}) ? (static_cast<float>(X[row_off + c0]) * in_sc) : 0.0f, v1 = (c1 < {dim_param}) ? (static_cast<float>(X[row_off + c1]) * in_sc) : 0.0f;",
                 ])
             elif eff_src_cod == "bf16":
                 body.append(f"        float v0 = 0.0f, v1 = 0.0f; if (c1 < {dim_param} && ((row_off & 1) == 0)) {{ uint32_t p32 = *reinterpret_cast<const uint32_t*>(X + row_off + c0); v0 = bf16_to_f32(static_cast<uint16_t>(p32 & 0xFFFFU)); v1 = bf16_to_f32(static_cast<uint16_t>(p32 >> 16U)); }} else {{ if (c0 < {dim_param}) v0 = bf16_to_f32(X[row_off + c0]); if (c1 < {dim_param}) v1 = bf16_to_f32(X[row_off + c1]); }}")
@@ -1264,7 +1276,7 @@ def _emit_row_transform_kernel(
                     body.append(f"        {rad_flip}")
                 body.append("        fwht64_warp_pair(v0, v1, static_cast<unsigned int>(lane));")
             if dst_q:
-                body.extend(_emit_blk64_quant_store(eff_dst_cod, cols_var=dim_param, need_sc_idx=(not src_q) or src_pr_i8))
+                body.extend(_emit_blk64_quant_store(eff_dst_cod, cols_var=dim_param, need_sc_idx=(not src_i8_b64)))
             elif dst_nv4:
                 body.extend([
                     "        float m16 = fmaxf(fabsf(v0), fabsf(v1)); m16 = fmaxf(m16, __shfl_xor_sync(0xFFFFFFFFU, m16, 4)); m16 = fmaxf(m16, __shfl_xor_sync(0xFFFFFFFFU, m16, 2)); m16 = fmaxf(m16, __shfl_xor_sync(0xFFFFFFFFU, m16, 1));",

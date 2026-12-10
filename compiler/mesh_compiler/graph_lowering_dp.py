@@ -381,7 +381,7 @@ def default_candidate_states_for_node(node: NodeArch) -> tuple[PhysicalEdgeRepr,
     if node.supports_mma(HwOperand.I8):
         states.extend((MR1X2_I8_STATE, HAD64_MR1X2_I8_STATE, HAD64_SLUT4_STATE))
     if node.supports_mma(HwOperand.FP8):
-        states.extend((STD_FP8_STATE, SEL2_FP8_STATE))
+        states.extend((STD_FP8_STATE, HAD64_FP8_STATE, SEL2_FP8_STATE))
     if node.supports_mma(HwOperand.FP4):
         states.extend((STD_FP4_STATE, SEL2_FP4_STATE))
     return tuple(states)
@@ -1267,7 +1267,14 @@ def _node_legal_input_states(spec: _NodeSpec, cand_tuple: tuple[PhysicalEdgeRepr
             and (not s.is_quantized or not is_forbidden_dense_int8_codec(s.codec) or s.is_radix_packed or s.has_outlier_split)
         ]
         if pinned_in is not None and pinned_in in filt:
-            return [pinned_in]
+            prequant_alts = [
+                s for s in filt
+                if s != pinned_in
+                and (hw_o := _CODOMAIN_TO_HW_OPERAND.get(s.exec_codomain)) is not None
+                and (ms_o := node.primary_cu.mma_for(hw_o)) is not None
+                and ms_o.supports_online_input_quant
+            ]
+            return [pinned_in, *prequant_alts]
         if spec.w_is_had and not filt:
             raise BasisGaugeTypeError(f"{spec.node_id} ({kind}) Hadamard weight requires FWHT64 input", op=kind, expected="(FWHT64, Unit)", actual=", ".join(s.pretty() for s in legal))
         if (eff_rp != (1, 1) or eff_qa < 127) and not filt:
@@ -2604,12 +2611,18 @@ def _is_lossy_codec_expr(expr: CodecExpr) -> bool:
     core = expr.unwrap_transforms().core
     return not (isinstance(core, CodecAtom) and core.kind in (AtomKind.FP32, AtomKind.BF16, AtomKind.ZERO))
 
-def _aggregate_error_certificate(final_ops: Sequence[SolvedTileOp], final_edges: Mapping[str, SolvedTileEdge], coded_edge_reps: Mapping[str, Any] | None = None) -> ErrorCertificate:
-    cert, seen, reps = ErrorCertificate.identity(), set(), coded_edge_reps or {}
+def _aggregate_error_certificate(
+    final_ops: Sequence[SolvedTileOp],
+    final_edges: Mapping[str, SolvedTileEdge],
+    coded_edge_reps: Mapping[str, Any] | None = None,
+    *,
+    exclude_names: set[str] | frozenset[str] | None = None,
+) -> ErrorCertificate:
+    cert, seen, reps, excl = ErrorCertificate.identity(), set(), coded_edge_reps or {}, exclude_names or frozenset()
     def _add_codec(name: str, expr: CodecExpr) -> None:
         nonlocal cert
         lbl = expr.label()
-        if (name, lbl) in seen or _is_zero_codec_expr(expr): return
+        if name in excl or (name, lbl) in seen or _is_zero_codec_expr(expr): return
         seen.add((name, lbl))
         if not _is_lossy_codec_expr(expr):
             if expr.unwrap_transforms().ortho_bases:
@@ -2944,8 +2957,40 @@ def compile_to_solved_tile_graph(
             if ed.is_weight or _skip_edge_state_check(op_t, ei, len(op.in_edges), ed.state): continue
             if ed.state != op.in_state: raise RuntimeError(f"Representation mismatch at {op.op_id!r} ({op.op_kind}): {enm!r} {ed.state.pretty()} != {op.in_state.pretty()}")
     raw_reps = mg.metadata.get("coded_edge_reps")
-    err_cert = _aggregate_error_certificate(final_ops, final_edges, raw_reps if isinstance(raw_reps, Mapping) else None)
-    if error_budget is not None: err_cert.verify_within_budget(error_budget, context="compile_to_solved_tile_graph")
+    raw_reps_m = raw_reps if isinstance(raw_reps, Mapping) else None
+    err_cert = _aggregate_error_certificate(final_ops, final_edges, raw_reps_m)
+    if error_budget is not None:
+        caller_pinned_err_names: set[str] = set(eff_pinned.keys()) if eff_pinned else set()
+        if eff_weight_codecs:
+            caller_pinned_err_names.update(eff_weight_codecs.keys())
+        for vn, iv in mg.values.items():
+            if vn in final_edges and final_edges[vn].is_weight and isinstance(iv.codec_expr, CodecExpr):
+                caller_pinned_err_names.add(vn)
+        pinned_op_ids: set[str] = set()
+        for sp in specs:
+            if isinstance(sp.weight_codec, CodecExpr) and sp.ir_node is not None:
+                pinned_op_ids.add(sp.node_id)
+                for inp in sp.ir_node.inputs[1:]:
+                    if inp is not None and inp in final_edges and final_edges[inp].is_weight:
+                        caller_pinned_err_names.add(inp)
+                caller_pinned_err_names.add(f"{sp.node_id}:weight")
+        if pinned_op_ids:
+            edge_consumers: dict[str, set[str]] = {}
+            for op in final_ops:
+                for ein in op.in_edges:
+                    edge_consumers.setdefault(ein, set()).add(op.op_id)
+            for op in final_ops:
+                if op.is_inserted_seam:
+                    for eout in op.out_edges:
+                        cons = edge_consumers.get(eout, set())
+                        if cons and cons <= pinned_op_ids:
+                            caller_pinned_err_names.add(eout)
+        verify_cert = (
+            _aggregate_error_certificate(final_ops, final_edges, raw_reps_m, exclude_names=caller_pinned_err_names)
+            if caller_pinned_err_names
+            else err_cert
+        )
+        verify_cert.verify_within_budget(error_budget, context="compile_to_solved_tile_graph")
     ledger = mg.solver_ledger.with_property("error_certificate", "graph", err_cert, producer="graph_lowering_dp.compile_to_solved_tile_graph", consumer_scope=SCOPE_VERIFICATION, allow_refine=True)
     # Synthesize closed-loop online activation WaterfillingBreakpointTable via the single compositional solver
     act_bp_table: WaterfillingBreakpointTable = synthesize_waterfilling_breakpoint_table(
