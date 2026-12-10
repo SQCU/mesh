@@ -199,9 +199,18 @@ class TGPlacementLaw:
             if g <= b:
                 counts[0] = g
                 return tuple(counts)
-            q, r = divmod(g, doms)
-            for d_id in range(doms):
-                counts[d_id] = q + (1 if d_id < r else 0)
+            cyc = self.cycle if self.cycle else tuple(range(doms))
+            clen = len(cyc)
+            ph = int(self.phase_blocks) % clen
+            full_blocks, rem = divmod(g, b)
+            cycles, rem_blocks = divmod(full_blocks, clen)
+            if cycles > 0:
+                for d_id in cyc:
+                    counts[int(d_id) % doms] += cycles * b
+            for j in range(rem_blocks):
+                counts[int(cyc[(ph + j) % clen]) % doms] += b
+            if rem > 0:
+                counts[int(cyc[(ph + rem_blocks) % clen]) % doms] += rem
             return tuple(counts)
         for d_id in range(doms):
             counts[d_id] = (g + doms - 1 - d_id) // doms
@@ -313,8 +322,6 @@ class DieFabricCaps:
 
     def invalidating_sync_primitive(self) -> SyncPrimitiveSpec | None:
         cands = [s for s in self.sync_primitives if s.invalidates_remote_clean_l2 and s.scope not in ("domain", "device")]
-        if not cands:
-            cands = [s for s in self.sync_primitives if s.invalidates_remote_clean_l2]
         return min(cands, key=lambda s: float(s.latency_us) + float(s.host_alpha_us)) if cands else None
 
     def intra_dispatch_invalidates_remote_l2(self) -> bool:
@@ -667,13 +674,15 @@ def derive_active_die_bw(node: NodeArch, grid_tgs: int | None, *, shared_cross_d
     if n_dies <= 1 or grid_tgs is None: return (agg_bw, 0.0, n_dies)
     counts = node.die_fabric.domain_tg_counts(int(grid_tgs))
     active = max(1, min(n_dies, sum(1 for c in counts if c > 0)))
-    eff_dies = 0.0
+    eff_bw = 0.0
     for d_idx in range(min(n_dies, len(counts))):
         if counts[d_idx] > 0:
-            eff_dies += min(1.0, float(counts[d_idx]) / float(max(1, node.dies[d_idx].cus_per_die // 2)))
-    eff_dies = min(float(n_dies), max(float(active) * 0.5, eff_dies))
+            die_i = node.dies[d_idx]
+            sat = min(1.0, float(counts[d_idx]) / float(max(1, die_i.cus_per_die)))
+            eff_bw += float(die_i.dram_bw_gbs) * float(node.mem_bw_efficiency) * sat
+    eff_bw = min(agg_bw, max(1e-3, eff_bw))
     inter = (node.inter_die_coherence_penalty_us + (shared_cross_die_bytes / (node.inter_die_bw_gbs * 1e9)) * 1e6) if (active > 1 and shared_cross_die_bytes > 0.0 and math.isfinite(node.inter_die_bw_gbs)) else 0.0
-    return (agg_bw * (eff_dies / float(n_dies)), inter, active)
+    return (eff_bw, inter, active)
 
 def derive_local_linear_cost(
     node: NodeArch, codec: CodecStructure, m: int, n: int, k: int, *, act_bpe: float = 16.0,

@@ -154,7 +154,7 @@ def _emit_domain_index_ir(
             f"dp_s1c:\n"
             f"  %dp_sp1n = add nuw i32 %dp_sp1, 1\n"
             f"  %dp_to1 = icmp uge i32 %dp_sp1n, {MEGA_BARRIER_MAX_SPINS}\n"
-            f"  br i1 %dp_to1, label %dp_rd, label %dp_s1\n"
+            f"  br i1 %dp_to1, label %dp_abort, label %dp_s1\n"
             f"dp_rd:\n"
             f"  call void @air.atomic.fence(i32 1, i32 5, i32 3) #9\n"
             f"  %dp_pv = load volatile i32, i32 addrspace(1)* %p_prb, align 4\n"
@@ -179,7 +179,14 @@ def _emit_domain_index_ir(
             f"dp_s2c:\n"
             f"  %dp_sp2n = add nuw i32 %dp_sp2, 1\n"
             f"  %dp_to2 = icmp uge i32 %dp_sp2n, {MEGA_BARRIER_MAX_SPINS}\n"
-            f"  br i1 %dp_to2, label %dp_fin, label %dp_s2\n"
+            f"  br i1 %dp_to2, label %dp_abort, label %dp_s2\n"
+            f"dp_abort:\n"
+            f"  store i32 0, i32 addrspace(3)* %p_dsm0, align 4\n"
+            f"  store i32 0, i32 addrspace(3)* %p_dsm1, align 4\n"
+            f"  store i32 1, i32 addrspace(3)* %p_dsm2, align 4\n"
+            f"  call void @air.store.system_coherent.volatile.i32.p1i32(i32 1, i32 addrspace(1)* noundef align 4 %p_abort) #9\n"
+            f"  call void @air.atomic.fence(i32 1, i32 5, i32 3) #9\n"
+            f"  br label %dp_join\n"
             f"dp_fin:\n"
             f"  call void @air.atomic.fence(i32 1, i32 5, i32 3) #9\n"
             f"  br i1 %is_ltg, label %dp_clr, label %dp_fin2\n"
@@ -959,7 +966,24 @@ def compile_persistent_megakernel(
             sym = f"%L2IN{len(in_mirrors)}"
             in_mirrors.append((nm, max(16, nb)))
             key_to_mirror[k] = sym
-            use_rep = dom_part and (not intra_inv) and (eff_split == "tile_replicated" or (nb % (n_doms * line_b)) != 0)
+            row_sliced_ok = True
+            for d_i, lk_i, d_sp_i, dr_i in zip(dispatches, disp_lifted, disp_arg_specs, disp_read_keys):
+                if k not in dr_i:
+                    continue
+                is_gid_disp = any(sk in ("gid_u1", "gid_u2") for sk, _ in lk_i.sys_kinds)
+                if is_gid_disp:
+                    max_disp_nb = max((int(edge_bindings[en][2]) for en in edge_bindings if (int(edge_bindings[en][0].handle), int(edge_bindings[en][0].base_offset) + int(edge_bindings[en][1])) in dr_i), default=nb)
+                    if nb != max_disp_nb:
+                        row_sliced_ok = False
+                        break
+                else:
+                    for bi_c, (ka_c, va_c, is_w_c) in enumerate(d_sp_i):
+                        if ka_c == "buf" and va_c == k and (not is_w_c) and bi_c != 0:
+                            row_sliced_ok = False
+                            break
+                    if not row_sliced_ok:
+                        break
+            use_rep = dom_part and (not intra_inv) and (eff_split == "tile_replicated" or (not row_sliced_ok) or (nb % (n_doms * line_b)) != 0)
             in_mirror_is_dom_rep[nm] = use_rep
 
     # Top-level Metal slots: ALWAYS <= 4 (0=CTRL, 1=PTR_TAB, 2=RING_IN?, 3=RING_OUT?)
@@ -1142,7 +1166,6 @@ def compile_persistent_megakernel(
         f"  %lane = and i32 %tid, 31\n"
         f"  %sg = lshr i32 %tid, 5\n"
         f"  %is_ltg = icmp eq i32 %tg_id, 0\n  %is_t0 = icmp eq i32 %tid, 0\n  %is_g0 = and i1 %is_ltg, %is_t0\n"
-        f"{dom_idx_ir}{dom_bar_ptrs_ir}{dom_pt_ir}"
         f"  %p_go = getelementptr inbounds i32, i32 addrspace(1)* %CTRL, i64 0\n"
         f"  %p_done = getelementptr inbounds i32, i32 addrspace(1)* %CTRL, i64 32\n"
         f"  %p_bcnt = getelementptr inbounds i32, i32 addrspace(1)* %CTRL, i64 64\n"
@@ -1153,6 +1176,7 @@ def compile_persistent_megakernel(
         f"  %p_cbep = getelementptr inbounds i32, i32 addrspace(1)* %CTRL, i64 224\n"
         f"  %p_hb = getelementptr inbounds i32, i32 addrspace(1)* %CTRL, i64 {MEGA_CTRL_HB_IDX}\n"
         f"  %p_abort = getelementptr inbounds i32, i32 addrspace(1)* %CTRL, i64 {MEGA_CTRL_ABORT_IDX}\n"
+        f"{dom_idx_ir}{dom_bar_ptrs_ir}{dom_pt_ir}"
     )
     entry_ir.append(
         f"  br i1 %is_t0, label %entry_achk, label %entry_ajoin\n"
@@ -1219,6 +1243,7 @@ def compile_persistent_megakernel(
     # 7. Phase 2: Call each lifted dispatch helper inside a persistent grid/domain loop
     op_irs: list[str] = []
     written_since_bar: set[tuple[int, int]] = set()
+    pending_dom_pulls: set[tuple[int, int]] = set()
     pending_wctrs: list[str] = []
     pending_dom_wctrs: list[str] = []
     for di, (d, lk, d_specs, dr_keys, dw_keys, ind_k, is_sub_wg, need_sys) in enumerate(
@@ -1226,6 +1251,7 @@ def compile_persistent_megakernel(
     ):
         pre_bar_ir = ""
         dep_hit = written_since_bar & (dr_keys | dw_keys)
+        pull_needed = sorted(pending_dom_pulls & dr_keys) if need_slc_stores else []
         if dep_hit or (need_sys and (written_since_bar or pending_wctrs or pending_dom_wctrs)):
             if dom_part and eff_split == "row_local" and (not need_sys):
                 pre_ds = f"%dsense_pre_{di}"
@@ -1252,26 +1278,26 @@ def compile_persistent_megakernel(
                     sys_flush=(need_sys or need_slc_stores), cross_die=cross_die, reset_ptrs=pending_wctrs,
                 )
                 cur_sense = pre_sense
-                pull_keys = [rk for rk in sorted(written_since_bar & dr_keys) if rk in key_to_dom_rep] if need_slc_stores else []
                 written_since_bar.clear()
                 pending_wctrs.clear()
-                if pull_keys:
-                    pull_prev = f"bar_pre_{di}_cont"
-                    pull_ir_parts: list[str] = []
-                    for pk_i, rk in enumerate(pull_keys):
-                        rsym, nb_r = key_to_dom_rep[rk]
-                        p_ir, pull_prev = _emit_bulk_copy_ir(
-                            f"pull_{di}_{pk_i}", buf_key_to_sym[rk], rsym, nb_r, dom_threads_ref,
-                            src_slc=True, dst_slc=False, prev_lbl=pull_prev, tid_var="%dom_tid",
-                        )
-                        pull_ir_parts.append(p_ir)
-                    pull_ds = f"%dsense_pull_{di}"
-                    pull_ir_parts.append(_emit_grid_barrier(
-                        f"bar_pull_{di}", cur_dsense, pull_ds, dom_tgs_ref,
-                        cross_die=False, bcnt_ptr="%p_dbc", bsense_ptr="%p_dbs",
-                    ))
-                    cur_dsense = pull_ds
-                    pre_bar_ir += "".join(pull_ir_parts)
+        if pull_needed:
+            pull_prev = f"bar_pre_{di}_cont" if pre_bar_ir else f"op_{di}"
+            pull_ir_parts: list[str] = []
+            for pk_i, rk in enumerate(pull_needed):
+                rsym, nb_r = key_to_dom_rep[rk]
+                p_ir, pull_prev = _emit_bulk_copy_ir(
+                    f"pull_{di}_{pk_i}", buf_key_to_sym[rk], rsym, nb_r, dom_threads_ref,
+                    src_slc=True, dst_slc=False, prev_lbl=pull_prev, tid_var="%dom_tid",
+                )
+                pull_ir_parts.append(p_ir)
+            pull_ds = f"%dsense_pull_{di}"
+            pull_ir_parts.append(_emit_grid_barrier(
+                f"bar_pull_{di}", cur_dsense, pull_ds, dom_tgs_ref,
+                cross_die=False, bcnt_ptr="%p_dbc", bsense_ptr="%p_dbs",
+            ))
+            cur_dsense = pull_ds
+            pre_bar_ir += "".join(pull_ir_parts)
+            pending_dom_pulls.difference_update(pull_needed)
         cast_lines: list[str] = []
         buf_call_args: list[str] = []
         for bi, ((kind_a, val_a, is_w_arg), lty) in enumerate(zip(d_specs, lk.buf_llvm_tys)):
@@ -1568,6 +1594,8 @@ def compile_persistent_megakernel(
                     f"  %d{di}_tn = add nuw i32 %d{di}_t, {t_step}\n  br label %d{di}_hdr\n"
                 )
         written_since_bar.update(dw_keys)
+        if need_slc_stores:
+            pending_dom_pulls.update(wk for wk in dw_keys if wk in key_to_dom_rep)
         post_bar_ir = ""
         if (di == len(dispatches) - 1 and (written_since_bar or pending_wctrs or pending_dom_wctrs)) or need_sys:
             if dom_part and eff_split == "row_local" and (not need_sys):

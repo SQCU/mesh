@@ -179,17 +179,19 @@ class InterconnectFabric:
             out.append(lk)
         return tuple(out)
     def inter_die_links_for(self, node_id: int, device_id: int = 0) -> tuple[InterconnectLink, ...]:
-        existing = tuple(lk for lk in self.links if lk.is_inter_die and lk.src_node == int(node_id) and lk.src_device == int(device_id))
-        if existing:
-            return existing
+        existing = [lk for lk in self.links if lk.is_inter_die and lk.src_node == int(node_id) and lk.src_device == int(device_id)]
+        existing_pairs = {(lk.src_domain, lk.dst_domain) for lk in existing}
         arch = self.node_arches.get(int(node_id))
         if arch is None or not arch.inter_die_links:
-            return ()
+            return tuple(existing)
         eff = float(arch.inter_die_bw_efficiency)
         coh = arch.die_fabric.coherent_access_path()
-        out: list[InterconnectLink] = []
+        out: list[InterconnectLink] = list(existing)
         for lk in arch.inter_die_links:
             s_dom, d_dom = int(str(lk.src)), int(str(lk.dst))
+            if (s_dom, d_dom) in existing_pairs:
+                continue
+            existing_pairs.add((s_dom, d_dom))
             raw_bw = max(0.05, float(lk.rate_gbs) * eff)
             w_bw = min(raw_bw, float(coh.write_bw_gbs)) if coh is not None else raw_bw
             r_bw = min(raw_bw, float(coh.read_bw_gbs)) if coh is not None else raw_bw
@@ -208,20 +210,26 @@ class InterconnectFabric:
                 src_domain=s_dom, dst_domain=d_dom,
             ))
         return tuple(out)
-    def materialize_inter_die_links(self) -> "InterconnectFabric":
+    def materialize_inter_die_links(self, *, device_ids: Mapping[int, Sequence[int]] | None = None) -> "InterconnectFabric":
         seen = {(lk.src_node, lk.src_device, lk.src_domain, lk.dst_node, lk.dst_device, lk.dst_domain, lk.transport) for lk in self.links}
+        devs_by_node: dict[int, set[int]] = {}
+        for lk in self.links:
+            devs_by_node.setdefault(lk.src_node, set()).add(lk.src_device)
+            devs_by_node.setdefault(lk.dst_node, set()).add(lk.dst_device)
         added: list[InterconnectLink] = []
         for nid in sorted(self.node_arches):
-            for lk in self.inter_die_links_for(nid, 0):
-                key = (lk.src_node, lk.src_device, lk.src_domain, lk.dst_node, lk.dst_device, lk.dst_domain, lk.transport)
-                if key not in seen:
-                    seen.add(key)
-                    added.append(lk)
+            ndevs = sorted(set(int(d) for d in device_ids[nid])) if (device_ids is not None and nid in device_ids) else sorted(devs_by_node.get(nid, {0}))
+            for dev_id in ndevs:
+                for lk in self.inter_die_links_for(nid, dev_id):
+                    key = (lk.src_node, lk.src_device, lk.src_domain, lk.dst_node, lk.dst_device, lk.dst_domain, lk.transport)
+                    if key not in seen:
+                        seen.add(key)
+                        added.append(lk)
         return self if not added else replace(self, links=self.links + tuple(added))
     @classmethod
     def for_single_node(cls, node: NodeArch, *, node_id: int = 0, device_id: int = 0) -> "InterconnectFabric":
         base = cls(fabric_id=f"node_{node.sku_id}_d{int(device_id)}", links=(), node_arches={int(node_id): node})
-        return base.materialize_inter_die_links()
+        return base.materialize_inter_die_links(device_ids={int(node_id): (int(device_id),)})
     def fastest_link(self, src: Placement, dst: Placement) -> Optional[InterconnectLink]:
         return max(c, key=lambda lk: (lk.effective_bw_gbs(), -lk.latency_us)) if (c := self.direct_links(src, dst)) else None
 

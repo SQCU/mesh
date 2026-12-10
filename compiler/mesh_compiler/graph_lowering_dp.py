@@ -2515,18 +2515,13 @@ def _estimate_cross_domain_exchange_us(
             total_xd_us += alpha_fab_us + (b_edge * float(active_doms - 1) / (float(active_doms) * coh_r_bw * 1e9)) * 1e6
         else:
             eff_l2 = l2_dom_bw if b_edge <= float(l2_dom_cap) else dram_dom_bw
-            t_direct_bypass = (
-                alpha_fab_us
-                + (b_edge / (float(active_doms) * coh_w_bw * 1e9)) * 1e6
-                + (float(r_read) * b_edge * float(active_doms - 1) / (float(active_doms) * coh_r_bw * 1e9)) * 1e6
-            )
             t_replica_pull = (
                 alpha_fab_us
                 + (b_edge / (float(active_doms) * coh_w_bw * 1e9)) * 1e6
                 + (b_edge * float(active_doms - 1) / (float(active_doms) * coh_r_bw * 1e9)) * 1e6
                 + (b_edge * float(active_doms - 1) / (float(active_doms) * eff_l2 * 1e9)) * 1e6
             )
-            total_xd_us += min(t_direct_bypass, t_replica_pull)
+            total_xd_us += t_replica_pull
     return total_xd_us
 
 
@@ -2643,130 +2638,144 @@ def solve_persistent_kernel_plan(
                 continue
             dom_counts = df.domain_tg_counts(G)
             active_doms = sum(1 for c in dom_counts if c > 0)
-            chosen_tiles: list[tuple[str, int, int, int]] = []
-            chosen_sram = 0
-            feasible_g = True
+            nz_doms = [c for c in dom_counts if c > 0]
+            imbalance_scale = (float(max(nz_doms)) * float(active_doms) / float(max(1, sum(nz_doms)))) if active_doms > 1 else 1.0
             occ_g_cap = max(1, G // total_cus)
-            comp_us = 0.0
-            for op, cands_i in zip(live_ops, op_cands):
-                best_op_us = math.inf
-                best_tie: tuple[int, int, int] = (-1, -10**9, -1)
-                best_c: tuple[int, int, int, int, int, float, int, int, Any] | None = None
-                for c in cands_i:
-                    bm, bn, bk, n_tiles, safe_occ, body_us, raw_occ, sram_b, eval_ctx = c
-                    if G > total_cus * safe_occ:
-                        continue
-                    if any(
-                        dom_counts[d_i] > (node.dies[d_i].cus_per_die if d_i < len(node.dies) else max(1, total_cus // max(1, len(dom_counts)))) * safe_occ
-                        for d_i in range(len(dom_counts))
-                    ):
-                        continue
-                    eff_body = body_us
-                    if eval_ctx is not None and n_tiles > G and occ_g_cap < safe_occ:
-                        c_prog, c_mode, c_cd = eval_ctx
-                        p_g = _evaluate_candidate_plan(
-                            c_prog, node, bm, bn, bk, 2, nsg, False,
-                            split_override=1, exec_mode=c_mode,
-                            lowering_isa=LoweringISA.APPLE_NAX, exec_codomain_override=c_cd,
-                            extra_regs=mega_extra_regs, max_occ_per_cu=occ_g_cap,
-                        )
-                        if p_g is not None:
-                            eff_body = max(0.05, float(p_g.est_us) - float(node.launch_alpha_us))
-                    cu_slots0 = max(1, math.ceil(n_tiles / total_cus) * total_cus)
-                    we0 = min(1.0, n_tiles / float(total_cus)) if n_tiles < total_cus else (n_tiles / float(cu_slots0))
-                    we_g = we0 if n_tiles <= G else (we0 * min(1.0, float(G) / float(total_cus)))
-                    ws_ov_us = (
-                        ((2.0 * float(cu.barrier_latency_cycles) + 4.0) / (max(0.5, float(cu.clock_ghz)) * 1e3))
-                        * float(math.ceil(n_tiles / float(G)))
-                        if (n_tiles > G and G > 1)
-                        else 0.0
-                    )
-                    adj_us = eff_body * (we0 / max(1e-3, we_g)) + ws_ov_us
-                    tie_k = (safe_occ, -sram_b, bm)
-                    if adj_us < best_op_us - 1e-3 * max(1.0, best_op_us) or (
-                        abs(adj_us - best_op_us) <= 1e-3 * max(1.0, best_op_us) and tie_k > best_tie
-                    ):
-                        best_op_us = adj_us
-                        best_tie = tie_k
-                        best_c = c
-                if best_c is None:
-                    feasible_g = False
-                    break
-                comp_us += best_op_us
-                chosen_sram = max(chosen_sram, int(best_c[7]))
-                chosen_tiles.append((op.op_id, best_c[0], best_c[1], best_c[2]))
-            if feasible_g and chosen_sram > 0:
-                sram_occ = max(1, int(cu.sram_bytes) // chosen_sram)
-                if G > total_cus * sram_occ:
-                    feasible_g = False
-            if not feasible_g:
-                continue
 
-            written_edges: set[str] = set()
+            written_since_bar: set[str] = set()
+            all_written_edges: set[str] = set()
             interior_edges: list[str] = []
             n_op_bars = 0
             for op_b in live_ops:
-                rw_e = set(op_b.in_edges) | set(op_b.out_edges)
-                hit = written_edges & rw_e
-                if hit:
+                in_e = set(op_b.in_edges)
+                rw_e = in_e | set(op_b.out_edges)
+                for en in sorted(all_written_edges & in_e):
+                    if en not in interior_edges:
+                        interior_edges.append(en)
+                if written_since_bar & rw_e:
                     n_op_bars += 1
-                    for en in sorted(hit):
-                        if en not in interior_edges:
-                            interior_edges.append(en)
-                    written_edges.clear()
-                written_edges.update(op_b.out_edges)
-            if written_edges:
+                    written_since_bar.clear()
+                written_since_bar.update(op_b.out_edges)
+                all_written_edges.update(op_b.out_edges)
+            if written_since_bar:
                 n_op_bars += 1
 
-            if active_doms <= 1:
-                exec_mode = "single_domain"
-                dom_part = False
-                dom_split = "none"
-                xd_edges: tuple[str, ...] = ()
-                sync_mode = "domain"
-                bar_us = _persistent_barrier_us(node, G, cross_domain=False)
-                n_bars = n_op_bars + (1 if in_bytes > 0 else 0) + (1 if wb_bytes > 0 else 0)
-                t_bar_us = float(n_bars) * bar_us
-                t_xd_us = 0.0
-            else:
-                if len(set(c for c in dom_counts if c > 0)) > 1 and not df.intra_dispatch_invalidates_remote_l2():
+            tile_modes: tuple[bool, ...] = (False, True) if active_doms > 1 else (False,)
+            for prefer_row_local in tile_modes:
+                chosen_tiles: list[tuple[str, int, int, int]] = []
+                chosen_sram = 0
+                feasible_g = True
+                comp_us = 0.0
+                for op, cands_i in zip(live_ops, op_cands):
+                    prog_i = op.tile_program
+                    r_dom_req = (int(prog_i.m) // active_doms) if (prefer_row_local and prog_i is not None and isinstance(prog_i.op, ContractOp) and int(prog_i.m) > 0 and (int(prog_i.m) % active_doms) == 0) else 0
+                    best_op_us = math.inf
+                    best_tie: tuple[int, int, int] = (-1, -10**9, -1)
+                    best_c: tuple[int, int, int, int, int, float, int, int, Any] | None = None
+                    for c in cands_i:
+                        bm, bn, bk, n_tiles, safe_occ, body_us, raw_occ, sram_b, eval_ctx = c
+                        if prefer_row_local and r_dom_req > 0 and bm > 0 and (r_dom_req % bm) != 0:
+                            continue
+                        if G > total_cus * safe_occ:
+                            continue
+                        if any(
+                            dom_counts[d_i] > (node.dies[d_i].cus_per_die if d_i < len(node.dies) else max(1, total_cus // max(1, len(dom_counts)))) * safe_occ
+                            for d_i in range(len(dom_counts))
+                        ):
+                            continue
+                        eff_body = body_us
+                        if eval_ctx is not None and n_tiles > G and occ_g_cap < safe_occ:
+                            c_prog, c_mode, c_cd = eval_ctx
+                            p_g = _evaluate_candidate_plan(
+                                c_prog, node, bm, bn, bk, 2, nsg, False,
+                                split_override=1, exec_mode=c_mode,
+                                lowering_isa=LoweringISA.APPLE_NAX, exec_codomain_override=c_cd,
+                                extra_regs=mega_extra_regs, max_occ_per_cu=occ_g_cap,
+                            )
+                            if p_g is not None:
+                                eff_body = max(0.05, float(p_g.est_us) - float(node.launch_alpha_us))
+                        cu_slots0 = max(1, math.ceil(n_tiles / total_cus) * total_cus)
+                        we0 = min(1.0, n_tiles / float(total_cus)) if n_tiles < total_cus else (n_tiles / float(cu_slots0))
+                        we_g = we0 if n_tiles <= G else (we0 * min(1.0, float(G) / float(total_cus)))
+                        ws_ov_us = (
+                            ((2.0 * float(cu.barrier_latency_cycles) + 4.0) / (max(0.5, float(cu.clock_ghz)) * 1e3))
+                            * float(math.ceil(n_tiles / float(G)))
+                            if (n_tiles > G and G > 1)
+                            else 0.0
+                        )
+                        adj_us = (eff_body * (we0 / max(1e-3, we_g)) * imbalance_scale) + ws_ov_us
+                        tie_k = (safe_occ, -sram_b, bm)
+                        if adj_us < best_op_us - 1e-3 * max(1.0, best_op_us) or (
+                            abs(adj_us - best_op_us) <= 1e-3 * max(1.0, best_op_us) and tie_k > best_tie
+                        ):
+                            best_op_us = adj_us
+                            best_tie = tie_k
+                            best_c = c
+                    if best_c is None:
+                        feasible_g = False
+                        break
+                    comp_us += best_op_us
+                    chosen_sram = max(chosen_sram, int(best_c[7]))
+                    chosen_tiles.append((op.op_id, best_c[0], best_c[1], best_c[2]))
+                if feasible_g and chosen_sram > 0:
+                    sram_occ = max(1, int(cu.sram_bytes) // chosen_sram)
+                    if G > total_cus * sram_occ:
+                        feasible_g = False
+                if not feasible_g:
                     continue
-                exec_mode = "multi_dispatch_domain" if df.execution_contract.supports_independent_domain_megakernels else "die_partitioned"
-                dom_part = True
-                row_local = _can_row_partition_across_domains(
-                    live_ops, edges, chosen_tiles, active_doms, int(df.coherence_line_bytes),
-                )
-                dom_split = "row_local" if row_local else "tile_replicated"
-                xd_edges = () if row_local else tuple(interior_edges)
-                sync_mode = "device_invalidating" if df.intra_dispatch_invalidates_remote_l2() else ("domain" if row_local else "device_coherent")
-                bar_dom_us = _persistent_barrier_us(node, max(dom_counts), cross_domain=False)
-                bar_xd_us = _persistent_barrier_us(node, G, cross_domain=True)
-                n_step_xd_bars = (1 if in_bytes > 0 else 0) + (1 if wb_bytes > 0 else 0) + 1
-                n_interior_bars = max(0, n_op_bars - 1)
-                t_bar_us = float(n_step_xd_bars) * bar_xd_us + float(n_interior_bars) * (bar_dom_us if row_local else bar_xd_us)
-                t_xd_us = _estimate_cross_domain_exchange_us(
-                    xd_edges, live_ops, edges, chosen_tiles, node, active_doms,
-                    in_bytes=in_bytes, domain_split_mode=dom_split,
-                )
 
-            total_us = alpha_db + t_io_base + t_bar_us + t_xd_us + comp_us
-            if total_us < best_cost:
-                best_cost = total_us
-                best_plan = PersistentKernelPlan(
-                    grid_tgs=G,
-                    num_subgroups=nsg,
-                    threads_per_tg=threads,
-                    op_tile_shapes=tuple(chosen_tiles),
-                    est_total_us=round(total_us, 4),
-                    max_coresident_tgs=max_g_nsg,
-                    active_domains=active_doms,
-                    domain_tg_counts=dom_counts,
-                    domain_partitioned=dom_part,
-                    execution_mode=exec_mode,
-                    domain_split_mode=dom_split,
-                    cross_domain_edges=xd_edges,
-                    sync_mode=sync_mode,
-                )
+                if active_doms <= 1:
+                    bar_us = _persistent_barrier_us(node, G, cross_domain=False)
+                    n_bars = n_op_bars + (1 if in_bytes > 0 else 0) + (1 if wb_bytes > 0 else 0)
+                    cand_modes: list[tuple[str, bool, str, tuple[str, ...], str, float, float, float]] = [
+                        ("single_domain", False, "none", (), "domain", float(n_bars) * bar_us, 0.0, alpha_db),
+                    ]
+                else:
+                    row_local = _can_row_partition_across_domains(
+                        live_ops, edges, chosen_tiles, active_doms, int(df.coherence_line_bytes),
+                    )
+                    if prefer_row_local and not row_local:
+                        continue
+                    dom_split = "row_local" if row_local else "tile_replicated"
+                    xd_edges = () if row_local else tuple(interior_edges)
+                    sync_mode = "device_invalidating" if df.intra_dispatch_invalidates_remote_l2() else ("domain" if row_local else "device_coherent")
+                    bar_dom_us = _persistent_barrier_us(node, max(dom_counts), cross_domain=False)
+                    bar_xd_us = _persistent_barrier_us(node, G, cross_domain=True)
+                    n_step_xd_bars = (1 if in_bytes > 0 else 0) + (1 if wb_bytes > 0 else 0) + 1
+                    n_interior_bars = max(0, n_op_bars - 1)
+                    t_xd_us = _estimate_cross_domain_exchange_us(
+                        xd_edges, live_ops, edges, chosen_tiles, node, active_doms,
+                        in_bytes=in_bytes, domain_split_mode=dom_split,
+                    )
+                    cand_modes = []
+                    if df.execution_contract.single_dispatch_spans_domains:
+                        t_bar_sd = float(n_step_xd_bars) * bar_xd_us + float(n_interior_bars) * (bar_dom_us if row_local else bar_xd_us)
+                        cand_modes.append(("die_partitioned", True, dom_split, xd_edges, sync_mode, t_bar_sd, t_xd_us, alpha_db))
+                    if df.execution_contract.supports_independent_domain_megakernels:
+                        n_all_bars = n_step_xd_bars + n_interior_bars
+                        t_bar_md = (float(n_all_bars) * bar_dom_us) if row_local else (float(n_step_xd_bars) * bar_xd_us + float(n_interior_bars) * bar_xd_us)
+                        alpha_md = alpha_db * float(active_doms)
+                        cand_modes.append(("multi_dispatch_domain", True, dom_split, xd_edges, sync_mode, t_bar_md, t_xd_us, alpha_md))
+
+                for exec_mode, dom_part, dom_split, xd_edges, sync_mode, t_bar_us, t_xd_us, eff_alpha in cand_modes:
+                    total_us = eff_alpha + t_io_base + t_bar_us + t_xd_us + comp_us
+                    if total_us < best_cost:
+                        best_cost = total_us
+                        best_plan = PersistentKernelPlan(
+                            grid_tgs=G,
+                            num_subgroups=nsg,
+                            threads_per_tg=threads,
+                            op_tile_shapes=tuple(chosen_tiles),
+                            est_total_us=round(total_us, 4),
+                            max_coresident_tgs=max_g_nsg,
+                            active_domains=active_doms,
+                            domain_tg_counts=dom_counts,
+                            domain_partitioned=dom_part,
+                            execution_mode=exec_mode,
+                            domain_split_mode=dom_split,
+                            cross_domain_edges=xd_edges,
+                            sync_mode=sync_mode,
+                        )
     return best_plan
 
 
