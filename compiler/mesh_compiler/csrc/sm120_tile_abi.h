@@ -78,6 +78,7 @@ constexpr int32_t SM120_TILE_FOLD_FLAG_EXPLICIT_JOIN_MASK = 0x1;
 constexpr int32_t SM120_GRAPH_NON_TILE_JOIN_BIT = 30;
 constexpr int32_t SM120_GRAPH_MAX_AUX_STREAMS = 7;
 constexpr int32_t SM120_CU_FUNC_FLAG_BIND_SLOTS = 1;
+constexpr int32_t SM120_CU_FUNC_FLAG_INDIRECT_GRID = 2;
 constexpr int32_t SM120_CU_FUNC_MAX_PARAMS = 64;
 
 struct Sm120UnpackedTilePubFlags {
