@@ -330,3 +330,31 @@ to verify end-to-end generality and identify remaining implementation gaps:
   rate-distortion drift (`effective_bpe`, `distortion_mse`), tail-risk variance inflation
   (`hv_risk_lost`), and domain-spec tampering (`domain_spec_hash`).
 
+## Algebraic recovery checklists & independent-review standard
+
+The performance-preserving, performance-increasing, and generalizing recovery work for the
+compiler's mandatory algebraic structures is tracked in five repo-resident checklists under
+`docs/checklists/`:
+
+1. `docs/checklists/01-distributed-tile-morphism-and-execution.md`
+2. `docs/checklists/02-frame-basis-gauge-and-layout-morphisms.md`
+3. `docs/checklists/03-codec-ring-rate-distortion-and-micro-ir.md`
+4. `docs/checklists/04-egraph-quotient-monoid-folds-and-split-reduction.md`
+5. `docs/checklists/05-adjoint-dagger-functor-and-primitive-semantics.md`
+
+### Three-state checkbox discipline (no self-attestation)
+
+- `[ ]` **Undone / discovered task.** Any agent or human may honestly add or leave `[ ]`.
+- `[\]` **Implemented & programmatically checked, pending independent review.** The implementing
+  agent marks `[\]` after committing code and running programmatic verification / Pareto
+  certification, recording the commit SHA and commands run.
+- `[X]` **Reviewed & grounded completion.** Only marked after an **independent reviewer**
+  (e.g., `codex` GPT-6.2 Astra, Gemini Carbon, or a human — never the author self-attesting)
+  inspects the diff and verification evidence and signs off `(reviewer, commit, date, note)`.
+
+Running programmatic tests is **not** review. A straightforward, non-regressing change backed by
+an established test or Pareto certificate requires only a brief, informal reviewer affirmation;
+the purpose of forbidding self-marked `[X]` is specifically to preempt self-authorization,
+tautological/meaningless tests, and silent lowering of test or numerical standards.
+
+

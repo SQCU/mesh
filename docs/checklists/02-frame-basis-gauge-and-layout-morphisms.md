@@ -1,0 +1,52 @@
+# Checklist 02 — Algebraic Frames (`Basis ⋊ Gauge`), Shared-Weight Coherence & Zero-Copy `LayoutMorphism` Pullbacks
+
+**Mandate:** Restore mathematical soundness and physical lowering across Layer I (`OrthoBasis` / `AlgebraicFrame`, signed Rademacher FWHT adjoints, unfolded `DiagonalGauge`, multi-consumer weight coherence, and composable GF(2)$^k$ `LayoutMorphism` pullbacks) so cross-layer antithetic decorrelation, channel smoothing, and $0$-byte view ops (`transpose`, `slice`, `broadcast`) improve both accuracy-per-bit and DRAM bandwidth utilization on real silicon.
+
+---
+
+## Review & Anti-Self-Attestation Protocol (Mandatory)
+
+- `[ ]` **Undone / discovered task.** Any agent or human may honestly add or leave `[ ]`.
+- `[\]` **Implemented & programmatically checked, pending independent review.** Set by the author after landing code + running verification commands/Pareto certs. Must record commit SHA, touched files, and commands run. **Never self-mark `[X]`.**
+- `[X]` **Reviewed & grounded completion.** Set **only** after an independent reviewer (e.g., `codex` GPT-6.2 Astra, Gemini Carbon, or human — never the author) inspects the actual diff, verifies tests are substantive and neither weakened nor tautological, confirms no capability gates or silent fallbacks were introduced, and signs with `(reviewer, commit, date, note)`. Running programmatic tests is **not** review (though a clean, non-regressing change backed by an established test/cert needs only a brief, informal reviewer affirmation).
+
+---
+
+## 1. Signed Rademacher FWHT Adjoint Orientation (`(HS)^T = SH ≠ HS`)
+
+- [ ] Fix `adjoint_codec_expr` (`codec_algebra.py:2506-2508`) so `OrthoWrap` treats only `IDENTITY_BASIS`, `OrthoKind.NONE`, and `OrthoKind.PLAIN_FWHT` (or `rad_sign_mask == 0` / all-ones) as self-adjoint; non-constant `RADEMACHER_FWHT` flips `is_transposed` to represent $(HS)^{\top} = SH$. *(review: —)*
+- [ ] Update `OrthoBasis` (`basis_gauge_types.py:57`) with an explicit `is_self_adjoint` property distinct from `is_hadamard`, preventing downstream code from conflating Hadamard structure with symmetry. *(review: —)*
+- [ ] Fix `codec_micro_ir.py:183,1709` (`OrthoTransformOp`) and both AIR/CUDA emitters so `is_transposed` controls pre- vs. post-butterfly sign multiplication independently of encode/decode direction, matching `_fwht64_core(..., inverse=...)` (`codec_optimizer.py:317,323`). *(review: —)*
+- [ ] Add randomized numerical inner-product verification $\langle (HS)x, y \rangle = \langle x, (SH)y \rangle$ across non-constant `rad_sign_mask` values for both micro-IR reference eval and compiled AIR/SM120 kernels. *(review: —)*
+
+## 2. Unified `AlgebraicFrame` Type Checking & Antithetic `walsh_row` Preservation
+
+- [ ] Unify the split-brain basis/gauge representations (`OrthoBasis` at `basis_gauge_types.py:50-65` vs. `Fwht64Basis`/`DiagGauge` at `basis_gauge_types.py:117-145`) so exact `(walsh_row, rad_sign_mask, block_size, scale_id, positive)` travel losslessly inside `AlgebraicFrame`. *(review: —)*
+- [ ] Wire real codec frame checking into `type_check_program` (`basis_gauge_types.py:381-384,429`) instead of `_ = (weight_codec, kv_codec)` and `_ = RopeBasis(...)`: verify input/weight/KV `OrthoWrap` bases and `DiagonalGauge` polarity against `prog.inputs`, `ContractOp`, `RowFoldOp`, and `DualViewPayloadMorphism`. *(review: —)*
+- [ ] Fix `PhysicalEdgeRepr.from_codec` (`graph_lowering_dp.py:268-274`) to preserve exact `walsh_row` / `rad_sign_mask` and `scale_id` instead of collapsing every Hadamard `OrthoWrap` to `FWHT64_BASIS_TYPE` (`walsh_row=0`) and every `DiagonalGauge` to `DiagGauge("coded", positive=True)`. *(review: —)*
+- [ ] Fix `graph_lowering_dp.py:972-974` (`w_row = 0 if in_state.is_fwht64 else (layer_idx & 63)`) so multi-layer Hadamard-hoisted chains retain distinct antithetic Walsh/Rademacher rotations across depth (via cheap diagonal sign twist `D_{l ⊕ l'}` absorbed into adjacent weights) instead of collapsing all layers to `walsh_row = 0`. *(review: —)*
+- [ ] Verify empirically on deep synthetic chains ($L \ge 8$) that antithetic Walsh rotation reduces cumulative MSE from $O((L + \rho L^2)\sigma^2)$ toward $O(L\sigma^2)$ without inserting full `IFWHT64 + FWHT64` seam kernels. *(review: —)*
+
+## 3. Real Unfolded `DiagonalGauge` Packing & Backend Lowering
+
+- [ ] Fix `_pack_streams_recursive` (`codec_optimizer.py:775-777`) for `DiagonalGauge(folded_into_norm=False)`: compute/consume real channel gauge vector $d$ (via `solve_diagonal_gauge` / `solve_optimal_diagonal_gauge` or calibrated activation stats), store $d^{-1}$ (or $d$) in `f"{pfx}diag"`, and quantize the gauge-balanced weight `wf * d` instead of writing `torch.ones(64)` and recursing on unmodified `wf`. *(review: —)*
+- [ ] Ensure `codec_micro_ir.py:303,1175` lowers unfolded `DiagonalGaugeOp` on **all** targets including AIR i8 (`air_emitter.py`) and SM120 (`sm120_tc_jit.py`), with zero capability gates or silent drops. *(review: —)*
+- [ ] Verify gauge-invariance round-trip $(X D^{-1})(D W) \approx X W$ and strictly improved quantizer SNR on outlier-channel weights compared to ungauged quantization at identical bitwidth. *(review: —)*
+
+## 4. Shared-Weight Multi-Consumer Frame Coherence
+
+- [ ] Fix `pack_weights_for_solved_graph` (`codec_optimizer.py:1409-1417,1447`) so it inspects **all** consumers of a shared weight edge rather than grabbing the first `is_fwht64` consumer and executing `break`. *(review: —)*
+- [ ] Model per-consumer frame compatibility in `solve_graph_seam_dp` / `PackedWeightBundle`: when two consumers require incompatible output/input frames or distinct `rad_sign_mask`s on the same parameter `W`, price and materialize either (a) one shared packed image + cheap epilogue/prologue transform, or (b) per-frame packed variants `(edge_name, frame_key)` accounted in resident VRAM bytes. *(review: —)*
+- [ ] Add a deterministic test with a shared weight `W` consumed by both an identity-frame op and an FWHT64-frame op (and reversed consumer order) verifying order-independent, numerically exact outputs on both consumers. *(review: —)*
+
+## 5. Composable `LayoutMorphism` & Zero-Copy `IndexMapOp` Pullbacks
+
+- [ ] Fix `LayoutMorphism.compose` (`tile_monoid_ir.py:58,101-110`) to represent and compose multiple GF(2)$^k$ XOR swizzle stages (or linear GF(2) bit-matrix over byte address bits) so `(L_1 ∘ L_2).physical_byte_offset(c) == L_1.physical_byte_offset(unravel(L_2.physical_byte_offset(c)))` holds identically, including self-cancelling XOR involutions (`128 -> 144 -> 128`). *(review: —)*
+- [ ] Wire `LayoutMorphism.emit_swizzle_expr` and `TensorType.layout.strides` into `sm120_tc_jit.py:178-195,335-404,451` and `air_emitter.py:637-681` so both SRAM swizzles and strided/transposed/sliced global operands lower directly from `LayoutMorphism` instead of hardcoded `gr * K + gc` / `s0=1, s1=K`. *(review: —)*
+- [ ] Replace physical DRAM copy lowering of `IndexMapOp` (`transpose`, `slice`, `broadcast`, `reshape`) in `graph_lowering_dp.py:802-806,1051-1052` with zero-copy `LayoutMorphism` pullback rewrites wherever downstream consumers accept strided layouts. *(review: —)*
+- [ ] Remove the forced dequantize + inverse-FWHT constraint on `IndexMapOp` inputs (`graph_lowering_dp.py:1232-1237`: `s.is_identity_basis and not s.is_quantized`) for basis-preserving axis permutations/slices (e.g., permuting batch/row axes orthogonal to the 64-element block axis). *(review: —)*
+
+## 6. Verification & Fleet Pareto Certification
+
+- [ ] Pass `abi_schema --verify`, `no_numpy_guard compiler/mesh_compiler`, and `mypy` on all touched modules. *(review: —)*
+- [ ] Run `bin/mesh-pareto-certify.py fleet --git-rev HEAD` and `compare`, verifying reduced `dispatch_count` and DRAM traffic on DAGs containing `transpose`/`slice`/shared-weight/deep-chain patterns with zero accuracy or throughput regression. *(review: —)*
