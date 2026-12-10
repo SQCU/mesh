@@ -1027,17 +1027,25 @@ class AirSsaBackend:
                 out.append(f"  ; deferred epilogue row_f32 scale %{op.row_scale_buf}"); return src
             if self.defer_blk_scale and op.scale_fmt in ("fp16", "none"):
                 out.append(f"  ; deferred row-folded scale ({op.scale_fmt})"); return src
-            if op.scale_fmt == "e4m3" and op.scale_buf and self.inv_row_scale_var is not None:
-                idx = "0"
-                if op.block_size in (16, 32):
-                    out.append(f"  %{q}_si = lshr i32 {self.lane_var}, {3 if op.block_size == 16 else 4}\n  %{q}_si64 = zext i32 %{q}_si to i64"); idx = f"%{q}_si64"
+            if op.scale_fmt in ("e4m3", "fp16") and op.scale_buf and self.inv_row_scale_var is not None:
+                if op.scale_fmt == "e4m3":
+                    idx = "0"
+                    if op.block_size in (16, 32):
+                        out.append(f"  %{q}_si = lshr i32 {self.lane_var}, {3 if op.block_size == 16 else 4}\n  %{q}_si64 = zext i32 %{q}_si to i64"); idx = f"%{q}_si64"
+                    out.append(
+                        _air_gep_load("i8", self._ptr_as(op.scale_buf, "i8", f"{q}_sb", out), idx, f"%{q}_sp", f"%{q}_sbv", 1)
+                        + f"\n  %{q}_su = zext i8 %{q}_sbv to i32\n"
+                        + _air_scale_u8_decode("e4m3", f"%{q}_su", f"%{q}_sf", f"{q}_sc")
+                    )
+                else:
+                    out.append(
+                        _air_gep_load("half", self._ptr_as(op.scale_buf, "half", f"{q}_sh", out), "0", f"%{q}_sp", f"%{q}_shv", 2)
+                        + f"\n  %{q}_sf = fpext half %{q}_shv to float"
+                    )
                 out.append(
-                    _air_gep_load("i8", self._ptr_as(op.scale_buf, "i8", f"{q}_sb", out), idx, f"%{q}_sp", f"%{q}_sbv", 1)
-                    + f"\n  %{q}_su = zext i8 %{q}_sbv to i32\n"
-                    + _air_scale_u8_decode("e4m3", f"%{q}_su", f"%{q}_sf", f"{q}_sc")
-                    + f"\n  %{q}_rb = fmul fast float %{q}_sf, {self.inv_row_scale_var}\n"
-                    + f"  %{q}_rbr = call fast float @air.fast_rint.f32(float %{q}_rb) #11\n"
-                    + f"  %{q}_qb = fptosi float %{q}_rbr to i32"
+                    f"  %{q}_rb = fmul fast float %{q}_sf, {self.inv_row_scale_var}\n"
+                    f"  %{q}_rbr = call fast float @air.fast_rint.f32(float %{q}_rb) #11\n"
+                    f"  %{q}_qb = fptosi float %{q}_rbr to i32"
                 )
                 for i, s, dst in ((0, src[0], f"%{q}_a"), (1, src[1], f"%{q}_b")):
                     out.append(
@@ -2009,6 +2017,14 @@ def _micro_is_i8_targetable(micro: CodecMicroProgram) -> bool:
     return all((op.output_codomain == "i8") or (op.atom_kind.upper() in _I8_DECODABLE_ATOMS) for op in deqs)
 
 
+def _micro_needs_i8_blk_scale(micro: CodecMicroProgram) -> bool:
+    if any(isinstance(op, ScaleApplyOp) and op.scale_fmt == "e4m3" for op in micro.ops):
+        return True
+    return any(isinstance(op, CombineStrataOp) for op in micro.ops) and any(
+        isinstance(op, ScaleApplyOp) and op.scale_fmt == "fp16" for op in micro.ops
+    )
+
+
 def _micro_has_cross_lane_ops(micro: CodecMicroProgram) -> bool:
     return any(isinstance(op, (OrthoTransformOp, SparseSelectOp)) or (isinstance(op, LoadBitsOp) and op.packing == "packed6_3w8l") for op in micro.ops)
 
@@ -2132,7 +2148,7 @@ def lower_codec_to_transducer(
         sm = lower_codec_expr(sc, direction="decode", skip_fwht=bool(skip_fwht))
         mr_s = sc_u.radix_spec if (isinstance(sc_u, MixedRadixPack) and sc_u.carry_free_mma) else None
         oz_s = sc_u if isinstance(sc_u, OzakiCrtCode) else None
-        uses_e4m3 = any(isinstance(op, ScaleApplyOp) and op.scale_fmt == "e4m3" for op in sm.ops)
+        uses_e4m3 = _micro_needs_i8_blk_scale(sm)
         cds, direct_atoms = _micro_structural_codomains(sm, hw_i4_ok=hw_i4_ok, mr_spec=mr_s, ozaki_spec=oz_s, supports_i8_micro=supports_i8_micro)
         sp_nv4: tuple[int, str] | None = None
         if isinstance(sc_u, SparseOutlierSplit) and int(sc_u.block_size) == 64 and int(sc_u.k_outliers) > 0:

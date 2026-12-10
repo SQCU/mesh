@@ -971,7 +971,7 @@ def _emit_nax_pipelined_tg_strata(
     sm_invsw: str = "", a_gather_fn: Optional[Callable[[str, str, str, str], str]] = None,
 ) -> Tuple[List[str], List[str], List[str], int]:
     """Unified software-pipelined ping-pong TG-SRAM ``CodecMicroProgram`` loader + NAX MMA for all codecs (``i8`` and ``bf16``)."""
-    from .codec_micro_ir import CombineStrataOp, ScaleApplyOp, _micro_has_cross_lane_ops, emit_codec_air_ssa
+    from .codec_micro_ir import CombineStrataOp, ScaleApplyOp, _micro_has_cross_lane_ops, _micro_needs_i8_blk_scale, emit_codec_air_ssa
 
     is_i8 = target_atom == "i8"
     el_ty, vec_ty, el_align, mma_op = (
@@ -989,11 +989,11 @@ def _emit_nax_pipelined_tg_strata(
     for si, (k_start, k_len, micro, wpfx) in enumerate(eff_strata):
         n_ksteps, nkb = k_len // eff_bk, k_len // 64
         next_lbl = f"s{si + 1}_pre" if si + 1 < len(eff_strata) else done_lbl
-        uses_e4m3 = is_i8 and bool(sm_invsw) and any(isinstance(op, ScaleApplyOp) and op.scale_fmt == "e4m3" for op in micro.ops)
+        uses_blk_sc = is_i8 and bool(sm_invsw) and _micro_needs_i8_blk_scale(micro)
         tg_lut_map: Dict[str, str] = {}
         stream_specs: List[Tuple[Any, str, str, int]] = []
         for sp in micro.inputs:
-            if sp.is_scalar or (is_i8 and (sp.role == "row_scale" or (sp.role == "scale" and sp.dtype != "u8"))):
+            if sp.is_scalar or (is_i8 and (sp.role == "row_scale" or (sp.role == "scale" and sp.dtype != "u8" and not uses_blk_sc))):
                 continue
             if is_i8 and sp.role == "lut":
                 ir_ty, eb = "i8", 1
@@ -1038,15 +1038,15 @@ def _emit_nax_pipelined_tg_strata(
                 else:
                     gep_lines.append(f"  %{utag}_{sp.name}_o = mul nuw i64 %{utag}_fb, {max(1, int(sp.block_bytes) // eb)}\n  %{utag}_p_{sp.name} = getelementptr inbounds {ir_ty}, {ir_ty} addrspace(1)* %{anm}, i64 %{utag}_{sp.name}_o")
                 buf_map[sp.name], buf_types[sp.name] = f"%{utag}_p_{sp.name}", ir_ty
-            inv_var = f"%{utag}_invr" if uses_e4m3 else None
+            inv_var = f"%{utag}_invr" if uses_blk_sc else None
             inv_ld = (
                 f"  %{utag}_rl64 = zext i32 %{utag}_rloc to i64\n"
                 f"  %{utag}_invp = getelementptr inbounds [{BN} x float], [{BN} x float] addrspace(3)* {sm_invsw}, i64 0, i64 %{utag}_rl64\n"
                 f"  %{utag}_invr = load float, float addrspace(3)* %{utag}_invp, align 4\n"
-            ) if uses_e4m3 else ""
+            ) if uses_blk_sc else ""
             ssa_txt = emit_codec_air_ssa(
                 micro, prefix=f"{utag}_d", tg_lut_bufs=tg_lut_map, target_atom=("i8" if is_i8 else "bf16"),
-                defer_row_scale=is_i8, defer_blk_scale=is_i8, buf_map=buf_map, buf_types=buf_types,
+                defer_row_scale=is_i8, defer_blk_scale=(is_i8 and not uses_blk_sc), buf_map=buf_map, buf_types=buf_types,
                 inv_row_scale_var=inv_var, row_var=f"%{utag}_nrow",
             )
             pack_store = (
@@ -1086,7 +1086,7 @@ def _emit_nax_pipelined_tg_strata(
 
         is_exact_n = (ext_n_v == str(BN)) and ((n_units % nsg) == 0)
         n_unroll = (n_units + nsg - 1) // nsg
-        do_unroll = is_exact_n and (n_unroll <= 32) and (not uses_e4m3) and (not _micro_has_cross_lane_ops(micro)) and (not any(isinstance(op, CombineStrataOp) for op in micro.ops))
+        do_unroll = is_exact_n and (n_unroll <= 32) and (not uses_blk_sc) and (not _micro_has_cross_lane_ops(micro)) and (not any(isinstance(op, CombineStrataOp) for op in micro.ops))
 
         def _emit_tile_decode(ks_v: str, sb_dst: str, tag: str, prev_lbl: str, out_lbl: str) -> str:
             kb0_ir = (f"  %{tag}_kb0 = shl nuw i32 {ks_v}, {sub_sh}\n" if sub_blks > 1 else f"  %{tag}_kb0 = add nuw i32 {ks_v}, 0\n") if ks_v != "0" else f"  %{tag}_kb0 = add nuw i32 0, 0\n"
@@ -1249,7 +1249,7 @@ class AirModuleBuilder:
         mr_strata: Optional[Sequence[Tuple[int, int, str, str, int, int, Optional[int], str]]] = None,
     ) -> AirKernelSpec:
         """Single parametric NAX GEMM transducer: direct HW MMA or software-pipelined ``CodecMicroIR`` TG loader."""
-        from .codec_micro_ir import ScaleApplyOp, compute_apple_nax_sram_layout
+        from .codec_micro_ir import ScaleApplyOp, _micro_needs_i8_blk_scale, compute_apple_nax_sram_layout
 
         pwc = str(publish_wire_codec or "bf16").strip().lower()
         if pwc != "bf16" and not _is_compressed_wire_codec(pwc):
@@ -1320,8 +1320,9 @@ class AirModuleBuilder:
         if (not has_tg_micro) and is_i8 and not is_mr and (k_lo % 64 != 0 or (not pred and (N - n_col_offset) % BN != 0)):
             raise ValueError(f"Unsupported shape K={K}, N={N} off={n_col_offset} for BN={BN}")
 
-        uses_e4m3 = has_tg_micro and is_i8 and any(isinstance(op, ScaleApplyOp) and op.scale_fmt == "e4m3" for _, _, mc, _ in eff_strata for op in mc.ops)
-        gscale_arg = next((f"{wpfx}{sp.name}" for _, _, mc, wpfx in eff_strata for sp in mc.inputs if sp.role == "global_scale"), "w_gscale") if uses_e4m3 else ""
+        uses_e4m3_only = has_tg_micro and is_i8 and any(isinstance(op, ScaleApplyOp) and op.scale_fmt == "e4m3" for _, _, mc, _ in eff_strata for op in mc.ops)
+        uses_e4m3 = has_tg_micro and is_i8 and any(_micro_needs_i8_blk_scale(mc) for _, _, mc, _ in eff_strata)
+        gscale_arg = next((f"{wpfx}{sp.name}" for _, _, mc, wpfx in eff_strata for sp in mc.inputs if sp.role == "global_scale"), "") if uses_e4m3_only else ""
         need_tid = sparse_tiles or (spec_kind is None) or (spec_kind in ("air_dyn", "gemm_i8", "gemm_i8_sc", "air_7b_mixed_tid_u3")) or pub_mode or has_tg_micro
         eff_coop_store = (not pub_mode) and (not is_mr) if use_coop_store is None else (bool(use_coop_store) and not pub_mode and not is_mr)
         sb_elem_b = 1 if is_i8 else 2
@@ -1373,8 +1374,9 @@ class AirModuleBuilder:
                 dyn_args_list.append(("buf_r", w_mty, bnm["W_data"]))
         else:
             for _ks, _kl, micro, wpfx in eff_strata:
+                st_blk_sc = is_i8 and _micro_needs_i8_blk_scale(micro)
                 for sp in micro.inputs:
-                    if sp.is_scalar or (is_i8 and (sp.role == "row_scale" or (sp.role == "scale" and sp.dtype != "u8"))):
+                    if sp.is_scalar or (is_i8 and (sp.role == "row_scale" or (sp.role == "scale" and sp.dtype != "u8" and not st_blk_sc))):
                         continue
                     mty = "i8" if (is_i8 and sp.role == "lut") else _AIR_DT_MAP.get(sp.dtype, ("u8", "i8", 1))[0]
                     dyn_args_list.append(("buf_r", mty, f"{wpfx}{sp.name}"))
@@ -1499,8 +1501,13 @@ class AirModuleBuilder:
         if uses_e4m3:
             sm_decls.append(f"{sm_invsw} = internal addrspace(3) global [{BN} x float] undef, align 16")
             inv_sw_ld = _emit_scale_ld(scales_in_tg, sm_sw, LN, f"%{bnm['sW']}", "%col0_64", "%inv_tz", "%inv_swv", "invsw")
-            extra_init_ir = (
+            inv_num_ir = (
                 f"  %gs_v = load float, float addrspace(1)* %{gscale_arg}, align 4\n  %gs_128 = fmul fast float %gs_v, {_f32_llvm_hex(128.0)}\n"
+                if gscale_arg else
+                f"  %gs_128 = fadd fast float {_f32_llvm_hex(256.0)}, 0.000000e+00\n"
+            )
+            extra_init_ir = (
+                f"{inv_num_ir}"
                 f"  br label %ld_inv_pre\nld_inv_pre:\n  br label %ld_inv_hdr\nld_inv_hdr:\n"
                 f"  %inv_i = phi i32 [ %tid, %ld_inv_pre ], [ %inv_in, %ld_inv ]\n"
                 f"  %inv_ok = icmp ult i32 %inv_i, {ext_n_lo}\n  br i1 %inv_ok, label %ld_inv, label %ld_inv_dn\nld_inv:\n"
