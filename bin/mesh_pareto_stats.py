@@ -49,6 +49,19 @@ TRADEOFF_PROJECTIONS: dict[str, tuple[str, ...]] = {
     "seam_and_overhead": ("gpu_lat_per_item_us", "host_overhead_us", "dispatch_count", "compile_ms"),
 }
 
+REALISTIC_SNR_MIN_DB: float = 20.0
+REALISTIC_SNR_AXES: tuple[str, ...] = (
+    "gpu_lat_per_item_us",
+    "neg_throughput_tf",
+    "neg_bw_util",
+    "neg_pct_bf16_roof",
+    "distortion_mse",
+)
+# Single-sample host-side axes like compile_ms have cov=0; require a larger relative shift to avoid jitter spam.
+DEFAULT_AXIS_MIN_REL_EFFECT: dict[str, float] = {
+    "compile_ms": 0.25,
+}
+
 
 class SplitMix64:
     """Deterministic 64-bit PRNG (zero external dependencies, reproducible across Python versions)."""
@@ -222,6 +235,7 @@ def compare_moment_vectors(
     *,
     alpha: float = 0.05,
     min_rel_effect: float = 0.03,
+    axis_min_rel_effect: Mapping[str, float] | None = None,
 ) -> EllipsoidDiff:
     """Test whether (mu_new, Sigma_new) statistically dominates or regresses vs (mu_old, Sigma_old).
 
@@ -247,11 +261,15 @@ def compare_moment_vectors(
     cov_diff = [[old_m.cov[i][j] - new_m.cov[i][j] for j in range(k)] for i in range(k)]
     loewner_le = is_psd_symmetric(cov_diff, tol=1e-7)
 
+    eff_axis_rel = dict(DEFAULT_AXIS_MIN_REL_EFFECT)
+    if axis_min_rel_effect:
+        eff_axis_rel.update(axis_min_rel_effect)
     reg_axes: list[str] = []
     imp_axes: list[str] = []
     for j, ax in enumerate(new_m.axes):
         scale = max(abs(old_m.mean[j]), abs(new_m.mean[j]), 1e-9)
-        margin = max(z_crit * se_diag[j], min_rel_effect * scale)
+        ax_rel = max(min_rel_effect, float(eff_axis_rel.get(ax, min_rel_effect)))
+        margin = max(z_crit * se_diag[j], ax_rel * scale)
         if dmu[j] > margin:
             reg_axes.append(ax)
         elif dmu[j] < -margin:
@@ -536,7 +554,13 @@ def compare_certificates(
                 e.status == "OK"
                 and e.requested_world_size > 1
                 and e.realized_world_size < e.requested_world_size
-                and not (e.extra.get("dropped_participants") and float(e.extra.get("optimal_subset_speedup", 0.0) or 0.0) >= 1.0)
+                and (
+                    e.realized_world_size <= 1
+                    or not (
+                        e.extra.get("dropped_participants")
+                        and float(e.extra.get("optimal_subset_speedup", 0.0) or 0.0) >= 1.0
+                    )
+                )
             )
         )
     )
@@ -603,6 +627,34 @@ def compare_certificates(
             "front_size_old": float(len(fo)),
         }
 
+    # Realistic-SNR (>= 20 dB) projection so low-SNR ternary peaks cannot mask realistic-SNR regressions
+    ok_n_snr = [e for e in ok_new if e.realized_snr_db >= REALISTIC_SNR_MIN_DB]
+    ok_o_snr = [e for e in ok_old if e.realized_snr_db >= REALISTIC_SNR_MIN_DB]
+    pts_ns = [e.moments.project(REALISTIC_SNR_AXES).mean for e in ok_n_snr]
+    pts_os = [e.moments.project(REALISTIC_SNR_AXES).mean for e in ok_o_snr]
+    fns = [pts_ns[i] for i in pareto_frontier_indices(pts_ns)]
+    fos = [pts_os[i] for i in pareto_frontier_indices(pts_os)]
+    shv_n, shv_o, shv_gain, shv_loss = normalized_hypervolume_diff(fns, fos)
+    seps_add = additive_epsilon_indicator(fns, fos)
+    rpts_ns = [e.moments.project(REALISTIC_SNR_AXES).upper_risk_bound(1.96) for e in ok_n_snr]
+    rpts_os = [e.moments.project(REALISTIC_SNR_AXES).upper_risk_bound(1.96) for e in ok_o_snr]
+    rfns = [rpts_ns[i] for i in pareto_frontier_indices(rpts_ns)]
+    rfos = [rpts_os[i] for i in pareto_frontier_indices(rpts_os)]
+    srhv_n, srhv_o, srhv_gain, srhv_loss = normalized_hypervolume_diff(rfns, rfos)
+    proj_metrics["realistic_snr_ge_20db"] = {
+        "hv_new": round(shv_n, 5),
+        "hv_old": round(shv_o, 5),
+        "hv_gained": round(shv_gain, 5),
+        "hv_lost": round(shv_loss, 5),
+        "hv_risk_new": round(srhv_n, 5),
+        "hv_risk_old": round(srhv_o, 5),
+        "hv_risk_gained": round(srhv_gain, 5),
+        "hv_risk_lost": round(srhv_loss, 5),
+        "eps_add": round(seps_add, 5),
+        "front_size_new": float(len(fns)),
+        "front_size_old": float(len(fos)),
+    }
+
     is_self_diff = (cert_new.git_sha == cert_old.git_sha) and (cert_new.timestamp_utc == cert_old.timestamp_utc)
     if not domain_match:
         overall = "DOMAIN_MISMATCH"
@@ -613,6 +665,7 @@ def compare_certificates(
         or underutil
         or proj_metrics["full_hull"]["hv_lost"] > 0.02
         or proj_metrics["full_hull"]["hv_risk_lost"] > 0.03
+        or proj_metrics["realistic_snr_ge_20db"]["hv_lost"] > 0.02
     ):
         overall = "REGRESSION"
     elif fixed_ids or imp_wits or proj_metrics["full_hull"]["hv_gained"] > 0.005:

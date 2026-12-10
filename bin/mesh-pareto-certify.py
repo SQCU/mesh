@@ -49,6 +49,8 @@ from mesh_pareto_stats import (  # noqa: E402
     KVectorMoments,
     ParetoCertificate,
     ProgramCertEntry,
+    REALISTIC_SNR_AXES,
+    REALISTIC_SNR_MIN_DB,
     SplitMix64,
     TRADEOFF_PROJECTIONS,
     append_certificate,
@@ -58,7 +60,7 @@ from mesh_pareto_stats import (  # noqa: E402
     pareto_frontier_indices,
 )
 
-DOMAIN_SPEC_VERSION = 3
+DOMAIN_SPEC_VERSION = 4
 DEFAULT_ROLLING_SEED = 0x20261208
 DEFAULT_LEDGER_REL = Path("etc/pareto-certificates/ledger.jsonl")
 REMOTE_STAGE_REL = "mesh-pareto-stage"
@@ -183,6 +185,19 @@ FLEET_TARGETS: tuple[PoolTarget, ...] = (
 
 POOL_BY_KEY: dict[tuple[str, str], PoolTarget] = {(t.pool, t.host_id): t for t in FLEET_TARGETS}
 
+# 14 idle cluster worker nodes used for sharded wide-OOD random DAG sweeps (zero extra wall time)
+OOD_SHARD_POOLS: dict[str, tuple[PoolTarget, ...]] = {
+    "tb5_ood": (
+        PoolTarget("tb5_ood", "studio-2", "mdots-Mac-Studio-2-ts", "~/.venv-mesh-uv/bin/python", "m5_ultra", "Mac17,15", 5, (1,), "tb5_rdma", 8.7, 3.0, 8.7, 3.0, 1),
+        PoolTarget("tb5_ood", "studio-3", "mdots-Mac-Studio-3-ts", "~/.venv-mesh-uv/bin/python", "m5_ultra", "Mac17,15", 5, (1,), "tb5_rdma", 8.7, 3.0, 8.7, 3.0, 1),
+        PoolTarget("tb5_ood", "m5ult2", "m5ult2-ts", "~/.venv-mesh-uv/bin/python", "m5_ultra", "Mac17,15", 5, (1,), "tb5_rdma", 8.7, 3.0, 8.7, 3.0, 1),
+    ),
+    "m6_ood": tuple(
+        PoolTarget("m6_ood", f"m6v{i}", f"m6v{i}", "~/.venv-mesh-uv/bin/python", "apple_m6", "Mac18,5", 12, (1,), "tb4_rdma", 4.74, 2.90, 4.74, 2.90, 1)
+        for i in range(2, 13)
+    ),
+}
+
 
 @dataclass(frozen=True)
 class ProgramSpec:
@@ -305,41 +320,65 @@ def generate_certified_domain(
             )
         )
 
-    codec_pool = ("bf16", "fp8_e4m3", "nvfp4", "int4_asym", "lut4_16_had", "mr1x2_i8")
+    rolling_specs = sample_random_dag_specs("rand", rolling_seed, n_rolling)
+    fresh_specs = sample_random_dag_specs("fresh", fresh_seed, n_fresh) if (fresh_seed and n_fresh > 0) else []
+
+    hash_payload = {
+        "domain_spec_version": DOMAIN_SPEC_VERSION,
+        "available_cluster_ranks": int(available_cluster_ranks),
+        "tp_ladder": list(eff_ladder),
+        "rolling_seed": int(rolling_seed),
+        "programs": [p.to_canonical_dict() for p in (*ref_specs, *rolling_specs)],
+    }
+    domain_hash = hashlib.sha256(json.dumps(hash_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()[:24]
+    return [*ref_specs, *rolling_specs, *fresh_specs], domain_hash
+
+
+def sample_random_dag_specs(
+    prefix: str,
+    seed: int,
+    count: int,
+    *,
+    offset: int = 0,
+    include_auto: bool = False,
+) -> list[ProgramSpec]:
+    codec_pool = ("bf16", "fp8_e4m3", "nvfp4", "int4_asym", "lut4_16_had", "mr1x2_i8") + (("auto",) if include_auto else ())
     topo_pool = ("chain", "rms_linear", "res_diamond", "gated_branch", "norm_lin_chain")
     m_pool = (1, 17, 32, 64, 65, 128, 256, 512)
     d_pool = (256, 512, 1024, 1536)
     h_pool = (512, 1024, 2048)
     act_pool = ("silu", "gelu", "relu")
 
-    def _sample_random_specs(prefix: str, seed: int, count: int) -> list[ProgramSpec]:
-        rng = SplitMix64(seed)
-        out: list[ProgramSpec] = []
-        for idx in range(count):
-            topo = str(rng.choice(topo_pool))
-            m = int(rng.choice(m_pool))
-            d_in = int(rng.choice(d_pool))
-            d_out = d_in if topo in ("res_diamond",) else int(rng.choice(d_pool))
-            d_hid = int(rng.choice(h_pool))
-            act = str(rng.choice(act_pool))
-            if topo == "chain":
-                depth = rng.randint(2, 3)
-                codecs = tuple(str(rng.choice(codec_pool)) for _ in range(depth))
-            elif topo == "rms_linear":
-                depth = 1
-                codecs = (str(rng.choice(codec_pool)),)
-            elif topo == "res_diamond":
-                depth = 2
-                codecs = (str(rng.choice(codec_pool)), str(rng.choice(codec_pool)))
-            elif topo == "gated_branch":
-                depth = 3
-                codecs = (str(rng.choice(codec_pool)), str(rng.choice(codec_pool)), str(rng.choice(codec_pool)))
-            else:  # norm_lin_chain
-                depth = 2
-                codecs = (str(rng.choice(codec_pool)), str(rng.choice(codec_pool)))
+    rng = SplitMix64(seed)
+    out: list[ProgramSpec] = []
+    total = offset + count
+    for idx in range(total):
+        topo = str(rng.choice(topo_pool))
+        m = int(rng.choice(m_pool))
+        d_in = int(rng.choice(d_pool))
+        d_out = d_in if topo in ("res_diamond",) else int(rng.choice(d_pool))
+        d_hid = int(rng.choice(h_pool))
+        act = str(rng.choice(act_pool))
+        if topo == "chain":
+            depth = rng.randint(2, 3)
+            codecs = tuple(str(rng.choice(codec_pool)) for _ in range(depth))
+        elif topo == "rms_linear":
+            depth = 1
+            codecs = (str(rng.choice(codec_pool)),)
+        elif topo == "res_diamond":
+            depth = 2
+            codecs = (str(rng.choice(codec_pool)), str(rng.choice(codec_pool)))
+        elif topo == "gated_branch":
+            depth = 3
+            codecs = (str(rng.choice(codec_pool)), str(rng.choice(codec_pool)), str(rng.choice(codec_pool)))
+        else:  # norm_lin_chain
+            depth = 2
+            codecs = (str(rng.choice(codec_pool)), str(rng.choice(codec_pool)))
+        if idx >= offset:
+            pid = f"{prefix}_{idx:03d}" if total >= 100 else f"{prefix}_{idx:02d}"
             out.append(
                 ProgramSpec(
-                    program_id=f"{prefix}_{idx:02d}",
+                    program_id=pid,
                     is_reference=False,
                     topology=topo,
                     m=m,
@@ -353,20 +392,28 @@ def generate_certified_domain(
                     pin_interior_bf16=True,
                 )
             )
-        return out
+    return out
 
-    rolling_specs = _sample_random_specs("rand", rolling_seed, n_rolling)
-    fresh_specs = _sample_random_specs("fresh", fresh_seed, n_fresh) if (fresh_seed and n_fresh > 0) else []
 
+def generate_ood_shard_domain(
+    *,
+    pool: str,
+    seed: int,
+    total_count: int,
+    offset: int,
+    count: int,
+) -> tuple[list[ProgramSpec], str]:
+    """Generate a disjoint slice of a sharded OOD random-DAG bank and its full-bank domain hash."""
+    all_specs = sample_random_dag_specs("ood", seed, total_count, offset=0, include_auto=True)
     hash_payload = {
         "domain_spec_version": DOMAIN_SPEC_VERSION,
-        "available_cluster_ranks": int(available_cluster_ranks),
-        "tp_ladder": list(eff_ladder),
-        "rolling_seed": int(rolling_seed),
-        "programs": [p.to_canonical_dict() for p in (*ref_specs, *rolling_specs)],
+        "ood_pool": pool,
+        "ood_seed": int(seed),
+        "ood_total": int(total_count),
+        "programs": [p.to_canonical_dict() for p in all_specs],
     }
     domain_hash = hashlib.sha256(json.dumps(hash_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()[:24]
-    return [*ref_specs, *rolling_specs, *fresh_specs], domain_hash
+    return all_specs[offset : offset + count], domain_hash
 
 
 def _resolve_codec_expr(name: str) -> Any:
@@ -1018,16 +1065,20 @@ def _certify_single_program(
             else:
                 realized_w = 0
 
-        # For W > 1 TP programs, we execute the real compiled local compute shard(s) on silicon
-        # (and concurrently on BOTH GPUs on 2-GPU SM120 workstations!).
+        # For W > 1 TP programs, execute the ACTUAL shard size for realized_w (never credit req_w FLOPs when
+        # participants were dropped to realized_w < req_w!).
+        eff_w = max(1, realized_w)
+        compute_local_flops = local_flops
+        compute_local_wbytes = local_wbytes
         if req_w > 1:
-            compute_ir, compute_wc, compute_params, compute_x, compute_ref, compute_pins, _, _ = _build_ir_and_reference(
+            k_exec = max(64, ((spec.d_in // eff_w) // 64) * 64)
+            compute_ir, compute_wc, compute_params, compute_x, compute_ref, compute_pins, compute_local_flops, compute_local_wbytes = _build_ir_and_reference(
                 ProgramSpec(
                     program_id=spec.program_id + "_local",
                     is_reference=spec.is_reference,
                     topology="linear",
                     m=spec.m,
-                    d_in=max(64, spec.d_in // req_w),
+                    d_in=k_exec,
                     d_out=spec.d_out,
                     d_hidden=spec.d_hidden,
                     depth=1,
@@ -1092,7 +1143,7 @@ def _certify_single_program(
             from mesh_compiler.sm120_backend import CompiledSM120MeshGraph
 
             n_devs = torch.cuda.device_count()
-            active_devs = [0, 1] if (req_w >= 2 and n_devs >= 2) else [0]
+            active_devs = [0, 1] if (eff_w >= 2 and n_devs >= 2) else [0]
             live_multi_gpu_ranks = len(active_devs)
 
             exes: list[Any] = []
@@ -1203,18 +1254,18 @@ def _certify_single_program(
                     except Exception:
                         pass
 
-        # Compute full-problem physical metrics per trial -> 12-vector samples
-        eff_flops = local_flops * float(req_w) if spec.topology == "tp_linear" else local_flops
+        # Compute honest physical metrics per trial -> 12-vector samples (credit strictly realized_w, never dropped req_w!)
+        eff_flops = compute_local_flops * float(eff_w) if spec.topology == "tp_linear" else local_flops
         eff_act_bytes = float(spec.m * (spec.d_in + spec.d_out) * 2)
-        eff_wbytes = local_wbytes * float(req_w) if spec.topology == "tp_linear" else local_wbytes
+        eff_wbytes = compute_local_wbytes * float(eff_w) if spec.topology == "tp_linear" else local_wbytes
         eff_bytes = eff_wbytes + eff_act_bytes
-        eff_peak_bw_gbs = peak_dram_bw_gbs * float(max(1, realized_w))
-        eff_peak_bf16_tf = peak_bf16_tf * float(max(1, realized_w))
+        eff_peak_bw_gbs = peak_dram_bw_gbs * float(eff_w)
+        eff_peak_bf16_tf = peak_bf16_tf * float(eff_w)
         distortion_mse = 10.0 ** (-snr_db / 10.0)
         hw_util_frac = (float(realized_w) / float(req_w)) if req_w > 1 else 1.0
 
         # Effective storage bits/elem across weights + solved intermediate edges
-        total_w_elems = max(1.0, sum(float(t.numel()) for t in params_cpu.values()) * (float(req_w) if spec.topology == "tp_linear" else 1.0))
+        total_w_elems = max(1.0, sum(float(t.numel()) for t in compute_params.values()) * (float(eff_w) if spec.topology == "tp_linear" else 1.0))
         solved_edge_bytes = 0.0
         solved_edge_elems = 0.0
         for ename, edge in (getattr(compute_solved, "edges", None) or {}).items():
@@ -1238,7 +1289,9 @@ def _certify_single_program(
             pct_bf16_roof = throughput_tf / max(eff_peak_bf16_tf, 1e-6)
             flops_per_byte = eff_flops / max(eff_bytes, 1.0)
             if spec.topology == "tp_linear" and tp_w1_median_us is not None and tp_w1_median_us > 0.0:
-                tp_scaling = tp_w1_median_us / max(g_us, 1e-6)
+                tp_scaling = (tp_w1_median_us / max(g_us, 1e-6)) * (float(eff_w) / float(max(1, req_w)))
+            elif spec.topology == "tp_linear":
+                tp_scaling = float(eff_w) / float(max(1, req_w))
             else:
                 tp_scaling = 1.0
             exposed_comm_frac = (c_us / max(g_us, 1e-6)) if req_w > 1 else 0.0
@@ -1349,6 +1402,8 @@ def _summarize_certificate(entries: Sequence[ProgramCertEntry], available_ranks:
     idx_bwu = DEFAULT_AXES.index("neg_bw_util")
     idx_roof = DEFAULT_AXES.index("neg_pct_bf16_roof")
     peak_tf = max((-e.moments.mean[idx_tf] for e in ok), default=0.0)
+    ok_snr20 = [e for e in ok if e.realized_snr_db >= REALISTIC_SNR_MIN_DB]
+    peak_tf_snr20 = max((-e.moments.mean[idx_tf] for e in ok_snr20), default=0.0)
     peak_pct_bf16 = max((-e.moments.mean[idx_roof] for e in ok), default=0.0)
     peak_bw_util = max((-e.moments.mean[idx_bwu] for e in ok), default=0.0)
     bws = sorted(-e.moments.mean[idx_bwu] for e in ok)
@@ -1361,6 +1416,10 @@ def _summarize_certificate(entries: Sequence[ProgramCertEntry], available_ranks:
         front = [pts[i] for i in pareto_frontier_indices(pts)]
         hv, _, _, _ = normalized_hypervolume_diff(front, front, n_samples=4096)
         proj_hvs[pname] = round(hv, 5)
+    pts_s20 = [e.moments.project(REALISTIC_SNR_AXES).mean for e in ok_snr20]
+    front_s20 = [pts_s20[i] for i in pareto_frontier_indices(pts_s20)]
+    hv_s20, _, _, _ = normalized_hypervolume_diff(front_s20, front_s20, n_samples=4096)
+    proj_hvs["realistic_snr_ge_20db"] = round(hv_s20, 5)
     return {
         "total_programs": len(entries),
         "ok_programs": len(ok),
@@ -1371,6 +1430,7 @@ def _summarize_certificate(entries: Sequence[ProgramCertEntry], available_ranks:
         "available_cluster_ranks": available_ranks,
         "cluster_tp_coverage_frac": round(float(max_realized_w) / float(max(1, available_ranks)), 4),
         "peak_tflops": round(peak_tf, 3),
+        "peak_tflops_snr20": round(peak_tf_snr20, 3),
         "peak_pct_bf16_roof": round(peak_pct_bf16 * 100.0, 2),
         "peak_bw_util": round(peak_bw_util, 4),
         "median_bw_util": round(med_bw_util, 4),
@@ -1432,14 +1492,24 @@ def cmd_certify(args: argparse.Namespace) -> int:
     fresh_seed = int(hashlib.sha256(f"{git_sha}:{day_key}:{args.pool}".encode("utf-8")).hexdigest()[:16], 16)
     tp_ladder = tuple(int(x) for x in args.tp_ladder.split(",") if x.strip()) if args.tp_ladder else default_tp_ladder_for_ranks(args.cluster_ranks)
 
-    specs, domain_hash = generate_certified_domain(
-        available_cluster_ranks=args.cluster_ranks,
-        tp_ladder=tp_ladder,
-        rolling_seed=args.rolling_seed,
-        fresh_seed=fresh_seed,
-        n_rolling=args.n_rolling,
-        n_fresh=args.n_fresh,
-    )
+    if getattr(args, "ood_only", False):
+        ood_seed = int(args.ood_seed) if args.ood_seed else int(args.rolling_seed) ^ 0x00D5EEED
+        specs, domain_hash = generate_ood_shard_domain(
+            pool=args.pool,
+            seed=ood_seed,
+            total_count=int(args.ood_total or args.ood_count),
+            offset=int(args.ood_offset),
+            count=int(args.ood_count),
+        )
+    else:
+        specs, domain_hash = generate_certified_domain(
+            available_cluster_ranks=args.cluster_ranks,
+            tp_ladder=tp_ladder,
+            rolling_seed=args.rolling_seed,
+            fresh_seed=fresh_seed,
+            n_rolling=args.n_rolling,
+            n_fresh=args.n_fresh,
+        )
 
     entries: list[ProgramCertEntry] = []
     tp_w1_median_us: float | None = None
@@ -1624,6 +1694,7 @@ def _run_target_cert(
     n_fresh: int,
     rolling_seed: int,
     verbose: bool,
+    extra_flags: Sequence[str] = (),
 ) -> tuple[PoolTarget, ParetoCertificate | None, str]:
     tp_str = ",".join(str(w) for w in target.tp_ladder)
     common_flags = [
@@ -1645,6 +1716,7 @@ def _run_target_cert(
         "--rolling-seed", str(rolling_seed),
         "--git-sha", git_sha,
         "--parent-sha", parent_sha,
+        *extra_flags,
     ]
     if git_dirty:
         common_flags.append("--git-dirty")
@@ -1745,8 +1817,8 @@ def cmd_fleet(args: argparse.Namespace) -> int:
                     print(
                         f"  [OK]   {cert.pool:5s} {cert.host_id:15s} sku={cert.node_sku:13s} "
                         f"ok={s['ok_programs']}/{s['total_programs']} TP={s['max_realized_world_size']}/{s['available_cluster_ranks']} "
-                        f"peak={s['peak_tflops']:.2f}TF ({s['peak_pct_bf16_roof']:.0f}%BF16) medBWu={s['median_bw_util']:.3f} "
-                        f"host={s['median_host_overhead_us']:.0f}us hull={len(cert.hull_program_ids)} dom={cert.domain_spec_hash[:12]}"
+                        f"peak={s['peak_tflops']:.2f}TF(>=20dB:{s.get('peak_tflops_snr20', 0):.1f}TF,{s['peak_pct_bf16_roof']:.0f}%BF16) "
+                        f"medBWu={s['median_bw_util']:.3f} host={s['median_host_overhead_us']:.0f}us hull={len(cert.hull_program_ids)} dom={cert.domain_spec_hash[:12]}"
                     )
     finally:
         if local_stage.exists():
@@ -1763,6 +1835,126 @@ def cmd_fleet(args: argparse.Namespace) -> int:
             print(f"  - {msg}", file=sys.stderr)
         return 1
     return 0
+
+
+def cmd_ood_sweep(args: argparse.Namespace) -> int:
+    """Fan out a wide unseen random-DAG sweep in parallel across the 14 idle cluster nodes."""
+    repo_root = Path(args.repo).resolve()
+    ledger_path = Path(args.ledger) if args.ledger else (repo_root / DEFAULT_LEDGER_REL)
+    want_pools = [p.strip().lower() for p in args.ood_pools.split(",") if p.strip()]
+    git_sha, parent_sha, git_dirty = _git_metadata(repo_root, args.git_rev)
+    local_stage = Path.home() / f".cache/mesh/pareto-ood-stage-{os.getpid()}"
+    per_node = max(1, int(args.per_node))
+    ood_seed = int(args.ood_seed) if args.ood_seed else (int(args.rolling_seed) ^ 0x00D5EEED)
+
+    jobs: list[tuple[str, PoolTarget, int, int, int]] = []
+    for pname in want_pools:
+        workers = OOD_SHARD_POOLS.get(pname)
+        if not workers:
+            print(f"Unknown OOD shard pool {pname!r}; expected one of {sorted(OOD_SHARD_POOLS)}", file=sys.stderr)
+            return 2
+        total_cnt = len(workers) * per_node
+        for w_idx, tgt in enumerate(workers):
+            jobs.append((pname, tgt, total_cnt, w_idx * per_node, per_node))
+
+    print(
+        f"Running sharded wide-OOD sweep for rev={args.git_rev} (sha={git_sha[:10]}, dirty={git_dirty}) "
+        f"across {len(jobs)} idle cluster nodes ({per_node} DAGs/node = {len(jobs) * per_node} unseen DAGs)..."
+    )
+    by_pool: dict[str, list[ParetoCertificate]] = {p: [] for p in want_pools}
+    failures: list[str] = []
+    try:
+        _prepare_stage_dir(repo_root, local_stage, args.git_rev)
+        with ThreadPoolExecutor(max_workers=len(jobs)) as pool_exec:
+            futs = {}
+            for pname, tgt, total_cnt, off, cnt in jobs:
+                ex_flags = [
+                    "--ood-only",
+                    "--ood-seed", str(ood_seed),
+                    "--ood-total", str(total_cnt),
+                    "--ood-offset", str(off),
+                    "--ood-count", str(cnt),
+                ]
+                futs[
+                    pool_exec.submit(
+                        _run_target_cert,
+                        tgt,
+                        local_stage=local_stage,
+                        git_sha=git_sha,
+                        parent_sha=parent_sha,
+                        git_dirty=git_dirty,
+                        trials=args.trials,
+                        n_rolling=0,
+                        n_fresh=0,
+                        rolling_seed=args.rolling_seed,
+                        verbose=args.verbose,
+                        extra_flags=ex_flags,
+                    )
+                ] = (pname, tgt)
+            for fut in as_completed(futs):
+                pname, tgt = futs[fut]
+                _t, cert, logs = fut.result()
+                if args.verbose and logs:
+                    sys.stderr.write(logs)
+                if cert is None:
+                    failures.append(f"{pname}/{tgt.host_id}: {logs}")
+                    print(f"  [FAIL] {pname:7s} {tgt.host_id:12s} -> {logs}", file=sys.stderr)
+                else:
+                    by_pool[pname].append(cert)
+                    s = cert.summary
+                    print(
+                        f"  [SHARD] {pname:7s} {tgt.host_id:12s} ok={s['ok_programs']}/{s['total_programs']} "
+                        f"peak={s['peak_tflops']:.2f}TF (>=20dB:{s.get('peak_tflops_snr20', 0):.1f}TF)"
+                    )
+    finally:
+        if local_stage.exists():
+            shutil.rmtree(local_stage, ignore_errors=True)
+
+    # Aggregate each pool's sharded worker outputs into ONE pool-level OOD ParetoCertificate
+    emitted = 0
+    for pname in want_pools:
+        shard_certs = by_pool.get(pname, [])
+        if not shard_certs:
+            continue
+        shard_certs.sort(key=lambda c: c.host_id)
+        all_entries: list[ProgramCertEntry] = []
+        for sc in shard_certs:
+            all_entries.extend(sc.entries)
+        all_entries.sort(key=lambda e: e.program_id)
+        ok_entries = [e for e in all_entries if e.status == "OK"]
+        hull_ids = tuple(ok_entries[i].program_id for i in pareto_frontier_indices([e.moments.mean for e in ok_entries]))
+        agg_summary = _summarize_certificate(all_entries, shard_certs[0].available_cluster_ranks)
+        agg_summary["shard_hosts"] = [sc.host_id for sc in shard_certs]
+        agg_host = f"{shard_certs[0].host_id}..{shard_certs[-1].host_id}({len(shard_certs)}x)"
+        agg_cert = ParetoCertificate(
+            schema_version=CERT_SCHEMA_VERSION,
+            git_sha=git_sha,
+            parent_sha=parent_sha,
+            git_dirty=git_dirty,
+            timestamp_utc=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            host_id=agg_host,
+            pool=pname,
+            hw_model=shard_certs[0].hw_model,
+            node_sku=shard_certs[0].node_sku,
+            gpu_count=len(shard_certs),
+            available_cluster_ranks=shard_certs[0].available_cluster_ranks,
+            domain_spec_hash=shard_certs[0].domain_spec_hash,
+            rolling_seed=ood_seed,
+            fresh_seed=0,
+            entries=tuple(all_entries),
+            hull_program_ids=hull_ids,
+            summary=agg_summary,
+        )
+        append_certificate(ledger_path, agg_cert)
+        emitted += 1
+        print(
+            f"  [AGG]  {pname:7s} {agg_host:22s} ok={agg_summary['ok_programs']}/{agg_summary['total_programs']} "
+            f"peak={agg_summary['peak_tflops']:.2f}TF (>=20dB:{agg_summary['peak_tflops_snr20']:.1f}TF) "
+            f"HV_full={agg_summary['projection_hv_self']['full_hull']:.4f} HV_s20={agg_summary['projection_hv_self']['realistic_snr_ge_20db']:.4f} "
+            f"dom={agg_cert.domain_spec_hash[:12]}"
+        )
+    print(f"Appended {emitted} aggregated wide-OOD certificates to {ledger_path}")
+    return 1 if failures else 0
 
 
 def cmd_compare(args: argparse.Namespace) -> int:
@@ -1808,13 +2000,14 @@ def cmd_compare(args: argparse.Namespace) -> int:
         rd = rep.projection_metrics["rate_distortion"]
         tp = rep.projection_metrics["tp_scaling"]
         sm = rep.projection_metrics["seam_and_overhead"]
+        s20 = rep.projection_metrics.get("realistic_snr_ge_20db", {"hv_lost": 0.0})
         print(
-            f"[{tag:15s}] {rep.pool:5s}/{rep.host_id:15s} "
+            f"[{tag:15s}] {rep.pool:7s}/{rep.host_id:18s} "
             f"{rep.old_sha[:8]} -> {rep.new_sha[:8]} | dom={rep.domain_hash_match} | "
             f"fib(D/E/I/R)={rep.fiber_verdicts['DOMINATES']}/{rep.fiber_verdicts['EQUIVALENT_NOISE']}/"
             f"{rep.fiber_verdicts['INCOMPARABLE_REGRESSED']}/{rep.fiber_verdicts['REGRESSED']} | "
             f"HV_full(g={fh['hv_gained']:.4f},l={fh['hv_lost']:.4f},rl={fh['hv_risk_lost']:.4f},eps={fh['eps_add']:+.3f}) "
-            f"rd_l={rd['hv_lost']:.4f} tp_l={tp['hv_lost']:.4f} seam_l={sm['hv_lost']:.4f}"
+            f"s20_l={s20['hv_lost']:.4f} rd_l={rd['hv_lost']:.4f} tp_l={tp['hv_lost']:.4f} seam_l={sm['hv_lost']:.4f}"
         )
         if rep.missing_program_ids:
             print(f"    missing_programs:      {list(rep.missing_program_ids)}")
@@ -1840,7 +2033,7 @@ def cmd_history(args: argparse.Namespace) -> int:
     if not certs:
         print(f"No certificates in {ledger_path}")
         return 0
-    hdr = f"{'TIMESTAMP':20s} {'SHA':9s} {'POOL':5s} {'HOST':15s} {'SKU':13s} {'OK':6s} {'TP':5s} {'PEAK_TF':8s} {'%BF16':6s} {'MED_BWU':7s} {'HOST_US':7s} {'HV_FULL':7s} {'DOM_HASH':12s}"
+    hdr = f"{'TIMESTAMP':20s} {'SHA':9s} {'POOL':7s} {'HOST':22s} {'SKU':13s} {'OK':7s} {'TP':5s} {'PEAK_TF':8s} {'SNR20TF':8s} {'%BF16':6s} {'MED_BWU':7s} {'HOST_US':7s} {'HV_FULL':7s} {'DOM_HASH':12s}"
     print(hdr)
     print("-" * len(hdr))
     for c in certs:
@@ -1848,10 +2041,11 @@ def cmd_history(args: argparse.Namespace) -> int:
         hv = (s.get("projection_hv_self") or {}).get("full_hull", 0.0)
         ok_s = f"{s.get('ok_programs', 0)}/{s.get('total_programs', 0)}"
         tp_s = f"{s.get('max_realized_world_size', 1)}/{c.available_cluster_ranks}"
+        s20_tf = float(s.get("peak_tflops_snr20", 0.0))
         print(
             f"{c.timestamp_utc:20s} {c.git_sha[:8] + ('*' if c.git_dirty else ' '):9s} "
-            f"{c.pool:5s} {c.host_id:15s} {c.node_sku:13s} {ok_s:6s} {tp_s:5s} "
-            f"{float(s.get('peak_tflops', 0.0)):8.2f} {float(s.get('peak_pct_bf16_roof', 0.0)):5.1f}% "
+            f"{c.pool:7s} {c.host_id:22s} {c.node_sku:13s} {ok_s:7s} {tp_s:5s} "
+            f"{float(s.get('peak_tflops', 0.0)):8.2f} {s20_tf:8.2f} {float(s.get('peak_pct_bf16_roof', 0.0)):5.1f}% "
             f"{float(s.get('median_bw_util', 0.0)):7.3f} {float(s.get('median_host_overhead_us', 0.0)):7.1f} "
             f"{float(hv):7.4f} {c.domain_spec_hash[:12]:12s}"
         )
@@ -1881,6 +2075,11 @@ def build_parser() -> argparse.ArgumentParser:
     pc.add_argument("--git-sha", default="unknown")
     pc.add_argument("--parent-sha", default="")
     pc.add_argument("--git-dirty", action="store_true")
+    pc.add_argument("--ood-only", action="store_true")
+    pc.add_argument("--ood-seed", type=int, default=0)
+    pc.add_argument("--ood-total", type=int, default=0)
+    pc.add_argument("--ood-offset", type=int, default=0)
+    pc.add_argument("--ood-count", type=int, default=8)
     pc.add_argument("--out", default="")
     pc.add_argument("--ledger", default="")
     pc.add_argument("--verbose", action="store_true")
@@ -1898,6 +2097,18 @@ def build_parser() -> argparse.ArgumentParser:
     pf.add_argument("--rolling-seed", type=int, default=DEFAULT_ROLLING_SEED)
     pf.add_argument("--verbose", action="store_true")
     pf.set_defaults(func=cmd_fleet)
+
+    po = sub.add_parser("ood-sweep", help="Fan out wide-OOD random DAG sweep across the 14 idle cluster nodes")
+    po.add_argument("--repo", default=str(_BIN_DIR.parent))
+    po.add_argument("--ood-pools", default="tb5_ood,m6_ood")
+    po.add_argument("--per-node", type=int, default=8, help="Unseen random DAGs per idle worker node")
+    po.add_argument("--ood-seed", type=int, default=0)
+    po.add_argument("--git-rev", default="HEAD", help="Git revision to certify")
+    po.add_argument("--ledger", default="")
+    po.add_argument("--trials", type=int, default=6)
+    po.add_argument("--rolling-seed", type=int, default=DEFAULT_ROLLING_SEED)
+    po.add_argument("--verbose", action="store_true")
+    po.set_defaults(func=cmd_ood_sweep)
 
     pd = sub.add_parser("compare", help="Compare two commit certificates via (mu, Sigma) Pareto set dominance")
     pd.add_argument("--repo", default=str(_BIN_DIR.parent))
