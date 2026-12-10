@@ -799,9 +799,9 @@ def _entry_from_dist_results(
                 compile_ms,
                 dist_mse,
             ])
-        moments = KVectorMoments.from_samples(DEFAULT_AXES, samples)
+        moments = KVectorMoments.from_samples(samples, DEFAULT_AXES)
     else:
-        moments = KVectorMoments.from_samples(DEFAULT_AXES, [[0.0] * len(DEFAULT_AXES)])
+        moments = KVectorMoments.from_samples([[0.0] * len(DEFAULT_AXES)], DEFAULT_AXES)
 
     err_msg = error_override or "; ".join(str(r.get("error")) for r in ranks if r.get("error"))
     return ProgramCertEntry(
