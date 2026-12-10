@@ -2,11 +2,50 @@
 #import <Metal/Metal.h>
 #import <Foundation/Foundation.h>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <mutex>
 #include <vector>
+
+static inline int64_t mesh_wait_timeout_ms() {
+    static const int64_t kMs = []() -> int64_t {
+        const char *env = std::getenv("MESH_METAL_WAIT_TIMEOUT_MS");
+        if (env && env[0] != '\0') {
+            long long v = std::atoll(env);
+            if (v >= 100 && v <= 600000) return static_cast<int64_t>(v);
+        }
+        return 10000;
+    }();
+    return kMs;
+}
+
+static inline bool wait_atomic_ge_bounded(
+    std::atomic<uint32_t> *p,
+    uint32_t target,
+    int64_t timeout_ms,
+    std::atomic<uint32_t> *abort_on_half_p = nullptr
+) {
+    const auto t0 = std::chrono::steady_clock::now();
+    uint32_t spins = 0;
+    bool signaled_abort = false;
+    while (p->load(std::memory_order_acquire) < target) {
+        if ((++spins & 4095u) == 0u) {
+            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t0
+            ).count();
+            if (abort_on_half_p && !signaled_abort && ms >= (timeout_ms / 4)) {
+                abort_on_half_p->store(2u, std::memory_order_release);
+                signaled_abort = true;
+            }
+            if (ms >= timeout_ms) return false;
+        }
+        __asm__ volatile("yield");
+    }
+    return true;
+}
 
 enum MeshMetalTransport {
     MESH_MTL_TRANSPORT_PERSISTENT_ICB        = 0,
@@ -397,9 +436,7 @@ static void icb_drain_parked(MeshMetalGraph *g) {
     g->icb_ctrl_ptr->store(1u, std::memory_order_release);
     g->icb_go_ptr->store(0xFFFFFFFFu, std::memory_order_release);
     uint32_t target = g->icb_last_cb_id;
-    while (g->icb_cb_done_ptr->load(std::memory_order_acquire) < target) {
-        __asm__ volatile("yield");
-    }
+    (void)wait_atomic_ge_bounded(g->icb_cb_done_ptr, target, 5000);
     g->icb_live = false;
     g->icb_next_queued = false;
     g->icb_pos = 0;
@@ -442,9 +479,7 @@ static inline void icb_trigger_slot(MeshMetalGraph *g, uint32_t seq, uint32_t lo
     if (!g->icb_next_queued && g->icb_pos >= (g->icb_win >> 1)) {
         int nxt = g->icb_active_cb ^ 1;
         uint32_t prev_id = g->icb_cb_id[nxt];
-        while (g->icb_cb_done_ptr->load(std::memory_order_acquire) < prev_id) {
-            __asm__ volatile("yield");
-        }
+        (void)wait_atomic_ge_bounded(g->icb_cb_done_ptr, prev_id, mesh_wait_timeout_ms());
         icb_submit_window_cb(g, nxt);
         g->icb_next_queued = true;
     }
@@ -457,6 +492,10 @@ static int icb_wait_impl(MeshMetalGraph *g, uint32_t seq, int g_slot) {
     (void)g_slot;
     auto *fp = g->done_flag_ptr;
     auto *cp = g->icb_ctrl_ptr;
+    const auto t0 = std::chrono::steady_clock::now();
+    const int64_t timeout_ms = mesh_wait_timeout_ms();
+    uint32_t spins = 0;
+    int replays = 0;
     while (true) {
         if (fp->load(std::memory_order_acquire) >= seq) {
             while (!g->icb_inflight.empty() && g->icb_inflight.front().seq <= seq) {
@@ -465,6 +504,10 @@ static int icb_wait_impl(MeshMetalGraph *g, uint32_t seq, int g_slot) {
             return 0;
         }
         if (cp->load(std::memory_order_acquire) != 0) {
+            if (++replays > 3) {
+                icb_drain_parked(g);
+                return -5;
+            }
             uint32_t done_so_far = fp->load(std::memory_order_acquire);
             icb_drain_parked(g);
             icb_arm_fresh(g, done_so_far);
@@ -472,6 +515,15 @@ static int icb_wait_impl(MeshMetalGraph *g, uint32_t seq, int g_slot) {
                 if (ps.seq > done_so_far) {
                     icb_trigger_slot(g, ps.seq, ps.loc, ps.len);
                 }
+            }
+        }
+        if ((++spins & 4095u) == 0u) {
+            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t0
+            ).count();
+            if (ms >= timeout_ms) {
+                icb_drain_parked(g);
+                return -5;
             }
         }
         __asm__ volatile("yield");
@@ -560,9 +612,7 @@ static void mega_drain_parked(MeshMetalGraph *g) {
     if (!g->mega_live) return;
     g->mega_ctrl_ptr[0].store(0xFFFFFFFFu, std::memory_order_release);
     uint32_t target = g->mega_cb_epoch;
-    while (g->mega_ctrl_ptr[192].load(std::memory_order_acquire) < target) {
-        __asm__ volatile("yield");
-    }
+    (void)wait_atomic_ge_bounded(&g->mega_ctrl_ptr[192], target, 5000, &g->mega_ctrl_ptr[416]);
     g->mega_live = false;
     release_active_resident_if_self(g);
 }
@@ -573,9 +623,7 @@ static void mega_arm_fresh(MeshMetalGraph *g) {
         uint32_t prev_ep = g->mega_cb_epoch;
         if (g->mega_ctrl_ptr[192].load(std::memory_order_acquire) < prev_ep) {
             g->mega_ctrl_ptr[0].store(0xFFFFFFFFu, std::memory_order_release);
-            while (g->mega_ctrl_ptr[192].load(std::memory_order_acquire) < prev_ep) {
-                __asm__ volatile("yield");
-            }
+            (void)wait_atomic_ge_bounded(&g->mega_ctrl_ptr[192], prev_ep, 5000, &g->mega_ctrl_ptr[416]);
         }
         g->mega_live = false;
     }
@@ -616,6 +664,10 @@ static inline uint32_t mega_ring_step(MeshMetalGraph *g, int slot_val) {
 
 static int mega_wait_impl(MeshMetalGraph *g, uint32_t seq, int g_slot) {
     (void)g_slot;
+    const auto t0 = std::chrono::steady_clock::now();
+    const int64_t timeout_ms = mesh_wait_timeout_ms();
+    uint32_t spins = 0;
+    int replays = 0;
     while (true) {
         if (g->mega_ctrl_ptr[32].load(std::memory_order_acquire) >= seq) {
             while (!g->mega_inflight.empty() && g->mega_inflight.front().first <= seq) {
@@ -623,7 +675,22 @@ static int mega_wait_impl(MeshMetalGraph *g, uint32_t seq, int g_slot) {
             }
             return 0;
         }
+        if (g->mega_ctrl_ptr[416].load(std::memory_order_acquire) != 0u) {
+            g->mega_inflight.clear();
+            mega_drain_parked(g);
+            return -4;
+        }
         if (g->mega_ctrl_ptr[192].load(std::memory_order_acquire) >= g->mega_cb_epoch) {
+            if (g->mega_ctrl_ptr[416].load(std::memory_order_acquire) != 0u) {
+                g->mega_inflight.clear();
+                g->mega_live = false;
+                return -4;
+            }
+            if (++replays > 3) {
+                g->mega_inflight.clear();
+                g->mega_live = false;
+                return -5;
+            }
             uint32_t done_so_far = g->mega_ctrl_ptr[32].load(std::memory_order_acquire);
             std::vector<int> replay_slots;
             for (const auto &pr : g->mega_inflight) {
@@ -638,6 +705,17 @@ static int mega_wait_impl(MeshMetalGraph *g, uint32_t seq, int g_slot) {
             }
             if (replay_slots.empty()) return 0;
             seq = new_last;
+        }
+        if ((++spins & 4095u) == 0u) {
+            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t0
+            ).count();
+            if (ms >= timeout_ms) {
+                g->mega_ctrl_ptr[416].store(2u, std::memory_order_release);
+                g->mega_inflight.clear();
+                mega_drain_parked(g);
+                return -5;
+            }
         }
         __asm__ volatile("yield");
     }
@@ -686,12 +764,38 @@ static int mega_run_sync_impl(
         }
     }
     uint32_t seq = mega_ring_step(g, slot_val);
+    const auto t0 = std::chrono::steady_clock::now();
+    const int64_t timeout_ms = mesh_wait_timeout_ms();
+    uint32_t spins = 0;
+    int replays = 0;
     while (true) {
         if (g->mega_ctrl_ptr[32].load(std::memory_order_acquire) >= seq) return 0;
+        if (g->mega_ctrl_ptr[416].load(std::memory_order_acquire) != 0u) {
+            mega_drain_parked(g);
+            return -4;
+        }
         if (g->mega_ctrl_ptr[192].load(std::memory_order_acquire) >= g->mega_cb_epoch) {
             if (g->mega_ctrl_ptr[32].load(std::memory_order_acquire) >= seq) return 0;
+            if (g->mega_ctrl_ptr[416].load(std::memory_order_acquire) != 0u) {
+                g->mega_live = false;
+                return -4;
+            }
+            if (++replays > 3) {
+                g->mega_live = false;
+                return -5;
+            }
             mega_arm_fresh(g);
             seq = mega_ring_step(g, slot_val);
+        }
+        if ((++spins & 4095u) == 0u) {
+            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t0
+            ).count();
+            if (ms >= timeout_ms) {
+                g->mega_ctrl_ptr[416].store(2u, std::memory_order_release);
+                mega_drain_parked(g);
+                return -5;
+            }
         }
         __asm__ volatile("yield");
     }
@@ -733,11 +837,7 @@ static inline int copy_host_inputs(MeshMetalGraph *g, int g_slot, int n_inputs, 
 
 static int direct_wait_impl(MeshMetalGraph *g, uint32_t seq, int g_slot) {
     (void)g_slot;
-    auto *fp = g->done_flag_ptr;
-    while (fp->load(std::memory_order_acquire) < seq) {
-        __asm__ volatile("yield");
-    }
-    return 0;
+    return wait_atomic_ge_bounded(g->done_flag_ptr, seq, mesh_wait_timeout_ms()) ? 0 : -5;
 }
 
 static double direct_slot_gpu_us_impl(MeshMetalGraph *g, int g_slot) {

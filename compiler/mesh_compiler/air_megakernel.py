@@ -25,9 +25,12 @@ from .fabric_flow_ir import PersistentKernelPlan
 from .hardware_model import AirCapability, NodeArch, air_capability_for_node
 from .tile_monoid_ir import LoweringISA, TileMonoidProgram, resolve_canonical_epilogue
 
-MEGA_CTRL_BYTES = 2048
+MEGA_CTRL_BYTES = 16384
 MEGA_RING_SLOTS = 64
 MEGA_IDLE_SPINS = 400_000
+MEGA_BARRIER_MAX_SPINS = 8_000_000
+MEGA_CTRL_HB_IDX = 384
+MEGA_CTRL_ABORT_IDX = 416
 _MAX_METAL_DEVICE_BUFS = 31
 
 _ELEM_BYTES: dict[str, int] = {
@@ -140,8 +143,16 @@ def is_megakernel_eligible(
 
 
 def _emit_grid_barrier(
-    tag: str, sense_in: str, sense_out: str, n_tgs: int, *, sys_flush: bool = False, reset_ptrs: Sequence[str] = ()
+    tag: str,
+    sense_in: str,
+    sense_out: str,
+    n_tgs: int,
+    *,
+    sys_flush: bool = False,
+    reset_ptrs: Sequence[str] = (),
+    abort_lbl: str = "exit_sig",
 ) -> str:
+    """Cooperative grid barrier with bounded spin limit, heartbeat, and host-stop/abort escape."""
     sys_f = "  call void @air.atomic.fence(i32 1, i32 5, i32 3) #9\n" if sys_flush else ""
     rst_ir = "".join(
         f"  call void @air.atomic.global.store.i32(i32 addrspace(1)* nocapture {rp}, i32 0, i32 0, i32 2, i1 true) #9\n"
@@ -149,6 +160,13 @@ def _emit_grid_barrier(
     )
     if n_tgs == 1:
         return f"{sys_f}  call void @air.wg.barrier(i32 3, i32 1) #15\n{rst_ir}  {sense_out} = add i32 {sense_in}, 0\n"
+    abort_chk = (
+        f"  %{tag}_abj = call i32 @air.atomic.global.load.i32(i32 addrspace(1)* nocapture %p_abort, i32 0, i32 2, i1 true) #9\n"
+        f"  %{tag}_ab_ex = icmp ne i32 %{tag}_abj, 0\n"
+        f"  br i1 %{tag}_ab_ex, label %{abort_lbl}, label %{tag}_cont\n"
+        f"{tag}_cont:\n"
+        if abort_lbl else ""
+    )
     return (
         f"{sys_f}"
         f"  call void @air.wg.barrier(i32 1, i32 1) #15\n"
@@ -167,15 +185,39 @@ def _emit_grid_barrier(
         f"  call void @air.atomic.global.store.i32(i32 addrspace(1)* nocapture %p_bsense, i32 %{tag}_ns, i32 0, i32 2, i1 true) #9\n"
         f"  br label %{tag}_join\n"
         f"{tag}_wait:\n"
+        f"  %{tag}_sp = phi i32 [ 0, %{tag}_lead ], [ %{tag}_spn, %{tag}_wlim ]\n"
         f"  %{tag}_sv = call i32 @air.atomic.global.load.i32(i32 addrspace(1)* nocapture %p_bsense, i32 0, i32 2, i1 true) #9\n"
         f"  %{tag}_ok = icmp eq i32 %{tag}_sv, %{tag}_ns\n"
-        f"  br i1 %{tag}_ok, label %{tag}_waited, label %{tag}_wait\n"
+        f"  br i1 %{tag}_ok, label %{tag}_waited, label %{tag}_wchk\n"
+        f"{tag}_wchk:\n"
+        f"  %{tag}_ab = call i32 @air.atomic.global.load.i32(i32 addrspace(1)* nocapture %p_abort, i32 0, i32 2, i1 true) #9\n"
+        f"  %{tag}_has_ab = icmp ne i32 %{tag}_ab, 0\n"
+        f"  br i1 %{tag}_has_ab, label %{tag}_waited, label %{tag}_wnxt\n"
+        f"{tag}_wnxt:\n"
+        f"  %{tag}_spn = add nuw i32 %{tag}_sp, 1\n"
+        f"  %{tag}_hbm = and i32 %{tag}_spn, 4095\n"
+        f"  %{tag}_dohb = icmp eq i32 %{tag}_hbm, 0\n"
+        f"  br i1 %{tag}_dohb, label %{tag}_hb, label %{tag}_wlim\n"
+        f"{tag}_hb:\n"
+        f"  call void @air.store.system_coherent.volatile.i32.p1i32(i32 %{tag}_spn, i32 addrspace(1)* noundef align 4 %p_hb) #9\n"
+        f"  %{tag}_gv = call i32 @air.load.system_coherent.volatile.i32.p1i32(i32 addrspace(1)* noundef align 4 %p_go) #9\n"
+        f"  %{tag}_stop = icmp eq i32 %{tag}_gv, -1\n"
+        f"  br i1 %{tag}_stop, label %{tag}_setab, label %{tag}_wlim\n"
+        f"{tag}_wlim:\n"
+        f"  %{tag}_to = icmp uge i32 %{tag}_spn, {MEGA_BARRIER_MAX_SPINS}\n"
+        f"  br i1 %{tag}_to, label %{tag}_setab, label %{tag}_wait\n"
+        f"{tag}_setab:\n"
+        f"  call void @air.atomic.global.store.i32(i32 addrspace(1)* nocapture %p_abort, i32 1, i32 0, i32 2, i1 true) #9\n"
+        f"  call void @air.atomic.global.store.i32(i32 addrspace(1)* nocapture %p_bsense, i32 %{tag}_ns, i32 0, i32 2, i1 true) #9\n"
+        f"  call void @air.atomic.fence(i32 1, i32 5, i32 3) #9\n"
+        f"  br label %{tag}_waited\n"
         f"{tag}_waited:\n"
         f"  call void @air.atomic.fence(i32 1, i32 5, i32 2) #9\n"
         f"  br label %{tag}_join\n"
         f"{tag}_join:\n"
         f"  call void @air.wg.barrier(i32 1, i32 1) #15\n"
         f"  {sense_out} = add i32 %{tag}_ns, 0\n"
+        f"{abort_chk}"
     )
 
 
@@ -655,6 +697,8 @@ def compile_persistent_megakernel(
         f"  %p_aslot = getelementptr inbounds i32, i32 addrspace(1)* %CTRL, i64 160\n"
         f"  %p_cbdone = getelementptr inbounds i32, i32 addrspace(1)* %CTRL, i64 192\n"
         f"  %p_cbep = getelementptr inbounds i32, i32 addrspace(1)* %CTRL, i64 224\n"
+        f"  %p_hb = getelementptr inbounds i32, i32 addrspace(1)* %CTRL, i64 {MEGA_CTRL_HB_IDX}\n"
+        f"  %p_abort = getelementptr inbounds i32, i32 addrspace(1)* %CTRL, i64 {MEGA_CTRL_ABORT_IDX}\n"
         f"  %is_ltg = icmp eq i32 %tg_id, 0\n  %is_t0 = icmp eq i32 %tid, 0\n  %is_g0 = and i1 %is_ltg, %is_t0\n"
         f"  br label %step_hdr\n"
     )
@@ -885,7 +929,7 @@ def compile_persistent_megakernel(
         f"  %sense = phi i32 [ 0, %entry ], [ {cur_sense}, %step_latch ]\n"
         f"  br i1 %is_g0, label %poll_hdr, label %wake_bar\n"
         f"poll_hdr:\n"
-        f"  %spin = phi i32 [ 0, %step_hdr ], [ %spin_n, %poll_cont ]\n"
+        f"  %spin = phi i32 [ 0, %step_hdr ], [ %spin_n, %poll_lim ]\n"
         f"  call void @air.atomic.fence(i32 1, i32 5, i32 3) #9\n"
         f"  %gv = call i32 @air.load.system_coherent.volatile.i32.p1i32(i32 addrspace(1)* noundef align 4 %p_go) #9\n"
         f"  %is_stop = icmp eq i32 %gv, -1\n"
@@ -895,6 +939,13 @@ def compile_persistent_megakernel(
         f"  br i1 %go_ok, label %poll_go, label %poll_cont\n"
         f"poll_cont:\n"
         f"  %spin_n = add nuw i32 %spin, 1\n"
+        f"  %phbm = and i32 %spin_n, 4095\n"
+        f"  %pdohb = icmp eq i32 %phbm, 0\n"
+        f"  br i1 %pdohb, label %poll_hb, label %poll_lim\n"
+        f"poll_hb:\n"
+        f"  call void @air.store.system_coherent.volatile.i32.p1i32(i32 %spin_n, i32 addrspace(1)* noundef align 4 %p_hb) #9\n"
+        f"  br label %poll_lim\n"
+        f"poll_lim:\n"
         f"  %to = icmp uge i32 %spin_n, {MEGA_IDLE_SPINS}\n"
         f"  br i1 %to, label %poll_exit, label %poll_hdr\n"
         f"poll_go:\n"
@@ -930,9 +981,11 @@ def compile_persistent_megakernel(
         f"  %seq_n = add nuw i32 %seq, 1\n"
         f"  br label %step_hdr\n"
         f"exit_pre:\n"
-        f"{_emit_grid_barrier('bar_exit', '%sense_w', '%sense_ex', n_tgs)}"
+        f"{_emit_grid_barrier('bar_exit', '%sense_w', '%sense_ex', n_tgs, abort_lbl='')}"
         f"  br i1 %is_g0, label %exit_sig, label %exit_ret\n"
         f"exit_sig:\n"
+        f"  br i1 %is_g0, label %exit_sig_do, label %exit_ret\n"
+        f"exit_sig_do:\n"
         f"  call void @air.atomic.fence(i32 1, i32 5, i32 3) #9\n"
         f"  %ep_v = call i32 @air.load.system_coherent.volatile.i32.p1i32(i32 addrspace(1)* noundef align 4 %p_cbep) #9\n"
         f"  call void @air.store.system_coherent.volatile.i32.p1i32(i32 %ep_v, i32 addrspace(1)* noundef align 4 %p_cbdone) #9\n"

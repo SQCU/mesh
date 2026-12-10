@@ -451,6 +451,13 @@ class _CtCfg:
     rel: int = 0
     mode: int = 0
 
+    def __post_init__(self) -> None:
+        if int(self.bm) <= 0 or int(self.bn) <= 0 or int(self.bk) <= 0:
+            raise ValueError(
+                f"Invalid Metal NAX descriptor dimensions bm={self.bm}, bn={self.bn}, bk={self.bk}: "
+                f"all must be > 0 (use _BK_FULL={_BK_FULL} for full-K)"
+            )
+
     def with_dtd(self, dtd: int) -> _CtCfg:
         return _CtCfg(self.bm, self.bn, self.bk, self.dta, self.dtb, dtd, self.ta, self.tb, self.rel, self.mode)
 
@@ -3047,11 +3054,32 @@ class AirModuleBuilder:
         return header + bodies + footer
 
 
+_AIR_NAX_DESC_CONST_RE = re.compile(
+    r"%struct\._desc_t\s*\{\s*i32\s+(-?\d+)\s*,\s*i32\s+(-?\d+)\s*,\s*i32\s+(-?\d+)\s*,"
+)
+_AIR_NAX_DESC_CALL_RE = re.compile(
+    r"@__tensorops_impl_matmul2d_op_[A-Za-z0-9_]+\(\s*i32\s+noundef\s+2\s*,\s*i32\s+(-?\d+)\s*,\s*i32\s+(-?\d+)\s*,\s*i32\s+(-?\d+)\s*,"
+)
+
+
+def _validate_air_nax_descriptors(ll_source: str) -> None:
+    """Fail closed before assembling if any Metal NAX descriptor has non-positive (bm, bn, bk)."""
+    for rx in (_AIR_NAX_DESC_CONST_RE, _AIR_NAX_DESC_CALL_RE):
+        for m in rx.finditer(ll_source):
+            bm_i, bn_i, bk_i = int(m.group(1)), int(m.group(2)), int(m.group(3))
+            if bm_i <= 0 or bn_i <= 0 or bk_i <= 0:
+                raise ValueError(
+                    f"Refusing to assemble non-terminating Metal NAX descriptor with bm={bm_i}, bn={bn_i}, bk={bk_i} "
+                    f"(all dimensions must be > 0; use _BK_FULL={_BK_FULL} for full-K)"
+                )
+
+
 def compile_air_metallib(
     ll_source: str, cap: AirCapability, *, toolchain: Optional[AirToolchain] = None,
     cache_dir: Optional[Path] = None,
 ) -> bytes:
     """Assemble and optimize AIR LLVM IR into a validated Metal 4 .metallib via ``ArtifactCache``."""
+    _validate_air_nax_descriptors(ll_source)
     cache = _AIR_CACHE if cache_dir is None else ArtifactCache(namespace="air", cache_dir=cache_dir)
     tc = toolchain or find_air_toolchain()
     key = ArtifactKey(
