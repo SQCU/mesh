@@ -1533,16 +1533,63 @@ def _gen_apple_nax_cands(prog: TileMonoidProgram, node: NodeArch, tspec: CodecTr
             for bn in _pow2_range(64, min(512, max(64, prog.n))):
                 if bn <= prog.n and (prog.n % bn) == 0:
                     add(bm, bn, 64, 2, min(4, max_sg_hw), False, 1, "codebook_space", LoweringISA.APPLE_NAX, cd="bf16")
+    meta = dict(prog.metadata)
+    ta_nax = prog.op.trans_a if isinstance(prog.op, ContractOp) else bool(meta.get("trans_a", False))
+    tb_nax = prog.op.trans_b if isinstance(prog.op, ContractOp) else bool(meta.get("trans_b", True))
+    raw_orp_nax = meta.get("out_radix_pack", (1, 1))
+    has_orp_nax = isinstance(raw_orp_nax, (tuple, list)) and len(raw_orp_nax) == 2 and int(raw_orp_nax[0]) > 1
+    sk_base_ok = (
+        (not is_sp_moe)
+        and int(prog.batch) == 1
+        and (not ta_nax) and tb_nax
+        and (not has_orp_nax)
+        and (not bool(meta.get("direct_ring_publish", False)))
+        and (not bool(meta.get("accum_out", False)))
+        and (not bool(meta.get("has_accum", False)))
+        and (not bool(meta.get("has_bias", False)))
+        and (not bool(meta.get("softcap", 0.0)))
+    )
     for cd in cand_cds:
         is_oz_cd = (cd == "i8" and tspec.ozaki_spec is not None)
         is_direct_cd = (cd == "bf16" and tspec.is_direct_bf16) or (cd == "f32" and tspec.is_direct_f32) or (cd == "i8" and (tspec.direct_hw_i8 or tspec.direct_hw_i4 or tspec.radix_spec is not None or is_oz_cd))
         bks = (64,) if is_direct_cd else _pow2_range(node.fwht_quantum, 128)
         em_cd = "ozaki_crt" if is_oz_cd else "mma"
+        k_lo_nax = int(prog.k) - int(tspec.k_hi)
         for bm in bm_grid:
             for bn in bn_grid:
                 for bk in bks:
+                    sk_cands: tuple[int, ...] = (1,)
+                    if sk_base_ok:
+                        legal_sp = [1]
+                        for sp in (2, 4, 8):
+                            if is_oz_cd:
+                                from .ozaki_cyclotomic import ozaki_effective_block_size
+                                oz = tspec.ozaki_spec
+                                assert oz is not None
+                                c_p = max(1, int(oz.active_phase_channels))
+                                is_cplx = (c_p > 1) and ((int(prog.k) % c_p) == 0)
+                                k_eff_oz = (int(prog.k) // c_p) if is_cplx else int(prog.k)
+                                n_blk_oz = max(1, k_eff_oz // ozaki_effective_block_size(k_eff_oz, int(oz.block_size)))
+                                if (not is_cplx) and n_blk_oz >= sp and (n_blk_oz % sp) == 0:
+                                    legal_sp.append(sp)
+                            elif not is_direct_cd:
+                                st_list = tspec.lo_strata if (cd == "i8" and len(tspec.strata) >= 2) else (tspec.strata if cd != "i8" else ((tspec.lo_strata[0],) if tspec.lo_strata else ()))
+                                if st_list and all((int(s.k_len) // bk) >= sp and ((int(s.k_len) // bk) % sp) == 0 for s in st_list):
+                                    legal_sp.append(sp)
+                            elif tspec.radix_spec is not None:
+                                if len(tspec.mr_strata) > 1:
+                                    if all((int(s.k_len) % sp) == 0 and (int(s.k_len) // sp) >= 16 for s in tspec.mr_strata):
+                                        legal_sp.append(sp)
+                                elif (k_lo_nax % sp) == 0 and (k_lo_nax // sp) >= 16:
+                                    legal_sp.append(sp)
+                            else:
+                                k_al = 64 if cd == "i8" else 16
+                                if (k_lo_nax % sp) == 0 and (k_lo_nax // sp) >= k_al and ((k_lo_nax // sp) % k_al) == 0:
+                                    legal_sp.append(sp)
+                        sk_cands = tuple(legal_sp)
                     for nsg in sg_grid:
-                        add(bm, bn, bk, 2, nsg, False, 1, em_cd, LoweringISA.APPLE_NAX, cd=cd)
+                        for sp in sk_cands:
+                            add(bm, bn, bk, 2, nsg, False, sp, em_cd, LoweringISA.APPLE_NAX, cd=cd)
 
 
 def _gen_apple_simt_cands(prog: TileMonoidProgram, node: NodeArch, tspec: CodecTransducerSpec | None, exec_codomain: str | None, add: _AddPlanFn) -> None:

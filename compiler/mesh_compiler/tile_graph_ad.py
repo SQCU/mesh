@@ -203,6 +203,9 @@ class _ReverseModeEmitter:
                     scale_slot=int(st0.scale_slot),
                     codec_expr=st0.codec_expr,
                 )
+            if ext < len(dom.strata):
+                kept = tuple(dc_replace(st, col_start=idx, col_extent=1) for idx, st in enumerate(dom.strata[:ext]))
+                return MixedTensorDomain(strata=kept, perm_indices=(), k_raw=ext)
             tot = max(1, sum(max(1, int(s.col_extent)) for s in dom.strata))
             n_st = len(dom.strata)
             new_strata: list[StratumSpec] = []
@@ -658,9 +661,17 @@ class _ReverseModeEmitter:
         if not (nu or na or ny): return
         at, tp = nd.attrs, nd.attrs.get("tile_program")
         tpm = dict(tp.metadata) if isinstance(tp, TileMonoidProgram) else {}
+        ush = self.values[unm].shape if unm in self.values else ()
         rval = self.values.get(out) or self.values.get(unm); rsh = rval.shape if rval is not None else ()
-        r_b = int(rsh[0]) if len(rsh) >= 4 else None
-        r_l = int(rsh[-3]) if len(rsh) >= 3 else None
+        has_3d_batch = len(rsh) == 3 and (
+            len(ush) >= 4
+            or ("seq_len" in tpm)
+            or ("seq_len" in at)
+            or ("L" in at)
+            or (isinstance(tp, TileMonoidProgram) and int(tp.batch) == int(rsh[0]) and int(tp.batch) > 1)
+        )
+        r_b = int(ush[0]) if len(ush) >= 4 else (int(rsh[0]) if (len(rsh) >= 4 or has_3d_batch) else None)
+        r_l = int(ush[-3]) if len(ush) >= 4 else (int(rsh[-3]) if (len(rsh) >= 4 or (len(rsh) == 3 and not has_3d_batch)) else None)
         r_dk = int(rsh[-2]) if len(rsh) >= 2 else None
         r_dv = int(rsh[-1]) if len(rsh) >= 1 else None
         bsz = max(1, int(at.get("batch", at.get("B", r_b if r_b is not None else (tp.batch if isinstance(tp, TileMonoidProgram) else 1))) or 1))
@@ -673,7 +684,7 @@ class _ReverseModeEmitter:
             wy_rk = max(1, int(ysh[-1])) if ysh else 1
         rdir = "forward" if op.direction == "reverse" else "reverse"
         dt = int(nd.mg_dtype)
-        ds_sh = (bsz, lsz, dk, dv) if len(rsh) >= 4 else ((lsz, dk, dv) if len(rsh) == 3 else (dk, dv))
+        ds_sh = (bsz, lsz, dk, dv) if (len(ush) >= 4 or len(rsh) >= 4 or has_3d_batch) else ((lsz, dk, dv) if len(rsh) == 3 else (dk, dv))
         ds = self.reg(f"d_{unm}_mscan", unm, shape=ds_sh, dtype=dt)
         bwd_tp = tmi.lift_matrix_scan_to_tile_ir(bsz, lsz, dk, dv, wy_rank=wy_rk, direction=rdir, atom=_mg_atom(self.values[ds].mg_dtype))
         rev_inps: list[str | None] = [anm, dy, ynm] if (anm and ynm) else ([anm, dy] if anm else [dy])

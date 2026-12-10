@@ -839,7 +839,14 @@ def monoid_is_euclidean_norm(combine: MonoidCombineIR) -> bool:
     sq = (isinstance(l0, ScalarBinary) and l0.op == "mul" and l0.a == ScalarVar("x") and l0.b == ScalarVar("x")) or (
         isinstance(l0, ScalarBinary) and l0.op == "pow" and l0.a == ScalarVar("x") and isinstance(l0.b, ScalarConst) and l0.b.value == 2.0
     )
-    return sq and isinstance(c0, ScalarBinary) and c0.op == "add"
+    if not (sq and isinstance(c0, ScalarBinary) and c0.op == "add"):
+        return False
+    if not combine.finalize_exprs:
+        return True
+    if len(combine.finalize_exprs) != 1:
+        return False
+    f0, cname = combine.finalize_exprs[0], combine.scalar_carriers[0]
+    return f0 == ScalarVar(cname) or (isinstance(f0, ScalarUnary) and f0.op in ("sqrt", "rsqrt"))
 
 
 def monoid_order_kind(combine: MonoidCombineIR) -> str:

@@ -395,6 +395,7 @@ def _load_metal_graph_exec_lib() -> ctypes.CDLL:
         _bind_c(lib, "mesh_metal_graph_run_sync", [vp, ci, u64, ci, vp, vp, ci], ci)
         _bind_c(lib, "mesh_metal_graph_register_nocopy", [vp, vp, u64], u64)
         _bind_c(lib, "mesh_metal_graph_unregister_nocopy", [vp, vp], None)
+        _bind_c(lib, "mesh_metal_graph_set_input_direct_va_step", [vp, ci, ci, ci], ci)
         _METAL_GRAPH_EXEC_LIB = lib
         return lib
 
@@ -1438,6 +1439,7 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
             eff_out_bufs = mega_out_bufs if mega_out_bufs is not None else self._gen_output_bufs
             icb_dispatches: list[_MetalKernelDispatch] = list(self._dispatches)
             direct_out_indices: set[int] = set()
+            direct_in_va_specs: list[tuple[int, int, int]] = []
             if (
                 requested is ExecutionTransport.PERSISTENT_ICB
                 and mtl_ver >= 4
@@ -1451,13 +1453,81 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                 consumed_edges: set[str] = {e for op_c in live_ops_icb for e in op_c.in_edges}
                 wb_edges: set[str] = {s for s, _d, sz in self._layout_writeback_pairs if sz > 0} | {d for _s, d, sz in self._layout_writeback_pairs if sz > 0}
                 in_edge_set = set(self.user_input_names)
+                out_edge_set = set(self.output_names)
                 disp_idx_by_op: dict[str, list[int]] = {}
                 for di, d_cur in enumerate(icb_dispatches):
                     disp_idx_by_op.setdefault(d_cur.op_id.split("__stage")[0], []).append(di)
                 op_by_out: dict[str, list[SolvedTileOp]] = {}
+                ops_by_in: dict[str, list[SolvedTileOp]] = {}
                 for op_c in live_ops_icb:
                     for oe in op_c.out_edges:
                         op_by_out.setdefault(oe, []).append(op_c)
+                    for ie in op_c.in_edges:
+                        ops_by_in.setdefault(ie, []).append(op_c)
+                for in_i, (inm, in_b) in enumerate(self._input_bindings):
+                    if in_b.nbytes < 65536 or (in_b.nbytes & 3) != 0 or inm in out_edge_set or inm in wb_edges:
+                        continue
+                    cons = ops_by_in.get(inm, ())
+                    if len(cons) != 1:
+                        continue
+                    op_c = cons[0]
+                    if (
+                        op_c.op_kind != "repr_convert"
+                        or op_c.lowering_isa is not LoweringISA.APPLE_SIMT
+                        or op_c.plan is None
+                        or op_c.tile_program is None
+                        or not op_c.in_state.is_bf16
+                        or op_c.in_edges.count(inm) != 1
+                    ):
+                        continue
+                    d_idxs = disp_idx_by_op.get(op_c.op_id, ())
+                    if len(d_idxs) != 1:
+                        continue
+                    di = d_idxs[0]
+                    d_orig = icb_dispatches[di]
+                    if d_orig.pipeline is None or d_orig.blit_step is not None or d_orig.gen_buffer_bindings:
+                        continue
+                    # Ensure NO other dispatch (e.g. a k_hi>0 A_hi stratum on a downstream GEMM) also reads from in_b.buf!
+                    in_start, in_end = in_b.offset, in_b.offset + in_b.nbytes
+                    other_readers = any(
+                        other_di != di
+                        and any(
+                            b is in_b.buf and (off < in_end and (off + max(1, b.nbytes - off)) > in_start)
+                            for _idx, b, off in other_d.buffer_bindings
+                        )
+                        for other_di, other_d in enumerate(icb_dispatches)
+                    )
+                    if other_readers:
+                        continue
+                    in_slots = [idx for idx, b, off in d_orig.buffer_bindings if b is in_b.buf and off == in_b.offset]
+                    if len(in_slots) != 1:
+                        continue
+                    md_in = dict(op_c.tile_program.metadata)
+                    md_in["coherent_in_va"] = True
+                    eff_in_prog = replace(op_c.tile_program, metadata=tuple(md_in.items()))
+                    try:
+                        coh_in_art = EMITTERS[op_c.lowering_isa](eff_in_prog, op_c.plan, self.node_arch)
+                        if coh_in_art.metallib_bytes is None or not coh_in_art.kernel_names:
+                            continue
+                        lc0 = coh_in_art.launch_contracts[0]
+                        if not lc0.arg_schema or lc0.arg_schema[0] != ("buf_r", "i64", "X"):
+                            continue
+                        coh_in_pmap = self._load_pipelines(coh_in_art.metallib_bytes, coh_in_art.kernel_names, coh_in_art.isa.value)
+                        coh_in_ds = _APPLE_DISPATCH_BUILDERS[op_c.lowering_isa](op_c, coh_in_art, eff_in_prog, coh_in_pmap, self._mega_dispatch_ctx)
+                        if len(coh_in_ds) != 1 or coh_in_ds[0].pipeline is None:
+                            continue
+                        d_ci = coh_in_ds[0]
+                        ci_slots = [idx for idx, b, off in d_ci.buffer_bindings if b is in_b.buf and off == in_b.offset]
+                        if len(ci_slots) != 1:
+                            continue
+                        icb_dispatches[di] = replace(
+                            d_ci,
+                            stream_id=d_orig.stream_id,
+                            needs_barrier_before=d_orig.needs_barrier_before,
+                        )
+                        direct_in_va_specs.append((in_i, di, ci_slots[0]))
+                    except Exception:
+                        continue
                 for oi, sp in enumerate(self._output_specs):
                     onm = sp.name
                     if sp.binding.nbytes < 4096 or (sp.binding.nbytes & 3) != 0 or sp.dtype != torch.bfloat16:
@@ -1570,6 +1640,9 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                     ))
                 if step_i < 0:
                     raise RuntimeError(f"Failed adding native Metal graph step {d.op_id!r}")
+                for in_i, di_tgt, ci_sl in direct_in_va_specs:
+                    if di_tgt == d_idx:
+                        lib.mesh_metal_graph_set_input_direct_va_step(g_ptr, in_i, step_i, ci_sl)
                 if self._has_multi_stream:
                     waits = self._stream_wait_before.get(d_idx, ())
                     sig = self._stream_signal_after.get(d_idx)

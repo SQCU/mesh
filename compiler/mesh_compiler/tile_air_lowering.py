@@ -1537,12 +1537,39 @@ def _emit_warp_skip_mask_or(
     em.emit_if(do1, _or1, pfx=f"{pfx}_a1")
 
 
-def _load_bf16_pair_f32(em: _AirFuncEmitter, buf: str, idx64: str, pfx: str) -> tuple[str, str]:
+def _load_bf16_pair_f32(em: _AirFuncEmitter, buf: str, idx64: str, pfx: str, *, coherent: bool = False) -> tuple[str, str]:
     xp = em.op(f"{pfx}_p", f"getelementptr inbounds bfloat, bfloat addrspace(1)* {buf}, i64 {idx64}")
-    xv = em.op(f"{pfx}_v", f"load <2 x bfloat>, <2 x bfloat> addrspace(1)* {em.op(f'{pfx}_vp', f'bitcast bfloat addrspace(1)* {xp} to <2 x bfloat> addrspace(1)*')}, align 4")
+    if coherent:
+        p32 = em.op(f"{pfx}_p32", f"bitcast bfloat addrspace(1)* {xp} to i32 addrspace(1)*")
+        v32 = em.op(f"{pfx}_v32", f"call i32 @air.load.system_coherent.volatile.i32.p1i32(i32 addrspace(1)* noundef align 4 {p32}) #9")
+        xv = em.op(f"{pfx}_v", f"bitcast i32 {v32} to <2 x bfloat>")
+    else:
+        xv = em.op(f"{pfx}_v", f"load <2 x bfloat>, <2 x bfloat> addrspace(1)* {em.op(f'{pfx}_vp', f'bitcast bfloat addrspace(1)* {xp} to <2 x bfloat> addrspace(1)*')}, align 4")
     return (
         em.op(f"{pfx}_f0", f"fpext bfloat {em.op(f'{pfx}_b0', f'extractelement <2 x bfloat> {xv}, i64 0')} to float"),
         em.op(f"{pfx}_f1", f"fpext bfloat {em.op(f'{pfx}_b1', f'extractelement <2 x bfloat> {xv}, i64 1')} to float"),
+    )
+
+
+def _load_bf16_elem_f32_coh(em: _AirFuncEmitter, buf: str, idx64: str, pfx: str) -> str:
+    xp = em.op(f"{pfx}_p", f"getelementptr inbounds bfloat, bfloat addrspace(1)* {buf}, i64 {idx64}")
+    p16 = em.op(f"{pfx}_p16", f"bitcast bfloat addrspace(1)* {xp} to i16 addrspace(1)*")
+    v16 = em.op(f"{pfx}_v16", f"call i16 @air.load.system_coherent.volatile.i16.p1i16(i16 addrspace(1)* noundef align 2 {p16}) #9")
+    bf = em.op(f"{pfx}_bf", f"bitcast i16 {v16} to bfloat")
+    return em.op(f"{pfx}_f", f"fpext bfloat {bf} to float")
+
+
+def _emit_va_deref_bf16(em: _AirFuncEmitter, va_buf: str = "%X", out_ptr: str = "%X_raw") -> None:
+    em.emit(
+        f"  %xva_p32 = bitcast i64 addrspace(1)* {va_buf} to i32 addrspace(1)*\n"
+        f"  %xva_lo = call i32 @air.load.system_coherent.volatile.i32.p1i32(i32 addrspace(1)* noundef align 4 %xva_p32) #9\n"
+        f"  %xva_hip = getelementptr inbounds i32, i32 addrspace(1)* %xva_p32, i64 1\n"
+        f"  %xva_hi = call i32 @air.load.system_coherent.volatile.i32.p1i32(i32 addrspace(1)* noundef align 4 %xva_hip) #9\n"
+        f"  %xva_lo64 = zext i32 %xva_lo to i64\n"
+        f"  %xva_hi64 = zext i32 %xva_hi to i64\n"
+        f"  %xva_hish = shl nuw i64 %xva_hi64, 32\n"
+        f"  %xva_u64 = or i64 %xva_lo64, %xva_hish\n"
+        f"  {out_ptr} = inttoptr i64 %xva_u64 to bfloat addrspace(1)*"
     )
 
 
@@ -1897,11 +1924,14 @@ def _emit_row_transform_kernel(
     radix_pack2_cfg: tuple[int, bool, tuple[float, bool, TensorAtom, TensorAtom] | None] | None = None,
     ozaki_cfg: tuple[tuple[int, ...], int, int, bool, int, int] | None = None,
     deadzone_thresh: float = 0.0, deadzone_scale: float = 1.0, skip_mask_block: int = 0, skip_mask_bm: int = 32,
+    coherent_in_va: bool = False,
 ) -> tuple[AirKernelSpec, str]:
     """Single unified Apple AIR row-transform transducer (per-row i8/ternary, radix-pack2, block64, Ozaki CRT)."""
     nsg = max(1, min(8, int(nsg)))
     max_wg = nsg * 32
     em = _AirFuncEmitter(kernel_name)
+    if coherent_in_va:
+        _emit_va_deref_bf16(em, "%X", "%X_raw")
     if radix_pack2_cfg is not None:
         base_a, vec2, rms_cfg = radix_pack2_cfg
         R_pk = (rows + 1) // 2
@@ -2283,15 +2313,20 @@ def _lower_repr_convert_kernel(prog: TileMonoidProgram, kernel_name: str, plan: 
         em.emit_block(fw_ir)
         return z0, z1
 
+    coh_in_va = bool(meta.get("coherent_in_va", False)) and (src_a == TensorAtom.BF16) and (not src_q) and (not needs_gauge)
+    x_in_ty = "i64" if coh_in_va else _atom_llvm_ty(src_a)[1]
+    x_buf_v = "%X_raw" if coh_in_va else "%X"
     if use_vec_4sg:
-        args_v = (("buf_r", "bfloat", "X"), ("buf_w", "bfloat", "Y"), ("tid", "", "tid"), ("group_u2", "", "group"))
+        args_v = (("buf_r", x_in_ty, "X"), ("buf_w", "bfloat", "Y"), ("tid", "", "tid"), ("group_u2", "", "group"))
         em = _AirFuncEmitter(kernel_name)
+        if coh_in_va:
+            _emit_va_deref_bf16(em, "%X", "%X_raw")
         ret_blk = em.extract_group_and_guard(2, (("blk_tg", max(1, (n_blks + 3) // 4)), ("row_idx", R)), do_pfx="do_rcv")
         em.emit("  %sg = lshr i32 %tid, 5\n  %lane = and i32 %tid, 31\n  %lane2 = shl nuw i32 %lane, 1")
         n_blk = em.i32_add(em.i32_shl("%blk_tg", 2, "btg4"), "%sg", "nblk")
         def _vec_body() -> None:
             idx64 = em.i64_offset(em.linear_offset_i64([("%row_idx", C)], "rb"), em.i32_add(em.i32_shl(n_blk, 6, "nb6"), "%lane2", "c0"), 1, "x0i")
-            v0, v1 = _apply_fwht(em, *_load_bf16_pair_f32(em, "%X", idx64, "rcx"))
+            v0, v1 = _apply_fwht(em, *_load_bf16_pair_f32(em, x_buf_v, idx64, "rcx", coherent=coh_in_va))
             ov0 = em.op("ov0", f"insertelement <2 x bfloat> undef, bfloat {em.op('ob0', f'fptrunc float {v0} to bfloat')}, i64 0")
             ov = em.op("ov1", f"insertelement <2 x bfloat> {ov0}, bfloat {em.op('ob1', f'fptrunc float {v1} to bfloat')}, i64 1")
             yvp = em.op("yvp", f"bitcast bfloat addrspace(1)* {em.op('yp', f'getelementptr inbounds bfloat, bfloat addrspace(1)* %Y, i64 {idx64}')} to <2 x bfloat> addrspace(1)*")
@@ -2302,32 +2337,38 @@ def _lower_repr_convert_kernel(prog: TileMonoidProgram, kernel_name: str, plan: 
     scale_mode = str(meta.get("scale_mode", "block64")).strip().lower()
     rc_nsg = max(1, min(8, int(tile_plan.num_subgroups))) if (tile_plan is not None and int(tile_plan.num_subgroups) > 0) else 4
     rc_sys = [("tid", "", "tid"), ("group_u2", "", "group")] if rc_nsg > 1 else [("lane", "", "lane"), ("group_u2", "", "group")]
-    rc_eval_one = lambda e, rb, k, p: e.load_elem_f32("%X", e.i64_offset(rb, k, 1, f"{p}_i"), src_a, p)
+    rc_eval_one = (
+        (lambda e, rb, k, p: _load_bf16_elem_f32_coh(e, x_buf_v, e.i64_offset(rb, k, 1, f"{p}_i"), p))
+        if coh_in_va else
+        (lambda e, rb, k, p: e.load_elem_f32("%X", e.i64_offset(rb, k, 1, f"{p}_i"), src_a, p))
+    )
     raw_oz_mods = meta.get("ozaki_moduli")
     if dst_a == TensorAtom.INT8_SYM and isinstance(raw_oz_mods, (tuple, list)) and raw_oz_mods:
         vec_oz = (src_a == TensorAtom.BF16) and ((C % 2) == 0)
-        args_oz = tuple([("buf_r", _atom_llvm_ty(src_a)[1], "X"), ("buf_w", "i8", "Y"), ("buf_w", "float", "SY_OUT")] + rc_sys)
+        args_oz = tuple([("buf_r", x_in_ty, "X"), ("buf_w", "i8", "Y"), ("buf_w", "float", "SY_OUT")] + rc_sys)
         return _emit_row_transform_kernel(
             kernel_name, rows=R, cols=C, nsg=rc_nsg, args=args_oz, out_buf="%Y", scale_buf="%SY_OUT", tg_pfx="oz",
             eval_col_fn=rc_eval_one,
-            eval_pair_fn=(lambda e, rb, col, p: _load_bf16_pair_f32(e, "%X", e.i64_offset(rb, col, 1, f"{p}_i"), f"{p}_ozx")) if vec_oz else None,
+            eval_pair_fn=(lambda e, rb, col, p: _load_bf16_pair_f32(e, x_buf_v, e.i64_offset(rb, col, 1, f"{p}_i"), f"{p}_ozx", coherent=coh_in_va)) if vec_oz else None,
             ozaki_cfg=(tuple(int(m) for m in raw_oz_mods), int(meta.get("ozaki_active_channels", 1) or 1), int(meta.get("ozaki_mantissa_bits", 14) or 14), bool(meta.get("ozaki_unsigned_intra_block", True)), int(meta.get("ozaki_block_size", 128) or 0), int(meta.get("ozaki_phase_bits", 1) or 1)),
+            coherent_in_va=coh_in_va,
         )
     radix_pack, _ = _parse_streaming_ext_meta(meta, C, f"repr_convert ({prog.name!r})")
     q_a_max = max(1, min(127, int(meta.get("q_a_max", 127) or 127)))
     if dst_a == TensorAtom.INT8_SYM and not src_q and not needs_gauge and radix_pack[0] == 2:
         vec2_rc = (src_a == TensorAtom.BF16) and ((C % (64 if smb > 0 else 2)) == 0) and ((R % 2) == 0)
-        args_rp = tuple([("buf_r", _atom_llvm_ty(src_a)[1], "X"), ("buf_w", "i8", "Y"), ("buf_w", "float", "SY_OUT")] + ([("buf_rw", "i32", "K_MASK")] if smb > 0 else []) + rc_sys)
+        args_rp = tuple([("buf_r", x_in_ty, "X"), ("buf_w", "i8", "Y"), ("buf_w", "float", "SY_OUT")] + ([("buf_rw", "i32", "K_MASK")] if smb > 0 else []) + rc_sys)
         return _emit_row_transform_kernel(
             kernel_name, rows=R, cols=C, nsg=rc_nsg, args=args_rp, out_buf="%Y", scale_buf="%SY_OUT", tg_pfx="rc",
-            eval_pair_fn=(lambda e, rb, col, p: _load_bf16_pair_f32(e, "%X", e.i64_offset(rb, col, 1, f"{p}_i"), p)) if vec2_rc else None,
+            eval_pair_fn=(lambda e, rb, col, p: _load_bf16_pair_f32(e, x_buf_v, e.i64_offset(rb, col, 1, f"{p}_i"), p, coherent=coh_in_va)) if vec2_rc else None,
             eval_col_fn=rc_eval_one, radix_pack2_cfg=(radix_pack[1], vec2_rc, None),
             deadzone_thresh=dz_thr, deadzone_scale=dz_sc, skip_mask_block=smb, skip_mask_bm=sm_bm,
+            coherent_in_va=coh_in_va,
         )
 
     if (not src_q and not needs_gauge) and ((dst_a == TensorAtom.INT8_SYM and scale_mode == "per_row") or smb > 0):
         do_rc_qi8 = dst_a == TensorAtom.INT8_SYM
-        args_pr = tuple([("buf_r", _atom_llvm_ty(src_a)[1], "X"), ("buf_w", _atom_llvm_ty(dst_a)[1], "Y")] + ([("buf_w", "float", "SY_OUT")] if do_rc_qi8 else []) + ([("buf_rw", "i32", "K_MASK")] if smb > 0 else []) + rc_sys)
+        args_pr = tuple([("buf_r", x_in_ty, "X"), ("buf_w", _atom_llvm_ty(dst_a)[1], "Y")] + ([("buf_w", "float", "SY_OUT")] if do_rc_qi8 else []) + ([("buf_rw", "i32", "K_MASK")] if smb > 0 else []) + rc_sys)
         vec_rc = (src_a == TensorAtom.BF16) and ((C % 64) == 0)
         return _emit_row_transform_kernel(
             kernel_name, rows=R, cols=C, nsg=rc_nsg, args=args_pr, out_buf="%Y", scale_buf="%SY_OUT", out_atom=dst_a,
@@ -2335,8 +2376,9 @@ def _lower_repr_convert_kernel(prog: TileMonoidProgram, kernel_name: str, plan: 
             rad_hoist_mask=((~rad_m) & ((1 << 64) - 1)) if (needs_fwht and rad_m != 0) else None,
             use_tg_cache=bool(tile_plan.use_tg_cache) if tile_plan is not None else (C <= 4096),
             eval_col_fn=rc_eval_one,
-            eval_pair_fn=(lambda e, rb, col, p: _load_bf16_pair_f32(e, "%X", e.i64_offset(rb, col, 1, f"{p}_i"), f"{p}_rcx")) if vec_rc else None,
+            eval_pair_fn=(lambda e, rb, col, p: _load_bf16_pair_f32(e, x_buf_v, e.i64_offset(rb, col, 1, f"{p}_i"), f"{p}_rcx", coherent=coh_in_va)) if vec_rc else None,
             tg_pfx="rc", deadzone_thresh=dz_thr, deadzone_scale=dz_sc, skip_mask_block=smb, skip_mask_bm=sm_bm,
+            coherent_in_va=coh_in_va,
         )
 
     args = [("buf_r", _atom_llvm_ty(src_a)[1], "X")] + ([("buf_r", "float", "SX_IN")] if src_q else []) + ([("buf_r", "float", "GAUGE")] if needs_gauge else []) + [("buf_w", _atom_llvm_ty(dst_a)[1], "Y")] + ([("buf_w", "float", "SY_OUT")] if dst_q else []) + [("lane", "", "lane"), ("group_u2", "", "group")]
@@ -2621,12 +2663,13 @@ def _lower_program_into_builder(
 ) -> TileAirLoweringReport:
     del node
     eff_plan = plan if plan is not None else prog.selected_plan
-    kname, ep_plan = _sanitize_ident(kernel_name or f"air_tm_{prog.name}"), resolve_canonical_epilogue(prog, epilogue_expr)
+    meta = dict(prog.metadata)
+    coh_sfx = "_cohva" if bool(meta.get("coherent_in_va", False)) else ""
+    kname, ep_plan = _sanitize_ident(kernel_name or f"air_tm_{prog.name}{coh_sfx}"), resolve_canonical_epilogue(prog, epilogue_expr)
     contracts, _ = _find_nodes(prog.fold)
     cir = prog.monoid.resolved_combine_ir
     mp = classify_monoid_algebra(cir)
     alg_cls, mk = int(prog.monoid.alg_class), prog.monoid.combine_kind
-    meta = dict(prog.metadata)
     split_stage = int(meta.get("split_stage", 0))
     op = prog.op
 
