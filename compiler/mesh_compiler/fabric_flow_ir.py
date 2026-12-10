@@ -1131,7 +1131,7 @@ def solve_collective_execution_plan(
                 sh_p = max(1, r_pages_v[my_r]) if r_pages_v[my_r] > 0 else max(1, max(r_pages_v))
                 tx_p_v = max(1, sum(r_pages_v))
                 wire_fb = float(sum(r_pages_v) * pbytes) if is_comp_wc else float(sum(r_bytes_v))
-            res = _solve_st(pms_c, max(1, int(rank_row_counts[my_r]) or int(rows)), max(1, int(grid_row)), comp_us, False, rem_sl0, sh_p, wire_fb, sg_col=max(1, int(grid_col)))
+            res = _solve_st(pms_c, int(rows), max(1, int(grid_row)), comp_us, False, rem_sl0, max(1, max(r_pages_v)), wire_fb, sg_col=max(1, int(grid_col)))
             return _plan(
                 (_mk(0, "v_ragged", pms_c, [0] * ws, [0] * ws, int(rank_row_counts[my_r]) if ck == "reducescatter" else int(rows), 1 if (ck == "reducescatter" and my_r in switch_ranks) else 0, res, -1, -1, True, eppf=sh_p, st_ck=ck, shard_b_ov=my_sh_b, tx_pages_ov=tx_p_v, flow_pairs_ov=fpairs_v, rank_bytes_ov=r_bytes_v, rank_pages_ov=r_pages_v),),
                 round(res[3], 4), int(bn_nid), res[1], ck,

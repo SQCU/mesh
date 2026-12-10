@@ -929,6 +929,10 @@ def run_live_distributed_suite(
     entries: list[ProgramCertEntry] = []
     if pool == "sm120":
         _sync_stage_to_host(local_stage, sm120_ssh_host)
+        subprocess.run(
+            ["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", sm120_ssh_host, "cp -f ~/mesh/compiler/mesh_compiler/csrc/libsm120_*.so ~/mesh-pareto-stage/compiler/mesh_compiler/csrc/"],
+            capture_output=True, text=True, check=False, timeout=15,
+        )
         for pid, mode, rows, cols, sh_rows, rels in (
             ("ref_dist_vcoll_allgatherv", "vcoll_allgatherv", 128, 2048, (47, 81), ()),
             ("ref_dist_vcoll_reducescatterv", "vcoll_reducescatterv", 128, 2048, (47, 81), ()),
@@ -936,8 +940,7 @@ def run_live_distributed_suite(
         ):
             sh_csv = ",".join(str(x) for x in sh_rows)
             cmd = (
-                f"cd ~/mesh-pareto-stage && MESH_SM120_EP_IPC_LIB=$HOME/mesh/compiler/mesh_compiler/csrc/libsm120_ep_ipc.so "
-                f"PYTHONPATH=compiler:bin {shlex.quote(sm120_python)} "
+                f"cd ~/mesh-pareto-stage && PYTHONPATH=compiler:bin {shlex.quote(sm120_python)} "
                 f"bin/mesh-pareto-certify.py dist-worker --backend sm120 --mode {shlex.quote(mode)} "
                 f"--rows {rows} --cols {cols} --shard-rows {shlex.quote(sh_csv)} --trials {int(trials)}"
             )
