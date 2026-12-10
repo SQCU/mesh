@@ -32,6 +32,7 @@ MEGA_BARRIER_MAX_SPINS = 12_000_000
 MEGA_CTRL_HB_IDX = 384
 MEGA_CTRL_ABORT_IDX = 416
 PTR_TAB_SLOT_BASE = 1000
+_MAX_METAL_DEVICE_BUFS = 28
 
 _ELEM_BYTES: dict[str, int] = {
     "i8": 1, "i16": 2, "half": 2, "bfloat": 2, "i32": 4, "float": 4, "i64": 8, "double": 8,
@@ -374,9 +375,9 @@ def _lift_kernel_ir(air_ir: str, arg_schema: Sequence[tuple[str, str, str]], hel
     body_no_da = "\n".join(kept_lines) + "\n"
     final_lines: list[str] = []
     for line in body_no_da.splitlines():
-        m_sz = _SZ_CALL_RE.match(line)
-        if m_sz:
-            sv = m_sz.group(1)
+        m_sz2 = _SZ_CALL_RE.match(line)
+        if m_sz2:
+            sv = m_sz2.group(1)
             if len(re.findall(rf"(?<![A-Za-z0-9_.]){re.escape(sv)}(?![A-Za-z0-9_.])", body_no_da)) <= 1:
                 continue
         final_lines.append(line)
@@ -416,6 +417,39 @@ def _lift_kernel_ir(air_ir: str, arg_schema: Sequence[tuple[str, str, str]], hel
         tg_frame_bytes=_align16(tg_off),
         has_barrier=("@air.wg.barrier" in body_clean),
     )
+
+
+_STORE_F32_G_RE = re.compile(
+    r"^(\s*)store\s+float\s+(%[A-Za-z0-9_.]+|[-0-9.eE+]+|0x[0-9a-fA-F]+),\s*float\s+addrspace\(1\)\*\s+(%[A-Za-z0-9_.]+),\s*align\s+\d+\s*$",
+    re.MULTILINE,
+)
+_STORE_I32_G_RE = re.compile(
+    r"^(\s*)store\s+i32\s+(%[A-Za-z0-9_.]+|-?\d+),\s*i32\s+addrspace\(1\)\*\s+(%[A-Za-z0-9_.]+),\s*align\s+\d+\s*$",
+    re.MULTILINE,
+)
+
+
+def _rewrite_cross_die_scalar_stores(body_ir: str, tag_pfx: str) -> str:
+    """Rewrite 32-bit global scalar stores to masked SLC system-coherent stores to prevent cross-die L2 line false sharing."""
+    ctr = [0]
+
+    def _sub_f32(m: re.Match[str]) -> str:
+        i = ctr[0]
+        ctr[0] = i + 1
+        ind, val, ptr = m.group(1), m.group(2), m.group(3)
+        return (
+            f"{ind}%__xd_v_{tag_pfx}_{i} = bitcast float {val} to i32\n"
+            f"{ind}%__xd_p_{tag_pfx}_{i} = bitcast float addrspace(1)* {ptr} to i32 addrspace(1)*\n"
+            f"{ind}call void @air.store.system_coherent.volatile.i32.p1i32(i32 %__xd_v_{tag_pfx}_{i}, i32 addrspace(1)* noundef align 4 %__xd_p_{tag_pfx}_{i}) #9"
+        )
+
+    def _sub_i32(m: re.Match[str]) -> str:
+        ind, val, ptr = m.group(1), m.group(2), m.group(3)
+        return f"{ind}call void @air.store.system_coherent.volatile.i32.p1i32(i32 {val}, i32 addrspace(1)* noundef align 4 {ptr}) #9"
+
+    out = _STORE_F32_G_RE.sub(_sub_f32, body_ir)
+    out = _STORE_I32_G_RE.sub(_sub_i32, out)
+    return out
 
 
 def _rewrite_tg_refs(body_ir: str, tg_arrays: Sequence[tuple[str, int, str, int]], tg_sym: str, max_sram: int) -> str:
@@ -719,6 +753,8 @@ def compile_persistent_megakernel(
     for lidx, lk in enumerate(lifted_by_key.values()):
         mpfx = lk.module_prefix
         bir = _rewrite_tg_refs(lk.body_ir, lk.tg_arrays, tg_sym, max_sram)
+        if cross_die:
+            bir = _rewrite_cross_die_scalar_stores(bir, f"k{lidx}")
         if mpfx.strip():
             for gm in re.finditer(r"(?m)^(@[A-Za-z0-9_.$]+)\s*=", mpfx):
                 gsym = gm.group(1)
@@ -819,7 +855,7 @@ def compile_persistent_megakernel(
                 f"  %in_r_{ii} = getelementptr inbounds i8, i8 addrspace(1)* %RING_IN, i64 %in_roff_{ii}\n"
                 f"  %in_src_{ii} = select i1 %is_direct, i8 addrspace(1)* {dsym}, i8 addrspace(1)* %in_r_{ii}\n"
             )
-            cpy_ir, cur_prev = _emit_bulk_copy_ir(f"ing_{ii}", f"%in_src_{ii}", msym, nb, total_threads, src_slc=True, dst_slc=False, prev_lbl=cur_prev)
+            cpy_ir, cur_prev = _emit_bulk_copy_ir(f"ing_{ii}", f"%in_src_{ii}", msym, nb, total_threads, src_slc=True, dst_slc=cross_die, prev_lbl=cur_prev)
             ingest_parts.append(cpy_ir)
         ingest_parts.append(_emit_grid_barrier("bar_ing", cur_sense, "%sense_ing", n_tgs, cross_die=cross_die))
         cur_sense = "%sense_ing"
