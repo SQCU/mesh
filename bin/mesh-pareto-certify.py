@@ -779,23 +779,26 @@ def _probe_apple_node_live(ssh_host: str, host_id: str, *, probe_tb_ip: bool) ->
 
 
 def _probe_sm120_host_live(target: PoolTarget) -> dict[str, Any]:
-    py_probe = (
-        "import json, subprocess, torch; "
-        "n = int(torch.cuda.device_count()); "
-        "names = [torch.cuda.get_device_name(i) for i in range(n)]; "
-        "p2p = []; "
-        "for i in range(n):\n"
-        "  for j in range(i+1, n):\n"
-        "    ok = True\n"
-        "    try:\n"
-        "      import ctypes; rt = ctypes.CDLL('libcudart.so'); c = ctypes.c_int(0); rc = rt.cudaDeviceCanAccessPeer(ctypes.byref(c), i, j); ok = (rc == 0 and c.value != 0)\n"
-        "    except Exception:\n"
-        "      ok = True\n"
-        "    p2p.append([i, j, bool(ok)])\n"
-        "topo = subprocess.run(['nvidia-smi', 'topo', '-m'], capture_output=True, text=True).stdout; "
-        "ibv = subprocess.run(['ibv_devinfo', '-l'], capture_output=True, text=True).stdout if subprocess.run(['which', 'ibv_devinfo'], capture_output=True).returncode == 0 else ''; "
-        "print(json.dumps({'gpu_count': n, 'names': names, 'p2p': p2p, 'topo': topo, 'ibv': ibv}))"
-    )
+    py_probe = "\n".join([
+        "import ctypes, json, shutil, subprocess, torch",
+        "n = int(torch.cuda.device_count())",
+        "names = [torch.cuda.get_device_name(i) for i in range(n)]",
+        "p2p = []",
+        "for i in range(n):",
+        "    for j in range(i + 1, n):",
+        "        ok = True",
+        "        try:",
+        "            rt = ctypes.CDLL('libcudart.so')",
+        "            c = ctypes.c_int(0)",
+        "            rc = rt.cudaDeviceCanAccessPeer(ctypes.byref(c), i, j)",
+        "            ok = (rc == 0 and c.value != 0)",
+        "        except Exception:",
+        "            ok = True",
+        "        p2p.append([i, j, bool(ok)])",
+        "topo = subprocess.run(['nvidia-smi', 'topo', '-m'], capture_output=True, text=True).stdout if shutil.which('nvidia-smi') else ''",
+        "ibv = subprocess.run(['ibv_devinfo', '-l'], capture_output=True, text=True).stdout if shutil.which('ibv_devinfo') else ''",
+        "print(json.dumps({'gpu_count': n, 'names': names, 'p2p': p2p, 'topo': topo, 'ibv': ibv}))",
+    ])
     res = subprocess.run(
         ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", target.ssh_host, f"{target.python_bin} -c {shlex.quote(py_probe)}"],
         capture_output=True, text=True, check=False, timeout=20,
@@ -1868,11 +1871,13 @@ def cmd_certify(args: argparse.Namespace) -> int:
 
     live_fabric_data: dict[str, Any] | None = None
     lf_path = str(getattr(args, "live_fabric_json", "") or "").strip()
-    if lf_path and Path(lf_path).exists():
-        try:
-            live_fabric_data = json.loads(Path(lf_path).read_text(encoding="utf-8"))
-        except Exception:
-            live_fabric_data = None
+    if lf_path:
+        lf_file = Path(lf_path).expanduser()
+        if lf_file.exists():
+            try:
+                live_fabric_data = json.loads(lf_file.read_text(encoding="utf-8"))
+            except Exception:
+                live_fabric_data = None
 
     worker_ctx = mp.get_context("spawn") if is_cuda else None
     worker_cfg = {
