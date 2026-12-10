@@ -596,7 +596,7 @@ def _sm120_ipc_rank_proc(rank: int, mode: str, rows: int, cols: int, shard_rows:
                         wire_codec=SM120_TILE_CODEC_BF16,
                         index_mode=SM120_TILE_IDX_CONTIG,
                         monoid_op=SM120_TILE_MONOID_OVERWRITE,
-                        vc_id=1,
+                        vc_id=0,
                         local_flag=flag_ptr,
                         dev_seq=int(seq_buf.data_ptr()),
                     )
@@ -625,7 +625,7 @@ def _sm120_ipc_rank_proc(rank: int, mode: str, rows: int, cols: int, shard_rows:
                         src_row_limit=tot_r,
                         wire_codec=SM120_TILE_CODEC_BF16,
                         index_mode=SM120_TILE_IDX_CONTIG,
-                        vc_id=1,
+                        vc_id=0,
                         dev_seq=int(seq_buf.data_ptr()),
                         dev_done=int(done_buf.data_ptr()),
                         peer_flag=peer_fl_ptr,
