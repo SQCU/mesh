@@ -2775,8 +2775,8 @@ def solve_persistent_kernel_plan(
                 md_ids = df.domain_binding_ids_for(n_coh)
                 md_counts = tuple((G + n_coh - 1 - d_i) // n_coh for d_i in range(n_coh))
                 md_act = sum(1 for c in md_counts if c > 0)
-                if md_act > 1 and (md_ids or ec.domain_binding_recipe == "none"):
-                    geom_list.append(("multi_dispatch", md_counts, md_act, total_cus, md_ids, ec.domain_binding_recipe if md_ids else "none"))
+                if md_act > 1 and len(md_ids) == md_act:
+                    geom_list.append(("multi_dispatch", md_counts, md_act, total_cus, md_ids, ec.domain_binding_recipe))
 
             for geom_kind, dom_counts, active_doms, eff_cus, bind_ids, bind_recipe in geom_list:
                 nz_doms = [c for c in dom_counts if c > 0]
@@ -2889,10 +2889,11 @@ def solve_persistent_kernel_plan(
                             t_bar_sd = float(n_step_xd_bars) * bar_xd_us + float(n_interior_bars) * (bar_dom_us if row_local else bar_xd_us) + probe_tax
                             cand_modes.append(("die_partitioned", True, dom_split, xd_edges, sync_mode, t_bar_sd, t_xd_us, alpha_db, needs_prb))
                         elif geom_kind == "multi_dispatch" and ec.supports_independent_domain_megakernels:
+                            has_phase3 = (wb_bytes > 0) or (out_bytes > 0)
                             t_bar_md = (
                                 bar_xd_us
                                 + (bar_dom_us if in_bytes > 0 else 0.0)
-                                + ((bar_dom_us if row_local else bar_xd_us) if wb_bytes > 0 else 0.0)
+                                + (bar_xd_us if has_phase3 else 0.0)
                                 + float(n_interior_bars) * (bar_dom_us if row_local else bar_xd_us)
                             )
                             cand_modes.append(("multi_dispatch_domain", True, dom_split, xd_edges, sync_mode, t_bar_md, t_xd_us, alpha_db, False))

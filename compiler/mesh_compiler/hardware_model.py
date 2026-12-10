@@ -255,7 +255,7 @@ class ExecutionContract:
 
     @property
     def supports_independent_domain_megakernels(self) -> bool:
-        return self.bindable_domains == "single_domain" and bool(self.cross_dispatch_coresidency_guaranteed)
+        return self.supports_domain_binding and bool(self.cross_dispatch_coresidency_guaranteed)
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> ExecutionContract: return _dc_from_dict(cls, data)
@@ -319,18 +319,16 @@ class DieFabricCaps:
         return self.tg_placement.max_single_domain_tgs(self.coherence_domains)
 
     def max_pinned_single_domain_tgs(self, cus_per_domain: int, max_occ_per_cu: int) -> int:
-        if self.execution_contract.bindable_domains == "single_domain":
+        if self.execution_contract.supports_domain_binding:
             return max(1, int(cus_per_domain) * max(1, int(max_occ_per_cu)))
         return self.max_single_domain_tgs()
 
     def domain_binding_ids_for(self, active_domains: int) -> tuple[int, ...]:
         n = int(active_domains)
-        if n <= 0 or self.execution_contract.bindable_domains != "single_domain":
+        if n <= 0 or n > max(1, int(self.coherence_domains)) or not self.execution_contract.supports_domain_binding:
             return ()
         explicit = self.execution_contract.domain_cluster_group_ids
-        if explicit:
-            return tuple(int(x) for x in explicit[:n]) if len(explicit) >= n else ()
-        return tuple(range(n))
+        return tuple(int(x) for x in explicit[:n]) if len(explicit) >= n else ()
 
     def coherent_access_path(self) -> AccessPathSpec | None:
         return next((a for a in self.access_paths if a.cross_domain_coherent), None)

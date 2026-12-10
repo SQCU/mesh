@@ -22,6 +22,7 @@ import subprocess
 import tempfile
 import threading
 from typing import Any
+import weakref
 
 import torch
 
@@ -392,6 +393,8 @@ def _load_metal_graph_exec_lib() -> ctypes.CDLL:
         _bind_c(lib, "mesh_metal_graph_wait", [vp, u32, ci], ci)
         _bind_c(lib, "mesh_metal_graph_slot_gpu_us", [vp, ci], f64)
         _bind_c(lib, "mesh_metal_graph_run_sync", [vp, ci, u64, ci, vp, vp, ci], ci)
+        _bind_c(lib, "mesh_metal_graph_register_nocopy", [vp, vp, u64], u64)
+        _bind_c(lib, "mesh_metal_graph_unregister_nocopy", [vp, vp], None)
         _METAL_GRAPH_EXEC_LIB = lib
         return lib
 
@@ -1004,6 +1007,7 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
         self._native_lib: ctypes.CDLL | None = None
         self._native_graph: int = 0
         self._native_mtl_ver: int = 0
+        self._nocopy_registered: dict[int, tuple[int, Any]] = {}
         self._active_transport: ExecutionTransport = ExecutionTransport.HOST_SEGMENTED
         self._mega_artifact: Any = None
         self._edge_bindings: dict[str, _BufBinding] = {}
@@ -1270,9 +1274,10 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
             mega_art: Any = None
             mega_in_bufs: tuple[tuple[MetalBuffer, ...], ...] | None = None
             mega_out_bufs: tuple[tuple[MetalBuffer, ...], ...] | None = None
-            if requested is ExecutionTransport.PERSISTENT_MEGAKERNEL and mtl_ver >= 4 and not self._has_multi_stream:
+            kplan = plan.persistent_kernel_plan
+            can_bound_mtl3_mega = bool(kplan is not None and kplan.domain_binding_recipe != "none" and kplan.domain_binding_ids)
+            if requested is ExecutionTransport.PERSISTENT_MEGAKERNEL and (mtl_ver >= 4 or can_bound_mtl3_mega) and not self._has_multi_stream:
                 live_ops = tuple(op for op in self.solved_tile_graph.ops if op.op_id not in self._execution_schedule.absorbed_ops)
-                kplan = plan.persistent_kernel_plan
                 if kplan is not None and kplan.execution_mode in ("single_domain", "die_partitioned", "multi_dispatch_domain"):
                     from .solver_dispatch import EMITTERS
                     tile_by_op = {oid: (bm, bn, bk) for oid, bm, bn, bk in kplan.op_tile_shapes}
@@ -1324,6 +1329,7 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                             if need_coh_op:
                                 md_d = dict(eff_prog.metadata)
                                 md_d["coherent_out"] = True
+                                md_d["coherent_out_volatile"] = bool(kplan.coherent_access_volatile)
                                 eff_prog = replace(eff_prog, metadata=tuple(md_d.items()))
                             try:
                                 r_art = EMITTERS[op_m.lowering_isa](eff_prog, new_pl, self.node_arch)
@@ -1430,6 +1436,90 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                             lib.mesh_metal_graph_add_resident(g_ptr, h)
             eff_in_bufs = mega_in_bufs if mega_in_bufs is not None else self._gen_input_bufs
             eff_out_bufs = mega_out_bufs if mega_out_bufs is not None else self._gen_output_bufs
+            icb_dispatches: list[_MetalKernelDispatch] = list(self._dispatches)
+            direct_out_indices: set[int] = set()
+            if (
+                requested is ExecutionTransport.PERSISTENT_ICB
+                and mtl_ver >= 4
+                and not self._has_multi_stream
+                and self._dispatches
+                and not any(d.indirect_buffer is not None for d in self._dispatches)
+            ):
+                from .solver_dispatch import EMITTERS
+
+                live_ops_icb = tuple(op for op in self.solved_tile_graph.ops if op.op_id not in self._execution_schedule.absorbed_ops)
+                consumed_edges: set[str] = {e for op_c in live_ops_icb for e in op_c.in_edges}
+                wb_edges: set[str] = {s for s, _d, sz in self._layout_writeback_pairs if sz > 0} | {d for _s, d, sz in self._layout_writeback_pairs if sz > 0}
+                in_edge_set = set(self.user_input_names)
+                disp_idx_by_op: dict[str, list[int]] = {}
+                for di, d_cur in enumerate(icb_dispatches):
+                    disp_idx_by_op.setdefault(d_cur.op_id.split("__stage")[0], []).append(di)
+                op_by_out: dict[str, list[SolvedTileOp]] = {}
+                for op_c in live_ops_icb:
+                    for oe in op_c.out_edges:
+                        op_by_out.setdefault(oe, []).append(op_c)
+                for oi, sp in enumerate(self._output_specs):
+                    onm = sp.name
+                    if sp.binding.nbytes < 4096 or (sp.binding.nbytes & 3) != 0 or sp.dtype != torch.bfloat16:
+                        continue
+                    if onm in consumed_edges or onm in wb_edges or onm in in_edge_set:
+                        continue
+                    prods = op_by_out.get(onm, ())
+                    if len(prods) != 1:
+                        continue
+                    op_p = prods[0]
+                    if (
+                        op_p.lowering_isa is not LoweringISA.APPLE_NAX
+                        or op_p.plan is None
+                        or op_p.tile_program is None
+                        or not op_p.out_state.is_bf16
+                        or is_transfer_solved_op(op_p)
+                    ):
+                        continue
+                    d_idxs = disp_idx_by_op.get(op_p.op_id) or []
+                    if len(d_idxs) not in (1, 2):
+                        continue
+                    di = d_idxs[-1]
+                    d_orig = icb_dispatches[di]
+                    if d_orig.pipeline is None or d_orig.blit_step is not None or d_orig.gen_buffer_bindings:
+                        continue
+                    target_buf, target_off = sp.binding.buf, sp.binding.offset
+                    out_slots = [idx for idx, b, off in d_orig.buffer_bindings if b is target_buf and off == target_off]
+                    if len(out_slots) != 1:
+                        continue
+                    md_d = dict(op_p.tile_program.metadata)
+                    md_d["coherent_out"] = True
+                    eff_prog = replace(op_p.tile_program, metadata=tuple(md_d.items()))
+                    try:
+                        coh_art = EMITTERS[op_p.lowering_isa](eff_prog, op_p.plan, self.node_arch)
+                        if coh_art.metallib_bytes is None or not coh_art.kernel_names:
+                            continue
+                        coh_pmap = self._load_pipelines(coh_art.metallib_bytes, coh_art.kernel_names, coh_art.isa.value)
+                        coh_ds = _APPLE_DISPATCH_BUILDERS[op_p.lowering_isa](op_p, coh_art, eff_prog, coh_pmap, self._mega_dispatch_ctx)
+                        if len(coh_ds) != len(d_idxs) or coh_ds[-1].pipeline is None:
+                            continue
+                        d_coh = coh_ds[-1]
+                        coh_out_slots = [idx for idx, b, off in d_coh.buffer_bindings if b is target_buf and off == target_off]
+                        if len(coh_out_slots) != 1:
+                            continue
+                        c_slot = coh_out_slots[0]
+                        gen_binds = tuple(
+                            tuple(
+                                (idx, eff_out_bufs[s][oi], 0) if idx == c_slot else (idx, b, off)
+                                for idx, b, off in d_coh.buffer_bindings
+                            )
+                            for s in range(self._gen_slots)
+                        )
+                        icb_dispatches[di] = replace(
+                            d_coh,
+                            stream_id=d_orig.stream_id,
+                            needs_barrier_before=d_orig.needs_barrier_before,
+                            buffer_bindings=gen_binds[0],
+                            gen_buffer_bindings=gen_binds,
+                        )
+                        direct_out_indices.add(oi)
+                    except Exception:
+                        continue
             for i, (_nm, dst_b) in enumerate(self._input_bindings):
                 rb = (vp * self._gen_slots)(*(eff_in_bufs[s][i].handle for s in range(self._gen_slots)))
                 ro = (u64 * self._gen_slots)(*(eff_in_bufs[s][i].base_offset for s in range(self._gen_slots)))
@@ -1439,12 +1529,13 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
             for i, sp in enumerate(self._output_specs):
                 rb = (vp * self._gen_slots)(*(eff_out_bufs[s][i].handle for s in range(self._gen_slots)))
                 ro = (u64 * self._gen_slots)(*(eff_out_bufs[s][i].base_offset for s in range(self._gen_slots)))
-                if lib.mesh_metal_graph_add_output_binding(g_ptr, sp.binding.buf.handle, sp.binding.buf.base_offset + sp.binding.offset, sp.binding.nbytes, rb, ro) != 0:
+                out_nb = 0 if i in direct_out_indices else sp.binding.nbytes
+                if lib.mesh_metal_graph_add_output_binding(g_ptr, sp.binding.buf.handle, sp.binding.buf.base_offset + sp.binding.offset, out_nb, rb, ro) != 0:
                     raise RuntimeError("mesh_metal_graph_add_output_binding failed")
             for wb in self._writebacks:
                 if lib.mesh_metal_graph_add_writeback(g_ptr, wb.src_buf.handle, wb.src_buf.base_offset + wb.src_offset, wb.dst_buf.handle, wb.dst_buf.base_offset + wb.dst_offset, wb.size) != 0:
                     raise RuntimeError("mesh_metal_graph_add_writeback failed")
-            for d_idx, d in enumerate(self._dispatches):
+            for d_idx, d in enumerate(icb_dispatches):
                 s_idx = sid_to_idx[d.stream_id]
                 if d.blit_step is not None:
                     bs = d.blit_step
@@ -1911,11 +2002,45 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
         self._inflight.append(pending)
         return pending
 
+    @staticmethod
+    def _evict_nocopy_storage(self_ref: Any, base_ptr: int) -> None:
+        inst = self_ref()
+        if inst is None:
+            return
+        inst._nocopy_registered.pop(base_ptr, None)
+        if inst._native_graph and inst._native_lib is not None:
+            inst._native_lib.mesh_metal_graph_unregister_nocopy(inst._native_graph, base_ptr)
+
+    def _maybe_register_nocopy_input(self, t: torch.Tensor) -> None:
+        if (
+            self._active_transport is not ExecutionTransport.PERSISTENT_ICB
+            or not self._native_graph
+            or self._native_lib is None
+            or t.nbytes < 65536
+        ):
+            return
+        st = t.untyped_storage()
+        bp = int(st.data_ptr())
+        snb = int(st.nbytes())
+        if (bp & 16383) != 0 or snb < 16384:
+            return
+        aln = (snb + 16383) & ~16383
+        prev = self._nocopy_registered.get(bp)
+        if prev is not None and prev[0] >= aln:
+            return
+        va = int(self._native_lib.mesh_metal_graph_register_nocopy(self._native_graph, bp, aln) or 0)
+        if va:
+            if prev is not None:
+                prev[1].detach()
+            fin = weakref.finalize(st, self._evict_nocopy_storage, weakref.ref(self), bp)
+            self._nocopy_registered[bp] = (aln, fin)
+
     def _fill_input_ptrs(self, inputs: tuple[torch.Tensor, ...]) -> list[torch.Tensor] | None:
         keep: list[torch.Tensor] | None = None
         ptrs, szs = self._in_ptrs_arr, self._in_sz_arr
         for i, t in enumerate(inputs):
             if t.is_cpu and t.is_contiguous():
+                self._maybe_register_nocopy_input(t)
                 ptrs[i] = t.data_ptr()
                 szs[i] = t.nbytes
             else:
@@ -2139,6 +2264,9 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
         return out
     def close(self) -> None:
         self.wait_all()
+        for _aln, fin in self._nocopy_registered.values():
+            fin.detach()
+        self._nocopy_registered.clear()
         if self._native_graph and self._native_lib is not None:
             self._native_lib.mesh_metal_graph_destroy(self._native_graph)
             self._native_graph = 0

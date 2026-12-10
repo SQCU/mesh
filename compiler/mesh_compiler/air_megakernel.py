@@ -683,10 +683,7 @@ def _rewrite_cross_die_global_stores(body_ir: str, tag_pfx: str, *, coh_volatile
             )
         return f"{ind}call void @air.store.system_coherent{csfx}.i64.p1i64(i64 {val}, i64 addrspace(1)* noundef align 8 {ptr}) #9"
 
-    out = _STORE_GLOBAL_RE.sub(_sub, body_ir)
-    if (not coh_volatile) and ("air.atomic.fence" not in out):
-        out = out.replace("@air.store.system_coherent.volatile.", "@air.store.system_coherent.")
-    return out
+    return _STORE_GLOBAL_RE.sub(_sub, body_ir)
 
 
 def _rewrite_tg_refs(body_ir: str, tg_arrays: Sequence[tuple[str, int, str, int]], tg_sym: str, max_sram: int) -> str:
@@ -813,7 +810,9 @@ def compile_persistent_megakernel(
         and (512 + 32 * ((di + 1) * ws_slots_per_op) <= ws_limit)
         for di, (d, lk) in enumerate(zip(dispatches, disp_lifted))
     )
-    use_hw_probe = dom_part and (not is_multi_disp) and (pl.mapping_kind == "hardware_probe") and (n_doms == 2)
+    use_hw_probe = bool(kernel_plan.entry_probe_required)
+    if use_hw_probe and (is_multi_disp or (not dom_part) or n_doms != 2):
+        return None
     dynamic_dom_tgs = use_hw_probe or is_multi_disp or (dom_part and not equal_dom_counts)
     dom_tgs_ref: int | str = "%dom_tgs" if dynamic_dom_tgs else dom_tgs
     dom_threads_ref: int | str = "%dom_threads" if dynamic_dom_tgs else dom_threads
@@ -1691,11 +1690,22 @@ def compile_persistent_megakernel(
     # 8. Phase 3: State writebacks & SLC output publish
     phase3_parts: list[str] = []
     p3_prev = f"op_{len(dispatches)}"
+    wb_written_keys: set[tuple[int, int]] = set()
     for wi, (s_nm, d_nm, sz) in enumerate(writeback_pairs):
         if sz <= 0 or s_nm == d_nm:
             continue
         sk = (int(edge_bindings[s_nm][0].handle), int(edge_bindings[s_nm][0].base_offset) + int(edge_bindings[s_nm][1]))
         dk = (int(edge_bindings[d_nm][0].handle), int(edge_bindings[d_nm][0].base_offset) + int(edge_bindings[d_nm][1]))
+        if sk in wb_written_keys:
+            if dom_part and eff_split == "row_local":
+                nxt_ds = f"%dsense_wb_{wi}"
+                phase3_parts.append(_emit_grid_barrier(f"bar_wb_{wi}", cur_dsense, nxt_ds, dom_tgs_ref, cross_die=False, bcnt_ptr="%p_dbc", bsense_ptr="%p_dbs"))
+                cur_dsense = nxt_ds
+            else:
+                nxt_s = f"%sense_wb_{wi}"
+                phase3_parts.append(_emit_grid_barrier(f"bar_wb_{wi}", cur_sense, nxt_s, n_tgs, sys_flush=need_slc_stores, cross_die=cross_die))
+                cur_sense = nxt_s
+            wb_written_keys.clear()
         if dom_part and eff_split == "row_local":
             wb_sl = sz // n_doms
             phase3_parts.append(f"  %wb_doff_{wi} = mul nuw i64 %dom_id64, {wb_sl}\n")
@@ -1710,6 +1720,14 @@ def compile_persistent_megakernel(
                 sz, total_threads, src_slc=need_slc_stores, dst_slc=need_slc_stores, prev_lbl=p3_prev, coh_volatile=coh_vol,
             )
         phase3_parts.append(cpy_ir)
+        wb_written_keys.add(dk)
+    if wb_written_keys and any(out_keys[o_nm] in wb_written_keys for o_nm in output_names if out_off_map[o_nm][1] > 0):
+        if dom_part and eff_split == "row_local":
+            phase3_parts.append(_emit_grid_barrier("bar_wb_pub", cur_dsense, "%dsense_wb_pub", dom_tgs_ref, cross_die=False, bcnt_ptr="%p_dbc", bsense_ptr="%p_dbs"))
+            cur_dsense = "%dsense_wb_pub"
+        else:
+            phase3_parts.append(_emit_grid_barrier("bar_wb_pub", cur_sense, "%sense_wb_pub", n_tgs, sys_flush=need_slc_stores, cross_die=cross_die))
+            cur_sense = "%sense_wb_pub"
     for oi, o_nm in enumerate(output_names):
         o_roff, nb = out_off_map[o_nm]
         if nb <= 0:
@@ -1869,6 +1887,8 @@ def compile_persistent_megakernel(
     use_bind = bind_recipe != "none" and bool(bind_ids)
     domain_dispatches: list[tuple[str, int, int, bool]] = []
     if is_multi_disp:
+        if use_bind and len(bind_ids) < len(act_dom_pairs):
+            return None
         tg_off = 0
         for d_idx, (_phys_d, c_d) in enumerate(act_dom_pairs):
             dk_name = f"{kernel_name}_d{d_idx}"
@@ -1879,7 +1899,7 @@ def compile_persistent_megakernel(
                 + "  ret void\n}\n"
             )
             mb._register(AirKernelSpec(dk_name, "air_dyn", wg_size, dyn_args=tuple(dyn_args)), wrap_ir)
-            cg_i = bind_ids[d_idx] if d_idx < len(bind_ids) else d_idx
+            cg_i = bind_ids[d_idx] if use_bind else 0
             domain_dispatches.append((dk_name, int(c_d), int(cg_i), bool(use_bind)))
             tg_off += int(c_d)
     else:

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #import <Metal/Metal.h>
 #import <Foundation/Foundation.h>
+#import <dispatch/dispatch.h>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -146,6 +147,15 @@ struct InputBind {
     std::vector<__strong id<MTLBuffer>> ring_bufs;
     std::vector<uint64_t> ring_offs;
     std::vector<uint8_t *> ring_cpu_ptrs;
+    std::vector<__strong id<MTLBuffer>> in_va_bufs;
+    std::vector<uint64_t *> in_va_ptrs;
+};
+
+struct NoCopyEntry {
+    __strong id<MTLBuffer> buf;
+    uint64_t base_ptr;
+    uint64_t len;
+    uint64_t gpu_va;
 };
 
 struct OutputBind {
@@ -208,6 +218,7 @@ struct MeshMetalGraph {
     uint64_t const_slab_bytes;
 
     std::vector<__strong id<MTLResource>> extra_residents;
+    std::vector<NoCopyEntry> nocopy_entries;
 
     std::vector<InputBind> inputs;
     std::vector<OutputBind> outputs;
@@ -546,6 +557,23 @@ static int icb_wait_impl(MeshMetalGraph *g, uint32_t seq, int g_slot) {
     }
 }
 
+static inline void parallel_memcpy(uint8_t *dst, const void *src, uint64_t nb) {
+    if (nb < (1ull << 20)) {
+        memcpy(dst, src, nb);
+        return;
+    }
+    const uint8_t *sp = reinterpret_cast<const uint8_t *>(src);
+    constexpr size_t kChunks = 8;
+    const size_t chunk = (size_t)((nb + kChunks - 1) / kChunks);
+    dispatch_apply(kChunks, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t c) {
+        size_t off = c * chunk;
+        if (off < nb) {
+            size_t len = (off + chunk <= nb) ? chunk : (size_t)(nb - off);
+            memcpy(dst + off, sp + off, len);
+        }
+    });
+}
+
 static int icb_submit_with_inputs_impl(
     MeshMetalGraph *g,
     int g_slot,
@@ -563,13 +591,30 @@ static int icb_submit_with_inputs_impl(
     (void)step_gen; (void)use_input_blits; (void)use_output_blits; (void)serialize_with_prev;
     if (n_inputs != (int)g->inputs.size()) return -2;
     for (int i = 0; i < n_inputs; i++) {
+        auto &ib = g->inputs[i];
         uint64_t nb = in_nbytes[i];
-        if (nb > g->inputs[i].nbytes) return -3;
-        uint8_t *dst = g->inputs[i].ring_cpu_ptrs[g_slot];
+        if (nb > ib.nbytes) return -3;
+        uint8_t *dst = ib.ring_cpu_ptrs[g_slot];
+        uint64_t src_va = ib.ring_bufs[g_slot].gpuAddress + ib.ring_offs[g_slot];
         if (nb > 0 && in_cpu_ptrs[i] != dst) {
-            memcpy(dst, in_cpu_ptrs[i], nb);
+            uint64_t uptr = reinterpret_cast<uintptr_t>(in_cpu_ptrs[i]);
+            bool matched_nocopy = false;
+            for (const auto &nc : g->nocopy_entries) {
+                if (uptr >= nc.base_ptr && (uptr + nb) <= (nc.base_ptr + nc.len)) {
+                    src_va = nc.gpu_va + (uptr - nc.base_ptr);
+                    matched_nocopy = true;
+                    break;
+                }
+            }
+            if (!matched_nocopy) {
+                parallel_memcpy(dst, in_cpu_ptrs[i], nb);
+            }
+        }
+        if ((size_t)g_slot < ib.in_va_ptrs.size() && ib.in_va_ptrs[g_slot]) {
+            *ib.in_va_ptrs[g_slot] = src_va;
         }
     }
+    std::atomic_thread_fence(std::memory_order_release);
     uint32_t seq = ++g->next_seq;
     g->slot_seq[g_slot] = seq;
     MeshMetalTimestampHandle *th = g->slot_handles[g_slot];
@@ -629,7 +674,9 @@ static void mega_drain_parked(MeshMetalGraph *g) {
     g->mega_ctrl_ptr[0].store(0xFFFFFFFFu, std::memory_order_release);
     uint32_t target = g->mega_cb_epoch;
     bool drained = wait_atomic_ge_bounded(&g->mega_ctrl_ptr[192], target, 5000, &g->mega_ctrl_ptr[416]);
-    if (!drained) g->mega_ctrl_dirty = true;
+    bool aborted = g->mega_ctrl_ptr[416].load(std::memory_order_acquire) != 0u;
+    bool cb3_busy = g->mega_use_mtl3_concurrent && g->mega_cb3 != nil && [g->mega_cb3 status] < MTLCommandBufferStatusCompleted;
+    if (!drained || aborted || cb3_busy) g->mega_ctrl_dirty = true;
     g->mega_live = false;
     release_active_resident_if_self(g);
 }
@@ -645,7 +692,9 @@ static bool mega_arm_fresh(MeshMetalGraph *g) {
         }
         g->mega_live = false;
     }
-    if (!prev_drained || g->mega_ctrl_dirty) {
+    bool prev_aborted = g->mega_ctrl_ptr && (g->mega_ctrl_ptr[416].load(std::memory_order_acquire) != 0u);
+    bool prev_cb3_incomplete = g->mega_use_mtl3_concurrent && g->mega_cb3 != nil && [g->mega_cb3 status] < MTLCommandBufferStatusCompleted;
+    if (!prev_drained || prev_aborted || prev_cb3_incomplete || g->mega_ctrl_dirty) {
         id<MTLBuffer> fresh_ctrl = [g->dev newBufferWithLength:16384 options:MTLResourceStorageModeShared];
         if (!fresh_ctrl) {
             g->mega_ctrl_dirty = true;
@@ -715,14 +764,23 @@ static bool mega_arm_fresh(MeshMetalGraph *g) {
         return true;
     }
     if (@available(macOS 26.0, *)) {
-        id<MTL4CommandQueue> q = (id<MTL4CommandQueue>)g->q4[0];
+        id<MTL4CommandQueue> q = (!g->q4.empty()) ? (id<MTL4CommandQueue>)g->q4[0] : nil;
         id<MTL4CommandAllocator> alloc = (id<MTL4CommandAllocator>)g->mega_alloc;
         id<MTL4CommandBuffer> cb = (id<MTL4CommandBuffer>)g->mega_cb;
         id<MTLResidencySet> rset = (id<MTLResidencySet>)g->rset4;
+        if (!q || !alloc || !cb || !rset) {
+            g->mega_live = false;
+            return false;
+        }
         [alloc reset];
         [cb beginCommandBufferWithAllocator:alloc];
         [cb useResidencySet:rset];
         id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
+        if (!ce) {
+            [cb endCommandBuffer];
+            g->mega_live = false;
+            return false;
+        }
         for (const auto &d : g->mega_domains) {
             [ce setComputePipelineState:d.pso];
             [ce setArgumentTable:(id<MTL4ArgumentTable>)g->mega_atab];
@@ -731,8 +789,10 @@ static bool mega_arm_fresh(MeshMetalGraph *g) {
         [ce endEncoding];
         [cb endCommandBuffer];
         [q commit:&cb count:1];
+        return true;
     }
-    return true;
+    g->mega_live = false;
+    return false;
 }
 
 static inline uint32_t mega_ring_step(MeshMetalGraph *g, int slot_val) {
@@ -1450,7 +1510,66 @@ void mesh_metal_graph_destroy(MeshMetalGraph *g) {
         for (auto &h : g->slot_handles) {
             if (h) h->_graph = nullptr;
         }
+        g->nocopy_entries.clear();
         delete g;
+    }
+}
+
+uint64_t mesh_metal_graph_register_nocopy(MeshMetalGraph *g, void *user_ptr, uint64_t aligned_nbytes) {
+    if (!g || !g->use_mtl4 || !g->rset4 || !user_ptr || aligned_nbytes < 16384ull) return 0ull;
+    uintptr_t uptr = reinterpret_cast<uintptr_t>(user_ptr);
+    if ((uptr & 16383u) != 0u) return 0ull;
+    uint64_t aln = (aligned_nbytes + 16383ull) & ~16383ull;
+    @autoreleasepool {
+        if (@available(macOS 26.0, *)) {
+            id<MTLResidencySet> rset = (id<MTLResidencySet>)g->rset4;
+            for (auto &nc : g->nocopy_entries) {
+                if (nc.base_ptr == (uint64_t)uptr) {
+                    if (nc.len >= aln) return nc.gpu_va;
+                    [rset removeAllocation:nc.buf];
+                    id<MTLBuffer> nb = [g->dev newBufferWithBytesNoCopy:user_ptr length:(NSUInteger)aln options:MTLResourceStorageModeShared deallocator:nil];
+                    if (!nb) { [rset commit]; return 0ull; }
+                    [rset addAllocation:nb];
+                    [rset commit];
+                    nc.buf = nb;
+                    nc.len = aln;
+                    nc.gpu_va = nb.gpuAddress;
+                    return nc.gpu_va;
+                }
+            }
+            if (g->nocopy_entries.size() >= 64) {
+                [rset removeAllocation:g->nocopy_entries.front().buf];
+                g->nocopy_entries.erase(g->nocopy_entries.begin());
+            }
+            id<MTLBuffer> b = [g->dev newBufferWithBytesNoCopy:user_ptr length:(NSUInteger)aln options:MTLResourceStorageModeShared deallocator:nil];
+            if (!b) return 0ull;
+            [rset addAllocation:b];
+            [rset commit];
+            uint64_t va = b.gpuAddress;
+            g->nocopy_entries.push_back({b, (uint64_t)uptr, aln, va});
+            return va;
+        }
+    }
+    return 0ull;
+}
+
+void mesh_metal_graph_unregister_nocopy(MeshMetalGraph *g, void *user_ptr) {
+    if (!g || !user_ptr) return;
+    uint64_t uptr = reinterpret_cast<uintptr_t>(user_ptr);
+    @autoreleasepool {
+        for (auto it = g->nocopy_entries.begin(); it != g->nocopy_entries.end(); ++it) {
+            if (it->base_ptr == uptr) {
+                if (@available(macOS 26.0, *)) {
+                    if (g->rset4) {
+                        id<MTLResidencySet> rset = (id<MTLResidencySet>)g->rset4;
+                        [rset removeAllocation:it->buf];
+                        [rset commit];
+                    }
+                }
+                g->nocopy_entries.erase(it);
+                return;
+            }
+        }
     }
 }
 
@@ -1664,7 +1783,11 @@ static bool can_build_persistent_icb(MeshMetalGraph *g) {
 int mesh_metal_graph_finalize_with_plan(MeshMetalGraph *g, int requested_transport, int batch_window_steps) {
     if (!g) return -1;
     @autoreleasepool {
-        bool want_mega = (requested_transport == MESH_MTL_TRANSPORT_PERSISTENT_MEGAKERNEL) && g->use_mtl4 && g->num_streams == 1 && !g->mega_domains.empty();
+        bool any_cluster_bind = false;
+        for (const auto &d : g->mega_domains) {
+            if (d.use_cluster_binding) any_cluster_bind = true;
+        }
+        bool want_mega = (requested_transport == MESH_MTL_TRANSPORT_PERSISTENT_MEGAKERNEL) && (g->use_mtl4 || any_cluster_bind) && g->num_streams == 1 && !g->mega_domains.empty();
         bool want_icb = (!want_mega) && (requested_transport == MESH_MTL_TRANSPORT_PERSISTENT_ICB) && can_build_persistent_icb(g);
 
         // Pre-reserve const_slab entries for all ICB copy_u32 counts when building ICB
@@ -1693,9 +1816,21 @@ int mesh_metal_graph_finalize_with_plan(MeshMetalGraph *g, int requested_transpo
             }
             in_meta.resize(g->gen_slots);
             out_meta.resize(g->gen_slots);
+            for (auto &ib : g->inputs) {
+                ib.in_va_bufs.resize(g->gen_slots);
+                ib.in_va_ptrs.resize(g->gen_slots, nullptr);
+                for (int s = 0; s < g->gen_slots; s++) {
+                    id<MTLBuffer> vb = [g->dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+                    uint64_t *vp = reinterpret_cast<uint64_t *>(vb.contents);
+                    memset(vp, 0, 256);
+                    *vp = ib.ring_bufs[s].gpuAddress + ib.ring_offs[s];
+                    ib.in_va_bufs[s] = vb;
+                    ib.in_va_ptrs[s] = vp;
+                }
+            }
             for (int s = 0; s < g->gen_slots; s++) {
                 for (const auto &ib : g->inputs) {
-                    if (ib.nbytes > 0) in_meta[s].push_back(add_copy_meta(ib.ring_bufs[s], ib.ring_offs[s], ib.dst_buf, ib.dst_off, ib.nbytes));
+                    if (ib.nbytes > 0) in_meta[s].push_back(add_copy_meta(ib.in_va_bufs[s], 0ull, ib.dst_buf, ib.dst_off, ib.nbytes));
                 }
                 for (const auto &ob : g->outputs) {
                     if (ob.nbytes > 0) out_meta[s].push_back(add_copy_meta(ob.src_buf, ob.src_off, ob.ring_bufs[s], ob.ring_offs[s], ob.nbytes));
@@ -1718,6 +1853,62 @@ int mesh_metal_graph_finalize_with_plan(MeshMetalGraph *g, int requested_transpo
             }
         }
 
+        if (want_mega && any_cluster_bind) {
+            g->mega_ctrl_buf = [g->dev newBufferWithLength:16384 options:MTLResourceStorageModeShared];
+            if (g->mega_ctrl_buf) {
+                memset(g->mega_ctrl_buf.contents, 0, 16384);
+                g->mega_ctrl_ptr = reinterpret_cast<std::atomic<uint32_t> *>(g->mega_ctrl_buf.contents);
+
+                uint32_t max_pt_idx = 0;
+                for (const auto &bb : g->mega_bufs) {
+                    if (bb.slot >= 1000u && (bb.slot - 1000u + 1u) > max_pt_idx) {
+                        max_pt_idx = bb.slot - 1000u + 1u;
+                    }
+                }
+                size_t pt_bytes = max_pt_idx > 0 ? ((size_t)max_pt_idx * sizeof(uint64_t)) : 256u;
+                if (pt_bytes < 256u) pt_bytes = 256u;
+                g->mega_ptr_table_buf = [g->dev newBufferWithLength:pt_bytes options:MTLResourceStorageModeShared];
+                if (g->mega_ptr_table_buf) {
+                    memset(g->mega_ptr_table_buf.contents, 0, pt_bytes);
+                    uint64_t *pt = reinterpret_cast<uint64_t *>(g->mega_ptr_table_buf.contents);
+                    for (const auto &bb : g->mega_bufs) {
+                        if (bb.slot >= 1000u) {
+                            pt[bb.slot - 1000u] = bb.buf.gpuAddress + bb.off;
+                        }
+                    }
+                    NSMutableSet<id<MTLResource>> *m3_res = [NSMutableSet set];
+                    [m3_res addObject:g->done_flag_buf];
+                    [m3_res addObject:g->mega_ctrl_buf];
+                    [m3_res addObject:g->mega_ptr_table_buf];
+                    if (g->const_slab) [m3_res addObject:g->const_slab];
+                    for (const auto &r : g->extra_residents) if (r) [m3_res addObject:r];
+                    for (const auto &ib : g->inputs) {
+                        [m3_res addObject:ib.dst_buf];
+                        for (const auto &rb : ib.ring_bufs) [m3_res addObject:rb];
+                        for (const auto &vb : ib.in_va_bufs) if (vb) [m3_res addObject:vb];
+                    }
+                    for (const auto &ob : g->outputs) {
+                        [m3_res addObject:ob.src_buf];
+                        for (const auto &rb : ob.ring_bufs) [m3_res addObject:rb];
+                    }
+                    for (const auto &wb : g->writebacks) {
+                        [m3_res addObject:wb.src_buf];
+                        [m3_res addObject:wb.dst_buf];
+                    }
+                    for (const auto &bb : g->mega_bufs) [m3_res addObject:bb.buf];
+                    g->mega_mtl3_resources.clear();
+                    g->mega_mtl3_resources.reserve(m3_res.count);
+                    for (id<MTLResource> r in m3_res) g->mega_mtl3_resources.push_back(r);
+                    g->mega_use_mtl3_concurrent = true;
+                    for (auto &h : g->slot_handles) h->_is_icb = true;
+                    g->active_transport = MESH_MTL_TRANSPORT_PERSISTENT_MEGAKERNEL;
+                    g->ops = &kExecOpsPersistentMegakernel;
+                    g->finalized = true;
+                    return 0;
+                }
+            }
+        }
+
         if (!g->use_mtl4) {
             if (g->num_streams > 1) return -3;
             g->ops = &kExecOpsDirectMtl3Single;
@@ -1735,6 +1926,7 @@ int mesh_metal_graph_finalize_with_plan(MeshMetalGraph *g, int requested_transpo
             for (const auto &ib : g->inputs) {
                 [allocs addObject:ib.dst_buf];
                 for (const auto &rb : ib.ring_bufs) [allocs addObject:rb];
+                for (const auto &vb : ib.in_va_bufs) if (vb) [allocs addObject:vb];
             }
             for (const auto &ob : g->outputs) {
                 [allocs addObject:ob.src_buf];
@@ -1785,18 +1977,7 @@ int mesh_metal_graph_finalize_with_plan(MeshMetalGraph *g, int requested_transpo
                     id<MTL4CommandQueue> q = rset ? [g->dev newMTL4CommandQueue] : nil;
                     if (rset && q && g->mega_ptr_table_buf) {
                         g->mega_use_mtl3_concurrent = false;
-                        for (const auto &d : g->mega_domains) {
-                            if (d.use_cluster_binding) g->mega_use_mtl3_concurrent = true;
-                        }
                         g->mega_mtl3_resources.clear();
-                        if (g->mega_use_mtl3_concurrent) {
-                            g->mega_mtl3_resources.reserve(allocs.count);
-                            for (id<MTLAllocation> a in allocs) {
-                                if ([a conformsToProtocol:@protocol(MTLResource)]) {
-                                    g->mega_mtl3_resources.push_back((id<MTLResource>)a);
-                                }
-                            }
-                        }
                         for (id<MTLAllocation> a in allocs) [rset addAllocation:a];
                         [rset commit];
                         [rset requestResidency];
@@ -1871,7 +2052,8 @@ int mesh_metal_graph_finalize_with_plan(MeshMetalGraph *g, int requested_transpo
                         [c setKernelBuffer:cm.dst offset:cm.dst_off atIndex:1];
                         [c setKernelBuffer:g->const_slab offset:cm.cfg_slab_off atIndex:2];
                         if (bar) [c setBarrier]; else [c clearBarrier];
-                        uint32_t tgs = (cm.n_u32 + 255u) >> 8;
+                        uint32_t n_vec = (cm.n_u32 + 3u) >> 2;
+                        uint32_t tgs = (n_vec + 255u) >> 8;
                         [c concurrentDispatchThreadgroups:MTLSizeMake(tgs > 0 ? tgs : 1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                     };
                     for (int s = 0; s < g->gen_slots; s++) {
