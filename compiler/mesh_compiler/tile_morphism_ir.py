@@ -342,15 +342,16 @@ def compose_tile_morphisms(f1: TileMorphism, f2: TileMorphism, *, name: str | No
         if s1.frame != s2.frame or s1.codec != s2.codec or s1.layout != s2.layout or s1.numerics_tag != s2.numerics_tag:
             raise TileMorphismError(f"TileFiberState mismatch at seam key {key!r}: {s1} vs {s2}")
 
-    # Preserve internal producer keys; alpha-rename any colliding private internal keys from f2
+    # Preserve internal producer keys; alpha-rename any private f2 key colliding with f1 fibers OR f1 inputs/reads
     merged_fibers: dict[Key, Fiber[Any]] = dict(f1.fibers)
     seam_keys = set(f1.cod.all_keys())
+    f1_occupied = set(merged_fibers) | set(f1.dom.all_keys()) | {r for fib in f1.fibers.values() for r in fib.read_keys()}
     f2_cod_keys = set(f2.cod.all_keys())
     rename_f2: dict[Key, Key] = {}
-    used_versions = {k[0] for k in merged_fibers} | {k[0] for k in f2.fibers}
+    used_versions = {k[0] for k in f1_occupied} | {k[0] for k in f2.fibers}
     next_ver = (max(used_versions) + 1) if used_versions else 1
     for k in f2.fibers:
-        if k in merged_fibers:
+        if k in f1_occupied:
             if k in f2_cod_keys:
                 raise TileMorphismError(f"Output key collision {k!r} in composition {f1.name!r} -> {f2.name!r}")
             new_k: Key = (next_ver, k[1], k[2])
@@ -472,6 +473,8 @@ def verify_scheduled_tile_morphism(sched: ScheduledTileMorphism) -> None:
                     f"({hop.wire_codec.label()} vs {fib_mon_name})"
                 )
         for fv in rhg.fold_vertices:
+            if not fv.monoid.is_associative:
+                raise TileMorphismError(f"Non-associative fold vertex at {fv.locus} for {key!r} is illegal")
             mp = classify_monoid_algebra(fv.monoid.combine_ir)
             if not is_homomorphic_for_monoid(fv.state.codec, mp.canonical_name):
                 raise TileMorphismError(

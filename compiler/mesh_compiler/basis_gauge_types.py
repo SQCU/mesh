@@ -396,13 +396,10 @@ def type_check_program(
     fold_mon = getattr(fold, "monoid", None)
     raw_mk = str(getattr(fold_mon, "combine_kind", "c0_add"))
     is_custom_prod = False
-    try:
-        monoid = parse_monoid_kind(raw_mk)
-    except BasisGaugeTypeError:
+    cir = getattr(fold_mon, "combine_ir", None)
+    if cir is not None:
         from .algebra import classify_monoid_algebra
-        ac = int(getattr(fold_mon, "alg_class", 1))
-        cir = getattr(fold_mon, "combine_ir", None)
-        mp = classify_monoid_algebra(cir) if cir is not None else classify_monoid_algebra(raw_mk)
+        mp = classify_monoid_algebra(cir)
         if mp.is_product:
             is_custom_prod = True
             monoid = MonoidAlgebraClass.C0_MAX
@@ -410,14 +407,42 @@ def type_check_program(
             monoid = MonoidAlgebraClass.OVERWRITE
         elif mp.is_nonlinear_coord:
             monoid = MonoidAlgebraClass.C0_MAX
-        elif ac == 3 or mp.is_affine_scan or mp.is_matrix_scan:
-            monoid = MonoidAlgebraClass.C2_MATRIX_SCAN if mp.is_matrix_scan else MonoidAlgebraClass.C2_AFFINE_SCAN
-        elif ac == 2:
-            monoid = MonoidAlgebraClass.C1_ONLINE_SOFTMAX if (cir is not None and bool(getattr(cir, "has_vector_carrier", False))) else MonoidAlgebraClass.C1_ONLINE_LSE
+        elif mp.is_matrix_scan:
+            monoid = MonoidAlgebraClass.C2_MATRIX_SCAN
+        elif mp.is_affine_scan:
+            monoid = MonoidAlgebraClass.C2_AFFINE_SCAN
+        elif mp.is_online_softmax:
+            monoid = MonoidAlgebraClass.C1_ONLINE_SOFTMAX
+        elif mp.is_welford:
+            monoid = MonoidAlgebraClass.C1_WELFORD
+        elif int(getattr(cir, "alg_class", 1)) == 2:
+            monoid = MonoidAlgebraClass.C1_ONLINE_SOFTMAX if bool(getattr(cir, "has_vector_carrier", False)) else MonoidAlgebraClass.C1_ONLINE_LSE
         elif mp.is_sum_like:
             monoid = MonoidAlgebraClass.C0_ADD
         else:
-            raise _fail(f"Unrecognized non-sum monoid {raw_mk!r}", "type_check_program", "known or structurally classified MonoidCombineIR", raw_mk)
+            monoid = parse_monoid_kind(raw_mk)
+    else:
+        try:
+            monoid = parse_monoid_kind(raw_mk)
+        except BasisGaugeTypeError:
+            from .algebra import classify_monoid_algebra
+            ac = int(getattr(fold_mon, "alg_class", 1))
+            mp = classify_monoid_algebra(raw_mk)
+            if mp.is_product:
+                is_custom_prod = True
+                monoid = MonoidAlgebraClass.C0_MAX
+            elif mp.is_overwrite:
+                monoid = MonoidAlgebraClass.OVERWRITE
+            elif mp.is_nonlinear_coord:
+                monoid = MonoidAlgebraClass.C0_MAX
+            elif ac == 3 or mp.is_affine_scan or mp.is_matrix_scan:
+                monoid = MonoidAlgebraClass.C2_MATRIX_SCAN if mp.is_matrix_scan else MonoidAlgebraClass.C2_AFFINE_SCAN
+            elif ac == 2:
+                monoid = MonoidAlgebraClass.C1_ONLINE_LSE
+            elif mp.is_sum_like:
+                monoid = MonoidAlgebraClass.C0_ADD
+            else:
+                raise _fail(f"Unrecognized non-sum monoid {raw_mk!r}", "type_check_program", "known or structurally classified MonoidCombineIR", raw_mk)
     raw_gm, is_block_scalar = meta.get("scan_gain_mode", meta.get("gain_mode", "")), meta.get("is_block_scalar_gain", True)
     for node in (getattr(fold, "body", ()) if fold is not None else ()):
         pdict = _raw_payload_to_dict(getattr(node, "params", None))

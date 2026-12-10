@@ -39,8 +39,8 @@
 
 ## 5. Exact Discrete Pareto Frontiers (No Convex-Hull Deletion)
 
-- [\] Replace `_layer_pareto_hull` lower-convex-envelope pruning (`codec_optimizer.py:62-72,200,211`, `codec_algebra.py:1853`) with exact discrete Pareto nondominance `pareto_nondominated` for indivisible layer codec assignments (retaining convexification only when an explicit, executable mixed-stratum partition realizes the fractional combination). *(pending re-review: removed KL sweep that dropped faster nondominated points per Codex 5843cbbcb)*
-- [\] Update the network knapsack / Lagrangian-with-discrete-refinement allocator (`optimize_network_codecs`) so non-convex Pareto points such as `(bytes=2, KL=6)` between `(1, 10)` and `(3, 0)` remain feasible and selectable under tight memory/KL caps. *(pending re-review: added pairwise downgrade/upgrade swap refinement solving Codex 5843cbbcb 2-layer counterexample)*
+- [\] Replace `_layer_pareto_hull` lower-convex-envelope pruning (`codec_optimizer.py:62-72,200,211`, `codec_algebra.py:1853`) with exact discrete Pareto nondominance `pareto_nondominated` for indivisible layer codec assignments (retaining convexification only when an explicit, executable mixed-stratum partition realizes the fractional combination). *(pending re-review: pass `eps=0.0` to `pareto_nondominated` per Codex 49cdf4aaa)*
+- [ ] Update the network knapsack / Lagrangian-with-discrete-refinement allocator (`optimize_network_codecs`) so non-convex Pareto points such as `(bytes=2, KL=6)` between `(1, 10)` and `(3, 0)` remain feasible and selectable under tight memory/KL caps. *(kept open per Codex 49cdf4aaa: 1-swap solves 2-layer cases, need exact DP / k-swap for 3-layer multi-downgrade counterexample)*
 - [ ] Add a regression test on the counterexample `{(1,10), (2,6), (3,0)}` with cap `(bytes <= 2, KL <= 6)` confirming feasible selection of `(2,6)` instead of `NoFeasiblePlanError`. *(review: —)*
 
 ## 6. Verification & Fleet Pareto Certification

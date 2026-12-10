@@ -317,6 +317,9 @@ class ScalarSelect:
 ScalarExpr = ScalarConst | ScalarVar | ScalarUnary | ScalarBinary | ScalarSelect
 
 
+SCALAR_POS_EPS: float = 1.0e-30
+
+
 def eval_scalar_expr(expr: ScalarExpr, env: Mapping[str, float]) -> float:
     if isinstance(expr, ScalarConst):
         return float(expr.value)
@@ -327,10 +330,10 @@ def eval_scalar_expr(expr: ScalarExpr, env: Mapping[str, float]) -> float:
         uop = expr.op
         if uop == "exp": return math.exp(min(88.0, max(-88.0, v)))
         if uop == "exp2": return math.pow(2.0, min(126.0, max(-126.0, v)))
-        if uop == "log": return math.log(max(1e-38, v))
-        if uop == "log2": return math.log2(max(1e-38, v))
+        if uop == "log": return math.log(max(SCALAR_POS_EPS, v))
+        if uop == "log2": return math.log2(max(SCALAR_POS_EPS, v))
         if uop == "sqrt": return math.sqrt(max(0.0, v))
-        if uop == "rsqrt": return 1.0 / math.sqrt(max(1e-38, v))
+        if uop == "rsqrt": return 1.0 / math.sqrt(max(SCALAR_POS_EPS, v))
         if uop == "abs": return abs(v)
         if uop == "neg": return -v
         if uop == "tanh": return math.tanh(v)
@@ -696,12 +699,12 @@ def scalar_expr_diff(expr: ScalarExpr, var: str) -> ScalarExpr:
     if uop == "neg": return _s_neg(dx)
     if uop == "exp": return _s_mul(ScalarUnary("exp", x), dx)
     if uop == "exp2": return _s_mul(_s_mul(ScalarConst(math.log(2.0)), ScalarUnary("exp2", x)), dx)
-    if uop == "log": return _s_div(dx, x)
-    if uop == "log2": return _s_div(dx, _s_mul(ScalarConst(math.log(2.0)), x))
-    if uop == "sqrt": return _s_div(_s_mul(ScalarConst(0.5), dx), ScalarUnary("sqrt", x))
+    if uop == "log": return ScalarSelect("gt", x, ScalarConst(SCALAR_POS_EPS), _s_div(dx, x), ScalarConst(0.0))
+    if uop == "log2": return ScalarSelect("gt", x, ScalarConst(SCALAR_POS_EPS), _s_div(dx, _s_mul(ScalarConst(math.log(2.0)), x)), ScalarConst(0.0))
+    if uop == "sqrt": return ScalarSelect("gt", x, ScalarConst(0.0), _s_div(_s_mul(ScalarConst(0.5), dx), ScalarUnary("sqrt", x)), ScalarConst(0.0))
     if uop == "rsqrt":
         r = ScalarUnary("rsqrt", x)
-        return _s_mul(_s_mul(ScalarConst(-0.5), _s_mul(r, _s_mul(r, r))), dx)
+        return ScalarSelect("gt", x, ScalarConst(SCALAR_POS_EPS), _s_mul(_s_mul(ScalarConst(-0.5), _s_mul(r, _s_mul(r, r))), dx), ScalarConst(0.0))
     if uop == "recip": return _s_div(_s_neg(dx), _s_mul(x, x))
     if uop == "abs": return ScalarSelect("ge", x, ScalarConst(0.0), dx, _s_neg(dx))
     if uop == "relu": return ScalarSelect("gt", x, ScalarConst(0.0), dx, ScalarConst(0.0))

@@ -71,7 +71,7 @@ def _layer_pareto_hull(
     so indivisible layer assignments under tight resource/KL caps are never falsely pruned.
     """
     eff_cf = cost_fn or (lambda x: (float(resource_fn(x)), float(x.weighted_kl), float(x.total_bytes), float(x.time_us)))
-    nd = ca.pareto_nondominated(pts, eff_cf)
+    nd = ca.pareto_nondominated(pts, eff_cf, eps=0.0)
     return sorted(nd, key=lambda p: (float(resource_fn(p)), float(p.weighted_kl), float(p.total_bytes), float(p.time_us)))
 
 def _spec_elems(s: LayerCodecSpec) -> float:
@@ -863,7 +863,7 @@ def _pack_streams_recursive(wf: torch.Tensor, expr: CodecExpr, pfx: str, out: di
         d = (geo / chan_rms).pow(alpha).clamp(0.125, 8.0).to(torch.float32).contiguous()
         out[f"{pfx}diag"] = d
         w_scaled = (wf * d.unsqueeze(0)).contiguous()
-        w_hat_scaled = _pack_streams_recursive(w_scaled, expr.inner, pfx, out, fixed_rscale=fixed_rscale, absorb_fwht64=absorb_fwht64, per_row_i8=per_row_i8)
+        w_hat_scaled = _pack_streams_recursive(w_scaled, expr.inner, f"{pfx}dg_", out, fixed_rscale=fixed_rscale, absorb_fwht64=absorb_fwht64, per_row_i8=per_row_i8)
         return (w_hat_scaled / d.unsqueeze(0)).contiguous()
     if isinstance(expr, ca.OrthoWrap):
         if not absorb_fwht64: return _pack_streams_recursive(wf, expr.inner, pfx, out, fixed_rscale=fixed_rscale, absorb_fwht64=False, per_row_i8=per_row_i8)

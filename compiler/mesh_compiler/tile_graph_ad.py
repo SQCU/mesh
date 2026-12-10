@@ -11,11 +11,11 @@ from typing import Any
 
 from . import fabric_flow_ir as ff, numerics_ir as nir, tile_monoid_ir as tmi
 from .algebra import (
-    ContractOp, FrameCastOp, IndexMapOp, PointwiseOp, RowFoldOp, ScanOp,
+    ContractOp, FrameCastOp, IndexMapOp, PointwiseOp, RowFoldOp, ScanOp, Stream2COp,
     ScalarBinary, ScalarConst, ScalarExpr, ScalarUnary, ScalarVar,
     TransferOp, scalar_expr_diff, tile_op_is_rematerializable, tile_op_label,
 )
-from .codec_algebra import CodecExpr, DataDomain, parse_codec_expr, unwrap_codec_transforms
+from .codec_algebra import CodecExpr, DataDomain, adjoint_codec_expr, parse_codec_expr, unwrap_codec_transforms
 from .contract_ir import MixedTensorDomain, TensorAtom, TensorContract
 from .graph_lowering_dp import compile_to_solved_tile_graph
 from .hardware_model import NodeArch
@@ -92,7 +92,7 @@ def _transfer_prog(ck: str, r: int, c: int, ws: int, wc: str, lin: bool, ia: Ten
     bas = "fwht64" if "had" in wc else "id"
     return tmi.lift_transfer_to_tile_ir(ck, r, c, ws, in_atom=ia, out_atom=oa, in_basis=bas, out_basis=bas, wire_codec=wc, is_linear_homomorphic=lin)
 
-def _adj_transfer(nd: IRNode, ck: str, ws: int, wc: str, lin: bool, r: int, c: int) -> tuple[str, ff.TileTransferEdge, CodecExpr, bool]:
+def _adj_transfer_stages(nd: IRNode, ck: str, ws: int, wc: str, lin: bool, r: int, c: int) -> tuple[tuple[str, ff.TileTransferEdge, CodecExpr, bool], ...]:
     a, rex, eed = nd.attrs, nd.attrs.get("wire_codec_expr"), nd.attrs.get("transfer_edge")
     if isinstance(eed, ff.TileTransferEdge):
         fe, bex = eed, (rex if isinstance(rex, CodecExpr) else eed.codec)
@@ -103,10 +103,19 @@ def _adj_transfer(nd: IRNode, ck: str, ws: int, wc: str, lin: bool, r: int, c: i
         ihad = ("had" in wc) or is_ortho or bool(a.get("egraph_wire_hadamard_legal", False))
         sb, db = str(a.get("src_basis", "had64" if (ihad and lin) else "id")), str(a.get("dst_basis", "had64" if (ihad and lin) else "id"))
         fe = ff.TileTransferEdge(f"{a.get('node_id', f'xfer_{ck}')}_edge", ff.Placement(0, int(a.get("src_rank", 0))), ff.Placement(0, int(a.get("dst_rank", 1 if ws > 1 else 0))), r, c, src_index_map=ff.TileIndexMap(sk), dst_index_map=ff.TileIndexMap(dk), codec=bex, monoid_kind=str(a.get("monoid_kind", "c0_add")).strip().lower() if red else "overwrite", src_basis=sb, dst_basis=db, skip_encode_fwht=bool(a.get("skip_encode_fwht", sb == "had64" and is_ortho and lin)), skip_decode_fwht=bool(a.get("skip_decode_fwht", db == "had64" and is_ortho and lin)))
-    ar = ff.adjoint_tile_transfer_edge(fe); ae: ff.TileTransferEdge = ar[0] if isinstance(ar, tuple) else ar
-    adj_c = ff.adjoint_collective_op(ck); ack = adj_c[0] if isinstance(adj_c, tuple) else adj_c
-    ae_ortho = any(b.is_hadamard for b in unwrap_codec_transforms(ae.codec).ortho_bases)
-    return ack, ae, (bex if isinstance(rex, CodecExpr) else ae.codec), bool(lin and (ae_ortho or ae.src_basis == "had64" or ae.dst_basis == "had64" or bool(a.get("egraph_wire_hadamard_legal", False))))
+    ar = ff.adjoint_tile_transfer_edge(fe)
+    ae_tuple: tuple[ff.TileTransferEdge, ...] = ar if isinstance(ar, tuple) else (ar,)
+    adj_c = ff.adjoint_collective_op(ck)
+    ack_tuple: tuple[str, ...] = adj_c if isinstance(adj_c, tuple) else (adj_c,)
+    n_stages = max(len(ae_tuple), len(ack_tuple))
+    out_stages: list[tuple[str, ff.TileTransferEdge, CodecExpr, bool]] = []
+    for idx in range(n_stages):
+        ae = ae_tuple[min(idx, len(ae_tuple) - 1)]
+        ack = ack_tuple[min(idx, len(ack_tuple) - 1)]
+        ae_ortho = any(b.is_hadamard for b in unwrap_codec_transforms(ae.codec).ortho_bases)
+        ahad = bool(lin and (ae_ortho or ae.src_basis == "had64" or ae.dst_basis == "had64" or bool(a.get("egraph_wire_hadamard_legal", False))))
+        out_stages.append((ack, ae, (bex if isinstance(rex, CodecExpr) else ae.codec), ahad))
+    return tuple(out_stages)
 
 
 class _ReverseModeEmitter:
@@ -163,7 +172,12 @@ class _ReverseModeEmitter:
                     ad_dom = fwd_contract.a_domain if int(fwd_contract.a_domain.effective_k_raw) == max(1, ud[2]) else MixedTensorDomain.uniform(max(1, ud[2]), fwd_contract.a_domain.primary_atom, basis=a_bas)
                 if fwd_contract.b_domain is not None: bd_dom = fwd_contract.b_domain
             elif ok == "linear_dw":
-                if fwd_contract.a_domain is not None: bd_dom = fwd_contract.a_domain
+                if fwd_contract.a_domain is not None:
+                    a_bas = fwd_contract.a_domain.strata[0].basis if fwd_contract.a_domain.strata else "id"
+                    bd_dom = fwd_contract.a_domain if int(fwd_contract.a_domain.effective_k_raw) == max(1, ud[2]) else MixedTensorDomain.uniform(max(1, ud[2]), fwd_contract.a_domain.primary_atom, basis=a_bas)
+                if fwd_contract.b_domain is not None:
+                    b_bas = fwd_contract.b_domain.strata[0].basis if fwd_contract.b_domain.strata else "id"
+                    ad_dom = fwd_contract.b_domain if int(fwd_contract.b_domain.effective_k_raw) == max(1, ud[2]) else MixedTensorDomain.uniform(max(1, ud[2]), fwd_contract.b_domain.primary_atom, basis=b_bas)
             else:
                 if fwd_contract.a_domain is not None: ad_dom = fwd_contract.a_domain
                 if fwd_contract.b_domain is not None: bd_dom = fwd_contract.b_domain
@@ -174,7 +188,17 @@ class _ReverseModeEmitter:
             eff_b = fwd_contract.batch_dims if (fwd_contract.batch_dims and math.prod(fwd_contract.batch_dims) == int(base_ec.total_batch)) else base_ec.batch_dims
             ec = dc_replace(base_ec, trans_a=ta, trans_b=tb, a_domain=ad_dom, b_domain=bd_dom, compute_atom=fwd_contract.compute_atom, batch_dims=eff_b, m_dims=eff_m, epilogue=ep_up)
         else: ec = dc_replace(base_ec, trans_a=ta, trans_b=tb)
-        extra_attrs = {k: fwd_attrs[k] for k in (_CT_LAYER_ATTR_KEYS + (_CT_DX_CODEC_ATTR_KEYS if ok == "linear_dx" else ())) if fwd_attrs is not None and k in fwd_attrs and fwd_attrs[k] is not None}
+        keep_keys = _CT_LAYER_ATTR_KEYS + (_CT_DX_CODEC_ATTR_KEYS if ok in ("linear_dx", "linear_dw", "contract") else ())
+        extra_attrs: dict[str, Any] = {}
+        if fwd_attrs is not None:
+            for k in keep_keys:
+                if k in fwd_attrs and fwd_attrs[k] is not None:
+                    v = fwd_attrs[k]
+                    if k in ("weight_codec", "codec_expr") and isinstance(v, CodecExpr) and ok == "linear_dx":
+                        v = adjoint_codec_expr(v)
+                    extra_attrs[k] = v
+            if fwd_attrs.get("indirect_domain") is not None:
+                extra_attrs["indirect_domain"] = fwd_attrs["indirect_domain"]
         tp = tmi.lift_contract_to_tile_ir(ec, out_domain=MixedTensorDomain.uniform(max(1, ud[1]), _mg_atom(odt)), attrs=extra_attrs or None)
         self._emit_bwd(IRNode(kind, odt, [lhs, rhs], [out], [ud[0], ud[1], ud[2], 0, 0, 0, 0, 0], attrs={"ad_phase": "bwd", "op_kind": ok, "node_id": self._nid(stem), "contract": ec, "tile_program": tp, **extra_attrs}))
         return out
@@ -196,11 +220,15 @@ class _ReverseModeEmitter:
         ref = next((x for x in fwd.inputs if x), None) or next((x for x in fwd.outputs if x), None)
         _, r, c = _shape_rc(self.values[ref].shape if (ref and ref in self.values) else (), _u(fwd, 0, 1))
         if sov: r, c = max(1, int(sov[0])), max(1, int(sov[1]))
-        ack, ae, aex, ahad = _adj_transfer(fwd, ck, ws, wc, lin, r, c)
-        dx = self.reg(base, tmpl, shape=(r, c), dtype=int(fwd.mg_dtype)); dt = self.values[dx].mg_dtype; at = _mg_atom(dt)
-        ba: dict[str, Any] = {"ad_phase": "bwd", "op_kind": "transfer", "node_id": self._nid(f"transfer_{ack}_{suf}"), "adjoint_of_transfer": True, "collective": True, "collective_kind": ack, "fwd_collective_kind": ck, "world_size": ws, "wire_codec": wc, "wire_codec_expr": aex, "transfer_edge": ae, "src_rank": int(ae.src.device_id), "dst_rank": int(ae.dst.device_id), "src_basis": ae.src_basis, "dst_basis": ae.dst_basis, "skip_encode_fwht": ae.skip_encode_fwht, "skip_decode_fwht": ae.skip_decode_fwht, "egraph_wire_hadamard_legal": ahad, "tile_program": _transfer_prog(ack, r, c, ws, wc, lin, at, at)}
-        self._emit_bwd(IRNode(nir.MG_OP_ALLREDUCE if (ack == "all_reduce" or not isinstance(op, TransferOp)) else int(fwd.kind), dt, [ig], [dx], [r * c, r, c, 0, 0, 0, 0, 0], attrs=ba), fwd=fwd)
-        return dx
+        stages = _adj_transfer_stages(fwd, ck, ws, wc, lin, r, c)
+        cur_in = ig
+        for st_i, (ack, ae, aex, ahad) in enumerate(stages):
+            st_base = base if st_i == len(stages) - 1 else f"{base}_st{st_i}"
+            dx = self.reg(st_base, tmpl, shape=(r, c), dtype=int(fwd.mg_dtype)); dt = self.values[dx].mg_dtype; at = _mg_atom(dt)
+            ba: dict[str, Any] = {"ad_phase": "bwd", "op_kind": "transfer", "node_id": self._nid(f"transfer_{ack}_{suf}_s{st_i}" if len(stages) > 1 else f"transfer_{ack}_{suf}"), "adjoint_of_transfer": True, "adjoint_stage_idx": st_i, "adjoint_num_stages": len(stages), "collective": True, "collective_kind": ack, "fwd_collective_kind": ck, "world_size": ws, "wire_codec": wc, "wire_codec_expr": aex, "transfer_edge": ae, "src_rank": int(ae.src.device_id), "dst_rank": int(ae.dst.device_id), "src_basis": ae.src_basis, "dst_basis": ae.dst_basis, "skip_encode_fwht": ae.skip_encode_fwht, "skip_decode_fwht": ae.skip_decode_fwht, "egraph_wire_hadamard_legal": ahad, "tile_program": _transfer_prog(ack, r, c, ws, wc, lin, at, at)}
+            self._emit_bwd(IRNode(nir.MG_OP_ALLREDUCE if (ack == "all_reduce" or not isinstance(op, TransferOp)) else int(fwd.kind), dt, [cur_in], [dx], [r * c, r, c, 0, 0, 0, 0, 0], attrs=ba), fwd=fwd)
+            cur_in = dx
+        return cur_in
 
     def _vjp_contraction(self, nd: IRNode, op: ContractOp) -> None:
         if (od := self._od(nd)) is None: return
@@ -238,8 +266,8 @@ class _ReverseModeEmitter:
         a_sh = (*bd, k, m_loc) if ta else (*bd, m_loc, k)
         b_sh = ((*bd, n, k) if tb else (*bd, k, n)) if b_batched else ((n, k) if tb else (k, n))
         ct_map = {(False, True): (nir.MG_OP_LINEAR, "linear"), (False, False): (nir.MG_OP_LINEAR_DX, "linear_dx"), (True, False): (nir.MG_OP_LINEAR_DW, "linear_dw"), (True, True): (nir.MG_OP_AIR_KERNEL, "contract")}
-        prop_fwd = fwd_ec if (not ta and tb) else None
-        prop_attrs = nd.attrs if (not ta and tb) else None
+        prop_fwd = fwd_ec
+        prop_attrs = nd.attrs
         if x and w and x in self.needs_grad:
             lhs, rhs, t1, t2, lsh, rsh, ud = (edy, w, False, not tb, dy_sh, b_sh, (m, k, n)) if not ta else (w, edy, tb, True, b_sh, dy_sh, (k, m, n))
             ck, ok = ct_map[(t1, t2)]
@@ -285,8 +313,9 @@ class _ReverseModeEmitter:
         nx, nwg, nwu = x in self.needs_grad, wg in self.needs_grad, wu in self.needs_grad
         if not (nx or nwg or nwu): return
         m, n, k = self._infer_mnk(nd, x, wg, out); dt = self.values[dy].mg_dtype if dy in self.values else int(nd.mg_dtype)
-        gate = self._ct(nir.MG_OP_LINEAR, "linear", x, wg, f"{out}_gate_recomp", out, (m, k), (n, k), (m, n), (m, n, k), False, True, dt, f"gate_recomp_{out}")
-        up = self._ct(nir.MG_OP_LINEAR, "linear", x, wu, f"{out}_up_recomp", out, (m, k), (n, k), (m, n), (m, n, k), False, True, dt, f"up_recomp_{out}")
+        fwd_ec = nd.attrs.get("contract") if isinstance(nd.attrs.get("contract"), TensorContract) else None
+        gate = self._ct(nir.MG_OP_LINEAR, "linear", x, wg, f"{out}_gate_recomp", out, (m, k), (n, k), (m, n), (m, n, k), False, True, dt, f"gate_recomp_{out}", fwd_contract=fwd_ec, fwd_attrs=nd.attrs)
+        up = self._ct(nir.MG_OP_LINEAR, "linear", x, wu, f"{out}_up_recomp", out, (m, k), (n, k), (m, n), (m, n, k), False, True, dt, f"up_recomp_{out}", fwd_contract=fwd_ec, fwd_attrs=nd.attrs)
         act_k = str(nd.attrs.get("act_kind", "silu" if _u(nd, 3, 1) == 1 else "gelu")).strip().lower()
         glu_expr = ScalarBinary("mul", ScalarUnary("gelu" if act_k in ("gelu", "geglu") else "silu", ScalarVar("x")), ScalarVar("y"))
         act_u = "gelu" if act_k in ("gelu", "geglu") else "silu"
@@ -395,7 +424,31 @@ class _ReverseModeEmitter:
         if nb: self.accum(bnm, db)
         if na and anm:
             av = self.values.get(anm)
-            self.accum(anm, self._pw([db, out], f"d_{anm}", anm, nir.MG_EW_MUL, "mul", extra={"scan_shift": -1, "reduce_d_to_scalar": bool(is_sc and av and av.shape and int(av.shape[-1]) == 1)}))
+            # Explicit right-shift by 1 along sequence axis (y_prev[t] = y[t-1] for t > 0, else 0) so d_a[t] = db[t] * y[t-1]
+            y_prev = self.reg(f"{out}_shift_prev", out, shape=(bsz, lsz, dsz) if bsz > 1 else (lsz, dsz), dtype=int(nd.mg_dtype))
+            yp_v = self.values[y_prev]; nel_p, rp, cp = _shape_rc(yp_v.shape, max(1, lsz * dsz)); at_p = _mg_atom(yp_v.mg_dtype)
+            tp_sh = dc_replace(tmi.lift_pointwise_to_tile_ir(nel_p, "shift_prev", rows=rp, cols=cp, in_atom=at_p, out_atom=at_p), op=IndexMapOp(kind="shift_prev", concat_dim=-2))
+            self._emit_bwd(IRNode(nir.MG_OP_ELEMENTWISE, yp_v.mg_dtype, [out], [y_prev], [nel_p, nir.MG_EW_COPY, lsz, dsz, bsz, 1, 0, 0], op=IndexMapOp(kind="shift_prev", concat_dim=-2), attrs={"ad_phase": "bwd", "op_kind": "shift_prev", "scan_shift": -1, "seq_len": lsz, "d_state": dsz, "batch": bsz, "node_id": self._nid(f"scan_shift_prev_{out}"), "tile_program": tp_sh}), fwd=nd)
+            self.accum(anm, self._pw([db, y_prev], f"d_{anm}", anm, nir.MG_EW_MUL, "mul", extra={"scan_shift": -1, "reduce_d_to_scalar": bool(is_sc and av and av.shape and int(av.shape[-1]) == 1)}))
+
+    def _vjp_stream2c(self, nd: IRNode) -> None:
+        if (od := self._od(nd)) is None or len(nd.inputs) < 3: return
+        out, dy = od
+        q_nm, k_nm, v_nm = nd.inputs[0], nd.inputs[1], nd.inputs[2]
+        if not (q_nm and k_nm and v_nm): return
+        nq, nk, nv = q_nm in self.needs_grad, k_nm in self.needs_grad, v_nm in self.needs_grad
+        if not (nq or nk or nv): return
+        tp = nd.attrs.get("tile_program")
+        adj_tp = tmi.adjoint_tile_monoid_program(tp) if isinstance(tp, TileMonoidProgram) else None
+        dt = self.values[dy].mg_dtype if dy in self.values else int(nd.mg_dtype)
+        dq = self.reg(f"d_{q_nm}", q_nm, dtype=dt) if nq else None
+        dk = self.reg(f"d_{k_nm}", k_nm, dtype=dt) if nk else None
+        dv = self.reg(f"d_{v_nm}", v_nm, dtype=dt) if nv else None
+        bwd_outs: list[str | None] = [o for o in (dq, dk, dv) if o is not None]
+        self._emit_bwd(IRNode(nir.MG_OP_AIR_KERNEL, dt, [dy, out, q_nm, k_nm, v_nm], bwd_outs, list(nd.u), list(nd.f), op=adj_tp.op if adj_tp is not None else nd.op, attrs={"ad_phase": "bwd", "op_kind": "stream2c_bwd", "node_id": self._nid(f"stream2c_bwd_{out}"), "tile_program": adj_tp if adj_tp is not None else tp}), fwd=nd)
+        if dq: self.accum(q_nm, dq)
+        if dk: self.accum(k_nm, dk)
+        if dv: self.accum(v_nm, dv)
 
     def _vjp_recurrent_carry(self, nd: IRNode) -> None:
         if (od := self._od(nd)) is None: return
@@ -436,11 +489,14 @@ class _ReverseModeEmitter:
             if not any(o in self.cot for o in nd.outputs if o is not None): return
             op = nd.op
             if isinstance(op, ContractOp): self._vjp_contraction(nd, op); return
+            if isinstance(op, Stream2COp): self._vjp_stream2c(nd); return
             if (isinstance(op, RowFoldOp) and op.is_norm) or (isinstance(op, TransferOp) and op.is_fused_norm):
                 self._vjp_rms_norm(nd, op); return
             if isinstance(op, TransferOp): self._vjp_transfer(nd); return
             if isinstance(op, ScanOp):
                 if op.is_single_step: self._vjp_recurrent_carry(nd)
+                elif op.gain_rank >= 2:
+                    raise NotImplementedError(f"C2_MATRIX_SCAN VJP requires dedicated matrix-scan backward (refusing scalar affine misroute) for node_id={nd.attrs.get('node_id')!r}")
                 else: self._vjp_affine_scan(nd, op)
                 return
             if isinstance(op, FrameCastOp): self._vjp_frame_cast(nd, op); return

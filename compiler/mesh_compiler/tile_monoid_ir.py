@@ -159,6 +159,11 @@ class LayoutMorphism:
                     return LayoutMorphism(tuple(int(d) for d in outer.shape), tuple(int(s) for s in outer.strides), eb, 0, 4, 7, 0, (), (self, outer))
                 raise ValueError(f"Non-affine layout composition: inner={self}, outer={outer}")
             nst.append(delta // eb)
+        # Verify multi-axis corner (catches cross-axis unravel carries when inner strides are non-contiguous)
+        max_outer_flat = off0 + sum(max(0, int(e) - 1) * int(s) for e, s in zip(outer.shape, outer.strides))
+        expected_max_b = base_b + sum(max(0, int(e) - 1) * int(ns) * eb for e, ns in zip(outer.shape, nst))
+        if self.linear_byte_offset(_unravel(max_outer_flat)) != expected_max_b:
+            return LayoutMorphism(tuple(int(d) for d in outer.shape), tuple(int(s) for s in outer.strides), eb, 0, 4, 7, 0, (), (self, outer))
         comb_stages = _cancel_adjacent_swizzles((*outer.effective_swizzle_stages, *self.effective_swizzle_stages))
         if not comb_stages:
             return LayoutMorphism(tuple(int(d) for d in outer.shape), tuple(nst), eb, 0, 4, 7, base_b, ())

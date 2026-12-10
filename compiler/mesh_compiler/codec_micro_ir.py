@@ -304,7 +304,7 @@ class _LowerBuilder:
         if isinstance(expr, DiagonalGauge):
             if expr.folded_into_norm:
                 return self.lower_decode(expr.inner, pfx)
-            inner, db, ov = self.lower_decode(expr.inner, pfx), f"{pfx}diag", self.next_ssa("diag")
+            inner, db, ov = self.lower_decode(expr.inner, f"{pfx}dg_"), f"{pfx}diag", self.next_ssa("diag")
             self.add_input(BufferSpec(db, "f32", "diag", 256))
             self.ops.append(DiagonalGaugeOp(ov, inner, db, True, float(expr.alpha), False))
             return ov
@@ -414,7 +414,7 @@ class _LowerBuilder:
             db, gv = f"{pfx}diag", self.next_ssa("diag")
             self.add_input(BufferSpec(db, "f32", "diag", 256))
             self.ops.append(DiagonalGaugeOp(gv, src, db, False, float(expr.alpha), bool(expr.folded_into_norm)))
-            return self.lower_encode(expr.inner, gv, pfx, need_recon=need_recon)
+            return self.lower_encode(expr.inner, gv, f"{pfx}dg_" if not expr.folded_into_norm else pfx, need_recon=need_recon)
         if isinstance(expr, StreamLutCode):
             b, gd = int(expr.bits_per_index), int(expr.group_dim)
             pk, dt, bb = _BITS_TO_PACKING[b], ("u32" if (b == 6 and gd == 1) else "u8"), max(1, ((64 // gd) * b + 7) // 8)
