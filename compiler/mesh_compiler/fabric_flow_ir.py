@@ -176,7 +176,7 @@ class InterconnectFabric:
                 continue
             if lk.is_intra_node and (lk.src_device != src.device_id or lk.dst_device != dst.device_id):
                 continue
-            if lk.is_intra_device and (lk.src_domain != src.domain_id or lk.dst_domain != dst.domain_id):
+            if lk.src_domain != src.domain_id or lk.dst_domain != dst.domain_id:
                 continue
             out.append(lk)
         return tuple(out)

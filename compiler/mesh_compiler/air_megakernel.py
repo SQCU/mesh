@@ -105,10 +105,15 @@ def is_megakernel_eligible(
 
 def _emit_domain_index_ir(
     pl: TGPlacementLaw, n_doms: int, dom_tgs: int, wg_size: int, *,
-    grid_tgs: int = 1, dom_sm_sym: str = "",
+    grid_tgs: int = 1, dom_sm_sym: str = "", dom_counts: Sequence[int] = (),
 ) -> str:
     """Resolve ``(%dom_id, %dom_id64, %local_tg, %dom_tgs, %dom_threads, %dom_tid)`` from ``TGPlacementLaw``."""
     d_cnt = max(1, int(n_doms))
+    act_pairs = [(d, int(c)) for d, c in enumerate(dom_counts) if int(c) > 0]
+    if len(act_pairs) != d_cnt:
+        act_pairs = [(d, int(dom_tgs)) for d in range(d_cnt)]
+    total_doms = max(d_cnt, len(dom_counts))
+    phys_to_dense = {d: idx for idx, (d, _) in enumerate(act_pairs)}
     if d_cnt <= 1 or pl.mapping_kind == "uniform":
         return (
             "  %dom_id = add i32 0, 0\n"
@@ -214,35 +219,30 @@ def _emit_domain_index_ir(
     lines: list[str] = []
     if pl.mapping_kind == "block_cycle":
         b = max(1, int(pl.block_tgs))
-        cyc = pl.cycle if pl.cycle else tuple(range(d_cnt))
+        cyc = pl.cycle if pl.cycle else tuple(range(total_doms))
         clen = len(cyc)
         ph = int(pl.phase_blocks) % clen
+        rot_dense = [phys_to_dense.get(int(cyc[(idx_r + ph) % clen]) % total_doms, 0) for idx_r in range(clen)]
         lines.append(f"  %__dp_blk = udiv i32 %tg_id, {b}\n")
         lines.append(f"  %__dp_inb = urem i32 %tg_id, {b}\n")
-        if ph > 0:
-            lines.append(f"  %__dp_bph = add nuw i32 %__dp_blk, {ph}\n")
-            blk_src = "%__dp_bph"
-        else:
-            blk_src = "%__dp_blk"
-        lines.append(f"  %__dp_ci = urem i32 {blk_src}, {clen}\n")
-        if tuple(int(c) % d_cnt for c in cyc) == tuple(range(clen)) and clen == d_cnt:
+        lines.append(f"  %__dp_ci = urem i32 %__dp_blk, {clen}\n")
+        if tuple(rot_dense) == tuple(range(clen)) and clen == d_cnt:
             lines.append("  %dom_id = add i32 %__dp_ci, 0\n")
             lines.append(f"  %__dp_cy = udiv i32 %__dp_blk, {clen}\n")
             lines.append(f"  %__dp_lt0 = mul nuw i32 %__dp_cy, {b}\n")
             lines.append("  %local_tg = add nuw i32 %__dp_lt0, %__dp_inb\n")
         else:
-            cur_d = f"i32 {int(cyc[0]) % d_cnt}"
-            occ_per_dom = [sum(1 for c in cyc if (int(c) % d_cnt) == dd) for dd in range(d_cnt)]
+            cur_d = f"i32 {rot_dense[0]}"
+            occ_per_dom = [sum(1 for cd in rot_dense if cd == dd) for dd in range(d_cnt)]
             pref_in_cyc: list[int] = []
             seen_c = [0] * d_cnt
-            for c in cyc:
-                cd = int(c) % d_cnt
+            for cd in rot_dense:
                 pref_in_cyc.append(seen_c[cd])
                 seen_c[cd] += 1
             cur_p = f"i32 {pref_in_cyc[0]}"
-            cur_m = f"i32 {occ_per_dom[int(cyc[0]) % d_cnt]}"
+            cur_m = f"i32 {occ_per_dom[rot_dense[0]]}"
             for idx_c in range(1, clen):
-                cd = int(cyc[idx_c]) % d_cnt
+                cd = rot_dense[idx_c]
                 lines.append(f"  %__dp_eq_{idx_c} = icmp eq i32 %__dp_ci, {idx_c}\n")
                 lines.append(f"  %__dp_d_{idx_c} = select i1 %__dp_eq_{idx_c}, i32 {cd}, {cur_d}\n")
                 lines.append(f"  %__dp_p_{idx_c} = select i1 %__dp_eq_{idx_c}, i32 {pref_in_cyc[idx_c]}, {cur_p}\n")
@@ -257,14 +257,38 @@ def _emit_domain_index_ir(
             lines.append(f"  %__dp_lt0 = mul nuw i32 %__dp_bo, {b}\n")
             lines.append("  %local_tg = add nuw i32 %__dp_lt0, %__dp_inb\n")
     elif pl.mapping_kind == "contiguous":
-        lines.append(f"  %dom_id = udiv i32 %tg_id, {max(1, int(dom_tgs))}\n")
-        lines.append(f"  %local_tg = urem i32 %tg_id, {max(1, int(dom_tgs))}\n")
+        if len({c for _, c in act_pairs}) == 1:
+            lines.append(f"  %dom_id = udiv i32 %tg_id, {max(1, act_pairs[0][1])}\n")
+            lines.append(f"  %local_tg = urem i32 %tg_id, {max(1, act_pairs[0][1])}\n")
+        else:
+            cur_d_c = "i32 0"
+            cur_s_c = "i32 0"
+            pref = act_pairs[0][1]
+            for di_c in range(1, d_cnt):
+                lines.append(f"  %__dp_ge_{di_c} = icmp uge i32 %tg_id, {pref}\n")
+                lines.append(f"  %__dp_cd_{di_c} = select i1 %__dp_ge_{di_c}, i32 {di_c}, {cur_d_c}\n")
+                lines.append(f"  %__dp_cs_{di_c} = select i1 %__dp_ge_{di_c}, i32 {pref}, {cur_s_c}\n")
+                cur_d_c = f"i32 %__dp_cd_{di_c}"
+                cur_s_c = f"i32 %__dp_cs_{di_c}"
+                pref += act_pairs[di_c][1]
+            lines.append(f"  %dom_id = add {cur_d_c}, 0\n")
+            lines.append(f"  %local_tg = sub nuw i32 %tg_id, {cur_s_c.split()[-1]}\n")
     else:
         lines.append(f"  %dom_id = urem i32 %tg_id, {d_cnt}\n")
         lines.append(f"  %local_tg = udiv i32 %tg_id, {d_cnt}\n")
     lines.append("  %dom_id64 = zext i32 %dom_id to i64\n")
-    lines.append(f"  %dom_tgs = add i32 {int(dom_tgs)}, 0\n")
-    lines.append(f"  %dom_threads = add i32 {int(dom_tgs) * int(wg_size)}, 0\n")
+    if len({c for _, c in act_pairs}) == 1:
+        eq_c = act_pairs[0][1]
+        lines.append(f"  %dom_tgs = add i32 {eq_c}, 0\n")
+        lines.append(f"  %dom_threads = add i32 {eq_c * int(wg_size)}, 0\n")
+    else:
+        cur_dt = f"i32 {act_pairs[0][1]}"
+        for idx_dt in range(1, d_cnt):
+            lines.append(f"  %__dt_eq_{idx_dt} = icmp eq i32 %dom_id, {idx_dt}\n")
+            lines.append(f"  %__dt_v_{idx_dt} = select i1 %__dt_eq_{idx_dt}, i32 {act_pairs[idx_dt][1]}, {cur_dt}\n")
+            cur_dt = f"i32 %__dt_v_{idx_dt}"
+        lines.append(f"  %dom_tgs = add {cur_dt}, 0\n")
+        lines.append(f"  %dom_threads = mul nuw i32 %dom_tgs, {wg_size}\n")
     lines.append(f"  %__dp_dg = mul nuw i32 %local_tg, {wg_size}\n")
     lines.append("  %dom_tid = add nuw i32 %__dp_dg, %tid\n")
     return "".join(lines)
@@ -696,6 +720,8 @@ def compile_persistent_megakernel(
     """
     if not dispatches:
         return None
+    if kernel_plan.execution_mode not in ("single_domain", "die_partitioned"):
+        return None
     cap: AirCapability = air_capability_for_node(node)
     df = node.die_fabric
     pl = df.tg_placement
@@ -712,11 +738,15 @@ def compile_persistent_megakernel(
     n_doms = active_doms if dom_part else 1
     if dom_part:
         act_c = [c for c in dom_counts if c > 0]
-        if len(act_c) != n_doms or (len(set(act_c)) != 1 and not intra_inv):
+        if len(act_c) != n_doms:
             return None
         dom_tgs = act_c[0]
+        max_dom_tgs = max(act_c)
+        equal_dom_counts = len(set(act_c)) == 1
     else:
         dom_tgs = n_tgs
+        max_dom_tgs = n_tgs
+        equal_dom_counts = True
     dom_threads = dom_tgs * wg_size
     cross_die = dom_part
     bar_sc = 3 if cross_die else 2
@@ -762,7 +792,7 @@ def compile_persistent_megakernel(
     ws_slots_per_op = n_doms if dom_part else 1
     ws_limit = 2048 if dom_part else 4096
     any_worksteal = any(
-        dom_tgs > 1
+        max_dom_tgs > 1
         and getattr(d, "indirect_buffer", None) is None
         and ("gid_u1" not in [sk for sk, _ in lk.sys_kinds])
         and ("gid_u2" not in [sk for sk, _ in lk.sys_kinds])
@@ -771,8 +801,9 @@ def compile_persistent_megakernel(
         for di, (d, lk) in enumerate(zip(dispatches, disp_lifted))
     )
     use_hw_probe = dom_part and (pl.mapping_kind == "hardware_probe") and (n_doms == 2)
-    dom_tgs_ref: int | str = "%dom_tgs" if use_hw_probe else dom_tgs
-    dom_threads_ref: int | str = "%dom_threads" if use_hw_probe else dom_threads
+    dynamic_dom_tgs = use_hw_probe or (dom_part and not equal_dom_counts)
+    dom_tgs_ref: int | str = "%dom_tgs" if dynamic_dom_tgs else dom_tgs
+    dom_threads_ref: int | str = "%dom_threads" if dynamic_dom_tgs else dom_threads
     if max_sram + (8 if n_tgs == 1 else 0) + (16 if any_worksteal else 0) + (16 if use_hw_probe else 0) + 4 > int(cu.usable_sram_bytes):
         return None
 
@@ -1142,7 +1173,7 @@ def compile_persistent_megakernel(
             f"  {psym} = inttoptr i64 %ptv_{tidx} to i8 addrspace(1)*\n"
         )
 
-    dom_idx_ir = _emit_domain_index_ir(pl, n_doms, dom_tgs, wg_size, grid_tgs=n_tgs, dom_sm_sym=dom_sm_sym) if dom_part else ""
+    dom_idx_ir = _emit_domain_index_ir(pl, n_doms, dom_tgs, wg_size, grid_tgs=n_tgs, dom_sm_sym=dom_sm_sym, dom_counts=dom_counts) if dom_part else ""
     dom_bar_ptrs_ir = (
         "  %__db_off = mul nuw i64 %dom_id64, 64\n"
         "  %__db_c = add nuw i64 2048, %__db_off\n"
@@ -1539,7 +1570,7 @@ def compile_persistent_megakernel(
                 )
             else:
                 call_block = f"{''.join(decomp_lines)}{call_stmt}  br label %d{di}_latch\nd{di}_latch:\n"
-            use_dom_ws = (dom_row_mode or dom_rep_mode) and (dom_tgs > 1) and ((gx * gy * gz) > n_tgs) and (512 + 32 * ((di + 1) * n_doms) <= 2048)
+            use_dom_ws = (dom_row_mode or dom_rep_mode) and (max_dom_tgs > 1) and ((gx * gy * gz) > n_tgs) and (512 + 32 * ((di + 1) * n_doms) <= 2048)
             use_glob_ws = (not dom_part) and (ind_k is None) and (n_tgs > 1) and ((gx * gy * gz) > n_tgs) and (512 + 32 * di < 4096)
             if use_dom_ws:
                 wptr = f"%p_wctr_{di}"

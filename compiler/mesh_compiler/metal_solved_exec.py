@@ -1233,8 +1233,16 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
         from .air_megakernel import compile_persistent_megakernel
 
         plan = self._execution_schedule.lowering_plan
-        requested = plan.transport if plan is not None else ExecutionTransport.PERSISTENT_ICB
-        win_steps = int(plan.batch_window_steps) if plan is not None else 256
+        if plan is None:
+            from .graph_lowering_dp import solve_execution_lowering_plan
+            plan = solve_execution_lowering_plan(
+                self.solved_tile_graph.ops, self._execution_schedule.op_plans,
+                self._execution_schedule.absorbed_ops, self.node_arch,
+                final_edges=self.solved_tile_graph.edges, world_size=self.world_size,
+                writeback_pairs=self._layout_writeback_pairs,
+            )
+        requested = plan.transport
+        win_steps = int(plan.batch_window_steps)
         if requested is ExecutionTransport.HOST_SEGMENTED or any(d.host_fn is not None for d in self._dispatches):
             self._active_transport = ExecutionTransport.HOST_SEGMENTED
             return
@@ -1261,17 +1269,9 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
             mega_in_bufs: tuple[tuple[MetalBuffer, ...], ...] | None = None
             mega_out_bufs: tuple[tuple[MetalBuffer, ...], ...] | None = None
             if requested is ExecutionTransport.PERSISTENT_MEGAKERNEL and mtl_ver >= 4 and not self._has_multi_stream:
-                from .graph_lowering_dp import solve_persistent_kernel_plan
-
                 live_ops = tuple(op for op in self.solved_tile_graph.ops if op.op_id not in self._execution_schedule.absorbed_ops)
-                kplan = plan.persistent_kernel_plan if (plan is not None and not self._layout_writeback_pairs) else None
-                if kplan is None:
-                    kplan = solve_persistent_kernel_plan(
-                        live_ops, self.solved_tile_graph.edges, self.node_arch,
-                        input_names=self.user_input_names, output_names=self.output_names,
-                        writeback_pairs=self._layout_writeback_pairs,
-                    )
-                if kplan is not None:
+                kplan = plan.persistent_kernel_plan
+                if kplan is not None and kplan.execution_mode in ("single_domain", "die_partitioned"):
                     from .solver_dispatch import EMITTERS
                     tile_by_op = {oid: (bm, bn, bk) for oid, bm, bn, bk in kplan.op_tile_shapes}
                     mega_dispatches: list[_MetalKernelDispatch] = []

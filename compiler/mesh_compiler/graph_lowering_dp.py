@@ -2184,6 +2184,7 @@ def solve_cache_bounded_outer_fission(
 def solve_dag_execution_schedule(
     final_ops: Sequence[SolvedTileOp], final_edges: Mapping[str, SolvedTileEdge], sync_edges: Sequence[SyncEdge],
     ledger: SolverLedger, node: NodeArch, *, output_edges: Sequence[str] = (), world_size: int = 1,
+    writeback_pairs: Sequence[tuple[str, str, int]] = (),
 ) -> DagExecutionSchedule:
     """Universal backend-agnostic DAG concurrency, crossing epilogue absorption, and outer-axis fission schedule."""
     out_set = set(output_edges)
@@ -2348,7 +2349,10 @@ def solve_dag_execution_schedule(
         op_plans[op.op_id] = OpConcurrencyPlan(op.op_id, sid, bar, self_sync, tuple(waits), op_r, op_w)
 
     fission = solve_cache_bounded_outer_fission(final_ops, final_edges, ledger, node, world_size=world_size)
-    lower_plan = solve_execution_lowering_plan(final_ops, op_plans, absorbed, node, final_edges=final_edges, world_size=world_size)
+    lower_plan = solve_execution_lowering_plan(
+        final_ops, op_plans, absorbed, node,
+        final_edges=final_edges, world_size=world_size, writeback_pairs=writeback_pairs,
+    )
     return DagExecutionSchedule(op_plans, fusions, absorbed, overlaps, fission, round(total_saved, 4), lower_plan)
 
 
@@ -2598,9 +2602,29 @@ def solve_persistent_kernel_plan(
     best_plan: PersistentKernelPlan | None = None
     best_cost = math.inf
 
+    written_since_bar: set[str] = set()
+    all_written_edges: set[str] = set()
+    interior_edges: list[str] = []
+    n_op_bars = 0
+    for op_b in live_ops:
+        in_e = set(op_b.in_edges)
+        rw_e = in_e | set(op_b.out_edges)
+        for en in sorted(all_written_edges & in_e):
+            if en not in interior_edges:
+                interior_edges.append(en)
+        if written_since_bar & rw_e:
+            n_op_bars += 1
+            written_since_bar.clear()
+        written_since_bar.update(op_b.out_edges)
+        all_written_edges.update(op_b.out_edges)
+    if written_since_bar:
+        n_op_bars += 1
+    interior_edges_t = tuple(interior_edges)
+
     for nsg in _pow2_up_to(1, max_nsg):
         threads = nsg * warp_sz
         coop_occ_cap = max(1, min(ws, (int(cu.max_warps_per_cu) // nsg) * 3 // 4))
+        occ_body_cache: dict[tuple[int, int, int, int, int], float] = {}
         op_cands: list[list[tuple[int, int, int, int, int, float, int, int, Any]]] = []
         valid_nsg = True
         for op in live_ops:
@@ -2671,31 +2695,13 @@ def solve_persistent_kernel_plan(
             imbalance_scale = (float(max(nz_doms)) * float(active_doms) / float(max(1, sum(nz_doms)))) if active_doms > 1 else 1.0
             occ_g_cap = max(1, G // total_cus)
 
-            written_since_bar: set[str] = set()
-            all_written_edges: set[str] = set()
-            interior_edges: list[str] = []
-            n_op_bars = 0
-            for op_b in live_ops:
-                in_e = set(op_b.in_edges)
-                rw_e = in_e | set(op_b.out_edges)
-                for en in sorted(all_written_edges & in_e):
-                    if en not in interior_edges:
-                        interior_edges.append(en)
-                if written_since_bar & rw_e:
-                    n_op_bars += 1
-                    written_since_bar.clear()
-                written_since_bar.update(op_b.out_edges)
-                all_written_edges.update(op_b.out_edges)
-            if written_since_bar:
-                n_op_bars += 1
-
             tile_modes: tuple[bool, ...] = (False, True) if active_doms > 1 else (False,)
             for prefer_row_local in tile_modes:
                 chosen_tiles: list[tuple[str, int, int, int]] = []
                 chosen_sram = 0
                 feasible_g = True
                 comp_us = 0.0
-                for op, cands_i in zip(live_ops, op_cands):
+                for op_idx, (op, cands_i) in enumerate(zip(live_ops, op_cands)):
                     prog_i = op.tile_program
                     r_dom_req = (int(prog_i.m) // active_doms) if (prefer_row_local and prog_i is not None and isinstance(prog_i.op, ContractOp) and int(prog_i.m) > 0 and (int(prog_i.m) % active_doms) == 0) else 0
                     best_op_us = math.inf
@@ -2714,15 +2720,19 @@ def solve_persistent_kernel_plan(
                             continue
                         eff_body = body_us
                         if eval_ctx is not None and n_tiles > G and occ_g_cap < safe_occ:
-                            c_prog, c_mode, c_cd = eval_ctx
-                            p_g = _evaluate_candidate_plan(
-                                c_prog, node, bm, bn, bk, 2, nsg, False,
-                                split_override=1, exec_mode=c_mode,
-                                lowering_isa=LoweringISA.APPLE_NAX, exec_codomain_override=c_cd,
-                                extra_regs=mega_extra_regs, max_occ_per_cu=occ_g_cap,
-                            )
-                            if p_g is not None:
-                                eff_body = max(0.05, float(p_g.est_us) - float(node.launch_alpha_us))
+                            ck = (op_idx, bm, bn, bk, occ_g_cap)
+                            cached_b = occ_body_cache.get(ck)
+                            if cached_b is None:
+                                c_prog, c_mode, c_cd = eval_ctx
+                                p_g = _evaluate_candidate_plan(
+                                    c_prog, node, bm, bn, bk, 2, nsg, False,
+                                    split_override=1, exec_mode=c_mode,
+                                    lowering_isa=LoweringISA.APPLE_NAX, exec_codomain_override=c_cd,
+                                    extra_regs=mega_extra_regs, max_occ_per_cu=occ_g_cap,
+                                )
+                                cached_b = max(0.05, float(p_g.est_us) - float(node.launch_alpha_us)) if p_g is not None else body_us
+                                occ_body_cache[ck] = cached_b
+                            eff_body = cached_b
                         cu_slots0 = max(1, math.ceil(n_tiles / total_cus) * total_cus)
                         we0 = min(1.0, n_tiles / float(total_cus)) if n_tiles < total_cus else (n_tiles / float(cu_slots0))
                         we_g = we0 if n_tiles <= G else (we0 * min(1.0, float(G) / float(total_cus)))
@@ -2767,7 +2777,7 @@ def solve_persistent_kernel_plan(
                     if prefer_row_local and not row_local:
                         continue
                     dom_split = "row_local" if row_local else "tile_replicated"
-                    xd_edges = () if row_local else tuple(interior_edges)
+                    xd_edges = () if row_local else interior_edges_t
                     sync_mode = "device_invalidating" if df.intra_dispatch_invalidates_remote_l2() else ("domain" if row_local else "device_coherent")
                     bar_dom_us = _persistent_barrier_us(node, max(dom_counts), cross_domain=False)
                     bar_xd_us = _persistent_barrier_us(node, G, cross_domain=True)
@@ -2817,6 +2827,7 @@ def solve_execution_lowering_plan(
     *,
     final_edges: Mapping[str, SolvedTileEdge] | None = None,
     world_size: int = 1,
+    writeback_pairs: Sequence[tuple[str, str, int]] = (),
 ) -> ExecutionLoweringPlan:
     live_ops = tuple(op for op in final_ops if op.op_id not in absorbed_ops)
     has_host_copro = any(op.lowering_isa in (LoweringISA.APPLE_ANE, LoweringISA.APPLE_SME2) for op in live_ops)
@@ -2829,22 +2840,29 @@ def solve_execution_lowering_plan(
     supports_apple_mega = node.supports_isa(LoweringISA.APPLE_NAX) and node.supports_isa(LoweringISA.APPLE_SIMT)
     single_direct = num_streams == 1 and not uses_indirect and bool(live_ops)
     edges_m = final_edges or {}
-    in_names = tuple(k for k, e in edges_m.items() if e.is_input and not e.is_weight)
+    wb_in_names = {d for _s, d, sz in writeback_pairs if sz > 0}
+    in_names = tuple(k for k, e in edges_m.items() if e.is_input and not e.is_weight and k not in wb_in_names)
     out_names = tuple(k for k, e in edges_m.items() if e.is_output)
     has_standalone_xfer = any(isinstance(_solved_op_tile_op(op), TransferOp) for op in live_ops)
     mega_plan = (
-        solve_persistent_kernel_plan(live_ops, edges_m, node, input_names=in_names, output_names=out_names)
+        solve_persistent_kernel_plan(
+            live_ops, edges_m, node,
+            input_names=in_names, output_names=out_names, writeback_pairs=writeback_pairs,
+        )
         if (single_direct and supports_apple_mega and not has_host_copro and not has_standalone_xfer and bool(edges_m))
         else None
     )
     est_comp = sum(max(0.05, float(op.est_us) - float(node.launch_alpha_us)) for op in live_ops)
     in_b = sum(int(edges_m[nm].nbytes) for nm in in_names if nm in edges_m)
     out_b = sum(int(edges_m[nm].nbytes) for nm in out_names if nm in edges_m)
+    wb_b = sum(int(sz) for s, d, sz in writeback_pairs if sz > 0 and s != d)
+    dram_bw_icb = max(1.0, float(node.total_dram_bw_gbs) * float(node.mem_bw_efficiency))
+    wb_icb_us = (2.0 * float(wb_b) / (dram_bw_icb * 1e9)) * 1e6 if wb_b > 0 else 0.0
     inv_sync = node.die_fabric.invalidating_sync_primitive()
     icb_stage_alpha = (float(inv_sync.latency_us) + float(inv_sync.host_alpha_us)) if inv_sync is not None else float(node.launch_alpha_us)
-    n_icb_stages = len(live_ops) + (1 if in_b > 0 else 0) + (1 if out_b > 0 else 0) + 1
+    n_icb_stages = len(live_ops) + (1 if in_b > 0 else 0) + (1 if out_b > 0 else 0) + (1 if wb_b > 0 else 0) + 1
     icb_disp_us = icb_stage_alpha * float(n_icb_stages)
-    t_icb_est = 0.65 + est_comp + icb_disp_us
+    t_icb_est = 0.65 + est_comp + wb_icb_us + icb_disp_us
     use_mega = mega_plan is not None and float(mega_plan.est_total_us) <= t_icb_est
     transport = _EXEC_TRANSPORT_TABLE[(has_host_copro, supports_apple_mega, single_direct, use_mega)]
     first_is_xfer = bool(live_ops) and world_size > 1 and isinstance(_solved_op_tile_op(live_ops[0]), TransferOp)
@@ -3359,7 +3377,15 @@ def compile_to_solved_tile_graph(
         if op.orig_ir_node is not None and isinstance(getattr(op.orig_ir_node, "attrs", None), Mapping) and isinstance((orig_nid := op.orig_ir_node.attrs.get("node_id")), str) and orig_nid and orig_nid != op.op_id:
             ledger = ledger.remap_target(orig_nid, op.op_id, reason="compile_to_solved_tile_graph.op_id")
     ledger = _solve_collective_plans_into_ledger(ledger, final_ops, final_edges, node, world_size=world_size, rank=rank, participants=participants, fabric=eff_fabric, cluster=eff_cluster, dma_caps=eff_dma_caps, output_edges=out_list, edge_shape=eshape)
-    exec_sched = solve_dag_execution_schedule(final_ops, final_edges, sync_edges, ledger, node, output_edges=out_list, world_size=world_size)
+    wb_pairs = tuple(
+        (str(p.out_edge), str(p.in_edge), min(int(final_edges[p.in_edge].nbytes), int(final_edges[p.out_edge].nbytes)))
+        for p in rports
+        if p.in_edge in final_edges and p.out_edge in final_edges and p.in_edge != p.out_edge
+    )
+    exec_sched = solve_dag_execution_schedule(
+        final_ops, final_edges, sync_edges, ledger, node,
+        output_edges=out_list, world_size=world_size, writeback_pairs=wb_pairs,
+    )
     ledger = ledger.with_property("dag_execution_schedule", "graph", exec_sched, producer="graph_lowering_dp.solve_dag_execution_schedule", consumer_scope=SCOPE_EXECUTION_BACKEND, allow_refine=True)
     if exec_sched.lowering_plan is not None:
         ledger = ledger.with_property("execution_lowering_plan", "graph", exec_sched.lowering_plan, producer="graph_lowering_dp.solve_execution_lowering_plan", consumer_scope=SCOPE_EXECUTION_BACKEND, allow_refine=True)
