@@ -17,7 +17,7 @@ from .algebra import (
     TransferOp, classify_monoid_algebra, scalar_expr_diff, tile_op_is_rematerializable, tile_op_label,
 )
 from .codec_algebra import CodecExpr, DataDomain, adjoint_codec_expr, parse_codec_expr, unwrap_codec_transforms
-from .contract_ir import MixedTensorDomain, TensorAtom, TensorContract
+from .contract_ir import MixedTensorDomain, StratumSpec, TensorAtom, TensorContract
 from .graph_lowering_dp import compile_to_solved_tile_graph
 from .hardware_model import NodeArch
 from .numerics_ir import IRNode, IRValue, MeshIRGraph
@@ -190,16 +190,35 @@ class _ReverseModeEmitter:
             ext = max(1, int(nk))
             if int(dom.effective_k_raw) == ext:
                 return dom
-            st0 = dom.strata[0] if dom.strata else None
-            return MixedTensorDomain.uniform(
-                ext,
-                dom.primary_atom,
-                scale_group=int(st0.scale_group) if st0 is not None else 0,
-                basis=st0.basis if st0 is not None else "id",
-                buf_slot=int(st0.buf_slot) if st0 is not None else 0,
-                scale_slot=int(st0.scale_slot) if st0 is not None else -1,
-                codec_expr=st0.codec_expr if st0 is not None else None,
-            )
+            if not dom.strata:
+                return MixedTensorDomain.uniform(ext, dom.primary_atom)
+            if len(dom.strata) == 1:
+                st0 = dom.strata[0]
+                return MixedTensorDomain.uniform(
+                    ext,
+                    st0.atom,
+                    scale_group=int(st0.scale_group),
+                    basis=st0.basis,
+                    buf_slot=int(st0.buf_slot),
+                    scale_slot=int(st0.scale_slot),
+                    codec_expr=st0.codec_expr,
+                )
+            tot = max(1, sum(max(1, int(s.col_extent)) for s in dom.strata))
+            n_st = len(dom.strata)
+            new_strata: list[StratumSpec] = []
+            col = 0
+            rem = ext
+            for idx, st in enumerate(dom.strata):
+                if idx == n_st - 1:
+                    w = max(1, rem)
+                else:
+                    min_rest = n_st - 1 - idx
+                    prop = max(1, int(round(ext * (max(1, int(st.col_extent)) / tot))))
+                    w = min(prop, max(1, rem - min_rest))
+                new_strata.append(dc_replace(st, col_start=col, col_extent=w))
+                col += w
+                rem = max(0, rem - w)
+            return MixedTensorDomain(strata=tuple(new_strata), perm_indices=(), k_raw=col)
         if src_a_dom is not None or src_b_dom is not None:
             if ok == "linear_dx":
                 if src_a_dom is not None:
@@ -512,26 +531,21 @@ class _ReverseModeEmitter:
                 "ad_phase": "bwd", "op_kind": "grouped_moe_bwd_dw", "node_id": self._nid(f"grouped_moe_dw_{w}"),
                 "is_grouped": True, "adjoint_of": "grouped_moe",
                 **({"tile_program": adj_tp} if adj_tp is not None else {}),
-                **({"indirect_domain": fwd_ind} if fwd_ind is not None else {}),
+                **({"indirect_domain": bwd_ind} if bwd_ind is not None else {}),
             }
             self._emit_bwd(IRNode(nir.MG_OP_AIR_KERNEL, self.values[dw].mg_dtype, [dy, x, *extra_in], [dw], list(nd.u), list(nd.f), op=ContractOp(trans_a=True, trans_b=False, is_grouped=True), attrs=dw_attrs), fwd=nd)
             self.accum(w, dw)
 
     def _vjp_index_map(self, nd: IRNode, op: IndexMapOp) -> None:
         """Exact contravariant adjoints for gather/scatter/slice/reshape/broadcast IndexMapOps."""
-        if (od := self._od(nd)) is None or not nd.inputs or not (x := nd.inputs[0]) or x not in self.needs_grad: return
+        if (od := self._od(nd)) is None or not nd.inputs or not any(i in self.needs_grad for i in nd.inputs if i is not None): return
         out, dy = od
+        x = nd.inputs[0]
         kind = str(op.kind or "").strip().lower()
-        dt = self.values[x].mg_dtype if x in self.values else int(nd.mg_dtype)
-        xsh = self.values[x].shape if x in self.values else ()
+        dt = self.values[x].mg_dtype if (x and x in self.values) else int(nd.mg_dtype)
+        xsh = self.values[x].shape if (x and x in self.values) else ()
         nel, r, c = _shape_rc(xsh, max(1, _u(nd, 0, 1)))
         idx_in = nd.inputs[1] if len(nd.inputs) >= 2 else None
-        if kind in ("gather", "gather_rows", "embedding"):
-            dx = self.reg(f"d_{x}_scatter_add", x, shape=xsh, dtype=dt)
-            b_in: list[str | None] = [dy, idx_in] if idx_in is not None else [dy]
-            self._emit_bwd(IRNode(nir.MG_OP_AIR_KERNEL, dt, b_in, [dx], [nel, r, c, 0, 0, 0, 0, 0], op=IndexMapOp(kind="scatter_add", concat_dim=op.concat_dim), attrs={"ad_phase": "bwd", "op_kind": "scatter_add", "adjoint_of": kind, "target_shape": xsh, "node_id": self._nid(f"scatter_add_{x}")}), fwd=nd)
-            self.accum(x, dx)
-            return
         if kind in ("scatter", "scatter_add"):
             if len(nd.inputs) >= 3 and nd.inputs[2] is not None:
                 base_in, src_in = nd.inputs[0], nd.inputs[2]
@@ -546,9 +560,17 @@ class _ReverseModeEmitter:
                     self._emit_bwd(IRNode(nir.MG_OP_AIR_KERNEL, sdt, b_in_s, [ds], [snel, sr, sc, 0, 0, 0, 0, 0], op=IndexMapOp(kind="gather", concat_dim=op.concat_dim), attrs={"ad_phase": "bwd", "op_kind": "gather", "adjoint_of": kind, "target_shape": ssh, "node_id": self._nid(f"gather_{src_in}")}), fwd=nd)
                     self.accum(src_in, ds)
                 return
+            if not x or x not in self.needs_grad: return
             dx = self.reg(f"d_{x}_gather", x, shape=xsh, dtype=dt)
             b_in_g: list[str | None] = [dy, idx_in] if idx_in is not None else [dy]
             self._emit_bwd(IRNode(nir.MG_OP_AIR_KERNEL, dt, b_in_g, [dx], [nel, r, c, 0, 0, 0, 0, 0], op=IndexMapOp(kind="gather", concat_dim=op.concat_dim), attrs={"ad_phase": "bwd", "op_kind": "gather", "adjoint_of": kind, "target_shape": xsh, "node_id": self._nid(f"gather_{x}")}), fwd=nd)
+            self.accum(x, dx)
+            return
+        if not x or x not in self.needs_grad: return
+        if kind in ("gather", "gather_rows", "embedding"):
+            dx = self.reg(f"d_{x}_scatter_add", x, shape=xsh, dtype=dt)
+            b_in: list[str | None] = [dy, idx_in] if idx_in is not None else [dy]
+            self._emit_bwd(IRNode(nir.MG_OP_AIR_KERNEL, dt, b_in, [dx], [nel, r, c, 0, 0, 0, 0, 0], op=IndexMapOp(kind="scatter_add", concat_dim=op.concat_dim), attrs={"ad_phase": "bwd", "op_kind": "scatter_add", "adjoint_of": kind, "target_shape": xsh, "node_id": self._nid(f"scatter_add_{x}")}), fwd=nd)
             self.accum(x, dx)
             return
         if kind in ("reshape", "view"):
@@ -589,11 +611,23 @@ class _ReverseModeEmitter:
             prob_v = self._pw([diff_v], f"{x}_lse_prob", x, nir.MG_EW_MUL, "exp", expr=ScalarUnary("exp", ScalarVar("x")))
             self.accum(x, self._pw([dy, prob_v], f"d_{x}_lse", x, nir.MG_EW_MUL, "mul"))
             return
-        if mp.is_sum_like:
-            dx = self.reg(f"d_{x}_sum_bcast", x, shape=xsh, dtype=dt)
-            self._emit_bwd(IRNode(nir.MG_OP_ELEMENTWISE, dt, [dy], [dx], [nel, nir.MG_EW_COPY, r, c, 0, 0, 0, 0], op=IndexMapOp(kind="broadcast"), attrs={"ad_phase": "bwd", "op_kind": "row_sum_bwd_broadcast", "target_shape": xsh, "node_id": self._nid(f"row_sum_bwd_{x}")}), fwd=nd)
-            self.accum(x, dx)
-            return
+        if mp.is_sum_like and len(cir.lift_exprs) == 1:
+            is_id_fin = (not cir.finalize_exprs) or (
+                len(cir.finalize_exprs) == 1
+                and bool(cir.scalar_carriers)
+                and cir.finalize_exprs[0] == ScalarVar(cir.scalar_carriers[0])
+            )
+            if is_id_fin:
+                bcast_dy = self.reg(f"d_{x}_sum_bcast", x, shape=xsh, dtype=dt)
+                self._emit_bwd(IRNode(nir.MG_OP_ELEMENTWISE, dt, [dy], [bcast_dy], [nel, nir.MG_EW_COPY, r, c, 0, 0, 0, 0], op=IndexMapOp(kind="broadcast"), attrs={"ad_phase": "bwd", "op_kind": "row_sum_bwd_broadcast", "target_shape": xsh, "node_id": self._nid(f"row_sum_bwd_{x}")}), fwd=nd)
+                lift_e = cir.lift_exprs[0]
+                if lift_e == ScalarVar("x"):
+                    self.accum(x, bcast_dy)
+                else:
+                    grads_rf = self._vjp_scalar_expr(lift_e, bcast_dy, {"x": x}, label=f"row_sum_lift_{mp.canonical_name}", active_vars={"x": True})
+                    if "x" in grads_rf:
+                        self.accum(x, grads_rf["x"])
+                return
         tp = nd.attrs.get("tile_program")
         adj_tp = tmi.adjoint_tile_monoid_program(tp) if isinstance(tp, TileMonoidProgram) else None
         lift_diffs = tuple(scalar_expr_diff(le, "x") for le in cir.lift_exprs)
@@ -615,9 +649,13 @@ class _ReverseModeEmitter:
         """Dedicated C2_MATRIX_SCAN / compact-WY backward pass (reverse transposed matrix scan + shifted transition grad)."""
         if (od := self._od(nd)) is None or not (inps := [x for x in nd.inputs if x]): return
         out, dy = od
-        anm, unm = (inps[0], inps[1]) if len(inps) >= 2 else (None, inps[0])
-        nu, na = unm in self.needs_grad, bool(anm and anm in self.needs_grad)
-        if not (nu or na): return
+        anm = inps[0] if len(inps) >= 2 else None
+        unm = inps[1] if len(inps) >= 2 else inps[0]
+        ynm = inps[2] if len(inps) >= 3 else None
+        nu = unm in self.needs_grad
+        na = bool(anm and anm in self.needs_grad)
+        ny = bool(ynm and ynm in self.needs_grad)
+        if not (nu or na or ny): return
         at, tp = nd.attrs, nd.attrs.get("tile_program")
         tpm = dict(tp.metadata) if isinstance(tp, TileMonoidProgram) else {}
         rval = self.values.get(out) or self.values.get(unm); rsh = rval.shape if rval is not None else ()
@@ -630,21 +668,41 @@ class _ReverseModeEmitter:
         dk = max(1, int(at.get("d_k", at.get("D_k", r_dk if r_dk is not None else tpm.get("D_k", tp.m if isinstance(tp, TileMonoidProgram) else 16))) or 16))
         dv = max(1, int(at.get("d_v", at.get("D_v", r_dv if r_dv is not None else tpm.get("D_v", tp.n if isinstance(tp, TileMonoidProgram) else 16))) or 16))
         wy_rk = int(at.get("wy_rank", tpm.get("wy_rank", 0)) or 0) or None
+        if wy_rk is None and ynm is not None:
+            ysh = self.values[ynm].shape if ynm in self.values else ()
+            wy_rk = max(1, int(ysh[-1])) if ysh else 1
         rdir = "forward" if op.direction == "reverse" else "reverse"
         dt = int(nd.mg_dtype)
         ds_sh = (bsz, lsz, dk, dv) if len(rsh) >= 4 else ((lsz, dk, dv) if len(rsh) == 3 else (dk, dv))
         ds = self.reg(f"d_{unm}_mscan", unm, shape=ds_sh, dtype=dt)
         bwd_tp = tmi.lift_matrix_scan_to_tile_ir(bsz, lsz, dk, dv, wy_rank=wy_rk, direction=rdir, atom=_mg_atom(self.values[ds].mg_dtype))
-        self._emit_bwd(IRNode(nir.MG_OP_AIR_KERNEL, self.values[ds].mg_dtype, [anm, dy] if anm else [dy], [ds], [lsz, dk, dv, bsz, wy_rk or 0, 0, 0, 0], op=ScanOp(combine=MATRIX_SCAN_COMBINE_IR, gain_rank=max(2, int(op.gain_rank)), direction=rdir), attrs={"ad_phase": "bwd", "op_kind": "c2_matrix_scan_bwd", "matrix_scan": True, "transition_transpose": True, "batch": bsz, "seq_len": lsz, "d_k": dk, "d_v": dv, "wy_rank": wy_rk or 0, "scan_direction": rdir, "direction": rdir, "node_id": self._nid(f"matrix_scan_rev_{unm}"), "tile_program": bwd_tp}), fwd=nd)
+        rev_inps: list[str | None] = [anm, dy, ynm] if (anm and ynm) else ([anm, dy] if anm else [dy])
+        self._emit_bwd(IRNode(nir.MG_OP_AIR_KERNEL, self.values[ds].mg_dtype, rev_inps, [ds], [lsz, dk, dv, bsz, wy_rk or 0, 0, 0, 0], op=ScanOp(combine=MATRIX_SCAN_COMBINE_IR, gain_rank=max(2, int(op.gain_rank)), direction=rdir), attrs={"ad_phase": "bwd", "op_kind": "c2_matrix_scan_bwd", "matrix_scan": True, "transition_transpose": True, "batch": bsz, "seq_len": lsz, "d_k": dk, "d_v": dv, "wy_rank": wy_rk or 0, "scan_direction": rdir, "direction": rdir, "node_id": self._nid(f"matrix_scan_rev_{unm}"), "tile_program": bwd_tp}), fwd=nd)
         if nu: self.accum(unm, ds)
-        if na and anm:
+        if (na or ny) and anm:
             s_prev = self.reg(f"{out}_shift_prev", out, shape=ds_sh, dtype=dt)
             sp_v = self.values[s_prev]; nel_p, rp, cp = _shape_rc(sp_v.shape, max(1, lsz * dk * dv)); at_p = _mg_atom(sp_v.mg_dtype)
             tp_sh = dc_replace(tmi.lift_pointwise_to_tile_ir(nel_p, "shift_prev", rows=rp, cols=cp, in_atom=at_p, out_atom=at_p), op=IndexMapOp(kind="shift_prev", concat_dim=-3 if len(ds_sh) >= 3 else -2))
             self._emit_bwd(IRNode(nir.MG_OP_ELEMENTWISE, sp_v.mg_dtype, [out], [s_prev], [nel_p, nir.MG_EW_COPY, lsz, dk * dv, bsz, 1, 0, 0], op=IndexMapOp(kind="shift_prev", concat_dim=-3 if len(ds_sh) >= 3 else -2), attrs={"ad_phase": "bwd", "op_kind": "shift_prev", "scan_shift": -1, "seq_len": lsz, "node_id": self._nid(f"mscan_shift_prev_{out}"), "tile_program": tp_sh}), fwd=nd)
-            da_sh = self.values[anm].shape if anm in self.values else ((*ds_sh[:-2], dk, dk) if len(ds_sh) >= 2 else (dk, dk))
-            da = self._ct(nir.MG_OP_LINEAR, "matrix_scan_da", ds, s_prev, f"d_{anm}", anm, ds_sh, ds_sh, da_sh, (bsz * lsz * dk, dk, dv), False, True, dt, f"mscan_da_{anm}")
-            self.accum(anm, da)
+            da_mat_sh = (*ds_sh[:-2], dk, dk) if len(ds_sh) >= 2 else (dk, dk)
+            if ynm is None:
+                da_sh = self.values[anm].shape if anm in self.values else da_mat_sh
+                da = self._ct(nir.MG_OP_LINEAR, "matrix_scan_da", ds, s_prev, f"d_{anm}", anm, ds_sh, ds_sh, da_sh, (bsz * lsz * dk, dk, dv), False, True, dt, f"mscan_da_{anm}")
+                self.accum(anm, da)
+            else:
+                # Compact-WY: A = I - W Y^T => dW = -dA @ Y, dY = -dA^T @ W
+                rk_v = max(1, int(wy_rk or 1))
+                da_wy = self._ct(nir.MG_OP_LINEAR, "matrix_scan_da", ds, s_prev, f"d_{anm}_wy_da", None, ds_sh, ds_sh, da_mat_sh, (bsz * lsz * dk, dk, dv), False, True, dt, f"mscan_wy_da_{anm}")
+                if na:
+                    w_sh = self.values[anm].shape if anm in self.values else (*ds_sh[:-2], dk, rk_v)
+                    y_sh = self.values[ynm].shape if ynm in self.values else (*ds_sh[:-2], dk, rk_v)
+                    dw_pos = self._ct(nir.MG_OP_LINEAR, "matrix_scan_wy_dw", da_wy, ynm, f"d_{anm}_wy_pos", anm, da_mat_sh, y_sh, w_sh, (bsz * lsz * dk, rk_v, dk), False, False, dt, f"mscan_wy_dw_{anm}")
+                    self.accum(anm, self._pw([dw_pos], f"d_{anm}_wy", anm, nir.MG_EW_SCALE, "scale", alpha=-1.0))
+                if ny:
+                    w_sh = self.values[anm].shape if anm in self.values else (*ds_sh[:-2], dk, rk_v)
+                    y_sh = self.values[ynm].shape if ynm in self.values else (*ds_sh[:-2], dk, rk_v)
+                    dy_pos = self._ct(nir.MG_OP_LINEAR, "matrix_scan_wy_dy", da_wy, anm, f"d_{ynm}_wy_pos", ynm, da_mat_sh, w_sh, y_sh, (bsz * lsz * dk, rk_v, dk), True, False, dt, f"mscan_wy_dy_{ynm}")
+                    self.accum(ynm, self._pw([dy_pos], f"d_{ynm}_wy", ynm, nir.MG_EW_SCALE, "scale", alpha=-1.0))
 
     def _vjp_stream2c(self, nd: IRNode) -> None:
         if (od := self._od(nd)) is None or len(nd.inputs) < 3: return
@@ -654,6 +712,7 @@ class _ReverseModeEmitter:
         nq, nk, nv = q_nm in self.needs_grad, k_nm in self.needs_grad, v_nm in self.needs_grad
         if not (nq or nk or nv): return
         tp = nd.attrs.get("tile_program")
+        tp_meta = dict(tp.metadata) if isinstance(tp, TileMonoidProgram) else {}
         adj_tp = tmi.adjoint_tile_monoid_program(tp) if isinstance(tp, TileMonoidProgram) else None
         dt = self.values[dy].mg_dtype if dy in self.values else int(nd.mg_dtype)
         dq = self.reg(f"d_{q_nm}", q_nm, dtype=dt) if nq else None
@@ -663,9 +722,9 @@ class _ReverseModeEmitter:
         s2c_attrs: dict[str, Any] = {
             "ad_phase": "bwd", "op_kind": "stream2c_bwd", "node_id": self._nid(f"stream2c_bwd_{out}"),
             "tile_program": adj_tp if adj_tp is not None else tp,
-            "causal": bool(nd.attrs.get("causal", getattr(nd.op, "causal", False))),
-            "window_size": int(nd.attrs.get("window_size", getattr(nd.op, "window_size", 0)) or 0),
-            "softcap": float(nd.attrs.get("softcap", _f(nd, 0, 0.0)) or 0.0),
+            "causal": bool(nd.attrs.get("causal", tp_meta.get("causal", getattr(nd.op, "causal", False)))),
+            "window_size": int(nd.attrs.get("window_size", tp_meta.get("window_size", getattr(nd.op, "window_size", 0))) or 0),
+            "softcap": float(nd.attrs.get("softcap", tp_meta.get("softcap", _f(nd, 0, 0.0))) or 0.0),
         }
         if isinstance(tp, TileMonoidProgram) and tp.dual_view_kv is not None:
             s2c_attrs["dual_view_kv"] = tp.dual_view_kv
