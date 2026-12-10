@@ -2370,8 +2370,19 @@ def describe_transducer_footprint(
                     sram_b += extra_vp
             c_regs = (bm * bn + threads - 1) // threads
             d_regs = (bm * bn + 2 * threads - 1) // (2 * threads)
-            acc_mult = (2 if (len(oz.moduli) <= 4 and int(oz.active_phase_channels) == 1) else 3) if oz is not None else ((1 + mr.row_pack * mr.col_pack) if (mr is not None and 0 < spec.acc_guard_k < k_lo) else 1)
+            if oz is not None:
+                from .ozaki_cyclotomic import ozaki_effective_block_size
+                oz_cp = max(1, int(oz.active_phase_channels))
+                oz_ke = (k // oz_cp) if (oz_cp > 1 and (k % oz_cp) == 0) else k
+                oz_nb = max(1, oz_ke // ozaki_effective_block_size(oz_ke, int(oz.block_size)))
+                acc_mult = (3 if oz_nb > 1 else 2) if (len(oz.moduli) <= 4 and oz_cp == 1) else (1 + (2 if oz_nb > 1 else 1) * oz_cp + oz_cp)
+                if oz_nb > 1:
+                    sram_b += (3 if (oz.unsigned_intra_block and oz_cp == 1) else 1) * (bm + bn) * 4
+            else:
+                acc_mult = (1 + mr.row_pack * mr.col_pack) if (mr is not None and (len(spec.mr_strata) > 1 or 0 < spec.acc_guard_k < k_lo)) else 1
             mr_epi_extra = (4 * mr.row_pack * mr.col_pack) if mr is not None else 0
+            if acc_mult >= 3 and (c_regs * acc_mult) > 128 and (bm > 64 or bn > 64):
+                return None
             est_regs = min(cu.max_regs_per_thread + 64, max(c_regs * acc_mult + mr_epi_extra + frame_regs + decode_vregs, c_regs + d_regs + frame_regs))
         else:
             sram_b = int(stages * bn * min(bk, 64) * max(1.0, min(2.0, wb_bpe)) + (bm + bn) * 4) + lut_b

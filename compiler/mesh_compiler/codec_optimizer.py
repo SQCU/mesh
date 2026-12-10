@@ -646,62 +646,89 @@ def _quantize_carry_free_mr_2d(w_mr: torch.Tensor, qmax: int, *, unsigned_intra_
 
 
 def pack_ozaki_iii_2d(wf: torch.Tensor, expr: ca.OzakiCrtCode) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Exact Grassmann cyclotomic / bilateral sign-stripped Ozaki-III / Ozaki-IIIC CRT packer.
+    """Exact phase-absorbing block-scaled & cyclotomic supercomplex Ozaki-III / Ozaki-IIIC CRT packer.
 
-    Returns ``(w_hat_f32, slices_i8[P*active_C_p, N, K], rscale_eff_f32[N or 3*N])`` where:
-      - ``SW[0:N] = rscale * sqrt(prod(moduli))`` prevents FP32 exponent overflow up to FP64+.
-      - When ``expr.unsigned_intra_block`` is True (real tensors), appends ``mid_W[N]`` and
-        ``sum_Wc[N] = sum_k (w_int * rscale)`` for exact 2-FMA bilateral affine epilogue recovery:
-            ``A @ W^T = (A^c @ W^c^T) + mid_W * sum(A) + mid_A * sum(W^c)``.
+    Returns ``(w_hat_f32, slices_i8[P*active_C_p, N, K_eff], rscale_eff_f32[planes * n_blocks * N])`` where:
+      - ``eff_bk = ozaki_effective_block_size(K_eff, expr.block_size)``, ``n_blocks = K_eff // eff_bk``.
+      - Plane 0: ``SW[(0 * n_blocks + b) * N + n] = rscale[b, n] * sqrt(prod(moduli))``
+      - When ``expr.unsigned_intra_block`` is True (real tensors):
+        Plane 1: ``mid_W[b, n]``, Plane 2: ``sum_Wc[b, n] = sum_{k in b} (w_int * rscale)``
+        for exact per-block 2-FMA bilateral affine epilogue recovery:
+            ``Y_b = (A_b^c @ W_b^c^T) + mid_W_b * sum(A_b) + mid_A_b * sum(W_b^c)``.
       - When ``is_cplx`` is True, evaluates exact forward cyclotomic NTT roots
-        ``omega_{r,t} = zeta_j^{t(2r+1)} mod m_j`` via ``ozaki_cyclotomic.build_ozaki_modulus_plans``.
+        ``omega_{r,t} = zeta_j^{t(2r+1)} mod m_j`` across all ``c_p = 2^{p-1}`` supercomplex coordinates.
     """
-    from .ozaki_cyclotomic import build_ozaki_modulus_plans
+    from .ozaki_cyclotomic import (
+        build_ozaki_modulus_plans,
+        ozaki_effective_block_size,
+        ozaki_safe_mantissa_qmax,
+    )
 
     is_cplx = bool(expr.is_complex or wf.is_complex())
-    b_man = max(2, min(int(expr.mantissa_bits), 52))
-    q_max = float((1 << b_man) - 1)
     p_bits = int(expr.phase_bits)
     active_cp = int(expr.phase_channels) if is_cplx else 1
-    k_dim = int(wf.shape[-1])
-    m_prod, mod_plans = build_ozaki_modulus_plans(expr.moduli, phase_bits=p_bits, active_channels=active_cp, k_dim=k_dim)
-    sqrt_m = math.sqrt(float(m_prod))
+    n_rows = int(wf.shape[0])
     if is_cplx and wf.is_complex():
-        wr64, wi64 = wf.real.detach().to(torch.float64).contiguous(), wf.imag.detach().to(torch.float64).contiguous()
-        rscale = torch.maximum(wr64.abs().amax(dim=-1), wi64.abs().amax(dim=-1)).clamp_min(1e-12) / q_max
-        wr_i = torch.round(wr64 / rscale.unsqueeze(-1)).to(torch.int64)
-        wi_i = torch.round(wi64 / rscale.unsqueeze(-1)).to(torch.int64)
+        k_eff = int(wf.shape[-1])
+        coords64 = [wf.real.detach().to(torch.float64).contiguous(), wf.imag.detach().to(torch.float64).contiguous()]
+        while len(coords64) < active_cp:
+            coords64.append(torch.zeros_like(coords64[0]))
+    elif is_cplx and active_cp > 1 and (int(wf.shape[-1]) % active_cp) == 0:
+        k_eff = int(wf.shape[-1]) // active_cp
+        wf_r = wf.detach().to(torch.float64).contiguous().reshape(n_rows, k_eff, active_cp)
+        coords64 = [wf_r[:, :, t].contiguous() for t in range(active_cp)]
+    else:
+        k_eff = int(wf.shape[-1])
+        coords64 = [wf.detach().to(torch.float64).contiguous()]
+    eff_bk = ozaki_effective_block_size(k_eff, int(expr.block_size))
+    n_blk = max(1, k_eff // eff_bk)
+    m_prod, mod_plans = build_ozaki_modulus_plans(expr.moduli, phase_bits=p_bits, active_channels=active_cp, k_dim=eff_bk)
+    q_max = float(ozaki_safe_mantissa_qmax(m_prod, eff_bk, int(expr.mantissa_bits), active_channels=active_cp))
+    sqrt_m = math.sqrt(float(m_prod))
+    if is_cplx and active_cp > 1:
+        c_blk = [c.reshape(n_rows, n_blk, eff_bk) for c in coords64]
+        amax = c_blk[0].abs().amax(dim=-1)
+        for t in range(1, active_cp):
+            amax = torch.maximum(amax, c_blk[t].abs().amax(dim=-1))
+        rscale = amax.clamp_min(1e-12) / q_max  # [N, n_blk]
+        q_ints = [torch.round(cb / rscale.unsqueeze(-1)).to(torch.int64).reshape(n_rows, k_eff) for cb in c_blk]
         slices: list[torch.Tensor] = []
         for pl in mod_plans:
             mi, half = pl.modulus, pl.half
             for r_idx in range(active_cp):
-                root_pow = pl.fwd_ntt_roots[r_idx][1] if len(pl.fwd_ntt_roots[r_idx]) > 1 else 0
-                val = wr_i + root_pow * wi_i
+                val = q_ints[0] * pl.fwd_ntt_roots[r_idx][0]
+                for t in range(1, active_cp):
+                    val = val + q_ints[t] * pl.fwd_ntt_roots[r_idx][t]
                 slices.append((torch.remainder(val + half, mi) - half).to(torch.int8))
-        w_hat = (wr_i.to(torch.float64) * rscale.unsqueeze(-1)).to(torch.float32)
-        mid = torch.zeros_like(rscale)
-        sum_wc = torch.zeros_like(rscale)
+        w_hat = (q_ints[0].reshape(n_rows, n_blk, eff_bk).to(torch.float64) * rscale.unsqueeze(-1)).reshape(n_rows, k_eff).to(torch.float32)
+        rscale_bn = rscale.transpose(0, 1).contiguous()  # [n_blk, N]
+        mid_bn = torch.zeros_like(rscale_bn)
+        sum_wc_bn = torch.zeros_like(rscale_bn)
     else:
-        wf64 = wf.detach().to(torch.float64).contiguous()
+        wf_blk = coords64[0].reshape(n_rows, n_blk, eff_bk)
         if expr.unsigned_intra_block:
-            mid = wf64.mean(dim=-1)
-            wc64 = wf64 - mid.unsqueeze(-1)
+            mid = wf_blk.mean(dim=-1)  # [N, n_blk]
+            wc_blk = wf_blk - mid.unsqueeze(-1)
         else:
-            mid = torch.zeros((int(wf64.shape[0]),), dtype=torch.float64, device=wf64.device)
-            wc64 = wf64
-        rscale = wc64.abs().amax(dim=-1).clamp_min(1e-12) / q_max
-        w_int = torch.round(wc64 / rscale.unsqueeze(-1)).to(torch.int64)
-        sum_wc = (w_int.to(torch.float64) * rscale.unsqueeze(-1)).sum(dim=-1)
+            mid = torch.zeros((n_rows, n_blk), dtype=torch.float64, device=wf.device)
+            wc_blk = wf_blk
+        rscale = wc_blk.abs().amax(dim=-1).clamp_min(1e-12) / q_max  # [N, n_blk]
+        w_int_blk = torch.round(wc_blk / rscale.unsqueeze(-1)).to(torch.int64)
+        sum_wc = (w_int_blk.to(torch.float64) * rscale.unsqueeze(-1)).sum(dim=-1)  # [N, n_blk]
+        w_int = w_int_blk.reshape(n_rows, k_eff)
         slices = []
         for pl in mod_plans:
             mi, half = pl.modulus, pl.half
             res = torch.remainder(w_int + half, mi) - half
             slices.append(res.to(torch.int8))
-        w_hat = (w_int.to(torch.float64) * rscale.unsqueeze(-1) + mid.unsqueeze(-1)).to(torch.float32)
-    rscale_base = (rscale * sqrt_m).to(torch.float32)
+        w_hat = (w_int_blk.to(torch.float64) * rscale.unsqueeze(-1) + mid.unsqueeze(-1)).reshape(n_rows, k_eff).to(torch.float32)
+        rscale_bn = rscale.transpose(0, 1).contiguous()  # [n_blk, N]
+        mid_bn = mid.transpose(0, 1).contiguous()
+        sum_wc_bn = sum_wc.transpose(0, 1).contiguous()
+    rscale_base = (rscale_bn * sqrt_m).to(torch.float32).reshape(-1)
     rscale_eff = (
-        torch.cat([rscale_base, mid.to(torch.float32), sum_wc.to(torch.float32)], dim=0)
-        if expr.unsigned_intra_block else rscale_base
+        torch.cat([rscale_base, mid_bn.to(torch.float32).reshape(-1), sum_wc_bn.to(torch.float32).reshape(-1)], dim=0)
+        if (expr.unsigned_intra_block and not (is_cplx and active_cp > 1)) else rscale_base
     ).contiguous()
     return w_hat, torch.stack(slices, dim=0).contiguous(), rscale_eff
 

@@ -181,7 +181,7 @@ def _emit_apple_nax_contract(prog: TileMonoidProgram, plan: ParetoTilePlan, node
             f"air_nax_oz3_p{oz.phase_bits}_m{len(oz.moduli)}_{'u' if oz.unsigned_intra_block else 's'}_{prog.name}_{bm}x{bn}_sg{nsg}{sfx}",
             K=int(prog.k), N=int(prog.n), BM=bm, BN=bn,
             nsg=nsg, M_exact=int(prog.m), epilogue_spec=ep_spec, plan=plan,
-            ozaki_cfg=(tuple(int(m) for m in oz.moduli), int(oz.active_phase_channels), bool(oz.unsigned_intra_block), int(oz.phase_bits)),
+            ozaki_cfg=(tuple(int(m) for m in oz.moduli), int(oz.active_phase_channels), bool(oz.unsigned_intra_block), int(oz.phase_bits), int(oz.block_size)),
         )
         extra_md = (("dyn_args", tuple(spec.dyn_args)), ("fast_mma_image", f"ozaki3:p{oz.phase_bits}:m{len(oz.moduli)}")) + extra_md
     elif exec_cd in ("i8", "int8", "mpp_i8") and "i8" in tspec.legal_codomains:

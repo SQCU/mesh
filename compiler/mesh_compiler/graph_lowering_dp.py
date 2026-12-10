@@ -742,7 +742,11 @@ def _infer_node_spec(idx: int, ir_node: IRNode, values: Mapping[str, IRValue], *
                 if len(ish) >= 3 and (not is_contraction or is_batched_c): batch, m_dim = max(1, int(math.prod(ish[:-2]))), m_dim or int(ish[-2])
                 else: m_dim = m_dim or int(math.prod(ish[:-1]))
                 k_dim = k_dim or int(ish[-1])
-            if len(osh) >= 2: n_dim, m_dim = n_dim or int(osh[-1]), m_dim or int(math.prod(osh[:-1]))
+            if len(osh) >= 2:
+                w_rows_c = int(w_val.shape[-2]) if (is_contraction and w_val is not None and len(w_val.shape) >= 2) else 0
+                out_cols = int(osh[-1])
+                eff_n_o = w_rows_c if (w_rows_c > 0 and out_cols > w_rows_c and (out_cols % w_rows_c) == 0) else out_cols
+                n_dim, m_dim = n_dim or eff_n_o, m_dim or int(math.prod(osh[:-1]))
 
     batch, m_dim, k_dim = max(1, batch), max(1, m_dim or 64), max(1, k_dim or n_dim or 256)
     n_dim, kv_len = max(1, n_dim or k_dim), (max(1, kv_len or m_dim) if is_stream2c else kv_len)

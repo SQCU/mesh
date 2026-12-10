@@ -621,117 +621,193 @@ def _emit_unified_tc_gemm(
         smem_bytes = eff_stages * stg_v4 * 16
         swz_fn_src, swz_tag = emit_smem_swizzle_fn("tc_oz_swz", _build_smem_layout(max(eff_bm, eff_bn), eff_bk, 1, **swz_kw))
         o_ty = "uint16_t" if eff_out_bf16 else "float"
-        from .ozaki_cyclotomic import build_ozaki_modulus_plans
+        from .ozaki_cyclotomic import build_ozaki_modulus_plans, ozaki_effective_block_size
         mods, c_p, oz_unsigned = tuple(int(m) for m in oz.moduli), int(oz.active_phase_channels), bool(oz.unsigned_intra_block)
         k_hint = int(prog.k) if (prog is not None and int(prog.k) > 0) else 4096
-        _, mod_plans = build_ozaki_modulus_plans(mods, phase_bits=int(oz.phase_bits), active_channels=c_p, k_dim=k_hint)
+        is_cplx_out = (c_p > 1) and ((k_hint % c_p) == 0)
+        k_eff = (k_hint // c_p) if is_cplx_out else k_hint
+        eff_oz_bk = ozaki_effective_block_size(k_eff, int(oz.block_size))
+        n_blk = max(1, k_eff // eff_oz_bk)
+        eff_unsigned = bool(oz_unsigned and not is_cplx_out)
+        max_oz_bk = (eff_oz_bk // 2) if (n_blk > 1 and eff_oz_bk >= 128 and ((eff_oz_bk // 2) % 32) == 0) else eff_oz_bk
+        if eff_bk > max_oz_bk and (max_oz_bk % 32) == 0:
+            eff_bk = max_oz_bk
+            row_v4, k_per_stage = eff_bk // 16, eff_bk // 32
+            smem_a_v4, smem_b_v4 = eff_bm * row_v4, eff_bn * row_v4
+            stg_v4 = smem_a_v4 + smem_b_v4
+            smem_bytes = eff_stages * stg_v4 * 16
+            swz_fn_src, swz_tag = emit_smem_swizzle_fn("tc_oz_swz", _build_smem_layout(max(eff_bm, eff_bn), eff_bk, 1, **swz_kw))
+        kt_per_blk = max(1, (eff_oz_bk + eff_bk - 1) // eff_bk)
+        fast_fhi = (c_p == 1) and (len(mods) <= 4)
+        _, mod_plans = build_ozaki_modulus_plans(mods, phase_bits=int(oz.phase_bits), active_channels=c_p, k_dim=eff_oz_bk)
         base_nm = prog.name if prog is not None else "ozaki3"
-        kname = sanitize_ident(kernel_name or f"sm120_tc_oz3_p{oz.phase_bits}_m{len(mods)}_{'u' if oz_unsigned else 's'}_{base_nm}_{eff_bm}x{eff_bn}x{eff_bk}_s{eff_stages}")
-        mma_s8 = _emit_mma_inner_loop(tm=tm, tn=tn, k_per_stage=k_per_stage, row_v4=row_v4, swz_fn="tc_oz_swz", mma_fn="mma_s8_m16n8k32", is_s8=True, indent="            ", acc_sym="i_acc")
+        kname = sanitize_ident(kernel_name or f"sm120_tc_oz3_p{oz.phase_bits}_m{len(mods)}_{'u' if eff_unsigned else 's'}_bk{eff_oz_bk}_{base_nm}_{eff_bm}x{eff_bn}x{eff_bk}_s{eff_stages}")
+        mma_s8 = _emit_mma_inner_loop(tm=tm, tn=tn, k_per_stage=k_per_stage, row_v4=row_v4, swz_fn="tc_oz_swz", mma_fn="mma_s8_m16n8k32", is_s8=True, indent="                ", acc_sym="i_acc")
         slice_loops: list[str] = []
         s_idx = 0
-        for pl in mod_plans:
+        for m_i, pl in enumerate(mod_plans):
             mj, imj, m_bar, u_bias = pl.modulus, pl.inv_mj, pl.barrett_mul, pl.unsigned_bias
             inv_mf = fmt_f32(1.0 / float(mj))
+            neg_mf = fmt_f32(-float(mj))
             if c_p == 1:
                 ld_oz = [
-                    *_emit_tc_gemm_cp_async_stage(smem_ptr="sA", total_v4=smem_a_v4, row_v4=row_v4, threads=threads, row_base="bm0", row_lim="M", k_off_expr="k_off", k_lim_expr="K", epv=16, elem_bytes=1, g_ptr_expr="A_s + (int64_t)gr * K + gc", fast_flag="fast_a", swz_fn="tc_oz_swz", indent="            "),
-                    *_emit_tc_gemm_cp_async_stage(smem_ptr="sB", total_v4=smem_b_v4, row_v4=row_v4, threads=threads, row_base="bn0", row_lim="N", k_off_expr="k_off", k_lim_expr="K", epv=16, elem_bytes=1, g_ptr_expr="W_s + (int64_t)gr * K + gc", fast_flag="fast_w", swz_fn="tc_oz_swz", indent="            "),
-                    "            cp_async_commit();",
+                    *_emit_tc_gemm_cp_async_stage(smem_ptr="sA", total_v4=smem_a_v4, row_v4=row_v4, threads=threads, row_base="bm0", row_lim="M", k_off_expr="k_off", k_lim_expr="k_blk_end", epv=16, elem_bytes=1, g_ptr_expr="A_s + (int64_t)gr * k_eff + gc", fast_flag="fast_a", swz_fn="tc_oz_swz", indent="                "),
+                    *_emit_tc_gemm_cp_async_stage(smem_ptr="sB", total_v4=smem_b_v4, row_v4=row_v4, threads=threads, row_base="bn0", row_lim="N", k_off_expr="k_off", k_lim_expr="k_blk_end", epv=16, elem_bytes=1, g_ptr_expr="W_s + (int64_t)gr * k_eff + gc", fast_flag="fast_w", swz_fn="tc_oz_swz", indent="                "),
+                    "                cp_async_commit();",
                 ]
-                pipe = _emit_stratum_pipeline(stages=eff_stages, split_k=1, sk_tot_expr="", stg_v4=stg_v4, sa_v4=smem_a_v4, sb_v4=smem_b_v4, bm=eff_bm, kps=k_per_stage, k_off_expr=f"k_tile * {eff_bk}", ld_body=ld_oz, mma_lines=mma_s8, kt_setup_lines=["        const int32_t kt0 = 0, n_kt = n_kt_all;"], post_sync=True)
-                bar_lines = (
-                    [
-                        f"            const uint32_t up = static_cast<uint32_t>(i_acc[mi][ni][e] + {u_bias});",
-                        f"            const uint32_t r0 = up - __umulhi(up, {m_bar}U) * {mj}U;",
-                        f"            const uint32_t mu = r0 * {imj}U; uint32_t uj = mu - __umulhi(mu, {m_bar}U) * {mj}U; if (uj >= {mj}U) uj -= {mj}U;",
-                    ]
-                    if u_bias is not None else [
-                        f"            const int32_t iv = i_acc[mi][ni][e]; const uint32_t ax = (iv < 0) ? static_cast<uint32_t>(-iv) : static_cast<uint32_t>(iv);",
-                        f"            uint32_t r0 = ax - __umulhi(ax, {m_bar}U) * {mj}U; if (r0 >= {mj}U) r0 -= {mj}U;",
-                        f"            const uint32_t rm = (iv < 0 && r0 != 0U) ? ({mj}U - r0) : r0;",
-                        f"            const uint32_t mu = rm * {imj}U; uint32_t uj = mu - __umulhi(mu, {m_bar}U) * {mj}U; if (uj >= {mj}U) uj -= {mj}U;",
-                    ]
-                )
-                slice_loops.extend([
-                    f"    {{ // Ozaki-III slice {s_idx} (mod={mj}, inv={imj}, bar={m_bar})",
-                    f"        #pragma unroll\n        for (int mi = 0; mi < {tm}; ++mi) for (int ni = 0; ni < {tn}; ++ni) for (int e = 0; e < 4; ++e) i_acc[mi][ni][e] = 0;",
-                    f"        const int8_t* A_s = A + static_cast<int64_t>({s_idx}) * slice_a, *W_s = W_data + static_cast<int64_t>({s_idx}) * slice_w;",
-                    *pipe,
-                    f"        #pragma unroll\n        for (int mi = 0; mi < {tm}; ++mi) for (int ni = 0; ni < {tn}; ++ni) for (int e = 0; e < 4; ++e) {{",
-                    *bar_lines,
-                    f"            float trm = static_cast<float>(uj) * {inv_mf}, hi = f_hi[mi][ni][e], s = __fadd_rn(hi, trm), v = __fsub_rn(s, hi);",
-                    f"            f_hi[mi][ni][e] = s; f_lo[mi][ni][e] = __fadd_rn(f_lo[mi][ni][e], __fadd_rn(__fsub_rn(hi, __fsub_rn(s, v)), __fsub_rn(trm, v)));",
-                    "        }",
-                    "    }",
-                ])
-                s_idx += 1
-            else:
-                # Exact modular inverse cyclotomic NTT + fused Garner over Z/m_j Z across c_p channels
-                ch_blocks: list[str] = [
-                    f"    {{ // Ozaki-IIIC modulus {mj} (p={oz.phase_bits}, c_p={c_p}, fused Barrett inv-NTT)",
-                    f"        uint32_t ntt_acc[{tm}][{tn}][4];",
-                    f"        #pragma unroll\n        for (int mi = 0; mi < {tm}; ++mi) for (int ni = 0; ni < {tn}; ++ni) for (int e = 0; e < 4; ++e) ntt_acc[mi][ni][e] = 0U;",
-                ]
-                for r_idx in range(c_p):
-                    c_0r = int(pl.fused_inv_ntt_garner[0][r_idx])
-                    ld_oz = [
-                        *_emit_tc_gemm_cp_async_stage(smem_ptr="sA", total_v4=smem_a_v4, row_v4=row_v4, threads=threads, row_base="bm0", row_lim="M", k_off_expr="k_off", k_lim_expr="K", epv=16, elem_bytes=1, g_ptr_expr="A_s + (int64_t)gr * K + gc", fast_flag="fast_a", swz_fn="tc_oz_swz", indent="                "),
-                        *_emit_tc_gemm_cp_async_stage(smem_ptr="sB", total_v4=smem_b_v4, row_v4=row_v4, threads=threads, row_base="bn0", row_lim="N", k_off_expr="k_off", k_lim_expr="K", epv=16, elem_bytes=1, g_ptr_expr="W_s + (int64_t)gr * K + gc", fast_flag="fast_w", swz_fn="tc_oz_swz", indent="                "),
-                        "                cp_async_commit();",
-                    ]
-                    pipe = _emit_stratum_pipeline(stages=eff_stages, split_k=1, sk_tot_expr="", stg_v4=stg_v4, sa_v4=smem_a_v4, sb_v4=smem_b_v4, bm=eff_bm, kps=k_per_stage, k_off_expr=f"k_tile * {eff_bk}", ld_body=ld_oz, mma_lines=mma_s8, kt_setup_lines=["            const int32_t kt0 = 0, n_kt = n_kt_all;"], post_sync=True)
-                    r_expr = (
+                pipe = _emit_stratum_pipeline(stages=eff_stages, split_k=1, sk_tot_expr="", stg_v4=stg_v4, sa_v4=smem_a_v4, sb_v4=smem_b_v4, bm=eff_bm, kps=k_per_stage, k_off_expr=f"k_tile * {eff_bk}", ld_body=ld_oz, mma_lines=mma_s8, kt_setup_lines=[f"            const int32_t kt0 = b * {kt_per_blk}, n_kt = min({kt_per_blk}, n_kt_all - kt0);"], post_sync=True)
+                if fast_fhi:
+                    bar_lines = (
                         [
                             f"                const uint32_t up = static_cast<uint32_t>(i_acc[mi][ni][e] + {u_bias});",
                             f"                const uint32_t r0 = up - __umulhi(up, {m_bar}U) * {mj}U;",
-                            f"                ntt_acc[mi][ni][e] += r0 * {c_0r}U;",
+                            f"                const float muf = static_cast<float>(r0 * {imj}U), mq = rintf(muf * {inv_mf});",
+                            f"                const float trm = fmaf(mq, {neg_mf}, muf) * {inv_mf};",
+                            "                f_hi[0][mi][ni][e] = trm;" if m_i == 0 else "                f_hi[0][mi][ni][e] = __fadd_rn(f_hi[0][mi][ni][e], trm);",
                         ]
                         if u_bias is not None else [
                             f"                const int32_t iv = i_acc[mi][ni][e]; const uint32_t ax = (iv < 0) ? static_cast<uint32_t>(-iv) : static_cast<uint32_t>(iv);",
                             f"                uint32_t r0 = ax - __umulhi(ax, {m_bar}U) * {mj}U; if (r0 >= {mj}U) r0 -= {mj}U;",
                             f"                const uint32_t rm = (iv < 0 && r0 != 0U) ? ({mj}U - r0) : r0;",
-                            f"                ntt_acc[mi][ni][e] += rm * {c_0r}U;",
+                            f"                const float muf = static_cast<float>(rm * {imj}U), mq = rintf(muf * {inv_mf});",
+                            f"                const float trm = fmaf(mq, {neg_mf}, muf) * {inv_mf};",
+                            "                f_hi[0][mi][ni][e] = trm;" if m_i == 0 else "                f_hi[0][mi][ni][e] = __fadd_rn(f_hi[0][mi][ni][e], trm);",
+                        ]
+                    )
+                else:
+                    bar_lines = (
+                        [
+                            f"                const uint32_t up = static_cast<uint32_t>(i_acc[mi][ni][e] + {u_bias});",
+                            f"                const uint32_t r0 = up - __umulhi(up, {m_bar}U) * {mj}U;",
+                            f"                const uint32_t mu = r0 * {imj}U; uint32_t uj = mu - __umulhi(mu, {m_bar}U) * {mj}U; if (uj >= {mj}U) uj -= {mj}U;",
+                            f"                float trm = static_cast<float>(uj) * {inv_mf}, hi = f_hi[0][mi][ni][e], s = __fadd_rn(hi, trm), v = __fsub_rn(s, hi);",
+                            "                f_hi[0][mi][ni][e] = s; f_lo[0][mi][ni][e] = __fadd_rn(f_lo[0][mi][ni][e], __fadd_rn(__fsub_rn(hi, __fsub_rn(s, v)), __fsub_rn(trm, v)));",
+                        ]
+                        if u_bias is not None else [
+                            f"                const int32_t iv = i_acc[mi][ni][e]; const uint32_t ax = (iv < 0) ? static_cast<uint32_t>(-iv) : static_cast<uint32_t>(iv);",
+                            f"                uint32_t r0 = ax - __umulhi(ax, {m_bar}U) * {mj}U; if (r0 >= {mj}U) r0 -= {mj}U;",
+                            f"                const uint32_t rm = (iv < 0 && r0 != 0U) ? ({mj}U - r0) : r0;",
+                            f"                const uint32_t mu = rm * {imj}U; uint32_t uj = mu - __umulhi(mu, {m_bar}U) * {mj}U; if (uj >= {mj}U) uj -= {mj}U;",
+                            f"                float trm = static_cast<float>(uj) * {inv_mf}, hi = f_hi[0][mi][ni][e], s = __fadd_rn(hi, trm), v = __fsub_rn(s, hi);",
+                            "                f_hi[0][mi][ni][e] = s; f_lo[0][mi][ni][e] = __fadd_rn(f_lo[0][mi][ni][e], __fadd_rn(__fsub_rn(hi, __fsub_rn(s, v)), __fsub_rn(trm, v)));",
+                        ]
+                    )
+                slice_loops.extend([
+                    f"        {{ // Ozaki-III slice {s_idx} (mod={mj}, inv={imj}, bar={m_bar})",
+                    f"            #pragma unroll\n            for (int mi = 0; mi < {tm}; ++mi) for (int ni = 0; ni < {tn}; ++ni) for (int e = 0; e < 4; ++e) i_acc[mi][ni][e] = 0;",
+                    f"            const int8_t* A_s = A + static_cast<int64_t>({s_idx}) * slice_a, *W_s = W_data + static_cast<int64_t>({s_idx}) * slice_w;",
+                    *pipe,
+                    f"            #pragma unroll\n            for (int mi = 0; mi < {tm}; ++mi) for (int ni = 0; ni < {tn}; ++ni) for (int e = 0; e < 4; ++e) {{",
+                    *bar_lines,
+                    "            }",
+                    "        }",
+                ])
+                s_idx += 1
+            else:
+                ch_blocks: list[str] = [
+                    f"        {{ // Ozaki-IIIC modulus {mj} (p={oz.phase_bits}, c_p={c_p}, all-{c_p} fused Barrett inv-NTT)",
+                    f"            uint32_t ntt_acc[{c_p}][{tm}][{tn}][4];",
+                    f"            #pragma unroll\n            for (int t_i = 0; t_i < {c_p}; ++t_i) for (int mi = 0; mi < {tm}; ++mi) for (int ni = 0; ni < {tn}; ++ni) for (int e = 0; e < 4; ++e) ntt_acc[t_i][mi][ni][e] = 0U;",
+                ]
+                for r_idx in range(c_p):
+                    ld_oz = [
+                        *_emit_tc_gemm_cp_async_stage(smem_ptr="sA", total_v4=smem_a_v4, row_v4=row_v4, threads=threads, row_base="bm0", row_lim="M", k_off_expr="k_off", k_lim_expr="k_blk_end", epv=16, elem_bytes=1, g_ptr_expr="A_s + (int64_t)gr * k_eff + gc", fast_flag="fast_a", swz_fn="tc_oz_swz", indent="                    "),
+                        *_emit_tc_gemm_cp_async_stage(smem_ptr="sB", total_v4=smem_b_v4, row_v4=row_v4, threads=threads, row_base="bn0", row_lim="N", k_off_expr="k_off", k_lim_expr="k_blk_end", epv=16, elem_bytes=1, g_ptr_expr="W_s + (int64_t)gr * k_eff + gc", fast_flag="fast_w", swz_fn="tc_oz_swz", indent="                    "),
+                        "                    cp_async_commit();",
+                    ]
+                    pipe = _emit_stratum_pipeline(stages=eff_stages, split_k=1, sk_tot_expr="", stg_v4=stg_v4, sa_v4=smem_a_v4, sb_v4=smem_b_v4, bm=eff_bm, kps=k_per_stage, k_off_expr=f"k_tile * {eff_bk}", ld_body=ld_oz, mma_lines=mma_s8, kt_setup_lines=[f"                const int32_t kt0 = b * {kt_per_blk}, n_kt = min({kt_per_blk}, n_kt_all - kt0);"], post_sync=True)
+                    ntt_updates = [f"                    ntt_acc[{t_i}][mi][ni][e] += r_mod * {int(pl.fused_inv_ntt_garner[t_i][r_idx])}U;" for t_i in range(c_p)]
+                    r_expr = (
+                        [
+                            f"                    const uint32_t up = static_cast<uint32_t>(i_acc[mi][ni][e] + {u_bias});",
+                            f"                    const uint32_t r_mod = up - __umulhi(up, {m_bar}U) * {mj}U;",
+                            *ntt_updates,
+                        ]
+                        if u_bias is not None else [
+                            f"                    const int32_t iv = i_acc[mi][ni][e]; const uint32_t ax = (iv < 0) ? static_cast<uint32_t>(-iv) : static_cast<uint32_t>(iv);",
+                            f"                    uint32_t r0 = ax - __umulhi(ax, {m_bar}U) * {mj}U; if (r0 >= {mj}U) r0 -= {mj}U;",
+                            f"                    const uint32_t r_mod = (iv < 0 && r0 != 0U) ? ({mj}U - r0) : r0;",
+                            *ntt_updates,
                         ]
                     )
                     ch_blocks.extend([
-                        f"        {{ // channel {r_idx} (slice {s_idx}, C_0r={c_0r})",
-                        f"            #pragma unroll\n            for (int mi = 0; mi < {tm}; ++mi) for (int ni = 0; ni < {tn}; ++ni) for (int e = 0; e < 4; ++e) i_acc[mi][ni][e] = 0;",
-                        f"            const int8_t* A_s = A + static_cast<int64_t>({s_idx}) * slice_a, *W_s = W_data + static_cast<int64_t>({s_idx}) * slice_w;",
+                        f"            {{ // channel {r_idx} (slice {s_idx})",
+                        f"                #pragma unroll\n                for (int mi = 0; mi < {tm}; ++mi) for (int ni = 0; ni < {tn}; ++ni) for (int e = 0; e < 4; ++e) i_acc[mi][ni][e] = 0;",
+                        f"                const int8_t* A_s = A + static_cast<int64_t>({s_idx}) * slice_a, *W_s = W_data + static_cast<int64_t>({s_idx}) * slice_w;",
                         *pipe,
-                        f"            #pragma unroll\n            for (int mi = 0; mi < {tm}; ++mi) for (int ni = 0; ni < {tn}; ++ni) for (int e = 0; e < 4; ++e) {{",
+                        f"                #pragma unroll\n                for (int mi = 0; mi < {tm}; ++mi) for (int ni = 0; ni < {tn}; ++ni) for (int e = 0; e < 4; ++e) {{",
                         *r_expr,
+                        "                }",
                         "            }",
-                        "        }",
                     ])
                     s_idx += 1
                 ch_blocks.extend([
-                    f"        #pragma unroll\n        for (int mi = 0; mi < {tm}; ++mi) for (int ni = 0; ni < {tn}; ++ni) for (int e = 0; e < 4; ++e) {{",
-                    f"            const uint32_t mu = ntt_acc[mi][ni][e]; uint32_t uj = mu - __umulhi(mu, {m_bar}U) * {mj}U; if (uj >= {mj}U) uj -= {mj}U;",
-                    f"            float trm = static_cast<float>(uj) * {inv_mf}, hi = f_hi[mi][ni][e], s = __fadd_rn(hi, trm), v = __fsub_rn(s, hi);",
-                    f"            f_hi[mi][ni][e] = s; f_lo[mi][ni][e] = __fadd_rn(f_lo[mi][ni][e], __fadd_rn(__fsub_rn(hi, __fsub_rn(s, v)), __fsub_rn(trm, v)));",
+                    f"            #pragma unroll\n            for (int t_i = 0; t_i < {c_p}; ++t_i) for (int mi = 0; mi < {tm}; ++mi) for (int ni = 0; ni < {tn}; ++ni) for (int e = 0; e < 4; ++e) {{",
+                    f"                const uint32_t mu = ntt_acc[t_i][mi][ni][e]; uint32_t uj = mu - __umulhi(mu, {m_bar}U) * {mj}U; if (uj >= {mj}U) uj -= {mj}U;",
+                    f"                float trm = static_cast<float>(uj) * {inv_mf}, hi = f_hi[t_i][mi][ni][e], s = __fadd_rn(hi, trm), v = __fsub_rn(s, hi);",
+                    "                f_hi[t_i][mi][ni][e] = s; f_lo[t_i][mi][ni][e] = __fadd_rn(f_lo[t_i][mi][ni][e], __fadd_rn(__fsub_rn(hi, __fsub_rn(s, v)), __fsub_rn(trm, v)));",
+                    "            }",
                     "        }",
-                    "    }",
                 ])
                 slice_loops.extend(ch_blocks)
-        oz_bias_e = " + SA[M + rm] * SW[N + cn] + SA[2 * M + rm] * SW[2 * N + cn]" if oz_unsigned else ""
-        body = [
-            "    extern __shared__ u128_t smem[];",
-            "    const int32_t tid = threadIdx.x, wid = tid >> 5, lane = tid & 31, g_r = lane >> 2, g_c = (lane & 3) << 1;",
-            f"    const int32_t wm_id = wid / {wn}, wn_id = wid % {wn}, bm0 = static_cast<int32_t>(blockIdx.y) * {eff_bm}, bn0 = static_cast<int32_t>(blockIdx.x) * {eff_bn};",
-            f"    const int64_t slice_a = static_cast<int64_t>(M) * K, slice_w = static_cast<int64_t>(N) * K; const int32_t n_kt_all = (K + {eff_bk} - 1) / {eff_bk};",
-            "    const bool fast_a = ((K & 15) == 0) && ((reinterpret_cast<uintptr_t>(A) & 15ULL) == 0ULL), fast_w = ((K & 15) == 0) && ((reinterpret_cast<uintptr_t>(W_data) & 15ULL) == 0ULL);",
-            f"    int32_t i_acc[{tm}][{tn}][4]; float f_hi[{tm}][{tn}][4], f_lo[{tm}][{tn}][4];",
-            f"    #pragma unroll\n    for (int mi = 0; mi < {tm}; ++mi) for (int ni = 0; ni < {tn}; ++ni) for (int e = 0; e < 4; ++e) {{ f_hi[mi][ni][e] = 0.0f; f_lo[mi][ni][e] = 0.0f; }}",
-            *slice_loops,
-            f"    #pragma unroll\n    for (int mi = 0; mi < {tm}; ++mi) for (int ni = 0; ni < {tn}; ++ni) {{",
-            f"        const int32_t mp0 = bm0 + wm_id * {tm * 16} + mi * 16 + g_r, np0 = bn0 + wn_id * {tn * 8} + ni * 8 + g_c;",
-            "        const int32_t mr_e[4] = { mp0, mp0, mp0 + 8, mp0 + 8 }, nc_e[4] = { np0, np0 + 1, np0, np0 + 1 };",
-            "        #pragma unroll\n        for (int e = 0; e < 4; ++e) { int32_t rm = mr_e[e], cn = nc_e[e]; if (rm >= M || cn >= N) continue;",
-            "            float hi = f_hi[mi][ni][e], q = rintf(hi), frac = __fadd_rn(__fsub_rn(hi, q), f_lo[mi][ni][e]);",
-            f"            const int64_t o_idx = static_cast<int64_t>(rm) * N + cn; float val = frac * (SA[rm] * SW[cn]){oz_bias_e}; {'val = tc_apply_ep(val, cn, o_idx' + ep_call + ');' if ep_fn else ''} O[o_idx] = {'f32_to_bf16_rn(val)' if eff_out_bf16 else 'val'}; }}",
-            "    }",
+        frac_e = "const float hi = f_hi[t_i][mi][ni][e], frac = __fsub_rn(hi, rintf(hi));" if fast_fhi else "const float hi = f_hi[t_i][mi][ni][e], frac = __fadd_rn(__fsub_rn(hi, rintf(hi)), f_lo[t_i][mi][ni][e]);"
+        flo_decl = "" if fast_fhi else f" float f_lo[{c_p}][{tm}][{tn}][4];"
+        flo_zero = "" if fast_fhi else f"        #pragma unroll\n        for (int t_i = 0; t_i < {c_p}; ++t_i) for (int mi = 0; mi < {tm}; ++mi) for (int ni = 0; ni < {tn}; ++ni) for (int e = 0; e < 4; ++e) {{ f_hi[t_i][mi][ni][e] = 0.0f; f_lo[t_i][mi][ni][e] = 0.0f; }}"
+        sa_hoist = [
+            f"        float sa0[{tm}][2], sw0[{tn}][2];" + (f" float sa1[{tm}][2], sa2[{tm}][2], sw1[{tn}][2], sw2[{tn}][2];" if eff_unsigned else ""),
+            f"        #pragma unroll\n        for (int mi = 0; mi < {tm}; ++mi) {{ const int32_t r0 = bm0 + wm_id * {tm * 16} + mi * 16 + g_r, r1 = r0 + 8; sa0[mi][0] = (r0 < M) ? SA[sa_b + r0] : 0.0f; sa0[mi][1] = (r1 < M) ? SA[sa_b + r1] : 0.0f;" + (" sa1[mi][0] = (r0 < M) ? SA[sa_pl + sa_b + r0] : 0.0f; sa1[mi][1] = (r1 < M) ? SA[sa_pl + sa_b + r1] : 0.0f; sa2[mi][0] = (r0 < M) ? SA[2 * sa_pl + sa_b + r0] : 0.0f; sa2[mi][1] = (r1 < M) ? SA[2 * sa_pl + sa_b + r1] : 0.0f;" if eff_unsigned else "") + " }",
+            f"        #pragma unroll\n        for (int ni = 0; ni < {tn}; ++ni) {{ const int32_t c0 = bn0 + wn_id * {tn * 8} + ni * 8 + g_c, c1 = c0 + 1; sw0[ni][0] = (c0 < N) ? SW[sw_b + c0] : 0.0f; sw0[ni][1] = (c1 < N) ? SW[sw_b + c1] : 0.0f;" + (" sw1[ni][0] = (c0 < N) ? SW[sw_pl + sw_b + c0] : 0.0f; sw1[ni][1] = (c1 < N) ? SW[sw_pl + sw_b + c1] : 0.0f; sw2[ni][0] = (c0 < N) ? SW[2 * sw_pl + sw_b + c0] : 0.0f; sw2[ni][1] = (c1 < N) ? SW[2 * sw_pl + sw_b + c1] : 0.0f;" if eff_unsigned else "") + " }",
         ]
+        bias_hoisted = " + fmaf(sa1[mi][er], sw1[ni][ec], sa2[mi][er] * sw2[ni][ec])" if eff_unsigned else ""
+        if n_blk > 1:
+            body = [
+                "    extern __shared__ u128_t smem[];",
+                "    const int32_t tid = threadIdx.x, wid = tid >> 5, lane = tid & 31, g_r = lane >> 2, g_c = (lane & 3) << 1;",
+                f"    const int32_t wm_id = wid / {wn}, wn_id = wid % {wn}, bm0 = static_cast<int32_t>(blockIdx.y) * {eff_bm}, bn0 = static_cast<int32_t>(blockIdx.x) * {eff_bn};",
+                f"    const int32_t k_eff = {k_eff}, n_blk = {n_blk}, n_kt_all = (k_eff + {eff_bk} - 1) / {eff_bk};",
+                "    const int64_t slice_a = static_cast<int64_t>(M) * k_eff, slice_w = static_cast<int64_t>(N) * k_eff;",
+                "    const int64_t sa_pl = static_cast<int64_t>(n_blk) * M, sw_pl = static_cast<int64_t>(n_blk) * N;",
+                "    const bool fast_a = ((k_eff & 15) == 0) && ((reinterpret_cast<uintptr_t>(A) & 15ULL) == 0ULL), fast_w = ((k_eff & 15) == 0) && ((reinterpret_cast<uintptr_t>(W_data) & 15ULL) == 0ULL);",
+                f"    int32_t i_acc[{tm}][{tn}][4]; float f_hi[{c_p}][{tm}][{tn}][4];{flo_decl} float y_acc[{c_p}][{tm}][{tn}][4];",
+                f"    #pragma unroll\n    for (int t_i = 0; t_i < {c_p}; ++t_i) for (int mi = 0; mi < {tm}; ++mi) for (int ni = 0; ni < {tn}; ++ni) for (int e = 0; e < 4; ++e) y_acc[t_i][mi][ni][e] = 0.0f;",
+                "    for (int32_t b = 0; b < n_blk; ++b) {",
+                f"        const int32_t k_blk_end = min(k_eff, (b + 1) * {eff_oz_bk});",
+                "        const int64_t sa_b = static_cast<int64_t>(b) * M, sw_b = static_cast<int64_t>(b) * N;",
+                *([flo_zero] if flo_zero else []),
+                *slice_loops,
+                *sa_hoist,
+                f"        #pragma unroll\n        for (int mi = 0; mi < {tm}; ++mi) for (int ni = 0; ni < {tn}; ++ni) for (int e = 0; e < 4; ++e) {{",
+                "            const int er = e >> 1, ec = e & 1; const float sc_mn = sa0[mi][er] * sw0[ni][ec];",
+                f"            #pragma unroll\n            for (int t_i = 0; t_i < {c_p}; ++t_i) {{ {frac_e} float bv = frac * sc_mn; if (t_i == 0) bv = bv{bias_hoisted}; y_acc[t_i][mi][ni][e] += bv; }} }}",
+                "    }",
+                f"    #pragma unroll\n    for (int mi = 0; mi < {tm}; ++mi) for (int ni = 0; ni < {tn}; ++ni) {{",
+                f"        const int32_t mp0 = bm0 + wm_id * {tm * 16} + mi * 16 + g_r, np0 = bn0 + wn_id * {tn * 8} + ni * 8 + g_c;",
+                "        const int32_t mr_e[4] = { mp0, mp0, mp0 + 8, mp0 + 8 }, nc_e[4] = { np0, np0 + 1, np0, np0 + 1 };",
+                "        #pragma unroll\n        for (int e = 0; e < 4; ++e) { const int32_t rm = mr_e[e], cn = nc_e[e]; if (rm >= M || cn >= N) continue;",
+                f"            #pragma unroll\n            for (int t_i = 0; t_i < {c_p}; ++t_i) {{ const int64_t o_idx = {f'static_cast<int64_t>(rm) * (N * {c_p}) + static_cast<int64_t>(cn) * {c_p} + t_i' if is_cplx_out else 'static_cast<int64_t>(rm) * N + cn'}; float val = y_acc[t_i][mi][ni][e]; {'if (t_i == 0) val = tc_apply_ep(val, cn, o_idx' + ep_call + ');' if (ep_fn and not is_cplx_out) else ''} O[o_idx] = {'f32_to_bf16_rn(val)' if eff_out_bf16 else 'val'}; }} }}",
+                "    }",
+            ]
+        else:
+            body = [
+                "    extern __shared__ u128_t smem[];",
+                "    const int32_t tid = threadIdx.x, wid = tid >> 5, lane = tid & 31, g_r = lane >> 2, g_c = (lane & 3) << 1;",
+                f"    const int32_t wm_id = wid / {wn}, wn_id = wid % {wn}, bm0 = static_cast<int32_t>(blockIdx.y) * {eff_bm}, bn0 = static_cast<int32_t>(blockIdx.x) * {eff_bn};",
+                f"    const int32_t k_eff = {k_eff}, k_blk_end = k_eff, b = 0, n_kt_all = (k_eff + {eff_bk} - 1) / {eff_bk};",
+                "    const int64_t slice_a = static_cast<int64_t>(M) * k_eff, slice_w = static_cast<int64_t>(N) * k_eff;",
+                "    const int64_t sa_pl = M, sw_pl = N, sa_b = 0, sw_b = 0;",
+                "    const bool fast_a = ((k_eff & 15) == 0) && ((reinterpret_cast<uintptr_t>(A) & 15ULL) == 0ULL), fast_w = ((k_eff & 15) == 0) && ((reinterpret_cast<uintptr_t>(W_data) & 15ULL) == 0ULL);",
+                f"    int32_t i_acc[{tm}][{tn}][4]; float f_hi[{c_p}][{tm}][{tn}][4];{flo_decl}",
+                *([flo_zero] if flo_zero else []),
+                *slice_loops,
+                *sa_hoist,
+                f"    #pragma unroll\n    for (int mi = 0; mi < {tm}; ++mi) for (int ni = 0; ni < {tn}; ++ni) {{",
+                f"        const int32_t mp0 = bm0 + wm_id * {tm * 16} + mi * 16 + g_r, np0 = bn0 + wn_id * {tn * 8} + ni * 8 + g_c;",
+                "        const int32_t mr_e[4] = { mp0, mp0, mp0 + 8, mp0 + 8 }, nc_e[4] = { np0, np0 + 1, np0, np0 + 1 };",
+                "        #pragma unroll\n        for (int e = 0; e < 4; ++e) { const int32_t rm = mr_e[e], cn = nc_e[e]; if (rm >= M || cn >= N) continue;",
+                "            const int er = e >> 1, ec = e & 1; const float sc_mn = sa0[mi][er] * sw0[ni][ec];",
+                f"            #pragma unroll\n            for (int t_i = 0; t_i < {c_p}; ++t_i) {{ {frac_e} float val = frac * sc_mn; if (t_i == 0) val = val{bias_hoisted}; const int64_t o_idx = {f'static_cast<int64_t>(rm) * (N * {c_p}) + static_cast<int64_t>(cn) * {c_p} + t_i' if is_cplx_out else 'static_cast<int64_t>(rm) * N + cn'}; {'if (t_i == 0) val = tc_apply_ep(val, cn, o_idx' + ep_call + ');' if (ep_fn and not is_cplx_out) else ''} O[o_idx] = {'f32_to_bf16_rn(val)' if eff_out_bf16 else 'val'}; }} }}",
+                "    }",
+            ]
         params = [
             ("const int8_t* __restrict__ A", "A", "ptr"), ("const float* __restrict__ SA", "SA", "ptr"),
             ("const int8_t* __restrict__ W_data", "W_data", "ptr"), ("const float* __restrict__ SW", "SW", "ptr"),
@@ -742,9 +818,9 @@ def _emit_unified_tc_gemm(
         return _emit_tc_kernel(
             kname=kname, helpers=[TC_NVRTC_PRELUDE, swz_fn_src, _S8_MMA_HELPER, *ep_fn], params=params, body_stmts=body,
             program_kind="tc_ozaki3_s8_gemm", monoid_kind="sum",
-            tile_config=(("bm", eff_bm), ("bn", eff_bn), ("bk", eff_bk), ("stages", eff_stages), ("ozaki_moduli", mods), ("ozaki_phase_bits", int(oz.phase_bits))),
+            tile_config=(("bm", eff_bm), ("bn", eff_bn), ("bk", eff_bk), ("stages", eff_stages), ("ozaki_moduli", mods), ("ozaki_phase_bits", int(oz.phase_bits)), ("ozaki_block_size", eff_oz_bk)),
             epilogue_ops=eff_eps, threads=threads, smem_bytes=smem_bytes,
-            features=["cp.async.s8_pipelined", "ldmatrix.m8n8.x4", swz_tag, "mma.sync.m16n8k32.s8", f"ozaki3:p{oz.phase_bits}:m{len(mods)}", *ep_feats],
+            features=["cp.async.s8_pipelined", "ldmatrix.m8n8.x4", swz_tag, "mma.sync.m16n8k32.s8", f"ozaki3:p{oz.phase_bits}:m{len(mods)}:bk{eff_oz_bk}", *ep_feats],
             stage_role="tc_ozaki3_s8_gemm", output_param_names=("O",), weight_param_names=("W_data", "SW"),
             launch_bounds=threads, launch_grid=lgrid,
             ptr_bindings=(("A", "in_edge", "0"), ("SA", "act_scale", "act_scale_edge"), ("W_data", "weight_stream", "data"), ("SW", "weight_stream", "rscale"), ("O", "out_edge", "0"), *ep_ptr_binds),

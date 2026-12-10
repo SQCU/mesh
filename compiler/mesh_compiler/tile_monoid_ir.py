@@ -1518,7 +1518,13 @@ def _gen_sm120_tc_cands(prog: TileMonoidProgram, node: NodeArch, tspec: CodecTra
         is_oz_sm = (cd == "i8" and tspec.ozaki_spec is not None)
         mr_p_sm = tspec.radix_spec if cd in ("i8", "fp4") else None
         min_bk = 32 if (tspec.is_direct_bf16 or tspec.is_direct_f32 or mr_p_sm is not None or is_oz_sm) else node.fwht_quantum
-        bks_sm = _pow2_range(min_bk, 128)
+        max_bk_sm = 128
+        if is_oz_sm and tspec.ozaki_spec is not None and int(tspec.ozaki_spec.block_size) > 0:
+            from .ozaki_cyclotomic import ozaki_effective_block_size
+            oz_cp_sm = max(1, int(tspec.ozaki_spec.active_phase_channels))
+            oz_ke_sm = (int(prog.k) // oz_cp_sm) if (oz_cp_sm > 1 and (int(prog.k) % oz_cp_sm) == 0) else int(prog.k)
+            max_bk_sm = min(128, max(32, ozaki_effective_block_size(oz_ke_sm, int(tspec.ozaki_spec.block_size))))
+        bks_sm = _pow2_range(min_bk, max_bk_sm)
         em_sm = "ozaki_crt" if is_oz_sm else "mma"
         for bm in bm_tiles:
             for bn in bn_tiles:

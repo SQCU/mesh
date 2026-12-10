@@ -919,6 +919,7 @@ def _emit_row_transform_kernel(
     n_warps = _plan_num_warps(plan)
     meta, (_, st_pd) = dict(prog.metadata), _step_params(prog)
     rows_total = max(1, int(prog.batch * prog.m))
+    cols_total = max(1, int(prog.n))
     ty_map = {"f32": "float", "bf16": "uint16_t", "i8": "int8_t", "fp8": "uint8_t", "nvfp4": "uint8_t"}
     is_rc = in_params is None
     src_basis = str(meta.get("src_basis", st_pd.get("src_basis", "identity"))).strip().lower()
@@ -994,28 +995,48 @@ def _emit_row_transform_kernel(
     ) if (has_fwht and rad_mask) else ""
 
     if out_mode == "ozaki_crt":
-        from .ozaki_cyclotomic import build_ozaki_modulus_plans
+        from .ozaki_cyclotomic import (
+            build_ozaki_modulus_plans,
+            ozaki_effective_block_size,
+            ozaki_safe_mantissa_qmax,
+        )
         oz_p = int(meta.get("ozaki_phase_bits", 1) or 1)
-        oz_b = max(2, min(int(meta.get("ozaki_mantissa_bits", 12) or 12), 23))
+        oz_b = max(2, min(int(meta.get("ozaki_mantissa_bits", 14) or 14), 23))
         oz_unsigned = bool(meta.get("ozaki_unsigned_intra_block", True))
         c_p = max(1, int(meta.get("ozaki_active_channels", 1) or 1))
-        m_prod, mod_plans = build_ozaki_modulus_plans(oz_mods, phase_bits=oz_p, active_channels=c_p)
-        q_max_i = (1 << oz_b) - 1
+        oz_blk_req = int(meta.get("ozaki_block_size", 256) or 0)
+        is_cplx_ntt = (c_p > 1) and ((cols_total % c_p) == 0)
+        cols_eff = (cols_total // c_p) if is_cplx_ntt else cols_total
+        eff_bk = ozaki_effective_block_size(cols_eff, oz_blk_req)
+        n_blk = max(1, cols_eff // eff_bk)
+        eff_unsigned = bool(oz_unsigned and not is_cplx_ntt)
+        m_prod, mod_plans = build_ozaki_modulus_plans(oz_mods, phase_bits=oz_p, active_channels=c_p, k_dim=eff_bk)
+        q_max_i = ozaki_safe_mantissa_qmax(m_prod, eff_bk, oz_b, active_channels=c_p)
         q_max_f, sqrt_m = float(q_max_i), math.sqrt(float(m_prod))
         mod_stmts: list[str] = []
         s_idx = 0
-        for pl in mod_plans:
-            mi, half, m_bar = pl.modulus, pl.half, pl.barrett_mul
-            q_bias = ((q_max_i + 2 + mi - 1) // mi) * mi
-            mod_stmts.append(f"        {{ const uint32_t up = static_cast<uint32_t>(qi + {q_bias}); uint32_t rm = up - __umulhi(up, {m_bar}U) * {mi}U; if (rm >= {mi}U) rm -= {mi}U; int32_t rc = (rm > {half}U) ? (static_cast<int32_t>(rm) - {mi}) : static_cast<int32_t>(rm); int8_t b8 = static_cast<int8_t>(rc);")
-            for _r in range(c_p):
-                mod_stmts.append(f"          O[static_cast<int64_t>({s_idx}) * slice_el + rb + c] = b8;")
-                s_idx += 1
-            mod_stmts.append("        }")
+        if is_cplx_ntt:
+            for pl in mod_plans:
+                mi, half, m_bar = pl.modulus, pl.half, pl.barrett_mul
+                ntt_bias = ((c_p * (q_max_i + 2) * mi + mi - 1) // mi) * mi
+                for r_i in range(c_p):
+                    terms = " + ".join(f"q_c[{t_i}] * {int(pl.fwd_ntt_roots[r_i][t_i])}" for t_i in range(c_p))
+                    mod_stmts.append(f"            {{ const uint32_t up = static_cast<uint32_t>(({terms}) + {ntt_bias}); uint32_t rm = up - __umulhi(up, {m_bar}U) * {mi}U; if (rm >= {mi}U) rm -= {mi}U; int32_t rc = (rm > {half}U) ? (static_cast<int32_t>(rm) - {mi}) : static_cast<int32_t>(rm); O[static_cast<int64_t>({s_idx}) * slice_el + rb_eff + cg] = static_cast<int8_t>(rc); }}")
+                    s_idx += 1
+        else:
+            for pl in mod_plans:
+                mi, half, m_bar = pl.modulus, pl.half, pl.barrett_mul
+                q_bias = ((q_max_i + 2 + mi - 1) // mi) * mi
+                mod_stmts.append(f"            {{ const uint32_t up = static_cast<uint32_t>(qi + {q_bias}); uint32_t rm = up - __umulhi(up, {m_bar}U) * {mi}U; if (rm >= {mi}U) rm -= {mi}U; int32_t rc = (rm > {half}U) ? (static_cast<int32_t>(rm) - {mi}) : static_cast<int32_t>(rm); int8_t b8 = static_cast<int8_t>(rc);")
+                for _r in range(c_p):
+                    mod_stmts.append(f"              O[static_cast<int64_t>({s_idx}) * slice_el + rb_eff + cg] = b8;")
+                    s_idx += 1
+                mod_stmts.append("            }")
         body_oz: list[str] = [
             f"    const int32_t row = static_cast<int32_t>(blockIdx.x); if (row >= rows || {dim_param} <= 0) return;",
-            f"    const int64_t rb = static_cast<int64_t>(row) * {dim_param}, slice_el = static_cast<int64_t>(rows) * {dim_param};",
-            f"    const int32_t tid = static_cast<int32_t>(threadIdx.x), wid = tid >> 5, lane = tid & 31, nw = static_cast<int32_t>(blockDim.x) >> 5;",
+            f"    const int32_t k_eff = {cols_eff}, eff_bk = {eff_bk}, n_blk = {n_blk};",
+            f"    const int64_t rb = static_cast<int64_t>(row) * {dim_param}, rb_eff = static_cast<int64_t>(row) * k_eff, slice_el = static_cast<int64_t>(rows) * k_eff, pl_str = static_cast<int64_t>(n_blk) * rows;",
+            "    const int32_t tid = static_cast<int32_t>(threadIdx.x), wid = tid >> 5, lane = tid & 31, nw = static_cast<int32_t>(blockDim.x) >> 5;",
             "    extern __shared__ float sm[];",
         ]
         if is_rms and rms_x_expr and rms_w_expr:
@@ -1023,46 +1044,63 @@ def _emit_row_transform_kernel(
                 "    float ss = 0.0f;",
                 f"    for (int32_t c = tid; c < {dim_param}; c += static_cast<int32_t>(blockDim.x)) {{ const float xv = {rms_x_expr('rb', 'c')}; ss = fmaf(xv, xv, ss); }}",
                 "    ss = warp_reduce_sum(ss); if (lane == 0) sm[wid] = ss; __syncthreads();",
-                f"    float tot_ss = 0.0f; for (int32_t w = 0; w < nw; ++w) tot_ss += sm[w];",
+                "    float tot_ss = 0.0f; for (int32_t w = 0; w < nw; ++w) tot_ss += sm[w];",
                 f"    const float rstd_u = rsqrtf(tot_ss / static_cast<float>({dim_param}) + {_fmt_f32(rms_eps)}); __syncthreads();",
             ])
         else:
             body_oz.append("    const float rstd_u = 1.0f; (void)rstd_u;")
-        if oz_unsigned:
+        body_oz.append("    for (int32_t b = 0; b < n_blk; ++b) {")
+        body_oz.append("        const int32_t k0 = b * eff_bk; const int64_t sc_i = static_cast<int64_t>(b) * rows + row;")
+        if is_cplx_ntt:
             body_oz.extend([
-                "    float amx = -1.0e30f, amn = 1.0e30f, rsm = 0.0f;",
-                f"    for (int32_t c = tid; c < {dim_param}; c += static_cast<int32_t>(blockDim.x)) {{ const float vv = {_val_expr('rb', 'c', 'rstd_u')}; amx = fmaxf(amx, vv); amn = fminf(amn, vv); rsm += vv; }}",
-                "    amx = warp_reduce_max(amx); amn = warp_reduce_min(amn); rsm = warp_reduce_sum(rsm); if (lane == 0) { sm[wid] = amx; sm[nw + wid] = amn; sm[2 * nw + wid] = rsm; } __syncthreads();",
-                "    float rmx = -1.0e30f, rmn = 1.0e30f, tot_rsm = 0.0f; for (int32_t w = 0; w < nw; ++w) { rmx = fmaxf(rmx, sm[w]); rmn = fminf(rmn, sm[nw + w]); tot_rsm += sm[2 * nw + w]; }",
-                f"    const float mid_a = tot_rsm / static_cast<float>({dim_param}), half_sp = fmaxf(fmaxf(rmx - mid_a, mid_a - rmn), 1e-12f);",
-                f"    const float rsc = half_sp / {_fmt_f32(q_max_f)}, inv_sc = {_fmt_f32(q_max_f)} / half_sp;",
-                f"    if (tid == 0) {{ SY_OUT[row] = rsc * {_fmt_f32(sqrt_m)}; SY_OUT[rows + row] = tot_rsm; SY_OUT[2 * rows + row] = mid_a; }}",
-                f"    for (int32_t c = tid; c < {dim_param}; c += static_cast<int32_t>(blockDim.x)) {{",
-                f"        const int32_t qi = __float2int_rn((({_val_expr('rb', 'c', 'rstd_u')}) - mid_a) * inv_sc);",
+                f"        const int32_t k0_raw = k0 * {c_p}, blk_raw = eff_bk * {c_p}; float am = 0.0f;",
+                f"        for (int32_t cl = tid; cl < blk_raw; cl += static_cast<int32_t>(blockDim.x)) am = fmaxf(am, fabsf({_val_expr('rb', '(k0_raw + cl)', 'rstd_u')}));",
+                "        am = warp_reduce_max(am); if (lane == 0) sm[wid] = am; __syncthreads();",
+                "        float ram = 0.0f; for (int32_t w = 0; w < nw; ++w) ram = fmaxf(ram, sm[w]);",
+                f"        const float safe_am = fmaxf(ram, 1e-12f), rsc = safe_am / {_fmt_f32(q_max_f)}, inv_sc = {_fmt_f32(q_max_f)} / safe_am;",
+                f"        if (tid == 0) SY_OUT[sc_i] = rsc * {_fmt_f32(sqrt_m)};",
+                "        for (int32_t cl = tid; cl < eff_bk; cl += static_cast<int32_t>(blockDim.x)) {",
+                f"            const int32_t cg = k0 + cl; int32_t q_c[{c_p}];",
+                f"            #pragma unroll\n            for (int t_i = 0; t_i < {c_p}; ++t_i) q_c[t_i] = __float2int_rn(({_val_expr('rb', f'(cg * {c_p} + t_i)', 'rstd_u')}) * inv_sc);",
                 *mod_stmts,
-                "    }",
+                "        } __syncthreads();",
+            ])
+        elif eff_unsigned:
+            body_oz.extend([
+                "        float amx = -1.0e30f, amn = 1.0e30f, rsm = 0.0f;",
+                f"        for (int32_t cl = tid; cl < eff_bk; cl += static_cast<int32_t>(blockDim.x)) {{ const int32_t cg = k0 + cl; const float vv = {_val_expr('rb', 'cg', 'rstd_u')}; amx = fmaxf(amx, vv); amn = fminf(amn, vv); rsm += vv; }}",
+                "        amx = warp_reduce_max(amx); amn = warp_reduce_min(amn); rsm = warp_reduce_sum(rsm); if (lane == 0) { sm[wid] = amx; sm[nw + wid] = amn; sm[2 * nw + wid] = rsm; } __syncthreads();",
+                "        float rmx = -1.0e30f, rmn = 1.0e30f, tot_rsm = 0.0f; for (int32_t w = 0; w < nw; ++w) { rmx = fmaxf(rmx, sm[w]); rmn = fminf(rmn, sm[nw + w]); tot_rsm += sm[2 * nw + w]; }",
+                "        const float mid_a = tot_rsm / static_cast<float>(eff_bk), half_sp = fmaxf(fmaxf(rmx - mid_a, mid_a - rmn), 1e-12f);",
+                f"        const float rsc = half_sp / {_fmt_f32(q_max_f)}, inv_sc = {_fmt_f32(q_max_f)} / half_sp;",
+                f"        if (tid == 0) {{ SY_OUT[sc_i] = rsc * {_fmt_f32(sqrt_m)}; SY_OUT[pl_str + sc_i] = tot_rsm; SY_OUT[2 * pl_str + sc_i] = mid_a; }}",
+                "        for (int32_t cl = tid; cl < eff_bk; cl += static_cast<int32_t>(blockDim.x)) {",
+                f"            const int32_t cg = k0 + cl; const int32_t qi = __float2int_rn((({_val_expr('rb', 'cg', 'rstd_u')}) - mid_a) * inv_sc);",
+                *mod_stmts,
+                "        } __syncthreads();",
             ])
         else:
             body_oz.extend([
-                "    float am = 0.0f;",
-                f"    for (int32_t c = tid; c < {dim_param}; c += static_cast<int32_t>(blockDim.x)) am = fmaxf(am, fabsf({_val_expr('rb', 'c', 'rstd_u')}));",
-                "    am = warp_reduce_max(am); if (lane == 0) sm[wid] = am; __syncthreads();",
-                "    float ram = 0.0f; for (int32_t w = 0; w < nw; ++w) ram = fmaxf(ram, sm[w]);",
-                f"    const float safe_am = fmaxf(ram, 1e-12f), rsc = safe_am / {_fmt_f32(q_max_f)}, inv_sc = {_fmt_f32(q_max_f)} / safe_am;",
-                f"    if (tid == 0) SY_OUT[row] = rsc * {_fmt_f32(sqrt_m)};",
-                f"    for (int32_t c = tid; c < {dim_param}; c += static_cast<int32_t>(blockDim.x)) {{",
-                f"        const int32_t qi = __float2int_rn(({_val_expr('rb', 'c', 'rstd_u')}) * inv_sc);",
+                "        float am = 0.0f;",
+                f"        for (int32_t cl = tid; cl < eff_bk; cl += static_cast<int32_t>(blockDim.x)) am = fmaxf(am, fabsf({_val_expr('rb', '(k0 + cl)', 'rstd_u')}));",
+                "        am = warp_reduce_max(am); if (lane == 0) sm[wid] = am; __syncthreads();",
+                "        float ram = 0.0f; for (int32_t w = 0; w < nw; ++w) ram = fmaxf(ram, sm[w]);",
+                f"        const float safe_am = fmaxf(ram, 1e-12f), rsc = safe_am / {_fmt_f32(q_max_f)}, inv_sc = {_fmt_f32(q_max_f)} / safe_am;",
+                f"        if (tid == 0) SY_OUT[sc_i] = rsc * {_fmt_f32(sqrt_m)};",
+                "        for (int32_t cl = tid; cl < eff_bk; cl += static_cast<int32_t>(blockDim.x)) {",
+                f"            const int32_t cg = k0 + cl; const int32_t qi = __float2int_rn(({_val_expr('rb', 'cg', 'rstd_u')}) * inv_sc);",
                 *mod_stmts,
-                "    }",
+                "        } __syncthreads();",
             ])
+        body_oz.append("    }")
         params_oz = [*eff_in_params, ("int8_t* __restrict__ O", "O", "ptr"), ("float* __restrict__ SY_OUT", "SY_OUT", "ptr"), ("int32_t rows", "rows", "i32"), (f"int32_t {dim_param}", dim_param, "i32"), *ep_params_ev]
         pbinds_oz = (*eff_in_pbinds, ("O", "out_edge", "0"), ("SY_OUT", "out_edge", "1"), *ep_ptr_binds_ev)
         return _emit_kernel(
             kernel_name=kernel_name, params=params_oz, body_stmts=body_oz, program_kind=prog.kind, monoid_kind=prog.monoid.combine_kind,
-            epilogue_ops=ep_ops, default_block=(n_warps * _SM120_WARP_SIZE, 1, 1), smem_bytes=n_warps * (12 if oz_unsigned else 4),
-            features=[*eff_features, f"ozaki3_quant:p{oz_p}:m{len(oz_mods)}", *ep_feats_ev], stage_role=stage_role,
+            epilogue_ops=ep_ops, default_block=(n_warps * _SM120_WARP_SIZE, 1, 1), smem_bytes=n_warps * (12 if eff_unsigned else 4),
+            features=[*eff_features, f"ozaki3_quant:p{oz_p}:m{len(oz_mods)}:bk{eff_bk}", *ep_feats_ev], stage_role=stage_role,
             output_param_names=("O", "SY_OUT"), weight_param_names=weight_param_names, extra_helpers=extra_helpers,
-            bf16=eff_in_bf16, transfer_mode=transfer_mode, tile_config=(("num_warps", n_warps),),
+            bf16=eff_in_bf16, transfer_mode=transfer_mode, tile_config=(("num_warps", n_warps), ("ozaki_block_size", eff_bk)),
             launch_grid=(rows_total, 1, 1), ptr_bindings=pbinds_oz,
         )
 

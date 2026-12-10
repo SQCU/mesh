@@ -560,9 +560,9 @@ class OzakiCrtCode(_MicroIRMixin):
     phase_bits: int = 1
     mantissa_bits: int = 12
     unsigned_intra_block: bool = True
-    block_size: int = 64
+    block_size: int = 256
     elem_bits: int = 8
-    scale_fmt: ScaleFmt = ScaleFmt.PER_ROW_FP32
+    scale_fmt: ScaleFmt = ScaleFmt.BLK64_FP16
     is_adjoint: bool = False
     is_complex: bool = False
 
@@ -591,10 +591,12 @@ class OzakiCrtCode(_MicroIRMixin):
     def crt_product_bits(self) -> float: return sum(math.log2(float(m)) for m in self.moduli)
     @property
     def effective_mantissa_bits(self) -> float:
-        return min(float(self.mantissa_bits), max(1.0, 0.5 * (self.crt_product_bits - 13.0)))
+        bk_log2 = math.log2(float(max(32, int(self.block_size)))) if int(self.block_size) > 0 else 12.0
+        return min(float(self.mantissa_bits), max(1.0, 0.5 * (self.crt_product_bits - 0.5 * bk_log2 - 1.5)))
     @property
     def effective_rate_bpe(self) -> float:
-        return float(self.elem_bits * self.total_slices) + float(self.phase_bits) / float(max(1, int(self.block_size)))
+        meta_bits = (96.0 if self.unsigned_intra_block else 32.0) / float(max(32, int(self.block_size))) if int(self.block_size) > 0 else 0.0
+        return float(self.elem_bits * self.total_slices) + meta_bits + float(self.phase_bits) / float(max(1, int(self.block_size)))
     @property
     def phase_roots(self) -> tuple[int, ...]:
         return tuple(primitive_phase_root(int(m), int(self.phase_bits)) for m in self.moduli)
@@ -1391,12 +1393,17 @@ def parse_codec_expr(name: str, bits_per_elem: float = -1.0, basis: str = "") ->
         is_c = key.startswith("ozaki3c")
         p_bits = 2 if is_c else 1
         m_cnt = 0
-        b_man = 12
+        b_man = 14
+        bk_sz = 256
         for tok in key.split("_")[1:]:
             if tok.startswith(("p", "up", "sp")) and tok[-1].isdigit():
                 p_bits = int(tok[-1])
             elif tok.startswith("m") and tok[1:].isdigit():
                 m_cnt = int(tok[1:])
+            elif tok.startswith("bk") and tok[2:].isdigit():
+                bk_sz = int(tok[2:])
+            elif tok == "row":
+                bk_sz = 0
             elif tok.startswith("b") and tok[1:].isdigit():
                 b_man = int(tok[1:])
             elif tok == "fp64":
@@ -1405,13 +1412,14 @@ def parse_codec_expr(name: str, bits_per_elem: float = -1.0, basis: str = "") ->
                 b_man = 24
             elif tok == "bf16":
                 b_man = 8
-        if m_cnt <= 0 and b_man <= 12:
+        if m_cnt <= 0 and b_man <= 14:
             m_cnt = 4
-        mods = select_ozaki_moduli(mantissa_bits=b_man, k_dim=4096, phase_bits=p_bits, hw_max_mod=255, num_moduli=m_cnt)
+        mods = select_ozaki_moduli(mantissa_bits=b_man, k_dim=max(64, bk_sz) if bk_sz > 0 else 4096, phase_bits=p_bits, hw_max_mod=255, num_moduli=m_cnt)
         if m_cnt > 0:
             m_prod_log2 = sum(math.log2(float(mj)) for mj in mods)
-            b_man = min(b_man, max(2, int(math.floor(0.5 * (m_prod_log2 - math.log2(8.0 * math.sqrt(4096.0)))))))
-        core = OzakiCrtCode(moduli=mods, phase_bits=p_bits, mantissa_bits=b_man, unsigned_intra_block=("sp" not in key), is_complex=("complex" in key))
+            eff_bk_ref = float(max(64, bk_sz) if bk_sz > 0 else 4096)
+            b_man = min(b_man, max(2, int(math.floor(0.5 * (m_prod_log2 - 0.5 * math.log2(eff_bk_ref) - 1.2)))))
+        core = OzakiCrtCode(moduli=mods, phase_bits=p_bits, mantissa_bits=b_man, unsigned_intra_block=("sp" not in key), block_size=bk_sz, is_complex=("complex" in key))
         use_had = False
     elif (
         (mr_key := (key.split("_", 1)[1] if key.startswith(("had64_", "fwht64_", "had_")) else key)).startswith(("mr", "umr"))

@@ -1577,7 +1577,7 @@ def _emit_row_quant_or_fwht_tail(
     outlier_split_k: int, rad_hoist_mask: int | None, use_tg_cache: bool, eval_col: Callable[[str, str], str],
     eval_pair_vec: Callable[[str, str], tuple[str, str]] | None, ret_blk: str, tg_pfx: str,
     deadzone_thresh: float = 0.0, deadzone_scale: float = 1.0, skip_mask_block: int = 0, km_row64: str = "",
-    ozaki_cfg: tuple[tuple[int, ...], int, int, int, bool] | None = None,
+    ozaki_cfg: tuple[tuple[int, ...], int, int, int, bool, int, int] | None = None,
     rows_tot: int = 0,
 ) -> None:
     """Single composable per-row transform tail (FWHT64, outlier-split, per-row i8/ternary, block64, Ozaki CRT)."""
@@ -1585,117 +1585,183 @@ def _emit_row_quant_or_fwht_tail(
     if outlier_split_k > 0:
         em.emit_for_loop(t_init, outlier_split_k, t_step, lambda k, _: em.store_elem_f32("%O_hi", em.i64_offset(rbase, k, 1, "ohi"), eval_col(k, "oh"), TensorAtom.BF16, "stoh"), pfx="os_hi")
     if ozaki_cfg is not None:
-        from .ozaki_cyclotomic import build_ozaki_modulus_plans
-        moduli, c_p, mantissa_bits, oz_rows_tot, oz_unsigned = ozaki_cfg
+        from .ozaki_cyclotomic import (
+            build_ozaki_modulus_plans,
+            ozaki_effective_block_size,
+            ozaki_safe_mantissa_qmax,
+        )
+        moduli, c_p, mantissa_bits, oz_rows_tot, oz_unsigned, oz_block_size, oz_p = ozaki_cfg
         c_p = max(1, int(c_p))
-        q_max_i = (1 << max(2, min(int(mantissa_bits), 23))) - 1
+        oz_p = max(1, int(oz_p))
+        is_cplx_ntt = (c_p > 1) and ((int(cols) % c_p) == 0)
+        cols_eff = (int(cols) // c_p) if is_cplx_ntt else int(cols)
+        eff_bk = ozaki_effective_block_size(cols_eff, int(oz_block_size))
+        n_blk = max(1, cols_eff // eff_bk)
+        m_prod, mod_plans = build_ozaki_modulus_plans(moduli, phase_bits=oz_p, active_channels=c_p, k_dim=eff_bk)
+        q_max_i = ozaki_safe_mantissa_qmax(m_prod, eff_bk, int(mantissa_bits), active_channels=c_p)
         q_max_f = float(q_max_i)
-        m_prod, mod_plans = build_ozaki_modulus_plans(moduli, phase_bits=1, active_channels=c_p)
-        slice_elems = int(oz_rows_tot) * int(cols)
+        eff_unsigned = bool(oz_unsigned and not is_cplx_ntt)
+        slice_elems = int(oz_rows_tot) * int(cols_eff)
         sm_mx = em.add_tg_array(f"{tg_pfx}_ozmx", nsg, "float") if nsg > 1 else ""
-        sm_mn = em.add_tg_array(f"{tg_pfx}_ozmn", nsg, "float") if (nsg > 1 and oz_unsigned) else ""
-        sm_sm = em.add_tg_array(f"{tg_pfx}_ozsm", nsg, "float") if (nsg > 1 and oz_unsigned) else ""
+        sm_mn = em.add_tg_array(f"{tg_pfx}_ozmn", nsg, "float") if (nsg > 1 and eff_unsigned) else ""
+        sm_sm = em.add_tg_array(f"{tg_pfx}_ozsm", nsg, "float") if (nsg > 1 and eff_unsigned) else ""
         neg_big = _f32_llvm_hex(-1.0e30)
-        vec2_ok = (eval_pair_vec is not None) and ((cols % 2) == 0)
-        vec4_ok = (eval_pair_vec is not None) and ((cols % 4) == 0) and ((slice_elems % 4) == 0)
-        if oz_unsigned:
-            if vec2_ok:
-                assert eval_pair_vec is not None
-                def _oz_p1uv(col: str, c: tuple[str, ...]) -> tuple[str, ...]:
-                    v0, v1 = eval_pair_vec(col, "oz1v")
-                    nv0 = em.op("oznv0", f"fsub fast float {_F32_ZERO}, {v0}")
-                    nv1 = em.op("oznv1", f"fsub fast float {_F32_ZERO}, {v1}")
-                    return (
-                        em.air_fmax(em.air_fmax(c[0], v0, "ozm0"), v1, "ozm1"),
-                        em.air_fmax(em.air_fmax(c[1], nv0, "ozn0"), nv1, "ozn1"),
-                        em.f32_add(em.f32_add(c[2], v0, "ozs0"), v1, "ozs1"),
-                    )
-                p1_res = em.emit_for_loop(em.i32_shl(t_init, 1, "oz1t2"), cols, t_step * 2, _oz_p1uv, carried=(("mx", "float", neg_big), ("nmn", "float", neg_big), ("sm", "float", _F32_ZERO)), pfx="ozp1")
-            else:
-                def _oz_p1u(col: str, c: tuple[str, ...]) -> tuple[str, ...]:
-                    v = eval_col(col, "oz1")
-                    nv = em.op("oznv", f"fsub fast float {_F32_ZERO}, {v}")
-                    return (em.air_fmax(c[0], v, "ozm"), em.air_fmax(c[1], nv, "ozn"), em.f32_add(c[2], v, "ozs"))
-                p1_res = em.emit_for_loop(t_init, cols, t_step, _oz_p1u, carried=(("mx", "float", neg_big), ("nmn", "float", neg_big), ("sm", "float", _F32_ZERO)), pfx="ozp1")
-            rmx = _emit_wg_max_f32(em, p1_res[0], nsg, sm_mx, "ozrmx")
-            rnmn = _emit_wg_max_f32(em, p1_res[1], nsg, sm_mn, "ozrmn")
-            tot_sm = _emit_wg_sum_f32(em, p1_res[2], nsg, sm_sm, "ozrsm")
-            rmn = em.op("oz_amn", f"fsub fast float {_F32_ZERO}, {rnmn}")
-            mid_a = em.f32_mul(tot_sm, _f32_llvm_hex(1.0 / float(max(1, int(cols)))), "oz_mida")
-            sp_hi = em.op("oz_sphi", f"fsub fast float {rmx}, {mid_a}")
-            sp_lo = em.op("oz_splo", f"fsub fast float {mid_a}, {rmn}")
-            hsp = em.air_fmax(em.air_fmax(sp_hi, sp_lo, "oz_hsp0"), _f32_llvm_hex(1e-12), "oz_hsp")
-            safe_mx = hsp
-        else:
-            if vec2_ok:
-                assert eval_pair_vec is not None
-                def _oz_p1sv(col: str, c: tuple[str, ...]) -> tuple[str, ...]:
-                    v0, v1 = eval_pair_vec(col, "oz1v")
-                    return (em.air_fmax(em.air_fmax(c[0], em.air_f32("fast_fabs", v0, pfx="oza0"), "ozm0"), em.air_f32("fast_fabs", v1, pfx="oza1"), "ozm1"),)
-                p1_res = em.emit_for_loop(em.i32_shl(t_init, 1, "oz1t2"), cols, t_step * 2, _oz_p1sv, carried=(("mx", "float", _F32_ZERO),), pfx="ozp1")
-            else:
-                def _oz_p1s(col: str, c: tuple[str, ...]) -> tuple[str, ...]:
-                    v = eval_col(col, "oz1")
-                    return (em.air_fmax(c[0], em.air_f32("fast_fabs", v, pfx="oza"), "ozm"),)
-                p1_res = em.emit_for_loop(t_init, cols, t_step, _oz_p1s, carried=(("mx", "float", _F32_ZERO),), pfx="ozp1")
-            safe_mx = em.air_fmax(_emit_wg_max_f32(em, p1_res[0], nsg, sm_mx, "ozrmx"), _f32_llvm_hex(1e-12), "oz_smx2")
-            tot_sm, mid_a = "", ""
-        inv_sc = em.op("oz_inv", f"fdiv fast float {_f32_llvm_hex(q_max_f)}, {safe_mx}")
-        rsc_eff = em.f32_mul(em.f32_mul(safe_mx, _f32_llvm_hex(1.0 / q_max_f), "oz_rsc"), _f32_llvm_hex(math.sqrt(float(m_prod))), "oz_rsce")
-        def _oz_st_sc() -> None:
-            em.store_elem_f32(scale_buf, scale_idx, rsc_eff, TensorAtom.FP32, "oz_stsc")
-            if oz_unsigned:
-                em.store_elem_f32(scale_buf, em.i64_add_const(scale_idx, oz_rows_tot, "oz_sm_i"), tot_sm, TensorAtom.FP32, "oz_stsm")
-                em.store_elem_f32(scale_buf, em.i64_add_const(scale_idx, 2 * oz_rows_tot, "oz_md_i"), mid_a, TensorAtom.FP32, "oz_stmd")
-        em.emit_if(em.i32_cmp("eq", "%tid" if nsg > 1 else "%lane", 0, "oz_t0"), _oz_st_sc, pfx="oz_ssc")
-        def _oz_mod_i8(qi: str, mi: int, half: int, m_bar: int, tag: str) -> str:
-            q_bias = ((q_max_i + 2 + mi - 1) // mi) * mi
+        vec2_ok = (not is_cplx_ntt) and (eval_pair_vec is not None) and ((eff_bk % 2) == 0)
+        vec4_ok = (not is_cplx_ntt) and (eval_pair_vec is not None) and ((eff_bk % 4) == 0) and ((slice_elems % 4) == 0)
+        def _oz_mod_i8(qi: str, mi: int, half: int, m_bar: int, q_bias: int, tag: str) -> str:
             up = em.op(f"{tag}_up", f"add i32 {qi}, {q_bias}")
             bq = em.op(f"{tag}_bq", f"tail call i32 @air.mul_hi.u.i32(i32 {up}, i32 {m_bar}) #11")
             r0 = em.op(f"{tag}_r0", f"sub i32 {up}, {em.op(f'{tag}_qm', f'mul i32 {bq}, {mi}')}")
             rm = em.op(f"{tag}_rm", f"select i1 {em.op(f'{tag}_ge', f'icmp uge i32 {r0}, {mi}')}, i32 {em.op(f'{tag}_r1', f'sub i32 {r0}, {mi}')}, i32 {r0}")
             rc = em.op(f"{tag}_rc", f"select i1 {em.op(f'{tag}_gt', f'icmp ugt i32 {rm}, {half}')}, i32 {em.op(f'{tag}_sub', f'sub i32 {rm}, {mi}')}, i32 {rm}")
             return em.op(f"{tag}_b8", f"trunc i32 {rc} to i8")
-        if vec4_ok:
-            assert eval_pair_vec is not None
-            def _oz_p2v4(col: str, _: tuple[str, ...]) -> None:
-                off64 = em.i64_offset(rbase, col, 1, "p2_i")
-                v0, v1 = eval_pair_vec(col, "oz2a")
-                v2, v3 = eval_pair_vec(em.i32_add(col, 2, "oz2c2"), "oz2b")
-                qis: list[str] = []
-                for li, vv in enumerate((v0, v1, v2, v3)):
-                    vc = em.op(f"p2_vc{li}", f"fsub fast float {vv}, {mid_a}") if oz_unsigned else vv
-                    qis.append(em.op(f"p2_qi{li}", f"fptosi float {em.air_f32('fast_rint', em.f32_mul(vc, inv_sc, f'p2_s{li}'), pfx=f'p2_r{li}')} to i32"))
+        def _emit_oz_block(b_idx_v: str | None, done_lbl_b: str | None) -> None:
+            k0_v = em.op("ozb_k0", f"mul nuw i32 {b_idx_v}, {eff_bk}") if b_idx_v is not None else ""
+            sc_idx_b = (
+                em.op("ozb_sci", f"add nuw i64 {em.op('ozb_sbm', f'mul nuw i64 {em.zext32(b_idx_v, chr(111)+chr(98)+chr(54)+chr(52))}, {oz_rows_tot}')}, {scale_idx}")
+                if b_idx_v is not None else scale_idx
+            )
+            plane_stride = n_blk * int(oz_rows_tot)
+            def _col_g(loc: str, pfx_c: str) -> str:
+                return em.i32_add(k0_v, loc, pfx_c) if b_idx_v is not None else loc
+            if is_cplx_ntt:
+                k0_raw = em.op("ozc_k0", f"mul nuw i32 {b_idx_v}, {eff_bk * c_p}") if b_idx_v is not None else ""
+                def _oz_p1c(col: str, c: tuple[str, ...]) -> tuple[str, ...]:
+                    gc = em.i32_add(k0_raw, col, "ozc_g") if b_idx_v is not None else col
+                    v = eval_col(gc, "oz1c")
+                    return (em.air_fmax(c[0], em.air_f32("fast_fabs", v, pfx="ozac"), "ozmc"),)
+                p1_res = em.emit_for_loop(t_init, eff_bk * c_p, t_step, _oz_p1c, carried=(("mx", "float", _F32_ZERO),), pfx="ozp1")
+                safe_mx = em.air_fmax(_emit_wg_max_f32(em, p1_res[0], nsg, sm_mx, "ozrmx"), _f32_llvm_hex(1e-12), "oz_smx2")
+                inv_sc = em.op("oz_inv", f"fdiv fast float {_f32_llvm_hex(q_max_f)}, {safe_mx}")
+                rsc_eff = em.f32_mul(em.f32_mul(safe_mx, _f32_llvm_hex(1.0 / q_max_f), "oz_rsc"), _f32_llvm_hex(math.sqrt(float(m_prod))), "oz_rsce")
+                em.emit_if(em.i32_cmp("eq", "%tid" if nsg > 1 else "%lane", 0, "oz_t0"), lambda: em.store_elem_f32(scale_buf, sc_idx_b, rsc_eff, TensorAtom.FP32, "oz_stsc"), pfx="oz_ssc")
+                rbase_eff = em.linear_offset_i64([("%row_idx", cols_eff)], "rbe")
+                def _oz_p2c(kloc: str, _: tuple[str, ...]) -> None:
+                    kg = _col_g(kloc, "p2c_kg")
+                    off64 = em.i64_offset(rbase_eff, kg, 1, "p2c_i")
+                    k_in0 = em.op("p2c_k0", f"mul nuw i32 {kg}, {c_p}")
+                    q_coords: list[str] = []
+                    for t_i in range(c_p):
+                        kc_t = em.i32_add(k_in0, t_i, f"p2c_kt{t_i}") if t_i > 0 else k_in0
+                        vt = eval_col(kc_t, f"oz2c{t_i}")
+                        q_coords.append(em.op(f"p2c_q{t_i}", f"fptosi float {em.air_f32('fast_rint', em.f32_mul(vt, inv_sc, f'p2c_s{t_i}'), pfx=f'p2c_r{t_i}')} to i32"))
+                    s_idx = 0
+                    for pl in mod_plans:
+                        mi, half, m_bar = pl.modulus, pl.half, pl.barrett_mul
+                        # Max magnitude of sum_t q_t * omega_{r,t}: c_p * q_max_i * (mi - 1)
+                        ntt_bias = ((c_p * (q_max_i + 2) * mi + mi - 1) // mi) * mi
+                        for r_i in range(c_p):
+                            acc_ntt = em.op(f"ntt_m_{mi}_{r_i}_0", f"mul i32 {q_coords[0]}, {int(pl.fwd_ntt_roots[r_i][0])}")
+                            for t_i in range(1, c_p):
+                                term = em.op(f"ntt_m_{mi}_{r_i}_{t_i}", f"mul i32 {q_coords[t_i]}, {int(pl.fwd_ntt_roots[r_i][t_i])}")
+                                acc_ntt = em.op(f"ntt_a_{mi}_{r_i}_{t_i}", f"add i32 {acc_ntt}, {term}")
+                            b8 = _oz_mod_i8(acc_ntt, mi, half, m_bar, ntt_bias, f"p2c_{mi}_{r_i}")
+                            dst_off = em.i64_add_const(off64, s_idx * slice_elems, f"p2c_do_{s_idx}") if s_idx > 0 else off64
+                            em.emit(f"  store i8 {b8}, i8 addrspace(1)* {em.op(f'p2c_yp_{s_idx}', f'getelementptr inbounds i8, i8 addrspace(1)* {out_buf}, i64 {dst_off}')}, align 1")
+                            s_idx += 1
+                em.emit_for_loop(t_init, eff_bk, t_step, _oz_p2c, pfx="ozp2c", done_lbl=done_lbl_b)
+                return
+            if eff_unsigned:
+                if vec2_ok:
+                    assert eval_pair_vec is not None
+                    def _oz_p1uv(col: str, c: tuple[str, ...]) -> tuple[str, ...]:
+                        v0, v1 = eval_pair_vec(_col_g(col, "oz1g"), "oz1v")
+                        nv0 = em.op("oznv0", f"fsub fast float {_F32_ZERO}, {v0}")
+                        nv1 = em.op("oznv1", f"fsub fast float {_F32_ZERO}, {v1}")
+                        return (
+                            em.air_fmax(em.air_fmax(c[0], v0, "ozm0"), v1, "ozm1"),
+                            em.air_fmax(em.air_fmax(c[1], nv0, "ozn0"), nv1, "ozn1"),
+                            em.f32_add(em.f32_add(c[2], v0, "ozs0"), v1, "ozs1"),
+                        )
+                    p1_res = em.emit_for_loop(em.i32_shl(t_init, 1, "oz1t2"), eff_bk, t_step * 2, _oz_p1uv, carried=(("mx", "float", neg_big), ("nmn", "float", neg_big), ("sm", "float", _F32_ZERO)), pfx="ozp1")
+                else:
+                    def _oz_p1u(col: str, c: tuple[str, ...]) -> tuple[str, ...]:
+                        v = eval_col(_col_g(col, "oz1g"), "oz1")
+                        nv = em.op("oznv", f"fsub fast float {_F32_ZERO}, {v}")
+                        return (em.air_fmax(c[0], v, "ozm"), em.air_fmax(c[1], nv, "ozn"), em.f32_add(c[2], v, "ozs"))
+                    p1_res = em.emit_for_loop(t_init, eff_bk, t_step, _oz_p1u, carried=(("mx", "float", neg_big), ("nmn", "float", neg_big), ("sm", "float", _F32_ZERO)), pfx="ozp1")
+                rmx = _emit_wg_max_f32(em, p1_res[0], nsg, sm_mx, "ozrmx")
+                rnmn = _emit_wg_max_f32(em, p1_res[1], nsg, sm_mn, "ozrmn")
+                tot_sm = _emit_wg_sum_f32(em, p1_res[2], nsg, sm_sm, "ozrsm")
+                rmn = em.op("oz_amn", f"fsub fast float {_F32_ZERO}, {rnmn}")
+                mid_a = em.f32_mul(tot_sm, _f32_llvm_hex(1.0 / float(max(1, eff_bk))), "oz_mida")
+                sp_hi = em.op("oz_sphi", f"fsub fast float {rmx}, {mid_a}")
+                sp_lo = em.op("oz_splo", f"fsub fast float {mid_a}, {rmn}")
+                safe_mx = em.air_fmax(em.air_fmax(sp_hi, sp_lo, "oz_hsp0"), _f32_llvm_hex(1e-12), "oz_hsp")
+            else:
+                if vec2_ok:
+                    assert eval_pair_vec is not None
+                    def _oz_p1sv(col: str, c: tuple[str, ...]) -> tuple[str, ...]:
+                        v0, v1 = eval_pair_vec(_col_g(col, "oz1g"), "oz1v")
+                        return (em.air_fmax(em.air_fmax(c[0], em.air_f32("fast_fabs", v0, pfx="oza0"), "ozm0"), em.air_f32("fast_fabs", v1, pfx="oza1"), "ozm1"),)
+                    p1_res = em.emit_for_loop(em.i32_shl(t_init, 1, "oz1t2"), eff_bk, t_step * 2, _oz_p1sv, carried=(("mx", "float", _F32_ZERO),), pfx="ozp1")
+                else:
+                    def _oz_p1s(col: str, c: tuple[str, ...]) -> tuple[str, ...]:
+                        v = eval_col(_col_g(col, "oz1g"), "oz1")
+                        return (em.air_fmax(c[0], em.air_f32("fast_fabs", v, pfx="oza"), "ozm"),)
+                    p1_res = em.emit_for_loop(t_init, eff_bk, t_step, _oz_p1s, carried=(("mx", "float", _F32_ZERO),), pfx="ozp1")
+                safe_mx = em.air_fmax(_emit_wg_max_f32(em, p1_res[0], nsg, sm_mx, "ozrmx"), _f32_llvm_hex(1e-12), "oz_smx2")
+                tot_sm, mid_a = "", ""
+            inv_sc = em.op("oz_inv", f"fdiv fast float {_f32_llvm_hex(q_max_f)}, {safe_mx}")
+            rsc_eff = em.f32_mul(em.f32_mul(safe_mx, _f32_llvm_hex(1.0 / q_max_f), "oz_rsc"), _f32_llvm_hex(math.sqrt(float(m_prod))), "oz_rsce")
+            def _oz_st_sc() -> None:
+                em.store_elem_f32(scale_buf, sc_idx_b, rsc_eff, TensorAtom.FP32, "oz_stsc")
+                if eff_unsigned:
+                    em.store_elem_f32(scale_buf, em.i64_add_const(sc_idx_b, plane_stride, "oz_sm_i"), tot_sm, TensorAtom.FP32, "oz_stsm")
+                    em.store_elem_f32(scale_buf, em.i64_add_const(sc_idx_b, 2 * plane_stride, "oz_md_i"), mid_a, TensorAtom.FP32, "oz_stmd")
+            em.emit_if(em.i32_cmp("eq", "%tid" if nsg > 1 else "%lane", 0, "oz_t0"), _oz_st_sc, pfx="oz_ssc")
+            if vec4_ok:
+                assert eval_pair_vec is not None
+                def _oz_p2v4(col: str, _: tuple[str, ...]) -> None:
+                    gc = _col_g(col, "oz2g")
+                    off64 = em.i64_offset(rbase, gc, 1, "p2_i")
+                    v0, v1 = eval_pair_vec(gc, "oz2a")
+                    v2, v3 = eval_pair_vec(em.i32_add(gc, 2, "oz2c2"), "oz2b")
+                    qis: list[str] = []
+                    for li, vv in enumerate((v0, v1, v2, v3)):
+                        vc = em.op(f"p2_vc{li}", f"fsub fast float {vv}, {mid_a}") if eff_unsigned else vv
+                        qis.append(em.op(f"p2_qi{li}", f"fptosi float {em.air_f32('fast_rint', em.f32_mul(vc, inv_sc, f'p2_s{li}'), pfx=f'p2_r{li}')} to i32"))
+                    s_idx = 0
+                    for pl in mod_plans:
+                        mi, half, m_bar = pl.modulus, pl.half, pl.barrett_mul
+                        qb = ((q_max_i + 2 + mi - 1) // mi) * mi
+                        bs = [_oz_mod_i8(qis[li], mi, half, m_bar, qb, f"p2_{mi}_{li}") for li in range(4)]
+                        w0 = em.op(f"p2_z0_{mi}", f"zext i8 {bs[0]} to i32")
+                        w1 = em.op(f"p2_s1_{mi}", f"shl nuw i32 {em.op(f'p2_z1_{mi}', f'zext i8 {bs[1]} to i32')}, 8")
+                        w2 = em.op(f"p2_s2_{mi}", f"shl nuw i32 {em.op(f'p2_z2_{mi}', f'zext i8 {bs[2]} to i32')}, 16")
+                        w3 = em.op(f"p2_s3_{mi}", f"shl i32 {em.op(f'p2_z3_{mi}', f'zext i8 {bs[3]} to i32')}, 24")
+                        pk32 = em.op(f"p2_pk_{mi}", f"or i32 {em.op(f'p2_o01_{mi}', f'or i32 {w0}, {w1}')}, {em.op(f'p2_o23_{mi}', f'or i32 {w2}, {w3}')}")
+                        for _r in range(c_p):
+                            dst_off = em.i64_add_const(off64, s_idx * slice_elems, f"p2_do_{s_idx}") if s_idx > 0 else off64
+                            yp = em.op(f"p2_yp_{s_idx}", f"getelementptr inbounds i8, i8 addrspace(1)* {out_buf}, i64 {dst_off}")
+                            em.emit(f"  store i32 {pk32}, i32 addrspace(1)* {em.op(f'p2_yp32_{s_idx}', f'bitcast i8 addrspace(1)* {yp} to i32 addrspace(1)*')}, align 4")
+                            s_idx += 1
+                em.emit_for_loop(em.i32_shl(t_init, 2, "oz2t4"), eff_bk, t_step * 4, _oz_p2v4, pfx="ozp2", done_lbl=done_lbl_b)
+                return
+            def _oz_p2(col: str, _: tuple[str, ...]) -> None:
+                gc = _col_g(col, "oz2g")
+                off64 = em.i64_offset(rbase, gc, 1, "p2_i")
+                v2 = eval_col(gc, "oz2")
+                vc = em.op("p2_vc", f"fsub fast float {v2}, {mid_a}") if eff_unsigned else v2
+                qi = em.op("p2_qi", f"fptosi float {em.air_f32('fast_rint', em.f32_mul(vc, inv_sc, 'p2_s'), pfx='p2_r')} to i32")
                 s_idx = 0
                 for pl in mod_plans:
                     mi, half, m_bar = pl.modulus, pl.half, pl.barrett_mul
-                    bs = [_oz_mod_i8(qis[li], mi, half, m_bar, f"p2_{mi}_{li}") for li in range(4)]
-                    w0 = em.op(f"p2_z0_{mi}", f"zext i8 {bs[0]} to i32")
-                    w1 = em.op(f"p2_s1_{mi}", f"shl nuw i32 {em.op(f'p2_z1_{mi}', f'zext i8 {bs[1]} to i32')}, 8")
-                    w2 = em.op(f"p2_s2_{mi}", f"shl nuw i32 {em.op(f'p2_z2_{mi}', f'zext i8 {bs[2]} to i32')}, 16")
-                    w3 = em.op(f"p2_s3_{mi}", f"shl i32 {em.op(f'p2_z3_{mi}', f'zext i8 {bs[3]} to i32')}, 24")
-                    pk32 = em.op(f"p2_pk_{mi}", f"or i32 {em.op(f'p2_o01_{mi}', f'or i32 {w0}, {w1}')}, {em.op(f'p2_o23_{mi}', f'or i32 {w2}, {w3}')}")
+                    qb = ((q_max_i + 2 + mi - 1) // mi) * mi
+                    b8 = _oz_mod_i8(qi, mi, half, m_bar, qb, f"p2_{mi}")
                     for _r in range(c_p):
                         dst_off = em.i64_add_const(off64, s_idx * slice_elems, f"p2_do_{s_idx}") if s_idx > 0 else off64
-                        yp = em.op(f"p2_yp_{s_idx}", f"getelementptr inbounds i8, i8 addrspace(1)* {out_buf}, i64 {dst_off}")
-                        em.emit(f"  store i32 {pk32}, i32 addrspace(1)* {em.op(f'p2_yp32_{s_idx}', f'bitcast i8 addrspace(1)* {yp} to i32 addrspace(1)*')}, align 4")
+                        em.emit(f"  store i8 {b8}, i8 addrspace(1)* {em.op(f'p2_yp_{s_idx}', f'getelementptr inbounds i8, i8 addrspace(1)* {out_buf}, i64 {dst_off}')}, align 1")
                         s_idx += 1
-            em.emit_for_loop(em.i32_shl(t_init, 2, "oz2t4"), cols, t_step * 4, _oz_p2v4, pfx="ozp2", done_lbl=ret_blk)
-            return
-        def _oz_p2(col: str, _: tuple[str, ...]) -> None:
-            off64 = em.i64_offset(rbase, col, 1, "p2_i")
-            v2 = eval_col(col, "oz2")
-            vc = em.op("p2_vc", f"fsub fast float {v2}, {mid_a}") if oz_unsigned else v2
-            qi = em.op("p2_qi", f"fptosi float {em.air_f32('fast_rint', em.f32_mul(vc, inv_sc, 'p2_s'), pfx='p2_r')} to i32")
-            s_idx = 0
-            for pl in mod_plans:
-                mi, half, m_bar = pl.modulus, pl.half, pl.barrett_mul
-                b8 = _oz_mod_i8(qi, mi, half, m_bar, f"p2_{mi}")
-                for _r in range(c_p):
-                    dst_off = em.i64_add_const(off64, s_idx * slice_elems, f"p2_do_{s_idx}") if s_idx > 0 else off64
-                    em.emit(f"  store i8 {b8}, i8 addrspace(1)* {em.op(f'p2_yp_{s_idx}', f'getelementptr inbounds i8, i8 addrspace(1)* {out_buf}, i64 {dst_off}')}, align 1")
-                    s_idx += 1
-        em.emit_for_loop(t_init, cols, t_step, _oz_p2, pfx="ozp2", done_lbl=ret_blk)
+            em.emit_for_loop(t_init, eff_bk, t_step, _oz_p2, pfx="ozp2", done_lbl=done_lbl_b)
+        if n_blk == 1:
+            _emit_oz_block(None, ret_blk)
+        else:
+            def _oz_blk_iter(b_i: str, _: tuple[str, ...]) -> None:
+                _emit_oz_block(b_i, None)
+                if nsg > 1:
+                    em.barrier()
+            em.emit_for_loop(0, n_blk, 1, _oz_blk_iter, pfx="ozblk", done_lbl=ret_blk)
         return
     if do_qi8 and scale_mode == "per_row" and q_a_max == 1 and not do_fwht:
         k_span = max(1, cols - outlier_split_k)
@@ -1829,7 +1895,7 @@ def _emit_row_transform_kernel(
     eval_col_fn: Callable[[_AirFuncEmitter, str, str, str], str] | None = None,
     eval_pair_fn: Callable[[_AirFuncEmitter, str, str, str], tuple[str, str]] | None = None,
     radix_pack2_cfg: tuple[int, bool, tuple[float, bool, TensorAtom, TensorAtom] | None] | None = None,
-    ozaki_cfg: tuple[tuple[int, ...], int, int, bool] | None = None,
+    ozaki_cfg: tuple[tuple[int, ...], int, int, bool, int, int] | None = None,
     deadzone_thresh: float = 0.0, deadzone_scale: float = 1.0, skip_mask_block: int = 0, skip_mask_bm: int = 32,
 ) -> tuple[AirKernelSpec, str]:
     """Single unified Apple AIR row-transform transducer (per-row i8/ternary, radix-pack2, block64, Ozaki CRT)."""
@@ -1948,7 +2014,7 @@ def _emit_row_transform_kernel(
         eval_pair_vec=(lambda col, p: eval_pair_fn(em, rbase, col, p)) if eval_pair_fn is not None else None,
         ret_blk=ret_blk, tg_pfx=tg_pfx, deadzone_thresh=deadzone_thresh, deadzone_scale=deadzone_scale,
         skip_mask_block=skip_mask_block, km_row64=km_row64,
-        ozaki_cfg=(ozaki_cfg[0], ozaki_cfg[1], ozaki_cfg[2], rows, ozaki_cfg[3]) if ozaki_cfg is not None else None,
+        ozaki_cfg=(ozaki_cfg[0], ozaki_cfg[1], ozaki_cfg[2], rows, ozaki_cfg[3], ozaki_cfg[4], ozaki_cfg[5]) if ozaki_cfg is not None else None,
         rows_tot=rows,
     )
     return em.finish_kernel(args, ret_blk, max_wg=max_wg)
@@ -2245,7 +2311,7 @@ def _lower_repr_convert_kernel(prog: TileMonoidProgram, kernel_name: str, plan: 
             kernel_name, rows=R, cols=C, nsg=rc_nsg, args=args_oz, out_buf="%Y", scale_buf="%SY_OUT", tg_pfx="oz",
             eval_col_fn=rc_eval_one,
             eval_pair_fn=(lambda e, rb, col, p: _load_bf16_pair_f32(e, "%X", e.i64_offset(rb, col, 1, f"{p}_i"), f"{p}_ozx")) if vec_oz else None,
-            ozaki_cfg=(tuple(int(m) for m in raw_oz_mods), int(meta.get("ozaki_active_channels", 1) or 1), int(meta.get("ozaki_mantissa_bits", 12) or 12), bool(meta.get("ozaki_unsigned_intra_block", True))),
+            ozaki_cfg=(tuple(int(m) for m in raw_oz_mods), int(meta.get("ozaki_active_channels", 1) or 1), int(meta.get("ozaki_mantissa_bits", 14) or 14), bool(meta.get("ozaki_unsigned_intra_block", True)), int(meta.get("ozaki_block_size", 128) or 0), int(meta.get("ozaki_phase_bits", 1) or 1)),
         )
     radix_pack, _ = _parse_streaming_ext_meta(meta, C, f"repr_convert ({prog.name!r})")
     q_a_max = max(1, min(127, int(meta.get("q_a_max", 127) or 127)))
