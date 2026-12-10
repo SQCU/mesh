@@ -178,10 +178,10 @@ def _emit_apple_nax_contract(prog: TileMonoidProgram, plan: ParetoTilePlan, node
     elif (not is_sparse_moe) and tspec.ozaki_spec is not None and exec_cd in ("i8", "int8", "mpp_i8"):
         oz = tspec.ozaki_spec
         spec = mb.emit_nax_composed_gemm(
-            f"air_nax_oz3_p{oz.phase_bits}_m{len(oz.moduli)}_{prog.name}_{bm}x{bn}_sg{nsg}{sfx}",
+            f"air_nax_oz3_p{oz.phase_bits}_m{len(oz.moduli)}_{'u' if oz.unsigned_intra_block else 's'}_{prog.name}_{bm}x{bn}_sg{nsg}{sfx}",
             K=int(prog.k), N=int(prog.n), BM=bm, BN=bn,
             nsg=nsg, M_exact=int(prog.m), epilogue_spec=ep_spec, plan=plan,
-            ozaki_cfg=(tuple(int(m) for m in oz.moduli), int(oz.phase_bits)),
+            ozaki_cfg=(tuple(int(m) for m in oz.moduli), int(oz.active_phase_channels), bool(oz.unsigned_intra_block)),
         )
         extra_md = (("dyn_args", tuple(spec.dyn_args)), ("fast_mma_image", f"ozaki3:p{oz.phase_bits}:m{len(oz.moduli)}")) + extra_md
     elif exec_cd in ("i8", "int8", "mpp_i8") and "i8" in tspec.legal_codomains:
@@ -220,7 +220,8 @@ def _emit_apple_nax_contract(prog: TileMonoidProgram, plan: ParetoTilePlan, node
             buf_names=({"A_hi": "A_hi", "W_hi": "W_hi", "A_lo": "X", "W_data": "W_pk", "sA": "SX", "sW": "SW", "O": "Y"} if mr is not None else None),
             use_coop_store=(False if mr is not None else None),
             skip_mask_block=(smb if is_direct_hw else 0),
-            mr_strata=mr_strata_arg, **sp_kw,
+            mr_strata=mr_strata_arg,
+            mr_unsigned=bool(mr is not None and mr.unsigned_intra_block), **sp_kw,
         )
         if mr is not None:
             extra_md = (("logical_bm", bm * int(mr.row_pack)), ("logical_bn", bn * int(mr.col_pack))) + extra_md

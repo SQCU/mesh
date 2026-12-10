@@ -1253,7 +1253,8 @@ class AirModuleBuilder:
         sparse_tiles: bool = False, sparse_gather_a: bool = False, sparse_n_stride: Optional[int] = None,
         mr_strata: Optional[Sequence[Tuple[int, int, str, str, int, int, Optional[int], str]]] = None,
         codebook_cfg: Optional[Tuple[int, int]] = None,
-        ozaki_cfg: Optional[Tuple[Tuple[int, ...], int]] = None,
+        ozaki_cfg: Optional[Tuple[Tuple[int, ...], int, bool]] = None,
+        mr_unsigned: bool = False,
     ) -> AirKernelSpec:
         """Single parametric NAX GEMM transducer (direct HW MMA, CodecMicroIR TG, MR, codebook-space, & Ozaki CRT)."""
         from .codec_micro_ir import ScaleApplyOp, _micro_needs_i8_blk_scale, compute_apple_nax_sram_layout
@@ -1368,7 +1369,9 @@ class AirModuleBuilder:
 
         if ozaki_cfg is not None:
             from .codec_algebra import crt_garner_constants
-            moduli, phase_bits = tuple(int(m) for m in ozaki_cfg[0]), int(ozaki_cfg[1])
+            moduli = tuple(int(m) for m in ozaki_cfg[0])
+            c_p = max(1, int(ozaki_cfg[1]))
+            oz_unsigned = bool(ozaki_cfg[2]) if len(ozaki_cfg) >= 3 else True
             _check_plan_tile("emit_nax_composed_gemm", plan, BM, BN, nsg)
             max_wg = nsg * 32
             sg_sh, bm_sh, bn_sh = _log2_exact(nsg), _log2_exact(BM), _log2_exact(BN)
@@ -1376,7 +1379,7 @@ class AirModuleBuilder:
             if name in self._seen:
                 return self._spec_by_name[name]
             m_stride = int(M_exact) if M_exact is not None else BM
-            slice_a, slice_w, c_p = m_stride * int(K), int(N) * int(K), 1 << max(0, phase_bits - 1)
+            slice_a, slice_w = m_stride * int(K), int(N) * int(K)
             _, _, inv_mjs = crt_garner_constants(moduli)
             dc, tdc = self.cap.dtype_codes, self.cap.tensor_dtype_codes
             dt_i8, dt_i32, tc_i8 = dc["i8"], dc["i32"], tdc["i8"]
@@ -1390,6 +1393,7 @@ class AirModuleBuilder:
             inv_cp_hex, slice_blocks, s_counter = _f32_llvm_hex(1.0 / float(c_p)), [], 0
             for mj, inv_mj in zip(moduli, inv_mjs):
                 mi, imi = int(mj), int(inv_mj)
+                m_bar = (1 << 32) // mi
                 inv_mf_hex = _f32_llvm_hex(1.0 / float(mi))
                 for _r_idx in range(c_p):
                     cur_lbl = f"oz_s{s_counter}"
@@ -1403,10 +1407,19 @@ class AirModuleBuilder:
                     )
                     z_c_ir = f"  br label %{zpfx}_hdr\n{zpfx}_hdr:\n  %{zpfx}_i = phi i16 [ 0, %{cur_lbl} ], [ %{zpfx}_in, %{zpfx}_body ]\n  %{zpfx}_dn = icmp eq i16 %{zpfx}_i, %num_el\n  br i1 %{zpfx}_dn, label %{zpfx}_run, label %{zpfx}_body\n{zpfx}_body:\n{ct_lo.ptr(f'%{zpfx}_p', '%c_raw', f'%{zpfx}_i')}\n  %{zpfx}_pi = bitcast i8* %{zpfx}_p to i32*\n  store i32 0, i32* %{zpfx}_pi, align 4\n  %{zpfx}_in = add nuw i16 %{zpfx}_i, 1\n  br label %{zpfx}_hdr, !llvm.loop !99\n{zpfx}_run:\n{ab_ir}{_ct_run(op_run, '%desc', '%tA_raw', '%tB_raw', '%c_base', '%nt')}\n  br label %{fpfx}_hdr\n"
                     term_scale = f"  %{fpfx}_trm0 = fmul fast float %{fpfx}_uf, {inv_mf_hex}\n  %{fpfx}_trm = fmul fast float %{fpfx}_trm0, {inv_cp_hex}\n" if c_p > 1 else f"  %{fpfx}_trm = fmul fast float %{fpfx}_uf, {inv_mf_hex}\n"
+                    bar_rm = (
+                        f"  %{fpfx}_ng = icmp slt i32 %{fpfx}_cv, 0\n  %{fpfx}_nv = sub i32 0, %{fpfx}_cv\n  %{fpfx}_ax = select i1 %{fpfx}_ng, i32 %{fpfx}_nv, i32 %{fpfx}_cv\n"
+                        f"  %{fpfx}_a64 = zext i32 %{fpfx}_ax to i64\n  %{fpfx}_ap0 = mul nuw i64 %{fpfx}_a64, {m_bar}\n  %{fpfx}_aq64 = lshr i64 %{fpfx}_ap0, 32\n  %{fpfx}_aq = trunc i64 %{fpfx}_aq64 to i32\n"
+                        f"  %{fpfx}_aqm = mul nuw i32 %{fpfx}_aq, {mi}\n  %{fpfx}_ar0 = sub i32 %{fpfx}_ax, %{fpfx}_aqm\n  %{fpfx}_age = icmp uge i32 %{fpfx}_ar0, {mi}\n  %{fpfx}_ar1 = sub i32 %{fpfx}_ar0, {mi}\n  %{fpfx}_ara = select i1 %{fpfx}_age, i32 %{fpfx}_ar1, i32 %{fpfx}_ar0\n"
+                        f"  %{fpfx}_anz = icmp ne i32 %{fpfx}_ara, 0\n  %{fpfx}_amr = sub nuw i32 {mi}, %{fpfx}_ara\n  %{fpfx}_afl = and i1 %{fpfx}_ng, %{fpfx}_anz\n  %{fpfx}_ps = select i1 %{fpfx}_afl, i32 %{fpfx}_amr, i32 %{fpfx}_ara\n"
+                    )
+                    bar_uj = (
+                        f"  %{fpfx}_mu = mul nuw i32 %{fpfx}_ps, {imi}\n  %{fpfx}_m64 = zext i32 %{fpfx}_mu to i64\n  %{fpfx}_mp0 = mul nuw i64 %{fpfx}_m64, {m_bar}\n  %{fpfx}_mq64 = lshr i64 %{fpfx}_mp0, 32\n  %{fpfx}_mq = trunc i64 %{fpfx}_mq64 to i32\n"
+                        f"  %{fpfx}_mqm = mul nuw i32 %{fpfx}_mq, {mi}\n  %{fpfx}_mr0 = sub i32 %{fpfx}_mu, %{fpfx}_mqm\n  %{fpfx}_mge = icmp uge i32 %{fpfx}_mr0, {mi}\n  %{fpfx}_mr1 = sub i32 %{fpfx}_mr0, {mi}\n  %{fpfx}_uj = select i1 %{fpfx}_mge, i32 %{fpfx}_mr1, i32 %{fpfx}_mr0\n"
+                    )
                     fold_body = (
                         f"{ct_lo.ptr(f'%{fpfx}_cp', '%c_raw', f'%{fpfx}_i')}\n  %{fpfx}_ci = bitcast i8* %{fpfx}_cp to i32*\n  %{fpfx}_cv = load i32, i32* %{fpfx}_ci, align 4\n"
-                        f"  %{fpfx}_rm = srem i32 %{fpfx}_cv, {mi}\n  %{fpfx}_ng = icmp slt i32 %{fpfx}_rm, 0\n  %{fpfx}_ra = add nsw i32 %{fpfx}_rm, {mi}\n  %{fpfx}_ps = select i1 %{fpfx}_ng, i32 %{fpfx}_ra, i32 %{fpfx}_rm\n"
-                        f"  %{fpfx}_mu = mul nuw i32 %{fpfx}_ps, {imi}\n  %{fpfx}_uj = urem i32 %{fpfx}_mu, {mi}\n  %{fpfx}_uf = uitofp i32 %{fpfx}_uj to float\n{term_scale}"
+                        f"{bar_rm}{bar_uj}  %{fpfx}_uf = uitofp i32 %{fpfx}_uj to float\n{term_scale}"
                         f"{ct_lo.ptr(f'%{fpfx}_hp', '%fhi_raw', f'%{fpfx}_i')}\n  %{fpfx}_hf = bitcast i8* %{fpfx}_hp to float*\n  %{fpfx}_hi = load float, float* %{fpfx}_hf, align 4\n"
                         f"{ct_lo.ptr(f'%{fpfx}_lp', '%flo_raw', f'%{fpfx}_i')}\n  %{fpfx}_lf = bitcast i8* %{fpfx}_lp to float*\n  %{fpfx}_lo = load float, float* %{fpfx}_lf, align 4\n"
                         f"  %{fpfx}_s = fadd float %{fpfx}_hi, %{fpfx}_trm\n  %{fpfx}_v = fsub float %{fpfx}_s, %{fpfx}_hi\n"
@@ -1416,6 +1429,12 @@ class AirModuleBuilder:
                     )
                     slice_blocks.append(f"{cur_lbl}:\n{z_c_ir}{ct_lo.iter_loop(fpfx, f'%{zpfx}_run', nxt_lbl, '%c_raw', '%num_el', '%nt', fold_body, iv=f'%{fpfx}_i', ok_v=f'%{fpfx}_ok')}\n")
                     s_counter += 1
+            oz_bias_ir = (
+                f"  %sam_i = add nuw i64 %egr, {m_stride}\n  %sam_p = getelementptr inbounds float, float addrspace(1)* %SX, i64 %sam_i\n  %sam_v = load float, float addrspace(1)* %sam_p, align 4\n"
+                f"  %swm_i = add nuw i64 %egc, {N}\n  %swm_p = getelementptr inbounds float, float addrspace(1)* %SW, i64 %swm_i\n  %swm_v = load float, float addrspace(1)* %swm_p, align 4\n"
+                f"  %yv_b = fmul fast float %sam_v, %swm_v\n  %yv0 = fadd fast float %yv_c, %yv_b\n"
+                if oz_unsigned else "  %yv0 = fadd fast float %yv_c, 0.000000e+00\n"
+            )
             epi_body = (
                 f"{ct_lo.coord('%c_raw', '%ei', '%coord_i8', dt_i32, '%nt')}\n  %elc = load i32, i32* %coord_0, align 4\n  %elr = load i32, i32* %coord_1, align 4\n"
                 f"  %elr64 = zext i32 %elr to i64\n  %elc64 = zext i32 %elc to i64\n  %egr = add nuw i64 %row0_64, %elr64\n  %egc = add nuw i64 %col0_64, %elc64\n"
@@ -1424,7 +1443,7 @@ class AirModuleBuilder:
                 f"  %eq = call float @air.fast_rint.f32(float %ehi) #11\n  %ef0 = fsub float %ehi, %eq\n  %efr = fadd float %ef0, %elo\n"
                 f"  %sap = getelementptr inbounds float, float addrspace(1)* %SX, i64 %egr\n  %sav = load float, float addrspace(1)* %sap, align 4\n"
                 f"  %swp = getelementptr inbounds float, float addrspace(1)* %SW, i64 %egc\n  %swv = load float, float addrspace(1)* %swp, align 4\n"
-                f"  %sc0 = fmul fast float %sav, %swv\n  %yv0 = fmul fast float %efr, %sc0\n"
+                f"  %sc0 = fmul fast float %sav, %swv\n  %yv_c = fmul fast float %efr, %sc0\n{oz_bias_ir}"
                 + _emit_nax_epilogue_f32("%yv0", False, epilogue_spec, "oz", "%yv")
                 + f"  %ybf = fptrunc float %yv to bfloat\n  %yro = mul nuw i64 %egr, {N}\n  %yi = add nuw i64 %yro, %egc\n  %yp = getelementptr inbounds bfloat, bfloat addrspace(1)* %Y, i64 %yi\n  store bfloat %ybf, bfloat addrspace(1)* %yp, align 2\n"
             )
@@ -2072,9 +2091,20 @@ class AirModuleBuilder:
             lane_specs = [(f"{v}" if row_pack == 1 else f"{u}{v}", u, v, f"%lr64_{u}", f"%lc64_{v}", f"%sx{u}", f"%sw{v}") for u in range(row_pack) for v in range(col_pack)]
             for t, u, v, r64, c64, sxv, swv in lane_specs:
                 if multi_mr:
-                    mr_ir.append(f"  %lo{t} = fmul fast float %f{t}, {sxv}\n")
+                    mr_ir.append(f"  %lo{t}_0 = fmul fast float %f{t}, {sxv}\n")
                 else:
-                    mr_ir.append(f"  %m{t}a = fmul fast float %f{t}, {sxv}\n  %lo{t} = fmul fast float %m{t}a, {swv}\n")
+                    mr_ir.append(f"  %m{t}a = fmul fast float %f{t}, {sxv}\n  %lo{t}_0 = fmul fast float %m{t}a, {swv}\n")
+                if mr_unsigned and not multi_mr:
+                    m_rows_mr = int(M_exact) if M_exact is not None else LM
+                    mr_ir.append(
+                        f"  %mrb_gr{t} = add nuw i64 {lrow64}, {r64}\n  %mrb_ri{t} = add nuw i64 %mrb_gr{t}, {m_rows_mr}\n"
+                        f"  %mrb_rp{t} = getelementptr inbounds float, float addrspace(1)* %{bnm['sA']}, i64 %mrb_ri{t}\n  %mrb_sa{t} = load float, float addrspace(1)* %mrb_rp{t}, align 4\n"
+                        f"  %mrb_gc{t} = add nuw i64 {lcol64}, {c64}\n  %mrb_ci{t} = add nuw i64 %mrb_gc{t}, {N}\n"
+                        f"  %mrb_cp{t} = getelementptr inbounds float, float addrspace(1)* %{bnm['sW']}, i64 %mrb_ci{t}\n  %mrb_bw{t} = load float, float addrspace(1)* %mrb_cp{t}, align 4\n"
+                        f"  %mrb_bv{t} = fmul fast float %mrb_sa{t}, %mrb_bw{t}\n  %lo{t} = fadd fast float %lo{t}_0, %mrb_bv{t}\n"
+                    )
+                else:
+                    mr_ir.append(f"  %lo{t} = fadd fast float %lo{t}_0, 0.000000e+00\n")
                 if k_hi_i > 0:
                     smr_op = f"shl nuw i64 {r64}, {ln_sh}" if ln_sh >= 0 else f"mul nuw i64 {r64}, {LN}"
                     mr_ir.append(f"  %smr_{t} = {smr_op}\n  %smi_{t} = add nuw i64 %smr_{t}, {c64}\n  %smp_{t} = getelementptr inbounds [{LM * LN} x float], [{LM * LN} x float] addrspace(3)* {sm_c}, i64 0, i64 %smi_{t}\n  %hiv_{t} = load float, float addrspace(3)* %smp_{t}, align 4\n  %pre_{t} = fadd fast float %hiv_{t}, %lo{t}\n")

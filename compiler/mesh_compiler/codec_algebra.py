@@ -627,6 +627,7 @@ class OzakiCrtCode(_MicroIRMixin):
     elem_bits: int = 8
     scale_fmt: ScaleFmt = ScaleFmt.PER_ROW_FP32
     is_adjoint: bool = False
+    is_complex: bool = False
 
     def __post_init__(self) -> None:
         if not self.moduli or any(int(m) < 3 or int(m) > 256 for m in self.moduli):
@@ -646,7 +647,9 @@ class OzakiCrtCode(_MicroIRMixin):
     @property
     def phase_channels(self) -> int: return 1 << max(0, int(self.phase_bits) - 1)
     @property
-    def total_slices(self) -> int: return self.num_moduli * self.phase_channels
+    def active_phase_channels(self) -> int: return self.phase_channels if self.is_complex else 1
+    @property
+    def total_slices(self) -> int: return self.num_moduli * self.active_phase_channels
     @property
     def crt_product_bits(self) -> float: return sum(math.log2(float(m)) for m in self.moduli)
     @property
@@ -1470,8 +1473,8 @@ def parse_codec_expr(name: str, bits_per_elem: float = -1.0, basis: str = "") ->
         mods = select_ozaki_moduli(mantissa_bits=b_man, k_dim=4096, phase_bits=p_bits, hw_max_mod=255, num_moduli=m_cnt)
         if m_cnt > 0:
             m_prod_log2 = sum(math.log2(float(mj)) for mj in mods)
-            b_man = min(b_man, max(2, int(math.floor(0.5 * (m_prod_log2 - math.log2(8.0 * math.sqrt(4096.0)))))))
-        core = OzakiCrtCode(moduli=mods, phase_bits=p_bits, mantissa_bits=b_man, unsigned_intra_block=("sp" not in key))
+            b_man = min(b_man, max(2, int(round(0.5 * (m_prod_log2 - math.log2(2.0 * math.sqrt(4096.0)))))))
+        core = OzakiCrtCode(moduli=mods, phase_bits=p_bits, mantissa_bits=b_man, unsigned_intra_block=("sp" not in key), is_complex=("complex" in key))
         use_had = False
     elif (
         (mr_key := (key.split("_", 1)[1] if key.startswith(("had64_", "fwht64_", "had_")) else key)).startswith(("mr", "umr"))
@@ -1484,13 +1487,14 @@ def parse_codec_expr(name: str, bits_per_elem: float = -1.0, basis: str = "") ->
             raise ValueError(f"Invalid mixed-radix codec specification: {name!r}")
         ra_i, rw_i = int(rp_s), int(cp_s)
         best_rsp: RadixSpec | None = None
-        for qa_cand in (3, 1):
+        qw_qa_sched = ((2, 3), (1, 7), (1, 5), (1, 3), (1, 1)) if (ra_i == 1 and rw_i == 2) else ((1, 3), (1, 1))
+        for qw_cand, qa_cand in qw_qa_sched:
             cands_r = [
-                sp for sp in synthesize_radix_configs(q_a_max=qa_cand, q_w_max=1, hw_a_bits=8, hw_w_bits=8, k_windows=(512, 256, 128, 64, 32, 16), unsigned_intra_block=is_umr)
-                if sp.row_pack == ra_i and sp.col_pack == rw_i
+                sp for sp in synthesize_radix_configs(q_a_max=qa_cand, q_w_max=qw_cand, hw_a_bits=8, hw_w_bits=8, k_windows=(32, 64, 128, 256, 512, 16), unsigned_intra_block=is_umr)
+                if sp.row_pack == ra_i and sp.col_pack == rw_i and (sp.k_window >= 32 or ra_i > 1)
             ]
             if cands_r:
-                ok_r = [sp for sp in cands_r if sp.overflow_prob(peak_to_rms2=9.0) <= 0.01]
+                ok_r = [sp for sp in cands_r if sp.overflow_prob(peak_to_rms2=9.0) <= 0.005]
                 if ok_r:
                     ok_r.sort(key=lambda sp: (-sp.k_window, sp.overflow_prob(peak_to_rms2=9.0), -sp.base_w, -sp.base_a))
                     best_rsp = ok_r[0]
@@ -2173,7 +2177,7 @@ def _enumerate_single_stratum_polycodecs(
     if not is_link and nt >= 256 and kt >= 64:
         l0_atoms.append(StreamLutCode(4, 64, 1, "int8", False, scale_fmt=ScaleFmt.PER_ROW_FP32))
     if not is_link and arch.supports_mma(HwOperand.I8):
-        for n_mod, b_man in ((3, 9), (4, 12), (8, 24)):
+        for n_mod, b_man in ((2, 5), (3, 9), (4, 12)):
             l0_atoms.append(OzakiCrtCode(moduli=select_ozaki_moduli(mantissa_bits=b_man, k_dim=max(64, kt), phase_bits=1, hw_max_mod=255, num_moduli=n_mod), phase_bits=1, mantissa_bits=b_man, unsigned_intra_block=True))
     if not is_link and (nt == 1 or kt == 1) and tensor_moments is not None and tensor_moments.is_measured and (tensor_moments.norm_log2_span_global > 0.0 or tensor_moments.norm_log2_span_blk64 > 0.0):
         l0_atoms.extend(log_cands)
@@ -2229,7 +2233,7 @@ def _enumerate_single_stratum_polycodecs(
             else:
                 cands.append(OrthoWrap(basis, lv))
         if not is_link:
-            stratum_atoms.append(_g(lv) if is_fp4 or (isinstance(lv, CodecAtom) and lv.kind in (AtomKind.BF16, AtomKind.FP8_E4M3)) else _g(OrthoWrap(basis, lv)))
+            stratum_atoms.append(_g(lv) if is_fp4 or isinstance(lv, OzakiCrtCode) or (isinstance(lv, CodecAtom) and lv.kind in (AtomKind.BF16, AtomKind.FP8_E4M3)) else _g(OrthoWrap(basis, lv)))
 
         # Combinator 2: SparseOutlierSplit uniformly over sub-12-bit leaves
         if bulk_bpe_of(lv) < 12.0:

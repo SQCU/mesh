@@ -1583,7 +1583,8 @@ def _emit_row_quant_or_fwht_tail(
     outlier_split_k: int, rad_hoist_mask: int | None, use_tg_cache: bool, eval_col: Callable[[str, str], str],
     eval_pair_vec: Callable[[str, str], tuple[str, str]] | None, ret_blk: str, tg_pfx: str,
     deadzone_thresh: float = 0.0, deadzone_scale: float = 1.0, skip_mask_block: int = 0, km_row64: str = "",
-    ozaki_cfg: tuple[tuple[int, ...], int, int, int] | None = None,
+    ozaki_cfg: tuple[tuple[int, ...], int, int, int, bool] | None = None,
+    rows_tot: int = 0,
 ) -> None:
     """Single composable per-row transform tail (FWHT64, outlier-split, per-row i8/ternary, block64, Ozaki CRT)."""
     t_init, t_step = ("%tid", nsg * 32) if nsg > 1 else ("%lane", 32)
@@ -1591,27 +1592,47 @@ def _emit_row_quant_or_fwht_tail(
         em.emit_for_loop(t_init, outlier_split_k, t_step, lambda k, _: em.store_elem_f32("%O_hi", em.i64_offset(rbase, k, 1, "ohi"), eval_col(k, "oh"), TensorAtom.BF16, "stoh"), pfx="os_hi")
     if ozaki_cfg is not None:
         from .codec_algebra import crt_garner_constants
-        moduli, phase_bits, mantissa_bits, rows_tot = ozaki_cfg
-        c_p = 1 << max(0, int(phase_bits) - 1)
+        moduli, c_p, mantissa_bits, oz_rows_tot, oz_unsigned = ozaki_cfg
+        c_p = max(1, int(c_p))
         q_max_f = float((1 << max(2, min(int(mantissa_bits), 23))) - 1)
         m_prod, _, _ = crt_garner_constants(moduli)
-        slice_elems = int(rows_tot) * int(cols)
+        slice_elems = int(oz_rows_tot) * int(cols)
         sm_mx = em.add_tg_array(f"{tg_pfx}_ozmx", nsg, "float") if nsg > 1 else ""
-        (t_mx,) = em.emit_for_loop(t_init, cols, t_step, lambda col, c: (em.air_fmax(c[0], em.air_f32("fast_fabs", eval_col(col, "oz1"), pfx="oza"), "ozm"),), carried=(("mx", "float", _F32_ZERO),), pfx="ozp1")
-        safe_mx = em.air_fmax(_emit_wg_max_f32(em, t_mx, nsg, sm_mx, "ozrmx"), _f32_llvm_hex(1e-12), "oz_smx2")
+        sm_sm = em.add_tg_array(f"{tg_pfx}_ozsm", nsg, "float") if (nsg > 1 and oz_unsigned) else ""
+        def _oz_p1(col: str, c: tuple[str, ...]) -> tuple[str, ...]:
+            v = eval_col(col, "oz1")
+            mx_n = em.air_fmax(c[0], em.air_f32("fast_fabs", v, pfx="oza"), "ozm")
+            return (mx_n, em.f32_add(c[1], v, "ozs")) if oz_unsigned else (mx_n,)
+        p1_carried = (("mx", "float", _F32_ZERO), ("sm", "float", _F32_ZERO)) if oz_unsigned else (("mx", "float", _F32_ZERO),)
+        p1_res = em.emit_for_loop(t_init, cols, t_step, _oz_p1, carried=p1_carried, pfx="ozp1")
+        safe_mx = em.air_fmax(_emit_wg_max_f32(em, p1_res[0], nsg, sm_mx, "ozrmx"), _f32_llvm_hex(1e-12), "oz_smx2")
+        tot_sm = _emit_wg_sum_f32(em, p1_res[1], nsg, sm_sm, "ozrsm") if oz_unsigned else ""
         inv_sc = em.op("oz_inv", f"fdiv fast float {_f32_llvm_hex(q_max_f)}, {safe_mx}")
         rsc_eff = em.f32_mul(em.f32_mul(safe_mx, _f32_llvm_hex(1.0 / q_max_f), "oz_rsc"), _f32_llvm_hex(math.sqrt(float(m_prod))), "oz_rsce")
-        em.emit_if(em.i32_cmp("eq", "%tid" if nsg > 1 else "%lane", 0, "oz_t0"), lambda: em.store_elem_f32(scale_buf, scale_idx, rsc_eff, TensorAtom.FP32, "oz_stsc"), pfx="oz_ssc")
+        def _oz_st_sc() -> None:
+            em.store_elem_f32(scale_buf, scale_idx, rsc_eff, TensorAtom.FP32, "oz_stsc")
+            if oz_unsigned:
+                em.store_elem_f32(scale_buf, em.i64_add_const(scale_idx, oz_rows_tot, "oz_sm_i"), tot_sm, TensorAtom.FP32, "oz_stsm")
+        em.emit_if(em.i32_cmp("eq", "%tid" if nsg > 1 else "%lane", 0, "oz_t0"), _oz_st_sc, pfx="oz_ssc")
         def _oz_p2(col: str, _: tuple[str, ...]) -> None:
             off64 = em.i64_offset(rbase, col, 1, "p2_i")
             qi = em.op("p2_qi", f"fptosi float {em.air_f32('fast_rint', em.f32_mul(eval_col(col, 'oz2'), inv_sc, 'p2_s'), pfx='p2_r')} to i32")
+            q_ng = em.op("p2_qng", f"icmp slt i32 {qi}, 0")
+            q_ax = em.op("p2_qax", f"select i1 {q_ng}, i32 {em.op('p2_qnv', f'sub i32 0, {qi}')}, i32 {qi}")
+            q_u64 = em.op("p2_qu64", f"zext i32 {q_ax} to i64")
             s_idx = 0
             for mj in moduli:
                 mi, half = int(mj), int(mj) // 2
-                rem = em.op(f"p2_rm_{mi}", f"srem i32 {qi}, {mi}")
-                r1 = em.op(f"p2_r1_{mi}", f"select i1 {em.op(f'p2_gt_{mi}', f'icmp sgt i32 {rem}, {half}')}, i32 {em.op(f'p2_sub_{mi}', f'sub nsw i32 {rem}, {mi}')}, i32 {rem}")
-                r2 = em.op(f"p2_r2_{mi}", f"select i1 {em.op(f'p2_lt_{mi}', f'icmp slt i32 {r1}, {-half}')}, i32 {em.op(f'p2_add_{mi}', f'add nsw i32 {r1}, {mi}')}, i32 {r1}")
-                b8 = em.op(f"p2_b8_{mi}", f"trunc i32 {r2} to i8")
+                m_bar = (1 << 32) // mi
+                bp = em.op(f"p2_bp_{mi}", f"mul nuw i64 {q_u64}, {m_bar}")
+                bs = em.op(f"p2_bs_{mi}", f"lshr i64 {bp}, 32")
+                bq = em.op(f"p2_bq_{mi}", f"trunc i64 {bs} to i32")
+                r0 = em.op(f"p2_r0_{mi}", f"sub i32 {q_ax}, {em.op(f'p2_qm_{mi}', f'mul nuw i32 {bq}, {mi}')}")
+                ra = em.op(f"p2_ra_{mi}", f"select i1 {em.op(f'p2_ge_{mi}', f'icmp uge i32 {r0}, {mi}')}, i32 {em.op(f'p2_r1_{mi}', f'sub i32 {r0}, {mi}')}, i32 {r0}")
+                fl = em.op(f"p2_fl_{mi}", f"and i1 {q_ng}, {em.op(f'p2_nz_{mi}', f'icmp ne i32 {ra}, 0')}")
+                rm = em.op(f"p2_rm_{mi}", f"select i1 {fl}, i32 {em.op(f'p2_mr_{mi}', f'sub nuw i32 {mi}, {ra}')}, i32 {ra}")
+                rc = em.op(f"p2_rc_{mi}", f"select i1 {em.op(f'p2_gt_{mi}', f'icmp ugt i32 {rm}, {half}')}, i32 {em.op(f'p2_sub_{mi}', f'sub i32 {rm}, {mi}')}, i32 {rm}")
+                b8 = em.op(f"p2_b8_{mi}", f"trunc i32 {rc} to i8")
                 for _r in range(c_p):
                     dst_off = em.i64_add_const(off64, s_idx * slice_elems, f"p2_do_{s_idx}") if s_idx > 0 else off64
                     em.emit(f"  store i8 {b8}, i8 addrspace(1)* {em.op(f'p2_yp_{s_idx}', f'getelementptr inbounds i8, i8 addrspace(1)* {out_buf}, i64 {dst_off}')}, align 1")
@@ -1621,10 +1642,14 @@ def _emit_row_quant_or_fwht_tail(
     if do_qi8 and scale_mode == "per_row" and q_a_max == 1 and not do_fwht:
         k_span = max(1, cols - outlier_split_k)
         ti_o = em.i32_add(t_init, outlier_split_k, "t0") if outlier_split_k > 0 else t_init
-        sm_r1 = tuple(em.add_tg_array(f"{tg_pfx}_t1_{i}", nsg, "float") for i in range(2)) if nsg > 1 else ("", "")
+        sm_r1 = tuple(em.add_tg_array(f"{tg_pfx}_t1_{i}", nsg, "float") for i in range(3)) if nsg > 1 else ("", "", "")
         thr_mul_hex, neg1 = _f32_llvm_hex(deadzone_scale / float(k_span)), _f32_llvm_hex(-1.0)
-        (ab0,) = em.emit_for_loop(ti_o, cols, t_step, lambda k, c: (em.f32_add(c[0], em.air_f32("fast_fabs", _emit_deadzone_f32(em, eval_col(k, "t1"), deadzone_thresh, "td1"), pfx="ta"), "abs"),), carried=(("ab0", "float", _F32_ZERO),), pfx="tp1")
+        def _tp1(k: str, c: tuple[str, ...]) -> tuple[str, str]:
+            yv = _emit_deadzone_f32(em, eval_col(k, "t1"), deadzone_thresh, "td1")
+            return em.f32_add(c[0], em.air_f32("fast_fabs", yv, pfx="ta"), "abs"), em.f32_add(c[1], yv, "rsm")
+        ab0, sm0 = em.emit_for_loop(ti_o, cols, t_step, _tp1, carried=(("ab0", "float", _F32_ZERO), ("sm0", "float", _F32_ZERO)), pfx="tp1")
         inv_thr = em.f32_div(_F32_ONE, em.air_fmax(em.f32_mul(_emit_wg_sum_f32(em, ab0, nsg, sm_r1[0], "sa"), thr_mul_hex, "ma"), _EPS_SAFE_F32, "ts"), "it")
+        tot_sm0 = _emit_wg_sum_f32(em, sm0, nsg, sm_r1[2], "tsm") if rows_tot > 0 else ""
         if nsg > 1:
             em.barrier()
         def _tp2(k: str, c: tuple[str, ...]) -> tuple[str, str]:
@@ -1637,7 +1662,11 @@ def _emit_row_quant_or_fwht_tail(
             return em.f32_fma(c[0], yv, qf, "d0"), em.f32_add(c[1], em.air_f32("fast_fabs", qf, pfx="aq"), "c0")
         d0, c0_s = em.emit_for_loop(ti_o, cols, t_step, _tp2, carried=(("d0", "float", _F32_ZERO), ("c0", "float", _F32_ZERO)), pfx="tp2")
         sc0 = em.f32_div(_emit_wg_sum_f32(em, d0, nsg, sm_r1[0], "rd0"), em.air_fmax(_emit_wg_sum_f32(em, c0_s, nsg, sm_r1[1], "rc0"), _F32_ONE, "cn0"), "sc0")
-        em.emit_if(em.i32_cmp("eq", "%tid" if nsg > 1 else "%lane", 0, "is_t0"), lambda: em.store_elem_f32(scale_buf, scale_idx, sc0, TensorAtom.FP32, "strsc"), pfx="sr", done_lbl=ret_blk)
+        def _t_st_sc() -> None:
+            em.store_elem_f32(scale_buf, scale_idx, sc0, TensorAtom.FP32, "strsc")
+            if rows_tot > 0:
+                em.store_elem_f32(scale_buf, em.i64_add_const(scale_idx, rows_tot, "tsm_i"), tot_sm0, TensorAtom.FP32, "sttsm")
+        em.emit_if(em.i32_cmp("eq", "%tid" if nsg > 1 else "%lane", 0, "is_t0"), _t_st_sc, pfx="sr", done_lbl=ret_blk)
         return
     em.emit("  %lane2 = shl nuw i32 %lane, 1")
     if do_fwht and rad_hoist_mask is not None:
@@ -1666,35 +1695,58 @@ def _emit_row_quant_or_fwht_tail(
 
     if outlier_split_k > 0 or (do_qi8 and scale_mode == "per_row"):
         col_off = outlier_split_k
-        k_span = cols - col_off
+        k_span = max(1, cols - col_off)
+        use_rms_q = bool(do_qi8 and 2 <= q_a_max <= 15)
+        rms_alpha = 2.4 if q_a_max <= 3 else (3.1 if q_a_max <= 7 else 3.5)
         ep_fn = (lambda blk, p: _eval_pair(blk, p, unguarded=True)) if col_off > 0 else _eval_pair
         sfx_tg = f"{tg_pfx}_o" if col_off > 0 else tg_pfx
         sm_mx = em.add_tg_array(f"{sfx_tg}_mx", nsg, "float") if nsg > 1 else ""
+        sm_sm = em.add_tg_array(f"{sfx_tg}_sm", nsg, "float") if (nsg > 1 and rows_tot > 0) else ""
         sm_buf = em.add_tg_array(f"{sfx_tg}_buf", k_span, "float") if use_tg_cache else ""
         blk_init: str | int = em.i32_shl("%sg", 6, "sgb0") if nsg > 1 else 0
         if col_off > 0:
             blk_init = em.i32_add(blk_init, col_off, "osb0") if nsg > 1 else col_off
-        def _pr1(blk: str, c: tuple[str, ...]) -> tuple[str]:
+        def _pr1(blk: str, c: tuple[str, ...]) -> tuple[str, ...]:
             c0, c1, z0, z1, ok0, ok1 = ep_fn(blk, "p1")
             if use_tg_cache:
                 _emit_store_pair_opt(em, c0, c1, z0, z1, ok0, ok1, lambda col, v, p: em.tg_store_f32(sm_buf, k_span, em.zext32(em.i32_sub(col, col_off, f"{p}_l") if col_off > 0 else col, f"{p}_bi"), v, f"{p}_sb"), "st")
-            m0 = em.air_fmax(em.air_f32("fast_fabs", z0, pfx="a0"), em.air_f32("fast_fabs", z1, pfx="a1"), "m0")
             if skip_mask_block > 0:
-                _emit_warp_skip_mask_or(em, col=em.i32_sub(c0, col_off, "kmc") if col_off > 0 else c0, active_i1=em.op("kma", f"fcmp fast ogt float {m0}, {_F32_ZERO}"), km_row64=km_row64, k_span=k_span, skip_mask_block=skip_mask_block, pfx="qkm")
-            return (em.air_fmax(c[0], m0, "mx"),)
-        (mx_acc,) = em.emit_for_loop(blk_init, cols, nsg * 64, _pr1, carried=(("rmx", "float", _F32_ZERO),), pfx="pr1")
-        tot_mx = _emit_wg_max_f32(em, mx_acc, nsg, sm_mx, "pmx")
+                m0_sk = em.air_fmax(em.air_f32("fast_fabs", z0, pfx="a0s"), em.air_f32("fast_fabs", z1, pfx="a1s"), "m0s")
+                _emit_warp_skip_mask_or(em, col=em.i32_sub(c0, col_off, "kmc") if col_off > 0 else c0, active_i1=em.op("kma", f"fcmp fast ogt float {m0_sk}, {_F32_ZERO}"), km_row64=km_row64, k_span=k_span, skip_mask_block=skip_mask_block, pfx="qkm")
+            if use_rms_q:
+                st_n = em.f32_fma(em.f32_fma(c[0], z0, z0, "sq0"), z1, z1, "sq1")
+            else:
+                m0 = em.air_fmax(em.air_f32("fast_fabs", z0, pfx="a0"), em.air_f32("fast_fabs", z1, pfx="a1"), "m0")
+                st_n = em.air_fmax(c[0], m0, "mx")
+            return (st_n, em.f32_add(em.f32_add(c[1], z0, "s0"), z1, "s1")) if rows_tot > 0 else (st_n,)
+        pr1_car = (("rmx", "float", _F32_ZERO), ("rsm", "float", _F32_ZERO)) if rows_tot > 0 else (("rmx", "float", _F32_ZERO),)
+        pr1_res = em.emit_for_loop(blk_init, cols, nsg * 64, _pr1, carried=pr1_car, pfx="pr1")
+        if use_rms_q:
+            tot_sq = _emit_wg_sum_f32(em, pr1_res[0], nsg, sm_mx, "psq")
+            rms_v = em.air_f32("fast_sqrt", em.f32_mul(tot_sq, _f32_llvm_hex(1.0 / float(k_span)), "msq"), pfx="rmsv")
+            row_sc = em.air_fmax(em.f32_mul(rms_v, _f32_llvm_hex(rms_alpha / float(q_a_max)), "rsc"), _EPS_SAFE_F32, "rscs")
+        else:
+            tot_mx = _emit_wg_max_f32(em, pr1_res[0], nsg, sm_mx, "pmx")
+            row_sc = em.f32_mul(em.air_fmax(tot_mx, _EPS_SAFE_F32, "mxsafe"), _f32_llvm_hex(1.0 / float(q_a_max)), "rsc")
+        tot_rsm = _emit_wg_sum_f32(em, pr1_res[1], nsg, sm_sm, "prsm") if rows_tot > 0 else ""
         if nsg == 1 and use_tg_cache:
             em.barrier()
-        row_sc = em.f32_mul(em.air_fmax(tot_mx, _EPS_SAFE_F32, "mxsafe"), _f32_llvm_hex(1.0 / float(q_a_max)), "rsc")
         inv_sc = em.f32_div(_F32_ONE, row_sc, "irsc")
-        em.emit_if(em.i32_cmp("eq", "%tid" if nsg > 1 else "%lane", 0, "is_t0"), lambda: em.store_elem_f32(scale_buf, scale_idx, row_sc, TensorAtom.FP32, "strsc"), pfx="sr")
+        def _pr_st_sc() -> None:
+            em.store_elem_f32(scale_buf, scale_idx, row_sc, TensorAtom.FP32, "strsc")
+            if rows_tot > 0:
+                em.store_elem_f32(scale_buf, em.i64_add_const(scale_idx, rows_tot, "prsm_i"), tot_rsm, TensorAtom.FP32, "stprsm")
+        em.emit_if(em.i32_cmp("eq", "%tid" if nsg > 1 else "%lane", 0, "is_t0"), _pr_st_sc, pfx="sr")
+        qa_lo_h, qa_hi_h = _f32_llvm_hex(-float(q_a_max)), _f32_llvm_hex(float(q_a_max))
+        def _q_clamp(v: str, p: str) -> str:
+            qv = em.f32_mul(v, inv_sc, f"{p}_qs")
+            return em.op(f"{p}_qc", f"call fast float @air.fast_clamp.f32(float {qv}, float {qa_lo_h}, float {qa_hi_h}) #11") if use_rms_q else qv
         if use_tg_cache:
-            em.emit_for_loop(t_init, k_span, t_step, lambda j, _: em.store_elem_f32(out_buf, em.i64_offset(rbase, em.i32_add(j, col_off, "colj") if col_off > 0 else j, 1, "y2i"), em.f32_mul(em.tg_load_f32(sm_buf, k_span, em.zext32(j, "j64"), "lb"), inv_sc, "qv"), out_atom, "stq"), pfx="pr2", done_lbl=ret_blk)
+            em.emit_for_loop(t_init, k_span, t_step, lambda j, _: em.store_elem_f32(out_buf, em.i64_offset(rbase, em.i32_add(j, col_off, "colj") if col_off > 0 else j, 1, "y2i"), _q_clamp(em.tg_load_f32(sm_buf, k_span, em.zext32(j, "j64"), "lb"), "tg"), out_atom, "stq"), pfx="pr2", done_lbl=ret_blk)
         else:
             def _pr2(blk: str, _: tuple[str, ...]) -> None:
                 c0, c1, z0, z1, ok0, ok1 = ep_fn(blk, "p2")
-                _emit_store_pair_opt(em, c0, c1, z0, z1, ok0, ok1, lambda col, v, p: em.store_elem_f32(out_buf, em.i64_offset(rbase, col, 1, f"{p}_yq"), em.f32_mul(v, inv_sc, f"{p}_qs"), out_atom, f"{p}_sq"), "sqy")
+                _emit_store_pair_opt(em, c0, c1, z0, z1, ok0, ok1, lambda col, v, p: em.store_elem_f32(out_buf, em.i64_offset(rbase, col, 1, f"{p}_yq"), _q_clamp(v, p), out_atom, f"{p}_sq"), "sqy")
             em.emit_for_loop(blk_init, cols, nsg * 64, _pr2, pfx="pr2b", done_lbl=ret_blk)
     else:
         assert sbase is not None or not do_qi8
@@ -1718,7 +1770,7 @@ def _emit_row_transform_kernel(
     eval_col_fn: Callable[[_AirFuncEmitter, str, str, str], str] | None = None,
     eval_pair_fn: Callable[[_AirFuncEmitter, str, str, str], tuple[str, str]] | None = None,
     radix_pack2_cfg: tuple[int, bool, tuple[float, bool, TensorAtom, TensorAtom] | None] | None = None,
-    ozaki_cfg: tuple[tuple[int, ...], int, int] | None = None,
+    ozaki_cfg: tuple[tuple[int, ...], int, int, bool] | None = None,
     deadzone_thresh: float = 0.0, deadzone_scale: float = 1.0, skip_mask_block: int = 0, skip_mask_bm: int = 32,
 ) -> tuple[AirKernelSpec, str]:
     """Single unified Apple AIR row-transform transducer (per-row i8/ternary, radix-pack2, block64, Ozaki CRT)."""
@@ -1837,7 +1889,8 @@ def _emit_row_transform_kernel(
         eval_pair_vec=(lambda col, p: eval_pair_fn(em, rbase, col, p)) if eval_pair_fn is not None else None,
         ret_blk=ret_blk, tg_pfx=tg_pfx, deadzone_thresh=deadzone_thresh, deadzone_scale=deadzone_scale,
         skip_mask_block=skip_mask_block, km_row64=km_row64,
-        ozaki_cfg=(ozaki_cfg[0], ozaki_cfg[1], ozaki_cfg[2], rows) if ozaki_cfg is not None else None,
+        ozaki_cfg=(ozaki_cfg[0], ozaki_cfg[1], ozaki_cfg[2], rows, ozaki_cfg[3]) if ozaki_cfg is not None else None,
+        rows_tot=rows,
     )
     return em.finish_kernel(args, ret_blk, max_wg=max_wg)
 
@@ -1944,6 +1997,7 @@ def _lower_rms_norm_kernel(prog: TileMonoidProgram, kernel_name: str, plan: Cano
             rad_hoist_mask=((~_effective_rad_walsh_mask(plan.walsh_row)) & ((1 << 64) - 1)) if do_fwht else None,
             use_tg_cache=bool(tile_plan.use_tg_cache), eval_col=_norm_at, eval_pair_vec=None, ret_blk=ret_blk, tg_pfx="rms",
             deadzone_thresh=dz_thr, deadzone_scale=dz_sc, skip_mask_block=smb, km_row64=km_row64,
+            rows_tot=B * R,
         )
     else:
         em.emit_for_loop(t_init, D, t_step, lambda k, _: em.store_elem_f32("%Y", em.i64_offset(rbase, k, 1, "yi"), _emit_deadzone_f32(em, _norm_at(k, "n"), dz_thr, "ndz"), o_atom, "sty"), pfx="rn", done_lbl=ret_blk)
@@ -2130,7 +2184,7 @@ def _lower_repr_convert_kernel(prog: TileMonoidProgram, kernel_name: str, plan: 
         return _emit_row_transform_kernel(
             kernel_name, rows=R, cols=C, nsg=rc_nsg, args=args_oz, out_buf="%Y", scale_buf="%SY_OUT", tg_pfx="oz",
             eval_col_fn=rc_eval_one,
-            ozaki_cfg=(tuple(int(m) for m in raw_oz_mods), int(meta.get("ozaki_phase_bits", 1) or 1), int(meta.get("ozaki_mantissa_bits", 12) or 12)),
+            ozaki_cfg=(tuple(int(m) for m in raw_oz_mods), int(meta.get("ozaki_active_channels", 1) or 1), int(meta.get("ozaki_mantissa_bits", 12) or 12), bool(meta.get("ozaki_unsigned_intra_block", True))),
         )
     radix_pack, _ = _parse_streaming_ext_meta(meta, C, f"repr_convert ({prog.name!r})")
     q_a_max = max(1, min(127, int(meta.get("q_a_max", 127) or 127)))

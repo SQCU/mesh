@@ -2748,7 +2748,7 @@ def compile_to_solved_tile_graph(
             if pstream.role == "row_scale":
                 se = f"{base_edge}__row_scale"
                 scale_edge_of[base_edge] = se
-                _reg_edge(se, (s_rows,), s_rows, STD_F32_STATE, prod_id, pus)
+                _reg_edge(se, (2 * s_rows,), 2 * s_rows, STD_F32_STATE, prod_id, pus)
                 extra_outs.append(se)
             elif pstream.role == "blk64_scale":
                 se = f"{base_edge}__row_scale"
@@ -2773,8 +2773,10 @@ def compile_to_solved_tile_graph(
             seam_md += [
                 ("ozaki_moduli", tuple(int(m) for m in oz_st.moduli)),
                 ("ozaki_phase_bits", int(oz_st.phase_bits)),
+                ("ozaki_active_channels", int(oz_st.active_phase_channels)),
                 ("ozaki_mantissa_bits", int(oz_st.mantissa_bits)),
                 ("ozaki_total_slices", int(oz_st.total_slices)),
+                ("ozaki_unsigned_intra_block", bool(oz_st.unsigned_intra_block)),
             ]
         if tgt_st.has_skip_mask:
             seam_md += [("skip_mask_block", tgt_st.skip_mask_block), ("active_block_frac", tgt_st.active_block_frac)]
