@@ -259,6 +259,26 @@ def _expr_has_nonzero_const(expr: ScalarExpr) -> bool:
     return False
 
 
+def _is_pure_linear_add(expr: ScalarExpr) -> bool:
+    """True iff expr is a homogeneous linear combination using only add/sub of variables (or 0)."""
+    if isinstance(expr, ScalarVar):
+        return True
+    if isinstance(expr, ScalarConst):
+        return float(expr.value) == 0.0
+    if isinstance(expr, ScalarBinary):
+        return expr.op in ("add", "sub") and _is_pure_linear_add(expr.a) and _is_pure_linear_add(expr.b)
+    return False
+
+
+def _is_pure_order_expr(expr: ScalarExpr) -> bool:
+    """True iff expr uses only max/min of variables (positive-scale equivariant, zero shifts/selects)."""
+    if isinstance(expr, ScalarVar):
+        return True
+    if isinstance(expr, ScalarBinary):
+        return expr.op in ("max", "min") and _is_pure_order_expr(expr.a) and _is_pure_order_expr(expr.b)
+    return False
+
+
 def classify_monoid_algebra(monoid: str | MonoidCombineIR) -> MonoidAlgebraProps:
     """Derive homomorphism/scan properties structurally from ``MonoidCombineIR`` or canonical name."""
     if isinstance(monoid, MonoidCombineIR):
@@ -271,18 +291,15 @@ def classify_monoid_algebra(monoid: str | MonoidCombineIR) -> MonoidAlgebraProps
         if monoid.alg_class == ALG_C0_COMM:
             if len(monoid.combine_exprs) == 1 and isinstance(monoid.combine_exprs[0], ScalarVar) and monoid.scalar_carriers and monoid.combine_exprs[0].name == f"b_{monoid.scalar_carriers[0]}":
                 return MonoidAlgebraProps("overwrite", ALG_C0_COMM, is_overwrite=True, is_linear_scalar=True)
-            has_nz_const = any(_expr_has_nonzero_const(e) for e in monoid.combine_exprs)
-            has_arith = any(_expr_uses_binop(e, frozenset({"add", "sub", "mul", "div"})) for e in monoid.combine_exprs)
-            is_ord = any(_expr_uses_binop(e, frozenset({"max", "min"})) for e in monoid.combine_exprs)
-            if is_ord and (not has_nz_const) and (not has_arith):
+            if all(_is_pure_linear_add(e) for e in monoid.combine_exprs) and all(float(v) == 0.0 for v in monoid.identities):
+                return MonoidAlgebraProps("c0_sum", ALG_C0_COMM, is_sum_like=True, is_linear_scalar=True)
+            if all(_is_pure_order_expr(e) for e in monoid.combine_exprs) and any(_expr_uses_binop(e, frozenset({"max", "min"})) for e in monoid.combine_exprs):
                 return MonoidAlgebraProps("c0_order", ALG_C0_COMM, is_nonlinear_coord=True, is_product=False)
             is_prod = any(_expr_uses_binop(e, frozenset({"mul"})) for e in monoid.combine_exprs)
-            if is_prod or has_nz_const or (is_ord and has_arith) or any(float(v) != 0.0 for v in monoid.identities):
-                return MonoidAlgebraProps(
-                    "c0_prod" if is_prod else "c0_affine_shift", ALG_C0_COMM,
-                    is_nonlinear_coord=True, is_product=True,
-                )
-            return MonoidAlgebraProps("c0_sum", ALG_C0_COMM, is_sum_like=True, is_linear_scalar=True)
+            return MonoidAlgebraProps(
+                "c0_prod" if is_prod else "c0_nonlinear", ALG_C0_COMM,
+                is_nonlinear_coord=True, is_product=True,
+            )
         is_sm = monoid.is_standard_online_softmax()
         is_welf = monoid == WELFORD_COMBINE_IR
         return MonoidAlgebraProps(

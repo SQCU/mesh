@@ -467,7 +467,9 @@ def type_check_program(
     if "weight_frame" in meta: check_linear(meta["weight_frame"], active); checked_contracts += 1
     if "q_frame" in meta and "k_frame" in meta: check_dot(meta["q_frame"], meta["k_frame"]); checked_contracts += 1
     if "norm_frame" in meta: check_rms_norm(meta["norm_frame"]); checked_contracts += 1
-    for codec_label, c_obj in (("weight_codec", weight_codec), ("kv_codec", kv_codec)):
+    eff_weight_codec = weight_codec if weight_codec is not None else getattr(prog, "weight_codec", None)
+    eff_kv_codec = kv_codec if kv_codec is not None else getattr(prog, "kv_codec", None)
+    for codec_label, c_obj in (("weight_codec", eff_weight_codec), ("kv_codec", eff_kv_codec)):
         if c_obj is None or not hasattr(c_obj, "unwrap_transforms"):
             continue
         unw = c_obj.unwrap_transforms()
@@ -517,6 +519,11 @@ def type_check_program(
     dual_kv = getattr(prog, "dual_view_kv", None)
     if dual_kv is not None and bool(getattr(dual_kv, "apply_k_rope", False)):
         k_rope = RopeBasis("dual_view_kv", -1 if bool(getattr(dual_kv, "rope_inverse", False)) else 1)
+        if "k_frame" in meta and meta["k_frame"].basis != k_rope:
+            raise _fail(
+                f"dual_view_kv apply_k_rope=True basis mismatch: k_frame has {meta['k_frame'].basis.pretty()}, expected {k_rope.pretty()}",
+                "dual_view_kv", k_rope.pretty(), meta["k_frame"].basis.pretty(),
+            )
         if "q_frame" in meta:
             k_gauge = meta["k_frame"].gauge if "k_frame" in meta else UNIT_GAUGE_TYPE
             check_dot(meta["q_frame"], AlgebraicFrame(k_rope, k_gauge))

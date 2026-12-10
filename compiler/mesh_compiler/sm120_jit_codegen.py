@@ -1901,10 +1901,16 @@ def get_default_sm120_jit_cache() -> Sm120JitCache:
 def emit_sm120_wire_codec_kernels(wire_codec: str | CodecExpr, *, page_bytes: int = 4096, skip_fwht: bool = False) -> tuple[Sm120JitKernelSource, Sm120JitKernelSource]:
     """Emit SM120 CUDA wire-page pack & unpack kernels purely from ``CodecMicroIR`` + ``codec_page_layout``."""
     from .codec_algebra import CodecExpr as _CE, codec_expr_tag, parse_codec_expr
-    from .codec_micro_ir import codec_page_layout, emit_codec_page_pack_cuda, emit_codec_page_unpack_cuda
+    from .codec_micro_ir import _C_DTYPE, codec_page_layout, emit_codec_page_pack_cuda, emit_codec_page_unpack_cuda, lower_codec_expr
     expr = wire_codec if isinstance(wire_codec, _CE) else parse_codec_expr(str(wire_codec))
     wname = _sanitize_ident(codec_expr_tag(expr))
-    bpp = int(codec_page_layout(expr, page_bytes=page_bytes).blocks_per_page)
+    enc_micro = lower_codec_expr(expr, direction="encode", skip_fwht=skip_fwht, wire_page_mode=True)
+    playout = codec_page_layout(enc_micro, page_bytes=page_bytes)
+    bpp = int(playout.blocks_per_page)
+    smap = playout.stream_map()
+    aux_in_specs = [sp for sp in enc_micro.inputs if (not sp.is_scalar) and (sp.name not in smap)]
+    aux_params = [(f"const {_C_DTYPE[sp.dtype]}* __restrict__ p_{sp.name}", f"p_{sp.name}", "ptr") for sp in aux_in_specs]
+    aux_call_sfx = "".join(f", p_{sp.name}" for sp in aux_in_specs)
 
     def _mk(role: str, params: list[tuple[str, str, str]], dev_fn: str, out_n: str, blk_lines: list[str]) -> Sm120JitKernelSource:
         fn = f"sm120_{role}_{wname}"
@@ -1924,16 +1930,16 @@ def emit_sm120_wire_codec_kernels(wire_codec: str | CodecExpr, *, page_bytes: in
         )
 
     pk = _mk(
-        "wire_pack", [("const uint16_t* __restrict__ X", "X", "ptr"), ("uint8_t* __restrict__ PAGES", "PAGES", "ptr"), ("int32_t total_elems", "total_elems", "i32")],
+        "wire_pack", [("const uint16_t* __restrict__ X", "X", "ptr"), ("uint8_t* __restrict__ PAGES", "PAGES", "ptr"), ("int32_t total_elems", "total_elems", "i32"), *aux_params],
         emit_codec_page_pack_cuda(expr, f"sm120_wire_pack_{wname}_blk", page_bytes=page_bytes, skip_fwht=skip_fwht), "PAGES",
         ["        float a = (i0 < total_elems) ? bf16_to_f32(X[i0]) : 0.0f, bb = (i1 < total_elems) ? bf16_to_f32(X[i1]) : 0.0f;",
-         f"        sm120_wire_pack_{wname}_blk(a, bb, pg_ptr, static_cast<uint32_t>(b), static_cast<uint32_t>(lane));"],
+         f"        sm120_wire_pack_{wname}_blk(a, bb, pg_ptr, static_cast<uint32_t>(b), static_cast<uint32_t>(lane){aux_call_sfx});"],
     )
     up = _mk(
-        "wire_unpack", [("const uint8_t* __restrict__ PAGES", "PAGES", "ptr"), ("uint16_t* __restrict__ O", "O", "ptr"), ("int32_t total_elems", "total_elems", "i32")],
+        "wire_unpack", [("const uint8_t* __restrict__ PAGES", "PAGES", "ptr"), ("uint16_t* __restrict__ O", "O", "ptr"), ("int32_t total_elems", "total_elems", "i32"), *aux_params],
         emit_codec_page_unpack_cuda(expr, f"sm120_wire_unpack_{wname}_blk", page_bytes=page_bytes, skip_fwht=skip_fwht), "O",
         ["        float oa = 0.0f, ob = 0.0f;",
-         f"        sm120_wire_unpack_{wname}_blk(pg_ptr, static_cast<uint32_t>(b), static_cast<uint32_t>(lane), oa, ob);",
+         f"        sm120_wire_unpack_{wname}_blk(pg_ptr, static_cast<uint32_t>(b), static_cast<uint32_t>(lane), oa, ob{aux_call_sfx});",
          "        if (i0 < total_elems) O[i0] = f32_to_bf16_rn(oa); if (i1 < total_elems) O[i1] = f32_to_bf16_rn(ob);"],
     )
     return pk, up

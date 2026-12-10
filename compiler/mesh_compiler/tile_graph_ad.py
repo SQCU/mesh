@@ -332,8 +332,8 @@ class _ReverseModeEmitter:
         act_u = "gelu" if act_k in ("gelu", "geglu") else "silu"
         grads = self._vjp_scalar_expr(glu_expr, dy, {"x": gate, "y": up}, label=f"{act_u}_glu", active_vars={"x": nx or nwg, "y": nx or nwu})
         for tag, gr, wn, nw in (("gate", grads.get("x"), wg, nwg), ("up", grads.get("y"), wu, nwu)):
-            if gr and nx: self.accum(x, self._ct(nir.MG_OP_LINEAR_DX, "linear_dx", gr, wn, f"d_{x}_{tag}", x, (m, n), (n, k), (m, k), (m, k, n), False, False, dt, f"{tag}_dx_{x}"))
-            if gr and nw: self.accum(wn, self._ct(nir.MG_OP_LINEAR_DW, "linear_dw", gr, x, f"d_{wn}", wn, (m, n), (m, k), (n, k), (n, k, m), True, False, dt, f"{tag}_dw_{wn}"))
+            if gr and nx: self.accum(x, self._ct(nir.MG_OP_LINEAR_DX, "linear_dx", gr, wn, f"d_{x}_{tag}", x, (m, n), (n, k), (m, k), (m, k, n), False, False, dt, f"{tag}_dx_{x}", fwd_contract=fwd_ec, fwd_attrs=nd.attrs, adjoint_codec=True))
+            if gr and nw: self.accum(wn, self._ct(nir.MG_OP_LINEAR_DW, "linear_dw", gr, x, f"d_{wn}", wn, (m, n), (m, k), (n, k), (n, k, m), True, False, dt, f"{tag}_dw_{wn}", fwd_contract=fwd_ec, fwd_attrs=nd.attrs, adjoint_codec=True))
 
     def _vjp_bias_add(self, nd: IRNode) -> None:
         if (od := self._od(nd)) is None or not (inps := [x for x in nd.inputs if x]): return
@@ -470,25 +470,25 @@ class _ReverseModeEmitter:
 
     def _vjp_transfer(self, nd: IRNode) -> None:
         if (od := self._od(nd)) is None: return
-        orig_inps = [i for i in nd.inputs if i]
-        active_inps = [i for i in orig_inps if i in self.needs_grad]
+        raw_slots = list(nd.inputs)
+        active_inps = [i for i in raw_slots if i is not None and i in self.needs_grad]
         if not active_inps: return
         x0 = active_inps[0]
         d_outs = self._xfer_all(nd, od[1], x0, f"d_{x0}", x0)
         if len(d_outs) == 1:
             for inp in active_inps:
                 self.accum(inp, d_outs[0])
-        elif len(orig_inps) >= len(d_outs):
-            # Preserve positional pairing between product adjoint branches (e.g. bwd_dq, bwd_dkv)
-            # and original forward input slots, accumulating only into inputs in needs_grad.
-            for inp, g_out in zip(orig_inps, d_outs):
-                if inp in self.needs_grad:
-                    self.accum(inp, g_out)
+        elif len(raw_slots) >= len(d_outs):
+            # Preserve exact positional pairing including None slots (e.g. [None, "kv"])
+            # between product adjoint branches (bwd_dq, bwd_dkv) and forward input slots.
+            for slot_inp, g_out in zip(raw_slots, d_outs):
+                if slot_inp is not None and slot_inp in self.needs_grad:
+                    self.accum(slot_inp, g_out)
         else:
             for idx, g_out in enumerate(d_outs):
-                tgt = orig_inps[min(idx, len(orig_inps) - 1)]
-                if tgt in self.needs_grad:
-                    self.accum(tgt, g_out)
+                tgt_s = raw_slots[min(idx, len(raw_slots) - 1)]
+                if tgt_s is not None and tgt_s in self.needs_grad:
+                    self.accum(tgt_s, g_out)
 
     def _vjp_rms_norm(self, nd: IRNode, op: RowFoldOp | TransferOp) -> None:
         if (od := self._od(nd)) is None or not nd.inputs or not (x := nd.inputs[0]): return

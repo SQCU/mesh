@@ -816,7 +816,8 @@ def pass_split_reduction_axis(prog: TileMonoidProgram, splits: int, *, axis: str
     from .algebra import ONLINE_LSE_COMBINE_IR, classify_monoid_algebra
     mp = classify_monoid_algebra(cir if cir is not None else mk)
     if mp.is_sum_like and len(mon.carrier_names) <= 1:
-        s2_in, s1_out = (t := fp32("PARTIAL", (B, ns, M, N)),), t
+        sum_sh = tuple(int(d) for d in mon.carrier_shapes[0]) if (mon.carrier_shapes and len(mon.carrier_shapes) == 1) else (M, N)
+        s2_in, s1_out = (t := fp32("PARTIAL", (B, ns, *sum_sh)),), t
     elif mp.is_online_softmax:
         s1_out = fp32("PARTIAL_O", (B, ns, M, int(om.get("D_v", N)))); s2_in = (s1_out, fp32("PARTIAL_LSE", (B, ns, M)))
     elif cir is not None and cir == ONLINE_LSE_COMBINE_IR:

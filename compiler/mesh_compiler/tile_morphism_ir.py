@@ -342,22 +342,59 @@ def compose_tile_morphisms(f1: TileMorphism, f2: TileMorphism, *, name: str | No
         if s1.frame != s2.frame or s1.codec != s2.codec or s1.layout != s2.layout or s1.numerics_tag != s2.numerics_tag:
             raise TileMorphismError(f"TileFiberState mismatch at seam key {key!r}: {s1} vs {s2}")
 
-    # Preserve internal producer keys; alpha-rename any private f2 key colliding with f1 fibers, inputs, reads, OR effect keys
-    merged_fibers: dict[Key, Fiber[Any]] = dict(f1.fibers)
+    # Preserve internal producer keys; alpha-rename private f1 keys colliding with f2 outputs,
+    # and alpha-rename private f2 keys colliding with f1 fibers, inputs, internal_keys, reads, OR effect keys.
     seam_keys = set(f1.cod.all_keys())
+    f1_dom_keys = set(f1.dom.all_keys())
+    f2_cod_keys = set(f2.cod.all_keys())
     f1_eff_keys = f1.effects.reads | f1.effects.writes | f1.effects.mutates
     f2_eff_keys = f2.effects.reads | f2.effects.writes | f2.effects.mutates
-    f1_occupied = (
-        set(merged_fibers)
-        | set(f1.dom.all_keys())
+    f1_raw_occupied = (
+        set(f1.fibers)
+        | f1_dom_keys
         | set(f1.internal_keys)
         | {r for fib in f1.fibers.values() for r in fib.read_keys()}
         | f1_eff_keys
     )
-    f2_cod_keys = set(f2.cod.all_keys())
-    rename_f2: dict[Key, Key] = {}
-    used_versions = {k[0] for k in (f1_occupied | f2_eff_keys)} | {k[0] for k in f2.fibers} | {k[0] for k in f2.internal_keys}
+    used_versions = (
+        {k[0] for k in (f1_raw_occupied | f2_eff_keys | f2_cod_keys)}
+        | {k[0] for k in f2.fibers}
+        | {k[0] for k in f2.internal_keys}
+    )
     next_ver = (max(used_versions) + 1) if used_versions else 1
+    rename_f1: dict[Key, Key] = {}
+    for k in f2_cod_keys:
+        if k in f1_raw_occupied:
+            if k in f1_dom_keys or k in seam_keys:
+                raise TileMorphismError(f"Output key collision {k!r} in composition {f1.name!r} -> {f2.name!r}")
+            new_k1: Key = (next_ver, k[1], k[2])
+            next_ver += 1
+            rename_f1[k] = new_k1
+
+    def _remap_f1(k: Key) -> Key:
+        return rename_f1.get(k, k)
+
+    merged_fibers: dict[Key, Fiber[Any]] = {}
+    for k, fib in f1.fibers.items():
+        rk = _remap_f1(k)
+        new_terms = tuple(replace(t, reads=tuple(_remap_f1(r) for r in t.reads)) for t in fib.terms)
+        merged_fibers[rk] = replace(fib, terms=new_terms)
+    f1_eff = RegionEffects(
+        reads=frozenset(_remap_f1(k) for k in f1.effects.reads),
+        writes=frozenset(_remap_f1(k) for k in f1.effects.writes),
+        mutates=frozenset(_remap_f1(k) for k in f1.effects.mutates),
+        external_tokens=f1.effects.external_tokens,
+    )
+    f1_internal_remapped = tuple(_remap_f1(k) for k in f1.internal_keys)
+    f1_eff_remapped = f1_eff.reads | f1_eff.writes | f1_eff.mutates
+    f1_occupied = (
+        set(merged_fibers)
+        | f1_dom_keys
+        | set(f1_internal_remapped)
+        | {r for fib in merged_fibers.values() for r in fib.read_keys()}
+        | f1_eff_remapped
+    )
+    rename_f2: dict[Key, Key] = {}
     for k in dict.fromkeys((*f2.fibers.keys(), *f2.internal_keys)):
         if k in f1_occupied:
             if k in f2_cod_keys:
@@ -382,14 +419,14 @@ def compose_tile_morphisms(f1: TileMorphism, f2: TileMorphism, *, name: str | No
         mutates=frozenset(_remap_key(k) for k in f2.effects.mutates),
         external_tokens=f2.effects.external_tokens,
     )
-    internal = tuple(dict.fromkeys((*f1.internal_keys, *seam_keys, *(_remap_key(k) for k in f2.internal_keys))))
+    internal = tuple(dict.fromkeys((*f1_internal_remapped, *seam_keys, *(_remap_key(k) for k in f2.internal_keys))))
     return TileMorphism(
         name=name or f"({f2.name} o {f1.name})",
         dom=f1.dom,
         cod=f2.cod,
         fibers=merged_fibers,
         internal_keys=internal,
-        effects=f1.effects.compose(f2_eff),
+        effects=f1_eff.compose(f2_eff),
     )
 
 
@@ -481,6 +518,12 @@ def verify_scheduled_tile_morphism(sched: ScheduledTileMorphism) -> None:
                     f"({hop.wire_codec.label()} vs {classify_monoid_algebra(fib_mon_ir).canonical_name})"
                 )
         for fv in rhg.fold_vertices:
+            if fib_mon_ir is not None and fv.monoid.combine_ir != fib_mon_ir:
+                raise TileMorphismError(
+                    f"Fold vertex at {fv.locus} for {key!r} declares monoid "
+                    f"{classify_monoid_algebra(fv.monoid.combine_ir).canonical_name!r} "
+                    f"mismatched with fiber monoid {classify_monoid_algebra(fib_mon_ir).canonical_name!r}"
+                )
             if not fv.monoid.is_associative:
                 raise TileMorphismError(f"Non-associative fold vertex at {fv.locus} for {key!r} is illegal")
             if not is_homomorphic_for_monoid(fv.state.codec, fv.monoid.combine_ir):

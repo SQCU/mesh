@@ -173,13 +173,13 @@ def _solve_mckp_exact_dp(
     byte_cap: float,
     *,
     max_total_kl: float | None = None,
-    max_states: int = 4096,
+    max_states: int = 65536,
 ) -> tuple[list[int], float, float] | None:
     """Exact Pareto-pruned Multiple-Choice Knapsack DP over (total_bytes, weighted_kl).
 
     Maintains the exact nondominated (bytes, kl) frontier across layers 0..L-1 subject to
     bytes <= byte_cap + 1e-6. When state count exceeds ``max_states``, falls back to
-    monotonic bucket thinning while preserving endpoints and exact feasibility checks.
+    monotonic bucket thinning while preserving both exact min-byte and min-KL endpoints.
     """
     n_l = len(frontiers)
     if n_l == 0:
@@ -210,15 +210,16 @@ def _solve_mckp_exact_dp(
                 pruned.append(st)
                 best_kl = st[1]
         if len(pruned) > max_states:
-            b_lo, b_hi = pruned[0][0], pruned[-1][0]
+            first_st, last_st = pruned[0], pruned[-1]
+            b_lo, b_hi = first_st[0], last_st[0]
             span = max(b_hi - b_lo, 1e-9)
             buckets: dict[int, tuple[float, float, tuple[int, ...]]] = {}
-            for st in pruned:
-                bidx = int((st[0] - b_lo) / span * (max_states - 1))
+            for st in pruned[1:-1]:
+                bidx = int((st[0] - b_lo) / span * max(1, max_states - 3))
                 prev = buckets.get(bidx)
                 if prev is None or st[1] < prev[1] - 1e-15 or (abs(st[1] - prev[1]) <= 1e-15 and st[0] < prev[0]):
                     buckets[bidx] = st
-            thinned = sorted(buckets.values(), key=lambda t: (t[0], t[1]))
+            thinned = sorted([first_st, *buckets.values(), last_st], key=lambda t: (t[0], t[1]))
             pruned = []
             best_kl = math.inf
             for st in thinned:

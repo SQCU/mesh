@@ -180,7 +180,9 @@ class FabricCodecCostModel:
             cluster=self.fabric if isinstance(self.fabric, ClusterGraph) else None,
             fabric=None if isinstance(self.fabric, ClusterGraph) else self.fabric,
             transport_profile=self.transport_profile,
+            node=self.node_arch,
             default_world_size=self.default_world_size,
+            link_bw_hint_gbs=self.default_bw_gbs,
             fallback_bw_gbs=self.default_bw_gbs,
             fallback_alpha_us=self.default_alpha_us,
             context="FabricCodecCostModel",
@@ -508,9 +510,11 @@ class EGraphCanonicalizationReport:
     nodes_removed: int
     rewrites_applied: int
     graph: Any = field(default=None, compare=False, hash=False, repr=False)
+    extracted_root_ops: tuple[tuple[str, str, float], ...] = ()
+    witnesses: tuple[EquivalenceWitness, ...] = ()
 
     def to_summary_dict(self) -> dict[str, Any]:
-        return {"cancelled_ortho_pairs": [list(p) for p in self.cancelled_ortho_pairs], "shared_norm_gauge_groups": [{"norm_node_id": n, "consumers": list(c)} for n, c in self.shared_norm_gauge_groups], "collective_commutation_decisions": [{"node_id": n, "stays_in_hadamard_on_wire": bool(s), "reason": r} for n, s, r in self.collective_commutation_decisions], "nodes_removed": int(self.nodes_removed), "rewrites_applied": int(self.rewrites_applied)}
+        return {"cancelled_ortho_pairs": [list(p) for p in self.cancelled_ortho_pairs], "shared_norm_gauge_groups": [{"norm_node_id": n, "consumers": list(c)} for n, c in self.shared_norm_gauge_groups], "collective_commutation_decisions": [{"node_id": n, "stays_in_hadamard_on_wire": bool(s), "reason": r} for n, s, r in self.collective_commutation_decisions], "nodes_removed": int(self.nodes_removed), "rewrites_applied": int(self.rewrites_applied), "extracted_root_ops": [{"value": v, "op": o, "cost": round(float(c), 4)} for v, o, c in self.extracted_root_ops], "witness_count": len(self.witnesses)}
 
 
 def _ir_node_id(node: Any, idx: int) -> str:
@@ -531,19 +535,70 @@ def _extract_repr_convert_spec(node: Any) -> tuple[str, str, str, str, str, str]
     return (sb, db, op.src_codomain, op.dst_codomain, op.src_gauge, op.dst_gauge) if sb else None
 
 
-def _egraph_proves_fwht_involution(sb_a: str, db_a: str, sb_b: str, db_b: str) -> bool:
-    if sb_a == db_a or db_a != sb_b or db_b != sb_a or {sb_a, db_a} != {"identity", "fwht64"}: return False
-    eg = EGraph(); x = eg.add(ENode("x"))
-    b = eg.add(ENode("ifwht64" if db_b == "identity" else "fwht64", (eg.add(ENode("fwht64" if db_a == "fwht64" else "ifwht64", (x,))),)))
-    eg.saturate_weak_bisim(max_iters=2)
-    return eg.find(b) == eg.find(x)
+def mesh_ir_to_egraph(
+    nodes: Sequence[Any],
+) -> tuple[EGraph, dict[str, int], dict[int, int]]:
+    """Ingest a full MeshIRGraph node sequence into a single EGraph for global saturation & extraction."""
+    eg = EGraph()
+    val_eid: dict[str, int] = {}
+    node_eid: dict[int, int] = {}
 
+    def _get_val(nm: str) -> int:
+        if nm not in val_eid:
+            val_eid[nm] = eg.add(ENode("input", (), (("name", nm),)))
+        return val_eid[nm]
 
-def _egraph_proves_uniform_factor_commute() -> bool:
-    eg = EGraph(); w, x = eg.add(ENode("w")), eg.add(ENode("x"))
-    r = eg.add(ENode("contract", (w, eg.add(ENode("lifted_norm", (x,), tile_op=RowFoldOp(combine=RMS_SQ_SUM_COMBINE_IR)))), tile_op=ContractOp()))
-    eg.saturate_weak_bisim(max_iters=3)
-    return any(nd.op == "scale_factor" for nd in eg._cls(r))
+    for idx, nd in enumerate(nodes):
+        inps = [nm for nm in (getattr(nd, "inputs", ()) or ()) if nm is not None]
+        outs = [nm for nm in (getattr(nd, "outputs", ()) or ()) if nm is not None]
+        ad = getattr(nd, "attrs", None) or {}
+        op = getattr(nd, "op", None)
+        ch = tuple(_get_val(nm) for nm in inps)
+        eid: int
+        if isinstance(op, FrameCastOp) and len(ch) >= 1:
+            sb, db = _norm_basis_tag(op.src_basis), _norm_basis_tag(op.dst_basis)
+            if op.is_rope:
+                en_op = "rope_inv" if bool(getattr(op, "rope_inverse", False)) else "rope"
+                pay: tuple[tuple[str, Any], ...] = (("theta_id", str(ad.get("theta_id", "default"))),)
+            elif (
+                sb != db
+                and {sb, db} == {"identity", "fwht64"}
+                and op.src_codomain == op.dst_codomain
+                and op.src_gauge == op.dst_gauge
+            ):
+                en_op = "fwht64" if db == "fwht64" else "ifwht64"
+                pay = (
+                    ("axis", int(ad.get("axis", -1))),
+                    ("walsh_row", int(ad.get("walsh_row", 0))),
+                    ("rad_sign_mask", int(ad.get("rad_sign_mask", 0))),
+                )
+            else:
+                en_op = "frame_cast"
+                pay = (("src_basis", sb), ("dst_basis", db), ("src_codomain", op.src_codomain), ("dst_codomain", op.dst_codomain), ("src_gauge", op.src_gauge), ("dst_gauge", op.dst_gauge))
+            eid = eg.add(ENode(en_op, (ch[0],), pay, op))
+        elif isinstance(op, RowFoldOp) and op.is_norm and len(ch) >= 1:
+            has_nonunif = bool(ad.get("has_nonuniform_gamma", False))
+            eid = eg.add(ENode("lifted_norm", (ch[0],), (("has_nonuniform_gamma", has_nonunif),), op))
+        elif isinstance(op, ContractOp) and len(ch) >= 2:
+            # EGraph contract convention is (weight, activation) so factor_commute matches ch[1]=lifted_norm(x)
+            eid = eg.add(ENode("contract", (ch[1], ch[0]), (("node_idx", idx),), op))
+        elif isinstance(op, TransferOp) and len(ch) >= 1:
+            ck = _COLL_KIND_ALIASES.get(str(op.collective_kind or "").strip().lower(), "p2p")
+            mk = str(ad.get("monoid_kind", ad.get("monoid", "c0_add"))).strip().lower()
+            en_op = "allreduce_sum" if (ck == "all_reduce" and mk in ("c0_add", "c0_sum", "sum", "add")) else (
+                "reducescatter_sum" if (ck == "reduce_scatter" and mk in ("c0_add", "c0_sum", "sum", "add")) else ck.replace("_", "")
+            )
+            pay_t = (("monoid_kind", mk), ("group", str(ad.get("group", "tp"))))
+            eid = eg.add(ENode(en_op, (ch[0],), pay_t, op))
+        else:
+            op_tag = str(ad.get("op_kind") or (type(op).__name__ if op is not None else "op"))
+            eid = eg.add(ENode(op_tag, ch, (("node_idx", idx),), op))
+        node_eid[idx] = eid
+        if outs:
+            val_eid[outs[0]] = eid
+            for oi, onm in enumerate(outs[1:], 1):
+                val_eid[onm] = eg.add(ENode("proj", (eid,), (("out_idx", oi),)))
+    return eg, val_eid, node_eid
 
 
 def _has_non_cancellable_effects(nd: Any) -> bool:
@@ -583,7 +638,14 @@ def _remap_dead_ledger_keys(ledger: Any, dead_to_live: Mapping[str, str], *, rea
     return cur
 
 
-def canonicalize_graph_via_egraph(ir_graph: Any) -> EGraphCanonicalizationReport:
+def canonicalize_graph_via_egraph(
+    ir_graph: Any,
+    *,
+    node: NodeArch | None = None,
+    fabric: Any = None,
+    transport_profile: TransportProfile | None = None,
+    cost_model: FabricCodecCostModel | None = None,
+) -> EGraphCanonicalizationReport:
     from . import numerics_ir as nir
     nodes = [_clone_ir_node(nd, nir) for nd in (getattr(ir_graph, "nodes", ()) or ())]
     raw_values = getattr(ir_graph, "values", None)
@@ -594,8 +656,12 @@ def canonicalize_graph_via_egraph(ir_graph: Any) -> EGraphCanonicalizationReport
     edge_repl: dict[str, str] = {}
     n_rem = n_rew = 0
     changed = True
+    # Global whole-graph EGraph ingestion + saturation: proves multi-hop ortho/gauge/factor
+    # equivalences in one shared e-graph instead of throwaway 3-node toy e-graphs.
     while changed:
         changed = False
+        eg_pass, val_eids, _node_eids = mesh_ir_to_egraph(nodes)
+        eg_pass.saturate_weak_bisim(max_iters=4)
         prod = {nm: i for i, nd in enumerate(nodes) for nm in (getattr(nd, "outputs", ()) or ()) if nm is not None}
         uses: dict[str, int] = {}
         for nd in nodes:
@@ -608,8 +674,12 @@ def canonicalize_graph_via_egraph(ir_graph: Any) -> EGraphCanonicalizationReport
             if ia is None or ia == ib or any(v in values_d and bool(getattr(values_d[v], "is_persistent", False)) for v in (outb[0],)) or _has_non_cancellable_effects(nd_b): continue
             mid_single_use = (uses.get(inb[0], 0) == 1) and not (inb[0] in values_d and bool(getattr(values_d[inb[0]], "is_persistent", False))) and not _has_non_cancellable_effects(nodes[ia])
             sa, ina = _extract_repr_convert_spec(nodes[ia]), getattr(nodes[ia], "inputs", ()) or ()
-            if sa is None or not ina or ina[0] is None or not (sa[2] == sa[3] == sb[2] == sb[3] and sa[4] == sa[5] == sb[4] == sb[5] and _egraph_proves_fwht_involution(sa[0], sa[1], sb[0], sb[1])): continue
+            if sa is None or not ina or ina[0] is None: continue
             src_nm, mid_nm, dst_nm = ina[0], inb[0], outb[0]
+            if not (sa[2] == sa[3] == sb[2] == sb[3] and sa[4] == sa[5] == sb[4] == sb[5]):
+                continue
+            if src_nm not in val_eids or dst_nm not in val_eids or eg_pass.find(val_eids[dst_nm]) != eg_pass.find(val_eids[src_nm]):
+                continue
             drop_idxs = {ia, ib} if mid_single_use else {ib}
             for ic, nd_c in enumerate(nodes):
                 if ic not in drop_idxs:
@@ -642,28 +712,62 @@ def canonicalize_graph_via_egraph(ir_graph: Any) -> EGraphCanonicalizationReport
                 if dv in cer: cer.setdefault(tgt, cer.pop(dv))
             meta_d["coded_edge_reps"] = cer
         ledger = _remap_dead_ledger_keys(ledger, dead_to_live, reason="egraph_cancel_ortho_pair")
+    # Saturate & extract the canonicalized whole-graph EGraph once with FabricCodecCostModel (when hardware context is available)
+    eg_final, final_val_eids, final_node_eids = mesh_ir_to_egraph(nodes)
+    eg_final.saturate_weak_bisim(max_iters=4)
+    eff_cm = cost_model
+    if eff_cm is None and (node is not None or fabric is not None or transport_profile is not None):
+        def_bw = max(1.0, float(node.total_dram_bw_gbs)) if (node is not None and fabric is None and transport_profile is None) else None
+        def_alpha = float(node.launch_alpha_us) if (node is not None and fabric is None and transport_profile is None) else None
+        eff_cm = FabricCodecCostModel(fabric=fabric, node_arch=node, transport_profile=transport_profile, default_bw_gbs=def_bw, default_alpha_us=def_alpha)
+    all_consumed = {nm for nd in nodes for nm in (getattr(nd, "inputs", ()) or ()) if nm is not None}
+    root_vals = [nm for nd in nodes for nm in (getattr(nd, "outputs", ()) or ()) if nm is not None and nm not in all_consumed]
+    extracted_roots: list[tuple[str, str, float]] = []
+    all_witnesses: list[EquivalenceWitness] = []
+    seen_w: set[EquivalenceWitness] = set()
+    for rnm in root_vals:
+        if rnm in final_val_eids:
+            if eff_cm is not None:
+                rcost, rtree, rws = eg_final.extract_with_model(final_val_eids[rnm], eff_cm)
+                extracted_roots.append((rnm, rtree.op, float(rcost)))
+                for w in rws:
+                    if w not in seen_w:
+                        seen_w.add(w); all_witnesses.append(w)
+            else:
+                rcost, rnd = eg_final.extract(final_val_eids[rnm])
+                extracted_roots.append((rnm, rnd.op, float(rcost)))
+                for w in eg_final.witnesses:
+                    if w not in seen_w:
+                        seen_w.add(w); all_witnesses.append(w)
+
     nids, shared_g, comm_dec = [_ir_node_id(nd, i) for i, nd in enumerate(nodes)], [], []
     node_ops = [nd.op for nd in nodes]
     for i, nd in enumerate(nodes):
         ad, outs, op = getattr(nd, "attrs", None) or {}, getattr(nd, "outputs", ()) or (), node_ops[i]
         if isinstance(op, RowFoldOp) and op.is_norm and outs and outs[0] is not None:
-            cons = [nids[ci] for ci, cn in enumerate(nodes) if ci != i and outs[0] in (getattr(cn, "inputs", ()) or ()) and isinstance(node_ops[ci], ContractOp)]
+            cons_pairs = [(ci, nids[ci]) for ci, cn in enumerate(nodes) if ci != i and outs[0] in (getattr(cn, "inputs", ()) or ()) and isinstance(node_ops[ci], ContractOp)]
+            cons = [cid_s for _, cid_s in cons_pairs]
             if len(cons) >= 2:
                 shared_g.append((nids[i], tuple(cons))); n_rew += 1
                 if isinstance(getattr(nd, "attrs", None), dict): nd.attrs["egraph_shared_gauge_group"] = tuple(cons)
-            if cons and _egraph_proves_uniform_factor_commute() and isinstance(getattr(nd, "attrs", None), dict):
-                nd.attrs["egraph_uniform_factor_commutable"] = tuple(cons)
+            # Query actual saturated consumer contract e-classes for scale_factor commutation
+            comm_cons = tuple(
+                cid_s for ci, cid_s in cons_pairs
+                if ci in final_node_eids and any(en.op == "scale_factor" for en in eg_final._cls(final_node_eids[ci]))
+            )
+            if comm_cons and isinstance(getattr(nd, "attrs", None), dict):
+                nd.attrs["egraph_uniform_factor_commutable"] = comm_cons
         if isinstance(op, TransferOp):
             ck = _COLL_KIND_ALIASES.get(str(op.collective_kind or "").strip().lower(), "p2p")
             mk = str(ad.get("monoid_kind", ad.get("monoid", "c0_add"))).strip().lower()
             stays = ck in ("all_gather", "all_to_all", "p2p") or _fold_monoid_is_fwht_homomorphic(ENode("fold_monoid", (), (("monoid_kind", mk),)))[0]
             if isinstance(getattr(nd, "attrs", None), dict): nd.attrs["egraph_wire_hadamard_legal"] = stays
             comm_dec.append((nids[i], stays, f"{ck}_hadamard_homomorphic({mk})" if stays else f"{ck}_non_homomorphic_monoid:{mk}")); n_rew += int(stays)
-    summary_rep = EGraphCanonicalizationReport(tuple(cancelled), tuple(shared_g), tuple(comm_dec), n_rem, n_rew)
+    summary_rep = EGraphCanonicalizationReport(tuple(cancelled), tuple(shared_g), tuple(comm_dec), n_rem, n_rew, extracted_root_ops=tuple(extracted_roots), witnesses=tuple(all_witnesses))
     meta_d["egraph_canonicalization"] = summary_rep.to_summary_dict()
     if n_rew > 0: pass_log.append(f"egraph_canonicalize(ortho_pairs={len(cancelled)},shared_norms={len(shared_g)},wire_had={sum(1 for _, s, _ in comm_dec if s)})")
     derived = ir_graph.derive(nodes=nodes, values=values_d, pass_log=pass_log, metadata=meta_d, solver_ledger=ledger, pass_name="canonicalize_graph_via_egraph") if hasattr(ir_graph, "derive") else None
-    return EGraphCanonicalizationReport(tuple(cancelled), tuple(shared_g), tuple(comm_dec), n_rem, n_rew, graph=derived)
+    return EGraphCanonicalizationReport(tuple(cancelled), tuple(shared_g), tuple(comm_dec), n_rem, n_rew, graph=derived, extracted_root_ops=tuple(extracted_roots), witnesses=tuple(all_witnesses))
 
 
 def _is_fusible_contract_node(nd: Any) -> bool:

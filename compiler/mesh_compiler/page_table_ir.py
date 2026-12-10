@@ -17,6 +17,31 @@ def _steps_overlap(a0: int, a1: int, b0: int, b1: int) -> bool:
     return int(a0) <= int(b1) and int(b0) <= int(a1)
 
 
+def build_happens_before_closure(
+    n_steps: int,
+    edges: Sequence[tuple[int, int]],
+) -> dict[int, frozenset[int]]:
+    """Compute exact strict transitive happens-before closure {u: frozenset(v | u ->+ v)}."""
+    adj: dict[int, set[int]] = {i: set() for i in range(max(0, int(n_steps)))}
+    for u, v in edges:
+        ui, vi = int(u), int(v)
+        if ui != vi:
+            adj.setdefault(ui, set()).add(vi)
+            adj.setdefault(vi, set())
+    closure: dict[int, set[int]] = {u: set() for u in adj}
+    for u in adj:
+        stack = list(adj[u])
+        seen: set[int] = set()
+        while stack:
+            cur = stack.pop()
+            if cur in seen:
+                continue
+            seen.add(cur)
+            stack.extend(adj.get(cur, ()))
+        closure[u] = seen
+    return {u: frozenset(vs) for u, vs in closure.items()}
+
+
 def _lifetimes_interfere(
     a: BufferLifetime,
     b: BufferLifetime,
@@ -25,8 +50,10 @@ def _lifetimes_interfere(
     """Exact lifetime interference: total-order interval overlap OR partial-order non-ordering."""
     if happens_before is None:
         return _steps_overlap(a.def_step, a.last_use_step, b.def_step, b.last_use_step)
-    a_before_b = int(b.def_step) in happens_before.get(int(a.last_use_step), frozenset())
-    b_before_a = int(a.def_step) in happens_before.get(int(b.last_use_step), frozenset())
+    a_steps = (int(a.def_step), *a.effective_use_steps())
+    b_steps = (int(b.def_step), *b.effective_use_steps())
+    a_before_b = all(int(b.def_step) in happens_before.get(s, frozenset()) for s in a_steps)
+    b_before_a = all(int(a.def_step) in happens_before.get(s, frozenset()) for s in b_steps)
     return not (a_before_b or b_before_a)
 
 
@@ -50,11 +77,17 @@ class BufferLifetime:
     pinned: bool = False
     is_checkpoint: bool = False
     remat_cost_us: float = 0.0
+    use_steps: tuple[int, ...] = ()
 
     def __post_init__(self) -> None:
         if not self.buf_id or int(self.align_bytes) < 1 or int(self.last_use_step) < int(self.def_step):
             raise ValueError(f"Invalid BufferLifetime {self.buf_id!r}")
+        if self.use_steps and any(int(u) < int(self.def_step) for u in self.use_steps):
+            raise ValueError(f"BufferLifetime {self.buf_id!r} has use_step before def_step={self.def_step}")
         _nonneg("BufferLifetime.size_bytes", self.size_bytes)
+
+    def effective_use_steps(self) -> tuple[int, ...]:
+        return tuple(int(u) for u in self.use_steps) if self.use_steps else (int(self.last_use_step),)
 
     @property
     def aligned_size_bytes(self) -> int:
@@ -368,6 +401,7 @@ def pack_cooperative_page_table(
     max_total_bytes: int | None = None,
     retire_guard_waves: int = 1,
     happens_before: Mapping[int, frozenset[int]] | None = None,
+    strict_budget: bool = False,
 ) -> CooperativePageTablePlan:
     page_sz = int(page_bytes)
     if page_sz < 256 or len({p.program_id for p in programs}) != len(programs):
@@ -400,7 +434,8 @@ def pack_cooperative_page_table(
             if gid in b_orig:
                 raise ValueError(f"Duplicate buffer {gid!r}")
             b_orig[gid] = (prog.program_id, b.buf_id)
-            g_bufs.append(replace(b, buf_id=gid, def_step=ps + int(b.def_step), last_use_step=ps + int(b.last_use_step)))
+            shifted_uses = tuple(ps + int(u) for u in b.use_steps) if b.use_steps else ()
+            g_bufs.append(replace(b, buf_id=gid, def_step=ps + int(b.def_step), last_use_step=ps + int(b.last_use_step), use_steps=shifted_uses))
         for s in prog.slab_lifetimes:
             sh = replace(s, slab_id=f"{prog.program_id}::{s.slab_id}", publish_wave=ps + int(s.publish_wave), max_peer_retire_wave=ps + int(s.max_peer_retire_wave))
             if sh.slab_id in s_by_id:
@@ -408,19 +443,36 @@ def pack_cooperative_page_table(
             g_slabs.append(sh)
             s_by_id[sh.slab_id] = sh
     unaliased = sum(b.aligned_size_bytes for b in g_bufs)
-    slab_assigns, n_phys, hor = _allocate_wave_slabs(g_slabs, retire_guard_waves=retire_guard_waves)
-    s_end = max((int(off) + max(256, _align_up(s_by_id[sid].size_bytes, 256)) for sid, (_pidx, off, _hor) in slab_assigns.items()), default=0)
-    s_aligned = _align_up(s_end, page_sz) if s_end > 0 else 0
-    active, remat = list(g_bufs), list[str]()
-    buf_assigns, peak = _allocate_compute_buffers(active, happens_before=happens_before)
-    max_act_b = max(0, int(max_total_bytes) - p_bytes - s_aligned) if max_total_bytes is not None else None
+    guard = max(0, int(retire_guard_waves))
+    # Joint spacetime arena: lower wave slabs as pinned BufferLifetimes so non-overlapping
+    # compute buffers and transport slabs share arena offsets inside max_total_bytes.
+    slab_prefix = "__wave_slab__::"
+    slab_lts: list[BufferLifetime] = []
+    for s in g_slabs:
+        pub = int(s.publish_wave)
+        ret = int(s.max_peer_retire_wave)
+        end_w = max(pub, ret + guard - 1) if guard > 0 else max(pub, ret)
+        slab_lts.append(BufferLifetime(f"{slab_prefix}{s.slab_id}", max(256, _align_up(s.size_bytes, 256)), pub, end_w, 256, pinned=True))
+    all_joint = list(g_bufs) + slab_lts
+    active, remat = list(all_joint), list[str]()
+    joint_assigns, peak = _allocate_compute_buffers(active, happens_before=happens_before)
+    max_act_b = max(0, int(max_total_bytes) - p_bytes) if max_total_bytes is not None else None
     if max_act_b is not None:
-        while (_align_up(peak, page_sz) if peak > 0 else 0) > max_act_b and (victim := _select_remat_victim(active, buf_assigns, peak)) is not None:
+        while (_align_up(peak, page_sz) if peak > 0 else 0) > max_act_b and (victim := _select_remat_victim(active, joint_assigns, peak)) is not None:
             remat.append(victim.buf_id)
             active = [b for b in active if b.buf_id != victim.buf_id]
-            buf_assigns, peak = _allocate_compute_buffers(active, happens_before=happens_before)
+            joint_assigns, peak = _allocate_compute_buffers(active, happens_before=happens_before)
+    buf_assigns = {bid: v for bid, v in joint_assigns.items() if not bid.startswith(slab_prefix)}
+    slab_off_to_idx: dict[int, int] = {}
+    slab_assigns: dict[str, tuple[int, int, int]] = {}
+    for s in g_slabs:
+        soff, _ssz = joint_assigns[f"{slab_prefix}{s.slab_id}"]
+        pidx = slab_off_to_idx.setdefault(int(soff), len(slab_off_to_idx))
+        slab_assigns[s.slab_id] = (pidx, int(soff), int(s.max_peer_retire_wave) + guard)
+    n_phys = len(slab_off_to_idx)
+    hor = max((int(s.max_peer_retire_wave) + guard - int(s.publish_wave) for s in g_slabs), default=0)
     ok, viols = _verify_page_table_packing(
-        buf_assigns, peak, g_bufs, set(remat), slab_assigns, n_phys, g_slabs,
+        joint_assigns, peak, all_joint, set(remat), slab_assigns, n_phys, g_slabs,
         retire_guard_waves=retire_guard_waves, happens_before=happens_before,
     )
     if not ok:
@@ -430,11 +482,13 @@ def pack_cooperative_page_table(
         pid, orig = b_orig[gid]
         pb_offs[pid][orig] = p_bytes + int(off)
     t_peak = _align_up(peak, page_sz) if peak > 0 else 0
-    s_base = p_bytes + t_peak
-    s_offs = {sid: s_base + int(off) for sid, (_pidx, off, _hor) in slab_assigns.items()}
+    total_pt = p_bytes + t_peak
+    if strict_budget and max_total_bytes is not None and total_pt > int(max_total_bytes):
+        raise ValueError(f"CooperativePageTablePlan exceeded max_total_bytes ({total_pt} > {int(max_total_bytes)})")
+    s_offs = {sid: p_bytes + int(off) for sid, (_pidx, off, _hor) in slab_assigns.items()}
     ratio = 1.0 if (unaliased == 0 and t_peak == 0) else float(unaliased) / float(max(1, t_peak))
     remat_out = tuple(b_orig[gid][1] for gid in remat) if len(programs) == 1 else tuple(remat)
-    return CooperativePageTablePlan(tuple(p.program_id for p in programs), page_sz, p_bytes, t_peak, s_base + s_aligned, unaliased, ratio, p_offs, pb_offs, s_offs, remat_out, n_phys, hor)
+    return CooperativePageTablePlan(tuple(p.program_id for p in programs), page_sz, p_bytes, t_peak, total_pt, unaliased, ratio, p_offs, pb_offs, s_offs, remat_out, n_phys, hor)
 
 
 def pack_node_page_table(
@@ -459,6 +513,6 @@ def pack_node_page_table(
 __all__ = [
     "BufferLifetime", "CooperativePageTablePlan", "NodePageTablePlan",
     "OpScratchSpec", "PersistentStatePort", "ProgramPageTableEntry",
-    "WaveSlabLifetime", "pack_cooperative_page_table", "pack_node_page_table",
-    "scratch_specs_to_lifetimes",
+    "WaveSlabLifetime", "build_happens_before_closure", "pack_cooperative_page_table",
+    "pack_node_page_table", "scratch_specs_to_lifetimes",
 ]
