@@ -1392,7 +1392,7 @@ class AirModuleBuilder:
             fast_fhi = (c_p == 1) and (len(moduli) <= 4)
             gm = (m_stride + BM - 1) // BM
             gn = (int(N) + BN - 1) // BN
-            use_slc_swiz = (len(moduli) >= 4) and (not pred) and (gm >= 4) and (gn >= 8) and ((gn % 4) == 0)
+            use_slc_swiz = (len(moduli) >= 4) and (not pred) and (gm >= 16) and (gn >= 8) and ((gn % 4) == 0) and (int(self.cap.gpu_cores) >= 32)
             if use_slc_swiz:
                 swiz_ir = (
                     f"  %gx0 = extractelement <2 x i32> %group, i64 0\n  %gy0 = extractelement <2 x i32> %group, i64 1\n"
