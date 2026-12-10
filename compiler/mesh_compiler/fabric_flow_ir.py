@@ -412,6 +412,7 @@ def verify_solved_sync_edges(sync_edges: Sequence[SyncEdge], op_ids: Sequence[st
 class StageFlowSlice:
     src_rank: int; dst_rank: int; src_page_base: int; strip_idx: int; path_ranks: tuple[int, ...]
     cable_indices: tuple[int, ...]; page_start: int; page_count: int; slot_id: int; bw_gbs: float
+    relay_node_ids: tuple[int, ...] = ()
 @dataclass(frozen=True)
 class CollectiveStagePlan:
     stage_idx: int; role: str; peer_mask: int; row_offset: int; row_count: int; skip_own_add: int
@@ -424,6 +425,8 @@ class CollectiveStagePlan:
     strip_axis: str = "row"
     producer_fused: bool = False
     chain_to_stage: int = -1
+    rank_shard_bytes: tuple[int, ...] = ()
+    rank_row_offsets: tuple[int, ...] = ()
 @dataclass(frozen=True)
 class CollectiveExecutionPlan:
     stages: tuple[CollectiveStagePlan, ...]; est_us: float; bottleneck_node_id: int; strip_count: int
@@ -805,26 +808,35 @@ def _build_stage_flow_slices(
 ) -> tuple[StageFlowSlice, ...]:
     """Lower exact Edmonds-Karp ``fabric.max_flow_paths`` decomposition into deterministic ``StageFlowSlice``s."""
     if not flow_pairs or shard_pages <= 0: return ()
-    ep_to_rank, all_eps, dir_links = {ep: r for r, ep in enumerate(p_eps)}, set(), {}
+    ep_to_rank, dir_links = {ep: r for r, ep in enumerate(p_eps)}, {}
     for lk in fabric.links:
-        if use_dev or not lk.is_intra_node: u, v = _ep(lk, use_dev, False), _ep(lk, use_dev, True); all_eps |= {u, v}; dir_links.setdefault((u, v), []).append(lk)
-    forbidden = frozenset(all_eps - frozenset(p_eps))
+        if use_dev or not lk.is_intra_node:
+            u, v = _ep(lk, use_dev, False), _ep(lk, use_dev, True)
+            dir_links.setdefault((u, v), []).append(lk)
     link_cable_idx = {(u, v, lk.link_id): ci for (u, v), lks in dir_links.items() for ci, lk in enumerate(sorted(lks, key=lambda x: x.link_id))}
-    path_cache: dict[tuple[int, int, int], list[tuple[tuple[int, ...], tuple[int, ...], float]]] = {}
-    def _paths_for(sr: int, dr: int) -> list[tuple[tuple[int, ...], tuple[int, ...], float]]:
+    path_cache: dict[tuple[int, int, int], list[tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...], float]]] = {}
+    def _paths_for(sr: int, dr: int) -> list[tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...], float]]:
         ck = (sr, dr, int(multipath != 0))
         if ck not in path_cache:
-            raw = next((p for mh, fb in ((4, forbidden), (8, forbidden), (8, frozenset())) if (p := fabric.max_flow_paths([p_eps[sr]], [p_eps[dr]], max_hops=mh, forbidden_nodes=fb, include_intra_node=use_dev))), ())
+            raw = next((p for mh in (4, 8) if (p := fabric.max_flow_paths([p_eps[sr]], [p_eps[dr]], max_hops=mh, forbidden_nodes=frozenset(), include_intra_node=use_dev))), ())
             if not raw: raise LinearTypestateError(f"No directed fabric path from rank {sr} ({p_eps[sr]}) to rank {dr} ({p_eps[dr]}) in {fabric.fabric_id!r}")
             sel = [x for x in raw if len(x[0]) == min(len(p) for p, _ in raw)] if multipath == 0 else list(raw)
-            path_cache[ck] = [((sr, *(ep_to_rank[v] for lk in pth if (v := _ep(lk, use_dev, True)) in ep_to_rank)), tuple(link_cable_idx[(_ep(lk, use_dev, False), v, lk.link_id)] for lk in pth if (v := _ep(lk, use_dev, True)) in ep_to_rank), float(bw)) for pth, bw in sel]
+            parsed_paths: list[tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...], float]] = []
+            for pth, bw in sel:
+                p_r = (sr, *(ep_to_rank[v] for lk in pth if (v := _ep(lk, use_dev, True)) in ep_to_rank))
+                c_i = tuple(link_cable_idx[(_ep(lk, use_dev, False), _ep(lk, use_dev, True), lk.link_id)] for lk in pth)
+                r_nids = tuple(int(lk.dst_node) for lk in pth[:-1])
+                parsed_paths.append((p_r, c_i, r_nids, float(bw)))
+            path_cache[ck] = parsed_paths
         return path_cache[ck]
     sc = max(1, int(strip_count)); pps, out = max(1, shard_pages // sc), []
     for s_r, d_r, src_pg_base in flow_pairs:
-        paths, slot_cur = _paths_for(s_r, d_r), 0; weights = [bw for _, _, bw in paths]
+        paths, slot_cur = _paths_for(s_r, d_r), 0; weights = [bw for _, _, _, bw in paths]
         for st in range(sc):
             for pi, spg, npg in _slice_pages_proportional(st * pps, shard_pages if st == sc - 1 else (st + 1) * pps, weights, tie_seed=stage_idx):
-                p_ranks, c_idxs, bw = paths[pi]; out.append(StageFlowSlice(s_r, d_r, src_pg_base, st, p_ranks, c_idxs, spg, npg, slot_cur, bw)); slot_cur += 1
+                p_ranks, c_idxs, r_nids, bw = paths[pi]
+                out.append(StageFlowSlice(s_r, d_r, src_pg_base, st, p_ranks, c_idxs, spg, npg, slot_cur, bw, relay_node_ids=r_nids))
+                slot_cur += 1
     return tuple(out)
 
 def _wire_codec_shard_pages(raw_bytes: int, elem_bytes: int, wire_codec: str, page_bytes: int) -> int:
@@ -1014,7 +1026,18 @@ def solve_collective_execution_plan(
         ppf = _strip_aligned_comp_pages(rcnt, sc) if (is_comp_wc and sc > 1 and comp_div and (cols % 64) == 0) else (max(1, int(eppf)) if eppf is not None else max(1, (sh_b + pbytes - 1) // pbytes))
         fpairs = tuple(flow_pairs_ov) if flow_pairs_ov is not None else tuple((u, v, 0) for u in range(ws) for v in range(ws) if u != v and (int(all_pms[u]) == 0 or ((int(all_pms[u]) >> v) & 1) != 0))
         fslices = _build_stage_flow_slices(fabric, p_eps, fpairs, shard_pages=ppf, strip_count=sc, multipath=mp, stage_idx=idx, use_dev=use_dev)
-        return CollectiveStagePlan(idx, role, pm, roff, rcnt, skip, sc, tm, mp, _project_route_edges(fslices, my_r, mp), est, tx, src_s, own_s, dfin, sl, st_ck, sh_b, ppf, int(tx_pages_ov) if tx_pages_ov is not None else ppf, tuple(int(x) for x in all_pms), tuple(int(x) for x in all_rx), tuple(int(x) for x in all_tx), fslices, int(root_rank) % ws, int(src_rank) % ws, int(dst_rank) % ws, wc_norm, stage_sync, strip_axis=s_ax)
+        if len(rank_row_counts) == ws and sum(rank_row_counts) > 0:
+            r_offs_list: list[int] = []
+            acc_r = 0
+            for rc_r in rank_row_counts:
+                r_offs_list.append(acc_r)
+                acc_r += int(rc_r)
+            r_sh_bytes = tuple(max(0, int(rc_r) * row_bytes_v) for rc_r in rank_row_counts)
+            r_row_offs = tuple(r_offs_list)
+        else:
+            r_sh_bytes = tuple(sh_b for _ in range(ws))
+            r_row_offs = tuple(int(x) for x in all_rx)
+        return CollectiveStagePlan(idx, role, pm, roff, rcnt, skip, sc, tm, mp, _project_route_edges(fslices, my_r, mp), est, tx, src_s, own_s, dfin, sl, st_ck, sh_b, ppf, int(tx_pages_ov) if tx_pages_ov is not None else ppf, tuple(int(x) for x in all_pms), tuple(int(x) for x in all_rx), tuple(int(x) for x in all_tx), fslices, int(root_rank) % ws, int(src_rank) % ws, int(dst_rank) % ws, wc_norm, stage_sync, strip_axis=s_ax, rank_shard_bytes=r_sh_bytes, rank_row_offsets=r_row_offs)
     fmask, ppf_ov = (1 << ws) - 1, (max(1, int(pages_per_frame_override)) if pages_per_frame_override is not None else None)
     def _sh_spec(sh_b: int, div_rows: int = 0) -> tuple[int, float]:
         ep = (max(1, ppf_ov // max(1, div_rows)) if div_rows > 0 else ppf_ov) if ppf_ov is not None else _wire_codec_shard_pages(sh_b, eb, wc_norm, pbytes)

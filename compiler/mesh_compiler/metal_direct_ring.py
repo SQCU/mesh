@@ -111,6 +111,9 @@ class DirectRingCrossing:
     is_aot_nhi: bool = True; wire_codec: str = "bf16"; sync_contract: Any = None
     slab_buf: Any = None; page_table_plan: CooperativePageTablePlan | None = None
     strip_axis: str = "row"; rows: int = 1; cols: int = 0
+    rank_shard_bytes: tuple[int, ...] = ()
+    rank_byte_offsets: tuple[int, ...] = ()
+    skip_own_add: int = 0
 
 
 def _bind_mesh0_aot_symbols(lib: ctypes.CDLL, ctx_ptr_ty: Any) -> None:
@@ -390,8 +393,11 @@ class Mesh0AotSession:
 
         rx_src_ranks = sorted({int(sl.src_rank) for sl in flow_slices if int(sl.dst_rank) == self.rank})
         has_tx = any(int(sl.src_rank) == self.rank for sl in flow_slices)
-        if role == "all_gather" or int(stage_plan.skip_own_add) == 2:
+        skip_own = int(getattr(stage_plan, "skip_own_add", 0) or 0)
+        if role == "all_gather" or skip_own == 2:
             await_mode = "copy_rx" if rx_src_ranks else "noop"
+        elif role in ("packed_tree_allreduce", "streaming_reduce_relay") and skip_own == 1:
+            await_mode = "reduce" if len(rx_src_ranks) >= 2 else ("copy_rx" if rx_src_ranks else "noop")
         elif role in ("reduce_scatter", "cut_exchange"):
             await_mode = "reduce" if rx_src_ranks else ("copy_local" if int(stage_plan.own_stage_idx) < 0 else "noop")
         elif ck in _REDUCE_COLLECTIVES:
@@ -400,6 +406,18 @@ class Mesh0AotSession:
             await_mode = "gather"
         else:
             await_mode = "copy_rx" if rx_src_ranks else "copy_local"
+        raw_rsb = tuple(int(x) for x in (getattr(stage_plan, "rank_shard_bytes", ()) or ()))
+        if len(raw_rsb) == self.world_size and sum(raw_rsb) > 0:
+            rank_sh_bytes = raw_rsb
+            acc_b = 0
+            r_boffs: list[int] = []
+            for rb in rank_sh_bytes:
+                r_boffs.append(acc_b)
+                acc_b += rb
+            rank_byte_offs = tuple(r_boffs)
+        else:
+            rank_sh_bytes = tuple(shard_bytes for _ in range(self.world_size))
+            rank_byte_offs = tuple(r * shard_bytes for r in range(self.world_size))
 
         strip_axis = str(getattr(stage_plan, "strip_axis", "row") or "row").strip().lower()
         cr_rows = max(1, int(getattr(stage_plan, "row_count", 1) or 1))
@@ -552,6 +570,7 @@ class Mesh0AotSession:
             tuple(rx_peer_va_bufs), tuple(tx_trailer_bufs), tuple(rx_trailer_bufs), tuple(pub_cfg_bufs),
             tuple(pub_done_bufs), tuple(await_cfg_bufs), page_slot_buf, tuple(strip_plans_all), tuple(relay_bufs_all),
             True, wc, getattr(stage_plan, "sync_contract", None), slab_buf, pt_plan, strip_axis, cr_rows, cr_cols,
+            rank_shard_bytes=rank_sh_bytes, rank_byte_offsets=rank_byte_offs, skip_own_add=skip_own,
         )
         self.crossings.append(crossing)
         return crossing
@@ -1400,7 +1419,12 @@ def build_transfer_bindings(
     """Build per-generation `(kick_gen, fold_gen)` buffer-binding tables for the singular AOT primitive."""
     is_sharded = crossing.collective_kind in ("reducescatter", "all_to_all")
     loc_b = in_buf if local_in_buf is None else local_in_buf
-    loc_o = (in_off + (session.rank * crossing.shard_bytes if is_sharded else 0)) if local_in_off is None else int(local_in_off)
+    rank_off = (
+        int(crossing.rank_byte_offsets[session.rank])
+        if (is_sharded and session.rank < len(crossing.rank_byte_offsets))
+        else (session.rank * crossing.shard_bytes if is_sharded else 0)
+    )
+    loc_o = (in_off + rank_off) if local_in_off is None else int(local_in_off)
     loc_tx_off = (session.rank * crossing.pages_per_frame * _MESH_PAGE_BYTES) if is_sharded else 0
     use_in_direct = local_cached and (loc_o % (2 if is_compressed_wire_codec(crossing.wire_codec) else 8) == 0)
 

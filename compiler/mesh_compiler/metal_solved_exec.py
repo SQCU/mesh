@@ -1220,8 +1220,9 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
         self._bind_execution_ops()
 
     def _bind_execution_ops(self) -> None:
+        mega_run = self._run_native_icb if getattr(self, "_mega_needs_gen_slot", False) else self._run_native
         dispatch_table: dict[ExecutionTransport, tuple[Callable[[tuple[torch.Tensor, ...]], MetalPendingStep], Callable[[tuple[torch.Tensor, ...]], Any]]] = {
-            ExecutionTransport.PERSISTENT_MEGAKERNEL: (self._submit_native, self._run_native),
+            ExecutionTransport.PERSISTENT_MEGAKERNEL: (self._submit_native, mega_run),
             ExecutionTransport.PERSISTENT_ICB: (self._submit_native, self._run_native_icb),
             ExecutionTransport.DIRECT_CB: (self._submit_native, self._run_native),
             ExecutionTransport.HOST_SEGMENTED: (self._submit_host_segmented, self._run_via_submit),
@@ -1271,6 +1272,7 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                         writeback_pairs=self._layout_writeback_pairs,
                     )
                 if kplan is not None:
+                    from .algebra import ContractOp
                     from .solver_dispatch import EMITTERS
                     tile_by_op = {oid: (bm, bn, bk) for oid, bm, bn, bk in kplan.op_tile_shapes}
                     mega_dispatches: list[_MetalKernelDispatch] = []
@@ -1296,7 +1298,13 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                             and t_bm > 0 and t_bn > 0
                             and (int(op_m.plan.bm) != int(t_bm) or int(op_m.plan.bn) != int(t_bn) or (t_bk > 0 and int(op_m.plan.bk) != int(t_bk)))
                         )
-                        if (wg_mismatch or tile_mismatch) and op_m.plan is not None and op_m.tile_program is not None:
+                        if (
+                            (wg_mismatch or tile_mismatch)
+                            and op_m.plan is not None
+                            and op_m.tile_program is not None
+                            and isinstance(op_m.tile_program.op, ContractOp)
+                            and not any(getattr(d_i, "gen_buffer_bindings", ()) for d_i in cur_ds)
+                        ):
                             new_pl = replace(
                                 op_m.plan,
                                 num_subgroups=int(kplan.num_subgroups),
@@ -1319,6 +1327,7 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                             kernel_plan=kplan,
                             input_names=self.user_input_names, output_names=self.output_names,
                             writeback_pairs=self._layout_writeback_pairs, edge_bindings=eb_map,
+                            gen_slots=self._gen_slots,
                         )
                 if mega_art is not None:
                     mega_pso = self._load_pipelines(mega_art.metallib_bytes, (mega_art.kernel_name,), "apple_mega")[mega_art.kernel_name]
@@ -1337,10 +1346,9 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                             for s in range(self._gen_slots)
                         )
                     l2_mirrors = {nm: self._alloc_owned(max(16, nb)) for nm, nb in mega_art.l2_mirror_edges}
-                    bound_by_slot = {int(sl): (mb, int(mo)) for sl, mb, mo in mega_art.bound_bufs}
                     mb_binds: list[tuple[int, MetalBuffer, int]] = []
                     for slot_i, (ak, anm) in enumerate(mega_art.arg_kind_names):
-                        if slot_i == 0:
+                        if ak in ("ctrl", "ptr_tab"):
                             continue
                         if ak == "ring_in":
                             assert ring_in_buf is not None
@@ -1348,11 +1356,16 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                         elif ak == "ring_out":
                             assert ring_out_buf is not None
                             mb_binds.append((slot_i, ring_out_buf, 0))
-                        elif ak == "bound_buf":
-                            mb, mo = bound_by_slot[slot_i]
-                            mb_binds.append((slot_i, mb, mo))
-                        elif ak == "l2_mirror":
-                            mb_binds.append((slot_i, l2_mirrors[anm], 0))
+                        elif ak.startswith("l2_mirror:"):
+                            pt_sl = int(ak.split(":", 1)[1])
+                            mb_binds.append((pt_sl, l2_mirrors[anm], 0))
+                    for pt_sl, mb, mo in mega_art.bound_bufs:
+                        mb_binds.append((int(pt_sl), mb, int(mo)))
+                    if mega_art.const_slab_slot >= 0 and mega_art.const_slab_bytes:
+                        cslab_buf = self._alloc_owned(max(16, len(mega_art.const_slab_bytes)))
+                        cslab_buf.copy_from_bytes(mega_art.const_slab_bytes)
+                        mb_binds.append((int(mega_art.const_slab_slot), cslab_buf, 0))
+                    self._mega_needs_gen_slot = bool(mega_art.has_gen_slot_bufs or self._direct_ring is not None)
                     n_mb = len(mb_binds)
                     mb_ptrs = (vp * max(1, n_mb))(*(b.handle for _sl, b, _off in mb_binds)) if n_mb else None
                     mb_offs = (u64 * max(1, n_mb))(*(b.base_offset + int(off) for _sl, b, off in mb_binds)) if n_mb else None
@@ -1786,7 +1799,11 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
         crossing = session.register_crossing(op_id=op.op_id, stage_plan=st0, fused_producer_op_id=fused_id, total_elems=total_elems, dtype_str=dtype_str, monoid_kind=mk, grid_x=gx, grid_y=gy, in_bytes=in_b.nbytes, out_bytes=reg_out_bytes, participants=cexec.participants)
         if patch_info is not None:
             self._patch_producer_publish(dispatches, patch_info[0], patch_info[1], ctx, session, crossing, is_chained=patch_info[2])
-        local_in_off = (self.rank * crossing.shard_bytes) if ck in ("reducescatter", "all_to_all") else 0
+        local_in_off = (
+            int(crossing.rank_byte_offsets[self.rank])
+            if (ck in ("reducescatter", "all_to_all") and self.rank < len(getattr(crossing, "rank_byte_offsets", ())))
+            else ((self.rank * crossing.shard_bytes) if ck in ("reducescatter", "all_to_all") else 0)
+        )
         st0_wc, chain_pub = str(getattr(st0, "wire_codec", wire_codec) or "bf16").strip().lower(), op.op_id in self._chain_pub_ops
         st0_comp, out_b_mode, use_fwht_i8 = _fwht_exit(st0_wc, not chain_pub)
         local_cached = False if st0_comp else ((fused_id is None) and (((in_b.offset + local_in_off) % 8) == 0))

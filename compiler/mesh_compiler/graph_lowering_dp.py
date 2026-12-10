@@ -2342,7 +2342,8 @@ def _persistent_barrier_us(node: NodeArch, grid_tgs: int) -> float:
     if grid_tgs <= 1:
         return wg_us
     l2_rt_us = 2.0 * (float(node.primary_die.dram_latency_ns) * 1e-3)
-    return 2.0 * wg_us + l2_rt_us + (4.0 / (max(0.5, float(node.primary_cu.clock_ghz)) * 1e3)) * float(grid_tgs)
+    xdie_us = float(node.die_fabric.cross_die_fence_us) if int(node.die_fabric.coherence_domains) > 1 else 0.0
+    return 2.0 * wg_us + l2_rt_us + xdie_us + (4.0 / (max(0.5, float(node.primary_cu.clock_ghz)) * 1e3)) * float(grid_tgs)
 
 
 def solve_persistent_kernel_plan(
@@ -2415,7 +2416,7 @@ def solve_persistent_kernel_plan(
                         if p0 is None:
                             continue
                         safe_occ = max(1, min(int(p0.active_tgs_per_cu), coop_occ_cap))
-                        n_tiles = math.ceil(M / bm) * math.ceil(N / bn)
+                        n_tiles = max(1, int(prog.batch)) * math.ceil(M / bm) * math.ceil(N / bn)
                         body_us = max(0.05, float(p0.est_us) - float(node.launch_alpha_us))
                         cands_i.append((bm, bn, op_bk, n_tiles, safe_occ, body_us, safe_occ, int(p0.sram_bytes), (prog, op_mode, op_cd)))
             else:

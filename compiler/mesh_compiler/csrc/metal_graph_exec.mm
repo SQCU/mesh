@@ -252,6 +252,7 @@ struct MeshMetalGraph {
     uint32_t mega_tg_size;
     std::vector<BufBind> mega_bufs;
     __strong id<MTLBuffer> mega_ctrl_buf;
+    __strong id<MTLBuffer> mega_ptr_table_buf;
     std::atomic<uint32_t> *mega_ctrl_ptr;
     __strong id mega_atab;
     __strong id mega_alloc;
@@ -1652,11 +1653,31 @@ int mesh_metal_graph_finalize_with_plan(MeshMetalGraph *g, int requested_transpo
                     g->mega_ctrl_ptr = reinterpret_cast<std::atomic<uint32_t> *>(g->mega_ctrl_buf.contents);
                     [allocs addObject:g->mega_ctrl_buf];
 
+                    uint32_t max_pt_idx = 0;
+                    for (const auto &bb : g->mega_bufs) {
+                        if (bb.slot >= 1000u && (bb.slot - 1000u + 1u) > max_pt_idx) {
+                            max_pt_idx = bb.slot - 1000u + 1u;
+                        }
+                    }
+                    size_t pt_bytes = max_pt_idx > 0 ? ((size_t)max_pt_idx * sizeof(uint64_t)) : 256u;
+                    if (pt_bytes < 256u) pt_bytes = 256u;
+                    g->mega_ptr_table_buf = [g->dev newBufferWithLength:pt_bytes options:MTLResourceStorageModeShared];
+                    if (g->mega_ptr_table_buf) {
+                        memset(g->mega_ptr_table_buf.contents, 0, pt_bytes);
+                        uint64_t *pt = reinterpret_cast<uint64_t *>(g->mega_ptr_table_buf.contents);
+                        for (const auto &bb : g->mega_bufs) {
+                            if (bb.slot >= 1000u) {
+                                pt[bb.slot - 1000u] = bb.buf.gpuAddress + bb.off;
+                            }
+                        }
+                        [allocs addObject:g->mega_ptr_table_buf];
+                    }
+
                     MTLResidencySetDescriptor *rsd = [MTLResidencySetDescriptor new];
                     rsd.initialCapacity = allocs.count + 4;
                     id<MTLResidencySet> rset = [g->dev newResidencySetWithDescriptor:rsd error:&err];
                     id<MTL4CommandQueue> q = rset ? [g->dev newMTL4CommandQueue] : nil;
-                    if (rset && q) {
+                    if (rset && q && g->mega_ptr_table_buf) {
                         for (id<MTLAllocation> a in allocs) [rset addAllocation:a];
                         [rset commit];
                         [rset requestResidency];
@@ -1667,14 +1688,21 @@ int mesh_metal_graph_finalize_with_plan(MeshMetalGraph *g, int requested_transpo
                         g->mega_alloc = [g->dev newCommandAllocator];
                         g->mega_cb = [g->dev newCommandBuffer];
 
-                        uint32_t max_slot = 1;
-                        for (const auto &bb : g->mega_bufs) if (bb.slot + 1 > max_slot) max_slot = bb.slot + 1;
+                        uint32_t max_slot = 2;
+                        for (const auto &bb : g->mega_bufs) {
+                            if (bb.slot < 1000u && bb.slot + 1u > max_slot) max_slot = bb.slot + 1u;
+                        }
                         MTL4ArgumentTableDescriptor *atd = [MTL4ArgumentTableDescriptor new];
                         atd.maxBufferBindCount = max_slot;
                         id<MTL4ArgumentTable> atab = [g->dev newArgumentTableWithDescriptor:atd error:&err];
                         if (atab) {
                             [atab setAddress:g->mega_ctrl_buf.gpuAddress atIndex:0];
-                            for (const auto &bb : g->mega_bufs) [atab setAddress:(bb.buf.gpuAddress + bb.off) atIndex:bb.slot];
+                            [atab setAddress:g->mega_ptr_table_buf.gpuAddress atIndex:1];
+                            for (const auto &bb : g->mega_bufs) {
+                                if (bb.slot < 1000u) {
+                                    [atab setAddress:(bb.buf.gpuAddress + bb.off) atIndex:bb.slot];
+                                }
+                            }
                             g->mega_atab = atab;
                             for (auto &h : g->slot_handles) h->_is_icb = true;
                             g->active_transport = MESH_MTL_TRANSPORT_PERSISTENT_MEGAKERNEL;
