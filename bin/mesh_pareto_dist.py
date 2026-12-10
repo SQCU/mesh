@@ -222,7 +222,7 @@ def run_metal_dist_worker(
             do_chain = st_i in chain_next
             emit_kick = bool(cr.has_tx and (st_i not in chained_from))
             emit_await = cr.await_mode != "noop"
-            loc_cached = (not do_chain) and (st_i not in chained_from) and (ck not in ("reducescatter", "all_to_all") or ((int(cr.rank_byte_offsets[my_r]) if my_r < len(cr.rank_byte_offsets) else 0) % 8) == 0)
+            loc_cached = (st_i not in chained_from) and (ck not in ("reducescatter", "all_to_all") or ((int(cr.rank_byte_offsets[my_r]) if my_r < len(cr.rank_byte_offsets) else 0) % 8) == 0)
             mtlib, (k_name, f_name) = compile_mesh0_aot_collective_metallib(
                 cap,
                 dtype="bf16",
@@ -433,22 +433,48 @@ def _sm120_ipc_rank_proc(rank: int, mode: str, rows: int, cols: int, shard_rows:
         r0, r1 = int(shard_rows[0]), int(shard_rows[1])
         tot_r = r0 + r1 if mode != "packed_tree_relay" else int(rows)
         row_b = int(cols) * 2
+        rx_bytes = ((tot_r * row_b + 4095) // 4096) * 4096
+        slab_bytes = rx_bytes + 4096
+        cmalloc = cudart.cudaMalloc
+        cmalloc.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t]
+        cmalloc.restype = ctypes.c_int
+        cmemset = cudart.cudaMemset
+        cmemset.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_size_t]
+        cmemset.restype = ctypes.c_int
+        cfree = cudart.cudaFree
+        cfree.argtypes = [ctypes.c_void_p]
+        cfree.restype = ctypes.c_int
+        local_slab_p = ctypes.c_void_p(0)
+        rc_m = int(cmalloc(ctypes.byref(local_slab_p), slab_bytes))
+        if rc_m != 0:
+            raise RuntimeError(f"cudaMalloc({slab_bytes}) failed rc={rc_m}")
+        assert int(cmemset(local_slab_p, 0, slab_bytes)) == 0
+        rx_ptr = int(local_slab_p.value or 0)
+        flag_ptr = rx_ptr + rx_bytes
         with allow_compiler_frontend():
-            rx_buf = torch.empty((tot_r, int(cols)), dtype=torch.bfloat16, device=dev)
-            flag_buf = torch.zeros((8,), dtype=torch.int32, device=dev)
             seq_buf = torch.zeros((8,), dtype=torch.int32, device=dev)
             done_buf = torch.zeros((8,), dtype=torch.int32, device=dev)
         torch.cuda.synchronize(dev)
 
-        h_rx, h_fl = ipc_h_ty(), ipc_h_ty()
-        assert get_h(ctypes.byref(h_rx), ctypes.c_void_p(rx_buf.data_ptr())) == 0
-        assert get_h(ctypes.byref(h_fl), ctypes.c_void_p(flag_buf.data_ptr())) == 0
-        q_out.put((bytes(h_rx), bytes(h_fl)))
-        peer_rx_b, peer_fl_b = q_in.get(timeout=20.0)
+        h_slab = ipc_h_ty()
+        rc_g = int(get_h(ctypes.byref(h_slab), local_slab_p))
+        if rc_g != 0:
+            raise RuntimeError(f"cudaIpcGetMemHandle failed rc={rc_g}")
+        q_out.put(bytes(h_slab))
+        peer_slab_b = q_in.get(timeout=20.0)
 
-        peer_rx_p, peer_fl_p = ctypes.c_void_p(0), ctypes.c_void_p(0)
-        assert open_h(ctypes.byref(peer_rx_p), ipc_h_ty.from_buffer_copy(peer_rx_b), 1) == 0
-        assert open_h(ctypes.byref(peer_fl_p), ipc_h_ty.from_buffer_copy(peer_fl_b), 1) == 0
+        peer_slab_p = ctypes.c_void_p(0)
+        rc_o = int(open_h(ctypes.byref(peer_slab_p), ipc_h_ty.from_buffer_copy(peer_slab_b), 1))
+        if rc_o != 0:
+            raise RuntimeError(f"cudaIpcOpenMemHandle failed rc={rc_o}")
+        peer_rx_ptr = int(peer_slab_p.value or 0)
+        peer_fl_ptr = peer_rx_ptr + rx_bytes
+        pub_fn = ep.sm120_tile_publish
+        pub_fn.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        pub_fn.restype = ctypes.c_int
+        fld_fn = ep.sm120_tile_await_fold
+        fld_fn.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        fld_fn.restype = ctypes.c_int
 
         with allow_compiler_frontend():
             if mode == "vcoll_allgatherv":
@@ -486,7 +512,7 @@ def _sm120_ipc_rank_proc(rank: int, mode: str, rows: int, cols: int, shard_rows:
                 pub = Sm120TilePublishDesc(
                     src=int(x_in.data_ptr()),
                     local_dst=int(out_buf.data_ptr()) + my_off_b,
-                    peer_dst=int(peer_rx_p.value or 0),
+                    peer_dst=peer_rx_ptr,
                     num_rows=my_r_cnt,
                     row_elems=int(cols),
                     src_row_limit=my_r_cnt,
@@ -495,28 +521,28 @@ def _sm120_ipc_rank_proc(rank: int, mode: str, rows: int, cols: int, shard_rows:
                     vc_id=0,
                     dev_seq=int(seq_buf.data_ptr()),
                     dev_done=int(done_buf.data_ptr()),
-                    peer_flag=int(peer_fl_p.value or 0),
+                    peer_flag=peer_fl_ptr,
                 )
-                assert int(ep.sm120_tile_publish(ctypes.byref(pub), st_ptr)) == 0
+                assert int(pub_fn(ctypes.byref(pub), st_ptr)) == 0
                 fld = Sm120TileAwaitFoldDesc(
                     out=int(out_buf.data_ptr()) + peer_off_b,
                     local_src=0,
-                    peer_src=int(rx_buf.data_ptr()),
+                    peer_src=rx_ptr,
                     num_rows=peer_r_cnt,
                     row_elems=int(cols),
                     wire_codec=SM120_TILE_CODEC_BF16,
                     index_mode=SM120_TILE_IDX_CONTIG,
                     monoid_op=SM120_TILE_MONOID_OVERWRITE,
                     vc_id=0,
-                    local_flag=int(flag_buf.data_ptr()),
+                    local_flag=flag_ptr,
                     dev_seq=int(seq_buf.data_ptr()),
                 )
-                assert int(ep.sm120_tile_await_fold(ctypes.byref(fld), st_ptr)) == 0
+                assert int(fld_fn(ctypes.byref(fld), st_ptr)) == 0
             elif mode == "vcoll_reducescatterv":
                 pub = Sm120TilePublishDesc(
                     src=int(x_in.data_ptr()) + peer_off_b,
                     local_dst=0,
-                    peer_dst=int(peer_rx_p.value or 0),
+                    peer_dst=peer_rx_ptr,
                     num_rows=peer_r_cnt,
                     row_elems=int(cols),
                     src_row_limit=peer_r_cnt,
@@ -525,29 +551,29 @@ def _sm120_ipc_rank_proc(rank: int, mode: str, rows: int, cols: int, shard_rows:
                     vc_id=0,
                     dev_seq=int(seq_buf.data_ptr()),
                     dev_done=int(done_buf.data_ptr()),
-                    peer_flag=int(peer_fl_p.value or 0),
+                    peer_flag=peer_fl_ptr,
                 )
-                assert int(ep.sm120_tile_publish(ctypes.byref(pub), st_ptr)) == 0
+                assert int(pub_fn(ctypes.byref(pub), st_ptr)) == 0
                 fld = Sm120TileAwaitFoldDesc(
                     out=int(out_buf.data_ptr()),
                     local_src=int(x_in.data_ptr()) + my_off_b,
-                    peer_src=int(rx_buf.data_ptr()),
+                    peer_src=rx_ptr,
                     num_rows=my_r_cnt,
                     row_elems=int(cols),
                     wire_codec=SM120_TILE_CODEC_BF16,
                     index_mode=SM120_TILE_IDX_CONTIG,
                     monoid_op=SM120_TILE_MONOID_C0_ADD,
                     vc_id=0,
-                    local_flag=int(flag_buf.data_ptr()),
+                    local_flag=flag_ptr,
                     dev_seq=int(seq_buf.data_ptr()),
                 )
-                assert int(ep.sm120_tile_await_fold(ctypes.byref(fld), st_ptr)) == 0
+                assert int(fld_fn(ctypes.byref(fld), st_ptr)) == 0
             else:
                 if rank == 0:
                     pub = Sm120TilePublishDesc(
                         src=int(x_in.data_ptr()),
                         local_dst=0,
-                        peer_dst=int(peer_rx_p.value or 0),
+                        peer_dst=peer_rx_ptr,
                         num_rows=tot_r,
                         row_elems=int(cols),
                         src_row_limit=tot_r,
@@ -556,42 +582,42 @@ def _sm120_ipc_rank_proc(rank: int, mode: str, rows: int, cols: int, shard_rows:
                         vc_id=0,
                         dev_seq=int(seq_buf.data_ptr()),
                         dev_done=int(done_buf.data_ptr()),
-                        peer_flag=int(peer_fl_p.value or 0),
+                        peer_flag=peer_fl_ptr,
                     )
-                    assert int(ep.sm120_tile_publish(ctypes.byref(pub), st_ptr)) == 0
+                    assert int(pub_fn(ctypes.byref(pub), st_ptr)) == 0
                     fld = Sm120TileAwaitFoldDesc(
                         out=int(out_buf.data_ptr()),
                         local_src=0,
-                        peer_src=int(rx_buf.data_ptr()),
+                        peer_src=rx_ptr,
                         num_rows=tot_r,
                         row_elems=int(cols),
                         wire_codec=SM120_TILE_CODEC_BF16,
                         index_mode=SM120_TILE_IDX_CONTIG,
                         monoid_op=SM120_TILE_MONOID_OVERWRITE,
                         vc_id=1,
-                        local_flag=int(flag_buf.data_ptr()),
+                        local_flag=flag_ptr,
                         dev_seq=int(seq_buf.data_ptr()),
                     )
-                    assert int(ep.sm120_tile_await_fold(ctypes.byref(fld), st_ptr)) == 0
+                    assert int(fld_fn(ctypes.byref(fld), st_ptr)) == 0
                 else:
                     fld = Sm120TileAwaitFoldDesc(
                         out=int(out_buf.data_ptr()),
                         local_src=0,
-                        peer_src=int(rx_buf.data_ptr()),
+                        peer_src=rx_ptr,
                         num_rows=tot_r,
                         row_elems=int(cols),
                         wire_codec=SM120_TILE_CODEC_BF16,
                         index_mode=SM120_TILE_IDX_CONTIG,
                         monoid_op=SM120_TILE_MONOID_C0_ADD,
                         vc_id=0,
-                        local_flag=int(flag_buf.data_ptr()),
+                        local_flag=flag_ptr,
                         dev_seq=int(seq_buf.data_ptr()),
                     )
-                    assert int(ep.sm120_tile_await_fold(ctypes.byref(fld), st_ptr)) == 0
+                    assert int(fld_fn(ctypes.byref(fld), st_ptr)) == 0
                     pub = Sm120TilePublishDesc(
                         src=int(out_buf.data_ptr()),
                         local_dst=0,
-                        peer_dst=int(peer_rx_p.value or 0),
+                        peer_dst=peer_rx_ptr,
                         num_rows=tot_r,
                         row_elems=int(cols),
                         src_row_limit=tot_r,
@@ -600,9 +626,9 @@ def _sm120_ipc_rank_proc(rank: int, mode: str, rows: int, cols: int, shard_rows:
                         vc_id=1,
                         dev_seq=int(seq_buf.data_ptr()),
                         dev_done=int(done_buf.data_ptr()),
-                        peer_flag=int(peer_fl_p.value or 0),
+                        peer_flag=peer_fl_ptr,
                     )
-                    assert int(ep.sm120_tile_publish(ctypes.byref(pub), st_ptr)) == 0
+                    assert int(pub_fn(ctypes.byref(pub), st_ptr)) == 0
             ev_e.record()
             torch.cuda.synchronize(dev)
             return float(ev_s.elapsed_time(ev_e)) * 1e3, (time.perf_counter() - tw0) * 1e6
@@ -616,8 +642,8 @@ def _sm120_ipc_rank_proc(rank: int, mode: str, rows: int, cols: int, shard_rows:
             w_us.append(wu)
         with allow_compiler_frontend():
             snr = _snr_db_f32(out_buf.cpu(), ref_f32)
-        close_h(peer_rx_p)
-        close_h(peer_fl_p)
+        close_h(peer_slab_p)
+        cfree(local_slab_p)
         ok = snr >= _MIN_BF16_SNR_DB
         q_res.put({
             "ok": bool(ok),

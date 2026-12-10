@@ -1508,7 +1508,7 @@ def build_transfer_bindings(
         if (is_sharded and session.rank < len(crossing.rank_page_offsets))
         else ((session.rank * crossing.pages_per_frame * _MESH_PAGE_BYTES) if is_sharded else 0)
     )
-    use_in_direct = local_cached and (loc_o % (2 if is_compressed_wire_codec(crossing.wire_codec) else 8) == 0)
+    use_in_direct = (local_cached or (not crossing.has_tx)) and (loc_o % (2 if is_compressed_wire_codec(crossing.wire_codec) else 8) == 0)
 
     kick_list, fold_list = [], []
     for g in range(session.gen_slots):
