@@ -1120,7 +1120,9 @@ def _can_compress_transfer(ck: str, mk_str: str, n_elems: int, wire_ok: bool, *,
     if ck in ("broadcast", "p2p", "allgather", "all_to_all"):
         return True
     if ck in ("allreduce", "reducescatter"):
-        eff_wc = wire_codec if wire_codec is not None else HAD64_I8_STATE.codec
+        # When no specific wire_codec is supplied yet, test coordinatewise INT8 admissibility so
+        # non-Hadamard order monoids (c0_max/c0_min) are not prematurely pruned before candidate enumeration.
+        eff_wc = wire_codec if wire_codec is not None else ATOM_INT8
         return is_homomorphic_for_monoid(eff_wc, mk_str)
     return False
 
@@ -3315,7 +3317,7 @@ def compile_to_solved_tile_graph(
         stripped_output_sentinels=stripped_sentinels,
         egraph_report=egraph_rep,
     )
-    return SolvedTileGraph(node.sku_id, tuple(final_ops), final_edges, tuple(in_list), tuple(out_list), tuple(w_list), pt_plan, int(pt_plan.transient_peak_bytes), dp_plan, sum(1 for s in dp_plan.seams if s.fused), sum(1 for o in final_ops if o.is_inserted_seam), int(dp_plan.eliminated_seam_bytes), float(dp_plan.eliminated_seam_us), tuple(all_sc), sc_off, all_lt, tuple(rports), egraph_rep, eff_digest, eff_duals, sync_edges, eff_budget, err_cert, solver_ledger=ledger, execution_schedule=exec_sched, source_graph=orig_source_graph, lowering_residual=residual, slab_lifetimes=all_slabs)
+    return SolvedTileGraph(node.sku_id, tuple(final_ops), final_edges, tuple(in_list), tuple(out_list), tuple(w_list), pt_plan, int(pt_plan.transient_peak_bytes), dp_plan, sum(1 for s in dp_plan.seams if s.fused), sum(1 for o in final_ops if o.is_inserted_seam), int(dp_plan.eliminated_seam_bytes), float(dp_plan.eliminated_seam_us), tuple(all_sc), sc_off, all_lt, tuple(rports), all_slabs, egraph_rep, eff_digest, eff_duals, sync_edges, eff_budget, err_cert, solver_ledger=ledger, execution_schedule=exec_sched, source_graph=orig_source_graph, lowering_residual=residual)
 
 
 __all__ = [
