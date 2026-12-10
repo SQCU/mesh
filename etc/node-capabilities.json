@@ -1233,7 +1233,7 @@
           {
             "backend_recipe": "ptx_ld_st_global",
             "bypasses_domain_l2": false,
-            "cross_domain_coherent": true,
+            "cross_domain_coherent": false,
             "id": "ordinary_l2",
             "latency_ns": 28.0,
             "read_bw_gbs": 12000.0,

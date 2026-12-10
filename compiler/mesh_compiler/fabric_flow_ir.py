@@ -34,7 +34,7 @@ DEFAULT_TRANSFER_CODEC: CodecExpr = OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT6)
 
 class MemorySpace(str, Enum): REG = "reg"; SMEM = "sram"; HBM = "hbm"; UNIFIED = "unified"
 @dataclass(frozen=True)
-class Placement: node_id: int = 0; device_id: int = 0; space: MemorySpace = MemorySpace.HBM
+class Placement: node_id: int = 0; device_id: int = 0; space: MemorySpace = MemorySpace.HBM; domain_id: int = 0
 class TileIndexMapKind(str, Enum): CONTIGUOUS = "contiguous"; GATHER = "gather"; SCATTER = "scatter"
 @dataclass(frozen=True)
 class TileIndexMap: kind: TileIndexMapKind = TileIndexMapKind.CONTIGUOUS; index_buf: str = ""; count_buf: str = ""
@@ -45,7 +45,7 @@ class StratumPackKind(str, Enum):
     TENSOR_QUANT_FP8 = "tensor_quant_fp8"; COL_TRANSPOSE_FP8 = "col_transpose_fp8"
     MIXED_NVFP4 = "mixed_nvfp4"; WIRE_HAD8 = "wire_had8"; WIRE_HAD6_PK = "wire_had6_pk"
 class TransferMechanism(str, Enum):
-    LOCAL_SRAM_FUSED = "local_sram_fused"; POSTED_P2P_WRITE = "posted_p2p_write"; PULL_P2P_READ = "pull_p2p_read"
+    LOCAL_SRAM_FUSED = "local_sram_fused"; INTER_DIE_COHERENT = "inter_die_coherent"; POSTED_P2P_WRITE = "posted_p2p_write"; PULL_P2P_READ = "pull_p2p_read"
     HOST_PINNED_SOCKET_RAIL = "host_pinned_socket_rail"; RDMA_WRITE_IMM = "rdma_write_imm"; TB5_MESH0_RDMA_WRITE = "tb5_mesh0_rdma_write"
 class SyncDomain(str, Enum):
     NONE = "none"; SYS_RELEASE_ACQUIRE = "sys_release_acquire"; HOST_PINNED_DOORBELL = "host_pinned_doorbell"
@@ -74,6 +74,7 @@ class InterconnectLink:
     write_bw_gbs: Optional[float] = None; read_bw_gbs: Optional[float] = None
     preferred_mechanism: TransferMechanism = TransferMechanism.POSTED_P2P_WRITE
     sync_domain: SyncDomain = SyncDomain.SYS_RELEASE_ACQUIRE; rail_addr: str = ""
+    src_domain: int = 0; dst_domain: int = 0
     def effective_bw_gbs(self, mechanism: Optional[TransferMechanism] = None) -> float:
         mech = mechanism or self.preferred_mechanism
         if mech == TransferMechanism.PULL_P2P_READ:
@@ -81,6 +82,8 @@ class InterconnectLink:
             if self.transport == "pcie_p2p": return max(0.05, float(self.bandwidth_gbs) * 0.40)
         return max(0.05, float(self.write_bw_gbs if self.write_bw_gbs is not None else self.bandwidth_gbs))
     is_intra_node = property(lambda self: self.src_node == self.dst_node)
+    is_intra_device = property(lambda self: self.src_node == self.dst_node and self.src_device == self.dst_device)
+    is_inter_die = property(lambda self: self.is_intra_device and self.src_domain != self.dst_domain)
 PCIE5_X16_P2P_LINK = InterconnectLink("pcie5_p2p_0", "pcie_p2p", 56.0, 2.5, True, 8, write_bw_gbs=56.0, read_bw_gbs=22.0, preferred_mechanism=TransferMechanism.POSTED_P2P_WRITE, sync_domain=SyncDomain.SYS_RELEASE_ACQUIRE)
 _TB5_PROF = resolve_transport_profile(80_000_000_000, "direct-nhi")
 TB5_MESH0_RDMA_LINK = InterconnectLink("mesh0_one_sided_0", getattr(_TB5_PROF, "transport", "direct-nhi"), _TB5_PROF.rate_gbs, _TB5_PROF.latency_us, True, 8, write_bw_gbs=_TB5_PROF.rate_gbs, read_bw_gbs=_TB5_PROF.rate_gbs, preferred_mechanism=TransferMechanism.TB5_MESH0_RDMA_WRITE, sync_domain=SyncDomain.MTL_SHARED_EVENT)
@@ -100,7 +103,7 @@ class TileTransferEdge:
     scan_direction: str = "forward"; operand_order: str = "peer_left"
     interval: tuple[int, int] | None = None; scan_gain_mode: str = "scalar"; transition_transpose: bool = False
     effective_scalar_gain = property(lambda self: bool(self.is_block_scalar_gain and self.scan_gain_mode not in ("diag", "matrix_wy") and not classify_monoid_algebra(self.monoid_kind).is_matrix_scan))
-    is_local_fusable = property(lambda self: self.src.node_id == self.dst.node_id and self.src.device_id == self.dst.device_id)
+    is_local_fusable = property(lambda self: self.src.node_id == self.dst.node_id and self.src.device_id == self.dst.device_id and self.src.domain_id == self.dst.domain_id)
     wire_bytes = property(lambda self: int(math.ceil(self.num_rows * self.row_elems * (effective_bpe(self.codec) / 8.0))) + self.num_rows * self.aux_bytes_per_row)
 
 def _adjoint_index_map(imap: TileIndexMap) -> TileIndexMap:
@@ -108,9 +111,14 @@ def _adjoint_index_map(imap: TileIndexMap) -> TileIndexMap:
     return replace(imap, kind=swap[imap.kind]) if imap.kind in swap else imap
 
 def _reverse_link_id(link_id: str, src: Placement, dst: Placement) -> str:
-    if not link_id or (src.node_id == dst.node_id and src.device_id == dst.device_id): return link_id
-    sn, dn, sg, dg = int(src.node_id), int(dst.node_id), int(src.device_id), int(dst.device_id)
-    pats = ((f"_n{sn}_to_n{dn}", f"_n{dn}_to_n{sn}"), (f"n{sn}_to_n{dn}", f"n{dn}_to_n{sn}"), (f"ws{sn + 1}_to_ws{dn + 1}", f"ws{dn + 1}_to_ws{sn + 1}")) if sn != dn else ((f"_g{sg}_to_g{dg}", f"_g{dg}_to_g{sg}"), (f"_g{sg}_g{dg}", f"_g{dg}_g{sg}"))
+    if not link_id or (src.node_id == dst.node_id and src.device_id == dst.device_id and src.domain_id == dst.domain_id): return link_id
+    sn, dn, sg, dg, sd, dd = int(src.node_id), int(dst.node_id), int(src.device_id), int(dst.device_id), int(src.domain_id), int(dst.domain_id)
+    if sn != dn:
+        pats = ((f"_n{sn}_to_n{dn}", f"_n{dn}_to_n{sn}"), (f"n{sn}_to_n{dn}", f"n{dn}_to_n{sn}"), (f"ws{sn + 1}_to_ws{dn + 1}", f"ws{dn + 1}_to_ws{sn + 1}"))
+    elif sg != dg:
+        pats = ((f"_g{sg}_to_g{dg}", f"_g{dg}_to_g{sg}"), (f"_g{sg}_g{dg}", f"_g{dg}_g{sg}"))
+    else:
+        pats = ((f"_d{sd}_to_d{dd}", f"_d{dd}_to_d{sd}"), (f"_d{sd}_d{dd}", f"_d{dd}_d{sd}"))
     return next((link_id.replace(p, r, 1) for p, r in pats if p in link_id), "")
 
 def adjoint_tile_transfer_edge(edge: TileTransferEdge) -> TileTransferEdge | tuple[TileTransferEdge, TileTransferEdge]:
@@ -159,7 +167,60 @@ class InterconnectFabric:
     def link_by_id(self, link_id: str) -> Optional[InterconnectLink]: return next((lk for lk in self.links if lk.link_id == link_id), None)
     def node_share(self, node_id: int) -> float: return next((float(sh) for nid, sh in self.node_shares if nid == node_id), 1.0)
     def direct_links(self, src: Placement, dst: Placement) -> tuple[InterconnectLink, ...]:
-        return tuple(lk for lk in self.links if lk.src_node == src.node_id and lk.dst_node == dst.node_id and ((not lk.is_intra_node) or (lk.src_device == src.device_id and lk.dst_device == dst.device_id)))
+        out: list[InterconnectLink] = []
+        for lk in self.links:
+            if lk.src_node != src.node_id or lk.dst_node != dst.node_id:
+                continue
+            if lk.is_intra_node and (lk.src_device != src.device_id or lk.dst_device != dst.device_id):
+                continue
+            if lk.is_intra_device and (lk.src_domain != src.domain_id or lk.dst_domain != dst.domain_id):
+                continue
+            out.append(lk)
+        return tuple(out)
+    def inter_die_links_for(self, node_id: int, device_id: int = 0) -> tuple[InterconnectLink, ...]:
+        existing = tuple(lk for lk in self.links if lk.is_inter_die and lk.src_node == int(node_id) and lk.src_device == int(device_id))
+        if existing:
+            return existing
+        arch = self.node_arches.get(int(node_id))
+        if arch is None or not arch.inter_die_links:
+            return ()
+        eff = float(arch.inter_die_bw_efficiency)
+        coh = arch.die_fabric.coherent_access_path()
+        out: list[InterconnectLink] = []
+        for lk in arch.inter_die_links:
+            s_dom, d_dom = int(lk.src), int(lk.dst)
+            raw_bw = max(0.05, float(lk.rate_gbs) * eff)
+            w_bw = min(raw_bw, float(coh.write_bw_gbs)) if coh is not None else raw_bw
+            r_bw = min(raw_bw, float(coh.read_bw_gbs)) if coh is not None else raw_bw
+            out.append(InterconnectLink(
+                link_id=f"inter_die_n{int(node_id)}_g{int(device_id)}_d{s_dom}_to_d{d_dom}",
+                transport="inter_die_coherent",
+                bandwidth_gbs=raw_bw,
+                latency_us=float(lk.latency_us),
+                full_duplex=True,
+                num_virtual_channels=max(1, int(arch.die_fabric.max_dbo_microbatches)),
+                src_node=int(node_id), dst_node=int(node_id),
+                src_device=int(device_id), dst_device=int(device_id),
+                write_bw_gbs=w_bw, read_bw_gbs=r_bw,
+                preferred_mechanism=TransferMechanism.INTER_DIE_COHERENT,
+                sync_domain=SyncDomain.SYS_RELEASE_ACQUIRE,
+                src_domain=s_dom, dst_domain=d_dom,
+            ))
+        return tuple(out)
+    def materialize_inter_die_links(self) -> "InterconnectFabric":
+        seen = {(lk.src_node, lk.src_device, lk.src_domain, lk.dst_node, lk.dst_device, lk.dst_domain, lk.transport) for lk in self.links}
+        added: list[InterconnectLink] = []
+        for nid in sorted(self.node_arches):
+            for lk in self.inter_die_links_for(nid, 0):
+                key = (lk.src_node, lk.src_device, lk.src_domain, lk.dst_node, lk.dst_device, lk.dst_domain, lk.transport)
+                if key not in seen:
+                    seen.add(key)
+                    added.append(lk)
+        return self if not added else replace(self, links=self.links + tuple(added))
+    @classmethod
+    def for_single_node(cls, node: NodeArch, *, node_id: int = 0, device_id: int = 0) -> "InterconnectFabric":
+        base = cls(fabric_id=f"node_{node.sku_id}_d{int(device_id)}", links=(), node_arches={int(node_id): node})
+        return base.materialize_inter_die_links()
     def fastest_link(self, src: Placement, dst: Placement) -> Optional[InterconnectLink]:
         return max(c, key=lambda lk: (lk.effective_bw_gbs(), -lk.latency_us)) if (c := self.direct_links(src, dst)) else None
 
@@ -493,6 +554,13 @@ class PersistentKernelPlan:
     op_tile_shapes: tuple[tuple[str, int, int, int], ...]
     est_total_us: float
     max_coresident_tgs: int
+    active_domains: int = 1
+    domain_tg_counts: tuple[int, ...] = ()
+    domain_partitioned: bool = False
+    execution_mode: str = "single_domain"
+    domain_split_mode: str = "none"
+    cross_domain_edges: tuple[str, ...] = ()
+    sync_mode: str = "domain"
 
 @dataclass(frozen=True)
 class ExecutionLoweringPlan:
