@@ -37,6 +37,8 @@ _TG_GLOBAL_RE = re.compile(
     r"^@([A-Za-z0-9_.$]+)\s*=\s*internal\s+(?:unnamed_addr\s+)?addrspace\(3\)\s+global\s+\[(\d+)\s+x\s+([a-z0-9]+)\]\s+undef,\s*align\s+(\d+)\s*$",
     re.MULTILINE,
 )
+_INTERNAL_GLOBAL_RE = re.compile(r"^@([A-Za-z0-9_.$]+)\s*=\s*internal\b", re.MULTILINE)
+_INTERNAL_FN_RE = re.compile(r"^define\s+internal\s+[^@\n]*@([A-Za-z0-9_.$]+)\(", re.MULTILINE)
 _DEF_RE = re.compile(
     r"^define\s+void\s+@([A-Za-z0-9_.$]+)\((.+)\)\s*local_unnamed_addr\s*#0\s*\{",
     re.MULTILINE,
@@ -309,6 +311,22 @@ def _lift_kernel_ir(air_ir: str, arg_schema: Sequence[tuple[str, str, str]], hel
         return ""
 
     clean_prefix = _TG_GLOBAL_RE.sub(_strip_tg, prefix)
+
+    # Alpha-rename module-level internal globals/helpers per lifted kernel so
+    # distinct kernels sharing a symbol prefix (e.g. different codecs with identical
+    # tile/shape) never collide on @<kname>_dlo / @<kname>_szlo in the merged module.
+    scoped_syms: list[tuple[str, str]] = []
+    seen_scoped: set[str] = set()
+    for pat, tag in ((_INTERNAL_GLOBAL_RE, "g"), (_INTERNAL_FN_RE, "f")):
+        for m_sym in pat.finditer(clean_prefix):
+            old_sym = m_sym.group(1)
+            if old_sym not in seen_scoped:
+                seen_scoped.add(old_sym)
+                scoped_syms.append((old_sym, f"{helper_name}_{tag}{len(scoped_syms)}"))
+    for old_sym, new_sym in scoped_syms:
+        sym_pat = rf"(?<![A-Za-z0-9_.])@{re.escape(old_sym)}(?![A-Za-z0-9_.])"
+        clean_prefix = re.sub(sym_pat, f"@{new_sym}", clean_prefix)
+        fn_body = re.sub(sym_pat, f"@{new_sym}", fn_body)
 
     sz_var_to_fn: dict[str, str] = {}
     for m_sz in _SZ_CALL_RE.finditer(fn_body):
