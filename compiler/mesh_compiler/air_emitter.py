@@ -204,20 +204,23 @@ def emit_scalar_expr_air_ssa(expr: Any, val_var: Any, pfx: str = "se") -> Tuple[
             if op == "exp2":
                 o = _tmp("e2"); lines.append(f"  {o} = call fast float @air.fast_exp2.f32(float {v}) #11"); return o
             if op == "log":
+                from .algebra import SCALAR_POS_EPS
                 m, o = _tmp("lm"), _tmp("log")
-                lines.extend([f"  {m} = call fast float @air.fast_fmax.f32(float {v}, float {_f32_llvm_hex(1.0e-30)}) #11", f"  {o} = call fast float @air.fast_log.f32(float {m}) #11"])
+                lines.extend([f"  {m} = call fast float @air.fast_fmax.f32(float {v}, float {_f32_llvm_hex(SCALAR_POS_EPS)}) #11", f"  {o} = call fast float @air.fast_log.f32(float {m}) #11"])
                 return o
             if op == "log2":
+                from .algebra import SCALAR_POS_EPS
                 m, lg, o = _tmp("l2m"), _tmp("l2l"), _tmp("l2")
                 lines.extend([
-                    f"  {m} = call fast float @air.fast_fmax.f32(float {v}, float {_f32_llvm_hex(1.0e-30)}) #11",
+                    f"  {m} = call fast float @air.fast_fmax.f32(float {v}, float {_f32_llvm_hex(SCALAR_POS_EPS)}) #11",
                     f"  {lg} = call fast float @air.fast_log.f32(float {m}) #11",
                     f"  {o} = fmul fast float {lg}, {_f32_llvm_hex(1.4426950408889634)}",
                 ])
                 return o
             if op == "rsqrt":
+                from .algebra import SCALAR_POS_EPS
                 m, o = _tmp("rsm"), _tmp("rsq")
-                lines.extend([f"  {m} = call fast float @air.fast_fmax.f32(float {v}, float {_f32_llvm_hex(1.0e-30)}) #11", f"  {o} = call fast float @air.fast_rsqrt.f32(float {m}) #11"])
+                lines.extend([f"  {m} = call fast float @air.fast_fmax.f32(float {v}, float {_f32_llvm_hex(SCALAR_POS_EPS)}) #11", f"  {o} = call fast float @air.fast_rsqrt.f32(float {m}) #11"])
                 return o
             if op == "sqrt":
                 cl, cm, r, pr, z, o = _tmp("sqm"), _tmp("sqc"), _tmp("sqr"), _tmp("sqv"), _tmp("sqz"), _tmp("sq")
@@ -1201,7 +1204,7 @@ def _emit_nax_publish_stage(
     LM: int, LN: int, N: int, nsg: int, ext_m: Any, ext_n: Any, pred: bool,
     out_buf: str, sm_pub_ptr: str, strided_f32: bool, row_base: str, col_base: str,
     use_coop_store: bool, ct_d: _CtCfg, tY_init: str, sync_contract: Any,
-    strip_axis: str = "row", M_rows: int = 1,
+    strip_axis: str = "row", M_rows: int = 1, coherent_out: bool = False,
 ) -> str:
     """Stage 6 helper: ``store_dv_b16`` | TG-coalesced ``i64`` ``system_coherent`` | ``publish_wire_codec`` hook."""
     strip_tg_var = "%gy" if strip_axis == "col" else "%gx"
@@ -1217,6 +1220,8 @@ def _emit_nax_publish_stage(
             )
         flush_ir = _emit_vec_pub_flush_ir(LM, LN, N, nsg * 32, ext_m, ext_n, pred, out_buf, sm_base_ptr=sm_pub_ptr, strided_f32=strided_f32, pfx="nc_vp", row_base=row_base, col_base=col_base, strip_axis=strip_axis, M_rows=M_rows) if vec_pub else ""
         return flush_ir + _emit_air_pub_epilogue_ir(strip_tg_var, pfx="ncpub", sync_contract=sync_contract)
+    if coherent_out and not accum_out:
+        return _emit_vec_pub_flush_ir(LM, LN, N, nsg * 32, ext_m, ext_n, pred, out_buf, sm_base_ptr=sm_pub_ptr, strided_f32=strided_f32, pfx="nc_vp", row_base=row_base, col_base=col_base, strip_axis="row", M_rows=M_rows) if vec_pub else ""
     return f"{tY_init}{ct_d.store_dv_b16('%d_raw', '%tY_raw', '%nt')}\n" if use_coop_store else ""
 
 
@@ -1282,6 +1287,7 @@ class AirModuleBuilder:
         ozaki_cfg: Optional[Tuple[Any, ...]] = None,
         mr_unsigned: bool = False,
         out_radix_pack: Tuple[int, int] = (1, 1),
+        coherent_out: bool = False,
     ) -> AirKernelSpec:
         """Single parametric NAX GEMM transducer (direct HW MMA, CodecMicroIR TG, MR, codebook-space, & Ozaki CRT)."""
         from .codec_micro_ir import ScaleApplyOp, _micro_needs_i8_blk_scale, compute_apple_nax_sram_layout
@@ -1798,8 +1804,9 @@ class AirModuleBuilder:
         uses_e4m3_only = has_tg_micro and is_i8 and any(isinstance(op, ScaleApplyOp) and op.scale_fmt == "e4m3" for _, _, mc, _ in eff_strata for op in mc.ops)
         uses_e4m3 = has_tg_micro and is_i8 and any(_micro_needs_i8_blk_scale(mc) for _, _, mc, _ in eff_strata)
         gscale_arg = next((f"{wpfx}{sp.name}" for _, _, mc, wpfx in eff_strata for sp in mc.inputs if sp.role == "global_scale"), "") if uses_e4m3_only else ""
-        need_tid = sparse_tiles or (spec_kind is None) or (spec_kind in ("air_dyn", "gemm_i8", "gemm_i8_sc", "air_7b_mixed_tid_u3")) or pub_mode or has_tg_micro
-        eff_coop_store = (not pub_mode) and (not is_mr) if use_coop_store is None else (bool(use_coop_store) and not pub_mode and not is_mr)
+        slc_out = pub_mode or bool(coherent_out)
+        need_tid = sparse_tiles or (spec_kind is None) or (spec_kind in ("air_dyn", "gemm_i8", "gemm_i8_sc", "air_7b_mixed_tid_u3")) or slc_out or has_tg_micro
+        eff_coop_store = (not slc_out) and (not is_mr) if use_coop_store is None else (bool(use_coop_store) and not slc_out and not is_mr)
         sb_elem_b = 1 if is_i8 else 2
         a_elem_b = 2 if is_bf16 else 1
         eff_kwin_pre = k_lo if (K_win is None or int(K_win) <= 0) else int(K_win)
@@ -1818,8 +1825,8 @@ class AirModuleBuilder:
         sb_bytes, eff_alias, scales_in_tg, aux_sram, work_sram = (
             sram_lay.sb_bytes, sram_lay.eff_alias, sram_lay.scales_in_tg, sram_lay.aux_sram, sram_lay.work_sram,
         )
-        vec_pub = pub_mode and (not accum_out) and ((N % 4) == 0) and ((LN % 4) == 0) and ((n_col_offset % 4) == 0)
-        if pwc == "bf16" and plan is not None and hasattr(plan, "vec_pub") and not bool(plan.vec_pub) and k_hi_i == 0 and sb_bytes == 0:
+        vec_pub = slc_out and (not accum_out) and ((N % 4) == 0) and ((LN % 4) == 0) and ((n_col_offset % 4) == 0)
+        if (not coherent_out) and pwc == "bf16" and plan is not None and hasattr(plan, "vec_pub") and not bool(plan.vec_pub) and k_hi_i == 0 and sb_bytes == 0:
             vec_pub = False
         if _is_compressed_wire_codec(pwc) and pub_mode and (not vec_pub or (LN % 64) != 0 or (N % 64) != 0):
             raise ValueError(f"publish_wire_codec={pwc!r} requires pub_mode with 64-aligned LN={LN} and N={N}")
@@ -2381,7 +2388,7 @@ class AirModuleBuilder:
             if accum_out and not pub_mode:
                 acc_pre = f"{ct_d.ptr('%dp', '%d_raw', '%i')}\n  %dp_b = bitcast i8* %dp to bfloat*\n  %old_bf = load bfloat, bfloat* %dp_b, align 2\n  %old_f = fpext bfloat %old_bf to float\n  %pre_f = fadd fast float %old_f, %val_f\n"
                 st_ir = "  store bfloat %bf, bfloat* %dp_b, align 2\n"
-            elif pub_mode and not accum_out:
+            elif slc_out and not accum_out:
                 st_ir = _emit_pub_tg_stage(ln_sh, "%bf", "%sm_pub_base", strided_f32=strided_f32) if vec_pub else _emit_pub_volatile_store(N, ext_m_hi, ext_n_hi, pred, bf_var="%bf", out_buf=f"%{bnm['O']}", col_base=out_col64)
             elif eff_coop_store:
                 st_ir = f"{ct_d.ptr('%dp', '%d_raw', '%i')}\n  %dp_b = bitcast i8* %dp to bfloat*\n  store bfloat %bf, bfloat* %dp_b, align 2\n"
@@ -2570,7 +2577,7 @@ class AirModuleBuilder:
                     if pred_n:
                         mr_ir.append(f"  %gcn_{t} = icmp ult i64 %gc_{t}, {N}\n  br i1 %gcn_{t}, label %ms_do_{t}, label %ms_dn_{t}\nms_do_{t}:\n")
                     mr_ir.append(f"  %yr_{t} = mul nuw i64 %gr_{t}, {N}\n  %yi_{t} = add nuw i64 %yr_{t}, %gc_{t}\n  %yp_{t} = getelementptr inbounds bfloat, bfloat addrspace(1)* %{bnm['O']}, i64 %yi_{t}\n")
-                    if pub_mode:
+                    if slc_out:
                         mr_ir.append(f"  %bi_{t} = bitcast bfloat %bf{t} to i16\n  %ypi_{t} = bitcast bfloat addrspace(1)* %yp_{t} to i16 addrspace(1)*\n  call void @air.store.system_coherent.volatile.i16.p1i16(i16 %bi_{t}, i16 addrspace(1)* noundef align 2 %ypi_{t}) #9\n")
                     else:
                         mr_ir.append(f"  store bfloat %bf{t}, bfloat addrspace(1)* %yp_{t}, align 2\n")
@@ -2584,7 +2591,7 @@ class AirModuleBuilder:
             LM=LM, LN=LN, N=N, nsg=nsg, ext_m=ext_m_hi, ext_n=ext_n_hi, pred=pred,
             out_buf=f"%{bnm['O']}", sm_pub_ptr=sm_pub_ptr, strided_f32=strided_f32,
             row_base=lrow_v, col_base=out_col_v, use_coop_store=eff_coop_store, ct_d=ct_d, tY_init=tY_init, sync_contract=eff_sc,
-            strip_axis=str(publish_strip_axis or "row"), M_rows=max(1, int(M_exact or LM)),
+            strip_axis=str(publish_strip_axis or "row"), M_rows=max(1, int(M_exact or LM)), coherent_out=bool(coherent_out),
         )
         lut_glob_ir = ("\n".join(tg_lut_globals) + "\n") if tg_lut_globals else ""
         lut_init_ir = ("".join(tg_lut_preload) + "  call void @air.wg.barrier(i32 2, i32 1) #15\n") if tg_lut_preload else ""
@@ -3077,8 +3084,8 @@ class AirModuleBuilder:
             "declare i32 @air.simd_shuffle.i32(i32, i16) local_unnamed_addr #15",
             "declare float @air.simd_shuffle_xor.f32(float, i16) local_unnamed_addr #15",
             "declare void @air.wg.barrier(i32, i32) local_unnamed_addr #15",
-            *(f"declare i{w} @air.load.system_coherent.volatile.i{w}.p1i{w}(i{w} addrspace(1)* noundef) local_unnamed_addr #9" for w in (16, 32, 64)),
-            *(f"declare void @air.store.system_coherent.volatile.i{w}.p1i{w}(i{w}, i{w} addrspace(1)* noundef) local_unnamed_addr #9" for w in (16, 32, 64)),
+            *(f"declare i{w} @air.load.system_coherent.volatile.i{w}.p1i{w}(i{w} addrspace(1)* noundef) local_unnamed_addr #9" for w in (8, 16, 32, 64)),
+            *(f"declare void @air.store.system_coherent.volatile.i{w}.p1i{w}(i{w}, i{w} addrspace(1)* noundef) local_unnamed_addr #9" for w in (8, 16, 32, 64)),
             "declare void @air.atomic.fence(i32, i32, i32) local_unnamed_addr #9",
             "declare i32 @air.atomic.global.load.i32(i32 addrspace(1)* nocapture, i32, i32, i1) local_unnamed_addr #9",
             "declare i32 @air.atomic.global.add.u.i32(i32 addrspace(1)* nocapture, i32, i32, i32, i1) local_unnamed_addr #9",

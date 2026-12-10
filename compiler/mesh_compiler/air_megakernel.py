@@ -22,7 +22,7 @@ from .air_emitter import (
 )
 from .algebra import ContractOp, PointwiseOp, RowFoldOp
 from .fabric_flow_ir import PersistentKernelPlan
-from .hardware_model import AirCapability, NodeArch, air_capability_for_node
+from .hardware_model import AirCapability, NodeArch, TGPlacementLaw, air_capability_for_node
 from .tile_monoid_ir import LoweringISA, TileMonoidProgram, resolve_canonical_epilogue
 
 MEGA_CTRL_BYTES = 16384
@@ -67,6 +67,7 @@ class MegakernelArtifact:
     const_slab_bytes: bytes = b""
     const_slab_slot: int = -1
     has_gen_slot_bufs: bool = False
+    domain_replica_edges: tuple[tuple[str, int, int], ...] = ()
 
 
 def _align16(n: int) -> int:
@@ -102,6 +103,73 @@ def is_megakernel_eligible(
     return True
 
 
+def _emit_domain_index_ir(pl: TGPlacementLaw, n_doms: int, dom_tgs: int, wg_size: int) -> str:
+    """Invert capabilities-declared ``TGPlacementLaw`` into ``(%dom_id, %dom_id64, %local_tg, %dom_tid)``."""
+    d_cnt = max(1, int(n_doms))
+    if d_cnt <= 1 or pl.mapping_kind == "uniform":
+        return (
+            "  %dom_id = add i32 0, 0\n"
+            "  %dom_id64 = zext i32 %dom_id to i64\n"
+            "  %local_tg = add i32 %tg_id, 0\n"
+            "  %dom_tid = add i32 %gid, 0\n"
+        )
+    lines: list[str] = []
+    if pl.mapping_kind == "block_cycle":
+        b = max(1, int(pl.block_tgs))
+        cyc = pl.cycle if pl.cycle else tuple(range(d_cnt))
+        clen = len(cyc)
+        ph = int(pl.phase_blocks) % clen
+        lines.append(f"  %__dp_blk = udiv i32 %tg_id, {b}\n")
+        lines.append(f"  %__dp_inb = urem i32 %tg_id, {b}\n")
+        if ph > 0:
+            lines.append(f"  %__dp_bph = add nuw i32 %__dp_blk, {ph}\n")
+            blk_src = "%__dp_bph"
+        else:
+            blk_src = "%__dp_blk"
+        lines.append(f"  %__dp_ci = urem i32 {blk_src}, {clen}\n")
+        if tuple(int(c) % d_cnt for c in cyc) == tuple(range(clen)) and clen == d_cnt:
+            lines.append("  %dom_id = add i32 %__dp_ci, 0\n")
+            lines.append(f"  %__dp_cy = udiv i32 %__dp_blk, {clen}\n")
+            lines.append(f"  %__dp_lt0 = mul nuw i32 %__dp_cy, {b}\n")
+            lines.append("  %local_tg = add nuw i32 %__dp_lt0, %__dp_inb\n")
+        else:
+            cur_d = f"i32 {int(cyc[0]) % d_cnt}"
+            occ_per_dom = [sum(1 for c in cyc if (int(c) % d_cnt) == dd) for dd in range(d_cnt)]
+            pref_in_cyc: list[int] = []
+            seen_c = [0] * d_cnt
+            for c in cyc:
+                cd = int(c) % d_cnt
+                pref_in_cyc.append(seen_c[cd])
+                seen_c[cd] += 1
+            cur_p = f"i32 {pref_in_cyc[0]}"
+            cur_m = f"i32 {occ_per_dom[int(cyc[0]) % d_cnt]}"
+            for idx_c in range(1, clen):
+                cd = int(cyc[idx_c]) % d_cnt
+                lines.append(f"  %__dp_eq_{idx_c} = icmp eq i32 %__dp_ci, {idx_c}\n")
+                lines.append(f"  %__dp_d_{idx_c} = select i1 %__dp_eq_{idx_c}, i32 {cd}, {cur_d}\n")
+                lines.append(f"  %__dp_p_{idx_c} = select i1 %__dp_eq_{idx_c}, i32 {pref_in_cyc[idx_c]}, {cur_p}\n")
+                lines.append(f"  %__dp_m_{idx_c} = select i1 %__dp_eq_{idx_c}, i32 {occ_per_dom[cd]}, {cur_m}\n")
+                cur_d = f"i32 %__dp_d_{idx_c}"
+                cur_p = f"i32 %__dp_p_{idx_c}"
+                cur_m = f"i32 %__dp_m_{idx_c}"
+            lines.append(f"  %dom_id = add {cur_d}, 0\n")
+            lines.append(f"  %__dp_cy = udiv i32 %__dp_blk, {clen}\n")
+            lines.append(f"  %__dp_cb = mul nuw {cur_m}, %__dp_cy\n")
+            lines.append(f"  %__dp_bo = add nuw i32 %__dp_cb, {cur_p.split()[-1]}\n")
+            lines.append(f"  %__dp_lt0 = mul nuw i32 %__dp_bo, {b}\n")
+            lines.append("  %local_tg = add nuw i32 %__dp_lt0, %__dp_inb\n")
+    elif pl.mapping_kind == "contiguous":
+        lines.append(f"  %dom_id = udiv i32 %tg_id, {max(1, int(dom_tgs))}\n")
+        lines.append(f"  %local_tg = urem i32 %tg_id, {max(1, int(dom_tgs))}\n")
+    else:
+        lines.append(f"  %dom_id = urem i32 %tg_id, {d_cnt}\n")
+        lines.append(f"  %local_tg = udiv i32 %tg_id, {d_cnt}\n")
+    lines.append("  %dom_id64 = zext i32 %dom_id to i64\n")
+    lines.append(f"  %__dp_dg = mul nuw i32 %local_tg, {wg_size}\n")
+    lines.append("  %dom_tid = add nuw i32 %__dp_dg, %tid\n")
+    return "".join(lines)
+
+
 def _emit_grid_barrier(
     tag: str,
     sense_in: str,
@@ -112,8 +180,10 @@ def _emit_grid_barrier(
     cross_die: bool = False,
     reset_ptrs: Sequence[str] = (),
     abort_lbl: str = "exit_abort",
+    bcnt_ptr: str = "%p_bcnt",
+    bsense_ptr: str = "%p_bsense",
 ) -> str:
-    """Cooperative grid barrier with bounded spin limit, heartbeat, cross-die SLC coherence, and TG-uniform abort escape."""
+    """Cooperative grid or intra-domain barrier with bounded spin limit, heartbeat, SLC coherence, and abort escape."""
     sc = 3 if (cross_die or sys_flush) else 2
     pre_sys = "  call void @air.atomic.fence(i32 1, i32 5, i32 3) #9\n" if (sys_flush or cross_die) else ""
     post_sys = "  call void @air.atomic.fence(i32 1, i32 5, i32 3) #9\n" if cross_die else ""
@@ -142,19 +212,19 @@ def _emit_grid_barrier(
         f"  %{tag}_has_ab0 = icmp ne i32 %{tag}_ab0, 0\n"
         f"  br i1 %{tag}_has_ab0, label %{tag}_t0_ab, label %{tag}_arr\n"
         f"{tag}_arr:\n"
-        f"  %{tag}_old = call i32 @air.atomic.global.add.u.i32(i32 addrspace(1)* nocapture %p_bcnt, i32 1, i32 0, i32 {sc}, i1 true) #9\n"
+        f"  %{tag}_old = call i32 @air.atomic.global.add.u.i32(i32 addrspace(1)* nocapture {bcnt_ptr}, i32 1, i32 0, i32 {sc}, i1 true) #9\n"
         f"  %{tag}_last = icmp eq i32 %{tag}_old, {n_tgs - 1}\n"
         f"  br i1 %{tag}_last, label %{tag}_rel, label %{tag}_wait\n"
         f"{tag}_rel:\n"
-        f"  call void @air.atomic.global.store.i32(i32 addrspace(1)* nocapture %p_bcnt, i32 0, i32 0, i32 {sc}, i1 true) #9\n"
+        f"  call void @air.atomic.global.store.i32(i32 addrspace(1)* nocapture {bcnt_ptr}, i32 0, i32 0, i32 {sc}, i1 true) #9\n"
         f"{rst_ir}"
         f"  call void @air.atomic.fence(i32 1, i32 5, i32 {sc}) #9\n"
-        f"  call void @air.atomic.global.store.i32(i32 addrspace(1)* nocapture %p_bsense, i32 %{tag}_ns, i32 0, i32 {sc}, i1 true) #9\n"
+        f"  call void @air.atomic.global.store.i32(i32 addrspace(1)* nocapture {bsense_ptr}, i32 %{tag}_ns, i32 0, i32 {sc}, i1 true) #9\n"
         f"  store i32 0, i32 addrspace(3)* %p_smabort, align 4\n"
         f"  br label %{tag}_join\n"
         f"{tag}_wait:\n"
         f"  %{tag}_sp = phi i32 [ 0, %{tag}_arr ], [ %{tag}_spn, %{tag}_wlim ]\n"
-        f"  %{tag}_sv = call i32 @air.atomic.global.load.i32(i32 addrspace(1)* nocapture %p_bsense, i32 0, i32 {sc}, i1 true) #9\n"
+        f"  %{tag}_sv = call i32 @air.atomic.global.load.i32(i32 addrspace(1)* nocapture {bsense_ptr}, i32 0, i32 {sc}, i1 true) #9\n"
         f"  %{tag}_ok = icmp eq i32 %{tag}_sv, %{tag}_ns\n"
         f"  br i1 %{tag}_ok, label %{tag}_waited, label %{tag}_wchk\n"
         f"{tag}_wchk:\n"
@@ -181,7 +251,7 @@ def _emit_grid_barrier(
         f"{tag}_setab:\n"
         f"  call void @air.atomic.global.store.i32(i32 addrspace(1)* nocapture %p_abort, i32 1, i32 0, i32 {sc}, i1 true) #9\n"
         f"  call void @air.store.system_coherent.volatile.i32.p1i32(i32 1, i32 addrspace(1)* noundef align 4 %p_abort) #9\n"
-        f"  call void @air.atomic.global.store.i32(i32 addrspace(1)* nocapture %p_bsense, i32 %{tag}_ns, i32 0, i32 {sc}, i1 true) #9\n"
+        f"  call void @air.atomic.global.store.i32(i32 addrspace(1)* nocapture {bsense_ptr}, i32 %{tag}_ns, i32 0, i32 {sc}, i1 true) #9\n"
         f"  call void @air.atomic.fence(i32 1, i32 5, i32 3) #9\n"
         f"  br label %{tag}_t0_ab\n"
         f"{tag}_t0_ab:\n"
@@ -203,17 +273,25 @@ def _emit_grid_barrier(
 def _emit_bulk_copy_ir(
     tag: str, src_i8: str, dst_i8: str, nbytes: int, total_threads: int,
     *, src_slc: bool, dst_slc: bool, prev_lbl: str,
+    tid_var: str = "%gid", base_off_var: str | None = None,
 ) -> tuple[str, str]:
     n64, rem_b = nbytes // 8, nbytes % 8
-    n16 = rem_b // 2
+    n16, rem_1 = rem_b // 2, rem_b % 2
     lines: list[str] = [f"  br label %{tag}_pre\n{tag}_pre:\n"]
     cur_prev = f"{tag}_pre"
+    eff_src, eff_dst = src_i8, dst_i8
+    if base_off_var is not None:
+        lines.append(
+            f"  %{tag}_sb = getelementptr inbounds i8, i8 addrspace(1)* {src_i8}, i64 {base_off_var}\n"
+            f"  %{tag}_db = getelementptr inbounds i8, i8 addrspace(1)* {dst_i8}, i64 {base_off_var}\n"
+        )
+        eff_src, eff_dst = f"%{tag}_sb", f"%{tag}_db"
     if n64 > 0:
         lines.append(
-            f"  %{tag}_s64 = bitcast i8 addrspace(1)* {src_i8} to i64 addrspace(1)*\n"
-            f"  %{tag}_d64 = bitcast i8 addrspace(1)* {dst_i8} to i64 addrspace(1)*\n"
+            f"  %{tag}_s64 = bitcast i8 addrspace(1)* {eff_src} to i64 addrspace(1)*\n"
+            f"  %{tag}_d64 = bitcast i8 addrspace(1)* {eff_dst} to i64 addrspace(1)*\n"
             f"  br label %{tag}_h64\n{tag}_h64:\n"
-            f"  %{tag}_i = phi i32 [ %gid, %{cur_prev} ], [ %{tag}_in, %{tag}_b64 ]\n"
+            f"  %{tag}_i = phi i32 [ {tid_var}, %{cur_prev} ], [ %{tag}_in, %{tag}_b64 ]\n"
             f"  %{tag}_ok = icmp ult i32 %{tag}_i, {n64}\n"
             f"  br i1 %{tag}_ok, label %{tag}_b64, label %{tag}_e64\n{tag}_b64:\n"
             f"  %{tag}_i64 = zext i32 %{tag}_i to i64\n"
@@ -235,12 +313,12 @@ def _emit_bulk_copy_ir(
     if n16 > 0:
         b_off = n64 * 8
         lines.append(
-            f"  %{tag}_st = getelementptr inbounds i8, i8 addrspace(1)* {src_i8}, i64 {b_off}\n"
-            f"  %{tag}_dt = getelementptr inbounds i8, i8 addrspace(1)* {dst_i8}, i64 {b_off}\n"
+            f"  %{tag}_st = getelementptr inbounds i8, i8 addrspace(1)* {eff_src}, i64 {b_off}\n"
+            f"  %{tag}_dt = getelementptr inbounds i8, i8 addrspace(1)* {eff_dst}, i64 {b_off}\n"
             f"  %{tag}_s16 = bitcast i8 addrspace(1)* %{tag}_st to i16 addrspace(1)*\n"
             f"  %{tag}_d16 = bitcast i8 addrspace(1)* %{tag}_dt to i16 addrspace(1)*\n"
             f"  br label %{tag}_h16\n{tag}_h16:\n"
-            f"  %{tag}_j = phi i32 [ %gid, %{cur_prev} ], [ %{tag}_jn, %{tag}_b16 ]\n"
+            f"  %{tag}_j = phi i32 [ {tid_var}, %{cur_prev} ], [ %{tag}_jn, %{tag}_b16 ]\n"
             f"  %{tag}_jok = icmp ult i32 %{tag}_j, {n16}\n"
             f"  br i1 %{tag}_jok, label %{tag}_b16, label %{tag}_e16\n{tag}_b16:\n"
             f"  %{tag}_j64 = zext i32 %{tag}_j to i64\n"
@@ -259,6 +337,26 @@ def _emit_bulk_copy_ir(
             + f"  %{tag}_jn = add nuw i32 %{tag}_j, {total_threads}\n  br label %{tag}_h16\n{tag}_e16:\n"
         )
         cur_prev = f"{tag}_e16"
+    if rem_1 > 0:
+        b_off1 = n64 * 8 + n16 * 2
+        lines.append(
+            f"  %{tag}_k0 = icmp eq i32 {tid_var}, 0\n"
+            f"  br i1 %{tag}_k0, label %{tag}_b8, label %{tag}_e8\n{tag}_b8:\n"
+            f"  %{tag}_sp8 = getelementptr inbounds i8, i8 addrspace(1)* {eff_src}, i64 {b_off1}\n"
+            + (
+                f"  %{tag}_v8 = call i8 @air.load.system_coherent.volatile.i8.p1i8(i8 addrspace(1)* noundef align 1 %{tag}_sp8) #9\n"
+                if src_slc else
+                f"  %{tag}_v8 = load i8, i8 addrspace(1)* %{tag}_sp8, align 1\n"
+            )
+            + f"  %{tag}_dp8 = getelementptr inbounds i8, i8 addrspace(1)* {eff_dst}, i64 {b_off1}\n"
+            + (
+                f"  call void @air.store.system_coherent.volatile.i8.p1i8(i8 %{tag}_v8, i8 addrspace(1)* noundef align 1 %{tag}_dp8) #9\n"
+                if dst_slc else
+                f"  store i8 %{tag}_v8, i8 addrspace(1)* %{tag}_dp8, align 1\n"
+            )
+            + f"  br label %{tag}_e8\n{tag}_e8:\n"
+        )
+        cur_prev = f"{tag}_e8"
     _ = prev_lbl
     return "".join(lines), cur_prev
 
@@ -418,37 +516,41 @@ def _lift_kernel_ir(air_ir: str, arg_schema: Sequence[tuple[str, str, str]], hel
     )
 
 
-_STORE_F32_G_RE = re.compile(
-    r"^(\s*)store\s+float\s+(%[A-Za-z0-9_.]+|[-0-9.eE+]+|0x[0-9a-fA-F]+),\s*float\s+addrspace\(1\)\*\s+(%[A-Za-z0-9_.]+),\s*align\s+\d+\s*$",
-    re.MULTILINE,
-)
-_STORE_I32_G_RE = re.compile(
-    r"^(\s*)store\s+i32\s+(%[A-Za-z0-9_.]+|-?\d+),\s*i32\s+addrspace\(1\)\*\s+(%[A-Za-z0-9_.]+),\s*align\s+\d+\s*$",
+_STORE_GLOBAL_RE = re.compile(
+    r"^(\s*)store\s+(i8|i16|bfloat|half|float|i32|i64|<2 x bfloat>)\s+(%[A-Za-z0-9_.]+|[-0-9.eE+]+|0x[0-9a-fA-F]+),\s*(?:i8|i16|bfloat|half|float|i32|i64|<2 x bfloat>)\s+addrspace\(1\)\*\s+(%[A-Za-z0-9_.]+),\s*align\s+\d+\s*$",
     re.MULTILINE,
 )
 
 
-def _rewrite_cross_die_scalar_stores(body_ir: str, tag_pfx: str) -> str:
-    """Rewrite 32-bit global scalar stores to masked SLC system-coherent stores to prevent cross-die L2 line false sharing."""
+def _rewrite_cross_die_global_stores(body_ir: str, tag_pfx: str) -> str:
+    """Rewrite all global scalar/vec2 stores to masked SLC system-coherent stores for tile-replicated multi-domain edges."""
     ctr = [0]
 
-    def _sub_f32(m: re.Match[str]) -> str:
+    def _sub(m: re.Match[str]) -> str:
         i = ctr[0]
         ctr[0] = i + 1
-        ind, val, ptr = m.group(1), m.group(2), m.group(3)
-        return (
-            f"{ind}%__xd_v_{tag_pfx}_{i} = bitcast float {val} to i32\n"
-            f"{ind}%__xd_p_{tag_pfx}_{i} = bitcast float addrspace(1)* {ptr} to i32 addrspace(1)*\n"
-            f"{ind}call void @air.store.system_coherent.volatile.i32.p1i32(i32 %__xd_v_{tag_pfx}_{i}, i32 addrspace(1)* noundef align 4 %__xd_p_{tag_pfx}_{i}) #9"
-        )
+        ind, ty, val, ptr = m.group(1), m.group(2), m.group(3), m.group(4)
+        if ty == "i8":
+            return f"{ind}call void @air.store.system_coherent.volatile.i8.p1i8(i8 {val}, i8 addrspace(1)* noundef align 1 {ptr}) #9"
+        if ty == "i16":
+            return f"{ind}call void @air.store.system_coherent.volatile.i16.p1i16(i16 {val}, i16 addrspace(1)* noundef align 2 {ptr}) #9"
+        if ty in ("bfloat", "half"):
+            return (
+                f"{ind}%__xd_v_{tag_pfx}_{i} = bitcast {ty} {val} to i16\n"
+                f"{ind}%__xd_p_{tag_pfx}_{i} = bitcast {ty} addrspace(1)* {ptr} to i16 addrspace(1)*\n"
+                f"{ind}call void @air.store.system_coherent.volatile.i16.p1i16(i16 %__xd_v_{tag_pfx}_{i}, i16 addrspace(1)* noundef align 2 %__xd_p_{tag_pfx}_{i}) #9"
+            )
+        if ty == "i32":
+            return f"{ind}call void @air.store.system_coherent.volatile.i32.p1i32(i32 {val}, i32 addrspace(1)* noundef align 4 {ptr}) #9"
+        if ty in ("float", "<2 x bfloat>"):
+            return (
+                f"{ind}%__xd_v_{tag_pfx}_{i} = bitcast {ty} {val} to i32\n"
+                f"{ind}%__xd_p_{tag_pfx}_{i} = bitcast {ty} addrspace(1)* {ptr} to i32 addrspace(1)*\n"
+                f"{ind}call void @air.store.system_coherent.volatile.i32.p1i32(i32 %__xd_v_{tag_pfx}_{i}, i32 addrspace(1)* noundef align 4 %__xd_p_{tag_pfx}_{i}) #9"
+            )
+        return f"{ind}call void @air.store.system_coherent.volatile.i64.p1i64(i64 {val}, i64 addrspace(1)* noundef align 8 {ptr}) #9"
 
-    def _sub_i32(m: re.Match[str]) -> str:
-        ind, val, ptr = m.group(1), m.group(2), m.group(3)
-        return f"{ind}call void @air.store.system_coherent.volatile.i32.p1i32(i32 {val}, i32 addrspace(1)* noundef align 4 {ptr}) #9"
-
-    out = _STORE_F32_G_RE.sub(_sub_f32, body_ir)
-    out = _STORE_I32_G_RE.sub(_sub_i32, out)
-    return out
+    return _STORE_GLOBAL_RE.sub(_sub, body_ir)
 
 
 def _rewrite_tg_refs(body_ir: str, tg_arrays: Sequence[tuple[str, int, str, int]], tg_sym: str, max_sram: int) -> str:
@@ -491,13 +593,29 @@ def compile_persistent_megakernel(
     if not dispatches:
         return None
     cap: AirCapability = air_capability_for_node(node)
-    cross_die = int(node.die_fabric.coherence_domains) > 1
-    bar_sc = 3 if cross_die else 2
+    df = node.die_fabric
+    pl = df.tg_placement
+    line_b = max(1, int(df.coherence_line_bytes))
     n_tgs = int(kernel_plan.grid_tgs)
     nsg = int(kernel_plan.num_subgroups)
     wg_size = int(kernel_plan.threads_per_tg)
     if n_tgs < 1 or nsg < 1 or (nsg & (nsg - 1)) != 0 or wg_size != nsg * 32:
         return None
+    dom_counts = kernel_plan.domain_tg_counts or df.domain_tg_counts(n_tgs)
+    active_doms = int(kernel_plan.active_domains) if kernel_plan.active_domains > 0 else df.active_domain_count(n_tgs)
+    dom_part = bool(kernel_plan.domain_partitioned) and active_doms > 1
+    intra_inv = df.intra_dispatch_invalidates_remote_l2()
+    n_doms = active_doms if dom_part else 1
+    if dom_part:
+        act_c = [c for c in dom_counts if c > 0]
+        if len(act_c) != n_doms or (len(set(act_c)) != 1 and not intra_inv):
+            return None
+        dom_tgs = act_c[0]
+    else:
+        dom_tgs = n_tgs
+    dom_threads = dom_tgs * wg_size
+    cross_die = dom_part
+    bar_sc = 3 if cross_die else 2
     total_threads = n_tgs * wg_size
     cu = node.primary_cu
     eff_gen_slots = max(1, int(gen_slots))
@@ -537,13 +655,15 @@ def compile_persistent_megakernel(
         disp_lifted.append(lk)
         disp_is_sub_wg.append(sub_wg)
 
+    ws_slots_per_op = n_doms if dom_part else 1
+    ws_limit = 2048 if dom_part else 4096
     any_worksteal = any(
-        n_tgs > 1
+        dom_tgs > 1
         and getattr(d, "indirect_buffer", None) is None
         and ("gid_u1" not in [sk for sk, _ in lk.sys_kinds])
         and ("gid_u2" not in [sk for sk, _ in lk.sys_kinds])
-        and (max(1, int(d.grid[0])) * max(1, int(d.grid[1])) * max(1, int(d.grid[2])) > n_tgs)
-        and (512 + 32 * di < 4096)
+        and ((max(1, int(d.grid[0])) * max(1, int(d.grid[1])) * max(1, int(d.grid[2]))) > n_tgs)
+        and (512 + 32 * ((di + 1) * ws_slots_per_op) <= ws_limit)
         for di, (d, lk) in enumerate(zip(dispatches, disp_lifted))
     )
     if max_sram + (8 if n_tgs == 1 else 0) + (16 if any_worksteal else 0) + 4 > int(cu.usable_sram_bytes):
@@ -552,37 +672,50 @@ def compile_persistent_megakernel(
     # 2. Deduplicate all bound MetalBuffers & const slabs into the unbounded GPU Device-Pointer Table (%PTR_TAB)
     buf_key_to_sym: dict[tuple[int, int], str] = {}
     buf_key_is_write: dict[tuple[int, int], bool] = {}
+    buf_key_is_rw: dict[tuple[int, int], bool] = {}
+    buf_key_nbytes: dict[tuple[int, int], int] = {}
     buf_key_order: list[tuple[int, int]] = []
     buf_key_obj: dict[tuple[int, int], tuple[Any, int]] = {}
 
-    def _reg_buf(buf: Any, off: int, is_write: bool) -> tuple[int, int]:
+    def _reg_buf(buf: Any, off: int, is_write: bool, *, is_rw: bool = False, nbytes: int = 0) -> tuple[int, int]:
         key = (int(buf.handle), int(buf.base_offset) + int(off))
         if key not in buf_key_to_sym:
             buf_key_to_sym[key] = f"%B{len(buf_key_order)}"
             buf_key_order.append(key)
             buf_key_obj[key] = (buf, int(off))
             buf_key_is_write[key] = bool(is_write)
-        elif is_write:
-            buf_key_is_write[key] = True
+            buf_key_is_rw[key] = bool(is_rw)
+            est_nb = int(nbytes) if int(nbytes) > 0 else max(0, int(getattr(buf, "nbytes", 0)) - int(off))
+            buf_key_nbytes[key] = est_nb
+        else:
+            if is_write:
+                buf_key_is_write[key] = True
+            if is_rw:
+                buf_key_is_rw[key] = True
+            if int(nbytes) > 0:
+                buf_key_nbytes[key] = max(buf_key_nbytes.get(key, 0), int(nbytes))
         return key
 
     in_keys: dict[str, tuple[int, int]] = {}
     out_keys: dict[str, tuple[int, int]] = {}
+    for nm, (eb, eo, enb) in edge_bindings.items():
+        k_e = (int(eb.handle), int(eb.base_offset) + int(eo))
+        buf_key_nbytes[k_e] = max(buf_key_nbytes.get(k_e, 0), int(enb))
     for nm in input_names:
-        eb, eo, _nb = edge_bindings[nm]
-        in_keys[nm] = _reg_buf(eb, eo, False)
+        eb, eo, enb = edge_bindings[nm]
+        in_keys[nm] = _reg_buf(eb, eo, False, nbytes=int(enb))
     for nm in output_names:
-        eb, eo, _nb = edge_bindings[nm]
-        out_keys[nm] = _reg_buf(eb, eo, True)
+        eb, eo, enb = edge_bindings[nm]
+        out_keys[nm] = _reg_buf(eb, eo, True, nbytes=int(enb))
     for s_nm, d_nm, sz in writeback_pairs:
         if sz > 0:
             sb, so, _ = edge_bindings[s_nm]
             db, do, _ = edge_bindings[d_nm]
-            _reg_buf(sb, so, False)
-            _reg_buf(db, do, True)
+            _reg_buf(sb, so, False, nbytes=int(sz))
+            _reg_buf(db, do, True, nbytes=int(sz))
 
     const_chunks = bytearray()
-    disp_arg_specs: list[list[tuple[str, Any]]] = []
+    disp_arg_specs: list[list[tuple[str, Any, bool]]] = []
     disp_read_keys: list[set[tuple[int, int]]] = []
     disp_write_keys: list[set[tuple[int, int]]] = []
     disp_ind_keys: list[tuple[int, int] | None] = []
@@ -596,11 +729,10 @@ def compile_persistent_megakernel(
         schema_bufs = [ak for ak, _, _ in getattr(d, "arg_schema", ()) if ak in ("buf_r", "buf_w", "buf_rw", "const_f32")]
         gen_b = getattr(d, "gen_buffer_bindings", ()) or ()
         has_gb = bool(gen_b) and len(gen_b) >= eff_gen_slots
-        d_specs: list[tuple[str, Any]] = []
+        d_specs: list[tuple[str, Any, bool]] = []
         dr_keys: set[tuple[int, int]] = set()
         dw_keys: set[tuple[int, int]] = set()
 
-        # Merge buffer_bindings and const_bindings sorted by Metal buffer slot index
         merged: list[tuple[int, str, Any]] = []
         for idx_b, (sl, mbuf, moff) in enumerate(d.buffer_bindings):
             merged.append((int(sl), "buf", (idx_b, mbuf, moff)))
@@ -619,11 +751,11 @@ def compile_persistent_megakernel(
                     const_chunks.extend(b"\x00" * pad)
                 c_off = len(const_chunks)
                 const_chunks.extend(payload if payload else b"\x00" * 16)
-                d_specs.append(("const", c_off))
+                d_specs.append(("const", c_off, False))
             else:
                 idx_b, mbuf, moff = payload
                 is_w = ak_b != "buf_r"
-                # Check if this slot varies across gen_slots (e.g. per-gen-slot collective ring/cfg buffers)
+                is_rw = ak_b == "buf_rw"
                 gen_entries: list[tuple[Any, int]] | None = None
                 if has_gb:
                     g_list: list[tuple[Any, int]] = []
@@ -644,10 +776,10 @@ def compile_persistent_megakernel(
                 if gen_entries is not None:
                     gt_id = len(gen_slot_tables)
                     gen_slot_tables.append(tuple(gen_entries))
-                    d_specs.append(("gen_buf", gt_id))
+                    d_specs.append(("gen_buf", gt_id, is_w))
                 else:
-                    k = _reg_buf(mbuf, moff, is_w)
-                    d_specs.append(("buf", k))
+                    k = _reg_buf(mbuf, moff, is_w, is_rw=is_rw)
+                    d_specs.append(("buf", k, is_w))
                     if ak_b != "buf_w":
                         dr_keys.add(k)
                     if is_w:
@@ -667,7 +799,58 @@ def compile_persistent_megakernel(
         disp_write_keys.append(dw_keys)
         disp_needs_sys.append(is_coll)
 
+    # Verify structural row_local alignment across all lowered dispatches; otherwise lower as tile_replicated.
+    if not dom_part:
+        eff_split = "none"
+    else:
+        can_rl = (kernel_plan.domain_split_mode == "row_local")
+        if can_rl:
+            for d, lk, ind_k, need_sys in zip(dispatches, disp_lifted, disp_ind_keys, disp_needs_sys):
+                if ind_k is not None or need_sys:
+                    can_rl = False
+                    break
+                sys_n = [sk for sk, _ in lk.sys_kinds]
+                gx_d, gy_d, gz_d = max(1, int(d.grid[0])), max(1, int(d.grid[1])), max(1, int(d.grid[2]))
+                op_wg_d = max(1, int(d.threadgroup[0]) * int(d.threadgroup[1]) * int(d.threadgroup[2]))
+                if "gid_u2" in sys_n:
+                    can_rl = False
+                    break
+                if "gid_u1" in sys_n:
+                    if ((gx_d * op_wg_d) % n_doms) != 0:
+                        can_rl = False
+                        break
+                elif (gx_d % n_doms) != 0 or gz_d != 1:
+                    can_rl = False
+                    break
+        if can_rl:
+            for nm in output_names:
+                nb_o = int(edge_bindings[nm][2])
+                if nb_o > 0 and (nb_o % (n_doms * line_b)) != 0:
+                    can_rl = False
+                    break
+        if can_rl:
+            for _s, _d, sz in writeback_pairs:
+                if sz > 0 and (int(sz) % (n_doms * line_b)) != 0:
+                    can_rl = False
+                    break
+        eff_split = "row_local" if can_rl else "tile_replicated"
+
+    need_slc_stores = (eff_split == "tile_replicated") and (not intra_inv)
+    if need_slc_stores and any("cooperative_tensor_store_dv_" in lk.body_ir for lk in lifted_by_key.values()):
+        return None
+
+    # Identify interior cross-domain keys (written by an earlier op and read by a later op) for per-domain L2 replicas
+    xd_interior_keys: list[tuple[int, int]] = []
+    if need_slc_stores:
+        seen_written: set[tuple[int, int]] = set()
+        for dr_keys, dw_keys in zip(disp_read_keys, disp_write_keys):
+            for rk in sorted(seen_written & dr_keys):
+                if (rk not in dw_keys) and buf_key_nbytes.get(rk, 0) > 0 and rk not in xd_interior_keys:
+                    xd_interior_keys.append(rk)
+            seen_written.update(dw_keys)
+
     in_mirrors: list[tuple[str, int]] = []
+    in_mirror_is_dom_rep: dict[str, bool] = {}
     key_to_mirror: dict[tuple[int, int], str] = {}
     for nm in input_names:
         k = in_keys[nm]
@@ -676,6 +859,8 @@ def compile_persistent_megakernel(
             sym = f"%L2IN{len(in_mirrors)}"
             in_mirrors.append((nm, max(16, nb)))
             key_to_mirror[k] = sym
+            use_rep = dom_part and (not intra_inv) and (eff_split == "tile_replicated" or (nb % (n_doms * line_b)) != 0)
+            in_mirror_is_dom_rep[nm] = use_rep
 
     # Top-level Metal slots: ALWAYS <= 4 (0=CTRL, 1=PTR_TAB, 2=RING_IN?, 3=RING_OUT?)
     arg_kind_names: list[tuple[str, str]] = [("ctrl", "CTRL"), ("ptr_tab", "PTR_TAB")]
@@ -691,6 +876,8 @@ def compile_persistent_megakernel(
     # Assign unbounded GPU pointer-table indices (encoded as slot = PTR_TAB_SLOT_BASE + tidx)
     bound_bufs: list[tuple[int, Any, int]] = []
     pt_loads: list[tuple[str, int]] = []
+    dom_pt_loads: list[tuple[str, int]] = []
+    domain_replica_edges: list[tuple[str, int, int]] = []
     pt_next = 0
     for ki, key in enumerate(buf_key_order):
         tidx = pt_next
@@ -699,12 +886,33 @@ def compile_persistent_megakernel(
         bound_bufs.append((PTR_TAB_SLOT_BASE + tidx, mbuf, moff))
         pt_loads.append((f"%B{ki}", tidx))
     l2_mirror_slots: list[tuple[int, str]] = []
-    for mi, (nm, _nb) in enumerate(in_mirrors):
-        tidx = pt_next
-        pt_next += 1
-        arg_kind_names.append((f"l2_mirror:{PTR_TAB_SLOT_BASE + tidx}", nm))
-        l2_mirror_slots.append((PTR_TAB_SLOT_BASE + tidx, nm))
-        pt_loads.append((f"%L2IN{mi}", tidx))
+    for mi, (nm, nb_m) in enumerate(in_mirrors):
+        if in_mirror_is_dom_rep.get(nm, False):
+            base_t = pt_next
+            rep_id = f"__in_{nm}"
+            domain_replica_edges.append((rep_id, max(16, nb_m), n_doms))
+            for d_i in range(n_doms):
+                arg_kind_names.append((f"dom_rep:{PTR_TAB_SLOT_BASE + base_t + d_i}", f"{rep_id}@{d_i}"))
+            pt_next += n_doms
+            dom_pt_loads.append((f"%L2IN{mi}", base_t))
+        else:
+            tidx = pt_next
+            pt_next += 1
+            arg_kind_names.append((f"l2_mirror:{PTR_TAB_SLOT_BASE + tidx}", nm))
+            l2_mirror_slots.append((PTR_TAB_SLOT_BASE + tidx, nm))
+            pt_loads.append((f"%L2IN{mi}", tidx))
+    key_to_dom_rep: dict[tuple[int, int], tuple[str, int]] = {}
+    for ri, rk in enumerate(xd_interior_keys):
+        nb_r = max(16, int(buf_key_nbytes[rk]))
+        base_t = pt_next
+        rep_id = f"__xd_{ri}"
+        rsym = f"%DREP{ri}"
+        domain_replica_edges.append((rep_id, nb_r, n_doms))
+        for d_i in range(n_doms):
+            arg_kind_names.append((f"dom_rep:{PTR_TAB_SLOT_BASE + base_t + d_i}", f"{rep_id}@{d_i}"))
+        pt_next += n_doms
+        dom_pt_loads.append((rsym, base_t))
+        key_to_dom_rep[rk] = (rsym, nb_r)
     const_slab_slot = -1
     if const_chunks:
         tidx = pt_next
@@ -752,8 +960,8 @@ def compile_persistent_megakernel(
     for lidx, lk in enumerate(lifted_by_key.values()):
         mpfx = lk.module_prefix
         bir = _rewrite_tg_refs(lk.body_ir, lk.tg_arrays, tg_sym, max_sram)
-        if cross_die:
-            bir = _rewrite_cross_die_scalar_stores(bir, f"k{lidx}")
+        if need_slc_stores:
+            bir = _rewrite_cross_die_global_stores(bir, f"k{lidx}")
         if mpfx.strip():
             for gm in re.finditer(r"(?m)^(@[A-Za-z0-9_.$]+)\s*=", mpfx):
                 gsym = gm.group(1)
@@ -807,12 +1015,30 @@ def compile_persistent_megakernel(
             f"  {psym} = inttoptr i64 %ptv_{tidx} to i8 addrspace(1)*\n"
         )
 
+    dom_idx_ir = _emit_domain_index_ir(pl, n_doms, dom_tgs, wg_size) if dom_part else ""
+    dom_bar_ptrs_ir = (
+        "  %__db_off = mul nuw i64 %dom_id64, 64\n"
+        "  %__db_c = add nuw i64 2048, %__db_off\n"
+        "  %__db_s = add nuw i64 %__db_c, 32\n"
+        "  %p_dbc = getelementptr inbounds i32, i32 addrspace(1)* %CTRL, i64 %__db_c\n"
+        "  %p_dbs = getelementptr inbounds i32, i32 addrspace(1)* %CTRL, i64 %__db_s\n"
+        if dom_part else ""
+    )
+    dom_pt_ir = "".join(
+        f"  %dpt_i_{base_t} = add nuw i64 {base_t}, %dom_id64\n"
+        f"  %dpt_p_{base_t} = getelementptr inbounds i64, i64 addrspace(1)* %PTR_TAB, i64 %dpt_i_{base_t}\n"
+        f"  %dpt_v_{base_t} = load i64, i64 addrspace(1)* %dpt_p_{base_t}, align 8\n"
+        f"  {dsym} = inttoptr i64 %dpt_v_{base_t} to i8 addrspace(1)*\n"
+        for dsym, base_t in dom_pt_loads
+    )
+
     entry_ir.append(
         f"  %tg_id = extractelement <2 x i32> %group, i64 0\n"
         f"  %gid_b = mul nuw i32 %tg_id, {wg_size}\n"
         f"  %gid = add nuw i32 %gid_b, %tid\n"
         f"  %lane = and i32 %tid, 31\n"
         f"  %sg = lshr i32 %tid, 5\n"
+        f"{dom_idx_ir}{dom_bar_ptrs_ir}{dom_pt_ir}"
         f"  %p_go = getelementptr inbounds i32, i32 addrspace(1)* %CTRL, i64 0\n"
         f"  %p_done = getelementptr inbounds i32, i32 addrspace(1)* %CTRL, i64 32\n"
         f"  %p_bcnt = getelementptr inbounds i32, i32 addrspace(1)* %CTRL, i64 64\n"
@@ -824,6 +1050,8 @@ def compile_persistent_megakernel(
         f"  %p_hb = getelementptr inbounds i32, i32 addrspace(1)* %CTRL, i64 {MEGA_CTRL_HB_IDX}\n"
         f"  %p_abort = getelementptr inbounds i32, i32 addrspace(1)* %CTRL, i64 {MEGA_CTRL_ABORT_IDX}\n"
         f"  %is_ltg = icmp eq i32 %tg_id, 0\n  %is_t0 = icmp eq i32 %tid, 0\n  %is_g0 = and i1 %is_ltg, %is_t0\n"
+    )
+    entry_ir.append(
         f"  br i1 %is_t0, label %entry_achk, label %entry_ajoin\n"
         f"entry_achk:\n"
         f"  call void @air.atomic.fence(i32 1, i32 5, i32 3) #9\n"
@@ -837,9 +1065,10 @@ def compile_persistent_megakernel(
         f"  br i1 %entry_bad, label %exit_abort, label %step_hdr\n"
     )
 
-    # 6. Phase 1: SLC input ingest -> L2 mirror
+    # 6. Phase 1: SLC input ingest -> domain-private or single-domain L2 mirror
     ingest_parts: list[str] = []
     cur_sense = "%sense_w"
+    cur_dsense = "%dsense"
     cur_prev = "step_work"
     if in_mirrors:
         for ii, (nm, roff, nb) in enumerate(in_slot_offsets):
@@ -854,28 +1083,95 @@ def compile_persistent_megakernel(
                 f"  %in_r_{ii} = getelementptr inbounds i8, i8 addrspace(1)* %RING_IN, i64 %in_roff_{ii}\n"
                 f"  %in_src_{ii} = select i1 %is_direct, i8 addrspace(1)* {dsym}, i8 addrspace(1)* %in_r_{ii}\n"
             )
-            cpy_ir, cur_prev = _emit_bulk_copy_ir(f"ing_{ii}", f"%in_src_{ii}", msym, nb, total_threads, src_slc=True, dst_slc=cross_die, prev_lbl=cur_prev)
+            if dom_part and (not intra_inv):
+                if in_mirror_is_dom_rep.get(nm, False):
+                    cpy_ir, cur_prev = _emit_bulk_copy_ir(
+                        f"ing_{ii}", f"%in_src_{ii}", msym, nb, dom_threads,
+                        src_slc=True, dst_slc=False, prev_lbl=cur_prev, tid_var="%dom_tid",
+                    )
+                else:
+                    slice_b = nb // n_doms
+                    ingest_parts.append(f"  %in_doff_{ii} = mul nuw i64 %dom_id64, {slice_b}\n")
+                    cpy_ir, cur_prev = _emit_bulk_copy_ir(
+                        f"ing_{ii}", f"%in_src_{ii}", msym, slice_b, dom_threads,
+                        src_slc=True, dst_slc=False, prev_lbl=cur_prev,
+                        tid_var="%dom_tid", base_off_var=f"%in_doff_{ii}",
+                    )
+            else:
+                cpy_ir, cur_prev = _emit_bulk_copy_ir(
+                    f"ing_{ii}", f"%in_src_{ii}", msym, nb, total_threads,
+                    src_slc=True, dst_slc=False, prev_lbl=cur_prev,
+                )
             ingest_parts.append(cpy_ir)
-        ingest_parts.append(_emit_grid_barrier("bar_ing", cur_sense, "%sense_ing", n_tgs, cross_die=cross_die))
-        cur_sense = "%sense_ing"
+        if dom_part and (not intra_inv):
+            ingest_parts.append(_emit_grid_barrier(
+                "bar_ing", cur_dsense, "%dsense_ing", dom_tgs,
+                cross_die=False, bcnt_ptr="%p_dbc", bsense_ptr="%p_dbs",
+            ))
+            cur_dsense = "%dsense_ing"
+        else:
+            ingest_parts.append(_emit_grid_barrier("bar_ing", cur_sense, "%sense_ing", n_tgs, cross_die=cross_die))
+            cur_sense = "%sense_ing"
 
-    # 7. Phase 2: Call each lifted dispatch helper inside a persistent grid/thread loop
+    # 7. Phase 2: Call each lifted dispatch helper inside a persistent grid/domain loop
     op_irs: list[str] = []
     written_since_bar: set[tuple[int, int]] = set()
     pending_wctrs: list[str] = []
+    pending_dom_wctrs: list[str] = []
     for di, (d, lk, d_specs, dr_keys, dw_keys, ind_k, is_sub_wg, need_sys) in enumerate(
         zip(dispatches, disp_lifted, disp_arg_specs, disp_read_keys, disp_write_keys, disp_ind_keys, disp_is_sub_wg, disp_needs_sys)
     ):
         pre_bar_ir = ""
-        if (written_since_bar and (written_since_bar & (dr_keys | dw_keys))) or (need_sys and (written_since_bar or pending_wctrs)):
-            pre_sense = f"%sense_pre_{di}"
-            pre_bar_ir = _emit_grid_barrier(f"bar_pre_{di}", cur_sense, pre_sense, n_tgs, sys_flush=need_sys, cross_die=cross_die, reset_ptrs=pending_wctrs)
-            cur_sense = pre_sense
-            written_since_bar.clear()
-            pending_wctrs.clear()
+        dep_hit = written_since_bar & (dr_keys | dw_keys)
+        if dep_hit or (need_sys and (written_since_bar or pending_wctrs or pending_dom_wctrs)):
+            if dom_part and eff_split == "row_local" and (not need_sys):
+                pre_ds = f"%dsense_pre_{di}"
+                pre_bar_ir = _emit_grid_barrier(
+                    f"bar_pre_{di}", cur_dsense, pre_ds, dom_tgs,
+                    cross_die=False, reset_ptrs=pending_dom_wctrs, bcnt_ptr="%p_dbc", bsense_ptr="%p_dbs",
+                )
+                cur_dsense = pre_ds
+                written_since_bar.clear()
+                pending_dom_wctrs.clear()
+            else:
+                dom_rst_ir = ""
+                if pending_dom_wctrs:
+                    pre_ds_r = f"%dsense_rst_{di}"
+                    dom_rst_ir = _emit_grid_barrier(
+                        f"bar_drst_{di}", cur_dsense, pre_ds_r, dom_tgs,
+                        cross_die=False, reset_ptrs=pending_dom_wctrs, bcnt_ptr="%p_dbc", bsense_ptr="%p_dbs",
+                    )
+                    cur_dsense = pre_ds_r
+                    pending_dom_wctrs.clear()
+                pre_sense = f"%sense_pre_{di}"
+                pre_bar_ir = dom_rst_ir + _emit_grid_barrier(
+                    f"bar_pre_{di}", cur_sense, pre_sense, n_tgs,
+                    sys_flush=(need_sys or need_slc_stores), cross_die=cross_die, reset_ptrs=pending_wctrs,
+                )
+                cur_sense = pre_sense
+                pull_keys = [rk for rk in sorted(written_since_bar & dr_keys) if rk in key_to_dom_rep] if need_slc_stores else []
+                written_since_bar.clear()
+                pending_wctrs.clear()
+                if pull_keys:
+                    pull_prev = f"bar_pre_{di}_cont"
+                    pull_ir_parts: list[str] = []
+                    for pk_i, rk in enumerate(pull_keys):
+                        rsym, nb_r = key_to_dom_rep[rk]
+                        p_ir, pull_prev = _emit_bulk_copy_ir(
+                            f"pull_{di}_{pk_i}", buf_key_to_sym[rk], rsym, nb_r, dom_threads,
+                            src_slc=True, dst_slc=False, prev_lbl=pull_prev, tid_var="%dom_tid",
+                        )
+                        pull_ir_parts.append(p_ir)
+                    pull_ds = f"%dsense_pull_{di}"
+                    pull_ir_parts.append(_emit_grid_barrier(
+                        f"bar_pull_{di}", cur_dsense, pull_ds, dom_tgs,
+                        cross_die=False, bcnt_ptr="%p_dbc", bsense_ptr="%p_dbs",
+                    ))
+                    cur_dsense = pull_ds
+                    pre_bar_ir += "".join(pull_ir_parts)
         cast_lines: list[str] = []
         buf_call_args: list[str] = []
-        for bi, ((kind_a, val_a), lty) in enumerate(zip(d_specs, lk.buf_llvm_tys)):
+        for bi, ((kind_a, val_a, is_w_arg), lty) in enumerate(zip(d_specs, lk.buf_llvm_tys)):
             if kind_a == "const":
                 raw_sym = f"%d{di}_cb{bi}"
                 cast_lines.append(f"  {raw_sym} = getelementptr inbounds i8, i8 addrspace(1)* %CONST_SLAB, i64 {int(val_a)}\n")
@@ -889,7 +1185,10 @@ def compile_persistent_megakernel(
                     f"  {raw_sym} = inttoptr i64 %d{di}_gv{bi} to i8 addrspace(1)*\n"
                 )
             else:
-                raw_sym = key_to_mirror.get(val_a, buf_key_to_sym[val_a])
+                if (not is_w_arg) and val_a in key_to_dom_rep:
+                    raw_sym = key_to_dom_rep[val_a][0]
+                else:
+                    raw_sym = key_to_mirror.get(val_a, buf_key_to_sym[val_a])
             if lty == "i8 addrspace(1)*":
                 buf_call_args.append(f"i8 addrspace(1)* {raw_sym}")
             else:
@@ -914,14 +1213,40 @@ def compile_persistent_megakernel(
             for sk, lty in lk.sys_kinds:
                 call_args.append(f"{lty} %d{di}_i" if sk == "gid_u1" else f"{lty} %{sk}")
             call_args.extend(ha_call_args)
-            loop_ir = (
-                f"  br label %d{di}_hdr\nd{di}_hdr:\n"
-                f"  %d{di}_i = phi i32 [ %gid, %op_{di}_go ], [ %d{di}_in, %d{di}_body ]\n"
-                f"  %d{di}_ok = icmp ult i32 %d{di}_i, {tot_g}\n"
-                f"  br i1 %d{di}_ok, label %d{di}_body, label %d{di}_done\nd{di}_body:\n"
-                f"  call void @{lk.helper_name}({', '.join(call_args)})\n"
-                f"  %d{di}_in = add nuw i32 %d{di}_i, {total_threads}\n  br label %d{di}_hdr\n"
-            )
+            if dom_part:
+                if eff_split == "row_local":
+                    dom_tot = tot_g // n_doms
+                    cast_lines.append(
+                        f"  %d{di}_db = mul nuw i32 %dom_id, {dom_tot}\n"
+                        f"  %d{di}_de = add nuw i32 %d{di}_db, {dom_tot}\n"
+                        f"  %d{di}_i0 = add nuw i32 %d{di}_db, %dom_tid\n"
+                    )
+                else:
+                    cast_lines.append(
+                        f"  %d{di}_d1 = add nuw i32 %dom_id, 1\n"
+                        f"  %d{di}_db0 = mul nuw i32 %dom_id, {tot_g}\n"
+                        f"  %d{di}_db = udiv i32 %d{di}_db0, {n_doms}\n"
+                        f"  %d{di}_de0 = mul nuw i32 %d{di}_d1, {tot_g}\n"
+                        f"  %d{di}_de = udiv i32 %d{di}_de0, {n_doms}\n"
+                        f"  %d{di}_i0 = add nuw i32 %d{di}_db, %dom_tid\n"
+                    )
+                loop_ir = (
+                    f"  br label %d{di}_hdr\nd{di}_hdr:\n"
+                    f"  %d{di}_i = phi i32 [ %d{di}_i0, %op_{di}_go ], [ %d{di}_in, %d{di}_body ]\n"
+                    f"  %d{di}_ok = icmp ult i32 %d{di}_i, %d{di}_de\n"
+                    f"  br i1 %d{di}_ok, label %d{di}_body, label %d{di}_done\nd{di}_body:\n"
+                    f"  call void @{lk.helper_name}({', '.join(call_args)})\n"
+                    f"  %d{di}_in = add nuw i32 %d{di}_i, {dom_threads}\n  br label %d{di}_hdr\n"
+                )
+            else:
+                loop_ir = (
+                    f"  br label %d{di}_hdr\nd{di}_hdr:\n"
+                    f"  %d{di}_i = phi i32 [ %gid, %op_{di}_go ], [ %d{di}_in, %d{di}_body ]\n"
+                    f"  %d{di}_ok = icmp ult i32 %d{di}_i, {tot_g}\n"
+                    f"  br i1 %d{di}_ok, label %d{di}_body, label %d{di}_done\nd{di}_body:\n"
+                    f"  call void @{lk.helper_name}({', '.join(call_args)})\n"
+                    f"  %d{di}_in = add nuw i32 %d{di}_i, {total_threads}\n  br label %d{di}_hdr\n"
+                )
         elif "gid_u2" in sys_names:
             tot_x = gx * max(1, int(d.threadgroup[0]))
             tot_y = gy * max(1, int(d.threadgroup[1]))
@@ -930,16 +1255,28 @@ def compile_persistent_megakernel(
             for sk, lty in lk.sys_kinds:
                 call_args.append(f"{lty} %d{di}_g2" if sk == "gid_u2" else f"{lty} %{sk}")
             call_args.extend(ha_call_args)
+            if dom_part:
+                cast_lines.append(
+                    f"  %d{di}_d1 = add nuw i32 %dom_id, 1\n"
+                    f"  %d{di}_db0 = mul nuw i32 %dom_id, {tot_g}\n"
+                    f"  %d{di}_db = udiv i32 %d{di}_db0, {n_doms}\n"
+                    f"  %d{di}_de0 = mul nuw i32 %d{di}_d1, {tot_g}\n"
+                    f"  %d{di}_de = udiv i32 %d{di}_de0, {n_doms}\n"
+                    f"  %d{di}_i0 = add nuw i32 %d{di}_db, %dom_tid\n"
+                )
+                i_start, i_end, i_stride = f"%d{di}_i0", f"%d{di}_de", str(dom_threads)
+            else:
+                i_start, i_end, i_stride = "%gid", str(tot_g), str(total_threads)
             loop_ir = (
                 f"  br label %d{di}_hdr\nd{di}_hdr:\n"
-                f"  %d{di}_i = phi i32 [ %gid, %op_{di}_go ], [ %d{di}_in, %d{di}_body ]\n"
-                f"  %d{di}_ok = icmp ult i32 %d{di}_i, {tot_g}\n"
+                f"  %d{di}_i = phi i32 [ {i_start}, %op_{di}_go ], [ %d{di}_in, %d{di}_body ]\n"
+                f"  %d{di}_ok = icmp ult i32 %d{di}_i, {i_end}\n"
                 f"  br i1 %d{di}_ok, label %d{di}_body, label %d{di}_done\nd{di}_body:\n"
                 f"  %d{di}_gx = urem i32 %d{di}_i, {tot_x}\n  %d{di}_gy = udiv i32 %d{di}_i, {tot_x}\n"
                 f"  %d{di}_g2a = insertelement <2 x i32> undef, i32 %d{di}_gx, i64 0\n"
                 f"  %d{di}_g2 = insertelement <2 x i32> %d{di}_g2a, i32 %d{di}_gy, i64 1\n"
                 f"  call void @{lk.helper_name}({', '.join(call_args)})\n"
-                f"  %d{di}_in = add nuw i32 %d{di}_i, {total_threads}\n  br label %d{di}_hdr\n"
+                f"  %d{di}_in = add nuw i32 %d{di}_i, {i_stride}\n  br label %d{di}_hdr\n"
             )
         else:
             if ind_k is not None:
@@ -963,31 +1300,78 @@ def compile_persistent_megakernel(
             else:
                 n_tiles = gx * gy * gz
                 n_tiles_val = str(n_tiles)
+
+            dom_row_mode = dom_part and (eff_split == "row_local") and (ind_k is None)
+            dom_rep_mode = dom_part and (not dom_row_mode) and (ind_k is None)
+            if dom_row_mode:
+                gx_d = gx // n_doms
+                dom_tiles = gx_d * gy * gz
+                cast_lines.append(f"  %d{di}_gxb = mul nuw i32 %dom_id, {gx_d}\n")
+                t_lim_val = str(dom_tiles)
+            elif dom_rep_mode:
+                cast_lines.append(
+                    f"  %d{di}_d1 = add nuw i32 %dom_id, 1\n"
+                    f"  %d{di}_tb0 = mul nuw i32 %dom_id, {n_tiles}\n"
+                    f"  %d{di}_tb = udiv i32 %d{di}_tb0, {n_doms}\n"
+                    f"  %d{di}_te0 = mul nuw i32 %d{di}_d1, {n_tiles}\n"
+                    f"  %d{di}_te = udiv i32 %d{di}_te0, {n_doms}\n"
+                    f"  %d{di}_tcnt = sub nuw i32 %d{di}_te, %d{di}_tb\n"
+                )
+                t_lim_val = f"%d{di}_tcnt"
+            else:
+                t_lim_val = n_tiles_val
+
             decomp_lines: list[str] = []
             call_args = list(buf_call_args)
+            t_glob = f"%d{di}_tg" if dom_rep_mode else f"%d{di}_t"
+            if dom_rep_mode:
+                decomp_lines.append(f"  %d{di}_tg = add nuw i32 %d{di}_tb, %d{di}_t\n")
             for sk, lty in lk.sys_kinds:
                 if sk == "group_u1":
-                    call_args.append(f"i32 %d{di}_t")
+                    if dom_row_mode:
+                        decomp_lines.append(f"  %d{di}_g1 = add nuw i32 %d{di}_gxb, %d{di}_t\n")
+                        call_args.append(f"i32 %d{di}_g1")
+                    else:
+                        call_args.append(f"i32 {t_glob}")
                 elif sk == "group_u2":
-                    if ind_k is not None:
+                    if dom_row_mode:
+                        if gy == 1:
+                            decomp_lines.append(
+                                f"  %d{di}_gx = add nuw i32 %d{di}_gxb, %d{di}_t\n"
+                                f"  %d{di}_g2a = insertelement <2 x i32> undef, i32 %d{di}_gx, i64 0\n"
+                                f"  %d{di}_g2 = insertelement <2 x i32> %d{di}_g2a, i32 0, i64 1\n"
+                            )
+                        elif gx_d == 1:
+                            decomp_lines.append(
+                                f"  %d{di}_g2a = insertelement <2 x i32> undef, i32 %d{di}_gxb, i64 0\n"
+                                f"  %d{di}_g2 = insertelement <2 x i32> %d{di}_g2a, i32 %d{di}_t, i64 1\n"
+                            )
+                        else:
+                            decomp_lines.append(
+                                f"  %d{di}_gxl = urem i32 %d{di}_t, {gx_d}\n  %d{di}_gy = udiv i32 %d{di}_t, {gx_d}\n"
+                                f"  %d{di}_gx = add nuw i32 %d{di}_gxb, %d{di}_gxl\n"
+                                f"  %d{di}_g2a = insertelement <2 x i32> undef, i32 %d{di}_gx, i64 0\n"
+                                f"  %d{di}_g2 = insertelement <2 x i32> %d{di}_g2a, i32 %d{di}_gy, i64 1\n"
+                            )
+                    elif ind_k is not None:
                         decomp_lines.append(
-                            f"  %d{di}_gx = urem i32 %d{di}_t, %d{di}_igx\n  %d{di}_gy = udiv i32 %d{di}_t, %d{di}_igx\n"
+                            f"  %d{di}_gx = urem i32 {t_glob}, %d{di}_igx\n  %d{di}_gy = udiv i32 {t_glob}, %d{di}_igx\n"
                             f"  %d{di}_g2a = insertelement <2 x i32> undef, i32 %d{di}_gx, i64 0\n"
                             f"  %d{di}_g2 = insertelement <2 x i32> %d{di}_g2a, i32 %d{di}_gy, i64 1\n"
                         )
                     elif gy == 1:
                         decomp_lines.append(
-                            f"  %d{di}_g2a = insertelement <2 x i32> undef, i32 %d{di}_t, i64 0\n"
+                            f"  %d{di}_g2a = insertelement <2 x i32> undef, i32 {t_glob}, i64 0\n"
                             f"  %d{di}_g2 = insertelement <2 x i32> %d{di}_g2a, i32 0, i64 1\n"
                         )
                     elif gx == 1:
                         decomp_lines.append(
                             f"  %d{di}_g2a = insertelement <2 x i32> undef, i32 0, i64 0\n"
-                            f"  %d{di}_g2 = insertelement <2 x i32> %d{di}_g2a, i32 %d{di}_t, i64 1\n"
+                            f"  %d{di}_g2 = insertelement <2 x i32> %d{di}_g2a, i32 {t_glob}, i64 1\n"
                         )
                     else:
                         decomp_lines.append(
-                            f"  %d{di}_gx = urem i32 %d{di}_t, {gx}\n  %d{di}_gy = udiv i32 %d{di}_t, {gx}\n"
+                            f"  %d{di}_gx = urem i32 {t_glob}, {gx}\n  %d{di}_gy = udiv i32 {t_glob}, {gx}\n"
                             f"  %d{di}_g2a = insertelement <2 x i32> undef, i32 %d{di}_gx, i64 0\n"
                             f"  %d{di}_g2 = insertelement <2 x i32> %d{di}_g2a, i32 %d{di}_gy, i64 1\n"
                         )
@@ -995,7 +1379,7 @@ def compile_persistent_megakernel(
                 elif sk == "group_u3":
                     if ind_k is not None:
                         decomp_lines.append(
-                            f"  %d{di}_gz = udiv i32 %d{di}_t, %d{di}_igxy_s\n  %d{di}_rem = urem i32 %d{di}_t, %d{di}_igxy_s\n"
+                            f"  %d{di}_gz = udiv i32 {t_glob}, %d{di}_igxy_s\n  %d{di}_rem = urem i32 {t_glob}, %d{di}_igxy_s\n"
                             f"  %d{di}_gx = urem i32 %d{di}_rem, %d{di}_igx\n  %d{di}_gy = udiv i32 %d{di}_rem, %d{di}_igx\n"
                             f"  %d{di}_g3a = insertelement <3 x i32> undef, i32 %d{di}_gx, i64 0\n"
                             f"  %d{di}_g3b = insertelement <3 x i32> %d{di}_g3a, i32 %d{di}_gy, i64 1\n"
@@ -1004,7 +1388,7 @@ def compile_persistent_megakernel(
                     else:
                         gxy = gx * gy
                         decomp_lines.append(
-                            f"  %d{di}_gz = udiv i32 %d{di}_t, {gxy}\n  %d{di}_rem = urem i32 %d{di}_t, {gxy}\n"
+                            f"  %d{di}_gz = udiv i32 {t_glob}, {gxy}\n  %d{di}_rem = urem i32 {t_glob}, {gxy}\n"
                             f"  %d{di}_gx = urem i32 %d{di}_rem, {gx}\n  %d{di}_gy = udiv i32 %d{di}_rem, {gx}\n"
                             f"  %d{di}_g3a = insertelement <3 x i32> undef, i32 %d{di}_gx, i64 0\n"
                             f"  %d{di}_g3b = insertelement <3 x i32> %d{di}_g3a, i32 %d{di}_gy, i64 1\n"
@@ -1026,8 +1410,32 @@ def compile_persistent_megakernel(
                 )
             else:
                 call_block = f"{''.join(decomp_lines)}{call_stmt}  br label %d{di}_latch\nd{di}_latch:\n"
-            use_ws = (ind_k is None) and (n_tgs > 1) and ((gx * gy * gz) > n_tgs) and (512 + 32 * di < 4096)
-            if use_ws:
+            use_dom_ws = (dom_row_mode or dom_rep_mode) and (dom_tgs > 1) and ((gx * gy * gz) > n_tgs) and (512 + 32 * ((di + 1) * n_doms) <= 2048)
+            use_glob_ws = (not dom_part) and (ind_k is None) and (n_tgs > 1) and ((gx * gy * gz) > n_tgs) and (512 + 32 * di < 4096)
+            if use_dom_ws:
+                wptr = f"%p_wctr_{di}"
+                base_idx = 512 + 32 * (di * n_doms)
+                entry_ir.insert(-1, (
+                    f"  %__wc_o_{di} = mul nuw i64 %dom_id64, 32\n"
+                    f"  %__wc_i_{di} = add nuw i64 {base_idx}, %__wc_o_{di}\n"
+                    f"  {wptr} = getelementptr inbounds i32, i32 addrspace(1)* %CTRL, i64 %__wc_i_{di}\n"
+                ))
+                pending_dom_wctrs.append(wptr)
+                loop_ir = (
+                    f"  br label %d{di}_hdr\nd{di}_hdr:\n"
+                    f"  br i1 %is_t0, label %d{di}_steal, label %d{di}_bcast\nd{di}_steal:\n"
+                    f"  %d{di}_st = call i32 @air.atomic.global.add.u.i32(i32 addrspace(1)* nocapture {wptr}, i32 1, i32 0, i32 2, i1 true) #9\n"
+                    f"  store i32 %d{di}_st, i32 addrspace(3)* %p_wtile, align 4\n"
+                    f"  br label %d{di}_bcast\nd{di}_bcast:\n"
+                    f"  call void @air.wg.barrier(i32 2, i32 1) #15\n"
+                    f"  %d{di}_t = load i32, i32 addrspace(3)* %p_wtile, align 4\n"
+                    f"  call void @air.wg.barrier(i32 2, i32 1) #15\n"
+                    f"  %d{di}_ok = icmp ult i32 %d{di}_t, {t_lim_val}\n"
+                    f"  br i1 %d{di}_ok, label %d{di}_body, label %d{di}_done\nd{di}_body:\n"
+                    f"{call_block}"
+                    f"  br label %d{di}_hdr\n"
+                )
+            elif use_glob_ws:
                 wptr = f"%p_wctr_{di}"
                 entry_ir.insert(-1, f"  {wptr} = getelementptr inbounds i32, i32 addrspace(1)* %CTRL, i64 {512 + 32 * di}\n")
                 pending_wctrs.append(wptr)
@@ -1040,28 +1448,52 @@ def compile_persistent_megakernel(
                     f"  call void @air.wg.barrier(i32 2, i32 1) #15\n"
                     f"  %d{di}_t = load i32, i32 addrspace(3)* %p_wtile, align 4\n"
                     f"  call void @air.wg.barrier(i32 2, i32 1) #15\n"
-                    f"  %d{di}_ok = icmp ult i32 %d{di}_t, {n_tiles_val}\n"
+                    f"  %d{di}_ok = icmp ult i32 %d{di}_t, {t_lim_val}\n"
                     f"  br i1 %d{di}_ok, label %d{di}_body, label %d{di}_done\nd{di}_body:\n"
                     f"{call_block}"
                     f"  br label %d{di}_hdr\n"
                 )
             else:
+                t_init = "%local_tg" if (dom_row_mode or dom_rep_mode) else "%tg_id"
+                t_step = dom_tgs if (dom_row_mode or dom_rep_mode) else n_tgs
                 loop_ir = (
                     f"  br label %d{di}_hdr\nd{di}_hdr:\n"
-                    f"  %d{di}_t = phi i32 [ %tg_id, %op_{di}_go ], [ %d{di}_tn, %d{di}_latch ]\n"
-                    f"  %d{di}_ok = icmp ult i32 %d{di}_t, {n_tiles_val}\n"
+                    f"  %d{di}_t = phi i32 [ {t_init}, %op_{di}_go ], [ %d{di}_tn, %d{di}_latch ]\n"
+                    f"  %d{di}_ok = icmp ult i32 %d{di}_t, {t_lim_val}\n"
                     f"  br i1 %d{di}_ok, label %d{di}_body, label %d{di}_done\nd{di}_body:\n"
                     f"{call_block}"
-                    f"  %d{di}_tn = add nuw i32 %d{di}_t, {n_tgs}\n  br label %d{di}_hdr\n"
+                    f"  %d{di}_tn = add nuw i32 %d{di}_t, {t_step}\n  br label %d{di}_hdr\n"
                 )
         written_since_bar.update(dw_keys)
         post_bar_ir = ""
-        if (di == len(dispatches) - 1 and (written_since_bar or pending_wctrs)) or need_sys:
-            nxt_sense = f"%sense_op_{di}"
-            post_bar_ir = _emit_grid_barrier(f"bar_op_{di}", cur_sense, nxt_sense, n_tgs, sys_flush=need_sys, cross_die=cross_die, reset_ptrs=pending_wctrs)
-            cur_sense = nxt_sense
-            written_since_bar.clear()
-            pending_wctrs.clear()
+        if (di == len(dispatches) - 1 and (written_since_bar or pending_wctrs or pending_dom_wctrs)) or need_sys:
+            if dom_part and eff_split == "row_local" and (not need_sys):
+                nxt_ds = f"%dsense_op_{di}"
+                post_bar_ir = _emit_grid_barrier(
+                    f"bar_op_{di}", cur_dsense, nxt_ds, dom_tgs,
+                    cross_die=False, reset_ptrs=pending_dom_wctrs, bcnt_ptr="%p_dbc", bsense_ptr="%p_dbs",
+                )
+                cur_dsense = nxt_ds
+                written_since_bar.clear()
+                pending_dom_wctrs.clear()
+            else:
+                dom_rst_p = ""
+                if pending_dom_wctrs:
+                    nxt_ds_r = f"%dsense_op_rst_{di}"
+                    dom_rst_p = _emit_grid_barrier(
+                        f"bar_op_drst_{di}", cur_dsense, nxt_ds_r, dom_tgs,
+                        cross_die=False, reset_ptrs=pending_dom_wctrs, bcnt_ptr="%p_dbc", bsense_ptr="%p_dbs",
+                    )
+                    cur_dsense = nxt_ds_r
+                    pending_dom_wctrs.clear()
+                nxt_sense = f"%sense_op_{di}"
+                post_bar_ir = dom_rst_p + _emit_grid_barrier(
+                    f"bar_op_{di}", cur_sense, nxt_sense, n_tgs,
+                    sys_flush=(need_sys or need_slc_stores), cross_die=cross_die, reset_ptrs=pending_wctrs,
+                )
+                cur_sense = nxt_sense
+                written_since_bar.clear()
+                pending_wctrs.clear()
         op_irs.append(f"op_{di}:\n{pre_bar_ir}  br label %op_{di}_go\nop_{di}_go:\n{''.join(cast_lines)}{loop_ir}d{di}_done:\n{post_bar_ir}  br label %op_{di + 1}\n")
 
     # 8. Phase 3: State writebacks & SLC output publish
@@ -1072,10 +1504,19 @@ def compile_persistent_megakernel(
             continue
         sk = (int(edge_bindings[s_nm][0].handle), int(edge_bindings[s_nm][0].base_offset) + int(edge_bindings[s_nm][1]))
         dk = (int(edge_bindings[d_nm][0].handle), int(edge_bindings[d_nm][0].base_offset) + int(edge_bindings[d_nm][1]))
-        cpy_ir, p3_prev = _emit_bulk_copy_ir(
-            f"wb_{wi}", key_to_mirror.get(sk, buf_key_to_sym[sk]), key_to_mirror.get(dk, buf_key_to_sym[dk]),
-            sz, total_threads, src_slc=False, dst_slc=False, prev_lbl=p3_prev,
-        )
+        if dom_part and eff_split == "row_local":
+            wb_sl = sz // n_doms
+            phase3_parts.append(f"  %wb_doff_{wi} = mul nuw i64 %dom_id64, {wb_sl}\n")
+            cpy_ir, p3_prev = _emit_bulk_copy_ir(
+                f"wb_{wi}", key_to_mirror.get(sk, buf_key_to_sym[sk]), key_to_mirror.get(dk, buf_key_to_sym[dk]),
+                wb_sl, dom_threads, src_slc=False, dst_slc=False, prev_lbl=p3_prev,
+                tid_var="%dom_tid", base_off_var=f"%wb_doff_{wi}",
+            )
+        else:
+            cpy_ir, p3_prev = _emit_bulk_copy_ir(
+                f"wb_{wi}", key_to_mirror.get(sk, buf_key_to_sym[sk]), key_to_mirror.get(dk, buf_key_to_sym[dk]),
+                sz, total_threads, src_slc=need_slc_stores, dst_slc=need_slc_stores, prev_lbl=p3_prev,
+            )
         phase3_parts.append(cpy_ir)
     for oi, o_nm in enumerate(output_names):
         o_roff, nb = out_off_map[o_nm]
@@ -1090,7 +1531,19 @@ def compile_persistent_megakernel(
             f"  %pub_dr_{oi} = getelementptr inbounds i8, i8 addrspace(1)* %RING_OUT, i64 %pub_ro_{oi}\n"
             f"  %pub_dst_{oi} = select i1 %is_direct, i8 addrspace(1)* {dsym}, i8 addrspace(1)* %pub_dr_{oi}\n"
         )
-        cpy_ir, p3_prev = _emit_bulk_copy_ir(f"pub_{oi}", ssym, f"%pub_dst_{oi}", nb, total_threads, src_slc=False, dst_slc=True, prev_lbl=p3_prev)
+        if dom_part and eff_split == "row_local":
+            pub_sl = nb // n_doms
+            phase3_parts.append(f"  %pub_doff_{oi} = mul nuw i64 %dom_id64, {pub_sl}\n")
+            cpy_ir, p3_prev = _emit_bulk_copy_ir(
+                f"pub_{oi}", ssym, f"%pub_dst_{oi}", pub_sl, dom_threads,
+                src_slc=False, dst_slc=True, prev_lbl=p3_prev,
+                tid_var="%dom_tid", base_off_var=f"%pub_doff_{oi}",
+            )
+        else:
+            cpy_ir, p3_prev = _emit_bulk_copy_ir(
+                f"pub_{oi}", ssym, f"%pub_dst_{oi}", nb, total_threads,
+                src_slc=need_slc_stores, dst_slc=True, prev_lbl=p3_prev,
+            )
         phase3_parts.append(cpy_ir)
     if phase3_parts:
         phase3_parts.append(_emit_grid_barrier("bar_post", cur_sense, "%sense_post", n_tgs, sys_flush=True, cross_die=cross_die))
@@ -1113,6 +1566,7 @@ def compile_persistent_megakernel(
         f"  %cmd_v = call i32 @air.atomic.global.load.i32(i32 addrspace(1)* nocapture %p_cmd, i32 0, i32 {bar_sc}, i1 true) #9\n"
         f"  %slot_v = call i32 @air.atomic.global.load.i32(i32 addrspace(1)* nocapture %p_aslot, i32 0, i32 {bar_sc}, i1 true) #9\n"
     )
+    dsense_phi = f"  %dsense = phi i32 [ 0, %entry_ajoin ], [ {cur_dsense}, %step_latch ]\n" if dom_part else ""
 
     ir_body = (
         "\n" + "\n".join(top_decls) + "\n"
@@ -1121,6 +1575,7 @@ def compile_persistent_megakernel(
         + f"step_hdr:\n"
         f"  %seq = phi i32 [ 1, %entry_ajoin ], [ %seq_n, %step_latch ]\n"
         f"  %sense = phi i32 [ 0, %entry_ajoin ], [ {cur_sense}, %step_latch ]\n"
+        f"{dsense_phi}"
         f"  br i1 %is_g0, label %poll_hdr, label %wake_bar\n"
         f"poll_hdr:\n"
         f"  %spin = phi i32 [ 0, %step_hdr ], [ %spin_n, %poll_lim ]\n"
@@ -1214,6 +1669,7 @@ def compile_persistent_megakernel(
         const_slab_bytes=bytes(const_chunks),
         const_slab_slot=const_slab_slot,
         has_gen_slot_bufs=bool(gen_slot_tables),
+        domain_replica_edges=tuple(domain_replica_edges),
     )
 
 

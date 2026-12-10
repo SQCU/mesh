@@ -113,6 +113,7 @@ def _adjoint_index_map(imap: TileIndexMap) -> TileIndexMap:
 def _reverse_link_id(link_id: str, src: Placement, dst: Placement) -> str:
     if not link_id or (src.node_id == dst.node_id and src.device_id == dst.device_id and src.domain_id == dst.domain_id): return link_id
     sn, dn, sg, dg, sd, dd = int(src.node_id), int(dst.node_id), int(src.device_id), int(dst.device_id), int(src.domain_id), int(dst.domain_id)
+    pats: tuple[tuple[str, str], ...]
     if sn != dn:
         pats = ((f"_n{sn}_to_n{dn}", f"_n{dn}_to_n{sn}"), (f"n{sn}_to_n{dn}", f"n{dn}_to_n{sn}"), (f"ws{sn + 1}_to_ws{dn + 1}", f"ws{dn + 1}_to_ws{sn + 1}"))
     elif sg != dg:
@@ -188,7 +189,7 @@ class InterconnectFabric:
         coh = arch.die_fabric.coherent_access_path()
         out: list[InterconnectLink] = []
         for lk in arch.inter_die_links:
-            s_dom, d_dom = int(lk.src), int(lk.dst)
+            s_dom, d_dom = int(str(lk.src)), int(str(lk.dst))
             raw_bw = max(0.05, float(lk.rate_gbs) * eff)
             w_bw = min(raw_bw, float(coh.write_bw_gbs)) if coh is not None else raw_bw
             r_bw = min(raw_bw, float(coh.read_bw_gbs)) if coh is not None else raw_bw

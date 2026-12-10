@@ -1279,6 +1279,12 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                     for d_i in self._dispatches:
                         disp_by_op.setdefault(d_i.op_id.split("__stage")[0], []).append(d_i)
                     mega_ok = True
+                    need_coh_out_all = bool(
+                        kplan.domain_partitioned
+                        and kplan.domain_split_mode == "tile_replicated"
+                        and not self.node_arch.die_fabric.intra_dispatch_invalidates_remote_l2()
+                    )
+                    coh_out_edges = set(kplan.cross_domain_edges) | set(self.output_names) | {s for s, _d, sz in self._layout_writeback_pairs if sz > 0}
                     for op_m in live_ops:
                         cur_ds = disp_by_op.get(op_m.op_id, [])
                         t_bm, t_bn, t_bk = tile_by_op.get(op_m.op_id, (0, 0, 0))
@@ -1297,8 +1303,9 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                             and t_bm > 0 and t_bn > 0
                             and (int(op_m.plan.bm) != int(t_bm) or int(op_m.plan.bn) != int(t_bn) or (t_bk > 0 and int(op_m.plan.bk) != int(t_bk)))
                         )
+                        need_coh_op = need_coh_out_all and (op_m.lowering_isa is LoweringISA.APPLE_NAX) and bool(set(op_m.out_edges) & coh_out_edges)
                         if (
-                            (wg_mismatch or tile_mismatch)
+                            (wg_mismatch or tile_mismatch or need_coh_op)
                             and op_m.plan is not None
                             and op_m.tile_program is not None
                             and not is_transfer_solved_op(op_m)
@@ -1311,11 +1318,16 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                                 bn=(int(t_bn) if t_bn > 0 else int(op_m.plan.bn)),
                                 bk=(int(t_bk) if t_bk > 0 else int(op_m.plan.bk)),
                             )
+                            eff_prog = op_m.tile_program
+                            if need_coh_op:
+                                md_d = dict(eff_prog.metadata)
+                                md_d["coherent_out"] = True
+                                eff_prog = replace(eff_prog, metadata=tuple(md_d.items()))
                             try:
-                                r_art = EMITTERS[op_m.lowering_isa](op_m.tile_program, new_pl, self.node_arch)
+                                r_art = EMITTERS[op_m.lowering_isa](eff_prog, new_pl, self.node_arch)
                                 r_pmap: dict[str, Any] = {kn: None for kn in r_art.kernel_names}
                                 cur_ds = _APPLE_DISPATCH_BUILDERS.get(op_m.lowering_isa, _build_contract_dispatches)(
-                                    op_m, r_art, op_m.tile_program, r_pmap, self._mega_dispatch_ctx
+                                    op_m, r_art, eff_prog, r_pmap, self._mega_dispatch_ctx
                                 )
                             except Exception:
                                 mega_ok = False
@@ -1347,6 +1359,12 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                             for s in range(self._gen_slots)
                         )
                     l2_mirrors = {nm: self._alloc_owned(max(16, nb)) for nm, nb in mega_art.l2_mirror_edges}
+                    line_al = max(128, int(self.node_arch.die_fabric.coherence_line_bytes))
+                    dom_reps: dict[str, MetalBuffer] = {}
+                    for rep_id, rep_nb, rep_doms in getattr(mega_art, "domain_replica_edges", ()):
+                        aligned_nb = ((max(16, int(rep_nb)) + line_al - 1) // line_al) * line_al
+                        for dom_idx in range(int(rep_doms)):
+                            dom_reps[f"{rep_id}@{dom_idx}"] = self._alloc_owned(aligned_nb)
                     mb_binds: list[tuple[int, MetalBuffer, int]] = []
                     for slot_i, (ak, anm) in enumerate(mega_art.arg_kind_names):
                         if ak in ("ctrl", "ptr_tab"):
@@ -1360,6 +1378,9 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                         elif ak.startswith("l2_mirror:"):
                             pt_sl = int(ak.split(":", 1)[1])
                             mb_binds.append((pt_sl, l2_mirrors[anm], 0))
+                        elif ak.startswith("dom_rep:"):
+                            pt_sl = int(ak.split(":", 1)[1])
+                            mb_binds.append((pt_sl, dom_reps[anm], 0))
                     for pt_sl, mb, mo in mega_art.bound_bufs:
                         mb_binds.append((int(pt_sl), mb, int(mo)))
                     if mega_art.const_slab_slot >= 0 and mega_art.const_slab_bytes:
