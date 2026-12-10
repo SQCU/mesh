@@ -140,6 +140,11 @@ class TGPlacementLaw:
             b = max(1, int(self.block_tgs))
             cyc = self.cycle if self.cycle else tuple(range(doms))
             return int(cyc[((t // b) + int(self.phase_blocks)) % len(cyc)]) % doms
+        if self.mapping_kind == "hardware_probe":
+            b = max(1, int(self.block_tgs))
+            if int(grid_tgs) <= b:
+                return 0
+            return -1
         if self.mapping_kind == "contiguous":
             chunk = max(1, (max(1, int(grid_tgs)) + doms - 1) // doms)
             return min(doms - 1, t // chunk)
@@ -189,6 +194,15 @@ class TGPlacementLaw:
             for j in range(r):
                 counts[int(cyc[j]) % doms] += 1
             return tuple(counts)
+        if self.mapping_kind == "hardware_probe":
+            b = max(1, int(self.block_tgs))
+            if g <= b:
+                counts[0] = g
+                return tuple(counts)
+            q, r = divmod(g, doms)
+            for d_id in range(doms):
+                counts[d_id] = q + (1 if d_id < r else 0)
+            return tuple(counts)
         for d_id in range(doms):
             counts[d_id] = (g + doms - 1 - d_id) // doms
         return tuple(counts)
@@ -197,6 +211,8 @@ class TGPlacementLaw:
         doms = max(1, int(coherence_domains))
         if doms <= 1 or self.mapping_kind in ("uniform", "explicit_affinity"):
             return 0
+        if self.mapping_kind == "hardware_probe":
+            return max(1, int(self.block_tgs))
         if self.mapping_kind == "block_cycle":
             b = max(1, int(self.block_tgs))
             cyc = self.cycle if self.cycle else tuple(range(doms))

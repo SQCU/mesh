@@ -523,8 +523,8 @@
             0,
             1
           ],
-          "evidence": "measured_m5_ultra",
-          "mapping_kind": "block_cycle",
+          "evidence": "measured_m5_ultra_20261210_xor_dynamic",
+          "mapping_kind": "hardware_probe",
           "phase_blocks": 0
         }
       },

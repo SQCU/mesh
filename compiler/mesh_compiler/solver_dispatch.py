@@ -171,6 +171,8 @@ def _emit_apple_nax_contract(prog: TileMonoidProgram, plan: ParetoTilePlan, node
         raise ValueError(f"APPLE_NAX with weight_codec does not accept split_factor={splits}")
     skip_fwht, exec_cd = bool(meta.get("skip_fwht", False)), str(plan.exec_codomain).strip().lower()
     coh_out = bool(meta.get("coherent_out", False))
+    if coh_out:
+        sfx = f"{sfx}_coh"
     cb_s, cb_g = int(getattr(plan, "codebook_space_s", 0)), int(getattr(plan, "codebook_group_dim", 1))
     tspec = lower_codec_to_transducer(eff_wc, int(prog.k), node, skip_fwht=skip_fwht)
     if (not is_sparse_moe) and str(plan.exec_mode) == "codebook_space" and cb_s > 0:

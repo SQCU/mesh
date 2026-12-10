@@ -103,15 +103,106 @@ def is_megakernel_eligible(
     return True
 
 
-def _emit_domain_index_ir(pl: TGPlacementLaw, n_doms: int, dom_tgs: int, wg_size: int) -> str:
-    """Invert capabilities-declared ``TGPlacementLaw`` into ``(%dom_id, %dom_id64, %local_tg, %dom_tid)``."""
+def _emit_domain_index_ir(
+    pl: TGPlacementLaw, n_doms: int, dom_tgs: int, wg_size: int, *,
+    grid_tgs: int = 1, dom_sm_sym: str = "",
+) -> str:
+    """Resolve ``(%dom_id, %dom_id64, %local_tg, %dom_tgs, %dom_threads, %dom_tid)`` from ``TGPlacementLaw``."""
     d_cnt = max(1, int(n_doms))
     if d_cnt <= 1 or pl.mapping_kind == "uniform":
         return (
             "  %dom_id = add i32 0, 0\n"
             "  %dom_id64 = zext i32 %dom_id to i64\n"
             "  %local_tg = add i32 %tg_id, 0\n"
+            f"  %dom_tgs = add i32 {int(dom_tgs)}, 0\n"
+            f"  %dom_threads = add i32 {int(dom_tgs) * int(wg_size)}, 0\n"
             "  %dom_tid = add i32 %gid, 0\n"
+        )
+    if pl.mapping_kind == "hardware_probe" and d_cnt == 2 and dom_sm_sym:
+        return (
+            f"  %p_prb = getelementptr inbounds i32, i32 addrspace(1)* %CTRL, i64 3072\n"
+            f"  %p_pbc1 = getelementptr inbounds i32, i32 addrspace(1)* %CTRL, i64 3104\n"
+            f"  %p_pbs1 = getelementptr inbounds i32, i32 addrspace(1)* %CTRL, i64 3136\n"
+            f"  %p_pbc2 = getelementptr inbounds i32, i32 addrspace(1)* %CTRL, i64 3168\n"
+            f"  %p_pbs2 = getelementptr inbounds i32, i32 addrspace(1)* %CTRL, i64 3200\n"
+            f"  %p_dcnt0 = getelementptr inbounds i32, i32 addrspace(1)* %CTRL, i64 3232\n"
+            f"  %p_dcnt1 = getelementptr inbounds i32, i32 addrspace(1)* %CTRL, i64 3264\n"
+            f"  %p_dsm0 = getelementptr inbounds [3 x i32], [3 x i32] addrspace(3)* {dom_sm_sym}, i64 0, i64 0\n"
+            f"  %p_dsm1 = getelementptr inbounds [3 x i32], [3 x i32] addrspace(3)* {dom_sm_sym}, i64 0, i64 1\n"
+            f"  %p_dsm2 = getelementptr inbounds [3 x i32], [3 x i32] addrspace(3)* {dom_sm_sym}, i64 0, i64 2\n"
+            f"  br i1 %is_t0, label %dp_t0, label %dp_join\n"
+            f"dp_t0:\n"
+            f"  br i1 %is_ltg, label %dp_w, label %dp_b1\n"
+            f"dp_w:\n"
+            f"  store volatile i32 222, i32 addrspace(1)* %p_prb, align 4\n"
+            f"  br label %dp_b1\n"
+            f"dp_b1:\n"
+            f"  call void @air.atomic.fence(i32 1, i32 5, i32 3) #9\n"
+            f"  %dp_o1 = call i32 @air.atomic.global.add.u.i32(i32 addrspace(1)* nocapture %p_pbc1, i32 1, i32 0, i32 3, i1 true) #9\n"
+            f"  %dp_l1 = icmp eq i32 %dp_o1, {grid_tgs - 1}\n"
+            f"  br i1 %dp_l1, label %dp_r1, label %dp_s1\n"
+            f"dp_r1:\n"
+            f"  call void @air.atomic.global.store.i32(i32 addrspace(1)* nocapture %p_pbc1, i32 0, i32 0, i32 3, i1 true) #9\n"
+            f"  call void @air.atomic.fence(i32 1, i32 5, i32 3) #9\n"
+            f"  call void @air.atomic.global.store.i32(i32 addrspace(1)* nocapture %p_pbs1, i32 1, i32 0, i32 3, i1 true) #9\n"
+            f"  br label %dp_rd\n"
+            f"dp_s1:\n"
+            f"  %dp_sp1 = phi i32 [ 0, %dp_b1 ], [ %dp_sp1n, %dp_s1c ]\n"
+            f"  %dp_v1 = call i32 @air.atomic.global.load.i32(i32 addrspace(1)* nocapture %p_pbs1, i32 0, i32 3, i1 true) #9\n"
+            f"  %dp_ok1 = icmp eq i32 %dp_v1, 1\n"
+            f"  br i1 %dp_ok1, label %dp_rd, label %dp_s1c\n"
+            f"dp_s1c:\n"
+            f"  %dp_sp1n = add nuw i32 %dp_sp1, 1\n"
+            f"  %dp_to1 = icmp uge i32 %dp_sp1n, {MEGA_BARRIER_MAX_SPINS}\n"
+            f"  br i1 %dp_to1, label %dp_rd, label %dp_s1\n"
+            f"dp_rd:\n"
+            f"  call void @air.atomic.fence(i32 1, i32 5, i32 3) #9\n"
+            f"  %dp_pv = load volatile i32, i32 addrspace(1)* %p_prb, align 4\n"
+            f"  %dp_is0 = icmp eq i32 %dp_pv, 222\n"
+            f"  %dp_d = select i1 %dp_is0, i32 0, i32 1\n"
+            f"  %dp_cp = select i1 %dp_is0, i32 addrspace(1)* %p_dcnt0, i32 addrspace(1)* %p_dcnt1\n"
+            f"  %dp_lt = call i32 @air.atomic.global.add.u.i32(i32 addrspace(1)* nocapture %dp_cp, i32 1, i32 0, i32 3, i1 true) #9\n"
+            f"  call void @air.atomic.fence(i32 1, i32 5, i32 3) #9\n"
+            f"  %dp_o2 = call i32 @air.atomic.global.add.u.i32(i32 addrspace(1)* nocapture %p_pbc2, i32 1, i32 0, i32 3, i1 true) #9\n"
+            f"  %dp_l2 = icmp eq i32 %dp_o2, {grid_tgs - 1}\n"
+            f"  br i1 %dp_l2, label %dp_r2, label %dp_s2\n"
+            f"dp_r2:\n"
+            f"  call void @air.atomic.global.store.i32(i32 addrspace(1)* nocapture %p_pbc2, i32 0, i32 0, i32 3, i1 true) #9\n"
+            f"  call void @air.atomic.fence(i32 1, i32 5, i32 3) #9\n"
+            f"  call void @air.atomic.global.store.i32(i32 addrspace(1)* nocapture %p_pbs2, i32 1, i32 0, i32 3, i1 true) #9\n"
+            f"  br label %dp_fin\n"
+            f"dp_s2:\n"
+            f"  %dp_sp2 = phi i32 [ 0, %dp_rd ], [ %dp_sp2n, %dp_s2c ]\n"
+            f"  %dp_v2 = call i32 @air.atomic.global.load.i32(i32 addrspace(1)* nocapture %p_pbs2, i32 0, i32 3, i1 true) #9\n"
+            f"  %dp_ok2 = icmp eq i32 %dp_v2, 1\n"
+            f"  br i1 %dp_ok2, label %dp_fin, label %dp_s2c\n"
+            f"dp_s2c:\n"
+            f"  %dp_sp2n = add nuw i32 %dp_sp2, 1\n"
+            f"  %dp_to2 = icmp uge i32 %dp_sp2n, {MEGA_BARRIER_MAX_SPINS}\n"
+            f"  br i1 %dp_to2, label %dp_fin, label %dp_s2\n"
+            f"dp_fin:\n"
+            f"  call void @air.atomic.fence(i32 1, i32 5, i32 3) #9\n"
+            f"  br i1 %is_ltg, label %dp_clr, label %dp_fin2\n"
+            f"dp_clr:\n"
+            f"  store volatile i32 0, i32 addrspace(1)* %p_prb, align 4\n"
+            f"  br label %dp_fin2\n"
+            f"dp_fin2:\n"
+            f"  %dp_dt0 = call i32 @air.atomic.global.load.i32(i32 addrspace(1)* nocapture %dp_cp, i32 0, i32 3, i1 true) #9\n"
+            f"  %dp_dtok = icmp ugt i32 %dp_dt0, 0\n"
+            f"  %dp_dt = select i1 %dp_dtok, i32 %dp_dt0, i32 1\n"
+            f"  store i32 %dp_d, i32 addrspace(3)* %p_dsm0, align 4\n"
+            f"  store i32 %dp_lt, i32 addrspace(3)* %p_dsm1, align 4\n"
+            f"  store i32 %dp_dt, i32 addrspace(3)* %p_dsm2, align 4\n"
+            f"  br label %dp_join\n"
+            f"dp_join:\n"
+            f"  call void @air.wg.barrier(i32 3, i32 1) #15\n"
+            f"  %dom_id = load i32, i32 addrspace(3)* %p_dsm0, align 4\n"
+            f"  %local_tg = load i32, i32 addrspace(3)* %p_dsm1, align 4\n"
+            f"  %dom_tgs = load i32, i32 addrspace(3)* %p_dsm2, align 4\n"
+            f"  %dom_id64 = zext i32 %dom_id to i64\n"
+            f"  %dom_threads = mul nuw i32 %dom_tgs, {wg_size}\n"
+            f"  %__dp_dg = mul nuw i32 %local_tg, {wg_size}\n"
+            f"  %dom_tid = add nuw i32 %__dp_dg, %tid\n"
         )
     lines: list[str] = []
     if pl.mapping_kind == "block_cycle":
@@ -165,6 +256,8 @@ def _emit_domain_index_ir(pl: TGPlacementLaw, n_doms: int, dom_tgs: int, wg_size
         lines.append(f"  %dom_id = urem i32 %tg_id, {d_cnt}\n")
         lines.append(f"  %local_tg = udiv i32 %tg_id, {d_cnt}\n")
     lines.append("  %dom_id64 = zext i32 %dom_id to i64\n")
+    lines.append(f"  %dom_tgs = add i32 {int(dom_tgs)}, 0\n")
+    lines.append(f"  %dom_threads = add i32 {int(dom_tgs) * int(wg_size)}, 0\n")
     lines.append(f"  %__dp_dg = mul nuw i32 %local_tg, {wg_size}\n")
     lines.append("  %dom_tid = add nuw i32 %__dp_dg, %tid\n")
     return "".join(lines)
@@ -174,7 +267,7 @@ def _emit_grid_barrier(
     tag: str,
     sense_in: str,
     sense_out: str,
-    n_tgs: int,
+    n_tgs: int | str,
     *,
     sys_flush: bool = False,
     cross_die: bool = False,
@@ -191,8 +284,12 @@ def _emit_grid_barrier(
         f"  call void @air.atomic.global.store.i32(i32 addrspace(1)* nocapture {rp}, i32 0, i32 0, i32 {sc}, i1 true) #9\n"
         for rp in reset_ptrs
     )
-    if n_tgs == 1:
+    if isinstance(n_tgs, int) and n_tgs == 1:
         return f"{pre_sys}  call void @air.wg.barrier(i32 3, i32 1) #15\n{rst_ir}{post_sys}  {sense_out} = add i32 {sense_in}, 0\n"
+    if isinstance(n_tgs, str):
+        last_cmp_ir = f"  %{tag}_nt1 = sub i32 {n_tgs}, 1\n  %{tag}_last = icmp eq i32 %{tag}_old, %{tag}_nt1\n"
+    else:
+        last_cmp_ir = f"  %{tag}_last = icmp eq i32 %{tag}_old, {n_tgs - 1}\n"
     abort_chk = (
         f"  %{tag}_abj = load i32, i32 addrspace(3)* %p_smabort, align 4\n"
         f"  %{tag}_ab_ex = icmp ne i32 %{tag}_abj, 0\n"
@@ -213,7 +310,7 @@ def _emit_grid_barrier(
         f"  br i1 %{tag}_has_ab0, label %{tag}_t0_ab, label %{tag}_arr\n"
         f"{tag}_arr:\n"
         f"  %{tag}_old = call i32 @air.atomic.global.add.u.i32(i32 addrspace(1)* nocapture {bcnt_ptr}, i32 1, i32 0, i32 {sc}, i1 true) #9\n"
-        f"  %{tag}_last = icmp eq i32 %{tag}_old, {n_tgs - 1}\n"
+        f"{last_cmp_ir}"
         f"  br i1 %{tag}_last, label %{tag}_rel, label %{tag}_wait\n"
         f"{tag}_rel:\n"
         f"  call void @air.atomic.global.store.i32(i32 addrspace(1)* nocapture {bcnt_ptr}, i32 0, i32 0, i32 {sc}, i1 true) #9\n"
@@ -271,7 +368,7 @@ def _emit_grid_barrier(
 
 
 def _emit_bulk_copy_ir(
-    tag: str, src_i8: str, dst_i8: str, nbytes: int, total_threads: int,
+    tag: str, src_i8: str, dst_i8: str, nbytes: int, total_threads: int | str,
     *, src_slc: bool, dst_slc: bool, prev_lbl: str,
     tid_var: str = "%gid", base_off_var: str | None = None,
 ) -> tuple[str, str]:
@@ -666,7 +763,10 @@ def compile_persistent_megakernel(
         and (512 + 32 * ((di + 1) * ws_slots_per_op) <= ws_limit)
         for di, (d, lk) in enumerate(zip(dispatches, disp_lifted))
     )
-    if max_sram + (8 if n_tgs == 1 else 0) + (16 if any_worksteal else 0) + 4 > int(cu.usable_sram_bytes):
+    use_hw_probe = dom_part and (pl.mapping_kind == "hardware_probe") and (n_doms == 2)
+    dom_tgs_ref: int | str = "%dom_tgs" if use_hw_probe else dom_tgs
+    dom_threads_ref: int | str = "%dom_threads" if use_hw_probe else dom_threads
+    if max_sram + (8 if n_tgs == 1 else 0) + (16 if any_worksteal else 0) + (16 if use_hw_probe else 0) + 4 > int(cu.usable_sram_bytes):
         return None
 
     # 2. Deduplicate all bound MetalBuffers & const slabs into the unbounded GPU Device-Pointer Table (%PTR_TAB)
@@ -955,6 +1055,9 @@ def compile_persistent_megakernel(
         top_decls.append(f"@{kernel_name}_sm_cmd = internal addrspace(3) global [2 x i32] undef, align 4")
     if any_worksteal:
         top_decls.append(f"@{kernel_name}_wtile = internal addrspace(3) global [1 x i32] undef, align 4")
+    dom_sm_sym = f"@{kernel_name}_dom_sm" if use_hw_probe else ""
+    if use_hw_probe:
+        top_decls.append(f"{dom_sm_sym} = internal addrspace(3) global [3 x i32] undef, align 4")
     if max_sram > 0:
         top_decls.append(f"{tg_sym} = internal addrspace(3) global [{max_sram} x i8] undef, align 16")
     for lidx, lk in enumerate(lifted_by_key.values()):
@@ -1015,7 +1118,7 @@ def compile_persistent_megakernel(
             f"  {psym} = inttoptr i64 %ptv_{tidx} to i8 addrspace(1)*\n"
         )
 
-    dom_idx_ir = _emit_domain_index_ir(pl, n_doms, dom_tgs, wg_size) if dom_part else ""
+    dom_idx_ir = _emit_domain_index_ir(pl, n_doms, dom_tgs, wg_size, grid_tgs=n_tgs, dom_sm_sym=dom_sm_sym) if dom_part else ""
     dom_bar_ptrs_ir = (
         "  %__db_off = mul nuw i64 %dom_id64, 64\n"
         "  %__db_c = add nuw i64 2048, %__db_off\n"
@@ -1038,6 +1141,7 @@ def compile_persistent_megakernel(
         f"  %gid = add nuw i32 %gid_b, %tid\n"
         f"  %lane = and i32 %tid, 31\n"
         f"  %sg = lshr i32 %tid, 5\n"
+        f"  %is_ltg = icmp eq i32 %tg_id, 0\n  %is_t0 = icmp eq i32 %tid, 0\n  %is_g0 = and i1 %is_ltg, %is_t0\n"
         f"{dom_idx_ir}{dom_bar_ptrs_ir}{dom_pt_ir}"
         f"  %p_go = getelementptr inbounds i32, i32 addrspace(1)* %CTRL, i64 0\n"
         f"  %p_done = getelementptr inbounds i32, i32 addrspace(1)* %CTRL, i64 32\n"
@@ -1049,7 +1153,6 @@ def compile_persistent_megakernel(
         f"  %p_cbep = getelementptr inbounds i32, i32 addrspace(1)* %CTRL, i64 224\n"
         f"  %p_hb = getelementptr inbounds i32, i32 addrspace(1)* %CTRL, i64 {MEGA_CTRL_HB_IDX}\n"
         f"  %p_abort = getelementptr inbounds i32, i32 addrspace(1)* %CTRL, i64 {MEGA_CTRL_ABORT_IDX}\n"
-        f"  %is_ltg = icmp eq i32 %tg_id, 0\n  %is_t0 = icmp eq i32 %tid, 0\n  %is_g0 = and i1 %is_ltg, %is_t0\n"
     )
     entry_ir.append(
         f"  br i1 %is_t0, label %entry_achk, label %entry_ajoin\n"
@@ -1086,14 +1189,14 @@ def compile_persistent_megakernel(
             if dom_part and (not intra_inv):
                 if in_mirror_is_dom_rep.get(nm, False):
                     cpy_ir, cur_prev = _emit_bulk_copy_ir(
-                        f"ing_{ii}", f"%in_src_{ii}", msym, nb, dom_threads,
+                        f"ing_{ii}", f"%in_src_{ii}", msym, nb, dom_threads_ref,
                         src_slc=True, dst_slc=False, prev_lbl=cur_prev, tid_var="%dom_tid",
                     )
                 else:
                     slice_b = nb // n_doms
                     ingest_parts.append(f"  %in_doff_{ii} = mul nuw i64 %dom_id64, {slice_b}\n")
                     cpy_ir, cur_prev = _emit_bulk_copy_ir(
-                        f"ing_{ii}", f"%in_src_{ii}", msym, slice_b, dom_threads,
+                        f"ing_{ii}", f"%in_src_{ii}", msym, slice_b, dom_threads_ref,
                         src_slc=True, dst_slc=False, prev_lbl=cur_prev,
                         tid_var="%dom_tid", base_off_var=f"%in_doff_{ii}",
                     )
@@ -1105,7 +1208,7 @@ def compile_persistent_megakernel(
             ingest_parts.append(cpy_ir)
         if dom_part and (not intra_inv):
             ingest_parts.append(_emit_grid_barrier(
-                "bar_ing", cur_dsense, "%dsense_ing", dom_tgs,
+                "bar_ing", cur_dsense, "%dsense_ing", dom_tgs_ref,
                 cross_die=False, bcnt_ptr="%p_dbc", bsense_ptr="%p_dbs",
             ))
             cur_dsense = "%dsense_ing"
@@ -1127,7 +1230,7 @@ def compile_persistent_megakernel(
             if dom_part and eff_split == "row_local" and (not need_sys):
                 pre_ds = f"%dsense_pre_{di}"
                 pre_bar_ir = _emit_grid_barrier(
-                    f"bar_pre_{di}", cur_dsense, pre_ds, dom_tgs,
+                    f"bar_pre_{di}", cur_dsense, pre_ds, dom_tgs_ref,
                     cross_die=False, reset_ptrs=pending_dom_wctrs, bcnt_ptr="%p_dbc", bsense_ptr="%p_dbs",
                 )
                 cur_dsense = pre_ds
@@ -1138,7 +1241,7 @@ def compile_persistent_megakernel(
                 if pending_dom_wctrs:
                     pre_ds_r = f"%dsense_rst_{di}"
                     dom_rst_ir = _emit_grid_barrier(
-                        f"bar_drst_{di}", cur_dsense, pre_ds_r, dom_tgs,
+                        f"bar_drst_{di}", cur_dsense, pre_ds_r, dom_tgs_ref,
                         cross_die=False, reset_ptrs=pending_dom_wctrs, bcnt_ptr="%p_dbc", bsense_ptr="%p_dbs",
                     )
                     cur_dsense = pre_ds_r
@@ -1158,13 +1261,13 @@ def compile_persistent_megakernel(
                     for pk_i, rk in enumerate(pull_keys):
                         rsym, nb_r = key_to_dom_rep[rk]
                         p_ir, pull_prev = _emit_bulk_copy_ir(
-                            f"pull_{di}_{pk_i}", buf_key_to_sym[rk], rsym, nb_r, dom_threads,
+                            f"pull_{di}_{pk_i}", buf_key_to_sym[rk], rsym, nb_r, dom_threads_ref,
                             src_slc=True, dst_slc=False, prev_lbl=pull_prev, tid_var="%dom_tid",
                         )
                         pull_ir_parts.append(p_ir)
                     pull_ds = f"%dsense_pull_{di}"
                     pull_ir_parts.append(_emit_grid_barrier(
-                        f"bar_pull_{di}", cur_dsense, pull_ds, dom_tgs,
+                        f"bar_pull_{di}", cur_dsense, pull_ds, dom_tgs_ref,
                         cross_die=False, bcnt_ptr="%p_dbc", bsense_ptr="%p_dbs",
                     ))
                     cur_dsense = pull_ds
@@ -1236,7 +1339,7 @@ def compile_persistent_megakernel(
                     f"  %d{di}_ok = icmp ult i32 %d{di}_i, %d{di}_de\n"
                     f"  br i1 %d{di}_ok, label %d{di}_body, label %d{di}_done\nd{di}_body:\n"
                     f"  call void @{lk.helper_name}({', '.join(call_args)})\n"
-                    f"  %d{di}_in = add nuw i32 %d{di}_i, {dom_threads}\n  br label %d{di}_hdr\n"
+                    f"  %d{di}_in = add nuw i32 %d{di}_i, {dom_threads_ref}\n  br label %d{di}_hdr\n"
                 )
             else:
                 loop_ir = (
@@ -1264,7 +1367,7 @@ def compile_persistent_megakernel(
                     f"  %d{di}_de = udiv i32 %d{di}_de0, {n_doms}\n"
                     f"  %d{di}_i0 = add nuw i32 %d{di}_db, %dom_tid\n"
                 )
-                i_start, i_end, i_stride = f"%d{di}_i0", f"%d{di}_de", str(dom_threads)
+                i_start, i_end, i_stride = f"%d{di}_i0", f"%d{di}_de", str(dom_threads_ref)
             else:
                 i_start, i_end, i_stride = "%gid", str(tot_g), str(total_threads)
             loop_ir = (
@@ -1455,7 +1558,7 @@ def compile_persistent_megakernel(
                 )
             else:
                 t_init = "%local_tg" if (dom_row_mode or dom_rep_mode) else "%tg_id"
-                t_step = dom_tgs if (dom_row_mode or dom_rep_mode) else n_tgs
+                t_step = dom_tgs_ref if (dom_row_mode or dom_rep_mode) else n_tgs
                 loop_ir = (
                     f"  br label %d{di}_hdr\nd{di}_hdr:\n"
                     f"  %d{di}_t = phi i32 [ {t_init}, %op_{di}_go ], [ %d{di}_tn, %d{di}_latch ]\n"
@@ -1470,7 +1573,7 @@ def compile_persistent_megakernel(
             if dom_part and eff_split == "row_local" and (not need_sys):
                 nxt_ds = f"%dsense_op_{di}"
                 post_bar_ir = _emit_grid_barrier(
-                    f"bar_op_{di}", cur_dsense, nxt_ds, dom_tgs,
+                    f"bar_op_{di}", cur_dsense, nxt_ds, dom_tgs_ref,
                     cross_die=False, reset_ptrs=pending_dom_wctrs, bcnt_ptr="%p_dbc", bsense_ptr="%p_dbs",
                 )
                 cur_dsense = nxt_ds
@@ -1481,7 +1584,7 @@ def compile_persistent_megakernel(
                 if pending_dom_wctrs:
                     nxt_ds_r = f"%dsense_op_rst_{di}"
                     dom_rst_p = _emit_grid_barrier(
-                        f"bar_op_drst_{di}", cur_dsense, nxt_ds_r, dom_tgs,
+                        f"bar_op_drst_{di}", cur_dsense, nxt_ds_r, dom_tgs_ref,
                         cross_die=False, reset_ptrs=pending_dom_wctrs, bcnt_ptr="%p_dbc", bsense_ptr="%p_dbs",
                     )
                     cur_dsense = nxt_ds_r
@@ -1509,7 +1612,7 @@ def compile_persistent_megakernel(
             phase3_parts.append(f"  %wb_doff_{wi} = mul nuw i64 %dom_id64, {wb_sl}\n")
             cpy_ir, p3_prev = _emit_bulk_copy_ir(
                 f"wb_{wi}", key_to_mirror.get(sk, buf_key_to_sym[sk]), key_to_mirror.get(dk, buf_key_to_sym[dk]),
-                wb_sl, dom_threads, src_slc=False, dst_slc=False, prev_lbl=p3_prev,
+                wb_sl, dom_threads_ref, src_slc=False, dst_slc=False, prev_lbl=p3_prev,
                 tid_var="%dom_tid", base_off_var=f"%wb_doff_{wi}",
             )
         else:
@@ -1535,7 +1638,7 @@ def compile_persistent_megakernel(
             pub_sl = nb // n_doms
             phase3_parts.append(f"  %pub_doff_{oi} = mul nuw i64 %dom_id64, {pub_sl}\n")
             cpy_ir, p3_prev = _emit_bulk_copy_ir(
-                f"pub_{oi}", ssym, f"%pub_dst_{oi}", pub_sl, dom_threads,
+                f"pub_{oi}", ssym, f"%pub_dst_{oi}", pub_sl, dom_threads_ref,
                 src_slc=False, dst_slc=True, prev_lbl=p3_prev,
                 tid_var="%dom_tid", base_off_var=f"%pub_doff_{oi}",
             )
@@ -1641,7 +1744,16 @@ def compile_persistent_megakernel(
         f"  call void @air.store.system_coherent.volatile.i32.p1i32(i32 1, i32 addrspace(1)* noundef align 4 %p_abort) #9\n"
         f"  br label %exit_sig_do\n"
         f"exit_sig_do:\n"
-        f"  call void @air.atomic.fence(i32 1, i32 5, i32 3) #9\n"
+        + (
+            "  call void @air.atomic.global.store.i32(i32 addrspace(1)* nocapture %p_pbc1, i32 0, i32 0, i32 3, i1 true) #9\n"
+            "  call void @air.atomic.global.store.i32(i32 addrspace(1)* nocapture %p_pbs1, i32 0, i32 0, i32 3, i1 true) #9\n"
+            "  call void @air.atomic.global.store.i32(i32 addrspace(1)* nocapture %p_pbc2, i32 0, i32 0, i32 3, i1 true) #9\n"
+            "  call void @air.atomic.global.store.i32(i32 addrspace(1)* nocapture %p_pbs2, i32 0, i32 0, i32 3, i1 true) #9\n"
+            "  call void @air.atomic.global.store.i32(i32 addrspace(1)* nocapture %p_dcnt0, i32 0, i32 0, i32 3, i1 true) #9\n"
+            "  call void @air.atomic.global.store.i32(i32 addrspace(1)* nocapture %p_dcnt1, i32 0, i32 0, i32 3, i1 true) #9\n"
+            if use_hw_probe else ""
+        )
+        + f"  call void @air.atomic.fence(i32 1, i32 5, i32 3) #9\n"
         f"  %ep_v = call i32 @air.load.system_coherent.volatile.i32.p1i32(i32 addrspace(1)* noundef align 4 %p_cbep) #9\n"
         f"  call void @air.store.system_coherent.volatile.i32.p1i32(i32 %ep_v, i32 addrspace(1)* noundef align 4 %p_cbdone) #9\n"
         f"  call void @air.atomic.fence(i32 1, i32 5, i32 3) #9\n"
