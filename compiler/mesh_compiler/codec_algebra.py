@@ -2504,7 +2504,7 @@ def adjoint_codec_expr(expr: CodecExpr) -> CodecExpr:
     if isinstance(expr, MixedRadixPack): return replace(expr, inner=adjoint_codec_expr(expr.inner), is_adjoint=not expr.is_adjoint)
     if isinstance(expr, DiagonalGauge): return replace(expr, inner=adjoint_codec_expr(expr.inner))
     if isinstance(expr, OrthoWrap):
-        self_adj = expr.basis == IDENTITY_BASIS or expr.basis.is_hadamard or expr.basis.kind == OrthoKind.NONE
+        self_adj = expr.basis == IDENTITY_BASIS or expr.basis.is_self_adjoint
         return replace(expr, inner=adjoint_codec_expr(expr.inner), is_transposed=expr.is_transposed if self_adj else (not expr.is_transposed))
     if isinstance(expr, SparseOutlierSplit): return replace(expr, outlier=adjoint_codec_expr(expr.outlier), bulk=adjoint_codec_expr(expr.bulk))
     if isinstance(expr, BlockSplitSum): return replace(expr, strata=tuple(BlockStratum(s.name, s.width, adjoint_codec_expr(s.codec)) for s in expr.strata), is_adjoint=not expr.is_adjoint)

@@ -316,17 +316,29 @@ class ScheduledTileMorphism:
 
 def compose_tile_morphisms(f1: TileMorphism, f2: TileMorphism, *, name: str | None = None) -> TileMorphism:
     """Functorial composition F2 o F1 preserving causality, multiplicity, and effects."""
-    seam_ports = set(f1.cod.spaces.keys()) & set(f2.dom.spaces.keys())
-    if seam_ports != set(f2.dom.spaces.keys()):
-        missing = sorted(set(f2.dom.spaces.keys()) - seam_ports)
-        raise TileMorphismError(f"Port mismatch composing {f1.name!r} -> {f2.name!r}: missing {missing!r}")
-    for port in seam_ports:
+    if set(f1.cod.spaces.keys()) != set(f2.dom.spaces.keys()):
+        raise TileMorphismError(
+            f"Port isomorphism mismatch composing {f1.name!r} -> {f2.name!r}: "
+            f"cod={sorted(f1.cod.spaces.keys())!r} vs dom={sorted(f2.dom.spaces.keys())!r}"
+        )
+    for port in f1.cod.spaces:
         sp1, sp2 = f1.cod.spaces[port], f2.dom.spaces[port]
-        if sp1.axes != sp2.axes or sp1.strata_extents != sp2.strata_extents or sp1.tile_shape != sp2.tile_shape:
+        if (
+            sp1.axes != sp2.axes
+            or sp1.strata_extents != sp2.strata_extents
+            or sp1.tile_shape != sp2.tile_shape
+            or sp1.indirect_pullback != sp2.indirect_pullback
+        ):
             raise TileMorphismError(f"TileIndexSpace mismatch at seam port {port!r}")
+        if (sp1.valid_lanes is None) != (sp2.valid_lanes is None):
+            raise TileMorphismError(f"valid_lanes presence mismatch at seam port {port!r}")
+        if sp1.valid_lanes is not None and sp2.valid_lanes is not None:
+            for c in sp1.iter_coords():
+                if sp1.valid_lanes(c) != sp2.valid_lanes(c):
+                    raise TileMorphismError(f"valid_lanes mismatch at seam port {port!r} coord {c!r}")
     for key in f2.dom.all_keys():
         s1, s2 = f1.cod.state_of(key), f2.dom.state_of(key)
-        if s1.frame != s2.frame or s1.codec != s2.codec:
+        if s1.frame != s2.frame or s1.codec != s2.codec or s1.layout != s2.layout:
             raise TileMorphismError(f"TileFiberState mismatch at seam key {key!r}: {s1} vs {s2}")
 
     # Preserve internal producer keys so shared consumers and double-read multiplicities remain exact.
@@ -425,6 +437,14 @@ def verify_scheduled_tile_morphism(sched: ScheduledTileMorphism) -> None:
 
     # 3. Monoid-class fiber well-formedness & interior-hop codec homomorphism
     for key, rhg in loc.routes.items():
+        fib = m.fibers.get(key)
+        fib_mon_name = classify_monoid_algebra(fib.monoid.combine_ir).canonical_name if (fib is not None and fib.monoid is not None) else None
+        for hop in rhg.hops:
+            if fib_mon_name is not None and not is_homomorphic_for_monoid(hop.wire_codec, fib_mon_name):
+                raise TileMorphismError(
+                    f"Hop {hop.link_id!r} for {key!r} violates codec-monoid homomorphism "
+                    f"({hop.wire_codec.label()} vs {fib_mon_name})"
+                )
         for fv in rhg.fold_vertices:
             mp = classify_monoid_algebra(fv.monoid.combine_ir)
             if not is_homomorphic_for_monoid(fv.state.codec, mp.canonical_name):
@@ -432,12 +452,25 @@ def verify_scheduled_tile_morphism(sched: ScheduledTileMorphism) -> None:
                     f"Interior fold vertex at {fv.locus} for {key!r} violates codec-monoid homomorphism "
                     f"({fv.state.codec.label()} vs {mp.canonical_name})"
                 )
-            if fv.monoid.requires_contiguous_intervals and len(fv.input_intervals) >= 2:
+            if fv.monoid.requires_contiguous_intervals:
+                if not fv.input_intervals:
+                    raise TileMorphismError(f"C2 interval fold at {fv.locus} for {key!r} missing required input_intervals")
                 for iv_a, iv_b in zip(fv.input_intervals, fv.input_intervals[1:]):
                     if iv_a[1] != iv_b[0]:
                         raise TileMorphismError(
                             f"C2 interval fold at {fv.locus} for {key!r} combines non-adjacent intervals {iv_a} and {iv_b}"
                         )
+
+    # 6. Zero-copy swizzle-address compatibility for same-region producer -> consumer deps
+    for a, b in sched.occ_deps:
+        ra, rb = loc.allocation.get(a), loc.allocation.get(b)
+        la_m, lb_m = loc.layout.get(a), loc.layout.get(b)
+        if ra is not None and rb is not None and ra == rb and la_m is not None and lb_m is not None:
+            zero_c = tuple(0 for _ in lb_m.shape)
+            max_c = tuple(max(0, int(d) - 1) for d in lb_m.shape)
+            mid_c = tuple(max(0, int(d) // 2) for d in lb_m.shape)
+            if not verify_zero_copy_swizzle_compatibility(la_m, lb_m, (zero_c, mid_c, max_c)):
+                raise TileMorphismError(f"Zero-copy swizzle mismatch between {a!r} and {b!r} on shared region {ra!r}")
 
     # 5. Acyclicity of combined wait + quotient + allocation-reuse graph
     graph_edges: list[tuple[Any, Any]] = [(("G", ga), ("G", gb)) for ga, gb in sync.quotient_dag]

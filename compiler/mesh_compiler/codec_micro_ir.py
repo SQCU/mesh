@@ -180,7 +180,8 @@ class _LowerBuilder:
         elif basis.kind == OrthoKind.RADEMACHER_FWHT:
             mask = int(basis.rad_sign_mask) & _MASK64
             matched, wrow, neg = _match_trait_walsh_row(mask)
-            self.ops.append(OrthoTransformOp(out, src, "rad_fwht64" if is_encode else "rad_ifwht64", basis.block_size, mask, wrow, matched, neg, is_encode, not is_encode, bool(expr.is_transposed), True))
+            use_pre = bool(is_encode) ^ bool(expr.is_transposed)
+            self.ops.append(OrthoTransformOp(out, src, "rad_fwht64" if use_pre else "rad_ifwht64", basis.block_size, mask, wrow, matched, neg, use_pre, not use_pre, bool(expr.is_transposed), basis.is_self_adjoint))
         else:
             self.ops.append(OrthoTransformOp(out, src, basis.kind.value, basis.block_size, is_transposed=bool(expr.is_transposed) if is_encode else (not bool(expr.is_transposed)), is_self_adjoint=False))
         return out
@@ -1172,8 +1173,19 @@ class AirSsaBackend:
 
     def apply_diag(self, op: DiagonalGaugeOp, src: tuple[str, str], p: str, q: str, out: list[str]) -> tuple[str, str]:
         if op.folded_into_norm: return src
-        if self.codomain == "i8": raise NotImplementedError(f"Unfolded DiagonalGaugeOp(diag_buf={op.diag_buf!r}) cannot be lowered in CodecAirVisitor(codomain='i8')")
         op_s, dp = ("fdiv fast" if op.inverse else "fmul fast"), self._ptr_as(op.diag_buf, "float", f"{q}_dg", out)
+        if self.codomain == "i8":
+            for i, s, v, ls in ((0, src[0], f"%{q}_a", f"%{p}_lane2_64"), (1, src[1], f"%{q}_b", f"%{p}_lane2_1_64")):
+                out.append(
+                    f"  %{q}_sf{i} = sitofp i8 {s} to float\n"
+                    + _air_gep_load("float", dp, ls, f"%{q}_dp{i}", f"%{q}_dv{i}", 4)
+                    + f"\n  %{q}_df{i} = {op_s} float %{q}_sf{i}, %{q}_dv{i}\n"
+                    + f"  %{q}_r{i} = call float @air.rint.f32(float %{q}_df{i})\n"
+                    + f"  %{q}_lo{i} = fcmp ogt float %{q}_r{i}, -1.270000e+02\n  %{q}_c0{i} = select i1 %{q}_lo{i}, float %{q}_r{i}, float -1.270000e+02\n"
+                    + f"  %{q}_hi{i} = fcmp olt float %{q}_c0{i}, 1.270000e+02\n  %{q}_c1{i} = select i1 %{q}_hi{i}, float %{q}_c0{i}, float 1.270000e+02\n"
+                    + f"  {v} = fptosi float %{q}_c1{i} to i8"
+                )
+            return (f"%{q}_a", f"%{q}_b")
         for i, s, v, ls in ((0, src[0], f"%{q}_a", f"%{p}_lane2_64"), (1, src[1], f"%{q}_b", f"%{p}_lane2_1_64")):
             out.append(_air_gep_load("float", dp, ls, f"%{q}_dp{i}", f"%{q}_dv{i}", 4) + f"\n  {v} = {op_s} float {s}, %{q}_dv{i}")
         return (f"%{q}_a", f"%{q}_b")
@@ -1695,8 +1707,14 @@ class CudaBackend:
 
     def apply_diag(self, op: DiagonalGaugeOp, src: tuple[str, str], p: str, q: str, out: list[str]) -> tuple[str, str]:
         _ = p
-        if self.is_i8 or op.folded_into_norm: return src
+        if op.folded_into_norm: return src
         va, vb, s = f"{q}_a", f"{q}_b", ("/" if op.inverse else "*")
+        if self.is_i8:
+            out.append(
+                f"    int8_t {va} = static_cast<int8_t>(max(-127, min(127, __float2int_rn(static_cast<float>({src[0]}) {s} {op.diag_buf}[lane * 2u])))), "
+                f"{vb} = static_cast<int8_t>(max(-127, min(127, __float2int_rn(static_cast<float>({src[1]}) {s} {op.diag_buf}[lane * 2u + 1u]))));"
+            )
+            return (va, vb)
         out.append(f"    float {va} = {src[0]} {s} {op.diag_buf}[lane * 2u], {vb} = {src[1]} {s} {op.diag_buf}[lane * 2u + 1u];")
         return (va, vb)
 

@@ -1049,15 +1049,11 @@ def _emit_coherent_poll_ir(
     bounded: bool = True,
     timeout_lbl: str | None = None,
 ) -> str:
+    if timeout_lbl is None:
+        raise ValueError("_emit_coherent_poll_ir requires explicit timeout_lbl (silent fallthrough to done_lbl is forbidden)")
     ty = f"i{bits}"
     spin_cap = 33554432 if bounded else 268435456
-    on_timeout = timeout_lbl if timeout_lbl is not None else f"{pfx}_timeout"
-    timeout_blk = (
-        ""
-        if timeout_lbl is not None
-        else f"{pfx}_timeout:\n  call void @air.atomic.fence(i32 1, i32 5, i32 3) #9\n  br label %{done_lbl}\n"
-    )
-    st_br = f"  %{pfx}_m = icmp ult i32 %{pfx}_sn, {spin_cap}\n  br i1 %{pfx}_m, label %{pfx}_h, label %{on_timeout}\n"
+    st_br = f"  %{pfx}_m = icmp ult i32 %{pfx}_sn, {spin_cap}\n  br i1 %{pfx}_m, label %{pfx}_h, label %{timeout_lbl}\n"
     return (
         f"  br label %{pfx}_h\n{pfx}_h:\n"
         f"  %{pfx}_sp = phi i32 [ 0, %{entry_lbl} ], [ %{pfx}_sn, %{pfx}_st ]\n"
@@ -1067,7 +1063,7 @@ def _emit_coherent_poll_ir(
         f"  %{pfx}_am = and i32 %{pfx}_sp, 15\n  %{pfx}_af = icmp eq i32 %{pfx}_am, 0\n"
         f"  br i1 %{pfx}_af, label %{pfx}_fn, label %{pfx}_st\n{pfx}_fn:\n"
         f"  call void @air.atomic.fence(i32 1, i32 5, i32 3) #9\n  br label %{pfx}_st\n{pfx}_st:\n"
-        f"  %{pfx}_sn = add nuw i32 %{pfx}_sp, 1\n{st_br}{timeout_blk}"
+        f"  %{pfx}_sn = add nuw i32 %{pfx}_sp, 1\n{st_br}"
     )
 
 

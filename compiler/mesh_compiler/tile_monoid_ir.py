@@ -46,17 +46,43 @@ class Uniformity(str, Enum): UNIFORM = "uniform"; LANE = "lane"
 class FpContract(str, Enum): FMA_FUSED = "fma_fused"; IEEE_RN = "ieee_rn"
 class TileRegion(str, Enum): EMPTY = "empty"; INTERIOR = "interior"; BOUNDARY = "boundary"
 
+def _cancel_adjacent_swizzles(stages: Sequence[tuple[int, int, int]]) -> tuple[tuple[int, int, int], ...]:
+    """Cancel adjacent identical disjoint-bitfield GF(2)^k XOR involutions."""
+    stack: list[tuple[int, int, int]] = []
+    for sb, sbase, sshift in stages:
+        if sb <= 0:
+            continue
+        cur = (int(sb), int(sbase), int(sshift))
+        disjoint = (cur[1] + cur[0] <= cur[2]) or (cur[2] + cur[0] <= cur[1])
+        if stack and disjoint and stack[-1] == cur:
+            stack.pop()
+        else:
+            stack.append(cur)
+    return tuple(stack)
+
+
 @dataclass(frozen=True)
 class LayoutMorphism:
-    """Affine + bijective GF(2)^k SRAM XOR-swizzle morphism: Coord -> byte offset."""
+    """Affine + composable bijective GF(2)^k SRAM XOR-swizzle morphism: Coord -> byte offset."""
     shape: tuple[int, ...]; strides: tuple[int, ...]; elem_bytes: int = 2
     swizzle_bits: int = 0; swizzle_base: int = 4; swizzle_shift: int = 7; offset_bytes: int = 0
+    swizzle_stages: tuple[tuple[int, int, int], ...] = ()
+
+    @property
+    def effective_swizzle_stages(self) -> tuple[tuple[int, int, int], ...]:
+        if self.swizzle_stages:
+            return self.swizzle_stages
+        return ((int(self.swizzle_bits), int(self.swizzle_base), int(self.swizzle_shift)),) if int(self.swizzle_bits) > 0 else ()
 
     def linear_byte_offset(self, coord: Sequence[int]) -> int:
         return int(self.offset_bytes) + sum(int(c) * int(s) for c, s in zip(coord, self.strides)) * int(self.elem_bytes)
 
     def swizzle_byte_offset(self, byte_offset: int) -> int:
-        return byte_offset if self.swizzle_bits <= 0 else (byte_offset ^ (((byte_offset >> self.swizzle_shift) & ((1 << self.swizzle_bits) - 1)) << self.swizzle_base))
+        val = int(byte_offset)
+        for sb, sbase, sshift in self.effective_swizzle_stages:
+            if sb > 0:
+                val = val ^ (((val >> sshift) & ((1 << sb) - 1)) << sbase)
+        return val
 
     def physical_byte_offset(self, coord: Sequence[int]) -> int:
         return self.swizzle_byte_offset(self.linear_byte_offset(coord))
@@ -87,7 +113,7 @@ class LayoutMorphism:
     def with_swizzle(self, swizzle_bits: int, swizzle_base: int = 4, swizzle_shift: int = 7) -> LayoutMorphism:
         sb, sbase, sshift = int(swizzle_bits), int(swizzle_base), int(swizzle_shift)
         if sb < 0 or sbase < 0 or sshift < 0: raise ValueError(f"Swizzle parameters must be non-negative: {(sb, sbase, sshift)}")
-        return replace(self, swizzle_bits=sb, swizzle_base=sbase, swizzle_shift=sshift)
+        return replace(self, swizzle_bits=sb, swizzle_base=sbase, swizzle_shift=sshift, swizzle_stages=())
 
     def compose(self, outer: LayoutMorphism) -> LayoutMorphism:
         eb, oeb = max(1, int(self.elem_bytes)), max(1, int(outer.elem_bytes))
@@ -106,11 +132,17 @@ class LayoutMorphism:
             if delta % eb != 0 or (ext > 2 and any(self.linear_byte_offset(_unravel(off0 + p * st)) != base_b + p * delta for p in (ext - 1, ext // 2))):
                 raise ValueError(f"Non-affine layout composition: inner={self}, outer={outer}")
             nst.append(delta // eb)
-        sw = (self.swizzle_bits, self.swizzle_base, self.swizzle_shift) if self.swizzle_bits > 0 else (outer.swizzle_bits, outer.swizzle_base, outer.swizzle_shift)
-        return LayoutMorphism(tuple(int(d) for d in outer.shape), tuple(nst), eb, sw[0], sw[1], sw[2], base_b)
+        comb_stages = _cancel_adjacent_swizzles((*outer.effective_swizzle_stages, *self.effective_swizzle_stages))
+        if not comb_stages:
+            return LayoutMorphism(tuple(int(d) for d in outer.shape), tuple(nst), eb, 0, 4, 7, base_b, ())
+        if len(comb_stages) == 1:
+            sb0, sbase0, sshift0 = comb_stages[0]
+            return LayoutMorphism(tuple(int(d) for d in outer.shape), tuple(nst), eb, sb0, sbase0, sshift0, base_b, ())
+        sb0, sbase0, sshift0 = comb_stages[0]
+        return LayoutMorphism(tuple(int(d) for d in outer.shape), tuple(nst), eb, sb0, sbase0, sshift0, base_b, comb_stages)
 
     def is_zero_copy_contiguous(self) -> bool:
-        if self.swizzle_bits != 0: return False
+        if self.effective_swizzle_stages: return False
         exp = 1
         for dim, st in zip(reversed(self.shape), reversed(self.strides)):
             if int(dim) > 1:
@@ -121,13 +153,29 @@ class LayoutMorphism:
     def emit_swizzle_expr(self, byte_off_var: str, lang: str = "cuda", *, int_ty: str = "i32", out_var: str | None = None) -> str:
         t = lang.strip().lower()
         if t not in ("cuda", "msl", "air"): raise ValueError(f"Unsupported swizzle lang {lang!r}")
-        mask = (1 << self.swizzle_bits) - 1
+        stages = self.effective_swizzle_stages
         if t in ("cuda", "msl"):
-            return str(byte_off_var) if self.swizzle_bits <= 0 else f"(({byte_off_var}) ^ (((({byte_off_var}) >> {self.swizzle_shift}) & {mask}) << {self.swizzle_base}))"
+            expr = str(byte_off_var)
+            for sb, sbase, sshift in stages:
+                mask = (1 << sb) - 1
+                expr = f"(({expr}) ^ (((({expr}) >> {sshift}) & {mask}) << {sbase}))"
+            return expr
         var = byte_off_var if byte_off_var.startswith("%") else f"%{byte_off_var}"; stem = var.lstrip("%")
         dst = out_var if (out_var and out_var.startswith("%")) else (f"%{out_var}" if out_var else f"%{stem}_swz")
-        if self.swizzle_bits <= 0: return f"  {dst} = add {int_ty} {var}, 0"
-        return f"  %{stem}_swz_shr = lshr {int_ty} {var}, {self.swizzle_shift}\n  %{stem}_swz_msk = and {int_ty} %{stem}_swz_shr, {mask}\n  %{stem}_swz_shl = shl {int_ty} %{stem}_swz_msk, {self.swizzle_base}\n  {dst} = xor {int_ty} {var}, %{stem}_swz_shl"
+        if not stages: return f"  {dst} = add {int_ty} {var}, 0"
+        lines: list[str] = []
+        cur = var
+        for idx, (sb, sbase, sshift) in enumerate(stages):
+            mask = (1 << sb) - 1
+            nxt = dst if idx == len(stages) - 1 else f"%{stem}_swz_{idx}"
+            lines.append(
+                f"  %{stem}_swz_{idx}_shr = lshr {int_ty} {cur}, {sshift}\n"
+                f"  %{stem}_swz_{idx}_msk = and {int_ty} %{stem}_swz_{idx}_shr, {mask}\n"
+                f"  %{stem}_swz_{idx}_shl = shl {int_ty} %{stem}_swz_{idx}_msk, {sbase}\n"
+                f"  {nxt} = xor {int_ty} {cur}, %{stem}_swz_{idx}_shl"
+            )
+            cur = nxt
+        return "\n".join(lines)
 
     def bank_conflict_degree(self, sram_banks: int, bank_width_bytes: int, group_coords: Sequence[Sequence[int]]) -> int:
         if sram_banks <= 0 or bank_width_bytes <= 0 or not group_coords: return 1

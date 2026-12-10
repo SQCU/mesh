@@ -56,6 +56,14 @@ class OrthoBasis:
     @property
     def is_hadamard(self) -> bool: return self.kind in (OrthoKind.RADEMACHER_FWHT, OrthoKind.PLAIN_FWHT)
     @property
+    def is_self_adjoint(self) -> bool:
+        if self.kind in (OrthoKind.NONE, OrthoKind.PLAIN_FWHT):
+            return True
+        if self.kind == OrthoKind.RADEMACHER_FWHT:
+            m = int(self.rad_sign_mask) & ((1 << 64) - 1)
+            return m == 0 or m == ((1 << 64) - 1)
+        return False
+    @property
     def commutes_with_scalar_norm(self) -> bool:
         return self.kind in (OrthoKind.NONE, OrthoKind.RADEMACHER_FWHT, OrthoKind.PLAIN_FWHT, OrthoKind.PERM, OrthoKind.ROTATION)
 
@@ -115,8 +123,11 @@ class IdentityBasis:
 
 @dataclass(frozen=True)
 class Fwht64Basis:
-    walsh_row: int = 0; kind: Literal["fwht64"] = "fwht64"
-    def pretty(self) -> str: return f"FWHT64(row={self.walsh_row})" if self.walsh_row else "FWHT64"
+    walsh_row: int = 0; rad_sign_mask: int | None = None; kind: Literal["fwht64"] = "fwht64"
+    def pretty(self) -> str:
+        if self.rad_sign_mask is not None and self.walsh_row:
+            return f"FWHT64(row={self.walsh_row},mask={self.rad_sign_mask:#x})"
+        return f"FWHT64(row={self.walsh_row})" if self.walsh_row else "FWHT64"
 
 @dataclass(frozen=True)
 class RopeBasis:
@@ -381,7 +392,6 @@ def check_tile_transfer_edge(edge: Any, *, gauge_positive: bool = True) -> Algeb
 def type_check_program(
     prog: Any, *, skip_fwht: bool = False, weight_codec: Any = None, kv_codec: Any = None
 ) -> BasisGaugeCheckReport:
-    _ = (weight_codec, kv_codec)
     meta, fold = parse_tile_monoid_metadata(getattr(prog, "metadata", ())), getattr(prog, "fold", None)
     fold_mon = getattr(fold, "monoid", None)
     raw_mk = str(getattr(fold_mon, "combine_kind", "c0_add"))
@@ -415,6 +425,19 @@ def type_check_program(
     if "weight_frame" in meta: check_linear(meta["weight_frame"], active); checked_contracts += 1
     if "q_frame" in meta and "k_frame" in meta: check_dot(meta["q_frame"], meta["k_frame"]); checked_contracts += 1
     if "norm_frame" in meta: check_rms_norm(meta["norm_frame"]); checked_contracts += 1
+    for codec_label, c_obj in (("weight_codec", weight_codec), ("kv_codec", kv_codec)):
+        if c_obj is None or not hasattr(c_obj, "unwrap_transforms"):
+            continue
+        unw = c_obj.unwrap_transforms()
+        c_has_had = any(getattr(b, "is_hadamard", False) for b in getattr(unw, "ortho_bases", ()))
+        if skip_fwht and not c_has_had:
+            raise _fail(
+                f"{codec_label} missing Hadamard OrthoWrap when skip_fwht=True",
+                f"type_check_program:{codec_label}",
+                "OrthoWrap(FWHT64, ...)",
+                getattr(c_obj, "label", lambda: repr(c_obj))(),
+            )
+        checked_contracts += 1
     checked_edges, fsched = 0, getattr(prog, "fabric_schedule", None)
     if fsched is not None:
         seen_eids: set[str] = set()
@@ -426,7 +449,10 @@ def type_check_program(
             seen_eids.add(eid); check_tile_transfer_edge(edge); checked_edges += 1
     dual_kv = getattr(prog, "dual_view_kv", None)
     if dual_kv is not None and bool(getattr(dual_kv, "apply_k_rope", False)):
-        _ = RopeBasis("dual_view_kv", -1 if bool(getattr(dual_kv, "rope_inverse", False)) else 1); checked_contracts += 1
+        k_rope = RopeBasis("dual_view_kv", -1 if bool(getattr(dual_kv, "rope_inverse", False)) else 1)
+        if "q_frame" in meta and isinstance(meta["q_frame"].basis, RopeBasis):
+            check_dot(meta["q_frame"], AlgebraicFrame(k_rope, meta["q_frame"].invert_gauge()))
+        checked_contracts += 1
     return BasisGaugeCheckReport(str(getattr(prog, "name", "<anon>")), monoid, gm, checked_frame, checked_edges, checked_contracts)
 
 

@@ -773,8 +773,17 @@ def _apply_ortho_torch(wf: torch.Tensor, basis: Any, *, inverse: bool = False) -
 def _pack_streams_recursive(wf: torch.Tensor, expr: CodecExpr, pfx: str, out: dict[str, torch.Tensor], *, fixed_rscale: torch.Tensor | None = None, absorb_fwht64: bool = True, per_row_i8: bool = False) -> torch.Tensor:
     n, k = int(wf.shape[0]), int(wf.shape[1]); nb = k // 64
     if isinstance(expr, ca.DiagonalGauge):
-        if not expr.folded_into_norm: out[f"{pfx}diag"] = torch.ones((64,), dtype=torch.float32, device=wf.device)
-        return _pack_streams_recursive(wf, expr.inner, pfx, out, fixed_rscale=fixed_rscale, absorb_fwht64=absorb_fwht64, per_row_i8=per_row_i8)
+        if expr.folded_into_norm:
+            return _pack_streams_recursive(wf, expr.inner, pfx, out, fixed_rscale=fixed_rscale, absorb_fwht64=absorb_fwht64, per_row_i8=per_row_i8)
+        w_blk = wf.reshape(n, nb, 64)
+        lane_rms = w_blk.pow(2).mean(dim=(0, 1)).sqrt().clamp_min(1e-6)
+        geo = torch.exp(lane_rms.log().mean())
+        alpha = max(0.0, min(1.0, float(expr.alpha)))
+        d = (geo / lane_rms).pow(alpha).clamp(0.125, 8.0).to(torch.float32).contiguous()
+        out[f"{pfx}diag"] = d
+        w_scaled = (w_blk * d.reshape(1, 1, 64)).reshape(n, k)
+        w_hat_scaled = _pack_streams_recursive(w_scaled, expr.inner, pfx, out, fixed_rscale=fixed_rscale, absorb_fwht64=absorb_fwht64, per_row_i8=per_row_i8)
+        return (w_hat_scaled.reshape(n, nb, 64) / d.reshape(1, 1, 64)).reshape(n, k)
     if isinstance(expr, ca.OrthoWrap):
         if not absorb_fwht64: return _pack_streams_recursive(wf, expr.inner, pfx, out, fixed_rscale=fixed_rscale, absorb_fwht64=False, per_row_i8=per_row_i8)
         wt_hat = _pack_streams_recursive(_apply_ortho_torch(wf, expr.basis), expr.inner, pfx, out, fixed_rscale=fixed_rscale, absorb_fwht64=True, per_row_i8=per_row_i8)
@@ -1407,12 +1416,17 @@ def pack_weights_for_solved_graph(solved: SolvedTileGraph, state_dict: Mapping[s
             w_raw = raw.detach()
             sh, nel, rbytes = tuple(int(d) for d in w_raw.shape), int(w_raw.numel()), int(w_raw.numel() * w_raw.element_size())
             if w_raw.ndim == 2 and sh[0] >= 64 and (sh[0] % 64) == 0:
-                out_had_basis: Any = None
+                consumer_out_bases: list[Any] = []
                 for op in solved.ops:
-                    if ename in op.in_edges and op.out_edges and (oe := solved.edges.get(op.out_edges[0])) is not None and oe.state.is_fwht64:
-                        ob_l = oe.state.codec.unwrap_transforms().ortho_bases if isinstance(oe.state.codec, CodecExpr) else ()
-                        out_had_basis = ob_l[0] if ob_l else ca.RAD_FWHT64_BASIS
-                        break
+                    if ename in op.in_edges and op.out_edges and (oe := solved.edges.get(op.out_edges[0])) is not None:
+                        if oe.state.is_fwht64:
+                            ob_l = oe.state.codec.unwrap_transforms().ortho_bases if isinstance(oe.state.codec, CodecExpr) else ()
+                            consumer_out_bases.append(ob_l[0] if ob_l else ca.RAD_FWHT64_BASIS)
+                        else:
+                            consumer_out_bases.append(None)
+                unique_out_bases = list(dict.fromkeys(consumer_out_bases))
+                # Only absorb output FWHT into the shared weight when ALL consumers agree on the exact basis
+                out_had_basis = unique_out_bases[0] if (len(unique_out_bases) == 1 and unique_out_bases[0] is not None) else None
                 if out_had_basis is not None:
                     w_raw = _apply_ortho_torch(w_raw.float().transpose(0, 1).contiguous(), out_had_basis, inverse=False).transpose(0, 1).contiguous().to(w_raw.dtype)
             cexpr = (

@@ -267,8 +267,16 @@ class PhysicalEdgeRepr:
             return cls(IDENTITY_BASIS_TYPE, UNIT_GAUGE_TYPE, ATOM_ZERO, st, "", radix_pack, skip_mask_block, active_block_frac)
         _, in_had, unfolded_diag = _codec_basis_and_gauge(codec)
         st = streams if streams is not None else _default_streams_for_codec(codec, row_scaled=row_scaled, blk64_scaled=blk64_scaled, q_max=q_max, hi_k=hi_k)
+        eff_basis = basis
+        if eff_basis is None:
+            if in_had:
+                unw_o = codec.unwrap_transforms().ortho_bases if isinstance(codec, CodecExpr) else ()
+                rad_m = next((int(b.rad_sign_mask) for b in unw_o if getattr(b, "is_hadamard", False) and int(getattr(b, "rad_sign_mask", 0)) != 0), None)
+                eff_basis = Fwht64Basis(0, rad_m) if (rad_m is not None and rad_m != int(RAD_FWHT64_BASIS.rad_sign_mask)) else FWHT64_BASIS_TYPE
+            else:
+                eff_basis = IDENTITY_BASIS_TYPE
         return cls(
-            basis if basis is not None else (FWHT64_BASIS_TYPE if in_had else IDENTITY_BASIS_TYPE),
+            eff_basis,
             gauge if gauge is not None else (DiagGauge("coded", positive=True) if unfolded_diag else UNIT_GAUGE_TYPE),
             codec, st, "", radix_pack, skip_mask_block, active_block_frac,
         )
