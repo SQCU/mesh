@@ -426,7 +426,8 @@ def _emit_sm120_tc(prog: TileMonoidProgram, plan: ParetoTilePlan, node: NodeArch
         if splits > 1:
             s1, s2 = lower_tc_splitk_gemm_to_sm120_cuda(prog, split_k=splits, **tc_kw)
             bx2 = max(1, int(s2.default_block[0]))
-            srcs = (_attach_sm120_tc_grid(s1, (cdiv(n, bn), cdiv(m, bm), b * splits)), _attach_sm120_tc_grid(s2, (cdiv(b * m * n, bx2), 1, 1)))
+            vec2 = max(1, int(dict(getattr(s2, "tile_config", ()) or ()).get("vec", 1)))
+            srcs = (_attach_sm120_tc_grid(s1, (cdiv(n, bn), cdiv(m, bm), b * splits)), _attach_sm120_tc_grid(s2, (cdiv(b * m * n, bx2 * vec2), 1, 1)))
         else:
             s0 = lower_tc_gemm_to_sm120_cuda(prog, **tc_kw)
             srcs = (_attach_sm120_tc_grid(s0, (cdiv(n, bn), cdiv(m, bm), b)),)

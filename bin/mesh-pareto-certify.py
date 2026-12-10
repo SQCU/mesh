@@ -743,7 +743,7 @@ def _build_pool_fabric(
 
     links: list[Any] = []
     # Bidirectional ring + intra-node fast P2P links for multi-GPU hosts (e.g. ws-1/ws-2 2x RTX 5090)
-    for i in range(world_size):
+    for i in range(1 if world_size == 2 else world_size):
         j = (i + 1) % world_size
         same_host = gpus_per_host > 1 and (i // gpus_per_host) == (j // gpus_per_host)
         bw = link_bw_gbs if same_host else inter_node_bw_gbs
@@ -1207,12 +1207,18 @@ def _certify_single_program(
                         _ = exe(x_d)
                         torch.cuda.synchronize(d_idx)
                         st_ptr_d = int(torch.cuda.current_stream(dev).cuda_stream)
-                        runners.append((dev, lambda ex=exe, sp=st_ptr_d: ex.replay_captured(sp), x_d, None))
+                        runners.append((dev, lambda n=1, ex=exe, sp=st_ptr_d: ex.replay_captured(sp, n_reps=n), x_d, None))
                     except Exception:
                         use_direct = True
                     if use_direct:
                         run_fn, keep = _launch_sm120_direct_cufuncs(exe, x_d, dev)
-                        runners.append((dev, lambda rf=run_fn, dv=dev: rf(int(torch.cuda.current_stream(dv).cuda_stream)), x_d, keep))
+                        def _direct_rep(n: int = 1, rf: Any = run_fn, dv: Any = dev) -> Any:
+                            st_p = int(torch.cuda.current_stream(dv).cuda_stream)
+                            out_r = None
+                            for _ in range(n):
+                                out_r = rf(st_p)
+                            return out_r
+                        runners.append((dev, _direct_rep, x_d, keep))
 
                 compile_ms = (time.perf_counter() - t_compile_0) * 1e3
                 exe0 = exes[0]
@@ -1277,8 +1283,7 @@ def _certify_single_program(
                         with torch.cuda.device(0):
                             t0 = time.perf_counter()
                             ev_start.record()
-                            for _ in range(n_rep):
-                                _ = runners[0][1]()
+                            _ = runners[0][1](n_rep)
                             ev_end.record()
                             torch.cuda.synchronize(0)
                             w_us = ((time.perf_counter() - t0) * 1e6) / float(n_rep)
@@ -1293,14 +1298,12 @@ def _certify_single_program(
                         t0 = time.perf_counter()
                         with torch.cuda.device(0):
                             ev_start.record()
-                            for _ in range(n_rep):
-                                _ = runners[0][1]()
+                            _ = runners[0][1](n_rep)
                             ev_end.record()
                         with torch.cuda.device(1):
                             assert ev_s1 is not None and ev_e1 is not None
                             ev_s1.record()
-                            for _ in range(n_rep):
-                                _ = runners[1][1]()
+                            _ = runners[1][1](n_rep)
                             ev_e1.record()
                         if peer_buf_dst is not None and peer_buf_src is not None and cudart_p2p is not None and s_p2p is not None:
                             with torch.cuda.device(0):

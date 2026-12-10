@@ -389,6 +389,7 @@ int sm120_graph_run(void* handle, void* const* io_ptrs, int32_t num_io, void* st
     if (err != cudaSuccess) return static_cast<int>(err);
     if (num_io > 0) memcpy(p->last_io_ptrs, io_ptrs, static_cast<size_t>(num_io) * sizeof(void*));
     p->has_captured = 1;
+    cudaGraphUpload(p->graph_exec, st);
     return static_cast<int>(cudaGraphLaunch(p->graph_exec, st));
 }
 

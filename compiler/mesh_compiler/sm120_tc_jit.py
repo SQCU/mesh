@@ -1284,18 +1284,45 @@ def _emit_unified_tc_gemm(
 
 def _emit_splitk_reduce(kname: str, eff_eps: tuple[EpilogueOp, ...], out_bf16: bool, split_k: int) -> Sm120JitKernelSource:
     ep_fn, ep_p, ep_f, ep_call = _emit_epilogue_fn(eff_eps, res_is_bf16=out_bf16)
-    o_ty, val = ("uint16_t" if out_bf16 else "float"), (f"tc_apply_ep(sum, col, idx{ep_call})" if eff_eps else "sum")
+    o_ty = "uint16_t" if out_bf16 else "float"
     params = [("const float* __restrict__ partial", "partial", "ptr"), (f"{o_ty}* __restrict__ O", "O", "ptr"), ("int32_t B", "B", "i32"), ("int32_t M", "M", "i32"), ("int32_t N", "N", "i32"), ("int32_t split_k", "split_k", "i32"), *ep_p]
+    if eff_eps:
+        val_i = lambda k: f"tc_apply_ep(s{k}, col + {k}, base_idx + {k}{ep_call})"
+    else:
+        val_i = lambda k: f"s{k}"
+    if out_bf16:
+        vec_store = (
+            f"        uint2 out_v; out_v.x = static_cast<uint32_t>(f32_to_bf16_rn({val_i(0)})) | (static_cast<uint32_t>(f32_to_bf16_rn({val_i(1)})) << 16U); "
+            f"out_v.y = static_cast<uint32_t>(f32_to_bf16_rn({val_i(2)})) | (static_cast<uint32_t>(f32_to_bf16_rn({val_i(3)})) << 16U); "
+            f"reinterpret_cast<uint2*>(O)[vec_idx] = out_v;"
+        )
+    else:
+        vec_store = f"        reinterpret_cast<float4*>(O)[vec_idx] = make_float4({val_i(0)}, {val_i(1)}, {val_i(2)}, {val_i(3)});"
+    sc_val = f"tc_apply_ep(sum, col, idx{ep_call})" if eff_eps else "sum"
     body = [
-        "    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x, mn = (int64_t)M * N; if (idx >= (int64_t)B * mn) return;",
-        "    int32_t b = (int32_t)(idx / mn), rem = (int32_t)(idx % mn), col = rem % N; float sum = 0.0f;",
-        "    for (int32_t sp = 0; sp < split_k; ++sp) sum += partial[((int64_t)b * split_k + sp) * mn + rem];",
-        f"    O[idx] = {'f32_to_bf16_rn(' + val + ')' if out_bf16 else val};",
+        "    const int64_t vec_idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x, mn = (int64_t)M * N, tot = (int64_t)B * mn, base_idx = vec_idx << 2;",
+        "    if (base_idx >= tot) return;",
+        "    const int32_t b = (B == 1) ? 0 : static_cast<int32_t>(base_idx / mn);",
+        "    const int64_t rem = (B == 1) ? base_idx : (base_idx - (int64_t)b * mn);",
+        "    if (((mn & 3LL) == 0LL) && ((N & 3) == 0) && base_idx + 3LL < tot) {",
+        "        const int32_t col = static_cast<int32_t>(rem % N); float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;",
+        "        const int64_t p_base = ((int64_t)b * split_k) * mn + rem;",
+        "        #pragma unroll 4",
+        "        for (int32_t sp = 0; sp < split_k; ++sp) { const float4 v = *reinterpret_cast<const float4*>(partial + p_base + (int64_t)sp * mn); s0 += v.x; s1 += v.y; s2 += v.z; s3 += v.w; }",
+        vec_store,
+        "        return;",
+        "    }",
+        "    for (int32_t k = 0; k < 4; ++k) {",
+        "        const int64_t idx = base_idx + k; if (idx >= tot) break;",
+        "        const int32_t bk = (B == 1) ? 0 : static_cast<int32_t>(idx / mn), rk = static_cast<int32_t>(idx - (int64_t)bk * mn), col = rk % N; float sum = 0.0f;",
+        "        for (int32_t sp = 0; sp < split_k; ++sp) sum += partial[((int64_t)bk * split_k + sp) * mn + rk];",
+        f"        O[idx] = {'f32_to_bf16_rn(' + sc_val + ')' if out_bf16 else sc_val};",
+        "    }",
     ]
     return _emit_tc_kernel(
         kname=kname, helpers=[TC_NVRTC_PRELUDE, *ep_fn], params=params, body_stmts=body,
-        program_kind="tc_gemm_splitk_s2", monoid_kind="c0_add", tile_config=(("split_k", split_k),),
-        epilogue_ops=eff_eps, threads=256, smem_bytes=0, features=("tc_splitk_reduce", *ep_f),
+        program_kind="tc_gemm_splitk_s2", monoid_kind="c0_add", tile_config=(("split_k", split_k), ("vec", 4)),
+        epilogue_ops=eff_eps, threads=256, smem_bytes=0, features=("tc_splitk_reduce", "vec4", *ep_f),
         stage_role="tc_splitk_s2", output_param_names=("O",),
     )
 
