@@ -419,7 +419,7 @@ def _emit_tc_nvfp4_a_tail_setup(a_nv_ptr: str) -> list[str]:
 
 def _emit_tc_gemm_cta_prologue(*, bm: int, bn: int, wn: int, split_k: int, bk: int | None = None, smem_decls: Sequence[str] = ()) -> list[str]:
     batch_lines = (
-        ["    const int32_t b = blockIdx.z / split_k, sp = blockIdx.z % split_k;", *([f"    const int32_t total_kt = (K + {bk} - 1) / {bk}, kt_per = (total_kt + split_k - 1) / split_k, kt_start = sp * kt_per, kt_end = min(total_kt, kt_start + kt_per);"] if bk is not None else [])]
+        ["    const int32_t b = blockIdx.z / split_k, sp = blockIdx.z % split_k;", *([f"    const int32_t total_kt = (K + {bk} - 1) / {bk}, kt_per = (total_kt + split_k - 1) / split_k, kt_start = min(total_kt, sp * kt_per), kt_end = min(total_kt, kt_start + kt_per);"] if bk is not None else [])]
         if split_k > 1 else
         ["    const int32_t b = blockIdx.z;", *([f"    const int32_t kt_start = 0, kt_end = (K + {bk} - 1) / {bk};"] if bk is not None else [])]
     )
@@ -519,7 +519,7 @@ def _emit_stratum_pipeline(
     kt_hdr = (
         list(kt_setup_lines) if kt_setup_lines is not None else (
             ["        const int32_t kt0 = kt_start, kt1 = kt_end, n_kt = kt1 - kt0;"] if pre_computed_kt
-            else [f"        const int32_t sk_tot = {sk_tot_expr};", ("        const int32_t sk_per = (sk_tot + split_k - 1) / split_k, kt0 = sp * sk_per, kt1 = min(sk_tot, kt0 + sk_per), n_kt = kt1 - kt0;" if split_k > 1 else "        const int32_t kt0 = 0, kt1 = sk_tot, n_kt = kt1 - kt0;")]
+            else [f"        const int32_t sk_tot = {sk_tot_expr};", ("        const int32_t sk_per = (sk_tot + split_k - 1) / split_k, kt0 = min(sk_tot, sp * sk_per), kt1 = min(sk_tot, kt0 + sk_per), n_kt = kt1 - kt0;" if split_k > 1 else "        const int32_t kt0 = 0, kt1 = sk_tot, n_kt = kt1 - kt0;")]
         )
     )
     use_stage = (

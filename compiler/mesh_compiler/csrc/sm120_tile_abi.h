@@ -80,6 +80,56 @@ constexpr int32_t SM120_GRAPH_MAX_AUX_STREAMS = 7;
 constexpr int32_t SM120_CU_FUNC_FLAG_BIND_SLOTS = 1;
 constexpr int32_t SM120_CU_FUNC_MAX_PARAMS = 64;
 
+struct Sm120UnpackedTilePubFlags {
+    int32_t wire_codec;
+    int32_t index_mode;
+    int32_t vc_id;
+    int32_t tile_flags;
+    int32_t stream_lane;
+    bool explicit_join;
+};
+
+struct Sm120UnpackedTileFoldFlags {
+    int32_t wire_codec;
+    int32_t index_mode;
+    int32_t monoid_op;
+    int32_t vc_id;
+    int32_t tile_flags;
+    int32_t stream_lane;
+    bool explicit_join;
+};
+
+static inline int32_t sm120_unpack_tile_stream_lane(int32_t flags) {
+    return (flags >> SM120_TILE_PUB_FLAG_STREAM_LANE_SHIFT) & SM120_TILE_PUB_FLAG_STREAM_LANE_MASK;
+}
+
+static inline bool sm120_unpack_tile_explicit_join(int32_t flags) {
+    return ((flags >> SM120_TILE_PUB_FLAG_EXPLICIT_JOIN_SHIFT) & SM120_TILE_PUB_FLAG_EXPLICIT_JOIN_MASK) != 0;
+}
+
+static inline Sm120UnpackedTilePubFlags sm120_unpack_tile_pub_flags(int32_t flags) {
+    Sm120UnpackedTilePubFlags out{};
+    out.wire_codec = (flags >> SM120_TILE_PUB_FLAG_WIRE_CODEC_SHIFT) & SM120_TILE_PUB_FLAG_WIRE_CODEC_MASK;
+    out.index_mode = (flags >> SM120_TILE_PUB_FLAG_INDEX_MODE_SHIFT) & SM120_TILE_PUB_FLAG_INDEX_MODE_MASK;
+    out.vc_id = (flags >> SM120_TILE_PUB_FLAG_VC_ID_SHIFT) & SM120_TILE_PUB_FLAG_VC_ID_MASK;
+    out.tile_flags = (flags >> SM120_TILE_PUB_FLAG_TILE_FLAGS_SHIFT) & SM120_TILE_PUB_FLAG_TILE_FLAGS_MASK;
+    out.stream_lane = sm120_unpack_tile_stream_lane(flags);
+    out.explicit_join = sm120_unpack_tile_explicit_join(flags);
+    return out;
+}
+
+static inline Sm120UnpackedTileFoldFlags sm120_unpack_tile_fold_flags(int32_t flags) {
+    Sm120UnpackedTileFoldFlags out{};
+    out.wire_codec = (flags >> SM120_TILE_FOLD_FLAG_WIRE_CODEC_SHIFT) & SM120_TILE_FOLD_FLAG_WIRE_CODEC_MASK;
+    out.index_mode = (flags >> SM120_TILE_FOLD_FLAG_INDEX_MODE_SHIFT) & SM120_TILE_FOLD_FLAG_INDEX_MODE_MASK;
+    out.monoid_op = (flags >> SM120_TILE_FOLD_FLAG_MONOID_OP_SHIFT) & SM120_TILE_FOLD_FLAG_MONOID_OP_MASK;
+    out.vc_id = (flags >> SM120_TILE_FOLD_FLAG_VC_ID_SHIFT) & SM120_TILE_FOLD_FLAG_VC_ID_MASK;
+    out.tile_flags = (flags >> SM120_TILE_FOLD_FLAG_TILE_FLAGS_SHIFT) & SM120_TILE_FOLD_FLAG_TILE_FLAGS_MASK;
+    out.stream_lane = sm120_unpack_tile_stream_lane(flags);
+    out.explicit_join = sm120_unpack_tile_explicit_join(flags);
+    return out;
+}
+
 struct Sm120TilePublishDesc {
     const void* src;
     void* local_dst;

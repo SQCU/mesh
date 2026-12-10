@@ -1515,7 +1515,7 @@ def _gen_sm120_tc_cands(prog: TileMonoidProgram, node: NodeArch, tspec: CodecTra
                         for nsg in sm_sgs:
                             min_sk_k = max(bk, int(mr_p_sm.k_window)) if mr_p_sm is not None else bk
                             for sp in _pow2_range(1, 8):
-                                if sp == 1 or ((not is_oz_sm) and prog.k >= sp * min_sk_k and (prog.k % (sp * bk)) == 0):
+                                if sp == 1 or ((not is_oz_sm) and prog.k >= sp * min_sk_k):
                                     add(bm, bn, bk, st, nsg, False, sp, em_sm, LoweringISA.SM120_TC, cd=cd)
 
 
