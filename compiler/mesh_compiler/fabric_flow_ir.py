@@ -1027,7 +1027,7 @@ def solve_collective_execution_plan(
                     elif md == "v2u": last_w[u] = pi
                     else: last_w[v] = pi
             if best is None or (cand_l := _plan(tuple(l_stages), round(l_cus, 4), int(bn_nid), l_stages[0].strip_count if l_stages else 1, "allreduce")).est_us < best.est_us - 1e-9: best = cand_l
-    if can_fact and ws >= 3:
+    if can_fact and ws >= 2:
         sh_b_r = max(1, min(tot_in_b, tot_out_b)) if in_bytes is not None else max(1, int(rows * cols * eb))
         ep_r, wfb_r = _sh_spec(sh_b_r)
         dir_lat: dict[tuple[Any, Any], float] = {}
@@ -1039,7 +1039,8 @@ def solve_collective_execution_plan(
         if ring_edges_ok:
             ring_bw = min(min(dir_bw[(p_eps[u], p_eps[(u + 1) % ws])], dir_bw[(p_eps[(u + 1) % ws], p_eps[u])]) for u in range(ws))
             ring_lat = max(max(dir_lat.get((p_eps[u], p_eps[(u + 1) % ws]), float(caps.hop_alpha_us)), dir_lat.get((p_eps[(u + 1) % ws], p_eps[u]), float(caps.hop_alpha_us))) for u in range(ws))
-            t_ring_comm = (float(ws - 1) / float(ws)) * (wfb_r / (max(1e-6, ring_bw) * 1e3)) + 2.0 * float(ws // 2) * ring_lat
+            ring_hops = 1.0 if ws == 2 else 2.0 * float(ws // 2)
+            t_ring_comm = (float(ws - 1) / float(ws)) * (wfb_r / (max(1e-6, ring_bw) * 1e3)) + ring_hops * ring_lat
             cand_s_r = [1]
             if int(grid_row) >= 2:
                 cand_s_r.extend(s for s in range(2, min(mstrips, int(grid_row), int(rows)) + 1) if int(grid_row) % s == 0 and int(rows) % s == 0 and gslots * s <= rem_sl0)
@@ -1074,7 +1075,12 @@ def solve_collective_execution_plan(
             lat1 = max(max(dir_lat.get((p_eps[u], p_eps[v]), float(caps.hop_alpha_us)), dir_lat.get((p_eps[v], p_eps[u]), float(caps.hop_alpha_us))) for u, v in ax1_pairs)
             t_bw_2d = (float(g0 - 1) / float(g0)) * (wfb_r / (max(1e-6, b0) * 1e3)) + (float(g1 - 1) / float(g1)) * ((wfb_r / float(g0)) / (max(1e-6, b1) * 1e3))
             t_lat_2d = 2.0 * float(g0 // 2) * lat0 + (1.0 if g1 == 2 else 2.0 * float(g1 // 2)) * lat1
-            t_2d_comm = t_bw_2d + t_lat_2d
+            t_2d_rsag = t_bw_2d + t_lat_2d
+            if g0 == 2 and g1 == 2:
+                t_2d_recdbl = (wfb_r / (max(1e-6, b0) * 1e3)) + (wfb_r / (max(1e-6, b1) * 1e3)) + lat0 + lat1
+                t_2d_comm = min(t_2d_rsag, t_2d_recdbl)
+            else:
+                t_2d_comm = t_2d_rsag
             cand_s_2d = [1]
             if int(grid_row) >= 2:
                 cand_s_2d.extend(s for s in range(2, min(mstrips, int(grid_row), int(rows)) + 1) if int(grid_row) % s == 0 and int(rows) % s == 0 and gslots * s <= rem_sl0)

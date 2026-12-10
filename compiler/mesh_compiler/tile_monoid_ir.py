@@ -1098,6 +1098,8 @@ def _evaluate_candidate_plan(
         sram_b, est_regs, c_dec_ops, lut_b, vec_pub = fp_contract.sram_bytes, fp_contract.est_regs, fp_contract.decode_alu_ops, fp_contract.lut_sram_bytes, fp_contract.vec_pub
         smem_elem_b = 0.5 if exec_cd == "fp4" else (1.0 if exec_cd in ("fp8", "i8") else (4.0 if exec_cd == "f32" else 2.0))
         swz_row = max(32, fp_contract.codebook_space_s * 4) if exec_mode == "codebook_space" else max(32, int(round(bk * smem_elem_b)))
+        if cu.explicit_smem_staging and exec_mode == "mma" and exec_cd == "fp8" and prog.inputs and prog.inputs[0].primary_atom is TensorAtom.BF16:
+            est_regs += 32
     est_regs += int(extra_regs)
     if sram_b > cu.usable_sram_bytes or est_regs > cu.max_regs_per_thread: return None
     rg = max(1, cu.reg_alloc_granularity)
