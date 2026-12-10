@@ -1222,7 +1222,7 @@ def _certify_single_program(
 
                 # Warmup & SNR check on GPU 0
                 y0 = None
-                for _ in range(2):
+                for _ in range(10):
                     for d_idx, (dev, fn, _xd, _kp) in zip(active_devs, runners):
                         with torch.cuda.device(dev):
                             out_d = fn()
@@ -1237,7 +1237,6 @@ def _certify_single_program(
                 peer_buf_dst = None
                 cudart_p2p = None
                 p2p_bytes = 0
-                s_devs = [torch.cuda.Stream(device=torch.device(f"cuda:{d}")) for d in active_devs]
                 s_p2p = torch.cuda.Stream(device=torch.device("cuda:0")) if len(active_devs) == 2 else None
                 if len(active_devs) == 2 and y0 is not None:
                     cudart_p2p = ctypes.CDLL("libcudart.so")
@@ -1249,8 +1248,7 @@ def _certify_single_program(
                     with allow_compiler_frontend("mesh_pareto_p2p_buf"):
                         peer_buf_src = torch.empty((p2p_bytes,), dtype=torch.uint8, device=torch.device("cuda:0"))
                         peer_buf_dst = torch.empty((p2p_bytes,), dtype=torch.uint8, device=torch.device("cuda:1"))
-                        # Warmup direct P2P DMA path
-                        for _ in range(3):
+                        for _ in range(10):
                             cudart_p2p.cudaMemcpyPeerAsync(
                                 ctypes.c_void_p(peer_buf_dst.data_ptr()), 1,
                                 ctypes.c_void_p(peer_buf_src.data_ptr()), 0,
@@ -1265,16 +1263,25 @@ def _certify_single_program(
                 ev_e1 = torch.cuda.Event(enable_timing=True) if len(active_devs) == 2 else None
                 ev_p2p_s = torch.cuda.Event(enable_timing=True)
                 ev_p2p_e = torch.cuda.Event(enable_timing=True)
+                # Batch short (<200 us) CUDA Graph replays so idle-GPU doorbell/event wake (~4.5 us) does not distort silicon time
+                with torch.cuda.device(0):
+                    ev_start.record()
+                    _ = runners[0][1]()
+                    ev_end.record()
+                    torch.cuda.synchronize(0)
+                    probe_us = float(ev_start.elapsed_time(ev_end)) * 1000.0
+                n_rep = 10 if probe_us < 200.0 else 1
                 for _ in range(n_trials):
                     if len(active_devs) == 1:
                         with torch.cuda.device(0):
                             t0 = time.perf_counter()
                             ev_start.record()
-                            _ = runners[0][1]()
+                            for _ in range(n_rep):
+                                _ = runners[0][1]()
                             ev_end.record()
                             torch.cuda.synchronize(0)
-                            w_us = (time.perf_counter() - t0) * 1e6
-                            g_us = float(ev_start.elapsed_time(ev_end)) * 1000.0
+                            w_us = ((time.perf_counter() - t0) * 1e6) / float(n_rep)
+                            g_us = (float(ev_start.elapsed_time(ev_end)) * 1000.0) / float(n_rep)
                         trial_gpu_us.append(g_us + est_comm_us)
                         trial_wall_us.append(w_us + est_comm_us)
                         trial_comm_us.append(est_comm_us)
@@ -1285,30 +1292,33 @@ def _certify_single_program(
                         t0 = time.perf_counter()
                         with torch.cuda.device(0):
                             ev_start.record()
-                            _ = runners[0][1]()
+                            for _ in range(n_rep):
+                                _ = runners[0][1]()
                             ev_end.record()
                         with torch.cuda.device(1):
                             assert ev_s1 is not None and ev_e1 is not None
                             ev_s1.record()
-                            _ = runners[1][1]()
+                            for _ in range(n_rep):
+                                _ = runners[1][1]()
                             ev_e1.record()
                         if peer_buf_dst is not None and peer_buf_src is not None and cudart_p2p is not None and s_p2p is not None:
                             with torch.cuda.device(0):
                                 ev_p2p_s.record(s_p2p)
-                                cudart_p2p.cudaMemcpyPeerAsync(
-                                    ctypes.c_void_p(peer_buf_dst.data_ptr()), 1,
-                                    ctypes.c_void_p(peer_buf_src.data_ptr()), 0,
-                                    ctypes.c_size_t(p2p_bytes),
-                                    ctypes.c_void_p(s_p2p.cuda_stream),
-                                )
+                                for _ in range(n_rep):
+                                    cudart_p2p.cudaMemcpyPeerAsync(
+                                        ctypes.c_void_p(peer_buf_dst.data_ptr()), 1,
+                                        ctypes.c_void_p(peer_buf_src.data_ptr()), 0,
+                                        ctypes.c_size_t(p2p_bytes),
+                                        ctypes.c_void_p(s_p2p.cuda_stream),
+                                    )
                                 ev_p2p_e.record(s_p2p)
                         for d_idx in active_devs:
                             torch.cuda.synchronize(d_idx)
-                        w_us = (time.perf_counter() - t0) * 1e6
-                        g0_us = float(ev_start.elapsed_time(ev_end)) * 1000.0
-                        g1_us = float(ev_s1.elapsed_time(ev_e1)) * 1000.0 if (ev_s1 is not None and ev_e1 is not None) else g0_us
+                        w_us = ((time.perf_counter() - t0) * 1e6) / float(n_rep)
+                        g0_us = (float(ev_start.elapsed_time(ev_end)) * 1000.0) / float(n_rep)
+                        g1_us = ((float(ev_s1.elapsed_time(ev_e1)) * 1000.0) / float(n_rep)) if (ev_s1 is not None and ev_e1 is not None) else g0_us
                         g_comp_us = max(g0_us, g1_us)
-                        p2p_us = float(ev_p2p_s.elapsed_time(ev_p2p_e)) * 1000.0 if (peer_buf_dst is not None) else 0.0
+                        p2p_us = ((float(ev_p2p_s.elapsed_time(ev_p2p_e)) * 1000.0) / float(n_rep)) if (peer_buf_dst is not None) else 0.0
                         # Strip-overlapped 2-GPU makespan: compute overlapped with direct P2P on separate DMA engine
                         g_tot_2gpu = max(g_comp_us, p2p_us) + min(g_comp_us, p2p_us) * 0.25
                         extra_comm = est_comm_us if eff_w > len(active_devs) else max(0.0, g_tot_2gpu - g_comp_us)
