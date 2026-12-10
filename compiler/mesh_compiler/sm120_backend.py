@@ -131,6 +131,7 @@ class SM120CollectiveBinding:
     collective_schedule: tuple[Any, ...] = (); fabric_schedule: Any = None; wire_codec_id: int = 3; monoid_op_id: int = 1; transfer_edge: Any = None
     strip_axis: str = "row"; chain_stages: tuple[tuple[int, int], ...] = (); self_sync_prev: bool = False
     epilogue_fusion: CrossingEpilogueFusion | None = None
+    rank_shard_bytes: tuple[int, ...] = (); rank_row_offsets: tuple[int, ...] = (); rank_row_counts: tuple[int, ...] = (); is_relay_switch: bool = False
 
 @dataclass(frozen=True)
 class SM120SyncEventBinding:
@@ -412,7 +413,13 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
         rows, cols = resolve_transfer_rows_cols(sop, solved, tx)
         tx_kind = tx if isinstance(tx, str) else str(getattr(tx, "kind", None) or attrs.get("collective_kind") or getattr(getattr(tx, "alg_op", None), "name", None) or "allreduce")
         stages = tuple(getattr(cex, "stages", ()) or ()) if cex is not None else ()
-        st_axis = str(getattr(stages[0], "strip_axis", "row") or "row") if stages else "row"
+        st0 = stages[0] if stages else None
+        st_axis = str(getattr(st0, "strip_axis", "row") or "row") if st0 is not None else "row"
+        r_shard_bytes = tuple(int(b) for b in (getattr(st0, "rank_shard_bytes", ()) or ())) if st0 is not None else ()
+        r_row_offsets = tuple(int(o) for o in (getattr(st0, "rank_row_offsets", ()) or ())) if st0 is not None else ()
+        r_row_counts = tuple(int(c) for c in (getattr(st0, "rank_row_counts", ()) or ())) if st0 is not None else ()
+        is_relay_switch = bool(r_row_counts and self.rank < len(r_row_counts) and r_row_counts[self.rank] == 0)
+        eff_rows = int(r_row_counts[self.rank]) if (r_row_counts and self.rank < len(r_row_counts) and r_row_counts[self.rank] > 0) else rows
         ch_pairs = tuple((int(st.stage_idx), int(st.chain_to_stage)) for st in stages if int(getattr(st, "chain_to_stage", -1)) >= 0)
         strip_cnt = max(1, int(getattr(cex, "strip_count", getattr(tx, "pipeline_tiles", 1)) or 1))
         first_desc_idx = len(descs)
@@ -423,13 +430,12 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                 or any(str(getattr(st, "transport_kind", "")).lower() in ("rdma_roce", "roce", "nic_rail") for st in stages)
             )
         )
-        # Pipeline strips across alternating async transport lanes so strip i+1 compute overlaps strip i transfer
-        n_emit_strips = min(strip_cnt, max(1, rows)) if (strip_cnt > 1 and rows >= strip_cnt) else 1
-        rows_per_strip = max(1, (rows + n_emit_strips - 1) // n_emit_strips)
+        n_emit_strips = min(strip_cnt, max(1, eff_rows)) if (strip_cnt > 1 and eff_rows >= strip_cnt) else 1
+        rows_per_strip = max(1, (eff_rows + n_emit_strips - 1) // n_emit_strips)
         last_lane = lane
         for s_i in range(n_emit_strips):
             s_r0 = s_i * rows_per_strip
-            s_rows = min(rows_per_strip, max(0, rows - s_r0))
+            s_rows = min(rows_per_strip, max(0, eff_rows - s_r0))
             if s_rows <= 0:
                 continue
             s_lane = ((lane - 1 + s_i) % SM120_GRAPH_MAX_AUX_STREAMS) + 1
@@ -438,10 +444,10 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                 descs.append(_make_op_desc(int(Sm120GraphOpKind.NIC_PUBLISH), flags=pack_sm120_tile_fold_op_flags(wire_codec=cid, index_mode=SM120_TILE_IDX_CONTIG, monoid_op=mid, vc_id=(vc + s_i) & 0xFF, stream_lane=s_lane, explicit_join=False), in_slots=[in_s], out_slots=[out_s], u=[s_rows, cols, 0, s_i & 1, 0, cid, s_lane]))
                 descs.append(_make_op_desc(int(Sm120GraphOpKind.NIC_AWAIT_FOLD), flags=pack_sm120_tile_fold_op_flags(wire_codec=cid, index_mode=SM120_TILE_IDX_CONTIG, monoid_op=mid, vc_id=(vc + s_i) & 0xFF, stream_lane=s_lane, explicit_join=False), in_slots=[in_s], out_slots=[out_s], u=[s_rows, cols, 0, s_i & 1, 0, mid, s_lane]))
             else:
-                descs.append(_make_op_desc(SM120_GRAPH_OP_TILE_PUBLISH, flags=pack_sm120_tile_publish_op_flags(wire_codec=cid, index_mode=SM120_TILE_IDX_CONTIG, vc_id=(vc + s_i) & 0xFF, stream_lane=s_lane, explicit_join=False), in_slots=[in_s], out_slots=[out_s], u=[s_rows, cols, rows, 0, (vc + s_i), cid, s_lane]))
+                descs.append(_make_op_desc(SM120_GRAPH_OP_TILE_PUBLISH, flags=pack_sm120_tile_publish_op_flags(wire_codec=cid, index_mode=SM120_TILE_IDX_CONTIG, vc_id=(vc + s_i) & 0xFF, stream_lane=s_lane, explicit_join=False), in_slots=[in_s], out_slots=[out_s], u=[s_rows, cols, eff_rows, 0, (vc + s_i), cid, s_lane]))
                 descs.append(_make_op_desc(SM120_GRAPH_OP_TILE_AWAIT_FOLD, flags=pack_sm120_tile_fold_op_flags(wire_codec=cid, index_mode=SM120_TILE_IDX_CONTIG, monoid_op=mid, vc_id=(vc + s_i) & 0xFF, stream_lane=s_lane, explicit_join=False), in_slots=[in_s], out_slots=[out_s], u=[s_rows, cols, (vc + s_i), mid, s_lane]))
         active_lanes[out_s] = op_lane[str(sop.op_id)] = last_lane
-        colls.append(SM120CollectiveBinding(first_desc_idx, tx_kind, int(getattr(tx, "alg_class", getattr(getattr(tx, "alg_op", None), "alg_class", 0)) or 0), int(getattr(tx, "red_op", getattr(getattr(tx, "alg_op", None), "red_op", 0)) or 0), wc, "sm120_nic_rail_publish" if use_nic else "sm120_tile_publish", "sm120_nic_rail_await_fold" if use_nic else "sm120_tile_await_fold", in_s, out_s, rows, cols, strip_cnt, float(getattr(cex, "est_us", getattr(tx, "est_comm_us", 0.0)) or 0.0), collective_schedule=stages, wire_codec_id=cid, monoid_op_id=mid, transfer_edge=tx, strip_axis=st_axis, chain_stages=ch_pairs, self_sync_prev=self_sync, epilogue_fusion=epilogue_fusion))
+        colls.append(SM120CollectiveBinding(first_desc_idx, tx_kind, int(getattr(tx, "alg_class", getattr(getattr(tx, "alg_op", None), "alg_class", 0)) or 0), int(getattr(tx, "red_op", getattr(getattr(tx, "alg_op", None), "red_op", 0)) or 0), wc, "sm120_nic_rail_publish" if use_nic else "sm120_tile_publish", "sm120_nic_rail_await_fold" if use_nic else "sm120_tile_await_fold", in_s, out_s, eff_rows, cols, strip_cnt, float(getattr(cex, "est_us", getattr(tx, "est_comm_us", 0.0)) or 0.0), collective_schedule=stages, wire_codec_id=cid, monoid_op_id=mid, transfer_edge=tx, strip_axis=st_axis, chain_stages=ch_pairs, self_sync_prev=self_sync, epilogue_fusion=epilogue_fusion, rank_shard_bytes=r_shard_bytes, rank_row_offsets=r_row_offsets, rank_row_counts=r_row_counts, is_relay_switch=is_relay_switch))
 
     def _compile_solved_tile_graph(self, solved: Any, *, page_table_plan: Any = None) -> None:
         self.solved_tile_graph = solved
@@ -759,7 +765,7 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
         _ = self(*sample_inputs)
 
     def replay_captured(self, stream_ptr: int | None = None, *, n_reps: int = 1) -> Any:
-        assert self._lib is not None and self._handle != 0
+        assert self._lib is not None and self._handle != 0 and self._device is not None
         st_vp = ctypes.c_void_p(_current_cuda_stream_ptr(self._device) if stream_ptr is None else int(stream_ptr))
         run_fn, h_vp, io_ref, n_io = self._lib.sm120_graph_run, self._handle_vp, self._io_ptrs_ref, self.num_io
         for _ in range(max(1, int(n_reps))):
