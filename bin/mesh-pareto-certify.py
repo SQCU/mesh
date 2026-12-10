@@ -62,7 +62,7 @@ from mesh_pareto_stats import (  # noqa: E402
     pareto_frontier_indices,
 )
 
-DOMAIN_SPEC_VERSION = 4
+DOMAIN_SPEC_VERSION = 5
 DEFAULT_ROLLING_SEED = 0x20261208
 DEFAULT_LEDGER_REL = Path("etc/pareto-certificates/ledger.jsonl")
 REMOTE_STAGE_REL = "mesh-pareto-stage"
@@ -855,6 +855,12 @@ def _probe_live_pool_fabric(pool: str, targets: Sequence[PoolTarget], repo_root:
                 pass
     if not probe_hosts:
         probe_hosts = [(t.host_id, t.ssh_host) for t in targets if t.ssh_host != "local"]
+        if pool == "tb5":
+            seen_h = {h for h, _ in probe_hosts}
+            for ood_t in OOD_SHARD_POOLS.get("tb5_ood", ()):
+                if ood_t.host_id not in seen_h:
+                    probe_hosts.append((ood_t.host_id, ood_t.ssh_host))
+                    seen_h.add(ood_t.host_id)
 
     if not probe_hosts:
         return {"source": "live_local_single", "pool": pool, "stats": [], "extra_links": [], "node_models": {}, "local_nodes_by_host": {}}
@@ -883,7 +889,7 @@ def _probe_live_pool_fabric(pool: str, targets: Sequence[PoolTarget], repo_root:
         if rec.get("model"):
             node_models[str(nid)] = str(rec["model"])
         if isinstance(st, dict):
-            stats.append(st)
+            stats.append({**st, "host_id": str(rec["host_id"]), "ssh_host": str(rec["ssh_host"])})
             for nd in st.get("nodes") or ():
                 if isinstance(nd, dict) and nd.get("node") is not None and nd.get("model"):
                     node_models[str(int(nd["node"]))] = str(nd["model"])
@@ -1773,12 +1779,20 @@ def _summarize_certificate(entries: Sequence[ProgramCertEntry], available_ranks:
     front_s20 = [pts_s20[i] for i in pareto_frontier_indices(pts_s20)]
     hv_s20, _, _, _ = normalized_hypervolume_diff(front_s20, front_s20, n_samples=4096)
     proj_hvs["realistic_snr_ge_20db"] = round(hv_s20, 5)
+    live_dist_entries = [e for e in entries if e.extra.get("live_dist_executed")]
+    live_dist_ok = [e for e in live_dist_entries if e.status == "OK"]
+    live_relay_verified = any(bool(e.extra.get("relay_verified")) for e in live_dist_ok)
+    live_vcoll_verified = any(bool(e.extra.get("vcoll_verified")) for e in live_dist_ok)
     return {
         "total_programs": len(entries),
         "ok_programs": len(ok),
         "error_programs": len(entries) - len(ok),
         "ref_ok": len(ref_ok),
         "rand_ok": len(rand_ok),
+        "live_dist_ok": len(live_dist_ok),
+        "live_dist_total": len(live_dist_entries),
+        "live_relay_verified": live_relay_verified,
+        "live_vcoll_verified": live_vcoll_verified,
         "max_realized_world_size": max_realized_w,
         "available_cluster_ranks": available_ranks,
         "cluster_tp_coverage_frac": round(float(max_realized_w) / float(max(1, available_ranks)), 4),
@@ -2052,6 +2066,7 @@ def _prepare_stage_dir(repo_root: Path, stage_dir: Path, git_rev: str) -> None:
             shutil.copy2(repo_root / "etc" / fn, stage_dir / "etc" / fn)
     (stage_dir / "bin").mkdir(parents=True, exist_ok=True)
     shutil.copy2(repo_root / "bin" / "mesh_pareto_stats.py", stage_dir / "bin" / "mesh_pareto_stats.py")
+    shutil.copy2(repo_root / "bin" / "mesh_pareto_dist.py", stage_dir / "bin" / "mesh_pareto_dist.py")
     shutil.copy2(repo_root / "bin" / "mesh-pareto-certify.py", stage_dir / "bin" / "mesh-pareto-certify.py")
 
 
@@ -2146,6 +2161,36 @@ def _run_target_cert(
         )
 
 
+def cmd_dist_worker(args: argparse.Namespace) -> int:
+    from mesh_pareto_dist import _parse_int_csv, run_metal_dist_worker, run_sm120_dist_worker
+
+    sh_rows = _parse_int_csv(args.shard_rows)
+    relays = _parse_int_csv(args.relay_ranks)
+    if args.backend == "metal":
+        res = run_metal_dist_worker(
+            mode=args.mode,
+            rank=args.rank,
+            world_size=args.world_size,
+            comm_id=args.comm_id,
+            rows=args.rows,
+            cols=args.cols,
+            shard_rows=sh_rows,
+            relay_ranks=relays,
+            wire_codec=args.wire_codec,
+            trials=args.trials,
+        )
+    else:
+        res = run_sm120_dist_worker(
+            mode=args.mode,
+            rows=args.rows,
+            cols=args.cols,
+            shard_rows=sh_rows,
+            trials=args.trials,
+        )
+    print(json.dumps(res, sort_keys=True), flush=True)
+    return 0 if res.get("ok") else 1
+
+
 def cmd_fleet(args: argparse.Namespace) -> int:
     repo_root = Path(args.repo).resolve()
     ledger_path = Path(args.ledger) if args.ledger else (repo_root / DEFAULT_LEDGER_REL)
@@ -2167,12 +2212,14 @@ def cmd_fleet(args: argparse.Namespace) -> int:
         pools_to_probe: dict[str, list[PoolTarget]] = {}
         for t in targets:
             pools_to_probe.setdefault(t.pool, []).append(t)
+        live_fabric_by_pool: dict[str, dict[str, Any]] = {}
         with ThreadPoolExecutor(max_workers=max(1, len(pools_to_probe))) as probe_exec:
             pfuts = {probe_exec.submit(_probe_live_pool_fabric, p, pts, repo_root): p for p, pts in pools_to_probe.items()}
             for pf in as_completed(pfuts):
                 p = pfuts[pf]
                 try:
                     lfd = pf.result()
+                    live_fabric_by_pool[p] = lfd
                     (local_stage / f"live_fabric_{p}.json").write_text(json.dumps(lfd), encoding="utf-8")
                     print(
                         f"  [TOPO] {p:5s} source={lfd.get('source')} stats={len(lfd.get('stats') or ())} "
@@ -2214,6 +2261,60 @@ def cmd_fleet(args: argparse.Namespace) -> int:
                         f"peak={s['peak_tflops']:.2f}TF(>=20dB:{s.get('peak_tflops_snr20', 0):.1f}TF,{s['peak_pct_bf16_roof']:.0f}%BF16) "
                         f"medBWu={s['median_bw_util']:.3f} host={s['median_host_overhead_us']:.0f}us hull={len(cert.hull_program_ids)} dom={cert.domain_spec_hash[:12]}"
                     )
+        # Mandatory live multi-node / multi-GPU Point-3 distributed suite (packed_tree_allreduce + s_r=0 switch relay + ragged v-collectives)
+        from mesh_pareto_dist import run_live_distributed_suite
+
+        for p in sorted(pools_to_probe.keys()):
+            pool_certs = [c for c in certs if c.pool == p]
+            if not pool_certs:
+                continue
+            avail_r = pool_certs[0].available_cluster_ranks
+            sm_t = next((t for t in pools_to_probe[p] if t.pool == "sm120"), None)
+            dist_entries = run_live_distributed_suite(
+                p,
+                live_fabric_data=live_fabric_by_pool.get(p, {}),
+                local_stage=local_stage,
+                trials=max(4, min(args.trials, 8)),
+                available_cluster_ranks=avail_r,
+                sm120_ssh_host=sm_t.ssh_host if sm_t is not None else "ws-1",
+                sm120_python=sm_t.python_bin if sm_t is not None else "/home/user/vllm/.venv/bin/python",
+            )
+            for de in dist_entries:
+                tag = "DIST-OK  " if de.status == "OK" else "DIST-FAIL"
+                print(
+                    f"  [{tag}] {p:5s} {de.program_id:30s} W={de.realized_world_size}/{de.requested_world_size} "
+                    f"gpu={de.extra.get('median_gpu_us', 0):.1f}us bw={de.extra.get('effective_bw_gbs', 0):.2f}GB/s "
+                    f"snr={de.realized_snr_db:.1f}dB relay={de.extra.get('relay_verified')} vcoll={de.extra.get('vcoll_verified')}"
+                    + (f" err={de.error}" if de.error else "")
+                )
+                if de.status != "OK":
+                    failures.append(f"{p}/{de.program_id}: {de.error}")
+            # Attach live distributed entries to the pool's anchor certificate and recompute summary + hull
+            anchor = sorted(pool_certs, key=lambda c: c.host_id)[0]
+            all_e = tuple(anchor.entries) + tuple(dist_entries)
+            ok_e = [e for e in all_e if e.status == "OK"]
+            pts = [e.moments.mean for e in ok_e]
+            hull_ids = tuple(ok_e[i].program_id for i in pareto_frontier_indices(pts)) if pts else ()
+            new_cert = ParetoCertificate(
+                schema_version=anchor.schema_version,
+                timestamp_utc=anchor.timestamp_utc,
+                git_sha=anchor.git_sha,
+                parent_sha=anchor.parent_sha,
+                git_dirty=anchor.git_dirty,
+                pool=anchor.pool,
+                host_id=anchor.host_id,
+                node_sku=anchor.node_sku,
+                hw_model=anchor.hw_model,
+                gpu_count=anchor.gpu_count,
+                available_cluster_ranks=anchor.available_cluster_ranks,
+                domain_spec_hash=anchor.domain_spec_hash,
+                rolling_seed=anchor.rolling_seed,
+                fresh_seed=anchor.fresh_seed,
+                entries=all_e,
+                hull_program_ids=hull_ids,
+                summary=_summarize_certificate(all_e, anchor.available_cluster_ranks),
+            )
+            certs[certs.index(anchor)] = new_cert
     finally:
         if local_stage.exists():
             shutil.rmtree(local_stage, ignore_errors=True)
@@ -2492,6 +2593,20 @@ def build_parser() -> argparse.ArgumentParser:
     pf.add_argument("--rolling-seed", type=int, default=DEFAULT_ROLLING_SEED)
     pf.add_argument("--verbose", action="store_true")
     pf.set_defaults(func=cmd_fleet)
+
+    pdw = sub.add_parser("dist-worker", help="Run one live distributed collective worker rank (Metal /mesh0 or SM120 IPC)")
+    pdw.add_argument("--backend", choices=("metal", "sm120"), required=True)
+    pdw.add_argument("--mode", choices=("packed_tree_relay", "vcoll_allgatherv", "vcoll_reducescatterv"), required=True)
+    pdw.add_argument("--rank", type=int, default=0)
+    pdw.add_argument("--world-size", type=int, default=2)
+    pdw.add_argument("--comm-id", default="p3_dist")
+    pdw.add_argument("--rows", type=int, default=128)
+    pdw.add_argument("--cols", type=int, default=2048)
+    pdw.add_argument("--shard-rows", default="")
+    pdw.add_argument("--relay-ranks", default="")
+    pdw.add_argument("--wire-codec", default="bf16")
+    pdw.add_argument("--trials", type=int, default=6)
+    pdw.set_defaults(func=cmd_dist_worker)
 
     po = sub.add_parser("ood-sweep", help="Fan out wide-OOD random DAG sweep across the 14 idle cluster nodes")
     po.add_argument("--repo", default=str(_BIN_DIR.parent))

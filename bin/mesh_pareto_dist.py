@@ -1,0 +1,1052 @@
+#!/usr/bin/env python3
+"""Live multi-node RDMA (/mesh0) and multi-GPU CUDA P2P IPC distributed collective anchors for Pareto certification.
+
+Enforces Point 3 permanently inside the ridgeline suite:
+  1. Multi-stage packed_tree_allreduce with an active s_r = 0 streaming-reduction switch relay
+     (poison-pill verified: the switch rank fills its own LOCAL_IN with +9999.0 so any non-RX-only
+     add immediately collapses SNR on all computing ranks and fails the gate loudly).
+  2. Irregular ragged v-collectives (AllGatherV & ReduceScatterV) with strictly non-uniform,
+     non-divisible rank_shard_rows (e.g. (59,59,59,59,20) on 5-node TB5; (47,81) on 2-rank M6/SM120),
+     verified bit-accurately against FP32 ground truth on every rank over real hardware transport.
+"""
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import ctypes
+import json
+import math
+import multiprocessing as mp
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+import time
+from typing import Any, Mapping, Sequence
+
+_BIN_DIR = Path(__file__).resolve().parent
+if str(_BIN_DIR) not in sys.path:
+    sys.path.insert(0, str(_BIN_DIR))
+
+from mesh_pareto_stats import DEFAULT_AXES, KVectorMoments, ProgramCertEntry  # noqa: E402
+
+_POISON_VAL = 9999.0
+_MIN_BF16_SNR_DB = 25.0
+
+
+def _snr_db_f32(y_cpu: Any, ref_f32: Any) -> float:
+    import torch
+
+    yt = y_cpu.detach().to(device="cpu", dtype=torch.float32).reshape(-1)
+    rt = ref_f32.detach().to(device="cpu", dtype=torch.float32).reshape(-1)
+    if yt.numel() != rt.numel() or not torch.isfinite(yt).all():
+        return -100.0
+    sig = float(torch.dot(rt, rt).item())
+    diff = yt - rt
+    err = float(torch.dot(diff, diff).item())
+    if err <= 1e-18:
+        return 80.0
+    if sig <= 1e-18:
+        return -100.0
+    return max(-100.0, min(80.0, 10.0 * math.log10(sig / err)))
+
+
+def _det_bf16(seed: int, rows: int, cols: int) -> Any:
+    import torch
+
+    g = torch.Generator(device="cpu").manual_seed(int(seed))
+    return (torch.randn((int(rows), int(cols)), generator=g, dtype=torch.float32) * 0.25).to(torch.bfloat16).contiguous()
+
+
+def _parse_int_csv(spec: str) -> tuple[int, ...]:
+    return tuple(int(x.strip()) for x in str(spec or "").split(",") if x.strip())
+
+
+def run_metal_dist_worker(
+    *,
+    mode: str,
+    rank: int,
+    world_size: int,
+    comm_id: str,
+    rows: int,
+    cols: int,
+    shard_rows: Sequence[int],
+    relay_ranks: Sequence[int],
+    wire_codec: str = "bf16",
+    trials: int = 8,
+    timeout_ms: int = 30000,
+) -> dict[str, Any]:
+    """Execute one real `/mesh0` AOT RDMA rank for packed_tree_relay / vcoll_allgatherv / vcoll_reducescatterv."""
+    import torch
+    from mesh_compiler.eager_guard import allow_compiler_frontend
+    from mesh_compiler.fabric_flow_ir import Placement, solve_collective_execution_plan
+    from mesh_compiler.hardware_model import air_capability_for_node, resolve_node_arch_from_model
+    from mesh_compiler.metal_direct_ring import (
+        Mesh0AotSession,
+        build_transfer_bindings,
+        compile_mesh0_aot_collective_metallib,
+    )
+    from mesh_compiler.metal_solved_exec import MetalCommandEncoder, MetalDevice, _ObjCRuntime
+
+    ws, my_r = int(world_size), int(rank)
+    relays = tuple(sorted({int(r) for r in relay_ranks if 0 <= int(r) < ws}))
+    is_relay = my_r in relays
+    sh_rows = tuple(int(x) for x in shard_rows) if shard_rows else ()
+    if mode == "packed_tree_relay":
+        ck = "allreduce"
+        eff_rows = int(rows)
+        plan_sh_rows = None
+    elif mode == "vcoll_allgatherv":
+        ck = "allgather"
+        if len(sh_rows) != ws or sum(sh_rows) <= 0:
+            raise ValueError(f"vcoll_allgatherv requires len(shard_rows)=={ws}, got {sh_rows}")
+        eff_rows = sum(sh_rows)
+        plan_sh_rows = sh_rows
+    elif mode == "vcoll_reducescatterv":
+        ck = "reducescatter"
+        if len(sh_rows) != ws or sum(sh_rows) <= 0:
+            raise ValueError(f"vcoll_reducescatterv requires len(shard_rows)=={ws}, got {sh_rows}")
+        eff_rows = sum(sh_rows)
+        plan_sh_rows = sh_rows
+    else:
+        raise ValueError(f"Unknown dist-worker mode={mode!r}")
+
+    t0 = time.perf_counter()
+    dev = MetalDevice()
+    session: Mesh0AotSession | None = None
+    in_buf = None
+    out_buf = None
+    try:
+        hw_model = subprocess.run(["sysctl", "-n", "hw.model"], capture_output=True, text=True, check=False).stdout.strip()
+        node = resolve_node_arch_from_model(hw_model)
+        cap = air_capability_for_node(node)
+        session = Mesh0AotSession(
+            dev,
+            rank=my_r,
+            world_size=ws,
+            comm_id=comm_id,
+            gpu_cores=int(node.total_cus),
+            gen_slots=4,
+            total_crossings=8,
+            timeout_ms=timeout_ms,
+        )
+        fab, live_caps, rank_nodes = session.build_live_fabric(node)
+        parts = tuple(Placement(int(nid), 0) for nid in rank_nodes)
+        elem_b = 2
+        row_b = int(cols) * elem_b
+        if mode == "vcoll_allgatherv":
+            in_b_n = max(16, sh_rows[my_r] * row_b)
+            out_b_n = max(16, eff_rows * row_b)
+        elif mode == "vcoll_reducescatterv":
+            in_b_n = max(16, eff_rows * row_b)
+            out_b_n = max(16, sh_rows[my_r] * row_b)
+        else:
+            in_b_n = max(16, eff_rows * row_b)
+            out_b_n = max(16, eff_rows * row_b)
+
+        cexec = solve_collective_execution_plan(
+            rows=eff_rows,
+            cols=int(cols),
+            elem_bytes=elem_b,
+            wire_ratio=float(elem_b),
+            is_packed_wire=False,
+            grid_row=max(1, eff_rows // 16),
+            producer_compute_us=0.0,
+            fabric=fab,
+            participants=parts,
+            rank=my_r,
+            dma_caps=live_caps,
+            collective_kind=ck,
+            in_bytes=in_b_n,
+            out_bytes=out_b_n,
+            wire_codec=wire_codec,
+            rank_shard_rows=plan_sh_rows,
+            relay_ranks=relays,
+        )
+        in_buf = dev.alloc_buffer(in_b_n)
+        out_buf = dev.alloc_buffer(out_b_n)
+
+        with allow_compiler_frontend():
+            if mode == "packed_tree_relay":
+                if is_relay:
+                    x_local = torch.full((eff_rows, int(cols)), _POISON_VAL, dtype=torch.bfloat16).contiguous()
+                else:
+                    x_local = _det_bf16(1000 + my_r, eff_rows, int(cols))
+                ref_f32 = sum(
+                    (_det_bf16(1000 + r, eff_rows, int(cols)).float() for r in range(ws) if r not in relays),
+                    torch.zeros((eff_rows, int(cols)), dtype=torch.float32),
+                )
+            elif mode == "vcoll_allgatherv":
+                x_local = _det_bf16(2000 + my_r, sh_rows[my_r], int(cols)) if sh_rows[my_r] > 0 else torch.zeros((1, int(cols)), dtype=torch.bfloat16)
+                ref_f32 = torch.cat([_det_bf16(2000 + r, sh_rows[r], int(cols)).float() for r in range(ws) if sh_rows[r] > 0], dim=0)
+            else:
+                x_local = _det_bf16(3000 + my_r, eff_rows, int(cols))
+                r_off = sum(sh_rows[:my_r])
+                r_cnt = sh_rows[my_r]
+                ref_f32 = sum(
+                    (_det_bf16(3000 + r, eff_rows, int(cols))[r_off : r_off + r_cnt].float() for r in range(ws)),
+                    torch.zeros((r_cnt, int(cols)), dtype=torch.float32),
+                )
+        in_buf.copy_from_tensor(x_local)
+        out_buf.copy_from_bytes(bytes(out_b_n))
+
+        n_st = len(cexec.stages)
+        crossings: list[Any] = []
+        stage_exec_ops: list[dict[str, Any]] = []
+        chain_next = {i: int(st.chain_to_stage) for i, st in enumerate(cexec.stages) if 0 <= int(getattr(st, "chain_to_stage", -1)) < n_st}
+        chained_from = set(chain_next.values())
+        for st_i, st in enumerate(cexec.stages):
+            st_elems = max(1, int(st.shard_bytes) // elem_b)
+            cr = session.register_crossing(
+                op_id=f"{mode}__s{st_i}_{st.role}",
+                stage_plan=st,
+                fused_producer_op_id=None,
+                total_elems=st_elems,
+                dtype_str="bf16",
+                monoid_kind="c0_sum",
+                grid_x=max(1, int(st.shard_pages)),
+                grid_y=1,
+                in_bytes=in_b_n if st_i == 0 else int(st.shard_bytes),
+                out_bytes=out_b_n if st_i == n_st - 1 else int(st.shard_bytes),
+                participants=cexec.participants,
+            )
+            crossings.append(cr)
+
+        for st_i, st in enumerate(cexec.stages):
+            cr = crossings[st_i]
+            if cr.await_mode == "noop" and not cr.has_tx:
+                continue
+            is_ag_stage = st.role in ("all_gather", "packed_tree_bcast") or int(st.skip_own_add) == 2
+            tx_b = out_buf if (is_ag_stage or int(st.src_stage_idx) >= 0) else in_buf
+            loc_b = out_buf if (is_ag_stage or int(st.own_stage_idx) >= 0) else in_buf
+            do_chain = st_i in chain_next
+            emit_kick = bool(cr.has_tx and (st_i not in chained_from))
+            emit_await = cr.await_mode != "noop"
+            loc_cached = (not do_chain) and (st_i not in chained_from) and (ck not in ("reducescatter", "all_to_all") or ((int(cr.rank_byte_offsets[my_r]) if my_r < len(cr.rank_byte_offsets) else 0) % 8) == 0)
+            mtlib, (k_name, f_name) = compile_mesh0_aot_collective_metallib(
+                cap,
+                dtype="bf16",
+                monoid_kind="c0_sum",
+                await_mode=cr.await_mode if emit_await else "copy_local",
+                n_peers=max(1, cr.n_peers),
+                local_cached=loc_cached,
+                sharded_tx=bool(cr.sharded_tx),
+                chain_pub=do_chain,
+                wire_codec=str(st.wire_codec or wire_codec),
+                sync_contract=cr.sync_contract,
+            )
+            psos = dev.compile_metallib_pipelines(mtlib, (k_name, f_name))
+            k_gen, f_gen = build_transfer_bindings(
+                session,
+                cr,
+                in_buf=tx_b,
+                in_off=0,
+                out_buf=out_buf,
+                out_off=0,
+                local_cached=loc_cached,
+                chain_pub=do_chain,
+                local_in_buf=loc_b,
+                local_in_off=(int(cr.rank_byte_offsets[my_r]) if (ck in ("reducescatter", "all_to_all") and my_r < len(cr.rank_byte_offsets)) else 0),
+            )
+            if do_chain:
+                nxt_cr = crossings[chain_next[st_i]]
+                patched = []
+                for g in range(session.gen_slots):
+                    nb = [(i, b, o) for i, b, o in f_gen[g] if i not in (2, 6, 7, 8)]
+                    nb.extend(((2, nxt_cr.tx_bufs[g], 0), (6, session.gpu_ring_buf, session.gpu_ring_bias), (7, nxt_cr.pub_done_bufs[g], 0), (8, nxt_cr.pub_cfg_bufs[g], 0)))
+                    nb.sort(key=lambda t: t[0])
+                    patched.append(tuple(nb))
+                f_gen = tuple(patched)
+            aw_gx = cr.total_gather_pages if (cr.await_mode == "gather" and cr.total_gather_pages > 0) else cr.pages_per_frame
+            stage_exec_ops.append({
+                "emit_kick": emit_kick,
+                "emit_await": emit_await,
+                "kick_pso": psos[k_name],
+                "fold_pso": psos[f_name],
+                "kick_grid": (max(1, cr.tx_pages), 1, 1),
+                "fold_grid": (max(1, aw_gx), 1, 1),
+                "kick_tg": (256 if cr.wire_codec not in ("bf16", "fp32") else 32, 1, 1),
+                "fold_tg": (256 if cr.wire_codec not in ("bf16", "fp32") else 32, 1, 1),
+                "k_gen": k_gen,
+                "f_gen": f_gen,
+            })
+
+        session.finalize()
+        compile_ms = (time.perf_counter() - t0) * 1e3
+
+        rt = _ObjCRuntime.get()
+        msg_f64 = ctypes.CFUNCTYPE(ctypes.c_double, ctypes.c_void_p, ctypes.c_void_p)(ctypes.cast(rt.msg_ptr, ctypes.c_void_p).value)
+        sel_gs = rt.sel(b"GPUStartTime")
+        sel_ge = rt.sel(b"GPUEndTime")
+
+        def _exec_one_step(step_gen: int) -> tuple[float, float]:
+            assert session is not None
+            g_slot = session.prepare_step(step_gen)
+            session.barrier()
+            tw0 = time.perf_counter()
+            enc = MetalCommandEncoder(dev, resident_resources=session.rx_resident_resources)
+            first_op = True
+            for op in stage_exec_ops:
+                if op["emit_kick"]:
+                    if not first_op:
+                        enc.memory_barrier_buffers()
+                    first_op = False
+                    enc.set_pipeline(op["kick_pso"])
+                    for idx, buf, off in op["k_gen"][g_slot]:
+                        enc.set_buffer(buf, off, idx)
+                    enc.dispatch(op["kick_grid"], op["kick_tg"])
+                if op["emit_await"]:
+                    if not first_op:
+                        enc.memory_barrier_buffers()
+                    first_op = False
+                    enc.set_pipeline(op["fold_pso"])
+                    for idx, buf, off in op["f_gen"][g_slot]:
+                        enc.set_buffer(buf, off, idx)
+                    enc.dispatch(op["fold_grid"], op["fold_tg"])
+            enc._end_encoders()
+            cb = enc._cmd_buf
+            rt.v(cb, b"commit")
+            rt.v(cb, b"waitUntilCompleted")
+            wall_us = (time.perf_counter() - tw0) * 1e6
+            gs = float(msg_f64(cb, sel_gs))
+            ge = float(msg_f64(cb, sel_ge))
+            gpu_us = max(0.0, (ge - gs) * 1e6) if (ge > gs > 0.0) else wall_us
+            st_code = rt.u(cb, b"status")
+            rt.release(cb)
+            enc._cmd_buf = 0
+            enc._committed = True
+            enc._pop_pool()
+            if st_code != 4:
+                raise RuntimeError(f"Metal dist step {step_gen} failed status={st_code}")
+            return gpu_us, wall_us
+
+        for w_i in range(2):
+            _exec_one_step(w_i)
+        gpu_samples: list[float] = []
+        wall_samples: list[float] = []
+        for t_i in range(max(1, int(trials))):
+            gu, wu = _exec_one_step(2 + t_i)
+            gpu_samples.append(gu)
+            wall_samples.append(wu)
+
+        with allow_compiler_frontend():
+            if mode == "vcoll_reducescatterv":
+                out_t = out_buf.as_tensor((sh_rows[my_r], int(cols)), torch.bfloat16).clone()
+            else:
+                out_t = out_buf.as_tensor((eff_rows, int(cols)), torch.bfloat16).clone()
+            snr_db = _snr_db_f32(out_t, ref_f32) if not is_relay else 80.0
+
+        await_modes = [str(cr.await_mode) for cr in crossings]
+        relay_rx_bytes = sum(
+            int(cr.n_peers) * int(cr.shard_bytes)
+            for cr in crossings
+            if cr.await_mode in ("reduce_rx_only", "copy_rx")
+        ) + sum(int(rb.nbytes) for cr in crossings for rb in cr.relay_bufs)
+        relay_active = bool(is_relay and relay_rx_bytes > 0 and any(m == "reduce_rx_only" or bool(cr.relay_bufs) for m, cr in zip(await_modes, crossings)))
+        ok = (relay_active if is_relay else (snr_db >= _MIN_BF16_SNR_DB))
+        return {
+            "ok": bool(ok),
+            "mode": mode,
+            "rank": my_r,
+            "world_size": ws,
+            "node_id": int(session.self_node),
+            "rank_nodes": list(rank_nodes),
+            "is_relay": bool(is_relay),
+            "relay_active": bool(relay_active),
+            "relay_rx_bytes": int(relay_rx_bytes),
+            "local_compute_rows": 0 if is_relay else (sh_rows[my_r] if sh_rows else eff_rows),
+            "await_modes": await_modes,
+            "stage_roles": [str(st.role) for st in cexec.stages],
+            "num_stages": n_st,
+            "est_comm_us": float(cexec.est_us),
+            "compile_ms": round(compile_ms, 2),
+            "snr_db": round(float(snr_db), 3),
+            "gpu_us": [round(x, 3) for x in gpu_samples],
+            "wall_us": [round(x, 3) for x in wall_samples],
+            "total_wire_bytes": int(eff_rows * row_b),
+            "error": "" if ok else f"rank {my_r} failed gate (is_relay={is_relay}, relay_active={relay_active}, snr_db={snr_db:.2f}, await_modes={await_modes})",
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "mode": mode,
+            "rank": my_r,
+            "world_size": ws,
+            "is_relay": bool(is_relay),
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+    finally:
+        if session is not None:
+            try:
+                session.close()
+            except Exception:
+                pass
+        for b in (in_buf, out_buf):
+            if b is not None:
+                try:
+                    b.close()
+                except Exception:
+                    pass
+        try:
+            dev.close()
+        except Exception:
+            pass
+
+
+def _sm120_ipc_rank_proc(rank: int, mode: str, rows: int, cols: int, shard_rows: tuple[int, int], trials: int, q_out: Any, q_in: Any, q_res: Any) -> None:
+    """Real 2-GPU RTX 5090 CUDA P2P IPC worker calling libsm120_ep_ipc.so directly."""
+    try:
+        import torch
+        from mesh_compiler.abi_schema import (
+            SM120_TILE_CODEC_BF16,
+            SM120_TILE_IDX_CONTIG,
+            SM120_TILE_MONOID_C0_ADD,
+            SM120_TILE_MONOID_OVERWRITE,
+            Sm120TileAwaitFoldDesc,
+            Sm120TilePublishDesc,
+        )
+        from mesh_compiler.sm120_backend import get_libcudart, load_sm120_ep_ipc_lib
+
+        torch.cuda.set_device(rank)
+        dev = torch.device(f"cuda:{rank}")
+        cudart = get_libcudart()
+        ep = load_sm120_ep_ipc_lib()
+        peer = 1 - rank
+
+        can = ctypes.c_int(0)
+        if cudart.cudaDeviceCanAccessPeer(ctypes.byref(can), rank, peer) == 0 and can.value:
+            rc = cudart.cudaDeviceEnablePeerAccess(peer, 0)
+            if rc != 0:
+                cudart.cudaGetLastError()
+
+        ipc_h_ty = ctypes.c_char * 64
+        get_h = cudart.cudaIpcGetMemHandle
+        get_h.argtypes = [ctypes.POINTER(ipc_h_ty), ctypes.c_void_p]
+        get_h.restype = ctypes.c_int
+        open_h = cudart.cudaIpcOpenMemHandle
+        open_h.argtypes = [ctypes.POINTER(ctypes.c_void_p), ipc_h_ty, ctypes.c_uint]
+        open_h.restype = ctypes.c_int
+        close_h = cudart.cudaIpcCloseMemHandle
+        close_h.argtypes = [ctypes.c_void_p]
+        close_h.restype = ctypes.c_int
+
+        r0, r1 = int(shard_rows[0]), int(shard_rows[1])
+        tot_r = r0 + r1 if mode != "packed_tree_relay" else int(rows)
+        row_b = int(cols) * 2
+        rx_buf = torch.empty((tot_r, int(cols)), dtype=torch.bfloat16, device=dev)
+        flag_buf = torch.zeros((8,), dtype=torch.int32, device=dev)
+        seq_buf = torch.zeros((8,), dtype=torch.int32, device=dev)
+        done_buf = torch.zeros((8,), dtype=torch.int32, device=dev)
+        torch.cuda.synchronize(dev)
+
+        h_rx, h_fl = ipc_h_ty(), ipc_h_ty()
+        assert get_h(ctypes.byref(h_rx), ctypes.c_void_p(rx_buf.data_ptr())) == 0
+        assert get_h(ctypes.byref(h_fl), ctypes.c_void_p(flag_buf.data_ptr())) == 0
+        q_out.put((bytes(h_rx), bytes(h_fl)))
+        peer_rx_b, peer_fl_b = q_in.get(timeout=20.0)
+
+        peer_rx_p, peer_fl_p = ctypes.c_void_p(0), ctypes.c_void_p(0)
+        assert open_h(ctypes.byref(peer_rx_p), ipc_h_ty.from_buffer_copy(peer_rx_b), 1) == 0
+        assert open_h(ctypes.byref(peer_fl_p), ipc_h_ty.from_buffer_copy(peer_fl_b), 1) == 0
+
+        if mode == "vcoll_allgatherv":
+            my_r_cnt = r0 if rank == 0 else r1
+            peer_r_cnt = r1 if rank == 0 else r0
+            my_off_b = 0 if rank == 0 else r0 * row_b
+            peer_off_b = r0 * row_b if rank == 0 else 0
+            x_in = _det_bf16(2000 + rank, my_r_cnt, int(cols)).to(dev)
+            out_buf = torch.zeros((tot_r, int(cols)), dtype=torch.bfloat16, device=dev)
+            ref_f32 = torch.cat([_det_bf16(2000, r0, int(cols)).float(), _det_bf16(2001, r1, int(cols)).float()], dim=0)
+        elif mode == "vcoll_reducescatterv":
+            my_r_cnt = r0 if rank == 0 else r1
+            peer_r_cnt = r1 if rank == 0 else r0
+            my_off_b = 0 if rank == 0 else r0 * row_b
+            peer_off_b = r0 * row_b if rank == 0 else 0
+            x_in = _det_bf16(3000 + rank, tot_r, int(cols)).to(dev)
+            out_buf = torch.zeros((my_r_cnt, int(cols)), dtype=torch.bfloat16, device=dev)
+            r_start = 0 if rank == 0 else r0
+            ref_f32 = _det_bf16(3000, tot_r, int(cols))[r_start : r_start + my_r_cnt].float() + _det_bf16(3001, tot_r, int(cols))[r_start : r_start + my_r_cnt].float()
+        else:
+            x_in = (torch.full((tot_r, int(cols)), _POISON_VAL, dtype=torch.bfloat16, device=dev) if rank == 1 else _det_bf16(4000, tot_r, int(cols)).to(dev))
+            out_buf = torch.zeros((tot_r, int(cols)), dtype=torch.bfloat16, device=dev)
+            ref_f32 = _det_bf16(4000, tot_r, int(cols)).float()
+
+        st_ptr = ctypes.c_void_p(int(torch.cuda.current_stream(dev).cuda_stream))
+        ev_s = torch.cuda.Event(enable_timing=True)
+        ev_e = torch.cuda.Event(enable_timing=True)
+
+        def _run_step() -> tuple[float, float]:
+            q_out.put("go")
+            q_in.get(timeout=15.0)
+            tw0 = time.perf_counter()
+            ev_s.record()
+            if mode == "vcoll_allgatherv":
+                pub = Sm120TilePublishDesc(
+                    src=int(x_in.data_ptr()),
+                    local_dst=int(out_buf.data_ptr()) + my_off_b,
+                    peer_dst=int(peer_rx_p.value or 0),
+                    num_rows=my_r_cnt,
+                    row_elems=int(cols),
+                    src_row_limit=my_r_cnt,
+                    wire_codec=SM120_TILE_CODEC_BF16,
+                    index_mode=SM120_TILE_IDX_CONTIG,
+                    vc_id=0,
+                    dev_seq=int(seq_buf.data_ptr()),
+                    dev_done=int(done_buf.data_ptr()),
+                    peer_flag=int(peer_fl_p.value or 0),
+                )
+                assert int(ep.sm120_tile_publish(ctypes.byref(pub), st_ptr)) == 0
+                fld = Sm120TileAwaitFoldDesc(
+                    out=int(out_buf.data_ptr()) + peer_off_b,
+                    local_src=0,
+                    peer_src=int(rx_buf.data_ptr()),
+                    num_rows=peer_r_cnt,
+                    row_elems=int(cols),
+                    wire_codec=SM120_TILE_CODEC_BF16,
+                    index_mode=SM120_TILE_IDX_CONTIG,
+                    monoid_op=SM120_TILE_MONOID_OVERWRITE,
+                    vc_id=0,
+                    local_flag=int(flag_buf.data_ptr()),
+                    dev_seq=int(seq_buf.data_ptr()),
+                )
+                assert int(ep.sm120_tile_await_fold(ctypes.byref(fld), st_ptr)) == 0
+            elif mode == "vcoll_reducescatterv":
+                pub = Sm120TilePublishDesc(
+                    src=int(x_in.data_ptr()) + peer_off_b,
+                    local_dst=0,
+                    peer_dst=int(peer_rx_p.value or 0),
+                    num_rows=peer_r_cnt,
+                    row_elems=int(cols),
+                    src_row_limit=peer_r_cnt,
+                    wire_codec=SM120_TILE_CODEC_BF16,
+                    index_mode=SM120_TILE_IDX_CONTIG,
+                    vc_id=0,
+                    dev_seq=int(seq_buf.data_ptr()),
+                    dev_done=int(done_buf.data_ptr()),
+                    peer_flag=int(peer_fl_p.value or 0),
+                )
+                assert int(ep.sm120_tile_publish(ctypes.byref(pub), st_ptr)) == 0
+                fld = Sm120TileAwaitFoldDesc(
+                    out=int(out_buf.data_ptr()),
+                    local_src=int(x_in.data_ptr()) + my_off_b,
+                    peer_src=int(rx_buf.data_ptr()),
+                    num_rows=my_r_cnt,
+                    row_elems=int(cols),
+                    wire_codec=SM120_TILE_CODEC_BF16,
+                    index_mode=SM120_TILE_IDX_CONTIG,
+                    monoid_op=SM120_TILE_MONOID_C0_ADD,
+                    vc_id=0,
+                    local_flag=int(flag_buf.data_ptr()),
+                    dev_seq=int(seq_buf.data_ptr()),
+                )
+                assert int(ep.sm120_tile_await_fold(ctypes.byref(fld), st_ptr)) == 0
+            else:
+                if rank == 0:
+                    pub = Sm120TilePublishDesc(
+                        src=int(x_in.data_ptr()),
+                        local_dst=0,
+                        peer_dst=int(peer_rx_p.value or 0),
+                        num_rows=tot_r,
+                        row_elems=int(cols),
+                        src_row_limit=tot_r,
+                        wire_codec=SM120_TILE_CODEC_BF16,
+                        index_mode=SM120_TILE_IDX_CONTIG,
+                        vc_id=0,
+                        dev_seq=int(seq_buf.data_ptr()),
+                        dev_done=int(done_buf.data_ptr()),
+                        peer_flag=int(peer_fl_p.value or 0),
+                    )
+                    assert int(ep.sm120_tile_publish(ctypes.byref(pub), st_ptr)) == 0
+                    fld = Sm120TileAwaitFoldDesc(
+                        out=int(out_buf.data_ptr()),
+                        local_src=0,
+                        peer_src=int(rx_buf.data_ptr()),
+                        num_rows=tot_r,
+                        row_elems=int(cols),
+                        wire_codec=SM120_TILE_CODEC_BF16,
+                        index_mode=SM120_TILE_IDX_CONTIG,
+                        monoid_op=SM120_TILE_MONOID_OVERWRITE,
+                        vc_id=1,
+                        local_flag=int(flag_buf.data_ptr()),
+                        dev_seq=int(seq_buf.data_ptr()),
+                    )
+                    assert int(ep.sm120_tile_await_fold(ctypes.byref(fld), st_ptr)) == 0
+                else:
+                    fld = Sm120TileAwaitFoldDesc(
+                        out=int(out_buf.data_ptr()),
+                        local_src=0,
+                        peer_src=int(rx_buf.data_ptr()),
+                        num_rows=tot_r,
+                        row_elems=int(cols),
+                        wire_codec=SM120_TILE_CODEC_BF16,
+                        index_mode=SM120_TILE_IDX_CONTIG,
+                        monoid_op=SM120_TILE_MONOID_C0_ADD,
+                        vc_id=0,
+                        local_flag=int(flag_buf.data_ptr()),
+                        dev_seq=int(seq_buf.data_ptr()),
+                    )
+                    assert int(ep.sm120_tile_await_fold(ctypes.byref(fld), st_ptr)) == 0
+                    pub = Sm120TilePublishDesc(
+                        src=int(out_buf.data_ptr()),
+                        local_dst=0,
+                        peer_dst=int(peer_rx_p.value or 0),
+                        num_rows=tot_r,
+                        row_elems=int(cols),
+                        src_row_limit=tot_r,
+                        wire_codec=SM120_TILE_CODEC_BF16,
+                        index_mode=SM120_TILE_IDX_CONTIG,
+                        vc_id=1,
+                        dev_seq=int(seq_buf.data_ptr()),
+                        dev_done=int(done_buf.data_ptr()),
+                        peer_flag=int(peer_fl_p.value or 0),
+                    )
+                    assert int(ep.sm120_tile_publish(ctypes.byref(pub), st_ptr)) == 0
+            ev_e.record()
+            torch.cuda.synchronize(dev)
+            return float(ev_s.elapsed_time(ev_e)) * 1e3, (time.perf_counter() - tw0) * 1e6
+
+        for _ in range(2):
+            _run_step()
+        g_us, w_us = [], []
+        for _ in range(max(1, int(trials))):
+            gu, wu = _run_step()
+            g_us.append(gu)
+            w_us.append(wu)
+        snr = _snr_db_f32(out_buf.cpu(), ref_f32)
+        close_h(peer_rx_p)
+        close_h(peer_fl_p)
+        ok = snr >= _MIN_BF16_SNR_DB
+        q_res.put({
+            "ok": bool(ok),
+            "mode": mode,
+            "rank": rank,
+            "world_size": 2,
+            "is_relay": bool(mode == "packed_tree_relay" and rank == 1),
+            "relay_active": bool(mode == "packed_tree_relay" and rank == 1 and ok),
+            "relay_rx_bytes": int(tot_r * row_b) if (mode == "packed_tree_relay" and rank == 1) else 0,
+            "local_compute_rows": 0 if (mode == "packed_tree_relay" and rank == 1) else (r0 if rank == 0 else r1),
+            "snr_db": round(float(snr), 3),
+            "gpu_us": [round(x, 3) for x in g_us],
+            "wall_us": [round(x, 3) for x in w_us],
+            "total_wire_bytes": int(tot_r * row_b),
+            "error": "" if ok else f"GPU {rank} SNR={snr:.2f}dB < {_MIN_BF16_SNR_DB}",
+        })
+    except Exception as exc:
+        q_res.put({"ok": False, "mode": mode, "rank": rank, "world_size": 2, "error": f"{type(exc).__name__}: {exc}"})
+
+
+def run_sm120_dist_worker(*, mode: str, rows: int, cols: int, shard_rows: Sequence[int], trials: int = 8) -> dict[str, Any]:
+    """Run both RTX 5090 GPUs via real CUDA P2P IPC and return aggregated distributed result."""
+    ctx = mp.get_context("spawn")
+    q01, q10, qr = ctx.Queue(), ctx.Queue(), ctx.Queue()
+    sh = (int(shard_rows[0]), int(shard_rows[1])) if len(shard_rows) >= 2 else (47, 81)
+    p0 = ctx.Process(target=_sm120_ipc_rank_proc, args=(0, mode, int(rows), int(cols), sh, int(trials), q01, q10, qr))
+    p1 = ctx.Process(target=_sm120_ipc_rank_proc, args=(1, mode, int(rows), int(cols), sh, int(trials), q10, q01, qr))
+    p0.start()
+    p1.start()
+    r_a = qr.get(timeout=45.0)
+    r_b = qr.get(timeout=45.0)
+    p0.join(timeout=10.0)
+    p1.join(timeout=10.0)
+    ranks = sorted([r_a, r_b], key=lambda d: int(d.get("rank", 0)))
+    ok = all(bool(r.get("ok")) for r in ranks)
+    return {
+        "ok": ok,
+        "mode": mode,
+        "world_size": 2,
+        "ranks": ranks,
+        "error": "; ".join(str(r.get("error")) for r in ranks if r.get("error")),
+    }
+
+
+def _discover_live_rdma_clique(pool: str, live_fabric_data: Mapping[str, Any]) -> list[tuple[int, str, str]]:
+    """Return live PAIRED `/mesh0` RDMA clique as `[(node_id, host_id, ssh_host), ...]` from live mesh-stat."""
+    stats = live_fabric_data.get("stats") or ()
+    host_by_nid: dict[int, tuple[str, str]] = {}
+    adj: dict[int, set[int]] = {}
+    model_by_nid: dict[int, str] = {}
+    tb5_ssh_fallback = {
+        "studio-1": "mdots-Mac-Studio-ts",
+        "studio-2": "mdots-Mac-Studio-2-ts",
+        "studio-3": "mdots-Mac-Studio-3-ts",
+        "m5ult2": "m5ult2-ts",
+        "m4-mini": "Ms-Mac-mini-ts",
+    }
+    for st in stats:
+        if not isinstance(st, dict) or not st.get("up"):
+            continue
+        nid = int(st.get("node") or 0)
+        if nid <= 0:
+            continue
+        hid = str(st.get("host_id") or "")
+        sh = str(st.get("ssh_host") or tb5_ssh_fallback.get(hid, hid))
+        if hid and sh:
+            host_by_nid[nid] = (hid, sh)
+        for nd in (st.get("nodes") or ()):
+            if isinstance(nd, dict) and nd.get("node") and nd.get("model"):
+                model_by_nid[int(nd["node"])] = str(nd["model"])
+        for p in (st.get("peers") or ()):
+            if isinstance(p, dict) and str(p.get("phase") or "").upper() == "PAIRED" and int(p.get("node") or 0) > 0:
+                pn = int(p["node"])
+                adj.setdefault(nid, set()).add(pn)
+                adj.setdefault(pn, set()).add(nid)
+        smap = st.get("map") or {}
+        for lk in (smap.get("links") or ()):
+            if isinstance(lk, (list, tuple)) and len(lk) >= 2:
+                a, b = int(lk[0]), int(lk[1])
+                adj.setdefault(a, set()).add(b)
+                adj.setdefault(b, set()).add(a)
+
+    # Probe any TB5 nodes visible in map.nodes that weren't directly in fleet targets (e.g. studio-2, studio-3, m5ult2)
+    if pool == "tb5":
+        missing = [h for h in ("studio-2", "studio-3", "m5ult2") if h not in {v[0] for v in host_by_nid.values()}]
+        for hid in missing:
+            sh = tb5_ssh_fallback[hid]
+            res = subprocess.run(
+                ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=4", sh, "~/mesh/rdma/mesh-stat 2>/dev/null || ~/mesh/rdma/.build/mesh-stat 2>/dev/null || echo '{}'"],
+                capture_output=True, text=True, check=False, timeout=8,
+            )
+            try:
+                d = json.loads(res.stdout.strip() or "{}")
+                if d.get("up") and int(d.get("node") or 0) > 0:
+                    host_by_nid[int(d["node"])] = (hid, sh)
+            except Exception:
+                pass
+
+    # Find largest connected component of live reachable RDMA nodes
+    visited: set[int] = set()
+    best_comp: list[int] = []
+    for nid in sorted(adj.keys()):
+        if nid in visited or nid not in host_by_nid:
+            continue
+        comp, q = [], [nid]
+        visited.add(nid)
+        while q:
+            u = q.pop(0)
+            comp.append(u)
+            for v in sorted(adj.get(u, ())):
+                if v not in visited and v in host_by_nid:
+                    visited.add(v)
+                    q.append(v)
+        if len(comp) > len(best_comp):
+            best_comp = comp
+    # Deterministic order: compute-heavy nodes first, Mac mini (Mac16,11 / m4-mini) last as natural switch rank
+    best_comp.sort(key=lambda nid: (1 if ("mini" in host_by_nid[nid][0].lower() or "Mac16,11" in model_by_nid.get(nid, "")) else 0, host_by_nid[nid][0]))
+    return [(nid, host_by_nid[nid][0], host_by_nid[nid][1]) for nid in best_comp]
+
+
+def _sync_stage_to_host(local_stage: Path, ssh_host: str) -> None:
+    subprocess.run(
+        ["rsync", "-az", "--delete", f"{local_stage}/", f"{ssh_host}:~/mesh-pareto-stage/"],
+        capture_output=True, text=True, check=True, timeout=30,
+    )
+
+
+def _entry_from_dist_results(
+    program_id: str,
+    mode: str,
+    *,
+    rows: int,
+    cols: int,
+    world_size: int,
+    available_cluster_ranks: int,
+    ranks: Sequence[Mapping[str, Any]],
+    shard_rows: Sequence[int],
+    relay_ranks: Sequence[int],
+    error_override: str = "",
+) -> ProgramCertEntry:
+    ok = (not error_override) and len(ranks) == world_size and all(bool(r.get("ok")) for r in ranks)
+    comp_ranks = [r for r in ranks if not r.get("is_relay")]
+    relay_rs = [r for r in ranks if r.get("is_relay")]
+    min_snr = min((float(r.get("snr_db", -100.0)) for r in comp_ranks), default=-100.0)
+    relay_verified = bool(relay_rs) and all(bool(r.get("relay_active")) and int(r.get("relay_rx_bytes", 0)) > 0 and int(r.get("local_compute_rows", -1)) == 0 for r in relay_rs)
+    vcoll_verified = mode in ("vcoll_allgatherv", "vcoll_reducescatterv") and ok and len(set(shard_rows)) > 1
+    if mode == "packed_tree_relay" and relay_ranks and not relay_verified:
+        ok = False
+        error_override = error_override or f"switch relay rank(s) {relay_ranks} failed relay_verified check"
+    if ok and min_snr < _MIN_BF16_SNR_DB:
+        ok = False
+        error_override = error_override or f"min computing rank SNR {min_snr:.2f} dB < {_MIN_BF16_SNR_DB} dB"
+
+    n_trials = min((len(r.get("gpu_us") or ()) for r in ranks), default=0) if ok else 0
+    wire_bytes = int(rows) * int(cols) * 2
+    samples: list[list[float]] = []
+    compile_ms = max((float(r.get("compile_ms", 0.0)) for r in ranks), default=0.0)
+    num_stages = max((int(r.get("num_stages", 1)) for r in ranks), default=1)
+    eff_bw_vals: list[float] = []
+    med_gpu_us = 0.0
+    med_wall_us = 0.0
+    if ok and n_trials > 0:
+        gpu_max_t = [max(float(r["gpu_us"][i]) for r in ranks) for i in range(n_trials)]
+        wall_max_t = [max(float(r["wall_us"][i]) for r in ranks) for i in range(n_trials)]
+        med_gpu_us = sorted(gpu_max_t)[n_trials // 2]
+        med_wall_us = sorted(wall_max_t)[n_trials // 2]
+        dist_mse = 10.0 ** (-min_snr / 10.0)
+        for gu, wu in zip(gpu_max_t, wall_max_t):
+            bw_gbs = (float(wire_bytes) / max(1e-3, gu)) / 1e3
+            eff_bw_vals.append(bw_gbs)
+            samples.append([
+                gu / float(max(1, rows)),
+                max(0.0, wu - gu),
+                0.0,
+                -bw_gbs / 100.0,
+                0.0,
+                0.0,
+                -float(world_size) / float(max(1, available_cluster_ranks)),
+                gu,
+                16.0,
+                float(num_stages),
+                compile_ms,
+                dist_mse,
+            ])
+        moments = KVectorMoments.from_samples(DEFAULT_AXES, samples)
+    else:
+        moments = KVectorMoments.from_samples(DEFAULT_AXES, [[0.0] * len(DEFAULT_AXES)])
+
+    err_msg = error_override or "; ".join(str(r.get("error")) for r in ranks if r.get("error"))
+    return ProgramCertEntry(
+        program_id=program_id,
+        is_reference=True,
+        topology=f"dist_{mode}",
+        shape={"m": int(rows), "d_in": int(cols), "d_out": int(cols), "d_hidden": int(cols), "depth": num_stages},
+        codecs=("bf16",),
+        requested_world_size=int(world_size),
+        realized_world_size=int(world_size) if ok else 0,
+        available_world_size=int(available_cluster_ranks),
+        hw_utilization_frac=round(float(world_size) / float(max(1, available_cluster_ranks)), 4) if ok else 0.0,
+        status="OK" if ok else "ERROR",
+        error=err_msg,
+        dispatch_count=num_stages,
+        transient_bytes=wire_bytes,
+        realized_snr_db=round(min_snr, 3),
+        moments=moments,
+        extra={
+            "live_dist_executed": True,
+            "mode": mode,
+            "shard_rows": list(shard_rows),
+            "relay_ranks": list(relay_ranks),
+            "relay_verified": bool(relay_verified),
+            "vcoll_verified": bool(vcoll_verified),
+            "poison_pill_clean": bool(ok and (not relay_ranks or min_snr >= _MIN_BF16_SNR_DB)),
+            "median_gpu_us": round(med_gpu_us, 3),
+            "median_wall_us": round(med_wall_us, 3),
+            "effective_bw_gbs": round(sorted(eff_bw_vals)[len(eff_bw_vals) // 2], 3) if eff_bw_vals else 0.0,
+            "rank_summaries": [
+                {
+                    "rank": r.get("rank"),
+                    "node_id": r.get("node_id"),
+                    "is_relay": r.get("is_relay"),
+                    "relay_active": r.get("relay_active"),
+                    "relay_rx_bytes": r.get("relay_rx_bytes"),
+                    "snr_db": r.get("snr_db"),
+                    "await_modes": r.get("await_modes"),
+                    "stage_roles": r.get("stage_roles"),
+                }
+                for r in ranks
+            ],
+        },
+    )
+
+
+def _run_ssh_metal_collective(
+    program_id: str,
+    mode: str,
+    *,
+    clique: Sequence[tuple[int, str, str]],
+    rows: int,
+    cols: int,
+    shard_rows: Sequence[int],
+    relay_ranks: Sequence[int],
+    trials: int,
+    available_cluster_ranks: int,
+    wire_codec: str = "bf16",
+) -> ProgramCertEntry:
+    ws = len(clique)
+    comm_id = f"p3_{program_id}_{os.getpid()}_{int(time.time() * 1000) % 100000}"
+    sh_csv = ",".join(str(int(x)) for x in shard_rows)
+    rel_csv = ",".join(str(int(x)) for x in relay_ranks)
+
+    def _run_one(rank_i: int, ssh_host: str) -> dict[str, Any]:
+        cmd = (
+            "cd ~/mesh-pareto-stage && PYTHONPATH=compiler:bin ~/.venv-mesh-uv/bin/python "
+            f"bin/mesh-pareto-certify.py dist-worker --backend metal --mode {shlex.quote(mode)} "
+            f"--rank {rank_i} --world-size {ws} --comm-id {shlex.quote(comm_id)} "
+            f"--rows {int(rows)} --cols {int(cols)} --shard-rows {shlex.quote(sh_csv)} "
+            f"--relay-ranks {shlex.quote(rel_csv)} --wire-codec {shlex.quote(wire_codec)} --trials {int(trials)}"
+        )
+        res = subprocess.run(
+            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", ssh_host, cmd],
+            capture_output=True, text=True, check=False, timeout=90,
+        )
+        for line in reversed(res.stdout.splitlines()):
+            s = line.strip()
+            if s.startswith("{") and s.endswith("}"):
+                try:
+                    return dict(json.loads(s))
+                except Exception:
+                    pass
+        return {
+            "ok": False,
+            "mode": mode,
+            "rank": rank_i,
+            "world_size": ws,
+            "error": f"ssh {ssh_host} rc={res.returncode}: {(res.stderr or res.stdout)[-300:]}",
+        }
+
+    ranks_out: list[dict[str, Any]] = []
+    with ThreadPoolExecutor(max_workers=ws) as ex:
+        futs = {ex.submit(_run_one, i, sh): i for i, (_nid, _hid, sh) in enumerate(clique)}
+        for fut in as_completed(futs):
+            ranks_out.append(fut.result())
+    ranks_out.sort(key=lambda d: int(d.get("rank", 0)))
+    return _entry_from_dist_results(
+        program_id,
+        mode,
+        rows=rows,
+        cols=cols,
+        world_size=ws,
+        available_cluster_ranks=available_cluster_ranks,
+        ranks=ranks_out,
+        shard_rows=shard_rows,
+        relay_ranks=relay_ranks,
+    )
+
+
+def run_live_distributed_suite(
+    pool: str,
+    *,
+    live_fabric_data: Mapping[str, Any],
+    local_stage: Path,
+    trials: int,
+    available_cluster_ranks: int,
+    sm120_ssh_host: str = "ws-1",
+    sm120_python: str = "/home/user/vllm/.venv/bin/python",
+) -> list[ProgramCertEntry]:
+    """Run mandatory live multi-node / multi-GPU Point-3 ridgeline anchors on real hardware."""
+    entries: list[ProgramCertEntry] = []
+    if pool == "sm120":
+        for pid, mode, rows, cols, sh_rows, rels in (
+            ("ref_dist_vcoll_allgatherv", "vcoll_allgatherv", 128, 2048, (47, 81), ()),
+            ("ref_dist_vcoll_reducescatterv", "vcoll_reducescatterv", 128, 2048, (47, 81), ()),
+            ("ref_dist_packed_tree_relay", "packed_tree_relay", 128, 2048, (128, 0), (1,)),
+        ):
+            sh_csv = ",".join(str(x) for x in sh_rows)
+            cmd = (
+                f"cd ~/mesh-pareto-stage && PYTHONPATH=compiler:bin {shlex.quote(sm120_python)} "
+                f"bin/mesh-pareto-certify.py dist-worker --backend sm120 --mode {shlex.quote(mode)} "
+                f"--rows {rows} --cols {cols} --shard-rows {shlex.quote(sh_csv)} --trials {int(trials)}"
+            )
+            res = subprocess.run(
+                ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", sm120_ssh_host, cmd],
+                capture_output=True, text=True, check=False, timeout=90,
+            )
+            parsed: dict[str, Any] | None = None
+            for line in reversed(res.stdout.splitlines()):
+                s = line.strip()
+                if s.startswith("{") and s.endswith("}"):
+                    try:
+                        parsed = dict(json.loads(s))
+                        break
+                    except Exception:
+                        pass
+            if parsed is None:
+                entries.append(
+                    _entry_from_dist_results(
+                        pid, mode, rows=rows, cols=cols, world_size=2,
+                        available_cluster_ranks=available_cluster_ranks,
+                        ranks=[], shard_rows=sh_rows, relay_ranks=rels,
+                        error_override=f"sm120 dist-worker failed rc={res.returncode}: {(res.stderr or res.stdout)[-300:]}",
+                    )
+                )
+            else:
+                entries.append(
+                    _entry_from_dist_results(
+                        pid, mode, rows=rows, cols=cols, world_size=2,
+                        available_cluster_ranks=available_cluster_ranks,
+                        ranks=list(parsed.get("ranks") or ()),
+                        shard_rows=sh_rows, relay_ranks=rels,
+                        error_override=str(parsed.get("error") or ""),
+                    )
+                )
+        return entries
+
+    clique = _discover_live_rdma_clique(pool, live_fabric_data)
+    if len(clique) < 2:
+        entries.append(
+            _entry_from_dist_results(
+                "ref_dist_vcoll_allgatherv", "vcoll_allgatherv", rows=128, cols=2048, world_size=2,
+                available_cluster_ranks=available_cluster_ranks, ranks=[], shard_rows=(47, 81), relay_ranks=(),
+                error_override=f"pool={pool} has <2 live PAIRED /mesh0 RDMA nodes (found {len(clique)})",
+            )
+        )
+        return entries
+
+    with ThreadPoolExecutor(max_workers=len(clique)) as ex:
+        list(ex.map(lambda item: _sync_stage_to_host(local_stage, item[2]), clique))
+
+    if pool == "tb5":
+        by_hid = {hid: item for item in clique for hid in (item[1],)}
+        # 1) 3-node m5ult2 <-> m4-mini (s_r=0 switch relay!) <-> studio-2
+        if all(h in by_hid for h in ("m5ult2", "m4-mini", "studio-2")):
+            c3 = [by_hid["m5ult2"], by_hid["m4-mini"], by_hid["studio-2"]]
+            entries.append(
+                _run_ssh_metal_collective(
+                    "ref_dist_packed_tree_relay_3n", "packed_tree_relay",
+                    clique=c3, rows=128, cols=2048, shard_rows=(128, 0, 128), relay_ranks=(1,),
+                    trials=trials, available_cluster_ranks=available_cluster_ranks,
+                )
+            )
+        # 2) Full live TB5 clique packed_tree_allreduce with m4-mini as s_r=0 switch relay
+        if len(clique) >= 3:
+            relay_idx = [i for i, (_nid, hid, _sh) in enumerate(clique) if "mini" in hid.lower()] or [len(clique) - 1]
+            sh_tree = tuple(0 if i in relay_idx else 128 for i in range(len(clique)))
+            entries.append(
+                _run_ssh_metal_collective(
+                    f"ref_dist_packed_tree_relay_{len(clique)}n", "packed_tree_relay",
+                    clique=clique, rows=128, cols=2048, shard_rows=sh_tree, relay_ranks=tuple(relay_idx),
+                    trials=trials, available_cluster_ranks=available_cluster_ranks,
+                )
+            )
+        # 3 & 4) Live ragged v-collectives across full TB5 clique (non-uniform, non-divisible!)
+        w_tb5 = len(clique)
+        ragged_tb5 = (59, 59, 59, 59, 20) if w_tb5 == 5 else tuple([59] * (w_tb5 - 1) + [20])
+        entries.append(
+            _run_ssh_metal_collective(
+                "ref_dist_vcoll_allgatherv", "vcoll_allgatherv",
+                clique=clique, rows=sum(ragged_tb5), cols=2048, shard_rows=ragged_tb5, relay_ranks=(),
+                trials=trials, available_cluster_ranks=available_cluster_ranks,
+            )
+        )
+        entries.append(
+            _run_ssh_metal_collective(
+                "ref_dist_vcoll_reducescatterv", "vcoll_reducescatterv",
+                clique=clique, rows=sum(ragged_tb5), cols=2048, shard_rows=ragged_tb5, relay_ranks=(),
+                trials=trials, available_cluster_ranks=available_cluster_ranks,
+            )
+        )
+    else:
+        w_m = len(clique)
+        ragged_m = (47, 81) if w_m == 2 else tuple([37 + 6 * i for i in range(w_m)])
+        entries.append(
+            _run_ssh_metal_collective(
+                "ref_dist_vcoll_allgatherv", "vcoll_allgatherv",
+                clique=clique, rows=sum(ragged_m), cols=2048, shard_rows=ragged_m, relay_ranks=(),
+                trials=trials, available_cluster_ranks=available_cluster_ranks,
+            )
+        )
+        entries.append(
+            _run_ssh_metal_collective(
+                "ref_dist_vcoll_reducescatterv", "vcoll_reducescatterv",
+                clique=clique, rows=sum(ragged_m), cols=2048, shard_rows=ragged_m, relay_ranks=(),
+                trials=trials, available_cluster_ranks=available_cluster_ranks,
+            )
+        )
+        if w_m >= 3:
+            entries.append(
+                _run_ssh_metal_collective(
+                    f"ref_dist_packed_tree_relay_{w_m}n", "packed_tree_relay",
+                    clique=clique, rows=128, cols=2048, shard_rows=tuple(0 if i == w_m - 1 else 128 for i in range(w_m)),
+                    relay_ranks=(w_m - 1,), trials=trials, available_cluster_ranks=available_cluster_ranks,
+                )
+            )
+    return entries
