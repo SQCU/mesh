@@ -1280,12 +1280,23 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                     mega_ok = True
                     for op_m in live_ops:
                         cur_ds = disp_by_op.get(op_m.op_id, [])
-                        need_relower = any(
-                            ("@air.wg.barrier" in str(d_i.air_ir)) and (int(d_i.threadgroup[0]) != int(kplan.threads_per_tg))
+                        t_bm, t_bn, t_bk = tile_by_op.get(op_m.op_id, (0, 0, 0))
+                        has_non_gid = any(
+                            not any(ak in ("gid_u1", "gid_u2") for ak, _, _ in d_i.arg_schema)
                             for d_i in cur_ds
                         )
-                        if need_relower and op_m.plan is not None and op_m.tile_program is not None:
-                            t_bm, t_bn, t_bk = tile_by_op.get(op_m.op_id, (0, 0, 0))
+                        wg_mismatch = any(
+                            (not any(ak in ("gid_u1", "gid_u2") for ak, _, _ in d_i.arg_schema))
+                            and (int(d_i.threadgroup[0]) * int(d_i.threadgroup[1]) * int(d_i.threadgroup[2]) != int(kplan.threads_per_tg))
+                            for d_i in cur_ds
+                        )
+                        tile_mismatch = (
+                            has_non_gid
+                            and op_m.plan is not None
+                            and t_bm > 0 and t_bn > 0
+                            and (int(op_m.plan.bm) != int(t_bm) or int(op_m.plan.bn) != int(t_bn) or (t_bk > 0 and int(op_m.plan.bk) != int(t_bk)))
+                        )
+                        if (wg_mismatch or tile_mismatch) and op_m.plan is not None and op_m.tile_program is not None:
                             new_pl = replace(
                                 op_m.plan,
                                 num_subgroups=int(kplan.num_subgroups),

@@ -101,7 +101,11 @@ def is_megakernel_eligible(
     writeback_pairs: Sequence[tuple[str, str, int]] = (),
     max_device_bufs: int = _MAX_METAL_DEVICE_BUFS,
 ) -> bool:
-    if not live_ops or not (node.supports_isa("apple_nax") and node.supports_isa("apple_simt")):
+    if (
+        not live_ops
+        or not (node.supports_isa("apple_nax") and node.supports_isa("apple_simt"))
+        or int(node.die_fabric.coherence_domains) > 1
+    ):
         return False
     for op in live_ops:
         if not _op_is_megakernel_lowerable(op, edges):
@@ -406,7 +410,7 @@ def compile_persistent_megakernel(
     cu = node.primary_cu
 
     # 1. Lift each unique kernel AIR body via the single unified emitter's output
-    lifted_by_kname: dict[str, _LiftedKernel] = {}
+    lifted_by_key: dict[tuple[str, str], _LiftedKernel] = {}
     disp_lifted: list[_LiftedKernel] = []
     max_sram = 0
     for d in dispatches:
@@ -414,16 +418,18 @@ def compile_persistent_megakernel(
         kname = str(getattr(d, "kernel_name", "") or "")
         if not air_ir or not kname or getattr(d, "host_fn", None) is not None or getattr(d, "indirect_buffer", None) is not None:
             return None
-        if kname not in lifted_by_kname:
+        lkey = (kname, air_ir)
+        if lkey not in lifted_by_key:
             try:
-                lk = _lift_kernel_ir(air_ir, getattr(d, "arg_schema", ()), f"__mfn_{len(lifted_by_kname)}_{kname}")
+                lk = _lift_kernel_ir(air_ir, getattr(d, "arg_schema", ()), f"__mfn_{len(lifted_by_key)}_{kname}")
             except ValueError:
                 return None
-            lifted_by_kname[kname] = lk
+            lifted_by_key[lkey] = lk
             max_sram = max(max_sram, lk.tg_frame_bytes)
-        lk = lifted_by_kname[kname]
+        lk = lifted_by_key[lkey]
         op_wg = int(d.threadgroup[0]) * int(d.threadgroup[1]) * int(d.threadgroup[2])
-        if lk.has_barrier and op_wg != wg_size:
+        is_gid_elem = any(sk in ("gid_u1", "gid_u2") for sk, _ in lk.sys_kinds)
+        if (not is_gid_elem) and op_wg != wg_size:
             return None
         if len(d.buffer_bindings) != len(lk.buf_llvm_tys):
             return None
@@ -542,14 +548,14 @@ def compile_persistent_megakernel(
         top_decls.append(f"@{kernel_name}_sm_cmd = internal addrspace(3) global [2 x i32] undef, align 4")
     if max_sram > 0:
         top_decls.append(f"{tg_sym} = internal addrspace(3) global [{max_sram} x i8] undef, align 16")
-    for lk in lifted_by_kname.values():
+    for lk in lifted_by_key.values():
         if lk.module_prefix.strip():
             top_decls.append(lk.module_prefix)
         top_decls.append(_rewrite_tg_refs(lk.body_ir, lk.tg_arrays, tg_sym, max_sram))
 
     # 5. Hoist dynamic allocas ONCE into megakernel entry: (reused across all ops & steps)
     max_ha_counts: dict[tuple[str, int], int] = {}
-    for lk in lifted_by_kname.values():
+    for lk in lifted_by_key.values():
         cnts: dict[tuple[str, int], int] = {}
         for sfn, al in lk.hoisted_allocas:
             cnts[(sfn, al)] = cnts.get((sfn, al), 0) + 1
@@ -714,14 +720,7 @@ def compile_persistent_megakernel(
                     call_args.append(f"{lty} %{sk}")
             call_args.extend(ha_call_args)
             call_stmt = f"  call void @{lk.helper_name}({', '.join(call_args)})\n"
-            if op_wg < wg_size:
-                call_block = (
-                    f"  %d{di}_tw = icmp ult i32 %tid, {op_wg}\n"
-                    f"  br i1 %d{di}_tw, label %d{di}_run, label %d{di}_latch\nd{di}_run:\n"
-                    f"{''.join(decomp_lines)}{call_stmt}  br label %d{di}_latch\nd{di}_latch:\n"
-                )
-            else:
-                call_block = f"{''.join(decomp_lines)}{call_stmt}  br label %d{di}_latch\nd{di}_latch:\n"
+            call_block = f"{''.join(decomp_lines)}{call_stmt}  br label %d{di}_latch\nd{di}_latch:\n"
             loop_ir = (
                 f"  br label %d{di}_hdr\nd{di}_hdr:\n"
                 f"  %d{di}_t = phi i32 [ %tg_id, %op_{di} ], [ %d{di}_tn, %d{di}_latch ]\n"

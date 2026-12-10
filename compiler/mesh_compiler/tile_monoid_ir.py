@@ -999,7 +999,7 @@ def _evaluate_candidate_plan(
     prog: TileMonoidProgram, node: NodeArch, bm: int, bn: int, bk: int, stages: int, num_subgroups: int, q_in_regs: bool, *,
     split_override: int | None = None, exec_mode: str = "mma", lowering_isa: LoweringISA,
     transducer: CodecTransducerSpec | None = None, exec_codomain_override: str | None = None,
-    use_tg_cache: bool = False,
+    use_tg_cache: bool = False, extra_regs: int = 0, max_occ_per_cu: int | None = None,
 ) -> ParetoTilePlan | None:
     cu = node.primary_cu
     mon, cnodes = prog.monoid, prog.contracts
@@ -1096,9 +1096,12 @@ def _evaluate_candidate_plan(
         if fp_contract is None: return None
         sram_b, est_regs, c_dec_ops, lut_b, vec_pub = fp_contract.sram_bytes, fp_contract.est_regs, fp_contract.decode_alu_ops, fp_contract.lut_sram_bytes, fp_contract.vec_pub
         swz_row = max(32, fp_contract.codebook_space_s * 4) if exec_mode == "codebook_space" else max(32, int(math.ceil(bk * max(ab, max(0.5, bb)))))
+    est_regs += int(extra_regs)
     if sram_b > cu.usable_sram_bytes or est_regs > cu.max_regs_per_thread: return None
     rg = max(1, cu.reg_alloc_granularity)
     active_tgs = max(1, min(cu.max_resident_tgs_per_cu, cu.usable_sram_bytes // max(1, sram_b), cu.reg_file_words // max(1, threads * math.ceil(est_regs / rg) * rg), cu.max_warps_per_cu // max(1, num_subgroups)))
+    if max_occ_per_cu is not None:
+        active_tgs = max(1, min(active_tgs, int(max_occ_per_cu)))
     sp = int(split_override) if split_override is not None else _solve_monoid_split_factor(prog, node, bm, bn, bk)
     alu_tf = max(0.1, node.alu_f32_tflops)
     sfu_tf = max(0.1, sum(d.cus_per_die * d.cu.sfu_ops_per_cycle * d.clock_ghz * 1e-3 for d in node.dies))
