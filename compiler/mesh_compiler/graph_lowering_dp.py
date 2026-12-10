@@ -2449,6 +2449,8 @@ def solve_persistent_kernel_plan(
             continue
 
         max_g_nsg = min(total_cus * max(c[4] for c in cands_i) for cands_i in op_cands)
+        if int(node.die_fabric.coherence_domains) > 1:
+            max_g_nsg = min(max_g_nsg, 8)
         g_crit: set[int] = {max(1, min(total_cus, max_g_nsg)), max_g_nsg}
         for k_cu in range(1, (max_g_nsg // total_cus) + 1):
             g_crit.add(k_cu * total_cus)

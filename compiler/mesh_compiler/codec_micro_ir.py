@@ -323,10 +323,12 @@ class _LowerBuilder:
             if lb: self.add_input(BufferSpec(lb, "f32", "lut", 64))
             self.ops.extend([LoadBitsOp(rv, dn, bw, pk, 64, signed=sg, stratum=pfx.rstrip("_")), DequantAtomOp(dv, rv, ak, lb, bias, 16 if expr.kind != AtomKind.STREAM_LUT_I8 else 4)])
             if sf != "none" or gm != "none":
-                sb, gb, sv = (f"{pfx}scale" if sf != "none" else None), (f"{pfx}gscale" if gm != "none" else None), self.next_ssa("sc")
-                if sb: self.add_input(BufferSpec(sb, sdt, "scale", sbb))
+                sc_buf: str | None = f"{pfx}scale" if sf != "none" else None
+                gb: str | None = f"{pfx}gscale" if gm != "none" else None
+                sv = self.next_ssa("sc")
+                if sc_buf: self.add_input(BufferSpec(sc_buf, sdt, "scale", sbb))
                 if gb: self.add_input(BufferSpec(gb, "f32", "global_scale", 4))
-                self.ops.append(ScaleApplyOp(sv, dv, sb, sf, sbs, gb, gm))
+                self.ops.append(ScaleApplyOp(sv, dv, sc_buf, sf, sbs, gb, gm))
                 return sv
             return dv
         if isinstance(expr, BlockSplitSum):

@@ -32,7 +32,6 @@ MEGA_BARRIER_MAX_SPINS = 12_000_000
 MEGA_CTRL_HB_IDX = 384
 MEGA_CTRL_ABORT_IDX = 416
 PTR_TAB_SLOT_BASE = 1000
-_MAX_METAL_DEVICE_BUFS = 28
 
 _ELEM_BYTES: dict[str, int] = {
     "i8": 1, "i16": 2, "half": 2, "bfloat": 2, "i32": 4, "float": 4, "i64": 8, "double": 8,
