@@ -2876,8 +2876,15 @@ def solve_persistent_kernel_plan(
                         sync_mode = "device_invalidating" if df.intra_dispatch_invalidates_remote_l2() else ("domain" if row_local else "device_coherent")
                         bar_dom_us = _persistent_barrier_us(node, max(dom_counts), cross_domain=False)
                         bar_xd_us = _persistent_barrier_us(node, G, cross_domain=True)
-                        n_step_xd_bars = (1 if in_bytes > 0 else 0) + (1 if wb_bytes > 0 else 0) + 1
                         n_interior_bars = max(0, n_op_bars - 1)
+                        has_phase3 = (wb_bytes > 0) or (out_bytes > 0)
+                        ing_bar_us = (bar_xd_us if df.intra_dispatch_invalidates_remote_l2() else bar_dom_us) if in_bytes > 0 else 0.0
+                        t_bar_common = (
+                            bar_xd_us
+                            + ing_bar_us
+                            + (bar_xd_us if has_phase3 else 0.0)
+                            + float(n_interior_bars) * (bar_dom_us if row_local else bar_xd_us)
+                        )
                         t_xd_us = _estimate_cross_domain_exchange_us(
                             xd_edges, live_ops, edges, chosen_tiles, node, active_doms,
                             in_bytes=in_bytes, domain_split_mode=dom_split, input_names=input_names,
@@ -2886,17 +2893,9 @@ def solve_persistent_kernel_plan(
                         if geom_kind == "unpinned" and ec.single_dispatch_spans_domains:
                             needs_prb = pl.mapping_kind == "hardware_probe"
                             probe_tax = (0.05 * bar_xd_us) if needs_prb else 0.0
-                            t_bar_sd = float(n_step_xd_bars) * bar_xd_us + float(n_interior_bars) * (bar_dom_us if row_local else bar_xd_us) + probe_tax
-                            cand_modes.append(("die_partitioned", True, dom_split, xd_edges, sync_mode, t_bar_sd, t_xd_us, alpha_db, needs_prb))
+                            cand_modes.append(("die_partitioned", True, dom_split, xd_edges, sync_mode, t_bar_common + probe_tax, t_xd_us, alpha_db, needs_prb))
                         elif geom_kind == "multi_dispatch" and ec.supports_independent_domain_megakernels:
-                            has_phase3 = (wb_bytes > 0) or (out_bytes > 0)
-                            t_bar_md = (
-                                bar_xd_us
-                                + (bar_dom_us if in_bytes > 0 else 0.0)
-                                + (bar_xd_us if has_phase3 else 0.0)
-                                + float(n_interior_bars) * (bar_dom_us if row_local else bar_xd_us)
-                            )
-                            cand_modes.append(("multi_dispatch_domain", True, dom_split, xd_edges, sync_mode, t_bar_md, t_xd_us, alpha_db, False))
+                            cand_modes.append(("multi_dispatch_domain", True, dom_split, xd_edges, sync_mode, t_bar_common, t_xd_us, alpha_db, False))
 
                     for exec_mode, dom_part, dom_split, xd_edges, sync_mode, t_bar_us, t_xd_us, eff_alpha, req_probe in cand_modes:
                         total_us = eff_alpha + eff_t_io + t_bar_us + t_xd_us + comp_us
