@@ -1054,7 +1054,7 @@ def _emit_row_transform_kernel(
     if out_mode == "per_row_i8":
         is_tern = q_a_max == 1
         use_rms_q = (not is_tern) and (2 <= q_a_max <= 15)
-        rms_alpha = 2.4 if q_a_max <= 3 else (3.1 if q_a_max <= 7 else 3.5)
+        rms_alpha = 2.4 if q_a_max <= 3 else (2.9 if q_a_max <= 5 else (3.1 if q_a_max <= 7 else 3.5))
         emit_o_hi = bool(emit_o_hi_if_k_hi and k_hi > 0)
         red_op = "warp_reduce_sum" if (is_tern or use_rms_q) else "warp_reduce_max"
         stat_scale_e = (

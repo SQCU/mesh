@@ -1473,7 +1473,7 @@ def parse_codec_expr(name: str, bits_per_elem: float = -1.0, basis: str = "") ->
         mods = select_ozaki_moduli(mantissa_bits=b_man, k_dim=4096, phase_bits=p_bits, hw_max_mod=255, num_moduli=m_cnt)
         if m_cnt > 0:
             m_prod_log2 = sum(math.log2(float(mj)) for mj in mods)
-            b_man = min(b_man, max(2, int(round(0.5 * (m_prod_log2 - math.log2(2.0 * math.sqrt(4096.0)))))))
+            b_man = min(b_man, max(2, int(math.floor(0.5 * (m_prod_log2 - math.log2(8.0 * math.sqrt(4096.0)))))))
         core = OzakiCrtCode(moduli=mods, phase_bits=p_bits, mantissa_bits=b_man, unsigned_intra_block=("sp" not in key), is_complex=("complex" in key))
         use_had = False
     elif (
@@ -1487,7 +1487,7 @@ def parse_codec_expr(name: str, bits_per_elem: float = -1.0, basis: str = "") ->
             raise ValueError(f"Invalid mixed-radix codec specification: {name!r}")
         ra_i, rw_i = int(rp_s), int(cp_s)
         best_rsp: RadixSpec | None = None
-        qw_qa_sched = ((2, 3), (1, 7), (1, 5), (1, 3), (1, 1)) if (ra_i == 1 and rw_i == 2) else ((1, 3), (1, 1))
+        qw_qa_sched = ((1, 5), (1, 7), (2, 3), (1, 3), (1, 1)) if (ra_i == 1 and rw_i == 2) else ((1, 3), (1, 1))
         for qw_cand, qa_cand in qw_qa_sched:
             cands_r = [
                 sp for sp in synthesize_radix_configs(q_a_max=qa_cand, q_w_max=qw_cand, hw_a_bits=8, hw_w_bits=8, k_windows=(32, 64, 128, 256, 512, 16), unsigned_intra_block=is_umr)
@@ -2177,8 +2177,10 @@ def _enumerate_single_stratum_polycodecs(
     if not is_link and nt >= 256 and kt >= 64:
         l0_atoms.append(StreamLutCode(4, 64, 1, "int8", False, scale_fmt=ScaleFmt.PER_ROW_FP32))
     if not is_link and arch.supports_mma(HwOperand.I8):
-        for n_mod, b_man in ((2, 5), (3, 9), (4, 12)):
-            l0_atoms.append(OzakiCrtCode(moduli=select_ozaki_moduli(mantissa_bits=b_man, k_dim=max(64, kt), phase_bits=1, hw_max_mod=255, num_moduli=n_mod), phase_bits=1, mantissa_bits=b_man, unsigned_intra_block=True))
+        for n_mod in (2, 3, 4):
+            oz_m = select_ozaki_moduli(mantissa_bits=11, k_dim=max(64, kt), phase_bits=1, hw_max_mod=255, num_moduli=n_mod)
+            oz_b = max(2, int(math.floor(0.5 * (sum(math.log2(float(mj)) for mj in oz_m) - math.log2(8.0 * math.sqrt(float(max(64, kt))))))))
+            l0_atoms.append(OzakiCrtCode(moduli=oz_m, phase_bits=1, mantissa_bits=oz_b, unsigned_intra_block=True))
     if not is_link and (nt == 1 or kt == 1) and tensor_moments is not None and tensor_moments.is_measured and (tensor_moments.norm_log2_span_global > 0.0 or tensor_moments.norm_log2_span_blk64 > 0.0):
         l0_atoms.extend(log_cands)
     if not is_link and nt > 1 and kt >= 64:

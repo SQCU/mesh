@@ -1697,7 +1697,7 @@ def _emit_row_quant_or_fwht_tail(
         col_off = outlier_split_k
         k_span = max(1, cols - col_off)
         use_rms_q = bool(do_qi8 and 2 <= q_a_max <= 15)
-        rms_alpha = 2.4 if q_a_max <= 3 else (3.1 if q_a_max <= 7 else 3.5)
+        rms_alpha = 2.4 if q_a_max <= 3 else (2.9 if q_a_max <= 5 else (3.1 if q_a_max <= 7 else 3.5))
         ep_fn = (lambda blk, p: _eval_pair(blk, p, unguarded=True)) if col_off > 0 else _eval_pair
         sfx_tg = f"{tg_pfx}_o" if col_off > 0 else tg_pfx
         sm_mx = em.add_tg_array(f"{sfx_tg}_mx", nsg, "float") if nsg > 1 else ""
