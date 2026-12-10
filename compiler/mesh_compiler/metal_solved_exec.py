@@ -1272,7 +1272,6 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                         writeback_pairs=self._layout_writeback_pairs,
                     )
                 if kplan is not None:
-                    from .algebra import ContractOp
                     from .solver_dispatch import EMITTERS
                     tile_by_op = {oid: (bm, bn, bk) for oid, bm, bn, bk in kplan.op_tile_shapes}
                     mega_dispatches: list[_MetalKernelDispatch] = []
@@ -1302,7 +1301,7 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                             (wg_mismatch or tile_mismatch)
                             and op_m.plan is not None
                             and op_m.tile_program is not None
-                            and isinstance(op_m.tile_program.op, ContractOp)
+                            and not is_transfer_solved_op(op_m)
                             and not any(getattr(d_i, "gen_buffer_bindings", ()) for d_i in cur_ds)
                         ):
                             new_pl = replace(
@@ -1315,7 +1314,9 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                             try:
                                 r_art = EMITTERS[op_m.lowering_isa](op_m.tile_program, new_pl, self.node_arch)
                                 r_pmap: dict[str, Any] = {kn: None for kn in r_art.kernel_names}
-                                cur_ds = _build_contract_dispatches(op_m, r_art, op_m.tile_program, r_pmap, self._mega_dispatch_ctx)
+                                cur_ds = _APPLE_DISPATCH_BUILDERS.get(op_m.lowering_isa, _build_contract_dispatches)(
+                                    op_m, r_art, op_m.tile_program, r_pmap, self._mega_dispatch_ctx
+                                )
                             except Exception:
                                 mega_ok = False
                                 break
