@@ -467,7 +467,7 @@ def compile_persistent_megakernel(
         and ("gid_u1" not in [sk for sk, _ in lk.sys_kinds])
         and ("gid_u2" not in [sk for sk, _ in lk.sys_kinds])
         and (max(1, int(d.grid[0])) * max(1, int(d.grid[1])) * max(1, int(d.grid[2])) > n_tgs)
-        and (256 + 32 * di < 4096)
+        and (512 + 32 * di < 4096)
         for di, (d, lk) in enumerate(zip(dispatches, disp_lifted))
     )
     if max_sram + (8 if n_tgs == 1 else 0) + (16 if any_worksteal else 0) > int(cu.usable_sram_bytes):
@@ -788,10 +788,10 @@ def compile_persistent_megakernel(
             call_args.extend(ha_call_args)
             call_stmt = f"  call void @{lk.helper_name}({', '.join(call_args)})\n"
             call_block = f"{''.join(decomp_lines)}{call_stmt}  br label %d{di}_latch\nd{di}_latch:\n"
-            use_ws = (n_tgs > 1) and (n_tiles > n_tgs) and (256 + 32 * di < 4096)
+            use_ws = (n_tgs > 1) and (n_tiles > n_tgs) and (512 + 32 * di < 4096)
             if use_ws:
                 wptr = f"%p_wctr_{di}"
-                entry_ir.insert(-1, f"  {wptr} = getelementptr inbounds i32, i32 addrspace(1)* %CTRL, i64 {256 + 32 * di}\n")
+                entry_ir.insert(-1, f"  {wptr} = getelementptr inbounds i32, i32 addrspace(1)* %CTRL, i64 {512 + 32 * di}\n")
                 pending_wctrs.append(wptr)
                 loop_ir = (
                     f"  br label %d{di}_hdr\nd{di}_hdr:\n"
@@ -801,10 +801,11 @@ def compile_persistent_megakernel(
                     f"  br label %d{di}_bcast\nd{di}_bcast:\n"
                     f"  call void @air.wg.barrier(i32 2, i32 1) #15\n"
                     f"  %d{di}_t = load i32, i32 addrspace(3)* %p_wtile, align 4\n"
+                    f"  call void @air.wg.barrier(i32 2, i32 1) #15\n"
                     f"  %d{di}_ok = icmp ult i32 %d{di}_t, {n_tiles}\n"
                     f"  br i1 %d{di}_ok, label %d{di}_body, label %d{di}_done\nd{di}_body:\n"
                     f"{call_block}"
-                    f"  call void @air.wg.barrier(i32 2, i32 1) #15\n  br label %d{di}_hdr\n"
+                    f"  br label %d{di}_hdr\n"
                 )
             else:
                 loop_ir = (
