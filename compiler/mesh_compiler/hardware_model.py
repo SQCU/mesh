@@ -196,9 +196,6 @@ class TGPlacementLaw:
             return tuple(counts)
         if self.mapping_kind == "hardware_probe":
             b = max(1, int(self.block_tgs))
-            if g <= b:
-                counts[0] = g
-                return tuple(counts)
             cyc = self.cycle if self.cycle else tuple(range(doms))
             clen = len(cyc)
             ph = int(self.phase_blocks) % clen

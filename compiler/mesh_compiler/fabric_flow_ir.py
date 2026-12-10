@@ -156,8 +156,10 @@ def adjoint_collective_op(op_kind: str, *, root_rank: int | None = None, scan_di
 def _resolve_fabric_dma_caps(fabric: "InterconnectFabric", dma_caps: Optional[DmaDriverCaps] = None) -> DmaDriverCaps:
     return DmaDriverCaps.resolve(dma_caps, fabric=fabric)
 
-def _ep(lk: InterconnectLink, use_dev: bool, is_dst: bool = False) -> Any:
-    n, d = (lk.dst_node, lk.dst_device) if is_dst else (lk.src_node, lk.src_device)
+def _ep(lk: InterconnectLink, use_dev: bool, is_dst: bool = False, use_dom: bool = False) -> Any:
+    n, d, dom = (lk.dst_node, lk.dst_device, lk.dst_domain) if is_dst else (lk.src_node, lk.src_device, lk.src_domain)
+    if use_dom:
+        return (int(n), int(d), int(dom))
     return (int(n), int(d)) if use_dev else int(n)
 
 @dataclass(frozen=True)
@@ -389,13 +391,26 @@ class InterconnectFabric:
 
     def max_flow_paths(self, src_nodes: Sequence[Any], dst_nodes: Sequence[Any], *, max_hops: int = 4, forbidden_nodes: frozenset[Any] = frozenset(), include_intra_node: bool = False) -> tuple[tuple[tuple[InterconnectLink, ...], float], ...]:
         """Exact Edmonds-Karp max-flow with residual back-edges and flow-path decomposition."""
-        sset = {(int(n[0]), int(n[1])) for n in src_nodes} if include_intra_node else {int(n) for n in src_nodes}
-        dset = {(int(n[0]), int(n[1])) for n in dst_nodes} if include_intra_node else {int(n) for n in dst_nodes}
+        use_dom = bool(include_intra_node and any(
+            isinstance(x, Placement) or (isinstance(x, (tuple, list)) and len(x) >= 3)
+            for x in (*src_nodes, *dst_nodes, *forbidden_nodes)
+        ))
+        def _norm_ep(x: Any) -> Any:
+            if not include_intra_node:
+                return int(x.node_id) if isinstance(x, Placement) else int(x)
+            if isinstance(x, Placement):
+                return (int(x.node_id), int(x.device_id), int(x.domain_id)) if use_dom else (int(x.node_id), int(x.device_id))
+            if use_dom:
+                return (int(x[0]), int(x[1]), int(x[2]) if len(x) >= 3 else 0)
+            return (int(x[0]), int(x[1]))
+        sset = {_norm_ep(n) for n in src_nodes}
+        dset = {_norm_ep(n) for n in dst_nodes}
+        forb_set = frozenset(_norm_ep(n) for n in forbidden_nodes)
         if not sset or not dset or (sset & dset): return ()
         cand = list(self.links) if include_intra_node else [lk for lk in self.links if not lk.is_intra_node]
         m = len(cand); to_ep: list[Any] = [None] * (2 * m); rcap: list[float] = [0.0] * (2 * m); adj: dict[Any, list[int]] = {}
         for i, lk in enumerate(cand):
-            u, v = _ep(lk, include_intra_node, False), _ep(lk, include_intra_node, True)
+            u, v = _ep(lk, include_intra_node, False, use_dom), _ep(lk, include_intra_node, True, use_dom)
             to_ep[2 * i], to_ep[2 * i + 1], rcap[2 * i] = v, u, float(lk.effective_bw_gbs())
             adj.setdefault(u, []).append(2 * i); adj.setdefault(v, []).append(2 * i + 1)
         def _bfs(a_map: dict[Any, list[int]], cap: list[float], nxt: Any, key_fn: Any, forb: frozenset[Any]) -> tuple[list[int], float] | None:
@@ -413,13 +428,13 @@ class InterconnectFabric:
             cur, bn, used = found, float("inf"), []
             while cur not in sset: pu, ei = par[cur]; used.append(ei); bn = min(bn, cap[ei]); cur = pu
             return used, bn
-        while (aug := _bfs(adj, rcap, to_ep.__getitem__, lambda k: (-rcap[k], cand[k >> 1].latency_us), forbidden_nodes)) is not None:
+        while (aug := _bfs(adj, rcap, to_ep.__getitem__, lambda k: (-rcap[k], cand[k >> 1].latency_us), forb_set)) is not None:
             for ei in aug[0]: rcap[ei] -= aug[1]; rcap[ei ^ 1] += aug[1]
         f_rem, f_adj = [rcap[2 * i + 1] for i in range(m)], {}
         for i, lk in enumerate(cand):
-            if f_rem[i] > 1e-6: f_adj.setdefault(_ep(lk, include_intra_node, False), []).append(i)
+            if f_rem[i] > 1e-6: f_adj.setdefault(_ep(lk, include_intra_node, False, use_dom), []).append(i)
         res: list[tuple[tuple[InterconnectLink, ...], float]] = []
-        while (dec := _bfs(f_adj, f_rem, lambda li: _ep(cand[li], include_intra_node, True), lambda k: (-f_rem[k], cand[k].latency_us), frozenset())) is not None:
+        while (dec := _bfs(f_adj, f_rem, lambda li: _ep(cand[li], include_intra_node, True, use_dom), lambda k: (-f_rem[k], cand[k].latency_us), frozenset())) is not None:
             for li in dec[0]: f_rem[li] -= dec[1]
             res.append((tuple(cand[i] for i in reversed(dec[0])), dec[1]))
         return tuple(sorted(res, key=lambda x: (len(x[0]), -x[1])))

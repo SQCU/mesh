@@ -253,6 +253,7 @@ struct MeshMetalGraph {
     std::vector<BufBind> mega_bufs;
     __strong id<MTLBuffer> mega_ctrl_buf;
     std::vector<__strong id<MTLBuffer>> mega_retired_ctrl_bufs;
+    bool mega_ctrl_dirty = false;
     __strong id<MTLBuffer> mega_ptr_table_buf;
     std::atomic<uint32_t> *mega_ctrl_ptr;
     __strong id mega_atab;
@@ -614,7 +615,8 @@ static void mega_drain_parked(MeshMetalGraph *g) {
     if (!g->mega_live) return;
     g->mega_ctrl_ptr[0].store(0xFFFFFFFFu, std::memory_order_release);
     uint32_t target = g->mega_cb_epoch;
-    (void)wait_atomic_ge_bounded(&g->mega_ctrl_ptr[192], target, 5000, &g->mega_ctrl_ptr[416]);
+    bool drained = wait_atomic_ge_bounded(&g->mega_ctrl_ptr[192], target, 5000, &g->mega_ctrl_ptr[416]);
+    if (!drained) g->mega_ctrl_dirty = true;
     g->mega_live = false;
     release_active_resident_if_self(g);
 }
@@ -630,12 +632,13 @@ static void mega_arm_fresh(MeshMetalGraph *g) {
         }
         g->mega_live = false;
     }
-    if (!prev_drained) {
+    if (!prev_drained || g->mega_ctrl_dirty) {
         id<MTLBuffer> fresh_ctrl = [g->dev newBufferWithLength:16384 options:MTLResourceStorageModeShared];
         if (!fresh_ctrl) return;
         g->mega_retired_ctrl_bufs.push_back(g->mega_ctrl_buf);
         g->mega_ctrl_buf = fresh_ctrl;
         g->mega_ctrl_ptr = reinterpret_cast<std::atomic<uint32_t> *>(fresh_ctrl.contents);
+        g->mega_ctrl_dirty = false;
         if (@available(macOS 26.0, *)) {
             if (g->rset4) {
                 [(id<MTLResidencySet>)g->rset4 addAllocation:fresh_ctrl];
