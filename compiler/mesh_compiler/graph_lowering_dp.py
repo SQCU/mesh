@@ -2474,7 +2474,13 @@ def solve_persistent_kernel_plan(
                     cu_slots0 = max(1, math.ceil(n_tiles / total_cus) * total_cus)
                     we0 = min(1.0, n_tiles / float(total_cus)) if n_tiles < total_cus else (n_tiles / float(cu_slots0))
                     we_g = we0 if n_tiles <= G else (we0 * min(1.0, float(G) / float(total_cus)))
-                    adj_us = eff_body * (we0 / max(1e-3, we_g))
+                    ws_ov_us = (
+                        ((2.0 * float(cu.barrier_latency_cycles) + 4.0) / (max(0.5, float(cu.clock_ghz)) * 1e3))
+                        * float(math.ceil(n_tiles / float(G)))
+                        if (n_tiles > G and G > 1)
+                        else 0.0
+                    )
+                    adj_us = eff_body * (we0 / max(1e-3, we_g)) + ws_ov_us
                     tie_k = (safe_occ, -sram_b, bm)
                     if adj_us < best_op_us - 1e-3 * max(1.0, best_op_us) or (
                         abs(adj_us - best_op_us) <= 1e-3 * max(1.0, best_op_us) and tie_k > best_tie
@@ -2755,10 +2761,14 @@ def compile_to_solved_tile_graph(
                 scale_edge_of[base_edge] = se
                 st_core = st.codec.unwrap_transforms().core
                 if isinstance(st_core, OzakiCrtCode):
-                    from .ozaki_cyclotomic import ozaki_scale_elements
-                    is_cplx_oz = bool(st_core.is_complex and int(st_core.active_phase_channels) > 1)
-                    eff_k_sc = max(1, s_cols // int(st_core.active_phase_channels)) if is_cplx_oz else s_cols
-                    n_sc_el = ozaki_scale_elements(s_rows, eff_k_sc, int(st_core.block_size), bool(st_core.unsigned_intra_block and not is_cplx_oz))
+                    from . import ozaki_cyclotomic as _ozc
+                    _oz_se = getattr(_ozc, "ozaki_scale_elements", None)
+                    if callable(_oz_se):
+                        is_cplx_oz = bool(st_core.is_complex and int(st_core.active_phase_channels) > 1)
+                        eff_k_sc = max(1, s_cols // int(st_core.active_phase_channels)) if is_cplx_oz else s_cols
+                        n_sc_el = int(_oz_se(s_rows, eff_k_sc, int(st_core.block_size), bool(st_core.unsigned_intra_block and not is_cplx_oz)))
+                    else:
+                        n_sc_el = (3 if bool(st_core.unsigned_intra_block) else 2) * s_rows
                     _reg_edge(se, (n_sc_el,), n_sc_el, STD_F32_STATE, prod_id, pus)
                 else:
                     _reg_edge(se, (2 * s_rows,), 2 * s_rows, STD_F32_STATE, prod_id, pus)
