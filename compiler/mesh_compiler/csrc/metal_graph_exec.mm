@@ -621,7 +621,7 @@ static void mega_drain_parked(MeshMetalGraph *g) {
     release_active_resident_if_self(g);
 }
 
-static void mega_arm_fresh(MeshMetalGraph *g) {
+static bool mega_arm_fresh(MeshMetalGraph *g) {
     claim_active_resident(g);
     bool prev_drained = true;
     if (g->mega_live) {
@@ -634,7 +634,10 @@ static void mega_arm_fresh(MeshMetalGraph *g) {
     }
     if (!prev_drained || g->mega_ctrl_dirty) {
         id<MTLBuffer> fresh_ctrl = [g->dev newBufferWithLength:16384 options:MTLResourceStorageModeShared];
-        if (!fresh_ctrl) return;
+        if (!fresh_ctrl) {
+            g->mega_ctrl_dirty = true;
+            return false;
+        }
         g->mega_retired_ctrl_bufs.push_back(g->mega_ctrl_buf);
         g->mega_ctrl_buf = fresh_ctrl;
         g->mega_ctrl_ptr = reinterpret_cast<std::atomic<uint32_t> *>(fresh_ctrl.contents);
@@ -671,11 +674,12 @@ static void mega_arm_fresh(MeshMetalGraph *g) {
         [cb endCommandBuffer];
         [q commit:&cb count:1];
     }
+    return true;
 }
 
 static inline uint32_t mega_ring_step(MeshMetalGraph *g, int slot_val) {
     if (!g->mega_live || g->mega_ctrl_ptr[192].load(std::memory_order_acquire) >= g->mega_cb_epoch) {
-        mega_arm_fresh(g);
+        if (!mega_arm_fresh(g)) return 0u;
     }
     uint32_t seq = ++g->mega_seq;
     g->mega_ctrl_ptr[256u + (seq & 63u)].store(static_cast<uint32_t>(slot_val), std::memory_order_relaxed);
@@ -719,10 +723,11 @@ static int mega_wait_impl(MeshMetalGraph *g, uint32_t seq, int g_slot) {
                 if (pr.first > done_so_far) replay_slots.push_back(pr.second);
             }
             g->mega_inflight.clear();
-            mega_arm_fresh(g);
+            if (!mega_arm_fresh(g)) return -6;
             uint32_t new_last = 0;
             for (int sl : replay_slots) {
                 new_last = mega_ring_step(g, sl);
+                if (new_last == 0u) return -6;
                 g->mega_inflight.push_back({new_last, sl});
             }
             if (replay_slots.empty()) return 0;
@@ -760,6 +765,7 @@ static int mega_submit_with_inputs_impl(
         }
     }
     uint32_t seq = mega_ring_step(g, g_slot);
+    if (seq == 0u) return -6;
     g->mega_inflight.push_back({seq, g_slot});
     g->slot_seq[g_slot] = seq;
     MeshMetalTimestampHandle *th = g->slot_handles[g_slot];
@@ -786,6 +792,7 @@ static int mega_run_sync_impl(
         }
     }
     uint32_t seq = mega_ring_step(g, slot_val);
+    if (seq == 0u) return -6;
     const auto t0 = std::chrono::steady_clock::now();
     const int64_t timeout_ms = mesh_wait_timeout_ms();
     uint32_t spins = 0;
@@ -806,8 +813,9 @@ static int mega_run_sync_impl(
                 g->mega_live = false;
                 return -5;
             }
-            mega_arm_fresh(g);
+            if (!mega_arm_fresh(g)) return -6;
             seq = mega_ring_step(g, slot_val);
+            if (seq == 0u) return -6;
         }
         if ((++spins & 4095u) == 0u) {
             const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(

@@ -439,13 +439,13 @@ class InterconnectFabric:
             res.append((tuple(cand[i] for i in reversed(dec[0])), dec[1]))
         return tuple(sorted(res, key=lambda x: (len(x[0]), -x[1])))
 
-    def to_topology_graph(self, node_ids: Sequence[int] | None = None, *, include_intra_node: bool = False) -> TopologyGraph:
+    def to_topology_graph(self, node_ids: Sequence[int] | None = None, *, include_intra_node: bool = False, include_domains: bool = False) -> TopologyGraph:
         grp: dict[tuple[Any, Any], list[InterconnectLink]] = {}
         disc = list(dict.fromkeys(int(n) for n in node_ids)) if (not include_intra_node and node_ids is not None) else []
         seen = set(disc)
         for lk in self.links:
             if not include_intra_node and lk.is_intra_node: continue
-            u, v = _ep(lk, include_intra_node, False), _ep(lk, include_intra_node, True)
+            u, v = _ep(lk, include_intra_node, False, include_domains), _ep(lk, include_intra_node, True, include_domains)
             if u == v: continue
             for pt in (u, v):
                 if pt not in seen: seen.add(pt); disc.append(pt)
@@ -904,10 +904,11 @@ def _build_stage_flow_slices(
 ) -> tuple[StageFlowSlice, ...]:
     """Lower exact Edmonds-Karp ``fabric.max_flow_paths`` decomposition into deterministic ``StageFlowSlice``s."""
     if not flow_pairs or shard_pages <= 0: return ()
+    use_dom = bool(use_dev and p_eps and isinstance(p_eps[0], (tuple, list)) and len(p_eps[0]) >= 3)
     ep_to_rank, dir_links, all_eps = {ep: r for r, ep in enumerate(p_eps)}, {}, set()
     for lk in fabric.links:
         if use_dev or not lk.is_intra_node:
-            u, v = _ep(lk, use_dev, False), _ep(lk, use_dev, True)
+            u, v = _ep(lk, use_dev, False, use_dom), _ep(lk, use_dev, True, use_dom)
             all_eps |= {u, v}
             dir_links.setdefault((u, v), []).append(lk)
     non_part_eps = frozenset(all_eps - frozenset(p_eps))
@@ -925,8 +926,8 @@ def _build_stage_flow_slices(
             sel = [x for x in raw if len(x[0]) == min(len(p) for p, _ in raw)] if multipath == 0 else list(raw)
             parsed_paths: list[tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...], float]] = []
             for pth, bw in sel:
-                p_r = (sr, *(ep_to_rank[v] for lk in pth if (v := _ep(lk, use_dev, True)) in ep_to_rank))
-                c_i = tuple(link_cable_idx[(_ep(lk, use_dev, False), _ep(lk, use_dev, True), lk.link_id)] for lk in pth)
+                p_r = (sr, *(ep_to_rank[v] for lk in pth if (v := _ep(lk, use_dev, True, use_dom)) in ep_to_rank))
+                c_i = tuple(link_cable_idx[(_ep(lk, use_dev, False, use_dom), _ep(lk, use_dev, True, use_dom), lk.link_id)] for lk in pth)
                 r_nids = tuple(int(lk.dst_node) for lk in pth[:-1])
                 parsed_paths.append((p_r, c_i, r_nids, float(bw)))
             path_cache[ck] = parsed_paths
@@ -1021,11 +1022,15 @@ def solve_collective_execution_plan(
     comp_us, min_fq = max(0.0, float(producer_compute_us)) or (bn_c if producer_k > 0 and bn_c > 0.0 else 0.0), max((max(1, int(a.fwht_quantum)) for a in p_arches), default=64)
     my_arch = arches.get(pn[my_r]); my_df = my_arch.die_fabric if my_arch is not None else DieFabricCaps()
     stage_sync = solve_inter_die_overlap(my_arch, t_comp_us=comp_us, cross_die_bytes=float(tot_in_b), grid_tgs=max(1, int(grid_row)), spans_domains=True) if my_arch is not None else InterDieSyncContract()
-    use_dev = len(set(pn)) < ws
-    p_eps: list[Any] = [(int(p.node_id), int(p.device_id)) for p in participants] if use_dev else list(pn)
+    use_dom = len({(int(p.node_id), int(p.device_id)) for p in participants}) < ws
+    use_dev = use_dom or (len(set(pn)) < ws)
+    p_eps: list[Any] = (
+        [(int(p.node_id), int(p.device_id), int(p.domain_id)) for p in participants] if use_dom
+        else ([(int(p.node_id), int(p.device_id)) for p in participants] if use_dev else list(pn))
+    )
     dir_bw: dict[tuple[Any, Any], float] = {}; all_fab_eps: set[Any] = set()
     for lk in fabric.links:
-        if use_dev or not lk.is_intra_node: u, v = _ep(lk, use_dev, False), _ep(lk, use_dev, True); all_fab_eps |= {u, v}; dir_bw[(u, v)] = dir_bw.get((u, v), 0.0) + float(lk.effective_bw_gbs())
+        if use_dev or not lk.is_intra_node: u, v = _ep(lk, use_dev, False, use_dom), _ep(lk, use_dev, True, use_dom); all_fab_eps |= {u, v}; dir_bw[(u, v)] = dir_bw.get((u, v), 0.0) + float(lk.effective_bw_gbs())
     fcache: dict[tuple[tuple[Any, ...], tuple[Any, ...]], float] = {}
     lscache: dict[tuple[int, tuple[int, ...]], CrossingLinkSummary] = {}
     def _cflow(sa: Sequence[Any], sb: Sequence[Any]) -> float:
@@ -1036,7 +1041,7 @@ def solve_collective_execution_plan(
             fcache[(ka, kb)] = sum(bw for _, bw in ps)
         return fcache[(ka, kb)]
     _flow = lambda nu, nv: 0.0 if nu == nv else _cflow((nu,), (nv,))
-    topo = fabric.to_topology_graph(include_intra_node=True) if use_dev else fabric.to_topology_graph(pn)
+    topo = fabric.to_topology_graph(include_intra_node=True, include_domains=use_dom) if use_dev else fabric.to_topology_graph(pn)
     def _ep_arch(ep: Any) -> NodeArch:
         k = ep[0] if use_dev else ep
         if k in arches: return arches[k]

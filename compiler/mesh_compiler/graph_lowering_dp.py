@@ -2408,6 +2408,7 @@ def _can_row_partition_across_domains(
     chosen_tiles: Sequence[tuple[str, int, int, int]],
     active_doms: int,
     line_bytes: int,
+    writeback_pairs: Sequence[tuple[str, str, int]] = (),
 ) -> bool:
     if active_doms <= 1:
         return True
@@ -2465,6 +2466,9 @@ def _can_row_partition_across_domains(
             if e is not None and int(e.nbytes) > 0:
                 if (int(e.nbytes) % (active_doms * lb)) != 0:
                     return False
+    for _s, _d, sz in writeback_pairs:
+        if int(sz) > 0 and (int(sz) % (active_doms * lb)) != 0:
+            return False
     return True
 
 
@@ -2769,6 +2773,7 @@ def solve_persistent_kernel_plan(
                 else:
                     row_local = _can_row_partition_across_domains(
                         live_ops, edges, chosen_tiles, active_doms, int(df.coherence_line_bytes),
+                        writeback_pairs=writeback_pairs,
                     )
                     if prefer_row_local and not row_local:
                         continue

@@ -143,7 +143,8 @@ class TGPlacementLaw:
         if self.mapping_kind == "hardware_probe":
             b = max(1, int(self.block_tgs))
             if int(grid_tgs) <= b:
-                return 0
+                cyc = self.cycle if self.cycle else tuple(range(doms))
+                return int(cyc[int(self.phase_blocks) % len(cyc)]) % doms
             return -1
         if self.mapping_kind == "contiguous":
             chunk = max(1, (max(1, int(grid_tgs)) + doms - 1) // doms)
