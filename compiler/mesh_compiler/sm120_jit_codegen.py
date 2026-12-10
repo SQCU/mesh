@@ -882,7 +882,8 @@ def _resolve_row_output_repr(
     has_fwht = any(op.kind in ("fwht64", "ifwht64") for op in ep_ops)
     quant_mode = (
         "i8" if (any(op.kind == "quant_i8" for op in ep_ops) or out_atom is TensorAtom.INT8_SYM or ra > 1 or qa < 127 or k_hi > 0 or scale_mode == "per_row")
-        else ("fp8" if (any(op.kind == "quant_fp8" for op in ep_ops) or out_atom is TensorAtom.FP8_E4M3) else "none")
+        else ("fp8" if (any(op.kind == "quant_fp8" for op in ep_ops) or out_atom is TensorAtom.FP8_E4M3)
+        else ("nvfp4" if (any(op.kind == "quant_fp4" for op in ep_ops) or out_atom is TensorAtom.NVFP4_E2M1) else "none"))
     )
     if (ra > 1 or k_hi > 0) and scale_mode != "per_row":
         scale_mode = "per_row"
@@ -924,19 +925,17 @@ def _emit_row_transform_kernel(
     dst_basis = str(meta.get("dst_basis", st_pd.get("dst_basis", "identity"))).strip().lower()
     eff_src_cod = _norm_repr_codomain(src_cod if src_cod is not None else meta.get("src_codomain", st_pd.get("src_codomain", "bf16")))
     out_atom = prog.epilogue.out_type.primary_atom if prog.epilogue.out_type else (prog.inputs[0].primary_atom if prog.inputs else TensorAtom.BF16)
-    default_dst = _norm_repr_codomain(meta.get("dst_codomain", st_pd.get("dst_codomain", "bf16"))) if is_rc else ("i8" if out_atom is TensorAtom.INT8_SYM else ("fp8" if out_atom is TensorAtom.FP8_E4M3 else ("bf16" if _atom_is_bf16(out_atom) else "f32")))
+    default_dst = _norm_repr_codomain(meta.get("dst_codomain", st_pd.get("dst_codomain", "bf16"))) if is_rc else ("i8" if out_atom is TensorAtom.INT8_SYM else ("fp8" if out_atom is TensorAtom.FP8_E4M3 else ("nvfp4" if out_atom is TensorAtom.NVFP4_E2M1 else ("bf16" if _atom_is_bf16(out_atom) else "f32"))))
     eff_dst_cod = _norm_repr_codomain(dst_cod) if dst_cod is not None else default_dst
     scale_mode, (ra, ba), q_a_max, k_hi, ep_fwht, quant_mode = _resolve_row_output_repr(
-        prog, ep_ops, out_atom=(TensorAtom.INT8_SYM if eff_dst_cod == "i8" else (TensorAtom.FP8_E4M3 if eff_dst_cod == "fp8" else out_atom)),
+        prog, ep_ops, out_atom=(TensorAtom.INT8_SYM if eff_dst_cod == "i8" else (TensorAtom.FP8_E4M3 if eff_dst_cod == "fp8" else (TensorAtom.NVFP4_E2M1 if eff_dst_cod == "nvfp4" else out_atom))),
         emitter="_emit_row_transform_kernel",
     )
     if not is_rc:
-        if quant_mode == "i8":
-            eff_dst_cod = "i8"
-        elif quant_mode == "fp8":
-            eff_dst_cod = "fp8"
+        if quant_mode in ("i8", "fp8", "nvfp4"):
+            eff_dst_cod = quant_mode
     has_fwht = bool(ep_fwht or (is_rc and (bool(meta.get("emit_fwht64", False)) or ((src_basis != dst_basis) and ("fwht" in src_basis or "fwht" in dst_basis)))))
-    scalar_eps = tuple(op for op in ep_ops if op.kind not in ("fwht64", "ifwht64", "quant_i8", "quant_fp8"))
+    scalar_eps = tuple(op for op in ep_ops if op.kind not in ("fwht64", "ifwht64", "quant_i8", "quant_fp8", "quant_fp4"))
     rad_mask = int(meta.get("rad_sign_mask", st_pd.get("rad_sign_mask", resolve_canonical_epilogue(prog).rad_sign_mask)) or resolve_canonical_epilogue(prog).rad_sign_mask) & ((1 << 64) - 1)
     src_scale_mode = str(meta.get("src_scale_mode", st_pd.get("src_scale_mode", "")) or "").strip().lower() if is_rc else ""
     src_pr_i8 = is_rc and eff_src_cod == "i8" and src_scale_mode == "per_row"
@@ -1381,7 +1380,7 @@ def _emit_pointwise_kernel(
     in_atom = prog.inputs[0].primary_atom if prog.inputs else TensorAtom.BF16
     out_atom = prog.epilogue.out_type.primary_atom if prog.epilogue.out_type else in_atom
     scale_mode, _, _, _, has_fwht64, quant_mode = _resolve_row_output_repr(prog, ep_ops, out_atom=out_atom, emitter="_emit_pointwise_kernel")
-    scalar_eps = tuple(op for op in ep_ops if op.kind not in ("fwht64", "ifwht64", "quant_i8", "quant_fp8"))
+    scalar_eps = tuple(op for op in ep_ops if op.kind not in ("fwht64", "ifwht64", "quant_i8", "quant_fp8", "quant_fp4"))
     in_bf16, o_bf16 = _atom_is_bf16(in_atom), (quant_mode == "none") and _atom_is_bf16(out_atom)
     in_ty, o_ty = _c_elem_type(in_bf16), _c_elem_type(o_bf16)
     y_mod = max(0, int(pw_op.broadcast_mod or meta.get("y_mod", 0)))

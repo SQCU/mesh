@@ -230,14 +230,22 @@ def _emit_tc_raw_b_cp_async(*, smem_braw_v4: int, raw_v4: int, threads: int, raw
     ]
 
 
-def _emit_tc_codec_b_unpack(*, bn: int, total_warps: int, dec_fn: str, call_args: str, row_v4: int, swz_fn: str, bk_sub: int = 1, nkb_expr: str = "", target_mxfp8: bool = False, k_per_stage: int = 2, indent: str = "            ") -> list[str]:
+def _emit_tc_codec_b_unpack(*, bn: int, total_warps: int, dec_fn: str, call_args: str, row_v4: int, swz_fn: str, bk_sub: int = 1, nkb_expr: str = "", target_mxfp8: bool = False, k_per_stage: int = 2, uniform_scale_expr: str = "", indent: str = "            ") -> list[str]:
     def _store_lines(kb_e: str, sub_ind: str) -> list[str]:
         if target_mxfp8:
             c16_e = f"(({kb_e}) * 4 + (lane >> 3))" if kb_e else "(lane >> 3)"
             ks_e = f"(({kb_e}) * 2 + (lane >> 4))" if kb_e else "(lane >> 4)"
+            if uniform_scale_expr:
+                sc_lines = [
+                    f"{sub_ind}const uint32_t sc_u = __float_as_uint(fmaxf(fabsf({uniform_scale_expr}) * _lut_amax_inv448, 1.17549435e-38f)), exp_u = min(254U, max(1U, ((sc_u + 0x007FFFFFU) >> 23U) & 0xFFU));",
+                ]
+            else:
+                sc_lines = [
+                    f"{sub_ind}float m32 = fmaxf(fabsf(w0), fabsf(w1)); m32 = fmaxf(m32, __shfl_xor_sync(0xFFFFFFFFU, m32, 8)); m32 = fmaxf(m32, __shfl_xor_sync(0xFFFFFFFFU, m32, 4)); m32 = fmaxf(m32, __shfl_xor_sync(0xFFFFFFFFU, m32, 2)); m32 = fmaxf(m32, __shfl_xor_sync(0xFFFFFFFFU, m32, 1));",
+                    f"{sub_ind}const uint32_t sc_u = __float_as_uint(fmaxf(m32 * (1.0f / 448.0f), 1.17549435e-38f)), exp_u = min(254U, max(1U, ((sc_u + 0x007FFFFFU) >> 23U) & 0xFFU));",
+                ]
             return [
-                f"{sub_ind}float m32 = fmaxf(fabsf(w0), fabsf(w1)); m32 = fmaxf(m32, __shfl_xor_sync(0xFFFFFFFFU, m32, 8)); m32 = fmaxf(m32, __shfl_xor_sync(0xFFFFFFFFU, m32, 4)); m32 = fmaxf(m32, __shfl_xor_sync(0xFFFFFFFFU, m32, 2)); m32 = fmaxf(m32, __shfl_xor_sync(0xFFFFFFFFU, m32, 1));",
-                f"{sub_ind}const uint32_t sc_u = __float_as_uint(fmaxf(m32 * (1.0f / 448.0f), 1.17549435e-38f)), exp_u = min(254U, max(1U, ((sc_u + 0x007FFFFFU) >> 23U) & 0xFFU));",
+                *sc_lines,
                 f"{sub_ind}const float inv_s = __uint_as_float((254U - exp_u) << 23U);",
                 f"{sub_ind}reinterpret_cast<uint16_t*>(sB + r * {row_v4} + {swz_fn}(r, {c16_e}))[lane & 7] = sm120_pack_e4m3x2(w0 * inv_s, w1 * inv_s);",
                 f"{sub_ind}if ((lane & 15) == 0) sSFB[r * {k_per_stage} + {ks_e}] = exp_u;",
@@ -245,16 +253,17 @@ def _emit_tc_codec_b_unpack(*, bn: int, total_warps: int, dec_fn: str, call_args
         c16_e = f"(({kb_e}) * 64 + (lane << 1)) >> 3" if kb_e else "(lane << 1) >> 3"
         return [f"{sub_ind}reinterpret_cast<uint32_t*>(sB + r * {row_v4} + {swz_fn}(r, {c16_e}))[lane & 3] = pack_bf16x2(w0, w1);"]
 
+    unr = f"{indent}#pragma unroll\n" if ((bn // max(1, total_warps)) <= 4 and not target_mxfp8) else ""
     if bk_sub <= 1:
         return [
-            f"{indent}#pragma unroll\n{indent}for (int r = wid; r < {bn}; r += {total_warps}) {{",
+            f"{unr}{indent}for (int r = wid; r < {bn}; r += {total_warps}) {{",
             f"{indent}    int n_row = bn0 + r; float w0 = 0.0f, w1 = 0.0f; if (n_row < N) {dec_fn}({call_args}, lane, w0, w1);",
             *_store_lines("", f"{indent}    "),
             f"{indent}}}",
         ]
     k_guard = f" && k_blk < {nkb_expr}" if nkb_expr else ""
     return [
-        f"{indent}#pragma unroll\n{indent}for (int r = wid; r < {bn}; r += {total_warps}) {{",
+        f"{unr}{indent}for (int r = wid; r < {bn}; r += {total_warps}) {{",
         f"{indent}    const int n_row = bn0 + r;",
         f"{indent}    #pragma unroll\n{indent}    for (int kb_s = 0; kb_s < {bk_sub}; ++kb_s) {{",
         f"{indent}        const int k_blk = k_tile * {bk_sub} + kb_s; float w0 = 0.0f, w1 = 0.0f; if (n_row < N{k_guard}) {dec_fn}({call_args}, lane, w0, w1);",
@@ -374,6 +383,18 @@ def _emit_tc_gemm_bf16_to_mxfp8_a_stage(*, bm: int, row_v4: int, threads: int, k
 
 
 def _emit_tc_gemm_mxfp8_sf_stage(*, dst_sf: str, src_sf_expr: str, rows: int, threads: int, row_base: str, row_lim: str, sf_cols_expr: str, sf_c0_expr: str, k_per_stage: int, indent: str = "        ") -> list[str]:
+    if k_per_stage == 2:
+        return [
+            f"{indent}for (int r = tid; r < {rows}; r += {threads}) {{ const int gr = {row_base} + r, sc = ({sf_c0_expr}); const uint8_t* sp = ({src_sf_expr}) + (int64_t)gr * ({sf_cols_expr}) + sc; "
+            f"if (gr < {row_lim} && sc + 1 < ({sf_cols_expr}) && ((reinterpret_cast<uintptr_t>(sp) & 1ULL) == 0ULL)) {{ const uint16_t v = __ldg(reinterpret_cast<const uint16_t*>(sp)); {dst_sf}[r * 2] = v & 0xFFU; {dst_sf}[r * 2 + 1] = v >> 8U; }} "
+            f"else {{ {dst_sf}[r * 2] = (gr < {row_lim} && sc < ({sf_cols_expr})) ? static_cast<uint32_t>(sp[0]) : 127U; {dst_sf}[r * 2 + 1] = (gr < {row_lim} && sc + 1 < ({sf_cols_expr})) ? static_cast<uint32_t>(sp[1]) : 127U; }} }}"
+        ]
+    if k_per_stage == 4:
+        return [
+            f"{indent}for (int r = tid; r < {rows}; r += {threads}) {{ const int gr = {row_base} + r, sc = ({sf_c0_expr}); const uint8_t* sp = ({src_sf_expr}) + (int64_t)gr * ({sf_cols_expr}) + sc; "
+            f"if (gr < {row_lim} && sc + 3 < ({sf_cols_expr}) && ((reinterpret_cast<uintptr_t>(sp) & 3ULL) == 0ULL)) {{ const uint32_t v = __ldg(reinterpret_cast<const uint32_t*>(sp)); {dst_sf}[r * 4] = v & 0xFFU; {dst_sf}[r * 4 + 1] = (v >> 8U) & 0xFFU; {dst_sf}[r * 4 + 2] = (v >> 16U) & 0xFFU; {dst_sf}[r * 4 + 3] = v >> 24U; }} "
+            f"else for (int ks = 0; ks < 4; ++ks) {dst_sf}[r * 4 + ks] = (gr < {row_lim} && sc + ks < ({sf_cols_expr})) ? static_cast<uint32_t>(sp[ks]) : 127U; }}"
+        ]
     return [f"{indent}for (int r = tid; r < {rows}; r += {threads}) {{ const int gr = {row_base} + r; for (int ks = 0; ks < {k_per_stage}; ++ks) {{ const int sc = ({sf_c0_expr}) + ks; {dst_sf}[r * {k_per_stage} + ks] = (gr < {row_lim} && sc < ({sf_cols_expr})) ? static_cast<uint32_t>(({src_sf_expr})[(int64_t)gr * ({sf_cols_expr}) + sc]) : 127U; }} }}"]
 
 
@@ -1030,7 +1051,7 @@ def _emit_unified_tc_gemm(
         else [(f"const {a_ty}* __restrict__ A", "A", "ptr"), *([("const float* __restrict__ A_sc", "A_sc", "ptr")] if need_act_scale else [])]
     )
     lut_lines: list[str] = []
-    lut_smem, lut_feats, b_dec_args = 0, [], ""
+    lut_smem, lut_feats, b_dec_args, uniform_sc_expr = 0, [], "", ""
     if use_w4a4_nvfp4_tc:
         w_pfx = "w_bulk_" if sp_nvfp4 is not None else "w_"
         params.extend([(f"const uint8_t* __restrict__ {w_pfx}data", f"{w_pfx}data", "ptr"), (f"const uint8_t* __restrict__ {w_pfx}scale", f"{w_pfx}scale", "ptr"), (f"const float* __restrict__ {w_pfx}gscale", f"{w_pfx}gscale", "ptr")])
@@ -1043,6 +1064,19 @@ def _emit_unified_tc_gemm(
             raise ValueError(f"SM120 codec weight_micro requires bk to be a positive multiple of 64, got bk={eff_bk}")
         bk_sub = eff_bk // 64
         lut_lines, ptr_ov, lut_smem, lut_feats = plan_sm120_cta_lut_preload(weight_micro, "w_", smem_base_expr="s_lut_base", threads=threads, lut_budget_bytes=int(eff_plan.lut_sram_bytes))
+        if use_codec_mxfp8_tc:
+            lut_sp_l = [sp for sp in weight_micro.inputs if not sp.is_scalar and sp.role == "lut" and sp.dtype == "f32" and sp.name in ptr_ov and sp.block_bytes > 0]
+            sc_sp_l = [sp for sp in weight_micro.inputs if not sp.is_scalar and sp.role == "scale" and sp.dtype in ("f16", "f32") and sp.block_bytes in (2, 4)]
+            other_sp_l = [sp for sp in weight_micro.inputs if not sp.is_scalar and sp.role not in ("payload", "lut", "scale")]
+            if len(lut_sp_l) == 1 and len(sc_sp_l) == 1 and not other_sp_l and all(type(op).__name__ in ("BitExtractOp", "LutLookupOp", "ScaleOp", "BitExtract", "LutLookup", "AffineScale", "ElemScale", "BroadcastScale") for op in weight_micro.ops):
+                n_lut_el = max(1, int(lut_sp_l[0].block_bytes) // 4)
+                s_lut_sym = ptr_ov[lut_sp_l[0].name]
+                lut_lines.append(f"    float _lut_amax = 0.0f; for (int _li = 0; _li < {n_lut_el}; ++_li) _lut_amax = fmaxf(_lut_amax, fabsf({s_lut_sym}[_li])); const float _lut_amax_inv448 = _lut_amax * (1.0f / 448.0f);")
+                kb_e = "k_blk" if bk_sub > 1 else "k_tile"
+                kg_e = " && k_blk < num_k_blks" if bk_sub > 1 else ""
+                sc_p = f"w_{sc_sp_l[0].name}[(int64_t)n_row * num_k_blks + {kb_e}]"
+                sc_ld = f"__half2float(*reinterpret_cast<const __half*>(&{sc_p}))" if sc_sp_l[0].dtype == "f16" else f"__ldg(&{sc_p})"
+                uniform_sc_expr = f"((n_row < N{kg_e}) ? {sc_ld} : 0.0f)"
         if stage_raw_b and raw_b_spec is not None:
             raw_off = f"(r * {bk_sub} + kb_s) * {raw_b_v4}" if bk_sub > 1 else f"r * {raw_b_v4}"
             ptr_ov = {**ptr_ov, raw_b_spec.name: f"reinterpret_cast<const {_RAW_CTY_MAP.get(raw_b_spec.dtype, 'uint8_t')}*>(sB_raw + {raw_off})"}
@@ -1104,7 +1138,7 @@ def _emit_unified_tc_gemm(
         if weight_micro is not None:
             if stage_raw_b and raw_b_spec is not None:
                 load_b_raw = _emit_tc_raw_b_cp_async(smem_braw_v4=smem_braw_v4, raw_v4=raw_b_v4, threads=threads, raw_ptr=f"w_{raw_b_spec.name}", nkb_expr="num_k_blks", block_bytes=int(raw_b_spec.block_bytes), zfill_ptr="A", bk_sub=bk_sub_eff)
-            load_b = _emit_tc_codec_b_unpack(bn=eff_bn, total_warps=total_warps, dec_fn=w_dec_fn, call_args=b_dec_args, row_v4=row_v4, swz_fn="tc_swz", bk_sub=bk_sub_eff, nkb_expr="num_k_blks", target_mxfp8=use_codec_mxfp8_tc, k_per_stage=k_per_stage)
+            load_b = _emit_tc_codec_b_unpack(bn=eff_bn, total_warps=total_warps, dec_fn=w_dec_fn, call_args=b_dec_args, row_v4=row_v4, swz_fn="tc_swz", bk_sub=bk_sub_eff, nkb_expr="num_k_blks", target_mxfp8=use_codec_mxfp8_tc, k_per_stage=k_per_stage, uniform_scale_expr=uniform_sc_expr)
         elif trans_b or is_direct_w_bf16:
             b_sym = "w_data" if is_direct_w_bf16 else "B_mat"
             load_b = _emit_tc_gemm_cp_async_stage(smem_ptr="sB", total_v4=smem_b_v4, row_v4=row_v4, threads=threads, row_base="bn0", row_lim="N", k_off_expr="k_off", k_lim_expr="K", epv=epv, elem_bytes=elem_bytes, g_ptr_expr=f"{b_sym} + b_batch + (int64_t)gr * K + gc", fast_flag="fast_b", swz_fn="tc_swz", indent="            ")
