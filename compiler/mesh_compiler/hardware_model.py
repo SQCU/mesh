@@ -36,6 +36,7 @@ def _dc_from_dict(cls: type, data: Mapping[str, Any], extra: Mapping[str, Any] |
         "die_fabric": DieFabricCaps.from_dict, "die_dma_affinity": lambda v: tuple(int(x) for x in v),
         "tg_placement": TGPlacementLaw.from_dict, "cycle": lambda v: tuple(int(x) for x in v),
         "execution_contract": ExecutionContract.from_dict,
+        "domain_cluster_group_ids": lambda v: tuple(int(x) for x in v),
         "access_paths": lambda v: tuple(AccessPathSpec.from_dict(a) for a in v),
         "sync_primitives": lambda v: tuple(SyncPrimitiveSpec.from_dict(s) for s in v),
         "supported_isas": lambda v: tuple(str(x).strip().lower() for x in v),
@@ -243,7 +244,14 @@ class ExecutionContract:
     single_dispatch_spans_domains: bool = True
     concurrent_overlap_permitted: bool = True
     cross_dispatch_coresidency_guaranteed: bool = False
+    domain_binding_recipe: str = "none"
+    domain_cluster_group_ids: tuple[int, ...] = ()
+    cluster_groups_per_domain: int = 1
     to_dict = _dc_to_dict
+
+    @property
+    def supports_domain_binding(self) -> bool:
+        return self.bindable_domains == "single_domain" and self.domain_binding_recipe != "none" and bool(self.domain_cluster_group_ids)
 
     @property
     def supports_independent_domain_megakernels(self) -> bool:
@@ -261,6 +269,7 @@ class AccessPathSpec:
     write_bw_gbs: float
     latency_ns: float
     backend_recipe: str = ""
+    coherent_access_volatile: bool = True
     to_dict = _dc_to_dict
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> AccessPathSpec: return _dc_from_dict(cls, data)
@@ -309,8 +318,29 @@ class DieFabricCaps:
     def max_single_domain_tgs(self) -> int:
         return self.tg_placement.max_single_domain_tgs(self.coherence_domains)
 
+    def max_pinned_single_domain_tgs(self, cus_per_domain: int, max_occ_per_cu: int) -> int:
+        if self.execution_contract.bindable_domains == "single_domain":
+            return max(1, int(cus_per_domain) * max(1, int(max_occ_per_cu)))
+        return self.max_single_domain_tgs()
+
+    def domain_binding_ids_for(self, active_domains: int) -> tuple[int, ...]:
+        n = int(active_domains)
+        if n <= 0 or self.execution_contract.bindable_domains != "single_domain":
+            return ()
+        explicit = self.execution_contract.domain_cluster_group_ids
+        if explicit:
+            return tuple(int(x) for x in explicit[:n]) if len(explicit) >= n else ()
+        return tuple(range(n))
+
     def coherent_access_path(self) -> AccessPathSpec | None:
         return next((a for a in self.access_paths if a.cross_domain_coherent), None)
+
+    def system_coherent_access_path(self) -> AccessPathSpec | None:
+        return next((a for a in self.access_paths if a.cross_domain_coherent and a.bypasses_domain_l2), self.coherent_access_path())
+
+    def coherent_access_volatile(self) -> bool:
+        ap = self.system_coherent_access_path()
+        return bool(ap.coherent_access_volatile) if ap is not None else True
 
     def ordinary_access_path(self) -> AccessPathSpec | None:
         return next((a for a in self.access_paths if not a.bypasses_domain_l2), None)
@@ -319,7 +349,7 @@ class DieFabricCaps:
         return next((s for s in self.sync_primitives if s.scope == scope), None)
 
     def invalidating_sync_primitive(self) -> SyncPrimitiveSpec | None:
-        cands = [s for s in self.sync_primitives if s.invalidates_remote_clean_l2 and s.scope not in ("domain", "device")]
+        cands = [s for s in self.sync_primitives if s.invalidates_remote_clean_l2 and s.scope in ("device_encoder", "command_buffer")]
         return min(cands, key=lambda s: float(s.latency_us) + float(s.host_alpha_us)) if cands else None
 
     def intra_dispatch_invalidates_remote_l2(self) -> bool:

@@ -68,6 +68,8 @@ class MegakernelArtifact:
     const_slab_slot: int = -1
     has_gen_slot_bufs: bool = False
     domain_replica_edges: tuple[tuple[str, int, int], ...] = ()
+    domain_dispatches: tuple[tuple[str, int, int, bool], ...] = ()
+    domain_binding_recipe: str = "none"
 
 
 def _align16(n: int) -> int:
@@ -402,9 +404,11 @@ def _emit_bulk_copy_ir(
     tag: str, src_i8: str, dst_i8: str, nbytes: int, total_threads: int | str,
     *, src_slc: bool, dst_slc: bool, prev_lbl: str,
     tid_var: str = "%gid", base_off_var: str | None = None,
+    coh_volatile: bool = True,
 ) -> tuple[str, str]:
     n64, rem_b = nbytes // 8, nbytes % 8
     n16, rem_1 = rem_b // 2, rem_b % 2
+    csfx = ".volatile" if coh_volatile else ""
     lines: list[str] = [f"  br label %{tag}_pre\n{tag}_pre:\n"]
     cur_prev = f"{tag}_pre"
     eff_src, eff_dst = src_i8, dst_i8
@@ -425,13 +429,13 @@ def _emit_bulk_copy_ir(
             f"  %{tag}_i64 = zext i32 %{tag}_i to i64\n"
             f"  %{tag}_sp = getelementptr inbounds i64, i64 addrspace(1)* %{tag}_s64, i64 %{tag}_i64\n"
             + (
-                f"  %{tag}_v = call i64 @air.load.system_coherent.volatile.i64.p1i64(i64 addrspace(1)* noundef align 8 %{tag}_sp) #9\n"
+                f"  %{tag}_v = call i64 @air.load.system_coherent{csfx}.i64.p1i64(i64 addrspace(1)* noundef align 8 %{tag}_sp) #9\n"
                 if src_slc else
                 f"  %{tag}_v = load i64, i64 addrspace(1)* %{tag}_sp, align 8\n"
             )
             + f"  %{tag}_dp = getelementptr inbounds i64, i64 addrspace(1)* %{tag}_d64, i64 %{tag}_i64\n"
             + (
-                f"  call void @air.store.system_coherent.volatile.i64.p1i64(i64 %{tag}_v, i64 addrspace(1)* noundef align 8 %{tag}_dp) #9\n"
+                f"  call void @air.store.system_coherent{csfx}.i64.p1i64(i64 %{tag}_v, i64 addrspace(1)* noundef align 8 %{tag}_dp) #9\n"
                 if dst_slc else
                 f"  store i64 %{tag}_v, i64 addrspace(1)* %{tag}_dp, align 8\n"
             )
@@ -452,13 +456,13 @@ def _emit_bulk_copy_ir(
             f"  %{tag}_j64 = zext i32 %{tag}_j to i64\n"
             f"  %{tag}_sp16 = getelementptr inbounds i16, i16 addrspace(1)* %{tag}_s16, i64 %{tag}_j64\n"
             + (
-                f"  %{tag}_v16 = call i16 @air.load.system_coherent.volatile.i16.p1i16(i16 addrspace(1)* noundef align 2 %{tag}_sp16) #9\n"
+                f"  %{tag}_v16 = call i16 @air.load.system_coherent{csfx}.i16.p1i16(i16 addrspace(1)* noundef align 2 %{tag}_sp16) #9\n"
                 if src_slc else
                 f"  %{tag}_v16 = load i16, i16 addrspace(1)* %{tag}_sp16, align 2\n"
             )
             + f"  %{tag}_dp16 = getelementptr inbounds i16, i16 addrspace(1)* %{tag}_d16, i64 %{tag}_j64\n"
             + (
-                f"  call void @air.store.system_coherent.volatile.i16.p1i16(i16 %{tag}_v16, i16 addrspace(1)* noundef align 2 %{tag}_dp16) #9\n"
+                f"  call void @air.store.system_coherent{csfx}.i16.p1i16(i16 %{tag}_v16, i16 addrspace(1)* noundef align 2 %{tag}_dp16) #9\n"
                 if dst_slc else
                 f"  store i16 %{tag}_v16, i16 addrspace(1)* %{tag}_dp16, align 2\n"
             )
@@ -472,13 +476,13 @@ def _emit_bulk_copy_ir(
             f"  br i1 %{tag}_k0, label %{tag}_b8, label %{tag}_e8\n{tag}_b8:\n"
             f"  %{tag}_sp8 = getelementptr inbounds i8, i8 addrspace(1)* {eff_src}, i64 {b_off1}\n"
             + (
-                f"  %{tag}_v8 = call i8 @air.load.system_coherent.volatile.i8.p1i8(i8 addrspace(1)* noundef align 1 %{tag}_sp8) #9\n"
+                f"  %{tag}_v8 = call i8 @air.load.system_coherent{csfx}.i8.p1i8(i8 addrspace(1)* noundef align 1 %{tag}_sp8) #9\n"
                 if src_slc else
                 f"  %{tag}_v8 = load i8, i8 addrspace(1)* %{tag}_sp8, align 1\n"
             )
             + f"  %{tag}_dp8 = getelementptr inbounds i8, i8 addrspace(1)* {eff_dst}, i64 {b_off1}\n"
             + (
-                f"  call void @air.store.system_coherent.volatile.i8.p1i8(i8 %{tag}_v8, i8 addrspace(1)* noundef align 1 %{tag}_dp8) #9\n"
+                f"  call void @air.store.system_coherent{csfx}.i8.p1i8(i8 %{tag}_v8, i8 addrspace(1)* noundef align 1 %{tag}_dp8) #9\n"
                 if dst_slc else
                 f"  store i8 %{tag}_v8, i8 addrspace(1)* %{tag}_dp8, align 1\n"
             )
@@ -650,35 +654,39 @@ _STORE_GLOBAL_RE = re.compile(
 )
 
 
-def _rewrite_cross_die_global_stores(body_ir: str, tag_pfx: str) -> str:
-    """Rewrite all global scalar/vec2 stores to masked SLC system-coherent stores for tile-replicated multi-domain edges."""
+def _rewrite_cross_die_global_stores(body_ir: str, tag_pfx: str, *, coh_volatile: bool = True) -> str:
+    """Rewrite all global scalar/vec2 stores to SLC system-coherent stores for tile-replicated multi-domain edges."""
     ctr = [0]
+    csfx = ".volatile" if coh_volatile else ""
 
     def _sub(m: re.Match[str]) -> str:
         i = ctr[0]
         ctr[0] = i + 1
         ind, ty, val, ptr = m.group(1), m.group(2), m.group(3), m.group(4)
         if ty == "i8":
-            return f"{ind}call void @air.store.system_coherent.volatile.i8.p1i8(i8 {val}, i8 addrspace(1)* noundef align 1 {ptr}) #9"
+            return f"{ind}call void @air.store.system_coherent{csfx}.i8.p1i8(i8 {val}, i8 addrspace(1)* noundef align 1 {ptr}) #9"
         if ty == "i16":
-            return f"{ind}call void @air.store.system_coherent.volatile.i16.p1i16(i16 {val}, i16 addrspace(1)* noundef align 2 {ptr}) #9"
+            return f"{ind}call void @air.store.system_coherent{csfx}.i16.p1i16(i16 {val}, i16 addrspace(1)* noundef align 2 {ptr}) #9"
         if ty in ("bfloat", "half"):
             return (
                 f"{ind}%__xd_v_{tag_pfx}_{i} = bitcast {ty} {val} to i16\n"
                 f"{ind}%__xd_p_{tag_pfx}_{i} = bitcast {ty} addrspace(1)* {ptr} to i16 addrspace(1)*\n"
-                f"{ind}call void @air.store.system_coherent.volatile.i16.p1i16(i16 %__xd_v_{tag_pfx}_{i}, i16 addrspace(1)* noundef align 2 %__xd_p_{tag_pfx}_{i}) #9"
+                f"{ind}call void @air.store.system_coherent{csfx}.i16.p1i16(i16 %__xd_v_{tag_pfx}_{i}, i16 addrspace(1)* noundef align 2 %__xd_p_{tag_pfx}_{i}) #9"
             )
         if ty == "i32":
-            return f"{ind}call void @air.store.system_coherent.volatile.i32.p1i32(i32 {val}, i32 addrspace(1)* noundef align 4 {ptr}) #9"
+            return f"{ind}call void @air.store.system_coherent{csfx}.i32.p1i32(i32 {val}, i32 addrspace(1)* noundef align 4 {ptr}) #9"
         if ty in ("float", "<2 x bfloat>"):
             return (
                 f"{ind}%__xd_v_{tag_pfx}_{i} = bitcast {ty} {val} to i32\n"
                 f"{ind}%__xd_p_{tag_pfx}_{i} = bitcast {ty} addrspace(1)* {ptr} to i32 addrspace(1)*\n"
-                f"{ind}call void @air.store.system_coherent.volatile.i32.p1i32(i32 %__xd_v_{tag_pfx}_{i}, i32 addrspace(1)* noundef align 4 %__xd_p_{tag_pfx}_{i}) #9"
+                f"{ind}call void @air.store.system_coherent{csfx}.i32.p1i32(i32 %__xd_v_{tag_pfx}_{i}, i32 addrspace(1)* noundef align 4 %__xd_p_{tag_pfx}_{i}) #9"
             )
-        return f"{ind}call void @air.store.system_coherent.volatile.i64.p1i64(i64 {val}, i64 addrspace(1)* noundef align 8 {ptr}) #9"
+        return f"{ind}call void @air.store.system_coherent{csfx}.i64.p1i64(i64 {val}, i64 addrspace(1)* noundef align 8 {ptr}) #9"
 
-    return _STORE_GLOBAL_RE.sub(_sub, body_ir)
+    out = _STORE_GLOBAL_RE.sub(_sub, body_ir)
+    if (not coh_volatile) and ("air.atomic.fence" not in out):
+        out = out.replace("@air.store.system_coherent.volatile.", "@air.store.system_coherent.")
+    return out
 
 
 def _rewrite_tg_refs(body_ir: str, tg_arrays: Sequence[tuple[str, int, str, int]], tg_sym: str, max_sram: int) -> str:
@@ -720,8 +728,10 @@ def compile_persistent_megakernel(
     """
     if not dispatches:
         return None
-    if kernel_plan.execution_mode not in ("single_domain", "die_partitioned"):
+    if kernel_plan.execution_mode not in ("single_domain", "die_partitioned", "multi_dispatch_domain"):
         return None
+    is_multi_disp = kernel_plan.execution_mode == "multi_dispatch_domain"
+    coh_vol = bool(kernel_plan.coherent_access_volatile)
     cap: AirCapability = air_capability_for_node(node)
     df = node.die_fabric
     pl = df.tg_placement
@@ -733,12 +743,15 @@ def compile_persistent_megakernel(
         return None
     dom_counts = kernel_plan.domain_tg_counts or df.domain_tg_counts(n_tgs)
     active_doms = int(kernel_plan.active_domains) if kernel_plan.active_domains > 0 else df.active_domain_count(n_tgs)
-    dom_part = bool(kernel_plan.domain_partitioned) and active_doms > 1
+    dom_part = (bool(kernel_plan.domain_partitioned) or is_multi_disp) and active_doms > 1
+    if is_multi_disp and not dom_part:
+        return None
     intra_inv = df.intra_dispatch_invalidates_remote_l2()
     n_doms = active_doms if dom_part else 1
+    act_dom_pairs = [(d_i, int(c)) for d_i, c in enumerate(dom_counts) if int(c) > 0]
     if dom_part:
-        act_c = [c for c in dom_counts if c > 0]
-        if len(act_c) != n_doms:
+        act_c = [c for _, c in act_dom_pairs]
+        if len(act_c) != n_doms or sum(act_c) != n_tgs:
             return None
         dom_tgs = act_c[0]
         max_dom_tgs = max(act_c)
@@ -800,8 +813,8 @@ def compile_persistent_megakernel(
         and (512 + 32 * ((di + 1) * ws_slots_per_op) <= ws_limit)
         for di, (d, lk) in enumerate(zip(dispatches, disp_lifted))
     )
-    use_hw_probe = dom_part and (pl.mapping_kind == "hardware_probe") and (n_doms == 2)
-    dynamic_dom_tgs = use_hw_probe or (dom_part and not equal_dom_counts)
+    use_hw_probe = dom_part and (not is_multi_disp) and (pl.mapping_kind == "hardware_probe") and (n_doms == 2)
+    dynamic_dom_tgs = use_hw_probe or is_multi_disp or (dom_part and not equal_dom_counts)
     dom_tgs_ref: int | str = "%dom_tgs" if dynamic_dom_tgs else dom_tgs
     dom_threads_ref: int | str = "%dom_threads" if dynamic_dom_tgs else dom_threads
     if max_sram + (8 if n_tgs == 1 else 0) + (16 if any_worksteal else 0) + (16 if use_hw_probe else 0) + 4 > int(cu.usable_sram_bytes):
@@ -1119,7 +1132,7 @@ def compile_persistent_megakernel(
         mpfx = lk.module_prefix
         bir = _rewrite_tg_refs(lk.body_ir, lk.tg_arrays, tg_sym, max_sram)
         if need_slc_stores:
-            bir = _rewrite_cross_die_global_stores(bir, f"k{lidx}")
+            bir = _rewrite_cross_die_global_stores(bir, f"k{lidx}", coh_volatile=coh_vol)
         if mpfx.strip():
             for gm in re.finditer(r"(?m)^(@[A-Za-z0-9_.$]+)\s*=", mpfx):
                 gsym = gm.group(1)
@@ -1173,7 +1186,18 @@ def compile_persistent_megakernel(
             f"  {psym} = inttoptr i64 %ptv_{tidx} to i8 addrspace(1)*\n"
         )
 
-    dom_idx_ir = _emit_domain_index_ir(pl, n_doms, dom_tgs, wg_size, grid_tgs=n_tgs, dom_sm_sym=dom_sm_sym, dom_counts=dom_counts) if dom_part else ""
+    if is_multi_disp:
+        dom_idx_ir = (
+            "  %dom_id = add i32 %__md_dom_id, 0\n"
+            "  %dom_id64 = zext i32 %dom_id to i64\n"
+            "  %local_tg = add i32 %__md_raw_tg, 0\n"
+            "  %dom_tgs = add i32 %__md_dom_tgs, 0\n"
+            f"  %dom_threads = mul nuw i32 %dom_tgs, {wg_size}\n"
+            f"  %__dp_dg = mul nuw i32 %local_tg, {wg_size}\n"
+            "  %dom_tid = add nuw i32 %__dp_dg, %tid\n"
+        )
+    else:
+        dom_idx_ir = _emit_domain_index_ir(pl, n_doms, dom_tgs, wg_size, grid_tgs=n_tgs, dom_sm_sym=dom_sm_sym, dom_counts=dom_counts) if dom_part else ""
     dom_bar_ptrs_ir = (
         "  %__db_off = mul nuw i64 %dom_id64, 64\n"
         "  %__db_c = add nuw i64 2048, %__db_off\n"
@@ -1190,8 +1214,14 @@ def compile_persistent_megakernel(
         for dsym, base_t in dom_pt_loads
     )
 
+    tg_extract_ir = (
+        "  %__md_raw_tg = extractelement <2 x i32> %group, i64 0\n"
+        "  %tg_id = add nuw i32 %__md_raw_tg, %__md_tg_off\n"
+        if is_multi_disp else
+        "  %tg_id = extractelement <2 x i32> %group, i64 0\n"
+    )
     entry_ir.append(
-        f"  %tg_id = extractelement <2 x i32> %group, i64 0\n"
+        f"{tg_extract_ir}"
         f"  %gid_b = mul nuw i32 %tg_id, {wg_size}\n"
         f"  %gid = add nuw i32 %gid_b, %tid\n"
         f"  %lane = and i32 %tid, 31\n"
@@ -1245,7 +1275,7 @@ def compile_persistent_megakernel(
                 if in_mirror_is_dom_rep.get(nm, False):
                     cpy_ir, cur_prev = _emit_bulk_copy_ir(
                         f"ing_{ii}", f"%in_src_{ii}", msym, nb, dom_threads_ref,
-                        src_slc=True, dst_slc=False, prev_lbl=cur_prev, tid_var="%dom_tid",
+                        src_slc=True, dst_slc=False, prev_lbl=cur_prev, tid_var="%dom_tid", coh_volatile=coh_vol,
                     )
                 else:
                     slice_b = nb // n_doms
@@ -1253,12 +1283,12 @@ def compile_persistent_megakernel(
                     cpy_ir, cur_prev = _emit_bulk_copy_ir(
                         f"ing_{ii}", f"%in_src_{ii}", msym, slice_b, dom_threads_ref,
                         src_slc=True, dst_slc=False, prev_lbl=cur_prev,
-                        tid_var="%dom_tid", base_off_var=f"%in_doff_{ii}",
+                        tid_var="%dom_tid", base_off_var=f"%in_doff_{ii}", coh_volatile=coh_vol,
                     )
             else:
                 cpy_ir, cur_prev = _emit_bulk_copy_ir(
                     f"ing_{ii}", f"%in_src_{ii}", msym, nb, total_threads,
-                    src_slc=True, dst_slc=False, prev_lbl=cur_prev,
+                    src_slc=True, dst_slc=False, prev_lbl=cur_prev, coh_volatile=coh_vol,
                 )
             ingest_parts.append(cpy_ir)
         if dom_part and (not intra_inv):
@@ -1318,7 +1348,7 @@ def compile_persistent_megakernel(
                 rsym, nb_r = key_to_dom_rep[rk]
                 p_ir, pull_prev = _emit_bulk_copy_ir(
                     f"pull_{di}_{pk_i}", buf_key_to_sym[rk], rsym, nb_r, dom_threads_ref,
-                    src_slc=True, dst_slc=False, prev_lbl=pull_prev, tid_var="%dom_tid",
+                    src_slc=True, dst_slc=False, prev_lbl=pull_prev, tid_var="%dom_tid", coh_volatile=coh_vol,
                 )
                 pull_ir_parts.append(p_ir)
             pull_ds = f"%dsense_pull_{di}"
@@ -1672,12 +1702,12 @@ def compile_persistent_megakernel(
             cpy_ir, p3_prev = _emit_bulk_copy_ir(
                 f"wb_{wi}", key_to_mirror.get(sk, buf_key_to_sym[sk]), key_to_mirror.get(dk, buf_key_to_sym[dk]),
                 wb_sl, dom_threads_ref, src_slc=False, dst_slc=False, prev_lbl=p3_prev,
-                tid_var="%dom_tid", base_off_var=f"%wb_doff_{wi}",
+                tid_var="%dom_tid", base_off_var=f"%wb_doff_{wi}", coh_volatile=coh_vol,
             )
         else:
             cpy_ir, p3_prev = _emit_bulk_copy_ir(
                 f"wb_{wi}", key_to_mirror.get(sk, buf_key_to_sym[sk]), key_to_mirror.get(dk, buf_key_to_sym[dk]),
-                sz, total_threads, src_slc=need_slc_stores, dst_slc=need_slc_stores, prev_lbl=p3_prev,
+                sz, total_threads, src_slc=need_slc_stores, dst_slc=need_slc_stores, prev_lbl=p3_prev, coh_volatile=coh_vol,
             )
         phase3_parts.append(cpy_ir)
     for oi, o_nm in enumerate(output_names):
@@ -1699,12 +1729,12 @@ def compile_persistent_megakernel(
             cpy_ir, p3_prev = _emit_bulk_copy_ir(
                 f"pub_{oi}", ssym, f"%pub_dst_{oi}", pub_sl, dom_threads_ref,
                 src_slc=False, dst_slc=True, prev_lbl=p3_prev,
-                tid_var="%dom_tid", base_off_var=f"%pub_doff_{oi}",
+                tid_var="%dom_tid", base_off_var=f"%pub_doff_{oi}", coh_volatile=coh_vol,
             )
         else:
             cpy_ir, p3_prev = _emit_bulk_copy_ir(
                 f"pub_{oi}", ssym, f"%pub_dst_{oi}", nb, total_threads,
-                src_slc=need_slc_stores, dst_slc=True, prev_lbl=p3_prev,
+                src_slc=need_slc_stores, dst_slc=True, prev_lbl=p3_prev, coh_volatile=coh_vol,
             )
         phase3_parts.append(cpy_ir)
     if phase3_parts:
@@ -1730,9 +1760,21 @@ def compile_persistent_megakernel(
     )
     dsense_phi = f"  %dsense = phi i32 [ 0, %entry_ajoin ], [ {cur_dsense}, %step_latch ]\n" if dom_part else ""
 
+    fwd_parts = [
+        f"{('i8' if aty == 'u8' else aty)} addrspace(1)* %{anm}"
+        if ak in ("buf_r", "buf_w", "buf_rw")
+        else f"{('i32' if ak == 'tid' else '<2 x i32>')} %{anm}"
+        for ak, aty, anm in dyn_args
+    ]
+    fwd_sig = ", ".join(fwd_parts)
+    body_fn_hdr = (
+        f"define internal void @__{kernel_name}_body({fwd_sig}, i32 %__md_dom_id, i32 %__md_dom_tgs, i32 %__md_tg_off) alwaysinline {{\nentry:\n"
+        if is_multi_disp else
+        f"define void @{kernel_name}({_format_air_sig(dyn_args)}) local_unnamed_addr #0 {{\nentry:\n"
+    )
     ir_body = (
         "\n" + "\n".join(top_decls) + "\n"
-        f"define void @{kernel_name}({_format_air_sig(dyn_args)}) local_unnamed_addr #0 {{\nentry:\n"
+        + body_fn_hdr
         + "".join(entry_ir)
         + f"step_hdr:\n"
         f"  %seq = phi i32 [ 1, %entry_ajoin ], [ %seq_n, %step_latch ]\n"
@@ -1822,7 +1864,27 @@ def compile_persistent_megakernel(
     )
 
     mb = AirModuleBuilder(cap, module_name=f"mesh_mega_{kernel_name}")
-    mb._register(AirKernelSpec(kernel_name, "air_dyn", wg_size, dyn_args=tuple(dyn_args)), ir_body)
+    bind_ids = tuple(int(x) for x in kernel_plan.domain_binding_ids)
+    bind_recipe = str(kernel_plan.domain_binding_recipe or "none")
+    use_bind = bind_recipe != "none" and bool(bind_ids)
+    domain_dispatches: list[tuple[str, int, int, bool]] = []
+    if is_multi_disp:
+        tg_off = 0
+        for d_idx, (_phys_d, c_d) in enumerate(act_dom_pairs):
+            dk_name = f"{kernel_name}_d{d_idx}"
+            wrap_ir = (
+                (ir_body if d_idx == 0 else "")
+                + f"define void @{dk_name}({_format_air_sig(dyn_args)}) local_unnamed_addr #0 {{\nentry:\n"
+                + f"  call void @__{kernel_name}_body({fwd_sig}, i32 {d_idx}, i32 {c_d}, i32 {tg_off})\n"
+                + "  ret void\n}\n"
+            )
+            mb._register(AirKernelSpec(dk_name, "air_dyn", wg_size, dyn_args=tuple(dyn_args)), wrap_ir)
+            cg_i = bind_ids[d_idx] if d_idx < len(bind_ids) else d_idx
+            domain_dispatches.append((dk_name, int(c_d), int(cg_i), bool(use_bind)))
+            tg_off += int(c_d)
+    else:
+        mb._register(AirKernelSpec(kernel_name, "air_dyn", wg_size, dyn_args=tuple(dyn_args)), ir_body)
+        domain_dispatches.append((kernel_name, int(n_tgs), int(bind_ids[0]) if use_bind else 0, bool(use_bind)))
     mlib = compile_air_metallib(mb.build_ir(), cap)
     return MegakernelArtifact(
         kernel_name=kernel_name,
@@ -1841,6 +1903,8 @@ def compile_persistent_megakernel(
         const_slab_slot=const_slab_slot,
         has_gen_slot_bufs=bool(gen_slot_tables),
         domain_replica_edges=tuple(domain_replica_edges),
+        domain_dispatches=tuple(domain_dispatches),
+        domain_binding_recipe=bind_recipe,
     )
 
 

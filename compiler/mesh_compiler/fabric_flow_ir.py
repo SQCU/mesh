@@ -585,6 +585,10 @@ class PersistentKernelPlan:
     domain_split_mode: str = "none"
     cross_domain_edges: tuple[str, ...] = ()
     sync_mode: str = "domain"
+    domain_binding_recipe: str = "none"
+    domain_binding_ids: tuple[int, ...] = ()
+    coherent_access_volatile: bool = True
+    entry_probe_required: bool = False
 
 @dataclass(frozen=True)
 class ExecutionLoweringPlan:

@@ -33,6 +33,7 @@
           {
             "backend_recipe": "air_ordinary",
             "bypasses_domain_l2": false,
+            "coherent_access_volatile": false,
             "cross_domain_coherent": true,
             "id": "ordinary_l2",
             "latency_ns": 24.0,
@@ -40,8 +41,9 @@
             "write_bw_gbs": 1024.0
           },
           {
-            "backend_recipe": "air_system_coherent_volatile",
+            "backend_recipe": "air_system_coherent",
             "bypasses_domain_l2": true,
+            "coherent_access_volatile": false,
             "cross_domain_coherent": true,
             "id": "system_coherent_slc",
             "latency_ns": 38.0,
@@ -56,9 +58,14 @@
           0
         ],
         "execution_contract": {
-          "bindable_domains": "all_device",
+          "bindable_domains": "single_domain",
+          "cluster_groups_per_domain": 2,
           "concurrent_overlap_permitted": true,
-          "cross_dispatch_coresidency_guaranteed": false,
+          "cross_dispatch_coresidency_guaranteed": true,
+          "domain_binding_recipe": "agx_cluster_group_index",
+          "domain_cluster_group_ids": [
+            0
+          ],
           "single_dispatch_spans_domains": true
         },
         "max_dbo_microbatches": 1,
@@ -84,6 +91,42 @@
             "latency_us": 2.4,
             "restores_ordinary_l2_caching": true,
             "scope": "device_encoder"
+          },
+          {
+            "backend_recipe": "agx_cdm_dispatch_invalidate_only",
+            "host_alpha_us": 0.0,
+            "id": "cdm_invalidate_only",
+            "invalidates_remote_clean_l2": true,
+            "latency_us": 0.9,
+            "restores_ordinary_l2_caching": true,
+            "scope": "cdm_invalidate"
+          },
+          {
+            "backend_recipe": "agx_cdm_dispatch_flush_only",
+            "host_alpha_us": 0.0,
+            "id": "cdm_flush_only",
+            "invalidates_remote_clean_l2": false,
+            "latency_us": 0.9,
+            "restores_ordinary_l2_caching": false,
+            "scope": "cdm_flush"
+          },
+          {
+            "backend_recipe": "agx_cdm_dispatch_flush_invalidate",
+            "host_alpha_us": 0.0,
+            "id": "cdm_flush_invalidate",
+            "invalidates_remote_clean_l2": true,
+            "latency_us": 1.3,
+            "restores_ordinary_l2_caching": true,
+            "scope": "cdm_flush_invalidate"
+          },
+          {
+            "backend_recipe": "agx_mtl4_sstt_flush_invalidate",
+            "host_alpha_us": 0.0,
+            "id": "mtl4_sstt_flush_invalidate",
+            "invalidates_remote_clean_l2": true,
+            "latency_us": 1.3,
+            "restores_ordinary_l2_caching": true,
+            "scope": "cdm_sstt_flush_invalidate"
           }
         ],
         "tg_placement": {
@@ -243,6 +286,7 @@
           {
             "backend_recipe": "air_ordinary",
             "bypasses_domain_l2": false,
+            "coherent_access_volatile": false,
             "cross_domain_coherent": true,
             "id": "ordinary_l2",
             "latency_ns": 26.0,
@@ -250,8 +294,9 @@
             "write_bw_gbs": 2048.0
           },
           {
-            "backend_recipe": "air_system_coherent_volatile",
+            "backend_recipe": "air_system_coherent",
             "bypasses_domain_l2": true,
+            "coherent_access_volatile": false,
             "cross_domain_coherent": true,
             "id": "system_coherent_slc",
             "latency_ns": 42.0,
@@ -266,9 +311,14 @@
           0
         ],
         "execution_contract": {
-          "bindable_domains": "all_device",
+          "bindable_domains": "single_domain",
+          "cluster_groups_per_domain": 4,
           "concurrent_overlap_permitted": true,
-          "cross_dispatch_coresidency_guaranteed": false,
+          "cross_dispatch_coresidency_guaranteed": true,
+          "domain_binding_recipe": "agx_cluster_group_index",
+          "domain_cluster_group_ids": [
+            0
+          ],
           "single_dispatch_spans_domains": true
         },
         "max_dbo_microbatches": 1,
@@ -294,6 +344,42 @@
             "latency_us": 2.2,
             "restores_ordinary_l2_caching": true,
             "scope": "device_encoder"
+          },
+          {
+            "backend_recipe": "agx_cdm_dispatch_invalidate_only",
+            "host_alpha_us": 0.0,
+            "id": "cdm_invalidate_only",
+            "invalidates_remote_clean_l2": true,
+            "latency_us": 0.8,
+            "restores_ordinary_l2_caching": true,
+            "scope": "cdm_invalidate"
+          },
+          {
+            "backend_recipe": "agx_cdm_dispatch_flush_only",
+            "host_alpha_us": 0.0,
+            "id": "cdm_flush_only",
+            "invalidates_remote_clean_l2": false,
+            "latency_us": 0.8,
+            "restores_ordinary_l2_caching": false,
+            "scope": "cdm_flush"
+          },
+          {
+            "backend_recipe": "agx_cdm_dispatch_flush_invalidate",
+            "host_alpha_us": 0.0,
+            "id": "cdm_flush_invalidate",
+            "invalidates_remote_clean_l2": true,
+            "latency_us": 1.2,
+            "restores_ordinary_l2_caching": true,
+            "scope": "cdm_flush_invalidate"
+          },
+          {
+            "backend_recipe": "agx_mtl4_sstt_flush_invalidate",
+            "host_alpha_us": 0.0,
+            "id": "mtl4_sstt_flush_invalidate",
+            "invalidates_remote_clean_l2": true,
+            "latency_us": 1.2,
+            "restores_ordinary_l2_caching": true,
+            "scope": "cdm_sstt_flush_invalidate"
           }
         ],
         "tg_placement": {
@@ -453,6 +539,7 @@
           {
             "backend_recipe": "air_ordinary",
             "bypasses_domain_l2": false,
+            "coherent_access_volatile": false,
             "cross_domain_coherent": false,
             "id": "ordinary_l2",
             "latency_ns": 26.0,
@@ -460,8 +547,9 @@
             "write_bw_gbs": 2048.0
           },
           {
-            "backend_recipe": "air_system_coherent_volatile",
+            "backend_recipe": "air_system_coherent",
             "bypasses_domain_l2": true,
+            "coherent_access_volatile": false,
             "cross_domain_coherent": true,
             "id": "system_coherent_slc",
             "latency_ns": 150.0,
@@ -477,9 +565,15 @@
           1
         ],
         "execution_contract": {
-          "bindable_domains": "all_device",
+          "bindable_domains": "single_domain",
+          "cluster_groups_per_domain": 4,
           "concurrent_overlap_permitted": true,
-          "cross_dispatch_coresidency_guaranteed": false,
+          "cross_dispatch_coresidency_guaranteed": true,
+          "domain_binding_recipe": "agx_cluster_group_index",
+          "domain_cluster_group_ids": [
+            0,
+            1
+          ],
           "single_dispatch_spans_domains": true
         },
         "max_dbo_microbatches": 2,
@@ -514,6 +608,42 @@
             "latency_us": 2.0,
             "restores_ordinary_l2_caching": true,
             "scope": "device_encoder"
+          },
+          {
+            "backend_recipe": "agx_cdm_dispatch_invalidate_only",
+            "host_alpha_us": 0.0,
+            "id": "cdm_invalidate_only",
+            "invalidates_remote_clean_l2": true,
+            "latency_us": 0.9,
+            "restores_ordinary_l2_caching": true,
+            "scope": "cdm_invalidate"
+          },
+          {
+            "backend_recipe": "agx_cdm_dispatch_flush_only",
+            "host_alpha_us": 0.0,
+            "id": "cdm_flush_only",
+            "invalidates_remote_clean_l2": false,
+            "latency_us": 0.9,
+            "restores_ordinary_l2_caching": false,
+            "scope": "cdm_flush"
+          },
+          {
+            "backend_recipe": "agx_cdm_dispatch_flush_invalidate",
+            "host_alpha_us": 0.0,
+            "id": "cdm_flush_invalidate",
+            "invalidates_remote_clean_l2": true,
+            "latency_us": 1.4,
+            "restores_ordinary_l2_caching": true,
+            "scope": "cdm_flush_invalidate"
+          },
+          {
+            "backend_recipe": "agx_mtl4_sstt_flush_invalidate",
+            "host_alpha_us": 0.0,
+            "id": "mtl4_sstt_flush_invalidate",
+            "invalidates_remote_clean_l2": true,
+            "latency_us": 1.4,
+            "restores_ordinary_l2_caching": true,
+            "scope": "cdm_sstt_flush_invalidate"
           }
         ],
         "tg_placement": {
@@ -789,6 +919,7 @@
           {
             "backend_recipe": "air_ordinary",
             "bypasses_domain_l2": false,
+            "coherent_access_volatile": false,
             "cross_domain_coherent": true,
             "id": "ordinary_l2",
             "latency_ns": 22.0,
@@ -796,8 +927,9 @@
             "write_bw_gbs": 622.0
           },
           {
-            "backend_recipe": "air_system_coherent_volatile",
+            "backend_recipe": "air_system_coherent",
             "bypasses_domain_l2": true,
+            "coherent_access_volatile": false,
             "cross_domain_coherent": true,
             "id": "system_coherent_slc",
             "latency_ns": 36.0,
@@ -812,9 +944,14 @@
           0
         ],
         "execution_contract": {
-          "bindable_domains": "all_device",
+          "bindable_domains": "single_domain",
+          "cluster_groups_per_domain": 2,
           "concurrent_overlap_permitted": true,
-          "cross_dispatch_coresidency_guaranteed": false,
+          "cross_dispatch_coresidency_guaranteed": true,
+          "domain_binding_recipe": "agx_cluster_group_index",
+          "domain_cluster_group_ids": [
+            0
+          ],
           "single_dispatch_spans_domains": true
         },
         "max_dbo_microbatches": 1,
@@ -840,6 +977,42 @@
             "latency_us": 2.2,
             "restores_ordinary_l2_caching": true,
             "scope": "device_encoder"
+          },
+          {
+            "backend_recipe": "agx_cdm_dispatch_invalidate_only",
+            "host_alpha_us": 0.0,
+            "id": "cdm_invalidate_only",
+            "invalidates_remote_clean_l2": true,
+            "latency_us": 0.8,
+            "restores_ordinary_l2_caching": true,
+            "scope": "cdm_invalidate"
+          },
+          {
+            "backend_recipe": "agx_cdm_dispatch_flush_only",
+            "host_alpha_us": 0.0,
+            "id": "cdm_flush_only",
+            "invalidates_remote_clean_l2": false,
+            "latency_us": 0.8,
+            "restores_ordinary_l2_caching": false,
+            "scope": "cdm_flush"
+          },
+          {
+            "backend_recipe": "agx_cdm_dispatch_flush_invalidate",
+            "host_alpha_us": 0.0,
+            "id": "cdm_flush_invalidate",
+            "invalidates_remote_clean_l2": true,
+            "latency_us": 1.2,
+            "restores_ordinary_l2_caching": true,
+            "scope": "cdm_flush_invalidate"
+          },
+          {
+            "backend_recipe": "agx_mtl4_sstt_flush_invalidate",
+            "host_alpha_us": 0.0,
+            "id": "mtl4_sstt_flush_invalidate",
+            "invalidates_remote_clean_l2": true,
+            "latency_us": 1.2,
+            "restores_ordinary_l2_caching": true,
+            "scope": "cdm_sstt_flush_invalidate"
           }
         ],
         "tg_placement": {
@@ -999,6 +1172,7 @@
           {
             "backend_recipe": "ptx_ld_st_global",
             "bypasses_domain_l2": false,
+            "coherent_access_volatile": false,
             "cross_domain_coherent": true,
             "id": "ordinary_l2",
             "latency_ns": 32.0,
@@ -1008,6 +1182,7 @@
           {
             "backend_recipe": "ptx_ld_acquire_sys",
             "bypasses_domain_l2": false,
+            "coherent_access_volatile": false,
             "cross_domain_coherent": true,
             "id": "sys_coherent_global",
             "latency_ns": 42.0,
@@ -1023,8 +1198,11 @@
         ],
         "execution_contract": {
           "bindable_domains": "all_device",
+          "cluster_groups_per_domain": 1,
           "concurrent_overlap_permitted": true,
           "cross_dispatch_coresidency_guaranteed": false,
+          "domain_binding_recipe": "none",
+          "domain_cluster_group_ids": [],
           "single_dispatch_spans_domains": true
         },
         "max_dbo_microbatches": 1,
@@ -1233,6 +1411,7 @@
           {
             "backend_recipe": "ptx_ld_st_global",
             "bypasses_domain_l2": false,
+            "coherent_access_volatile": false,
             "cross_domain_coherent": false,
             "id": "ordinary_l2",
             "latency_ns": 28.0,
@@ -1242,6 +1421,7 @@
           {
             "backend_recipe": "ptx_ld_acquire_gpu",
             "bypasses_domain_l2": false,
+            "coherent_access_volatile": false,
             "cross_domain_coherent": true,
             "id": "nvhbi_coherent_global",
             "latency_ns": 120.0,
@@ -1258,8 +1438,11 @@
         ],
         "execution_contract": {
           "bindable_domains": "all_device",
+          "cluster_groups_per_domain": 1,
           "concurrent_overlap_permitted": true,
           "cross_dispatch_coresidency_guaranteed": false,
+          "domain_binding_recipe": "none",
+          "domain_cluster_group_ids": [],
           "single_dispatch_spans_domains": true
         },
         "max_dbo_microbatches": 2,

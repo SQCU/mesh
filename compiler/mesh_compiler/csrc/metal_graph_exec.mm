@@ -10,6 +10,10 @@
 #include <mutex>
 #include <vector>
 
+@interface NSObject (MeshAGXClusterGroupBinding)
+- (void)setThreadgroupDistributionModeWithClusterGroupIndex:(uint32_t)clusterGroupIndex;
+@end
+
 static inline int64_t mesh_wait_timeout_ms() {
     static const int64_t kMs = []() -> int64_t {
         const char *env = std::getenv("MESH_METAL_WAIT_TIMEOUT_MS");
@@ -91,6 +95,14 @@ struct ExecOps {
 - (double)GPUStartTime;
 - (double)GPUEndTime;
 @end
+
+struct MegaDomainDispatch {
+    __strong id<MTLComputePipelineState> pso;
+    uint32_t grid_tgs;
+    uint32_t tg_size;
+    uint32_t cluster_group_index;
+    bool use_cluster_binding;
+};
 
 struct BufBind {
     __strong id<MTLBuffer> buf;
@@ -247,9 +259,7 @@ struct MeshMetalGraph {
     std::vector<PendingIcbStep> icb_inflight;
 
     // Persistent Cooperative Mega-Kernel state
-    __strong id<MTLComputePipelineState> mega_pso;
-    uint32_t mega_grid_tgs;
-    uint32_t mega_tg_size;
+    std::vector<MegaDomainDispatch> mega_domains;
     std::vector<BufBind> mega_bufs;
     __strong id<MTLBuffer> mega_ctrl_buf;
     std::vector<__strong id<MTLBuffer>> mega_retired_ctrl_bufs;
@@ -667,9 +677,21 @@ static bool mega_arm_fresh(MeshMetalGraph *g) {
         [cb beginCommandBufferWithAllocator:alloc];
         [cb useResidencySet:rset];
         id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
-        [ce setComputePipelineState:g->mega_pso];
-        [ce setArgumentTable:(id<MTL4ArgumentTable>)g->mega_atab];
-        [ce dispatchThreadgroups:MTLSizeMake(g->mega_grid_tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(g->mega_tg_size, 1, 1)];
+        const bool can_bind_cg = [(id)ce respondsToSelector:@selector(setThreadgroupDistributionModeWithClusterGroupIndex:)];
+        for (const auto &d : g->mega_domains) {
+            if (d.use_cluster_binding) {
+                if (!can_bind_cg) {
+                    [ce endEncoding];
+                    [cb endCommandBuffer];
+                    g->mega_live = false;
+                    return false;
+                }
+                [(id)ce setThreadgroupDistributionModeWithClusterGroupIndex:d.cluster_group_index];
+            }
+            [ce setComputePipelineState:d.pso];
+            [ce setArgumentTable:(id<MTL4ArgumentTable>)g->mega_atab];
+            [ce dispatchThreadgroups:MTLSizeMake(d.grid_tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(d.tg_size, 1, 1)];
+        }
         [ce endEncoding];
         [cb endCommandBuffer];
         [q commit:&cb count:1];
@@ -1328,8 +1350,6 @@ MeshMetalGraph *mesh_metal_graph_create(
         g->icb_next_queued = false;
         g->icb_last_cb_id = 0;
         g->icb_cb_id[0] = g->icb_cb_id[1] = 0;
-        g->mega_grid_tgs = 0;
-        g->mega_tg_size = 0;
         g->mega_ctrl_ptr = nullptr;
         g->mega_live = false;
         g->mega_cb_epoch = 0;
@@ -1398,20 +1418,41 @@ void mesh_metal_graph_destroy(MeshMetalGraph *g) {
     }
 }
 
-int mesh_metal_graph_set_megakernel(
-    MeshMetalGraph *g, void *pso_ptr, uint32_t grid_tgs, uint32_t tg_size,
+int mesh_metal_graph_set_megakernel_domains(
+    MeshMetalGraph *g, int n_domains, void **pso_ptrs, const uint32_t *grid_tgs_arr, const uint32_t *tg_size_arr,
+    const uint32_t *cg_idx_arr, const uint8_t *use_bind_arr,
     int n_bufs, void **buf_ptrs, const uint64_t *buf_offs, const uint32_t *buf_slots
 ) {
-    if (!g || !pso_ptr || grid_tgs == 0 || tg_size == 0 || n_bufs < 0) return -1;
-    g->mega_pso = (__bridge id<MTLComputePipelineState>)pso_ptr;
-    g->mega_grid_tgs = grid_tgs;
-    g->mega_tg_size = tg_size;
+    if (!g || n_domains < 1 || !pso_ptrs || !grid_tgs_arr || !tg_size_arr || n_bufs < 0) return -1;
+    g->mega_domains.clear();
+    g->mega_domains.reserve(n_domains);
+    for (int i = 0; i < n_domains; i++) {
+        if (!pso_ptrs[i] || grid_tgs_arr[i] == 0 || tg_size_arr[i] == 0) return -1;
+        MegaDomainDispatch dd;
+        dd.pso = (__bridge id<MTLComputePipelineState>)pso_ptrs[i];
+        dd.grid_tgs = grid_tgs_arr[i];
+        dd.tg_size = tg_size_arr[i];
+        dd.cluster_group_index = cg_idx_arr ? cg_idx_arr[i] : 0u;
+        dd.use_cluster_binding = (use_bind_arr != nullptr) && (use_bind_arr[i] != 0u);
+        g->mega_domains.push_back(std::move(dd));
+    }
     g->mega_bufs.clear();
     g->mega_bufs.reserve(n_bufs);
     for (int i = 0; i < n_bufs; i++) {
         g->mega_bufs.push_back({(__bridge id<MTLBuffer>)buf_ptrs[i], buf_offs[i], buf_slots[i]});
     }
     return 0;
+}
+
+int mesh_metal_graph_set_megakernel(
+    MeshMetalGraph *g, void *pso_ptr, uint32_t grid_tgs, uint32_t tg_size,
+    int n_bufs, void **buf_ptrs, const uint64_t *buf_offs, const uint32_t *buf_slots
+) {
+    uint32_t cg = 0u;
+    uint8_t ub = 0u;
+    return mesh_metal_graph_set_megakernel_domains(
+        g, 1, &pso_ptr, &grid_tgs, &tg_size, &cg, &ub, n_bufs, buf_ptrs, buf_offs, buf_slots
+    );
 }
 
 int mesh_metal_graph_set_icb_control_psos(
@@ -1587,7 +1628,7 @@ static bool can_build_persistent_icb(MeshMetalGraph *g) {
 int mesh_metal_graph_finalize_with_plan(MeshMetalGraph *g, int requested_transport, int batch_window_steps) {
     if (!g) return -1;
     @autoreleasepool {
-        bool want_mega = (requested_transport == MESH_MTL_TRANSPORT_PERSISTENT_MEGAKERNEL) && g->use_mtl4 && g->num_streams == 1 && g->mega_pso != nil;
+        bool want_mega = (requested_transport == MESH_MTL_TRANSPORT_PERSISTENT_MEGAKERNEL) && g->use_mtl4 && g->num_streams == 1 && !g->mega_domains.empty();
         bool want_icb = (!want_mega) && (requested_transport == MESH_MTL_TRANSPORT_PERSISTENT_ICB) && can_build_persistent_icb(g);
 
         // Pre-reserve const_slab entries for all ICB copy_u32 counts when building ICB

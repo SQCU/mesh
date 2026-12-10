@@ -3086,6 +3086,8 @@ class AirModuleBuilder:
             "declare void @air.wg.barrier(i32, i32) local_unnamed_addr #15",
             *(f"declare i{w} @air.load.system_coherent.volatile.i{w}.p1i{w}(i{w} addrspace(1)* noundef) local_unnamed_addr #9" for w in (8, 16, 32, 64)),
             *(f"declare void @air.store.system_coherent.volatile.i{w}.p1i{w}(i{w}, i{w} addrspace(1)* noundef) local_unnamed_addr #9" for w in (8, 16, 32, 64)),
+            *(f"declare i{w} @air.load.system_coherent.i{w}.p1i{w}(i{w} addrspace(1)* noundef) local_unnamed_addr #9" for w in (8, 16, 32, 64)),
+            *(f"declare void @air.store.system_coherent.i{w}.p1i{w}(i{w}, i{w} addrspace(1)* noundef) local_unnamed_addr #9" for w in (8, 16, 32, 64)),
             "declare void @air.atomic.fence(i32, i32, i32) local_unnamed_addr #9",
             "declare i32 @air.atomic.global.load.i32(i32 addrspace(1)* nocapture, i32, i32, i1) local_unnamed_addr #9",
             "declare i32 @air.atomic.global.add.u.i32(i32 addrspace(1)* nocapture, i32, i32, i32, i1) local_unnamed_addr #9",

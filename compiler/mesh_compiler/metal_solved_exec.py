@@ -375,6 +375,7 @@ def _load_metal_graph_exec_lib() -> ctypes.CDLL:
         _bind_c(lib, "mesh_metal_graph_create", [vp, vp, ci, ci, vp, vp, vp], vp)
         _bind_c(lib, "mesh_metal_graph_destroy", [vp], None)
         _bind_c(lib, "mesh_metal_graph_set_megakernel", [vp, vp, u32, u32, ci, vp, vp, vp], ci)
+        _bind_c(lib, "mesh_metal_graph_set_megakernel_domains", [vp, ci, vp, vp, vp, vp, vp, ci, vp, vp, vp], ci)
         _bind_c(lib, "mesh_metal_graph_set_icb_control_psos", [vp, vp, vp, vp, vp, vp, vp], ci)
         _bind_c(lib, "mesh_metal_graph_add_resident", [vp, vp], ci)
         _bind_c(lib, "mesh_metal_graph_add_input_binding", [vp, vp, u64, vp, u64, vp, vp, vp], ci)
@@ -1272,7 +1273,7 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
             if requested is ExecutionTransport.PERSISTENT_MEGAKERNEL and mtl_ver >= 4 and not self._has_multi_stream:
                 live_ops = tuple(op for op in self.solved_tile_graph.ops if op.op_id not in self._execution_schedule.absorbed_ops)
                 kplan = plan.persistent_kernel_plan
-                if kplan is not None and kplan.execution_mode in ("single_domain", "die_partitioned"):
+                if kplan is not None and kplan.execution_mode in ("single_domain", "die_partitioned", "multi_dispatch_domain"):
                     from .solver_dispatch import EMITTERS
                     tile_by_op = {oid: (bm, bn, bk) for oid, bm, bn, bk in kplan.op_tile_shapes}
                     mega_dispatches: list[_MetalKernelDispatch] = []
@@ -1344,7 +1345,9 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                             gen_slots=self._gen_slots,
                         )
                 if mega_art is not None:
-                    mega_pso = self._load_pipelines(mega_art.metallib_bytes, (mega_art.kernel_name,), "apple_mega")[mega_art.kernel_name]
+                    dom_disps = mega_art.domain_dispatches or ((mega_art.kernel_name, int(mega_art.grid_tgs), 0, False),)
+                    pso_names = tuple(dict.fromkeys(kn for kn, _gt, _cg, _ub in dom_disps))
+                    mega_psos = self._load_pipelines(mega_art.metallib_bytes, pso_names, "apple_mega")
                     ring_in_buf = self._alloc_owned(max(16, self._gen_slots * mega_art.in_slot_stride)) if self.user_input_names else None
                     ring_out_buf = self._alloc_owned(max(16, self._gen_slots * mega_art.out_slot_stride)) if self.output_names else None
                     if ring_in_buf is not None:
@@ -1393,11 +1396,18 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                     mb_ptrs = (vp * max(1, n_mb))(*(b.handle for _sl, b, _off in mb_binds)) if n_mb else None
                     mb_offs = (u64 * max(1, n_mb))(*(b.base_offset + int(off) for _sl, b, off in mb_binds)) if n_mb else None
                     mb_slots = (u32 * max(1, n_mb))(*(int(sl) for sl, _b, _off in mb_binds)) if n_mb else None
-                    if lib.mesh_metal_graph_set_megakernel(
-                        g_ptr, mega_pso.handle, int(mega_art.grid_tgs), int(mega_art.threads_per_tg),
+                    n_dom = len(dom_disps)
+                    u8 = ctypes.c_uint8
+                    d_psos = (vp * n_dom)(*(mega_psos[kn].handle for kn, _gt, _cg, _ub in dom_disps))
+                    d_grids = (u32 * n_dom)(*(int(gt) for _kn, gt, _cg, _ub in dom_disps))
+                    d_tgs = (u32 * n_dom)(*(int(mega_art.threads_per_tg) for _ in dom_disps))
+                    d_cgs = (u32 * n_dom)(*(int(cg) for _kn, _gt, cg, _ub in dom_disps))
+                    d_binds = (u8 * n_dom)(*(1 if ub else 0 for _kn, _gt, _cg, ub in dom_disps))
+                    if lib.mesh_metal_graph_set_megakernel_domains(
+                        g_ptr, n_dom, d_psos, d_grids, d_tgs, d_cgs, d_binds,
                         n_mb, mb_ptrs, mb_offs, mb_slots,
                     ) != 0:
-                        raise RuntimeError("mesh_metal_graph_set_megakernel failed")
+                        raise RuntimeError("mesh_metal_graph_set_megakernel_domains failed")
                 else:
                     requested = ExecutionTransport.PERSISTENT_ICB
             if requested is ExecutionTransport.PERSISTENT_ICB and mtl_ver >= 4 and not self._has_multi_stream:
