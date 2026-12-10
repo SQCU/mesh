@@ -2375,7 +2375,13 @@ def solve_persistent_kernel_plan(
     out_bytes = sum(int(edges[nm].nbytes) for nm in output_names if nm in edges)
     wb_bytes = sum(int(sz) for s, d, sz in writeback_pairs if sz > 0 and s != d)
     t_io_base = ((2.0 * float(in_bytes + out_bytes) / (dram_bw * 1e9)) + (float(in_bytes + wb_bytes * 2) / (l2_bw * 1e9))) * 1e6
-    mega_extra_regs = 24 + 2 * min(4, len(live_ops))
+    has_multi_slice = any(
+        op.tile_program is not None
+        and isinstance(op.tile_program.op, ContractOp)
+        and isinstance(_codec_leaf(op.tile_program.weight_codec) if op.tile_program.weight_codec is not None else None, (MixedRadixPack, OzakiCrtCode))
+        for op in live_ops
+    )
+    mega_extra_regs = 32 + 4 * min(4, len(live_ops)) + (24 if has_multi_slice else 0)
     alpha_db = 0.65
 
     best_plan: PersistentKernelPlan | None = None
@@ -2383,6 +2389,7 @@ def solve_persistent_kernel_plan(
 
     for nsg in _pow2_up_to(1, max_nsg):
         threads = nsg * warp_sz
+        coop_occ_cap = max(1, min(ws, (int(cu.max_warps_per_cu) // nsg) * 3 // 4))
         op_cands: list[list[tuple[int, int, int, int, int, float, int, int, Any]]] = []
         valid_nsg = True
         for op in live_ops:
@@ -2407,7 +2414,7 @@ def solve_persistent_kernel_plan(
                         )
                         if p0 is None:
                             continue
-                        safe_occ = max(1, int(p0.active_tgs_per_cu))
+                        safe_occ = max(1, min(int(p0.active_tgs_per_cu), coop_occ_cap))
                         n_tiles = math.ceil(M / bm) * math.ceil(N / bn)
                         body_us = max(0.05, float(p0.est_us) - float(node.launch_alpha_us))
                         cands_i.append((bm, bn, op_bk, n_tiles, safe_occ, body_us, safe_occ, int(p0.sram_bytes), (prog, op_mode, op_cd)))
@@ -2419,7 +2426,7 @@ def solve_persistent_kernel_plan(
                     extra_regs=mega_extra_regs,
                 )
                 body_us = max(0.05, (float(p.est_us) - float(node.launch_alpha_us)) if p is not None else ((float(numel) * 4.0 / (l2_bw * 1e9)) * 1e6))
-                safe_occ = max(1, int(p.active_tgs_per_cu) if p is not None else max(1, int(cu.max_warps_per_cu) // nsg))
+                safe_occ = max(1, min(int(p.active_tgs_per_cu) if p is not None else max(1, int(cu.max_warps_per_cu) // nsg), coop_occ_cap))
                 n_tiles = max(1, math.ceil(numel / max(1, threads))) if isinstance(top, PointwiseOp) else max(1, int(prog.batch) * int(prog.m))
                 cands_i.append((0, 0, 0, n_tiles, safe_occ, body_us, safe_occ, int(p.sram_bytes) if p is not None else 0, None))
             if not cands_i:
@@ -2454,6 +2461,7 @@ def solve_persistent_kernel_plan(
             n_bars = n_op_bars + (1 if in_bytes > 0 else 0) + (1 if wb_bytes > 0 else 0)
             total_us = alpha_db + t_io_base + float(n_bars) * bar_us
             chosen_tiles: list[tuple[str, int, int, int]] = []
+            chosen_sram = 0
             feasible_g = True
             occ_g_cap = max(1, G // total_cus)
             for op, cands_i in zip(live_ops, op_cands):
@@ -2496,7 +2504,12 @@ def solve_persistent_kernel_plan(
                     feasible_g = False
                     break
                 total_us += best_op_us
+                chosen_sram = max(chosen_sram, int(best_c[7]))
                 chosen_tiles.append((op.op_id, best_c[0], best_c[1], best_c[2]))
+            if feasible_g and chosen_sram > 0:
+                sram_occ = max(1, int(cu.sram_bytes) // chosen_sram)
+                if G > total_cus * sram_occ:
+                    feasible_g = False
             if feasible_g and total_us < best_cost:
                 best_cost = total_us
                 best_plan = PersistentKernelPlan(

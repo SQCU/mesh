@@ -976,9 +976,10 @@ def _emit_cfg_epoch_ir(fields: Sequence[tuple[int, str]]) -> str:
     return "\n".join(lines + ["  %eplo64 = zext i32 %ep_lo to i64", "  %ephi64 = zext i32 %ep_hi to i64", "  %ephish = shl nuw i64 %ephi64, 32", "  %exp_ep = or i64 %eplo64, %ephish"]) + "\n"
 
 
-def _emit_coherent_poll_ir(ptr: str, bits: int, target: str, entry_lbl: str, done_lbl: str, pfx: str, *, bounded: bool = False) -> str:
+def _emit_coherent_poll_ir(ptr: str, bits: int, target: str, entry_lbl: str, done_lbl: str, pfx: str, *, bounded: bool = True) -> str:
+    del bounded
     ty = f"i{bits}"
-    st_br = f"  %{pfx}_m = icmp ult i32 %{pfx}_sn, 33554432\n  br i1 %{pfx}_m, label %{pfx}_h, label %{done_lbl}\n" if bounded else f"  br label %{pfx}_h\n"
+    st_br = f"  %{pfx}_m = icmp ult i32 %{pfx}_sn, 33554432\n  br i1 %{pfx}_m, label %{pfx}_h, label %{done_lbl}\n"
     return (
         f"  br label %{pfx}_h\n{pfx}_h:\n"
         f"  %{pfx}_sp = phi i32 [ 0, %{entry_lbl} ], [ %{pfx}_sn, %{pfx}_st ]\n"

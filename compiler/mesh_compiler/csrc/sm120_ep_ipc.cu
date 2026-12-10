@@ -343,8 +343,13 @@ __global__ void sm120_tile_vc_signal_kernel(const uint32_t* __restrict__ dev_seq
 __global__ void sm120_tile_vc_wait_kernel(const uint32_t* __restrict__ local_flag, uint32_t* __restrict__ dev_seq, int32_t vc_id) {
     if (blockIdx.x == 0 && threadIdx.x == 0) {
         const uint32_t target = dev_seq[vc_id] + 1U;
-        while (static_cast<int32_t>(ld_acquire_sys_u32(&local_flag[vc_id]) - target) < 0) polite_backoff();
-        dev_seq[vc_id] = target;
+        for (uint64_t spins = 0; spins < 200000000ULL; ++spins) {
+            if (static_cast<int32_t>(ld_acquire_sys_u32(&local_flag[vc_id]) - target) >= 0) {
+                dev_seq[vc_id] = target;
+                return;
+            }
+            polite_backoff();
+        }
     }
 }
 

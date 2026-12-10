@@ -2173,7 +2173,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     pf = sub.add_parser("fleet", help="Mint ParetoCertificates across all live hardware pools in parallel")
     pf.add_argument("--repo", default=str(_BIN_DIR.parent))
-    pf.add_argument("--pools", default="ctrl,tb5,m6,sm120")
+    pf.add_argument("--pools", default="tb5,m6,sm120")
     pf.add_argument("--hosts", default="", help="Optional comma-separated host_id filter")
     pf.add_argument("--git-rev", default="WORKTREE", help="Git revision to certify (e.g. HEAD or WORKTREE)")
     pf.add_argument("--ledger", default="")
