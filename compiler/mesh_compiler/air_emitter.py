@@ -1839,7 +1839,7 @@ class AirModuleBuilder:
                 f"{_ct_setup(ct_lo, '%c_raw', '%desc', desc_lo, '%nt', '%c_base', '%num_el', 'dlo')}\n{fhi_inits}{flo_inits}{ntt_inits}{yacc_inits}"
                 f"{body_ir}done:\n  ret void\n}}\n"
             )
-            return self._register(AirKernelSpec(name, "air_dyn", max_wg, dyn_args=oz_args, strict_ieee=True), ir)
+            return self._register(AirKernelSpec(name, "air_dyn", max_wg, dyn_args=oz_args, strict_ieee=(not fast_fhi)), ir)
 
         pwc = str(publish_wire_codec or "bf16").strip().lower()
         if pwc != "bf16" and not _is_compressed_wire_codec(pwc):
