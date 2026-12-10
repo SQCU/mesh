@@ -9,6 +9,7 @@ All ``CodecExpr`` constructors lower recursively into ONE pure-functional SSA
 
 from __future__ import annotations
 
+import math
 import struct
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -2342,11 +2343,16 @@ def describe_transducer_footprint(
         else:
             sb_scratch = (bn * bk * 2) if uses_tg else 0
             sram_b = int(stages * (bm * bk * ab_bpe + bn * bk * min(2.0, max(0.5, wb_bpe)))) + sb_scratch + stages * 8 + lut_b
-        frag_regs = int(((bm + bn) * min(bk, 32) * max(ab_bpe, max(0.5, wb_bpe)) / 4.0 + threads - 1) // threads)
+        wm_r = max(1, int(math.isqrt(nsg)))
+        while wm_r > 1 and (nsg % wm_r) != 0:
+            wm_r -= 1
+        wn_r = max(1, nsg // wm_r)
+        k_frag = min(bk, 32)
         if mr is not None and ec == "i8":
-            mr_frag_regs = int(((bm + bn) * min(bk, 32) / 4.0 + threads - 1) // threads)
+            mr_frag_regs = int(((wn_r * bm + wm_r * bn) * k_frag / 4.0 + threads - 1) // threads)
             est_regs = min(cu.max_regs_per_thread + 64, ((bm * bn + threads - 1) // threads) * (mr.row_pack * mr.col_pack + 1) + mr_frag_regs + frame_regs + decode_vregs)
         else:
+            frag_regs = int(((wn_r * bm * ab_bpe + wm_r * bn * max(0.5, wb_bpe)) * k_frag / 4.0 + threads - 1) // threads)
             est_regs = min(cu.max_regs_per_thread + 64, (bm * bn + threads - 1) // threads + frag_regs + frame_regs + decode_vregs)
 
     if sram_b > cu.usable_sram_bytes or est_regs > cu.max_regs_per_thread:

@@ -749,7 +749,9 @@ def _metal_run_timed_gpu_and_wall(exe: Any, x: Any) -> tuple[Any, float, float]:
     from mesh_compiler.metal_solved_exec import _ObjCRuntime
 
     active_tr = getattr(exe, "active_transport", None)
-    if active_tr in (ExecutionTransport.PERSISTENT_MEGAKERNEL, ExecutionTransport.PERSISTENT_ICB):
+    k_names = tuple(str(k).lower() for k in getattr(exe, "kernel_names", ()))
+    has_non_gpu_engine = any(("apple_ane" in k or "apple_sme2" in k) for k in k_names)
+    if has_non_gpu_engine or active_tr in (ExecutionTransport.PERSISTENT_MEGAKERNEL, ExecutionTransport.PERSISTENT_ICB):
         t0 = time.perf_counter()
         out = exe.run(x)
         wall_us = (time.perf_counter() - t0) * 1e6
