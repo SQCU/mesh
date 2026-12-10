@@ -2687,7 +2687,7 @@ def solve_persistent_kernel_plan(
     for nsg in _pow2_up_to(1, max_nsg):
         threads = nsg * warp_sz
         coop_occ_cap = max(1, min(ws, (int(cu.max_warps_per_cu) // nsg) * 3 // 4))
-        occ_body_cache: dict[tuple[int, int, int, int, int], float] = {}
+        occ_body_cache: dict[tuple[int, int, int, int, int, int], float] = {}
         op_cands: list[list[tuple[int, int, int, int, int, float, int, int, Any]]] = []
         valid_nsg = True
         for op in live_ops:
@@ -2782,10 +2782,19 @@ def solve_persistent_kernel_plan(
                 nz_doms = [c for c in dom_counts if c > 0]
                 imbalance_scale = (float(max(nz_doms)) * float(active_doms) / float(max(1, sum(nz_doms)))) if active_doms > 1 else 1.0
                 occ_g_cap = max(1, G // max(1, eff_cus))
-                if geom_kind == "pinned_single" and node.dies:
-                    d0_dram = max(1.0, float(node.dies[0].dram_bw_gbs) * float(node.mem_bw_efficiency))
-                    d0_l2 = max(1.0, float(node.dies[0].l2_bw_gbs))
-                    eff_t_io = ((2.0 * float(in_bytes + out_bytes) / (d0_dram * 1e9)) + (float(in_bytes + wb_bytes * 2) / (d0_l2 * 1e9))) * 1e6
+                active_die_objs = tuple(
+                    node.dies[d_i] for d_i, c_d in enumerate(dom_counts) if c_d > 0 and d_i < len(node.dies)
+                )
+                eval_node = (
+                    dc_replace(node, dies=active_die_objs)
+                    if (active_doms < n_coh and active_die_objs and len(active_die_objs) < len(node.dies))
+                    else node
+                )
+                eval_cus = max(1, int(eval_node.total_cus))
+                if eval_node is not node:
+                    act_dram = max(1.0, float(eval_node.total_dram_bw_gbs) * float(eval_node.mem_bw_efficiency))
+                    act_l2 = max(1.0, float(sum(d.l2_bw_gbs for d in eval_node.dies)))
+                    eff_t_io = ((2.0 * float(in_bytes + out_bytes) / (act_dram * 1e9)) + (float(in_bytes + wb_bytes * 2) / (act_l2 * 1e9))) * 1e6
                 else:
                     eff_t_io = t_io_base
 
@@ -2813,24 +2822,28 @@ def solve_persistent_kernel_plan(
                             ):
                                 continue
                             eff_body = body_us
-                            if eval_ctx is not None and n_tiles > G and occ_g_cap < safe_occ:
-                                ck = (op_idx, bm, bn, bk, occ_g_cap)
+                            need_reeval = (eval_node is not node) or (n_tiles > G and occ_g_cap < safe_occ)
+                            if eval_ctx is not None and need_reeval:
+                                ck = (op_idx, bm, bn, bk, min(occ_g_cap, safe_occ), active_doms)
                                 cached_b = occ_body_cache.get(ck)
                                 if cached_b is None:
                                     c_prog, c_mode, c_cd = eval_ctx
                                     p_g = _evaluate_candidate_plan(
-                                        c_prog, node, bm, bn, bk, 2, nsg, False,
+                                        c_prog, eval_node, bm, bn, bk, 2, nsg, False,
                                         split_override=1, exec_mode=c_mode,
                                         lowering_isa=LoweringISA.APPLE_NAX, exec_codomain_override=c_cd,
-                                        extra_regs=mega_extra_regs, max_occ_per_cu=occ_g_cap,
+                                        extra_regs=mega_extra_regs, max_occ_per_cu=min(occ_g_cap, safe_occ),
                                     )
-                                    cached_b = max(0.05, float(p_g.est_us) - float(node.launch_alpha_us)) if p_g is not None else body_us
+                                    cached_b = max(0.05, float(p_g.est_us) - float(eval_node.launch_alpha_us)) if p_g is not None else body_us
                                     occ_body_cache[ck] = cached_b
                                 eff_body = cached_b
-                            cu_slots0 = max(1, math.ceil(n_tiles / total_cus) * total_cus)
-                            we0 = min(1.0, n_tiles / float(total_cus)) if n_tiles < total_cus else (n_tiles / float(cu_slots0))
+                            elif eval_node is not node:
+                                bw_frac = max(1e-3, float(eval_node.total_dram_bw_gbs) / max(1.0, float(node.total_dram_bw_gbs)))
+                                eff_body = body_us / bw_frac
+                            cu_slots0 = max(1, math.ceil(n_tiles / eval_cus) * eval_cus)
+                            we0 = min(1.0, n_tiles / float(eval_cus)) if n_tiles < eval_cus else (n_tiles / float(cu_slots0))
                             active_cus = max(1, min(G, eff_cus))
-                            we_g = we0 if n_tiles <= active_cus else (we0 * min(1.0, float(active_cus) / float(total_cus)))
+                            we_g = we0 if n_tiles <= active_cus else (we0 * min(1.0, float(active_cus) / float(eval_cus)))
                             ws_ov_us = (
                                 ((2.0 * float(cu.barrier_latency_cycles) + 4.0) / (max(0.5, float(cu.clock_ghz)) * 1e3))
                                 * float(math.ceil(n_tiles / float(G)))
