@@ -1993,11 +1993,15 @@ def _solve_collective_plans_into_ledger(
         if len(eff_parts) >= 2 and peer_arches:
             from .fabric_flow_ir import solve_stage_participant_subset
             p_wc = getattr(prod_op.tile_program, "weight_codec", None) if (prod_op is not None and prod_op.tile_program is not None) else None
-            p_k = max(64, int(prod_op.tile_program.k)) if (prod_op is not None and prod_op.tile_program is not None and int(prod_op.tile_program.k) > 0) else max(64, int(cols))
+            p_k = max(64, int(ma.get("global_k", 0) or (int(prod_op.tile_program.k) if (prod_op is not None and prod_op.tile_program is not None and int(prod_op.tile_program.k) > 0) else int(cols))))
+            sub_wc_lbl, sub_wce = min(dedup_cands, key=lambda kv: float(effective_bpe(kv[1])))
+            sub_is_comp = is_compressed_wire_codec(sub_wc_lbl)
+            sub_wr = max(0.25, float(effective_bpe(sub_wce)) / 8.0) if (sub_is_comp or pinned_expr is not None) else float(elem_b)
+            sub_pk = True if sub_is_comp else False
             stage_sub_plan = solve_stage_participant_subset(
                 codec_expr=p_wc, m=max(1, int(rows)), n=max(1, int(cols)), k=p_k,
                 fabric=eff_fab, participants=eff_parts, node_arches=peer_arches, dma_caps=eff_caps,
-                elem_bytes=elem_b, collective_kind=ck, wire_codec=dedup_cands[0][0],
+                elem_bytes=elem_b, collective_kind=ck, wire_codec=sub_wc_lbl, wire_ratio=sub_wr, is_packed_wire=sub_pk,
             )
             act_set = set(stage_sub_plan.active_participants)
             if act_set and len(act_set) < len(eff_parts):

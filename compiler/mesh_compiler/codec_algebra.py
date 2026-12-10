@@ -166,7 +166,7 @@ _ATOM_STRUCTURES: dict[AtomKind, CodecStructure] = {
     AtomKind.INT6: CodecStructure(6.25, 64, 64, unpack_ops_by_operand=((HwOperand.I8, 17.0), (HwOperand.BF16, 17.0)), pack_ops_per_elem=6.0, supports_had_passthrough=True),
     AtomKind.INT8: CodecStructure(8.25, 64, 64, unpack_ops_by_operand=((HwOperand.I8, 0.5), (HwOperand.BF16, 2.0)), pack_ops_per_elem=2.5, supports_had_passthrough=True),
     AtomKind.FP4_E2M1: CodecStructure(4.50, 16, 64, unpack_ops_by_operand=((HwOperand.FP4, 0.5), (HwOperand.I8, 2.5), (HwOperand.BF16, 3.0)), pack_ops_per_elem=4.0),
-    AtomKind.FP8_E4M3: CodecStructure(8.25, 32, 64, unpack_ops_by_operand=((HwOperand.FP8, 0.5), (HwOperand.BF16, 2.0)), pack_ops_per_elem=2.0),
+    AtomKind.FP8_E4M3: CodecStructure(8.25, 32, 64, unpack_ops_by_operand=((HwOperand.FP8, 0.5), (HwOperand.BF16, 16.0)), pack_ops_per_elem=2.0),
     AtomKind.LUT4_16: CodecStructure(4.25, 64, 64, unpack_ops_by_operand=((HwOperand.I8, 2.0), (HwOperand.BF16, 3.5), (HwOperand.F16, 3.5)), pack_ops_per_elem=6.0, sram_lut_bytes=64, requires_aot=False, supports_had_passthrough=True),
     AtomKind.RVQ_27B: CodecStructure(3.75, 64, 64, unpack_ops_by_operand=((HwOperand.I8, 2.5), (HwOperand.BF16, 3.0)), pack_ops_per_elem=15000.0, sram_lut_bytes=4096, requires_aot=True),
     AtomKind.STREAM_LUT_I8: CodecStructure(2.0, 64, 64, unpack_ops_by_operand=((HwOperand.I8, 1.55), (HwOperand.BF16, 3.55), (HwOperand.F16, 3.55)), pack_ops_per_elem=14000.0, sram_lut_bytes=4, requires_aot=True, supports_had_passthrough=True),

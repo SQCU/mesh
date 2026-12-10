@@ -1027,6 +1027,70 @@ def solve_collective_execution_plan(
                     elif md == "v2u": last_w[u] = pi
                     else: last_w[v] = pi
             if best is None or (cand_l := _plan(tuple(l_stages), round(l_cus, 4), int(bn_nid), l_stages[0].strip_count if l_stages else 1, "allreduce")).est_us < best.est_us - 1e-9: best = cand_l
+    if can_fact and ws >= 3:
+        sh_b_r = max(1, min(tot_in_b, tot_out_b)) if in_bytes is not None else max(1, int(rows * cols * eb))
+        ep_r, wfb_r = _sh_spec(sh_b_r)
+        dir_lat: dict[tuple[Any, Any], float] = {}
+        for lk in fabric.links:
+            if use_dev or not lk.is_intra_node:
+                lu, lv = _ep(lk, use_dev, False), _ep(lk, use_dev, True)
+                dir_lat[(lu, lv)] = min(dir_lat.get((lu, lv), float("inf")), float(lk.latency_us))
+        ring_edges_ok = all(dir_bw.get((p_eps[u], p_eps[(u + 1) % ws]), 0.0) > 0.0 and dir_bw.get((p_eps[(u + 1) % ws], p_eps[u]), 0.0) > 0.0 for u in range(ws))
+        if ring_edges_ok:
+            ring_bw = min(min(dir_bw[(p_eps[u], p_eps[(u + 1) % ws])], dir_bw[(p_eps[(u + 1) % ws], p_eps[u])]) for u in range(ws))
+            ring_lat = max(max(dir_lat.get((p_eps[u], p_eps[(u + 1) % ws]), float(caps.hop_alpha_us)), dir_lat.get((p_eps[(u + 1) % ws], p_eps[u]), float(caps.hop_alpha_us))) for u in range(ws))
+            t_ring_comm = (float(ws - 1) / float(ws)) * (wfb_r / (max(1e-6, ring_bw) * 1e3)) + 2.0 * float(ws // 2) * ring_lat
+            cand_s_r = [1]
+            if int(grid_row) >= 2:
+                cand_s_r.extend(s for s in range(2, min(mstrips, int(grid_row), int(rows)) + 1) if int(grid_row) % s == 0 and int(rows) % s == 0 and gslots * s <= rem_sl0)
+            best_r_us, best_r_s = float("inf"), 1
+            for s in cand_s_r:
+                ev_r = (max(comp_us + t_ring_comm / s, comp_us / s + t_ring_comm) if (comp_us > 0.0 and s > 1) else (comp_us + t_ring_comm)) + s * float(caps.doorbell_alpha_us) + 0.05 * (s - 1)
+                if ev_r < best_r_us - 1e-9:
+                    best_r_us, best_r_s = ev_r, int(s)
+            pm_ring = [(1 << u) | (1 << ((u + 1) % ws)) | (1 << ((u - 1) % ws)) for u in range(ws)]
+            fp_rs = [(u, (u + 1) % ws, 0) for u in range(ws)] + [((u + 1) % ws, u, 0) for u in range(ws)]
+            res_rs = (TRANSPORT_DIRECT_RING, best_r_s, 0, round(best_r_us, 4), gslots * best_r_s if rem_sl0 >= gslots * best_r_s else 0, "row")
+            cand_ring = _plan((_mk(0, "ring_allreduce", pm_ring, [0] * ws, [0] * ws, int(rows), 0, res_rs, -1, -1, True, eppf=ep_r, st_ck="allreduce", shard_b_ov=sh_b_r, flow_pairs_ov=fp_rs),), round(best_r_us, 4), int(bn_nid), best_r_s, "allreduce")
+            if best is None or cand_ring.est_us < best.est_us - 1e-9:
+                best = cand_ring
+        for g0 in range(2, ws):
+            if ws % g0 != 0:
+                continue
+            g1 = ws // g0
+            if g1 < 2:
+                continue
+            grp_nbr = lambda u, _g0=g0: (u // _g0) * _g0 + ((u + 1) % _g0)
+            ax0_grp = all(dir_bw.get((p_eps[u], p_eps[grp_nbr(u)]), 0.0) > 0.0 and dir_bw.get((p_eps[grp_nbr(u)], p_eps[u]), 0.0) > 0.0 for u in range(ws))
+            ax0_glb = all(dir_bw.get((p_eps[u], p_eps[(u + 1) % ws]), 0.0) > 0.0 and dir_bw.get((p_eps[(u + 1) % ws], p_eps[u]), 0.0) > 0.0 for u in range(ws))
+            ax1_ok = all(dir_bw.get((p_eps[u], p_eps[(u + g0) % ws]), 0.0) > 0.0 and dir_bw.get((p_eps[(u + g0) % ws], p_eps[u]), 0.0) > 0.0 for u in range(ws))
+            if not ((ax0_grp or ax0_glb) and ax1_ok):
+                continue
+            ax0_pairs = [(u, grp_nbr(u)) for u in range(ws)] if ax0_grp else [(u, (u + 1) % ws) for u in range(ws)]
+            ax1_pairs = [(u, (u + g0) % ws) for u in range(ws)]
+            b0 = min(min(dir_bw[(p_eps[u], p_eps[v])], dir_bw[(p_eps[v], p_eps[u])]) for u, v in ax0_pairs)
+            b1 = min(min(dir_bw[(p_eps[u], p_eps[v])], dir_bw[(p_eps[v], p_eps[u])]) for u, v in ax1_pairs)
+            lat0 = max(max(dir_lat.get((p_eps[u], p_eps[v]), float(caps.hop_alpha_us)), dir_lat.get((p_eps[v], p_eps[u]), float(caps.hop_alpha_us))) for u, v in ax0_pairs)
+            lat1 = max(max(dir_lat.get((p_eps[u], p_eps[v]), float(caps.hop_alpha_us)), dir_lat.get((p_eps[v], p_eps[u]), float(caps.hop_alpha_us))) for u, v in ax1_pairs)
+            t_bw_2d = (float(g0 - 1) / float(g0)) * (wfb_r / (max(1e-6, b0) * 1e3)) + (float(g1 - 1) / float(g1)) * ((wfb_r / float(g0)) / (max(1e-6, b1) * 1e3))
+            t_lat_2d = 2.0 * float(g0 // 2) * lat0 + (1.0 if g1 == 2 else 2.0 * float(g1 // 2)) * lat1
+            t_2d_comm = t_bw_2d + t_lat_2d
+            cand_s_2d = [1]
+            if int(grid_row) >= 2:
+                cand_s_2d.extend(s for s in range(2, min(mstrips, int(grid_row), int(rows)) + 1) if int(grid_row) % s == 0 and int(rows) % s == 0 and gslots * s <= rem_sl0)
+            best_2d_us, best_2d_s = float("inf"), 1
+            for s in cand_s_2d:
+                ev_2d = (max(comp_us + t_2d_comm / s, comp_us / s + t_2d_comm) if (comp_us > 0.0 and s > 1) else (comp_us + t_2d_comm)) + s * float(caps.doorbell_alpha_us) + 0.05 * (s - 1)
+                if ev_2d < best_2d_us - 1e-9:
+                    best_2d_us, best_2d_s = ev_2d, int(s)
+            pm_2d = [1 << u for u in range(ws)]
+            for u, v in (*ax0_pairs, *ax1_pairs):
+                pm_2d[u] |= 1 << v; pm_2d[v] |= 1 << u
+            fp_2d = [(u, v, 0) for u, v in (*ax0_pairs, *ax1_pairs)]
+            res_2d = (TRANSPORT_DIRECT_RING, best_2d_s, 0, round(best_2d_us, 4), gslots * best_2d_s if rem_sl0 >= gslots * best_2d_s else 0, "row")
+            cand_2d = _plan((_mk(0, "ring2d_allreduce", pm_2d, [0] * ws, [0] * ws, int(rows), 0, res_2d, -1, -1, True, eppf=ep_r, st_ck="allreduce", shard_b_ov=sh_b_r, flow_pairs_ov=fp_2d),), round(best_2d_us, 4), int(bn_nid), best_2d_s, "allreduce")
+            if best is None or cand_2d.est_us < best.est_us - 1e-9:
+                best = cand_2d
     assert best is not None
     return best
 
@@ -1220,19 +1284,34 @@ def solve_stage_participant_subset(
     g_row = max(1, (int(m) + 31) // 32)
 
     def _eval_subset(sub_indices: Sequence[int]) -> tuple[float, float, float, tuple[int, ...]]:
-        sub_s = [speed_by_idx[r] for r in sub_indices]
-        sub_alloc = allocate_heterogeneous_blocks_minmax(sub_s, [tot_grains] * len(sub_indices), tot_grains)
+        # Exact Beaumont (2001) / Ibaraki-Katoh (1988) greedy min-max allocation on each rank's nondecreasing cost function
+        k_alloc = [0] * len(sub_indices)
+        rank_arches = [arches.get(pn[r], ref_arch) for r in sub_indices]
+        cost_cache: dict[tuple[int, int], float] = {}
+        def _rank_cost(li: int, grains_c: int) -> float:
+            if grains_c <= 0:
+                return 0.0
+            key_c = (li, grains_c)
+            if key_c not in cost_cache:
+                cost_cache[key_c] = float(derive_local_linear_cost(rank_arches[li], c_struct, max(1, int(m)), max(1, int(n)), grains_c * g).time_us)
+            return cost_cache[key_c]
+        if len(sub_indices) == 1:
+            k_alloc[0] = tot_grains
+        else:
+            for _ in range(tot_grains):
+                best_li = min(range(len(sub_indices)), key=lambda li: (_rank_cost(li, k_alloc[li] + 1), k_alloc[li], -speed_by_idx[sub_indices[li]]))
+                k_alloc[best_li] += 1
         full_shards = [0] * ws
         comp_us = 0.0
-        for r, gr_cnt in zip(sub_indices, sub_alloc):
+        for li, (r, gr_cnt) in enumerate(zip(sub_indices, k_alloc)):
             ext_r = int(gr_cnt) * g
             full_shards[r] = ext_r
-            if ext_r > 0:
-                a = arches.get(pn[r], ref_arch)
-                comp_us = max(comp_us, float(derive_local_linear_cost(a, c_struct, max(1, int(m)), max(1, int(n)), ext_r).time_us))
-        if len(sub_indices) <= 1:
+            if gr_cnt > 0:
+                comp_us = max(comp_us, _rank_cost(li, gr_cnt))
+        active_sub = [r for r, gr_cnt in zip(sub_indices, k_alloc) if gr_cnt > 0]
+        if len(active_sub) <= 1:
             return comp_us, 0.0, comp_us, tuple(full_shards)
-        sub_parts = tuple(participants[r] for r in sub_indices)
+        sub_parts = tuple(participants[r] for r in sorted(active_sub))
         cplan = solve_collective_execution_plan(
             rows=max(1, int(m)), cols=max(1, int(n)), elem_bytes=max(1, int(elem_bytes)),
             wire_ratio=float(wire_ratio), is_packed_wire=bool(is_packed_wire), grid_row=g_row,

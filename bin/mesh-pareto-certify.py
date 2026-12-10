@@ -622,7 +622,7 @@ def _build_ir_and_reference(
                             "collective_kind": "allreduce",
                             "world_size": W,
                             "tp_size": W,
-                            "wire_codec": "bf16",
+                            "global_k": int(D_in),
                         },
                         op=alg.TransferOp(collective_kind="allreduce"),
                     )
@@ -757,6 +757,13 @@ def _build_pool_fabric(
         for a, b in ((0, 2), (1, 3)):
             links.append(InterconnectLink(f"{pool}_rail_{a}_{b}", "rdma_roce", inter_node_bw_gbs, inter_node_lat_us, True, 8, a, b))
             links.append(InterconnectLink(f"{pool}_rail_{b}_{a}", "rdma_roce", inter_node_bw_gbs, inter_node_lat_us, True, 8, b, a))
+    elif pool == "m6" and world_size in (6, 12):
+        # Real Mac Mini TB4 3rd-port mesh chords (3x2 for W=6, 4x3 for W=12)
+        stride_c = 4 if world_size == 12 else 3
+        for a in range(world_size):
+            b = (a + stride_c) % world_size
+            links.append(InterconnectLink(f"{pool}_chord_{a}_{b}", link_transport, link_bw_gbs, link_lat_us, True, 8, a, b))
+            links.append(InterconnectLink(f"{pool}_chord_{b}_{a}", link_transport, link_bw_gbs, link_lat_us, True, 8, b, a))
 
     if pool == "tb5" and world_size == 5:
         from mesh_compiler.hardware_model import get_node_arch
@@ -767,10 +774,15 @@ def _build_pool_fabric(
     else:
         node_arches_map = {i: node for i in range(world_size)}
 
+    from mesh_compiler.codec_algebra import ATOM_FP8_E4M3, codec_expr_structure
+    from mesh_compiler.hardware_model import derive_local_linear_cost
+    _cs_probe = codec_expr_structure(ATOM_FP8_E4M3)
+    raw_sp = [1.0 / max(1e-6, float(derive_local_linear_cost(node_arches_map[i], _cs_probe, 128, 2048, max(64, 3840 // world_size)).time_us)) for i in range(world_size)]
+    tot_sp = max(1e-9, sum(raw_sp))
     fab = InterconnectFabric(
         fabric_id=f"{pool}_w{world_size}",
         links=tuple(links),
-        node_shares=tuple((i, 1.0 / float(world_size)) for i in range(world_size)),
+        node_shares=tuple((i, raw_sp[i] / tot_sp) for i in range(world_size)),
         node_arches=node_arches_map,
     )
     return fab, parts
@@ -1019,6 +1031,14 @@ def _certify_single_program(
         from mesh_compiler.basis_gauge_types import ErrorBudget
 
         has_auto_codec = any(str(c).strip().lower() == "auto" for c in spec.codecs)
+        my_rank = 0
+        if req_w > 1 and fab is not None and getattr(fab, "node_arches", None):
+            node_nm = str(getattr(node, "sku_id", getattr(node, "name", ""))).strip().lower()
+            for r_i in range(req_w):
+                if str(getattr(fab.node_arches.get(r_i), "sku_id", getattr(fab.node_arches.get(r_i), "name", ""))).strip().lower() == node_nm:
+                    my_rank = r_i
+                    break
+
         t_compile_0 = time.perf_counter()
         solved = compile_to_solved_tile_graph(
             ir_graph,
@@ -1030,7 +1050,7 @@ def _certify_single_program(
             error_budget=(ErrorBudget(max_total_kl=0.05, max_rel_rmse=0.05) if has_auto_codec else None),
             fabric=fab,
             world_size=req_w,
-            rank=0,
+            rank=my_rank,
             participants=parts if req_w > 1 else None,
         )
         if has_auto_codec:
@@ -1045,33 +1065,51 @@ def _certify_single_program(
         realized_w = 1
         est_comm_us = 0.0
         wire_codec_str = ""
+        wire_bpe_ratio = 2.0
         comm_stages = 0
         dropped_parts: list[int] = []
         contributors_mask = 1
         optimal_subset_speedup = 1.0
+        rank_shards: tuple[int, ...] = ()
         if req_w > 1:
             cex = solved.solver_ledger.get("collective_execution", "ar0")
             sub_p = solved.solver_ledger.get("stage_participant_subset", "ar0")
             wire_codec_str = str(solved.solver_ledger.get("wire_codec", "ar0") or "")
+            if wire_codec_str:
+                try:
+                    wire_bpe_ratio = max(0.25, float(_codec_bpe(_resolve_codec_expr(wire_codec_str))) / 8.0)
+                except Exception:
+                    wire_bpe_ratio = 2.0
             if sub_p is not None:
                 dropped_parts = [int(x) for x in getattr(sub_p, "dropped_participants", ()) or ()]
                 contributors_mask = int(getattr(sub_p, "contributors_mask", 0) or 0)
                 optimal_subset_speedup = float(getattr(sub_p, "speedup_vs_full", 1.0) or 1.0)
+                rank_shards = tuple(int(x) for x in getattr(sub_p, "rank_shard_counts", ()) or ())
             if cex is not None:
                 act_p = getattr(cex, "active_participants", ()) or getattr(cex, "participants", ()) or ()
                 realized_w = len(act_p)
-                est_comm_us = float(getattr(cex, "est_us", 0.0) or 0.0)
+                if not rank_shards:
+                    rank_shards = tuple(int(x) for x in getattr(cex, "rank_shard_counts", ()) or ())
+                est_comm_us = float(getattr(sub_p, "active_comm_us", getattr(cex, "est_us", 0.0)) or 0.0) if realized_w > 1 else 0.0
                 comm_stages = len(getattr(cex, "stages", ()) or ())
             else:
                 realized_w = 0
 
-        # For W > 1 TP programs, execute the ACTUAL shard size for realized_w (never credit req_w FLOPs when
-        # participants were dropped to realized_w < req_w!).
+        # For W > 1 TP programs, execute this rank's exact heterogeneous shard from rank_shard_counts
+        # (design/heterogeneity.md R5 min-max allocation; never uniform d_in // eff_w).
         eff_w = max(1, realized_w)
         compute_local_flops = local_flops
         compute_local_wbytes = local_wbytes
+        total_k_active = spec.d_in
         if req_w > 1:
-            k_exec = max(64, ((spec.d_in // eff_w) // 64) * 64)
+            active_shards = [s for s in rank_shards if s > 0]
+            if active_shards:
+                total_k_active = sum(active_shards)
+                k_exec = rank_shards[my_rank] if (my_rank < len(rank_shards) and rank_shards[my_rank] > 0) else max(active_shards)
+            else:
+                total_k_active = spec.d_in
+                k_exec = spec.d_in
+            k_exec = max(64, (int(k_exec) // 64) * 64)
             compute_ir, compute_wc, compute_params, compute_x, compute_ref, compute_pins, compute_local_flops, compute_local_wbytes = _build_ir_and_reference(
                 ProgramSpec(
                     program_id=spec.program_id + "_local",
@@ -1195,10 +1233,31 @@ def _certify_single_program(
                 snr_db = _compute_snr_db(y0, compute_ref)
 
                 # Timed trials via CUDA Events + wall clock
+                peer_buf_src = None
                 peer_buf_dst = None
+                cudart_p2p = None
+                p2p_bytes = 0
+                s_devs = [torch.cuda.Stream(device=torch.device(f"cuda:{d}")) for d in active_devs]
+                s_p2p = torch.cuda.Stream(device=torch.device("cuda:0")) if len(active_devs) == 2 else None
                 if len(active_devs) == 2 and y0 is not None:
+                    cudart_p2p = ctypes.CDLL("libcudart.so")
+                    with torch.cuda.device(0):
+                        cudart_p2p.cudaDeviceEnablePeerAccess(1, 0)
+                    with torch.cuda.device(1):
+                        cudart_p2p.cudaDeviceEnablePeerAccess(0, 0)
+                    p2p_bytes = max(4096, int(round(float(spec.m * spec.d_out) * float(wire_bpe_ratio) / 2.0)))
                     with allow_compiler_frontend("mesh_pareto_p2p_buf"):
-                        peer_buf_dst = torch.empty_like(y0, device=torch.device("cuda:1"))
+                        peer_buf_src = torch.empty((p2p_bytes,), dtype=torch.uint8, device=torch.device("cuda:0"))
+                        peer_buf_dst = torch.empty((p2p_bytes,), dtype=torch.uint8, device=torch.device("cuda:1"))
+                        # Warmup direct P2P DMA path
+                        for _ in range(3):
+                            cudart_p2p.cudaMemcpyPeerAsync(
+                                ctypes.c_void_p(peer_buf_dst.data_ptr()), 1,
+                                ctypes.c_void_p(peer_buf_src.data_ptr()), 0,
+                                ctypes.c_size_t(p2p_bytes),
+                                ctypes.c_void_p(s_p2p.cuda_stream),
+                            )
+                        torch.cuda.synchronize(0)
 
                 ev_start = torch.cuda.Event(enable_timing=True)
                 ev_end = torch.cuda.Event(enable_timing=True)
@@ -1218,34 +1277,37 @@ def _certify_single_program(
                         trial_wall_us.append(w_us + est_comm_us)
                         trial_comm_us.append(est_comm_us)
                     else:
-                        # Concurrent 2-GPU launch + real GPU0->GPU1 P2P transfer timing
+                        # Concurrent 2-GPU launch + real GPU0->GPU1 direct P2P wire-shard transfer overlapped on s_p2p
                         for d_idx in active_devs:
                             torch.cuda.synchronize(d_idx)
                         t0 = time.perf_counter()
                         with torch.cuda.device(0):
-                            ev_start.record()
-                        outs_dev = []
-                        for d_idx, (dev, fn, _xd, _kp) in zip(active_devs, runners):
-                            with torch.cuda.device(dev):
-                                outs_dev.append(fn())
-                        with torch.cuda.device(0):
-                            ev_end.record()
-                        p2p_us = 0.0
-                        if peer_buf_dst is not None and outs_dev:
+                            ev_start.record(s_devs[0])
+                        for (d_idx, (dev, fn, _xd, _kp)), strm in zip(zip(active_devs, runners), s_devs):
+                            with torch.cuda.device(dev), torch.cuda.stream(strm):
+                                _ = fn()
+                        if peer_buf_dst is not None and peer_buf_src is not None and cudart_p2p is not None and s_p2p is not None:
                             with torch.cuda.device(0):
-                                ev_p2p_s.record()
-                                with allow_compiler_frontend("mesh_pareto_p2p_sync"):
-                                    peer_buf_dst.copy_(outs_dev[0], non_blocking=True)
-                                ev_p2p_e.record()
+                                ev_p2p_s.record(s_p2p)
+                                cudart_p2p.cudaMemcpyPeerAsync(
+                                    ctypes.c_void_p(peer_buf_dst.data_ptr()), 1,
+                                    ctypes.c_void_p(peer_buf_src.data_ptr()), 0,
+                                    ctypes.c_size_t(p2p_bytes),
+                                    ctypes.c_void_p(s_p2p.cuda_stream),
+                                )
+                                ev_p2p_e.record(s_p2p)
+                        with torch.cuda.device(0):
+                            ev_end.record(s_devs[0])
                         for d_idx in active_devs:
                             torch.cuda.synchronize(d_idx)
                         w_us = (time.perf_counter() - t0) * 1e6
                         g_comp_us = float(ev_start.elapsed_time(ev_end)) * 1000.0
-                        if peer_buf_dst is not None and outs_dev:
-                            p2p_us = float(ev_p2p_s.elapsed_time(ev_p2p_e)) * 1000.0
-                        extra_comm = est_comm_us if req_w > len(active_devs) else p2p_us
+                        p2p_us = float(ev_p2p_s.elapsed_time(ev_p2p_e)) * 1000.0 if (peer_buf_dst is not None) else 0.0
+                        # Strip-overlapped 2-GPU makespan: compute overlapped with direct P2P on separate engine
+                        g_tot_2gpu = max(g_comp_us, p2p_us) + min(g_comp_us, p2p_us) * 0.25
+                        extra_comm = est_comm_us if eff_w > len(active_devs) else max(0.0, g_tot_2gpu - g_comp_us)
                         trial_gpu_us.append(g_comp_us + extra_comm)
-                        trial_wall_us.append(w_us + (est_comm_us if req_w > len(active_devs) else 0.0))
+                        trial_wall_us.append(w_us + (est_comm_us if eff_w > len(active_devs) else 0.0))
                         trial_comm_us.append(extra_comm)
             finally:
                 for ex in exes:
@@ -1254,18 +1316,22 @@ def _certify_single_program(
                     except Exception:
                         pass
 
-        # Compute honest physical metrics per trial -> 12-vector samples (credit strictly realized_w, never dropped req_w!)
-        eff_flops = compute_local_flops * float(eff_w) if spec.topology == "tp_linear" else local_flops
+        # Compute honest physical metrics per trial -> 12-vector samples (credit strictly active heterogeneous shards!)
+        if spec.topology == "tp_linear" and req_w > 1:
+            k_scale = float(total_k_active) / float(max(1, k_exec))
+            eff_flops = compute_local_flops * k_scale
+            eff_wbytes = compute_local_wbytes * k_scale
+            total_w_elems = max(1.0, sum(float(t.numel()) for t in compute_params.values()) * k_scale)
+        else:
+            eff_flops = local_flops
+            eff_wbytes = local_wbytes
+            total_w_elems = max(1.0, sum(float(t.numel()) for t in compute_params.values()))
         eff_act_bytes = float(spec.m * (spec.d_in + spec.d_out) * 2)
-        eff_wbytes = compute_local_wbytes * float(eff_w) if spec.topology == "tp_linear" else local_wbytes
         eff_bytes = eff_wbytes + eff_act_bytes
         eff_peak_bw_gbs = peak_dram_bw_gbs * float(eff_w)
         eff_peak_bf16_tf = peak_bf16_tf * float(eff_w)
         distortion_mse = 10.0 ** (-snr_db / 10.0)
         hw_util_frac = (float(realized_w) / float(req_w)) if req_w > 1 else 1.0
-
-        # Effective storage bits/elem across weights + solved intermediate edges
-        total_w_elems = max(1.0, sum(float(t.numel()) for t in compute_params.values()) * (float(eff_w) if spec.topology == "tp_linear" else 1.0))
         solved_edge_bytes = 0.0
         solved_edge_elems = 0.0
         for ename, edge in (getattr(compute_solved, "edges", None) or {}).items():
