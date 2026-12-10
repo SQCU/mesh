@@ -2987,7 +2987,7 @@ def compile_to_solved_tile_graph(
             output_names = stripped_sentinels
         ir_graph = ir_graph.derive(nodes=[nd for nd in ir_graph.nodes if not (nd.attrs.get("is_graph_output") and not nd.outputs)], pass_name="compile_to_solved_tile_graph.strip_output_sentinels")
     if eff_weight_codecs: ir_graph = _bind_weight_codecs_to_graph(ir_graph, eff_weight_codecs, pinned_edge_states=eff_pinned)
-    egraph_rep = canonicalize_graph_via_egraph(ir_graph, node=node, fabric=eff_fabric or eff_cluster, transport_profile=transport_profile) if ir_graph.nodes else None
+    egraph_rep = canonicalize_graph_via_egraph(ir_graph) if ir_graph.nodes else None
     if egraph_rep is not None and isinstance(egraph_rep.graph, MeshIRGraph): ir_graph = egraph_rep.graph
     mg: MeshIRGraph = fuse_epilogue_and_transfer_ops(ir_graph, node=node, output_names=output_names) if ir_graph.nodes else ir_graph
     dp_plan = solve_graph_lowering_plan(mg, node, candidate_states=candidate_states, output_names=output_names, pinned_edge_states=eff_pinned, cluster=eff_cluster, dma_caps=eff_dma_caps, fabric=eff_fabric, transport_profile=transport_profile, error_budget=error_budget, edge_codec_constraints=edge_codec_constraints)
@@ -3202,26 +3202,15 @@ def compile_to_solved_tile_graph(
                 if (hi_nm := hi_edge_of.get(a_edge) or (orig_act_in if (orig_act_in is not None and orig_act_in != a_edge and estate.get(orig_act_in, STD_BF16_STATE).is_bf16) else None)) is not None: op_attrs_d["act_hi_edge"] = hi_nm
         final_ops.append(SolvedTileOp(sp.node_id, sp.op_kind, tp_obj, tuple(rewired_in), out_names, op_in_state, eo, op_isa, op_plan, ep_ops, False, None, None, op_est_us, nd, tuple(sorted((str(k), v) for k, v in op_attrs_d.items())), bilinear_pair=ch.bilinear_pair))
 
-    consumed: set[str] = set(); produced: set[str] = set(); fw_step: dict[str, int] = {}; lr_step: dict[str, int] = {}; use_steps_map: dict[str, set[int]] = {}; ref_order: list[str] = []
-    seen_ref: set[str] = set()
-    hb_edges: list[tuple[int, int]] = []
-    last_step_by_stream: dict[int, int] = {}
+    consumed: set[str] = set(); produced: set[str] = set(); fw_step: dict[str, int] = {}; lr_step: dict[str, int] = {}; ref_order: list[str] = []; seen_ref: set[str] = set()
     for si, op in enumerate(final_ops):
         op_ad = dict(op.attrs)
-        sid = int(op_ad.get("stream_id", 0))
-        if sid in last_step_by_stream:
-            hb_edges.append((last_step_by_stream[sid], si))
-        last_step_by_stream[sid] = si
         for ein in (*op.in_edges, *(e for k in ("act_scale_edge", "act_hi_edge") if isinstance((e := op_ad.get(k)), str) and e in estate)):
             if ein not in seen_ref: seen_ref.add(ein); ref_order.append(ein)
             consumed.add(ein); lr_step[ein] = max(lr_step.get(ein, si), si)
-            use_steps_map.setdefault(ein, set()).add(si)
-            if (p_step := fw_step.get(ein)) is not None and p_step != si:
-                hb_edges.append((p_step, si))
         for eout in op.out_edges:
             if eout not in seen_ref: seen_ref.add(eout); ref_order.append(eout)
             produced.add(eout); fw_step.setdefault(eout, si)
-    dag_hb = build_happens_before_closure(len(final_ops), hb_edges) if len(last_step_by_stream) > 1 else None
     w_list = [nm for nm in ref_order if eis_w.get(nm, False)]; w_set, in_list, out_list = set(w_list), [], []
     for nm in (*(input_names or ()), *ref_order):
         if nm in estate and nm not in w_set and nm not in in_list and (nm in (input_names or ()) or nm not in produced):
@@ -3244,9 +3233,7 @@ def compile_to_solved_tile_graph(
         else: nb = _compute_edge_nbytes(nel, st)
         enbytes[nm] = nb
         if nm not in in_set and nm not in out_set and nm not in w_set and nm not in pers_set:
-            ds = fw_step[nm]
-            u_steps = tuple(sorted(use_steps_map.get(nm, {ds})))
-            lifetimes.append(BufferLifetime(nm, nb, ds, max(ds, lr_step.get(nm, ds)), 256, False, remat_cost_us=eprod_us.get(nm, 0.0), use_steps=u_steps))
+            ds = fw_step[nm]; lifetimes.append(BufferLifetime(nm, nb, ds, max(ds, lr_step.get(nm, ds)), 256, False, remat_cost_us=eprod_us.get(nm, 0.0)))
     rports, seen_sp = list(persistent_ports), {(p.in_edge, p.out_edge) for p in persistent_ports}
     for ie, oe in state_pairs:
         if (ie, oe) not in seen_sp:
@@ -3266,7 +3253,7 @@ def compile_to_solved_tile_graph(
                     slabs_l.append(WaveSlabLifetime(f"__slab_{sop.op_id}", tx_bytes, si, si + 1, vc_id=len(slabs_l) & 0xFF))
         lt_t = tuple(lifetimes) + scratch_specs_to_lifetimes(sc_l)
         sl_t = tuple(slabs_l)
-        return sc_l, lt_t, sl_t, pack_cooperative_page_table((ProgramPageTableEntry("main", 0, lt_t, sl_t, tuple(rports)),), max_total_bytes=memory_budget_bytes, happens_before=dag_hb)
+        return sc_l, lt_t, sl_t, pack_cooperative_page_table((ProgramPageTableEntry("main", 0, lt_t, sl_t, tuple(rports)),), max_total_bytes=memory_budget_bytes)
 
     all_sc, all_lt, all_slabs, pt_plan = _pack_page_table_with_workspaces()
     if memory_budget_bytes is not None:
