@@ -513,7 +513,7 @@ ONLINE_LSE_COMBINE_IR = MonoidCombineIR(
     (-1e30, 0.0),
     (_V("x"), _C(1.0)),
     (_M_NEW, _L_COMB),
-    (_B("add", _V("m"), _U("log", _B("max", _V("l"), _C(1e-38)))),),
+    (_B("add", _V("m"), _U("log", _B("max", _V("l"), _C(1e-30)))),),
 )
 ONLINE_SOFTMAX_COMBINE_IR = MonoidCombineIR(
     ALG_C1_LIFTED,
@@ -521,13 +521,13 @@ ONLINE_SOFTMAX_COMBINE_IR = MonoidCombineIR(
     (-1e30, 0.0),
     (_V("x"), _C(1.0)),
     (_M_NEW, _L_COMB),
-    (_B("add", _V("m"), _U("log", _B("max", _V("l"), _C(1e-38)))),),
+    (_B("add", _V("m"), _U("log", _B("max", _V("l"), _C(1e-30)))),),
     vector_carrier_name="acc_o",
     vector_update=(
         _U("exp", _B("sub", _V("a_m"), _V("new_m"))),
         _B("mul", _V("b_l"), _U("exp", _B("sub", _V("b_m"), _V("new_m")))),
     ),
-    vector_finalize=_B("div", _V("acc_o"), _B("max", _V("l"), _C(1e-38))),
+    vector_finalize=_B("div", _V("acc_o"), _B("max", _V("l"), _C(1e-30))),
 )
 _WN_NEW = _B("add", _V("a_n"), _V("b_n"))
 _WN_SAFE = _B("max", _WN_NEW, _C(1.0))
@@ -835,18 +835,23 @@ def scalar_expr_op_counts(expr: ScalarExpr) -> tuple[float, float]:
 
 def monoid_is_euclidean_norm(combine: MonoidCombineIR) -> bool:
     if combine.alg_class != ALG_C0_COMM or len(combine.scalar_carriers) != 1: return False
+    cname = combine.scalar_carriers[0]
     l0, c0 = combine.lift_exprs[0], combine.combine_exprs[0]
     sq = (isinstance(l0, ScalarBinary) and l0.op == "mul" and l0.a == ScalarVar("x") and l0.b == ScalarVar("x")) or (
         isinstance(l0, ScalarBinary) and l0.op == "pow" and l0.a == ScalarVar("x") and isinstance(l0.b, ScalarConst) and l0.b.value == 2.0
     )
-    if not (sq and isinstance(c0, ScalarBinary) and c0.op == "add"):
+    if not (
+        sq
+        and isinstance(c0, ScalarBinary)
+        and c0.op == "add"
+        and {c0.a, c0.b} == {ScalarVar(f"a_{cname}"), ScalarVar(f"b_{cname}")}
+    ):
         return False
     if not combine.finalize_exprs:
         return True
     if len(combine.finalize_exprs) != 1:
         return False
-    f0, cname = combine.finalize_exprs[0], combine.scalar_carriers[0]
-    return f0 == ScalarVar(cname) or (isinstance(f0, ScalarUnary) and f0.op in ("sqrt", "rsqrt"))
+    return combine.finalize_exprs[0] == ScalarVar(cname)
 
 
 def monoid_order_kind(combine: MonoidCombineIR) -> str:

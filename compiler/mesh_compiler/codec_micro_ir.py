@@ -545,7 +545,7 @@ def _air_f32_hex(val: float) -> str:
 def _air_simd_xor_u16(val_i32: str, mask: int, tag: str, out: list[str]) -> str:
     out.append(
         f"  %{tag}_n = or i32 {val_i32}, 1065353216\n  %{tag}_f = bitcast i32 %{tag}_n to float\n"
-        f"  %{tag}_xf = call fast float @air.simd_shuffle_xor.f32(float %{tag}_f, i16 {mask})\n"
+        f"  %{tag}_xf = call fast float @air.simd_shuffle_xor.f32(float %{tag}_f, i16 {mask}) #15\n"
         f"  %{tag}_xi = bitcast float %{tag}_xf to i32\n  %{tag}_x = and i32 %{tag}_xi, 65535"
     )
     return f"%{tag}_x"
@@ -571,7 +571,7 @@ def _air_sym_lut16_decode(idx_i32: str, mags: tuple[float, ...], tag: str, out: 
 
 def _air_sym_lut16_encode(u_var: str, mags: tuple[float, ...], mids: tuple[float, ...], tag: str, out: list[str], *, sign_mag: bool = False) -> tuple[str, str]:
     """Branchless 3-step binary search returning ``(idx_i32 in 0..15, recon_f32)``."""
-    out.append(f"  %{tag}_neg = fcmp fast olt float {u_var}, 0.000000e+00\n  %{tag}_au = call fast float @air.fast_fabs.f32(float {u_var})")
+    out.append(f"  %{tag}_neg = fcmp fast olt float {u_var}, 0.000000e+00\n  %{tag}_au = call fast float @air.fast_fabs.f32(float {u_var}) #11")
     mh = [_air_f32_hex(v) for v in mids]
     vh = [_air_f32_hex(v) for v in mags]
     out.append(
@@ -599,11 +599,11 @@ def _air_sym_lut16_encode(u_var: str, mags: tuple[float, ...], mids: tuple[float
 def _air_f32_to_e4m3(val_f: str, tag: str, out: list[str]) -> tuple[str, str]:
     """Branchless IEEE FP8 E4M3fn encode returning ``(u8_in_i32, recon_f32)``."""
     out.append(
-        f"  %{tag}_cl = call fast float @air.fast_clamp.f32(float {val_f}, float {_air_f32_hex(-448.0)}, float {_air_f32_hex(448.0)})\n"
-        f"  %{tag}_neg = fcmp fast olt float %{tag}_cl, 0.000000e+00\n  %{tag}_ax = call fast float @air.fast_fabs.f32(float %{tag}_cl)\n"
+        f"  %{tag}_cl = call fast float @air.fast_clamp.f32(float {val_f}, float {_air_f32_hex(-448.0)}, float {_air_f32_hex(448.0)}) #11\n"
+        f"  %{tag}_neg = fcmp fast olt float %{tag}_cl, 0.000000e+00\n  %{tag}_ax = call fast float @air.fast_fabs.f32(float %{tag}_cl) #11\n"
         f"  %{tag}_bi = bitcast float %{tag}_ax to i32\n  %{tag}_e32s = lshr i32 %{tag}_bi, 23\n  %{tag}_e32 = and i32 %{tag}_e32s, 255\n"
         f"  %{tag}_m32 = and i32 %{tag}_bi, 8388607\n  %{tag}_sub_c = icmp ult i32 %{tag}_e32, 121\n"
-        f"  %{tag}_sf = fmul fast float %{tag}_ax, {_air_f32_hex(512.0)}\n  %{tag}_sr = call fast float @air.fast_rint.f32(float %{tag}_sf)\n"
+        f"  %{tag}_sf = fmul fast float %{tag}_ax, {_air_f32_hex(512.0)}\n  %{tag}_sr = call fast float @air.fast_rint.f32(float %{tag}_sf) #11\n"
         f"  %{tag}_si0 = fptosi float %{tag}_sr to i32\n  %{tag}_si1 = icmp sgt i32 %{tag}_si0, 7\n  %{tag}_sub_m = select i1 %{tag}_si1, i32 7, i32 %{tag}_si0\n"
         f"  %{tag}_e8_0 = sub i32 %{tag}_e32, 120\n  %{tag}_mr = add i32 %{tag}_m32, 524288\n  %{tag}_m8_0 = lshr i32 %{tag}_mr, 20\n"
         f"  %{tag}_ov = icmp uge i32 %{tag}_m8_0, 8\n  %{tag}_e8_1 = add i32 %{tag}_e8_0, 1\n"
@@ -650,13 +650,13 @@ def _air_scale_u8_decode(fmt: str, su: str, dst: str, p: str) -> str:
 
 def _air_gep_load(ty: str, ptr: str, idx: str, dst_p: str, dst_v: str, align: int, addrspace: str = "addrspace(1)", *, coherent: bool = False) -> str:
     if coherent and addrspace == "addrspace(1)" and ty in ("i16", "i32", "i64"):
-        return f"  {dst_p} = getelementptr inbounds {ty}, {ty} addrspace(1)* {ptr}, i64 {idx}\n  {dst_v} = call {ty} @air.load.system_coherent.volatile.{ty}.p1{ty}({ty} addrspace(1)* noundef align {align} {dst_p})"
+        return f"  {dst_p} = getelementptr inbounds {ty}, {ty} addrspace(1)* {ptr}, i64 {idx}\n  {dst_v} = call {ty} @air.load.system_coherent.volatile.{ty}.p1{ty}({ty} addrspace(1)* noundef align {align} {dst_p}) #9"
     return f"  {dst_p} = getelementptr inbounds {ty}, {ty} {addrspace}* {ptr}, i64 {idx}\n  {dst_v} = load {ty}, {ty} {addrspace}* {dst_p}, align {align}"
 
 
 def _air_gep_store(ty: str, val: str, ptr: str, idx: str, dst_p: str, align: int, addrspace: str = "addrspace(1)", *, coherent: bool = False) -> str:
     if coherent and addrspace == "addrspace(1)" and ty in ("i16", "i32", "i64"):
-        return f"  {dst_p} = getelementptr inbounds {ty}, {ty} addrspace(1)* {ptr}, i64 {idx}\n  call void @air.store.system_coherent.volatile.{ty}.p1{ty}({ty} {val}, {ty} addrspace(1)* noundef align {align} {dst_p})"
+        return f"  {dst_p} = getelementptr inbounds {ty}, {ty} addrspace(1)* {ptr}, i64 {idx}\n  call void @air.store.system_coherent.volatile.{ty}.p1{ty}({ty} {val}, {ty} addrspace(1)* noundef align {align} {dst_p}) #9"
     return f"  {dst_p} = getelementptr inbounds {ty}, {ty} {addrspace}* {ptr}, i64 {idx}\n  store {ty} {val}, {ty} {addrspace}* {dst_p}, align {align}"
 
 
@@ -822,7 +822,7 @@ class AirSsaBackend:
             f"  %{tag}_l0 = icmp eq i32 {self.lane_var}, 0\n  br i1 %{tag}_l0, label %{tag}_ld, label %{tag}_lz\n{tag}_ld:\n"
             + _air_gep_load(ty, ptr, "0", f"%{tag}_gp", f"%{tag}_u", al, coherent=True)
             + f"\n{cvt}\n  br label %{tag}_lm\n{tag}_lz:\n  br label %{tag}_lm\n{tag}_lm:\n"
-            f"  %{tag}_pv = phi float [ %{tag}_f0, %{tag}_ld ], [ 0.000000e+00, %{tag}_lz ]\n  %{tag}_f = call fast float @air.simd_sum.f32(float %{tag}_pv)"
+            f"  %{tag}_pv = phi float [ %{tag}_f0, %{tag}_ld ], [ 0.000000e+00, %{tag}_lz ]\n  %{tag}_f = call fast float @air.simd_sum.f32(float %{tag}_pv) #15"
         )
         return f"%{tag}_f"
 
@@ -1030,7 +1030,7 @@ class AirSsaBackend:
                     if lane < mr_cp - 1:
                         out.append(
                             f"  %{q}_sc{i}_{lane} = fmul fast float {rem_v}, {h_inv}\n"
-                            f"  %{q}_r{i}_{lane + 1} = call fast float @air.fast_rint.f32(float %{q}_sc{i}_{lane})\n"
+                            f"  %{q}_r{i}_{lane + 1} = call fast float @air.fast_rint.f32(float %{q}_sc{i}_{lane}) #11\n"
                             f"  %{q}_p{i}_{lane} = fmul fast float %{q}_r{i}_{lane + 1}, {h_bw}\n"
                             f"  %{q}_d{i}_{lane} = fsub fast float {rem_v}, %{q}_p{i}_{lane}"
                         )
@@ -1123,7 +1123,7 @@ class AirSsaBackend:
                         f"  %{q}_sch = bitcast i16 %{q}_lo16 to half\n  %{q}_zph = bitcast i16 %{q}_hi16 to half\n"
                         f"  %{q}_sc0 = fpext half %{q}_sch to float\n  %{q}_zp0 = fpext half %{q}_zph to float\n  br label %{q}_zpm\n{q}_zpz:\n  br label %{q}_zpm\n{q}_zpm:\n"
                         f"  %{q}_scp = phi float [ %{q}_sc0, %{q}_zpl ], [ 0.000000e+00, %{q}_zpz ]\n  %{q}_zppv = phi float [ %{q}_zp0, %{q}_zpl ], [ 0.000000e+00, %{q}_zpz ]\n"
-                        f"  %{q}_sf = call fast float @air.simd_sum.f32(float %{q}_scp)\n  %{q}_zpf = call fast float @air.simd_sum.f32(float %{q}_zppv)"
+                        f"  %{q}_sf = call fast float @air.simd_sum.f32(float %{q}_scp) #15\n  %{q}_zpf = call fast float @air.simd_sum.f32(float %{q}_zppv) #15"
                     )
                 else:
                     hp = self._ptr_as(op.scale_buf, "half", f"{q}_zph", out)
@@ -1198,7 +1198,7 @@ class AirSsaBackend:
         out.append(f"  %{q}_s0a = fadd fast float {a}, {b}\n  %{q}_s0b = fsub fast float {a}, {b}")
         ca, cb = f"%{q}_s0a", f"%{q}_s0b"
         for i, mask in enumerate((1, 2, 4, 8, 16), start=1):
-            out.append(f"  %{q}_pa{i} = call float @air.simd_shuffle_xor.f32(float {ca}, i16 {mask})\n  %{q}_pb{i} = call float @air.simd_shuffle_xor.f32(float {cb}, i16 {mask})\n  %{q}_bt{i} = and i32 {self.lane_var}, {mask}\n  %{q}_hi{i} = icmp ne i32 %{q}_bt{i}, 0\n  %{q}_da{i} = fsub fast float %{q}_pa{i}, {ca}\n  %{q}_sa{i} = fadd fast float {ca}, %{q}_pa{i}\n  %{q}_db{i} = fsub fast float %{q}_pb{i}, {cb}\n  %{q}_sb{i} = fadd fast float {cb}, %{q}_pb{i}\n  %{q}_na{i} = select i1 %{q}_hi{i}, float %{q}_da{i}, float %{q}_sa{i}\n  %{q}_nb{i} = select i1 %{q}_hi{i}, float %{q}_db{i}, float %{q}_sb{i}")
+            out.append(f"  %{q}_pa{i} = call float @air.simd_shuffle_xor.f32(float {ca}, i16 {mask}) #15\n  %{q}_pb{i} = call float @air.simd_shuffle_xor.f32(float {cb}, i16 {mask}) #15\n  %{q}_bt{i} = and i32 {self.lane_var}, {mask}\n  %{q}_hi{i} = icmp ne i32 %{q}_bt{i}, 0\n  %{q}_da{i} = fsub fast float %{q}_pa{i}, {ca}\n  %{q}_sa{i} = fadd fast float {ca}, %{q}_pa{i}\n  %{q}_db{i} = fsub fast float %{q}_pb{i}, {cb}\n  %{q}_sb{i} = fadd fast float {cb}, %{q}_pb{i}\n  %{q}_na{i} = select i1 %{q}_hi{i}, float %{q}_da{i}, float %{q}_sa{i}\n  %{q}_nb{i} = select i1 %{q}_hi{i}, float %{q}_db{i}, float %{q}_sb{i}")
             ca, cb = f"%{q}_na{i}", f"%{q}_nb{i}"
         out.append(f"  %{q}_oa = fmul fast float {ca}, 1.250000e-01\n  %{q}_ob = fmul fast float {cb}, 1.250000e-01")
         return _rad(f"%{q}_oa", f"%{q}_ob", f"{q}_post") if (op.apply_post_sign and op.rad_sign_mask) else (f"%{q}_oa", f"%{q}_ob")
@@ -1281,27 +1281,27 @@ class AirSsaBackend:
         for si in range(k):
             t = f"{q}_s{si}"
             out.append(
-                f"  %{t}_aa = call fast float @air.fast_fabs.f32(float {ca})\n"
-                f"  %{t}_ab = call fast float @air.fast_fabs.f32(float {cb})\n"
+                f"  %{t}_aa = call fast float @air.fast_fabs.f32(float {ca}) #11\n"
+                f"  %{t}_ab = call fast float @air.fast_fabs.f32(float {cb}) #11\n"
                 f"  %{t}_isb = fcmp fast ogt float %{t}_ab, %{t}_aa\n"
                 f"  %{t}_mm = select i1 %{t}_isb, float %{t}_ab, float %{t}_aa\n"
                 f"  %{t}_mi = select i1 %{t}_isb, i32 %{p}_lane2_1, i32 %{p}_lane2\n"
                 f"  %{t}_mv = select i1 %{t}_isb, float {cb}, float {ca}\n"
-                f"  %{t}_wm = call fast float @air.simd_max.f32(float %{t}_mm)\n"
+                f"  %{t}_wm = call fast float @air.simd_max.f32(float %{t}_mm) #15\n"
                 f"  %{t}_eqm = fcmp fast oge float %{t}_mm, %{t}_wm\n"
                 f"  %{t}_tki = sub nuw i32 64, %{t}_mi\n"
                 f"  %{t}_tkf = sitofp i32 %{t}_tki to float\n"
                 f"  %{t}_ts = select i1 %{t}_eqm, float %{t}_tkf, float 0.000000e+00\n"
-                f"  %{t}_wt = call fast float @air.simd_max.f32(float %{t}_ts)\n"
+                f"  %{t}_wt = call fast float @air.simd_max.f32(float %{t}_ts) #15\n"
                 f"  %{t}_teq = fcmp fast oeq float %{t}_ts, %{t}_wt\n"
                 f"  %{t}_win = and i1 %{t}_eqm, %{t}_teq\n"
                 f"  %{t}_mif = sitofp i32 %{t}_mi to float\n"
                 f"  %{t}_wi0 = select i1 %{t}_win, float %{t}_mif, float 0.000000e+00\n"
-                f"  %{t}_wif = call fast float @air.simd_sum.f32(float %{t}_wi0)\n"
-                f"  %{t}_wir = call fast float @air.fast_rint.f32(float %{t}_wif)\n"
+                f"  %{t}_wif = call fast float @air.simd_sum.f32(float %{t}_wi0) #15\n"
+                f"  %{t}_wir = call fast float @air.fast_rint.f32(float %{t}_wif) #11\n"
                 f"  %{t}_wi = fptosi float %{t}_wir to i32\n"
                 f"  %{t}_wv0 = select i1 %{t}_win, float %{t}_mv, float 0.000000e+00\n"
-                f"  %{t}_wv = call fast float @air.simd_sum.f32(float %{t}_wv0)"
+                f"  %{t}_wv = call fast float @air.simd_sum.f32(float %{t}_wv0) #15"
             )
             if svdt == "f32":
                 out.append(f"  %{t}_enc = bitcast float %{t}_wv to i32")
@@ -1310,8 +1310,8 @@ class AirSsaBackend:
                 enc_v, rec_v = _air_f32_to_e4m3(f"%{t}_wv", f"{t}_f8", out)
             elif svdt == "i8":
                 out.append(
-                    f"  %{t}_cl = call fast float @air.fast_clamp.f32(float %{t}_wv, float {_air_f32_hex(-128.0)}, float {_air_f32_hex(127.0)})\n"
-                    f"  %{t}_rn = call fast float @air.fast_rint.f32(float %{t}_cl)\n"
+                    f"  %{t}_cl = call fast float @air.fast_clamp.f32(float %{t}_wv, float {_air_f32_hex(-128.0)}, float {_air_f32_hex(127.0)}) #11\n"
+                    f"  %{t}_rn = call fast float @air.fast_rint.f32(float %{t}_cl) #11\n"
                     f"  %{t}_qi = fptosi float %{t}_rn to i32\n  %{t}_enc = and i32 %{t}_qi, 255\n  %{t}_rec = sitofp i32 %{t}_qi to float"
                 )
                 enc_v, rec_v = f"%{t}_enc", f"%{t}_rec"
@@ -1397,13 +1397,13 @@ class AirSsaBackend:
 
     @staticmethod
     def _emit_pair_absmax(sa: str, sb: str, q: str, out: list[str], *, simd_max: bool = False, xor_masks: tuple[int, ...] = ()) -> tuple[str, str]:
-        out.append(f"  %{q}_aa = call fast float @air.fast_fabs.f32(float {sa})\n  %{q}_ab = call fast float @air.fast_fabs.f32(float {sb})\n  %{q}_lm = call fast float @air.fast_fmax.f32(float %{q}_aa, float %{q}_ab)")
+        out.append(f"  %{q}_aa = call fast float @air.fast_fabs.f32(float {sa}) #11\n  %{q}_ab = call fast float @air.fast_fabs.f32(float {sb}) #11\n  %{q}_lm = call fast float @air.fast_fmax.f32(float %{q}_aa, float %{q}_ab) #11")
         bm = ""
         if simd_max:
-            out.append(f"  %{q}_bm = call fast float @air.simd_max.f32(float %{q}_lm)"); bm = f"%{q}_bm"
+            out.append(f"  %{q}_bm = call fast float @air.simd_max.f32(float %{q}_lm) #15"); bm = f"%{q}_bm"
         cur = f"%{q}_lm"
         for m in xor_masks:
-            out.append(f"  %{q}_x{m} = call fast float @air.simd_shuffle_xor.f32(float {cur}, i16 {m})\n  %{q}_xm{m} = call fast float @air.fast_fmax.f32(float {cur}, float %{q}_x{m})")
+            out.append(f"  %{q}_x{m} = call fast float @air.simd_shuffle_xor.f32(float {cur}, i16 {m}) #15\n  %{q}_xm{m} = call fast float @air.fast_fmax.f32(float {cur}, float %{q}_x{m}) #11")
             cur = f"%{q}_xm{m}"
         return (bm or cur, cur)
 
@@ -1421,8 +1421,8 @@ class AirSsaBackend:
             us, recs = [], []
             for i, s in ((0, sa), (1, sb)):
                 out.append(
-                    f"  %{q}_m{i} = fmul fast float {s}, %{q}_inv\n  %{q}_c{i} = call fast float @air.fast_clamp.f32(float %{q}_m{i}, float {hmqm}, float {hqm})\n"
-                    f"  %{q}_r{i} = call fast float @air.fast_rint.f32(float %{q}_c{i})\n  %{q}_qi{i} = fptosi float %{q}_r{i} to i32\n"
+                    f"  %{q}_m{i} = fmul fast float {s}, %{q}_inv\n  %{q}_c{i} = call fast float @air.fast_clamp.f32(float %{q}_m{i}, float {hmqm}, float {hqm}) #11\n"
+                    f"  %{q}_r{i} = call fast float @air.fast_rint.f32(float %{q}_c{i}) #11\n  %{q}_qi{i} = fptosi float %{q}_r{i} to i32\n"
                     f"  %{q}_qb{i} = add i32 %{q}_qi{i}, {bias_add}\n  %{q}_u{i} = and i32 %{q}_qb{i}, {mask_bits}\n  %{q}_rec{i} = fmul fast float %{q}_r{i}, {sc_rec}"
                 )
                 us.append(f"%{q}_u{i}"); recs.append(f"%{q}_rec{i}")
@@ -1433,8 +1433,8 @@ class AirSsaBackend:
             qmax_i = (1 << bw) - 1
             hqm, hinv_qm = _air_f32_hex(float(qmax_i)), _air_f32_hex(1.0 / float(qmax_i))
             out.append(
-                f"  %{q}_lmn = call fast float @air.fast_fmin.f32(float {sa}, float {sb})\n  %{q}_lmx = call fast float @air.fast_fmax.f32(float {sa}, float {sb})\n"
-                f"  %{q}_bmn = call fast float @air.simd_min.f32(float %{q}_lmn)\n  %{q}_bmx = call fast float @air.simd_max.f32(float %{q}_lmx)\n"
+                f"  %{q}_lmn = call fast float @air.fast_fmin.f32(float {sa}, float {sb}) #11\n  %{q}_lmx = call fast float @air.fast_fmax.f32(float {sa}, float {sb}) #11\n"
+                f"  %{q}_bmn = call fast float @air.simd_min.f32(float %{q}_lmn) #15\n  %{q}_bmx = call fast float @air.simd_max.f32(float %{q}_lmx) #15\n"
                 f"  %{q}_rng = fsub fast float %{q}_bmx, %{q}_bmn\n  %{q}_nz = fcmp fast ogt float %{q}_rng, {_air_f32_hex(1e-12)}\n"
                 f"  %{q}_rngs = select i1 %{q}_nz, float %{q}_rng, float 1.000000e+00\n  %{q}_sc = fmul fast float %{q}_rng, {hinv_qm}\n"
                 f"  %{q}_inv0 = fdiv fast float {hqm}, %{q}_rngs\n  %{q}_inv = select i1 %{q}_nz, float %{q}_inv0, float 0.000000e+00"
@@ -1445,7 +1445,7 @@ class AirSsaBackend:
                     f"  %{q}_sch = fptrunc float %{q}_sc to half\n  %{q}_zph = fptrunc float %{q}_bmn to half\n"
                     f"  %{q}_sc16 = bitcast half %{q}_sch to i16\n  %{q}_zp16 = bitcast half %{q}_zph to i16\n"
                     f"  %{q}_scz = zext i16 %{q}_sc16 to i32\n  %{q}_zpz = zext i16 %{q}_zp16 to i32\n"
-                    f"  %{q}_zpsh = shl i32 %{q}_zpz, 16\n  %{q}_pk32 = or i32 %{q}_scz, %{q}_zpsh\n"
+                    f"  %{q}_zpsh = shl nuw i32 %{q}_zpz, 16\n  %{q}_pk32 = or i32 %{q}_scz, %{q}_zpsh\n"
                     f"  %{q}_screc = fpext half %{q}_sch to float\n  %{q}_zprec = fpext half %{q}_zph to float\n"
                     f"  %{q}_sl0 = icmp eq i32 {lv}, 0"
                 )
@@ -1455,8 +1455,8 @@ class AirSsaBackend:
             for i, s in ((0, sa), (1, sb)):
                 out.append(
                     f"  %{q}_d{i} = fsub fast float {s}, %{q}_bmn\n  %{q}_m{i} = fmul fast float %{q}_d{i}, %{q}_inv\n"
-                    f"  %{q}_c{i} = call fast float @air.fast_clamp.f32(float %{q}_m{i}, float 0.000000e+00, float {hqm})\n"
-                    f"  %{q}_r{i} = call fast float @air.fast_rint.f32(float %{q}_c{i})\n  %{q}_qi{i} = fptoui float %{q}_r{i} to i32\n"
+                    f"  %{q}_c{i} = call fast float @air.fast_clamp.f32(float %{q}_m{i}, float 0.000000e+00, float {hqm}) #11\n"
+                    f"  %{q}_r{i} = call fast float @air.fast_rint.f32(float %{q}_c{i}) #11\n  %{q}_qi{i} = fptoui float %{q}_r{i} to i32\n"
                     f"  %{q}_u{i} = and i32 %{q}_qi{i}, {qmax_i}\n  %{q}_rm{i} = fmul fast float %{q}_r{i}, {sc_rec}\n  %{q}_rec{i} = fadd fast float %{q}_rm{i}, {zp_rec}"
                 )
                 us.append(f"%{q}_u{i}"); recs.append(f"%{q}_rec{i}")
@@ -1476,7 +1476,7 @@ class AirSsaBackend:
                 us, lrs = [], []
                 for i, nv in ((0, f"%{q}_na"), (1, f"%{q}_nb")):
                     out.append(
-                        f"  %{q}_g4n{i} = fcmp fast olt float {nv}, 0.000000e+00\n  %{q}_g4a{i} = call fast float @air.fast_fabs.f32(float {nv})\n"
+                        f"  %{q}_g4n{i} = fcmp fast olt float {nv}, 0.000000e+00\n  %{q}_g4a{i} = call fast float @air.fast_fabs.f32(float {nv}) #11\n"
                         f"  %{q}_g4h{i} = fcmp fast ogt float %{q}_g4a{i}, {hmid}\n  %{q}_g4in{i} = select i1 %{q}_g4h{i}, i32 0, i32 1\n"
                         f"  %{q}_g4ip{i} = select i1 %{q}_g4h{i}, i32 3, i32 2\n  %{q}_u{i} = select i1 %{q}_g4n{i}, i32 %{q}_g4in{i}, i32 %{q}_g4ip{i}\n"
                         f"  %{q}_g4v{i} = select i1 %{q}_g4h{i}, float {h1}, float {h0}\n  %{q}_g4nv{i} = fneg float %{q}_g4v{i}\n"
