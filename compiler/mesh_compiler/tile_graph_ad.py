@@ -189,7 +189,7 @@ class _ReverseModeEmitter:
         def _resize_dom(dom: MixedTensorDomain, nk: int) -> MixedTensorDomain:
             ext = max(1, int(nk))
             if (
-                int(dom.effective_k_raw) == ext
+                int(dom.k_raw) == ext
                 and bool(dom.strata)
                 and all(int(s.col_extent) >= 1 for s in dom.strata)
                 and sum(int(s.col_extent) for s in dom.strata) == ext
@@ -676,7 +676,7 @@ class _ReverseModeEmitter:
             or (isinstance(tp, TileMonoidProgram) and int(tp.batch) == int(rsh[0]) and int(tp.batch) > 1)
         )
         r_b = int(ush[0]) if len(ush) >= 4 else (int(rsh[0]) if (len(rsh) >= 4 or has_3d_batch) else None)
-        r_l = int(ush[-3]) if len(ush) >= 4 else (int(rsh[-3]) if (len(rsh) >= 4 or (len(rsh) == 3 and not has_3d_batch)) else None)
+        r_l = int(ush[-3]) if len(ush) >= 3 else (int(rsh[-3]) if (len(rsh) >= 4 or (len(rsh) == 3 and not has_3d_batch)) else None)
         r_dk = int(rsh[-2]) if len(rsh) >= 2 else None
         r_dv = int(rsh[-1]) if len(rsh) >= 1 else None
         bsz = max(1, int(at.get("batch", at.get("B", r_b if r_b is not None else (tp.batch if isinstance(tp, TileMonoidProgram) else 1))) or 1))
@@ -689,7 +689,7 @@ class _ReverseModeEmitter:
             wy_rk = max(1, int(ysh[-1])) if ysh else 1
         rdir = "forward" if op.direction == "reverse" else "reverse"
         dt = int(nd.mg_dtype)
-        ds_sh = (bsz, lsz, dk, dv) if (len(ush) >= 4 or len(rsh) >= 4 or has_3d_batch) else ((lsz, dk, dv) if len(rsh) == 3 else (dk, dv))
+        ds_sh = (bsz, lsz, dk, dv) if (len(ush) >= 4 or len(rsh) >= 4 or has_3d_batch) else ((lsz, dk, dv) if (len(ush) == 3 or len(rsh) == 3) else (dk, dv))
         is_terminal = len(rsh) < len(ds_sh)
         rev_dy = dy
         if is_terminal:
@@ -823,25 +823,18 @@ class _ReverseModeEmitter:
             op_any: Any = nd.op
             if isinstance(op_any, ContractOp): self._vjp_contraction(nd, op_any); return
             if isinstance(op_any, Stream2COp): self._vjp_stream2c(nd); return
+            in0_nm = nd.inputs[0] if (nd.inputs and isinstance(nd.inputs[0], str)) else None
+            out0_nm = nd.outputs[0] if (nd.outputs and isinstance(nd.outputs[0], str)) else None
+            in0_sh = self.values[in0_nm].shape if (in0_nm and in0_nm in self.values) else ()
+            out0_sh = self.values[out0_nm].shape if (out0_nm and out0_nm in self.values) else ()
+            has_rms_shapes = bool(in0_sh and out0_sh)
+            rms_shape_ok = (in0_sh == out0_sh and len(in0_sh) >= 2 and int(in0_sh[-1]) > 1) if has_rms_shapes else (op_any.has_affine_weight or nd.kind == nir.MG_OP_RMS_NORM)
             is_rms_row_fold = (
                 isinstance(op_any, RowFoldOp)
                 and op_any.is_euclidean_norm
                 and not op_any.is_bwd
-                and (
-                    op_any.has_affine_weight
-                    or nd.kind == nir.MG_OP_RMS_NORM
-                    or (
-                        bool(nd.inputs)
-                        and bool(nd.outputs)
-                        and isinstance(nd.inputs[0], str)
-                        and isinstance(nd.outputs[0], str)
-                        and nd.inputs[0] in self.values
-                        and nd.outputs[0] in self.values
-                        and self.values[nd.inputs[0]].shape == self.values[nd.outputs[0]].shape
-                        and len(self.values[nd.inputs[0]].shape) >= 2
-                        and int(self.values[nd.inputs[0]].shape[-1]) > 1
-                    )
-                )
+                and rms_shape_ok
+                and (op_any.has_affine_weight or nd.kind == nir.MG_OP_RMS_NORM or has_rms_shapes)
             )
             if is_rms_row_fold or (isinstance(op_any, TransferOp) and op_any.is_fused_norm):
                 self._vjp_rms_norm(nd, op_any); return

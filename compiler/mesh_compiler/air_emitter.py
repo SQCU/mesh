@@ -2187,19 +2187,19 @@ class AirModuleBuilder:
             )
         ) if sparse_gather_a else ""
 
-        def _km_guard_ir(k0_v: str, on_act: str, on_skip: str) -> str:
+        def _km_guard_ir(k0_v: str, on_act: str, on_skip: str, pfx: str = "km") -> str:
             km_sh = _log2_exact(smb)
             km_words = max(1, ((k_lo // smb) + 63) // 64)
             return (
-                f"  %km_blk = lshr i32 {k0_v}, {km_sh}\n"
-                f"  %km_wi = lshr i32 %km_blk, 6\n  %km_bi = and i32 %km_blk, 63\n"
-                f"  %km_gx64 = zext i32 %gx to i64\n  %km_row = mul nuw i64 %km_gx64, {km_words}\n"
-                f"  %km_wi64 = zext i32 %km_wi to i64\n  %km_bi64 = zext i32 %km_bi to i64\n"
-                f"  %km_idx = add nuw i64 %km_row, %km_wi64\n"
-                f"  %km_ptr = getelementptr inbounds i64, i64 addrspace(1)* %K_MASK, i64 %km_idx\n"
-                f"  %km_w = load i64, i64 addrspace(1)* %km_ptr, align 8\n"
-                f"  %km_shv = lshr i64 %km_w, %km_bi64\n  %km_act = trunc i64 %km_shv to i1\n"
-                f"  br i1 %km_act, label %{on_act}, label %{on_skip}\n"
+                f"  %{pfx}_blk = lshr i32 {k0_v}, {km_sh}\n"
+                f"  %{pfx}_wi = lshr i32 %{pfx}_blk, 6\n  %{pfx}_bi = and i32 %{pfx}_blk, 63\n"
+                f"  %{pfx}_gx64 = zext i32 %gx to i64\n  %{pfx}_row = mul nuw i64 %{pfx}_gx64, {km_words}\n"
+                f"  %{pfx}_wi64 = zext i32 %{pfx}_wi to i64\n  %{pfx}_bi64 = zext i32 %{pfx}_bi to i64\n"
+                f"  %{pfx}_idx = add nuw i64 %{pfx}_row, %{pfx}_wi64\n"
+                f"  %{pfx}_ptr = getelementptr inbounds i64, i64 addrspace(1)* %K_MASK, i64 %{pfx}_idx\n"
+                f"  %{pfx}_w = load i64, i64 addrspace(1)* %{pfx}_ptr, align 8\n"
+                f"  %{pfx}_shv = lshr i64 %{pfx}_w, %{pfx}_bi64\n  %{pfx}_act = trunc i64 %{pfx}_shv to i1\n"
+                f"  br i1 %{pfx}_act, label %{on_act}, label %{on_skip}\n"
             )
 
         lo_ct_init = _ct_setup(ct_lo, "%c_raw", "%desc", desc_lo, "%nt", "%c_base", "%num_el")
@@ -2321,13 +2321,18 @@ class AirModuleBuilder:
                             f"{_emit_radix_extract_ir(f'%{s_pfx}_ci', pack_mode, s_ba, s_bw, f'{s_pfx}_e')}"
                             f"{_mmr_sw_and_facc(f'%{s_pfx}_ei', f'{s_pfx}_e', f'{s_pfx}_ef')}"
                         )
+                        mmr_km_chk = (
+                            f"{s_pfx}_k_chk:\n  %{s_pfx}_kabs = add nuw i32 %{s_pfx}_k0, {sk0}\n"
+                            + _km_guard_ir(f"%{s_pfx}_kabs", f"{s_pfx}_k_body", f"{s_pfx}_k_latch", pfx=f"{s_pfx}_km")
+                        ) if smb > 0 else ""
+                        mmr_k_tgt = f"{s_pfx}_k_chk" if smb > 0 else f"{s_pfx}_k_body"
                         parts_mmr.append(
                             f"mrs{si}_ent:\n{g_ld}{sw_tg_pre}{mmr_k_init}"
                             f"  %{s_pfx}_xr = add nuw i64 %x_row0, {sk0}\n"
                             f"  %{s_pfx}_wr = mul nuw i64 %col0_64, {skl}\n"
                             f"  br label %{s_pfx}_k_hdr\n"
-                            f"{s_pfx}_k_hdr:\n  %{s_pfx}_k0 = phi i32 [ {mmr_k0_v}, %{ent_prev} ], [ %{s_pfx}_k0_n, %{s_pfx}_k_latch ]\n  %{s_pfx}_k_dn = icmp uge i32 %{s_pfx}_k0, {mmr_k1_v}\n  br i1 %{s_pfx}_k_dn, label %{nxt_lbl}, label %{s_pfx}_k_body\n"
-                            f"{s_pfx}_k_body:\n{k_cur_ir}  %{s_pfx}_k0_64 = zext i32 %{s_pfx}_k0 to i64\n"
+                            f"{s_pfx}_k_hdr:\n  %{s_pfx}_k0 = phi i32 [ {mmr_k0_v}, %{ent_prev} ], [ %{s_pfx}_k0_n, %{s_pfx}_k_latch ]\n  %{s_pfx}_k_dn = icmp uge i32 %{s_pfx}_k0, {mmr_k1_v}\n  br i1 %{s_pfx}_k_dn, label %{nxt_lbl}, label %{mmr_k_tgt}\n"
+                            f"{mmr_km_chk}{s_pfx}_k_body:\n{k_cur_ir}  %{s_pfx}_k0_64 = zext i32 %{s_pfx}_k0 to i64\n"
                             f"  %{s_pfx}_xo = add nuw i64 %{s_pfx}_xr, %{s_pfx}_k0_64\n  %{s_pfx}_xp = getelementptr inbounds i8, i8 addrspace(1)* %{bnm['A_lo']}, i64 %{s_pfx}_xo\n{_emit_tensor_init_2d('A', f'%{s_pfx}_xp', k_cur_arg, ext_m_lo, 1, eff_alo_s, tc_i8)}\n"
                             f"  %{s_pfx}_wo = add nuw i64 %{s_pfx}_wr, %{s_pfx}_k0_64\n  %{s_pfx}_wp = getelementptr inbounds i8, i8 addrspace(1)* %{w_arg}, i64 %{s_pfx}_wo\n{_emit_tensor_init_2d('B', f'%{s_pfx}_wp', k_cur_arg, ext_n_lo, 1, skl, tc_i8)}\n"
                             f"{_ct_run(op_run, '%desc', '%tA_raw', '%tB_raw', '%c_base', '%nt')}\n  br label %{s_pfx}_ext_hdr\n"
@@ -2630,10 +2635,20 @@ class AirModuleBuilder:
                     mr_ir.append(f"  %m{t}a = fmul fast float %f{t}, {sxv}\n  %lo{t}_0 = fmul fast float %m{t}a, {swv}\n")
                 if mr_unsigned and not multi_mr:
                     m_rows_mr = int(M_exact) if M_exact is not None else LM
+                    gr_clamp_ir = (
+                        f"  %mrb_grok{t} = icmp ult i64 %mrb_gr0_{t}, {m_rows_mr}\n"
+                        f"  %mrb_gr{t} = select i1 %mrb_grok{t}, i64 %mrb_gr0_{t}, i64 {max(0, m_rows_mr - 1)}\n"
+                        if pred else f"  %mrb_gr{t} = add nuw i64 %mrb_gr0_{t}, 0\n"
+                    )
+                    gc_clamp_ir = (
+                        f"  %mrb_gcok{t} = icmp ult i64 %mrb_gc0_{t}, {N}\n"
+                        f"  %mrb_gc{t} = select i1 %mrb_gcok{t}, i64 %mrb_gc0_{t}, i64 {max(0, int(N) - 1)}\n"
+                        if pred_n else f"  %mrb_gc{t} = add nuw i64 %mrb_gc0_{t}, 0\n"
+                    )
                     mr_ir.append(
-                        f"  %mrb_gr{t} = add nuw i64 {lrow64}, {r64}\n  %mrb_ri{t} = add nuw i64 %mrb_gr{t}, {m_rows_mr}\n"
+                        f"  %mrb_gr0_{t} = add nuw i64 {lrow64}, {r64}\n{gr_clamp_ir}  %mrb_ri{t} = add nuw i64 %mrb_gr{t}, {m_rows_mr}\n"
                         f"  %mrb_rp{t} = getelementptr inbounds float, float addrspace(1)* %{bnm['sA']}, i64 %mrb_ri{t}\n  %mrb_sa{t} = load float, float addrspace(1)* %mrb_rp{t}, align 4\n"
-                        f"  %mrb_gc{t} = add nuw i64 {lcol64}, {c64}\n  %mrb_ci{t} = add nuw i64 %mrb_gc{t}, {N}\n"
+                        f"  %mrb_gc0_{t} = add nuw i64 {lcol64}, {c64}\n{gc_clamp_ir}  %mrb_ci{t} = add nuw i64 %mrb_gc{t}, {N}\n"
                         f"  %mrb_cp{t} = getelementptr inbounds float, float addrspace(1)* %{bnm['sW']}, i64 %mrb_ci{t}\n  %mrb_bw{t} = load float, float addrspace(1)* %mrb_cp{t}, align 4\n"
                         f"  %mrb_bv0_{t} = fmul fast float %mrb_sa{t}, %mrb_bw{t}\n"
                         + (f"  %mrb_bv{t} = select i1 %sk_is0, float %mrb_bv0_{t}, float 0.000000e+00\n" if is_sk else f"  %mrb_bv{t} = fadd fast float %mrb_bv0_{t}, 0.000000e+00\n")

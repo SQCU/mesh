@@ -1569,9 +1569,9 @@ uint64_t mesh_metal_graph_register_nocopy(MeshMetalGraph *g, void *user_ptr, uin
                         if (valid_nbytes > nc.valid_len) nc.valid_len = valid_nbytes;
                         return nc.gpu_va;
                     }
-                    [rset removeAllocation:nc.buf];
                     id<MTLBuffer> nb = [g->dev newBufferWithBytesNoCopy:user_ptr length:(NSUInteger)aln options:MTLResourceStorageModeShared deallocator:nil];
-                    if (!nb) { [rset commit]; return 0ull; }
+                    if (!nb) return 0ull;
+                    [rset removeAllocation:nc.buf];
                     [rset addAllocation:nb];
                     [rset commit];
                     nc.buf = nb;
@@ -1962,6 +1962,9 @@ int mesh_metal_graph_finalize_with_plan(MeshMetalGraph *g, int requested_transpo
         }
 
         if (!g->use_mtl4) {
+            for (const auto &ib : g->inputs) {
+                if (ib.direct_ingest) return -4;
+            }
             if (g->num_streams > 1) return -3;
             g->ops = &kExecOpsDirectMtl3Single;
             g->active_transport = MESH_MTL_TRANSPORT_DIRECT_CB;
