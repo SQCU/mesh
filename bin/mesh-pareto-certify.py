@@ -2241,6 +2241,7 @@ def cmd_fleet(args: argparse.Namespace) -> int:
     failures: list[str] = []
     try:
         _prepare_stage_dir(repo_root, local_stage, args.git_rev)
+        sys.path.insert(0, str(local_stage / "compiler"))
         pools_to_probe: dict[str, list[PoolTarget]] = {}
         for t in targets:
             pools_to_probe.setdefault(t.pool, []).append(t)
@@ -2390,6 +2391,8 @@ def cmd_fleet(args: argparse.Namespace) -> int:
             )
             certs[certs.index(anchor)] = new_cert
     finally:
+        if str(local_stage / "compiler") in sys.path:
+            sys.path.remove(str(local_stage / "compiler"))
         if local_stage.exists():
             shutil.rmtree(local_stage, ignore_errors=True)
 
