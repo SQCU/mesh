@@ -47,8 +47,8 @@ from .codec_algebra import (
     unwrap_codec_transforms,
 )
 from .fabric_flow_ir import (
-    CrossingEpilogueFusion, DagExecutionSchedule, ExecutionLoweringPlan, ExecutionTransport,
-    InterconnectFabric, OpConcurrencyPlan, OuterAxisFissionPlan, PersistentKernelPlan, TriggerSource,
+    CollectiveExecutionPlan, CrossingEpilogueFusion, DagExecutionSchedule, ExecutionLoweringPlan, ExecutionTransport,
+    InterconnectFabric, OpConcurrencyPlan, OuterAxisFissionPlan, PersistentKernelPlan, TpRankCandidate, TriggerSource,
 )
 from .hardware_model import (
     ClusterGraph, DmaDriverCaps, HwOperand, NodeArch, TransportProfile,
@@ -3037,6 +3037,17 @@ def _resolve_explicit_codec_pin(raw_wc: Any, raw_wce: Any, in_state: PhysicalEdg
     return None
 
 
+def lower_full_tensor_tp_collective(
+    *, rows: int, cols: int, fabric: InterconnectFabric, candidate: TpRankCandidate, rank: int,
+    requested_world_size: int, candidates: Sequence[TpRankCandidate] = (),
+) -> CollectiveExecutionPlan:
+    """Lower the selected rank assignment with the full-tensor GEMM/collective dependency."""
+    from .fabric_flow_ir import solve_tp_candidate_collective
+
+    plan = solve_tp_candidate_collective(m=rows, n=cols, fabric=fabric, candidate=candidate, rank=rank)
+    return dc_replace(plan, requested_world_size=requested_world_size, tp_candidates=tuple(candidates))
+
+
 def _solve_collective_plans_into_ledger(
     ledger: SolverLedger, final_ops: list[SolvedTileOp], final_edges: Mapping[str, SolvedTileEdge], node: NodeArch, *,
     world_size: int, rank: int, participants: Sequence[Any] | None, fabric: Any, cluster: ClusterGraph | None,
@@ -3242,7 +3253,11 @@ def _solve_collective_plans_into_ledger(
                 op_comb_ir = getattr(getattr(getattr(op.tile_program, "fold", None), "monoid", None), "combine_ir", None) if op.tile_program is not None else None
                 cand_plan = solve_collective_execution_plan(rows=rows, cols=cols, elem_bytes=elem_b, wire_ratio=c_ratio, is_packed_wire=c_packed, grid_row=(p_grow if c_use_strips else 1), grid_col=(p_gcol if c_use_strips else 1), producer_compute_us=p_us, fabric=eff_fab, participants=active_parts, rank=min(int(rank), max(0, len(active_parts) - 1)), node_arches=peer_arches, dma_caps=eff_caps, remaining_ring_slots=rem_slots, collective_kind=ck, root_rank=root_r, src_rank=src_r, dst_rank=dst_r, in_bytes=eff_in_b, out_bytes=eff_out_b, wire_codec=cand_wc, producer_fused_stage0=c_fused, monoid_kind=mk_str, combine_ir=op_comb_ir, wire_codec_expr=c_wce)
                 if stage_sub_plan is not None:
-                    cand_plan = dc_replace(cand_plan, active_participants=stage_sub_plan.active_participants, contributors_mask=stage_sub_plan.contributors_mask, rank_shard_counts=stage_sub_plan.rank_shard_counts)
+                    cand_plan = dc_replace(
+                        cand_plan, active_participants=stage_sub_plan.active_participants,
+                        compute_ranks=stage_sub_plan.active_participants, requested_world_size=eff_ws,
+                        contributors_mask=stage_sub_plan.contributors_mask, rank_shard_counts=stage_sub_plan.rank_shard_counts,
+                    )
                 t_codec_us, c_kl = 0.0, 0.0
                 if c_is_comp:
                     for st in cand_plan.stages:

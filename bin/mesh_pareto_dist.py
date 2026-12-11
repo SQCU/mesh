@@ -13,6 +13,8 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import ctypes
+from dataclasses import asdict
+from hashlib import sha256
 import json
 import math
 import multiprocessing as mp
@@ -24,7 +26,7 @@ import struct
 import subprocess
 import sys
 import time
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 _BIN_DIR = Path(__file__).resolve().parent
 if str(_BIN_DIR) not in sys.path:
@@ -64,6 +66,49 @@ def _parse_int_csv(spec: str) -> tuple[int, ...]:
     return tuple(int(x.strip()) for x in str(spec or "").split(",") if x.strip())
 
 
+def _compile_metal_tp_shard(dev: Any, node: Any, gen_slots: int, shard: tuple[Any, ...]) -> tuple[Any, list[Any], Any, Any]:
+    from mesh_compiler.metal_direct_ring import MetalCollectiveStage
+    from mesh_compiler.metal_solved_exec import CompiledMetalSolvedGraph
+
+    class MetalShardBindings(CompiledMetalSolvedGraph):
+        def _compile_native_graph(self) -> None:
+            # Its dispatches become the prefix of the collective's native graph.
+            pass
+
+    solved, params, x, ref = shard
+    bindings = MetalShardBindings(solved, node_arch=node, param_tensors=params, device=dev, gen_slots=gen_slots)
+    try:
+        input_binding = bindings._edge_bindings["x"]
+        input_binding.buf.copy_from_tensor(x, input_binding.offset)
+        output = bindings._output_specs[0].binding
+        stages = []
+        for dispatch in bindings._dispatches:
+            if dispatch.pipeline is None or dispatch.indirect_buffer is not None or dispatch.const_bindings:
+                raise RuntimeError(f"TP shard dispatch {dispatch.op_id} requires bindings outside MetalCollectiveStage")
+            stages.append(MetalCollectiveStage(
+                dispatch.pipeline, dispatch.grid, dispatch.threadgroup,
+                (dispatch.buffer_bindings,) * gen_slots, dispatch.needs_barrier_before,
+            ))
+        return bindings, stages, output, ref
+    except BaseException:
+        bindings.close()
+        raise
+
+
+def run_metal_tp_worker(
+    *, rank: int, comm_id: str, rows: int, cols: int, candidate: Any, requested_world_size: int,
+    candidates: Sequence[Any] = (),
+    build_shard: Callable[[Any, int, int], tuple[Any, ...]], trials: int = 8, timeout_ms: int = 30000,
+) -> dict[str, Any]:
+    """Replay one rank of an already solved heterogeneous TP assignment."""
+    return run_metal_dist_worker(
+        mode="tp_linear", rank=rank, world_size=len(candidate.participants), comm_id=comm_id,
+        rows=rows, cols=cols, shard_rows=(),
+        relay_ranks=tuple(candidate.participants.index(nid) for nid in candidate.relay_ranks),
+        trials=trials, timeout_ms=timeout_ms, tp=(candidate, requested_world_size, candidates, build_shard),
+    )
+
+
 def run_metal_dist_worker(
     *,
     mode: str,
@@ -77,6 +122,7 @@ def run_metal_dist_worker(
     wire_codec: str = "bf16",
     trials: int = 8,
     timeout_ms: int = 30000,
+    tp: tuple[Any, int, Sequence[Any], Callable[[Any, int, int], tuple[Any, ...]]] | None = None,
 ) -> dict[str, Any]:
     """Execute one real `/mesh0` AOT RDMA rank for packed_tree_relay / vcoll_allgatherv / vcoll_reducescatterv."""
     import torch
@@ -96,7 +142,7 @@ def run_metal_dist_worker(
     relays = tuple(sorted({int(r) for r in relay_ranks if 0 <= int(r) < ws}))
     is_relay = my_r in relays
     sh_rows = tuple(int(x) for x in shard_rows) if shard_rows else ()
-    if mode == "packed_tree_relay":
+    if mode in ("packed_tree_relay", "tp_linear"):
         ck = "allreduce"
         eff_rows = int(rows)
         plan_sh_rows = None
@@ -120,6 +166,7 @@ def run_metal_dist_worker(
     executor: NativeMetalCollectiveExecutor | None = None
     in_buf = None
     out_buf = None
+    gemm = None
     try:
         hw_model = subprocess.run(["sysctl", "-n", "hw.model"], capture_output=True, text=True, check=False).stdout.strip()
         node = resolve_node_arch_from_model(hw_model)
@@ -131,7 +178,7 @@ def run_metal_dist_worker(
             comm_id=comm_id,
             gpu_cores=int(node.total_cus),
             gen_slots=4,
-            total_crossings=8,
+            total_crossings=2 * (ws - 1) if tp else 8,
             timeout_ms=timeout_ms,
         )
         fab, live_caps, rank_nodes = session.build_live_fabric(node)
@@ -149,55 +196,82 @@ def run_metal_dist_worker(
             in_b_n = max(16, eff_rows * row_b)
             out_b_n = max(16, eff_rows * row_b)
 
-        cexec = solve_collective_execution_plan(
-            rows=eff_rows,
-            cols=int(cols),
-            elem_bytes=elem_b,
-            wire_ratio=float(elem_b),
-            is_packed_wire=False,
-            grid_row=max(1, eff_rows // 16),
-            producer_compute_us=0.0,
-            fabric=fab,
-            participants=parts,
-            rank=my_r,
-            dma_caps=live_caps,
-            collective_kind=ck,
-            in_bytes=in_b_n,
-            out_bytes=out_b_n,
-            wire_codec=wire_codec,
-            rank_shard_rows=plan_sh_rows,
-            relay_ranks=relays,
-        )
-        in_buf = dev.alloc_buffer(in_b_n)
+        stage_exec_ops: list[MetalCollectiveStage] = []
+        in_off = 0
         out_buf = dev.alloc_buffer(out_b_n)
+        if tp:
+            from mesh_compiler.graph_lowering_dp import lower_full_tensor_tp_collective
 
-        with allow_compiler_frontend():
-            if mode == "packed_tree_relay":
-                if is_relay:
-                    x_local = torch.full((eff_rows, int(cols)), _POISON_VAL, dtype=torch.bfloat16).contiguous()
-                else:
-                    x_local = _det_bf16(1000 + my_r, eff_rows, int(cols))
-                ref_f32 = sum(
-                    (_det_bf16(1000 + r, eff_rows, int(cols)).float() for r in range(ws) if r not in relays),
-                    torch.zeros((eff_rows, int(cols)), dtype=torch.float32),
-                )
-            elif mode == "vcoll_allgatherv":
-                x_local = _det_bf16(2000 + my_r, sh_rows[my_r], int(cols)) if sh_rows[my_r] > 0 else torch.zeros((1, int(cols)), dtype=torch.bfloat16)
-                ref_f32 = torch.cat([_det_bf16(2000 + r, sh_rows[r], int(cols)).float() for r in range(ws) if sh_rows[r] > 0], dim=0)
+            candidate, requested_width, candidates, build_shard = tp
+            if tuple(rank_nodes) != candidate.participants or not session.caps.is_direct_nhi:
+                raise RuntimeError(f"Expected direct-NHI rank order {candidate.participants}, got {tuple(rank_nodes)}")
+            cexec = lower_full_tensor_tp_collective(
+                rows=rows, cols=cols, fabric=fab, candidate=candidate, rank=my_r,
+                requested_world_size=requested_width, candidates=candidates,
+            )
+            schedule = tuple(st.flow_slices for st in cexec.stages)
+            digest = struct.unpack("<8I", sha256(repr(schedule).encode()).digest())
+            if any(tuple(peer_digest) != digest for peer_digest in session._allgather_u32(digest)):
+                raise RuntimeError("TP ranks solved different live crossing schedules")
+            k_r = cexec.rank_shard_counts[my_r]
+            if is_relay:
+                in_buf = dev.alloc_buffer(in_b_n)
+                with allow_compiler_frontend():
+                    in_buf.copy_from_tensor(torch.full((rows, cols), _POISON_VAL, dtype=torch.bfloat16))
+                ref_f32 = None
             else:
-                x_local = _det_bf16(3000 + my_r, eff_rows, int(cols))
-                r_off = sum(sh_rows[:my_r])
-                r_cnt = sh_rows[my_r]
-                ref_f32 = sum(
-                    (_det_bf16(3000 + r, eff_rows, int(cols))[r_off : r_off + r_cnt].float() for r in range(ws)),
-                    torch.zeros((r_cnt, int(cols)), dtype=torch.float32),
+                gemm, stage_exec_ops, output, ref_f32 = _compile_metal_tp_shard(
+                    dev, node, session.gen_slots, build_shard(node, sum(cexec.rank_shard_counts[:my_r]), k_r),
                 )
-        in_buf.copy_from_tensor(x_local)
+                in_buf, in_off = output.buf, output.offset
+        else:
+            cexec = solve_collective_execution_plan(
+                rows=eff_rows,
+                cols=int(cols),
+                elem_bytes=elem_b,
+                wire_ratio=float(elem_b),
+                is_packed_wire=False,
+                grid_row=max(1, eff_rows // 16),
+                producer_compute_us=0.0,
+                fabric=fab,
+                participants=parts,
+                rank=my_r,
+                dma_caps=live_caps,
+                collective_kind=ck,
+                in_bytes=in_b_n,
+                out_bytes=out_b_n,
+                wire_codec=wire_codec,
+                rank_shard_rows=plan_sh_rows,
+                relay_ranks=relays,
+            )
+            in_buf = dev.alloc_buffer(in_b_n)
+
+            with allow_compiler_frontend():
+                if mode == "packed_tree_relay":
+                    if is_relay:
+                        x_local = torch.full((eff_rows, int(cols)), _POISON_VAL, dtype=torch.bfloat16).contiguous()
+                    else:
+                        x_local = _det_bf16(1000 + my_r, eff_rows, int(cols))
+                    ref_f32 = sum(
+                        (_det_bf16(1000 + r, eff_rows, int(cols)).float() for r in range(ws) if r not in relays),
+                        torch.zeros((eff_rows, int(cols)), dtype=torch.float32),
+                    )
+                elif mode == "vcoll_allgatherv":
+                    x_local = _det_bf16(2000 + my_r, sh_rows[my_r], int(cols)) if sh_rows[my_r] > 0 else torch.zeros((1, int(cols)), dtype=torch.bfloat16)
+                    ref_f32 = torch.cat([_det_bf16(2000 + r, sh_rows[r], int(cols)).float() for r in range(ws) if sh_rows[r] > 0], dim=0)
+                else:
+                    x_local = _det_bf16(3000 + my_r, eff_rows, int(cols))
+                    r_off = sum(sh_rows[:my_r])
+                    r_cnt = sh_rows[my_r]
+                    ref_f32 = sum(
+                        (_det_bf16(3000 + r, eff_rows, int(cols))[r_off : r_off + r_cnt].float() for r in range(ws)),
+                        torch.zeros((r_cnt, int(cols)), dtype=torch.float32),
+                    )
+            in_buf.copy_from_tensor(x_local)
         out_buf.copy_from_bytes(bytes(out_b_n))
 
         n_st = len(cexec.stages)
         crossings: list[Any] = []
-        stage_exec_ops: list[MetalCollectiveStage] = []
         chain_next = {i: int(st.chain_to_stage) for i, st in enumerate(cexec.stages) if 0 <= int(getattr(st, "chain_to_stage", -1)) < n_st}
         chained_from = set(chain_next.values())
         for st_i, st in enumerate(cexec.stages):
@@ -227,6 +301,10 @@ def run_metal_dist_worker(
             do_chain = st_i in chain_next
             emit_kick = bool(cr.has_tx and (st_i not in chained_from))
             emit_await = cr.await_mode != "noop"
+            if tp and is_relay and (
+                (emit_kick and tx_b is in_buf) or (cr.await_mode in ("reduce", "copy_local") and loc_b is in_buf)
+            ):
+                raise RuntimeError("Relay schedule reads the poisoned local contribution")
             loc_cached = (st_i not in chained_from) and (ck not in ("reducescatter", "all_to_all") or ((int(cr.rank_byte_offsets[my_r]) if my_r < len(cr.rank_byte_offsets) else 0) % 8) == 0)
             mtlib, (k_name, f_name) = compile_mesh0_aot_collective_metallib(
                 cap,
@@ -245,13 +323,13 @@ def run_metal_dist_worker(
                 session,
                 cr,
                 in_buf=tx_b,
-                in_off=0,
+                in_off=in_off if tx_b is in_buf else 0,
                 out_buf=out_buf,
                 out_off=0,
                 local_cached=loc_cached,
                 chain_pub=do_chain,
                 local_in_buf=loc_b,
-                local_in_off=(int(cr.rank_byte_offsets[my_r]) if (ck in ("reducescatter", "all_to_all") and my_r < len(cr.rank_byte_offsets)) else 0),
+                local_in_off=(in_off if loc_b is in_buf else 0) + (int(cr.rank_byte_offsets[my_r]) if (ck in ("reducescatter", "all_to_all") and my_r < len(cr.rank_byte_offsets)) else 0),
             )
             if do_chain:
                 nxt_cr = crossings[chain_next[st_i]]
@@ -278,6 +356,10 @@ def run_metal_dist_worker(
         compile_ms = (time.perf_counter() - t_compile) * 1e3
         session.finalize()
         executor = NativeMetalCollectiveExecutor(dev, session, tuple(stage_exec_ops), requested_transport="persistent_icb")
+        if tp:
+            compile_ms = (time.perf_counter() - t_compile) * 1e3
+            if executor.active_transport != "persistent_icb":
+                raise RuntimeError(f"TP measurement requires persistent_icb, got {executor.active_transport}")
         session.barrier()
         executor.run_steps(0, 2)
         timings = executor.run_steps(2, max(1, int(trials)))
@@ -296,7 +378,10 @@ def run_metal_dist_worker(
             for cr in crossings
             if cr.await_mode in ("reduce_rx_only", "copy_rx")
         ) + sum(int(rb.nbytes) for cr in crossings for rb in cr.relay_bufs)
-        relay_active = bool(is_relay and relay_rx_bytes > 0 and any(m == "reduce_rx_only" or bool(cr.relay_bufs) for m, cr in zip(await_modes, crossings)))
+        relay_active = bool(is_relay and relay_rx_bytes > 0 and (
+            any(cr.has_tx for cr in crossings) if tp else
+            any(m == "reduce_rx_only" or bool(cr.relay_bufs) for m, cr in zip(await_modes, crossings))
+        ))
         ok = (relay_active if is_relay else (snr_db >= _MIN_BF16_SNR_DB))
         return {
             "ok": bool(ok),
@@ -312,6 +397,13 @@ def run_metal_dist_worker(
             "await_modes": await_modes,
             "stage_roles": [str(st.role) for st in cexec.stages],
             "num_stages": n_st,
+            "dispatch_count": len(stage_exec_ops),
+            **({
+                "K_r": k_r,
+                "transient_bytes": out_b_n + (gemm.arena_bytes if gemm is not None else in_b_n),
+                "payload_bytes": (sum(t.numel() * t.element_size() for t in gemm.param_tensors.values())
+                                  + rows * (k_r + cols) * elem_b) if gemm is not None else 0,
+            } if tp else {}),
             "est_comm_us": float(cexec.est_us),
             "compile_ms": round(compile_ms, 2),
             "snr_db": round(float(snr_db), 3),
@@ -339,7 +431,9 @@ def run_metal_dist_worker(
                 session.close()
             except Exception:
                 pass
-        for b in (in_buf, out_buf):
+        if gemm is not None:
+            gemm.close()
+        for b in (in_buf if gemm is None else None, out_buf):
             if b is not None:
                 try:
                     b.close()
@@ -1509,6 +1603,160 @@ def _entry_from_dist_results(
             ],
         },
     )
+
+
+def _entry_from_tp_results(
+    spec: Any, candidate: Any, *, ranks: Sequence[Mapping[str, Any]], available_cluster_ranks: int,
+    peak_bf16_tf: float, peak_bw_gbs: float, standalone_gpu_us: float | None,
+) -> ProgramCertEntry:
+    expected = tuple(zip(candidate.participants, candidate.rank_shard_counts))
+    actual = tuple((r.get("node_id"), r.get("K_r")) for r in ranks)
+    n_trials = len(ranks[0].get("gpu_us", ())) if ranks else 0
+    problems = [str(r["error"]) for r in ranks if r.get("error")]
+    if actual != expected or sum(candidate.rank_shard_counts) != spec.d_in:
+        problems.append(f"Expected rank shards {expected}, got {actual}, global K={spec.d_in}")
+    if not n_trials or any(not r.get("ok") or r.get("active_transport") != "persistent_icb" for r in ranks):
+        problems.append("Every rank must complete a persistent ICB measurement")
+    timing_keys = ("wall_us", "gpu_us", "host_overhead_us")
+    if any(len(r.get(key, ())) != n_trials or any(
+               not math.isfinite(v) or v < 0 or (key != "host_overhead_us" and v == 0) for v in r.get(key, ())
+           )
+           for key in timing_keys for r in ranks):
+        problems.append("Missing, non-finite, or mismatched rank trial timings")
+    min_snr = min((float(r.get("snr_db", -100.0)) for r in ranks if r.get("K_r", 0) > 0), default=-100.0)
+    if not math.isfinite(min_snr) or min_snr < _MIN_BF16_SNR_DB:
+        problems.append(f"Worst contributor SNR {min_snr:.2f} dB is below the certification gate")
+    relay_ids = {int(r["node_id"]) for r in ranks if r.get("K_r") == 0 and r.get("relay_active") and r.get("relay_rx_bytes", 0) > 0}
+    if relay_ids != set(candidate.relay_ranks):
+        problems.append(f"Expected forwarding from relays {candidate.relay_ranks}, got {sorted(relay_ids)}")
+
+    ok = not problems
+    timing = {key: [max(float(r[key][i]) for r in ranks) for i in range(n_trials)] if ok else []
+              for key in timing_keys}
+    dispatch_count = max((int(r.get("dispatch_count", 0)) for r in ranks), default=0)
+    compile_ms = max((float(r.get("compile_ms", 0.0)) for r in ranks), default=0.0)
+    realized = len(candidate.compute_ranks) if ok else 0
+    utilization = realized / available_cluster_ranks
+    flops = 2 * spec.m * spec.d_in * spec.d_out
+    payload_bytes = sum(int(r.get("payload_bytes", 0)) for r in ranks)
+    payload_elements = spec.d_in * (spec.d_out + spec.m) + realized * spec.m * spec.d_out
+    samples = []
+    for gpu_us, host_us in zip(timing["gpu_us"], timing["host_overhead_us"]):
+        tflops = flops / max(gpu_us, 1e-6) / 1e6
+        # The fused timing bounds exposed communication by the whole device span.
+        samples.append([
+            gpu_us / spec.m, host_us, -tflops,
+            -(payload_bytes / max(gpu_us, 1e-6) / 1e3) / peak_bw_gbs,
+            -tflops / peak_bf16_tf, -flops / max(1, payload_bytes),
+            -utilization * (standalone_gpu_us / max(gpu_us, 1e-6) if standalone_gpu_us else 1.0),
+            1.0, 8.0 * payload_bytes / payload_elements,
+            float(dispatch_count), compile_ms, 10.0 ** (-min_snr / 10.0),
+        ])
+    medians = {f"median_{key}": sorted(values)[len(values) // 2] if values else None for key, values in timing.items()}
+    zero = (0.0,) * len(DEFAULT_AXES)
+    moments = KVectorMoments.from_samples(samples, DEFAULT_AXES) if ok else KVectorMoments(DEFAULT_AXES, zero, (zero,) * len(zero), 0)
+    return ProgramCertEntry(
+        spec.program_id, spec.is_reference, spec.topology,
+        (spec.m, spec.d_in, spec.d_out, spec.d_hidden), spec.codecs,
+        spec.world_size, available_cluster_ranks, realized, utilization, dispatch_count,
+        max((int(r.get("transient_bytes", 0)) for r in ranks), default=0), min_snr,
+        moments, status="OK" if ok else "ERROR", error=" | ".join(problems),
+        extra={
+            **asdict(candidate), "requested_world_size": spec.world_size,
+            "live_multi_gpu_ranks": len(ranks) if ok else sum(bool(r.get("ok")) for r in ranks),
+            "live_dist_executed": any("active_transport" in r for r in ranks), "snr_db": min_snr,
+            "relay_verified": bool(relay_ids) and ok,
+            "rank_summaries": list(ranks), "exposed_comm_frac_is_upper_bound": True,
+            **timing, **medians,
+        },
+    )
+
+
+def run_live_metal_tp_suite(
+    specs: Sequence[Any], *, fabric_data: Mapping[str, Any], local_stage: Path, trials: int,
+    available_cluster_ranks: int, peak_bf16: Callable[[Any], float], standalone_gpu_us: float | None,
+) -> list[ProgramCertEntry]:
+    """Run the best solved placement for each feasible compute/relay capability mix."""
+    from dataclasses import replace
+    from uuid import uuid4
+    from mesh_compiler.codec_algebra import parse_codec_expr
+    from mesh_compiler.fabric_flow_ir import InterconnectFabric, Placement, solve_tp_rank_candidates
+
+    stats = [st for st in fabric_data.get("stats", ()) if st.get("up")]
+    hosts = {int(st["node"]): str(st["ssh_host"]) for st in stats if st.get("node") and st.get("ssh_host")}
+    if not specs or len(hosts) < 2:
+        return []
+    fabric = InterconnectFabric.from_live_cluster_stats(stats, node_models=fabric_data.get("node_models"))
+    parts = tuple(Placement(nid) for nid in hosts if nid in fabric.node_arches)
+    widths = {spec.world_size for spec in specs}
+    base = specs[0]
+    candidates = solve_tp_rank_candidates(
+        m=base.m, n=base.d_out, k=base.d_in, codec_expr=parse_codec_expr(base.codecs[0]),
+        fabric=fabric, participants=parts, requested_world_sizes=tuple(widths),
+    )
+    if not candidates:
+        return []
+
+    used_hosts = sorted({hosts[nid] for candidate in candidates for nid in candidate.participants})
+    sync_errors = {}
+    with ThreadPoolExecutor(max_workers=len(used_hosts)) as pool:
+        for future in as_completed(pending := {pool.submit(_sync_stage_to_host, local_stage, host): host for host in used_hosts}):
+            try:
+                future.result()
+            except (OSError, subprocess.SubprocessError) as exc:
+                sync_errors[pending[future]] = str(exc)
+
+    def run_rank(rank: int, host: str, cmd: str) -> dict[str, Any]:
+        try:
+            result = subprocess.run(
+                ["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", host, cmd],
+                capture_output=True, text=True, check=False, timeout=120,
+            )
+            for line in reversed(result.stdout.splitlines()):
+                if line.startswith("{"):
+                    return dict(json.loads(line))
+            raise RuntimeError(f"SSH exit {result.returncode}: {(result.stderr or result.stdout)[-500:]}")
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+            return {"rank": rank, "ok": False, "error": f"{host}: {exc}"}
+
+    candidate_records = [asdict(c) for c in candidates]
+    measured = []
+    for candidate in candidates:
+        width = len(candidate.participants)
+        spec = next(s for s in specs if s.world_size == width)
+        payload = shlex.quote(json.dumps({
+            "spec": spec.to_canonical_dict(), "candidate": asdict(candidate), "candidates": candidate_records,
+        }))
+        comm_id = f"tp_{uuid4().hex}"
+        cmd = (
+            "cd ~/mesh-pareto-stage && PYTHONPATH=compiler:bin ~/.venv-mesh-uv/bin/python "
+            f"bin/mesh-pareto-certify.py dist-worker --backend metal --mode tp_linear --tp-plan {payload} "
+            f"--comm-id {comm_id} --trials {trials}"
+        )
+        rank_hosts = [hosts[nid] for nid in candidate.participants]
+        errors = [{"ok": False, "error": f"{host}: {sync_errors[host]}"} for host in rank_hosts if host in sync_errors]
+        if errors:
+            ranks = errors
+        else:
+            with ThreadPoolExecutor(max_workers=width) as pool:
+                ranks = list(pool.map(lambda pair: run_rank(pair[0], pair[1], f"{cmd} --rank {pair[0]}"), enumerate(rank_hosts)))
+        arches = [fabric.node_arches[nid] for nid in candidate.compute_ranks]
+        entry = _entry_from_tp_results(
+            spec, candidate, ranks=ranks, available_cluster_ranks=available_cluster_ranks,
+            peak_bf16_tf=sum(peak_bf16(a) for a in arches), peak_bw_gbs=sum(a.total_dram_bw_gbs for a in arches),
+            standalone_gpu_us=standalone_gpu_us,
+        )
+        measured.append((candidate, entry))
+    comparisons = [
+        {**asdict(candidate), "status": entry.status, "error": entry.error,
+         **{key: entry.extra[key] for key in ("median_gpu_us", "median_wall_us", "median_host_overhead_us", "snr_db")}}
+        for candidate, entry in measured
+    ]
+    best_by_width = {}
+    for candidate, entry in sorted(measured, key=lambda pair: pair[0].cost_vector_us):
+        best_by_width.setdefault(entry.requested_world_size, entry)
+    return [replace(entry, extra={**entry.extra, "candidate_comparisons": comparisons})
+            for _, entry in sorted(best_by_width.items())]
 
 
 def _run_ssh_metal_collective(

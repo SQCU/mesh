@@ -545,6 +545,19 @@ class CollectiveExecutionPlan:
     discharged_chained_transfer: Any = None
     discharged_mixed_stratum_tp_plan: Any = None
     discharged_stage_participant_subset: Any = None
+    compute_ranks: tuple[int, ...] = ()
+    relay_ranks: tuple[int, ...] = ()
+    requested_world_size: int = 0
+    tp_candidates: tuple[TpRankCandidate, ...] = ()
+
+@dataclass(frozen=True)
+class TpRankCandidate:
+    # Node IDs in communicator order. K extents are aligned to that order.
+    participants: tuple[int, ...]
+    compute_ranks: tuple[int, ...]
+    relay_ranks: tuple[int, ...]
+    rank_shard_counts: tuple[int, ...]
+    cost_vector_us: tuple[float, float, float]  # makespan, compute, collective
 
 @dataclass(frozen=True)
 class StageParticipantSubsetPlan:
@@ -998,6 +1011,7 @@ def solve_collective_execution_plan(
     monoid_kind: str = "",
     combine_ir: Any = None,
     wire_codec_expr: Any = None,
+    full_tensor_stages: bool = False,
 ) -> CollectiveExecutionPlan:
     """Backend-agnostic AOT collective & streaming-tile polytope solver for any world size W >= 2."""
     ck, wc_norm = str(collective_kind or "allreduce").strip().lower(), str(wire_codec or "bf16").strip().lower()
@@ -1033,11 +1047,11 @@ def solve_collective_execution_plan(
             sa_rx = any(fs.dst_rank == my_r for fs in sa.flow_slices)
             sb_tx = any(fs.src_rank == my_r for fs in sb.flow_slices)
             can_chain_shape = (not sa.dst_is_final) and sa.row_offset == sb.tx_row_offset and sa.shard_bytes == sb.shard_bytes and sa.wire_codec == sb.wire_codec and sa.shard_pages == sb.tx_pages
-            if sa_rx and sb_tx and can_chain_shape:
+            if not full_tensor_stages and sa_rx and sb_tx and can_chain_shape:
                 out_l[i] = replace(sa, chain_to_stage=i + 1)
             # Only discount global makespan when chaining is rank-invariant across every stage-(i+1) sender
             # so all ranks in 0..ws-1 select the exact same collective schedule.
-            if can_chain_shape and sb.flow_slices:
+            if not full_tensor_stages and can_chain_shape and sb.flow_slices:
                 rx_set = {int(fs.dst_rank) for fs in sa.flow_slices}
                 tx_set = {int(fs.src_rank) for fs in sb.flow_slices}
                 if tx_set and tx_set.issubset(rx_set):
@@ -1123,6 +1137,8 @@ def solve_collective_execution_plan(
             ann_sts_q, ann_us, bn, sc, tuple(pn), kind, ws, tot_in_b, tot_out_b, eb, row_bytes_v,
             wire_codec=wc_norm, sync_contract=stage_sync, rank_row_counts=rank_row_counts,
             routing_hypergraph=rhg_obj, quotient_plan=q_plan,
+            compute_ranks=tuple(nid for i, nid in enumerate(pn) if i not in switch_ranks),
+            relay_ranks=tuple(pn[i] for i in switch_ranks_tup), requested_world_size=ws,
         )
     if ws <= 1 or rows <= 0 or cols <= 0: return _plan((), 0.0, pn[0] if pn else 0, 1, ck)
     caps = _resolve_fabric_dma_caps(fabric, dma_caps)
@@ -1236,7 +1252,7 @@ def solve_collective_execution_plan(
             comp_div = (sr % s == 0) if axis == "row" else (cols % (s * 64) == 0)
             ep_s = _strip_aligned_comp_pages(sr, s) if (is_comp_wc and s > 1 and comp_div and (cols % 64) == 0) else ppf
             fb_s = float(ep_s * pbytes) if (is_comp_wc and s > 1 and comp_div and (cols % 64) == 0) else fb
-            mp_s, _ = solve_multipath_flow(caps, max(1, ep_s // s), min_h, min_mh, min_mp, max_emp)
+            mp_s, _ = (0, 0.0) if full_tensor_stages else solve_multipath_flow(caps, max(1, ep_s // s), min_h, min_mh, min_mp, max_emp)
             cw_s = cw * (fb_s / max(1.0, fb))
             wus = max(fb_s / (max(1e-6, min_mp if mp_s else min_mh) * 1e3), cw_s if mp_s else cw_s * (min_mp / max(1e-6, min_mh)))
             doms, die_fence_us = max(1, int(my_df.coherence_domains)), float(my_df.cross_die_fence_us)
@@ -1422,7 +1438,13 @@ def solve_collective_execution_plan(
                     best_non_ar = cand_b
         return best_non_ar
     best, can_fact = None, (is_comp_wc or not is_packed_wire)
-    for chain in ((_enumerate_divisor_chains(ws) if can_fact else [()]) if not switch_ranks else ()):
+    if switch_ranks:
+        chains = []
+    elif full_tensor_stages:
+        chains = [()] if all(dir_bw.get((u, v), 0.0) > 0.0 for u in p_eps for v in p_eps if u != v) else []
+    else:
+        chains = _enumerate_divisor_chains(ws) if can_fact else [()]
+    for chain in chains:
         if not chain:
             sh_b_f = max(1, min(tot_in_b, tot_out_b)) if in_bytes is not None else max(1, int(rows * cols * eb))
             ep_f, wire_fb_f = _sh_spec(sh_b_f)
@@ -1476,7 +1498,7 @@ def solve_collective_execution_plan(
                 bye = _round_robin_partner(gl, ri, rg[li][my_r][1]) is None
                 _run_stage("all_gather", _rms(li, gl, ri), rx, tx, sh, 0 if bye else 2, -1, -1, not bye)
         if best is None or (cand := _plan(tuple(stages), round(cus, 4), int(bn_nid), stages[0].strip_count if stages else 1, "allreduce")).est_us < best.est_us - 1e-9: best = cand
-    if can_fact and ws >= 2 and not switch_ranks:
+    if can_fact and ws >= 2 and not switch_ranks and not full_tensor_stages:
         r_dir_bw = {(u, v): dir_bw[(p_eps[u], p_eps[v])] for u in range(ws) for v in range(ws) if u != v and dir_bw.get((p_eps[u], p_eps[v]), 0.0) > 0.0}
         if (l_phases := _laminar_1hop_phases(ws, r_dir_bw)):
             sh_b_l = max(1, min(tot_in_b, tot_out_b)) if in_bytes is not None else max(1, int(rows * cols * eb))
@@ -1520,7 +1542,7 @@ def solve_collective_execution_plan(
             and dir_bw.get((p_eps[ring_order[(u + 1) % ws]], p_eps[ring_order[u]]), 0.0) > 0.0
             for u in range(ws)
         )
-        if ring_edges_ok and not switch_ranks:
+        if ring_edges_ok and not switch_ranks and not full_tensor_stages:
             ring_pairs = [(ring_order[u], ring_order[(u + 1) % ws]) for u in range(ws)]
             ring_bw = min(min(dir_bw[(p_eps[u], p_eps[v])], dir_bw[(p_eps[v], p_eps[u])]) for u, v in ring_pairs)
             edge_lats = [
@@ -1657,8 +1679,35 @@ def solve_collective_execution_plan(
             best_root_idx = 0
             best_par_m: dict[Any, Any] = {}
             root_cands = list(switch_ranks_tup) + [r for r in range(ws) if r not in switch_ranks]
-            for r_cand in root_cands:
-                dm_c, hm_c, pm_c = _dijkstra_lat(p_eps[r_cand])
+            def root_routes() -> Any:
+                if not (full_tensor_stages and switch_ranks):
+                    for root in root_cands:
+                        yield root, *_dijkstra_lat(p_eps[root])
+                    return
+                # A relay must be internal to the reduction/broadcast tree.
+                # Enumerate bidirectional spanning trees with that constraint.
+                edges = [(u, v) for u, v in combinations(range(ws), 2)
+                         if (p_eps[u], p_eps[v]) in dir_lat and (p_eps[v], p_eps[u]) in dir_lat]
+                for tree in combinations(edges, ws - 1):
+                    neighbors: list[list[int]] = [[] for _ in range(ws)]
+                    for u, v in tree:
+                        neighbors[u].append(v)
+                        neighbors[v].append(u)
+                    if any(len(neighbors[r]) < (2 if r in switch_ranks else 1) for r in range(ws)):
+                        continue
+                    for root in root_cands:
+                        distance, hops, parents = {p_eps[root]: 0.0}, {p_eps[root]: 0}, {}
+                        queue = [root]
+                        for u in queue:
+                            for v in neighbors[u]:
+                                if p_eps[v] not in distance:
+                                    distance[p_eps[v]] = distance[p_eps[u]] + dir_lat[p_eps[u], p_eps[v]]
+                                    hops[p_eps[v]] = hops[p_eps[u]] + 1
+                                    parents[p_eps[v]] = p_eps[u]
+                                    queue.append(v)
+                        yield root, distance, hops, parents
+
+            for r_cand, dm_c, hm_c, pm_c in root_routes():
                 if not all(p_eps[u] in dm_c for u in range(ws)):
                     continue
                 ecc_c = max(dm_c[p_eps[u]] for u in range(ws))
@@ -1741,7 +1790,7 @@ def solve_collective_execution_plan(
                     my_dfin = bool(d_lv == 1 and my_r == best_root_idx and (my_r not in switch_ranks))
                     st_role = "streaming_reduce_relay" if (my_r in switch_ranks and my_rx) else "packed_tree_allreduce"
                     st_idx = len(t_stages)
-                    res_u = (TRANSPORT_DIRECT_RING, best_t_s if st_idx == 0 else 1, 1, st_est, st_sl, "row")
+                    res_u = (TRANSPORT_DIRECT_RING, best_t_s if st_idx == 0 else 1, int(not full_tensor_stages), st_est, st_sl, "row")
                     t_stages.append(_mk(st_idx, st_role, pm_u, [0] * ws, [0] * ws, int(rows), my_skip, res_u, my_src_s, my_own_s, my_dfin, eppf=ep_r, st_ck="allreduce", shard_b_ov=sh_b_r, flow_pairs_ov=up_pairs))
                     for _, v, _ in up_pairs:
                         t_last_w[v] = st_idx
@@ -1758,7 +1807,7 @@ def solve_collective_execution_plan(
                     my_src_s = t_last_w[my_r] if my_tx else -1
                     my_dfin = bool(my_rx and ((my_r not in switch_ranks) or (not t_children[my_r])))
                     st_idx = len(t_stages)
-                    res_d = (TRANSPORT_DIRECT_RING, 1, 1, st_est, st_sl, "row")
+                    res_d = (TRANSPORT_DIRECT_RING, 1, int(not full_tensor_stages), st_est, st_sl, "row")
                     t_stages.append(_mk(st_idx, "packed_tree_bcast", pm_d, [0] * ws, [0] * ws, int(rows), 2, res_d, my_src_s, -1, my_dfin, eppf=ep_r, st_ck="allreduce", shard_b_ov=sh_b_r, flow_pairs_ov=dn_pairs))
                     for _, c, _ in dn_pairs:
                         t_last_w[c] = st_idx
@@ -1766,7 +1815,7 @@ def solve_collective_execution_plan(
                     cand_tree = _plan(tuple(t_stages), round(best_t_us, 4), int(bn_nid), t_stages[0].strip_count, "allreduce")
                     if best is None or cand_tree.est_us < best.est_us - 1e-9:
                         best = cand_tree
-        for g0 in (range(2, ws) if not switch_ranks else ()):
+        for g0 in (range(2, ws) if not switch_ranks and not full_tensor_stages else ()):
             if ws % g0 != 0:
                 continue
             g1 = ws // g0
@@ -1808,8 +1857,94 @@ def solve_collective_execution_plan(
             cand_2d = _plan((_mk(0, "ring2d_allreduce", pm_2d, [0] * ws, [0] * ws, int(rows), 0, res_2d, -1, -1, True, eppf=ep_r, st_ck="allreduce", shard_b_ov=sh_b_r, flow_pairs_ov=fp_2d),), round(best_2d_us, 4), int(bn_nid), best_2d_s, "allreduce")
             if best is None or cand_2d.est_us < best.est_us - 1e-9:
                 best = cand_2d
+    if full_tensor_stages and best is None:
+        raise LinearTypestateError(f"No full-tensor collective realizing relay ranks {switch_ranks_tup} on {pn}")
     assert best is not None
     return best
+
+
+def solve_tp_candidate_collective(
+    *, m: int, n: int, fabric: InterconnectFabric, candidate: TpRankCandidate, rank: int = 0,
+) -> CollectiveExecutionPlan:
+    """Project a solved TP assignment onto one rank of its direct-NHI communicator."""
+    nodes = candidate.participants
+    links = tuple(
+        link for link in fabric.links
+        if link.transport == "direct-nhi" and link.src_node in nodes and link.dst_node in nodes
+    )
+    # A GEMM publishes the whole output before the first crossing can read it.
+    plan = solve_collective_execution_plan(
+        rows=m, cols=n, elem_bytes=2, wire_ratio=2.0, is_packed_wire=False, grid_row=1,
+        producer_compute_us=0.0, fabric=replace(fabric, links=links),
+        participants=tuple(Placement(nid) for nid in nodes), rank=rank,
+        relay_ranks=tuple(nodes.index(nid) for nid in candidate.relay_ranks),
+        rank_shard_rows=(m,) * len(nodes), full_tensor_stages=True,
+    )
+    return replace(
+        plan, active_participants=candidate.compute_ranks,
+        contributors_mask=sum(1 << i for i, k_r in enumerate(candidate.rank_shard_counts) if k_r > 0),
+        rank_shard_counts=candidate.rank_shard_counts,
+    )
+
+
+def solve_tp_rank_candidates(
+    *, m: int, n: int, k: int, codec_expr: CodecExpr, fabric: InterconnectFabric,
+    participants: Sequence[Placement], requested_world_sizes: Sequence[int], grain: int = 64,
+) -> tuple[TpRankCandidate, ...]:
+    """Minimize modeled makespan for each requested compute/relay capability mix.
+
+    For a fixed contributor set, repeatedly assigning the next grain to the
+    earliest completion minimizes the maximum of monotone local costs.
+    """
+    from functools import lru_cache
+    from .codec_algebra import codec_expr_structure
+    from .hardware_model import node_supports_codec_expr
+
+    arches = fabric.node_arches
+    nodes = tuple(sorted({int(p.node_id) for p in participants if int(p.node_id) in arches}))
+    eligible = {nid for nid in nodes if node_supports_codec_expr(arches[nid], codec_expr, k)}
+    structure = codec_expr_structure(codec_expr)
+    unit = math.gcd(k, grain)
+    units = k // unit
+    adjacent = {(ln.src_node, ln.dst_node) for ln in fabric.links if ln.transport == "direct-nhi"}
+
+    @lru_cache(maxsize=None)
+    def compute_cost(nid: int, count: int) -> float:
+        return float(derive_local_linear_cost(arches[nid], structure, m, n, count * unit).time_us)
+
+    @lru_cache(maxsize=None)
+    def allocate(computers: tuple[int, ...]) -> tuple[tuple[int, ...], float]:
+        counts = dict.fromkeys(computers, 1)
+        for _ in range(units - len(computers)):
+            nid = min(computers, key=lambda nid: (compute_cost(nid, counts[nid] + 1), counts[nid], nid))
+            counts[nid] += 1
+        return tuple(counts[nid] * unit for nid in computers), max(compute_cost(nid, counts[nid]) for nid in computers)
+
+    best: dict[tuple[tuple[str, ...], tuple[str, ...]], TpRankCandidate] = {}
+    for width in sorted({w for w in requested_world_sizes if w >= 2}):
+        for members in combinations(nodes, width):
+            connected = {members[0]}
+            for _ in members[1:]:
+                connected |= {v for u in connected for v in members if (u, v) in adjacent and (v, u) in adjacent}
+            if len(connected) != width:
+                continue
+            legal = tuple(nid for nid in members if nid in eligible)
+            for count in range(2, min(len(legal), units) + 1):
+                for computes in combinations(legal, count):
+                    relays = tuple(nid for nid in members if nid not in computes)
+                    shards, compute_us = allocate(computes)
+                    by_node = dict(zip(computes, shards))
+                    candidate = TpRankCandidate(members, computes, relays, tuple(by_node.get(nid, 0) for nid in members), (0.0, 0.0, 0.0))
+                    try:
+                        collective = solve_tp_candidate_collective(m=m, n=n, fabric=fabric, candidate=candidate)
+                    except LinearTypestateError:
+                        continue
+                    cost = (compute_us + collective.est_us, compute_us, collective.est_us)
+                    key = (tuple(sorted(arches[nid].sku_id for nid in computes)),
+                           tuple(sorted(arches[nid].sku_id for nid in relays)))
+                    if key not in best or cost < best[key].cost_vector_us:
+                        best[key] = replace(candidate, cost_vector_us=cost)
+    return tuple(best[key] for key in sorted(best))
 
 
 def solve_mixed_stratum_tp_plan(
@@ -2150,10 +2285,10 @@ __all__ = [
     "InterconnectFabric", "InterconnectLink", "LinearTypestateError", "MemorySpace", "OpConcurrencyPlan",
     "OrthoTransformKind", "OuterAxisFissionPlan", "PCIE5_X16_P2P_LINK", "Placement", "RowOpKind",
     "StageFlowSlice", "StageParticipantSubsetPlan", "StratumPackKind", "StratumPlacementPlan", "StratumRankAssignment",
-    "SyncDomain", "TB5_MESH0_RDMA_LINK", "TileIndexMap", "TileIndexMapKind",
+    "SyncDomain", "TB5_MESH0_RDMA_LINK", "TileIndexMap", "TileIndexMapKind", "TpRankCandidate",
     "TileOpExpr", "TileStageToken", "TileTransferEdge", "TransferMechanism",
     "DEFAULT_TRANSFER_CODEC", "adjoint_collective_op", "adjoint_tile_transfer_edge",
     "ir_ortho", "ir_pack", "ir_row_op", "ir_source", "solve_collective_execution_plan", "solve_fabric_rank_permutation",
-    "solve_mixed_stratum_tp_plan", "solve_stage_participant_subset", "verify_disjoint_aliases",
+    "solve_mixed_stratum_tp_plan", "solve_stage_participant_subset", "solve_tp_candidate_collective", "solve_tp_rank_candidates", "verify_disjoint_aliases",
     "verify_linear_collective_tokens", "verify_linear_tokens", "verify_solved_sync_edges",
 ]

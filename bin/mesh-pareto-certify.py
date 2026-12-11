@@ -487,6 +487,7 @@ def _build_ir_and_reference(
     spec: ProgramSpec,
     *,
     seed_offset: int,
+    tp_shard: tuple[int, int] | None = None,
 ) -> tuple[Any, dict[str, Any], dict[str, Any], Any, dict[str, Any], list[str], list[str], float, float, dict[str, Any]]:
     """Construct (MeshIRGraph, weight_codecs, param_tensors_cpu, x_cpu, ref_outputs, output_names, pin_bf16_edges, total_flops, weight_bytes, build_meta)."""
     import torch
@@ -608,46 +609,17 @@ def _build_ir_and_reference(
 
         M, D_in, D_out, D_hid = spec.m, spec.d_in, spec.d_out, spec.d_hidden
 
-        if spec.topology == "linear":
+        if spec.topology in ("linear", "tp_linear"):
             x = _mk_x(M, D_in)
             w0 = _mk_w(D_out, D_in)
+            ref = x.float() @ w0.float().T
+            if tp_shard is not None:
+                start_k, local_k = tp_shard
+                x = x[:, start_k : start_k + local_k].contiguous()
+                w0 = w0[:, start_k : start_k + local_k].contiguous()
+                D_in = local_k
             _add_val("x", (M, D_in))
             _add_lin("lin0", "x", "w0", "y", M, D_out, D_in, spec.codecs[0], w0)
-            ref = x.float() @ w0.float().T
-
-        elif spec.topology == "tp_linear":
-            # Full-problem FLOPs & weight_bytes are tracked for full K=D_in; local rank executes K_shard = D_in // W
-            W = max(1, spec.world_size)
-            k_shard = max(64, D_in // W)
-            x = _mk_x(M, k_shard)
-            w0 = _mk_w(D_out, k_shard)
-            _add_val("x", (M, k_shard))
-            if W == 1:
-                _add_lin("lin0", "x", "w0", "y", M, D_out, k_shard, spec.codecs[0], w0)
-            else:
-                _add_lin("lin0", "x", "w0", "h0", M, D_out, k_shard, spec.codecs[0], w0)
-                if spec.pin_interior_bf16:
-                    pin_edges.append("h0")
-                _add_val("y", (M, D_out))
-                nodes.append(
-                    nir.IRNode(
-                        kind=nir.MG_OP_ALLREDUCE,
-                        mg_dtype=dt,
-                        inputs=["h0"],
-                        outputs=["y"],
-                        u=[M * D_out, 0, 0, 0, 0, 0, 0, 0],
-                        attrs={
-                            "node_id": "ar0",
-                            "collective": True,
-                            "collective_kind": "allreduce",
-                            "world_size": W,
-                            "tp_size": W,
-                            "global_k": int(D_in),
-                        },
-                        op=alg.TransferOp(collective_kind="allreduce"),
-                    )
-                )
-            ref = x.float() @ w0.float().T
 
         elif spec.topology == "chain":
             x = _mk_x(M, D_in)
@@ -965,6 +937,36 @@ def _build_ir_and_reference(
     return ir_graph, wcodecs, params, x, ref_outputs, output_names, pin_edges, total_flops, weight_bytes, build_meta
 
 
+def _build_metal_tp_shard(
+    spec: ProgramSpec, node: Any, start_k: int, local_k: int,
+) -> tuple[Any, ...]:
+    from mesh_compiler.basis_gauge_types import IdentityBasis, UnitGauge
+    from mesh_compiler.codec_algebra import ATOM_WIRE_BF16
+    from mesh_compiler.graph_lowering_dp import PhysicalEdgeRepr, compile_to_solved_tile_graph
+
+    ir, codecs, params, x, refs, outputs, pins, *_ = _build_ir_and_reference(
+        spec, seed_offset=13, tp_shard=(start_k, local_k),
+    )
+    bf16 = PhysicalEdgeRepr(basis=IdentityBasis(), gauge=UnitGauge(), codec=ATOM_WIRE_BF16)
+    solved = compile_to_solved_tile_graph(
+        ir, node, input_names=["x"], output_names=outputs,
+        pinned_edge_states=dict.fromkeys(pins, bf16), weight_codecs=codecs,
+    )
+    return solved, params, x, refs["y"]
+
+
+def _unavailable_tp_entry(spec: ProgramSpec, available_ranks: int, reason: str) -> ProgramCertEntry:
+    zero = (0.0,) * len(DEFAULT_AXES)
+    return ProgramCertEntry(
+        spec.program_id, spec.is_reference, spec.topology,
+        (spec.m, spec.d_in, spec.d_out, spec.d_hidden), spec.codecs,
+        spec.world_size, available_ranks, 0, 0.0, 0, 0, -100.0,
+        KVectorMoments(DEFAULT_AXES, zero, (zero,) * len(zero), 0),
+        status="UNAVAILABLE", error=reason,
+        extra={"live_multi_gpu_ranks": 1, "live_dist_executed": False},
+    )
+
+
 def _is_cuda_node(node: Any) -> bool:
     backend = str(getattr(node, "backend", "")).lower()
     name = str(getattr(node, "name", "")).lower()
@@ -1269,136 +1271,6 @@ def _probe_live_pool_fabric(pool: str, targets: Sequence[PoolTarget], repo_root:
     }
 
 
-def _select_connected_live_nodes(fab: Any, anchor_nid: int, max_nodes: int) -> list[int]:
-    all_nids = sorted({int(lk.src_node) for lk in fab.links} | {int(lk.dst_node) for lk in fab.links} | {int(k) for k in (fab.node_arches or {})})
-    if not all_nids:
-        return [anchor_nid] if anchor_nid > 0 else [0]
-    root = anchor_nid if anchor_nid in all_nids else all_nids[0]
-    adj: dict[int, list[tuple[int, float]]] = {n: [] for n in all_nids}
-    for lk in fab.links:
-        if lk.src_node != lk.dst_node:
-            adj.setdefault(int(lk.src_node), []).append((int(lk.dst_node), max(0.01, float(lk.latency_us))))
-    dist: dict[int, float] = {root: 0.0}
-    vis: set[int] = set()
-    ordered: list[int] = []
-    while len(ordered) < max_nodes:
-        nxt = min((n for n in dist if n not in vis), key=lambda n: (dist[n], n), default=None)
-        if nxt is None:
-            break
-        vis.add(nxt)
-        ordered.append(nxt)
-        for nb, w in adj.get(nxt, ()):
-            nd = dist[nxt] + w
-            if nd < dist.get(nb, math.inf):
-                dist[nb] = nd
-    return ordered
-
-
-def _build_pool_fabric(
-    *,
-    world_size: int,
-    node: Any,
-    pool: str,
-    host_id: str = "",
-    live_fabric_data: dict[str, Any] | None = None,
-    gpus_per_host: int = 1,
-) -> tuple[Any, tuple[Any, ...], int, dict[str, Any]]:
-    from dataclasses import replace as dc_replace
-    from mesh_compiler.fabric_flow_ir import InterconnectFabric, InterconnectLink, MemorySpace, Placement
-    from mesh_compiler.bridge import probe_live_mesh0_stat
-
-    is_cuda = _is_cuda_node(node)
-    space = MemorySpace.HBM if is_cuda else MemorySpace.UNIFIED
-    if world_size <= 1:
-        return None, (Placement(node_id=0, device_id=0, space=space),), 0, {"live_fabric_source": "single_rank", "live_fabric_nodes": 1, "live_fabric_cables": 0, "live_fabric_transports": []}
-
-    lfd = live_fabric_data
-    if lfd is None and not is_cuda:
-        st = probe_live_mesh0_stat()
-        if st:
-            lfd = {"source": "live_mesh_stat_local", "pool": pool, "stats": [st], "extra_links": [], "node_models": {}, "local_nodes_by_host": {host_id: int(st.get("node", 0) or 0)}}
-
-    full_fab: Any = None
-    source_lbl = "live_unconnected_local"
-    local_nid = 0
-    if isinstance(lfd, dict):
-        source_lbl = str(lfd.get("source", "live_probe"))
-        local_nid = int((lfd.get("local_nodes_by_host") or {}).get(host_id, 0) or 0)
-        stats_list = [s for s in (lfd.get("stats") or ()) if isinstance(s, dict)]
-        extra_links = [e for e in (lfd.get("extra_links") or ()) if isinstance(e, dict)]
-        nm_map = {int(k): str(v) for k, v in (lfd.get("node_models") or {}).items() if str(v)}
-        if stats_list or extra_links:
-            if is_cuda:
-                links_c: list[Any] = []
-                for li, ex in enumerate(extra_links):
-                    u, v = int(ex["u"]), int(ex["v"])
-                    bw, lat, tr = float(ex["rate_gbs"]), float(ex["latency_us"]), str(ex["transport"])
-                    links_c.append(InterconnectLink(f"live_gpu_{li}_{u}_{v}", tr, bw, lat, True, 8, u, v, (u - 1) % max(1, gpus_per_host), (v - 1) % max(1, gpus_per_host)))
-                    links_c.append(InterconnectLink(f"live_gpu_{li}_{v}_{u}", tr, bw, lat, True, 8, v, u, (v - 1) % max(1, gpus_per_host), (u - 1) % max(1, gpus_per_host)))
-                n_live = max([int(lfd.get("gpu_count", gpus_per_host) or gpus_per_host)] + [max(int(e["u"]), int(e["v"])) for e in extra_links])
-                arches_c = {i + 1: node for i in range(n_live)}
-                full_fab = InterconnectFabric(f"live_{pool}", tuple(links_c), node_arches=arches_c)
-            else:
-                full_fab = InterconnectFabric.from_live_cluster_stats(
-                    stats_list,
-                    fabric_id=f"live_{pool}",
-                    fallback_node_arch=node,
-                    extra_links=extra_links,
-                    node_models=nm_map,
-                )
-    elif is_cuda and gpus_per_host > 1:
-        source_lbl = "live_local_cuda_p2p"
-        links_c = []
-        for i in range(gpus_per_host):
-            for j in range(i + 1, gpus_per_host):
-                links_c.append(InterconnectLink(f"live_pcie_{i}_{j}", "pcie_gen5_x16", 48.0, 1.8, True, 8, i + 1, j + 1, i, j))
-                links_c.append(InterconnectLink(f"live_pcie_{j}_{i}", "pcie_gen5_x16", 48.0, 1.8, True, 8, j + 1, i + 1, j, i))
-        full_fab = InterconnectFabric(f"live_{pool}", tuple(links_c), node_arches={i + 1: node for i in range(gpus_per_host)})
-        local_nid = 1
-
-    if full_fab is None or not full_fab.links:
-        return None, (Placement(node_id=local_nid or 0, device_id=0, space=space),), 0, {
-            "live_fabric_source": source_lbl, "live_fabric_nodes": 1, "live_fabric_cables": 0, "live_fabric_transports": [],
-        }
-
-    sel_nids = _select_connected_live_nodes(full_fab, local_nid, world_size)
-    sel_set = set(sel_nids)
-    # Keep full physical fabric links (so streaming-reduction switches outside sel_set remain usable if present),
-    # while restricting participants to sel_nids (and filtering links to the live connected component).
-    sub_links = tuple(lk for lk in full_fab.links if (int(lk.src_node) in sel_set and int(lk.dst_node) in sel_set) or len(sel_nids) == len(full_fab.node_arches or ()))
-    sub_arches = {nid: full_fab.node_arches.get(nid, node) for nid in ({int(lk.src_node) for lk in sub_links} | {int(lk.dst_node) for lk in sub_links} | sel_set)}
-
-    from mesh_compiler.codec_algebra import ATOM_FP8_E4M3, codec_expr_structure
-    from mesh_compiler.hardware_model import derive_local_linear_cost
-    _cs_probe = codec_expr_structure(ATOM_FP8_E4M3)
-    raw_sp = [1.0 / max(1e-6, float(derive_local_linear_cost(sub_arches[nid], _cs_probe, 128, 2048, max(64, 3840 // max(1, len(sel_nids)))).time_us)) for nid in sel_nids]
-    tot_sp = max(1e-9, sum(raw_sp))
-    fab = dc_replace(
-        full_fab,
-        fabric_id=f"live_{pool}_w{len(sel_nids)}",
-        links=sub_links,
-        node_shares=tuple((nid, raw_sp[i] / tot_sp) for i, nid in enumerate(sel_nids)),
-        node_arches=sub_arches,
-    )
-    parts = tuple(Placement(node_id=nid, device_id=((nid - 1) % max(1, gpus_per_host) if is_cuda else 0), space=space) for nid in sel_nids)
-    my_rank = 0
-    if local_nid in sel_nids:
-        my_rank = sel_nids.index(local_nid)
-    else:
-        node_nm = str(getattr(node, "sku_id", getattr(node, "name", ""))).strip().lower()
-        for r_i, nid in enumerate(sel_nids):
-            if str(getattr(sub_arches.get(nid), "sku_id", getattr(sub_arches.get(nid), "name", ""))).strip().lower() == node_nm:
-                my_rank = r_i
-                break
-    live_meta = {
-        "live_fabric_source": source_lbl,
-        "live_fabric_nodes": len(sel_nids),
-        "live_fabric_cables": len(sub_links) // 2,
-        "live_fabric_transports": sorted({str(lk.transport) for lk in sub_links}),
-    }
-    return fab, parts, my_rank, live_meta
-
-
 _METAL_MSG_F64: Any = None
 
 
@@ -1600,19 +1472,9 @@ def _certify_single_program(
     spec: ProgramSpec,
     *,
     node: Any,
-    pool: str,
-    host_id: str = "",
     available_cluster_ranks: int,
-    link_transport: str,
-    link_bw_gbs: float,
-    link_lat_us: float,
-    inter_node_bw_gbs: float,
-    inter_node_lat_us: float,
-    gpus_per_host: int,
     n_trials: int,
     seed_offset: int,
-    tp_w1_median_us: float | None,
-    live_fabric_data: dict[str, Any] | None = None,
 ) -> ProgramCertEntry:
     """Compile and execute one ProgramSpec on real Metal or SM120 silicon, returning full (mu, Sigma)."""
     import torch
@@ -1629,24 +1491,16 @@ def _certify_single_program(
     peak_bf16_tf = _peak_bf16_tflops(node)
     req_w = int(spec.world_size)
 
+    if req_w > 1:
+        return _unavailable_tp_entry(spec, available_cluster_ranks, "Multi-rank TP measurements require the live fleet launcher")
+
     try:
         ir_graph, wcodecs, params_cpu, x_cpu, ref_outputs, output_names, pin_edges, local_flops, local_wbytes, build_meta = _build_ir_and_reference(
-            spec, seed_offset=seed_offset
+            spec, seed_offset=13 if spec.topology == "tp_linear" else seed_offset
         )
         state_bf16 = EdgeStateCls(basis=IdentityBasis(), gauge=UnitGauge(), codec=ca.ATOM_WIRE_BF16)
         pinned = {nm: state_bf16 for nm in pin_edges if nm in ir_graph.values}
 
-        fab, parts, my_rank, live_meta = _build_pool_fabric(
-            world_size=req_w,
-            node=node,
-            pool=pool,
-            host_id=host_id,
-            live_fabric_data=live_fabric_data,
-            gpus_per_host=gpus_per_host,
-        )
-        eff_req_w = len(parts)
-
-        # 1. Compile the full program (including collective plan for eff_req_w > 1) and time compilation
         from mesh_compiler.basis_gauge_types import ErrorBudget
 
         has_auto_codec = any(str(c).strip().lower() == "auto" for c in spec.codecs)
@@ -1660,10 +1514,6 @@ def _certify_single_program(
             pinned_edge_states=pinned,
             weight_codecs=wcodecs or None,
             error_budget=(ErrorBudget(max_total_kl=0.05, max_rel_rmse=0.05) if has_auto_codec else None),
-            fabric=fab,
-            world_size=eff_req_w,
-            rank=my_rank,
-            participants=parts if eff_req_w > 1 else None,
         )
         if has_auto_codec:
             synth_wb = 0.0
@@ -1674,92 +1524,7 @@ def _certify_single_program(
             if synth_wb > 0.0:
                 local_wbytes = synth_wb
 
-        realized_w = 1
-        est_comm_us = 0.0
-        wire_codec_str = ""
-        wire_bpe_ratio = 2.0
-        comm_stages = 0
-        dropped_parts: list[int] = []
-        contributors_mask = 1
-        optimal_subset_speedup = 1.0
-        rank_shards: tuple[int, ...] = ()
-        if req_w > 1:
-            from mesh_compiler.solved_graph_executor import is_transfer_solved_op
-            tx_ids = [str(sop.op_id) for sop in (getattr(solved, "ops", ()) or ()) if is_transfer_solved_op(sop)]
-            if not tx_ids:
-                tx_ids = ["ar0"]
-            cexs = [c for tid in tx_ids if (c := solved.solver_ledger.get("collective_execution", tid)) is not None]
-            sub_ps = [sp for tid in tx_ids if (sp := solved.solver_ledger.get("stage_participant_subset", tid)) is not None]
-            wcs = [str(w) for tid in tx_ids if (w := solved.solver_ledger.get("wire_codec", tid))]
-            wire_codec_str = wcs[0] if wcs else ""
-            if wire_codec_str:
-                try:
-                    wire_bpe_ratio = max(0.25, float(_codec_bpe(_resolve_codec_expr(wire_codec_str))) / 8.0)
-                except Exception:
-                    wire_bpe_ratio = 2.0
-            if sub_ps:
-                sub_p = sub_ps[0]
-                dropped_parts = [int(x) for x in getattr(sub_p, "dropped_participants", ()) or ()]
-                contributors_mask = int(getattr(sub_p, "contributors_mask", 0) or 0)
-                optimal_subset_speedup = float(getattr(sub_p, "speedup_vs_full", 1.0) or 1.0)
-                rank_shards = tuple(int(x) for x in getattr(sub_p, "rank_shard_counts", ()) or ())
-            if cexs:
-                act_p = getattr(cexs[0], "active_participants", ()) or getattr(cexs[0], "participants", ()) or ()
-                realized_w = len(act_p)
-                if not rank_shards:
-                    rank_shards = tuple(int(x) for x in getattr(cexs[0], "rank_shard_counts", ()) or ())
-                if realized_w > 1:
-                    est_comm_us = sum(
-                        float(getattr(sp, "active_comm_us", getattr(c, "est_us", 0.0)) or 0.0)
-                        for idx, c in enumerate(cexs)
-                        for sp in (sub_ps[idx] if idx < len(sub_ps) else None,)
-                    )
-                else:
-                    est_comm_us = 0.0
-                comm_stages = sum(len(getattr(c, "stages", ()) or ()) for c in cexs)
-            else:
-                realized_w = 0
-
-        # For W > 1 TP programs, execute this rank's exact heterogeneous shard from rank_shard_counts
-        # (design/heterogeneity.md R5 min-max allocation; never uniform d_in // eff_w).
-        eff_w = max(1, realized_w)
-        compute_local_flops = local_flops
-        compute_local_wbytes = local_wbytes
-        total_k_active = spec.d_in
-        if req_w > 1:
-            active_shards = [s for s in rank_shards if s > 0]
-            if active_shards:
-                total_k_active = sum(active_shards)
-                k_exec = rank_shards[my_rank] if (my_rank < len(rank_shards) and rank_shards[my_rank] > 0) else max(active_shards)
-            else:
-                total_k_active = spec.d_in
-                k_exec = spec.d_in
-            k_exec = max(64, (int(k_exec) // 64) * 64)
-            compute_ir, compute_wc, compute_params, compute_x, compute_ref_outputs, compute_output_names, compute_pins, compute_local_flops, compute_local_wbytes, _compute_bm = _build_ir_and_reference(
-                ProgramSpec(
-                    program_id=spec.program_id + "_local",
-                    is_reference=spec.is_reference,
-                    topology="linear",
-                    m=spec.m,
-                    d_in=k_exec,
-                    d_out=spec.d_out,
-                    d_hidden=spec.d_hidden,
-                    depth=1,
-                    codecs=spec.codecs,
-                    world_size=1,
-                ),
-                seed_offset=seed_offset,
-            )
-            compute_solved = compile_to_solved_tile_graph(
-                compute_ir,
-                node,
-                input_names=["x"],
-                output_names=compute_output_names,
-                pinned_edge_states={nm: state_bf16 for nm in compute_pins if nm in compute_ir.values},
-                weight_codecs=compute_wc or None,
-            )
-        else:
-            compute_solved, compute_params, compute_x, compute_ref_outputs, compute_output_names = solved, params_cpu, x_cpu, ref_outputs, output_names
+        compute_solved, compute_params, compute_x, compute_ref_outputs, compute_output_names = solved, params_cpu, x_cpu, ref_outputs, output_names
 
         def _eval_outputs_snr(out_val: Any) -> tuple[float, dict[str, float]]:
             outs_seq = list(out_val) if (len(compute_output_names) > 1 and isinstance(out_val, (tuple, list))) else [out_val]
@@ -1770,13 +1535,11 @@ def _certify_single_program(
 
         trial_gpu_us: list[float] = []
         trial_wall_us: list[float] = []
-        trial_comm_us: list[float] = []
         dispatch_count = 0
         transient_bytes = 0
         kernel_names: list[str] = []
         snr_db = 0.0
         per_out_snr_db: dict[str, float] = {}
-        live_multi_gpu_ranks = 1
         compile_ms = 0.0
 
         if not is_sm120:
@@ -1804,187 +1567,69 @@ def _certify_single_program(
                 snr_db, per_out_snr_db = _eval_outputs_snr(y_out)
                 for _ in range(n_trials):
                     _, g_us, w_us = _metal_run_timed_gpu_and_wall(exe, compute_x)
-                    trial_gpu_us.append(g_us + est_comm_us)
-                    trial_wall_us.append(w_us + est_comm_us)
-                    trial_comm_us.append(est_comm_us)
+                    trial_gpu_us.append(g_us)
+                    trial_wall_us.append(w_us)
             finally:
                 exe.close()
         else:
-            # Real Blackwell SM120 execution via CompiledSM120MeshGraph (+ live 2-GPU concurrency when req_w >= 2)
             from mesh_compiler.sm120_backend import CompiledSM120MeshGraph
 
-            n_devs = torch.cuda.device_count()
-            active_devs = [0, 1] if (eff_w >= 2 and n_devs >= 2) else [0]
-            live_multi_gpu_ranks = len(active_devs)
-
-            exes: list[Any] = []
-            runners: list[tuple[Any, Any, Any, Any]] = []  # (dev, runner_fn, x_dev, keepalive)
+            dev = torch.device("cuda:0")
+            with allow_compiler_frontend("mesh_pareto_sm120_inputs"):
+                x_d = compute_x.to(device=dev).contiguous()
+                p_d = {k: v.to(device=dev).contiguous() for k, v in compute_params.items()}
+            exe_sm = CompiledSM120MeshGraph(
+                compute_solved, node=node, sample_inputs=[x_d], param_tensors=p_d,
+                input_names=["x"], output_names=compute_output_names,
+            )
             try:
-                for d_idx in active_devs:
-                    dev = torch.device(f"cuda:{d_idx}")
-                    with allow_compiler_frontend("mesh_pareto_sm120_inputs"):
-                        x_d = compute_x.to(device=dev).contiguous()
-                        p_d = {k: v.to(device=dev).contiguous() for k, v in compute_params.items()}
-                    exe_sm: Any = CompiledSM120MeshGraph(
-                        compute_solved,
-                        node=node,
-                        sample_inputs=[x_d],
-                        param_tensors=p_d,
-                        input_names=["x"],
-                        output_names=compute_output_names,
-                    )
-                    exes.append(exe_sm)
-                    # Try native CUDA Graph call first; fall back cleanly to direct CUfunction driver launch
-                    use_direct = False
-                    try:
-                        _ = exe_sm(x_d)
-                        torch.cuda.synchronize(d_idx)
-                        st_ptr_d = int(torch.cuda.current_stream(dev).cuda_stream)
-                        runners.append((dev, lambda n=1, ex=exe_sm, sp=st_ptr_d: ex.replay_captured(sp, n_reps=n), x_d, None))
-                    except Exception:
-                        use_direct = True
-                    if use_direct:
-                        run_fn, keep = _launch_sm120_direct_cufuncs(exe_sm, x_d, dev)
-                        def _direct_rep(n: int = 1, rf: Any = run_fn, dv: Any = dev) -> Any:
-                            st_p = int(torch.cuda.current_stream(dv).cuda_stream)
-                            out_r = None
-                            for _ in range(n):
-                                out_r = rf(st_p)
-                            return out_r
-                        runners.append((dev, _direct_rep, x_d, keep))
+                try:
+                    exe_sm(x_d)
+                    torch.cuda.synchronize(dev)
+                    stream = torch.cuda.current_stream(dev).cuda_stream
+                    run = lambda n: exe_sm.replay_captured(stream, n_reps=n)
+                except Exception:
+                    direct, keepalive = _launch_sm120_direct_cufuncs(exe_sm, x_d, dev)
+
+                    def run(n: int) -> Any:
+                        for _ in range(n):
+                            output = direct(torch.cuda.current_stream(dev).cuda_stream)
+                        return output
 
                 compile_ms = (time.perf_counter() - t_compile_0) * 1e3
-                exe0 = exes[0]
-                dispatch_count = len(getattr(exe0, "_cu_func_entries", ()) or getattr(exe0, "op_descs", ()))
-                transient_bytes = int(sum(int(b) for b in getattr(exe0, "slot_bytes", ())) - sum(int(t.numel() * t.element_size()) for t in compute_params.values()))
-                transient_bytes = max(0, transient_bytes)
-                kernel_names = [str(getattr(cf, "kernel_name", "")) for cf in getattr(exe0, "_cu_func_entries", ())]
-
-                # Warmup & SNR check on GPU 0
-                y0 = None
+                dispatch_count = len(getattr(exe_sm, "_cu_func_entries", ()) or getattr(exe_sm, "op_descs", ()))
+                transient_bytes = max(0, sum(getattr(exe_sm, "slot_bytes", ())) - sum(t.numel() * t.element_size() for t in compute_params.values()))
+                kernel_names = [str(getattr(cf, "kernel_name", "")) for cf in getattr(exe_sm, "_cu_func_entries", ())]
                 for _ in range(10):
-                    for d_idx, (dev, fn, _xd, _kp) in zip(active_devs, runners):
-                        with torch.cuda.device(dev):
-                            out_d = fn()
-                            if d_idx == 0:
-                                y0 = out_d
-                for d_idx in active_devs:
-                    torch.cuda.synchronize(d_idx)
-                snr_db, per_out_snr_db = _eval_outputs_snr(y0)
-
-                # Timed trials via CUDA Events + wall clock
-                peer_buf_src = None
-                peer_buf_dst = None
-                cudart_p2p = None
-                p2p_bytes = 0
-                s_p2p = torch.cuda.Stream(device=torch.device("cuda:0")) if len(active_devs) == 2 else None
-                if len(active_devs) == 2 and y0 is not None and s_p2p is not None:
-                    cudart_p2p = ctypes.CDLL("libcudart.so")
-                    with torch.cuda.device(0):
-                        cudart_p2p.cudaDeviceEnablePeerAccess(1, 0)
-                    with torch.cuda.device(1):
-                        cudart_p2p.cudaDeviceEnablePeerAccess(0, 0)
-                    p2p_bytes = max(4096, int(round(float(spec.m * spec.d_out) * float(wire_bpe_ratio) / 2.0)))
-                    with allow_compiler_frontend("mesh_pareto_p2p_buf"):
-                        peer_buf_src = torch.empty((p2p_bytes,), dtype=torch.uint8, device=torch.device("cuda:0"))
-                        peer_buf_dst = torch.empty((p2p_bytes,), dtype=torch.uint8, device=torch.device("cuda:1"))
-                        for _ in range(10):
-                            cudart_p2p.cudaMemcpyPeerAsync(
-                                ctypes.c_void_p(peer_buf_dst.data_ptr()), 1,
-                                ctypes.c_void_p(peer_buf_src.data_ptr()), 0,
-                                ctypes.c_size_t(p2p_bytes),
-                                ctypes.c_void_p(s_p2p.cuda_stream),
-                            )
-                        torch.cuda.synchronize(0)
+                    output = run(1)
+                torch.cuda.synchronize(dev)
+                snr_db, per_out_snr_db = _eval_outputs_snr(output)
 
                 ev_start = torch.cuda.Event(enable_timing=True)
                 ev_end = torch.cuda.Event(enable_timing=True)
-                ev_s1 = torch.cuda.Event(enable_timing=True) if len(active_devs) == 2 else None
-                ev_e1 = torch.cuda.Event(enable_timing=True) if len(active_devs) == 2 else None
-                ev_p2p_s = torch.cuda.Event(enable_timing=True)
-                ev_p2p_e = torch.cuda.Event(enable_timing=True)
-                # Batch short (<200 us) CUDA Graph replays so idle-GPU doorbell/event wake (~4.5 us) does not distort silicon time
-                with torch.cuda.device(0):
-                    ev_start.record()
-                    _ = runners[0][1]()
-                    ev_end.record()
-                    torch.cuda.synchronize(0)
-                    probe_us = float(ev_start.elapsed_time(ev_end)) * 1000.0
-                n_rep = 10 if probe_us < 200.0 else 1
+                ev_start.record()
+                run(1)
+                ev_end.record()
+                torch.cuda.synchronize(dev)
+                n_rep = 10 if ev_start.elapsed_time(ev_end) < 0.2 else 1
                 for _ in range(n_trials):
-                    if len(active_devs) == 1:
-                        with torch.cuda.device(0):
-                            t0 = time.perf_counter()
-                            ev_start.record()
-                            _ = runners[0][1](n_rep)
-                            ev_end.record()
-                            torch.cuda.synchronize(0)
-                            w_us = ((time.perf_counter() - t0) * 1e6) / float(n_rep)
-                            g_us = (float(ev_start.elapsed_time(ev_end)) * 1000.0) / float(n_rep)
-                        trial_gpu_us.append(g_us + est_comm_us)
-                        trial_wall_us.append(w_us + est_comm_us)
-                        trial_comm_us.append(est_comm_us)
-                    else:
-                        # Concurrent 2-GPU launch + real GPU0->GPU1 direct P2P wire-shard transfer overlapped on s_p2p
-                        for d_idx in active_devs:
-                            torch.cuda.synchronize(d_idx)
-                        t0 = time.perf_counter()
-                        with torch.cuda.device(0):
-                            ev_start.record()
-                            _ = runners[0][1](n_rep)
-                            ev_end.record()
-                        with torch.cuda.device(1):
-                            assert ev_s1 is not None and ev_e1 is not None
-                            ev_s1.record()
-                            _ = runners[1][1](n_rep)
-                            ev_e1.record()
-                        if peer_buf_dst is not None and peer_buf_src is not None and cudart_p2p is not None and s_p2p is not None:
-                            with torch.cuda.device(0):
-                                ev_p2p_s.record(s_p2p)
-                                for _ in range(n_rep):
-                                    cudart_p2p.cudaMemcpyPeerAsync(
-                                        ctypes.c_void_p(peer_buf_dst.data_ptr()), 1,
-                                        ctypes.c_void_p(peer_buf_src.data_ptr()), 0,
-                                        ctypes.c_size_t(p2p_bytes),
-                                        ctypes.c_void_p(s_p2p.cuda_stream),
-                                    )
-                                ev_p2p_e.record(s_p2p)
-                        for d_idx in active_devs:
-                            torch.cuda.synchronize(d_idx)
-                        w_us = ((time.perf_counter() - t0) * 1e6) / float(n_rep)
-                        g0_us = (float(ev_start.elapsed_time(ev_end)) * 1000.0) / float(n_rep)
-                        g1_us = ((float(ev_s1.elapsed_time(ev_e1)) * 1000.0) / float(n_rep)) if (ev_s1 is not None and ev_e1 is not None) else g0_us
-                        g_comp_us = max(g0_us, g1_us)
-                        p2p_us = ((float(ev_p2p_s.elapsed_time(ev_p2p_e)) * 1000.0) / float(n_rep)) if (peer_buf_dst is not None) else 0.0
-                        # Strip-overlapped 2-GPU makespan: compute overlapped with direct P2P on separate DMA engine
-                        g_tot_2gpu = max(g_comp_us, p2p_us) + min(g_comp_us, p2p_us) * 0.25
-                        extra_comm = est_comm_us if eff_w > len(active_devs) else max(0.0, g_tot_2gpu - g_comp_us)
-                        trial_gpu_us.append(g_comp_us + extra_comm)
-                        trial_wall_us.append(w_us + (est_comm_us if eff_w > len(active_devs) else 0.0))
-                        trial_comm_us.append(extra_comm)
+                    t0 = time.perf_counter()
+                    ev_start.record()
+                    run(n_rep)
+                    ev_end.record()
+                    torch.cuda.synchronize(dev)
+                    trial_wall_us.append((time.perf_counter() - t0) * 1e6 / n_rep)
+                    trial_gpu_us.append(ev_start.elapsed_time(ev_end) * 1e3 / n_rep)
             finally:
-                for ex in exes:
-                    try:
-                        ex.close()
-                    except Exception:
-                        pass
+                exe_sm.close()
 
-        # Compute honest physical metrics per trial -> 12-vector samples (credit strictly active heterogeneous shards!)
-        if spec.topology == "tp_linear" and req_w > 1:
-            k_scale = float(total_k_active) / float(max(1, k_exec))
-            eff_flops = compute_local_flops * k_scale
-            eff_wbytes = compute_local_wbytes * k_scale
-            total_w_elems = max(1.0, sum(float(t.numel()) for t in compute_params.values()) * k_scale)
-        else:
-            eff_flops = local_flops
-            eff_wbytes = local_wbytes
-            total_w_elems = max(1.0, sum(float(t.numel()) for t in compute_params.values()))
-        eff_act_bytes = float(spec.m * (spec.d_in + spec.d_out) * 2)
-        eff_bytes = eff_wbytes + eff_act_bytes
-        eff_peak_bw_gbs = peak_dram_bw_gbs * float(eff_w)
-        eff_peak_bf16_tf = peak_bf16_tf * float(eff_w)
+        eff_flops = local_flops
+        eff_wbytes = local_wbytes
+        total_w_elems = max(1.0, sum(float(t.numel()) for t in compute_params.values()))
+        eff_bytes = eff_wbytes + float(spec.m * (spec.d_in + spec.d_out) * 2)
+        eff_peak_bw_gbs = peak_dram_bw_gbs
+        eff_peak_bf16_tf = peak_bf16_tf
         distortion_mse = 10.0 ** (-snr_db / 10.0)
-        hw_util_frac = (float(realized_w) / float(req_w)) if req_w > 1 else 1.0
         solved_edge_bytes = 0.0
         solved_edge_elems = 0.0
         split_partial_edges: set[str] = set()
@@ -2005,7 +1650,7 @@ def _certify_single_program(
         effective_bpe = 8.0 * (eff_wbytes + solved_edge_bytes) / max(1.0, total_w_elems + solved_edge_elems)
 
         samples: list[list[float]] = []
-        for g_us, w_us, c_us in zip(trial_gpu_us, trial_wall_us, trial_comm_us):
+        for g_us, w_us in zip(trial_gpu_us, trial_wall_us):
             t_s = max(g_us * 1e-6, 1e-12)
             gpu_lat_per_item_us = g_us / float(max(1, spec.m))
             host_ovh_us = max(0.0, w_us - g_us)
@@ -2014,13 +1659,6 @@ def _certify_single_program(
             bw_util = achieved_bw_gbs / max(eff_peak_bw_gbs, 1e-6)
             pct_bf16_roof = throughput_tf / max(eff_peak_bf16_tf, 1e-6)
             flops_per_byte = eff_flops / max(eff_bytes, 1.0)
-            if spec.topology == "tp_linear" and tp_w1_median_us is not None and tp_w1_median_us > 0.0:
-                tp_scaling = (tp_w1_median_us / max(g_us, 1e-6)) * (float(eff_w) / float(max(1, req_w)))
-            elif spec.topology == "tp_linear":
-                tp_scaling = float(eff_w) / float(max(1, req_w))
-            else:
-                tp_scaling = 1.0
-            exposed_comm_frac = (c_us / max(g_us, 1e-6)) if req_w > 1 else 0.0
             samples.append([
                 gpu_lat_per_item_us,
                 host_ovh_us,
@@ -2028,8 +1666,8 @@ def _certify_single_program(
                 -bw_util,
                 -pct_bf16_roof,
                 -flops_per_byte,
-                -tp_scaling,
-                exposed_comm_frac,
+                -1.0,
+                0.0,
                 effective_bpe,
                 float(dispatch_count),
                 compile_ms,
@@ -2062,15 +1700,8 @@ def _certify_single_program(
             "solved_op_count": int(len(getattr(compute_solved, "ops", ()) or ())),
             "peak_live_bytes": peak_live_bytes,
             "split_k_factor": split_k_max,
-            "est_comm_us": round(est_comm_us, 3),
-            "wire_codec": wire_codec_str,
-            "comm_stages": comm_stages,
-            "dropped_participants": dropped_parts,
-            "contributors_mask": contributors_mask,
-            "optimal_subset_speedup": round(optimal_subset_speedup, 4),
-            "live_multi_gpu_ranks": live_multi_gpu_ranks,
+            "live_multi_gpu_ranks": 1,
             "kernel_names": kernel_names[:8],
-            **live_meta,
         }
         if len(per_out_snr_db) > 1 or spec.topology in ("ad_linear_bwd", "ad_gate_up_bwd"):
             extra_payload["per_grad_snr_db"] = per_out_snr_db
@@ -2089,8 +1720,8 @@ def _certify_single_program(
             codecs=spec.codecs,
             requested_world_size=req_w,
             available_world_size=available_cluster_ranks,
-            realized_world_size=realized_w,
-            hw_utilization_frac=hw_util_frac,
+            realized_world_size=1,
+            hw_utilization_frac=1.0,
             dispatch_count=dispatch_count,
             transient_bytes=transient_bytes,
             realized_snr_db=snr_db,
@@ -2206,23 +1837,10 @@ def _cuda_worker_loop(conn: Any, cfg: dict[str, Any]) -> None:
         msg = conn.recv()
         if msg is None:
             break
-        spec, seed_offset, tp_w1_median_us = msg
+        spec, seed_offset = msg
         entry = _certify_single_program(
-            spec,
-            node=node,
-            pool=cfg["pool"],
-            host_id=cfg.get("host_id", ""),
-            available_cluster_ranks=cfg["cluster_ranks"],
-            link_transport=cfg["link_transport"],
-            link_bw_gbs=cfg["link_bw_gbs"],
-            link_lat_us=cfg["link_lat_us"],
-            inter_node_bw_gbs=cfg["inter_node_bw_gbs"],
-            inter_node_lat_us=cfg["inter_node_lat_us"],
-            gpus_per_host=cfg["gpu_count"],
-            n_trials=cfg["trials"],
-            seed_offset=seed_offset,
-            tp_w1_median_us=tp_w1_median_us,
-            live_fabric_data=cfg.get("live_fabric_data"),
+            spec, node=node, available_cluster_ranks=cfg["cluster_ranks"],
+            n_trials=cfg["trials"], seed_offset=seed_offset,
         )
         poisoned = (
             entry.status != "OK"
@@ -2272,7 +1890,6 @@ def cmd_certify(args: argparse.Namespace) -> int:
         )
 
     entries: list[ProgramCertEntry] = []
-    tp_w1_median_us: float | None = None
 
     live_fabric_data: dict[str, Any] | None = None
     lf_path = str(getattr(args, "live_fabric_json", "") or "").strip()
@@ -2285,20 +1902,7 @@ def cmd_certify(args: argparse.Namespace) -> int:
                 live_fabric_data = None
 
     worker_ctx = mp.get_context("spawn") if is_cuda else None
-    worker_cfg = {
-        "sku": args.sku,
-        "pool": args.pool,
-        "host_id": args.host_id,
-        "cluster_ranks": args.cluster_ranks,
-        "link_transport": args.link_transport,
-        "link_bw_gbs": args.link_bw_gbs,
-        "link_lat_us": args.link_lat_us,
-        "inter_node_bw_gbs": args.inter_node_bw_gbs,
-        "inter_node_lat_us": args.inter_node_lat_us,
-        "gpu_count": gpu_count,
-        "trials": args.trials,
-        "live_fabric_data": live_fabric_data,
-    }
+    worker_cfg = {"sku": args.sku, "cluster_ranks": args.cluster_ranks, "trials": args.trials}
     w_proc: Any = None
     w_conn: Any = None
 
@@ -2337,7 +1941,7 @@ def cmd_certify(args: argparse.Namespace) -> int:
             if is_cuda:
                 _ensure_cuda_worker()
                 try:
-                    w_conn.send((spec, idx * 97 + 13, tp_w1_median_us))
+                    w_conn.send((spec, idx * 97 + 13))
                     entry, poisoned = w_conn.recv()
                 except EOFError:
                     zero_m = KVectorMoments(
@@ -2357,24 +1961,9 @@ def cmd_certify(args: argparse.Namespace) -> int:
                     _stop_cuda_worker()
             else:
                 entry = _certify_single_program(
-                    spec,
-                    node=node,
-                    pool=args.pool,
-                    host_id=args.host_id,
-                    available_cluster_ranks=args.cluster_ranks,
-                    link_transport=args.link_transport,
-                    link_bw_gbs=args.link_bw_gbs,
-                    link_lat_us=args.link_lat_us,
-                    inter_node_bw_gbs=args.inter_node_bw_gbs,
-                    inter_node_lat_us=args.inter_node_lat_us,
-                    gpus_per_host=gpu_count,
-                    n_trials=args.trials,
-                    seed_offset=idx * 97 + 13,
-                    tp_w1_median_us=tp_w1_median_us,
-                    live_fabric_data=live_fabric_data,
+                    spec, node=node, available_cluster_ranks=args.cluster_ranks,
+                    n_trials=args.trials, seed_offset=idx * 97 + 13,
                 )
-            if spec.program_id == "ref_tp_w1" and entry.status == "OK":
-                tp_w1_median_us = float(entry.extra.get("median_us", 0.0) or 0.0)
             entries.append(entry)
             if args.verbose:
                 tf = -entry.moments.mean[DEFAULT_AXES.index("neg_throughput_tf")]
@@ -2557,13 +2146,30 @@ def cmd_dist_worker(args: argparse.Namespace) -> int:
         _parse_int_csv,
         run_metal_dist_worker,
         run_metal_tcp_dist_worker,
+        run_metal_tp_worker,
         run_sm120_dist_worker,
         run_sm120_host_4gpu_worker,
     )
 
     sh_rows = _parse_int_csv(args.shard_rows)
     relays = _parse_int_csv(args.relay_ranks)
-    if args.backend == "metal":
+    if args.mode == "tp_linear":
+        from mesh_compiler.fabric_flow_ir import TpRankCandidate
+
+        payload = json.loads(args.tp_plan)
+        spec_data = payload["spec"]
+        spec_data["codecs"] = tuple(spec_data["codecs"])
+        spec = ProgramSpec(**spec_data)
+        def rank_candidate(raw: dict[str, Any]) -> TpRankCandidate:
+            return TpRankCandidate(**{key: tuple(value) for key, value in raw.items()})
+
+        res = run_metal_tp_worker(
+            rank=args.rank, comm_id=args.comm_id, rows=spec.m, cols=spec.d_out,
+            candidate=rank_candidate(payload["candidate"]), requested_world_size=spec.world_size, trials=args.trials,
+            candidates=tuple(rank_candidate(raw) for raw in payload["candidates"]),
+            build_shard=lambda node, start_k, local_k: _build_metal_tp_shard(spec, node, start_k, local_k),
+        )
+    elif args.backend == "metal":
         res = run_metal_dist_worker(
             mode=args.mode,
             rank=args.rank,
@@ -2707,7 +2313,7 @@ def cmd_fleet(args: argparse.Namespace) -> int:
                         f"medBWu={s['median_bw_util']:.3f} host={s['median_host_overhead_us']:.0f}us hull={len(cert.hull_program_ids)} dom={cert.domain_spec_hash[:12]}"
                     )
         # Mandatory live multi-node / multi-GPU Point-3 distributed suite (packed_tree_allreduce + s_r=0 switch relay + ragged v-collectives)
-        from mesh_pareto_dist import run_live_distributed_suite
+        from mesh_pareto_dist import run_live_distributed_suite, run_live_metal_tp_suite
 
         for p in sorted(pools_to_probe.keys()):
             pool_certs = [c for c in certs if c.pool == p]
@@ -2718,7 +2324,24 @@ def cmd_fleet(args: argparse.Namespace) -> int:
                 continue
             sm_targets = sorted((t for t in pools_to_probe[p] if t.pool == "sm120"), key=lambda t: t.host_id)
             sm_t = sm_targets[0] if sm_targets else None
-            dist_entries = run_live_distributed_suite(
+            anchor = min(pool_certs, key=lambda c: c.host_id)
+            tp_entries = []
+            tp_widths = tuple(e.requested_world_size for e in anchor.entries if e.topology == "tp_linear")
+            if sm_t is None and any(w > 1 for w in tp_widths):
+                tp_specs, _ = generate_certified_domain(
+                    available_cluster_ranks=avail_r, tp_ladder=tp_widths, rolling_seed=args.rolling_seed,
+                    n_rolling=0, n_fresh=0,
+                )
+                baseline_gpu_us = next(
+                    (e.extra.get("median_gpu_us") for e in anchor.entries if e.program_id == "ref_tp_w1" and e.status == "OK"),
+                    None,
+                )
+                tp_entries = run_live_metal_tp_suite(
+                    [s for s in tp_specs if s.topology == "tp_linear" and s.world_size > 1],
+                    fabric_data=live_fabric_by_pool.get(p, {}), local_stage=local_stage, trials=args.trials,
+                    available_cluster_ranks=avail_r, peak_bf16=_peak_bf16_tflops, standalone_gpu_us=baseline_gpu_us,
+                )
+            other_dist_entries = run_live_distributed_suite(
                 p,
                 live_fabric_data=live_fabric_by_pool.get(p, {}),
                 local_stage=local_stage,
@@ -2729,19 +2352,20 @@ def cmd_fleet(args: argparse.Namespace) -> int:
                 sm120_hosts=tuple(t.ssh_host for t in sm_targets),
                 repo_root=repo_root,
             )
+            dist_entries = tp_entries + other_dist_entries
             for de in dist_entries:
                 tag = "DIST-OK  " if de.status == "OK" else "DIST-FAIL"
                 print(
                     f"  [{tag}] {p:5s} {de.program_id:30s} W={de.realized_world_size}/{de.requested_world_size} "
-                    f"gpu={de.extra.get('median_gpu_us', 0):.1f}us bw={de.extra.get('effective_bw_gbs', 0):.2f}GB/s "
+                    f"gpu={de.extra.get('median_gpu_us') or 0:.1f}us bw={de.extra.get('effective_bw_gbs', 0):.2f}GB/s "
                     f"snr={de.realized_snr_db:.1f}dB relay={de.extra.get('relay_verified')} vcoll={de.extra.get('vcoll_verified')}"
                     + (f" err={de.error}" if de.error else "")
                 )
                 if de.status != "OK":
                     failures.append(f"{p}/{de.program_id}: {de.error}")
             # Attach live distributed entries to the pool's anchor certificate and recompute summary + hull
-            anchor = sorted(pool_certs, key=lambda c: c.host_id)[0]
-            all_e = tuple(anchor.entries) + tuple(dist_entries)
+            tp_by_id = {e.program_id: e for e in tp_entries}
+            all_e = tuple(tp_by_id.get(e.program_id, e) for e in anchor.entries) + tuple(other_dist_entries)
             ok_e = [e for e in all_e if e.status == "OK"]
             pts = [e.moments.mean for e in ok_e]
             hull_ids = tuple(ok_e[i].program_id for i in pareto_frontier_indices(pts)) if pts else ()
@@ -3047,7 +2671,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     pdw = sub.add_parser("dist-worker", help="Run one live distributed collective worker rank (Metal /mesh0, Metal 12n TCP, or SM120 IPC/NIC)")
     pdw.add_argument("--backend", choices=("metal", "metal_tcp", "sm120", "sm120_4gpu"), required=True)
-    pdw.add_argument("--mode", choices=("packed_tree_relay", "vcoll_allgatherv", "vcoll_reducescatterv"), required=True)
+    pdw.add_argument("--mode", choices=("packed_tree_relay", "vcoll_allgatherv", "vcoll_reducescatterv", "tp_linear"), required=True)
+    pdw.add_argument("--tp-plan", default="")
     pdw.add_argument("--rank", type=int, default=0)
     pdw.add_argument("--world-size", type=int, default=2)
     pdw.add_argument("--comm-id", default="p3_dist")
