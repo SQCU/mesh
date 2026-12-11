@@ -1195,8 +1195,8 @@ def solve_collective_execution_plan(
     def _sh_spec(sh_b: int, div_rows: int = 0) -> tuple[int, float]:
         ep = (max(1, ppf_ov // max(1, div_rows)) if div_rows > 0 else ppf_ov) if ppf_ov is not None else _wire_codec_shard_pages(sh_b, eb, wc_norm, pbytes)
         return ep, (float(ep * pbytes) if is_comp_wc else float(sh_b))
-    if ck in ("prefix_scan", "c2_scan", "c2_prefix_scan", "suffix_scan", "matrix_scan", "c2_matrix_scan"):
-        is_rev = ck == "suffix_scan"
+    if ck in ("prefix_scan", "c2_scan", "c2_prefix_scan", "suffix_scan", "matrix_scan", "c2_matrix_scan", "affine_scan", "c2_affine_scan", "affine_scan_fwd", "affine_scan_rev"):
+        is_rev = ck in ("suffix_scan", "affine_scan_rev")
         sh_b_c2 = max(1, min(tot_in_b, tot_out_b)) if in_bytes is not None else max(1, int(rows * cols * eb))
         ep_c2, wfb_c2 = _sh_spec(sh_b_c2)
         n_rnds = max(1, math.ceil(math.log2(ws)))

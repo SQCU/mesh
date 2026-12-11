@@ -349,6 +349,7 @@ class FabricCodecCostModel:
         if op == "par": return 0.1
         if op == "adjoint": return 0.1 if (child_nodes and all(not c.children and c.op not in _NON_LEAF_OPS for c in child_nodes)) else 500.0 + alpha
         if op == "softcap": return (lu + (2.0 * n_b * float(p) / dram_bytes_per_us)) if (any(c.op == "allgather" for c in child_nodes) and p > 1) else dram_2x
+        if op == "proj": return 0.0
         return 0.0 if not nd.children else lu
 
 
@@ -914,6 +915,7 @@ def extracted_expr_to_mesh_ir(
     new_nodes: list[Any] = []
     new_values: dict[str, Any] = dict(orig_values)
     memo: dict[tuple[Any, ...], str] = {}
+    out_to_node_idx: dict[str, int] = {}
     applied_rewrites: list[str] = []
     tmp_ctr = 0
 
@@ -987,6 +989,39 @@ def extracted_expr_to_mesh_ir(
             if not nm:
                 raise ValueError("ExtractedExpr input node missing 'name' payload")
             return nm
+        if expr.op == "proj" and len(expr.children) == 1:
+            base_out = _emit(expr.children[0])
+            oi = max(1, int(pd.get("out_idx", 1)))
+            mkey_p = ("proj", (base_out,), expr.payload)
+            if mkey_p in memo and (target_out is None or memo[mkey_p] == target_out):
+                return memo[mkey_p]
+            ni = out_to_node_idx.get(base_out)
+            if ni is not None and 0 <= ni < len(new_nodes):
+                p_nd = new_nodes[ni]
+                cur_outs = list(getattr(p_nd, "outputs", ()) or ())
+                if oi < len(cur_outs) and cur_outs[oi] is not None and (target_out is None or cur_outs[oi] == target_out):
+                    out_nm_p = str(cur_outs[oi])
+                else:
+                    out_nm_p = _fresh(f"proj{oi}", target_out=target_out)
+                    while len(cur_outs) <= oi:
+                        cur_outs.append(None)
+                    cur_outs[oi] = out_nm_p
+                    p_nd.outputs = cur_outs
+                orig_p = orig_by_out.get(target_out) if target_out else None
+                ref_p = orig_values.get(target_out) if (target_out and target_out in orig_values) else (
+                    orig_values.get(orig_p.outputs[oi]) if (orig_p is not None and oi < len(orig_p.outputs) and orig_p.outputs[oi] in orig_values) else _val_template(base_out)
+                )
+                p_sh = tuple(getattr(ref_p, "shape", (1, 64)) or (1, 64))
+                p_dt = int(getattr(ref_p, "mg_dtype", nir.MG_DTYPE_BF16))
+                _ensure_val(out_nm_p, p_sh, p_dt, ref_p)
+                non_none_outs = tuple(str(o) for o in p_nd.outputs if o is not None)
+                p_eff = getattr(p_nd, "effects", None)
+                if p_eff is not None and is_dataclass(p_eff) and not isinstance(p_eff, type):
+                    p_nd.effects = replace(p_eff, writes=tuple(dict.fromkeys((*tuple(p_eff.writes), *non_none_outs))))
+                out_to_node_idx[out_nm_p] = ni
+                memo[mkey_p] = out_nm_p
+                return out_nm_p
+            return base_out
         child_names = tuple(_emit(c) for c in expr.children)
         mkey = (expr.op, child_names, expr.payload)
         if mkey in memo and (target_out is None or memo[mkey] == target_out):
@@ -1319,11 +1354,11 @@ def extracted_expr_to_mesh_ir(
                 nir.IRNode(
                     kind=getattr(orig_nd, "kind", nir.MG_OP_ELEMENTWISE),
                     mg_dtype=in0_dt,
-                    inputs=[child_names[0]],
+                    inputs=list(child_names),
                     outputs=[out_nm],
                     u=[int(math.prod(in0_sh)), 0, 0, 0, 0, 0, 0, 0],
                     attrs={"node_id": f"eg_{expr.op}_{len(new_nodes)}", **{k: v for k, v in pd.items()}},
-                    effects=_remap_effects(orig_nd, (child_names[0],), (out_nm,)),
+                    effects=_remap_effects(orig_nd, tuple(child_names), (out_nm,)),
                     numerics=base_num,
                     cert=base_cert,
                     op=fc_op,
@@ -1370,11 +1405,14 @@ def extracted_expr_to_mesh_ir(
                 )
             )
 
+        if new_nodes:
+            out_to_node_idx[out_nm] = len(new_nodes) - 1
         memo[mkey] = out_nm
         return out_nm
 
     emitted_roots: dict[str, str] = {}
-    for r_nm, r_expr in roots_map.items():
+    ordered_roots = sorted(roots_map.items(), key=lambda kv: (1 if kv[1].op == "proj" else 0))
+    for r_nm, r_expr in ordered_roots:
         emitted_roots[r_nm] = _emit(r_expr, target_out=r_nm)
 
     live_vals = {nm for nd in new_nodes for nm in (*(getattr(nd, "inputs", ()) or ()), *(getattr(nd, "outputs", ()) or ())) if nm is not None} | set(emitted_roots.values())
@@ -1455,6 +1493,7 @@ def canonicalize_graph_via_egraph(
     node: NodeArch | None = None,
     fabric: Any = None,
     transport_profile: TransportProfile | None = None,
+    dma_caps: DmaDriverCaps | None = None,
     cost_model: FabricCodecCostModel | None = None,
 ) -> EGraphCanonicalizationReport:
     from . import numerics_ir as nir
@@ -1528,10 +1567,10 @@ def canonicalize_graph_via_egraph(
     eg_final, final_val_eids, final_node_eids = mesh_ir_to_egraph(mid_graph if mid_graph is not None else nodes)
     eg_final.saturate_weak_bisim(max_iters=4)
     eff_cm = cost_model
-    if eff_cm is None and (node is not None or fabric is not None or transport_profile is not None):
+    if eff_cm is None and (node is not None or fabric is not None or transport_profile is not None or dma_caps is not None):
         def_bw = max(1.0, float(node.total_dram_bw_gbs) * float(node.mem_bw_efficiency)) if (node is not None and fabric is None and transport_profile is None) else None
         def_alpha = float(node.launch_alpha_us) if (node is not None and fabric is None and transport_profile is None) else None
-        eff_cm = FabricCodecCostModel(fabric=fabric, node_arch=node, transport_profile=transport_profile, default_bw_gbs=def_bw, default_alpha_us=def_alpha)
+        eff_cm = FabricCodecCostModel(fabric=fabric, node_arch=node, transport_profile=transport_profile, dma_caps=dma_caps, default_bw_gbs=def_bw, default_alpha_us=def_alpha)
     all_consumed = {nm for nd in nodes for nm in (getattr(nd, "inputs", ()) or ()) if nm is not None}
     root_vals = [nm for nd in nodes for nm in (getattr(nd, "outputs", ()) or ()) if nm is not None and nm not in all_consumed]
     extracted_roots: list[tuple[str, str, float]] = []

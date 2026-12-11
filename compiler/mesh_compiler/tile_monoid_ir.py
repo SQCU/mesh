@@ -716,82 +716,78 @@ def _resolve_transfer_monoid_spec(
     carrier_shapes: tuple[tuple[int, ...], ...] | None = None,
 ) -> tuple[MonoidSpec, MonoidCombineIR | None]:
     """Resolve full ``(MonoidSpec, MonoidCombineIR)`` for a transfer op without collapsing C1/C2/custom carriers."""
+    mon: MonoidSpec
+    resolved_cir: MonoidCombineIR | None
     if combine_ir is not None:
+        resolved_cir = combine_ir
         if combine_ir == SUM_COMBINE_IR:
-            return sum_monoid(rows, cols), combine_ir
-        if combine_ir == ONLINE_SOFTMAX_COMBINE_IR:
-            return online_softmax_monoid(rows, cols), combine_ir
-        if combine_ir == ONLINE_LSE_COMBINE_IR:
-            return online_lse_monoid(rows), combine_ir
-        if combine_ir == WELFORD_COMBINE_IR:
-            return welford_monoid(rows), combine_ir
-        if combine_ir == GUMBEL_MAX_COMBINE_IR:
-            return gumbel_max_monoid(rows), combine_ir
-        if combine_ir == AFFINE_SCAN_COMBINE_IR:
-            return affine_scan_monoid(cols, is_block_scalar_gain=is_block_scalar_gain), combine_ir
-        if combine_ir == MATRIX_SCAN_COMBINE_IR:
-            return matrix_scan_monoid(rows, cols, wy_rank=wy_rank), combine_ir
-        return (
-            custom_monoid(
+            mon = sum_monoid(rows, cols)
+        elif combine_ir == ONLINE_SOFTMAX_COMBINE_IR:
+            mon = online_softmax_monoid(rows, cols)
+        elif combine_ir == ONLINE_LSE_COMBINE_IR:
+            mon = online_lse_monoid(rows)
+        elif combine_ir == WELFORD_COMBINE_IR:
+            mon = welford_monoid(rows)
+        elif combine_ir == GUMBEL_MAX_COMBINE_IR:
+            mon = gumbel_max_monoid(rows)
+        elif combine_ir == AFFINE_SCAN_COMBINE_IR:
+            mon = affine_scan_monoid(cols, is_block_scalar_gain=is_block_scalar_gain)
+        elif combine_ir == MATRIX_SCAN_COMBINE_IR:
+            mon = matrix_scan_monoid(rows, cols, wy_rank=wy_rank)
+        else:
+            mon = custom_monoid(
                 combine_ir, rows, dv=cols,
                 name="_".join(combine_ir.scalar_carriers) or "custom_stream",
                 carrier_shapes=carrier_shapes,
-            ),
-            combine_ir,
-        )
-    mk = str(monoid_kind or "").strip().lower()
-    if not mk:
-        if ck in ("online_softmax", "c1_online_softmax", "online_softmax_cp", "hier_softmax_reduce"):
-            mk = "online_softmax"
-        elif ck in ("online_lse", "c1_online_lse"):
-            mk = "online_lse"
-        elif ck in ("welford", "c1_welford"):
-            mk = "welford"
-        elif ck in ("gumbel_max", "c1_gumbel_max"):
-            mk = "gumbel_max"
-        elif ck in ("affine_scan", "c2_affine_scan", "affine_scan_fwd", "affine_scan_rev", "prefix_scan", "suffix_scan", "c2_scan", "c2_prefix_scan"):
-            mk = "affine_scan"
-        elif ck in ("matrix_scan", "c2_matrix_scan"):
-            mk = "matrix_scan"
-        elif ck in ("all_reduce", "allreduce", "reduce_scatter", "reducescatter"):
-            mk = "c0_sum"
+            )
+    else:
+        mk = str(monoid_kind or "").strip().lower()
+        if not mk:
+            if ck in ("online_softmax", "c1_online_softmax", "online_softmax_cp", "hier_softmax_reduce"):
+                mk = "online_softmax"
+            elif ck in ("online_lse", "c1_online_lse"):
+                mk = "online_lse"
+            elif ck in ("welford", "c1_welford"):
+                mk = "welford"
+            elif ck in ("gumbel_max", "c1_gumbel_max"):
+                mk = "gumbel_max"
+            elif ck in ("affine_scan", "c2_affine_scan", "affine_scan_fwd", "affine_scan_rev", "prefix_scan", "suffix_scan", "c2_scan", "c2_prefix_scan"):
+                mk = "affine_scan"
+            elif ck in ("matrix_scan", "c2_matrix_scan"):
+                mk = "matrix_scan"
+            elif ck in ("all_reduce", "allreduce", "reduce_scatter", "reducescatter"):
+                mk = "c0_sum"
+            else:
+                mk = "overwrite"
+        if mk in ("overwrite", "copy", "none"):
+            mon, resolved_cir = _overwrite_monoid(rows, cols), None
+        elif mk in ("sum", "add", "c0_sum", "c0_add"):
+            mon, resolved_cir = sum_monoid(rows, cols), SUM_COMBINE_IR
+        elif mk in ("max", "c0_max"):
+            cir = builtin_combine_ir("max")
+            mon, resolved_cir = (custom_monoid(cir, rows, dv=cols, name="max", carrier_shapes=carrier_shapes), cir) if cir is not None else (_overwrite_monoid(rows, cols), None)
+        elif mk in ("min", "c0_min"):
+            cir = builtin_combine_ir("min")
+            mon, resolved_cir = (custom_monoid(cir, rows, dv=cols, name="min", carrier_shapes=carrier_shapes), cir) if cir is not None else (_overwrite_monoid(rows, cols), None)
+        elif mk in ("online_softmax", "c1_online_softmax"):
+            mon, resolved_cir = online_softmax_monoid(rows, cols), ONLINE_SOFTMAX_COMBINE_IR
+        elif mk in ("online_lse", "c1_online_lse"):
+            mon, resolved_cir = online_lse_monoid(rows), ONLINE_LSE_COMBINE_IR
+        elif mk in ("welford", "c1_welford"):
+            mon, resolved_cir = welford_monoid(rows), WELFORD_COMBINE_IR
+        elif mk in ("gumbel_max", "c1_gumbel_max"):
+            mon, resolved_cir = gumbel_max_monoid(rows), GUMBEL_MAX_COMBINE_IR
+        elif mk in ("affine_scan", "c2_affine_scan", "affine_scan_fwd", "affine_scan_rev"):
+            mon, resolved_cir = affine_scan_monoid(cols, is_block_scalar_gain=is_block_scalar_gain), AFFINE_SCAN_COMBINE_IR
+        elif mk in ("matrix_scan", "c2_matrix_scan"):
+            mon, resolved_cir = matrix_scan_monoid(rows, cols, wy_rank=wy_rank), MATRIX_SCAN_COMBINE_IR
+        elif (cir_b := builtin_combine_ir(mk)) is not None:
+            mon, resolved_cir = custom_monoid(cir_b, rows, dv=cols, name=mk or "_".join(cir_b.scalar_carriers) or "custom_stream", carrier_shapes=carrier_shapes), cir_b
         else:
-            mk = "overwrite"
-    if mk in ("overwrite", "copy", "none"):
-        m_ov = _overwrite_monoid(rows, cols)
-        return (replace(m_ov, carrier_shapes=carrier_shapes) if carrier_shapes else m_ov), None
-    if mk in ("sum", "add", "c0_sum", "c0_add"):
-        m_su = sum_monoid(rows, cols)
-        return (replace(m_su, carrier_shapes=carrier_shapes) if carrier_shapes else m_su), SUM_COMBINE_IR
-    if mk in ("max", "c0_max"):
-        cir = builtin_combine_ir("max")
-        return (custom_monoid(cir, rows, dv=cols, name="max", carrier_shapes=carrier_shapes), cir) if cir is not None else (_overwrite_monoid(rows, cols), None)
-    if mk in ("min", "c0_min"):
-        cir = builtin_combine_ir("min")
-        return (custom_monoid(cir, rows, dv=cols, name="min", carrier_shapes=carrier_shapes), cir) if cir is not None else (_overwrite_monoid(rows, cols), None)
-    if mk in ("online_softmax", "c1_online_softmax"):
-        m_os = online_softmax_monoid(rows, cols)
-        return (replace(m_os, carrier_shapes=carrier_shapes) if carrier_shapes else m_os), ONLINE_SOFTMAX_COMBINE_IR
-    if mk in ("online_lse", "c1_online_lse"):
-        m_ol = online_lse_monoid(rows)
-        return (replace(m_ol, carrier_shapes=carrier_shapes) if carrier_shapes else m_ol), ONLINE_LSE_COMBINE_IR
-    if mk in ("welford", "c1_welford"):
-        m_wf = welford_monoid(rows)
-        return (replace(m_wf, carrier_shapes=carrier_shapes) if carrier_shapes else m_wf), WELFORD_COMBINE_IR
-    if mk in ("gumbel_max", "c1_gumbel_max"):
-        m_gm = gumbel_max_monoid(rows)
-        return (replace(m_gm, carrier_shapes=carrier_shapes) if carrier_shapes else m_gm), GUMBEL_MAX_COMBINE_IR
-    if mk in ("affine_scan", "c2_affine_scan", "affine_scan_fwd", "affine_scan_rev"):
-        m_af = affine_scan_monoid(cols, is_block_scalar_gain=is_block_scalar_gain)
-        return (replace(m_af, carrier_shapes=carrier_shapes) if carrier_shapes else m_af), AFFINE_SCAN_COMBINE_IR
-    if mk in ("matrix_scan", "c2_matrix_scan"):
-        m_ms = matrix_scan_monoid(rows, cols, wy_rank=wy_rank)
-        return (replace(m_ms, carrier_shapes=carrier_shapes) if carrier_shapes else m_ms), MATRIX_SCAN_COMBINE_IR
-    cir_b = builtin_combine_ir(mk)
-    if cir_b is not None:
-        return custom_monoid(cir_b, rows, dv=cols, name=mk or "_".join(cir_b.scalar_carriers) or "custom_stream", carrier_shapes=carrier_shapes), cir_b
-    m_sm = sum_monoid(rows, cols)
-    return (replace(m_sm, carrier_shapes=carrier_shapes) if carrier_shapes else m_sm), SUM_COMBINE_IR
+            mon, resolved_cir = sum_monoid(rows, cols), SUM_COMBINE_IR
+    if carrier_shapes:
+        mon = replace(mon, carrier_shapes=carrier_shapes)
+    return mon, resolved_cir
 
 
 def lift_transfer_to_tile_ir(

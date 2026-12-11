@@ -1667,3 +1667,109 @@ def test_codex_round2_counterexamples_04() -> None:
     # (L27d) Named monoid_kind="sum" with explicit carrier_shapes preserves ((6,),)
     tp_named_sum = lift_transfer_to_tile_ir("allreduce", 2, 3, 2, monoid_kind="sum", carrier_shapes=((6,),))
     assert tp_named_sum.monoid.carrier_shapes == ((6,),), f"Expected ((6,),), got {tp_named_sum.monoid.carrier_shapes}"
+
+    # --- Codex Round-6 counterexample probes ---
+    # (L17f) 2-input 2-output TransferOp (a, b) -> (y, z) extracts via proj without duplicating the transfer
+    g_2io = MeshIRGraph(
+        values={
+            nm: IRValue(nm, (8, 64), 0, 1024, buf_kind=1)
+            for nm in ("a", "b", "y", "z")
+        },
+        nodes=[
+            IRNode(
+                kind=MG_OP_ALLREDUCE, mg_dtype=0, inputs=["a", "b"], outputs=["y", "z"], u=[512, 0, 0, 0, 0, 0, 0, 0],
+                attrs={"node_id": "ar_2io", "collective_kind": "allreduce"},
+                effects=EffectSpec(reads=("a", "b"), writes=("y", "z"), collective=CollectiveEffect(kind="allreduce", group_name="experts", payload_count=2, group_ranks=(0, 1))),
+                op=TransferOp(collective_kind="allreduce"),
+            )
+        ],
+    )
+    eg_2io, ve_2io, nm_2io = mesh_ir_to_egraph(g_2io)
+    cm_2io = FabricCodecCostModel(default_world_size=2, node_arch=M5_MAX_NODE)
+    _, ext_y, _ = eg_2io.extract_with_model(ve_2io["y"], cm_2io)
+    _, ext_z, _ = eg_2io.extract_with_model(ve_2io["z"], cm_2io)
+    g_2io_out = extracted_expr_to_mesh_ir({"y": ext_y, "z": ext_z}, g_2io, node_map=nm_2io, world_size=2)
+    assert len(g_2io_out.nodes) == 1, f"proj duplicated transfer into {len(g_2io_out.nodes)} nodes"
+    assert list(g_2io_out.nodes[0].inputs) == ["a", "b"]
+    assert list(g_2io_out.nodes[0].outputs) == ["y", "z"]
+    assert g_2io_out.nodes[0].effects.reads == ("a", "b")
+    assert set(g_2io_out.nodes[0].effects.writes) == {"y", "z"}
+
+    # (L21e) Ordinary rope(q, cos, sin) extracted through extracted_expr_to_mesh_ir retains (cos, sin) inputs & reads
+    g_ord_rope = MeshIRGraph(
+        values={nm: IRValue(nm, (4, 8), 2, 128, buf_kind=1) for nm in ("q", "cos", "sin", "rq")},
+        nodes=[
+            IRNode(
+                kind=MG_OP_HEAD_NORM_ROPE, mg_dtype=2, inputs=["q", "cos", "sin"], outputs=["rq"], u=[4, 8, 0, 0, 0, 0, 0, 0],
+                attrs={"node_id": "rq_ord"},
+                effects=EffectSpec(reads=("q", "cos", "sin"), writes=("rq",)),
+                op=FrameCastOp(src_basis="id", dst_basis="rope"),
+            )
+        ],
+    )
+    eg_or, ve_or, nm_or = mesh_ir_to_egraph(g_ord_rope)
+    _, ext_or, _ = eg_or.extract_with_model(ve_or["rq"], FabricCodecCostModel(default_world_size=1, node_arch=M5_MAX_NODE))
+    g_or_out = extracted_expr_to_mesh_ir(ext_or, g_ord_rope, root_outputs=("rq",), node_map=nm_or, world_size=1)
+    assert list(g_or_out.nodes[0].inputs) == ["q", "cos", "sin"]
+    assert g_or_out.nodes[0].effects.reads == ("q", "cos", "sin")
+
+    # (L22e) canonicalize_graph_via_egraph honors explicit dma_caps override alongside TransportProfile
+    override_caps = DmaDriverCaps(doorbell_alpha_us=12.5, page_bytes=4096)
+    g_dma_ov = MeshIRGraph(
+        values={"x": IRValue("x", (16, 64), 0, 2048, buf_kind=1), "y": IRValue("y", (16, 64), 0, 2048, buf_kind=1)},
+        nodes=[
+            IRNode(
+                kind=MG_OP_ALLREDUCE, mg_dtype=0, inputs=["x"], outputs=["y"], u=[1024, 0, 0, 0, 0, 0, 0, 0],
+                attrs={"node_id": "ar_dma_ov", "collective_kind": "allreduce", "world_size": 2},
+                op=TransferOp(collective_kind="allreduce"),
+            )
+        ],
+    )
+    rep_def = canonicalize_graph_via_egraph(g_dma_ov, node=M5_MAX_NODE, transport_profile=tp_prof)
+    rep_ov = canonicalize_graph_via_egraph(g_dma_ov, node=M5_MAX_NODE, transport_profile=tp_prof, dma_caps=override_caps)
+    assert rep_ov.extracted_root_ops[0][2] > rep_def.extracted_root_ops[0][2] + 5.0
+
+    # (L27e) Built-in combine_ir=SUM_COMBINE_IR with explicit carrier_shapes preserves ((6,),)
+    tp_cir_sum = lift_transfer_to_tile_ir("allreduce", 2, 3, 2, combine_ir=SUM_COMBINE_IR, carrier_shapes=((6,),))
+    assert tp_cir_sum.monoid.carrier_shapes == ((6,),), f"Expected ((6,),), got {tp_cir_sum.monoid.carrier_shapes}"
+
+    # (L29c + L30c) Two-rank C2 affine scan binds distinct symmetric peer aux TX/RX slots AND non-null dev_seq slots
+    g_c2_aux = MeshIRGraph(
+        values={
+            "b": IRValue("b", (8, 64), 0, 8 * 64 * 2, buf_kind=1),
+            "a": IRValue("a", (8, 1), 2, 8 * 4, buf_kind=1),
+            "bo": IRValue("bo", (8, 64), 0, 8 * 64 * 2, buf_kind=1),
+            "ao": IRValue("ao", (8, 1), 2, 8 * 4, buf_kind=1),
+        },
+        nodes=[
+            IRNode(
+                kind=MG_OP_ALLREDUCE, mg_dtype=0, inputs=["b", "a"], outputs=["bo", "ao"], u=[8, 64, 0, 0, 0, 0, 0, 0],
+                attrs={"node_id": "c2_aux2", "collective_kind": "affine_scan_fwd", "monoid_kind": "affine_scan", "wire_codec": "bf16"},
+                op=TransferOp(collective_kind="affine_scan_fwd", combine=AFFINE_SCAN_COMBINE_IR),
+            )
+        ],
+    )
+    solved_c2_r0 = compile_to_solved_tile_graph(g_c2_aux, SM120_NODE, input_names=["b", "a"], output_names=["bo", "ao"], fabric=fab2, world_size=2, rank=0, participants=parts2)
+    solved_c2_r1 = compile_to_solved_tile_graph(g_c2_aux, SM120_NODE, input_names=["b", "a"], output_names=["bo", "ao"], fabric=fab2, world_size=2, rank=1, participants=parts2)
+    cg_c2_r0 = CompiledSM120MeshGraph(solved_c2_r0, node=SM120_NODE, world_size=2, rank=0)
+    cg_c2_r1 = CompiledSM120MeshGraph(solved_c2_r1, node=SM120_NODE, world_size=2, rank=1)
+    pub_c2 = [d for d in cg_c2_r0.op_descs if int(d.op_kind) == SM120_GRAPH_OP_TILE_PUBLISH]
+    await_c2 = [d for d in cg_c2_r1.op_descs if int(d.op_kind) == SM120_GRAPH_OP_TILE_AWAIT_FOLD]
+    assert len(pub_c2) >= 1 and len(await_c2) >= 1
+    for pd in pub_c2:
+        assert int(pd.in_slots[3]) >= 0 and cg_c2_r0.slot_bytes[int(pd.in_slots[3])] >= 1024, "TILE_PUBLISH missing valid dev_seq slot"
+        assert int(pd.out_slots[2]) >= 0 and cg_c2_r0.slot_bytes[int(pd.out_slots[2])] >= 1024, "TILE_PUBLISH peer_flag too small for 256 VCs"
+        aux_tx = int(pd.out_slots[3])
+        assert aux_tx >= 0 and cg_c2_r0.slot_alias_base[aux_tx] == cg_c2_r0._peer_ipc_io_slots[1], f"TILE_PUBLISH aux_peer_dst must alias peer IPC IO slot for rank 1, got {aux_tx}"
+        assert int(pd.u[3]) == int(pd.u[0]) * 4, f"TILE_PUBLISH contig aux_row_bytes should be total aux bytes s_rows*4, got {int(pd.u[3])}"
+    for fd in await_c2:
+        assert int(fd.in_slots[6]) >= 0 and cg_c2_r1.slot_bytes[int(fd.in_slots[6])] >= 1024, "TILE_AWAIT_FOLD missing valid dev_seq slot"
+        assert int(fd.in_slots[5]) >= 0 and cg_c2_r1.slot_bytes[int(fd.in_slots[5])] >= 1024, "TILE_AWAIT_FOLD local_flag too small for 256 VCs"
+        loc_aux, peer_aux = int(fd.in_slots[2]), int(fd.in_slots[3])
+        assert loc_aux >= 0 and peer_aux >= 0 and loc_aux != peer_aux, f"TILE_AWAIT_FOLD local_aux ({loc_aux}) must differ from peer_aux ({peer_aux})"
+        assert cg_c2_r1.slot_alias_base[peer_aux] == cg_c2_r1._shared_pt_slot
+        assert cg_c2_r1.slot_alias_offset[peer_aux] == cg_c2_r0.slot_alias_offset[int(pub_c2[0].out_slots[3])], "aux peer TX/RX offsets must match symmetrically across rank 0 and rank 1"
+    for d in (*pub_bc, *pub_bc1):
+        assert int(d.in_slots[3]) >= 0, "Broadcast TILE_PUBLISH missing dev_seq slot"
+    for d in (*await_bc1, *await_r3):
+        assert int(d.in_slots[6]) >= 0, "Broadcast TILE_AWAIT_FOLD missing dev_seq slot"
