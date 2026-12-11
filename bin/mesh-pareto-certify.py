@@ -963,7 +963,7 @@ def _unavailable_tp_entry(spec: ProgramSpec, available_ranks: int, reason: str) 
         spec.world_size, available_ranks, 0, 0.0, 0, 0, -100.0,
         KVectorMoments(DEFAULT_AXES, zero, (zero,) * len(zero), 0),
         status="UNAVAILABLE", error=reason,
-        extra={"live_multi_gpu_ranks": 1, "live_dist_executed": False},
+        extra={"live_multi_gpu_ranks": 0, "live_dist_executed": False},
     )
 
 
@@ -1772,7 +1772,10 @@ def _git_metadata(repo_root: Path, git_rev: str) -> tuple[str, str, bool]:
     return sha, parent, dirty
 
 
-def _summarize_certificate(entries: Sequence[ProgramCertEntry], available_ranks: int) -> dict[str, Any]:
+def _summarize_certificate(
+    entries: Sequence[ProgramCertEntry], available_ranks: int, *,
+    live_fabric_summary: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     ok = [e for e in entries if e.status == "OK"]
     ref_ok = [e for e in ok if e.is_reference]
     rand_ok = [e for e in ok if not e.is_reference]
@@ -1806,6 +1809,7 @@ def _summarize_certificate(entries: Sequence[ProgramCertEntry], available_ranks:
     live_relay_verified = any(bool(e.extra.get("relay_verified")) for e in live_dist_ok)
     live_vcoll_verified = any(bool(e.extra.get("vcoll_verified")) for e in live_dist_ok)
     return {
+        **{key: value for key, value in (live_fabric_summary or {}).items() if key.startswith("live_fabric_")},
         "total_programs": len(entries),
         "ok_programs": len(ok),
         "error_programs": len(entries) - len(ok),
@@ -2376,7 +2380,9 @@ def cmd_fleet(args: argparse.Namespace) -> int:
                 frontier = pareto_frontier_indices([e.moments.mean for e in ok]) if ok else ()
                 certs[certs.index(host_cert)] = replace(
                     host_cert, entries=entries, hull_program_ids=tuple(ok[i].program_id for i in frontier),
-                    summary=_summarize_certificate(entries, host_cert.available_cluster_ranks),
+                    summary=_summarize_certificate(
+                        entries, host_cert.available_cluster_ranks, live_fabric_summary=host_cert.summary,
+                    ),
                 )
     finally:
         if str(local_stage / "compiler") in sys.path:

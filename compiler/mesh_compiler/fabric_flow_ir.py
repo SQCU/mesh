@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from enum import Enum
+from functools import lru_cache
 from itertools import combinations
 import math
 from typing import Any, Mapping, Optional, Sequence
@@ -286,7 +287,7 @@ class InterconnectFabric:
         if not stats and not extra_links:
             raise ValueError("InterconnectFabric.from_live_cluster_stats requires at least one live mesh-stat record or live link")
         raw_s: Optional[DmaDriverCaps] = None
-        peer_meas: dict[tuple[int, int], list[tuple[str, float, float]]] = {}
+        peer_meas: dict[tuple[int, int], list[tuple[str, float, float] | None]] = {}
         peer_tr: dict[tuple[int, int], str] = {}
         map_links_seen: dict[tuple[int, int], list[tuple[int, str]]] = {}
         arches: dict[int, NodeArch] = {}
@@ -317,8 +318,8 @@ class InterconnectFabric:
                     peer_tr[pair] = tn
                 r_gbs = float(pr.get("rate_gbs", 0.0) or 0.0)
                 h_us = float(pr.get("hop_alpha_us", 0.0) or 0.0)
-                if r_gbs > 0.0 and h_us > 0.0:
-                    peer_meas.setdefault(pair, []).append((tn, r_gbs, h_us))
+                measured = (tn, r_gbs, h_us) if r_gbs > 0.0 and h_us > 0.0 else None
+                peer_meas.setdefault((lnode, pn), []).append(measured)
             local_pair_links: dict[tuple[int, int], list[tuple[int, str]]] = {}
             for e in ((st.get("map") or {}).get("links") or ()):
                 if not (isinstance(e, Sequence) and not isinstance(e, (str, bytes)) and len(e) >= 2):
@@ -345,22 +346,19 @@ class InterconnectFabric:
         links: list[InterconnectLink] = []
         link_idx = 0
         for (u, v) in sorted(map_links_seen):
-            meas_list = list(peer_meas.get((u, v), ()))
             for ci, (bps, tr_e) in enumerate(map_links_seen[(u, v)]):
                 prof = resolve_transport_profile(bps, tr_e)
                 profs.append(prof)
-                if ci < len(meas_list):
-                    trn, bw, lat = meas_list[ci]
-                else:
-                    bw, lat, trn = float(prof.rate_gbs), float(prof.latency_us), getattr(prof, "transport", tr_e)
-                links.extend(
-                    InterconnectLink(
+                for s, d in ((u, v), (v, u)):
+                    # The local port reports its transmit-side calibration.
+                    measured = peer_meas.get((s, d), ())
+                    calibration = measured[ci] if ci < len(measured) else None
+                    trn, bw, lat = calibration or (tr_e, float(prof.rate_gbs), float(prof.latency_us))
+                    links.append(InterconnectLink(
                         f"mesh0_c{link_idx}_n{s}_to_n{d}", trn, bw, lat, True,
                         int(num_virtual_channels), s, d, 0, 0, bw, bw,
                         TransferMechanism.TB5_MESH0_RDMA_WRITE, SyncDomain.MTL_SHARED_EVENT,
-                    )
-                    for s, d in ((u, v), (v, u))
-                )
+                    ))
                 link_idx += 1
         for ex in extra_links:
             u, v = int(ex.get("u", 0)), int(ex.get("v", 0))
@@ -1437,6 +1435,46 @@ def solve_collective_execution_plan(
                 if (cand_b := _plan(tuple(b_stages), round(b_cus, 4), int(bn_nid), b_stages[0].strip_count if b_stages else 1, "broadcast")).est_us < best_non_ar.est_us - 1e-9:
                     best_non_ar = cand_b
         return best_non_ar
+    if full_tensor_stages:
+        direct_cables: dict[tuple[Any, Any], list[InterconnectLink]] = {}
+        for link in sorted(fabric.links, key=lambda link: link.link_id):
+            ends = (_ep(link, use_dev, False, use_dom), _ep(link, use_dev, True, use_dom))
+            direct_cables.setdefault(ends, []).append(link)
+
+    # Full-tensor TP crossings drain each scheduled page slice over its assigned cable.
+    @lru_cache(maxsize=None)
+    def _full_transfer_us(src: int, dst: int, pages: int, stage: int) -> float:
+        slices = _build_stage_flow_slices(
+            fabric, p_eps, ((src, dst, 0),), shard_pages=pages, strip_count=1,
+            multipath=0, stage_idx=stage, use_dev=use_dev,
+        )
+        cables = direct_cables[p_eps[src], p_eps[dst]]
+        return max(
+            cables[flow.cable_indices[0]].latency_us + flow.page_count * pbytes / (flow.bw_gbs * 1e3)
+            for flow in slices
+        )
+
+    def _full_stage_us(
+        pairs: Sequence[tuple[int, int, int]], pages: int, stage: int,
+        own: Sequence[bool], tensor_bytes: int,
+    ) -> float:
+        arrivals: dict[int, float] = {}
+        inputs: dict[int, int] = {}
+        for src, dst, _ in pairs:
+            arrivals[dst] = max(arrivals.get(dst, 0.0), _full_transfer_us(src, dst, pages, stage))
+            inputs[dst] = inputs.get(dst, 0) + 1
+        # Await reads each received operand and any local partial, then writes the result.
+        def _finish(dst: int) -> float:
+            arch = arches.get(pn[dst])
+            if arch is None:
+                return arrivals[dst]
+            n_inputs = inputs[dst] + int(own[dst])
+            mem_us = (n_inputs + 1) * tensor_bytes / (arch.total_dram_bw_gbs * arch.mem_bw_efficiency * 1e3)
+            alu_us = ((n_inputs - 1) * rows * cols / (arch.alu_f32_tflops * 1e6)
+                      if arch.alu_f32_tflops > 0.0 else 0.0)
+            return arrivals[dst] + max(mem_us, alu_us)
+        return float(caps.doorbell_alpha_us) + max(map(_finish, arrivals))
+
     best, can_fact = None, (is_comp_wc or not is_packed_wire)
     if switch_ranks:
         chains = []
@@ -1448,7 +1486,12 @@ def solve_collective_execution_plan(
         if not chain:
             sh_b_f = max(1, min(tot_in_b, tot_out_b)) if in_bytes is not None else max(1, int(rows * cols * eb))
             ep_f, wire_fb_f = _sh_spec(sh_b_f)
-            res = _solve_st([fmask] * ws, rows, max(1, int(grid_row)), comp_us, True, rem_sl0, ep_f, wire_fb_f, sg_col=max(1, int(grid_col)))
+            if full_tensor_stages:
+                pairs = [(u, v, 0) for u in range(ws) for v in range(ws) if u != v]
+                est = comp_us + _full_stage_us(pairs, ep_f, 0, [True] * ws, sh_b_f)
+                res = (TRANSPORT_DIRECT_RING, 1, 0, round(est, 4), gslots if rem_sl0 >= gslots else 0, "row")
+            else:
+                res = _solve_st([fmask] * ws, rows, max(1, int(grid_row)), comp_us, True, rem_sl0, ep_f, wire_fb_f, sg_col=max(1, int(grid_col)))
             cand = _plan((_mk(0, "flat", [fmask] * ws, [0] * ws, [0] * ws, int(rows), 0, res, -1, -1, True, eppf=ep_f, st_ck="allreduce", shard_b_ov=sh_b_f),), round(res[3], 4), int(bn_nid), res[1], "allreduce")
             if best is None or cand.est_us < best.est_us - 1e-9: best = cand
             continue
@@ -1667,6 +1710,11 @@ def solve_collective_execution_plan(
                     if d_cur > dist_m.get(u_ep, float("inf")) + 1e-9:
                         continue
                     for v_ep, l_uv, _bw_uv in fab_adj_lat.get(u_ep, ()):
+                        if full_tensor_stages:
+                            if v_ep not in ep_to_r or u_ep not in ep_to_r or (v_ep, u_ep) not in dir_bw:
+                                continue
+                            u, v = ep_to_r[u_ep], ep_to_r[v_ep]
+                            l_uv = _full_transfer_us(u, v, ep_r, 0) + _full_transfer_us(v, u, ep_r, 0)
                         nd = d_cur + l_uv
                         if nd < dist_m.get(v_ep, float("inf")) - 1e-9:
                             dist_m[v_ep] = nd
@@ -1707,110 +1755,124 @@ def solve_collective_execution_plan(
                                     queue.append(v)
                         yield root, distance, hops, parents
 
+            def _tree_levels(root: int, parents: Mapping[Any, Any]):
+                parent = {root: -1}
+                for u in range(ws):
+                    if u == root:
+                        continue
+                    cur = parents.get(p_eps[u])
+                    while cur is not None and cur not in ep_to_r:
+                        cur = parents.get(cur)
+                    parent[u] = ep_to_r[cur] if cur is not None else root
+                children: list[list[int]] = [[] for _ in range(ws)]
+                for u in range(ws):
+                    if u != root:
+                        children[parent[u]].append(u)
+                depth = {root: 0}
+                queue = [root]
+                for u in queue:
+                    for v in children[u]:
+                        depth[v] = depth[u] + 1
+                        queue.append(v)
+                max_depth = max(depth.values())
+                has_contrib = [u not in switch_ranks for u in range(ws)]
+                levels = []
+                for d in range(max_depth, 0, -1):
+                    pairs = [(u, parent[u], 0) for u in range(ws) if depth[u] == d and has_contrib[u]]
+                    if pairs:
+                        levels.append((True, pairs, tuple(has_contrib)))
+                        for _, v, _ in pairs:
+                            has_contrib[v] = True
+                for d in range(max_depth):
+                    pairs = [(u, v, 0) for u in range(ws) if depth[u] == d for v in children[u]]
+                    levels.append((False, pairs, (False,) * ws))
+                return levels, children, max_depth
+
+            best_full_tensor_score = (math.inf, math.inf, True)
+            best_stage_times: list[float] = []
             for r_cand, dm_c, hm_c, pm_c in root_routes():
                 if not all(p_eps[u] in dm_c for u in range(ws)):
                     continue
                 ecc_c = max(dm_c[p_eps[u]] for u in range(ws))
                 mh_c = max(hm_c[p_eps[u]] for u in range(ws))
-                is_sw_tie = (r_cand in switch_ranks) and (best_root_idx not in switch_ranks) and (abs(ecc_c - best_root_ecc) <= 1e-6) and (mh_c <= best_root_hops)
-                if ecc_c < best_root_ecc - 1e-9 or (abs(ecc_c - best_root_ecc) <= 1e-9 and mh_c < best_root_hops) or is_sw_tie:
-                    best_root_ecc, best_root_hops, best_root_idx, best_par_m = ecc_c, mh_c, r_cand, pm_c
-            if math.isfinite(best_root_ecc):
-                t_parent: dict[int, int] = {best_root_idx: -1}
-                for u in range(ws):
-                    if u == best_root_idx:
+                if full_tensor_stages:
+                    levels, _, _ = _tree_levels(r_cand, pm_c)
+                    stage_times = [_full_stage_us(pairs, ep_r, i, own, sh_b_r)
+                                   for i, (_, pairs, own) in enumerate(levels)]
+                    score = (sum(stage_times), mh_c, r_cand not in switch_ranks)
+                    if score >= best_full_tensor_score:
                         continue
-                    cur = best_par_m.get(p_eps[u])
-                    while cur is not None and cur not in ep_to_r:
-                        cur = best_par_m.get(cur)
-                    t_parent[u] = ep_to_r[cur] if (cur is not None and cur in ep_to_r) else best_root_idx
-                t_children: dict[int, list[int]] = {u: [] for u in range(ws)}
-                for u, p in t_parent.items():
-                    if p >= 0:
-                        t_children[p].append(u)
-                t_depth: dict[int, int] = {best_root_idx: 0}
-                dq = [best_root_idx]
-                while dq:
-                    cur_r = dq.pop(0)
-                    for ch_r in t_children[cur_r]:
-                        t_depth[ch_r] = t_depth[cur_r] + 1
-                        dq.append(ch_r)
-                max_d = max(t_depth.values()) if t_depth else 0
-                has_contrib = [u not in switch_ranks for u in range(ws)]
-                for d_lv in range(max_d, 0, -1):
-                    for u in range(ws):
-                        if t_depth.get(u, 0) == d_lv and has_contrib[u] and t_parent[u] >= 0:
-                            has_contrib[t_parent[u]] = True
-                port_bw_min = min(
-                    min(
-                        sum(bw for (s_e, _), bw in dir_bw.items() if s_e == p_eps[u]),
-                        sum(bw for (_, d_e), bw in dir_bw.items() if d_e == p_eps[u]),
+                    best_full_tensor_score, best_stage_times = score, stage_times
+                else:
+                    relay_tie = (r_cand in switch_ranks and best_root_idx not in switch_ranks
+                                 and abs(ecc_c - best_root_ecc) <= 1e-6 and mh_c <= best_root_hops)
+                    faster = ecc_c < best_root_ecc - 1e-9 or (abs(ecc_c - best_root_ecc) <= 1e-9 and mh_c < best_root_hops)
+                    if not (faster or relay_tie):
+                        continue
+                best_root_ecc, best_root_hops, best_root_idx, best_par_m = ecc_c, mh_c, r_cand, pm_c
+            if math.isfinite(best_root_ecc):
+                levels, t_children, max_d = _tree_levels(best_root_idx, best_par_m)
+                if full_tensor_stages:
+                    best_t_us, best_t_s = comp_us + sum(best_stage_times), 1
+                else:
+                    port_bw_min = min(
+                        min(
+                            sum(bw for (s_e, _), bw in dir_bw.items() if s_e == p_eps[u]),
+                            sum(bw for (_, d_e), bw in dir_bw.items() if d_e == p_eps[u]),
+                        )
+                        for u in range(ws)
                     )
-                    for u in range(ws)
-                )
-                bisect_eff_bw = port_bw_min
-                if ws >= 3:
-                    for ca, cb in fcuts:
-                        if ca and cb:
-                            ea, eb_ = [p_eps[r] for r in ca], [p_eps[r] for r in cb]
-                            cut_bw = min(_cflow(ea, eb_), _cflow(eb_, ea))
-                            if cut_bw > 0.0:
-                                min_side = min(len(ca), len(cb))
-                                bisect_eff_bw = min(bisect_eff_bw, cut_bw / float(max(1, min_side)))
-                eff_tree_bw = max(1e-6, min(port_bw_min, bisect_eff_bw))
-                t_tree_bw = 2.0 * (float(ws - 1) / float(ws)) * (wfb_r / (eff_tree_bw * 1e3))
-                t_tree_lat = 2.0 * best_root_ecc
-                cand_s_t = [1]
-                if int(grid_row) >= 2:
-                    cand_s_t.extend(s for s in range(2, min(mstrips, int(grid_row), int(rows)) + 1) if int(grid_row) % s == 0 and int(rows) % s == 0 and gslots * s <= rem_sl0)
-                best_t_us, best_t_s = float("inf"), 1
-                for s in cand_s_t:
-                    t_pipe_lat = t_tree_lat + (t_tree_bw / float(s)) * float(max(0, best_root_hops - 1)) * 0.25 if s > 1 else t_tree_lat
-                    ev_t = (max(comp_us + t_tree_bw / s, comp_us / s + t_tree_bw) if (comp_us > 0.0 and s > 1) else (comp_us + t_tree_bw)) + t_pipe_lat + s * float(caps.doorbell_alpha_us) + 0.05 * (s - 1)
-                    if ev_t < best_t_us - 1e-9:
-                        best_t_us, best_t_s = ev_t, int(s)
+                    bisect_eff_bw = port_bw_min
+                    if ws >= 3:
+                        for ca, cb in fcuts:
+                            if ca and cb:
+                                ea, eb_ = [p_eps[r] for r in ca], [p_eps[r] for r in cb]
+                                cut_bw = min(_cflow(ea, eb_), _cflow(eb_, ea))
+                                if cut_bw > 0.0:
+                                    min_side = min(len(ca), len(cb))
+                                    bisect_eff_bw = min(bisect_eff_bw, cut_bw / float(max(1, min_side)))
+                    eff_tree_bw = max(1e-6, min(port_bw_min, bisect_eff_bw))
+                    t_tree_bw = 2.0 * (float(ws - 1) / float(ws)) * (wfb_r / (eff_tree_bw * 1e3))
+                    t_tree_lat = 2.0 * best_root_ecc
+                    cand_s_t = [1]
+                    if int(grid_row) >= 2:
+                        cand_s_t.extend(s for s in range(2, min(mstrips, int(grid_row), int(rows)) + 1) if int(grid_row) % s == 0 and int(rows) % s == 0 and gslots * s <= rem_sl0)
+                    best_t_us, best_t_s = float("inf"), 1
+                    for s in cand_s_t:
+                        t_pipe_lat = t_tree_lat + (t_tree_bw / float(s)) * float(max(0, best_root_hops - 1)) * 0.25 if s > 1 else t_tree_lat
+                        ev_t = (max(comp_us + t_tree_bw / s, comp_us / s + t_tree_bw) if (comp_us > 0.0 and s > 1) else (comp_us + t_tree_bw)) + t_pipe_lat + s * float(caps.doorbell_alpha_us) + 0.05 * (s - 1)
+                        if ev_t < best_t_us - 1e-9:
+                            best_t_us, best_t_s = ev_t, int(s)
                 t_stages: list[CollectiveStagePlan] = []
                 t_last_w = [-1] * ws
                 t_has_state = [False] * ws
                 n_tree_stages = max(1, 2 * max_d)
                 st_est = round(best_t_us / float(n_tree_stages), 4)
                 st_sl = gslots * best_t_s if rem_sl0 >= gslots * best_t_s * n_tree_stages else (gslots if rem_sl0 >= gslots * n_tree_stages else 0)
-                for d_lv in range(max_d, 0, -1):
-                    up_pairs = [(u, t_parent[u], 0) for u in range(ws) if t_depth.get(u, 0) == d_lv and t_parent[u] >= 0 and has_contrib[u]]
-                    if not up_pairs:
-                        continue
-                    pm_u = [1 << u for u in range(ws)]
-                    for u, v, _ in up_pairs:
-                        pm_u[u] |= 1 << v; pm_u[v] |= 1 << u
-                    my_rx = any(v == my_r for _, v, _ in up_pairs)
-                    my_tx = any(u == my_r for u, _, _ in up_pairs)
-                    my_skip = 1 if (my_rx and (my_r in switch_ranks) and (not t_has_state[my_r])) else 0
-                    my_src_s = t_last_w[my_r] if my_tx else -1
-                    my_own_s = t_last_w[my_r] if (my_rx and t_has_state[my_r]) else -1
-                    my_dfin = bool(d_lv == 1 and my_r == best_root_idx and (my_r not in switch_ranks))
-                    st_role = "streaming_reduce_relay" if (my_r in switch_ranks and my_rx) else "packed_tree_allreduce"
+                for is_up, pairs, _ in levels:
+                    pm = [1 << u for u in range(ws)]
+                    for src, dst, _ in pairs:
+                        pm[src] |= 1 << dst
+                        pm[dst] |= 1 << src
+                    my_rx = any(dst == my_r for _, dst, _ in pairs)
+                    my_tx = any(src == my_r for src, _, _ in pairs)
+                    src_s = t_last_w[my_r] if my_tx else -1
+                    own_s = t_last_w[my_r] if is_up and my_rx and t_has_state[my_r] else -1
+                    if is_up:
+                        skip = int(my_rx and my_r in switch_ranks and not t_has_state[my_r])
+                        final = my_rx and my_r == best_root_idx and my_r not in switch_ranks
+                        role = "streaming_reduce_relay" if my_r in switch_ranks and my_rx else "packed_tree_allreduce"
+                    else:
+                        skip = 2
+                        final = my_rx and (my_r not in switch_ranks or not t_children[my_r])
+                        role = "packed_tree_bcast"
                     st_idx = len(t_stages)
-                    res_u = (TRANSPORT_DIRECT_RING, best_t_s if st_idx == 0 else 1, int(not full_tensor_stages), st_est, st_sl, "row")
-                    t_stages.append(_mk(st_idx, st_role, pm_u, [0] * ws, [0] * ws, int(rows), my_skip, res_u, my_src_s, my_own_s, my_dfin, eppf=ep_r, st_ck="allreduce", shard_b_ov=sh_b_r, flow_pairs_ov=up_pairs))
-                    for _, v, _ in up_pairs:
-                        t_last_w[v] = st_idx
-                        t_has_state[v] = True
-                for d_lv in range(0, max_d):
-                    dn_pairs = [(u, c, 0) for u in range(ws) if t_depth.get(u, 0) == d_lv for c in t_children[u]]
-                    if not dn_pairs:
-                        continue
-                    pm_d = [1 << u for u in range(ws)]
-                    for u, c, _ in dn_pairs:
-                        pm_d[u] |= 1 << c; pm_d[c] |= 1 << u
-                    my_rx = any(c == my_r for _, c, _ in dn_pairs)
-                    my_tx = any(u == my_r for u, _, _ in dn_pairs)
-                    my_src_s = t_last_w[my_r] if my_tx else -1
-                    my_dfin = bool(my_rx and ((my_r not in switch_ranks) or (not t_children[my_r])))
-                    st_idx = len(t_stages)
-                    res_d = (TRANSPORT_DIRECT_RING, 1, int(not full_tensor_stages), st_est, st_sl, "row")
-                    t_stages.append(_mk(st_idx, "packed_tree_bcast", pm_d, [0] * ws, [0] * ws, int(rows), 2, res_d, my_src_s, -1, my_dfin, eppf=ep_r, st_ck="allreduce", shard_b_ov=sh_b_r, flow_pairs_ov=dn_pairs))
-                    for _, c, _ in dn_pairs:
-                        t_last_w[c] = st_idx
+                    est = round(best_stage_times[st_idx], 4) if full_tensor_stages else st_est
+                    res = (TRANSPORT_DIRECT_RING, best_t_s if st_idx == 0 else 1, int(not full_tensor_stages), est, st_sl, "row")
+                    t_stages.append(_mk(st_idx, role, pm, [0] * ws, [0] * ws, int(rows), skip, res, src_s, own_s, final, eppf=ep_r, st_ck="allreduce", shard_b_ov=sh_b_r, flow_pairs_ov=pairs))
+                    for _, dst, _ in pairs:
+                        t_last_w[dst] = st_idx
+                        t_has_state[dst] = True
                 if t_stages:
                     cand_tree = _plan(tuple(t_stages), round(best_t_us, 4), int(bn_nid), t_stages[0].strip_count, "allreduce")
                     if best is None or cand_tree.est_us < best.est_us - 1e-9:
@@ -1896,7 +1958,6 @@ def solve_tp_rank_candidates(
     For a fixed contributor set, repeatedly assigning the next grain to the
     earliest completion minimizes the maximum of monotone local costs.
     """
-    from functools import lru_cache
     from .codec_algebra import codec_expr_structure
     from .hardware_model import node_supports_codec_expr
 
