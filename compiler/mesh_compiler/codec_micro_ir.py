@@ -64,6 +64,7 @@ class OrthoTransformOp:
     out: str; src: str; kind: str; block_size: int = 64; rad_sign_mask: int = 0; walsh_row: int = 0
     uses_trait_walsh: bool = False; negate_sign_parity: bool = False; apply_pre_sign: bool = False
     apply_post_sign: bool = False; is_transposed: bool = False; is_self_adjoint: bool = True
+    lane_offset: int = 0; stratum_width: int = 64
 
 @dataclass(frozen=True)
 class CombineStrataOp:
@@ -199,12 +200,26 @@ class _LowerBuilder:
             self._out_names.add(spec.name); self.outputs.append(spec)
 
     def _compact_stratum_specs(self, spec_list: list[BufferSpec], spec_start: int, op_start: int, lo: int, w_s: int) -> None:
-        """Compact per-block BufferSpec byte counts and tag LoadBitsOp/ScaleApplyOp/QuantEncodeOp for a w_s-lane BlockSplitSum stratum."""
+        """Compact per-block BufferSpec byte counts and tag LoadBitsOp/ScaleApplyOp/QuantEncodeOp/OrthoTransformOp for a w_s-lane BlockSplitSum stratum."""
+        from .ozaki_cyclotomic import ozaki_effective_block_size
+        oz_scale_bb: dict[str, int] = {}
+        for idx in range(op_start, len(self.ops)):
+            op = self.ops[idx]
+            if isinstance(op, QuantEncodeOp) and op.atom_kind == "OZAKI_CRT_I8" and op.scale_buf:
+                is_cplx = bool(op.ozaki_is_complex and int(op.ozaki_phase_bits) > 1)
+                active_cp = (1 << max(0, int(op.ozaki_phase_bits) - 1)) if is_cplx else 1
+                k_eff = max(1, int(w_s) // active_cp) if is_cplx else int(w_s)
+                eff_bk = ozaki_effective_block_size(k_eff, int(op.block_size))
+                n_oz_blks = max(1, k_eff // eff_bk)
+                n_planes = 3 if (bool(op.ozaki_unsigned) and not is_cplx) else 1
+                oz_scale_bb[op.scale_buf] = 4 * n_planes * n_oz_blks
         for idx in range(spec_start, len(spec_list)):
             sp = spec_list[idx]
             if sp.is_scalar or sp.block_bytes <= 0:
                 continue
-            if sp.role in ("payload", "output"):
+            if sp.name in oz_scale_bb:
+                spec_list[idx] = replace(sp, block_bytes=oz_scale_bb[sp.name])
+            elif sp.role in ("payload", "output"):
                 new_bb = max(1, (int(sp.block_bytes) * w_s + 63) // 64)
                 spec_list[idx] = replace(sp, block_bytes=new_bb)
             elif sp.role == "scale" and sp.dtype == "u8" and sp.block_bytes in (2, 4):
@@ -214,6 +229,10 @@ class _LowerBuilder:
         for idx in range(op_start, len(self.ops)):
             op = self.ops[idx]
             if isinstance(op, (LoadBitsOp, ScaleApplyOp, QuantEncodeOp)):
+                self.ops[idx] = replace(op, lane_offset=int(lo), stratum_width=int(w_s))
+            elif isinstance(op, OrthoTransformOp):
+                if op.kind in ("fwht64", "ifwht64", "rad_fwht64", "rad_ifwht64") and 0 < int(w_s) < 64 and ((int(w_s) & (int(w_s) - 1)) != 0 or int(w_s) < 2):
+                    raise ValueError(f"BlockSplitSum inner Hadamard OrthoWrap requires power-of-two stratum width >= 2, got width={w_s}")
                 self.ops[idx] = replace(op, lane_offset=int(lo), stratum_width=int(w_s))
 
     def _emit_ortho(self, expr: OrthoWrap, src: str, *, is_encode: bool) -> str:
@@ -449,13 +468,18 @@ class _LowerBuilder:
             self.ops.append(QuantEncodeOp(qo_lr, src, ob_lr, sb_lr, "LOG_RANGE", "fp16_zp", bw, pk_lr, max(1, int(expr.block_size) or 64)))
             return qo_lr
         if isinstance(expr, OzakiCrtCode):
+            from .ozaki_cyclotomic import ozaki_effective_block_size
             ob, rsb, qo = f"{pfx}data", f"{pfx}rscale", self.next_ssa("oz_enc")
             is_cplx = bool(expr.is_complex and int(expr.active_phase_channels) > 1)
+            active_cp = int(expr.active_phase_channels) if is_cplx else 1
+            k_tile = max(1, 64 // active_cp) if is_cplx else 64
+            eff_bk_tile = ozaki_effective_block_size(k_tile, int(expr.block_size))
+            n_oz_blks_tile = max(1, k_tile // eff_bk_tile)
             n_sc_planes = 3 if (bool(expr.unsigned_intra_block) and not is_cplx) else 1
             # For 64 real input lanes: real has 64*len(moduli) residue bytes; complex with c_p=2^(p-1) has (64/c_p) complex elems * (len(moduli)*c_p) slices = 64*len(moduli) residue bytes.
             res_bb = 64 * len(expr.moduli)
             self.add_output(BufferSpec(ob, "i8", "output", res_bb, read_only=False))
-            self.add_output(BufferSpec(rsb, "f32", "row_scale", 4 * n_sc_planes, read_only=False))
+            self.add_output(BufferSpec(rsb, "f32", "row_scale", 4 * n_sc_planes * n_oz_blks_tile, read_only=False))
             self.ops.append(QuantEncodeOp(
                 qo, src, ob, rsb, "OZAKI_CRT_I8", "row_f32", 8, "byte", max(1, int(expr.block_size) or 64),
                 ozaki_moduli=tuple(int(m) for m in expr.moduli),
@@ -1302,21 +1326,32 @@ class AirSsaBackend:
             if self.defer_blk_scale and op.scale_fmt in ("fp16", "none"):
                 out.append(f"  ; deferred row-folded scale ({op.scale_fmt})"); return src
             if op.scale_fmt in ("e4m3", "fp16") and op.scale_buf and self.inv_row_scale_var is not None:
+                if op.scale_fmt == "e4m3" and op.block_size in (16, 32) and 0 < int(op.stratum_width) < 64:
+                    sh_s = 4 if op.block_size == 16 else 5
+                    n_sub = max(1, (int(op.stratum_width) + op.block_size - 1) // op.block_size)
+                    lo_s = int(op.lane_offset)
+                    sb_ptr = self._ptr_as(op.scale_buf, "i8", f"{q}_sb", out)
+                    out.append(f"  %{q}_el0 = shl nuw i32 {self.lane_var}, 1\n  %{q}_el1 = or i32 %{q}_el0, 1")
+                    for i, s, el_v, dst in ((0, src[0], f"%{q}_el0", f"%{q}_a"), (1, src[1], f"%{q}_el1", f"%{q}_b")):
+                        out.append(
+                            f"  %{q}_ge{i} = icmp uge i32 {el_v}, {lo_s}\n  %{q}_dl{i} = sub i32 {el_v}, {lo_s}\n"
+                            f"  %{q}_cl{i} = select i1 %{q}_ge{i}, i32 %{q}_dl{i}, i32 0\n"
+                            f"  %{q}_si0_{i} = lshr i32 %{q}_cl{i}, {sh_s}\n  %{q}_sok{i} = icmp ult i32 %{q}_si0_{i}, {n_sub}\n"
+                            f"  %{q}_si{i} = select i1 %{q}_sok{i}, i32 %{q}_si0_{i}, i32 {n_sub - 1}\n  %{q}_si64_{i} = zext i32 %{q}_si{i} to i64\n"
+                            + _air_gep_load("i8", sb_ptr, f"%{q}_si64_{i}", f"%{q}_sp{i}", f"%{q}_sbv{i}", 1)
+                            + f"\n  %{q}_su{i} = zext i8 %{q}_sbv{i} to i32\n"
+                            + _air_scale_u8_decode("e4m3", f"%{q}_su{i}", f"%{q}_sf{i}", f"{q}_sc{i}")
+                            + f"\n  %{q}_rb{i} = fmul fast float %{q}_sf{i}, {self.inv_row_scale_var}\n"
+                            f"  %{q}_rbr{i} = call fast float @air.fast_rint.f32(float %{q}_rb{i}) #11\n"
+                            f"  %{q}_qb{i} = fptosi float %{q}_rbr{i} to i32\n"
+                            f"  %{q}_sx{i} = sext i8 {s} to i32\n  %{q}_pr{i} = mul nsw i32 %{q}_sx{i}, %{q}_qb{i}\n"
+                            f"  %{q}_pa{i} = add nsw i32 %{q}_pr{i}, 128\n  %{q}_sh{i} = ashr i32 %{q}_pa{i}, 8\n  {dst} = trunc i32 %{q}_sh{i} to i8"
+                        )
+                    return (f"%{q}_a", f"%{q}_b")
                 if op.scale_fmt == "e4m3":
                     idx = "0"
                     if op.block_size in (16, 32):
-                        if 0 < int(op.stratum_width) < 64:
-                            sh_s = 4 if op.block_size == 16 else 5
-                            n_sub = max(1, (int(op.stratum_width) + op.block_size - 1) // op.block_size)
-                            out.append(
-                                f"  %{q}_el0 = shl nuw i32 {self.lane_var}, 1\n  %{q}_ge0 = icmp uge i32 %{q}_el0, {int(op.lane_offset)}\n"
-                                f"  %{q}_dl0 = sub i32 %{q}_el0, {int(op.lane_offset)}\n  %{q}_cl0 = select i1 %{q}_ge0, i32 %{q}_dl0, i32 0\n"
-                                f"  %{q}_si0 = lshr i32 %{q}_cl0, {sh_s}\n  %{q}_sok = icmp ult i32 %{q}_si0, {n_sub}\n"
-                                f"  %{q}_si = select i1 %{q}_sok, i32 %{q}_si0, i32 {n_sub - 1}\n  %{q}_si64 = zext i32 %{q}_si to i64"
-                            )
-                            idx = f"%{q}_si64"
-                        else:
-                            out.append(f"  %{q}_si = lshr i32 {self.lane_var}, {3 if op.block_size == 16 else 4}\n  %{q}_si64 = zext i32 %{q}_si to i64"); idx = f"%{q}_si64"
+                        out.append(f"  %{q}_si = lshr i32 {self.lane_var}, {3 if op.block_size == 16 else 4}\n  %{q}_si64 = zext i32 %{q}_si to i64"); idx = f"%{q}_si64"
                     out.append(
                         _air_gep_load("i8", self._ptr_as(op.scale_buf, "i8", f"{q}_sb", out), idx, f"%{q}_sp", f"%{q}_sbv", 1)
                         + f"\n  %{q}_su = zext i8 %{q}_sbv to i32\n"
@@ -1339,7 +1374,7 @@ class AirSsaBackend:
                     )
                 return (f"%{q}_a", f"%{q}_b")
             raise NotImplementedError(f"ScaleApplyOp(scale_fmt={op.scale_fmt!r}, global_scale_mode={op.global_scale_mode!r}) cannot be lowered in CodecAirVisitor(codomain='i8')")
-        sc, zp, lv = "1.000000e+00", None, self.lane_var
+        sc_a, sc_b, zp, lv = "1.000000e+00", "1.000000e+00", None, self.lane_var
         if op.scale_buf and op.scale_fmt != "none":
             if op.scale_fmt == "fp16_zp":
                 if self.coherent:
@@ -1359,55 +1394,72 @@ class AirSsaBackend:
                         _air_gep_load("half", hp, "0", f"%{q}_sp0", f"%{q}_sh0", 2) + f"\n  %{q}_sf = fpext half %{q}_sh0 to float\n"
                         + _air_gep_load("half", hp, "1", f"%{q}_sp1", f"%{q}_sh1", 2) + f"\n  %{q}_zpf = fpext half %{q}_sh1 to float"
                     )
-                sc, zp = f"%{q}_sf", f"%{q}_zpf"
-            elif self.coherent and not (0 < int(op.stratum_width) < 64 and op.scale_fmt in ("e4m3", "e8m0")):
+                sc_a = sc_b = f"%{q}_sf"
+                zp = f"%{q}_zpf"
+            elif op.block_size in (16, 32) and 0 < int(op.stratum_width) < 64:
+                # Per-element sub-block scale lookup handles odd lane_offset where lane*2 and lane*2+1 straddle a sub-block boundary.
+                sh_s = 4 if op.block_size == 16 else 5
+                n_sub = max(1, (int(op.stratum_width) + op.block_size - 1) // op.block_size)
+                lo_s = int(op.lane_offset)
+                out.append(f"  %{q}_el0 = shl nuw i32 {lv}, 1\n  %{q}_el1 = or i32 %{q}_el0, 1")
+                sc_pair: list[str] = []
+                for ei_s, el_v in ((0, f"%{q}_el0"), (1, f"%{q}_el1")):
+                    out.append(
+                        f"  %{q}_ge{ei_s} = icmp uge i32 {el_v}, {lo_s}\n  %{q}_dl{ei_s} = sub i32 {el_v}, {lo_s}\n"
+                        f"  %{q}_cl{ei_s} = select i1 %{q}_ge{ei_s}, i32 %{q}_dl{ei_s}, i32 0\n"
+                        f"  %{q}_si0_{ei_s} = lshr i32 %{q}_cl{ei_s}, {sh_s}\n  %{q}_sok{ei_s} = icmp ult i32 %{q}_si0_{ei_s}, {n_sub}\n"
+                        f"  %{q}_si{ei_s} = select i1 %{q}_sok{ei_s}, i32 %{q}_si0_{ei_s}, i32 {n_sub - 1}\n  %{q}_si64_{ei_s} = zext i32 %{q}_si{ei_s} to i64"
+                    )
+                    if op.scale_fmt == "fp16":
+                        out.append(_air_gep_load("half", self._ptr_as(op.scale_buf, "half", f"{q}_sh{ei_s}", out), f"%{q}_si64_{ei_s}", f"%{q}_sp{ei_s}", f"%{q}_shv{ei_s}", 2) + f"\n  %{q}_sf{ei_s} = fpext half %{q}_shv{ei_s} to float")
+                    elif op.scale_fmt in ("e4m3", "e8m0"):
+                        su_v = self._load_u8(op.scale_buf, f"%{q}_si{ei_s}", f"{q}_sb{ei_s}", out)
+                        out.append(_air_scale_u8_decode(op.scale_fmt, su_v, f"%{q}_sf{ei_s}", f"{q}_sc{ei_s}"))
+                    else:
+                        out.append(_air_gep_load("float", self._ptr_as(op.scale_buf, "float", f"{q}_sfp{ei_s}", out), f"%{q}_si64_{ei_s}", f"%{q}_sp{ei_s}", f"%{q}_sf{ei_s}", 4))
+                    sc_pair.append(f"%{q}_sf{ei_s}")
+                sc_a, sc_b = sc_pair[0], sc_pair[1]
+            elif self.coherent:
                 if op.scale_fmt in ("e4m3", "e8m0"):
                     ty, al, sh = ("i32", 4, 3) if op.scale_fmt == "e4m3" else ("i16", 2, 4)
                     sp_c = self._ptr_as(op.scale_buf, ty, f"{q}_scc", out)
                     ext = f"\n  %{q}_sw = zext i16 %{q}_swr to i32" if ty == "i16" else f"\n  %{q}_sw = add i32 %{q}_swr, 0"
                     out.append(_air_gep_load(ty, sp_c, "0", f"%{q}_sp", f"%{q}_swr", al, coherent=True) + f"{ext}\n  %{q}_si = lshr i32 {lv}, {sh}\n  %{q}_ss = shl nuw i32 %{q}_si, 3\n  %{q}_sr = lshr i32 %{q}_sw, %{q}_ss\n  %{q}_su = and i32 %{q}_sr, 255\n" + _air_scale_u8_decode(op.scale_fmt, f"%{q}_su", f"%{q}_sf", f"{q}_sc"))
-                    sc = f"%{q}_sf"
+                    sc_a = sc_b = f"%{q}_sf"
                 else:
-                    sc = self._lane0_coh_f32(op.scale_buf, op.scale_fmt == "fp16", f"{q}_sc", out)
+                    sc_a = sc_b = self._lane0_coh_f32(op.scale_buf, op.scale_fmt == "fp16", f"{q}_sc", out)
             else:
                 idx = "0"
                 if op.block_size in (16, 32):
-                    if 0 < int(op.stratum_width) < 64:
-                        sh_s = 4 if op.block_size == 16 else 5
-                        n_sub = max(1, (int(op.stratum_width) + op.block_size - 1) // op.block_size)
-                        out.append(
-                            f"  %{q}_el0 = shl nuw i32 {lv}, 1\n  %{q}_ge0 = icmp uge i32 %{q}_el0, {int(op.lane_offset)}\n"
-                            f"  %{q}_dl0 = sub i32 %{q}_el0, {int(op.lane_offset)}\n  %{q}_cl0 = select i1 %{q}_ge0, i32 %{q}_dl0, i32 0\n"
-                            f"  %{q}_si0 = lshr i32 %{q}_cl0, {sh_s}\n  %{q}_sok = icmp ult i32 %{q}_si0, {n_sub}\n"
-                            f"  %{q}_si = select i1 %{q}_sok, i32 %{q}_si0, i32 {n_sub - 1}\n  %{q}_si64 = zext i32 %{q}_si to i64"
-                        )
-                        idx = f"%{q}_si64"
-                    else:
-                        out.append(f"  %{q}_si = lshr i32 {lv}, {3 if op.block_size == 16 else 4}\n  %{q}_si64 = zext i32 %{q}_si to i64"); idx = f"%{q}_si64"
+                    out.append(f"  %{q}_si = lshr i32 {lv}, {3 if op.block_size == 16 else 4}\n  %{q}_si64 = zext i32 %{q}_si to i64"); idx = f"%{q}_si64"
                 if op.scale_fmt == "fp16":
                     out.append(_air_gep_load("half", self._ptr_as(op.scale_buf, "half", f"{q}_sh", out), idx, f"%{q}_sp", f"%{q}_shv", 2) + f"\n  %{q}_sf = fpext half %{q}_shv to float")
                 elif op.scale_fmt in ("e4m3", "e8m0"):
-                    if op.block_size in (16, 32):
-                        su_v = self._load_u8(op.scale_buf, f"%{q}_si", f"{q}_sb", out)
-                    else:
-                        su_v = self._load_u8(op.scale_buf, "0", f"{q}_sb", out)
+                    su_v = self._load_u8(op.scale_buf, f"%{q}_si" if op.block_size in (16, 32) else "0", f"{q}_sb", out)
                     out.append(_air_scale_u8_decode(op.scale_fmt, su_v, f"%{q}_sf", f"{q}_sc"))
                 else:
                     out.append(_air_gep_load("float", self._ptr_as(op.scale_buf, "float", f"{q}_sfp", out), idx, f"%{q}_sp", f"%{q}_sf", 4))
-                sc = f"%{q}_sf"
+                sc_a = sc_b = f"%{q}_sf"
         if op.row_scale_buf and op.global_scale_mode != "none":
             if self.coherent:
                 gs = self._lane0_coh_f32(op.row_scale_buf, False, f"{q}_gs", out)
             else:
                 out.append(f"  %{q}_gs = load float, float addrspace(1)* {self._ptr_as(op.row_scale_buf, 'float', f'{q}_gf', out)}, align 4")
                 gs = f"%{q}_gs"
-            if sc != "1.000000e+00": out.append(f"  %{q}_tot = fmul fast float {sc}, {gs}"); sc = f"%{q}_tot"
-            else: sc = gs
-        if sc == "1.000000e+00" and zp is None: return src
+            if sc_a == sc_b:
+                if sc_a != "1.000000e+00":
+                    out.append(f"  %{q}_tot = fmul fast float {sc_a}, {gs}")
+                    sc_a = sc_b = f"%{q}_tot"
+                else:
+                    sc_a = sc_b = gs
+            else:
+                out.append(f"  %{q}_tota = fmul fast float {sc_a}, {gs}\n  %{q}_totb = fmul fast float {sc_b}, {gs}")
+                sc_a, sc_b = f"%{q}_tota", f"%{q}_totb"
+        if sc_a == "1.000000e+00" and sc_b == "1.000000e+00" and zp is None: return src
         if zp is not None:
-            out.append(f"  %{q}_ma = fmul fast float {src[0]}, {sc}\n  %{q}_mb = fmul fast float {src[1]}, {sc}\n  %{q}_a = fadd fast float %{q}_ma, {zp}\n  %{q}_b = fadd fast float %{q}_mb, {zp}")
+            out.append(f"  %{q}_ma = fmul fast float {src[0]}, {sc_a}\n  %{q}_mb = fmul fast float {src[1]}, {sc_b}\n  %{q}_a = fadd fast float %{q}_ma, {zp}\n  %{q}_b = fadd fast float %{q}_mb, {zp}")
         else:
-            out.append(f"  %{q}_a = fmul fast float {src[0]}, {sc}\n  %{q}_b = fmul fast float {src[1]}, {sc}")
+            out.append(f"  %{q}_a = fmul fast float {src[0]}, {sc_a}\n  %{q}_b = fmul fast float {src[1]}, {sc_b}")
         return (f"%{q}_a", f"%{q}_b")
 
     def apply_diag(self, op: DiagonalGaugeOp, src: tuple[str, str], p: str, q: str, out: list[str]) -> tuple[str, str]:
@@ -1433,6 +1485,56 @@ class AirSsaBackend:
         if self.codomain == "i8": raise NotImplementedError(f"OrthoTransformOp(kind={op.kind!r}) cannot be lowered in CodecAirVisitor(codomain='i8')")
         if op.kind not in ("fwht64", "ifwht64", "rad_fwht64", "rad_ifwht64"): raise NotImplementedError(f"Unsupported OrthoTransformOp(kind={op.kind!r}) in CodecAirVisitor")
         a, b = src
+        w_s, lo_s = int(op.stratum_width), int(op.lane_offset)
+        if 0 < w_s < 64:
+            if (w_s & (w_s - 1)) != 0 or w_s < 2:
+                raise ValueError(f"OrthoTransformOp compact stratum width must be a power of two in [2, 32], got {w_s}")
+            hi_s, lv, m = lo_s + w_s, self.lane_var, op.rad_sign_mask & _MASK64
+            out.append(
+                f"  %{q}_cok = icmp ult i32 {lv}, {w_s}\n  %{q}_g0 = add nuw i32 {lv}, {lo_s}\n"
+                f"  %{q}_gc = select i1 %{q}_cok, i32 %{q}_g0, i32 0\n  %{q}_sl = lshr i32 %{q}_gc, 1\n  %{q}_s16 = trunc i32 %{q}_sl to i16\n"
+                f"  %{q}_va = call float @air.simd_shuffle.f32(float {a}, i16 %{q}_s16) #15\n"
+                f"  %{q}_vb = call float @air.simd_shuffle.f32(float {b}, i16 %{q}_s16) #15\n"
+                f"  %{q}_od = and i32 %{q}_gc, 1\n  %{q}_is1 = icmp ne i32 %{q}_od, 0\n"
+                f"  %{q}_vv = select i1 %{q}_is1, float %{q}_vb, float %{q}_va\n"
+                f"  %{q}_v0 = select i1 %{q}_cok, float %{q}_vv, float 0.000000e+00"
+            )
+            cv = f"%{q}_v0"
+            if op.apply_pre_sign and m:
+                out.append(
+                    f"  %{q}_prb = lshr i64 {m}, %{p}_lane64\n  %{q}_prn = trunc i64 %{q}_prb to i1\n"
+                    f"  %{q}_prf = fneg float {cv}\n  %{q}_prs = select i1 %{q}_prn, float %{q}_prf, float {cv}"
+                )
+                cv = f"%{q}_prs"
+            mask, st_i = 1, 0
+            while mask < w_s:
+                st_i += 1
+                out.append(
+                    f"  %{q}_cp{st_i} = call float @air.simd_shuffle_xor.f32(float {cv}, i16 {mask}) #15\n"
+                    f"  %{q}_cb{st_i} = and i32 {lv}, {mask}\n  %{q}_ch{st_i} = icmp ne i32 %{q}_cb{st_i}, 0\n"
+                    f"  %{q}_cd{st_i} = fsub fast float %{q}_cp{st_i}, {cv}\n  %{q}_cs{st_i} = fadd fast float {cv}, %{q}_cp{st_i}\n"
+                    f"  %{q}_cn{st_i} = select i1 %{q}_ch{st_i}, float %{q}_cd{st_i}, float %{q}_cs{st_i}"
+                )
+                cv = f"%{q}_cn{st_i}"
+                mask <<= 1
+            out.append(f"  %{q}_csc = fmul fast float {cv}, {_air_f32_hex(1.0 / math.sqrt(float(w_s)))}")
+            cv = f"%{q}_csc"
+            if op.apply_post_sign and m:
+                out.append(
+                    f"  %{q}_pob = lshr i64 {m}, %{p}_lane64\n  %{q}_pon = trunc i64 %{q}_pob to i1\n"
+                    f"  %{q}_pof = fneg float {cv}\n  %{q}_pos = select i1 %{q}_pon, float %{q}_pof, float {cv}"
+                )
+                cv = f"%{q}_pos"
+            for i_sc, gl_v, orig_v, dst_v in ((0, f"%{p}_lane2", a, f"%{q}_oa"), (1, f"%{p}_lane2_1", b, f"%{q}_ob")):
+                out.append(
+                    f"  %{q}_ge{i_sc} = icmp uge i32 {gl_v}, {lo_s}\n  %{q}_lt{i_sc} = icmp ult i32 {gl_v}, {hi_s}\n"
+                    f"  %{q}_in{i_sc} = and i1 %{q}_ge{i_sc}, %{q}_lt{i_sc}\n"
+                    f"  %{q}_loc{i_sc} = sub i32 {gl_v}, {lo_s}\n  %{q}_lc{i_sc} = select i1 %{q}_in{i_sc}, i32 %{q}_loc{i_sc}, i32 0\n"
+                    f"  %{q}_l16_{i_sc} = trunc i32 %{q}_lc{i_sc} to i16\n"
+                    f"  %{q}_sh{i_sc} = call float @air.simd_shuffle.f32(float {cv}, i16 %{q}_l16_{i_sc}) #15\n"
+                    f"  {dst_v} = select i1 %{q}_in{i_sc}, float %{q}_sh{i_sc}, float {orig_v}"
+                )
+            return (f"%{q}_oa", f"%{q}_ob")
         def _rad(x: str, y: str, sp: str) -> tuple[str, str]:
             m = op.rad_sign_mask & _MASK64
             out.append(f"  %{sp}_ba = lshr i64 {m}, %{p}_lane2_64\n  %{sp}_na = trunc i64 %{sp}_ba to i1\n  %{sp}_fa = fneg float {x}\n  %{sp}_oa = select i1 %{sp}_na, float %{sp}_fa, float {x}\n  %{sp}_bb = lshr i64 {m}, %{p}_lane2_1_64\n  %{sp}_nb = trunc i64 %{sp}_bb to i1\n  %{sp}_fb = fneg float {y}\n  %{sp}_ob = select i1 %{sp}_nb, float %{sp}_fb, float {y}")
@@ -1702,68 +1804,106 @@ class AirSsaBackend:
         is_compact = 0 < w_s < 64
         hi_s = lo_s + w_s
         if ak == "OZAKI_CRT_I8":
-            from .ozaki_cyclotomic import build_ozaki_modulus_plans, ozaki_safe_mantissa_qmax
+            from .ozaki_cyclotomic import build_ozaki_modulus_plans, ozaki_effective_block_size, ozaki_safe_mantissa_qmax
             moduli = op.ozaki_moduli or (251, 241, 239)
             w_eff = w_s if is_compact else 64
             is_cplx = bool(op.ozaki_is_complex and int(op.ozaki_phase_bits) > 1)
             active_cp = (1 << max(0, int(op.ozaki_phase_bits) - 1)) if is_cplx else 1
             k_eff = max(1, w_eff // active_cp) if is_cplx else w_eff
-            m_prod, mod_plans = build_ozaki_modulus_plans(moduli, phase_bits=max(1, int(op.ozaki_phase_bits)), active_channels=active_cp, k_dim=k_eff)
+            eff_bk = ozaki_effective_block_size(k_eff, int(op.block_size))
+            n_oz_blks = max(1, k_eff // eff_bk)
+            m_prod, mod_plans = build_ozaki_modulus_plans(moduli, phase_bits=max(1, int(op.ozaki_phase_bits)), active_channels=active_cp, k_dim=eff_bk)
             sqrt_m = math.sqrt(float(m_prod))
-            q_max = float(ozaki_safe_mantissa_qmax(m_prod, k_eff, int(op.ozaki_mantissa_bits), active_channels=active_cp))
+            q_max = float(ozaki_safe_mantissa_qmax(m_prod, eff_bk, int(op.ozaki_mantissa_bits), active_channels=active_cp))
             hqm, hmqm, hinv_qm, hsqrtm = _air_f32_hex(q_max), _air_f32_hex(-q_max), _air_f32_hex(1.0 / q_max), _air_f32_hex(sqrt_m)
-            if op.ozaki_unsigned and not is_cplx:
-                hinv_w = _air_f32_hex(1.0 / float(max(1, w_eff)))
-                if is_compact:
+            is_unsigned = bool(op.ozaki_unsigned and not is_cplx)
+            hinv_bk = _air_f32_hex(1.0 / float(max(1, eff_bk)))
+            cur_qi0, cur_qi1, cur_rec0, cur_rec1 = "0", "0", "0.000000e+00", "0.000000e+00"
+            rsce_list: list[str] = []
+            mid_list: list[str] = []
+            sumc_list: list[str] = []
+            real_stride = eff_bk * active_cp if is_cplx else eff_bk
+            for bi in range(n_oz_blks):
+                qb = f"{q}_b{bi}"
+                b_lo = lo_s + bi * real_stride
+                b_hi = min(hi_s, b_lo + real_stride)
+                need_mask = is_compact or (n_oz_blks > 1)
+                if need_mask:
                     out.append(
-                        f"  %{q}_ige0 = icmp uge i32 %{p}_lane2, {lo_s}\n  %{q}_ilt0 = icmp ult i32 %{p}_lane2, {hi_s}\n  %{q}_in0 = and i1 %{q}_ige0, %{q}_ilt0\n"
-                        f"  %{q}_ige1 = icmp uge i32 %{p}_lane2_1, {lo_s}\n  %{q}_ilt1 = icmp ult i32 %{p}_lane2_1, {hi_s}\n  %{q}_in1 = and i1 %{q}_ige1, %{q}_ilt1\n"
-                        f"  %{q}_s0m = select i1 %{q}_in0, float {sa}, float 0.000000e+00\n  %{q}_s1m = select i1 %{q}_in1, float {sb}, float 0.000000e+00\n"
-                        f"  %{q}_lsum = fadd fast float %{q}_s0m, %{q}_s1m\n  %{q}_bsum = call fast float @air.simd_sum.f32(float %{q}_lsum) #15\n"
-                        f"  %{q}_mid = fmul fast float %{q}_bsum, {hinv_w}\n"
-                        f"  %{q}_ca0 = fsub fast float {sa}, %{q}_mid\n  %{q}_cb0 = fsub fast float {sb}, %{q}_mid\n"
-                        f"  %{q}_ca = select i1 %{q}_in0, float %{q}_ca0, float 0.000000e+00\n  %{q}_cb = select i1 %{q}_in1, float %{q}_cb0, float 0.000000e+00"
+                        f"  %{qb}_ige0 = icmp uge i32 %{p}_lane2, {b_lo}\n  %{qb}_ilt0 = icmp ult i32 %{p}_lane2, {b_hi}\n  %{qb}_in0 = and i1 %{qb}_ige0, %{qb}_ilt0\n"
+                        f"  %{qb}_ige1 = icmp uge i32 %{p}_lane2_1, {b_lo}\n  %{qb}_ilt1 = icmp ult i32 %{p}_lane2_1, {b_hi}\n  %{qb}_in1 = and i1 %{qb}_ige1, %{qb}_ilt1"
                     )
+                if is_unsigned:
+                    if need_mask:
+                        out.append(
+                            f"  %{qb}_s0m = select i1 %{qb}_in0, float {sa}, float 0.000000e+00\n  %{qb}_s1m = select i1 %{qb}_in1, float {sb}, float 0.000000e+00\n"
+                            f"  %{qb}_lsum = fadd fast float %{qb}_s0m, %{qb}_s1m\n  %{qb}_bsum = call fast float @air.simd_sum.f32(float %{qb}_lsum) #15\n"
+                            f"  %{qb}_mid = fmul fast float %{qb}_bsum, {hinv_bk}\n"
+                            f"  %{qb}_ca0 = fsub fast float {sa}, %{qb}_mid\n  %{qb}_cb0 = fsub fast float {sb}, %{qb}_mid\n"
+                            f"  %{qb}_ca = select i1 %{qb}_in0, float %{qb}_ca0, float 0.000000e+00\n  %{qb}_cb = select i1 %{qb}_in1, float %{qb}_cb0, float 0.000000e+00"
+                        )
+                    else:
+                        out.append(
+                            f"  %{qb}_lsum = fadd fast float {sa}, {sb}\n  %{qb}_bsum = call fast float @air.simd_sum.f32(float %{qb}_lsum) #15\n"
+                            f"  %{qb}_mid = fmul fast float %{qb}_bsum, {hinv_bk}\n"
+                            f"  %{qb}_ca = fsub fast float {sa}, %{qb}_mid\n  %{qb}_cb = fsub fast float {sb}, %{qb}_mid"
+                        )
+                    ca_v, cb_v, mid_v = f"%{qb}_ca", f"%{qb}_cb", f"%{qb}_mid"
+                elif need_mask:
+                    out.append(
+                        f"  %{qb}_ca = select i1 %{qb}_in0, float {sa}, float 0.000000e+00\n"
+                        f"  %{qb}_cb = select i1 %{qb}_in1, float {sb}, float 0.000000e+00"
+                    )
+                    ca_v, cb_v, mid_v = f"%{qb}_ca", f"%{qb}_cb", "0.000000e+00"
+                else:
+                    ca_v, cb_v, mid_v = sa, sb, "0.000000e+00"
+                bm, _ = self._emit_pair_absmax(ca_v, cb_v, qb, out, simd_max=True)
+                out.append(
+                    f"  %{qb}_bms = call fast float @air.fast_fmax.f32(float {bm}, float {_air_f32_hex(1e-12)}) #11\n"
+                    f"  %{qb}_rsc = fmul fast float %{qb}_bms, {hinv_qm}\n"
+                    f"  %{qb}_inv = fdiv fast float {hqm}, %{qb}_bms\n"
+                    f"  %{qb}_rsce = fmul fast float %{qb}_rsc, {hsqrtm}"
+                )
+                b_qis, b_recs = [], []
+                for i, cv in ((0, ca_v), (1, cb_v)):
+                    out.append(
+                        f"  %{qb}_m{i} = fmul fast float {cv}, %{qb}_inv\n"
+                        f"  %{qb}_c{i} = call fast float @air.fast_clamp.f32(float %{qb}_m{i}, float {hmqm}, float {hqm}) #11\n"
+                        f"  %{qb}_r{i} = call fast float @air.fast_rint.f32(float %{qb}_c{i}) #11\n"
+                        f"  %{qb}_qi{i} = fptosi float %{qb}_r{i} to i32\n"
+                        f"  %{qb}_rc0_{i} = fmul fast float %{qb}_r{i}, %{qb}_rsc\n"
+                        + (f"  %{qb}_rec{i} = fadd fast float %{qb}_rc0_{i}, {mid_v}" if is_unsigned else f"  %{qb}_rec{i} = fadd fast float %{qb}_rc0_{i}, 0.000000e+00")
+                    )
+                    b_qis.append(f"%{qb}_qi{i}"); b_recs.append(f"%{qb}_rec{i}")
+                if is_unsigned:
+                    out.append(
+                        f"  %{qb}_ps = fadd fast float %{qb}_rc0_0, %{qb}_rc0_1\n"
+                        f"  %{qb}_sumc = call fast float @air.simd_sum.f32(float %{qb}_ps) #15"
+                    )
+                    mid_list.append(mid_v)
+                    sumc_list.append(f"%{qb}_sumc")
+                rsce_list.append(f"%{qb}_rsce")
+                if n_oz_blks == 1:
+                    cur_qi0, cur_qi1, cur_rec0, cur_rec1 = b_qis[0], b_qis[1], b_recs[0], b_recs[1]
                 else:
                     out.append(
-                        f"  %{q}_lsum = fadd fast float {sa}, {sb}\n  %{q}_bsum = call fast float @air.simd_sum.f32(float %{q}_lsum) #15\n"
-                        f"  %{q}_mid = fmul fast float %{q}_bsum, {hinv_w}\n"
-                        f"  %{q}_ca = fsub fast float {sa}, %{q}_mid\n  %{q}_cb = fsub fast float {sb}, %{q}_mid"
+                        f"  %{qb}_mq0 = select i1 %{qb}_in0, i32 {b_qis[0]}, i32 {cur_qi0}\n"
+                        f"  %{qb}_mq1 = select i1 %{qb}_in1, i32 {b_qis[1]}, i32 {cur_qi1}\n"
+                        f"  %{qb}_mr0 = select i1 %{qb}_in0, float {b_recs[0]}, float {cur_rec0}\n"
+                        f"  %{qb}_mr1 = select i1 %{qb}_in1, float {b_recs[1]}, float {cur_rec1}"
                     )
-                ca_v, cb_v, mid_v = f"%{q}_ca", f"%{q}_cb", f"%{q}_mid"
-            else:
-                ca_v, cb_v, mid_v = sa, sb, "0.000000e+00"
-            bm, _ = self._emit_pair_absmax(ca_v, cb_v, q, out, simd_max=True)
-            out.append(
-                f"  %{q}_bms = call fast float @air.fast_fmax.f32(float {bm}, float {_air_f32_hex(1e-12)}) #11\n"
-                f"  %{q}_rsc = fmul fast float %{q}_bms, {hinv_qm}\n"
-                f"  %{q}_inv = fdiv fast float {hqm}, %{q}_bms\n"
-                f"  %{q}_rsce = fmul fast float %{q}_rsc, {hsqrtm}"
-            )
-            qis, recs = [], []
-            for i, cv in ((0, ca_v), (1, cb_v)):
-                out.append(
-                    f"  %{q}_m{i} = fmul fast float {cv}, %{q}_inv\n"
-                    f"  %{q}_c{i} = call fast float @air.fast_clamp.f32(float %{q}_m{i}, float {hmqm}, float {hqm}) #11\n"
-                    f"  %{q}_r{i} = call fast float @air.fast_rint.f32(float %{q}_c{i}) #11\n"
-                    f"  %{q}_qi{i} = fptosi float %{q}_r{i} to i32\n"
-                    f"  %{q}_rc0_{i} = fmul fast float %{q}_r{i}, %{q}_rsc\n"
-                    + (f"  %{q}_rec{i} = fadd fast float %{q}_rc0_{i}, {mid_v}" if (op.ozaki_unsigned and not is_cplx) else f"  %{q}_rec{i} = fadd fast float %{q}_rc0_{i}, 0.000000e+00")
-                )
-                qis.append(f"%{q}_qi{i}"); recs.append(f"%{q}_rec{i}")
+                    cur_qi0, cur_qi1, cur_rec0, cur_rec1 = f"%{qb}_mq0", f"%{qb}_mq1", f"%{qb}_mr0", f"%{qb}_mr1"
+            qis, recs = [cur_qi0, cur_qi1], [cur_rec0, cur_rec1]
             if op.scale_buf:
-                if op.ozaki_unsigned and not is_cplx:
-                    out.append(
-                        f"  %{q}_ps = fadd fast float %{q}_rc0_0, %{q}_rc0_1\n"
-                        f"  %{q}_sumc = call fast float @air.simd_sum.f32(float %{q}_ps) #15\n"
-                        f"  %{q}_l0 = icmp eq i32 {lv}, 0\n  br i1 %{q}_l0, label %{q}_ozst, label %{q}_ozdn\n{q}_ozst:"
-                    )
+                sc_vals = [*rsce_list, *mid_list, *sumc_list] if is_unsigned else rsce_list
+                if len(sc_vals) == 1:
+                    self._emit_store_scale_blk64(sc_vals[0], op.scale_buf, "f32", f"{q}_ozs", out)
+                else:
+                    out.append(f"  %{q}_l0 = icmp eq i32 {lv}, 0\n  br i1 %{q}_l0, label %{q}_ozst, label %{q}_ozdn\n{q}_ozst:")
                     sp_p = self._ptr_as(op.scale_buf, "i32", f"{q}_ozsp", out)
-                    for si_u, fv_u in ((0, f"%{q}_rsce"), (1, mid_v), (2, f"%{q}_sumc")):
+                    for si_u, fv_u in enumerate(sc_vals):
                         out.append(f"  %{q}_su{si_u} = bitcast float {fv_u} to i32\n" + _air_gep_store("i32", f"%{q}_su{si_u}", sp_p, str(si_u), f"%{q}_sp{si_u}", 4, coherent=self.coherent))
                     out.append(f"  br label %{q}_ozdn\n{q}_ozdn:")
-                else:
-                    self._emit_store_scale_blk64(f"%{q}_rsce", op.scale_buf, "f32", f"{q}_ozs", out)
             if is_cplx:
                 # Complex cyclotomic NTT residue encoding across all len(moduli) * active_cp slices.
                 out.append(f"  %{q}_cok = icmp ult i32 {lv}, {k_eff}\n  %{q}_ckc = select i1 %{q}_cok, i32 {lv}, i32 0\n  %{q}_cbase = mul nuw i32 %{q}_ckc, {active_cp}")
@@ -1773,6 +1913,8 @@ class AirSsaBackend:
                     coords_q.append(self._gather_warp_elem(qis[0], qis[1], f"%{q}_cg{t_c}", hi_s, f"{q}_cq{t_c}", out))
                 op_p8 = self._ptr_as(op.out_buf, "i8", f"{q}_ozcp8", out) if not self.coherent else ""
                 op_p16 = self._ptr_as(op.out_buf, "i16", f"{q}_ozcp16", out) if self.coherent else ""
+                carry_u8: str | None = None
+                n_cplx_slices = len(mod_plans) * active_cp
                 for mi_idx, pl in enumerate(mod_plans):
                     mi, half_m = int(pl.modulus), int(pl.half)
                     for r_idx in range(active_cp):
@@ -1789,19 +1931,61 @@ class AirSsaBackend:
                             f"  %{tag_mr}_md = srem i32 %{tag_mr}_sh, {mi}\n  %{tag_mr}_ct = sub nsw i32 %{tag_mr}_md, {half_m}\n"
                             f"  %{tag_mr}_u8 = and i32 %{tag_mr}_ct, 255"
                         )
-                        if self.coherent:
-                            # Pack adjacent lane pair (2k, 2k+1) into coherent i16 store
+                        if self.coherent and (k_eff & 1) == 0:
+                            # Even k_eff: s_base is always even; pack adjacent lane pair (2k, 2k+1) into coherent i16 store.
                             out.append(f"  %{tag_mr}_u8m = select i1 %{q}_cok, i32 %{tag_mr}_u8, i32 0\n  %{tag_mr}_nx_i = or i32 {lv}, 1\n  %{tag_mr}_nx16 = trunc i32 %{tag_mr}_nx_i to i16\n  %{tag_mr}_hi = call i32 @air.simd_shuffle.i32(i32 %{tag_mr}_u8m, i16 %{tag_mr}_nx16) #15")
                             out.append(f"  %{tag_mr}_ev = and i32 {lv}, 1\n  %{tag_mr}_is0 = icmp eq i32 %{tag_mr}_ev, 0\n  %{tag_mr}_wr = and i1 %{q}_cok, %{tag_mr}_is0")
                             pre_c = f"  %{tag_mr}_his = shl nuw i32 %{tag_mr}_hi, 8\n  %{tag_mr}_w32 = or i32 %{tag_mr}_u8m, %{tag_mr}_his\n  %{tag_mr}_w16 = trunc i32 %{tag_mr}_w32 to i16\n  %{tag_mr}_wi = lshr i32 {lv}, 1\n  %{tag_mr}_wi64 = zext i32 %{tag_mr}_wi to i64\n  %{tag_mr}_wo = add nuw i64 %{tag_mr}_wi64, {s_base // 2}"
                             out.append(f"  br i1 %{tag_mr}_wr, label %{tag_mr}_st, label %{tag_mr}_dn\n{tag_mr}_st:\n{pre_c}\n" + _air_gep_store("i16", f"%{tag_mr}_w16", op_p16, f"%{tag_mr}_wo", f"%{tag_mr}_wp", 2, coherent=True) + f"\n  br label %{tag_mr}_dn\n{tag_mr}_dn:")
+                        elif self.coherent:
+                            # Odd k_eff: carry boundary byte across adjacent slices so coherent i16 stores never overlap or truncate s_base // 2.
+                            out.append(f"  %{tag_mr}_u8m = select i1 %{q}_cok, i32 %{tag_mr}_u8, i32 0")
+                            if (s_base & 1) == 0:
+                                if k_eff >= 3:
+                                    out.append(
+                                        f"  %{tag_mr}_nx_i = add nuw i32 {lv}, 1\n  %{tag_mr}_nx16 = trunc i32 %{tag_mr}_nx_i to i16\n"
+                                        f"  %{tag_mr}_hi = call i32 @air.simd_shuffle.i32(i32 %{tag_mr}_u8m, i16 %{tag_mr}_nx16) #15\n"
+                                        f"  %{tag_mr}_ev = and i32 {lv}, 1\n  %{tag_mr}_is0 = icmp eq i32 %{tag_mr}_ev, 0\n"
+                                        f"  %{tag_mr}_lt = icmp ult i32 {lv}, {k_eff - 1}\n  %{tag_mr}_wr = and i1 %{tag_mr}_lt, %{tag_mr}_is0"
+                                    )
+                                    pre_c = f"  %{tag_mr}_his = shl nuw i32 %{tag_mr}_hi, 8\n  %{tag_mr}_w32 = or i32 %{tag_mr}_u8m, %{tag_mr}_his\n  %{tag_mr}_w16 = trunc i32 %{tag_mr}_w32 to i16\n  %{tag_mr}_wi = lshr i32 {lv}, 1\n  %{tag_mr}_wi64 = zext i32 %{tag_mr}_wi to i64\n  %{tag_mr}_wo = add nuw i64 %{tag_mr}_wi64, {s_base // 2}"
+                                    out.append(f"  br i1 %{tag_mr}_wr, label %{tag_mr}_st, label %{tag_mr}_dn\n{tag_mr}_st:\n{pre_c}\n" + _air_gep_store("i16", f"%{tag_mr}_w16", op_p16, f"%{tag_mr}_wo", f"%{tag_mr}_wp", 2, coherent=True) + f"\n  br label %{tag_mr}_dn\n{tag_mr}_dn:")
+                                out.append(f"  %{tag_mr}_car = call i32 @air.simd_shuffle.i32(i32 %{tag_mr}_u8m, i16 {k_eff - 1}) #15")
+                                carry_u8 = f"%{tag_mr}_car"
+                            else:
+                                assert carry_u8 is not None
+                                out.append(
+                                    f"  %{tag_mr}_b0 = call i32 @air.simd_shuffle.i32(i32 %{tag_mr}_u8m, i16 0) #15\n"
+                                    f"  %{tag_mr}_l0 = icmp eq i32 {lv}, 0\n  br i1 %{tag_mr}_l0, label %{tag_mr}_bst, label %{tag_mr}_bdn\n{tag_mr}_bst:\n"
+                                    f"  %{tag_mr}_b0s = shl nuw i32 %{tag_mr}_b0, 8\n  %{tag_mr}_bw32 = or i32 {carry_u8}, %{tag_mr}_b0s\n  %{tag_mr}_bw16 = trunc i32 %{tag_mr}_bw32 to i16\n"
+                                    + _air_gep_store("i16", f"%{tag_mr}_bw16", op_p16, str((s_base - 1) // 2), f"%{tag_mr}_bwp", 2, coherent=True)
+                                    + f"\n  br label %{tag_mr}_bdn\n{tag_mr}_bdn:"
+                                )
+                                carry_u8 = None
+                                if k_eff >= 3:
+                                    out.append(
+                                        f"  %{tag_mr}_nx_i = add nuw i32 {lv}, 1\n  %{tag_mr}_nx16 = trunc i32 %{tag_mr}_nx_i to i16\n"
+                                        f"  %{tag_mr}_hi = call i32 @air.simd_shuffle.i32(i32 %{tag_mr}_u8m, i16 %{tag_mr}_nx16) #15\n"
+                                        f"  %{tag_mr}_od = and i32 {lv}, 1\n  %{tag_mr}_is1 = icmp ne i32 %{tag_mr}_od, 0\n"
+                                        f"  %{tag_mr}_lt = icmp ult i32 {lv}, {k_eff - 1}\n  %{tag_mr}_wr = and i1 %{tag_mr}_lt, %{tag_mr}_is1"
+                                    )
+                                    pre_c = f"  %{tag_mr}_his = shl nuw i32 %{tag_mr}_hi, 8\n  %{tag_mr}_w32 = or i32 %{tag_mr}_u8m, %{tag_mr}_his\n  %{tag_mr}_w16 = trunc i32 %{tag_mr}_w32 to i16\n  %{tag_mr}_wi = lshr i32 {lv}, 1\n  %{tag_mr}_wi64 = zext i32 %{tag_mr}_wi to i64\n  %{tag_mr}_wo = add nuw i64 %{tag_mr}_wi64, {(s_base + 1) // 2}"
+                                    out.append(f"  br i1 %{tag_mr}_wr, label %{tag_mr}_st, label %{tag_mr}_dn\n{tag_mr}_st:\n{pre_c}\n" + _air_gep_store("i16", f"%{tag_mr}_w16", op_p16, f"%{tag_mr}_wo", f"%{tag_mr}_wp", 2, coherent=True) + f"\n  br label %{tag_mr}_dn\n{tag_mr}_dn:")
                         else:
                             pre_c = f"  %{tag_mr}_b8 = trunc i32 %{tag_mr}_ct to i8\n  %{tag_mr}_o64 = add nuw i64 %{p}_lane64, {s_base}"
                             out.append(f"  br i1 %{q}_cok, label %{tag_mr}_st, label %{tag_mr}_dn\n{tag_mr}_st:\n{pre_c}\n" + _air_gep_store("i8", f"%{tag_mr}_b8", op_p8, f"%{tag_mr}_o64", f"%{tag_mr}_wp", 1, coherent=False) + f"\n  br label %{tag_mr}_dn\n{tag_mr}_dn:")
+                if self.coherent and carry_u8 is not None:
+                    out.append(
+                        f"  %{q}_cl0 = icmp eq i32 {lv}, 0\n  br i1 %{q}_cl0, label %{q}_cfst, label %{q}_cfdn\n{q}_cfst:\n"
+                        f"  %{q}_cf16 = trunc i32 {carry_u8} to i16\n"
+                        + _air_gep_store("i16", f"%{q}_cf16", op_p16, str((n_cplx_slices * k_eff) // 2), f"%{q}_cfwp", 2, coherent=True)
+                        + f"\n  br label %{q}_cfdn\n{q}_cfdn:"
+                    )
                 return (recs[0], recs[1])
             op_p8 = self._ptr_as(op.out_buf, "i8", f"{q}_ozop", out) if not self.coherent else ""
             op_p16 = self._ptr_as(op.out_buf, "i16", f"{q}_ozop16", out) if self.coherent else ""
             slice_stride = w_s if is_compact else 64
+            carry_real: str | None = None
             for mi_idx, pl in enumerate(mod_plans):
                 mi, half_m = int(pl.modulus), int(pl.half)
                 s_base = mi_idx * slice_stride
@@ -1822,11 +2006,10 @@ class AirSsaBackend:
                         f"  %{q}_w16_{mi_idx} = trunc i32 %{q}_w32_{mi_idx} to i16\n  %{q}_wi_{mi_idx} = add nuw i64 %{p}_lane64, {s_base // 2}\n"
                         + _air_gep_store("i16", f"%{q}_w16_{mi_idx}", op_p16, f"%{q}_wi_{mi_idx}", f"%{q}_wp_{mi_idx}", 2, coherent=True)
                     )
-                elif self.coherent and is_compact:
-                    n_words_oz = (w_s + 1) // 2
+                elif self.coherent and is_compact and (w_s & 1) == 0:
+                    n_words_oz = w_s // 2
                     out.append(
                         f"  %{q}_ozc0_{mi_idx} = shl nuw i32 {lv}, 1\n  %{q}_ozc1_{mi_idx} = or i32 %{q}_ozc0_{mi_idx}, 1\n"
-                        f"  %{q}_ozi0_{mi_idx} = icmp ult i32 %{q}_ozc0_{mi_idx}, {w_s}\n  %{q}_ozi1_{mi_idx} = icmp ult i32 %{q}_ozc1_{mi_idx}, {w_s}\n"
                         f"  %{q}_ozg0_{mi_idx} = add nuw i32 %{q}_ozc0_{mi_idx}, {lo_s}\n  %{q}_ozg1_{mi_idx} = add nuw i32 %{q}_ozc1_{mi_idx}, {lo_s}"
                     )
                     v0_oz = self._gather_warp_elem(ct_vars[0], ct_vars[1], f"%{q}_ozg0_{mi_idx}", hi_s, f"{q}_ozv0_{mi_idx}", out)
@@ -1840,6 +2023,57 @@ class AirSsaBackend:
                         + _air_gep_store("i16", f"%{q}_ozw16_{mi_idx}", op_p16, f"%{q}_ozwo_{mi_idx}", f"%{q}_ozwp_{mi_idx}", 2, coherent=True)
                         + f"\n  br label %{q}_ozdn_{mi_idx}\n{q}_ozdn_{mi_idx}:"
                     )
+                elif self.coherent and is_compact:
+                    # Odd w_s: carry boundary byte across adjacent modulus slices so coherent i16 stores are contiguous and non-overlapping.
+                    n_full_pairs = (w_s - 1) // 2
+                    if (s_base & 1) == 0:
+                        if n_full_pairs > 0:
+                            out.append(
+                                f"  %{q}_ozc0_{mi_idx} = shl nuw i32 {lv}, 1\n  %{q}_ozc1_{mi_idx} = or i32 %{q}_ozc0_{mi_idx}, 1\n"
+                                f"  %{q}_ozg0_{mi_idx} = add nuw i32 %{q}_ozc0_{mi_idx}, {lo_s}\n  %{q}_ozg1_{mi_idx} = add nuw i32 %{q}_ozc1_{mi_idx}, {lo_s}"
+                            )
+                            v0_oz = self._gather_warp_elem(ct_vars[0], ct_vars[1], f"%{q}_ozg0_{mi_idx}", hi_s, f"{q}_ozv0_{mi_idx}", out)
+                            v1_oz = self._gather_warp_elem(ct_vars[0], ct_vars[1], f"%{q}_ozg1_{mi_idx}", hi_s, f"{q}_ozv1_{mi_idx}", out)
+                            out.append(
+                                f"  %{q}_ozu0_{mi_idx} = and i32 {v0_oz}, 255\n  %{q}_ozu1_{mi_idx} = and i32 {v1_oz}, 255\n"
+                                f"  %{q}_ozu1s_{mi_idx} = shl nuw i32 %{q}_ozu1_{mi_idx}, 8\n  %{q}_ozw32_{mi_idx} = or i32 %{q}_ozu0_{mi_idx}, %{q}_ozu1s_{mi_idx}\n"
+                                f"  %{q}_ozw16_{mi_idx} = trunc i32 %{q}_ozw32_{mi_idx} to i16\n  %{q}_ozwr_{mi_idx} = icmp ult i32 {lv}, {n_full_pairs}\n"
+                                f"  br i1 %{q}_ozwr_{mi_idx}, label %{q}_ozst_{mi_idx}, label %{q}_ozdn_{mi_idx}\n{q}_ozst_{mi_idx}:\n"
+                                f"  %{q}_ozwo_{mi_idx} = add nuw i64 %{p}_lane64, {s_base // 2}\n"
+                                + _air_gep_store("i16", f"%{q}_ozw16_{mi_idx}", op_p16, f"%{q}_ozwo_{mi_idx}", f"%{q}_ozwp_{mi_idx}", 2, coherent=True)
+                                + f"\n  br label %{q}_ozdn_{mi_idx}\n{q}_ozdn_{mi_idx}:"
+                            )
+                        v_last = self._gather_warp_elem(ct_vars[0], ct_vars[1], str(hi_s - 1), hi_s, f"{q}_ozlast_{mi_idx}", out)
+                        out.append(f"  %{q}_ozcar_{mi_idx} = and i32 {v_last}, 255")
+                        carry_real = f"%{q}_ozcar_{mi_idx}"
+                    else:
+                        assert carry_real is not None
+                        v_first = self._gather_warp_elem(ct_vars[0], ct_vars[1], str(lo_s), hi_s, f"{q}_ozfst_{mi_idx}", out)
+                        out.append(
+                            f"  %{q}_ozfu_{mi_idx} = and i32 {v_first}, 255\n  %{q}_ozl0_{mi_idx} = icmp eq i32 {lv}, 0\n"
+                            f"  br i1 %{q}_ozl0_{mi_idx}, label %{q}_ozbst_{mi_idx}, label %{q}_ozbdn_{mi_idx}\n{q}_ozbst_{mi_idx}:\n"
+                            f"  %{q}_ozfs_{mi_idx} = shl nuw i32 %{q}_ozfu_{mi_idx}, 8\n  %{q}_ozbw32_{mi_idx} = or i32 {carry_real}, %{q}_ozfs_{mi_idx}\n"
+                            f"  %{q}_ozbw16_{mi_idx} = trunc i32 %{q}_ozbw32_{mi_idx} to i16\n"
+                            + _air_gep_store("i16", f"%{q}_ozbw16_{mi_idx}", op_p16, str((s_base - 1) // 2), f"%{q}_ozbwp_{mi_idx}", 2, coherent=True)
+                            + f"\n  br label %{q}_ozbdn_{mi_idx}\n{q}_ozbdn_{mi_idx}:"
+                        )
+                        carry_real = None
+                        if n_full_pairs > 0:
+                            out.append(
+                                f"  %{q}_ozc0_{mi_idx} = shl nuw i32 {lv}, 1\n"
+                                f"  %{q}_ozg0_{mi_idx} = add nuw i32 %{q}_ozc0_{mi_idx}, {lo_s + 1}\n  %{q}_ozg1_{mi_idx} = add nuw i32 %{q}_ozc0_{mi_idx}, {lo_s + 2}"
+                            )
+                            v0_oz = self._gather_warp_elem(ct_vars[0], ct_vars[1], f"%{q}_ozg0_{mi_idx}", hi_s, f"{q}_ozv0_{mi_idx}", out)
+                            v1_oz = self._gather_warp_elem(ct_vars[0], ct_vars[1], f"%{q}_ozg1_{mi_idx}", hi_s, f"{q}_ozv1_{mi_idx}", out)
+                            out.append(
+                                f"  %{q}_ozu0_{mi_idx} = and i32 {v0_oz}, 255\n  %{q}_ozu1_{mi_idx} = and i32 {v1_oz}, 255\n"
+                                f"  %{q}_ozu1s_{mi_idx} = shl nuw i32 %{q}_ozu1_{mi_idx}, 8\n  %{q}_ozw32_{mi_idx} = or i32 %{q}_ozu0_{mi_idx}, %{q}_ozu1s_{mi_idx}\n"
+                                f"  %{q}_ozw16_{mi_idx} = trunc i32 %{q}_ozw32_{mi_idx} to i16\n  %{q}_ozwr_{mi_idx} = icmp ult i32 {lv}, {n_full_pairs}\n"
+                                f"  br i1 %{q}_ozwr_{mi_idx}, label %{q}_ozst_{mi_idx}, label %{q}_ozdn_{mi_idx}\n{q}_ozst_{mi_idx}:\n"
+                                f"  %{q}_ozwo_{mi_idx} = add nuw i64 %{p}_lane64, {(s_base + 1) // 2}\n"
+                                + _air_gep_store("i16", f"%{q}_ozw16_{mi_idx}", op_p16, f"%{q}_ozwo_{mi_idx}", f"%{q}_ozwp_{mi_idx}", 2, coherent=True)
+                                + f"\n  br label %{q}_ozdn_{mi_idx}\n{q}_ozdn_{mi_idx}:"
+                            )
                 else:
                     for ei_k, (ct_v, ev_k, l64_k) in enumerate(((ct_vars[0], f"%{p}_lane2", f"%{p}_lane2_64"), (ct_vars[1], f"%{p}_lane2_1", f"%{p}_lane2_1_64"))):
                         out.append(f"  %{q}_b8_{mi_idx}_{ei_k} = trunc i32 {ct_v} to i8")
@@ -1855,6 +2089,13 @@ class AirSsaBackend:
                                 f"  %{q}_oi_{mi_idx}_{ei_k} = add nuw i64 {l64_k}, {s_base}\n"
                                 + _air_gep_store("i8", f"%{q}_b8_{mi_idx}_{ei_k}", op_p8, f"%{q}_oi_{mi_idx}_{ei_k}", f"%{q}_wp_{mi_idx}_{ei_k}", 1, coherent=False)
                             )
+            if self.coherent and is_compact and carry_real is not None:
+                out.append(
+                    f"  %{q}_rl0 = icmp eq i32 {lv}, 0\n  br i1 %{q}_rl0, label %{q}_rfst, label %{q}_rfdn\n{q}_rfst:\n"
+                    f"  %{q}_rf16 = trunc i32 {carry_real} to i16\n"
+                    + _air_gep_store("i16", f"%{q}_rf16", op_p16, str((len(mod_plans) * w_s) // 2), f"%{q}_rfwp", 2, coherent=True)
+                    + f"\n  br label %{q}_rfdn\n{q}_rfdn:"
+                )
             return (recs[0], recs[1])
         if ak in ("INT8", "INT6", "INT4", "MIXED_RADIX_I8"):
             qmax, mask_bits, bias_add = _sym_int_quant_params(ak, int(op.bias))
@@ -2252,27 +2493,38 @@ class CudaBackend:
     def apply_scale(self, op: ScaleApplyOp, src: tuple[str, str], q: str, out: list[str]) -> tuple[str, str]:
         sa, sb, va, vb = src[0], src[1], f"{q}_a", f"{q}_b"
         if self.is_i8: return (sa, sb)
-        if op.block_size in (16, 32) and 0 < int(op.stratum_width) < 64:
+        is_compact_sub = op.block_size in (16, 32) and 0 < int(op.stratum_width) < 64
+        if is_compact_sub:
             n_sub = max(1, (int(op.stratum_width) + op.block_size - 1) // op.block_size)
             sh_s = 4 if op.block_size == 16 else 5
-            idx = f"min({n_sub - 1}u, ((lane * 2u >= {int(op.lane_offset)}u) ? ((lane * 2u - {int(op.lane_offset)}u) >> {sh_s}u) : 0u))"
+            idx0 = f"min({n_sub - 1}u, ((lane * 2u >= {int(op.lane_offset)}u) ? ((lane * 2u - {int(op.lane_offset)}u) >> {sh_s}u) : 0u))"
+            idx1 = f"min({n_sub - 1}u, ((lane * 2u + 1u >= {int(op.lane_offset)}u) ? ((lane * 2u + 1u - {int(op.lane_offset)}u) >> {sh_s}u) : 0u))"
         else:
-            idx = "lane >> 3u" if op.block_size == 16 else ("lane >> 4u" if op.block_size == 32 else "0u")
-        sc, zp = "1.0f", None
+            idx0 = idx1 = "lane >> 3u" if op.block_size == 16 else ("lane >> 4u" if op.block_size == 32 else "0u")
+        sc0, sc1, zp = "1.0f", "1.0f", None
         if op.scale_buf and op.scale_fmt != "none":
             if op.scale_fmt == "fp16_zp":
                 out.append(f"    float {q}_sc = {self._f16_ld(op.scale_buf, '0')}, {q}_zp = {self._f16_ld(op.scale_buf, '1')};")
-                sc, zp = f"{q}_sc", f"{q}_zp"
-            elif op.scale_fmt == "fp16": out.append(f"    float {q}_sc = {self._f16_ld(op.scale_buf, idx)};"); sc = f"{q}_sc"
-            elif op.scale_fmt == "e8m0": out.append(f"    float {q}_sc = __uint_as_float(((uint32_t){op.scale_buf}[{idx}]) << 23u);"); sc = f"{q}_sc"
-            elif op.scale_fmt == "e4m3": out.append(f"    float {q}_sc = fp8_e4m3_to_f32((uint8_t){op.scale_buf}[{idx}]);"); sc = f"{q}_sc"
-            else: out.append(f"    float {q}_sc = {op.scale_buf}[{idx}];"); sc = f"{q}_sc"
+                sc0 = sc1 = f"{q}_sc"; zp = f"{q}_zp"
+            elif is_compact_sub:
+                def _ld_sc(ix: str) -> str:
+                    if op.scale_fmt == "fp16": return self._f16_ld(op.scale_buf or "", ix)
+                    if op.scale_fmt == "e8m0": return f"__uint_as_float(((uint32_t){op.scale_buf}[{ix}]) << 23u)"
+                    if op.scale_fmt == "e4m3": return f"fp8_e4m3_to_f32((uint8_t){op.scale_buf}[{ix}])"
+                    return f"{op.scale_buf}[{ix}]"
+                out.append(f"    float {q}_sc0 = {_ld_sc(idx0)}, {q}_sc1 = {_ld_sc(idx1)};")
+                sc0, sc1 = f"{q}_sc0", f"{q}_sc1"
+            elif op.scale_fmt == "fp16": out.append(f"    float {q}_sc = {self._f16_ld(op.scale_buf, idx0)};"); sc0 = sc1 = f"{q}_sc"
+            elif op.scale_fmt == "e8m0": out.append(f"    float {q}_sc = __uint_as_float(((uint32_t){op.scale_buf}[{idx0}]) << 23u);"); sc0 = sc1 = f"{q}_sc"
+            elif op.scale_fmt == "e4m3": out.append(f"    float {q}_sc = fp8_e4m3_to_f32((uint8_t){op.scale_buf}[{idx0}]);"); sc0 = sc1 = f"{q}_sc"
+            else: out.append(f"    float {q}_sc = {op.scale_buf}[{idx0}];"); sc0 = sc1 = f"{q}_sc"
         if op.row_scale_buf and op.global_scale_mode != "none":
-            sc = f"({sc} * {op.row_scale_buf}[0])" if sc != "1.0f" else f"{op.row_scale_buf}[0]"
+            sc0 = f"({sc0} * {op.row_scale_buf}[0])" if sc0 != "1.0f" else f"{op.row_scale_buf}[0]"
+            sc1 = f"({sc1} * {op.row_scale_buf}[0])" if sc1 != "1.0f" else f"{op.row_scale_buf}[0]"
         if zp is not None:
-            out.append(f"    float {va} = fmaf({sa}, {sc}, {zp}), {vb} = fmaf({sb}, {sc}, {zp});")
+            out.append(f"    float {va} = fmaf({sa}, {sc0}, {zp}), {vb} = fmaf({sb}, {sc1}, {zp});")
         else:
-            out.append(f"    float {va} = {sa} * {sc}, {vb} = {sb} * {sc};")
+            out.append(f"    float {va} = {sa} * {sc0}, {vb} = {sb} * {sc1};")
         return (va, vb)
 
     def apply_diag(self, op: DiagonalGaugeOp, src: tuple[str, str], p: str, q: str, out: list[str]) -> tuple[str, str]:
@@ -2294,9 +2546,38 @@ class CudaBackend:
         if op.kind not in ("fwht64", "ifwht64", "rad_fwht64", "rad_ifwht64"): return src
         fa, fb = (f"{va}_f", f"{vb}_f") if self.is_i8 else (va, vb)
         out.append(f"    float {fa} = static_cast<float>({sa}), {fb} = static_cast<float>({sb});")
-        if op.apply_pre_sign and m: out.append(f"    sm120_rad_sign_flip_pair({fa}, {fb}, {m}ULL, lane);")
-        out.append(f"    fwht64_warp_pair({fa}, {fb}, lane);")
-        if op.apply_post_sign and m: out.append(f"    sm120_rad_sign_flip_pair({fa}, {fb}, {m}ULL, lane);")
+        w_s, lo_s = int(op.stratum_width), int(op.lane_offset)
+        if 0 < w_s < 64:
+            if (w_s & (w_s - 1)) != 0 or w_s < 2:
+                raise ValueError(f"OrthoTransformOp compact stratum width must be a power of two in [2, 32], got {w_s}")
+            hi_s = lo_s + w_s
+            inv_sq = 1.0 / math.sqrt(float(w_s))
+            lines = [
+                f"    {{ uint32_t _g = (lane < {w_s}u) ? ({lo_s}u + lane) : 0u;",
+                f"      float _ga = __shfl_sync(0xFFFFFFFFu, {fa}, (int)(_g >> 1u));",
+                f"      float _gb = __shfl_sync(0xFFFFFFFFu, {fb}, (int)(_g >> 1u));",
+                f"      float _v = (lane < {w_s}u) ? ((_g & 1u) ? _gb : _ga) : 0.0f;",
+            ]
+            if op.apply_pre_sign and m:
+                lines.append(f"      if (({m}ULL >> lane) & 1ULL) _v = -_v;")
+            mask = 1
+            while mask < w_s:
+                lines.append(f"      {{ float _p = {self._shfl('_v', mask)}; _v = (lane & {mask}u) ? (_p - _v) : (_v + _p); }}")
+                mask <<= 1
+            lines.append(f"      _v *= {inv_sq:.9e}f;")
+            if op.apply_post_sign and m:
+                lines.append(f"      if (({m}ULL >> lane) & 1ULL) _v = -_v;")
+            lines.append(
+                f"      bool _in0 = (lane * 2u >= {lo_s}u && lane * 2u < {hi_s}u), _in1 = (lane * 2u + 1u >= {lo_s}u && lane * 2u + 1u < {hi_s}u);\n"
+                f"      float _o0 = __shfl_sync(0xFFFFFFFFu, _v, (int)(_in0 ? (lane * 2u - {lo_s}u) : 0u));\n"
+                f"      float _o1 = __shfl_sync(0xFFFFFFFFu, _v, (int)(_in1 ? (lane * 2u + 1u - {lo_s}u) : 0u));\n"
+                f"      if (_in0) {fa} = _o0; if (_in1) {fb} = _o1; }}"
+            )
+            out.append("\n".join(lines))
+        else:
+            if op.apply_pre_sign and m: out.append(f"    sm120_rad_sign_flip_pair({fa}, {fb}, {m}ULL, lane);")
+            out.append(f"    fwht64_warp_pair({fa}, {fb}, lane);")
+            if op.apply_post_sign and m: out.append(f"    sm120_rad_sign_flip_pair({fa}, {fb}, {m}ULL, lane);")
         if self.is_i8:
             out.append(f"    int8_t {va} = static_cast<int8_t>(max(-127, min(127, __float2int_rn({fa})))), {vb} = static_cast<int8_t>(max(-127, min(127, __float2int_rn({fb}))));")
         return (va, vb)
@@ -2447,52 +2728,54 @@ class CudaBackend:
                     + _c_store_nib(f"{q}_c0", f"{q}_c1")
                 )
         elif ak == "OZAKI_CRT_I8":
-            from .ozaki_cyclotomic import build_ozaki_modulus_plans, ozaki_safe_mantissa_qmax
+            from .ozaki_cyclotomic import build_ozaki_modulus_plans, ozaki_effective_block_size, ozaki_safe_mantissa_qmax
             moduli = op.ozaki_moduli or (251, 241, 239)
             w_eff = w_s if is_compact else 64
             is_cplx = bool(op.ozaki_is_complex and int(op.ozaki_phase_bits) > 1)
             active_cp = (1 << max(0, int(op.ozaki_phase_bits) - 1)) if is_cplx else 1
             k_eff = max(1, w_eff // active_cp) if is_cplx else w_eff
-            m_prod, mod_plans = build_ozaki_modulus_plans(moduli, phase_bits=max(1, int(op.ozaki_phase_bits)), active_channels=active_cp, k_dim=k_eff)
+            eff_bk = ozaki_effective_block_size(k_eff, int(op.block_size))
+            n_oz_blks = max(1, k_eff // eff_bk)
+            m_prod, mod_plans = build_ozaki_modulus_plans(moduli, phase_bits=max(1, int(op.ozaki_phase_bits)), active_channels=active_cp, k_dim=eff_bk)
             sqrt_m = math.sqrt(float(m_prod))
-            q_max = float(ozaki_safe_mantissa_qmax(m_prod, k_eff, int(op.ozaki_mantissa_bits), active_channels=active_cp))
-            if op.ozaki_unsigned and not is_cplx:
-                inv_w = 1.0 / float(max(1, w_eff))
-                if is_compact:
-                    out.append(
-                        f"    bool {q}_in0 = (lane * 2u >= {lo_s}u && lane * 2u < {hi_s}u), {q}_in1 = (lane * 2u + 1u >= {lo_s}u && lane * 2u + 1u < {hi_s}u);\n"
-                        f"    float {q}_ms = ({q}_in0 ? {sa} : 0.0f) + ({q}_in1 ? {sb} : 0.0f);\n"
-                        + "".join(f"    {q}_ms += {self._shfl(f'{q}_ms', m)};\n" for m in (16, 8, 4, 2, 1))
-                        + f"    float {q}_mid = {q}_ms * ({inv_w:.9e}f);\n"
-                        f"    float {q}_ca = {q}_in0 ? ({sa} - {q}_mid) : 0.0f, {q}_cb = {q}_in1 ? ({sb} - {q}_mid) : 0.0f;"
+            q_max = float(ozaki_safe_mantissa_qmax(m_prod, eff_bk, int(op.ozaki_mantissa_bits), active_channels=active_cp))
+            is_unsigned = bool(op.ozaki_unsigned and not is_cplx)
+            inv_bk = 1.0 / float(max(1, eff_bk))
+            real_stride = eff_bk * active_cp if is_cplx else eff_bk
+            out.append(f"    int32_t {q}_qi0 = 0, {q}_qi1 = 0; float {va} = 0.0f, {vb} = 0.0f;")
+            for bi in range(n_oz_blks):
+                b_lo = lo_s + bi * real_stride
+                b_hi = min(hi_s, b_lo + real_stride)
+                need_mask = is_compact or (n_oz_blks > 1)
+                blk_lines = [f"    {{ bool _in0 = {'(lane * 2u >= ' + str(b_lo) + 'u && lane * 2u < ' + str(b_hi) + 'u)' if need_mask else 'true'}, _in1 = {'(lane * 2u + 1u >= ' + str(b_lo) + 'u && lane * 2u + 1u < ' + str(b_hi) + 'u)' if need_mask else 'true'};"]
+                if is_unsigned:
+                    blk_lines.append(
+                        f"      float _ms = (_in0 ? {sa} : 0.0f) + (_in1 ? {sb} : 0.0f);\n"
+                        + "".join(f"      _ms += {self._shfl('_ms', m)};\n" for m in (16, 8, 4, 2, 1))
+                        + f"      float _mid = _ms * ({inv_bk:.9e}f), _ca = _in0 ? ({sa} - _mid) : 0.0f, _cb = _in1 ? ({sb} - _mid) : 0.0f;"
                     )
                 else:
-                    out.append(
-                        f"    float {q}_ms = {sa} + {sb};\n"
-                        + "".join(f"    {q}_ms += {self._shfl(f'{q}_ms', m)};\n" for m in (16, 8, 4, 2, 1))
-                        + f"    float {q}_mid = {q}_ms * ({inv_w:.9e}f), {q}_ca = {sa} - {q}_mid, {q}_cb = {sb} - {q}_mid;"
-                    )
-                ca_e, cb_e, mid_e = f"{q}_ca", f"{q}_cb", f"{q}_mid"
-            else:
-                ca_e, cb_e, mid_e = sa, sb, "0.0f"
-            out.append(
-                f"    float {q}_bm = fmaxf(warp_reduce_max(fmaxf(fabsf({ca_e}), fabsf({cb_e}))), 1e-12f);\n"
-                f"    float {q}_rsc = {q}_bm * ({1.0 / q_max:.9e}f), {q}_inv = {q_max:.9e}f / {q}_bm, {q}_rsce = {q}_rsc * {sqrt_m:.9e}f;\n"
-                f"    float {q}_r0 = rintf(fminf({q_max:.9e}f, fmaxf({-q_max:.9e}f, {ca_e} * {q}_inv)));\n"
-                f"    float {q}_r1 = rintf(fminf({q_max:.9e}f, fmaxf({-q_max:.9e}f, {cb_e} * {q}_inv)));\n"
-                f"    int32_t {q}_qi0 = (int32_t){q}_r0, {q}_qi1 = (int32_t){q}_r1;\n"
-                f"    float {q}_rc0 = {q}_r0 * {q}_rsc, {q}_rc1 = {q}_r1 * {q}_rsc;\n"
-                f"    float {va} = {q}_rc0 + {mid_e}, {vb} = {q}_rc1 + {mid_e};"
-            )
-            if op.scale_buf:
-                if op.ozaki_unsigned and not is_cplx:
-                    out.append(
-                        f"    float {q}_sumc = {q}_rc0 + {q}_rc1;\n"
-                        + "".join(f"    {q}_sumc += {self._shfl(f'{q}_sumc', m)};\n" for m in (16, 8, 4, 2, 1))
-                        + f"    if (lane == 0u) {{ {op.scale_buf}[0] = {q}_rsce; {op.scale_buf}[1] = {mid_e}; {op.scale_buf}[2] = {q}_sumc; }}"
-                    )
-                else:
-                    out.append(f"    if (lane == 0u) {{ {op.scale_buf}[0] = {q}_rsce; }}")
+                    blk_lines.append(f"      float _mid = 0.0f, _ca = _in0 ? {sa} : 0.0f, _cb = _in1 ? {sb} : 0.0f;")
+                blk_lines.append(
+                    f"      float _bm = fmaxf(warp_reduce_max(fmaxf(fabsf(_ca), fabsf(_cb))), 1e-12f);\n"
+                    f"      float _rsc = _bm * ({1.0 / q_max:.9e}f), _inv = {q_max:.9e}f / _bm, _rsce = _rsc * {sqrt_m:.9e}f;\n"
+                    f"      float _r0 = rintf(fminf({q_max:.9e}f, fmaxf({-q_max:.9e}f, _ca * _inv)));\n"
+                    f"      float _r1 = rintf(fminf({q_max:.9e}f, fmaxf({-q_max:.9e}f, _cb * _inv)));\n"
+                    f"      float _rc0 = _r0 * _rsc, _rc1 = _r1 * _rsc;\n"
+                    f"      if (_in0) {{ {q}_qi0 = (int32_t)_r0; {va} = _rc0 + _mid; }}\n"
+                    f"      if (_in1) {{ {q}_qi1 = (int32_t)_r1; {vb} = _rc1 + _mid; }}"
+                )
+                if op.scale_buf:
+                    if is_unsigned:
+                        blk_lines.append(
+                            "      float _sumc = _rc0 + _rc1;\n"
+                            + "".join(f"      _sumc += {self._shfl('_sumc', m)};\n" for m in (16, 8, 4, 2, 1))
+                            + f"      if (lane == 0u) {{ {op.scale_buf}[{bi}] = _rsce; {op.scale_buf}[{n_oz_blks + bi}] = _mid; {op.scale_buf}[{2 * n_oz_blks + bi}] = _sumc; }}"
+                        )
+                    else:
+                        blk_lines.append(f"      if (lane == 0u) {{ {op.scale_buf}[{bi}] = _rsce; }}")
+                blk_lines.append("    }")
+                out.append("\n".join(blk_lines))
             if is_cplx:
                 out.append(
                     f"    {{ auto _{q}_cq = [&](uint32_t _g) -> int32_t {{\n"

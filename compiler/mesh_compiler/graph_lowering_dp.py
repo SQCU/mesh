@@ -120,16 +120,21 @@ def _iter_codec_children(core: CodecExpr) -> tuple[CodecExpr, ...]:
 
 
 def _iter_codec_leaves(expr: CodecExpr) -> tuple[CodecExpr, ...]:
-    """Recursively collect every leaf ``CodecExpr`` across arbitrary composite nesting."""
+    """Recursively collect every leaf ``CodecExpr`` across arbitrary composite nesting (cycle-safe)."""
     out: list[CodecExpr] = []
-    stack: list[CodecExpr] = [expr]
+    stack: list[tuple[CodecExpr, frozenset[int]]] = [(expr, frozenset())]
     while stack:
-        cur = stack.pop()
+        cur, ancestors = stack.pop()
+        cid = id(cur)
+        if cid in ancestors:
+            continue
+        next_anc = ancestors | {cid}
         children = _iter_codec_children(cur)
         if not children:
             out.append(cur)
         else:
-            stack.extend(reversed(children))
+            for ch in reversed(children):
+                stack.append((ch, next_anc))
     return tuple(out)
 
 
@@ -146,16 +151,28 @@ def _sub_codec(core: CodecExpr, *, widest_stratum: bool = True) -> CodecExpr | N
     return core.hot if isinstance(core, KVCacheCodec) else None
 
 
+def _is_zero_leaf(lf: CodecExpr) -> bool:
+    return lf == ATOM_ZERO or (isinstance(lf, CodecAtom) and lf.kind == AtomKind.ZERO)
+
+
 def _codec_leaf(expr: CodecExpr) -> CodecExpr:
-    """Recursively descend through arbitrary composite nesting to the primary leaf codec."""
+    """Recursively descend through arbitrary composite nesting to the primary live leaf codec."""
+    seen_ids: set[int] = {id(expr)}
     cur = expr.unwrap_transforms().core
-    seen_ids: set[int] = {id(cur)}
+    seen_ids.add(id(cur))
     while (sub := _sub_codec(cur, widest_stratum=True)) is not None:
+        if id(sub) in seen_ids:
+            break
+        seen_ids.add(id(sub))
         nxt = sub.unwrap_transforms().core
-        if id(nxt) in seen_ids:
+        if nxt is not sub and id(nxt) in seen_ids:
             break
         seen_ids.add(id(nxt))
         cur = nxt
+    if _is_zero_leaf(cur):
+        live = next((lf for lf in _iter_codec_leaves(expr) if not _is_zero_leaf(lf)), None)
+        if live is not None:
+            return live
     return cur
 
 
@@ -163,22 +180,26 @@ def _is_zero_codec_expr(codec: CodecExpr | None, *, is_zero_flag: bool = False) 
     if is_zero_flag or codec == ATOM_ZERO: return True
     if codec is None: return False
     leaves = _iter_codec_leaves(codec)
-    return bool(leaves) and all(lf == ATOM_ZERO or (isinstance(lf, CodecAtom) and lf.kind == AtomKind.ZERO) for lf in leaves)
+    return bool(leaves) and all(_is_zero_leaf(lf) for lf in leaves)
 
 
 def _codec_basis_and_gauge(codec: CodecExpr) -> tuple[OrthoBasis, bool, bool]:
     bases: list[OrthoBasis] = []
     unfolded_diag = False
-    stack: list[CodecExpr] = [codec]
+    stack: list[tuple[CodecExpr, frozenset[int]]] = [(codec, frozenset())]
     while stack:
-        cur = stack.pop()
+        cur, ancestors = stack.pop()
+        if id(cur) in ancestors:
+            continue
+        next_anc = ancestors | {id(cur)}
         unw = cur.unwrap_transforms()
         bases.extend(unw.ortho_bases)
         if any(not g.folded_into_norm for g in unw.gauges):
             unfolded_diag = True
-        children = _iter_codec_children(unw.core)
-        if children:
-            stack.extend(reversed(children))
+        if unw.core is cur or id(unw.core) not in next_anc:
+            core_anc = next_anc | {id(unw.core)}
+            for ch in reversed(_iter_codec_children(unw.core)):
+                stack.append((ch, core_anc))
     had_basis = next((b for b in bases if b == RAD_FWHT64_BASIS or b.is_hadamard), None)
     return (had_basis or IDENTITY_BASIS), (had_basis is not None), unfolded_diag
 
@@ -331,28 +352,20 @@ class PhysicalEdgeRepr:
         def _collect_bases_and_gauges(expr: Any) -> tuple[list[Any], list[Any]]:
             bases_out: list[Any] = []
             gauges_out: list[Any] = []
-            if not isinstance(expr, CodecExpr):
-                return bases_out, gauges_out
-            unw = expr.unwrap_transforms()
-            bases_out.extend(unw.ortho_bases)
-            gauges_out.extend(unw.gauges)
-            core = unw.core
-            if isinstance(core, BlockSplitSum):
-                for bs in core.strata:
-                    b_sub, g_sub = _collect_bases_and_gauges(bs.codec)
-                    bases_out.extend(b_sub); gauges_out.extend(g_sub)
-            elif isinstance(core, SparseOutlierSplit):
-                for sub_c in (core.bulk, core.outlier):
-                    b_sub, g_sub = _collect_bases_and_gauges(sub_c)
-                    bases_out.extend(b_sub); gauges_out.extend(g_sub)
-            elif isinstance(core, SubspaceSplitSum):
-                for sub_c in (core.subspace, core.complement):
-                    b_sub, g_sub = _collect_bases_and_gauges(sub_c)
-                    bases_out.extend(b_sub); gauges_out.extend(g_sub)
-            elif isinstance(core, ResidualCode):
-                for sub_c in (core.base, core.residual):
-                    b_sub, g_sub = _collect_bases_and_gauges(sub_c)
-                    bases_out.extend(b_sub); gauges_out.extend(g_sub)
+            stack_bg: list[tuple[Any, frozenset[int]]] = [(expr, frozenset())]
+            while stack_bg:
+                cur_bg, anc_bg = stack_bg.pop()
+                if not isinstance(cur_bg, CodecExpr) or id(cur_bg) in anc_bg:
+                    continue
+                next_anc = anc_bg | {id(cur_bg)}
+                unw = cur_bg.unwrap_transforms()
+                bases_out.extend(unw.ortho_bases)
+                gauges_out.extend(unw.gauges)
+                core = unw.core
+                if core is cur_bg or id(core) not in next_anc:
+                    core_anc = next_anc | {id(core)}
+                    for ch in reversed(_iter_codec_children(core)):
+                        stack_bg.append((ch, core_anc))
             return bases_out, gauges_out
 
         all_bases, all_gauges = _collect_bases_and_gauges(codec)
@@ -1783,9 +1796,11 @@ def _compute_edge_nbytes(num_elems: int, state: PhysicalEdgeRepr) -> int:
     n = max(0, int(num_elems))
     if n == 0 or state.is_zero or state.bytes_per_elem <= 0.0: return 0
     if state.index_dtype == "i64": return n * 8
-    if state.index_dtype in ("i32", "u32") or state.is_f32: return n * 4
+    if state.index_dtype in ("i32", "u32"): return n * 4
     if state.is_radix_packed: return _align_up_256(n)
     core = state.codec.unwrap_transforms().core
+    if state.is_f32 and isinstance(core, CodecAtom) and core.kind == AtomKind.FP32:
+        return n * 4
     if state.is_bf16 and isinstance(core, CodecAtom) and core.kind == AtomKind.BF16:
         return n * 2
     from .codec_micro_ir import codec_page_layout
@@ -1794,7 +1809,7 @@ def _compute_edge_nbytes(num_elems: int, state: PhysicalEdgeRepr) -> int:
         return _align_up_256(n)
     lay = codec_page_layout(state.codec)
     # Exact unpacked codomain floor for runtime seam/compute kernels (e.g. ATOM_INT6 stored in unpacked i8 slots).
-    unpacked_min = (n * 2) if state.is_bf16 else (n if (state.is_i8 or state.is_fp8) else 0)
+    unpacked_min = (n * 4) if state.is_f32 else ((n * 2) if state.is_bf16 else (n if (state.is_i8 or state.is_fp8) else 0))
     if lay.stream_specs:
         n_blks = max(1, (n + 63) // 64)
         bpp = max(1, int(lay.blocks_per_page))
@@ -3322,9 +3337,16 @@ def compile_to_solved_tile_graph(
         # Derive any additional composite CodecMicroProgram BufferSpec sideband streams (e.g. sparse_idx, sparse_val, global_scale, prefixed rscale/scale).
         st_core = st.codec.unwrap_transforms().core
         if isinstance(st_core, (BlockSplitSum, ResidualCode, SubspaceSplitSum, SparseOutlierSplit, RecurrentCarryCodec, KVCacheCodec)):
-            from .codec_micro_ir import lower_codec_expr
+            from .codec_micro_ir import QuantEncodeOp, lower_codec_expr
+            from .ozaki_cyclotomic import ozaki_scale_elements
             enc_micro = lower_codec_expr(st.codec, direction="encode", skip_fwht=True)
-            n_blks_tot = max(1, (int(el) + 63) // 64)
+            s_cols = max(1, int(sh[-1])) if sh else max(1, int(el))
+            n_blks_2d = (s_rows * max(1, (s_cols + 63) // 64)) if len(sh) >= 2 else max(1, (int(el) + 63) // 64)
+            oz_scale_ops = {
+                op.scale_buf: op
+                for op in enc_micro.ops
+                if isinstance(op, QuantEncodeOp) and op.atom_kind == "OZAKI_CRT_I8" and op.scale_buf
+            }
             for bsp in enc_micro.outputs:
                 if bsp.role in ("output", "payload") or bsp.is_scalar:
                     continue
@@ -3340,7 +3362,12 @@ def compile_to_solved_tile_graph(
                     continue
                 sb_map[sb_key] = se_nm
                 eb_sp = 4 if bsp.dtype in ("f32", "u32", "i32") else (2 if bsp.dtype in ("f16", "bf16", "u16") else 1)
-                sp_el = 1 if bsp.role == "global_scale" else max(1, (n_blks_tot * max(1, int(bsp.block_bytes)) + eb_sp - 1) // eb_sp)
+                if bsp.name in oz_scale_ops:
+                    oz_op = oz_scale_ops[bsp.name]
+                    k_oz = max(1, s_cols // (1 << max(0, int(oz_op.ozaki_phase_bits) - 1))) if (oz_op.ozaki_is_complex and int(oz_op.ozaki_phase_bits) > 1) else s_cols
+                    sp_el = ozaki_scale_elements(s_rows, k_oz, int(oz_op.block_size), bool(oz_op.ozaki_unsigned and not oz_op.ozaki_is_complex))
+                else:
+                    sp_el = 1 if bsp.role == "global_scale" else max(1, (n_blks_2d * max(1, int(bsp.block_bytes)) + eb_sp - 1) // eb_sp)
                 sp_st = STD_F32_STATE if eb_sp == 4 else (STD_BF16_STATE if eb_sp == 2 else PhysicalEdgeRepr.from_codec(ATOM_INT8, row_scaled=False))
                 _reg_edge(se_nm, (sp_el,), sp_el, sp_st, prod_id, pus)
                 extra_outs.append(se_nm)

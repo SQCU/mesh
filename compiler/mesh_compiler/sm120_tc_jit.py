@@ -823,7 +823,7 @@ def _emit_unified_tc_gemm(
             features=["cp.async.s8_pipelined", "ldmatrix.m8n8.x4", swz_tag, "mma.sync.m16n8k32.s8", f"ozaki3:p{oz.phase_bits}:m{len(mods)}:bk{eff_oz_bk}", *ep_feats],
             stage_role="tc_ozaki3_s8_gemm", output_param_names=("O",), weight_param_names=("W_data", "SW"),
             launch_bounds=threads, launch_grid=lgrid,
-            ptr_bindings=(("A", "in_edge", "0"), ("SA", "act_scale", "act_scale_edge"), ("W_data", "weight_stream", "data"), ("SW", "weight_stream", "rscale"), ("O", "out_edge", "0"), *ep_ptr_binds),
+            ptr_bindings=(("A", "in_edge", "0"), ("SA", "act_sideband", "row_scale"), ("W_data", "weight_stream", "data"), ("SW", "weight_stream", "rscale"), ("O", "out_edge", "0"), *ep_ptr_binds),
         )
 
     # Mode B: Single or multi-stratum MixedRadix s8 (+ optional BF16/NVFP4 aux K-strata)
@@ -887,10 +887,10 @@ def _emit_unified_tc_gemm(
         aux_binds: list[tuple[str, str, str]] = []
         if has_aux_bf16:
             aux_params.append(("const uint16_t* __restrict__ A_hi", "A_hi", "ptr"))
-            aux_binds.append(("A_hi", "act_scale", "act_hi_edge"))
+            aux_binds.append(("A_hi", "act_sideband", "hi_data"))
         if has_aux_nv4:
             aux_params.extend([("const uint8_t* __restrict__ A_nv4_data", "A_nv4_data", "ptr"), ("const uint8_t* __restrict__ A_nv4_scale", "A_nv4_scale", "ptr")])
-            aux_binds.extend([("A_nv4_data", "act_scale", "act_nv4_data"), ("A_nv4_scale", "act_scale", "act_nv4_scale")])
+            aux_binds.extend([("A_nv4_data", "act_sideband", "act_nv4_data"), ("A_nv4_scale", "act_sideband", "act_nv4_scale")])
         for _ak0, _akl, akind, asym, apfx in all_aux:
             if akind == "bf16":
                 aux_params.append((f"const uint16_t* __restrict__ {asym}", asym, "ptr"))
@@ -1029,7 +1029,7 @@ def _emit_unified_tc_gemm(
             features=["cp.async.s8_pipelined", "ldmatrix.m8n8.x4", swz_tag, "mma.sync.m16n8k32.s8", "int_barrett_radix_extract", f"mixed_radix_{ra}x{rw}", f"base_a={ba}", f"base_w={bw}", f"k_window={kw}", *([f"mr_strata={len(eff_mr_strata)}"] if multi_mr else []), *([f"aux_strata={len(aux_strata)}"] if aux_strata else []), *(["mma.sync.m16n8k16.bf16"] if has_aux_bf16 else []), *(["mma.sync.m16n8k64.nvfp4", "cp.async.nvfp4_2stage"] if has_aux_nv4 else []), *ep_feats],
             stage_role="tc_splitk_s1" if eff_sk > 1 else "tc_mixed_radix_s8_gemm", output_param_names=("O",), weight_param_names=w_pnames_mr,
             launch_bounds=threads, launch_grid=lgrid,
-            ptr_bindings=(("A", "in_edge", "0"), ("SA", "act_scale", "act_scale_edge"), *aux_binds, *w_binds, ("O", "out_edge", "0"), *ep_ptr_binds),
+            ptr_bindings=(("A", "in_edge", "0"), ("SA", "act_sideband", "row_scale"), *aux_binds, *w_binds, ("O", "out_edge", "0"), *ep_ptr_binds),
         )
 
     # Mode C: Multi-stratum K-axis BlockSplitSum (NVFP4 + BF16 + CodecMicroIR)
@@ -1347,7 +1347,7 @@ def _emit_unified_tc_gemm(
     if need_act_scale:
         w_binds_d = tuple((pn, "weight_stream", pn[2:]) for _, pn, ct in params if ct == "ptr" and pn.startswith("w_")) if weight_micro is not None else (("B_mat", "in_edge", "1"),)
         ep_binds_d = tuple((pn, "in_edge", str(2 + i)) for i, (_, pn, ct) in enumerate(ep_params) if ct == "ptr")
-        pbinds = (("A", "in_edge", "0"), ("A_sc", "act_scale", "act_scale_edge"), *w_binds_d, ("O", "out_edge", "0"), *ep_binds_d)
+        pbinds = (("A", "in_edge", "0"), ("A_sc", "act_sideband", "row_scale"), *w_binds_d, ("O", "out_edge", "0"), *ep_binds_d)
     return _emit_tc_kernel(
         kname=kname, helpers=[*helpers, *ep_fn], params=params, body_stmts=body,
         program_kind="tc_gemm_splitk_s1" if eff_sk > 1 else ("tc_nvfp4_gemm" if eff_nvfp4 else ("tc_fp8_gemm" if is_fp8 else "tc_gemm")),

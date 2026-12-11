@@ -631,7 +631,12 @@ class UnwrappedCodecExpr:
 def unwrap_codec_transforms(expr: CodecExpr) -> UnwrappedCodecExpr:
     gauges: list[DiagonalGauge] = []; bases: list[OrthoBasis] = []; wraps: list[OrthoWrap] = []; seq: list[DiagonalGauge | OrthoWrap] = []
     cur: CodecExpr = expr
+    seen: set[int] = set()
     while isinstance(cur, (DiagonalGauge, OrthoWrap)):
+        cid = id(cur)
+        if cid in seen:
+            break
+        seen.add(cid)
         seq.append(cur)
         if isinstance(cur, DiagonalGauge): gauges.append(cur)
         else: wraps.append(cur); bases.append(cur.basis)
@@ -661,8 +666,13 @@ def resolve_k_axis_block_split_strata(expr: CodecExpr, k_dim: int) -> tuple[tupl
                     blks[i] += take if diff > 0 else -take; diff += -take if diff > 0 else take
                     if diff == 0: break
         if sum(blks) != nb or any(b < 1 for b in blks): return None
-        # Refuse K-axis block rounding when coarse K would distort stratum fractions beyond 3% (use exact intra-block compaction instead).
+        # Refuse K-axis block rounding when coarse K would distort stratum fractions beyond 3%
+        # OR distort effective rate beyond 0.25 bpe (e.g. high-rate Ozaki + low-rate INT4 strata).
         if any(abs((float(b) / float(nb)) - (float(s.width) / float(tot_w))) > 0.03125 for b, s in zip(blks, active)):
+            return None
+        model_bpe = sum((float(s.width) / float(tot_w)) * float(effective_bpe(s.codec)) for s in active)
+        realized_bpe = sum((float(b) / float(nb)) * float(effective_bpe(s.codec)) for b, s in zip(blks, active))
+        if abs(realized_bpe - model_bpe) > 0.25:
             return None
         widths = [b * 64 for b in blks]
     res: list[tuple[int, int, CodecExpr]] = []; pos = 0

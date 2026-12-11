@@ -1066,7 +1066,9 @@ def _pack_streams_recursive(wf: torch.Tensor, expr: CodecExpr, pfx: str, out: di
             # Handle inner OrthoWrap strictly inside the w_s-lane stratum (never inflating to 64 lanes).
             unw_b = bstr.codec.unwrap_transforms()
             inner_bases = tuple(b for b in unw_b.ortho_bases if b != ca.IDENTITY_BASIS and b.kind != OrthoKind.NONE)
-            if absorb_fwht64 and inner_bases and (w_s & (w_s - 1)) == 0:
+            if inner_bases and w_s < 64 and ((w_s & (w_s - 1)) != 0 or w_s < 2):
+                raise ValueError(f"BlockSplitSum inner Hadamard OrthoWrap requires power-of-two stratum width >= 2, got width={w_s}")
+            if absorb_fwht64 and inner_bases:
                 for b_in in inner_bases:
                     slice_w = _apply_ortho_torch(slice_w, b_in, inverse=False)
                 inner_expr = bstr.codec
@@ -1082,7 +1084,7 @@ def _pack_streams_recursive(wf: torch.Tensor, expr: CodecExpr, pfx: str, out: di
             else:
                 sub = torch.zeros_like(wb)
                 sub[..., :w_s] = slice_w
-                rec_sub = _pack_streams_recursive(sub.reshape(n, k), bstr.codec, spfx, s_out, absorb_fwht64=(absorb_fwht64 and not inner_bases), per_row_i8=per_row_i8)
+                rec_sub = _pack_streams_recursive(sub.reshape(n, k), bstr.codec, spfx, s_out, absorb_fwht64=absorb_fwht64, per_row_i8=per_row_i8)
                 hat[..., pos : pos + w_s] = rec_sub.reshape(n, nb, 64)[..., :w_s]
             # Strictly compact every per-block payload & sub-block scale stream from 64 lanes down to exact w_s active lanes (zero 2x inflation, zero silent fallback).
             s_micro = lower_codec_expr(bstr.codec, direction="decode", skip_fwht=False)
@@ -1092,10 +1094,21 @@ def _pack_streams_recursive(wf: torch.Tensor, expr: CodecExpr, pfx: str, out: di
                 if sp_m is not None and sp_m.role in ("payload", "output") and sp_m.block_bytes > 0 and w_s < 64:
                     bb64 = int(sp_m.block_bytes)
                     bb_ws = max(1, (bb64 * w_s + 63) // 64)
+                    r_stride = max(1, int(getattr(sp_m, "row_pack_stride", 1)))
+                    n_eff_rows = (n + r_stride - 1) // r_stride
                     raw_u8 = t_val.contiguous().view(torch.uint8)
-                    if int(raw_u8.numel()) != n * nb * bb64:
-                        raise ValueError(f"BlockSplitSum stratum {k_nm!r} expected {n * nb * bb64} payload bytes before compaction, got {int(raw_u8.numel())}")
-                    out[k_nm] = raw_u8.reshape(n, nb, bb64)[..., :bb_ws].contiguous()
+                    if isinstance(unw_b.core, ca.OzakiCrtCode) and t_val.ndim == 3:
+                        n_sl = int(t_val.shape[0])
+                        k_blk = int(t_val.shape[2]) // nb
+                        active_cp = int(unw_b.core.phase_channels) if unw_b.core.is_complex else 1
+                        k_ws = max(1, (w_s // active_cp) if unw_b.core.is_complex else w_s)
+                        if int(t_val.shape[1]) != n or int(t_val.shape[2]) != nb * k_blk:
+                            raise ValueError(f"BlockSplitSum Ozaki stratum {k_nm!r} unexpected shape {tuple(t_val.shape)}")
+                        out[k_nm] = raw_u8.reshape(n_sl, n, nb, k_blk)[..., :k_ws].contiguous()
+                    else:
+                        if int(raw_u8.numel()) != n_eff_rows * nb * bb64:
+                            raise ValueError(f"BlockSplitSum stratum {k_nm!r} expected {n_eff_rows * nb * bb64} payload bytes before compaction, got {int(raw_u8.numel())}")
+                        out[k_nm] = raw_u8.reshape(n_eff_rows, nb, bb64)[..., :bb_ws].contiguous()
                 elif sp_m is not None and sp_m.role == "scale" and sp_m.dtype == "u8" and sp_m.block_bytes in (2, 4) and w_s < 64:
                     sub_blk = 16 if sp_m.block_bytes == 4 else 32
                     n_sub_full = 64 // sub_blk

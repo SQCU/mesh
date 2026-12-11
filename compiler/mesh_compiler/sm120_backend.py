@@ -341,17 +341,15 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                     if idx >= len(s_out): raise UnsupportedMeshIROpError(f"Op {sop.op_id!r} ptr_binding {pnm!r} needs out_edge[{idx}], only {len(s_out)} present")
                     out_sp_b.append((s_out[idx], pi))
                 elif role in ("act_scale", "act_sideband"):
-                    sa_e = op_attrs.get(key)
+                    sb_map = dict(op_attrs.get("act_sideband_edges") or ())
+                    sa_e = sb_map.get(key) or op_attrs.get(key)
                     if not isinstance(sa_e, str) or not sa_e:
-                        sb_map = dict(op_attrs.get("act_sideband_edges") or ())
-                        sa_e = sb_map.get(key)
-                        if not isinstance(sa_e, str) or not sa_e:
-                            if key == "act_scale_edge":
-                                sa_e = sb_map.get("row_scale") or sb_map.get("blk64_scale")
-                            elif key == "act_hi_edge":
-                                sa_e = sb_map.get("hi_data")
+                        if key in ("act_scale_edge", "row_scale"):
+                            sa_e = op_attrs.get("act_scale_edge") or sb_map.get("row_scale") or sb_map.get("blk64_scale")
+                        elif key in ("act_hi_edge", "hi_data"):
+                            sa_e = op_attrs.get("act_hi_edge") or sb_map.get("hi_data")
                     if not isinstance(sa_e, str) or not sa_e:
-                        raise UnsupportedMeshIROpError(f"Op {sop.op_id!r} ptr_binding {pnm!r} missing required attr {key!r}")
+                        raise UnsupportedMeshIROpError(f"Op {sop.op_id!r} ptr_binding {pnm!r} missing required sideband {key!r}")
                     in_sp_b.append((ensure_slot(sa_e), pi))
                 elif role == "weight_stream":
                     if w_edge is None or key not in smap:

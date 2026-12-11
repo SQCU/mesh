@@ -62,6 +62,7 @@ def _run_air_codec_on_metal(
     coherent: bool = False,
     do_decode: bool = True,
     prefill_page: bytes | None = None,
+    skip_fwht: bool = True,
 ) -> tuple[bytes, Any, torch.Tensor | None]:
     """Compile and execute AIR64 codec encode/decode kernels on live Apple Silicon GPU."""
     cap = air_capability_for_node(M5_MAX_NODE)
@@ -103,13 +104,13 @@ def _run_air_codec_on_metal(
 
     knames: list[str] = []
     if prefill_page is None:
-        prog_e = lower_codec_expr(expr, direction="encode", skip_fwht=True, wire_page_mode=True)
+        prog_e = lower_codec_expr(expr, direction="encode", skip_fwht=skip_fwht, wire_page_mode=True)
         ssa_e = _add("k_enc", prog_e, "encode")
         knames.append("k_enc")
         if coherent:
             assert "@air.store.system_coherent.volatile." in ssa_e
     if do_decode:
-        prog_d = lower_codec_expr(expr, direction="decode", skip_fwht=True, wire_page_mode=(prefill_page is None))
+        prog_d = lower_codec_expr(expr, direction="decode", skip_fwht=skip_fwht, wire_page_mode=(prefill_page is None))
         ssa_d = _add("k_dec", prog_d, "decode")
         knames.append("k_dec")
         if coherent:
@@ -223,6 +224,22 @@ def test_recursive_compositional_codec_traversal_03_l17() -> None:
     assert _is_zero_codec_expr(all_zero) is True
     assert _is_zero_codec_expr(mixed_zero) is False
 
+    # Codex counterexample: ResidualCode(ATOM_ZERO, ATOM_INT8) must NOT yield is_zero=True or 0-byte allocation!
+    res_zero_live = ca.ResidualCode(ca.ATOM_ZERO, ca.ATOM_INT8)
+    assert _is_zero_codec_expr(res_zero_live) is False
+    assert _codec_leaf(res_zero_live) == ca.ATOM_INT8
+    st_rzl = PhysicalEdgeRepr.from_codec(res_zero_live)
+    assert st_rzl.is_zero is False
+    assert _compute_edge_nbytes(64, st_rzl) > 0
+
+    # Cycle-safety check on malformed self-referential transform/composite graph.
+    cyc_wrap = ca.OrthoWrap(ca.RAD_FWHT64_BASIS, ca.ATOM_INT8)
+    object.__setattr__(cyc_wrap, "inner", cyc_wrap)
+    assert ca.unwrap_codec_transforms(cyc_wrap).core is cyc_wrap
+    assert _codec_leaf(cyc_wrap) is cyc_wrap
+    assert _iter_codec_leaves(cyc_wrap) == ()
+    assert _codec_basis_and_gauge(cyc_wrap)[1] is True
+
 
 def test_multi_role_sideband_streams_no_collision_03_l18() -> None:
     """Verify row_scale, blk64_scale, and prefixed BufferSpec sidebands (incl. dual Ozaki rscale) never collide."""
@@ -276,6 +293,74 @@ def test_multi_role_sideband_streams_no_collision_03_l18() -> None:
     assert sb_oz["base_rscale"] == "h__base_rscale"
     assert sb_oz["res_rscale"] == "h__res_rscale"
 
+    # Codex counterexample: unsigned Ozaki child on a 128x32 edge must get exact row-based 128*1*3 = 384 floats (not ceil(4096/64)*3 = 192)!
+    oz_u_child = ca.ResidualCode(
+        ca.OzakiCrtCode(moduli=(251, 241), mantissa_bits=12, unsigned_intra_block=True, block_size=64),
+        ca.ATOM_INT4,
+    )
+    g_128x32 = MeshIRGraph(
+        values={
+            "x": IRValue("x", (128, 32), 0, 128 * 32 * 2, buf_kind=1),
+            "w1": IRValue("w1", (32, 32), 0, 32 * 32 * 2, buf_kind=0),
+            "h": IRValue("h", (128, 32), 0, 128 * 32 * 2, buf_kind=1),
+            "w2": IRValue("w2", (32, 32), 0, 32 * 32 * 2, buf_kind=0),
+            "y": IRValue("y", (128, 32), 0, 128 * 32 * 2, buf_kind=1),
+        },
+        nodes=[
+            IRNode(kind=MG_OP_LINEAR, mg_dtype=0, inputs=["x", "w1"], outputs=["h"], u=[128, 32, 32, 0, 0, 0, 0, 0], attrs={"node_id": "lin1"}, op=ContractOp()),
+            IRNode(kind=MG_OP_LINEAR, mg_dtype=0, inputs=["h", "w2"], outputs=["y"], u=[128, 32, 32, 0, 0, 0, 0, 0], attrs={"node_id": "lin2"}, op=ContractOp()),
+        ],
+    )
+    solved_128x32 = compile_to_solved_tile_graph(
+        g_128x32, M5_MAX_NODE, pinned_edge_states={"h": PhysicalEdgeRepr.from_codec(oz_u_child)}, output_names=("y",)
+    )
+    assert solved_128x32.edges["h__base_rscale"].num_elems == 128 * 3
+
+    # Verify Metal & SM120 named activation sideband lookup resolves child sideband edges (no positional fallthrough).
+    from mesh_compiler.metal_solved_exec import _BufBinding, _DispatchContext
+    from mesh_compiler.sm120_backend import CompiledSM120MeshGraph
+
+    fake_bufs = {e: _BufBinding(e, 0, 64) for e in solved_oz.edges}  # type: ignore[arg-type]
+    mctx = _DispatchContext(
+        solved=solved_oz,
+        device=None,  # type: ignore[arg-type]
+        edge_bindings=fake_bufs,
+        scratch_bindings={},
+        owned_extra_bufs=[],
+        cleanup_fns=[],
+        packed_weights={},
+    )
+    bound = mctx.bind_from_arg_schema(
+        cons_oz,
+        (("buf_r", "i8", "X"), ("buf_r", "f32", "base_rscale"), ("buf_r", "f32", "act_res_rscale"), ("buf_w", "bf16", "Y")),
+    )
+    assert [buf for _i, buf, _off in bound] == [cons_oz.in_edges[0], "h__base_rscale", "h__res_rscale", cons_oz.out_edges[0]]
+
+    class _DummyKSrc:
+        param_names = ("A", "SA_base", "SA_res", "O")
+        param_ctypes = ("ptr", "ptr", "ptr", "ptr")
+        ptr_bindings = (
+            ("A", "in_edge", "0"),
+            ("SA_base", "act_sideband", "base_rscale"),
+            ("SA_res", "act_sideband", "res_rscale"),
+            ("O", "out_edge", "0"),
+        )
+
+    sm_graph = object.__new__(CompiledSM120MeshGraph)
+    sm_graph.packed_weights = {}
+    slots_seen: dict[str, int] = {}
+    slot_bytes_list: list[int] = [64, 64]
+
+    def _ensure_slot(nm: str, **_kw: Any) -> int:
+        if nm not in slots_seen:
+            slots_seen[nm] = len(slot_bytes_list)
+            slot_bytes_list.append(64)
+        return slots_seen[nm]
+
+    in_sp_b, out_sp_b = sm_graph._bind_stage_ptr_slots(_DummyKSrc(), cons_oz, [0], [1], [], _ensure_slot, slot_bytes_list)
+    assert in_sp_b == [(0, 0), (slots_seen["h__base_rscale"], 1), (slots_seen["h__res_rscale"], 2)]
+    assert out_sp_b == [(1, 3)]
+
 
 def test_compute_edge_nbytes_matches_page_offsets_and_unpacked_floor_03_l19() -> None:
     """Verify _compute_edge_nbytes covers every codec_page_layout (off + rem_blks*bb) AND unpacked codomain floor."""
@@ -293,6 +378,13 @@ def test_compute_edge_nbytes_matches_page_offsets_and_unpacked_floor_03_l19() ->
     assert st_i6_i8.is_i8
     assert _compute_edge_nbytes(64 * 2048, st_i6_i8) >= 64 * 2048
 
+    # Codex counterexample: ResidualCode(ATOM_FP32, ATOM_INT4) at 64 elements must NOT early-return 256 bytes!
+    fp32_res = ca.ResidualCode(ca.ATOM_FP32, ca.ATOM_INT4)
+    lay_fp32_res = codec_page_layout(fp32_res)
+    max_fp32_res = max(off + bb for _nm, _dt, bb, off, _al in lay_fp32_res.stream_specs)
+    assert max_fp32_res >= 4036
+    assert _compute_edge_nbytes(64, PhysicalEdgeRepr.from_codec(fp32_res)) >= max_fp32_res
+
     # For every composite codec and block count, verify allocation covers the exact maximum addressed byte in wire paging.
     codecs = (
         ca.ATOM_INT8,
@@ -303,6 +395,7 @@ def test_compute_edge_nbytes_matches_page_offsets_and_unpacked_floor_03_l19() ->
         ca.BlockSplitSum((ca.BlockStratum("a", 32, ca.ATOM_INT8), ca.BlockStratum("b", 32, ca.ATOM_INT4))),
         ca.BlockSplitSum((ca.BlockStratum("a", 16, ca.ATOM_WIRE_BF16), ca.BlockStratum("b", 48, ca.ATOM_FP4_E2M1))),
         ca.ResidualCode(ca.ATOM_INT4, ca.ATOM_INT4),
+        ca.ResidualCode(ca.ATOM_FP32, ca.ATOM_INT4),
         ca.SparseOutlierSplit(bulk=ca.ATOM_INT4, outlier=ca.ATOM_WIRE_BF16, k_outliers=2, block_size=64),
         ca.StreamLutCode(bits_per_index=2, stages=2, codebook_codomain="int8"),
     )
@@ -357,6 +450,34 @@ def test_ozaki_crt_forward_encode_live_gpu_real_and_complex_03_l24() -> None:
     gpu_sc_c = torch.tensor(struct.unpack("<1f", pb_c[sm_c["rscale"][2] : sm_c["rscale"][2] + 4]), dtype=torch.float32)
     assert torch.allclose(gpu_sc_c, host_sc_c, rtol=1e-4, atol=1e-4)
     assert int((gpu_sl_c.int() - host_sl_c.int()).abs().max()) == 0
+
+    # 3. Codex counterexample: real unsigned Ozaki with block_size=32 on 64 elems -> 2 sub-blocks, 6 scale floats!
+    oz_u32 = ca.OzakiCrtCode(moduli=(251, 241), mantissa_bits=12, unsigned_intra_block=True, block_size=32)
+    x_2blk = x_asym.clone()
+    x_2blk[32:] = x_2blk[32:] * 4.0 - 10.0  # distinct mean & scale across the two 32-elem sub-blocks
+    for coh in (False, True):
+        pb_u32, lay_u32, _ = _run_air_codec_on_metal(oz_u32, x_2blk, coherent=coh, do_decode=False)
+        _, host_sl_u32, host_sc_u32 = co.pack_ozaki_iii_2d(x_2blk.reshape(1, 64), oz_u32)
+        sm_u32 = lay_u32.stream_map()
+        gpu_sl_u32 = torch.tensor(list(struct.unpack("<128b", pb_u32[sm_u32["data"][2] : sm_u32["data"][2] + 128])), dtype=torch.int8).reshape(2, 1, 64)
+        gpu_sc_u32 = torch.tensor(struct.unpack("<6f", pb_u32[sm_u32["rscale"][2] : sm_u32["rscale"][2] + 24]), dtype=torch.float32)
+        assert torch.allclose(gpu_sc_u32, host_sc_u32, rtol=1e-4, atol=1e-4)
+        assert int((gpu_sl_u32.int() - host_sl_u32.int()).abs().max()) == 0
+
+    # 4. Codex counterexample: coherent AIR complex Ozaki in a 6-real-lane stratum (k_eff=3, ODD!) must NOT overwrite slice 0 byte 2!
+    oz_c_odd = ca.BlockSplitSum(
+        (
+            ca.BlockStratum("oz", 6, ca.OzakiCrtCode(moduli=(241, 233), mantissa_bits=12, phase_bits=2, is_complex=True, unsigned_intra_block=False)),
+            ca.BlockStratum("rest", 58, ca.ATOM_INT8),
+        )
+    )
+    pb_co, lay_co, _ = _run_air_codec_on_metal(oz_c_odd, x_asym, coherent=True, do_decode=False)
+    _, host_sl_co, host_sc_co = co.pack_ozaki_iii_2d(x_asym[:6].reshape(1, 6), oz_c_odd.strata[0].codec)  # type: ignore[arg-type]
+    sm_co = lay_co.stream_map()
+    gpu_sl_co = torch.tensor(list(struct.unpack("<12b", pb_co[sm_co["s0_data"][2] : sm_co["s0_data"][2] + 12])), dtype=torch.int8).reshape(4, 1, 3)
+    gpu_sc_co = torch.tensor(struct.unpack("<1f", pb_co[sm_co["s0_rscale"][2] : sm_co["s0_rscale"][2] + 4]), dtype=torch.float32)
+    assert torch.allclose(gpu_sc_co, host_sc_co, rtol=1e-4, atol=1e-4)
+    assert int((gpu_sl_co.int() - host_sl_co.int()).abs().max()) == 0
 
 
 def test_block_split_sum_compact_packing_and_live_gpu_roundtrip_03_l31() -> None:
@@ -420,6 +541,61 @@ def test_block_split_sum_compact_packing_and_live_gpu_roundtrip_03_l31() -> None
     assert dec_from_host is not None
     assert torch.allclose(dec_from_host, w_hat_host.reshape(64), rtol=1e-3, atol=1e-3)
 
+    # 4. Codex counterexample: odd lo=1 NVFP4 with 100x scale jump across lane 8 (elem 16 in sub-block 0, elem 17 in sub-block 1)!
+    x_jump = torch.ones(64, dtype=torch.float32) * 0.05
+    x_jump[0] = 0.25
+    x_jump[1:17] = torch.linspace(0.02, 0.08, 16)
+    x_jump[17:33] = torch.linspace(2.0, 6.0, 16)  # 100x larger scale starting at global elem 17 (lane 8, b)!
+    expr_odd_nv = ca.BlockSplitSum(
+        (
+            ca.BlockStratum("a", 1, ca.ATOM_INT8),
+            ca.BlockStratum("b", 32, ca.ATOM_FP4_E2M1),
+            ca.BlockStratum("c", 31, ca.ATOM_INT8),
+        )
+    )
+    for coh in (False, True):
+        _, _, dec_jump = _run_air_codec_on_metal(expr_odd_nv, x_jump, coherent=coh, do_decode=True)
+        assert dec_jump is not None and torch.isfinite(dec_jump).all()
+        # Global elem 16 (end of sub-block 0, ~0.08) and elem 17 (start of sub-block 1, 2.0) MUST both decode accurately!
+        assert abs(float(dec_jump[16]) - float(x_jump[16])) < 0.03, f"elem 16 wrong: got {float(dec_jump[16])}, expected {float(x_jump[16])}"
+        assert abs(float(dec_jump[17]) - float(x_jump[17])) < 0.35, f"elem 17 wrong: got {float(dec_jump[17])}, expected {float(x_jump[17])}"
+
+    # 5. Codex counterexample: 32-wide inner-FWHT stratum host-packed -> live GPU decode parity (GPU must run 32-pt FWHT, not 64-pt)!
+    expr_ifw32 = ca.BlockSplitSum(
+        (
+            ca.BlockStratum("a", 32, ca.OrthoWrap(ca.RAD_FWHT64_BASIS, ca.ATOM_INT8)),
+            ca.BlockStratum("b", 32, ca.ATOM_INT4),
+        )
+    )
+    w_hat_ifw32, _ = co.dequant_packed_codec_expr(w_1x64, expr_ifw32)
+    streams_ifw32: dict[str, torch.Tensor] = {}
+    co._pack_streams_recursive(w_1x64, expr_ifw32, "", streams_ifw32, absorb_fwht64=True)
+    lay_ifw32 = codec_page_layout(expr_ifw32)
+    pb_ifw32 = bytearray(4096)
+    for nm, _dt, _bb, off, _al in lay_ifw32.stream_specs:
+        raw = bytes(streams_ifw32[nm].contiguous().view(torch.uint8).reshape(-1).tolist())
+        pb_ifw32[off : off + len(raw)] = raw
+    _, _, dec_ifw32 = _run_air_codec_on_metal(expr_ifw32, x64, coherent=False, do_decode=True, prefill_page=bytes(pb_ifw32), skip_fwht=False)
+    assert dec_ifw32 is not None
+    assert torch.allclose(dec_ifw32, w_hat_ifw32.reshape(64), rtol=1e-3, atol=1e-3)
+
+    # Non-power-of-two inner Hadamard OrthoWrap must raise ValueError instead of silently dropping the transform.
+    bad_ifw = ca.BlockSplitSum((ca.BlockStratum("a", 20, ca.OrthoWrap(ca.RAD_FWHT64_BASIS, ca.ATOM_INT8)), ca.BlockStratum("b", 44, ca.ATOM_INT4)))
+    with pytest.raises(ValueError, match="power-of-two"):
+        co.dequant_packed_codec_expr(w_intra, bad_ifw)
+    with pytest.raises(ValueError, match="power-of-two"):
+        lower_codec_expr(bad_ifw, direction="decode", skip_fwht=False)
+
+    # 6. Codex counterexample: 32-wide MixedRadixPack(col_pack=2) child on 16x64 must respect row_pack_stride=2!
+    mr_child = ca.BlockSplitSum(
+        (
+            ca.BlockStratum("a", 32, ca.MixedRadixPack(ca.ATOM_INT8, row_pack=1, col_pack=2, base_a=1, base_w=5, q_a_max=127, q_w_max=2, k_window=64)),
+            ca.BlockStratum("b", 32, ca.ATOM_INT4),
+        )
+    )
+    w_hat_mr, pb_mr = co.dequant_packed_codec_expr(w_intra, mr_child)
+    assert torch.isfinite(w_hat_mr).all() and pb_mr > 0
+
 
 def test_pbt_abi_rate_invariant_across_compositional_trees_03_l32() -> None:
     """Property-based ABI-rate invariant across K=64 (intra-block), K=128, K=256 & inner-OrthoWrap strata."""
@@ -439,6 +615,18 @@ def test_pbt_abi_rate_invariant_across_compositional_trees_03_l32() -> None:
     assert actual_ifw_bpe <= ca.effective_bpe(inner_fwht_bs) + 0.50, f"inner-FWHT bloat: {actual_ifw_bpe:.2f} bpe"
     assert float((w64 - w_hat_ifw).pow(2).mean()) < 0.01 * float(w64.pow(2).mean())
 
+    # Codex's explicit counterexample #2: N=16, K=128 with 30/34 split between 12-modulus signed Ozaki and INT4!
+    oz12_int4_30_34 = ca.BlockSplitSum(
+        (
+            ca.BlockStratum("oz", 30, ca.OzakiCrtCode(moduli=(251, 241, 239, 233, 229, 227, 223, 211, 199, 197, 193, 191), mantissa_bits=16, unsigned_intra_block=False)),
+            ca.BlockStratum("lo", 34, ca.ATOM_INT4),
+        )
+    )
+    assert ca.resolve_k_axis_block_split_strata(oz12_int4_30_34, 128) is None  # rate-delta guard rejects 64/64 rounding!
+    w128_oz = torch.randn(16, 128, dtype=torch.float32)
+    _, pb_oz_split = co.dequant_packed_codec_expr(w128_oz, oz12_int4_30_34)
+    assert (pb_oz_split * 8.0) / float(w128_oz.numel()) <= ca.effective_bpe(oz12_int4_30_34) + 1.5
+
     leaf_pool: tuple[ca.CodecExpr, ...] = (
         ca.ATOM_INT8,
         ca.ATOM_INT6,
@@ -449,9 +637,11 @@ def test_pbt_abi_rate_invariant_across_compositional_trees_03_l32() -> None:
         ca.ATOM_WIRE_BF16,
         ca.StreamLutCode(bits_per_index=2, stages=1, codebook_codomain="int8"),
         ca.StreamLutCode(bits_per_index=4, stages=1, codebook_codomain="int8"),
+        ca.OzakiCrtCode(moduli=(251, 241), mantissa_bits=12, unsigned_intra_block=False),
+        ca.MixedRadixPack(ca.ATOM_INT8, row_pack=1, col_pack=2, base_a=1, base_w=5, q_a_max=127, q_w_max=2, k_window=64),
     )
     splits_pool: tuple[tuple[int, ...], ...] = (
-        (32, 32), (16, 48), (48, 16), (16, 16, 32), (12, 52), (20, 44), (1, 19, 44),
+        (32, 32), (16, 48), (48, 16), (16, 16, 32), (12, 52), (20, 44), (30, 34), (1, 19, 44),
     )
 
     for k_dim in (64, 128, 256):
