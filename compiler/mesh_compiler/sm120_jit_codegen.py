@@ -1611,7 +1611,7 @@ def _emit_scalar_expr_cuda(expr: ScalarExpr, env: Mapping[str, str]) -> str:
         if op == "sigmoid": return f"(1.0f / (1.0f + __expf(-fminf(fmaxf(({v}), -88.0f), 88.0f))))"
         if op == "silu": return f"(([&](float _x){{ return _x / (1.0f + __expf(-fminf(fmaxf(_x, -88.0f), 88.0f))); }})({v}))"
         if op == "gelu": return f"(([&](float _x){{ return 0.5f * _x * (1.0f + tanhf(0.7978845608f * (_x + 0.044715f * _x * _x * _x))); }})({v}))"
-        if op == "recip": return f"(([&](float _x){{ return _x != 0.0f ? (1.0f / _x) : 0.0f; }})({v}))"
+        if op == "recip": return f"(([&](float _x){{ return fabsf(_x) >= 1e-30f ? (1.0f / _x) : 0.0f; }})({v}))"
         raise ValueError(f"Unsupported CUDA ScalarUnary op={op!r}")
     if isinstance(expr, ScalarBinary):
         a, b = _emit_scalar_expr_cuda(expr.a, env), _emit_scalar_expr_cuda(expr.b, env)
@@ -1619,7 +1619,7 @@ def _emit_scalar_expr_cuda(expr: ScalarExpr, env: Mapping[str, str]) -> str:
         if bop == "add": return f"(({a}) + ({b}))"
         if bop == "sub": return f"(({a}) - ({b}))"
         if bop == "mul": return f"(({a}) * ({b}))"
-        if bop == "div": return f"(([&](float _a, float _b){{ return _b != 0.0f ? (_a / _b) : 0.0f; }})({a}, {b}))"
+        if bop == "div": return f"(([&](float _a, float _b){{ return fabsf(_b) >= 1e-30f ? (_a / _b) : 0.0f; }})({a}, {b}))"
         if bop == "max": return f"fmaxf({a}, {b})"
         if bop == "min": return f"fminf({a}, {b})"
         if bop == "pow": return f"(([&](float _a, float _b){{ if (_b == 0.0f) return 1.0f; if (_a <= 1e-30f) return 0.0f; return __expf(fminf(fmaxf(_b * __logf(_a), -88.0f), 88.0f)); }})({a}, {b}))"

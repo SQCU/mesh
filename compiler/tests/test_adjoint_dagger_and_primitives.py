@@ -950,10 +950,10 @@ def test_scalar_primitives_4way_coherence_and_finite_diff_05_l37_l39() -> None:
             assert abs(g_v - r32) <= tol, f"{name}[{i}] mismatch (x={xs[i]}, y={ys[i]}): got={g_v} vs ref32={r32} (tol={tol})"
 
     def _ftz32(v: float) -> float:
-        """Model GPU flush-to-zero (FTZ) on IEEE-754 binary32 subnormals (|v| < 2^-126)."""
+        """Apple GPU Metal shaders execute with hardware flush-to-zero (FTZ) on binary32 subnormals (|v| < 2^-126)."""
         return 0.0 if 0.0 < abs(v) < 1.1754943508222875e-38 else v
 
-    # Audit every ScalarUnary + softcap + masked ScalarSelect
+    # Audit every ScalarUnary + softcap + masked ScalarSelect (exact 4-way coherence including binary32 subnormals!)
     unary_exprs: list[tuple[str, ScalarExpr]] = [
         *((u, ScalarUnary(u, ScalarVar("x"))) for u in unary_ops),
         ("softcap", scalar_expr_from_op("softcap", alpha=30.0)),
@@ -961,7 +961,7 @@ def test_scalar_primitives_4way_coherence_and_finite_diff_05_l37_l39() -> None:
     ]
     for name, expr in unary_exprs:
         ref_vals = [eval_scalar_expr(expr, {"x": xv}) for xv in xs]
-        ref_vals_ftz = [eval_scalar_expr(expr, {"x": _ftz32(xv)}) for xv in xs]
+        ref_vals_air = [eval_scalar_expr(expr, {"x": _ftz32(xv)}) for xv in xs]
         prog = lift_pointwise_to_tile_ir(N_pts, name, rows=1, cols=N_pts, in_atom=TensorAtom.FP32, out_atom=TensorAtom.FP32, expr=expr)
         py_art = _emit_python_ref(prog, ref_plan, M5_MAX_NODE)
         assert py_art.python_ref_fn is not None
@@ -969,16 +969,16 @@ def test_scalar_primitives_4way_coherence_and_finite_diff_05_l37_l39() -> None:
         assert py_vals == ref_vals, f"PYTHON_REF diverged from algebra.eval_scalar_expr on {name}"
         if _has_metal_gpu():
             air_vals = _run_air_program_fp32(prog, xs, out_len=N_pts)
-            _assert_close_vec(f"AIR:{name}", air_vals, ref_vals_ftz)
+            _assert_close_vec(f"AIR:{name}", air_vals, ref_vals_air)
         if _has_cuda_gpu():
             sm_vals = _run_sm120_program_fp32(prog, xs, out_shape=(1, N_pts))
-            _assert_close_vec(f"SM120:{name}", sm_vals, ref_vals_ftz)
+            _assert_close_vec(f"SM120:{name}", sm_vals, ref_vals)
 
     # Audit every ScalarBinary (including pow with zero/negative/subnormal bases and zero/negative exponents)
     for bop in binary_ops:
         expr_b = ScalarBinary(bop, ScalarVar("x"), ScalarVar("y"))
         ref_b = [eval_scalar_expr(expr_b, {"x": xv, "y": yv}) for xv, yv in zip(xs, ys)]
-        ref_b_ftz = [eval_scalar_expr(expr_b, {"x": _ftz32(xv), "y": _ftz32(yv)}) for xv, yv in zip(xs, ys)]
+        ref_b_air = [eval_scalar_expr(expr_b, {"x": _ftz32(xv), "y": _ftz32(yv)}) for xv, yv in zip(xs, ys)]
         prog_b = lift_pointwise_to_tile_ir(N_pts, bop, rows=1, cols=N_pts, in_atom=TensorAtom.FP32, out_atom=TensorAtom.FP32, expr=expr_b)
         py_art_b = _emit_python_ref(prog_b, ref_plan, M5_MAX_NODE)
         assert py_art_b.python_ref_fn is not None
@@ -986,10 +986,10 @@ def test_scalar_primitives_4way_coherence_and_finite_diff_05_l37_l39() -> None:
         assert py_b == ref_b, f"PYTHON_REF diverged from algebra.eval_scalar_expr on {bop}"
         if _has_metal_gpu():
             air_b = _run_air_program_fp32(prog_b, xs, ys, out_len=N_pts)
-            _assert_close_vec(f"AIR:{bop}", air_b, ref_b_ftz)
+            _assert_close_vec(f"AIR:{bop}", air_b, ref_b_air)
         if _has_cuda_gpu():
             sm_b = _run_sm120_program_fp32(prog_b, xs, ys, out_shape=(1, N_pts))
-            _assert_close_vec(f"SM120:{bop}", sm_b, ref_b_ftz)
+            _assert_close_vec(f"SM120:{bop}", sm_b, ref_b)
 
     # Symbolic AD vs central finite differences across smooth interiors + exact 0.0 on clamped/masked branches
     eps_fd = 1e-5

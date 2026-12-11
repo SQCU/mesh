@@ -318,9 +318,10 @@ def emit_scalar_expr_air_ssa(
                 ])
                 return o
             if op == "recip":
-                nz, sv, qv, o = _tmp("rnz"), _tmp("rsv"), _tmp("rqv"), _tmp("rcp")
+                av, nz, sv, qv, o = _tmp("rav"), _tmp("rnz"), _tmp("rsv"), _tmp("rqv"), _tmp("rcp")
                 lines.extend([
-                    f"  {nz} = fcmp one float {v}, 0.000000e+00",
+                    f"  {av} = call {fmf}float @air.fast_fabs.f32(float {v}) #11",
+                    f"  {nz} = fcmp oge float {av}, {_f32_llvm_hex(SCALAR_POS_EPS)}",
                     f"  {sv} = select i1 {nz}, float {v}, float 1.000000e+00",
                     f"  {qv} = fdiv {fmf}float 1.000000e+00, {sv}",
                     f"  {o} = select i1 {nz}, float {qv}, float 0.000000e+00",
@@ -333,9 +334,10 @@ def emit_scalar_expr_air_ssa(
             if bop in ("add", "sub", "mul"):
                 o = _tmp(bop); lines.append(f"  {o} = f{bop} {fmf}float {a}, {b}"); return o
             if bop == "div":
-                nz, sb, qv, o = _tmp("dnz"), _tmp("dsb"), _tmp("dqv"), _tmp("div")
+                ab, nz, sb, qv, o = _tmp("dab"), _tmp("dnz"), _tmp("dsb"), _tmp("dqv"), _tmp("div")
                 lines.extend([
-                    f"  {nz} = fcmp one float {b}, 0.000000e+00",
+                    f"  {ab} = call {fmf}float @air.fast_fabs.f32(float {b}) #11",
+                    f"  {nz} = fcmp oge float {ab}, {_f32_llvm_hex(SCALAR_POS_EPS)}",
                     f"  {sb} = select i1 {nz}, float {b}, float 1.000000e+00",
                     f"  {qv} = fdiv {fmf}float {a}, {sb}",
                     f"  {o} = select i1 {nz}, float {qv}, float 0.000000e+00",

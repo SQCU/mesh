@@ -383,7 +383,7 @@ def eval_scalar_expr(expr: ScalarExpr, env: Mapping[str, float]) -> float:
         if uop == "sigmoid": return 1.0 / (1.0 + math.exp(-min(SCALAR_EXP_CLAMP, max(-SCALAR_EXP_CLAMP, v))))
         if uop == "silu": return v / (1.0 + math.exp(-min(SCALAR_EXP_CLAMP, max(-SCALAR_EXP_CLAMP, v))))
         if uop == "gelu": return 0.5 * v * (1.0 + math.tanh(0.7978845608028654 * (v + 0.044715 * v * v * v)))
-        if uop == "recip": return 1.0 / v if v != 0.0 else 0.0
+        if uop == "recip": return 1.0 / v if abs(v) >= SCALAR_POS_EPS else 0.0
         raise ValueError(f"Unsupported ScalarUnary op={uop!r}")
     if isinstance(expr, ScalarBinary):
         a, b = eval_scalar_expr(expr.a, env), eval_scalar_expr(expr.b, env)
@@ -391,7 +391,7 @@ def eval_scalar_expr(expr: ScalarExpr, env: Mapping[str, float]) -> float:
         if bop == "add": return a + b
         if bop == "sub": return a - b
         if bop == "mul": return a * b
-        if bop == "div": return a / b if b != 0.0 else 0.0
+        if bop == "div": return a / b if abs(b) >= SCALAR_POS_EPS else 0.0
         if bop == "max": return a if a >= b else b
         if bop == "min": return a if a <= b else b
         if bop == "pow":
@@ -855,7 +855,7 @@ def scalar_expr_diff(expr: ScalarExpr, var: str) -> ScalarExpr:
         if op == "mul": return _s_add(_s_mul(da, expr.b), _s_mul(expr.a, db))
         if op == "div":
             return ScalarSelect(
-                "ne", expr.b, ScalarConst(0.0),
+                "ge", ScalarUnary("abs", expr.b), ScalarConst(SCALAR_POS_EPS),
                 _s_div(_s_sub(_s_mul(da, expr.b), _s_mul(expr.a, db)), _s_mul(expr.b, expr.b)),
                 ScalarConst(0.0),
             )
@@ -908,7 +908,7 @@ def scalar_expr_diff(expr: ScalarExpr, var: str) -> ScalarExpr:
     if uop == "rsqrt":
         r = ScalarUnary("rsqrt", x)
         return ScalarSelect("gt", x, ScalarConst(SCALAR_POS_EPS), _s_mul(_s_mul(ScalarConst(-0.5), _s_mul(r, _s_mul(r, r))), dx), ScalarConst(0.0))
-    if uop == "recip": return ScalarSelect("ne", x, ScalarConst(0.0), _s_div(_s_neg(dx), _s_mul(x, x)), ScalarConst(0.0))
+    if uop == "recip": return ScalarSelect("ge", ScalarUnary("abs", x), ScalarConst(SCALAR_POS_EPS), _s_div(_s_neg(dx), _s_mul(x, x)), ScalarConst(0.0))
     if uop == "abs": return ScalarSelect("ge", x, ScalarConst(0.0), dx, _s_neg(dx))
     if uop == "relu": return ScalarSelect("gt", x, ScalarConst(0.0), dx, ScalarConst(0.0))
     if uop == "tanh":
