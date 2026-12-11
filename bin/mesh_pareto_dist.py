@@ -35,7 +35,8 @@ if str(_BIN_DIR) not in sys.path:
 from mesh_pareto_stats import DEFAULT_AXES, KVectorMoments, ProgramCertEntry  # noqa: E402
 
 _POISON_VAL = 9999.0
-_MIN_BF16_SNR_DB = 25.0
+_MIN_BF16_SNR_DB = 50.0
+_MIN_FP8_TP_SNR_DB = 25.0
 # Metal owners close in __del__; keep them alive when a worker returns with GPU work outstanding.
 _undrained_metal_resources: list[tuple[Any, ...]] = []
 
@@ -361,8 +362,8 @@ def run_metal_dist_worker(
         executor = NativeMetalCollectiveExecutor(dev, session, tuple(stage_exec_ops), requested_transport="persistent_icb")
         if tp:
             compile_ms = (time.perf_counter() - t_compile) * 1e3
-            if executor.active_transport != "persistent_icb":
-                raise RuntimeError(f"TP measurement requires persistent_icb, got {executor.active_transport}")
+        if executor.active_transport != "persistent_icb":
+            raise RuntimeError(f"{mode} measurement requires persistent_icb, got {executor.active_transport}")
         session.barrier()
         executor.run_steps(0, 2)
         timings = executor.run_steps(2, max(1, int(trials)))
@@ -384,7 +385,8 @@ def run_metal_dist_worker(
             any(cr.has_tx for cr in crossings) if tp else
             any(m == "reduce_rx_only" or bool(cr.relay_bufs) for m, cr in zip(await_modes, crossings))
         ))
-        ok = (relay_active if is_relay else (snr_db >= _MIN_BF16_SNR_DB))
+        min_snr_db = _MIN_FP8_TP_SNR_DB if tp else _MIN_BF16_SNR_DB
+        ok = relay_active if is_relay else snr_db >= min_snr_db
         result = {
             "ok": bool(ok),
             "mode": mode,
@@ -414,7 +416,7 @@ def run_metal_dist_worker(
             )},
             "active_transport": executor.active_transport,
             "total_wire_bytes": int(eff_rows * row_b),
-            "error": "" if ok else f"rank {my_r} failed gate (is_relay={is_relay}, relay_active={relay_active}, snr_db={snr_db:.2f}, await_modes={await_modes})",
+            "error": "" if ok else f"rank {my_r} failed gate (is_relay={is_relay}, relay_active={relay_active}, snr_db={snr_db:.2f}, min_snr_db={min_snr_db}, await_modes={await_modes})",
         }
     except Exception as exc:
         result["error"] = f"{type(exc).__name__}: {exc}"
@@ -1492,17 +1494,24 @@ def _entry_from_dist_results(
     ranks: Sequence[Mapping[str, Any]],
     shard_rows: Sequence[int],
     relay_ranks: Sequence[int],
+    require_persistent_icb: bool = True,
     error_override: str = "",
 ) -> ProgramCertEntry:
     ok = (not error_override) and len(ranks) == world_size and all(bool(r.get("ok")) for r in ranks)
     comp_ranks = [r for r in ranks if not r.get("is_relay")]
     relay_rs = [r for r in ranks if r.get("is_relay")]
-    min_snr = min((float(r.get("snr_db", -100.0)) for r in comp_ranks), default=-100.0)
+    snrs = [float(r.get("snr_db", -100.0)) for r in comp_ranks]
+    min_snr = min(snrs, default=-100.0) if all(map(math.isfinite, snrs)) else -100.0
     relay_verified = bool(relay_rs) and all(bool(r.get("relay_active")) and int(r.get("relay_rx_bytes", 0)) > 0 and int(r.get("local_compute_rows", -1)) == 0 for r in relay_rs)
-    vcoll_verified = mode in ("vcoll_allgatherv", "vcoll_reducescatterv") and ok and len(set(shard_rows)) > 1
     if mode == "packed_tree_relay" and relay_ranks and not relay_verified:
         ok = False
         error_override = error_override or f"switch relay rank(s) {relay_ranks} failed relay_verified check"
+    if ok and require_persistent_icb:
+        for r in ranks:
+            if r.get("active_transport") != "persistent_icb":
+                ok = False
+                error_override = f"rank {r.get('rank')} requires persistent_icb, got {r.get('active_transport')}"
+                break
     if ok and min_snr < _MIN_BF16_SNR_DB:
         ok = False
         error_override = error_override or f"min computing rank SNR {min_snr:.2f} dB < {_MIN_BF16_SNR_DB} dB"
@@ -1574,7 +1583,7 @@ def _entry_from_dist_results(
             "shard_rows": list(shard_rows),
             "relay_ranks": list(relay_ranks),
             "relay_verified": bool(relay_verified),
-            "vcoll_verified": bool(vcoll_verified),
+            "vcoll_verified": ok and mode in ("vcoll_allgatherv", "vcoll_reducescatterv") and len(set(shard_rows)) > 1,
             "poison_pill_clean": bool(ok and (not relay_ranks or min_snr >= _MIN_BF16_SNR_DB)),
             "median_gpu_us": round(med_gpu_us, 3),
             "median_wall_us": round(med_wall_us, 3),
@@ -1620,7 +1629,7 @@ def _entry_from_tp_results(
            for key in timing_keys for r in ranks):
         problems.append("Missing, non-finite, or mismatched rank trial timings")
     min_snr = min((float(r.get("snr_db", -100.0)) for r in ranks if r.get("K_r", 0) > 0), default=-100.0)
-    if not math.isfinite(min_snr) or min_snr < _MIN_BF16_SNR_DB:
+    if not math.isfinite(min_snr) or min_snr < _MIN_FP8_TP_SNR_DB:
         problems.append(f"Worst contributor SNR {min_snr:.2f} dB is below the certification gate")
     relay_ids = {int(r["node_id"]) for r in ranks if r.get("K_r") == 0 and r.get("relay_active") and r.get("relay_rx_bytes", 0) > 0}
     if relay_ids != set(candidate.relay_ranks):
@@ -1878,6 +1887,7 @@ def _run_ssh_metal_tcp_collective(
         world_size=ws,
         available_cluster_ranks=available_cluster_ranks,
         ranks=ranks_out,
+        require_persistent_icb=False,
         shard_rows=shard_rows,
         relay_ranks=relay_ranks,
     )
@@ -2002,6 +2012,7 @@ def run_live_distributed_suite(
                         pid, mode, rows=rows, cols=cols, world_size=4,
                         available_cluster_ranks=available_cluster_ranks,
                         ranks=all_ranks, shard_rows=sh_rows, relay_ranks=rels,
+                        require_persistent_icb=False,
                         error_override=err_s,
                     )
                 )
@@ -2042,6 +2053,7 @@ def run_live_distributed_suite(
                         pid, mode, rows=rows, cols=cols, world_size=2,
                         available_cluster_ranks=available_cluster_ranks,
                         ranks=[], shard_rows=sh_rows, relay_ranks=rels,
+                        require_persistent_icb=False,
                         error_override=f"sm120 dist-worker failed rc={res.returncode}: {(res.stderr or res.stdout)[-300:]}",
                     )
                 )
@@ -2052,6 +2064,7 @@ def run_live_distributed_suite(
                         available_cluster_ranks=available_cluster_ranks,
                         ranks=list(parsed.get("ranks") or ()),
                         shard_rows=sh_rows, relay_ranks=rels,
+                        require_persistent_icb=False,
                         error_override=str(parsed.get("error") or ""),
                     )
                 )
