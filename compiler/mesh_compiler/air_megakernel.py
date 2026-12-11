@@ -2019,10 +2019,13 @@ def compile_persistent_megakernel(
                             f"  %d{di}_g2 = insertelement <2 x i32> %d{di}_g2a, i32 {t_glob}, i64 1\n"
                         )
                     else:
+                        from .tile_morphism_ir import solve_cta_swizzle_traversal
+                        mk_slc_b = sum(max(int(die.slc_bytes), int(die.l2_bytes)) for die in node.dies) or (16 * 1024 * 1024)
+                        mk_trav = solve_cta_swizzle_traversal(gx, gy, bm=64, bn=64, k_dim=1024, l2_bytes=mk_slc_b)
                         decomp_lines.append(
-                            f"  %d{di}_gx = urem i32 {t_glob}, {gx}\n  %d{di}_gy = udiv i32 {t_glob}, {gx}\n"
-                            f"  %d{di}_g2a = insertelement <2 x i32> undef, i32 %d{di}_gx, i64 0\n"
-                            f"  %d{di}_g2 = insertelement <2 x i32> %d{di}_g2a, i32 %d{di}_gy, i64 1\n"
+                            mk_trav.emit_air_invert_sigma(t_glob, tm_out=f"%d{di}_gx", tn_out=f"%d{di}_gy", pfx=f"d{di}_sw")
+                            + f"  %d{di}_g2a = insertelement <2 x i32> undef, i32 %d{di}_gx, i64 0\n"
+                            + f"  %d{di}_g2 = insertelement <2 x i32> %d{di}_g2a, i32 %d{di}_gy, i64 1\n"
                         )
                     call_args.append(f"<2 x i32> %d{di}_g2")
                 elif sk == "group_u3":

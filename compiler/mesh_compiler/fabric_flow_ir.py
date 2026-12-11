@@ -521,6 +521,8 @@ class CollectiveStagePlan:
     rank_page_offsets: tuple[int, ...] = ()
     rank_row_counts: tuple[int, ...] = ()
     relay_ranks: tuple[int, ...] = ()
+    routing_hypergraph: Any = None
+    quotient_plan: Any = None
 @dataclass(frozen=True)
 class CollectiveExecutionPlan:
     stages: tuple[CollectiveStagePlan, ...]; est_us: float; bottleneck_node_id: int; strip_count: int
@@ -531,6 +533,8 @@ class CollectiveExecutionPlan:
     active_participants: tuple[int, ...] = ()
     contributors_mask: int = 0
     rank_shard_counts: tuple[int, ...] = ()
+    routing_hypergraph: Any = None
+    quotient_plan: Any = None
 
 @dataclass(frozen=True)
 class StageParticipantSubsetPlan:
@@ -563,6 +567,7 @@ class OuterAxisFissionPlan:
     working_set_bytes: int; cache_cap_bytes: int; cache_bw_gbs: float
     baseline_us: float; pipelined_us: float; speedup: float
     stage_transfer_ids: tuple[str, ...] = (); reason: str = ""
+    epoch_bounds: tuple[tuple[int, int], ...] = ()
 
 class ExecutionTransport(str, Enum):
     PERSISTENT_MEGAKERNEL = "persistent_megakernel"
@@ -619,6 +624,8 @@ class DagExecutionSchedule:
     fission_plan: OuterAxisFissionPlan | None = None
     total_est_saved_us: float = 0.0
     lowering_plan: ExecutionLoweringPlan | None = None
+    est_makespan_us: float = 0.0
+    quotient_overlap_us: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -1023,9 +1030,49 @@ def solve_collective_execution_plan(
                     saved += kick_save
         return tuple(out_l), round(max(0.0, base_us - saved), 4)
     my_arch = None
+    _steiner_cache: dict[str, Any] = {}
     def _plan(sts: tuple[CollectiveStagePlan, ...], eu: float, bn: int, sc: int, kind: str) -> CollectiveExecutionPlan:
+        from .tile_morphism_ir import (
+            Locus as _TMLocus,
+            solve_steiner_placement_and_routing as _solve_steiner,
+            solve_sync_group_quotient as _solve_q,
+        )
         ann_sts, ann_us = _annotate_stages(sts, eu)
-        return CollectiveExecutionPlan(ann_sts, ann_us, bn, sc, tuple(pn), kind, ws, tot_in_b, tot_out_b, eb, row_bytes_v, wire_codec=wc_norm, sync_contract=stage_sync, rank_row_counts=rank_row_counts)
+        s0_ax = str(ann_sts[0].strip_axis) if ann_sts else "row"
+        pref_ax: Any = s0_ax if s0_ax in ("row", "col", "2d") else "auto"
+        q_plan = _solve_q(
+            max(1, int(grid_row)), max(1, int(grid_col)),
+            target_groups=max(1, int(sc)), prefer_axis=pref_ax,
+            ragged_group_extents=rank_row_counts if (explicit_ragged and len(rank_row_counts) == ws) else None,
+        )
+        rhg_sol = _steiner_cache.get(kind)
+        if rhg_sol is None and ws >= 1:
+            loci_p = tuple(_TMLocus(node_id=int(p.node_id), device_id=int(p.device_id)) for p in participants)
+            fab_links = tuple(
+                (
+                    _TMLocus(node_id=int(lk.src_node), device_id=int(lk.src_device)),
+                    _TMLocus(node_id=int(lk.dst_node), device_id=int(lk.dst_device)),
+                    float(lk.effective_bw_gbs()),
+                    float(lk.latency_us),
+                    f"{lk.transport}_n{lk.src_node}_to_n{lk.dst_node}",
+                )
+                for lk in getattr(fabric, "links", ())
+            )
+            rhg_sol = _solve_steiner(
+                loci_p, fab_links, demand_mode=kind, payload_bytes=max(1, tot_in_b),
+                root_rank=int(root_rank) % ws if ws > 0 else 0,
+                src_rank=int(src_rank) % ws if ws > 0 else 0,
+                dst_rank=int(dst_rank) % ws if ws > 0 else 0,
+                scan_direction="reverse" if kind in ("suffix_scan", "affine_scan_rev") else "forward",
+            )
+            _steiner_cache[kind] = rhg_sol
+        rhg_obj = rhg_sol.hypergraph if rhg_sol is not None else None
+        ann_sts_q = tuple(replace(s, routing_hypergraph=rhg_obj, quotient_plan=q_plan) for s in ann_sts)
+        return CollectiveExecutionPlan(
+            ann_sts_q, ann_us, bn, sc, tuple(pn), kind, ws, tot_in_b, tot_out_b, eb, row_bytes_v,
+            wire_codec=wc_norm, sync_contract=stage_sync, rank_row_counts=rank_row_counts,
+            routing_hypergraph=rhg_obj, quotient_plan=q_plan,
+        )
     if ws <= 1 or rows <= 0 or cols <= 0: return _plan((), 0.0, pn[0] if pn else 0, 1, ck)
     caps = _resolve_fabric_dma_caps(fabric, dma_caps)
     pbytes, bstride, gslots, mstrips, rem_sl0 = max(1, int(caps.page_bytes)), max(1, int(caps.bulk_stride_pages)), max(1, int(caps.gen_slots)), max(1, int(caps.max_row_strips)), max(0, int(remaining_ring_slots))
@@ -1157,7 +1204,13 @@ def solve_collective_execution_plan(
                 if is_comp_wc:
                     cand_pairs.extend((s, "col") for s in range(2, min(mstrips, int(sg_col)) + 1) if sg_col % s == 0 and cols % (s * 64) == 0 and (_strip_aligned_comp_pages(sr, s) // s) >= 1 and gslots * s * 6 <= asl)
                 else:
-                    cand_pairs.extend((s, "col") for s in range(2, min(mstrips, int(sg_col), ppf) + 1) if sg_col % s == 0 and cols % (s * 4) == 0 and ppf % s == 0 and (ppf // s) >= 1 and gslots * s <= asl)
+                    # Allow column strips even when sr == 1 (eff_rows == 1) and cols % (s * 4) == 0!
+                    cand_pairs.extend((s, "col") for s in range(2, min(mstrips, int(sg_col), max(2, ppf)) + 1) if sg_col % s == 0 and cols % (s * 4) == 0 and (ppf % s == 0 or sr == 1) and gslots * s <= asl)
+            if sg >= 2 and sg_col >= 2 and not is_comp_wc:
+                # 2D SyncGroup quotient candidates (gm * gn = s)
+                for s in range(4, min(mstrips, int(sg) * int(sg_col), ppf) + 1):
+                    if ppf % s == 0 and (ppf // s) >= 1 and gslots * s <= asl:
+                        cand_pairs.append((s, "2d"))
         for s, ax in cand_pairs:
             if (ev := _eval_s(s, ax))[0] < bu - 1e-9: bu, bm, bs, bmp, bsl, baxis = ev[0], TRANSPORT_DIRECT_RING, int(s), ev[1], gslots * int(s), ax
         return (bm, bs, bmp, round(bu, 4), bsl, baxis)

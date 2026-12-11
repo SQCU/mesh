@@ -165,23 +165,212 @@ def open_execution_receipt(solved: Any, consumer_name: str, *, world_size: int =
 def discharge_transfer_receipt(receipt: Any, op_id: str, *, world_size: int, local_reason: str = "world_size==1 local blit") -> tuple[Any, Any]:
     if receipt is None: return None, None
     if world_size == 1:
-        for k in ("crossing_transport", "collective_execution", "chained_transfer", "mixed_stratum_tp_plan", "stage_participant_subset", "wire_codec"):
+        for k in ("crossing_transport", "collective_execution", "chained_transfer", "direct_ring_publish", "mixed_stratum_tp_plan", "stage_participant_subset", "wire_codec"):
             if receipt.has(k, op_id): receipt.acknowledge(k, op_id, reason=local_reason)
         return None, None
     cex, wc = receipt.consume("collective_execution", op_id), receipt.consume("wire_codec", op_id)
-    receipt.consume_optional("crossing_transport", op_id)
-    receipt.consume_optional("direct_ring_publish", op_id)
-    receipt.consume_optional("chained_transfer", op_id)
+    xport = receipt.consume_optional("crossing_transport", op_id)
+    dr_pub = receipt.consume_optional("direct_ring_publish", op_id)
+    ch_tx = receipt.consume_optional("chained_transfer", op_id)
     sp_plan = receipt.consume_optional("mixed_stratum_tp_plan", op_id)
     sub_plan = receipt.consume_optional("stage_participant_subset", op_id)
-    if cex is not None and (sp_plan is not None or sub_plan is not None):
-        # Attach discharged heterogeneous subgroup plans directly onto collective execution metadata
-        try:
-            object.__setattr__(cex, "_discharged_mixed_stratum_tp_plan", sp_plan)
-            object.__setattr__(cex, "_discharged_stage_participant_subset", sub_plan)
-        except Exception:
-            pass
+    if cex is not None:
+        # Attach all discharged solver properties directly onto collective execution metadata
+        # so zero discharged receipts are silently dropped before backend lowering.
+        for attr_nm, val in (
+            ("_discharged_crossing_transport", xport),
+            ("_discharged_direct_ring_publish", dr_pub),
+            ("_discharged_chained_transfer", ch_tx),
+            ("_discharged_mixed_stratum_tp_plan", sp_plan),
+            ("_discharged_stage_participant_subset", sub_plan),
+        ):
+            if val is not None:
+                try:
+                    object.__setattr__(cex, attr_nm, val)
+                except Exception:
+                    pass
     return cex, wc
+
+
+def apply_discharged_transfer_plans(
+    cex: Any, *, rank: int, world_size: int, total_rows: int = 0, row_bytes: int = 0,
+) -> tuple[Any, frozenset[int] | None]:
+    """Apply discharged `mixed_stratum_tp_plan` and `stage_participant_subset` onto `cex`.
+
+    Returns ``(updated_cex, active_participant_ranks_or_None)``. When ``active_ranks`` is not
+    ``None`` and ``rank not in active_ranks``, the calling backend must skip peer TX/RX cleanly
+    without stalling on non-participating peers.
+    """
+    if cex is None:
+        return None, None
+    sp_plan = getattr(cex, "_discharged_mixed_stratum_tp_plan", None)
+    sub_plan = getattr(cex, "_discharged_stage_participant_subset", None)
+    active_ranks: frozenset[int] | None = None
+    if sub_plan is not None:
+        if hasattr(sub_plan, "contributors_mask") and int(getattr(sub_plan, "contributors_mask", 0) or 0) > 0:
+            cmask = int(getattr(sub_plan, "contributors_mask"))
+            active_ranks = frozenset(r for r in range(max(1, world_size)) if (cmask & (1 << r)) != 0)
+        elif hasattr(sub_plan, "active_participants") and tuple(getattr(sub_plan, "active_participants", None) or ()):
+            ap = tuple(int(x) for x in getattr(sub_plan, "active_participants"))
+            cex_parts = tuple(int(x) for x in (getattr(cex, "participants", None) or ()))
+            if cex_parts and all(x in cex_parts for x in ap) and not all(0 <= x < world_size for x in ap):
+                active_ranks = frozenset(cex_parts.index(x) for x in ap)
+            else:
+                active_ranks = frozenset(x for x in ap if 0 <= x < world_size)
+        elif isinstance(sub_plan, Mapping):
+            raw_r = sub_plan.get("ranks") or sub_plan.get("participants") or sub_plan.get("active_ranks")
+            if raw_r is None and sub_plan:
+                union_r: set[int] = set()
+                for v in sub_plan.values():
+                    if isinstance(v, (tuple, list, set, frozenset)):
+                        union_r.update(int(x) for x in v)
+                if union_r:
+                    active_ranks = frozenset(union_r)
+            elif isinstance(raw_r, (tuple, list, set, frozenset)):
+                active_ranks = frozenset(int(x) for x in raw_r)
+        elif hasattr(sub_plan, "ranks") and getattr(sub_plan, "ranks", None) is not None:
+            active_ranks = frozenset(int(x) for x in getattr(sub_plan, "ranks"))
+        elif isinstance(sub_plan, (tuple, list, set, frozenset)):
+            active_ranks = frozenset(int(x) for x in sub_plan)
+    stages = tuple(getattr(cex, "stages", ()) or ())
+    if not stages or (sp_plan is None and active_ranks is None):
+        return cex, active_ranks
+    eff_row_b = max(1, int(row_bytes or getattr(cex, "row_bytes", 0) or 1))
+    # Derive per-rank row counts / shard bytes from StratumPlacementPlan or StageParticipantSubsetPlan
+    sp_row_counts: tuple[int, ...] = ()
+    sp_row_offsets: tuple[int, ...] = ()
+    sp_shard_bytes: tuple[int, ...] = ()
+    if sp_plan is not None and world_size > 0:
+        if hasattr(sp_plan, "assignments") and tuple(getattr(sp_plan, "assignments", None) or ()) and bool(getattr(sp_plan, "use_partitioned", True)) and total_rows > 0:
+            cex_parts = tuple(int(x) for x in (getattr(cex, "participants", None) or ()))
+            r_w = [0.0] * world_size
+            for asgn in getattr(sp_plan, "assignments"):
+                kw = float(max(1, int(getattr(asgn, "k_width", 1) or 1)))
+                ps = tuple(int(p) for p in (getattr(asgn, "participants", None) or ()))
+                if not ps:
+                    continue
+                per_r = kw / float(len(ps))
+                for p in ps:
+                    ri = cex_parts.index(p) if (cex_parts and p in cex_parts and p >= world_size) else p
+                    if 0 <= ri < world_size:
+                        r_w[ri] += per_r
+            wsum = sum(r_w)
+            if wsum > 0.0:
+                cnts = [int(round(total_rows * (w / wsum))) for w in r_w]
+                diff = int(total_rows) - sum(cnts)
+                if diff != 0:
+                    idx_max = max(range(len(cnts)), key=lambda i: cnts[i])
+                    cnts[idx_max] = max(0, cnts[idx_max] + diff)
+                sp_row_counts = tuple(cnts)
+        elif hasattr(sp_plan, "rank_row_counts") and tuple(getattr(sp_plan, "rank_row_counts", None) or ()):
+            sp_row_counts = tuple(int(c) for c in getattr(sp_plan, "rank_row_counts"))
+        elif hasattr(sp_plan, "rank_fractions") and tuple(getattr(sp_plan, "rank_fractions", None) or ()) and total_rows > 0:
+            fracs = tuple(max(0.0, float(f)) for f in getattr(sp_plan, "rank_fractions"))
+            fsum = sum(fracs)
+            if len(fracs) == world_size and fsum > 0.0:
+                cnts = [int(round(total_rows * (f / fsum))) for f in fracs]
+                diff = int(total_rows) - sum(cnts)
+                if diff != 0:
+                    idx_max = max(range(len(cnts)), key=lambda i: cnts[i])
+                    cnts[idx_max] = max(0, cnts[idx_max] + diff)
+                sp_row_counts = tuple(cnts)
+    if not sp_row_counts and sub_plan is not None and hasattr(sub_plan, "rank_shard_counts"):
+        sub_rc = tuple(int(c) for c in (getattr(sub_plan, "rank_shard_counts", None) or ()))
+        if len(sub_rc) == world_size and sum(sub_rc) > 0:
+            sp_row_counts = sub_rc
+    if sp_row_counts and len(sp_row_counts) == world_size:
+        acc = 0
+        offs: list[int] = []
+        for c in sp_row_counts:
+            offs.append(acc)
+            acc += c
+        sp_row_offsets = tuple(offs)
+        sp_shard_bytes = tuple(c * eff_row_b for c in sp_row_counts)
+    new_stages = []
+    changed = False
+    for st in stages:
+        upd: dict[str, Any] = {}
+        existing_rc = tuple(int(c) for c in (getattr(st, "rank_row_counts", None) or ()))
+        if sp_row_counts and (not existing_rc or (len(set(existing_rc)) <= 1 and len(set(sp_row_counts)) > 1)):
+            upd["rank_row_counts"] = sp_row_counts
+            upd["rank_row_offsets"] = sp_row_offsets
+            existing_sb = tuple(int(b) for b in (getattr(st, "rank_shard_bytes", None) or ()))
+            if not existing_sb or (len(set(existing_sb)) <= 1 and len(set(sp_shard_bytes)) > 1):
+                upd["rank_shard_bytes"] = sp_shard_bytes
+        if active_ranks is not None:
+            raw_flows = tuple(getattr(st, "flow_slices", ()) or ())
+            if raw_flows:
+                filt_flows = tuple(
+                    fl for fl in raw_flows
+                    if int(getattr(fl, "src_rank", -1)) in active_ranks and int(getattr(fl, "dst_rank", -1)) in active_ranks
+                )
+                if len(filt_flows) != len(raw_flows):
+                    upd["flow_slices"] = filt_flows
+            pm = int(getattr(st, "peer_mask", 0) or 0)
+            active_mask = sum(1 << r for r in active_ranks if 0 <= r < 64)
+            if pm and (pm & ~active_mask):
+                upd["peer_mask"] = pm & active_mask
+        if upd:
+            changed = True
+            new_stages.append(replace(st, **upd))
+        else:
+            new_stages.append(st)
+    if not changed:
+        return cex, active_ranks
+    new_cex = replace(cex, stages=tuple(new_stages))
+    for attr_nm in (
+        "_discharged_crossing_transport", "_discharged_direct_ring_publish",
+        "_discharged_chained_transfer", "_discharged_mixed_stratum_tp_plan",
+        "_discharged_stage_participant_subset",
+    ):
+        if (v := getattr(cex, attr_nm, None)) is not None:
+            try:
+                object.__setattr__(new_cex, attr_nm, v)
+            except Exception:
+                pass
+    return new_cex, active_ranks
+
+
+def inject_outer_fission_metadata(solved: SolvedTileGraph) -> SolvedTileGraph:
+    """Propagate solved `OuterAxisFissionPlan` (`epoch_bounds`) into op `TileMonoidProgram.metadata`.
+
+    Ensures outer-axis cache-bounded fission epochs solved by `solve_fission_traversal_epochs`
+    actually drive emitted CTA/threadgroup `invert_sigma` traversals in AIR and CUDA silicon.
+    """
+    sched = getattr(solved, "execution_schedule", None)
+    fp = getattr(sched, "fission_plan", None) if sched is not None else None
+    if fp is None and getattr(solved, "solver_ledger", None) is not None:
+        fp = solved.solver_ledger.get("outer_fission_plan", "graph")
+    if fp is None or not bool(getattr(fp, "enabled", False)):
+        return solved
+    n_ep = max(1, int(getattr(fp, "fission_factor", None) or getattr(fp, "num_chunks", 1) or 1))
+    ep_bounds = tuple(tuple(int(x) for x in b) for b in (getattr(fp, "epoch_bounds", ()) or ()))
+    if not ep_bounds and n_ep > 1 and tuple(getattr(fp, "slice_extents", None) or ()):
+        cur_e = 0
+        bnds_tmp: list[tuple[int, int]] = []
+        for sz_e in getattr(fp, "slice_extents"):
+            bnds_tmp.append((cur_e, cur_e + int(sz_e)))
+            cur_e += int(sz_e)
+        ep_bounds = tuple(bnds_tmp)
+    target_ops = frozenset(str(oid) for oid in (getattr(fp, "op_ids", ()) or ()))
+    if n_ep <= 1 and not ep_bounds:
+        return solved
+    changed = False
+    new_ops: list[SolvedTileOp] = []
+    for op in solved.ops:
+        if op.tile_program is None or (target_ops and op.op_id not in target_ops):
+            new_ops.append(op)
+            continue
+        md = dict(op.tile_program.metadata)
+        if int(md.get("fission_epochs", 1) or 1) == n_ep and tuple(md.get("fission_m_bounds", ()) or ()) == ep_bounds:
+            new_ops.append(op)
+            continue
+        md["fission_epochs"] = n_ep
+        if ep_bounds:
+            md["fission_m_bounds"] = ep_bounds
+        new_ops.append(replace(op, tile_program=replace(op.tile_program, metadata=tuple(md.items()))))
+        changed = True
+    return replace(solved, ops=tuple(new_ops)) if changed else solved
 
 def resolve_op_prog(op: SolvedTileOp) -> TileMonoidProgram:
     if (prog := op.tile_program) is None: raise ValueError(f"SolvedTileOp {op.op_id!r} missing pre-lifted TileMonoidProgram")

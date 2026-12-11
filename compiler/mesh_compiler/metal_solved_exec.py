@@ -32,9 +32,9 @@ from .fabric_flow_ir import CrossingEpilogueFusion, DagExecutionSchedule, Execut
 from .graph_lowering_dp import SolvedTileGraph, SolvedTileOp, compile_to_solved_tile_graph
 from .hardware_model import NodeArch, air_capability_for_node, get_node_arch
 from .solved_graph_executor import (
-    ARENA_ALIGN_BYTES, BaseSolvedGraphExecutor, allow_frontend,
+    ARENA_ALIGN_BYTES, BaseSolvedGraphExecutor, allow_frontend, apply_discharged_transfer_plans,
     auto_pack_weights, build_transfer_plan_lookup, ceil_div, discharge_transfer_receipt,
-    edge_torch_dtype, extract_transfer_spec, is_transfer_solved_op, merge_param_tensors, open_execution_receipt,
+    edge_torch_dtype, extract_transfer_spec, inject_outer_fission_metadata, is_transfer_solved_op, merge_param_tensors, open_execution_receipt,
     prepare_graph_memory_layout, resolve_compiled_schedule, resolve_edge_bytes,
     resolve_indirect_grid_binding, resolve_op_prog, resolve_weight_stream_map,
     torch_dtype_nbytes, validate_solved_graph, verify_solved_sync_edges,
@@ -1028,6 +1028,7 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
         self._active_transport: ExecutionTransport = ExecutionTransport.HOST_SEGMENTED
         self._mega_artifact: Any = None
         self._edge_bindings: dict[str, _BufBinding] = {}
+        self._layout_slab_offsets: dict[str, int] = {}
         self._layout_writeback_pairs: tuple[tuple[str, str, int], ...] = ()
         self._submit_impl: Callable[[tuple[torch.Tensor, ...]], MetalPendingStep] = self._submit_host_segmented
         self._run_impl: Callable[[tuple[torch.Tensor, ...]], Any] = self._run_via_submit
@@ -1068,6 +1069,7 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
         return compile_to_solved_tile_graph(work_graph, eff_node, input_names=input_names, output_names=output_names, state_pairs=state_pairs, persistent_ports=persistent_ports, fabric=live_fab, dma_caps=live_caps, participants=live_parts, world_size=self.world_size, rank=self.rank, weight_codecs=weight_codecs)
 
     def _lower_graph_with_transfers(self, solved: SolvedTileGraph, node: NodeArch) -> LoweredSolvedGraph:
+        solved = inject_outer_fission_metadata(solved)
         if self.world_size == 1:
             solved = replace(solved, ops=tuple(
                 replace(op, tile_program=replace(op.tile_program, metadata=tuple((k, v) for k, v in op.tile_program.metadata if k not in ("direct_ring_publish", "publish_wire_codec"))))
@@ -1115,6 +1117,7 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
         layout = prepare_graph_memory_layout(solved, param_tensors=self.param_tensors, packed_weights=self.packed_weights, page_table_plan=self.page_table_plan, program_id=self.program_id, min_edge_bytes=16)
         self.program_id = layout.program_id
         self.arena_bytes = layout.total_bytes
+        self._layout_slab_offsets = dict(layout.slab_offsets)
         if layout.total_bytes > 0:
             if self.shared_page_table_buf is None:
                 self.shared_page_table_buf = self._alloc_owned(layout.total_bytes)
@@ -1280,7 +1283,7 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
             return
         lib = _load_metal_graph_exec_lib()
         mtl_ver = int(lib.mesh_metal_graph_available(self.device.device_handle))
-        if mtl_ver <= 0 or (self._has_multi_stream and mtl_ver < 4):
+        if mtl_ver <= 0:
             self._active_transport = ExecutionTransport.HOST_SEGMENTED
             return
         all_sids = (0, *self._secondary_streams) if self._has_multi_stream else (0,)
@@ -1302,7 +1305,7 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
             mega_out_bufs: tuple[tuple[MetalBuffer, ...], ...] | None = None
             kplan = plan.persistent_kernel_plan
             can_bound_mtl3_mega = bool(kplan is not None and kplan.domain_binding_recipe != "none" and kplan.domain_binding_ids)
-            if requested is ExecutionTransport.PERSISTENT_MEGAKERNEL and (mtl_ver >= 4 or can_bound_mtl3_mega) and not self._has_multi_stream:
+            if requested is ExecutionTransport.PERSISTENT_MEGAKERNEL and (mtl_ver >= 4 or can_bound_mtl3_mega):
                 live_ops = tuple(op for op in self.solved_tile_graph.ops if op.op_id not in self._execution_schedule.absorbed_ops)
                 if kplan is not None and kplan.execution_mode in ("single_domain", "die_partitioned", "multi_dispatch_domain"):
                     from .solver_dispatch import EMITTERS
@@ -1886,7 +1889,13 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
 
     def _init_direct_ring(self, node: NodeArch, graph_sig: str, total_crossings: int) -> Any:
         from .metal_direct_ring import Mesh0AotSession
-        self._direct_ring = Mesh0AotSession(self.device, rank=self.rank, world_size=self.world_size, comm_id=self._comm_id, graph_sig=graph_sig, gpu_cores=max(8, int(node.total_cus)), gen_slots=self._gen_slots, total_crossings=total_crossings)
+        self._direct_ring = Mesh0AotSession(
+            self.device, rank=self.rank, world_size=self.world_size, comm_id=self._comm_id,
+            graph_sig=graph_sig, gpu_cores=max(8, int(node.total_cus)), gen_slots=self._gen_slots,
+            total_crossings=total_crossings,
+            slab_offsets=self._layout_slab_offsets,
+            page_table_buf=self.shared_page_table_buf,
+        )
         return self._direct_ring
 
     def _ensure_direct_ring_session(self) -> Any:
@@ -1989,12 +1998,21 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
         )
         tx_vec_len = int(op_attrs.get("carrier_vec_len", 0) or 0)
         cexec, raw_wc = discharge_transfer_receipt(receipt, op.op_id, world_size=self.world_size)
+        dtype_str = "fp32" if edge_torch_dtype(op.in_state) == torch.float32 else "bf16"
+        elem_b = 4 if dtype_str == "fp32" else 2
+        cexec, active_ranks = apply_discharged_transfer_plans(
+            cexec, rank=self.rank, world_size=self.world_size,
+            total_rows=max(1, int(getattr(edge, "num_rows", 1) or 1)),
+            row_bytes=max(elem_b, int(getattr(edge, "row_elems", 1) or 1) * elem_b),
+        )
+        if active_ranks is not None and self.rank not in active_ranks:
+            if in_b.buf is out_b.buf and in_b.offset == out_b.offset:
+                return ([], edge)
+            return ([_MetalKernelDispatch(op.op_id, op.lowering_isa, None, (1, 1, 1), (1, 1, 1), ((0, in_b.buf, in_b.offset), (1, out_b.buf, out_b.offset)), blit_step=_MetalBlitStep(in_b.buf, in_b.offset, out_b.buf, out_b.offset, min(in_b.nbytes, out_b.nbytes)), label=f"transfer_{ck}_inactive_rank_blit")], edge)
         wire_codec = str(raw_wc or "bf16").strip().lower()
         if not getattr(cexec, "stages", ()):
             raise RuntimeError(f"CollectiveExecutionPlan for {op.op_id!r} has 0 stages")
         session = self._ensure_direct_ring_session()
-        dtype_str = "fp32" if edge_torch_dtype(op.in_state) == torch.float32 else "bf16"
-        elem_b = 4 if dtype_str == "fp32" else 2
         out_is_fwht64_i8 = bool(op.out_state.is_fwht64 and op.out_state.is_i8)
         out_is_fwht64_bf16 = bool(op.out_state.is_fwht64 and op.out_state.is_bf16)
         in_se, out_se = ctx.solved.edges.get(op.in_edges[0]), ctx.solved.edges.get(op.out_edges[0])
@@ -2443,8 +2461,8 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
             if step_gen > 0:
                 enc0.encode_wait_event(self._step_event, step_gen)
             self._blit_step_inputs(enc0, in_ring)
-            extra_cmds.append(enc0.commit_async(ev0, ev_base[0] + 1))
-            encs: dict[int, MetalCommandEncoder] = {0: self.device.new_command_encoder(resident_resources=res_ext, stream_id=0, use_autorelease_pool=False)}
+            enc0.encode_signal_event(ev0, ev_base[0] + 1)
+            encs: dict[int, MetalCommandEncoder] = {0: enc0}
             for sid in self._secondary_streams:
                 es = self.device.new_command_encoder(resident_resources=res_ext, stream_id=sid, use_autorelease_pool=False)
                 es.encode_wait_event(ev0, ev_base[0] + 1)
@@ -2465,8 +2483,7 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                     step[3]()
                     enc = encs[sid]
                 if (sev := self._stream_signal_after.get(d_idx)) is not None:
-                    extra_cmds.append(enc.commit_async(self._stream_events[sid], ev_base[sid] + sev))
-                    encs[sid] = self.device.new_command_encoder(resident_resources=res_ext, stream_id=sid, use_autorelease_pool=False)
+                    enc.encode_signal_event(self._stream_events[sid], ev_base[sid] + sev)
             for sid in self._secondary_streams:
                 extra_cmds.append(encs[sid].commit_async(self._stream_events[sid], ev_base[sid] + self._stream_done_ev[sid]))
             enc_fin = encs[0]

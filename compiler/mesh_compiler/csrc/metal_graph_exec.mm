@@ -1427,6 +1427,130 @@ static const ExecOps kExecOpsDirectMtl3Single = {
     mtl3_single_submit_impl, direct_wait_impl, mtl3_single_run_sync_impl, direct_slot_gpu_us_impl, direct_shutdown_impl,
 };
 
+static int mtl3_multi_submit_impl(
+    MeshMetalGraph *g, int g_slot, uint64_t step_gen, int n_inputs,
+    const void *const *in_cpu_ptrs, const uint64_t *in_nbytes,
+    int use_input_blits, int use_output_blits, int serialize_with_prev, int want_feedback,
+    uint32_t *out_seq, void **out_timing_handle
+) {
+    park_other_resident_if_needed(g);
+    if (int rc = copy_host_inputs(g, g_slot, n_inputs, in_cpu_ptrs, in_nbytes, use_input_blits); rc != 0) return rc;
+    uint32_t seq = ++g->next_seq;
+    g->slot_seq[g_slot] = seq;
+    MeshMetalTimestampHandle *th = g->slot_handles[g_slot];
+    th->_seq = seq;
+    th->_has_fb = (want_feedback != 0);
+
+    @autoreleasepool {
+        const int ns = g->num_streams;
+        std::vector<uint64_t> ev_base(ns, 0);
+        for (int s = 0; s < ns; s++) ev_base[s] = step_gen * g->stream_ev_strides[s];
+        std::vector<id<MTLCommandBuffer>> cbs(ns, nil);
+        std::vector<id<MTLComputeCommandEncoder>> ces(ns, nil);
+        std::vector<bool> has_disp(ns, false);
+        for (int s = 0; s < ns; s++) {
+            cbs[s] = [g->q3[s] commandBufferWithUnretainedReferences];
+        }
+        if (serialize_with_prev && g->step_event && step_gen > 0) {
+            [cbs[0] encodeWaitForEvent:g->step_event value:step_gen];
+        }
+        if (use_input_blits && !g->inputs.empty()) {
+            id<MTLBlitCommandEncoder> be = [cbs[0] blitCommandEncoder];
+            for (const auto &ib : g->inputs) {
+                if (ib.nbytes > 0) [be copyFromBuffer:ib.ring_bufs[g_slot] sourceOffset:ib.ring_offs[g_slot] toBuffer:ib.dst_buf destinationOffset:ib.dst_off size:ib.nbytes];
+            }
+            [be endEncoding];
+        }
+        [cbs[0] encodeSignalEvent:g->stream_events[0] value:(ev_base[0] + 1)];
+        for (int s = 1; s < ns; s++) {
+            [cbs[s] encodeWaitForEvent:g->stream_events[0] value:(ev_base[0] + 1)];
+        }
+        auto end_ce = [&](int sid) {
+            if (ces[sid]) { [ces[sid] endEncoding]; ces[sid] = nil; has_disp[sid] = false; }
+        };
+        auto ensure_ce = [&](int sid) -> id<MTLComputeCommandEncoder> {
+            if (!ces[sid]) {
+                ces[sid] = [cbs[sid] computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                if (!g->extra_residents.empty()) {
+                    [ces[sid] useResources:g->extra_residents.data() count:g->extra_residents.size() usage:(MTLResourceUsageRead | MTLResourceUsageWrite)];
+                }
+            }
+            return ces[sid];
+        };
+        for (const auto &st : g->steps) {
+            int sid = st.stream_id;
+            if (!st.stream_waits.empty()) {
+                end_ce(sid);
+                for (const auto &w : st.stream_waits) {
+                    [cbs[sid] encodeWaitForEvent:g->stream_events[w.first] value:(ev_base[w.first] + w.second)];
+                }
+            }
+            if (st.kind == 2) {
+                end_ce(sid);
+                id<MTLBlitCommandEncoder> be = [cbs[sid] blitCommandEncoder];
+                [be copyFromBuffer:st.blit_src sourceOffset:st.blit_src_off toBuffer:st.blit_dst destinationOffset:st.blit_dst_off size:st.blit_size];
+                [be endEncoding];
+            } else {
+                id<MTLComputeCommandEncoder> enc = ensure_ce(sid);
+                if (st.needs_barrier_before && has_disp[sid]) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                [enc setComputePipelineState:st.pso];
+                for (const auto &bb : st.slot_bufs[g_slot]) [enc setBuffer:bb.buf offset:bb.off atIndex:bb.slot];
+                for (const auto &cb_item : st.consts) [enc setBytes:cb_item.bytes.data() length:cb_item.bytes.size() atIndex:cb_item.slot];
+                if (st.kind == 1) {
+                    [enc dispatchThreadgroupsWithIndirectBuffer:st.ind_buf indirectBufferOffset:st.ind_off threadsPerThreadgroup:st.tg];
+                } else {
+                    [enc dispatchThreadgroups:st.grid threadsPerThreadgroup:st.tg];
+                }
+                has_disp[sid] = true;
+            }
+            if (st.has_stream_signal) {
+                end_ce(sid);
+                [cbs[sid] encodeSignalEvent:g->stream_events[sid] value:(ev_base[sid] + st.stream_signal_off)];
+            }
+        }
+        for (int s = 1; s < ns; s++) {
+            end_ce(s);
+            [cbs[s] encodeSignalEvent:g->stream_events[s] value:(ev_base[s] + g->stream_done_offs[s])];
+            [cbs[s] commit];
+        }
+        end_ce(0);
+        for (int s = 1; s < ns; s++) {
+            [cbs[0] encodeWaitForEvent:g->stream_events[s] value:(ev_base[s] + g->stream_done_offs[s])];
+        }
+        if (!g->writebacks.empty() || (use_output_blits && !g->outputs.empty())) {
+            id<MTLBlitCommandEncoder> be = [cbs[0] blitCommandEncoder];
+            for (const auto &wb : g->writebacks) [be copyFromBuffer:wb.src_buf sourceOffset:wb.src_off toBuffer:wb.dst_buf destinationOffset:wb.dst_off size:wb.nbytes];
+            if (use_output_blits) {
+                for (const auto &ob : g->outputs) {
+                    if (ob.nbytes > 0) [be copyFromBuffer:ob.src_buf sourceOffset:ob.src_off toBuffer:ob.ring_bufs[g_slot] destinationOffset:ob.ring_offs[g_slot] size:ob.nbytes];
+                }
+            }
+            [be endEncoding];
+        }
+        id<MTLComputeCommandEncoder> fin_ce = ensure_ce(0);
+        [fin_ce setComputePipelineState:g->pso_done_inc];
+        [fin_ce setBuffer:g->done_flag_buf offset:0 atIndex:0];
+        [fin_ce dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+        [fin_ce endEncoding];
+        if (g->step_event) [cbs[0] encodeSignalEvent:g->step_event value:(step_gen + 1)];
+        g->slot_last_cb3[g_slot] = cbs[0];
+        [cbs[0] commit];
+    }
+    if (out_seq) *out_seq = seq;
+    if (out_timing_handle) *out_timing_handle = (__bridge void *)th;
+    return 0;
+}
+
+static int mtl3_multi_run_sync_impl(MeshMetalGraph *g, int g_slot, uint64_t step_gen, int n_inputs, const void *const *in_cpu_ptrs, const uint64_t *in_nbytes, int use_output_blits) {
+    uint32_t seq = 0;
+    int rc = mtl3_multi_submit_impl(g, g_slot, step_gen, n_inputs, in_cpu_ptrs, in_nbytes, 0, use_output_blits, 0, 0, &seq, nullptr);
+    return rc == 0 ? direct_wait_impl(g, seq, g_slot) : rc;
+}
+
+static const ExecOps kExecOpsDirectMtl3Multi = {
+    mtl3_multi_submit_impl, direct_wait_impl, mtl3_multi_run_sync_impl, direct_slot_gpu_us_impl, direct_shutdown_impl,
+};
+
 // =========================================================================
 // C ABI
 // =========================================================================
@@ -1839,7 +1963,7 @@ int mesh_metal_graph_finalize_with_plan(MeshMetalGraph *g, int requested_transpo
         for (const auto &d : g->mega_domains) {
             if (d.use_cluster_binding) any_cluster_bind = true;
         }
-        bool want_mega = (requested_transport == MESH_MTL_TRANSPORT_PERSISTENT_MEGAKERNEL) && (g->use_mtl4 || any_cluster_bind) && g->num_streams == 1 && !g->mega_domains.empty();
+        bool want_mega = (requested_transport == MESH_MTL_TRANSPORT_PERSISTENT_MEGAKERNEL) && (g->use_mtl4 || any_cluster_bind) && !g->mega_domains.empty();
         bool want_icb = (!want_mega) && (requested_transport == MESH_MTL_TRANSPORT_PERSISTENT_ICB) && can_build_persistent_icb(g);
 
         // Pre-reserve const_slab entries for all ICB copy_u32 counts when building ICB
@@ -1965,8 +2089,7 @@ int mesh_metal_graph_finalize_with_plan(MeshMetalGraph *g, int requested_transpo
             for (const auto &ib : g->inputs) {
                 if (ib.direct_ingest) return -4;
             }
-            if (g->num_streams > 1) return -3;
-            g->ops = &kExecOpsDirectMtl3Single;
+            g->ops = (g->num_streams > 1) ? &kExecOpsDirectMtl3Multi : &kExecOpsDirectMtl3Single;
             g->active_transport = MESH_MTL_TRANSPORT_DIRECT_CB;
             g->finalized = true;
             return 0;

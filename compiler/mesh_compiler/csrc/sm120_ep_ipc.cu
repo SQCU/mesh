@@ -9,6 +9,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -744,6 +745,7 @@ static inline bool resolve_nic_frame(
 
 static void nic_rail_tx_loop(Sm120NicRailCtx* ctx, int rail_idx) {
     const int fd = ctx->rail_fds[rail_idx];
+    uint32_t idle_spins = 0;
     while (!ctx->stop.load(std::memory_order_relaxed)) {
         bool sent = false;
         for (int vc = 0; vc < ctx->num_vcs; ++vc) {
@@ -759,13 +761,26 @@ static void nic_rail_tx_loop(Sm120NicRailCtx* ctx, int rail_idx) {
             ctx->tx_seen[vc] = cur;
             sent = true;
         }
-        if (!sent) std::this_thread::yield();
+        if (sent) {
+            idle_spins = 0;
+        } else if (++idle_spins < 2048U) {
+            std::this_thread::yield();
+        } else {
+            std::this_thread::sleep_for(std::chrono::microseconds(5));
+        }
     }
 }
 
 static void nic_rail_rx_loop(Sm120NicRailCtx* ctx, int rail_idx) {
     const int fd = ctx->rail_fds[rail_idx];
     while (!ctx->stop.load(std::memory_order_relaxed)) {
+        pollfd pfd{fd, POLLIN, 0};
+        const int pr = ::poll(&pfd, 1, 50);
+        if (pr == 0) continue;
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            return;
+        }
         NicRailFrameHdr hdr{};
         if (!io_all_fd(fd, reinterpret_cast<uint8_t*>(&hdr), sizeof(hdr), false)) return;
         if (hdr.vc_id >= static_cast<uint32_t>(ctx->num_vcs) || hdr.payload_bytes > ctx->slot_bytes) return;

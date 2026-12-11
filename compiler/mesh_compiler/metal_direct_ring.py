@@ -8,7 +8,7 @@ Lowers all compiled collectives (`allreduce`, `reducescatter`, `allgather`, `all
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 import ctypes
 from dataclasses import dataclass
 import hashlib
@@ -117,6 +117,8 @@ class DirectRingCrossing:
     rank_shard_pages: tuple[int, ...] = ()
     rank_page_offsets: tuple[int, ...] = ()
     total_gather_pages: int = 0
+    quotient_plan: Any = None
+    page_table_slab_offset: int | None = None
 
 
 def _bind_mesh0_aot_symbols(lib: ctypes.CDLL, ctx_ptr_ty: Any) -> None:
@@ -172,6 +174,8 @@ class Mesh0AotSession:
         gen_slots: int = _K_GEN_SLOTS,
         total_crossings: int = 1,
         timeout_ms: int = 30000,
+        slab_offsets: Mapping[str, int] | None = None,
+        page_table_buf: Any | None = None,
     ) -> None:
         if device._mesh0 is None or not device._mesh0._attached:
             raise RuntimeError("Mesh0AotSession requires an attached /mesh0 MetalDevice")
@@ -179,6 +183,9 @@ class Mesh0AotSession:
         self._lib, self._ctx = self._alloc._lib, self._alloc._ctx
         self.rank, self.world_size = int(rank), int(world_size)
         self.gen_slots, self.total_crossings, self.timeout_ms = max(2, int(gen_slots)), max(1, int(total_crossings)), int(timeout_ms)
+        self.slab_offsets: dict[str, int] = {str(k): int(v) for k, v in (slab_offsets or {}).items()}
+        self.page_table_buf: Any | None = page_table_buf
+        self._bound_slab_keys: set[str] = set()
         self._closed = self._aot_acquired = self._aot_armed = False
         self._coord, self.aot_nhi = 0, True
         self._port_prod = [0] * _MESH_PORTS
@@ -438,12 +445,28 @@ class Mesh0AotSession:
             or (len(set(rank_sh_bytes)) > 1)
         )
 
-        strip_axis = str(getattr(stage_plan, "strip_axis", "row") or "row").strip().lower()
+        q_plan = getattr(stage_plan, "quotient_plan", None)
+        strip_axis = str(getattr(q_plan, "axis", None) or getattr(stage_plan, "strip_axis", "row") or "row").strip().lower()
+        if q_plan is not None and int(getattr(q_plan, "group_count", 0) or 0) >= 1:
+            strip_count = max(strip_count, int(q_plan.group_count))
         cr_rows = max(1, int(getattr(stage_plan, "row_count", 1) or 1))
         cr_cols = max(1, int(total_elems) // cr_rows)
         eff_gx = int(grid_x) if fused_producer_op_id is not None else tx_pages
         eff_gy = int(grid_y) if fused_producer_op_id is not None else 1
-        if strip_axis == "col" and fused_producer_op_id is not None:
+        if q_plan is not None and fused_producer_op_id is not None and int(getattr(q_plan, "group_count", 1) or 1) > 1:
+            q_rg = max(1, int(getattr(q_plan, "row_groups", 1) or 1))
+            q_cg = max(1, int(getattr(q_plan, "col_groups", 1) or 1))
+            if strip_axis == "2d":
+                row_tiles_per_strip = max(1, eff_gx // q_rg)
+                col_tiles_per_strip = max(1, eff_gy // q_cg)
+                expected_tgs_per_strip = row_tiles_per_strip * col_tiles_per_strip
+            elif strip_axis == "col":
+                row_tiles_per_strip = max(1, eff_gy // q_cg)
+                expected_tgs_per_strip = max(1, eff_gx) * row_tiles_per_strip
+            else:
+                row_tiles_per_strip = max(1, eff_gx // q_rg)
+                expected_tgs_per_strip = row_tiles_per_strip * max(1, eff_gy)
+        elif strip_axis == "col" and fused_producer_op_id is not None:
             row_tiles_per_strip = max(1, eff_gy // strip_count)
             expected_tgs_per_strip = max(1, eff_gx) * row_tiles_per_strip
         else:
@@ -521,7 +544,31 @@ class Mesh0AotSession:
             (ProgramPageTableEntry(f"crossing_{len(self.crossings)}_{op_id}", 0, (), (), tuple(ports)),),
             page_bytes=_MESH_PAGE_BYTES,
         )
-        slab_buf = self._device.alloc_buffer(pt_plan.total_page_table_bytes)
+        base_op_id = op_id.split("__s", 1)[0]
+        def _find_slab_key(oid: str) -> str | None:
+            for cand in (f"__slab_{oid}", f"main::__slab_{oid}"):
+                if cand in self.slab_offsets:
+                    return cand
+            sfx = f"::__slab_{oid}"
+            for k in self.slab_offsets:
+                if k.endswith(sfx):
+                    return k
+            return None
+        slab_key = _find_slab_key(op_id) or _find_slab_key(base_op_id)
+        bound_slab_off: int | None = int(self.slab_offsets[slab_key]) if slab_key is not None else None
+        if (
+            slab_key is not None
+            and slab_key not in self._bound_slab_keys
+            and bound_slab_off is not None
+            and self.page_table_buf is not None
+            and getattr(self.page_table_buf, "mesh0_base_page", None) is not None
+            and (bound_slab_off % _MESH_PAGE_BYTES) == 0
+            and bound_slab_off + pt_plan.total_page_table_bytes <= int(self.page_table_buf.nbytes)
+        ):
+            slab_buf = self.page_table_buf.slice(bound_slab_off, pt_plan.total_page_table_bytes)
+            self._bound_slab_keys.add(slab_key)
+        else:
+            slab_buf = self._device.alloc_buffer(pt_plan.total_page_table_bytes)
         po = pt_plan.persistent_offsets
 
         def _slice(pid: str, sz: int) -> Any:
@@ -596,6 +643,7 @@ class Mesh0AotSession:
             True, wc, getattr(stage_plan, "sync_contract", None), slab_buf, pt_plan, strip_axis, cr_rows, cr_cols,
             rank_shard_bytes=rank_sh_bytes, rank_byte_offsets=rank_byte_offs, skip_own_add=skip_own,
             rank_shard_pages=rank_sh_pages, rank_page_offsets=rank_page_offs, total_gather_pages=total_gather_pages,
+            quotient_plan=q_plan, page_table_slab_offset=bound_slab_off,
         )
         self.crossings.append(crossing)
         return crossing

@@ -469,18 +469,70 @@ def _emit_tc_nvfp4_a_tail_setup(a_nv_ptr: str) -> list[str]:
     ]
 
 
-def _emit_tc_gemm_cta_prologue(*, bm: int, bn: int, wn: int, split_k: int, bk: int | None = None, smem_decls: Sequence[str] = ()) -> list[str]:
+def _resolve_sm120_cta_traversal(
+    prog: TileMonoidProgram | None, *, bm: int, bn: int, elem_bytes_a: float = 2.0, elem_bytes_b: float = 1.0,
+) -> Any:
+    from .tile_morphism_ir import CtaTraversalSpec, solve_cta_swizzle_traversal
+    meta = dict(prog.metadata) if prog is not None else {}
+    if isinstance(meta.get("cta_traversal"), CtaTraversalSpec):
+        return meta["cta_traversal"]
+    m_v = max(1, int(prog.m)) if prog is not None else max(bm, 64)
+    n_v = max(1, int(prog.n)) if prog is not None else max(bn, 64)
+    k_v = max(1, int(prog.k)) if prog is not None else 1024
+    mt = max(1, (m_v + bm - 1) // bm)
+    nt = max(1, (n_v + bn - 1) // bn)
+    q_gm = max(1, int(meta.get("quotient_gm", 1) or 1))
+    q_gn = max(1, int(meta.get("quotient_gn", 1) or 1))
+    f_ep = max(1, int(meta.get("fission_epochs", 1) or 1))
+    l2_b = max(1024 * 1024, int(meta.get("l2_bytes", 96 * 1024 * 1024) or (96 * 1024 * 1024)))
+    return solve_cta_swizzle_traversal(
+        mt, nt, bm=bm, bn=bn, k_dim=k_v, l2_bytes=l2_b,
+        elem_bytes_a=elem_bytes_a, elem_bytes_b=elem_bytes_b,
+        quotient_gm=q_gm, quotient_gn=q_gn, fission_epochs=f_ep,
+    )
+
+
+def _emit_tc_gemm_group_publish_epilogue(cta_trav: Any, *, has_pub_doorbell: bool) -> list[str]:
+    """Checklist 01 L34: per-group atomic completion counter + system visibility fence + transport doorbell."""
+    if not has_pub_doorbell:
+        return []
+    n_grps = max(1, int(cta_trav.total_groups))
+    cnts = ", ".join(str(max(1, int(cta_trav.group_tile_count(g)))) for g in range(n_grps))
+    return [
+        "    __syncthreads();",
+        "    if (tid == 0 && pub_group_done != nullptr && pub_doorbell != nullptr) {",
+        f"        const uint32_t _grp_exp[{n_grps}] = {{ {cnts} }};",
+        f"        const int32_t _qg = (sigma_q_grp >= 0 && sigma_q_grp < {n_grps}) ? sigma_q_grp : 0;",
+        "        __threadfence_system();",
+        "        if (atomicAdd(&pub_group_done[_qg], 1U) + 1U == _grp_exp[_qg]) {",
+        "            pub_group_done[_qg] = 0U;",
+        "            __threadfence_system();",
+        "            atomicExch(&pub_doorbell[_qg], pub_epoch);",
+        "        }",
+        "    }",
+    ]
+
+
+def _emit_tc_gemm_cta_prologue(*, bm: int, bn: int, wn: int, split_k: int, bk: int | None = None, smem_decls: Sequence[str] = (), cta_trav: Any = None) -> list[str]:
     batch_lines = (
         ["    const int32_t b = blockIdx.z / split_k, sp = blockIdx.z % split_k;", *([f"    const int32_t total_kt = (K + {bk} - 1) / {bk}, kt_per = (total_kt + split_k - 1) / split_k, kt_start = min(total_kt, sp * kt_per), kt_end = min(total_kt, kt_start + kt_per);"] if bk is not None else [])]
         if split_k > 1 else
         ["    const int32_t b = blockIdx.z;", *([f"    const int32_t kt_start = 0, kt_end = (K + {bk} - 1) / {bk};"] if bk is not None else [])]
     )
+    trav_lines = (
+        cta_trav.emit_cuda_invert_sigma(bm=bm, bn=bn)
+        if cta_trav is not None
+        else [
+            "    const int32_t lin_cta = blockIdx.y * g_n + blockIdx.x, swz_w = min(8, max(1, g_n)), grp_sz = g_m * swz_w, grp_id = lin_cta / grp_sz, rem_cta = lin_cta % grp_sz;",
+            f"    const int32_t first_n = grp_id * swz_w, cur_w = min(swz_w, g_n - first_n), bm0 = (rem_cta / cur_w) * {bm}, bn0 = (first_n + (rem_cta % cur_w)) * {bn};",
+            "    const int32_t sigma_q_grp = 0;",
+        ]
+    )
     return [
         "    extern __shared__ u128_t smem[];", *smem_decls,
         "    const int32_t tid = threadIdx.x, wid = tid >> 5, lane = tid & 31, gid = lane >> 2, tid4 = lane & 3;",
         f"    const int32_t wm_id = wid / {wn}, wn_id = wid % {wn}, g_m = (M + {bm} - 1) / {bm}, g_n = (N + {bn} - 1) / {bn};",
-        "    const int32_t lin_cta = blockIdx.y * g_n + blockIdx.x, swz_w = 8, grp_sz = g_m * swz_w, grp_id = lin_cta / grp_sz, rem_cta = lin_cta % grp_sz;",
-        f"    const int32_t first_n = grp_id * swz_w, cur_w = min(swz_w, g_n - first_n), bm0 = (rem_cta / cur_w) * {bm}, bn0 = (first_n + (rem_cta % cur_w)) * {bn};",
+        *trav_lines,
         *batch_lines, "    if (b >= B) return;",
     ]
 
@@ -1060,13 +1112,14 @@ def _emit_unified_tc_gemm(
                         "                }", "            }", "        }",
                     ])
             aux_tc_lines.append("    }")
+        mr_trav = _resolve_sm120_cta_traversal(prog, bm=eff_bm * ra, bn=eff_bn * rw, elem_bytes_a=1.0, elem_bytes_b=1.0)
         body = [
             f"    constexpr int RA = {ra}, RW = {rw}, K_HI = {eff_khi}; extern __shared__ u128_t smem[];",
             "    const int32_t tid = threadIdx.x, wid = tid >> 5, lane = tid & 31, gid = lane >> 2, tid4 = lane & 3, g_r = gid, g_c = tid4 << 1;",
             f"    const int32_t m_pk_tot = (M + RA - 1) / RA, n_pk_tot = (N + RW - 1) / RW, k_lo = max(0, K - K_HI); (void)k_lo;",
             f"    const int32_t wm_id = wid / {wn}, wn_id = wid % {wn}, g_m = (m_pk_tot + {eff_bm} - 1) / {eff_bm}, g_n = (n_pk_tot + {eff_bn} - 1) / {eff_bn};",
-            "    const int32_t lin_cta = blockIdx.y * g_n + blockIdx.x, swz_w = 8, grp_sz = g_m * swz_w, grp_id = lin_cta / grp_sz, rem_cta = lin_cta % grp_sz;",
-            f"    const int32_t first_n = grp_id * swz_w, cur_w = min(swz_w, g_n - first_n), bm0 = (rem_cta / cur_w) * {eff_bm}, bn0 = (first_n + (rem_cta % cur_w)) * {eff_bn};",
+            *mr_trav.emit_cuda_invert_sigma(bm=eff_bm, bn=eff_bn),
+            "    (void)sigma_q_grp;",
             f"    const int32_t sp = {'blockIdx.z' if eff_sk > 1 else '0'}; (void)sp; const int64_t o_base = {'static_cast<int64_t>(sp) * static_cast<int64_t>(M) * static_cast<int64_t>(N)' if eff_sk > 1 else '0LL'};",
             f"    int32_t i_acc[{tm}][{tn}][4]; float f_acc[RA][RW][{tm}][{tn}][4];",
             f"    #pragma unroll\n    for (int mi = 0; mi < {tm}; ++mi) for (int ni = 0; ni < {tn}; ++ni) for (int e = 0; e < 4; ++e) {{ i_acc[mi][ni][e] = 0; for (int u = 0; u < RA; ++u) for (int v = 0; v < RW; ++v) f_acc[u][v][mi][ni][e] = 0.0f; }}",
@@ -1200,7 +1253,8 @@ def _emit_unified_tc_gemm(
         sb_scratch_v4 = smem_b_bf16_v4 if need_sb_scratch else 0
         setup_a = (["    const int64_t a_batch = (int64_t)b * M * K; const bool fast_a = ((K & 7) == 0) && ((reinterpret_cast<uintptr_t>(A + a_batch) & 15ULL) == 0ULL);"] if eff_act in ("bf16", "mixed_bf16_nvfp4") else []) + (_emit_tc_nvfp4_a_tail_setup(a_nv_ptr) if eff_act in ("nvfp4", "mixed_bf16_nvfp4") else [])
         smem_decls = ([f"    u128_t* sB_scratch = smem + {eff_stages * max_stage_v4};"] if need_sb_scratch else []) + ([f"    u128_t* s_lut_root = smem + {eff_stages * max_stage_v4 + sb_scratch_v4};", *lut_decls] if lut_total else [])
-        body = [*_emit_tc_gemm_cta_prologue(bm=eff_bm, bn=eff_bn, wn=wn, split_k=eff_sk, smem_decls=smem_decls), *setup_a, *lut_preload, *_emit_tc_gemm_acc_zero(tm, tn), *stratum_blocks, *_emit_tc_gemm_epilogue_store(tm=tm, tn=tn, eff_out_bf16=eff_out_bf16, eff_eps=eff_eps, ep_call=ep_call, split_k=eff_sk, scale_mul=f" * {final_gain_param}[0]" if final_gain_param else "")]
+        ms_trav = _resolve_sm120_cta_traversal(prog, bm=eff_bm, bn=eff_bn, elem_bytes_a=2.0, elem_bytes_b=1.0)
+        body = [*_emit_tc_gemm_cta_prologue(bm=eff_bm, bn=eff_bn, wn=wn, split_k=eff_sk, smem_decls=smem_decls, cta_trav=ms_trav), "    (void)sigma_q_grp;", *setup_a, *lut_preload, *_emit_tc_gemm_acc_zero(tm, tn), *stratum_blocks, *_emit_tc_gemm_epilogue_store(tm=tm, tn=tn, eff_out_bf16=eff_out_bf16, eff_eps=eff_eps, ep_call=ep_call, split_k=eff_sk, scale_mul=f" * {final_gain_param}[0]" if final_gain_param else "")]
         w_pnames = tuple(p[1] for p in params if p[2] == "ptr" and (p[1].startswith("w_") or p[1] in ("B", "B_mat", "sB", "sfB")))
         c_pbinds: tuple[tuple[str, str, str], ...] = ()
         if eff_sk > 1:
@@ -1494,11 +1548,17 @@ def _emit_unified_tc_gemm(
     smem_decls = ([f"    u128_t* sB_scratch = smem + {eff_stages * stage_v4};"] if stage_raw_b else []) + ([f"    u128_t* s_lut_base = smem + {eff_stages * stage_v4 + sb_scratch_v4};"] if lut_smem else [])
     is_codec_bf16 = weight_micro is not None and not use_w4a4_nvfp4_tc and not use_w8a8_mxfp8_tc
     pipe_lines = _emit_stratum_pipeline(stages=eff_stages, split_k=eff_sk, sk_tot_expr="", stg_v4=stage_v4, sa_v4=smem_a_v4, sb_v4=smem_braw_v4 if stage_raw_b else smem_b_v4, bm=eff_bm, kps=k_per_stage, k_off_expr=f"k_tile * {eff_bk}", ld_body=[*load_a, *(load_b_raw if stage_raw_b else ([] if is_codec_bf16 else load_b)), "            cp_async_commit();"], mma_lines=mma_lines, is_nvfp4_sf=use_block_sf_mma, use_raw_b=stage_raw_b, post_wait_unpack=load_b if stage_raw_b else None, post_mma_decode=load_b if (is_codec_bf16 and not stage_raw_b) else None, pre_computed_kt=True, post_sync=False)
+    uni_trav = _resolve_sm120_cta_traversal(prog, bm=eff_bm, bn=eff_bn, elem_bytes_a=float(elem_bytes), elem_bytes_b=0.5 if use_nvfp4_mma else float(elem_bytes))
+    has_pub_db = bool(prog is not None and dict(prog.metadata).get("emit_group_publish_doorbell", False))
+    if has_pub_db:
+        params.extend([("uint32_t* __restrict__ pub_group_done", "pub_group_done", "ptr"), ("uint32_t* __restrict__ pub_doorbell", "pub_doorbell", "ptr"), ("uint32_t pub_epoch", "pub_epoch", "u32")])
     body = [
-        *_emit_tc_gemm_cta_prologue(bm=eff_bm, bn=eff_bn, wn=wn, split_k=eff_sk, bk=eff_bk, smem_decls=smem_decls), *batch_setup,
+        *_emit_tc_gemm_cta_prologue(bm=eff_bm, bn=eff_bn, wn=wn, split_k=eff_sk, bk=eff_bk, smem_decls=smem_decls, cta_trav=uni_trav), *batch_setup,
+        *([] if has_pub_db else ["    (void)sigma_q_grp;"]),
         *([f"    const int32_t num_k_blks = (K + 63) / 64;"] if is_codec_bf16 else []), *lut_lines,
         *_emit_tc_gemm_acc_zero(tm, tn), "    {", *pipe_lines, "    }", *sparse_tail_lines,
         *_emit_tc_gemm_epilogue_store(tm=tm, tn=tn, eff_out_bf16=eff_out_bf16, eff_eps=eff_eps, ep_call=ep_call, split_k=eff_sk, scale_mul=fp8_sc, row_scale_sym="", o_layout_strides=o_lay_custom),
+        *_emit_tc_gemm_group_publish_epilogue(uni_trav, has_pub_doorbell=has_pub_db),
     ]
     w_pnames = tuple(p[1] for p in params if p[2] == "ptr" and (p[1].startswith("w_") or p[1] in ("B_mat", "sfB")))
     pbinds: tuple[tuple[str, str, str], ...] = ()

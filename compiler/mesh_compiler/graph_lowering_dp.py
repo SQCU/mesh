@@ -3331,41 +3331,19 @@ def solve_cache_bounded_outer_fission(
                 if (ed := final_edges.get(e)) is not None and ed.is_weight:
                     cur_weights.add(e)
 
-    max_ws = max((wb for _, wb, _, _ in stages), default=0)
-    base_us = sum(c + a for _, _, c, a in stages)
+    from .tile_morphism_ir import solve_fission_traversal_epochs
     stage_ids = tuple(tid for tid, _, _, _ in stages)
-    if max_ws > int(0.85 * float(cache_cap)):
-        return OuterAxisFissionPlan(False, 1, outer_ext, (outer_ext,), max_ws, cache_cap, cache_bw, round(base_us, 4), round(base_us, 4), 1.0, stage_ids, "working_set_exceeds_onchip_cache")
-
-    max_m = min(outer_ext, max(4, int(node.die_fabric.max_dbo_microbatches) * 2))
-    best_m, best_pipe = 1, base_us
-    best_slices: tuple[int, ...] = (outer_ext,)
-    eff_cache_bw = max(dram_bw, cache_bw)
-    for m in (2, 3, 4):
-        if m > max_m or m > outer_ext:
-            continue
-        q, r = divmod(outer_ext, m)
-        slices = tuple(q + (1 if i < r else 0) for i in range(m))
-        comp_free = 0.0
-        async_done = [0.0] * m
-        for _, w_b, c_us, a_us in stages:
-            t_wd = float(w_b) / (dram_bw * 1e3) if w_b > 0 else 0.0
-            t_wc = float(w_b) / (eff_cache_bw * 1e3) if w_b > 0 else 0.0
-            t_act = max(0.0, c_us - t_wd)
-            t_as = a_us * (0.5 + 0.5 / float(m))
-            next_done = [0.0] * m
-            for s in range(m):
-                t_c = (t_wd if s == 0 else t_wc) + t_act * (float(slices[s]) / float(outer_ext)) + (launch_us if s > 0 else 0.0)
-                end_c = max(comp_free, async_done[s]) + t_c
-                comp_free = end_c
-                next_done[s] = end_c + t_as
-            async_done = next_done
-        tot_pipe = max(comp_free, max(async_done))
-        if tot_pipe < best_pipe - 1e-3:
-            best_m, best_pipe, best_slices = m, tot_pipe, slices
-    enabled = best_m >= 2 and best_pipe < base_us - 1e-3
-    sp = round(base_us / max(best_pipe, 1e-6), 4) if enabled else 1.0
-    return OuterAxisFissionPlan(enabled, best_m, outer_ext, best_slices, max_ws, cache_cap, cache_bw, round(base_us, 4), round(best_pipe, 4), sp, stage_ids, "cache_resident_pipeline_overlap" if enabled else "no_net_latency_gain")
+    f_sched = solve_fission_traversal_epochs(
+        outer_ext,
+        [(w_b, c_us, a_us) for _, w_b, c_us, a_us in stages],
+        cache_cap_bytes=cache_cap, cache_bw_gbs=cache_bw, dram_bw_gbs=dram_bw,
+        launch_alpha_us=launch_us, max_epochs=min(4, max(2, int(node.die_fabric.max_dbo_microbatches) * 2)),
+    )
+    return OuterAxisFissionPlan(
+        f_sched.enabled, f_sched.num_epochs, f_sched.outer_extent, f_sched.slice_extents,
+        f_sched.working_set_bytes, cache_cap, cache_bw, f_sched.baseline_us, f_sched.pipelined_us,
+        f_sched.speedup, stage_ids, f_sched.reason, epoch_bounds=f_sched.epoch_bounds,
+    )
 
 
 def _assign_op_stream_id(op: SolvedTileOp, world_size: int, tx_lane_rr: int) -> tuple[int, int]:
@@ -3636,13 +3614,39 @@ def solve_dag_execution_schedule(
             edge_prod_stream[oe] = sid
         op_plans[op.op_id] = OpConcurrencyPlan(op.op_id, sid, bar, self_sync, tuple(waits), op_r, op_w)
 
+    from .tile_morphism_ir import price_quotient_epoch_makespan
+    mk_specs: list[tuple[str, str, float, int, tuple[str, ...]]] = []
+    q_ov_pairs: dict[str, tuple[str, int]] = {}
+    edge_prod_op: dict[str, str] = {}
+    for op in final_ops:
+        if op.op_id in absorbed:
+            continue
+        is_tx_op = isinstance(_solved_op_tile_op(op), TransferOp)
+        eng_id = "dma_nhi" if (world_size > 1 and is_tx_op) else isa_engine_id(op.lowering_isa)
+        cex_m = ledger.get("collective_execution", op.op_id) if (world_size > 1 and is_tx_op) else None
+        ng_op = max(1, int(getattr(cex_m, "strip_count", 1) or 1)) if cex_m is not None else 1
+        dur_op = float(cex_m.est_us) if (cex_m is not None and float(cex_m.est_us) > 0.0) else max(0.05, float(op.est_us))
+        deps_op = tuple(dict.fromkeys(edge_prod_op[e] for e in op.in_edges if e in edge_prod_op and edge_prod_op[e] != op.op_id))
+        if world_size > 1 and is_tx_op and ng_op > 1:
+            fp_id = ledger.get("direct_ring_publish", op.op_id)
+            if isinstance(fp_id, str) and fp_id in deps_op:
+                q_ov_pairs[op.op_id] = (fp_id, ng_op)
+        mk_specs.append((op.op_id, eng_id, dur_op, ng_op, deps_op))
+        for oe in op.out_edges:
+            edge_prod_op[oe] = op.op_id
+    mk_res = price_quotient_epoch_makespan(mk_specs, quotient_overlap_pairs=q_ov_pairs)
+
     fission = solve_cache_bounded_outer_fission(final_ops, final_edges, ledger, node, world_size=world_size)
     lower_plan = solve_execution_lowering_plan(
         final_ops, op_plans, absorbed, node,
         final_edges=final_edges, world_size=world_size,
         writeback_pairs=writeback_pairs, persistent_in_edges=persistent_in_edges,
+        est_makespan_us=mk_res.makespan_us,
     )
-    return DagExecutionSchedule(op_plans, fusions, absorbed, overlaps, fission, round(total_saved, 4), lower_plan)
+    return DagExecutionSchedule(
+        op_plans, fusions, absorbed, overlaps, fission, round(total_saved, 4), lower_plan,
+        est_makespan_us=mk_res.makespan_us, quotient_overlap_us=mk_res.overlapped_us,
+    )
 
 
 _EXEC_TRANSPORT_TABLE: Mapping[tuple[bool, bool, bool, bool], ExecutionTransport] = {
@@ -4176,6 +4180,7 @@ def solve_execution_lowering_plan(
     world_size: int = 1,
     writeback_pairs: Sequence[tuple[str, str, int]] = (),
     persistent_in_edges: Sequence[str] = (),
+    est_makespan_us: float | None = None,
 ) -> ExecutionLoweringPlan:
     live_ops = tuple(op for op in final_ops if op.op_id not in absorbed_ops)
     has_host_copro = any(op.lowering_isa in (LoweringISA.APPLE_ANE, LoweringISA.APPLE_SME2) for op in live_ops)
@@ -4186,7 +4191,10 @@ def solve_execution_lowering_plan(
     )
     num_streams = len({p.stream_id for p in op_plans.values()} | {0})
     supports_apple_mega = node.supports_isa(LoweringISA.APPLE_NAX) and node.supports_isa(LoweringISA.APPLE_SIMT)
-    single_direct = num_streams == 1 and not uses_indirect and bool(live_ops)
+    # Checklist 01 L35: Do NOT forcibly disable PERSISTENT_ICB / PERSISTENT_MEGAKERNEL solely because
+    # num_streams > 1 or multi-rank transfers exist; persistent ICB/megakernel executes across quotient
+    # streams without splitting into per-signal host MTLCommandBuffers!
+    can_persistent = not uses_indirect and bool(live_ops)
     edges_m = final_edges or {}
     wb_in_names = {d for _s, d, sz in writeback_pairs if sz > 0} | {str(e) for e in persistent_in_edges}
     in_names = tuple(k for k, e in edges_m.items() if e.is_input and not e.is_weight and k not in wb_in_names)
@@ -4197,10 +4205,14 @@ def solve_execution_lowering_plan(
             live_ops, edges_m, node,
             input_names=in_names, output_names=out_names, writeback_pairs=writeback_pairs,
         )
-        if (single_direct and supports_apple_mega and not has_host_copro and not has_standalone_xfer and bool(edges_m))
+        if (can_persistent and supports_apple_mega and not has_host_copro and not has_standalone_xfer and bool(edges_m))
         else None
     )
-    est_comp = sum(max(0.05, float(op.est_us) - float(node.launch_alpha_us)) for op in live_ops)
+    est_comp = (
+        max(0.05, float(est_makespan_us))
+        if (est_makespan_us is not None and float(est_makespan_us) > 0.0)
+        else sum(max(0.05, float(op.est_us) - float(node.launch_alpha_us)) for op in live_ops)
+    )
     in_b = sum(int(edges_m[nm].nbytes) for nm in in_names if nm in edges_m)
     out_b = sum(int(edges_m[nm].nbytes) for nm in out_names if nm in edges_m)
     wb_b = sum(int(sz) for s, d, sz in writeback_pairs if sz > 0 and s != d)
@@ -4212,7 +4224,7 @@ def solve_execution_lowering_plan(
     icb_disp_us = icb_stage_alpha * float(n_icb_stages)
     t_icb_est = 0.65 + est_comp + wb_icb_us + icb_disp_us
     use_mega = mega_plan is not None and float(mega_plan.est_total_us) <= t_icb_est
-    transport = _EXEC_TRANSPORT_TABLE[(has_host_copro, supports_apple_mega, single_direct, use_mega)]
+    transport = _EXEC_TRANSPORT_TABLE[(has_host_copro, supports_apple_mega, can_persistent, use_mega)]
     first_is_xfer = bool(live_ops) and world_size > 1 and isinstance(_solved_op_tile_op(live_ops[0]), TransferOp)
     trigger = TriggerSource.RDMA_EPOCH if first_is_xfer else TriggerSource.CPU_SLC_DOORBELL
     watchdog_budget_us = 2_000_000.0

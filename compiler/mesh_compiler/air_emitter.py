@@ -455,8 +455,8 @@ def _emit_nax_epilogue_f32(val_var: str, has_softcap: bool, epilogue_spec: Any, 
     return "\n".join(lines) + "\n"
 
 
-def _emit_air_pub_epilogue_ir(row_tg_var: str, pfx: str = "pub", *, sync_contract: Any = None, indirect_exp_var: str | None = None) -> str:
-    """Strip-aware AIR64 one-sided /mesh0 DIRECT_RING publish epilogue with local-strip completion counter."""
+def _emit_air_pub_epilogue_ir(row_tg_var: str, pfx: str = "pub", *, sync_contract: Any = None, indirect_exp_var: str | None = None, qgrp_var: str | None = None) -> str:
+    """Quotient/strip-aware AIR64 one-sided /mesh0 DIRECT_RING publish epilogue with per-group atomic counter."""
     ao = int(getattr(sync_contract, "pub_atomic_order", 0))
     asc = int(getattr(sync_contract, "pub_atomic_scope", 2))
     all_w = bool(getattr(sync_contract, "pub_fence_all_warps", False))
@@ -469,6 +469,17 @@ def _emit_air_pub_epilogue_ir(row_tg_var: str, pfx: str = "pub", *, sync_contrac
         if indirect_exp_var is not None else
         f"  %{pfx}_exp = load i32, i32 addrspace(1)* %{pfx}_c1p, align 4\n"
     )
+    grp_sel_ir = (
+        f"  %{pfx}_s = add nuw i32 0, {qgrp_var}\n"
+        if qgrp_var is not None else
+        (
+            f"  %{pfx}_c2p = getelementptr inbounds i32, i32 addrspace(1)* %pub_cfg, i64 2\n"
+            f"  %{pfx}_rps = load i32, i32 addrspace(1)* %{pfx}_c2p, align 4\n"
+            f"  %{pfx}_ms = icmp ugt i32 %{pfx}_ns, 1\n  br i1 %{pfx}_ms, label %{pfx}_div, label %{pfx}_s0\n{pfx}_div:\n"
+            f"  %{pfx}_sd = udiv i32 {row_tg_var}, %{pfx}_rps\n  br label %{pfx}_s0\n{pfx}_s0:\n"
+            f"  %{pfx}_s = phi i32 [ 0, %{pfx}_act ], [ %{pfx}_sd, %{pfx}_div ]\n"
+        )
+    )
     return (
         f"{pre_fence}  call void @air.wg.barrier(i32 1, i32 1) #15\n"
         f"  %{pfx}_is0 = icmp eq i32 %tid, 0\n  br i1 %{pfx}_is0, label %{pfx}_t0, label %{pfx}_done\n{pfx}_t0:\n"
@@ -478,11 +489,7 @@ def _emit_air_pub_epilogue_ir(row_tg_var: str, pfx: str = "pub", *, sync_contrac
         f"  %{pfx}_on = icmp ne i32 %{pfx}_ns, 0\n  br i1 %{pfx}_on, label %{pfx}_act, label %{pfx}_done\n{pfx}_act:\n"
         f"  %{pfx}_c1p = getelementptr inbounds i32, i32 addrspace(1)* %pub_cfg, i64 1\n"
         f"{exp_ir}"
-        f"  %{pfx}_c2p = getelementptr inbounds i32, i32 addrspace(1)* %pub_cfg, i64 2\n"
-        f"  %{pfx}_rps = load i32, i32 addrspace(1)* %{pfx}_c2p, align 4\n"
-        f"  %{pfx}_ms = icmp ugt i32 %{pfx}_ns, 1\n  br i1 %{pfx}_ms, label %{pfx}_div, label %{pfx}_s0\n{pfx}_div:\n"
-        f"  %{pfx}_sd = udiv i32 {row_tg_var}, %{pfx}_rps\n  br label %{pfx}_s0\n{pfx}_s0:\n"
-        f"  %{pfx}_s = phi i32 [ 0, %{pfx}_act ], [ %{pfx}_sd, %{pfx}_div ]\n"
+        f"{grp_sel_ir}"
         f"  %{pfx}_s64 = zext i32 %{pfx}_s to i64\n  %{pfx}_doff = shl nuw i64 %{pfx}_s64, 4\n"
         f"  %{pfx}_dp = getelementptr inbounds i32, i32 addrspace(1)* %pub_done, i64 %{pfx}_doff\n"
         f"  %{pfx}_old = call i32 @air.atomic.global.add.u.i32(i32 addrspace(1)* nocapture %{pfx}_dp, i32 1, i32 {ao}, i32 {asc}, i1 true) #9\n"
@@ -1453,6 +1460,8 @@ class AirModuleBuilder:
         layout_a: Any = None,
         layout_b: Any = None,
         layout_o: Any = None,
+        cta_traversal: Any = None,
+        fission_epochs: int = 1,
     ) -> AirKernelSpec:
         """Single parametric NAX GEMM transducer (direct HW MMA, CodecMicroIR TG, MR, codebook-space, & Ozaki CRT)."""
         from .codec_micro_ir import ScaleApplyOp, _micro_needs_i8_blk_scale, compute_apple_nax_sram_layout
@@ -1621,14 +1630,23 @@ class AirModuleBuilder:
             fast_fhi = (c_p == 1) and (len(moduli) <= 4)
             gm = (m_stride + BM - 1) // BM
             gn = (int(N) + BN - 1) // BN
-            use_slc_swiz = (not is_sk) and (len(moduli) >= 4) and (not pred) and (gm >= 8) and (gn >= 8) and ((gn % 4) == 0) and (int(self.cap.gpu_cores) >= 32)
+            use_slc_swiz = (not is_sk) and (not pred) and (gm >= 4) and (gn >= 4) and (int(self.cap.gpu_cores) >= 16)
             if use_slc_swiz:
+                from .tile_morphism_ir import CtaTraversalSpec, solve_cta_swizzle_traversal
+                oz_slc_b = max(4 * 1024 * 1024, int(getattr(self.cap, "slc_bytes", 32 * 1024 * 1024) or (32 * 1024 * 1024)))
+                oz_trav = (
+                    cta_traversal
+                    if isinstance(cta_traversal, CtaTraversalSpec) and cta_traversal.m_tiles == gm and cta_traversal.n_tiles == gn
+                    else solve_cta_swizzle_traversal(
+                        gm, gn, bm=BM, bn=BN, k_dim=max(1, k_eff), l2_bytes=oz_slc_b,
+                        elem_bytes_a=1.0, elem_bytes_b=1.0,
+                        fission_epochs=max(1, int(fission_epochs)),
+                    )
+                )
                 swiz_ir = (
                     f"  %gx0 = extractelement <2 x i32> %group, i64 0\n  %gy0 = extractelement <2 x i32> %group, i64 1\n"
                     f"  %sw_l0 = mul nuw i32 %gy0, {gm}\n  %sw_lin = add nuw i32 %sw_l0, %gx0\n"
-                    f"  %sw_blk = udiv i32 %sw_lin, {gm * 4}\n  %sw_rem = urem i32 %sw_lin, {gm * 4}\n"
-                    f"  %gx = lshr i32 %sw_rem, 2\n  %sw_ly = and i32 %sw_rem, 3\n"
-                    f"  %sw_by = shl nuw i32 %sw_blk, 2\n  %gy = add nuw i32 %sw_by, %sw_ly\n"
+                    + oz_trav.emit_air_invert_sigma("%sw_lin", tm_out="%gx", tn_out="%gy", pfx="ozsw")
                 )
             elif is_sk:
                 swiz_ir = (
@@ -2230,8 +2248,32 @@ class AirModuleBuilder:
                 f"  %sk_out_base = mul nuw i64 %gz64, {int(M_exact or LM) * int(N)}\n"
                 if is_sk else ""
             )
+            from .tile_morphism_ir import CtaTraversalSpec, solve_cta_swizzle_traversal
+            use_nax_trav = (
+                (not is_sk)
+                and (M_exact is not None)
+                and (isinstance(cta_traversal, CtaTraversalSpec) or int(fission_epochs) > 1)
+            )
+            if use_nax_trav and M_exact is not None:
+                gm_nax = max(1, (int(M_exact) + LM - 1) // LM)
+                gn_nax = max(1, (int(N) - int(n_col_offset) + LN - 1) // LN)
+                if isinstance(cta_traversal, CtaTraversalSpec) and cta_traversal.m_tiles == gm_nax and cta_traversal.n_tiles == gn_nax:
+                    nax_trav = cta_traversal
+                else:
+                    slc_b_nax = max(4 * 1024 * 1024, int(getattr(self.cap, "slc_bytes", 32 * 1024 * 1024) or (32 * 1024 * 1024)))
+                    nax_trav = solve_cta_swizzle_traversal(
+                        gm_nax, gn_nax, bm=LM, bn=LN, k_dim=max(1, int(K)), l2_bytes=slc_b_nax,
+                        fission_epochs=max(1, int(fission_epochs)),
+                    )
+                gx_gy_ir = (
+                    f"  %gx0 = extractelement {grp_ty} %group, i64 0\n  %gy0 = extractelement {grp_ty} %group, i64 1\n"
+                    f"  %sw_l0 = mul nuw i32 %gy0, {gm_nax}\n  %sw_lin = add nuw i32 %sw_l0, %gx0\n"
+                    + nax_trav.emit_air_invert_sigma("%sw_lin", tm_out="%gx", tn_out="%gy", pfx="naxsw")
+                )
+            else:
+                gx_gy_ir = f"  %gx = extractelement {grp_ty} %group, i64 0\n  %gy = extractelement {grp_ty} %group, i64 1\n"
             coord_setup = (
-                f"  %gx = extractelement {grp_ty} %group, i64 0\n  %gy = extractelement {grp_ty} %group, i64 1\n"
+                gx_gy_ir
                 + sk_coord_ir
                 + f"  %row0 = shl nuw i32 %gx, {bm_sh}\n"
                 + (f"  %lrow0 = mul nuw i32 %row0, {row_pack}\n  %lrow0_64 = zext i32 %lrow0 to i64\n" if row_pack > 1 else "")
