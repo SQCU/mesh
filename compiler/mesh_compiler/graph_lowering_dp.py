@@ -4533,7 +4533,7 @@ def compile_to_solved_tile_graph(
                     can_elide_all = False; break
                 # Check if 2D transpose hardware flag needs flipping (sr == 1 and sc != 1).
                 need_trans = bool(int(lm_2d.strides[-2]) == 1 and int(lm_2d.strides[-1]) != 1)
-                if need_trans and cop.plan is not None and int(cop.plan.split_factor) > 1:
+                if need_trans and cop.plan is not None and int(cop.plan.split_factor) > 1 and cop.lowering_isa not in (LoweringISA.SM120_TC, LoweringISA.SM120_SIMT):
                     can_elide_all = False; break
                 # For slot 0 with TG-pipelined quantized weights or i8, disallow non-unit K stride unless hardware trans_a (sr == 1).
                 if cslot == 0 and int(lm_2d.strides[-1]) != 1 and not need_trans:
