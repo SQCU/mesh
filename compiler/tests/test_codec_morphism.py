@@ -1290,6 +1290,30 @@ def test_factored_low_rank_subspace_and_residual_contraction_03_l25() -> None:
     assert sum(1 for nd in mg_nc.nodes if isinstance(nd.op, ContractOp)) == 6
     assert ec_nc is not None and "w_sh" not in ec_nc and "w_sh__lr_base" in ec_nc
 
+    # Codex catch #3: solve_dag_execution_schedule WAR barrier catches qualified main::<slab_id> & persistent_port in/out edges!
+    from dataclasses import replace as dc_replace_l25
+    from mesh_compiler.graph_lowering_dp import solve_dag_execution_schedule
+    from mesh_compiler.page_table_ir import PersistentStatePort, WaveSlabLifetime
+    s_base_test = compile_to_solved_tile_graph(g_lr, M5_MAX_NODE, output_names=("y",))
+    if len(s_base_test.ops) >= 2 and s_base_test.page_table_plan is not None:
+        op0_t, op1_t = s_base_test.ops[0], s_base_test.ops[1]
+        in0 = op0_t.in_edges[0]
+        out1 = op1_t.out_edges[0]
+        fake_port = PersistentStatePort("state_p0", in0, in0, 4096)
+        fake_slab = WaveSlabLifetime("tx_slab0", 4096, publish_wave=0, max_peer_retire_wave=1)
+        fake_pt = dc_replace_l25(
+            s_base_test.page_table_plan,
+            program_buffer_offsets={"main": {out1: 8192}},
+            persistent_offsets={"state_p0": 8192},
+            slab_offsets={"main::tx_slab0": 16384},
+            total_page_table_bytes=32768,
+        )
+        sched_w = solve_dag_execution_schedule(
+            (op0_t, op1_t), s_base_test.edges, (), s_base_test.solver_ledger, M5_MAX_NODE,
+            page_table_plan=fake_pt, persistent_ports=(fake_port,), slabs=(fake_slab,),
+        )
+        assert sched_w.op_plans[op1_t.op_id].barrier_before is True
+
 
 def test_native_lowering_rans_lattice_sparse_cpasync_radix_pack_03_l26() -> None:
     """Verify native AIR+CUDA lowering for StreamLutCode(rans/mealy_rans/lattice), SM120 non-16B cp.async, AIR row_pack>=2 & q_a_max<127, and SM120 Mode D MR."""
@@ -1331,13 +1355,28 @@ def test_native_lowering_rans_lattice_sparse_cpasync_radix_pack_03_l26() -> None
         if sc.lattice_coset in ("e8", "d8", "d4"):
             assert "coset[" in cu_enc, f"{sc.label()}: CUDA encode must emit coset buffer writes (unreachable branch regression)"
         if sc.entropy_wrap in ("rans", "mealy_rans"):
-            # True conditional-renorm rANS: counts vary across {0, 1} on sparse+dense blocks and states != words!
-            w_mix = w_test.clone(); w_mix[:, 1::4] = 0.0
+            # True Duda rANS state-bound renorm: verify BOTH cnt==0 (frequent pairs) and cnt==1 (rare pairs), AND host<->live-GPU bitstream parity!
+            w_mix = torch.zeros(1, 64, dtype=torch.float32)
+            # Pair 0: (0, 0) -> no renorm (cnt=0); Pair 1: (7, 7) -> state-bound renorm (cnt=1); Pair 2: (-7, -5) -> Mealy ctx 1 + renorm (cnt=1)
+            w_mix[0, 0], w_mix[0, 1] = 0.0, 0.0
+            w_mix[0, 2], w_mix[0, 3] = 7.0, 7.0
+            w_mix[0, 4], w_mix[0, 5] = -7.0, -5.0
+            w_mix[0, 6], w_mix[0, 7] = -1.0, 0.0
             mix_st: dict[str, torch.Tensor] = {}
             co._pack_streams_recursive(w_mix, sc, "", mix_st, absorb_fwht64=False)
             cnt_u = set(int(v) for v in mix_st["rans_counts"].reshape(-1).tolist())
-            assert cnt_u == {0, 1}, f"{sc.label()}: expected conditional renorm counts {{0, 1}}, got {cnt_u}"
-            assert not torch.equal(mix_st["rans_states"].to(torch.int64), mix_st["rans_words"].to(torch.int64))
+            assert cnt_u == {0, 1}, f"{sc.label()}: expected state-bound renorm counts {{0, 1}}, got {cnt_u}"
+            assert int(mix_st["rans_counts"][0, 0, 0].item()) == 0 and int(mix_st["rans_counts"][0, 0, 1].item()) == 1
+            # Live M5 Max GPU encode must match host Duda rANS states/words/counts BIT-FOR-BIT and decode back exact!
+            pg_m, lay_m, dec_m = _run_air_codec_on_metal(sc, w_mix[0], coherent=False, do_decode=True)
+            assert dec_m is not None and torch.allclose(dec_m, w_mix[0], atol=1e-2)
+            off_by = {nm: off for nm, _dt, _bb, off, _al in lay_m.stream_specs}
+            gpu_st = list(struct.unpack("<32I", pg_m[off_by["rans_states"] : off_by["rans_states"] + 128]))
+            gpu_wd = list(struct.unpack("<32H", pg_m[off_by["rans_words"] : off_by["rans_words"] + 64]))
+            gpu_ct = list(struct.unpack("<32H", pg_m[off_by["rans_counts"] : off_by["rans_counts"] + 64]))
+            assert gpu_st == [int(v) for v in mix_st["rans_states"].reshape(-1).tolist()]
+            assert gpu_wd == [int(v) for v in mix_st["rans_words"].reshape(-1).tolist()]
+            assert gpu_ct == [int(v) for v in mix_st["rans_counts"].reshape(-1).tolist()]
 
     # (b) SM120 non-16B block_bytes safe copy (no misaligned cp_async_16B).
     lines_24 = "\n".join(_emit_tc_raw_b_cp_async(smem_braw_v4=64, raw_v4=2, threads=128, raw_ptr="w_data", nkb_expr="num_k_blks", block_bytes=24, zfill_ptr="A"))

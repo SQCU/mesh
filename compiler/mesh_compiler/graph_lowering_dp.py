@@ -2659,6 +2659,7 @@ def solve_dag_execution_schedule(
     # Map every edge/scratch/slab/persistent buffer to its exact physical page-table byte interval [lo, hi) so
     # aliased transient/slab/scratch reuse enforces WAR/WAW/RAW memory barriers on concurrent encoders!
     edge_phys_range: dict[str, tuple[int, int]] = {}
+    op_slabs: dict[str, list[str]] = {}
     if page_table_plan is not None:
         aux_bytes: dict[str, int] = {}
         for _sp in scratch_specs:
@@ -2668,18 +2669,37 @@ def solve_dag_execution_schedule(
             aux_bytes[str(_pp.port_id)] = _psz
             aux_bytes.setdefault(str(_pp.in_edge), _psz)
             aux_bytes.setdefault(str(_pp.out_edge), _psz)
+        prog_ids_pt = tuple(getattr(page_table_plan, "program_ids", ()) or ()) or tuple((page_table_plan.program_buffer_offsets or {}).keys()) or ("main",)
         for _sl in slabs:
             _snm = str(getattr(_sl, "slab_id", getattr(_sl, "name", "")))
             if _snm:
-                aux_bytes[_snm] = max(1, int(getattr(_sl, "size_bytes", getattr(_sl, "nbytes", 0)) or 0))
+                _ssz = max(1, int(getattr(_sl, "size_bytes", getattr(_sl, "nbytes", 0)) or 0))
+                aux_bytes[_snm] = _ssz
+                for _pid_s in prog_ids_pt:
+                    aux_bytes[f"{_pid_s}::{_snm}"] = _ssz
+                _pw = int(getattr(_sl, "publish_wave", -1))
+                _rw = int(getattr(_sl, "max_peer_retire_wave", _pw))
+                if _pw >= 0:
+                    for _oi, _op_s in enumerate(final_ops):
+                        if _pw <= _oi <= max(_pw, _rw):
+                            op_slabs.setdefault(_op_s.op_id, []).append(_snm)
         pt_offs: dict[str, int] = {}
         for _pid, pmap in (page_table_plan.program_buffer_offsets or {}).items():
             for _nm, _off in pmap.items():
                 pt_offs[str(_nm)] = int(_off)
-        for _nm, _off in (page_table_plan.persistent_offsets or {}).items():
+        pers_offs = page_table_plan.persistent_offsets or {}
+        for _nm, _off in pers_offs.items():
             pt_offs.setdefault(str(_nm), int(_off))
+        # Also bind each persistent port's physical offset to its in_edge and out_edge names!
+        for _pp in persistent_ports:
+            if (p_off := pers_offs.get(str(_pp.port_id))) is not None:
+                pt_offs.setdefault(str(_pp.in_edge), int(p_off))
+                pt_offs.setdefault(str(_pp.out_edge), int(p_off))
         for _nm, _off in (page_table_plan.slab_offsets or {}).items():
-            pt_offs.setdefault(str(_nm), int(_off))
+            _k_s = str(_nm)
+            pt_offs.setdefault(_k_s, int(_off))
+            if "::" in _k_s:
+                pt_offs.setdefault(_k_s.split("::", 1)[1], int(_off))
         total_pt = max(1, int(getattr(page_table_plan, "total_page_table_bytes", 0) or 0))
         for _nm, _off in pt_offs.items():
             _se = final_edges.get(_nm)
@@ -2687,6 +2707,8 @@ def solve_dag_execution_schedule(
                 _nb = int(_se.nbytes)
             elif _nm in aux_bytes:
                 _nb = aux_bytes[_nm]
+            elif "::" in _nm and (_suf := _nm.split("::", 1)[1]) in aux_bytes:
+                _nb = aux_bytes[_suf]
             else:
                 # Fail-closed upper bound: extend to end of page table if extent metadata is absent
                 _nb = max(256, total_pt - _off)
@@ -2716,12 +2738,15 @@ def solve_dag_execution_schedule(
             continue
         is_tx_op = isinstance(_solved_op_tile_op(op), TransferOp)
         sid, tx_lane_rr = _assign_op_stream_id(op, world_size, tx_lane_rr)
+        extra_slabs = tuple(op_slabs.get(op.op_id, ()))
+        if is_tx_op and not extra_slabs and isinstance((_sid_a := dict(op.attrs).get("slab_id")), str) and _sid_a:
+            extra_slabs = (_sid_a,)
         if (ef := fusions.get(op.op_id)) is not None:
-            op_r = tuple(e for e in (*op.in_edges, ef.res_in_edge, ef.norm_gamma_edge, *op.scratch_ids) if e)
-            op_w = tuple(e for e in (ef.out_edge, ef.res_out_edge if ef.emit_res_out else None, *op.scratch_ids) if e)
+            op_r = tuple(e for e in (*op.in_edges, ef.res_in_edge, ef.norm_gamma_edge, *op.scratch_ids, *extra_slabs) if e)
+            op_w = tuple(e for e in (ef.out_edge, ef.res_out_edge if ef.emit_res_out else None, *op.scratch_ids, *extra_slabs) if e)
         else:
-            op_r = tuple(op.in_edges) + tuple(op.scratch_ids)
-            op_w = tuple(op.out_edges) + tuple(op.scratch_ids)
+            op_r = tuple(op.in_edges) + tuple(op.scratch_ids) + extra_slabs
+            op_w = tuple(op.out_edges) + tuple(op.scratch_ids) + extra_slabs
         waits: list[int] = []
         for ie in op_r:
             if (ps := edge_prod_stream.get(ie)) is not None and ps != sid and ps not in waits:
