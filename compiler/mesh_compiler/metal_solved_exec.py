@@ -151,6 +151,8 @@ class _ObjCRuntime:
     def p(self, h: int, name: bytes) -> int: return int(self.msg_ptr(h, self.sel(name)) or 0)
     def u(self, h: int, name: bytes) -> int: return int(self.msg_u64(h, self.sel(name)))
     def v(self, h: int, name: bytes) -> None: self.msg_void(h, self.sel(name))
+    def retain(self, h: int) -> int:
+        return self.p(h, b"retain") if h else 0
     def release(self, h: int) -> None:
         if h: self.v(h, b"release")
     def make_nsstring(self, text: str) -> int: return int(self.msg_ptr_cstr(self.p(self.cls_nsstring, b"alloc"), self.sel(b"initWithUTF8String:"), text.encode("utf-8")) or 0)
@@ -435,22 +437,30 @@ def _load_metal_graph_exec_lib() -> ctypes.CDLL:
 
 
 class MetalPendingCommandBuffer:
-    __slots__ = ("_rt", "_cmd_buf", "signal_value", "_done", "_native_lib", "_native_graph", "_native_seq", "_native_slot", "_owns_cmd_buf")
+    __slots__ = ("_rt", "_cmd_buf", "signal_value", "_done", "_native_lib", "_native_graph", "_native_seq", "_native_slot", "_timing")
 
     def __init__(
         self, cmd_buf: int, signal_value: int = 0, *,
         native_lib: ctypes.CDLL | None = None, native_graph: int = 0, native_seq: int = 0, native_slot: int = 0,
     ) -> None:
-        self._rt: _ObjCRuntime | None = None if native_graph else _ObjCRuntime.get()
-        self._cmd_buf, self.signal_value, self._done = int(cmd_buf), int(signal_value), False
+        self._rt = _ObjCRuntime.get()
+        self._cmd_buf = self._rt.retain(cmd_buf) if native_graph else int(cmd_buf)
+        self.signal_value, self._done = int(signal_value), False
         self._native_lib, self._native_graph, self._native_seq, self._native_slot = native_lib, int(native_graph), int(native_seq), int(native_slot)
-        self._owns_cmd_buf = native_graph == 0
+        self._timing: _MetalStepTiming | None = None
 
     @property
     def gpu_time_us(self) -> float:
-        if self._native_lib is not None and self._native_graph:
+        if self._timing is not None:
+            return self._timing.gpu_us
+        if not self._done and self._native_lib is not None and self._native_graph:
             return float(self._native_lib.mesh_metal_graph_slot_gpu_us(self._native_graph, self._native_slot))
         return 0.0
+
+    def _release_cmd_buf(self) -> None:
+        cmd_buf, self._cmd_buf = self._cmd_buf, 0
+        if cmd_buf:
+            self._rt.release(cmd_buf)
 
     def wait(self) -> None:
         if self._done:
@@ -460,27 +470,29 @@ class MetalPendingCommandBuffer:
                 rc = int(self._native_lib.mesh_metal_graph_wait(self._native_graph, self._native_seq, self._native_slot))
                 if rc != 0:
                     raise RuntimeError(f"Native Metal graph wait failed (rc={rc})")
+                gpu_us = self._native_lib.mesh_metal_graph_slot_gpu_us(self._native_graph, self._native_slot)
+                timing = _MetalStepTiming()
+                self._native_lib.mesh_metal_graph_slot_timing(self._native_graph, self._native_slot, ctypes.byref(timing))
+                timing.gpu_us = gpu_us
+                self._timing = timing
             finally:
                 self._done = True
+                self._release_cmd_buf()
             return
-        rt = self._rt or _ObjCRuntime.get()
+        rt = self._rt
         try:
             rt.v(self._cmd_buf, b"waitUntilCompleted")
             if (st := rt.u(self._cmd_buf, b"status")) == _MTL_CMD_ERROR or st != _MTL_CMD_COMPLETED:
                 raise RuntimeError(f"Metal command buffer failed (status={st}): {rt.nserror_to_str(rt.p(self._cmd_buf, b'error'))}")
         finally:
             self._done = True
-            rt.release(self._cmd_buf)
-            self._cmd_buf = 0
+            self._release_cmd_buf()
 
     def __del__(self) -> None:
-        if self._owns_cmd_buf and self._cmd_buf:
-            try:
-                rt = self._rt or _ObjCRuntime.get()
-                rt.release(self._cmd_buf)
-                self._cmd_buf = 0
-            except (OSError, RuntimeError, AttributeError):
-                pass
+        try:
+            self._release_cmd_buf()
+        except (OSError, RuntimeError, AttributeError):
+            pass
 
 
 class MetalCommandEncoder:
@@ -2381,7 +2393,6 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
             has_prev, 1, has_prev, 1,
             ctypes.byref(self._out_seq_c), ctypes.byref(self._out_th_c),
         ))
-        del keep
         if rc != 0:
             raise RuntimeError(f"Native Metal graph submit failed (rc={rc})")
         cmd = MetalPendingCommandBuffer(
@@ -2389,6 +2400,7 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
             native_lib=self._native_lib, native_graph=self._native_graph,
             native_seq=int(self._out_seq_c.value), native_slot=g_slot,
         )
+        del keep
         pending = MetalPendingStep(step_gen, g_slot, cmd)
         self._inflight.append(pending)
         return pending
