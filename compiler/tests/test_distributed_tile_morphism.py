@@ -874,6 +874,15 @@ def test_live_sm120_invert_sigma_gemm_and_group_doorbell() -> None:
             snr_db = 10.0 * torch.log10(torch.tensor(sig / max(mse, 1e-12))).item()
         assert snr_db > 35.0, f"Live SM120 invert_sigma GEMM SNR too low: {snr_db:.2f} dB"
 
+        # Verify live RTX 5090 fused epilogue published pub_epoch=7 to every group doorbell slot!
+        db_sid = cmg.slot_index("mm0__pub_doorbell")
+        db_off = int(cmg.slot_alias_offset[db_sid])
+        assert cmg.shared_page_table_buf is not None
+        with allow_compiler_frontend():
+            torch.cuda.synchronize()
+            db_vals = cmg.shared_page_table_buf[db_off : db_off + 16].view(torch.int32).cpu().tolist()
+        assert db_vals == [7, 7, 7, 7], f"Live SM120 fused group doorbells did not wake all 4 groups with pub_epoch=7: {db_vals}"
+
         # Verify persistent invert_sigma emitted exact (epoch, group, tm, tn) tuples on live RTX 5090 silicon!
         import hashlib as _hl
         from mesh_compiler.sm120_jit_codegen import Sm120JitKernelSource
@@ -918,7 +927,8 @@ def test_live_sm120_invert_sigma_gemm_and_group_doorbell() -> None:
             packed = pack_kernel_args(ksrc.param_ctypes, [coords_gpu.data_ptr(), 5, 4])
             drv.launch_kernel(fn, (4, 1, 1), (32, 1, 1), packed)
             torch.cuda.synchronize()
-            got_coords = [tuple(int(v) for v in row) for row in coords_gpu.cpu().tolist()]
+            with allow_compiler_frontend():
+                got_coords = [tuple(int(v) for v in row) for row in coords_gpu.cpu().tolist()]
             exp_coords = [uneven_spec.invert_sigma(s) for s in range(20)]
             assert got_coords == exp_coords, f"Live RTX 5090 invert_sigma mismatch:\ngot={got_coords}\nexp={exp_coords}"
         finally:
