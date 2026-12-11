@@ -400,7 +400,10 @@ class ProgramCertEntry:
             program_id=str(d["program_id"]),
             is_reference=bool(d["is_reference"]),
             topology=str(d["topology"]),
-            shape=tuple(int(x) for x in d["shape"]),
+            shape=tuple(
+                int(x) for x in (d["shape"].values() if isinstance(d["shape"], Mapping) else d["shape"])
+                if isinstance(x, int) or (isinstance(x, str) and x.lstrip("-").isdigit())
+            ),
             codecs=tuple(str(c) for c in d["codecs"]),
             requested_world_size=int(d["requested_world_size"]),
             available_world_size=int(d["available_world_size"]),
