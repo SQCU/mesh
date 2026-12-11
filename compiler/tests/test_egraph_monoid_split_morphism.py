@@ -1444,20 +1444,97 @@ def test_codex_round2_counterexamples_04() -> None:
             got_swap = [float(v) for v in out_t.cpu().tolist()]
         assert max(abs(x - y) for x, y in zip(got_swap, list(exp_a) + list(exp_h))) < 1e-5
 
-    # (L30) 8-row, 4-rank broadcast cut_exchange stage must emit all 8 rows (never truncated to rank_row_counts[r]=2)
-    fab4 = _ring_fabric(4)
+    # (L30) 8-row, 4-rank broadcast cut_exchange stages must emit all 8 rows (never truncated to rank_row_counts[r]=2)
+    clique4_links = tuple(
+        InterconnectLink(
+            f"cl_{u}_{v}", "tb5", 10.0, 2.0, False, 1,
+            src_node=u, dst_node=v, write_bw_gbs=10.0, read_bw_gbs=10.0,
+            preferred_mechanism=TransferMechanism.TB5_MESH0_RDMA_WRITE, sync_domain=SyncDomain.MTL_SHARED_EVENT,
+        )
+        for u in range(4) for v in range(4) if u != v
+    )
+    fab4_bc = InterconnectFabric("clique4_bc", clique4_links, node_arches={i: SM120_NODE for i in range(4)})
     parts4 = tuple(Placement(node_id=i, device_id=0) for i in range(4))
     g_bc4 = MeshIRGraph(
-        values={"x": IRValue("x", (8, 64), 0, 8 * 64 * 2, buf_kind=1), "y": IRValue("y", (8, 64), 0, 8 * 64 * 2, buf_kind=1)},
+        values={"x": IRValue("x", (8, 65536), 0, 8 * 65536 * 2, buf_kind=1), "y": IRValue("y", (8, 65536), 0, 8 * 65536 * 2, buf_kind=1)},
         nodes=[
             IRNode(
-                kind=MG_OP_ALLREDUCE, mg_dtype=0, inputs=["x"], outputs=["y"], u=[8, 64, 0, 0, 0, 0, 0, 0],
+                kind=MG_OP_ALLREDUCE, mg_dtype=0, inputs=["x"], outputs=["y"], u=[8, 65536, 0, 0, 0, 0, 0, 0],
                 attrs={"node_id": "bc4", "collective_kind": "broadcast", "root_rank": 0, "wire_codec": "bf16"},
                 op=TransferOp(collective_kind="broadcast"),
             )
         ],
     )
-    solved_bc4 = compile_to_solved_tile_graph(g_bc4, SM120_NODE, input_names=["x"], output_names=["y"], fabric=fab4, world_size=4, rank=0, participants=parts4)
+    solved_bc4 = compile_to_solved_tile_graph(g_bc4, SM120_NODE, input_names=["x"], output_names=["y"], fabric=fab4_bc, world_size=4, rank=0, participants=parts4)
     cg_bc4 = CompiledSM120MeshGraph(solved_bc4, node=SM120_NODE, world_size=4, rank=0)
+    cb_bc4 = cg_bc4.collective_bindings[0]
+    assert len(cb_bc4.collective_schedule) >= 2 and all(st.role == "cut_exchange" for st in cb_bc4.collective_schedule), f"Expected cut_exchange stages, got {cb_bc4.collective_schedule}"
+    assert cb_bc4.rows == 8
     pub_bc = [d for d in cg_bc4.op_descs if int(d.op_kind) == SM120_GRAPH_OP_TILE_PUBLISH]
-    assert len(pub_bc) >= 1 and all(int(d.u[0]) == 8 for d in pub_bc), f"Broadcast stage truncated rows: {[int(d.u[0]) for d in pub_bc]}"
+    await_bc = [d for d in cg_bc4.op_descs if int(d.op_kind) == SM120_GRAPH_OP_TILE_AWAIT_FOLD]
+    assert len(pub_bc) >= 2 and all(int(d.u[0]) == 8 for d in pub_bc), f"Broadcast stage truncated rows: {[int(d.u[0]) for d in pub_bc]}"
+    assert all(int(d.out_slots[1]) >= 0 for d in pub_bc), "TILE_PUBLISH missing peer_dst slot out_slots[1]"
+    assert all(int(d.in_slots[1]) >= 0 for d in await_bc), "TILE_AWAIT_FOLD missing peer_src slot in_slots[1]"
+
+    # (L29 peer slot check on 2-rank SM120 matrix_scan)
+    pub_ms2 = [d for d in cg_ms2.op_descs if int(d.op_kind) == SM120_GRAPH_OP_TILE_PUBLISH]
+    await_ms2 = [d for d in cg_ms2.op_descs if int(d.op_kind) == SM120_GRAPH_OP_TILE_AWAIT_FOLD]
+    assert all(int(d.out_slots[1]) >= 0 for d in pub_ms2), "SM120 matrix_scan publish missing peer_dst out_slots[1]"
+    assert all(int(d.in_slots[1]) >= 0 for d in await_ms2), "SM120 matrix_scan await_fold missing peer_src in_slots[1]"
+
+    # (L17c) CollectiveEffect.payload_count=2 preserved across round-trip extraction
+    from mesh_compiler.numerics_ir import CollectiveEffect
+    g_pc2 = MeshIRGraph(
+        values={"x": IRValue("x", (16, 64), 0, 16 * 64 * 2, buf_kind=1), "y": IRValue("y", (16, 64), 0, 16 * 64 * 2, buf_kind=1)},
+        nodes=[
+            IRNode(
+                kind=MG_OP_ALLREDUCE, mg_dtype=0, inputs=["x"], outputs=["y"], u=[16 * 64, 0, 0, 0, 0, 0, 0, 0],
+                attrs={"node_id": "ar_pc2", "collective_kind": "allreduce"},
+                effects=EffectSpec(reads=("x",), writes=("y",), collective=CollectiveEffect(kind="allreduce", payload_count=2, group_ranks=(0, 1))),
+                op=TransferOp(collective_kind="allreduce"),
+            )
+        ],
+    )
+    eg_pc2, ve_pc2, nm_pc2 = mesh_ir_to_egraph(g_pc2)
+    _c_pc2, ext_pc2, _w_pc2 = eg_pc2.extract_with_model(ve_pc2["y"], FabricCodecCostModel(default_world_size=2, node_arch=M5_MAX_NODE))
+    g_pc2_out = extracted_expr_to_mesh_ir(ext_pc2, g_pc2, root_outputs=("y",), node_map=nm_pc2, world_size=2)
+    assert g_pc2_out.nodes[0].effects.collective is not None and g_pc2_out.nodes[0].effects.collective.payload_count == 2
+
+    # (L21b) Runtime RoPE(q, cos_q, sin_q) & RoPE(k, cos_k, sin_k) retains all 4 table dependencies
+    g_rt_rope = MeshIRGraph(
+        values={
+            nm: IRValue(nm, (4, 8), 2, 4 * 8 * 4, buf_kind=1)
+            for nm in ("q", "k", "cos_q", "sin_q", "cos_k", "sin_k", "rq", "rk")
+        } | {"s": IRValue("s", (4, 4), 2, 4 * 4 * 4, buf_kind=1)},
+        nodes=[
+            IRNode(kind=MG_OP_HEAD_NORM_ROPE, mg_dtype=2, inputs=["q", "cos_q", "sin_q"], outputs=["rq"], u=[4, 8, 0, 0, 0, 0, 0, 0], attrs={"node_id": "rq_rt"}, op=FrameCastOp(src_basis="id", dst_basis="rope")),
+            IRNode(kind=MG_OP_HEAD_NORM_ROPE, mg_dtype=2, inputs=["k", "cos_k", "sin_k"], outputs=["rk"], u=[4, 8, 0, 0, 0, 0, 0, 0], attrs={"node_id": "rk_rt"}, op=FrameCastOp(src_basis="id", dst_basis="rope")),
+            IRNode(kind=MG_OP_LINEAR, mg_dtype=2, inputs=["rq", "rk"], outputs=["s"], u=[4, 4, 8, 0, 0, 0, 0, 0], attrs={"node_id": "dk_rt", "op": "dot_qk"}, op=ContractOp()),
+        ],
+    )
+    rep_rt = canonicalize_graph_via_egraph(g_rt_rope, node=M5_MAX_NODE, cost_model=FabricCodecCostModel(default_world_size=1, node_arch=M5_MAX_NODE))
+    all_rt_inps = {i for nd in rep_rt.graph.nodes for i in nd.inputs if i is not None}
+    assert {"q", "k", "cos_q", "sin_q", "cos_k", "sin_k"}.issubset(all_rt_inps), f"Runtime RoPE tables dropped: {all_rt_inps}"
+
+    # (L22b) 1 MiB FP32 (elem_bytes=4) had6_pk P2P transfer prices 262,144 elements matching shared physical model
+    c_fp32_p2p = cm_p2p.node_cost(ENode("p2p", (0,), (("elem_bytes", 4), ("logical_bytes", 1_048_576), ("wire_codec", "had6_pk"))))
+    _, _, _, ref_fp32_p2p = compute_physical_wire_transfer_cost(
+        1_048_576 // 4, "had6_pk", codec_expr=ce_had6, raw_bytes_per_elem=4.0,
+        node=M5_MAX_NODE, bw_gbs=bw_p, latency_us=alpha_p, caps=DmaDriverCaps(),
+        basis_hoisted=False, dram_bytes_per_us=max(1e-6, dbw_p * 1e3), launch_alpha_us=lu_p,
+    )
+    assert abs(c_fp32_p2p - ref_fp32_p2p) < 1e-6, f"FP32 had6_pk p2p mismatch: {c_fp32_p2p} vs {ref_fp32_p2p}"
+
+    # (L27b) _build_transfer_tile_program preserves TransferOp.combine and carrier_shapes through DP
+    from mesh_compiler.graph_lowering_dp import _build_transfer_tile_program, _infer_node_spec, PhysicalEdgeRepr
+    from mesh_compiler.basis_gauge_types import UnitGauge
+    import mesh_compiler.codec_algebra as _ca
+    nd_max = IRNode(
+        kind=MG_OP_ALLREDUCE, mg_dtype=2, inputs=["x"], outputs=["y"], u=[2, 3, 0, 0, 0, 0, 0, 0],
+        attrs={"node_id": "ar_max_dp", "collective_kind": "allreduce", "carrier_shapes": ((2, 3),)},
+        op=TransferOp(collective_kind="allreduce", combine=MAX_COMBINE_IR),
+    )
+    sp_max = _infer_node_spec(0, nd_max, {"x": IRValue("x", (2, 3), 2, 24, buf_kind=1), "y": IRValue("y", (2, 3), 2, 24, buf_kind=1)})
+    st_f32 = PhysicalEdgeRepr(basis=IdentityBasis(), gauge=UnitGauge(), codec=_ca.ATOM_FP32)
+    tp_max_dp = _build_transfer_tile_program(sp_max, st_f32, st_f32)
+    assert tp_max_dp.monoid.resolved_combine_ir == MAX_COMBINE_IR and tp_max_dp.monoid.carrier_shapes == ((2, 3),)

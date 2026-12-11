@@ -257,11 +257,12 @@ class FabricCodecCostModel:
             qc = next((c for c in child_nodes if c.op in _QUANT_CODEC_OPS), None)
             bpe = float(_payload_to_dict(qc.payload).get("bpe", 4.5 if qc.op == "quant_nvfp4" else 8.0)) if qc else float(pd.get("unquant_bpe", pd.get("bpe", 16.0)))
         tk = float(max(1, int(pd.get("top_k", 1)))) if op == "ep_dispatch" else (float(max(1, int(_payload_to_dict(dc.payload).get("top_k", 1)))) if (op in _QUANT_CODEC_OPS and (dc := next((c for c in child_nodes if c.op == "ep_dispatch"), None))) else 1.0)
-        eff_b, wire_b = n_b * tk, n_b * tk * (bpe / 16.0)
+        raw_eb = float(pd.get("elem_bytes", 2.0) or 2.0)
+        eff_b, wire_b = n_b * tk, n_b * tk * (bpe / (8.0 * raw_eb))
         dram_bytes_per_us = max(1e-6, dbw * 1e3)
         dram_2x = lu + (2.0 * n_b / dram_bytes_per_us)
         skip_fwht = bool(pd.get("skip_fwht", False)) or any(c.op in _FWHT_OPS for c in child_nodes)
-        no_enc = bpe >= 16.0 or inh
+        no_enc = bpe >= (8.0 * raw_eb) or inh
         wire_tag = ""
         if ce is not None:
             from .codec_algebra import codec_expr_tag
@@ -284,9 +285,9 @@ class FabricCodecCostModel:
             hop_lat = float(max(1, hops)) * alpha
             if is_comp_wire:
                 from .graph_lowering_dp import compute_physical_wire_transfer_cost
-                ne = max(1, int(stage_elems if stage_elems is not None else round(max(1.0, n_b * tk) / 2.0)))
+                ne = max(1, int(stage_elems if stage_elems is not None else round(max(1.0, n_b * tk) / raw_eb)))
                 _, _, _, tot_us = compute_physical_wire_transfer_cost(
-                    ne, wire_tag, codec_expr=(None if no_enc else ce), raw_bytes_per_elem=2.0,
+                    ne, wire_tag, codec_expr=(None if no_enc else ce), raw_bytes_per_elem=raw_eb,
                     node=eff_node, bw_gbs=bw, latency_us=hop_lat, caps=caps,
                     basis_hoisted=skip_fwht, dram_bytes_per_us=dram_bytes_per_us, launch_alpha_us=lu,
                 )
@@ -295,7 +296,7 @@ class FabricCodecCostModel:
             return estimate_wire_transfer_us(stage_bytes, n_pg, bw_gbs=bw, latency_us=hop_lat, caps=caps, codec_us=c_us, launch_alpha_us=lu)
 
         ring_bytes = rf * wire_b
-        ring_elems = max(1, int(round(rf * max(1.0, n_b * tk) / 2.0))) if rf > 0.0 else max(1, int(round(max(1.0, n_b * tk) / 2.0)))
+        ring_elems = max(1, int(round(rf * max(1.0, n_b * tk) / raw_eb))) if rf > 0.0 else max(1, int(round(max(1.0, n_b * tk) / raw_eb)))
         ring_hops = max(1, p - 1)
         if op in ("allreduce_sum", "allreduce"):
             if is_comp_wire:
@@ -307,9 +308,9 @@ class FabricCodecCostModel:
             sep_sync_us = float(caps.doorbell_alpha_us) if (op == "allgather" and any(c.op in ("reducescatter_sum", "reducescatter") for c in child_nodes)) else 0.0
             return _wire_stage_us(ring_bytes, ring_hops, c_part, stage_elems=ring_elems) + sep_sync_us + kl_pen
         if op == "broadcast":
-            return _wire_stage_us(wire_b, max(1, math.ceil(math.log2(max(2, p)))), codec_alu_us, stage_elems=max(1, int(round(max(1.0, n_b * tk) / 2.0)))) + kl_pen
+            return _wire_stage_us(wire_b, max(1, math.ceil(math.log2(max(2, p)))), codec_alu_us, stage_elems=max(1, int(round(max(1.0, n_b * tk) / raw_eb)))) + kl_pen
         if op == "p2p":
-            return _wire_stage_us(wire_b, 1, codec_alu_us, stage_elems=max(1, int(round(max(1.0, n_b * tk) / 2.0)))) + kl_pen
+            return _wire_stage_us(wire_b, 1, codec_alu_us, stage_elems=max(1, int(round(max(1.0, n_b * tk) / raw_eb)))) + kl_pen
         if op in ("affine_scan_fwd", "affine_scan_rev", "online_softmax_cp", "c0_sum_dq_rs_dkv"):
             h_cnt = 2 * max(1, math.ceil(math.log2(max(2, p)))) if op.startswith("affine_") else ring_hops
             return _wire_stage_us(ring_bytes, h_cnt, 0.0) + kl_pen
@@ -485,15 +486,21 @@ class EGraph:
                         if isinstance(nd.tile_op, RowFoldOp) and nd.tile_op.is_euclidean_norm and len(ch) == 1: pending.extend((cid, ENode(op, (c.children[0],), pay, nd.tile_op), f"egraph:rope_invariant:{op}") for c in c0 if c.op in ("rope", "rope_inv") and len(c.children) == 1)
                         elif op in ("dot", "dot_qk", "qk_dot") and len(ch) == 2:
                             for cq in c0:
-                                if cq.op != "rope" or len(cq.children) != 1:
+                                if cq.op != "rope" or len(cq.children) < 1:
                                     continue
                                 pq = _payload_to_dict(cq.payload)
+                                q_aux = tuple(self.find(x) for x in cq.children[1:])
                                 for ck in c1:
-                                    if ck.op != "rope" or len(ck.children) != 1:
+                                    if ck.op != "rope" or len(ck.children) < 1:
                                         continue
                                     pk = _payload_to_dict(ck.payload)
+                                    k_aux = tuple(self.find(x) for x in ck.children[1:])
                                     rp_d = dict(_payload_to_dict(pay))
-                                    if "rope_angle_rad" in pq and "rope_angle_rad" in pk:
+                                    if q_aux or k_aux:
+                                        rp_d["n_q_aux"] = len(q_aux)
+                                        rp_d["n_k_aux"] = len(k_aux)
+                                        rp_d["same_pos"] = bool(q_aux == k_aux)
+                                    elif "rope_angle_rad" in pq and "rope_angle_rad" in pk:
                                         rel_a = float(pq["rope_angle_rad"]) - float(pk["rope_angle_rad"])
                                         rp_d["rel_angle_rad"] = rel_a
                                         rp_d["same_pos"] = (rel_a == 0.0)
@@ -506,7 +513,8 @@ class EGraph:
                                         rp_d["q_theta_id"] = tq_id
                                         rp_d["k_theta_id"] = tk_id
                                         rp_d["same_pos"] = bool(tq_id and tq_id == tk_id and tq_id != "default")
-                                    pending.append((cid, ENode("dot_rel_rope", (cq.children[0], ck.children[0]), tuple(sorted(rp_d.items()))), "egraph:rope_rel_dot"))
+                                    rel_ch = (cq.children[0], ck.children[0], *q_aux, *k_aux) if (not rp_d["same_pos"] and (q_aux or k_aux)) else (cq.children[0], ck.children[0])
+                                    pending.append((cid, ENode("dot_rel_rope", rel_ch, tuple(sorted(rp_d.items()))), "egraph:rope_rel_dot"))
                         elif op == "adjoint" and len(ch) == 1: pending.extend((cid, ENode("rope_inv" if c.op == "rope" else "rope", (self.add(ENode("adjoint", (c.children[0],))),), c.payload), f"egraph:adjoint_{c.op}_to_{'rope_inv' if c.op == 'rope' else 'rope'}") for c in c0 if c.op in ("rope", "rope_inv") and len(c.children) == 1)
                     if en["diag_gauge"]:
                         if can_absorb_ortho_into_weight(nd.tile_op) and len(ch) == 2:
@@ -737,7 +745,7 @@ def mesh_ir_to_egraph(
             else:
                 en_op = "frame_cast"
                 pay = (("src_basis", sb), ("dst_basis", db), ("src_codomain", op.src_codomain), ("dst_codomain", op.dst_codomain), ("src_gauge", op.src_gauge), ("dst_gauge", op.dst_gauge))
-            eid = eg.add(ENode(en_op, (ch[0],), pay, op))
+            eid = eg.add(ENode(en_op, ch if en_op in ("rope", "rope_inv") else (ch[0],), pay, op))
         elif isinstance(op, RowFoldOp) and op.is_norm and len(ch) >= 1:
             # Non-uniform per-channel gamma blocks uniform scalar commutation unless scalar_norm_weight=True.
             has_gamma_inp = len(inps) >= 2 and not bool(ad.get("scalar_norm_weight", False))
@@ -777,6 +785,8 @@ def mesh_ir_to_egraph(
             pay_d: dict[str, Any] = {"monoid_kind": mk, "group": str(ad.get("group", ad.get("group_name", "tp")))}
             if nb > 0:
                 pay_d["logical_bytes"] = nb
+            in_dt = int(getattr(values.get(inps[0]), "mg_dtype", getattr(nd, "mg_dtype", 0)) or 0) if inps else int(getattr(nd, "mg_dtype", 0) or 0)
+            pay_d["elem_bytes"] = 4 if in_dt in (2, 3, 4) else 2
             if "top_k" in ad:
                 pay_d["top_k"] = int(ad["top_k"])
             if isinstance(ad.get("wire_codec"), str) and ad["wire_codec"]:
@@ -1021,11 +1031,11 @@ def extracted_expr_to_mesh_ir(
             ranks = tuple(getattr(ceff, "group_ranks", ()) or (tuple(range(eff_ws)) if eff_ws > 1 else ()))
             new_ceff = nir.CollectiveEffect(
                 kind=ck.replace("_", ""),
-                alg_class=ALG_C0_COMM,
+                alg_class=int(getattr(ceff, "alg_class", ALG_C0_COMM) or ALG_C0_COMM),
                 red_op=int(getattr(ceff, "red_op", 0) or 0),
                 group_ranks=ranks,
                 group_name=gname,
-                payload_count=1,
+                payload_count=int(getattr(ceff, "payload_count", 1) or 1),
                 sync_mode=str(getattr(ceff, "sync_mode", "event") or "event"),
             )
             eff_n = replace(
@@ -1196,15 +1206,20 @@ def extracted_expr_to_mesh_ir(
                     rel_attrs["q_theta_id"] = pd["q_theta_id"]
                 if "k_theta_id" in pd:
                     rel_attrs["k_theta_id"] = pd["k_theta_id"]
+                extra_rope_inps = list(child_names[2:])
+                if "n_q_aux" in pd:
+                    rel_attrs["n_q_aux"] = int(pd["n_q_aux"])
+                if "n_k_aux" in pd:
+                    rel_attrs["n_k_aux"] = int(pd["n_k_aux"])
                 new_nodes.append(
                     nir.IRNode(
                         kind=nir.MG_OP_ELEMENTWISE,
                         mg_dtype=in0_dt,
-                        inputs=[child_names[0]],
+                        inputs=[child_names[0], *extra_rope_inps],
                         outputs=[q_rel_nm],
                         u=[int(math.prod(q_sh)), 0, 0, 0, 0, 0, 0, 0],
                         attrs=rel_attrs,
-                        effects=nir.EffectSpec(reads=(child_names[0],), writes=(q_rel_nm,)),
+                        effects=nir.EffectSpec(reads=(child_names[0], *extra_rope_inps), writes=(q_rel_nm,)),
                         numerics=base_num,
                         cert=base_cert,
                         op=FrameCastOp(is_rope=True, rope_inverse=False),

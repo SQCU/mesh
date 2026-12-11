@@ -1291,6 +1291,11 @@ def _build_transfer_tile_program(spec: _NodeSpec, in_state: PhysicalEdgeRepr, ou
     if isinstance(ad.get("wire_codec_expr"), CodecExpr): wce = ad["wire_codec_expr"]
     elif ("wire_codec" in ad or "wire_mode" in ad) and wc: wce = parse_codec_expr(wc.lower(), -1.0, "fwht64" if in_state.is_fwht64 else "id")
     else: wce = in_state.codec
+    from .algebra import MonoidCombineIR as _MCIR
+    op_cir = (spec.op.combine if isinstance(spec.op, TransferOp) else None) or ad.get("combine_ir", ad.get("monoid_combine_ir"))
+    op_mk = ad.get("monoid_kind", ad.get("monoid"))
+    raw_cs = ad.get("carrier_shapes")
+    eff_cs = tuple(tuple(int(d) for d in sh) for sh in raw_cs) if isinstance(raw_cs, (tuple, list)) and raw_cs else None
     prog = lift_transfer_to_tile_ir(
         ck, r_dim, c_dim, ws,
         in_atom=in_state.tensor_atom, out_atom=out_state.tensor_atom,
@@ -1298,6 +1303,11 @@ def _build_transfer_tile_program(spec: _NodeSpec, in_state: PhysicalEdgeRepr, ou
         out_basis="fwht64" if out_state.is_fwht64 else "id",
         wire_codec=wc, wire_codec_expr=wce,
         is_linear_homomorphic=spec.wire_hadamard_legal if is_red else True,
+        monoid_kind=(str(op_mk) if op_mk is not None else None),
+        combine_ir=(op_cir if isinstance(op_cir, _MCIR) else None),
+        is_block_scalar_gain=bool(ad.get("is_block_scalar_gain", True)),
+        wy_rank=(int(ad["wy_rank"]) if ad.get("wy_rank") is not None else None),
+        carrier_shapes=eff_cs,
         name=spec.node_id,
     )
     return _apply_preserved_program_fields(prog, spec, in_state)
@@ -3089,7 +3099,7 @@ def _solve_collective_plans_into_ledger(
         dram_bw_c = _eff_dram_bytes_per_us(node)
         stage_sub_plan = None
         active_parts = eff_parts
-        if len(eff_parts) >= 2 and peer_arches:
+        if len(eff_parts) >= 2 and peer_arches and (prod_is_contract or "global_k" in ma or (prod_op is not None and prod_op.op_kind == "transfer")):
             from .fabric_flow_ir import solve_stage_participant_subset
             prod_sub_plan = None
             if prod_op is not None and prod_op.op_kind == "transfer":
