@@ -1430,7 +1430,7 @@ def _node_legal_input_states(spec: _NodeSpec, cand_tuple: tuple[PhysicalEdgeRepr
                 )
             if isinstance(ac, MixedRadixPack) and use_mr_i8 and isinstance(w_core_bs, MixedRadixPack):
                 phys_rp_ok = (st_a.radix_pack == eff_rp) if eff_rp != (1, 1) else (not st_a.is_radix_packed)
-                phys_qa_ok = (st_a.q_max == eff_qa) if eff_qa < 127 else (st_a.q_max in (31, 127))
+                phys_qa_ok = (st_a.q_max == eff_qa)
                 return (
                     st_a.is_i8
                     and int(ac.row_pack) == int(w_core_bs.row_pack)
@@ -1882,11 +1882,7 @@ def solve_graph_lowering_plan(
             if isinstance(sp.op, TransferOp) and p_in is not None and p_out is not None and p_in != STD_ZERO_STATE and p_in != p_out and not (p_in.is_bf16 and p_out.is_fwht64 and (p_out.is_i8 or p_out.is_bf16)):
                 raise ValueError(f"Conflicting pinned_edge_states on transfer node {sp.node_id!r}: input={p_in.pretty()} != output={p_out.pretty()}")
         opts_u: list[tuple[OpNodeLoweringChoice, float]] = []
-        budget_active_u = (
-            error_budget is not None
-            and isinstance(sp.op, ContractOp)
-            and (len(w_cands_by_node[u]) > 1 or len(cand_tuple) > 1)
-        )
+        budget_active_u = (error_budget is not None and isinstance(sp.op, ContractOp))
         max_rmse_u = float(rmse_caps.get(u, float(error_budget.max_rel_rmse))) if (budget_active_u and error_budget is not None) else float("inf")
         _we_u, tm_a_u, tm_w_u, ch_e_u = _extract_contract_telemetry(sp, ir_graph) if budget_active_u else (None, None, None, None)
         for wc_cand in w_cands_by_node[u]:

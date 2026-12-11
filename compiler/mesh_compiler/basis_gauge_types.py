@@ -573,6 +573,7 @@ class ErrorCertificate:
     _kl_terms: tuple[float, ...] = ()
     _corr_terms: tuple[float, ...] = ()
     _row_terms: tuple[tuple[int, tuple[float, ...]], ...] = ()
+    _indep_sq_terms: tuple[float, ...] = ()
 
     def __post_init__(self) -> None:
         _validate_err_fields(self.kl_divergence, self.rel_rmse_bound, self.witness_tier, self.min_acc_bits, ("kl_divergence", "rel_rmse_bound", "witness_tier"))
@@ -599,7 +600,7 @@ class ErrorCertificate:
             )
 
     @classmethod
-    def identity(cls) -> ErrorCertificate: return cls(0.0, 0.0, WitnessTier.EXACT, sys.maxsize, (), (), 0.0, (), (), (), ())
+    def identity(cls) -> ErrorCertificate: return cls(0.0, 0.0, WitnessTier.EXACT, sys.maxsize, (), (), 0.0, (), (), (), (), ())
 
     def compose(self, other: ErrorCertificate, *, independent: bool | None = None) -> ErrorCertificate:
         """Bit-exact associative, commutative monoid composition of error bounds.
@@ -614,11 +615,16 @@ class ErrorCertificate:
         bits = min(self.min_acc_bits, other.min_acc_bits)
         srcs = tuple(sorted((*self.sources, *other.sources)))
         if independent is False:
-            tot = self.rel_rmse_bound + other.rel_rmse_bound
-            return ErrorCertificate(kl, tot, tier, bits, srcs, (), tot, (), kl_t, (tot,) if tot > 0.0 else (), ())
+            def _flat_l1(c: ErrorCertificate) -> tuple[float, ...]:
+                if c._corr_terms or c._row_terms:
+                    return (*c._corr_terms, *(v for _, vs in c._row_terms for v in vs))
+                return (float(c.rel_rmse_bound),) if float(c.rel_rmse_bound) > 0.0 else ()
+            corr_f = tuple(sorted((*_flat_l1(self), *_flat_l1(other))))
+            tot = math.fsum(corr_f) if corr_f else 0.0
+            return ErrorCertificate(kl, tot, tier, bits, srcs, (), tot, (), kl_t, corr_f, (), ())
         if independent is True:
-            # Explicit independent override: combine total bounds in l2 quadrature (preserving any existing buckets if disjoint).
-            if self.row_rmse_buckets and other.row_rmse_buckets and (self.correlated_rmse or 0.0) == 0.0 and (other.correlated_rmse or 0.0) == 0.0:
+            # Explicit independent override: combine bounds in exact canonical sorted-square quadrature.
+            if self.row_rmse_buckets and other.row_rmse_buckets and (self.correlated_rmse or 0.0) == 0.0 and (other.correlated_rmse or 0.0) == 0.0 and not self._indep_sq_terms and not other._indep_sq_terms:
                 b_map: dict[int, float] = {int(r): float(v) for r, v in self.row_rmse_buckets}
                 if set(b_map).isdisjoint(int(r) for r, _ in other.row_rmse_buckets):
                     for r, v in other.row_rmse_buckets:
@@ -626,9 +632,14 @@ class ErrorCertificate:
                     b_tup = tuple(sorted(b_map.items()))
                     r_terms = tuple(sorted((*self._row_terms, *other._row_terms), key=lambda kv: kv[0]))
                     tot = math.sqrt(math.fsum(v * v for _, v in b_tup))
-                    return ErrorCertificate(kl, tot, tier, bits, srcs, tuple(r for r, _ in b_tup), 0.0, b_tup, kl_t, (), r_terms)
-            tot = math.hypot(self.rel_rmse_bound, other.rel_rmse_bound)
-            return ErrorCertificate(kl, tot, tier, bits, srcs, (), tot, (), kl_t, (tot,) if tot > 0.0 else (), ())
+                    return ErrorCertificate(kl, tot, tier, bits, srcs, tuple(r for r, _ in b_tup), 0.0, b_tup, kl_t, (), r_terms, ())
+            def _sq_terms(c: ErrorCertificate) -> tuple[float, ...]:
+                if c._indep_sq_terms:
+                    return c._indep_sq_terms
+                return (float(c.rel_rmse_bound) * float(c.rel_rmse_bound),) if float(c.rel_rmse_bound) > 0.0 else ()
+            sq_t = tuple(sorted((*_sq_terms(self), *_sq_terms(other))))
+            tot = math.sqrt(math.fsum(sq_t)) if sq_t else 0.0
+            return ErrorCertificate(kl, tot, tier, bits, srcs, (), tot, (), kl_t, (tot,) if tot > 0.0 else (), (), sq_t)
         # Canonical associative/commutative monoid composition:
         # correlated_rmse sums in l1; same Walsh-row buckets sum in l1; distinct Walsh-row buckets combine in l2.
         corr_t = tuple(sorted((*self._corr_terms, *other._corr_terms)))
@@ -641,7 +652,7 @@ class ErrorCertificate:
         indep_l2 = math.sqrt(math.fsum(v * v for _, v in b_sorted)) if b_sorted else 0.0
         tot = corr + indep_l2
         w_rows = tuple(sorted(set(self.walsh_rows) | set(other.walsh_rows)))
-        return ErrorCertificate(kl, tot, tier, bits, srcs, w_rows, corr, b_sorted, kl_t, corr_t, r_terms_sorted)
+        return ErrorCertificate(kl, tot, tier, bits, srcs, w_rows, corr, b_sorted, kl_t, corr_t, r_terms_sorted, ())
 
     def _budget_breaches(self, b: ErrorBudget) -> list[str]:
         out: list[str] = []

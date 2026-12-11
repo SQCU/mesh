@@ -973,26 +973,29 @@ class AirSsaBackend:
             if self.row_var is not None and len(rads) > 1:
                 out.append(f"  %{q}_mrl = urem i32 {self.row_var}, {len(rads)}")
                 r_v, st_v, h_v, inv_h_v = str(rads[0]), str(strides[0]), _air_f32_hex(0.5 * float(rads[0] - 1)), _air_f32_hex(1.0 / max(0.5, 0.5 * float(rads[0] - 1)))
+                seed_v = _air_f32_hex(1.8 / max(0.5, 0.5 * float(rads[0] - 1)))
                 for li in range(1, len(rads)):
                     out.append(
                         f"  %{q}_eq{li} = icmp eq i32 %{q}_mrl, {li}\n"
                         f"  %{q}_rv{li} = select i1 %{q}_eq{li}, i32 {rads[li]}, i32 {r_v}\n"
                         f"  %{q}_sv{li} = select i1 %{q}_eq{li}, i32 {strides[li]}, i32 {st_v}\n"
                         f"  %{q}_hv{li} = select i1 %{q}_eq{li}, float {_air_f32_hex(0.5 * float(rads[li] - 1))}, float {h_v}\n"
-                        f"  %{q}_ihv{li} = select i1 %{q}_eq{li}, float {_air_f32_hex(1.0 / max(0.5, 0.5 * float(rads[li] - 1)))}, float {inv_h_v}"
+                        f"  %{q}_ihv{li} = select i1 %{q}_eq{li}, float {_air_f32_hex(1.0 / max(0.5, 0.5 * float(rads[li] - 1)))}, float {inv_h_v}\n"
+                        f"  %{q}_sdv{li} = select i1 %{q}_eq{li}, float {_air_f32_hex(1.8 / max(0.5, 0.5 * float(rads[li] - 1)))}, float {seed_v}"
                     )
-                    r_v, st_v, h_v, inv_h_v = f"%{q}_rv{li}", f"%{q}_sv{li}", f"%{q}_hv{li}", f"%{q}_ihv{li}"
+                    r_v, st_v, h_v, inv_h_v, seed_v = f"%{q}_rv{li}", f"%{q}_sv{li}", f"%{q}_hv{li}", f"%{q}_ihv{li}", f"%{q}_sdv{li}"
                 out.append(f"  %{q}_rm1i = sub nuw i32 {r_v}, 1\n  %{q}_rm1 = uitofp i32 %{q}_rm1i to float")
                 rm1_v = f"%{q}_rm1"
             else:
                 r0 = rads[0]
-                st_v, h_v, inv_h_v, rm1_v = "1", _air_f32_hex(0.5 * float(r0 - 1)), _air_f32_hex(1.0 / max(0.5, 0.5 * float(r0 - 1))), _air_f32_hex(float(r0 - 1))
+                r_v, st_v = str(r0), "1"
+                h_v, inv_h_v = _air_f32_hex(0.5 * float(r0 - 1)), _air_f32_hex(1.0 / max(0.5, 0.5 * float(r0 - 1)))
+                seed_v, rm1_v = _air_f32_hex(1.8 / max(0.5, 0.5 * float(r0 - 1))), _air_f32_hex(float(r0 - 1))
             bm, _ = self._emit_pair_absmax(sa, sb, q, out, simd_max=True)
-            if self.row_var is None and rads[0] <= 5:
+            need_ls = (self.row_var is not None and any(r <= 5 for r in rads)) or (self.row_var is None and rads[0] <= 5)
+            need_abs = (self.row_var is not None and any(r > 5 for r in rads)) or (self.row_var is None and rads[0] > 5)
+            if need_ls:
                 # Canonical least-squares scale fit for bv <= 5 (matches codec_optimizer._quantize_mixed_radix_lane_2d).
-                r0 = rads[0]
-                h0_f = 0.5 * float(r0 - 1)
-                h_seed = _air_f32_hex(1.8 / max(h0_f, 0.5))
                 out.append(
                     f"  %{q}_sq0 = fmul fast float {sa}, {sa}\n  %{q}_sq1 = fmul fast float {sb}, {sb}\n"
                     f"  %{q}_sql = fadd fast float %{q}_sq0, %{q}_sq1\n  %{q}_sqs = call fast float @air.simd_sum.f32(float %{q}_sql) #15\n"
@@ -1000,15 +1003,14 @@ class AirSsaBackend:
                     f"  %{q}_msqc = call fast float @air.fast_fmax.f32(float %{q}_msq, float {_air_f32_hex(1e-20)}) #11\n"
                     f"  %{q}_irms = call fast float @air.fast_rsqrt.f32(float %{q}_msqc) #11\n"
                     f"  %{q}_rms = fmul fast float %{q}_msq, %{q}_irms\n"
-                    f"  %{q}_sc0r = fmul fast float %{q}_rms, {h_seed}\n"
+                    f"  %{q}_sc0r = fmul fast float %{q}_rms, {seed_v}\n"
                     f"  %{q}_sc0 = call fast float @air.fast_fmax.f32(float %{q}_sc0r, float {_air_f32_hex(1e-7)}) #11\n"
                     f"  %{q}_i0s = fdiv fast float 1.000000e+00, %{q}_sc0\n"
-                    f"  %{q}_qa0 = fadd fast float {h_v}, 0.000000e+00\n"
-                    f"  %{q}_m0a = fmul fast float {sa}, %{q}_i0s\n  %{q}_s0a = fadd fast float %{q}_m0a, %{q}_qa0\n"
+                    f"  %{q}_m0a = fmul fast float {sa}, %{q}_i0s\n  %{q}_s0a = fadd fast float %{q}_m0a, {h_v}\n"
                     f"  %{q}_r0a = call fast float @air.fast_rint.f32(float %{q}_s0a) #11\n"
                     f"  %{q}_c0a = call fast float @air.fast_clamp.f32(float %{q}_r0a, float 0.000000e+00, float {rm1_v}) #11\n"
                     f"  %{q}_q0a = fsub fast float %{q}_c0a, {h_v}\n"
-                    f"  %{q}_m0b = fmul fast float {sb}, %{q}_i0s\n  %{q}_s0b = fadd fast float %{q}_m0b, %{q}_qa0\n"
+                    f"  %{q}_m0b = fmul fast float {sb}, %{q}_i0s\n  %{q}_s0b = fadd fast float %{q}_m0b, {h_v}\n"
                     f"  %{q}_r0b = call fast float @air.fast_rint.f32(float %{q}_s0b) #11\n"
                     f"  %{q}_c0b = call fast float @air.fast_clamp.f32(float %{q}_r0b, float 0.000000e+00, float {rm1_v}) #11\n"
                     f"  %{q}_q0b = fsub fast float %{q}_c0b, {h_v}\n"
@@ -1018,13 +1020,19 @@ class AirSsaBackend:
                     f"  %{q}_dl = fadd fast float %{q}_d0l, %{q}_d1l\n  %{q}_den0 = call fast float @air.simd_sum.f32(float %{q}_dl) #15\n"
                     f"  %{q}_den = call fast float @air.fast_fmax.f32(float %{q}_den0, float 1.000000e+00) #11\n"
                     f"  %{q}_ls = fdiv fast float %{q}_num, %{q}_den\n"
-                    f"  %{q}_sc = call fast float @air.fast_fmax.f32(float %{q}_ls, float {_air_f32_hex(1e-7)}) #11"
+                    f"  %{q}_scls = call fast float @air.fast_fmax.f32(float %{q}_ls, float {_air_f32_hex(1e-7)}) #11"
                 )
-            else:
+            if need_abs:
                 out.append(
-                    f"  %{q}_sc0 = fmul fast float {bm}, {inv_h_v}\n"
-                    f"  %{q}_sc = call fast float @air.fast_fmax.f32(float %{q}_sc0, float {_air_f32_hex(1e-7)}) #11"
+                    f"  %{q}_scab0 = fmul fast float {bm}, {inv_h_v}\n"
+                    f"  %{q}_scabs = call fast float @air.fast_fmax.f32(float %{q}_scab0, float {_air_f32_hex(1e-7)}) #11"
                 )
+            if need_ls and need_abs:
+                out.append(f"  %{q}_isls = icmp ule i32 {r_v}, 5\n  %{q}_sc = select i1 %{q}_isls, float %{q}_scls, float %{q}_scabs")
+            elif need_ls:
+                out.append(f"  %{q}_sc = fadd fast float %{q}_scls, 0.000000e+00")
+            else:
+                out.append(f"  %{q}_sc = fadd fast float %{q}_scabs, 0.000000e+00")
             sc_rec = self._emit_store_scale_blk64(f"%{q}_sc", op.scale_buf, sfmt, q, out)
             out.append(f"  %{q}_inv = fdiv fast float 1.000000e+00, {sc_rec}")
             mask_bits = 0xFFFFFFFF if pk == "u32" else (0xFFFF if pk == "u16" else 0xFF)

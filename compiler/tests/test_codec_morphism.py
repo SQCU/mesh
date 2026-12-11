@@ -924,6 +924,10 @@ def test_waterfilling_breakpoint_table_runtime_gpu_dispatch_03_l20() -> None:
         _pg_g, _lay_g, dec_g = _run_air_codec_on_metal(mr_dense, x_gauss, coherent=False, do_decode=True)
         ref_g, _ = dequant_packed_codec_expr(x_gauss.unsqueeze(0), mr_dense, absorb_fwht64=False)
         assert dec_g is not None and torch.allclose(dec_g, ref_g.squeeze(0), rtol=2e-2, atol=2e-2)
+        # Codex catch #4: AIR radix_pack with row_var also emits canonical bv<=5 least-squares fit (not absmax)!
+        from mesh_compiler.codec_micro_ir import emit_codec_air_ssa
+        ssa_rv = emit_codec_air_ssa(lower_codec_expr(mr_dense, direction="encode"), "rv", row_var="%row")
+        assert "@air.fast_rsqrt.f32" in ssa_rv and "_scls" in ssa_rv
     finally:
         compiled.close()
 
@@ -991,13 +995,16 @@ def test_jacobian_depth_allocation_and_operand_tuple_dp_03_l36() -> None:
         edge_codec_constraints={"w1": (ca.ATOM_WIRE_BF16,), "w2": (ca.ATOM_WIRE_BF16,)},
     )
     assert plan_sing.choices["lin1"].input_state.is_bf16 and plan_sing.choices["lm_head"].input_state.is_bf16
-    # Codex catch: WitnessTier.EXACT + singleton INT4 + tight max_rel_rmse=1e-6 MUST reject (not bypass budget)!
-    with pytest.raises(ValueError, match="No feasible lowering option"):
-        solve_graph_lowering_plan(
-            g, M5_MAX_NODE, error_budget=ErrorBudget(max_total_kl=1e-6, max_rel_rmse=1e-6, min_witness_tier=WitnessTier.EXACT, temperature=1.0),
-            output_names=("y",),
-            edge_codec_constraints={"w1": (ca.ATOM_INT4,), "w2": (ca.ATOM_INT4,)},
-        )
+    # Codex catch: WitnessTier.EXACT + singleton INT4 + tight max_rel_rmse=1e-6 MUST reject even with singleton activation candidate!
+    from mesh_compiler.graph_lowering_dp import STD_BF16_STATE as _STD_BF16_L36
+    for cand_opt in (None, (_STD_BF16_L36,)):
+        with pytest.raises(ValueError, match="No feasible lowering option"):
+            solve_graph_lowering_plan(
+                g, M5_MAX_NODE, candidate_states=cand_opt,
+                error_budget=ErrorBudget(max_total_kl=1e-6, max_rel_rmse=1e-6, min_witness_tier=WitnessTier.EXACT, temperature=1.0),
+                output_names=("y",),
+                edge_codec_constraints={"w1": (ca.ATOM_INT4,), "w2": (ca.ATOM_INT4,)},
+            )
     # End-to-end compilation under Jacobian budget succeeds cleanly.
     solved = compile_to_solved_tile_graph(g, M5_MAX_NODE, error_budget=budget, output_names=("y",))
     assert solved.error_certificate.is_within_budget(budget)
@@ -1060,6 +1067,9 @@ def test_dynamic_activation_candidates_blocksplit_and_mixed_radix_03_l37() -> No
     from mesh_compiler.graph_lowering_dp import STD_BF16_STATE
     mr_spoofed_bf16 = _dc_replace(mr_act_st, streams=(_dc_replace(STD_BF16_STATE.data_stream, q_max=2),))
     assert mr_spoofed_bf16 not in _node_legal_input_states(sp_mr, (*static_cands, mr_spoofed_bf16), M5_MAX_NODE)
+    # Codex catch: i8 physical stream with q_max=31 MUST NOT match q_a_max=127!
+    mr_spoofed_q31 = PhysicalEdgeRepr.from_codec(mr_w, row_scaled=True, q_max=31)
+    assert mr_spoofed_q31 not in _node_legal_input_states(sp_mr, (*static_cands, mr_spoofed_q31), M5_MAX_NODE)
 
     # Full Viterbi DP accepts pinned dynamic BlockSplitSum input end-to-end (proving it competes on the frontier!).
     plan = solve_graph_lowering_plan(g, M5_MAX_NODE, pinned_edge_states={"x": bs_act_st}, output_names=("y",))
@@ -1097,6 +1107,10 @@ def test_error_certificate_antithetic_quadrature_and_calibrated_kl_03_l38() -> N
     assert lhs_assoc == rhs_assoc
     assert c_a.compose(c_b) == c_b.compose(c_a)
     assert math.isclose(lhs_assoc.rel_rmse_bound, 1.0 + math.sqrt(2.0), abs_tol=1e-12)
+    # Codex catch: strict full-dataclass associativity across ALL compose modes (None, False, True) on (0.1, 0.2, 0.3)!
+    ea, eb_c, ec = (ErrorCertificate(v, v, WitnessTier.RATE_DISTORTION) for v in (0.1, 0.2, 0.3))
+    for indep_mode in (None, False, True):
+        assert ea.compose(eb_c, independent=indep_mode).compose(ec, independent=indep_mode) == ea.compose(eb_c.compose(ec, independent=indep_mode), independent=indep_mode)
 
     # Unrecognized Rademacher sign mask must NOT fabricate a Walsh row ID (conservatively stays correlated).
     from mesh_compiler.graph_lowering_dp import _extract_walsh_rows_for_codec
