@@ -4201,8 +4201,8 @@ def solve_persistent_kernel_plan(
                             in_bytes=in_bytes, domain_split_mode=dom_split, input_names=input_names,
                         )
                         if split_partial_bytes > 0 and dom_split == "tile_replicated" and not df.intra_dispatch_invalidates_remote_l2():
-                            # Uncached system_coherent.volatile FP32 partial-sum write+read across UltraFusion dies
-                            t_xd_us += (2.0 * float(split_partial_bytes) / (max(1.0, dram_bw * 0.15) * 1e9)) * 1e6 + 2.0 * bar_xd_us
+                            # Uncached system_coherent.volatile FP32 partial-sum write+read + cross-die drain/invalidate across UltraFusion dies
+                            t_xd_us += (2.0 * float(split_partial_bytes) / (max(1.0, dram_bw * 0.15) * 1e9)) * 1e6 + 6.0 * bar_xd_us
                         cand_modes = []
                         if geom_kind == "unpinned" and ec.single_dispatch_spans_domains:
                             needs_prb = pl.mapping_kind == "hardware_probe"
