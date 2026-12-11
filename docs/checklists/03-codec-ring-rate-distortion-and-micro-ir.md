@@ -24,7 +24,7 @@
 - [X] Fix `OzakiCrtCode.lower_encode` (`codec_micro_ir.py:397-406`), which currently emits **decode** ops (`LoadBitsOp`, `DequantAtomOp`, `ScaleApplyOp` with read-only inputs), so `lower_codec_expr(..., direction="encode")` emits true forward cyclotomic / unsigned-intra-block CRT encoding into writeable residue + scale buffers. *(codex-gpt-6.2-astra, 25554fdda, 2026-12-11: AFFIRM_X — writeable AIR64 & CUDA forward CRT encode incl. unsigned block-mean sub-blocks, complex cyclotomic NTT across all moduli×phase slices, coherent odd-width carry-byte i16 stores, and outer `DiagonalGauge` preservation verified)*
 - [\] Lower factored bilinear decompositions from `to_bilinear_terms` (`codec_algebra.py:1518-1641`, `codec_micro_ir.py:2360`) for `SubspaceSplitSum` and `ResidualCode(rank_r > 0)` into real two-stage contractions `Contract(Contract(X, V), U^T) + Contract(X, W_res)` instead of failing or trying to materialize dense `CombineStrataOp` streams. *(review: pending codex-gpt-6.2-astra)*
 - [\] Complete native encode/decode lowering (zero gates) for: (a) `StreamLutCode` with `rans` / `mealy_rans` / `lattice_coset`, (b) `SparseOutlierSplit` non-16B `cp.async` alignment on SM120, and (c) `RadixPackOp` / `RadixUnpackOp` on both SM120 (`sm120_tc_jit.py:1014-1020`) and Apple AIR (`row_pack == 3` packers at `tile_air_lowering.py:2084,2208,2318` and `mr1x2` / `row_pack == 1`). *(review: pending codex-gpt-6.2-astra)*
-- [\] Fix the SM120 `nvfp4` output view shape mismatch on non-4096 `N` (e.g. `M=4096, N=3840` observed on `ws-1` returning 245,760 elems instead of `4096*3840`). *(review: pending codex-gpt-6.2-astra)*
+- [X] Fix the SM120 `nvfp4` output view shape mismatch on non-4096 `N` (e.g. `M=4096, N=3840` observed on `ws-1` returning 245,760 elems instead of `4096*3840`). *(codex-gpt-6.2-astra, fa5d133f8, 2026-12-11: AFFIRM_X — 4096x3840 & 128x3776 logical BF16 views, sub-byte packed NVFP4 `(nbytes,)` layout, and fail-closed page-table slice bounds checks verified)*
 
 ## 3. Exact `BlockSplitSum` Rate-to-ABI Homomorphism
 
@@ -45,5 +45,5 @@
 
 ## 6. Verification & Fleet Pareto Certification
 
-- [\] Pass `abi_schema --verify`, `ozaki_cyclotomic` checks, `no_numpy_guard compiler/mesh_compiler`, and `mypy`. *(review: pending codex-gpt-6.2-astra)*
+- [X] Pass `abi_schema --verify`, `ozaki_cyclotomic` checks, `no_numpy_guard compiler/mesh_compiler`, and `mypy`. *(codex-gpt-6.2-astra, fa5d133f8, 2026-12-11: AFFIRM_X — all four checks rerun and verified clean with 0 mypy issues)*
 - [\] Run `bin/mesh-pareto-certify.py fleet --git-rev HEAD` + `compare`, verifying improved `effective_bpe` vs. `distortion_mse` (rate-distortion frontier) and preserved/improved `effective_tflops` across M4/M5/M6 and SM120 nodes. *(review: pending codex-gpt-6.2-astra)*

@@ -2568,6 +2568,9 @@ def solve_dag_execution_schedule(
     writeback_pairs: Sequence[tuple[str, str, int]] = (),
     persistent_in_edges: Sequence[str] = (),
     page_table_plan: CooperativePageTablePlan | None = None,
+    scratch_specs: Sequence[OpScratchSpec] = (),
+    persistent_ports: Sequence[PersistentStatePort] = (),
+    slabs: Sequence[Any] = (),
 ) -> DagExecutionSchedule:
     """Universal backend-agnostic DAG concurrency, crossing epilogue absorption, and outer-axis fission schedule."""
     out_set = set(output_edges)
@@ -2653,10 +2656,22 @@ def solve_dag_execution_schedule(
     prev_live_op: dict[int, str] = {}
     overlaps = 0
     tx_lane_rr = 0
-    # Map every edge/scratch buffer to its physical page-table byte interval [lo, hi) so
-    # aliased transient/slab reuse enforces WAR/WAW/RAW memory barriers on concurrent encoders!
+    # Map every edge/scratch/slab/persistent buffer to its exact physical page-table byte interval [lo, hi) so
+    # aliased transient/slab/scratch reuse enforces WAR/WAW/RAW memory barriers on concurrent encoders!
     edge_phys_range: dict[str, tuple[int, int]] = {}
     if page_table_plan is not None:
+        aux_bytes: dict[str, int] = {}
+        for _sp in scratch_specs:
+            aux_bytes[str(_sp.scratch_id)] = max(1, int(getattr(_sp, "size_bytes", 0) or 0))
+        for _pp in persistent_ports:
+            _psz = max(1, int(getattr(_pp, "size_bytes", 0) or 0))
+            aux_bytes[str(_pp.port_id)] = _psz
+            aux_bytes.setdefault(str(_pp.in_edge), _psz)
+            aux_bytes.setdefault(str(_pp.out_edge), _psz)
+        for _sl in slabs:
+            _snm = str(getattr(_sl, "slab_id", getattr(_sl, "name", "")))
+            if _snm:
+                aux_bytes[_snm] = max(1, int(getattr(_sl, "size_bytes", getattr(_sl, "nbytes", 0)) or 0))
         pt_offs: dict[str, int] = {}
         for _pid, pmap in (page_table_plan.program_buffer_offsets or {}).items():
             for _nm, _off in pmap.items():
@@ -2665,9 +2680,16 @@ def solve_dag_execution_schedule(
             pt_offs.setdefault(str(_nm), int(_off))
         for _nm, _off in (page_table_plan.slab_offsets or {}).items():
             pt_offs.setdefault(str(_nm), int(_off))
+        total_pt = max(1, int(getattr(page_table_plan, "total_page_table_bytes", 0) or 0))
         for _nm, _off in pt_offs.items():
             _se = final_edges.get(_nm)
-            _nb = max(1, int(getattr(_se, "nbytes", 0) or 0)) if _se is not None else 256
+            if _se is not None and int(getattr(_se, "nbytes", 0) or 0) > 0:
+                _nb = int(_se.nbytes)
+            elif _nm in aux_bytes:
+                _nb = aux_bytes[_nm]
+            else:
+                # Fail-closed upper bound: extend to end of page table if extent metadata is absent
+                _nb = max(256, total_pt - _off)
             edge_phys_range[_nm] = (_off, _off + _nb)
 
     def _ranges_for(names: Sequence[str]) -> list[tuple[int, int]]:
@@ -3370,12 +3392,23 @@ def _lookup_weight_codec(edge_name: str, weight_codecs: Mapping[str, CodecExpr],
     return next((weight_codecs[edge_name[len(p):]] for p in ("p_", "b_", "c_", "l__self___") if edge_name.startswith(p) and edge_name[len(p):] in weight_codecs), None)
 
 
-def _rewrap_codec_transforms(core: CodecExpr, *, ortho_bases: tuple[OrthoBasis, ...], gauges: tuple[DiagonalGauge, ...]) -> CodecExpr:
+def _extract_outer_transforms(expr: CodecExpr) -> tuple[CodecExpr, tuple[OrthoWrap | DiagonalGauge, ...]]:
+    """Peel outer ``OrthoWrap`` / ``DiagonalGauge`` frames in exact non-commuting outer-to-inner order."""
+    transforms: list[OrthoWrap | DiagonalGauge] = []
+    cur: CodecExpr = expr
+    while isinstance(cur, (OrthoWrap, DiagonalGauge)):
+        transforms.append(cur)
+        cur = cur.inner
+    return cur, tuple(transforms)
+
+
+def _rewrap_codec_transforms(core: CodecExpr, *, transforms: Sequence[OrthoWrap | DiagonalGauge]) -> CodecExpr:
     out: CodecExpr = core
-    for g in reversed(gauges):
-        out = DiagonalGauge(out, alpha=float(g.alpha), folded_into_norm=bool(g.folded_into_norm), norm_codec=g.norm_codec, fused_inline=bool(g.fused_inline))
-    for ob in reversed(ortho_bases):
-        out = OrthoWrap(ob, out)
+    for tr in reversed(transforms):
+        if isinstance(tr, DiagonalGauge):
+            out = DiagonalGauge(out, alpha=float(tr.alpha), folded_into_norm=bool(tr.folded_into_norm), norm_codec=tr.norm_codec, fused_inline=bool(tr.fused_inline))
+        else:
+            out = OrthoWrap(tr.basis, out, is_transposed=bool(tr.is_transposed))
     return out
 
 
@@ -3399,6 +3432,7 @@ def _rewrite_factored_low_rank_contracts(
     new_vals = dict(ir_graph.values)
     new_nodes: list[IRNode] = []
     factored_map: dict[str, dict[str, Any]] = dict(ir_graph.metadata.get("factored_low_rank_weights", {}) or {})
+    rewritten_w_edges: set[str] = set()
     changed = False
 
     for idx, nd in enumerate(ir_graph.nodes):
@@ -3424,8 +3458,7 @@ def _rewrite_factored_low_rank_contracts(
         if not any(t.support_kind == "low_rank" and int(t.rank_r) > 0 for t in bterms.terms):
             new_nodes.append(nd)
             continue
-        unw = unwrap_codec_transforms(wc_raw)
-        core = unw.core
+        core, outer_transforms = _extract_outer_transforms(wc_raw)
         if not isinstance(core, (SubspaceSplitSum, ResidualCode)) or int(core.rank_r) <= 0:
             new_nodes.append(nd)
             continue
@@ -3440,8 +3473,8 @@ def _rewrite_factored_low_rank_contracts(
             base_inner = ATOM_WIRE_BF16
         if is_forbidden_dense_int8_codec(lr_inner):
             lr_inner = ATOM_WIRE_BF16
-        base_codec = _rewrap_codec_transforms(base_inner, ortho_bases=unw.ortho_bases, gauges=unw.gauges)
-        v_codec = _rewrap_codec_transforms(lr_inner, ortho_bases=unw.ortho_bases, gauges=unw.gauges)
+        base_codec = _rewrap_codec_transforms(base_inner, transforms=outer_transforms)
+        v_codec = _rewrap_codec_transforms(lr_inner, transforms=outer_transforms)
         u_codec = lr_inner
         nid = str(nd.attrs.get("node_id") or f"lr_{idx}")
         w_base_nm, w_v_nm, w_u_nm = f"{w_nm}__lr_base", f"{w_nm}__lr_v", f"{w_nm}__lr_u"
@@ -3497,8 +3530,8 @@ def _rewrite_factored_low_rank_contracts(
             "kind": "subspace" if isinstance(core, SubspaceSplitSum) else "residual",
             "mmse_gauge": bool(getattr(core, "mmse_gauge", False)),
         }
+        rewritten_w_edges.add(w_nm)
         if eff_c is not None:
-            eff_c.pop(w_nm, None)
             eff_c[w_base_nm] = (base_codec,)
             eff_c[w_v_nm] = (v_codec,)
             eff_c[w_u_nm] = (u_codec,)
@@ -3509,6 +3542,8 @@ def _rewrite_factored_low_rank_contracts(
     for orig_w in list(factored_map):
         if orig_w not in still_used:
             new_vals.pop(orig_w, None)
+            if eff_c is not None and orig_w in rewritten_w_edges:
+                eff_c.pop(orig_w, None)
     new_md = {**ir_graph.metadata, "factored_low_rank_weights": factored_map}
     return ir_graph.derive(values=new_vals, nodes=new_nodes, metadata=new_md, pass_name="compile_to_solved_tile_graph.rewrite_factored_low_rank"), eff_c, factored_map
 
@@ -4138,7 +4173,7 @@ def compile_to_solved_tile_graph(
         final_ops, final_edges, sync_edges, ledger, node,
         output_edges=out_list, world_size=world_size,
         writeback_pairs=wb_pairs, persistent_in_edges=pers_in_edges,
-        page_table_plan=pt_plan,
+        page_table_plan=pt_plan, scratch_specs=all_sc, persistent_ports=rports, slabs=all_slabs,
     )
     ledger = ledger.with_property("dag_execution_schedule", "graph", exec_sched, producer="graph_lowering_dp.solve_dag_execution_schedule", consumer_scope=SCOPE_EXECUTION_BACKEND, allow_refine=True)
     if exec_sched.lowering_plan is not None:

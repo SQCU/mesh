@@ -1322,7 +1322,19 @@ def _emit_unified_tc_gemm(
         total_smem = max(total_smem, (sp_sa_v4 + sp_i_v4 + sp_v_v4) * 16)
         sp_ld_a = (
             _emit_tc_nvfp4_dequant_a(bm=eff_bm, threads=threads, a_nv_ptr="A", k_off_expr="k_base", dst_stmt="sA_sp[r * 64 + c] = bv;") if eff_act == "nvfp4"
-            else [f"            #pragma unroll\n            for (int idx = tid; idx < {sp_sa_v4}; idx += {threads}) {{ const int r = idx >> 3, c8 = idx & 7, gr = bm0 + r, gc = k_base + (c8 << 3); u128_t* dst_p = smem + r * 8 + c8; const uint16_t* sp_g = A + a_batch + (int64_t)gr * K + gc; if (gr < M && gc + 7 < K && ((reinterpret_cast<uintptr_t>(sp_g) & 15ULL) == 0ULL)) cp_async_16B(dst_p, sp_g); else cp_async_16B_zfill_u32(cvta_shared_u32(dst_p), sp_g, (gr < M && gc < K) ? min(16, (K - gc) * 2) : 0); }}\n            cp_async_commit();"]
+            else [
+                "            #pragma unroll",
+                f"            for (int idx = tid; idx < {sp_sa_v4}; idx += {threads}) {{",
+                "                const int r = idx >> 3, c8 = idx & 7, gr = bm0 + r, gc = k_base + (c8 << 3); u128_t* dst_p = smem + r * 8 + c8; const uint16_t* sp_g = A + a_batch + (int64_t)gr * K + gc;",
+                "                if (gr < M && gc + 7 < K && ((reinterpret_cast<uintptr_t>(sp_g) & 15ULL) == 0ULL)) cp_async_16B(dst_p, sp_g);",
+                "                else {",
+                "                    uint16_t* d16 = reinterpret_cast<uint16_t*>(dst_p);",
+                "                    #pragma unroll",
+                "                    for (int _ki = 0; _ki < 8; ++_ki) d16[_ki] = (gr < M && gc + _ki < K) ? sp_g[_ki] : 0U;",
+                "                }",
+                "            }",
+                "            cp_async_commit();",
+            ]
         )
         sparse_tail_lines = [
             f"    {{ const float gs_bulk = w_bulk_gscale[0];\n        #pragma unroll\n        for (int mi = 0; mi < {tm}; ++mi) for (int ni = 0; ni < {tn}; ++ni) for (int c = 0; c < 4; ++c) acc[mi][ni][c] *= gs_bulk;\n        cp_async_wait<0>(); __syncthreads();",

@@ -1417,11 +1417,28 @@ class AirSsaBackend:
             elif ak in ("LATTICE_E8_I8", "LATTICE_D4_I8") and op.coset_buf:
                 cp = self._ptr_as(op.coset_buf, "i8", f"{q}_cs", out)
                 out.append(f"  %{q}_ci = lshr i32 {self.lane_var}, {2 if ak == 'LATTICE_E8_I8' else 1}\n  %{q}_ci64 = zext i32 %{q}_ci to i64\n" + _air_gep_load("i8", cp, f"%{q}_ci64", f"%{q}_cp", f"%{q}_cb", 1) + f"\n  %{q}_m = and i8 %{q}_cb, 1\n  {va} = xor i8 {sa}, %{q}_m\n  {vb} = xor i8 {sb}, %{q}_m")
-            elif ak in ("RANS_I8", "MEALY_RANS_I8") and op.rans_lut_buf and op.rans_state_buf:
-                rmask = 2047 if ak == "MEALY_RANS_I8" else 1023
+            elif ak in ("RANS_I8", "MEALY_RANS_I8") and op.rans_lut_buf and op.rans_state_buf and op.rans_words_buf and op.rans_count_buf:
+                is_m = ak == "MEALY_RANS_I8"
                 rsp = self._ptr_as(op.rans_state_buf, "i32", f"{q}_rs", out)
+                rwp = self._ptr_as(op.rans_words_buf, "i16", f"{q}_rw", out)
+                rcp = self._ptr_as(op.rans_count_buf, "i16", f"{q}_rc", out)
                 rlp = self._ptr_as(op.rans_lut_buf, "i32", f"{q}_rl", out)
-                out.append(_air_gep_load("i32", rsp, f"%{p}_lane64", f"%{q}_sp", f"%{q}_st", 4) + f"\n  %{q}_sl = and i32 %{q}_st, {rmask}\n  %{q}_s64 = zext i32 %{q}_sl to i64\n" + _air_gep_load("i32", rlp, f"%{q}_s64", f"%{q}_lp", f"%{q}_en", 4) + f"\n  {va} = trunc i32 %{q}_en to i8\n  %{q}_e2 = lshr i32 %{q}_en, 8\n  {vb} = trunc i32 %{q}_e2 to i8")
+                idx0_ir = (
+                    f"  %{q}_s0 = and i32 %{q}_st, 15\n  %{q}_cx = and i32 %{q}_st, 1024\n  %{q}_i0 = or i32 %{q}_s0, %{q}_cx\n"
+                    if is_m else f"  %{q}_i0 = and i32 %{q}_st, 15\n"
+                )
+                out.append(
+                    _air_gep_load("i32", rsp, f"%{p}_lane64", f"%{q}_sp", f"%{q}_st", 4) + "\n"
+                    + _air_gep_load("i16", rwp, f"%{p}_lane64", f"%{q}_wp", f"%{q}_w16", 2) + "\n"
+                    + _air_gep_load("i16", rcp, f"%{p}_lane64", f"%{q}_cp", f"%{q}_c16", 2) + "\n"
+                    + idx0_ir
+                    + f"  %{q}_i064 = zext i32 %{q}_i0 to i64\n"
+                    + _air_gep_load("i32", rlp, f"%{q}_i064", f"%{q}_lp0", f"%{q}_en0", 4) + "\n"
+                    + f"  {va} = trunc i32 %{q}_en0 to i8\n"
+                    + f"  %{q}_stn = lshr i32 %{q}_st, 4\n  %{q}_w32 = zext i16 %{q}_w16 to i32\n  %{q}_hr = icmp ne i16 %{q}_c16, 0\n"
+                    + f"  %{q}_ref = select i1 %{q}_hr, i32 %{q}_w32, i32 %{q}_stn\n  %{q}_i1 = and i32 %{q}_ref, 15\n  %{q}_i164 = zext i32 %{q}_i1 to i64\n"
+                    + _air_gep_load("i32", rlp, f"%{q}_i164", f"%{q}_lp1", f"%{q}_en1", 4) + f"\n  {vb} = trunc i32 %{q}_en1 to i8"
+                )
             elif ak in ("INT8", "MIXED_RADIX_I8"): out.append(f"  {va} = trunc i32 {sa} to i8\n  {vb} = trunc i32 {sb} to i8")
             elif ak == "INT4":
                 for i, s, v in ((0, sa, va), (1, sb, vb)): out.append(f"  %{q}_s{i} = shl i32 {s}, 28\n  %{q}_x{i} = ashr i32 %{q}_s{i}, 28\n  {v} = trunc i32 %{q}_x{i} to i8")
@@ -1545,16 +1562,28 @@ class AirSsaBackend:
                 da = _air_sym_lut16_decode(sa, _SYM_UNIFORM_16_MAG, f"{q}_da", out, sign_mag=False)
                 db = _air_sym_lut16_decode(sb, _SYM_UNIFORM_16_MAG, f"{q}_db", out, sign_mag=False)
                 return (da, db)
-        elif ak in ("RANS_I8", "MEALY_RANS_I8") and op.rans_lut_buf and op.rans_state_buf:
-            rmask = 2047 if ak == "MEALY_RANS_I8" else 1023
+        elif ak in ("RANS_I8", "MEALY_RANS_I8") and op.rans_lut_buf and op.rans_state_buf and op.rans_words_buf and op.rans_count_buf:
+            is_m = ak == "MEALY_RANS_I8"
             rsp = self._ptr_as(op.rans_state_buf, "i32", f"{q}_rs", out)
+            rwp = self._ptr_as(op.rans_words_buf, "i16", f"{q}_rw", out)
+            rcp = self._ptr_as(op.rans_count_buf, "i16", f"{q}_rc", out)
             rlp = self._ptr_as(op.rans_lut_buf, "i32", f"{q}_rl", out)
+            idx0_ir = (
+                f"  %{q}_s0 = and i32 %{q}_st, 15\n  %{q}_cx = and i32 %{q}_st, 1024\n  %{q}_i0 = or i32 %{q}_s0, %{q}_cx\n"
+                if is_m else f"  %{q}_i0 = and i32 %{q}_st, 15\n"
+            )
             out.append(
-                _air_gep_load("i32", rsp, f"%{p}_lane64", f"%{q}_sp", f"%{q}_st", 4, coherent=self.coherent)
-                + f"\n  %{q}_sl = and i32 %{q}_st, {rmask}\n  %{q}_s64 = zext i32 %{q}_sl to i64\n"
-                + _air_gep_load("i32", rlp, f"%{q}_s64", f"%{q}_lp", f"%{q}_en", 4, coherent=self.coherent)
-                + f"\n  %{q}_b0 = trunc i32 %{q}_en to i8\n  %{q}_e2 = lshr i32 %{q}_en, 8\n  %{q}_b1 = trunc i32 %{q}_e2 to i8\n"
-                f"  {va} = sitofp i8 %{q}_b0 to float\n  {vb} = sitofp i8 %{q}_b1 to float"
+                _air_gep_load("i32", rsp, f"%{p}_lane64", f"%{q}_sp", f"%{q}_st", 4, coherent=self.coherent) + "\n"
+                + _air_gep_load("i16", rwp, f"%{p}_lane64", f"%{q}_wp", f"%{q}_w16", 2, coherent=self.coherent) + "\n"
+                + _air_gep_load("i16", rcp, f"%{p}_lane64", f"%{q}_cp", f"%{q}_c16", 2, coherent=self.coherent) + "\n"
+                + idx0_ir
+                + f"  %{q}_i064 = zext i32 %{q}_i0 to i64\n"
+                + _air_gep_load("i32", rlp, f"%{q}_i064", f"%{q}_lp0", f"%{q}_en0", 4, coherent=self.coherent) + "\n"
+                + f"  %{q}_b0 = trunc i32 %{q}_en0 to i8\n"
+                + f"  %{q}_stn = lshr i32 %{q}_st, 4\n  %{q}_w32 = zext i16 %{q}_w16 to i32\n  %{q}_hr = icmp ne i16 %{q}_c16, 0\n"
+                + f"  %{q}_ref = select i1 %{q}_hr, i32 %{q}_w32, i32 %{q}_stn\n  %{q}_i1 = and i32 %{q}_ref, 15\n  %{q}_i164 = zext i32 %{q}_i1 to i64\n"
+                + _air_gep_load("i32", rlp, f"%{q}_i164", f"%{q}_lp1", f"%{q}_en1", 4, coherent=self.coherent) + "\n"
+                + f"  %{q}_b1 = trunc i32 %{q}_en1 to i8\n  {va} = sitofp i8 %{q}_b0 to float\n  {vb} = sitofp i8 %{q}_b1 to float"
             )
         elif ak in ("LATTICE_E8_I8", "LATTICE_D4_I8") and op.coset_buf:
             cp = self._ptr_as(op.coset_buf, "i8", f"{q}_cs", out)
@@ -2471,29 +2500,34 @@ class AirSsaBackend:
                 qis_r.append(f"%{q}_qi{i}"); recs_r.append(f"%{q}_rec{i}")
             is_mealy = ak == "MEALY_RANS_I8"
             out.append(
-                f"  %{q}_u0 = add i32 {qis_r[0]}, 7\n  %{q}_u1 = add i32 {qis_r[1]}, 7\n"
-                f"  %{q}_u0s = shl nuw i32 %{q}_u0, 4\n  %{q}_rsl0 = or i32 %{q}_u0s, %{q}_u1"
+                f"  %{q}_s0 = add i32 {qis_r[0]}, 7\n  %{q}_s1 = add i32 {qis_r[1]}, 7\n"
+                f"  %{q}_nrn = icmp ne i32 {qis_r[1]}, 0\n"
+                f"  %{q}_st_rn = or i32 16, %{q}_s0\n"
+                f"  %{q}_s1sh = shl nuw i32 %{q}_s1, 4\n  %{q}_st_n0 = or i32 256, %{q}_s1sh\n  %{q}_st_no = or i32 %{q}_st_n0, %{q}_s0\n"
+                f"  %{q}_st_b = select i1 %{q}_nrn, i32 %{q}_st_rn, i32 %{q}_st_no\n"
+                f"  %{q}_w32 = select i1 %{q}_nrn, i32 %{q}_s1, i32 0\n  %{q}_w16 = trunc i32 %{q}_w32 to i16\n"
+                f"  %{q}_c16 = select i1 %{q}_nrn, i16 1, i16 0"
             )
             if is_mealy:
                 out.append(
                     f"  %{q}_neg0 = icmp slt i32 {qis_r[0]}, 0\n  %{q}_ctx = select i1 %{q}_neg0, i32 1024, i32 0\n"
-                    f"  %{q}_slot = or i32 %{q}_rsl0, %{q}_ctx"
+                    f"  %{q}_stf = or i32 %{q}_st_b, %{q}_ctx\n  %{q}_lidx0 = or i32 %{q}_s0, %{q}_ctx"
                 )
             else:
-                out.append(f"  %{q}_slot = add i32 %{q}_rsl0, 0")
+                out.append(f"  %{q}_stf = add i32 %{q}_st_b, 0\n  %{q}_lidx0 = add i32 %{q}_s0, 0")
             out.append(
                 f"  %{q}_b0 = and i32 {qis_r[0]}, 255\n  %{q}_b1 = and i32 {qis_r[1]}, 255\n"
-                f"  %{q}_b1s = shl nuw i32 %{q}_b1, 8\n  %{q}_ent = or i32 %{q}_b0, %{q}_b1s\n"
-                f"  %{q}_w16 = trunc i32 %{q}_slot to i16\n  %{q}_rsl64 = zext i32 %{q}_slot to i64"
+                f"  %{q}_li0_64 = zext i32 %{q}_lidx0 to i64\n  %{q}_li1_64 = zext i32 %{q}_s1 to i64"
             )
             p_st = self._ptr_as(op.rans_states_buf, "i32", f"{q}_pst", out)
             p_wd = self._ptr_as(op.out_buf, "i16", f"{q}_pwd", out)
             p_ct = self._ptr_as(op.rans_counts_buf, "i16", f"{q}_pct", out)
             p_lt = self._ptr_as(op.rans_lut_buf, "i32", f"{q}_plt", out)
-            out.append(_air_gep_store("i32", f"%{q}_slot", p_st, f"%{p}_lane64", f"%{q}_wst", 4, coherent=self.coherent))
+            out.append(_air_gep_store("i32", f"%{q}_stf", p_st, f"%{p}_lane64", f"%{q}_wst", 4, coherent=self.coherent))
             out.append(_air_gep_store("i16", f"%{q}_w16", p_wd, f"%{p}_lane64", f"%{q}_wwd", 2, coherent=self.coherent))
-            out.append(_air_gep_store("i16", "2", p_ct, f"%{p}_lane64", f"%{q}_wct", 2, coherent=self.coherent))
-            out.append(_air_gep_store("i32", f"%{q}_ent", p_lt, f"%{q}_rsl64", f"%{q}_wlt", 4, coherent=self.coherent))
+            out.append(_air_gep_store("i16", f"%{q}_c16", p_ct, f"%{p}_lane64", f"%{q}_wct", 2, coherent=self.coherent))
+            out.append(_air_gep_store("i32", f"%{q}_b0", p_lt, f"%{q}_li0_64", f"%{q}_wlt0", 4, coherent=self.coherent))
+            out.append(_air_gep_store("i32", f"%{q}_b1", p_lt, f"%{q}_li1_64", f"%{q}_wlt1", 4, coherent=self.coherent))
             return (recs_r[0], recs_r[1])
         if ak in ("LUT16", "LUT_I8"):
             bm, _ = self._emit_pair_absmax(sa, sb, q, out, simd_max=True)
@@ -2839,15 +2873,25 @@ class CudaBackend:
             if ak == "ZERO": out.append(f"    int8_t {va} = 0, {vb} = 0;")
             elif ak == "LUT_I8" and op.lut_buf: out.append(f"    int8_t {va} = {op.lut_buf}[{i0_c}], {vb} = {op.lut_buf}[{i1_c}];")
             elif ak in ("LATTICE_E8_I8", "LATTICE_D4_I8") and op.coset_buf: out.append(f"    int8_t {q}_m = (int8_t)({op.coset_buf}[lane >> {2 if ak == 'LATTICE_E8_I8' else 1}u] & 1u);\n    int8_t {va} = (int8_t)({sa} ^ {q}_m), {vb} = (int8_t)({sb} ^ {q}_m);")
-            elif ak in ("RANS_I8", "MEALY_RANS_I8") and op.rans_lut_buf and op.rans_state_buf:
-                rmask = 2047 if ak == "MEALY_RANS_I8" else 1023
-                out.append(f"    uint32_t {q}_en = {op.rans_lut_buf}[{op.rans_state_buf}[lane] & {rmask}u];\n    int8_t {va} = (int8_t)({q}_en & 0xFFu), {vb} = (int8_t)(({q}_en >> 8u) & 0xFFu);")
+            elif ak in ("RANS_I8", "MEALY_RANS_I8") and op.rans_lut_buf and op.rans_state_buf and op.rans_words_buf and op.rans_count_buf:
+                ctx_m = " | (st_r & 1024u)" if ak == "MEALY_RANS_I8" else ""
+                out.append(
+                    f"    uint32_t st_r = {op.rans_state_buf}[lane], w_r = (uint32_t){op.rans_words_buf}[lane], c_r = (uint32_t){op.rans_count_buf}[lane];\n"
+                    f"    int8_t {va} = (int8_t)({op.rans_lut_buf}[(st_r & 15u){ctx_m}] & 0xFFu);\n"
+                    f"    uint32_t ref_r = (c_r != 0u) ? w_r : (st_r >> 4u);\n"
+                    f"    int8_t {vb} = (int8_t)({op.rans_lut_buf}[ref_r & 15u] & 0xFFu);"
+                )
             else: out.append(f"    int8_t {va} = (int8_t){sa}, {vb} = (int8_t){sb};")
             return (va, vb)
         if ak == "ZERO": out.append(f"    float {va} = 0.0f, {vb} = 0.0f;")
-        elif ak in ("RANS_I8", "MEALY_RANS_I8") and op.rans_lut_buf and op.rans_state_buf:
-            rmask = 2047 if ak == "MEALY_RANS_I8" else 1023
-            out.append(f"    uint32_t {q}_en = {op.rans_lut_buf}[{op.rans_state_buf}[lane] & {rmask}u];\n    float {va} = float((int8_t)({q}_en & 0xFFu)), {vb} = float((int8_t)(({q}_en >> 8u) & 0xFFu));")
+        elif ak in ("RANS_I8", "MEALY_RANS_I8") and op.rans_lut_buf and op.rans_state_buf and op.rans_words_buf and op.rans_count_buf:
+            ctx_m = " | (st_r & 1024u)" if ak == "MEALY_RANS_I8" else ""
+            out.append(
+                f"    uint32_t st_r = {op.rans_state_buf}[lane], w_r = (uint32_t){op.rans_words_buf}[lane], c_r = (uint32_t){op.rans_count_buf}[lane];\n"
+                f"    float {va} = float((int8_t)({op.rans_lut_buf}[(st_r & 15u){ctx_m}] & 0xFFu));\n"
+                f"    uint32_t ref_r = (c_r != 0u) ? w_r : (st_r >> 4u);\n"
+                f"    float {vb} = float((int8_t)({op.rans_lut_buf}[ref_r & 15u] & 0xFFu));"
+            )
         elif ak in ("LATTICE_E8_I8", "LATTICE_D4_I8") and op.coset_buf:
             out.append(f"    float {q}_off = (({op.coset_buf}[lane >> {2 if ak == 'LATTICE_E8_I8' else 1}u] & 1u) != 0u) ? 0.0625f : 0.0f;\n    float {va} = {sa} + {q}_off, {vb} = {sb} + {q}_off;")
         elif ak == "NVFP4": out.append(f"    float {va} = fp4_e2m1_to_f32((uint8_t){sa}), {vb} = fp4_e2m1_to_f32((uint8_t){sb});")
@@ -3099,12 +3143,29 @@ class CudaBackend:
             )
             if op.scale_buf and op.scale_fmt != "none":
                 out.append(f"    if (lane == 0u) {{ {self._sc_st(op.scale_buf, op.scale_fmt, f'{q}_sc')} }}")
-            if int(op.lut_entries) <= 4:
+            out.append(f"    float {q}_na = {sa} * {q}_inv, {q}_nb = {sb} * {q}_inv, {q}_coff = 0.0f;")
+            enc_lut_fn = "sm120_lut4_encode" if int(op.lut_entries) <= 4 else "sm120_lut16_encode"
+            if op.coset_buf and op.lattice_coset in ("e8", "d8", "d4"):
+                c_sh = 2 if op.lattice_coset in ("e8", "d8") else 1
+                c_msk = 3 if op.lattice_coset in ("e8", "d8") else 1
+                sh_lines = " ".join(f"{q}_e0 += {self._shfl(f'{q}_e0', xm)}; {q}_e1 += {self._shfl(f'{q}_e1', xm)};" for xm in ((1, 2) if c_sh == 2 else (1,)))
                 out.append(
-                    f"    float {q}_r0 = 0.0f, {q}_r1 = 0.0f;\n"
-                    f"    uint32_t {q}_c0 = sm120_lut4_encode({sa} * {q}_inv, &{q}_r0), {q}_c1 = sm120_lut4_encode({sb} * {q}_inv, &{q}_r1);\n"
-                    f"    float {va} = {q}_r0 * {q}_sc, {vb} = {q}_r1 * {q}_sc;"
+                    f"    float {q}_r0a = 0.0f, {q}_r0b = 0.0f, {q}_r1a = 0.0f, {q}_r1b = 0.0f;\n"
+                    f"    (void){enc_lut_fn}({q}_na, &{q}_r0a); (void){enc_lut_fn}({q}_nb, &{q}_r0b);\n"
+                    f"    (void){enc_lut_fn}({q}_na - 0.0625f, &{q}_r1a); (void){enc_lut_fn}({q}_nb - 0.0625f, &{q}_r1b);\n"
+                    f"    float {q}_d0a = {q}_na - {q}_r0a, {q}_d0b = {q}_nb - {q}_r0b, {q}_d1a = ({q}_na - 0.0625f) - {q}_r1a, {q}_d1b = ({q}_nb - 0.0625f) - {q}_r1b;\n"
+                    f"    float {q}_e0 = {q}_d0a * {q}_d0a + {q}_d0b * {q}_d0b, {q}_e1 = {q}_d1a * {q}_d1a + {q}_d1b * {q}_d1b;\n"
+                    f"    {sh_lines}\n"
+                    f"    uint8_t {q}_cb = ({q}_e1 < {q}_e0) ? 1u : 0u; {q}_coff = {q}_cb ? 0.0625f : 0.0f;\n"
+                    f"    if ((lane & {c_msk}u) == 0u) {{ {op.coset_buf}[lane >> {c_sh}u] = {q}_cb; }}\n"
+                    f"    {q}_na -= {q}_coff; {q}_nb -= {q}_coff;"
                 )
+            out.append(
+                f"    float {q}_r0 = 0.0f, {q}_r1 = 0.0f;\n"
+                f"    uint32_t {q}_c0 = {enc_lut_fn}({q}_na, &{q}_r0), {q}_c1 = {enc_lut_fn}({q}_nb, &{q}_r1);\n"
+                f"    float {va} = ({q}_r0 + {q}_coff) * {q}_sc, {vb} = ({q}_r1 + {q}_coff) * {q}_sc;"
+            )
+            if int(op.lut_entries) <= 4:
                 if is_compact:
                     out.append(_c_store_compact_bits(f"{q}_c0", f"{q}_c1", 2, f"{q}_l4"))
                 else:
@@ -3113,12 +3174,7 @@ class CudaBackend:
                         f"    if ((lane & 1u) == 0u) {op.out_buf}[lane >> 1u] = (uint8_t)({q}_p4 | ({q}_pn << 4u));"
                     )
             else:
-                out.append(
-                    f"    float {q}_r0 = 0.0f, {q}_r1 = 0.0f;\n"
-                    f"    uint32_t {q}_c0 = sm120_lut16_encode({sa} * {q}_inv, &{q}_r0), {q}_c1 = sm120_lut16_encode({sb} * {q}_inv, &{q}_r1);\n"
-                    f"    float {va} = {q}_r0 * {q}_sc, {vb} = {q}_r1 * {q}_sc;\n"
-                    + _c_store_nib(f"{q}_c0", f"{q}_c1")
-                )
+                out.append(_c_store_nib(f"{q}_c0", f"{q}_c1"))
         elif ak == "OZAKI_CRT_I8":
             from .ozaki_cyclotomic import build_ozaki_modulus_plans, ozaki_effective_block_size, ozaki_safe_mantissa_qmax
             moduli = op.ozaki_moduli or (251, 241, 239)
@@ -3339,43 +3395,6 @@ class CudaBackend:
                 )
                 if op.scale_buf:
                     out.append(f"    if ((lane & 15u) == 0u) {op.scale_buf}[lane >> 4u] = (uint8_t){q}_e8;")
-        elif ak in ("LUT16", "LUT_I8"):
-            out.append(
-                f"    float {q}_mx = warp_reduce_max(fmaxf(fabsf({sa}), fabsf({sb})));\n"
-                f"    float {q}_sc = ({q}_mx > 1e-12f) ? {q}_mx : 0.0f, {q}_inv = ({q}_mx > 1e-12f) ? (1.0f / {q}_mx) : 0.0f, {q}_sc_r = {q}_sc;"
-            )
-            if op.scale_buf and op.scale_fmt != "none":
-                if op.scale_fmt == "fp16":
-                    out.append(f"    __half {q}_sch = f32_to_f16_rn({q}_sc); {q}_sc_r = __half2float({q}_sch); if (lane == 0u) {{ *reinterpret_cast<__half*>(&{op.scale_buf}[0]) = {q}_sch; }}")
-                else:
-                    out.append(f"    if (lane == 0u) {{ {op.scale_buf}[0] = {q}_sc; }}")
-            out.append(f"    float {q}_na = {sa} * {q}_inv, {q}_nb = {sb} * {q}_inv, {q}_coff = 0.0f;")
-            if op.coset_buf and op.lattice_coset in ("e8", "d8", "d4"):
-                c_sh = 2 if op.lattice_coset in ("e8", "d8") else 1
-                c_msk = 3 if op.lattice_coset in ("e8", "d8") else 1
-                sh_lines = " ".join(f"{q}_e0 += {self._shfl(f'{q}_e0', xm)}; {q}_e1 += {self._shfl(f'{q}_e1', xm)};" for xm in ((1, 2) if c_sh == 2 else (1,)))
-                out.append(
-                    f"    float {q}_r0a = sm120_lut16_decode(sm120_lut16_encode({q}_na)), {q}_r0b = sm120_lut16_decode(sm120_lut16_encode({q}_nb));\n"
-                    f"    float {q}_r1a = sm120_lut16_decode(sm120_lut16_encode({q}_na - 0.0625f)), {q}_r1b = sm120_lut16_decode(sm120_lut16_encode({q}_nb - 0.0625f));\n"
-                    f"    float {q}_d0a = {q}_na - {q}_r0a, {q}_d0b = {q}_nb - {q}_r0b, {q}_d1a = ({q}_na - 0.0625f) - {q}_r1a, {q}_d1b = ({q}_nb - 0.0625f) - {q}_r1b;\n"
-                    f"    float {q}_e0 = {q}_d0a * {q}_d0a + {q}_d0b * {q}_d0b, {q}_e1 = {q}_d1a * {q}_d1a + {q}_d1b * {q}_d1b;\n"
-                    f"    {sh_lines}\n"
-                    f"    uint8_t {q}_cb = ({q}_e1 < {q}_e0) ? 1u : 0u; {q}_coff = {q}_cb ? 0.0625f : 0.0f;\n"
-                    f"    if ((lane & {c_msk}u) == 0u) {{ {op.coset_buf}[lane >> {c_sh}u] = {q}_cb; }}\n"
-                    f"    {q}_na -= {q}_coff; {q}_nb -= {q}_coff;"
-                )
-            enc_fn = "sm120_lut4_encode" if int(op.lut_entries) <= 4 else "sm120_lut16_encode"
-            dec_fn = "sm120_lut4_decode" if int(op.lut_entries) <= 4 else "sm120_lut16_decode"
-            out.append(
-                f"    uint32_t {q}_u0 = {enc_fn}({q}_na), {q}_u1 = {enc_fn}({q}_nb);\n"
-                f"    float {va} = ({dec_fn}({q}_u0) + {q}_coff) * {q}_sc_r, {vb} = ({dec_fn}({q}_u1) + {q}_coff) * {q}_sc_r;"
-            )
-            if pk == "nibble":
-                out.append(_c_store_nib(f"{q}_u0", f"{q}_u1"))
-            elif pk == "packed_b2":
-                out.append(_c_store_compact_bits(f"{q}_u0", f"{q}_u1", 2, f"{q}_b2"))
-            else:
-                out.append(_c_store_elem(f"{q}_u0", f"{q}_u1", "uint8_t"))
         elif ak in ("RANS_I8", "MEALY_RANS_I8") and op.rans_states_buf and op.rans_counts_buf and op.rans_lut_buf:
             is_mealy = ak == "MEALY_RANS_I8"
             out.append(
@@ -3402,12 +3421,14 @@ class CudaBackend:
                     f"    if ((lane & {c_msk}u) == 0u) {{ {op.coset_buf}[lane >> {c_sh}u] = {q}_cb; }}"
                 )
                 lat_off_c = f"{q}_coff"
-            ctx_e = f"(({q}_q0 < 0) ? 1024u : 0u) | " if is_mealy else ""
+            ctx_e = f"(({q}_q0 < 0) ? 1024u : 0u)" if is_mealy else "0u"
             out.append(
                 f"    int32_t {q}_q0 = max(-7, min(7, (int32_t)rintf({sa} * {q}_inv - {lat_off_c}))), {q}_q1 = max(-7, min(7, (int32_t)rintf({sb} * {q}_inv - {lat_off_c})));\n"
-                f"    uint32_t {q}_slot = {ctx_e}(((uint32_t)({q}_q0 + 7) << 4u) | (uint32_t)({q}_q1 + 7));\n"
-                f"    {op.rans_states_buf}[lane] = {q}_slot; {op.out_buf}[lane] = (uint16_t){q}_slot; {op.rans_counts_buf}[lane] = 2u;\n"
-                f"    {op.rans_lut_buf}[{q}_slot] = ((uint32_t)({q}_q0 & 0xFF)) | (((uint32_t)({q}_q1 & 0xFF)) << 8u);\n"
+                f"    uint32_t {q}_s0 = (uint32_t)({q}_q0 + 7), {q}_s1 = (uint32_t)({q}_q1 + 7), {q}_ctx = {ctx_e};\n"
+                f"    bool {q}_nrn = ({q}_q1 != 0);\n"
+                f"    uint32_t {q}_stf = ({q}_nrn ? (16u | {q}_s0) : (256u | ({q}_s1 << 4u) | {q}_s0)) | {q}_ctx;\n"
+                f"    {op.rans_states_buf}[lane] = {q}_stf; {op.out_buf}[lane] = {q}_nrn ? (uint16_t){q}_s1 : 0u; {op.rans_counts_buf}[lane] = {q}_nrn ? 1u : 0u;\n"
+                f"    {op.rans_lut_buf}[{q}_s0 | {q}_ctx] = (uint32_t)({q}_q0 & 0xFF); {op.rans_lut_buf}[{q}_s1] = (uint32_t)({q}_q1 & 0xFF);\n"
                 f"    float {va} = (float({q}_q0) + {lat_off_c}) * {q}_sc_r, {vb} = (float({q}_q1) + {lat_off_c}) * {q}_sc_r;"
             )
         else:

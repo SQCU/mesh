@@ -1027,21 +1027,29 @@ def _pack_streams_recursive(wf: torch.Tensor, expr: CodecExpr, pfx: str, out: di
                 lat_off = (cbit.to(torch.float32).unsqueeze(-1) * 0.0625).expand(n, nb, 64 // g_sz, g_sz).reshape(n, nb, 64)
             q_all = torch.round(wb * inv - lat_off).clamp(-7.0, 7.0).to(torch.int32)
             q0, q1 = q_all[..., 0::2], q_all[..., 1::2]
-            slot = ((q0 + 7) << 4) | (q1 + 7)
+            s0, s1 = q0 + 7, q1 + 7
+            # True 2-symbol conditional-renormalization rANS stream:
+            # - If q1 != 0: push s1, renormalize into 16-bit rans_words (cnt=1), then push s0 (+ Mealy ctx).
+            # - If q1 == 0: no renorm emitted (cnt=0, rans_words=0); state encodes (1<<8) | (s1<<4) | s0 (+ Mealy ctx).
+            need_rn = q1 != 0
+            st_rn = 16 | s0
+            st_no = 256 | (s1 << 4) | s0
+            st_final = torch.where(need_rn, st_rn, st_no)
             if is_mealy:
-                slot = slot | torch.where(q0 < 0, torch.full_like(slot, 1024), torch.zeros_like(slot))
+                st_final = st_final | torch.where(q0 < 0, torch.full_like(st_final, 1024), torch.zeros_like(st_final))
+            w_out = torch.where(need_rn, s1, torch.zeros_like(s1))
+            cnt_out = need_rn.to(torch.uint16)
             lut_sz = 2048 if is_mealy else 1024
             lut_t = torch.zeros((lut_sz,), dtype=torch.int32, device=wf.device)
             for a_i in range(-7, 8):
-                for b_i in range(-7, 8):
-                    s_base = ((a_i + 7) << 4) | (b_i + 7)
-                    ent_v = (a_i & 0xFF) | ((b_i & 0xFF) << 8)
-                    lut_t[s_base] = ent_v
-                    if is_mealy and a_i < 0:
-                        lut_t[s_base | 1024] = ent_v
-            out[f"{pfx}rans_words"] = slot.to(torch.uint16).contiguous()
-            out[f"{pfx}rans_states"] = slot.to(torch.int32).contiguous()
-            out[f"{pfx}rans_counts"] = torch.full_like(slot, 2, dtype=torch.uint16).contiguous()
+                sa = a_i + 7
+                ev = a_i & 0xFF
+                lut_t[sa] = ev
+                if is_mealy and a_i < 0:
+                    lut_t[sa | 1024] = ev
+            out[f"{pfx}rans_words"] = w_out.to(torch.uint16).contiguous()
+            out[f"{pfx}rans_states"] = st_final.to(torch.int32).contiguous()
+            out[f"{pfx}rans_counts"] = cnt_out.contiguous()
             out[f"{pfx}rans_lut"] = lut_t.contiguous()
             if expr.scale_fmt == ScaleFmt.BLK64_FP16:
                 sc_h = sc.squeeze(-1).to(torch.float16).contiguous()
@@ -1798,16 +1806,22 @@ def pack_weights_for_solved_graph(solved: SolvedTileGraph, state_dict: Mapping[s
                     w_base_t = wf - s_hat
                     gain = 1.0
                 else:
-                    b_hat, _ = dequant_packed_codec_expr(wf, finfo["base_codec"], absorb_fwht64=False)
+                    b_hat, _ = dequant_packed_codec_expr(wf, finfo["base_codec"], absorb_fwht64=True)
                     u_svd, s_svd, vh_svd = _truncated_svd(wf - b_hat, r_eff, n_iter=2)
                     ss = s_svd[:r_eff].clamp_min(0.0).sqrt()
                     ur, vr = u_svd[:, :r_eff] * ss.unsqueeze(0), vh_svd[:r_eff, :] * ss.unsqueeze(1)
-                    w_tot_hat = b_hat + ur @ vr
-                    gain = (
-                        float((wf * w_tot_hat).sum().item()) / den
-                        if (bool(finfo.get("mmse_gauge", False)) and (den := float((w_tot_hat * w_tot_hat).sum().item())) > 1e-12)
-                        else 1.0
-                    )
+                    u_tmp = torch.zeros((n_d, r_pad), dtype=torch.float32, device=wf.device)
+                    v_tmp = torch.zeros((r_pad, k_d), dtype=torch.float32, device=wf.device)
+                    u_tmp[:, :r_eff] = ur
+                    v_tmp[:r_eff, :] = vr
+                    if bool(finfo.get("mmse_gauge", False)):
+                        u_hat_q, _ = dequant_packed_codec_expr(u_tmp, finfo["u_codec"], absorb_fwht64=True)
+                        v_hat_q, _ = dequant_packed_codec_expr(v_tmp, finfo["v_codec"], absorb_fwht64=True)
+                        w_tot_hat = b_hat + u_hat_q @ v_hat_q
+                        den = float((w_tot_hat * w_tot_hat).sum().item())
+                        gain = float((wf * w_tot_hat).sum().item()) / den if den > 1e-12 else 1.0
+                    else:
+                        gain = 1.0
                     w_base_t = wf * gain
                 u_pad = torch.zeros((n_d, r_pad), dtype=torch.float32, device=wf.device)
                 v_pad = torch.zeros((r_pad, k_d), dtype=torch.float32, device=wf.device)

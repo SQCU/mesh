@@ -1265,6 +1265,31 @@ def test_factored_low_rank_subspace_and_residual_contraction_03_l25() -> None:
         sm_exe = CompiledSM120MeshGraph(solved_sm, param_tensors={"w": w_dense}, packed_weights=packed_sm, node=RTX_5090_NODE)
         assert len(sm_exe.op_descs) >= 4
 
+    # Codex catch #1: non-commuting DiagonalGauge(OrthoWrap(...)) order MUST be preserved (never commuted to OrthoWrap(DiagonalGauge(...))).
+    from mesh_compiler.graph_lowering_dp import _rewrite_factored_low_rank_contracts
+    nc_codec = ca.DiagonalGauge(ca.OrthoWrap(ca.RAD_FWHT64_BASIS, ca.SubspaceSplitSum(rank_r=8, k_total=k_dim, subspace=ca.ATOM_INT8, complement=ca.ATOM_INT4)), alpha=0.5, folded_into_norm=False)
+    g_nc = MeshIRGraph(
+        values={
+            "x0": IRValue("x0", (m_dim, k_dim), 0, m_dim * k_dim * 2, buf_kind=1),
+            "x1": IRValue("x1", (m_dim, k_dim), 0, m_dim * k_dim * 2, buf_kind=1),
+            "w_sh": IRValue("w_sh", (n_dim, k_dim), 0, n_dim * k_dim * 2, buf_kind=0),
+            "y0": IRValue("y0", (m_dim, n_dim), 0, m_dim * n_dim * 2, buf_kind=1),
+            "y1": IRValue("y1", (m_dim, n_dim), 0, m_dim * n_dim * 2, buf_kind=1),
+        },
+        nodes=[
+            IRNode(kind=MG_OP_LINEAR, mg_dtype=0, inputs=["x0", "w_sh"], outputs=["y0"], u=[m_dim, n_dim, k_dim, 0, 0, 0, 0, 0], attrs={"node_id": "sh0"}, op=ContractOp()),
+            IRNode(kind=MG_OP_LINEAR, mg_dtype=0, inputs=["x1", "w_sh"], outputs=["y1"], u=[m_dim, n_dim, k_dim, 0, 0, 0, 0, 0], attrs={"node_id": "sh1"}, op=ContractOp()),
+        ],
+    )
+    mg_nc, ec_nc, fmap_nc = _rewrite_factored_low_rank_contracts(g_nc, edge_codec_constraints={"w_sh": (nc_codec,)})
+    assert isinstance(fmap_nc["w_sh"]["base_codec"], ca.DiagonalGauge)
+    assert isinstance(fmap_nc["w_sh"]["base_codec"].inner, ca.OrthoWrap)
+    assert isinstance(fmap_nc["w_sh"]["v_codec"], ca.DiagonalGauge)
+    assert isinstance(fmap_nc["w_sh"]["v_codec"].inner, ca.OrthoWrap)
+    # Codex catch #2: BOTH consumers of shared weight w_sh via edge_codec_constraints are rewritten (6 ContractOps + 2 adds).
+    assert sum(1 for nd in mg_nc.nodes if isinstance(nd.op, ContractOp)) == 6
+    assert ec_nc is not None and "w_sh" not in ec_nc and "w_sh__lr_base" in ec_nc
+
 
 def test_native_lowering_rans_lattice_sparse_cpasync_radix_pack_03_l26() -> None:
     """Verify native AIR+CUDA lowering for StreamLutCode(rans/mealy_rans/lattice), SM120 non-16B cp.async, AIR row_pack>=2 & q_a_max<127, and SM120 Mode D MR."""
@@ -1298,11 +1323,21 @@ def test_native_lowering_rans_lattice_sparse_cpasync_radix_pack_03_l26() -> None
         for bsp in dec_prog.inputs:
             if not bsp.is_scalar:
                 assert bsp.name in packed_streams, f"{sc.label()}: missing packed stream {bsp.name!r}"
-        # CUDA emission for both encode & decode (f32 and i8) contains no AIR IR artifacts.
+        # CUDA emission for both encode & decode (f32 and i8) contains no AIR IR artifacts and writes coset when lattice_coset is set.
         cu_dec = emit_codec_cuda(dec_prog, "test_dec")
         cu_enc = emit_codec_cuda(enc_prog, "test_enc")
         assert "__device__" in cu_dec and "__device__" in cu_enc
         assert "@air." not in cu_dec and "addrspace(1)" not in cu_dec and "@air." not in cu_enc
+        if sc.lattice_coset in ("e8", "d8", "d4"):
+            assert "coset[" in cu_enc, f"{sc.label()}: CUDA encode must emit coset buffer writes (unreachable branch regression)"
+        if sc.entropy_wrap in ("rans", "mealy_rans"):
+            # True conditional-renorm rANS: counts vary across {0, 1} on sparse+dense blocks and states != words!
+            w_mix = w_test.clone(); w_mix[:, 1::4] = 0.0
+            mix_st: dict[str, torch.Tensor] = {}
+            co._pack_streams_recursive(w_mix, sc, "", mix_st, absorb_fwht64=False)
+            cnt_u = set(int(v) for v in mix_st["rans_counts"].reshape(-1).tolist())
+            assert cnt_u == {0, 1}, f"{sc.label()}: expected conditional renorm counts {{0, 1}}, got {cnt_u}"
+            assert not torch.equal(mix_st["rans_states"].to(torch.int64), mix_st["rans_words"].to(torch.int64))
 
     # (b) SM120 non-16B block_bytes safe copy (no misaligned cp_async_16B).
     lines_24 = "\n".join(_emit_tc_raw_b_cp_async(smem_braw_v4=64, raw_v4=2, threads=128, raw_ptr="w_data", nkb_expr="num_k_blks", block_bytes=24, zfill_ptr="A"))
@@ -1317,6 +1352,7 @@ def test_native_lowering_rans_lattice_sparse_cpasync_radix_pack_03_l26() -> None
     sp_op = next(op for op in compile_to_solved_tile_graph(g_sp, RTX_5090_NODE, output_names=("y",)).ops if op.tile_program is not None and isinstance(op.tile_program.op, ContractOp))
     sp_k = lower_tc_gemm_to_sm120_cuda(sp_op.tile_program, plan=sp_op.plan, weight_codec=sp_codec, kernel_name="sp_align_test")
     assert "reinterpret_cast<uintptr_t>(sp_g) & 15ULL" in sp_k.cuda_source
+    assert "cp_async_16B_zfill_u32(cvta_shared_u32(dst_p), sp_g" not in sp_k.cuda_source and "d16[_ki]" in sp_k.cuda_source
 
     # (c1) Apple AIR generalized row_pack == 3 (mr3x3 ternary), row_pack == 2 with q_a_max == 3, and row_pack == 1 with q_a_max == 3 on live M5 Max GPU!
     cap = air_capability_for_node(M5_MAX_NODE)
