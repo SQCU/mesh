@@ -170,6 +170,9 @@ struct link {
   uint64_t nhi_ctrl;
   struct mesh_nhi_chan nhi[1];
   struct mesh_nhi_chan nhi_aot;
+  struct mesh_aot_tx_op local_tx_ops[MESH_AOT_MAX_TX_OPS];
+  struct mesh_aot_rx_op local_rx_ops[MESH_AOT_MAX_RX_OPS];
+  uint32_t nhi_held_count;
   struct ibv_cq *aot_ibv_tx_cq,*aot_ibv_rx_cq;
   struct ibv_qp *aot_ibv_qp;
   uint32_t aot_ready,aot_started,aot_is_ibv;
@@ -221,7 +224,7 @@ struct link {
    keeps its exit out of the window that loss opened (B9), as the parent's CHILD_END, held until the window had ended,
    did before 10; 10's stop let it exit at once.  A halt at a loss names the window the loss has just moved
    MESH_PLATFORM_NS on, 10's floor for a halt naming a loss */
-#define MESH_CHILD_VERSION 12u
+#define MESH_CHILD_VERSION 13u
 enum { CHILD_OPEN=1, CHILD_MAKE, CHILD_CONNECT, CHILD_HALT, CHILD_OPENED, CHILD_MADE, CHILD_CONNECTED, CHILD_BROKEN };
 struct child_message {
   uint32_t kind;

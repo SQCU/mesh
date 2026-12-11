@@ -33,7 +33,7 @@ _Static_assert(sizeof(struct mesh_nhi_desc) == 16, "NHI descriptor must be 16 by
 #define MESH_NHI_FLAGS_FC_DEFER   0x1Au
 #define MESH_NHI_FLAGS_NFC_DEFER  0x18u
 #define MESH_NHI_PATH_CFG_TB5_BULK 0x00806001F03FULL
-#define MESH_NHI_MAX_EXTENTS      128u
+#define MESH_NHI_MAX_EXTENTS      2048u
 #define MESH_NHI_MAX_PIN_BYTES    (256ULL * 1024ULL * 1024ULL)
 #define MESH_NHI_MAX_LANES        2u
 #define MESH_NHI_BASE_HOP         12u
@@ -44,6 +44,15 @@ _Static_assert(sizeof(struct mesh_nhi_desc) == 16, "NHI descriptor must be 16 by
 #define MESH_NHI_FEAT_EXT_HOPS    (1ULL << 3)
 #define MESH_NHI_FEAT_ARENA_UNPIN (1ULL << 4)
 
+#define MESH_NHI_FEAT_DIR_PIN      (1ULL << 5)
+#define MESH_NHI_FEAT_IDENT_MAPPER (1ULL << 6)
+#define MESH_NHI_FEAT_UNPIN_SLOT   (1ULL << 7)
+#define MESH_NHI_FEAT_SHARED_VOL   (1ULL << 8)
+#define MESH_NHI_DIR_TX   1u
+#define MESH_NHI_DIR_RX   2u
+#define MESH_NHI_DIR_TXRX 3u
+#define MESH_NHI_DEFAULT_EXTENT (64ULL << 20)
+
 struct mesh_nhi_caps {
 	uint16_t ver_major;
 	uint16_t ver_minor;
@@ -51,6 +60,11 @@ struct mesh_nhi_caps {
 	uint32_t max_extents;
 	uint64_t max_extent_bytes;
 	uint64_t features;
+};
+
+struct mesh_nhi_volume_owner {
+	io_connect_t conn;
+	struct mesh_nhi_caps caps;
 };
 
 struct mesh_nhi_config {
@@ -92,6 +106,9 @@ struct mesh_nhi_chan {
 	uint32_t ext_shift;
 	uint64_t ext_mask;
 	uint64_t extent_bytes;
+	uint8_t extent_dir[MESH_NHI_MAX_EXTENTS];
+	uint64_t extent_handle[MESH_NHI_MAX_EXTENTS];
+	struct mesh_nhi_caps caps;
 };
 
 int mesh_nhi_query_caps(io_connect_t conn, struct mesh_nhi_caps *out_caps);
@@ -106,6 +123,19 @@ int mesh_nhi_path_phase(struct mesh_nhi_chan *ch, uint32_t port_num,
 int mesh_nhi_start_map(struct mesh_nhi_chan *ch);
 int mesh_nhi_open(struct mesh_nhi_chan *ch, const struct mesh_nhi_config *cfg);
 int mesh_nhi_pin_arena(struct mesh_nhi_chan *ch, void *arena_va, uint64_t arena_bytes);
+/* Initialize a fresh channel. A NULL CPU view supports handle-only attachments.
+ * Serialize slot changes per channel. Stop submitting and drain dependent DMA
+ * before replacing or unpinning a slot. */
+int mesh_nhi_init_arena(struct mesh_nhi_chan *ch, void *arena_va, uint64_t arena_bytes, uint64_t extent_bytes);
+int mesh_nhi_pin_extent_dir(struct mesh_nhi_chan *ch, uint32_t slot, uint32_t dir);
+int mesh_nhi_attach_extent(struct mesh_nhi_chan *ch, uint32_t slot, uint64_t extent_handle, uint32_t dir);
+int mesh_nhi_unpin_slot(struct mesh_nhi_chan *ch, uint32_t slot);
+/* Keep the buffer and owner live while consumers use it. Owner retirement
+ * quiesces attached user clients, invalidating their ring mappings and caches. */
+int mesh_nhi_volume_open(struct mesh_nhi_volume_owner *owner);
+void mesh_nhi_volume_close(struct mesh_nhi_volume_owner *owner);
+int mesh_nhi_volume_pin(struct mesh_nhi_volume_owner *owner, uint32_t owner_slot, void *va, uint64_t len, uint64_t *out_handle);
+int mesh_nhi_volume_unpin(struct mesh_nhi_volume_owner *owner, uint64_t handle);
 void mesh_nhi_close(struct mesh_nhi_chan *ch);
 void mesh_nhi_promote_pcore(void);
 

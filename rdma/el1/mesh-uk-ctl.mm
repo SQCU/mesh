@@ -10,6 +10,10 @@
 #include <math.h>
 #include <mach/mach_time.h>
 #include <signal.h>
+#include <sys/socket.h>
+#include <mach-o/dyld.h>
+#include <fcntl.h>
+#include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -38,6 +42,7 @@ enum MeshUKSelector : uint32_t {
 	kMeshUKSelArenaPinExtent = 16,
 	kMeshUKSelCaps = 17,
 	kMeshUKSelArenaUnpin = 18,
+	kMeshUKSelVolumeAttach = 22,
 };
 
 struct nhi_desc {
@@ -700,6 +705,7 @@ static int run_direct_sigkill_2g_stress(int cycles) {
 	       cycles);
 	for (int c = 0; c < cycles; c++) {
 		pid_t pid = fork();
+		if (pid < 0) return 1;
 		if (pid == 0) {
 			void *buf = mmap(nullptr, (size_t)arena_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
 			if (buf == MAP_FAILED) _exit(2);
@@ -722,7 +728,9 @@ static int run_direct_sigkill_2g_stress(int cycles) {
 			_exit(0);
 		}
 		int status = 0;
-		waitpid(pid, &status, 0);
+		pid_t got;
+		do { got = waitpid(pid, &status, 0); } while (got < 0 && errno == EINTR);
+		if (got != pid) return 1;
 		if (!WIFSIGNALED(status) || WTERMSIG(status) != SIGKILL) {
 			fprintf(stderr, "Direct-NHI 2G SIGKILL cycle %d unexpected status=0x%x (exit=%d)\n",
 			        c, status, WIFEXITED(status) ? WEXITSTATUS(status) : -1);
@@ -733,8 +741,12 @@ static int run_direct_sigkill_2g_stress(int cycles) {
 	if (!conn) return 1;
 	uint64_t out[4] = {0};
 	uint32_t cnt = 4;
-	IOConnectCallScalarMethod(conn, kMeshUKSelStatus, nullptr, 0, out, &cnt);
+	kern_return_t kr = IOConnectCallScalarMethod(conn, kMeshUKSelStatus, nullptr, 0, out, &cnt);
 	IOServiceClose(conn);
+	if (kr || cnt != 4 || out[3]) {
+		fprintf(stderr, "2G stress status kr=%#x count=%u bytes=%llu\n", kr, cnt, out[3]);
+		return 1;
+	}
 	printf("[Direct-NHI 2G SIGKILL] %d/%d cycles PASSED (post-stress pinned_bytes=%llu)\n",
 	       cycles, cycles, (unsigned long long)out[3]);
 	return (out[3] == 0) ? 0 : 1;
@@ -1746,9 +1758,222 @@ static int run_direct_allreduce(uint64_t ctrl_idx, uint32_t port_num, uint32_t w
 	return bad == 0 ? 0 : 1;
 }
 
+static constexpr size_t volume_bytes = MESH_NHI_DEFAULT_EXTENT;
+enum volume_action : uint32_t { publish, retire, attach, inspect, detach };
+struct volume_call {
+	volume_action action;
+	uint32_t dir = 0;
+	uint64_t handle = 0, tx = 0, rx = 0;
+	int rc = 0;
+};
+
+static bool volume_io(int fd, volume_call &call, bool send) {
+	char *p = reinterpret_cast<char *>(&call);
+	size_t left = sizeof(call);
+	while (left) {
+		ssize_t n = send ? write(fd, p, left) : read(fd, p, left);
+		if (n < 0 && errno == EINTR) continue;
+		if (n <= 0) return false;
+		left -= n;
+		p += n;
+	}
+	return true;
+}
+
+// Inspect through the UC even on a cache hit, including its single-segment counts.
+static int inspect_binding(mesh_nhi_chan &ch, volume_call &call) {
+	// Request just TX when probing a live dual-direction binding. A lost binding
+	// would return only TX, even if the mapper recycled the original IOVA.
+	uint32_t request = call.action == inspect && call.dir == MESH_NHI_DIR_TXRX ? MESH_NHI_DIR_TX : call.dir;
+	uint64_t in[] = {0, call.handle, request}, out[4];
+	uint32_t count = 4;
+	int rc = IOConnectCallScalarMethod(ch.conn, kMeshUKSelVolumeAttach, in, 3, out, &count);
+	if (rc) return rc;
+	uint64_t segments = (uint64_t(bool(call.dir & MESH_NHI_DIR_TX)) << 32) |
+	                    uint64_t(bool(call.dir & MESH_NHI_DIR_RX));
+	if (count != 4 || out[2] != segments || out[3] != volume_bytes ||
+	    out[0] != ch.tx_iova[0] || out[1] != ch.rx_iova[0]) return kIOReturnError;
+	call.tx = out[0];
+	call.rx = out[1];
+	return 0;
+}
+
+static int volume_worker_main(bool owner_role, uint64_t ctrl) {
+	mesh_nhi_volume_owner owner = {};
+	mesh_nhi_chan ch = {};
+	void *buf = nullptr;
+	int rc;
+	if (owner_role) {
+		buf = mmap(nullptr, volume_bytes, PROT_READ|PROT_WRITE, MAP_ANON|MAP_SHARED, -1, 0);
+		rc = buf == MAP_FAILED ? kIOReturnNoMemory : mesh_nhi_volume_open(&owner);
+	} else {
+		rc = mesh_nhi_alloc(&ch, ctrl, 32, MESH_NHI_FLAGS_FC_DEFER);
+		if (!rc) rc = mesh_nhi_start_map(&ch);
+		if (!rc) rc = mesh_nhi_init_arena(&ch, nullptr, volume_bytes, volume_bytes);
+	}
+	if (rc) return 1;
+	volume_call call;
+	while (volume_io(3, call, false)) {
+		if (owner_role && call.action == publish)
+			call.rc = mesh_nhi_volume_pin(&owner, 0, buf, volume_bytes, &call.handle);
+		else if (owner_role && call.action == retire)
+			call.rc = mesh_nhi_volume_unpin(&owner, call.handle);
+		else if (!owner_role && call.action == detach)
+			call.rc = mesh_nhi_unpin_slot(&ch, 0);
+		else if (!owner_role && (call.action == attach || call.action == inspect)) {
+			call.rc = call.action == attach ? mesh_nhi_attach_extent(&ch, 0, call.handle, call.dir) : 0;
+			if (!call.rc) call.rc = inspect_binding(ch, call);
+		} else call.rc = kIOReturnBadArgument;
+		if (!volume_io(3, call, true)) break;
+	}
+	mesh_nhi_close(&ch);
+	mesh_nhi_volume_close(&owner);
+	if (buf) munmap(buf, volume_bytes);
+	return 0;
+}
+
+struct volume_process {
+	int fd = -1;
+	pid_t pid = -1;
+
+	bool start(const char *image, const char *role, const char *ctrl) {
+		int pair[2];
+		if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair)) return false;
+		// Earlier workers' coordinator endpoints must disappear on exec so EOF is reliable.
+		if (fcntl(pair[0], F_SETFD, FD_CLOEXEC) < 0) {
+			close(pair[0]); close(pair[1]); return false;
+		}
+		pid = fork();
+		if (pid == 0) {
+			close(pair[0]);
+			if (dup2(pair[1], 3) < 0) _exit(126);
+			if (pair[1] != 3) close(pair[1]);
+			execl(image, image, "--volume-worker", role, ctrl, nullptr);
+			_exit(127);
+		}
+		close(pair[1]);
+		fd = pair[0];
+		return pid > 0;
+	}
+
+	bool rpc(volume_call &call, int expected = 0) {
+		if (volume_io(fd, call, true) && volume_io(fd, call, false) && call.rc == expected) return true;
+		fprintf(stderr, "volume worker %d action %u expected %#x, rc %#x\n", pid, call.action, expected, call.rc);
+		return false;
+	}
+
+	bool finish(bool abrupt = false) {
+		if (abrupt && (pid <= 0 || kill(pid, SIGKILL))) return false;
+		if (fd >= 0) { close(fd); fd = -1; }
+		if (pid <= 0) return !abrupt;
+		int status;
+		pid_t got;
+		do { got = waitpid(pid, &status, 0); } while (got < 0 && errno == EINTR);
+		pid = -1;
+		return got > 0 && (abrupt ? WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL :
+		                            WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	}
+	~volume_process() { finish(); }
+};
+
+static bool pinned_bytes(io_connect_t conn, uint64_t &bytes) {
+	uint64_t out[4];
+	uint32_t count = 4;
+	if (IOConnectCallScalarMethod(conn, kMeshUKSelStatus, nullptr, 0, out, &count) || count != 4) return false;
+	bytes = out[3];
+	return true;
+}
+
+static bool await_bytes(io_connect_t conn, uint64_t want) {
+	uint64_t actual = 0;
+	for (int i = 0; i < 500; i++) {
+		if (!pinned_bytes(conn, actual)) return false;
+		if (actual == want) return true;
+		usleep(10000);
+	}
+	fprintf(stderr, "volume pinned bytes expected %llu, observed %llu\n", want, actual);
+	return false;
+}
+
+static bool volume_cycle(const char *image, const char *ctrl, io_connect_t status, uint64_t base) {
+	volume_process owner, tx, rx;
+	if (!owner.start(image, "owner", ctrl) || !tx.start(image, "ring", ctrl) || !rx.start(image, "ring", ctrl)) return false;
+	volume_call pin = {publish};
+	if (!owner.rpc(pin) || !pin.handle) return false;
+	volume_call t = {attach, MESH_NHI_DIR_TX, pin.handle}, r = {attach, MESH_NHI_DIR_RX, pin.handle};
+	if (!tx.rpc(t) || !rx.rpc(r)) return false;
+	uint64_t tx_base = t.tx, rx_base = r.rx;
+	t.dir = r.dir = MESH_NHI_DIR_TXRX;
+	if (!tx.rpc(t) || !rx.rpc(r) || t.tx != tx_base || r.rx != rx_base ||
+	    !await_bytes(status, base + volume_bytes) || !tx.finish(true)) return false;
+	r.action = inspect;
+	if (!rx.rpc(r) || r.rx != rx_base || !await_bytes(status, base + volume_bytes)) return false;
+	volume_call drop = {detach}, unpin = {retire, 0, pin.handle};
+	if (!rx.rpc(drop) || !rx.finish() || !owner.rpc(unpin) || !await_bytes(status, base)) return false;
+	if (!rx.start(image, "ring", ctrl)) return false;
+	uint64_t stale = pin.handle;
+	if (!owner.rpc(pin) || pin.handle == stale) return false;
+	r = {attach, MESH_NHI_DIR_TXRX, stale};
+	if (!rx.rpc(r, kIOReturnNotFound)) return false;
+	r.handle = pin.handle;
+	if (!rx.rpc(r) || !await_bytes(status, base + volume_bytes) || !owner.finish(true)) return false;
+	// clientDied may complete asynchronously. A live dependent UC rejects guarded methods after quiesce.
+	r.action = inspect;
+	for (int i = 0; i < 500; i++) {
+		if (!volume_io(rx.fd, r, true) || !volume_io(rx.fd, r, false)) return false;
+		if (r.rc == kIOReturnNotReady) return await_bytes(status, base) && rx.finish() && await_bytes(status, base);
+		if (r.rc && r.rc != kIOReturnNotFound && r.rc != kIOReturnAborted) return false;
+		usleep(10000);
+	}
+	return false;
+}
+
+static bool metal_volume(uint64_t ctrl, io_connect_t status, uint64_t base) {
+	id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+	__attribute__((objc_precise_lifetime)) id<MTLBuffer> buffer =
+	    [device newBufferWithLength:volume_bytes options:MTLResourceStorageModeShared];
+	if (!buffer.contents) return false;
+	mesh_nhi_chan ch = {};
+	mesh_nhi_volume_owner owner = {};
+	uint64_t handle = 0;
+	bool ok = !mesh_nhi_volume_open(&owner) && !mesh_nhi_alloc(&ch, ctrl, 32, MESH_NHI_FLAGS_FC_DEFER) &&
+	          !mesh_nhi_init_arena(&ch, buffer.contents, volume_bytes, volume_bytes) &&
+	          !mesh_nhi_pin_extent_dir(&ch, 0, MESH_NHI_DIR_TX);
+	uint64_t tx = ch.tx_iova[0];
+	ok = ok && !mesh_nhi_pin_extent_dir(&ch, 0, MESH_NHI_DIR_RX) && ch.tx_iova[0] == tx &&
+	     ch.extent_dir[0] == MESH_NHI_DIR_TXRX && !mesh_nhi_unpin_slot(&ch, 0) &&
+	     !mesh_nhi_volume_pin(&owner, 0, buffer.contents, volume_bytes, &handle) &&
+	     !mesh_nhi_attach_extent(&ch, 0, handle, MESH_NHI_DIR_TXRX);
+	volume_call check = {inspect, MESH_NHI_DIR_TXRX, handle};
+	ok = ok && !inspect_binding(ch, check) && await_bytes(status, base + volume_bytes) &&
+	     !mesh_nhi_unpin_slot(&ch, 0) && !mesh_nhi_volume_unpin(&owner, handle);
+	mesh_nhi_close(&ch);
+	mesh_nhi_volume_close(&owner);
+	return ok && await_bytes(status, base);
+}
+
+static int shared_volume_test(const char *ctrl, int cycles) {
+	char image[PATH_MAX];
+	uint32_t size = sizeof(image);
+	if (cycles <= 0 || _NSGetExecutablePath(image, &size)) return 1;
+	signal(SIGPIPE, SIG_IGN);
+	io_connect_t status = open_mesh_uk();
+	uint64_t base;
+	bool ok = status && pinned_bytes(status, base);
+	for (int i = 0; ok && i < cycles; i++) ok = volume_cycle(image, ctrl, status, base);
+	if (ok) ok = metal_volume(strtoull(ctrl, nullptr, 0), status, base);
+	if (status) IOServiceClose(status);
+	printf("shared-volume (%d cycles): %s\n", cycles, ok ? "PASS" : "FAIL");
+	return ok ? 0 : 1;
+}
+
 int main(int argc, char **argv) {
 	@autoreleasepool {
 		const char *mode = (argc >= 2) ? argv[1] : "all";
+		if (strcmp(mode, "--volume-worker") == 0 && argc == 4)
+			return volume_worker_main(strcmp(argv[2], "owner") == 0, strtoull(argv[3], nullptr, 0));
+		if (strcmp(mode, "shared-volume") == 0)
+			return shared_volume_test(argc > 2 ? argv[2] : "99", argc > 3 ? atoi(argv[3]) : 1);
 		if (strcmp(mode, "sigkill") == 0) {
 			int cycles = (argc >= 3) ? atoi(argv[2]) : 100;
 			return run_sigkill_stress(cycles);
