@@ -2489,13 +2489,30 @@ def _lower_rope_kernel(prog: TileMonoidProgram, kernel_name: str, plan: Canonica
     rows, head_dim, total_rows = max(1, int(meta.get("rows", 1))), max(2, int(meta.get("head_dim", int(prog.n)))), max(1, int(prog.m))
     num_heads, half_d = max(1, int(meta.get("num_heads", max(1, total_rows // rows)))), max(1, head_dim // 2)
     sign = float(meta.get("rope_sign", -1.0 if meta.get("inverse", False) else 1.0))
+    inline_tables = bool(meta.get("inline_rope_tables", False))
     x_atom = prog.inputs[0].primary_atom if prog.inputs else TensorAtom.BF16
     o_atom = _out_atom(prog, x_atom)
-    dyn_args = (("buf_r", _atom_llvm_ty(x_atom)[1], "X"), ("buf_r", "float", "COS"), ("buf_r", "float", "SIN"), ("buf_w", _atom_llvm_ty(o_atom)[1], "Y"), ("gid_u2", "", "group"))
+    dyn_args: tuple[tuple[str, str, str], ...] = (
+        (("buf_r", _atom_llvm_ty(x_atom)[1], "X"), ("buf_w", _atom_llvm_ty(o_atom)[1], "Y"), ("gid_u2", "", "group"))
+        if inline_tables
+        else (("buf_r", _atom_llvm_ty(x_atom)[1], "X"), ("buf_r", "float", "COS"), ("buf_r", "float", "SIN"), ("buf_w", _atom_llvm_ty(o_atom)[1], "Y"), ("gid_u2", "", "group"))
+    )
     em = _AirFuncEmitter(kernel_name)
     ret_blk = em.extract_group_and_guard(2, (("pair_idx", half_d), ("rh_idx", total_rows)), do_pfx="do_rope")
-    cs_idx = em.linear_offset_i64([("%rh_idx" if num_heads <= 1 else _emit_udiv_urem_const(em, "%rh_idx", num_heads, "rh")[0], half_d), ("%pair_idx", 1)], "csi")
-    c, s_raw = em.load_elem_f32("%COS", cs_idx, TensorAtom.FP32, "cv"), em.load_elem_f32("%SIN", cs_idx, TensorAtom.FP32, "sv")
+    if inline_tables:
+        if meta.get("rope_angle_rad") is not None:
+            theta_v = _f32_llvm_hex(float(meta["rope_angle_rad"]))
+        else:
+            r_pos = float(meta.get("rope_pos", 0))
+            r_base = max(1.0001, float(meta.get("rope_base", 10000.0)))
+            ln_b_coeff = -2.0 * math.log(r_base) / float(max(2, head_dim))
+            pj_f = em.op("pjf", "uitofp i32 %pair_idx to float")
+            inv_f = em.air_f32("fast_exp", em.f32_mul(pj_f, _f32_llvm_hex(ln_b_coeff), "rlb"), pfx="rif")
+            theta_v = em.f32_mul(_f32_llvm_hex(r_pos), inv_f, "rth")
+        s_raw, c = _emit_fast_sincos_f32(em, theta_v, pfx="rinc")
+    else:
+        cs_idx = em.linear_offset_i64([("%rh_idx" if num_heads <= 1 else _emit_udiv_urem_const(em, "%rh_idx", num_heads, "rh")[0], half_d), ("%pair_idx", 1)], "csi")
+        c, s_raw = em.load_elem_f32("%COS", cs_idx, TensorAtom.FP32, "cv"), em.load_elem_f32("%SIN", cs_idx, TensorAtom.FP32, "sv")
     s = em.f32_neg(s_raw, "sn") if sign < 0.0 else s_raw
     i0 = em.linear_offset_i64([("%rh_idx", head_dim), ("%pair_idx", 1)], "i0")
     i1 = em.i64_add_const(i0, half_d, "i1")

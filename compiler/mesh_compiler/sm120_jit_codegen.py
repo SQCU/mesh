@@ -1513,17 +1513,30 @@ def _emit_rope_kernel(
     meta, (_, st_pd) = dict(prog.metadata), _step_params(prog)
     num_heads = max(1, int(meta.get("num_heads", st_pd.get("num_heads", 1))))
     rope_sign = float(meta.get("rope_sign", st_pd.get("sign", -1.0 if bool(meta.get("inverse", st_pd.get("inverse", False))) else 1.0)))
+    inline_tables = bool(meta.get("inline_rope_tables", False))
     in_atom = prog.inputs[0].primary_atom if prog.inputs else TensorAtom.BF16
     in_bf16, o_bf16 = _atom_is_bf16(in_atom), _atom_is_bf16(prog.epilogue.out_type.primary_atom if prog.epilogue.out_type else in_atom)
     scalar_eps = tuple(op for op in ep_ops if op.is_scalar_register_op)
     ep0_stmts, ep_params, ep_feats = _emit_scalar_epilogue_stmts("o0", scalar_eps, col_expr="j", out_idx_expr="(row_off + j)", res_is_bf16=o_bf16, indent="        ")
     ep1_stmts, _, _ = _emit_scalar_epilogue_stmts("o1", scalar_eps, col_expr="(j + half)", out_idx_expr="(row_off + j + half)", res_is_bf16=o_bf16, indent="        ")
+    if inline_tables:
+        if meta.get("rope_angle_rad") is not None:
+            th_expr = _fmt_f32(float(meta["rope_angle_rad"]))
+        else:
+            r_pos = float(meta.get("rope_pos", 0))
+            r_base = max(1.0001, float(meta.get("rope_base", 10000.0)))
+            th_expr = f"({_fmt_f32(r_pos)} * powf({_fmt_f32(r_base)}, -2.0f * static_cast<float>(j) / static_cast<float>(head_dim)))"
+        cs_stmt = f"        float s_raw = 0.0f, c = 1.0f; __sincosf({th_expr}, &s_raw, &c); const float s = s_raw * ROPE_SIGN, a = {_load_expr('X[row_off + j]', in_bf16)}, b = {_load_expr('X[row_off + j + half]', in_bf16)};"
+        params = [(f"const {_c_elem_type(in_bf16)}* __restrict__ X", "X", "ptr"), (f"{_c_elem_type(o_bf16)}* __restrict__ O", "O", "ptr"), ("int32_t rows", "rows", "i32"), ("int32_t head_dim", "head_dim", "i32"), *ep_params]
+    else:
+        cs_stmt = f"        const float c = cos[cs_off + j], s = sin[cs_off + j] * ROPE_SIGN, a = {_load_expr('X[row_off + j]', in_bf16)}, b = {_load_expr('X[row_off + j + half]', in_bf16)};"
+        params = [(f"const {_c_elem_type(in_bf16)}* __restrict__ X", "X", "ptr"), ("const float* __restrict__ cos", "cos", "ptr"), ("const float* __restrict__ sin", "sin", "ptr"), (f"{_c_elem_type(o_bf16)}* __restrict__ O", "O", "ptr"), ("int32_t rows", "rows", "i32"), ("int32_t head_dim", "head_dim", "i32"), *ep_params]
     body = [
         f"    constexpr int32_t NUM_HEADS = {num_heads}; constexpr float ROPE_SIGN = {_fmt_f32(rope_sign)};",
         "    const int32_t row = static_cast<int32_t>(blockIdx.y) * static_cast<int32_t>(gridDim.x) + static_cast<int32_t>(blockIdx.x); if (row >= rows || head_dim <= 0) return;",
         "    const int32_t half = head_dim >> 1, tok = static_cast<int32_t>(blockIdx.x) / NUM_HEADS; const int64_t row_off = static_cast<int64_t>(row) * head_dim, cs_off = static_cast<int64_t>(tok) * half;",
         "    for (int32_t j = static_cast<int32_t>(threadIdx.x); j < half; j += static_cast<int32_t>(blockDim.x)) {",
-        f"        const float c = cos[cs_off + j], s = sin[cs_off + j] * ROPE_SIGN, a = {_load_expr('X[row_off + j]', in_bf16)}, b = {_load_expr('X[row_off + j + half]', in_bf16)};",
+        cs_stmt,
         "        float o0 = fmaf(a, c, -b * s), o1 = fmaf(a, s, b * c);",
         *ep0_stmts, *ep1_stmts,
         f"        O[row_off + j] = {_store_expr('o0', o_bf16)}; O[row_off + j + half] = {_store_expr('o1', o_bf16)};",
@@ -1531,7 +1544,7 @@ def _emit_rope_kernel(
         f"    if ((head_dim & 1) != 0 && threadIdx.x == 0) O[row_off + head_dim - 1] = {_store_expr(_load_expr('X[row_off + head_dim - 1]', in_bf16), o_bf16)};",
     ]
     return _emit_kernel(
-        kernel_name=kernel_name, params=[(f"const {_c_elem_type(in_bf16)}* __restrict__ X", "X", "ptr"), ("const float* __restrict__ cos", "cos", "ptr"), ("const float* __restrict__ sin", "sin", "ptr"), (f"{_c_elem_type(o_bf16)}* __restrict__ O", "O", "ptr"), ("int32_t rows", "rows", "i32"), ("int32_t head_dim", "head_dim", "i32"), *ep_params],
+        kernel_name=kernel_name, params=params,
         body_stmts=body, program_kind=prog.kind, monoid_kind=prog.monoid.combine_kind, epilogue_ops=ep_ops,
         default_block=(n_warps * _SM120_WARP_SIZE, 1, 1), smem_bytes=0,
         features=[f"rope:sign={rope_sign:g}", f"num_heads={num_heads}", *ep_feats], stage_role="rope",

@@ -50,27 +50,7 @@ _UNARY_COMMUTE_RULES: dict[tuple[str, str], tuple[tuple[str, str], ...]] = {
     **{(q, "gather"): (("quant_gather_layout", "egraph:commute_quant_gather"),) for q in ("quant", "quant_nvfp4")},
     **{(d, q): (("quant_gather_layout", "egraph:uncommute_quant_ep_dispatch" if d == "ep_dispatch" else "egraph:uncommute_quant_gather"),) for d in ("ep_dispatch", "gather") for q in ("quant", "quant_nvfp4")},
 }
-_COLL_KIND_ALIASES: dict[str, str] = {
-    **{k: v[0] for k, v in _COLLECTIVE_ALIASES.items()},
-    "matrix_scan": "matrix_scan",
-    "c2_matrix_scan": "matrix_scan",
-    "affine_scan": "affine_scan",
-    "c2_affine_scan": "affine_scan",
-    "affine_scan_fwd": "affine_scan_fwd",
-    "affine_scan_rev": "affine_scan_rev",
-    "prefix_scan": "prefix_scan",
-    "c2_scan": "prefix_scan",
-    "c2_prefix_scan": "prefix_scan",
-    "suffix_scan": "suffix_scan",
-    "online_softmax": "online_softmax",
-    "c1_online_softmax": "online_softmax",
-    "online_softmax_cp": "online_softmax_cp",
-    "hier_softmax_reduce": "online_softmax",
-    "online_lse": "online_lse",
-    "c1_online_lse": "online_lse",
-    "welford": "welford",
-    "c1_welford": "welford",
-}
+_COLL_KIND_ALIASES: dict[str, str] = {k: v[0] for k, v in _COLLECTIVE_ALIASES.items()}
 
 
 def certificate_for_witnesses(witnesses: Sequence[EquivalenceWitness]) -> ErrorCertificate:
@@ -332,8 +312,8 @@ class FabricCodecCostModel:
             return _wire_stage_us(wire_b, max(1, math.ceil(math.log2(max(2, p)))), codec_alu_us, stage_elems=max(1, int(round(max(1.0, n_b * tk) / raw_eb)))) + kl_pen
         if op == "p2p":
             return _wire_stage_us(wire_b, 1, codec_alu_us, stage_elems=max(1, int(round(max(1.0, n_b * tk) / raw_eb)))) + kl_pen
-        if op in ("affine_scan_fwd", "affine_scan_rev", "online_softmax_cp", "c0_sum_dq_rs_dkv", "matrix_scan"):
-            h_cnt = 2 * max(1, math.ceil(math.log2(max(2, p)))) if op.startswith("affine_") else ring_hops
+        if op in ("affine_scan_fwd", "affine_scan_rev", "online_softmax_cp", "c0_sum_dq_rs_dkv", "matrix_scan", "online_lse", "welford", "gumbel_max"):
+            h_cnt = 2 * max(1, math.ceil(math.log2(max(2, p)))) if (op.startswith("affine_") or op == "matrix_scan") else ring_hops
             return _wire_stage_us(ring_bytes, h_cnt, 0.0) + kl_pen
         if op in _QUANT_CODEC_OPS:
             if ce is not None and eff_node is not None:
@@ -811,6 +791,8 @@ def mesh_ir_to_egraph(
                 mk = "online_lse"
             elif ck == "welford":
                 mk = "welford"
+            elif ck == "gumbel_max":
+                mk = "gumbel_max"
             elif ck in ("affine_scan", "affine_scan_fwd", "affine_scan_rev", "prefix_scan", "suffix_scan"):
                 mk = "affine_scan"
             elif ck == "matrix_scan":
@@ -825,7 +807,7 @@ def mesh_ir_to_egraph(
                 en_op = "allreduce_sum"
             elif ck == "reduce_scatter" and mk in ("c0_add", "c0_sum", "sum", "add"):
                 en_op = "reducescatter_sum"
-            elif ck in ("affine_scan_fwd", "affine_scan_rev", "online_softmax_cp", "matrix_scan"):
+            elif ck in ("affine_scan_fwd", "affine_scan_rev", "online_softmax_cp", "matrix_scan", "online_lse", "welford", "gumbel_max"):
                 en_op = ck
             elif ck in ("online_softmax", "c1_online_softmax", "hier_softmax_reduce"):
                 en_op = "online_softmax_cp"
@@ -972,6 +954,7 @@ def extracted_expr_to_mesh_ir(
     new_values: dict[str, Any] = dict(orig_values)
     memo: dict[tuple[Any, ...], str] = {}
     out_to_node_idx: dict[str, int] = {}
+    emitted_roots: dict[str, str] = {}
     applied_rewrites: list[str] = []
     tmp_ctr = 0
 
@@ -1038,6 +1021,36 @@ def extracted_expr_to_mesh_ir(
         remapped_mut = tuple(op_map.get(str(m), str(m)) for m in (getattr(src_eff, "mutates", ()) or ()))
         return replace(src_eff, reads=new_inps, writes=new_outs, mutates=remapped_mut)
 
+    def _rename_emitted_val(old_nm: str, new_nm: str) -> None:
+        if old_nm == new_nm:
+            return
+        for c_nd in new_nodes:
+            c_inps = list(getattr(c_nd, "inputs", ()) or ())
+            if old_nm in c_inps:
+                c_nd.inputs = [new_nm if x == old_nm else x for x in c_inps]
+            c_outs = list(getattr(c_nd, "outputs", ()) or ())
+            if old_nm in c_outs:
+                c_nd.outputs = [new_nm if x == old_nm else x for x in c_outs]
+            c_eff = getattr(c_nd, "effects", None)
+            if c_eff is not None and is_dataclass(c_eff) and not isinstance(c_eff, type):
+                r_t = tuple(new_nm if x == old_nm else x for x in (getattr(c_eff, "reads", ()) or ()))
+                w_t = tuple(new_nm if x == old_nm else x for x in (getattr(c_eff, "writes", ()) or ()))
+                m_t = tuple(new_nm if x == old_nm else x for x in (getattr(c_eff, "mutates", ()) or ()))
+                if r_t != c_eff.reads or w_t != c_eff.writes or m_t != c_eff.mutates:
+                    c_nd.effects = replace(c_eff, reads=r_t, writes=w_t, mutates=m_t)
+        if old_nm in new_values:
+            old_v = new_values.pop(old_nm)
+            if new_nm not in new_values:
+                new_values[new_nm] = replace(old_v, name=new_nm)
+        if old_nm in out_to_node_idx:
+            out_to_node_idx[new_nm] = out_to_node_idx.pop(old_nm)
+        for mk_k, mv_k in list(memo.items()):
+            new_mk = (mk_k[0], tuple(new_nm if cn == old_nm else cn for cn in mk_k[1]), mk_k[2]) if (len(mk_k) == 3 and isinstance(mk_k[1], tuple)) else mk_k
+            new_mv = new_nm if mv_k == old_nm else mv_k
+            if new_mk != mk_k:
+                memo.pop(mk_k, None)
+            memo[new_mk] = new_mv
+
     def _emit(expr: ExtractedExpr, target_out: str | None = None) -> str:
         pd = _payload_to_dict(expr.payload)
         if expr.op == "input":
@@ -1049,8 +1062,12 @@ def extracted_expr_to_mesh_ir(
             base_out = _emit(expr.children[0])
             oi = max(1, int(pd.get("out_idx", 1)))
             mkey_p = ("proj", (base_out,), expr.payload)
-            if mkey_p in memo and (target_out is None or memo[mkey_p] == target_out):
-                return memo[mkey_p]
+            if mkey_p in memo:
+                if target_out is None or memo[mkey_p] == target_out:
+                    return memo[mkey_p]
+                if memo[mkey_p] not in emitted_roots.values():
+                    _rename_emitted_val(memo[mkey_p], target_out)
+                    return target_out
             ni = out_to_node_idx.get(base_out)
             if ni is not None and 0 <= ni < len(new_nodes):
                 p_nd = new_nodes[ni]
@@ -1073,23 +1090,7 @@ def extracted_expr_to_mesh_ir(
                     cur_outs[oi] = out_nm_p
                     p_nd.outputs = cur_outs
                     if prev_nm is not None and prev_nm != out_nm_p:
-                        # Rewrite any already-emitted consumers that bound the earlier temporary projection name
-                        for c_nd in new_nodes:
-                            c_inps = list(getattr(c_nd, "inputs", ()) or ())
-                            if prev_nm in c_inps:
-                                c_nd.inputs = [out_nm_p if x == prev_nm else x for x in c_inps]
-                            c_eff = getattr(c_nd, "effects", None)
-                            if c_eff is not None and is_dataclass(c_eff) and not isinstance(c_eff, type):
-                                r_t = tuple(out_nm_p if x == prev_nm else x for x in (getattr(c_eff, "reads", ()) or ()))
-                                w_t = tuple(out_nm_p if x == prev_nm else x for x in (getattr(c_eff, "writes", ()) or ()))
-                                m_t = tuple(out_nm_p if x == prev_nm else x for x in (getattr(c_eff, "mutates", ()) or ()))
-                                if r_t != c_eff.reads or w_t != c_eff.writes or m_t != c_eff.mutates:
-                                    c_nd.effects = replace(c_eff, reads=r_t, writes=w_t, mutates=m_t)
-                        if prev_nm in new_values and out_nm_p not in new_values:
-                            new_values[out_nm_p] = replace(new_values.pop(prev_nm), name=out_nm_p)
-                        else:
-                            new_values.pop(prev_nm, None)
-                        out_to_node_idx.pop(prev_nm, None)
+                        _rename_emitted_val(prev_nm, out_nm_p)
                 ref_p = orig_values.get(target_out) if (target_out and target_out in orig_values) else (
                     orig_values.get(orig_p.outputs[oi]) if (orig_p is not None and oi < len(orig_p.outputs) and orig_p.outputs[oi] in orig_values) else _val_template(base_out)
                 )
@@ -1107,8 +1108,12 @@ def extracted_expr_to_mesh_ir(
             return base_out
         child_names = tuple(_emit(c) for c in expr.children)
         mkey = (expr.op, child_names, expr.payload)
-        if mkey in memo and (target_out is None or memo[mkey] == target_out):
-            return memo[mkey]
+        if mkey in memo:
+            if target_out is None or memo[mkey] == target_out:
+                return memo[mkey]
+            if memo[mkey] not in emitted_roots.values():
+                _rename_emitted_val(memo[mkey], target_out)
+                return target_out
 
         orig_nd = _lookup_orig(expr, pd, target_out)
         base_num = getattr(orig_nd, "numerics", nir.NumericsContract.BOUNDED_ROUNDING)
@@ -1120,14 +1125,15 @@ def extracted_expr_to_mesh_ir(
         in0_dt = int(getattr(in0_v, "mg_dtype", nir.MG_DTYPE_BF16))
 
         out_nm = _fresh(expr.op, target_out=target_out)
-        if expr.op in ("reducescatter_sum", "reducescatter", "allgather", "allreduce_sum", "allreduce", "ep_dispatch", "alltoall", "alltoall_t", "broadcast", "affine_scan_fwd", "affine_scan_rev", "online_softmax_cp", "matrix_scan"):
+        if expr.op in ("reducescatter_sum", "reducescatter", "allgather", "allreduce_sum", "allreduce", "ep_dispatch", "alltoall", "alltoall_t", "broadcast", "affine_scan_fwd", "affine_scan_rev", "online_softmax_cp", "matrix_scan", "online_lse", "welford", "gumbel_max"):
             ck_map = {
                 "reducescatter_sum": "reduce_scatter", "reducescatter": "reduce_scatter",
                 "allgather": "all_gather", "allreduce_sum": "all_reduce", "allreduce": "all_reduce",
                 "ep_dispatch": "all_to_all", "alltoall": "all_to_all", "alltoall_t": "all_to_all",
                 "broadcast": "broadcast", "affine_scan_fwd": "affine_scan_fwd",
                 "affine_scan_rev": "affine_scan_rev", "online_softmax_cp": "online_softmax",
-                "matrix_scan": "matrix_scan",
+                "matrix_scan": "matrix_scan", "online_lse": "online_lse",
+                "welford": "welford", "gumbel_max": "gumbel_max",
             }
             ck = ck_map[expr.op]
             # Derive exact post-collective shape (shard rows on reduce_scatter, gather rows on all_gather)
@@ -1505,7 +1511,6 @@ def extracted_expr_to_mesh_ir(
         memo[mkey] = out_nm
         return out_nm
 
-    emitted_roots: dict[str, str] = {}
     ordered_roots = sorted(roots_map.items(), key=lambda kv: (1 if kv[1].op == "proj" else 0))
     for r_nm, r_expr in ordered_roots:
         emitted_roots[r_nm] = _emit(r_expr, target_out=r_nm)

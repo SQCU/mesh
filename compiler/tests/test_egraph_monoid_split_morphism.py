@@ -1959,11 +1959,11 @@ def test_codex_round2_counterexamples_04() -> None:
 
     # (L21g) Same rope_base=100.0 & theta_id at pos=1 vs pos=3 emits relative RoPE with rope_pos=-2 AND rope_base=100.0
     g_same_base = MeshIRGraph(
-        values={nm: IRValue(nm, (1, 4), 2, 16, buf_kind=1) for nm in ("q", "k", "rq", "rk")} | {"s": IRValue("s", (1, 1), 2, 4, buf_kind=1)},
+        values={nm: IRValue(nm, (1, 4), 0, 8, buf_kind=1) for nm in ("q", "k", "rq", "rk")} | {"s": IRValue("s", (1, 1), 0, 2, buf_kind=1)},
         nodes=[
-            IRNode(kind=MG_OP_HEAD_NORM_ROPE, mg_dtype=2, inputs=["q"], outputs=["rq"], u=[1, 4, 0, 0, 0, 0, 0, 0], attrs={"node_id": "rq_sb", "rope_pos": 1, "rope_base": 100.0, "theta_id": "b100"}, op=FrameCastOp(src_basis="id", dst_basis="rope")),
-            IRNode(kind=MG_OP_HEAD_NORM_ROPE, mg_dtype=2, inputs=["k"], outputs=["rk"], u=[1, 4, 0, 0, 0, 0, 0, 0], attrs={"node_id": "rk_sb", "rope_pos": 3, "rope_base": 100.0, "theta_id": "b100"}, op=FrameCastOp(src_basis="id", dst_basis="rope")),
-            IRNode(kind=MG_OP_LINEAR, mg_dtype=2, inputs=["rq", "rk"], outputs=["s"], u=[1, 1, 4, 0, 0, 0, 0, 0], attrs={"node_id": "dk_sb", "op": "dot_qk"}, op=ContractOp()),
+            IRNode(kind=MG_OP_HEAD_NORM_ROPE, mg_dtype=0, inputs=["q"], outputs=["rq"], u=[1, 4, 0, 0, 0, 0, 0, 0], attrs={"node_id": "rq_sb", "rope_pos": 1, "rope_base": 100.0, "theta_id": "b100"}, op=FrameCastOp(src_basis="id", dst_basis="rope")),
+            IRNode(kind=MG_OP_HEAD_NORM_ROPE, mg_dtype=0, inputs=["k"], outputs=["rk"], u=[1, 4, 0, 0, 0, 0, 0, 0], attrs={"node_id": "rk_sb", "rope_pos": 3, "rope_base": 100.0, "theta_id": "b100"}, op=FrameCastOp(src_basis="id", dst_basis="rope")),
+            IRNode(kind=MG_OP_LINEAR, mg_dtype=0, inputs=["rq", "rk"], outputs=["s"], u=[1, 1, 4, 0, 0, 0, 0, 0], attrs={"node_id": "dk_sb", "op": "dot_qk"}, op=ContractOp()),
         ],
     )
     rep_sb = canonicalize_graph_via_egraph(g_same_base, node=M5_MAX_NODE, cost_model=FabricCodecCostModel(default_world_size=1, node_arch=M5_MAX_NODE))
@@ -2002,3 +2002,70 @@ def test_codex_round2_counterexamples_04() -> None:
     pub_targets = {cg_bc4f.slot_names[int(d.out_slots[1])] for d in pub_bc4f}
     assert all(any(f"peer_tx_r{p}" in nm for nm in pub_targets) for p in (1, 2, 3)), f"Missing peer targets in {pub_targets}"
     assert sum(1 for e in cg_bc4f._cu_func_entries if getattr(e, "kernel_name", "") == "sm120_vc_seq_bump") == 1
+
+    # --- Codex Round-9 counterexample probes ---
+    # (L17i) Arbitrary root ordering {w, y, z} produces 1 transfer (zero duplicate collective) with outputs ['y', 'z']
+    g_pd_wyz = extracted_expr_to_mesh_ir({"w": ext_pd_w, "y": ext_pd_y, "z": ext_pd_z}, g_proj_ds, node_map=nm_pd, world_size=2)
+    tx_wyz = [n for n in g_pd_wyz.nodes if isinstance(n.op, TransferOp)]
+    sc_wyz = [n for n in g_pd_wyz.nodes if isinstance(n.op, PointwiseOp)]
+    assert len(tx_wyz) == 1 and list(tx_wyz[0].outputs) == ["y", "z"], f"Root order (w,y,z) duplicated transfer: {[(n.inputs, n.outputs) for n in g_pd_wyz.nodes]}"
+    assert len(sc_wyz) == 1 and list(sc_wyz[0].inputs) == ["z"]
+
+    # (L21h) 1-input inline relative RoPE (pos=-2, rope_base=100.0) lowers cleanly to 1-input TileMonoidProgram & executes on live GPU
+    target_rope_node = M5_MAX_NODE if sys.platform == "darwin" else SM120_NODE
+    solved_sb = compile_to_solved_tile_graph(rep_sb.graph, target_rope_node, input_names=["q", "k"], output_names=["s"])
+    rope_ops_sb = [op for op in solved_sb.ops if op.tile_program is not None and op.tile_program.kind == "rope"]
+    assert len(rope_ops_sb) == 1
+    rp_tp = rope_ops_sb[0].tile_program
+    assert rp_tp is not None and len(rp_tp.inputs) == 1
+    rp_md = dict(rp_tp.metadata)
+    assert rp_md.get("inline_rope_tables") is True and int(rp_md.get("rope_pos", 0)) == -2 and float(rp_md.get("rope_base", 0.0)) == 100.0
+
+    # (L22h) online_lse and welford transfers lift to canonical names and price wire bytes + DMA doorbells
+    for ck_c1 in ("online_lse", "welford"):
+        g_c1 = MeshIRGraph(
+            values={"x": IRValue("x", (16, 32), 0, 1024, buf_kind=1), "y": IRValue("y", (16, 32), 0, 1024, buf_kind=1)},
+            nodes=[IRNode(kind=MG_OP_ALLREDUCE, mg_dtype=0, inputs=["x"], outputs=["y"], u=[512, 0, 0, 0, 0, 0, 0, 0], attrs={"node_id": f"tx_{ck_c1}", "collective_kind": ck_c1, "world_size": 2}, op=TransferOp(collective_kind=ck_c1))],
+        )
+        r_c1_a = canonicalize_graph_via_egraph(g_c1, node=M5_MAX_NODE, transport_profile=tp_prof, dma_caps=DmaDriverCaps(doorbell_alpha_us=1.0, page_bytes=4096))
+        r_c1_b = canonicalize_graph_via_egraph(g_c1, node=M5_MAX_NODE, transport_profile=tp_prof, dma_caps=DmaDriverCaps(doorbell_alpha_us=50.0, page_bytes=4096))
+        assert r_c1_a.extracted_root_ops[0][1] == ck_c1
+        assert r_c1_b.extracted_root_ops[0][2] > r_c1_a.extracted_root_ops[0][2] + 20.0
+
+    # (L27h) gumbel_max TransferOp with no explicit combine/monoid preserves 3-carrier gumbel_max monoid through e-graph + DP lifter
+    g_gm = MeshIRGraph(
+        values={"x": IRValue("x", (4, 8), 2, 128, buf_kind=1), "y": IRValue("y", (4, 8), 2, 128, buf_kind=1)},
+        nodes=[IRNode(kind=MG_OP_ALLREDUCE, mg_dtype=2, inputs=["x"], outputs=["y"], u=[32, 0, 0, 0, 0, 0, 0, 0], attrs={"node_id": "tx_gm", "collective_kind": "gumbel_max", "world_size": 2}, op=TransferOp(collective_kind="gumbel_max"))],
+    )
+    eg_gm, ve_gm, nm_gm = mesh_ir_to_egraph(g_gm)
+    _, ext_gm, _ = eg_gm.extract_with_model(ve_gm["y"], FabricCodecCostModel(default_world_size=2, node_arch=M5_MAX_NODE))
+    g_gm_out = extracted_expr_to_mesh_ir(ext_gm, g_gm, root_outputs=("y",), node_map=nm_gm, world_size=2)
+    sp_gm = _infer_node_spec(0, g_gm_out.nodes[0], g_gm_out.values)
+    tp_gm = _build_transfer_tile_program(sp_gm, st_f32, st_f32)
+    assert tp_gm.monoid.combine_kind == "gumbel_max" and len(tp_gm.monoid.resolved_combine_ir.scalar_carriers) == 3
+
+    # (L29f) 2-strip 8x8 FP32 matrix_scan on SM120 binds strip 1 peer_unpacked at dst_bo=0 AND aliases fold in/out slots to offset 128B
+    g_ms8 = MeshIRGraph(
+        values={"x": IRValue("x", (8, 8), 2, 8 * 8 * 4, buf_kind=1), "y": IRValue("y", (8, 8), 2, 8 * 8 * 4, buf_kind=1)},
+        nodes=[IRNode(kind=MG_OP_ALLREDUCE, mg_dtype=2, inputs=["x"], outputs=["y"], u=[8, 8, 0, 0, 0, 0, 0, 0], attrs={"node_id": "ms8", "collective_kind": "matrix_scan", "combine_ir": MATRIX_SCAN_COMBINE_IR, "mat_k": 2, "carrier_vec_len": 2, "wire_codec": "fp32"}, op=TransferOp(collective_kind="matrix_scan", combine=MATRIX_SCAN_COMBINE_IR))],
+    )
+    s_ms8_r1 = compile_to_solved_tile_graph(g_ms8, SM120_NODE, input_names=["x"], output_names=["y"], fabric=fab2, world_size=2, rank=1, participants=parts2)
+    cg_ms8_2s = CompiledSM120MeshGraph(_force_2_strips(s_ms8_r1), node=SM120_NODE, world_size=2, rank=1)
+    aw_ms8 = [d for d in cg_ms8_2s.op_descs if int(d.op_kind) == SM120_GRAPH_OP_TILE_AWAIT_FOLD]
+    cu_ms8 = [d for d in cg_ms8_2s.op_descs if int(d.op_kind) == SM120_GRAPH_OP_CU_FUNCTION]
+    assert len(aw_ms8) == 2 and len(cu_ms8) == 2
+    assert int(aw_ms8[0].u[3]) == 0 and int(aw_ms8[1].u[3]) == 0, "peer_unpacked_s write offset must be 0 on all strips"
+    assert cg_ms8_2s.slot_alias_offset[int(cu_ms8[1].in_slots[0])] == 128, f"Strip 1 monoid fold in_slot offset must be 128, got {cg_ms8_2s.slot_alias_offset[int(cu_ms8[1].in_slots[0])]}"
+    assert cg_ms8_2s.slot_alias_offset[int(cu_ms8[1].out_slots[0])] == 128, f"Strip 1 monoid fold out_slot offset must be 128, got {cg_ms8_2s.slot_alias_offset[int(cu_ms8[1].out_slots[0])]}"
+
+    # (L30f) 4-rank 8x8 flat all_to_all on SM120 rank 0 emits 3 peer publishes with distinct 2-row slices (src_bo = 32, 64, 96)
+    g_a2a4 = MeshIRGraph(
+        values={"x": IRValue("x", (8, 8), 0, 8 * 8 * 2, buf_kind=1), "y": IRValue("y", (8, 8), 0, 8 * 8 * 2, buf_kind=1)},
+        nodes=[IRNode(kind=MG_OP_ALLREDUCE, mg_dtype=0, inputs=["x"], outputs=["y"], u=[8, 8, 0, 0, 0, 0, 0, 0], attrs={"node_id": "a2a4", "collective_kind": "all_to_all", "wire_codec": "bf16"}, op=TransferOp(collective_kind="all_to_all"))],
+    )
+    s_a2a4 = compile_to_solved_tile_graph(g_a2a4, SM120_NODE, input_names=["x"], output_names=["y"], fabric=fab4_bc, world_size=4, rank=0, participants=parts4)
+    cg_a2a4 = CompiledSM120MeshGraph(s_a2a4, node=SM120_NODE, world_size=4, rank=0)
+    pub_a2a = [d for d in cg_a2a4.op_descs if int(d.op_kind) == SM120_GRAPH_OP_TILE_PUBLISH]
+    assert len(pub_a2a) == 3
+    a2a_slices = [(cg_a2a4.slot_names[int(d.out_slots[1])], int(d.u[0]), int(d.u[1]), int(d.u[4])) for d in pub_a2a]
+    assert [(r, c, sbo) for _, r, c, sbo in a2a_slices] == [(2, 8, 32), (2, 8, 64), (2, 8, 96)], f"all_to_all peer slices wrong: {a2a_slices}"

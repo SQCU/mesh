@@ -1395,7 +1395,20 @@ def _build_tile_program_for_node(spec: _NodeSpec, in_state: PhysicalEdgeRepr, ou
     if isinstance(op, FrameCastOp):
         if op.is_rope:
             nh = int(ad.get("num_heads", ad.get("num_q_heads", 0))) or 1
-            return _apply_preserved_program_fields(lift_rope_to_tile_ir(int(ad.get("rows", 0)) or (spec.m if nh > 1 else spec.batch * spec.m), nh, int(ad.get("head_dim", 0)) or spec.n, inverse=bool(ad.get("inverse", ad.get("rope_inverse", op.rope_inverse))), atom=ia, name=spec.node_id), spec, in_state)
+            n_non_none_in = len([i for i in (spec.ir_node.inputs if spec.ir_node is not None else ()) if i is not None])
+            return _apply_preserved_program_fields(
+                lift_rope_to_tile_ir(
+                    int(ad.get("rows", 0)) or (spec.m if nh > 1 else spec.batch * spec.m), nh,
+                    int(ad.get("head_dim", 0)) or spec.n,
+                    inverse=bool(ad.get("inverse", ad.get("rope_inverse", op.rope_inverse))),
+                    atom=ia, name=spec.node_id,
+                    rope_pos=(int(ad["rope_pos"]) if ad.get("rope_pos") is not None else None),
+                    rope_angle_rad=(float(ad["rope_angle_rad"]) if ad.get("rope_angle_rad") is not None else None),
+                    rope_base=float(ad.get("rope_base", ad.get("theta_base", ad.get("freq_base", 10000.0)))),
+                    has_table_inputs=(n_non_none_in >= 3),
+                ),
+                spec, in_state,
+            )
         r_rc, c_rc = max(1, spec.batch * spec.m), max(1, spec.n)
         return _apply_preserved_program_fields(lift_repr_convert_to_tile_ir(r_rc, c_rc, src_basis=str(ad.get("src_basis", _basis_str(in_state))), dst_basis=str(ad.get("dst_basis", _basis_str(out_state))), src_codomain=str(ad.get("src_codomain", in_state.exec_codomain)), dst_codomain=str(ad.get("dst_codomain", out_state.exec_codomain)), src_gauge=str(ad.get("src_gauge", "unit" if isinstance(in_state.gauge, UnitGauge) else "diag")), dst_gauge=str(ad.get("dst_gauge", "unit" if isinstance(out_state.gauge, UnitGauge) else "diag")), name=spec.node_id), spec, in_state)
     if isinstance(op, PointwiseOp):

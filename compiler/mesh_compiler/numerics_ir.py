@@ -96,8 +96,14 @@ COLLECTIVE_ALIASES: dict[str, tuple[str, str]] = {
     "send_recv": ("p2p", "p2p"), "recv_send": ("p2p", "p2p"), "sendrecv": ("p2p", "p2p"),
     "online_softmax": ("online_softmax", "online_softmax"), "c1_online_softmax": ("online_softmax", "online_softmax"),
     "online_softmax_cp": ("online_softmax", "online_softmax"), "hier_softmax_reduce": ("online_softmax", "online_softmax"),
+    "online_lse": ("online_lse", "online_lse"), "c1_online_lse": ("online_lse", "online_lse"),
+    "welford": ("welford", "welford"), "c1_welford": ("welford", "welford"),
+    "gumbel_max": ("gumbel_max", "gumbel_max"), "c1_gumbel_max": ("gumbel_max", "gumbel_max"),
     "affine_scan": ("affine_scan", "affine_scan"), "c2_affine_scan": ("affine_scan", "affine_scan"),
     "affine_scan_fwd": ("affine_scan_fwd", "affine_scan_fwd"), "affine_scan_rev": ("affine_scan_rev", "affine_scan_rev"),
+    "prefix_scan": ("prefix_scan", "prefix_scan"), "c2_scan": ("prefix_scan", "prefix_scan"), "c2_prefix_scan": ("prefix_scan", "prefix_scan"),
+    "suffix_scan": ("suffix_scan", "suffix_scan"),
+    "matrix_scan": ("matrix_scan", "matrix_scan"), "c2_matrix_scan": ("matrix_scan", "matrix_scan"),
 }
 
 

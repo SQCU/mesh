@@ -688,11 +688,29 @@ def lift_pointwise_to_tile_ir(numel: int, op_kind: str = "add", *, rows: int = 1
     meta = (("op_kind", op), ("numel", max(1, int(numel))), ("alpha", float(alpha)), ("beta", float(beta)), ("epilogue_ops", eops)) + ((("y_mod", eff_bmod),) if eff_bmod > 0 else ())
     return TileMonoidProgram(name or f"pointwise_{op}_r{R}_c{C}", "pointwise", 1, R, C, 1, inputs, fold, ep, pw_op, metadata=meta)
 
-def lift_rope_to_tile_ir(rows: int, num_heads: int, head_dim: int, *, inverse: bool = False, atom: TensorAtom = TensorAtom.BF16, name: str | None = None) -> TileMonoidProgram:
+def lift_rope_to_tile_ir(
+    rows: int, num_heads: int, head_dim: int, *, inverse: bool = False, atom: TensorAtom = TensorAtom.BF16,
+    name: str | None = None, rope_pos: int | None = None, rope_angle_rad: float | None = None,
+    rope_base: float = 10000.0, has_table_inputs: bool = True,
+) -> TileMonoidProgram:
     R, H, D, a, sign = max(1, int(rows)), max(1, int(num_heads)), max(1, int(head_dim)), validate_library_compute_atom(atom), (-1.0 if inverse else 1.0)
     M, hd = R * H, max(1, D // 2)
+    inline_tables = not has_table_inputs and (rope_pos is not None or rope_angle_rad is not None)
+    inputs: tuple[TensorType, ...] = (
+        (_uniform_tensor("X", (1, M, D), a),)
+        if inline_tables
+        else (_uniform_tensor("X", (1, M, D), a), _uniform_tensor("cos", (R, hd), TensorAtom.FP32), _uniform_tensor("sin", (R, hd), TensorAtom.FP32))
+    )
+    meta: list[tuple[str, Any]] = [("rows", R), ("num_heads", H), ("head_dim", D), ("inverse", bool(inverse)), ("rope_sign", sign)]
+    if inline_tables:
+        meta.append(("inline_rope_tables", True))
+        meta.append(("rope_base", float(rope_base)))
+        if rope_pos is not None:
+            meta.append(("rope_pos", int(rope_pos)))
+        if rope_angle_rad is not None:
+            meta.append(("rope_angle_rad", float(rope_angle_rad)))
     fold = MonoidFoldNode("rope_map", "pair_blk", 1, 1, _overwrite_monoid(M, D), (MapCoordNode("rope_so2", "X", ("row_head_idx", "pair_idx"), "rope", (("rows", R), ("num_heads", H), ("head_dim", D), ("inverse", bool(inverse)), ("sign", sign)), AffineGuard.bounds(D)),))
-    return TileMonoidProgram(name or f"rope_{'inv_' if inverse else ''}r{R}_h{H}_d{D}", "rope", 1, M, D, 1, (_uniform_tensor("X", (1, M, D), a), _uniform_tensor("cos", (R, hd), TensorAtom.FP32), _uniform_tensor("sin", (R, hd), TensorAtom.FP32)), fold, EpilogueNode("rope_ep", ("out",), "rope_epilogue", (("inverse", bool(inverse)), ("head_dim", D)), _uniform_tensor("Y", (1, M, D), a)), FrameCastOp(is_rope=True, rope_inverse=bool(inverse)), metadata=(("rows", R), ("num_heads", H), ("head_dim", D), ("inverse", bool(inverse)), ("rope_sign", sign)))
+    return TileMonoidProgram(name or f"rope_{'inv_' if inverse else ''}r{R}_h{H}_d{D}", "rope", 1, M, D, 1, inputs, fold, EpilogueNode("rope_ep", ("out",), "rope_epilogue", (("inverse", bool(inverse)), ("head_dim", D)), _uniform_tensor("Y", (1, M, D), a)), FrameCastOp(is_rope=True, rope_inverse=bool(inverse)), metadata=tuple(meta))
 
 def lift_repr_convert_to_tile_ir(rows: int, cols: int, *, src_basis: str = "identity", dst_basis: str = "identity", src_codomain: str = "bf16", dst_codomain: str = "bf16", src_gauge: str = "unit", dst_gauge: str = "unit", name: str | None = None) -> TileMonoidProgram:
     R, C = max(1, int(rows)), max(1, int(cols))
