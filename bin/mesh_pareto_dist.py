@@ -85,10 +85,12 @@ def run_metal_dist_worker(
     from mesh_compiler.hardware_model import air_capability_for_node, resolve_node_arch_from_model
     from mesh_compiler.metal_direct_ring import (
         Mesh0AotSession,
+        MetalCollectiveStage,
+        NativeMetalCollectiveExecutor,
         build_transfer_bindings,
         compile_mesh0_aot_collective_metallib,
     )
-    from mesh_compiler.metal_solved_exec import MetalCommandEncoder, MetalDevice, _ObjCRuntime
+    from mesh_compiler.metal_solved_exec import MetalDevice
 
     ws, my_r = int(world_size), int(rank)
     relays = tuple(sorted({int(r) for r in relay_ranks if 0 <= int(r) < ws}))
@@ -113,9 +115,9 @@ def run_metal_dist_worker(
     else:
         raise ValueError(f"Unknown dist-worker mode={mode!r}")
 
-    t0 = time.perf_counter()
     dev = MetalDevice()
     session: Mesh0AotSession | None = None
+    executor: NativeMetalCollectiveExecutor | None = None
     in_buf = None
     out_buf = None
     try:
@@ -195,7 +197,7 @@ def run_metal_dist_worker(
 
         n_st = len(cexec.stages)
         crossings: list[Any] = []
-        stage_exec_ops: list[dict[str, Any]] = []
+        stage_exec_ops: list[MetalCollectiveStage] = []
         chain_next = {i: int(st.chain_to_stage) for i, st in enumerate(cexec.stages) if 0 <= int(getattr(st, "chain_to_stage", -1)) < n_st}
         chained_from = set(chain_next.values())
         for st_i, st in enumerate(cexec.stages):
@@ -261,75 +263,25 @@ def run_metal_dist_worker(
                     patched.append(tuple(nb))
                 f_gen = tuple(patched)
             aw_gx = cr.total_gather_pages if (cr.await_mode == "gather" and cr.total_gather_pages > 0) else cr.pages_per_frame
-            stage_exec_ops.append({
-                "emit_kick": emit_kick,
-                "emit_await": emit_await,
-                "kick_pso": psos[k_name],
-                "fold_pso": psos[f_name],
-                "kick_grid": (max(1, cr.tx_pages), 1, 1),
-                "fold_grid": (max(1, aw_gx), 1, 1),
-                "kick_tg": (256 if cr.wire_codec not in ("bf16", "fp32") else 32, 1, 1),
-                "fold_tg": (256 if cr.wire_codec not in ("bf16", "fp32") else 32, 1, 1),
-                "k_gen": k_gen,
-                "f_gen": f_gen,
-            })
+            tg = (256 if cr.wire_codec not in ("bf16", "fp32") else 32, 1, 1)
+            if emit_kick:
+                stage_exec_ops.append(MetalCollectiveStage(
+                    psos[k_name], (max(1, cr.tx_pages), 1, 1), tg, k_gen,
+                    barrier_before=bool(stage_exec_ops),
+                ))
+            if emit_await:
+                stage_exec_ops.append(MetalCollectiveStage(
+                    psos[f_name], (max(1, aw_gx), 1, 1), tg, f_gen,
+                    barrier_before=bool(stage_exec_ops),
+                ))
 
         compile_ms = (time.perf_counter() - t_compile) * 1e3
         session.finalize()
-
-        rt = _ObjCRuntime.get()
-        msg_f64 = ctypes.CFUNCTYPE(ctypes.c_double, ctypes.c_void_p, ctypes.c_void_p)(ctypes.cast(rt.msg_ptr, ctypes.c_void_p).value)
-        sel_gs = rt.sel(b"GPUStartTime")
-        sel_ge = rt.sel(b"GPUEndTime")
-
-        def _exec_one_step(step_gen: int) -> tuple[float, float]:
-            assert session is not None
-            g_slot = session.prepare_step(step_gen)
-            session.barrier()
-            tw0 = time.perf_counter()
-            enc = MetalCommandEncoder(dev, resident_resources=session.rx_resident_resources)
-            first_op = True
-            for op in stage_exec_ops:
-                if op["emit_kick"]:
-                    if not first_op:
-                        enc.memory_barrier_buffers()
-                    first_op = False
-                    enc.set_pipeline(op["kick_pso"])
-                    for idx, buf, off in op["k_gen"][g_slot]:
-                        enc.set_buffer(buf, off, idx)
-                    enc.dispatch(op["kick_grid"], op["kick_tg"])
-                if op["emit_await"]:
-                    if not first_op:
-                        enc.memory_barrier_buffers()
-                    first_op = False
-                    enc.set_pipeline(op["fold_pso"])
-                    for idx, buf, off in op["f_gen"][g_slot]:
-                        enc.set_buffer(buf, off, idx)
-                    enc.dispatch(op["fold_grid"], op["fold_tg"])
-            enc._end_encoders()
-            cb = enc._cmd_buf
-            rt.v(cb, b"commit")
-            rt.v(cb, b"waitUntilCompleted")
-            wall_us = (time.perf_counter() - tw0) * 1e6
-            gs = float(msg_f64(cb, sel_gs))
-            ge = float(msg_f64(cb, sel_ge))
-            gpu_us = max(0.0, (ge - gs) * 1e6) if (ge > gs > 0.0) else wall_us
-            st_code = rt.u(cb, b"status")
-            enc._cmd_buf = 0
-            enc._committed = True
-            enc._pop_pool()
-            if st_code != 4:
-                raise RuntimeError(f"Metal dist step {step_gen} failed status={st_code}")
-            return gpu_us, wall_us
-
-        for w_i in range(2):
-            _exec_one_step(w_i)
-        gpu_samples: list[float] = []
-        wall_samples: list[float] = []
-        for t_i in range(max(1, int(trials))):
-            gu, wu = _exec_one_step(2 + t_i)
-            gpu_samples.append(gu)
-            wall_samples.append(wu)
+        executor = NativeMetalCollectiveExecutor(dev, session, tuple(stage_exec_ops), requested_transport="persistent_icb")
+        session.barrier()
+        executor.run_steps(0, 2)
+        timings = executor.run_steps(2, max(1, int(trials)))
+        session.barrier()
 
         with allow_compiler_frontend():
             if mode == "vcoll_reducescatterv":
@@ -363,8 +315,10 @@ def run_metal_dist_worker(
             "est_comm_us": float(cexec.est_us),
             "compile_ms": round(compile_ms, 2),
             "snr_db": round(float(snr_db), 3),
-            "gpu_us": [round(x, 3) for x in gpu_samples],
-            "wall_us": [round(x, 3) for x in wall_samples],
+            **{key: [sample[key] for sample in timings] for key in (
+                "gpu_us", "wall_us", "host_overhead_us", "prepare_us", "kick_to_gpu_us", "timing_source",
+            )},
+            "active_transport": executor.active_transport,
             "total_wire_bytes": int(eff_rows * row_b),
             "error": "" if ok else f"rank {my_r} failed gate (is_relay={is_relay}, relay_active={relay_active}, snr_db={snr_db:.2f}, await_modes={await_modes})",
         }
@@ -378,6 +332,8 @@ def run_metal_dist_worker(
             "error": f"{type(exc).__name__}: {exc}",
         }
     finally:
+        if executor is not None:
+            executor.close()
         if session is not None:
             try:
                 session.close()
@@ -1462,11 +1418,18 @@ def _entry_from_dist_results(
         error_override = error_override or f"min computing rank SNR {min_snr:.2f} dB < {_MIN_BF16_SNR_DB} dB"
 
     n_trials = min((len(r.get("gpu_us") or ()) for r in ranks), default=0) if ok else 0
+    if ok and (not n_trials or any(
+        len(r.get(key) or ()) != n_trials or any(not math.isfinite(v) for v in r[key])
+        for r in ranks for key in ("gpu_us", "wall_us")
+    )):
+        ok = False
+        error_override = "Missing, non-finite, or mismatched rank trial timings"
     wire_bytes = int(rows) * int(cols) * 2
     samples: list[list[float]] = []
     compile_ms = max((float(r.get("compile_ms", 0.0)) for r in ranks), default=0.0)
     num_stages = max((int(r.get("num_stages", 1)) for r in ranks), default=1)
     eff_bw_vals: list[float] = []
+    host_overhead_us: list[float] = []
     med_gpu_us = 0.0
     med_wall_us = 0.0
     if ok and n_trials > 0:
@@ -1478,9 +1441,11 @@ def _entry_from_dist_results(
         for gu, wu in zip(gpu_max_t, wall_max_t):
             bw_gbs = (float(wire_bytes) / max(1e-3, gu)) / 1e3
             eff_bw_vals.append(bw_gbs)
+            overhead = max(0.0, wu - gu)
+            host_overhead_us.append(overhead)
             samples.append([
                 gu / float(max(1, rows)),
-                max(0.0, wu - gu),
+                overhead,
                 0.0,
                 -bw_gbs / 100.0,
                 0.0,
@@ -1524,6 +1489,7 @@ def _entry_from_dist_results(
             "median_gpu_us": round(med_gpu_us, 3),
             "median_wall_us": round(med_wall_us, 3),
             "effective_bw_gbs": round(sorted(eff_bw_vals)[len(eff_bw_vals) // 2], 3) if eff_bw_vals else 0.0,
+            "host_overhead_us": host_overhead_us,
             "rank_summaries": [
                 {
                     "rank": r.get("rank"),
@@ -1534,6 +1500,10 @@ def _entry_from_dist_results(
                     "snr_db": r.get("snr_db"),
                     "await_modes": r.get("await_modes"),
                     "stage_roles": r.get("stage_roles"),
+                    **{key: r[key] for key in (
+                        "active_transport", "timing_source", "prepare_us", "kick_to_gpu_us",
+                        "host_overhead_us", "wall_us", "gpu_us",
+                    ) if key in r},
                 }
                 for r in ranks
             ],
