@@ -682,7 +682,9 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
             st_src_stage = int(getattr(st_obj, "src_stage_idx", -1)) if st_obj is not None else (-1 if st_idx == 0 else st_idx - 1)
             st_in_s = in_s if (st_idx == 0 or st_src_stage < 0) else out_s
             st_aux_in_s = aux_in_s if (st_idx == 0 or st_src_stage < 0 or aux_out_s < 0) else aux_out_s
-            is_col_axis = (st_cur_axis == "col")
+            # Contiguous column-axis stripping is only contiguous in row-major memory when st_eff_rows == 1;
+            # for multi-row tensors (st_eff_rows > 1), strip along contiguous rows instead.
+            is_col_axis = (st_cur_axis == "col" and st_eff_rows == 1)
             if is_col_axis:
                 n_emit_strips = min(st_strip_cnt, max(1, int(cols))) if (st_strip_cnt > 1 and int(cols) >= st_strip_cnt) else 1
                 cols_per_strip = max(1, (int(cols) + n_emit_strips - 1) // n_emit_strips)

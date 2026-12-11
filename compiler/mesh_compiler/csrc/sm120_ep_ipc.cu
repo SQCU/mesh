@@ -529,6 +529,37 @@ __global__ void sm120_tile_fold_bf16_kernel(Sm120TileAwaitFoldDesc d) {
     }
 }
 
+__global__ void sm120_tile_fold_fp32_kernel(Sm120TileAwaitFoldDesc d) {
+    const int64_t n_f32 = d.row_elems >> 2;
+    if (d.num_rows <= 0 || n_f32 <= 0 || !d.out || !d.peer_src) return;
+    auto* output = reinterpret_cast<float*>(d.out);
+    const auto* local_src = reinterpret_cast<const float*>(d.local_src);
+    const auto* peer_src = reinterpret_cast<const float*>(d.peer_src);
+    const auto* row_idx = reinterpret_cast<const int32_t*>(d.row_indices);
+    const auto* local_aux = reinterpret_cast<const float*>(d.local_aux);
+    const auto* peer_aux = reinterpret_cast<const float*>(d.peer_aux);
+    auto* out_aux = reinterpret_cast<float*>(d.out_aux);
+    const bool is_scatter = (d.index_mode == SM120_TILE_IDX_SCATTER);
+    const int32_t mop = d.monoid_op;
+    const bool local_left = (d.flags & SM120_TILE_FLAG_C2_LOCAL_LEFT) != 0;
+    const bool diag_gain = (mop == SM120_TILE_MONOID_C2_AFFINE_SCAN) && ((d.flags & SM120_TILE_FLAG_C2_DIAG_GAIN) != 0);
+    for (int64_t r = static_cast<int64_t>(blockIdx.x); r < d.num_rows; r += static_cast<int64_t>(gridDim.x)) {
+        const int64_t dst_row = (is_scatter && row_idx) ? static_cast<int64_t>(row_idx[r]) : r;
+        if (dst_row < 0) continue;
+        float* row_out = output + dst_row * n_f32;
+        const float* row_b = peer_src + r * n_f32;
+        const RowMonoidState st = resolve_row_monoid(mop, d.flags, r, dst_row, local_aux, peer_aux, out_aux, threadIdx.x == 0);
+        const bool use_scatter_base = is_scatter && (mop == SM120_TILE_MONOID_C0_ADD || mop == SM120_TILE_MONOID_C0_MAX || mop == SM120_TILE_MONOID_C0_MIN);
+        const float* row_a = use_scatter_base ? row_out : (local_src ? local_src + r * n_f32 : nullptr);
+        const int64_t ro = r * n_f32, doff = dst_row * n_f32;
+        for (int64_t c = static_cast<int64_t>(threadIdx.x); c < n_f32; c += static_cast<int64_t>(blockDim.x)) {
+            const float la = row_a ? row_a[c] : 0.0f;
+            const float pa = row_b[c];
+            row_out[c] = combine_monoid_elem(mop, st, row_a != nullptr, local_left, diag_gain, la, pa, ro, doff, c, n_f32, local_aux, peer_aux, out_aux);
+        }
+    }
+}
+
 __global__ void sm120_tile_fold_raw_u8_kernel(Sm120TileAwaitFoldDesc d) {
     if (d.num_rows <= 0 || d.row_elems <= 0 || !d.out || !d.peer_src) return;
     const int64_t tid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -782,9 +813,14 @@ int sm120_tile_await_fold(const void* desc_ptr, cudaStream_t stream) {
     if (const cudaError_t we = launch_vc_op(true, d.local_flag, d.dev_seq, d.vc_id, stream); we != cudaSuccess) return static_cast<int>(we);
     if (d.num_rows <= 0 || d.row_elems <= 0) return static_cast<int>(cudaSuccess);
     if (d.monoid_op < SM120_TILE_MONOID_OVERWRITE || d.monoid_op > SM120_TILE_MONOID_C1_ONLINE_LSE) return static_cast<int>(cudaErrorInvalidValue);
-    if (d.wire_codec == SM120_TILE_CODEC_RAW_U8 && d.monoid_op == SM120_TILE_MONOID_OVERWRITE) {
-        const int grid = (d.index_mode == SM120_TILE_IDX_SCATTER) ? clamp_grid(d.num_rows) : choose_copy_grid(d.num_rows * d.row_elems);
-        sm120_tile_fold_raw_u8_kernel<<<grid, kBlockThreads, 0, stream>>>(d);
+    if (d.wire_codec == SM120_TILE_CODEC_RAW_U8) {
+        if (d.monoid_op == SM120_TILE_MONOID_OVERWRITE) {
+            const int grid = (d.index_mode == SM120_TILE_IDX_SCATTER) ? clamp_grid(d.num_rows) : choose_copy_grid(d.num_rows * d.row_elems);
+            sm120_tile_fold_raw_u8_kernel<<<grid, kBlockThreads, 0, stream>>>(d);
+        } else {
+            if ((d.row_elems & 3LL) != 0LL) return static_cast<int>(cudaErrorInvalidValue);
+            sm120_tile_fold_fp32_kernel<<<clamp_grid(d.num_rows), kBlockThreads, 0, stream>>>(d);
+        }
     } else if (d.wire_codec == SM120_TILE_CODEC_HAD8 || d.wire_codec == SM120_TILE_CODEC_HAD6_PK) {
         const int grid = choose_warp_grid(d.num_rows * ((d.row_elems + kHadBlockElems - 1) / kHadBlockElems));
         if (d.wire_codec == SM120_TILE_CODEC_HAD8) sm120_tile_fold_had_kernel<SM120_TILE_CODEC_HAD8><<<grid, kBlockThreads, 0, stream>>>(d);

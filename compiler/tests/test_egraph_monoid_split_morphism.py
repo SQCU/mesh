@@ -2222,3 +2222,52 @@ def test_codex_round2_counterexamples_04() -> None:
     aw_f32 = [d for d in cg_ag4_f32.op_descs if int(d.op_kind) == SM120_GRAPH_OP_TILE_AWAIT_FOLD]
     assert [(int(d.u[0]), int(d.u[1])) for d in pub_f32] == [(2, 32), (2, 32), (2, 32)], f"FP32 RAW_U8 publish row_elems must be 32B: {[(int(d.u[0]), int(d.u[1])) for d in pub_f32]}"
     assert [(int(d.u[0]), int(d.u[1]), int(d.u[3])) for d in aw_f32] == [(2, 32, 0), (2, 32, 128), (2, 32, 192)], f"FP32 RAW_U8 await row_elems/offsets wrong: {[(int(d.u[0]), int(d.u[1]), int(d.u[3])) for d in aw_f32]}"
+
+    # --- Codex Round-13 counterexample probes ---
+    # (L17l) adjoint(rope(x, effect_id=0)) must NOT rewrite through _collect_adjoint_spines
+    from mesh_compiler.bisim_rewrites import EGraph
+    eg_adj_eff = EGraph()
+    x_ae = eg_adj_eff.add(ENode("input", ()))
+    y_ae = eg_adj_eff.add(ENode("rope", (x_ae,), (("effect_id", 0),)))
+    z_ae = eg_adj_eff.add(ENode("adjoint", (y_ae,)))
+    eg_adj_eff.saturate_weak_bisim(max_iters=2)
+    assert not any(n.op == "rope_inv" for n in eg_adj_eff._cls(z_ae)), f"Effectful RoPE rewritten by adjoint spine: {eg_adj_eff._cls(z_ae)}"
+
+    # (L30i) Live 2-GPU FP32 RAW_U8 C0_ADD all_reduce (1x8 FP32 = 32B) executes native FP32 fold kernel with exact values
+    if torch.cuda.is_available() and torch.cuda.device_count() >= 2:
+        import concurrent.futures
+        g_ar_f32 = MeshIRGraph(
+            values={"x": IRValue("x", (1, 8), 2, 32, buf_kind=1), "y": IRValue("y", (1, 8), 2, 32, buf_kind=1)},
+            nodes=[IRNode(kind=MG_OP_ALLREDUCE, mg_dtype=2, inputs=["x"], outputs=["y"], u=[1, 8, 0, 0, 0, 0, 0, 0], attrs={"node_id": "ar_f32", "collective_kind": "all_reduce", "wire_codec": "fp32"}, op=TransferOp(collective_kind="all_reduce", combine=SUM_COMBINE_IR))],
+        )
+        sf32_r0 = compile_to_solved_tile_graph(g_ar_f32, SM120_NODE, input_names=["x"], output_names=["y"], fabric=fab2, world_size=2, rank=0, participants=parts2)
+        sf32_r1 = compile_to_solved_tile_graph(g_ar_f32, SM120_NODE, input_names=["x"], output_names=["y"], fabric=fab2, world_size=2, rank=1, participants=parts2)
+        cf32_r0 = CompiledSM120MeshGraph(sf32_r0, node=SM120_NODE, world_size=2, rank=0)
+        cf32_r1 = CompiledSM120MeshGraph(sf32_r1, node=SM120_NODE, world_size=2, rank=1)
+        d0, d1 = torch.device("cuda", 0), torch.device("cuda", 1)
+        cf32_r0._ensure_native_handle(d0)
+        cf32_r1._ensure_native_handle(d1)
+        cf32_r0.peer_ptrs = {1: int(cf32_r1.shared_page_table_buf.data_ptr())}
+        cf32_r1.peer_ptrs = {0: int(cf32_r0.shared_page_table_buf.data_ptr())}
+        cf32_r0.close(); cf32_r1.close()
+        cf32_r0._ensure_native_handle(d0); cf32_r1._ensure_native_handle(d1)
+        # Rebind peer pointers to live post-init buffers
+        cf32_r0.peer_ptrs = {1: int(cf32_r1.shared_page_table_buf.data_ptr())}
+        cf32_r1.peer_ptrs = {0: int(cf32_r0.shared_page_table_buf.data_ptr())}
+        for cg_i, ptr_m in ((cf32_r0, cf32_r0.peer_ptrs), (cf32_r1, cf32_r1.peer_ptrs)):
+            for pr_k, psid in getattr(cg_i, "_peer_ipc_io_slots", {}).items():
+                cg_i._io_ptrs_buf[psid] = int(ptr_m[pr_k])
+        with allow_compiler_frontend("test_04_r13_f32_ar"):
+            xf0 = torch.tensor([[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]], dtype=torch.float32, device=d0)
+            xf1 = torch.tensor([[0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5]], dtype=torch.float32, device=d1)
+            torch.cuda.synchronize(d0); torch.cuda.synchronize(d1)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+            ff0 = ex.submit(lambda: cf32_r0(xf0))
+            ff1 = ex.submit(lambda: cf32_r1(xf1))
+            yf0, yf1 = ff0.result(), ff1.result()
+        with allow_compiler_frontend("test_04_r13_f32_ar_chk"):
+            torch.cuda.synchronize(d0); torch.cuda.synchronize(d1)
+            exp_f32 = xf0.cpu() + xf1.cpu()
+            assert float((yf0.cpu() - exp_f32).abs().max()) < 1e-5, f"FP32 C0_ADD r0 mismatch: {yf0.cpu().tolist()}"
+            assert float((yf1.cpu() - exp_f32).abs().max()) < 1e-5, f"FP32 C0_ADD r1 mismatch: {yf1.cpu().tolist()}"
+        cf32_r0.close(); cf32_r1.close()

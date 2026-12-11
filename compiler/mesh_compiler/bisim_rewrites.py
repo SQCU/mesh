@@ -423,6 +423,8 @@ class EGraph:
         nv = visited | {cid}
         res: list[tuple[list[tuple[str, Any]], int]] = []
         for nd in self._cls(cid):
+            if "effect_id" in _payload_to_dict(nd.payload):
+                continue
             if len(nd.children) == 1 and adjoint_op(nd.op) is not None:
                 sub = self._collect_adjoint_spines(nd.children[0], max_depth - 1, nv)
                 res.extend(([(nd.op, nd.payload), *sp], b) for sp, b in sub) if sub else res.append(([(nd.op, nd.payload)], nd.children[0]))
@@ -479,7 +481,7 @@ class EGraph:
                         if op in ("ifwht64", "fwht64", "inv_fwht") and len(ch) == 1:
                             for fnd in c0:
                                 if fnd.op == "fold_monoid" and fnd.children and (hm := _fold_monoid_is_fwht_homomorphic(fnd))[0]:
-                                    unw = [next((cn.children[0] for cn in self._cls(fc) if cn.op in ("fwht64", "ifwht64", "fwht") and len(cn.children) == 1 and (cn.payload == pay or not cn.payload)), None) for fc in fnd.children]
+                                    unw = [next((cn.children[0] for cn in self._cls(fc) if "effect_id" not in _payload_to_dict(cn.payload) and cn.op in ("fwht64", "ifwht64", "fwht") and len(cn.children) == 1 and (cn.payload == pay or not cn.payload)), None) for fc in fnd.children]
                                     if all(u is not None for u in unw): pending.append((cid, ENode("fold_monoid", tuple(u for u in unw if u is not None), fnd.payload), f"egraph:homomorphic_fwht_cancel:{hm[1]}"))
                     if en["adjoint"] and len(ch) == 1:
                         if op == "adjoint":
@@ -553,14 +555,14 @@ class EGraph:
                             idg = "diag_gauge" if op == "diag_gauge_inv" else "diag_gauge_inv"
                             for fnd in c0:
                                 if fnd.op == "fold_monoid" and fnd.children and (hm := _fold_monoid_is_diag_gauge_homomorphic(fnd, pay))[0]:
-                                    unw = [next((cn.children[0] for cn in self._cls(fc) if cn.op == idg and len(cn.children) == 1 and (cn.payload == pay) and not (hm[1] in ("c0_max", "max", "c0_min", "min") and _payload_to_dict(cn.payload).get("positive") is False)), None) for fc in fnd.children]
+                                    unw = [next((cn.children[0] for cn in self._cls(fc) if "effect_id" not in _payload_to_dict(cn.payload) and cn.op == idg and len(cn.children) == 1 and (cn.payload == pay) and not (hm[1] in ("c0_max", "max", "c0_min", "min") and _payload_to_dict(cn.payload).get("positive") is False)), None) for fc in fnd.children]
                                     if all(u is not None for u in unw): pending.append((cid, ENode("fold_monoid", tuple(u for u in unw if u is not None), fnd.payload), f"egraph:homomorphic_diag_gauge_cancel:{hm[1]}"))
                         if op == "adjoint" and len(ch) == 1: pending.extend((cid, ENode(c.op, (self.add(ENode("adjoint", (c.children[0],))),), c.payload), f"egraph:adjoint_{c.op}_to_{c.op}") for c in c0 if c.op in ("diag_gauge", "diag_gauge_inv") and len(c.children) == 1)
                     if en["quant_gather_layout"]:
                         if op in ("rms_norm", "rmsnorm") and len(ch) == 1:
                             for add_nd in c0:
                                 if add_nd.op == "add" and len(add_nd.children) == 2:
-                                    for gp, rp in ((0, 1), (1, 0)): pending.extend((cid, ENode("fused_gather_res_norm", (gnd.children[0], add_nd.children[rp]), tuple(sorted({**_payload_to_dict(pay), **_payload_to_dict(gnd.payload), **({"collective": "allgather"} if gnd.op == "allgather" else {})}.items()))), "egraph:fuse_gather_res_norm") for gnd in self._cls(add_nd.children[gp]) if gnd.op in ("gather", "allgather") and len(gnd.children) == 1)
+                                    for gp, rp in ((0, 1), (1, 0)): pending.extend((cid, ENode("fused_gather_res_norm", (gnd.children[0], add_nd.children[rp]), tuple(sorted({**_payload_to_dict(pay), **_payload_to_dict(gnd.payload), **({"collective": "allgather"} if gnd.op == "allgather" else {})}.items()))), "egraph:fuse_gather_res_norm") for gnd in self._cls(add_nd.children[gp]) if "effect_id" not in _payload_to_dict(gnd.payload) and gnd.op in ("gather", "allgather") and len(gnd.children) == 1)
                         elif op == "fused_gather_res_norm" and len(ch) == 2:
                             fp = _payload_to_dict(pay); gpay = tuple((k, v) for k, v in fp.items() if k != "collective")
                             pending.append((cid, ENode("rms_norm", (self.add(ENode("add", (self.add(ENode("allgather" if fp.get("collective") == "allgather" else "gather", (ch[0],), gpay)), ch[1]))),), gpay), "egraph:unfuse_gather_res_norm"))
