@@ -1216,7 +1216,7 @@ def test_codex_round1_soundness_and_silicon_probes_04() -> None:
     # (L35) Chunked C2 affine scan stage-1 out_edges[0] == Y_out AND block-scalar decay stride matches (B, splits, 1)
     for is_sc_gain in (True, False):
         bsz, lsz, dsz, sp_n = 2, 16, 8, 4
-        prog_c2 = lift_affine_scan_to_tile_ir(bsz, lsz, dsz, is_block_scalar_gain=is_sc_gain)
+        prog_c2 = lift_affine_scan_to_tile_ir(bsz, lsz, dsz, is_block_scalar_gain=is_sc_gain, atom=TensorAtom.FP32)
         from mesh_compiler.graph_lowering_dp import SolvedTileOp
         from mesh_compiler.tile_monoid_ir import LoweringISA, ParetoTilePlan
         c2_plan = ParetoTilePlan(
