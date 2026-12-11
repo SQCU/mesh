@@ -751,10 +751,7 @@ int sm120_tile_publish(const void* desc_ptr, cudaStream_t stream) {
     if (!desc_ptr) return static_cast<int>(cudaErrorInvalidValue);
     const Sm120TilePublishDesc d = *reinterpret_cast<const Sm120TilePublishDesc*>(desc_ptr);
     const bool need_sig = (d.peer_flag && d.dev_seq && !d.dev_done);
-    if (d.wire_codec == SM120_TILE_CODEC_RAW_U8 && d.monoid_op == SM120_TILE_MONOID_OVERWRITE) {
-        const int grid = (d.index_mode == SM120_TILE_IDX_SCATTER) ? clamp_grid(d.num_rows) : choose_copy_grid(d.num_rows * d.row_elems);
-        sm120_tile_fold_raw_u8_kernel<<<grid, kBlockThreads, 0, stream>>>(d);
-    } else if (d.wire_codec == SM120_TILE_CODEC_HAD8 || d.wire_codec == SM120_TILE_CODEC_HAD6_PK) {
+    if (d.wire_codec == SM120_TILE_CODEC_HAD8 || d.wire_codec == SM120_TILE_CODEC_HAD6_PK) {
         const int64_t rows = (d.index_mode == SM120_TILE_IDX_GATHER) ? d.src_row_limit : d.num_rows;
         const int64_t total_blocks = (rows > 0 && d.row_elems > 0) ? rows * ((d.row_elems + kHadBlockElems - 1) / kHadBlockElems) : 0;
         int64_t aux_b = 0;
