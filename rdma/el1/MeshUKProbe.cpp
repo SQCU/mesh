@@ -41,6 +41,7 @@ public:
 
 	static IOSurfaceSharedEvent *retainFromTask(task_t owningTask, uint32_t portName)
 	    __asm__("__ZN20IOSurfaceSharedEvent14retainFromTaskEP4taskj");
+	// The notification owns a target reference through callback return and releases it on destruction.
 	IOReturn notifyListener(IOSurfaceSharedEventListener *listener, uint64_t value,
 	                        uint64_t options, OSObject *target, NotifyAction action)
 	    __asm__("__ZN20IOSurfaceSharedEvent14notifyListenerEP28IOSurfaceSharedEventListeneryyP8OSObjectPFvS3_PS_yyE");
@@ -1476,9 +1477,19 @@ IOReturn MeshUKProbeUserClient::reclaimRetiredPins() {
 	for (uint64_t i = 0; i < count; ++i) {
 		auto *next = pin->next;
 		clearArenaDMA(pin->dma);
-		status = firstFailure(status, completeSessionPin(pin->md, pin->bytes));
-		pin->mapper->release();
-		IOFree(pin, sizeof(*pin));
+		pin->dma = nullptr;
+		const IOReturn cleanup = completeSessionPin(pin->md, pin->bytes);
+		if (cleanup == kIOReturnSuccess) {
+			pin->mapper->release();
+			IOFree(pin, sizeof(*pin));
+		} else {
+			IOLockLock(fSessionLock);
+			pin->next = fRetiredPins;
+			fRetiredPins = pin;
+			++fRetiredPinCount;
+			IOLockUnlock(fSessionLock);
+			status = firstFailure(status, cleanup);
+		}
 		pin = next;
 	}
 	return status;
@@ -1842,10 +1853,10 @@ void MeshUKProbeUserClient::free() {
 	if (fSessionLock) {
 		if (status == kIOReturnSuccess) {
 			IOLockFree(fSessionLock);
+			fSessionLock = nullptr;
 		} else {
-			MESH_UK_LOG("free: retaining session lock after quiesce failure (%#x)", status);
+			MESH_UK_LOG("free: quiesceSession failed (%#x); leaving session lock allocated", status);
 		}
-		fSessionLock = nullptr;
 	}
 	OSSafeReleaseNULL(fProvider);
 	IOUserClient::free();
@@ -2027,15 +2038,11 @@ IOReturn MeshUKProbeUserClient::submitWireTx(uint32_t slot, uint64_t off, uint64
 void MeshUKProbeUserClient::sOnGpuDoorbellTx(OSObject *target, IOSurfaceSharedEvent *event,
                                              uint64_t value, uint64_t token) {
 	auto *self = OSDynamicCast(MeshUKProbeUserClient, target);
-	if (!self) {
+	if (!self || !self->fSessionLock) {
 		return;
 	}
-	self->retain();
-	if (self->fSessionLock) {
-		const uint32_t slot = static_cast<uint32_t>(token & (MESH_UK_WIRE_POOL - 1u));
-		self->submitWireTx(slot, static_cast<uint64_t>(slot) * 4096u, 0, event, token);
-	}
-	self->release();
+	const uint32_t slot = static_cast<uint32_t>(token & (MESH_UK_WIRE_POOL - 1u));
+	self->submitWireTx(slot, static_cast<uint64_t>(slot) * 4096u, 0, event, token);
 }
 
 void MeshUKProbeUserClient::sOnPathActivate(void *target, void *param, IOReturn status, void *obj) {
