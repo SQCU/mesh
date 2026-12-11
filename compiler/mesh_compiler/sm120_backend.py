@@ -1229,8 +1229,12 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
 
         pt_off = dict(layout.prog_offsets)
         has_transfers = any(extract_transfer_edge(sop) is not None for sop in (getattr(solved, "ops", ()) or ()))
+        has_pub_db = any(
+            bool(dict(getattr(getattr(sop, "tile_program", None), "metadata", None) or ()).get("emit_group_publish_doorbell", False))
+            for sop in (getattr(solved, "ops", ()) or ())
+        )
         self._peer_ipc_io_slots: dict[int, int] = {}
-        if layout.total_bytes > 0 or has_transfers:
+        if layout.total_bytes > 0 or has_transfers or has_pub_db:
             self._shared_pt_slot = _ensure_slot("__sm120_page_table__", nbytes=align_up(max(64, int(layout.total_bytes))))
             if has_transfers and self.world_size > 1:
                 for p_rank in range(self.world_size):
