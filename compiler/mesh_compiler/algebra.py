@@ -865,26 +865,26 @@ def scalar_expr_diff(expr: ScalarExpr, var: str) -> ScalarExpr:
             if isinstance(expr.b, ScalarConst) and expr.b.value == 0.0:
                 return ScalarConst(0.0)
             u_pow = _s_mul(expr.b, ScalarUnary("log", expr.a))
-            if isinstance(db, ScalarConst) and db.value == 0.0:
-                if isinstance(expr.b, ScalarConst):
-                    raw_dp = _s_mul(_s_mul(expr.b, ScalarBinary("pow", expr.a, ScalarConst(expr.b.value - 1.0))), da)
-                else:
-                    raw_dp = _s_mul(_s_mul(expr.b, ScalarBinary("pow", expr.a, _s_sub(expr.b, ScalarConst(1.0)))), da)
+            # Base derivative term b * a^(b-1) * da is 0 when b == 0; exponent term a^b * ln(a) * db is smooth at b == 0 for a > 0.
+            da_zero = isinstance(da, ScalarConst) and da.value == 0.0
+            db_zero = isinstance(db, ScalarConst) and db.value == 0.0
+            if da_zero:
+                term_a: ScalarExpr = ScalarConst(0.0)
             else:
-                raw_dp = _s_mul(
-                    ScalarBinary("pow", expr.a, expr.b),
-                    _s_add(_s_mul(db, ScalarUnary("log", expr.a)), _s_div(_s_mul(expr.b, da), expr.a)),
-                )
+                bm1 = ScalarConst(expr.b.value - 1.0) if isinstance(expr.b, ScalarConst) else _s_sub(expr.b, ScalarConst(1.0))
+                raw_a = _s_mul(_s_mul(expr.b, ScalarBinary("pow", expr.a, bm1)), da)
+                term_a = raw_a if isinstance(expr.b, ScalarConst) else ScalarSelect("ne", expr.b, ScalarConst(0.0), raw_a, ScalarConst(0.0))
+            if db_zero:
+                term_b: ScalarExpr = ScalarConst(0.0)
+            else:
+                term_b = _s_mul(_s_mul(ScalarBinary("pow", expr.a, expr.b), ScalarUnary("log", expr.a)), db)
+            raw_dp = _s_add(term_a, term_b)
             clamped_dp = ScalarSelect(
                 "gt", u_pow, ScalarConst(-SCALAR_EXP_CLAMP),
                 ScalarSelect("lt", u_pow, ScalarConst(SCALAR_EXP_CLAMP), raw_dp, ScalarConst(0.0)),
                 ScalarConst(0.0),
             )
-            return ScalarSelect(
-                "ne", expr.b, ScalarConst(0.0),
-                ScalarSelect("gt", expr.a, ScalarConst(SCALAR_POS_EPS), clamped_dp, ScalarConst(0.0)),
-                ScalarConst(0.0),
-            )
+            return ScalarSelect("gt", expr.a, ScalarConst(SCALAR_POS_EPS), clamped_dp, ScalarConst(0.0))
         raise ValueError(f"Unsupported symbolic derivative for binary op={op!r}")
     dx = scalar_expr_diff(expr.x, var)
     if isinstance(dx, ScalarConst) and dx.value == 0.0: return ScalarConst(0.0)

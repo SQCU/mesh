@@ -833,6 +833,12 @@ def _resolve_weight_codec_and_domain(
         eff_wc = ATOM_FP32 if (w_val is not None and int(w_val.mg_dtype) == 2) else ATOM_WIRE_BF16
 
     w_b = getattr(w_val, "basis", None) if w_val is not None else None
+    # For activation-activation transposed-A contractions (e.g. linear_dw: dW = dY^T @ X, trans_a=True),
+    # the contracted axis is axis 0 of both operands, NOT axis -1; last-axis FWHT64 cannot cancel across axis 0.
+    is_act_act_ta = isinstance(ir_node.op, ContractOp) and bool(ir_node.op.trans_a) and not _is_weight_value(w_val)
+    if is_act_act_ta:
+        w_f32_ta = w_val is not None and int(w_val.mg_dtype) == 2
+        return False, w_f32_ta, False, None, (ATOM_FP32 if w_f32_ta else ATOM_WIRE_BF16), raw_b_dom
     w_had = bool(
         (w_val is not None and getattr(w_val, "in_hadamard_basis", False))
         or (w_b is not None and (w_b == RAD_FWHT64_BASIS or getattr(w_b, "is_hadamard", False)))
@@ -1877,12 +1883,15 @@ def _extract_dataflow_dag(ir_graph: MeshIRGraph, specs: Sequence[_NodeSpec]) -> 
             if idx not in adj[src]: adj[src].append(idx); indeg[idx] += 1
         for out in nd.outputs:
             if out is not None: lw_exact[out] = lw_root[ir_graph._root_buffer_name(out)] = idx
-    q, topo = deque(i for i in range(n) if indeg[i] == 0), []
+    import heapq
+    q = [i for i in range(n) if indeg[i] == 0]
+    heapq.heapify(q)
+    topo: list[int] = []
     while q:
-        u = q.popleft(); topo.append(u)
+        u = heapq.heappop(q); topo.append(u)
         for v in adj[u]:
             indeg[v] -= 1
-            if indeg[v] == 0: q.append(v)
+            if indeg[v] == 0: heapq.heappush(q, v)
     if len(topo) < n:
         tset = set(topo); topo.extend(i for i in range(n) if i not in tset)
     return topo, edges
@@ -4518,7 +4527,7 @@ def compile_to_solved_tile_graph(
     for wn, ss in w_states.items():
         if (val := mg.values.get(wn)) is not None and len(ss) == 1 and not w_has_codec.get(wn, False) and _val_is_plain_bf16(val): estate[wn] = next(iter(ss))
 
-    final_ops: list[SolvedTileOp] = []; conv_cache: dict[tuple[str, PhysicalEdgeRepr], str] = {}
+    final_ops: list[SolvedTileOp] = []; conv_cache: dict[tuple[str, PhysicalEdgeRepr, bool], str] = {}
     sideband_edges_of: dict[str, dict[str, str]] = {}; hi_edge_of: dict[str, str] = {}; seam_ctr = 0
 
     def _primary_scale_edge(base_edge: str, st: PhysicalEdgeRepr | None = None) -> str | None:
@@ -4689,7 +4698,8 @@ def compile_to_solved_tile_graph(
             cur_st, tgt_st = estate[inp], ch.input_state
             if cur_st == tgt_st or _skip_edge_state_check(sp.op, ii, len(nd.inputs), cur_st):
                 rewired_in.append(inp); continue
-            if (ce := conv_cache.get((inp, tgt_st))) is None:
+            is_remat_nd = str(nd.attrs.get("ad_phase", "")).strip().lower() == "remat"
+            if (ce := conv_cache.get((inp, tgt_st, is_remat_nd))) is None:
                 cid = f"seam_{seam_ctr}_{inp}"
                 tag = f"{'fwht64' if tgt_st.is_fwht64 else ('rope' if tgt_st.is_rope else 'id')}_{'u' if isinstance(tgt_st.gauge, UnitGauge) else 'd'}_{tgt_st.exec_codomain}"
                 ce_nm, seam_ctr, cel, csh = f"{inp}__seam_{seam_ctr}_{tag}", seam_ctr + 1, eelems.get(inp, sp.out_elems), eshape.get(inp, ())
@@ -4704,7 +4714,7 @@ def compile_to_solved_tile_graph(
                 if (sb_in := sideband_edges_of.get(inp)):
                     s_at.append(("act_sideband_edges", tuple(sorted(sb_in.items()))))
                 if cur_st.is_bf16 and cur_st.is_identity_basis: hi_edge_of[ce_nm] = inp
-                ce = conv_cache[(inp, tgt_st)] = _emit_seam(inp, cur_st, tgt_st, csh, cel, cid, ce_nm, s_md, s_at, override_us=sus, add_row_scale=True)
+                ce = conv_cache[(inp, tgt_st, is_remat_nd)] = _emit_seam(inp, cur_st, tgt_st, csh, cel, cid, ce_nm, s_md, s_at, override_us=sus, add_row_scale=True)
             rewired_in.append(ce)
         raw_out_names = tuple(o for o in nd.outputs if o is not None)
         out_names_list = list(raw_out_names)
@@ -5069,6 +5079,7 @@ def compile_to_solved_tile_graph(
     pers_set = {e for p in state_pairs for e in p} | {e for p in persistent_ports for e in (p.in_edge, p.out_edge, p.step_cursor_edge) if e is not None}
     op_by_id = {op.op_id: op for op in final_ops}
     is_ad_graph = bool(mg.metadata.get("ad_differentiated", False))
+    ad_remat_pinned = {str(x) for x in (mg.metadata.get("ad_remat_pinned") or ())}
     enbytes, lifetimes = {}, []
     for nm in ref_order:
         st, nel, val = estate[nm], eelems.get(nm, 0), mg.values.get(nm)
@@ -5080,8 +5091,8 @@ def compile_to_solved_tile_graph(
         if nm not in in_set and nm not in out_set and nm not in w_set and nm not in pers_set:
             ds = fw_step[nm]
             u_steps = tuple(sorted(use_steps_map.get(nm, {ds})))
-            is_pinned = False
-            if is_ad_graph:
+            is_pinned = nm in ad_remat_pinned
+            if is_ad_graph and not is_pinned:
                 prod_op = op_by_id.get(eprod.get(nm) or "")
                 p_ir = prod_op.orig_ir_node if (prod_op is not None and not prod_op.is_inserted_seam) else None
                 can_remat = (

@@ -711,7 +711,7 @@ def _reverse_hop_link_id(link_id: str, src: Locus, dst: Locus) -> str:
     for pat, rep in pats:
         if pat in link_id:
             return link_id.replace(pat, rep, 1)
-    return f"rev_{link_id}"
+    return link_id[4:] if link_id.startswith("rev_") else f"rev_{link_id}"
 
 
 def adjoint_routing_hypergraph(

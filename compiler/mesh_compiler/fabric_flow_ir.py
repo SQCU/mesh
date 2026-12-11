@@ -363,8 +363,6 @@ class InterconnectFabric:
                 )
                 link_idx += 1
         for ex in extra_links:
-            if not isinstance(ex, Mapping):
-                continue
             u, v = int(ex.get("u", 0)), int(ex.get("v", 0))
             if u == v:
                 continue

@@ -2223,7 +2223,7 @@ def _emit_row_transform_kernel(
             inv_thr0 = em.f32_div(_F32_ONE, em.air_fmax(em.f32_mul(_emit_wg_sum_f32(em, ab0, nsg, sm_r[0], "a0"), thr_mul_hex, "ma0"), _EPS_SAFE_F32, "ts0"), "it0")
             inv_thr1 = em.f32_div(_F32_ONE, em.air_fmax(em.f32_mul(_emit_wg_sum_f32(em, ab1, nsg, sm_r[1], "a1"), thr_mul_hex, "ma1"), _EPS_SAFE_F32, "ts1"), "it1")
             _p2_pair = (lambda k: (*eval_pair_fn(em, rbase0, k, "p20"), *eval_pair_fn(em, rbase1, k, "p21"))) if (vec2 and eval_pair_fn is not None) else None  # type: ignore[assignment]
-            _p2_scalar = (lambda k: (eval_col_fn(em, rbase0, k, "p20"), em.emit_if_val(has_r1, lambda: eval_col_fn(em, rbase1, k, "p21"), _F32_ZERO, pfx="ly2")))  # type: ignore[assignment]
+            _p2_scalar = (lambda k: (eval_col_fn(em, rbase0, k, "p20"), em.emit_if_val(has_r1, lambda: eval_col_fn(em, rbase1, k, "p21"), _F32_ZERO, pfx="ly2")))
             sb0, sb1 = em.zext32(row0, "sr0"), em.zext32(row1, "sr1")
         if nsg > 1:
             em.barrier()

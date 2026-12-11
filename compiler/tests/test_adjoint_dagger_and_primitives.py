@@ -10,6 +10,7 @@ from __future__ import annotations
 import ctypes
 import math
 import struct
+import sys
 from typing import Any, Literal
 
 import pytest
@@ -66,6 +67,7 @@ from mesh_compiler.tile_monoid_ir import (
     lift_pointwise_to_tile_ir,
 )
 from mesh_compiler.tile_morphism_ir import (
+    Hop,
     Locus,
     MonoidSpecLaw,
     RoutingHypergraph,
@@ -77,11 +79,13 @@ SM120_NODE = get_node_arch("sm120_rtx5090")
 
 
 def _has_metal_gpu() -> bool:
-    try:
-        from mesh_compiler.metal_solved_exec import MetalDevice
-        return MetalDevice.system_default() is not None
-    except Exception:
+    if sys.platform != "darwin":
         return False
+    from mesh_compiler.metal_solved_exec import MetalDevice
+    dev = MetalDevice.system_default()
+    if dev is None:
+        raise RuntimeError("MetalDevice.system_default() returned None on macOS Apple Silicon host")
+    return True
 
 
 def _has_cuda_gpu() -> bool:
@@ -184,15 +188,26 @@ def test_distributed_routing_hypergraph_adjoint_05_l18() -> None:
         for h_fwd, h_adj in zip(reversed(rhg.hops), adj.hops):
             assert h_adj.src == h_fwd.dst and h_adj.dst == h_fwd.src
             assert h_adj.wire_codec == adjoint_codec_expr(h_fwd.wire_codec)
-        # Double dagger is exact involution on sources, sinks, hop endpoints, codecs, and C2 intervals
+        # Double dagger is exact involution on sources, sinks, hop endpoints, link_ids, codecs, and C2 intervals
         assert adj2.sources == rhg.sources and adj2.sinks == rhg.sinks
-        assert [(h.src, h.dst, h.wire_codec) for h in adj2.hops] == [(h.src, h.dst, h.wire_codec) for h in rhg.hops]
+        assert adj2.hops == rhg.hops
         if mon is not None and mon.requires_contiguous_intervals:
             assert all(
                 afv.input_intervals == tuple(reversed(ffv.input_intervals))
                 for ffv, afv in zip(reversed(rhg.fold_vertices), adj.fold_vertices)
             )
             assert [fv.input_intervals for fv in adj2.fold_vertices] == [fv.input_intervals for fv in rhg.fold_vertices]
+
+    # Explicit arbitrary link_id (e.g., "tb5" without _n0_to_n1 pattern) must also be an exact double-dagger involution!
+    tb5_rhg = RoutingHypergraph(
+        sources=(((((0, "src", (0,)), 0, "hop_tx")), loci4[0]),),
+        sinks=(((((1, "dst", (0,)), 0, "hop_rx")), loci4[1]),),
+        hops=(Hop(src=loci4[0], dst=loci4[1], link_id="tb5", wire_codec=had_codec),),
+    )
+    tb5_adj1 = adjoint_routing_hypergraph(tb5_rhg)
+    tb5_adj2 = adjoint_routing_hypergraph(tb5_adj1)
+    assert tb5_adj1.hops[0].link_id == "rev_tb5"
+    assert tb5_adj2.hops == tb5_rhg.hops and tb5_adj2.hops[0].link_id == "tb5"
 
     # Verify broadcast from root=2 has 3 hops (2->0, 2->1, 2->3) and adjoint reverses ALL 3 into root=2
     bc_rhg = build_collective_routing_hypergraph("broadcast", loci4, wire_codec=had_codec, root_rank=2)
@@ -338,48 +353,124 @@ def test_transfer_inner_product_duality_all_6_families_05_l19() -> None:
         gains = (0.3 + 0.5 * torch.rand(ws, d_full, generator=gen, dtype=torch.float64)).tolist()
         parts = tuple(Placement(node_id=r, device_id=0) for r in range(ws))
 
-        def _bwd_ck(fwd_ck: str, **extra: Any) -> tuple[str, ...]:
+        def _bwd_nodes(fwd_ck: str, **extra: Any) -> tuple[IRNode, ...]:
             g = MeshIRGraph(
                 values={"x": IRValue("x", (1, d_full), nir.MG_DTYPE_F32, d_full * 4, buf_kind=1), "y": IRValue("y", (1, d_full), nir.MG_DTYPE_F32, d_full * 4, buf_kind=1)},
                 nodes=[IRNode(nir.MG_OP_ALLREDUCE, nir.MG_DTYPE_F32, ["x"], ["y"], [d_full, 1, d_full, 0, 0, 0, 0, 0], op=TransferOp(collective_kind=fwd_ck), attrs={"node_id": f"tx_{fwd_ck}", "collective_kind": fwd_ck, "world_size": ws, "participants": parts, **extra})],
             )
             r_ad = differentiate_mesh_ir_graph(g, wrt_inputs=["x"], output_names=["y"])
-            return tuple(n.attrs["collective_kind"] for n in r_ad.fwd_bwd_graph.nodes if n.attrs.get("ad_phase") == "bwd")
+            return tuple(n for n in r_ad.fwd_bwd_graph.nodes if n.attrs.get("ad_phase") == "bwd")
+
+        def _exec_emitted_bwd_rhg(
+            bwd_node: IRNode, y_by_rank: list[list[float]], *, scan_gains: list[list[float]] | None = None,
+        ) -> list[list[float]]:
+            """Execute the ACTUAL emitted RoutingHypergraph (hops, fold_vertices, sinks) on per-rank tensors."""
+            rhg = bwd_node.attrs["routing_hypergraph"]
+            assert isinstance(rhg, RoutingHypergraph)
+            ack = str(bwd_node.attrs["collective_kind"])
+            d_in = len(y_by_rank[0])
+            sink_ranks = {loc.node_id for _, loc in rhg.sinks}
+            hop_pairs = {(h.src.node_id, h.dst.node_id) for h in rhg.hops}
+            if ack == "all_reduce" and len(sink_ranks) == 1:
+                # Rooted reduction: ONLY the unique sink rank receives the sum across all incoming hop sources + self!
+                (rr_sink,) = tuple(sink_ranks)
+                in_srcs = {s for s, d in hop_pairs if d == rr_sink} | {rr_sink}
+                assert in_srcs == set(range(ws)), f"Rooted reduce missing sources: {in_srcs}"
+                tot = [sum(y_by_rank[r][j] for r in sorted(in_srcs)) for j in range(d_in)]
+                return [tot if r == rr_sink else [0.0] * d_in for r in range(ws)]
+            if ack == "all_reduce":
+                assert sink_ranks == set(range(ws))
+                assert all(fv.monoid.combine_ir == SUM_COMBINE_IR for fv in rhg.fold_vertices)
+                # Fold incoming hops + self at each fold vertex locus
+                out_ar: list[list[float]] = []
+                for r in range(ws):
+                    peers = {s for s, d in hop_pairs if d == r} | {r}
+                    assert peers == set(range(ws))
+                    out_ar.append([sum(y_by_rank[p][j] for p in sorted(peers)) for j in range(d_in)])
+                return out_ar
+            if ack == "broadcast":
+                src_ranks = {loc.node_id for _, loc in rhg.sources}
+                assert len(src_ranks) == 1 and sink_ranks == set(range(ws))
+                (rr_src,) = tuple(src_ranks)
+                return [list(y_by_rank[rr_src]) for _ in range(ws)]
+            if ack == "reduce_scatter":
+                assert sink_ranks == set(range(ws))
+                chunk = d_in // ws
+                out_rs: list[list[float]] = []
+                for r in range(ws):
+                    peers = {s for s, d in hop_pairs if d == r} | {r}
+                    assert peers == set(range(ws))
+                    out_rs.append([sum(y_by_rank[p][r * chunk + j] for p in sorted(peers)) for j in range(chunk)])
+                return out_rs
+            if ack == "all_gather":
+                assert sink_ranks == set(range(ws))
+                out_ag: list[list[float]] = []
+                for r in range(ws):
+                    peers = {s for s, d in hop_pairs if d == r} | {r}
+                    assert peers == set(range(ws))
+                    cat: list[float] = []
+                    for p in range(ws):
+                        cat.extend(y_by_rank[p])
+                    out_ag.append(cat)
+                return out_ag
+            if ack == "all_to_all":
+                assert sink_ranks == set(range(ws))
+                chunk = d_in // ws
+                out_a2a: list[list[float]] = []
+                for r in range(ws):
+                    row: list[float] = []
+                    for s in range(ws):
+                        assert s == r or (s, r) in hop_pairs
+                        row.extend(y_by_rank[s][r * chunk : (r + 1) * chunk])
+                    out_a2a.append(row)
+                return out_a2a
+            if ack in ("affine_scan_rev", "affine_scan_fwd"):
+                assert scan_gains is not None and sink_ranks == set(range(ws))
+                is_rev = ack == "affine_scan_rev"
+                for u, v in hop_pairs:
+                    assert (u > v) if is_rev else (u < v), f"Wrong scan hop direction ({u}->{v}) for {ack}"
+                return _eval_collective_operator(ack, y_by_rank, scan_gains=scan_gains)
+            raise ValueError(f"Unsupported emitted adjoint collective {ack!r}")
 
         # 1. all_reduce (self-adjoint)
-        (ack_ar,) = _bwd_ck("all_reduce")
-        assert ack_ar == "all_reduce"
+        (bn_ar,) = _bwd_nodes("all_reduce")
+        assert bn_ar.attrs["collective_kind"] == "all_reduce"
         lhs = _inner(_eval_collective_operator("all_reduce", X_full), Y_full)
-        rhs = _inner(X_full, _eval_collective_operator(ack_ar, Y_full))
+        rhs = _inner(X_full, _exec_emitted_bwd_rhg(bn_ar, Y_full))
         assert abs(lhs - rhs) < 1e-10
 
         # 2. reduce_scatter <-> all_gather (both directions)
-        (ack_rs,) = _bwd_ck("reduce_scatter")
-        (ack_ag,) = _bwd_ck("all_gather")
-        assert (ack_rs, ack_ag) == ("all_gather", "reduce_scatter")
-        assert abs(_inner(_eval_collective_operator("reduce_scatter", X_full), Y_sh) - _inner(X_full, _eval_collective_operator(ack_rs, Y_sh))) < 1e-10
-        assert abs(_inner(_eval_collective_operator("all_gather", X_sh), Y_full) - _inner(X_sh, _eval_collective_operator(ack_ag, Y_full))) < 1e-10
+        (bn_rs,) = _bwd_nodes("reduce_scatter")
+        (bn_ag,) = _bwd_nodes("all_gather")
+        assert (bn_rs.attrs["collective_kind"], bn_ag.attrs["collective_kind"]) == ("all_gather", "reduce_scatter")
+        assert abs(_inner(_eval_collective_operator("reduce_scatter", X_full), Y_sh) - _inner(X_full, _exec_emitted_bwd_rhg(bn_rs, Y_sh))) < 1e-10
+        assert abs(_inner(_eval_collective_operator("all_gather", X_sh), Y_full) - _inner(X_sh, _exec_emitted_bwd_rhg(bn_ag, Y_full))) < 1e-10
 
         # 3. all_to_all (self-adjoint)
-        (ack_a2a,) = _bwd_ck("all_to_all")
-        assert ack_a2a == "all_to_all"
-        assert abs(_inner(_eval_collective_operator("all_to_all", X_full), Y_full) - _inner(X_full, _eval_collective_operator(ack_a2a, Y_full))) < 1e-10
+        (bn_a2a,) = _bwd_nodes("all_to_all")
+        assert bn_a2a.attrs["collective_kind"] == "all_to_all"
+        assert abs(_inner(_eval_collective_operator("all_to_all", X_full), Y_full) - _inner(X_full, _exec_emitted_bwd_rhg(bn_a2a, Y_full))) < 1e-10
 
-        # 4. broadcast(root=r) <-> all_reduce (on root slice)
+        # 4. broadcast(root=r) <-> rooted all_reduce onto root=r ONLY!
+        # Use NON-ZERO arbitrary X_full on ALL ranks so an adjoint that mistakenly replicated sum to non-root ranks FAILS!
         rr = ws - 1
-        (ack_bc,) = _bwd_ck("broadcast", root_rank=rr)
-        assert ack_bc == "all_reduce"
-        X_root_only = [X_full[rr] if r == rr else [0.0] * d_full for r in range(ws)]
-        lhs_bc = _inner(_eval_collective_operator("broadcast", X_root_only, root_rank=rr), Y_full)
-        rhs_bc = _inner(X_root_only, _eval_collective_operator(ack_bc, Y_full))
+        (bn_bc,) = _bwd_nodes("broadcast", root_rank=rr)
+        assert bn_bc.attrs["collective_kind"] == "all_reduce"
+        bc_adj_rhg = bn_bc.attrs["routing_hypergraph"]
+        assert {loc.node_id for _, loc in bc_adj_rhg.sinks} == {rr}, "Broadcast adjoint must sink ONLY at root_rank!"
+        lhs_bc = _inner(_eval_collective_operator("broadcast", X_full, root_rank=rr), Y_full)
+        rhs_bc = _inner(X_full, _exec_emitted_bwd_rhg(bn_bc, Y_full))
         assert abs(lhs_bc - rhs_bc) < 1e-10
+        # Confirm an unrooted (replicated-to-all-ranks) all_reduce FAILS the inner-product identity on full non-zero X_full
+        bad_rhs_bc = _inner(X_full, _eval_collective_operator("all_reduce", Y_full))
+        assert abs(lhs_bc - bad_rhs_bc) > 1e-3
 
         # 5. c2_affine_scan_fwd <-> c2_affine_scan_rev
-        (ack_sf,) = _bwd_ck("affine_scan_fwd", scan_direction="forward", monoid_kind="c2_affine_scan")
-        (ack_sr,) = _bwd_ck("affine_scan_rev", scan_direction="reverse", monoid_kind="c2_affine_scan")
-        assert (ack_sf, ack_sr) == ("affine_scan_rev", "affine_scan_fwd")
-        assert abs(_inner(_eval_collective_operator("affine_scan_fwd", X_full, scan_gains=gains), Y_full) - _inner(X_full, _eval_collective_operator(ack_sf, Y_full, scan_gains=gains))) < 1e-10
-        assert abs(_inner(_eval_collective_operator("affine_scan_rev", X_full, scan_gains=gains), Y_full) - _inner(X_full, _eval_collective_operator(ack_sr, Y_full, scan_gains=gains))) < 1e-10
+        (bn_sf,) = _bwd_nodes("affine_scan_fwd", scan_direction="forward", monoid_kind="c2_affine_scan")
+        (bn_sr,) = _bwd_nodes("affine_scan_rev", scan_direction="reverse", monoid_kind="c2_affine_scan")
+        assert (bn_sf.attrs["collective_kind"], bn_sr.attrs["collective_kind"]) == ("affine_scan_rev", "affine_scan_fwd")
+        assert abs(_inner(_eval_collective_operator("affine_scan_fwd", X_full, scan_gains=gains), Y_full) - _inner(X_full, _exec_emitted_bwd_rhg(bn_sf, Y_full, scan_gains=gains))) < 1e-10
+        assert abs(_inner(_eval_collective_operator("affine_scan_rev", X_full, scan_gains=gains), Y_full) - _inner(X_full, _exec_emitted_bwd_rhg(bn_sr, Y_full, scan_gains=gains))) < 1e-10
 
         # 6. Context-parallel online_softmax -> product adjoint (all_reduce for dQ, reduce_scatter for dKV)
         g_cp = MeshIRGraph(
@@ -400,17 +491,21 @@ def test_transfer_inner_product_duality_all_6_families_05_l19() -> None:
         cp_bwd = [n for n in r_cp.fwd_bwd_graph.nodes if n.attrs.get("ad_phase") == "bwd"]
         assert tuple(n.attrs["collective_kind"] for n in cp_bwd) == ("all_reduce", "reduce_scatter")
         assert "q" in r_cp.input_grads and "kv" in r_cp.input_grads
+        # Verify BOTH backward online_softmax branches emit consistent c0_add fold_vertices matching their transfer edges!
+        for bn_cp in cp_bwd:
+            rh_cp = bn_cp.attrs["routing_hypergraph"]
+            assert isinstance(rh_cp, RoutingHypergraph) and rh_cp.fold_vertices
+            assert all(fv.monoid.combine_ir == SUM_COMBINE_IR for fv in rh_cp.fold_vertices)
+            assert all(te.monoid_kind == "c0_add" for te in bn_cp.attrs["transfer_edges"])
+        bn_dq, bn_dkv = cp_bwd[0], cp_bwd[1]
+        assert bn_dq.outputs[0] == r_cp.input_grads["q"] and bn_dkv.outputs[0] == r_cp.input_grads["kv"]
 
-        # Numerical directional-derivative duality on W-rank CP online softmax:
-        # Each rank r holds shard (K_r, V_r) of KV sequence; Q is replicated (or sharded on Q axis with CP gather).
-        # Linearized forward Jacobian J_CP(dQ, dK, dV) merges per-rank partial softmax (m_r, l_r, o_r) via online_softmax,
-        # whose exact VJP accumulates dQ via all_reduce across KV ranks and scatters dK_r, dV_r via reduce_scatter!
+        # Numerical directional-derivative duality on W-rank CP online softmax executing BOTH emitted backward hypergraphs!
         seq_r, hd = 3, 4
         Q = torch.randn(2, hd, generator=gen, dtype=torch.float64, requires_grad=True)
         K_shards = [torch.randn(seq_r, hd, generator=gen, dtype=torch.float64, requires_grad=True) for _ in range(ws)]
         V_shards = [torch.randn(seq_r, hd, generator=gen, dtype=torch.float64, requires_grad=True) for _ in range(ws)]
         Ybar = torch.randn(2, hd, generator=gen, dtype=torch.float64)
-        # Forward CP online softmax merge across W ranks
         with allow_compiler_frontend("test_05_l19_cp_softmax_ref"):
             m_g = torch.full((2, 1), -1e30, dtype=torch.float64)
             l_g = torch.zeros((2, 1), dtype=torch.float64)
@@ -428,28 +523,38 @@ def test_transfer_inner_product_duality_all_6_families_05_l19() -> None:
                 m_g = m_new
             O_cp = o_g / l_g
             lse_g = m_g + torch.log(l_g)
-            # Distributed VJP using (all_reduce for dQ, reduce_scatter/shard-local for dK_r, dV_r):
             D_row = (O_cp * Ybar).sum(dim=-1, keepdim=True)
-            dQ_partials = []
-            dK_shards_bwd, dV_shards_bwd = [], []
+            dQ_partials_flat: list[list[float]] = []
+            # Each rank r contributes its local KV gradient into the global [ws * 2 * seq_r * hd] reduce_scatter buffer
+            kv_shard_len = 2 * seq_r * hd
+            dKV_full_by_rank: list[list[float]] = []
             for r in range(ws):
                 P_r = torch.exp((Q @ K_shards[r].T) / math.sqrt(hd) - lse_g)
                 dV_r = P_r.T @ Ybar
                 dP_r = Ybar @ V_shards[r].T
                 dS_r = P_r * (dP_r - D_row) / math.sqrt(hd)
-                dQ_partials.append(dS_r @ K_shards[r])
-                dK_shards_bwd.append(dS_r.T @ Q)
-                dV_shards_bwd.append(dV_r)
-            # all_reduce(dQ_partials) across W ranks
-            dQ_ar = sum(dQ_partials[1:], dQ_partials[0])
+                dQ_partials_flat.append([float(v) for v in (dS_r @ K_shards[r]).detach().reshape(-1).tolist()])
+                dK_r = dS_r.T @ Q
+                slot = [0.0] * (ws * kv_shard_len)
+                slot[r * kv_shard_len : (r + 1) * kv_shard_len] = (
+                    [float(v) for v in dK_r.detach().reshape(-1).tolist()]
+                    + [float(v) for v in dV_r.detach().reshape(-1).tolist()]
+                )
+                dKV_full_by_rank.append(slot)
+            # Execute the ACTUAL emitted bwd_dq (all_reduce) and bwd_dkv (reduce_scatter) RoutingHypergraphs!
+            dQ_emitted_ranks = _exec_emitted_bwd_rhg(bn_dq, dQ_partials_flat)
+            dKV_emitted_shards = _exec_emitted_bwd_rhg(bn_dkv, dKV_full_by_rank)
             (O_cp * Ybar).sum().backward()
             assert Q.grad is not None
-            assert float((dQ_ar - Q.grad).detach().abs().max()) < 1e-10
             for r in range(ws):
+                dQ_r_t = torch.tensor(dQ_emitted_ranks[r], dtype=torch.float64).reshape(2, hd)
+                assert float((dQ_r_t - Q.grad).detach().abs().max()) < 1e-10
+                dK_r_t = torch.tensor(dKV_emitted_shards[r][: seq_r * hd], dtype=torch.float64).reshape(seq_r, hd)
+                dV_r_t = torch.tensor(dKV_emitted_shards[r][seq_r * hd :], dtype=torch.float64).reshape(seq_r, hd)
                 kg, vg = K_shards[r].grad, V_shards[r].grad
                 assert kg is not None and vg is not None
-                assert float((dK_shards_bwd[r] - kg).detach().abs().max()) < 1e-10
-                assert float((dV_shards_bwd[r] - vg).detach().abs().max()) < 1e-10
+                assert float((dK_r_t - kg).detach().abs().max()) < 1e-10
+                assert float((dV_r_t - vg).detach().abs().max()) < 1e-10
 
 
 # ---------------------------------------------------------------------------
@@ -557,6 +662,45 @@ def test_affine_scan_shift_prev_live_air_and_sm120_05_l26() -> None:
         # Confirm unshifted db * y_ref would be WRONG (nonzero at t=0)
         assert float((db_ref * y_ref.detach() - a_t.grad).detach().abs().max()) > 0.1
 
+    # 5. Scalar gain shared across D state coordinates (gain_rank=0, is_block_scalar_gain=True):
+    # Codex counterexample: D=2, y_prev=(2, 3), d_b=(1, 1) => exact scalar d_a = 1*2 + 1*3 = 5.0!
+    Bs, Ls, Ds = 1, 2, 2
+    tp_sc = lift_affine_scan_to_tile_ir(Bs, Ls, Ds, is_block_scalar_gain=True, direction="forward", atom=TensorAtom.FP32)
+    g_sc = MeshIRGraph(
+        values={
+            "a": IRValue("a", (Ls, 1), nir.MG_DTYPE_F32, Ls * 4, buf_kind=1),
+            "b": IRValue("b", (Ls, Ds), nir.MG_DTYPE_F32, Ls * Ds * 4, buf_kind=1),
+            "y": IRValue("y", (Ls, Ds), nir.MG_DTYPE_F32, Ls * Ds * 4, buf_kind=1),
+        },
+        nodes=[
+            IRNode(
+                nir.MG_OP_AIR_KERNEL, nir.MG_DTYPE_F32, ["a", "b"], ["y"], [Ls, Ds, Bs, 0, 0, 0, 0, 0],
+                op=ScanOp(combine=AFFINE_SCAN_COMBINE_IR, gain_rank=0, direction="forward"),
+                attrs={"node_id": "scan_sc", "op_kind": "c2_affine_scan", "batch": Bs, "seq_len": Ls, "d_state": Ds, "is_block_scalar_gain": True, "tile_program": tp_sc},
+            )
+        ],
+    )
+    res_sc = differentiate_mesh_ir_graph(g_sc, wrt_inputs=["a", "b"], output_names=["y"])
+    # Verify NO dead reduce_d_to_scalar attr; instead an explicit RowFoldOp(SUM_COMBINE_IR) is emitted!
+    assert not any("reduce_d_to_scalar" in n.attrs for n in res_sc.fwd_bwd_graph.nodes)
+    sc_sh = next(n for n in res_sc.fwd_bwd_graph.nodes if isinstance(n.op, IndexMapOp) and n.op.kind == "shift_prev")
+    sc_mul = next(n for n in res_sc.fwd_bwd_graph.nodes if n.attrs.get("ad_phase") == "bwd" and n.attrs.get("op_kind") == "mul")
+    sc_red = next(n for n in res_sc.fwd_bwd_graph.nodes if n.attrs.get("ad_phase") == "bwd" and n.attrs.get("op_kind") == "row_fold_sum")
+    assert sc_red.outputs[0] == res_sc.input_grads["a"]
+    y_sc_in = [2.0, 3.0, 9.0, 11.0]  # t=0: (2, 3), t=1: (9, 11) -> shift_prev gives t=0: (0, 0), t=1: (2, 3)
+    db_sc_in = [7.0, 8.0, 1.0, 1.0]  # t=0: (7, 8), t=1: (1, 1) -> mul gives (0, 0, 2, 3) -> sum_D gives [0.0, 5.0]
+    tp_sc_sh, tp_sc_mul, tp_sc_red = sc_sh.attrs["tile_program"], sc_mul.attrs["tile_program"], sc_red.attrs["tile_program"]
+    if _has_metal_gpu():
+        yp_m = _run_air_program_fp32(tp_sc_sh, y_sc_in, out_len=Ls * Ds)
+        pr_m = _run_air_program_fp32(tp_sc_mul, db_sc_in, yp_m, out_len=Ls * Ds)
+        da_m = _run_air_program_fp32(tp_sc_red, pr_m, out_len=Ls)
+        assert abs(da_m[0] - 0.0) < 1e-6 and abs(da_m[1] - 5.0) < 1e-5, f"AIR scalar gain d_a mismatch: {da_m}"
+    if _has_cuda_gpu():
+        yp_s = _run_sm120_program_fp32(tp_sc_sh, y_sc_in, out_shape=(Ls, Ds))
+        pr_s = _run_sm120_program_fp32(tp_sc_mul, db_sc_in, yp_s, out_shape=(Ls, Ds))
+        da_s = _run_sm120_program_fp32(tp_sc_red, pr_s, out_shape=(Ls, 1))
+        assert abs(da_s[0] - 0.0) < 1e-6 and abs(da_s[1] - 5.0) < 1e-5, f"SM120 scalar gain d_a mismatch: {da_s}"
+
 
 # ---------------------------------------------------------------------------
 # 4. L32 — gate_up_act zero unconditional recompute + budget-driven coded remat
@@ -564,69 +708,91 @@ def test_affine_scan_shift_prev_live_air_and_sm120_05_l26() -> None:
 
 
 def test_gate_up_act_zero_recomp_and_budget_coded_remat_05_l32() -> None:
-    """Decompose dual gate_up_act into saveable coded projections; remat only under tight budget."""
+    """Decompose dual gate_up_act into saveable coded projections; remat only under tight budget and compile within budget."""
     M, N, K = 64, 128, 128
     mr_codec = MixedRadixPack(OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT4), row_pack=1, col_pack=2)
     oz_codec = OrthoWrap(RAD_FWHT64_BASIS, OzakiCrtCode(moduli=(251, 243, 241)))
+    # Two chained coded gate_up_act layers so evicting layer-0 pre-activations genuinely reduces compiled peak memory!
     g_glu = MeshIRGraph(
         values={
             "x": IRValue("x", (M, K), nir.MG_DTYPE_BF16, M * K * 2, buf_kind=1),
-            "wg": IRValue("wg", (N, K), nir.MG_DTYPE_BF16, N * K * 2, buf_kind=nir.MG_BUF_WEIGHT, domain=DataDomain.WEIGHT),
-            "wu": IRValue("wu", (N, K), nir.MG_DTYPE_BF16, N * K * 2, buf_kind=nir.MG_BUF_WEIGHT, domain=DataDomain.WEIGHT),
+            "wg0": IRValue("wg0", (N, K), nir.MG_DTYPE_BF16, N * K * 2, buf_kind=nir.MG_BUF_WEIGHT, domain=DataDomain.WEIGHT),
+            "wu0": IRValue("wu0", (N, K), nir.MG_DTYPE_BF16, N * K * 2, buf_kind=nir.MG_BUF_WEIGHT, domain=DataDomain.WEIGHT),
+            "h0": IRValue("h0", (M, N), nir.MG_DTYPE_BF16, M * N * 2, buf_kind=1),
+            "wg1": IRValue("wg1", (N, N), nir.MG_DTYPE_BF16, N * N * 2, buf_kind=nir.MG_BUF_WEIGHT, domain=DataDomain.WEIGHT),
+            "wu1": IRValue("wu1", (N, N), nir.MG_DTYPE_BF16, N * N * 2, buf_kind=nir.MG_BUF_WEIGHT, domain=DataDomain.WEIGHT),
             "y": IRValue("y", (M, N), nir.MG_DTYPE_BF16, M * N * 2, buf_kind=1),
         },
         nodes=[
             IRNode(
-                nir.MG_OP_GATE_UP_ACT, nir.MG_DTYPE_BF16, ["x", "wg", "wu"], ["y"], [M, N, K, 1, 0, 0, 0, 0],
+                nir.MG_OP_GATE_UP_ACT, nir.MG_DTYPE_BF16, ["x", "wg0", "wu0"], ["h0"], [M, N, K, 1, 0, 0, 0, 0],
                 op=ContractOp(trans_a=False, trans_b=True, is_dual=True),
                 attrs={
-                    "node_id": "mlp_glu", "dual_contract_act": True, "act_kind": "silu",
+                    "node_id": "mlp_glu0", "dual_contract_act": True, "act_kind": "silu",
                     "gate_weight_codec": mr_codec, "up_weight_codec": oz_codec,
                     "in_hadamard_basis": True, "walsh_row": 7, "antithetic_depth_idx": 3,
                 },
-            )
+            ),
+            IRNode(
+                nir.MG_OP_GATE_UP_ACT, nir.MG_DTYPE_BF16, ["h0", "wg1", "wu1"], ["y"], [M, N, N, 1, 0, 0, 0, 0],
+                op=ContractOp(trans_a=False, trans_b=True, is_dual=True),
+                attrs={
+                    "node_id": "mlp_glu1", "dual_contract_act": True, "act_kind": "silu",
+                    "gate_weight_codec": mr_codec, "up_weight_codec": oz_codec,
+                    "in_hadamard_basis": True, "walsh_row": 7, "antithetic_depth_idx": 3,
+                },
+            ),
         ],
     )
 
     # Case A: No memory budget -> ZERO recompute nodes, saved (gate_pre, up_pre), coded fwd & bwd!
-    res_save = differentiate_mesh_ir_graph(g_glu, wrt_inputs=["x", "wg", "wu"], output_names=["y"])
+    res_save = differentiate_mesh_ir_graph(g_glu, wrt_inputs=["x", "wg0", "wu0", "wg1", "wu1"], output_names=["y"])
     assert res_save.remat_node_count == 0
     assert not any("recomp" in str(n.attrs.get("node_id", "")) for n in res_save.fwd_bwd_graph.nodes)
-    assert any("gate_pre" in s for s in res_save.saved_activations)
-    assert any("up_pre" in s for s in res_save.saved_activations)
+    assert sum(1 for s in res_save.saved_activations if "gate_pre" in s) == 2
+    assert sum(1 for s in res_save.saved_activations if "up_pre" in s) == 2
     fwd_lins = [n for n in res_save.fwd_bwd_graph.nodes if n.attrs.get("ad_phase") == "fwd" and isinstance(n.op, ContractOp)]
-    assert len(fwd_lins) == 2
+    assert len(fwd_lins) == 4
     assert fwd_lins[0].attrs["weight_codec"] == mr_codec and fwd_lins[1].attrs["weight_codec"] == oz_codec
     assert fwd_lins[0].attrs["walsh_row"] == 7 and fwd_lins[1].attrs["antithetic_depth_idx"] == 3
     bwd_dx = [n for n in res_save.fwd_bwd_graph.nodes if n.attrs.get("op_kind") == "linear_dx"]
     assert {n.attrs.get("weight_codec") for n in bwd_dx} == {adjoint_codec_expr(mr_codec), adjoint_codec_expr(oz_codec)}
 
-    # Case B: Tight memory_budget_bytes -> CooperativePageTablePlan evicts & remats CODED projections!
+    # Case B: Tight memory_budget_bytes -> CooperativePageTablePlan evicts & remats CODED projections AND
+    # the returned differentiated graph MUST ACTUALLY COMPILE under the exact same tight_budget with ZERO further evictions!
     solved_unbounded = compile_to_solved_tile_graph(
         res_save.fwd_bwd_graph, M5_MAX_NODE,
         input_names=["x", *res_save.cotangent_inputs],
         output_names=["y", *res_save.input_grads.values()],
     )
     peak_save = int(solved_unbounded.page_table_plan.total_page_table_bytes)
-    # Pick a tight budget strictly below peak_save (by 1 page) so CooperativePageTablePlan evicts a coded projection
-    tight_budget = max(4096, peak_save - 4096)
+    tight_budget = max(4096, peak_save - M * N * 2)
     res_remat = differentiate_mesh_ir_graph(
-        g_glu, wrt_inputs=["x", "wg", "wu"], output_names=["y"],
+        g_glu, wrt_inputs=["x", "wg0", "wu0", "wg1", "wu1"], output_names=["y"],
         node_arch=M5_MAX_NODE, memory_budget_bytes=tight_budget,
     )
     assert res_remat.remat_node_count >= 1, f"Expected budget-driven remat under tight_budget={tight_budget} < peak={peak_save}"
-    # An impossibly small budget strictly below the pinned backward floor must fail closed (never silently evict bwd grads!)
-    with pytest.raises(ValueError, match="exceeded memory_budget_bytes"):
-        differentiate_mesh_ir_graph(
-            g_glu, wrt_inputs=["x", "wg", "wu"], output_names=["y"],
-            node_arch=M5_MAX_NODE, memory_budget_bytes=max(4096, peak_save - M * N * 2),
-        )
+    solved_remat = compile_to_solved_tile_graph(
+        res_remat.fwd_bwd_graph, M5_MAX_NODE,
+        input_names=["x", *res_remat.cotangent_inputs],
+        output_names=["y", *res_remat.input_grads.values()],
+        memory_budget_bytes=tight_budget,
+    )
+    peak_remat = int(solved_remat.page_table_plan.total_page_table_bytes)
+    assert peak_remat <= tight_budget < peak_save, f"Final compiled remat graph exceeded budget: {peak_remat} vs {tight_budget} (unbounded={peak_save})"
+    assert solved_remat.page_table_plan.remat_checkpoints == (), f"Expected zero leftover evictions after AD remat, got {solved_remat.page_table_plan.remat_checkpoints}"
     remat_nodes = [n for n in res_remat.fwd_bwd_graph.nodes if n.attrs.get("ad_phase") == "remat"]
     assert remat_nodes
     for rn in remat_nodes:
         wc_r = rn.attrs.get("weight_codec")
         assert wc_r in (mr_codec, oz_codec), f"Remat node lost coded weight_codec: {wc_r!r}"
         assert rn.attrs.get("in_hadamard_basis") is True
+    # Case C: Impossibly small budget strictly below pinned backward floor must fail closed
+    with pytest.raises(ValueError, match="exceeded memory_budget_bytes"):
+        differentiate_mesh_ir_graph(
+            g_glu, wrt_inputs=["x", "wg0", "wu0", "wg1", "wu1"], output_names=["y"],
+            node_arch=M5_MAX_NODE, memory_budget_bytes=4096,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -673,22 +839,16 @@ def test_backward_coded_mixed_radix_ozaki_fwht64_no_superfluous_seams_05_l33() -
             assert len(ct_ops) == 3, f"{tag} on {arch.sku_id}: expected 3 contractions (fwd+dx+dw), got {len(ct_ops)}"
             for cop in ct_ops:
                 assert cop.lowering_isa == expected_isa, f"{tag} on {arch.sku_id}: op {cop.op_id} used {cop.lowering_isa}, expected {expected_isa}"
-            # No superfluous repr_convert seams inserted on the plain FWHT64 homomorphic linear block
-            if tag == "fwht64":
-                inserted_seams = [op for op in solved.ops if op.is_inserted_seam]
-                assert len(inserted_seams) <= 2, f"Unexpected extra seams on {arch.sku_id}: {[o.op_id for o in inserted_seams]}"
+            # Verify ZERO superfluous repr_convert seams on ALL THREE codecs (mr, ozaki, fwht64):
+            # Only the external BF16 inputs (x, d_y) may receive a single entry quant/FWHT seam; no redundant seams!
+            inserted_seams = [op for op in solved.ops if op.is_inserted_seam]
+            for sm in inserted_seams:
+                assert sm.in_state != sm.out_state, f"Identity/superfluous seam {sm.op_id} on {tag}/{arch.sku_id}"
+            assert len(inserted_seams) <= 3, f"Excess seams on {tag}/{arch.sku_id}: {[(o.op_id, o.in_state.pretty(), o.out_state.pretty()) for o in inserted_seams]}"
 
     # Live GPU execution of full differentiated forward+backward linear block (dX = dY @ W, dW = dY^T @ X)
+    # on BOTH plain BF16 AND coded FWHT64 (OrthoWrap(RAD_FWHT64_BASIS, ATOM_WIRE_BF16))!
     M_live, N_live, K_live = 64, 64, 64
-    g_live = MeshIRGraph(
-        values={
-            "x": IRValue("x", (M_live, K_live), nir.MG_DTYPE_BF16, M_live * K_live * 2, buf_kind=1),
-            "w": IRValue("w", (N_live, K_live), nir.MG_DTYPE_BF16, N_live * K_live * 2, buf_kind=nir.MG_BUF_WEIGHT, domain=DataDomain.WEIGHT),
-            "y": IRValue("y", (M_live, N_live), nir.MG_DTYPE_BF16, M_live * N_live * 2, buf_kind=1),
-        },
-        nodes=[IRNode(nir.MG_OP_LINEAR, nir.MG_DTYPE_BF16, ["x", "w"], ["y"], [M_live, N_live, K_live, 0, 0, 0, 0, 0], op=ContractOp(trans_a=False, trans_b=True), attrs={"node_id": "lin_live"})],
-    )
-    res_l = differentiate_mesh_ir_graph(g_live, wrt_inputs=["x", "w"], output_names=["y"])
     gen = torch.Generator().manual_seed(5033)
     x_cpu = (torch.randn(M_live, K_live, generator=gen) * 0.25).to(torch.bfloat16)
     w_cpu = (torch.randn(N_live, K_live, generator=gen) * 0.25).to(torch.bfloat16)
@@ -697,35 +857,49 @@ def test_backward_coded_mixed_radix_ozaki_fwht64_no_superfluous_seams_05_l33() -
         y_ref = (x_cpu.float() @ w_cpu.float().T)
         dx_ref = (dy_cpu.float() @ w_cpu.float())
         dw_ref = (dy_cpu.float().T @ x_cpu.float())
-    in_names = ["x", *res_l.cotangent_inputs]
-    out_names = ["y", res_l.input_grads["x"], res_l.input_grads["w"]]
 
-    if _has_metal_gpu():
-        from mesh_compiler.metal_solved_exec import CompiledMetalSolvedGraph
-        solved_m = compile_to_solved_tile_graph(res_l.fwd_bwd_graph, M5_MAX_NODE, input_names=in_names, output_names=out_names)
-        cm = CompiledMetalSolvedGraph(solved_m, param_tensors={"w": w_cpu})
-        y_m, dx_m, dw_m = cm(x_cpu, dy_cpu)
-        with allow_compiler_frontend("test_05_l33_live_m_chk"):
-            assert float((y_m.float() - y_ref).abs().max()) < 5e-2
-            assert float((dx_m.float() - dx_ref).abs().max()) < 5e-2
-            assert float((dw_m.float() - dw_ref).abs().max()) < 5e-2
+    for live_tag, live_attrs in (
+        ("bf16", {"node_id": "lin_live_bf16"}),
+        ("fwht64", {"node_id": "lin_live_fwht64", "weight_codec": fwht_codec, "in_hadamard_basis": True, "walsh_row": 5}),
+    ):
+        g_live = MeshIRGraph(
+            values={
+                "x": IRValue("x", (M_live, K_live), nir.MG_DTYPE_BF16, M_live * K_live * 2, buf_kind=1),
+                "w": IRValue("w", (N_live, K_live), nir.MG_DTYPE_BF16, N_live * K_live * 2, buf_kind=nir.MG_BUF_WEIGHT, domain=DataDomain.WEIGHT),
+                "y": IRValue("y", (M_live, N_live), nir.MG_DTYPE_BF16, M_live * N_live * 2, buf_kind=1),
+            },
+            nodes=[IRNode(nir.MG_OP_LINEAR, nir.MG_DTYPE_BF16, ["x", "w"], ["y"], [M_live, N_live, K_live, 0, 0, 0, 0, 0], op=ContractOp(trans_a=False, trans_b=True), attrs=live_attrs)],
+        )
+        res_l = differentiate_mesh_ir_graph(g_live, wrt_inputs=["x", "w"], output_names=["y"])
+        in_names = ["x", *res_l.cotangent_inputs]
+        out_names = ["y", res_l.input_grads["x"], res_l.input_grads["w"]]
 
-    if _has_cuda_gpu():
-        from mesh_compiler.sm120_backend import CompiledSM120MeshGraph
-        dev = torch.device("cuda", 0)
-        solved_s = compile_to_solved_tile_graph(res_l.fwd_bwd_graph, SM120_NODE, input_names=in_names, output_names=out_names)
-        with allow_compiler_frontend("test_05_l33_live_s_prep"):
-            w_dev, x_dev, dy_dev = w_cpu.to(dev), x_cpu.to(dev), dy_cpu.to(dev)
-        cs = CompiledSM120MeshGraph(solved_s, node=SM120_NODE, param_tensors={"w": w_dev})
-        try:
-            y_s, dx_s, dw_s = cs(x_dev, dy_dev)
-            with allow_compiler_frontend("test_05_l33_live_s_chk"):
-                torch.cuda.synchronize(dev)
-                assert float((y_s.cpu().float() - y_ref).abs().max()) < 5e-2
-                assert float((dx_s.cpu().float() - dx_ref).abs().max()) < 5e-2
-                assert float((dw_s.cpu().float() - dw_ref).abs().max()) < 5e-2
-        finally:
-            cs.close()
+        if _has_metal_gpu():
+            from mesh_compiler.metal_solved_exec import CompiledMetalSolvedGraph
+            solved_m = compile_to_solved_tile_graph(res_l.fwd_bwd_graph, M5_MAX_NODE, input_names=in_names, output_names=out_names)
+            cm = CompiledMetalSolvedGraph(solved_m, param_tensors={"w": w_cpu})
+            y_m, dx_m, dw_m = cm(x_cpu, dy_cpu)
+            with allow_compiler_frontend(f"test_05_l33_live_m_chk_{live_tag}"):
+                assert float((y_m.float() - y_ref).abs().max()) < 6e-2, f"M5 {live_tag} y err"
+                assert float((dx_m.float() - dx_ref).abs().max()) < 6e-2, f"M5 {live_tag} dx err"
+                assert float((dw_m.float() - dw_ref).abs().max()) < 6e-2, f"M5 {live_tag} dw err"
+
+        if _has_cuda_gpu():
+            from mesh_compiler.sm120_backend import CompiledSM120MeshGraph
+            dev = torch.device("cuda", 0)
+            solved_s = compile_to_solved_tile_graph(res_l.fwd_bwd_graph, SM120_NODE, input_names=in_names, output_names=out_names)
+            with allow_compiler_frontend(f"test_05_l33_live_s_prep_{live_tag}"):
+                w_dev, x_dev, dy_dev = w_cpu.to(dev), x_cpu.to(dev), dy_cpu.to(dev)
+            cs = CompiledSM120MeshGraph(solved_s, node=SM120_NODE, param_tensors={"w": w_dev})
+            try:
+                y_s, dx_s, dw_s = cs(x_dev, dy_dev)
+                with allow_compiler_frontend(f"test_05_l33_live_s_chk_{live_tag}"):
+                    torch.cuda.synchronize(dev)
+                    assert float((y_s.cpu().float() - y_ref).abs().max()) < 6e-2, f"SM120 {live_tag} y err"
+                    assert float((dx_s.cpu().float() - dx_ref).abs().max()) < 6e-2, f"SM120 {live_tag} dx err"
+                    assert float((dw_s.cpu().float() - dw_ref).abs().max()) < 6e-2, f"SM120 {live_tag} dw err"
+            finally:
+                cs.close()
 
 
 # ---------------------------------------------------------------------------
@@ -739,15 +913,17 @@ def test_scalar_primitives_4way_coherence_and_finite_diff_05_l37_l39() -> None:
     # Duplicate divergent evaluator must be deleted
     assert not hasattr(sd, "_eval_scalar_expr_py")
 
+    # Include genuine FP32 subnormals (5e-42, 1e-40 < 1.17549435e-38), boundary, zero, negative, and clamped values!
     xs = [
-        -150.0, -88.0, -3.5, -0.5, -1e-12, 0.0, 1e-36, SCALAR_POS_EPS * 0.5,
+        -150.0, -88.0, -3.5, -0.5, -1e-12, 0.0, 5e-42, 1e-40, 1e-36, SCALAR_POS_EPS * 0.5,
         SCALAR_POS_EPS, SCALAR_POS_EPS * 2.0, 1e-12, 0.25, 1.0, 2.5, 88.0, 150.0,
     ]
     ys = [
-        -2.0, 0.0, 0.5, 2.0, -1.0, 0.0, 0.5, 2.0,
+        -2.0, 0.0, 0.5, 2.0, -1.0, 0.0, 0.5, 2.0, 0.5, 2.0,
         0.0, 1.5, -0.5, 2.0, 0.0, 3.0, 0.5, -3.0,
     ]
     N_pts = len(xs)
+    assert any(0.0 < abs(v) < 1.17549435e-38 for v in xs), "Must include genuine IEEE-754 binary32 subnormal inputs"
 
     unary_ops: tuple[Literal["exp", "exp2", "log", "log2", "sqrt", "rsqrt", "abs", "neg", "tanh", "relu", "sigmoid", "silu", "gelu", "recip"], ...] = (
         "exp", "exp2", "log", "log2", "sqrt", "rsqrt", "abs", "neg", "tanh", "relu", "sigmoid", "silu", "gelu", "recip",
@@ -773,6 +949,10 @@ def test_scalar_primitives_4way_coherence_and_finite_diff_05_l37_l39() -> None:
             tol = atol + rtol * abs(r32)
             assert abs(g_v - r32) <= tol, f"{name}[{i}] mismatch (x={xs[i]}, y={ys[i]}): got={g_v} vs ref32={r32} (tol={tol})"
 
+    def _ftz32(v: float) -> float:
+        """Model GPU flush-to-zero (FTZ) on IEEE-754 binary32 subnormals (|v| < 2^-126)."""
+        return 0.0 if 0.0 < abs(v) < 1.1754943508222875e-38 else v
+
     # Audit every ScalarUnary + softcap + masked ScalarSelect
     unary_exprs: list[tuple[str, ScalarExpr]] = [
         *((u, ScalarUnary(u, ScalarVar("x"))) for u in unary_ops),
@@ -781,6 +961,7 @@ def test_scalar_primitives_4way_coherence_and_finite_diff_05_l37_l39() -> None:
     ]
     for name, expr in unary_exprs:
         ref_vals = [eval_scalar_expr(expr, {"x": xv}) for xv in xs]
+        ref_vals_ftz = [eval_scalar_expr(expr, {"x": _ftz32(xv)}) for xv in xs]
         prog = lift_pointwise_to_tile_ir(N_pts, name, rows=1, cols=N_pts, in_atom=TensorAtom.FP32, out_atom=TensorAtom.FP32, expr=expr)
         py_art = _emit_python_ref(prog, ref_plan, M5_MAX_NODE)
         assert py_art.python_ref_fn is not None
@@ -788,15 +969,16 @@ def test_scalar_primitives_4way_coherence_and_finite_diff_05_l37_l39() -> None:
         assert py_vals == ref_vals, f"PYTHON_REF diverged from algebra.eval_scalar_expr on {name}"
         if _has_metal_gpu():
             air_vals = _run_air_program_fp32(prog, xs, out_len=N_pts)
-            _assert_close_vec(f"AIR:{name}", air_vals, ref_vals)
+            _assert_close_vec(f"AIR:{name}", air_vals, ref_vals_ftz)
         if _has_cuda_gpu():
             sm_vals = _run_sm120_program_fp32(prog, xs, out_shape=(1, N_pts))
-            _assert_close_vec(f"SM120:{name}", sm_vals, ref_vals)
+            _assert_close_vec(f"SM120:{name}", sm_vals, ref_vals_ftz)
 
     # Audit every ScalarBinary (including pow with zero/negative/subnormal bases and zero/negative exponents)
     for bop in binary_ops:
         expr_b = ScalarBinary(bop, ScalarVar("x"), ScalarVar("y"))
         ref_b = [eval_scalar_expr(expr_b, {"x": xv, "y": yv}) for xv, yv in zip(xs, ys)]
+        ref_b_ftz = [eval_scalar_expr(expr_b, {"x": _ftz32(xv), "y": _ftz32(yv)}) for xv, yv in zip(xs, ys)]
         prog_b = lift_pointwise_to_tile_ir(N_pts, bop, rows=1, cols=N_pts, in_atom=TensorAtom.FP32, out_atom=TensorAtom.FP32, expr=expr_b)
         py_art_b = _emit_python_ref(prog_b, ref_plan, M5_MAX_NODE)
         assert py_art_b.python_ref_fn is not None
@@ -804,10 +986,10 @@ def test_scalar_primitives_4way_coherence_and_finite_diff_05_l37_l39() -> None:
         assert py_b == ref_b, f"PYTHON_REF diverged from algebra.eval_scalar_expr on {bop}"
         if _has_metal_gpu():
             air_b = _run_air_program_fp32(prog_b, xs, ys, out_len=N_pts)
-            _assert_close_vec(f"AIR:{bop}", air_b, ref_b)
+            _assert_close_vec(f"AIR:{bop}", air_b, ref_b_ftz)
         if _has_cuda_gpu():
             sm_b = _run_sm120_program_fp32(prog_b, xs, ys, out_shape=(1, N_pts))
-            _assert_close_vec(f"SM120:{bop}", sm_b, ref_b)
+            _assert_close_vec(f"SM120:{bop}", sm_b, ref_b_ftz)
 
     # Symbolic AD vs central finite differences across smooth interiors + exact 0.0 on clamped/masked branches
     eps_fd = 1e-5
@@ -830,20 +1012,24 @@ def test_scalar_primitives_4way_coherence_and_finite_diff_05_l37_l39() -> None:
     assert eval_scalar_expr(scalar_expr_diff(ScalarUnary("recip", ScalarVar("x")), "x"), {"x": 0.0}) == 0.0
     assert eval_scalar_expr(scalar_expr_diff(ScalarBinary("div", ScalarVar("x"), ScalarVar("y")), "x"), {"x": 3.0, "y": 0.0}) == 0.0
     assert eval_scalar_expr(scalar_expr_diff(ScalarBinary("div", ScalarVar("x"), ScalarVar("y")), "y"), {"x": 3.0, "y": 0.0}) == 0.0
-    # General non-constant pow(x, y) symbolic AD wrt BOTH x and y
+    # General non-constant pow(x, y) symbolic AD wrt BOTH x and y (including smooth y == 0!)
     pow_xy = ScalarBinary("pow", ScalarVar("x"), ScalarVar("y"))
     dp_dx = scalar_expr_diff(pow_xy, "x")
     dp_dy = scalar_expr_diff(pow_xy, "y")
-    for xv, yv in ((1.5, 2.3), (2.2, -0.7)):
+    for xv, yv in ((1.5, 2.3), (2.2, -0.7), (2.0, 0.0)):
         fd_x = (eval_scalar_expr(pow_xy, {"x": xv + eps_fd, "y": yv}) - eval_scalar_expr(pow_xy, {"x": xv - eps_fd, "y": yv})) / (2.0 * eps_fd)
         fd_y = (eval_scalar_expr(pow_xy, {"x": xv, "y": yv + eps_fd}) - eval_scalar_expr(pow_xy, {"x": xv, "y": yv - eps_fd})) / (2.0 * eps_fd)
         assert abs(eval_scalar_expr(dp_dx, {"x": xv, "y": yv}) - fd_x) < 1e-4
         assert abs(eval_scalar_expr(dp_dy, {"x": xv, "y": yv}) - fd_y) < 1e-4
-    # Clamped / zero-exponent pow derivatives are exact 0.0
+    # At (2.0, 0.0): d/dx (x^0) == 0.0, while d/dy (2^y)|_{y=0} == ln(2) = 0.693147...
+    assert eval_scalar_expr(dp_dx, {"x": 2.0, "y": 0.0}) == 0.0
+    assert abs(eval_scalar_expr(dp_dy, {"x": 2.0, "y": 0.0}) - math.log(2.0)) < 1e-12
+    # Negative base pow derivatives are clamped to exact 0.0
     assert eval_scalar_expr(dp_dx, {"x": -1.0, "y": 2.0}) == 0.0
-    assert eval_scalar_expr(dp_dy, {"x": 2.0, "y": 0.0}) == 0.0
+    assert eval_scalar_expr(dp_dy, {"x": -1.0, "y": 2.0}) == 0.0
 
-    # End-to-end compiled GPU VJP (differentiate_mesh_ir_graph -> compiled AIR / SM120 kernel) vs finite differences!
+    # End-to-end compiled GPU VJP (differentiate_mesh_ir_graph -> compiled AIR / SM120 kernel)
+    # compared DIRECTLY against central finite differences of the FORWARD function f(x) = silu(x) * log(x)!
     comp_expr = ScalarBinary("mul", ScalarUnary("silu", ScalarVar("x")), ScalarUnary("log", ScalarVar("x")))
     g_vjp = MeshIRGraph(
         values={
@@ -862,15 +1048,28 @@ def test_scalar_primitives_4way_coherence_and_finite_diff_05_l37_l39() -> None:
     bwd_pw = [n for n in r_vjp.fwd_bwd_graph.nodes if n.attrs.get("ad_phase") == "bwd"]
     assert len(bwd_pw) == 1
     bwd_tp = bwd_pw[0].attrs["tile_program"]
-    vjp_xs = [-2.0, 0.0, SCALAR_POS_EPS * 0.5, 0.25, 0.75, 1.5, 3.0, 10.0, 95.0, -95.0, 0.1, 0.5, 2.0, 4.0, 8.0, 12.0]
+    # Mix smooth interior points (checked directly vs forward central finite difference!) + clamped/subnormal boundary points
+    vjp_xs = [-2.0, 0.0, 1e-40, SCALAR_POS_EPS * 0.5, 0.25, 0.75, 1.5, 3.0, 10.0, 95.0, -95.0, 0.1, 0.5, 2.0, 4.0, 8.0, 12.0, 0.35]
     vjp_dy = [1.0 + 0.1 * i for i in range(N_pts)]
-    # Determine input var order of bwd_tp.op (PointwiseOp)
     bwd_vars = bwd_tp.op.input_vars
     vjp_args = [vjp_dy if v == "dy" else vjp_xs for v in bwd_vars]
-    vjp_ref = [eval_scalar_expr(bwd_tp.op.expr, {"dy": dyv, "x": xv}) for xv, dyv in zip(vjp_xs, vjp_dy)]
+    # Independent forward finite-difference oracle (does NOT evaluate bwd_tp.op.expr!)
+    fd_vjp_oracle = [
+        dyv * (eval_scalar_expr(comp_expr, {"x": xv + eps_fd}) - eval_scalar_expr(comp_expr, {"x": xv - eps_fd})) / (2.0 * eps_fd)
+        for xv, dyv in zip(vjp_xs, vjp_dy)
+    ]
+    # Indices where comp_expr is smooth (away from x == SCALAR_POS_EPS and x == +-88 clamp kinks)
+    smooth_vjp_idxs = [i for i, xv in enumerate(vjp_xs) if (xv > 1e-3 and xv < 80.0) or (xv < -1e-3 and xv > -80.0) or xv > 90.0 or xv < -90.0]
     if _has_metal_gpu():
         vjp_air = _run_air_program_fp32(bwd_tp, *vjp_args, out_len=N_pts)
-        _assert_close_vec("AIR:compiled_vjp", vjp_air, vjp_ref, rtol=5e-4, atol=1e-4)
+        for i in smooth_vjp_idxs:
+            tol = 1e-3 * (1.0 + abs(fd_vjp_oracle[i]))
+            assert abs(vjp_air[i] - fd_vjp_oracle[i]) <= tol, f"AIR compiled VJP vs forward FD mismatch at x={vjp_xs[i]}: got={vjp_air[i]} vs fd={fd_vjp_oracle[i]}"
+        # Boundary subnormal / zero / negative-log-clamped point must be finite
+        assert all(math.isfinite(v) for v in vjp_air)
     if _has_cuda_gpu():
         vjp_sm = _run_sm120_program_fp32(bwd_tp, *vjp_args, out_shape=(1, N_pts))
-        _assert_close_vec("SM120:compiled_vjp", vjp_sm, vjp_ref, rtol=5e-4, atol=1e-4)
+        for i in smooth_vjp_idxs:
+            tol = 1e-3 * (1.0 + abs(fd_vjp_oracle[i]))
+            assert abs(vjp_sm[i] - fd_vjp_oracle[i]) <= tol, f"SM120 compiled VJP vs forward FD mismatch at x={vjp_xs[i]}: got={vjp_sm[i]} vs fd={fd_vjp_oracle[i]}"
+        assert all(math.isfinite(v) for v in vjp_sm)

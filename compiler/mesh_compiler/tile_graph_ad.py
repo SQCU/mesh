@@ -271,10 +271,17 @@ def _adj_transfer_stages(
         rep_ae = b_edges[0]
         st_cir: MonoidCombineIR | None = SUM_COMBINE_IR if ck == "online_softmax" else fwd_cir
         st_mk = rep_ae.monoid_kind
+        stage_rhg = adj_rhg
+        if ck == "online_softmax" and adj_rhg.fold_vertices:
+            sum_law = MonoidSpecLaw.from_combine_ir(SUM_COMBINE_IR)
+            stage_rhg = dc_replace(
+                adj_rhg,
+                fold_vertices=tuple(dc_replace(fv, monoid=sum_law) for fv in adj_rhg.fold_vertices),
+            )
         hom_ok = is_homomorphic_for_monoid(adj_codec, st_cir if st_cir is not None else st_mk, block_scalar_gain=rep_ae.effective_scalar_gain)
         ae_ortho = any(b.is_hadamard for b in unwrap_codec_transforms(adj_codec).ortho_bases)
         ahad = bool(lin and hom_ok and (ae_ortho or rep_ae.src_basis == "had64" or rep_ae.dst_basis == "had64" or bool(a.get("egraph_wire_hadamard_legal", False))))
-        out_stages.append((ack, rep_ae, b_edges, adj_rhg, adj_codec, st_cir, ahad))
+        out_stages.append((ack, rep_ae, b_edges, stage_rhg, adj_codec, st_cir, ahad))
     return tuple(out_stages)
 
 
@@ -711,7 +718,15 @@ class _ReverseModeEmitter:
                 metadata=(*_tp_sh_base.metadata, ("batch", bsz), ("seq_len", lsz), ("d_state", dsz), ("numel", nel_p)),
             )
             self._emit_bwd(IRNode(nir.MG_OP_ELEMENTWISE, yp_v.mg_dtype, [out], [y_prev], [nel_p, nir.MG_EW_COPY, lsz, dsz, bsz, 1, 0, 0], op=IndexMapOp(kind="shift_prev", concat_dim=-2), attrs={"ad_phase": "bwd", "op_kind": "shift_prev", "scan_shift": -1, "seq_len": lsz, "d_state": dsz, "batch": bsz, "node_id": self._nid(f"scan_shift_prev_{out}"), "tile_program": tp_sh}), fwd=nd)
-            self.accum(anm, self._pw([db, y_prev], f"d_{anm}", anm, nir.MG_EW_MUL, "mul", extra={"scan_shift": -1, "reduce_d_to_scalar": bool(is_sc and av and av.shape and int(av.shape[-1]) == 1)}))
+            need_scalar_red = bool(is_sc and dsz > 1 and av is not None and av.shape and int(av.shape[-1]) == 1)
+            if need_scalar_red:
+                da_prod = self._pw([db, y_prev], f"d_{anm}_prod", out, nir.MG_EW_MUL, "mul", extra={"scan_shift": -1})
+                da_red = self.reg(f"d_{anm}", anm, shape=av.shape if av is not None else ((bsz, lsz, 1) if bsz > 1 else (lsz, 1)), dtype=int(nd.mg_dtype))
+                tp_red = tmi.lift_streaming_fold_to_tile_ir(SUM_COMBINE_IR, batch=bsz, m=lsz, k=dsz, atom=_mg_atom(self.values[da_red].mg_dtype), name=f"scan_gain_sum_b{bsz}_l{lsz}_d{dsz}")
+                self._emit_bwd(IRNode(nir.MG_OP_AIR_KERNEL, self.values[da_red].mg_dtype, [da_prod], [da_red], [bsz * lsz, dsz, 0, 0, 0, 0, 0, 0], op=RowFoldOp(combine=SUM_COMBINE_IR, is_bwd=True), attrs={"ad_phase": "bwd", "op_kind": "row_fold_sum", "monoid_kind": "c0_add", "batch": bsz, "seq_len": lsz, "d_state": dsz, "node_id": self._nid(f"scan_gain_sum_{anm}"), "tile_program": tp_red}), fwd=nd)
+                self.accum(anm, da_red)
+            else:
+                self.accum(anm, self._pw([db, y_prev], f"d_{anm}", anm, nir.MG_EW_MUL, "mul", extra={"scan_shift": -1}))
 
     def _vjp_grouped_contraction(self, nd: IRNode, op: ContractOp) -> None:
         """Grouped MoE ragged contraction VJP preserving indirect_domain & expert boundaries."""
@@ -1070,46 +1085,90 @@ def _saved_acts(nodes: Sequence[IRNode], fwd_order: Sequence[str]) -> tuple[str,
     return tuple(nm for nm in fwd_order if nm in bin_)
 
 def _apply_remat(g: MeshIRGraph, arch: NodeArch, fwd_prod: Mapping[str, IRNode], fwd_order: Sequence[str], ext_in: Sequence[str], out_nms: Sequence[str], budget: int) -> tuple[MeshIRGraph, tuple[str, ...], int]:
-    evicted = set(compile_to_solved_tile_graph(g, arch, input_names=list(ext_in), output_names=list(out_nms), memory_budget_bytes=int(budget)).page_table_plan.remat_checkpoints)
-    if not evicted: return g, (), 0
-    nodes, values = [_clone_node(nd) for nd in g.nodes], {k: dc_replace(v) for k, v in g.values.items()}
-    saved, used = set(_saved_acts(nodes, fwd_order)), {str(nd.attrs["node_id"]) for nd in nodes if "node_id" in nd.attrs}
-    rmap: dict[str, str] = {}; rval_nid: dict[str, str] = {}; rvals: list[str] = []
-    idx_of = lambda nid: next((i for i, nd in enumerate(nodes) if str(nd.attrs.get("node_id", "")) == nid), None)
-    def _anc(rv: str, seen: set[str], out: list[str]) -> None:
-        if not (nid := rval_nid.get(rv)) or nid in seen or (i := idx_of(nid)) is None: return
-        seen.add(nid)
-        for inp in nodes[i].inputs:
-            if inp and inp in rval_nid: _anc(inp, seen, out)
-        out.append(nid)
-    for ev in (nm for nm in fwd_order if nm in evicted):
-        pnd = fwd_prod.get(ev)
-        if ev not in saved or ev in rmap or pnd is None or pnd.effects.mutates or pnd.effects.collective is not None or pnd.effects.fence_scope != "NONE": continue
-        p_op = pnd.op
-        if _has_xfer(pnd, isinstance(p_op, TransferOp) and p_op.is_fused_norm) or not tile_op_is_rematerializable(p_op): continue
-        if any(i in evicted and i not in rmap for i in pnd.inputs if i is not None) or (fb := next((i for i, nd in enumerate(nodes) if nd.attrs.get("ad_phase") == "bwd" and ev in nd.inputs), None)) is None: continue
-        rinps, hoist, hseen = [rmap.get(i, i) if i is not None else None for i in pnd.inputs], [], set()
-        for inp in rinps:
-            if inp and inp in rval_nid:
-                ancs: list[str] = []; _anc(inp, set(), ancs)
-                for an in ancs:
-                    if (ai := idx_of(an)) is not None and ai >= fb and an not in hseen: hseen.add(an); hoist.append(an)
-        if hoist:
-            dpos = {o: i for i, nd in reversed(list(enumerate(nodes))) for o in nd.outputs if o}
-            if any((hi := idx_of(hn)) is None or any(i and i not in rval_nid and dpos.get(i, -1) >= fb for i in nodes[hi].inputs) for hn in hoist): continue
-            pulled = [nodes.pop(hi) for hn in hoist if (hi := idx_of(hn)) is not None]
-            fb = next(i for i, nd in enumerate(nodes) if nd.attrs.get("ad_phase") == "bwd" and ev in nd.inputs)
-            for hnd in pulled: nodes.insert(fb, hnd); fb += 1
-        rnm = _uniq(f"{ev}__remat", values); values[rnm] = _make_grad_val(rnm, values.get(ev), is_remat=True)
-        rnid = f"remat_{len(rvals)}_{ev}"
-        while rnid in used: rnid += "_r"
-        used.add(rnid); rnd = _clone_node(pnd, {"ad_phase": "remat", "remat_of": ev, "node_id": rnid})
-        rnd.inputs, rnd.outputs = rinps, [rnm if o == ev else o for o in pnd.outputs]; nodes.insert(fb, rnd)
-        for nd in nodes[fb + 1 :]:
-            if nd.attrs.get("ad_phase") == "bwd": nd.inputs = [rnm if i == ev else i for i in nd.inputs]
-        rmap[ev], rval_nid[rnm] = rnm, rnid; rvals.append(ev)
-    if not rvals: return g, (), 0
-    return g.derive(nodes=nodes, values=values, pass_log=list(g.pass_log) + [f"tile_graph_ad:page_table_remat({len(rvals)})"], pass_name="tile_graph_ad.page_table_remat"), tuple(rvals), len(rvals)
+    def _rewrite_one_set(base_g: MeshIRGraph, evicted: set[str], r_offset: int) -> tuple[MeshIRGraph, list[str]]:
+        nodes, values = [_clone_node(nd) for nd in base_g.nodes], {k: dc_replace(v) for k, v in base_g.values.items()}
+        saved, used = set(_saved_acts(nodes, fwd_order)), {str(nd.attrs["node_id"]) for nd in nodes if "node_id" in nd.attrs}
+        rmap: dict[str, str] = {}; rval_nid: dict[str, str] = {}; rvals: list[str] = []
+        idx_of = lambda nid: next((i for i, nd in enumerate(nodes) if str(nd.attrs.get("node_id", "")) == nid), None)
+        def _anc(rv: str, seen: set[str], out: list[str]) -> None:
+            if not (nid := rval_nid.get(rv)) or nid in seen or (i := idx_of(nid)) is None: return
+            seen.add(nid)
+            for inp in nodes[i].inputs:
+                if inp and inp in rval_nid: _anc(inp, seen, out)
+            out.append(nid)
+        for ev in (nm for nm in fwd_order if nm in evicted):
+            pnd = fwd_prod.get(ev)
+            if ev not in saved or ev in rmap or pnd is None or pnd.effects.mutates or pnd.effects.collective is not None or pnd.effects.fence_scope != "NONE": continue
+            p_op = pnd.op
+            if _has_xfer(pnd, isinstance(p_op, TransferOp) and p_op.is_fused_norm) or not tile_op_is_rematerializable(p_op): continue
+            if any(i in evicted and i not in rmap for i in pnd.inputs if i is not None) or (fb := next((i for i, nd in enumerate(nodes) if nd.attrs.get("ad_phase") == "bwd" and ev in nd.inputs), None)) is None: continue
+            rinps, hoist, hseen = [rmap.get(i, i) if i is not None else None for i in pnd.inputs], [], set()
+            for inp in rinps:
+                if inp and inp in rval_nid:
+                    ancs: list[str] = []; _anc(inp, set(), ancs)
+                    for an in ancs:
+                        if (ai := idx_of(an)) is not None and ai >= fb and an not in hseen: hseen.add(an); hoist.append(an)
+            if hoist:
+                dpos = {o: i for i, nd in reversed(list(enumerate(nodes))) for o in nd.outputs if o}
+                if any((hi := idx_of(hn)) is None or any(i and i not in rval_nid and dpos.get(i, -1) >= fb for i in nodes[hi].inputs) for hn in hoist): continue
+                pulled = [nodes.pop(hi) for hn in hoist if (hi := idx_of(hn)) is not None]
+                fb = next(i for i, nd in enumerate(nodes) if nd.attrs.get("ad_phase") == "bwd" and ev in nd.inputs)
+                for hnd in pulled: nodes.insert(fb, hnd); fb += 1
+            rnm = _uniq(f"{ev}__remat", values); values[rnm] = _make_grad_val(rnm, values.get(ev), is_remat=True)
+            rnid = f"remat_{r_offset + len(rvals)}_{ev}"
+            while rnid in used: rnid += "_r"
+            used.add(rnid); rnd = _clone_node(pnd, {"ad_phase": "remat", "remat_of": ev, "node_id": rnid})
+            rnd.inputs, rnd.outputs = rinps, [rnm if o == ev else o for o in pnd.outputs]; nodes.insert(fb, rnd)
+            for nd in nodes[fb + 1 :]:
+                if nd.attrs.get("ad_phase") == "bwd": nd.inputs = [rnm if i == ev else i for i in nd.inputs]
+            rmap[ev], rval_nid[rnm] = rnm, rnid; rvals.append(ev)
+        if not rvals:
+            return base_g, []
+        return base_g.derive(nodes=nodes, values=values, pass_log=list(base_g.pass_log) + [f"tile_graph_ad:page_table_remat({len(rvals)})"], pass_name="tile_graph_ad.page_table_remat"), rvals
+
+    def _measure_unbounded_peak(mg_p: MeshIRGraph) -> int:
+        return int(compile_to_solved_tile_graph(mg_p, arch, input_names=list(ext_in), output_names=list(out_nms)).page_table_plan.total_page_table_bytes)
+
+    cur_g = g
+    cur_peak = _measure_unbounded_peak(cur_g)
+    if cur_peak <= int(budget):
+        return g, (), 0
+    all_rvals: list[str] = []
+    pinned_unhelpful: set[str] = set()
+    for _round in range(max(1, 2 * len(fwd_order) + 2)):
+        probe_g = cur_g.derive(metadata={**cur_g.metadata, "ad_remat_pinned": tuple(sorted(pinned_unhelpful))}, pass_name="tile_graph_ad.remat_probe") if pinned_unhelpful else cur_g
+        pt_chk = compile_to_solved_tile_graph(probe_g, arch, input_names=list(ext_in), output_names=list(out_nms), memory_budget_bytes=int(budget)).page_table_plan
+        evicted = list(pt_chk.remat_checkpoints)
+        if not evicted:
+            break
+        # Try evicting one candidate at a time (longest-lived / earliest-defined first) and accept ONLY rewrites that strictly reduce actual compiled peak!
+        accepted = False
+        for cand in sorted(evicted, key=lambda nm: (fwd_order.index(nm) if nm in fwd_order else len(fwd_order))):
+            cand_g, cand_rvals = _rewrite_one_set(cur_g, {cand}, len(all_rvals))
+            if not cand_rvals:
+                pinned_unhelpful.add(cand)
+                continue
+            cand_peak = _measure_unbounded_peak(cand_g)
+            if cand_peak < cur_peak:
+                cur_g, cur_peak = cand_g, cand_peak
+                all_rvals.extend(cand_rvals)
+                accepted = True
+                break
+            pinned_unhelpful.add(cand)
+        if cur_peak <= int(budget):
+            break
+        if not accepted:
+            # All suggested candidates were pinned as unhelpful; next iteration asks page table for fresh victims or raises fail-closed ValueError.
+            continue
+    # Final fail-closed verification: the returned graph MUST compile cleanly under memory_budget_bytes with zero leftover evictions!
+    final_pt = compile_to_solved_tile_graph(cur_g, arch, input_names=list(ext_in), output_names=list(out_nms), memory_budget_bytes=int(budget)).page_table_plan
+    if int(final_pt.total_page_table_bytes) > int(budget) or final_pt.remat_checkpoints:
+        raise ValueError(
+            f"SolvedTileGraph page table exceeded memory_budget_bytes "
+            f"({final_pt.total_page_table_bytes} > {int(budget)}) after AD rematerialization"
+        )
+    if not all_rvals: return g, (), 0
+    return cur_g, tuple(all_rvals), len(all_rvals)
 
 def _decompose_dual_gate_up_act_fwd(nodes: list[IRNode], values: dict[str, IRValue], used_ids: set[str]) -> list[IRNode]:
     """Decompose differentiable dual ``gate_up_act`` forward nodes into saveable coded

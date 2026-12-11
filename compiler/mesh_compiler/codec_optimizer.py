@@ -1956,8 +1956,17 @@ def pack_weights_for_solved_graph(
                 if did_fwht: fwht_edges.append(ename)
             else:
                 if is_had and nel > 0:
+                    # Check whether all consumer contractions read this weight untransposed (trans_b=False, e.g. linear_dx = dY @ W).
+                    # For trans_b=False, the contracted axis is axis 0 of W (not axis -1) and MUST match the consumer's A-input orthogonal basis!
+                    w_consumers = [op for op in solved.ops if ename in op.in_edges[1:] and op.tile_program is not None and op.tile_program.has_contraction]
+                    all_tb_false = bool(w_consumers) and all(
+                        not bool(dict(op.tile_program.metadata).get("trans_b", True))
+                        for op in w_consumers if op.tile_program is not None
+                    )
                     in_ob_pairs: list[tuple[OrthoBasis, bool]] = []
-                    if cexpr is not None:
+                    if all_tb_false and isinstance(w_consumers[0].in_state.basis, Fwht64Basis):
+                        in_ob_pairs = [w_consumers[0].in_state.basis.to_ortho_basis()]
+                    elif cexpr is not None:
                         cur_ce: Any = cexpr
                         while isinstance(cur_ce, (ca.OrthoWrap, ca.DiagonalGauge)):
                             if isinstance(cur_ce, ca.OrthoWrap) and cur_ce.basis.kind in (OrthoKind.PLAIN_FWHT, OrthoKind.RADEMACHER_FWHT) and int(cur_ce.basis.block_size) == 64:
@@ -1967,11 +1976,17 @@ def pack_weights_for_solved_graph(
                         in_ob_pairs = [st.basis.to_ortho_basis()]
                     if in_ob_pairs:
                         ww_f = w_raw.float()
-                        for b_in, b_tr in in_ob_pairs:
-                            ww_f = _apply_ortho_torch(ww_f, b_in, inverse=b_tr)
+                        if all_tb_false and ww_f.ndim == 2:
+                            ww_t = ww_f.transpose(0, 1).contiguous()
+                            for b_in, b_tr in in_ob_pairs:
+                                ww_t = _apply_ortho_torch(ww_t, b_in, inverse=b_tr)
+                            ww_f = ww_t.transpose(0, 1).contiguous()
+                        else:
+                            for b_in, b_tr in in_ob_pairs:
+                                ww_f = _apply_ortho_torch(ww_f, b_in, inverse=b_tr)
                         ww, did_fwht = ww_f.to(w_raw.dtype).contiguous(), True
                     else:
-                        ww, did_fwht = (absorb_fwht64_into_linear_weight(w_raw, side="in") if w_raw.ndim >= 2 else fwht64_blocks(w_raw, dim=-1)), True
+                        ww, did_fwht = (absorb_fwht64_into_linear_weight(w_raw, side="out" if all_tb_false else "in") if w_raw.ndim >= 2 else fwht64_blocks(w_raw, dim=-1)), True
                 else:
                     ww, did_fwht = w_raw, bool(out_had_basis is not None)
                 if did_fwht: fwht_edges.append(ename)
