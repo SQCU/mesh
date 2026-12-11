@@ -460,16 +460,18 @@ class MetalPendingCommandBuffer:
     def _read_timing(self) -> _MetalStepTiming:
         timing = _MetalStepTiming()
         if self._native_lib is not None and self._native_graph:
-            stale = self._native_lib.mesh_metal_graph_seq_timing(
+            self._native_lib.mesh_metal_graph_seq_timing(
                 self._native_graph, self._native_slot, self._native_seq, ctypes.byref(timing),
             )
-            if stale:
-                return timing
         if self._cmd_buf:
             rt = self._rt
             start = rt.msg_double(self._cmd_buf, rt.sel(b"GPUStartTime"))
             end = rt.msg_double(self._cmd_buf, rt.sel(b"GPUEndTime"))
-            timing.gpu_us = (end - start) * 1e6 if end > start > 0.0 else 0.0
+            if end > start > 0.0:
+                timing.gpu_us = (end - start) * 1e6
+                timing.source = 3
+            else:
+                timing.gpu_us = 0.0
         elif math.isnan(timing.gpu_us):
             timing.gpu_us = 0.0
         return timing
