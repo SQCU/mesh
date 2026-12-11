@@ -1190,7 +1190,10 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                 pt = self.param_tensors[nm]; td = pt if (pt.device == device and pt.is_contiguous()) else pt.detach().to(device=device).contiguous()
                 self._device_params.append((sid, td, int(td.data_ptr()))); self._io_ptrs_buf[sid] = int(td.data_ptr())
             if self._shared_pt_slot >= 0:
-                if self.shared_page_table_buf is None: self.shared_page_table_buf = torch.zeros((int(self.slot_bytes[self._shared_pt_slot]),), dtype=torch.uint8, device=device)
+                if self.shared_page_table_buf is None:
+                    self.shared_page_table_buf = torch.zeros((int(self.slot_bytes[self._shared_pt_slot]),), dtype=torch.uint8, device=device)
+                    if self.world_size > 1:
+                        torch.cuda.synchronize(device)
                 self._io_ptrs_buf[self._shared_pt_slot] = int(self.shared_page_table_buf.data_ptr())
             for pr_k, psid in getattr(self, "_peer_ipc_io_slots", {}).items():
                 p_ptr = getattr(self, "_peer_dev_ptrs_by_rank", {}).get(pr_k, 0)
@@ -1285,10 +1288,11 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
 
     def replay_captured(self, stream_ptr: int | None = None, *, n_reps: int = 1) -> Any:
         assert self._lib is not None and self._handle != 0 and self._device is not None
-        st_vp = ctypes.c_void_p(_current_cuda_stream_ptr(self._device) if stream_ptr is None else int(stream_ptr))
-        run_fn, h_vp, io_ref, n_io = self._lib.sm120_graph_run, self._handle_vp, self._io_ptrs_ref, self.num_io
-        for _ in range(max(1, int(n_reps))):
-            check_cuda_rc(run_fn(h_vp, io_ref, n_io, st_vp), "sm120_graph_run")
+        with torch.cuda.device(self._device):
+            st_vp = ctypes.c_void_p(_current_cuda_stream_ptr(self._device) if stream_ptr is None else int(stream_ptr))
+            run_fn, h_vp, io_ref, n_io = self._lib.sm120_graph_run, self._handle_vp, self._io_ptrs_ref, self.num_io
+            for _ in range(max(1, int(n_reps))):
+                check_cuda_rc(run_fn(h_vp, io_ref, n_io, st_vp), "sm120_graph_run")
         return self._out_views[0] if len(self._out_views) == 1 else tuple(self._out_views)
 
     def __call__(self, *inputs: torch.Tensor) -> Any:
@@ -1297,11 +1301,12 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
         if dev.type != "cuda": raise RuntimeError(f"CompiledSM120MeshGraph requires CUDA tensors; got {dev}")
         self._ensure_native_handle(dev); assert self._lib is not None and self._handle != 0
         keep: list[torch.Tensor] = []
-        for i, t in enumerate(inputs):
-            if not t.is_contiguous(): t = t.contiguous(); keep.append(t)
-            self._io_ptrs_buf[i] = int(t.data_ptr())
-        if self._shared_pt_slot >= 0 and self.shared_page_table_buf is not None: self._io_ptrs_buf[self._shared_pt_slot] = int(self.shared_page_table_buf.data_ptr())
-        check_cuda_rc(self._lib.sm120_graph_run(ctypes.c_void_p(self._handle), ctypes.byref(self._io_ptrs_buf), self.num_io, ctypes.c_void_p(_current_cuda_stream_ptr(dev))), "sm120_graph_run")
+        with torch.cuda.device(dev):
+            for i, t in enumerate(inputs):
+                if not t.is_contiguous(): t = t.contiguous(); keep.append(t)
+                self._io_ptrs_buf[i] = int(t.data_ptr())
+            if self._shared_pt_slot >= 0 and self.shared_page_table_buf is not None: self._io_ptrs_buf[self._shared_pt_slot] = int(self.shared_page_table_buf.data_ptr())
+            check_cuda_rc(self._lib.sm120_graph_run(ctypes.c_void_p(self._handle), ctypes.byref(self._io_ptrs_buf), self.num_io, ctypes.c_void_p(_current_cuda_stream_ptr(dev))), "sm120_graph_run")
         _ = keep
         outs = [inputs[sid].view(sh) if (sid < len(self.user_ph_names) and sh) else (inputs[sid] if sid < len(self.user_ph_names) else self._out_views[idx]) for idx, (sid, _nm, sh, _dt) in enumerate(self._io_output_specs)]
         return outs[0] if len(outs) == 1 else tuple(outs)
@@ -1314,18 +1319,19 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
             for args in steps: out = self(*args)
             return out
         dev = steps[0][0].device; self._ensure_native_handle(dev); assert self._lib is not None and self._handle != 0
-        if len(self._step_stage_bufs) != len(self.user_ph_names):
-            self._step_stage_bufs = [torch.empty((max(1, int(self.slot_bytes[i]), t.numel() * t.element_size()),), dtype=torch.uint8, device=dev) for i, t in enumerate(steps[0])]
-        if self._cu_memcpy_dtod_async is None:
-            fn = CudaDriverBinding().lib.cuMemcpyDtoDAsync_v2; fn.argtypes, fn.restype = [ctypes.c_uint64, ctypes.c_uint64, ctypes.c_size_t, ctypes.c_void_p], ctypes.c_int; self._cu_memcpy_dtod_async = fn
-        st_ptr, stage_ptrs = _current_cuda_stream_ptr(dev), [int(b.data_ptr()) for b in self._step_stage_bufs]
-        for i, ptr in enumerate(stage_ptrs): self._io_ptrs_buf[i] = ptr
-        for args in steps:
-            for i, t in enumerate(args):
-                if not t.is_contiguous(): raise RuntimeError("run_steps requires contiguous CUDA tensors")
-                if (rc_cp := self._cu_memcpy_dtod_async(stage_ptrs[i], int(t.data_ptr()), int(t.numel() * t.element_size()), ctypes.c_void_p(st_ptr))) != CUDA_SUCCESS:
-                    raise RuntimeError(f"cuMemcpyDtoDAsync_v2 failed (CUresult={rc_cp})")
-            check_cuda_rc(self._lib.sm120_graph_run(ctypes.c_void_p(self._handle), ctypes.byref(self._io_ptrs_buf), self.num_io, ctypes.c_void_p(st_ptr)), "sm120_graph_run")
+        with torch.cuda.device(dev):
+            if len(self._step_stage_bufs) != len(self.user_ph_names):
+                self._step_stage_bufs = [torch.empty((max(1, int(self.slot_bytes[i]), t.numel() * t.element_size()),), dtype=torch.uint8, device=dev) for i, t in enumerate(steps[0])]
+            if self._cu_memcpy_dtod_async is None:
+                fn = CudaDriverBinding().lib.cuMemcpyDtoDAsync_v2; fn.argtypes, fn.restype = [ctypes.c_uint64, ctypes.c_uint64, ctypes.c_size_t, ctypes.c_void_p], ctypes.c_int; self._cu_memcpy_dtod_async = fn
+            st_ptr, stage_ptrs = _current_cuda_stream_ptr(dev), [int(b.data_ptr()) for b in self._step_stage_bufs]
+            for i, ptr in enumerate(stage_ptrs): self._io_ptrs_buf[i] = ptr
+            for args in steps:
+                for i, t in enumerate(args):
+                    if not t.is_contiguous(): raise RuntimeError("run_steps requires contiguous CUDA tensors")
+                    if (rc_cp := self._cu_memcpy_dtod_async(stage_ptrs[i], int(t.data_ptr()), int(t.numel() * t.element_size()), ctypes.c_void_p(st_ptr))) != CUDA_SUCCESS:
+                        raise RuntimeError(f"cuMemcpyDtoDAsync_v2 failed (CUresult={rc_cp})")
+                check_cuda_rc(self._lib.sm120_graph_run(ctypes.c_void_p(self._handle), ctypes.byref(self._io_ptrs_buf), self.num_io, ctypes.c_void_p(st_ptr)), "sm120_graph_run")
         outs = [self._out_views[idx] for idx in range(len(self._io_output_specs))]
         return outs[0] if len(outs) == 1 else tuple(outs)
 
