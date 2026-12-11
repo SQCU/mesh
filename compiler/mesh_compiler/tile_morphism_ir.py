@@ -1141,8 +1141,7 @@ class CtaTraversalSpec:
         step_src = step_expr if step_expr is not None else "blockIdx.y * g_n + blockIdx.x"
         if len(fibers) <= 1 and not self.fission_m_bounds:
             return [
-                f"    const int32_t {lin_var} = ({step_src}), swz_w = min({sw}, max(1, g_n));",
-                f"    const int32_t grp_sz = g_m * swz_w, grp_id = {lin_var} / grp_sz, rem_cta = {lin_var} % grp_sz;",
+                f"    const int32_t {lin_var} = ({step_src}), swz_w = {sw}, grp_sz = g_m * swz_w, grp_id = {lin_var} / grp_sz, rem_cta = {lin_var} % grp_sz;",
                 f"    const int32_t first_n = grp_id * swz_w, cur_w = min(swz_w, g_n - first_n), bm0 = (rem_cta / cur_w) * {bm}, bn0 = (first_n + (rem_cta % cur_w)) * {bn};",
                 "    const int32_t sigma_ep = 0, sigma_q_grp = 0;",
             ]
@@ -1296,6 +1295,7 @@ def solve_cta_swizzle_traversal(
     quotient_gn: int = 1,
     fission_epochs: int = 1,
     fission_m_bounds: Sequence[tuple[int, int]] = (),
+    wave_tiles: int = 0,
 ) -> CtaTraversalSpec:
     """Solve L2/SLC-optimal CTA swizzle width strictly within each ``(fission_epoch, quotient_group)`` fiber."""
     mt, nt = max(1, int(m_tiles)), max(1, int(n_tiles))
@@ -1310,16 +1310,19 @@ def solve_cta_swizzle_traversal(
     b_col_bytes = max(1.0, float(bn) * float(max(1, k_dim)) * max(0.25, float(elem_bytes_b)))
     a_tile_bytes = max(1.0, float(bm) * float(max(1, k_dim)) * max(0.25, float(elem_bytes_a)))
     usable_l2 = max(65536.0, 0.75 * float(max(65536, int(l2_bytes))))
-    # Balance W columns of B vs fm rows of A in L2/SLC
-    w_raw = int(math.sqrt(max(1.0, (usable_l2 / (a_tile_bytes + b_col_bytes)) * (float(fn) / max(1.0, float(fm))))))
-    w_cap = max(1, min(fn, int(usable_l2 // max(1.0, b_col_bytes * 2.0)) or 1))
-    # Prefer clean powers of 2 within [1, min(fn, fm, 16)] so small-M kernels reuse each B-column across M-rows in L2/SLC
-    target_w = max(1, min(16, fn, fm, w_cap, max(1, w_raw)))
-    sw_w = 1
-    while (sw_w << 1) <= target_w:
-        sw_w <<= 1
-    if sw_w > fn:
-        sw_w = fn
+    # If the entire fiber executes within one parallel GPU wave, cross-wave L2 swizzling has zero reuse benefit.
+    if wave_tiles > 0 and (fm * fn) <= int(wave_tiles):
+        sw_w = 1
+    else:
+        w_raw = int(math.sqrt(max(1.0, (usable_l2 / (a_tile_bytes + b_col_bytes)) * (float(fn) / max(1.0, float(fm))))))
+        w_cap = max(1, min(fn, int(usable_l2 // max(1.0, b_col_bytes * 2.0)) or 1))
+        # Prefer clean powers of 2 within [1, min(fn, 8, w_cap)] so wide-N grids saturate L2/SM waves without starving N-reuse
+        target_w = max(1, min(8, fn, w_cap, max(1, w_raw)))
+        sw_w = 1
+        while (sw_w << 1) <= target_w:
+            sw_w <<= 1
+        if sw_w > fn:
+            sw_w = fn
     ws_bytes = int(round(min(fm, 4) * a_tile_bytes + sw_w * b_col_bytes))
     return CtaTraversalSpec(
         m_tiles=mt, n_tiles=nt, quotient_gm=gm, quotient_gn=gn,

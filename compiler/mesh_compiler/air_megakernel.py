@@ -2034,7 +2034,8 @@ def compile_persistent_megakernel(
                             )
                             mk_slc_b = sum(max(int(die.slc_bytes), int(die.l2_bytes)) for die in node.dies) or (16 * 1024 * 1024)
                             mk_trav = solve_cta_swizzle_traversal(
-                                gx, gy, bm=max(1, tile_sh[0]), bn=max(1, tile_sh[1]), k_dim=max(1, tile_sh[2]), l2_bytes=mk_slc_b,
+                                gx, gy, bm=max(1, tile_sh[0]), bn=max(1, tile_sh[1]), k_dim=max(1, tile_sh[2]),
+                                l2_bytes=mk_slc_b, wave_tiles=int(getattr(node, "total_cus", 0) or 0),
                             )
                         decomp_lines.append(
                             mk_trav.emit_air_invert_sigma(t_glob, tm_out=f"%d{di}_gx", tn_out=f"%d{di}_gy", pfx=f"d{di}_sw")
