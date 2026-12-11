@@ -2420,3 +2420,29 @@ def test_codex_round2_counterexamples_04() -> None:
     smix_2 = compile_to_solved_tile_graph(g_p2p_23, SM120_NODE, input_names=["x"], output_names=["y"], fabric=fab_mix4, world_size=4, rank=2, participants=parts4_mix)
     cmix_2 = CompiledSM120MeshGraph(smix_2, node=SM120_NODE, world_size=4, rank=2, nic_rail_handle=dummy_h)
     assert any(int(d.op_kind) == int(Sm120GraphOpKind.NIC_PUBLISH) and int(d.u[4]) == dummy_h for d in cmix_2.op_descs), f"2->3 RoCE stage must emit NIC_PUBLISH with nic_handle: {[int(d.op_kind) for d in cmix_2.op_descs]}"
+
+    # (L30l) 4-rank broadcast from root=0 on mixed IPC(0<->1)+RoCE(2<->3, 0<->2, 1<->3) fabric:
+    # all 4 ranks agree on identical stage/flow schedule AND every (src -> dst) pair matches transport symmetrically
+    g_bc_mix4 = MeshIRGraph(
+        values={"x": IRValue("x", (1, 8), 2, 32, buf_kind=1), "y": IRValue("y", (1, 8), 2, 32, buf_kind=1)},
+        nodes=[IRNode(kind=MG_OP_ALLREDUCE, mg_dtype=2, inputs=["x"], outputs=["y"], u=[1, 8, 0, 0, 0, 0, 0, 0], attrs={"node_id": "bc_mix4", "collective_kind": "broadcast", "root_rank": 0, "wire_codec": "fp32"}, op=TransferOp(collective_kind="broadcast"))],
+    )
+    bc_cgs = [
+        CompiledSM120MeshGraph(
+            compile_to_solved_tile_graph(g_bc_mix4, SM120_NODE, input_names=["x"], output_names=["y"], fabric=fab_mix4, world_size=4, rank=rk, participants=parts4_mix),
+            node=SM120_NODE, world_size=4, rank=rk, nic_rail_handle=dummy_h,
+        )
+        for rk in range(4)
+    ]
+    sched_sigs = [
+        tuple((st.stage_idx, st.role, tuple((f.src_rank, f.dst_rank) for f in st.flow_slices)) for st in cg.collective_bindings[0].collective_schedule)
+        for cg in bc_cgs
+    ]
+    assert len(set(sched_sigs)) == 1, f"Ranks disagreed on 4-rank broadcast schedule: {sched_sigs}"
+    # Root rank 0 must emit IPC TILE_PUBLISH for 0->1 AND NIC_PUBLISH for 0->2 (and 0->3 via RoCE)
+    r0_kinds = [int(d.op_kind) for d in bc_cgs[0].op_descs]
+    assert SM120_GRAPH_OP_TILE_PUBLISH in r0_kinds and int(Sm120GraphOpKind.NIC_PUBLISH) in r0_kinds, f"Root rank 0 mixed broadcast ops wrong: {r0_kinds}"
+    # Rank 1 receives via IPC TILE_AWAIT_FOLD; Rank 2 & Rank 3 receive via NIC_AWAIT_FOLD matching sender!
+    assert any(int(d.op_kind) == SM120_GRAPH_OP_TILE_AWAIT_FOLD for d in bc_cgs[1].op_descs), f"Rank 1 should await IPC: {[int(d.op_kind) for d in bc_cgs[1].op_descs]}"
+    assert any(int(d.op_kind) == int(Sm120GraphOpKind.NIC_AWAIT_FOLD) and int(d.u[4]) == dummy_h for d in bc_cgs[2].op_descs), f"Rank 2 should await NIC: {[int(d.op_kind) for d in bc_cgs[2].op_descs]}"
+    assert any(int(d.op_kind) == int(Sm120GraphOpKind.NIC_AWAIT_FOLD) and int(d.u[4]) == dummy_h for d in bc_cgs[3].op_descs), f"Rank 3 should await NIC: {[int(d.op_kind) for d in bc_cgs[3].op_descs]}"

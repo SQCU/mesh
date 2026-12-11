@@ -1003,7 +1003,7 @@ def solve_collective_execution_plan(
     def _annotate_stages(sts: tuple[CollectiveStagePlan, ...], base_us: float) -> tuple[tuple[CollectiveStagePlan, ...], float]:
         if not sts: return sts, base_us
         out_l = list(sts)
-        kick_save = float(my_arch.launch_alpha_us) if my_arch is not None else 2.0
+        kick_save = min((float(a.launch_alpha_us) for a in p_arches), default=(float(my_arch.launch_alpha_us) if my_arch is not None else 2.0))
         saved = 0.0
         if producer_fused_stage0 and out_l[0].tx_row_offset == 0 and any(fs.src_rank == my_r for fs in out_l[0].flow_slices):
             out_l[0] = replace(out_l[0], producer_fused=True)
@@ -1011,9 +1011,16 @@ def solve_collective_execution_plan(
             sa, sb = out_l[i], out_l[i + 1]
             sa_rx = any(fs.dst_rank == my_r for fs in sa.flow_slices)
             sb_tx = any(fs.src_rank == my_r for fs in sb.flow_slices)
-            if sa_rx and sb_tx and (not sa.dst_is_final) and sa.row_offset == sb.tx_row_offset and sa.shard_bytes == sb.shard_bytes and sa.wire_codec == sb.wire_codec and sa.shard_pages == sb.tx_pages:
+            can_chain_shape = (not sa.dst_is_final) and sa.row_offset == sb.tx_row_offset and sa.shard_bytes == sb.shard_bytes and sa.wire_codec == sb.wire_codec and sa.shard_pages == sb.tx_pages
+            if sa_rx and sb_tx and can_chain_shape:
                 out_l[i] = replace(sa, chain_to_stage=i + 1)
-                saved += kick_save
+            # Only discount global makespan when chaining is rank-invariant across every stage-(i+1) sender
+            # so all ranks in 0..ws-1 select the exact same collective schedule.
+            if can_chain_shape and sb.flow_slices:
+                rx_set = {int(fs.dst_rank) for fs in sa.flow_slices}
+                tx_set = {int(fs.src_rank) for fs in sb.flow_slices}
+                if tx_set and tx_set.issubset(rx_set):
+                    saved += kick_save
         return tuple(out_l), round(max(0.0, base_us - saved), 4)
     my_arch = None
     def _plan(sts: tuple[CollectiveStagePlan, ...], eu: float, bn: int, sc: int, kind: str) -> CollectiveExecutionPlan:
