@@ -624,15 +624,6 @@ class ErrorCertificate:
             return ErrorCertificate(kl, tot, tier, bits, srcs, (), tot, (), kl_t, corr_f, (), ())
         if independent is True:
             # Explicit independent override: combine bounds in exact canonical sorted-square quadrature.
-            if self.row_rmse_buckets and other.row_rmse_buckets and (self.correlated_rmse or 0.0) == 0.0 and (other.correlated_rmse or 0.0) == 0.0 and not self._indep_sq_terms and not other._indep_sq_terms:
-                b_map: dict[int, float] = {int(r): float(v) for r, v in self.row_rmse_buckets}
-                if set(b_map).isdisjoint(int(r) for r, _ in other.row_rmse_buckets):
-                    for r, v in other.row_rmse_buckets:
-                        b_map[int(r)] = float(v)
-                    b_tup = tuple(sorted(b_map.items()))
-                    r_terms = tuple(sorted((*self._row_terms, *other._row_terms), key=lambda kv: kv[0]))
-                    tot = math.sqrt(math.fsum(v * v for _, v in b_tup))
-                    return ErrorCertificate(kl, tot, tier, bits, srcs, tuple(r for r, _ in b_tup), 0.0, b_tup, kl_t, (), r_terms, ())
             def _sq_terms(c: ErrorCertificate) -> tuple[float, ...]:
                 if c._indep_sq_terms:
                     return c._indep_sq_terms

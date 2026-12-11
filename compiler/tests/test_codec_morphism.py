@@ -1107,10 +1107,19 @@ def test_error_certificate_antithetic_quadrature_and_calibrated_kl_03_l38() -> N
     assert lhs_assoc == rhs_assoc
     assert c_a.compose(c_b) == c_b.compose(c_a)
     assert math.isclose(lhs_assoc.rel_rmse_bound, 1.0 + math.sqrt(2.0), abs_tol=1e-12)
-    # Codex catch: strict full-dataclass associativity across ALL compose modes (None, False, True) on (0.1, 0.2, 0.3)!
-    ea, eb_c, ec = (ErrorCertificate(v, v, WitnessTier.RATE_DISTORTION) for v in (0.1, 0.2, 0.3))
-    for indep_mode in (None, False, True):
-        assert ea.compose(eb_c, independent=indep_mode).compose(ec, independent=indep_mode) == ea.compose(eb_c.compose(ec, independent=indep_mode), independent=indep_mode)
+    # Codex catch: strict full-dataclass associativity & commutativity across ALL modes (None, False, True) & Walsh rows!
+    from itertools import permutations as _perms
+    for row_cfg in (((), (), ()), ((1,), (2,), (2,))):
+        leaves_c = [ErrorCertificate(v, v, WitnessTier.RATE_DISTORTION, walsh_rows=r) for v, r in zip((0.1, 0.2, 0.3), row_cfg)]
+        for indep_mode in (None, False, True):
+            vals_c = {
+                res for pa, pb, pc in _perms(leaves_c)
+                for res in (
+                    pa.compose(pb, independent=indep_mode).compose(pc, independent=indep_mode),
+                    pa.compose(pb.compose(pc, independent=indep_mode), independent=indep_mode),
+                )
+            }
+            assert len(vals_c) == 1, f"Non-associative/non-commutative compose for rows={row_cfg}, mode={indep_mode}: {vals_c}"
 
     # Unrecognized Rademacher sign mask must NOT fabricate a Walsh row ID (conservatively stays correlated).
     from mesh_compiler.graph_lowering_dp import _extract_walsh_rows_for_codec
