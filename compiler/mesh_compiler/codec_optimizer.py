@@ -1028,12 +1028,48 @@ def _pack_streams_recursive(wf: torch.Tensor, expr: CodecExpr, pfx: str, out: di
             hat[:, k0 : k0 + kl] = _pack_streams_recursive(wf[:, k0 : k0 + kl].contiguous(), s_codec, f"{pfx}s{i}_", out, absorb_fwht64=absorb_fwht64, per_row_i8=per_row_i8)
         return hat
     if isinstance(expr, ca.BlockSplitSum):
+        from .codec_micro_ir import _has_inner_ortho
         active = [s for s in expr.strata if s.width > 0]
         if len(active) == 1: return _pack_streams_recursive(wf, active[0].codec, pfx, out, absorb_fwht64=absorb_fwht64, per_row_i8=per_row_i8)
         wb, hat, pos = wf.reshape(n, nb, 64), torch.zeros((n, nb, 64), dtype=wf.dtype, device=wf.device), 0
         for i, bstr in enumerate(active):
-            w_s = int(bstr.width); sub = torch.zeros_like(wb); sub[..., pos : pos + w_s] = wb[..., pos : pos + w_s]
-            hat[..., pos : pos + w_s] = _pack_streams_recursive(sub.reshape(n, k), bstr.codec, f"{pfx}s{i}_", out, absorb_fwht64=absorb_fwht64).reshape(n, nb, 64)[..., pos : pos + w_s]; pos += w_s
+            w_s = int(bstr.width)
+            compact_ok = (0 < w_s < 64) and not _has_inner_ortho(bstr.codec)
+            sub = torch.zeros_like(wb)
+            if compact_ok:
+                sub[..., :w_s] = wb[..., pos : pos + w_s]
+            else:
+                sub[..., pos : pos + w_s] = wb[..., pos : pos + w_s]
+            spfx = f"{pfx}s{i}_"
+            s_out: dict[str, torch.Tensor] = {}
+            rec_sub = _pack_streams_recursive(sub.reshape(n, k), bstr.codec, spfx, s_out, absorb_fwht64=absorb_fwht64, per_row_i8=per_row_i8)
+            hat[..., pos : pos + w_s] = rec_sub.reshape(n, nb, 64)[..., :w_s] if compact_ok else rec_sub.reshape(n, nb, 64)[..., pos : pos + w_s]
+            if not compact_ok:
+                out.update(s_out)
+                pos += w_s
+                continue
+            # Compact every per-block payload & sub-block scale stream from 64 lanes down to exact w_s active lanes (zero 2x inflation).
+            s_micro = lower_codec_expr(bstr.codec, direction="decode", skip_fwht=False)
+            spec_by_nm = {f"{spfx}{sp.name}": sp for sp in s_micro.inputs}
+            for k_nm, t_val in s_out.items():
+                sp_m = spec_by_nm.get(k_nm)
+                if sp_m is not None and sp_m.role in ("payload", "output") and sp_m.block_bytes > 0:
+                    bb64 = int(sp_m.block_bytes)
+                    bb_ws = max(1, (bb64 * w_s + 63) // 64)
+                    raw_u8 = t_val.contiguous().view(torch.uint8)
+                    if int(raw_u8.numel()) == n * nb * bb64:
+                        out[k_nm] = raw_u8.reshape(n, nb, bb64)[..., :bb_ws].contiguous()
+                        continue
+                elif sp_m is not None and sp_m.role == "scale" and sp_m.dtype == "u8" and sp_m.block_bytes in (2, 4):
+                    sub_blk = 16 if sp_m.block_bytes == 4 else 32
+                    n_sub_full = 64 // sub_blk
+                    n_sub_ws = max(1, (w_s + sub_blk - 1) // sub_blk)
+                    raw_u8 = t_val.contiguous().view(torch.uint8)
+                    if int(raw_u8.numel()) == n * nb * n_sub_full:
+                        out[k_nm] = raw_u8.reshape(n, nb, n_sub_full)[..., :n_sub_ws].contiguous()
+                        continue
+                out[k_nm] = t_val
+            pos += w_s
         return hat.reshape(n, k)
     if isinstance(expr, ca.SubspaceSplitSum):
         r = max(1, min(int(expr.rank_r), min(n, k) - 1)) if min(n, k) > 1 else 1

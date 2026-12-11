@@ -99,7 +99,42 @@ _CODOMAIN_TO_HW_OPERAND: dict[str, HwOperand] = {
 }
 _INDEX_DTYPES = frozenset({"i32", "u32", "i64"})
 
+def _iter_codec_children(core: CodecExpr) -> tuple[CodecExpr, ...]:
+    """Return all structural child ``CodecExpr`` nodes of a composite codec."""
+    if isinstance(core, (OrthoWrap, DiagonalGauge)):
+        return (core.inner,)
+    if isinstance(core, SparseOutlierSplit):
+        return (core.bulk, core.outlier)
+    if isinstance(core, BlockSplitSum):
+        active = tuple(s.codec for s in core.strata if int(s.width) > 0)
+        return active if active else tuple(s.codec for s in core.strata)
+    if isinstance(core, SubspaceSplitSum):
+        return (core.complement, core.subspace)
+    if isinstance(core, ResidualCode):
+        return (core.base, core.residual)
+    if isinstance(core, RecurrentCarryCodec):
+        return (core.base, core.carry)
+    if isinstance(core, KVCacheCodec):
+        return (core.hot, core.cold)
+    return ()
+
+
+def _iter_codec_leaves(expr: CodecExpr) -> tuple[CodecExpr, ...]:
+    """Recursively collect every leaf ``CodecExpr`` across arbitrary composite nesting."""
+    out: list[CodecExpr] = []
+    stack: list[CodecExpr] = [expr]
+    while stack:
+        cur = stack.pop()
+        children = _iter_codec_children(cur)
+        if not children:
+            out.append(cur)
+        else:
+            stack.extend(reversed(children))
+    return tuple(out)
+
+
 def _sub_codec(core: CodecExpr, *, widest_stratum: bool = True) -> CodecExpr | None:
+    if isinstance(core, (OrthoWrap, DiagonalGauge)): return core.inner
     if isinstance(core, SparseOutlierSplit): return core.bulk
     if isinstance(core, BlockSplitSum) and core.strata:
         if widest_stratum:
@@ -110,28 +145,44 @@ def _sub_codec(core: CodecExpr, *, widest_stratum: bool = True) -> CodecExpr | N
     if isinstance(core, (ResidualCode, RecurrentCarryCodec)): return core.base
     return core.hot if isinstance(core, KVCacheCodec) else None
 
+
 def _codec_leaf(expr: CodecExpr) -> CodecExpr:
+    """Recursively descend through arbitrary composite nesting to the primary leaf codec."""
     cur = expr.unwrap_transforms().core
-    if (sub := _sub_codec(cur, widest_stratum=True)) is not None: cur = sub.unwrap_transforms().core
-    return cur.bulk.unwrap_transforms().core if isinstance(cur, SparseOutlierSplit) else cur
+    seen = 0
+    while (sub := _sub_codec(cur, widest_stratum=True)) is not None and seen < 64:
+        nxt = sub.unwrap_transforms().core
+        if nxt is cur:
+            break
+        cur = nxt
+        seen += 1
+    return cur
+
 
 def _is_zero_codec_expr(codec: CodecExpr | None, *, is_zero_flag: bool = False) -> bool:
     if is_zero_flag or codec == ATOM_ZERO: return True
     if codec is None: return False
-    core = codec.unwrap_transforms().core
-    return core == ATOM_ZERO or (isinstance(core, CodecAtom) and core.kind == AtomKind.ZERO)
+    leaves = _iter_codec_leaves(codec)
+    return bool(leaves) and all(lf == ATOM_ZERO or (isinstance(lf, CodecAtom) and lf.kind == AtomKind.ZERO) for lf in leaves)
+
 
 def _codec_basis_and_gauge(codec: CodecExpr) -> tuple[OrthoBasis, bool, bool]:
-    unw = codec.unwrap_transforms()
-    bases = list(unw.ortho_bases)
-    unfolded_diag = any(not g.folded_into_norm for g in unw.gauges)
-    core = unw.core
-    if isinstance(core, BlockSplitSum):
-        for st in core.strata: bases.extend(st.codec.unwrap_transforms().ortho_bases)
-    if not isinstance(core, RecurrentCarryCodec) and (sub := _sub_codec(core, widest_stratum=False)) is not None:
-        su = sub.unwrap_transforms()
-        bases.extend(su.ortho_bases)
-        unfolded_diag = unfolded_diag or any(not g.folded_into_norm for g in su.gauges)
+    bases: list[OrthoBasis] = []
+    unfolded_diag = False
+    stack: list[CodecExpr] = [codec]
+    while stack:
+        cur = stack.pop()
+        unw = cur.unwrap_transforms()
+        bases.extend(unw.ortho_bases)
+        if any(not g.folded_into_norm for g in unw.gauges):
+            unfolded_diag = True
+        core = unw.core
+        if isinstance(core, RecurrentCarryCodec):
+            stack.append(core.carry)
+            continue
+        children = _iter_codec_children(core)
+        if children:
+            stack.extend(reversed(children))
     had_basis = next((b for b in bases if b == RAD_FWHT64_BASIS or b.is_hadamard), None)
     return (had_basis or IDENTITY_BASIS), (had_basis is not None), unfolded_diag
 
@@ -200,7 +251,7 @@ def _default_streams_for_codec(
     s_list: list[PhysicalStreamSpec] = [PhysicalStreamSpec("data", ta, "elem", q_max=eff_q)]
     if blk64_scaled or ((not eff_rs) and ta in (TensorAtom.FP8_E4M3, TensorAtom.INT4_SYM, TensorAtom.NVFP4_E2M1)):
         s_list.append(PhysicalStreamSpec("blk64_scale", TensorAtom.FP32, "blk64"))
-    elif eff_rs:
+    if eff_rs:
         s_list.append(PhysicalStreamSpec("row_scale", TensorAtom.FP32, "row"))
     if int(hi_k) > 0:
         s_list.append(PhysicalStreamSpec("hi_data", TensorAtom.BF16, "elem", extent_k=int(hi_k)))
@@ -1725,9 +1776,21 @@ def _compute_edge_nbytes(num_elems: int, state: PhysicalEdgeRepr) -> int:
     if state.index_dtype == "i64": return n * 8
     if state.index_dtype in ("i32", "u32") or state.is_f32: return n * 4
     if state.is_radix_packed: return _align_up_256(n)
-    if state.is_bf16: return n * 2
-    if state.is_fp8 or state.is_i8: return _align_up_256(n + (n // 64) * 4)
-    if state.is_subbyte_4b: return _align_up_256((n + 1) // 2 + (n // 64) * 4)
+    core = state.codec.unwrap_transforms().core
+    if state.is_bf16 and isinstance(core, CodecAtom) and core.kind == AtomKind.BF16:
+        return n * 2
+    from .codec_micro_ir import codec_page_layout
+    if isinstance(core, OzakiCrtCode):
+        # Ozaki data edges carry slice-expanded (total_slices, *shape) i8 payloads; scales live in __row_scale.
+        return _align_up_256(n)
+    lay = codec_page_layout(state.codec)
+    if lay.stream_specs:
+        n_blks = max(1, (n + 63) // 64)
+        total = 0
+        for _nm, _dt, bb, _off, al in lay.stream_specs:
+            a = max(1, int(al))
+            total = ((total + a - 1) // a) * a + n_blks * max(1, int(bb))
+        return _align_up_256(total)
     return max(1, int(math.ceil(float(n) * state.bytes_per_elem)))
 
 
@@ -3189,7 +3252,17 @@ def compile_to_solved_tile_graph(
         if (val := mg.values.get(wn)) is not None and len(ss) == 1 and not w_has_codec.get(wn, False) and _val_is_plain_bf16(val): estate[wn] = next(iter(ss))
 
     final_ops: list[SolvedTileOp] = []; conv_cache: dict[tuple[str, PhysicalEdgeRepr], str] = {}
-    scale_edge_of: dict[str, str] = {}; hi_edge_of: dict[str, str] = {}; seam_ctr = 0
+    sideband_edges_of: dict[str, dict[str, str]] = {}; hi_edge_of: dict[str, str] = {}; seam_ctr = 0
+
+    def _primary_scale_edge(base_edge: str, st: PhysicalEdgeRepr | None = None) -> str | None:
+        sb = sideband_edges_of.get(base_edge)
+        if not sb:
+            return None
+        if st is not None and st.has_row_scale and "row_scale" in sb:
+            return sb["row_scale"]
+        if st is not None and st.has_blk64_scale and "blk64_scale" in sb:
+            return sb["blk64_scale"]
+        return sb.get("row_scale") or sb.get("blk64_scale") or next((v for k, v in sb.items() if "scale" in k), None)
 
     def _packed_shape(sh: tuple[int, ...], el: int, rp_r: int) -> tuple[tuple[int, ...], int]:
         if rp_r <= 1: return sh, el
@@ -3197,14 +3270,16 @@ def compile_to_solved_tile_graph(
         return pk_sh, int(math.prod(max(1, int(d)) for d in pk_sh))
 
     def _register_sideband_streams(base_edge: str, st: PhysicalEdgeRepr, sh: tuple[int, ...], el: int, prod_id: str, pus: float, *, include_hi: bool = True) -> list[str]:
-        """Materialize auxiliary physical stream buffers uniformly from ``PhysicalEdgeRepr.streams``."""
+        """Materialize auxiliary physical stream buffers uniformly from ``PhysicalEdgeRepr.streams`` and ``CodecMicroProgram`` ``BufferSpec``s."""
         extra_outs: list[str] = []
+        sb_map = sideband_edges_of.setdefault(base_edge, {})
         s_rows = max(1, int(math.prod(sh[:-1]))) if len(sh) >= 2 else 1
         s_cols = max(1, int(sh[-1])) if sh else max(1, int(el))
+        n_sblks = max(1, (s_cols + 63) // 64)
         for pstream in st.streams:
             if pstream.role == "row_scale":
                 se = f"{base_edge}__row_scale"
-                scale_edge_of[base_edge] = se
+                sb_map["row_scale"] = se
                 st_core = st.codec.unwrap_transforms().core
                 if isinstance(st_core, OzakiCrtCode):
                     from . import ozaki_cyclotomic as _ozc
@@ -3221,15 +3296,42 @@ def compile_to_solved_tile_graph(
                 extra_outs.append(se)
             elif pstream.role == "blk64_scale":
                 se = f"{base_edge}__blk64_scale"
-                n_sblks = max(1, (s_cols + 63) // 64)
-                scale_edge_of.setdefault(base_edge, se)
+                sb_map["blk64_scale"] = se
                 _reg_edge(se, (s_rows, n_sblks) if len(sh) >= 2 else (max(1, (el + 63) // 64),), s_rows * n_sblks if len(sh) >= 2 else max(1, (el + 63) // 64), STD_F32_STATE, prod_id, pus)
                 extra_outs.append(se)
             elif pstream.role == "hi_data" and include_hi:
                 he = f"{base_edge}__outlier_hi"
+                sb_map["hi_data"] = he
                 hi_edge_of[base_edge] = he
                 _reg_edge(he, sh, el, STD_BF16_STATE, prod_id, pus)
                 extra_outs.append(he)
+        # Derive any additional composite CodecMicroProgram BufferSpec sideband streams (e.g. sparse_idx, sparse_val, global_scale, multi-stratum scales).
+        st_core = st.codec.unwrap_transforms().core
+        if isinstance(st_core, (BlockSplitSum, ResidualCode, SubspaceSplitSum, SparseOutlierSplit, RecurrentCarryCodec, KVCacheCodec)):
+            from .codec_micro_ir import lower_codec_expr
+            try:
+                enc_micro = lower_codec_expr(st.codec, direction="encode", skip_fwht=True)
+            except Exception:
+                enc_micro = None
+            if enc_micro is not None:
+                n_blks_tot = max(1, (int(el) + 63) // 64)
+                for bsp in enc_micro.outputs:
+                    if bsp.role in ("output", "payload", "row_scale") or bsp.is_scalar:
+                        continue
+                    if bsp.role == "scale" and bsp.name == "scale" and "blk64_scale" in sb_map:
+                        continue
+                    sb_key = bsp.name
+                    if sb_key in sb_map:
+                        continue
+                    se_nm = f"{base_edge}__{bsp.name}"
+                    if se_nm in extra_outs:
+                        continue
+                    sb_map[sb_key] = se_nm
+                    eb_sp = 4 if bsp.dtype in ("f32", "u32", "i32") else (2 if bsp.dtype in ("f16", "bf16", "u16") else 1)
+                    sp_el = 1 if bsp.role == "global_scale" else max(1, (n_blks_tot * max(1, int(bsp.block_bytes)) + eb_sp - 1) // eb_sp)
+                    sp_st = STD_F32_STATE if eb_sp == 4 else (STD_BF16_STATE if eb_sp == 2 else PhysicalEdgeRepr.from_codec(ATOM_INT8, row_scaled=False))
+                    _reg_edge(se_nm, (sp_el,), sp_el, sp_st, prod_id, pus)
+                    extra_outs.append(se_nm)
         return extra_outs
 
     def _emit_seam(inp: str, cur_st: PhysicalEdgeRepr, tgt_st: PhysicalEdgeRepr, csh: tuple[int, ...], cel: int, cid: str, ce: str, extra_md: list[tuple[str, Any]], extra_attrs: list[tuple[str, Any]], *, override_us: float | None = None, add_row_scale: bool = False) -> str:
@@ -3297,9 +3399,11 @@ def compile_to_solved_tile_graph(
                 if tgt_st.is_radix_packed: s_md.append(("radix_pack", tgt_st.radix_pack))
                 if tgt_st.q_max < 127: s_md.append(("q_a_max", tgt_st.q_max))
                 s_at: list[tuple[str, Any]] = [("epilogue_ops", _epilogue_ops_for_transition(cur_st, tgt_st)), ("reason", srsn), ("source_edge", inp)]
-                if (se_in := scale_edge_of.get(inp)) is not None:
+                if (se_in := _primary_scale_edge(inp, cur_st)) is not None:
                     s_at.append(("act_scale_edge", se_in))
                     if cur_st.has_row_scale: s_md.append(("src_scale_mode", "per_row"))
+                if (sb_in := sideband_edges_of.get(inp)):
+                    s_at.append(("act_sideband_edges", tuple(sorted(sb_in.items()))))
                 if cur_st.is_bf16 and cur_st.is_identity_basis: hi_edge_of[ce_nm] = inp
                 ce = conv_cache[(inp, tgt_st)] = _emit_seam(inp, cur_st, tgt_st, csh, cel, cid, ce_nm, s_md, s_at, override_us=sus, add_row_scale=True)
             rewired_in.append(ce)
@@ -3312,7 +3416,11 @@ def compile_to_solved_tile_graph(
             ov = mg.values.get(onm)
             eff_edge_st = _infer_external_value_state(ov) if (isinstance(sp.op, IndexMapOp) and ov is not None) else eo
             _reg_edge(onm, pk_sh, pk_el, eff_edge_st, sp.node_id, est_idx[u])
-            if len(eff_edge_st.streams) > 1 and (can_pack_out or isinstance(sp.op, TransferOp)):
+            is_comp_out = isinstance(
+                eff_edge_st.codec.unwrap_transforms().core,
+                (BlockSplitSum, ResidualCode, SubspaceSplitSum, SparseOutlierSplit, RecurrentCarryCodec, KVCacheCodec),
+            )
+            if len(eff_edge_st.streams) > 1 or is_comp_out:
                 out_names_list.extend(_register_sideband_streams(onm, eff_edge_st, osh, oel, sp.node_id, est_idx[u]))
         out_names = tuple(out_names_list)
 
@@ -3340,10 +3448,14 @@ def compile_to_solved_tile_graph(
         if isinstance(sp.op, ContractOp):
             w_row = 0 if op_in_state.is_fwht64 else (int(sp.layer_idx) & 63)
             op_attrs_d.setdefault("walsh_row", w_row); op_attrs_d.setdefault("antithetic_basis", antithetic_fwht64_basis(w_row))
-            if op_in_state.has_row_scale and rewired_in:
+            if rewired_in:
                 a_edge = rewired_in[0]
-                if (se_nm := scale_edge_of.get(a_edge)) is not None: op_attrs_d["act_scale_edge"] = se_nm
-                if (hi_nm := hi_edge_of.get(a_edge) or (orig_act_in if (orig_act_in is not None and orig_act_in != a_edge and estate.get(orig_act_in, STD_BF16_STATE).is_bf16) else None)) is not None: op_attrs_d["act_hi_edge"] = hi_nm
+                if op_in_state.has_row_scale or op_in_state.has_blk64_scale:
+                    if (se_nm := _primary_scale_edge(a_edge, op_in_state)) is not None: op_attrs_d["act_scale_edge"] = se_nm
+                if (sb_a := sideband_edges_of.get(a_edge)):
+                    op_attrs_d["act_sideband_edges"] = tuple(sorted(sb_a.items()))
+                if op_in_state.has_row_scale:
+                    if (hi_nm := hi_edge_of.get(a_edge) or (orig_act_in if (orig_act_in is not None and orig_act_in != a_edge and estate.get(orig_act_in, STD_BF16_STATE).is_bf16) else None)) is not None: op_attrs_d["act_hi_edge"] = hi_nm
         final_ops.append(SolvedTileOp(sp.node_id, sp.op_kind, tp_obj, tuple(rewired_in), out_names, op_in_state, eo, op_isa, op_plan, ep_ops, False, None, None, op_est_us, nd, tuple(sorted((str(k), v) for k, v in op_attrs_d.items())), bilinear_pair=ch.bilinear_pair))
 
     consumed: set[str] = set(); produced: set[str] = set(); fw_step: dict[str, int] = {}; lr_step: dict[str, int] = {}; use_steps_map: dict[str, set[int]] = {}; ref_order: list[str] = []
@@ -3357,7 +3469,11 @@ def compile_to_solved_tile_graph(
         if sid in last_step_by_stream:
             hb_edges.append((last_step_by_stream[sid], si))
         last_step_by_stream[sid] = si
-        for ein in (*op.in_edges, *(e for k in ("act_scale_edge", "act_hi_edge") if isinstance((e := op_ad.get(k)), str) and e in estate)):
+        sb_in_edges = tuple(
+            e for _r, e in (op_ad.get("act_sideband_edges") or ())
+            if isinstance(e, str) and e in estate
+        )
+        for ein in (*op.in_edges, *(e for k in ("act_scale_edge", "act_hi_edge") if isinstance((e := op_ad.get(k)), str) and e in estate), *sb_in_edges):
             if ein not in seen_ref: seen_ref.add(ein); ref_order.append(ein)
             consumed.add(ein); lr_step[ein] = max(lr_step.get(ein, si), si)
             use_steps_map.setdefault(ein, set()).add(si)
