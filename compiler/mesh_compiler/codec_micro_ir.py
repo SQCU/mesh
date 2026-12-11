@@ -203,22 +203,28 @@ class _LowerBuilder:
         """Compact per-block BufferSpec byte counts and tag LoadBitsOp/ScaleApplyOp/QuantEncodeOp/OrthoTransformOp for a w_s-lane BlockSplitSum stratum."""
         from .ozaki_cyclotomic import ozaki_effective_block_size
         oz_scale_bb: dict[str, int] = {}
+        oz_data_bb: dict[str, int] = {}
         for idx in range(op_start, len(self.ops)):
             op = self.ops[idx]
-            if isinstance(op, QuantEncodeOp) and op.atom_kind == "OZAKI_CRT_I8" and op.scale_buf:
+            if isinstance(op, QuantEncodeOp) and op.atom_kind == "OZAKI_CRT_I8":
                 is_cplx = bool(op.ozaki_is_complex and int(op.ozaki_phase_bits) > 1)
                 active_cp = (1 << max(0, int(op.ozaki_phase_bits) - 1)) if is_cplx else 1
-                k_eff = max(1, int(w_s) // active_cp) if is_cplx else int(w_s)
+                k_eff = max(1, (int(w_s) + active_cp - 1) // active_cp) if is_cplx else int(w_s)
                 eff_bk = ozaki_effective_block_size(k_eff, int(op.block_size))
                 n_oz_blks = max(1, k_eff // eff_bk)
                 n_planes = 3 if (bool(op.ozaki_unsigned) and not is_cplx) else 1
-                oz_scale_bb[op.scale_buf] = 4 * n_planes * n_oz_blks
+                if op.scale_buf:
+                    oz_scale_bb[op.scale_buf] = 4 * n_planes * n_oz_blks
+                n_mod = len(op.ozaki_moduli) if op.ozaki_moduli else 3
+                oz_data_bb[op.out_buf] = k_eff * active_cp * n_mod
         for idx in range(spec_start, len(spec_list)):
             sp = spec_list[idx]
             if sp.is_scalar or sp.block_bytes <= 0:
                 continue
             if sp.name in oz_scale_bb:
                 spec_list[idx] = replace(sp, block_bytes=oz_scale_bb[sp.name])
+            elif sp.name in oz_data_bb:
+                spec_list[idx] = replace(sp, block_bytes=oz_data_bb[sp.name])
             elif sp.role in ("payload", "output"):
                 new_bb = max(1, (int(sp.block_bytes) * w_s + 63) // 64)
                 spec_list[idx] = replace(sp, block_bytes=new_bb)
@@ -1809,7 +1815,7 @@ class AirSsaBackend:
             w_eff = w_s if is_compact else 64
             is_cplx = bool(op.ozaki_is_complex and int(op.ozaki_phase_bits) > 1)
             active_cp = (1 << max(0, int(op.ozaki_phase_bits) - 1)) if is_cplx else 1
-            k_eff = max(1, w_eff // active_cp) if is_cplx else w_eff
+            k_eff = max(1, (w_eff + active_cp - 1) // active_cp) if is_cplx else w_eff
             eff_bk = ozaki_effective_block_size(k_eff, int(op.block_size))
             n_oz_blks = max(1, k_eff // eff_bk)
             m_prod, mod_plans = build_ozaki_modulus_plans(moduli, phase_bits=max(1, int(op.ozaki_phase_bits)), active_channels=active_cp, k_dim=eff_bk)
@@ -2733,7 +2739,7 @@ class CudaBackend:
             w_eff = w_s if is_compact else 64
             is_cplx = bool(op.ozaki_is_complex and int(op.ozaki_phase_bits) > 1)
             active_cp = (1 << max(0, int(op.ozaki_phase_bits) - 1)) if is_cplx else 1
-            k_eff = max(1, w_eff // active_cp) if is_cplx else w_eff
+            k_eff = max(1, (w_eff + active_cp - 1) // active_cp) if is_cplx else w_eff
             eff_bk = ozaki_effective_block_size(k_eff, int(op.block_size))
             n_oz_blks = max(1, k_eff // eff_bk)
             m_prod, mod_plans = build_ozaki_modulus_plans(moduli, phase_bits=max(1, int(op.ozaki_phase_bits)), active_channels=active_cp, k_dim=eff_bk)

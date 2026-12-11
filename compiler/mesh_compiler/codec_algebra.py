@@ -797,6 +797,32 @@ class TensorMoments:
             prev_r, prev_e = rk, ev
         return pts[-1][1]
 
+def _stratum_compact_block_bits(expr: CodecExpr, w_s: int) -> float:
+    """Exact packed payload + per-stratum metadata bits for one ``w_s``-lane intra-block ``BlockSplitSum`` stratum."""
+    core = unwrap_codec_transforms(expr).core
+    if isinstance(core, CodecAtom):
+        ak = core.kind
+        if ak is AtomKind.ZERO: return 0.0
+        if ak is AtomKind.FP32: return float(w_s * 32)
+        if ak is AtomKind.BF16: return float(w_s * 16)
+        if ak is AtomKind.INT8: return float(w_s * 8 + 16)
+        if ak is AtomKind.INT6: return float(((w_s * 6 + 7) // 8) * 8 + 16)
+        if ak is AtomKind.INT4: return float(((w_s * 4 + 7) // 8) * 8 + 16)
+        if ak is AtomKind.INT4_ASYM: return float(((w_s * 4 + 7) // 8) * 8 + 32)
+        if ak is AtomKind.FP4_E2M1: return float(((w_s * 4 + 7) // 8) * 8 + ((w_s + 15) // 16) * 8)
+        if ak is AtomKind.FP8_E4M3: return float(w_s * 8 + ((w_s + 31) // 32) * 8)
+        return float(w_s) * core.bpe
+    if isinstance(core, StreamLutCode):
+        pay = ((w_s * int(core.bits_per_index) + 7) // 8) * 8 * int(core.stages)
+        meta = 16 if core.scale_fmt == ScaleFmt.BLK64_FP16 else 0
+        return float(pay + meta)
+    if isinstance(core, OzakiCrtCode):
+        active_cp = int(core.active_phase_channels) if core.is_complex else 1
+        k_ws = max(1, (w_s + active_cp - 1) // active_cp) if core.is_complex else w_s
+        return float(k_ws * active_cp * len(core.moduli) * 8)
+    return float(w_s) * _bpe_of(expr, False)
+
+
 def _bpe_of(expr: CodecExpr, bulk: bool) -> float:
     if isinstance(expr, CodecAtom): return expr.bpe
     if isinstance(expr, (StreamLutCode, LogRangeCode, OzakiCrtCode)): return expr.effective_rate_bpe
@@ -808,7 +834,12 @@ def _bpe_of(expr: CodecExpr, bulk: bool) -> float:
     if isinstance(expr, BlockSplitSum):
         active = [s for s in expr.strata if s.width > 0]
         if not active: return 0.0
-        return _bpe_of(max(active, key=lambda s: s.width).codec, True) if bulk else sum(s.width * _bpe_of(s.codec, False) for s in active) / float(sum(s.width for s in active))
+        if bulk:
+            return _bpe_of(max(active, key=lambda s: s.width).codec, True)
+        tot_w = sum(int(s.width) for s in active)
+        if len(active) > 1 and tot_w <= 64:
+            return sum(_stratum_compact_block_bits(s.codec, int(s.width)) for s in active) / float(tot_w)
+        return sum(s.width * _bpe_of(s.codec, False) for s in active) / float(tot_w)
     if isinstance(expr, SubspaceSplitSum):
         if bulk: return _bpe_of(expr.complement, True)
         if expr.k_total <= 0: return 0.0

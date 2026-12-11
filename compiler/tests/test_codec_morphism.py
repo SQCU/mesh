@@ -240,6 +240,12 @@ def test_recursive_compositional_codec_traversal_03_l17() -> None:
     assert _iter_codec_leaves(cyc_wrap) == ()
     assert _codec_basis_and_gauge(cyc_wrap)[1] is True
 
+    # Codex counterexample: ResidualCode whose `base` cycles to itself and `residual=ATOM_INT8` must select INT8 (not BF16!).
+    cyc_res = ca.ResidualCode(ca.ATOM_ZERO, ca.ATOM_INT8)
+    object.__setattr__(cyc_res, "base", cyc_res)
+    assert _codec_leaf(cyc_res) == ca.ATOM_INT8
+    assert PhysicalEdgeRepr.from_codec(cyc_res).exec_codomain == "i8"
+
 
 def test_multi_role_sideband_streams_no_collision_03_l18() -> None:
     """Verify row_scale, blk64_scale, and prefixed BufferSpec sidebands (incl. dual Ozaki rscale) never collide."""
@@ -361,6 +367,25 @@ def test_multi_role_sideband_streams_no_collision_03_l18() -> None:
     assert in_sp_b == [(0, 0), (slots_seen["h__base_rscale"], 1), (slots_seen["h__res_rscale"], 2)]
     assert out_sp_b == [(1, 3)]
 
+    # Codex counterexample: SM120 emitter requests ("A_nv4_data", "act_sideband", "act_nv4_data") & ("A_nv4_scale", "act_sideband", "act_nv4_scale")!
+    assert "h__s1_data" in solved.edges and "h__s1_scale" in solved.edges
+    assert sb_map["act_nv4_data"] == "h__s1_data" and sb_map["act_nv4_scale"] == "h__s1_scale"
+
+    class _Nv4KSrc:
+        param_names = ("A", "SA", "A_nv4_data", "A_nv4_scale", "O")
+        param_ctypes = ("ptr", "ptr", "ptr", "ptr", "ptr")
+        ptr_bindings = (
+            ("A", "in_edge", "0"),
+            ("SA", "act_sideband", "row_scale"),
+            ("A_nv4_data", "act_sideband", "act_nv4_data"),
+            ("A_nv4_scale", "act_sideband", "act_nv4_scale"),
+            ("O", "out_edge", "0"),
+        )
+
+    nv4_in, nv4_out = sm_graph._bind_stage_ptr_slots(_Nv4KSrc(), cons_op, [0], [1], [], _ensure_slot, slot_bytes_list)
+    assert nv4_in == [(0, 0), (slots_seen["h__row_scale"], 1), (slots_seen["h__s1_data"], 2), (slots_seen["h__s1_scale"], 3)]
+    assert nv4_out == [(1, 4)]
+
 
 def test_compute_edge_nbytes_matches_page_offsets_and_unpacked_floor_03_l19() -> None:
     """Verify _compute_edge_nbytes covers every codec_page_layout (off + rem_blks*bb) AND unpacked codomain floor."""
@@ -384,6 +409,13 @@ def test_compute_edge_nbytes_matches_page_offsets_and_unpacked_floor_03_l19() ->
     max_fp32_res = max(off + bb for _nm, _dt, bb, off, _al in lay_fp32_res.stream_specs)
     assert max_fp32_res >= 4036
     assert _compute_edge_nbytes(64, PhysicalEdgeRepr.from_codec(fp32_res)) >= max_fp32_res
+
+    # Codex counterexample #2: unfolded DiagonalGauge(ATOM_FP32) at 1 element must cover 256B dg_data (not return 4B)!
+    dg_fp32 = ca.DiagonalGauge(ca.ATOM_FP32, alpha=0.5, folded_into_norm=False)
+    lay_dg_fp32 = codec_page_layout(dg_fp32)
+    max_dg_fp32 = max(off + bb for _nm, _dt, bb, off, _al in lay_dg_fp32.stream_specs)
+    assert max_dg_fp32 >= 256
+    assert _compute_edge_nbytes(1, PhysicalEdgeRepr.from_codec(dg_fp32)) >= max_dg_fp32
 
     # For every composite codec and block count, verify allocation covers the exact maximum addressed byte in wire paging.
     codecs = (
@@ -478,6 +510,24 @@ def test_ozaki_crt_forward_encode_live_gpu_real_and_complex_03_l24() -> None:
     gpu_sc_co = torch.tensor(struct.unpack("<1f", pb_co[sm_co["s0_rscale"][2] : sm_co["s0_rscale"][2] + 4]), dtype=torch.float32)
     assert torch.allclose(gpu_sc_co, host_sc_co, rtol=1e-4, atol=1e-4)
     assert int((gpu_sl_co.int() - host_sl_co.int()).abs().max()) == 0
+
+    # 5. Codex counterexample: 5-real-element complex phase_bits=2 Ozaki stratum (not divisible by active_cp=2) preserves 5th element!
+    oz_c_5 = ca.BlockSplitSum(
+        (
+            ca.BlockStratum("oz", 5, ca.OzakiCrtCode(moduli=(241, 233), mantissa_bits=12, phase_bits=2, is_complex=True, unsigned_intra_block=False)),
+            ca.BlockStratum("rest", 59, ca.ATOM_INT8),
+        )
+    )
+    x_5 = x_asym.clone()
+    x_5[4] = -7.5  # strong signal in the 5th element (index 4) so dropping it causes huge diff
+    pb_c5, lay_c5, _ = _run_air_codec_on_metal(oz_c_5, x_5, coherent=True, do_decode=False)
+    _, host_sl_c5, host_sc_c5 = co.pack_ozaki_iii_2d(x_5[:5].reshape(1, 5), oz_c_5.strata[0].codec)  # type: ignore[arg-type]
+    sm_c5 = lay_c5.stream_map()
+    assert sm_c5["s0_data"][1] == 12  # k_eff=3 * active_cp=2 * 2 moduli = 12 bytes
+    gpu_sl_c5 = torch.tensor(list(struct.unpack("<12b", pb_c5[sm_c5["s0_data"][2] : sm_c5["s0_data"][2] + 12])), dtype=torch.int8).reshape(4, 1, 3)
+    gpu_sc_c5 = torch.tensor(struct.unpack("<1f", pb_c5[sm_c5["s0_rscale"][2] : sm_c5["s0_rscale"][2] + 4]), dtype=torch.float32)
+    assert torch.allclose(gpu_sc_c5, host_sc_c5, rtol=1e-4, atol=1e-4)
+    assert int((gpu_sl_c5.int() - host_sl_c5.int()).abs().max()) == 0
 
 
 def test_block_split_sum_compact_packing_and_live_gpu_roundtrip_03_l31() -> None:
@@ -596,6 +646,16 @@ def test_block_split_sum_compact_packing_and_live_gpu_roundtrip_03_l31() -> None
     w_hat_mr, pb_mr = co.dequant_packed_codec_expr(w_intra, mr_child)
     assert torch.isfinite(w_hat_mr).all() and pb_mr > 0
 
+    # 7. Codex counterexample: 6-wide phase-2 complex Ozaki child + 58-wide INT4 on 16x64 must reconstruct (16, 64) cleanly!
+    cplx_oz_child = ca.BlockSplitSum(
+        (
+            ca.BlockStratum("oz", 6, ca.OzakiCrtCode(moduli=(241, 233), mantissa_bits=12, phase_bits=2, is_complex=True, unsigned_intra_block=False)),
+            ca.BlockStratum("lo", 58, ca.ATOM_INT4),
+        )
+    )
+    w_hat_coz, pb_coz = co.dequant_packed_codec_expr(w_intra, cplx_oz_child)
+    assert tuple(w_hat_coz.shape) == (16, 64) and torch.isfinite(w_hat_coz).all() and pb_coz > 0
+
 
 def test_pbt_abi_rate_invariant_across_compositional_trees_03_l32() -> None:
     """Property-based ABI-rate invariant across K=64 (intra-block), K=128, K=256 & inner-OrthoWrap strata."""
@@ -627,6 +687,12 @@ def test_pbt_abi_rate_invariant_across_compositional_trees_03_l32() -> None:
     _, pb_oz_split = co.dequant_packed_codec_expr(w128_oz, oz12_int4_30_34)
     assert (pb_oz_split * 8.0) / float(w128_oz.numel()) <= ca.effective_bpe(oz12_int4_30_34) + 1.5
 
+    # Codex's explicit counterexample #3: sixteen 4-wide INT4 strata on 16x64 (each stratum pays its own 2B FP16 scale -> 8.0 bpe exact)!
+    sixteen_i4 = ca.BlockSplitSum(tuple(ca.BlockStratum(f"s{j}", 4, ca.ATOM_INT4) for j in range(16)))
+    _, pb_16i4 = co.dequant_packed_codec_expr(w64, sixteen_i4)
+    assert math.isclose((pb_16i4 * 8.0) / float(w64.numel()), 8.0, abs_tol=1e-6)
+    assert math.isclose(ca.effective_bpe(sixteen_i4), 8.0, abs_tol=1e-6)
+
     leaf_pool: tuple[ca.CodecExpr, ...] = (
         ca.ATOM_INT8,
         ca.ATOM_INT6,
@@ -642,6 +708,7 @@ def test_pbt_abi_rate_invariant_across_compositional_trees_03_l32() -> None:
     )
     splits_pool: tuple[tuple[int, ...], ...] = (
         (32, 32), (16, 48), (48, 16), (16, 16, 32), (12, 52), (20, 44), (30, 34), (1, 19, 44),
+        (16, 16, 16, 16), (8,) * 8, (4,) * 16,
     )
 
     for k_dim in (64, 128, 256):

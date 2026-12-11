@@ -169,7 +169,7 @@ def _codec_leaf(expr: CodecExpr) -> CodecExpr:
             break
         seen_ids.add(id(nxt))
         cur = nxt
-    if _is_zero_leaf(cur):
+    if _is_zero_leaf(cur) or _iter_codec_children(cur):
         live = next((lf for lf in _iter_codec_leaves(expr) if not _is_zero_leaf(lf)), None)
         if live is not None:
             return live
@@ -1798,10 +1798,12 @@ def _compute_edge_nbytes(num_elems: int, state: PhysicalEdgeRepr) -> int:
     if state.index_dtype == "i64": return n * 8
     if state.index_dtype in ("i32", "u32"): return n * 4
     if state.is_radix_packed: return _align_up_256(n)
-    core = state.codec.unwrap_transforms().core
-    if state.is_f32 and isinstance(core, CodecAtom) and core.kind == AtomKind.FP32:
+    unw = state.codec.unwrap_transforms()
+    core = unw.core
+    has_unfolded_gauge = any(not g.folded_into_norm for g in unw.gauges)
+    if not has_unfolded_gauge and state.is_f32 and isinstance(core, CodecAtom) and core.kind == AtomKind.FP32:
         return n * 4
-    if state.is_bf16 and isinstance(core, CodecAtom) and core.kind == AtomKind.BF16:
+    if not has_unfolded_gauge and state.is_bf16 and isinstance(core, CodecAtom) and core.kind == AtomKind.BF16:
         return n * 2
     from .codec_micro_ir import codec_page_layout
     if isinstance(core, OzakiCrtCode):
@@ -3347,8 +3349,17 @@ def compile_to_solved_tile_graph(
                 for op in enc_micro.ops
                 if isinstance(op, QuantEncodeOp) and op.atom_kind == "OZAKI_CRT_I8" and op.scale_buf
             }
+            nv4_stratum_pfxs: set[str] = set()
+            if isinstance(st_core, BlockSplitSum):
+                active_bs = [s for s in st_core.strata if int(s.width) > 0]
+                if len(active_bs) > 1:
+                    for si_bs, s_bs in enumerate(active_bs):
+                        sc_bs = s_bs.codec.unwrap_transforms().core
+                        if isinstance(sc_bs, CodecAtom) and sc_bs.kind == AtomKind.FP4_E2M1:
+                            nv4_stratum_pfxs.add(f"s{si_bs}_")
             for bsp in enc_micro.outputs:
-                if bsp.role in ("output", "payload") or bsp.is_scalar:
+                is_aux_nv4_data = bsp.role in ("output", "payload") and any(bsp.name == f"{p_nv}data" for p_nv in nv4_stratum_pfxs)
+                if (bsp.role in ("output", "payload") and not is_aux_nv4_data) or bsp.is_scalar:
                     continue
                 if bsp.role == "row_scale" and bsp.name in ("rscale", "row_scale") and "row_scale" in sb_map:
                     continue
@@ -3364,13 +3375,17 @@ def compile_to_solved_tile_graph(
                 eb_sp = 4 if bsp.dtype in ("f32", "u32", "i32") else (2 if bsp.dtype in ("f16", "bf16", "u16") else 1)
                 if bsp.name in oz_scale_ops:
                     oz_op = oz_scale_ops[bsp.name]
-                    k_oz = max(1, s_cols // (1 << max(0, int(oz_op.ozaki_phase_bits) - 1))) if (oz_op.ozaki_is_complex and int(oz_op.ozaki_phase_bits) > 1) else s_cols
+                    k_oz = max(1, (s_cols + (1 << max(0, int(oz_op.ozaki_phase_bits) - 1)) - 1) // (1 << max(0, int(oz_op.ozaki_phase_bits) - 1))) if (oz_op.ozaki_is_complex and int(oz_op.ozaki_phase_bits) > 1) else s_cols
                     sp_el = ozaki_scale_elements(s_rows, k_oz, int(oz_op.block_size), bool(oz_op.ozaki_unsigned and not oz_op.ozaki_is_complex))
                 else:
                     sp_el = 1 if bsp.role == "global_scale" else max(1, (n_blks_2d * max(1, int(bsp.block_bytes)) + eb_sp - 1) // eb_sp)
                 sp_st = STD_F32_STATE if eb_sp == 4 else (STD_BF16_STATE if eb_sp == 2 else PhysicalEdgeRepr.from_codec(ATOM_INT8, row_scaled=False))
                 _reg_edge(se_nm, (sp_el,), sp_el, sp_st, prod_id, pus)
                 extra_outs.append(se_nm)
+                if is_aux_nv4_data and "act_nv4_data" not in sb_map:
+                    sb_map["act_nv4_data"] = se_nm
+                elif any(bsp.name == f"{p_nv}scale" for p_nv in nv4_stratum_pfxs) and "act_nv4_scale" not in sb_map:
+                    sb_map["act_nv4_scale"] = se_nm
         return extra_outs
 
     def _emit_seam(inp: str, cur_st: PhysicalEdgeRepr, tgt_st: PhysicalEdgeRepr, csh: tuple[int, ...], cel: int, cid: str, ce: str, extra_md: list[tuple[str, Any]], extra_attrs: list[tuple[str, Any]], *, override_us: float | None = None, add_row_scale: bool = False) -> str:

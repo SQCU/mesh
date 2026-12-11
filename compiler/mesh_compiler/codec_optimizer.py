@@ -854,17 +854,20 @@ def pack_ozaki_iii_2d(wf: torch.Tensor, expr: ca.OzakiCrtCode) -> tuple[torch.Te
     p_bits = int(expr.phase_bits)
     active_cp = int(expr.phase_channels) if is_cplx else 1
     n_rows = int(wf.shape[0])
+    orig_k = int(wf.shape[-1])
     if is_cplx and wf.is_complex():
-        k_eff = int(wf.shape[-1])
+        k_eff = orig_k
         coords64 = [wf.real.detach().to(torch.float64).contiguous(), wf.imag.detach().to(torch.float64).contiguous()]
         while len(coords64) < active_cp:
             coords64.append(torch.zeros_like(coords64[0]))
-    elif is_cplx and active_cp > 1 and (int(wf.shape[-1]) % active_cp) == 0:
-        k_eff = int(wf.shape[-1]) // active_cp
-        wf_r = wf.detach().to(torch.float64).contiguous().reshape(n_rows, k_eff, active_cp)
+    elif is_cplx and active_cp > 1:
+        k_eff = (orig_k + active_cp - 1) // active_cp
+        pad_k = k_eff * active_cp - orig_k
+        wf_in = torch.nn.functional.pad(wf.detach().to(torch.float64), (0, pad_k)) if pad_k > 0 else wf.detach().to(torch.float64)
+        wf_r = wf_in.contiguous().reshape(n_rows, k_eff, active_cp)
         coords64 = [wf_r[:, :, t].contiguous() for t in range(active_cp)]
     else:
-        k_eff = int(wf.shape[-1])
+        k_eff = orig_k
         coords64 = [wf.detach().to(torch.float64).contiguous()]
     eff_bk = ozaki_effective_block_size(k_eff, int(expr.block_size))
     n_blk = max(1, k_eff // eff_bk)
@@ -886,7 +889,11 @@ def pack_ozaki_iii_2d(wf: torch.Tensor, expr: ca.OzakiCrtCode) -> tuple[torch.Te
                 for t in range(1, active_cp):
                     val = val + q_ints[t] * pl.fwd_ntt_roots[r_idx][t]
                 slices.append((torch.remainder(val + half, mi) - half).to(torch.int8))
-        w_hat = (q_ints[0].reshape(n_rows, n_blk, eff_bk).to(torch.float64) * rscale.unsqueeze(-1)).reshape(n_rows, k_eff).to(torch.float32)
+        if wf.is_complex():
+            w_hat = (q_ints[0].reshape(n_rows, n_blk, eff_bk).to(torch.float64) * rscale.unsqueeze(-1)).reshape(n_rows, k_eff).to(torch.float32)
+        else:
+            rec_coords = [(q_ints[t].reshape(n_rows, n_blk, eff_bk).to(torch.float64) * rscale.unsqueeze(-1)).reshape(n_rows, k_eff) for t in range(active_cp)]
+            w_hat = torch.stack(rec_coords, dim=-1).reshape(n_rows, k_eff * active_cp)[:, :orig_k].to(torch.float32).contiguous()
         rscale_bn = rscale.transpose(0, 1).contiguous()  # [n_blk, N]
         mid_bn = torch.zeros_like(rscale_bn)
         sum_wc_bn = torch.zeros_like(rscale_bn)
@@ -1101,7 +1108,7 @@ def _pack_streams_recursive(wf: torch.Tensor, expr: CodecExpr, pfx: str, out: di
                         n_sl = int(t_val.shape[0])
                         k_blk = int(t_val.shape[2]) // nb
                         active_cp = int(unw_b.core.phase_channels) if unw_b.core.is_complex else 1
-                        k_ws = max(1, (w_s // active_cp) if unw_b.core.is_complex else w_s)
+                        k_ws = max(1, ((w_s + active_cp - 1) // active_cp) if unw_b.core.is_complex else w_s)
                         if int(t_val.shape[1]) != n or int(t_val.shape[2]) != nb * k_blk:
                             raise ValueError(f"BlockSplitSum Ozaki stratum {k_nm!r} unexpected shape {tuple(t_val.shape)}")
                         out[k_nm] = raw_u8.reshape(n_sl, n, nb, k_blk)[..., :k_ws].contiguous()
