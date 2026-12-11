@@ -590,7 +590,7 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
             nic_ptr = _nic_handle_addr(raw_nic_h)
             if raw_nic_h is not None and nic_ptr == 0:
                 raise ValueError(f"SM120 transfer {sop.op_id!r} received null/invalid nic_rail_handle={raw_nic_h!r}")
-        has_any_nic_handle = (nic_ptr != 0) or bool(nic_peer_map)
+        has_any_nic_handle = (nic_ptr != 0) or (nic_peer_map is not None)
         def _nic_u4_for_peer(peer: int) -> int:
             if nic_peer_map is not None:
                 if int(peer) not in nic_peer_map:

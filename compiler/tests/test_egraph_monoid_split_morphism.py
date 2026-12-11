@@ -2458,3 +2458,12 @@ def test_codex_round2_counterexamples_04() -> None:
     )
     map_handles = [int(d.u[4]) for d in c0_map.op_descs if int(d.op_kind) == int(Sm120GraphOpKind.NIC_PUBLISH)]
     assert map_handles == [0x22220000, 0x33330000], f"Per-peer NIC handle mapping wrong: {map_handles}"
+    # Empty mapping nic_rail_handle={} must fail closed for RoCE peers 2/3 rather than silently emitting IPC
+    try:
+        CompiledSM120MeshGraph(
+            compile_to_solved_tile_graph(g_bc_mix4, SM120_NODE, input_names=["x"], output_names=["y"], fabric=fab_mix4, world_size=4, rank=0, participants=parts4_mix),
+            node=SM120_NODE, world_size=4, rank=0, nic_rail_handle={},
+        )
+        raise AssertionError("Empty nic_rail_handle={} must fail closed on RoCE peers")
+    except ValueError as exc:
+        assert "missing nic_rail_handle" in str(exc)
