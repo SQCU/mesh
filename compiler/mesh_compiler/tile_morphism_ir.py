@@ -697,26 +697,40 @@ def solve_quotient_blocks_2d(
     return gm, gn, _q
 
 
+def _swap_hop_link_id_unordered(link_id: str, sn: int, dn: int, sg: int, dg: int) -> str:
+    """Symmetric single-step directional token swap depending ONLY on unordered ``{(sn,sg),(dn,dg)}``."""
+    a_n, b_n = (sn, dn) if sn <= dn else (dn, sn)
+    a_g, b_g = (sg, dg) if sg <= dg else (dg, sg)
+    pats: list[tuple[str, str]] = []
+    if a_n != b_n:
+        pats.extend((
+            (f"_n{a_n}_to_n{b_n}", f"_n{b_n}_to_n{a_n}"),
+            (f"n{a_n}_to_n{b_n}", f"n{b_n}_to_n{a_n}"),
+            (f"_r{a_n}_to_r{b_n}", f"_r{b_n}_to_r{a_n}"),
+            (f"r{a_n}_to_r{b_n}", f"r{b_n}_to_r{a_n}"),
+            (f"_{a_n}_{b_n}", f"_{b_n}_{a_n}"),
+        ))
+    if a_g != b_g:
+        pats.append((f"_g{a_g}_to_g{b_g}", f"_g{b_g}_to_g{a_g}"))
+    for lo, hi in pats:
+        if link_id.count(lo) + link_id.count(hi) == 1:
+            return link_id.replace(lo, hi, 1) if lo in link_id else link_id.replace(hi, lo, 1)
+    return link_id
+
+
 def _reverse_hop_link_id(link_id: str, src: Locus, dst: Locus) -> str:
+    """Exact involution on ALL strings ``Sigma*`` for every ``(src, dst)`` pair.
+
+    Because ``g = _swap_hop_link_id_unordered`` depends only on the unordered pair
+    ``{src, dst}``, returning ``g(s)`` iff ``g(g(s)) == s`` (else ``s``) guarantees
+    ``_reverse_hop_link_id(_reverse_hop_link_id(s, src, dst), dst, src) == s`` universally.
+    """
     if not link_id or (src.node_id == dst.node_id and src.device_id == dst.device_id):
         return link_id
     sn, dn, sg, dg = int(src.node_id), int(dst.node_id), int(src.device_id), int(dst.device_id)
-    pats: tuple[tuple[str, str], ...] = (
-        (f"_n{sn}_to_n{dn}", f"_n{dn}_to_n{sn}"),
-        (f"n{sn}_to_n{dn}", f"n{dn}_to_n{sn}"),
-        (f"_r{sn}_to_r{dn}", f"_r{dn}_to_r{sn}"),
-        (f"r{sn}_to_r{dn}", f"r{dn}_to_r{sn}"),
-        (f"_g{sg}_to_g{dg}", f"_g{dg}_to_g{sg}"),
-        (f"_{sn}_{dn}", f"_{dn}_{sn}"),
-    )
-    for pat, rep in pats:
-        if pat == rep:
-            continue
-        lo, hi = (pat, rep) if pat < rep else (rep, pat)
-        if link_id.count(lo) + link_id.count(hi) == 1:
-            cand = link_id.replace(lo, hi, 1) if lo in link_id else link_id.replace(hi, lo, 1)
-            if cand.count(lo) + cand.count(hi) == 1:
-                return cand
+    cand = _swap_hop_link_id_unordered(link_id, sn, dn, sg, dg)
+    if cand != link_id and _swap_hop_link_id_unordered(cand, sn, dn, sg, dg) == link_id:
+        return cand
     return link_id
 
 

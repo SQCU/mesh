@@ -708,29 +708,30 @@ class _ReverseModeEmitter:
         if nb: self.accum(bnm, db)
         if na and anm:
             av = self.values.get(anm)
-            # Forward scan y[t] = a[t]*y[t-1] + b[t] needs y[t-1] (shift_prev, scan_shift=-1);
-            # reverse scan y[t] = a[t]*y[t+1] + b[t] needs y[t+1] (shift_next, scan_shift=+1).
+            # Forward scan y[t] = a[t]*y[t-1] + b[t] => d_a[t] = db[t] * y[t-1] = db[t] * shift_prev(y)[t].
+            # Reverse scan y[t] = a[t+1]*y[t+1] + b[t] (AIR & SM120 adjoint convention) => d_a[t] = db[t-1] * y[t] = shift_prev(db)[t] * y[t].
             is_fwd_rev = (op.direction == "reverse")
-            sh_kind = "shift_next" if is_fwd_rev else "shift_prev"
-            sh_delta = 1 if is_fwd_rev else -1
-            y_shifted = self.reg(f"{out}_{sh_kind}", out, shape=(bsz, lsz, dsz) if bsz > 1 else (lsz, dsz), dtype=int(nd.mg_dtype))
-            yp_v = self.values[y_shifted]; nel_p, rp, cp = _shape_rc(yp_v.shape, max(1, lsz * dsz)); at_p = _mg_atom(yp_v.mg_dtype)
-            _tp_sh_base = tmi.lift_pointwise_to_tile_ir(nel_p, sh_kind, rows=rp, cols=cp, in_atom=at_p, out_atom=at_p)
+            shift_src = db if is_fwd_rev else out
+            other_src = out if is_fwd_rev else db
+            sh_val = self.reg(f"{shift_src}_shift_prev", shift_src, shape=(bsz, lsz, dsz) if bsz > 1 else (lsz, dsz), dtype=int(nd.mg_dtype))
+            yp_v = self.values[sh_val]; nel_p, rp, cp = _shape_rc(yp_v.shape, max(1, lsz * dsz)); at_p = _mg_atom(yp_v.mg_dtype)
+            _tp_sh_base = tmi.lift_pointwise_to_tile_ir(nel_p, "shift_prev", rows=rp, cols=cp, in_atom=at_p, out_atom=at_p)
             tp_sh = dc_replace(
                 _tp_sh_base,
-                op=IndexMapOp(kind=sh_kind, concat_dim=-2),
-                metadata=(*_tp_sh_base.metadata, ("batch", bsz), ("seq_len", lsz), ("d_state", dsz), ("numel", nel_p), ("scan_shift", sh_delta)),
+                op=IndexMapOp(kind="shift_prev", concat_dim=-2),
+                metadata=(*_tp_sh_base.metadata, ("batch", bsz), ("seq_len", lsz), ("d_state", dsz), ("numel", nel_p), ("scan_shift", -1)),
             )
-            self._emit_bwd(IRNode(nir.MG_OP_ELEMENTWISE, yp_v.mg_dtype, [out], [y_shifted], [nel_p, nir.MG_EW_COPY, lsz, dsz, bsz, 1, 0, 0], op=IndexMapOp(kind=sh_kind, concat_dim=-2), attrs={"ad_phase": "bwd", "op_kind": sh_kind, "scan_shift": sh_delta, "seq_len": lsz, "d_state": dsz, "batch": bsz, "node_id": self._nid(f"scan_{sh_kind}_{out}"), "tile_program": tp_sh}), fwd=nd)
+            self._emit_bwd(IRNode(nir.MG_OP_ELEMENTWISE, yp_v.mg_dtype, [shift_src], [sh_val], [nel_p, nir.MG_EW_COPY, lsz, dsz, bsz, 1, 0, 0], op=IndexMapOp(kind="shift_prev", concat_dim=-2), attrs={"ad_phase": "bwd", "op_kind": "shift_prev", "scan_shift": -1, "seq_len": lsz, "d_state": dsz, "batch": bsz, "node_id": self._nid(f"scan_shift_prev_{shift_src}"), "tile_program": tp_sh}), fwd=nd)
+            mul_pair: list[str | None] = [sh_val, other_src] if is_fwd_rev else [other_src, sh_val]
             need_scalar_red = bool(is_sc and dsz > 1 and av is not None and av.shape and int(av.shape[-1]) == 1)
             if need_scalar_red:
-                da_prod = self._pw([db, y_shifted], f"d_{anm}_prod", out, nir.MG_EW_MUL, "mul", extra={"scan_shift": sh_delta})
+                da_prod = self._pw(mul_pair, f"d_{anm}_prod", out, nir.MG_EW_MUL, "mul", extra={"scan_shift": -1})
                 da_red = self.reg(f"d_{anm}", anm, shape=av.shape if av is not None else ((bsz, lsz, 1) if bsz > 1 else (lsz, 1)), dtype=int(nd.mg_dtype))
                 tp_red = tmi.lift_streaming_fold_to_tile_ir(SUM_COMBINE_IR, batch=bsz, m=lsz, k=dsz, atom=_mg_atom(self.values[da_red].mg_dtype), name=f"scan_gain_sum_b{bsz}_l{lsz}_d{dsz}")
                 self._emit_bwd(IRNode(nir.MG_OP_AIR_KERNEL, self.values[da_red].mg_dtype, [da_prod], [da_red], [bsz * lsz, dsz, 0, 0, 0, 0, 0, 0], op=RowFoldOp(combine=SUM_COMBINE_IR, is_bwd=True), attrs={"ad_phase": "bwd", "op_kind": "row_fold_sum", "monoid_kind": "c0_add", "batch": bsz, "seq_len": lsz, "d_state": dsz, "node_id": self._nid(f"scan_gain_sum_{anm}"), "tile_program": tp_red}), fwd=nd)
                 self.accum(anm, da_red)
             else:
-                self.accum(anm, self._pw([db, y_shifted], f"d_{anm}", anm, nir.MG_EW_MUL, "mul", extra={"scan_shift": sh_delta}))
+                self.accum(anm, self._pw(mul_pair, f"d_{anm}", anm, nir.MG_EW_MUL, "mul", extra={"scan_shift": -1}))
 
     def _vjp_grouped_contraction(self, nd: IRNode, op: ContractOp) -> None:
         """Grouped MoE ragged contraction VJP preserving indirect_domain & expert boundaries."""

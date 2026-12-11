@@ -2472,7 +2472,7 @@ def _lower_pointwise_kernel(prog: TileMonoidProgram, kernel_name: str, plan: Can
         return _emit_row_transform_kernel(
             kernel_name, rows=R_pw, cols=C_pw, nsg=pw_nsg, args=args_rw, out_buf="%Z", scale_buf="%SX", out_atom=o_atom,
             do_fwht=do_fwht, do_qi8=do_qi8, scale_mode=scale_mode, q_a_max=q_a_max, outlier_split_k=outlier_split_k,
-            rad_hoist_mask=((~rad_m if rad_m != 0 else ~_effective_rad_walsh_mask(plan.walsh_row)) & ((1 << 64) - 1)) if do_fwht else None,
+            rad_hoist_mask=((~rad_m) & ((1 << 64) - 1)) if (do_fwht and rad_m != 0) else None,
             use_tg_cache=((C_pw - outlier_split_k) <= 4096) if outlier_split_k > 0 else (bool(tile_plan.use_tg_cache) if tile_plan is not None else (C_pw <= 4096)),
             eval_col_fn=_pw_one, eval_pair_fn=_pw_pair_bf16 if vec_in else None, tg_pfx="pw",
             deadzone_thresh=dz_thr, deadzone_scale=dz_sc, skip_mask_block=smb, skip_mask_bm=sm_bm,
