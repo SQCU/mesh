@@ -996,10 +996,16 @@ def _emit_row_transform_kernel(
             return raw
         return f"([&](){{ float _ev = ({raw}); const int32_t _c = ({c}); const int64_t _oidx = ({ro}) + _c; (void)_c; (void)_oidx; {ep_body_ev} return _ev; }}())"
 
+    is_inv_fwht = bool(
+        any(op.kind == "ifwht64" for op in ep_ops)
+        or ("fwht" in src_basis and "fwht" not in dst_basis)
+    )
     rad_flip = (
         f"if (({rad_mask}ULL >> (static_cast<unsigned int>(lane) << 1)) & 1ULL) v0 = -v0; "
         f"if (({rad_mask}ULL >> ((static_cast<unsigned int>(lane) << 1) + 1U)) & 1ULL) v1 = -v1;"
     ) if (has_fwht and rad_mask) else ""
+    rad_flip_pre = rad_flip if (rad_flip and not is_inv_fwht) else ""
+    rad_flip_post = rad_flip if (rad_flip and is_inv_fwht) else ""
 
     if out_mode == "ozaki_crt":
         from .ozaki_cyclotomic import (
@@ -1171,8 +1177,9 @@ def _emit_row_transform_kernel(
                 body.extend([
                     f"        for (int32_t blk = warp; blk < ((k_lo + 63) >> 6); blk += NW) {{ const int32_t c0 = K_HI + (blk << 6) + (lane << 1), c1 = c0 + 1;",
                     f"            float v0 = (c0 < {dim_param}) ? ({_val_expr('row_off', 'c0', 'rstd_u')}) : 0.0f, v1 = (c1 < {dim_param}) ? ({_val_expr('row_off', 'c1', 'rstd_u')}) : 0.0f;",
-                    *([f"            {rad_flip}"] if rad_flip else []),
+                    *([f"            {rad_flip_pre}"] if rad_flip_pre else []),
                     "            fwht64_warp_pair(v0, v1, static_cast<unsigned int>(lane));",
+                    *([f"            {rad_flip_post}"] if rad_flip_post else []),
                     f"            {st_fw} acc_sm += v0 + v1; }}",
                 ])
             else:
@@ -1201,8 +1208,9 @@ def _emit_row_transform_kernel(
                 f"                const int64_t row_off = static_cast<int64_t>(row) * {dim_param};",
                 f"                float v0 = (c0 < {dim_param}) ? ({_val_expr('row_off', 'c0', 'rstd_l[u]')}) : 0.0f;",
                 f"                float v1 = (c1 < {dim_param}) ? ({_val_expr('row_off', 'c1', 'rstd_l[u]')}) : 0.0f;",
-                *([f"                {rad_flip}"] if rad_flip else []),
+                *([f"                {rad_flip_pre}"] if rad_flip_pre else []),
                 "                fwht64_warp_pair(v0, v1, static_cast<unsigned int>(lane));",
+                *([f"                {rad_flip_post}"] if rad_flip_post else []),
                 "                const int32_t q0 = max(-QA, min(QA, __float2int_rn(v0 * inv_s_u[u]))), q1 = max(-QA, min(QA, __float2int_rn(v1 * inv_s_u[u])));",
                 "                pk0 += q0 * rad; pk1 += q1 * rad;",
                 *([f"                if (c0 < {dim_param}) {{ dot_u[u] = fmaf(v0, static_cast<float>(q0), dot_u[u]); cnt_u[u] += fabsf(static_cast<float>(q0)); }}",
@@ -1349,9 +1357,11 @@ def _emit_row_transform_kernel(
             if scalar_eps:
                 body.append(f"        if (c0 < {dim_param}) {{ {' '.join(s.strip() for s in ep0_stmts)} }} if (c1 < {dim_param}) {{ {' '.join(s.strip() for s in ep1_stmts)} }}")
             if has_fwht:
-                if rad_flip:
-                    body.append(f"        {rad_flip}")
+                if rad_flip_pre:
+                    body.append(f"        {rad_flip_pre}")
                 body.append("        fwht64_warp_pair(v0, v1, static_cast<unsigned int>(lane));")
+                if rad_flip_post:
+                    body.append(f"        {rad_flip_post}")
             if dst_q:
                 body.extend(_emit_blk64_quant_store(eff_dst_cod, cols_var=dim_param, need_sc_idx=(not src_i8_b64)))
             elif dst_nv4:

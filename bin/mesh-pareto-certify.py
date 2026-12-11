@@ -62,7 +62,7 @@ from mesh_pareto_stats import (  # noqa: E402
     pareto_frontier_indices,
 )
 
-DOMAIN_SPEC_VERSION = 6
+DOMAIN_SPEC_VERSION = 7
 DEFAULT_ROLLING_SEED = 0x20261208
 DEFAULT_LEDGER_REL = Path("etc/pareto-certificates/ledger.jsonl")
 REMOTE_STAGE_REL = "mesh-pareto-stage"
@@ -307,6 +307,9 @@ def generate_certified_domain(
         ProgramSpec("ref_slice_linear", True, "slice_linear", 64, 2048, 1024, 1024, 2, ("bf16",), pin_interior_bf16=False),
         ProgramSpec("ref_transpose_linear", True, "transpose_linear", 64, 1024, 1024, 1024, 2, ("bf16",), pin_interior_bf16=False),
         ProgramSpec("ref_shared_w_dual", True, "shared_w_dual", 64, 1024, 1024, 1024, 2, ("bf16", "lut4_16_had"), pin_interior_bf16=False),
+        # 3b. Differentiated forward+backward AD DAGs (coded FWHT64 dX/dW and zero-recomp coded gate_up_act VJP)
+        ProgramSpec("ref_ad_coded_fwht64_bwd", True, "ad_linear_bwd", 256, 256, 256, 256, 3, ("had_bf16",), pin_interior_bf16=False),
+        ProgramSpec("ref_ad_coded_swiglu_bwd", True, "ad_gate_up_bwd", 256, 256, 256, 256, 6, ("had_bf16", "had_bf16"), activation="silu", pin_interior_bf16=False),
     ]
 
     # 4. Full-cluster TP scaling ladder (K=3840 is divisible by 1,2,3,4,5,6,8,10,12,64!)
@@ -428,6 +431,8 @@ def _resolve_codec_expr(name: str) -> Any:
     k = name.strip().lower()
     if k == "bf16":
         return ca.ATOM_WIRE_BF16
+    if k in ("had_bf16", "fwht64_bf16"):
+        return ca.OrthoWrap(ca.RAD_FWHT64_BASIS, ca.ATOM_WIRE_BF16)
     if k == "fp8_e4m3":
         return ca.ATOM_FP8_E4M3
     if k in ("nvfp4", "fp4_e2m1"):
@@ -790,6 +795,90 @@ def _build_ir_and_reference(
             total_flops += 4.0 * float(M) * float(D_out) * float(D_in)
             weight_bytes += float(D_out) * float(D_in) * ((_codec_bpe(c_id) + _codec_bpe(c_had)) / 8.0)
             ref = 2.0 * (x.float() @ w0.float().T)
+
+        elif spec.topology in ("ad_linear_bwd", "ad_gate_up_bwd"):
+            from mesh_compiler.tile_graph_ad import differentiate_mesh_ir_graph
+
+            x = _mk_x(M, D_in)
+            if spec.topology == "ad_linear_bwd":
+                w0 = _mk_w(D_out, D_in)
+                c0 = _resolve_codec_expr(spec.codecs[0])
+                params["w0"] = w0
+                g_fwd = nir.MeshIRGraph(
+                    values={
+                        "x": nir.IRValue("x", (M, D_in), dt, M * D_in * 2, buf_kind=1),
+                        "w0": nir.IRValue("w0", (D_out, D_in), dt, D_out * D_in * 2, buf_kind=nir.MG_BUF_WEIGHT, domain=nir.DataDomain.WEIGHT),
+                        "y_fwd": nir.IRValue("y_fwd", (M, D_out), dt, M * D_out * 2, buf_kind=1),
+                    },
+                    nodes=[
+                        nir.IRNode(
+                            kind=nir.MG_OP_LINEAR, mg_dtype=dt, inputs=["x", "w0"], outputs=["y_fwd"],
+                            u=[M, D_out, D_in, 0, 0, 0, 0, 0], op=alg.ContractOp(trans_a=False, trans_b=True),
+                            attrs={"node_id": "ad_lin0", "weight_codec": c0, "in_hadamard_basis": True, "walsh_row": 5},
+                        )
+                    ],
+                )
+                ad_res = differentiate_mesh_ir_graph(g_fwd, wrt_inputs=["x", "w0"], output_names=["y_fwd"])
+                cot_nm = ad_res.cotangent_inputs[0]
+                gx_nm, gw_nm = ad_res.input_grads["x"], ad_res.input_grads["w0"]
+                ad_g = ad_res.fwd_bwd_graph
+                # Self-cotangent L = 0.5 * ||y_fwd||^2 (dL/dy_fwd = y_fwd) -> single input x, single combined grad output y = d_x + d_w
+                values.update({k: v for k, v in ad_g.values.items() if k != cot_nm})
+                for nd in ad_g.nodes:
+                    nd.inputs = ["y_fwd" if i == cot_nm else i for i in nd.inputs]
+                    nodes.append(nd)
+                _add_ew("ad_grad_sum", nir.MG_EW_ADD, [gx_nm, gw_nm], "y", (M, D_in))
+                total_flops += 6.0 * float(M) * float(D_out) * float(D_in)
+                weight_bytes += float(D_out) * float(D_in) * (_codec_bpe(c0) / 8.0)
+                xf, wf = x.float(), w0.float()
+                yf = xf @ wf.T
+                ref = (yf @ wf) + (yf.T @ xf)
+            else:
+                wg = _mk_w(D_out, D_in)
+                wu = _mk_w(D_out, D_in)
+                cg = _resolve_codec_expr(spec.codecs[0])
+                cu = _resolve_codec_expr(spec.codecs[1 % len(spec.codecs)])
+                params["wg"] = wg
+                params["wu"] = wu
+                g_fwd = nir.MeshIRGraph(
+                    values={
+                        "x": nir.IRValue("x", (M, D_in), dt, M * D_in * 2, buf_kind=1),
+                        "wg": nir.IRValue("wg", (D_out, D_in), dt, D_out * D_in * 2, buf_kind=nir.MG_BUF_WEIGHT, domain=nir.DataDomain.WEIGHT),
+                        "wu": nir.IRValue("wu", (D_out, D_in), dt, D_out * D_in * 2, buf_kind=nir.MG_BUF_WEIGHT, domain=nir.DataDomain.WEIGHT),
+                        "y_fwd": nir.IRValue("y_fwd", (M, D_out), dt, M * D_out * 2, buf_kind=1),
+                    },
+                    nodes=[
+                        nir.IRNode(
+                            kind=nir.MG_OP_GATE_UP_ACT, mg_dtype=dt, inputs=["x", "wg", "wu"], outputs=["y_fwd"],
+                            u=[M, D_out, D_in, 1, 0, 0, 0, 0], op=alg.ContractOp(trans_a=False, trans_b=True, is_dual=True),
+                            attrs={
+                                "node_id": "ad_glu0", "dual_contract_act": True, "act_kind": spec.activation,
+                                "gate_weight_codec": cg, "up_weight_codec": cu,
+                                "in_hadamard_basis": True, "walsh_row": 7,
+                            },
+                        )
+                    ],
+                )
+                ad_res = differentiate_mesh_ir_graph(g_fwd, wrt_inputs=["x", "wg", "wu"], output_names=["y_fwd"])
+                assert ad_res.remat_node_count == 0
+                cot_nm = ad_res.cotangent_inputs[0]
+                gx_nm, gwg_nm, gwu_nm = ad_res.input_grads["x"], ad_res.input_grads["wg"], ad_res.input_grads["wu"]
+                ad_g = ad_res.fwd_bwd_graph
+                values.update({k: v for k, v in ad_g.values.items() if k != cot_nm})
+                for nd in ad_g.nodes:
+                    nd.inputs = ["y_fwd" if i == cot_nm else i for i in nd.inputs]
+                    nodes.append(nd)
+                _add_ew("ad_grad_sum0", nir.MG_EW_ADD, [gx_nm, gwg_nm], "g_xw", (M, D_in))
+                _add_ew("ad_grad_sum1", nir.MG_EW_ADD, ["g_xw", gwu_nm], "y", (M, D_in))
+                total_flops += 12.0 * float(M) * float(D_out) * float(D_in)
+                weight_bytes += float(D_out) * float(D_in) * ((_codec_bpe(cg) + _codec_bpe(cu)) / 8.0)
+                xf_t = x.float().detach().requires_grad_(True)
+                wg_t = wg.float().detach().requires_grad_(True)
+                wu_t = wu.float().detach().requires_grad_(True)
+                yf_t = _apply_act_f32(xf_t @ wg_t.T, spec.activation) * (xf_t @ wu_t.T)
+                (0.5 * (yf_t * yf_t).sum()).backward()
+                assert xf_t.grad is not None and wg_t.grad is not None and wu_t.grad is not None
+                ref = (xf_t.grad + wg_t.grad + wu_t.grad).detach()
 
         else:
             raise ValueError(f"Unsupported topology {spec.topology!r}")

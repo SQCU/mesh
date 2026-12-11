@@ -2563,7 +2563,11 @@ def _lower_repr_convert_kernel(prog: TileMonoidProgram, kernel_name: str, plan: 
     needs_fwht, needs_gauge = bool(meta.get("needs_fwht", False) or plan.emit_fwht64), bool(meta.get("needs_gauge", False))
     inv_g = str(meta.get("src_gauge", "unit")).lower() != "unit" and str(meta.get("dst_gauge", "unit")).lower() == "unit"
     q_atoms = (TensorAtom.INT8_SYM, TensorAtom.INT4_SYM, TensorAtom.FP8_E4M3)
-    src_q, dst_q, rad_m = src_a in q_atoms, dst_a in q_atoms, int(plan.rad_sign_mask) & ((1 << 64) - 1)
+    src_b_rc = str(meta.get("src_basis", "identity")).strip().lower()
+    dst_b_rc = str(meta.get("dst_basis", "identity")).strip().lower()
+    is_inv_fwht = ("fwht" in src_b_rc and "fwht" not in dst_b_rc) or any(str(op).lower() == "ifwht64" for op in (meta.get("epilogue_op_kinds") or ()))
+    src_q, dst_q = src_a in q_atoms, dst_a in q_atoms
+    rad_m = int(meta.get("rad_sign_mask", plan.rad_sign_mask)) & ((1 << 64) - 1)
     dz_thr, dz_sc, smb, sm_bm = _parse_skip_deadzone_meta(meta, C)
 
     vec_feasible = src_a == TensorAtom.BF16 and dst_a == TensorAtom.BF16 and not needs_gauge and (C % 64) == 0 and dz_thr <= 0.0 and smb == 0
@@ -2574,6 +2578,11 @@ def _lower_repr_convert_kernel(prog: TileMonoidProgram, kernel_name: str, plan: 
             return v0, v1
         if hoist and rad_m != 0:
             em.emit_block(_emit_rad_sign_hoist((~rad_m) & ((1 << 64) - 1)))
+        if is_inv_fwht and rad_m != 0:
+            # Inverse Rademacher FWHT64: H_r^T = D_r * H_0 (butterfly FIRST, sign-flip AFTER).
+            fw_ir, z0, z1 = _emit_fwht64_ssa(v0, v1, "%lane", em.ssa("rcfw")[1:], apply_sign=False)
+            em.emit_block(fw_ir)
+            return em.f32_mul(z0, "%rs0", "ir0"), em.f32_mul(z1, "%rs1", "ir1")
         fw_ir, z0, z1 = _emit_fwht64_ssa(v0, v1, "%lane", em.ssa("rcfw")[1:], apply_sign=(rad_m != 0))
         em.emit_block(fw_ir)
         return z0, z1
