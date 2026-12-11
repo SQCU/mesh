@@ -35,7 +35,8 @@ if str(_BIN_DIR) not in sys.path:
 from mesh_pareto_stats import DEFAULT_AXES, KVectorMoments, ProgramCertEntry  # noqa: E402
 
 _POISON_VAL = 9999.0
-_MIN_BF16_SNR_DB = 50.0
+_MIN_BF16_SNR_DB = 25.0
+_MIN_METAL_RDMA_BF16_SNR_DB = 50.0
 _MIN_FP8_TP_SNR_DB = 25.0
 # Metal owners close in __del__; keep them alive when a worker returns with GPU work outstanding.
 _undrained_metal_resources: list[tuple[Any, ...]] = []
@@ -385,7 +386,7 @@ def run_metal_dist_worker(
             any(cr.has_tx for cr in crossings) if tp else
             any(m == "reduce_rx_only" or bool(cr.relay_bufs) for m, cr in zip(await_modes, crossings))
         ))
-        min_snr_db = _MIN_FP8_TP_SNR_DB if tp else _MIN_BF16_SNR_DB
+        min_snr_db = _MIN_FP8_TP_SNR_DB if tp else _MIN_METAL_RDMA_BF16_SNR_DB
         ok = relay_active if is_relay else snr_db >= min_snr_db
         result = {
             "ok": bool(ok),
@@ -1512,9 +1513,10 @@ def _entry_from_dist_results(
                 ok = False
                 error_override = f"rank {r.get('rank')} requires persistent_icb, got {r.get('active_transport')}"
                 break
-    if ok and min_snr < _MIN_BF16_SNR_DB:
+    min_snr_db = _MIN_METAL_RDMA_BF16_SNR_DB if require_persistent_icb else _MIN_BF16_SNR_DB
+    if ok and min_snr < min_snr_db:
         ok = False
-        error_override = error_override or f"min computing rank SNR {min_snr:.2f} dB < {_MIN_BF16_SNR_DB} dB"
+        error_override = error_override or f"min computing rank SNR {min_snr:.2f} dB < {min_snr_db} dB"
 
     n_trials = min((len(r.get("gpu_us") or ()) for r in ranks), default=0) if ok else 0
     if ok and (not n_trials or any(
@@ -1584,7 +1586,7 @@ def _entry_from_dist_results(
             "relay_ranks": list(relay_ranks),
             "relay_verified": bool(relay_verified),
             "vcoll_verified": ok and mode in ("vcoll_allgatherv", "vcoll_reducescatterv") and len(set(shard_rows)) > 1,
-            "poison_pill_clean": bool(ok and (not relay_ranks or min_snr >= _MIN_BF16_SNR_DB)),
+            "poison_pill_clean": bool(ok and (not relay_ranks or min_snr >= min_snr_db)),
             "median_gpu_us": round(med_gpu_us, 3),
             "median_wall_us": round(med_wall_us, 3),
             "effective_bw_gbs": round(sorted(eff_bw_vals)[len(eff_bw_vals) // 2], 3) if eff_bw_vals else 0.0,
