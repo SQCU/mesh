@@ -437,8 +437,10 @@ class EGraph:
                 if self.find(cid) != cid: continue
                 for nd in list(self._classes[cid]):
                     op, ch, pay = nd.op, nd.children, nd.payload
-                    c0 = self._cls(ch[0]) if len(ch) >= 1 else ()
-                    c1 = self._cls(ch[1]) if len(ch) >= 2 else ()
+                    if "effect_id" in _payload_to_dict(pay):
+                        continue
+                    c0 = tuple(c for c in (self._cls(ch[0]) if len(ch) >= 1 else ()) if "effect_id" not in _payload_to_dict(c.payload))
+                    c1 = tuple(c for c in (self._cls(ch[1]) if len(ch) >= 2 else ()) if "effect_id" not in _payload_to_dict(c.payload))
                     if len(ch) == 1:
                         for c in c0:
                             if len(c.children) != 1: continue

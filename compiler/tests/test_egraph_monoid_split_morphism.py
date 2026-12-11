@@ -2176,10 +2176,14 @@ def test_codex_round2_counterexamples_04() -> None:
         ],
     )
     eg_ab, ve_ab, nm_ab = mesh_ir_to_egraph(g_eff_ab)
+    eg_ab.saturate_weak_bisim()
     _, ext_ab, _ = eg_ab.extract_with_model(ve_ab["z"], FabricCodecCostModel(default_world_size=1, node_arch=M5_MAX_NODE))
     g_ab_out = extracted_expr_to_mesh_ir(ext_ab, g_eff_ab, root_outputs=("z",), node_map=nm_ab, world_size=1)
     mut_sets = [n.effects.mutates for n in g_ab_out.nodes if n.effects.mutates]
     assert ("stateA",) in mut_sets and ("stateB",) in mut_sets, f"Distinct stateful mutations collapsed: {mut_sets}"
+    rep_ab = canonicalize_graph_via_egraph(g_eff_ab, node=M5_MAX_NODE, cost_model=FabricCodecCostModel(default_world_size=1, node_arch=M5_MAX_NODE))
+    mut_sets_can = [n.effects.mutates for n in rep_ab.graph.nodes if n.effects.mutates]
+    assert ("stateA",) in mut_sets_can and ("stateB",) in mut_sets_can, f"canonicalize_graph_via_egraph dropped stateful mutations: {mut_sets_can}"
 
     # (L21k) Q having BOTH rope_angle_rad=1.0 & rope_pos=0 vs K having only rope_pos=0 must NOT cancel to bare dot
     g_both_vs_pos = MeshIRGraph(
@@ -2200,12 +2204,14 @@ def test_codex_round2_counterexamples_04() -> None:
     ms_nd_2k = ENode("matrix_scan", (0,), (("num_elems", 2048), ("elem_bytes", 4), ("world_size", 2)))
     assert cm_ms.node_cost(ms_nd_2k, ()) > cm_ms.node_cost(ms_nd, ()), "matrix_scan cost failed to scale with num_elems"
 
-    # (L27j) MonoidKind / MonoidAlgebraClass enum passed directly to lift_transfer_to_tile_ir unwraps .value cleanly
+    # (L27j) MonoidKind / MonoidAlgebraClass enum passed directly OR via extra_meta unwraps .value cleanly
     from mesh_compiler.basis_gauge_types import MonoidAlgebraClass
     p_enum = lift_transfer_to_tile_ir("all_reduce", 2, 4, 2, monoid_kind=MonoidAlgebraClass.C0_MAX)  # type: ignore[arg-type]
     assert p_enum.monoid.resolved_combine_ir == MAX_COMBINE_IR
+    p_enum_em = lift_transfer_to_tile_ir("all_reduce", 2, 4, 2, extra_meta=(("monoid_kind", MonoidAlgebraClass.C0_MAX),))
+    assert p_enum_em.monoid.resolved_combine_ir == MAX_COMBINE_IR
 
-    # (L30h) 4-rank flat FP32 all_gather (2,8)->(8,8) encodes RAW_U8 row_elems in bytes (32B publish, 16 bf16-units = 32B await)
+    # (L30h) 4-rank flat FP32 all_gather (2,8)->(8,8) encodes RAW_U8 row_elems uniformly in bytes (32B publish & 32B await)
     g_ag4_f32 = MeshIRGraph(
         values={"x": IRValue("x", (2, 8), 2, 2 * 8 * 4, buf_kind=1), "y": IRValue("y", (8, 8), 2, 8 * 8 * 4, buf_kind=1)},
         nodes=[IRNode(kind=MG_OP_ALLREDUCE, mg_dtype=2, inputs=["x"], outputs=["y"], u=[8, 8, 0, 0, 0, 0, 0, 0], attrs={"node_id": "ag4_f32", "collective_kind": "all_gather", "wire_codec": "fp32"}, op=TransferOp(collective_kind="all_gather"))],
@@ -2215,4 +2221,4 @@ def test_codex_round2_counterexamples_04() -> None:
     pub_f32 = [d for d in cg_ag4_f32.op_descs if int(d.op_kind) == SM120_GRAPH_OP_TILE_PUBLISH]
     aw_f32 = [d for d in cg_ag4_f32.op_descs if int(d.op_kind) == SM120_GRAPH_OP_TILE_AWAIT_FOLD]
     assert [(int(d.u[0]), int(d.u[1])) for d in pub_f32] == [(2, 32), (2, 32), (2, 32)], f"FP32 RAW_U8 publish row_elems must be 32B: {[(int(d.u[0]), int(d.u[1])) for d in pub_f32]}"
-    assert [(int(d.u[0]), int(d.u[1]), int(d.u[3])) for d in aw_f32] == [(2, 16, 0), (2, 16, 128), (2, 16, 192)], f"FP32 RAW_U8 await row_elems/offsets wrong: {[(int(d.u[0]), int(d.u[1]), int(d.u[3])) for d in aw_f32]}"
+    assert [(int(d.u[0]), int(d.u[1]), int(d.u[3])) for d in aw_f32] == [(2, 32, 0), (2, 32, 128), (2, 32, 192)], f"FP32 RAW_U8 await row_elems/offsets wrong: {[(int(d.u[0]), int(d.u[1]), int(d.u[3])) for d in aw_f32]}"

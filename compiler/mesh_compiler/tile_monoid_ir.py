@@ -834,7 +834,8 @@ def lift_transfer_to_tile_ir(
     oa, ob = (out_atom if out_atom is not None else in_atom), (out_basis if out_basis is not None else in_basis)
     em_d = dict(extra_meta)
     eff_cir = combine_ir if combine_ir is not None else (em_d.get("combine_ir") if isinstance(em_d.get("combine_ir"), MonoidCombineIR) else None)
-    eff_mk = monoid_kind if monoid_kind is not None else (str(em_d.get("monoid_kind", em_d.get("monoid", ""))) or None)
+    raw_em_mk = em_d.get("monoid_kind", em_d.get("monoid"))
+    eff_mk = monoid_kind if monoid_kind is not None else (str(getattr(raw_em_mk, "value", raw_em_mk)) if raw_em_mk is not None else None)
     eff_bsg = bool(em_d.get("is_block_scalar_gain", is_block_scalar_gain))
     raw_cs = carrier_shapes if carrier_shapes is not None else em_d.get("carrier_shapes")
     eff_cs: tuple[tuple[int, ...], ...] | None = (
