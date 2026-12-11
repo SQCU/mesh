@@ -758,9 +758,11 @@ def _resolve_transfer_monoid_spec(
         else:
             mk = "overwrite"
     if mk in ("overwrite", "copy", "none"):
-        return _overwrite_monoid(rows, cols), None
+        m_ov = _overwrite_monoid(rows, cols)
+        return (replace(m_ov, carrier_shapes=carrier_shapes) if carrier_shapes else m_ov), None
     if mk in ("sum", "add", "c0_sum", "c0_add"):
-        return sum_monoid(rows, cols), SUM_COMBINE_IR
+        m_su = sum_monoid(rows, cols)
+        return (replace(m_su, carrier_shapes=carrier_shapes) if carrier_shapes else m_su), SUM_COMBINE_IR
     if mk in ("max", "c0_max"):
         cir = builtin_combine_ir("max")
         return (custom_monoid(cir, rows, dv=cols, name="max", carrier_shapes=carrier_shapes), cir) if cir is not None else (_overwrite_monoid(rows, cols), None)

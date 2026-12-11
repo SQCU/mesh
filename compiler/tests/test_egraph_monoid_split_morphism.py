@@ -689,9 +689,9 @@ def test_multi_rank_monoid_fold_air_and_sm120_descriptors_04_l29() -> None:
     # (b) SM120 backend descriptor wiring for C1 online_softmax & C2 affine_scan with aux carrier slots & flags
     from mesh_compiler.sm120_backend import CompiledSM120MeshGraph
 
-    for ck, cir, exp_mid, exp_flag in (
-        ("allreduce", ONLINE_SOFTMAX_COMBINE_IR, int(TileMonoidOp.C1_ONLINE_SOFTMAX), int(TileFlags.LSE_BASE_E)),
-        ("prefix_scan", AFFINE_SCAN_COMBINE_IR, int(TileMonoidOp.C2_AFFINE_SCAN), int(TileFlags.C2_LOCAL_LEFT)),
+    for ck, cir, exp_mid, exp_flag, test_rank, check_flag_set in (
+        ("allreduce", ONLINE_SOFTMAX_COMBINE_IR, int(TileMonoidOp.C1_ONLINE_SOFTMAX), int(TileFlags.LSE_BASE_E), 0, True),
+        ("prefix_scan", AFFINE_SCAN_COMBINE_IR, int(TileMonoidOp.C2_AFFINE_SCAN), int(TileFlags.C2_LOCAL_LEFT), 1, False),
     ):
         g = MeshIRGraph(
             values={
@@ -715,9 +715,9 @@ def test_multi_rank_monoid_fold_air_and_sm120_descriptors_04_l29() -> None:
         fab2 = _ring_fabric(2, bw_gbs=20.0, lat_us=1.5)
         solved = compile_to_solved_tile_graph(
             g, SM120_NODE, input_names=("x", "aux_in"), output_names=("y", "aux_out"),
-            world_size=2, rank=0, fabric=fab2, participants=(Placement(0), Placement(1)),
+            world_size=2, rank=test_rank, fabric=fab2, participants=(Placement(0), Placement(1)),
         )
-        cg = CompiledSM120MeshGraph(solved, node=SM120_NODE, world_size=2, rank=0)
+        cg = CompiledSM120MeshGraph(solved, node=SM120_NODE, world_size=2, rank=test_rank)
         assert len(cg.collective_bindings) == 1
         assert cg.collective_bindings[0].monoid_op_id == exp_mid
         fold_descs = [d for d in cg.op_descs if int(d.op_kind) == int(Sm120GraphOpKind.TILE_AWAIT_FOLD)]
@@ -727,7 +727,10 @@ def test_multi_rank_monoid_fold_air_and_sm120_descriptors_04_l29() -> None:
         assert int(fold_descs[0].out_slots[1]) >= 0
         # Verify tile_flags bits encoded into descriptor flags via canonical unpacker
         unpacked_f = unpack_sm120_tile_fold_op_flags(int(fold_descs[0].flags))
-        assert (int(unpacked_f["tile_flags"]) & exp_flag) == exp_flag
+        if check_flag_set:
+            assert (int(unpacked_f["tile_flags"]) & exp_flag) == exp_flag
+        else:
+            assert (int(unpacked_f["tile_flags"]) & exp_flag) == 0
 
 
 def test_multi_stage_collective_routing_w4_to_w12_and_sm120_lowering_04_l30() -> None:
@@ -1401,7 +1404,9 @@ def test_codex_round2_counterexamples_04() -> None:
     )
     assert tp_cs.monoid.carrier_shapes == ((2, 3),), f"Expected ((2, 3),), got {tp_cs.monoid.carrier_shapes}"
 
-    # (L29) 2-rank SM120 MATRIX_SCAN_COMBINE_IR graph emits CU_FUNCTION launching monoid_fold_kernel after TILE_AWAIT_FOLD
+    # (L29) 2-rank SM120 MATRIX_SCAN_COMBINE_IR prefix_scan (0 -> 1):
+    #   Rank 0 emits TILE_PUBLISH targeting __sm120_peer_ipc_r1__ at symmetric rx_off;
+    #   Rank 1 emits TILE_AWAIT_FOLD reading its own __sm120_page_table__ at the SAME rx_off -> CU_FUNCTION pair-fold!
     g_ms2 = MeshIRGraph(
         values={"x": IRValue("x", (1, 8), 2, 32, buf_kind=1), "y": IRValue("y", (1, 8), 2, 32, buf_kind=1)},
         nodes=[
@@ -1414,11 +1419,21 @@ def test_codex_round2_counterexamples_04() -> None:
     )
     fab2 = _ring_fabric(2)
     parts2 = tuple(Placement(node_id=i, device_id=0) for i in range(2))
-    solved_ms2 = compile_to_solved_tile_graph(g_ms2, SM120_NODE, input_names=["x"], output_names=["y"], fabric=fab2, world_size=2, rank=0, participants=parts2)
-    cg_ms2 = CompiledSM120MeshGraph(solved_ms2, node=SM120_NODE, world_size=2, rank=0)
-    op_kinds = [int(d.op_kind) for d in cg_ms2.op_descs]
-    assert SM120_GRAPH_OP_TILE_PUBLISH in op_kinds and SM120_GRAPH_OP_TILE_AWAIT_FOLD in op_kinds
-    assert SM120_GRAPH_OP_CU_FUNCTION in op_kinds, f"SM120 matrix_scan graph omitted CU_FUNCTION fold launch: {op_kinds}"
+    solved_ms2_r0 = compile_to_solved_tile_graph(g_ms2, SM120_NODE, input_names=["x"], output_names=["y"], fabric=fab2, world_size=2, rank=0, participants=parts2)
+    solved_ms2_r1 = compile_to_solved_tile_graph(g_ms2, SM120_NODE, input_names=["x"], output_names=["y"], fabric=fab2, world_size=2, rank=1, participants=parts2)
+    cg_ms2_r0 = CompiledSM120MeshGraph(solved_ms2_r0, node=SM120_NODE, world_size=2, rank=0)
+    cg_ms2 = CompiledSM120MeshGraph(solved_ms2_r1, node=SM120_NODE, world_size=2, rank=1)
+    r0_kinds = [int(d.op_kind) for d in cg_ms2_r0.op_descs]
+    r1_kinds = [int(d.op_kind) for d in cg_ms2.op_descs]
+    assert SM120_GRAPH_OP_TILE_PUBLISH in r0_kinds and SM120_GRAPH_OP_TILE_AWAIT_FOLD not in r0_kinds, f"Rank 0 prefix_scan should only publish: {r0_kinds}"
+    assert SM120_GRAPH_OP_TILE_AWAIT_FOLD in r1_kinds and SM120_GRAPH_OP_CU_FUNCTION in r1_kinds and SM120_GRAPH_OP_TILE_PUBLISH not in r1_kinds, f"Rank 1 prefix_scan should await+fold: {r1_kinds}"
+    pub_ms2_r0 = [d for d in cg_ms2_r0.op_descs if int(d.op_kind) == SM120_GRAPH_OP_TILE_PUBLISH][0]
+    await_ms2_r1 = [d for d in cg_ms2.op_descs if int(d.op_kind) == SM120_GRAPH_OP_TILE_AWAIT_FOLD][0]
+    tx_s = int(pub_ms2_r0.out_slots[1])
+    rx_s = int(await_ms2_r1.in_slots[1])
+    assert tx_s >= 0 and cg_ms2_r0.slot_alias_base[tx_s] == cg_ms2_r0._peer_ipc_io_slots[1], "Rank 0 peer_dst must alias peer rank 1 IPC IO slot"
+    assert rx_s >= 0 and cg_ms2.slot_alias_base[rx_s] == cg_ms2._shared_pt_slot, "Rank 1 peer_src must alias Rank 1's own shared page table"
+    assert cg_ms2_r0.slot_alias_offset[tx_s] == cg_ms2.slot_alias_offset[rx_s], "Symmetric peer_tx / peer_rx offset mismatch across ranks"
     assert cg_ms2.collective_bindings[0].monoid_fold_kernel is not None
     if torch.cuda.is_available():
         from mesh_compiler.sm120_jit_codegen import get_default_sm120_jit_cache
@@ -1472,15 +1487,17 @@ def test_codex_round2_counterexamples_04() -> None:
     assert cb_bc4.rows == 8
     pub_bc = [d for d in cg_bc4.op_descs if int(d.op_kind) == SM120_GRAPH_OP_TILE_PUBLISH]
     await_bc = [d for d in cg_bc4.op_descs if int(d.op_kind) == SM120_GRAPH_OP_TILE_AWAIT_FOLD]
-    assert len(pub_bc) >= 2 and all(int(d.u[0]) == 8 for d in pub_bc), f"Broadcast stage truncated rows: {[int(d.u[0]) for d in pub_bc]}"
+    assert len(pub_bc) == 2 and len(await_bc) == 0, f"Broadcast root rank 0 should emit 2 publishes and 0 awaits, got pub={len(pub_bc)}, await={len(await_bc)}"
+    assert all(int(d.u[0]) == 8 for d in pub_bc), f"Broadcast stage truncated rows: {[int(d.u[0]) for d in pub_bc]}"
     assert all(int(d.out_slots[1]) >= 0 for d in pub_bc), "TILE_PUBLISH missing peer_dst slot out_slots[1]"
-    assert all(int(d.in_slots[1]) >= 0 for d in await_bc), "TILE_AWAIT_FOLD missing peer_src slot in_slots[1]"
 
-    # (L29 peer slot check on 2-rank SM120 matrix_scan)
-    pub_ms2 = [d for d in cg_ms2.op_descs if int(d.op_kind) == SM120_GRAPH_OP_TILE_PUBLISH]
-    await_ms2 = [d for d in cg_ms2.op_descs if int(d.op_kind) == SM120_GRAPH_OP_TILE_AWAIT_FOLD]
-    assert all(int(d.out_slots[1]) >= 0 for d in pub_ms2), "SM120 matrix_scan publish missing peer_dst out_slots[1]"
-    assert all(int(d.in_slots[1]) >= 0 for d in await_ms2), "SM120 matrix_scan await_fold missing peer_src in_slots[1]"
+    # Rank 1 in 4-rank broadcast: receives in stage 0 (0->1) and publishes in stage 1 (1->3)
+    solved_bc4_r1 = compile_to_solved_tile_graph(g_bc4, SM120_NODE, input_names=["x"], output_names=["y"], fabric=fab4_bc, world_size=4, rank=1, participants=parts4)
+    cg_bc4_r1 = CompiledSM120MeshGraph(solved_bc4_r1, node=SM120_NODE, world_size=4, rank=1)
+    pub_bc1 = [d for d in cg_bc4_r1.op_descs if int(d.op_kind) == SM120_GRAPH_OP_TILE_PUBLISH]
+    await_bc1 = [d for d in cg_bc4_r1.op_descs if int(d.op_kind) == SM120_GRAPH_OP_TILE_AWAIT_FOLD]
+    assert len(await_bc1) == 1 and len(pub_bc1) == 1 and int(await_bc1[0].u[0]) == 8 and int(pub_bc1[0].u[0]) == 8
+    assert int(await_bc1[0].in_slots[1]) >= 0 and int(pub_bc1[0].out_slots[1]) >= 0
 
     # (L17c) CollectiveEffect.payload_count=2 preserved across round-trip extraction
     from mesh_compiler.numerics_ir import CollectiveEffect
@@ -1593,16 +1610,60 @@ def test_codex_round2_counterexamples_04() -> None:
     for s_idx in range(cg_ms2.num_io, cg_ms2.num_slots):
         assert cg_ms2.slot_alias_base[s_idx] >= 0, f"Non-IO slot {s_idx} ({cg_ms2.slot_names[s_idx]}) has alias_base=-1"
     if torch.cuda.is_available():
-        cg_ms2._ensure_native_handle(torch.device("cuda"))
-        assert cg_ms2._handle != 0, "sm120_graph_create returned null handle for 2-rank matrix_scan graph"
+        cg_ms2._ensure_native_handle(torch.device("cuda", 1 if torch.cuda.device_count() >= 2 else 0))
+        assert cg_ms2._handle != 0 and cg_ms2.shared_page_table_buf is not None, "sm120_graph_create returned null handle for 2-rank matrix_scan graph"
+        if torch.cuda.device_count() >= 2:
+            cg_ms2_r0.peer_ptrs = {1: int(cg_ms2.shared_page_table_buf.data_ptr())}
+            cg_ms2_r0._ensure_native_handle(torch.device("cuda", 0))
+            assert cg_ms2_r0._handle != 0
+            assert int(cg_ms2_r0._io_ptrs_buf[cg_ms2_r0._peer_ipc_io_slots[1]]) == int(cg_ms2.shared_page_table_buf.data_ptr())
+            cg_ms2_r0.close()
         cg_ms2.close()
 
-    # (L30b) Rank 3 in 4-rank 8x65536 broadcast skips idle stage 0 (peer_mask=0b1000) and only emits active stage 1 (peer rank 1)
+    # (L30b) Rank 3 in 4-rank 8x65536 broadcast skips idle stage 0 (peer_mask=0b1000) and only awaits in stage 1 (1->3)
     solved_bc4_r3 = compile_to_solved_tile_graph(g_bc4, SM120_NODE, input_names=["x"], output_names=["y"], fabric=fab4_bc, world_size=4, rank=3, participants=parts4)
     cg_bc4_r3 = CompiledSM120MeshGraph(solved_bc4_r3, node=SM120_NODE, world_size=4, rank=3)
     pub_r3 = [d for d in cg_bc4_r3.op_descs if int(d.op_kind) == SM120_GRAPH_OP_TILE_PUBLISH]
     await_r3 = [d for d in cg_bc4_r3.op_descs if int(d.op_kind) == SM120_GRAPH_OP_TILE_AWAIT_FOLD]
-    assert len(pub_r3) == 1 and len(await_r3) == 1, f"Rank 3 emitted idle broadcast stage: pub={len(pub_r3)}, await={len(await_r3)}"
-    assert not any("__peer_tx_st0_" in nm for nm in cg_bc4_r3.slot_names), f"Rank 3 allocated idle stage-0 peer slot: {cg_bc4_r3.slot_names}"
+    assert len(pub_r3) == 0 and len(await_r3) == 1 and int(await_r3[0].u[0]) == 8, f"Rank 3 broadcast should only await stage 1: pub={len(pub_r3)}, await={len(await_r3)}"
     for s_idx in range(cg_bc4_r3.num_io, cg_bc4_r3.num_slots):
         assert cg_bc4_r3.slot_alias_base[s_idx] >= 0
+
+    # --- Codex Round-5 counterexample probes ---
+    # (L17e) 2-input allreduce with reads=("a", "b") preserves BOTH inputs and reads
+    g_2in = MeshIRGraph(
+        values={"a": IRValue("a", (8, 64), 0, 1024, buf_kind=1), "b": IRValue("b", (8, 64), 0, 1024, buf_kind=1), "y": IRValue("y", (8, 64), 0, 1024, buf_kind=1)},
+        nodes=[
+            IRNode(
+                kind=MG_OP_ALLREDUCE, mg_dtype=0, inputs=["a", "b"], outputs=["y"], u=[512, 0, 0, 0, 0, 0, 0, 0],
+                attrs={"node_id": "ar_2in", "collective_kind": "allreduce"},
+                effects=EffectSpec(reads=("a", "b"), writes=("y",), collective=CollectiveEffect(kind="allreduce", group_name="experts", payload_count=2, group_ranks=(0, 1))),
+                op=TransferOp(collective_kind="allreduce"),
+            )
+        ],
+    )
+    eg_2i, ve_2i, nm_2i = mesh_ir_to_egraph(g_2in)
+    _c_2i, ext_2i, _w_2i = eg_2i.extract_with_model(ve_2i["y"], FabricCodecCostModel(default_world_size=2, node_arch=M5_MAX_NODE))
+    g_2i_out = extracted_expr_to_mesh_ir(ext_2i, g_2in, root_outputs=("y",), node_map=nm_2i, world_size=2)
+    assert list(g_2i_out.nodes[0].inputs) == ["a", "b"] and g_2i_out.nodes[0].effects.reads == ("a", "b")
+
+    # (L21d) Multi-row shared runtime RoPE (cos, sin) must NOT rewrite to dot_rel_rope (preserves 2 separate RoPE ops + exact off-diagonal scores)
+    assert not any(n.attrs.get("op_kind") == "dot_rel_rope" for n in rep_sh.graph.nodes)
+    assert sum(1 for n in rep_sh.graph.nodes if isinstance(n.op, FrameCastOp) and (n.op.is_rope or n.op.dst_basis == "rope")) == 2
+
+    # (L22d) FabricCodecCostModel with TransportProfile resolves DmaDriverCaps via DmaDriverCaps.resolve matching compute_physical_wire_transfer_cost
+    from mesh_compiler.hardware_model import TransportProfile
+    tp_prof = TransportProfile("custom_40g", "rdma", rate_gbs=40.0, latency_us=1.0, doorbell_alpha_us=1.0)
+    cm_tp = FabricCodecCostModel(default_world_size=2, transport_profile=tp_prof, node_arch=M5_MAX_NODE, kl_penalty_weight=0.0)
+    c_tp_f32 = cm_tp.node_cost(ENode("p2p", (0,), (("elem_bytes", 4), ("logical_bytes", 1_048_576))))
+    bw_t, alpha_t, _pt, dbw_t, lu_t = cm_tp.fabric_params()
+    _, _, _, ref_tp_f32 = compute_physical_wire_transfer_cost(
+        1_048_576 // 4, "fp32", codec_expr=None, raw_bytes_per_elem=4.0,
+        node=M5_MAX_NODE, bw_gbs=bw_t, latency_us=alpha_t, caps=DmaDriverCaps.resolve(None, transport_profile=tp_prof),
+        basis_hoisted=False, dram_bytes_per_us=max(1e-6, dbw_t * 1e3), launch_alpha_us=lu_t,
+    )
+    assert abs(c_tp_f32 - ref_tp_f32) < 1e-4, f"TransportProfile DmaDriverCaps mismatch: {c_tp_f32} vs {ref_tp_f32}"
+
+    # (L27d) Named monoid_kind="sum" with explicit carrier_shapes preserves ((6,),)
+    tp_named_sum = lift_transfer_to_tile_ir("allreduce", 2, 3, 2, monoid_kind="sum", carrier_shapes=((6,),))
+    assert tp_named_sum.monoid.carrier_shapes == ((6,),), f"Expected ((6,),), got {tp_named_sum.monoid.carrier_shapes}"

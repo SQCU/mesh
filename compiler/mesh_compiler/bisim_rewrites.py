@@ -243,7 +243,7 @@ class FabricCodecCostModel:
         n_b = float(pd.get("logical_bytes", self.logical_bytes))
         bw, alpha, p, dbw, lu = self.fabric_params(axis=pd.get("axis") if isinstance(pd.get("axis"), str) else None)
         eff_node = self._resolve_effective_node(self._effective_fab_arches())
-        caps = self.dma_caps if self.dma_caps is not None else DmaDriverCaps()
+        caps = DmaDriverCaps.resolve(self.dma_caps, fabric=self.fabric, transport_profile=self.transport_profile)
         pg_b = max(1, int(caps.page_bytes))
         p, rf = max(1, p), (float(max(1, p) - 1) / float(max(1, p)) if p > 1 else 0.0)
         raw_eb = float(pd.get("elem_bytes", 2.0) or 2.0)
@@ -487,22 +487,17 @@ class EGraph:
                         if isinstance(nd.tile_op, RowFoldOp) and nd.tile_op.is_euclidean_norm and len(ch) == 1: pending.extend((cid, ENode(op, (c.children[0],), pay, nd.tile_op), f"egraph:rope_invariant:{op}") for c in c0 if c.op in ("rope", "rope_inv") and len(c.children) == 1)
                         elif op in ("dot", "dot_qk", "qk_dot") and len(ch) == 2:
                             for cq in c0:
-                                if cq.op != "rope" or len(cq.children) < 1:
+                                # Only factor relative RoPE onto Q when both Q and K have uniform scalar angle/pos (len==1).
+                                # Per-row runtime (cos, sin) tables (len>1) define an N_q x N_k pairwise angle matrix that cannot be factored onto Q alone.
+                                if cq.op != "rope" or len(cq.children) != 1:
                                     continue
                                 pq = _payload_to_dict(cq.payload)
-                                q_aux = tuple(self.find(x) for x in cq.children[1:])
                                 for ck in c1:
-                                    if ck.op != "rope" or len(ck.children) < 1:
+                                    if ck.op != "rope" or len(ck.children) != 1:
                                         continue
                                     pk = _payload_to_dict(ck.payload)
-                                    k_aux = tuple(self.find(x) for x in ck.children[1:])
                                     rp_d = dict(_payload_to_dict(pay))
-                                    if q_aux or k_aux:
-                                        rp_d["n_q_aux"] = len(q_aux)
-                                        rp_d["n_k_aux"] = len(k_aux)
-                                        # Shared runtime (cos, sin) tables still have distinct row angles for off-diagonal (i != j) scores.
-                                        rp_d["same_pos"] = False
-                                    elif "rope_angle_rad" in pq and "rope_angle_rad" in pk:
+                                    if "rope_angle_rad" in pq and "rope_angle_rad" in pk:
                                         rel_a = float(pq["rope_angle_rad"]) - float(pk["rope_angle_rad"])
                                         rp_d["rel_angle_rad"] = rel_a
                                         rp_d["same_pos"] = (rel_a == 0.0)
@@ -515,8 +510,7 @@ class EGraph:
                                         rp_d["q_theta_id"] = tq_id
                                         rp_d["k_theta_id"] = tk_id
                                         rp_d["same_pos"] = bool(tq_id and tq_id == tk_id and tq_id != "default")
-                                    rel_ch = (cq.children[0], ck.children[0], *q_aux, *k_aux) if (not rp_d["same_pos"] and (q_aux or k_aux)) else (cq.children[0], ck.children[0])
-                                    pending.append((cid, ENode("dot_rel_rope", rel_ch, tuple(sorted(rp_d.items()))), "egraph:rope_rel_dot"))
+                                    pending.append((cid, ENode("dot_rel_rope", (cq.children[0], ck.children[0]), tuple(sorted(rp_d.items()))), "egraph:rope_rel_dot"))
                         elif op == "adjoint" and len(ch) == 1: pending.extend((cid, ENode("rope_inv" if c.op == "rope" else "rope", (self.add(ENode("adjoint", (c.children[0],))),), c.payload), f"egraph:adjoint_{c.op}_to_{'rope_inv' if c.op == 'rope' else 'rope'}") for c in c0 if c.op in ("rope", "rope_inv") and len(c.children) == 1)
                     if en["diag_gauge"]:
                         if can_absorb_ortho_into_weight(nd.tile_op) and len(ch) == 2:
@@ -794,7 +788,7 @@ def mesh_ir_to_egraph(
                 pay_d["top_k"] = int(ad["top_k"])
             if isinstance(ad.get("wire_codec"), str) and ad["wire_codec"]:
                 pay_d["wire_codec"] = str(ad["wire_codec"])
-            eid = eg.add(ENode(en_op, (ch[0],), tuple(sorted(pay_d.items())), op))
+            eid = eg.add(ENode(en_op, ch, tuple(sorted(pay_d.items())), op))
         elif op_kind_s in ("quant", "quant_nvfp4") or int(getattr(nd, "kind", -1)) == 92:
             q_op = "quant_nvfp4" if (op_kind_s == "quant_nvfp4" or "nvfp4" in str(ad.get("codec", ad.get("wire_codec", ""))).lower()) else "quant"
             q_pay: dict[str, Any] = {"bpe": float(ad.get("bpe", 4.5 if q_op == "quant_nvfp4" else 8.0))}
@@ -1042,7 +1036,7 @@ def extracted_expr_to_mesh_ir(
                 sync_mode=str(getattr(ceff, "sync_mode", "event") or "event"),
             )
             eff_n = replace(
-                _remap_effects(tpl_tx, (child_names[0],), (out_nm,)),
+                _remap_effects(tpl_tx, tuple(child_names), (out_nm,)),
                 collective=new_ceff,
             )
             tpl_tx_attrs = dict(getattr(tpl_tx, "attrs", None) or {})
@@ -1084,7 +1078,7 @@ def extracted_expr_to_mesh_ir(
                 nir.IRNode(
                     kind=nir.MG_OP_EP_RDMA_DISPATCH if expr.op == "ep_dispatch" else nir.MG_OP_ALLREDUCE,
                     mg_dtype=in0_dt,
-                    inputs=[child_names[0]],
+                    inputs=list(child_names),
                     outputs=[out_nm],
                     u=[int(math.prod(out_sh)), 0, 0, 0, 0, 0, 0, 0],
                     attrs=tx_attrs,
