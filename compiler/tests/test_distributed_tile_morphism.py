@@ -496,13 +496,17 @@ def test_fission_traversal_epochs_and_metadata_injection() -> None:
     ld_rag = solved.solver_ledger.with_property(
         "collective_execution", "ar0", cex_rag, producer="test_rag", consumer_scope=SCOPE_EXECUTION_BACKEND, allow_refine=True,
     )
+    mm0_tp = by_id["mm0"].tile_program
+    assert mm0_tp is not None
     mm0_10t = replace(
         by_id["mm0"],
-        tile_program=replace(by_id["mm0"].tile_program, m=10 * bm0),
+        tile_program=replace(mm0_tp, m=10 * bm0),
     )
     solved_rag = replace(solved, ops=(mm0_10t, by_id["ar0"], by_id["mm_unrelated"]), solver_ledger=ld_rag)
     inj_rag = inject_outer_fission_metadata(solved_rag)
-    md_rag = dict({op.op_id: op for op in inj_rag.ops}["mm0"].tile_program.metadata)
+    inj_mm0_tp = {op.op_id: op for op in inj_rag.ops}["mm0"].tile_program
+    assert inj_mm0_tp is not None
+    md_rag = dict(inj_mm0_tp.metadata)
     assert md_rag.get("quotient_m_extents") == (3, 5, 2)
     assert md_rag.get("quotient_gm") == 3
 
