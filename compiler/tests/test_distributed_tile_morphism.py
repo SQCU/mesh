@@ -459,9 +459,52 @@ def test_fission_traversal_epochs_and_metadata_injection() -> None:
     md_unrel = dict(tp_unrel.metadata)
     assert md0["fission_epochs"] == 2
     assert md0["fission_row_bounds"] == ((0, 64), (64, 128))
-    assert "fission_m_bounds" in md0 and md0["fission_m_bounds"][0][0] == 0
+    bm0 = max(1, int(getattr(by_id["mm0"].plan, "bm", 64) or 64))
+    mt0 = max(1, (128 + bm0 - 1) // bm0)
+    exp_tb = ((0, max(1, (64 + bm0 - 1) // bm0)), (max(1, (64 + bm0 - 1) // bm0), mt0))
+    assert md0["fission_m_bounds"] == exp_tb
     assert "quotient_gm" in md0 and "quotient_gn" in md0
     assert "fission_epochs" not in md_unrel, "Unrelated op must NOT be annotated by stage_transfer_ids fission!"
+
+    # L27: tile-quantized fission pricing refuses phantom 2-epoch speedup when outer_extent fits in 1 bm tile
+    f_1tile = solve_fission_traversal_epochs(
+        64, [(4 * 1024 * 1024, 20.0, 120.0)],
+        cache_cap_bytes=32 * 1024 * 1024, cache_bw_gbs=3000.0, dram_bw_gbs=400.0,
+        launch_alpha_us=1.0, max_epochs=4, tile_m=64,
+    )
+    assert not f_1tile.enabled and f_1tile.num_epochs == 1 and f_1tile.speedup == 1.0
+    f_2tile = solve_fission_traversal_epochs(
+        128, [(4 * 1024 * 1024, 20.0, 120.0)],
+        cache_cap_bytes=32 * 1024 * 1024, cache_bw_gbs=3000.0, dram_bw_gbs=400.0,
+        launch_alpha_us=1.0, max_epochs=4, tile_m=64,
+    )
+    assert f_2tile.enabled and f_2tile.num_epochs == 2 and f_2tile.epoch_bounds == ((0, 64), (64, 128))
+
+    # L28: consumer ragged quotient extents (3, 5, 2) propagate verbatim to 10-tile producer traversal fibers
+    qp_rag = solve_sync_group_quotient(10, 4, target_groups=3, prefer_axis="ragged", ragged_group_extents=(3, 5, 2))
+    assert qp_rag.axis_mode == "ragged" and qp_rag.ragged_group_extents == (3, 5, 2)
+    trav_rag = solve_cta_swizzle_traversal(
+        10, 4, bm=32, bn=64, k_dim=256, quotient_m_extents=qp_rag.ragged_group_extents,
+    )
+    rag_fms = tuple(f[4] for f in trav_rag._fibers())
+    assert rag_fms == (3, 5, 2), f"Expected ragged fiber row extents (3, 5, 2), got {rag_fms}"
+    assert tuple(trav_rag.group_tile_count(g) for g in range(3)) == (12, 20, 8)
+    # Propagate through inject_outer_fission_metadata on a 10-tile producer op
+    ar_cex = solved.solver_ledger.get("collective_execution", "ar0")
+    assert ar_cex is not None
+    cex_rag = replace(ar_cex, quotient_plan=qp_rag)
+    ld_rag = solved.solver_ledger.with_property(
+        "collective_execution", "ar0", cex_rag, producer="test_rag", consumer_scope=SCOPE_EXECUTION_BACKEND, allow_refine=True,
+    )
+    mm0_10t = replace(
+        by_id["mm0"],
+        tile_program=replace(by_id["mm0"].tile_program, m=10 * bm0),
+    )
+    solved_rag = replace(solved, ops=(mm0_10t, by_id["ar0"], by_id["mm_unrelated"]), solver_ledger=ld_rag)
+    inj_rag = inject_outer_fission_metadata(solved_rag)
+    md_rag = dict({op.op_id: op for op in inj_rag.ops}["mm0"].tile_program.metadata)
+    assert md_rag.get("quotient_m_extents") == (3, 5, 2)
+    assert md_rag.get("quotient_gm") == 3
 
     # L41: conflicting outer_fission_plan in receipt vs schedule must fail-closed (ValueError)
     fp_conflict = replace(fp, fission_factor=4)
@@ -636,6 +679,16 @@ def test_discharged_transfer_plans_and_slab_offset_binding() -> None:
     assert cex_r0.stages[0].rank_row_counts == (8, 8, 4)
     assert any(st.role == "stratum_leader_merge" for st in cex_r0.stages)
 
+    # L42: singleton stratum (collective_plan=None) leader MUST ALSO emit matching stratum_leader_merge!
+    cex_all_act = replace(cex_d, discharged_stage_participant_subset=None)
+    cex_l0, _ = apply_discharged_transfer_plans(cex_all_act, rank=0, world_size=3, total_rows=20, row_bytes=512)
+    cex_l2, _ = apply_discharged_transfer_plans(cex_all_act, rank=2, world_size=3, total_rows=20, row_bytes=512)
+    lm0 = [st for st in cex_l0.stages if st.role == "stratum_leader_merge"]
+    lm2 = [st for st in cex_l2.stages if st.role == "stratum_leader_merge"]
+    assert len(lm0) == 1 and len(lm2) == 1, f"Singleton stratum leader missed merge: lm0={len(lm0)}, lm2={len(lm2)}"
+    assert lm0[0].peer_mask == lm2[0].peer_mask == ((1 << 0) | (1 << 2))
+    assert lm0[0].flow_slices == lm2[0].flow_slices
+
     # Also verify active_participants resolution when contributors_mask == 0 with reordered participants (1, 0)
     sub_plan_nomask = StageParticipantSubsetPlan(
         active_participants=(1,), dropped_participants=(0, 2), contributors_mask=0,
@@ -704,8 +757,21 @@ def test_sm120_transfer_quotient_col_2d_and_routing_hypergraph() -> None:
     solved_2d = replace(solved, solver_ledger=new_ledger)
     cmg = CompiledSM120MeshGraph(solved_2d, world_size=2, rank=0, node=node)
 
-    # Verify L45 slab binding: carved strictly inside colored slab without arena extension beyond page_table_plan
+    # Verify L45 slab binding: carved strictly inside colored slab with ZERO post-slab arena extension!
+    from mesh_compiler.solved_graph_executor import align_up
     assert cmg._bound_ipc_slab_offsets.get("ar0") == solved_2d.page_table_plan.slab_offsets[slab_key]
+    expected_pt_bytes = align_up(max(64, int(solved_2d.page_table_plan.total_page_table_bytes)))
+    assert cmg.slot_bytes[cmg._shared_pt_slot] == expected_pt_bytes, (
+        f"SM120 2D transfer escaped colored slab: arena={cmg.slot_bytes[cmg._shared_pt_slot]}B > planned={expected_pt_bytes}B"
+    )
+    slab_base = int(solved_2d.page_table_plan.slab_offsets[slab_key])
+    slab_sz = int(next(s.size_bytes for s in solved_2d.slab_lifetimes if s.slab_id == "__slab_ar0"))
+    for s_idx, s_nm in enumerate(cmg.slot_names):
+        if "__2d_tx_pack" in s_nm or "__2d_rx_out" in s_nm:
+            a_off = int(cmg.slot_alias_offset[s_idx])
+            assert slab_base <= a_off and a_off + int(cmg.slot_bytes[s_idx]) <= slab_base + slab_sz, (
+                f"2D staging slot {s_nm} [{a_off}, {a_off + cmg.slot_bytes[s_idx]}) outside slab [{slab_base}, {slab_base + slab_sz})"
+            )
     pub_descs = [d for d in cmg.op_descs if int(d.op_kind) == int(Sm120GraphOpKind.TILE_PUBLISH)]
     fold_descs = [d for d in cmg.op_descs if int(d.op_kind) == int(Sm120GraphOpKind.TILE_AWAIT_FOLD)]
     assert len(pub_descs) == 4 and len(fold_descs) == 4
@@ -718,6 +784,44 @@ def test_sm120_transfer_quotient_col_2d_and_routing_hypergraph() -> None:
     knames = [e.kernel_name for e in cmg._cu_func_entries]
     assert knames.count("sm120_strided_2d_pack") == 4
     assert knames.count("sm120_strided_2d_unpack") == 4
+
+    # L41: changing crossing_transport in solver_ledger directly mutates emitted SM120 transport op descriptors!
+    dummy_nic = 0x12345678
+    ld_p2p = solved.solver_ledger.with_property("crossing_transport", "ar0", "pcie_p2p", producer="test_xport", consumer_scope=SCOPE_EXECUTION_BACKEND, allow_refine=True)
+    ld_nic = solved.solver_ledger.with_property("crossing_transport", "ar0", "nic_rail", producer="test_xport", consumer_scope=SCOPE_EXECUTION_BACKEND, allow_refine=True)
+    cmg_p2p = CompiledSM120MeshGraph(replace(solved, solver_ledger=ld_p2p), world_size=2, rank=0, node=node, nic_rail_handle=dummy_nic)
+    cmg_nic = CompiledSM120MeshGraph(replace(solved, solver_ledger=ld_nic), world_size=2, rank=0, node=node, nic_rail_handle=dummy_nic)
+    assert cmg_p2p.collective_bindings[0].native_push_symbol == "sm120_tile_publish"
+    assert cmg_nic.collective_bindings[0].native_push_symbol == "sm120_nic_rail_publish"
+    assert any(int(d.op_kind) == int(Sm120GraphOpKind.TILE_PUBLISH) for d in cmg_p2p.op_descs)
+    assert any(int(d.op_kind) == int(Sm120GraphOpKind.NIC_PUBLISH) for d in cmg_nic.op_descs)
+
+    # L36: physical RoutingHypergraph relay hops (0->1->2) take precedence over logical flow_slices (0->2)!
+    from mesh_compiler.fabric_flow_ir import StageFlowSlice
+    l2 = Locus(2, 0, "COMPUTE_CU", "HBM_UNIFIED")
+    occ2: Occ = ((0, "ar0", (2,)), 0, "hop_tx")
+    rhg_relay = RoutingHypergraph(
+        sources=((occ0, l0),),
+        sinks=((occ2, l2),),
+        hops=(
+            Hop(l0, l1, "pcie_p2p", vc_id=0),
+            Hop(l1, l2, "pcie_p2p", vc_id=0),
+        ),
+        fold_vertices=(),
+    )
+    logical_bypass_slice = StageFlowSlice(src_rank=0, dst_rank=2, strip_idx=0, page_start=0, page_count=1, slot_id=0, path_ranks=(0, 2), cable_indices=(0,), src_page_base=0, bw_gbs=50.0)
+    st_rel = replace(orig_cex.stages[0], flow_slices=(logical_bypass_slice,), routing_hypergraph=rhg_relay, peer_mask=0b111)
+    cex_rel = replace(orig_cex, stages=(st_rel,), participants=(0, 1, 2), world_size=3, routing_hypergraph=rhg_relay)
+    ld_rel = solved.solver_ledger.with_property("collective_execution", "ar0", cex_rel, producer="test_rel", consumer_scope=SCOPE_EXECUTION_BACKEND, allow_refine=True)
+    solved_rel = replace(solved, solver_ledger=ld_rel)
+    cmg_r0 = CompiledSM120MeshGraph(solved_rel, world_size=3, rank=0, node=node)
+    cmg_r1 = CompiledSM120MeshGraph(solved_rel, world_size=3, rank=1, node=node)
+    # Rank 0 publishes to peer rank 1 (relay), NOT peer rank 2!
+    r0_pub_slots = [cmg_r0.slot_names[int(d.out_slots[1])] for d in cmg_r0.op_descs if int(d.op_kind) == int(Sm120GraphOpKind.TILE_PUBLISH)]
+    assert any("_r1_" in nm or "r1" in nm for nm in r0_pub_slots) and not any("r2" in nm for nm in r0_pub_slots), f"Rank 0 bypassed relay: {r0_pub_slots}"
+    # Relay rank 1 must BOTH receive (from 0) AND transmit (to 2)!
+    assert any(int(d.op_kind) == int(Sm120GraphOpKind.TILE_AWAIT_FOLD) for d in cmg_r1.op_descs)
+    assert any(int(d.op_kind) == int(Sm120GraphOpKind.TILE_PUBLISH) for d in cmg_r1.op_descs)
 
 
 def test_lowering_plan_allows_multi_stream_persistent_transport() -> None:
@@ -874,19 +978,70 @@ def test_live_sm120_invert_sigma_gemm_and_group_doorbell() -> None:
             snr_db = 10.0 * torch.log10(torch.tensor(sig / max(mse, 1e-12))).item()
         assert snr_db > 35.0, f"Live SM120 invert_sigma GEMM SNR too low: {snr_db:.2f} dB"
 
-        # Verify live RTX 5090 fused epilogue published pub_epoch=7 to every group doorbell slot!
-        db_sid = cmg.slot_index("mm0__pub_doorbell")
-        db_off = int(cmg.slot_alias_offset[db_sid])
-        assert cmg.shared_page_table_buf is not None
-        with allow_compiler_frontend():
-            torch.cuda.synchronize()
-            db_vals = cmg.shared_page_table_buf[db_off : db_off + 16].view(torch.int32).cpu().tolist()
-        assert db_vals == [7, 7, 7, 7], f"Live SM120 fused group doorbells did not wake all 4 groups with pub_epoch=7: {db_vals}"
-
-        # Verify persistent invert_sigma emitted exact (epoch, group, tm, tn) tuples on live RTX 5090 silicon!
+        # Verify live RTX 5090 fused epilogue wakes an actual concurrent waiting fold kernel on a 2nd CUDA stream!
         import hashlib as _hl
         from mesh_compiler.sm120_jit_codegen import Sm120JitKernelSource
         from mesh_compiler.sm120_nvrtc_runtime import CudaDriverBinding, NvrtcBinding, pack_kernel_args
+        db_sid = cmg.slot_index("mm0__pub_doorbell")
+        db_off = int(cmg.slot_alias_offset[db_sid])
+        assert cmg.shared_page_table_buf is not None
+        out_sid = cmg.slot_index("y")
+        out_off = int(cmg.slot_alias_offset[out_sid])
+        with allow_compiler_frontend():
+            # Reset doorbell to 0, launch waiting fold kernel on 2nd stream BEFORE producer, then launch producer!
+            cmg.shared_page_table_buf[db_off : db_off + 16].zero_()
+            torch.cuda.synchronize()
+            fold_stream = torch.cuda.Stream()
+            woke_gpu = torch.zeros(4, dtype=torch.int32, device="cuda")
+            grp_sum_gpu = torch.zeros(4, dtype=torch.float32, device="cuda")
+        fold_wait_src = "\n".join([
+            "typedef int int32_t; typedef unsigned int uint32_t; typedef unsigned short uint16_t;",
+            'extern "C" __global__ void await_group_doorbell_fold(volatile uint32_t* db, const uint16_t* y_out, int32_t* woke, float* grp_sums, uint32_t target_ep, int32_t cols) {',
+            '    const int32_t g = (int32_t)blockIdx.x;',
+            '    if (g >= 4 || threadIdx.x != 0) return;',
+            '    unsigned long long spins = 0ULL;',
+            '    while (db[g] < target_ep && spins < 500000000ULL) { ++spins; }',
+            '    if (db[g] >= target_ep) {',
+            '        __threadfence_system();',
+            '        woke[g] = 1;',
+            '        const int32_t r0 = (g < 2) ? (g == 0 ? 0 : 128) : (g == 2 ? 192 : 256);',
+            '        const int32_t r1 = (g < 2) ? (g == 0 ? 128 : 192) : (g == 2 ? 256 : 320);',
+            '        float acc = 0.0f;',
+            '        for (int32_t r = r0; r < r1; ++r) acc += __uint_as_float(((uint32_t)y_out[r * cols]) << 16);',
+            '        grp_sums[g] = acc;',
+            '    }',
+            '}',
+        ])
+        drv = CudaDriverBinding()
+        drv.ensure_context(0)
+        fw_ptx = NvrtcBinding().compile_to_ptx(fold_wait_src)
+        fw_mod, fw_fn = drv.load_ptx_module(fw_ptx, "await_group_doorbell_fold")
+        try:
+            db_ptr = int(cmg.shared_page_table_buf.data_ptr()) + db_off
+            y_ptr = int(cmg.shared_page_table_buf.data_ptr()) + out_off
+            fw_args = pack_kernel_args(("ptr", "ptr", "ptr", "ptr", "u32", "i32"), [db_ptr, y_ptr, woke_gpu.data_ptr(), grp_sum_gpu.data_ptr(), 7, 256])
+            drv.launch_kernel(fw_fn, (4, 1, 1), (32, 1, 1), fw_args, stream=int(fold_stream.cuda_stream))
+            _ = cmg(x_gpu)
+            with allow_compiler_frontend():
+                fold_stream.synchronize()
+                torch.cuda.synchronize()
+                db_vals = cmg.shared_page_table_buf[db_off : db_off + 16].view(torch.int32).cpu().tolist()
+                woke_vals = woke_gpu.cpu().tolist()
+                got_sums = grp_sum_gpu.cpu().tolist()
+                exp_sums = [
+                    float(ref[0:128, 0].sum().item()),
+                    float(ref[128:192, 0].sum().item()),
+                    float(ref[192:256, 0].sum().item()),
+                    float(ref[256:320, 0].sum().item()),
+                ]
+            assert db_vals == [7, 7, 7, 7], f"Live SM120 fused group doorbells did not wake all 4 groups with pub_epoch=7: {db_vals}"
+            assert woke_vals == [1, 1, 1, 1], f"Concurrent waiting fold kernel failed to wake on all 4 groups: {woke_vals}"
+            for gi, (gs, es) in enumerate(zip(got_sums, exp_sums)):
+                assert abs(gs - es) <= max(1.0, 0.05 * abs(es)), f"Group {gi} fold read stale data upon wakeup: got={gs:.3f} vs exp={es:.3f}"
+        finally:
+            drv.unload_module(fw_mod)
+
+        # Verify persistent invert_sigma emitted exact (epoch, group, tm, tn) tuples on live RTX 5090 silicon!
         uneven_spec = solve_cta_swizzle_traversal(5, 4, bm=64, bn=64, k_dim=256, quotient_gm=2, quotient_gn=1, fission_epochs=2)
         probe_lines = [
             "typedef int int32_t;",
@@ -918,8 +1073,6 @@ def test_live_sm120_invert_sigma_gemm_and_group_doorbell() -> None:
             features=(),
         )
         ptx = NvrtcBinding().compile_to_ptx(ksrc.cuda_source)
-        drv = CudaDriverBinding()
-        drv.ensure_context(0)
         mod, fn = drv.load_ptx_module(ptx, ksrc.kernel_name)
         try:
             with allow_compiler_frontend():
@@ -935,3 +1088,80 @@ def test_live_sm120_invert_sigma_gemm_and_group_doorbell() -> None:
             drv.unload_module(mod)
     finally:
         cmg.close()
+
+
+def test_codex_round2_counterexamples_closed() -> None:
+    """Exact regressions for Round-2 counterexamples: L25 directed bcast, L26/L34 Metal per-group pub_cfg + coded qgrp, L29 capacity, L33 sparse NAX, L49 fail-closed roster."""
+    from pathlib import Path
+    from mesh_compiler.air_emitter import AirModuleBuilder
+    from mesh_compiler.hardware_model import air_capability_for_node
+    from mesh_compiler.metal_direct_ring import compute_metal_group_expected_counts, pack_pub_cfg_words
+
+    # L25: directed broadcast with ONLY 0->1 and 0->2 (no 1->2 edge!) succeeds cleanly
+    l0 = Locus(0, 0, "COMPUTE_CU", "HBM_UNIFIED")
+    l1 = Locus(1, 0, "COMPUTE_CU", "HBM_UNIFIED")
+    l2 = Locus(2, 0, "COMPUTE_CU", "HBM_UNIFIED")
+    bcast_sol = solve_steiner_placement_and_routing(
+        (l0, l1, l2),
+        (
+            (l0, l1, 40.0, 2.0, "e01"),
+            (l0, l2, 40.0, 3.0, "e02"),
+        ),
+        demand_mode="broadcast", payload_bytes=65536, root_rank=0,
+    )
+    hop_pairs = {(h.src.node_id, h.dst.node_id) for h in bcast_sol.hypergraph.hops}
+    assert hop_pairs == {(0, 1), (0, 2)}, f"Directed broadcast failed to select 0->1, 0->2: {hop_pairs}"
+
+    # L26 & L34: uneven 1x5 G=4 col quotient & ragged (3,5,2) serialize exact per-group thresholds in pub_cfg
+    q_1x5 = solve_sync_group_quotient(1, 5, target_groups=4, prefer_axis="col")
+    assert q_1x5.group_tile_counts == (2, 1, 1, 1)
+    g_cnts, fallback_e, _rps = compute_metal_group_expected_counts(1, 5, strip_count=4, strip_axis="col", q_plan=q_1x5, fused_producer=True)
+    assert g_cnts == (2, 1, 1, 1) and fallback_e == 2
+    words, _km = pack_pub_cfg_words(
+        strip_count=4, expected_tgs_per_strip=fallback_e, row_tiles_per_strip=_rps, total_qwords=128,
+        group_expected_counts=g_cnts, strip_pushes=((), (), (), ()), port_u64_off={},
+    )
+    assert [words[4 + 3 * s + 2] for s in range(4)] == [2, 1, 1, 1]
+    q_rag = solve_sync_group_quotient(10, 2, target_groups=3, prefer_axis="ragged", ragged_group_extents=(3, 5, 2))
+    rag_cnts, _, _ = compute_metal_group_expected_counts(10, 2, strip_count=3, strip_axis="ragged", q_plan=q_rag, fused_producer=True)
+    assert rag_cnts == (6, 10, 4)
+
+    # L29: capacity invariant over [t, max(t+dur, min_end)) prevents [25, 100.5] overlapping [40, 50] on full-cap DMA
+    mk = price_quotient_epoch_makespan(
+        [
+            ("prod", "apple_nax", 100.0, 4, ()),
+            ("blk_wait", "aux_eng", 40.0, 1, ()),
+            ("dma_block", "dma_nhi", 10.0, 1, ("blk_wait",)),
+            ("dma_pipe", "dma_nhi", 2.0, 4, ("prod",)),
+        ],
+        quotient_overlap_pairs={"dma_pipe": ("prod", 4)},
+    )
+    se = {oid: (st, en) for oid, st, en in mk.op_start_end_us}
+    assert se["dma_block"] == (40.0, 50.0)
+    assert se["dma_pipe"][0] >= 50.0 - 1e-6, f"dma_pipe overlapped full-cap dma_block [40,50]: {se['dma_pipe']}"
+    # Verify total utilization on dma_nhi never exceeds 1.0 at any event point
+    dma_ivs = [se["dma_block"], se["dma_pipe"]]
+    for p in sorted({t for iv in dma_ivs for t in iv}):
+        used = sum(1.0 for st, en in dma_ivs if st <= p + 1e-9 and en > p + 1e-9)
+        assert used <= 1.0 + 1e-9, f"DMA over-capacity ({used}) at t={p}: {dma_ivs}"
+
+    # L33 & L34: sparse_tiles=True emits cleanly (zero UnboundLocalError) & coded NAX publish forwards qgrp_var!
+    mb = AirModuleBuilder(air_capability_for_node(get_node_arch("m5_max")))
+    sp_sparse = mb.emit_nax_composed_gemm("sparse_q", 256, 256, 32, 32, M_exact=128, sparse_tiles=True)
+    assert "define void @sparse_q(" in sp_sparse.air_ir
+    sp_coded = mb.emit_nax_composed_gemm(
+        "coded_pub_q", 256, 256, 32, 64, M_exact=128,
+        pub_mode=True, publish_wire_codec="had8",
+        sram_budget_bytes=32768, quotient_gm=2,
+    )
+    assert "%nc_wc_pub_s = add nuw i32 0, %sigma_qgrp" in sp_coded.air_ir
+    assert "%nc_wc_pub_gei = add nuw i64 %nc_wc_pub_s3, 6" in sp_coded.air_ir
+
+    # L49: fail-closed M6 cluster discovery raises RuntimeError on missing roster (zero silent fallback)
+    import sys as _sys
+    bin_dir = str(Path(__file__).resolve().parents[2] / "bin")
+    if bin_dir not in _sys.path:
+        _sys.path.insert(0, bin_dir)
+    import mesh_pareto_dist as mpd  # type: ignore[import-not-found]
+    with pytest.raises(RuntimeError, match="M6 cluster roster missing"):
+        mpd._discover_m6_cluster_tcp_nodes(Path("/nonexistent/mesh_root_check"))

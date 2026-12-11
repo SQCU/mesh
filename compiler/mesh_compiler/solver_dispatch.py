@@ -205,6 +205,10 @@ def _emit_apple_nax_contract(prog: TileMonoidProgram, plan: ParetoTilePlan, node
         trav_kw["quotient_gm"] = int(meta_d["quotient_gm"])
     if int(meta_d.get("quotient_gn", 1) or 1) > 1:
         trav_kw["quotient_gn"] = int(meta_d["quotient_gn"])
+    if meta_d.get("quotient_m_extents"):
+        trav_kw["quotient_m_extents"] = tuple(int(e) for e in meta_d["quotient_m_extents"])
+    if meta_d.get("quotient_n_extents"):
+        trav_kw["quotient_n_extents"] = tuple(int(e) for e in meta_d["quotient_n_extents"])
     if (not is_sparse_moe) and str(plan.exec_mode) == "codebook_space" and cb_s > 0:
         if splits > 1:
             raise ValueError(f"APPLE_NAX codebook_space does not support split_factor={splits}")

@@ -1048,6 +1048,8 @@ class CtaTraversalSpec:
     fission_epochs: int = 1
     fission_m_bounds: tuple[tuple[int, int], ...] = ()
     l2_working_set_bytes: int = 0
+    quotient_m_extents: tuple[int, ...] = ()
+    quotient_n_extents: tuple[int, ...] = ()
 
     @property
     def total_tiles(self) -> int:
@@ -1076,8 +1078,34 @@ class CtaTraversalSpec:
         bounds = self._epoch_bounds()
         gm = max(1, int(self.quotient_gm))
         gn = max(1, int(self.quotient_gn))
+        mt = max(1, int(self.m_tiles))
         nt = max(1, int(self.n_tiles))
-        c_bnds = _balanced_bounds(nt, gn)
+        if self.quotient_n_extents:
+            n_exts = tuple(int(e) for e in self.quotient_n_extents)
+            if any(e <= 0 for e in n_exts) or sum(n_exts) != nt:
+                raise ValueError(
+                    f"CtaTraversalSpec quotient_n_extents {n_exts} must be positive and sum to n_tiles={nt}"
+                )
+            c_bnds_l: list[tuple[int, int]] = []
+            c_cur = 0
+            for e in n_exts:
+                c_bnds_l.append((c_cur, c_cur + e))
+                c_cur += e
+            c_bnds = tuple(c_bnds_l)
+        else:
+            c_bnds = _balanced_bounds(nt, gn)
+        m_exts = tuple(int(e) for e in self.quotient_m_extents) if self.quotient_m_extents else ()
+        g_m_spans: tuple[tuple[int, int], ...] = ()
+        if m_exts:
+            if any(e <= 0 for e in m_exts):
+                raise ValueError(f"CtaTraversalSpec quotient_m_extents {m_exts} must all be positive")
+            if sum(m_exts) == mt:
+                ms_l: list[tuple[int, int]] = []
+                m_cur = 0
+                for e in m_exts:
+                    ms_l.append((m_cur, m_cur + e))
+                    m_cur += e
+                g_m_spans = tuple(ms_l)
         out: list[tuple[int, int, int, int, int, int, int]] = []
         off = 0
         gid = 0
@@ -1085,7 +1113,27 @@ class CtaTraversalSpec:
             ep_m = ep_hi - ep_lo
             if ep_m <= 0:
                 continue
-            r_local = _balanced_bounds(ep_m, gm)
+            if m_exts:
+                if g_m_spans:
+                    r_local = tuple(
+                        (max(r0, ep_lo) - ep_lo, min(r1, ep_hi) - ep_lo)
+                        for r0, r1 in g_m_spans
+                        if min(r1, ep_hi) > max(r0, ep_lo)
+                    )
+                elif sum(m_exts) == ep_m:
+                    rl_l: list[tuple[int, int]] = []
+                    r_cur = 0
+                    for e in m_exts:
+                        rl_l.append((r_cur, r_cur + e))
+                        r_cur += e
+                    r_local = tuple(rl_l)
+                else:
+                    raise ValueError(
+                        f"CtaTraversalSpec quotient_m_extents {m_exts} sum={sum(m_exts)} "
+                        f"matches neither m_tiles={mt} nor epoch height ep_m={ep_m}"
+                    )
+            else:
+                r_local = _balanced_bounds(ep_m, gm)
             for rl0, rl1 in r_local:
                 m_lo = ep_lo + rl0
                 fm = rl1 - rl0
@@ -1139,7 +1187,7 @@ class CtaTraversalSpec:
         sw = max(1, int(self.swizzle_width))
         fibers = self._fibers()
         step_src = step_expr if step_expr is not None else "blockIdx.y * g_n + blockIdx.x"
-        if len(fibers) <= 1 and not self.fission_m_bounds:
+        if len(fibers) <= 1 and not self.fission_m_bounds and not self.quotient_m_extents and not self.quotient_n_extents:
             return [
                 f"    const int32_t {lin_var} = ({step_src}), swz_w = {sw}, grp_sz = g_m * swz_w, grp_id = {lin_var} / grp_sz, rem_cta = {lin_var} % grp_sz;",
                 f"    const int32_t first_n = grp_id * swz_w, cur_w = min(swz_w, g_n - first_n), bm0 = (rem_cta / cur_w) * {bm}, bn0 = (first_n + (rem_cta % cur_w)) * {bn};",
@@ -1296,14 +1344,18 @@ def solve_cta_swizzle_traversal(
     fission_epochs: int = 1,
     fission_m_bounds: Sequence[tuple[int, int]] = (),
     wave_tiles: int = 0,
+    quotient_m_extents: Sequence[int] = (),
+    quotient_n_extents: Sequence[int] = (),
 ) -> CtaTraversalSpec:
     """Solve L2/SLC-optimal CTA swizzle width strictly within each ``(fission_epoch, quotient_group)`` fiber."""
     mt, nt = max(1, int(m_tiles)), max(1, int(n_tiles))
-    gm = max(1, min(int(quotient_gm), mt))
-    gn = max(1, min(int(quotient_gn), nt))
+    q_m_exts = tuple(int(e) for e in quotient_m_extents if int(e) > 0)
+    q_n_exts = tuple(int(e) for e in quotient_n_extents if int(e) > 0)
+    gm = len(q_m_exts) if q_m_exts else max(1, min(int(quotient_gm), mt))
+    gn = len(q_n_exts) if q_n_exts else max(1, min(int(quotient_gn), nt))
     ep_n = max(1, min(int(fission_epochs), mt))
-    fm = max(1, (mt + ep_n * gm - 1) // (ep_n * gm))
-    fn = max(1, (nt + gn - 1) // gn)
+    fm = max(q_m_exts) if q_m_exts else max(1, (mt + ep_n * gm - 1) // (ep_n * gm))
+    fn = max(q_n_exts) if q_n_exts else max(1, (nt + gn - 1) // gn)
     # Working-set footprint of one swizzle strip of width W along N:
     # A strip reads (fm * bm * K * bpe_a) once per W columns and (W * bn * K * bpe_b) for B;
     # solve W to keep 75% of L2/SLC resident for both A-row reuse and B-column reuse!
@@ -1329,6 +1381,8 @@ def solve_cta_swizzle_traversal(
         swizzle_width=max(1, sw_w), fission_epochs=ep_n,
         fission_m_bounds=tuple((int(lo), int(hi)) for lo, hi in fission_m_bounds),
         l2_working_set_bytes=ws_bytes,
+        quotient_m_extents=q_m_exts,
+        quotient_n_extents=q_n_exts,
     )
 
 
@@ -1365,13 +1419,19 @@ def solve_fission_traversal_epochs(
     launch_alpha_us: float,
     max_epochs: int = 4,
     backend_lowers_fission: bool = True,
+    tile_m: int = 1,
 ) -> FissionEpochSchedule:
-    """Solve cache-bounded outer-fission ``phi_cache`` epochs (zero phantom speedup if unlowered)."""
+    """Solve cache-bounded outer-fission ``phi_cache`` epochs quantized to producer ``tile_m`` height."""
     ext = max(0, int(outer_extent))
+    tm = max(1, int(tile_m))
+    n_tiles = max(1, (ext + tm - 1) // tm) if ext > 0 else 0
     max_ws = max((int(wb) for wb, _, _ in stages), default=0)
     base_us = sum(float(c) + float(a) for _, c, a in stages)
-    if ext < 2 or not stages or cache_cap_bytes <= 0 or not backend_lowers_fission:
-        reason = "backend_fission_disabled" if not backend_lowers_fission else ("outer_extent_lt_2" if ext < 2 else "no_fission_stages")
+    if ext < 2 or n_tiles < 2 or not stages or cache_cap_bytes <= 0 or not backend_lowers_fission:
+        reason = (
+            "backend_fission_disabled" if not backend_lowers_fission
+            else ("outer_extent_lt_2" if ext < 2 else ("outer_tiles_lt_2" if n_tiles < 2 else "no_fission_stages"))
+        )
         bnds = ((0, ext),) if ext > 0 else ()
         return FissionEpochSchedule(False, 1, ext, (ext,) if ext > 0 else (), bnds, max_ws, round(base_us, 4), round(base_us, 4), 1.0, reason)
     if max_ws > int(0.85 * float(cache_cap_bytes)):
@@ -1379,10 +1439,14 @@ def solve_fission_traversal_epochs(
     eff_cache_bw = max(float(dram_bw_gbs), float(cache_bw_gbs), 1.0)
     eff_dram_bw = max(1.0, float(dram_bw_gbs))
     best_slices: tuple[int, ...] = (ext,)
+    best_bnds: tuple[tuple[int, int], ...] = ((0, ext),)
     best_m, best_pipe = 1, base_us
-    for m in range(2, min(ext, max(2, int(max_epochs))) + 1):
-        q, r = divmod(ext, m)
-        slices = tuple(q + (1 if i < r else 0) for i in range(m))
+    for m in range(2, min(n_tiles, max(2, int(max_epochs))) + 1):
+        tile_bnds = _balanced_bounds(n_tiles, m)
+        row_bnds = tuple((t0 * tm, min(ext, t1 * tm)) for t0, t1 in tile_bnds)
+        slices = tuple(r1 - r0 for r0, r1 in row_bnds)
+        if len(slices) != m or any(sz <= 0 for sz in slices):
+            continue
         comp_free = 0.0
         async_done = [0.0] * m
         for w_b, c_us, a_us in stages:
@@ -1399,17 +1463,12 @@ def solve_fission_traversal_epochs(
             async_done = next_done
         tot_pipe = max(comp_free, max(async_done))
         if tot_pipe < best_pipe - 1e-3:
-            best_m, best_pipe, best_slices = m, tot_pipe, slices
+            best_m, best_pipe, best_slices, best_bnds = m, tot_pipe, slices, row_bnds
     enabled = best_m >= 2 and best_pipe < base_us - 1e-3
     sp = round(base_us / max(best_pipe, 1e-6), 4) if enabled else 1.0
-    bnds_l: list[tuple[int, int]] = []
-    cur = 0
-    for sz in best_slices:
-        bnds_l.append((cur, cur + sz))
-        cur += sz
     return FissionEpochSchedule(
         enabled=enabled, num_epochs=best_m, outer_extent=ext, slice_extents=best_slices,
-        epoch_bounds=tuple(bnds_l), working_set_bytes=max_ws,
+        epoch_bounds=best_bnds, working_set_bytes=max_ws,
         baseline_us=round(base_us, 4), pipelined_us=round(best_pipe, 4), speedup=sp,
         reason="cache_resident_pipeline_overlap" if enabled else "no_net_latency_gain",
     )
@@ -1594,11 +1653,17 @@ def solve_steiner_placement_and_routing(
             best_choice: tuple[float, Locus, Locus, list[Hop], set[Locus]] | None = None
             for t in _sort_loci(remaining):
                 for s in _sort_loci(reached):
-                    hs, c_st, rls = _mk_hops_for_pair(s, t, vc) if is_bcast else _mk_hops_for_pair(t, s, vc)
+                    try:
+                        hs, c_st, rls = _mk_hops_for_pair(s, t, vc) if is_bcast else _mk_hops_for_pair(t, s, vc)
+                    except TileMorphismError:
+                        continue
                     tot_c = dist_from_root.get(s, 0.0) + c_st
                     if best_choice is None or tot_c < best_choice[0] - 1e-12:
                         best_choice = (tot_c, s, t, hs, rls)
-            assert best_choice is not None
+            if best_choice is None:
+                raise TileMorphismError(
+                    f"Unreachable participant(s) {_sort_loci(remaining)} from reached {_sort_loci(reached)} in {dm!r}"
+                )
             tot_c, _s, t, hs, rls = best_choice
             arb_hops.extend(hs)
             relays_used.update(rls)
@@ -1627,39 +1692,53 @@ def solve_steiner_placement_and_routing(
         cl_hops: list[Hop] = []
         cl_relays: set[Locus] = set()
         cl_max = 0.0
+        cl_ok = True
         for u_c in range(ws):
             u_sum = 0.0
             for v_c in range(ws):
                 if u_c == v_c:
                     continue
-                hs, c_uv, rls = _mk_hops_for_pair(loci[u_c], loci[v_c], u_c)
+                try:
+                    hs, c_uv, rls = _mk_hops_for_pair(loci[u_c], loci[v_c], u_c)
+                except TileMorphismError:
+                    cl_ok = False
+                    break
                 cl_hops.extend(hs)
                 cl_relays.update(rls)
                 u_sum += c_uv / float(ws) if dm in ("reduce_scatter", "all_to_all", "alltoall") else c_uv
+            if not cl_ok:
+                break
             cl_max = max(cl_max, u_sum)
-        cands.append(SteinerRoutingSolution(
-            RoutingHypergraph(sources, sinks, tuple(cl_hops), fvs_all),
-            "relay_switch" if cl_relays else "direct_clique",
-            round(cl_max, 4), _sort_loci(cl_relays), 1 if not cl_relays else 2,
-        ))
+        if cl_ok:
+            cands.append(SteinerRoutingSolution(
+                RoutingHypergraph(sources, sinks, tuple(cl_hops), fvs_all),
+                "relay_switch" if cl_relays else "direct_clique",
+                round(cl_max, 4), _sort_loci(cl_relays), 1 if not cl_relays else 2,
+            ))
 
     # Candidate B: Ring (exact W-1 steps of pb/W for all_reduce / reduce_scatter / all_gather)
     if dm not in ("all_to_all", "alltoall"):
         ring_hops: list[Hop] = []
         ring_relays: set[Locus] = set()
         ring_step_max = 0.0
+        ring_ok = True
         for u_r in range(ws):
             v_r = (u_r + 1) % ws
-            hs, c_uv, rls = _mk_hops_for_pair(loci[u_r], loci[v_r], u_r)
+            try:
+                hs, c_uv, rls = _mk_hops_for_pair(loci[u_r], loci[v_r], u_r)
+            except TileMorphismError:
+                ring_ok = False
+                break
             ring_hops.extend(hs)
             ring_relays.update(rls)
             ring_step_max = max(ring_step_max, c_uv)
-        ring_steps = (2 * (ws - 1)) if dm in ("all_reduce", "allreduce", "online_softmax") else (ws - 1)
-        ring_cost = ring_steps * (ring_step_max / float(ws))
-        cands.append(SteinerRoutingSolution(
-            RoutingHypergraph(sources, sinks, tuple(ring_hops), fvs_all),
-            "ring", round(ring_cost, 4), _sort_loci(ring_relays), ws - 1,
-        ))
+        if ring_ok:
+            ring_steps = (2 * (ws - 1)) if dm in ("all_reduce", "allreduce", "online_softmax") else (ws - 1)
+            ring_cost = ring_steps * (ring_step_max / float(ws))
+            cands.append(SteinerRoutingSolution(
+                RoutingHypergraph(sources, sinks, tuple(ring_hops), fvs_all),
+                "ring", round(ring_cost, 4), _sort_loci(ring_relays), ws - 1,
+            ))
 
     # Candidate C: Heterogeneous subgroup tree (group fast intra-island ranks first, then cross-island exchange)
     if ws >= 4 and dm in ("all_reduce", "allreduce", "reduce_scatter", "all_gather"):
@@ -1689,28 +1768,41 @@ def solve_steiner_placement_and_routing(
             sg_relays: set[Locus] = set()
             intra_us = 0.0
             leaders: list[int] = []
+            sg_ok = True
             for gi, grp in enumerate(groups_r):
                 ldr = grp[0]
                 leaders.append(ldr)
                 for m_r in grp[1:]:
-                    hs1, c1, r1 = _mk_hops_for_pair(loci[m_r], loci[ldr], gi)
-                    hs2, c2, r2 = _mk_hops_for_pair(loci[ldr], loci[m_r], gi + 16)
+                    try:
+                        hs1, c1, r1 = _mk_hops_for_pair(loci[m_r], loci[ldr], gi)
+                        hs2, c2, r2 = _mk_hops_for_pair(loci[ldr], loci[m_r], gi + 16)
+                    except TileMorphismError:
+                        sg_ok = False
+                        break
                     sg_hops.extend(hs1)
                     if dm in ("all_reduce", "allreduce", "all_gather"):
                         sg_hops.extend(hs2)
                     sg_relays.update(r1 | r2)
                     intra_us = max(intra_us, c1 + (c2 if dm in ("all_reduce", "allreduce", "all_gather") else 0.0))
+                if not sg_ok:
+                    break
             inter_us = 0.0
-            for i_l, u_l in enumerate(leaders):
-                v_l = leaders[(i_l + 1) % len(leaders)]
-                hs_l, c_l, r_l = _mk_hops_for_pair(loci[u_l], loci[v_l], 32 + i_l)
-                sg_hops.extend(hs_l)
-                sg_relays.update(r_l)
-                inter_us = max(inter_us, c_l * float(len(leaders) - 1) / float(max(1, len(leaders))))
-            cands.append(SteinerRoutingSolution(
-                RoutingHypergraph(sources, sinks, tuple(sg_hops), fvs_all),
-                "subgroup_tree", round(intra_us + inter_us, 4), _sort_loci(sg_relays), 3,
-            ))
+            if sg_ok:
+                for i_l, u_l in enumerate(leaders):
+                    v_l = leaders[(i_l + 1) % len(leaders)]
+                    try:
+                        hs_l, c_l, r_l = _mk_hops_for_pair(loci[u_l], loci[v_l], 32 + i_l)
+                    except TileMorphismError:
+                        sg_ok = False
+                        break
+                    sg_hops.extend(hs_l)
+                    sg_relays.update(r_l)
+                    inter_us = max(inter_us, c_l * float(len(leaders) - 1) / float(max(1, len(leaders))))
+            if sg_ok:
+                cands.append(SteinerRoutingSolution(
+                    RoutingHypergraph(sources, sinks, tuple(sg_hops), fvs_all),
+                    "subgroup_tree", round(intra_us + inter_us, 4), _sort_loci(sg_relays), 3,
+                ))
 
     # Candidate D: Explicit relay-switch star (when relay_candidates or non-participant high-degree hub exists)
     all_rel_cands = tuple(dict.fromkeys([*relay_candidates, *(l for l in adj if l not in loci)]))
@@ -1739,7 +1831,7 @@ def solve_steiner_placement_and_routing(
         ))
 
     if not cands:
-        raise TileMorphismError(f"No valid Steiner routing candidate found for demand_mode={demand_mode!r} over {ws} participants")
+        raise TileMorphismError(f"Unreachable participants: no valid Steiner routing candidate found for demand_mode={demand_mode!r} over {ws} participants")
     return min(cands, key=lambda s: (s.est_comm_us, s.hop_depth))
 
 
@@ -1776,15 +1868,18 @@ def price_quotient_epoch_makespan(
     op_end: dict[str, float] = {}
     additive = 0.0
 
-    def _earliest_fit(eng: str, earliest_t: float, dur: float, util: float) -> float:
+    def _earliest_fit(eng: str, earliest_t: float, dur: float, util: float, min_end: float = 0.0) -> float:
         ivs = eng_intervals.get(eng)
-        if not ivs or dur <= 0.0:
+        if not ivs or (dur <= 0.0 and min_end <= earliest_t):
             return earliest_t
         u = min(1.0, max(0.01, float(util)))
         t = earliest_t
         while True:
+            end_t = max(t + dur, min_end)
+            if end_t <= t + 1e-12:
+                return t
             overlap_end: float | None = None
-            pts = sorted({t} | {st for st, en, _ in ivs if t < st < t + dur} | {en for st, en, _ in ivs if t < en < t + dur})
+            pts = sorted({t} | {st for st, en, _ in ivs if t < st < end_t} | {en for st, en, _ in ivs if t < en < end_t})
             for p in pts:
                 active = [en for st, en, _uv in ivs if st <= p + 1e-12 and en > p + 1e-12]
                 used = sum(uv for st, en, uv in ivs if st <= p + 1e-12 and en > p + 1e-12)
@@ -1813,7 +1908,7 @@ def price_quotient_epoch_makespan(
                 min_end = max(min_end, op_end[d] + dur / float(q_g))
             else:
                 ready = max(ready, op_end[d])
-        t_st = _earliest_fit(eng, ready, dur, util)
+        t_st = _earliest_fit(eng, ready, dur, util, min_end=min_end)
         t_en = max(t_st + dur, min_end)
         op_start[oid] = t_st
         op_end[oid] = t_en

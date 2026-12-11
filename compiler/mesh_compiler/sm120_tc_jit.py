@@ -483,6 +483,8 @@ def _resolve_sm120_cta_traversal(
     nt = max(1, (n_v + bn - 1) // bn)
     q_gm = max(1, int(meta.get("quotient_gm", 1) or 1))
     q_gn = max(1, int(meta.get("quotient_gn", 1) or 1))
+    q_m_exts = tuple(int(e) for e in (meta.get("quotient_m_extents") or ()) if int(e) > 0)
+    q_n_exts = tuple(int(e) for e in (meta.get("quotient_n_extents") or ()) if int(e) > 0)
     f_ep = max(1, int(meta.get("fission_epochs", 1) or 1))
     f_bnds = tuple((int(a), int(b)) for a, b in (meta.get("fission_m_bounds") or ()))
     l2_b = max(1024 * 1024, int(meta.get("l2_bytes", 96 * 1024 * 1024) or (96 * 1024 * 1024)))
@@ -490,7 +492,7 @@ def _resolve_sm120_cta_traversal(
         mt, nt, bm=bm, bn=bn, k_dim=k_v, l2_bytes=l2_b,
         elem_bytes_a=elem_bytes_a, elem_bytes_b=elem_bytes_b,
         quotient_gm=q_gm, quotient_gn=q_gn, fission_epochs=f_ep,
-        fission_m_bounds=f_bnds,
+        fission_m_bounds=f_bnds, quotient_m_extents=q_m_exts, quotient_n_extents=q_n_exts,
     )
 
 

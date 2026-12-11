@@ -310,13 +310,15 @@ def apply_discharged_transfer_plans(
     eff_stage_ranks: frozenset[int] | None = active_ranks
     if subgroup_ranks is not None:
         eff_stage_ranks = (subgroup_ranks & active_ranks) if active_ranks is not None else subgroup_ranks
-    # If subgroup_cex has solved stages for this stratum, remap its local ranks -> global ranks
+    # If subgroup_cex has solved stages for this stratum, remap its local ranks -> global ranks;
+    # singleton strata have no intra-stratum subgroup stage but still emit the cross-stratum leader merge.
     base_stages = stages
+    remapped_sg: list[Any] | None = None
     if subgroup_cex is not None and tuple(getattr(subgroup_cex, "stages", ()) or ()):
         sg_parts = tuple(int(x) for x in (getattr(subgroup_cex, "participants", None) or ()))
         sg_local_to_global = [_resolve_participant_rank(nid) for nid in sg_parts]
         if sg_local_to_global and all(0 <= gr < world_size for gr in sg_local_to_global):
-            remapped_sg: list[Any] = []
+            remapped_sg = []
             for st_s in subgroup_cex.stages:
                 raw_fs = tuple(getattr(st_s, "flow_slices", ()) or ())
                 new_fs = tuple(
@@ -337,22 +339,25 @@ def apply_discharged_transfer_plans(
                     wire_codec=subgroup_wire_codec or st_s.wire_codec,
                     dst_is_final=(len(stratum_leader_ranks) <= 1),
                 ))
-            # Append cross-stratum leader merge stage when multiple strata exist and this rank is a leader
-            if len(stratum_leader_ranks) > 1 and rank in stratum_leader_ranks and stages:
-                lead_mask = sum(1 << r for r in stratum_leader_ranks if active_ranks is None or r in active_ranks)
-                lead_flows = tuple(
-                    fl for fl in (getattr(stages[-1], "flow_slices", ()) or ())
-                    if int(fl.src_rank) in stratum_leader_ranks and int(fl.dst_rank) in stratum_leader_ranks
-                )
-                remapped_sg.append(replace(
-                    stages[-1],
-                    stage_idx=len(remapped_sg),
-                    role="stratum_leader_merge",
-                    peer_mask=lead_mask,
-                    flow_slices=lead_flows,
-                    dst_is_final=True,
-                ))
-            base_stages = tuple(remapped_sg)
+    elif subgroup_ranks is not None and len(subgroup_ranks) == 1 and len(stratum_leader_ranks) > 1:
+        remapped_sg = []
+    if remapped_sg is not None:
+        # Append cross-stratum leader merge stage identically for ALL stratum leaders (multi-rank & singleton)
+        if len(stratum_leader_ranks) > 1 and rank in stratum_leader_ranks and stages:
+            lead_mask = sum(1 << r for r in stratum_leader_ranks if active_ranks is None or r in active_ranks)
+            lead_flows = tuple(
+                fl for fl in (getattr(stages[-1], "flow_slices", ()) or ())
+                if int(fl.src_rank) in stratum_leader_ranks and int(fl.dst_rank) in stratum_leader_ranks
+            )
+            remapped_sg.append(replace(
+                stages[-1],
+                stage_idx=len(remapped_sg),
+                role="stratum_leader_merge",
+                peer_mask=lead_mask,
+                flow_slices=lead_flows,
+                dst_is_final=True,
+            ))
+        base_stages = tuple(remapped_sg)
 
     new_stages = []
     changed = base_stages is not stages
@@ -478,6 +483,9 @@ def inject_outer_fission_metadata(solved: SolvedTileGraph) -> SolvedTileGraph:
                 pm["quotient_gn"] = max(1, int(getattr(qp, "gn", 1) or 1))
                 pm["quotient_total_groups"] = max(1, int(getattr(qp, "total_groups", 1) or 1))
                 pm["quotient_axis_mode"] = str(getattr(qp, "axis_mode", "row"))
+                rag_exts = tuple(int(e) for e in (getattr(qp, "ragged_group_extents", ()) or ()) if int(e) > 0)
+                if rag_exts:
+                    pm["quotient_ragged_extents"] = rag_exts
                 if isinstance(dr_pid, str) and dr_pid == prod_id and int(getattr(qp, "total_groups", 1) or 1) > 1:
                     pm["emit_group_publish_doorbell"] = True
 
@@ -504,6 +512,30 @@ def inject_outer_fission_metadata(solved: SolvedTileGraph) -> SolvedTileGraph:
             out_tb[-1] = (out_tb[-1][0], mt)
         return tuple(out_tb)
 
+    def _ragged_extents_to_tile_extents(rag_exts: tuple[int, ...], bm: int, m_rows: int, m_tiles: int) -> tuple[int, ...]:
+        if not rag_exts:
+            return ()
+        mt = max(1, int(m_tiles))
+        if sum(rag_exts) == mt:
+            return rag_exts
+        eff_bm = max(1, int(bm))
+        if sum(rag_exts) == int(m_rows):
+            if all((e % eff_bm) == 0 and (e // eff_bm) > 0 for e in rag_exts) and sum(e // eff_bm for e in rag_exts) == mt:
+                return tuple(e // eff_bm for e in rag_exts)
+            acc_r = 0
+            prev_t = 0
+            out_te: list[int] = []
+            for idx, re_i in enumerate(rag_exts):
+                acc_r += re_i
+                t_hi = mt if (idx + 1 == len(rag_exts)) else min(mt, max(prev_t + 1, (acc_r + eff_bm - 1) // eff_bm))
+                if t_hi > prev_t:
+                    out_te.append(t_hi - prev_t)
+                    prev_t = t_hi
+            if prev_t < mt and out_te:
+                out_te[-1] += mt - prev_t
+            return tuple(out_te)
+        return ()
+
     changed = False
     new_ops: list[SolvedTileOp] = []
     for op in solved.ops:
@@ -512,21 +544,31 @@ def inject_outer_fission_metadata(solved: SolvedTileGraph) -> SolvedTileGraph:
             continue
         md = dict(op.tile_program.metadata)
         op_changed = False
+        bm_op = max(1, int(getattr(op.plan, "bm", 0) or getattr(op.plan, "tile_m", 0) or getattr(op.tile_program, "tile_m", 0) or 64))
+        m_rows_op = max(1, int(op.tile_program.m))
+        mt_op = max(1, (m_rows_op + bm_op - 1) // bm_op)
         if op.op_id in fission_targets:
-            bm_op = max(1, int(getattr(op.plan, "bm", 0) or getattr(op.plan, "tile_m", 0) or getattr(op.tile_program, "tile_m", 0) or 64))
-            mt_op = max(1, (max(1, int(op.tile_program.m)) + bm_op - 1) // bm_op)
             tile_bnds = _rows_to_tile_bounds(raw_row_bounds, bm_op, mt_op)
-            if int(md.get("fission_epochs", 1) or 1) != n_ep:
-                md["fission_epochs"] = n_ep
-                op_changed = True
-            if raw_row_bounds and tuple(md.get("fission_row_bounds", ()) or ()) != raw_row_bounds:
-                md["fission_row_bounds"] = raw_row_bounds
-                op_changed = True
-            if tile_bnds and tuple(md.get("fission_m_bounds", ()) or ()) != tile_bnds:
-                md["fission_m_bounds"] = tile_bnds
-                op_changed = True
+            eff_n_ep = len(tile_bnds) if tile_bnds else n_ep
+            if eff_n_ep >= 2:
+                if int(md.get("fission_epochs", 1) or 1) != eff_n_ep:
+                    md["fission_epochs"] = eff_n_ep
+                    op_changed = True
+                if raw_row_bounds and tuple(md.get("fission_row_bounds", ()) or ()) != raw_row_bounds:
+                    md["fission_row_bounds"] = raw_row_bounds
+                    op_changed = True
+                if tile_bnds and tuple(md.get("fission_m_bounds", ()) or ()) != tile_bnds:
+                    md["fission_m_bounds"] = tile_bnds
+                    op_changed = True
         if op.op_id in prod_quotient_meta:
-            for k_q, v_q in prod_quotient_meta[op.op_id].items():
+            pm_op = dict(prod_quotient_meta[op.op_id])
+            raw_rag = tuple(int(e) for e in (pm_op.pop("quotient_ragged_extents", ()) or ()) if int(e) > 0)
+            if raw_rag:
+                rag_tile_exts = _ragged_extents_to_tile_extents(raw_rag, bm_op, m_rows_op, mt_op)
+                if rag_tile_exts:
+                    pm_op["quotient_m_extents"] = rag_tile_exts
+                    pm_op["quotient_gm"] = len(rag_tile_exts)
+            for k_q, v_q in pm_op.items():
                 if md.get(k_q) != v_q:
                     md[k_q] = v_q
                     op_changed = True

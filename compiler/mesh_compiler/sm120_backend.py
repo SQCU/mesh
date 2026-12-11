@@ -693,6 +693,14 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                 p_addr = nic_ptr
             return p_addr - (1 << 64) if p_addr >= (1 << 63) else p_addr
         _nic_transports = ("rdma_roce", "roce", "nic_rail")
+        _p2p_transports = ("pcie_p2p", "pcie", "nvlink", "cuda_ipc", "p2p")
+        discharged_xport = getattr(cex, "discharged_crossing_transport", None) if cex is not None else None
+        dx_kind = str(
+            getattr(discharged_xport, "transport_kind", None)
+            or getattr(discharged_xport, "mode", None)
+            or (discharged_xport if isinstance(discharged_xport, str) else "")
+            or ""
+        ).strip().lower()
         sop_attrs_d = dict(getattr(sop, "attrs", ()) or ())
         fab_links = tuple(getattr(getattr(solved, "fabric", None), "links", ()) or ())
         solved_parts = tuple(getattr(solved, "participants", ()) or ())
@@ -737,6 +745,7 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
         explicit_op_nic = bool(
             (getattr(tx, "transport_kind", "") or "").lower() in _nic_transports
             or str(sop_attrs_d.get("transport_kind", "")).strip().lower() in _nic_transports
+            or dx_kind in _nic_transports
         )
         any_stage_used_nic = False
         n_stages = max(1, len(stages))
@@ -799,7 +808,9 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                 if not locus_to_rank and 0 <= key_l[0] < self.world_size:
                     return key_l[0]
                 return -1
-            # Prefer ordered RoutingHypergraph physical hops when present and mappable, falling back to flow_slices
+            # Prefer physical RoutingHypergraph hops (honoring intermediate relays!) when single-stage
+            # or stage-specific; for multi-stage collectives sharing a whole-collective hypergraph,
+            # expand each stage's flow_slices along its physical path_ranks so relays are never bypassed.
             rhg_edges: list[tuple[int, int]] = []
             if st_rhg is not None and tuple(getattr(st_rhg, "hops", None) or ()):
                 for hop in st_rhg.hops:
@@ -810,7 +821,13 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                 (int(fs.src_rank), int(fs.dst_rank)) for fs in st_flows
                 if int(fs.src_rank) != int(fs.dst_rank)
             ]
-            flow_edges: list[tuple[int, int]] = slice_edges if slice_edges else rhg_edges
+            parent_rhg = getattr(cex, "routing_hypergraph", None) if cex is not None else None
+            use_rhg = bool(rhg_edges) and (
+                not slice_edges
+                or st_rhg is not parent_rhg
+                or (n_stages <= 1 and len(set(rhg_edges)) > len(set(slice_edges)))
+            )
+            flow_edges: list[tuple[int, int]] = rhg_edges if use_rhg else slice_edges
             # General SyncGroup quotient block emission (1D row, 1D col, 2D (gm, gn), and exact rank-local ragged)
             # Computed BEFORE RX slot reservation so stage_buf_bytes covers disjoint 2D packed peer spans!
             q_axis = str(getattr(st_qplan, "axis", None) or st_cur_axis or "row").strip().lower()
@@ -928,6 +945,10 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                     return False
                 if st_explicit_tr:
                     return st_explicit_tr in _nic_transports
+                if dx_kind in _nic_transports:
+                    return True
+                if dx_kind in _p2p_transports:
+                    return False
                 direct_or_path = _hop_transport_is_nic(u, v)
                 if direct_or_path is not None:
                     return direct_or_path
@@ -967,8 +988,8 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                     sub_nb = max(4, s_rows * sub_row_b)
                     blk_in_base_bo = (st_tx_roff + s_r0) * row_b_sm + elem_bo
                     blk_out_base_bo = (st_rx_roff + s_r0) * row_b_sm + elem_bo
-                    blk_tx_stage_s = alloc_staging_slot(f"{sop.op_id}__st{st_idx}_s{s_i}__2d_tx_pack", sub_nb)
-                    blk_rx_stage_s = alloc_staging_slot(f"{sop.op_id}__st{st_idx}_s{s_i}__2d_rx_out", sub_nb)
+                    blk_tx_stage_s = alloc_staging_slot(f"{sop.op_id}__st{st_idx}_s{s_i}__2d_tx_pack", sub_nb, slab_op_id=str(sop.op_id))
+                    blk_rx_stage_s = alloc_staging_slot(f"{sop.op_id}__st{st_idx}_s{s_i}__2d_rx_out", sub_nb, slab_op_id=str(sop.op_id))
                     s_lane_pack = ((lane - 1 + s_i) % SM120_GRAPH_MAX_AUX_STREAMS) + 1
                     descs.append(self._build_cu_func_op_desc(
                         _make_strided_2d_pack_kernel_source(),
@@ -1152,7 +1173,7 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                                     f"SM120 custom/matrix monoid fold {sop.op_id!r} strip write [{rx_dst_bo}..{rx_dst_bo + strip_nb}) "
                                     f"exceeds output edge size {out_edge_bytes}B"
                                 )
-                            peer_unpacked_s = alloc_staging_slot(f"{sop.op_id}__monoid_peer_unpacked_st{st_idx}_s{s_i}_p{rx_p}", max(4, strip_nb))
+                            peer_unpacked_s = alloc_staging_slot(f"{sop.op_id}__monoid_peer_unpacked_st{st_idx}_s{s_i}_p{rx_p}", max(4, strip_nb), slab_op_id=str(sop.op_id))
                             if rx_hop_nic:
                                 rx_nic_u4 = _nic_u4_for_peer(rx_p)
                                 rx_nic_vc, rx_nic_rail = _nic_hop_vc_rail(rx_p, self.rank, vc_eff, s_i)

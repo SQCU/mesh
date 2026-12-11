@@ -9,11 +9,20 @@
 #include <arpa/inet.h>
 #include <dlfcn.h>
 #include <linux/errqueue.h>
+#include <linux/io_uring.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <unistd.h>
+#if __has_include(<infiniband/verbs.h>)
+#include <infiniband/verbs.h>
+#define MESH_HAS_IBVERBS_HDR 1
+#else
+#define MESH_HAS_IBVERBS_HDR 0
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -634,48 +643,10 @@ __host__ __forceinline__ cudaError_t launch_vc_op(bool is_wait, const void* a, v
 }
 
 // ============================================================================
-// Multi-Rail Zero-Copy Pinned-Ring NIC Transport (ws-1 <-> ws-2)
+// Multi-Rail RDMA Verbs (libibverbs) + Linux io_uring Async NIC Transport
 // ============================================================================
 
 struct NicRailFrameHdr { uint32_t vc_id; uint32_t seq; uint64_t payload_bytes; };
-
-static bool drain_zerocopy_completions(int fd) {
-    char cbuf[256];
-    msghdr msg{};
-    msg.msg_control = cbuf;
-    msg.msg_controllen = sizeof(cbuf);
-    while (::recvmsg(fd, &msg, MSG_ERRQUEUE | MSG_DONTWAIT) >= 0) {
-        msg.msg_controllen = sizeof(cbuf);
-    }
-    return true;
-}
-
-static bool io_all_fd(int fd, uint8_t* p, size_t n, bool is_send, bool use_zerocopy = false) {
-    const int send_flags = MSG_NOSIGNAL | ((use_zerocopy && n >= 4096U) ? MSG_ZEROCOPY : 0);
-    while (n > 0) {
-        const ssize_t r = is_send ? ::send(fd, p, n, send_flags) : ::recv(fd, p, n, MSG_WAITALL);
-        if (r <= 0) { if (r < 0 && errno == EINTR) continue; return false; }
-        p += static_cast<size_t>(r); n -= static_cast<size_t>(r);
-    }
-    if (is_send && (send_flags & MSG_ZEROCOPY) != 0) drain_zerocopy_completions(fd);
-    return true;
-}
-
-static bool probe_ibverbs_hca_present() {
-    void* h = ::dlopen("libibverbs.so.1", RTLD_LAZY | RTLD_LOCAL);
-    if (!h) return false;
-    using GetListFn = void** (*)(int*);
-    using FreeListFn = void (*)(void**);
-    auto get_fn = reinterpret_cast<GetListFn>(::dlsym(h, "ibv_get_device_list"));
-    auto free_fn = reinterpret_cast<FreeListFn>(::dlsym(h, "ibv_free_device_list"));
-    int n_dev = 0;
-    if (get_fn && free_fn) {
-        void** devs = get_fn(&n_dev);
-        if (devs) free_fn(devs);
-    }
-    ::dlclose(h);
-    return n_dev > 0;
-}
 
 static bool tune_rail_socket(int fd) {
     int one = 1, sz = 8 * 1024 * 1024;
@@ -683,6 +654,23 @@ static bool tune_rail_socket(int fd) {
     setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof(sz));
     setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sz, sizeof(sz));
     return setsockopt(fd, SOL_SOCKET, SO_ZEROCOPY, &one, sizeof(one)) == 0;
+}
+
+static bool bootstrap_exchange(int fd, const void* tx_buf, void* rx_buf, size_t n, bool tx_first) {
+    auto rw_all = [](int sfd, uint8_t* p, size_t len, bool is_w) -> bool {
+        while (len > 0) {
+            const ssize_t r = is_w ? ::write(sfd, p, len) : ::read(sfd, p, len);
+            if (r <= 0) { if (r < 0 && errno == EINTR) continue; return false; }
+            p += static_cast<size_t>(r); len -= static_cast<size_t>(r);
+        }
+        return true;
+    };
+    if (tx_first) {
+        return rw_all(fd, reinterpret_cast<uint8_t*>(const_cast<void*>(tx_buf)), n, true)
+            && rw_all(fd, reinterpret_cast<uint8_t*>(rx_buf), n, false);
+    }
+    return rw_all(fd, reinterpret_cast<uint8_t*>(rx_buf), n, false)
+        && rw_all(fd, reinterpret_cast<uint8_t*>(const_cast<void*>(tx_buf)), n, true);
 }
 
 static int connect_one_rail(const char* local_ip, int local_port, const char* peer_ip, int peer_port, bool is_server) {
@@ -718,6 +706,234 @@ static int connect_one_rail(const char* local_ip, int local_port, const char* pe
     return -1;
 }
 
+struct IoUringCtx {
+    int ring_fd = -1;
+    void* sq_ptr = MAP_FAILED;
+    void* cq_ptr = MAP_FAILED;
+    size_t sq_sz = 0, cq_sz = 0, sqes_sz = 0;
+    bool single_mmap = false;
+    io_uring_sqe* sqes = nullptr;
+    uint32_t *sq_head = nullptr, *sq_tail = nullptr, *sq_mask = nullptr, *sq_array = nullptr;
+    uint32_t *cq_head = nullptr, *cq_tail = nullptr, *cq_mask = nullptr;
+    io_uring_cqe* cqes = nullptr;
+    uint32_t sq_local_tail = 0, sq_pending = 0;
+
+    bool init(uint32_t entries) {
+        io_uring_params p{};
+        ring_fd = static_cast<int>(::syscall(__NR_io_uring_setup, entries, &p));
+        if (ring_fd < 0) return false;
+        sq_sz = p.sq_off.array + p.sq_entries * sizeof(uint32_t);
+        cq_sz = p.cq_off.cqes + p.cq_entries * sizeof(io_uring_cqe);
+        single_mmap = (p.features & IORING_FEAT_SINGLE_MMAP) != 0U;
+        if (single_mmap) { if (cq_sz > sq_sz) sq_sz = cq_sz; cq_sz = sq_sz; }
+        sq_ptr = ::mmap(nullptr, sq_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, ring_fd, IORING_OFF_SQ_RING);
+        if (sq_ptr == MAP_FAILED) { destroy(); return false; }
+        cq_ptr = single_mmap ? sq_ptr : ::mmap(nullptr, cq_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, ring_fd, IORING_OFF_CQ_RING);
+        if (cq_ptr == MAP_FAILED) { destroy(); return false; }
+        sqes_sz = p.sq_entries * sizeof(io_uring_sqe);
+        void* sqes_vp = ::mmap(nullptr, sqes_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, ring_fd, IORING_OFF_SQES);
+        if (sqes_vp == MAP_FAILED) { destroy(); return false; }
+        sqes = reinterpret_cast<io_uring_sqe*>(sqes_vp);
+        auto* sb = reinterpret_cast<uint8_t*>(sq_ptr);
+        auto* cb = reinterpret_cast<uint8_t*>(cq_ptr);
+        sq_head = reinterpret_cast<uint32_t*>(sb + p.sq_off.head);
+        sq_tail = reinterpret_cast<uint32_t*>(sb + p.sq_off.tail);
+        sq_mask = reinterpret_cast<uint32_t*>(sb + p.sq_off.ring_mask);
+        sq_array = reinterpret_cast<uint32_t*>(sb + p.sq_off.array);
+        cq_head = reinterpret_cast<uint32_t*>(cb + p.cq_off.head);
+        cq_tail = reinterpret_cast<uint32_t*>(cb + p.cq_off.tail);
+        cq_mask = reinterpret_cast<uint32_t*>(cb + p.cq_off.ring_mask);
+        cqes = reinterpret_cast<io_uring_cqe*>(cb + p.cq_off.cqes);
+        sq_local_tail = *sq_tail;
+        sq_pending = 0;
+        return true;
+    }
+
+    io_uring_sqe* get_sqe() {
+        const uint32_t head = __atomic_load_n(sq_head, __ATOMIC_ACQUIRE);
+        if ((sq_local_tail - head) > *sq_mask) return nullptr;
+        const uint32_t idx = sq_local_tail & *sq_mask;
+        sq_array[idx] = idx;
+        ++sq_local_tail;
+        ++sq_pending;
+        io_uring_sqe* sqe = &sqes[idx];
+        std::memset(sqe, 0, sizeof(*sqe));
+        return sqe;
+    }
+
+    void submit(uint32_t min_complete = 0) {
+        const uint32_t to_sub = sq_pending;
+        if (to_sub > 0) {
+            __atomic_store_n(sq_tail, sq_local_tail, __ATOMIC_RELEASE);
+            sq_pending = 0;
+        }
+        if (to_sub == 0 && min_complete == 0) return;
+        const unsigned flags = min_complete > 0 ? IORING_ENTER_GETEVENTS : 0U;
+        (void)::syscall(__NR_io_uring_enter, ring_fd, to_sub, min_complete, flags, nullptr, 0);
+    }
+
+    bool pop_cqe(io_uring_cqe& out) {
+        const uint32_t head = *cq_head;
+        const uint32_t tail = __atomic_load_n(cq_tail, __ATOMIC_ACQUIRE);
+        if (head == tail) return false;
+        out = cqes[head & *cq_mask];
+        __atomic_store_n(cq_head, head + 1U, __ATOMIC_RELEASE);
+        return true;
+    }
+
+    void destroy() {
+        if (sqes) { ::munmap(sqes, sqes_sz); sqes = nullptr; }
+        if (!single_mmap && cq_ptr != MAP_FAILED) { ::munmap(cq_ptr, cq_sz); }
+        cq_ptr = MAP_FAILED;
+        if (sq_ptr != MAP_FAILED) { ::munmap(sq_ptr, sq_sz); sq_ptr = MAP_FAILED; }
+        if (ring_fd >= 0) { ::close(ring_fd); ring_fd = -1; }
+    }
+};
+
+#if MESH_HAS_IBVERBS_HDR
+struct IbvQpHandshake {
+    uint32_t qp_num;
+    uint16_t lid;
+    uint16_t pad;
+    uint32_t rx_rkey;
+    uint32_t pad2;
+    uint64_t rx_vaddr;
+    uint8_t gid[16];
+};
+
+struct IbvRailState {
+    void* dl = nullptr;
+    ibv_context* ctx = nullptr;
+    ibv_pd* pd = nullptr;
+    ibv_mr *tx_mr = nullptr, *rx_mr = nullptr;
+    ibv_cq* cq = nullptr;
+    ibv_qp* qps[kNicMaxRails] = {};
+    uint32_t peer_rkey[kNicMaxRails] = {};
+    uint64_t peer_rx_vaddr[kNicMaxRails] = {};
+    bool active = false;
+    void (*fn_close_device)(ibv_context*) = nullptr;
+    int (*fn_dealloc_pd)(ibv_pd*) = nullptr;
+    int (*fn_dereg_mr)(ibv_mr*) = nullptr;
+    int (*fn_destroy_cq)(ibv_cq*) = nullptr;
+    int (*fn_destroy_qp)(ibv_qp*) = nullptr;
+
+    void destroy(int num_rails) {
+        for (int r = 0; r < num_rails; ++r) { if (qps[r] && fn_destroy_qp) fn_destroy_qp(qps[r]); qps[r] = nullptr; }
+        if (cq && fn_destroy_cq) { fn_destroy_cq(cq); cq = nullptr; }
+        if (tx_mr && fn_dereg_mr) { fn_dereg_mr(tx_mr); tx_mr = nullptr; }
+        if (rx_mr && fn_dereg_mr) { fn_dereg_mr(rx_mr); rx_mr = nullptr; }
+        if (pd && fn_dealloc_pd) { fn_dealloc_pd(pd); pd = nullptr; }
+        if (ctx && fn_close_device) { fn_close_device(ctx); ctx = nullptr; }
+        if (dl) { ::dlclose(dl); dl = nullptr; }
+        active = false;
+    }
+};
+
+static bool try_init_ibverbs_rails(
+    IbvRailState& ib, int num_rails, int* rail_fds, uint32_t is_server_mask,
+    uint8_t* tx_ring_h, uint8_t* rx_ring_h, size_t ring_bytes) {
+    ib.dl = ::dlopen("libibverbs.so.1", RTLD_LAZY | RTLD_LOCAL);
+    if (!ib.dl) return false;
+    auto fn_get = reinterpret_cast<ibv_device**(*)(int*)>(::dlsym(ib.dl, "ibv_get_device_list"));
+    auto fn_free = reinterpret_cast<void(*)(ibv_device**)>(::dlsym(ib.dl, "ibv_free_device_list"));
+    auto fn_open = reinterpret_cast<ibv_context*(*)(ibv_device*)>(::dlsym(ib.dl, "ibv_open_device"));
+    auto fn_pd = reinterpret_cast<ibv_pd*(*)(ibv_context*)>(::dlsym(ib.dl, "ibv_alloc_pd"));
+    auto fn_mr = reinterpret_cast<ibv_mr*(*)(ibv_pd*, void*, size_t, int)>(::dlsym(ib.dl, "ibv_reg_mr"));
+    auto fn_cq = reinterpret_cast<ibv_cq*(*)(ibv_context*, int, void*, ibv_comp_channel*, int)>(::dlsym(ib.dl, "ibv_create_cq"));
+    auto fn_qp = reinterpret_cast<ibv_qp*(*)(ibv_pd*, ibv_qp_init_attr*)>(::dlsym(ib.dl, "ibv_create_qp"));
+    auto fn_mod = reinterpret_cast<int(*)(ibv_qp*, ibv_qp_attr*, int)>(::dlsym(ib.dl, "ibv_modify_qp"));
+    auto fn_qport = reinterpret_cast<int(*)(ibv_context*, uint8_t, ibv_port_attr*)>(::dlsym(ib.dl, "ibv_query_port"));
+    auto fn_gid = reinterpret_cast<int(*)(ibv_context*, uint8_t, int, ibv_gid*)>(::dlsym(ib.dl, "ibv_query_gid"));
+    ib.fn_close_device = reinterpret_cast<void(*)(ibv_context*)>(::dlsym(ib.dl, "ibv_close_device"));
+    ib.fn_dealloc_pd = reinterpret_cast<int(*)(ibv_pd*)>(::dlsym(ib.dl, "ibv_dealloc_pd"));
+    ib.fn_dereg_mr = reinterpret_cast<int(*)(ibv_mr*)>(::dlsym(ib.dl, "ibv_dereg_mr"));
+    ib.fn_destroy_cq = reinterpret_cast<int(*)(ibv_cq*)>(::dlsym(ib.dl, "ibv_destroy_cq"));
+    ib.fn_destroy_qp = reinterpret_cast<int(*)(ibv_qp*)>(::dlsym(ib.dl, "ibv_destroy_qp"));
+    if (!fn_get || !fn_free || !fn_open || !fn_pd || !fn_mr || !fn_cq || !fn_qp || !fn_mod || !fn_qport || !fn_gid) {
+        ib.destroy(num_rails);
+        return false;
+    }
+    int n_dev = 0;
+    ibv_device** devs = fn_get(&n_dev);
+    if (!devs || n_dev <= 0) {
+        if (devs) fn_free(devs);
+        ib.destroy(num_rails);
+        return false;
+    }
+    ibv_port_attr pattr{};
+    for (int i = 0; i < n_dev; ++i) {
+        ibv_context* cand = fn_open(devs[i]);
+        if (!cand) continue;
+        if (fn_qport(cand, 1, &pattr) == 0 && pattr.state == IBV_PORT_ACTIVE) {
+            ib.ctx = cand;
+            break;
+        }
+        if (ib.fn_close_device) ib.fn_close_device(cand);
+    }
+    fn_free(devs);
+    if (!ib.ctx) { ib.destroy(num_rails); return false; }
+    ib.pd = fn_pd(ib.ctx);
+    ib.tx_mr = ib.pd ? fn_mr(ib.pd, tx_ring_h, ring_bytes, IBV_ACCESS_LOCAL_WRITE) : nullptr;
+    ib.rx_mr = ib.pd ? fn_mr(ib.pd, rx_ring_h, ring_bytes, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE) : nullptr;
+    ib.cq = fn_cq(ib.ctx, 256, nullptr, nullptr, 0);
+    if (!ib.pd || !ib.tx_mr || !ib.rx_mr || !ib.cq) { ib.destroy(num_rails); return false; }
+    ibv_gid my_gid{};
+    (void)fn_gid(ib.ctx, 1, 0, &my_gid);
+    for (int r = 0; r < num_rails; ++r) {
+        ibv_qp_init_attr qa{};
+        qa.send_cq = ib.cq; qa.recv_cq = ib.cq; qa.qp_type = IBV_QPT_RC;
+        qa.cap.max_send_wr = 64; qa.cap.max_recv_wr = 64; qa.cap.max_send_sge = 1; qa.cap.max_recv_sge = 1;
+        ib.qps[r] = fn_qp(ib.pd, &qa);
+        if (!ib.qps[r]) { ib.destroy(num_rails); return false; }
+        IbvQpHandshake local_hs{}, peer_hs{};
+        local_hs.qp_num = ib.qps[r]->qp_num;
+        local_hs.lid = pattr.lid;
+        local_hs.rx_rkey = ib.rx_mr->rkey;
+        local_hs.rx_vaddr = reinterpret_cast<uint64_t>(rx_ring_h);
+        std::memcpy(local_hs.gid, my_gid.raw, 16);
+        const bool is_srv = ((is_server_mask >> r) & 1U) != 0U;
+        if (!bootstrap_exchange(rail_fds[r], &local_hs, &peer_hs, sizeof(local_hs), is_srv)) {
+            ib.destroy(num_rails);
+            return false;
+        }
+        ib.peer_rkey[r] = peer_hs.rx_rkey;
+        ib.peer_rx_vaddr[r] = peer_hs.rx_vaddr;
+        ibv_qp_attr attr{};
+        attr.qp_state = IBV_QPS_INIT; attr.pkey_index = 0; attr.port_num = 1;
+        attr.qp_access_flags = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE;
+        if (fn_mod(ib.qps[r], &attr, IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS) != 0) {
+            ib.destroy(num_rails); return false;
+        }
+        std::memset(&attr, 0, sizeof(attr));
+        attr.qp_state = IBV_QPS_RTR; attr.path_mtu = IBV_MTU_1024;
+        attr.dest_qp_num = peer_hs.qp_num; attr.rq_psn = 0;
+        attr.max_dest_rd_atomic = 1; attr.min_rnr_timer = 12;
+        attr.ah_attr.dlid = peer_hs.lid; attr.ah_attr.port_num = 1;
+        if (peer_hs.lid == 0) {
+            attr.ah_attr.is_global = 1; attr.ah_attr.grh.sgid_index = 0; attr.ah_attr.grh.hop_limit = 1;
+            std::memcpy(attr.ah_attr.grh.dgid.raw, peer_hs.gid, 16);
+        }
+        if (fn_mod(ib.qps[r], &attr, IBV_QP_STATE | IBV_QP_AV | IBV_QP_PATH_MTU | IBV_QP_DEST_QPN | IBV_QP_RQ_PSN | IBV_QP_MAX_DEST_RD_ATOMIC | IBV_QP_MIN_RNR_TIMER) != 0) {
+            ib.destroy(num_rails); return false;
+        }
+        std::memset(&attr, 0, sizeof(attr));
+        attr.qp_state = IBV_QPS_RTS; attr.timeout = 14; attr.retry_cnt = 7; attr.rnr_retry = 7;
+        attr.sq_psn = 0; attr.max_rd_atomic = 1;
+        if (fn_mod(ib.qps[r], &attr, IBV_QP_STATE | IBV_QP_TIMEOUT | IBV_QP_RETRY_CNT | IBV_QP_RNR_RETRY | IBV_QP_SQ_PSN | IBV_QP_MAX_QP_RD_ATOMIC) != 0) {
+            ib.destroy(num_rails); return false;
+        }
+        for (int k = 0; k < 32; ++k) {
+            ibv_recv_wr rwr{}, *bad_rwr = nullptr;
+            rwr.wr_id = static_cast<uint64_t>(r);
+            if (ibv_post_recv(ib.qps[r], &rwr, &bad_rwr) != 0) { ib.destroy(num_rails); return false; }
+        }
+    }
+    for (int r = 0; r < num_rails; ++r) { ::close(rail_fds[r]); rail_fds[r] = -1; }
+    ib.active = true;
+    return true;
+}
+#endif
+
 struct Sm120NicRailCtx {
     int num_vcs = 0, num_rails = 0, rail_fds[kNicMaxRails] = {-1, -1, -1, -1};
     uint64_t slot_bytes = 0;
@@ -730,7 +946,11 @@ struct Sm120NicRailCtx {
     std::atomic<int> vc_rail_map[kNicMaxVcs];
     uint32_t tx_seen[kNicMaxVcs] = {};
     std::atomic<bool> stop{false};
-    std::thread tx_threads[kNicMaxRails], rx_threads[kNicMaxRails];
+    IoUringCtx uring{};
+#if MESH_HAS_IBVERBS_HDR
+    IbvRailState ibv{};
+#endif
+    std::thread ring_reactor;
 };
 
 __global__ void sm120_nic_rail_set_tx_meta_kernel(uint64_t* __restrict__ meta, int32_t vc_id, uint64_t frame_bytes) {
@@ -777,51 +997,221 @@ static inline bool resolve_nic_frame(
     return static_cast<uint64_t>(total_frame) <= ctx->slot_bytes;
 }
 
-static void nic_rail_tx_loop(Sm120NicRailCtx* ctx, int rail_idx) {
-    const int fd = ctx->rail_fds[rail_idx];
-    const bool zc_ok = tune_rail_socket(fd);
-    (void)probe_ibverbs_hca_present;
-    uint32_t idle_spins = 0;
-    while (!ctx->stop.load(std::memory_order_relaxed)) {
-        bool sent = false;
-        for (int vc = 0; vc < ctx->num_vcs; ++vc) {
-            if (ctx->vc_rail_map[vc].load(std::memory_order_acquire) != rail_idx) continue;
-            const uint32_t cur = __atomic_load_n(&ctx->tx_db_h[vc], __ATOMIC_ACQUIRE);
-            if (cur <= ctx->tx_seen[vc]) continue;
-            const uint64_t dev_b = ctx->tx_frame_bytes_h ? __atomic_load_n(&ctx->tx_frame_bytes_h[vc], __ATOMIC_ACQUIRE) : 0ULL;
-            const uint64_t nb = dev_b > 0ULL ? dev_b : ctx->vc_tx_bytes[vc].load(std::memory_order_acquire);
-            const uint64_t clamped = nb <= ctx->slot_bytes ? nb : ctx->slot_bytes;
-            NicRailFrameHdr hdr{static_cast<uint32_t>(vc), cur, clamped};
-            if (!io_all_fd(fd, reinterpret_cast<uint8_t*>(&hdr), sizeof(hdr), true, false)) return;
-            if (clamped > 0 && !io_all_fd(fd, ctx->tx_ring_h + static_cast<size_t>(vc) * ctx->slot_bytes, clamped, true, zc_ok)) return;
-            ctx->tx_seen[vc] = cur;
-            sent = true;
-        }
-        if (sent) {
-            idle_spins = 0;
-        } else if (++idle_spins < 2048U) {
-            std::this_thread::yield();
-        } else {
-            std::this_thread::sleep_for(std::chrono::microseconds(5));
-        }
-    }
-}
+struct RailIoState {
+    bool rx_armed = false, rx_hdr_phase = true;
+    size_t rx_off = 0;
+    NicRailFrameHdr rx_hdr{};
+    bool tx_busy = false, tx_hdr_phase = true, tx_wait_notif = false, tx_zc_ok = true;
+    int tx_vc = -1;
+    uint32_t tx_seq = 0;
+    size_t tx_off = 0, tx_len = 0;
+    NicRailFrameHdr tx_hdr{};
+};
 
-static void nic_rail_rx_loop(Sm120NicRailCtx* ctx, int rail_idx) {
-    const int fd = ctx->rail_fds[rail_idx];
-    while (!ctx->stop.load(std::memory_order_relaxed)) {
-        pollfd pfd{fd, POLLIN, 0};
-        const int pr = ::poll(&pfd, 1, 50);
-        if (pr == 0) continue;
-        if (pr < 0) {
-            if (errno == EINTR) continue;
-            return;
+static void nic_ring_reactor_loop(Sm120NicRailCtx* ctx) {
+#if MESH_HAS_IBVERBS_HDR
+    if (ctx->ibv.active) {
+        uint32_t idle = 0;
+        while (!ctx->stop.load(std::memory_order_relaxed)) {
+            bool did_work = false;
+            for (int vc = 0; vc < ctx->num_vcs; ++vc) {
+                const uint32_t cur = __atomic_load_n(&ctx->tx_db_h[vc], __ATOMIC_ACQUIRE);
+                if (cur <= ctx->tx_seen[vc]) continue;
+                const int r = ctx->vc_rail_map[vc].load(std::memory_order_acquire) % ctx->num_rails;
+                const uint64_t dev_b = ctx->tx_frame_bytes_h ? __atomic_load_n(&ctx->tx_frame_bytes_h[vc], __ATOMIC_ACQUIRE) : 0ULL;
+                const uint64_t nb = dev_b > 0ULL ? dev_b : ctx->vc_tx_bytes[vc].load(std::memory_order_acquire);
+                const uint64_t clamped = nb <= ctx->slot_bytes ? nb : ctx->slot_bytes;
+                ibv_sge sge{};
+                sge.addr = reinterpret_cast<uint64_t>(ctx->tx_ring_h + static_cast<size_t>(vc) * ctx->slot_bytes);
+                sge.length = static_cast<uint32_t>(clamped);
+                sge.lkey = ctx->ibv.tx_mr->lkey;
+                ibv_send_wr swr{}, *bad_swr = nullptr;
+                swr.wr_id = static_cast<uint64_t>(vc);
+                swr.sg_list = clamped > 0 ? &sge : nullptr;
+                swr.num_sge = clamped > 0 ? 1 : 0;
+                swr.opcode = IBV_WR_RDMA_WRITE_WITH_IMM;
+                swr.send_flags = IBV_SEND_SIGNALED;
+                swr.imm_data = htonl((static_cast<uint32_t>(vc) << 24) | (cur & 0x00FFFFFFU));
+                swr.wr.rdma.remote_addr = ctx->ibv.peer_rx_vaddr[r] + static_cast<uint64_t>(vc) * ctx->slot_bytes;
+                swr.wr.rdma.rkey = ctx->ibv.peer_rkey[r];
+                if (ibv_post_send(ctx->ibv.qps[r], &swr, &bad_swr) == 0) {
+                    ctx->tx_seen[vc] = cur;
+                    did_work = true;
+                }
+            }
+            ibv_wc wcs[16];
+            const int nwc = ibv_poll_cq(ctx->ibv.cq, 16, wcs);
+            for (int i = 0; i < nwc; ++i) {
+                did_work = true;
+                if (wcs[i].status != IBV_WC_SUCCESS) continue;
+                if (wcs[i].opcode == IBV_WC_RECV_RDMA_WITH_IMM) {
+                    const uint32_t imm = ntohl(wcs[i].imm_data);
+                    const uint32_t vc = (imm >> 24) & 0xFFU;
+                    const uint32_t seq = imm & 0x00FFFFFFU;
+                    if (vc < static_cast<uint32_t>(ctx->num_vcs)) {
+                        __atomic_store_n(&ctx->rx_db_h[vc], seq, __ATOMIC_RELEASE);
+                    }
+                    const int r = static_cast<int>(wcs[i].wr_id);
+                    if (r >= 0 && r < ctx->num_rails) {
+                        ibv_recv_wr rwr{}, *bad_rwr = nullptr;
+                        rwr.wr_id = static_cast<uint64_t>(r);
+                        (void)ibv_post_recv(ctx->ibv.qps[r], &rwr, &bad_rwr);
+                    }
+                }
+            }
+            if (did_work) idle = 0;
+            else if (++idle < 2048U) std::this_thread::yield();
+            else std::this_thread::sleep_for(std::chrono::microseconds(5));
         }
-        NicRailFrameHdr hdr{};
-        if (!io_all_fd(fd, reinterpret_cast<uint8_t*>(&hdr), sizeof(hdr), false)) return;
-        if (hdr.vc_id >= static_cast<uint32_t>(ctx->num_vcs) || hdr.payload_bytes > ctx->slot_bytes) return;
-        if (hdr.payload_bytes > 0 && !io_all_fd(fd, ctx->rx_ring_h + static_cast<size_t>(hdr.vc_id) * ctx->slot_bytes, hdr.payload_bytes, false)) return;
-        __atomic_store_n(&ctx->rx_db_h[hdr.vc_id], hdr.seq, __ATOMIC_RELEASE);
+        return;
+    }
+#endif
+    constexpr uint64_t kTagRx = 1ULL << 32;
+    constexpr uint64_t kTagTx = 2ULL << 32;
+    RailIoState st[kNicMaxRails]{};
+    auto arm_rx = [&](int r) {
+        if (st[r].rx_armed || ctx->rail_fds[r] < 0) return;
+        io_uring_sqe* sqe = ctx->uring.get_sqe();
+        if (!sqe) return;
+        sqe->opcode = IORING_OP_RECV;
+        sqe->fd = ctx->rail_fds[r];
+        if (st[r].rx_hdr_phase) {
+            sqe->addr = reinterpret_cast<uint64_t>(reinterpret_cast<uint8_t*>(&st[r].rx_hdr) + st[r].rx_off);
+            sqe->len = static_cast<uint32_t>(sizeof(NicRailFrameHdr) - st[r].rx_off);
+        } else {
+            uint8_t* dst = ctx->rx_ring_h + static_cast<size_t>(st[r].rx_hdr.vc_id) * ctx->slot_bytes + st[r].rx_off;
+            sqe->addr = reinterpret_cast<uint64_t>(dst);
+            sqe->len = static_cast<uint32_t>(st[r].rx_hdr.payload_bytes - st[r].rx_off);
+        }
+        sqe->user_data = kTagRx | static_cast<uint64_t>(r);
+        st[r].rx_armed = true;
+    };
+    auto arm_tx = [&](int r) {
+        io_uring_sqe* sqe = ctx->uring.get_sqe();
+        if (!sqe) return;
+        sqe->fd = ctx->rail_fds[r];
+        sqe->msg_flags = MSG_NOSIGNAL;
+        if (st[r].tx_hdr_phase) {
+            sqe->opcode = IORING_OP_SEND;
+            sqe->addr = reinterpret_cast<uint64_t>(reinterpret_cast<uint8_t*>(&st[r].tx_hdr) + st[r].tx_off);
+            sqe->len = static_cast<uint32_t>(sizeof(NicRailFrameHdr) - st[r].tx_off);
+        } else {
+            const size_t rem = st[r].tx_len - st[r].tx_off;
+            uint8_t* src = ctx->tx_ring_h + static_cast<size_t>(st[r].tx_vc) * ctx->slot_bytes + st[r].tx_off;
+            sqe->opcode = (st[r].tx_zc_ok && rem >= 4096U) ? IORING_OP_SEND_ZC : IORING_OP_SEND;
+            sqe->addr = reinterpret_cast<uint64_t>(src);
+            sqe->len = static_cast<uint32_t>(rem);
+        }
+        sqe->user_data = kTagTx | static_cast<uint64_t>(r);
+    };
+    uint32_t idle = 0;
+    while (!ctx->stop.load(std::memory_order_relaxed)) {
+        bool did_work = false;
+        for (int r = 0; r < ctx->num_rails; ++r) {
+            arm_rx(r);
+            if (!st[r].tx_busy) {
+                for (int vc = 0; vc < ctx->num_vcs; ++vc) {
+                    if ((ctx->vc_rail_map[vc].load(std::memory_order_acquire) % ctx->num_rails) != r) continue;
+                    const uint32_t cur = __atomic_load_n(&ctx->tx_db_h[vc], __ATOMIC_ACQUIRE);
+                    if (cur <= ctx->tx_seen[vc]) continue;
+                    const uint64_t dev_b = ctx->tx_frame_bytes_h ? __atomic_load_n(&ctx->tx_frame_bytes_h[vc], __ATOMIC_ACQUIRE) : 0ULL;
+                    const uint64_t nb = dev_b > 0ULL ? dev_b : ctx->vc_tx_bytes[vc].load(std::memory_order_acquire);
+                    const uint64_t clamped = nb <= ctx->slot_bytes ? nb : ctx->slot_bytes;
+                    st[r].tx_busy = true;
+                    st[r].tx_hdr_phase = true;
+                    st[r].tx_wait_notif = false;
+                    st[r].tx_vc = vc;
+                    st[r].tx_seq = cur;
+                    st[r].tx_off = 0;
+                    st[r].tx_len = static_cast<size_t>(clamped);
+                    st[r].tx_hdr = NicRailFrameHdr{static_cast<uint32_t>(vc), cur, clamped};
+                    arm_tx(r);
+                    did_work = true;
+                    break;
+                }
+            }
+        }
+        ctx->uring.submit(0);
+        io_uring_cqe cqe{};
+        while (ctx->uring.pop_cqe(cqe)) {
+            did_work = true;
+            const uint64_t tag = cqe.user_data & ~0xFFFFFFFFULL;
+            const int r = static_cast<int>(cqe.user_data & 0xFFFFFFFFULL);
+            if (r < 0 || r >= ctx->num_rails) continue;
+            if (tag == kTagRx) {
+                st[r].rx_armed = false;
+                if (cqe.res <= 0) {
+                    if (cqe.res == -EINTR || cqe.res == -EAGAIN) { arm_rx(r); continue; }
+                    return;
+                }
+                st[r].rx_off += static_cast<size_t>(cqe.res);
+                if (st[r].rx_hdr_phase) {
+                    if (st[r].rx_off >= sizeof(NicRailFrameHdr)) {
+                        if (st[r].rx_hdr.vc_id >= static_cast<uint32_t>(ctx->num_vcs) || st[r].rx_hdr.payload_bytes > ctx->slot_bytes) return;
+                        st[r].rx_off = 0;
+                        if (st[r].rx_hdr.payload_bytes == 0ULL) {
+                            __atomic_store_n(&ctx->rx_db_h[st[r].rx_hdr.vc_id], st[r].rx_hdr.seq, __ATOMIC_RELEASE);
+                        } else {
+                            st[r].rx_hdr_phase = false;
+                        }
+                    }
+                } else if (st[r].rx_off >= st[r].rx_hdr.payload_bytes) {
+                    __atomic_store_n(&ctx->rx_db_h[st[r].rx_hdr.vc_id], st[r].rx_hdr.seq, __ATOMIC_RELEASE);
+                    st[r].rx_hdr_phase = true;
+                    st[r].rx_off = 0;
+                }
+                arm_rx(r);
+            } else if (tag == kTagTx) {
+                if ((cqe.flags & IORING_CQE_F_NOTIF) != 0U) {
+                    st[r].tx_wait_notif = false;
+                    if (!st[r].tx_hdr_phase && st[r].tx_off >= st[r].tx_len) {
+                        ctx->tx_seen[st[r].tx_vc] = st[r].tx_seq;
+                        st[r].tx_busy = false;
+                    } else if (!st[r].tx_hdr_phase) {
+                        arm_tx(r);
+                    }
+                    continue;
+                }
+                if (cqe.res == -EOPNOTSUPP || cqe.res == -EINVAL) {
+                    st[r].tx_zc_ok = false;
+                    arm_tx(r);
+                    continue;
+                }
+                if (cqe.res <= 0) {
+                    if (cqe.res == -EINTR || cqe.res == -EAGAIN) { arm_tx(r); continue; }
+                    return;
+                }
+                st[r].tx_off += static_cast<size_t>(cqe.res);
+                const bool more_notif = (cqe.flags & IORING_CQE_F_MORE) != 0U;
+                if (st[r].tx_hdr_phase) {
+                    if (st[r].tx_off >= sizeof(NicRailFrameHdr)) {
+                        st[r].tx_off = 0;
+                        if (st[r].tx_len == 0U) {
+                            ctx->tx_seen[st[r].tx_vc] = st[r].tx_seq;
+                            st[r].tx_busy = false;
+                        } else {
+                            st[r].tx_hdr_phase = false;
+                            arm_tx(r);
+                        }
+                    } else {
+                        arm_tx(r);
+                    }
+                } else {
+                    if (more_notif) {
+                        st[r].tx_wait_notif = true;
+                    } else if (st[r].tx_off >= st[r].tx_len) {
+                        ctx->tx_seen[st[r].tx_vc] = st[r].tx_seq;
+                        st[r].tx_busy = false;
+                    } else {
+                        arm_tx(r);
+                    }
+                }
+            }
+        }
+        if (ctx->uring.sq_pending > 0) ctx->uring.submit(0);
+        if (did_work) idle = 0;
+        else if (++idle < 2048U) std::this_thread::yield();
+        else std::this_thread::sleep_for(std::chrono::microseconds(5));
     }
 }
 
@@ -944,10 +1334,15 @@ int sm120_nic_rail_create(
         for (int r = 0; r < num_rails; ++r) if (ctx->rail_fds[r] >= 0) ::close(ctx->rail_fds[r]);
         free_nic_rail_buffers(ctx); delete ctx; return static_cast<int>(cudaErrorOperatingSystem);
     }
-    for (int r = 0; r < num_rails; ++r) {
-        ctx->tx_threads[r] = std::thread(nic_rail_tx_loop, ctx, r);
-        ctx->rx_threads[r] = std::thread(nic_rail_rx_loop, ctx, r);
+    bool rdma_ok = false;
+#if MESH_HAS_IBVERBS_HDR
+    rdma_ok = try_init_ibverbs_rails(ctx->ibv, num_rails, ctx->rail_fds, is_server_mask, ctx->tx_ring_h, ctx->rx_ring_h, ring_b);
+#endif
+    if (!rdma_ok && !ctx->uring.init(256)) {
+        for (int r = 0; r < num_rails; ++r) if (ctx->rail_fds[r] >= 0) ::close(ctx->rail_fds[r]);
+        free_nic_rail_buffers(ctx); delete ctx; return static_cast<int>(cudaErrorOperatingSystem);
     }
+    ctx->ring_reactor = std::thread(nic_ring_reactor_loop, ctx);
     *out_handle = ctx;
     return static_cast<int>(cudaSuccess);
 }
@@ -1037,11 +1432,12 @@ int sm120_nic_rail_destroy(void* handle) {
     auto* c = reinterpret_cast<Sm120NicRailCtx*>(handle);
     c->stop.store(true, std::memory_order_release);
     for (int r = 0; r < c->num_rails; ++r) if (c->rail_fds[r] >= 0) ::shutdown(c->rail_fds[r], SHUT_RDWR);
-    for (int r = 0; r < c->num_rails; ++r) {
-        if (c->tx_threads[r].joinable()) c->tx_threads[r].join();
-        if (c->rx_threads[r].joinable()) c->rx_threads[r].join();
-        if (c->rail_fds[r] >= 0) ::close(c->rail_fds[r]);
-    }
+    if (c->ring_reactor.joinable()) c->ring_reactor.join();
+    c->uring.destroy();
+#if MESH_HAS_IBVERBS_HDR
+    c->ibv.destroy(c->num_rails);
+#endif
+    for (int r = 0; r < c->num_rails; ++r) if (c->rail_fds[r] >= 0) ::close(c->rail_fds[r]);
     free_nic_rail_buffers(c);
     delete c;
     return static_cast<int>(cudaSuccess);

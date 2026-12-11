@@ -3336,11 +3336,20 @@ def solve_cache_bounded_outer_fission(
 
     from .tile_morphism_ir import solve_fission_traversal_epochs
     stage_ids = tuple(tid for tid, _, _, _ in stages)
+    fission_tile_m = max(
+        (
+            int(getattr(op.plan, "bm", 0) or getattr(op.plan, "tile_m", 0) or 1)
+            for op in final_ops
+            if not isinstance(_solved_op_tile_op(op), TransferOp) and op.plan is not None
+        ),
+        default=1,
+    )
     f_sched = solve_fission_traversal_epochs(
         outer_ext,
         [(w_b, c_us, a_us) for _, w_b, c_us, a_us in stages],
         cache_cap_bytes=cache_cap, cache_bw_gbs=cache_bw, dram_bw_gbs=dram_bw,
         launch_alpha_us=launch_us, max_epochs=min(4, max(2, int(node.die_fabric.max_dbo_microbatches) * 2)),
+        tile_m=max(1, fission_tile_m),
     )
     return OuterAxisFissionPlan(
         f_sched.enabled, f_sched.num_epochs, f_sched.outer_extent, f_sched.slice_extents,
@@ -5282,8 +5291,17 @@ def compile_to_solved_tile_graph(
                 if int(fl.src_rank) != int(fl.dst_rank):
                     deg_map.setdefault(int(fl.dst_rank), set()).add(int(fl.src_rank))
             max_in_d = max((len(v) for v in deg_map.values()), default=max(1, world_size - 1))
-            # tx_seq (1024) + tx_done (1024) + max_in_d * (st_b + flag(1024) + aux(st_b) + aux_flag(1024) + rx_seq(1024))
-            tot_sm += _a256(1024) + _a256(1024) + max_in_d * (_a256(st_b) + _a256(1024) + _a256(st_b) + _a256(1024) + _a256(1024))
+            q_p_c = getattr(st_c, "quotient_plan", None) if st_c is not None else None
+            n_qb_c = max(1, int(getattr(q_p_c, "total_groups", 0) or getattr(st_c, "strip_count", 1) or 1))
+            st_b_eff = _a256(st_b + n_qb_c * 16)
+            # tx_seq + tx_done + max_in_d * (rx_buf + flag + aux + aux_flag + rx_seq) + 2D TX/RX pack staging + monoid unpacked staging
+            sub2d_b = 2 * (_a256(st_b) + n_qb_c * 256)
+            monoid_unp_b = max_in_d * (_a256(st_b * 2) + n_qb_c * 256)
+            tot_sm += (
+                _a256(1024) + _a256(1024)
+                + max_in_d * (st_b_eff + _a256(1024) + st_b_eff + _a256(1024) + _a256(1024))
+                + sub2d_b + monoid_unp_b
+            )
         return _a256(tot_sm)
 
     def _pack_page_table_with_workspaces(*, strict_budget: bool = False, cex_ledger: Any = None) -> tuple[list[OpScratchSpec], tuple[BufferLifetime, ...], tuple[WaveSlabLifetime, ...], CooperativePageTablePlan]:

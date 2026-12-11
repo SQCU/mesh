@@ -2526,7 +2526,7 @@ def _run_target_cert(
         if mk.returncode != 0:
             return target, None, f"ssh mkdir failed on {target.ssh_host}: {mk.stderr.strip()}"
         rs = subprocess.run(
-            ["rsync", "-az", "--delete", f"{local_stage}/", f"{target.ssh_host}:{REMOTE_STAGE_REL}/"],
+            ["rsync", "-az", "--delete", "--exclude", "__pycache__", "--exclude", "*.pyc", f"{local_stage}/", f"{target.ssh_host}:{REMOTE_STAGE_REL}/"],
             capture_output=True, text=True, check=False,
         )
         if rs.returncode != 0:

@@ -119,6 +119,96 @@ class DirectRingCrossing:
     total_gather_pages: int = 0
     quotient_plan: Any = None
     page_table_slab_offset: int | None = None
+    group_expected_counts: tuple[int, ...] = ()
+
+
+def compute_metal_group_expected_counts(
+    eff_gx: int,
+    eff_gy: int,
+    *,
+    strip_count: int,
+    strip_axis: str = "row",
+    q_plan: Any = None,
+    fused_producer: bool = False,
+) -> tuple[tuple[int, ...], int, int]:
+    """Compute exact per-group completion thresholds ``(group_counts, fallback_exp, row_tiles_per_strip)``."""
+    from .tile_morphism_ir import _balanced_bounds
+
+    gx = max(1, int(eff_gx))
+    gy = max(1, int(eff_gy))
+    tot = gx * gy
+    ax = str(strip_axis or "row").strip().lower()
+    sc = max(1, int(strip_count))
+    if q_plan is not None and fused_producer and int(getattr(q_plan, "group_count", 1) or 1) > 1:
+        q_rg = max(1, int(getattr(q_plan, "row_groups", 1) or 1))
+        q_cg = max(1, int(getattr(q_plan, "col_groups", 1) or 1))
+        raw_gtc = tuple(int(c) for c in (getattr(q_plan, "group_tile_counts", ()) or ()) if int(c) > 0)
+        raw_rag = tuple(int(e) for e in (getattr(q_plan, "ragged_group_extents", ()) or ()) if int(e) > 0)
+        if ax == "ragged" and raw_rag:
+            if sum(raw_rag) == gx:
+                counts = tuple(e * gy for e in raw_rag)
+                return counts, counts[0], max(1, raw_rag[0])
+            if raw_gtc and sum(raw_gtc) == tot:
+                return raw_gtc, raw_gtc[0], max(1, raw_gtc[0] // gy)
+            r_bnds = _balanced_bounds(gx, min(gx, len(raw_rag)))
+            counts = tuple((r1 - r0) * gy for r0, r1 in r_bnds)
+            return counts, counts[0], max(1, r_bnds[0][1] - r_bnds[0][0])
+        if raw_gtc and sum(raw_gtc) == tot:
+            rps = max(1, gy // q_cg) if ax == "col" else max(1, gx // q_rg)
+            return raw_gtc, raw_gtc[0], rps
+        if ax == "2d":
+            r_bnds = _balanced_bounds(gx, min(gx, q_rg))
+            c_bnds = _balanced_bounds(gy, min(gy, q_cg))
+            counts = tuple((r1 - r0) * (c1 - c0) for r0, r1 in r_bnds for c0, c1 in c_bnds)
+            return counts, counts[0], max(1, r_bnds[0][1] - r_bnds[0][0])
+        if ax == "col":
+            c_bnds = _balanced_bounds(gy, min(gy, q_cg))
+            counts = tuple(gx * (c1 - c0) for c0, c1 in c_bnds)
+            return counts, counts[0], max(1, c_bnds[0][1] - c_bnds[0][0])
+        r_bnds = _balanced_bounds(gx, min(gx, q_rg))
+        counts = tuple((r1 - r0) * gy for r0, r1 in r_bnds)
+        return counts, counts[0], max(1, r_bnds[0][1] - r_bnds[0][0])
+    if ax == "col" and fused_producer:
+        c_bnds = _balanced_bounds(gy, min(gy, sc))
+        counts = tuple(gx * (c1 - c0) for c0, c1 in c_bnds)
+        return counts, counts[0], max(1, c_bnds[0][1] - c_bnds[0][0])
+    r_bnds = _balanced_bounds(gx, min(gx, sc))
+    counts = tuple((r1 - r0) * gy for r0, r1 in r_bnds)
+    return counts, counts[0], max(1, r_bnds[0][1] - r_bnds[0][0])
+
+
+def pack_pub_cfg_words(
+    *,
+    strip_count: int,
+    expected_tgs_per_strip: int,
+    row_tiles_per_strip: int,
+    total_qwords: int,
+    group_expected_counts: Sequence[int],
+    strip_pushes: Sequence[Sequence[tuple[int, int]]],
+    port_u64_off: Sequence[int] | Mapping[int, int],
+    sharded_tx: bool = False,
+    pages_per_frame: int = 0,
+    shard_bytes: int = 0,
+) -> tuple[list[int], list[tuple[int, int, int]]]:
+    """Serialize ``pub_cfg`` with 3-word per-group entries ``(push_off, push_cnt, group_expected_tgs)``."""
+    sc = max(1, int(strip_count))
+    words = [sc, int(expected_tgs_per_strip), int(row_tiles_per_strip), int(total_qwords)] + [0] * (3 * sc)
+    w_off = len(words)
+    kick_meta: list[tuple[int, int, int]] = []
+    for s in range(sc):
+        pushes = strip_pushes[s] if s < len(strip_pushes) else ()
+        g_exp = int(group_expected_counts[s]) if s < len(group_expected_counts) else int(expected_tgs_per_strip)
+        words[4 + 3 * s] = w_off
+        words[5 + 3 * s] = len(pushes)
+        words[6 + 3 * s] = max(0, g_exp)
+        for port_idx, tx_op_idx in pushes:
+            p_off = int(port_u64_off[port_idx])
+            kick_meta.append((int(port_idx), w_off, p_off))
+            words.extend((p_off, int(tx_op_idx) + 1, 0))
+            w_off += 3
+    if sharded_tx:
+        words.extend((int(pages_per_frame), int(shard_bytes)))
+    return words, kick_meta
 
 
 def _bind_mesh0_aot_symbols(lib: ctypes.CDLL, ctx_ptr_ty: Any) -> None:
@@ -456,25 +546,12 @@ class Mesh0AotSession:
         cr_cols = max(1, int(total_elems) // cr_rows)
         eff_gx = int(grid_x) if fused_producer_op_id is not None else tx_pages
         eff_gy = int(grid_y) if fused_producer_op_id is not None else 1
-        if q_plan is not None and fused_producer_op_id is not None and int(getattr(q_plan, "group_count", 1) or 1) > 1:
-            q_rg = max(1, int(getattr(q_plan, "row_groups", 1) or 1))
-            q_cg = max(1, int(getattr(q_plan, "col_groups", 1) or 1))
-            if strip_axis == "2d":
-                row_tiles_per_strip = max(1, eff_gx // q_rg)
-                col_tiles_per_strip = max(1, eff_gy // q_cg)
-                expected_tgs_per_strip = row_tiles_per_strip * col_tiles_per_strip
-            elif strip_axis == "col":
-                row_tiles_per_strip = max(1, eff_gy // q_cg)
-                expected_tgs_per_strip = max(1, eff_gx) * row_tiles_per_strip
-            else:
-                row_tiles_per_strip = max(1, eff_gx // q_rg)
-                expected_tgs_per_strip = row_tiles_per_strip * max(1, eff_gy)
-        elif strip_axis == "col" and fused_producer_op_id is not None:
-            row_tiles_per_strip = max(1, eff_gy // strip_count)
-            expected_tgs_per_strip = max(1, eff_gx) * row_tiles_per_strip
-        else:
-            row_tiles_per_strip = max(1, eff_gx // strip_count)
-            expected_tgs_per_strip = row_tiles_per_strip * max(1, eff_gy)
+        group_expected_counts, expected_tgs_per_strip, row_tiles_per_strip = compute_metal_group_expected_counts(
+            eff_gx, eff_gy,
+            strip_count=strip_count, strip_axis=strip_axis, q_plan=q_plan,
+            fused_producer=(fused_producer_op_id is not None),
+        )
+        strip_count = max(1, len(group_expected_counts))
 
         n_rx_peers = len(rx_src_ranks)
         rx_rank_to_slot = {sr: idx for idx, sr in enumerate(rx_src_ranks)}
@@ -513,7 +590,7 @@ class Mesh0AotSession:
         page_slot_sz = max(256, len(page_slot_map) * 4)
         total_rx_trailer_bytes = max(_MESH_PAGE_BYTES, ((max(1, n_rx_peers) * slots_per_peer * _AOT_TRAILER_BYTES + _MESH_PAGE_BYTES - 1) // _MESH_PAGE_BYTES) * _MESH_PAGE_BYTES)
         n_non_relay_tx = sum(1 for e in tx_events if not e[10])
-        pub_cfg_sz = max(256, (6 + 2 * strip_count + 3 * n_non_relay_tx) * 4)
+        pub_cfg_sz = max(256, (6 + 3 * strip_count + 3 * n_non_relay_tx) * 4)
         pub_done_sz = max(256, strip_count * 64)
         await_cfg_sz = max(256, (16 + 4 * total_gather_pages) * 4)
         va_sz = max(256, n_rx_peers * 8)
@@ -662,6 +739,7 @@ class Mesh0AotSession:
             rank_shard_bytes=rank_sh_bytes, rank_byte_offsets=rank_byte_offs, skip_own_add=skip_own,
             rank_shard_pages=rank_sh_pages, rank_page_offsets=rank_page_offs, total_gather_pages=total_gather_pages,
             quotient_plan=q_plan, page_table_slab_offset=bound_slab_off,
+            group_expected_counts=group_expected_counts,
         )
         self.crossings.append(crossing)
         return crossing
@@ -708,17 +786,18 @@ class Mesh0AotSession:
                 elem_b_cr = 4 if str(cr.dtype_str).strip().lower() in ("f32", "fp32", "float32") else 2
                 kick_bytes = int(cr.rank_shard_bytes[self.rank]) if (cr.collective_kind == "allgather" and self.rank < len(cr.rank_shard_bytes) and cr.rank_shard_bytes[self.rank] > 0) else cr.in_bytes
                 total_qwords = (kick_bytes // elem_b_cr) if is_compressed_wire_codec(cr.wire_codec) else (kick_bytes + 7) // 8
-                words = [cr.strip_count, cr.expected_tgs_per_strip, cr.row_tiles_per_strip, total_qwords] + [0] * (2 * cr.strip_count)
-                w_off = len(words)
-                kick_meta: list[tuple[int, int, int]] = []
-                for s, sp in enumerate(cr.strip_plans[g]):
-                    words[4 + 2 * s], words[5 + 2 * s] = w_off, len(sp.pushes)
-                    for port_idx, tx_op_idx in sp.pushes:
-                        kick_meta.append((port_idx, w_off, self.port_u64_off[port_idx]))
-                        words.extend((self.port_u64_off[port_idx], tx_op_idx + 1, 0))
-                        w_off += 3
-                if cr.sharded_tx:
-                    words.extend((cr.pages_per_frame, cr.shard_bytes))
+                words, kick_meta = pack_pub_cfg_words(
+                    strip_count=cr.strip_count,
+                    expected_tgs_per_strip=cr.expected_tgs_per_strip,
+                    row_tiles_per_strip=cr.row_tiles_per_strip,
+                    total_qwords=total_qwords,
+                    group_expected_counts=cr.group_expected_counts,
+                    strip_pushes=tuple(sp.pushes for sp in cr.strip_plans[g]),
+                    port_u64_off=self.port_u64_off,
+                    sharded_tx=bool(cr.sharded_tx),
+                    pages_per_frame=cr.pages_per_frame,
+                    shard_bytes=cr.shard_bytes,
+                )
                 cr.pub_cfg_bufs[g].copy_from_bytes(struct.pack(f"<{len(words)}I", *words))
                 pps_aw = max(1, cr.pages_per_frame // max(1, cr.strip_count))
                 aw_elems = (int(cr.rank_shard_bytes[self.rank]) // elem_b_cr) if (cr.collective_kind == "reducescatter" and self.rank < len(cr.rank_shard_bytes) and cr.rank_shard_bytes[self.rank] > 0) else cr.total_elems
@@ -1498,7 +1577,7 @@ def _emit_pub_had_flush_ir(
     pfx: str = "vp_had", row_base: str = "%row0", col_base: str = "%col0", sync_contract: Any = None,
     ext_m: Any = None, ext_n: Any = None, pred: bool = False, strided_f32: bool = False,
     row_tg_var: str = "%gx", out_buf_ty: str = "bfloat", rad_sign_mask: int | None = None, emit_pub_epilogue: bool = True,
-    strip_axis: str = "row", M_rows: int = 1,
+    strip_axis: str = "row", M_rows: int = 1, qgrp_var: str | None = None,
 ) -> str:
     """Flush a TG-staged ``[BM x BN]`` BF16 tile directly as compressed ``CodecExpr`` wire pages + publish epilogue."""
     wc = str(wire_codec or "").strip().lower()
@@ -1536,7 +1615,7 @@ def _emit_pub_had_flush_ir(
     rs_ir = "".join(f"  {p}_rb{k} = lshr i64 {eff_mask}, {p}_j{k}_64\n  {p}_rp{k} = and i64 {p}_rb{k}, 1\n  {p}_rc{k} = icmp ne i64 {p}_rp{k}, 0\n  {p}_rs{k} = select i1 {p}_rc{k}, float 1.000000e+00, float -1.000000e+00\n" for k in (0, 1))
     pg_ir, p8 = _emit_page_i8_ptr(tx64_var, f"{p}_pgoff", f"{pfx}_pg")
     pk_ir = _emit_codec_page_op_ir(wc, "encode", p8, f"{p}_b", f"{pfx}_pk", in_pair=(za, zb), lane_var=f"{p}_lane", coherent=True)
-    ep_ir = _emit_air_pub_epilogue_ir(row_tg_var, pfx=f"{pfx}_pub", sync_contract=sync_contract) if emit_pub_epilogue else ""
+    ep_ir = _emit_air_pub_epilogue_ir(row_tg_var, pfx=f"{pfx}_pub", sync_contract=sync_contract, qgrp_var=qgrp_var) if emit_pub_epilogue else ""
     is_col_strip = (strip_axis == "col") and emit_pub_epilogue
     if emit_pub_epilogue:
         strip_hdr = (
@@ -2244,5 +2323,6 @@ def build_transfer_bindings(
 __all__ = [
     "DirectRingCrossing", "LiveMeshDmaCaps", "Mesh0AotSession",
     "WIRE_CODEC_PAGE_SPEC", "_emit_pub_had_flush_ir", "build_transfer_bindings",
-    "compile_mesh0_aot_collective_metallib", "emit_scalar_expr_air", "wire_codec_pages_for_elems",
+    "compile_mesh0_aot_collective_metallib", "compute_metal_group_expected_counts",
+    "emit_scalar_expr_air", "pack_pub_cfg_words", "wire_codec_pages_for_elems",
 ]

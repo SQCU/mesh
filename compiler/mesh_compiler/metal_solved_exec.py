@@ -1389,7 +1389,7 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                             md_t = dict(sop_t.tile_program.metadata)
                             if md_t.get("cta_traversal") is not None:
                                 op_trav_map[sop_t.op_id] = md_t["cta_traversal"]
-                            elif int(md_t.get("quotient_gm", 1) or 1) > 1 or int(md_t.get("quotient_gn", 1) or 1) > 1 or int(md_t.get("fission_epochs", 1) or 1) > 1 or md_t.get("fission_m_bounds"):
+                            elif int(md_t.get("quotient_gm", 1) or 1) > 1 or int(md_t.get("quotient_gn", 1) or 1) > 1 or int(md_t.get("fission_epochs", 1) or 1) > 1 or md_t.get("fission_m_bounds") or md_t.get("quotient_m_extents") or md_t.get("quotient_n_extents"):
                                 from .tile_morphism_ir import solve_cta_swizzle_traversal
                                 bm_t = max(1, int(getattr(sop_t.plan, "bm", 64) or 64))
                                 bn_t = max(1, int(getattr(sop_t.plan, "bn", 64) or 64))
@@ -1397,12 +1397,16 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                                 nt_t = max(1, (max(1, int(sop_t.tile_program.n)) + bn_t - 1) // bn_t)
                                 slc_t = sum(max(int(die.slc_bytes), int(die.l2_bytes)) for die in self.node_arch.dies) or (16 * 1024 * 1024)
                                 raw_fb = tuple((int(a), int(b)) for a, b in (md_t.get("fission_m_bounds") or ()))
+                                raw_qm = tuple(int(e) for e in (md_t.get("quotient_m_extents") or ()) if int(e) > 0)
+                                raw_qn = tuple(int(e) for e in (md_t.get("quotient_n_extents") or ()) if int(e) > 0)
                                 op_trav_map[sop_t.op_id] = solve_cta_swizzle_traversal(
                                     mt_t, nt_t, bm=bm_t, bn=bn_t, k_dim=max(1, int(sop_t.tile_program.k)), l2_bytes=slc_t,
                                     quotient_gm=max(1, int(md_t.get("quotient_gm", 1) or 1)),
                                     quotient_gn=max(1, int(md_t.get("quotient_gn", 1) or 1)),
                                     fission_epochs=max(1, int(md_t.get("fission_epochs", 1) or 1)),
                                     fission_m_bounds=raw_fb,
+                                    quotient_m_extents=raw_qm,
+                                    quotient_n_extents=raw_qn,
                                 )
                         mega_art = compile_persistent_megakernel(
                             mega_dispatches, self.node_arch,
@@ -2043,7 +2047,16 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
             if in_b.buf is out_b.buf and in_b.offset == out_b.offset:
                 return ([], edge)
             return ([_MetalKernelDispatch(op.op_id, op.lowering_isa, None, (1, 1, 1), (1, 1, 1), ((0, in_b.buf, in_b.offset), (1, out_b.buf, out_b.offset)), blit_step=_MetalBlitStep(in_b.buf, in_b.offset, out_b.buf, out_b.offset, min(in_b.nbytes, out_b.nbytes)), label=f"transfer_{ck}_inactive_rank_blit")], edge)
-        wire_codec = str(raw_wc or "bf16").strip().lower()
+        dx_tr = getattr(cexec, "discharged_crossing_transport", None)
+        dx_mode = str(
+            getattr(dx_tr, "transport_kind", None)
+            or getattr(dx_tr, "mode", None)
+            or (dx_tr if isinstance(dx_tr, str) else "")
+            or ""
+        ).strip().lower()
+        dx_wc = str(getattr(dx_tr, "wire_codec", "") or "").strip().lower()
+        dx_force_staged = dx_mode in ("staged", "ring_staged", "staged_publish", "unfused")
+        wire_codec = str(dx_wc or raw_wc or "bf16").strip().lower()
         if not getattr(cexec, "stages", ()):
             raise RuntimeError(f"CollectiveExecutionPlan for {op.op_id!r} has 0 stages")
         session = self._ensure_direct_ring_session()
@@ -2071,7 +2084,7 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
         if len(cexec.stages) > 1:
             row_bytes, out_d = max(elem_b, int(cexec.row_bytes)), list[_MetalKernelDispatch]()
             n_st = len(cexec.stages)
-            fused0_id = self._fused_producer_map.get(op.op_id) if ck in ("allreduce", "broadcast", "p2p") else None
+            fused0_id = None if dx_force_staged else (self._fused_producer_map.get(op.op_id) if ck in ("allreduce", "broadcast", "p2p") else None)
             st_crossings: list[Any] = []
             st_meta: list[tuple[Any, str, int, int, int, str, bool]] = []
             for st_i, st in enumerate(cexec.stages):
@@ -2151,7 +2164,7 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
         st0, total_elems = cexec.stages[0], logical_elems
         reg_out_bytes = (total_elems * elem_b) if out_is_fwht64_i8 else out_b.nbytes
         pub_ok = ck in ("allreduce", "allgather", "broadcast", "p2p")
-        fused_id, chain_id = (self._fused_producer_map.get(op.op_id) if pub_ok else None), (self._chained_transfer_map.get(op.op_id) if pub_ok else None)
+        fused_id, chain_id = (None if dx_force_staged else (self._fused_producer_map.get(op.op_id) if pub_ok else None)), (self._chained_transfer_map.get(op.op_id) if pub_ok else None)
         patch_info: tuple[int, SolvedTileOp, bool] | None = None
         if fused_id is not None and fused_id in op_pos:
             p_idx, p_op = op_pos[fused_id]

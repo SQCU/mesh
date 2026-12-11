@@ -1669,38 +1669,40 @@ def _run_ssh_metal_tcp_collective(
 
 
 def _discover_m6_cluster_tcp_nodes(repo_root: Path | None) -> list[tuple[str, str, str]]:
-    """Return all live M6 nodes `[(host_id, ssh_host, en1_ipv4), ...]` from roster."""
+    """Return all live M6 nodes `[(host_id, ssh_host, en1_ipv4), ...]` strictly from roster (fail-closed)."""
+    if repo_root is None:
+        raise RuntimeError("M6 cluster discovery requires repo_root pointing to etc/fleet-ops-roster.json")
+    rp = repo_root / "etc" / "fleet-ops-roster.json"
+    if not rp.exists():
+        raise RuntimeError(f"M6 cluster roster missing at {rp}")
+    try:
+        roster = json.loads(rp.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"Failed to read/parse M6 cluster roster {rp}: {exc}") from exc
     hosts: list[tuple[str, str]] = []
-    if repo_root is not None:
-        rp = repo_root / "etc" / "fleet-ops-roster.json"
-        if rp.exists():
-            try:
-                roster = json.loads(rp.read_text(encoding="utf-8"))
-                for nd in roster.get("nodes") or ():
-                    nid_s = str(nd.get("id", "")).strip()
-                    ssh_s = str(nd.get("ssh", "")).strip()
-                    if nid_s.startswith("m6v") and ssh_s:
-                        hosts.append((nid_s, ssh_s))
-            except Exception:
-                pass
+    for nd in roster.get("nodes") or ():
+        nid_s = str(nd.get("id", "")).strip()
+        ssh_s = str(nd.get("ssh", "")).strip()
+        if nid_s.startswith("m6v") and ssh_s:
+            hosts.append((nid_s, ssh_s))
     if not hosts:
-        hosts = [(f"m6v{i}", f"m6v{i}") for i in range(1, 13)]
+        raise RuntimeError(f"M6 cluster roster {rp} contains zero m6v* nodes")
 
-    def _probe_ip(item: tuple[str, str]) -> tuple[str, str, str] | None:
+    def _probe_ip(item: tuple[str, str]) -> tuple[str, str, str]:
         hid, sh = item
         res = subprocess.run(
-            ["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=4", sh, "ipconfig getifaddr en1 2>/dev/null || true"],
+            ["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=4", sh, "ipconfig getifaddr en1"],
             capture_output=True, text=True, check=False, timeout=8,
         )
         ip = res.stdout.strip()
-        return (hid, sh, ip) if (res.returncode == 0 and ip) else None
+        if res.returncode != 0 or not ip:
+            raise RuntimeError(
+                f"M6 node {hid} ({sh}) en1 IPv4 probe failed (rc={res.returncode}, stderr={res.stderr.strip()!r})"
+            )
+        return (hid, sh, ip)
 
-    out: list[tuple[str, str, str]] = []
     with ThreadPoolExecutor(max_workers=min(12, max(1, len(hosts)))) as ex:
-        for res in ex.map(_probe_ip, hosts):
-            if res is not None:
-                out.append(res)
-    return out
+        return list(ex.map(_probe_ip, hosts))
 
 
 def run_live_distributed_suite(

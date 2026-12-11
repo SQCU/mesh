@@ -462,12 +462,12 @@ def _emit_air_pub_epilogue_ir(row_tg_var: str, pfx: str = "pub", *, sync_contrac
     all_w = bool(getattr(sync_contract, "pub_fence_all_warps", False))
     pre_fence = f"  call void @air.atomic.fence(i32 1, i32 5, i32 {asc}) #9\n" if all_w else ""
     acq_fence = f"  call void @air.atomic.fence(i32 1, i32 5, i32 {asc}) #9\n" if all_w else ""
-    exp_ir = (
+    exp_base_ir = (
         f"  %{pfx}_exp_r = load i32, i32 addrspace(1)* %{pfx}_c1p, align 4\n"
         f"  %{pfx}_use_ind = icmp eq i32 %{pfx}_exp_r, 0\n"
-        f"  %{pfx}_exp = select i1 %{pfx}_use_ind, i32 {indirect_exp_var}, i32 %{pfx}_exp_r\n"
+        f"  %{pfx}_exp0 = select i1 %{pfx}_use_ind, i32 {indirect_exp_var}, i32 %{pfx}_exp_r\n"
         if indirect_exp_var is not None else
-        f"  %{pfx}_exp = load i32, i32 addrspace(1)* %{pfx}_c1p, align 4\n"
+        f"  %{pfx}_exp0 = load i32, i32 addrspace(1)* %{pfx}_c1p, align 4\n"
     )
     grp_sel_ir = (
         f"  %{pfx}_s = add nuw i32 0, {qgrp_var}\n"
@@ -487,18 +487,24 @@ def _emit_air_pub_epilogue_ir(row_tg_var: str, pfx: str = "pub", *, sync_contrac
         f"  %{pfx}_c0p = getelementptr inbounds i32, i32 addrspace(1)* %pub_cfg, i64 0\n"
         f"  %{pfx}_ns = load i32, i32 addrspace(1)* %{pfx}_c0p, align 4\n"
         f"  %{pfx}_on = icmp ne i32 %{pfx}_ns, 0\n  br i1 %{pfx}_on, label %{pfx}_act, label %{pfx}_done\n{pfx}_act:\n"
-        f"  %{pfx}_c1p = getelementptr inbounds i32, i32 addrspace(1)* %pub_cfg, i64 1\n"
-        f"{exp_ir}"
         f"{grp_sel_ir}"
-        f"  %{pfx}_s64 = zext i32 %{pfx}_s to i64\n  %{pfx}_doff = shl nuw i64 %{pfx}_s64, 4\n"
+        f"  %{pfx}_s64 = zext i32 %{pfx}_s to i64\n  %{pfx}_s3 = mul nuw i64 %{pfx}_s64, 3\n"
+        f"  %{pfx}_gei = add nuw i64 %{pfx}_s3, 6\n"
+        f"  %{pfx}_gep = getelementptr inbounds i32, i32 addrspace(1)* %pub_cfg, i64 %{pfx}_gei\n"
+        f"  %{pfx}_gexp = load i32, i32 addrspace(1)* %{pfx}_gep, align 4\n"
+        f"  %{pfx}_has_ge = icmp ne i32 %{pfx}_gexp, 0\n"
+        f"  %{pfx}_c1p = getelementptr inbounds i32, i32 addrspace(1)* %pub_cfg, i64 1\n"
+        f"{exp_base_ir}"
+        f"  %{pfx}_exp = select i1 %{pfx}_has_ge, i32 %{pfx}_gexp, i32 %{pfx}_exp0\n"
+        f"  %{pfx}_doff = shl nuw i64 %{pfx}_s64, 4\n"
         f"  %{pfx}_dp = getelementptr inbounds i32, i32 addrspace(1)* %pub_done, i64 %{pfx}_doff\n"
         f"  %{pfx}_old = call i32 @air.atomic.global.add.u.i32(i32 addrspace(1)* nocapture %{pfx}_dp, i32 1, i32 {ao}, i32 {asc}, i1 true) #9\n"
         f"  %{pfx}_em1 = sub i32 %{pfx}_exp, 1\n  %{pfx}_last = icmp eq i32 %{pfx}_old, %{pfx}_em1\n"
         f"  br i1 %{pfx}_last, label %{pfx}_fire, label %{pfx}_done\n{pfx}_fire:\n"
         f"{acq_fence}  call void @air.atomic.global.store.i32(i32 addrspace(1)* nocapture %{pfx}_dp, i32 0, i32 {ao}, i32 {asc}, i1 true) #9\n"
-        f"  %{pfx}_s2 = shl nuw i64 %{pfx}_s64, 1\n  %{pfx}_woi = add nuw i64 %{pfx}_s2, 4\n"
+        f"  %{pfx}_woi = add nuw i64 %{pfx}_s3, 4\n"
         f"  %{pfx}_wop = getelementptr inbounds i32, i32 addrspace(1)* %pub_cfg, i64 %{pfx}_woi\n"
-        f"  %{pfx}_wo = load i32, i32 addrspace(1)* %{pfx}_wop, align 4\n  %{pfx}_cti = add nuw i64 %{pfx}_s2, 5\n"
+        f"  %{pfx}_wo = load i32, i32 addrspace(1)* %{pfx}_wop, align 4\n  %{pfx}_cti = add nuw i64 %{pfx}_s3, 5\n"
         f"  %{pfx}_ctp = getelementptr inbounds i32, i32 addrspace(1)* %pub_cfg, i64 %{pfx}_cti\n"
         f"  %{pfx}_cnt = load i32, i32 addrspace(1)* %{pfx}_ctp, align 4\n  br label %{pfx}_lp\n{pfx}_lp:\n"
         f"  %{pfx}_k = phi i32 [ 0, %{pfx}_fire ], [ %{pfx}_kn, %{pfx}_lpb ]\n"
@@ -1381,6 +1387,7 @@ def _emit_nax_publish_stage(
                 sync_contract=sync_contract, ext_m=ext_m, ext_n=ext_n, pred=pred,
                 strided_f32=strided_f32, row_tg_var=strip_tg_var, out_buf_ty="bfloat",
                 emit_pub_epilogue=True, strip_axis=strip_axis, M_rows=M_rows,
+                qgrp_var=qgrp_var,
             )
         flush_ir = _emit_vec_pub_flush_ir(LM, LN, N, nsg * 32, ext_m, ext_n, pred, out_buf, sm_base_ptr=sm_pub_ptr, strided_f32=strided_f32, pfx="nc_vp", row_base=row_base, col_base=col_base, strip_axis=strip_axis, M_rows=M_rows) if vec_pub else ""
         return flush_ir + _emit_air_pub_epilogue_ir(strip_tg_var, pfx="ncpub", sync_contract=sync_contract, qgrp_var=qgrp_var)
@@ -1466,6 +1473,8 @@ class AirModuleBuilder:
         fission_m_bounds: Sequence[Tuple[int, int]] = (),
         quotient_gm: int = 1,
         quotient_gn: int = 1,
+        quotient_m_extents: Sequence[int] = (),
+        quotient_n_extents: Sequence[int] = (),
     ) -> AirKernelSpec:
         """Single parametric NAX GEMM transducer (direct HW MMA, CodecMicroIR TG, MR, codebook-space, & Ozaki CRT)."""
         from .codec_micro_ir import ScaleApplyOp, _micro_needs_i8_blk_scale, compute_apple_nax_sram_layout
@@ -1647,6 +1656,8 @@ class AirModuleBuilder:
                         quotient_gm=max(1, int(quotient_gm)), quotient_gn=max(1, int(quotient_gn)),
                         fission_epochs=max(1, int(fission_epochs)),
                         fission_m_bounds=tuple((int(a), int(b)) for a, b in fission_m_bounds) if fission_m_bounds else (),
+                        quotient_m_extents=tuple(int(e) for e in quotient_m_extents) if quotient_m_extents else (),
+                        quotient_n_extents=tuple(int(e) for e in quotient_n_extents) if quotient_n_extents else (),
                     )
                 )
                 swiz_ir = (
@@ -2223,6 +2234,7 @@ class AirModuleBuilder:
         lrow64, lcol64 = ("%lrow0_64" if row_pack > 1 else "%row0_64"), ("%lcol0_64" if col_pack > 1 else "%col0_64")
         out_col_v, out_col64 = ("%out_col0" if sparse_tiles else lcol_v), ("%out_col0_64" if sparse_tiles else lcol64)
         col_off_phys = n_col_offset // col_pack
+        nax_qgrp_var: str | None = None
         if sparse_tiles:
             n_stride_phys = n_stride_w // col_pack
             col_pack_ir = (
@@ -2264,9 +2276,10 @@ class AirModuleBuilder:
                     or bool(fission_m_bounds)
                     or int(quotient_gm) > 1
                     or int(quotient_gn) > 1
+                    or bool(quotient_m_extents)
+                    or bool(quotient_n_extents)
                 )
             )
-            nax_qgrp_var: str | None = None
             if use_nax_trav and M_exact is not None:
                 gm_nax = max(1, (int(M_exact) + LM - 1) // LM)
                 gn_nax = max(1, (int(N) - int(n_col_offset) + LN - 1) // LN)
@@ -2279,6 +2292,8 @@ class AirModuleBuilder:
                         quotient_gm=max(1, int(quotient_gm)), quotient_gn=max(1, int(quotient_gn)),
                         fission_epochs=max(1, int(fission_epochs)),
                         fission_m_bounds=tuple((int(a), int(b)) for a, b in fission_m_bounds) if fission_m_bounds else (),
+                        quotient_m_extents=tuple(int(e) for e in quotient_m_extents) if quotient_m_extents else (),
+                        quotient_n_extents=tuple(int(e) for e in quotient_n_extents) if quotient_n_extents else (),
                     )
                 if pub_mode and nax_trav.total_groups > 1:
                     nax_qgrp_var = "%sigma_qgrp"
