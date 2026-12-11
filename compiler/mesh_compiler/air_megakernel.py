@@ -2151,8 +2151,8 @@ def compile_persistent_megakernel(
             continue
         sk = (int(edge_bindings[s_nm][0].handle), int(edge_bindings[s_nm][0].base_offset) + int(edge_bindings[s_nm][1]))
         dk = (int(edge_bindings[d_nm][0].handle), int(edge_bindings[d_nm][0].base_offset) + int(edge_bindings[d_nm][1]))
-        wb_s_ivs = mirror_intervals[key_to_mirror[sk]] if sk in key_to_mirror else buf_key_intervals.get(sk, ((-9999, 0, 1 << 62),))
-        wb_d_ivs = mirror_intervals[key_to_mirror[dk]] if dk in key_to_mirror else buf_key_intervals.get(dk, ((-9999, 0, 1 << 62),))
+        wb_s_ivs = mirror_intervals[key_to_mirror[sk]] if sk in key_to_mirror else ((sk[0], sk[1], sk[1] + int(sz)),)
+        wb_d_ivs = mirror_intervals[key_to_mirror[dk]] if dk in key_to_mirror else ((dk[0], dk[1], dk[1] + int(sz)),)
         wb_s_al = 256 if sk in key_to_mirror else buf_key_align.get(sk, 1)
         wb_d_al = 256 if dk in key_to_mirror else buf_key_align.get(dk, 1)
         wb_disjoint = not _intervals_overlap(wb_s_ivs, wb_d_ivs)
