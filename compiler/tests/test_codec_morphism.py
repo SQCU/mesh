@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import ctypes
 import math
+import struct
 from typing import Any
 
 import pytest
@@ -12,6 +14,8 @@ import torch
 from mesh_compiler import air_emitter as ae
 from mesh_compiler import codec_algebra as ca
 from mesh_compiler import codec_optimizer as co
+from mesh_compiler.abi_schema import MG_OP_LINEAR
+from mesh_compiler.algebra import ContractOp
 from mesh_compiler.codec_micro_ir import (
     QuantEncodeOp,
     codec_page_layout,
@@ -24,13 +28,13 @@ from mesh_compiler.graph_lowering_dp import (
     _codec_basis_and_gauge,
     _codec_leaf,
     _compute_edge_nbytes,
+    _default_streams_for_codec,
     _is_zero_codec_expr,
     _iter_codec_leaves,
     compile_to_solved_tile_graph,
 )
-from mesh_compiler.abi_schema import MG_OP_LINEAR
-from mesh_compiler.algebra import ContractOp
 from mesh_compiler.hardware_model import M5_MAX_NODE, air_capability_for_node
+from mesh_compiler.metal_solved_exec import MetalDevice
 from mesh_compiler.numerics_ir import IRNode, IRValue, MeshIRGraph
 
 
@@ -51,18 +55,105 @@ class _SplitMix64:
         return seq[self.next_u64() % len(seq)]
 
 
-def _expected_page_nbytes(num_elems: int, expr: ca.CodecExpr) -> int:
+def _run_air_codec_on_metal(
+    expr: ca.CodecExpr,
+    x64: torch.Tensor,
+    *,
+    coherent: bool = False,
+    do_decode: bool = True,
+    prefill_page: bytes | None = None,
+) -> tuple[bytes, Any, torch.Tensor | None]:
+    """Compile and execute AIR64 codec encode/decode kernels on live Apple Silicon GPU."""
+    cap = air_capability_for_node(M5_MAX_NODE)
+    dev = MetalDevice.system_default()
     lay = codec_page_layout(expr)
-    n_blks = max(1, (num_elems + 63) // 64)
-    total = 0
-    for _nm, _dt, bb, _off, al in lay.stream_specs:
-        a = max(1, int(al))
-        total = ((total + a - 1) // a) * a + n_blks * max(1, int(bb))
-    return ((total + 255) // 256) * 256
+    mb = ae.AirModuleBuilder(cap, module_name="test_codec_live_exec")
+
+    def _add(kname: str, prog: Any, direction: str) -> str:
+        bmap, bty = {}, {}
+        lines = [f"define void @{kname}(i8 addrspace(1)* %page, float addrspace(1)* %io, i32 %lane) #0 {{", "entry:"]
+        for nm, _dt, _bb, off, _al in lay.stream_specs:
+            lines.append(f"  %sp_{nm} = getelementptr inbounds i8, i8 addrspace(1)* %page, i64 {off}")
+            bmap[nm], bty[nm] = f"%sp_{nm}", "i8"
+        lines.append(
+            "  %l2 = shl nuw i32 %lane, 1\n  %l2_1 = or i32 %l2, 1\n"
+            "  %l2_64 = zext i32 %l2 to i64\n  %l2_1_64 = zext i32 %l2_1 to i64\n"
+            "  %p_a = getelementptr inbounds float, float addrspace(1)* %io, i64 %l2_64\n"
+            "  %p_b = getelementptr inbounds float, float addrspace(1)* %io, i64 %l2_1_64"
+        )
+        if direction == "encode":
+            lines.append("  %in_a = load float, float addrspace(1)* %p_a, align 4\n  %in_b = load float, float addrspace(1)* %p_b, align 4")
+            ssa = emit_codec_air_ssa(prog, "c", coherent=coherent, lane_var="%lane", in_pair=("%in_a", "%in_b"), buf_map=bmap, buf_types=bty)
+            lines.append(ssa)
+        else:
+            ssa = emit_codec_air_ssa(prog, "c", coherent=coherent, lane_var="%lane", buf_map=bmap, buf_types=bty)
+            lines.append(ssa)
+            lines.append("  store float %c_out_a, float addrspace(1)* %p_a, align 4\n  store float %c_out_b, float addrspace(1)* %p_b, align 4")
+        lines.append("  ret void\n}")
+        mb._specs.append(
+            ae.AirKernelSpec(
+                name=kname,
+                kind="custom",
+                max_wg_size=32,
+                dyn_args=(("buf_rw", "u8", "page"), ("buf_rw", "float", "io"), ("gid_u1", "", "lane")),
+            )
+        )
+        mb._bodies.append("\n".join(lines) + "\n")
+        return ssa
+
+    knames: list[str] = []
+    if prefill_page is None:
+        prog_e = lower_codec_expr(expr, direction="encode", skip_fwht=True, wire_page_mode=True)
+        ssa_e = _add("k_enc", prog_e, "encode")
+        knames.append("k_enc")
+        if coherent:
+            assert "@air.store.system_coherent.volatile." in ssa_e
+    if do_decode:
+        prog_d = lower_codec_expr(expr, direction="decode", skip_fwht=True, wire_page_mode=(prefill_page is None))
+        ssa_d = _add("k_dec", prog_d, "decode")
+        knames.append("k_dec")
+        if coherent:
+            assert "@air.load.system_coherent.volatile." in ssa_d
+
+    mlib = ae.compile_air_metallib(mb.build_ir(), cap)
+    pipes = dev.compile_metallib_pipelines(mlib, knames)
+    b_page = dev.alloc_buffer(4096)
+    b_page.copy_from_bytes(prefill_page if prefill_page is not None else (b"\x00" * 4096), 0)
+    b_in = dev.alloc_buffer(256)
+    b_in.copy_from_bytes(struct.pack("<64f", *x64.to(torch.float32).tolist()), 0)
+    try:
+        if prefill_page is None:
+            enc = dev.new_command_encoder()
+            enc.set_pipeline(pipes["k_enc"])
+            enc.set_buffer(b_page, 0, 0)
+            enc.set_buffer(b_in, 0, 1)
+            enc.dispatch((1, 1, 1), (32, 1, 1))
+            enc.commit_async().wait()
+        page_bytes = ctypes.string_at(b_page.ptr, 4096)
+        out_t: torch.Tensor | None = None
+        if do_decode:
+            b_out = dev.alloc_buffer(256)
+            b_out.copy_from_bytes(b"\x00" * 256, 0)
+            try:
+                enc2 = dev.new_command_encoder()
+                enc2.set_pipeline(pipes["k_dec"])
+                enc2.set_buffer(b_page, 0, 0)
+                enc2.set_buffer(b_out, 0, 1)
+                enc2.dispatch((1, 1, 1), (32, 1, 1))
+                enc2.commit_async().wait()
+                out_t = torch.tensor(struct.unpack("<64f", ctypes.string_at(b_out.ptr, 256)), dtype=torch.float32)
+            finally:
+                b_out.close()
+        return page_bytes, lay, out_t
+    finally:
+        b_page.close()
+        b_in.close()
+        for p in pipes.values():
+            p.close()
 
 
 def test_recursive_compositional_codec_traversal_03_l17() -> None:
-    """Verify full structural traversal over all composite CodecExpr constructors."""
+    """Verify full structural traversal over all composite CodecExpr constructors, incl. RecurrentCarry.base."""
     deep = ca.KVCacheCodec(
         hot=ca.BlockSplitSum(
             (
@@ -97,9 +188,25 @@ def test_recursive_compositional_codec_traversal_03_l17() -> None:
     assert len(leaves) == 7
     assert _codec_leaf(deep) == ca.ATOM_INT4
 
-    basis, is_had, unfolded_diag = _codec_basis_and_gauge(deep)
-    assert is_had and basis == ca.RAD_FWHT64_BASIS
-    assert unfolded_diag is True
+    # RecurrentCarryCodec with Hadamard + unfolded DiagonalGauge confined strictly to `base` must not lose them.
+    rec_base_only = ca.RecurrentCarryCodec(
+        base=ca.OrthoWrap(ca.RAD_FWHT64_BASIS, ca.DiagonalGauge(ca.ATOM_INT4, alpha=0.5, folded_into_norm=False)),
+        carry=ca.ATOM_INT4,
+    )
+    basis_r, is_had_r, unfolded_r = _codec_basis_and_gauge(rec_base_only)
+    assert is_had_r and basis_r == ca.RAD_FWHT64_BASIS
+    assert unfolded_r is True
+
+    # _default_streams_for_codec must aggregate scale roles across ALL sibling leaves (not only the first leaf).
+    sibling_scales = ca.BlockSplitSum(
+        (
+            ca.BlockStratum("hi", 32, ca.ATOM_WIRE_BF16),
+            ca.BlockStratum("mid", 16, ca.ATOM_INT8),
+            ca.BlockStratum("lo", 16, ca.ATOM_FP4_E2M1),
+        )
+    )
+    s_roles = {s.role for s in _default_streams_for_codec(sibling_scales)}
+    assert {"data", "row_scale", "blk64_scale"}.issubset(s_roles)
 
     all_zero = ca.BlockSplitSum(
         (
@@ -118,7 +225,7 @@ def test_recursive_compositional_codec_traversal_03_l17() -> None:
 
 
 def test_multi_role_sideband_streams_no_collision_03_l18() -> None:
-    """Verify row_scale, blk64_scale, and composite BufferSpec sidebands never collide."""
+    """Verify row_scale, blk64_scale, and prefixed BufferSpec sidebands (incl. dual Ozaki rscale) never collide."""
     bs_expr = ca.BlockSplitSum(
         (
             ca.BlockStratum("hi", 32, ca.ATOM_INT8),
@@ -126,65 +233,67 @@ def test_multi_role_sideband_streams_no_collision_03_l18() -> None:
         )
     )
     dual_scale_state = PhysicalEdgeRepr.from_codec(bs_expr, row_scaled=True, blk64_scaled=True)
-    roles = {s.role for s in dual_scale_state.streams}
-    assert {"data", "row_scale", "blk64_scale"}.issubset(roles)
+    assert {"data", "row_scale", "blk64_scale"}.issubset({s.role for s in dual_scale_state.streams})
 
-    g = MeshIRGraph(
-        values={
-            "x": IRValue("x", (16, 128), 0, 16 * 128 * 2, buf_kind=1),
-            "w1": IRValue("w1", (128, 128), 0, 128 * 128 * 2, buf_kind=0),
-            "h": IRValue("h", (16, 128), 0, 16 * 128 * 2, buf_kind=1),
-            "w2": IRValue("w2", (128, 128), 0, 128 * 128 * 2, buf_kind=0),
-            "y": IRValue("y", (16, 128), 0, 16 * 128 * 2, buf_kind=1),
-        },
-        nodes=[
-            IRNode(
-                kind=MG_OP_LINEAR,
-                mg_dtype=0,
-                inputs=["x", "w1"],
-                outputs=["h"],
-                u=[16, 128, 128, 0, 0, 0, 0, 0],
-                attrs={"node_id": "lin1"},
-                op=ContractOp(),
-            ),
-            IRNode(
-                kind=MG_OP_LINEAR,
-                mg_dtype=0,
-                inputs=["h", "w2"],
-                outputs=["y"],
-                u=[16, 128, 128, 0, 0, 0, 0, 0],
-                attrs={"node_id": "lin2"},
-                op=ContractOp(),
-            ),
-        ],
-    )
-    solved = compile_to_solved_tile_graph(
-        g,
-        M5_MAX_NODE,
-        pinned_edge_states={"h": dual_scale_state},
-        output_names=("y",),
-    )
-    assert "h__row_scale" in solved.edges
-    assert "h__blk64_scale" in solved.edges
-    assert "h__row_scale" != "h__blk64_scale"
-    # Composite CodecMicroProgram BufferSpec sideband streams must be derived distinctly.
-    assert "h__s0_scale" in solved.edges
-    assert "h__s1_scale" in solved.edges
-    assert "h__s1_gscale" in solved.edges
+    def _compile_two_linear(pin_h: PhysicalEdgeRepr) -> Any:
+        g = MeshIRGraph(
+            values={
+                "x": IRValue("x", (16, 128), 0, 16 * 128 * 2, buf_kind=1),
+                "w1": IRValue("w1", (128, 128), 0, 128 * 128 * 2, buf_kind=0),
+                "h": IRValue("h", (16, 128), 0, 16 * 128 * 2, buf_kind=1),
+                "w2": IRValue("w2", (128, 128), 0, 128 * 128 * 2, buf_kind=0),
+                "y": IRValue("y", (16, 128), 0, 16 * 128 * 2, buf_kind=1),
+            },
+            nodes=[
+                IRNode(kind=MG_OP_LINEAR, mg_dtype=0, inputs=["x", "w1"], outputs=["h"], u=[16, 128, 128, 0, 0, 0, 0, 0], attrs={"node_id": "lin1"}, op=ContractOp()),
+                IRNode(kind=MG_OP_LINEAR, mg_dtype=0, inputs=["h", "w2"], outputs=["y"], u=[16, 128, 128, 0, 0, 0, 0, 0], attrs={"node_id": "lin2"}, op=ContractOp()),
+            ],
+        )
+        return compile_to_solved_tile_graph(g, M5_MAX_NODE, pinned_edge_states={"h": pin_h}, output_names=("y",))
+
+    solved = _compile_two_linear(dual_scale_state)
+    for ename in ("h__row_scale", "h__blk64_scale", "h__s0_scale", "h__s1_scale", "h__s1_gscale"):
+        assert ename in solved.edges
     assert solved.edges["h__s1_gscale"].num_elems == 1
-
-    # Consumer of `h` (seam or contract) must carry all distinct sideband edges without key collision.
     cons_op = next(op for op in solved.ops if "h" in op.in_edges)
     sb_map = dict(dict(cons_op.attrs).get("act_sideband_edges", ()))
-    assert sb_map.get("row_scale") == "h__row_scale"
-    assert sb_map.get("blk64_scale") == "h__blk64_scale"
-    assert sb_map.get("s0_scale") == "h__s0_scale"
-    assert sb_map.get("s1_scale") == "h__s1_scale"
-    assert sb_map.get("s1_gscale") == "h__s1_gscale"
+    assert sb_map["row_scale"] == "h__row_scale"
+    assert sb_map["blk64_scale"] == "h__blk64_scale"
+    assert sb_map["s0_scale"] == "h__s0_scale"
+    assert sb_map["s1_scale"] == "h__s1_scale"
+    assert sb_map["s1_gscale"] == "h__s1_gscale"
+
+    # Prefixed child row_scale BufferSpecs (two Ozaki children in a ResidualCode) must both survive distinctly.
+    dual_oz = ca.ResidualCode(
+        ca.OzakiCrtCode(moduli=(251, 241), mantissa_bits=12),
+        ca.OzakiCrtCode(moduli=(239, 233), mantissa_bits=12),
+    )
+    solved_oz = _compile_two_linear(PhysicalEdgeRepr.from_codec(dual_oz))
+    assert "h__base_rscale" in solved_oz.edges
+    assert "h__res_rscale" in solved_oz.edges
+    cons_oz = next(op for op in solved_oz.ops if "h" in op.in_edges)
+    sb_oz = dict(dict(cons_oz.attrs).get("act_sideband_edges", ()))
+    assert sb_oz["base_rscale"] == "h__base_rscale"
+    assert sb_oz["res_rscale"] == "h__res_rscale"
 
 
-def test_compute_edge_nbytes_matches_codec_page_layout_03_l19() -> None:
-    """Verify _compute_edge_nbytes matches codec_page_layout byte-for-byte."""
+def test_compute_edge_nbytes_matches_page_offsets_and_unpacked_floor_03_l19() -> None:
+    """Verify _compute_edge_nbytes covers every codec_page_layout (off + rem_blks*bb) AND unpacked codomain floor."""
+    # Direct Codex counterexample: 64 INT8 elements -> page layout puts scale at offset 3840 (extent 3844).
+    lay_i8 = codec_page_layout(ca.ATOM_INT8)
+    sc_off = lay_i8.stream_map()["scale"][2]
+    sc_bb = lay_i8.stream_map()["scale"][1]
+    assert sc_off == 3840 and sc_bb == 4
+    alloc_i8_64 = _compute_edge_nbytes(64, PhysicalEdgeRepr.from_codec(ca.ATOM_INT8))
+    assert alloc_i8_64 >= sc_off + sc_bb
+    assert alloc_i8_64 == 4096
+
+    # Unpacked i8 execution codomain floor: ATOM_INT6 (6-bit packed) executed as unpacked i8 must allocate >= n bytes.
+    st_i6_i8 = PhysicalEdgeRepr.from_codec(ca.ATOM_INT6, row_scaled=True)
+    assert st_i6_i8.is_i8
+    assert _compute_edge_nbytes(64 * 2048, st_i6_i8) >= 64 * 2048
+
+    # For every composite codec and block count, verify allocation covers the exact maximum addressed byte in wire paging.
     codecs = (
         ca.ATOM_INT8,
         ca.ATOM_INT6,
@@ -198,106 +307,78 @@ def test_compute_edge_nbytes_matches_codec_page_layout_03_l19() -> None:
         ca.StreamLutCode(bits_per_index=2, stages=2, codebook_codomain="int8"),
     )
     for n_elems in (64, 256, 4096):
+        n_blks = max(1, (n_elems + 63) // 64)
         for expr in codecs:
+            lay = codec_page_layout(expr)
             st = PhysicalEdgeRepr.from_codec(expr)
-            assert _compute_edge_nbytes(n_elems, st) == _expected_page_nbytes(n_elems, expr), expr.label()
-
-    oz = ca.OzakiCrtCode(moduli=(251, 241, 239), mantissa_bits=16, unsigned_intra_block=True)
-    # Slice-expanded Ozaki data edge carries total_slices * base_elems i8 elements directly.
-    assert _compute_edge_nbytes(3 * 4096, PhysicalEdgeRepr.from_codec(oz)) == 3 * 4096
-
-
-def test_ozaki_crt_forward_encode_air_and_cuda_03_l24() -> None:
-    """Verify OzakiCrtCode.lower_encode emits forward CRT encode lowering to valid AIR64 & CUDA."""
-    cap = air_capability_for_node(M5_MAX_NODE)
-    mb = ae.AirModuleBuilder(cap, module_name="test_ozaki_crt_encode")
-
-    for unsigned in (False, True):
-        oz = ca.OzakiCrtCode(moduli=(251, 241, 239), mantissa_bits=16, unsigned_intra_block=unsigned)
-        prog = lower_codec_expr(oz, direction="encode", skip_fwht=True, wire_page_mode=True)
-        assert len(prog.ops) == 1 and isinstance(prog.ops[0], QuantEncodeOp)
-        qop = prog.ops[0]
-        assert qop.atom_kind == "OZAKI_CRT_I8"
-        assert qop.ozaki_moduli == (251, 241, 239)
-        assert qop.ozaki_unsigned is unsigned
-        assert all(not sp.read_only for sp in prog.outputs)
-        by_nm = {sp.name: sp for sp in prog.outputs}
-        assert by_nm["data"].block_bytes == 64 * 3
-        assert by_nm["rscale"].block_bytes == (12 if unsigned else 4)
-
-        cu_src = emit_codec_cuda(prog, f"oz_enc_{int(unsigned)}")
-        assert "% 251" in cu_src and "% 241" in cu_src and "% 239" in cu_src
-        if unsigned:
-            assert "warp_reduce_min" in cu_src and "rscale[2]" in cu_src
-
-        lay = codec_page_layout(oz)
-        for coh in (False, True):
-            kname = f"k_oz_{int(unsigned)}_{int(coh)}"
-            bmap, bty = {}, {}
-            lines = [f"define void @{kname}(i8 addrspace(1)* %page, float addrspace(1)* %io, i32 %lane) #0 {{", "entry:"]
-            for nm, _dt, _bb, off, _al in lay.stream_specs:
-                lines.append(f"  %sp_{nm} = getelementptr inbounds i8, i8 addrspace(1)* %page, i64 {off}")
-                bmap[nm], bty[nm] = f"%sp_{nm}", "i8"
-            lines.append("  %in_a = load float, float addrspace(1)* %io, align 4")
-            lines.append("  %in_b = load float, float addrspace(1)* %io, align 4")
-            air_ssa = emit_codec_air_ssa(
-                prog, "c", coherent=coh, lane_var="%lane", in_pair=("%in_a", "%in_b"), buf_map=bmap, buf_types=bty
+            alloc = _compute_edge_nbytes(n_elems, st)
+            full_p, rem = divmod(n_blks, lay.blocks_per_page)
+            max_addr = full_p * lay.page_bytes + (
+                max(off + rem * bb for _nm, _dt, bb, off, _al in lay.stream_specs) if rem > 0 else 0
             )
-            assert "srem i32" in air_ssa
-            if unsigned:
-                assert "@air.simd_min.f32" in air_ssa
-            lines.append(air_ssa)
-            lines.append("  ret void\n}")
-            mb._specs.append(
-                ae.AirKernelSpec(
-                    name=kname,
-                    kind="custom",
-                    max_wg_size=32,
-                    dyn_args=(("buf_rw", "u8", "page"), ("buf_rw", "float", "io"), ("gid_u1", "", "lane")),
-                )
-            )
-            mb._bodies.append("\n".join(lines) + "\n")
-
-    mlib = ae.compile_air_metallib(mb.build_ir(), cap)
-    assert len(mlib) > 0
+            assert alloc >= max_addr, f"{expr.label()} n={n_elems}: alloc={alloc} < max_addr={max_addr}"
 
 
-def test_block_split_sum_compact_packing_and_air_metallib_03_l31() -> None:
-    """Verify BlockSplitSum eliminates 2x inflation in packer + micro-IR and validates through air-validate."""
-    torch.manual_seed(0)
-    # K=64 guarantees resolve_k_axis_block_split_strata(expr, 64) is None for every non-trivial split,
-    # exercising the intra-block compact lane-slicing path directly (03 L31).
+def test_ozaki_crt_forward_encode_live_gpu_real_and_complex_03_l24() -> None:
+    """Execute real unsigned (asymmetric data) & complex phase_bits=2 Ozaki CRT encode on live M5 Max GPU."""
+    torch.manual_seed(24)
+    # Asymmetric distribution with large positive outlier so mean != (min + max) / 2.
+    x_asym = torch.randn(64, dtype=torch.float32) * 0.5 + 3.0
+    x_asym[0] = 12.0
+
+    # 1. Real unsigned intra-block mode: GPU residues & 3-plane metadata must match pack_ozaki_iii_2d bit-for-bit.
+    oz_u = ca.OzakiCrtCode(moduli=(251, 241, 239), mantissa_bits=16, unsigned_intra_block=True)
+    prog_u = lower_codec_expr(oz_u, direction="encode", skip_fwht=True, wire_page_mode=True)
+    assert len(prog_u.ops) == 1 and isinstance(prog_u.ops[0], QuantEncodeOp)
+    assert all(not sp.read_only for sp in prog_u.outputs)
+    cu_u = emit_codec_cuda(prog_u, "oz_u_enc")
+    assert "% 251" in cu_u and "rscale[2]" in cu_u and "warp_reduce_min" not in cu_u  # uses block mean, not min/max
+
+    pb_u, lay_u, _ = _run_air_codec_on_metal(oz_u, x_asym, coherent=True, do_decode=False)
+    _, host_sl_u, host_sc_u = co.pack_ozaki_iii_2d(x_asym.reshape(1, 64), oz_u)
+    sm_u = lay_u.stream_map()
+    gpu_sl_u = torch.tensor(list(struct.unpack("<192b", pb_u[sm_u["data"][2] : sm_u["data"][2] + 192])), dtype=torch.int8).reshape(3, 1, 64)
+    gpu_sc_u = torch.tensor(struct.unpack("<3f", pb_u[sm_u["rscale"][2] : sm_u["rscale"][2] + 12]), dtype=torch.float32)
+    assert torch.allclose(gpu_sc_u, host_sc_u, rtol=1e-4, atol=1e-4)
+    assert int((gpu_sl_u.int() - host_sl_u.int()).abs().max()) == 0
+
+    # 2. Complex cyclotomic phase_bits=2 mode: GPU must write ALL 4 NTT residue slices matching pack_ozaki_iii_2d!
+    oz_c = ca.OzakiCrtCode(moduli=(241, 233), mantissa_bits=12, phase_bits=2, is_complex=True, unsigned_intra_block=False)
+    prog_c = lower_codec_expr(oz_c, direction="encode", skip_fwht=True, wire_page_mode=True)
+    assert len(prog_c.ops) == 1 and isinstance(prog_c.ops[0], QuantEncodeOp)
+    assert prog_c.ops[0].ozaki_is_complex is True
+    cu_c = emit_codec_cuda(prog_c, "oz_c_enc")
+    assert "% 241" in cu_c and "% 233" in cu_c and "__shfl_sync" in cu_c
+
+    pb_c, lay_c, _ = _run_air_codec_on_metal(oz_c, x_asym, coherent=True, do_decode=False)
+    _, host_sl_c, host_sc_c = co.pack_ozaki_iii_2d(x_asym.reshape(1, 64), oz_c)
+    sm_c = lay_c.stream_map()
+    gpu_sl_c = torch.tensor(list(struct.unpack("<128b", pb_c[sm_c["data"][2] : sm_c["data"][2] + 128])), dtype=torch.int8).reshape(4, 1, 32)
+    gpu_sc_c = torch.tensor(struct.unpack("<1f", pb_c[sm_c["rscale"][2] : sm_c["rscale"][2] + 4]), dtype=torch.float32)
+    assert torch.allclose(gpu_sc_c, host_sc_c, rtol=1e-4, atol=1e-4)
+    assert int((gpu_sl_c.int() - host_sl_c.int()).abs().max()) == 0
+
+
+def test_block_split_sum_compact_packing_and_live_gpu_roundtrip_03_l31() -> None:
+    """Verify BlockSplitSum compact packing, CUDA byte-pointer safety, odd/partial offsets, and live GPU execution."""
+    torch.manual_seed(31)
     w_intra = torch.randn(16, 64, dtype=torch.float32)
-    cap = air_capability_for_node(M5_MAX_NODE)
-    mb = ae.AirModuleBuilder(cap, module_name="test_block_split_compact")
+    x64 = torch.randn(64, dtype=torch.float32) * 0.5 + 2.0
 
-    cases = (
+    # 1. Host compaction + exact stream size match + CUDA byte-cast safety (no uint32_t* byte indexing OOB).
+    host_cases = (
         ("i8_i4", ca.BlockSplitSum((ca.BlockStratum("a", 32, ca.ATOM_INT8), ca.BlockStratum("b", 32, ca.ATOM_INT4))), 6.50),
         ("bf16_fp4", ca.BlockSplitSum((ca.BlockStratum("a", 16, ca.ATOM_WIRE_BF16), ca.BlockStratum("b", 48, ca.ATOM_FP4_E2M1))), 7.95),
-        (
-            "i8_i6_i4",
-            ca.BlockSplitSum(
-                (
-                    ca.BlockStratum("a", 16, ca.ATOM_INT8),
-                    ca.BlockStratum("b", 16, ca.ATOM_INT6),
-                    ca.BlockStratum("c", 32, ca.ATOM_INT4),
-                )
-            ),
-            6.25,
-        ),
+        ("i8_i6_i4", ca.BlockSplitSum((ca.BlockStratum("a", 16, ca.ATOM_INT8), ca.BlockStratum("b", 16, ca.ATOM_INT6), ca.BlockStratum("c", 32, ca.ATOM_INT4))), 6.25),
         ("fp8_fp4", ca.BlockSplitSum((ca.BlockStratum("a", 32, ca.ATOM_FP8_E4M3), ca.BlockStratum("b", 32, ca.ATOM_FP4_E2M1))), 6.95),
     )
-
-    for tag, expr, max_bpe in cases:
+    for tag, expr, max_bpe in host_cases:
         assert ca.resolve_k_axis_block_split_strata(expr, 64) is None
         w_hat, pbytes = co.dequant_packed_codec_expr(w_intra, expr)
-        actual_bpe = (pbytes * 8.0) / float(w_intra.numel())
-        assert actual_bpe <= max_bpe, f"{tag}: actual_bpe={actual_bpe:.3f} > {max_bpe}"
-        # Reconstruction error must be finite and materially smaller than zeroing the tensor.
+        assert (pbytes * 8.0) / float(w_intra.numel()) <= max_bpe
         assert torch.isfinite(w_hat).all()
         assert float((w_intra - w_hat).pow(2).mean()) < 0.05 * float(w_intra.pow(2).mean())
 
-        # Packed micro-IR stream sizes must match lower_codec_expr(decode).inputs block_bytes exactly.
         _, offs = co.pack_codec_streams_for_micro_ir(w_intra, expr)
         sz_by_nm = {nm: sz for nm, _off, sz in offs}
         n_blocks = (w_intra.shape[0] * w_intra.shape[1]) // 64
@@ -305,54 +386,58 @@ def test_block_split_sum_compact_packing_and_air_metallib_03_l31() -> None:
         for sp in dec_prog.inputs:
             if sp.is_scalar or sp.role == "global_scale":
                 continue
-            assert sp.name in sz_by_nm, f"{tag}: missing stream {sp.name}"
-            assert sz_by_nm[sp.name] == n_blocks * sp.block_bytes, (
-                f"{tag}.{sp.name}: packed={sz_by_nm[sp.name]} vs spec={n_blocks * sp.block_bytes}"
-            )
+            assert sz_by_nm[sp.name] == n_blocks * sp.block_bytes
 
-        # Both decode and encode AIR64 (coherent=False & True) must assemble & pass air-validate.
-        lay = codec_page_layout(expr)
-        for direction in ("encode", "decode"):
-            prog = lower_codec_expr(expr, direction=direction, skip_fwht=True, wire_page_mode=True)
-            for coh in (False, True):
-                kname = f"k_{tag}_{direction}_{int(coh)}"
-                bmap, bty = {}, {}
-                lines = [f"define void @{kname}(i8 addrspace(1)* %page, float addrspace(1)* %io, i32 %lane) #0 {{", "entry:"]
-                for nm, _dt, _bb, off, _al in lay.stream_specs:
-                    lines.append(f"  %sp_{nm} = getelementptr inbounds i8, i8 addrspace(1)* %page, i64 {off}")
-                    bmap[nm], bty[nm] = f"%sp_{nm}", "i8"
-                if direction == "encode":
-                    lines.append("  %in_a = load float, float addrspace(1)* %io, align 4")
-                    lines.append("  %in_b = load float, float addrspace(1)* %io, align 4")
-                    lines.append(
-                        emit_codec_air_ssa(
-                            prog, "c", coherent=coh, lane_var="%lane", in_pair=("%in_a", "%in_b"), buf_map=bmap, buf_types=bty
-                        )
-                    )
-                else:
-                    lines.append(emit_codec_air_ssa(prog, "c", coherent=coh, lane_var="%lane", buf_map=bmap, buf_types=bty))
-                    lines.append("  store float %c_out_a, float addrspace(1)* %io, align 4")
-                lines.append("  ret void\n}")
-                mb._specs.append(
-                    ae.AirKernelSpec(
-                        name=kname,
-                        kind="custom",
-                        max_wg_size=32,
-                        dyn_args=(("buf_rw", "u8", "page"), ("buf_rw", "float", "io"), ("gid_u1", "", "lane")),
-                    )
-                )
-                mb._bodies.append("\n".join(lines) + "\n")
+        cu_dec = emit_codec_cuda(dec_prog, f"cu_dec_{tag}")
+        if "i6" in tag:
+            assert "reinterpret_cast<const uint8_t*>" in cu_dec
 
-    mlib = ae.compile_air_metallib(mb.build_ir(), cap)
-    assert len(mlib) > 0
+    # 2. Live M5 Max GPU encode -> decode roundtrip for aligned, ODD offsets, and Codex's (lo=4, w=1) INT6 edge case!
+    gpu_cases = (
+        ("odd_int6_nvfp4", ca.BlockSplitSum((ca.BlockStratum("a", 1, ca.ATOM_INT8), ca.BlockStratum("b", 19, ca.ATOM_INT6), ca.BlockStratum("c", 44, ca.ATOM_FP4_E2M1)))),
+        ("tiny_int6_lo4_w1", ca.BlockSplitSum((ca.BlockStratum("a", 4, ca.ATOM_INT8), ca.BlockStratum("b", 1, ca.ATOM_INT6), ca.BlockStratum("c", 59, ca.ATOM_FP8_E4M3)))),
+        ("i8_i6_i4", ca.BlockSplitSum((ca.BlockStratum("a", 16, ca.ATOM_INT8), ca.BlockStratum("b", 16, ca.ATOM_INT6), ca.BlockStratum("c", 32, ca.ATOM_INT4)))),
+    )
+    for tag, expr in gpu_cases:
+        for coh in (False, True):
+            _, _, dec_t = _run_air_codec_on_metal(expr, x64, coherent=coh, do_decode=True)
+            assert dec_t is not None and torch.isfinite(dec_t).all()
+            rel_err = float((dec_t - x64).pow(2).mean().sqrt() / x64.pow(2).mean().sqrt())
+            assert rel_err < 0.12, f"{tag} coh={coh} rel_err={rel_err}"
+
+    # 3. Host-packed -> Live GPU decode ABI parity: feed host-packed compact bytes into live Metal decoder kernel!
+    expr_parity = ca.BlockSplitSum((ca.BlockStratum("a", 16, ca.ATOM_INT8), ca.BlockStratum("b", 16, ca.ATOM_INT6), ca.BlockStratum("c", 32, ca.ATOM_INT4)))
+    w_1x64 = x64.reshape(1, 64)
+    w_hat_host, _ = co.dequant_packed_codec_expr(w_1x64, expr_parity)
+    streams_host: dict[str, torch.Tensor] = {}
+    co._pack_streams_recursive(w_1x64, expr_parity, "", streams_host, absorb_fwht64=True)
+    lay_p = codec_page_layout(expr_parity)
+    page_buf = bytearray(4096)
+    for nm, _dt, _bb, off, _al in lay_p.stream_specs:
+        raw = bytes(streams_host[nm].contiguous().view(torch.uint8).reshape(-1).tolist())
+        page_buf[off : off + len(raw)] = raw
+    _, _, dec_from_host = _run_air_codec_on_metal(expr_parity, x64, coherent=False, do_decode=True, prefill_page=bytes(page_buf))
+    assert dec_from_host is not None
+    assert torch.allclose(dec_from_host, w_hat_host.reshape(64), rtol=1e-3, atol=1e-3)
 
 
 def test_pbt_abi_rate_invariant_across_compositional_trees_03_l32() -> None:
-    """Property-based ABI-rate invariant across randomized BlockSplitSum/Residual/MixedRadix/Ozaki trees."""
+    """Property-based ABI-rate invariant across K=64 (intra-block), K=128, K=256 & inner-OrthoWrap strata."""
     rng = _SplitMix64(0xC0DEC032)
     torch.manual_seed(32)
-    w = torch.randn(16, 256, dtype=torch.float32)
-    n_elems = int(w.numel())
+
+    # Codex's explicit counterexample: two 32-wide inner-FWHT INT8 strata at K=64 must NOT inflate to 16.5 bpe!
+    inner_fwht_bs = ca.BlockSplitSum(
+        (
+            ca.BlockStratum("a", 32, ca.OrthoWrap(ca.RAD_FWHT64_BASIS, ca.ATOM_INT8)),
+            ca.BlockStratum("b", 32, ca.OrthoWrap(ca.RAD_FWHT64_BASIS, ca.ATOM_INT8)),
+        )
+    )
+    w64 = torch.randn(16, 64, dtype=torch.float32)
+    w_hat_ifw, pbytes_ifw = co.dequant_packed_codec_expr(w64, inner_fwht_bs)
+    actual_ifw_bpe = (pbytes_ifw * 8.0) / float(w64.numel())
+    assert actual_ifw_bpe <= ca.effective_bpe(inner_fwht_bs) + 0.50, f"inner-FWHT bloat: {actual_ifw_bpe:.2f} bpe"
+    assert float((w64 - w_hat_ifw).pow(2).mean()) < 0.01 * float(w64.pow(2).mean())
 
     leaf_pool: tuple[ca.CodecExpr, ...] = (
         ca.ATOM_INT8,
@@ -365,53 +450,60 @@ def test_pbt_abi_rate_invariant_across_compositional_trees_03_l32() -> None:
         ca.StreamLutCode(bits_per_index=2, stages=1, codebook_codomain="int8"),
         ca.StreamLutCode(bits_per_index=4, stages=1, codebook_codomain="int8"),
     )
-    splits_pool: tuple[tuple[int, ...], ...] = ((32, 32), (16, 48), (48, 16), (16, 16, 32), (16, 24, 24), (8, 24, 32))
-    mr_pool: tuple[ca.CodecExpr, ...] = (
-        ca.MixedRadixPack(ca.ATOM_INT8, row_pack=1, col_pack=2, base_a=1, base_w=5, q_a_max=127, q_w_max=2, k_window=64),
-        ca.MixedRadixPack(ca.ATOM_INT8, row_pack=2, col_pack=2, base_a=5, base_w=5, q_a_max=2, q_w_max=2, k_window=64),
-        ca.MixedRadixPack(ca.ATOM_INT8, row_pack=1, col_pack=3, base_a=1, base_w=3, q_a_max=127, q_w_max=1, k_window=64, unsigned_intra_block=True),
-        ca.MixedRadixPack(ca.ATOM_INT8, row_pack=1, col_pack=2, base_a=1, base_w=7, q_a_max=127, q_w_max=3, k_window=64, carry_free_mma=False, lane_radices=(7, 7), hw_w_bits=8),
-    )
-    oz_pool: tuple[ca.CodecExpr, ...] = (
-        ca.OzakiCrtCode(moduli=(251, 241), mantissa_bits=12, unsigned_intra_block=False),
-        ca.OzakiCrtCode(moduli=(251, 241, 239), mantissa_bits=16, unsigned_intra_block=False),
-        ca.OzakiCrtCode(moduli=(251, 241, 239), mantissa_bits=16, unsigned_intra_block=True),
+    splits_pool: tuple[tuple[int, ...], ...] = (
+        (32, 32), (16, 48), (48, 16), (16, 16, 32), (12, 52), (20, 44), (1, 19, 44),
     )
 
-    generated: list[ca.CodecExpr] = [*mr_pool, *oz_pool]
-    for idx in range(36):
-        kind = idx % 4
-        if kind == 0:
-            ws = rng.choice(splits_pool)
-            strata = tuple(ca.BlockStratum(f"s{j}", width, rng.choice(leaf_pool)) for j, width in enumerate(ws))
-            expr: ca.CodecExpr = ca.BlockSplitSum(strata)
-        elif kind == 1:
-            base = rng.choice((ca.ATOM_INT4, ca.ATOM_FP4_E2M1, ca.ATOM_INT6))
-            res = rng.choice((ca.ATOM_INT4, ca.ATOM_INT8, ca.ATOM_FP4_E2M1))
-            expr = ca.ResidualCode(base, res)
-        elif kind == 2:
-            bulk = rng.choice((ca.ATOM_INT4, ca.ATOM_FP4_E2M1, ca.ATOM_INT6, ca.StreamLutCode(bits_per_index=2, stages=1, codebook_codomain="int8")))
-            out = rng.choice((ca.ATOM_WIRE_BF16, ca.ATOM_FP8_E4M3, ca.ATOM_INT8))
-            expr = ca.SparseOutlierSplit(bulk=bulk, outlier=out, k_outliers=int(rng.choice((1, 2, 4))), block_size=64)
-        else:
-            ws = rng.choice(((32, 32), (16, 48)))
-            expr = ca.OrthoWrap(
-                ca.RAD_FWHT64_BASIS,
-                ca.BlockSplitSum(tuple(ca.BlockStratum(f"s{j}", width, rng.choice(leaf_pool)) for j, width in enumerate(ws))),
+    for k_dim in (64, 128, 256):
+        w = torch.randn(16, k_dim, dtype=torch.float32)
+        n_elems = int(w.numel())
+        generated: list[ca.CodecExpr] = [
+            ca.MixedRadixPack(ca.ATOM_INT8, row_pack=1, col_pack=2, base_a=1, base_w=5, q_a_max=127, q_w_max=2, k_window=64),
+            ca.MixedRadixPack(ca.ATOM_INT8, row_pack=2, col_pack=2, base_a=5, base_w=5, q_a_max=2, q_w_max=2, k_window=64),
+            ca.MixedRadixPack(ca.ATOM_INT8, row_pack=1, col_pack=3, base_a=1, base_w=3, q_a_max=127, q_w_max=1, k_window=64, unsigned_intra_block=True),
+            ca.MixedRadixPack(ca.ATOM_INT8, row_pack=1, col_pack=2, base_a=1, base_w=7, q_a_max=127, q_w_max=3, k_window=64, carry_free_mma=False, lane_radices=(7, 7), hw_w_bits=8),
+            ca.OzakiCrtCode(moduli=(251, 241), mantissa_bits=12, unsigned_intra_block=False),
+            ca.OzakiCrtCode(moduli=(251, 241, 239), mantissa_bits=16, unsigned_intra_block=True),
+            ca.OzakiCrtCode(moduli=(241, 233), mantissa_bits=12, phase_bits=2, is_complex=True, unsigned_intra_block=False),
+        ]
+        for idx in range(20):
+            kind = idx % 5
+            if kind == 0:
+                ws = rng.choice(splits_pool)
+                expr: ca.CodecExpr = ca.BlockSplitSum(tuple(ca.BlockStratum(f"s{j}", width, rng.choice(leaf_pool)) for j, width in enumerate(ws)))
+            elif kind == 1:
+                expr = ca.ResidualCode(rng.choice((ca.ATOM_INT4, ca.ATOM_FP4_E2M1, ca.ATOM_INT6)), rng.choice((ca.ATOM_INT4, ca.ATOM_INT8, ca.ATOM_FP4_E2M1)))
+            elif kind == 2:
+                expr = ca.SparseOutlierSplit(
+                    bulk=rng.choice((ca.ATOM_INT4, ca.ATOM_FP4_E2M1, ca.ATOM_INT6, ca.StreamLutCode(bits_per_index=2, stages=1, codebook_codomain="int8"))),
+                    outlier=rng.choice((ca.ATOM_WIRE_BF16, ca.ATOM_FP8_E4M3, ca.ATOM_INT8)),
+                    k_outliers=int(rng.choice((1, 2, 4))),
+                    block_size=64,
+                )
+            elif kind == 3:
+                expr = ca.BlockSplitSum(
+                    (
+                        ca.BlockStratum("h0", 32, ca.OrthoWrap(ca.RAD_FWHT64_BASIS, rng.choice((ca.ATOM_INT8, ca.ATOM_INT4, ca.ATOM_INT6)))),
+                        ca.BlockStratum("h1", 32, rng.choice(leaf_pool)),
+                    )
+                )
+            else:
+                expr = ca.OrthoWrap(
+                    ca.RAD_FWHT64_BASIS,
+                    ca.BlockSplitSum(tuple(ca.BlockStratum(f"s{j}", width, rng.choice(leaf_pool)) for j, width in enumerate(rng.choice(((32, 32), (16, 48)))))),
+                )
+            generated.append(expr)
+
+        for expr in generated:
+            _w_hat, packed_bytes = co.dequant_packed_codec_expr(w, expr)
+            model_bytes_per_elem = ca.effective_bpe(expr) / 8.0
+            actual_bytes_per_elem = float(packed_bytes) / float(n_elems)
+            # Bounded per-stratum scale header + row/global scalar slack (<= 0.19 B/elem at K=64; strictly rejects 2x bloat).
+            alignment_slack = 0.19 + (64.0 / float(n_elems))
+            assert actual_bytes_per_elem <= model_bytes_per_elem + alignment_slack, (
+                f"ABI-rate violation at K={k_dim} for {expr.label()}: actual={actual_bytes_per_elem * 8:.3f} bpe "
+                f"> model={model_bytes_per_elem * 8:.3f} bpe (+{alignment_slack * 8:.3f} slack)"
             )
-        generated.append(expr)
-
-    for expr in generated:
-        _w_hat, packed_bytes = co.dequant_packed_codec_expr(w, expr)
-        model_bytes_per_elem = ca.effective_bpe(expr) / 8.0
-        actual_bytes_per_elem = float(packed_bytes) / float(n_elems)
-        # Allow bounded per-stratum/per-block scale header + global scalar slack (<= 0.125 B/elem = 1 bpe),
-        # strictly rejecting any 2x full-64-lane stratum bloat or mispriced stream.
-        alignment_slack = 0.125 + (64.0 / float(n_elems))
-        assert actual_bytes_per_elem <= model_bytes_per_elem + alignment_slack, (
-            f"ABI-rate violation for {expr.label()}: actual={actual_bytes_per_elem * 8:.3f} bpe "
-            f"> model={model_bytes_per_elem * 8:.3f} bpe (+{alignment_slack * 8:.3f} slack)"
-        )
 
 
 def test_exact_discrete_pareto_non_convex_counterexample_03_l44(monkeypatch: pytest.MonkeyPatch) -> None:

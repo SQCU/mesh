@@ -813,7 +813,11 @@ class _DispatchContext:
                     raise ValueError(f"Op {op.op_id!r} arg {anm!r} missing activation edge")
                 b, in_c = self.edge_binding(op.in_edges[0]), max(in_c, 1)
             elif ak == "buf_r" and anm in ("sA", "SX", "SX_IN"):
-                if not isinstance(sa_e := op_ad.get("act_scale_edge"), str):
+                sa_e = op_ad.get("act_scale_edge")
+                if not isinstance(sa_e, str):
+                    sb_m = dict(op_ad.get("act_sideband_edges") or ())
+                    sa_e = sb_m.get("row_scale") or sb_m.get("blk64_scale")
+                if not isinstance(sa_e, str):
                     raise ValueError(f"Op {op.op_id!r} arg {anm!r} missing per-row activation scale edge (in_edges={op.in_edges!r})")
                 b = self.edge_binding(sa_e)
             elif anm == "K_MASK":

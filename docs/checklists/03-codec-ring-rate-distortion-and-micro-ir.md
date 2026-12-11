@@ -41,7 +41,7 @@
 
 - [X] Replace `_layer_pareto_hull` lower-convex-envelope pruning (`codec_optimizer.py:62-72,200,211`, `codec_algebra.py:1853`) with exact discrete Pareto nondominance `pareto_nondominated` for indivisible layer codec assignments (retaining convexification only when an explicit, executable mixed-stratum partition realizes the fractional combination). *(codex-gpt-6.2-astra, dc128c40a, 2026-12-10: AFFIRM_X — exact componentwise dominance with eps=0.0 retaining non-convex nondominated points)*
 - [X] Update the network knapsack / Lagrangian-with-discrete-refinement allocator (`optimize_network_codecs`) so non-convex Pareto points such as `(bytes=2, KL=6)` between `(1, 10)` and `(3, 0)` remain feasible and selectable under tight memory/KL caps. *(codex-gpt-6.2-astra, 98205ea4d, 2026-12-10: AFFIRM_X — strict `< best_kl` Pareto pruning returns exact `([1], 2.0, 0.9999999999999996)`)*
-- [\] Add a regression test on the counterexample `{(1,10), (2,6), (3,0)}` with cap `(bytes <= 2, KL <= 6)` confirming feasible selection of `(2,6)` instead of `NoFeasiblePlanError`. *(pending Codex review: `test_exact_discrete_pareto_non_convex_counterexample_03_l44`)*
+- [X] Add a regression test on the counterexample `{(1,10), (2,6), (3,0)}` with cap `(bytes <= 2, KL <= 6)` confirming feasible selection of `(2,6)` instead of `NoFeasiblePlanError`. *(codex-gpt-6.2-astra, dad873308, 2026-12-10: AFFIRM_X — `test_exact_discrete_pareto_non_convex_counterexample_03_l44` verifies exact frontier, exact MCKP DP, and end-to-end `optimize_network_codecs`)*
 
 ## 6. Verification & Fleet Pareto Certification
 

@@ -149,13 +149,13 @@ def _sub_codec(core: CodecExpr, *, widest_stratum: bool = True) -> CodecExpr | N
 def _codec_leaf(expr: CodecExpr) -> CodecExpr:
     """Recursively descend through arbitrary composite nesting to the primary leaf codec."""
     cur = expr.unwrap_transforms().core
-    seen = 0
-    while (sub := _sub_codec(cur, widest_stratum=True)) is not None and seen < 64:
+    seen_ids: set[int] = {id(cur)}
+    while (sub := _sub_codec(cur, widest_stratum=True)) is not None:
         nxt = sub.unwrap_transforms().core
-        if nxt is cur:
+        if id(nxt) in seen_ids:
             break
+        seen_ids.add(id(nxt))
         cur = nxt
-        seen += 1
     return cur
 
 
@@ -176,11 +176,7 @@ def _codec_basis_and_gauge(codec: CodecExpr) -> tuple[OrthoBasis, bool, bool]:
         bases.extend(unw.ortho_bases)
         if any(not g.folded_into_norm for g in unw.gauges):
             unfolded_diag = True
-        core = unw.core
-        if isinstance(core, RecurrentCarryCodec):
-            stack.append(core.carry)
-            continue
-        children = _iter_codec_children(core)
+        children = _iter_codec_children(unw.core)
         if children:
             stack.extend(reversed(children))
     had_basis = next((b for b in bases if b == RAD_FWHT64_BASIS or b.is_hadamard), None)
@@ -219,6 +215,24 @@ class PhysicalStreamSpec:
         object.__setattr__(self, "extent_k", ek)
 
 
+def _leaf_atom_and_scales(leaf: CodecExpr) -> tuple[TensorAtom, int, bool, bool]:
+    """Classify a single leaf ``CodecExpr`` into ``(atom, default_q_max, needs_row_scale, needs_blk64_scale)``."""
+    if isinstance(leaf, CodecAtom):
+        _, _, ta = _ATOM_CODOMAIN_INFO.get(leaf.kind, (0, "i4", TensorAtom.INT4_SYM))
+        dq = 31 if leaf.kind is AtomKind.INT6 else 127
+        rs = ta in (TensorAtom.INT8_SYM, TensorAtom.STREAM_LUT_I8)
+        bs = ta in (TensorAtom.FP8_E4M3, TensorAtom.INT4_SYM, TensorAtom.NVFP4_E2M1)
+        return ta, dq, rs, bs
+    if isinstance(leaf, StreamLutCode):
+        ta = TensorAtom.STREAM_LUT_I8 if leaf.codebook_codomain == "int8" else TensorAtom.BF16
+        return ta, 127, (ta is TensorAtom.STREAM_LUT_I8), False
+    if isinstance(leaf, MixedRadixPack):
+        return TensorAtom.INT8_SYM, max(1, min(127, int(leaf.q_a_max))), True, False
+    if isinstance(leaf, OzakiCrtCode):
+        return TensorAtom.INT8_SYM, 127, True, False
+    return TensorAtom.BF16, 127, False, False
+
+
 def _default_streams_for_codec(
     codec: CodecExpr, *, is_zero: bool = False, index_dtype: str = "",
     row_scaled: bool | None = None, blk64_scaled: bool = False,
@@ -228,28 +242,23 @@ def _default_streams_for_codec(
         return (PhysicalStreamSpec("data", TensorAtom.FP32, "elem"),)
     if _is_zero_codec_expr(codec, is_zero_flag=is_zero):
         return (PhysicalStreamSpec("data", TensorAtom.ZERO, "elem"),)
-    leaf = _codec_leaf(codec)
-    eff_q = 127 if q_max is None else int(q_max)
-    if isinstance(leaf, CodecAtom):
-        _, _, ta = _ATOM_CODOMAIN_INFO.get(leaf.kind, (0, "i4", TensorAtom.INT4_SYM))
-        if leaf.kind is AtomKind.INT6 and q_max is None:
-            eff_q = 31
-        eff_rs = (ta in (TensorAtom.INT8_SYM, TensorAtom.STREAM_LUT_I8)) if row_scaled is None else bool(row_scaled)
-    elif isinstance(leaf, StreamLutCode):
-        ta = TensorAtom.STREAM_LUT_I8 if leaf.codebook_codomain == "int8" else TensorAtom.BF16
-        eff_rs = (ta is TensorAtom.STREAM_LUT_I8) if row_scaled is None else bool(row_scaled)
-    elif isinstance(leaf, MixedRadixPack):
-        ta = TensorAtom.INT8_SYM
-        if q_max is None:
-            eff_q = max(1, min(127, int(leaf.q_a_max)))
-        eff_rs = True if row_scaled is None else bool(row_scaled)
-    elif isinstance(leaf, OzakiCrtCode):
-        ta = TensorAtom.INT8_SYM
-        eff_rs = True if row_scaled is None else bool(row_scaled)
-    else:
-        ta, eff_rs = TensorAtom.BF16, False if row_scaled is None else bool(row_scaled)
+    primary = _codec_leaf(codec)
+    ta, def_q, p_rs, p_bs = _leaf_atom_and_scales(primary)
+    eff_q = def_q if q_max is None else int(q_max)
+    # Aggregate scale stream requirements across ALL non-zero leaves of composite trees (03 L17).
+    all_leaves = [
+        lf for lf in _iter_codec_leaves(codec)
+        if not (lf == ATOM_ZERO or (isinstance(lf, CodecAtom) and lf.kind == AtomKind.ZERO))
+    ]
+    any_rs, any_bs = p_rs, p_bs
+    for lf in all_leaves:
+        _, _, l_rs, l_bs = _leaf_atom_and_scales(lf)
+        any_rs = any_rs or l_rs
+        any_bs = any_bs or l_bs
+    eff_rs = any_rs if row_scaled is None else bool(row_scaled)
+    eff_bs = bool(blk64_scaled) or (any_bs if len(all_leaves) > 1 else ((not eff_rs) and p_bs))
     s_list: list[PhysicalStreamSpec] = [PhysicalStreamSpec("data", ta, "elem", q_max=eff_q)]
-    if blk64_scaled or ((not eff_rs) and ta in (TensorAtom.FP8_E4M3, TensorAtom.INT4_SYM, TensorAtom.NVFP4_E2M1)):
+    if eff_bs:
         s_list.append(PhysicalStreamSpec("blk64_scale", TensorAtom.FP32, "blk64"))
     if eff_rs:
         s_list.append(PhysicalStreamSpec("row_scale", TensorAtom.FP32, "row"))
@@ -1784,14 +1793,19 @@ def _compute_edge_nbytes(num_elems: int, state: PhysicalEdgeRepr) -> int:
         # Ozaki data edges carry slice-expanded (total_slices, *shape) i8 payloads; scales live in __row_scale.
         return _align_up_256(n)
     lay = codec_page_layout(state.codec)
+    # Exact unpacked codomain floor for runtime seam/compute kernels (e.g. ATOM_INT6 stored in unpacked i8 slots).
+    unpacked_min = (n * 2) if state.is_bf16 else (n if (state.is_i8 or state.is_fp8) else 0)
     if lay.stream_specs:
         n_blks = max(1, (n + 63) // 64)
-        total = 0
-        for _nm, _dt, bb, _off, al in lay.stream_specs:
-            a = max(1, int(al))
-            total = ((total + a - 1) // a) * a + n_blks * max(1, int(bb))
-        return _align_up_256(total)
-    return max(1, int(math.ceil(float(n) * state.bytes_per_elem)))
+        bpp = max(1, int(lay.blocks_per_page))
+        full_pages, rem_blks = divmod(n_blks, bpp)
+        if rem_blks == 0:
+            page_extent = full_pages * int(lay.page_bytes)
+        else:
+            tail = max(int(off) + rem_blks * max(1, int(bb)) for _nm, _dt, bb, off, _al in lay.stream_specs)
+            page_extent = full_pages * int(lay.page_bytes) + tail
+        return _align_up_256(max(page_extent, unpacked_min))
+    return _align_up_256(max(unpacked_min, max(1, int(math.ceil(float(n) * state.bytes_per_elem)))))
 
 
 def _epilogue_ops_for_transition(src: PhysicalEdgeRepr, dst: PhysicalEdgeRepr) -> tuple[str, ...]:
@@ -3305,33 +3319,31 @@ def compile_to_solved_tile_graph(
                 hi_edge_of[base_edge] = he
                 _reg_edge(he, sh, el, STD_BF16_STATE, prod_id, pus)
                 extra_outs.append(he)
-        # Derive any additional composite CodecMicroProgram BufferSpec sideband streams (e.g. sparse_idx, sparse_val, global_scale, multi-stratum scales).
+        # Derive any additional composite CodecMicroProgram BufferSpec sideband streams (e.g. sparse_idx, sparse_val, global_scale, prefixed rscale/scale).
         st_core = st.codec.unwrap_transforms().core
         if isinstance(st_core, (BlockSplitSum, ResidualCode, SubspaceSplitSum, SparseOutlierSplit, RecurrentCarryCodec, KVCacheCodec)):
             from .codec_micro_ir import lower_codec_expr
-            try:
-                enc_micro = lower_codec_expr(st.codec, direction="encode", skip_fwht=True)
-            except Exception:
-                enc_micro = None
-            if enc_micro is not None:
-                n_blks_tot = max(1, (int(el) + 63) // 64)
-                for bsp in enc_micro.outputs:
-                    if bsp.role in ("output", "payload", "row_scale") or bsp.is_scalar:
-                        continue
-                    if bsp.role == "scale" and bsp.name == "scale" and "blk64_scale" in sb_map:
-                        continue
-                    sb_key = bsp.name
-                    if sb_key in sb_map:
-                        continue
-                    se_nm = f"{base_edge}__{bsp.name}"
-                    if se_nm in extra_outs:
-                        continue
-                    sb_map[sb_key] = se_nm
-                    eb_sp = 4 if bsp.dtype in ("f32", "u32", "i32") else (2 if bsp.dtype in ("f16", "bf16", "u16") else 1)
-                    sp_el = 1 if bsp.role == "global_scale" else max(1, (n_blks_tot * max(1, int(bsp.block_bytes)) + eb_sp - 1) // eb_sp)
-                    sp_st = STD_F32_STATE if eb_sp == 4 else (STD_BF16_STATE if eb_sp == 2 else PhysicalEdgeRepr.from_codec(ATOM_INT8, row_scaled=False))
-                    _reg_edge(se_nm, (sp_el,), sp_el, sp_st, prod_id, pus)
-                    extra_outs.append(se_nm)
+            enc_micro = lower_codec_expr(st.codec, direction="encode", skip_fwht=True)
+            n_blks_tot = max(1, (int(el) + 63) // 64)
+            for bsp in enc_micro.outputs:
+                if bsp.role in ("output", "payload") or bsp.is_scalar:
+                    continue
+                if bsp.role == "row_scale" and bsp.name in ("rscale", "row_scale") and "row_scale" in sb_map:
+                    continue
+                if bsp.role == "scale" and bsp.name == "scale" and "blk64_scale" in sb_map:
+                    continue
+                sb_key = bsp.name
+                if sb_key in sb_map:
+                    continue
+                se_nm = f"{base_edge}__{bsp.name}"
+                if se_nm in extra_outs:
+                    continue
+                sb_map[sb_key] = se_nm
+                eb_sp = 4 if bsp.dtype in ("f32", "u32", "i32") else (2 if bsp.dtype in ("f16", "bf16", "u16") else 1)
+                sp_el = 1 if bsp.role == "global_scale" else max(1, (n_blks_tot * max(1, int(bsp.block_bytes)) + eb_sp - 1) // eb_sp)
+                sp_st = STD_F32_STATE if eb_sp == 4 else (STD_BF16_STATE if eb_sp == 2 else PhysicalEdgeRepr.from_codec(ATOM_INT8, row_scaled=False))
+                _reg_edge(se_nm, (sp_el,), sp_el, sp_st, prod_id, pus)
+                extra_outs.append(se_nm)
         return extra_outs
 
     def _emit_seam(inp: str, cur_st: PhysicalEdgeRepr, tgt_st: PhysicalEdgeRepr, csh: tuple[int, ...], cel: int, cid: str, ce: str, extra_md: list[tuple[str, Any]], extra_attrs: list[tuple[str, Any]], *, override_us: float | None = None, add_row_scale: bool = False) -> str:

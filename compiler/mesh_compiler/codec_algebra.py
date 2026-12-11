@@ -661,6 +661,9 @@ def resolve_k_axis_block_split_strata(expr: CodecExpr, k_dim: int) -> tuple[tupl
                     blks[i] += take if diff > 0 else -take; diff += -take if diff > 0 else take
                     if diff == 0: break
         if sum(blks) != nb or any(b < 1 for b in blks): return None
+        # Refuse K-axis block rounding when coarse K would distort stratum fractions beyond 3% (use exact intra-block compaction instead).
+        if any(abs((float(b) / float(nb)) - (float(s.width) / float(tot_w))) > 0.03125 for b, s in zip(blks, active)):
+            return None
         widths = [b * 64 for b in blks]
     res: list[tuple[int, int, CodecExpr]] = []; pos = 0
     for s, w_s in zip(active, widths):

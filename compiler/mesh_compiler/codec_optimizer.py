@@ -951,9 +951,36 @@ def _resolve_sd_key(edge_name: str, state_dict: Mapping[str, Any], key_map: Mapp
         if (ms := norm.get(c)) and len(ms) == 1: return ms[0]
     raise KeyError(f"Weight edge {edge_name!r} not found in state_dict")
 
+def _fwht_pow2_torch(x: torch.Tensor, mask: int = 0, *, inverse: bool = False) -> torch.Tensor:
+    """Exact orthogonal Walsh-Hadamard transform on the last axis for any power-of-2 width ``w <= 64``."""
+    w = int(x.shape[-1])
+    if w <= 1:
+        return x
+    if (w & (w - 1)) != 0:
+        raise ValueError(f"_fwht_pow2_torch requires power-of-2 width, got {w}")
+    h = x.to(torch.float32)
+    if mask and not inverse:
+        signs = torch.tensor([-1.0 if ((mask >> i) & 1) else 1.0 for i in range(w)], dtype=torch.float32, device=h.device)
+        h = h * signs
+    step = 1
+    while step < w:
+        h = h.reshape(*h.shape[:-1], w // (2 * step), 2, step)
+        a, b = h[..., 0, :], h[..., 1, :]
+        h = torch.stack((a + b, a - b), dim=-2).reshape(*x.shape)
+        step *= 2
+    h = h * (1.0 / math.sqrt(float(w)))
+    if mask and inverse:
+        signs = torch.tensor([-1.0 if ((mask >> i) & 1) else 1.0 for i in range(w)], dtype=torch.float32, device=h.device)
+        h = h * signs
+    return h
+
+
 def _apply_ortho_torch(wf: torch.Tensor, basis: Any, *, inverse: bool = False) -> torch.Tensor:
-    if basis.kind == OrthoKind.PLAIN_FWHT: return _fwht64_core(wf)
-    if basis.kind == OrthoKind.RADEMACHER_FWHT: return _fwht64_core(wf, mask=int(basis.rad_sign_mask) & _MASK64, inverse=inverse)
+    if basis.kind == OrthoKind.PLAIN_FWHT:
+        return _fwht64_core(wf) if int(wf.shape[-1]) >= 64 else _fwht_pow2_torch(wf, inverse=inverse)
+    if basis.kind == OrthoKind.RADEMACHER_FWHT:
+        m = int(basis.rad_sign_mask) & _MASK64
+        return _fwht64_core(wf, mask=m, inverse=inverse) if int(wf.shape[-1]) >= 64 else _fwht_pow2_torch(wf, mask=m, inverse=inverse)
     return wf
 
 def _pack_streams_recursive(wf: torch.Tensor, expr: CodecExpr, pfx: str, out: dict[str, torch.Tensor], *, fixed_rscale: torch.Tensor | None = None, absorb_fwht64: bool = True, per_row_i8: bool = False) -> torch.Tensor:
@@ -1028,47 +1055,57 @@ def _pack_streams_recursive(wf: torch.Tensor, expr: CodecExpr, pfx: str, out: di
             hat[:, k0 : k0 + kl] = _pack_streams_recursive(wf[:, k0 : k0 + kl].contiguous(), s_codec, f"{pfx}s{i}_", out, absorb_fwht64=absorb_fwht64, per_row_i8=per_row_i8)
         return hat
     if isinstance(expr, ca.BlockSplitSum):
-        from .codec_micro_ir import _has_inner_ortho
         active = [s for s in expr.strata if s.width > 0]
         if len(active) == 1: return _pack_streams_recursive(wf, active[0].codec, pfx, out, absorb_fwht64=absorb_fwht64, per_row_i8=per_row_i8)
         wb, hat, pos = wf.reshape(n, nb, 64), torch.zeros((n, nb, 64), dtype=wf.dtype, device=wf.device), 0
         for i, bstr in enumerate(active):
             w_s = int(bstr.width)
-            compact_ok = (0 < w_s < 64) and not _has_inner_ortho(bstr.codec)
-            sub = torch.zeros_like(wb)
-            if compact_ok:
-                sub[..., :w_s] = wb[..., pos : pos + w_s]
-            else:
-                sub[..., pos : pos + w_s] = wb[..., pos : pos + w_s]
             spfx = f"{pfx}s{i}_"
             s_out: dict[str, torch.Tensor] = {}
-            rec_sub = _pack_streams_recursive(sub.reshape(n, k), bstr.codec, spfx, s_out, absorb_fwht64=absorb_fwht64, per_row_i8=per_row_i8)
-            hat[..., pos : pos + w_s] = rec_sub.reshape(n, nb, 64)[..., :w_s] if compact_ok else rec_sub.reshape(n, nb, 64)[..., pos : pos + w_s]
-            if not compact_ok:
-                out.update(s_out)
-                pos += w_s
-                continue
-            # Compact every per-block payload & sub-block scale stream from 64 lanes down to exact w_s active lanes (zero 2x inflation).
+            slice_w = wb[..., pos : pos + w_s]
+            # Handle inner OrthoWrap strictly inside the w_s-lane stratum (never inflating to 64 lanes).
+            unw_b = bstr.codec.unwrap_transforms()
+            inner_bases = tuple(b for b in unw_b.ortho_bases if b != ca.IDENTITY_BASIS and b.kind != OrthoKind.NONE)
+            if absorb_fwht64 and inner_bases and (w_s & (w_s - 1)) == 0:
+                for b_in in inner_bases:
+                    slice_w = _apply_ortho_torch(slice_w, b_in, inverse=False)
+                inner_expr = bstr.codec
+                while isinstance(inner_expr, ca.OrthoWrap):
+                    inner_expr = inner_expr.inner
+                sub = torch.zeros_like(wb)
+                sub[..., :w_s] = slice_w
+                rec_sub = _pack_streams_recursive(sub.reshape(n, k), inner_expr, spfx, s_out, absorb_fwht64=False, per_row_i8=per_row_i8)
+                rec_w = rec_sub.reshape(n, nb, 64)[..., :w_s]
+                for b_in in reversed(inner_bases):
+                    rec_w = _apply_ortho_torch(rec_w, b_in, inverse=True)
+                hat[..., pos : pos + w_s] = rec_w
+            else:
+                sub = torch.zeros_like(wb)
+                sub[..., :w_s] = slice_w
+                rec_sub = _pack_streams_recursive(sub.reshape(n, k), bstr.codec, spfx, s_out, absorb_fwht64=(absorb_fwht64 and not inner_bases), per_row_i8=per_row_i8)
+                hat[..., pos : pos + w_s] = rec_sub.reshape(n, nb, 64)[..., :w_s]
+            # Strictly compact every per-block payload & sub-block scale stream from 64 lanes down to exact w_s active lanes (zero 2x inflation, zero silent fallback).
             s_micro = lower_codec_expr(bstr.codec, direction="decode", skip_fwht=False)
             spec_by_nm = {f"{spfx}{sp.name}": sp for sp in s_micro.inputs}
             for k_nm, t_val in s_out.items():
                 sp_m = spec_by_nm.get(k_nm)
-                if sp_m is not None and sp_m.role in ("payload", "output") and sp_m.block_bytes > 0:
+                if sp_m is not None and sp_m.role in ("payload", "output") and sp_m.block_bytes > 0 and w_s < 64:
                     bb64 = int(sp_m.block_bytes)
                     bb_ws = max(1, (bb64 * w_s + 63) // 64)
                     raw_u8 = t_val.contiguous().view(torch.uint8)
-                    if int(raw_u8.numel()) == n * nb * bb64:
-                        out[k_nm] = raw_u8.reshape(n, nb, bb64)[..., :bb_ws].contiguous()
-                        continue
-                elif sp_m is not None and sp_m.role == "scale" and sp_m.dtype == "u8" and sp_m.block_bytes in (2, 4):
+                    if int(raw_u8.numel()) != n * nb * bb64:
+                        raise ValueError(f"BlockSplitSum stratum {k_nm!r} expected {n * nb * bb64} payload bytes before compaction, got {int(raw_u8.numel())}")
+                    out[k_nm] = raw_u8.reshape(n, nb, bb64)[..., :bb_ws].contiguous()
+                elif sp_m is not None and sp_m.role == "scale" and sp_m.dtype == "u8" and sp_m.block_bytes in (2, 4) and w_s < 64:
                     sub_blk = 16 if sp_m.block_bytes == 4 else 32
                     n_sub_full = 64 // sub_blk
                     n_sub_ws = max(1, (w_s + sub_blk - 1) // sub_blk)
                     raw_u8 = t_val.contiguous().view(torch.uint8)
-                    if int(raw_u8.numel()) == n * nb * n_sub_full:
-                        out[k_nm] = raw_u8.reshape(n, nb, n_sub_full)[..., :n_sub_ws].contiguous()
-                        continue
-                out[k_nm] = t_val
+                    if int(raw_u8.numel()) != n * nb * n_sub_full:
+                        raise ValueError(f"BlockSplitSum stratum {k_nm!r} expected {n * nb * n_sub_full} scale bytes before compaction, got {int(raw_u8.numel())}")
+                    out[k_nm] = raw_u8.reshape(n, nb, n_sub_full)[..., :n_sub_ws].contiguous()
+                else:
+                    out[k_nm] = t_val
             pos += w_s
         return hat.reshape(n, k)
     if isinstance(expr, ca.SubspaceSplitSum):
