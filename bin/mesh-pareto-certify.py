@@ -62,7 +62,7 @@ from mesh_pareto_stats import (  # noqa: E402
     pareto_frontier_indices,
 )
 
-DOMAIN_SPEC_VERSION = 7
+DOMAIN_SPEC_VERSION = 8
 DEFAULT_ROLLING_SEED = 0x20261208
 DEFAULT_LEDGER_REL = Path("etc/pareto-certificates/ledger.jsonl")
 REMOTE_STAGE_REL = "mesh-pareto-stage"
@@ -286,6 +286,9 @@ def generate_certified_domain(
         ProgramSpec("ref_lin_umr1x2_m64", True, "linear", 64, 2048, 2048, 2048, 1, ("umr1x2_i8",)),
         ProgramSpec("ref_lin_mr2x2_m64", True, "linear", 64, 2048, 2048, 2048, 1, ("mr2x2_i8",)),
         ProgramSpec("ref_lin_ozaki3c_p2_m64", True, "linear", 64, 2048, 2048, 2048, 1, ("ozaki3c_p2_m4",)),
+        ProgramSpec("ref_decode_splitk_mr1x2_m16", True, "linear", 16, 4096, 4096, 4096, 1, ("mr1x2_i8",)),
+        ProgramSpec("ref_decode_splitk_mr2x2_m16", True, "linear", 16, 4096, 4096, 4096, 1, ("mr2x2_i8",)),
+        ProgramSpec("ref_decode_splitk_lut4had_m16", True, "linear", 16, 4096, 4096, 4096, 1, ("lut4_16_had",)),
         # 1b. High-compute 4096x4096 ridgeline anchors (saturate NAX / SM120 TC roof)
         ProgramSpec("ref_ridge_bf16_4096", True, "linear", 2048, 4096, 4096, 4096, 1, ("bf16",)),
         ProgramSpec("ref_ridge_fp8_4096", True, "linear", 2048, 4096, 4096, 4096, 1, ("fp8_e4m3",)),
@@ -307,8 +310,11 @@ def generate_certified_domain(
         ProgramSpec("ref_slice_linear", True, "slice_linear", 64, 2048, 1024, 1024, 2, ("bf16",), pin_interior_bf16=False),
         ProgramSpec("ref_transpose_linear", True, "transpose_linear", 64, 1024, 1024, 1024, 2, ("bf16",), pin_interior_bf16=False),
         ProgramSpec("ref_shared_w_dual", True, "shared_w_dual", 64, 1024, 1024, 1024, 2, ("bf16", "lut4_16_had"), pin_interior_bf16=False),
-        # 3b. Differentiated forward+backward AD DAGs (coded FWHT64 dX/dW and zero-recomp coded gate_up_act VJP)
+        ProgramSpec("ref_egraph_ortho_bypass", True, "egraph_ortho_bypass", 64, 1024, 1024, 1024, 4, ("lut4_16_had", "lut4_16_had"), pin_interior_bf16=False),
+        # 3b. Differentiated forward+backward AD DAGs (independent multi-output per-gradient verification, coded vs dense BF16)
+        ProgramSpec("ref_ad_bf16_linear_bwd", True, "ad_linear_bwd", 256, 256, 256, 256, 3, ("bf16",), pin_interior_bf16=False),
         ProgramSpec("ref_ad_coded_fwht64_bwd", True, "ad_linear_bwd", 256, 256, 256, 256, 3, ("had_bf16",), pin_interior_bf16=False),
+        ProgramSpec("ref_ad_bf16_swiglu_bwd", True, "ad_gate_up_bwd", 256, 256, 256, 256, 6, ("bf16", "bf16"), activation="silu", pin_interior_bf16=False),
         ProgramSpec("ref_ad_coded_swiglu_bwd", True, "ad_gate_up_bwd", 256, 256, 256, 256, 6, ("had_bf16", "had_bf16"), activation="silu", pin_interior_bf16=False),
     ]
 
@@ -481,8 +487,8 @@ def _build_ir_and_reference(
     spec: ProgramSpec,
     *,
     seed_offset: int,
-) -> tuple[Any, dict[str, Any], dict[str, Any], Any, Any, list[str], float, float]:
-    """Construct (MeshIRGraph, weight_codecs, param_tensors_cpu, x_cpu, ref_f32, pin_bf16_edges, total_flops, weight_bytes)."""
+) -> tuple[Any, dict[str, Any], dict[str, Any], Any, dict[str, Any], list[str], list[str], float, float, dict[str, Any]]:
+    """Construct (MeshIRGraph, weight_codecs, param_tensors_cpu, x_cpu, ref_outputs, output_names, pin_bf16_edges, total_flops, weight_bytes, build_meta)."""
     import torch
     import mesh_compiler.abi_schema as abi
     import mesh_compiler.algebra as alg
@@ -494,6 +500,9 @@ def _build_ir_and_reference(
     values: dict[str, Any] = {}
     wcodecs: dict[str, Any] = {}
     params: dict[str, Any] = {}
+    output_names: list[str] = ["y"]
+    ref_outputs: dict[str, Any] = {}
+    build_meta: dict[str, Any] = {}
     pin_edges: list[str] = ["x", "y"]
     total_flops = 0.0
     weight_bytes = 0.0
@@ -796,6 +805,39 @@ def _build_ir_and_reference(
             weight_bytes += float(D_out) * float(D_in) * ((_codec_bpe(c_id) + _codec_bpe(c_had)) / 8.0)
             ref = 2.0 * (x.float() @ w0.float().T)
 
+        elif spec.topology == "egraph_ortho_bypass":
+            x = _mk_x(M, D_in)
+            w0 = _mk_w(D_hid, D_in)
+            w1 = _mk_w(D_out, D_hid)
+            _add_val("x", (M, D_in))
+            _add_lin("lin0", "x", "w0", "h0", M, D_hid, D_in, spec.codecs[0], w0)
+            _add_val("h1", (M, D_hid))
+            _add_val("h2", (M, D_hid))
+            nodes.append(
+                nir.IRNode(
+                    kind=nir.MG_OP_QUANT_MATERIALIZE,
+                    mg_dtype=dt,
+                    inputs=["h0"],
+                    outputs=["h1"],
+                    u=[M, D_hid, 0, 0, 0, 0, 0, 0],
+                    attrs={"node_id": "ortho_fwd"},
+                    op=alg.FrameCastOp(src_basis="id", dst_basis="fwht64", src_codomain="bf16", dst_codomain="bf16", src_gauge="unit", dst_gauge="unit"),
+                )
+            )
+            nodes.append(
+                nir.IRNode(
+                    kind=nir.MG_OP_QUANT_MATERIALIZE,
+                    mg_dtype=dt,
+                    inputs=["h1"],
+                    outputs=["h2"],
+                    u=[M, D_hid, 0, 0, 0, 0, 0, 0],
+                    attrs={"node_id": "ortho_inv"},
+                    op=alg.FrameCastOp(src_basis="fwht64", dst_basis="id", src_codomain="bf16", dst_codomain="bf16", src_gauge="unit", dst_gauge="unit"),
+                )
+            )
+            _add_lin("lin1", "h2", "w1", "y", M, D_out, D_hid, spec.codecs[1 % len(spec.codecs)], w1)
+            ref = (x.float() @ w0.float().T) @ w1.float().T
+
         elif spec.topology in ("ad_linear_bwd", "ad_gate_up_bwd"):
             from mesh_compiler.tile_graph_ad import differentiate_mesh_ir_graph
 
@@ -803,7 +845,11 @@ def _build_ir_and_reference(
             if spec.topology == "ad_linear_bwd":
                 w0 = _mk_w(D_out, D_in)
                 c0 = _resolve_codec_expr(spec.codecs[0])
+                use_had = str(spec.codecs[0]).strip().lower() != "bf16"
                 params["w0"] = w0
+                lin_attrs: dict[str, Any] = {"node_id": "ad_lin0", "weight_codec": c0}
+                if use_had:
+                    lin_attrs.update({"in_hadamard_basis": True, "walsh_row": 5})
                 g_fwd = nir.MeshIRGraph(
                     values={
                         "x": nir.IRValue("x", (M, D_in), dt, M * D_in * 2, buf_kind=1),
@@ -814,7 +860,7 @@ def _build_ir_and_reference(
                         nir.IRNode(
                             kind=nir.MG_OP_LINEAR, mg_dtype=dt, inputs=["x", "w0"], outputs=["y_fwd"],
                             u=[M, D_out, D_in, 0, 0, 0, 0, 0], op=alg.ContractOp(trans_a=False, trans_b=True),
-                            attrs={"node_id": "ad_lin0", "weight_codec": c0, "in_hadamard_basis": True, "walsh_row": 5},
+                            attrs=lin_attrs,
                         )
                     ],
                 )
@@ -822,24 +868,34 @@ def _build_ir_and_reference(
                 cot_nm = ad_res.cotangent_inputs[0]
                 gx_nm, gw_nm = ad_res.input_grads["x"], ad_res.input_grads["w0"]
                 ad_g = ad_res.fwd_bwd_graph
-                # Self-cotangent L = 0.5 * ||y_fwd||^2 (dL/dy_fwd = y_fwd) -> single input x, single combined grad output y = d_x + d_w
                 values.update({k: v for k, v in ad_g.values.items() if k != cot_nm})
                 for nd in ad_g.nodes:
                     nd.inputs = ["y_fwd" if i == cot_nm else i for i in nd.inputs]
                     nodes.append(nd)
-                _add_ew("ad_grad_sum", nir.MG_EW_ADD, [gx_nm, gw_nm], "y", (M, D_in))
+                output_names = [gx_nm, gw_nm]
+                pin_edges = ["x", gx_nm, gw_nm]
                 total_flops += 6.0 * float(M) * float(D_out) * float(D_in)
                 weight_bytes += float(D_out) * float(D_in) * (_codec_bpe(c0) / 8.0)
                 xf, wf = x.float(), w0.float()
                 yf = xf @ wf.T
-                ref = (yf @ wf) + (yf.T @ xf)
+                ref_outputs = {gx_nm: (yf @ wf), gw_nm: (yf.T @ xf)}
+                build_meta["remat_checkpoint_count"] = int(ad_res.remat_node_count)
+                build_meta["ad_grad_names"] = [gx_nm, gw_nm]
+                ref = ref_outputs[gx_nm]
             else:
                 wg = _mk_w(D_out, D_in)
                 wu = _mk_w(D_out, D_in)
                 cg = _resolve_codec_expr(spec.codecs[0])
                 cu = _resolve_codec_expr(spec.codecs[1 % len(spec.codecs)])
+                use_had = str(spec.codecs[0]).strip().lower() != "bf16"
                 params["wg"] = wg
                 params["wu"] = wu
+                glu_attrs: dict[str, Any] = {
+                    "node_id": "ad_glu0", "dual_contract_act": True, "act_kind": spec.activation,
+                    "gate_weight_codec": cg, "up_weight_codec": cu,
+                }
+                if use_had:
+                    glu_attrs.update({"in_hadamard_basis": True, "walsh_row": 7})
                 g_fwd = nir.MeshIRGraph(
                     values={
                         "x": nir.IRValue("x", (M, D_in), dt, M * D_in * 2, buf_kind=1),
@@ -851,11 +907,7 @@ def _build_ir_and_reference(
                         nir.IRNode(
                             kind=nir.MG_OP_GATE_UP_ACT, mg_dtype=dt, inputs=["x", "wg", "wu"], outputs=["y_fwd"],
                             u=[M, D_out, D_in, 1, 0, 0, 0, 0], op=alg.ContractOp(trans_a=False, trans_b=True, is_dual=True),
-                            attrs={
-                                "node_id": "ad_glu0", "dual_contract_act": True, "act_kind": spec.activation,
-                                "gate_weight_codec": cg, "up_weight_codec": cu,
-                                "in_hadamard_basis": True, "walsh_row": 7,
-                            },
+                            attrs=glu_attrs,
                         )
                     ],
                 )
@@ -868,8 +920,8 @@ def _build_ir_and_reference(
                 for nd in ad_g.nodes:
                     nd.inputs = ["y_fwd" if i == cot_nm else i for i in nd.inputs]
                     nodes.append(nd)
-                _add_ew("ad_grad_sum0", nir.MG_EW_ADD, [gx_nm, gwg_nm], "g_xw", (M, D_in))
-                _add_ew("ad_grad_sum1", nir.MG_EW_ADD, ["g_xw", gwu_nm], "y", (M, D_in))
+                output_names = [gx_nm, gwg_nm, gwu_nm]
+                pin_edges = ["x", gx_nm, gwg_nm, gwu_nm]
                 total_flops += 12.0 * float(M) * float(D_out) * float(D_in)
                 weight_bytes += float(D_out) * float(D_in) * ((_codec_bpe(cg) + _codec_bpe(cu)) / 8.0)
                 xf_t = x.float().detach().requires_grad_(True)
@@ -878,13 +930,18 @@ def _build_ir_and_reference(
                 yf_t = _apply_act_f32(xf_t @ wg_t.T, spec.activation) * (xf_t @ wu_t.T)
                 (0.5 * (yf_t * yf_t).sum()).backward()
                 assert xf_t.grad is not None and wg_t.grad is not None and wu_t.grad is not None
-                ref = (xf_t.grad + wg_t.grad + wu_t.grad).detach()
+                ref_outputs = {gx_nm: xf_t.grad.detach(), gwg_nm: wg_t.grad.detach(), gwu_nm: wu_t.grad.detach()}
+                build_meta["remat_checkpoint_count"] = int(ad_res.remat_node_count)
+                build_meta["ad_grad_names"] = [gx_nm, gwg_nm, gwu_nm]
+                ref = ref_outputs[gx_nm]
 
         else:
             raise ValueError(f"Unsupported topology {spec.topology!r}")
 
+    if not ref_outputs:
+        ref_outputs = {"y": ref}
     ir_graph = nir.MeshIRGraph(nodes=nodes, values=values)
-    return ir_graph, wcodecs, params, x, ref, pin_edges, total_flops, weight_bytes
+    return ir_graph, wcodecs, params, x, ref_outputs, output_names, pin_edges, total_flops, weight_bytes, build_meta
 
 
 def _is_cuda_node(node: Any) -> bool:
@@ -914,7 +971,7 @@ def _probe_apple_node_live(ssh_host: str, host_id: str, *, probe_tb_ip: bool) ->
             "ll=$(echo \"$out\" | awk '/inet6 fe80::/{print $2; exit}' | cut -d% -f1); "
             "[ -n \"$ll\" ] || continue; "
             "echo \"IFACE:$i:$mtu:$ll\"; "
-            "ping6 -c 2 -i 0.05 \"ff02::1%$i\" 2>/dev/null | grep 'bytes from' | head -n 6 | sed \"s/^/PING:$i:/\"; "
+            "ping6 -c 3 -i 0.05 \"ff02::1%$i\" 2>/dev/null | grep 'bytes from' | head -n 12 | sed \"s/^/PING:$i:/\"; "
             "done"
         )
     res = subprocess.run(
@@ -1004,10 +1061,93 @@ def _probe_sm120_host_live(target: PoolTarget) -> dict[str, Any]:
     }
 
 
+def _probe_sm120_pool_live(targets: Sequence[PoolTarget]) -> dict[str, Any]:
+    """Probe ALL live SM120 hosts (e.g. ws-1 + ws-2 = 4 GPUs) and their inter-host direct NIC rails."""
+    ordered = sorted(targets, key=lambda t: t.host_id)
+    per_host: list[tuple[PoolTarget, dict[str, Any]]] = []
+    with ThreadPoolExecutor(max_workers=max(1, len(ordered))) as ex:
+        futs = {ex.submit(_probe_sm120_host_live, t): t for t in ordered}
+        for t in ordered:
+            # Find future for t
+            for fut, ft in futs.items():
+                if ft is t:
+                    per_host.append((t, fut.result()))
+                    break
+    extra_links: list[dict[str, Any]] = []
+    node_models: dict[str, str] = {}
+    local_nodes_by_host: dict[str, int] = {}
+    host_gpu_ids: list[tuple[PoolTarget, list[int]]] = []
+    next_nid = 1
+    has_ib = False
+    for t, info in per_host:
+        n_g = max(1, int(info.get("gpu_count", t.gpus_per_host) or t.gpus_per_host))
+        has_ib = has_ib or bool(info.get("has_ib_hca", False))
+        gids = list(range(next_nid, next_nid + n_g))
+        local_nodes_by_host[t.host_id] = gids[0]
+        for gid in gids:
+            node_models[str(gid)] = t.node_sku
+        for ex_lk in info.get("extra_links") or ():
+            u_loc, v_loc = int(ex_lk["u"]) - 1, int(ex_lk["v"]) - 1
+            if 0 <= u_loc < n_g and 0 <= v_loc < n_g:
+                extra_links.append({
+                    **ex_lk,
+                    "u": gids[u_loc],
+                    "v": gids[v_loc],
+                })
+        host_gpu_ids.append((t, gids))
+        next_nid += n_g
+
+    # Probe live direct inter-host NIC rails between ws-1 (10.77.12.1 / 10.77.20.1) and ws-2 (10.77.12.2 / 10.77.20.2)
+    nic_rails_live: list[tuple[str, str, float, float]] = []
+    if len(host_gpu_ids) >= 2:
+        t0, gids0 = host_gpu_ids[0]
+        t1, gids1 = host_gpu_ids[1]
+        rail_probe_cmd = (
+            "for pair in '10.77.12.1:10.77.12.2:1.15' '10.77.20.1:10.77.20.2:2.20'; do "
+            "lip=${pair%%:*}; rest=${pair#*:}; pip=${rest%%:*}; bw=${rest##*:}; "
+            "ip -4 -o addr show | grep -q \"$lip\" || continue; "
+            "rtt=$(ping -c 2 -i 0.05 -W 1 \"$pip\" 2>/dev/null | awk -F'/' '/rtt|round-trip/{print $5; exit}'); "
+            "[ -n \"$rtt\" ] && echo \"RAIL:$lip:$pip:$bw:$rtt\"; "
+            "done"
+        )
+        res = subprocess.run(
+            ["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", t0.ssh_host, rail_probe_cmd],
+            capture_output=True, text=True, check=False, timeout=15,
+        )
+        for ln in res.stdout.splitlines():
+            if ln.startswith("RAIL:"):
+                parts = ln.split(":")
+                if len(parts) == 5:
+                    nic_rails_live.append((parts[1], parts[2], float(parts[3]), max(12.0, float(parts[4]) * 500.0)))
+        if nic_rails_live:
+            agg_bw = sum(r[2] for r in nic_rails_live)
+            min_lat = min(r[3] for r in nic_rails_live)
+            for idx_g in range(min(len(gids0), len(gids1))):
+                extra_links.append({
+                    "u": gids0[idx_g],
+                    "v": gids1[idx_g],
+                    "transport": "nic_rail_tcp_zerocopy",
+                    "rate_gbs": round(agg_bw, 3),
+                    "latency_us": round(min_lat, 2),
+                    "allow_parallel": True,
+                })
+    return {
+        "source": "live_cuda_p2p+nic_rails" if nic_rails_live else "live_cuda_p2p+ibv",
+        "pool": "sm120",
+        "gpu_count": next_nid - 1,
+        "has_ib_hca": has_ib,
+        "nic_rails": [{"local_ip": r[0], "peer_ip": r[1], "rate_gbs": r[2], "latency_us": r[3]} for r in nic_rails_live],
+        "stats": [],
+        "extra_links": extra_links,
+        "node_models": node_models,
+        "local_nodes_by_host": local_nodes_by_host,
+    }
+
+
 def _probe_live_pool_fabric(pool: str, targets: Sequence[PoolTarget], repo_root: Path) -> dict[str, Any]:
     """Query the literal live mesh topology for `pool` (zero static snapshots, zero synthetic rings)."""
     if pool == "sm120":
-        return _probe_sm120_host_live(targets[0])
+        return _probe_sm120_pool_live(targets)
 
     probe_hosts: list[tuple[str, str]] = []
     if pool == "m6":
@@ -1086,10 +1226,12 @@ def _probe_live_pool_fabric(pool: str, targets: Sequence[PoolTarget], repo_root:
 
     extra_links: list[dict[str, Any]] = []
     for (u, v), meas in sorted(pair_rtts.items()):
-        med_rtt = sorted(m[0] for m in meas)[len(meas) // 2]
-        min_mtu = min(m[1] for m in meas)
-        one_way_us = max(12.0, round(med_rtt * 500.0, 2))
-        rate_gbs = 2.65 if min_mtu >= 9000 else 1.45
+        # Prefer high-MTU Thunderbolt bridge links when both TB and 1GbE paths exist; take min RTT to exclude first-packet NDP spikes.
+        max_mtu = max(m[1] for m in meas)
+        best_meas = [m for m in meas if m[1] == max_mtu]
+        min_rtt = min(m[0] for m in best_meas)
+        one_way_us = max(12.0, round(min_rtt * 500.0, 2))
+        rate_gbs = 2.65 if max_mtu >= 9000 else 1.45
         extra_links.append({
             "u": u, "v": v, "transport": "tb4_ip",
             "rate_gbs": rate_gbs, "latency_us": one_way_us, "allow_parallel": False,
@@ -1399,17 +1541,19 @@ def _launch_sm120_direct_cufuncs(
                 if pidx != 0xFF and sid >= 0:
                     cf.arg_storage[pidx].value = slot_ptrs[sid]
 
-        # Build output view (respecting any slot_alias_offset!) with fail-closed bounds check
-        out_sid, out_nm, out_sh, out_dt = exe._io_output_specs[0]
-        nb_out = (math.prod(out_sh) if out_sh else 1) * torch_dtype_nbytes(out_dt)
-        out_off = int(exe.slot_alias_offset[out_sid]) if (out_sid < len(exe.slot_alias_base) and int(exe.slot_alias_base[out_sid]) >= 0) else 0
-        flat_out = slot_bufs[out_sid].view(torch.uint8).reshape(-1)
-        if out_off < 0 or out_off + nb_out > int(flat_out.numel()):
-            raise ValueError(
-                f"SM120 direct output {out_nm!r} (slot={out_sid}, shape={out_sh}, dtype={out_dt}, nbytes={nb_out}) "
-                f"exceeds backing buffer bounds (offset={out_off}, total={int(flat_out.numel())})"
-            )
-        out_view = flat_out[out_off : out_off + nb_out].view(out_dt).view(out_sh)
+        # Build output views (respecting any slot_alias_offset!) with fail-closed bounds check
+        out_views: list[Any] = []
+        for out_sid, out_nm, out_sh, out_dt in exe._io_output_specs:
+            nb_out = (math.prod(out_sh) if out_sh else 1) * torch_dtype_nbytes(out_dt)
+            out_off = int(exe.slot_alias_offset[out_sid]) if (out_sid < len(exe.slot_alias_base) and int(exe.slot_alias_base[out_sid]) >= 0) else 0
+            flat_out = slot_bufs[out_sid].view(torch.uint8).reshape(-1)
+            if out_off < 0 or out_off + nb_out > int(flat_out.numel()):
+                raise ValueError(
+                    f"SM120 direct output {out_nm!r} (slot={out_sid}, shape={out_sh}, dtype={out_dt}, nbytes={nb_out}) "
+                    f"exceeds backing buffer bounds (offset={out_off}, total={int(flat_out.numel())})"
+                )
+            out_views.append(flat_out[out_off : out_off + nb_out].view(out_dt).view(out_sh))
+        out_ret: Any = out_views[0] if len(out_views) == 1 else tuple(out_views)
 
     def _run_once(stream_ptr: int) -> Any:
         for cf in exe._cu_func_entries:
@@ -1426,9 +1570,9 @@ def _launch_sm120_direct_cufuncs(
             )
             if rc != CUDA_SUCCESS:
                 check_cuda_rc(rc, f"cuLaunchKernel({cf.kernel_name})")
-        return out_view
+        return out_ret
 
-    return _run_once, (slot_bufs, out_view)
+    return _run_once, (slot_bufs, out_views)
 
 
 def _certify_single_program(
@@ -1465,7 +1609,7 @@ def _certify_single_program(
     req_w = int(spec.world_size)
 
     try:
-        ir_graph, wcodecs, params_cpu, x_cpu, ref_f32, pin_edges, local_flops, local_wbytes = _build_ir_and_reference(
+        ir_graph, wcodecs, params_cpu, x_cpu, ref_outputs, output_names, pin_edges, local_flops, local_wbytes, build_meta = _build_ir_and_reference(
             spec, seed_offset=seed_offset
         )
         state_bf16 = EdgeStateCls(basis=IdentityBasis(), gauge=UnitGauge(), codec=ca.ATOM_WIRE_BF16)
@@ -1491,7 +1635,7 @@ def _certify_single_program(
             ir_graph,
             node,
             input_names=["x"],
-            output_names=["y"],
+            output_names=output_names,
             pinned_edge_states=pinned,
             weight_codecs=wcodecs or None,
             error_budget=(ErrorBudget(max_total_kl=0.05, max_rel_rmse=0.05) if has_auto_codec else None),
@@ -1570,7 +1714,7 @@ def _certify_single_program(
                 total_k_active = spec.d_in
                 k_exec = spec.d_in
             k_exec = max(64, (int(k_exec) // 64) * 64)
-            compute_ir, compute_wc, compute_params, compute_x, compute_ref, compute_pins, compute_local_flops, compute_local_wbytes = _build_ir_and_reference(
+            compute_ir, compute_wc, compute_params, compute_x, compute_ref_outputs, compute_output_names, compute_pins, compute_local_flops, compute_local_wbytes, _compute_bm = _build_ir_and_reference(
                 ProgramSpec(
                     program_id=spec.program_id + "_local",
                     is_reference=spec.is_reference,
@@ -1589,12 +1733,19 @@ def _certify_single_program(
                 compute_ir,
                 node,
                 input_names=["x"],
-                output_names=["y"],
+                output_names=compute_output_names,
                 pinned_edge_states={nm: state_bf16 for nm in compute_pins if nm in compute_ir.values},
                 weight_codecs=compute_wc or None,
             )
         else:
-            compute_solved, compute_params, compute_x, compute_ref = solved, params_cpu, x_cpu, ref_f32
+            compute_solved, compute_params, compute_x, compute_ref_outputs, compute_output_names = solved, params_cpu, x_cpu, ref_outputs, output_names
+
+        def _eval_outputs_snr(out_val: Any) -> tuple[float, dict[str, float]]:
+            outs_seq = list(out_val) if (len(compute_output_names) > 1 and isinstance(out_val, (tuple, list))) else [out_val]
+            if len(outs_seq) != len(compute_output_names):
+                return -100.0, {}
+            per_nm = {nm: round(_compute_snr_db(yt, compute_ref_outputs[nm]), 3) for nm, yt in zip(compute_output_names, outs_seq)}
+            return (min(per_nm.values()) if per_nm else -100.0), per_nm
 
         trial_gpu_us: list[float] = []
         trial_wall_us: list[float] = []
@@ -1603,6 +1754,7 @@ def _certify_single_program(
         transient_bytes = 0
         kernel_names: list[str] = []
         snr_db = 0.0
+        per_out_snr_db: dict[str, float] = {}
         live_multi_gpu_ranks = 1
         compile_ms = 0.0
 
@@ -1615,7 +1767,7 @@ def _certify_single_program(
                 node_arch=node,
                 param_tensors=compute_params,
                 input_names=["x"],
-                output_names=["y"],
+                output_names=compute_output_names,
             )
             compile_ms = (time.perf_counter() - t_compile_0) * 1e3
             try:
@@ -1628,7 +1780,7 @@ def _certify_single_program(
                 while w_iters < 2 or ((time.perf_counter() - t_warm0) < 0.70 and w_iters < 32768):
                     y_out = exe.run(compute_x)
                     w_iters += 1
-                snr_db = _compute_snr_db(y_out, compute_ref)
+                snr_db, per_out_snr_db = _eval_outputs_snr(y_out)
                 for _ in range(n_trials):
                     _, g_us, w_us = _metal_run_timed_gpu_and_wall(exe, compute_x)
                     trial_gpu_us.append(g_us + est_comm_us)
@@ -1658,7 +1810,7 @@ def _certify_single_program(
                         sample_inputs=[x_d],
                         param_tensors=p_d,
                         input_names=["x"],
-                        output_names=["y"],
+                        output_names=compute_output_names,
                     )
                     exes.append(exe_sm)
                     # Try native CUDA Graph call first; fall back cleanly to direct CUfunction driver launch
@@ -1697,7 +1849,7 @@ def _certify_single_program(
                                 y0 = out_d
                 for d_idx in active_devs:
                     torch.cuda.synchronize(d_idx)
-                snr_db = _compute_snr_db(y0, compute_ref)
+                snr_db, per_out_snr_db = _eval_outputs_snr(y0)
 
                 # Timed trials via CUDA Events + wall clock
                 peer_buf_src = None
@@ -1868,6 +2020,46 @@ def _certify_single_program(
         sorted_wall = sorted(trial_wall_us)
         med_gpu_us = sorted_gpu[len(sorted_gpu) // 2]
         med_wall_us = sorted_wall[len(sorted_wall) // 2]
+        split_k_max = 1
+        for sop in (getattr(compute_solved, "ops", None) or ()):
+            sk_v = int(getattr(getattr(sop, "plan", None), "split_factor", 1) or 1)
+            sop_a = dict(getattr(sop, "attrs", ()) or ())
+            sk_v = max(sk_v, int(sop_a.get("split_k", sop_a.get("splits", 1)) or 1))
+            split_k_max = max(split_k_max, sk_v)
+        eg_rep = getattr(compute_solved, "egraph_report", None)
+        eg_sum = eg_rep.to_summary_dict() if (eg_rep is not None and hasattr(eg_rep, "to_summary_dict")) else {}
+        peak_live_bytes = int(getattr(compute_solved, "transient_peak_bytes", transient_bytes) or transient_bytes)
+        extra_payload: dict[str, Any] = {
+            "median_gpu_us": round(med_gpu_us, 3),
+            "median_wall_us": round(med_wall_us, 3),
+            "median_us": round(med_gpu_us, 3),
+            "compile_ms": round(compile_ms, 2),
+            "effective_bpe": round(effective_bpe, 3),
+            "total_flops": eff_flops,
+            "total_bytes": round(eff_bytes, 1),
+            "dram_traffic_bytes": round(eff_bytes + 2.0 * float(transient_bytes), 1),
+            "solved_op_count": int(len(getattr(compute_solved, "ops", ()) or ())),
+            "peak_live_bytes": peak_live_bytes,
+            "split_k_factor": split_k_max,
+            "est_comm_us": round(est_comm_us, 3),
+            "wire_codec": wire_codec_str,
+            "comm_stages": comm_stages,
+            "dropped_participants": dropped_parts,
+            "contributors_mask": contributors_mask,
+            "optimal_subset_speedup": round(optimal_subset_speedup, 4),
+            "live_multi_gpu_ranks": live_multi_gpu_ranks,
+            "kernel_names": kernel_names[:8],
+            **live_meta,
+        }
+        if len(per_out_snr_db) > 1 or spec.topology in ("ad_linear_bwd", "ad_gate_up_bwd"):
+            extra_payload["per_grad_snr_db"] = per_out_snr_db
+            extra_payload["min_grad_snr_db"] = round(snr_db, 3)
+            extra_payload["bwd_transient_bytes"] = int(transient_bytes)
+            extra_payload["remat_checkpoint_count"] = int(build_meta.get("remat_checkpoint_count", 0))
+        if eg_sum:
+            extra_payload["egraph_ortho_pairs_cancelled"] = int(len(eg_sum.get("cancelled_ortho_pairs") or ()))
+            extra_payload["egraph_nodes_removed"] = int(eg_sum.get("nodes_removed", 0) or 0)
+            extra_payload["egraph_rewrites_applied"] = int(eg_sum.get("rewrites_applied", 0) or 0)
         return ProgramCertEntry(
             program_id=spec.program_id,
             is_reference=spec.is_reference,
@@ -1884,26 +2076,7 @@ def _certify_single_program(
             moments=moments,
             status="OK",
             error="",
-            extra={
-                "median_gpu_us": round(med_gpu_us, 3),
-                "median_wall_us": round(med_wall_us, 3),
-                "median_us": round(med_gpu_us, 3),
-                "compile_ms": round(compile_ms, 2),
-                "effective_bpe": round(effective_bpe, 3),
-                "total_flops": eff_flops,
-                "total_bytes": round(eff_bytes, 1),
-                "dram_traffic_bytes": round(eff_bytes + 2.0 * float(transient_bytes), 1),
-                "solved_op_count": int(len(getattr(compute_solved, "ops", ()) or ())),
-                "est_comm_us": round(est_comm_us, 3),
-                "wire_codec": wire_codec_str,
-                "comm_stages": comm_stages,
-                "dropped_participants": dropped_parts,
-                "contributors_mask": contributors_mask,
-                "optimal_subset_speedup": round(optimal_subset_speedup, 4),
-                "live_multi_gpu_ranks": live_multi_gpu_ranks,
-                "kernel_names": kernel_names[:8],
-                **live_meta,
-            },
+            extra=extra_payload,
         )
     except Exception as exc:
         zero_m = KVectorMoments(
@@ -2359,7 +2532,13 @@ def _run_target_cert(
 
 
 def cmd_dist_worker(args: argparse.Namespace) -> int:
-    from mesh_pareto_dist import _parse_int_csv, run_metal_dist_worker, run_sm120_dist_worker
+    from mesh_pareto_dist import (
+        _parse_int_csv,
+        run_metal_dist_worker,
+        run_metal_tcp_dist_worker,
+        run_sm120_dist_worker,
+        run_sm120_host_4gpu_worker,
+    )
 
     sh_rows = _parse_int_csv(args.shard_rows)
     relays = _parse_int_csv(args.relay_ranks)
@@ -2374,6 +2553,35 @@ def cmd_dist_worker(args: argparse.Namespace) -> int:
             shard_rows=sh_rows,
             relay_ranks=relays,
             wire_codec=args.wire_codec,
+            trials=args.trials,
+        )
+    elif args.backend == "metal_tcp":
+        peer_addrs = [s.strip() for s in str(args.peer_addrs or "").split(",") if s.strip()]
+        res = run_metal_tcp_dist_worker(
+            mode=args.mode,
+            rank=args.rank,
+            world_size=args.world_size,
+            rows=args.rows,
+            cols=args.cols,
+            shard_rows=sh_rows,
+            relay_ranks=relays,
+            peer_addrs=peer_addrs,
+            base_port=int(args.base_port),
+            trials=args.trials,
+        )
+    elif args.backend == "sm120_4gpu":
+        loc_ips = [s.strip() for s in str(args.local_ips or "").split(",") if s.strip()]
+        peer_ips = [s.strip() for s in str(args.peer_ips or "").split(",") if s.strip()]
+        res = run_sm120_host_4gpu_worker(
+            mode=args.mode,
+            host_idx=int(args.host_idx),
+            rows=args.rows,
+            cols=args.cols,
+            shard_rows=sh_rows,
+            relay_ranks=relays,
+            local_ips=loc_ips,
+            peer_ips=peer_ips,
+            base_port=int(args.base_port),
             trials=args.trials,
         )
     else:
@@ -2466,7 +2674,10 @@ def cmd_fleet(args: argparse.Namespace) -> int:
             if not pool_certs:
                 continue
             avail_r = pool_certs[0].available_cluster_ranks
-            sm_t = next((t for t in pools_to_probe[p] if t.pool == "sm120"), None)
+            if avail_r < 2:
+                continue
+            sm_targets = sorted((t for t in pools_to_probe[p] if t.pool == "sm120"), key=lambda t: t.host_id)
+            sm_t = sm_targets[0] if sm_targets else None
             dist_entries = run_live_distributed_suite(
                 p,
                 live_fabric_data=live_fabric_by_pool.get(p, {}),
@@ -2475,6 +2686,8 @@ def cmd_fleet(args: argparse.Namespace) -> int:
                 available_cluster_ranks=avail_r,
                 sm120_ssh_host=sm_t.ssh_host if sm_t is not None else "ws-1",
                 sm120_python=sm_t.python_bin if sm_t is not None else "/home/user/vllm/.venv/bin/python",
+                sm120_hosts=tuple(t.ssh_host for t in sm_targets),
+                repo_root=repo_root,
             )
             for de in dist_entries:
                 tag = "DIST-OK  " if de.status == "OK" else "DIST-FAIL"
@@ -2791,8 +3004,8 @@ def build_parser() -> argparse.ArgumentParser:
     pf.add_argument("--verbose", action="store_true")
     pf.set_defaults(func=cmd_fleet)
 
-    pdw = sub.add_parser("dist-worker", help="Run one live distributed collective worker rank (Metal /mesh0 or SM120 IPC)")
-    pdw.add_argument("--backend", choices=("metal", "sm120"), required=True)
+    pdw = sub.add_parser("dist-worker", help="Run one live distributed collective worker rank (Metal /mesh0, Metal 12n TCP, or SM120 IPC/NIC)")
+    pdw.add_argument("--backend", choices=("metal", "metal_tcp", "sm120", "sm120_4gpu"), required=True)
     pdw.add_argument("--mode", choices=("packed_tree_relay", "vcoll_allgatherv", "vcoll_reducescatterv"), required=True)
     pdw.add_argument("--rank", type=int, default=0)
     pdw.add_argument("--world-size", type=int, default=2)
@@ -2803,6 +3016,11 @@ def build_parser() -> argparse.ArgumentParser:
     pdw.add_argument("--relay-ranks", default="")
     pdw.add_argument("--wire-codec", default="bf16")
     pdw.add_argument("--trials", type=int, default=6)
+    pdw.add_argument("--host-idx", type=int, default=0)
+    pdw.add_argument("--local-ips", default="")
+    pdw.add_argument("--peer-ips", default="")
+    pdw.add_argument("--peer-addrs", default="")
+    pdw.add_argument("--base-port", type=int, default=29100)
     pdw.set_defaults(func=cmd_dist_worker)
 
     po = sub.add_parser("ood-sweep", help="Fan out wide-OOD random DAG sweep across the 14 idle cluster nodes")

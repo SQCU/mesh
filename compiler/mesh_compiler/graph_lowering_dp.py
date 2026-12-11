@@ -1890,9 +1890,11 @@ def _node_legal_input_states(spec: _NodeSpec, cand_tuple: tuple[PhysicalEdgeRepr
 
 
 def _feasible_output_states(spec: _NodeSpec, in_state: PhysicalEdgeRepr, candidates: tuple[PhysicalEdgeRepr, ...], *, pinned_out: PhysicalEdgeRepr | None = None) -> tuple[PhysicalEdgeRepr, ...]:
+    op = spec.op
+    if isinstance(op, ContractOp) and _is_had_act_act_ta(op, spec.eff_weight_codec):
+        return (_had_bf16_state_from_codec(spec.eff_weight_codec),)
     if pinned_out is not None and pinned_out != STD_ZERO_STATE: return (pinned_out,)
     default_id_out = STD_F32_STATE if spec.out_is_f32 else (in_state if (in_state.is_identity_basis and not in_state.is_quantized) else STD_BF16_STATE)
-    op = spec.op
     if isinstance(op, TransferOp):
         outs = [in_state]
         ck, mk_str, max_wire_kl, raw_wc, raw_wce = _transfer_node_meta(spec)
@@ -5141,6 +5143,35 @@ def compile_to_solved_tile_graph(
             break
         if not changed_pb:
             break
+
+    if pinned_edge_states:
+        pin_out_names = list(output_names) if output_names is not None else [nm for nm in pinned_edge_states if nm in eprod]
+        for onm in pin_out_names:
+            tgt_st_p = pinned_edge_states.get(onm)
+            if tgt_st_p is None or tgt_st_p == STD_ZERO_STATE or onm not in estate or estate[onm] == tgt_st_p:
+                continue
+            cur_st_p = estate[onm]
+            prod_oi = next((i for i, op_c in enumerate(final_ops) if onm in op_c.out_edges), None)
+            if prod_oi is None:
+                continue
+            pre_nm = f"{onm}__pre_pin_{seam_ctr}"
+            cid_pin = f"seam_{seam_ctr}_{onm}_out"
+            seam_ctr += 1
+            osh_p, oel_p = eshape.get(onm, ()), eelems.get(onm, 1)
+            prod_op_p = final_ops[prod_oi]
+            _reg_edge(pre_nm, osh_p, oel_p, cur_st_p, prod_op_p.op_id, prod_op_p.est_us)
+            final_ops[prod_oi] = dc_replace(
+                prod_op_p,
+                out_edges=tuple(pre_nm if oe == onm else oe for oe in prod_op_p.out_edges),
+            )
+            # Rewire any internal consumer expecting cur_st_p to read pre_nm directly
+            for ci_p, op_cp in enumerate(final_ops):
+                if ci_p != prod_oi and onm in op_cp.in_edges and op_cp.in_state == cur_st_p:
+                    final_ops[ci_p] = dc_replace(op_cp, in_edges=tuple(pre_nm if ie == onm else ie for ie in op_cp.in_edges))
+            sus_p = estimate_seam_transition_us(cur_st_p, tgt_st_p, oel_p, node)[0]
+            s_md_p: list[tuple[str, Any]] = ([("rad_sign_mask", int(RAD_FWHT64_BASIS.rad_sign_mask))] if tgt_st_p.is_fwht64 else [])
+            s_at_p: list[tuple[str, Any]] = [("epilogue_ops", _epilogue_ops_for_transition(cur_st_p, tgt_st_p)), ("reason", "pinned_output_state_seam"), ("source_edge", pre_nm)]
+            _emit_seam(pre_nm, cur_st_p, tgt_st_p, osh_p, oel_p, cid_pin, onm, s_md_p, s_at_p, override_us=sus_p)
 
     consumed: set[str] = set(); produced: set[str] = set(); fw_step: dict[str, int] = {}; lr_step: dict[str, int] = {}; use_steps_map: dict[str, set[int]] = {}; ref_order: list[str] = []
     seen_ref: set[str] = set()

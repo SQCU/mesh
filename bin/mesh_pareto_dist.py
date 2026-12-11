@@ -19,6 +19,8 @@ import multiprocessing as mp
 import os
 from pathlib import Path
 import shlex
+import socket
+import struct
 import subprocess
 import sys
 import time
@@ -690,6 +692,670 @@ def run_sm120_dist_worker(*, mode: str, rows: int, cols: int, shard_rows: Sequen
     }
 
 
+class _Sm120NicRailGraphOpDesc(ctypes.Structure):
+    _fields_ = [
+        ("nic_handle", ctypes.c_void_p),
+        ("out", ctypes.c_void_p),
+        ("local_src", ctypes.c_void_p),
+        ("local_aux", ctypes.c_void_p),
+        ("out_aux", ctypes.c_void_p),
+        ("row_indices", ctypes.c_void_p),
+        ("num_rows", ctypes.c_int64),
+        ("row_elems", ctypes.c_int64),
+        ("aux_row_bytes", ctypes.c_int64),
+        ("wire_codec", ctypes.c_int32),
+        ("index_mode", ctypes.c_int32),
+        ("monoid_op", ctypes.c_int32),
+        ("flags", ctypes.c_int32),
+        ("vc_id", ctypes.c_int32),
+        ("rail_idx", ctypes.c_int32),
+    ]
+
+
+def _sm120_4gpu_rank_proc(
+    host_idx: int,
+    local_gpu: int,
+    mode: str,
+    rows: int,
+    cols: int,
+    shard_rows: tuple[int, int, int, int],
+    relay_ranks: tuple[int, ...],
+    local_ips: tuple[str, ...],
+    peer_ips: tuple[str, ...],
+    base_port: int,
+    trials: int,
+    q_out: Any,
+    q_in: Any,
+    q_res: Any,
+) -> None:
+    """One RTX 5090 rank in a live 4-GPU (ws-1 + ws-2) collective: intra-host PCIe P2P IPC + inter-host dual NIC rails."""
+    rank = host_idx * 2 + local_gpu
+    try:
+        import torch
+        from mesh_compiler.abi_schema import (
+            SM120_TILE_CODEC_BF16,
+            SM120_TILE_IDX_CONTIG,
+            SM120_TILE_MONOID_C0_ADD,
+            SM120_TILE_MONOID_OVERWRITE,
+            Sm120TileAwaitFoldDesc,
+            Sm120TilePublishDesc,
+        )
+        from mesh_compiler.eager_guard import allow_compiler_frontend
+        from mesh_compiler.sm120_ep_ipc import load_sm120_ep_ipc_lib
+
+        torch.cuda.set_device(local_gpu)
+        dev = torch.device(f"cuda:{local_gpu}")
+        ep = load_sm120_ep_ipc_lib()
+        cudart = ctypes.CDLL("libcudart.so")
+        peer_gpu = 1 - local_gpu
+        with torch.cuda.device(dev):
+            rc_p2p = int(cudart.cudaDeviceEnablePeerAccess(peer_gpu, 0))
+            if rc_p2p not in (0, 704):
+                cudart.cudaGetLastError()
+
+        class _CudaIpcMemHandle(ctypes.Structure):
+            _fields_ = [("reserved", ctypes.c_char * 64)]
+
+        get_h = cudart.cudaIpcGetMemHandle
+        get_h.argtypes = [ctypes.POINTER(_CudaIpcMemHandle), ctypes.c_void_p]
+        get_h.restype = ctypes.c_int
+        open_h = cudart.cudaIpcOpenMemHandle
+        open_h.argtypes = [ctypes.POINTER(ctypes.c_void_p), _CudaIpcMemHandle, ctypes.c_uint]
+        open_h.restype = ctypes.c_int
+        close_h = cudart.cudaIpcCloseMemHandle
+        close_h.argtypes = [ctypes.c_void_p]
+        close_h.restype = ctypes.c_int
+        cmalloc = cudart.cudaMalloc
+        cmalloc.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t]
+        cmalloc.restype = ctypes.c_int
+        cmemset = cudart.cudaMemset
+        cmemset.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_size_t]
+        cmemset.restype = ctypes.c_int
+        cfree = cudart.cudaFree
+        cfree.argtypes = [ctypes.c_void_p]
+        cfree.restype = ctypes.c_int
+
+        r0, r1, r2, r3 = shard_rows
+        h0_rows, h1_rows = r0 + r1, r2 + r3
+        tot_r = (r0 + r1 + r2 + r3) if mode != "packed_tree_relay" else int(rows)
+        row_b = int(cols) * 2
+        rx_bytes = ((tot_r * row_b + 4095) // 4096) * 4096
+        slab_bytes = rx_bytes * 2 + 4096
+
+        local_slab_p = ctypes.c_void_p(0)
+        rc_m = int(cmalloc(ctypes.byref(local_slab_p), slab_bytes))
+        if rc_m != 0:
+            raise RuntimeError(f"cudaMalloc({slab_bytes}) failed rc={rc_m}")
+        assert int(cmemset(local_slab_p, 0, slab_bytes)) == 0
+        rx_ptr0 = int(local_slab_p.value or 0)
+        rx_ptr1 = rx_ptr0 + rx_bytes
+        flag_ptr = rx_ptr0 + rx_bytes * 2
+        with allow_compiler_frontend():
+            seq_buf = torch.zeros((8,), dtype=torch.int32, device=dev)
+            done_buf = torch.zeros((8,), dtype=torch.int32, device=dev)
+            dummy_tx = torch.zeros((1, int(cols)), dtype=torch.bfloat16, device=dev)
+            dummy_rx = torch.zeros((1, int(cols)), dtype=torch.bfloat16, device=dev)
+        torch.cuda.synchronize(dev)
+
+        h_slab = _CudaIpcMemHandle()
+        assert int(get_h(ctypes.byref(h_slab), local_slab_p)) == 0
+        q_out.put(bytes(h_slab))
+        peer_slab_b = q_in.get(timeout=20.0)
+        peer_slab_p = ctypes.c_void_p(0)
+        assert int(open_h(ctypes.byref(peer_slab_p), _CudaIpcMemHandle.from_buffer_copy(peer_slab_b), 1)) == 0
+        peer_rx_ptr0 = int(peer_slab_p.value or 0)
+        peer_rx_ptr1 = peer_rx_ptr0 + rx_bytes
+        peer_fl_ptr = peer_rx_ptr0 + rx_bytes * 2
+
+        pub_fn = ep.sm120_tile_publish
+        pub_fn.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        pub_fn.restype = ctypes.c_int
+        fld_fn = ep.sm120_tile_await_fold
+        fld_fn.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        fld_fn.restype = ctypes.c_int
+
+        nic_create = ep.sm120_nic_rail_create
+        nic_create.argtypes = [
+            ctypes.c_int, ctypes.c_uint64, ctypes.c_int,
+            ctypes.POINTER(ctypes.c_char_p), ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_char_p), ctypes.POINTER(ctypes.c_int),
+            ctypes.c_uint32, ctypes.POINTER(ctypes.c_void_p),
+        ]
+        nic_create.restype = ctypes.c_int
+        nic_pub = ep.sm120_nic_rail_publish_graph_op
+        nic_pub.argtypes = [ctypes.POINTER(_Sm120NicRailGraphOpDesc), ctypes.c_void_p]
+        nic_pub.restype = ctypes.c_int
+        nic_fld = ep.sm120_nic_rail_await_fold_graph_op
+        nic_fld.argtypes = [ctypes.POINTER(_Sm120NicRailGraphOpDesc), ctypes.c_void_p]
+        nic_fld.restype = ctypes.c_int
+        nic_destroy = ep.sm120_nic_rail_destroy
+        nic_destroy.argtypes = [ctypes.c_void_p]
+        nic_destroy.restype = ctypes.c_int
+
+        # Establish real inter-host NIC rail context (rank 0 <-> rank 2, rank 1 <-> rank 3)
+        n_rails = max(1, min(len(local_ips), len(peer_ips)))
+        nic_h = ctypes.c_void_p(0)
+        need_nic = (mode != "packed_tree_relay") or (local_gpu == 1)
+        if need_nic:
+            l_arr = (ctypes.c_char_p * n_rails)(*(ip.encode("utf-8") for ip in local_ips[:n_rails]))
+            p_arr = (ctypes.c_char_p * n_rails)(*(ip.encode("utf-8") for ip in peer_ips[:n_rails]))
+            ports = [int(base_port) + local_gpu * 4 + ri for ri in range(n_rails)]
+            lp_arr = (ctypes.c_int * n_rails)(*ports)
+            pp_arr = (ctypes.c_int * n_rails)(*ports)
+            srv_mask = ((1 << n_rails) - 1) if host_idx == 0 else 0
+            rc_nc = int(nic_create(4, max(4096, rx_bytes), n_rails, l_arr, lp_arr, p_arr, pp_arr, srv_mask, ctypes.byref(nic_h)))
+            if rc_nc != 0 or not nic_h.value:
+                raise RuntimeError(f"sm120_nic_rail_create failed on rank={rank} rc={rc_nc} ports={ports}")
+
+        is_relay = rank in relay_ranks
+        offs = (0, r0, r0 + r1, r0 + r1 + r2)
+        my_rc = shard_rows[rank]
+        partner_rank = host_idx * 2 + (1 - local_gpu)
+        partner_rc = shard_rows[partner_rank]
+
+        with allow_compiler_frontend():
+            if mode == "vcoll_allgatherv":
+                x_in = _det_bf16(2000 + rank, my_rc, int(cols)).to(dev)
+                out_buf = torch.zeros((tot_r, int(cols)), dtype=torch.bfloat16, device=dev)
+                tmp_buf = torch.zeros((tot_r, int(cols)), dtype=torch.bfloat16, device=dev)
+                ref_f32 = torch.cat([_det_bf16(2000 + r, shard_rows[r], int(cols)).float() for r in range(4)], dim=0)
+            elif mode == "vcoll_reducescatterv":
+                x_in = _det_bf16(3000 + rank, tot_r, int(cols)).to(dev)
+                out_buf = torch.zeros((my_rc, int(cols)), dtype=torch.bfloat16, device=dev)
+                my_host_rows = h0_rows if host_idx == 0 else h1_rows
+                tmp_buf = torch.zeros((my_host_rows, int(cols)), dtype=torch.bfloat16, device=dev)
+                rs_off = offs[rank]
+                ref_f32 = sum(
+                    (_det_bf16(3000 + r, tot_r, int(cols))[rs_off : rs_off + my_rc].float() for r in range(4)),
+                    torch.zeros((my_rc, int(cols)), dtype=torch.float32),
+                )
+            else:
+                x_in = (
+                    torch.full((tot_r, int(cols)), _POISON_VAL, dtype=torch.bfloat16, device=dev)
+                    if is_relay
+                    else _det_bf16(4000 + rank, tot_r, int(cols)).to(dev)
+                )
+                tmp_buf = torch.zeros((tot_r, int(cols)), dtype=torch.bfloat16, device=dev)
+                out_buf = torch.zeros((tot_r, int(cols)), dtype=torch.bfloat16, device=dev)
+                ref_f32 = sum(
+                    (_det_bf16(4000 + r, tot_r, int(cols)).float() for r in range(4) if r not in relay_ranks),
+                    torch.zeros((tot_r, int(cols)), dtype=torch.float32),
+                )
+
+        st_ptr = ctypes.c_void_p(int(torch.cuda.current_stream(dev).cuda_stream))
+        ev_s = torch.cuda.Event(enable_timing=True)
+        ev_e = torch.cuda.Event(enable_timing=True)
+
+        def _ipc_pub(src_p: int, loc_dst_p: int, peer_dst_p: int, nrows: int, vc: int) -> None:
+            d = Sm120TilePublishDesc(
+                src=src_p, local_dst=loc_dst_p, peer_dst=peer_dst_p,
+                num_rows=nrows, row_elems=int(cols), src_row_limit=nrows,
+                wire_codec=SM120_TILE_CODEC_BF16, index_mode=SM120_TILE_IDX_CONTIG,
+                vc_id=vc, dev_seq=int(seq_buf.data_ptr()), dev_done=int(done_buf.data_ptr()), peer_flag=peer_fl_ptr,
+            )
+            assert int(pub_fn(ctypes.byref(d), st_ptr)) == 0
+
+        def _ipc_fld(out_p: int, loc_src_p: int, peer_src_p: int, nrows: int, mop: int, vc: int) -> None:
+            d = Sm120TileAwaitFoldDesc(
+                out=out_p, local_src=loc_src_p, peer_src=peer_src_p,
+                num_rows=nrows, row_elems=int(cols),
+                wire_codec=SM120_TILE_CODEC_BF16, index_mode=SM120_TILE_IDX_CONTIG,
+                monoid_op=mop, vc_id=vc, local_flag=flag_ptr, dev_seq=int(seq_buf.data_ptr()),
+            )
+            assert int(fld_fn(ctypes.byref(d), st_ptr)) == 0
+
+        def _nic_pub(src_p: int, nrows: int, vc: int, rail: int = 0) -> None:
+            d = _Sm120NicRailGraphOpDesc(
+                nic_handle=nic_h, out=None, local_src=ctypes.c_void_p(src_p),
+                local_aux=None, out_aux=None, row_indices=None,
+                num_rows=nrows, row_elems=int(cols), aux_row_bytes=0,
+                wire_codec=SM120_TILE_CODEC_BF16, index_mode=SM120_TILE_IDX_CONTIG,
+                monoid_op=SM120_TILE_MONOID_OVERWRITE, flags=0, vc_id=vc, rail_idx=rail % n_rails,
+            )
+            assert int(nic_pub(ctypes.byref(d), st_ptr)) == 0
+
+        def _nic_fld(out_p: int, loc_src_p: int, nrows: int, mop: int, vc: int, rail: int = 0) -> None:
+            d = _Sm120NicRailGraphOpDesc(
+                nic_handle=nic_h, out=ctypes.c_void_p(out_p),
+                local_src=(ctypes.c_void_p(loc_src_p) if loc_src_p else None),
+                local_aux=None, out_aux=None, row_indices=None,
+                num_rows=nrows, row_elems=int(cols), aux_row_bytes=0,
+                wire_codec=SM120_TILE_CODEC_BF16, index_mode=SM120_TILE_IDX_CONTIG,
+                monoid_op=mop, flags=0, vc_id=vc, rail_idx=rail % n_rails,
+            )
+            assert int(nic_fld(ctypes.byref(d), st_ptr)) == 0
+
+        def _run_step() -> tuple[float, float]:
+            q_out.put("go")
+            q_in.get(timeout=20.0)
+            tw0 = time.perf_counter()
+            ev_s.record()
+            if mode == "vcoll_allgatherv":
+                # Stage 1: intra-host PCIe P2P gather into out_buf[host_block]
+                _ipc_pub(int(x_in.data_ptr()), int(out_buf.data_ptr()) + offs[rank] * row_b, peer_rx_ptr0, my_rc, 0)
+                _ipc_fld(int(out_buf.data_ptr()) + offs[partner_rank] * row_b, 0, rx_ptr0, partner_rc, SM120_TILE_MONOID_OVERWRITE, 0)
+                # Stage 2: inter-host dual NIC rail exchange of complete 2-GPU host blocks
+                if host_idx == 0:
+                    _nic_pub(int(out_buf.data_ptr()), h0_rows, 0, local_gpu)
+                    _nic_fld(int(out_buf.data_ptr()) + h0_rows * row_b, 0, h1_rows, SM120_TILE_MONOID_OVERWRITE, 0, local_gpu)
+                else:
+                    _nic_pub(int(out_buf.data_ptr()) + h0_rows * row_b, h1_rows, 0, local_gpu)
+                    _nic_fld(int(out_buf.data_ptr()), 0, h0_rows, SM120_TILE_MONOID_OVERWRITE, 0, local_gpu)
+            elif mode == "vcoll_reducescatterv":
+                # Stage 1: inter-host dual NIC rail exchange & fold of peer host's block into tmp_buf
+                if host_idx == 0:
+                    _nic_pub(int(x_in.data_ptr()) + h0_rows * row_b, h1_rows, 0, local_gpu)
+                    _nic_fld(int(tmp_buf.data_ptr()), int(x_in.data_ptr()), h0_rows, SM120_TILE_MONOID_C0_ADD, 0, local_gpu)
+                    my_loc_off = 0 if local_gpu == 0 else r0 * row_b
+                    partner_loc_off = r0 * row_b if local_gpu == 0 else 0
+                else:
+                    _nic_pub(int(x_in.data_ptr()), h0_rows, 0, local_gpu)
+                    _nic_fld(int(tmp_buf.data_ptr()), int(x_in.data_ptr()) + h0_rows * row_b, h1_rows, SM120_TILE_MONOID_C0_ADD, 0, local_gpu)
+                    my_loc_off = 0 if local_gpu == 0 else r2 * row_b
+                    partner_loc_off = r2 * row_b if local_gpu == 0 else 0
+                # Stage 2: intra-host PCIe P2P exchange & fold into each rank's ragged output slice
+                _ipc_pub(int(tmp_buf.data_ptr()) + partner_loc_off, 0, peer_rx_ptr0, partner_rc, 0)
+                _ipc_fld(int(out_buf.data_ptr()), int(tmp_buf.data_ptr()) + my_loc_off, rx_ptr0, my_rc, SM120_TILE_MONOID_C0_ADD, 0)
+            else:
+                # Packed tree relay (rank 1 = s_r=0 poison-pill switch on ws-1 GPU1!)
+                # Stage 1 (vc=0): intra-host upward reduce (0 -> 1 RX-only OVERWRITE; 2 -> 3 C0_ADD)
+                if local_gpu == 0:
+                    _ipc_pub(int(x_in.data_ptr()), 0, peer_rx_ptr0, tot_r, 0)
+                    _ipc_fld(int(dummy_rx.data_ptr()), 0, rx_ptr0, 1, SM120_TILE_MONOID_OVERWRITE, 0)
+                else:
+                    _ipc_pub(int(dummy_tx.data_ptr()), 0, peer_rx_ptr0, 1, 0)
+                    if is_relay:
+                        # RX-only switch: NEVER touch x_in (+9999.0)!
+                        _ipc_fld(int(tmp_buf.data_ptr()), 0, rx_ptr0, tot_r, SM120_TILE_MONOID_OVERWRITE, 0)
+                    else:
+                        _ipc_fld(int(tmp_buf.data_ptr()), int(x_in.data_ptr()), rx_ptr0, tot_r, SM120_TILE_MONOID_C0_ADD, 0)
+                    # Stage 2 (NIC vc=0): symmetric inter-host reduce between rank 1 (holds x0) and rank 3 (holds x2+x3)
+                    _nic_pub(int(tmp_buf.data_ptr()), tot_r, 0, 0)
+                    _nic_fld(int(out_buf.data_ptr()), int(tmp_buf.data_ptr()), tot_r, SM120_TILE_MONOID_C0_ADD, 0, 0)
+                # Stage 3 (vc=1): intra-host downward broadcast (1 -> 0; 3 -> 2)
+                if local_gpu == 1:
+                    _ipc_pub(int(out_buf.data_ptr()), 0, peer_rx_ptr1, tot_r, 1)
+                    _ipc_fld(int(dummy_rx.data_ptr()), 0, rx_ptr1, 1, SM120_TILE_MONOID_OVERWRITE, 1)
+                else:
+                    _ipc_pub(int(dummy_tx.data_ptr()), 0, peer_rx_ptr1, 1, 1)
+                    _ipc_fld(int(out_buf.data_ptr()), 0, rx_ptr1, tot_r, SM120_TILE_MONOID_OVERWRITE, 1)
+            ev_e.record()
+            torch.cuda.synchronize(dev)
+            return float(ev_s.elapsed_time(ev_e)) * 1e3, (time.perf_counter() - tw0) * 1e6
+
+        for _ in range(2):
+            _run_step()
+        g_us, w_us = [], []
+        for _ in range(max(1, int(trials))):
+            gu, wu = _run_step()
+            g_us.append(gu)
+            w_us.append(wu)
+        with allow_compiler_frontend():
+            snr = _snr_db_f32(out_buf.cpu(), ref_f32)
+        if nic_h.value:
+            nic_destroy(nic_h)
+        close_h(peer_slab_p)
+        cfree(local_slab_p)
+        ok = snr >= _MIN_BF16_SNR_DB
+        q_res.put({
+            "ok": bool(ok),
+            "mode": mode,
+            "rank": rank,
+            "world_size": 4,
+            "is_relay": bool(mode == "packed_tree_relay" and is_relay),
+            "relay_active": bool(mode == "packed_tree_relay" and is_relay and ok),
+            "relay_rx_bytes": int(tot_r * row_b) if (mode == "packed_tree_relay" and is_relay) else 0,
+            "local_compute_rows": 0 if (mode == "packed_tree_relay" and is_relay) else int(my_rc if mode != "packed_tree_relay" else tot_r),
+            "snr_db": round(float(snr), 3),
+            "gpu_us": [round(x, 3) for x in g_us],
+            "wall_us": [round(x, 3) for x in w_us],
+            "total_wire_bytes": int(tot_r * row_b),
+            "error": "" if ok else f"GPU rank={rank} SNR={snr:.2f}dB < {_MIN_BF16_SNR_DB}",
+        })
+    except Exception as exc:
+        q_res.put({"ok": False, "mode": mode, "rank": rank, "world_size": 4, "error": f"{type(exc).__name__}: {exc}"})
+
+
+def run_sm120_host_4gpu_worker(
+    *,
+    mode: str,
+    host_idx: int,
+    rows: int,
+    cols: int,
+    shard_rows: Sequence[int],
+    relay_ranks: Sequence[int],
+    local_ips: Sequence[str],
+    peer_ips: Sequence[str],
+    base_port: int = 29100,
+    trials: int = 6,
+) -> dict[str, Any]:
+    """Run one 2-GPU host half of a real 4-GPU (ws-1 + ws-2) SM120 distributed collective."""
+    ctx = mp.get_context("spawn")
+    q01, q10, qr = ctx.Queue(), ctx.Queue(), ctx.Queue()
+    sh4 = (int(shard_rows[0]), int(shard_rows[1]), int(shard_rows[2]), int(shard_rows[3])) if len(shard_rows) >= 4 else (23, 41, 19, 45)
+    rel = tuple(int(r) for r in relay_ranks)
+    lips = tuple(str(x) for x in local_ips) or (("10.77.12.1", "10.77.20.1") if host_idx == 0 else ("10.77.12.2", "10.77.20.2"))
+    pips = tuple(str(x) for x in peer_ips) or (("10.77.12.2", "10.77.20.2") if host_idx == 0 else ("10.77.12.1", "10.77.20.1"))
+    p0 = ctx.Process(target=_sm120_4gpu_rank_proc, args=(host_idx, 0, mode, int(rows), int(cols), sh4, rel, lips, pips, int(base_port), int(trials), q01, q10, qr))
+    p1 = ctx.Process(target=_sm120_4gpu_rank_proc, args=(host_idx, 1, mode, int(rows), int(cols), sh4, rel, lips, pips, int(base_port), int(trials), q10, q01, qr))
+    p0.start()
+    p1.start()
+    r_a = qr.get(timeout=60.0)
+    r_b = qr.get(timeout=60.0)
+    p0.join(timeout=10.0)
+    p1.join(timeout=10.0)
+    ranks = sorted([r_a, r_b], key=lambda d: int(d.get("rank", 0)))
+    ok = all(bool(r.get("ok")) for r in ranks)
+    return {
+        "ok": ok,
+        "mode": mode,
+        "world_size": 4,
+        "ranks": ranks,
+        "error": "; ".join(str(r.get("error")) for r in ranks if r.get("error")),
+    }
+
+
+def _tcp_send_all(sock: socket.socket, data: memoryview | bytes) -> None:
+    view = memoryview(data)
+    sent = 0
+    while sent < len(view):
+        n = sock.send(view[sent:])
+        if n <= 0:
+            raise ConnectionError("TCP send EOF")
+        sent += n
+
+
+def _tcp_recv_into(sock: socket.socket, buf: bytearray | memoryview) -> None:
+    view = memoryview(buf)
+    got = 0
+    while got < len(view):
+        n = sock.recv_into(view[got:])
+        if n <= 0:
+            raise ConnectionError("TCP recv EOF")
+        got += n
+
+
+def _tcp_connect_pair(my_rank: int, peer_rank: int, peer_ip: str, port: int, timeout_s: float = 25.0) -> socket.socket:
+    """Establish one full-duplex TCP link (lower rank listens, higher rank connects)."""
+    deadline = time.monotonic() + timeout_s
+    if my_rank < peer_rank:
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.settimeout(timeout_s)
+        srv.bind(("0.0.0.0", port))
+        srv.listen(4)
+        try:
+            conn, _ = srv.accept()
+            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            conn.settimeout(timeout_s)
+            return conn
+        finally:
+            srv.close()
+    while True:
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        s.settimeout(3.0)
+        try:
+            s.connect((peer_ip, port))
+            s.settimeout(timeout_s)
+            return s
+        except OSError:
+            s.close()
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"TCP connect rank {my_rank} -> {peer_rank} ({peer_ip}:{port}) timed out")
+            time.sleep(0.05)
+
+
+def run_metal_tcp_dist_worker(
+    *,
+    mode: str,
+    rank: int,
+    world_size: int,
+    rows: int,
+    cols: int,
+    shard_rows: Sequence[int],
+    relay_ranks: Sequence[int],
+    peer_addrs: Sequence[str],
+    base_port: int = 29400,
+    trials: int = 6,
+) -> dict[str, Any]:
+    """Execute one real Apple Metal GPU rank in a live multi-node (e.g. 12/12 M6) collective over TCP + compiled AIR folds."""
+    import torch
+    import mesh_compiler.abi_schema as abi
+    import mesh_compiler.algebra as alg
+    import mesh_compiler.numerics_ir as nir
+    from mesh_compiler.eager_guard import allow_compiler_frontend
+    from mesh_compiler.graph_lowering_dp import compile_to_solved_tile_graph
+    from mesh_compiler.hardware_model import resolve_node_arch_from_model
+    from mesh_compiler.metal_solved_exec import CompiledMetalSolvedGraph
+
+    ws, my_r = int(world_size), int(rank)
+    relays = tuple(sorted({int(r) for r in relay_ranks if 0 <= int(r) < ws}))
+    is_relay = my_r in relays
+    sh_rows = tuple(int(x) for x in shard_rows)
+    if len(peer_addrs) != ws:
+        return {"ok": False, "mode": mode, "rank": my_r, "world_size": ws, "error": f"expected {ws} peer_addrs, got {len(peer_addrs)}"}
+
+    # Build real compiled Apple Silicon AIR BF16 add graph for GPU folding
+    hw_model = subprocess.run(["sysctl", "-n", "hw.model"], capture_output=True, text=True, check=False).stdout.strip()
+    node = resolve_node_arch_from_model(hw_model)
+    tot_r = sum(sh_rows) if mode != "packed_tree_relay" else int(rows)
+    row_b = int(cols) * 2
+    max_fold_rows = tot_r if mode == "packed_tree_relay" else max(sh_rows)
+
+    def _compile_gpu_add(n_rows: int) -> CompiledMetalSolvedGraph:
+        dt = abi.MG_DTYPE_BF16
+        sh = (int(n_rows), int(cols))
+        nb = int(n_rows) * int(cols) * 2
+        g = nir.MeshIRGraph(
+            values={"a": nir.IRValue("a", sh, dt, nb), "b": nir.IRValue("b", sh, dt, nb), "c": nir.IRValue("c", sh, dt, nb)},
+            nodes=[nir.IRNode(kind=nir.MG_OP_ELEMENTWISE, mg_dtype=dt, inputs=["a", "b"], outputs=["c"], u=[int(n_rows) * int(cols), nir.MG_EW_ADD, 0, 0, 0, 0, 0, 0], attrs={"node_id": "fold_add"}, op=alg.PointwiseOp(expr=alg.scalar_expr_from_op("add")))],
+        )
+        sg = compile_to_solved_tile_graph(g, node, input_names=["a", "b"], output_names=["c"])
+        return CompiledMetalSolvedGraph(sg, node_arch=node, input_names=["a", "b"], output_names=["c"])
+
+    add_execs: dict[int, CompiledMetalSolvedGraph] = {}
+    socks: dict[int, socket.socket] = {}
+    try:
+        # Build edges for the selected collective topology
+        if mode == "packed_tree_relay":
+            # Spanning tree rooted at relay rank (last rank by default) with fanout up to 4
+            root_r = relays[0] if relays else (ws - 1)
+            others = [r for r in range(ws) if r != root_r]
+            mid_roots = others[::4]  # e.g. for W=12: [0, 4, 8]
+            parent_of: dict[int, int] = {}
+            children_of: dict[int, list[int]] = {r: [] for r in range(ws)}
+            for idx_m, mr in enumerate(mid_roots):
+                parent_of[mr] = root_r
+                children_of[root_r].append(mr)
+                hi = mid_roots[idx_m + 1] if (idx_m + 1 < len(mid_roots)) else ws
+                for r in others:
+                    if mr < r < hi and r not in mid_roots:
+                        parent_of[r] = mr
+                        children_of[mr].append(r)
+            need_peers = set(children_of[my_r]) | ({parent_of[my_r]} if my_r in parent_of else set())
+            if children_of[my_r]:
+                add_execs[tot_r] = _compile_gpu_add(tot_r)
+        else:
+            # Ring topology: my_r sends to (my_r + 1) % ws and receives from (my_r - 1) % ws
+            nxt_r = (my_r + 1) % ws
+            prv_r = (my_r - 1) % ws
+            need_peers = {nxt_r, prv_r}
+            if mode == "vcoll_reducescatterv":
+                for sr in sorted(set(sh_rows)):
+                    add_execs[sr] = _compile_gpu_add(sr)
+
+        def _pair_port(a: int, b: int) -> int:
+            lo, hi = (a, b) if a < b else (b, a)
+            return int(base_port) + lo * ws + hi
+
+        # Connect all required peer sockets concurrently (deterministic server=min(u,v))
+        with ThreadPoolExecutor(max_workers=max(1, len(need_peers))) as cex:
+            cfuts = {cex.submit(_tcp_connect_pair, my_r, p, peer_addrs[p], _pair_port(my_r, p)): p for p in sorted(need_peers)}
+            for fut in as_completed(cfuts):
+                socks[cfuts[fut]] = fut.result()
+
+        offs = [0]
+        for sr in sh_rows[:-1]:
+            offs.append(offs[-1] + sr)
+        with allow_compiler_frontend():
+            if mode == "packed_tree_relay":
+                x_local = (
+                    torch.full((tot_r, int(cols)), _POISON_VAL, dtype=torch.bfloat16).contiguous()
+                    if is_relay
+                    else _det_bf16(1000 + my_r, tot_r, int(cols))
+                )
+                ref_f32 = sum(
+                    (_det_bf16(1000 + r, tot_r, int(cols)).float() for r in range(ws) if r not in relays),
+                    torch.zeros((tot_r, int(cols)), dtype=torch.float32),
+                )
+                out_t = torch.zeros((tot_r, int(cols)), dtype=torch.bfloat16)
+            elif mode == "vcoll_allgatherv":
+                x_local = _det_bf16(2000 + my_r, sh_rows[my_r], int(cols))
+                ref_f32 = torch.cat([_det_bf16(2000 + r, sh_rows[r], int(cols)).float() for r in range(ws)], dim=0)
+                out_t = torch.zeros((tot_r, int(cols)), dtype=torch.bfloat16)
+            else:
+                x_local = _det_bf16(3000 + my_r, tot_r, int(cols))
+                r_off, r_cnt = offs[my_r], sh_rows[my_r]
+                ref_f32 = sum(
+                    (_det_bf16(3000 + r, tot_r, int(cols))[r_off : r_off + r_cnt].float() for r in range(ws)),
+                    torch.zeros((r_cnt, int(cols)), dtype=torch.float32),
+                )
+                out_t = torch.zeros((r_cnt, int(cols)), dtype=torch.bfloat16)
+
+        def _tensor_to_bytes(t: Any) -> bytes:
+            with allow_compiler_frontend():
+                tc = t.contiguous()
+                return bytes(memoryview(tc.untyped_storage())[: tc.numel() * tc.element_size()])
+
+        def _bytes_to_bf16(raw: bytes | bytearray, n_r: int) -> Any:
+            with allow_compiler_frontend():
+                u8 = torch.frombuffer(bytearray(raw), dtype=torch.uint8)
+                return u8.view(torch.bfloat16).reshape(int(n_r), int(cols)).contiguous()
+
+        def _run_step() -> tuple[float, float]:
+            nonlocal out_t
+            tw0 = time.perf_counter()
+            if mode == "packed_tree_relay":
+                tot_b = tot_r * row_b
+                if children_of[my_r]:
+                    acc: Any = None if is_relay else x_local
+                    rx_chunks: list[bytearray] = []
+                    for ch in children_of[my_r]:
+                        buf = bytearray(tot_b)
+                        _tcp_recv_into(socks[ch], buf)
+                        rx_chunks.append(buf)
+                    for buf in rx_chunks:
+                        t_ch = _bytes_to_bf16(buf, tot_r)
+                        if acc is None:
+                            acc = t_ch  # RX-only switch relay: NEVER add poisoned local input!
+                        else:
+                            res_t = add_execs[tot_r].run(acc, t_ch)
+                            with allow_compiler_frontend():
+                                acc = res_t.clone()
+                    assert acc is not None
+                    if my_r in parent_of:
+                        _tcp_send_all(socks[parent_of[my_r]], _tensor_to_bytes(acc))
+                        bcast_buf = bytearray(tot_b)
+                        _tcp_recv_into(socks[parent_of[my_r]], bcast_buf)
+                        out_t = _bytes_to_bf16(bcast_buf, tot_r)
+                    else:
+                        out_t = acc
+                    bcast_bytes = _tensor_to_bytes(out_t)
+                    for ch in children_of[my_r]:
+                        _tcp_send_all(socks[ch], bcast_bytes)
+                else:
+                    _tcp_send_all(socks[parent_of[my_r]], _tensor_to_bytes(x_local))
+                    bcast_buf = bytearray(tot_b)
+                    _tcp_recv_into(socks[parent_of[my_r]], bcast_buf)
+                    out_t = _bytes_to_bf16(bcast_buf, tot_r)
+            elif mode == "vcoll_allgatherv":
+                # 12-node ring allgatherv
+                nxt_r, prv_r = (my_r + 1) % ws, (my_r - 1) % ws
+                chunks: list[bytes | None] = [None] * ws
+                chunks[my_r] = _tensor_to_bytes(x_local)
+                cur_send_idx = my_r
+                for _step in range(ws - 1):
+                    recv_idx = (cur_send_idx - 1) % ws
+                    send_b = chunks[cur_send_idx]
+                    assert send_b is not None
+                    rx_b = bytearray(sh_rows[recv_idx] * row_b)
+                    # Alternate send/recv order by rank parity to prevent socket buffer deadlock
+                    if (my_r & 1) == 0:
+                        _tcp_send_all(socks[nxt_r], send_b)
+                        _tcp_recv_into(socks[prv_r], rx_b)
+                    else:
+                        _tcp_recv_into(socks[prv_r], rx_b)
+                        _tcp_send_all(socks[nxt_r], send_b)
+                    chunks[recv_idx] = bytes(rx_b)
+                    cur_send_idx = recv_idx
+                joined = b"".join(c for c in chunks if c is not None)
+                out_t = _bytes_to_bf16(joined, tot_r)
+            else:
+                # 12-node ring reduce-scatterv with real Apple M6 Metal GPU AIR add folds!
+                nxt_r, prv_r = (my_r + 1) % ws, (my_r - 1) % ws
+                cur_idx = (my_r - 1) % ws
+                with allow_compiler_frontend():
+                    cur_t = x_local[offs[cur_idx] : offs[cur_idx] + sh_rows[cur_idx]].contiguous()
+                for _step in range(ws - 1):
+                    recv_idx = (cur_idx - 1) % ws
+                    send_b = _tensor_to_bytes(cur_t)
+                    rx_b = bytearray(sh_rows[recv_idx] * row_b)
+                    if (my_r & 1) == 0:
+                        _tcp_send_all(socks[nxt_r], send_b)
+                        _tcp_recv_into(socks[prv_r], rx_b)
+                    else:
+                        _tcp_recv_into(socks[prv_r], rx_b)
+                        _tcp_send_all(socks[nxt_r], send_b)
+                    rx_t = _bytes_to_bf16(rx_b, sh_rows[recv_idx])
+                    with allow_compiler_frontend():
+                        loc_sl = x_local[offs[recv_idx] : offs[recv_idx] + sh_rows[recv_idx]].contiguous()
+                    cur_t = add_execs[sh_rows[recv_idx]].run(loc_sl, rx_t)
+                    cur_idx = recv_idx
+                out_t = cur_t
+            dt_us = (time.perf_counter() - tw0) * 1e6
+            return dt_us, dt_us
+
+        for _ in range(2):
+            _run_step()
+        g_us, w_us = [], []
+        for _ in range(max(1, int(trials))):
+            gu, wu = _run_step()
+            g_us.append(gu)
+            w_us.append(wu)
+        with allow_compiler_frontend():
+            snr = _snr_db_f32(out_t, ref_f32)
+        ok = snr >= _MIN_BF16_SNR_DB
+        return {
+            "ok": bool(ok),
+            "mode": mode,
+            "rank": my_r,
+            "world_size": ws,
+            "is_relay": bool(mode == "packed_tree_relay" and is_relay),
+            "relay_active": bool(mode == "packed_tree_relay" and is_relay and ok),
+            "relay_rx_bytes": int(tot_r * row_b) if (mode == "packed_tree_relay" and is_relay) else 0,
+            "local_compute_rows": 0 if (mode == "packed_tree_relay" and is_relay) else int(sh_rows[my_r] if my_r < len(sh_rows) else tot_r),
+            "snr_db": round(float(snr), 3),
+            "gpu_us": [round(x, 3) for x in g_us],
+            "wall_us": [round(x, 3) for x in w_us],
+            "total_wire_bytes": int(tot_r * row_b),
+            "error": "" if ok else f"M6 rank={my_r} SNR={snr:.2f}dB < {_MIN_BF16_SNR_DB}",
+        }
+    except Exception as exc:
+        return {"ok": False, "mode": mode, "rank": my_r, "world_size": ws, "error": f"{type(exc).__name__}: {exc}"}
+    finally:
+        for s in socks.values():
+            try:
+                s.close()
+            except Exception:
+                pass
+        for ex in add_execs.values():
+            try:
+                ex.close()
+            except Exception:
+                pass
+
+
 def _discover_live_rdma_clique(pool: str, live_fabric_data: Mapping[str, Any]) -> list[tuple[int, str, str]]:
     """Return live PAIRED `/mesh0` RDMA clique as `[(node_id, host_id, ssh_host), ...]` from live mesh-stat."""
     stats = live_fabric_data.get("stats") or ()
@@ -943,6 +1609,105 @@ def _run_ssh_metal_collective(
     )
 
 
+def _run_ssh_metal_tcp_collective(
+    program_id: str,
+    mode: str,
+    *,
+    nodes: Sequence[tuple[str, str, str]],  # (host_id, ssh_host, ipv4)
+    rows: int,
+    cols: int,
+    shard_rows: Sequence[int],
+    relay_ranks: Sequence[int],
+    base_port: int,
+    trials: int,
+    available_cluster_ranks: int,
+) -> ProgramCertEntry:
+    ws = len(nodes)
+    sh_csv = ",".join(str(int(x)) for x in shard_rows)
+    rel_csv = ",".join(str(int(x)) for x in relay_ranks)
+    addr_csv = ",".join(ip for _hid, _sh, ip in nodes)
+
+    def _run_one(rank_i: int, ssh_host: str) -> dict[str, Any]:
+        cmd = (
+            "cd ~/mesh-pareto-stage && PYTHONPATH=compiler:bin ~/.venv-mesh-uv/bin/python "
+            f"bin/mesh-pareto-certify.py dist-worker --backend metal_tcp --mode {shlex.quote(mode)} "
+            f"--rank {rank_i} --world-size {ws} --rows {int(rows)} --cols {int(cols)} "
+            f"--shard-rows {shlex.quote(sh_csv)} --relay-ranks {shlex.quote(rel_csv)} "
+            f"--peer-addrs {shlex.quote(addr_csv)} --base-port {int(base_port)} --trials {int(trials)}"
+        )
+        res = subprocess.run(
+            ["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", ssh_host, cmd],
+            capture_output=True, text=True, check=False, timeout=120,
+        )
+        for line in reversed(res.stdout.splitlines()):
+            s = line.strip()
+            if s.startswith("{") and s.endswith("}"):
+                try:
+                    return dict(json.loads(s))
+                except Exception:
+                    pass
+        return {
+            "ok": False,
+            "mode": mode,
+            "rank": rank_i,
+            "world_size": ws,
+            "error": f"ssh {ssh_host} rc={res.returncode}: {(res.stderr or res.stdout)[-300:]}",
+        }
+
+    ranks_out: list[dict[str, Any]] = []
+    with ThreadPoolExecutor(max_workers=ws) as ex:
+        futs = {ex.submit(_run_one, i, sh): i for i, (_hid, sh, _ip) in enumerate(nodes)}
+        for fut in as_completed(futs):
+            ranks_out.append(fut.result())
+    ranks_out.sort(key=lambda d: int(d.get("rank", 0)))
+    return _entry_from_dist_results(
+        program_id,
+        mode,
+        rows=rows,
+        cols=cols,
+        world_size=ws,
+        available_cluster_ranks=available_cluster_ranks,
+        ranks=ranks_out,
+        shard_rows=shard_rows,
+        relay_ranks=relay_ranks,
+    )
+
+
+def _discover_m6_cluster_tcp_nodes(repo_root: Path | None) -> list[tuple[str, str, str]]:
+    """Return all live M6 nodes `[(host_id, ssh_host, en1_ipv4), ...]` from roster."""
+    hosts: list[tuple[str, str]] = []
+    if repo_root is not None:
+        rp = repo_root / "etc" / "fleet-ops-roster.json"
+        if rp.exists():
+            try:
+                roster = json.loads(rp.read_text(encoding="utf-8"))
+                for nd in roster.get("nodes") or ():
+                    nid_s = str(nd.get("id", "")).strip()
+                    ssh_s = str(nd.get("ssh", "")).strip()
+                    if nid_s.startswith("m6v") and ssh_s:
+                        hosts.append((nid_s, ssh_s))
+            except Exception:
+                pass
+    if not hosts:
+        hosts = [(f"m6v{i}", f"m6v{i}") for i in range(1, 13)]
+
+    def _probe_ip(item: tuple[str, str]) -> tuple[str, str, str] | None:
+        hid, sh = item
+        res = subprocess.run(
+            ["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=4", sh, "ipconfig getifaddr en1 2>/dev/null || true"],
+            capture_output=True, text=True, check=False, timeout=8,
+        )
+        ip = res.stdout.strip()
+        return (hid, sh, ip) if (res.returncode == 0 and ip) else None
+
+    out: list[tuple[str, str, str]] = []
+    with ThreadPoolExecutor(max_workers=min(12, max(1, len(hosts)))) as ex:
+        for res in ex.map(_probe_ip, hosts):
+            if res is not None:
+                out.append(res)
+    return out
+
+
 def run_live_distributed_suite(
     pool: str,
     *,
@@ -952,10 +1717,77 @@ def run_live_distributed_suite(
     available_cluster_ranks: int,
     sm120_ssh_host: str = "ws-1",
     sm120_python: str = "/home/user/vllm/.venv/bin/python",
+    sm120_hosts: Sequence[str] = (),
+    repo_root: Path | None = None,
 ) -> list[ProgramCertEntry]:
     """Run mandatory live multi-node / multi-GPU Point-3 ridgeline anchors on real hardware."""
     entries: list[ProgramCertEntry] = []
     if pool == "sm120":
+        hosts_sm = tuple(sorted(set(sm120_hosts))) if sm120_hosts else (sm120_ssh_host,)
+        nic_rails = list(live_fabric_data.get("nic_rails") or ())
+        if len(hosts_sm) >= 2 and nic_rails:
+            h0, h1 = hosts_sm[0], hosts_sm[1]
+            with ThreadPoolExecutor(max_workers=2) as sex:
+                list(sex.map(lambda h: _sync_stage_to_host(local_stage, h), (h0, h1)))
+            # Copy compiled libsm120_*.so into stage on h0, and sync to h1 so both hosts load identical binaries
+            subprocess.run(
+                ["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", h0, "cp -f ~/mesh/compiler/mesh_compiler/csrc/libsm120_*.so ~/mesh-pareto-stage/compiler/mesh_compiler/csrc/"],
+                capture_output=True, text=True, check=False, timeout=15,
+            )
+            subprocess.run(
+                ["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", h0, f"scp -q -o BatchMode=yes ~/mesh-pareto-stage/compiler/mesh_compiler/csrc/libsm120_*.so {shlex.quote(h1)}:~/mesh-pareto-stage/compiler/mesh_compiler/csrc/"],
+                capture_output=True, text=True, check=False, timeout=25,
+            )
+            loc_ips_h0 = ",".join(str(r["local_ip"]) for r in nic_rails)
+            peer_ips_h0 = ",".join(str(r["peer_ip"]) for r in nic_rails)
+            port_base0 = 29100 + (os.getpid() % 500) * 16
+            for idx_m, (pid, mode, rows, cols, sh_rows, rels) in enumerate((
+                ("ref_dist_vcoll_allgatherv", "vcoll_allgatherv", 128, 2048, (23, 41, 19, 45), ()),
+                ("ref_dist_vcoll_reducescatterv", "vcoll_reducescatterv", 128, 2048, (23, 41, 19, 45), ()),
+                ("ref_dist_packed_tree_relay_4n", "packed_tree_relay", 128, 2048, (128, 0, 128, 128), (1,)),
+            )):
+                sh_csv = ",".join(str(x) for x in sh_rows)
+                rel_csv = ",".join(str(x) for x in rels)
+                p_base = port_base0 + idx_m * 16
+
+                def _run_sm_host(h_idx: int, ssh_h: str, l_ips: str, p_ips: str) -> dict[str, Any]:
+                    cmd = (
+                        f"cd ~/mesh-pareto-stage && PYTHONPATH=compiler:bin {shlex.quote(sm120_python)} "
+                        f"bin/mesh-pareto-certify.py dist-worker --backend sm120_4gpu --host-idx {h_idx} "
+                        f"--mode {shlex.quote(mode)} --rows {rows} --cols {cols} "
+                        f"--shard-rows {shlex.quote(sh_csv)} --relay-ranks {shlex.quote(rel_csv)} "
+                        f"--local-ips {shlex.quote(l_ips)} --peer-ips {shlex.quote(p_ips)} "
+                        f"--base-port {p_base} --trials {int(trials)}"
+                    )
+                    res = subprocess.run(
+                        ["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", ssh_h, cmd],
+                        capture_output=True, text=True, check=False, timeout=120,
+                    )
+                    for line in reversed(res.stdout.splitlines()):
+                        s = line.strip()
+                        if s.startswith("{") and s.endswith("}"):
+                            try:
+                                return dict(json.loads(s))
+                            except Exception:
+                                pass
+                    return {"ok": False, "ranks": [], "error": f"ssh {ssh_h} rc={res.returncode}: {(res.stderr or res.stdout)[-300:]}"}
+
+                with ThreadPoolExecutor(max_workers=2) as ex:
+                    f0 = ex.submit(_run_sm_host, 0, h0, loc_ips_h0, peer_ips_h0)
+                    f1 = ex.submit(_run_sm_host, 1, h1, peer_ips_h0, loc_ips_h0)
+                    r0_d, r1_d = f0.result(), f1.result()
+                all_ranks = sorted(list(r0_d.get("ranks") or ()) + list(r1_d.get("ranks") or ()), key=lambda d: int(d.get("rank", 0)))
+                err_s = "; ".join(e for e in (str(r0_d.get("error") or ""), str(r1_d.get("error") or "")) if e)
+                entries.append(
+                    _entry_from_dist_results(
+                        pid, mode, rows=rows, cols=cols, world_size=4,
+                        available_cluster_ranks=available_cluster_ranks,
+                        ranks=all_ranks, shard_rows=sh_rows, relay_ranks=rels,
+                        error_override=err_s,
+                    )
+                )
+            return entries
+
         _sync_stage_to_host(local_stage, sm120_ssh_host)
         subprocess.run(
             ["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", sm120_ssh_host, "cp -f ~/mesh/compiler/mesh_compiler/csrc/libsm120_*.so ~/mesh-pareto-stage/compiler/mesh_compiler/csrc/"],
@@ -1005,6 +1837,55 @@ def run_live_distributed_suite(
                     )
                 )
         return entries
+
+    if pool == "m6":
+        # Run live 12/12 M6 Metal GPU + TCP collectives across all 12 M6 Mac minis, PLUS /mesh0 RDMA clique if paired.
+        m6_nodes = _discover_m6_cluster_tcp_nodes(repo_root)
+        if len(m6_nodes) >= 4:
+            with ThreadPoolExecutor(max_workers=len(m6_nodes)) as ex:
+                list(ex.map(lambda item: _sync_stage_to_host(local_stage, item[1]), m6_nodes))
+            w_m6 = len(m6_nodes)
+            ragged_m6 = (17, 23, 19, 29, 13, 31, 11, 27, 15, 21, 25, 9) if w_m6 == 12 else tuple(17 + (i % 5) * 4 for i in range(w_m6))
+            p_m6_base = 29400 + (os.getpid() % 100) * 180
+            entries.append(
+                _run_ssh_metal_tcp_collective(
+                    f"ref_dist_packed_tree_relay_{w_m6}n", "packed_tree_relay",
+                    nodes=m6_nodes, rows=128, cols=2048,
+                    shard_rows=tuple(0 if i == w_m6 - 1 else 128 for i in range(w_m6)),
+                    relay_ranks=(w_m6 - 1,), base_port=p_m6_base, trials=trials,
+                    available_cluster_ranks=available_cluster_ranks,
+                )
+            )
+            entries.append(
+                _run_ssh_metal_tcp_collective(
+                    "ref_dist_vcoll_allgatherv", "vcoll_allgatherv",
+                    nodes=m6_nodes, rows=sum(ragged_m6), cols=2048,
+                    shard_rows=ragged_m6, relay_ranks=(), base_port=p_m6_base + 160, trials=trials,
+                    available_cluster_ranks=available_cluster_ranks,
+                )
+            )
+            entries.append(
+                _run_ssh_metal_tcp_collective(
+                    "ref_dist_vcoll_reducescatterv", "vcoll_reducescatterv",
+                    nodes=m6_nodes, rows=sum(ragged_m6), cols=2048,
+                    shard_rows=ragged_m6, relay_ranks=(), base_port=p_m6_base + 320, trials=trials,
+                    available_cluster_ranks=available_cluster_ranks,
+                )
+            )
+            # Also verify live /mesh0 direct-nhi RDMA pair if present
+            rdma_clique = _discover_live_rdma_clique(pool, live_fabric_data)
+            if len(rdma_clique) >= 2:
+                w_r = len(rdma_clique)
+                ragged_r = (47, 81) if w_r == 2 else tuple(37 + 6 * i for i in range(w_r))
+                entries.append(
+                    _run_ssh_metal_collective(
+                        "ref_dist_rdma_vcoll_allgatherv", "vcoll_allgatherv",
+                        clique=rdma_clique, rows=sum(ragged_r), cols=2048,
+                        shard_rows=ragged_r, relay_ranks=(), trials=trials,
+                        available_cluster_ranks=available_cluster_ranks,
+                    )
+                )
+            return entries
 
     clique = _discover_live_rdma_clique(pool, live_fabric_data)
     if len(clique) < 2:
