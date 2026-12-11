@@ -35,7 +35,7 @@ DEFAULT_EGRAPH_RULE_GROUPS: frozenset[str] = frozenset({"weak_bisim", "collectiv
 _ADJOINT_OP_MAP: dict[str, str] = {"fwht64": "fwht64", "fwht": "fwht", "ifwht64": "ifwht64", "inv_fwht": "inv_fwht", "rope": "rope_inv", "rope_inv": "rope", "diag_gauge": "diag_gauge", "diag_gauge_inv": "diag_gauge_inv", "allgather": "reducescatter_sum", "reducescatter_sum": "allgather", "broadcast": "allreduce_sum", "allreduce_sum": "allreduce_sum", "allreduce": "allreduce", "alltoall": "alltoall_t", "alltoall_t": "alltoall", "affine_scan_fwd": "affine_scan_rev", "affine_scan_rev": "affine_scan_fwd", "online_softmax_cp": "c0_sum_dq_rs_dkv"}
 _REV_ADJOINT_1ARY_MAP: dict[str, str] = {k: v for k, v in _ADJOINT_OP_MAP.items() if k in ("reducescatter_sum", "allgather", "allreduce_sum", "alltoall_t", "alltoall", "affine_scan_rev", "affine_scan_fwd", "fwht64", "rope_inv", "rope", "diag_gauge", "diag_gauge_inv")}
 _FWHT_OPS = frozenset({"fwht64", "ifwht64", "fwht", "inv_fwht"})
-_COLLECTIVE_OPS = frozenset({"allreduce_sum", "allreduce", "reducescatter_sum", "reducescatter", "allgather", "broadcast", "alltoall", "alltoall_t", "ep_dispatch", "affine_scan_fwd", "affine_scan_rev", "online_softmax_cp", "c0_sum_dq_rs_dkv"})
+_COLLECTIVE_OPS = frozenset({"allreduce_sum", "allreduce", "reducescatter_sum", "reducescatter", "allgather", "broadcast", "p2p", "alltoall", "alltoall_t", "ep_dispatch", "affine_scan_fwd", "affine_scan_rev", "online_softmax_cp", "c0_sum_dq_rs_dkv"})
 _QUANT_CODEC_OPS = frozenset({"quant", "quant_nvfp4", "codec", "wire_encode", "wire_codec"})
 _NON_LEAF_OPS = _COLLECTIVE_OPS | _FWHT_OPS | _QUANT_CODEC_OPS | frozenset({"compose", "adjoint", "fold_monoid", "linear", "matmul", "rope", "rope_inv", "diag_gauge", "diag_gauge_inv"})
 _EXTRA_LOCAL_DRAM_OPS = frozenset({"add", "dot_rel_rope", "linear_layout", "rope_inv", "diag_gauge", "diag_gauge_inv", "gather", "t"})
@@ -308,6 +308,8 @@ class FabricCodecCostModel:
             return _wire_stage_us(ring_bytes, ring_hops, c_part, stage_elems=ring_elems) + sep_sync_us + kl_pen
         if op == "broadcast":
             return _wire_stage_us(wire_b, max(1, math.ceil(math.log2(max(2, p)))), codec_alu_us, stage_elems=max(1, int(round(max(1.0, n_b * tk) / 2.0)))) + kl_pen
+        if op == "p2p":
+            return _wire_stage_us(wire_b, 1, codec_alu_us, stage_elems=max(1, int(round(max(1.0, n_b * tk) / 2.0)))) + kl_pen
         if op in ("affine_scan_fwd", "affine_scan_rev", "online_softmax_cp", "c0_sum_dq_rs_dkv"):
             h_cnt = 2 * max(1, math.ceil(math.log2(max(2, p)))) if op.startswith("affine_") else ring_hops
             return _wire_stage_us(ring_bytes, h_cnt, 0.0) + kl_pen
@@ -494,7 +496,7 @@ class EGraph:
                                     if "rope_angle_rad" in pq and "rope_angle_rad" in pk:
                                         rel_a = float(pq["rope_angle_rad"]) - float(pk["rope_angle_rad"])
                                         rp_d["rel_angle_rad"] = rel_a
-                                        rp_d["same_pos"] = abs(rel_a) <= 1e-12
+                                        rp_d["same_pos"] = (rel_a == 0.0)
                                     elif "rope_pos" in pq and "rope_pos" in pk:
                                         rel_p = int(pq["rope_pos"]) - int(pk["rope_pos"])
                                         rp_d["rel_pos"] = rel_p
@@ -1026,14 +1028,14 @@ def extracted_expr_to_mesh_ir(
                 payload_count=1,
                 sync_mode=str(getattr(ceff, "sync_mode", "event") or "event"),
             )
-            eff_n = nir.EffectSpec(
-                reads=(child_names[0],),
-                writes=(out_nm,),
+            eff_n = replace(
+                _remap_effects(tpl_tx, (child_names[0],), (out_nm,)),
                 collective=new_ceff,
-                fence_scope=str(getattr(base_eff, "fence_scope", "NONE") or "NONE"),
-                engine=str(getattr(base_eff, "engine", "default") or "default"),
             )
             tpl_tx_attrs = dict(getattr(tpl_tx, "attrs", None) or {})
+            tpl_combine = getattr(getattr(tpl_tx, "op", None), "combine", None)
+            if tpl_combine is None:
+                tpl_combine = tpl_tx_attrs.get("combine_ir", tpl_tx_attrs.get("monoid_combine_ir"))
             preserved_tx_meta = {
                 k: tpl_tx_attrs[k]
                 for k in (
@@ -1043,12 +1045,15 @@ def extracted_expr_to_mesh_ir(
                     "src_rank",
                     "dst_rank",
                     "rank_row_counts",
+                    "combine_ir",
                     "monoid_combine_ir",
                     "scan_gain_mode",
                     "egraph_wire_hadamard_legal",
                 )
                 if k in tpl_tx_attrs
             }
+            if tpl_combine is not None and "combine_ir" not in preserved_tx_meta:
+                preserved_tx_meta["combine_ir"] = tpl_combine
             tx_attrs = {
                 **preserved_tx_meta,
                 "node_id": f"eg_{expr.op}_{len(new_nodes)}",
@@ -1073,7 +1078,7 @@ def extracted_expr_to_mesh_ir(
                     effects=eff_n,
                     numerics=base_num,
                     cert=base_cert,
-                    op=TransferOp(collective_kind=ck),
+                    op=TransferOp(collective_kind=ck, combine=tpl_combine),
                 )
             )
             if expr.op in ("reducescatter_sum", "reducescatter"):
@@ -1090,7 +1095,7 @@ def extracted_expr_to_mesh_ir(
                     outputs=[out_nm],
                     u=[nir.MG_EW_SOFTCAP, int(math.prod(in0_sh)), 0, 0, 0, 0, 0, 0],
                     attrs={"node_id": f"eg_softcap_{len(new_nodes)}", "op_kind": "softcap", "softcap": cap},
-                    effects=nir.EffectSpec(reads=(child_names[0],), writes=(out_nm,)),
+                    effects=_remap_effects(orig_nd, (child_names[0],), (out_nm,)),
                     numerics=base_num,
                     cert=base_cert,
                     op=PointwiseOp(expr=sc_expr),
@@ -1108,7 +1113,7 @@ def extracted_expr_to_mesh_ir(
                     outputs=[out_nm],
                     u=[int(math.prod(in0_sh)), 0, 0, 0, 0, 0, 0, 0],
                     attrs={"node_id": f"eg_{expr.op}_{len(new_nodes)}", "op_kind": expr.op, "codec": q_codec, "bpe": float(pd.get("bpe", 4.5 if expr.op == "quant_nvfp4" else 8.0))},
-                    effects=nir.EffectSpec(reads=(child_names[0],), writes=(out_nm,)),
+                    effects=_remap_effects(orig_nd, (child_names[0],), (out_nm,)),
                     numerics=_merge_node_numerics(base_num, nir.NumericsContract.TRUTH_RELATIVE_REFINEMENT, nir),
                     cert=base_cert,
                     op=FrameCastOp(src_codomain="bf16", dst_codomain="fp4" if expr.op == "quant_nvfp4" else "i8"),
@@ -1129,7 +1134,7 @@ def extracted_expr_to_mesh_ir(
                     outputs=[out_nm],
                     u=[int(math.prod(in0_sh[:-1])) if len(in0_sh) >= 2 else 1, int(in0_sh[-1]), 0, 0, 0, 0, 0, 0],
                     attrs={"node_id": f"eg_inv_norm_{len(new_nodes)}", "op_kind": "inv_norm", "eps": eps, "scalar_norm_weight": True, "inv_rms_only": True},
-                    effects=nir.EffectSpec(reads=(child_names[0],), writes=(out_nm,)),
+                    effects=_remap_effects(orig_nd, (child_names[0],), (out_nm,)),
                     numerics=base_num,
                     cert=base_cert,
                     op=RowFoldOp(combine=RMS_SQ_SUM_COMBINE_IR, has_affine_weight=False),
@@ -1150,7 +1155,7 @@ def extracted_expr_to_mesh_ir(
                     outputs=[out_nm],
                     u=[nir.MG_EW_MUL, int(math.prod(main_sh)), 0, 0, 0, 0, 0, 0],
                     attrs={"node_id": f"eg_scale_factor_{len(new_nodes)}", "op_kind": "scale_factor", "k_invariant": True},
-                    effects=nir.EffectSpec(reads=(child_names[1], child_names[0]), writes=(out_nm,)),
+                    effects=_remap_effects(orig_nd, (child_names[1], child_names[0]), (out_nm,)),
                     numerics=base_num,
                     cert=base_cert,
                     op=PointwiseOp(expr=ScalarBinary("mul", ScalarVar("x"), ScalarVar("y"))),
@@ -1169,7 +1174,7 @@ def extracted_expr_to_mesh_ir(
             same_pos = bool(pd.get("same_pos", False))
             rel_angle_rad = pd.get("rel_angle_rad")
             rel_pos = pd.get("rel_pos")
-            if rel_angle_rad is not None and abs(float(rel_angle_rad)) <= 1e-12:
+            if rel_angle_rad is not None and float(rel_angle_rad) == 0.0:
                 same_pos = True
             elif rel_pos is not None and int(rel_pos) == 0:
                 same_pos = True

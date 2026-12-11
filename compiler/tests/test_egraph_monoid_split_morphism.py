@@ -1313,3 +1313,151 @@ def test_codex_round1_soundness_and_silicon_probes_04() -> None:
         gpu_m = _run_sm120_monoid_fold_live_gpu(MATRIX_SCAN_COMBINE_IR, m_parts, carrier_vec_len=2, mat_k=2)
         assert max(abs(x - y) for x, y in zip(gpu_m[0][:4], ref_a)) < 1e-4, f"SM120 2x2 A mismatch: {gpu_m[0][:4]} vs {ref_a}"
         assert max(abs(x - y) for x, y in zip(gpu_m[0][4:], ref_h)) < 1e-4, f"SM120 2x2 H mismatch: {gpu_m[0][4:]} vs {ref_h}"
+
+
+def test_codex_round2_counterexamples_04() -> None:
+    """Direct regression probes for every Codex Round-2 finding (L17, L21, L22, L27, L29, L30)."""
+    from mesh_compiler.algebra import MAX_COMBINE_IR, combine_matrix_scan_partials
+    from mesh_compiler.numerics_ir import EffectSpec
+    from mesh_compiler.graph_lowering_dp import compute_physical_wire_transfer_cost
+    from mesh_compiler.sm120_backend import (
+        CompiledSM120MeshGraph,
+        SM120_GRAPH_OP_CU_FUNCTION,
+        SM120_GRAPH_OP_TILE_AWAIT_FOLD,
+        SM120_GRAPH_OP_TILE_PUBLISH,
+    )
+
+    # (L17a) softcap template with effects.mutates=("x",) retains mutation after extraction
+    g_sc = MeshIRGraph(
+        values={"x": IRValue("x", (16, 64), 0, 16 * 64 * 2, buf_kind=1), "y": IRValue("y", (16, 64), 0, 16 * 64 * 2, buf_kind=1)},
+        nodes=[
+            IRNode(
+                kind=MG_OP_ELEMENTWISE, mg_dtype=0, inputs=["x"], outputs=["y"], u=[0, 16 * 64, 0, 0, 0, 0, 0, 0],
+                attrs={"node_id": "sc0", "op_kind": "softcap", "softcap": 30.0},
+                effects=EffectSpec(reads=("x",), writes=("y",), mutates=("x",)),
+                op=PointwiseOp(expr=ScalarBinary("mul", ScalarConst(30.0), ScalarUnary("tanh", ScalarBinary("div", ScalarVar("x"), ScalarConst(30.0))))),
+            )
+        ],
+    )
+    eg_sc, ve_sc, nm_sc = mesh_ir_to_egraph(g_sc)
+    _c_sc, ext_sc, _w_sc = eg_sc.extract_with_model(ve_sc["y"], FabricCodecCostModel(default_world_size=1, node_arch=M5_MAX_NODE))
+    g_sc_out = extracted_expr_to_mesh_ir(ext_sc, g_sc, root_outputs=("y",), node_map=nm_sc, world_size=1)
+    assert g_sc_out.nodes[0].effects.mutates == ("x",)
+
+    # (L17b) non-sum all_reduce whose combine exists only on op.combine preserves op.combine
+    g_ns = MeshIRGraph(
+        values={"x": IRValue("x", (16, 64), 2, 16 * 64 * 4, buf_kind=1), "y": IRValue("y", (16, 64), 2, 16 * 64 * 4, buf_kind=1)},
+        nodes=[
+            IRNode(
+                kind=MG_OP_ALLREDUCE, mg_dtype=2, inputs=["x"], outputs=["y"], u=[16 * 64, 0, 0, 0, 0, 0, 0, 0],
+                attrs={"node_id": "ar_max", "collective_kind": "allreduce"},
+                op=TransferOp(collective_kind="allreduce", combine=MAX_COMBINE_IR),
+            )
+        ],
+    )
+    eg_ns, ve_ns, nm_ns = mesh_ir_to_egraph(g_ns)
+    eg_ns.saturate_weak_bisim(max_iters=6)
+    _c_ns, ext_ns, _w_ns = eg_ns.extract_with_model(ve_ns["y"], FabricCodecCostModel(default_world_size=2, node_arch=M5_MAX_NODE))
+    g_ns_out = extracted_expr_to_mesh_ir(ext_ns, g_ns, root_outputs=("y",), node_map=nm_ns, world_size=2)
+    tx_ns = [n for n in g_ns_out.nodes if isinstance(n.op, TransferOp)]
+    assert len(tx_ns) == 1 and isinstance(tx_ns[0].op, TransferOp) and tx_ns[0].op.combine == MAX_COMBINE_IR
+
+    # (L21) Relative RoPE with small nonzero angle 5e-13 must NOT cancel to zero
+    g_r5 = MeshIRGraph(
+        values={
+            "q": IRValue("q", (1, 2), 2, 8, buf_kind=1), "k": IRValue("k", (1, 2), 2, 8, buf_kind=1),
+            "rq": IRValue("rq", (1, 2), 2, 8, buf_kind=1), "rk": IRValue("rk", (1, 2), 2, 8, buf_kind=1),
+            "s": IRValue("s", (1, 1), 2, 4, buf_kind=1),
+        },
+        nodes=[
+            IRNode(kind=MG_OP_HEAD_NORM_ROPE, mg_dtype=2, inputs=["q"], outputs=["rq"], u=[1, 2, 0, 0, 0, 0, 0, 0], attrs={"node_id": "rq0", "rope_angle_rad": 5e-13}, op=FrameCastOp(src_basis="id", dst_basis="rope")),
+            IRNode(kind=MG_OP_HEAD_NORM_ROPE, mg_dtype=2, inputs=["k"], outputs=["rk"], u=[1, 2, 0, 0, 0, 0, 0, 0], attrs={"node_id": "rk0", "rope_angle_rad": 0.0}, op=FrameCastOp(src_basis="id", dst_basis="rope")),
+            IRNode(kind=MG_OP_LINEAR, mg_dtype=2, inputs=["rq", "rk"], outputs=["s"], u=[1, 1, 2, 0, 0, 0, 0, 0], attrs={"node_id": "dk0", "op": "dot_qk"}, op=ContractOp()),
+        ],
+    )
+    rep_r5 = canonicalize_graph_via_egraph(g_r5, node=M5_MAX_NODE, cost_model=FabricCodecCostModel(default_world_size=1, node_arch=M5_MAX_NODE))
+    dot_r5 = next(n for n in rep_r5.graph.nodes if "s" in n.outputs)
+    assert not bool(dot_r5.attrs.get("same_pos_cancelled", False))
+    rel_ropes5 = [n for n in rep_r5.graph.nodes if isinstance(n.op, FrameCastOp) and n.op.is_rope]
+    assert len(rel_ropes5) == 1 and abs(float(rel_ropes5[0].attrs["rope_angle_rad"]) - 5e-13) < 1e-24
+
+    # (L22) Compressed p2p transfer cost scales with logical_bytes and matches compute_physical_wire_transfer_cost
+    cm_p2p = FabricCodecCostModel(default_world_size=2, default_bw_gbs=40.0, default_alpha_us=1.0, node_arch=M5_MAX_NODE, kl_penalty_weight=0.0)
+    ce_had6 = parse_codec_expr("had6_pk")
+    c_small = cm_p2p.node_cost(ENode("p2p", (0,), (("logical_bytes", 512), ("wire_codec", "had6_pk"))))
+    c_big = cm_p2p.node_cost(ENode("p2p", (0,), (("logical_bytes", 1_048_576), ("wire_codec", "had6_pk"))))
+    assert c_big > c_small + 5.0, f"Compressed p2p cost failed to scale: small={c_small}, big={c_big}"
+    bw_p, alpha_p, _p, dbw_p, lu_p = cm_p2p.fabric_params()
+    _, _, _, ref_big = compute_physical_wire_transfer_cost(
+        1_048_576 // 2, "had6_pk", codec_expr=ce_had6, raw_bytes_per_elem=2.0,
+        node=M5_MAX_NODE, bw_gbs=bw_p, latency_us=alpha_p, caps=DmaDriverCaps(),
+        basis_hoisted=False, dram_bytes_per_us=max(1e-6, dbw_p * 1e3), launch_alpha_us=lu_p,
+    )
+    assert abs(c_big - ref_big) < 1e-6, f"Compressed p2p mismatch: {c_big} vs {ref_big}"
+
+    # (L27) lift_transfer_to_tile_ir forwards explicit carrier_shapes from extra_meta
+    tp_cs = lift_transfer_to_tile_ir(
+        "all_reduce", 2, 3, world_size=2, combine_ir=MAX_COMBINE_IR, extra_meta=(("carrier_shapes", ((2, 3),)),),
+    )
+    assert tp_cs.monoid.carrier_shapes == ((2, 3),), f"Expected ((2, 3),), got {tp_cs.monoid.carrier_shapes}"
+
+    # (L29) 2-rank SM120 MATRIX_SCAN_COMBINE_IR graph emits CU_FUNCTION launching monoid_fold_kernel after TILE_AWAIT_FOLD
+    g_ms2 = MeshIRGraph(
+        values={"x": IRValue("x", (1, 8), 2, 32, buf_kind=1), "y": IRValue("y", (1, 8), 2, 32, buf_kind=1)},
+        nodes=[
+            IRNode(
+                kind=MG_OP_ALLREDUCE, mg_dtype=2, inputs=["x"], outputs=["y"], u=[1, 8, 0, 0, 0, 0, 0, 0],
+                attrs={"node_id": "ms_tx", "collective_kind": "prefix_scan", "combine_ir": MATRIX_SCAN_COMBINE_IR, "mat_k": 2, "carrier_vec_len": 2, "wire_codec": "fp32"},
+                op=TransferOp(collective_kind="prefix_scan", combine=MATRIX_SCAN_COMBINE_IR),
+            )
+        ],
+    )
+    fab2 = _ring_fabric(2)
+    parts2 = tuple(Placement(node_id=i, device_id=0) for i in range(2))
+    solved_ms2 = compile_to_solved_tile_graph(g_ms2, SM120_NODE, input_names=["x"], output_names=["y"], fabric=fab2, world_size=2, rank=0, participants=parts2)
+    cg_ms2 = CompiledSM120MeshGraph(solved_ms2, node=SM120_NODE, world_size=2, rank=0)
+    op_kinds = [int(d.op_kind) for d in cg_ms2.op_descs]
+    assert SM120_GRAPH_OP_TILE_PUBLISH in op_kinds and SM120_GRAPH_OP_TILE_AWAIT_FOLD in op_kinds
+    assert SM120_GRAPH_OP_CU_FUNCTION in op_kinds, f"SM120 matrix_scan graph omitted CU_FUNCTION fold launch: {op_kinds}"
+    assert cg_ms2.collective_bindings[0].monoid_fold_kernel is not None
+    if torch.cuda.is_available():
+        from mesh_compiler.sm120_jit_codegen import get_default_sm120_jit_cache
+        ck_pair = get_default_sm120_jit_cache().get_or_compile(cg_ms2.collective_bindings[0].monoid_fold_kernel, device=0)
+        a0, h0 = [1.0, 0.5, 0.0, 1.0], [1.0, 2.0, 3.0, 4.0]
+        a1, h1 = [0.0, -1.0, 1.0, 0.0], [-1.0, 0.5, 2.0, -0.5]
+        exp_a, exp_h = combine_matrix_scan_partials(a0, h0, a1, h1, 2, 2)
+        with allow_compiler_frontend("test_04_l29_pair_live"):
+            loc_t = torch.tensor(a0 + h0, dtype=torch.float32, device="cuda")
+            peer_t = torch.tensor(a1 + h1, dtype=torch.float32, device="cuda")
+            out_t = torch.zeros(8, dtype=torch.float32, device="cuda")
+        ck_pair.launch((1, 1, 1), [loc_t, peer_t, out_t, 1, 1], block=(32, 1, 1))
+        with allow_compiler_frontend("test_04_l29_pair_chk"):
+            torch.cuda.synchronize()
+            got_pair = [float(v) for v in out_t.cpu().tolist()]
+        assert max(abs(x - y) for x, y in zip(got_pair, list(exp_a) + list(exp_h))) < 1e-5
+        # Verify swapped rank order (local_is_left=0 with local=part1, peer=part0) produces the EXACT SAME result!
+        with allow_compiler_frontend("test_04_l29_pair_swap"):
+            out_t.zero_()
+        ck_pair.launch((1, 1, 1), [peer_t, loc_t, out_t, 1, 0], block=(32, 1, 1))
+        with allow_compiler_frontend("test_04_l29_pair_swap_chk"):
+            torch.cuda.synchronize()
+            got_swap = [float(v) for v in out_t.cpu().tolist()]
+        assert max(abs(x - y) for x, y in zip(got_swap, list(exp_a) + list(exp_h))) < 1e-5
+
+    # (L30) 8-row, 4-rank broadcast cut_exchange stage must emit all 8 rows (never truncated to rank_row_counts[r]=2)
+    fab4 = _ring_fabric(4)
+    parts4 = tuple(Placement(node_id=i, device_id=0) for i in range(4))
+    g_bc4 = MeshIRGraph(
+        values={"x": IRValue("x", (8, 64), 0, 8 * 64 * 2, buf_kind=1), "y": IRValue("y", (8, 64), 0, 8 * 64 * 2, buf_kind=1)},
+        nodes=[
+            IRNode(
+                kind=MG_OP_ALLREDUCE, mg_dtype=0, inputs=["x"], outputs=["y"], u=[8, 64, 0, 0, 0, 0, 0, 0],
+                attrs={"node_id": "bc4", "collective_kind": "broadcast", "root_rank": 0, "wire_codec": "bf16"},
+                op=TransferOp(collective_kind="broadcast"),
+            )
+        ],
+    )
+    solved_bc4 = compile_to_solved_tile_graph(g_bc4, SM120_NODE, input_names=["x"], output_names=["y"], fabric=fab4, world_size=4, rank=0, participants=parts4)
+    cg_bc4 = CompiledSM120MeshGraph(solved_bc4, node=SM120_NODE, world_size=4, rank=0)
+    pub_bc = [d for d in cg_bc4.op_descs if int(d.op_kind) == SM120_GRAPH_OP_TILE_PUBLISH]
+    assert len(pub_bc) >= 1 and all(int(d.u[0]) == 8 for d in pub_bc), f"Broadcast stage truncated rows: {[int(d.u[0]) for d in pub_bc]}"

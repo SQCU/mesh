@@ -1961,6 +1961,7 @@ def emit_sm120_monoid_fold_cuda(
     *,
     carrier_vec_len: int = 0,
     mat_k: int = 0,
+    two_input: bool = False,
     kernel_name: str | None = None,
 ) -> Sm120JitKernelSource:
     """Emit an SM120 CUDA multi-partition / multi-rank partial-carrier fold for ANY ``MonoidCombineIR``."""
@@ -1973,6 +1974,48 @@ def emit_sm120_monoid_fold_cuda(
         a_sz = K * K
         h_sz = K * V
         row_f32 = a_sz + h_sz
+        if two_input:
+            kname = _sanitize_ident(kernel_name or f"sm120_monoid_pair_fold_matscan_{sig}_k{K}_v{V}")
+            body_m2 = [
+                "    const int32_t row = static_cast<int32_t>(blockIdx.x);",
+                "    const int32_t lane = static_cast<int32_t>(threadIdx.x);",
+                "    if (lane != 0 || row >= rows) return;",
+                f"    constexpr int32_t K = {K}, V = {V}, A_SZ = {a_sz}, H_SZ = {h_sz}, ROW_F32 = {row_f32};",
+                "    const int64_t r_off = static_cast<int64_t>(row) * ROW_F32;",
+                "    const float* lhs = (local_is_left != 0 ? LOCAL : PEER) + r_off;",
+                "    const float* rhs = (local_is_left != 0 ? PEER : LOCAL) + r_off;",
+                "    const float* la = lhs; const float* lh = lhs + A_SZ;",
+                "    const float* ra = rhs; const float* rh = rhs + A_SZ;",
+                "    float out_a[A_SZ], out_h[H_SZ];",
+                "    for (int32_t i = 0; i < K; ++i) {",
+                "        for (int32_t j = 0; j < K; ++j) {",
+                "            float s = 0.0f;",
+                "            for (int32_t m = 0; m < K; ++m) s = fmaf(ra[i * K + m], la[m * K + j], s);",
+                "            out_a[i * K + j] = s;",
+                "        }",
+                "        for (int32_t j = 0; j < V; ++j) {",
+                "            float s = rh[i * V + j];",
+                "            for (int32_t m = 0; m < K; ++m) s = fmaf(ra[i * K + m], lh[m * V + j], s);",
+                "            out_h[i * V + j] = s;",
+                "        }",
+                "    }",
+                "    for (int32_t i = 0; i < A_SZ; ++i) OUT[r_off + i] = out_a[i];",
+                "    for (int32_t i = 0; i < H_SZ; ++i) OUT[r_off + A_SZ + i] = out_h[i];",
+            ]
+            params_m2 = [
+                ("const float* __restrict__ LOCAL", "LOCAL", "ptr"),
+                ("const float* __restrict__ PEER", "PEER", "ptr"),
+                ("float* __restrict__ OUT", "OUT", "ptr"),
+                ("int32_t rows", "rows", "i32"),
+                ("int32_t local_is_left", "local_is_left", "i32"),
+            ]
+            return _emit_kernel(
+                kernel_name=kname, params=params_m2, body_stmts=body_m2, program_kind="monoid_combine_pair_fold",
+                monoid_kind="matrix_scan", epilogue_ops=(), default_block=(32, 1, 1), smem_bytes=0,
+                features=("generic_monoid_combine_ir", "two_input_pair_fold", f"mat_k:{K}", f"mat_v:{V}", f"row_f32:{row_f32}"),
+                stage_role="monoid_fold", output_param_names=("OUT",), bf16=False,
+                ptr_bindings=(("LOCAL", "in_edge", "0"), ("PEER", "in_edge", "1"), ("OUT", "out_edge", "0")),
+            )
         kname = _sanitize_ident(kernel_name or f"sm120_monoid_fold_matscan_{sig}_k{K}_v{V}")
         body_m = [
             "    const int32_t row = static_cast<int32_t>(blockIdx.x);",
@@ -2025,6 +2068,64 @@ def emit_sm120_monoid_fold_cuda(
     has_vec = bool(combine_ir.has_vector_carrier and combine_ir.vector_update is not None)
     vec_d = max(1, int(carrier_vec_len)) if has_vec else 0
     row_f32 = max(1, ns + vec_d)
+    if two_input:
+        kname = _sanitize_ident(kernel_name or f"sm120_monoid_pair_fold_{'_'.join(sc_names)}_{sig}_d{vec_d}")
+        body2: list[str] = [
+            "    const int32_t row = static_cast<int32_t>(blockIdx.x);",
+            "    const int32_t lane = static_cast<int32_t>(threadIdx.x);",
+            "    if (row >= rows) return;",
+            f"    constexpr int32_t ROW_F32 = {row_f32};",
+            f"    constexpr int32_t NS = {ns};",
+            "    const int64_t r_off = static_cast<int64_t>(row) * ROW_F32;",
+            "    const float* lhs = (local_is_left != 0 ? LOCAL : PEER) + r_off;",
+            "    const float* rhs = (local_is_left != 0 ? PEER : LOCAL) + r_off;",
+            *[f"    const float s_{i} = lhs[{i}];" for i in range(ns)],
+            *[f"    const float p_{i} = rhs[{i}];" for i in range(ns)],
+        ]
+        env_sc2: dict[str, str] = {}
+        for ci, cn in enumerate(sc_names):
+            env_sc2[f"a_{cn}"] = f"s_{ci}"
+            env_sc2[f"b_{cn}"] = f"p_{ci}"
+        comb_sc2 = [f"    const float ns_{i} = {_emit_scalar_expr_cuda(ce, env_sc2)};" for i, ce in enumerate(combine_ir.combine_exprs)]
+        for ci, cn in enumerate(sc_names):
+            env_sc2[f"new_{cn}"] = f"ns_{ci}"
+        body2.extend(comb_sc2)
+        if has_vec:
+            vu2 = combine_ir.vector_update
+            assert vu2 is not None
+            alpha2 = _emit_scalar_expr_cuda(vu2[0], env_sc2)
+            if bool(combine_ir.is_commutative):
+                sw2 = {**{f"a_{cn}": f"p_{ci}" for ci, cn in enumerate(sc_names)}, **{f"b_{cn}": f"s_{ci}" for ci, cn in enumerate(sc_names)}, **{f"new_{cn}": f"ns_{ci}" for ci, cn in enumerate(sc_names)}}
+                beta2 = _emit_scalar_expr_cuda(vu2[0], sw2)
+            else:
+                beta2 = _emit_scalar_expr_cuda(vu2[1], env_sc2)
+            body2.extend([
+                f"    const float alpha = {alpha2};",
+                f"    const float beta = {beta2};",
+                f"    for (int32_t d = lane; d < {vec_d}; d += 32) {{",
+                "        OUT[r_off + NS + d] = alpha * lhs[NS + d] + beta * rhs[NS + d];",
+                "    }",
+            ])
+        body2.extend([
+            "    if (lane == 0) {",
+            *[f"        OUT[r_off + {i}] = ns_{i};" for i in range(ns)],
+            "    }",
+        ])
+        params2 = [
+            ("const float* __restrict__ LOCAL", "LOCAL", "ptr"),
+            ("const float* __restrict__ PEER", "PEER", "ptr"),
+            ("float* __restrict__ OUT", "OUT", "ptr"),
+            ("int32_t rows", "rows", "i32"),
+            ("int32_t local_is_left", "local_is_left", "i32"),
+        ]
+        return _emit_kernel(
+            kernel_name=kname, params=params2, body_stmts=body2, program_kind="monoid_combine_pair_fold",
+            monoid_kind="_".join(sc_names), epilogue_ops=(), default_block=(32, 1, 1), smem_bytes=0,
+            features=("generic_monoid_combine_ir", "two_input_pair_fold", f"row_f32:{row_f32}"), stage_role="monoid_fold",
+            output_param_names=("OUT",), bf16=False,
+            ptr_bindings=(("LOCAL", "in_edge", "0"), ("PEER", "in_edge", "1"), ("OUT", "out_edge", "0")),
+        )
+
     kname = _sanitize_ident(kernel_name or f"sm120_monoid_fold_{'_'.join(sc_names)}_{sig}_d{vec_d}")
     body: list[str] = [
         "    const int32_t row = static_cast<int32_t>(blockIdx.x);",

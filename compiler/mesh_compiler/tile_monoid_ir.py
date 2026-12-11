@@ -804,6 +804,7 @@ def lift_transfer_to_tile_ir(
     combine_ir: MonoidCombineIR | None = None,
     is_block_scalar_gain: bool = True,
     wy_rank: int | None = None,
+    carrier_shapes: tuple[tuple[int, ...], ...] | None = None,
     name: str | None = None,
 ) -> TileMonoidProgram:
     R, C, ws = max(1, int(rows)), max(1, int(cols)), max(1, int(world_size))
@@ -813,8 +814,12 @@ def lift_transfer_to_tile_ir(
     eff_cir = combine_ir if combine_ir is not None else (em_d.get("combine_ir") if isinstance(em_d.get("combine_ir"), MonoidCombineIR) else None)
     eff_mk = monoid_kind if monoid_kind is not None else (str(em_d.get("monoid_kind", em_d.get("monoid", ""))) or None)
     eff_bsg = bool(em_d.get("is_block_scalar_gain", is_block_scalar_gain))
+    raw_cs = carrier_shapes if carrier_shapes is not None else em_d.get("carrier_shapes")
+    eff_cs: tuple[tuple[int, ...], ...] | None = (
+        tuple(tuple(int(d) for d in sh) for sh in raw_cs) if isinstance(raw_cs, (tuple, list)) and raw_cs else None
+    )
     mon, resolved_cir = _resolve_transfer_monoid_spec(
-        ck, R, C, monoid_kind=eff_mk, combine_ir=eff_cir, is_block_scalar_gain=eff_bsg, wy_rank=wy_rank,
+        ck, R, C, monoid_kind=eff_mk, combine_ir=eff_cir, is_block_scalar_gain=eff_bsg, wy_rank=wy_rank, carrier_shapes=eff_cs,
     )
     is_red = mon.combine_kind != "overwrite"
     prog_name = name or f"transfer_{ck}_w{ws}_r{R}_c{C}"
