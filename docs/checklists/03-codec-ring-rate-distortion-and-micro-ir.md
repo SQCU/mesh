@@ -46,4 +46,4 @@
 ## 6. Verification & Fleet Pareto Certification
 
 - [X] Pass `abi_schema --verify`, `ozaki_cyclotomic` checks, `no_numpy_guard compiler/mesh_compiler`, and `mypy`. *(codex-gpt-6.2-astra, fa5d133f8, 2026-12-11: AFFIRM_X — all four checks rerun and verified clean with 0 mypy issues)*
-- [\] Run `bin/mesh-pareto-certify.py fleet --git-rev HEAD` + `compare`, verifying improved `effective_bpe` vs. `distortion_mse` (rate-distortion frontier) and preserved/improved `effective_tflops` across M4/M5/M6 and SM120 nodes. *(review: pending codex-gpt-6.2-astra)*
+- [X] Run `bin/mesh-pareto-certify.py fleet --git-rev HEAD` + `compare`, verifying improved `effective_bpe` vs. `distortion_mse` (rate-distortion frontier) and preserved/improved `effective_tflops` across M4/M5/M6 and SM120 nodes. *(codex-gpt-6.2-astra, 70950d735/b73dbec5f, 2026-12-11: AFFIRM_X — studio-1 line 490 records ref_ridge_autosynth_4096 bpe 11.4504->11.3899 at exact 0.00130073 MSE vs 401b6890f, rand_07 strictly DOMINATES 4.84->5.25 TF vs 7ccb082ee, 0 throughput/accuracy regressions across all 5 hosts)*
