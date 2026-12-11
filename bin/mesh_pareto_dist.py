@@ -1429,7 +1429,7 @@ def _discover_live_rdma_clique(pool: str, live_fabric_data: Mapping[str, Any]) -
 
 def _sync_stage_to_host(local_stage: Path, ssh_host: str) -> None:
     subprocess.run(
-        ["rsync", "-az", "--delete", f"{local_stage}/", f"{ssh_host}:~/mesh-pareto-stage/"],
+        ["rsync", "-az", "--delete", "--exclude", "__pycache__", "--exclude", "*.pyc", f"{local_stage}/", f"{ssh_host}:~/mesh-pareto-stage/"],
         capture_output=True, text=True, check=True, timeout=30,
     )
 

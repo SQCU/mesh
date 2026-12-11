@@ -2639,14 +2639,33 @@ def cmd_fleet(args: argparse.Namespace) -> int:
         for t in targets:
             pools_to_probe.setdefault(t.pool, []).append(t)
         live_fabric_by_pool: dict[str, dict[str, Any]] = {}
-        with ThreadPoolExecutor(max_workers=max(1, len(pools_to_probe))) as probe_exec:
-            pfuts = {probe_exec.submit(_probe_live_pool_fabric, p, pts, repo_root): p for p, pts in pools_to_probe.items()}
+        lf_cache_dir = Path(args.live_fabric_cache_dir).expanduser().resolve() if getattr(args, "live_fabric_cache_dir", "") else None
+        if lf_cache_dir is not None:
+            lf_cache_dir.mkdir(parents=True, exist_ok=True)
+        pools_missing_cache: dict[str, list[PoolTarget]] = {}
+        for p, pts in pools_to_probe.items():
+            cached_p = (lf_cache_dir / f"live_fabric_{p}.json") if lf_cache_dir is not None else None
+            if cached_p is not None and cached_p.exists():
+                lfd = json.loads(cached_p.read_text(encoding="utf-8"))
+                live_fabric_by_pool[p] = lfd
+                (local_stage / f"live_fabric_{p}.json").write_text(json.dumps(lfd), encoding="utf-8")
+                print(
+                    f"  [TOPO] {p:5s} source={lfd.get('source')} (session-cached) stats={len(lfd.get('stats') or ())} "
+                    f"extra_links={len(lfd.get('extra_links') or ())} nodes={len(lfd.get('node_models') or {})}",
+                    file=sys.stderr,
+                )
+            else:
+                pools_missing_cache[p] = pts
+        with ThreadPoolExecutor(max_workers=max(1, len(pools_missing_cache))) as probe_exec:
+            pfuts = {probe_exec.submit(_probe_live_pool_fabric, p, pts, repo_root): p for p, pts in pools_missing_cache.items()}
             for pf in as_completed(pfuts):
                 p = pfuts[pf]
                 try:
                     lfd = pf.result()
                     live_fabric_by_pool[p] = lfd
                     (local_stage / f"live_fabric_{p}.json").write_text(json.dumps(lfd), encoding="utf-8")
+                    if lf_cache_dir is not None:
+                        (lf_cache_dir / f"live_fabric_{p}.json").write_text(json.dumps(lfd), encoding="utf-8")
                     print(
                         f"  [TOPO] {p:5s} source={lfd.get('source')} stats={len(lfd.get('stats') or ())} "
                         f"extra_links={len(lfd.get('extra_links') or ())} nodes={len(lfd.get('node_models') or {})}",
@@ -3022,6 +3041,7 @@ def build_parser() -> argparse.ArgumentParser:
     pf.add_argument("--n-rolling", type=int, default=8)
     pf.add_argument("--n-fresh", type=int, default=4)
     pf.add_argument("--rolling-seed", type=int, default=DEFAULT_ROLLING_SEED)
+    pf.add_argument("--live-fabric-cache-dir", default="", help="Optional session dir to reuse one live fabric probe across baseline+HEAD runs")
     pf.add_argument("--verbose", action="store_true")
     pf.set_defaults(func=cmd_fleet)
 

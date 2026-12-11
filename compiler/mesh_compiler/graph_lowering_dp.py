@@ -5322,7 +5322,7 @@ def compile_to_solved_tile_graph(
         sl_t = tuple(slabs_l)
         return sc_l, lt_t, sl_t, pack_cooperative_page_table(
             (ProgramPageTableEntry("main", 0, lt_t, sl_t, tuple(rports)),),
-            page_bytes=(16384 if is_apple_pt else 4096),
+            page_bytes=(16384 if (is_apple_pt and world_size > 1) else 4096),
             max_total_bytes=memory_budget_bytes, happens_before=dag_hb, strict_budget=strict_budget,
         )
 
