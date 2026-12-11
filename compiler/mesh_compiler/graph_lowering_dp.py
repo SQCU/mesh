@@ -4060,7 +4060,7 @@ def solve_persistent_kernel_plan(
             unp_counts = df.domain_tg_counts(G)
             unp_act = sum(1 for c in unp_counts if c > 0)
             geom_list.append(("unpinned", unp_counts, unp_act, total_cus, (), "none"))
-            if can_bind_single and G <= min(pinned_single_cap, max_g_nsg):
+            if can_bind_single and (not has_split_k) and G <= min(pinned_single_cap, max_g_nsg):
                 pin1_ids = df.domain_binding_ids_for(1)
                 if pin1_ids:
                     pin1_counts = (G,) + (0,) * (n_coh - 1)
@@ -4173,7 +4173,7 @@ def solve_persistent_kernel_plan(
                             ("single_domain", False, "none", (), "domain", float(n_bars) * bar_us, 0.0, alpha_db, False),
                         ]
                     else:
-                        row_local = _can_row_partition_across_domains(
+                        row_local = (not has_split_k) and _can_row_partition_across_domains(
                             live_ops, edges, chosen_tiles, active_doms, int(df.coherence_line_bytes),
                             writeback_pairs=writeback_pairs,
                         )
