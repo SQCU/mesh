@@ -181,6 +181,40 @@ def _make_vc_seq_bump_kernel_source() -> Any:
     )
 
 
+def _make_copy_bytes_kernel_source() -> Any:
+    """Tiny CUDA kernel copying local auxiliary carrier bytes on sender-only C1/C2 stages (e.g. rank 0 prefix scan)."""
+    import hashlib
+    from .sm120_jit_codegen import Sm120JitKernelSource
+
+    src = (
+        'extern "C" __global__ void sm120_copy_aux_local(\n'
+        '    const unsigned char* __restrict__ src,\n'
+        '    unsigned char* __restrict__ dst,\n'
+        '    int nbytes\n'
+        ') {\n'
+        '    const int tid = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);\n'
+        '    const int stride = static_cast<int>(gridDim.x * blockDim.x);\n'
+        '    for (int i = tid; i < nbytes; i += stride) {\n'
+        '        dst[i] = src[i];\n'
+        '    }\n'
+        '}\n'
+    )
+    return Sm120JitKernelSource(
+        kernel_name="sm120_copy_aux_local",
+        cuda_source=src,
+        source_sha256=hashlib.sha256(src.encode("utf-8")).hexdigest(),
+        program_kind="copy_aux_local",
+        monoid_kind="overwrite",
+        epilogue_ops=(),
+        param_names=("src", "dst", "nbytes"),
+        param_ctypes=("ptr", "ptr", "i32"),
+        default_block=(64, 1, 1),
+        smem_bytes=0,
+        features=("copy_aux_local",),
+        stage_role="copy_aux_local",
+    )
+
+
 def _make_op_desc(op_kind: int, *, flags: int = 0, in_slots: Sequence[int] = (), out_slots: Sequence[int] = (), u: Sequence[int] = (), f: Sequence[float] = ()) -> Any:
     desc = Sm120OpDesc()
     desc.op_kind, desc.flags, desc.num_in, desc.num_out = int(op_kind), int(flags), len(in_slots), len(out_slots)
@@ -440,7 +474,7 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
         out_sp = [(s, rem[i]) for i, s in enumerate(s_out[: min(4, len(rem))])]
         return in_sp[:8], out_sp
 
-    def _emit_transfer_op(self, sop: Any, op_idx: int, tx: Any, solved: Any, receipt: Any, ensure_slot: Callable[..., int], alloc_staging_slot: Callable[[str, int], int], alloc_peer_ipc_pair: Callable[[str, int, int, int], tuple[int, int, int, int]], active_lanes: dict[int, int], op_lane: dict[str, int], join_mask: int, emit_join: Callable[[int], None], descs: list[Any], colls: list[SM120CollectiveBinding], *, op_plan: Any = None, epilogue_fusion: CrossingEpilogueFusion | None = None) -> None:
+    def _emit_transfer_op(self, sop: Any, op_idx: int, tx: Any, solved: Any, receipt: Any, ensure_slot: Callable[..., int], alloc_staging_slot: Callable[[str, int], int], alloc_peer_ipc_slot: Callable[[str, int, Sequence[int], int], tuple[dict[int, tuple[int, int]], int, int]], active_lanes: dict[int, int], op_lane: dict[str, int], join_mask: int, emit_join: Callable[[int], None], descs: list[Any], colls: list[SM120CollectiveBinding], *, op_plan: Any = None, epilogue_fusion: CrossingEpilogueFusion | None = None) -> None:
         attrs = dict(getattr(sop, "attrs", ()) or ())
         cex, solved_wc = discharge_transfer_receipt(receipt, sop.op_id, world_size=self.world_size)
         in_s = ensure_slot(sop.in_edges[0]) if sop.in_edges else 0
@@ -560,18 +594,23 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
             # Reserve deterministic per-stage RX & flag offsets inside __sm120_page_table__ across ALL ranks
             # so rank u's peer_tx_s (aliasing peer v's IPC page table at rx_off) lands directly in rank v's peer_rx_s!
             stage_buf_bytes = max(4, max(rows, st_eff_rows) * row_b_sm)
-            tx_peers = [int(fs.dst_rank) for fs in st_flows if int(fs.src_rank) == self.rank and int(fs.dst_rank) != self.rank]
-            rx_peers = [int(fs.src_rank) for fs in st_flows if int(fs.dst_rank) == self.rank and int(fs.src_rank) != self.rank]
+            # Deduplicate while preserving deterministic flow order across ALL tx_peers and rx_peers
+            tx_peers = list(dict.fromkeys(int(fs.dst_rank) for fs in st_flows if int(fs.src_rank) == self.rank and int(fs.dst_rank) != self.rank))
+            rx_peers = list(dict.fromkeys(int(fs.src_rank) for fs in st_flows if int(fs.dst_rank) == self.rank and int(fs.src_rank) != self.rank))
+            # Build deterministic per-receiver sender index table so every (src -> dst) pair lands in a non-colliding
+            # symmetric RX slot k in 0..max_in_deg-1 across ALL ranks (handles 1-to-1, 1-to-N broadcast, and N-to-N flat stages!).
+            senders_by_dst: dict[int, list[int]] = {}
+            for fs in st_flows:
+                sr_f, dr_f = int(fs.src_rank), int(fs.dst_rank)
+                if sr_f != dr_f:
+                    lst_f = senders_by_dst.setdefault(dr_f, [])
+                    if sr_f not in lst_f:
+                        lst_f.append(sr_f)
+            for lst_f in senders_by_dst.values():
+                lst_f.sort()
+            max_in_deg = max((len(v) for v in senders_by_dst.values()), default=1)
             first_peer_rank = next((r for r in range(max(self.world_size, len(all_tx_offs))) if r != self.rank and (st_peer_mask & (1 << r))), -1)
-            tx_peer_rank = tx_peers[0] if tx_peers else (first_peer_rank if first_peer_rank >= 0 else (1 if self.rank == 0 else 0))
-            rx_peer_rank = rx_peers[0] if rx_peers else (first_peer_rank if first_peer_rank >= 0 else (1 if self.rank == 0 else 0))
-            # Always reserve symmetric per-stage offset in shared page table before checking active direction
-            peer_tx_s, peer_rx_s, peer_flag_s, local_flag_s = alloc_peer_ipc_pair(f"{sop.op_id}__st{st_idx}", stage_buf_bytes, tx_peer_rank, rx_peer_rank)
-            seq_slot = alloc_staging_slot(f"{sop.op_id}__st{st_idx}__dev_seq", 1024)
-            aux_peer_tx_s = aux_peer_rx_s = -1
-            if aux_in_s >= 0:
-                aux_stage_bytes = max(64, max(rows, st_eff_rows) * max(4, aux_row_bytes))
-                aux_peer_tx_s, aux_peer_rx_s, _, _ = alloc_peer_ipc_pair(f"{sop.op_id}__st{st_idx}__aux", aux_stage_bytes, tx_peer_rank, rx_peer_rank)
+            fallback_peer = first_peer_rank if first_peer_rank >= 0 else (1 if self.rank == 0 else 0)
             # Determine exact directed participation from flow_slices (and peer_mask when flow_slices is empty)
             if st_flows:
                 is_stage_sender = bool(tx_peers)
@@ -582,17 +621,43 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
             else:
                 is_stage_sender = True
                 is_stage_receiver = True
+                if not tx_peers:
+                    tx_peers = [fallback_peer]
+                if not rx_peers:
+                    rx_peers = [fallback_peer]
+            # Always reserve symmetric per-stage RX slots (0..max_in_deg-1) in shared page table on ALL ranks
+            tx_peer_slot_map: dict[int, tuple[int, int]] = {}
+            rx_peer_slot_map: dict[int, tuple[int, int]] = {}
+            tx_aux_slot_map: dict[int, int] = {}
+            rx_aux_slot_map: dict[int, int] = {}
+            rx_seq_slots: dict[int, int] = {}
+            tx_seq_slot = alloc_staging_slot(f"{sop.op_id}__st{st_idx}__tx_seq", 1024)
+            my_senders = senders_by_dst.get(self.rank, rx_peers)
+            for k_rx in range(max_in_deg):
+                tx_peers_for_k = [tp for tp in tx_peers if (senders_by_dst.get(tp, [self.rank]).index(self.rank) if self.rank in senders_by_dst.get(tp, [self.rank]) else 0) == k_rx]
+                rx_peer_k = my_senders[k_rx] if k_rx < len(my_senders) else fallback_peer
+                tag_k = f"{sop.op_id}__st{st_idx}" if k_rx == 0 else f"{sop.op_id}__st{st_idx}__rx{k_rx}"
+                tx_map_k, prx_k, lfg_k = alloc_peer_ipc_slot(tag_k, stage_buf_bytes, tx_peers_for_k, rx_peer_k)
+                tx_peer_slot_map.update(tx_map_k)
+                if k_rx < len(my_senders):
+                    rx_peer_slot_map[my_senders[k_rx]] = (prx_k, lfg_k)
+                if aux_in_s >= 0:
+                    aux_stage_bytes = max(64, max(rows, st_eff_rows) * max(4, aux_row_bytes))
+                    aux_tag_k = f"{sop.op_id}__st{st_idx}__aux" if k_rx == 0 else f"{sop.op_id}__st{st_idx}__rx{k_rx}__aux"
+                    tx_aux_k, aux_prx_k, _ = alloc_peer_ipc_slot(aux_tag_k, aux_stage_bytes, tx_peers_for_k, rx_peer_k)
+                    for tp_k, (aptx_k, _) in tx_aux_k.items():
+                        tx_aux_slot_map[tp_k] = aptx_k
+                    if k_rx < len(my_senders):
+                        rx_aux_slot_map[my_senders[k_rx]] = aux_prx_k
+            # Reserve rx_seq slots symmetrically across ALL ranks so subsequent stages keep identical page-table offsets
+            for k_rx in range(max_in_deg):
+                rx_seq_k = alloc_staging_slot(f"{sop.op_id}__st{st_idx}__rx{k_rx}_seq", 1024)
+                if k_rx < len(my_senders):
+                    rx_seq_slots[my_senders[k_rx]] = tx_seq_slot if (is_stage_sender and is_stage_receiver and len(tx_peers) == 1 and len(rx_peers) == 1) else rx_seq_k
             if not is_stage_sender and not is_stage_receiver:
                 continue
-            st_peer_roff = int(all_tx_offs[rx_peer_rank]) if (0 <= rx_peer_rank < len(all_tx_offs)) else st_rx_roff
             st_skip_own = int(getattr(st_obj, "skip_own_add", 0) or 0) if st_obj is not None else 0
             st_mid = int(TileMonoidOp.OVERWRITE) if (st_role == "all_gather" or st_skip_own == 2) else mid
-            tile_flags = base_tile_flags
-            peer_for_ord = rx_peer_rank if is_stage_receiver else tx_peer_rank
-            local_is_left = (self.rank < peer_for_ord) if is_fwd_scan else (self.rank > peer_for_ord)
-            if st_mid == int(TileMonoidOp.C2_AFFINE_SCAN) and (not local_is_left):
-                # sm120_affine_scan_combine uses local_left to mean outer composition f_local(f_peer(x)) = a_local * b_peer + b_local
-                tile_flags |= int(TileFlags.C2_LOCAL_LEFT)
             st_use_nic = bool(
                 getattr(self, "_nic_rail_handle", None) is not None
                 and (
@@ -612,6 +677,7 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                 n_emit_strips = min(st_strip_cnt, max(1, st_eff_rows)) if (st_strip_cnt > 1 and st_eff_rows >= st_strip_cnt) else 1
                 rows_per_strip = max(1, (st_eff_rows + n_emit_strips - 1) // n_emit_strips)
                 cols_per_strip = max(1, int(cols))
+            need_tx_seq_bump = is_stage_sender and not (is_stage_receiver and len(tx_peers) == 1 and len(rx_peers) == 1)
             for s_i in range(n_emit_strips):
                 if is_col_axis:
                     s_r0, s_rows = 0, st_eff_rows
@@ -622,8 +688,7 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                     elem_bo = s_c0 * elem_b_sm
                     src_bo = st_tx_roff * row_b_sm + elem_bo
                     dst_bo = st_rx_roff * row_b_sm + elem_bo
-                    peer_bo = st_peer_roff * row_b_sm + elem_bo
-                    aux_src_bo = aux_dst_bo = aux_peer_bo = 0
+                    aux_src_bo = aux_dst_bo = 0
                 else:
                     s_r0 = s_i * rows_per_strip
                     s_rows = min(rows_per_strip, max(0, st_eff_rows - s_r0))
@@ -632,54 +697,80 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                         continue
                     src_bo = (st_tx_roff + s_r0) * row_b_sm
                     dst_bo = (st_rx_roff + s_r0) * row_b_sm
-                    peer_bo = (st_peer_roff + s_r0) * row_b_sm
                     aux_src_bo = (st_tx_roff + s_r0) * aux_row_bytes
                     aux_dst_bo = (st_rx_roff + s_r0) * aux_row_bytes
-                    aux_peer_bo = (st_peer_roff + s_r0) * aux_row_bytes
                 s_aux_bytes = max(4, s_rows * max(4, aux_row_bytes))
+                s_aux_in = -1
+                s_aux_out = aux_out_s
                 if st_aux_in_s >= 0:
                     s_aux_in = st_aux_in_s if aux_src_bo == 0 else ensure_slot(f"{sop.op_id}__st{st_idx}_s{s_i}__aux_in", alias_base=st_aux_in_s, alias_off=aux_src_bo, nbytes=s_aux_bytes)
                     s_aux_out = aux_out_s if (aux_out_s < 0 or aux_dst_bo == 0) else ensure_slot(f"{sop.op_id}__st{st_idx}_s{s_i}__aux_out", alias_base=aux_out_s, alias_off=aux_dst_bo, nbytes=s_aux_bytes)
-                    s_aux_ptx = aux_peer_tx_s if aux_dst_bo == 0 else ensure_slot(f"{sop.op_id}__st{st_idx}_s{s_i}__aux_ptx", alias_base=aux_peer_tx_s, alias_off=aux_dst_bo, nbytes=s_aux_bytes)
-                    s_aux_prx = aux_peer_rx_s if aux_peer_bo == 0 else ensure_slot(f"{sop.op_id}__st{st_idx}_s{s_i}__aux_prx", alias_base=aux_peer_rx_s, alias_off=aux_peer_bo, nbytes=s_aux_bytes)
-                    st_pub_in = [st_in_s, -1, -1, seq_slot, -1, s_aux_in]
-                    st_pub_out = [out_s, peer_tx_s, peer_flag_s, s_aux_ptx]
-                    st_fold_in = [-1 if st_is_relay else st_in_s, peer_rx_s, s_aux_in, s_aux_prx, -1, local_flag_s, seq_slot]
-                    st_fold_out = [out_s, s_aux_out] if s_aux_out >= 0 else [out_s]
-                else:
-                    s_aux_in = -1
-                    st_pub_in = [st_in_s, -1, -1, seq_slot]
-                    st_pub_out = [out_s, peer_tx_s, peer_flag_s]
-                    st_fold_in = [-1 if st_is_relay else st_in_s, peer_rx_s, -1, -1, -1, local_flag_s, seq_slot]
-                    st_fold_out = [out_s, aux_out_s] if aux_out_s >= 0 else [out_s]
                 s_lane = ((lane - 1 + s_i) % SM120_GRAPH_MAX_AUX_STREAMS) + 1
                 last_lane = s_lane
                 prev_stage_mask |= 1 << (s_lane - 1)
                 vc_eff = (vc + st_idx * n_emit_strips + s_i) & 0xFF
                 if st_use_nic:
+                    first_rx_p = rx_peers[0] if rx_peers else fallback_peer
+                    local_is_left = (self.rank < first_rx_p) if is_fwd_scan else (self.rank > first_rx_p)
+                    tile_flags = base_tile_flags | (int(TileFlags.C2_LOCAL_LEFT) if (st_mid == int(TileMonoidOp.C2_AFFINE_SCAN) and not local_is_left) else 0)
+                    st_fold_out = [out_s, s_aux_out] if s_aux_out >= 0 else [out_s]
                     if is_stage_sender:
                         descs.append(_make_op_desc(int(Sm120GraphOpKind.NIC_PUBLISH), flags=pack_sm120_tile_fold_op_flags(wire_codec=cid, index_mode=SM120_TILE_IDX_CONTIG, monoid_op=st_mid, vc_id=vc_eff, tile_flags=tile_flags, stream_lane=s_lane, explicit_join=False), in_slots=[st_in_s, s_aux_in] if s_aux_in >= 0 else [st_in_s], out_slots=st_fold_out, u=[s_rows, s_cols, aux_row_bytes, s_i & 1, 0, cid, s_lane]))
                     if is_stage_receiver:
+                        prx_n, _ = rx_peer_slot_map.get(first_rx_p, (-1, -1))
                         if monoid_fold_ksrc is not None:
                             peer_unpacked_s = alloc_staging_slot(f"{sop.op_id}__monoid_peer_unpacked_st{st_idx}_s{s_i}", max(4, s_rows * max(1, s_cols) * elem_b_sm))
-                            descs.append(_make_op_desc(int(Sm120GraphOpKind.NIC_AWAIT_FOLD), flags=pack_sm120_tile_fold_op_flags(wire_codec=cid, index_mode=SM120_TILE_IDX_CONTIG, monoid_op=int(TileMonoidOp.OVERWRITE), vc_id=vc_eff, tile_flags=tile_flags, stream_lane=s_lane, explicit_join=False), in_slots=[-1, peer_rx_s], out_slots=[peer_unpacked_s], u=[s_rows, s_cols, aux_row_bytes, s_i & 1, 0, int(TileMonoidOp.OVERWRITE), s_lane]))
+                            descs.append(_make_op_desc(int(Sm120GraphOpKind.NIC_AWAIT_FOLD), flags=pack_sm120_tile_fold_op_flags(wire_codec=cid, index_mode=SM120_TILE_IDX_CONTIG, monoid_op=int(TileMonoidOp.OVERWRITE), vc_id=vc_eff, tile_flags=tile_flags, stream_lane=s_lane, explicit_join=False), in_slots=[-1, prx_n], out_slots=[peer_unpacked_s], u=[s_rows, s_cols, aux_row_bytes, s_i & 1, 0, int(TileMonoidOp.OVERWRITE), s_lane]))
                             descs.append(self._build_cu_func_op_desc(monoid_fold_ksrc, grid=(max(1, s_rows), 1, 1), args=[0, 0, 0, max(1, s_rows), 1 if local_is_left else 0], in_slot_params=[(st_in_s, 0), (peer_unpacked_s, 1)], out_slot_params=[(out_s, 2)], stream_lane=s_lane))
                         else:
                             descs.append(_make_op_desc(int(Sm120GraphOpKind.NIC_AWAIT_FOLD), flags=pack_sm120_tile_fold_op_flags(wire_codec=cid, index_mode=SM120_TILE_IDX_CONTIG, monoid_op=st_mid, vc_id=vc_eff, tile_flags=tile_flags, stream_lane=s_lane, explicit_join=False), in_slots=[(-1 if st_is_relay else st_in_s), s_aux_in] if s_aux_in >= 0 else ([-1] if st_is_relay else [st_in_s]), out_slots=st_fold_out, u=[s_rows, s_cols, aux_row_bytes, s_i & 1, 0, st_mid, s_lane]))
                 else:
                     if is_stage_sender:
                         pub_aux_bytes = (s_rows * aux_row_bytes) if (s_aux_in >= 0 and aux_row_bytes > 0) else 0
-                        descs.append(_make_op_desc(SM120_GRAPH_OP_TILE_PUBLISH, flags=pack_sm120_tile_publish_op_flags(wire_codec=cid, index_mode=SM120_TILE_IDX_CONTIG, vc_id=vc_eff, tile_flags=tile_flags, stream_lane=s_lane, explicit_join=False), in_slots=st_pub_in, out_slots=st_pub_out, u=[s_rows, s_cols, st_eff_rows, pub_aux_bytes, src_bo, dst_bo, s_lane]))
-                        if not is_stage_receiver:
-                            # Sender-only stage has no local TILE_AWAIT_FOLD to advance dev_seq[vc_eff]; bump it in-stream so graph replays increment 1, 2, ...
-                            descs.append(self._build_cu_func_op_desc(_make_vc_seq_bump_kernel_source(), grid=(1, 1, 1), block=(1, 1, 1), args=[0, 0, int(vc_eff)], in_slot_params=[(seq_slot, 0)], out_slot_params=[(out_s, 1)], stream_lane=s_lane))
+                        for tp_idx, tx_p in enumerate(tx_peers):
+                            ptx_p, pfg_p = tx_peer_slot_map[tx_p]
+                            local_is_left_tx = (self.rank < tx_p) if is_fwd_scan else (self.rank > tx_p)
+                            tflags_tx = base_tile_flags | (int(TileFlags.C2_LOCAL_LEFT) if (st_mid == int(TileMonoidOp.C2_AFFINE_SCAN) and not local_is_left_tx) else 0)
+                            if s_aux_in >= 0:
+                                aptx_base = tx_aux_slot_map[tx_p]
+                                s_aux_ptx = aptx_base if aux_dst_bo == 0 else ensure_slot(f"{sop.op_id}__st{st_idx}_s{s_i}__aux_ptx_r{tx_p}", alias_base=aptx_base, alias_off=aux_dst_bo, nbytes=s_aux_bytes)
+                                pub_in_p = [st_in_s, -1, -1, tx_seq_slot, -1, s_aux_in]
+                                pub_out_p = [out_s if tp_idx == 0 else -1, ptx_p, pfg_p, s_aux_ptx]
+                            else:
+                                pub_in_p = [st_in_s, -1, -1, tx_seq_slot]
+                                pub_out_p = [out_s if tp_idx == 0 else -1, ptx_p, pfg_p]
+                            descs.append(_make_op_desc(SM120_GRAPH_OP_TILE_PUBLISH, flags=pack_sm120_tile_publish_op_flags(wire_codec=cid, index_mode=SM120_TILE_IDX_CONTIG, vc_id=vc_eff, tile_flags=tflags_tx, stream_lane=s_lane, explicit_join=False), in_slots=pub_in_p, out_slots=pub_out_p, u=[s_rows, s_cols, st_eff_rows, pub_aux_bytes, src_bo, dst_bo, s_lane]))
+                        if not is_stage_receiver and s_aux_in >= 0 and s_aux_out >= 0 and s_aux_out != s_aux_in and pub_aux_bytes > 0:
+                            # Copy local auxiliary carrier into rank's own aux output (e.g. rank 0 inclusive prefix scan returns its own gain a)
+                            descs.append(self._build_cu_func_op_desc(_make_copy_bytes_kernel_source(), grid=(max(1, (pub_aux_bytes + 63) // 64), 1, 1), block=(64, 1, 1), args=[0, 0, int(pub_aux_bytes)], in_slot_params=[(s_aux_in, 0)], out_slot_params=[(s_aux_out, 1)], stream_lane=s_lane))
+                        if need_tx_seq_bump:
+                            # Advance tx_seq_slot[vc_eff] once after publishing to all tx_peers so graph replays increment 1, 2, ...
+                            descs.append(self._build_cu_func_op_desc(_make_vc_seq_bump_kernel_source(), grid=(1, 1, 1), block=(1, 1, 1), args=[0, 0, int(vc_eff)], in_slot_params=[(tx_seq_slot, 0)], out_slot_params=[(out_s, 1)], stream_lane=s_lane))
                     if is_stage_receiver:
-                        if monoid_fold_ksrc is not None:
-                            peer_unpacked_s = alloc_staging_slot(f"{sop.op_id}__monoid_peer_unpacked_st{st_idx}_s{s_i}", max(4, s_rows * max(1, s_cols) * elem_b_sm))
-                            descs.append(_make_op_desc(SM120_GRAPH_OP_TILE_AWAIT_FOLD, flags=pack_sm120_tile_fold_op_flags(wire_codec=cid, index_mode=SM120_TILE_IDX_CONTIG, monoid_op=int(TileMonoidOp.OVERWRITE), vc_id=vc_eff, tile_flags=tile_flags, stream_lane=s_lane, explicit_join=False), in_slots=[-1, peer_rx_s, -1, -1, -1, local_flag_s, seq_slot], out_slots=[peer_unpacked_s], u=[s_rows, s_cols, src_bo, dst_bo, peer_bo, int(TileMonoidOp.OVERWRITE), s_lane]))
-                            descs.append(self._build_cu_func_op_desc(monoid_fold_ksrc, grid=(max(1, s_rows), 1, 1), args=[0, 0, 0, max(1, s_rows), 1 if local_is_left else 0], in_slot_params=[(st_in_s, 0), (peer_unpacked_s, 1)], out_slot_params=[(out_s, 2)], stream_lane=s_lane))
-                        else:
-                            descs.append(_make_op_desc(SM120_GRAPH_OP_TILE_AWAIT_FOLD, flags=pack_sm120_tile_fold_op_flags(wire_codec=cid, index_mode=SM120_TILE_IDX_CONTIG, monoid_op=st_mid, vc_id=vc_eff, tile_flags=tile_flags, stream_lane=s_lane, explicit_join=False), in_slots=st_fold_in, out_slots=st_fold_out, u=[s_rows, s_cols, src_bo, dst_bo, peer_bo, st_mid, s_lane]))
+                        for rp_idx, rx_p in enumerate(rx_peers):
+                            prx_p, lfg_p = rx_peer_slot_map[rx_p]
+                            rseq_p = rx_seq_slots[rx_p]
+                            st_peer_roff_p = int(all_tx_offs[rx_p]) if (0 <= rx_p < len(all_tx_offs)) else st_rx_roff
+                            peer_bo = (st_peer_roff_p * row_b_sm + elem_bo) if is_col_axis else ((st_peer_roff_p + s_r0) * row_b_sm)
+                            aux_peer_bo = 0 if is_col_axis else ((st_peer_roff_p + s_r0) * aux_row_bytes)
+                            local_is_left_rx = (self.rank < rx_p) if is_fwd_scan else (self.rank > rx_p)
+                            tflags_rx = base_tile_flags | (int(TileFlags.C2_LOCAL_LEFT) if (st_mid == int(TileMonoidOp.C2_AFFINE_SCAN) and not local_is_left_rx) else 0)
+                            cur_fold_in_s = st_in_s if rp_idx == 0 else out_s
+                            cur_fold_aux_in = s_aux_in if (rp_idx == 0 or s_aux_out < 0) else s_aux_out
+                            if monoid_fold_ksrc is not None:
+                                peer_unpacked_s = alloc_staging_slot(f"{sop.op_id}__monoid_peer_unpacked_st{st_idx}_s{s_i}_p{rx_p}", max(4, s_rows * max(1, s_cols) * elem_b_sm))
+                                descs.append(_make_op_desc(SM120_GRAPH_OP_TILE_AWAIT_FOLD, flags=pack_sm120_tile_fold_op_flags(wire_codec=cid, index_mode=SM120_TILE_IDX_CONTIG, monoid_op=int(TileMonoidOp.OVERWRITE), vc_id=vc_eff, tile_flags=tflags_rx, stream_lane=s_lane, explicit_join=False), in_slots=[-1, prx_p, -1, -1, -1, lfg_p, rseq_p], out_slots=[peer_unpacked_s], u=[s_rows, s_cols, src_bo, dst_bo, peer_bo, int(TileMonoidOp.OVERWRITE), s_lane]))
+                                descs.append(self._build_cu_func_op_desc(monoid_fold_ksrc, grid=(max(1, s_rows), 1, 1), args=[0, 0, 0, max(1, s_rows), 1 if local_is_left_rx else 0], in_slot_params=[(cur_fold_in_s, 0), (peer_unpacked_s, 1)], out_slot_params=[(out_s, 2)], stream_lane=s_lane))
+                            else:
+                                if cur_fold_aux_in >= 0:
+                                    aprx_base = rx_aux_slot_map[rx_p]
+                                    s_aux_prx = aprx_base if aux_peer_bo == 0 else ensure_slot(f"{sop.op_id}__st{st_idx}_s{s_i}__aux_prx_r{rx_p}", alias_base=aprx_base, alias_off=aux_peer_bo, nbytes=s_aux_bytes)
+                                    fold_in_p = [-1 if (st_is_relay and rp_idx == 0) else cur_fold_in_s, prx_p, cur_fold_aux_in, s_aux_prx, -1, lfg_p, rseq_p]
+                                    fold_out_p = [out_s, s_aux_out] if s_aux_out >= 0 else [out_s]
+                                else:
+                                    fold_in_p = [-1 if (st_is_relay and rp_idx == 0) else cur_fold_in_s, prx_p, -1, -1, -1, lfg_p, rseq_p]
+                                    fold_out_p = [out_s, aux_out_s] if aux_out_s >= 0 else [out_s]
+                                descs.append(_make_op_desc(SM120_GRAPH_OP_TILE_AWAIT_FOLD, flags=pack_sm120_tile_fold_op_flags(wire_codec=cid, index_mode=SM120_TILE_IDX_CONTIG, monoid_op=st_mid, vc_id=vc_eff, tile_flags=tflags_rx, stream_lane=s_lane, explicit_join=False), in_slots=fold_in_p, out_slots=fold_out_p, u=[s_rows, s_cols, src_bo, dst_bo, peer_bo, st_mid, s_lane]))
         active_lanes[out_s] = op_lane[str(sop.op_id)] = last_lane
         colls.append(SM120CollectiveBinding(first_desc_idx, tx_kind, int(getattr(tx, "alg_class", getattr(getattr(tx, "alg_op", None), "alg_class", 0)) or 0), int(getattr(tx, "red_op", getattr(getattr(tx, "alg_op", None), "red_op", 0)) or 0), wc, "sm120_nic_rail_publish" if use_nic else "sm120_tile_publish", "sm120_nic_rail_await_fold" if use_nic else "sm120_tile_await_fold", in_s, out_s, eff_rows, cols, strip_cnt, float(getattr(cex, "est_us", getattr(tx, "est_comm_us", 0.0)) or 0.0), collective_schedule=stages, wire_codec_id=cid, monoid_op_id=mid, transfer_edge=tx, strip_axis=st_axis, chain_stages=ch_pairs, self_sync_prev=self_sync, epilogue_fusion=epilogue_fusion, rank_shard_bytes=r_shard_bytes, rank_row_offsets=r_row_offsets, rank_row_counts=r_row_counts, is_relay_switch=is_relay_switch, monoid_fold_kernel=monoid_fold_ksrc, combine_ir=combine_ir))
 
@@ -742,22 +833,26 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
             slot_bytes[self._shared_pt_slot] = off + sz
             return _ensure_slot(name, alias_base=self._shared_pt_slot, alias_off=off, nbytes=sz)
 
-        def _alloc_peer_ipc_pair(tag: str, nbytes: int, tx_peer: int, rx_peer: int) -> tuple[int, int, int, int]:
-            # Reserve symmetric (rx_off, flag_off) inside __sm120_page_table__ so rank u's TX into
-            # __sm120_peer_ipc_r{v}__ + rx_off lands directly in rank v's __sm120_page_table__ + rx_off!
+        def _alloc_peer_ipc_slot(tag: str, nbytes: int, tx_peers_for_slot: Sequence[int], rx_peer: int) -> tuple[dict[int, tuple[int, int]], int, int]:
+            # Reserve ONE symmetric (rx_off, flag_off) inside __sm120_page_table__ across ALL ranks,
+            # binding every tx_peer in tx_peers_for_slot to its own __sm120_peer_ipc_r{p}__ at the EXACT same offsets!
             sz = max(64, align_up(int(nbytes)))
             flag_sz = 1024  # 256 VCs * sizeof(uint32_t)
             rx_off = align_up(slot_bytes[self._shared_pt_slot])
             flag_off = align_up(rx_off + sz)
             slot_bytes[self._shared_pt_slot] = flag_off + flag_sz
-            tx_base = self._peer_ipc_io_slots.get(int(tx_peer), self._shared_pt_slot)
-            if tx_base in self._peer_ipc_io_slots.values():
-                slot_bytes[tx_base] = max(slot_bytes[tx_base], flag_off + flag_sz)
-            ptx = _ensure_slot(f"{tag}__peer_tx_r{int(tx_peer)}", alias_base=tx_base, alias_off=rx_off, nbytes=sz)
+            tx_map: dict[int, tuple[int, int]] = {}
+            for tp in tx_peers_for_slot:
+                tp_i = int(tp)
+                tx_base = self._peer_ipc_io_slots.get(tp_i, self._shared_pt_slot)
+                if tx_base in self._peer_ipc_io_slots.values():
+                    slot_bytes[tx_base] = max(slot_bytes[tx_base], flag_off + flag_sz)
+                ptx = _ensure_slot(f"{tag}__peer_tx_r{tp_i}", alias_base=tx_base, alias_off=rx_off, nbytes=sz)
+                pfg = _ensure_slot(f"{tag}__peer_flag_r{tp_i}", alias_base=tx_base, alias_off=flag_off, nbytes=flag_sz)
+                tx_map[tp_i] = (ptx, pfg)
             prx = _ensure_slot(f"{tag}__peer_rx_r{int(rx_peer)}", alias_base=self._shared_pt_slot, alias_off=rx_off, nbytes=sz)
-            pfg = _ensure_slot(f"{tag}__peer_flag_r{int(tx_peer)}", alias_base=tx_base, alias_off=flag_off, nbytes=flag_sz)
             lfg = _ensure_slot(f"{tag}__local_flag_r{int(rx_peer)}", alias_base=self._shared_pt_slot, alias_off=flag_off, nbytes=flag_sz)
-            return ptx, prx, pfg, lfg
+            return tx_map, prx, lfg
 
         def _pt_alias(nm: str) -> tuple[int, int]:
             return (self._shared_pt_slot, int(pt_off[nm])) if (self._shared_pt_slot >= 0 and nm in pt_off) else (-1, 0)
@@ -840,7 +935,7 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                     ind_slot, pred_slot, rag_slot = _ensure_slot(ind.indirect_edge), (_ensure_slot(ind.predicate_edge) if ind.predicate_edge else -1), (_ensure_slot(ind.ragged_offsets_edge) if ind.ragged_offsets_edge else -1)
 
                 if tx is not None:
-                    self._emit_transfer_op(sop, op_idx, tx, solved, receipt, _ensure_slot, _alloc_pt_staging_slot, _alloc_peer_ipc_pair, active_lanes, op_lane, join_mask, _emit_join, descs, colls, op_plan=op_plan, epilogue_fusion=sched.crossing_fusions.get(str(sop.op_id)))
+                    self._emit_transfer_op(sop, op_idx, tx, solved, receipt, _ensure_slot, _alloc_pt_staging_slot, _alloc_peer_ipc_slot, active_lanes, op_lane, join_mask, _emit_join, descs, colls, op_plan=op_plan, epilogue_fusion=sched.crossing_fusions.get(str(sop.op_id)))
                     continue
 
                 op_lane[str(sop.op_id)] = dst_lane

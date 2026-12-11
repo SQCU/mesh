@@ -50,7 +50,27 @@ _UNARY_COMMUTE_RULES: dict[tuple[str, str], tuple[tuple[str, str], ...]] = {
     **{(q, "gather"): (("quant_gather_layout", "egraph:commute_quant_gather"),) for q in ("quant", "quant_nvfp4")},
     **{(d, q): (("quant_gather_layout", "egraph:uncommute_quant_ep_dispatch" if d == "ep_dispatch" else "egraph:uncommute_quant_gather"),) for d in ("ep_dispatch", "gather") for q in ("quant", "quant_nvfp4")},
 }
-_COLL_KIND_ALIASES: dict[str, str] = {k: v[0] for k, v in _COLLECTIVE_ALIASES.items()}
+_COLL_KIND_ALIASES: dict[str, str] = {
+    **{k: v[0] for k, v in _COLLECTIVE_ALIASES.items()},
+    "matrix_scan": "matrix_scan",
+    "c2_matrix_scan": "matrix_scan",
+    "affine_scan": "affine_scan",
+    "c2_affine_scan": "affine_scan",
+    "affine_scan_fwd": "affine_scan_fwd",
+    "affine_scan_rev": "affine_scan_rev",
+    "prefix_scan": "prefix_scan",
+    "c2_scan": "prefix_scan",
+    "c2_prefix_scan": "prefix_scan",
+    "suffix_scan": "suffix_scan",
+    "online_softmax": "online_softmax",
+    "c1_online_softmax": "online_softmax",
+    "online_softmax_cp": "online_softmax_cp",
+    "hier_softmax_reduce": "online_softmax",
+    "online_lse": "online_lse",
+    "c1_online_lse": "online_lse",
+    "welford": "welford",
+    "c1_welford": "welford",
+}
 
 
 def certificate_for_witnesses(witnesses: Sequence[EquivalenceWitness]) -> ErrorCertificate:
@@ -785,8 +805,20 @@ def mesh_ir_to_egraph(
             elif op_cir is not None:
                 from .algebra import SUM_COMBINE_IR, classify_monoid_algebra
                 mk = "c0_add" if op_cir == SUM_COMBINE_IR else f"custom_{classify_monoid_algebra(op_cir).alg_class}"
-            else:
+            elif ck in ("online_softmax", "online_softmax_cp"):
+                mk = "online_softmax"
+            elif ck == "online_lse":
+                mk = "online_lse"
+            elif ck == "welford":
+                mk = "welford"
+            elif ck in ("affine_scan", "affine_scan_fwd", "affine_scan_rev", "prefix_scan", "suffix_scan"):
+                mk = "affine_scan"
+            elif ck == "matrix_scan":
+                mk = "matrix_scan"
+            elif ck in ("all_reduce", "reduce_scatter"):
                 mk = "c0_add"
+            else:
+                mk = "overwrite"
             if raw_ck == "ep_dispatch" or op_kind_s == "ep_dispatch":
                 en_op = "ep_dispatch"
             elif ck == "all_reduce" and mk in ("c0_add", "c0_sum", "sum", "add"):
@@ -1022,20 +1054,42 @@ def extracted_expr_to_mesh_ir(
             ni = out_to_node_idx.get(base_out)
             if ni is not None and 0 <= ni < len(new_nodes):
                 p_nd = new_nodes[ni]
-                cur_outs = list(getattr(p_nd, "outputs", ()) or ())
-                if oi < len(cur_outs) and cur_outs[oi] is not None and (target_out is None or cur_outs[oi] == target_out):
-                    out_nm_p = str(cur_outs[oi])
-                else:
-                    out_nm_p = _fresh(f"proj{oi}", target_out=target_out)
-                    while len(cur_outs) <= oi:
-                        cur_outs.append(None)
-                    cur_outs[oi] = out_nm_p
-                    p_nd.outputs = cur_outs
                 orig_p = orig_by_out.get(target_out) if target_out else None
                 if orig_p is None:
                     orig_p = orig_by_out.get(base_out)
                 if orig_p is None and expr.children[0].eclass_id in orig_by_eclass and orig_by_eclass[expr.children[0].eclass_id]:
                     orig_p = orig_by_eclass[expr.children[0].eclass_id][0]
+                cur_outs = list(getattr(p_nd, "outputs", ()) or ())
+                prev_nm: str | None = str(cur_outs[oi]) if (oi < len(cur_outs) and cur_outs[oi] is not None) else None
+                if prev_nm is not None and (target_out is None or prev_nm == target_out):
+                    out_nm_p = prev_nm
+                else:
+                    pref_target = target_out
+                    if pref_target is None and orig_p is not None and oi < len(orig_p.outputs) and orig_p.outputs[oi] in roots_map:
+                        pref_target = str(orig_p.outputs[oi])
+                    out_nm_p = _fresh(f"proj{oi}", target_out=pref_target)
+                    while len(cur_outs) <= oi:
+                        cur_outs.append(None)
+                    cur_outs[oi] = out_nm_p
+                    p_nd.outputs = cur_outs
+                    if prev_nm is not None and prev_nm != out_nm_p:
+                        # Rewrite any already-emitted consumers that bound the earlier temporary projection name
+                        for c_nd in new_nodes:
+                            c_inps = list(getattr(c_nd, "inputs", ()) or ())
+                            if prev_nm in c_inps:
+                                c_nd.inputs = [out_nm_p if x == prev_nm else x for x in c_inps]
+                            c_eff = getattr(c_nd, "effects", None)
+                            if c_eff is not None and is_dataclass(c_eff) and not isinstance(c_eff, type):
+                                r_t = tuple(out_nm_p if x == prev_nm else x for x in (getattr(c_eff, "reads", ()) or ()))
+                                w_t = tuple(out_nm_p if x == prev_nm else x for x in (getattr(c_eff, "writes", ()) or ()))
+                                m_t = tuple(out_nm_p if x == prev_nm else x for x in (getattr(c_eff, "mutates", ()) or ()))
+                                if r_t != c_eff.reads or w_t != c_eff.writes or m_t != c_eff.mutates:
+                                    c_nd.effects = replace(c_eff, reads=r_t, writes=w_t, mutates=m_t)
+                        if prev_nm in new_values and out_nm_p not in new_values:
+                            new_values[out_nm_p] = replace(new_values.pop(prev_nm), name=out_nm_p)
+                        else:
+                            new_values.pop(prev_nm, None)
+                        out_to_node_idx.pop(prev_nm, None)
                 ref_p = orig_values.get(target_out) if (target_out and target_out in orig_values) else (
                     orig_values.get(orig_p.outputs[oi]) if (orig_p is not None and oi < len(orig_p.outputs) and orig_p.outputs[oi] in orig_values) else _val_template(base_out)
                 )
@@ -1045,7 +1099,8 @@ def extracted_expr_to_mesh_ir(
                 non_none_outs = tuple(str(o) for o in p_nd.outputs if o is not None)
                 p_eff = getattr(p_nd, "effects", None)
                 if p_eff is not None and is_dataclass(p_eff) and not isinstance(p_eff, type):
-                    p_nd.effects = replace(p_eff, writes=tuple(dict.fromkeys((*tuple(p_eff.writes), *non_none_outs))))
+                    cleaned_w = tuple(dict.fromkeys((*(w for w in p_eff.writes if w != prev_nm), *non_none_outs)))
+                    p_nd.effects = replace(p_eff, writes=cleaned_w)
                 out_to_node_idx[out_nm_p] = ni
                 memo[mkey_p] = out_nm_p
                 return out_nm_p
@@ -1270,6 +1325,8 @@ def extracted_expr_to_mesh_ir(
                     rel_attrs["rope_angle_rad"] = float(rel_angle_rad)
                 if rel_pos is not None:
                     rel_attrs["rope_pos"] = int(rel_pos)
+                if "rope_base" in pd:
+                    rel_attrs["rope_base"] = float(pd["rope_base"])
                 if "q_theta_id" in pd:
                     rel_attrs["q_theta_id"] = pd["q_theta_id"]
                 if "k_theta_id" in pd:
@@ -1305,6 +1362,8 @@ def extracted_expr_to_mesh_ir(
                 dot_attrs["rel_angle_rad"] = float(rel_angle_rad)
             if rel_pos is not None:
                 dot_attrs["rel_pos"] = int(rel_pos)
+            if "rope_base" in pd:
+                dot_attrs["rope_base"] = float(pd["rope_base"])
             new_nodes.append(
                 nir.IRNode(
                     kind=nir.MG_OP_LINEAR,

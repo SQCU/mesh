@@ -1904,10 +1904,13 @@ def test_codex_round2_counterexamples_04() -> None:
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
             f0 = ex.submit(lambda: cg_c2_2s_r0(b0_t, a0_t))
             f1 = ex.submit(lambda: cg_c2_2s_r1(b1_t, a1_t))
-            _ = f0.result()
+            bo0_out, ao0_out = f0.result()
             bo1_out, ao1_out = f1.result()
         with allow_compiler_frontend("test_04_r7_live_2gpu_chk"):
             torch.cuda.synchronize(d0); torch.cuda.synchronize(d1)
+            # Verify rank 0 inclusive prefix returns its own (b0, a0) across BOTH strips (L29e)!
+            assert float((ao0_out.cpu() - a0_t.cpu()).abs().max()) < 1e-5, f"Rank 0 inclusive prefix aux mismatch: {ao0_out.cpu().flatten().tolist()}"
+            assert float((bo0_out.cpu().float() - b0_t.cpu().float()).abs().max()) < 1e-2, "Rank 0 inclusive prefix payload mismatch"
             exp_ao = a0_t.cpu() * a1_t.cpu()
             exp_bo = a1_t.cpu() * b0_t.cpu().float() + b1_t.cpu().float()
             assert float((ao1_out.cpu() - exp_ao).abs().max()) < 1e-4, f"2-strip aux mismatch: got {ao1_out.cpu().flatten().tolist()} vs {exp_ao.flatten().tolist()}"
@@ -1944,3 +1947,58 @@ def test_codex_round2_counterexamples_04() -> None:
                 torch.cuda.synchronize(d0); torch.cuda.synchronize(d1)
                 assert float((y_r1.cpu().float() - rep_val).abs().max()) < 1e-2, f"Broadcast replay expected {rep_val}, got {float(y_r1.cpu().float().mean())}"
         cb2_r0.close(); cb2_r1.close()
+
+    # --- Codex Round-8 counterexample probes ---
+    # (L17h) Extracting g_proj_ds with roots {y, w, z} wires softcap `w` directly to `z` with ZERO orphaned temps
+    _, ext_pd_z, _ = eg_pd.extract_with_model(ve_pd["z"], cm_pd)
+    g_pd3 = extracted_expr_to_mesh_ir({"y": ext_pd_y, "w": ext_pd_w, "z": ext_pd_z}, g_proj_ds, node_map=nm_pd, world_size=2)
+    tx_pd3 = [n for n in g_pd3.nodes if isinstance(n.op, TransferOp)]
+    sc_pd3 = [n for n in g_pd3.nodes if isinstance(n.op, PointwiseOp)]
+    assert len(tx_pd3) == 1 and list(tx_pd3[0].outputs) == ["y", "z"]
+    assert len(sc_pd3) == 1 and list(sc_pd3[0].inputs) == ["z"] and sc_pd3[0].effects.reads == ("z",)
+
+    # (L21g) Same rope_base=100.0 & theta_id at pos=1 vs pos=3 emits relative RoPE with rope_pos=-2 AND rope_base=100.0
+    g_same_base = MeshIRGraph(
+        values={nm: IRValue(nm, (1, 4), 2, 16, buf_kind=1) for nm in ("q", "k", "rq", "rk")} | {"s": IRValue("s", (1, 1), 2, 4, buf_kind=1)},
+        nodes=[
+            IRNode(kind=MG_OP_HEAD_NORM_ROPE, mg_dtype=2, inputs=["q"], outputs=["rq"], u=[1, 4, 0, 0, 0, 0, 0, 0], attrs={"node_id": "rq_sb", "rope_pos": 1, "rope_base": 100.0, "theta_id": "b100"}, op=FrameCastOp(src_basis="id", dst_basis="rope")),
+            IRNode(kind=MG_OP_HEAD_NORM_ROPE, mg_dtype=2, inputs=["k"], outputs=["rk"], u=[1, 4, 0, 0, 0, 0, 0, 0], attrs={"node_id": "rk_sb", "rope_pos": 3, "rope_base": 100.0, "theta_id": "b100"}, op=FrameCastOp(src_basis="id", dst_basis="rope")),
+            IRNode(kind=MG_OP_LINEAR, mg_dtype=2, inputs=["rq", "rk"], outputs=["s"], u=[1, 1, 4, 0, 0, 0, 0, 0], attrs={"node_id": "dk_sb", "op": "dot_qk"}, op=ContractOp()),
+        ],
+    )
+    rep_sb = canonicalize_graph_via_egraph(g_same_base, node=M5_MAX_NODE, cost_model=FabricCodecCostModel(default_world_size=1, node_arch=M5_MAX_NODE))
+    rel_ropes = [n for n in rep_sb.graph.nodes if isinstance(n.op, FrameCastOp) and n.attrs.get("rope_relative")]
+    assert len(rel_ropes) == 1 and int(rel_ropes[0].attrs.get("rope_pos", 0)) == -2 and float(rel_ropes[0].attrs.get("rope_base", 0.0)) == 100.0
+
+    # (L22g) matrix_scan TransferOp lifts to 'matrix_scan' (not 'p2p') and responds to DmaDriverCaps
+    g_ms_cost = MeshIRGraph(
+        values={"x": IRValue("x", (16, 64), 2, 4096, buf_kind=1), "y": IRValue("y", (16, 64), 2, 4096, buf_kind=1)},
+        nodes=[IRNode(kind=MG_OP_ALLREDUCE, mg_dtype=2, inputs=["x"], outputs=["y"], u=[1024, 0, 0, 0, 0, 0, 0, 0], attrs={"node_id": "ms_c", "collective_kind": "matrix_scan", "world_size": 2}, op=TransferOp(collective_kind="matrix_scan", combine=MATRIX_SCAN_COMBINE_IR))],
+    )
+    rep_ms_c = canonicalize_graph_via_egraph(g_ms_cost, node=M5_MAX_NODE, transport_profile=tp_prof, dma_caps=DmaDriverCaps(doorbell_alpha_us=50.0, page_bytes=4096))
+    assert rep_ms_c.extracted_root_ops[0][1] == "matrix_scan"
+
+    # (L27g) affine_scan_fwd TransferOp without explicit combine/monoid_kind infers monoid_kind="affine_scan" (not "c0_add")
+    g_af_inf = MeshIRGraph(
+        values={"x": IRValue("x", (8, 64), 0, 1024, buf_kind=1), "y": IRValue("y", (8, 64), 0, 1024, buf_kind=1)},
+        nodes=[IRNode(kind=MG_OP_ALLREDUCE, mg_dtype=0, inputs=["x"], outputs=["y"], u=[512, 0, 0, 0, 0, 0, 0, 0], attrs={"node_id": "af_inf", "collective_kind": "affine_scan_fwd", "world_size": 2}, op=TransferOp(collective_kind="affine_scan_fwd"))],
+    )
+    eg_ai, ve_ai, nm_ai = mesh_ir_to_egraph(g_af_inf)
+    _, ext_ai, _ = eg_ai.extract_with_model(ve_ai["y"], FabricCodecCostModel(default_world_size=2, node_arch=M5_MAX_NODE))
+    g_ai_out = extracted_expr_to_mesh_ir(ext_ai, g_af_inf, root_outputs=("y",), node_map=nm_ai, world_size=2)
+    assert g_ai_out.nodes[0].attrs.get("monoid_kind") == "affine_scan"
+    tp_ai = lift_transfer_to_tile_ir(str(g_ai_out.nodes[0].attrs["collective_kind"]), 8, 64, 2, monoid_kind=str(g_ai_out.nodes[0].attrs["monoid_kind"]))
+    assert tp_ai.monoid.combine_kind == "affine_scan"
+
+    # (L30e) Flat 4-rank 8x64 broadcast (0->1, 0->2, 0->3) emits 3 TILE_PUBLISH ops targeting ranks 1, 2, 3 + 1 seq bump
+    g_bc4_flat = MeshIRGraph(
+        values={"x": IRValue("x", (8, 64), 0, 8 * 64 * 2, buf_kind=1), "y": IRValue("y", (8, 64), 0, 8 * 64 * 2, buf_kind=1)},
+        nodes=[IRNode(kind=MG_OP_ALLREDUCE, mg_dtype=0, inputs=["x"], outputs=["y"], u=[8, 64, 0, 0, 0, 0, 0, 0], attrs={"node_id": "bc4f", "collective_kind": "broadcast", "root_rank": 0, "wire_codec": "bf16"}, op=TransferOp(collective_kind="broadcast"))],
+    )
+    solved_bc4f = compile_to_solved_tile_graph(g_bc4_flat, SM120_NODE, input_names=["x"], output_names=["y"], fabric=fab4_bc, world_size=4, rank=0, participants=parts4)
+    cg_bc4f = CompiledSM120MeshGraph(solved_bc4f, node=SM120_NODE, world_size=4, rank=0)
+    pub_bc4f = [d for d in cg_bc4f.op_descs if int(d.op_kind) == SM120_GRAPH_OP_TILE_PUBLISH]
+    assert len(pub_bc4f) == 3, f"Flat 4-rank broadcast root must publish to all 3 peers, got {len(pub_bc4f)}"
+    pub_targets = {cg_bc4f.slot_names[int(d.out_slots[1])] for d in pub_bc4f}
+    assert all(any(f"peer_tx_r{p}" in nm for nm in pub_targets) for p in (1, 2, 3)), f"Missing peer targets in {pub_targets}"
+    assert sum(1 for e in cg_bc4f._cu_func_entries if getattr(e, "kernel_name", "") == "sm120_vc_seq_bump") == 1
