@@ -2549,6 +2549,23 @@ def _infer_solved_op_scratch_specs(op_step: int, sop: SolvedTileOp, edge_shape: 
     )
 
 
+def _op_all_read_edges(op: SolvedTileOp, valid_edges: Mapping[str, Any]) -> tuple[str, ...]:
+    """Return every edge read by ``op`` (primary ``in_edges`` plus activation sidebands and epilogue inputs)."""
+    op_ad = dict(op.attrs)
+    out: list[str] = list(op.in_edges)
+    for k in ("act_scale_edge", "act_hi_edge"):
+        e = op_ad.get(k)
+        if isinstance(e, str) and e in valid_edges and e not in out:
+            out.append(e)
+    for _r, e in (op_ad.get("act_sideband_edges") or ()):
+        if isinstance(e, str) and e in valid_edges and e not in out:
+            out.append(e)
+    for e in (op_ad.get("epilogue_in_edges") or ()):
+        if isinstance(e, str) and e in valid_edges and e not in out:
+            out.append(e)
+    return tuple(out)
+
+
 def lower_split_reduction_to_solved_ops(
     sop: SolvedTileOp,
     *,
@@ -2599,16 +2616,18 @@ def lower_split_reduction_to_solved_ops(
 
     orig_attrs = dict(sop.attrs)
     _ep_keys = ("has_bias", "has_accum", "act", "activation", "act_kind", "epilogue", "epilogue_ops", "epilogue_op_kinds", "direct_ring_publish", "publish_mode", "publish")
+    _act_sb_keys = ("act_sideband_edges", "act_scale_edge", "act_hi_edge")
     s1_attrs = {k: v for k, v in orig_attrs.items() if k not in _ep_keys}
     s1_attrs.update({
         "split_stage": 1,
         "split_factor": ns,
         "split_parent_op_id": sop.op_id,
         "split_partial_edge_map": tuple(purpose_map.items()),
+        "split_final_out_edges": tuple(sop.out_edges),
         "split_plan": sp_plan,
         "epilogue_in_edges": ep_in_edges if is_c2_scan else (),
     })
-    s2_attrs = dict(orig_attrs)
+    s2_attrs = {k: v for k, v in orig_attrs.items() if (is_c2_scan or k not in _act_sb_keys)}
     s2_attrs.update({
         "split_stage": 2,
         "split_factor": ns,
@@ -2705,13 +2724,24 @@ def expand_split_reductions_in_solved_graph(solved: SolvedTileGraph) -> SolvedTi
     fw_step: dict[str, int] = {}
     lr_step: dict[str, int] = {}
     use_steps_m: dict[str, set[int]] = {}
+    hb_edges: list[tuple[int, int]] = []
+    last_by_stream: dict[int, int] = {}
+    exp_tx_rr = 0
+    ws_s = max(1, int(getattr(solved, "world_size", 1) or 1))
     for step_i, op in enumerate(new_ops):
+        sid, exp_tx_rr = _assign_op_stream_id(op, ws_s, exp_tx_rr)
+        if sid in last_by_stream:
+            hb_edges.append((last_by_stream[sid], step_i))
+        last_by_stream[sid] = step_i
+        for ie in _op_all_read_edges(op, new_edges):
+            lr_step[ie] = max(lr_step.get(ie, step_i), step_i)
+            use_steps_m.setdefault(ie, set()).add(step_i)
+            if (p_step := fw_step.get(ie)) is not None and p_step != step_i:
+                hb_edges.append((p_step, step_i))
         for oe in op.out_edges:
             fw_step.setdefault(oe, step_i)
             lr_step[oe] = max(lr_step.get(oe, step_i), step_i)
-        for ie in op.in_edges:
-            lr_step[ie] = max(lr_step.get(ie, step_i), step_i)
-            use_steps_m.setdefault(ie, set()).add(step_i)
+    dag_hb = build_happens_before_closure(len(new_ops), hb_edges) if len(last_by_stream) > 1 else None
     in_set, out_set, w_set = set(solved.input_edges), set(solved.output_edges), set(solved.weight_edges)
     pers_set = {e for p in solved.persistent_state_ports for e in (p.in_edge, p.out_edge, p.step_cursor_edge) if e is not None}
     new_sc: list[OpScratchSpec] = []
@@ -2729,6 +2759,7 @@ def expand_split_reductions_in_solved_graph(solved: SolvedTileGraph) -> SolvedTi
     lt_all = tuple(new_lt) + scratch_specs_to_lifetimes(new_sc)
     pt_plan = pack_cooperative_page_table(
         (ProgramPageTableEntry("main", 0, lt_all, solved.slab_lifetimes, solved.persistent_state_ports),),
+        happens_before=dag_hb,
         strict_budget=False,
     )
     main_offs = pt_plan.program_buffer_offsets.get("main", {})
@@ -2807,12 +2838,12 @@ def _expand_split_ops_before_packing(
     final_ops[:] = expanded
     fw_step.clear(); lr_step.clear(); use_steps_map.clear(); lifetimes.clear()
     for si, op in enumerate(final_ops):
+        for ie in _op_all_read_edges(op, estate):
+            lr_step[ie] = max(lr_step.get(ie, si), si)
+            use_steps_map.setdefault(ie, set()).add(si)
         for oe in op.out_edges:
             fw_step.setdefault(oe, si)
             lr_step[oe] = max(lr_step.get(oe, si), si)
-        for ie in op.in_edges:
-            lr_step[ie] = max(lr_step.get(ie, si), si)
-            use_steps_map.setdefault(ie, set()).add(si)
     for nm in ref_order:
         if nm not in in_set and nm not in out_set and nm not in w_set and nm not in pers_set:
             ds = fw_step.get(nm, 0)
@@ -5005,7 +5036,18 @@ def compile_to_solved_tile_graph(
         final_ops, ref_order, seen_ref, eshape, eelems, estate, enbytes, eprod, eprod_us,
         fw_step, lr_step, use_steps_map, in_set, out_set, w_set, pers_set, lifetimes,
     ):
-        dag_hb = None
+        hb_exp: list[tuple[int, int]] = []
+        lbs_exp: dict[int, int] = {}
+        exp_tx_rr = 0
+        for si, op in enumerate(final_ops):
+            sid, exp_tx_rr = _assign_op_stream_id(op, world_size, exp_tx_rr)
+            if sid in lbs_exp:
+                hb_exp.append((lbs_exp[sid], si))
+            lbs_exp[sid] = si
+            for ein in _op_all_read_edges(op, estate):
+                if (p_step := fw_step.get(ein)) is not None and p_step != si:
+                    hb_exp.append((p_step, si))
+        dag_hb = build_happens_before_closure(len(final_ops), hb_exp) if len(lbs_exp) > 1 else None
         all_sc, all_lt, all_slabs, pt_plan = _pack_page_table_with_workspaces(strict_budget=False)
     main_offs, ckpt_set, final_edges = pt_plan.program_buffer_offsets.get("main", {}), set(pt_plan.remat_checkpoints), {}
     sc_off = {sp.scratch_id: int(main_offs[sp.scratch_id]) for sp in all_sc if sp.scratch_id in main_offs}

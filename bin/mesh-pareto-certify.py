@@ -1712,8 +1712,15 @@ def _certify_single_program(
         hw_util_frac = (float(realized_w) / float(req_w)) if req_w > 1 else 1.0
         solved_edge_bytes = 0.0
         solved_edge_elems = 0.0
+        split_partial_edges: set[str] = set()
+        for sop in (getattr(compute_solved, "ops", None) or ()):
+            sop_a = dict(getattr(sop, "attrs", ()) or ())
+            if int(sop_a.get("split_stage", 0) or 0) == 1:
+                for _pk, pname in (sop_a.get("split_partial_edge_map") or ()):
+                    if isinstance(pname, str) and pname:
+                        split_partial_edges.add(pname)
         for ename, edge in (getattr(compute_solved, "edges", None) or {}).items():
-            if ename in params_cpu:
+            if ename in params_cpu or ename in split_partial_edges:
                 continue
             ne = float(getattr(edge, "num_elems", 0) or 0)
             nb = float(getattr(edge, "nbytes", 0) or 0)

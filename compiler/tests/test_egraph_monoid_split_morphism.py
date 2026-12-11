@@ -940,3 +940,96 @@ def test_monoid_associativity_all_8_monoids_air_and_sm120_live_gpu_04_l37() -> N
                 for d, (a, b) in enumerate(zip(g_fin_v, ref_v)):
                     tol = 1e-3 * max(1.0, abs(b))
                     assert abs(a - b) <= tol, f"[{backend_tag}] {mname} row {r} d={d} vec mismatch: gpu={a} vs unsplit={b}"
+
+
+def test_split_k_sideband_non_aliasing_and_fwht64_chain_absorption_04_l35() -> None:
+    """Verify Split-K stage expansion preserves activation sideband non-aliasing and output FWHT64 weight absorption."""
+    from mesh_compiler.codec_algebra import ATOM_LUT4_16, OrthoWrap, RAD_FWHT64_BASIS, parse_codec_expr
+
+    # (a) mr1x2_i8 Split-K: activation row_scale sideband must NOT overlap split partial edge in arena
+    m, n, k = 64, 2048, 2048
+    mr_ce = parse_codec_expr("mr1x2_i8")
+    g_mr = MeshIRGraph(
+        values={
+            "x": IRValue("x", (m, k), 0, m * k * 2, buf_kind=1),
+            "w0": IRValue("w0", (n, k), 0, n * k * 2, buf_kind=0, codec_expr=mr_ce),
+            "y": IRValue("y", (m, n), 0, m * n * 2, buf_kind=1),
+        },
+        nodes=[
+            IRNode(
+                kind=MG_OP_LINEAR, mg_dtype=0, inputs=["x", "w0"], outputs=["y"],
+                u=[m, n, k, 0, 0, 0, 0, 0],
+                attrs={"node_id": "lin0", "weight_codec": mr_ce},
+                op=ContractOp(),
+            ),
+        ],
+    )
+    solved_mr = compile_to_solved_tile_graph(g_mr, SM120_NODE, input_names=("x",), output_names=("y",))
+    for op in solved_mr.ops:
+        op_a = dict(op.attrs)
+        if int(op_a.get("split_stage", 0) or 0) == 1:
+            sb_edges = [e for _r, e in (op_a.get("act_sideband_edges") or ()) if e in solved_mr.edges]
+            assert sb_edges, "Expected mr1x2_i8 split_s1 op to carry activation row_scale sideband"
+            for p_e in op.out_edges:
+                p_ed = solved_mr.edges[p_e]
+                for sb_e in sb_edges:
+                    sb_ed = solved_mr.edges[sb_e]
+                    assert p_ed.arena_offset_bytes >= 0 and sb_ed.arena_offset_bytes >= 0
+                    no_overlap = (
+                        (sb_ed.arena_offset_bytes + sb_ed.nbytes <= p_ed.arena_offset_bytes)
+                        or (p_ed.arena_offset_bytes + p_ed.nbytes <= sb_ed.arena_offset_bytes)
+                    )
+                    assert no_overlap, (
+                        f"Sideband {sb_e} [{sb_ed.arena_offset_bytes}, +{sb_ed.nbytes}) "
+                        f"overlapped split partial {p_e} [{p_ed.arena_offset_bytes}, +{p_ed.nbytes})"
+                    )
+
+    # (b) 2-layer lut4_16_had chain with unpinned interior edge: Split-K stage-1 must preserve output FWHT64 absorption
+    ch_m, ch_d = 64, 1024
+    had_ce = OrthoWrap(RAD_FWHT64_BASIS, ATOM_LUT4_16)
+    g_ch = MeshIRGraph(
+        values={
+            "x": IRValue("x", (ch_m, ch_d), 0, ch_m * ch_d * 2, buf_kind=1),
+            "w0": IRValue("w0", (ch_d, ch_d), 0, ch_d * ch_d * 2, buf_kind=0, codec_expr=had_ce),
+            "h0": IRValue("h0", (ch_m, ch_d), 0, ch_m * ch_d * 2, buf_kind=1),
+            "w1": IRValue("w1", (ch_d, ch_d), 0, ch_d * ch_d * 2, buf_kind=0, codec_expr=had_ce),
+            "y": IRValue("y", (ch_m, ch_d), 0, ch_m * ch_d * 2, buf_kind=1),
+        },
+        nodes=[
+            IRNode(kind=MG_OP_LINEAR, mg_dtype=0, inputs=["x", "w0"], outputs=["h0"], u=[ch_m, ch_d, ch_d, 0, 0, 0, 0, 0], attrs={"node_id": "lin0", "weight_codec": had_ce}, op=ContractOp()),
+            IRNode(kind=MG_OP_LINEAR, mg_dtype=0, inputs=["h0", "w1"], outputs=["y"], u=[ch_m, ch_d, ch_d, 0, 0, 0, 0, 0], attrs={"node_id": "lin1", "weight_codec": had_ce}, op=ContractOp()),
+        ],
+    )
+    target_node = M5_MAX_NODE if sys.platform == "darwin" else SM120_NODE
+    solved_ch = compile_to_solved_tile_graph(g_ch, target_node, input_names=("x",), output_names=("y",))
+    with allow_compiler_frontend("test_04_l35_had_chain"):
+        torch.manual_seed(77)
+        x_t = torch.randn(ch_m, ch_d, dtype=torch.bfloat16)
+        w0_t = torch.randn(ch_d, ch_d, dtype=torch.bfloat16) * (1.0 / math.sqrt(ch_d))
+        w1_t = torch.randn(ch_d, ch_d, dtype=torch.bfloat16) * (1.0 / math.sqrt(ch_d))
+        ref = (x_t.float() @ w0_t.float().T) @ w1_t.float().T
+
+    if sys.platform == "darwin":
+        from mesh_compiler.metal_solved_exec import CompiledMetalSolvedGraph
+
+        cg = CompiledMetalSolvedGraph(solved_ch, param_tensors={"w0": w0_t, "w1": w1_t})
+        y_gpu = cg(x_t)
+        if isinstance(y_gpu, (tuple, list)):
+            y_gpu = y_gpu[0]
+        with allow_compiler_frontend("test_04_l35_had_m5_chk"):
+            yf = y_gpu.float()
+            snr_db = 10.0 * math.log10(max(float(ref.pow(2).mean()), 1e-12) / max(float((yf - ref).pow(2).mean()), 1e-12))
+            assert snr_db > 12.0, f"2-layer lut4_16_had Split-K chain M5 Max SNR={snr_db:.2f} dB (expected >12 dB)"
+    elif torch.cuda.is_available():
+        from mesh_compiler.sm120_backend import CompiledSM120MeshGraph
+
+        with allow_compiler_frontend("test_04_l35_had_sm120_up"):
+            w0_cu, w1_cu, x_cu = w0_t.cuda(), w1_t.cuda(), x_t.cuda()
+        cg_sm = CompiledSM120MeshGraph(solved_ch, param_tensors={"w0": w0_cu, "w1": w1_cu}, node=SM120_NODE)
+        y_gpu = cg_sm(x_cu)
+        if isinstance(y_gpu, (tuple, list)):
+            y_gpu = y_gpu[0]
+        with allow_compiler_frontend("test_04_l35_had_sm120_chk"):
+            yf = y_gpu.cpu().float()
+            snr_db = 10.0 * math.log10(max(float(ref.pow(2).mean()), 1e-12) / max(float((yf - ref).pow(2).mean()), 1e-12))
+            assert snr_db > 12.0, f"2-layer lut4_16_had Split-K chain SM120 SNR={snr_db:.2f} dB (expected >12 dB)"

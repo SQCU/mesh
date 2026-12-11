@@ -1899,7 +1899,9 @@ def pack_weights_for_solved_graph(
             if w_raw.ndim == 2 and sh[0] >= 64 and (sh[0] % 64) == 0:
                 consumer_out_bases: list[tuple[OrthoBasis, bool] | None] = []
                 for op in solved.ops:
-                    if ename in op.in_edges and op.out_edges and (oe := solved.edges.get(op.out_edges[0])) is not None:
+                    op_a = dict(op.attrs)
+                    eff_out_edges = tuple(op_a.get("split_final_out_edges") or op.out_edges)
+                    if ename in op.in_edges and eff_out_edges and (oe := solved.edges.get(eff_out_edges[0])) is not None:
                         if oe.state.is_fwht64:
                             if isinstance(oe.state.basis, Fwht64Basis):
                                 consumer_out_bases.append(oe.state.basis.to_ortho_basis())
