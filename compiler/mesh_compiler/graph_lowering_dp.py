@@ -4476,7 +4476,8 @@ def compile_to_solved_tile_graph(
 
     def _skip_edge_state_check(op: TileOp, idx: int, n_in: int, st: PhysicalEdgeRepr) -> bool:
         is_aff = isinstance(op, ScanOp) and not op.is_matrix_scan and not op.is_single_step
-        return st.exec_codomain in _INDEX_DTYPES or (isinstance(op, IndexMapOp) and st.is_identity_basis) or (is_aff and idx == 0 and n_in >= 2 and st == STD_F32_STATE) or (isinstance(op, ScanOp) and op.is_single_step and idx in (1, 2))
+        is_tx_aux = isinstance(op, TransferOp) and idx >= 1 and st == STD_F32_STATE
+        return st.exec_codomain in _INDEX_DTYPES or (isinstance(op, IndexMapOp) and st.is_identity_basis) or (is_aff and idx == 0 and n_in >= 2 and st == STD_F32_STATE) or (isinstance(op, ScanOp) and op.is_single_step and idx in (1, 2)) or is_tx_aux
 
     prod_ir = {o for nd in mg.nodes for o in nd.outputs if o is not None}
     for vn, iv in mg.values.items():
@@ -4681,12 +4682,13 @@ def compile_to_solved_tile_graph(
             rewired_in.append(ce)
         raw_out_names = tuple(o for o in nd.outputs if o is not None)
         out_names_list = list(raw_out_names)
-        for onm in raw_out_names:
+        for oi_out, onm in enumerate(raw_out_names):
             osh, oel = _infer_edge_shape_and_elems(onm, mg.values, sp)
             can_pack_out = _supports_stream_ext(sp.op) or (isinstance(sp.op, ContractOp) and eo.is_radix_packed)
             pk_sh, pk_el = _packed_shape(osh, oel, int(eo.radix_pack[0]) if can_pack_out else 1)
             ov = mg.values.get(onm)
-            eff_edge_st = _infer_external_value_state(ov) if (isinstance(sp.op, IndexMapOp) and ov is not None and (int(ov.mg_dtype) in (3, 4) or not sp.index_map_preserves_last_axis)) else eo
+            is_aux_typed_out = (oi_out >= 1 and ov is not None and (isinstance(sp.op, TransferOp) or int(ov.mg_dtype) in (2, 3, 4)) and (int(ov.mg_dtype) == 2 and not eo.is_f32 or int(ov.mg_dtype) in (3, 4)))
+            eff_edge_st = _infer_external_value_state(ov) if (ov is not None and ((isinstance(sp.op, IndexMapOp) and (int(ov.mg_dtype) in (3, 4) or not sp.index_map_preserves_last_axis)) or is_aux_typed_out)) else eo
             _reg_edge(onm, pk_sh, pk_el, eff_edge_st, sp.node_id, est_idx[u])
             is_comp_out = isinstance(
                 eff_edge_st.codec.unwrap_transforms().core,
