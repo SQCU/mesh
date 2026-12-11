@@ -167,6 +167,7 @@ def run_metal_dist_worker(
     in_buf = None
     out_buf = None
     gemm = None
+    result = {"ok": False, "mode": mode, "rank": my_r, "world_size": ws, "is_relay": is_relay}
     try:
         hw_model = subprocess.run(["sysctl", "-n", "hw.model"], capture_output=True, text=True, check=False).stdout.strip()
         node = resolve_node_arch_from_model(hw_model)
@@ -363,7 +364,6 @@ def run_metal_dist_worker(
         session.barrier()
         executor.run_steps(0, 2)
         timings = executor.run_steps(2, max(1, int(trials)))
-        session.barrier()
 
         with allow_compiler_frontend():
             if mode == "vcoll_reducescatterv":
@@ -383,7 +383,7 @@ def run_metal_dist_worker(
             any(m == "reduce_rx_only" or bool(cr.relay_bufs) for m, cr in zip(await_modes, crossings))
         ))
         ok = (relay_active if is_relay else (snr_db >= _MIN_BF16_SNR_DB))
-        return {
+        result = {
             "ok": bool(ok),
             "mode": mode,
             "rank": my_r,
@@ -415,34 +415,18 @@ def run_metal_dist_worker(
             "error": "" if ok else f"rank {my_r} failed gate (is_relay={is_relay}, relay_active={relay_active}, snr_db={snr_db:.2f}, await_modes={await_modes})",
         }
     except Exception as exc:
-        return {
-            "ok": False,
-            "mode": mode,
-            "rank": my_r,
-            "world_size": ws,
-            "is_relay": bool(is_relay),
-            "error": f"{type(exc).__name__}: {exc}",
-        }
+        result["error"] = f"{type(exc).__name__}: {exc}"
     finally:
-        if executor is not None:
-            executor.close()
-        if session is not None:
+        input_owner = gemm if gemm is not None else in_buf
+        for resource in (executor, session, input_owner, out_buf, dev):
+            if resource is None:
+                continue
             try:
-                session.close()
-            except Exception:
-                pass
-        if gemm is not None:
-            gemm.close()
-        for b in (in_buf if gemm is None else None, out_buf):
-            if b is not None:
-                try:
-                    b.close()
-                except Exception:
-                    pass
-        try:
-            dev.close()
-        except Exception:
-            pass
+                resource.close()
+            except Exception as exc:
+                if result["ok"]:
+                    result.update(ok=False, error=f"{type(exc).__name__}: {exc}")
+    return result
 
 
 def _sm120_ipc_rank_proc(rank: int, mode: str, rows: int, cols: int, shard_rows: tuple[int, int], trials: int, q_out: Any, q_in: Any, q_res: Any) -> None:
@@ -1753,7 +1737,7 @@ def run_live_metal_tp_suite(
         for candidate, entry in measured
     ]
     best_by_width = {}
-    for candidate, entry in sorted(measured, key=lambda pair: pair[0].cost_vector_us):
+    for candidate, entry in sorted(measured, key=lambda pair: (pair[1].status != "OK", pair[0].cost_vector_us)):
         best_by_width.setdefault(entry.requested_world_size, entry)
     return [replace(entry, extra={**entry.extra, "candidate_comparisons": comparisons})
             for _, entry in sorted(best_by_width.items())]
