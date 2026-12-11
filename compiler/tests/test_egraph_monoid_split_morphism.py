@@ -288,7 +288,6 @@ def _run_sm120_monoid_fold_live_gpu(
 ) -> list[list[float]]:
     """Compile and execute ``emit_sm120_monoid_fold_cuda`` live on SM120 RTX 5090 via NVRTC."""
     from mesh_compiler.sm120_jit_codegen import emit_sm120_monoid_fold_cuda, get_default_sm120_jit_cache
-    from mesh_compiler.sm120_nvrtc_runtime import CudaDriverBinding, check_cuda_rc
 
     n_parts = len(part_rows_list)
     rows = len(part_rows_list[0])
@@ -298,26 +297,9 @@ def _run_sm120_monoid_fold_live_gpu(
     with allow_compiler_frontend("test_04_l37_sm120"):
         part_t = torch.tensor(part_rows_list, dtype=torch.float32, device="cuda").contiguous()
         out_t = torch.empty((rows, row_f32), dtype=torch.float32, device="cuda")
-    drv = CudaDriverBinding()
-    drv.ensure_context(0)
-    a0 = ctypes.c_uint64(part_t.data_ptr())
-    a1 = ctypes.c_uint64(out_t.data_ptr())
-    a2 = ctypes.c_int32(rows)
-    a3 = ctypes.c_int32(n_parts)
-    params = (ctypes.c_void_p * 4)(
-        ctypes.addressof(a0), ctypes.addressof(a1), ctypes.addressof(a2), ctypes.addressof(a3)
-    )
-    check_cuda_rc(
-        drv.cuLaunchKernel(
-            ctypes.c_void_p(int(ck.function_handle)),
-            rows, 1, 1,
-            32, 1, 1,
-            0, None, params, None,
-        ),
-        f"cuLaunchKernel({ksrc.kernel_name})",
-    )
-    torch.cuda.synchronize()
+    ck.launch((rows, 1, 1), [part_t, out_t, rows, n_parts], block=(32, 1, 1))
     with allow_compiler_frontend("test_04_l37_sm120_readback"):
+        torch.cuda.synchronize()
         return [[float(v) for v in row] for row in out_t.cpu().tolist()]
 
 
@@ -853,8 +835,11 @@ def test_split_reduction_explicit_solved_ops_and_no_string_exceptions_04_l35() -
     elif torch.cuda.is_available():
         from mesh_compiler.sm120_backend import CompiledSM120MeshGraph
 
-        cg_sm = CompiledSM120MeshGraph(solved, param_tensors={"w": w_t.cuda()}, node=SM120_NODE)
-        y_gpu = cg_sm(x_t.cuda())
+        with allow_compiler_frontend("test_04_l35_sm120_upload"):
+            w_cu = w_t.cuda()
+            x_cu = x_t.cuda()
+        cg_sm = CompiledSM120MeshGraph(solved, param_tensors={"w": w_cu}, node=SM120_NODE)
+        y_gpu = cg_sm(x_cu)
         if isinstance(y_gpu, (tuple, list)):
             y_gpu = y_gpu[0]
         with allow_compiler_frontend("test_04_l35_sm120_chk"):
