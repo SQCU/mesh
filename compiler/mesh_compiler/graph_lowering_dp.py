@@ -3627,7 +3627,11 @@ def solve_dag_execution_schedule(
         eng_id = f"{base_eng}_s{op_sid_m}" if op_sid_m > 0 else base_eng
         cex_m = ledger.get("collective_execution", op.op_id) if (world_size > 1 and is_tx_op) else None
         ng_op = max(1, int(getattr(cex_m, "strip_count", 1) or 1)) if cex_m is not None else 1
-        dur_op = float(cex_m.est_us) if (cex_m is not None and float(cex_m.est_us) > 0.0) else max(0.05, float(op.est_us))
+        dur_op = (
+            float(cex_m.est_us)
+            if (cex_m is not None and float(cex_m.est_us) > 0.0)
+            else max(0.05, float(op.est_us) - float(node.launch_alpha_us))
+        )
         deps_op = tuple(dict.fromkeys(edge_prod_op[e] for e in op.in_edges if e in edge_prod_op and edge_prod_op[e] != op.op_id))
         if world_size > 1 and is_tx_op and ng_op > 1:
             fp_id = ledger.get("direct_ring_publish", op.op_id)

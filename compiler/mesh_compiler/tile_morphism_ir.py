@@ -1317,8 +1317,8 @@ def solve_cta_swizzle_traversal(
     # Balance W columns of B vs fm rows of A in L2/SLC
     w_raw = int(math.sqrt(max(1.0, (usable_l2 / (a_tile_bytes + b_col_bytes)) * (float(fn) / max(1.0, float(fm))))))
     w_cap = max(1, min(fn, int(usable_l2 // max(1.0, b_col_bytes * 2.0)) or 1))
-    # Prefer clean divisors / powers of 2 within [1, min(fn, 16)]
-    target_w = max(1, min(16, fn, w_cap, max(1, w_raw)))
+    # Prefer clean powers of 2 within [1, min(fn, fm, 16)] so small-M kernels reuse each B-column across M-rows in L2/SLC
+    target_w = max(1, min(16, fn, fm, w_cap, max(1, w_raw)))
     sw_w = 1
     while (sw_w << 1) <= target_w:
         sw_w <<= 1
