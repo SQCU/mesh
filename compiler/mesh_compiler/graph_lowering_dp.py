@@ -1423,9 +1423,18 @@ def _node_legal_input_states(spec: _NodeSpec, cand_tuple: tuple[PhysicalEdgeRepr
             ac = st_a.codec.unwrap_transforms().core
             if isinstance(ac, BlockSplitSum) and w_bs_widths:
                 a_widths = tuple(int(st.width) for st in ac.strata if int(st.width) > 0)
+                phys_rp_ok = (st_a.radix_pack == eff_rp) if eff_rp != (1, 1) else (not st_a.is_radix_packed)
+                phys_qa_ok = (st_a.q_max == eff_qa) if (eff_qa < 127 and st_a.is_i8) else (st_a.q_max in (31, 127) or not st_a.is_i8)
+                phys_hi_ok = (
+                    ((st_a.outlier_split_k == spec.w_outlier_split_k) if st_a.is_i8 else (not st_a.has_outlier_split))
+                    if spec.w_outlier_split_k > 0 else (not st_a.has_outlier_split)
+                )
                 return (
                     a_widths == w_bs_widths
                     and tuple(ac.perm_indices) == w_bs_perm
+                    and phys_rp_ok
+                    and phys_qa_ok
+                    and phys_hi_ok
                     and (st_a.is_fwht64 if spec.w_is_had else st_a.is_identity_basis)
                 )
             if isinstance(ac, MixedRadixPack) and use_mr_i8 and isinstance(w_core_bs, MixedRadixPack):
@@ -1812,17 +1821,28 @@ def solve_graph_lowering_plan(
                 if isinstance(wc_unw.core, BlockSplitSum) and resolve_k_axis_block_split_strata(wc_cand, sp.k) is not None:
                     active_ws = [st for st in wc_unw.core.strata if int(st.width) > 0]
                     if len(active_ws) > 1:
-                        act_strata = tuple(
-                            BlockStratum(
-                                st.name, int(st.width),
-                                ATOM_WIRE_BF16 if effective_bpe(st.codec) >= 12.0 else (ATOM_FP4_E2M1 if (effective_bpe(st.codec) <= 5.0 and node.supports_mma(HwOperand.FP4)) else ATOM_INT6),
-                            )
-                            for st in active_ws
-                        )
+                        def _bs_act_stratum_codec(st_c: CodecExpr) -> CodecExpr:
+                            mr_in = _extract_mixed_radix_from_codec(st_c)
+                            if mr_in is not None:
+                                return mr_in
+                            bpe_s = effective_bpe(st_c)
+                            if bpe_s >= 12.0:
+                                return ATOM_WIRE_BF16
+                            if bpe_s <= 5.0 and node.supports_mma(HwOperand.FP4):
+                                return ATOM_FP4_E2M1
+                            return ATOM_INT6
+                        act_strata = tuple(BlockStratum(st.name, int(st.width), _bs_act_stratum_codec(st.codec)) for st in active_ws)
                         bs_act_c: CodecExpr = BlockSplitSum(act_strata, perm_indices=wc_unw.core.perm_indices, k_total=wc_unw.core.k_total)
                         if sp_w.w_is_had:
                             bs_act_c = OrthoWrap(RAD_FWHT64_BASIS, bs_act_c)
-                        bs_act_st = PhysicalEdgeRepr.from_codec(bs_act_c)
+                        has_mr_or_hi = (sp_w.w_q_a_max < 127) or (sp_w.w_outlier_split_k > 0) or (sp_w.w_radix_pack != (1, 1))
+                        bs_act_st = PhysicalEdgeRepr.from_codec(
+                            bs_act_c,
+                            row_scaled=True if has_mr_or_hi else None,
+                            radix_pack=sp_w.w_radix_pack,
+                            q_max=(sp_w.w_q_a_max if sp_w.w_q_a_max < 127 else None),
+                            hi_k=sp_w.w_outlier_split_k,
+                        )
                         if bs_act_st not in cands:
                             cands.append(bs_act_st)
                 # Dynamic dense/heterogeneous MixedRadixPack activation states (03 L37).

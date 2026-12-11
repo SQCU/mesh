@@ -1360,21 +1360,37 @@ def test_native_lowering_rans_lattice_sparse_cpasync_radix_pack_03_l26() -> None
         ca.StreamLutCode(bits_per_index=4, stages=1, codebook_codomain="int8", entropy_wrap="rans"),
         ca.StreamLutCode(bits_per_index=4, stages=1, codebook_codomain="int8", entropy_wrap="mealy_rans"),
         ca.StreamLutCode(bits_per_index=4, stages=2, codebook_codomain="int8", entropy_wrap="rans"),
+        ca.StreamLutCode(bits_per_index=4, stages=2, codebook_codomain="int8", entropy_wrap="mealy_rans", dyadic_default=False),
         ca.StreamLutCode(bits_per_index=4, stages=1, codebook_codomain="int8", lattice_coset="e8"),
         ca.StreamLutCode(bits_per_index=4, stages=1, codebook_codomain="int8", lattice_coset="d4"),
     ]
     w_test = torch.randn(16, 128, dtype=torch.float32) * 0.4
+    snr_by_ent_s1: dict[str, float] = {}
     for sc in stream_codecs:
         x_in = (x64 * 3.5) if sc.stages > 1 else x64
         _pg, _lay, dec = _run_air_codec_on_metal(sc, x_in, coherent=False, do_decode=True)
         assert dec is not None and torch.isfinite(dec).all()
         snr_db = 10.0 * math.log10(float(x_in.pow(2).mean()) / max(1e-12, float((dec - x_in).pow(2).mean())))
         assert snr_db > 12.0, f"{sc.label()}: live GPU AIR encode->decode SNR too low ({snr_db:.2f} dB)"
-        if sc.stages > 1 and sc.entropy_wrap in ("rans", "mealy_rans"):
-            # Wire-page mode encode and decode must BOTH carry the f32 block scale (no dropped scale on stages > 1).
-            w_enc = lower_codec_expr(sc, direction="encode", wire_page_mode=True)
-            w_dec = lower_codec_expr(sc, direction="decode", wire_page_mode=True)
-            assert any(b.name == "scale" for b in w_enc.outputs) and any(b.name == "scale" for b in w_dec.inputs)
+        if sc.entropy_wrap in ("rans", "mealy_rans"):
+            if sc.stages == 1:
+                snr_by_ent_s1[sc.entropy_wrap] = snr_db
+            else:
+                # Stage-2 RVQ must strictly refine the stage-1 residual on live GPU (> +10 dB gain over stages=1).
+                assert snr_db > snr_by_ent_s1[sc.entropy_wrap] + 10.0, (
+                    f"{sc.label()}: 2-stage rANS SNR ({snr_db:.2f} dB) did not beat 1-stage ({snr_by_ent_s1[sc.entropy_wrap]:.2f} dB) by >10 dB"
+                )
+            # Wire-page encode & decode buffer names MUST match identically for BOTH dyadic_default=True and False!
+            for dy_flag in (True, False):
+                sc_dy = dc_replace(sc, dyadic_default=dy_flag)
+                w_enc = lower_codec_expr(sc_dy, direction="encode", wire_page_mode=True)
+                w_dec = lower_codec_expr(sc_dy, direction="decode", wire_page_mode=True)
+                assert [b.name for b in w_enc.outputs] == [b.name for b in w_dec.inputs], (
+                    f"{sc_dy.label()} dyadic_default={dy_flag}: encode/decode wire-page buffer mismatch"
+                )
+                if sc.stages > 1:
+                    assert "s0_scale" in [b.name for b in w_enc.outputs] and "s1_scale" in [b.name for b in w_enc.outputs]
+                    assert "s0_rans_states" in [b.name for b in w_enc.outputs] and "s1_rans_states" in [b.name for b in w_enc.outputs]
         # Packing parity: all decode buffer specs exist in packed streams.
         dec_prog = lower_codec_expr(sc, direction="decode")
         enc_prog = lower_codec_expr(sc, direction="encode")
@@ -1390,7 +1406,7 @@ def test_native_lowering_rans_lattice_sparse_cpasync_radix_pack_03_l26() -> None
         assert "@air." not in cu_dec and "addrspace(1)" not in cu_dec and "@air." not in cu_enc
         if sc.lattice_coset in ("e8", "d8", "d4"):
             assert "coset[" in cu_enc, f"{sc.label()}: CUDA encode must emit coset buffer writes (unreachable branch regression)"
-        if sc.entropy_wrap in ("rans", "mealy_rans"):
+        if sc.entropy_wrap in ("rans", "mealy_rans") and sc.stages == 1:
             # True Duda rANS state-bound renorm: verify BOTH cnt==0 (frequent pairs) and cnt==1 (rare pairs), AND host<->live-GPU bitstream parity!
             w_mix = torch.zeros(1, 64, dtype=torch.float32)
             # Pair 0: (0, 0) -> no renorm (cnt=0); Pair 1: (7, 7) -> state-bound renorm (cnt=1); Pair 2: (-7, -5) -> Mealy ctx 1 + renorm (cnt=1)

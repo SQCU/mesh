@@ -335,11 +335,35 @@ class _LowerBuilder:
             if h and h not in self.metal4_helpers: self.metal4_helpers.append(h)
         if expr.entropy_wrap in ("mealy_rans", "rans"):
             ent = expr.entropy_wrap
-            wb, sb, cb, lb = f"{pfx}rans_words", f"{pfx}rans_states", f"{pfx}rans_counts", f"{pfx}rans_lut"
-            for sp in (BufferSpec(wb, "u16", "payload", 64), BufferSpec(sb, "u32", "rans_state", 128), BufferSpec(cb, "u16", "rans_count", 64), BufferSpec(lb, "u32", "rans_lut", 8192 if ent == "mealy_rans" else 4096)):
-                self.add_input(sp)
-            rv, cur = self.next_ssa("rans_bits"), self.next_ssa("rans")
-            self.ops.extend([LoadBitsOp(rv, wb, 16, ent, expr.block_size, signed=False, stratum=pfx.rstrip("_")), DequantAtomOp(cur, rv, "MEALY_RANS_I8" if ent == "mealy_rans" else "RANS_I8", lb, 0, 1024, cd, entropy_wrap=ent, rans_words_buf=wb, rans_lut_buf=lb, rans_state_buf=sb, rans_count_buf=cb)])
+            n_st = max(1, int(expr.stages))
+            svals_r: list[str] = []
+            for st in range(n_st):
+                spfx = f"{pfx}s{st}_" if n_st > 1 else pfx
+                wb, sb, cb, lb = f"{spfx}rans_words", f"{spfx}rans_states", f"{spfx}rans_counts", f"{spfx}rans_lut"
+                for sp in (BufferSpec(wb, "u16", "payload", 64), BufferSpec(sb, "u32", "rans_state", 128), BufferSpec(cb, "u16", "rans_count", 64), BufferSpec(lb, "u32", "rans_lut", 8192 if ent == "mealy_rans" else 4096)):
+                    self.add_input(sp)
+                rv = self.next_ssa(f"rans_bits_s{st}" if n_st > 1 else "rans_bits")
+                dv = self.next_ssa(f"rans_s{st}" if n_st > 1 else "rans")
+                self.ops.extend([LoadBitsOp(rv, wb, 16, ent, expr.block_size, signed=False, stratum=spfx.rstrip("_")), DequantAtomOp(dv, rv, "MEALY_RANS_I8" if ent == "mealy_rans" else "RANS_I8", lb, 0, 1024, cd, n_st, entropy_wrap=ent, rans_words_buf=wb, rans_lut_buf=lb, rans_state_buf=sb, rans_count_buf=cb)])
+                if expr.lattice_coset in ("e8", "d8", "d4") and st == n_st - 1:
+                    lat, cbuf, lv = expr.lattice_coset, f"{pfx}coset", self.next_ssa(f"lat_{expr.lattice_coset}")
+                    self.add_input(BufferSpec(cbuf, "u8", "coset", 8 if lat in ("e8", "d8") else 16))
+                    self.ops.append(DequantAtomOp(lv, dv, "LATTICE_E8_I8" if lat in ("e8", "d8") else "LATTICE_D4_I8", None, 0, 0, cd, lattice_coset=lat, coset_buf=cbuf))
+                    dv = lv
+                if self.wire_page_mode:
+                    sb_w, sv_w = f"{spfx}scale", self.next_ssa(f"sc_s{st}" if n_st > 1 else "sc")
+                    self.add_input(BufferSpec(sb_w, "f32", "scale", 4))
+                    self.ops.append(ScaleApplyOp(sv_w, dv, sb_w, "f32", expr.block_size))
+                    svals_r.append(sv_w)
+                elif apply_scale:
+                    svals_r.append(self._emit_stream_lut_scale(expr, dv, spfx))
+                else:
+                    svals_r.append(dv)
+            if n_st > 1:
+                cur_r = self.next_ssa("rans_rvq")
+                self.ops.append(CombineStrataOp(cur_r, tuple(svals_r), "add", kind="dual_rvq" if n_st == 2 else "rvq", saturate_i8=False))
+                return cur_r
+            return svals_r[0]
         else:
             svals: list[str] = []
             use_static_lut = self.wire_page_mode and bool(expr.dyadic_default) and gd == 1 and expr.entropy_wrap is None
@@ -593,31 +617,43 @@ class _LowerBuilder:
             cb_lat = f"{pfx}coset" if lat is not None else None
             if expr.entropy_wrap in ("mealy_rans", "rans"):
                 ent = expr.entropy_wrap
-                wb, sb_r, cb_r, lb_r = f"{pfx}rans_words", f"{pfx}rans_states", f"{pfx}rans_counts", f"{pfx}rans_lut"
-                for sp in (
-                    BufferSpec(wb, "u16", "output", 64, read_only=False),
-                    BufferSpec(sb_r, "u32", "rans_state", 128, read_only=False),
-                    BufferSpec(cb_r, "u16", "rans_count", 64, read_only=False),
-                    BufferSpec(lb_r, "u32", "rans_lut", 8192 if ent == "mealy_rans" else 4096, read_only=False),
-                ):
-                    self.add_output(sp)
+                n_st = max(1, int(expr.stages))
+                pfxs_r = [f"{pfx}s{st}_" for st in range(n_st)] if n_st > 1 else [pfx]
                 if cb_lat is not None:
                     self.add_output(BufferSpec(cb_lat, "u8", "coset", 8 if lat in ("e8", "d8") else 16, read_only=False))
-                sc_r: str | None = None
-                if self.wire_page_mode or expr.scale_fmt == ScaleFmt.PER_ROW_FP32:
-                    sc_r, sfmt_r, sdt_r, sbb_r = f"{pfx}scale" if self.wire_page_mode else f"{pfx}rscale", "f32", "f32", 4
-                elif expr.scale_fmt == ScaleFmt.BLK64_FP16:
-                    sc_r, sfmt_r, sdt_r, sbb_r = f"{pfx}scale", "fp16", "f16", 2
-                else:
-                    sfmt_r, sdt_r, sbb_r = "none", "f32", 0
-                if sc_r:
-                    self.add_output(BufferSpec(sc_r, sdt_r, "scale" if sc_r.endswith("scale") and not sc_r.endswith("rscale") else "row_scale", sbb_r, read_only=False))
-                qo = self.next_ssa("qenc_rans")
-                self.ops.append(QuantEncodeOp(
-                    qo, src, wb, sc_r, "MEALY_RANS_I8" if ent == "mealy_rans" else "RANS_I8", sfmt_r, 16, ent, expr.block_size,
-                    lut_entries=1024, coset_buf=cb_lat, lattice_coset=lat, rans_states_buf=sb_r, rans_counts_buf=cb_r, rans_lut_buf=lb_r,
-                ))
-                return qo
+                cur_src_r, last_rec_r = src, src
+                for st_i, spfx in enumerate(pfxs_r):
+                    wb, sb_r, cb_r, lb_r = f"{spfx}rans_words", f"{spfx}rans_states", f"{spfx}rans_counts", f"{spfx}rans_lut"
+                    for sp in (
+                        BufferSpec(wb, "u16", "output", 64, read_only=False),
+                        BufferSpec(sb_r, "u32", "rans_state", 128, read_only=False),
+                        BufferSpec(cb_r, "u16", "rans_count", 64, read_only=False),
+                        BufferSpec(lb_r, "u32", "rans_lut", 8192 if ent == "mealy_rans" else 4096, read_only=False),
+                    ):
+                        self.add_output(sp)
+                    sc_r: str | None = None
+                    if self.wire_page_mode:
+                        sc_r, sfmt_r, sdt_r, sbb_r = f"{spfx}scale", "f32", "f32", 4
+                    elif expr.scale_fmt == ScaleFmt.PER_ROW_FP32:
+                        sc_r, sfmt_r, sdt_r, sbb_r = f"{spfx}rscale", "f32", "f32", 4
+                    elif expr.scale_fmt == ScaleFmt.BLK64_FP16:
+                        sc_r, sfmt_r, sdt_r, sbb_r = f"{spfx}scale", "fp16", "f16", 2
+                    else:
+                        sfmt_r, sdt_r, sbb_r = "none", "f32", 0
+                    if sc_r:
+                        self.add_output(BufferSpec(sc_r, sdt_r, "scale" if sc_r.endswith("scale") and not sc_r.endswith("rscale") else "row_scale", sbb_r, read_only=False))
+                    qo = self.next_ssa(f"qenc_rans_s{st_i}" if n_st > 1 else "qenc_rans")
+                    use_cb_r = cb_lat if st_i == len(pfxs_r) - 1 else None
+                    self.ops.append(QuantEncodeOp(
+                        qo, cur_src_r, wb, sc_r, "MEALY_RANS_I8" if ent == "mealy_rans" else "RANS_I8", sfmt_r, 16, ent, expr.block_size,
+                        lut_entries=1024, coset_buf=use_cb_r, lattice_coset=lat if use_cb_r else None, rans_states_buf=sb_r, rans_counts_buf=cb_r, rans_lut_buf=lb_r,
+                    ))
+                    last_rec_r = qo
+                    if st_i + 1 < len(pfxs_r):
+                        rem_r = self.next_ssa(f"rans_rem{st_i}")
+                        self.ops.append(ResidualSubOp(rem_r, cur_src_r, qo))
+                        cur_src_r = rem_r
+                return last_rec_r
             pk, dt, bb = _BITS_TO_PACKING[b], ("u32" if (b == 6 and gd == 1) else "u8"), max(1, ((64 // gd) * b + 7) // 8)
             pfxs = [f"{pfx}s{st}_" for st in range(expr.stages)] if expr.stages > 1 else [pfx]
             if cb_lat is not None:

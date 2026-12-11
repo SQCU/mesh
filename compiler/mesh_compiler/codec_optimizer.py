@@ -1011,63 +1011,70 @@ def _pack_streams_recursive(wf: torch.Tensor, expr: CodecExpr, pfx: str, out: di
     if isinstance(expr, ca.StreamLutCode):
         if expr.entropy_wrap in ("rans", "mealy_rans"):
             is_mealy = expr.entropy_wrap == "mealy_rans"
-            wb = wf.reshape(n, nb, 64)
-            amax = wb.abs().amax(dim=-1, keepdim=True)
-            sc = (amax / 7.0).clamp_min(1e-7)
-            inv = torch.where(amax > 1e-12, 7.0 / amax.clamp_min(1e-12), torch.zeros_like(amax))
-            lat_off = torch.zeros_like(wb)
-            if expr.lattice_coset in ("e8", "d8", "d4"):
-                g_sz = 8 if expr.lattice_coset in ("e8", "d8") else 4
-                wn = wb * inv
-                wng = wn.reshape(n, nb, 64 // g_sz, g_sz)
-                e0 = (wng - torch.round(wng)).pow(2).sum(dim=-1)
-                e1 = ((wng - 0.0625) - torch.round(wng - 0.0625)).pow(2).sum(dim=-1)
-                cbit = (e1 < e0).to(torch.uint8)
-                out[f"{pfx}coset"] = cbit.contiguous()
-                lat_off = (cbit.to(torch.float32).unsqueeze(-1) * 0.0625).expand(n, nb, 64 // g_sz, g_sz).reshape(n, nb, 64)
+            n_st = max(1, int(expr.stages))
             from .codec_micro_ir import (
                 _RANS_CUM_0, _RANS_CUM_1, _RANS_FSH_0, _RANS_FSH_1, _RANS_L, _RANS_LUT_0, _RANS_LUT_1,
             )
-            q_all = torch.round(wb * inv - lat_off).clamp(-7.0, 7.0).to(torch.int32)
-            q0, q1 = q_all[..., 0::2], q_all[..., 1::2]
-            s0, s1 = (q0 + 7).to(torch.long), (q1 + 7).to(torch.long)
             fsh0_t = torch.tensor(_RANS_FSH_0, dtype=torch.int32, device=wf.device)
             cum0_t = torch.tensor(_RANS_CUM_0, dtype=torch.int32, device=wf.device)
             fsh1_t = torch.tensor(_RANS_FSH_1, dtype=torch.int32, device=wf.device)
             cum1_t = torch.tensor(_RANS_CUM_1, dtype=torch.int32, device=wf.device)
-            if is_mealy:
-                neg0 = q0 < 0
-                f1sh = torch.where(neg0, fsh1_t[s1], fsh0_t[s1])
-                c1_v = torch.where(neg0, cum1_t[s1], cum0_t[s1])
-            else:
-                f1sh, c1_v = fsh0_t[s1], cum0_t[s1]
-            f1 = torch.ones_like(f1sh) << f1sh
-            f0sh, c0_v = fsh0_t[s0], cum0_t[s0]
-            f0 = torch.ones_like(f0sh) << f0sh
-            # Exact Duda rANS 2-symbol encode with state-bound renormalization (x >= (L/M)*B * freq[s0] = 2048*freq[s0]):
-            x_st = ((torch.full_like(f1sh, _RANS_L) >> f1sh) << 5) + c1_v + (_RANS_L & (f1 - 1))
-            need_rn = x_st >= (f0 << 11)
-            w_out = torch.where(need_rn, x_st & 0xFF, torch.zeros_like(x_st))
-            cnt_out = need_rn.to(torch.uint16)
-            x_st = torch.where(need_rn, x_st >> 8, x_st)
-            st_final = ((x_st >> f0sh) << 5) + c0_v + (x_st & (f0 - 1))
             lut_sz = 2048 if is_mealy else 1024
             lut_t = torch.zeros((lut_sz,), dtype=torch.int32, device=wf.device)
             lut_t[:32] = torch.tensor(_RANS_LUT_0, dtype=torch.int32, device=wf.device)
             if is_mealy:
                 lut_t[32:64] = torch.tensor(_RANS_LUT_1, dtype=torch.int32, device=wf.device)
-            out[f"{pfx}rans_words"] = w_out.to(torch.uint16).contiguous()
-            out[f"{pfx}rans_states"] = st_final.to(torch.int32).contiguous()
-            out[f"{pfx}rans_counts"] = cnt_out.contiguous()
-            out[f"{pfx}rans_lut"] = lut_t.contiguous()
-            if expr.scale_fmt == ScaleFmt.BLK64_FP16:
-                sc_h = sc.squeeze(-1).to(torch.float16).contiguous()
-                out[f"{pfx}scale"] = sc_h
-                sc_eff = sc_h.to(torch.float32).unsqueeze(-1)
-            else:
-                out[f"{pfx}rscale"] = sc.squeeze(-1).to(torch.float32).contiguous()
-                sc_eff = sc
-            return ((q_all.to(torch.float32) + lat_off) * sc_eff).reshape(n, k)
+            wf_rem = wf.reshape(n, nb, 64).clone()
+            wf_acc = torch.zeros_like(wf_rem)
+            for st_i in range(n_st):
+                spfx = f"{pfx}s{st_i}_" if n_st > 1 else pfx
+                amax = wf_rem.abs().amax(dim=-1, keepdim=True)
+                sc = (amax / 7.0).clamp_min(1e-7)
+                inv = torch.where(amax > 1e-12, 7.0 / amax.clamp_min(1e-12), torch.zeros_like(amax))
+                lat_off = torch.zeros_like(wf_rem)
+                if expr.lattice_coset in ("e8", "d8", "d4") and st_i == n_st - 1:
+                    g_sz = 8 if expr.lattice_coset in ("e8", "d8") else 4
+                    wn = wf_rem * inv
+                    wng = wn.reshape(n, nb, 64 // g_sz, g_sz)
+                    e0 = (wng - torch.round(wng)).pow(2).sum(dim=-1)
+                    e1 = ((wng - 0.0625) - torch.round(wng - 0.0625)).pow(2).sum(dim=-1)
+                    cbit = (e1 < e0).to(torch.uint8)
+                    out[f"{pfx}coset"] = cbit.contiguous()
+                    lat_off = (cbit.to(torch.float32).unsqueeze(-1) * 0.0625).expand(n, nb, 64 // g_sz, g_sz).reshape(n, nb, 64)
+                q_all = torch.round(wf_rem * inv - lat_off).clamp(-7.0, 7.0).to(torch.int32)
+                q0, q1 = q_all[..., 0::2], q_all[..., 1::2]
+                s0, s1 = (q0 + 7).to(torch.long), (q1 + 7).to(torch.long)
+                if is_mealy:
+                    neg0 = q0 < 0
+                    f1sh = torch.where(neg0, fsh1_t[s1], fsh0_t[s1])
+                    c1_v = torch.where(neg0, cum1_t[s1], cum0_t[s1])
+                else:
+                    f1sh, c1_v = fsh0_t[s1], cum0_t[s1]
+                f1 = torch.ones_like(f1sh) << f1sh
+                f0sh, c0_v = fsh0_t[s0], cum0_t[s0]
+                f0 = torch.ones_like(f0sh) << f0sh
+                # Exact Duda rANS 2-symbol encode with state-bound renormalization (x >= (L/M)*B * freq[s0] = 2048*freq[s0]):
+                x_st = ((torch.full_like(f1sh, _RANS_L) >> f1sh) << 5) + c1_v + (_RANS_L & (f1 - 1))
+                need_rn = x_st >= (f0 << 11)
+                w_out = torch.where(need_rn, x_st & 0xFF, torch.zeros_like(x_st))
+                cnt_out = need_rn.to(torch.uint16)
+                x_st = torch.where(need_rn, x_st >> 8, x_st)
+                st_final = ((x_st >> f0sh) << 5) + c0_v + (x_st & (f0 - 1))
+                out[f"{spfx}rans_words"] = w_out.to(torch.uint16).contiguous()
+                out[f"{spfx}rans_states"] = st_final.to(torch.int32).contiguous()
+                out[f"{spfx}rans_counts"] = cnt_out.contiguous()
+                out[f"{spfx}rans_lut"] = lut_t.clone().contiguous()
+                if expr.scale_fmt == ScaleFmt.BLK64_FP16:
+                    sc_h = sc.squeeze(-1).to(torch.float16).contiguous()
+                    out[f"{spfx}scale"] = sc_h
+                    sc_eff = sc_h.to(torch.float32).unsqueeze(-1)
+                else:
+                    out[f"{spfx}rscale"] = sc.squeeze(-1).to(torch.float32).contiguous()
+                    sc_eff = sc
+                q_val = (q_all.to(torch.float32) + lat_off) * sc_eff
+                wf_acc = wf_acc + q_val
+                wf_rem = wf_rem - q_val
+            return wf_acc.reshape(n, k)
         w_hat, st_map = _quantize_stream_lut_2d(wf, bits_per_index=int(expr.bits_per_index), stages=int(expr.stages), is_i8=(expr.codebook_codomain == "int8"), scale_fmt=expr.scale_fmt, pfx=pfx, fixed_rscale=fixed_rscale, emit_streams=True)
         out.update(st_map)
         if expr.lattice_coset in ("e8", "d8", "d4"):
