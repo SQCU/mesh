@@ -13,6 +13,7 @@ import ctypes
 from dataclasses import dataclass
 import hashlib
 import struct
+from threading import Lock
 from typing import Any
 
 from .abi_schema import MESH_PAGE_BYTES as _MESH_PAGE_BYTES, WIRE_CODEC_PAGE_SPEC, is_compressed_wire_codec, resolve_wire_page_spec
@@ -316,7 +317,7 @@ class Mesh0AotSession:
         self._slab_cursors: dict[str, int] = {}
         self._closed = self._aot_acquired = self._aot_armed = False
         self._coord, self.aot_nhi = 0, True
-        self._port_prod = [0] * _MESH_PORTS
+        self._port_prod = (_u64 * _MESH_PORTS)()
         self.crossings: list[DirectRingCrossing] = []
         self._nocopy_views: list[Any] = []
         self._rank_direct_ports: dict[int, tuple[int, ...]] = {}
@@ -863,6 +864,27 @@ class Mesh0AotSession:
     def barrier(self) -> None:
         if self._coord and (rc := int(self._lib.mesh_coord_barrier(self._coord, self.timeout_ms))) != 0:
             raise RuntimeError(f"mesh_coord_barrier failed rc={rc}")
+
+    def _register_native_ring_patches(self, lib: ctypes.CDLL, graph: int) -> None:
+        if not self.crossings:
+            return
+        if not self._fast_step_plan:
+            self._build_fast_step_plan()
+        if lib.mesh_metal_graph_set_ring_patch_counters(
+            graph, max(1, len(self.crossings)), self.num_slots - 1, self._port_prod,
+        ) != 0:
+            raise RuntimeError("Failed to register native ring counters")
+        word_ptr = ctypes.POINTER(_u32)
+        for g_slot, crossings in enumerate(self._fast_step_plan):
+            for cid, tx, await_epoch, local_gen, kicks in crossings:
+                n = len(kicks)
+                words = (word_ptr * n)(*(word for _, word, _ in kicks))
+                ports = (_u32 * n)(*(port for port, _, _ in kicks))
+                bases = (_u32 * n)(*(base for _, _, base in kicks))
+                if lib.mesh_metal_graph_add_ring_crossing_patch(
+                    graph, g_slot, cid, tx, await_epoch, local_gen, n, words, ports, bases,
+                ) != 0:
+                    raise RuntimeError(f"Failed to register native ring patch for crossing {cid}, slot {g_slot}")
 
     def prepare_step(self, step_gen: int) -> int:
         """Zero-allocation direct-pointer patch of per-step `epoch64`, `local_gen`, and kick-slot offsets."""
@@ -2357,8 +2379,115 @@ def build_transfer_bindings(
     return tuple(kick_list), tuple(fold_list)
 
 
+
+@dataclass(frozen=True)
+class MetalCollectiveStage:
+    pso: Any
+    grid: tuple[int, int, int]
+    tg: tuple[int, int, int]
+    gen_bindings: Sequence[Sequence[tuple[int, Any, int]]] | Mapping[int, Sequence[tuple[int, Any, int]]]
+    barrier_before: bool
+
+
+class NativeMetalCollectiveExecutor:
+    """Replay finalized session stages on Metal. Close the executor before its session."""
+
+    def __init__(
+        self, dev: Any, session: Mesh0AotSession, stage_ops: Sequence[MetalCollectiveStage | Mapping[str, Any]],
+        *, requested_transport: str = "persistent_icb", batch_window_steps: int = 256,
+    ) -> None:
+        from .metal_solved_exec import _load_metal_graph_exec_lib, _set_native_icb_controls
+
+        req = {"persistent_icb": 0, "direct_cb": 1}[requested_transport]
+        stages = tuple(MetalCollectiveStage(**op) if isinstance(op, Mapping) else op for op in stage_ops)
+        if not stages:
+            raise ValueError("NativeMetalCollectiveExecutor requires at least one stage")
+        self._session = session
+        self._device = dev
+        self._stages = stages
+        self._lock = Lock()
+        self._lib = lib = _load_metal_graph_exec_lib()
+        self._graph = graph = lib.mesh_metal_graph_create(
+            dev.device_handle, dev.queue_handle, session.gen_slots, 1, None, None, None,
+        )
+        if not graph:
+            raise RuntimeError("Failed to create a native Metal collective graph")
+        try:
+            if req == 0 and lib.mesh_metal_graph_available(dev.device_handle) >= 4:
+                if any(not lib.mesh_metal_pipeline_supports_icb(stage.pso.handle) for stage in stages):
+                    raise ValueError("Persistent ICB stages require ICB-capable Metal pipelines")
+                _set_native_icb_controls(lib, graph, dev)
+            for resources in (dev.mesh0_extent_resources, session.rx_resident_resources):
+                if resources is not None:
+                    handles, count = resources
+                    for i in range(count):
+                        if lib.mesh_metal_graph_add_resident(graph, handles[i]) != 0:
+                            raise RuntimeError("Failed to register a native Metal collective resource")
+            session._register_native_ring_patches(lib, graph)
+            for stage in stages:
+                self._add_stage(stage)
+            rc = lib.mesh_metal_graph_finalize_with_plan(graph, req, batch_window_steps)
+            if rc != 0:
+                raise RuntimeError(f"Native Metal collective finalization failed (rc={rc})")
+            self.active_transport = {0: "persistent_icb", 1: "direct_cb"}[lib.mesh_metal_graph_active_transport(graph)]
+            self.timing_source = (
+                "gpu_counters" if lib.mesh_metal_graph_uses_gpu_counters(graph)
+                else "coherent_markers" if self.active_transport == "persistent_icb" else "command_buffer"
+            )
+        except BaseException:
+            self.close()
+            raise
+
+    def _add_stage(self, stage: MetalCollectiveStage) -> None:
+        by_gen = tuple(stage.gen_bindings[g] for g in range(self._session.gen_slots))
+        count = len(by_gen[0])
+        if any(len(bindings) != count for bindings in by_gen):
+            raise ValueError("Metal collective binding counts must agree across generations")
+        bindings = tuple(binding for generation in by_gen for binding in generation)
+        n = len(bindings)
+        handles = (_vp * n)(*(buf.handle for _, buf, _ in bindings))
+        offsets = (_u64 * n)(*(buf.base_offset + off for _, buf, off in bindings))
+        indices = (_u32 * n)(*(idx for idx, _, _ in bindings))
+        if self._lib.mesh_metal_graph_add_dispatch_step(
+            self._graph, 0, int(stage.barrier_before), stage.pso.handle, *stage.grid, *stage.tg,
+            0, None, 0, count, handles, offsets, indices, 0, None, None, None,
+        ) < 0:
+            raise RuntimeError("Failed to add a native Metal collective stage")
+
+    def run_step(self, step_gen: int) -> dict[str, float | str]:
+        return self.run_steps(step_gen, 1)[0]
+
+    def run_steps(self, start_step_gen: int, n_steps: int) -> list[dict[str, float | str]]:
+        """Run consecutive generations synchronously in one native call."""
+        from .metal_solved_exec import _MetalStepTiming
+
+        if start_step_gen < 0 or n_steps < 0 or start_step_gen + n_steps > 1 << 64:
+            raise ValueError("Invalid Metal collective generation range")
+        timings = (_MetalStepTiming * n_steps)()
+        with self._lock:
+            if not self._graph:
+                raise RuntimeError("Native Metal collective executor is closed")
+            rc = self._lib.mesh_metal_graph_run_collective_steps(self._graph, start_step_gen, n_steps, timings)
+        if rc != 0:
+            raise RuntimeError(f"Native Metal collective execution failed (rc={rc})")
+        return [timing.as_dict(self.active_transport) for timing in timings]
+
+    def close(self) -> None:
+        with self._lock:
+            if self._graph:
+                if self._lib.mesh_metal_graph_drain(self._graph) != 0:
+                    raise RuntimeError("Timed out draining the native Metal collective")
+                self._lib.mesh_metal_graph_destroy(self._graph)
+                self._graph = 0
+                self._stages = ()
+                self._session = self._device = None
+
+    def __del__(self) -> None:
+        if getattr(self, "_graph", 0):
+            self.close()
+
 __all__ = [
-    "DirectRingCrossing", "LiveMeshDmaCaps", "Mesh0AotSession",
+    "DirectRingCrossing", "LiveMeshDmaCaps", "Mesh0AotSession", "MetalCollectiveStage", "NativeMetalCollectiveExecutor",
     "WIRE_CODEC_PAGE_SPEC", "_emit_pub_had_flush_ir", "build_transfer_bindings",
     "compile_mesh0_aot_collective_metallib", "compute_metal_group_expected_counts",
     "emit_scalar_expr_air", "pack_pub_cfg_words", "wire_codec_pages_for_elems",

@@ -342,6 +342,32 @@ class MetalPipeline(_MetalHandle):
         self.max_threads_per_tg, self.simd_width = int(max_threads_per_tg), int(simd_width)
 
 
+class _MetalStepTiming(ctypes.Structure):
+    _fields_ = [
+        ("wall_us", ctypes.c_double), ("gpu_us", ctypes.c_double),
+        ("kick_to_gpu_us", ctypes.c_double), ("prepare_us", ctypes.c_double),
+        ("source", ctypes.c_int),
+    ]
+
+    def as_dict(self, active_transport: str) -> dict[str, float | str]:
+        return {
+            "wall_us": self.wall_us,
+            "gpu_us": self.gpu_us,
+            "host_overhead_us": max(0.0, self.wall_us - self.gpu_us) if math.isfinite(self.gpu_us) else self.gpu_us,
+            "prepare_us": self.prepare_us,
+            "kick_to_gpu_us": self.kick_to_gpu_us,
+            "active_transport": active_transport,
+            "timing_source": ("unavailable", "gpu_counters", "coherent_markers", "command_buffer")[self.source],
+        }
+
+
+def _set_native_icb_controls(lib: ctypes.CDLL, graph: int, dev: MetalDevice, cap: Any = None) -> None:
+    psos = dev.icb_control_pipelines(cap)
+    names = ("wait_step", "sig_step", "cb_finished", "copy_u32", "ingest_u32", "publish_u32")
+    if lib.mesh_metal_graph_set_icb_control_psos(graph, *(psos[f"air_icb_{name}"].handle for name in names)) != 0:
+        raise RuntimeError("mesh_metal_graph_set_icb_control_psos failed")
+
+
 def _load_metal_graph_exec_lib() -> ctypes.CDLL:
     global _METAL_GRAPH_EXEC_LIB
     with _FFI_LOCK:
@@ -375,6 +401,7 @@ def _load_metal_graph_exec_lib() -> ctypes.CDLL:
         _bind_c(lib, "mesh_metal_graph_available", [vp], ci)
         _bind_c(lib, "mesh_metal_graph_create", [vp, vp, ci, ci, vp, vp, vp], vp)
         _bind_c(lib, "mesh_metal_graph_destroy", [vp], None)
+        _bind_c(lib, "mesh_metal_graph_drain", [vp], ci)
         _bind_c(lib, "mesh_metal_graph_set_megakernel", [vp, vp, u32, u32, ci, vp, vp, vp], ci)
         _bind_c(lib, "mesh_metal_graph_set_megakernel_domains", [vp, ci, vp, vp, vp, vp, vp, ci, vp, vp, vp], ci)
         _bind_c(lib, "mesh_metal_graph_set_icb_control_psos", [vp, vp, vp, vp, vp, vp, vp], ci)
@@ -392,6 +419,13 @@ def _load_metal_graph_exec_lib() -> ctypes.CDLL:
         _bind_c(lib, "mesh_metal_graph_submit_with_inputs", [vp, ci, u64, ci, vp, vp, ci, ci, ci, ci, ctypes.POINTER(u32), ctypes.POINTER(vp)], ci)
         _bind_c(lib, "mesh_metal_graph_wait", [vp, u32, ci], ci)
         _bind_c(lib, "mesh_metal_graph_slot_gpu_us", [vp, ci], f64)
+        _bind_c(lib, "mesh_metal_graph_slot_wall_us", [vp, ci], f64)
+        _bind_c(lib, "mesh_metal_graph_uses_gpu_counters", [vp], ci)
+        _bind_c(lib, "mesh_metal_graph_slot_timing", [vp, ci, ctypes.POINTER(_MetalStepTiming)], None)
+        _bind_c(lib, "mesh_metal_graph_run_collective_steps", [vp, u64, u64, ctypes.POINTER(_MetalStepTiming)], ci)
+        _bind_c(lib, "mesh_metal_graph_set_ring_patch_counters", [vp, u64, u64, vp], ci)
+        _bind_c(lib, "mesh_metal_graph_add_ring_crossing_patch", [vp, ci, u64, vp, vp, vp, ci, vp, vp, vp], ci)
+        _bind_c(lib, "mesh_metal_pipeline_supports_icb", [vp], ci)
         _bind_c(lib, "mesh_metal_graph_run_sync", [vp, ci, u64, ci, vp, vp, ci], ci)
         _bind_c(lib, "mesh_metal_graph_register_nocopy", [vp, vp, u64], u64)
         _bind_c(lib, "mesh_metal_graph_unregister_nocopy", [vp, vp], None)
@@ -690,10 +724,19 @@ class MetalDevice:
                 self._rt.release(lib)
             return pipes
 
-    def icb_control_pipelines(self, cap: Any) -> dict[str, MetalPipeline]:
-        key = str(getattr(cap, "key", "default"))
+    def icb_control_pipelines(self, cap: Any = None) -> dict[str, MetalPipeline]:
+        key = cap.key if cap is not None else "metal4_icb_control"
         if key not in self._icb_ctrl_pipes:
             from .air_emitter import compile_air_icb_control_metallib
+            if cap is None:
+                from .hardware_model import _build_air_capability, load_capabilities_db
+                # Control kernels use the portable Metal 4 AIR target, without a tensor-op dependency.
+                baseline = next(
+                    rec for rec in load_capabilities_db()["capabilities"].values()
+                    if rec["target_triple"] == "air64_v28-apple-macosx26.0.0"
+                    and rec["tensorops_abi"]["version"] == 1
+                )
+                cap = _build_air_capability(key, baseline)
             blob = compile_air_icb_control_metallib(cap)
             self._icb_ctrl_pipes[key] = self.compile_metallib_pipelines(
                 blob, ("air_icb_wait_step", "air_icb_sig_step", "air_icb_cb_finished", "air_icb_copy_u32", "air_icb_ingest_u32", "air_icb_publish_u32"),
@@ -1484,17 +1527,7 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                 else:
                     requested = ExecutionTransport.PERSISTENT_ICB
             if requested is ExecutionTransport.PERSISTENT_ICB and mtl_ver >= 4:
-                icb_psos = self.device.icb_control_pipelines(air_capability_for_node(self.node_arch))
-                if lib.mesh_metal_graph_set_icb_control_psos(
-                    g_ptr,
-                    icb_psos["air_icb_wait_step"].handle,
-                    icb_psos["air_icb_sig_step"].handle,
-                    icb_psos["air_icb_cb_finished"].handle,
-                    icb_psos["air_icb_copy_u32"].handle,
-                    icb_psos["air_icb_ingest_u32"].handle,
-                    icb_psos["air_icb_publish_u32"].handle,
-                ) != 0:
-                    raise RuntimeError("mesh_metal_graph_set_icb_control_psos failed")
+                _set_native_icb_controls(lib, g_ptr, self.device, air_capability_for_node(self.node_arch))
             for res_src in (self.device.mesh0_extent_resources, self._direct_ring.rx_resident_resources if self._direct_ring is not None else None):
                 if res_src is not None:
                     res_arr, count = res_src
@@ -1815,6 +1848,8 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                     self._gen_output_bufs = mega_out_bufs
                     self._gen_output_views = tuple(tuple(ob.as_tensor(sp.shape, sp.dtype, 0) for sp, ob in zip(self._output_specs, mega_out_bufs[g])) for g in range(self._gen_slots))
                     self._gen_output_rets = tuple(None if not vs else (vs[0] if len(vs) == 1 else vs) for vs in self._gen_output_views)
+            if self._direct_ring is not None and self._active_transport is ExecutionTransport.PERSISTENT_ICB:
+                self._direct_ring._register_native_ring_patches(lib, g_ptr)
             self._native_lib, self._native_graph, self._native_mtl_ver = lib, g_ptr, mtl_ver
         except Exception:
             lib.mesh_metal_graph_destroy(g_ptr)
@@ -2335,7 +2370,7 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
             self.wait_step(self._inflight[0])
         step_gen, self._step_gen = self._step_gen, self._step_gen + 1
         g_slot = step_gen % self._gen_slots
-        if self._direct_ring is not None:
+        if self._direct_ring is not None and self._active_transport is not ExecutionTransport.PERSISTENT_ICB:
             self._direct_ring.prepare_step(step_gen)
         keep = self._fill_input_ptrs(inputs)
         has_prev = 1 if self._inflight else 0
@@ -2553,6 +2588,21 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
             p.cmd.wait()
             for ec in p.extra_cmds:
                 ec.wait()
+    def slot_timing(self, g_slot: int) -> dict[str, float | str]:
+        """Return native timing for the last observed persistent ICB step in a generation slot.
+
+        When a hardware sample is unavailable, GPU span is timed between host
+        observations of the GPU's coherent start and completion markers.
+        Unobserved spans are NaN.
+        """
+        if self._active_transport is not ExecutionTransport.PERSISTENT_ICB or not self._native_graph:
+            raise RuntimeError("slot_timing requires an open persistent ICB graph")
+        if not 0 <= g_slot < self._gen_slots:
+            raise IndexError(g_slot)
+        timing = _MetalStepTiming()
+        self._native_lib.mesh_metal_graph_slot_timing(self._native_graph, g_slot, ctypes.byref(timing))
+        return timing.as_dict(self._active_transport.value)
+
     def _run_native_icb(self, inputs: tuple[torch.Tensor, ...]) -> Any:
         if self._inflight:
             return self.wait_step(self._submit_native(inputs))
@@ -2560,7 +2610,7 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
             raise ValueError(f"Expected {len(self._input_bindings)} inputs ({self.user_input_names}), got {len(inputs)}")
         step_gen, self._step_gen = self._step_gen, self._step_gen + 1
         g_slot = step_gen % self._gen_slots
-        if self._direct_ring is not None:
+        if self._direct_ring is not None and self._active_transport is not ExecutionTransport.PERSISTENT_ICB:
             self._direct_ring.prepare_step(step_gen)
         keep = self._fill_input_ptrs(inputs, allow_nocopy=True)
         assert self._native_lib is not None
@@ -2612,6 +2662,8 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
             fin.detach()
         self._nocopy_registered.clear()
         if self._native_graph and self._native_lib is not None:
+            if self._native_lib.mesh_metal_graph_drain(self._native_graph) != 0:
+                raise RuntimeError("Timed out draining the native Metal graph")
             self._native_lib.mesh_metal_graph_destroy(self._native_graph)
             self._native_graph = 0
         if self._direct_ring is not None:

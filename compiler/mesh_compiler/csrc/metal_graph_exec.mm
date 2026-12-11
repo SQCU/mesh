@@ -2,8 +2,10 @@
 #import <Metal/Metal.h>
 #import <Foundation/Foundation.h>
 #import <dispatch/dispatch.h>
+#import <mach/mach_time.h>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -191,7 +193,56 @@ struct PendingIcbStep {
     uint32_t seq;
     uint32_t loc;
     uint32_t len;
+    int gen_slot;
+    uint64_t step_gen;
 };
+
+enum MeshMetalTimingSource {
+    MESH_MTL_TIMING_UNAVAILABLE = 0,
+    MESH_MTL_TIMING_GPU_COUNTERS = 1,
+    MESH_MTL_TIMING_COHERENT_MARKERS = 2,
+    MESH_MTL_TIMING_COMMAND_BUFFER = 3,
+};
+
+struct SlotTiming {
+    uint64_t kick = 0;
+    uint64_t ack = 0;
+    uint64_t observed_done = 0;
+    double wall_us = NAN;
+    double gpu_us = NAN;
+    double kick_to_gpu_us = NAN;
+    double prepare_us = 0.0;
+    NSUInteger counter_index = 0;
+    int source = MESH_MTL_TIMING_UNAVAILABLE;
+};
+
+struct IcbTimestampPair {
+    uint64_t start;
+    uint64_t end;
+};
+
+struct RingKickPatch {
+    uint32_t *word;
+    uint32_t port;
+    uint32_t base;
+};
+
+struct RingCrossingPatch {
+    uint64_t id;
+    uint64_t *tx_epoch;
+    uint64_t *await_epoch;
+    uint32_t *local_gen;
+    std::vector<RingKickPatch> kicks;
+};
+
+static double mach_tick_us() {
+    static const double tick_us = [] {
+        mach_timebase_info_data_t tb;
+        mach_timebase_info(&tb);
+        return (double)tb.numer / (1000.0 * tb.denom);
+    }();
+    return tick_us;
+}
 
 struct MeshMetalGraph {
     __strong id<MTLDevice> dev;
@@ -239,6 +290,12 @@ struct MeshMetalGraph {
     std::vector<__strong id<MTLCommandBuffer>> slot_last_cb3;
     std::vector<uint32_t> slot_seq;
 
+    std::vector<SlotTiming> timing;
+    std::vector<std::vector<RingCrossingPatch>> ring_patches;
+    uint64_t ring_crossings = 0;
+    uint64_t ring_mask = 0;
+    uint64_t *ring_producers = nullptr;
+
     // Persistent ICB state
     __strong id<MTLComputePipelineState> pso_icb_wait;
     __strong id<MTLComputePipelineState> pso_icb_sig;
@@ -258,23 +315,28 @@ struct MeshMetalGraph {
     uint32_t icb_cb_id[2];
     __strong id icb_alloc[2];
     __strong id icb_cb[2];
+    __strong id<MTLSharedEvent> icb_window_finished;
     __strong id<MTLBuffer> icb_go_buf;
     __strong id<MTLBuffer> icb_ctr_buf;
     __strong id<MTLBuffer> icb_ctrl_buf;
-    __strong id<MTLBuffer> icb_cb_done_buf;
-    __strong id<MTLBuffer> icb_cb_id_buf;
     __strong id<MTLBuffer> icb_rng_buf;
     __strong id<MTLBuffer> icb_gpu_rng_buf;
     std::atomic<uint32_t> *icb_go_ptr;
     std::atomic<uint32_t> *icb_ctr_ptr;
     std::atomic<uint32_t> *icb_ctrl_ptr;
-    std::atomic<uint32_t> *icb_cb_done_ptr;
-    uint32_t *icb_cb_id_ptr;
     uint8_t *icb_rng_ptr;
     std::vector<__strong id> icb_wait_atabs; // [2 * icb_win]
+    uint32_t *icb_gpu_rng_ptr = nullptr;
     __strong id icb_sig_atab;
-    __strong id icb_fin_atab[2];
     std::vector<PendingIcbStep> icb_inflight;
+    __strong id icb_counters;
+    __strong id<MTLBuffer> icb_timestamps;
+    const IcbTimestampPair *icb_timestamps_ptr = nullptr;
+    __strong id<MTLFence> icb_samples_fence;
+    __strong id<MTLFence> icb_resolve_fence;
+    double icb_gpu_tick_us = 0.0;
+    uint64_t icb_gpu_reference = 0;
+    uint64_t icb_cpu_reference_ns = 0;
 
     // Persistent Cooperative Mega-Kernel state
     std::vector<MegaDomainDispatch> mega_domains;
@@ -352,8 +414,52 @@ static inline void refresh_mtl3_timing(MeshMetalGraph *g, int slot) {
     }
 }
 
-static inline void refresh_icb_timing(MeshMetalGraph *g, int slot) {
-    (void)g; (void)slot;
+static void refresh_icb_timing(MeshMetalGraph *g, int slot) {
+    auto &timing = g->timing[slot];
+    if (!std::isnan(timing.gpu_us) || !timing.observed_done) return;
+    double kick_us = timing.kick * mach_tick_us();
+    double done_us = timing.observed_done * mach_tick_us();
+    if (g->icb_counters) {
+        auto [start, end] = g->icb_timestamps_ptr[timing.counter_index / 2];
+        if (start && end >= start && end != UINT64_MAX) {
+            double offset_us = (double)((int64_t)start - (int64_t)g->icb_gpu_reference) * g->icb_gpu_tick_us;
+            double start_us = g->icb_cpu_reference_ns / 1000.0 + offset_us;
+            double span_us = (end - start) * g->icb_gpu_tick_us;
+            // A reused counter slot can still contain a sample from the previous window.
+            if (start_us >= kick_us && start_us + span_us <= done_us) {
+                timing.source = MESH_MTL_TIMING_GPU_COUNTERS;
+                timing.gpu_us = span_us;
+                timing.kick_to_gpu_us = start_us - kick_us;
+                g->fb_state->start_sec[slot] = start_us * 1e-6;
+                g->fb_state->end_sec[slot] = (start_us + span_us) * 1e-6;
+                return;
+            }
+        }
+    }
+    if (timing.ack) {
+        timing.source = MESH_MTL_TIMING_COHERENT_MARKERS;
+        timing.kick_to_gpu_us = (timing.ack - timing.kick) * mach_tick_us();
+        timing.gpu_us = (timing.observed_done - timing.ack) * mach_tick_us();
+        g->fb_state->start_sec[slot] = timing.ack * mach_tick_us() * 1e-6;
+        g->fb_state->end_sec[slot] = done_us * 1e-6;
+    }
+}
+
+static inline double patch_ring_step(MeshMetalGraph *g, uint64_t step_gen) {
+    if (!g->ring_producers) return 0.0;
+    uint64_t begin = mach_absolute_time();
+    uint64_t epoch_base = step_gen * g->ring_crossings + 1;
+    uint32_t local_gen = (uint32_t)(step_gen / g->gen_slots + 1);
+    for (const auto &crossing : g->ring_patches[step_gen % g->gen_slots]) {
+        uint64_t epoch = epoch_base + crossing.id;
+        *crossing.tx_epoch = epoch;
+        *crossing.await_epoch = epoch;
+        *crossing.local_gen = local_gen;
+        for (const auto &kick : crossing.kicks) {
+            *kick.word = kick.base + (uint32_t)(g->ring_producers[kick.port]++ & g->ring_mask);
+        }
+    }
+    return (mach_absolute_time() - begin) * mach_tick_us();
 }
 
 @implementation MeshMetalTimestampHandle
@@ -411,7 +517,7 @@ kernel void mesh_mark_done_inc(device atomic_uint* flag [[buffer(0)]],
 // =========================================================================
 
 static void icb_submit_window_cb(MeshMetalGraph *g, int cb_idx) {
-    if (@available(macOS 26.0, *)) {
+    if (@available(macOS 26.0, *)) @autoreleasepool {
         id<MTL4CommandQueue> q = (id<MTL4CommandQueue>)g->q4[0];
         id<MTL4CommandAllocator> alloc = (id<MTL4CommandAllocator>)g->icb_alloc[cb_idx];
         id<MTL4CommandBuffer> cb = (id<MTL4CommandBuffer>)g->icb_cb[cb_idx];
@@ -419,9 +525,6 @@ static void icb_submit_window_cb(MeshMetalGraph *g, int cb_idx) {
 
         uint32_t cid = ++g->icb_last_cb_id;
         g->icb_cb_id[cb_idx] = cid;
-        g->icb_cb_id_ptr[cb_idx * 64] = cid;
-        std::atomic_thread_fence(std::memory_order_release);
-
         [alloc reset];
         [cb beginCommandBufferWithAllocator:alloc];
         [cb useResidencySet:rset];
@@ -442,40 +545,53 @@ static void icb_submit_window_cb(MeshMetalGraph *g, int cb_idx) {
             [ce setComputePipelineState:g->pso_icb_wait];
             [ce setArgumentTable:(id<MTL4ArgumentTable>)g->icb_wait_atabs[slot_idx]];
             [ce dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
-            [ce barrierAfterEncoderStages:MTLStageAll
-                      beforeEncoderStages:MTLStageAll
-                        visibilityOptions:MTL4VisibilityOptionDevice];
-            [ce executeCommandsInBuffer:g->icb indirectBuffer:gpu_rng_va];
-            [ce barrierAfterEncoderStages:MTLStageAll
-                      beforeEncoderStages:MTLStageAll
-                        visibilityOptions:MTL4VisibilityOptionDevice];
+            // The wait kernel publishes a nonzero range length only for a live replay.
+            [ce barrierAfterEncoderStages:MTLStageDispatch
+                      beforeEncoderStages:MTLStageDispatch
+                        visibilityOptions:(MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias)];
+            id<MTL4CounterHeap> heap = (id<MTL4CounterHeap>)g->icb_counters;
+            if (heap) [ce writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:heap atIndex:2 * slot_idx];
+            [ce executeCommandsInBuffer:g->icb indirectBuffer:gpu_rng_va + 16ull * slot_idx];
+            if (heap) {
+                [ce writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:heap atIndex:2 * slot_idx + 1];
+                [ce updateFence:g->icb_samples_fence afterEncoderStages:MTLStageDispatch];
+                [ce endEncoding];
+                uint64_t addr = g->icb_timestamps.gpuAddress + sizeof(IcbTimestampPair) * slot_idx;
+                [cb resolveCounterHeap:heap withRange:NSMakeRange(2 * slot_idx, 2)
+                            intoBuffer:MTL4BufferRangeMake(addr, 16)
+                             waitFence:g->icb_samples_fence updateFence:g->icb_resolve_fence];
+                ce = [cb computeCommandEncoder];
+                [ce waitForFence:g->icb_resolve_fence beforeEncoderStages:MTLStageDispatch];
+                [ce barrierAfterQueueStages:(MTLStageDispatch | MTLStageBlit)
+                               beforeStages:MTLStageDispatch
+                          visibilityOptions:(MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias)];
+            } else {
+                [ce barrierAfterEncoderStages:MTLStageDispatch
+                          beforeEncoderStages:MTLStageDispatch
+                            visibilityOptions:(MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias)];
+            }
             [ce setComputePipelineState:g->pso_icb_sig];
             [ce setArgumentTable:(id<MTL4ArgumentTable>)g->icb_sig_atab];
             [ce dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
         }
-        [ce barrierAfterEncoderStages:MTLStageDispatch
-                  beforeEncoderStages:MTLStageDispatch
-                    visibilityOptions:MTL4VisibilityOptionDevice];
-        [ce setComputePipelineState:g->pso_icb_cb_fin];
-        [ce setArgumentTable:(id<MTL4ArgumentTable>)g->icb_fin_atab[cb_idx]];
-        [ce dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
         [ce endEncoding];
         [cb endCommandBuffer];
         [q commit:&cb count:1];
+        [q signalEvent:g->icb_window_finished value:cid];
     }
 }
 
-static void icb_drain_parked(MeshMetalGraph *g) {
-    if (!g->icb_live) return;
-    g->icb_ctrl_ptr->store(1u, std::memory_order_release);
+static bool icb_drain_parked(MeshMetalGraph *g) {
+    if (!g->icb_live) return true;
+    // Let an active replay publish completion before the next wait parks the window.
     g->icb_go_ptr->store(0xFFFFFFFFu, std::memory_order_release);
-    uint32_t target = g->icb_last_cb_id;
-    (void)wait_atomic_ge_bounded(g->icb_cb_done_ptr, target, 5000);
+    if (![g->icb_window_finished waitUntilSignaledValue:g->icb_last_cb_id timeoutMS:5000]) return false;
     g->icb_live = false;
     g->icb_next_queued = false;
     g->icb_pos = 0;
     g->icb_active_cb = 0;
     release_active_resident_if_self(g);
+    return true;
 }
 
 static void icb_arm_fresh(MeshMetalGraph *g, uint32_t base_seq) {
@@ -501,11 +617,8 @@ static inline void icb_write_slot_range(MeshMetalGraph *g, int cb_idx, int pos, 
     std::atomic_thread_fence(std::memory_order_release);
 }
 
-static inline void icb_trigger_slot(MeshMetalGraph *g, uint32_t seq, uint32_t loc, uint32_t len) {
-    if (!g->icb_live || g->icb_ctrl_ptr->load(std::memory_order_acquire) != 0) {
-        icb_drain_parked(g);
-        icb_arm_fresh(g, seq - 1);
-    } else if (g->icb_pos == g->icb_win) {
+static inline bool icb_trigger_slot(MeshMetalGraph *g, const PendingIcbStep &step) {
+    if (g->icb_pos == g->icb_win) {
         g->icb_active_cb ^= 1;
         g->icb_pos = 0;
         g->icb_next_queued = false;
@@ -513,43 +626,75 @@ static inline void icb_trigger_slot(MeshMetalGraph *g, uint32_t seq, uint32_t lo
     if (!g->icb_next_queued && g->icb_pos >= (g->icb_win >> 1)) {
         int nxt = g->icb_active_cb ^ 1;
         uint32_t prev_id = g->icb_cb_id[nxt];
-        (void)wait_atomic_ge_bounded(g->icb_cb_done_ptr, prev_id, mesh_wait_timeout_ms());
+        if (prev_id && ![g->icb_window_finished waitUntilSignaledValue:prev_id timeoutMS:mesh_wait_timeout_ms()]) return false;
         icb_submit_window_cb(g, nxt);
         g->icb_next_queued = true;
     }
-    icb_write_slot_range(g, g->icb_active_cb, g->icb_pos, loc, len);
-    g->icb_pos++;
-    g->icb_go_ptr->store(seq, std::memory_order_release);
+    icb_write_slot_range(g, g->icb_active_cb, g->icb_pos, step.loc, step.len);
+    auto &timing = g->timing[step.gen_slot];
+    uint32_t window_slot = g->icb_active_cb * g->icb_win + g->icb_pos++;
+    timing.counter_index = 2 * window_slot;
+    std::atomic_ref<uint32_t>(g->icb_gpu_rng_ptr[4 * window_slot + 1]).store(0, std::memory_order_relaxed);
+    timing.ack = 0;
+    // Retries reuse the prepared RDMA epochs and keep the original host start.
+    if (!timing.kick) {
+        timing.prepare_us = patch_ring_step(g, step.step_gen);
+        timing.kick = mach_absolute_time();
+    }
+    g->icb_go_ptr->store(step.seq, std::memory_order_release);
+    return true;
+}
+
+static void icb_observe_completed(MeshMetalGraph *g, uint32_t done) {
+    auto &pending = g->icb_inflight;
+    if (pending.empty() || pending.front().seq > done) return;
+    uint64_t observed = mach_absolute_time();
+    auto completed = pending.begin();
+    for (; completed != pending.end() && completed->seq <= done; ++completed) {
+        int slot = completed->gen_slot;
+        if (g->slot_seq[slot] != completed->seq) continue;
+        auto &timing = g->timing[slot];
+        timing.observed_done = observed;
+        timing.wall_us = (observed - timing.kick) * mach_tick_us();
+        refresh_icb_timing(g, slot);
+    }
+    pending.erase(pending.begin(), completed);
+}
+
+static bool icb_restart(MeshMetalGraph *g) {
+    if (!icb_drain_parked(g)) return false;
+    uint32_t done = g->done_flag_ptr->load(std::memory_order_acquire);
+    icb_observe_completed(g, done);
+    if (!g->icb_inflight.empty()) {
+        icb_arm_fresh(g, done);
+        for (const auto &step : g->icb_inflight) {
+            if (!icb_trigger_slot(g, step)) return false;
+        }
+    }
+    return true;
 }
 
 static int icb_wait_impl(MeshMetalGraph *g, uint32_t seq, int g_slot) {
-    (void)g_slot;
     auto *fp = g->done_flag_ptr;
     auto *cp = g->icb_ctrl_ptr;
+    SlotTiming *timing = (g_slot >= 0 && g_slot < g->gen_slots) ? &g->timing[g_slot] : nullptr;
     const auto t0 = std::chrono::steady_clock::now();
     const int64_t timeout_ms = mesh_wait_timeout_ms();
     uint32_t spins = 0;
     int replays = 0;
     while (true) {
-        if (fp->load(std::memory_order_acquire) >= seq) {
-            while (!g->icb_inflight.empty() && g->icb_inflight.front().seq <= seq) {
-                g->icb_inflight.erase(g->icb_inflight.begin());
-            }
+        uint32_t done = fp->load(std::memory_order_acquire);
+        if (done >= seq) {
+            icb_observe_completed(g, done);
             return 0;
         }
+        if (timing && !timing->ack && g->slot_seq[g_slot] == seq &&
+            std::atomic_ref<uint32_t>(g->icb_gpu_rng_ptr[2 * timing->counter_index + 1]).load(std::memory_order_acquire) &&
+            fp->load(std::memory_order_acquire) < seq) {
+            timing->ack = mach_absolute_time();
+        }
         if (cp->load(std::memory_order_acquire) != 0) {
-            if (++replays > 3) {
-                icb_drain_parked(g);
-                return -5;
-            }
-            uint32_t done_so_far = fp->load(std::memory_order_acquire);
-            icb_drain_parked(g);
-            icb_arm_fresh(g, done_so_far);
-            for (const auto &ps : g->icb_inflight) {
-                if (ps.seq > done_so_far) {
-                    icb_trigger_slot(g, ps.seq, ps.loc, ps.len);
-                }
-            }
+            if (++replays > 3 || !icb_restart(g)) return -5;
         }
         if ((++spins & 4095u) == 0u) {
             const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -596,8 +741,9 @@ static int icb_submit_with_inputs_core(
     uint32_t *out_seq,
     void **out_timing_handle
 ) {
-    (void)step_gen; (void)use_input_blits; (void)use_output_blits; (void)serialize_with_prev;
+    (void)use_input_blits; (void)use_output_blits; (void)serialize_with_prev;
     if (n_inputs != (int)g->inputs.size()) return -2;
+    icb_observe_completed(g, g->done_flag_ptr->load(std::memory_order_acquire));
     const bool nocopy_safe = (allow_nocopy != 0) && g->icb_inflight.empty();
     for (int i = 0; i < n_inputs; i++) {
         auto &ib = g->inputs[i];
@@ -640,8 +786,14 @@ static int icb_submit_with_inputs_core(
 
     uint32_t loc = (uint32_t)g_slot * g->icb_slot_stride;
     uint32_t len = g->icb_slot_stride;
-    g->icb_inflight.push_back({seq, loc, len});
-    icb_trigger_slot(g, seq, loc, len);
+    g->timing[g_slot] = SlotTiming{};
+    g->fb_state->start_sec[g_slot] = g->fb_state->end_sec[g_slot] = 0.0;
+    g->icb_inflight.push_back({seq, loc, len, g_slot, step_gen});
+    if (!g->icb_live || g->icb_ctrl_ptr->load(std::memory_order_acquire) != 0) {
+        if (!icb_restart(g)) return -5;
+    } else if (!icb_trigger_slot(g, g->icb_inflight.back())) {
+        return -5;
+    }
 
     if (out_seq) *out_seq = seq;
     if (out_timing_handle) *out_timing_handle = (__bridge void *)th;
@@ -690,9 +842,8 @@ static int icb_run_sync_impl(
 
 static double icb_slot_gpu_us_impl(MeshMetalGraph *g, int g_slot) {
     refresh_icb_timing(g, g_slot);
-    double s = g->fb_state->start_sec[g_slot];
-    double e = g->fb_state->end_sec[g_slot];
-    return (e > s && s > 0.0) ? ((e - s) * 1e6) : 0.0;
+    double us = g->timing[g_slot].gpu_us;
+    return std::isnan(us) ? 0.0 : us;
 }
 
 static void icb_shutdown_impl(MeshMetalGraph *g) {
@@ -1543,6 +1694,10 @@ void *mesh_metal_compile_pso_icb(void *device_ptr, void *fn_ptr, void **out_err_
     }
 }
 
+int mesh_metal_pipeline_supports_icb(void *pso) {
+    return ((__bridge id<MTLComputePipelineState>)pso).supportIndirectCommandBuffers;
+}
+
 int mesh_metal_graph_available(void *device_ptr) {
     if (!device_ptr) return 0;
     id<MTLDevice> dev = (__bridge id<MTLDevice>)device_ptr;
@@ -1569,6 +1724,8 @@ MeshMetalGraph *mesh_metal_graph_create(
         g->const_slab_bytes = 0;
         g->next_seq = 0;
         g->fb_state = std::make_shared<FeedbackState>(gen_slots);
+        g->timing.resize(gen_slots);
+        g->ring_patches.resize(gen_slots);
         g->icb_slot_stride = 0;
         g->icb_win = 256;
         g->icb_live = false;
@@ -2167,7 +2324,9 @@ int mesh_metal_graph_finalize_with_plan(MeshMetalGraph *g, int requested_transpo
                 uint32_t max_slot = 4;
                 for (const auto &st : g->steps) {
                     if (st.kind != 0) continue;
-                    for (const auto &bb : st.slot_bufs[0]) if (bb.slot + 1 > max_slot) max_slot = bb.slot + 1;
+                    for (const auto &bindings : st.slot_bufs) {
+                        for (const auto &bb : bindings) if (bb.slot + 1 > max_slot) max_slot = bb.slot + 1;
+                    }
                     for (const auto &cb : st.consts) if (cb.slot + 1 > max_slot) max_slot = cb.slot + 1;
                 }
 
@@ -2254,34 +2413,52 @@ int mesh_metal_graph_finalize_with_plan(MeshMetalGraph *g, int requested_transpo
                     g->icb_go_buf = [g->dev newBufferWithLength:16384 options:MTLResourceStorageModeShared];
                     g->icb_ctr_buf = [g->dev newBufferWithLength:16384 options:MTLResourceStorageModeShared];
                     g->icb_ctrl_buf = [g->dev newBufferWithLength:16384 options:MTLResourceStorageModeShared];
-                    g->icb_cb_done_buf = [g->dev newBufferWithLength:16384 options:MTLResourceStorageModeShared];
-                    g->icb_cb_id_buf = [g->dev newBufferWithLength:16384 options:MTLResourceStorageModeShared];
                     size_t rng_bytes = ((size_t)(2 * g->icb_win) * 16u + 16383u) & ~16383u;
                     g->icb_rng_buf = [g->dev newBufferWithLength:rng_bytes options:MTLResourceStorageModeShared];
                     g->icb_gpu_rng_buf = [g->dev newBufferWithLength:16384 options:MTLResourceStorageModeShared];
                     memset(g->icb_go_buf.contents, 0, 16384);
                     memset(g->icb_ctr_buf.contents, 0, 16384);
                     memset(g->icb_ctrl_buf.contents, 0, 16384);
-                    memset(g->icb_cb_done_buf.contents, 0, 16384);
-                    memset(g->icb_cb_id_buf.contents, 0, 16384);
                     memset(g->icb_rng_buf.contents, 0, rng_bytes);
                     memset(g->icb_gpu_rng_buf.contents, 0, 16384);
 
                     g->icb_go_ptr = reinterpret_cast<std::atomic<uint32_t> *>(g->icb_go_buf.contents);
                     g->icb_ctr_ptr = reinterpret_cast<std::atomic<uint32_t> *>(g->icb_ctr_buf.contents);
                     g->icb_ctrl_ptr = reinterpret_cast<std::atomic<uint32_t> *>(g->icb_ctrl_buf.contents);
-                    g->icb_cb_done_ptr = reinterpret_cast<std::atomic<uint32_t> *>(g->icb_cb_done_buf.contents);
-                    g->icb_cb_id_ptr = reinterpret_cast<uint32_t *>(g->icb_cb_id_buf.contents);
                     g->icb_rng_ptr = reinterpret_cast<uint8_t *>(g->icb_rng_buf.contents);
+                    g->icb_gpu_rng_ptr = static_cast<uint32_t *>(g->icb_gpu_rng_buf.contents);
 
                     [allocs addObject:g->icb];
                     [allocs addObject:g->icb_go_buf];
                     [allocs addObject:g->icb_ctr_buf];
                     [allocs addObject:g->icb_ctrl_buf];
-                    [allocs addObject:g->icb_cb_done_buf];
-                    [allocs addObject:g->icb_cb_id_buf];
                     [allocs addObject:g->icb_rng_buf];
                     [allocs addObject:g->icb_gpu_rng_buf];
+
+                    const char *gpu_counters = std::getenv("MESH_METAL_ICB_GPU_COUNTERS");
+                    uint64_t gpu_hz = gpu_counters && std::strcmp(gpu_counters, "1") == 0
+                        ? [g->dev queryTimestampFrequency] : 0;
+                    if (gpu_hz) {
+                        MTL4CounterHeapDescriptor *counter_desc = [MTL4CounterHeapDescriptor new];
+                        counter_desc.type = MTL4CounterHeapTypeTimestamp;
+                        counter_desc.count = 4 * g->icb_win;
+                        g->icb_counters = [g->dev newCounterHeapWithDescriptor:counter_desc error:nullptr];
+                        g->icb_timestamps = [g->dev newBufferWithLength:sizeof(IcbTimestampPair) * 2 * g->icb_win options:MTLResourceStorageModeShared];
+                        g->icb_samples_fence = [g->dev newFence];
+                        g->icb_resolve_fence = [g->dev newFence];
+                        if (g->icb_counters && g->icb_timestamps && g->icb_samples_fence && g->icb_resolve_fence &&
+                            [g->dev sizeOfCounterHeapEntry:MTL4CounterHeapTypeTimestamp] == sizeof(uint64_t)) {
+                            g->icb_timestamps_ptr = static_cast<const IcbTimestampPair *>(g->icb_timestamps.contents);
+                            [allocs addObject:g->icb_timestamps];
+                        } else {
+                            g->icb_counters = nil;
+                        }
+                        MTLTimestamp cpu_ns = 0, gpu_ns = 0;
+                        [g->dev sampleTimestamps:&cpu_ns gpuTimestamp:&gpu_ns];
+                        g->icb_gpu_tick_us = 1e6 / gpu_hz;
+                        g->icb_cpu_reference_ns = cpu_ns;
+                        g->icb_gpu_reference = (uint64_t)std::llround((long double)gpu_ns * gpu_hz / 1e9L);
+                    }
 
                     MTLResidencySetDescriptor *rsd = [MTLResidencySetDescriptor new];
                     rsd.initialCapacity = allocs.count + 4;
@@ -2294,7 +2471,8 @@ int mesh_metal_graph_finalize_with_plan(MeshMetalGraph *g, int requested_transpo
                         g->rset4 = rset;
                         g->q4.resize(1);
                         id<MTL4CommandQueue> q = [g->dev newMTL4CommandQueue];
-                        if (!q) { want_icb = false; }
+                        g->icb_window_finished = [g->dev newSharedEvent];
+                        if (!q || !g->icb_window_finished) { want_icb = false; }
                         else {
                             [q addResidencySet:rset];
                             g->q4[0] = q;
@@ -2318,7 +2496,7 @@ int mesh_metal_graph_finalize_with_plan(MeshMetalGraph *g, int requested_transpo
                                 [wt setAddress:ctr_va atIndex:1];
                                 [wt setAddress:ctrl_va atIndex:2];
                                 [wt setAddress:(rng_va + (uint64_t)k * 16ull) atIndex:3];
-                                [wt setAddress:gpu_rng_va atIndex:4];
+                                [wt setAddress:gpu_rng_va + 16ull * k atIndex:4];
                                 g->icb_wait_atabs[k] = wt;
                             }
                             MTL4ArgumentTableDescriptor *atd3 = [MTL4ArgumentTableDescriptor new];
@@ -2329,15 +2507,7 @@ int mesh_metal_graph_finalize_with_plan(MeshMetalGraph *g, int requested_transpo
                             [st setAddress:ctrl_va atIndex:2];
                             g->icb_sig_atab = st;
 
-                            MTL4ArgumentTableDescriptor *atd2 = [MTL4ArgumentTableDescriptor new];
-                            atd2.maxBufferBindCount = 2;
-                            for (int b = 0; b < 2; b++) {
-                                id<MTL4ArgumentTable> ft = [g->dev newArgumentTableWithDescriptor:atd2 error:&err];
-                                [ft setAddress:g->icb_cb_done_buf.gpuAddress atIndex:0];
-                                [ft setAddress:(g->icb_cb_id_buf.gpuAddress + (uint64_t)(b * 256)) atIndex:1];
-                                g->icb_fin_atab[b] = ft;
-                            }
-
+                            g->icb_inflight.reserve(g->gen_slots);
                             for (auto &h : g->slot_handles) h->_is_icb = true;
                             g->active_transport = MESH_MTL_TRANSPORT_PERSISTENT_ICB;
                             g->ops = &kExecOpsPersistentIcb;
@@ -2438,8 +2608,37 @@ int mesh_metal_graph_finalize(MeshMetalGraph *g) {
     return mesh_metal_graph_finalize_with_plan(g, MESH_MTL_TRANSPORT_DIRECT_CB, 256);
 }
 
+int mesh_metal_graph_drain(MeshMetalGraph *g) {
+    if (g->ops == &kExecOpsPersistentIcb && !icb_drain_parked(g)) return -5;
+    return 0;
+}
+
 int mesh_metal_graph_active_transport(MeshMetalGraph *g) {
     return g ? g->active_transport : -1;
+}
+
+int mesh_metal_graph_set_ring_patch_counters(
+    MeshMetalGraph *g, uint64_t crossings, uint64_t mask, uint64_t *producers
+) {
+    if (!g || !producers || !crossings || g->next_seq) return -1;
+    g->ring_crossings = crossings;
+    g->ring_mask = mask;
+    g->ring_producers = producers;
+    return 0;
+}
+
+int mesh_metal_graph_add_ring_crossing_patch(
+    MeshMetalGraph *g, int gen_slot, uint64_t id, uint64_t *tx_epoch,
+    uint64_t *await_epoch, uint32_t *local_gen, int n_kicks,
+    uint32_t *const *words, const uint32_t *ports, const uint32_t *bases
+) {
+    if (!g || gen_slot < 0 || gen_slot >= g->gen_slots || g->next_seq ||
+        !tx_epoch || !await_epoch || !local_gen || n_kicks < 0) return -1;
+    RingCrossingPatch patch{id, tx_epoch, await_epoch, local_gen, {}};
+    patch.kicks.reserve(n_kicks);
+    for (int i = 0; i < n_kicks; ++i) patch.kicks.push_back({words[i], ports[i], bases[i]});
+    g->ring_patches[gen_slot].push_back(std::move(patch));
+    return 0;
 }
 
 int mesh_metal_graph_submit_with_inputs(
@@ -2457,6 +2656,61 @@ int mesh_metal_graph_wait(MeshMetalGraph *g, uint32_t seq, int g_slot) {
 
 double mesh_metal_graph_slot_gpu_us(MeshMetalGraph *g, int g_slot) {
     return g->ops->slot_gpu_us(g, g_slot);
+}
+
+int mesh_metal_graph_uses_gpu_counters(MeshMetalGraph *g) {
+    return g->ops == &kExecOpsPersistentIcb && g->icb_counters != nil;
+}
+
+double mesh_metal_graph_slot_wall_us(MeshMetalGraph *g, int g_slot) {
+    return g->timing[g_slot].wall_us;
+}
+
+struct MeshMetalStepTiming {
+    double wall_us;
+    double gpu_us;
+    double kick_to_gpu_us;
+    double prepare_us;
+    int source;
+};
+
+void mesh_metal_graph_slot_timing(MeshMetalGraph *g, int g_slot, MeshMetalStepTiming *out) {
+    if (g->ops == &kExecOpsPersistentIcb) refresh_icb_timing(g, g_slot);
+    const auto &timing = g->timing[g_slot];
+    *out = {timing.wall_us, timing.gpu_us, timing.kick_to_gpu_us, timing.prepare_us, timing.source};
+}
+
+int mesh_metal_graph_run_collective_steps(
+    MeshMetalGraph *g, uint64_t start_gen, uint64_t n_steps, MeshMetalStepTiming *out
+) {
+    for (uint64_t i = 0; i < n_steps; ++i) {
+        uint64_t gen = start_gen + i;
+        int slot = (int)(gen % g->gen_slots);
+        int rc;
+        if (g->ops == &kExecOpsPersistentIcb) {
+            rc = g->ops->run_sync(g, slot, gen, 0, nullptr, nullptr, 0);
+        } else {
+            auto &timing = g->timing[slot];
+            timing = SlotTiming{};
+            timing.prepare_us = patch_ring_step(g, gen);
+            uint64_t begin = mach_absolute_time();
+            uint32_t seq = 0;
+            rc = g->ops->submit_with_inputs(g, slot, gen, 0, nullptr, nullptr, 0, 0, 0, 1, &seq, nullptr);
+            if (!rc) rc = g->ops->wait(g, seq, slot);
+            timing.wall_us = (mach_absolute_time() - begin) * mach_tick_us();
+            if (!rc) {
+                double gpu_us = g->ops->slot_gpu_us(g, slot);
+                if (gpu_us > 0.0) {
+                    timing.source = MESH_MTL_TIMING_COMMAND_BUFFER;
+                    timing.gpu_us = gpu_us;
+                    timing.kick_to_gpu_us = g->fb_state->start_sec[slot] * 1e6 - begin * mach_tick_us();
+                }
+            }
+        }
+        if (rc) return rc;
+        mesh_metal_graph_slot_timing(g, slot, &out[i]);
+    }
+    return 0;
 }
 
 int mesh_metal_graph_run_sync(
