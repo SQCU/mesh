@@ -312,9 +312,14 @@ class FabricCodecCostModel:
             return _wire_stage_us(wire_b, max(1, math.ceil(math.log2(max(2, p)))), codec_alu_us, stage_elems=max(1, int(round(max(1.0, n_b * tk) / raw_eb)))) + kl_pen
         if op == "p2p":
             return _wire_stage_us(wire_b, 1, codec_alu_us, stage_elems=max(1, int(round(max(1.0, n_b * tk) / raw_eb)))) + kl_pen
-        if op in ("affine_scan_fwd", "affine_scan_rev", "online_softmax_cp", "c0_sum_dq_rs_dkv", "matrix_scan", "online_lse", "welford", "gumbel_max"):
-            h_cnt = 2 * max(1, math.ceil(math.log2(max(2, p)))) if (op.startswith("affine_") or op == "matrix_scan") else ring_hops
-            return _wire_stage_us(ring_bytes, h_cnt, 0.0) + kl_pen
+        if op in ("affine_scan_fwd", "affine_scan_rev", "matrix_scan", "prefix_scan", "suffix_scan"):
+            # Matches fabric_flow_ir.solve_collective_execution_plan C2 cut_exchange tree:
+            # ceil(log2(W)) rounds, each transferring the full carrier wire_b over 1 hop.
+            n_rnds = max(1, math.ceil(math.log2(max(2, p))))
+            c2_elems = max(1, int(round(max(1.0, n_b * tk) / raw_eb)))
+            return float(n_rnds) * _wire_stage_us(wire_b, 1, 0.0, stage_elems=c2_elems) + kl_pen
+        if op in ("online_softmax_cp", "c0_sum_dq_rs_dkv", "online_lse", "welford", "gumbel_max"):
+            return _wire_stage_us(ring_bytes, ring_hops, 0.0, stage_elems=ring_elems) + kl_pen
         if op in _QUANT_CODEC_OPS:
             if ce is not None and eff_node is not None:
                 enc_bw = derive_codec_bw(eff_node, codec_expr_structure(ce), basis_hoisted=bool(pd.get("skip_fwht", False)))[0]
@@ -515,8 +520,11 @@ class EGraph:
                                         rel_p = pos_q - pos_k
                                         rp_d["rel_pos"] = rel_p
                                         rp_d["same_pos"] = (rel_p == 0)
+                                    elif ("rope_angle_rad" in pq or "rope_pos" in pq or "rope_angle_rad" in pk or "rope_pos" in pk):
+                                        # Mixed angle vs position parameterization cannot be equated by theta_id alone.
+                                        continue
                                     else:
-                                        if not same_sched:
+                                        if not same_sched or cq.children[1:] != ck.children[1:]:
                                             continue
                                         rp_d["q_theta_id"] = tq_id
                                         rp_d["k_theta_id"] = tk_id
@@ -1012,14 +1020,19 @@ def extracted_expr_to_mesh_ir(
         if src_eff is None:
             return nir.EffectSpec(reads=new_inps, writes=new_outs)
         op_map: dict[str, str] = {}
-        orig_inps = [x for x in (getattr(orig_n, "inputs", ()) or ()) if x is not None]
-        orig_outs = [x for x in (getattr(orig_n, "outputs", ()) or ()) if x is not None]
+        orig_inps = [str(x) for x in (getattr(orig_n, "inputs", ()) or ()) if x is not None]
+        orig_outs = [str(x) for x in (getattr(orig_n, "outputs", ()) or ()) if x is not None]
+        orig_in_set, orig_out_set = set(orig_inps), set(orig_outs)
         for o_i, n_i in zip(orig_inps, new_inps):
-            op_map[str(o_i)] = str(n_i)
+            op_map[o_i] = str(n_i)
         for o_o, n_o in zip(orig_outs, new_outs):
-            op_map[str(o_o)] = str(n_o)
-        remapped_mut = tuple(op_map.get(str(m), str(m)) for m in (getattr(src_eff, "mutates", ()) or ()))
-        return replace(src_eff, reads=new_inps, writes=new_outs, mutates=remapped_mut)
+            op_map[o_o] = str(n_o)
+        extra_reads = tuple(op_map.get(str(r), str(r)) for r in (getattr(src_eff, "reads", ()) or ()) if str(r) not in orig_in_set)
+        extra_writes = tuple(op_map.get(str(w), str(w)) for w in (getattr(src_eff, "writes", ()) or ()) if str(w) not in orig_out_set)
+        remapped_reads = tuple(dict.fromkeys((*new_inps, *extra_reads)))
+        remapped_writes = tuple(dict.fromkeys((*new_outs, *extra_writes)))
+        remapped_mut = tuple(dict.fromkeys(op_map.get(str(m), str(m)) for m in (getattr(src_eff, "mutates", ()) or ())))
+        return replace(src_eff, reads=remapped_reads, writes=remapped_writes, mutates=remapped_mut)
 
     def _rename_emitted_val(old_nm: str, new_nm: str) -> None:
         if old_nm == new_nm:

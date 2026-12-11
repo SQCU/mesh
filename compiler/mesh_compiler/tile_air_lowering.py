@@ -2509,7 +2509,7 @@ def _lower_rope_kernel(prog: TileMonoidProgram, kernel_name: str, plan: Canonica
             pj_f = em.op("pjf", "uitofp i32 %pair_idx to float")
             inv_f = em.air_f32("fast_exp", em.f32_mul(pj_f, _f32_llvm_hex(ln_b_coeff), "rlb"), pfx="rif")
             theta_v = em.f32_mul(_f32_llvm_hex(r_pos), inv_f, "rth")
-        s_raw, c = _emit_fast_sincos_f32(em, theta_v, pfx="rinc")
+        c, s_raw = _emit_fast_sincos_f32(em, theta_v, pfx="rinc")
     else:
         cs_idx = em.linear_offset_i64([("%rh_idx" if num_heads <= 1 else _emit_udiv_urem_const(em, "%rh_idx", num_heads, "rh")[0], half_d), ("%pair_idx", 1)], "csi")
         c, s_raw = em.load_elem_f32("%COS", cs_idx, TensorAtom.FP32, "cv"), em.load_elem_f32("%SIN", cs_idx, TensorAtom.FP32, "sv")

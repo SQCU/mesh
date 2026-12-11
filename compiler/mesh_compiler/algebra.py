@@ -555,6 +555,9 @@ MAX_COMBINE_IR = MonoidCombineIR(
 MIN_COMBINE_IR = MonoidCombineIR(
     ALG_C0_COMM, ("acc",), (1e30,), (_V("x"),), (_B("min", _V("a_acc"), _V("b_acc")),), (_V("acc"),),
 )
+PROD_COMBINE_IR = MonoidCombineIR(
+    ALG_C0_COMM, ("acc",), (1.0,), (_V("x"),), (_B("mul", _V("a_acc"), _V("b_acc")),), (_V("acc"),),
+)
 _M_NEW = _B("max", _V("a_m"), _V("b_m"))
 _L_COMB = _B(
     "add",
@@ -686,14 +689,34 @@ BUILTIN_COMBINE_IRS: dict[str, MonoidCombineIR] = {
     "sum": SUM_COMBINE_IR,
     "add": SUM_COMBINE_IR,
     "c0_add": SUM_COMBINE_IR,
+    "c0_sum": SUM_COMBINE_IR,
+    "prod": PROD_COMBINE_IR,
+    "c0_prod": PROD_COMBINE_IR,
+    "mul": PROD_COMBINE_IR,
+    "c0_mul": PROD_COMBINE_IR,
     "max": MAX_COMBINE_IR,
+    "c0_max": MAX_COMBINE_IR,
     "min": MIN_COMBINE_IR,
+    "c0_min": MIN_COMBINE_IR,
     "online_softmax": ONLINE_SOFTMAX_COMBINE_IR,
+    "c1_online_softmax": ONLINE_SOFTMAX_COMBINE_IR,
+    "online_softmax_cp": ONLINE_SOFTMAX_COMBINE_IR,
     "online_lse": ONLINE_LSE_COMBINE_IR,
+    "c1_online_lse": ONLINE_LSE_COMBINE_IR,
     "welford": WELFORD_COMBINE_IR,
+    "c1_welford": WELFORD_COMBINE_IR,
     "gumbel_max": GUMBEL_MAX_COMBINE_IR,
+    "c1_gumbel_max": GUMBEL_MAX_COMBINE_IR,
     "affine_scan": AFFINE_SCAN_COMBINE_IR,
+    "c2_affine_scan": AFFINE_SCAN_COMBINE_IR,
+    "affine_scan_fwd": AFFINE_SCAN_COMBINE_IR,
+    "affine_scan_rev": AFFINE_SCAN_COMBINE_IR,
+    "prefix_scan": AFFINE_SCAN_COMBINE_IR,
+    "suffix_scan": AFFINE_SCAN_COMBINE_IR,
+    "c2_scan": AFFINE_SCAN_COMBINE_IR,
+    "c2_prefix_scan": AFFINE_SCAN_COMBINE_IR,
     "matrix_scan": MATRIX_SCAN_COMBINE_IR,
+    "c2_matrix_scan": MATRIX_SCAN_COMBINE_IR,
 }
 
 RMS_SQ_SUM_COMBINE_IR: MonoidCombineIR = MonoidCombineIR(

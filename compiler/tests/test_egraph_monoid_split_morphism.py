@@ -1173,8 +1173,8 @@ def test_codex_round1_soundness_and_silicon_probes_04() -> None:
     # (L29 SM120) Matrix scan & custom MonoidCombineIR emit dedicated CUDA fold kernel (never collapsed to AFFINE_SCAN)
     fab2 = _ring_fabric(2, bw_gbs=40.0, lat_us=2.0)
     g_ms = MeshIRGraph(
-        values={"x": IRValue("x", (2, 3), 2, 24, buf_kind=1), "y": IRValue("y", (2, 3), 2, 24, buf_kind=1)},
-        nodes=[IRNode(kind=MG_OP_ALLREDUCE, mg_dtype=2, inputs=["x"], outputs=["y"], u=[6, 2, 3, 0, 0, 0, 0, 0], attrs={"node_id": "ms_tx", "collective_kind": "matrix_scan", "monoid_kind": "c2_matrix_scan", "combine_ir": MATRIX_SCAN_COMBINE_IR, "world_size": 2, "wire_codec": "fp32", "mat_k": 2}, op=TransferOp(collective_kind="matrix_scan", combine=MATRIX_SCAN_COMBINE_IR))],
+        values={"x": IRValue("x", (2, 10), 2, 80, buf_kind=1), "y": IRValue("y", (2, 10), 2, 80, buf_kind=1)},
+        nodes=[IRNode(kind=MG_OP_ALLREDUCE, mg_dtype=2, inputs=["x"], outputs=["y"], u=[20, 2, 10, 0, 0, 0, 0, 0], attrs={"node_id": "ms_tx", "collective_kind": "matrix_scan", "monoid_kind": "c2_matrix_scan", "combine_ir": MATRIX_SCAN_COMBINE_IR, "world_size": 2, "wire_codec": "fp32", "mat_k": 2, "carrier_vec_len": 3}, op=TransferOp(collective_kind="matrix_scan", combine=MATRIX_SCAN_COMBINE_IR))],
     )
     solved_ms = compile_to_solved_tile_graph(g_ms, SM120_NODE, input_names=("x",), output_names=("y",), world_size=2, rank=1, fabric=fab2, participants=(Placement(0), Placement(1)))
     cg_ms = CompiledSM120MeshGraph(solved_ms, node=SM120_NODE, world_size=2, rank=1)
@@ -2069,3 +2069,98 @@ def test_codex_round2_counterexamples_04() -> None:
     assert len(pub_a2a) == 3
     a2a_slices = [(cg_a2a4.slot_names[int(d.out_slots[1])], int(d.u[0]), int(d.u[1]), int(d.u[4])) for d in pub_a2a]
     assert [(r, c, sbo) for _, r, c, sbo in a2a_slices] == [(2, 8, 32), (2, 8, 64), (2, 8, 96)], f"all_to_all peer slices wrong: {a2a_slices}"
+
+    # --- Codex Round-10 counterexample probes ---
+    # (L17j) Extra non-operand EffectSpec reads/writes (e.g. "state") survive extraction
+    g_eff_state = MeshIRGraph(
+        values={"q": IRValue("q", (1, 4), 0, 8, buf_kind=1), "rq": IRValue("rq", (1, 4), 0, 8, buf_kind=1)},
+        nodes=[IRNode(kind=MG_OP_HEAD_NORM_ROPE, mg_dtype=0, inputs=["q"], outputs=["rq"], u=[1, 4, 0, 0, 0, 0, 0, 0], attrs={"node_id": "rq_st", "rope_pos": 1}, effects=EffectSpec(reads=("q", "state"), writes=("rq", "state")), op=FrameCastOp(src_basis="id", dst_basis="rope"))],
+    )
+    eg_es, ve_es, nm_es = mesh_ir_to_egraph(g_eff_state)
+    _, ext_es, _ = eg_es.extract_with_model(ve_es["rq"], FabricCodecCostModel(default_world_size=1, node_arch=M5_MAX_NODE))
+    g_es_out = extracted_expr_to_mesh_ir(ext_es, g_eff_state, root_outputs=("rq",), node_map=nm_es, world_size=1)
+    assert g_es_out.nodes[0].effects.reads == ("q", "state") and g_es_out.nodes[0].effects.writes == ("rq", "state")
+
+    # (L21i) Mixed rope_angle_rad=0 vs rope_pos=1 with shared theta_id must NOT cancel to bare dot
+    g_mix_rope = MeshIRGraph(
+        values={nm: IRValue(nm, (1, 4), 0, 8, buf_kind=1) for nm in ("q", "k", "rq", "rk")} | {"s": IRValue("s", (1, 1), 0, 2, buf_kind=1)},
+        nodes=[
+            IRNode(kind=MG_OP_HEAD_NORM_ROPE, mg_dtype=0, inputs=["q"], outputs=["rq"], u=[1, 4, 0, 0, 0, 0, 0, 0], attrs={"node_id": "rq_m", "rope_angle_rad": 0.0, "theta_id": "t_shared"}, op=FrameCastOp(is_rope=True)),
+            IRNode(kind=MG_OP_HEAD_NORM_ROPE, mg_dtype=0, inputs=["k"], outputs=["rk"], u=[1, 4, 0, 0, 0, 0, 0, 0], attrs={"node_id": "rk_m", "rope_pos": 1, "theta_id": "t_shared"}, op=FrameCastOp(is_rope=True)),
+            IRNode(kind=MG_OP_LINEAR, mg_dtype=0, inputs=["rq", "rk"], outputs=["s"], u=[1, 1, 4, 0, 0, 0, 0, 0], attrs={"node_id": "dk_m", "op": "dot_qk"}, op=ContractOp()),
+        ],
+    )
+    rep_mix = canonicalize_graph_via_egraph(g_mix_rope, node=M5_MAX_NODE, cost_model=FabricCodecCostModel(default_world_size=1, node_arch=M5_MAX_NODE))
+    assert not any(n.attrs.get("same_pos_cancelled") or n.attrs.get("op_kind") == "dot_rel_rope" for n in rep_mix.graph.nodes)
+    assert sum(1 for n in rep_mix.graph.nodes if isinstance(n.op, FrameCastOp) and n.op.is_rope) == 2
+
+    # (L21j) Live GPU numerical check of 1-input inline relative RoPE (proves cos/sin are NOT swapped on AIR or SM120!)
+    g_rope_inline = MeshIRGraph(
+        values={"x": IRValue("x", (1, 4), 2, 16, buf_kind=1), "y": IRValue("y", (1, 4), 2, 16, buf_kind=1)},
+        nodes=[IRNode(kind=MG_OP_HEAD_NORM_ROPE, mg_dtype=2, inputs=["x"], outputs=["y"], u=[1, 1, 4, 0, 0, 0, 0, 0], attrs={"node_id": "rp_in", "rows": 1, "num_heads": 1, "head_dim": 4, "rope_pos": -2, "rope_base": 100.0}, op=FrameCastOp(is_rope=True))],
+    )
+    solved_ri = compile_to_solved_tile_graph(g_rope_inline, target_rope_node, input_names=["x"], output_names=["y"])
+    import math as _math
+    if sys.platform == "darwin":
+        from mesh_compiler.metal_solved_exec import CompiledMetalSolvedGraph
+        with allow_compiler_frontend("test_04_r10_rope_air"):
+            x_ri = torch.tensor([[1.0, 0.5, -0.25, 0.75]], dtype=torch.float32)
+        y_ri = CompiledMetalSolvedGraph(solved_ri)(x_ri)
+        with allow_compiler_frontend("test_04_r10_rope_air_chk"):
+            yv = y_ri.cpu().reshape(4).tolist()
+    elif torch.cuda.is_available():
+        with allow_compiler_frontend("test_04_r10_rope_sm120"):
+            x_ri = torch.tensor([[1.0, 0.5, -0.25, 0.75]], dtype=torch.float32, device="cuda")
+        cg_ri = CompiledSM120MeshGraph(solved_ri, node=SM120_NODE)
+        y_ri = cg_ri(x_ri)
+        with allow_compiler_frontend("test_04_r10_rope_sm120_chk"):
+            torch.cuda.synchronize()
+            yv = y_ri.cpu().reshape(4).tolist()
+        cg_ri.close()
+    else:
+        yv = None
+    if yv is not None:
+        xv = [1.0, 0.5, -0.25, 0.75]
+        for j in range(2):
+            th = -2.0 * (100.0 ** (-2.0 * j / 4.0))
+            c_e, s_e = _math.cos(th), _math.sin(th)
+            exp0, exp1 = xv[j] * c_e - xv[j + 2] * s_e, xv[j] * s_e + xv[j + 2] * c_e
+            assert abs(yv[j] - exp0) < 1e-3 and abs(yv[j + 2] - exp1) < 1e-3, f"Inline RoPE pair {j} mismatch: got ({yv[j]}, {yv[j+2]}) vs ({exp0}, {exp1})"
+
+    # (L22i) 2-rank FP32 4 KiB matrix_scan cost matches 1-round cut_exchange full 4 KiB transfer geometry
+    cm_ms = FabricCodecCostModel(default_world_size=2, node_arch=M5_MAX_NODE, transport_profile=tp_prof, dma_caps=DmaDriverCaps(doorbell_alpha_us=10.0, page_bytes=4096))
+    ms_nd = ENode("matrix_scan", (0,), (("num_elems", 1024), ("elem_bytes", 4), ("world_size", 2)))
+    p2p_nd = ENode("p2p", (0,), (("num_elems", 1024), ("elem_bytes", 4), ("world_size", 2)))
+    assert abs(cm_ms.node_cost(ms_nd, ()) - cm_ms.node_cost(p2p_nd, ())) < 1e-6, f"2-rank matrix_scan cost {cm_ms.node_cost(ms_nd, ())} != 1-round full-carrier p2p cost {cm_ms.node_cost(p2p_nd, ())}"
+
+    # (L27i) lift_transfer_to_tile_ir preserves c0_prod (2*3=6, not 5), allreduce_sum (SUM), and prefix_scan (AFFINE_SCAN)
+    from mesh_compiler.algebra import PROD_COMBINE_IR, eval_scalar_expr
+    p_prod = lift_transfer_to_tile_ir("all_reduce", 2, 4, 2, monoid_kind="c0_prod")
+    assert p_prod.monoid.resolved_combine_ir == PROD_COMBINE_IR
+    assert eval_scalar_expr(p_prod.monoid.resolved_combine_ir.combine_exprs[0], {"a_acc": 2.0, "b_acc": 3.0}) == 6.0
+    assert lift_transfer_to_tile_ir("allreduce_sum", 2, 4, 2).monoid.resolved_combine_ir == SUM_COMBINE_IR
+    assert lift_transfer_to_tile_ir("prefix_scan", 2, 4, 2, monoid_kind="prefix_scan").monoid.resolved_combine_ir == AFFINE_SCAN_COMBINE_IR
+
+    # (L29g) Undersized matrix_scan carrier tensor fails closed with ValueError (never launches OOB fold kernel)
+    g_ms_bad = MeshIRGraph(
+        values={"x": IRValue("x", (2, 3), 2, 24, buf_kind=1), "y": IRValue("y", (2, 3), 2, 24, buf_kind=1)},
+        nodes=[IRNode(kind=MG_OP_ALLREDUCE, mg_dtype=2, inputs=["x"], outputs=["y"], u=[6, 2, 3, 0, 0, 0, 0, 0], attrs={"node_id": "ms_bad", "collective_kind": "matrix_scan", "monoid_kind": "c2_matrix_scan", "combine_ir": MATRIX_SCAN_COMBINE_IR, "world_size": 2, "wire_codec": "fp32", "mat_k": 2, "carrier_vec_len": 3}, op=TransferOp(collective_kind="matrix_scan", combine=MATRIX_SCAN_COMBINE_IR))],
+    )
+    solved_ms_bad = compile_to_solved_tile_graph(g_ms_bad, SM120_NODE, input_names=("x",), output_names=("y",), world_size=2, rank=1, fabric=fab2, participants=(Placement(0), Placement(1)))
+    try:
+        CompiledSM120MeshGraph(solved_ms_bad, node=SM120_NODE, world_size=2, rank=1)
+        raise AssertionError("Expected ValueError for undersized (2,3) matrix_scan carrier with row_f32=10")
+    except ValueError:
+        pass
+
+    # (L30g) 4-rank flat BF16 all_gather (2,8) -> (8,8) on rank 1 emits three 2-row receives at offsets 0, 64, 96 & copies self shard to 32
+    g_ag4 = MeshIRGraph(
+        values={"x": IRValue("x", (2, 8), 0, 2 * 8 * 2, buf_kind=1), "y": IRValue("y", (8, 8), 0, 8 * 8 * 2, buf_kind=1)},
+        nodes=[IRNode(kind=MG_OP_ALLREDUCE, mg_dtype=0, inputs=["x"], outputs=["y"], u=[8, 8, 0, 0, 0, 0, 0, 0], attrs={"node_id": "ag4", "collective_kind": "all_gather", "wire_codec": "bf16"}, op=TransferOp(collective_kind="all_gather"))],
+    )
+    s_ag4_r1 = compile_to_solved_tile_graph(g_ag4, SM120_NODE, input_names=["x"], output_names=["y"], fabric=fab4_bc, world_size=4, rank=1, participants=parts4)
+    cg_ag4_r1 = CompiledSM120MeshGraph(s_ag4_r1, node=SM120_NODE, world_size=4, rank=1)
+    aw_ag4 = [d for d in cg_ag4_r1.op_descs if int(d.op_kind) == SM120_GRAPH_OP_TILE_AWAIT_FOLD]
+    assert [(int(d.u[0]), int(d.u[1]), int(d.u[3])) for d in aw_ag4] == [(2, 8, 0), (2, 8, 64), (2, 8, 96)], f"all_gather rank 1 rx wrong: {[(int(d.u[0]), int(d.u[1]), int(d.u[3])) for d in aw_ag4]}"
+    self_cp_ag = [d for d in cg_ag4_r1.op_descs if int(d.op_kind) == SM120_GRAPH_OP_CU_FUNCTION and cg_ag4_r1.slot_alias_offset[int(d.out_slots[0])] == 32]
+    assert len(self_cp_ag) == 1
