@@ -1249,8 +1249,15 @@ class CtaTraversalSpec:
             tail_w = fn - full_blks * eff_sw
             blk_sz = fm * eff_sw
             if eff_sw == 1:
-                lines.append(f"  {tm_out} = urem i32 {step_var}, {fm}")
-                lines.append(f"  {tn_out} = udiv i32 {step_var}, {fm}")
+                if fm == 1:
+                    lines.append(f"  {tm_out} = add nuw i32 0, 0")
+                    lines.append(f"  {tn_out} = add nuw i32 {step_var}, 0")
+                elif fn == 1:
+                    lines.append(f"  {tm_out} = add nuw i32 {step_var}, 0")
+                    lines.append(f"  {tn_out} = add nuw i32 0, 0")
+                else:
+                    lines.append(f"  {tm_out} = urem i32 {step_var}, {fm}")
+                    lines.append(f"  {tn_out} = udiv i32 {step_var}, {fm}")
             elif tail_w == 0:
                 lines.append(f"  %{pfx}_b = udiv i32 {step_var}, {blk_sz}")
                 lines.append(f"  %{pfx}_r = urem i32 {step_var}, {blk_sz}")
@@ -1362,8 +1369,8 @@ def solve_cta_swizzle_traversal(
     b_col_bytes = max(1.0, float(bn) * float(max(1, k_dim)) * max(0.25, float(elem_bytes_b)))
     a_tile_bytes = max(1.0, float(bm) * float(max(1, k_dim)) * max(0.25, float(elem_bytes_a)))
     usable_l2 = max(65536.0, 0.75 * float(max(65536, int(l2_bytes))))
-    # If the entire fiber executes within one parallel GPU wave, cross-wave L2 swizzling has zero reuse benefit.
-    if wave_tiles > 0 and (fm * fn) <= int(wave_tiles):
+    # If a fiber has only 1 row or 1 column, or fits inside a single GPU wave, 2D swizzling gives zero reuse.
+    if fm <= 1 or fn <= 1 or (wave_tiles > 0 and (fm * fn) <= int(wave_tiles)):
         sw_w = 1
     else:
         w_raw = int(math.sqrt(max(1.0, (usable_l2 / (a_tile_bytes + b_col_bytes)) * (float(fn) / max(1.0, float(fm))))))
