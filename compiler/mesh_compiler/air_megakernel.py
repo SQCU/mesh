@@ -121,7 +121,7 @@ def _annotate_helper_alias_scopes(
             prov.setdefault(dst, set())
             edges_def.append((dst, inc if inc else ("__unknown__",)))
             continue
-    for _pass in range(8):
+    while True:
         changed = False
         for dst, ops in edges_def:
             cur = prov[dst]
@@ -1265,7 +1265,16 @@ def compile_persistent_megakernel(
                     break
         if can_rl:
             for _s, _d, sz in writeback_pairs:
-                if sz > 0 and (int(sz) % (n_doms * line_b)) != 0:
+                if sz <= 0 or _s == _d:
+                    continue
+                if (int(sz) % (n_doms * line_b)) != 0:
+                    can_rl = False
+                    break
+                _sb, _so, _ = edge_bindings[_s]
+                _db, _do, _ = edge_bindings[_d]
+                _sa = int(_sb.base_offset) + int(_so)
+                _da = int(_db.base_offset) + int(_do)
+                if _intervals_overlap(((int(_sb.handle), _sa, _sa + int(sz)),), ((int(_db.handle), _da, _da + int(sz)),)):
                     can_rl = False
                     break
         eff_split = "row_local" if can_rl else "tile_replicated"
@@ -1481,7 +1490,7 @@ def compile_persistent_megakernel(
     if any_worksteal and wg_size > 32:
         top_decls.append(f"@{kernel_name}_wtile = internal unnamed_addr addrspace(3) global [1 x i32] undef, align 4")
     dom_sm_sym = f"@{kernel_name}_dom_sm" if (use_hw_probe and wg_size > 32) else ""
-    if use_hw_probe:
+    if dom_sm_sym:
         top_decls.append(f"{dom_sm_sym} = internal unnamed_addr addrspace(3) global [3 x i32] undef, align 4")
     if max_sram > 0:
         top_decls.append(f"{tg_sym} = internal unnamed_addr addrspace(3) global [{max_sram} x i8] undef, align {max_tg_align}")
@@ -2136,26 +2145,27 @@ def compile_persistent_megakernel(
     phase3_parts: list[str] = []
     p3_prev = f"op_{len(dispatches)}"
     wb_written_keys: set[tuple[int, int]] = set()
+    any_wb_overlap = False
     for wi, (s_nm, d_nm, sz) in enumerate(writeback_pairs):
         if sz <= 0 or s_nm == d_nm:
             continue
         sk = (int(edge_bindings[s_nm][0].handle), int(edge_bindings[s_nm][0].base_offset) + int(edge_bindings[s_nm][1]))
         dk = (int(edge_bindings[d_nm][0].handle), int(edge_bindings[d_nm][0].base_offset) + int(edge_bindings[d_nm][1]))
-        if sk in wb_written_keys:
-            if dom_part and eff_split == "row_local":
-                nxt_ds = f"%dsense_wb_{wi}"
-                phase3_parts.append(_emit_grid_barrier(f"bar_wb_{wi}", cur_dsense, nxt_ds, dom_tgs_ref, cross_die=False, bcnt_ptr="%p_dbc", bsense_ptr="%p_dbs"))
-                cur_dsense = nxt_ds
-            else:
-                nxt_s = f"%sense_wb_{wi}"
-                phase3_parts.append(_emit_grid_barrier(f"bar_wb_{wi}", cur_sense, nxt_s, n_tgs, sys_flush=need_slc_stores, cross_die=cross_die))
-                cur_sense = nxt_s
-            wb_written_keys.clear()
         wb_s_ivs = mirror_intervals[key_to_mirror[sk]] if sk in key_to_mirror else buf_key_intervals.get(sk, ((-9999, 0, 1 << 62),))
         wb_d_ivs = mirror_intervals[key_to_mirror[dk]] if dk in key_to_mirror else buf_key_intervals.get(dk, ((-9999, 0, 1 << 62),))
         wb_s_al = 256 if sk in key_to_mirror else buf_key_align.get(sk, 1)
         wb_d_al = 256 if dk in key_to_mirror else buf_key_align.get(dk, 1)
         wb_disjoint = not _intervals_overlap(wb_s_ivs, wb_d_ivs)
+        if sk in wb_written_keys and (wb_disjoint or not dom_part):
+            if dom_part and eff_split == "row_local" and (not any_wb_overlap):
+                nxt_ds = f"%dsense_wb_{wi}"
+                phase3_parts.append(_emit_grid_barrier(f"bar_wb_{wi}", cur_dsense, nxt_ds, dom_tgs_ref, cross_die=False, bcnt_ptr="%p_dbc", bsense_ptr="%p_dbs"))
+                cur_dsense = nxt_ds
+            else:
+                nxt_s = f"%sense_wb_{wi}"
+                phase3_parts.append(_emit_grid_barrier(f"bar_wb_{wi}", cur_sense, nxt_s, n_tgs, sys_flush=(need_slc_stores or any_wb_overlap), cross_die=cross_die))
+                cur_sense = nxt_s
+            wb_written_keys.clear()
         if wb_disjoint:
             wb_s_md, wb_d_md, wb_decls = _alloc_pair_scopes(f"wb_{wi}")
         else:
@@ -2171,21 +2181,33 @@ def compile_persistent_megakernel(
                 src_align=min(wb_s_al, wbs_al), dst_align=min(wb_d_al, wbs_al),
                 src_scope_md=wb_s_md, dst_scope_md=wb_d_md, decl_mds=wb_decls, is_disjoint=wb_disjoint,
             )
+            phase3_parts.append(cpy_ir)
         else:
+            if (not wb_disjoint) and dom_part:
+                any_wb_overlap = True
+                nxt_pre = f"%sense_wb_ovpre_{wi}"
+                phase3_parts.append(_emit_grid_barrier(f"bar_wb_ovpre_{wi}", cur_sense, nxt_pre, n_tgs, sys_flush=True, cross_die=cross_die))
+                cur_sense = nxt_pre
+                wb_written_keys.clear()
+            ov_slc = need_slc_stores or ((not wb_disjoint) and dom_part)
             cpy_ir, p3_prev = _emit_bulk_copy_ir(
                 f"wb_{wi}", key_to_mirror.get(sk, buf_key_to_sym[sk]), key_to_mirror.get(dk, buf_key_to_sym[dk]),
-                sz, total_threads, src_slc=need_slc_stores, dst_slc=need_slc_stores, prev_lbl=p3_prev, coh_volatile=coh_vol,
+                sz, total_threads, src_slc=ov_slc, dst_slc=ov_slc, prev_lbl=p3_prev, coh_volatile=coh_vol,
                 src_align=wb_s_al, dst_align=wb_d_al,
                 src_scope_md=wb_s_md, dst_scope_md=wb_d_md, decl_mds=wb_decls, is_disjoint=wb_disjoint,
             )
-        phase3_parts.append(cpy_ir)
+            phase3_parts.append(cpy_ir)
+            if (not wb_disjoint) and dom_part:
+                nxt_post = f"%sense_wb_ovpost_{wi}"
+                phase3_parts.append(_emit_grid_barrier(f"bar_wb_ovpost_{wi}", cur_sense, nxt_post, n_tgs, sys_flush=True, cross_die=cross_die))
+                cur_sense = nxt_post
         wb_written_keys.add(dk)
     if wb_written_keys and any(out_keys[o_nm] in wb_written_keys for o_nm in output_names if out_off_map[o_nm][1] > 0):
-        if dom_part and eff_split == "row_local":
+        if dom_part and eff_split == "row_local" and (not any_wb_overlap):
             phase3_parts.append(_emit_grid_barrier("bar_wb_pub", cur_dsense, "%dsense_wb_pub", dom_tgs_ref, cross_die=False, bcnt_ptr="%p_dbc", bsense_ptr="%p_dbs"))
             cur_dsense = "%dsense_wb_pub"
         else:
-            phase3_parts.append(_emit_grid_barrier("bar_wb_pub", cur_sense, "%sense_wb_pub", n_tgs, sys_flush=need_slc_stores, cross_die=cross_die))
+            phase3_parts.append(_emit_grid_barrier("bar_wb_pub", cur_sense, "%sense_wb_pub", n_tgs, sys_flush=(need_slc_stores or any_wb_overlap), cross_die=cross_die))
             cur_sense = "%sense_wb_pub"
     for oi, o_nm in enumerate(output_names):
         o_roff, nb = out_off_map[o_nm]

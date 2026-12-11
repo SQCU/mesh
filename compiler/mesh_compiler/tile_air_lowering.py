@@ -1551,7 +1551,7 @@ def _emit_deadzone_f32(em: _AirFuncEmitter, v: str, deadzone_thresh: float, pfx:
     if deadzone_thresh <= 0.0:
         return v
     av = em.air_f32("fast_fabs", v, pfx=f"{pfx}_a")
-    keep = em.op(f"{pfx}_k", f"fcmp fast ogt float {av}, {_f32_llvm_hex(deadzone_thresh)}")
+    keep = em.f32_cmp("ogt", av, _f32_llvm_hex(deadzone_thresh), f"{pfx}_k")
     return em.f32_sel(keep, v, _F32_ZERO, f"{pfx}_z")
 
 
@@ -1722,7 +1722,7 @@ def _emit_row_quant_or_fwht_tail(
                     return (em.air_fmax(c[0], em.air_f32("fast_fabs", v, pfx="ozac"), "ozmc"),)
                 p1_res = em.emit_for_loop(t_init, eff_bk * c_p, t_step, _oz_p1c, carried=(("mx", "float", _F32_ZERO),), pfx="ozp1")
                 safe_mx = em.air_fmax(_emit_wg_max_f32(em, p1_res[0], nsg, sm_mx, "ozrmx"), _f32_llvm_hex(1e-12), "oz_smx2")
-                inv_sc = em.op("oz_inv", f"fdiv fast float {_f32_llvm_hex(q_max_f)}, {safe_mx}")
+                inv_sc = em.f32_div(_f32_llvm_hex(q_max_f), safe_mx, "oz_inv")
                 rsc_eff = em.f32_mul(em.f32_mul(safe_mx, _f32_llvm_hex(1.0 / q_max_f), "oz_rsc"), _f32_llvm_hex(math.sqrt(float(m_prod))), "oz_rsce")
                 em.emit_if(em.i32_cmp("eq", "%tid" if nsg > 1 else "%lane", 0, "oz_t0"), lambda: em.store_elem_f32(scale_buf, sc_idx_b, rsc_eff, TensorAtom.FP32, "oz_stsc"), pfx="oz_ssc")
                 rbase_eff = em.linear_offset_i64([("%row_idx", cols_eff)], "rbe")
@@ -1756,8 +1756,8 @@ def _emit_row_quant_or_fwht_tail(
                     assert eval_pair_vec is not None
                     def _oz_p1uv(col: str, c: tuple[str, ...]) -> tuple[str, ...]:
                         v0, v1 = eval_pair_vec(_col_g(col, "oz1g"), "oz1v")
-                        nv0 = em.op("oznv0", f"fsub fast float {_F32_ZERO}, {v0}")
-                        nv1 = em.op("oznv1", f"fsub fast float {_F32_ZERO}, {v1}")
+                        nv0 = em.f32_sub(_F32_ZERO, v0, "oznv0")
+                        nv1 = em.f32_sub(_F32_ZERO, v1, "oznv1")
                         return (
                             em.air_fmax(em.air_fmax(c[0], v0, "ozm0"), v1, "ozm1"),
                             em.air_fmax(em.air_fmax(c[1], nv0, "ozn0"), nv1, "ozn1"),
@@ -1767,16 +1767,16 @@ def _emit_row_quant_or_fwht_tail(
                 else:
                     def _oz_p1u(col: str, c: tuple[str, ...]) -> tuple[str, ...]:
                         v = eval_col(_col_g(col, "oz1g"), "oz1")
-                        nv = em.op("oznv", f"fsub fast float {_F32_ZERO}, {v}")
+                        nv = em.f32_sub(_F32_ZERO, v, "oznv")
                         return (em.air_fmax(c[0], v, "ozm"), em.air_fmax(c[1], nv, "ozn"), em.f32_add(c[2], v, "ozs"))
                     p1_res = em.emit_for_loop(t_init, eff_bk, t_step, _oz_p1u, carried=(("mx", "float", neg_big), ("nmn", "float", neg_big), ("sm", "float", _F32_ZERO)), pfx="ozp1")
                 rmx = _emit_wg_max_f32(em, p1_res[0], nsg, sm_mx, "ozrmx")
                 rnmn = _emit_wg_max_f32(em, p1_res[1], nsg, sm_mn, "ozrmn")
                 tot_sm = _emit_wg_sum_f32(em, p1_res[2], nsg, sm_sm, "ozrsm")
-                rmn = em.op("oz_amn", f"fsub fast float {_F32_ZERO}, {rnmn}")
+                rmn = em.f32_sub(_F32_ZERO, rnmn, "oz_amn")
                 mid_a = em.f32_mul(tot_sm, _f32_llvm_hex(1.0 / float(max(1, eff_bk))), "oz_mida")
-                sp_hi = em.op("oz_sphi", f"fsub fast float {rmx}, {mid_a}")
-                sp_lo = em.op("oz_splo", f"fsub fast float {mid_a}, {rmn}")
+                sp_hi = em.f32_sub(rmx, mid_a, "oz_sphi")
+                sp_lo = em.f32_sub(mid_a, rmn, "oz_splo")
                 safe_mx = em.air_fmax(em.air_fmax(sp_hi, sp_lo, "oz_hsp0"), _f32_llvm_hex(1e-12), "oz_hsp")
             else:
                 if vec2_ok:
@@ -1792,7 +1792,7 @@ def _emit_row_quant_or_fwht_tail(
                     p1_res = em.emit_for_loop(t_init, eff_bk, t_step, _oz_p1s, carried=(("mx", "float", _F32_ZERO),), pfx="ozp1")
                 safe_mx = em.air_fmax(_emit_wg_max_f32(em, p1_res[0], nsg, sm_mx, "ozrmx"), _f32_llvm_hex(1e-12), "oz_smx2")
                 tot_sm, mid_a = "", ""
-            inv_sc = em.op("oz_inv", f"fdiv fast float {_f32_llvm_hex(q_max_f)}, {safe_mx}")
+            inv_sc = em.f32_div(_f32_llvm_hex(q_max_f), safe_mx, "oz_inv")
             rsc_eff = em.f32_mul(em.f32_mul(safe_mx, _f32_llvm_hex(1.0 / q_max_f), "oz_rsc"), _f32_llvm_hex(math.sqrt(float(m_prod))), "oz_rsce")
             def _oz_st_sc() -> None:
                 em.store_elem_f32(scale_buf, sc_idx_b, rsc_eff, TensorAtom.FP32, "oz_stsc")
@@ -1809,7 +1809,7 @@ def _emit_row_quant_or_fwht_tail(
                     v2, v3 = eval_pair_vec(em.i32_add(gc, 2, "oz2c2"), "oz2b")
                     qis: list[str] = []
                     for li, vv in enumerate((v0, v1, v2, v3)):
-                        vc = em.op(f"p2_vc{li}", f"fsub fast float {vv}, {mid_a}") if eff_unsigned else vv
+                        vc = em.f32_sub(vv, mid_a, f"p2_vc{li}") if eff_unsigned else vv
                         qis.append(em.op(f"p2_qi{li}", f"fptosi float {em.air_f32('fast_rint', em.f32_mul(vc, inv_sc, f'p2_s{li}'), pfx=f'p2_r{li}')} to i32"))
                     s_idx = 0
                     for pl in mod_plans:
@@ -1832,7 +1832,7 @@ def _emit_row_quant_or_fwht_tail(
                 gc = _col_g(col, "oz2g")
                 off64 = em.i64_offset(rbase, gc, 1, "p2_i")
                 v2 = eval_col(gc, "oz2")
-                vc = em.op("p2_vc", f"fsub fast float {v2}, {mid_a}") if eff_unsigned else v2
+                vc = em.f32_sub(v2, mid_a, "p2_vc") if eff_unsigned else v2
                 qi = em.op("p2_qi", f"fptosi float {em.air_f32('fast_rint', em.f32_mul(vc, inv_sc, 'p2_s'), pfx='p2_r')} to i32")
                 s_idx = 0
                 for pl in mod_plans:
@@ -1968,8 +1968,8 @@ def _emit_row_quant_or_fwht_tail(
         def _blk_step(blk: str, _: tuple[str, ...]) -> None:
             c0, c1, z0, z1, ok0, ok1 = _eval_pair(blk, "bl")
             if skip_mask_block > 0:
-                a0 = em.op("bka0", f"fcmp fast ogt float {em.air_f32('fast_fabs', z0, pfx='bfa0')}, {_F32_ZERO}")
-                a1 = em.op("bka1", f"fcmp fast ogt float {em.air_f32('fast_fabs', z1, pfx='bfa1')}, {_F32_ZERO}")
+                a0 = em.f32_cmp("ogt", em.air_f32("fast_fabs", z0, pfx="bfa0"), _F32_ZERO, "bka0")
+                a1 = em.f32_cmp("ogt", em.air_f32("fast_fabs", z1, pfx="bfa1"), _F32_ZERO, "bka1")
                 _emit_warp_skip_mask_or(em, col=c0, active_i1=em.op("bka", f"or i1 {a0}, {a1}"), km_row64=km_row64, k_span=cols, skip_mask_block=skip_mask_block, pfx="bkm")
             if do_qi8 and sbase is not None:
                 z0, z1 = _emit_block_quant_pair(em, z0, z1, 127.0, scale_buf, em.i64_offset(sbase, em.i32_lshr(blk, 6, "bi"), 1, "si"), "bq")

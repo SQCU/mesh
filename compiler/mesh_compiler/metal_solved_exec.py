@@ -1311,20 +1311,30 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                             and t_bm > 0 and t_bn > 0
                             and (int(op_m.plan.bm) != int(t_bm) or int(op_m.plan.bn) != int(t_bn) or (t_bk > 0 and int(op_m.plan.bk) != int(t_bk)))
                         )
+                        split_mismatch = bool(
+                            has_non_gid
+                            and op_m.plan is not None
+                            and int(op_m.plan.split_factor) > 1
+                            and int(kplan.grid_tgs) < int(op_m.plan.total_tgs)
+                        )
                         need_coh_op = need_coh_out_all and (op_m.lowering_isa is LoweringISA.APPLE_NAX) and bool(set(op_m.out_edges) & coh_out_edges)
                         if (
-                            (wg_mismatch or tile_mismatch or need_coh_op)
+                            (wg_mismatch or tile_mismatch or split_mismatch or need_coh_op)
                             and op_m.plan is not None
                             and op_m.tile_program is not None
                             and not is_transfer_solved_op(op_m)
                             and not any(getattr(d_i, "gen_buffer_bindings", ()) for d_i in cur_ds)
                         ):
+                            eff_sf = 1 if split_mismatch else int(op_m.plan.split_factor)
+                            eff_tt = max(1, int(op_m.plan.total_tgs) // max(1, int(op_m.plan.split_factor))) if split_mismatch else int(op_m.plan.total_tgs)
                             new_pl = replace(
                                 op_m.plan,
                                 num_subgroups=int(kplan.num_subgroups),
                                 bm=(int(t_bm) if t_bm > 0 else int(op_m.plan.bm)),
                                 bn=(int(t_bn) if t_bn > 0 else int(op_m.plan.bn)),
                                 bk=(int(t_bk) if t_bk > 0 else int(op_m.plan.bk)),
+                                split_factor=eff_sf,
+                                total_tgs=eff_tt,
                             )
                             eff_prog = op_m.tile_program
                             if need_coh_op:
