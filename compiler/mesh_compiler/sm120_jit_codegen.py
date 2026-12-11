@@ -621,14 +621,20 @@ def _emit_c2_affine_scan_family(
         ("float* __restrict__ chunk_a", "chunk_a", "ptr"), ("float* __restrict__ chunk_b", "chunk_b", "ptr"),
         (f"{o_ty}* __restrict__ Y_out", "Y_out", "ptr"), *dim_p, *ep_params,
     ]
+    if is_scalar_gain:
+        s1_store = "    if (d == 0) chunk_a[static_cast<int64_t>(b) * SPLITS + sp] = prod_a; chunk_b[(static_cast<int64_t>(b) * SPLITS + sp) * D + d] = loc_s;"
+        s2_carry = f"    {carry_loop} {{ const int64_t ca_k = static_cast<int64_t>(b) * SPLITS + k, cb_k = (static_cast<int64_t>(b) * SPLITS + k) * D + d; state = {_fma_expr('chunk_a[ca_k]', 'state', 'chunk_b[cb_k]', fp_contract)}; }}"
+    else:
+        s1_store = "    const int64_t c_idx = (static_cast<int64_t>(b) * SPLITS + sp) * D + d; chunk_a[c_idx] = prod_a; chunk_b[c_idx] = loc_s;"
+        s2_carry = f"    {carry_loop} {{ const int64_t ck = (static_cast<int64_t>(b) * SPLITS + k) * D + d; state = {_fma_expr('chunk_a[ck]', 'state', 'chunk_b[ck]', fp_contract)}; }}"
     s1_body = [
         *chunk_coord, f"    float prod_a = 1.0f, loc_s = 0.0f; const bool is_first_chunk = (sp == {first_sp});",
         *_scan_loop("t_start", "t_end", "loc_s", track_prod=True, out_cond="is_first_chunk"),
-        "    const int64_t c_idx = (static_cast<int64_t>(b) * SPLITS + sp) * D + d; chunk_a[c_idx] = prod_a; chunk_b[c_idx] = loc_s;",
+        s1_store,
     ]
     s2_body = [
         *chunk_coord, f"    if (sp == {first_sp}) return; float state = 0.0f;",
-        f"    {carry_loop} {{ const int64_t ck = (static_cast<int64_t>(b) * SPLITS + k) * D + d; state = {_fma_expr('chunk_a[ck]', 'state', 'chunk_b[ck]', fp_contract)}; }}",
+        s2_carry,
         *_scan_loop("t_start", "t_end", "state"),
     ]
     base_f = [f"c2_affine_scan:{direction}:{gain_tag}", f"splits={splits}", "zero_scratch_chunked"]
@@ -1954,17 +1960,71 @@ def emit_sm120_monoid_fold_cuda(
     combine_ir: MonoidCombineIR,
     *,
     carrier_vec_len: int = 0,
+    mat_k: int = 0,
     kernel_name: str | None = None,
 ) -> Sm120JitKernelSource:
     """Emit an SM120 CUDA multi-partition / multi-rank partial-carrier fold for ANY ``MonoidCombineIR``."""
     import hashlib as _hl
+
+    sig = _hl.sha256(repr(combine_ir).encode("utf-8")).hexdigest()[:8]
+    if int(mat_k) >= 2:
+        K = int(mat_k)
+        V = max(1, int(carrier_vec_len))
+        a_sz = K * K
+        h_sz = K * V
+        row_f32 = a_sz + h_sz
+        kname = _sanitize_ident(kernel_name or f"sm120_monoid_fold_matscan_{sig}_k{K}_v{V}")
+        body_m = [
+            "    const int32_t row = static_cast<int32_t>(blockIdx.x);",
+            "    const int32_t lane = static_cast<int32_t>(threadIdx.x);",
+            "    if (lane != 0 || row >= rows || n_parts <= 0) return;",
+            f"    constexpr int32_t K = {K}, V = {V}, A_SZ = {a_sz}, H_SZ = {h_sz}, ROW_F32 = {row_f32};",
+            "    const int64_t row_stride = static_cast<int64_t>(rows) * ROW_F32;",
+            "    const int64_t r_off = static_cast<int64_t>(row) * ROW_F32;",
+            "    float acc_a[A_SZ], acc_h[H_SZ], tmp_a[A_SZ], tmp_h[H_SZ];",
+            "    for (int32_t i = 0; i < A_SZ; ++i) acc_a[i] = PARTIALS[r_off + i];",
+            "    for (int32_t i = 0; i < H_SZ; ++i) acc_h[i] = PARTIALS[r_off + A_SZ + i];",
+            "    for (int32_t p = 1; p < n_parts; ++p) {",
+            "        const int64_t p_off = static_cast<int64_t>(p) * row_stride + r_off;",
+            "        const float* ra = PARTIALS + p_off;",
+            "        const float* rh = PARTIALS + p_off + A_SZ;",
+            "        for (int32_t i = 0; i < K; ++i) {",
+            "            for (int32_t j = 0; j < K; ++j) {",
+            "                float s = 0.0f;",
+            "                for (int32_t m = 0; m < K; ++m) s = fmaf(ra[i * K + m], acc_a[m * K + j], s);",
+            "                tmp_a[i * K + j] = s;",
+            "            }",
+            "            for (int32_t j = 0; j < V; ++j) {",
+            "                float s = rh[i * V + j];",
+            "                for (int32_t m = 0; m < K; ++m) s = fmaf(ra[i * K + m], acc_h[m * V + j], s);",
+            "                tmp_h[i * V + j] = s;",
+            "            }",
+            "        }",
+            "        for (int32_t i = 0; i < A_SZ; ++i) acc_a[i] = tmp_a[i];",
+            "        for (int32_t i = 0; i < H_SZ; ++i) acc_h[i] = tmp_h[i];",
+            "    }",
+            "    for (int32_t i = 0; i < A_SZ; ++i) OUT[r_off + i] = acc_a[i];",
+            "    for (int32_t i = 0; i < H_SZ; ++i) OUT[r_off + A_SZ + i] = acc_h[i];",
+        ]
+        params_m = [
+            ("const float* __restrict__ PARTIALS", "PARTIALS", "ptr"),
+            ("float* __restrict__ OUT", "OUT", "ptr"),
+            ("int32_t rows", "rows", "i32"),
+            ("int32_t n_parts", "n_parts", "i32"),
+        ]
+        return _emit_kernel(
+            kernel_name=kname, params=params_m, body_stmts=body_m, program_kind="monoid_combine_fold",
+            monoid_kind="matrix_scan", epilogue_ops=(), default_block=(32, 1, 1), smem_bytes=0,
+            features=("generic_monoid_combine_ir", f"mat_k:{K}", f"mat_v:{V}", f"row_f32:{row_f32}"),
+            stage_role="monoid_fold", output_param_names=("OUT",), bf16=False,
+            ptr_bindings=(("PARTIALS", "in_edge", "0"), ("OUT", "out_edge", "0")),
+        )
 
     sc_names = tuple(combine_ir.scalar_carriers)
     ns = len(sc_names)
     has_vec = bool(combine_ir.has_vector_carrier and combine_ir.vector_update is not None)
     vec_d = max(1, int(carrier_vec_len)) if has_vec else 0
     row_f32 = max(1, ns + vec_d)
-    sig = _hl.sha256(repr(combine_ir).encode("utf-8")).hexdigest()[:8]
     kname = _sanitize_ident(kernel_name or f"sm120_monoid_fold_{'_'.join(sc_names)}_{sig}_d{vec_d}")
     body: list[str] = [
         "    const int32_t row = static_cast<int32_t>(blockIdx.x);",

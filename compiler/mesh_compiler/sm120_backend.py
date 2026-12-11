@@ -134,6 +134,7 @@ class SM120CollectiveBinding:
     strip_axis: str = "row"; chain_stages: tuple[tuple[int, int], ...] = (); self_sync_prev: bool = False
     epilogue_fusion: CrossingEpilogueFusion | None = None
     rank_shard_bytes: tuple[int, ...] = (); rank_row_offsets: tuple[int, ...] = (); rank_row_counts: tuple[int, ...] = (); is_relay_switch: bool = False
+    monoid_fold_kernel: Any = None; combine_ir: Any = None
 
 @dataclass(frozen=True)
 class SM120SyncEventBinding:
@@ -421,37 +422,50 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
         raw_mon = getattr(tx, "monoid_kind", None) or getattr(tx, "monoid_op", None) or (getattr(tx.alg_op, "name", None) if hasattr(tx, "alg_op") else None) or attrs.get("monoid_kind", "c0_add")
         tp_mon = getattr(getattr(sop, "tile_program", None), "monoid", None)
         combine_ir = getattr(tx, "combine_ir", None) or attrs.get("combine_ir") or (getattr(tp_mon, "resolved_combine_ir", None) if tp_mon is not None else None)
-        if combine_ir is not None and str(raw_mon).strip().lower() in ("", "c0_add", "c0_sum", "sum", "add"):
-            from .algebra import (
-                AFFINE_SCAN_COMBINE_IR, MATRIX_SCAN_COMBINE_IR, ONLINE_LSE_COMBINE_IR,
-                ONLINE_SOFTMAX_COMBINE_IR, WELFORD_COMBINE_IR,
-            )
-            if combine_ir == ONLINE_SOFTMAX_COMBINE_IR:
-                raw_mon = "online_softmax"
-            elif combine_ir == ONLINE_LSE_COMBINE_IR:
-                raw_mon = "online_lse"
-            elif combine_ir == WELFORD_COMBINE_IR:
-                raw_mon = "welford"
-            elif combine_ir in (AFFINE_SCAN_COMBINE_IR, MATRIX_SCAN_COMBINE_IR):
-                raw_mon = "affine_scan"
-        cid, mid = int(resolve_tile_wire_codec(wc)), int(resolve_tile_monoid_op(str(getattr(raw_mon, "value", raw_mon))))
+        from .algebra import (
+            AFFINE_SCAN_COMBINE_IR, MATRIX_SCAN_COMBINE_IR, MAX_COMBINE_IR, MIN_COMBINE_IR,
+            ONLINE_LSE_COMBINE_IR, ONLINE_SOFTMAX_COMBINE_IR, OVERWRITE_COMBINE_IR,
+            SUM_COMBINE_IR, WELFORD_COMBINE_IR,
+        )
+        rows, cols = resolve_transfer_rows_cols(sop, solved, tx)
+        is_matrix_scan_ir = (combine_ir == MATRIX_SCAN_COMBINE_IR) or str(raw_mon).strip().lower() in ("matrix_scan", "c2_matrix_scan")
+        builtin_hw_irs = (SUM_COMBINE_IR, MAX_COMBINE_IR, MIN_COMBINE_IR, OVERWRITE_COMBINE_IR, ONLINE_SOFTMAX_COMBINE_IR, ONLINE_LSE_COMBINE_IR, WELFORD_COMBINE_IR, AFFINE_SCAN_COMBINE_IR)
+        is_custom_or_matrix_ir = bool(is_matrix_scan_ir or (combine_ir is not None and combine_ir not in builtin_hw_irs))
+        monoid_fold_ksrc: Any = None
+        if is_custom_or_matrix_ir:
+            from .sm120_jit_codegen import emit_sm120_monoid_fold_cuda
+            eff_cir = combine_ir if combine_ir is not None else MATRIX_SCAN_COMBINE_IR
+            mat_k_v = max(2, int(attrs.get("mat_k") or attrs.get("D_k") or rows)) if is_matrix_scan_ir else 0
+            cvec_v = int(attrs.get("carrier_vec_len") or cols) if (is_matrix_scan_ir or bool(getattr(eff_cir, "has_vector_carrier", False))) else 0
+            monoid_fold_ksrc = emit_sm120_monoid_fold_cuda(eff_cir, carrier_vec_len=cvec_v, mat_k=mat_k_v)
+            cid = int(resolve_tile_wire_codec(wc))
+            mid = int(TileMonoidOp.OVERWRITE)
+        else:
+            if combine_ir is not None and str(raw_mon).strip().lower() in ("", "c0_add", "c0_sum", "sum", "add"):
+                if combine_ir == ONLINE_SOFTMAX_COMBINE_IR:
+                    raw_mon = "online_softmax"
+                elif combine_ir == ONLINE_LSE_COMBINE_IR:
+                    raw_mon = "online_lse"
+                elif combine_ir == WELFORD_COMBINE_IR:
+                    raw_mon = "welford"
+                elif combine_ir == AFFINE_SCAN_COMBINE_IR:
+                    raw_mon = "affine_scan"
+            cid, mid = int(resolve_tile_wire_codec(wc)), int(resolve_tile_monoid_op(str(getattr(raw_mon, "value", raw_mon))))
         # Wire C1/C2 auxiliary carrier slots & monoid flags (online_softmax/LSE/welford/affine_scan) into SM120 tile descriptors
         aux_in_s = ensure_slot(sop.in_edges[1]) if len(sop.in_edges) > 1 else -1
         aux_out_s = ensure_slot(sop.out_edges[1]) if len(sop.out_edges) > 1 else aux_in_s
         aux_row_bytes = int(getattr(tp_mon, "aux_bytes_per_row", 0) or (getattr(combine_ir, "scalar_carrier_bytes", 0) if combine_ir is not None else 0))
-        tile_flags = 0
+        is_fwd_scan = str(attrs.get("scan_direction", "forward")).lower() != "reverse"
+        base_tile_flags = 0
         if mid == int(TileMonoidOp.C2_AFFINE_SCAN):
-            if str(attrs.get("scan_direction", "forward")).lower() != "reverse":
-                tile_flags |= int(TileFlags.C2_LOCAL_LEFT)
             if not bool(attrs.get("is_block_scalar_gain", True)):
-                tile_flags |= int(TileFlags.C2_DIAG_GAIN)
+                base_tile_flags |= int(TileFlags.C2_DIAG_GAIN)
         elif mid in (int(TileMonoidOp.C1_ONLINE_SOFTMAX), int(TileMonoidOp.C1_ONLINE_LSE)):
             if bool(attrs.get("lse_base_e", True)):
-                tile_flags |= int(TileFlags.LSE_BASE_E)
+                base_tile_flags |= int(TileFlags.LSE_BASE_E)
         vc = int(getattr(tx, "vc_id", attrs.get("vc_id", op_idx)) or 0)
         plan_sid = int(getattr(op_plan, "stream_id", 0) or 0) if op_plan is not None else 0
         lane = ((plan_sid - 1) % SM120_GRAPH_MAX_AUX_STREAMS) + 1 if plan_sid > 0 else ((vc % SM120_GRAPH_MAX_AUX_STREAMS) + 1)
-        rows, cols = resolve_transfer_rows_cols(sop, solved, tx)
         tx_kind = tx if isinstance(tx, str) else str(getattr(tx, "kind", None) or attrs.get("collective_kind") or getattr(getattr(tx, "alg_op", None), "name", None) or "allreduce")
         stages = tuple(getattr(cex, "stages", ()) or ()) if cex is not None else ()
         st0 = stages[0] if stages else None
@@ -473,7 +487,7 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
         )
         n_stages = max(1, len(stages))
         last_lane = lane
-        elem_b_sm = 4 if (combine_ir is not None and mid in (int(TileMonoidOp.C1_ONLINE_SOFTMAX), int(TileMonoidOp.C1_ONLINE_LSE), int(TileMonoidOp.C1_WELFORD), int(TileMonoidOp.C2_AFFINE_SCAN))) else 2
+        elem_b_sm = 4 if (is_custom_or_matrix_ir or (combine_ir is not None and mid in (int(TileMonoidOp.C1_ONLINE_SOFTMAX), int(TileMonoidOp.C1_ONLINE_LSE), int(TileMonoidOp.C1_WELFORD), int(TileMonoidOp.C2_AFFINE_SCAN)))) else 2
         row_b_sm = max(1, int(cols) * elem_b_sm)
         is_sharded_coll = tx_kind in ("reducescatter", "all_to_all")
         is_gather_coll = tx_kind == "allgather"
@@ -489,20 +503,30 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
             st_r_offs = tuple(int(o) for o in (getattr(st_obj, "rank_row_offsets", ()) or ())) if st_obj is not None else r_row_offsets
             st_r_cnts = tuple(int(c) for c in (getattr(st_obj, "rank_row_counts", ()) or ())) if st_obj is not None else r_row_counts
             st_is_relay = bool(st_r_cnts and self.rank < len(st_r_cnts) and st_r_cnts[self.rank] == 0)
-            st_shard_rows = int(getattr(st_obj, "shard_rows", 0) or 0) if st_obj is not None else 0
+            st_row_count = int(getattr(st_obj, "row_count", 0) or 0) if st_obj is not None else 0
             st_eff_rows = (
                 int(st_r_cnts[self.rank])
                 if (st_r_cnts and self.rank < len(st_r_cnts) and st_r_cnts[self.rank] > 0)
-                else (st_shard_rows if st_shard_rows > 0 else eff_rows)
+                else (st_row_count if st_row_count > 0 else eff_rows)
             )
             st_tx_roff = int(getattr(st_obj, "tx_row_offset", 0) or 0) if st_obj is not None else 0
-            st_rx_roff = int(getattr(st_obj, "rx_row_offset", 0) or 0) if st_obj is not None else 0
+            st_rx_roff = int(getattr(st_obj, "row_offset", 0) or 0) if st_obj is not None else 0
             if st_tx_roff == 0 and st_rx_roff == 0 and st_r_offs and self.rank < len(st_r_offs):
                 st_my_off = int(st_r_offs[self.rank])
                 st_tx_roff = st_my_off if is_sharded_coll else 0
                 st_rx_roff = st_my_off if is_gather_coll else 0
+            all_tx_offs = tuple(int(o) for o in (getattr(st_obj, "all_tx_row_offsets", ()) or ())) if st_obj is not None else ()
+            st_peer_mask = int(getattr(st_obj, "peer_mask", 0) or 0) if st_obj is not None else 0
+            first_peer_rank = next((r for r in range(max(self.world_size, len(all_tx_offs))) if r != self.rank and (st_peer_mask & (1 << r))), -1)
+            st_peer_roff = int(all_tx_offs[first_peer_rank]) if (0 <= first_peer_rank < len(all_tx_offs)) else st_rx_roff
             st_skip_own = int(getattr(st_obj, "skip_own_add", 0) or 0) if st_obj is not None else 0
             st_mid = int(TileMonoidOp.OVERWRITE) if (st_role == "all_gather" or st_skip_own == 2) else mid
+            tile_flags = base_tile_flags
+            if st_mid == int(TileMonoidOp.C2_AFFINE_SCAN):
+                peer_for_ord = first_peer_rank if first_peer_rank >= 0 else (1 if self.rank == 0 else 0)
+                local_is_left = (self.rank < peer_for_ord) if is_fwd_scan else (self.rank > peer_for_ord)
+                if local_is_left:
+                    tile_flags |= int(TileFlags.C2_LOCAL_LEFT)
             st_use_nic = bool(
                 getattr(self, "_nic_rail_handle", None) is not None
                 and (
@@ -510,7 +534,7 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                     or (st_obj is not None and str(getattr(st_obj, "transport_kind", "")).lower() in ("rdma_roce", "roce", "nic_rail"))
                 )
             )
-            st_src_stage = int(getattr(st_obj, "source_stage", -1)) if st_obj is not None else (-1 if st_idx == 0 else st_idx - 1)
+            st_src_stage = int(getattr(st_obj, "src_stage_idx", -1)) if st_obj is not None else (-1 if st_idx == 0 else st_idx - 1)
             st_in_s = in_s if (st_idx == 0 or st_src_stage < 0) else out_s
             st_pub_in = [st_in_s, -1, -1, -1, -1, aux_in_s] if aux_in_s >= 0 else [st_in_s]
             st_pub_out = [out_s, -1, -1, aux_out_s] if aux_out_s >= 0 else [out_s]
@@ -535,6 +559,7 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                     elem_bo = s_c0 * elem_b_sm
                     src_bo = st_tx_roff * row_b_sm + elem_bo
                     dst_bo = st_rx_roff * row_b_sm + elem_bo
+                    peer_bo = st_peer_roff * row_b_sm + elem_bo
                 else:
                     s_r0 = s_i * rows_per_strip
                     s_rows = min(rows_per_strip, max(0, st_eff_rows - s_r0))
@@ -543,6 +568,7 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                         continue
                     src_bo = (st_tx_roff + s_r0) * row_b_sm
                     dst_bo = (st_rx_roff + s_r0) * row_b_sm
+                    peer_bo = (st_peer_roff + s_r0) * row_b_sm
                 s_lane = ((lane - 1 + s_i) % SM120_GRAPH_MAX_AUX_STREAMS) + 1
                 last_lane = s_lane
                 prev_stage_mask |= 1 << (s_lane - 1)
@@ -552,9 +578,9 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                     descs.append(_make_op_desc(int(Sm120GraphOpKind.NIC_AWAIT_FOLD), flags=pack_sm120_tile_fold_op_flags(wire_codec=cid, index_mode=SM120_TILE_IDX_CONTIG, monoid_op=st_mid, vc_id=vc_eff, tile_flags=tile_flags, stream_lane=s_lane, explicit_join=False), in_slots=[(-1 if st_is_relay else st_in_s), aux_in_s] if aux_in_s >= 0 else ([-1] if st_is_relay else [st_in_s]), out_slots=st_fold_out, u=[s_rows, s_cols, aux_row_bytes, s_i & 1, 0, st_mid, s_lane]))
                 else:
                     descs.append(_make_op_desc(SM120_GRAPH_OP_TILE_PUBLISH, flags=pack_sm120_tile_publish_op_flags(wire_codec=cid, index_mode=SM120_TILE_IDX_CONTIG, vc_id=vc_eff, tile_flags=tile_flags, stream_lane=s_lane, explicit_join=False), in_slots=st_pub_in, out_slots=st_pub_out, u=[s_rows, s_cols, st_eff_rows, aux_row_bytes, src_bo, dst_bo, s_lane]))
-                    descs.append(_make_op_desc(SM120_GRAPH_OP_TILE_AWAIT_FOLD, flags=pack_sm120_tile_fold_op_flags(wire_codec=cid, index_mode=SM120_TILE_IDX_CONTIG, monoid_op=st_mid, vc_id=vc_eff, tile_flags=tile_flags, stream_lane=s_lane, explicit_join=False), in_slots=st_fold_in, out_slots=st_fold_out, u=[s_rows, s_cols, src_bo, dst_bo, st_idx, st_mid, s_lane]))
+                    descs.append(_make_op_desc(SM120_GRAPH_OP_TILE_AWAIT_FOLD, flags=pack_sm120_tile_fold_op_flags(wire_codec=cid, index_mode=SM120_TILE_IDX_CONTIG, monoid_op=st_mid, vc_id=vc_eff, tile_flags=tile_flags, stream_lane=s_lane, explicit_join=False), in_slots=st_fold_in, out_slots=st_fold_out, u=[s_rows, s_cols, src_bo, dst_bo, peer_bo, st_mid, s_lane]))
         active_lanes[out_s] = op_lane[str(sop.op_id)] = last_lane
-        colls.append(SM120CollectiveBinding(first_desc_idx, tx_kind, int(getattr(tx, "alg_class", getattr(getattr(tx, "alg_op", None), "alg_class", 0)) or 0), int(getattr(tx, "red_op", getattr(getattr(tx, "alg_op", None), "red_op", 0)) or 0), wc, "sm120_nic_rail_publish" if use_nic else "sm120_tile_publish", "sm120_nic_rail_await_fold" if use_nic else "sm120_tile_await_fold", in_s, out_s, eff_rows, cols, strip_cnt, float(getattr(cex, "est_us", getattr(tx, "est_comm_us", 0.0)) or 0.0), collective_schedule=stages, wire_codec_id=cid, monoid_op_id=mid, transfer_edge=tx, strip_axis=st_axis, chain_stages=ch_pairs, self_sync_prev=self_sync, epilogue_fusion=epilogue_fusion, rank_shard_bytes=r_shard_bytes, rank_row_offsets=r_row_offsets, rank_row_counts=r_row_counts, is_relay_switch=is_relay_switch))
+        colls.append(SM120CollectiveBinding(first_desc_idx, tx_kind, int(getattr(tx, "alg_class", getattr(getattr(tx, "alg_op", None), "alg_class", 0)) or 0), int(getattr(tx, "red_op", getattr(getattr(tx, "alg_op", None), "red_op", 0)) or 0), wc, "sm120_nic_rail_publish" if use_nic else "sm120_tile_publish", "sm120_nic_rail_await_fold" if use_nic else "sm120_tile_await_fold", in_s, out_s, eff_rows, cols, strip_cnt, float(getattr(cex, "est_us", getattr(tx, "est_comm_us", 0.0)) or 0.0), collective_schedule=stages, wire_codec_id=cid, monoid_op_id=mid, transfer_edge=tx, strip_axis=st_axis, chain_stages=ch_pairs, self_sync_prev=self_sync, epilogue_fusion=epilogue_fusion, rank_shard_bytes=r_shard_bytes, rank_row_offsets=r_row_offsets, rank_row_counts=r_row_counts, is_relay_switch=is_relay_switch, monoid_fold_kernel=monoid_fold_ksrc, combine_ir=combine_ir))
 
     def _compile_solved_tile_graph(self, solved: Any, *, page_table_plan: Any = None) -> None:
         self.solved_tile_graph = solved

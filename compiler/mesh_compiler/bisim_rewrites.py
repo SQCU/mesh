@@ -225,6 +225,12 @@ class FabricCodecCostModel:
         if pd.get("codec_expr") is not None and not isinstance(pd["codec_expr"], str): return (pd["codec_expr"], False)
         for k in (pd.get("codec"), pd.get("wire_codec"), nd.op, "nvfp4" if nd.op == "quant_nvfp4" else None):
             if isinstance(k, str) and k in self.codec_exprs: return (self.codec_exprs[k], False)
+        for k in (pd.get("codec"), pd.get("wire_codec")):
+            if isinstance(k, str) and k.strip():
+                from .abi_schema import is_compressed_wire_codec
+                if is_compressed_wire_codec(k.strip().lower()):
+                    from .codec_algebra import parse_codec_expr
+                    return (parse_codec_expr(k.strip().lower()), False)
         if nd.op in _COLLECTIVE_OPS:
             for cnd in child_nodes:
                 if cnd.op in _QUANT_CODEC_OPS and (ce := self.resolve_codec_expr(cnd)[0]) is not None: return (ce, True)
@@ -254,30 +260,52 @@ class FabricCodecCostModel:
         eff_b, wire_b = n_b * tk, n_b * tk * (bpe / 16.0)
         dram_bytes_per_us = max(1e-6, dbw * 1e3)
         dram_2x = lu + (2.0 * n_b / dram_bytes_per_us)
-        no_enc = bpe >= 16.0 or inh or bool(pd.get("skip_fwht", False)) or any(c.op in _FWHT_OPS for c in child_nodes)
+        skip_fwht = bool(pd.get("skip_fwht", False)) or any(c.op in _FWHT_OPS for c in child_nodes)
+        no_enc = bpe >= 16.0 or inh
+        wire_tag = ""
+        if ce is not None:
+            from .codec_algebra import codec_expr_tag
+            wire_tag = codec_expr_tag(ce)
+        elif isinstance(pd.get("codec"), str):
+            wire_tag = str(pd["codec"]).strip().lower()
+        from .abi_schema import is_compressed_wire_codec
+        is_comp_wire = bool(wire_tag and is_compressed_wire_codec(wire_tag))
         codec_alu_us = 0.0
         if not no_enc:
-            if ce is not None and eff_node is not None:
-                enc_bw, dec_bw = derive_codec_bw(eff_node, codec_expr_structure(ce), basis_hoisted=bool(pd.get("skip_fwht", False)))
+            if ce is not None and eff_node is not None and not is_comp_wire:
+                enc_bw, dec_bw = derive_codec_bw(eff_node, codec_expr_structure(ce), basis_hoisted=skip_fwht)
                 codec_alu_us = (eff_b / (enc_bw * 1e3) if enc_bw > 0.0 else 0.0) + (eff_b / (dec_bw * 1e3) if dec_bw > 0.0 else 0.0)
-            else:
+            elif not is_comp_wire:
                 codec_alu_us = dram_2x
-        def _wire_stage_us(stage_bytes: float, hops: int, c_us: float) -> float:
+
+        def _wire_stage_us(stage_bytes: float, hops: int, c_us: float, *, stage_elems: int | None = None) -> float:
             if p <= 1 and hops <= 0:
                 return lu + c_us
-            n_pg = max(1, int(math.ceil(max(1.0, stage_bytes) / float(pg_b))))
             hop_lat = float(max(1, hops)) * alpha
+            if is_comp_wire:
+                from .graph_lowering_dp import compute_physical_wire_transfer_cost
+                ne = max(1, int(stage_elems if stage_elems is not None else round(max(1.0, n_b * tk) / 2.0)))
+                _, _, _, tot_us = compute_physical_wire_transfer_cost(
+                    ne, wire_tag, codec_expr=(None if no_enc else ce), raw_bytes_per_elem=2.0,
+                    node=eff_node, bw_gbs=bw, latency_us=hop_lat, caps=caps,
+                    basis_hoisted=skip_fwht, dram_bytes_per_us=dram_bytes_per_us, launch_alpha_us=lu,
+                )
+                return tot_us
+            n_pg = max(1, int(math.ceil(max(1.0, stage_bytes) / float(pg_b))))
             return estimate_wire_transfer_us(stage_bytes, n_pg, bw_gbs=bw, latency_us=hop_lat, caps=caps, codec_us=c_us, launch_alpha_us=lu)
 
         ring_bytes = rf * wire_b
+        ring_elems = max(1, int(round(rf * max(1.0, n_b * tk) / 2.0))) if rf > 0.0 else max(1, int(round(max(1.0, n_b * tk) / 2.0)))
         ring_hops = max(1, p - 1)
         if op in ("allreduce_sum", "allreduce"):
+            if is_comp_wire:
+                return 2.0 * _wire_stage_us(ring_bytes, ring_hops, 0.0, stage_elems=ring_elems) + kl_pen
             return 2.0 * _wire_stage_us(ring_bytes, ring_hops, 0.0) + codec_alu_us + kl_pen
         if op in ("reducescatter_sum", "reducescatter", "allgather", "alltoall", "alltoall_t", "ep_dispatch"):
             c_part = 0.0 if (no_enc or any(c.op in _QUANT_CODEC_OPS for c in child_nodes)) else codec_alu_us
-            return _wire_stage_us(ring_bytes, ring_hops, c_part) + kl_pen
+            return _wire_stage_us(ring_bytes, ring_hops, c_part, stage_elems=ring_elems) + kl_pen
         if op == "broadcast":
-            return _wire_stage_us(wire_b, max(1, math.ceil(math.log2(max(2, p)))), codec_alu_us) + kl_pen
+            return _wire_stage_us(wire_b, max(1, math.ceil(math.log2(max(2, p)))), codec_alu_us, stage_elems=max(1, int(round(max(1.0, n_b * tk) / 2.0)))) + kl_pen
         if op in ("affine_scan_fwd", "affine_scan_rev", "online_softmax_cp", "c0_sum_dq_rs_dkv"):
             h_cnt = 2 * max(1, math.ceil(math.log2(max(2, p)))) if op.startswith("affine_") else ring_hops
             return _wire_stage_us(ring_bytes, h_cnt, 0.0) + kl_pen
@@ -410,7 +438,7 @@ class EGraph:
                             pending.append((cid, ENode("allgather", (self.add(ENode("reducescatter_sum", ch, pay)),), pay), "egraph:factor_ar_to_ag_rs"))
                             pending.extend((cid, ENode("add", (self.add(ENode("allreduce_sum", (c.children[0],), pay)), self.add(ENode("allreduce_sum", (c.children[1],), pay))), c.payload), "egraph:distribute_ar_sum") for c in c0 if c.op == "add" and len(c.children) == 2)
                         elif op == "allgather": pending.extend((cid, ENode("allreduce_sum", c.children, pay), "egraph:fuse_ag_rs_to_ar") for c in c0 if c.op == "reducescatter_sum" and len(c.children) == 1 and _same_collective_group(pay, c.payload) and pay == c.payload)
-                        elif op == "reducescatter_sum": pending.extend((cid, ENode("id", (c.children[0],)), "egraph:cancel_rs_ag") for c in c0 if c.op == "allgather" and len(c.children) == 1 and _same_collective_group(pay, c.payload))
+                        # NOTE: reducescatter_sum(allgather(x)) == W * x != x for W > 1; do NOT cancel sum-RS after AG unless normalized by 1/W.
                     if en["ortho_hadamard"]:
                         if op in ("fwht64", "ifwht64") and len(ch) == 1:
                             ax = _payload_to_dict(pay).get("axis")
@@ -451,7 +479,30 @@ class EGraph:
                             pending.extend((cid, ENode("adjoint", (self.add(ENode(orig, (c.children[0],), pay)),)), f"egraph:adjoint_pull_{op}_to_{orig}") for c in c0 if c.op == "adjoint" and len(c.children) == 1 and not any(len(x.children) == 1 and adjoint_op(x.op) is not None for x in self._cls(c.children[0])))
                     if en["rope_so2"]:
                         if isinstance(nd.tile_op, RowFoldOp) and nd.tile_op.is_euclidean_norm and len(ch) == 1: pending.extend((cid, ENode(op, (c.children[0],), pay, nd.tile_op), f"egraph:rope_invariant:{op}") for c in c0 if c.op in ("rope", "rope_inv") and len(c.children) == 1)
-                        elif op in ("dot", "dot_qk", "qk_dot") and len(ch) == 2: pending.extend((cid, ENode("dot_rel_rope", (cq.children[0], ck.children[0]), pay), "egraph:rope_rel_dot") for cq in c0 if cq.op == "rope" and len(cq.children) == 1 for ck in c1 if ck.op == "rope" and len(ck.children) == 1)
+                        elif op in ("dot", "dot_qk", "qk_dot") and len(ch) == 2:
+                            for cq in c0:
+                                if cq.op != "rope" or len(cq.children) != 1:
+                                    continue
+                                pq = _payload_to_dict(cq.payload)
+                                for ck in c1:
+                                    if ck.op != "rope" or len(ck.children) != 1:
+                                        continue
+                                    pk = _payload_to_dict(ck.payload)
+                                    rp_d = dict(_payload_to_dict(pay))
+                                    if "rope_angle_rad" in pq and "rope_angle_rad" in pk:
+                                        rel_a = float(pq["rope_angle_rad"]) - float(pk["rope_angle_rad"])
+                                        rp_d["rel_angle_rad"] = rel_a
+                                        rp_d["same_pos"] = abs(rel_a) <= 1e-12
+                                    elif "rope_pos" in pq and "rope_pos" in pk:
+                                        rel_p = int(pq["rope_pos"]) - int(pk["rope_pos"])
+                                        rp_d["rel_pos"] = rel_p
+                                        rp_d["same_pos"] = (rel_p == 0)
+                                    else:
+                                        tq_id, tk_id = str(pq.get("theta_id", "")), str(pk.get("theta_id", ""))
+                                        rp_d["q_theta_id"] = tq_id
+                                        rp_d["k_theta_id"] = tk_id
+                                        rp_d["same_pos"] = bool(tq_id and tq_id == tk_id and tq_id != "default")
+                                    pending.append((cid, ENode("dot_rel_rope", (cq.children[0], ck.children[0]), tuple(sorted(rp_d.items()))), "egraph:rope_rel_dot"))
                         elif op == "adjoint" and len(ch) == 1: pending.extend((cid, ENode("rope_inv" if c.op == "rope" else "rope", (self.add(ENode("adjoint", (c.children[0],))),), c.payload), f"egraph:adjoint_{c.op}_to_{'rope_inv' if c.op == 'rope' else 'rope'}") for c in c0 if c.op in ("rope", "rope_inv") and len(c.children) == 1)
                     if en["diag_gauge"]:
                         if can_absorb_ortho_into_weight(nd.tile_op) and len(ch) == 2:
@@ -641,7 +692,16 @@ def mesh_ir_to_egraph(
             sb, db = _norm_basis_tag(op.src_basis), _norm_basis_tag(op.dst_basis)
             if op.is_rope or db == "rope" or sb == "rope":
                 en_op = "rope_inv" if (bool(getattr(op, "rope_inverse", False)) or (sb == "rope" and db != "rope")) else "rope"
-                pay: tuple[tuple[str, Any], ...] = (("theta_id", str(ad.get("theta_id", "default"))),)
+                rp_items: list[tuple[str, Any]] = [("theta_id", str(ad.get("theta_id", "default")))]
+                if ad.get("rope_angle_rad") is not None:
+                    rp_items.append(("rope_angle_rad", float(ad["rope_angle_rad"])))
+                elif ad.get("angle") is not None:
+                    rp_items.append(("rope_angle_rad", float(ad["angle"])))
+                if ad.get("rope_pos") is not None:
+                    rp_items.append(("rope_pos", int(ad["rope_pos"])))
+                elif ad.get("pos") is not None:
+                    rp_items.append(("rope_pos", int(ad["pos"])))
+                pay = tuple(sorted(rp_items))
             elif (
                 sb != db
                 and {sb, db} == {"identity", "fwht64"}
@@ -888,6 +948,20 @@ def extracted_expr_to_mesh_ir(
             return orig_by_eclass[expr.eclass_id][0]
         return None
 
+    def _remap_effects(orig_n: Any, new_inps: tuple[str, ...], new_outs: tuple[str, ...]) -> Any:
+        src_eff = getattr(orig_n, "effects", None) if orig_n is not None else None
+        if src_eff is None:
+            return nir.EffectSpec(reads=new_inps, writes=new_outs)
+        op_map: dict[str, str] = {}
+        orig_inps = [x for x in (getattr(orig_n, "inputs", ()) or ()) if x is not None]
+        orig_outs = [x for x in (getattr(orig_n, "outputs", ()) or ()) if x is not None]
+        for o_i, n_i in zip(orig_inps, new_inps):
+            op_map[str(o_i)] = str(n_i)
+        for o_o, n_o in zip(orig_outs, new_outs):
+            op_map[str(o_o)] = str(n_o)
+        remapped_mut = tuple(op_map.get(str(m), str(m)) for m in (getattr(src_eff, "mutates", ()) or ()))
+        return replace(src_eff, reads=new_inps, writes=new_outs, mutates=remapped_mut)
+
     def _emit(expr: ExtractedExpr, target_out: str | None = None) -> str:
         pd = _payload_to_dict(expr.payload)
         if expr.op == "input":
@@ -1066,15 +1140,66 @@ def extracted_expr_to_mesh_ir(
             m_d = int(q_sh[0]) if len(q_sh) >= 2 else 1
             n_d = int(k_sh[0]) if len(k_sh) >= 2 else 1
             k_d = int(q_sh[-1]) if q_sh else 64
+            same_pos = bool(pd.get("same_pos", False))
+            rel_angle_rad = pd.get("rel_angle_rad")
+            rel_pos = pd.get("rel_pos")
+            if rel_angle_rad is not None and abs(float(rel_angle_rad)) <= 1e-12:
+                same_pos = True
+            elif rel_pos is not None and int(rel_pos) == 0:
+                same_pos = True
+            q_eff = child_names[0]
+            if not same_pos:
+                # Exact SO(2) relative rotation: <R(theta_q) q, R(theta_k) k> == <R(theta_q - theta_k) q, k>
+                q_rel_nm = _fresh(f"{child_names[0]}_rel_rope")
+                _ensure_val(q_rel_nm, q_sh, in0_dt, q_v)
+                rel_attrs: dict[str, Any] = {
+                    "node_id": f"eg_rel_rope_{len(new_nodes)}",
+                    "op_kind": "rope",
+                    "rope_relative": True,
+                }
+                if rel_angle_rad is not None:
+                    rel_attrs["rope_angle_rad"] = float(rel_angle_rad)
+                if rel_pos is not None:
+                    rel_attrs["rope_pos"] = int(rel_pos)
+                if "q_theta_id" in pd:
+                    rel_attrs["q_theta_id"] = pd["q_theta_id"]
+                if "k_theta_id" in pd:
+                    rel_attrs["k_theta_id"] = pd["k_theta_id"]
+                new_nodes.append(
+                    nir.IRNode(
+                        kind=nir.MG_OP_ELEMENTWISE,
+                        mg_dtype=in0_dt,
+                        inputs=[child_names[0]],
+                        outputs=[q_rel_nm],
+                        u=[int(math.prod(q_sh)), 0, 0, 0, 0, 0, 0, 0],
+                        attrs=rel_attrs,
+                        effects=nir.EffectSpec(reads=(child_names[0],), writes=(q_rel_nm,)),
+                        numerics=base_num,
+                        cert=base_cert,
+                        op=FrameCastOp(is_rope=True, rope_inverse=False),
+                    )
+                )
+                q_eff = q_rel_nm
+            dot_attrs: dict[str, Any] = {
+                "node_id": f"eg_dot_rel_rope_{len(new_nodes)}",
+                "op_kind": "dot_rel_rope",
+                "relative_rope": True,
+                "is_qk_dot": True,
+                "same_pos_cancelled": same_pos,
+            }
+            if rel_angle_rad is not None:
+                dot_attrs["rel_angle_rad"] = float(rel_angle_rad)
+            if rel_pos is not None:
+                dot_attrs["rel_pos"] = int(rel_pos)
             new_nodes.append(
                 nir.IRNode(
                     kind=nir.MG_OP_LINEAR,
                     mg_dtype=in0_dt,
-                    inputs=[child_names[0], child_names[1]],
+                    inputs=[q_eff, child_names[1]],
                     outputs=[out_nm],
                     u=[m_d, n_d, k_d, 0, 0, 0, 0, 0],
-                    attrs={"node_id": f"eg_dot_rel_rope_{len(new_nodes)}", "op_kind": "dot_rel_rope", "relative_rope": True, "is_qk_dot": True},
-                    effects=nir.EffectSpec(reads=(child_names[0], child_names[1]), writes=(out_nm,)),
+                    attrs=dot_attrs,
+                    effects=_remap_effects(orig_nd, (q_eff, child_names[1]), (out_nm,)),
                     numerics=base_num,
                     cert=base_cert,
                     op=ContractOp(),
@@ -1099,7 +1224,7 @@ def extracted_expr_to_mesh_ir(
                         "state_bytes": float(pd.get("state_bytes", _shape_nbytes(out_sh, in0_dt))),
                         "compute_us": float(pd.get("compute_us", 0.0)),
                     },
-                    effects=nir.EffectSpec(reads=tuple(child_names), writes=(out_nm,)),
+                    effects=_remap_effects(orig_nd, tuple(child_names), (out_nm,)),
                     numerics=base_num,
                     cert=base_cert,
                     op=getattr(orig_nd, "op", PointwiseOp(expr=ScalarVar("x"))),
@@ -1113,7 +1238,7 @@ def extracted_expr_to_mesh_ir(
                 cloned = _clone_ir_node(orig_nd, nir)
                 cloned.inputs = list(ir_inps)
                 cloned.outputs = [out_nm]
-                cloned.effects = replace(cloned.effects, reads=tuple(x for x in ir_inps if x is not None), writes=(out_nm,))
+                cloned.effects = _remap_effects(orig_nd, tuple(x for x in ir_inps if x is not None), (out_nm,))
                 ref_o = orig_values.get(orig_nd.outputs[0]) if (orig_nd.outputs and orig_nd.outputs[0]) else in0_v
                 out_sh = tuple(getattr(ref_o, "shape", in0_sh) or in0_sh)
                 out_dt = int(getattr(ref_o, "mg_dtype", in0_dt))
@@ -1133,7 +1258,7 @@ def extracted_expr_to_mesh_ir(
                         outputs=[out_nm],
                         u=[int(math.prod(x_sh[:-1])) if len(x_sh) >= 2 else 1, int(w_sh[0]), int(x_sh[-1]), 0, 0, 0, 0, 0],
                         attrs={"node_id": f"eg_contract_{len(new_nodes)}"},
-                        effects=nir.EffectSpec(reads=tuple(x for x in ir_inps if x is not None), writes=(out_nm,)),
+                        effects=_remap_effects(orig_nd, tuple(x for x in ir_inps if x is not None), (out_nm,)),
                         numerics=base_num,
                         cert=base_cert,
                         op=ContractOp(),
@@ -1155,7 +1280,7 @@ def extracted_expr_to_mesh_ir(
                     outputs=[out_nm],
                     u=[int(math.prod(in0_sh)), 0, 0, 0, 0, 0, 0, 0],
                     attrs={"node_id": f"eg_{expr.op}_{len(new_nodes)}", **{k: v for k, v in pd.items()}},
-                    effects=nir.EffectSpec(reads=(child_names[0],), writes=(out_nm,)),
+                    effects=_remap_effects(orig_nd, (child_names[0],), (out_nm,)),
                     numerics=base_num,
                     cert=base_cert,
                     op=fc_op,
@@ -1170,8 +1295,8 @@ def extracted_expr_to_mesh_ir(
                     inputs=[child_names[0], child_names[1]],
                     outputs=[out_nm],
                     u=[nir.MG_EW_ADD, int(math.prod(in0_sh)), 0, 0, 0, 0, 0, 0],
-                    attrs={"node_id": f"eg_add_{len(new_nodes)}", "op_kind": "add"},
-                    effects=nir.EffectSpec(reads=(child_names[0], child_names[1]), writes=(out_nm,)),
+                    attrs={**(dict(getattr(orig_nd, "attrs", None) or {})), "node_id": f"eg_add_{len(new_nodes)}", "op_kind": "add"},
+                    effects=_remap_effects(orig_nd, (child_names[0], child_names[1]), (out_nm,)),
                     numerics=base_num,
                     cert=base_cert,
                     op=PointwiseOp(expr=ScalarBinary("add", ScalarVar("x"), ScalarVar("y"))),
@@ -1181,7 +1306,7 @@ def extracted_expr_to_mesh_ir(
             cloned = _clone_ir_node(orig_nd, nir)
             cloned.inputs = list(child_names) + list(cloned.inputs[len(child_names):])
             cloned.outputs = [out_nm] + list(cloned.outputs[1:])
-            cloned.effects = replace(cloned.effects, reads=tuple(x for x in cloned.inputs if x is not None), writes=tuple(x for x in cloned.outputs if x is not None))
+            cloned.effects = _remap_effects(orig_nd, tuple(x for x in cloned.inputs if x is not None), tuple(x for x in cloned.outputs if x is not None))
             ref_o = orig_values.get(orig_nd.outputs[0]) if (orig_nd.outputs and orig_nd.outputs[0]) else in0_v
             _ensure_val(out_nm, tuple(getattr(ref_o, "shape", in0_sh) or in0_sh), int(getattr(ref_o, "mg_dtype", in0_dt)), ref_o)
             new_nodes.append(cloned)

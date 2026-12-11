@@ -633,11 +633,53 @@ MATRIX_SCAN_COMBINE_IR = MonoidCombineIR(
     ("transition", "state"),
     (1.0, 0.0),
     (_V("a"), _V("x")),
-    (_B("mul", _V("a_transition"), _V("b_transition")), _B("add", _B("mul", _V("b_transition"), _V("a_state")), _V("b_state"))),
+    (_B("mul", _V("b_transition"), _V("a_transition")), _B("add", _B("mul", _V("b_transition"), _V("a_state")), _V("b_state"))),
     (_V("state"),),
     is_associative=True,
     is_commutative=False,
 )
+
+
+def combine_matrix_scan_partials(
+    left_a: Sequence[float],
+    left_h: Sequence[float],
+    right_a: Sequence[float],
+    right_h: Sequence[float],
+    dk: int,
+    dv: int,
+) -> tuple[tuple[float, ...], tuple[float, ...]]:
+    """Compose left interval ``(A_L, H_L)`` followed by right interval ``(A_R, H_R)``: ``(A_R @ A_L, A_R @ H_L + H_R)``."""
+    k, v = max(1, int(dk)), max(1, int(dv))
+    new_a = [0.0] * (k * k)
+    for i in range(k):
+        for j in range(k):
+            acc = 0.0
+            for m in range(k):
+                acc += float(right_a[i * k + m]) * float(left_a[m * k + j])
+            new_a[i * k + j] = acc
+    new_h = [0.0] * (k * v)
+    for i in range(k):
+        for j in range(v):
+            acc = float(right_h[i * v + j])
+            for m in range(k):
+                acc += float(right_a[i * k + m]) * float(left_h[m * v + j])
+            new_h[i * v + j] = acc
+    return tuple(new_a), tuple(new_h)
+
+
+def eval_matrix_scan_partial(
+    transitions: Sequence[Sequence[float]],
+    inputs: Sequence[Sequence[float]],
+    dk: int,
+    dv: int,
+) -> tuple[tuple[float, ...], tuple[float, ...]]:
+    """Evaluate exact sequential non-commuting matrix scan over a slice ``(A_t, B_t)`` -> ``(A_total, H_total)``."""
+    k, v = max(1, int(dk)), max(1, int(dv))
+    cur_a: tuple[float, ...] = tuple(1.0 if i == j else 0.0 for i in range(k) for j in range(k))
+    cur_h: tuple[float, ...] = tuple(0.0 for _ in range(k * v))
+    for a_t, b_t in zip(transitions, inputs):
+        cur_a, cur_h = combine_matrix_scan_partials(cur_a, cur_h, a_t, b_t, k, v)
+    return cur_a, cur_h
 
 BUILTIN_COMBINE_IRS: dict[str, MonoidCombineIR] = {
     "overwrite": OVERWRITE_COMBINE_IR,

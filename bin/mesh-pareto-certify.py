@@ -1430,26 +1430,39 @@ def _certify_single_program(
         optimal_subset_speedup = 1.0
         rank_shards: tuple[int, ...] = ()
         if req_w > 1:
-            cex = solved.solver_ledger.get("collective_execution", "ar0")
-            sub_p = solved.solver_ledger.get("stage_participant_subset", "ar0")
-            wire_codec_str = str(solved.solver_ledger.get("wire_codec", "ar0") or "")
+            from mesh_compiler.solved_graph_executor import is_transfer_solved_op
+            tx_ids = [str(sop.op_id) for sop in (getattr(solved, "ops", ()) or ()) if is_transfer_solved_op(sop)]
+            if not tx_ids:
+                tx_ids = ["ar0"]
+            cexs = [c for tid in tx_ids if (c := solved.solver_ledger.get("collective_execution", tid)) is not None]
+            sub_ps = [sp for tid in tx_ids if (sp := solved.solver_ledger.get("stage_participant_subset", tid)) is not None]
+            wcs = [str(w) for tid in tx_ids if (w := solved.solver_ledger.get("wire_codec", tid))]
+            wire_codec_str = wcs[0] if wcs else ""
             if wire_codec_str:
                 try:
                     wire_bpe_ratio = max(0.25, float(_codec_bpe(_resolve_codec_expr(wire_codec_str))) / 8.0)
                 except Exception:
                     wire_bpe_ratio = 2.0
-            if sub_p is not None:
+            if sub_ps:
+                sub_p = sub_ps[0]
                 dropped_parts = [int(x) for x in getattr(sub_p, "dropped_participants", ()) or ()]
                 contributors_mask = int(getattr(sub_p, "contributors_mask", 0) or 0)
                 optimal_subset_speedup = float(getattr(sub_p, "speedup_vs_full", 1.0) or 1.0)
                 rank_shards = tuple(int(x) for x in getattr(sub_p, "rank_shard_counts", ()) or ())
-            if cex is not None:
-                act_p = getattr(cex, "active_participants", ()) or getattr(cex, "participants", ()) or ()
+            if cexs:
+                act_p = getattr(cexs[0], "active_participants", ()) or getattr(cexs[0], "participants", ()) or ()
                 realized_w = len(act_p)
                 if not rank_shards:
-                    rank_shards = tuple(int(x) for x in getattr(cex, "rank_shard_counts", ()) or ())
-                est_comm_us = float(getattr(sub_p, "active_comm_us", getattr(cex, "est_us", 0.0)) or 0.0) if realized_w > 1 else 0.0
-                comm_stages = len(getattr(cex, "stages", ()) or ())
+                    rank_shards = tuple(int(x) for x in getattr(cexs[0], "rank_shard_counts", ()) or ())
+                if realized_w > 1:
+                    est_comm_us = sum(
+                        float(getattr(sp, "active_comm_us", getattr(c, "est_us", 0.0)) or 0.0)
+                        for idx, c in enumerate(cexs)
+                        for sp in (sub_ps[idx] if idx < len(sub_ps) else None,)
+                    )
+                else:
+                    est_comm_us = 0.0
+                comm_stages = sum(len(getattr(c, "stages", ()) or ()) for c in cexs)
             else:
                 realized_w = 0
 
@@ -1550,7 +1563,7 @@ def _certify_single_program(
                     with allow_compiler_frontend("mesh_pareto_sm120_inputs"):
                         x_d = compute_x.to(device=dev).contiguous()
                         p_d = {k: v.to(device=dev).contiguous() for k, v in compute_params.items()}
-                    exe = CompiledSM120MeshGraph(
+                    exe_sm: Any = CompiledSM120MeshGraph(
                         compute_solved,
                         node=node,
                         sample_inputs=[x_d],
@@ -1558,18 +1571,18 @@ def _certify_single_program(
                         input_names=["x"],
                         output_names=["y"],
                     )
-                    exes.append(exe)
+                    exes.append(exe_sm)
                     # Try native CUDA Graph call first; fall back cleanly to direct CUfunction driver launch
                     use_direct = False
                     try:
-                        _ = exe(x_d)
+                        _ = exe_sm(x_d)
                         torch.cuda.synchronize(d_idx)
                         st_ptr_d = int(torch.cuda.current_stream(dev).cuda_stream)
-                        runners.append((dev, lambda n=1, ex=exe, sp=st_ptr_d: ex.replay_captured(sp, n_reps=n), x_d, None))
+                        runners.append((dev, lambda n=1, ex=exe_sm, sp=st_ptr_d: ex.replay_captured(sp, n_reps=n), x_d, None))
                     except Exception:
                         use_direct = True
                     if use_direct:
-                        run_fn, keep = _launch_sm120_direct_cufuncs(exe, x_d, dev)
+                        run_fn, keep = _launch_sm120_direct_cufuncs(exe_sm, x_d, dev)
                         def _direct_rep(n: int = 1, rf: Any = run_fn, dv: Any = dev) -> Any:
                             st_p = int(torch.cuda.current_stream(dv).cuda_stream)
                             out_r = None
@@ -1603,7 +1616,7 @@ def _certify_single_program(
                 cudart_p2p = None
                 p2p_bytes = 0
                 s_p2p = torch.cuda.Stream(device=torch.device("cuda:0")) if len(active_devs) == 2 else None
-                if len(active_devs) == 2 and y0 is not None:
+                if len(active_devs) == 2 and y0 is not None and s_p2p is not None:
                     cudart_p2p = ctypes.CDLL("libcudart.so")
                     with torch.cuda.device(0):
                         cudart_p2p.cudaDeviceEnablePeerAccess(1, 0)

@@ -1476,6 +1476,54 @@ def _transfer_node_meta(spec: _NodeSpec) -> tuple[str, str, float, Any, Any]:
     return _infer_collective_kind(spec.op)[1], _norm_monoid_kind(ad.get("monoid_kind", ad.get("monoid", "c0_sum"))), float(ad.get("max_wire_kl", 0.01)), ad.get("wire_codec", ad.get("wire_mode")), ad.get("wire_codec_expr")
 
 
+def compute_physical_wire_transfer_cost(
+    num_elems: int,
+    wire_codec: str,
+    *,
+    codec_expr: CodecExpr | None = None,
+    raw_bytes_per_elem: float = 2.0,
+    node: NodeArch | None = None,
+    bw_gbs: float,
+    latency_us: float,
+    caps: DmaDriverCaps,
+    basis_hoisted: bool = False,
+    dram_bytes_per_us: float | None = None,
+    is_fwht64_exit: bool = False,
+    is_fwht64_i8_exit: bool = False,
+    launch_alpha_us: float | None = None,
+) -> tuple[float, int, float, float]:
+    """Single source of truth for physical wire pages, wire bytes, codec time (us), and total transfer us.
+
+    Shared verbatim by both ``graph_lowering_dp._evaluate_node_choices`` and ``bisim_rewrites.FabricCodecCostModel``
+    so compressed short (<1 page) transfers charge full physical pages and hoisted-basis codecs price exact residual ALU.
+    """
+    ne = max(1, int(num_elems))
+    pg_b = max(1, int(caps.page_bytes))
+    la_us = float(launch_alpha_us) if launch_alpha_us is not None else (float(node.launch_alpha_us) if node is not None else 0.0)
+    if is_compressed_wire_codec(wire_codec):
+        bpp = resolve_wire_page_spec(wire_codec, page_bytes=pg_b)[0]
+        n_pg = max(1, (max(1, (ne + 63) // 64) + bpp - 1) // bpp)
+        wb = float(n_pg * pg_b)
+        if codec_expr is not None and node is not None:
+            inf_link = DirectedLink(0, 1, 1, 1e9, 0.0)
+            _, _, _kl, c_enc_us = evaluate_codec_expr(
+                codec_expr, m=1, n=max(64, ne), k=64, node_arch=node,
+                basis_hoisted=bool(basis_hoisted), depth_L=1, link=inf_link, pipelined=True,
+            )
+            eff_dbw = float(dram_bytes_per_us) if dram_bytes_per_us is not None else _eff_dram_bytes_per_us(node)
+            t_codec_us = _transfer_codec_time_us(float(c_enc_us), ne, eff_dbw, is_fwht64_exit, is_fwht64_i8_exit)
+        else:
+            t_codec_us = 0.0
+    else:
+        wb = float(ne) * float(raw_bytes_per_elem)
+        n_pg = max(1, int(math.ceil(wb / float(pg_b))))
+        t_codec_us = 0.0
+    tot_us = estimate_wire_transfer_us(
+        wb, n_pg, bw_gbs=bw_gbs, latency_us=latency_us, caps=caps, codec_us=t_codec_us, launch_alpha_us=la_us,
+    )
+    return wb, n_pg, t_codec_us, tot_us
+
+
 def _evaluate_node_choices(
     spec: _NodeSpec, in_state: PhysicalEdgeRepr, out_state: PhysicalEdgeRepr, node: NodeArch,
     plan_cache: dict[tuple[Any, ...], tuple[TileMonoidProgram, ParetoTilePlan]], *,
@@ -1525,8 +1573,6 @@ def _evaluate_node_choices(
             )
             cand_exprs.append(in_state.codec if fb_in_ok else ATOM_WIRE_BF16)
         dram_bw, pg_b = _eff_dram_bytes_per_us(node), max(1, int(caps.page_bytes))
-        def _xfer_us(wb: float, n_pg: int, t_codec: float) -> float:
-            return estimate_wire_transfer_us(wb, n_pg, bw_gbs=lbw, latency_us=llat, caps=caps, codec_us=t_codec, launch_alpha_us=float(node.launch_alpha_us))
         x_opts: list[tuple[OpNodeLoweringChoice, float]] = []
         seen_tags: set[str] = set()
         inf_link = DirectedLink(0, 1, 1, 1e9, 0.0)
@@ -1536,16 +1582,14 @@ def _evaluate_node_choices(
                 continue
             seen_tags.add(cand_wc)
             if is_compressed_wire_codec(cand_wc):
-                bpp = resolve_wire_page_spec(cand_wc, page_bytes=pg_b)[0]
-                n_pg = max(1, (max(1, (max(1, spec.out_elems) + 63) // 64) + bpp - 1) // bpp)
-                wb = float(n_pg * pg_b)
-                _, _, c_kl, c_enc_us = evaluate_codec_expr(c_expr, m=1, n=max(64, spec.out_elems), k=64, node_arch=node, basis_hoisted=in_state.is_fwht64, depth_L=1, link=inf_link, pipelined=True)
+                _, _, c_kl, _ = evaluate_codec_expr(c_expr, m=1, n=max(64, spec.out_elems), k=64, node_arch=node, basis_hoisted=in_state.is_fwht64, depth_L=1, link=inf_link, pipelined=True)
                 if pinned_expr is None and float(c_kl) > max_wire_kl + 1e-12: continue
-                t_codec_us = _transfer_codec_time_us(float(c_enc_us), spec.out_elems, dram_bw, is_fwht64_exit, is_fwht64_i8_exit)
-            else:
-                wb = float(max(1, spec.out_elems)) * in_state.bytes_per_elem
-                n_pg, t_codec_us = max(1, int(math.ceil(wb / float(pg_b)))), 0.0
-            x_opts.append((OpNodeLoweringChoice(spec.node_id, spec.op_kind, in_state, out_state, None, _seam_convert_isa(node), _xfer_us(wb, n_pg, t_codec_us), is_fwht64_exit, None, wire_codec=cand_wc), 0.0))
+            _, _, _, x_us = compute_physical_wire_transfer_cost(
+                spec.out_elems, cand_wc, codec_expr=c_expr, raw_bytes_per_elem=in_state.bytes_per_elem,
+                node=node, bw_gbs=lbw, latency_us=llat, caps=caps, basis_hoisted=in_state.is_fwht64,
+                dram_bytes_per_us=dram_bw, is_fwht64_exit=is_fwht64_exit, is_fwht64_i8_exit=is_fwht64_i8_exit,
+            )
+            x_opts.append((OpNodeLoweringChoice(spec.node_id, spec.op_kind, in_state, out_state, None, _seam_convert_isa(node), x_us, is_fwht64_exit, None, wire_codec=cand_wc), 0.0))
         if not x_opts and not is_fwht64_exit:
             fb_ok = (
                 (ck not in ("allreduce", "reducescatter") or is_homomorphic_for_monoid(in_state.codec, mk_str))
@@ -1553,8 +1597,12 @@ def _evaluate_node_choices(
             )
             fb_expr = in_state.codec if fb_ok else ATOM_WIRE_BF16
             fb_tag = codec_expr_tag(fb_expr)
-            wb = float(max(1, spec.out_elems)) * (in_state.bytes_per_elem if fb_ok else 2.0)
-            x_opts.append((OpNodeLoweringChoice(spec.node_id, spec.op_kind, in_state, out_state, None, _seam_convert_isa(node), _xfer_us(wb, max(1, int(math.ceil(wb / float(pg_b)))), 0.0), False, None, wire_codec=fb_tag), 0.0))
+            _, _, _, fb_us = compute_physical_wire_transfer_cost(
+                spec.out_elems, fb_tag, codec_expr=None, raw_bytes_per_elem=(in_state.bytes_per_elem if fb_ok else 2.0),
+                node=node, bw_gbs=lbw, latency_us=llat, caps=caps, basis_hoisted=in_state.is_fwht64,
+                dram_bytes_per_us=dram_bw,
+            )
+            x_opts.append((OpNodeLoweringChoice(spec.node_id, spec.op_kind, in_state, out_state, None, _seam_convert_isa(node), fb_us, False, None, wire_codec=fb_tag), 0.0))
         return x_opts
     eff_dp_ep = _effective_dp_epilogue(spec, in_state, out_state)
     try:
@@ -2651,7 +2699,7 @@ def lower_split_reduction_to_solved_ops(
     )
     est_s1 = round(float(sop.est_us) * 0.85, 4)
     est_s2 = round(float(sop.est_us) - est_s1, 4)
-    s1_out_edges = (*partial_names, *sop.out_edges) if is_c2_scan else tuple(partial_names)
+    s1_out_edges = (*sop.out_edges, *partial_names) if is_c2_scan else tuple(partial_names)
     s2_in_edges = (*base_in_edges, *partial_names, *ep_in_edges) if is_c2_scan else (*partial_names, *ep_in_edges)
     s1_op = SolvedTileOp(
         op_id=f"{sop.op_id}__split_s1",

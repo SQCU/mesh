@@ -657,8 +657,9 @@ class Mesh0AotSession:
                 pps_aw = max(1, cr.pages_per_frame // max(1, cr.strip_count))
                 aw_elems = (int(cr.rank_shard_bytes[self.rank]) // elem_b_cr) if (cr.collective_kind == "reducescatter" and self.rank < len(cr.rank_shard_bytes) and cr.rank_shard_bytes[self.rank] > 0) else cr.total_elems
                 bps_aw = max(1, ((aw_elems + 63) // 64) // max(1, cr.strip_count))
-                aw_words = [0, 0, aw_elems, cr.n_peers, cr.slots_per_peer, cr.pages_per_frame, cr.shard_bytes, self.rank, pps_aw, bps_aw, 0, cr.strip_count, 0, 0, 0, 0]
                 rx_r_to_slot = {sr: idx for idx, sr in enumerate(sorted({r for r in range(self.world_size) if r != self.rank and (r >= len(cr.rank_shard_pages) or cr.rank_shard_pages[r] > 0)}))}
+                local_insert_pos = sum(1 for sr in rx_r_to_slot if sr < self.rank)
+                aw_words = [0, 0, aw_elems, cr.n_peers, cr.slots_per_peer, cr.pages_per_frame, cr.shard_bytes, self.rank, pps_aw, bps_aw, 0, cr.strip_count, local_insert_pos, 0, 0, 0]
                 if len(cr.rank_shard_pages) == self.world_size and len(cr.rank_shard_bytes) == self.world_size:
                     for r_id in range(self.world_size):
                         r_pgs = int(cr.rank_shard_pages[r_id])
@@ -870,24 +871,160 @@ def _emit_monoid_combine_aot_ir(
     chain_pub: bool,
     wait_local_done: bool,
     sync_contract: Any = None,
+    mat_k: int = 0,
 ) -> str:
     """Emit a universal 1-TG-per-row AIR64 multi-rank fold directly from any ``MonoidCombineIR`` (C0/C1/C2/custom).
 
     Packed row wire layout (contiguous FP32 floats per row, zero intermediate DRAM materialization):
-        [s_0, ..., s_{ns-1}, v_0, ..., v_{D-1}]
-    where ``ns = len(combine_ir.scalar_carriers)`` and ``D = carrier_vec_len`` when
-    ``combine_ir.has_vector_carrier`` else ``0``.
+        - Standard ``MonoidCombineIR``: ``[s_0, ..., s_{ns-1}, v_0, ..., v_{D-1}]``
+        - Non-commuting matrix scan (``mat_k >= 2``): ``[A_{0,0}..A_{K-1,K-1}, H_{0,0}..H_{K-1,V-1}]``
+    ``cfg[12]`` carries ``local_insert_pos`` (``0..n_peers``) giving the local rank's exact position in
+    ascending interval order so non-commutative C2 folds always compose ``I_0 ∘ I_1 ∘ ... ∘ I_{W-1}``.
     """
-    sc_names = tuple(combine_ir.scalar_carriers)
-    ns = len(sc_names)
-    has_vec = bool(combine_ir.has_vector_carrier)
-    vec_d = max(1, int(carrier_vec_len)) if has_vec else 0
-    row_f32 = max(1, ns + vec_d)
-    row_bytes = row_f32 * 4
-    vec_nm = str(combine_ir.vector_carrier_name or "o")
     chain_ir = _emit_air_pub_epilogue_ir("%group", pfx="mc_pub", sync_contract=sync_contract) if chain_pub else ""
     to_sym = f"@{fold_name}_aw_to"
     spin_ir = _emit_trailer_spin_ir(mode="row_range", bounded=True, barrier_order="fence_then_wg", wait_local_done=wait_local_done, timeout_flag_sym=to_sym)
+
+    # Exact KxK non-commuting matrix scan fold: (A_R, H_R) ∘ (A_L, H_L) = (A_R @ A_L, A_R @ H_L + H_R)
+    if int(mat_k) >= 2:
+        K = int(mat_k)
+        V = max(1, int(carrier_vec_len))
+        a_sz = K * K
+        h_sz = K * V
+        row_f32 = a_sz + h_sz
+        row_bytes = row_f32 * 4
+        # Thread 0 performs exact ordered KxK + KxV composition in register/alloca scratch per row.
+        # Allocate acc_a[K*K], acc_h[K*V], cur_a[K*K], cur_h[K*V], tmp_a[K*K], tmp_h[K*V] in addrspace(0) (private).
+        def _ld_elem(is_loc_branch: bool, idx_expr: str, dst: str, pfx: str) -> str:
+            if is_loc_branch:
+                return (
+                    f"  %{pfx}_idx = add nuw i64 %row_base, {idx_expr}\n"
+                    f"  %{pfx}_p = getelementptr inbounds float, float addrspace(1)* %loc_f, i64 %{pfx}_idx\n"
+                    f"  %{pfx}_i = bitcast float addrspace(1)* %{pfx}_p to i32 addrspace(1)*\n"
+                    f"  %{pfx}_r = {_air_ld(32, f'%{pfx}_i', not local_cached)}\n"
+                    f"  {dst} = bitcast i32 %{pfx}_r to float\n"
+                )
+            if multi_peer:
+                va_ir, ptr_i32 = _emit_peer_va_ptr("%p_idx", f"%{pfx}_bo", "i32", pfx)
+                return (
+                    f"  %{pfx}_idx = add nuw i64 %row_base, {idx_expr}\n"
+                    f"  %{pfx}_bo = shl nuw i64 %{pfx}_idx, 2\n{va_ir}"
+                    f"  %{pfx}_r = {_air_ld(32, ptr_i32, True)}\n"
+                    f"  {dst} = bitcast i32 %{pfx}_r to float\n"
+                )
+            return (
+                f"  %{pfx}_idx = add nuw i64 %row_base, {idx_expr}\n"
+                f"  %{pfx}_p = getelementptr inbounds float, float addrspace(1)* %rx0_f, i64 %{pfx}_idx\n"
+                f"  %{pfx}_i = bitcast float addrspace(1)* %{pfx}_p to i32 addrspace(1)*\n"
+                f"  %{pfx}_r = {_air_ld(32, f'%{pfx}_i', True)}\n"
+                f"  {dst} = bitcast i32 %{pfx}_r to float\n"
+            )
+
+        ld_loc_all = "".join(
+            _ld_elem(True, str(e), f"%loc_e{e}", f"ml{e}")
+            + f"  %cl_p{e} = getelementptr inbounds [{row_f32} x float], [{row_f32} x float]* %cur_buf, i32 0, i32 {e}\n"
+            + f"  store float %loc_e{e}, float* %cl_p{e}, align 4\n"
+            for e in range(row_f32)
+        )
+        ld_peer_all = "".join(
+            _ld_elem(False, str(e), f"%pr_e{e}", f"mp{e}")
+            + f"  %cp_p{e} = getelementptr inbounds [{row_f32} x float], [{row_f32} x float]* %cur_buf, i32 0, i32 {e}\n"
+            + f"  store float %pr_e{e}, float* %cp_p{e}, align 4\n"
+            for e in range(row_f32)
+        )
+        init_copy = "".join(
+            f"  %ic_sp{e} = getelementptr inbounds [{row_f32} x float], [{row_f32} x float]* %cur_buf, i32 0, i32 {e}\n"
+            f"  %ic_v{e} = load float, float* %ic_sp{e}, align 4\n"
+            f"  %ic_dp{e} = getelementptr inbounds [{row_f32} x float], [{row_f32} x float]* %acc_buf, i32 0, i32 {e}\n"
+            f"  store float %ic_v{e}, float* %ic_dp{e}, align 4\n"
+            for e in range(row_f32)
+        )
+        # Compose (A_L, H_L) = acc_buf followed by (A_R, H_R) = cur_buf => (A_R @ A_L, A_R @ H_L + H_R)
+        mm_lines: list[str] = []
+        for e in range(row_f32):
+            mm_lines.append(
+                f"  %al_p{e} = getelementptr inbounds [{row_f32} x float], [{row_f32} x float]* %acc_buf, i32 0, i32 {e}\n"
+                f"  %al_{e} = load float, float* %al_p{e}, align 4\n"
+                f"  %cr_p{e} = getelementptr inbounds [{row_f32} x float], [{row_f32} x float]* %cur_buf, i32 0, i32 {e}\n"
+                f"  %cr_{e} = load float, float* %cr_p{e}, align 4\n"
+            )
+        for i in range(K):
+            for j in range(K):
+                acc_v = "0.000000e+00"
+                for m in range(K):
+                    pr = f"%ma_p_{i}_{j}_{m}"
+                    sm = f"%ma_s_{i}_{j}_{m}"
+                    mm_lines.append(f"  {pr} = fmul fast float %cr_{i * K + m}, %al_{m * K + j}\n")
+                    mm_lines.append(f"  {sm} = fadd fast float {acc_v}, {pr}\n")
+                    acc_v = sm
+                idx_a = i * K + j
+                mm_lines.append(
+                    f"  %na_p{idx_a} = getelementptr inbounds [{row_f32} x float], [{row_f32} x float]* %acc_buf, i32 0, i32 {idx_a}\n"
+                    f"  store float {acc_v}, float* %na_p{idx_a}, align 4\n"
+                )
+        for i in range(K):
+            for j in range(V):
+                acc_v = f"%cr_{a_sz + i * V + j}"
+                for m in range(K):
+                    pr = f"%mh_p_{i}_{j}_{m}"
+                    sm = f"%mh_s_{i}_{j}_{m}"
+                    mm_lines.append(f"  {pr} = fmul fast float %cr_{i * K + m}, %al_{a_sz + m * V + j}\n")
+                    mm_lines.append(f"  {sm} = fadd fast float {acc_v}, {pr}\n")
+                    acc_v = sm
+                idx_h = a_sz + i * V + j
+                mm_lines.append(
+                    f"  %nh_p{idx_h} = getelementptr inbounds [{row_f32} x float], [{row_f32} x float]* %acc_buf, i32 0, i32 {idx_h}\n"
+                    f"  store float {acc_v}, float* %nh_p{idx_h}, align 4\n"
+                )
+        st_out = "".join(
+            f"  %so_p{e} = getelementptr inbounds [{row_f32} x float], [{row_f32} x float]* %acc_buf, i32 0, i32 {e}\n"
+            f"  %so_v{e} = load float, float* %so_p{e}, align 4\n"
+            f"  %so_b{e} = bitcast float %so_v{e} to i32\n"
+            f"  %so_i{e} = add nuw i64 %row_base, {e}\n"
+            f"  %so_gp{e} = getelementptr inbounds float, float addrspace(1)* %OUT, i64 %so_i{e}\n"
+            f"  %so_gi{e} = bitcast float addrspace(1)* %so_gp{e} to i32 addrspace(1)*\n"
+            f"  {_air_st(32, f'%so_b{e}', f'%so_gi{e}', chain_pub)}\n"
+            for e in range(row_f32)
+        )
+        m_body = (
+            f"  %acc_buf = alloca [{row_f32} x float], align 4\n"
+            f"  %cur_buf = alloca [{row_f32} x float], align 4\n"
+            "  %is_t0 = icmp eq i32 %tid, 0\n  br i1 %is_t0, label %m_start, label %m_exit\nm_start:\n"
+            "  %n_steps = add nuw i32 %n_peers, 1\n  br label %ms_h\nms_h:\n"
+            "  %step = phi i32 [ 0, %m_start ], [ %step_n, %ms_l ]\n"
+            "  %st_ok = icmp ult i32 %step, %n_steps\n  br i1 %st_ok, label %ms_b, label %ms_x\nms_b:\n"
+            "  %is_loc = icmp eq i32 %step, %loc_pos\n  br i1 %is_loc, label %ms_loc, label %ms_pr\nms_loc:\n"
+            f"{ld_loc_all}  br label %ms_comb\nms_pr:\n"
+            "  %gt_loc = icmp ugt i32 %step, %loc_pos\n  %step_m1 = sub i32 %step, 1\n"
+            "  %p_idx = select i1 %gt_loc, i32 %step_m1, i32 %step\n"
+            f"{ld_peer_all}  br label %ms_comb\nms_comb:\n"
+            "  %is_s0 = icmp eq i32 %step, 0\n  br i1 %is_s0, label %ms_init, label %ms_mm\nms_init:\n"
+            f"{init_copy}  br label %ms_l\nms_mm:\n"
+            f"{''.join(mm_lines)}  br label %ms_l\nms_l:\n"
+            "  %step_n = add nuw i32 %step, 1\n  br label %ms_h\nms_x:\n"
+            f"{st_out}  br label %m_exit\nm_exit:\n"
+        )
+        return (
+            f"\n{to_sym} = internal addrspace(3) global i32 undef, align 4\n"
+            f"define void @{fold_name}({', '.join(f_params)}) local_unnamed_addr #0 {{\nentry:\n"
+            f"{_emit_cfg_epoch_ir(((2, 'tot_el'), (3, 'n_peers'), (4, 'spp'), (5, 'sh_pg'), (10, 'loc_gen'), (11, 'n_st'), (12, 'loc_pos')))}"
+            f"  %rb0 = mul nuw i32 %group, {row_bytes}\n  %rb1 = add nuw i32 %rb0, {max(0, row_bytes - 1)}\n"
+            "  %pg_start = lshr i32 %rb0, 12\n  %pg_last = lshr i32 %rb1, 12\n  %pg_end_r = add nuw i32 %pg_last, 1\n"
+            "  %pg_c = icmp ult i32 %pg_end_r, %sh_pg\n  %pg_end = select i1 %pg_c, i32 %pg_end_r, i32 %sh_pg\n"
+            f"{spin_ir}"
+            "  %loc_f = bitcast i64 addrspace(1)* %LOCAL_IN to float addrspace(1)*\n"
+            + ("" if multi_peer else "  %rx0_f = bitcast i64 addrspace(1)* %RX_DATA_0 to float addrspace(1)*\n")
+            + f"  %row64 = zext i32 %group to i64\n  %row_base = mul nuw i64 %row64, {row_f32}\n"
+            f"{m_body}{chain_ir}  ret void\n}}\n"
+        )
+
+    sc_names = tuple(combine_ir.scalar_carriers)
+    ns = len(sc_names)
+    has_vec = bool(combine_ir.has_vector_carrier)
+    is_comm = bool(getattr(combine_ir, "is_commutative", True))
+    vec_d = max(1, int(carrier_vec_len)) if has_vec else 0
+    row_f32 = max(1, ns + vec_d)
+    row_bytes = row_f32 * 4
 
     # Load local row's scalar carriers into SSA
     loc_sc_lines: list[str] = []
@@ -904,21 +1041,43 @@ def _emit_monoid_combine_aot_ir(
     ctr = [0]
     peer_sc_loads: list[str] = []
     env_sc: dict[str, str] = {}
-    for si, snm in enumerate(sc_names):
-        env_sc[f"a_{snm}"] = f"%acc_s{si}" if multi_peer else f"%lsc_{si}"
-        env_sc[f"b_{snm}"] = f"%rsc_{si}"
-        if multi_peer:
+    if not multi_peer:
+        for si, snm in enumerate(sc_names):
+            peer_sc_loads.append(
+                f"  %rsc_p{si} = getelementptr inbounds float, float addrspace(1)* %rx0_f, i64 %row_off{si}\n"
+                f"  %rsc_i{si} = bitcast float addrspace(1)* %rsc_p{si} to i32 addrspace(1)*\n"
+                f"  %rsc_r{si} = {_air_ld(32, f'%rsc_i{si}', True)}\n"
+                f"  %rsc_{si} = bitcast i32 %rsc_r{si} to float\n"
+            )
+            if is_comm:
+                env_sc[f"a_{snm}"] = f"%lsc_{si}"
+                env_sc[f"b_{snm}"] = f"%rsc_{si}"
+            else:
+                peer_sc_loads.append(
+                    f"  %ord_a{si} = select i1 %peer_left, float %rsc_{si}, float %lsc_{si}\n"
+                    f"  %ord_b{si} = select i1 %peer_left, float %lsc_{si}, float %rsc_{si}\n"
+                )
+                env_sc[f"a_{snm}"] = f"%ord_a{si}"
+                env_sc[f"b_{snm}"] = f"%ord_b{si}"
+    elif is_comm:
+        for si, snm in enumerate(sc_names):
+            env_sc[f"a_{snm}"] = f"%acc_s{si}"
+            env_sc[f"b_{snm}"] = f"%rsc_{si}"
             va_ir, ptr_i32 = _emit_peer_va_ptr("%fp", f"%row_boff{si}", "i32", f"mpsc{si}")
             peer_sc_loads.append(
                 f"  %row_boff{si} = shl nuw i64 %row_off{si}, 2\n{va_ir}"
                 f"  %rsc_r{si} = {_air_ld(32, ptr_i32, True)}\n"
                 f"  %rsc_{si} = bitcast i32 %rsc_r{si} to float\n"
             )
-        else:
+    else:
+        # Multi-peer non-commutative interval-ordered fold: step = 0..n_peers loads local at step==loc_pos, peer[p_idx] else
+        for si, snm in enumerate(sc_names):
+            env_sc[f"a_{snm}"] = f"%acc_s{si}"
+            env_sc[f"b_{snm}"] = f"%cur_s{si}"
+            va_ir, ptr_i32 = _emit_peer_va_ptr("%p_idx", f"%row_boff{si}", "i32", f"mpsc{si}")
             peer_sc_loads.append(
-                f"  %rsc_p{si} = getelementptr inbounds float, float addrspace(1)* %rx0_f, i64 %row_off{si}\n"
-                f"  %rsc_i{si} = bitcast float addrspace(1)* %rsc_p{si} to i32 addrspace(1)*\n"
-                f"  %rsc_r{si} = {_air_ld(32, f'%rsc_i{si}', True)}\n"
+                f"  %row_boff{si} = shl nuw i64 %row_off{si}, 2\n{va_ir}"
+                f"  %rsc_r{si} = {_air_ld(32, ptr_i32, True)}\n"
                 f"  %rsc_{si} = bitcast i32 %rsc_r{si} to float\n"
             )
     sc_comb_lines: list[str] = []
@@ -934,7 +1093,7 @@ def _emit_monoid_combine_aot_ir(
         vu = combine_ir.vector_update
         assert vu is not None
         alpha_ir, alpha_v = emit_scalar_expr_air(vu[0], env_base, f"{pfx}_al", ctr)
-        if bool(getattr(combine_ir, "is_commutative", True)):
+        if is_comm:
             swapped_env: dict[str, str] = {}
             for si, snm in enumerate(sc_names):
                 swapped_env[f"a_{snm}"] = env_base[f"b_{snm}"]
@@ -958,7 +1117,15 @@ def _emit_monoid_combine_aot_ir(
     vec_ir = ""
     if has_vec and combine_ir.vector_update is not None:
         if not multi_peer:
-            vc_ir, vc_var = _emit_vec_combine_step("%lv_d", "%rv_d", env_sc, "vc")
+            if is_comm:
+                vc_ir, vc_var = _emit_vec_combine_step("%lv_d", "%rv_d", env_sc, "vc")
+                ord_v_ir = ""
+            else:
+                ord_v_ir = (
+                    "  %ord_va = select i1 %peer_left, float %rv_d, float %lv_d\n"
+                    "  %ord_vb = select i1 %peer_left, float %lv_d, float %rv_d\n"
+                )
+                vc_ir, vc_var = _emit_vec_combine_step("%ord_va", "%ord_vb", env_sc, "vc")
             vec_ir = (
                 f"  br label %vl_h\nvl_h:\n"
                 f"  %vd = phi i32 [ %tid, %sc_done ], [ %vd_n, %vl_l ]\n"
@@ -974,7 +1141,7 @@ def _emit_monoid_combine_aot_ir(
                 f"  %rv_i = bitcast float addrspace(1)* %rv_p to i32 addrspace(1)*\n"
                 f"  %rv_r = {_air_ld(32, '%rv_i', True)}\n"
                 f"  %rv_d = bitcast i32 %rv_r to float\n"
-                f"{vc_ir}"
+                f"{ord_v_ir}{vc_ir}"
                 f"  %ov_p = getelementptr inbounds float, float addrspace(1)* %OUT, i64 %v_idx\n"
                 f"  %ov_i = bitcast float addrspace(1)* %ov_p to i32 addrspace(1)*\n"
                 f"  %ov_b = bitcast float {vc_var} to i32\n"
@@ -983,8 +1150,7 @@ def _emit_monoid_combine_aot_ir(
                 f"  %vd_n = add nuw i32 %vd, 32\n"
                 f"  br label %vl_h\nvl_x:\n"
             )
-        else:
-            # Multi-peer vector fold: for each element d, fold across peers in rank order using running scalar state
+        elif is_comm:
             mp_sc_phis = "".join(f"  %acc_s{si} = phi float [ %lsc_{si}, %vl_b ], [ {next_sc_vars[si]}, %vpf_l ]\n" for si in range(ns))
             va_v_ir, v_ptr_i32 = _emit_peer_va_ptr("%fp", "%v_boff", "i32", "mpv")
             vc_ir, vc_var = _emit_vec_combine_step("%acc_v", "%rv_d", env_sc, "vcmp")
@@ -1028,6 +1194,62 @@ def _emit_monoid_combine_aot_ir(
                 )
                 + "  br label %vl_l\nvl_l:\n  %vd_n = add nuw i32 %vd, 32\n  br label %vl_h\nvl_x:\n"
             )
+        else:
+            # Multi-peer non-commutative interval-ordered vector fold
+            mp_sc_phis = "".join(f"  %acc_s{si} = phi float [ 0.000000e+00, %vl_b ], [ %out_s{si}, %vpf_l ]\n" for si in range(ns))
+            cur_s_phis = "".join(f"  %cur_s{si} = phi float [ %lsc_{si}, %vpf_loc ], [ %rsc_{si}, %vpf_pr ]\n" for si in range(ns))
+            sel_s_out = "".join(f"  %out_s{si} = select i1 %is_s0, float %cur_s{si}, float {next_sc_vars[si]}\n" for si in range(ns))
+            va_v_ir, v_ptr_i32 = _emit_peer_va_ptr("%p_idx", "%v_boff", "i32", "mpv")
+            vc_ir, vc_var = _emit_vec_combine_step("%acc_v", "%cur_v", env_sc, "vcmp")
+            vec_ir = (
+                f"  %n_steps_v = add nuw i32 %n_peers, 1\n  br label %vl_h\nvl_h:\n"
+                f"  %vd = phi i32 [ %tid, %aw_ok ], [ %vd_n, %vl_l ]\n"
+                f"  %vd_ok = icmp ult i32 %vd, {vec_d}\n"
+                f"  br i1 %vd_ok, label %vl_b, label %vl_x\nvl_b:\n"
+                f"  %vd64 = zext i32 %vd to i64\n"
+                f"  %v_idx = add nuw i64 %row_vec_base, %vd64\n"
+                f"  %v_boff = shl nuw i64 %v_idx, 2\n"
+                f"  %lv_p = getelementptr inbounds float, float addrspace(1)* %loc_f, i64 %v_idx\n"
+                f"  %lv_i = bitcast float addrspace(1)* %lv_p to i32 addrspace(1)*\n"
+                f"  %lv_r = {_air_ld(32, '%lv_i', not local_cached)}\n"
+                f"  %lv_d = bitcast i32 %lv_r to float\n"
+                f"  br label %vpf_h\nvpf_h:\n"
+                f"  %step = phi i32 [ 0, %vl_b ], [ %step_n, %vpf_l ]\n"
+                f"{mp_sc_phis}"
+                f"  %acc_v = phi float [ 0.000000e+00, %vl_b ], [ %out_v, %vpf_l ]\n"
+                f"  %fp_ok = icmp ult i32 %step, %n_steps_v\n"
+                f"  br i1 %fp_ok, label %vpf_b, label %vpf_x\nvpf_b:\n"
+                f"  %is_loc = icmp eq i32 %step, %loc_pos\n  br i1 %is_loc, label %vpf_loc, label %vpf_pr\nvpf_loc:\n"
+                f"  br label %vpf_m\nvpf_pr:\n"
+                f"  %gt_loc = icmp ugt i32 %step, %loc_pos\n  %step_m1 = sub i32 %step, 1\n"
+                f"  %p_idx = select i1 %gt_loc, i32 %step_m1, i32 %step\n"
+                f"{''.join(peer_sc_loads)}{va_v_ir}"
+                f"  %rv_r = {_air_ld(32, v_ptr_i32, True)}\n"
+                f"  %rv_d = bitcast i32 %rv_r to float\n"
+                f"  br label %vpf_m\nvpf_m:\n"
+                f"{cur_s_phis}"
+                f"  %cur_v = phi float [ %lv_d, %vpf_loc ], [ %rv_d, %vpf_pr ]\n"
+                f"  %is_s0 = icmp eq i32 %step, 0\n"
+                f"{''.join(sc_comb_lines)}{vc_ir}{sel_s_out}"
+                f"  %out_v = select i1 %is_s0, float %cur_v, float {vc_var}\n"
+                f"  br label %vpf_l\nvpf_l:\n"
+                f"  %step_n = add nuw i32 %step, 1\n"
+                f"  br label %vpf_h\nvpf_x:\n"
+                f"  %ov_p = getelementptr inbounds float, float addrspace(1)* %OUT, i64 %v_idx\n"
+                f"  %ov_i = bitcast float addrspace(1)* %ov_p to i32 addrspace(1)*\n"
+                f"  %ov_b = bitcast float %acc_v to i32\n"
+                f"  {_air_st(32, '%ov_b', '%ov_i', chain_pub)}\n"
+                f"  %wr_sc = icmp eq i32 %vd, 0\n"
+                f"  br i1 %wr_sc, label %wr_sc_t, label %vl_l\nwr_sc_t:\n"
+                + "".join(
+                    f"  %osc_p{si} = getelementptr inbounds float, float addrspace(1)* %OUT, i64 %row_off{si}\n"
+                    f"  %osc_i{si} = bitcast float addrspace(1)* %osc_p{si} to i32 addrspace(1)*\n"
+                    f"  %osc_b{si} = bitcast float %acc_s{si} to i32\n"
+                    f"  {_air_st(32, f'%osc_b{si}', f'%osc_i{si}', chain_pub)}\n"
+                    for si in range(ns)
+                )
+                + "  br label %vl_l\nvl_l:\n  %vd_n = add nuw i32 %vd, 32\n  br label %vl_h\nvl_x:\n"
+            )
 
     if not multi_peer:
         sc_store_ir = (
@@ -1041,11 +1263,11 @@ def _emit_monoid_combine_aot_ir(
             )
             + "  br label %sc_done\nsc_done:\n"
         )
-        fold_body = f"{''.join(peer_sc_loads)}{''.join(sc_comb_lines)}{sc_store_ir}{vec_ir}"
+        peer_left_ir = "" if is_comm else "  %peer_left = icmp ne i32 %loc_pos, 0\n"
+        fold_body = f"{peer_left_ir}{''.join(peer_sc_loads)}{''.join(sc_comb_lines)}{sc_store_ir}{vec_ir}"
     elif has_vec:
         fold_body = vec_ir
-    else:
-        # Scalar-only multi-peer fold (e.g. online_lse, welford, gumbel_max, custom C0/C1)
+    elif is_comm:
         mp_sc_phis = "".join(f"  %acc_s{si} = phi float [ %lsc_{si}, %do_sc ], [ {next_sc_vars[si]}, %spf_l ]\n" for si in range(ns))
         fold_body = (
             "  %is_t0 = icmp eq i32 %tid, 0\n  br i1 %is_t0, label %do_sc, label %sc_exit\ndo_sc:\n"
@@ -1063,11 +1285,38 @@ def _emit_monoid_combine_aot_ir(
             )
             + "  br label %sc_exit\nsc_exit:\n"
         )
+    else:
+        # Scalar-only multi-peer non-commutative interval-ordered fold
+        mp_sc_phis = "".join(f"  %acc_s{si} = phi float [ 0.000000e+00, %do_sc ], [ %out_s{si}, %spf_l ]\n" for si in range(ns))
+        cur_s_phis = "".join(f"  %cur_s{si} = phi float [ %lsc_{si}, %spf_loc ], [ %rsc_{si}, %spf_pr ]\n" for si in range(ns))
+        sel_s_out = "".join(f"  %out_s{si} = select i1 %is_s0, float %cur_s{si}, float {next_sc_vars[si]}\n" for si in range(ns))
+        fold_body = (
+            "  %is_t0 = icmp eq i32 %tid, 0\n  br i1 %is_t0, label %do_sc, label %sc_exit\ndo_sc:\n"
+            "  %n_steps_s = add nuw i32 %n_peers, 1\n  br label %spf_h\nspf_h:\n"
+            f"  %step = phi i32 [ 0, %do_sc ], [ %step_n, %spf_l ]\n{mp_sc_phis}"
+            "  %fp_ok = icmp ult i32 %step, %n_steps_s\n  br i1 %fp_ok, label %spf_b, label %spf_x\nspf_b:\n"
+            "  %is_loc = icmp eq i32 %step, %loc_pos\n  br i1 %is_loc, label %spf_loc, label %spf_pr\nspf_loc:\n"
+            "  br label %spf_m\nspf_pr:\n"
+            "  %gt_loc = icmp ugt i32 %step, %loc_pos\n  %step_m1 = sub i32 %step, 1\n"
+            "  %p_idx = select i1 %gt_loc, i32 %step_m1, i32 %step\n"
+            f"{''.join(peer_sc_loads)}  br label %spf_m\nspf_m:\n"
+            f"{cur_s_phis}  %is_s0 = icmp eq i32 %step, 0\n"
+            f"{''.join(sc_comb_lines)}{sel_s_out}  br label %spf_l\nspf_l:\n"
+            "  %step_n = add nuw i32 %step, 1\n  br label %spf_h\nspf_x:\n"
+            + "".join(
+                f"  %osc_p{si} = getelementptr inbounds float, float addrspace(1)* %OUT, i64 %row_off{si}\n"
+                f"  %osc_i{si} = bitcast float addrspace(1)* %osc_p{si} to i32 addrspace(1)*\n"
+                f"  %osc_b{si} = bitcast float %acc_s{si} to i32\n"
+                f"  {_air_st(32, f'%osc_b{si}', f'%osc_i{si}', chain_pub)}\n"
+                for si in range(ns)
+            )
+            + "  br label %sc_exit\nsc_exit:\n"
+        )
 
     return (
         f"\n{to_sym} = internal addrspace(3) global i32 undef, align 4\n"
         f"define void @{fold_name}({', '.join(f_params)}) local_unnamed_addr #0 {{\nentry:\n"
-        f"{_emit_cfg_epoch_ir(((2, 'tot_el'), (3, 'n_peers'), (4, 'spp'), (5, 'sh_pg'), (10, 'loc_gen'), (11, 'n_st')))}"
+        f"{_emit_cfg_epoch_ir(((2, 'tot_el'), (3, 'n_peers'), (4, 'spp'), (5, 'sh_pg'), (10, 'loc_gen'), (11, 'n_st'), (12, 'loc_pos')))}"
         f"  %rb0 = mul nuw i32 %group, {row_bytes}\n  %rb1 = add nuw i32 %rb0, {max(0, row_bytes - 1)}\n"
         "  %pg_start = lshr i32 %rb0, 12\n  %pg_last = lshr i32 %rb1, 12\n  %pg_end_r = add nuw i32 %pg_last, 1\n"
         "  %pg_c = icmp ult i32 %pg_end_r, %sh_pg\n  %pg_end = select i1 %pg_c, i32 %pg_end_r, i32 %sh_pg\n"
@@ -1653,7 +1902,7 @@ def compile_mesh0_aot_collective_metallib(
     wait_local_done: bool = False, fuse_residual: bool = False, fuse_rmsnorm: bool = False,
     rmsnorm_cols: int = 0, rmsnorm_eps: float = 1e-6, has_res_out: bool = False,
     col_strip_rows: int = 1, col_strip_n: int = 0,
-    combine_ir: Any = None, carrier_vec_len: int = 0,
+    combine_ir: Any = None, carrier_vec_len: int = 0, mat_k: int = 0,
 ) -> tuple[bytes, tuple[str, str]]:
     """Compile the singular SPEC-09 AOT stage-kick + await kernel for ALL collectives, monoids (C0/C1/C2/custom), codecs & world sizes (2..32)."""
     from .algebra import (
@@ -1699,7 +1948,7 @@ def compile_mesh0_aot_collective_metallib(
         if resolved_cir is not None
         else ""
     )
-    mc_tag = f"_cir_{cir_sig}_d{int(carrier_vec_len)}" if (is_general_monoid and resolved_cir is not None) else ""
+    mc_tag = f"_cir_{cir_sig}_d{int(carrier_vec_len)}{f'_mk{int(mat_k)}' if int(mat_k) >= 2 else ''}" if (is_general_monoid and resolved_cir is not None) else ""
     tag = f"aot_{await_mode}_{'f32' if (is_f32 or is_general_monoid) else 'bf16'}_{mk}_{wc}_{'mp' if multi_peer else f'p{np_int}'}{'_lc' if local_cached else ''}{'_stx' if sharded_tx else ''}{'_cp' if chain_pub else ''}{ob_tag}{fu_tag}{mc_tag}"
     kick_name, fold_name = f"air_mesh0_aot_stage_kick_{tag}", f"air_mesh0_aot_await_{tag}"
     chain_ir = _emit_air_pub_epilogue_ir("%group", pfx="afpub", sync_contract=sync_contract) if chain_pub else ""
@@ -1782,6 +2031,7 @@ def compile_mesh0_aot_collective_metallib(
             fold_name, f_params, resolved_cir,
             carrier_vec_len=int(carrier_vec_len), multi_peer=multi_peer, local_cached=local_cached,
             chain_pub=chain_pub, wait_local_done=wait_local_done, sync_contract=sync_contract,
+            mat_k=int(mat_k),
         )
         fold_threads = 32
     else:

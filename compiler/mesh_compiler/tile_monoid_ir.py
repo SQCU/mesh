@@ -284,10 +284,20 @@ def matrix_scan_monoid(d_k: int, d_v: int, wy_rank: int | None = None) -> Monoid
     if wy_rank is not None and int(wy_rank) > 0:
         rk = int(wy_rank); return MonoidSpec(ALGEBRA_REGISTRY[RED_MATRIX_SCAN_F32], "matrix_scan", ("wy_w", "wy_y", "state"), ((dk, rk), (dk, rk), (dk, dv)), 2 * rk * dk * 4, False, False, MATRIX_SCAN_COMBINE_IR)
     return MonoidSpec(ALGEBRA_REGISTRY[RED_MATRIX_SCAN_F32], "matrix_scan", ("transition", "state"), ((dk, dk), (dk, dv)), dk * dk * 4, False, False, MATRIX_SCAN_COMBINE_IR)
-def custom_monoid(combine_ir: MonoidCombineIR, m: int, *, dv: int = 0, name: str = "custom_stream") -> MonoidSpec:
+def custom_monoid(
+    combine_ir: MonoidCombineIR,
+    m: int,
+    *,
+    dv: int = 0,
+    name: str = "custom_stream",
+    carrier_shapes: tuple[tuple[int, ...], ...] | None = None,
+) -> MonoidSpec:
     base_op = ALGEBRA_REGISTRY[RED_AFFINE_SCAN_F32 if combine_ir.alg_class == ALG_C2_INTERVAL else (RED_ONLINE_SOFTMAX_F32 if combine_ir.has_vector_carrier else (RED_ONLINE_LSE_F32 if combine_ir.alg_class == ALG_C1_LIFTED else RED_SUM_F32))]
     cnames = (*combine_ir.scalar_carriers, *((combine_ir.vector_carrier_name,) if combine_ir.has_vector_carrier else ()))
-    cshapes = (*(((m,),) * len(combine_ir.scalar_carriers)), *((((m, max(1, int(dv))),) if combine_ir.has_vector_carrier else ())))
+    if carrier_shapes is not None and len(carrier_shapes) == len(cnames):
+        cshapes = tuple(tuple(int(d) for d in sh) for sh in carrier_shapes)
+    else:
+        cshapes = (*(((m,),) * len(combine_ir.scalar_carriers)), *((((m, max(1, int(dv))),) if combine_ir.has_vector_carrier else ())))
     return MonoidSpec(base_op, name, cnames, cshapes, combine_ir.scalar_carrier_bytes, True, combine_ir.requires_rescaling, combine_ir)
 
 # 2. Affine Guard, IR Nodes, LoweringISA (19 Backends), & Program Container
@@ -703,10 +713,32 @@ def _resolve_transfer_monoid_spec(
     combine_ir: MonoidCombineIR | None = None,
     is_block_scalar_gain: bool = True,
     wy_rank: int | None = None,
+    carrier_shapes: tuple[tuple[int, ...], ...] | None = None,
 ) -> tuple[MonoidSpec, MonoidCombineIR | None]:
     """Resolve full ``(MonoidSpec, MonoidCombineIR)`` for a transfer op without collapsing C1/C2/custom carriers."""
     if combine_ir is not None:
-        return custom_monoid(combine_ir, rows, dv=cols, name="_".join(combine_ir.scalar_carriers) or "custom_stream"), combine_ir
+        if combine_ir == SUM_COMBINE_IR:
+            return sum_monoid(rows, cols), combine_ir
+        if combine_ir == ONLINE_SOFTMAX_COMBINE_IR:
+            return online_softmax_monoid(rows, cols), combine_ir
+        if combine_ir == ONLINE_LSE_COMBINE_IR:
+            return online_lse_monoid(rows), combine_ir
+        if combine_ir == WELFORD_COMBINE_IR:
+            return welford_monoid(rows), combine_ir
+        if combine_ir == GUMBEL_MAX_COMBINE_IR:
+            return gumbel_max_monoid(rows), combine_ir
+        if combine_ir == AFFINE_SCAN_COMBINE_IR:
+            return affine_scan_monoid(cols, is_block_scalar_gain=is_block_scalar_gain), combine_ir
+        if combine_ir == MATRIX_SCAN_COMBINE_IR:
+            return matrix_scan_monoid(rows, cols, wy_rank=wy_rank), combine_ir
+        return (
+            custom_monoid(
+                combine_ir, rows, dv=cols,
+                name="_".join(combine_ir.scalar_carriers) or "custom_stream",
+                carrier_shapes=carrier_shapes,
+            ),
+            combine_ir,
+        )
     mk = str(monoid_kind or "").strip().lower()
     if not mk:
         if ck in ("online_softmax", "c1_online_softmax", "online_softmax_cp", "hier_softmax_reduce"):

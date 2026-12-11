@@ -196,6 +196,8 @@ def _run_air_monoid_fold_live_gpu(
     part_rows_list: list[list[list[float]]],
     *,
     carrier_vec_len: int = 0,
+    local_insert_pos: int = 0,
+    mat_k: int = 0,
 ) -> list[list[float]]:
     """Compile and execute ``compile_mesh0_aot_collective_metallib`` on live Apple Silicon Metal GPU."""
     from mesh_compiler.metal_direct_ring import compile_mesh0_aot_collective_metallib
@@ -204,6 +206,7 @@ def _run_air_monoid_fold_live_gpu(
     n_parts = len(part_rows_list)
     assert n_parts >= 2
     n_peers = n_parts - 1
+    loc_pos = max(0, min(n_peers, int(local_insert_pos)))
     rows = len(part_rows_list[0])
     row_f32 = len(part_rows_list[0][0])
     tot_f32 = rows * row_f32
@@ -221,6 +224,7 @@ def _run_air_monoid_fold_live_gpu(
         wire_codec="fp32",
         combine_ir=combine_ir,
         carrier_vec_len=carrier_vec_len,
+        mat_k=mat_k,
     )
 
     dev = MetalDevice.system_default()
@@ -228,12 +232,14 @@ def _run_air_monoid_fold_live_gpu(
     loc_buf = out_buf = tr_buf = ps_buf = cfg_buf = va_buf = None
     peer_bufs: list[Any] = []
     try:
-        loc_flat = [v for r in part_rows_list[0] for v in r]
+        loc_flat = [v for r in part_rows_list[loc_pos] for v in r]
         loc_buf = dev.alloc_buffer(tot_bytes)
         loc_buf.copy_from_bytes(struct.pack(f"<{len(loc_flat)}f", *loc_flat))
         out_buf = dev.alloc_buffer(tot_bytes)
 
-        for p in range(1, n_parts):
+        for p in range(n_parts):
+            if p == loc_pos:
+                continue
             pf = [v for r in part_rows_list[p] for v in r]
             pb = dev.alloc_buffer(tot_bytes)
             pb.copy_from_bytes(struct.pack(f"<{len(pf)}f", *pf))
@@ -251,7 +257,7 @@ def _run_air_monoid_fold_live_gpu(
         ps_buf = dev.alloc_buffer(max(256, n_peers * sh_pg * 4))
         ps_buf.copy_from_bytes(struct.pack(f"<{n_peers * sh_pg}I", *([0] * (n_peers * sh_pg))))
 
-        cfg_words = [1, 0, tot_f32, n_peers, spp, sh_pg, tot_f32 * 4, 0, sh_pg, 0, 0, 1, 0, 0, 0, 0]
+        cfg_words = [1, 0, tot_f32, n_peers, spp, sh_pg, tot_f32 * 4, loc_pos, sh_pg, 0, 0, 1, loc_pos, 0, 0, 0]
         cfg_buf = dev.alloc_buffer(256)
         cfg_buf.copy_from_bytes(struct.pack(f"<{len(cfg_words)}I", *cfg_words))
 
@@ -285,6 +291,7 @@ def _run_sm120_monoid_fold_live_gpu(
     part_rows_list: list[list[list[float]]],
     *,
     carrier_vec_len: int = 0,
+    mat_k: int = 0,
 ) -> list[list[float]]:
     """Compile and execute ``emit_sm120_monoid_fold_cuda`` live on SM120 RTX 5090 via NVRTC."""
     from mesh_compiler.sm120_jit_codegen import emit_sm120_monoid_fold_cuda, get_default_sm120_jit_cache
@@ -292,7 +299,7 @@ def _run_sm120_monoid_fold_live_gpu(
     n_parts = len(part_rows_list)
     rows = len(part_rows_list[0])
     row_f32 = len(part_rows_list[0][0])
-    ksrc = emit_sm120_monoid_fold_cuda(combine_ir, carrier_vec_len=carrier_vec_len)
+    ksrc = emit_sm120_monoid_fold_cuda(combine_ir, carrier_vec_len=carrier_vec_len, mat_k=mat_k)
     ck = get_default_sm120_jit_cache().get_or_compile(ksrc, device=0)
     with allow_compiler_frontend("test_04_l37_sm120"):
         part_t = torch.tensor(part_rows_list, dtype=torch.float32, device="cuda").contiguous()
@@ -515,7 +522,25 @@ def test_egraph_global_rewrites_end_to_end_04_l21() -> None:
     )
     dot_nd = next(n for n in rep_rope.graph.nodes if "s" in n.outputs)
     assert dot_nd.attrs.get("op_kind") == "dot_rel_rope"
-    assert list(dot_nd.inputs) == ["q", "k"]
+    rel_ropes_d = [n for n in rep_rope.graph.nodes if isinstance(n.op, FrameCastOp) and n.op.is_rope]
+    assert len(rel_ropes_d) == 1 and rel_ropes_d[0].attrs.get("rope_relative") is True
+    assert list(dot_nd.inputs) == [rel_ropes_d[0].outputs[0], "k"]
+    # Identical-position RoPE cancels completely to 0 rotations (R(theta)^T R(theta) = I)
+    g_rope_same = MeshIRGraph(
+        values=g_rope.values,
+        nodes=[
+            IRNode(kind=MG_OP_HEAD_NORM_ROPE, mg_dtype=0, inputs=["q"], outputs=["rq"], u=[16, 64, 0, 0, 0, 0, 0, 0], attrs={"node_id": "rope_q", "rope_pos": 5}, op=FrameCastOp(src_basis="id", dst_basis="rope")),
+            IRNode(kind=MG_OP_HEAD_NORM_ROPE, mg_dtype=0, inputs=["k"], outputs=["rk"], u=[16, 64, 0, 0, 0, 0, 0, 0], attrs={"node_id": "rope_k", "rope_pos": 5}, op=FrameCastOp(src_basis="id", dst_basis="rope")),
+            IRNode(kind=MG_OP_LINEAR, mg_dtype=0, inputs=["rq", "rk"], outputs=["s"], u=[16, 16, 64, 0, 0, 0, 0, 0], attrs={"node_id": "dot_qk", "op": "dot_qk"}, op=ContractOp()),
+        ],
+    )
+    rep_rope_same = canonicalize_graph_via_egraph(
+        g_rope_same,
+        node=M5_MAX_NODE,
+        cost_model=FabricCodecCostModel(default_world_size=1, default_bw_gbs=40.0, default_alpha_us=1.0, node_arch=M5_MAX_NODE),
+    )
+    dot_same = next(n for n in rep_rope_same.graph.nodes if "s" in n.outputs)
+    assert dot_same.attrs.get("same_pos_cancelled") is True and list(dot_same.inputs) == ["q", "k"]
 
     # (e) cut_vs_replicate: allreduce(sharded_subgraph(x)) -> replicated_subgraph(x) when wire cost > local compute
     g_cut = MeshIRGraph(
@@ -626,7 +651,8 @@ def test_transfer_monoid_preservation_and_legality_04_l27() -> None:
     tx_prod = TransferOp(collective_kind="allreduce", combine=CUSTOM_PROD_C0_IR)
     with pytest.raises(BasisGaugeTypeError):
         check_op_state_legality(tx_prod, HAD64_BF16_STATE, combine_ir=CUSTOM_PROD_C0_IR)
-    diag_state = PhysicalEdgeRepr(IdentityBasis(), DiagGauge("g", positive=True), TensorAtom.FP32)
+    from mesh_compiler.codec_algebra import ATOM_FP32
+    diag_state = PhysicalEdgeRepr(IdentityBasis(), DiagGauge("g", positive=True), ATOM_FP32)
     with pytest.raises(BasisGaugeTypeError):
         check_op_state_legality(tx_prod, diag_state, combine_ir=CUSTOM_PROD_C0_IR)
 
@@ -1033,3 +1059,257 @@ def test_split_k_sideband_non_aliasing_and_fwht64_chain_absorption_04_l35() -> N
             yf = y_gpu.cpu().float()
             snr_db = 10.0 * math.log10(max(float(ref.pow(2).mean()), 1e-12) / max(float((yf - ref).pow(2).mean()), 1e-12))
             assert snr_db > 12.0, f"2-layer lut4_16_had Split-K chain SM120 SNR={snr_db:.2f} dB (expected >12 dB)"
+
+
+def test_codex_round1_soundness_and_silicon_probes_04() -> None:
+    """Direct regression probes for every Codex Round-1 finding across L17, L21, L22, L27, L29, L30, L35, L37."""
+    from mesh_compiler.abi_schema import unpack_sm120_tile_fold_op_flags
+    from mesh_compiler.algebra import combine_matrix_scan_partials, eval_matrix_scan_partial
+    from mesh_compiler.bisim_rewrites import EGraph, ENode
+    from mesh_compiler.codec_algebra import parse_codec_expr
+    from mesh_compiler.fabric_flow_ir import CollectiveStagePlan, InterconnectFabric, InterconnectLink, SyncDomain, TransferMechanism
+    from mesh_compiler.graph_lowering_dp import (
+        _evaluate_node_choices, _infer_node_spec, compute_physical_wire_transfer_cost, lower_split_reduction_to_solved_ops,
+    )
+    from mesh_compiler.hardware_model import DmaDriverCaps
+    from mesh_compiler.numerics_ir import EffectSpec
+    from mesh_compiler.sm120_backend import CompiledSM120MeshGraph
+    from mesh_compiler.tile_monoid_ir import lift_affine_scan_to_tile_ir
+
+    # (L17) EffectSpec preservation on lowered `add` node (mutates, fence_scope, engine)
+    add_eff = EffectSpec(reads=("a", "b"), writes=("c",), mutates=("a",), fence_scope="SYSTEM", engine="aux")
+    g_add = MeshIRGraph(
+        values={
+            "a": IRValue("a", (8, 64), 0, 8 * 64 * 2, buf_kind=1),
+            "b": IRValue("b", (8, 64), 0, 8 * 64 * 2, buf_kind=1),
+            "c": IRValue("c", (8, 64), 0, 8 * 64 * 2, buf_kind=1),
+        },
+        nodes=[
+            IRNode(
+                kind=MG_OP_ELEMENTWISE, mg_dtype=0, inputs=["a", "b"], outputs=["c"],
+                u=[8 * 64, 0, 0, 0, 0, 0, 0, 0], attrs={"node_id": "add_mut", "op": "add"},
+                effects=add_eff, op=PointwiseOp(expr=ScalarBinary("add", ScalarVar("x"), ScalarVar("y"))),
+            )
+        ],
+    )
+    eg_a, ve_a, nm_a = mesh_ir_to_egraph(g_add)
+    eg_a.saturate_weak_bisim(max_iters=4)
+    _, ext_a, _ = eg_a.extract_with_model(ve_a["c"], FabricCodecCostModel(default_world_size=1, node_arch=M5_MAX_NODE))
+    low_a = extracted_expr_to_mesh_ir(ext_a, g_add, root_outputs=("c",), node_map=nm_a, world_size=1)
+    assert len(low_a.nodes) == 1
+    assert low_a.nodes[0].effects.mutates == ("a",)
+    assert low_a.nodes[0].effects.fence_scope == "SYSTEM"
+    assert low_a.nodes[0].effects.engine == "aux"
+
+    # (L21a) dot(rope(q, 0), rope(k, pi/2)) with q=k=(1,0) preserves relative angle -pi/2 -> dot = 0.0 (not 1.0!)
+    g_rp = MeshIRGraph(
+        values={
+            "q": IRValue("q", (1, 2), 2, 8, buf_kind=1),
+            "k": IRValue("k", (1, 2), 2, 8, buf_kind=1),
+            "qr": IRValue("qr", (1, 2), 2, 8, buf_kind=1),
+            "kr": IRValue("kr", (1, 2), 2, 8, buf_kind=1),
+            "s": IRValue("s", (1, 1), 2, 4, buf_kind=1),
+        },
+        nodes=[
+            IRNode(kind=MG_OP_ELEMENTWISE, mg_dtype=2, inputs=["q"], outputs=["qr"], u=[2, 0, 0, 0, 0, 0, 0, 0], attrs={"node_id": "rq", "rope_angle_rad": 0.0}, op=FrameCastOp(is_rope=True)),
+            IRNode(kind=MG_OP_ELEMENTWISE, mg_dtype=2, inputs=["k"], outputs=["kr"], u=[2, 0, 0, 0, 0, 0, 0, 0], attrs={"node_id": "rk", "rope_angle_rad": math.pi / 2.0}, op=FrameCastOp(is_rope=True)),
+            IRNode(kind=MG_OP_LINEAR, mg_dtype=2, inputs=["qr", "kr"], outputs=["s"], u=[1, 1, 2, 0, 0, 0, 0, 0], attrs={"node_id": "qk", "op_kind": "dot_qk", "is_qk_dot": True}, op=ContractOp()),
+        ],
+    )
+    eg_r, ve_r, nm_r = mesh_ir_to_egraph(g_rp)
+    eg_r.saturate_weak_bisim(max_iters=8)
+    _, ext_r, _ = eg_r.extract_with_model(ve_r["s"], FabricCodecCostModel(default_world_size=1, node_arch=M5_MAX_NODE))
+    low_r = extracted_expr_to_mesh_ir(ext_r, g_rp, root_outputs=("s",), node_map=nm_r, world_size=1)
+    rel_ropes = [n for n in low_r.nodes if isinstance(n.op, FrameCastOp) and n.op.is_rope]
+    assert len(rel_ropes) == 1, f"Expected exactly 1 relative RoPE op (cut 2->1), got {len(rel_ropes)}"
+    rel_ang = float(rel_ropes[0].attrs["rope_angle_rad"])
+    assert abs(rel_ang - (-math.pi / 2.0)) < 1e-6
+    # Numerically evaluate <R(rel_ang)(1,0), (1,0)> == cos(-pi/2) == 0.0
+    q_rot = (math.cos(rel_ang) * 1.0 - math.sin(rel_ang) * 0.0, math.sin(rel_ang) * 1.0 + math.cos(rel_ang) * 0.0)
+    dot_val = q_rot[0] * 1.0 + q_rot[1] * 0.0
+    assert abs(dot_val) < 1e-6, f"Expected exact relative RoPE dot=0.0, got {dot_val}"
+
+    # (L21b) reducescatter_sum(allgather(x)) MUST NOT collapse to identity x (since RS(AG(x)) == W*x != x)
+    eg_rs = EGraph()
+    x_id = eg_rs.add(ENode("input", (), (("name", "x"),)))
+    ag_id = eg_rs.add(ENode("allgather", (x_id,), (("world_size", 4), ("group", "tp"))))
+    rs_id = eg_rs.add(ENode("reducescatter_sum", (ag_id,), (("world_size", 4), ("group", "tp"))))
+    eg_rs.saturate_weak_bisim(max_iters=8)
+    assert eg_rs.find(rs_id) != eg_rs.find(x_id), "Unsound cancels: reducescatter_sum(allgather(x)) != x for W=4"
+
+    # (L22) Short (<1 wire page) compressed transfer cost MUST match bit-for-bit between FabricCodecCostModel and DP
+    from mesh_compiler.hardware_model import extract_fabric_link_envelope
+    caps = DmaDriverCaps(page_bytes=4096, doorbell_alpha_us=1.2, bulk_stride_pages=4)
+    env_s = extract_fabric_link_envelope(dma_caps=caps, node=M5_MAX_NODE, link_bw_hint_gbs=40.0, context="test_l22")
+    ce_had6 = parse_codec_expr("had6_pk")
+    for skip_fw in (False, True):
+        wb_dp, npg_dp, tc_dp, us_dp = compute_physical_wire_transfer_cost(
+            256, "had6_pk", codec_expr=ce_had6, node=M5_MAX_NODE, bw_gbs=env_s.bw_gbs, latency_us=env_s.latency_us, caps=caps, basis_hoisted=skip_fw,
+        )
+        assert wb_dp == 4096.0 and npg_dp == 1 and tc_dp > 0.0
+        fcm = FabricCodecCostModel(default_world_size=2, default_bw_gbs=40.0, default_alpha_us=env_s.latency_us, node_arch=M5_MAX_NODE, dma_caps=caps, kl_penalty_weight=0.0)
+        # world_size=2 => ring_bytes = 0.5 * wire_b, so logical_bytes = 2 * 256 * 2 = 1024 -> ring_elems = 256
+        nd_rs = ENode("reducescatter_sum", (), (("world_size", 2), ("logical_bytes", 1024), ("codec", "had6_pk"), ("skip_fwht", skip_fw)))
+        us_eg = fcm.node_cost(nd_rs, ())
+        assert abs(us_eg - us_dp) < 1e-6, f"Cost mismatch for short compressed transfer (skip_fwht={skip_fw}): eg={us_eg} vs dp={us_dp}"
+
+    # (L27) Explicit MATRIX_SCAN_COMBINE_IR preserves shaped carriers ((2,2), (2,3)) matching monoid_kind="c2_matrix_scan"
+    p_by_name = lift_transfer_to_tile_ir("matrix_scan", 2, 3, world_size=2, monoid_kind="c2_matrix_scan")
+    p_by_ir = lift_transfer_to_tile_ir("matrix_scan", 2, 3, world_size=2, combine_ir=MATRIX_SCAN_COMBINE_IR)
+    assert p_by_name.monoid.carrier_shapes == ((2, 2), (2, 3))
+    assert p_by_ir.monoid.carrier_shapes == ((2, 2), (2, 3)), f"Got {p_by_ir.monoid.carrier_shapes}"
+
+    # (L29) Non-commutative C2 interval ownership order: (2x+1) followed by (3x+4) == 6x+7 (NOT 6x+9!)
+    if sys.platform == "darwin":
+        # Rank 0 = (2, 1), Rank 1 = (3, 4); test BOTH self_rank=0 (loc_pos=0) AND self_rank=1 (loc_pos=1)
+        aff_parts = [[[2.0, 1.0]], [[3.0, 4.0]]]
+        for lp in (0, 1):
+            out_aff = _run_air_monoid_fold_live_gpu(AFFINE_SCAN_COMBINE_IR, "affine_scan", aff_parts, local_insert_pos=lp)
+            assert abs(out_aff[0][0] - 6.0) < 1e-4 and abs(out_aff[0][1] - 7.0) < 1e-4, f"loc_pos={lp} got {out_aff[0]}, expected [6, 7]"
+
+    # (L29 SM120) Matrix scan & custom MonoidCombineIR emit dedicated CUDA fold kernel (never collapsed to AFFINE_SCAN)
+    fab2 = _ring_fabric(2, bw_gbs=40.0, lat_us=2.0)
+    g_ms = MeshIRGraph(
+        values={"x": IRValue("x", (2, 3), 2, 24, buf_kind=1), "y": IRValue("y", (2, 3), 2, 24, buf_kind=1)},
+        nodes=[IRNode(kind=MG_OP_ALLREDUCE, mg_dtype=2, inputs=["x"], outputs=["y"], u=[6, 2, 3, 0, 0, 0, 0, 0], attrs={"node_id": "ms_tx", "collective_kind": "matrix_scan", "monoid_kind": "c2_matrix_scan", "combine_ir": MATRIX_SCAN_COMBINE_IR, "world_size": 2, "wire_codec": "fp32", "mat_k": 2}, op=TransferOp(collective_kind="matrix_scan", combine=MATRIX_SCAN_COMBINE_IR))],
+    )
+    solved_ms = compile_to_solved_tile_graph(g_ms, SM120_NODE, input_names=("x",), output_names=("y",), world_size=2, rank=1, fabric=fab2, participants=(Placement(0), Placement(1)))
+    cg_ms = CompiledSM120MeshGraph(solved_ms, node=SM120_NODE, world_size=2, rank=1)
+    assert len(cg_ms.collective_bindings) == 1
+    assert cg_ms.collective_bindings[0].monoid_op_id != int(TileMonoidOp.C2_AFFINE_SCAN)
+    assert cg_ms.collective_bindings[0].monoid_fold_kernel is not None
+    assert "mat_k:2" in cg_ms.collective_bindings[0].monoid_fold_kernel.features
+
+    # (L29 SM120) C2_AFFINE_SCAN on rank=1 with peer=0 must NOT set C2_LOCAL_LEFT (peer is left, local is right!)
+    g_af1 = MeshIRGraph(
+        values={"x": IRValue("x", (8, 32), 2, 8 * 32 * 4, buf_kind=1), "y": IRValue("y", (8, 32), 2, 8 * 32 * 4, buf_kind=1)},
+        nodes=[IRNode(kind=MG_OP_ALLREDUCE, mg_dtype=2, inputs=["x"], outputs=["y"], u=[8 * 32, 8, 32, 0, 0, 0, 0, 0], attrs={"node_id": "af_tx", "collective_kind": "prefix_scan", "monoid_kind": "affine_scan", "combine_ir": AFFINE_SCAN_COMBINE_IR, "world_size": 2, "wire_codec": "fp32"}, op=TransferOp(collective_kind="prefix_scan", combine=AFFINE_SCAN_COMBINE_IR))],
+    )
+    solved_af1 = compile_to_solved_tile_graph(g_af1, SM120_NODE, input_names=("x",), output_names=("y",), world_size=2, rank=1, fabric=fab2, participants=(Placement(0), Placement(1)))
+    cg_af1 = CompiledSM120MeshGraph(solved_af1, node=SM120_NODE, world_size=2, rank=1)
+    fold_descs_af1 = [d for d in cg_af1.op_descs if int(d.op_kind) == int(Sm120GraphOpKind.TILE_AWAIT_FOLD)]
+    assert fold_descs_af1 and (unpack_sm120_tile_fold_op_flags(int(fold_descs_af1[0].flags))["tile_flags"] & int(TileFlags.C2_LOCAL_LEFT)) == 0
+
+    # (L30) 4-rank ring allreduce: distinct row_count, tx_row_offset, row_offset, src_stage_idx, and peer_bo in u[4]
+    w4 = 4
+    fab4 = _ring_fabric(w4, bw_gbs=40.0, lat_us=2.0)
+    g_r4 = MeshIRGraph(
+        values={"x": IRValue("x", (64, 4096), 0, 64 * 4096 * 2, buf_kind=1), "y": IRValue("y", (64, 4096), 0, 64 * 4096 * 2, buf_kind=1)},
+        nodes=[IRNode(kind=MG_OP_ALLREDUCE, mg_dtype=0, inputs=["x"], outputs=["y"], u=[64, 4096, 0, 0, 0, 0, 0, 0], attrs={"node_id": "ar_ring4", "collective_kind": "allreduce", "world_size": w4, "wire_codec": "bf16"}, op=TransferOp(collective_kind="allreduce", combine=SUM_COMBINE_IR))],
+    )
+    solved_r4 = compile_to_solved_tile_graph(g_r4, SM120_NODE, input_names=("x",), output_names=("y",), world_size=w4, rank=0, fabric=fab4, participants=tuple(Placement(r) for r in range(w4)))
+    cg_r4 = CompiledSM120MeshGraph(solved_r4, node=SM120_NODE, world_size=w4, rank=0)
+    cb_r4 = cg_r4.collective_bindings[0]
+    fold_d4 = [d for d in cg_r4.op_descs if int(d.op_kind) == int(Sm120GraphOpKind.TILE_AWAIT_FOLD)]
+    assert len(cb_r4.collective_schedule) >= 2 and len(fold_d4) >= len(cb_r4.collective_schedule)
+    row_b = 4096 * 2
+    seen_dst_bos: set[int] = set()
+    for st_obj, fd in zip(cb_r4.collective_schedule, fold_d4):
+        assert int(fd.u[0]) == int(st_obj.row_count)
+        assert int(fd.u[2]) == int(st_obj.tx_row_offset) * row_b
+        assert int(fd.u[3]) == int(st_obj.row_offset) * row_b
+        # u[4] is peer byte offset (multiple of row_b), NOT small stage index 1, 2, 3...
+        assert int(fd.u[4]) % row_b == 0
+        seen_dst_bos.add(int(fd.u[3]))
+    assert len(seen_dst_bos) >= 2, f"Expected distinguishable shard byte offsets across 4-rank ring stages, got {seen_dst_bos}"
+
+    # (L35) Chunked C2 affine scan stage-1 out_edges[0] == Y_out AND block-scalar decay stride matches (B, splits, 1)
+    for is_sc_gain in (True, False):
+        bsz, lsz, dsz, sp_n = 2, 16, 8, 4
+        prog_c2 = lift_affine_scan_to_tile_ir(bsz, lsz, dsz, is_block_scalar_gain=is_sc_gain)
+        from mesh_compiler.graph_lowering_dp import SolvedTileOp
+        from mesh_compiler.tile_monoid_ir import LoweringISA, ParetoTilePlan
+        c2_plan = ParetoTilePlan(
+            way_tag="c2_chunked", bm=1, bn=dsz, bk=1, stages=1, num_subgroups=4, split_factor=sp_n,
+            q_in_regs=False, swizzle_bits=0, swizzle_base=0, swizzle_shift=0, sram_bytes=0,
+            est_regs_per_thread=32, active_tgs_per_cu=4, total_tgs=sp_n * bsz, arithmetic_intensity=1.0,
+            est_us=1.0, uses_hw_oob_zero=False, lowering_isa=LoweringISA.SM120_TC, exec_codomain="f32",
+        )
+        c2_sop = SolvedTileOp(
+            op_id="scan0", op_kind="c2_affine_scan", in_edges=("a_dec", "b_in"), out_edges=("y_out",),
+            in_state=STD_F32_STATE, out_state=STD_F32_STATE, lowering_isa=LoweringISA.SM120_TC,
+            est_us=1.0, tile_program=prog_c2, plan=c2_plan,
+        )
+        s1_c2, _s2_c2, pspecs_c2 = lower_split_reduction_to_solved_ops(c2_sop)
+        assert s1_c2.out_edges[0] == "y_out", f"Expected Y_out at out_edges[0], got {s1_c2.out_edges}"
+        from mesh_compiler.sm120_jit_codegen import lower_chunked_c2_affine_scan_to_sm120_cuda
+        k_s1, k_s2 = lower_chunked_c2_affine_scan_to_sm120_cuda(prog_c2, splits=sp_n, plan=c2_plan)
+        if is_sc_gain:
+            assert "if (d == 0) chunk_a[" in k_s1.cuda_source
+            assert "const int64_t ca_k = static_cast<int64_t>(b) * SPLITS + k" in k_s2.cuda_source
+            a_pnm = dict(dict(s1_c2.attrs)["split_partial_edge_map"])["c2_chunk_a"]
+            assert pspecs_c2[a_pnm][0][-1] == 1
+        else:
+            assert "chunk_a[c_idx] = prod_a;" in k_s1.cuda_source
+        if torch.cuda.is_available():
+            from mesh_compiler.sm120_jit_codegen import get_default_sm120_jit_cache
+
+            jc = get_default_sm120_jit_cache()
+            ck1, ck2 = jc.get_or_compile(k_s1, device=0), jc.get_or_compile(k_s2, device=0)
+            with allow_compiler_frontend("test_04_l35_c2_live"):
+                torch.manual_seed(99 + int(is_sc_gain))
+                a_shape = (bsz, lsz) if is_sc_gain else (bsz, lsz, dsz)
+                a_cpu = 0.6 + 0.3 * torch.rand(a_shape, dtype=torch.float32)
+                b_cpu = torch.randn(bsz, lsz, dsz, dtype=torch.float32)
+                ref_y = torch.zeros(bsz, lsz, dsz, dtype=torch.float32)
+                for bb in range(bsz):
+                    st = torch.zeros(dsz, dtype=torch.float32)
+                    for tt in range(lsz):
+                        av = a_cpu[bb, tt] if is_sc_gain else a_cpu[bb, tt, :]
+                        st = b_cpu[bb, tt, :] if tt == 0 else (av * st + b_cpu[bb, tt, :])
+                        ref_y[bb, tt, :] = st
+                a_cu = a_cpu.cuda().contiguous()
+                b_cu = b_cpu.cuda().contiguous()
+                ca_cu = torch.zeros((bsz, sp_n, 1) if is_sc_gain else (bsz, sp_n, dsz), dtype=torch.float32, device="cuda")
+                cb_cu = torch.zeros((bsz, sp_n, dsz), dtype=torch.float32, device="cuda")
+                y_cu = torch.zeros((bsz, lsz, dsz), dtype=torch.float32, device="cuda")
+            ck1.launch((1, sp_n, bsz), [a_cu, b_cu, ca_cu, cb_cu, y_cu, bsz, lsz, dsz], block=(128, 1, 1))
+            with allow_compiler_frontend("test_04_l35_c2_s1_chk"):
+                torch.cuda.synchronize()
+                # Verify first-chunk Y_out (t < 4) AND chunk_a partial were NOT clobbered
+                assert float((y_cu[:, :4, :].cpu() - ref_y[:, :4, :]).abs().max()) < 1e-4
+                assert float(ca_cu.cpu().abs().max()) > 1e-4
+            ck2.launch((1, sp_n, bsz), [a_cu, b_cu, ca_cu, cb_cu, y_cu, bsz, lsz, dsz], block=(128, 1, 1))
+            with allow_compiler_frontend("test_04_l35_c2_s2_chk"):
+                torch.cuda.synchronize()
+                assert float((y_cu.cpu() - ref_y).abs().max()) < 1e-4, f"C2 chunked scan (scalar_gain={is_sc_gain}) mismatch"
+
+    # (L37) Non-commuting 2x2 matrix scan (A_1 A_2 != A_2 A_1) live on Apple AIR and SM120
+    # Construct 4 uneven partitions of 2x2 non-commuting transitions and 2x2 states
+    t_seq = [
+        [1.0, 0.5, 0.0, 1.0],  # shear
+        [0.0, -1.0, 1.0, 0.0],  # 90-deg rotation
+        [2.0, 0.0, 0.3, 0.5],  # lower-tri scale
+        [0.8, 0.4, -0.2, 1.1],
+        [1.2, -0.3, 0.7, 0.6],
+        [0.5, 1.0, -0.5, 0.9],
+    ]
+    b_seq = [
+        [1.0, 2.0, 3.0, 4.0],
+        [-1.0, 0.5, 2.0, -0.5],
+        [0.3, 1.2, -0.7, 0.8],
+        [2.0, -1.0, 0.5, 1.5],
+        [-0.4, 0.9, 1.1, -0.2],
+        [0.7, -0.6, 0.4, 1.3],
+    ]
+    # Prove non-commutativity of the first two transitions explicitly
+    a01, _ = combine_matrix_scan_partials(t_seq[0], [0.0]*4, t_seq[1], [0.0]*4, 2, 2)
+    a10, _ = combine_matrix_scan_partials(t_seq[1], [0.0]*4, t_seq[0], [0.0]*4, 2, 2)
+    assert max(abs(x - y) for x, y in zip(a01, a10)) > 0.4, "Test transitions must be strictly non-commuting!"
+
+    ref_a, ref_h = eval_matrix_scan_partial(t_seq, b_seq, 2, 2)
+    m_splits = ((0, 1), (1, 3), (3, 4), (4, 6))
+    m_parts: list[list[list[float]]] = []
+    for lo, hi in m_splits:
+        pa, ph = eval_matrix_scan_partial(t_seq[lo:hi], b_seq[lo:hi], 2, 2)
+        m_parts.append([list(pa) + list(ph)])
+    if sys.platform == "darwin":
+        # Verify BOTH loc_pos=0 AND loc_pos=2 produce exact (ref_a, ref_h)
+        for lp in (0, 2):
+            gpu_m = _run_air_monoid_fold_live_gpu(MATRIX_SCAN_COMBINE_IR, "matrix_scan", m_parts, carrier_vec_len=2, local_insert_pos=lp, mat_k=2)
+            assert max(abs(x - y) for x, y in zip(gpu_m[0][:4], ref_a)) < 1e-4, f"AIR 2x2 A mismatch (lp={lp}): {gpu_m[0][:4]} vs {ref_a}"
+            assert max(abs(x - y) for x, y in zip(gpu_m[0][4:], ref_h)) < 1e-4, f"AIR 2x2 H mismatch (lp={lp}): {gpu_m[0][4:]} vs {ref_h}"
+    elif torch.cuda.is_available():
+        gpu_m = _run_sm120_monoid_fold_live_gpu(MATRIX_SCAN_COMBINE_IR, m_parts, carrier_vec_len=2, mat_k=2)
+        assert max(abs(x - y) for x, y in zip(gpu_m[0][:4], ref_a)) < 1e-4, f"SM120 2x2 A mismatch: {gpu_m[0][:4]} vs {ref_a}"
+        assert max(abs(x - y) for x, y in zip(gpu_m[0][4:], ref_h)) < 1e-4, f"SM120 2x2 H mismatch: {gpu_m[0][4:]} vs {ref_h}"
